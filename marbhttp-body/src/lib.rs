@@ -92,12 +92,60 @@ pub use crate::sse::{SseReadError, SseReader, SseWriteError, SseWriter};
 pub use marbhttp_header_secure::BoundedVecSink;
 pub use marbhttp_header_secure::{ByteSink, RequestMethod, ResponseFraming as Framing, SinkOverflow, SliceSink};
 
+macro_rules! impl_inner_accessors {
+    ($T:ident) => {
+        #[doc = "Returns a shared reference to the inner value."]
+        #[inline(always)]
+        pub const fn get_ref(&self) -> &$T {
+            &self.inner
+        }
+        #[doc = "Returns a mutable reference to the inner value."]
+        #[inline(always)]
+        pub const fn get_mut(&mut self) -> &mut $T {
+            &mut self.inner
+        }
+        #[doc = "Unwraps and returns the inner value."]
+        #[inline(always)]
+        pub fn into_inner(self) -> $T {
+            self.inner
+        }
+    };
+}
+
 #[doc(hidden)]
 #[macro_export]
 macro_rules! define_body_error { ($($(#[$em:meta])* $name:ident { $($v:ident => $msg:literal),* $(,)? })*) => { $($(#[$em])* #[repr(u8)] #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum $name { $(#[doc = $msg] $v),* } impl $name { #[doc(hidden)] #[inline(always)] pub const fn _to_u8(self) -> u8 { self as u8 } #[doc(hidden)] #[inline(always)] pub const fn _from_u8(v: u8) -> Option<Self> { const T: &[$name] = &[$($name::$v),*]; if (v as usize) < T.len() { Some(T[v as usize]) } else { None } } } impl core::fmt::Display for $name { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.write_str(match *self { $(Self::$v => $msg),* }) } } impl core::error::Error for $name {})* }; }
 #[doc(hidden)]
 #[macro_export]
 macro_rules! define_io_codec_error { ($(#[$em:meta])* $name:ident, $var:ident($err:ty) => $vdoc:literal) => { #[cfg(feature = "std")] $(#[$em])* #[non_exhaustive] #[derive(Debug)] pub enum $name { #[doc = "Underlying I/O error."] Io(std::io::Error), #[doc = $vdoc] $var($err) } #[cfg(feature = "std")] impl core::fmt::Display for $name { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { match self { Self::Io(e) => core::fmt::Display::fmt(e, f), Self::$var(e) => core::fmt::Display::fmt(e, f) } } } #[cfg(feature = "std")] impl core::error::Error for $name { fn source(&self) -> Option<&(dyn core::error::Error + 'static)> { match self { Self::Io(e) => Some(e), Self::$var(e) => Some(e) } } } #[cfg(feature = "std")] impl From<std::io::Error> for $name { #[inline(always)] fn from(e: std::io::Error) -> Self { Self::Io(e) } } #[cfg(feature = "std")] impl From<$err> for $name { #[inline(always)] fn from(e: $err) -> Self { Self::$var(e) } } }; }
+#[doc(hidden)]
+#[macro_export]
+macro_rules! impl_two_variant_error {
+    ($name:ident, $v1:ident, $v2:ident($err:ty)) => {
+        impl<E: core::fmt::Display> core::fmt::Display for $name<E> {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                match self {
+                    Self::$v1(e) => core::fmt::Display::fmt(e, f),
+                    Self::$v2(e) => core::fmt::Display::fmt(e, f),
+                }
+            }
+        }
+        impl<E: core::error::Error + 'static> core::error::Error for $name<E> {
+            fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+                match self {
+                    Self::$v1(e) => Some(e),
+                    Self::$v2(e) => Some(e),
+                }
+            }
+        }
+        impl<E> From<$err> for $name<E> {
+            #[inline(always)]
+            fn from(e: $err) -> Self {
+                Self::$v2(e)
+            }
+        }
+    };
+}
 #[doc(hidden)]
 #[macro_export]
 macro_rules! define_config_builders { ($(#[$sm:meta])* $name:ident { $($f:ident : $t:ty = $d:expr => $w:ident : $doc:literal),* $(,)? }) => { $(#[$sm])* #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct $name { $(#[doc = $doc] pub $f: $t),* } impl $name { #[doc = "Creates a new configuration with secure defaults."] #[inline(always)] pub const fn new() -> Self { Self { $($f: $d),* } } $(#[doc = $doc] #[inline(always)] pub const fn $w(mut self, $f: $t) -> Self { self.$f = $f; self })* } impl Default for $name { #[inline(always)] fn default() -> Self { Self::new() } } }; }
@@ -2660,14 +2708,20 @@ impl UniformChunkMatcher {
         rem
     }
     #[inline(always)]
+    fn copy_n<const N: usize>(buf: &mut [u8], mut de: usize, mut w: usize, p0: usize, step: usize, sz: usize) -> (usize, usize) {
+        for _ in 0..N {
+            buf.copy_within(de + p0..de + step, w);
+            (w, de) = (w + sz, de + step);
+        }
+        (de, w)
+    }
+    #[inline(always)]
     fn scan_uniform_run_in_place<const CHECK_LIMIT: bool>(self, buf: &mut [u8], mut de: usize, mut w: usize, sz: usize, rem_max: &mut u64) -> (usize, usize) {
         let (ch, cmask, p0, step) = (self.ch, self.cmask, self.p0, self.step);
         if !self.valid_step(sz) {
             return (de, w);
         }
-        let len = buf.len();
-        let (step2, step4, step8) = (step * 2, step * 4, step * 8);
-        let sz64 = sz as u64;
+        let (len, (step2, step4, step8), sz64) = (buf.len(), (step * 2, step * 4, step * 8), sz as u64);
         while len - de >= step8 + 2 && (!CHECK_LIMIT || sz64 * 8 <= *rem_max) {
             let (lo, hi) = buf[de..de + step8].split_at(step4);
             let (a, b) = (Self::split4(lo, step), Self::split4(hi, step));
@@ -2675,39 +2729,25 @@ impl UniformChunkMatcher {
                 break;
             }
             *rem_max -= sz64 * 8;
-            for _ in 0..8 {
-                buf.copy_within(de + p0..de + step, w);
-                w += sz;
-                de += step;
-            }
+            (de, w) = Self::copy_n::<8>(buf, de, w, p0, step, sz);
         }
         if len - de >= step4 + 2 && (!CHECK_LIMIT || sz64 * 4 <= *rem_max) {
             let a = Self::split4(&buf[de..de + step4], step);
             if (Self::xor4_chunks(a, ch) & cmask) == 0 {
                 *rem_max -= sz64 * 4;
-                for _ in 0..4 {
-                    buf.copy_within(de + p0..de + step, w);
-                    w += sz;
-                    de += step;
-                }
+                (de, w) = Self::copy_n::<4>(buf, de, w, p0, step, sz);
             }
         }
         if len - de >= step2 + 2 && (!CHECK_LIMIT || sz64 * 2 <= *rem_max) {
             let (c0, c1) = buf[de..de + step2].split_at(step);
             if ((hdr_xor0(c0, ch) | hdr_xor0(c1, ch)) & cmask) == 0 {
                 *rem_max -= sz64 * 2;
-                for _ in 0..2 {
-                    buf.copy_within(de + p0..de + step, w);
-                    w += sz;
-                    de += step;
-                }
+                (de, w) = Self::copy_n::<2>(buf, de, w, p0, step, sz);
             }
         }
         if len - de >= step + 2 && (!CHECK_LIMIT || sz64 <= *rem_max) && (hdr_xor0(&buf[de..de + step], ch) & cmask) == 0 {
             *rem_max -= sz64;
-            buf.copy_within(de + p0..de + step, w);
-            w += sz;
-            de += step;
+            (de, w) = Self::copy_n::<1>(buf, de, w, p0, step, sz);
         }
         (de, w)
     }
@@ -3212,12 +3252,6 @@ impl ChunkedPullCore {
                 PS::Size => (0usize, buf),
                 PS::DataCrlf => {
                     if let [b'\r', b'\n', rest @ ..] = buf {
-                        if rest.is_empty() {
-                            self.state = PS::Size;
-                            self.trailer_cursor = 0;
-                            self.read = read + 2;
-                            return Ok(Step::Incomplete { consumed: 2 });
-                        }
                         (2, rest)
                     } else {
                         return self.step_slow_rare::<STREAM, P, F>(buf, policy, on_trailer);
@@ -3445,21 +3479,11 @@ impl ChunkedPullCore {
                     return Ok(InPlaceLoopOut::Step(InPlaceStep::End { written: w, consumed: end, trailers_start: ts, trailers_end: ts }));
                 }
             }
-            if starts_with_crlf(&buf[de..]) {
-                read = de + 2;
-                if CHK && overhead_exceeded(base + read as u64, mb - rem_max) {
-                    set!(read = base + read as u64, total = mb - rem_max);
-                    return Err(P::Error::from(BE::OverheadTooLarge));
-                }
+            read = if starts_with_crlf(&buf[de..]) {
+                de + 2
             } else {
                 match consume_crlf_slow(&buf[de..], st) {
-                    Ok(next) => {
-                        read = len - next.len();
-                        if CHK && overhead_exceeded(base + read as u64, mb - rem_max) {
-                            set!(read = base + read as u64, total = mb - rem_max);
-                            return Err(P::Error::from(BE::OverheadTooLarge));
-                        }
-                    }
+                    Ok(next) => len - next.len(),
                     Err(inc) => {
                         let tot = mb - rem_max;
                         set!(remaining = 0, read = base + de as u64, total = tot, state = PS::DataCrlf);
@@ -3469,6 +3493,10 @@ impl ChunkedPullCore {
                         return if ONESHOT { Err(P::Error::from(BE::Incomplete)) } else { Ok(InPlaceLoopOut::Step(InPlaceStep::Incomplete { written: w, consumed: de })) };
                     }
                 }
+            };
+            if CHK && overhead_exceeded(base + read as u64, mb - rem_max) {
+                set!(read = base + read as u64, total = mb - rem_max);
+                return Err(P::Error::from(BE::OverheadTooLarge));
             }
         }
     }
@@ -3760,7 +3788,7 @@ impl<P: BodyPolicy> ClDecoder<P> {
 #[derive(Clone, Debug)]
 pub struct CloseDelimitedDecoder<P = BodyConfig> {
     max_body: u64,
-    total: u64,
+    remaining: u64,
     state: CloseState,
     _policy: PhantomData<P>,
 }
@@ -3768,12 +3796,13 @@ impl<P: BodyPolicy> CloseDelimitedDecoder<P> {
     #[doc = "Creates a new close-delimited decoder under `config`."]
     #[inline(always)]
     pub fn new(config: P) -> Self {
-        Self { max_body: config.max_body(), total: 0, state: CloseState::Active, _policy: PhantomData }
+        let max_body = config.max_body();
+        Self { max_body, remaining: max_body, state: CloseState::Active, _policy: PhantomData }
     }
     #[doc = "Resets the decoder to its initial state while preserving `max_body`."]
     #[inline(always)]
     pub fn reset(&mut self) {
-        (self.total, self.state) = (0, CloseState::Active);
+        (self.remaining, self.state) = (self.max_body, CloseState::Active);
     }
     #[doc = "Marks the close-delimited body complete on connection EOF."]
     #[inline(always)]
@@ -3786,13 +3815,14 @@ impl<P: BodyPolicy> CloseDelimitedDecoder<P> {
     #[inline(always)]
     pub fn step<'a>(&mut self, buf: &'a [u8]) -> Result<Step<'a>, P::Error> {
         match self.state {
-            CloseState::Active if (buf.len() as u64) <= self.max_body - self.total => {
-                self.total += buf.len() as u64;
-                Ok(if buf.is_empty() { Step::Incomplete { consumed: 0 } } else { Step::Data { data: buf, consumed: buf.len() } })
-            }
             CloseState::Active => {
-                self.state = CloseState::Errored;
-                Err(P::Error::from(BE::BodyTooLarge))
+                if let Some(rem) = self.remaining.checked_sub(buf.len() as u64) {
+                    self.remaining = rem;
+                    Ok(if buf.is_empty() { Step::Incomplete { consumed: 0 } } else { Step::Data { data: buf, consumed: buf.len() } })
+                } else {
+                    self.state = CloseState::Errored;
+                    Err(P::Error::from(BE::BodyTooLarge))
+                }
             }
             CloseState::Done => Ok(Step::End { trailers: &[], consumed: 0 }),
             CloseState::Errored => Err(P::Error::from(BE::BodyTooLarge)),
@@ -3801,12 +3831,12 @@ impl<P: BodyPolicy> CloseDelimitedDecoder<P> {
     #[doc = "Returns total decoded payload bytes emitted so far."]
     #[inline(always)]
     pub const fn total_decoded(&self) -> u64 {
-        self.total
+        self.max_body - self.remaining
     }
     #[doc = "Returns total wire bytes consumed so far."]
     #[inline(always)]
     pub const fn wire_read(&self) -> u64 {
-        self.total
+        self.max_body - self.remaining
     }
     #[doc = "Returns `true` after [`Self::finish_eof`] has been called."]
     #[inline(always)]
@@ -3819,7 +3849,7 @@ impl<P: BodyPolicy> CloseDelimitedDecoder<P> {
         if matches!(self.state, CloseState::Done) {
             SizeHint::with_exact(0)
         } else {
-            SizeHint::new(0, Some(self.max_body.saturating_sub(self.total)))
+            SizeHint::new(0, Some(self.remaining))
         }
     }
 }
@@ -4105,100 +4135,6 @@ impl<P: BodyPolicy> BodyDecoder<P> {
             } else {
                 DrainStep::Incomplete { consumed: take }
             });
-        }
-        if self.core.state == PS::Data && pos < limit {
-            let take = self.core.remaining.min((limit - pos) as u64) as usize;
-            let next_read = self.core.read.saturating_add(take as u64);
-            let next_total = self.core.total.saturating_add(take as u64);
-            if overhead_exceeded(next_read, next_total) {
-                return Err(self.core.latch_if_needed::<P>(P::Error::from(BE::OverheadTooLarge)));
-            }
-            pos += take;
-            self.core.remaining -= take as u64;
-            self.core.read = next_read;
-            self.core.total = next_total;
-            if self.core.remaining == 0 {
-                self.core.state = PS::DataCrlf;
-            }
-        }
-        if self.core.state == PS::DataCrlf && limit - pos >= 2 && starts_with_crlf(&buf[pos..limit]) {
-            let next_read = self.core.read.saturating_add(2);
-            if overhead_exceeded(next_read, self.core.total) {
-                return Err(self.core.latch_if_needed::<P>(P::Error::from(BE::OverheadTooLarge)));
-            }
-            pos += 2;
-            self.core.read = next_read;
-            self.core.state = PS::Size;
-        }
-        self.core.flush_cached_read();
-        if self.core.state == PS::Size {
-            let (mb, me, _) = self.config.limits();
-            let max_ext_total = self.config.total_budgets().0;
-            let mut rem_max = mb.saturating_sub(self.core.total);
-            let mut rem_ext = max_ext_total.saturating_sub(self.core.budget_bytes as usize);
-            while pos < limit {
-                let rem = &buf[pos..limit];
-                if is_zero_chunk_end(rem) {
-                    let next_read = self.core.read.saturating_add(5);
-                    if overhead_exceeded(next_read, self.core.total) {
-                        return Err(self.core.latch_if_needed::<P>(P::Error::from(BE::OverheadTooLarge)));
-                    }
-                    self.core.finish_done(next_read);
-                    return Ok(DrainStep::Done { consumed: pos + 5 });
-                }
-                let Some((sz, hdr, n_hex, ext_used)) = parse_chunk_hdr_fast(rem, me.min(rem_ext)) else { break };
-                let (end, step) = (hdr + sz, hdr + sz + 2);
-                if step > rem.len() || (sz as u64) > rem_max {
-                    break;
-                }
-                if let Some(m) = UniformChunkMatcher::try_new::<true>(rem, n_hex, sz, self.core.read, self.core.total) {
-                    let start_rem_max = rem_max;
-                    rem_max -= sz as u64;
-                    let tail = m.scan_uniform_run::<true, true>(&rem[end..], sz, &mut rem_max, |_| {});
-                    let adv = rem.len() - end - tail.len();
-                    let wire_before_tail = (end + adv) as u64;
-                    let total_added = start_rem_max - rem_max;
-                    let next_read = self.core.read.saturating_add(wire_before_tail);
-                    let next_total = self.core.total.saturating_add(total_added);
-                    if UniformChunkMatcher::match_crlf_zero_end::<true, P::Error>(tail, next_read, next_total).map_err(|e| self.core.latch_if_needed::<P>(e))? {
-                        self.core.total = next_total;
-                        self.core.finish_done(next_read.saturating_add(7));
-                        return Ok(DrainStep::Done { consumed: pos + end + adv + 7 });
-                    }
-                    if !starts_with_crlf(tail) {
-                        pos += end + adv;
-                        self.core.read = next_read;
-                        self.core.total = next_total;
-                        self.core.remaining = 0;
-                        self.core.state = PS::DataCrlf;
-                        break;
-                    }
-                    pos += end + adv + 2;
-                    self.core.read = next_read.saturating_add(2);
-                    self.core.total = next_total;
-                    if ext_used != 0 {
-                        rem_ext -= ext_used;
-                        self.core.budget_bytes = self.core.budget_bytes.saturating_add(ext_used.min(u32::MAX as usize) as u32);
-                    }
-                    continue;
-                }
-                if !starts_with_crlf(&rem[end..]) {
-                    break;
-                }
-                let next_read = self.core.read.saturating_add(step as u64);
-                let next_total = self.core.total.saturating_add(sz as u64);
-                if overhead_exceeded(next_read, next_total) {
-                    return Err(self.core.latch_if_needed::<P>(P::Error::from(BE::OverheadTooLarge)));
-                }
-                pos += step;
-                self.core.read = next_read;
-                self.core.total = next_total;
-                rem_max -= sz as u64;
-                if ext_used != 0 {
-                    rem_ext -= ext_used;
-                    self.core.budget_bytes = self.core.budget_bytes.saturating_add(ext_used.min(u32::MAX as usize) as u32);
-                }
-            }
         }
         loop {
             match self.core.step_with_trailers(&buf[pos..limit], &self.config, |_| {})? {

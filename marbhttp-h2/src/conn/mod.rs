@@ -459,6 +459,7 @@ pub(crate) struct ColdQueues {
     hash_seed: u64,
     pub(super) padding_rng_state: u64,
     pub(crate) data_frame_overhead: u32,
+    pub(crate) small_data_bytes: u32,
     pub(super) control_frame_streak: u32,
     pub(super) continuation: Option<Box<ContinuationState>>,
     pub(crate) timers: Option<Box<TimerState>>,
@@ -797,10 +798,14 @@ impl H2Connection {
     pub(crate) fn replenish_data_frame_overhead(&mut self, bytes: u32) {
         if bytes > 0
             && let Some(c) = self.cold.as_deref_mut()
-            && c.data_frame_overhead > 0
+            && (c.data_frame_overhead > 0 || c.small_data_bytes > 0)
         {
-            let credit = bytes.max(DATA_FRAME_OVERHEAD_THRESHOLD as u32);
-            c.data_frame_overhead = c.data_frame_overhead.saturating_sub(credit);
+            let absorbed = bytes.min(c.small_data_bytes);
+            c.small_data_bytes -= absorbed;
+            let credit = bytes - absorbed;
+            if credit > 0 {
+                c.data_frame_overhead = c.data_frame_overhead.saturating_sub(credit);
+            }
         }
     }
     #[cold]
@@ -1021,7 +1026,7 @@ impl H2Connection {
     }
     #[inline(always)]
     pub(crate) fn stream_sched_info(&self, stream_id: u32) -> Option<(StreamState, StreamPriority, i32)> {
-        self.streams.get(stream_id).map(|e| (e.state, e.priority, e.send_window))
+        self.streams.get(stream_id).map(|e| (e.state, e.priority(), e.send_window))
     }
     /// Consumes and returns local stream IDs aborted by peer `GOAWAY(last_stream_id)`.
     #[inline]
@@ -1436,7 +1441,7 @@ impl H2Connection {
         #[inline] available_send_window(&self, stream_id: u32) -> Option<usize> => self.streams.get(stream_id).map(|e| (self.conn_send_window as i64).min(self.effective_stream_send_window(e)).max(0) as usize), "Returns the minimum of connection and stream send windows for active `stream_id`.";
         stream_state(&self, stream_id: u32) -> StreamState => self.streams.get(stream_id).map_or_else(|| if self.is_known_closed(stream_id) { StreamState::Closed } else { StreamState::Idle }, |e| e.state), "Returns the current [`StreamState`] of `stream_id`.";
         #[inline] has_stream_overflow(&self) -> bool => self.streams.has_overflow(), "Returns `true` if the internal stream table currently holds a heap-allocated multi-stream overflow buffer.";
-        #[inline] stream_priority(&self, stream_id: u32) -> StreamPriority => self.streams.get(stream_id).map(|e| e.priority).or_else(|| self.cold.as_ref()?.pending_priorities.get(stream_id as u64).copied()).unwrap_or_default(), "Returns the RFC 9218 [`StreamPriority`] of `stream_id` (active, pending idle, or default).";
+        #[inline] stream_priority(&self, stream_id: u32) -> StreamPriority => self.streams.get(stream_id).map(|e| e.priority()).or_else(|| self.cold.as_ref()?.pending_priorities.get(stream_id as u64).copied()).unwrap_or_default(), "Returns the RFC 9218 [`StreamPriority`] of `stream_id` (active, pending idle, or default).";
         #[inline] is_stream_data_ready(&self, stream_id: u32) -> bool => self.streams.get(stream_id).is_some_and(StreamEntry::is_data_ready), "Returns `true` if `stream_id` is active and marked data-ready.";
         #[inline] active_streams(&self) -> ActiveStreams<'_> => ActiveStreams { streams: &self.streams, cur: self.streams.active_head(), remaining: self.streams.len() }, "Returns a zero-allocation iterator over all currently active `(stream_id, StreamState)` pairs.";
         #[inline] goaway_aborted_streams(&self) -> &[u32] => self.cold.as_deref().map_or(&[], |c| c.goaway_aborted_streams.as_slice()), "Returns local stream IDs aborted by peer `GOAWAY(last_stream_id)` that have not yet been cleared or taken.";

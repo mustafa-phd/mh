@@ -445,16 +445,15 @@ impl<'a> ContentDisposition<'a> {
         }
         Ok(())
     }
+    #[inline]
+    fn base_encoded_len(&self) -> usize {
+        self.kind.as_bytes().len() + self.name.map_or(0, |n| 9 + n.len()) + self.filename.map_or(0, |f| 13 + f.len())
+    }
     #[doc = "Validates all fields and encodes this `Content-Disposition` value into `out` atomically, returning bytes written."]
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, DispositionError> {
         if out.is_unbounded() {
-            out.reserve(
-                self.kind.as_bytes().len()
-                    + self.name.map_or(0, |n| 9 + n.len())
-                    + self.filename.map_or(0, |f| 13 + f.len())
-                    + self.filename_ext.map_or(0, |e| 14 + e.charset.len() + e.language.map_or(0, <[u8]>::len) + e.value.len()),
-            );
+            out.reserve(self.base_encoded_len() + self.filename_ext.map_or(0, |e| 14 + e.charset.len() + e.language.map_or(0, <[u8]>::len) + e.value.len()));
         }
         write_atomic(&mut crate::sink::DynSinkRef(out), |o| self.encode_body(o))
     }
@@ -463,7 +462,7 @@ impl<'a> ContentDisposition<'a> {
     pub fn encode_with_filename_utf8<S: ByteSink + ?Sized>(&self, language: Option<&[u8]>, filename_utf8: &str, out: &mut S) -> Result<usize, DispositionError> {
         ensure!(self.filename_ext.is_none(), DispositionError::DuplicateParameter);
         if out.is_unbounded() {
-            out.reserve(self.kind.as_bytes().len() + self.name.map_or(0, |n| 9 + n.len()) + self.filename.map_or(0, |f| 13 + f.len()) + filename_utf8.len().saturating_mul(3) + 32);
+            out.reserve(self.base_encoded_len() + filename_utf8.len().saturating_mul(3) + 32);
         }
         write_atomic(&mut crate::sink::DynSinkRef(out), |o| {
             self.encode_body(o)?;

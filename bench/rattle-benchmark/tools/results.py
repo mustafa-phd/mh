@@ -44,13 +44,13 @@ def main():
         if get_open:
             entry["get_open_latency_ms"] = {
                 k: round(median(o[k] for o in get_open if k in o), 3)
-                for k in ("p50_ms", "p95_ms", "p99_ms")
+                for k in ("p50_ms", "p95_ms", "p99_ms", "p999_ms", "max_ms")
                 if any(k in o for o in get_open)
             }
         servers[name] = entry
     for name in dict.fromkeys(r["variant"] for r in tail.get("runs", [])):
         runs = [r for r in tail["runs"] if r["variant"] == name]
-        lat_keys = [k for k in ("p50_ms", "p95_ms", "p99_ms", "p999_ms") if all(k in r for r in runs)]
+        lat_keys = [k for k in ("p50_ms", "p95_ms", "p99_ms", "p999_ms", "p9999_ms", "max_ms") if all(k in r for r in runs)]
         lat_entry = {"rounds": len(runs), **{k: round(median(r[k] for r in runs), 2) for k in lat_keys}}
         pss_vals = [r["pss_mb_after"] for r in runs if r.get("pss_mb_after") is not None]
         if pss_vals:

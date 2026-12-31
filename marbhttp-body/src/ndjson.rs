@@ -72,71 +72,42 @@ fn swar_hit_pos<const TRACK_ASCII: bool>(base: usize, w: u64, m: u64, hi_acc: u6
     (Some(base + rel), non_ascii)
 }
 
+#[inline(always)]
+fn scan_delim_chunks<'a, const N: usize, const TRACK_ASCII: bool>(
+    bytes: &'a [u8], mut delim_mask: impl FnMut(&[u8; N]) -> u32, mut hi_mask: impl FnMut(&[u8; N]) -> u32, i: &mut usize, hi_acc: &mut u64,
+) -> Result<(usize, bool), &'a [u8]> {
+    let mut hi_or = [0u8; N];
+    let (chunks, rem) = bytes.as_chunks::<N>();
+    for ch in chunks {
+        let m = delim_mask(ch);
+        if m != 0 {
+            let rel = m.trailing_zeros() as usize;
+            let non_ascii = TRACK_ASCII && ((hi_or.iter().fold(0u8, |a, &b| a | b) & 0x80) != 0 || (hi_mask(ch) & ((1u32 << rel).wrapping_sub(1))) != 0);
+            return Ok((*i + rel, non_ascii));
+        }
+        if TRACK_ASCII {
+            for k in 0..N {
+                hi_or[k] |= ch[k];
+            }
+        }
+        *i += N;
+    }
+    if TRACK_ASCII && (hi_or.iter().fold(0u8, |a, &b| a | b) & 0x80) != 0 {
+        *hi_acc |= SWAR_HI;
+    }
+    Err(rem)
+}
+
 #[inline]
 fn scan_delim_fused<const CHECK_CR: bool, const CHECK_RS: bool, const TRACK_ASCII: bool>(bytes: &[u8]) -> (Option<usize>, bool) {
     let (mut i, mut hi_acc) = (0usize, 0u64);
-    let rem = if CHECK_CR && CHECK_RS {
-        let mut hi_or = [0u8; 16];
-        let (c16, r16) = bytes.as_chunks::<16>();
-        for ch in c16 {
-            let m = crate::mask16(ch, |b| (b == b'\n') | (b == b'\r') | (b == RS));
-            if m != 0 {
-                let rel = m.trailing_zeros() as usize;
-                let non_ascii = if TRACK_ASCII {
-                    if (hi_or.iter().fold(0u8, |a, &b| a | b) & 0x80) != 0 {
-                        true
-                    } else {
-                        let hi_m = crate::mask16(ch, |b| b >= 0x80);
-                        let before_mask = (1u16 << rel).wrapping_sub(1);
-                        (hi_m & before_mask) != 0
-                    }
-                } else {
-                    false
-                };
-                return (Some(i + rel), non_ascii);
-            }
-            if TRACK_ASCII {
-                for k in 0..16 {
-                    hi_or[k] |= ch[k];
-                }
-            }
-            i += 16;
-        }
-        if TRACK_ASCII && (hi_or.iter().fold(0u8, |a, &b| a | b) & 0x80) != 0 {
-            hi_acc |= SWAR_HI;
-        }
-        r16
+    let rem = match if CHECK_CR && CHECK_RS {
+        scan_delim_chunks::<16, TRACK_ASCII>(bytes, |ch| u32::from(crate::mask16(ch, |b| (b == b'\n') | (b == b'\r') | (b == RS))), |ch| u32::from(crate::mask16(ch, |b| b >= 0x80)), &mut i, &mut hi_acc)
     } else {
-        let mut hi_or = [0u8; 32];
-        let (c32, r32) = bytes.as_chunks::<32>();
-        for ch in c32 {
-            let m = crate::mask32(ch, |b| (b == b'\n') | (CHECK_CR && b == b'\r') | (CHECK_RS && b == RS));
-            if m != 0 {
-                let rel = m.trailing_zeros() as usize;
-                let non_ascii = if TRACK_ASCII {
-                    if (hi_or.iter().fold(0u8, |a, &b| a | b) & 0x80) != 0 {
-                        true
-                    } else {
-                        let hi_m = crate::mask32(ch, |b| b >= 0x80);
-                        let before_mask = (1u32 << rel).wrapping_sub(1);
-                        (hi_m & before_mask) != 0
-                    }
-                } else {
-                    false
-                };
-                return (Some(i + rel), non_ascii);
-            }
-            if TRACK_ASCII {
-                for k in 0..32 {
-                    hi_or[k] |= ch[k];
-                }
-            }
-            i += 32;
-        }
-        if TRACK_ASCII && (hi_or.iter().fold(0u8, |a, &b| a | b) & 0x80) != 0 {
-            hi_acc |= SWAR_HI;
-        }
-        r32
+        scan_delim_chunks::<32, TRACK_ASCII>(bytes, |ch| crate::mask32(ch, |b| (b == b'\n') | (CHECK_CR && b == b'\r') | (CHECK_RS && b == RS)), |ch| crate::mask32(ch, |b| b >= 0x80), &mut i, &mut hi_acc)
+    } {
+        Ok((pos, non_ascii)) => return (Some(pos), non_ascii),
+        Err(rem) => rem,
     };
     let (c8, _) = rem.as_chunks::<8>();
     for ch in c8 {
@@ -256,32 +227,29 @@ impl NdjsonDecoder {
         }
         Ok(())
     }
+    #[inline(always)]
+    fn add_stream_bytes(&mut self, cur: u64, delta: u64) -> Result<u64, NE> {
+        let next = cur.saturating_add(delta);
+        if next > self.config.max_stream_bytes {
+            Err(self.fail(NE::StreamTooLarge))
+        } else {
+            Ok(next)
+        }
+    }
     #[inline]
-    fn step_with_sink<'a>(&mut self, buf: &'a [u8], mut on_record: impl FnMut(&'a [u8]) -> Result<(), SinkOverflow>) -> Result<NS<'a>, NE> {
+    fn step_with_sink<'a>(&mut self, buf: &'a [u8], on_record: impl FnMut(&'a [u8]) -> Result<(), SinkOverflow>) -> Result<NS<'a>, NE> {
         if matches!(self.state, NdState::Errored) {
             return Err(self.latched());
         }
-        let mut pos = 0usize;
-        let mut pending_total = self.total_bytes;
-        let mut cur_state = self.state;
-        let mut cur_flags = self.line_flags;
-        let mut cur_scanned = self.scanned;
+        let (mut pos, mut pending_total, mut cur_state, mut cur_flags, mut cur_scanned) = (0usize, self.total_bytes, self.state, self.line_flags, self.scanned);
         if matches!(cur_state, NdState::Start) {
             match crate::check_utf8_bom(buf) {
                 crate::BomCheck::Incomplete => return Ok(NS::Incomplete { consumed: 0 }),
                 crate::BomCheck::Strip => {
-                    let next = pending_total.saturating_add(3);
-                    if next > self.config.max_stream_bytes {
-                        return Err(self.fail(NE::StreamTooLarge));
-                    }
-                    pending_total = next;
-                    pos = 3;
-                    cur_flags |= LINE_SAW_BOM;
-                    cur_state = NdState::Line;
+                    pending_total = self.add_stream_bytes(pending_total, 3)?;
+                    (pos, cur_flags, cur_state) = (3, cur_flags | LINE_SAW_BOM, NdState::Line);
                 }
-                crate::BomCheck::None => {
-                    cur_state = NdState::Line;
-                }
+                crate::BomCheck::None => cur_state = NdState::Line,
             }
         }
         let (is_seq, max_raw, req_utf8) = (matches!(self.config.format, NdjsonFormat::JsonSeq), self.config.max_record_bytes.saturating_add(1), self.config.require_utf8);
@@ -292,8 +260,7 @@ impl NdjsonDecoder {
             }
             let rem = &buf[pos..];
             if cur_scanned > rem.len() {
-                cur_scanned = 0;
-                cur_flags = 0;
+                (cur_scanned, cur_flags) = (0, 0);
             }
             if is_seq && rem[0] != RS {
                 return Err(self.fail(NE::MissingRecordSeparator));
@@ -313,31 +280,18 @@ impl NdjsonDecoder {
             let non_ascii = (cur_flags & LINE_NON_ASCII) != 0 || chunk_non_ascii;
             let saw_rs = (cur_flags & LINE_SAW_RS) != 0 || chunk_saw_rs;
             let had_bom = (cur_flags & LINE_SAW_BOM) != 0;
-            let lf = match lf_opt {
-                Some(rel) => {
-                    let e = scan_start + rel;
-                    cur_scanned = 0;
-                    cur_flags = 0;
-                    e
+            let Some(rel) = lf_opt else {
+                if rem.len() > max_raw {
+                    return Err(self.fail(NE::RecordTooLarge));
                 }
-                None => {
-                    if rem.len() > max_raw {
-                        return Err(self.fail(NE::RecordTooLarge));
-                    } else if pending_total.saturating_add(rem.len() as u64) > self.config.max_stream_bytes {
-                        return Err(self.fail(NE::StreamTooLarge));
-                    }
-                    self.state = cur_state;
-                    self.total_bytes = pending_total;
-                    self.scanned = rem.len();
-                    self.line_flags = (u8::from(non_ascii) * LINE_NON_ASCII) | (u8::from(saw_rs) * LINE_SAW_RS) | (u8::from(had_bom) * LINE_SAW_BOM);
-                    return Ok(NS::Incomplete { consumed: pos });
-                }
+                self.add_stream_bytes(pending_total, rem.len() as u64)?;
+                (self.state, self.total_bytes, self.scanned) = (cur_state, pending_total, rem.len());
+                self.line_flags = (u8::from(non_ascii) * LINE_NON_ASCII) | (u8::from(saw_rs) * LINE_SAW_RS) | (u8::from(had_bom) * LINE_SAW_BOM);
+                return Ok(NS::Incomplete { consumed: pos });
             };
-            let next_total = pending_total.saturating_add((lf + 1) as u64);
-            if next_total > self.config.max_stream_bytes {
-                return Err(self.fail(NE::StreamTooLarge));
-            }
-            pending_total = next_total;
+            let lf = scan_start + rel;
+            (cur_scanned, cur_flags) = (0, 0);
+            pending_total = self.add_stream_bytes(pending_total, (lf + 1) as u64)?;
             pos += lf + 1;
             let payload = if is_seq {
                 if saw_rs {
@@ -351,16 +305,21 @@ impl NdjsonDecoder {
                 }
                 line
             };
-            if let Err(e) = self.check_record_valid(payload, non_ascii) {
-                return Err(self.fail(e));
-            }
-            if on_record(payload).is_err() {
-                return Err(NE::SinkOverflow);
-            }
-            (self.state, self.total_bytes, self.line_flags, self.scanned) = (cur_state, pending_total, 0, 0);
-            self.record_count += 1;
+            self.commit_record(cur_state, pending_total, payload, non_ascii, on_record)?;
             return Ok(NS::Record { data: payload, consumed: pos });
         }
+    }
+    #[inline(always)]
+    fn commit_record<'a>(&mut self, cur_state: NdState, next_total: u64, payload: &'a [u8], non_ascii: bool, on_record: impl FnOnce(&'a [u8]) -> Result<(), SinkOverflow>) -> Result<(), NE> {
+        if let Err(e) = self.check_record_valid(payload, non_ascii) {
+            return Err(self.fail(e));
+        }
+        if on_record(payload).is_err() {
+            return Err(NE::SinkOverflow);
+        }
+        (self.state, self.total_bytes, self.line_flags, self.scanned) = (cur_state, next_total, 0, 0);
+        self.record_count += 1;
+        Ok(())
     }
     #[doc = "Advances decoding on `buf`, yielding the next [`NdjsonStep`] and exact wire bytes consumed."]
     pub fn step<'a>(&mut self, buf: &'a [u8]) -> Result<NS<'a>, NE> {
@@ -371,21 +330,14 @@ impl NdjsonDecoder {
         if matches!(self.state, NdState::Errored) {
             return Err(self.latched());
         }
-        let mut pending_total = self.total_bytes;
-        let mut had_bom = (self.line_flags & LINE_SAW_BOM) != 0;
-        let mut cur_state = self.state;
+        let (mut pending_total, mut had_bom, mut cur_state) = (self.total_bytes, (self.line_flags & LINE_SAW_BOM) != 0, self.state);
         if matches!(cur_state, NdState::Start) {
             if rem.is_empty() {
                 return Ok(None);
             }
-            if rem.starts_with(&[0xEF, 0xBB, 0xBF]) {
-                let next = pending_total.saturating_add(3);
-                if next > self.config.max_stream_bytes {
-                    return Err(self.fail(NE::StreamTooLarge));
-                }
-                pending_total = next;
-                rem = &rem[3..];
-                had_bom = true;
+            if let Some(rest) = rem.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+                pending_total = self.add_stream_bytes(pending_total, 3)?;
+                (rem, had_bom) = (rest, true);
             }
             cur_state = NdState::Line;
         }
@@ -395,10 +347,7 @@ impl NdjsonDecoder {
         } else if matches!(self.config.format, NdjsonFormat::JsonSeq) || !self.config.allow_trailing_without_lf {
             return Err(self.fail(NE::TruncatedRecord));
         }
-        let next_total = pending_total.saturating_add(rem.len() as u64);
-        if next_total > self.config.max_stream_bytes {
-            return Err(self.fail(NE::StreamTooLarge));
-        }
+        let next_total = self.add_stream_bytes(pending_total, rem.len() as u64)?;
         let (has_lf, non_ascii) = if self.config.require_utf8 { scan_delim_fused::<false, false, true>(rem) } else { scan_delim_fused::<false, false, false>(rem) };
         if has_lf.is_some() {
             return Err(self.fail(NE::InvalidRecord));
@@ -408,14 +357,7 @@ impl NdjsonDecoder {
             (self.state, self.total_bytes, self.line_flags, self.scanned) = (cur_state, next_total, 0, 0);
             return Ok(None);
         }
-        if let Err(e) = self.check_record_valid(line, non_ascii) {
-            return Err(self.fail(e));
-        }
-        if on_record(line).is_err() {
-            return Err(NE::SinkOverflow);
-        }
-        (self.state, self.total_bytes, self.line_flags, self.scanned) = (cur_state, next_total, 0, 0);
-        self.record_count += 1;
+        self.commit_record(cur_state, next_total, line, non_ascii, on_record)?;
         Ok(Some(line))
     }
     #[doc = "Finalizes decoding at EOF given any unconsumed trailing bytes `rem`, returning an optional final NDJSON record when `allow_trailing_without_lf` is enabled."]
@@ -467,12 +409,7 @@ pub struct NdjsonEncoder<P = NdjsonFormat> {
     records_written: usize,
     wire_written: u64,
 }
-impl Default for NdjsonEncoder<NdjsonFormat> {
-    #[inline(always)]
-    fn default() -> Self {
-        Self::ndjson()
-    }
-}
+marbhttp_header_secure::impl_default!(NdjsonEncoder<NdjsonFormat> => Self::ndjson());
 impl NdjsonEncoder<NdjsonFormat> {
     #[doc = "Creates a new NDJSON (`application/x-ndjson`) encoder."]
     #[inline(always)]
@@ -529,28 +466,25 @@ impl<P: NdjsonEncodePolicy> NdjsonEncoder<P> {
     pub fn config(&self) -> NdjsonConfig {
         self.policy.limits().unwrap_or_else(|| NdjsonConfig::new().with_format(self.policy.format()))
     }
+    #[inline(always)]
+    fn write_framed_record<S: ByteSink + ?Sized>(record: &[u8], is_seq: bool, total: usize, out: &mut S) -> Result<(), NE> {
+        out.reserve(total);
+        if is_seq {
+            out.try_push(RS)?;
+        }
+        out.try_extend_from_slice(record)?;
+        out.try_push(b'\n')?;
+        Ok(())
+    }
     #[cold]
     #[inline(never)]
     fn write_record_fallback<S: ByteSink + ?Sized>(record: &[u8], is_seq: bool, total: usize, out: &mut S) -> Result<usize, NE> {
-        write_atomic(out, |out| -> Result<(), NE> {
-            out.reserve(total);
-            if is_seq {
-                out.try_push(RS)?;
-            }
-            out.try_extend_from_slice(record)?;
-            out.try_push(b'\n')?;
-            Ok(())
-        })
+        write_atomic(out, |out| Self::write_framed_record(record, is_seq, total, out))
     }
     #[inline]
     fn write_record_raw<S: ByteSink + ?Sized>(&mut self, record: &[u8], is_seq: bool, total: usize, out: &mut S) -> Result<usize, NE> {
         let n = if out.is_unbounded() {
-            out.reserve(total);
-            if is_seq {
-                out.try_push(RS)?;
-            }
-            out.try_extend_from_slice(record)?;
-            out.try_push(b'\n')?;
+            Self::write_framed_record(record, is_seq, total, out)?;
             total
         } else if !out.claim_is_zero_fill()
             && let Some(dst) = out.try_claim_slice(total)

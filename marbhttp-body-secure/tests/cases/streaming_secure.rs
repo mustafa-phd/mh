@@ -13,7 +13,7 @@ use crate::codec_driver;
 use crate::gzip_fixtures;
 #[cfg(feature = "std")]
 use crate::io_err;
-use clock::CountingClock;
+use clock::{CountingClock, FnBody};
 use core::time::Duration;
 
 fn timeout_cfg(idle_s: Option<u64>, total_s: Option<u64>, min_bps: u64) -> BodyTimeoutConfig {
@@ -113,17 +113,6 @@ fn body_timeout_guard_and_timeout_body_no_std_and_clock_reads() {
     assert_eq!((tb.next_frame(), clk2.reads.get()), (Err(TimeoutBodyError::Timeout(BodyTimeoutError::IdleTimeout)), 3));
 
     // Blocking inner.next_frame() that exceeds idle timeout, total deadline, or throughput while blocked must be caught immediately and latched.
-    type FrameOutcome<E> = Result<Option<BodyFrame<&'static [u8], ()>>, E>;
-    struct BlockingBody<'a, E>(&'a CountingClock, Duration, Option<FrameOutcome<E>>);
-    impl<E> Body for BlockingBody<'_, E> {
-        type Data = &'static [u8];
-        type Trailers = ();
-        type Error = E;
-        fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
-            self.0.advance(self.1);
-            self.2.take().unwrap_or(Ok(None))
-        }
-    }
     let tp_cfg = timeout_cfg(None, None, 1024).with_throughput_grace(Duration::from_secs(1));
     for (cfg, delay, outcome, expected) in [
         (timeout_cfg(Some(5), Some(10), 0), 6, Ok(Some(BodyFrame::Data(b"late".as_slice()))), BodyTimeoutError::IdleTimeout),
@@ -131,7 +120,15 @@ fn body_timeout_guard_and_timeout_body_no_std_and_clock_reads() {
         (tp_cfg, 3, Err("transient"), BodyTimeoutError::ThroughputTooLow),
     ] {
         let clk = CountingClock::new(0);
-        let mut tb = TimeoutBody::new(BlockingBody(&clk, Duration::from_secs(delay), Some(outcome)), cfg, &clk);
+        let mut slot = Some(outcome);
+        let mut tb = TimeoutBody::new(
+            FnBody::new(|_| {
+                clk.advance(Duration::from_secs(delay));
+                slot.take().unwrap_or(Ok(None))
+            }),
+            cfg,
+            &clk,
+        );
         assert_eq!(tb.next_frame(), Err(TimeoutBodyError::Timeout(expected)));
         assert_eq!((tb.is_end_stream(), tb.next_frame()), (false, Err(TimeoutBodyError::Timeout(expected))));
     }
@@ -155,21 +152,9 @@ fn body_timeout_guard_and_timeout_body_no_std_and_clock_reads() {
 
     // Regression: after a successful first read, expiring idle_timeout or total_deadline before the
     // second read MUST reject pre-op without invoking inner.next_frame().
-    struct PollCountingBody {
-        polls: usize,
-    }
-    impl Body for PollCountingBody {
-        type Data = &'static [u8];
-        type Trailers = ();
-        type Error = core::convert::Infallible;
-        fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
-            self.polls += 1;
-            Ok(Some(BodyFrame::Data(b"chunk")))
-        }
-    }
     for (cfg, jump, expected) in [(timeout_cfg(Some(3), Some(20), 0), 4, BodyTimeoutError::IdleTimeout), (timeout_cfg(Some(20), Some(5), 0), 6, BodyTimeoutError::TotalDeadlineExceeded)] {
         let clk = CountingClock::new(0);
-        let mut tb = TimeoutBody::new(PollCountingBody { polls: 0 }, cfg, &clk);
+        let mut tb = TimeoutBody::new(FnBody::new(|_| Ok::<_, core::convert::Infallible>(Some(BodyFrame::Data(b"chunk".as_slice())))), cfg, &clk);
         assert_eq!(tb.next_frame().unwrap(), Some(BodyFrame::Data(b"chunk".as_slice())));
         assert_eq!(tb.inner().polls, 1);
         clk.advance(Duration::from_secs(jump));
@@ -180,20 +165,6 @@ fn body_timeout_guard_and_timeout_body_no_std_and_clock_reads() {
     }
 
     // Final-chunk and mid-stream stall regressions: a stall during step 2 must be rejected immediately and latched.
-    struct StallOnStep2Body<'a>(&'a CountingClock, u8, Duration, &'static [&'static [u8]]);
-    impl Body for StallOnStep2Body<'_> {
-        type Data = &'static [u8];
-        type Trailers = ();
-        type Error = core::convert::Infallible;
-        fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
-            let idx = usize::from(self.1);
-            self.1 += 1;
-            if idx == 1 {
-                self.0.advance(self.2);
-            }
-            Ok(self.3.get(idx).copied().map(BodyFrame::Data))
-        }
-    }
     const SLOW_CHUNKS: &[&[u8]] = &[b"first", b"final-slow-chunk"];
     const OK_CHUNKS: &[&[u8]] = &[b"ok", b"ok", b"ok"];
     for (cfg, delay, chunks, expected) in [
@@ -203,7 +174,16 @@ fn body_timeout_guard_and_timeout_body_no_std_and_clock_reads() {
         (timeout_cfg(Some(5), Some(30), 0), 6, OK_CHUNKS, BodyTimeoutError::IdleTimeout),
     ] {
         let clk = CountingClock::new(0);
-        let mut tb = TimeoutBody::new(StallOnStep2Body(&clk, 0, Duration::from_secs(delay), chunks), cfg, &clk);
+        let mut tb = TimeoutBody::new(
+            FnBody::new(|idx| {
+                if idx == 1 {
+                    clk.advance(Duration::from_secs(delay));
+                }
+                Ok::<_, core::convert::Infallible>(chunks.get(idx).copied().map(BodyFrame::Data))
+            }),
+            cfg,
+            &clk,
+        );
         assert!(matches!(tb.next_frame().unwrap(), Some(BodyFrame::Data(d)) if d == chunks[0]));
         assert_eq!(tb.next_frame(), Err(TimeoutBodyError::Timeout(expected)));
         let latched_reads = clk.reads.get();
@@ -363,16 +343,6 @@ mod std_secure_tests {
         // TimeoutBody checks clock BEFORE polling inner body so stalled WouldBlock sockets always time out
         use core::time::Duration;
         use marbhttp_body_secure::timeout::{BodyTimeoutError, TimeoutBody, TimeoutBodyError};
-        struct StalledWouldBlockBody(usize);
-        impl Body for StalledWouldBlockBody {
-            type Data = &'static [u8];
-            type Trailers = ();
-            type Error = std::io::Error;
-            fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
-                self.0 += 1;
-                Err(std::io::Error::new(ErrorKind::WouldBlock, "stalled"))
-            }
-        }
         let base_t = BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_secs(10))).with_total_deadline(Some(Duration::from_secs(10))).with_min_bytes_per_sec(0);
         for (cfg, advance_ms, expected, check_polls) in [
             (base_t.with_idle_timeout(Some(Duration::from_millis(100))), 150, BodyTimeoutError::IdleTimeout, true),
@@ -380,12 +350,12 @@ mod std_secure_tests {
             (base_t.with_min_bytes_per_sec(1024).with_throughput_grace(Duration::from_millis(100)), 500, BodyTimeoutError::ThroughputTooLow, false),
         ] {
             let clk = super::CountingClock::new(0);
-            let mut tb = TimeoutBody::new(StalledWouldBlockBody(0), cfg, &clk);
+            let mut tb = TimeoutBody::new(super::FnBody::new(|_| Err(std::io::Error::new(ErrorKind::WouldBlock, "stalled"))), cfg, &clk);
             assert!(matches!(tb.next_frame(), Err(TimeoutBodyError::Body(ref e)) if e.kind() == ErrorKind::WouldBlock));
             clk.advance(Duration::from_millis(advance_ms));
             assert!(matches!(tb.next_frame(), Err(TimeoutBodyError::Timeout(e)) if e == expected));
             if check_polls {
-                assert_eq!(tb.inner().0, 1);
+                assert_eq!(tb.inner().polls, 1);
                 assert!(matches!(tb.next_frame(), Err(TimeoutBodyError::Timeout(e)) if e == expected));
             }
         }

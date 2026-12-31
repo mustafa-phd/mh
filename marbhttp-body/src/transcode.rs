@@ -97,12 +97,7 @@ pub struct AcceptEncoding {
     wildcard: Option<u16>,
 }
 
-impl Default for AcceptEncoding {
-    #[inline(always)]
-    fn default() -> Self {
-        Self::identity_only()
-    }
-}
+marbhttp_header_secure::impl_default!(AcceptEncoding => Self::identity_only());
 
 impl AcceptEncoding {
     /// Returns an `AcceptEncoding` accepting only `identity` (`q=1.0`).
@@ -254,21 +249,8 @@ pub fn is_compressible_content_type(content_type: &[u8]) -> bool {
         return !(sub.eq_ignore_ascii_case(b"woff") || sub.eq_ignore_ascii_case(b"woff2"));
     }
     if ty.eq_ignore_ascii_case(b"application") {
-        if sub.eq_ignore_ascii_case(b"octet-stream")
-            || sub.eq_ignore_ascii_case(b"pdf")
-            || sub.eq_ignore_ascii_case(b"zip")
-            || sub.eq_ignore_ascii_case(b"gzip")
-            || sub.eq_ignore_ascii_case(b"x-gzip")
-            || sub.eq_ignore_ascii_case(b"zstd")
-            || sub.eq_ignore_ascii_case(b"br")
-            || sub.eq_ignore_ascii_case(b"x-rar-compressed")
-            || sub.eq_ignore_ascii_case(b"x-7z-compressed")
-            || sub.eq_ignore_ascii_case(b"x-bzip2")
-            || sub.eq_ignore_ascii_case(b"x-xz")
-        {
-            return false;
-        }
-        return true;
+        const INCOMPRESSIBLE_APP: &[&[u8]] = &[b"octet-stream", b"pdf", b"zip", b"gzip", b"x-gzip", b"zstd", b"br", b"x-rar-compressed", b"x-7z-compressed", b"x-bzip2", b"x-xz"];
+        return !INCOMPRESSIBLE_APP.iter().any(|s| sub.eq_ignore_ascii_case(s));
     }
     true
 }
@@ -290,12 +272,7 @@ pub struct TranscodePolicy {
     pub preference: [ContentEncoding; 5],
 }
 
-impl Default for TranscodePolicy {
-    #[inline(always)]
-    fn default() -> Self {
-        Self::new()
-    }
-}
+marbhttp_header_secure::impl_default!(TranscodePolicy => Self::new());
 
 impl TranscodePolicy {
     /// Creates a new [`TranscodePolicy`] with sensible proxy defaults.
@@ -430,6 +407,9 @@ pub fn negotiate_transcoding(origin: ContentEncoding, accept_encoding: Option<&[
         Some(hdr) => AcceptEncoding::parse(hdr)?,
         None => AcceptEncoding::identity_only(),
     };
+    let plan = |target: ContentEncoding, action, vary, changed| {
+        Ok(TranscodePlan { origin, target, action, headers: HeaderUpdates { content_encoding: target.header_value(), add_vary_accept_encoding: vary, remove_content_length: changed, weaken_etag: changed } })
+    };
     if origin == ContentEncoding::Identity {
         let too_small = content_length.is_some_and(|n| n < policy.min_compress_bytes);
         let incompressible = policy.skip_incompressible_types && content_type.is_some_and(|ct| !is_compressible_content_type(ct));
@@ -437,62 +417,24 @@ pub fn negotiate_transcoding(origin: ContentEncoding, accept_encoding: Option<&[
             if !policy.allowed_client.allows(ContentEncoding::Identity) || !accept.accepts(ContentEncoding::Identity) {
                 return Err(CE::UnsupportedEncoding);
             }
-            return Ok(TranscodePlan {
-                origin,
-                target: ContentEncoding::Identity,
-                action: TranscodeAction::PassThrough(ContentEncoding::Identity),
-                headers: HeaderUpdates { content_encoding: None, add_vary_accept_encoding: false, remove_content_length: false, weaken_etag: false },
-            });
+            return plan(ContentEncoding::Identity, TranscodeAction::PassThrough(ContentEncoding::Identity), false, false);
         }
         let target = accept.select(&policy.preference, policy.allowed_client).ok_or(CE::UnsupportedEncoding)?;
-        if target == ContentEncoding::Identity {
-            return Ok(TranscodePlan {
-                origin,
-                target,
-                action: TranscodeAction::PassThrough(ContentEncoding::Identity),
-                headers: HeaderUpdates { content_encoding: None, add_vary_accept_encoding: true, remove_content_length: false, weaken_etag: false },
-            });
-        }
-        return Ok(TranscodePlan {
-            origin,
-            target,
-            action: TranscodeAction::Encode(target),
-            headers: HeaderUpdates { content_encoding: target.header_value(), add_vary_accept_encoding: true, remove_content_length: true, weaken_etag: true },
-        });
+        return if target == ContentEncoding::Identity { plan(target, TranscodeAction::PassThrough(ContentEncoding::Identity), true, false) } else { plan(target, TranscodeAction::Encode(target), true, true) };
     }
 
     // Origin is already compressed.
     if policy.prefer_pass_through && policy.allowed_client.allows(origin) && accept.accepts(origin) {
-        return Ok(TranscodePlan {
-            origin,
-            target: origin,
-            action: TranscodeAction::PassThrough(origin),
-            headers: HeaderUpdates { content_encoding: origin.header_value(), add_vary_accept_encoding: true, remove_content_length: false, weaken_etag: false },
-        });
+        return plan(origin, TranscodeAction::PassThrough(origin), true, false);
     }
     let target = accept.select(&policy.preference, policy.allowed_client).ok_or(CE::UnsupportedEncoding)?;
     if target == origin {
-        return Ok(TranscodePlan {
-            origin,
-            target,
-            action: TranscodeAction::PassThrough(origin),
-            headers: HeaderUpdates { content_encoding: origin.header_value(), add_vary_accept_encoding: true, remove_content_length: false, weaken_etag: false },
-        });
+        plan(target, TranscodeAction::PassThrough(origin), true, false)
+    } else if target == ContentEncoding::Identity {
+        plan(target, TranscodeAction::Decode(origin), true, true)
+    } else {
+        plan(target, TranscodeAction::Transcode { from: origin, to: target }, true, true)
     }
-    if target == ContentEncoding::Identity {
-        return Ok(TranscodePlan {
-            origin,
-            target,
-            action: TranscodeAction::Decode(origin),
-            headers: HeaderUpdates { content_encoding: None, add_vary_accept_encoding: true, remove_content_length: true, weaken_etag: true },
-        });
-    }
-    Ok(TranscodePlan {
-        origin,
-        target,
-        action: TranscodeAction::Transcode { from: origin, to: target },
-        headers: HeaderUpdates { content_encoding: target.header_value(), add_vary_accept_encoding: true, remove_content_length: true, weaken_etag: true },
-    })
 }
 
 #[cfg(feature = "alloc")]
@@ -527,20 +469,14 @@ mod alloc_transcode {
 
         /// Builds a [`ContentTranscoder`] from a negotiated [`TranscodePlan`] with explicit [`DecompressionGuardConfig`].
         pub fn from_plan_with_guard(plan: &TranscodePlan, level: CompressionLevel, guard: DecompressionGuardConfig) -> Result<Self, CE> {
-            let mode = match plan.action {
-                TranscodeAction::PassThrough(_) => TranscoderMode::PassThrough(IdentityCodec::new()),
-                TranscodeAction::Encode(to) => TranscoderMode::Encode(ContentEncodingEncoder::with_level(to, level)),
-                TranscodeAction::Decode(from) => {
+            match plan.action {
+                TranscodeAction::PassThrough(_) => Ok(Self { origin: plan.origin, target: plan.target, mode: TranscoderMode::PassThrough(IdentityCodec::new()) }),
+                TranscodeAction::Encode(to) => Ok(Self { origin: plan.origin, target: plan.target, mode: TranscoderMode::Encode(ContentEncodingEncoder::with_level(to, level)) }),
+                TranscodeAction::Decode(from) | TranscodeAction::Transcode { from, .. } => {
                     let dec = ContentEncodingDecoder::from_header(from.as_str().as_bytes())?;
-                    TranscoderMode::Decode(BoundedDecoder::new(dec, guard))
+                    Ok(Self::from_guarded_decoder(from, BoundedDecoder::new(dec, guard), plan.target, level))
                 }
-                TranscodeAction::Transcode { from, to } => {
-                    let dec = ContentEncodingDecoder::from_header(from.as_str().as_bytes())?;
-                    let enc = ContentEncodingEncoder::with_level(to, level);
-                    TranscoderMode::Pipeline { dec: BoundedDecoder::new(dec, guard), enc, mid: SpillBuf::new(), dec_done: false, err: None }
-                }
-            };
-            Ok(Self { origin: plan.origin, target: plan.target, mode })
+            }
         }
 
         /// Builds a [`ContentTranscoder`] directly from `from` and `to` encodings using default decompression limits.
@@ -599,20 +535,28 @@ mod alloc_transcode {
         }
     }
 
+    macro_rules! dispatch_transcoder {
+        ($mode:expr, $c:ident => $single:expr, $pipe_pat:pat => $pipe:expr) => {
+            match $mode {
+                TranscoderMode::PassThrough($c) => $single,
+                TranscoderMode::Encode($c) => $single,
+                TranscoderMode::Decode($c) => $single,
+                $pipe_pat => $pipe,
+            }
+        };
+    }
+
     impl StreamCodec for ContentTranscoder {
         fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
-            match &mut self.mode {
-                TranscoderMode::PassThrough(c) => c.process(input, output, is_eof),
-                TranscoderMode::Encode(c) => c.process(input, output, is_eof),
-                TranscoderMode::Decode(c) => c.process(input, output, is_eof),
+            dispatch_transcoder!(
+                &mut self.mode,
+                c => c.process(input, output, is_eof),
                 TranscoderMode::Pipeline { dec, enc, mid, dec_done, err } => {
                     if let Some(e) = *err {
                         return Err(e);
                     }
                     if enc.is_finished() {
-                        if !input.is_empty() {
-                            return Err(CE::AlreadyFinished);
-                        }
+                        marbhttp_header_secure::bail_if!(!input.is_empty(), CE::AlreadyFinished);
                         return Ok(CodecProgress { consumed: 0, produced: 0, finished: true });
                     }
                     let (mut in_pos, mut out_pos) = (0usize, 0usize);
@@ -654,14 +598,13 @@ mod alloc_transcode {
                         }
                     }
                 }
-            }
+            )
         }
 
         fn sync_flush(&mut self, output: &mut [u8]) -> Result<CodecProgress, CE> {
-            match &mut self.mode {
-                TranscoderMode::PassThrough(c) => c.sync_flush(output),
-                TranscoderMode::Encode(c) => c.sync_flush(output),
-                TranscoderMode::Decode(c) => c.sync_flush(output),
+            dispatch_transcoder!(
+                &mut self.mode,
+                c => c.sync_flush(output),
                 TranscoderMode::Pipeline { enc, mid, err, .. } => {
                     if let Some(e) = *err {
                         return Err(e);
@@ -678,24 +621,18 @@ mod alloc_transcode {
                     let fp = enc.sync_flush(&mut output[out_pos..]).inspect_err(|&e| *err = Some(e))?;
                     Ok(CodecProgress { consumed: 0, produced: out_pos + fp.produced, finished: fp.finished })
                 }
-            }
+            )
         }
 
         #[inline]
         fn is_finished(&self) -> bool {
-            match &self.mode {
-                TranscoderMode::PassThrough(c) => c.is_finished(),
-                TranscoderMode::Encode(c) => c.is_finished(),
-                TranscoderMode::Decode(c) => c.is_finished(),
-                TranscoderMode::Pipeline { enc, .. } => enc.is_finished(),
-            }
+            dispatch_transcoder!(&self.mode, c => c.is_finished(), TranscoderMode::Pipeline { enc, .. } => enc.is_finished())
         }
 
         fn reset(&mut self) {
-            match &mut self.mode {
-                TranscoderMode::PassThrough(c) => c.reset(),
-                TranscoderMode::Encode(c) => c.reset(),
-                TranscoderMode::Decode(c) => c.reset(),
+            dispatch_transcoder!(
+                &mut self.mode,
+                c => c.reset(),
                 TranscoderMode::Pipeline { dec, enc, mid, dec_done, err } => {
                     dec.reset();
                     enc.reset();
@@ -703,7 +640,7 @@ mod alloc_transcode {
                     *dec_done = false;
                     *err = None;
                 }
-            }
+            );
         }
     }
 
@@ -808,6 +745,27 @@ mod alloc_transcode {
                 },
             }
         }
+        #[inline(always)]
+        fn is_done_inner(&self) -> bool {
+            match &self.inner {
+                TranscodeBodyInner::PassThrough(b) => b.is_end_stream(),
+                TranscodeBodyInner::Coded(cb) => cb.is_done(),
+            }
+        }
+
+        #[inline(always)]
+        fn size_hint_inner(&self) -> SizeHint {
+            match &self.inner {
+                TranscodeBodyInner::PassThrough(b) => b.size_hint(),
+                TranscodeBodyInner::Coded(cb) => {
+                    if cb.is_done() {
+                        SizeHint::with_exact(0)
+                    } else {
+                        SizeHint::default()
+                    }
+                }
+            }
+        }
     }
 
     impl<B: Body> TranscodeBody<B, ContentTranscoder, 8192> {
@@ -839,26 +797,17 @@ mod alloc_transcode {
         type Error = <B::Error as crate::codec::CodecBodyErrorMap>::Error;
 
         fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
-            self.next_frame_fallible().map_err(|err| match err {
-                crate::codec::CodecBodyError::Inner(e) => <B::Error as crate::codec::CodecBodyErrorMap>::from_inner(e),
-                crate::codec::CodecBodyError::Codec(e) => <B::Error as crate::codec::CodecBodyErrorMap>::from_codec(e),
-            })
+            self.next_frame_fallible().map_err(crate::codec::CodecBody::<B, C, OUT>::map_body_err)
         }
 
         #[inline(always)]
         fn is_end_stream(&self) -> bool {
-            match &self.inner {
-                TranscodeBodyInner::PassThrough(b) => b.is_end_stream(),
-                TranscodeBodyInner::Coded(cb) => cb.is_end_stream(),
-            }
+            self.is_done_inner()
         }
 
         #[inline(always)]
         fn size_hint(&self) -> SizeHint {
-            match &self.inner {
-                TranscodeBodyInner::PassThrough(b) => b.size_hint(),
-                TranscodeBodyInner::Coded(cb) => cb.size_hint(),
-            }
+            self.size_hint_inner()
         }
     }
 
@@ -866,75 +815,7 @@ mod alloc_transcode {
     /// [`crate::codec::CodecBodyError<B::Error>`] for any inner body error type `B::Error`.
     pub struct FallibleTranscodeBody<B: Body, C = ContentTranscoder, const OUT: usize = 8192>(TranscodeBody<B, C, OUT>);
 
-    impl<B, C, const OUT: usize> core::fmt::Debug for FallibleTranscodeBody<B, C, OUT>
-    where
-        B: Body + core::fmt::Debug,
-        B::Data: core::fmt::Debug,
-        B::Trailers: core::fmt::Debug,
-        C: core::fmt::Debug,
-    {
-        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            f.debug_tuple("FallibleTranscodeBody").field(&self.0).finish()
-        }
-    }
-
-    impl<B: Body, C, const OUT: usize> FallibleTranscodeBody<B, C, OUT> {
-        /// Returns a shared reference to the underlying [`TranscodeBody`].
-        #[inline(always)]
-        pub const fn get_ref(&self) -> &TranscodeBody<B, C, OUT> {
-            &self.0
-        }
-
-        /// Returns a mutable reference to the underlying [`TranscodeBody`].
-        #[inline(always)]
-        pub const fn get_mut(&mut self) -> &mut TranscodeBody<B, C, OUT> {
-            &mut self.0
-        }
-
-        /// Unwraps and returns the underlying [`TranscodeBody`].
-        #[inline]
-        pub fn into_inner(self) -> TranscodeBody<B, C, OUT> {
-            self.0
-        }
-    }
-
-    impl<B, C, const OUT: usize> Body for FallibleTranscodeBody<B, C, OUT>
-    where
-        B: Body,
-        B::Data: AsRef<[u8]>,
-        C: StreamCodec,
-    {
-        type Data = TranscodeData<B::Data>;
-        type Trailers = B::Trailers;
-        type Error = crate::codec::CodecBodyError<B::Error>;
-
-        #[inline]
-        fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
-            self.0.next_frame_fallible()
-        }
-
-        #[inline(always)]
-        fn is_end_stream(&self) -> bool {
-            match &self.0.inner {
-                TranscodeBodyInner::PassThrough(b) => b.is_end_stream(),
-                TranscodeBodyInner::Coded(cb) => cb.is_done(),
-            }
-        }
-
-        #[inline(always)]
-        fn size_hint(&self) -> SizeHint {
-            match &self.0.inner {
-                TranscodeBodyInner::PassThrough(b) => b.size_hint(),
-                TranscodeBodyInner::Coded(cb) => {
-                    if cb.is_done() {
-                        SizeHint::with_exact(0)
-                    } else {
-                        SizeHint::default()
-                    }
-                }
-            }
-        }
-    }
+    crate::codec::inflate::impl_fallible_body_wrapper!(FallibleTranscodeBody, TranscodeBody, TranscodeData<B::Data>, TranscodeBody::is_done_inner, TranscodeBody::size_hint_inner);
 }
 
 #[cfg(feature = "alloc")]

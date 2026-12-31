@@ -3,10 +3,8 @@
 
 use crate::common;
 
-use common::{bidi_stream, cli, cli_cfg, drv_tr, feed_bidi_ok, feed_uni, feed_uni_ok, mk_req, req4, srv, srv_cfg};
-use marbhttp_h3::{
-    encode_h3_frame, encode_varint_vec, H3Config, H3Error, H3ErrorCode, H3Event, H3Frame, H3FrameHeader, H3QlogEvent, H3QlogObserver, H3QlogOwner, HeaderMap, QuicTransport, SliceSink, UniStreamType, MAX_VARINT,
-};
+use common::{bidi_stream, cli, cli_cfg, drv_tr, feed_bidi_ok, feed_uni, feed_uni_ok, mk_req, req4, srv, srv_cfg, MockTransport};
+use marbhttp_h3::{encode_h3_frame, encode_varint_vec, H3Config, H3Error, H3ErrorCode, H3Event, H3Frame, H3FrameHeader, H3QlogEvent, H3QlogObserver, H3QlogOwner, HeaderMap, SliceSink, UniStreamType, MAX_VARINT};
 use std::sync::{Arc, Mutex};
 
 fn uni_fin_bytes(uni_fin: &[(u64, Vec<u8>, bool)], id: u64) -> (Vec<u8>, bool) {
@@ -301,20 +299,6 @@ fn outbound_uni_stream_rejects_local_critical_stream_overwrite() {
 
 #[test]
 fn stats_64bit_counters_accumulate_past_4gib_without_wraparound() {
-    struct NoopTransport;
-    impl QuicTransport for NoopTransport {
-        type Error = ();
-        fn send_uni_stream(&mut self, _: u64, data: &[u8]) -> Result<usize, ()> {
-            Ok(data.len())
-        }
-        fn send_bidi_stream(&mut self, _: u64, data: &[u8], _: bool) -> Result<usize, ()> {
-            Ok(data.len())
-        }
-        fn close_connection(&mut self, _: H3ErrorCode, _: &[u8]) -> Result<(), ()> {
-            Ok(())
-        }
-    }
-
     const CHUNK_LEN: usize = 16 * 1024 * 1024; // 16 MiB
     const ITERS: u64 = 260; // 260 * 16 MiB = 4,362,076,160 > u32::MAX (4,294,967,295)
     let expected_bytes = (CHUNK_LEN as u64) * ITERS;
@@ -344,7 +328,7 @@ fn stats_64bit_counters_accumulate_past_4gib_without_wraparound() {
     assert_eq!((ss.data_bytes_recv, ss.frames_recv), (expected_bytes, 1 + ITERS));
 
     // 2. Outbound data_bytes_sent > 4 GiB via H3TransportDriver::send_data.
-    let (mut cli_d, mut tr) = (marbhttp_h3::H3TransportDriver::new(cli_cfg(cfg)), NoopTransport);
+    let (mut cli_d, mut tr) = (marbhttp_h3::H3TransportDriver::new(cli_cfg(cfg)), MockTransport::discard());
     cli_d.send_request(&mut tr, 0, &req4(b"POST", b"big.example", b"/upload"), None, false).unwrap();
     let payload = &data_frame[data_frame.len() - CHUNK_LEN..];
     for i in 0..ITERS {

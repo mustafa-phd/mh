@@ -118,7 +118,7 @@ fn is_valid_target_byte(b: u8) -> bool {
 fn target_stop_mask(w: u64) -> u64 {
     (((w.wrapping_sub(0x2121_2121_2121_2121) & !w) | w | w.wrapping_add(0x0101_0101_0101_0101)) & 0x8080_8080_8080_8080) | word_has_mask(w, b'<') | word_has_mask(w, b'>')
 }
-#[inline(always)]
+#[inline]
 fn is_valid_target(t: &[u8]) -> bool {
     if t.is_empty() {
         return false;
@@ -341,10 +341,7 @@ impl<'a> Link<'a> {
     #[doc = "Transactionally encodes this [`Link`] header value into `out`."]
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, LinkError> {
-        write_atomic(out, |s| {
-            s.try_extend_from_slice(self.raw)?;
-            Ok(())
-        })
+        crate::sink::write_atomic_slice(out, self.raw)
     }
 }
 

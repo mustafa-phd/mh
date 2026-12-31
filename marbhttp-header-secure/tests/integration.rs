@@ -1,6 +1,4 @@
 mod common;
-#[path = "common/enc.rs"]
-mod enc;
 
 #[path = "cases/browser_sec_and_cors.rs"]
 mod browser_sec_and_cors;
@@ -42,3 +40,5 @@ mod uri_cookie_sink;
 mod wave100_rfc_and_perf;
 #[path = "cases/wave101_early_data_altsvc_pool.rs"]
 mod wave101_early_data_altsvc_pool;
+#[path = "cases/wave110_vectored_pool_perf.rs"]
+mod wave110_vectored_pool_perf;

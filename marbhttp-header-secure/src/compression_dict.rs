@@ -23,8 +23,8 @@
 
 use crate::{
     base64, doc_err_enum, ensure,
-    sfv::{self, BareItem, InnerList, InnerListIter, ListMember, SfvError},
-    sink::write_atomic,
+    sfv::{self, BareItem, InnerList, InnerListIter, SfvError},
+    sink::{write_atomic, write_atomic_slice, write_separated, write_wrapped_slice},
     trim_ows, ByteSink, TypedHeaderName,
 };
 
@@ -70,11 +70,7 @@ impl<'a> Iterator for MatchDestIter<'a> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let it = self.inner.as_mut()?;
-        match it.next()?.bare {
-            BareItem::String(s) => Some(s),
-            _ => None,
-        }
+        self.inner.as_mut()?.next()?.bare.as_string()
     }
 }
 
@@ -129,34 +125,22 @@ impl<'a> UseAsDictionary<'a> {
             let Some(&first) = key.first() else {
                 continue;
             };
+            let bad = CompressionDictError::InvalidValue;
             match (key.len(), first) {
                 (2, b'i') if key == b"id" => {
-                    let ListMember::Item(sfv::Item { bare: BareItem::String(v), .. }) = member else {
-                        return Err(CompressionDictError::InvalidValue);
-                    };
+                    let v = member.as_bare().and_then(BareItem::as_string).ok_or(bad)?;
                     ensure!(v.len() <= MAX_DICTIONARY_ID_LEN, CompressionDictError::IdTooLong);
                     id = Some(v);
                 }
-                (4, b't') if key == b"type" => {
-                    let ListMember::Item(sfv::Item { bare: BareItem::Token(t), .. }) = member else {
-                        return Err(CompressionDictError::InvalidValue);
-                    };
-                    dict_type = Some(t);
-                }
+                (4, b't') if key == b"type" => dict_type = Some(member.as_bare().and_then(BareItem::as_token).ok_or(bad)?),
                 (5, b'm') if key == b"match" => {
-                    let ListMember::Item(sfv::Item { bare: BareItem::String(v), .. }) = member else {
-                        return Err(CompressionDictError::InvalidValue);
-                    };
-                    ensure!(!v.is_empty(), CompressionDictError::InvalidValue);
+                    let v = member.as_bare().and_then(BareItem::as_string).ok_or(bad)?;
+                    ensure!(!v.is_empty(), bad);
                     match_pattern = Some(v);
                 }
                 (10, b'm') if key == b"match-dest" => {
-                    let ListMember::InnerList(list) = member else {
-                        return Err(CompressionDictError::InvalidValue);
-                    };
-                    for item in list.iter() {
-                        ensure!(matches!(item.bare, BareItem::String(_)), CompressionDictError::InvalidValue);
-                    }
+                    let list = member.as_inner_list().ok_or(bad)?;
+                    ensure!(sfv::is_string_inner_list(list), bad);
                     match_dest = Some(list);
                 }
                 _ => {}
@@ -181,12 +165,10 @@ impl<'a> UseAsDictionary<'a> {
             let _ = sfv::encode_item(BareItem::String(self.match_pattern), &[], s)?;
             if let Some(list) = self.match_dest {
                 s.try_extend_from_slice(b", match-dest=(")?;
-                for (idx, item) in list.iter().enumerate() {
-                    if idx > 0 {
-                        s.try_push(b' ')?;
-                    }
-                    let _ = item.encode_parsed(s)?;
-                }
+                write_separated(s, list.iter(), b" ", |item, dst| {
+                    let _ = item.encode_parsed(dst)?;
+                    Ok::<(), CompressionDictError>(())
+                })?;
                 s.try_push(b')')?;
             }
             if let Some(id) = self.id {
@@ -220,10 +202,7 @@ impl<'a> AvailableDictionary<'a> {
     pub fn parse(input: &'a [u8]) -> Result<Self, CompressionDictError> {
         let s = trim_ows(input);
         ensure!(!s.is_empty(), CompressionDictError::Empty);
-        let item = sfv::parse_item(s)?;
-        let BareItem::ByteSequence(b64) = item.bare else {
-            return Err(CompressionDictError::InvalidValue);
-        };
+        let b64 = sfv::parse_item(s)?.bare.as_byte_seq().ok_or(CompressionDictError::InvalidValue)?;
         let pad = base64::pad_len(b64).ok_or(CompressionDictError::InvalidValue)?;
         let decoded_len = (b64.len() / 4).saturating_mul(3).saturating_sub(pad);
         ensure!(decoded_len == 32, CompressionDictError::InvalidHashLength);
@@ -246,7 +225,7 @@ impl<'a> AvailableDictionary<'a> {
         buf[0] = b':';
         let n = base64::encode_standard(hash, &mut buf[1..45]);
         buf[1 + n] = b':';
-        write_atomic(out, |s| Ok(s.try_extend_from_slice(&buf[..n + 2])?))
+        write_atomic_slice(out, &buf[..n + 2])
     }
 
     /// Transactionally encodes this validated `Available-Dictionary` header into `out`.
@@ -255,14 +234,7 @@ impl<'a> AvailableDictionary<'a> {
         ensure!(base64::is_valid_standard(self.hash_b64, true), CompressionDictError::InvalidValue);
         let pad = base64::pad_len(self.hash_b64).ok_or(CompressionDictError::InvalidValue)?;
         ensure!((self.hash_b64.len() / 4).saturating_mul(3).saturating_sub(pad) == 32, CompressionDictError::InvalidHashLength);
-        if out.is_unbounded() {
-            out.reserve(self.hash_b64.len().saturating_add(2));
-        }
-        write_atomic(out, |s| {
-            s.try_push(b':')?;
-            s.try_extend_from_slice(self.hash_b64)?;
-            Ok(s.try_push(b':')?)
-        })
+        write_wrapped_slice(out, b':', self.hash_b64, b':')
     }
 }
 
@@ -284,10 +256,7 @@ impl<'a> DictionaryId<'a> {
     pub fn parse(input: &'a [u8]) -> Result<Self, CompressionDictError> {
         let s = trim_ows(input);
         ensure!(!s.is_empty(), CompressionDictError::Empty);
-        let item = sfv::parse_item(s)?;
-        let BareItem::String(id) = item.bare else {
-            return Err(CompressionDictError::InvalidValue);
-        };
+        let id = sfv::parse_item(s)?.bare.as_string().ok_or(CompressionDictError::InvalidValue)?;
         ensure!(id.len() <= MAX_DICTIONARY_ID_LEN, CompressionDictError::IdTooLong);
         Ok(Self { id })
     }

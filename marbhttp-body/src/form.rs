@@ -146,28 +146,30 @@ fn decode_esc_byte(raw: &[u8], i: &mut usize, strict: bool) -> Result<u8, FE> {
     *i += 1;
     Ok(b'%')
 }
+#[inline(always)]
+fn form_decode_into_sink<S: ByteSink + ?Sized>(raw: &[u8], mut i: usize, s: &mut S, strict_percent: bool) -> Result<(), FE> {
+    if i > 0 {
+        s.try_extend_from_slice(&raw[..i])?;
+    }
+    while i < raw.len() {
+        if raw[i] == b'+' || raw[i] == b'%' {
+            let b = decode_esc_byte(raw, &mut i, strict_percent)?;
+            s.try_push(b)?;
+        } else {
+            let start = i;
+            i = next_form_run(raw, i);
+            s.try_extend_from_slice(&raw[start..i])?;
+        }
+    }
+    Ok(())
+}
 #[cold]
 #[inline(never)]
-fn form_decode_into_fallback(raw: &[u8], mut i: usize, out: &mut dyn ByteSink, strict_percent: bool) -> Result<usize, FE> {
+fn form_decode_into_fallback(raw: &[u8], i: usize, out: &mut dyn ByteSink, strict_percent: bool) -> Result<usize, FE> {
     if out.is_unbounded() {
         out.reserve(raw.len());
     }
-    write_atomic(out, |s| {
-        if i > 0 {
-            s.try_extend_from_slice(&raw[..i])?;
-        }
-        while i < raw.len() {
-            if raw[i] == b'+' || raw[i] == b'%' {
-                let b = decode_esc_byte(raw, &mut i, strict_percent)?;
-                s.try_push(b)?;
-            } else {
-                let start = i;
-                i = next_form_run(raw, i);
-                s.try_extend_from_slice(&raw[start..i])?;
-            }
-        }
-        Ok(())
-    })
+    write_atomic(out, |s| form_decode_into_sink(raw, i, s, strict_percent))
 }
 #[doc = "Decodes one `application/x-www-form-urlencoded` field component (`+` -> `0x20`, `%XX` via O(1) LUT) into `out`, returning bytes written."]
 #[inline]
@@ -212,25 +214,9 @@ pub fn form_decode_into<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S, strict_pe
     }
     if out.is_unbounded() {
         out.reserve(raw.len());
-        if i > 0 {
-            out.try_extend_from_slice(&raw[..i])?;
-        }
-        while i < raw.len() {
-            if raw[i] == b'+' || raw[i] == b'%' {
-                match decode_esc_byte(raw, &mut i, strict_percent) {
-                    Ok(b) => {
-                        out.try_push(b)?;
-                    }
-                    Err(e) => {
-                        out.truncate(base);
-                        return Err(e);
-                    }
-                }
-            } else {
-                let start = i;
-                i = next_form_run(raw, i);
-                out.try_extend_from_slice(&raw[start..i])?;
-            }
+        if let Err(e) = form_decode_into_sink(raw, i, out, strict_percent) {
+            out.truncate(base);
+            return Err(e);
         }
         return Ok(out.len() - base);
     }
@@ -807,18 +793,23 @@ impl<P: FormEncodePolicy> FormEncoder<P> {
         } else {
             u64::MAX
         };
+        #[inline(always)]
+        fn write_raw_field<S2: ByteSink + ?Sized>(need_amp: bool, name: &[u8], value: &[u8], total: usize, out: &mut S2) -> Result<(), FE> {
+            out.reserve(total);
+            if need_amp {
+                out.try_push(b'&')?;
+            }
+            out.try_extend_from_slice(name)?;
+            out.try_push(b'=')?;
+            out.try_extend_from_slice(value)?;
+            Ok(())
+        }
         let ((reject_nul, require_utf8), (nf, vf)) = (cfg.map_or((false, false), |c| (c.reject_nul, c.require_utf8)), (find_form_unsafe(name), find_form_unsafe(value)));
         if nf == name.len() && vf == value.len() {
             let total = base.checked_add(name.len()).and_then(|n| n.checked_add(value.len())).ok_or(FE::SinkOverflow)?;
             bail_if!(CHECK && (total as u64) > rem_budget, FE::TotalBytesTooLarge);
             if out.is_unbounded() {
-                out.reserve(total);
-                if need_amp {
-                    out.try_push(b'&')?;
-                }
-                out.try_extend_from_slice(name)?;
-                out.try_push(b'=')?;
-                out.try_extend_from_slice(value)?;
+                write_raw_field(need_amp, name, value, total, out)?;
                 (self.fields_written, self.wire_written) = (self.fields_written + 1, self.wire_written.saturating_add(total as u64));
                 return Ok(total);
             }
@@ -839,14 +830,7 @@ impl<P: FormEncodePolicy> FormEncoder<P> {
         }
         let n = write_atomic(out, |out| -> Result<(), FE> {
             if nf == name.len() && vf == value.len() {
-                out.reserve(base + name.len() + value.len());
-                if need_amp {
-                    out.try_push(b'&')?;
-                }
-                out.try_extend_from_slice(name)?;
-                out.try_push(b'=')?;
-                out.try_extend_from_slice(value)?;
-                return Ok(());
+                return write_raw_field(need_amp, name, value, base + name.len() + value.len(), out);
             }
             let (start, est) = (out.len(), base.saturating_add(name.len()).saturating_add(value.len()).saturating_add((name.len() - nf).saturating_add(value.len() - vf).saturating_mul(2).min(4096)));
             out.reserve(if CHECK { est.min(rem_budget.min(usize::MAX as u64) as usize) } else { est });

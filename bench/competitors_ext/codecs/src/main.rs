@@ -128,107 +128,148 @@ fn bench_marb_pair<E: StreamCodec, D: StreamCodec>(codec_name: &'static str, pay
 }
 
 #[cfg(any(feature = "flate2-rust", feature = "flate2-zlib-ng"))]
+fn run_flate2_compress(comp: &mut flate2::Compress, input: &[u8], out: &mut [u8]) -> usize {
+    comp.reset();
+    let mut in_pos = 0usize;
+    let mut out_pos = 0usize;
+    loop {
+        let before_in = comp.total_in() as usize;
+        let before_out = comp.total_out() as usize;
+        let status = comp.compress(&input[in_pos..], &mut out[out_pos..], flate2::FlushCompress::Finish).expect("flate2 compress");
+        in_pos += (comp.total_in() as usize) - before_in;
+        out_pos += (comp.total_out() as usize) - before_out;
+        match status {
+            flate2::Status::StreamEnd => {
+                assert_eq!(in_pos, input.len());
+                return out_pos;
+            }
+            flate2::Status::Ok | flate2::Status::BufError => {
+                assert!(out_pos < out.len(), "flate2 compress output buffer too small");
+            }
+        }
+    }
+}
+
+#[cfg(any(feature = "flate2-rust", feature = "flate2-zlib-ng"))]
+fn run_flate2_decompress(decomp: &mut flate2::Decompress, zlib_header: bool, input: &[u8], out: &mut [u8]) -> usize {
+    decomp.reset(zlib_header);
+    let mut in_pos = 0usize;
+    let mut out_pos = 0usize;
+    loop {
+        let before_in = decomp.total_in() as usize;
+        let before_out = decomp.total_out() as usize;
+        let status = decomp.decompress(&input[in_pos..], &mut out[out_pos..], flate2::FlushDecompress::Finish).expect("flate2 decompress");
+        in_pos += (decomp.total_in() as usize) - before_in;
+        out_pos += (decomp.total_out() as usize) - before_out;
+        match status {
+            flate2::Status::StreamEnd => return out_pos,
+            flate2::Status::Ok | flate2::Status::BufError => {
+                assert!(out_pos < out.len(), "flate2 decompress output buffer too small");
+            }
+        }
+    }
+}
+
+#[cfg(any(feature = "flate2-rust", feature = "flate2-zlib-ng"))]
 fn bench_flate2_suite(payload: &[u8], iters: usize, rows: &mut Vec<Row>) {
-    use flate2::read::{DeflateDecoder as FDefDec, GzDecoder as FGzDec, ZlibDecoder as FZlibDec};
-    use flate2::write::{DeflateEncoder as FDefEnc, GzEncoder as FGzEnc, ZlibEncoder as FZlibEnc};
-    use flate2::Compression;
-    use std::io::{Read, Write};
+    use flate2::{Compress, Compression, Crc, Decompress};
+
+    const GZIP_HEADER: [u8; 10] = [0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff];
 
     let engine = if cfg!(feature = "flate2-zlib-ng") { "flate2-zlib-ng" } else { "flate2-rust" };
-    let mut comp = Vec::with_capacity(payload.len());
-    let mut decomp = Vec::with_capacity(payload.len());
+    let mut comp_buf = vec![0u8; payload.len().saturating_mul(2).max(1024)];
+    let mut decomp_buf = vec![0u8; payload.len().saturating_add(1024)];
 
-    // Deflate
-    let (clen, ens, emib) = measure_op(iters, payload.len(), || {
-        comp.clear();
-        let mut e = FDefEnc::new(&mut comp, Compression::default());
-        e.write_all(black_box(payload)).expect("flate2 deflate enc");
-        e.finish().expect("flate2 deflate finish");
-        comp.len()
-    });
-    let wire = comp.clone();
-    let (_, dns, dmib) = measure_op(iters, payload.len(), || {
-        decomp.clear();
-        let mut d = FDefDec::new(black_box(wire.as_slice()));
-        d.read_to_end(&mut decomp).expect("flate2 deflate dec")
-    });
-    assert_eq!(decomp.as_slice(), payload);
+    // Deflate (raw RFC 1951)
+    let mut raw_comp = Compress::new(Compression::default(), false);
+    let mut raw_decomp = Decompress::new(false);
+    let (clen, ens, emib) = measure_op(iters, payload.len(), || run_flate2_compress(&mut raw_comp, black_box(payload), &mut comp_buf));
+    let wire = comp_buf[..clen].to_vec();
+    let (dlen, dns, dmib) = measure_op(iters, payload.len(), || run_flate2_decompress(&mut raw_decomp, false, black_box(&wire), &mut decomp_buf));
+    assert_eq!(&decomp_buf[..dlen], payload);
     rows.push(Row { codec: "deflate", engine, direction: "encode", size_bytes: payload.len(), compressed_bytes: clen, ns_per_iter: ens, mib_per_s: emib });
     rows.push(Row { codec: "deflate", engine, direction: "decode", size_bytes: payload.len(), compressed_bytes: clen, ns_per_iter: dns, mib_per_s: dmib });
 
-    // Zlib
-    let (clen, ens, emib) = measure_op(iters, payload.len(), || {
-        comp.clear();
-        let mut e = FZlibEnc::new(&mut comp, Compression::default());
-        e.write_all(black_box(payload)).expect("flate2 zlib enc");
-        e.finish().expect("flate2 zlib finish");
-        comp.len()
-    });
-    let wire = comp.clone();
-    let (_, dns, dmib) = measure_op(iters, payload.len(), || {
-        decomp.clear();
-        let mut d = FZlibDec::new(black_box(wire.as_slice()));
-        d.read_to_end(&mut decomp).expect("flate2 zlib dec")
-    });
-    assert_eq!(decomp.as_slice(), payload);
+    // Zlib (RFC 1950)
+    let mut zlib_comp = Compress::new(Compression::default(), true);
+    let mut zlib_decomp = Decompress::new(true);
+    let (clen, ens, emib) = measure_op(iters, payload.len(), || run_flate2_compress(&mut zlib_comp, black_box(payload), &mut comp_buf));
+    let wire = comp_buf[..clen].to_vec();
+    let (dlen, dns, dmib) = measure_op(iters, payload.len(), || run_flate2_decompress(&mut zlib_decomp, true, black_box(&wire), &mut decomp_buf));
+    assert_eq!(&decomp_buf[..dlen], payload);
     rows.push(Row { codec: "zlib", engine, direction: "encode", size_bytes: payload.len(), compressed_bytes: clen, ns_per_iter: ens, mib_per_s: emib });
     rows.push(Row { codec: "zlib", engine, direction: "decode", size_bytes: payload.len(), compressed_bytes: clen, ns_per_iter: dns, mib_per_s: dmib });
 
-    // Gzip
+    // Gzip (RFC 1952 header + raw deflate + CRC32/ISIZE trailer with resettable Crc)
+    let mut crc = Crc::new();
     let (clen, ens, emib) = measure_op(iters, payload.len(), || {
-        comp.clear();
-        let mut e = FGzEnc::new(&mut comp, Compression::default());
-        e.write_all(black_box(payload)).expect("flate2 gzip enc");
-        e.finish().expect("flate2 gzip finish");
-        comp.len()
+        let input = black_box(payload);
+        comp_buf[..GZIP_HEADER.len()].copy_from_slice(&GZIP_HEADER);
+        let def_len = run_flate2_compress(&mut raw_comp, input, &mut comp_buf[GZIP_HEADER.len()..]);
+        crc.reset();
+        crc.update(input);
+        let trailer_pos = GZIP_HEADER.len() + def_len;
+        comp_buf[trailer_pos..trailer_pos + 4].copy_from_slice(&crc.sum().to_le_bytes());
+        comp_buf[trailer_pos + 4..trailer_pos + 8].copy_from_slice(&(input.len() as u32).to_le_bytes());
+        trailer_pos + 8
     });
-    let wire = comp.clone();
-    let (_, dns, dmib) = measure_op(iters, payload.len(), || {
-        decomp.clear();
-        let mut d = FGzDec::new(black_box(wire.as_slice()));
-        d.read_to_end(&mut decomp).expect("flate2 gzip dec")
+    let wire = comp_buf[..clen].to_vec();
+    let (dlen, dns, dmib) = measure_op(iters, payload.len(), || {
+        let frame = black_box(wire.as_slice());
+        assert!(frame.len() >= 18 && frame[0] == 0x1f && frame[1] == 0x8b && frame[2] == 0x08 && frame[3] == 0x00, "invalid gzip header");
+        let trailer_pos = frame.len() - 8;
+        let out_len = run_flate2_decompress(&mut raw_decomp, false, &frame[10..trailer_pos], &mut decomp_buf);
+        crc.reset();
+        crc.update(&decomp_buf[..out_len]);
+        let expected_crc = u32::from_le_bytes([frame[trailer_pos], frame[trailer_pos + 1], frame[trailer_pos + 2], frame[trailer_pos + 3]]);
+        let expected_isize = u32::from_le_bytes([frame[trailer_pos + 4], frame[trailer_pos + 5], frame[trailer_pos + 6], frame[trailer_pos + 7]]);
+        assert_eq!(crc.sum(), expected_crc, "gzip crc32 mismatch");
+        assert_eq!(out_len as u32, expected_isize, "gzip isize mismatch");
+        out_len
     });
-    assert_eq!(decomp.as_slice(), payload);
+    assert_eq!(&decomp_buf[..dlen], payload);
     rows.push(Row { codec: "gzip", engine, direction: "encode", size_bytes: payload.len(), compressed_bytes: clen, ns_per_iter: ens, mib_per_s: emib });
     rows.push(Row { codec: "gzip", engine, direction: "decode", size_bytes: payload.len(), compressed_bytes: clen, ns_per_iter: dns, mib_per_s: dmib });
 }
 
 #[cfg(feature = "zstd-ext")]
 fn bench_zstd_ext(payload: &[u8], iters: usize, rows: &mut Vec<Row>) {
-    let mut wire = Vec::new();
-    let (clen, ens, emib) = measure_op(iters, payload.len(), || {
-        wire = zstd::bulk::compress(black_box(payload), 3).expect("zstd compress");
-        wire.len()
-    });
-    let mut out = Vec::new();
-    let (_, dns, dmib) = measure_op(iters, payload.len(), || {
-        out = zstd::bulk::decompress(black_box(&wire), payload.len() + 1024).expect("zstd decompress");
-        out.len()
-    });
-    assert_eq!(out.as_slice(), payload);
+    let mut compressor = zstd::bulk::Compressor::new(3).expect("zstd compressor");
+    let mut decompressor = zstd::bulk::Decompressor::new().expect("zstd decompressor");
+    let mut comp_buf = vec![0u8; payload.len().saturating_mul(2).max(1024)];
+    let mut decomp_buf = vec![0u8; payload.len().saturating_add(1024)];
+
+    let (clen, ens, emib) = measure_op(iters, payload.len(), || compressor.compress_to_buffer(black_box(payload), &mut comp_buf).expect("zstd compress"));
+    let wire = comp_buf[..clen].to_vec();
+    let (dlen, dns, dmib) = measure_op(iters, payload.len(), || decompressor.decompress_to_buffer(black_box(&wire), &mut decomp_buf).expect("zstd decompress"));
+    assert_eq!(&decomp_buf[..dlen], payload);
     rows.push(Row { codec: "zstd", engine: "zstd-c", direction: "encode", size_bytes: payload.len(), compressed_bytes: clen, ns_per_iter: ens, mib_per_s: emib });
     rows.push(Row { codec: "zstd", engine: "zstd-c", direction: "decode", size_bytes: payload.len(), compressed_bytes: clen, ns_per_iter: dns, mib_per_s: dmib });
 }
 
 #[cfg(feature = "brotli-ext")]
 fn bench_brotli_ext(payload: &[u8], iters: usize, rows: &mut Vec<Row>) {
-    use std::io::{Read, Write};
-    let mut comp = Vec::with_capacity(payload.len());
+    use std::io::Cursor;
+
+    let params = brotli::enc::BrotliEncoderParams { quality: 4, lgwin: 22, size_hint: payload.len(), ..Default::default() };
+
+    let mut comp_buf = Vec::with_capacity(payload.len().saturating_mul(2).max(1024));
+    let mut decomp_buf = Vec::with_capacity(payload.len().saturating_add(1024));
+
     let (clen, ens, emib) = measure_op(iters, payload.len(), || {
-        comp.clear();
-        let mut w = brotli::CompressorWriter::new(&mut comp, 4096, 4, 22);
-        w.write_all(black_box(payload)).expect("brotli enc");
-        drop(w);
-        comp.len()
+        comp_buf.clear();
+        let mut reader = Cursor::new(black_box(payload));
+        brotli::BrotliCompress(&mut reader, &mut comp_buf, &params).expect("brotli enc");
+        comp_buf.len()
     });
-    let wire = comp.clone();
-    let mut decomp = Vec::with_capacity(payload.len());
-    let (_, dns, dmib) = measure_op(iters, payload.len(), || {
-        decomp.clear();
-        let mut r = brotli::Decompressor::new(black_box(wire.as_slice()), 4096);
-        r.read_to_end(&mut decomp).expect("brotli dec")
+    let wire = comp_buf.clone();
+    let (dlen, dns, dmib) = measure_op(iters, payload.len(), || {
+        decomp_buf.clear();
+        let mut reader = Cursor::new(black_box(wire.as_slice()));
+        brotli::BrotliDecompress(&mut reader, &mut decomp_buf).expect("brotli dec");
+        decomp_buf.len()
     });
-    assert_eq!(decomp.as_slice(), payload);
+    assert_eq!(&decomp_buf[..dlen], payload);
     rows.push(Row { codec: "brotli", engine: "brotli-rs", direction: "encode", size_bytes: payload.len(), compressed_bytes: clen, ns_per_iter: ens, mib_per_s: emib });
     rows.push(Row { codec: "brotli", engine: "brotli-rs", direction: "decode", size_bytes: payload.len(), compressed_bytes: clen, ns_per_iter: dns, mib_per_s: dmib });
 }
@@ -257,12 +298,21 @@ fn main() -> ExitCode {
     let mut corpus = CorpusKind::Json;
     let mut self_test = false;
     let mut iters_set = false;
+    let mut dump_corpus_dir: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--json" => fmt = OutputFmt::Json,
             "--tsv" => fmt = OutputFmt::Tsv,
             "--self-test" => self_test = true,
+            "--dump-corpus" => {
+                if let Some(dir) = args.next() {
+                    dump_corpus_dir = Some(dir);
+                } else {
+                    eprintln!("missing value for --dump-corpus");
+                    return ExitCode::FAILURE;
+                }
+            }
             "--corpus" => match args.next().as_deref() {
                 Some("json") => corpus = CorpusKind::Json,
                 Some("web") => corpus = CorpusKind::Web,
@@ -282,7 +332,7 @@ fn main() -> ExitCode {
                 }
             }
             "-h" | "--help" => {
-                println!("Usage: codecs-ext-bench [--iters N] [--corpus json|web|mixed] [--self-test] [--json | --tsv]");
+                println!("Usage: codecs-ext-bench [--iters N] [--corpus json|web|mixed] [--dump-corpus DIR] [--self-test] [--json | --tsv]");
                 return ExitCode::SUCCESS;
             }
             other => {
@@ -290,6 +340,22 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+    }
+    if let Some(dir) = dump_corpus_dir {
+        let out_dir = std::path::Path::new(&dir);
+        if let Err(e) = std::fs::create_dir_all(out_dir) {
+            eprintln!("failed to create corpus dir {}: {e}", out_dir.display());
+            return ExitCode::FAILURE;
+        }
+        for &size in &[4096usize, 65_536usize] {
+            let payload = make_payload(size, corpus);
+            let path = out_dir.join(format!("payload_{size}.bin"));
+            if let Err(e) = std::fs::write(&path, &payload) {
+                eprintln!("failed to write {}: {e}", path.display());
+                return ExitCode::FAILURE;
+            }
+        }
+        return ExitCode::SUCCESS;
     }
     if self_test && !iters_set {
         iters = 4;

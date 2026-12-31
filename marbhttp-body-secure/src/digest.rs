@@ -18,8 +18,6 @@
 //! assert_eq!(Sha256::digest(b"hello").len(), 32);
 //! ```
 
-use core::fmt;
-
 use marbhttp_body::body::{Body, BodyFrame, NextFrame};
 use marbhttp_body::digest::{BodyDigestHasher, DigestAlgorithm, DigestAlgorithms};
 use marbhttp_body::SizeHint;
@@ -173,43 +171,39 @@ pub enum VerifyDigestBodyError<E> {
     Digest(DigestVerifyError),
 }
 
-impl<E: fmt::Display> fmt::Display for VerifyDigestBodyError<E> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Inner(e) => fmt::Display::fmt(e, f),
-            Self::Digest(e) => fmt::Display::fmt(e, f),
+marbhttp_body::impl_two_variant_error!(VerifyDigestBodyError, Inner, Digest(DigestVerifyError));
+marbhttp_body::impl_fallible_codec_body_err!(<E> VerifyDigestBodyError<E>);
+
+macro_rules! impl_verify_digest_common {
+    ($name:ident<$t:ident>, $noun:literal, $bytes:literal) => {
+        impl<$t> $name<$t> {
+            #[doc = concat!("Wraps `inner` and validates ", $bytes, " against a parsed RFC 9530 `Content-Digest` header.")]
+            #[inline]
+            pub fn from_content_digest(inner: $t, header: &ContentDigest<'_>) -> Result<Self, DigestVerifyError> {
+                Ok(Self::new(inner, DigestVerifier::from_content_digest(header)?))
+            }
+            #[doc = concat!("Wraps `inner` and validates ", $bytes, " against a parsed RFC 9530 `Repr-Digest` header.")]
+            #[inline]
+            pub fn from_repr_digest(inner: $t, header: &ReprDigest<'_>) -> Result<Self, DigestVerifyError> {
+                Ok(Self::new(inner, DigestVerifier::from_repr_digest(header)?))
+            }
+            #[doc = concat!("Returns a shared reference to the underlying ", $noun, ".")]
+            #[inline(always)]
+            pub const fn inner(&self) -> &$t {
+                &self.inner
+            }
+            #[doc = concat!("Returns a mutable reference to the underlying ", $noun, ".")]
+            #[inline(always)]
+            pub const fn inner_mut(&mut self) -> &mut $t {
+                &mut self.inner
+            }
+            #[doc = concat!("Consumes this adapter and returns the underlying ", $noun, ".")]
+            #[inline(always)]
+            pub fn into_inner(self) -> $t {
+                self.inner
+            }
         }
-    }
-}
-
-impl<E: core::error::Error + 'static> core::error::Error for VerifyDigestBodyError<E> {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        match self {
-            Self::Inner(e) => Some(e),
-            Self::Digest(e) => Some(e),
-        }
-    }
-}
-
-impl<E> From<DigestVerifyError> for VerifyDigestBodyError<E> {
-    #[inline(always)]
-    fn from(e: DigestVerifyError) -> Self {
-        Self::Digest(e)
-    }
-}
-
-impl<E> marbhttp_body::codec::CodecBodyErrorMap for VerifyDigestBodyError<E> {
-    type Error = marbhttp_body::codec::CodecBodyError<Self>;
-
-    #[inline(always)]
-    fn from_inner(err: Self) -> Self::Error {
-        marbhttp_body::codec::CodecBodyError::Inner(err)
-    }
-
-    #[inline(always)]
-    fn from_codec(err: marbhttp_body::codec::CodecError) -> Self::Error {
-        marbhttp_body::codec::CodecBodyError::Codec(err)
-    }
+    };
 }
 
 /// Streaming, `no_std` [`Body`] combinator verifying streamed data chunks in constant time against
@@ -228,37 +222,8 @@ impl<B> VerifyDigestBody<B> {
     pub const fn new(inner: B, verifier: DigestVerifier) -> Self {
         Self { inner, verifier: Some(verifier), done: false, latched_err: None }
     }
-
-    /// Wraps `inner` and validates streamed bytes against a parsed RFC 9530 `Content-Digest` header.
-    #[inline]
-    pub fn from_content_digest(inner: B, header: &ContentDigest<'_>) -> Result<Self, DigestVerifyError> {
-        Ok(Self::new(inner, DigestVerifier::from_content_digest(header)?))
-    }
-
-    /// Wraps `inner` and validates streamed bytes against a parsed RFC 9530 `Repr-Digest` header.
-    #[inline]
-    pub fn from_repr_digest(inner: B, header: &ReprDigest<'_>) -> Result<Self, DigestVerifyError> {
-        Ok(Self::new(inner, DigestVerifier::from_repr_digest(header)?))
-    }
-
-    /// Returns a shared reference to the wrapped body.
-    #[inline(always)]
-    pub const fn inner(&self) -> &B {
-        &self.inner
-    }
-
-    /// Returns a mutable reference to the wrapped body.
-    #[inline(always)]
-    pub const fn inner_mut(&mut self) -> &mut B {
-        &mut self.inner
-    }
-
-    /// Consumes this combinator and returns the wrapped body.
-    #[inline(always)]
-    pub fn into_inner(self) -> B {
-        self.inner
-    }
 }
+impl_verify_digest_common!(VerifyDigestBody<B>, "body", "streamed bytes");
 
 impl<B> Body for VerifyDigestBody<B>
 where
@@ -336,35 +301,36 @@ impl<R> VerifyDigestReader<R> {
     pub const fn new(inner: R, verifier: DigestVerifier) -> Self {
         Self { inner, verifier: Some(verifier), latched_err: None }
     }
+}
+#[cfg(feature = "std")]
+impl_verify_digest_common!(VerifyDigestReader<R>, "reader", "read bytes");
 
-    /// Wraps `inner` and validates read bytes against a parsed RFC 9530 `Content-Digest` header.
-    #[inline]
-    pub fn from_content_digest(inner: R, header: &ContentDigest<'_>) -> Result<Self, DigestVerifyError> {
-        Ok(Self::new(inner, DigestVerifier::from_content_digest(header)?))
-    }
-
-    /// Wraps `inner` and validates read bytes against a parsed RFC 9530 `Repr-Digest` header.
-    #[inline]
-    pub fn from_repr_digest(inner: R, header: &ReprDigest<'_>) -> Result<Self, DigestVerifyError> {
-        Ok(Self::new(inner, DigestVerifier::from_repr_digest(header)?))
-    }
-
-    /// Returns a shared reference to the underlying reader.
-    #[inline(always)]
-    pub const fn inner(&self) -> &R {
-        &self.inner
-    }
-
-    /// Returns a mutable reference to the underlying reader.
-    #[inline(always)]
-    pub const fn inner_mut(&mut self) -> &mut R {
-        &mut self.inner
-    }
-
-    /// Consumes this adapter and returns the underlying reader.
-    #[inline(always)]
-    pub fn into_inner(self) -> R {
-        self.inner
+#[cfg(feature = "std")]
+impl<R: std::io::Read> VerifyDigestReader<R> {
+    fn finish_read(&mut self, res: std::io::Result<usize>, feed: impl FnOnce(&mut DigestVerifier, usize)) -> std::io::Result<usize> {
+        let n = match res {
+            Ok(n) => n,
+            Err(e) => {
+                if !matches!(e.kind(), std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock) {
+                    self.verifier = None;
+                    self.latched_err = Some(DigestVerifyError::StreamAborted);
+                }
+                return Err(e);
+            }
+        };
+        if n > 0 {
+            if let Some(ref mut v) = self.verifier {
+                feed(v, n);
+            }
+            return Ok(n);
+        }
+        if let Some(v) = self.verifier.take()
+            && let Err(e) = v.verify()
+        {
+            self.latched_err = Some(e);
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e));
+        }
+        Ok(0)
     }
 }
 
@@ -377,29 +343,8 @@ impl<R: std::io::Read> std::io::Read for VerifyDigestReader<R> {
         if buf.is_empty() {
             return Ok(0);
         }
-        let n = match self.inner.read(buf) {
-            Ok(n) => n,
-            Err(e) => {
-                if !matches!(e.kind(), std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock) {
-                    self.verifier = None;
-                    self.latched_err = Some(DigestVerifyError::StreamAborted);
-                }
-                return Err(e);
-            }
-        };
-        if n > 0 {
-            if let Some(ref mut v) = self.verifier {
-                v.update(&buf[..n]);
-            }
-            return Ok(n);
-        }
-        if let Some(v) = self.verifier.take()
-            && let Err(e) = v.verify()
-        {
-            self.latched_err = Some(e);
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e));
-        }
-        Ok(0)
+        let res = self.inner.read(buf);
+        self.finish_read(res, |v, n| v.update(&buf[..n]))
     }
 
     fn read_vectored(&mut self, bufs: &mut [std::io::IoSliceMut<'_>]) -> std::io::Result<usize> {
@@ -409,38 +354,18 @@ impl<R: std::io::Read> std::io::Read for VerifyDigestReader<R> {
         if bufs.iter().all(|b| b.is_empty()) {
             return Ok(0);
         }
-        let n = match self.inner.read_vectored(bufs) {
-            Ok(n) => n,
-            Err(e) => {
-                if !matches!(e.kind(), std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock) {
-                    self.verifier = None;
-                    self.latched_err = Some(DigestVerifyError::StreamAborted);
+        let res = self.inner.read_vectored(bufs);
+        self.finish_read(res, |v, mut rem| {
+            for b in bufs.iter() {
+                if rem == 0 {
+                    break;
                 }
-                return Err(e);
-            }
-        };
-        if n > 0 {
-            if let Some(ref mut v) = self.verifier {
-                let mut rem = n;
-                for b in bufs.iter() {
-                    if rem == 0 {
-                        break;
-                    }
-                    let take = rem.min(b.len());
-                    if take > 0 {
-                        v.update(&b[..take]);
-                        rem -= take;
-                    }
+                let take = rem.min(b.len());
+                if take > 0 {
+                    v.update(&b[..take]);
+                    rem -= take;
                 }
             }
-            return Ok(n);
-        }
-        if let Some(v) = self.verifier.take()
-            && let Err(e) = v.verify()
-        {
-            self.latched_err = Some(e);
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e));
-        }
-        Ok(0)
+        })
     }
 }

@@ -931,6 +931,15 @@ if [ "$RUN_OFFLINE_TESTS" -eq 1 ]; then
     fi
     log_msg "[guardrails] OK: Offline rfc_conformance unit self-tests passed (${RFC_CONF_PASSED} test(s))."
     record_check "rfc_conformance_offline_tests" "pass" "rfc_conformance offline unit tests passed" "$RFC_CONF_PASSED"
+
+    if command -v python3 >/dev/null 2>&1 && [ -d bench/rattle-benchmark/tools ]; then
+        log_msg "[guardrails] Running offline Rattle benchmark tool unit tests (python3 -B -m unittest discover -s bench/rattle-benchmark/tools -p 'test_*.py')..."
+        run_cmd_logged python3 -B -m unittest discover -s bench/rattle-benchmark/tools -p 'test_*.py'
+        log_msg "[guardrails] OK: Offline Rattle benchmark tool unit tests passed."
+        record_check "rattle_tools_unittest" "pass" "bench/rattle-benchmark/tools unittest suite passed"
+    else
+        record_check "rattle_tools_unittest" "skip" "python3 or bench/rattle-benchmark/tools unavailable"
+    fi
 else
     record_check "offline_self_tests" "skip" "skipped via --skip-offline-tests"
 fi
@@ -940,11 +949,13 @@ if [ "$RUN_PRE_COMMIT" -eq 1 ]; then
     log_msg "[guardrails] Running pre-commit lockfile, rustfmt, and clippy feature-matrix gates..."
     run_cmd_logged cargo metadata --locked --format-version 1 >/dev/null
     run_cmd_logged cargo metadata --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --format-version 1 >/dev/null
+    run_cmd_logged cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 >/dev/null
     run_cmd_logged cargo fmt --all -- --check
     git ls-files --cached --others --exclude-standard '*.rs' | grep -v '^bench/competitors_ext/' | while IFS= read -r f; do
         [ -f "$f" ] && printf '%s\n' "$f"
     done | run_cmd_logged xargs rustfmt --config-path rustfmt.toml --edition 2024 --check
     run_cmd_logged rustfmt --config-path rustfmt.toml --check marbhttp-header/fuzz/fuzz_targets/*.rs
+    run_cmd_logged rustfmt --config-path rustfmt.toml --edition 2024 --check fuzz/fuzz_targets/*.rs
     run_cmd_logged cargo clippy --no-deps --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --lib --tests -- -D warnings
     run_cmd_logged cargo clippy --no-deps --no-default-features --features alloc -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --lib --tests -- -D warnings
     run_cmd_logged cargo clippy --no-deps --no-default-features -p marbhttp-h2 -p marbhttp-h3 --lib --tests -- -D warnings
@@ -952,8 +963,9 @@ if [ "$RUN_PRE_COMMIT" -eq 1 ]; then
     run_cmd_logged cargo clippy --no-deps -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 --all-features --all-targets -- -D warnings
     run_cmd_logged cargo clippy --no-deps -p marbhttp-h3 --features std --all-targets -- -D warnings
     run_cmd_logged cargo clippy --no-deps --locked --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir "${TARGET_DIR}/fuzz" --all-targets -- -D warnings
+    run_cmd_logged cargo clippy --no-deps --locked --manifest-path fuzz/Cargo.toml --target-dir "${TARGET_DIR}/root-fuzz" --all-targets -- -D warnings
     log_msg "[guardrails] OK: pre-commit lockfile, rustfmt, and clippy feature-matrix gates passed."
-    record_check "pre_commit_gates" "pass" "locked metadata, rustfmt, and 7-target clippy feature matrix passed"
+    record_check "pre_commit_gates" "pass" "locked metadata, rustfmt, and 8-target clippy feature matrix passed"
 fi
 
 if [ "$RUN_FEATURE_MATRIX" -eq 1 ]; then

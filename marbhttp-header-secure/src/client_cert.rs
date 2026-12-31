@@ -29,11 +29,10 @@
 
 use crate::{
     base64, doc_err_enum, ensure,
-    sfv::{self, BareItem, ListMember, SfvError},
-    sink::write_atomic,
+    sfv::{self, BareItem, SfvError},
+    sink::{write_atomic, write_atomic_slice, write_separated, write_wrapped_slice},
     trim_ows, ByteSink, TypedHeaderName,
 };
-
 doc_err_enum! {
     /// Error returned when parsing or encoding RFC 9440 `Client-Cert` or `Client-Cert-Chain` headers.
     #[non_exhaustive]
@@ -45,9 +44,7 @@ doc_err_enum! {
         Overflow => "Destination [`ByteSink`] overflowed.", "client-cert sink overflow";
     }
 }
-
 crate::impl_from_sink_overflow!(ClientCertError => Overflow);
-
 impl From<SfvError> for ClientCertError {
     #[inline]
     fn from(e: SfvError) -> Self {
@@ -57,14 +54,12 @@ impl From<SfvError> for ClientCertError {
         }
     }
 }
-
 #[inline]
 fn validate_cert_b64(b64: &[u8]) -> Result<(), ClientCertError> {
     ensure!(!b64.is_empty(), ClientCertError::Empty);
     ensure!(base64::is_valid_standard(b64, false), ClientCertError::InvalidBase64);
     Ok(())
 }
-
 #[inline]
 fn write_der_byte_seq(der: &[u8], out: &mut dyn ByteSink) -> Result<(), ClientCertError> {
     ensure!(!der.is_empty(), ClientCertError::Empty);
@@ -78,41 +73,31 @@ fn write_der_byte_seq(der: &[u8], out: &mut dyn ByteSink) -> Result<(), ClientCe
     }
     Ok(out.try_push(b':')?)
 }
-
 /// Zero-copy parsed RFC 9440 §2 `Client-Cert` Structured Field Byte Sequence Item.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ClientCert<'a> {
     raw_b64: &'a [u8],
 }
-
 impl<'a> ClientCert<'a> {
     /// Parses and validates an RFC 9440 `Client-Cert` header value (`:<base64>:`).
     pub fn parse(input: &'a [u8]) -> Result<Self, ClientCertError> {
         let s = trim_ows(input);
         ensure!(!s.is_empty(), ClientCertError::Empty);
-        let item = sfv::parse_item(s)?;
-        match item.bare {
-            BareItem::ByteSequence(b64) => {
-                validate_cert_b64(b64)?;
-                Ok(Self { raw_b64: b64 })
-            }
-            _ => Err(ClientCertError::InvalidSyntax),
-        }
+        let b64 = sfv::parse_item(s)?.bare.as_byte_seq().ok_or(ClientCertError::InvalidSyntax)?;
+        validate_cert_b64(b64)?;
+        Ok(Self { raw_b64: b64 })
     }
-
     /// Returns the validated Base64 payload slice (without the surrounding `:` delimiters).
     #[inline]
     pub const fn base64(&self) -> &'a [u8] {
         self.raw_b64
     }
-
     /// Returns the exact decoded DER certificate byte length.
     #[inline]
     pub fn decoded_len(&self) -> usize {
         let pad = base64::pad_len(self.raw_b64).unwrap_or(0);
         (self.raw_b64.len() / 4) * 3 - pad
     }
-
     #[inline(never)]
     fn decode_der_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, ClientCertError> {
         let expected = self.decoded_len();
@@ -131,13 +116,11 @@ impl<'a> ClientCert<'a> {
             Ok(())
         })
     }
-
     /// Transactionally decodes the DER-encoded X.509 certificate into `out` without heap allocation.
     #[inline]
     pub fn decode_der_into<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, ClientCertError> {
         self.decode_der_dyn(&mut crate::sink::DynSinkRef(out))
     }
-
     /// Decodes the DER-encoded X.509 certificate into a newly allocated `Vec<u8>`.
     #[cfg(feature = "alloc")]
     pub fn decode_der(&self) -> Result<alloc::vec::Vec<u8>, ClientCertError> {
@@ -145,63 +128,47 @@ impl<'a> ClientCert<'a> {
         self.decode_der_into(&mut out)?;
         Ok(out)
     }
-
     /// Transactionally encodes this `Client-Cert` value (`:<base64>:`) into `out`.
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, ClientCertError> {
-        write_atomic(out, |s| {
-            s.try_push(b':')?;
-            s.try_extend_from_slice(self.raw_b64)?;
-            Ok(s.try_push(b':')?)
-        })
+        write_wrapped_slice(out, b':', self.raw_b64, b':')
     }
 }
-
 #[inline(never)]
 fn encode_client_cert_dyn(der: &[u8], out: &mut dyn ByteSink) -> Result<usize, ClientCertError> {
     write_atomic(out, |s| write_der_byte_seq(der, s))
 }
-
 /// Transactionally Base64-encodes a raw DER certificate as an RFC 9440 `Client-Cert` header value (`:<base64>:`).
 #[inline]
 pub fn encode_client_cert<S: ByteSink + ?Sized>(der: &[u8], out: &mut S) -> Result<usize, ClientCertError> {
     encode_client_cert_dyn(der, &mut crate::sink::DynSinkRef(out))
 }
-
 /// Zero-copy iterator over validated [`ClientCert`] entries in an RFC 9440 `Client-Cert-Chain` header.
 #[derive(Clone, Debug)]
 pub struct ClientCertChainIter<'a> {
     inner: sfv::ListIter<'a>,
 }
-
 impl<'a> Iterator for ClientCertChainIter<'a> {
     type Item = Result<ClientCert<'a>, ClientCertError>;
-
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         let member = match self.inner.next()? {
             Ok(m) => m,
             Err(e) => return Some(Err(e.into())),
         };
-        match member {
-            ListMember::Item(it) => match it.bare {
-                BareItem::ByteSequence(b64) => Some(validate_cert_b64(b64).map(|()| ClientCert { raw_b64: b64 })),
-                _ => Some(Err(ClientCertError::InvalidSyntax)),
-            },
-            ListMember::InnerList(_) => Some(Err(ClientCertError::InvalidSyntax)),
-        }
+        let Some(b64) = member.as_bare().and_then(BareItem::as_byte_seq) else {
+            return Some(Err(ClientCertError::InvalidSyntax));
+        };
+        Some(validate_cert_b64(b64).map(|()| ClientCert { raw_b64: b64 }))
     }
 }
-
 impl core::iter::FusedIterator for ClientCertChainIter<'_> {}
-
 /// Zero-copy validated RFC 9440 §2.2 `Client-Cert-Chain` Structured Field List of Byte Sequences.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ClientCertChain<'a> {
     raw: &'a [u8],
     count: usize,
 }
-
 impl<'a> ClientCertChain<'a> {
     /// Parses and validates an RFC 9440 `Client-Cert-Chain` header value in a single zero-allocation pass.
     pub fn parse(input: &'a [u8]) -> Result<Self, ClientCertError> {
@@ -215,57 +182,41 @@ impl<'a> ClientCertChain<'a> {
         ensure!(count > 0, ClientCertError::Empty);
         Ok(Self { raw: s, count })
     }
-
     /// Returns the number of certificates in the chain.
     #[inline]
     pub const fn len(&self) -> usize {
         self.count
     }
-
     /// Returns `true` if the chain contains zero certificates.
     #[inline]
     pub const fn is_empty(&self) -> bool {
         self.count == 0
     }
-
     /// Returns the validated raw header bytes.
     #[inline]
     pub const fn as_bytes(&self) -> &'a [u8] {
         self.raw
     }
-
     /// Returns a zero-copy iterator over all [`ClientCert`] entries in the chain.
     #[inline]
     pub const fn iter(&self) -> ClientCertChainIter<'a> {
         ClientCertChainIter { inner: sfv::parse_list(self.raw) }
     }
-
     /// Transactionally encodes this validated `Client-Cert-Chain` header into `out`.
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, ClientCertError> {
-        write_atomic(out, |s| Ok(s.try_extend_from_slice(self.raw)?))
+        write_atomic_slice(out, self.raw)
     }
 }
-
 crate::typed::impl_typed_headers! {
     ClientCert<'a> => (TypedHeaderName::Custom(b"client-cert"), ClientCertError, ClientCertError, Self::parse, Self::encode);
     ClientCertChain<'a> => (TypedHeaderName::Custom(b"client-cert-chain"), ClientCertError, ClientCertError, Self::parse, Self::encode);
 }
-
 #[inline(never)]
 fn encode_client_cert_chain_dyn(chain_der: &[&[u8]], out: &mut dyn ByteSink) -> Result<usize, ClientCertError> {
     ensure!(!chain_der.is_empty(), ClientCertError::Empty);
-    write_atomic(out, |s| {
-        for (i, der) in chain_der.iter().enumerate() {
-            if i > 0 {
-                s.try_extend_from_slice(b", ")?;
-            }
-            write_der_byte_seq(der, s)?;
-        }
-        Ok(())
-    })
+    write_atomic(out, |s| write_separated(s, chain_der.iter().copied(), b", ", write_der_byte_seq))
 }
-
 /// Transactionally Base64-encodes a slice of raw DER certificates as an RFC 9440 `Client-Cert-Chain` header value.
 #[inline]
 pub fn encode_client_cert_chain<S: ByteSink + ?Sized>(chain_der: &[&[u8]], out: &mut S) -> Result<usize, ClientCertError> {

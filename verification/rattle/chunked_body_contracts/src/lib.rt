@@ -379,3 +379,98 @@ pub fn accumulate_chunk_hex_digits_bounded(
     Some(acc)
 }
 
+/// Validates an RFC 9112 §7.1 chunk line terminator at `pos` under strict CRLF (`\r\n`) vs
+/// lenient LF (`\n`), returning `Some(consumed)` (`1` or `2`) or `None`,
+/// matching `marbhttp-body/src/lib.rs::BodyConfig`.
+#[total]
+pub fn chunked_eol_terminator_len(buf: &[u8], pos: usize, strict_crlf: bool) -> Option<usize>
+    requires { pos ≤ length buf.now }
+    ensures { (c : ℕ) → result ≡ Some c → (1 ≤ c) × (c ≤ 2) × (pos + c ≤ length buf.now) }
+    ensures { strict_crlf ≡ true → (c : ℕ) → result ≡ Some c → c ≡ 2 }
+{
+    let n = buf.len();
+    if pos >= n {
+        return None;
+    }
+    if buf[pos] == 13 {
+        if pos + 1 < n && buf[pos + 1] == 10 {
+            Some(2)
+        } else {
+            None
+        }
+    } else if !strict_crlf && buf[pos] == 10 {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+/// Computes streaming chunk payload consumption `(take, next_remaining)` for `avail` input bytes
+/// and `remaining` chunk bytes, conserving `take + next_remaining == remaining`,
+/// matching `marbhttp-body/src/lib.rs::BodyConfig`.
+#[total]
+pub fn chunked_data_consume_step(avail: usize, remaining: u64) -> (usize, u64)
+    ensures { result.0 ≤ avail }
+    ensures { result.0 + result.1 ≡ remaining }
+{
+    let avail_u64 = avail as u64;
+    if avail_u64 <= remaining {
+        (avail, remaining - avail_u64)
+    } else {
+        (remaining as usize, 0)
+    }
+}
+
+/// Enforces cumulative decoded chunked body byte budget (`total_decoded + take <= max_body_bytes`),
+/// matching `marbhttp-body-secure/src/lib.rs::SecureChunkedDecoder`.
+#[total]
+pub fn chunked_total_body_budget_step(total_decoded: u64, take: u64, max_body_bytes: u64) -> Option<u64>
+    requires { total_decoded ≤ max_body_bytes }
+    ensures { (nx : ℕ) → result ≡ Some nx → (nx ≡ total_decoded + take) × (nx ≤ max_body_bytes) }
+{
+    if take > max_body_bytes - total_decoded {
+        None
+    } else {
+        Some(total_decoded + take)
+    }
+}
+
+/// Enforces anti-slowloris chunk-framing overhead budget (`overhead + delta <= max_overhead`),
+/// matching `marbhttp-body/src/lib.rs::BodyConfig`.
+#[total]
+pub fn chunked_overhead_budget_step(overhead: u64, delta: u64, max_overhead: u64) -> Option<u64>
+    requires { overhead ≤ max_overhead }
+    ensures { (nx : ℕ) → result ≡ Some nx → (nx ≡ overhead + delta) × (nx ≤ max_overhead) }
+{
+    if delta > max_overhead - overhead {
+        None
+    } else {
+        Some(overhead + delta)
+    }
+}
+
+/// Detects the empty CRLF line (`\r\n`) terminating an RFC 9112 §7.1.2 trailer section at `pos`,
+/// returning `Some(pos + 2)` when terminated,
+/// matching `marbhttp-body/src/lib.rs::BodyConfig`.
+#[total]
+pub fn chunked_trailer_empty_line_end(buf: &[u8], pos: usize) -> Option<usize>
+    requires { pos ≤ length buf.now }
+    ensures { (nx : ℕ) → result ≡ Some nx → (nx ≡ pos + 2) × (nx ≤ length buf.now) }
+{
+    let n = buf.len();
+    if pos + 1 < n && buf[pos] == 13 && buf[pos + 1] == 10 {
+        Some(pos + 2)
+    } else {
+        None
+    }
+}
+
+/// Enforces `SecureBodyConfig` maximum chunk-extension byte length per chunk line,
+/// matching `marbhttp-body-secure/src/lib.rs::SecureBodyConfig`.
+#[total]
+pub fn chunked_ext_len_within_limit(ext_len: usize, max_ext_len: usize) -> bool
+    ensures { result ≡ true ↔ ext_len ≤ max_ext_len }
+{
+    ext_len <= max_ext_len
+}
+

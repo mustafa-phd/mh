@@ -1,6 +1,4 @@
-use crate::enc;
-
-use enc::enc_with;
+use crate::common::enc_with;
 use marbhttp_header_secure::{
     altsvc::{encode_entries, AltSvc, AltSvcEntry, AltSvcError},
     csp::{encode_default_policy, ContentSecurityPolicy, ContentSecurityPolicyReportOnly, CspBuilder, CspDirective, CspError, CspHashAlgorithm, CspKeyword, CspSource},

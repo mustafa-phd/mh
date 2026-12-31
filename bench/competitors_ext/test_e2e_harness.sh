@@ -68,7 +68,7 @@ bash -n "${REPO_ROOT}/scripts/_bench_gate_common.sh" "${SCRIPT_DIR}/common.sh" "
 grep -q '_bench_gate_common\.sh' "${SCRIPT_DIR}/run_e2e.sh" || fail "run_e2e.sh must source scripts/_bench_gate_common.sh"
 grep -q 'gate_native_rustflags' "${SCRIPT_DIR}/run_e2e.sh" || fail "run_e2e.sh must reuse gate_native_rustflags"
 help_out="$(bash "${SCRIPT_DIR}/run_e2e.sh" --help)"
-for token in e2e_bench --rattle-benchmark --uwebsockets --quiche; do
+for token in e2e_bench --target-rps --rattle-benchmark --uwebsockets --quiche; do
     echo "${help_out}" | grep -q -- "${token}" || fail "run_e2e.sh --help missing ${token}"
 done
 (
@@ -113,9 +113,31 @@ check_e2e_rustflags "" "-C target-cpu=native"
 check_e2e_rustflags "-D warnings" "-D warnings -C target-cpu=native"
 check_e2e_rustflags "-C target-cpu=x86-64-v3" "-C target-cpu=x86-64-v3"
 check_e2e_rustflags "-C target-feature=+avx2" "-C target-feature=+avx2"
-pass "run_e2e.sh offline stub-cargo RUSTFLAGS propagation verified"
 
-# 5. Offline compile and smoke run of default std-tcp-baseline target (zero external crates needed)
+# 4b. Verify --target-rps forwarding to both e2e_bench and e2e_servers, plus invalid value rejection
+rps_log="${TMP_WORK}/rps_cargo.log"
+: > "${rps_log}"
+STUB_CARGO_LOG="${rps_log}" PATH="${TMP_WORK}/bin:${PATH}" \
+    bash "${SCRIPT_DIR}/run_e2e.sh" --iters 2 --concurrency 1 --target-rps 500 --features pingora >/dev/null
+rps_line1="$(sed -n '1p' "${rps_log}")"
+rps_line2="$(sed -n '2p' "${rps_log}")"
+[[ "${rps_line1}" == *"--target-rps 500"* ]] || fail "run_e2e.sh did not forward --target-rps 500 to e2e_bench: ${rps_line1}"
+[[ "${rps_line2}" == *"--target-rps 500"* ]] || fail "run_e2e.sh did not forward --target-rps 500 to e2e_servers: ${rps_line2}"
+
+for bad_rps in 0 abc; do
+    rc=0
+    PATH="${TMP_WORK}/bin:${PATH}" bash "${SCRIPT_DIR}/run_e2e.sh" --target-rps "${bad_rps}" >/dev/null 2>&1 || rc=$?
+    [[ "${rc}" -eq 2 ]] || fail "expected exit 2 for --target-rps ${bad_rps}, got ${rc}"
+done
+rc=0
+PATH="${TMP_WORK}/bin:${PATH}" bash "${SCRIPT_DIR}/run_e2e.sh" --target-rps >/dev/null 2>&1 || rc=$?
+[[ "${rc}" -eq 2 ]] || fail "expected exit 2 for missing --target-rps value, got ${rc}"
+pass "run_e2e.sh offline stub-cargo RUSTFLAGS and --target-rps forwarding/validation verified"
+
+# 5. Offline compile, unit tests, and smoke run of default std-tcp-baseline target (zero external crates needed)
+TMP_TEST_BIN="${TMP_WORK}/e2e_servers_tests"
+rustc --edition 2024 --test "${E2E_DIR}/src/main.rs" -o "${TMP_TEST_BIN}" || fail "rustc offline --test compile failed for e2e_servers/src/main.rs"
+"${TMP_TEST_BIN}" >/dev/null || fail "e2e_servers offline unit tests failed"
 rustc --edition 2024 -O "${E2E_DIR}/src/main.rs" -o "${TMP_BIN}" || fail "rustc offline compile failed for e2e_servers/src/main.rs"
 "${TMP_BIN}" --iters 4 --concurrency 2 --json | python3 -B -c '
 import json, sys

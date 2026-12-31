@@ -10,9 +10,12 @@ from Rattle.multipart_contracts.crate.given use
     multipart_boundary_needs_quotes-given,
     multipart_content_disposition_param_end-given,
     parse_multipart_header_line_bounds-given,
+    parse_rfc8187_ext_delimiters-given,
     scan_multipart_parts_bounds-given,
     skip_multipart_transport_padding-given,
-    validate_boundary_slice-given
+    validate_boundary_slice-given,
+    validate_rfc8187_ext_value_slice-given,
+    validate_rfc8187_lang_tag_slice-given
 from Rattle.multipart_contracts.specs use all_bchars, is_bchar_spec, is_valid_boundary_spec
 from RattleGenerated.Prelude use Some, drop, length, true, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
 from native.List use get_elem?
@@ -128,5 +131,35 @@ parse_multipart_header_line_bounds = record {
     × (now.start ≤ now.i)
     × (now.i ≤ now.n)
     × (now.colon ≤ now.n);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub validate_rfc8187_lang_tag_slice {𝓁} : validate_rfc8187_lang_tag_slice-given {𝓁, _}
+validate_rfc8187_lang_tag_slice = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.n);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub parse_rfc8187_ext_delimiters {𝓁} : parse_rfc8187_ext_delimiters-given {𝓁, _}
+parse_rfc8187_ext_delimiters = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.n);
+  loop-i-measure = λ now. length now.buf - now.i;
+  loop-j = λ now.
+    (now.n ≡ length now.buf.now)
+    × (1 ≤ now.q1)
+    × (now.q1 < now.j)
+    × (now.j ≤ now.n);
+  loop-j-measure = λ now. length now.buf - now.j;
+}
+
+abbrev pub validate_rfc8187_ext_value_slice {𝓁} : validate_rfc8187_ext_value_slice-given {𝓁, _}
+validate_rfc8187_ext_value_slice = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.n);
   loop-i-measure = λ now. length now.buf - now.i;
 }

@@ -188,7 +188,7 @@ fn encode_string_prefixed_long_huff(input: &[u8], prefix_bits: u8, h_bit_mask: u
     }
     Ok(false)
 }
-#[inline(always)]
+#[inline]
 fn try_huff_buf(input: &[u8], buf: &mut [u8], prefix_bits: u8, max_1b: usize, prefix_h: u8, out: &mut dyn ByteSink) -> Result<bool, SinkOverflow> {
     const HDR_PAD: usize = 8;
     let Some(hlen) = huffman::huffman_encode_into_slice(input, &mut buf[HDR_PAD..HDR_PAD + input.len() - 1]) else { return Ok(false) };
@@ -400,7 +400,7 @@ impl<const N: usize> ByteSink for StageBufN<N> {
 }
 #[doc = "Splits an RFC 7541/9204 prefixed string from `buf`, returning `(payload, bytes_consumed, is_huffman)`."]
 #[doc(hidden)]
-#[inline(always)]
+#[inline]
 pub fn split_prefixed_string(buf: &[u8], prefix_bits: u8, h_bit_mask: u8) -> Result<(&[u8], usize, bool), StringCodecError> {
     bail_if!(prefix_bits == 0 || prefix_bits > 8, StringCodecError::IntegerOverflow);
     let &first = buf.first().ok_or(StringCodecError::Incomplete)?;
@@ -436,14 +436,7 @@ pub fn decode_string_prefixed_into<S: ByteSink + ?Sized>(buf: &[u8], prefix_bits
 #[cfg(feature = "alloc")]
 #[inline]
 pub fn decode_string_prefixed(buf: &[u8], prefix_bits: u8, h_bit_mask: u8, out: &mut Vec<u8>, max_out_len: usize) -> Result<usize, StringCodecError> {
-    let (raw, end, is_huff) = split_prefixed_string(buf, prefix_bits, h_bit_mask)?;
-    if is_huff {
-        huffman::huffman_decode(raw, out, max_out_len)?;
-    } else {
-        bail_if!(out.len().saturating_add(raw.len()) > max_out_len, StringCodecError::TooLarge);
-        out.extend_from_slice(raw);
-    }
-    Ok(end)
+    decode_string_prefixed_into(buf, prefix_bits, h_bit_mask, out, max_out_len)
 }
 pub use crate::origin::{OriginPayloadError, OriginPayloadIter};
 #[doc = "Fast non-cryptographic 64-bit hash over a byte slice for HPACK/QPACK lookup tables."]
@@ -535,26 +528,14 @@ pub fn eq_diff_eqlen<const LONG_INLINE: bool>(a: &[u8], b: &[u8]) -> u64 {
         }
         if LONG_INLINE {
             if n <= 32 {
-                let (Some(&a0), Some(&b0), Some(&a1), Some(&b1)) = (a.first_chunk::<16>(), b.first_chunk::<16>(), a.last_chunk::<16>(), b.last_chunk::<16>()) else {
-                    return 1;
-                };
-                let d = (u128::from_ne_bytes(a0) ^ u128::from_ne_bytes(b0)) | (u128::from_ne_bytes(a1) ^ u128::from_ne_bytes(b1));
+                let d = (u128::from_ne_bytes(*crate::chunk16(a, 0)) ^ u128::from_ne_bytes(*crate::chunk16(b, 0))) | (u128::from_ne_bytes(*crate::chunk16(a, n - 16)) ^ u128::from_ne_bytes(*crate::chunk16(b, n - 16)));
                 return (d as u64) | ((d >> 64) as u64);
             }
             if n <= 64 {
-                let (Some(a0), Some(b0), Some(a1), Some(b1)) = (a.first_chunk::<32>(), b.first_chunk::<32>(), a.last_chunk::<32>(), b.last_chunk::<32>()) else {
-                    return 1;
-                };
-                let (Some(&a00), Some(&b00), Some(&a01), Some(&b01)) = (a0.first_chunk::<16>(), b0.first_chunk::<16>(), a0.last_chunk::<16>(), b0.last_chunk::<16>()) else {
-                    return 1;
-                };
-                let (Some(&a10), Some(&b10), Some(&a11), Some(&b11)) = (a1.first_chunk::<16>(), b1.first_chunk::<16>(), a1.last_chunk::<16>(), b1.last_chunk::<16>()) else {
-                    return 1;
-                };
-                let d = (u128::from_ne_bytes(a00) ^ u128::from_ne_bytes(b00))
-                    | (u128::from_ne_bytes(a01) ^ u128::from_ne_bytes(b01))
-                    | (u128::from_ne_bytes(a10) ^ u128::from_ne_bytes(b10))
-                    | (u128::from_ne_bytes(a11) ^ u128::from_ne_bytes(b11));
+                let d = (u128::from_ne_bytes(*crate::chunk16(a, 0)) ^ u128::from_ne_bytes(*crate::chunk16(b, 0)))
+                    | (u128::from_ne_bytes(*crate::chunk16(a, 16)) ^ u128::from_ne_bytes(*crate::chunk16(b, 16)))
+                    | (u128::from_ne_bytes(*crate::chunk16(a, n - 32)) ^ u128::from_ne_bytes(*crate::chunk16(b, n - 32)))
+                    | (u128::from_ne_bytes(*crate::chunk16(a, n - 16)) ^ u128::from_ne_bytes(*crate::chunk16(b, n - 16)));
                 return (d as u64) | ((d >> 64) as u64);
             }
             return u64::from(!eq_bytes_gt32(a, b));
@@ -716,7 +697,7 @@ pub mod varint {
         Ok((val, len))
     }
     #[doc = "Encodes `v` as an RFC 9000 §16 QUIC variable-length integer into `out`, returning bytes written."]
-    #[inline(always)]
+    #[inline]
     pub fn encode_varint(v: u64, out: &mut [u8]) -> Result<usize, VarIntError> {
         if v <= MAX_VARINT_1B {
             *out.first_mut().ok_or(VarIntError::BufferTooSmall)? = v as u8;
@@ -735,7 +716,7 @@ pub mod varint {
         }
     }
     #[doc = "Encodes `v` as an RFC 9000 §16 QUIC variable-length integer and appends it to any [`ByteSink`]."]
-    #[inline(always)]
+    #[inline]
     pub fn encode_varint_into<S: ByteSink + ?Sized>(v: u64, out: &mut S) -> Result<usize, VarIntError> {
         if v <= MAX_VARINT_1B {
             out.try_push(v as u8)?;
@@ -872,55 +853,28 @@ pub mod capsule {
         let total_len = (prefix.len() as u64).checked_add(payload.len() as u64).ok_or(CapsuleCodecError::VarIntOverflow)?;
         let hdr_len = encode_raw_capsule_header(capsule_type, total_len, &mut hdr)?;
         let total = hdr_len.checked_add(prefix.len()).and_then(|n| n.checked_add(payload.len())).ok_or(CapsuleCodecError::TooLarge)?;
-        if !out.claim_is_zero_fill()
-            && let Some(dst) = out.try_claim_slice(total)
-        {
-            dst[..hdr_len].copy_from_slice(&hdr[..hdr_len]);
-            let mut pos = hdr_len;
-            if !prefix.is_empty() {
-                dst[pos..pos + prefix.len()].copy_from_slice(prefix);
-                pos += prefix.len();
-            }
-            if !payload.is_empty() {
-                dst[pos..pos + payload.len()].copy_from_slice(payload);
-            }
-            return Ok(total);
-        }
-        if out.is_unbounded() {
-            out.reserve(total);
-        }
-        write_atomic(out, |o| -> Result<(), CapsuleCodecError> {
-            o.try_extend_from_slice(&hdr[..hdr_len])?;
-            if !prefix.is_empty() {
-                o.try_extend_from_slice(prefix)?;
-            }
-            if !payload.is_empty() {
-                o.try_extend_from_slice(payload)?;
-            }
-            Ok(())
-        })
+        write_atomic(out, |o| crate::sink::write_slices::<128>(o, &[&hdr[..hdr_len], prefix, payload]))?;
+        Ok(total)
     }
     #[doc = "Encodes an RFC 9297 §3.2 capsule header plus optional `prefix` and `payload` slices atomically into any [`ByteSink`]."]
     #[inline]
     pub fn encode_raw_capsule_parts<S: ByteSink + ?Sized>(capsule_type: u64, prefix: &[u8], payload: &[u8], out: &mut S) -> Result<usize, CapsuleCodecError> {
         if capsule_type <= 63 && prefix.is_empty() && payload.len() <= 62 {
-            let plen = payload.len();
+            let total = 2 + payload.len();
+            let fill = |dst: &mut [u8]| {
+                (dst[0], dst[1]) = (capsule_type as u8, payload.len() as u8);
+                dst[2..total].copy_from_slice(payload);
+            };
             if !out.claim_is_zero_fill()
-                && let Some(dst) = out.try_claim_slice(2 + plen)
+                && let Some(dst) = out.try_claim_slice(total)
             {
-                (dst[0], dst[1]) = (capsule_type as u8, plen as u8);
-                if plen > 0 {
-                    dst[2..2 + plen].copy_from_slice(payload);
-                }
-                return Ok(2 + plen);
+                fill(dst);
+                return Ok(total);
             }
             let mut buf = [0u8; 64];
-            (buf[0], buf[1]) = (capsule_type as u8, plen as u8);
-            if plen > 0 {
-                buf[2..2 + plen].copy_from_slice(payload);
-            }
-            out.try_extend_from_slice(&buf[..2 + plen])?;
-            return Ok(2 + plen);
+            fill(&mut buf);
+            out.try_extend_from_slice(&buf[..total])?;
+            return Ok(total);
         }
         encode_raw_capsule_parts_dyn(capsule_type, prefix, payload, &mut crate::sink::DynSinkRef(out))
     }

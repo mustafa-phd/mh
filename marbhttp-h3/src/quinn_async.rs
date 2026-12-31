@@ -134,46 +134,48 @@ impl core::error::Error for QuinnH3Error {
     }
 }
 
-impl From<H3Error> for QuinnH3Error {
-    #[inline]
-    fn from(err: H3Error) -> Self {
-        Self::H3(err)
-    }
+macro_rules! quinn_err_from {
+    ($($src:ty => $arm:expr;)*) => {
+        $(impl From<$src> for QuinnH3Error { #[inline] fn from(err: $src) -> Self { ($arm)(err) } })*
+    };
+}
+quinn_err_from! {
+    H3Error => Self::H3;
+    quinn::ConnectionError => Self::Connection;
+    quinn::WriteError => Self::Write;
+    quinn::ReadError => Self::Read;
+    quinn::ClosedStream => |_| Self::ClosedStream;
+    quinn::SendDatagramError => Self::SendDatagram;
 }
 
-impl From<quinn::ConnectionError> for QuinnH3Error {
-    #[inline]
-    fn from(err: quinn::ConnectionError) -> Self {
-        Self::Connection(err)
-    }
-}
-
-impl From<quinn::WriteError> for QuinnH3Error {
-    #[inline]
-    fn from(err: quinn::WriteError) -> Self {
-        Self::Write(err)
-    }
-}
-
-impl From<quinn::ReadError> for QuinnH3Error {
-    #[inline]
-    fn from(err: quinn::ReadError) -> Self {
-        Self::Read(err)
-    }
-}
-
-impl From<quinn::ClosedStream> for QuinnH3Error {
-    #[inline]
-    fn from(_: quinn::ClosedStream) -> Self {
-        Self::ClosedStream
-    }
-}
-
-impl From<quinn::SendDatagramError> for QuinnH3Error {
-    #[inline]
-    fn from(err: quinn::SendDatagramError) -> Self {
-        Self::SendDatagram(err)
-    }
+macro_rules! quinn_fwd {
+    (@ref $($doc:literal => $fn:ident($s:ident $(, $arg:ident: $ty:ty)*) -> $ret:ty = $body:expr;)*) => {
+        $(#[doc = $doc] #[inline] pub fn $fn(&self $(, $arg: $ty)*) -> $ret { let $s = self; $body })*
+    };
+    (@mut $($doc:literal => $fn:ident($s:ident $(, $arg:ident: $ty:ty)*) -> $ret:ty = $body:expr;)*) => {
+        $(#[doc = $doc] #[inline] pub fn $fn(&mut self $(, $arg: $ty)*) -> $ret { let $s = self; $body })*
+    };
+    (@aref $($doc:literal => $fn:ident($s:ident $(, $arg:ident: $ty:ty)*) -> $ret:ty = $body:expr;)*) => {
+        $(#[doc = $doc] pub async fn $fn(&self $(, $arg: $ty)*) -> $ret { let $s = self; $body })*
+    };
+    (@amut $($doc:literal => $fn:ident($s:ident $(, $arg:ident: $ty:ty)*) -> $ret:ty = $body:expr;)*) => {
+        $(#[doc = $doc] pub async fn $fn(&mut self $(, $arg: $ty)*) -> $ret { let $s = self; $body })*
+    };
+    (@wt_common $ty:ident, $name:literal, $drop_fn:ident $(, buf: $buf_f:ident)?) => {
+        impl fmt::Debug for $ty {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                let mut d = f.debug_struct($name);
+                d.field("stream_id", &self.stream_id).field("session_id", &self.session_id);
+                $(d.field("buffered_len", &self.$buf_f.len());)?
+                d.finish_non_exhaustive()
+            }
+        }
+        impl Drop for $ty { fn drop(&mut self) { self.$drop_fn(); } }
+        impl $ty {
+            #[doc = "Returns the numeric QUIC stream ID."] #[inline] pub fn stream_id(&self) -> u64 { self.stream_id }
+            #[doc = "Returns the parent WebTransport session ID."] #[inline] pub fn session_id(&self) -> u64 { self.session_id }
+        }
+    };
 }
 
 /// Owned, security-validated HTTP/3 request headers decoded from a bidirectional stream.
@@ -423,11 +425,7 @@ pub struct QuinnH3WebTransportUniStream {
     released: bool,
 }
 
-impl fmt::Debug for QuinnH3WebTransportUniStream {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("QuinnH3WebTransportUniStream").field("stream_id", &self.stream_id).field("session_id", &self.session_id).field("buffered_len", &self.buf.len()).finish_non_exhaustive()
-    }
-}
+quinn_fwd!(@wt_common QuinnH3WebTransportUniStream, "QuinnH3WebTransportUniStream", release_state, buf: buf);
 
 impl QuinnH3WebTransportUniStream {
     fn release_state(&mut self) {
@@ -437,16 +435,6 @@ impl QuinnH3WebTransportUniStream {
             let _ = h3.close_uni_stream(self.stream_id);
             h3.release_uni_stream_state(self.stream_id);
         }
-    }
-    /// Returns the numeric QUIC unidirectional stream ID.
-    #[inline]
-    pub fn stream_id(&self) -> u64 {
-        self.stream_id
-    }
-    /// Returns the parent WebTransport session ID (client-initiated bidi stream ID).
-    #[inline]
-    pub fn session_id(&self) -> u64 {
-        self.session_id
     }
     /// Reads payload bytes from this WebTransport unidirectional stream, enforcing session flow control.
     pub async fn read(&mut self, dst: &mut [u8]) -> Result<Option<usize>, QuinnH3Error> {
@@ -466,12 +454,6 @@ impl QuinnH3WebTransportUniStream {
     }
 }
 
-impl Drop for QuinnH3WebTransportUniStream {
-    fn drop(&mut self) {
-        self.release_state();
-    }
-}
-
 /// Locally opened outbound WebTransport unidirectional stream associated with a validated session.
 pub struct QuinnH3WebTransportUniSendStream {
     shared: Arc<QuinnH3Shared>,
@@ -481,11 +463,7 @@ pub struct QuinnH3WebTransportUniSendStream {
     released: bool,
 }
 
-impl fmt::Debug for QuinnH3WebTransportUniSendStream {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("QuinnH3WebTransportUniSendStream").field("stream_id", &self.stream_id).field("session_id", &self.session_id).finish_non_exhaustive()
-    }
-}
+quinn_fwd!(@wt_common QuinnH3WebTransportUniSendStream, "QuinnH3WebTransportUniSendStream", release_state);
 
 impl QuinnH3WebTransportUniSendStream {
     fn release_state(&mut self) {
@@ -493,16 +471,6 @@ impl QuinnH3WebTransportUniSendStream {
             self.released = true;
             self.shared.lock_h3().release_uni_stream_state(self.stream_id);
         }
-    }
-    /// Returns the numeric QUIC unidirectional stream ID.
-    #[inline]
-    pub fn stream_id(&self) -> u64 {
-        self.stream_id
-    }
-    /// Returns the parent WebTransport session ID.
-    #[inline]
-    pub fn session_id(&self) -> u64 {
-        self.session_id
     }
     /// Writes payload bytes to this WebTransport unidirectional stream, enforcing peer session flow control.
     pub async fn write(&mut self, data: &[u8]) -> Result<(), QuinnH3Error> {
@@ -532,12 +500,6 @@ impl QuinnH3WebTransportUniSendStream {
     }
 }
 
-impl Drop for QuinnH3WebTransportUniSendStream {
-    fn drop(&mut self) {
-        self.release_state();
-    }
-}
-
 /// Bidirectional WebTransport stream associated with a validated WebTransport session.
 pub struct QuinnH3WebTransportBidiStream {
     shared: Arc<QuinnH3Shared>,
@@ -551,11 +513,7 @@ pub struct QuinnH3WebTransportBidiStream {
     released: bool,
 }
 
-impl fmt::Debug for QuinnH3WebTransportBidiStream {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("QuinnH3WebTransportBidiStream").field("stream_id", &self.stream_id).field("session_id", &self.session_id).field("buffered_len", &self.buf.len()).finish_non_exhaustive()
-    }
-}
+quinn_fwd!(@wt_common QuinnH3WebTransportBidiStream, "QuinnH3WebTransportBidiStream", release_all, buf: buf);
 
 impl QuinnH3WebTransportBidiStream {
     fn mark_half_done(&mut self, is_out: bool) {
@@ -579,16 +537,6 @@ impl QuinnH3WebTransportBidiStream {
             self.recv_done = true;
             self.shared.lock_h3().release_wt_bidi_stream(self.stream_id);
         }
-    }
-    /// Returns the numeric QUIC bidirectional stream ID.
-    #[inline]
-    pub fn stream_id(&self) -> u64 {
-        self.stream_id
-    }
-    /// Returns the parent WebTransport session ID.
-    #[inline]
-    pub fn session_id(&self) -> u64 {
-        self.session_id
     }
     /// Writes payload bytes to the send half of this WebTransport bidirectional stream, enforcing peer session flow control.
     pub async fn write(&mut self, data: &[u8]) -> Result<(), QuinnH3Error> {
@@ -634,46 +582,22 @@ impl QuinnH3WebTransportBidiStream {
     }
 }
 
-impl Drop for QuinnH3WebTransportBidiStream {
-    fn drop(&mut self) {
-        self.release_all();
-    }
-}
-
+#[derive(Default)]
 struct CriticalSendStream {
     stream: Option<quinn::SendStream>,
     pending: Vec<u8>,
 }
 
-impl CriticalSendStream {
-    #[inline]
-    const fn new() -> Self {
-        Self { stream: None, pending: Vec::new() }
-    }
-}
-
+#[derive(Default)]
 struct StreamUnblockEntry {
     queue: VecDeque<Result<QuinnH3StreamFrame, H3Error>>,
     notify: Arc<Notify>,
 }
 
-impl StreamUnblockEntry {
-    #[inline]
-    fn new() -> Self {
-        Self { queue: VecDeque::new(), notify: Arc::new(Notify::new()) }
-    }
-}
-
+#[derive(Default)]
 struct QpackUnblockState {
     entries: HashMap<u64, StreamUnblockEntry>,
     closed: bool,
-}
-
-impl QpackUnblockState {
-    #[inline]
-    fn new() -> Self {
-        Self { entries: HashMap::new(), closed: false }
-    }
 }
 
 struct QpackEncoderExitGuard<'a>(&'a QuinnH3Shared);
@@ -790,7 +714,7 @@ impl QuinnH3Shared {
         {
             let mut state = self.lock_unblock();
             for (stream_id, item) in items {
-                let entry = state.entries.entry(stream_id).or_insert_with(StreamUnblockEntry::new);
+                let entry = state.entries.entry(stream_id).or_default();
                 entry.queue.push_back(item);
                 notifies.push(Arc::clone(&entry.notify));
             }
@@ -824,7 +748,7 @@ impl QuinnH3Shared {
                 if state.closed {
                     return Err(QuinnH3Error::ClosedStream);
                 }
-                Arc::clone(&state.entries.entry(stream_id).or_insert_with(StreamUnblockEntry::new).notify)
+                Arc::clone(&state.entries.entry(stream_id).or_default().notify)
             };
             tokio::select! {
                 () = notify.notified() => {}
@@ -1063,9 +987,9 @@ impl QuinnH3Connection {
                 quic: conn,
                 h3: Mutex::new(h3),
                 local_control: AsyncMutex::new(None),
-                local_qpack_encoder: AsyncMutex::new(CriticalSendStream::new()),
-                local_qpack_decoder: AsyncMutex::new(CriticalSendStream::new()),
-                qpack_unblock: Mutex::new(QpackUnblockState::new()),
+                local_qpack_encoder: AsyncMutex::new(CriticalSendStream::default()),
+                local_qpack_decoder: AsyncMutex::new(CriticalSendStream::default()),
+                qpack_unblock: Mutex::new(QpackUnblockState::default()),
                 wt_uni_tx,
                 wt_uni_rx: AsyncMutex::new(wt_uni_rx),
                 bidi_demux_started: AtomicBool::new(false),
@@ -1114,45 +1038,36 @@ impl QuinnH3Connection {
         self.shared.in_0rtt.store(false, Ordering::Release);
         Ok(())
     }
-    /// Returns `true` if this connection is still operating in `0-RTT` early data prior to `1-RTT` handshake confirmation.
-    #[inline]
-    pub fn is_in_early_data(&self) -> bool {
-        self.shared.in_0rtt.load(Ordering::Acquire)
+    quinn_fwd! {
+        @ref
+        "Returns `true` if this connection is still operating in `0-RTT` early data prior to `1-RTT` handshake confirmation." => is_in_early_data(s) -> bool = s.shared.in_0rtt.load(Ordering::Acquire);
+        "Returns a reference to the underlying [`quinn::Connection`]." => quic_connection(s) -> &quinn::Connection = &s.shared.quic;
+        "Returns the endpoint [`H3Role`] (`Server` or `Client`)." => role(s) -> H3Role = s.shared.lock_h3().role();
+        "Returns a snapshot of connection-level HTTP/3 counters and telemetry." => stats(s) -> H3ConnectionStats = s.shared.lock_h3().stats();
+        "Returns the peer's advertised HTTP/3 [`PeerSettings`]." => peer_settings(s) -> PeerSettings = s.shared.lock_h3().peer_settings();
+        "Returns `true` once the peer's initial `SETTINGS` frame has been validated." => peer_settings_received(s) -> bool = s.shared.lock_h3().peer_settings_received();
+        "Returns the last `GOAWAY` stream/push ID received from the peer, if any." => peer_goaway_id(s) -> Option<u64> = s.shared.lock_h3().peer_goaway_id();
+        "Returns the maximum QUIC datagram payload size reported by `quinn`, if datagrams are enabled." => max_datagram_size(s) -> Option<usize> = s.shared.quic.max_datagram_size();
+        "Returns the effective RFC 9218 [`H3Priority`] for bidirectional request `stream_id`." => stream_priority(s, stream_id: u64) -> H3Priority = s.shared.lock_h3().stream_priority(stream_id);
+        "Returns the effective RFC 9218 [`H3Priority`] for server `push_id`." => push_priority(s, push_id: u64) -> H3Priority = s.shared.lock_h3().push_priority(push_id);
+        "Sets or overrides the RFC 9218 [`H3Priority`] tracked for bidirectional request `stream_id`." => set_stream_priority(s, stream_id: u64, priority: H3Priority) -> () = s.shared.lock_h3().set_stream_priority(stream_id, priority);
+        "Evaluates a decoded [`QuinnH3RequestHeaders`] against an RFC 8470 [`EarlyDataPolicy`]." => evaluate_early_data(_s, req: &QuinnH3RequestHeaders, received_in_early_data: bool, policy: &EarlyDataPolicy) -> EarlyDataDecision = req.evaluate_early_data(received_in_early_data, policy);
+        "Immediately closes the underlying QUIC connection with an RFC 9114 [`H3ErrorCode`] and reason phrase." => close(s, code: H3ErrorCode, reason: &[u8]) -> () = s.shared.close_with_h3_code(code, reason);
     }
-    /// Returns a reference to the underlying [`quinn::Connection`].
-    #[inline]
-    pub fn quic_connection(&self) -> &quinn::Connection {
-        &self.shared.quic
-    }
-    /// Returns the endpoint [`H3Role`] (`Server` or `Client`).
-    #[inline]
-    pub fn role(&self) -> H3Role {
-        self.shared.lock_h3().role()
-    }
-    /// Returns a snapshot of connection-level HTTP/3 counters and telemetry.
-    #[inline]
-    pub fn stats(&self) -> H3ConnectionStats {
-        self.shared.lock_h3().stats()
-    }
-    /// Returns the peer's advertised HTTP/3 [`PeerSettings`].
-    #[inline]
-    pub fn peer_settings(&self) -> PeerSettings {
-        self.shared.lock_h3().peer_settings()
-    }
-    /// Returns `true` once the peer's initial `SETTINGS` frame has been validated.
-    #[inline]
-    pub fn peer_settings_received(&self) -> bool {
-        self.shared.lock_h3().peer_settings_received()
-    }
-    /// Returns the last `GOAWAY` stream/push ID received from the peer, if any.
-    #[inline]
-    pub fn peer_goaway_id(&self) -> Option<u64> {
-        self.shared.lock_h3().peer_goaway_id()
-    }
-    /// Returns the maximum QUIC datagram payload size reported by `quinn`, if datagrams are enabled.
-    #[inline]
-    pub fn max_datagram_size(&self) -> Option<usize> {
-        self.shared.quic.max_datagram_size()
+    quinn_fwd! {
+        @aref
+        "Drives the peer's HTTP/3 Control unidirectional stream until connection close or protocol error.\n\nPer RFC 9114 §6.2.1, if the peer closes the Control stream with `FIN`, this method closes the QUIC connection with [`H3ErrorCode::ClosedCriticalStream`] and returns `Err(QuinnH3Error::H3(H3Error::ClosedCriticalStream))`." => drive_control_stream(s, stream_id: u64, recv: quinn::RecvStream, buf: Vec<u8>) -> Result<(), QuinnH3Error> = s.drive_critical_uni_stream(CriticalUniKind::Control, stream_id, recv, buf).await;
+        "Drives the peer's QPACK encoder unidirectional stream until connection close or protocol error." => drive_qpack_encoder_stream(s, stream_id: u64, recv: quinn::RecvStream, buf: Vec<u8>) -> Result<(), QuinnH3Error> = s.drive_critical_uni_stream(CriticalUniKind::QpackEncoder, stream_id, recv, buf).await;
+        "Drives the peer's QPACK decoder unidirectional stream until connection close or protocol error." => drive_qpack_decoder_stream(s, stream_id: u64, recv: quinn::RecvStream, buf: Vec<u8>) -> Result<(), QuinnH3Error> = s.drive_critical_uni_stream(CriticalUniKind::QpackDecoder, stream_id, recv, buf).await;
+        "Accepts an incoming peer-initiated bidirectional HTTP/3 request stream, demuxed concurrently from WebTransport bidirectional streams." => accept_request_stream(s) -> Result<QuinnH3BidiStream, QuinnH3Error> = s.accept_demuxed_bidi(&s.shared.h3_bidi_rx).await;
+        "Accepts the next incoming peer-initiated WebTransport unidirectional stream dispatched by [`Self::drive_uni_streams`]." => accept_webtransport_uni(s) -> Result<Option<QuinnH3WebTransportUniStream>, QuinnH3Error> = Ok(s.shared.wt_uni_rx.lock().await.recv().await);
+        "Accepts an incoming peer-initiated WebTransport bidirectional stream, validating its `0x41` signal and session ID without head-of-line blocking on stalled peer streams." => accept_webtransport_bidi(s) -> Result<QuinnH3WebTransportBidiStream, QuinnH3Error> = s.accept_demuxed_bidi(&s.shared.wt_bidi_rx).await;
+        "Sends a `GOAWAY` frame with explicit `id` on the local Control stream." => send_goaway(s, id: u64) -> Result<(), QuinnH3Error> = s.encode_and_write_control(|h3, buf| h3.encode_goaway(id, buf).map(|_| ())).await;
+        "Sends the RFC 9114 §5.2 Phase-1 graceful `GOAWAY` frame (maximum stream/push ID) on the local Control stream." => begin_graceful_shutdown(s) -> Result<(), QuinnH3Error> = s.encode_and_write_control(|h3, buf| h3.encode_graceful_goaway_initial(buf).map(|_| ())).await;
+        "Sends the RFC 9114 §5.2 Phase-2 final graceful `GOAWAY` frame on the local Control stream." => finish_graceful_shutdown(s) -> Result<(), QuinnH3Error> = s.encode_and_write_control(|h3, buf| h3.encode_graceful_goaway_final(buf).map(|_| ())).await;
+        "Sends an RFC 9218 `PRIORITY_UPDATE` frame on the local Control stream." => send_priority_update(s, is_push: bool, element_id: u64, priority_field_value: &[u8]) -> Result<(), QuinnH3Error> = s.encode_and_write_control(|h3, buf| h3.encode_priority_update(is_push, element_id, priority_field_value, buf).map(|_| ())).await;
+        "Sends an RFC 9412 `ORIGIN` frame on the local Control stream." => send_origin(s, origins: &[&[u8]]) -> Result<(), QuinnH3Error> = s.encode_and_write_control(|h3, buf| h3.encode_origin(origins, buf).map(|_| ())).await;
+        "Waits for the underlying QUIC connection to close and returns the close reason." => closed(s) -> quinn::ConnectionError = s.shared.quic.closed().await;
     }
     async fn open_qpack_uni_stream(&self, kind: UniStreamType, slot: &AsyncMutex<CriticalSendStream>, extra: Option<Vec<u8>>) -> Result<(), QuinnH3Error> {
         let mut hdr = Vec::with_capacity(2);
@@ -1341,21 +1256,6 @@ impl QuinnH3Connection {
                 Err(err) => return Err(QuinnH3Error::Read(err)),
             }
         }
-    }
-    /// Drives the peer's HTTP/3 Control unidirectional stream until connection close or protocol error.
-    ///
-    /// Per RFC 9114 §6.2.1, if the peer closes the Control stream with `FIN`, this method closes the
-    /// QUIC connection with [`H3ErrorCode::ClosedCriticalStream`] and returns `Err(QuinnH3Error::H3(H3Error::ClosedCriticalStream))`.
-    pub async fn drive_control_stream(&self, stream_id: u64, recv: quinn::RecvStream, buf: Vec<u8>) -> Result<(), QuinnH3Error> {
-        self.drive_critical_uni_stream(CriticalUniKind::Control, stream_id, recv, buf).await
-    }
-    /// Drives the peer's QPACK encoder unidirectional stream until connection close or protocol error.
-    pub async fn drive_qpack_encoder_stream(&self, stream_id: u64, recv: quinn::RecvStream, buf: Vec<u8>) -> Result<(), QuinnH3Error> {
-        self.drive_critical_uni_stream(CriticalUniKind::QpackEncoder, stream_id, recv, buf).await
-    }
-    /// Drives the peer's QPACK decoder unidirectional stream until connection close or protocol error.
-    pub async fn drive_qpack_decoder_stream(&self, stream_id: u64, recv: quinn::RecvStream, buf: Vec<u8>) -> Result<(), QuinnH3Error> {
-        self.drive_critical_uni_stream(CriticalUniKind::QpackDecoder, stream_id, recv, buf).await
     }
     async fn read_varint_with_timeout(recv: &mut quinn::RecvStream, buf: &mut Vec<u8>) -> Result<(u64, usize), H3Error> {
         let mut tmp = [0u8; 16];
@@ -1552,15 +1452,6 @@ impl QuinnH3Connection {
         let (send, recv) = self.shared.quic.open_bi().await?;
         Ok(QuinnH3BidiStream::new(Arc::clone(&self.shared), send, recv))
     }
-    /// Accepts an incoming peer-initiated bidirectional HTTP/3 request stream, demuxed concurrently from WebTransport bidirectional streams.
-    pub async fn accept_request_stream(&self) -> Result<QuinnH3BidiStream, QuinnH3Error> {
-        self.accept_demuxed_bidi(&self.shared.h3_bidi_rx).await
-    }
-    /// Accepts the next incoming peer-initiated WebTransport unidirectional stream dispatched by [`Self::drive_uni_streams`].
-    pub async fn accept_webtransport_uni(&self) -> Result<Option<QuinnH3WebTransportUniStream>, QuinnH3Error> {
-        let mut rx = self.shared.wt_uni_rx.lock().await;
-        Ok(rx.recv().await)
-    }
     async fn init_wt_outbound_stream(&self, session_id: u64, is_uni: bool, send: &mut quinn::SendStream, recv: Option<&mut quinn::RecvStream>) -> Result<u64, QuinnH3Error> {
         let stream_id = self.wt_local_stream_id(send.id().index(), is_uni)?;
         let mut hdr = Vec::with_capacity(16);
@@ -1612,10 +1503,6 @@ impl QuinnH3Connection {
         let (mut send, mut recv) = self.shared.quic.open_bi().await?;
         let stream_id = self.init_wt_outbound_stream(session_id, false, &mut send, Some(&mut recv)).await?;
         Ok(QuinnH3WebTransportBidiStream { shared: Arc::clone(&self.shared), stream_id, session_id, send, recv, buf: CursorBuf::new(), send_done: false, recv_done: false, released: false })
-    }
-    /// Accepts an incoming peer-initiated WebTransport bidirectional stream, validating its `0x41` signal and session ID without head-of-line blocking on stalled peer streams.
-    pub async fn accept_webtransport_bidi(&self) -> Result<QuinnH3WebTransportBidiStream, QuinnH3Error> {
-        self.accept_demuxed_bidi(&self.shared.wt_bidi_rx).await
     }
     /// Returns the maximum RFC 9297 HTTP/3 datagram payload size in bytes currently writable for `quarter_stream_id`,
     /// or `None` if datagrams are not negotiated, `quarter_stream_id` is invalid, or the peer reports no datagram MTU.
@@ -1686,54 +1573,6 @@ impl QuinnH3Connection {
         }
         Ok(())
     }
-    /// Sends a `GOAWAY` frame with explicit `id` on the local Control stream.
-    pub async fn send_goaway(&self, id: u64) -> Result<(), QuinnH3Error> {
-        self.encode_and_write_control(|h3, buf| h3.encode_goaway(id, buf).map(|_| ())).await
-    }
-    /// Sends the RFC 9114 §5.2 Phase-1 graceful `GOAWAY` frame (maximum stream/push ID) on the local Control stream.
-    pub async fn begin_graceful_shutdown(&self) -> Result<(), QuinnH3Error> {
-        self.encode_and_write_control(|h3, buf| h3.encode_graceful_goaway_initial(buf).map(|_| ())).await
-    }
-    /// Sends the RFC 9114 §5.2 Phase-2 final graceful `GOAWAY` frame on the local Control stream.
-    pub async fn finish_graceful_shutdown(&self) -> Result<(), QuinnH3Error> {
-        self.encode_and_write_control(|h3, buf| h3.encode_graceful_goaway_final(buf).map(|_| ())).await
-    }
-    /// Sends an RFC 9218 `PRIORITY_UPDATE` frame on the local Control stream.
-    pub async fn send_priority_update(&self, is_push: bool, element_id: u64, priority_field_value: &[u8]) -> Result<(), QuinnH3Error> {
-        self.encode_and_write_control(|h3, buf| h3.encode_priority_update(is_push, element_id, priority_field_value, buf).map(|_| ())).await
-    }
-    /// Returns the effective RFC 9218 [`H3Priority`] for bidirectional request `stream_id`.
-    #[inline]
-    pub fn stream_priority(&self, stream_id: u64) -> H3Priority {
-        self.shared.lock_h3().stream_priority(stream_id)
-    }
-    /// Returns the effective RFC 9218 [`H3Priority`] for server `push_id`.
-    #[inline]
-    pub fn push_priority(&self, push_id: u64) -> H3Priority {
-        self.shared.lock_h3().push_priority(push_id)
-    }
-    /// Sets or overrides the RFC 9218 [`H3Priority`] tracked for bidirectional request `stream_id`.
-    #[inline]
-    pub fn set_stream_priority(&self, stream_id: u64, priority: H3Priority) {
-        self.shared.lock_h3().set_stream_priority(stream_id, priority);
-    }
-    /// Sends an RFC 9412 `ORIGIN` frame on the local Control stream.
-    pub async fn send_origin(&self, origins: &[&[u8]]) -> Result<(), QuinnH3Error> {
-        self.encode_and_write_control(|h3, buf| h3.encode_origin(origins, buf).map(|_| ())).await
-    }
-    /// Evaluates a decoded [`QuinnH3RequestHeaders`] against an RFC 8470 [`EarlyDataPolicy`].
-    #[inline]
-    pub fn evaluate_early_data(&self, req: &QuinnH3RequestHeaders, received_in_early_data: bool, policy: &EarlyDataPolicy) -> EarlyDataDecision {
-        req.evaluate_early_data(received_in_early_data, policy)
-    }
-    /// Immediately closes the underlying QUIC connection with an RFC 9114 [`H3ErrorCode`] and reason phrase.
-    pub fn close(&self, code: H3ErrorCode, reason: &[u8]) {
-        self.shared.close_with_h3_code(code, reason);
-    }
-    /// Waits for the underlying QUIC connection to close and returns the close reason.
-    pub async fn closed(&self) -> quinn::ConnectionError {
-        self.shared.quic.closed().await
-    }
 }
 
 /// Async bidirectional HTTP/3 stream wrapping a `quinn` `(SendStream, RecvStream)` pair.
@@ -1777,47 +1616,36 @@ impl QuinnH3BidiStream {
             recv: QuinnH3RecvStream { shared, stream_id, recv, buf, read_buf: None, eof, remaining_data: 0, pending_blocked: 0, flags },
         }
     }
-    /// Returns `true` if the parent connection is currently in `0-RTT` early data.
-    #[inline]
-    pub fn is_early_data(&self) -> bool {
-        self.send.shared.in_0rtt.load(Ordering::Acquire)
-    }
-    /// Returns the numeric QUIC bidirectional stream ID.
-    #[inline]
-    pub fn stream_id(&self) -> u64 {
-        self.send.stream_id
-    }
     /// Splits this bidirectional stream into independent send and receive halves.
     #[inline]
     pub fn split(self) -> (QuinnH3SendStream, QuinnH3RecvStream) {
         (self.send, self.recv)
     }
-    /// Encodes and sends an HTTP/3 `HEADERS` frame (request, response, or `1xx` informational),
-    /// optionally finishing the send side (`fin = true`). Returns wire bytes written.
-    pub async fn send_headers(&mut self, headers: &[(&[u8], &[u8])], fin: bool) -> Result<usize, QuinnH3Error> {
-        self.send.send_headers(headers, fin).await
+    quinn_fwd! {
+        @ref
+        "Returns `true` if the parent connection is currently in `0-RTT` early data." => is_early_data(s) -> bool = s.send.shared.in_0rtt.load(Ordering::Acquire);
+        "Returns the numeric QUIC bidirectional stream ID." => stream_id(s) -> u64 = s.send.stream_id;
+        "Applies an RFC 9218 [`H3Priority`] urgency mapping to the underlying `quinn::SendStream`." => set_priority(s, priority: H3Priority) -> Result<(), QuinnH3Error> = s.send.set_priority(priority);
     }
-    /// Client-side alias for [`Self::send_headers`].
-    pub async fn send_request(&mut self, headers: &[(&[u8], &[u8])], fin: bool) -> Result<usize, QuinnH3Error> {
-        self.send.send_headers(headers, fin).await
+    quinn_fwd! {
+        @mut
+        "Finishes the send half of the stream (`FIN`)." => finish(s) -> Result<(), QuinnH3Error> = s.send.finish();
+        "Resets the send half of the stream with an RFC 9114 [`H3ErrorCode`]." => reset(s, code: H3ErrorCode) -> Result<(), QuinnH3Error> = s.send.reset(code);
+        "Sends `STOP_SENDING` on the receive half with an RFC 9114 [`H3ErrorCode`]." => stop(s, code: H3ErrorCode) -> Result<(), QuinnH3Error> = s.recv.stop(code);
     }
-    /// Server-side alias for [`Self::send_headers`].
-    pub async fn send_response(&mut self, headers: &[(&[u8], &[u8])], fin: bool) -> Result<usize, QuinnH3Error> {
-        self.send.send_headers(headers, fin).await
-    }
-    /// Encodes and sends an HTTP/3 `DATA` frame without copying `payload` into an intermediate heap buffer,
-    /// optionally finishing the send side (`fin = true`).
-    pub async fn send_data(&mut self, payload: &[u8], fin: bool) -> Result<usize, QuinnH3Error> {
-        self.send.send_data(payload, fin).await
-    }
-    /// Encodes and sends an HTTP/3 `DATA` frame from a [`Bytes`] payload using vectored zero-copy chunks,
-    /// optionally finishing the send side (`fin = true`).
-    pub async fn send_data_bytes(&mut self, payload: Bytes, fin: bool) -> Result<usize, QuinnH3Error> {
-        self.send.send_data_bytes(payload, fin).await
-    }
-    /// Sends an RFC 8470 §5.2 `425 Too Early` response (`:status: 425`, `content-length: 0`) and finishes the send side.
-    pub async fn send_too_early(&mut self) -> Result<usize, QuinnH3Error> {
-        self.send.send_too_early().await
+    quinn_fwd! {
+        @amut
+        "Encodes and sends an HTTP/3 `HEADERS` frame (request, response, or `1xx` informational), optionally finishing the send side (`fin = true`). Returns wire bytes written." => send_headers(s, headers: &[(&[u8], &[u8])], fin: bool) -> Result<usize, QuinnH3Error> = s.send.send_headers(headers, fin).await;
+        "Client-side alias for [`Self::send_headers`]." => send_request(s, headers: &[(&[u8], &[u8])], fin: bool) -> Result<usize, QuinnH3Error> = s.send.send_headers(headers, fin).await;
+        "Server-side alias for [`Self::send_headers`]." => send_response(s, headers: &[(&[u8], &[u8])], fin: bool) -> Result<usize, QuinnH3Error> = s.send.send_headers(headers, fin).await;
+        "Encodes and sends an HTTP/3 `DATA` frame without copying `payload` into an intermediate heap buffer, optionally finishing the send side (`fin = true`)." => send_data(s, payload: &[u8], fin: bool) -> Result<usize, QuinnH3Error> = s.send.send_data(payload, fin).await;
+        "Encodes and sends an HTTP/3 `DATA` frame from a [`Bytes`] payload using vectored zero-copy chunks, optionally finishing the send side (`fin = true`)." => send_data_bytes(s, payload: Bytes, fin: bool) -> Result<usize, QuinnH3Error> = s.send.send_data_bytes(payload, fin).await;
+        "Sends an RFC 8470 §5.2 `425 Too Early` response (`:status: 425`, `content-length: 0`) and finishes the send side." => send_too_early(s) -> Result<usize, QuinnH3Error> = s.send.send_too_early().await;
+        "Encodes and sends an HTTP/3 trailing `HEADERS` frame and finishes the send side." => send_trailers(s, trailers: &[(&[u8], &[u8])]) -> Result<usize, QuinnH3Error> = s.send.send_trailers(trailers).await;
+        "Encodes and sends an RFC 9297 / WebTransport [`Capsule`] wrapped in an HTTP/3 `DATA` frame on this Extended CONNECT stream." => send_capsule(s, capsule: &Capsule<'_>, fin: bool) -> Result<usize, QuinnH3Error> = s.send.send_capsule(capsule, fin).await;
+        "Sends a `DRAIN_WEBTRANSPORT_SESSION` capsule on this WebTransport session stream and marks the local session as draining." => drain_webtransport_session(s) -> Result<usize, QuinnH3Error> = s.send.drain_webtransport_session().await;
+        "Sends a `CLOSE_WEBTRANSPORT_SESSION` capsule with `FIN` on this WebTransport session stream and closes local session state." => close_webtransport_session(s, error_code: u32, message: &[u8]) -> Result<usize, QuinnH3Error> = s.send.close_webtransport_session(error_code, message).await;
+        "Sends any pending `WT_MAX_DATA` flow-control replenishment capsule queued for this WebTransport session stream." => flush_wt_max_data(s) -> Result<bool, QuinnH3Error> = s.send.flush_wt_max_data().await;
     }
     /// Evaluates `req` against `policy`; if rejected with `425 Too Early`, sends the RFC 8470 §5.2 response
     /// with `FIN` automatically and returns the [`EarlyDataDecision`].
@@ -1828,22 +1656,6 @@ impl QuinnH3BidiStream {
         }
         Ok(decision)
     }
-    /// Encodes and sends an HTTP/3 trailing `HEADERS` frame and finishes the send side.
-    pub async fn send_trailers(&mut self, trailers: &[(&[u8], &[u8])]) -> Result<usize, QuinnH3Error> {
-        self.send.send_trailers(trailers).await
-    }
-    /// Finishes the send half of the stream (`FIN`).
-    pub fn finish(&mut self) -> Result<(), QuinnH3Error> {
-        self.send.finish()
-    }
-    /// Resets the send half of the stream with an RFC 9114 [`H3ErrorCode`].
-    pub fn reset(&mut self, code: H3ErrorCode) -> Result<(), QuinnH3Error> {
-        self.send.reset(code)
-    }
-    /// Applies an RFC 9218 [`H3Priority`] urgency mapping to the underlying `quinn::SendStream`.
-    pub fn set_priority(&self, priority: H3Priority) -> Result<(), QuinnH3Error> {
-        self.send.set_priority(priority)
-    }
     /// Reads and validates the next HTTP/3 frame from the receive half, returning `Ok(None)` on clean `FIN`.
     pub async fn recv_frame(&mut self) -> Result<Option<QuinnH3StreamFrame>, QuinnH3Error> {
         let frame = self.recv.recv_frame().await?;
@@ -1851,22 +1663,6 @@ impl QuinnH3BidiStream {
             self.send.sync_priority_from_conn();
         }
         Ok(frame)
-    }
-    /// Encodes and sends an RFC 9297 / WebTransport [`Capsule`] wrapped in an HTTP/3 `DATA` frame on this Extended CONNECT stream.
-    pub async fn send_capsule(&mut self, capsule: &Capsule<'_>, fin: bool) -> Result<usize, QuinnH3Error> {
-        self.send.send_capsule(capsule, fin).await
-    }
-    /// Sends a `DRAIN_WEBTRANSPORT_SESSION` capsule on this WebTransport session stream and marks the local session as draining.
-    pub async fn drain_webtransport_session(&mut self) -> Result<usize, QuinnH3Error> {
-        self.send.drain_webtransport_session().await
-    }
-    /// Sends a `CLOSE_WEBTRANSPORT_SESSION` capsule with `FIN` on this WebTransport session stream and closes local session state.
-    pub async fn close_webtransport_session(&mut self, error_code: u32, message: &[u8]) -> Result<usize, QuinnH3Error> {
-        self.send.close_webtransport_session(error_code, message).await
-    }
-    /// Sends any pending `WT_MAX_DATA` flow-control replenishment capsule queued for this WebTransport session stream.
-    pub async fn flush_wt_max_data(&mut self) -> Result<bool, QuinnH3Error> {
-        self.send.flush_wt_max_data().await
     }
     /// Reads the next HTTP/3 `DATA` frame from this Extended CONNECT stream and decodes its RFC 9297 / WebTransport capsules,
     /// automatically flushing any queued `WT_MAX_DATA` flow-control replenishment capsules on the send half.
@@ -1878,10 +1674,6 @@ impl QuinnH3BidiStream {
                 () = self.send.shared.wt_max_data_notify.notified() => {}
             }
         }
-    }
-    /// Sends `STOP_SENDING` on the receive half with an RFC 9114 [`H3ErrorCode`].
-    pub fn stop(&mut self, code: H3ErrorCode) -> Result<(), QuinnH3Error> {
-        self.recv.stop(code)
     }
 }
 

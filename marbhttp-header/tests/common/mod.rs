@@ -4,3 +4,9 @@ pub fn with_sink<const N: usize, R>(f: impl FnOnce(&mut marbhttp_header::SliceSi
     let r = f(&mut sink);
     (r, sink.as_slice().to_vec())
 }
+
+pub fn enc_ok<const N: usize, E: core::fmt::Debug>(f: impl FnOnce(&mut marbhttp_header::SliceSink<'_>) -> Result<usize, E>) -> Vec<u8> {
+    let (res, out) = with_sink::<N, _>(f);
+    assert_eq!(res.unwrap(), out.len());
+    out
+}

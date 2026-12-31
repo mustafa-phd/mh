@@ -591,7 +591,7 @@ fn hex_val(b: u8) -> u8 {
     }
 }
 
-pub fn json_quote(s: &str) -> String {
+fn json_quote(s: &str) -> String {
     let mut buf = Vec::with_capacity(s.len() + 2);
     super::json::write_json_str(&mut buf, s);
     String::from_utf8(buf).unwrap_or_default()
@@ -607,7 +607,7 @@ pub fn format_py_g(v: f64) -> String {
     s
 }
 
-pub fn split_outside_quotes(text: &str, sep: char) -> Vec<&str> {
+fn split_outside_quotes(text: &str, sep: char) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut start = 0;
     let mut quoted = false;

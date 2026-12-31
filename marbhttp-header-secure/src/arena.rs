@@ -302,6 +302,20 @@ impl FieldBlock {
         (self.inline_buf_len, self.inline_hdr_len) = (end, i + 1);
         self.set_prov_flags(i, flags);
     }
+    #[inline(always)]
+    fn try_push_inline_pair(&mut self, name_len: usize, val_len: usize, flags: u8, write: impl FnOnce(&mut [u8], usize)) -> Option<Header> {
+        let (start, i) = (self.inline_buf_len, self.inline_hdr_len);
+        let total = name_len.checked_add(val_len)?;
+        if (self.heap_buf.len() | self.heap_headers.len()) != 0 || start + total > FIELD_BLOCK_INLINE_BUF || i >= FIELD_BLOCK_INLINE_HDRS {
+            return None;
+        }
+        let slab = self.ensure_inline();
+        write(&mut slab.buf, start);
+        let hdr = Header { name: Span { off: start as u32, len: name_len as u32 }, value: Span { off: (start + name_len) as u32, len: val_len as u32 } };
+        slab.headers[i] = hdr;
+        self.finish_inline_pair(start + total, i, flags);
+        Some(hdr)
+    }
     #[cold]
     #[inline(never)]
     fn push_span_header_slow(&mut self, hdr: Header, flags: u8) {
@@ -358,21 +372,15 @@ impl FieldBlock {
     #[doc = "Appends a `(name, value)` pair with default (non-static, indexable) flags."]
     #[inline]
     pub fn push(&mut self, name: &[u8], value: &[u8]) {
-        let (nl, vl, start, i) = (name.len(), value.len(), self.inline_buf_len, self.inline_hdr_len);
-        if (self.heap_buf.len() | self.heap_headers.len()) == 0
-            && let Some(total) = nl.checked_add(vl)
-            && start + total <= FIELD_BLOCK_INLINE_BUF
-            && i < FIELD_BLOCK_INLINE_HDRS
+        if self
+            .try_push_inline_pair(name.len(), value.len(), 0, |buf, start| {
+                copy_short_inline(&mut buf[start..start + name.len()], name);
+                copy_short_inline(&mut buf[start + name.len()..start + name.len() + value.len()], value);
+            })
+            .is_none()
         {
-            let voff = start + nl;
-            let slab = self.ensure_inline();
-            copy_short_inline(&mut slab.buf[start..voff], name);
-            copy_short_inline(&mut slab.buf[voff..start + total], value);
-            slab.headers[i] = Header { name: Span { off: start as u32, len: nl as u32 }, value: Span { off: voff as u32, len: vl as u32 } };
-            (self.inline_buf_len, self.inline_hdr_len) = (start + total, i + 1);
-            return;
+            self.push_slow(name, value);
         }
-        self.push_slow(name, value);
     }
     #[cold]
     #[inline(never)]
@@ -380,23 +388,23 @@ impl FieldBlock {
         let (vl, s) = (pair.len() - name_len, self.append_bytes(pair).off);
         self.push_span_header_flags(Header { name: Span { off: s, len: name_len as u32 }, value: Span { off: s + name_len as u32, len: vl as u32 } }, flags);
     }
-    #[doc = "Returns mutable references to inline storage when neither buffer nor header list has spilled to heap."]
     #[inline(always)]
-    pub fn inline_parts_mut(&mut self) -> Option<FieldBlockInlineParts<'_>> {
+    fn inline_parts_inner(&mut self, allocate: bool) -> Option<FieldBlockInlineParts<'_>> {
         if (self.heap_buf.len() | self.heap_headers.len()) != 0 {
             return None;
         }
-        let slab = self.inline.get_or_insert_with(Self::new_inline_slab);
+        let slab = if allocate { self.inline.get_or_insert_with(Self::new_inline_slab) } else { self.inline.as_deref_mut()? };
         Some(FieldBlockInlineParts { buf: &mut slab.buf, buf_len: &mut self.inline_buf_len, headers: &mut slab.headers, hdr_len: &mut self.inline_hdr_len, prov_packed: &mut self.inline_prov_packed })
+    }
+    #[doc = "Returns mutable references to inline storage when neither buffer nor header list has spilled to heap."]
+    #[inline(always)]
+    pub fn inline_parts_mut(&mut self) -> Option<FieldBlockInlineParts<'_>> {
+        self.inline_parts_inner(true)
     }
     #[doc = "Returns mutable references to existing inline storage without allocating a new slab when neither buffer nor header list has spilled to heap."]
     #[inline(always)]
     pub fn try_inline_parts_mut(&mut self) -> Option<FieldBlockInlineParts<'_>> {
-        if (self.heap_buf.len() | self.heap_headers.len()) != 0 {
-            return None;
-        }
-        let slab = self.inline.as_deref_mut()?;
-        Some(FieldBlockInlineParts { buf: &mut slab.buf, buf_len: &mut self.inline_buf_len, headers: &mut slab.headers, hdr_len: &mut self.inline_hdr_len, prov_packed: &mut self.inline_prov_packed })
+        self.inline_parts_inner(false)
     }
     #[doc = "Prepares compact heap storage with `reserved_slots` leading placeholder header slots, avoiding eager inline-slab allocation."]
     #[inline]
@@ -440,28 +448,17 @@ impl FieldBlock {
     #[doc = "Appends a contiguous `pair` (`name || value`) from a 32-byte tail-padded buffer using branchless [`copy_short_padded`]."]
     #[inline(always)]
     pub fn push_packed_pair_padded(&mut self, src_padded: &[u8], src_off: usize, len: usize, name_len: usize, flags: u8) {
-        let (i, start) = (self.inline_hdr_len, self.inline_buf_len);
-        if (self.heap_buf.len() | self.heap_headers.len()) == 0 && start + len <= FIELD_BLOCK_INLINE_BUF && i < FIELD_BLOCK_INLINE_HDRS {
-            let slab = self.ensure_inline();
-            copy_short_padded(&mut slab.buf, start, src_padded, src_off, len);
-            slab.headers[i] = Header { name: Span { off: start as u32, len: name_len as u32 }, value: Span { off: (start + name_len) as u32, len: (len - name_len) as u32 } };
-            self.finish_inline_pair(start + len, i, flags);
-            return;
+        if self.try_push_inline_pair(name_len, len - name_len, flags, |buf, start| copy_short_padded(buf, start, src_padded, src_off, len)).is_none() {
+            self.push_packed_pair_slow(&src_padded[src_off..src_off + len], name_len, flags);
         }
-        self.push_packed_pair_slow(&src_padded[src_off..src_off + len], name_len, flags);
     }
     #[doc = "Appends a contiguous `pair` (`name || value`) split at `name_len` with provenance flags."]
     #[inline(always)]
     pub fn push_packed_pair(&mut self, pair: &[u8], name_len: usize, sn: bool, sv: bool, ni: bool) {
-        let (len, i, start, flags) = (pair.len(), self.inline_hdr_len, self.inline_buf_len, u8::from(sn) | (u8::from(sv) << 1) | (u8::from(ni) << 4));
-        if (self.heap_buf.len() | self.heap_headers.len()) == 0 && start + len <= FIELD_BLOCK_INLINE_BUF && i < FIELD_BLOCK_INLINE_HDRS {
-            let slab = self.ensure_inline();
-            copy_short_inline(&mut slab.buf[start..start + len], pair);
-            slab.headers[i] = Header { name: Span { off: start as u32, len: name_len as u32 }, value: Span { off: (start + name_len) as u32, len: (len - name_len) as u32 } };
-            self.finish_inline_pair(start + len, i, flags);
-            return;
+        let flags = u8::from(sn) | (u8::from(sv) << 1) | (u8::from(ni) << 4);
+        if self.try_push_inline_pair(name_len, pair.len() - name_len, flags, |buf, start| copy_short_inline(&mut buf[start..start + pair.len()], pair)).is_none() {
+            self.push_packed_pair_slow(pair, name_len, flags);
         }
-        self.push_packed_pair_slow(pair, name_len, flags);
     }
     #[doc = "Appends `(name, val_prefix || value)` directly into the backing buffer."]
     #[inline]
@@ -495,17 +492,12 @@ impl FieldBlock {
     #[doc = "Appends `(name.to_ascii_lowercase(), value)` directly into the backing buffer."]
     #[inline]
     pub fn push_lower_name(&mut self, name: &[u8], value: &[u8]) -> Header {
-        let (nl, vl, i, start) = (name.len(), value.len(), self.inline_hdr_len, self.inline_buf_len);
-        let total = nl + vl;
-        if (self.heap_buf.len() | self.heap_headers.len()) == 0 && start + total <= FIELD_BLOCK_INLINE_BUF && i < FIELD_BLOCK_INLINE_HDRS {
-            let slab = self.ensure_inline();
-            for (d, &s) in slab.buf[start..start + nl].iter_mut().zip(name) {
+        if let Some(hdr) = self.try_push_inline_pair(name.len(), value.len(), 0, |buf, start| {
+            for (d, &s) in buf[start..start + name.len()].iter_mut().zip(name) {
                 *d = s.to_ascii_lowercase();
             }
-            copy_short_inline(&mut slab.buf[start + nl..start + total], value);
-            let hdr = Header { name: Span { off: start as u32, len: nl as u32 }, value: Span { off: (start + nl) as u32, len: vl as u32 } };
-            slab.headers[i] = hdr;
-            self.finish_inline_pair(start + total, i, 0);
+            copy_short_inline(&mut buf[start + name.len()..start + name.len() + value.len()], value);
+        }) {
             return hdr;
         }
         self.push_lower_name_slow(name, value)
@@ -775,6 +767,44 @@ impl<M: Copy + Default> DynamicArena<M> {
         abs
     }
     #[inline]
+    fn project_eviction(&self, entry_size: usize) -> (usize, usize, usize, usize) {
+        let (mut head, mut count, mut size) = (self.head, self.count, self.size);
+        let target = self.capacity - entry_size;
+        if size > target {
+            let mask = self.entries.len() - 1;
+            while count > 0 && size > target {
+                size -= self.entries[head].size();
+                head = head.wrapping_add(1) & mask;
+                count -= 1;
+            }
+        }
+        let proj_off = if count == 0 {
+            0
+        } else {
+            let dead = self.entries[head].off as usize;
+            if dead >= self.capacity.max(4096) {
+                self.data_len - dead
+            } else {
+                self.data_len
+            }
+        };
+        (head, count, size, proj_off)
+    }
+    #[inline]
+    fn commit_eviction(&mut self, proj_head: usize, proj_count: usize, proj_size: usize) {
+        if proj_count != self.count {
+            self.dropped += (self.count - proj_count) as u64;
+            (self.head, self.count, self.size) = (proj_head, proj_count, proj_size);
+        }
+    }
+    #[inline]
+    fn maybe_compact_head(&mut self) {
+        let dead = self.entries[self.head].off as usize;
+        if dead >= self.capacity.max(4096) {
+            self.compact(dead);
+        }
+    }
+    #[inline]
     fn prepare_insert(&mut self, name_len: usize, val_len: usize, clear_on_oversize: bool) -> Option<(usize, usize)> {
         let add = name_len.checked_add(val_len)?;
         let entry_size = add.checked_add(DYNAMIC_ENTRY_OVERHEAD)?;
@@ -787,47 +817,15 @@ impl<M: Copy + Default> DynamicArena<M> {
         if u32::try_from(name_len).is_err() || u32::try_from(val_len).is_err() {
             return None;
         }
-        let mut proj_count = self.count;
-        let mut proj_size = self.size;
-        let mut proj_head = self.head;
-        let mut proj_data_len = self.data_len;
-        if proj_size + entry_size > self.capacity {
-            let target = self.capacity - entry_size;
-            let mask = self.entries.len() - 1;
-            while proj_count > 0 && proj_size > target {
-                proj_size -= self.entries[proj_head].size();
-                proj_head = proj_head.wrapping_add(1) & mask;
-                proj_count -= 1;
-            }
-            if proj_count == 0 {
-                proj_data_len = 0;
-            }
-        }
-        let proj_off = if proj_count > 0 {
-            let dead = self.entries[proj_head].off as usize;
-            if dead >= self.capacity.max(4096) {
-                proj_data_len - dead
-            } else {
-                proj_data_len
-            }
-        } else {
-            proj_data_len
-        };
+        let (proj_head, proj_count, proj_size, proj_off) = self.project_eviction(entry_size);
         if u32::try_from(proj_off).is_err() || proj_off.checked_add(add).and_then(|n| n.checked_add(FIELD_BLOCK_INLINE_PAD)).is_none() {
             return None;
         }
-        if proj_count != self.count {
-            self.dropped += (self.count - proj_count) as u64;
-            (self.head, self.count, self.size) = (proj_head, proj_count, proj_size);
-            if self.count == 0 {
-                (self.data_len, self.head) = (0, 0);
-            }
-        }
-        if self.count > 0 {
-            let dead = self.entries[self.head].off as usize;
-            if dead >= self.capacity.max(4096) {
-                self.compact(dead);
-            }
+        self.commit_eviction(proj_head, proj_count, proj_size);
+        if self.count == 0 {
+            (self.data_len, self.head) = (0, 0);
+        } else {
+            self.maybe_compact_head();
         }
         let off = self.data_len;
         let needed = off + add + FIELD_BLOCK_INLINE_PAD;
@@ -867,28 +865,7 @@ impl<M: Copy + Default> DynamicArena<M> {
         }
         let (src_start, dst_off) = (src.off as usize, self.data_len);
         let needed = dst_off.checked_add(add)?.checked_add(FIELD_BLOCK_INLINE_PAD)?;
-        let mut proj_count = self.count;
-        let mut proj_size = self.size;
-        let mut proj_head = self.head;
-        let target = self.capacity - entry_size;
-        if proj_size > target {
-            let mask = self.entries.len() - 1;
-            while proj_count > 0 && proj_size > target {
-                proj_size -= self.entries[proj_head].size();
-                proj_head = proj_head.wrapping_add(1) & mask;
-                proj_count -= 1;
-            }
-        }
-        let proj_new_off = if proj_count == 0 {
-            0
-        } else {
-            let dead = self.entries[proj_head].off as usize;
-            if dead >= self.capacity.max(4096) {
-                dst_off - dead
-            } else {
-                dst_off
-            }
-        };
+        let (proj_head, proj_count, proj_size, proj_new_off) = self.project_eviction(entry_size);
         let new_off_u32 = u32::try_from(proj_new_off).ok()?;
         if needed > self.buf.len() {
             self.ensure_buf_len(needed);
@@ -901,18 +878,12 @@ impl<M: Copy + Default> DynamicArena<M> {
             None => self.buf.copy_within(src_start..src_start + add, dst_off),
         }
         self.data_len = dst_off + add;
-        if proj_count != self.count {
-            self.dropped += (self.count - proj_count) as u64;
-            (self.head, self.count, self.size) = (proj_head, proj_count, proj_size);
-        }
+        self.commit_eviction(proj_head, proj_count, proj_size);
         if self.count == 0 {
             self.buf.copy_within(dst_off..dst_off + add, 0);
             (self.data_len, self.head) = (add, 0);
         } else {
-            let dead = self.entries[self.head].off as usize;
-            if dead >= self.capacity.max(4096) {
-                self.compact(dead);
-            }
+            self.maybe_compact_head();
         }
         Some(self.push_entry(new_off_u32, name_len, val_len, entry_size, meta))
     }
@@ -1750,7 +1721,7 @@ impl<K: IntrusiveKey> IntrusiveList<K> {
         }
     }
     #[doc = "Unlinks detached `link`, updating neighbors and `head`/`tail`; returns `true` if empty."]
-    #[inline(always)]
+    #[inline]
     pub fn unlink_links<S: ?Sized>(&mut self, link: IntrusiveLink<K>, store: &mut S, mut link_of: impl FnMut(&mut S, K) -> Option<&mut IntrusiveLink<K>>) -> bool {
         if let Some(p) = K::from_link(link.prev) {
             if let Some(pl) = link_of(store, p) {
@@ -2631,7 +2602,7 @@ impl<S: Lru4ArenaSlot, A: Copy, const SETS: usize, const SLOTS: usize> Lru4Secti
         self.tags[idx & (SLOTS - 1)] = Self::tag_of(sig);
     }
     /// Probes the 4-way set for `sig` in MRU order, returning `(set, ord, idx)` on the first matching slot.
-    #[inline(always)]
+    #[inline]
     pub fn probe_set(&self, sig: u64, mut matches: impl FnMut(usize, &S, &[u8], &[A]) -> bool) -> Option<(usize, usize, usize)> {
         let (set, tag) = (Self::set_of(sig), Self::tag_of(sig));
         if !self.has_tag_in_set(set, tag) {
@@ -2649,7 +2620,7 @@ impl<S: Lru4ArenaSlot, A: Copy, const SETS: usize, const SLOTS: usize> Lru4Secti
         None
     }
     /// Probes the 4-way set for `sig`, promoting the matching way to MRU and returning its flat slot index.
-    #[inline(always)]
+    #[inline]
     pub fn probe_set_promote(&mut self, sig: u64, matches: impl FnMut(usize, &S, &[u8], &[A]) -> bool) -> Option<usize> {
         let (set, ord, idx) = self.probe_set(sig, matches)?;
         self.promote(set, ord);

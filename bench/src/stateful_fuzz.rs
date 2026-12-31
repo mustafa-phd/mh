@@ -5,8 +5,8 @@ use marbhttp_h3::{
     encode_h3_settings, encode_quic_packet_header, encode_varint, iter_coalesced_quic_packets, parse_connection_close, parse_quic_packet_header,
     qpack::{encode_decoder_instruction_into, QpackDecoderInstruction},
     transport::{H3TransportDriver, QuicTransport, TransportEvent},
-    Capsule, CapsuleReader, ConnectionCloseFrame, EncryptionLevel, H3Config, H3Connection, H3Error, H3ErrorCode, H3ErrorScope, H3Frame, H3Role, H3Setting, H3SettingId, QpackEncoder, QuicGsoBatcher, QuicLifecycle,
-    QuicPacketHeader, UniStreamType, ZeroRttPolicy, MAX_VARINT,
+    Capsule, CapsuleReader, ConnectionCloseFrame, EncryptionLevel, H3Config, H3Connection, H3Error, H3ErrorScope, H3Frame, H3Role, H3Setting, H3SettingId, QpackEncoder, QuicGsoBatcher, QuicLifecycle, QuicPacketHeader,
+    UniStreamType, ZeroRttPolicy, MAX_VARINT,
 };
 
 pub const STATEFUL_MODE_COUNT: usize = 4;
@@ -864,37 +864,26 @@ fn fuzz_quic_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: 
     Ok(())
 }
 
-#[derive(Default)]
-struct WtMemTransport {
-    uni: Vec<(u64, Vec<u8>, bool)>,
-    bidi: Vec<(u64, Vec<u8>, bool)>,
-    dgrams: Vec<Vec<u8>>,
-}
+use crate::loopback::MemQuicTransport as WtMemTransport;
 
-impl WtMemTransport {
-    fn is_empty(&self) -> bool {
-        self.uni.is_empty() && self.bidi.is_empty() && self.dgrams.is_empty()
+fn drain_wt_to(src: &mut WtMemTransport, ctx: &str, dst: &mut H3TransportDriver, dst_tx: &mut WtMemTransport) -> Result<(), String> {
+    let mut dummy_reset = false;
+    for (sid, data, fin) in std::mem::take(&mut src.uni) {
+        if let Err(e) = dst.process_event(dst_tx, TransportEvent::UniStreamData { stream_id: sid, data: &data, fin }, |_, _| {}) {
+            classify_h3_err(ctx, e, &mut dummy_reset)?;
+        }
     }
-
-    fn drain_to(&mut self, ctx: &str, dst: &mut H3TransportDriver, dst_tx: &mut Self) -> Result<(), String> {
-        let mut dummy_reset = false;
-        for (sid, data, fin) in std::mem::take(&mut self.uni) {
-            if let Err(e) = dst.process_event(dst_tx, TransportEvent::UniStreamData { stream_id: sid, data: &data, fin }, |_, _| {}) {
-                classify_h3_err(ctx, e, &mut dummy_reset)?;
-            }
+    for (sid, data, fin) in std::mem::take(&mut src.bidi) {
+        if let Err(e) = dst.process_event(dst_tx, TransportEvent::BidiStreamData { stream_id: sid, data: &data, fin }, |_, _| {}) {
+            classify_h3_err(ctx, e, &mut dummy_reset)?;
         }
-        for (sid, data, fin) in std::mem::take(&mut self.bidi) {
-            if let Err(e) = dst.process_event(dst_tx, TransportEvent::BidiStreamData { stream_id: sid, data: &data, fin }, |_, _| {}) {
-                classify_h3_err(ctx, e, &mut dummy_reset)?;
-            }
-        }
-        for dg in std::mem::take(&mut self.dgrams) {
-            if let Err(e) = dst.process_event(dst_tx, TransportEvent::Datagram { data: &dg }, |_, _| {}) {
-                classify_h3_err(ctx, e, &mut dummy_reset)?;
-            }
-        }
-        Ok(())
     }
+    for dg in std::mem::take(&mut src.dgrams) {
+        if let Err(e) = dst.process_event(dst_tx, TransportEvent::Datagram { data: &dg }, |_, _| {}) {
+            classify_h3_err(ctx, e, &mut dummy_reset)?;
+        }
+    }
+    Ok(())
 }
 
 fn drain_wt_pair(cli: &mut H3TransportDriver, cli_tx: &mut WtMemTransport, srv: &mut H3TransportDriver, srv_tx: &mut WtMemTransport) -> Result<(), String> {
@@ -903,39 +892,13 @@ fn drain_wt_pair(cli: &mut H3TransportDriver, cli_tx: &mut WtMemTransport, srv: 
             break;
         }
         if !cli_tx.is_empty() {
-            cli_tx.drain_to("wt_cli_to_srv", srv, srv_tx)?;
+            drain_wt_to(cli_tx, "wt_cli_to_srv", srv, srv_tx)?;
         }
         if !srv_tx.is_empty() {
-            srv_tx.drain_to("wt_srv_to_cli", cli, cli_tx)?;
+            drain_wt_to(srv_tx, "wt_srv_to_cli", cli, cli_tx)?;
         }
     }
     Ok(())
-}
-
-impl QuicTransport for WtMemTransport {
-    type Error = ();
-    fn send_uni_stream(&mut self, stream_id: u64, data: &[u8]) -> Result<usize, ()> {
-        self.uni.push((stream_id, data.to_vec(), false));
-        Ok(data.len())
-    }
-    fn send_uni_stream_fin(&mut self, stream_id: u64, data: &[u8], fin: bool) -> Result<usize, ()> {
-        self.uni.push((stream_id, data.to_vec(), fin));
-        Ok(data.len())
-    }
-    fn send_bidi_stream(&mut self, stream_id: u64, data: &[u8], fin: bool) -> Result<usize, ()> {
-        self.bidi.push((stream_id, data.to_vec(), fin));
-        Ok(data.len())
-    }
-    fn close_connection(&mut self, _: H3ErrorCode, _: &[u8]) -> Result<(), ()> {
-        Ok(())
-    }
-    fn send_datagram(&mut self, data: &[u8]) -> Result<usize, ()> {
-        self.dgrams.push(data.to_vec());
-        Ok(data.len())
-    }
-    fn max_datagram_size(&self) -> Option<usize> {
-        Some(1200)
-    }
 }
 
 fn wt_stateful_cfg(role: H3Role) -> H3Config {

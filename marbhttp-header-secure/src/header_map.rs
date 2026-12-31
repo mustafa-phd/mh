@@ -1026,7 +1026,7 @@ impl HeaderMap {
         self.chain_set_sensitive(head, sensitive);
         true
     }
-    #[inline(always)]
+    #[inline]
     fn capture_snap(&self) -> ExtendSnap {
         ExtendSnap {
             buf_len: self.buf.len(),
@@ -2001,32 +2001,26 @@ impl PartialEq for HeaderMap {
         if self.len == 0 {
             return true;
         }
-        if self.contiguous && other.contiguous && self.entries.len() == self.len && other.entries.len() == other.len {
-            let mut same_order = true;
-            for (a, b) in self.entries.iter().zip(other.entries.iter()) {
-                if a.known_id() != b.known_id()
-                    || a.value.as_slice(&self.buf) != b.value.as_slice(&other.buf)
-                    || (a.known_id() >= KnownHeader::COUNT as u8 && !eq_ascii_ci_fast(a.name.as_slice(&self.buf), b.name.as_slice(&other.buf)))
-                {
-                    same_order = false;
-                    break;
-                }
-            }
-            if same_order {
-                return true;
-            }
+        if self.contiguous
+            && other.contiguous
+            && self.entries.len() == self.len
+            && other.entries.len() == other.len
+            && self.entries.iter().zip(other.entries.iter()).all(|(a, b)| {
+                a.known_id() == b.known_id()
+                    && a.value.as_slice(&self.buf) == b.value.as_slice(&other.buf)
+                    && (a.known_id() < KnownHeader::COUNT as u8 || eq_ascii_ci_fast(a.name.as_slice(&self.buf), b.name.as_slice(&other.buf)))
+            })
+        {
+            return true;
         }
         if (self.known_mask[0] | self.known_mask[1]) != 0 {
             if let (Some(sk), Some(ok)) = (self.known.as_deref(), other.known.as_deref()) {
                 for (word_idx, &word) in self.known_mask.iter().enumerate() {
                     let mut m = word;
                     while m != 0 {
-                        let bit = m.trailing_zeros() as usize;
+                        let ki = (word_idx << 6) + m.trailing_zeros() as usize;
                         m &= m - 1;
-                        let ki = (word_idx << 6) + bit;
-                        let a = HeaderMapValues { map: self, cur: sk[ki].0 };
-                        let b = HeaderMapValues { map: other, cur: ok[ki].0 };
-                        if !a.eq(b) {
+                        if !(HeaderMapValues { map: self, cur: sk[ki].0 }).eq(HeaderMapValues { map: other, cur: ok[ki].0 }) {
                             return false;
                         }
                     }
@@ -2041,9 +2035,8 @@ impl PartialEq for HeaderMap {
                     let mut cur = other.order.head().unwrap_or(ORDER_NONE);
                     while cur != ORDER_NONE {
                         let e = other.entries[cur as usize];
-                        let kid = e.known_id() as usize;
-                        if kid < KnownHeader::COUNT && e.is_head() {
-                            other_heads[kid] = cur;
+                        if (e.known_id() as usize) < KnownHeader::COUNT && e.is_head() {
+                            other_heads[e.known_id() as usize] = cur;
                         }
                         cur = e.order.next;
                     }
@@ -2052,12 +2045,8 @@ impl PartialEq for HeaderMap {
                 while cur != ORDER_NONE {
                     let e = self.entries[cur as usize];
                     let kid = e.known_id() as usize;
-                    if kid < KnownHeader::COUNT && e.is_head() {
-                        let a = HeaderMapValues { map: self, cur };
-                        let b = HeaderMapValues { map: other, cur: other_heads[kid] };
-                        if !a.eq(b) {
-                            return false;
-                        }
+                    if kid < KnownHeader::COUNT && e.is_head() && !(HeaderMapValues { map: self, cur }).eq(HeaderMapValues { map: other, cur: other_heads[kid] }) {
+                        return false;
                     }
                     cur = e.order.next;
                 }
@@ -2071,13 +2060,10 @@ impl PartialEq for HeaderMap {
                     continue;
                 }
                 let name = self.entries[ch.0 as usize].name.as_slice(&self.buf);
-                let oslot = if same_seed { other.custom.find_by(k, |c| eq_ascii_ci_fast(other.entries[c.0 as usize].name.as_slice(&other.buf), name)) } else { other.find_custom_slot(name) };
-                let Some(oslot) = oslot else {
+                let Some(oslot) = (if same_seed { other.custom.find_by(k, |c| eq_ascii_ci_fast(other.entries[c.0 as usize].name.as_slice(&other.buf), name)) } else { other.find_custom_slot(name) }) else {
                     return false;
                 };
-                let a = HeaderMapValues { map: self, cur: ch.0 };
-                let b = HeaderMapValues { map: other, cur: other.custom.vals[oslot].0 };
-                if !a.eq(b) {
+                if !(HeaderMapValues { map: self, cur: ch.0 }).eq(HeaderMapValues { map: other, cur: other.custom.vals[oslot].0 }) {
                     return false;
                 }
                 remaining -= 1;

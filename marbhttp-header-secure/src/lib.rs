@@ -106,9 +106,14 @@ pub(crate) use http1_encode::http1_status_prefix;
 pub use http1_encode::{canonical_reason, encode_http1_request_head, encode_http1_request_head_version, encode_http1_response_head, encode_http1_response_head_version, Http1EncodeError};
 #[cfg(feature = "alloc")]
 pub use http1_encode::{encode_http1_request_head_map, encode_http1_request_head_map_version, encode_http1_response_head_map, encode_http1_response_head_map_version};
+#[cfg(feature = "std")]
+pub use http1_encode::{
+    write_http1_request_map_vectored, write_http1_request_map_vectored_version, write_http1_request_vectored, write_http1_request_vectored_version, write_http1_response_map_vectored,
+    write_http1_response_map_vectored_version, write_http1_response_vectored, write_http1_response_vectored_version, write_vectored_head_and_body, Http1WriteError,
+};
 pub use known_header::{classify_known_header, is_hop_by_hop_header, is_hop_by_hop_known, is_protected_connection_target, is_protected_forwarding_header, HeaderIndex, IndexedHeaderValuesIter, KnownHeader};
 #[cfg(feature = "alloc")]
-pub use pool::{AcquireOutcome, ConnectionPool, PoolConfig, PoolError, PoolStats, ReuseOrder};
+pub use pool::{AcquireOutcome, AltSvcPoolDecision, ConnectionPool, MuxAcquireOutcome, MuxConnId, MuxConnState, MuxPoolStats, MuxReleaseOutcome, PoolConfig, PoolError, PoolKey, PoolStats, ReuseOrder};
 pub use priority::{sfv, ExtensiblePriority};
 pub use range::{format_content_range, format_unsatisfied_content_range, parse_content_range, ContentRange, RangeError, ResolvedByteRange};
 #[cfg(feature = "alloc")]
@@ -361,14 +366,14 @@ pub mod _swar {
     }
     #[doc = "Lowercase ASCII hexadecimal digit lookup table."]
     pub const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
-    #[doc = "Static lowercase ASCII hexadecimal digit lookup table."]
-    pub static HEX_LOWER_STATIC: [u8; 16] = *HEX_LOWER;
+    #[doc = "Static lowercase ASCII hexadecimal digit lookup table (64-byte aligned)."]
+    pub static HEX_LOWER_STATIC: super::Aligned64<[u8; 16]> = super::Aligned64(*HEX_LOWER);
     #[doc = "Uppercase ASCII hexadecimal digit lookup table."]
     pub const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
-    #[doc = "Static uppercase ASCII hexadecimal digit lookup table."]
-    pub static HEX_UPPER_STATIC: [u8; 16] = *HEX_UPPER;
-    #[doc = "Static two-digit ASCII decimal pair lookup table (`\"00\"..=\"99\"`)."]
-    pub static DEC_PAIRS_STATIC: [u8; 200] = *super::DEC_PAIRS;
+    #[doc = "Static uppercase ASCII hexadecimal digit lookup table (64-byte aligned)."]
+    pub static HEX_UPPER_STATIC: super::Aligned64<[u8; 16]> = super::Aligned64(*HEX_UPPER);
+    #[doc = "Static two-digit ASCII decimal pair lookup table (`\"00\"..=\"99\"`, 64-byte aligned)."]
+    pub static DEC_PAIRS_STATIC: super::Aligned64<[u8; 200]> = super::Aligned64(*super::DEC_PAIRS);
     #[doc = "Shared static FIPS 180-4 SHA-256 round constants."]
     pub use super::sig_crypto::SHA256_K;
     #[doc = "Shared static FIPS 180-4 SHA-512 round constants."]
@@ -773,8 +778,8 @@ pub mod _swar {
     }
     #[doc = "Shared 256-entry character classification bitflags table (low 2 bits encode RFC 3986 pchar class)."]
     pub const CHAR_FLAGS_CONST: [u16; 256] = super::CHAR_FLAGS_CONST;
-    #[doc = "Static 256-entry character classification bitflags table (low 2 bits encode RFC 3986 pchar class)."]
-    pub static CHAR_FLAGS: [u16; 256] = super::CHAR_FLAGS_CONST;
+    #[doc = "Static 256-entry character classification bitflags table (64-byte aligned; low 2 bits encode RFC 3986 pchar class)."]
+    pub static CHAR_FLAGS: super::Aligned64<[u16; 256]> = super::Aligned64(super::CHAR_FLAGS_CONST);
 }
 /// Canonical internal RFC 9112 §7.1 chunk-size and chunk-extension parser shared across workspace crates.
 #[doc(hidden)]
@@ -896,7 +901,7 @@ pub mod _chunk {
     }
 
     /// Parses an RFC 9112 §7.1 chunk-size line (`hex[;ext]\r\n`), returning `Ok(Some((consumed, size)))`, `Ok(None)` if incomplete, or `Err(InvalidChunkSize)` if invalid.
-    #[inline(always)]
+    #[inline]
     pub fn parse_chunk_size(buf: &[u8], max_ext: Option<usize>) -> Result<Option<(usize, u64)>, InvalidChunkSize> {
         let (len, mut pos, mut size) = (buf.len(), 0usize, 0u64);
         while pos < len.min(16) {
@@ -985,12 +990,12 @@ pub(crate) fn eq_ascii_7(s: &[u8], a: &[u8; 4], b: &[u8; 4]) -> bool {
     s.len() == 7 && eq_ascii_4(s, 0, a) && eq_ascii_4(s, 3, b)
 }
 #[inline(always)]
-pub(crate) const fn eq_ascii_lower_const<const N: usize>(a: &[u8], lower: &[u8; N]) -> bool {
-    if a.len() != N {
+pub(crate) const fn eq_ascii_lower_const(a: &[u8], lower: &[u8]) -> bool {
+    if a.len() != lower.len() {
         return false;
     }
     let mut i = 0;
-    while i < N {
+    while i < lower.len() {
         let (c, l) = (a[i], lower[i]);
         if l >= b'a' && l <= b'z' {
             if (c | 0x20) != l {
@@ -1103,14 +1108,14 @@ pub const TE_TOKEN_CHARS: [bool; 256] = {
     }
     t
 };
-#[doc = "Static reference to the RFC 9110 tchar table, avoiding duplicated `.rodata` for runtime indexing."]
-pub static TE_TOKEN_CHARS_STATIC: [bool; 256] = TE_TOKEN_CHARS;
+#[doc = "Static reference to the RFC 9110 tchar table (64-byte aligned), avoiding duplicated `.rodata` for runtime indexing."]
+pub static TE_TOKEN_CHARS_STATIC: Aligned64<[bool; 256]> = Aligned64(TE_TOKEN_CHARS);
 #[doc = "Shared RFC 9110 tchar lookup table alias for sibling crates."]
 #[doc(hidden)]
 pub use TE_TOKEN_CHARS as TOKEN_MAP;
-#[doc = "Shared static ASCII hexadecimal nibble lookup table (`0..=15`, or `0xFF` for non-hex bytes)."]
+#[doc = "Shared static ASCII hexadecimal nibble lookup table (64-byte aligned; `0..=15`, or `0xFF` for non-hex bytes)."]
 #[doc(hidden)]
-pub static HEX_LUT: [u8; 256] = {
+pub static HEX_LUT: Aligned64<[u8; 256]> = Aligned64({
     let (mut t, mut i) = ([0xFFu8; 256], 0usize);
     while i < 256 {
         (t[i], i) = (
@@ -1124,7 +1129,7 @@ pub static HEX_LUT: [u8; 256] = {
         );
     }
     t
-};
+});
 #[doc = "Static reference to the shared ASCII hexadecimal nibble lookup table (`0..=15`, or `0xFF` for non-hex bytes)."]
 pub use HEX_LUT as HEX_LUT_STATIC;
 #[doc = "Returns `true` if `b` is a valid RFC 9110 token character (`tchar`), backed by the shared static flag table."]
@@ -1243,7 +1248,7 @@ impl Utf8ByteStepper {
     pub const fn new() -> Self {
         Self { need: 0, lo: 0x80, hi: 0xBF }
     }
-    #[inline(always)]
+    #[inline]
     pub fn push(&mut self, b: u8) -> bool {
         if self.need == 0 {
             let Some((n, lo, hi)) = (match b {
@@ -1274,13 +1279,41 @@ impl Utf8ByteStepper {
         self.need == 0
     }
 }
+/// 64-byte cache-line-aligned wrapper for static lookup tables.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C, align(64))]
-pub(crate) struct Aligned64<T>(pub(crate) T);
+pub struct Aligned64<T>(pub T);
 impl<T> core::ops::Deref for Aligned64<T> {
     type Target = T;
     #[inline(always)]
     fn deref(&self) -> &T {
         &self.0
+    }
+}
+impl<T, const N: usize, I: core::slice::SliceIndex<[T]>> core::ops::Index<I> for Aligned64<[T; N]> {
+    type Output = I::Output;
+    #[inline(always)]
+    fn index(&self, index: I) -> &Self::Output {
+        &self.0[index]
+    }
+}
+impl<T, const N: usize> AsRef<[T]> for Aligned64<[T; N]> {
+    #[inline(always)]
+    fn as_ref(&self) -> &[T] {
+        &self.0
+    }
+}
+impl<T: PartialEq, const N: usize> PartialEq<[T; N]> for Aligned64<[T; N]> {
+    #[inline(always)]
+    fn eq(&self, other: &[T; N]) -> bool {
+        self.0 == *other
+    }
+}
+impl<T: PartialEq, const N: usize> PartialEq<&[T; N]> for Aligned64<[T; N]> {
+    #[inline(always)]
+    fn eq(&self, other: &&[T; N]) -> bool {
+        self.0 == **other
     }
 }
 pub(crate) static LEN_MASK: Aligned64<[[u8; 16]; 17]> = Aligned64({
@@ -1351,7 +1384,7 @@ pub fn unescape_quoted_to_sink<S: ByteSink + ?Sized, E: Copy + From<SinkOverflow
 pub(crate) const DEC_PAIRS: &[u8; 200] =
     b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
 pub(crate) use _swar::DEC_PAIRS_STATIC;
-#[inline(always)]
+#[inline]
 pub(crate) fn fmt_u64_back(mut u: u64, buf: &mut [u8]) -> usize {
     let mut i = buf.len();
     while u >= 100 {

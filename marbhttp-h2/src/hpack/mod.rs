@@ -148,12 +148,6 @@ pub(super) fn mix_val_hash(hn: u64, v: &[u8]) -> u64 {
     hash_bytes_wy::<false>(v, hn)
 }
 
-#[cold]
-#[inline(never)]
-fn eq_slice_cold(a: &[u8], b: &[u8]) -> bool {
-    a == b
-}
-
 #[inline(always)]
 fn eq_chunks_diff<const N: usize>(a: &[u8], b: &[u8]) -> u64 {
     let (Some(fa), Some(fb), Some(la), Some(lb)) = (a.first_chunk::<N>(), b.first_chunk::<N>(), a.last_chunk::<N>(), b.last_chunk::<N>()) else {
@@ -169,93 +163,51 @@ fn eq_chunks_diff<const N: usize>(a: &[u8], b: &[u8]) -> u64 {
     diff
 }
 
-#[inline(always)]
-fn eq_tiny_diff(a: &[u8], b: &[u8], n: usize) -> u64 {
-    if n >= 8 {
-        eq_chunks_diff::<8>(a, b)
-    } else if n >= 4 {
-        let (Some(fa), Some(fb), Some(la), Some(lb)) = (a.first_chunk::<4>(), b.first_chunk::<4>(), a.last_chunk::<4>(), b.last_chunk::<4>()) else {
-            return 1;
-        };
-        ((u32::from_ne_bytes(*fa) ^ u32::from_ne_bytes(*fb)) | (u32::from_ne_bytes(*la) ^ u32::from_ne_bytes(*lb))) as u64
-    } else if n != 0 {
-        ((a[0] ^ b[0]) | (a[n >> 1] ^ b[n >> 1]) | (a[n - 1] ^ b[n - 1])) as u64
-    } else {
-        0
-    }
+#[inline(never)]
+fn eq_chunks_diff_128(a: &[u8], b: &[u8]) -> u64 {
+    eq_chunks_diff::<128>(a, b)
 }
 
 #[inline(always)]
-pub(super) fn eq_le128(a: &[u8], b: &[u8]) -> bool {
+pub(super) fn eq_bounded_diff<const MIN: usize, const MAX: usize>(a: &[u8], b: &[u8]) -> u64 {
     let n = a.len();
-    if n >= 64 {
-        eq_chunks_diff::<64>(a, b) == 0
-    } else if n < 16 {
-        eq_tiny_diff(a, b, n) == 0
-    } else if n < 32 {
-        eq_chunks_diff::<16>(a, b) == 0
-    } else {
-        eq_chunks_diff::<32>(a, b) == 0
+    if MAX > 64 && MAX <= 256 && n >= 64 {
+        return if MAX <= 128 || n <= 128 { eq_chunks_diff::<64>(a, b) } else { eq_chunks_diff_128(a, b) };
     }
-}
-
-#[inline(always)]
-pub(super) fn eq_4_16_diff(a: &[u8], b: &[u8]) -> u64 {
-    if a.len() >= 8 {
-        eq_chunks_diff::<8>(a, b)
-    } else {
-        let (Some(fa), Some(fb), Some(la), Some(lb)) = (a.first_chunk::<4>(), b.first_chunk::<4>(), a.last_chunk::<4>(), b.last_chunk::<4>()) else {
-            return 1;
-        };
-        ((u32::from_ne_bytes(*fa) ^ u32::from_ne_bytes(*fb)) | (u32::from_ne_bytes(*la) ^ u32::from_ne_bytes(*lb))) as u64
-    }
-}
-
-#[inline(always)]
-pub(super) fn eq_4_16(a: &[u8], b: &[u8]) -> bool {
-    eq_4_16_diff(a, b) == 0
-}
-
-#[inline(always)]
-pub(super) fn eq_le64_diff(a: &[u8], b: &[u8]) -> u64 {
-    let n = a.len();
-    if n <= 16 {
-        eq_tiny_diff(a, b, n)
-    } else if n <= 32 {
+    if MAX <= 16 || n <= 16 {
+        if MIN >= 8 || n >= 8 {
+            eq_chunks_diff::<8>(a, b)
+        } else if MIN >= 4 || n >= 4 {
+            let (Some(fa), Some(fb), Some(la), Some(lb)) = (a.first_chunk::<4>(), b.first_chunk::<4>(), a.last_chunk::<4>(), b.last_chunk::<4>()) else {
+                return 1;
+            };
+            ((u32::from_ne_bytes(*fa) ^ u32::from_ne_bytes(*fb)) | (u32::from_ne_bytes(*la) ^ u32::from_ne_bytes(*lb))) as u64
+        } else if n != 0 {
+            ((a[0] ^ b[0]) | (a[n >> 1] ^ b[n >> 1]) | (a[n - 1] ^ b[n - 1])) as u64
+        } else {
+            0
+        }
+    } else if MAX <= 32 || n <= 32 {
         eq_chunks_diff::<16>(a, b)
-    } else {
+    } else if MAX <= 256 || n <= 64 {
         eq_chunks_diff::<32>(a, b)
-    }
-}
-
-#[inline(always)]
-pub(super) fn eq_le64(a: &[u8], b: &[u8]) -> bool {
-    eq_le64_diff(a, b) == 0
-}
-
-#[inline(always)]
-pub(super) fn eq_same_len_short(a: &[u8], b: &[u8]) -> bool {
-    let n = a.len();
-    if n <= 16 {
-        eq_tiny_diff(a, b, n) == 0
-    } else if n <= 32 {
-        eq_chunks_diff::<16>(a, b) == 0
-    } else if n <= 64 {
-        eq_chunks_diff::<32>(a, b) == 0
+    } else if n <= 128 {
+        eq_chunks_diff::<64>(a, b)
+    } else if n <= 256 {
+        eq_chunks_diff_128(a, b)
     } else {
-        eq_slice_cold(a, b)
+        u64::from(!eq_bytes_swar(a, b))
     }
+}
+
+#[inline(always)]
+pub(super) fn eq_bounded<const MIN: usize, const MAX: usize>(a: &[u8], b: &[u8]) -> bool {
+    eq_bounded_diff::<MIN, MAX>(a, b) == 0
 }
 
 #[inline(always)]
 pub(super) const fn pack_exact_fp(h: u64, nl: usize, vl: usize) -> u32 {
     ((h as u32) ^ ((nl as u32) << 16) ^ (vl as u32)) | 1
-}
-
-#[cold]
-#[inline(never)]
-fn decode_int_cold(buf: &[u8], prefix_bits: u8) -> Result<(usize, usize), H2Error> {
-    decode_int(buf, prefix_bits)
 }
 
 #[inline(always)]
@@ -267,7 +219,7 @@ pub(super) fn decode_int_fast<const PB: u8>(buf: &[u8], pos: usize) -> Result<(u
     } else if buf.get(pos + 1).is_some_and(|&b1| b1 < 0x80) {
         Ok(((mask as usize) + (buf[pos + 1] as usize), 2))
     } else {
-        decode_int_cold(&buf[pos..], PB)
+        decode_int(&buf[pos..], PB)
     }
 }
 
@@ -299,42 +251,33 @@ static STATIC_NAME_HASH: Aligned64<[u8; 128]> = Aligned64({
 
 #[inline]
 fn find_static_pseudo(name: &[u8], value: &[u8]) -> Option<(usize, bool)> {
-    match name.len() {
-        5 if name == b":path" => Some(if value == b"/" {
-            (4, true)
-        } else if eq_bytes_swar(value, b"/index.html") {
-            (5, true)
-        } else {
-            (4, false)
+    match name {
+        b":path" => Some(match value {
+            b"/" => (4, true),
+            b"/index.html" => (5, true),
+            _ => (4, false),
         }),
-        7 => match name[2] {
-            b'e' if name == b":method" => Some(if value == b"GET" {
-                (2, true)
-            } else if value == b"POST" {
-                (3, true)
-            } else {
-                (2, false)
-            }),
-            b'c' if name == b":scheme" => Some(if value == b"http" {
-                (6, true)
-            } else if value == b"https" {
-                (7, true)
-            } else {
-                (6, false)
-            }),
-            b't' if name == b":status" => Some(match value {
-                b"200" => (8, true),
-                b"204" => (9, true),
-                b"206" => (10, true),
-                b"304" => (11, true),
-                b"400" => (12, true),
-                b"404" => (13, true),
-                b"500" => (14, true),
-                _ => (8, false),
-            }),
-            _ => None,
-        },
-        10 if eq_bytes_swar(name, b":authority") => Some((1, value.is_empty())),
+        b":method" => Some(match value {
+            b"GET" => (2, true),
+            b"POST" => (3, true),
+            _ => (2, false),
+        }),
+        b":scheme" => Some(match value {
+            b"http" => (6, true),
+            b"https" => (7, true),
+            _ => (6, false),
+        }),
+        b":status" => Some(match value {
+            b"200" => (8, true),
+            b"204" => (9, true),
+            b"206" => (10, true),
+            b"304" => (11, true),
+            b"400" => (12, true),
+            b"404" => (13, true),
+            b"500" => (14, true),
+            _ => (8, false),
+        }),
+        b":authority" => Some((1, value.is_empty())),
         _ => None,
     }
 }
@@ -422,26 +365,6 @@ pub(super) fn check_or_insert_recent(table: &mut [u16; CACHE_RECENT_LEN], sig: u
     table[base + 1] = table[base];
     table[base] = tag;
     false
-}
-
-#[inline]
-pub(super) fn admit_or_init_sig<C>(
-    cache: &mut Option<alloc::boxed::Box<C>>, last_sig: &mut u64, sig: u64, alloc_cache: impl FnOnce(&mut Option<alloc::boxed::Box<C>>) -> &mut C, recent_part: impl FnOnce(&mut C) -> &mut [u16; CACHE_RECENT_LEN],
-) -> bool {
-    if let Some(c) = cache.as_deref_mut() {
-        check_or_insert_recent(recent_part(c), sig)
-    } else if *last_sig == 0 {
-        *last_sig = sig;
-        false
-    } else if *last_sig == sig {
-        true
-    } else {
-        let prev = *last_sig;
-        let recent = recent_part(alloc_cache(cache));
-        let _ = check_or_insert_recent(recent, prev);
-        let _ = check_or_insert_recent(recent, sig);
-        false
-    }
 }
 
 /// Decodes an RFC 7541 §5.1 variable-length integer with `prefix_bits` in `1..=8`, returning `(value, bytes_consumed)`.

@@ -167,10 +167,12 @@ its spans to it.)
   property lookup, and `ByteSink` encoder (`Baggage`, `BaggageMember`,
   `BaggageProperty`, `BaggagePropertyIter`, `parse_baggage`, `find_baggage`,
   `BaggageError`).
-- **`cdn_cache`**: Zero-copy, allocation-free RFC 9213 `CDN-Cache-Control` and
-  RFC 9211 `Cache-Status` Structured Field codecs (`CdnCacheControl`,
-  `CacheStatus`, `CacheStatusEntry`, `CacheIdentifier`, `CacheStatusForward`,
-  `parse_cache_status`, `encode_cache_status`, `CdnCacheError`).
+- **`cdn_cache`**: Zero-copy, allocation-free RFC 9213 `CDN-Cache-Control`,
+  RFC 9211 `Cache-Status`, and `No-Vary-Search` Structured Field codecs
+  (`CdnCacheControl`, `CacheStatus`, `CacheStatusEntry`, `CacheIdentifier`,
+  `CacheStatusForward`, `parse_cache_status`, `encode_cache_status`,
+  `NoVarySearch`, `NoVarySearchParams`, `NoVarySearchStringIter`,
+  `CdnCacheError`).
 - **`redirect`**: Cross-origin and TLS scheme-downgrade redirect origin parser,
   method rewriter, `Host` updater, and credential-stripping header sanitizer
   (`parse_uri_origin`, `classify_redirect`, `same_origin`, `is_scheme_downgrade`,
@@ -183,9 +185,19 @@ its spans to it.)
   `marbhttp-body-secure` and `marbhttp-h2`.
 - **`digest`**: Zero-copy, allocation-free RFC 9530 HTTP Digest header parsers
   and `ByteSink` encoders built on `sfv` (`ContentDigest`, `ReprDigest`,
-  `WantContentDigest`, `WantReprDigest`, `DigestEntry`, `DigestPreference`,
-  `DigestIter`, `WantDigestIter`, `encode_digests`, `encode_want_digests`,
-  `DigestError`).
+  `WantContentDigest`, `WantReprDigest`, `UnencodedDigest`,
+  `WantUnencodedDigest`, `is_deprecated_algorithm`, `DigestEntry`,
+  `DigestPreference`, `DigestIter`, `WantDigestIter`, `encode_digests`,
+  `encode_want_digests`, `DigestError`).
+- **`client_cert`**: Zero-copy, allocation-free RFC 9440 `Client-Cert` and
+  `Client-Cert-Chain` Structured Field Values parsers and `ByteSink` encoders
+  (`ClientCert`, `ClientCertChain`, `ClientCertChainIter`, `ClientCertError`,
+  `encode_client_cert`, `encode_client_cert_chain`).
+- **`transcode`**: Zero-copy RFC 9110 §8.8.3/§14 & RFC 9111 §5.2.1.6/§5.2.2.6
+  proxy transcoding invariants (`TranscodeMode`, `TranscodeError`,
+  `has_no_transform`, `allows_transcode`, `is_weak_etag`, `is_valid_etag`,
+  `weaken_etag`, `weaken_etag_header`, `strip_range_for_transcode`,
+  `apply_response_transcode`).
 - **`trace_context`**: Zero-copy, allocation-free W3C Trace Context
   `traceparent` and `tracestate` parsers, multi-header `CombinableTypedHeader`
   support, and `ByteSink` encoders (`Traceparent`, `Tracestate`,
@@ -207,8 +219,10 @@ its spans to it.)
   `Dictionary-ID`) and dictionary match evaluation.
 - **`early_data`**: Zero-copy, allocation-free RFC 8470 `Early-Data: 1` and
   `425 Too Early` replay-safety evaluation helpers.
-- **`pool`** (`alloc`/`std`): Reusable `BufferPool` for bounded scratch buffer
-  recycling without repeated heap allocations.
+- **`pool`** (`alloc`/`std`): Sans-IO per-origin `ConnectionPool<T>`
+  (`PoolConfig`, `ReuseOrder`, `AcquireOutcome`, `PoolStats`, `PoolError`) for
+  bounded idle/active connection lifecycle management without async runtime
+  dependencies.
 - **`origin`**: Shared RFC 8336 (HTTP/2) and RFC 9412 (HTTP/3) `ORIGIN` frame
   payload length validation and `ByteSink` / slice encoders (`payload_len`,
   `write_payload_into_slice`, `encode_payload_into`, `OriginEncodeError`).

@@ -90,12 +90,6 @@ impl Mt19937 {
         Some(Self::from_key(&limbs))
     }
 
-    /// Seeds from an entropy source (fast non-blocking counter + timestamp mix).
-    pub fn from_entropy() -> Self {
-        let r = next_entropy_u64();
-        Self::from_key(&[r as u32, (r >> 32) as u32])
-    }
-
     #[inline(never)]
     fn twist(&mut self) {
         const MAG01: [u32; 2] = [0, MATRIX_A];
@@ -113,7 +107,7 @@ impl Mt19937 {
     }
 
     #[inline(always)]
-    pub fn next_u32(&mut self) -> u32 {
+    fn next_u32(&mut self) -> u32 {
         if self.index >= N {
             self.twist();
         }

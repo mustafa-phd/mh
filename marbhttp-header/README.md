@@ -81,7 +81,8 @@ Two APIs live in this crate, and they are NOT the same parser:
 
 2. Span API: `marbhttp_header::span::parse_request(buf, &mut Request)` and
    `marbhttp_header::span::parse_response(buf, &mut Response)` (plus
-   `parse_request_secure` / `parse_response_secure` for untrusted input).
+   `parse_request_secure` / `parse_response_secure` for untrusted input, and
+   pipelined batch helpers `parse_requests_batch` / `parse_responses_batch`).
    This is the Normal/Secure full-parse API (see Modes below).
    It returns offsets,
    not &str/&[u8] pairs: `Span { off: u32, len: u32 }`, 8 bytes per span,
@@ -203,7 +204,7 @@ tests are consolidated via `tests/integration.rs` across `tests/cases/suite.rs`,
 `tests/cases/content_and_preconditions.rs`, `tests/cases/fused_secure_and_errors_parity.rs`,
 `tests/cases/hot_path_opt_tests.rs`, `tests/cases/parsers_uri_resume.rs`,
 `tests/cases/perf_security_opt.rs`, `tests/cases/simd_cliffs_regression.rs`, and
-`tests/cases/simd_parity.rs` (plus 8 bounded Kani harnesses in `src/kani_proofs.rs`;
+`tests/cases/simd_parity.rs` (plus 9 bounded Kani harnesses in `src/kani_proofs.rs`;
 run `cargo test --release -p marbhttp-header` and `cargo test --doc -p marbhttp-header`). Span API correctness is covered by
 differential tests (tight == scalar on method/path/headers,
 truncations, empty names at <64/=64/>64 bytes, CONNECT/Host/
@@ -212,7 +213,7 @@ the bench input.
 
 ## Lazy mode
 
-`marbhttp_header::lazy::parse_head(buf)` parses request line only, then finds the
+`marbhttp_header::lazy::parse_head(buf)` (and pipelined `lazy::parse_heads_batch`) parses request line only, then finds the
 blank line end with AVX512 CRLF masks, without parsing any header.
 `marbhttp_header::lazy::get_header(buf, &head, b"Host")` parses one header on demand,
 case-insensitive via `to_ascii_lowercase` per byte.

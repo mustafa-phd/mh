@@ -196,7 +196,7 @@ pub const fn _swar_dec8_le(d: u64) -> u64 {
 }
 #[doc = "Parses a base-10 `u64` starting at `b[i]` with SWAR acceleration (internal shared helper)."]
 #[doc(hidden)]
-#[inline(always)]
+#[inline]
 pub fn _parse_digits(b: &[u8], mut i: usize) -> Result<(u64, usize), RangeError> {
     let (len, start, mut val, lim) = (b.len(), i, 0u64, b.len().min(i + 18));
     while i + 8 <= lim {

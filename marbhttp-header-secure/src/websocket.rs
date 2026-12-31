@@ -85,6 +85,13 @@ fn validate_b64_fixed<const N: usize>(input: &[u8], expected_pad: usize, invalid
     out.copy_from_slice(s);
     Ok(out)
 }
+#[inline]
+fn encode_ws_list<S: ByteSink + ?Sized>(out: &mut S, raw_len: usize, pad: usize, f: impl FnOnce(&mut S) -> Result<(), SinkOverflow>) -> Result<usize, SinkOverflow> {
+    if out.is_unbounded() {
+        out.reserve(raw_len.saturating_add(pad));
+    }
+    write_atomic(out, f)
+}
 trait WsWriter {
     type Err;
     fn push_bytes(&mut self, b: &[u8]) -> Result<(), Self::Err>;
@@ -212,10 +219,7 @@ impl<'a> Upgrade<'a> {
     #[doc = "Transactionally encodes this `Upgrade` header value into `out` in canonical `\", \"` form."]
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
-        if out.is_unbounded() {
-            out.reserve(self.raw.len().saturating_add(8));
-        }
-        write_atomic(out, |s| self.write_to(s))
+        encode_ws_list(out, self.raw.len(), 8, |s| self.write_to(s))
     }
 }
 impl fmt::Display for Upgrade<'_> {
@@ -299,7 +303,7 @@ impl SecWebSocketKey {
         Self(out)
     }
 }
-static WS_GUID_WORDS: [u32; 10] = {
+static WS_GUID_WORDS: crate::Aligned64<[u32; 10]> = crate::Aligned64({
     let mut w = [0u32; 10];
     let mut i = 0usize;
     while i < 9 {
@@ -308,7 +312,7 @@ static WS_GUID_WORDS: [u32; 10] = {
     }
     w[9] = 0x8000_0000;
     w
-};
+});
 static WS_ACCEPT_W1_K: crate::Aligned64<[u32; 80]> = crate::Aligned64({
     let mut w = [0u32; 80];
     w[15] = 0x0000_01E0;
@@ -334,10 +338,10 @@ static WS_ACCEPT_W1_K: crate::Aligned64<[u32; 80]> = crate::Aligned64({
     w
 });
 macro_rules! sha1_sched {
-    ($w:ident, $i:expr) => {{
+    ($w:ident, $i:expr, $k:expr) => {{
         let t = ($w[($i + 13) & 15] ^ $w[($i + 8) & 15] ^ $w[($i + 2) & 15] ^ $w[$i & 15]).rotate_left(1);
         $w[$i & 15] = t;
-        t
+        t.wrapping_add($k)
     }};
 }
 macro_rules! sha1_r0 {
@@ -367,6 +371,13 @@ macro_rules! sha1_step5 {
         $r!($b, $c, $d, $e, $a, $w4);
     };
 }
+macro_rules! sha1_sched_round {
+    ($r:ident, $a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $w:ident, $start:expr, $end:expr, $k:expr) => {
+        for i in ($start..$end).step_by(5) {
+            sha1_step5!($r, $a, $b, $c, $d, $e, sha1_sched!($w, i, $k), sha1_sched!($w, i + 1, $k), sha1_sched!($w, i + 2, $k), sha1_sched!($w, i + 3, $k), sha1_sched!($w, i + 4, $k));
+        }
+    };
+}
 #[inline]
 fn sha1_add_state(state: &mut [u32; 5], vals: [u32; 5]) {
     for (s, v) in state.iter_mut().zip(vals) {
@@ -380,64 +391,10 @@ fn sha1_compress_block0(state: &mut [u32; 5], w: &mut [u32; 16]) {
     for i in (0..15).step_by(5) {
         sha1_step5!(sha1_r0, a, b, c, d, e, w[i].wrapping_add(K[0]), w[i + 1].wrapping_add(K[0]), w[i + 2].wrapping_add(K[0]), w[i + 3].wrapping_add(K[0]), w[i + 4].wrapping_add(K[0]));
     }
-    sha1_step5!(
-        sha1_r0,
-        a,
-        b,
-        c,
-        d,
-        e,
-        w[15].wrapping_add(K[0]),
-        sha1_sched!(w, 16).wrapping_add(K[0]),
-        sha1_sched!(w, 17).wrapping_add(K[0]),
-        sha1_sched!(w, 18).wrapping_add(K[0]),
-        sha1_sched!(w, 19).wrapping_add(K[0])
-    );
-    for i in (20..40).step_by(5) {
-        sha1_step5!(
-            sha1_r1,
-            a,
-            b,
-            c,
-            d,
-            e,
-            sha1_sched!(w, i).wrapping_add(K[1]),
-            sha1_sched!(w, i + 1).wrapping_add(K[1]),
-            sha1_sched!(w, i + 2).wrapping_add(K[1]),
-            sha1_sched!(w, i + 3).wrapping_add(K[1]),
-            sha1_sched!(w, i + 4).wrapping_add(K[1])
-        );
-    }
-    for i in (40..60).step_by(5) {
-        sha1_step5!(
-            sha1_r2,
-            a,
-            b,
-            c,
-            d,
-            e,
-            sha1_sched!(w, i).wrapping_add(K[2]),
-            sha1_sched!(w, i + 1).wrapping_add(K[2]),
-            sha1_sched!(w, i + 2).wrapping_add(K[2]),
-            sha1_sched!(w, i + 3).wrapping_add(K[2]),
-            sha1_sched!(w, i + 4).wrapping_add(K[2])
-        );
-    }
-    for i in (60..80).step_by(5) {
-        sha1_step5!(
-            sha1_r1,
-            a,
-            b,
-            c,
-            d,
-            e,
-            sha1_sched!(w, i).wrapping_add(K[3]),
-            sha1_sched!(w, i + 1).wrapping_add(K[3]),
-            sha1_sched!(w, i + 2).wrapping_add(K[3]),
-            sha1_sched!(w, i + 3).wrapping_add(K[3]),
-            sha1_sched!(w, i + 4).wrapping_add(K[3])
-        );
-    }
+    sha1_step5!(sha1_r0, a, b, c, d, e, w[15].wrapping_add(K[0]), sha1_sched!(w, 16, K[0]), sha1_sched!(w, 17, K[0]), sha1_sched!(w, 18, K[0]), sha1_sched!(w, 19, K[0]));
+    sha1_sched_round!(sha1_r1, a, b, c, d, e, w, 20, 40, K[1]);
+    sha1_sched_round!(sha1_r2, a, b, c, d, e, w, 40, 60, K[2]);
+    sha1_sched_round!(sha1_r1, a, b, c, d, e, w, 60, 80, K[3]);
     sha1_add_state(state, [a, b, c, d, e]);
 }
 #[inline]
@@ -463,7 +420,7 @@ fn sha1_ws_accept_digest(key: &[u8; 24]) -> [u8; 20] {
     for i in 0..6 {
         w0[i] = u32::from_be_bytes([key[i * 4], key[i * 4 + 1], key[i * 4 + 2], key[i * 4 + 3]]);
     }
-    w0[6..16].copy_from_slice(&WS_GUID_WORDS);
+    w0[6..16].copy_from_slice(&WS_GUID_WORDS.0);
     let mut state = [0x6745_2301u32, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
     sha1_compress_block0(&mut state, &mut w0);
     sha1_compress_precomputed(&mut state, &WS_ACCEPT_W1_K);
@@ -683,10 +640,7 @@ impl<'a> SecWebSocketProtocol<'a> {
     #[doc = "Transactionally encodes this `Sec-WebSocket-Protocol` value into `out` in canonical `\", \"` form."]
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
-        if out.is_unbounded() {
-            out.reserve(self.raw.len().saturating_add(8));
-        }
-        write_atomic(out, |s| self.write_to(s))
+        encode_ws_list(out, self.raw.len(), 8, |s| self.write_to(s))
     }
 }
 impl fmt::Display for SecWebSocketProtocol<'_> {
@@ -867,10 +821,7 @@ impl<'a> SecWebSocketExtensions<'a> {
     #[doc = "Transactionally encodes this `Sec-WebSocket-Extensions` value into `out`."]
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
-        if out.is_unbounded() {
-            out.reserve(self.raw.len().saturating_add(16));
-        }
-        write_atomic(out, |s| self.write_to(s))
+        encode_ws_list(out, self.raw.len(), 16, |s| self.write_to(s))
     }
 }
 impl fmt::Display for SecWebSocketExtensions<'_> {
