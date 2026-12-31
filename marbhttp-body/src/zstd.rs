@@ -3076,7 +3076,6 @@ struct ZstdEncInner {
     hc: ZstdHashChain,
     literals: Vec<u8>,
     seqs: Vec<ZstdSeq>,
-    comp_tmp: Vec<u8>,
     huff_tmp: Vec<u8>,
     rep_offsets: [usize; 3],
     hasher: XxHash64,
@@ -3097,7 +3096,6 @@ impl ZstdEncInner {
             hc: ZstdHashChain::new(),
             literals: Vec::new(),
             seqs: Vec::new(),
-            comp_tmp: Vec::new(),
             huff_tmp: Vec::new(),
             rep_offsets: [1, 4, 8],
             hasher: XxHash64::new(),
@@ -3124,7 +3122,6 @@ impl ZstdEncInner {
         self.hc.reset_advance(&mut self.win_base, used);
         self.literals.clear();
         self.seqs.clear();
-        self.comp_tmp.clear();
         self.huff_tmp.clear();
         self.rep_offsets = [1, 4, 8];
         self.hasher.reset();
@@ -3223,7 +3220,6 @@ impl ZstdEncInner {
         self.hc.ensure_tables(use_prev);
         self.literals.clear();
         self.seqs.clear();
-        self.comp_tmp.clear();
         let saved_rep = self.rep_offsets;
         let mut rep = self.rep_offsets;
         let win = &self.window;
@@ -3311,24 +3307,31 @@ impl ZstdEncInner {
             self.literals.extend_from_slice(&win[anchor..end]);
         }
 
-        let hdr_pos = self.out_buf.len();
-        self.out_buf.reserve(3 + self.literals.len() + self.seqs.len() * 4 + 16);
-        self.out_buf.extend_from_slice(&[0u8; 3]);
-        if !level.zstd_use_adaptive_fse() && self.literals.len() < level.zstd_huff_min_literals() {
-            Self::emit_compressed_block_fast(&self.literals, &self.seqs, &mut self.out_buf);
-        } else {
-            Self::emit_compressed_block(&self.literals, &self.seqs, level, &mut self.huff_tmp, &mut self.out_buf);
-        }
-
-        let comp_len = self.out_buf.len() - (hdr_pos + 3);
-        if comp_len >= raw_len {
-            self.out_buf.truncate(hdr_pos);
+        if !Self::try_emit_compressed_into_vec(&mut self.out_buf, &self.literals, &self.seqs, raw_len, u32::from(last), level, &mut self.huff_tmp) {
             self.rep_offsets = saved_rep;
             return false;
         }
-        let bh = u32::from(last) | (2u32 << 1) | ((comp_len as u32) << 3);
-        self.out_buf[hdr_pos..hdr_pos + 3].copy_from_slice(&bh.to_le_bytes()[..3]);
         self.rep_offsets = rep;
+        true
+    }
+
+    #[inline]
+    fn try_emit_compressed_into_vec(dst: &mut Vec<u8>, literals: &[u8], seqs: &[ZstdSeq], raw_len: usize, last_bit: u32, level: super::CompressionLevel, huff_tmp: &mut Vec<u8>) -> bool {
+        let hdr_pos = dst.len();
+        dst.reserve(3 + literals.len() + seqs.len() * 4 + 16);
+        dst.extend_from_slice(&[0u8; 3]);
+        if !level.zstd_use_adaptive_fse() && literals.len() < level.zstd_huff_min_literals() {
+            Self::emit_compressed_block_fast(literals, seqs, dst);
+        } else {
+            Self::emit_compressed_block(literals, seqs, level, huff_tmp, dst);
+        }
+        let comp_len = dst.len() - (hdr_pos + 3);
+        if comp_len >= raw_len {
+            dst.truncate(hdr_pos);
+            return false;
+        }
+        let bh = last_bit | (2u32 << 1) | ((comp_len as u32) << 3);
+        dst[hdr_pos..hdr_pos + 3].copy_from_slice(&bh.to_le_bytes()[..3]);
         true
     }
 
@@ -3895,35 +3898,19 @@ impl ZstdEncoder {
                             sink.pos = hdr_pos + 3 + comp_len;
                             wrote_comp = true;
                         }
-                    } else if !sink.overflow.is_empty() {
-                        let hdr_pos = sink.overflow.len();
-                        sink.overflow.reserve(3 + literals.len() + seqs.len() * 4 + 16);
-                        sink.overflow.extend_from_slice(&[0u8; 3]);
-                        if !level.zstd_use_adaptive_fse() && literals.len() < level.zstd_huff_min_literals() {
-                            ZstdEncInner::emit_compressed_block_fast(literals, seqs, sink.overflow);
-                        } else {
-                            ZstdEncInner::emit_compressed_block(literals, seqs, level, &mut inner.huff_tmp, sink.overflow);
-                        }
-                        let comp_len = sink.overflow.len() - (hdr_pos + 3);
-                        if comp_len < block.len() {
-                            let bh = last_bit | (2u32 << 1) | ((comp_len as u32) << 3);
-                            sink.overflow[hdr_pos..hdr_pos + 3].copy_from_slice(&bh.to_le_bytes()[..3]);
-                            wrote_comp = true;
-                        } else {
-                            sink.overflow.truncate(hdr_pos);
-                        }
                     } else {
-                        inner.comp_tmp.clear();
-                        inner.comp_tmp.reserve(literals.len() + seqs.len() * 4 + 16);
-                        if !level.zstd_use_adaptive_fse() && literals.len() < level.zstd_huff_min_literals() {
-                            ZstdEncInner::emit_compressed_block_fast(literals, seqs, &mut inner.comp_tmp);
-                        } else {
-                            ZstdEncInner::emit_compressed_block(literals, seqs, level, &mut inner.huff_tmp, &mut inner.comp_tmp);
-                        }
-                        if inner.comp_tmp.len() < block.len() {
-                            let bh = last_bit | (2u32 << 1) | ((inner.comp_tmp.len() as u32) << 3);
-                            sink.push_slice(&bh.to_le_bytes()[..3]);
-                            sink.push_slice(&inner.comp_tmp);
+                        let was_empty = sink.overflow.is_empty();
+                        if ZstdEncInner::try_emit_compressed_into_vec(sink.overflow, literals, seqs, block.len(), last_bit, level, &mut inner.huff_tmp) {
+                            if was_empty {
+                                let avail = (sink.dst.len() - sink.pos).min(sink.overflow.len());
+                                if avail > 0 {
+                                    sink.dst[sink.pos..sink.pos + avail].copy_from_slice(&sink.overflow[..avail]);
+                                    sink.pos += avail;
+                                    let rem = sink.overflow.len() - avail;
+                                    sink.overflow.copy_within(avail.., 0);
+                                    sink.overflow.truncate(rem);
+                                }
+                            }
                             wrote_comp = true;
                         }
                     }

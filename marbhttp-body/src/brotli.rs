@@ -1249,6 +1249,11 @@ impl BlockTrack {
         Self { num_types: 1, cur_type: 0, prev_type: 1, rem_len: 1 << 24, type_tree: PrefixTree::empty(), len_tree: PrefixTree::empty() }
     }
 
+    #[inline(always)]
+    fn reset_single(&mut self) {
+        (self.num_types, self.cur_type, self.prev_type, self.rem_len) = (1, 0, 1, 1 << 24);
+    }
+
     fn step_header(&mut self, parser: &mut BlockTrackHeaderParser, br: &mut BitReader<'_>, scratch_lens: &mut Vec<u8>, scratch_cl_tree: &mut PrefixTree) -> Result<(), BrReadErr> {
         loop {
             match parser {
@@ -1573,9 +1578,9 @@ impl BrotliDecInner {
                 if (bits & 0x1807) == 0 {
                     br.bits >>= 13;
                     br.nbits -= 13;
-                    (self.blk_l.num_types, self.blk_l.cur_type, self.blk_l.prev_type, self.blk_l.rem_len) = (1, 0, 1, 1 << 24);
-                    (self.blk_i.num_types, self.blk_i.cur_type, self.blk_i.prev_type, self.blk_i.rem_len) = (1, 0, 1, 1 << 24);
-                    (self.blk_d.num_types, self.blk_d.cur_type, self.blk_d.prev_type, self.blk_d.rem_len) = (1, 0, 1, 1 << 24);
+                    for blk in [&mut self.blk_l, &mut self.blk_i, &mut self.blk_d] {
+                        blk.reset_single();
+                    }
                     let npostfix = ((bits >> 3) & 0x3) as u8;
                     self.npostfix = npostfix;
                     self.ndirect = (((bits >> 5) & 0xF) as usize) << npostfix;

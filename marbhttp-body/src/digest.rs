@@ -1214,6 +1214,22 @@ impl<R> DigestReader<R> {
 }
 
 #[cfg(feature = "std")]
+#[inline]
+fn update_io_slices<B: core::ops::Deref<Target = [u8]>>(hasher: &mut BodyDigestHasher, bufs: &[B], mut rem: usize) {
+    for b in bufs {
+        if rem == 0 {
+            break;
+        }
+        let slice: &[u8] = b;
+        let take = rem.min(slice.len());
+        if take > 0 {
+            hasher.update(&slice[..take]);
+            rem -= take;
+        }
+    }
+}
+
+#[cfg(feature = "std")]
 impl<R: std::io::Read> std::io::Read for DigestReader<R> {
     #[inline]
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -1227,17 +1243,7 @@ impl<R: std::io::Read> std::io::Read for DigestReader<R> {
     #[inline]
     fn read_vectored(&mut self, bufs: &mut [std::io::IoSliceMut<'_>]) -> std::io::Result<usize> {
         let n = self.inner.read_vectored(bufs)?;
-        let mut rem = n;
-        for b in bufs.iter() {
-            if rem == 0 {
-                break;
-            }
-            let take = rem.min(b.len());
-            if take > 0 {
-                self.hasher.update(&b[..take]);
-                rem -= take;
-            }
-        }
+        update_io_slices(&mut self.hasher, bufs, n);
         Ok(n)
     }
 }
@@ -1315,17 +1321,7 @@ impl<W: std::io::Write> std::io::Write for DigestWriter<W> {
     #[inline]
     fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
         let n = self.inner.write_vectored(bufs)?;
-        let mut rem = n;
-        for b in bufs.iter() {
-            if rem == 0 {
-                break;
-            }
-            let take = rem.min(b.len());
-            if take > 0 {
-                self.hasher.update(&b[..take]);
-                rem -= take;
-            }
-        }
+        update_io_slices(&mut self.hasher, bufs, n);
         Ok(n)
     }
 

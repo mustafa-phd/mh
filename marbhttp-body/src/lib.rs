@@ -3200,6 +3200,7 @@ impl ChunkedPullCore {
             Some(Step::Incomplete { consumed: buf.len() })
         }
     }
+    #[cold]
     #[inline(never)]
     fn step_slow_size<'a, const STREAM: bool, P: BodyPolicy, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], policy: &P, on_trailer: F) -> Result<Step<'a>, P::Error> {
         self.flush_cached_read();
@@ -3212,12 +3213,6 @@ impl ChunkedPullCore {
                 PS::Size => (0usize, buf),
                 PS::DataCrlf => {
                     if let [b'\r', b'\n', rest @ ..] = buf {
-                        if rest.is_empty() {
-                            self.state = PS::Size;
-                            self.trailer_cursor = 0;
-                            self.read = read + 2;
-                            return Ok(Step::Incomplete { consumed: 2 });
-                        }
                         (2, rest)
                     } else {
                         return self.step_slow_rare::<STREAM, P, F>(buf, policy, on_trailer);

@@ -72,71 +72,42 @@ fn swar_hit_pos<const TRACK_ASCII: bool>(base: usize, w: u64, m: u64, hi_acc: u6
     (Some(base + rel), non_ascii)
 }
 
+#[inline(always)]
+fn scan_delim_chunks<'a, const N: usize, const TRACK_ASCII: bool>(
+    bytes: &'a [u8], mut delim_mask: impl FnMut(&[u8; N]) -> u32, mut hi_mask: impl FnMut(&[u8; N]) -> u32, i: &mut usize, hi_acc: &mut u64,
+) -> Result<(usize, bool), &'a [u8]> {
+    let mut hi_or = [0u8; N];
+    let (chunks, rem) = bytes.as_chunks::<N>();
+    for ch in chunks {
+        let m = delim_mask(ch);
+        if m != 0 {
+            let rel = m.trailing_zeros() as usize;
+            let non_ascii = TRACK_ASCII && ((hi_or.iter().fold(0u8, |a, &b| a | b) & 0x80) != 0 || (hi_mask(ch) & ((1u32 << rel).wrapping_sub(1))) != 0);
+            return Ok((*i + rel, non_ascii));
+        }
+        if TRACK_ASCII {
+            for k in 0..N {
+                hi_or[k] |= ch[k];
+            }
+        }
+        *i += N;
+    }
+    if TRACK_ASCII && (hi_or.iter().fold(0u8, |a, &b| a | b) & 0x80) != 0 {
+        *hi_acc |= SWAR_HI;
+    }
+    Err(rem)
+}
+
 #[inline]
 fn scan_delim_fused<const CHECK_CR: bool, const CHECK_RS: bool, const TRACK_ASCII: bool>(bytes: &[u8]) -> (Option<usize>, bool) {
     let (mut i, mut hi_acc) = (0usize, 0u64);
-    let rem = if CHECK_CR && CHECK_RS {
-        let mut hi_or = [0u8; 16];
-        let (c16, r16) = bytes.as_chunks::<16>();
-        for ch in c16 {
-            let m = crate::mask16(ch, |b| (b == b'\n') | (b == b'\r') | (b == RS));
-            if m != 0 {
-                let rel = m.trailing_zeros() as usize;
-                let non_ascii = if TRACK_ASCII {
-                    if (hi_or.iter().fold(0u8, |a, &b| a | b) & 0x80) != 0 {
-                        true
-                    } else {
-                        let hi_m = crate::mask16(ch, |b| b >= 0x80);
-                        let before_mask = (1u16 << rel).wrapping_sub(1);
-                        (hi_m & before_mask) != 0
-                    }
-                } else {
-                    false
-                };
-                return (Some(i + rel), non_ascii);
-            }
-            if TRACK_ASCII {
-                for k in 0..16 {
-                    hi_or[k] |= ch[k];
-                }
-            }
-            i += 16;
-        }
-        if TRACK_ASCII && (hi_or.iter().fold(0u8, |a, &b| a | b) & 0x80) != 0 {
-            hi_acc |= SWAR_HI;
-        }
-        r16
+    let rem = match if CHECK_CR && CHECK_RS {
+        scan_delim_chunks::<16, TRACK_ASCII>(bytes, |ch| u32::from(crate::mask16(ch, |b| (b == b'\n') | (b == b'\r') | (b == RS))), |ch| u32::from(crate::mask16(ch, |b| b >= 0x80)), &mut i, &mut hi_acc)
     } else {
-        let mut hi_or = [0u8; 32];
-        let (c32, r32) = bytes.as_chunks::<32>();
-        for ch in c32 {
-            let m = crate::mask32(ch, |b| (b == b'\n') | (CHECK_CR && b == b'\r') | (CHECK_RS && b == RS));
-            if m != 0 {
-                let rel = m.trailing_zeros() as usize;
-                let non_ascii = if TRACK_ASCII {
-                    if (hi_or.iter().fold(0u8, |a, &b| a | b) & 0x80) != 0 {
-                        true
-                    } else {
-                        let hi_m = crate::mask32(ch, |b| b >= 0x80);
-                        let before_mask = (1u32 << rel).wrapping_sub(1);
-                        (hi_m & before_mask) != 0
-                    }
-                } else {
-                    false
-                };
-                return (Some(i + rel), non_ascii);
-            }
-            if TRACK_ASCII {
-                for k in 0..32 {
-                    hi_or[k] |= ch[k];
-                }
-            }
-            i += 32;
-        }
-        if TRACK_ASCII && (hi_or.iter().fold(0u8, |a, &b| a | b) & 0x80) != 0 {
-            hi_acc |= SWAR_HI;
-        }
-        r32
+        scan_delim_chunks::<32, TRACK_ASCII>(bytes, |ch| crate::mask32(ch, |b| (b == b'\n') | (CHECK_CR && b == b'\r') | (CHECK_RS && b == RS)), |ch| crate::mask32(ch, |b| b >= 0x80), &mut i, &mut hi_acc)
+    } {
+        Ok((pos, non_ascii)) => return (Some(pos), non_ascii),
+        Err(rem) => rem,
     };
     let (c8, _) = rem.as_chunks::<8>();
     for ch in c8 {
