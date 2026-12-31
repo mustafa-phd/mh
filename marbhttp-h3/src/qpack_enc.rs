@@ -2342,11 +2342,18 @@ impl QpackEncoder {
                     return None;
                 }
                 matched_slot = true;
-            } else if has_enc_stream && Self::should_fallback_for_insert_parts(&mut self.dynamic, d, Some(ds), (name, value), (cur_size, cap), min_ref, Some(pair_hash)) {
-                if let Some(ds_mut) = self.dyn_sec.as_deref_mut() {
-                    ds_mut.set_prefer_tpl(headers, false);
+            } else if has_enc_stream {
+                let esz = name.len().saturating_add(value.len()).saturating_add(QPACK_ENTRY_OVERHEAD);
+                if cap > 0
+                    && esz.saturating_mul(2) <= cap
+                    && (cur_size.saturating_add(esz).saturating_mul(4) < cap.saturating_mul(3) || d.check_admit(pair_hash))
+                    && Self::should_fallback_for_insert_parts(&mut self.dynamic, d, Some(ds), (name, value), (cur_size, cap), min_ref, Some(pair_hash))
+                {
+                    if let Some(ds_mut) = self.dyn_sec.as_deref_mut() {
+                        ds_mut.set_prefer_tpl(headers, false);
+                    }
+                    return Some(Err(()));
                 }
-                return Some(Err(()));
             }
         }
         if !matched_slot {
@@ -3198,7 +3205,8 @@ impl QpackEncoder {
         }
         Some((res, did_cache))
     }
-    #[inline]
+    #[cold]
+    #[inline(never)]
     fn should_fallback_for_insert_parts(
         dynamic: &mut QpackDynamicTable, d: &mut EncoderDynState, ds: Option<&DynSecCache>, (name, value): (&[u8], &[u8]), (cur_size, cap): (usize, usize), min_ref: u64, pair_hash: Option<u64>,
     ) -> bool {

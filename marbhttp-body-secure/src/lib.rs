@@ -47,13 +47,16 @@ pub use crate::timeout::{BodyClock, BodyTimeoutConfig, BodyTimeoutError, BodyTim
 pub use crate::timeout::{StdMonotonicClock, TimeoutReader};
 pub use marbhttp_body::{
     body, chunk_encoded_len, codec, encode_chunk, encode_chunk_end, frame_chunk_vectored, frame_final_chunk_vectored, is_compressible_content_type, ndjson, negotiate_transcoding, outbound_request_framing,
-    outbound_response_framing, AcceptEncoding, AllowedEncodings, Body, BodyDataIter, BodyDigestHasher, BodyFrame, BodyFrames, BodyPolicy, ByteSink, Chain, ClEncoder, ComputedDigests, DecodedChunked, DigestAlgorithm,
-    DigestAlgorithms, DigestHeaderKind, DrainStep, Either, Empty, EncodeError, Framing, Full, Fuse, HeaderUpdates, InPlaceDecoded, InPlaceStep, InspectErr, InspectFrame, IntoHeaderPair, IterBody, LengthLimitError,
-    Limited, LimitedError, MapErr, MapFrame, MergeTrailers, RangeBody, RangeChunk, RequestMethod, ResumableTrailerEncoder, Sha256, Sha512, SinkOverflow, SizeHint, SliceSink, Step, Trailer, TranscodeAction,
-    TranscodePlan, TranscodePolicy, VectoredChunk, VectoredTrailer, WithDeferredTrailers, WithTrailers, DEFAULT_ENCODING_PREFERENCE, DEFAULT_MAX_GZIP_HEADER_BYTES, DEFAULT_MIN_COMPRESS_BYTES,
+    outbound_response_framing, AcceptEncoding, AllowedEncodings, Body, BodyDataIter, BodyDigestHasher, BodyFrame, BodyFrames, BodyPolicy, ByteSink, Chain, ClEncoder, CodecBodyError, CodecBodyErrorMap, ComputedDigests,
+    DecodedChunked, DigestAlgorithm, DigestAlgorithms, DigestHeaderKind, DrainStep, Either, Empty, EncodeError, Framing, Full, Fuse, HeaderUpdates, InPlaceDecoded, InPlaceStep, InspectErr, InspectFrame, IntoHeaderPair,
+    IterBody, LengthLimitError, Limited, LimitedError, MapErr, MapFrame, MergeTrailers, RangeBody, RangeChunk, RequestMethod, ResumableTrailerEncoder, Sha256, Sha512, SinkOverflow, SizeHint, SliceSink, Step, Trailer,
+    TranscodeAction, TranscodePlan, TranscodePolicy, VectoredChunk, VectoredTrailer, WithDeferredTrailers, WithTrailers, DEFAULT_ENCODING_PREFERENCE, DEFAULT_MAX_GZIP_HEADER_BYTES, DEFAULT_MIN_COMPRESS_BYTES,
 };
 #[cfg(feature = "alloc")]
-pub use marbhttp_body::{collect_body_bounded, BoundedVecSink, BoxBody, Collect, CollectedBody, ContentTranscoder, DigestBody, IntoCollectedTrailers, LocalBoxBody, ReplayBody, SyncBoxBody, TranscodeBody, TranscodeData};
+pub use marbhttp_body::{
+    collect_body_bounded, BoundedVecSink, BoxBody, Collect, CollectedBody, ContentTranscoder, DigestBody, FallibleCodecBody, FallibleTranscodeBody, IntoCollectedTrailers, LocalBoxBody, ReplayBody, SyncBoxBody,
+    TranscodeBody, TranscodeData,
+};
 use marbhttp_body::{
     decide_framing, decide_response_framing, decode_chunked_in_place_policy, decode_chunked_with_policy, decode_chunked_with_trailer_cb_policy, decode_chunked_with_trailers_policy, find_colon_swar,
     scan_standalone_trailers_fast, scan_trailer_line_checked, scan_trailer_line_fast, scan_val_ctl_or_eol, validate_token_name, wrap_response_framing_ka, BodyError as BE, FramingAccum,
@@ -101,6 +104,20 @@ marbhttp_body::define_config_builders!(#[doc = "Secure-by-default body decoding 
     max_trailer_name: usize = 256 => with_max_trailer_name : "Maximum byte length of a single trailer or raw header name (default: 256).",
     allow_te_list: bool = false => with_allow_te_list : "Accept RFC 9112 stacked `Transfer-Encoding` lists ending in a single `chunked` (default: `false`).",
 });
+impl marbhttp_body::codec::CodecBodyErrorMap for SecureBodyError {
+    type Error = marbhttp_body::codec::CodecBodyError<Self>;
+
+    #[inline(always)]
+    fn from_inner(err: Self) -> Self::Error {
+        marbhttp_body::codec::CodecBodyError::Inner(err)
+    }
+
+    #[inline(always)]
+    fn from_codec(err: marbhttp_body::codec::CodecError) -> Self::Error {
+        marbhttp_body::codec::CodecBodyError::Codec(err)
+    }
+}
+
 impl From<BE> for SecureBodyError {
     #[inline(always)]
     fn from(e: BE) -> Self {
