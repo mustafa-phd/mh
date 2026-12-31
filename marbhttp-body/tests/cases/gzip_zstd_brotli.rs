@@ -14,6 +14,7 @@ use crate::codec_driver;
 #[cfg(feature = "alloc")]
 mod alloc_tests {
     use super::{body_drain, codec_driver};
+    use crate::codec_helpers::{drain_codec, feed_and_sync_flush, push_lcg};
     use alloc::vec;
     use alloc::vec::Vec;
     use marbhttp_body::codec::{
@@ -21,43 +22,6 @@ mod alloc_tests {
         ZstdDecoder, ZstdEncoder, DEFAULT_MAX_BROTLI_WINDOW_BYTES,
     };
     use marbhttp_body::Full;
-
-    fn push_lcg(buf: &mut Vec<u8>, seed: &mut u64, n: usize, shift: u32) {
-        for _ in 0..n {
-            *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            buf.push((*seed >> shift) as u8);
-        }
-    }
-
-    fn feed_and_sync_flush<C: StreamCodec>(enc: &mut C, input: &[u8], wire: &mut Vec<u8>, buf_sz: usize) {
-        let mut tmp = vec![0u8; buf_sz];
-        let mut pos = 0usize;
-        while pos < input.len() {
-            let p = enc.process(&input[pos..], &mut tmp, false).unwrap();
-            pos += p.consumed;
-            wire.extend_from_slice(&tmp[..p.produced]);
-            assert!(!p.finished);
-        }
-        loop {
-            let p = enc.sync_flush(&mut tmp).unwrap();
-            wire.extend_from_slice(&tmp[..p.produced]);
-            if p.finished {
-                break;
-            }
-        }
-    }
-
-    fn drain_codec<C: StreamCodec>(codec: &mut C, input: &[u8], pos: &mut usize, out: &mut Vec<u8>, is_eof: bool, buf_sz: usize) {
-        let mut tmp = vec![0u8; buf_sz];
-        loop {
-            let p = codec.process(&input[*pos..], &mut tmp, is_eof).unwrap();
-            *pos += p.consumed;
-            out.extend_from_slice(&tmp[..p.produced]);
-            if (is_eof && p.finished) || (!is_eof && *pos == input.len() && p.produced == 0) {
-                break;
-            }
-        }
-    }
 
     fn decode_hex(s: &str) -> Vec<u8> {
         let b = s.as_bytes();

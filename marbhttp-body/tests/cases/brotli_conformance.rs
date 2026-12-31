@@ -13,21 +13,12 @@ use crate::codec_driver;
 #[cfg(feature = "alloc")]
 mod alloc_brotli_tests {
     use super::codec_driver;
+    use crate::codec_helpers::lcg_bytes;
     use alloc::vec;
     use alloc::vec::Vec;
     use marbhttp_body::codec::{BrotliDecoder, BrotliEncoder, CodecError, CompressionLevel, StreamCodec};
 
     use crate::bit_writer::LsbBitWriter as BitWriter;
-
-    fn lcg_bytes(seed_init: u64, len: usize) -> Vec<u8> {
-        let mut seed = seed_init;
-        let mut out = Vec::with_capacity(len);
-        for _ in 0..len {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            out.push((seed >> 33) as u8);
-        }
-        out
-    }
 
     fn make_realistic_json(target_len: usize) -> Vec<u8> {
         let mut out = Vec::with_capacity(target_len + 128);

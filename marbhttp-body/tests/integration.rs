@@ -10,6 +10,9 @@ mod body_drain;
 #[cfg(feature = "alloc")]
 #[path = "common/codec_driver.rs"]
 mod codec_driver;
+#[cfg(feature = "alloc")]
+#[path = "common/codec_helpers.rs"]
+mod codec_helpers;
 mod common;
 #[path = "../../marbhttp-header-secure/tests/common/counting_sink.rs"]
 mod counting_sink;

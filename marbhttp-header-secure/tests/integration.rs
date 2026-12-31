@@ -1,6 +1,4 @@
 mod common;
-#[path = "common/enc.rs"]
-mod enc;
 
 #[path = "cases/browser_sec_and_cors.rs"]
 mod browser_sec_and_cors;

@@ -7,27 +7,7 @@ use tokio_quiche::buf_factory::BufFactory;
 use tokio_quiche::quic::QuicheConnection;
 use tokio_quiche::quiche;
 
-const TEST_CERT_PEM: &str = "\
------BEGIN CERTIFICATE-----
-MIIBgjCCASmgAwIBAgIUYaLh6RLDI4oRGSVIzhW9NM2V8PgwCgYIKoZIzj0EAwIw
-FjEUMBIGA1UEAwwLZXhhbXBsZS5jb20wIBcNMjYxMjI2MDMxOTQyWhgPMjEyNjEy
-MDIwMzE5NDJaMBYxFDASBgNVBAMMC2V4YW1wbGUuY29tMFkwEwYHKoZIzj0CAQYI
-KoZIzj0DAQcDQgAEszb9UyjAvp18Jn005tOBaLXREtJoJ1xV8uJ6YyrEUYhXpXLq
-x3yUYPSHBFTFMwOxDz9ICV/0rprET1/VYxQFtaNTMFEwHQYDVR0OBBYEFEbqGiHQ
-My7dLQXvmmDY8mKKjf9WMB8GA1UdIwQYMBaAFEbqGiHQMy7dLQXvmmDY8mKKjf9W
-MA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDRwAwRAIgQh4UYrRqL0nTW0dZ
-j4kLX3Hgomn1hHsxPJCC4DpFgBkCIDo+ruCeC6ylYJFE8ZoX2KayyL48yWroY/65
-jxx1eK6n
------END CERTIFICATE-----
-";
-
-const TEST_KEY_PEM: &str = "\
------BEGIN PRIVATE KEY-----
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg6r7HVPuKgxlzkTQH
-GBzoBrwFp3QT/y8ldnHhfKPLKMShRANCAASzNv1TKMC+nXwmfTTm04FotdES0mgn
-XFXy4npjKsRRiFelcurHfJRg9IcEVMUzA7EPP0gJX/SumsRPX9VjFAW1
------END PRIVATE KEY-----
-";
+use crate::test_cert::{TEST_CERT_B64, TEST_KEY_B64};
 
 pub struct TempPemGuard {
     pub cert: PathBuf,
@@ -42,8 +22,8 @@ impl TempPemGuard {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let cert = dir.join(format!("marbhttp_h3_test_cert_{pid}_{seq}.pem"));
         let key = dir.join(format!("marbhttp_h3_test_key_{pid}_{seq}.pem"));
-        std::fs::write(&cert, TEST_CERT_PEM).unwrap();
-        std::fs::write(&key, TEST_KEY_PEM).unwrap();
+        std::fs::write(&cert, format!("-----BEGIN CERTIFICATE-----\n{TEST_CERT_B64}-----END CERTIFICATE-----\n")).unwrap();
+        std::fs::write(&key, format!("-----BEGIN PRIVATE KEY-----\n{TEST_KEY_B64}-----END PRIVATE KEY-----\n")).unwrap();
         Self { cert, key }
     }
 }

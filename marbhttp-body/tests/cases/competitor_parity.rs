@@ -60,36 +60,14 @@ use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "alloc")]
 fn decode_incremental<D: StreamCodec>(dec: &mut D, input: &[u8], is_eof: bool) -> (alloc::vec::Vec<u8>, bool) {
-    let (mut out, mut tmp, mut pos) = (alloc::vec::Vec::new(), [0u8; 64], 0usize);
-    loop {
-        let p = dec.process(&input[pos..], &mut tmp, is_eof).unwrap();
-        pos += p.consumed;
-        out.extend_from_slice(&tmp[..p.produced]);
-        if p.finished {
-            return (out, true);
-        }
-        if p.consumed == 0 && p.produced == 0 {
-            assert_eq!(pos, input.len());
-            return (out, false);
-        }
-    }
+    let (mut out, mut pos) = (alloc::vec::Vec::new(), 0usize);
+    let fin = crate::codec_helpers::drain_codec(dec, input, &mut pos, &mut out, is_eof, 64);
+    assert!(fin || pos == input.len());
+    (out, fin)
 }
 
 #[cfg(feature = "alloc")]
 use crate::body_drain::assert_send;
-
-#[cfg(feature = "alloc")]
-fn drain_enc_step(out_step: usize, mut f: impl FnMut(&mut [u8]) -> marbhttp_body::codec::CodecProgress) -> alloc::vec::Vec<u8> {
-    let (mut wire, mut tmp) = (alloc::vec::Vec::new(), alloc::vec![0u8; out_step]);
-    loop {
-        let p = f(&mut tmp);
-        wire.extend_from_slice(&tmp[..p.produced]);
-        if p.finished {
-            return wire;
-        }
-        assert!(p.produced > 0);
-    }
-}
 
 #[cfg(feature = "alloc")]
 fn verify_sync_flush_pair<E: StreamCodec, D: StreamCodec>(mut enc: E, mut dec: D, out_step: usize) {
@@ -98,19 +76,14 @@ fn verify_sync_flush_pair<E: StreamCodec, D: StreamCodec>(mut enc: E, mut dec: D
         b"event: message\ndata: {\"seq\":2,\"msg\":\"hello streaming world again\"}\n\n",
         b"event: done\ndata: {\"seq\":3,\"ok\":true}\n\n",
     ] {
-        let (mut wire, mut tmp, mut pos) = (alloc::vec::Vec::new(), alloc::vec![0u8; out_step], 0usize);
-        while pos < frame.len() {
-            let p = enc.process(&frame[pos..], &mut tmp, false).unwrap();
-            pos += p.consumed;
-            wire.extend_from_slice(&tmp[..p.produced]);
-            assert!(!p.finished && (p.consumed > 0 || p.produced > 0));
-        }
-        wire.extend_from_slice(&drain_enc_step(out_step, |buf| enc.sync_flush(buf).unwrap()));
+        let mut wire = alloc::vec::Vec::new();
+        crate::codec_helpers::feed_and_sync_flush(&mut enc, frame, &mut wire, out_step);
         assert!(wire.ends_with(&[0x00, 0x00, 0xFF, 0xFF]), "flushed chunk must end with RFC 1951 sync-flush marker");
         let (decoded, fin) = decode_incremental(&mut dec, &wire, false);
         assert!(!fin && decoded == frame);
     }
-    let tail = drain_enc_step(out_step, |buf| enc.process(&[], buf, true).unwrap());
+    let mut tail = alloc::vec::Vec::new();
+    assert!(crate::codec_helpers::drain_codec(&mut enc, &[], &mut 0, &mut tail, true, out_step));
     let (d4, fin4) = decode_incremental(&mut dec, &tail, true);
     assert!(fin4 && d4.is_empty());
 }
@@ -398,25 +371,12 @@ fn content_encoding_decoder_single_and_stacked_read_to_end_and_reset() {
 #[cfg(feature = "alloc")]
 #[test]
 fn content_encoding_decoder_reset_single_and_stacked_alloc() {
-    use alloc::vec::Vec;
     use marbhttp_body::codec::{ContentEncodingDecoder, GzipEncoder, StreamCodec, ZlibEncoder};
 
-    fn encode_all(mut codec: impl StreamCodec, input: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        let (mut pos, mut scratch) = (0usize, [0u8; 8192]);
-        loop {
-            let p = codec.process(&input[pos..], &mut scratch, true).unwrap();
-            pos += p.consumed;
-            out.extend_from_slice(&scratch[..p.produced]);
-            if p.finished {
-                return out;
-            }
-        }
-    }
     let plain = b"HTTP/1.1 200 OK\r\nContent-Encoding parity payload 0123456789abcdef\r\n".repeat(1024);
-    let gz = encode_all(GzipEncoder::new(), &plain);
-    let zl = encode_all(ZlibEncoder::new(), &plain);
-    let gz_then_zl = encode_all(ZlibEncoder::new(), &gz);
+    let gz = codec_driver::codec_all(GzipEncoder::new(), &plain).unwrap();
+    let zl = codec_driver::codec_all(ZlibEncoder::new(), &plain).unwrap();
+    let gz_then_zl = codec_driver::codec_all(ZlibEncoder::new(), &gz).unwrap();
 
     for (hdr, wire) in [(b"identity".as_slice(), plain.as_slice()), (b"gzip", gz.as_slice()), (b"deflate", zl.as_slice()), (b"gzip, deflate", gz_then_zl.as_slice())] {
         // Verify ContentEncodingDecoder::reset() works cleanly for both Single/Identity and Stack modes.

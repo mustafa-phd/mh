@@ -1,6 +1,4 @@
-use crate::enc;
-
-use enc::enc_with;
+use crate::common::enc_with;
 use marbhttp_header_secure::{
     content_disposition::{encode_ext_value, encode_utf8_ext_value, parse_content_disposition, ContentDisposition, DispositionError, DispositionType},
     cookie::{default_path, domain_matches, find_cookie_multi, parse_cookies_multi, parse_set_cookie, path_matches, CookieError, HttpDate, SetCookie},

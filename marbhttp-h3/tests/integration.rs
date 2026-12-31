@@ -6,6 +6,15 @@ mod qpack_pair;
 #[cfg(feature = "tokio-quiche")]
 #[path = "common/quiche_loopback.rs"]
 mod quiche_loopback;
+#[cfg(feature = "quinn")]
+#[path = "common/quinn_loopback.rs"]
+mod quinn_loopback;
+#[cfg(feature = "std")]
+#[path = "../../marbhttp-body/tests/common/short_writer.rs"]
+mod short_writer;
+#[cfg(any(feature = "tokio-quiche", feature = "quinn"))]
+#[path = "common/test_cert.rs"]
+mod test_cert;
 #[path = "common/wt.rs"]
 mod wt;
 
