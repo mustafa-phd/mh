@@ -188,7 +188,7 @@ fn encode_string_prefixed_long_huff(input: &[u8], prefix_bits: u8, h_bit_mask: u
     }
     Ok(false)
 }
-#[inline(always)]
+#[inline]
 fn try_huff_buf(input: &[u8], buf: &mut [u8], prefix_bits: u8, max_1b: usize, prefix_h: u8, out: &mut dyn ByteSink) -> Result<bool, SinkOverflow> {
     const HDR_PAD: usize = 8;
     let Some(hlen) = huffman::huffman_encode_into_slice(input, &mut buf[HDR_PAD..HDR_PAD + input.len() - 1]) else { return Ok(false) };
@@ -400,7 +400,7 @@ impl<const N: usize> ByteSink for StageBufN<N> {
 }
 #[doc = "Splits an RFC 7541/9204 prefixed string from `buf`, returning `(payload, bytes_consumed, is_huffman)`."]
 #[doc(hidden)]
-#[inline(always)]
+#[inline]
 pub fn split_prefixed_string(buf: &[u8], prefix_bits: u8, h_bit_mask: u8) -> Result<(&[u8], usize, bool), StringCodecError> {
     bail_if!(prefix_bits == 0 || prefix_bits > 8, StringCodecError::IntegerOverflow);
     let &first = buf.first().ok_or(StringCodecError::Incomplete)?;
@@ -697,7 +697,7 @@ pub mod varint {
         Ok((val, len))
     }
     #[doc = "Encodes `v` as an RFC 9000 §16 QUIC variable-length integer into `out`, returning bytes written."]
-    #[inline(always)]
+    #[inline]
     pub fn encode_varint(v: u64, out: &mut [u8]) -> Result<usize, VarIntError> {
         if v <= MAX_VARINT_1B {
             *out.first_mut().ok_or(VarIntError::BufferTooSmall)? = v as u8;
@@ -716,7 +716,7 @@ pub mod varint {
         }
     }
     #[doc = "Encodes `v` as an RFC 9000 §16 QUIC variable-length integer and appends it to any [`ByteSink`]."]
-    #[inline(always)]
+    #[inline]
     pub fn encode_varint_into<S: ByteSink + ?Sized>(v: u64, out: &mut S) -> Result<usize, VarIntError> {
         if v <= MAX_VARINT_1B {
             out.try_push(v as u8)?;

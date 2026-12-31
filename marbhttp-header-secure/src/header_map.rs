@@ -1026,7 +1026,7 @@ impl HeaderMap {
         self.chain_set_sensitive(head, sensitive);
         true
     }
-    #[inline(always)]
+    #[inline]
     fn capture_snap(&self) -> ExtendSnap {
         ExtendSnap {
             buf_len: self.buf.len(),

@@ -118,7 +118,7 @@ fn is_valid_target_byte(b: u8) -> bool {
 fn target_stop_mask(w: u64) -> u64 {
     (((w.wrapping_sub(0x2121_2121_2121_2121) & !w) | w | w.wrapping_add(0x0101_0101_0101_0101)) & 0x8080_8080_8080_8080) | word_has_mask(w, b'<') | word_has_mask(w, b'>')
 }
-#[inline(always)]
+#[inline]
 fn is_valid_target(t: &[u8]) -> bool {
     if t.is_empty() {
         return false;

@@ -793,7 +793,8 @@ mod alloc_helpers {
         Some(tab)
     }
 
-    static VARY_PACKED: ([u8; 858], [(u16, u8); 16]) = {
+    type VaryPacked = ([u8; 858], [(u16, u8); 16]);
+    static VARY_PACKED: crate::Aligned64<VaryPacked> = crate::Aligned64({
         const PARTS: [&[u8]; 4] = [b"Origin", b"Access-Control-Request-Method", b"Access-Control-Request-Headers", b"Access-Control-Request-Private-Network"];
         let mut pool = [0u8; 858];
         let mut spans = [(0u16, 0u8); 16];
@@ -825,12 +826,12 @@ mod alloc_helpers {
             mask += 1;
         }
         (pool, spans)
-    };
+    });
 
     #[inline(always)]
     fn vary_lut_slice(mask: usize) -> &'static [u8] {
-        let (off, len) = VARY_PACKED.1[mask];
-        &VARY_PACKED.0[off as usize..off as usize + len as usize]
+        let (off, len) = VARY_PACKED.0 .1[mask];
+        &VARY_PACKED.0 .0[off as usize..off as usize + len as usize]
     }
 
     #[inline]

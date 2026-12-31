@@ -1721,7 +1721,7 @@ impl<K: IntrusiveKey> IntrusiveList<K> {
         }
     }
     #[doc = "Unlinks detached `link`, updating neighbors and `head`/`tail`; returns `true` if empty."]
-    #[inline(always)]
+    #[inline]
     pub fn unlink_links<S: ?Sized>(&mut self, link: IntrusiveLink<K>, store: &mut S, mut link_of: impl FnMut(&mut S, K) -> Option<&mut IntrusiveLink<K>>) -> bool {
         if let Some(p) = K::from_link(link.prev) {
             if let Some(pl) = link_of(store, p) {
@@ -2602,7 +2602,7 @@ impl<S: Lru4ArenaSlot, A: Copy, const SETS: usize, const SLOTS: usize> Lru4Secti
         self.tags[idx & (SLOTS - 1)] = Self::tag_of(sig);
     }
     /// Probes the 4-way set for `sig` in MRU order, returning `(set, ord, idx)` on the first matching slot.
-    #[inline(always)]
+    #[inline]
     pub fn probe_set(&self, sig: u64, mut matches: impl FnMut(usize, &S, &[u8], &[A]) -> bool) -> Option<(usize, usize, usize)> {
         let (set, tag) = (Self::set_of(sig), Self::tag_of(sig));
         if !self.has_tag_in_set(set, tag) {
@@ -2620,7 +2620,7 @@ impl<S: Lru4ArenaSlot, A: Copy, const SETS: usize, const SLOTS: usize> Lru4Secti
         None
     }
     /// Probes the 4-way set for `sig`, promoting the matching way to MRU and returning its flat slot index.
-    #[inline(always)]
+    #[inline]
     pub fn probe_set_promote(&mut self, sig: u64, matches: impl FnMut(usize, &S, &[u8], &[A]) -> bool) -> Option<usize> {
         let (set, ord, idx) = self.probe_set(sig, matches)?;
         self.promote(set, ord);
