@@ -1334,7 +1334,7 @@ impl HeaderMap {
         self.link_into_chain(loc, idx, tail, is_head);
         (existed, idx)
     }
-    #[inline(always)]
+    #[inline]
     fn push_contiguous_slot(
         entries: &mut Vec<Slot>, known: &mut Option<Box<[(u32, u32); KnownHeader::COUNT]>>, custom_chains: &mut [(u32, u32)], loc: EntryLoc, (name, value): (Span, Span),
         (total_len, existed, known_id, sensitive): (usize, bool, u8, bool),

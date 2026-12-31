@@ -138,7 +138,7 @@ fn is_valid_target(t: &[u8]) -> bool {
     }
     true
 }
-#[inline(always)]
+#[inline]
 fn scan_link_param<const VALIDATE: bool>(b: &[u8], start: usize) -> Result<(LinkParam<'_>, usize), LinkError> {
     let ne = if VALIDATE { scan_tchar_end(b, start) } else { crate::scan_param_token_end_trusted(b, start) };
     ensure!(ne > start, LinkError::InvalidParameter);

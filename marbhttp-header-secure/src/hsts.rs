@@ -119,7 +119,7 @@ fn parse_quoted_max_age(raw: &[u8]) -> Result<u64, HstsError> {
     ensure!(any, HstsError::InvalidMaxAge);
     Ok(v)
 }
-#[inline(always)]
+#[inline]
 fn parse_unquoted_max_age(input: &[u8], i: &mut usize, dup: bool) -> Result<u64, HstsError> {
     let (len, vs, mut v) = (input.len(), *i, 0u64);
     while *i < len {

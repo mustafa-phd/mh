@@ -1042,3 +1042,36 @@ fn forwarded_and_xff_cidr_64_spoofed_prefix_and_quoted_commas() {
     assert_eq!(resolve_forwarded_client_cidrs([b", for=203.0.113.1, for=10.0.0.1".as_slice()], &trusted), Err(ForwardedError::Empty));
     assert_eq!(resolve_forwarded_client_cidrs([b"for=203.0.113.1, ".as_slice()], &trusted), Err(ForwardedError::Empty));
 }
+
+#[test]
+fn websocket_subprotocol_negotiate_all_tiers_and_static_luts() {
+    use marbhttp_header_secure::_swar;
+    use marbhttp_header_secure::websocket::SecWebSocketProtocol;
+
+    // Verify shared static .rodata LUTs.
+    assert_eq!(&_swar::HEX_LOWER_STATIC, b"0123456789abcdef");
+    assert_eq!(&_swar::HEX_UPPER_STATIC, b"0123456789ABCDEF");
+    assert_eq!(&_swar::DEC_PAIRS_STATIC[0..4], b"0001");
+    assert_eq!(&_swar::DEC_PAIRS_STATIC[198..200], b"99");
+    assert_eq!(_swar::SHA256_K[0], 0x428a_2f98);
+    assert_eq!(_swar::SHA512_K[0], 0x428a_2f98_d728_ae22);
+
+    // Empty supported list.
+    let offered = SecWebSocketProtocol::parse(b"alpha, beta, proto-42, proto-200, proto-350").unwrap();
+    assert_eq!(offered.negotiate(&[]), None);
+
+    // Tier 1 (<= 8), Tier 2 (9..=64), Tier 3 (65..=256), Tier 4 (> 256).
+    for (count, target_idx) in [(4usize, 2usize), (48, 42), (220, 200), (384, 350)] {
+        let owned: Vec<String> = (0..count).map(|i| format!("proto-{i}")).collect();
+        let mut refs: Vec<&[u8]> = owned.iter().map(|s| s.as_bytes()).collect();
+        // Include a duplicate entry to verify deduplication in open-addressed tables.
+        refs.push(owned[target_idx].as_bytes());
+        let expected = format!("proto-{target_idx}");
+        let hdr = format!("miss-a, PROTO-{target_idx}, {expected}, proto-0");
+        let parsed = SecWebSocketProtocol::parse(hdr.as_bytes()).unwrap();
+        // Case-sensitive per RFC 6455 §11.3.4: skips PROTO-{target_idx}, picks client-preferred {expected} before proto-0.
+        assert_eq!(parsed.negotiate(&refs), Some(expected.as_bytes()));
+        let miss = SecWebSocketProtocol::parse(b"nope-1, nope-2, nope-3").unwrap();
+        assert_eq!(miss.negotiate(&refs), None);
+    }
+}

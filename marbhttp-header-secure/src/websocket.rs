@@ -596,10 +596,100 @@ impl<'a> SecWebSocketProtocol<'a> {
     pub fn contains(&self, protocol: &[u8]) -> bool {
         self.iter().any(|p| p == protocol)
     }
+    #[cold]
+    #[inline(never)]
+    fn negotiate_indexed(&self, supported: &[&[u8]]) -> Option<&'a [u8]> {
+        let seed = crate::_swar::next_intmap_seed();
+        if supported.len() <= 64 {
+            let mut tab = [0u8; 128];
+            for (idx, &proto) in supported.iter().enumerate() {
+                let mut slot = (crate::hash_bytes_wy::<false>(proto, seed) as usize) & 127;
+                loop {
+                    let cur = tab[slot];
+                    if cur == 0 {
+                        tab[slot] = (idx + 1) as u8;
+                        break;
+                    } else if supported[(cur - 1) as usize] == proto {
+                        break;
+                    }
+                    slot = (slot + 1) & 127;
+                }
+            }
+            return self.iter().find(|&p| {
+                let mut slot = (crate::hash_bytes_wy::<false>(p, seed) as usize) & 127;
+                loop {
+                    let cur = tab[slot];
+                    if cur == 0 {
+                        return false;
+                    } else if supported[(cur - 1) as usize] == p {
+                        return true;
+                    }
+                    slot = (slot + 1) & 127;
+                }
+            });
+        }
+        if supported.len() <= 256 {
+            let mut tab = [0u16; 512];
+            for (idx, &proto) in supported.iter().enumerate() {
+                let mut slot = (crate::hash_bytes_wy::<false>(proto, seed) as usize) & 511;
+                loop {
+                    let cur = tab[slot];
+                    if cur == 0 {
+                        tab[slot] = (idx + 1) as u16;
+                        break;
+                    } else if supported[(cur - 1) as usize] == proto {
+                        break;
+                    }
+                    slot = (slot + 1) & 511;
+                }
+            }
+            return self.iter().find(|&p| {
+                let mut slot = (crate::hash_bytes_wy::<false>(p, seed) as usize) & 511;
+                loop {
+                    let cur = tab[slot];
+                    if cur == 0 {
+                        return false;
+                    } else if supported[(cur - 1) as usize] == p {
+                        return true;
+                    }
+                    slot = (slot + 1) & 511;
+                }
+            });
+        }
+        #[cfg(feature = "alloc")]
+        {
+            let mut tab = crate::arena::IndexTable::with_capacity(supported.len(), seed);
+            let actual_seed = tab.seed();
+            for (idx, &proto) in supported.iter().enumerate() {
+                let h = crate::hash_bytes_wy::<false>(proto, actual_seed);
+                let _ = tab.insert(h, idx, |i| supported[i] == proto);
+            }
+            self.iter().find(|&p| tab.find(crate::hash_bytes_wy::<false>(p, actual_seed), |i| supported[i] == p).is_some())
+        }
+        #[cfg(not(feature = "alloc"))]
+        {
+            let mut bloom = 0u64;
+            for &proto in supported {
+                let h = crate::hash_bytes_wy::<false>(proto, seed);
+                bloom |= (1u64 << (h & 63)) | (1u64 << ((h >> 6) & 63));
+            }
+            self.iter().find(|&p| {
+                let h = crate::hash_bytes_wy::<false>(p, seed);
+                let mask = (1u64 << (h & 63)) | (1u64 << ((h >> 6) & 63));
+                (bloom & mask) == mask && supported.contains(&p)
+            })
+        }
+    }
     #[doc = "Selects the first client-preferred subprotocol supported by `supported`, if any."]
     #[inline]
     pub fn negotiate(&self, supported: &[&[u8]]) -> Option<&'a [u8]> {
-        self.iter().find(|p| supported.contains(p))
+        if supported.is_empty() {
+            return None;
+        }
+        if supported.len() <= 8 {
+            return self.iter().find(|p| supported.contains(p));
+        }
+        self.negotiate_indexed(supported)
     }
     #[inline]
     fn write_to<W: WsWriter + ?Sized>(&self, w: &mut W) -> Result<(), W::Err> {

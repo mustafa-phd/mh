@@ -9,8 +9,8 @@
 //! ```
 
 use crate::{
-    _swar, bail_if, doc_enum, ensure, eq_ascii_4, eq_ascii_7, eq_ascii_8, impl_error_display, is_all_vchar_sp, is_tchar_byte, read_le_u16, read_le_u32, read_le_u64, scan_all_16, sink::write_atomic, split_byte_swar,
-    swar_bad_vchar8, tchar_name_valid, trim_ows, write_i64_sink, ByteSink, SinkOverflow, StreamCursor, CF_COOKIE, CHAR_FLAGS,
+    _swar, bail_if, doc_enum, ensure, eq_ascii_4, eq_ascii_7, eq_ascii_8, impl_error_display, is_all_vchar_sp, read_le_u16, read_le_u32, read_le_u64, scan_all_16, sink::write_atomic, split_byte_swar, swar_bad_vchar8,
+    tchar_name_valid, trim_ows, write_i64_sink, ByteSink, SinkOverflow, StreamCursor, CF_COOKIE, CHAR_FLAGS,
 };
 #[cfg(feature = "alloc")]
 use crate::{
@@ -141,17 +141,14 @@ fn is_valid_cookie_value(val: &[u8]) -> bool {
         val
     })
 }
-#[inline(always)]
+#[inline]
 fn parse_cookie_pair(seg: &[u8]) -> Result<(&[u8], &[u8]), CookieError> {
-    let mut i = 0usize;
-    while i < seg.len() && is_tchar_byte(seg[i]) {
-        i += 1;
-    }
+    let i = _swar::scan_token_end(seg, 0);
     if i >= seg.len() {
         return Err(CookieError::MissingEquals);
     }
     if seg[i] != b'=' {
-        return Err(if seg[i + 1..].contains(&b'=') { CookieError::InvalidName } else { CookieError::MissingEquals });
+        return Err(if _swar::find_byte_from_swar(seg, i + 1, b'=').is_some() { CookieError::InvalidName } else { CookieError::MissingEquals });
     }
     ensure!(i > 0, CookieError::EmptyName);
     let (name, val) = (&seg[..i], &seg[i + 1..]);
@@ -403,7 +400,7 @@ impl<'a> SetCookie<'a> {
         ensure!(!self.partitioned || self.secure, CookieError::PartitionedWithoutSecure);
         Ok(())
     }
-    #[inline(always)]
+    #[inline]
     fn write_attrs<S: ByteSink + ?Sized>(&self, ma_slice: &[u8], s: &mut S) -> Result<(), SinkOverflow> {
         s.try_extend_from_slice(self.name)?;
         s.try_push(b'=')?;
@@ -1193,7 +1190,7 @@ impl SlotStage {
         Self::Empty
     }
 
-    #[inline(always)]
+    #[inline]
     fn push(&mut self, idx: u32) {
         match self {
             Self::Empty => *self = Self::One(idx),
@@ -2261,7 +2258,7 @@ impl CookieJar {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     fn unlink_slot_direct(&mut self, bucket: usize, cur: u32) {
         let prev = self.slots[cur as usize].prev_in_domain;
         let next = self.slots[cur as usize].next_in_domain;
@@ -2538,13 +2535,15 @@ impl CookieJar {
     }
 
     #[inline(never)]
-    fn store_set_cookie_inner(
+    fn store_set_cookie_inner<const PREVALIDATED: bool>(
         &mut self, set_cookie: &SetCookie<'_>, target: (&[u8], &[u8], bool), now_secs: i64, ctx: Option<CookieRequestContext<'_>>, is_public_suffix: Option<PublicSuffixFn<'_>>,
     ) -> Result<bool, CookieError> {
         let (request_host, request_path, is_secure) = target;
-        ensure!(!set_cookie.name.is_empty(), CookieError::EmptyName);
-        ensure!(tchar_name_valid(set_cookie.name), CookieError::InvalidName);
-        ensure!(is_valid_cookie_value(set_cookie.value), CookieError::InvalidValue);
+        if !PREVALIDATED {
+            ensure!(!set_cookie.name.is_empty(), CookieError::EmptyName);
+            ensure!(tchar_name_valid(set_cookie.name), CookieError::InvalidName);
+            ensure!(is_valid_cookie_value(set_cookie.value), CookieError::InvalidValue);
+        }
         set_cookie.validate_security()?;
         if has_secure_or_host_prefix(set_cookie.name) {
             ensure!(is_secure, CookieError::InsecurePrefix);
@@ -2869,7 +2868,7 @@ impl CookieJar {
     pub fn store_set_cookie_with_psl(
         &mut self, set_cookie: &SetCookie<'_>, request_host: &[u8], request_path: &[u8], is_secure: bool, now_secs: i64, mut is_public_suffix: impl FnMut(&[u8]) -> bool,
     ) -> Result<bool, CookieError> {
-        self.store_set_cookie_inner(set_cookie, (request_host, request_path, is_secure), now_secs, None, Some(&mut is_public_suffix))
+        self.store_set_cookie_inner::<false>(set_cookie, (request_host, request_path, is_secure), now_secs, None, Some(&mut is_public_suffix))
     }
 
     /// Ingests a parsed [`SetCookie`] with RFC 6265bis and CHIPS [`CookieRequestContext`] semantics.
@@ -2878,7 +2877,7 @@ impl CookieJar {
     /// (`Ok(false)`) when `ctx.partition_key` is absent or invalid.
     #[inline]
     pub fn store_set_cookie_in_context(&mut self, set_cookie: &SetCookie<'_>, request_host: &[u8], request_path: &[u8], is_secure: bool, now_secs: i64, ctx: CookieRequestContext<'_>) -> Result<bool, CookieError> {
-        self.store_set_cookie_inner(set_cookie, (request_host, request_path, is_secure), now_secs, Some(ctx), None)
+        self.store_set_cookie_inner::<false>(set_cookie, (request_host, request_path, is_secure), now_secs, Some(ctx), None)
     }
 
     /// Ingests a parsed [`SetCookie`] with RFC 6265bis and CHIPS [`CookieRequestContext`] semantics plus a
@@ -2887,29 +2886,29 @@ impl CookieJar {
     pub fn store_set_cookie_in_context_with_psl(
         &mut self, set_cookie: &SetCookie<'_>, target: (&[u8], &[u8], bool), now_secs: i64, ctx: CookieRequestContext<'_>, mut is_public_suffix: impl FnMut(&[u8]) -> bool,
     ) -> Result<bool, CookieError> {
-        self.store_set_cookie_inner(set_cookie, target, now_secs, Some(ctx), Some(&mut is_public_suffix))
+        self.store_set_cookie_inner::<false>(set_cookie, target, now_secs, Some(ctx), Some(&mut is_public_suffix))
     }
 
     /// Parses and ingests a raw `Set-Cookie` header value with RFC 6265bis and CHIPS [`CookieRequestContext`] semantics.
     #[inline]
     pub fn store_raw_in_context(&mut self, set_cookie_header: &[u8], request_host: &[u8], request_path: &[u8], is_secure: bool, now_secs: i64, ctx: CookieRequestContext<'_>) -> Result<bool, CookieError> {
         let sc = SetCookie::parse(set_cookie_header)?;
-        self.store_set_cookie_in_context(&sc, request_host, request_path, is_secure, now_secs, ctx)
+        self.store_set_cookie_inner::<true>(&sc, (request_host, request_path, is_secure), now_secs, Some(ctx), None)
     }
 
     /// Parses and ingests a raw `Set-Cookie` header value with [`CookieRequestContext`] and an `is_public_suffix` predicate.
     #[inline]
     pub fn store_raw_in_context_with_psl(
-        &mut self, set_cookie_header: &[u8], target: (&[u8], &[u8], bool), now_secs: i64, ctx: CookieRequestContext<'_>, is_public_suffix: impl FnMut(&[u8]) -> bool,
+        &mut self, set_cookie_header: &[u8], target: (&[u8], &[u8], bool), now_secs: i64, ctx: CookieRequestContext<'_>, mut is_public_suffix: impl FnMut(&[u8]) -> bool,
     ) -> Result<bool, CookieError> {
         let sc = SetCookie::parse(set_cookie_header)?;
-        self.store_set_cookie_in_context_with_psl(&sc, target, now_secs, ctx, is_public_suffix)
+        self.store_set_cookie_inner::<true>(&sc, target, now_secs, Some(ctx), Some(&mut is_public_suffix))
     }
 
     /// Ingests a parsed [`SetCookie`] per RFC 6265 §5.3 using explicit Unix seconds `now_secs`.
     #[inline]
     pub fn store_set_cookie(&mut self, set_cookie: &SetCookie<'_>, request_host: &[u8], request_path: &[u8], is_secure: bool, now_secs: i64) -> Result<bool, CookieError> {
-        self.store_set_cookie_inner(set_cookie, (request_host, request_path, is_secure), now_secs, None, None)
+        self.store_set_cookie_inner::<false>(set_cookie, (request_host, request_path, is_secure), now_secs, None, None)
     }
 
     /// Ingests a parsed [`SetCookie`] per RFC 6265 §5.3 using an [`HttpDate`] timestamp.
@@ -2921,16 +2920,16 @@ impl CookieJar {
     /// Parses and ingests a raw `Set-Cookie` header value per RFC 6265 §5.3 with explicit Unix seconds `now_secs`
     /// and a caller-supplied `is_public_suffix` predicate.
     #[inline]
-    pub fn store_raw_with_psl(&mut self, set_cookie_header: &[u8], request_host: &[u8], request_path: &[u8], is_secure: bool, now_secs: i64, is_public_suffix: impl FnMut(&[u8]) -> bool) -> Result<bool, CookieError> {
+    pub fn store_raw_with_psl(&mut self, set_cookie_header: &[u8], request_host: &[u8], request_path: &[u8], is_secure: bool, now_secs: i64, mut is_public_suffix: impl FnMut(&[u8]) -> bool) -> Result<bool, CookieError> {
         let sc = SetCookie::parse(set_cookie_header)?;
-        self.store_set_cookie_with_psl(&sc, request_host, request_path, is_secure, now_secs, is_public_suffix)
+        self.store_set_cookie_inner::<true>(&sc, (request_host, request_path, is_secure), now_secs, None, Some(&mut is_public_suffix))
     }
 
     /// Parses and ingests a raw `Set-Cookie` header value per RFC 6265 §5.3 using explicit Unix seconds `now_secs`.
     #[inline]
     pub fn store_raw(&mut self, set_cookie_header: &[u8], request_host: &[u8], request_path: &[u8], is_secure: bool, now_secs: i64) -> Result<bool, CookieError> {
         let sc = SetCookie::parse(set_cookie_header)?;
-        self.store_set_cookie(&sc, request_host, request_path, is_secure, now_secs)
+        self.store_set_cookie_inner::<true>(&sc, (request_host, request_path, is_secure), now_secs, None, None)
     }
 
     /// Parses and ingests a raw `Set-Cookie` header value per RFC 6265 §5.3 using an [`HttpDate`] timestamp.
@@ -3044,9 +3043,35 @@ impl CookieJar {
         if idxs.is_empty() {
             return Ok(0);
         }
+        let mut total = (idxs.len() - 1) * 2;
+        for &idx in idxs {
+            let slot = self.slots[idx as usize];
+            total = total.checked_add(slot.name.len as usize + 1 + slot.value.len as usize).ok_or(SinkOverflow)?;
+        }
+        if !out.claim_is_zero_fill()
+            && let Some(dst) = out.try_claim_slice(total)
+        {
+            let mut off = 0usize;
+            for (pos, &idx) in idxs.iter().enumerate() {
+                let slot = self.slots[idx as usize];
+                if pos > 0 {
+                    dst[off] = b';';
+                    dst[off + 1] = b' ';
+                    off += 2;
+                }
+                let n = slot.name.as_slice(&self.buf);
+                dst[off..off + n.len()].copy_from_slice(n);
+                off += n.len();
+                dst[off] = b'=';
+                off += 1;
+                let v = slot.value.as_slice(&self.buf);
+                dst[off..off + v.len()].copy_from_slice(v);
+                off += v.len();
+            }
+            return Ok(total);
+        }
         if out.is_unbounded() {
-            let est: usize = idxs.iter().map(|&i| self.slots[i as usize].name.len as usize + self.slots[i as usize].value.len as usize + 3).sum();
-            out.reserve(est);
+            out.reserve(total);
         }
         write_atomic(out, |s| {
             for (pos, &idx) in idxs.iter().enumerate() {

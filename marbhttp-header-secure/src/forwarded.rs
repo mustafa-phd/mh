@@ -492,7 +492,7 @@ fn parse_node(s: &[u8]) -> Result<Node<'_>, ForwardedError> {
     }
     parse_node_ipv4_slow(s)
 }
-#[inline(always)]
+#[inline]
 fn scan_forwarded_params<'a>(s: &'a [u8], allow_comma: bool, mut on_param: impl FnMut(&'a [u8], &'a [u8], bool) -> Result<(), ForwardedError>) -> Result<Option<&'a [u8]>, ForwardedError> {
     let mut i = skip_ows(s, 0);
     if i == s.len() || (allow_comma && s[i] == b',') {
