@@ -1001,7 +1001,7 @@ fn response_line_reason_resume(buf: &[u8], cursor: &mut ParseCursor) -> Result<(
 }
 #[cold]
 #[inline(never)]
-fn scan_leading_empty_lines(buf: &[u8], limit: usize) -> Result<(usize, bool), SecureError> {
+fn scan_leading_empty_lines(buf: &[u8], limit: usize, strict_crlf: bool) -> Result<(usize, bool), SecureError> {
     let (mut pos, mut n, mut all_crlf) = (0usize, 0usize, true);
     while pos < buf.len() {
         match buf[pos] {
@@ -1012,7 +1012,9 @@ fn scan_leading_empty_lines(buf: &[u8], limit: usize) -> Result<(usize, bool), S
             }
             b'\n' => {
                 n += 1;
-                ensure!(n <= limit, SecureError::TooManyLeadingEmptyLines);
+                if n > limit {
+                    return Err(if strict_crlf { SecureError::BareLineEnding } else { SecureError::TooManyLeadingEmptyLines });
+                }
                 all_crlf = false;
                 pos += 1;
             }
@@ -1364,7 +1366,7 @@ pub(crate) fn parse_response_line_meta_scalar(buf: &[u8], pos: usize) -> Result<
 }
 #[inline(always)]
 fn prepare_secure_prefix<'a>(b: &'a [u8], cfg: &SecureConfig) -> Result<(&'a [u8], usize, usize, bool), SecureError> {
-    let (lead, lead_crlf) = if !b.is_empty() && matches!(b[0], b'\r' | b'\n') { scan_leading_empty_lines(b, cfg.max_leading_empty_lines)? } else { (0, true) };
+    let (lead, lead_crlf) = if !b.is_empty() && matches!(b[0], b'\r' | b'\n') { scan_leading_empty_lines(b, cfg.effective_max_leading_empty_lines(), cfg.strict_crlf)? } else { (0, true) };
     let mh = cfg.max_head.min(crate::simd::MAX_TOTAL);
     Ok((&b[..if b.len() > mh { (mh + 1).min(crate::simd::MAX_TOTAL) } else { b.len() }], mh, lead, lead_crlf))
 }
@@ -1665,6 +1667,10 @@ fn finish_secure_req(b: &[u8], pre: &[u8], h: &RequestHead, init: &[Header], (pa
     finish_secure_req_slow(b, pre, h, init, (packed, sec_mask), mh, g)
 }
 #[inline(always)]
+fn resp_missing_reason_sp(b: &[u8], reason: Span) -> bool {
+    reason.len == 0 && b.get((reason.off as usize).wrapping_sub(1)) != Some(&b' ')
+}
+#[inline(always)]
 fn finish_secure_resp(b: &[u8], pre: &[u8], h: &ResponseHead, init: &[Header], (packed, sec_mask): (u64, u64), mh: usize, g: &SecureConfig) -> Result<SecureResponseStatus, SecureError> {
     let (n, us_idx, _, meta) = crate::simd::unpack_fused(packed);
     if us_idx == init.len()
@@ -1675,6 +1681,7 @@ fn finish_secure_resp(b: &[u8], pre: &[u8], h: &ResponseHead, init: &[Header], (
         && h.count <= g.max_headers
         && !(g.strict_crlf && !meta.strict_crlf)
         && h.code.wrapping_sub(100) < 500
+        && (g.allow_missing_reason_sp || !resp_missing_reason_sp(b, h.reason))
         && init.len() <= 64
         && let Some(pre_n) = pre.get(..n)
         && let Some(res) = finish_secure_resp_fast_meta(b, pre, pre_n, init, sec_mask, (h.version, h.code, meta.strict_crlf), g)
@@ -1802,6 +1809,7 @@ fn secure_complete_response(b: &[u8], h: &ResponseHead, n: usize, cfg: &SecureCo
     if cfg.strict_crlf {
         ensure!(f.crlf_ok(), SecureError::BareLineEnding);
     }
+    ensure!(cfg.allow_missing_reason_sp || !resp_missing_reason_sp(b, h.reason), SecureError::Parse(ParseError::Invalid));
     let m = f.finish(b, None, None, h.version, Some(h.code))?;
     Ok(SecureResponseStatus::Complete(SecureResponseOutcome::_from_meta(n, h.version, h.code, h.reason, h.count, m)))
 }

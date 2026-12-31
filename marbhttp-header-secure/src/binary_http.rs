@@ -289,6 +289,7 @@ fn scan_val_eol_simd(s: &[u8], mut i: usize, strict_crlf: bool, truncated_large:
 pub fn verify_http1_request_head(raw: &[u8], cfg: &SecureConfig) -> Result<SecureOutcome, SecureError> {
     let truncated_large = raw.len() > cfg.max_head;
     let head = &raw[..raw.len().min(cfg.max_head)];
+    let max_leading = cfg.effective_max_leading_empty_lines();
     let mut start = 0usize;
     let mut leading = 0usize;
     let mut leading_all_crlf = true;
@@ -296,7 +297,7 @@ pub fn verify_http1_request_head(raw: &[u8], cfg: &SecureConfig) -> Result<Secur
         if head[start] == b'\r' {
             if head.get(start + 1) == Some(&b'\n') {
                 leading += 1;
-                bail_if!(leading > cfg.max_leading_empty_lines, SecureError::TooManyLeadingEmptyLines);
+                bail_if!(leading > max_leading, SecureError::TooManyLeadingEmptyLines);
                 start += 2;
                 continue;
             }
@@ -305,7 +306,7 @@ pub fn verify_http1_request_head(raw: &[u8], cfg: &SecureConfig) -> Result<Secur
         } else if head[start] == b'\n' {
             bail_if!(cfg.strict_crlf, SecureError::BareLineEnding);
             leading += 1;
-            bail_if!(leading > cfg.max_leading_empty_lines, SecureError::TooManyLeadingEmptyLines);
+            bail_if!(leading > max_leading, SecureError::TooManyLeadingEmptyLines);
             leading_all_crlf = false;
             start += 1;
             continue;

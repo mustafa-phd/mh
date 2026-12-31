@@ -761,6 +761,28 @@ fn finish_trailing_crlf(buf: &[u8], hs: &[Header], checked_up_to: usize, mut crl
 }
 #[cold]
 #[inline(never)]
+fn check_resp_status_sp(buf: &[u8], multi_sp: bool) -> Result<(), SecureError> {
+    let mut i = 0usize;
+    while i < buf.len() && matches!(buf[i], b'\r' | b'\n') {
+        i += 1;
+    }
+    let rem = &buf[i..];
+    if rem.len() < 12 || &rem[..7] != b"HTTP/1." || !matches!(rem[7], b'0' | b'1') || rem[8] != b' ' {
+        return Ok(());
+    }
+    let mut p = 9usize;
+    if multi_sp {
+        while p < rem.len() && rem[p] == b' ' {
+            p += 1;
+        }
+    }
+    if p + 3 <= rem.len() && rem[p].is_ascii_digit() && rem[p + 1].is_ascii_digit() && rem[p + 2].is_ascii_digit() && matches!(rem.get(p + 3), Some(b'\r' | b'\n')) {
+        return Err(SecureError::Parse(ParseError::Invalid));
+    }
+    Ok(())
+}
+#[cold]
+#[inline(never)]
 fn check_leading_empty_lines(prefix: &[u8], strict_crlf: bool, max_leading: usize) -> Result<(), SecureError> {
     let mut i = 0usize;
     let mut lines = 0usize;
@@ -1022,7 +1044,7 @@ fn try_validate_fast<const TRUSTED: bool, const RESP: bool>(
         }
     }
     let no0 = hs[0].name.off as usize;
-    if no0 < 2 || no0 > blen || read_le_u16(buf, no0 - 2) != u16::from_le_bytes(*b"\r\n") || ((RESP || method.is_none()) && matches!(buf[0], b'\n' | b'\r')) {
+    if no0 < 2 || no0 > blen || read_le_u16(buf, no0 - 2) != u16::from_le_bytes(*b"\r\n") || ((RESP || method.is_none()) && matches!(buf[0], b'\n' | b'\r')) || (RESP && !cfg.allow_missing_reason_sp && buf[12] != b' ') {
         return Err(None);
     }
     let (flags, host_p, cl_value) = match scan_fast_headers_inner::<TRUSTED, RESP>(buf, hs, no0, cfg.max_name, cfg.max_content_length, ver) {
@@ -1151,6 +1173,7 @@ fn validate_headers_loop<const T: bool, const RESP: bool>(
         }
         ensure!(ver <= 1, SecureError::Parse(ParseError::Invalid));
         ensure!(hs.len() <= cfg.max_headers, SecureError::TooLarge);
+        let max_leading = cfg.effective_max_leading_empty_lines();
         if crlf {
             let head_crlf_fast_ok = req_method.is_none_or(|m| m.off == 0)
                 && hs.first().is_some_and(|h| {
@@ -1158,16 +1181,19 @@ fn validate_headers_loop<const T: bool, const RESP: bool>(
                     o >= 2 && o <= buf.len() && read_le_u16(buf, o - 2) == u16::from_le_bytes(*b"\r\n") && (req_method.is_some() || !matches!(buf.first(), Some(b'\n' | b'\r')))
                 });
             if !head_crlf_fast_ok {
-                check_head_crlf(buf, hs, req_method, req_path, cfg.max_leading_empty_lines)?;
+                check_head_crlf(buf, hs, req_method, req_path, max_leading)?;
             }
         } else if let Some(ms) = req_method {
             let mo = ms.off as usize;
             if mo > 0 && mo <= buf.len() {
-                check_leading_empty_lines(&buf[..mo], false, cfg.max_leading_empty_lines)?;
+                check_leading_empty_lines(&buf[..mo], false, max_leading)?;
             }
         } else if matches!(buf.first(), Some(b'\n' | b'\r')) {
             let end = hs.first().map_or(buf.len(), |h| (h.name.off as usize).min(buf.len()));
-            check_leading_empty_lines(&buf[..end], false, cfg.max_leading_empty_lines)?;
+            check_leading_empty_lines(&buf[..end], false, max_leading)?;
+        }
+        if RESP && !cfg.allow_missing_reason_sp {
+            check_resp_status_sp(buf, cfg.allow_multiple_spaces_in_response_status_delimiters)?;
         }
         0usize
     };

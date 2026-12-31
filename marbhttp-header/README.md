@@ -281,11 +281,15 @@ Read `SECURITY.md` for the full threat model. Short version:
   Config: `SecureConfig` — prefer `SecureConfig::new().with_*()` `const fn`
   fluent builders (e.g. `with_max_head`, `with_max_headers`, `with_max_name`,
   `with_max_value`, `with_strict_no_underscores`, `with_allow_te_list`,
-  `with_strict_crlf`, `with_max_leading_empty_lines`, `with_max_content_length`,
+  `with_strict_crlf`, `with_max_leading_empty_lines`,
+  `with_allow_leading_empty_crlf`, `with_allow_missing_reason_sp`,
+  `with_max_content_length`,
   `with_allow_any_method`, `with_max_target`, `with_allow_browser_target`,
   plus opt-in response leniency flags). Defaults: `max_head` 64 KiB,
   `max_headers` 48, `max_name` 256, `max_value` 64 KiB,
   `strict_no_underscores` true, `allow_te_list` false,
+  `max_leading_empty_lines` 0, `allow_leading_empty_crlf` false,
+  `allow_missing_reason_sp` false,
   `max_content_length` 2^63 - 1, `allow_any_method` false,
   `max_target` 64 KiB, `allow_browser_target` false.
   With `RequestN<N>` / `ResponseN<N>`, `parse_request_secure_default` and

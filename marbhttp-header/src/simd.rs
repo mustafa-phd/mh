@@ -1866,7 +1866,7 @@ unsafe fn parse_response_short_body_base<'b, const SECURE: bool, const MASK_BASE
                 return 0;
             }
             (13u64, (eol - 13) as u64, eol + 2)
-        } else if crlf12 == u16::from_le_bytes(*b"\r\n") {
+        } else if !SECURE && crlf12 == u16::from_le_bytes(*b"\r\n") {
             (12u64, 0u64, 14)
         } else {
             return 0;
