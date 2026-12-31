@@ -22,10 +22,7 @@
 //! assert_eq!(sink.as_slice(), b"k1=v1;p=1, k2=v2");
 //! ```
 
-use crate::{
-    _swar, bail_if, chunk16, doc_err_enum, ensure, is_nonzero16, is_tchar, or16, read_le_u64, scan_all_16, sink::write_atomic, split_byte_swar, swar_bad_vchar8, trim_ows, ByteSink, StreamCursor, TypedHeader,
-    TypedHeaderName,
-};
+use crate::{_swar, bail_if, doc_err_enum, ensure, is_tchar, sink::write_atomic, split_byte_swar, trim_ows, ByteSink, StreamCursor, TypedHeader, TypedHeaderName};
 
 doc_err_enum! {
     /// Error returned when parsing or encoding a W3C `baggage` header.
@@ -49,36 +46,10 @@ pub const fn is_baggage_octet(b: u8) -> bool {
     b >= 0x21 && b <= 0x7e && !matches!(b, b'"' | b',' | b';' | b'\\')
 }
 
-#[inline(always)]
-fn bad_baggage_16(c: &[u8; 16]) -> [u8; 16] {
-    let mut r = [0u8; 16];
-    for i in 0..16 {
-        let b = c[i];
-        r[i] = u8::from(b.wrapping_sub(0x21) > 0x5d) | u8::from(b == b'"') | u8::from(b == b',') | u8::from(b == b';') | u8::from(b == b'\\');
-    }
-    r
-}
-
-#[inline(always)]
-fn bad_baggage_word8(w: u64) -> u64 {
-    swar_bad_vchar8(w) | _swar::word_has_mask(w, b' ') | _swar::word_has_mask(w, b'"') | _swar::word_has_mask(w, b',') | _swar::word_has_mask(w, b';') | _swar::word_has_mask(w, b'\\')
-}
-
 /// Returns `true` if every byte in `val` is a valid W3C Baggage `baggage-octet`.
 #[inline]
 pub fn is_valid_baggage_value(val: &[u8]) -> bool {
-    let len = val.len();
-    if len >= 16 {
-        if len <= 32 {
-            !is_nonzero16(or16(bad_baggage_16(chunk16(val, 0)), bad_baggage_16(chunk16(val, len - 16))))
-        } else {
-            scan_all_16(val, bad_baggage_16)
-        }
-    } else if len >= 8 {
-        (bad_baggage_word8(read_le_u64(val, 0)) | bad_baggage_word8(read_le_u64(val, len - 8))) == 0
-    } else {
-        val.iter().all(|&b| is_baggage_octet(b))
-    }
+    crate::cookie::is_cookie_octets(val)
 }
 
 /// A single validated property (`key` or `key=value`) attached to a [`BaggageMember`].
@@ -195,36 +166,15 @@ impl<'a> BaggageMember<'a> {
         s.try_push(b'=')?;
         s.try_extend_from_slice(self.value)?;
         if !self.raw_properties.is_empty() {
-            let mut rem = self.raw_properties;
-            loop {
-                let (seg, rest) = split_byte_swar(rem, b';');
-                let prop = trim_ows(seg);
-                ensure!(!prop.is_empty(), BaggageError::InvalidProperty);
-                match split_byte_swar(prop, b'=') {
-                    (k, Some(v)) => {
-                        let key = trim_ows(k);
-                        let val = trim_ows(v);
-                        ensure!(!key.is_empty() && is_tchar(key), BaggageError::InvalidProperty);
-                        ensure!(is_valid_baggage_value(val), BaggageError::InvalidProperty);
-                        s.try_push(b';')?;
-                        s.try_extend_from_slice(key)?;
-                        s.try_push(b'=')?;
-                        s.try_extend_from_slice(val)?;
-                    }
-                    (k, None) => {
-                        ensure!(!k.is_empty() && is_tchar(k), BaggageError::InvalidProperty);
-                        s.try_push(b';')?;
-                        s.try_extend_from_slice(k)?;
-                    }
+            for_each_validated_property(self.raw_properties, |key, val| {
+                s.try_push(b';')?;
+                s.try_extend_from_slice(key)?;
+                if let Some(v) = val {
+                    s.try_push(b'=')?;
+                    s.try_extend_from_slice(v)?;
                 }
-                match rest {
-                    Some(r) => {
-                        bail_if!(r.is_empty(), BaggageError::InvalidProperty);
-                        rem = r;
-                    }
-                    None => break,
-                }
-            }
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -248,20 +198,20 @@ impl<'a> BaggageMember<'a> {
     }
 }
 
-fn validate_properties(mut rem: &[u8]) -> Result<(), BaggageError> {
+fn for_each_validated_property(mut rem: &[u8], mut f: impl FnMut(&[u8], Option<&[u8]>) -> Result<(), BaggageError>) -> Result<(), BaggageError> {
     loop {
         let (seg, rest) = split_byte_swar(rem, b';');
         let prop = trim_ows(seg);
         ensure!(!prop.is_empty(), BaggageError::InvalidProperty);
         match split_byte_swar(prop, b'=') {
             (k, Some(v)) => {
-                let key = trim_ows(k);
-                let val = trim_ows(v);
-                ensure!(!key.is_empty() && is_tchar(key), BaggageError::InvalidProperty);
-                ensure!(is_valid_baggage_value(val), BaggageError::InvalidProperty);
+                let (key, val) = (trim_ows(k), trim_ows(v));
+                ensure!(!key.is_empty() && is_tchar(key) && is_valid_baggage_value(val), BaggageError::InvalidProperty);
+                f(key, Some(val))?;
             }
             (k, None) => {
                 ensure!(!k.is_empty() && is_tchar(k), BaggageError::InvalidProperty);
+                f(k, None)?;
             }
         }
         match rest {
@@ -272,6 +222,11 @@ fn validate_properties(mut rem: &[u8]) -> Result<(), BaggageError> {
             None => return Ok(()),
         }
     }
+}
+
+#[inline]
+fn validate_properties(raw: &[u8]) -> Result<(), BaggageError> {
+    for_each_validated_property(raw, |_, _| Ok(()))
 }
 
 /// Zero-copy streaming iterator over comma-separated W3C Baggage list members.

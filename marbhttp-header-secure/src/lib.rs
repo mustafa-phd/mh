@@ -1390,12 +1390,23 @@ pub(crate) fn scan_all_16(s: &[u8], f: impl Fn(&[u8; 16]) -> [u8; 16]) -> bool {
     !is_nonzero16(acc)
 }
 #[inline(always)]
-pub(crate) fn scan_clean_quoted(s: &[u8], mut i: usize) -> usize {
+pub(crate) fn scan_all_16_8_1(s: &[u8], bad16: fn(&[u8; 16]) -> [u8; 16], bad8: fn(u64) -> u64, ok1: fn(u8) -> bool) -> bool {
+    let l = s.len();
+    if l >= 16 {
+        scan_all_16(s, bad16)
+    } else if l >= 8 {
+        (bad8(read_le_u64(s, 0)) | bad8(read_le_u64(s, l - 8))) == 0
+    } else {
+        s.iter().all(|&b| ok1(b))
+    }
+}
+#[inline(always)]
+pub(crate) fn scan_clean_vchar_sp_3<const D1: u8, const D2: u8, const D3: u8>(s: &[u8], mut i: usize) -> usize {
     while i + 16 <= s.len() {
         let c = chunk16(s, i);
         let mut m = 0u16;
         for (k, &b) in c.iter().enumerate() {
-            m |= u16::from(b.wrapping_sub(0x20) > 0x5e || b == b'"' || b == b'\\') << k;
+            m |= u16::from(b.wrapping_sub(0x20) > 0x5e || b == D1 || b == D2 || b == D3) << k;
         }
         if m != 0 {
             return i + m.trailing_zeros() as usize;
@@ -1404,7 +1415,7 @@ pub(crate) fn scan_clean_quoted(s: &[u8], mut i: usize) -> usize {
     }
     if i + 8 <= s.len() {
         let w = read_le_u64(s, i);
-        let m = swar_bad_vchar8(w) | _swar::word_has_mask(w, b'"') | _swar::word_has_mask(w, b'\\');
+        let m = swar_bad_vchar8(w) | _swar::word_has_mask(w, D1) | _swar::word_has_mask(w, D2) | _swar::word_has_mask(w, D3);
         if m != 0 {
             return i + (m.trailing_zeros() >> 3) as usize;
         }
@@ -1412,12 +1423,16 @@ pub(crate) fn scan_clean_quoted(s: &[u8], mut i: usize) -> usize {
     }
     while i < s.len() {
         let b = s[i];
-        if b.wrapping_sub(0x20) > 0x5e || b == b'"' || b == b'\\' {
+        if b.wrapping_sub(0x20) > 0x5e || b == D1 || b == D2 || b == D3 {
             break;
         }
         i += 1;
     }
     i
+}
+#[inline(always)]
+pub(crate) fn scan_clean_quoted(s: &[u8], i: usize) -> usize {
+    scan_clean_vchar_sp_3::<b'"', b'\\', b'\\'>(s, i)
 }
 #[inline(always)]
 pub(crate) const fn wymix(a: u64, b: u64) -> u64 {
@@ -1844,7 +1859,7 @@ fn is_all_ascii_range_32_64<const LO: u8, const SPAN: u8>(value: &[u8]) -> bool 
     }
 }
 #[inline(always)]
-fn is_all_ascii_range<const LO: u8, const SPAN: u8>(value: &[u8]) -> bool {
+pub(crate) fn is_all_ascii_range<const LO: u8, const SPAN: u8>(value: &[u8]) -> bool {
     let l = value.len();
     if l > 64 {
         is_all_ascii_range_gt64::<LO, SPAN>(value)
@@ -1977,34 +1992,42 @@ fn is_lower_tchar_name_slow(n: &[u8]) -> bool {
     n.iter().all(|&b| is_tchar_byte(b) && !b.is_ascii_uppercase())
 }
 #[inline(always)]
-pub(crate) fn is_lower_tchar_name(n: &[u8]) -> bool {
+pub(crate) fn is_alnum_dash_fast<const LOWER_ONLY: bool>(n: &[u8]) -> bool {
     let l = n.len();
-    if l == 0 {
-        return false;
-    }
     if l >= 16 {
-        if scan_all_16(n, bad_lower_alnum16) {
-            return true;
-        }
+        scan_all_16(n, if LOWER_ONLY { bad_lower_alnum16 } else { bad_alnum })
     } else if l >= 8 {
-        if (swar_bad_lower_alnum8(read_le_u64(n, 0)) | swar_bad_lower_alnum8(read_le_u64(n, l - 8))) == 0 {
-            return true;
+        let (a, b) = (read_le_u64(n, 0), read_le_u64(n, l - 8));
+        if LOWER_ONLY {
+            (swar_bad_lower_alnum8(a) | swar_bad_lower_alnum8(b)) == 0
+        } else {
+            (swar_bad_alnum8(a) | swar_bad_alnum8(b)) == 0
         }
     } else if l >= 4 {
-        if (swar_bad_lower_alnum4(read_le_u32(n, 0)) | swar_bad_lower_alnum4(read_le_u32(n, l - 4))) == 0 {
-            return true;
+        let (a, b) = (read_le_u32(n, 0), read_le_u32(n, l - 4));
+        if LOWER_ONLY {
+            (swar_bad_lower_alnum4(a) | swar_bad_lower_alnum4(b)) == 0
+        } else {
+            (swar_bad_alnum4(a) | swar_bad_alnum4(b)) == 0
         }
-    } else {
+    } else if l > 0 {
         let w = match l {
             1 => (n[0] as u32) | 0x6161_6100,
             2 => (read_le_u16(n, 0) as u32) | 0x6161_0000,
             _ => (read_le_u16(n, 0) as u32) | ((n[2] as u32) << 16) | 0x6100_0000,
         };
-        if swar_bad_lower_alnum4(w) == 0 {
-            return true;
+        if LOWER_ONLY {
+            swar_bad_lower_alnum4(w) == 0
+        } else {
+            swar_bad_alnum4(w) == 0
         }
+    } else {
+        false
     }
-    is_lower_tchar_name_slow(n)
+}
+#[inline(always)]
+pub(crate) fn is_lower_tchar_name(n: &[u8]) -> bool {
+    !n.is_empty() && (is_alnum_dash_fast::<true>(n) || is_lower_tchar_name_slow(n))
 }
 #[cfg(feature = "alloc")]
 #[cold]
@@ -2021,55 +2044,15 @@ fn validate_tchar_flags_slow(n: &[u8]) -> Result<(bool, bool), SecureError> {
 #[cfg(feature = "alloc")]
 #[inline(always)]
 pub(crate) fn tchar_name_valid_flags(n: &[u8]) -> Result<(bool, bool), SecureError> {
-    let l = n.len();
-    if l >= 16 {
-        if scan_all_16(n, bad_lower_alnum16) {
-            return Ok((false, false));
-        }
-    } else if l >= 8 {
-        if (swar_bad_lower_alnum8(read_le_u64(n, 0)) | swar_bad_lower_alnum8(read_le_u64(n, l - 8))) == 0 {
-            return Ok((false, false));
-        }
-    } else if l >= 4 {
-        if (swar_bad_lower_alnum4(read_le_u32(n, 0)) | swar_bad_lower_alnum4(read_le_u32(n, l - 4))) == 0 {
-            return Ok((false, false));
-        }
-    } else if l > 0 {
-        let w = match l {
-            1 => (n[0] as u32) | 0x6161_6100,
-            2 => (read_le_u16(n, 0) as u32) | 0x6161_0000,
-            _ => (read_le_u16(n, 0) as u32) | ((n[2] as u32) << 16) | 0x6100_0000,
-        };
-        if swar_bad_lower_alnum4(w) == 0 {
-            return Ok((false, false));
-        }
+    if is_alnum_dash_fast::<true>(n) {
+        return Ok((false, false));
     }
     validate_tchar_flags_slow(n)
 }
 #[inline(always)]
 pub(crate) fn tchar_name_valid_no_us(n: &[u8]) -> Result<bool, SecureError> {
-    let l = n.len();
-    if l >= 16 {
-        if scan_all_16(n, bad_alnum) {
-            return Ok(false);
-        }
-    } else if l >= 8 {
-        if (swar_bad_alnum8(read_le_u64(n, 0)) | swar_bad_alnum8(read_le_u64(n, l - 8))) == 0 {
-            return Ok(false);
-        }
-    } else if l >= 4 {
-        if (swar_bad_alnum4(read_le_u32(n, 0)) | swar_bad_alnum4(read_le_u32(n, l - 4))) == 0 {
-            return Ok(false);
-        }
-    } else if l > 0 {
-        let w = match l {
-            1 => (n[0] as u32) | 0x6161_6100,
-            2 => (read_le_u16(n, 0) as u32) | 0x6161_0000,
-            _ => (read_le_u16(n, 0) as u32) | ((n[2] as u32) << 16) | 0x6100_0000,
-        };
-        if swar_bad_alnum4(w) == 0 {
-            return Ok(false);
-        }
+    if is_alnum_dash_fast::<false>(n) {
+        return Ok(false);
     }
     validate_tchar_slow(n)
 }
