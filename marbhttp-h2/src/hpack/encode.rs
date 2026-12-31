@@ -219,7 +219,7 @@ fn validate_varied_outbound_field(lk: &[u8], old_lv: &[u8], lv: &[u8], sec: &Enc
     let valid = if lk.first() == Some(&b':') {
         lk == b":path" && old_lv != b"*" && lv.len() <= sec_cfg.max_target && lv.first() == Some(&b'/') && lv.get(1) != Some(&b'/') && is_valid_strict_pchar(lv)
     } else {
-        lk != b"content-length" && lk != b"host" && lk != b"te" && is_valid_strict_header_value(lv)
+        lk != b"content-length" && lk != b"host" && lk != b"te" && lk != b"priority" && is_valid_strict_header_value(lv)
     };
     valid.then_some(H2OutboundMeta { total_list_size: new_list.min(u32::MAX as usize) as u32, ..sec.out_meta })
 }

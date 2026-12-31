@@ -794,39 +794,12 @@ impl H2Connection {
         res
     }
 
-    fn extract_outbound_priority(headers: &OutboundHeaders<'_>, mut prio: StreamPriority) -> Option<StreamPriority> {
-        let mut found = false;
-        let mut visit = |k: &[u8], v: &[u8]| {
-            if k.len() == 8 && k.eq_ignore_ascii_case(b"priority") && prio.merge(v).is_some() {
-                found = true;
-            }
-        };
-        match *headers {
-            OutboundHeaders::Pairs(h) => {
-                for &(k, v) in h {
-                    visit(k, v);
-                }
-            }
-            OutboundHeaders::Modes(h) => {
-                for &(k, v, _) in h {
-                    visit(k, v);
-                }
-            }
-            OutboundHeaders::Head { headers: hm, .. } => {
-                for (k, v, _, _) in hm._iter_outbound() {
-                    visit(k, v);
-                }
-            }
-        }
-        found.then_some(prio)
-    }
-
     fn send_request_inner(&mut self, end_stream: bool, out: &mut dyn ByteSink, headers: OutboundHeaders<'_>) -> Result<u32, H2Error> {
         let sid = self.next_local_stream_id();
-        let priority = Self::extract_outbound_priority(&headers, StreamPriority::DEFAULT).unwrap_or_default();
         let (meta, _, _) =
             self.validate_and_write_headers(sid, end_stream, H2OutboundKind::Request { allow_connect_proto: self.remote_enable_connect_protocol() }, headers, OutboundPrecond::Request { sid, end_stream }, out)?;
         self.last_local_stream_id = sid;
+        let priority = meta.priority.apply(StreamPriority::DEFAULT);
         self.insert_stream(
             sid,
             StreamInit {
@@ -849,9 +822,9 @@ impl H2Connection {
 
     fn send_push_promise_inner(&mut self, assoc_sid: u32, out: &mut dyn ByteSink, headers: OutboundHeaders<'_>) -> Result<u32, H2Error> {
         let pid = self.next_local_stream_id();
-        let priority = Self::extract_outbound_priority(&headers, StreamPriority::DEFAULT).unwrap_or_default();
         let (meta, _, _) = self.validate_and_write_headers(assoc_sid, false, H2OutboundKind::PushPromise, headers, OutboundPrecond::PushPromise { assoc_sid, promised_sid: pid }, out)?;
         self.last_local_stream_id = pid;
+        let priority = meta.priority.apply(StreamPriority::DEFAULT);
         self.insert_stream(pid, StreamInit { state: StreamState::ReservedLocal, expected: None, out_expected: None, headers_received: false, local_headers_sent: false, method: meta.method, priority })?;
         let base_remote_iws = self.remote_initial_window_size as i32;
         if let Some(e) = self.streams.get_mut(pid) {
@@ -865,7 +838,6 @@ impl H2Connection {
     fn send_response_inner(&mut self, stream_id: u32, end_stream: bool, out: &mut dyn ByteSink, headers: OutboundHeaders<'_>) -> Result<usize, H2Error> {
         let slot_res = self.writable_stream_slot(stream_id, false).map(|s| (s, self.streams.get_slot(s).request_method()));
         let is_c = matches!(slot_res, Ok((_, RequestMethod::Connect)));
-        let merged_prio = (!end_stream).then(|| slot_res.ok().and_then(|(s, _)| Self::extract_outbound_priority(&headers, self.streams.get_slot(s).priority))).flatten();
         let (meta, expected, w) =
             self.validate_and_write_headers(stream_id, end_stream, H2OutboundKind::Response { informational: false, is_connect: is_c }, headers, OutboundPrecond::FinalResponse { slot_res, end_stream }, out)?;
         let (slot, _) = slot_res?;
@@ -886,7 +858,8 @@ impl H2Connection {
         } else if end_stream {
             self.close_stream_side_slot(slot, StreamState::HalfClosedRemote, StreamState::HalfClosedLocal);
         }
-        if let Some(prio) = merged_prio {
+        if !end_stream && !meta.priority.is_empty() {
+            let prio = meta.priority.apply(self.streams.get_slot(slot).priority);
             self.set_stream_priority(stream_id, prio);
         }
         Ok(w)

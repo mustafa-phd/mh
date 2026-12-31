@@ -259,6 +259,118 @@ fn rfc9218_response_priority_merge_request_priority_and_push_priority_update() {
 }
 
 #[test]
+fn cached_outbound_enc_sec_slot_preserves_merged_rfc9218_priority() {
+    use marbhttp_header_secure::ResponseHead;
+
+    let mut c = cli();
+    let mut s = srv();
+    let mut c2s = Vec::new();
+    let mut s2c = Vec::new();
+
+    // 1. Pairs: multiple priority headers + invalid/out-of-range values ignored, repeated to hit EncSecSlot exact cache.
+    let pair_req = [
+        (b":method".as_slice(), b"GET".as_slice()),
+        (b":scheme", b"https"),
+        (b":authority", b"cache.example"),
+        (b":path", b"/item"),
+        (b"priority", b"u=1"),
+        (b"priority", b"@invalid"),
+        (b"priority", b"u=9"),
+        (b"priority", b"i"),
+    ];
+    for _ in 0..4 {
+        let sid = c.send_request(&pair_req, true, &mut c2s).unwrap();
+        assert_eq!(c.stream_priority(sid), StreamPriority::new(1, true));
+    }
+
+    // 2. Varied `:path` preserves cached `priority`, while varied `priority` never reuses stale cached priority.
+    let base_req = [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"cache.example"), (b":path", b"/p1"), (b"priority", b"u=2, i")];
+    for _ in 0..3 {
+        let sid = c.send_request(&base_req, true, &mut c2s).unwrap();
+        assert_eq!(c.stream_priority(sid), StreamPriority::new(2, true));
+    }
+    let varied_path_req = [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"cache.example"), (b":path", b"/p2"), (b"priority", b"u=2, i")];
+    let sid_vp = c.send_request(&varied_path_req, true, &mut c2s).unwrap();
+    assert_eq!(c.stream_priority(sid_vp), StreamPriority::new(2, true));
+    let varied_prio_req = [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"cache.example"), (b":path", b"/p1"), (b"priority", b"u=6, i=?0")];
+    let sid_vpr = c.send_request(&varied_prio_req, true, &mut c2s).unwrap();
+    assert_eq!(c.stream_priority(sid_vpr), StreamPriority::new(6, false));
+
+    // 3. Modes: repeated to hit EncSecSlot cache.
+    let modes_req = [
+        (b":method".as_slice(), b"GET".as_slice(), IndexingMode::Indexed),
+        (b":scheme", b"https", IndexingMode::Indexed),
+        (b":authority", b"cache.example", IndexingMode::Indexed),
+        (b":path", b"/modes", IndexingMode::Indexed),
+        (b"priority", b"u=0, i", IndexingMode::WithoutIndexing),
+    ];
+    for _ in 0..4 {
+        let sid = c.send_request_with_modes(&modes_req, true, &mut c2s).unwrap();
+        assert_eq!(c.stream_priority(sid), StreamPriority::new(0, true));
+    }
+
+    // 4. Head: mixed-case `Priority` in HeaderMap, repeated to hit EncSecSlot cache.
+    let mut req_head = RequestHead::new(b"GET", b"/head").unwrap();
+    req_head.headers_mut().append(b"Priority", b"u=1").unwrap();
+    req_head.headers_mut().append(b"PRIORITY", b"i").unwrap();
+    for _ in 0..4 {
+        let sid = c.send_request_head(&req_head, b"https", Some(b"cache.example"), true, &mut c2s).unwrap();
+        assert_eq!(c.stream_priority(sid), StreamPriority::new(1, true));
+    }
+
+    // 5. Cached EncSecSlot response with partial `priority: i` merges onto distinct per-stream client urgencies.
+    let mut resp_sids = Vec::new();
+    for u in [5u8, 2, 6, 4] {
+        let pval = [b'u', b'=', b'0' + u];
+        let sid = c.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"cache.example"), (b":path", b"/resp"), (b"priority", &pval)], true, &mut c2s).unwrap();
+        resp_sids.push((sid, u));
+    }
+    let mut pos = 0;
+    while pos < c2s.len() {
+        let (_, n) = s.feed_frame(&c2s[pos..]).unwrap();
+        pos += n;
+    }
+    let inc_only_resp = [(b":status".as_slice(), b"200".as_slice()), (b"priority", b"i")];
+    for &(sid, expected_u) in &resp_sids {
+        s.send_response(sid, &inc_only_resp, false, &mut s2c).unwrap();
+        assert_eq!(s.stream_priority(sid), StreamPriority::new(expected_u, true));
+    }
+
+    // 6. ResponseHead with mixed-case `Priority` and partial `u=1` preserves existing `incremental = true` across cached hits.
+    c2s.clear();
+    let mut head_resp_sids = Vec::new();
+    for inc in [true, false, true, false] {
+        let pval: &[u8] = if inc { b"u=5, i" } else { b"u=5, i=?0" };
+        let sid = c.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"cache.example"), (b":path", b"/rhead"), (b"priority", pval)], true, &mut c2s).unwrap();
+        head_resp_sids.push((sid, inc));
+    }
+    pos = 0;
+    while pos < c2s.len() {
+        let (_, n) = s.feed_frame(&c2s[pos..]).unwrap();
+        pos += n;
+    }
+    let mut resp_head = ResponseHead::new(200).unwrap();
+    resp_head.headers_mut().append(b"Priority", b"u=1").unwrap();
+    for &(sid, expected_inc) in &head_resp_sids {
+        s.send_response_head(sid, &resp_head, false, &mut s2c).unwrap();
+        assert_eq!(s.stream_priority(sid), StreamPriority::new(1, expected_inc));
+    }
+
+    // 7. PushPromise records outbound `priority` header on the promised stream.
+    let mut push_srv = H2Connection::new(H2Config::new().with_enable_push(true));
+    let mut push_cli = H2Connection::new_client(H2Config::new().with_enable_push(true));
+    let mut wire = Vec::new();
+    push_cli.send_local_settings(&mut wire).unwrap();
+    push_srv.feed_frame(&wire).unwrap();
+    wire.clear();
+    let assoc = push_cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"cache.example"), (b":path", b"/")], true, &mut wire).unwrap();
+    push_srv.feed_frame(&wire).unwrap();
+    wire.clear();
+    let pid = push_srv.send_push_promise(assoc, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"cache.example"), (b":path", b"/push.js"), (b"priority", b"u=2, i")], &mut wire).unwrap();
+    assert_eq!(push_srv.stream_priority(pid), StreamPriority::new(2, true));
+}
+
+#[test]
 fn rtt_gated_bdp_ewma_srtt_backoff_and_congestion_gating() {
     let mut s = H2Connection::new(H2Config::new().with_bdp_max_window_size(1_048_576));
     s.record_activity(10_000);
