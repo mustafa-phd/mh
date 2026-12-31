@@ -64,6 +64,11 @@ Runs automated static guardrails and formal verification checks across the marbh
      - Automatically runs Rattle Bazel verification whenever Bazel + pre-built Rattle are
        available (or fails non-zero when `MH_RATTLE_DIR` / `--verify-rattle` is set and broken).
      - Runs `cargo kani -p bench` and `cargo kani -p marbhttp-header` when `--verify-kani` or `STRICT_KANI=1` is set.
+  9. `aarch64` NEON static syntax/safety invariants & cross-compile check:
+     - Statically verifies `#[cfg(...target_arch = "aarch64"...)]` blocks and `#[target_feature(enable = "neon")]`
+       `unsafe fn` safety invariants in `marbhttp-header/src/`.
+     - Runs `cargo check -p marbhttp-header --lib --target aarch64-unknown-linux-gnu` with `-D warnings`
+       when the `aarch64-unknown-linux-gnu` rustup target is installed, or logs a clear skip status locally.
 
 Options:
   --pre-commit             Run full pre-commit gates (guardrails + locked metadata + rustfmt +
@@ -726,6 +731,64 @@ if os.path.isdir(standards_dir):
                         f"but neither `{target_rs}` nor `{target_main}` exists"
                     )
 
+# 9. aarch64 cfg(target_arch = "aarch64") syntax & safety invariant sweep across marbhttp-header/src/
+aarch64_cfg_blocks_checked = 0
+aarch64_neon_fns_checked = 0
+aarch64_cfg_re = re.compile(r'#\[cfg\([^]]*target_arch\s*=\s*"aarch64"[^]]*\)\]')
+aarch64_neon_attr_re = re.compile(r'#\[target_feature\(\s*enable\s*=\s*"neon"\s*\)\]')
+transmute_re = re.compile(r'\btransmute\b')
+header_src_dir = "marbhttp-header/src"
+if os.path.isdir(header_src_dir):
+    for path in walk_rs(header_src_dir):
+        rel = path.replace("\\", "/")
+        with open(path, "r", encoding="utf-8") as fh:
+            lines = fh.readlines()
+        for idx, line in enumerate(lines):
+            code = line.split("//", 1)[0]
+            if aarch64_cfg_re.search(code):
+                aarch64_cfg_blocks_checked += 1
+                if code.count("(") != code.count(")"):
+                    errors.append(f"aarch64-cfg-unbalanced-parens: {rel}:{idx + 1}: {line.strip()}")
+            if aarch64_neon_attr_re.search(code):
+                aarch64_neon_fns_checked += 1
+                if code.strip().startswith("#[target_feature("):
+                    # Look ahead past attributes/blank lines: if a `fn` declaration follows, it must be `unsafe fn`
+                    look = idx + 1
+                    while look < len(lines) and look <= idx + 10:
+                        lcode = lines[look].split("//", 1)[0].strip()
+                        if not lcode or lcode.startswith("#["):
+                            look += 1
+                            continue
+                        if re.search(r'\bfn\b', lcode) and not re.search(r'\bunsafe\s+fn\b', lcode):
+                            errors.append(
+                                f"aarch64-neon-non-unsafe-fn: {rel}:{look + 1}: "
+                                f"#[target_feature(enable = \"neon\")] must annotate an `unsafe fn`: {lcode}"
+                            )
+                        break
+            if aarch64_cfg_re.search(code):
+                # Scan the following item block (brace-delimited or statement) for transmute/unbalanced braces
+                depth = 0
+                saw_brace = False
+                scan = idx + 1
+                while scan < len(lines):
+                    scode = lines[scan].split("//", 1)[0]
+                    if transmute_re.search(scode):
+                        errors.append(f"aarch64-cfg-transmute: {rel}:{scan + 1}: {lines[scan].strip()}")
+                    opens = scode.count("{")
+                    closes = scode.count("}")
+                    if opens > 0:
+                        saw_brace = True
+                    depth += opens - closes
+                    if saw_brace and depth == 0:
+                        break
+                    if not saw_brace and ";" in scode and not scode.strip().startswith("#["):
+                        break
+                    scan += 1
+                if saw_brace and depth != 0:
+                    errors.append(f"aarch64-cfg-unbalanced-braces: {rel}:{idx + 1}: unbalanced braces in aarch64 item")
+if aarch64_cfg_blocks_checked == 0:
+    errors.append("aarch64-cfg-missing: expected at least one #[cfg(...target_arch = \"aarch64\"...)] block in marbhttp-header/src/")
+
 if strict_provenance_mode in ("1", "zero") and unapproved_ptr_casts:
     errors.extend(unapproved_ptr_casts)
 
@@ -740,6 +803,8 @@ static_payload = {
         "standards_docs_checked": standards_docs_checked,
         "standards_refs_verified": standards_refs_verified,
         "standards_test_targets_verified": standards_test_targets_verified,
+        "aarch64_cfg_blocks_checked": aarch64_cfg_blocks_checked,
+        "aarch64_neon_fns_checked": aarch64_neon_fns_checked,
         "forbidden_attributes": forbidden_attr_count,
         "inline_cfg_test": inline_cfg_test_count,
         "panic_violations": panic_violation_count,
@@ -771,7 +836,8 @@ out_stream.write(
     f"[guardrails] OK: {files_scanned} Rust files scanned ({lib_src_scanned} library src files), "
     f"{verification_files_scanned} verification files scanned ({rattle_crates_checked} Rattle crates wired, "
     f"{citations_checked} Rust symbol citations verified), {kani_harnesses_audited} Kani harnesses audited, "
-    f"{standards_docs_checked} standards docs checked ({standards_refs_verified} path refs, {standards_test_targets_verified} test targets verified); "
+    f"{standards_docs_checked} standards docs checked ({standards_refs_verified} path refs, {standards_test_targets_verified} test targets verified), "
+    f"{aarch64_cfg_blocks_checked} aarch64 cfg blocks & {aarch64_neon_fns_checked} NEON fns verified; "
     f"0 forbidden attributes, 0 inline #[cfg(test)], 0 hot-path/unaudited panic ops, "
     f"0 proof shortcuts/holes, 0 invalid Rattle contracts, "
     f"{len(unapproved_ptr_casts)} unapproved ptr-to-int cast(s) ({audited_legacy_ptr_casts} audited legacy).\n"
@@ -961,6 +1027,18 @@ if [ "$RUN_OFFLINE_TESTS" -eq 1 ]; then
     fi
 else
     record_check "offline_self_tests" "skip" "skipped via --skip-offline-tests"
+fi
+
+# 6f. aarch64-unknown-linux-gnu cross-compile check for marbhttp-header
+if command -v rustup >/dev/null 2>&1 && rustup target list --installed 2>/dev/null | grep -qx 'aarch64-unknown-linux-gnu'; then
+    log_msg "[guardrails] Running aarch64-unknown-linux-gnu cross-compile check (cargo check -p marbhttp-header --lib --target aarch64-unknown-linux-gnu)..."
+    RUSTFLAGS="-D warnings" run_cmd_logged cargo check -p marbhttp-header --lib --target aarch64-unknown-linux-gnu \
+        --target-dir "${CARGO_TARGET_DIR:-target}/guardrails-aarch64"
+    log_msg "[guardrails] OK: aarch64-unknown-linux-gnu cross-compile check passed for marbhttp-header."
+    record_check "aarch64_cross_compile" "pass" "cargo check -p marbhttp-header --lib --target aarch64-unknown-linux-gnu passed"
+else
+    log_msg "[guardrails] INFO: aarch64-unknown-linux-gnu target not installed locally (skipping cross-compile check; install with: rustup target add aarch64-unknown-linux-gnu)"
+    record_check "aarch64_cross_compile" "skip" "aarch64-unknown-linux-gnu target not installed locally (install with: rustup target add aarch64-unknown-linux-gnu)"
 fi
 
 if [ "$RUN_PRE_COMMIT" -eq 1 ]; then

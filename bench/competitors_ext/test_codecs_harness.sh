@@ -130,6 +130,22 @@ skip_err="$(STUB_CARGO_LOG="${c_brotli_log}" PATH="${TMP_WORK}/no_brotli_bin" CA
 echo "${skip_err}" | grep -q '\[SKIP\] google/brotli CLI not installed' || fail "--c-brotli missing-binary [SKIP] not emitted"
 pass "run_codecs.sh --c-brotli stub encode/decode timing and missing-binary [SKIP] verified"
 
+# 4c. Verify --self-test without explicit --iters omits full-run default --iters 100
+st_codecs_log="${TMP_WORK}/selftest_codecs.log"
+: > "${st_codecs_log}"
+STUB_CARGO_LOG="${st_codecs_log}" PATH="${TMP_WORK}/bin:${PATH}" \
+    bash "${SCRIPT_DIR}/run_codecs.sh" --self-test --json >/dev/null
+st_codecs_line="$(sed -n '1p' "${st_codecs_log}")"
+[[ "${st_codecs_line}" == *"run --release -- --corpus json --json --self-test" ]] || fail "run_codecs.sh --self-test must not forward default --iters 100: ${st_codecs_line}"
+[[ "${st_codecs_line}" != *"--iters"* ]] || fail "run_codecs.sh --self-test unexpectedly forwarded --iters: ${st_codecs_line}"
+
+: > "${st_codecs_log}"
+STUB_CARGO_LOG="${st_codecs_log}" PATH="${TMP_WORK}/bin:${PATH}" \
+    bash "${SCRIPT_DIR}/run_codecs.sh" --json >/dev/null
+full_codecs_line="$(sed -n '1p' "${st_codecs_log}")"
+[[ "${full_codecs_line}" == *"run --release -- --iters 100 --corpus json --json" ]] || fail "run_codecs.sh full-run default --iters 100 mismatch: ${full_codecs_line}"
+pass "run_codecs.sh --self-test fast-iteration default contract verified"
+
 # 5. Offline compile and smoke run against local marbhttp-body crate (zero crates.io access needed)
 BUILD_META="$(cd "${REPO_ROOT}" && cargo build --offline -p marbhttp-body --message-format=json 2>/dev/null | python3 -B -c '
 import json, os, sys
