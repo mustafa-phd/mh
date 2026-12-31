@@ -377,3 +377,411 @@ fn encode_entries_dyn(entries: &[AltSvcEntry<'_>], out: &mut dyn ByteSink) -> Re
 pub fn encode_entries<S: ByteSink + ?Sized>(entries: &[AltSvcEntry<'_>], out: &mut S) -> Result<usize, AltSvcError> {
     encode_entries_dyn(entries, &mut crate::sink::DynSinkRef(out))
 }
+
+#[cfg(feature = "alloc")]
+mod cache {
+    use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
+
+    use super::{AltSvc, AltSvcError};
+
+    #[inline]
+    fn to_ascii_lower_box(bytes: &[u8]) -> Box<[u8]> {
+        let mut out = Vec::with_capacity(bytes.len());
+        for &b in bytes {
+            out.push(b.to_ascii_lowercase());
+        }
+        out.into_boxed_slice()
+    }
+
+    /// Canonicalized HTTP origin key `(scheme, host, port)` with ASCII-lowercased `scheme` and `host`.
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct OriginKey {
+        scheme: Box<[u8]>,
+        host: Box<[u8]>,
+        port: u16,
+    }
+
+    impl OriginKey {
+        /// Constructs a canonical [`OriginKey`] by ASCII-lowercasing `scheme` and `host`.
+        #[inline]
+        pub fn new(scheme: &[u8], host: &[u8], port: u16) -> Self {
+            Self { scheme: to_ascii_lower_box(scheme), host: to_ascii_lower_box(host), port }
+        }
+
+        /// Returns the canonical lowercase scheme bytes (e.g. `b"https"`).
+        #[inline(always)]
+        pub fn scheme(&self) -> &[u8] {
+            &self.scheme
+        }
+
+        /// Returns the canonical lowercase host bytes (e.g. `b"example.com"`).
+        #[inline(always)]
+        pub fn host(&self) -> &[u8] {
+            &self.host
+        }
+
+        /// Returns the origin port number (e.g. `443`).
+        #[inline(always)]
+        pub const fn port(&self) -> u16 {
+            self.port
+        }
+    }
+
+    /// Configuration for [`AltSvcCache`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct AltSvcCacheConfig {
+        /// Maximum number of distinct origins cached concurrently (default `256`).
+        pub max_origins: usize,
+        /// Maximum number of alternative service entries retained per origin (default `8`).
+        pub max_alternatives_per_origin: usize,
+        /// Default freshness lifetime in seconds when `ma` is omitted (RFC 7838 §3.1: `86_400`).
+        pub default_max_age_secs: u64,
+        /// Upper bound on any entry's `ma` freshness lifetime in seconds (default `2_592_000` / 30 days).
+        pub max_max_age_secs: u64,
+        /// Initial cooldown duration in seconds when an alternative or H3 host is marked broken (default `60`).
+        pub initial_broken_backoff_secs: u64,
+        /// Maximum exponential backoff cooldown duration in seconds (default `3_600`).
+        pub max_broken_backoff_secs: u64,
+    }
+
+    impl Default for AltSvcCacheConfig {
+        #[inline(always)]
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl AltSvcCacheConfig {
+        /// Constructs an [`AltSvcCacheConfig`] with RFC 7838 defaults.
+        #[inline(always)]
+        pub const fn new() -> Self {
+            Self { max_origins: 256, max_alternatives_per_origin: 8, default_max_age_secs: 86_400, max_max_age_secs: 2_592_000, initial_broken_backoff_secs: 60, max_broken_backoff_secs: 3_600 }
+        }
+
+        /// Sets the maximum number of cached origins.
+        #[inline(always)]
+        pub const fn with_max_origins(mut self, max: usize) -> Self {
+            self.max_origins = max;
+            self
+        }
+
+        /// Sets the maximum number of cached alternatives per origin.
+        #[inline(always)]
+        pub const fn with_max_alternatives_per_origin(mut self, max: usize) -> Self {
+            self.max_alternatives_per_origin = max;
+            self
+        }
+
+        /// Sets the default `ma` lifetime in seconds when omitted by the server.
+        #[inline(always)]
+        pub const fn with_default_max_age_secs(mut self, secs: u64) -> Self {
+            self.default_max_age_secs = secs;
+            self
+        }
+
+        /// Sets the maximum permitted `ma` lifetime cap in seconds.
+        #[inline(always)]
+        pub const fn with_max_max_age_secs(mut self, secs: u64) -> Self {
+            self.max_max_age_secs = secs;
+            self
+        }
+
+        /// Sets the initial broken-alternative exponential backoff duration in seconds.
+        #[inline(always)]
+        pub const fn with_initial_broken_backoff_secs(mut self, secs: u64) -> Self {
+            self.initial_broken_backoff_secs = secs;
+            self
+        }
+
+        /// Sets the maximum broken-alternative exponential backoff cap in seconds.
+        #[inline(always)]
+        pub const fn with_max_broken_backoff_secs(mut self, secs: u64) -> Self {
+            self.max_broken_backoff_secs = secs;
+            self
+        }
+    }
+
+    /// Owned cached RFC 7838 alternative service entry with monotonic expiration timestamp.
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    pub struct CachedAltSvc {
+        /// ALPN protocol identifier (e.g. `b"h3"`, `b"h2"`).
+        pub protocol_id: Box<[u8]>,
+        /// Optional alternative host (`None` means same host as the origin).
+        pub host: Option<Box<[u8]>>,
+        /// Alternative service port number.
+        pub port: u16,
+        /// Monotonic expiration timestamp in seconds (`now_secs >= expires_at` means expired).
+        pub expires_at: u64,
+        /// Whether `persist=1` was advertised (survives network changes).
+        pub persist: bool,
+    }
+
+    impl CachedAltSvc {
+        /// Returns the effective target host (`self.host` if set, otherwise `origin_host`).
+        #[inline(always)]
+        pub fn effective_host<'a>(&'a self, origin_host: &'a [u8]) -> &'a [u8] {
+            self.host.as_deref().unwrap_or(origin_host)
+        }
+
+        /// Returns `true` if this entry has expired at monotonic timestamp `now_secs`.
+        #[inline(always)]
+        pub const fn is_expired(&self, now_secs: u64) -> bool {
+            now_secs >= self.expires_at
+        }
+
+        /// Returns `true` if `protocol_id` identifies an HTTP/3 ALPN (`"h3"` or `"h3-..."`).
+        #[inline]
+        pub fn is_h3(&self) -> bool {
+            self.protocol_id.as_ref() == b"h3" || self.protocol_id.starts_with(b"h3-")
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct BrokenKey {
+        origin: OriginKey,
+        protocol_id: Box<[u8]>,
+        host: Box<[u8]>,
+        port: u16,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct BrokenState {
+        failures: u32,
+        broken_until: u64,
+    }
+
+    #[derive(Clone, Debug)]
+    struct OriginEntry {
+        alternatives: Vec<CachedAltSvc>,
+        updated_seq: u64,
+    }
+
+    /// Sans-IO RFC 7838 `Alt-Svc` cache with monotonic TTLs, `clear`/`persist` handling,
+    /// and broken-alternative / broken-H3 exponential backoff cooldown tracking.
+    #[derive(Clone, Debug)]
+    pub struct AltSvcCache {
+        config: AltSvcCacheConfig,
+        origins: BTreeMap<OriginKey, OriginEntry>,
+        broken_alts: BTreeMap<BrokenKey, BrokenState>,
+        broken_h3_origins: BTreeMap<OriginKey, BrokenState>,
+        next_seq: u64,
+    }
+
+    impl Default for AltSvcCache {
+        #[inline]
+        fn default() -> Self {
+            Self::new(AltSvcCacheConfig::new())
+        }
+    }
+
+    impl AltSvcCache {
+        /// Creates a new [`AltSvcCache`] with the given [`AltSvcCacheConfig`].
+        #[inline]
+        pub fn new(config: AltSvcCacheConfig) -> Self {
+            Self { config, origins: BTreeMap::new(), broken_alts: BTreeMap::new(), broken_h3_origins: BTreeMap::new(), next_seq: 0 }
+        }
+
+        /// Returns the active [`AltSvcCacheConfig`].
+        #[inline(always)]
+        pub const fn config(&self) -> AltSvcCacheConfig {
+            self.config
+        }
+
+        /// Returns the number of origins currently holding cached alternatives.
+        #[inline]
+        pub fn origin_count(&self) -> usize {
+            self.origins.len()
+        }
+
+        #[inline]
+        fn compute_backoff(&self, failures: u32) -> u64 {
+            let shift = failures.saturating_sub(1).min(30);
+            let factor = 1u64 << shift;
+            self.config.initial_broken_backoff_secs.saturating_mul(factor).min(self.config.max_broken_backoff_secs)
+        }
+
+        #[inline]
+        fn is_alt_broken_at(&self, origin: &OriginKey, alt: &CachedAltSvc, now_secs: u64) -> bool {
+            if alt.is_h3() && self.is_h3_broken(origin, now_secs) {
+                return true;
+            }
+            let key = BrokenKey { origin: origin.clone(), protocol_id: alt.protocol_id.clone(), host: to_ascii_lower_box(alt.effective_host(origin.host())), port: alt.port };
+            self.broken_alts.get(&key).is_some_and(|st| now_secs < st.broken_until)
+        }
+
+        fn evict_one_origin(&mut self, now_secs: u64) {
+            let _ = self.prune_expired(now_secs);
+            if self.origins.len() < self.config.max_origins {
+                return;
+            }
+            if let Some(oldest_key) = self.origins.iter().min_by_key(|(_, e)| e.updated_seq).map(|(k, _)| k.clone()) {
+                self.origins.remove(&oldest_key);
+            }
+        }
+
+        /// Parses a raw `Alt-Svc` header value and ingests it for `origin` at monotonic timestamp `now_secs`.
+        pub fn ingest_header(&mut self, origin: &OriginKey, raw_header: &[u8], now_secs: u64) -> Result<(), AltSvcError> {
+            let parsed = AltSvc::parse(raw_header)?;
+            self.ingest(origin, parsed, now_secs);
+            Ok(())
+        }
+
+        /// Ingests a pre-parsed [`AltSvc`] header for `origin` at monotonic timestamp `now_secs`.
+        ///
+        /// Handles `Alt-Svc: clear` by removing all cached alternatives for `origin`.
+        /// Otherwise replaces the origin's alternatives per RFC 7838 §3.1.
+        pub fn ingest(&mut self, origin: &OriginKey, alt_svc: AltSvc<'_>, now_secs: u64) {
+            if alt_svc.is_clear() {
+                self.origins.remove(origin);
+                return;
+            }
+            if self.config.max_origins == 0 || self.config.max_alternatives_per_origin == 0 {
+                self.origins.remove(origin);
+                return;
+            }
+            let mut entries = Vec::new();
+            for item in alt_svc.iter() {
+                if entries.len() >= self.config.max_alternatives_per_origin {
+                    break;
+                }
+                let ma = item.max_age.unwrap_or(self.config.default_max_age_secs).min(self.config.max_max_age_secs);
+                if ma == 0 {
+                    continue;
+                }
+                entries.push(CachedAltSvc { protocol_id: Box::from(item.protocol_id), host: item.host.map(to_ascii_lower_box), port: item.port, expires_at: now_secs.saturating_add(ma), persist: item.persist });
+            }
+            if entries.is_empty() {
+                self.origins.remove(origin);
+                return;
+            }
+            if !self.origins.contains_key(origin) && self.origins.len() >= self.config.max_origins {
+                self.evict_one_origin(now_secs);
+            }
+            let seq = self.next_seq;
+            self.next_seq = self.next_seq.wrapping_add(1);
+            self.origins.insert(origin.clone(), OriginEntry { alternatives: entries, updated_seq: seq });
+        }
+
+        /// Returns all non-expired, non-broken cached alternatives for `origin` at `now_secs`.
+        pub fn lookup(&self, origin: &OriginKey, now_secs: u64) -> Vec<&CachedAltSvc> {
+            let Some(entry) = self.origins.get(origin) else {
+                return Vec::new();
+            };
+            entry.alternatives.iter().filter(|alt| !alt.is_expired(now_secs) && !self.is_alt_broken_at(origin, alt, now_secs)).collect()
+        }
+
+        /// Selects the best non-expired, non-broken alternative for `origin` at `now_secs`.
+        ///
+        /// If `preferred_protocols` is non-empty, returns the first matching alternative in
+        /// `preferred_protocols` preference order; otherwise returns the first healthy alternative.
+        pub fn best_alternative(&self, origin: &OriginKey, preferred_protocols: &[&[u8]], now_secs: u64) -> Option<&CachedAltSvc> {
+            let entry = self.origins.get(origin)?;
+            if preferred_protocols.is_empty() {
+                return entry.alternatives.iter().find(|alt| !alt.is_expired(now_secs) && !self.is_alt_broken_at(origin, alt, now_secs));
+            }
+            for &proto in preferred_protocols {
+                if let Some(found) = entry.alternatives.iter().find(|alt| alt.protocol_id.as_ref() == proto && !alt.is_expired(now_secs) && !self.is_alt_broken_at(origin, alt, now_secs)) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+
+        /// Marks a specific alternative `(protocol_id, host, port)` for `origin` as broken at `now_secs`,
+        /// applying exponential backoff cooldown. Returns the monotonic timestamp until which it is cooled down.
+        pub fn mark_broken(&mut self, origin: &OriginKey, protocol_id: &[u8], host: Option<&[u8]>, port: u16, now_secs: u64) -> u64 {
+            let key = BrokenKey { origin: origin.clone(), protocol_id: Box::from(protocol_id), host: to_ascii_lower_box(host.unwrap_or(origin.host())), port };
+            let failures = self.broken_alts.get(&key).map_or(1, |st| st.failures.saturating_add(1));
+            let until = now_secs.saturating_add(self.compute_backoff(failures));
+            self.broken_alts.insert(key, BrokenState { failures, broken_until: until });
+            until
+        }
+
+        /// Marks a specific alternative for `origin` as healthy, clearing any broken backoff state.
+        pub fn mark_healthy(&mut self, origin: &OriginKey, protocol_id: &[u8], host: Option<&[u8]>, port: u16) {
+            let key = BrokenKey { origin: origin.clone(), protocol_id: Box::from(protocol_id), host: to_ascii_lower_box(host.unwrap_or(origin.host())), port };
+            self.broken_alts.remove(&key);
+        }
+
+        /// Returns `true` if the specific alternative `(protocol_id, host, port)` is currently in broken cooldown.
+        pub fn is_broken(&self, origin: &OriginKey, protocol_id: &[u8], host: Option<&[u8]>, port: u16, now_secs: u64) -> bool {
+            let key = BrokenKey { origin: origin.clone(), protocol_id: Box::from(protocol_id), host: to_ascii_lower_box(host.unwrap_or(origin.host())), port };
+            self.broken_alts.get(&key).is_some_and(|st| now_secs < st.broken_until)
+        }
+
+        /// Marks HTTP/3 as broken for `origin` at `now_secs` with exponential backoff cooldown,
+        /// causing all `h3` / `h3-*` alternatives for `origin` to be skipped until cooldown expires.
+        pub fn mark_h3_broken(&mut self, origin: &OriginKey, now_secs: u64) -> u64 {
+            let failures = self.broken_h3_origins.get(origin).map_or(1, |st| st.failures.saturating_add(1));
+            let until = now_secs.saturating_add(self.compute_backoff(failures));
+            self.broken_h3_origins.insert(origin.clone(), BrokenState { failures, broken_until: until });
+            until
+        }
+
+        /// Clears broken-H3 backoff state for `origin` (e.g. after a successful H3 handshake).
+        pub fn mark_h3_healthy(&mut self, origin: &OriginKey) {
+            self.broken_h3_origins.remove(origin);
+        }
+
+        /// Returns `true` if HTTP/3 is currently in broken cooldown for `origin` at `now_secs`.
+        pub fn is_h3_broken(&self, origin: &OriginKey, now_secs: u64) -> bool {
+            self.broken_h3_origins.get(origin).is_some_and(|st| now_secs < st.broken_until)
+        }
+
+        /// Handles a client network change per RFC 7838 §3.1: removes all cached alternatives where
+        /// `persist == false`, retaining only `persist=1` entries, and clears transient broken cooldowns.
+        pub fn on_network_change(&mut self) {
+            let mut empty_origins = Vec::new();
+            for (origin, entry) in &mut self.origins {
+                entry.alternatives.retain(|alt| alt.persist);
+                if entry.alternatives.is_empty() {
+                    empty_origins.push(origin.clone());
+                }
+            }
+            for origin in empty_origins {
+                self.origins.remove(&origin);
+            }
+            self.broken_alts.clear();
+            self.broken_h3_origins.clear();
+        }
+
+        /// Prunes all expired cached alternatives and expired broken-cooldown entries at `now_secs`.
+        ///
+        /// Returns the number of expired alternative entries removed.
+        pub fn prune_expired(&mut self, now_secs: u64) -> usize {
+            let mut removed = 0usize;
+            let mut empty_origins = Vec::new();
+            for (origin, entry) in &mut self.origins {
+                let before = entry.alternatives.len();
+                entry.alternatives.retain(|alt| !alt.is_expired(now_secs));
+                removed += before - entry.alternatives.len();
+                if entry.alternatives.is_empty() {
+                    empty_origins.push(origin.clone());
+                }
+            }
+            for origin in empty_origins {
+                self.origins.remove(&origin);
+            }
+            self.broken_alts.retain(|_, st| now_secs < st.broken_until);
+            self.broken_h3_origins.retain(|_, st| now_secs < st.broken_until);
+            removed
+        }
+
+        /// Clears all cached alternatives and broken state for `origin`.
+        pub fn clear_origin(&mut self, origin: &OriginKey) {
+            self.origins.remove(origin);
+            self.broken_h3_origins.remove(origin);
+            self.broken_alts.retain(|k, _| &k.origin != origin);
+        }
+
+        /// Clears all cached alternatives and broken state across all origins.
+        pub fn clear(&mut self) {
+            self.origins.clear();
+            self.broken_alts.clear();
+            self.broken_h3_origins.clear();
+        }
+    }
+}
+
+#[cfg(feature = "alloc")]
+pub use cache::{AltSvcCache, AltSvcCacheConfig, CachedAltSvc, OriginKey};

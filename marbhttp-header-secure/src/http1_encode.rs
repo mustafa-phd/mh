@@ -191,7 +191,7 @@ pub(crate) fn write_hdr_to(dst: &mut [u8], p: &mut usize, n: &[u8], v: &[u8]) {
     (dst[*p], dst[*p + 1]) = (b'\r', b'\n');
     *p += 2;
 }
-const H1_STAGE_CAP: usize = 256;
+const H1_STAGE_CAP: usize = 512;
 pub(crate) struct H1Stage<'a, S: ByteSink + ?Sized> {
     buf: [u8; H1_STAGE_CAP],
     pos: usize,
@@ -202,17 +202,11 @@ impl<'a, S: ByteSink + ?Sized> H1Stage<'a, S> {
     pub(crate) fn new(out: &'a mut S) -> Self {
         Self { buf: [0u8; H1_STAGE_CAP], pos: 0, out }
     }
-    #[cold]
-    #[inline(never)]
-    fn flush_slow(&mut self) -> Result<(), SinkOverflow> {
-        self.out.try_extend_from_slice(&self.buf[..self.pos])?;
-        self.pos = 0;
-        Ok(())
-    }
     #[inline(always)]
     pub(crate) fn flush(&mut self) -> Result<(), SinkOverflow> {
         if self.pos > 0 {
-            self.flush_slow()?;
+            self.out.try_extend_from_slice(&self.buf[..self.pos])?;
+            self.pos = 0;
         }
         Ok(())
     }
@@ -240,6 +234,19 @@ impl<'a, S: ByteSink + ?Sized> H1Stage<'a, S> {
         }
         self.push_slow(sl)
     }
+    #[inline(always)]
+    pub(crate) fn push_prefixed(&mut self, prefix: &[u8], val: &[u8]) -> Result<(), SinkOverflow> {
+        let step = prefix.len().saturating_add(val.len());
+        if self.pos + step <= H1_STAGE_CAP {
+            codec::copy_short_inline(&mut self.buf[self.pos..self.pos + prefix.len()], prefix);
+            self.pos += prefix.len();
+            codec::copy_short_inline(&mut self.buf[self.pos..self.pos + val.len()], val);
+            self.pos += val.len();
+            return Ok(());
+        }
+        self.push_slow(prefix)?;
+        self.push(val)
+    }
     #[cold]
     #[inline(never)]
     fn push_hdr_slow(&mut self, n: &[u8], v: &[u8], step: usize) -> Result<(), SinkOverflow> {
@@ -251,13 +258,30 @@ impl<'a, S: ByteSink + ?Sized> H1Stage<'a, S> {
             write_hdr_to(&mut self.buf, &mut self.pos, n, v);
             return Ok(());
         }
-        self.out.try_extend_from_slice(n)?;
-        self.out.try_extend_from_slice(b": ")?;
+        if n.len() + 2 <= H1_STAGE_CAP {
+            codec::copy_short_inline(&mut self.buf[..n.len()], n);
+            self.buf[n.len()] = b':';
+            self.buf[n.len() + 1] = b' ';
+            self.out.try_extend_from_slice(&self.buf[..n.len() + 2])?;
+        } else {
+            self.out.try_extend_from_slice(n)?;
+            self.out.try_extend_from_slice(b": ")?;
+        }
         self.out.try_extend_from_slice(v)?;
-        self.out.try_extend_from_slice(b"\r\n")
+        self.buf[0] = b'\r';
+        self.buf[1] = b'\n';
+        self.pos = 2;
+        Ok(())
     }
     #[inline(always)]
-    pub(crate) fn push_slices(&mut self, slices: &[&[u8]]) -> Result<(), SinkOverflow> {
+    pub(crate) fn push_slices_known(&mut self, slices: &[&[u8]], total_len: usize) -> Result<(), SinkOverflow> {
+        if self.pos + total_len <= H1_STAGE_CAP {
+            for s in slices {
+                codec::copy_short_inline(&mut self.buf[self.pos..self.pos + s.len()], s);
+                self.pos += s.len();
+            }
+            return Ok(());
+        }
         for s in slices {
             self.push(s)?;
         }
@@ -265,8 +289,19 @@ impl<'a, S: ByteSink + ?Sized> H1Stage<'a, S> {
     }
     #[inline(always)]
     pub(crate) fn finish(&mut self, tail: &[u8]) -> Result<(), SinkOverflow> {
-        self.push(tail)?;
-        self.flush()
+        if self.pos + tail.len() <= H1_STAGE_CAP {
+            codec::copy_short_inline(&mut self.buf[self.pos..self.pos + tail.len()], tail);
+            self.pos += tail.len();
+            self.out.try_extend_from_slice(&self.buf[..self.pos])?;
+            self.pos = 0;
+            return Ok(());
+        }
+        self.push_slow(tail)?;
+        if self.pos > 0 {
+            self.out.try_extend_from_slice(&self.buf[..self.pos])?;
+            self.pos = 0;
+        }
+        Ok(())
     }
     #[inline(always)]
     pub(crate) fn push_hdr(&mut self, n: &[u8], v: &[u8], step: usize) -> Result<(), SinkOverflow> {
