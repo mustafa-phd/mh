@@ -11,24 +11,24 @@
 
 ## Part 1: Structure, Module Hierarchy & Threat Model
 
-### Directory & File Tree (6 source modules, 2,803 LOC)
+### Directory & File Tree (6 source modules, 2,883 LOC)
 
 ```text
 marbhttp-body-secure/
 ├── Cargo.toml
 ├── src/
-│   ├── lib.rs       (1,290 lines) # SecureBodyConfig, SecureAllowlistConfig, TrailerAllowlist wrapper,
+│   ├── lib.rs       (1,307 lines) # SecureBodyConfig, SecureAllowlistConfig, TrailerAllowlist wrapper,
 │   │                              # SecureDecompressionConfig, SecureTranscodeConfig, SecureContentTranscoder,
 │   │                              # Secure*Decoder/Encoder/Reader/Writer aliases
 │   ├── multipart.rs   (312 lines) # SecureMultipartConfig, SecureMultipartEncodePolicy, random boundary gen
 │   ├── form.rs         (93 lines) # SecureFormConfig, SecureFormDecoder/Encoder/Reader/Writer
 │   ├── sse.rs         (119 lines) # SecureSseConfig, SecureSseEncodePolicy, SecureSseDecoder/Encoder/Reader/Writer
-│   ├── timeout.rs     (599 lines) # BodyClock, StdMonotonicClock, BodyTimeoutGuard (inline u64 fast path), TimeoutBody/Reader
-│   └── digest.rs      (390 lines) # constant_time_eq, DigestVerifier, VerifyDigestBody, VerifyDigestReader
+│   ├── timeout.rs     (618 lines) # BodyClock, StdMonotonicClock, BodyTimeoutGuard (inline u64 fast path), TimeoutBody/Reader
+│   └── digest.rs      (434 lines) # constant_time_eq, DigestVerifier, VerifyDigestBody, VerifyDigestReader
 └── tests/
     ├── integration.rs             # Consolidated integration test binary (PR #818)
-    ├── cases/ (10 case modules)   # chunked_security, decompression_bombs, digest, encode_security, form,
-    │                              # multipart, sse, timeout, transcode_security, vector_validation
+    ├── cases/ (10 case modules)   # api_coverage, body_trait, chunked, competitor_parity, decompression_policy,
+    │                              # digest_verify, multipart, secure_transcode, sse_form, streaming_secure
     ├── common/ & mp_common/
 ```
 
@@ -62,31 +62,31 @@ marbhttp-header-secure (TrailerAllowlist, forbidden trailer rules, ByteSink, Spa
 
 ## Part 2: Module-by-Module Deep Reference
 
-### 1. `src/lib.rs` (1,290 lines) — Secure Body Framing, Trailers, Decompression & Transcoding Guards
-- **Framing & Decoder Aliases** (`lib.rs:122–147`):
+### 1. `src/lib.rs` (1,307 lines) — Secure Body Framing, Trailers, Decompression & Transcoding Guards
+- **Framing & Decoder Aliases** (`lib.rs:140–165`):
   - `SecureFraming`, `SecureTrailerIter<'a>`
   - `SecureChunkedDecoder`, `SecureInPlaceChunkedDecoder`, `SecureClDecoder`, `SecureCloseDelimitedDecoder`, `SecureBodyDecoder`
   - `SecureBodyReader<R, const BUF: usize = 4096>`, `SecureBodyWriter<W, P>` (`std`)
-  - `CompactSecureChunkedEncoder<'a>`, `CompactSecureBodyEncoder<'a>`, `CompactSecureBodyWriter<'a, W>`: Compact bit-packed outbound policy using `OUTBOUND_MAX_TRAILERS_MASK`, `OUTBOUND_FLAG_STRICT_US`, and `OUTBOUND_FLAG_HAS_ALLOWLIST` (`lib.rs:574–576`).
-- **Trailer Validation** (`lib.rs:330–474`):
-  - `validate_trailers` and `validate_trailers_with_allowlist` reject RFC 9110 §6.5.1 forbidden trailer names (framing, routing, authentication, conditional headers) and underscore names by default.
-  - `TrailerAllowlist<'a>` (`lib.rs:357`): Wraps `marbhttp_header_secure::TrailerAllowlist` (`empty`, `with_known`, `from_slice`, `try_from_slice`, `from_trailer_header`, `extend_from_trailer_header`, `contains`, `is_overflowed`, `ALLOWLIST_INLINE_MAX`).
-  - `SecureAllowlistConfig<'a>` (`lib.rs:459`): Binds a `TrailerAllowlist` into `chunked_encoder` / `body_encoder`.
-- **Decompression Bomb Protection (`SecureDecompressionConfig`, `lib.rs:1001–1155`)**:
+  - `CompactSecureChunkedEncoder<'a>`, `CompactSecureBodyEncoder<'a>`, `CompactSecureBodyWriter<'a, W>`: Compact bit-packed outbound policy using `OUTBOUND_MAX_TRAILERS_MASK`, `OUTBOUND_FLAG_STRICT_US`, and `OUTBOUND_FLAG_HAS_ALLOWLIST` (`lib.rs:592–594`) with `SecureAllowlistEncodePolicy` (`lib.rs:664`).
+- **Trailer Validation** (`lib.rs:348–492`):
+  - `validate_trailers` (`lib.rs:348`) and `validate_trailers_with_allowlist` (`lib.rs:353`) reject RFC 9110 §6.5.1 forbidden trailer names (framing, routing, authentication, conditional headers) and underscore names by default.
+  - `TrailerAllowlist<'a>` (`lib.rs:375`): Wraps `marbhttp_header_secure::TrailerAllowlist` (`empty`, `with_known`, `from_slice`, `try_from_slice`, `from_trailer_header`, `extend_from_trailer_header`, `contains`, `is_overflowed`, `ALLOWLIST_INLINE_MAX`).
+  - `SecureAllowlistConfig<'a>` (`lib.rs:477`): Binds a `TrailerAllowlist` into `chunked_encoder` / `body_encoder`.
+- **Decompression Bomb Protection (`SecureDecompressionConfig`, `lib.rs:1019–1173`)**:
   - Wraps `marbhttp_body::codec::{DecompressionConfig, AllowedEncodings, BoundedDecoder, CodecChain}` with conservative fail-closed defaults:
     - Bounded output byte limit and expansion ratio (prevents 42.zip-style amplification).
     - Bounded `max_zstd_window_bytes` and `max_brotli_window_bytes` (prevents multi-GiB window allocation).
     - Bounded `max_gzip_header_bytes` (prevents unbounded RFC 1952 `FEXTRA`/`FNAME`/`FCOMMENT` header streams).
     - Bounded `max_encoding_depth` (prevents nested `gzip, gzip, gzip, ...` chains).
-    - Explicit `AllowedEncodings` bitmask and `std::io` guarded reader factories (`gzip_reader`, `zlib_reader`, `deflate_reader`, `zstd_reader`, `br_reader` at `lib.rs:1126–1154`).
-- **Hardened Streaming `Content-Encoding` Transcoding (`lib.rs:1157–1290`, PR `#811`)**:
-  - `SecureTranscodeConfig` (`lib.rs:1162`): Combines `decompression: SecureDecompressionConfig` with `policy: TranscodePolicy`.
-    - `negotiate` (`lib.rs:1198`): Rejects non-identity origin encodings not permitted by `self.decompression.allowed_encodings` with `CodecError::UnsupportedEncoding` before delegating to `negotiate_transcoding`.
-    - `transcoder_for_plan` (`lib.rs:1209`, `alloc`): Builds a `SecureContentTranscoder`.
-    - `body_for_plan` (`lib.rs:1215`, `alloc`): Returns zero-copy `TranscodeBody::pass_through` when `plan.is_pass_through()`, or wraps the body in `TranscodeBody::with_codec` with a hardened `SecureContentTranscoder`.
-  - `SecureContentTranscoder` (`lib.rs:1227`, `alloc`):
-    - `from_plan` (`lib.rs:1234`): Constructs `ContentTranscoder::from_plan_with_guard` for `PassThrough`/`Encode`, and constructs a bomb-guarded decoder via `config.decompression.decoder_for_encoding` + `ContentTranscoder::from_guarded_decoder` for `Decode` and `Transcode`.
-    - Implements `StreamCodec` (`process`, `sync_flush`, `is_finished`, `reset` at `lib.rs:1270–1290`) and exposes `is_pass_through`, `origin`, and `target`.
+    - Explicit `AllowedEncodings` bitmask and `std::io` guarded reader factories (`gzip_reader`, `zlib_reader`, `deflate_reader`, `zstd_reader`, `br_reader` at `lib.rs:1145–1173`).
+- **Hardened Streaming `Content-Encoding` Transcoding (`lib.rs:1175–1307`, PR `#811`)**:
+  - `SecureTranscodeConfig` (`lib.rs:1180`): Combines `decompression: SecureDecompressionConfig` with `policy: TranscodePolicy`.
+    - `negotiate` (`lib.rs:1215`): Rejects non-identity origin encodings not permitted by `self.decompression.allowed_encodings` with `CodecError::UnsupportedEncoding` before delegating to `negotiate_transcoding`.
+    - `transcoder_for_plan` (`lib.rs:1226`, `alloc`): Builds a `SecureContentTranscoder`.
+    - `body_for_plan` (`lib.rs:1232`, `alloc`): Returns zero-copy `TranscodeBody::pass_through` when `plan.is_pass_through()`, or wraps the body in `TranscodeBody::with_codec` with a hardened `SecureContentTranscoder`.
+  - `SecureContentTranscoder` (`lib.rs:1244`, `alloc`):
+    - `from_plan` (`lib.rs:1251`): Constructs `ContentTranscoder::from_plan_with_guard` for `PassThrough`/`Encode`, and constructs a bomb-guarded decoder via `config.decompression.decoder_for_encoding` + `ContentTranscoder::from_guarded_decoder` for `Decode` and `Transcode`.
+    - Implements `StreamCodec` (`process`, `sync_flush`, `is_finished`, `reset` at `lib.rs:1287–1307`) and exposes `is_pass_through`, `origin`, and `target`.
 
 ### 2. `src/multipart.rs` (312 lines) — Hardened Multipart Decoding & Encoding
 - **`SecureMultipartConfig`**: Fail-closed limits (`with_limits`, `with_strict_no_underscores`, `with_max_header_name`) plugged into `SecureMultipartDecoder`, bounding part count, per-part headers, header bytes, preamble/epilogue bytes, and total body size.
@@ -103,23 +103,23 @@ marbhttp-header-secure (TrailerAllowlist, forbidden trailer rules, ByteSink, Spa
 - **`SecureSseEncodePolicy`** & **`SecureSseEncoder`**: Rejects embedded CR/LF/NUL injection in outbound SSE `event:` / `id:` fields so untrusted values cannot forge synthetic SSE events.
 - **Types**: `SecureSseDecoder`, `SecureSseEventDecoder`, `SecureSseReader`, `SecureBodySse`, `SecureSseBody`, `SecureSseWriter`.
 
-### 5. `src/timeout.rs` (599 lines) — Slow-Body DoS Protection
+### 5. `src/timeout.rs` (618 lines) — Slow-Body DoS Protection
 - **Clock Abstraction (`no_std` compatible)**:
-  - `BodyClock` trait returning monotonic elapsed timestamps (`Duration`), enabling deterministic unit testing without wall-clock sleeps.
-  - `StdMonotonicClock` (`std`): Backed by `std::time::Instant`.
+  - `BodyClock` (`timeout.rs:32`) trait returning monotonic elapsed timestamps (`Duration`), enabling deterministic unit testing without wall-clock sleeps.
+  - `StdMonotonicClock` (`timeout.rs:47`, `std`): Backed by `std::time::Instant`.
 - **State Machine**:
-  - `BodyTimeoutGuard` (`UNINIT_SUBSEC` sentinel): Tracks total elapsed time, per-read idle duration, and rolling minimum throughput with an inline `u64` throughput fast path (`check`, `record_progress`, `bytes_received`, `latched_error`, `reset`). Latches timeout errors permanently once triggered so callers cannot bypass a tripped guard by retrying.
+  - `BodyTimeoutGuard` (`timeout.rs:142`, `UNINIT_SUBSEC` sentinel): Tracks total elapsed time, per-read idle duration, and rolling minimum throughput with an inline `u64` throughput fast path (`check`, `record_progress`, `bytes_received`, `latched_error`, `reset`). Latches timeout errors permanently once triggered so callers cannot bypass a tripped guard by retrying.
   - `SecureTimeoutConfig`: Builder & factory (`guard`, `wrap_body`, `wrap_body_std`, `wrap_reader`).
-- **Wrappers**: `TimeoutBody<B, C>` (`TimeoutBodyError<E>`) and `TimeoutReader<R, C = StdMonotonicClock>`.
+- **Wrappers**: `TimeoutBody<B, C>` (`timeout.rs:366`, `TimeoutBodyError<E>`) and `TimeoutReader<R, C = StdMonotonicClock>` (`timeout.rs:460`).
 
-### 6. `src/digest.rs` (390 lines) — Constant-Time RFC 9530 Digest Verification
-- **`constant_time_eq(a: &[u8], b: &[u8]) -> bool`** (`digest.rs:61`): Pure-safe bitwise XOR accumulator preventing timing side-channels when comparing SHA-256 / SHA-512 digests.
-- **`DigestVerifier`** (`digest.rs:101`): Constructed via `from_content_digest`, `from_repr_digest`, or `from_entries`; streams bytes through `update` and validates all expected digests on `verify` (`DigestVerifyError`).
-- **Streaming Wrappers**: `VerifyDigestBody<B>` (`VerifyDigestBodyError<E>`) and `VerifyDigestReader<R>` (`std`) verify integrity automatically on EOF before returning completion, failing closed on any mismatch or truncated digest header.
+### 6. `src/digest.rs` (434 lines) — Constant-Time RFC 9530 Digest Verification
+- **`constant_time_eq(a: &[u8], b: &[u8]) -> bool`** (`digest.rs:42`): Pure-safe bitwise XOR accumulator preventing timing side-channels when comparing SHA-256 / SHA-512 digests.
+- **`DigestVerifier`** (`digest.rs:82`): Constructed via `from_content_digest`, `from_repr_digest`, or `from_entries`; streams bytes through `update` and validates all expected digests on `verify` (`DigestVerifyError`).
+- **Streaming Wrappers**: `VerifyDigestBody<B>` (`digest.rs:218`, `VerifyDigestBodyError<E>`) and `VerifyDigestReader<R>` (`std`) verify integrity automatically on EOF before returning completion, failing closed on any mismatch or truncated digest header.
 
 ---
 
 ## Bloat & Duplication Audit
-- **Lean wrapper design**: At 2,803 LOC across 6 modules, `marbhttp-body-secure` achieves full security coverage without duplicating any framing, compression, multipart, form, SSE, or transcoding state machine from `marbhttp-body`.
+- **Lean wrapper design**: At 2,883 LOC across 6 modules, `marbhttp-body-secure` achieves full security coverage without duplicating any framing, compression, multipart, form, SSE, or transcoding state machine from `marbhttp-body`.
 - **Consolidated test harness**: PR `#818` consolidated 10 security integration test suites into `tests/integration.rs` + `tests/cases/*.rs`, eliminating per-binary link duplication.
 - **No dead code or unsafe blocks**: Enforces `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`, and workspace clippy lints across all feature combinations (`--no-default-features`, `alloc`, `std`).
