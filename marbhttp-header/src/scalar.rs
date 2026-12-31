@@ -62,7 +62,9 @@ pub(crate) const fn unpack_fused(v: u64) -> (usize, usize, bool, HeadMeta) {
     ((v & FUSED_END_MASK) as usize, ((v >> FUSED_US_SHIFT) & FUSED_US_MASK) as usize, ((v >> 40) & 1) != 0, HeadMeta::new(((v >> 42) & 0xf) as u8, ((v >> FUSED_CRLF_SHIFT) & 1) != 0, 0))
 }
 
+#[cfg(target_arch = "x86_64")]
 pub(crate) const SHORT_OK_BIT: u64 = 1u64 << 63;
+#[cfg(target_arch = "x86_64")]
 pub(crate) const SHORT_PARTIAL_BIT: u64 = 1u64 << 62;
 
 #[inline(always)]
