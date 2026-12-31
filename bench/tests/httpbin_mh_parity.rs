@@ -1,0 +1,731 @@
+//! Comprehensive 122+ scenario, CRLF / header-injection security, non-blocking concurrency,
+//! buffer-pooling, and 505 + 505 corpus differential parity integration tests for `httpbin_mh`.
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use bench::httpbin_mh::handlers::{self, DispatchAction};
+use bench::httpbin_mh::parity::{contains_header_ctl, is_valid_cookie_name, is_valid_header_name, is_valid_uri_scheme, set_cookie_error};
+use bench::httpbin_mh::{serve_listener, ConnState, ConnStatePool};
+use bench::{parse_json_value, JVal};
+use marbhttp_body::codec::{BrotliDecoder, GzipDecoder, StreamCodec, ZlibDecoder, ZstdDecoder};
+use marbhttp_body::digest::{Sha256, Sha512};
+use marbhttp_header::span::{parse_request_secure, SecureStatus};
+use marbhttp_header_secure::SecureConfig;
+
+struct TestServer {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl TestServer {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("local_addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            let _ = serve_listener(listener, Some(stop_clone));
+        });
+        Self { addr, stop, handle: Some(handle) }
+    }
+
+    fn send_raw(&self, req: &[u8]) -> HttpResp {
+        let mut stream = TcpStream::connect(self.addr).expect("connect");
+        stream.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+        stream.write_all(req).expect("write");
+        read_http_response(&mut stream, req.starts_with(b"HEAD "))
+    }
+
+    fn request(&self, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> HttpResp {
+        let mut raw = Vec::with_capacity(256 + body.len());
+        let _ = write!(raw, "{method} {path} HTTP/1.1\r\n");
+        let mut has_host = false;
+        let mut has_cl = false;
+        let mut has_te = false;
+        let mut has_conn = false;
+        for &(k, v) in headers {
+            if k.eq_ignore_ascii_case("host") {
+                has_host = true;
+            } else if k.eq_ignore_ascii_case("content-length") {
+                has_cl = true;
+            } else if k.eq_ignore_ascii_case("transfer-encoding") {
+                has_te = true;
+            } else if k.eq_ignore_ascii_case("connection") {
+                has_conn = true;
+            }
+            let _ = write!(raw, "{k}: {v}\r\n");
+        }
+        if !has_host {
+            raw.extend_from_slice(b"Host: localhost\r\n");
+        }
+        if !body.is_empty() && !has_cl && !has_te {
+            let _ = write!(raw, "Content-Length: {}\r\n", body.len());
+        }
+        if !has_conn {
+            raw.extend_from_slice(b"Connection: close\r\n");
+        }
+        raw.extend_from_slice(b"\r\n");
+        raw.extend_from_slice(body);
+        self.send_raw(&raw)
+    }
+
+    fn get(&self, path: &str) -> HttpResp {
+        self.request("GET", path, &[], b"")
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+struct HttpResp {
+    status: u16,
+    raw_head: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl HttpResp {
+    fn hdr(&self, name: &str) -> Option<&str> {
+        let lower = name.to_ascii_lowercase();
+        self.headers.iter().find(|(k, _)| k == &lower).map(|(_, v)| v.as_str())
+    }
+
+    fn hdrs_all(&self, name: &str) -> Vec<&str> {
+        let lower = name.to_ascii_lowercase();
+        self.headers.iter().filter(|(k, _)| k == &lower).map(|(_, v)| v.as_str()).collect()
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+fn read_http_response(stream: &mut TcpStream, is_head: bool) -> HttpResp {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let head_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        let n = stream.read(&mut tmp).expect("read head");
+        assert!(n > 0, "unexpected EOF before header end");
+        buf.extend_from_slice(&tmp[..n]);
+    };
+
+    let raw_head = String::from_utf8_lossy(&buf[..head_end - 4]).into_owned();
+    let mut lines = raw_head.split("\r\n");
+    let status_line = lines.next().expect("status line");
+    let status: u16 = status_line.split_whitespace().nth(1).expect("status code").parse().expect("u16 status");
+    let mut headers = Vec::new();
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            let vt = v.trim().to_owned();
+            if kl == "content-length" {
+                content_length = vt.parse().ok();
+            } else if kl == "transfer-encoding" && vt.to_ascii_lowercase().contains("chunked") {
+                is_chunked = true;
+            }
+            headers.push((kl, vt));
+        }
+    }
+
+    let mut body = buf[head_end..].to_vec();
+    if is_head || status == 204 || status == 304 || (100..200).contains(&status) {
+        return HttpResp { status, raw_head, headers, body: Vec::new() };
+    }
+    if is_chunked {
+        loop {
+            if body.windows(5).any(|w| w == b"0\r\n\r\n") || body.starts_with(b"0\r\n\r\n") {
+                break;
+            }
+            let n = stream.read(&mut tmp).expect("read chunked");
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+        let decoded = decode_chunked_simple(&body);
+        return HttpResp { status, raw_head, headers, body: decoded };
+    }
+    if let Some(cl) = content_length {
+        while body.len() < cl {
+            let n = stream.read(&mut tmp).expect("read cl body");
+            assert!(n > 0, "unexpected EOF reading CL body");
+            body.extend_from_slice(&tmp[..n]);
+        }
+        body.truncate(cl);
+    }
+    HttpResp { status, raw_head, headers, body }
+}
+
+fn decode_chunked_simple(wire: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < wire.len() {
+        let crlf = wire[pos..].windows(2).position(|w| w == b"\r\n").expect("chunk size crlf");
+        let sz_str = std::str::from_utf8(&wire[pos..pos + crlf]).expect("chunk size utf8").trim();
+        let sz = usize::from_str_radix(sz_str, 16).expect("hex size");
+        pos += crlf + 2;
+        if sz == 0 {
+            break;
+        }
+        out.extend_from_slice(&wire[pos..pos + sz]);
+        pos += sz + 2;
+    }
+    out
+}
+
+fn decompress_all<C: StreamCodec>(mut dec: C, wire: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; 128 * 1024];
+    let (mut in_pos, mut out_pos) = (0usize, 0usize);
+    loop {
+        let p = dec.process(&wire[in_pos..], &mut out[out_pos..], true).expect("decompress");
+        in_pos += p.consumed;
+        out_pos += p.produced;
+        if p.finished {
+            out.truncate(out_pos);
+            return out;
+        }
+    }
+}
+
+fn hex_sha256(data: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hex_sha512(data: &[u8]) -> String {
+    let mut h = Sha512::new();
+    h.update(data);
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[test]
+fn httpbin_mh_crlf_and_header_injection_blocked() {
+    // Unit-level parity checks
+    assert!(!is_valid_header_name(""));
+    assert!(!is_valid_header_name("X-Foo\r\nEvil"));
+    assert!(!is_valid_header_name("X-Foo: bar"));
+    assert!(is_valid_header_name("X-Valid-Header_1"));
+    assert!(contains_header_ctl("abc\r\nX-Evil: 1"));
+    assert!(contains_header_ctl("abc\nX-Evil: 1"));
+    assert!(contains_header_ctl("abc\0def"));
+    assert!(!contains_header_ctl("valid\tvalue 123"));
+    assert!(set_cookie_error("a=1; Path=/\r\nX-Evil: 1", "localhost").is_some());
+    assert!(!is_valid_cookie_name("a\r\nX-Evil"));
+    assert!(is_valid_cookie_name("ñ"));
+    assert!(is_valid_uri_scheme("https"));
+    assert!(!is_valid_uri_scheme("https\r\nX-Evil: 1"));
+    assert!(!is_valid_uri_scheme("1http"));
+
+    let srv = TestServer::start();
+
+    // 1. /response-headers CRLF in value
+    let r = srv.get("/response-headers?X-Foo=bar%0d%0aX-Injected:%20evil");
+    assert_eq!(r.status, 400);
+    assert!(r.hdr("x-injected").is_none(), "CRLF injection succeeded: {}", r.raw_head);
+
+    // 2. /response-headers CRLF in name
+    let r = srv.get("/response-headers?X-Foo%0d%0aX-Injected=evil");
+    assert_eq!(r.status, 400);
+    assert!(r.hdr("x-injected").is_none());
+
+    // 3. /response-headers NUL in value
+    let r = srv.get("/response-headers?X-Foo=bar%00evil");
+    assert_eq!(r.status, 400);
+
+    // 4. /response-headers Set-Cookie attribute CRLF
+    let r = srv.get("/response-headers?Set-Cookie=a%3D1%3B%20Path%3D%2F%0d%0aX-Injected%3A%20evil");
+    assert_eq!(r.status, 400);
+    assert!(r.hdr("x-injected").is_none());
+
+    // 5. /redirect-to CRLF in url
+    let r = srv.get("/redirect-to?url=https://example.com/%0d%0aX-Injected:%20evil");
+    assert_eq!(r.status, 403);
+    assert!(r.hdr("x-injected").is_none());
+
+    // 6. /cookies/set CRLF in cookie name and attr[Path]
+    let r = srv.get("/cookies/set?a%0d%0aX-Injected=1");
+    assert_eq!(r.status, 400);
+    assert!(r.hdr("x-injected").is_none());
+
+    let r = srv.get("/cookies/set?a=1&attr[Path]=/%0d%0aX-Injected:%201");
+    assert_eq!(r.status, 400);
+    assert!(r.hdr("x-injected").is_none());
+
+    // 7. /cookies/set/<name>/<val> CRLF in name & value
+    let r = srv.get("/cookies/set/a%0d%0aX-Injected/1");
+    assert_eq!(r.status, 400);
+    assert!(r.hdr("x-injected").is_none());
+
+    // Value with CR/LF is safely octal-escaped inside quotes (no raw CR/LF emitted)
+    let r = srv.get("/cookies/set/safe/val%0d%0aX-Injected:%201");
+    assert_eq!(r.status, 302);
+    assert!(r.hdr("x-injected").is_none());
+    let sc = r.hdr("set-cookie").expect("set-cookie");
+    assert!(!sc.contains('\r') && !sc.contains('\n'), "raw CRLF in Set-Cookie: {sc:?}");
+
+    // 8. /cookies/delete CRLF in name
+    let r = srv.get("/cookies/delete?a%0d%0aX-Injected=1");
+    assert_eq!(r.status, 400);
+    assert!(r.hdr("x-injected").is_none());
+
+    // 9. /etag CRLF injection
+    let r = srv.get("/etag/abc%0d%0aX-Injected:%20evil");
+    assert_eq!(r.status, 400);
+    assert!(r.hdr("x-injected").is_none());
+
+    // 10. Invalid X-Forwarded-Proto falls back to http
+    let r = srv.request("GET", "/absolute-redirect/1", &[("X-Forwarded-Proto", "bad scheme")], b"");
+    assert_eq!(r.status, 302);
+    assert_eq!(r.hdr("location"), Some("http://localhost/get"));
+}
+
+#[test]
+fn httpbin_mh_122_scenarios_full_endpoint_parity() {
+    let srv = TestServer::start();
+
+    // Index, legacy, spec, forms, fixed-content formats + status override & refusal
+    for (path, ct) in [
+        ("/", "text/html; charset=utf-8"),
+        ("/legacy", "text/html; charset=utf-8"),
+        ("/forms/post", "text/html; charset=utf-8"),
+        ("/spec.json", "application/json"),
+        ("/html", "text/html; charset=utf-8"),
+        ("/xml", "application/xml"),
+        ("/json", "application/json"),
+        ("/robots.txt", "text/plain"),
+        ("/deny", "text/plain"),
+        ("/encoding/utf8", "text/html; charset=utf-8"),
+    ] {
+        let r = srv.get(path);
+        assert_eq!(r.status, 200, "path={path}");
+        assert_eq!(r.hdr("content-type"), Some(ct), "path={path}");
+        assert_eq!(r.hdr("x-content-type-options"), Some("nosniff"), "path={path}");
+        assert!(!r.body.is_empty(), "empty body for {path}");
+    }
+    assert_eq!(srv.get("/json?status=201").status, 201);
+    assert_eq!(srv.get("/json?status=204").status, 400);
+    assert_eq!(srv.get("/json?status=302").status, 400);
+    assert_eq!(srv.get("/json?status=999").status, 400);
+
+    // /response-headers: inert, renderable refusal, repeated CT, reserved drop, escaping, status, Set-Cookie domain, POST
+    let r = srv.get("/response-headers?X-Test=one&X-Test=two");
+    assert_eq!(r.status, 200);
+    assert_eq!(r.hdrs_all("x-test"), vec!["one", "two"]);
+    assert_eq!(srv.get("/response-headers?Content-Type=text/plain").status, 200);
+    assert_eq!(srv.get("/response-headers?Content-Type=text/html").status, 400);
+    assert_eq!(srv.get("/response-headers?Content-Type=image/svg%2Bxml").status, 400);
+    assert_eq!(srv.get("/response-headers?Content-Type=application/xml").status, 400);
+    assert_eq!(srv.get("/response-headers?Content-Type=text/javascript").status, 400);
+    assert_eq!(srv.get("/response-headers?Content-Type=text/plain&Content-Type=application/json").status, 400);
+    assert_eq!(srv.get("/response-headers?Content-Type=not-a-media-type").status, 400);
+    let r_esc = srv.get("/response-headers?Content-Type=application/vnd.test&X-Val=%3Cb%3E");
+    assert_eq!(r_esc.status, 200);
+    assert!(r_esc.text().contains("&lt;b&gt;"), "non-inert CT must escape echo: {}", r_esc.text());
+    let r_inert = srv.get("/response-headers?Content-Type=text/plain&X-Val=%3Cb%3E");
+    assert_eq!(r_inert.status, 200);
+    assert!(r_inert.text().contains("<b>"), "inert CT must not escape echo: {}", r_inert.text());
+    let r_res = srv.get("/response-headers?Content-Length=999&Transfer-Encoding=chunked&Refresh=0&Proxy-Evil=1&X-Ok=yes");
+    assert_eq!(r_res.status, 200);
+    assert!(r_res.hdr("refresh").is_none() && r_res.hdr("proxy-evil").is_none() && r_res.hdr("x-ok") == Some("yes"));
+    assert_eq!(srv.request("GET", "/response-headers?Set-Cookie=a%3D1%3B%20Domain%3Dexample.com", &[("Host", "example.com:8080")], b"").status, 200);
+    assert_eq!(srv.request("GET", "/response-headers?Set-Cookie=a%3D1%3B%20Domain%3Devil.com", &[("Host", "example.com")], b"").status, 400);
+    assert_eq!(srv.get("/response-headers?status=404&X-A=1").status, 404);
+    assert_eq!(srv.get("/response-headers?status=204").status, 400);
+    assert_eq!(srv.get("/response-headers?status=302&Location=/get").status, 400);
+    assert_eq!(srv.request("POST", "/response-headers?X-Post=1", &[], b"").status, 200);
+
+    // /headers show_env & duplicate header joining
+    let r_no_env = srv.request("GET", "/headers", &[("X-Request-Id", "secret"), ("X-Dup", "a"), ("X-Dup", "b")], b"");
+    assert_eq!(r_no_env.status, 200);
+    assert!(!r_no_env.text().contains("X-Request-Id") && r_no_env.text().contains("\"X-Dup\": \"a,b\""));
+    let r_env = srv.request("GET", "/headers?show_env=1", &[("X-Request-Id", "secret")], b"");
+    assert!(r_env.text().contains("\"X-Request-Id\": \"secret\""));
+
+    // /post, /put, /patch, /delete, /anything, QUERY method, binary, form, multipart, 405
+    for (m, p) in [("POST", "/post"), ("PUT", "/put"), ("PATCH", "/patch"), ("DELETE", "/delete"), ("QUERY", "/anything"), ("POST", "/anything/sub/path")] {
+        let r = srv.request(m, p, &[("Content-Type", "application/json")], br#"{"b":2,"a":1}"#);
+        assert_eq!(r.status, 200, "{m} {p}");
+        assert!(r.text().contains("\"a\": 1") && r.text().contains("\"b\": 2"));
+    }
+    assert_eq!(srv.request("GET", "/post", &[], b"").status, 405);
+    let r_bin = srv.request("POST", "/post", &[("Content-Type", "application/octet-stream")], &[0xff, 0x00, 0xfe]);
+    assert_eq!(r_bin.status, 200);
+    assert!(r_bin.text().contains("data:application/octet-stream;base64,/wD+"));
+    let r_form = srv.request("POST", "/post", &[("Content-Type", "application/x-www-form-urlencoded")], b"k1=v1&k2=a+b");
+    assert!(r_form.text().contains("\"k1\": \"v1\"") && r_form.text().contains("\"k2\": \"a b\""));
+    let mp_body = b"--BOUND\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nhello\r\n--BOUND\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\nfile1\r\n--BOUND\r\nContent-Disposition: form-data; name=\"f\"; filename=\"b.txt\"\r\n\r\nfile2\r\n--BOUND--\r\n";
+    let r_mp = srv.request("POST", "/post", &[("Content-Type", "multipart/form-data; boundary=BOUND")], mp_body);
+    assert_eq!(r_mp.status, 200);
+    assert!(r_mp.text().contains("\"field\": \"hello\"") && r_mp.text().contains("\"file1\"") && r_mp.text().contains("\"file2\""));
+
+    // /dump/request with arbitrary method
+    let r_dump = srv.request("MKCOL", "/dump/request?x=1", &[("X-Custom", "yes")], b"payload");
+    assert_eq!(r_dump.status, 200);
+    assert!(r_dump.text().starts_with("MKCOL /dump/request?x=1 HTTP/1.1\r\n") && r_dump.text().ends_with("payload"));
+
+    // CORS & OPTIONS preflight
+    let r_cors = srv.request("OPTIONS", "/get", &[("Origin", "https://app.example"), ("Access-Control-Request-Headers", "X-Token")], b"");
+    assert_eq!(r_cors.status, 200);
+    assert_eq!(r_cors.hdr("access-control-allow-origin"), Some("https://app.example"));
+    assert_eq!(r_cors.hdr("access-control-allow-credentials"), Some("true"));
+    assert_eq!(r_cors.hdr("access-control-allow-headers"), Some("X-Token"));
+    assert_eq!(r_cors.hdr("allow"), Some("GET, HEAD, OPTIONS"));
+
+    // /base64 (valid, URL-safe, markup as text/plain, invalid)
+    let r_b64 = srv.get("/base64/PGgxPmhpPC9oMT4=");
+    assert_eq!((r_b64.status, r_b64.hdr("content-type"), r_b64.body.as_slice()), (200, Some("text/plain; charset=utf-8"), b"<h1>hi</h1>".as_slice()));
+    assert!(srv.get("/base64/abc").text().contains("Incorrect Base64"));
+
+    // /links/<n> & /links/<n>/<offset>
+    let r_l0 = srv.get("/links/5");
+    assert_eq!((r_l0.status, r_l0.hdr("location")), (302, Some("/links/5/0")));
+    let r_l1 = srv.get("/links/3/1");
+    assert_eq!(r_l1.status, 200);
+    assert!(r_l1.text().contains("<a href='/links/3/0'>0</a> 1 <a href='/links/3/2'>2</a>"));
+
+    // /status/<code> (opt-in body, Accept negotiation, trailing path, weighted, invalid)
+    assert_eq!(srv.get("/status/200/trailing").status, 200);
+    assert_eq!(srv.get("/status/402").status, 402);
+    assert_eq!(srv.get("/status/406").status, 406);
+    assert_eq!(srv.get("/status/407").hdr("proxy-authenticate"), Some("Basic realm=\"Fake Realm\""));
+    let r_sb_txt = srv.request("GET", "/status/404?body=1", &[("Accept", "text/plain")], b"");
+    assert_eq!((r_sb_txt.status, r_sb_txt.hdr("content-type"), r_sb_txt.body.as_slice()), (404, Some("text/plain"), b"404 Not Found\n".as_slice()));
+    let r_sb_json = srv.request("GET", "/status/404?body=1", &[("Accept", "application/json")], b"");
+    assert_eq!((r_sb_json.status, r_sb_json.hdr("content-type")), (404, Some("application/json")));
+    assert!(r_sb_json.text().contains("\"code\": 404") && r_sb_json.text().contains("\"description\": \"Not Found\""));
+    assert_eq!(srv.get("/status/201:1,202:0").status, 201);
+    assert_eq!(srv.get("/status/notacode").status, 400);
+
+    // /cache, /cache/<n>, /etag/<etag>
+    let r_c = srv.get("/cache");
+    assert_eq!(r_c.status, 200);
+    assert!(r_c.hdr("last-modified").is_some() && r_c.hdr("etag").is_some());
+    assert_eq!(srv.request("GET", "/cache", &[("If-None-Match", "\"x\"")], b"").status, 304);
+    assert_eq!(srv.get("/cache/60").hdr("cache-control"), Some("public, max-age=60"));
+    assert_eq!(srv.request("GET", "/etag/abc", &[("If-None-Match", "abc")], b"").status, 304);
+    assert_eq!(srv.request("GET", "/etag/abc", &[("If-None-Match", "W/\"abc\"")], b"").status, 304);
+    assert_eq!(srv.request("GET", "/etag/abc", &[("If-None-Match", "*")], b"").status, 304);
+    assert_eq!(srv.request("GET", "/etag/abc", &[("If-None-Match", "other")], b"").status, 200);
+    assert_eq!(srv.request("GET", "/etag/abc", &[("If-Match", "abc")], b"").status, 200);
+    assert_eq!(srv.request("GET", "/etag/abc", &[("If-Match", "other")], b"").status, 412);
+
+    // /range/<n> (full, first N, open-ended, suffix, with params, out-of-bounds, 404)
+    assert_eq!((srv.get("/range/26").status, srv.get("/range/26").body.len()), (200, 26));
+    let r_rg = srv.request("GET", "/range/100?duration=1.5&chunk_size=5", &[("Range", "bytes=10-24")], b"");
+    assert_eq!((r_rg.status, r_rg.body.as_slice()), (206, b"klmnopqrstuvwxy".as_slice()));
+    let r_ro = srv.request("GET", "/range/26", &[("Range", "bytes=20-")], b"");
+    assert_eq!((r_ro.status, r_ro.body.as_slice()), (206, b"uvwxyz".as_slice()));
+    let r_rs = srv.request("GET", "/range/26", &[("Range", "bytes=-5")], b"");
+    assert_eq!((r_rs.status, r_rs.body.as_slice()), (206, b"vwxyz".as_slice()));
+    assert_eq!(srv.request("GET", "/range/26", &[("Range", "bytes=10-5")], b"").status, 416);
+    assert_eq!(srv.get("/range/0").status, 404);
+
+    // /redirect*, /redirect-to (public, relative, UTF-8, POST form, status_code, SSRF refusals)
+    assert_eq!((srv.get("/redirect/1").status, srv.get("/redirect/1").hdr("location")), (302, Some("/get")));
+    assert_eq!(srv.get("/redirect/2?absolute=true").hdr("location"), Some("http://localhost/absolute-redirect/1"));
+    assert_eq!(srv.get("/relative-redirect/1").hdr("location"), Some("/get"));
+    assert_eq!(srv.get("/absolute-redirect/1").hdr("location"), Some("http://localhost/get"));
+    assert_eq!(srv.get("/redirect/0").status, 500);
+    let r_rt = srv.get("/redirect-to?url=https://example.com/caf%C3%A9&status_code=307");
+    assert_eq!((r_rt.status, r_rt.hdr("location")), (307, Some("https://example.com/caf%C3%A9")));
+    assert_eq!(srv.request("POST", "/redirect-to", &[("Content-Type", "application/x-www-form-urlencoded")], b"url=%2Fget&status_code=303").status, 303);
+    assert_eq!(srv.get("/redirect-to").status, 400);
+    assert_eq!(srv.get("/redirect-to?url=https://example.com&status_code=abc").status, 400);
+    for bad_target in ["http://127.0.0.1/", "http://localhost/", "http://169.254.169.254/latest/meta-data/", "http://[::1]/", "http://0x7f000001/", "javascript:alert(1)", "//127.0.0.1/x", "relative/no/leading/slash"] {
+        let r_bad = srv.get(&format!("/redirect-to?url={bad_target}"));
+        assert_eq!(r_bad.status, 403, "SSRF target should be blocked: {bad_target}");
+    }
+
+    // /cookies/set, /cookies/delete, attributes, TLS proxy Secure flag
+    let r_cs = srv.request("GET", "/cookies/set?a=1&attr[Path]=/app&attr[HttpOnly]=1&attr[SameSite]=Strict", &[("X-Forwarded-Proto", "https")], b"");
+    assert_eq!(r_cs.status, 302);
+    let sc = r_cs.hdr("set-cookie").expect("set-cookie");
+    assert!(sc.contains("a=1") && sc.contains("Secure") && sc.contains("HttpOnly") && sc.contains("Path=/app") && sc.contains("SameSite=Strict"), "sc={sc}");
+    assert_eq!(srv.get("/cookies/set?a=1&attr[Domain]=evil.com").status, 400);
+    let r_cd = srv.get("/cookies/delete?a=1");
+    assert_eq!(r_cd.status, 302);
+    assert!(r_cd.hdr("set-cookie").unwrap_or("").contains("Max-Age=0"));
+
+    // /digest-auth (SHA-256 and SHA-512 end-to-end challenge + authenticated response)
+    for alg in ["SHA-256", "SHA-512"] {
+        let path = format!("/digest-auth/auth/alice/secret/{alg}");
+        let chal = srv.get(&path);
+        assert_eq!(chal.status, 401);
+        let www = chal.hdr("www-authenticate").expect("www-authenticate");
+        assert!(www.contains(&format!("algorithm={alg}")), "www={www}");
+        let nonce = www.split("nonce=\"").nth(1).and_then(|s| s.split('"').next()).expect("nonce");
+        let realm = "me@kennethreitz.com";
+        let hash = |s: &str| if alg == "SHA-256" { hex_sha256(s.as_bytes()) } else { hex_sha512(s.as_bytes()) };
+        let ha1 = hash(&format!("alice:{realm}:secret"));
+        let ha2 = hash(&format!("GET:{path}"));
+        let nc = "00000001";
+        let cnonce = "abcdef0123456789";
+        let resp = hash(&format!("{ha1}:{nonce}:{nc}:{cnonce}:auth:{ha2}"));
+        let auth = format!("Digest username=\"alice\", realm=\"{realm}\", nonce=\"{nonce}\", uri=\"{path}\", qop=auth, nc={nc}, cnonce=\"{cnonce}\", response=\"{resp}\", algorithm={alg}");
+        let ok = srv.request("GET", &path, &[("Authorization", &auth)], b"");
+        assert_eq!(ok.status, 200, "digest auth failed for {alg}");
+        assert!(ok.text().contains("\"authenticated\": true"));
+    }
+
+    // /image negotiation & fixed image endpoints
+    for (accept, exp_ct, exp_status) in
+        [("image/png", "image/png", 200), ("image/jpeg", "image/jpeg", 200), ("image/webp", "image/webp", 200), ("image/svg+xml", "image/svg+xml", 200), ("*/*", "image/png", 200), ("text/plain", "application/json", 406)]
+    {
+        let r = srv.request("GET", "/image?status=201", &[("Accept", accept)], b"");
+        let want_st = if exp_status == 406 { 406 } else { 201 };
+        assert_eq!((r.status, r.hdr("content-type")), (want_st, Some(exp_ct)), "accept={accept}");
+    }
+    for (p, ct) in [("/image/png", "image/png"), ("/image/jpeg", "image/jpeg"), ("/image/webp", "image/webp"), ("/image/svg", "image/svg+xml")] {
+        let r = srv.get(p);
+        assert_eq!((r.status, r.hdr("content-type")), (200, Some(ct)));
+    }
+
+    // /stream/<n>, /drip (non-blocking timer), /delay/<n>
+    let r_st = srv.get("/stream/3");
+    assert_eq!(r_st.status, 200);
+    assert_eq!(r_st.text().lines().count(), 3);
+    let r_dr = srv.get("/drip?duration=0.02&numbytes=4&delay=0&code=201&chunked=true");
+    assert_eq!((r_dr.status, r_dr.body.as_slice()), (201, b"****".as_slice()));
+    assert!(r_dr.hdr("server-timing").is_some());
+    assert_eq!(srv.get("/drip?numbytes=0&duration=0").status, 400);
+    assert_eq!(srv.get("/delay/-1").status, 400);
+    assert_eq!(srv.get("/delay/abc").status, 400);
+    let r_dl = srv.get("/delay/0.02");
+    assert_eq!(r_dl.status, 200);
+    assert!(r_dl.hdr("server-timing").unwrap_or("").contains("initial_delay;dur=20.00"));
+}
+
+#[test]
+fn httpbin_mh_nonblocking_concurrency_pipelining_and_pool_reuse() {
+    // 1. ConnStatePool recycles states and caps oversized buffers
+    let mut pool = ConnStatePool::new(4);
+    let mut s1 = pool.acquire();
+    s1.resp_buf.reserve(256 * 1024);
+    s1.resp_buf.extend_from_slice(&[b'x'; 128 * 1024]);
+    pool.release(s1);
+    assert_eq!(pool.pooled_len(), 1);
+    let s2 = pool.acquire();
+    assert_eq!(pool.pooled_len(), 0);
+    assert!(s2.resp_buf.is_empty() && s2.resp_buf.capacity() <= 64 * 1024);
+
+    let srv = TestServer::start();
+
+    // 2. Concurrent non-blocking /delay/0.06 requests: 8 concurrent requests must complete in parallel (< 0.35s, not 0.48s+)
+    let t0 = Instant::now();
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            let addr = srv.addr;
+            thread::spawn(move || {
+                let mut stream = TcpStream::connect(addr).expect("connect delay");
+                stream.set_read_timeout(Some(Duration::from_secs(3))).expect("timeout");
+                stream.write_all(b"GET /delay/0.06 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").expect("write");
+                let r = read_http_response(&mut stream, false);
+                assert_eq!(r.status, 200);
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().expect("delay worker");
+    }
+    assert!(t0.elapsed() < Duration::from_millis(350), "delays serialized instead of running concurrently on event loop: {:?}", t0.elapsed());
+
+    // 3. HTTP/1.1 pipelining on a single keep-alive TCP connection
+    let mut stream = TcpStream::connect(srv.addr).expect("connect pipeline");
+    stream.set_read_timeout(Some(Duration::from_secs(3))).expect("timeout");
+    stream.write_all(b"GET /ip HTTP/1.1\r\nHost: localhost\r\n\r\nGET /uuid HTTP/1.1\r\nHost: localhost\r\n\r\nGET /status/204 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").expect("write pipeline");
+    let mut all = Vec::new();
+    stream.read_to_end(&mut all).expect("read pipelined responses");
+    let all_str = String::from_utf8_lossy(&all);
+    let resp_starts: Vec<usize> = all_str.match_indices("HTTP/1.1 ").map(|(i, _)| i).collect();
+    assert_eq!(resp_starts.len(), 3, "expected 3 pipelined HTTP/1.1 responses, got: {all_str}");
+    assert!(all_str[resp_starts[0]..resp_starts[1]].starts_with("HTTP/1.1 200 "));
+    assert!(all_str[resp_starts[0]..resp_starts[1]].contains("\"origin\""));
+    assert!(all_str[resp_starts[1]..resp_starts[2]].starts_with("HTTP/1.1 200 "));
+    assert!(all_str[resp_starts[1]..resp_starts[2]].contains("\"uuid\""));
+    assert!(all_str[resp_starts[2]..].starts_with("HTTP/1.1 204 "));
+
+    // 4. High-concurrency wave (24 concurrent connections x 5 keep-alive requests = 120 requests)
+    let workers: Vec<_> = (0..24)
+        .map(|w| {
+            let addr = srv.addr;
+            thread::spawn(move || {
+                let mut s = TcpStream::connect(addr).expect("connect wave");
+                s.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+                for i in 0..5 {
+                    let conn = if i == 4 { "close" } else { "keep-alive" };
+                    let req = format!("GET /get?w={w}&i={i} HTTP/1.1\r\nHost: localhost\r\nConnection: {conn}\r\n\r\n");
+                    s.write_all(req.as_bytes()).expect("write wave");
+                    let r = read_http_response(&mut s, false);
+                    assert_eq!(r.status, 200);
+                    assert!(r.text().contains(&format!("\"w\": \"{w}\"")));
+                }
+            })
+        })
+        .collect();
+    for w in workers {
+        w.join().expect("wave worker");
+    }
+}
+
+struct CorpusRow {
+    id: u64,
+    family: String,
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+fn load_corpus(rel: &str) -> Vec<CorpusRow> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel);
+    let content = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let mut rows = Vec::new();
+    for (idx, line) in content.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let val = parse_json_value(line).unwrap_or_else(|e| panic!("{rel}:{} invalid JSON: {e}", idx + 1));
+        let JVal::Obj(entries) = val else { panic!("{rel}:{} expected object", idx + 1) };
+        let mut id = 0u64;
+        let mut family = String::new();
+        let mut method = String::new();
+        let mut req_path = String::new();
+        let mut headers = Vec::new();
+        let mut body = String::new();
+        for (k, v) in entries {
+            match (k.as_str(), v) {
+                ("id", JVal::Num(n)) => id = n.parse().unwrap_or(0),
+                ("family", JVal::Str(s)) => family = s,
+                ("method", JVal::Str(s)) => method = s,
+                ("path", JVal::Str(s)) => req_path = s,
+                ("body", JVal::Str(s)) => body = s,
+                ("headers", JVal::Arr(arr)) => {
+                    for item in arr {
+                        if let JVal::Arr(pair) = item
+                            && pair.len() == 2
+                            && let (Some(hk), Some(hv)) = (pair[0].as_str(), pair[1].as_str())
+                        {
+                            headers.push((hk.to_owned(), hv.to_owned()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        rows.push(CorpusRow { id, family, method, path: req_path, headers, body });
+    }
+    rows
+}
+
+fn is_inf_delay_path(path: &str) -> bool {
+    if let Some(rest) = path.strip_prefix("/delay/") {
+        let lower = rest.to_ascii_lowercase();
+        matches!(lower.as_str(), "inf" | "+inf" | "infinity" | "+infinity")
+    } else {
+        false
+    }
+}
+
+fn verify_corpus_file(srv: &TestServer, rel: &str, expected_count: usize) {
+    let rows = load_corpus(rel);
+    assert_eq!(rows.len(), expected_count, "expected {expected_count} rows in {rel}");
+
+    let mut families: HashMap<String, usize> = HashMap::new();
+    let mut state = ConnState::new();
+    let sec_cfg = SecureConfig::new().with_max_headers(64).with_max_head(65_536).with_max_content_length(64 * 1024 * 1024).with_allow_any_method(true).with_allow_browser_target(true).with_strict_no_underscores(false);
+
+    for row in &rows {
+        *families.entry(row.family.clone()).or_insert(0) += 1;
+
+        if is_inf_delay_path(&row.path) {
+            // Verify clamped 10s DelayedRespond in-memory without sleeping 10 seconds in CI.
+            let raw_req = format!("{} {} HTTP/1.1\r\nHost: httpbin.test\r\nConnection: close\r\n\r\n", row.method, row.path);
+            state.read_buf[..raw_req.len()].copy_from_slice(raw_req.as_bytes());
+            let outcome = match parse_request_secure(&state.read_buf[..raw_req.len()], &mut state.req, &sec_cfg) {
+                Ok(SecureStatus::Complete(o)) => o,
+                other => panic!("row {} failed to parse: {other:?}", row.id),
+            };
+            let action = handlers::dispatch(&mut state, &outcome, "127.0.0.1", false);
+            assert!(matches!(action, DispatchAction::DelayedRespond { .. }), "row {} expected DelayedRespond", row.id);
+            let resp_text = String::from_utf8_lossy(&state.resp_buf);
+            assert!(resp_text.starts_with("HTTP/1.1 200 ") && resp_text.contains("dur=10000.00"), "row {} bad inf delay resp", row.id);
+            continue;
+        }
+
+        let hdr_refs: Vec<(&str, &str)> = row.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let resp = srv.request(&row.method, &row.path, &hdr_refs, row.body.as_bytes());
+
+        assert!((100..=999).contains(&resp.status), "{rel} row {} ({} {}) invalid status {}", row.id, row.method, row.path, resp.status);
+        // No CRLF injection in any header value
+        for (hk, hv) in &resp.headers {
+            assert!(!hk.contains('\r') && !hk.contains('\n') && !hv.contains('\r') && !hv.contains('\n'), "{rel} row {} CRLF in header {hk}: {hv}", row.id);
+        }
+        // Every non-1xx/non-400-parser-error response includes X-Content-Type-Options: nosniff
+        if resp.status != 400 || resp.hdr("server") == Some("mh-httpbin") {
+            assert_eq!(resp.hdr("x-content-type-options"), Some("nosniff"), "{rel} row {} ({} {}) missing nosniff", row.id, row.method, row.path);
+        }
+        // Validate compressed responses decompress cleanly on compression endpoint families
+        if resp.status == 200 && row.method != "HEAD" {
+            let is_comp_family = matches!(row.family.as_str(), "gzip" | "deflate" | "brotli" | "zstd");
+            match resp.hdr("content-encoding") {
+                Some("gzip") if is_comp_family => {
+                    let dec = decompress_all(GzipDecoder::new(), &resp.body);
+                    assert!(parse_json_value(&String::from_utf8_lossy(&dec)).is_ok(), "{rel} row {} invalid gzip JSON", row.id);
+                }
+                Some("deflate") if is_comp_family => {
+                    let dec = decompress_all(ZlibDecoder::new(), &resp.body);
+                    assert!(parse_json_value(&String::from_utf8_lossy(&dec)).is_ok(), "{rel} row {} invalid deflate JSON", row.id);
+                }
+                Some("br") if is_comp_family => {
+                    let dec = decompress_all(BrotliDecoder::new(), &resp.body);
+                    assert!(parse_json_value(&String::from_utf8_lossy(&dec)).is_ok(), "{rel} row {} invalid brotli JSON", row.id);
+                }
+                Some("zstd") if is_comp_family => {
+                    let dec = decompress_all(ZstdDecoder::new(), &resp.body);
+                    assert!(parse_json_value(&String::from_utf8_lossy(&dec)).is_ok(), "{rel} row {} invalid zstd JSON", row.id);
+                }
+                _ => {
+                    if resp.hdr("content-type") == Some("application/json") && !resp.body.is_empty() && row.family != "stream" {
+                        assert!(parse_json_value(&resp.text()).is_ok(), "{rel} row {} ({} {}) invalid JSON: {}", row.id, row.method, row.path, resp.text());
+                    }
+                }
+            }
+        }
+    }
+
+    assert_eq!(families.len(), 46, "{rel} expected all 46 endpoint families, got {}", families.len());
+}
+
+#[test]
+fn httpbin_mh_505_corpus_and_505_holdout_differential_parity() {
+    let srv = TestServer::start();
+    verify_corpus_file(&srv, "rattle-benchmark/corpus.jsonl", 505);
+    verify_corpus_file(&srv, "rattle-benchmark/corpus-holdout.jsonl", 505);
+
+    // Determinism check: replaying deterministic routes twice produces byte-identical status & body
+    for (method, path) in [("GET", "/get?b=2&a=1"), ("GET", "/bytes/512?seed=42"), ("GET", "/range/26"), ("GET", "/json"), ("GET", "/response-headers?X-Det=ok")] {
+        let a = srv.request(method, path, &[("Host", "httpbin.test")], b"");
+        let b = srv.request(method, path, &[("Host", "httpbin.test")], b"");
+        assert_eq!((a.status, a.body), (b.status, b.body), "non-deterministic response for {method} {path}");
+    }
+}

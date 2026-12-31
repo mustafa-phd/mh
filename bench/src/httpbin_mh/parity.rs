@@ -76,6 +76,41 @@ pub fn is_token_char(b: u8) -> bool {
     )
 }
 
+/// Returns `true` if `name` is a non-empty RFC 9110 header field-name token (rejects CR/LF/NUL/spaces/colons).
+pub fn is_valid_header_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(is_token_char)
+}
+
+/// Returns `true` if `value` contains CR, LF, NUL, or other forbidden header control bytes.
+pub fn contains_header_ctl(value: &str) -> bool {
+    value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+}
+
+/// Returns `true` if `scheme` is a valid RFC 3986 URI scheme (`ALPHA *(ALPHA / DIGIT / "+" / "-" / ".")`).
+pub fn is_valid_uri_scheme(scheme: &str) -> bool {
+    let bytes = scheme.as_bytes();
+    !bytes.is_empty() && bytes[0].is_ascii_alphabetic() && bytes[1..].iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+/// Validates cookie names and `attr[...]` values against CRLF/control-character injection.
+pub fn cookie_input_error(pairs: &[(String, String)]) -> Option<String> {
+    for (k, v) in pairs {
+        if let Some(attr) = cookie_attribute_name(k) {
+            if matches!(attr.as_str(), "domain" | "path" | "samesite") && contains_header_ctl(v) {
+                return Some(format!("invalid cookie attribute \"{k}\""));
+            }
+        } else if k.is_empty() || k.bytes().any(|b| b < 0x20 || b == 0x7f || b == b';' || b == b'=') {
+            return Some(format!("invalid cookie name \"{k}\""));
+        }
+    }
+    None
+}
+
+/// Validates a single cookie name (e.g. from `/cookies/set/<name>/<val>`) against CRLF/control injection.
+pub fn is_valid_cookie_name(name: &str) -> bool {
+    !name.is_empty() && !name.bytes().any(|b| b < 0x20 || b == 0x7f || b == b';' || b == b'=')
+}
+
 pub fn caller_may_not_set(header: &str) -> bool {
     let lower = header.to_ascii_lowercase();
     RESERVED_RESPONSE_HEADERS.contains(&lower.as_str()) || lower.starts_with("proxy-")
@@ -217,6 +252,9 @@ pub fn request_cookie_host(host: &str) -> String {
 }
 
 pub fn set_cookie_error(value: &str, host: &str) -> Option<String> {
+    if contains_header_ctl(value) {
+        return Some(format!("invalid Set-Cookie \"{value}\""));
+    }
     let (pair, attributes) = match value.split_once(';') {
         Some((p, a)) => (p, Some(a)),
         None => (value, None),
@@ -322,7 +360,7 @@ fn quote_cookie_value(value: &str) -> String {
         match b {
             b'"' => out.push_str("\\\""),
             b'\\' => out.push_str("\\\\"),
-            0x00..=0x19 | b',' | b';' | 0x7f..=0xff => {
+            0x00..=0x1f | b',' | b';' | 0x7f..=0xff => {
                 use std::fmt::Write as _;
                 let _ = write!(out, "\\{b:03o}");
             }
@@ -1007,15 +1045,15 @@ fn is_internal_v6(v6: Ipv6Addr) -> bool {
         || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001) // 64:ff9b:1::/48
 }
 
-/// Percent-encodes non-ASCII UTF-8 bytes in a Location URI (matching Werkzeug's `iri_to_uri` for ASCII hosts).
+/// Percent-encodes non-ASCII UTF-8 bytes and control characters in a Location URI (matching Werkzeug's `iri_to_uri` for ASCII hosts).
 pub fn encode_location_uri(target: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    if target.is_ascii() {
+    if target.bytes().all(|b| (0x20..0x7f).contains(&b)) {
         return target.to_owned();
     }
     let mut out = String::with_capacity(target.len() * 2);
     for b in target.bytes() {
-        if b < 0x80 {
+        if (0x20..0x7f).contains(&b) {
             out.push(b as char);
         } else {
             out.push('%');

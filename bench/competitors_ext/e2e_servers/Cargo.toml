@@ -1,0 +1,26 @@
+[workspace]
+
+[package]
+name = "e2e-servers-ext"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = []
+axum = ["dep:axum", "dep:tokio"]
+xitca-web = ["dep:xitca-web"]
+pingora = ["dep:pingora-core", "dep:pingora-http", "dep:async-trait", "dep:bytes"]
+
+[dependencies]
+axum = { version = "0.8", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"], optional = true }
+xitca-web = { version = "0.7", optional = true }
+pingora-core = { version = "0.4", optional = true }
+pingora-http = { version = "0.4", optional = true }
+async-trait = { version = "0.1", optional = true }
+bytes = { version = "1", optional = true }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
