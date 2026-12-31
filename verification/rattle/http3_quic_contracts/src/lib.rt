@@ -404,3 +404,100 @@ pub fn h3_datagram_batch_admit(
     ok_count
 }
 
+/// Identifies RFC 9114 §7.2.8 HTTP/2 frame types that are strictly forbidden in HTTP/3
+/// (`PRIORITY = 0x02`, `PING = 0x06`, `WINDOW_UPDATE = 0x08`, `CONTINUATION = 0x09`),
+/// matching `marbhttp-h3/src/conn.rs::H3Connection`.
+#[total]
+pub fn h3_is_forbidden_h2_frame_type(frame_type: u64) -> bool
+    ensures { frame_type ≡ 2 → result ≡ true }
+    ensures { frame_type ≡ 6 → result ≡ true }
+    ensures { frame_type ≡ 8 → result ≡ true }
+    ensures { frame_type ≡ 9 → result ≡ true }
+{
+    frame_type == 2 || frame_type == 6 || frame_type == 8 || frame_type == 9
+}
+
+/// Decodes an RFC 9114 §7.1 HTTP/3 frame header `(frame_type, payload_len, consumed)` consisting
+/// of two QUIC variable-length integers, guaranteeing `2 <= consumed <= 16` and
+/// `consumed <= buf.len()`, matching `marbhttp-h3/src/conn.rs::H3Connection`.
+#[total]
+pub fn decode_h3_frame_header_slice(buf: &[u8]) -> Option<(u64, u64, usize)>
+    ensures { length buf.now < 2 → result ≡ None }
+    ensures {
+        (ft plen consumed : _) → result ≡ Some (ft, plen, consumed)
+        → (2 ≤ consumed) × (consumed ≤ 16) × (consumed ≤ length buf.now)
+    }
+{
+    let n = buf.len();
+    if n < 2 {
+        return None;
+    }
+    let tag0 = buf[0] >> 6;
+    let len0: usize = if tag0 == 0 {
+        1
+    } else if tag0 == 1 {
+        2
+    } else if tag0 == 2 {
+        4
+    } else {
+        8
+    };
+    if len0 >= n {
+        return None;
+    }
+    let mut ty: u64 = (buf[0] & 63) as u64;
+    let mut i: usize = 1;
+    while i < len0 {
+        ty = (ty << 8) | (buf[i] as u64);
+        i += 1;
+    }
+    let tag1 = buf[len0] >> 6;
+    let len1: usize = if tag1 == 0 {
+        1
+    } else if tag1 == 1 {
+        2
+    } else if tag1 == 2 {
+        4
+    } else {
+        8
+    };
+    if len1 > n - len0 {
+        return None;
+    }
+    let mut plen: u64 = (buf[len0] & 63) as u64;
+    let mut j: usize = 1;
+    while j < len1 {
+        plen = (plen << 8) | (buf[len0 + j] as u64);
+        j += 1;
+    }
+    Some((ty, plen, len0 + len1))
+}
+
+/// Stateful RFC 9114 §7.2.4 HTTP/3 `SETTINGS` payload scanner validating consecutive `(id, value)`
+/// varint pairs, rejecting forbidden HTTP/2 setting IDs (`0x02..=0x05`), and enforcing `max_pairs`,
+/// matching `marbhttp-h3/src/conn.rs::H3Connection`.
+#[total]
+pub fn h3_settings_pair_stream_valid(buf: &[u8], max_pairs: usize) -> Option<usize>
+    ensures { (cnt : ℕ) → result ≡ Some cnt → (cnt ≤ max_pairs) × (cnt ≤ length buf.now) }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut count: usize = 0;
+    while pos < n {
+        if count >= max_pairs {
+            return None;
+        }
+        let (id, _val, consumed) = match decode_h3_frame_header_slice(&buf[pos..n]) {
+            Some(triple) => triple,
+            None => return None,
+        };
+        if id >= 2 && id <= 5 {
+            return None;
+        }
+        pos += consumed;
+        count += 1;
+    }
+    Some(count)
+}
+
+

@@ -695,3 +695,171 @@ pub fn qpack_pre_base_to_abs(base: u64, rel_idx: u64) -> Option<u64>
     }
 }
 
+/// Computes the exact RFC 7541 §5.1 encoded byte length (`1..=11`) of an HPACK/QPACK prefixed
+/// integer for `prefix_bits` in `1..=8`, matching `marbhttp-h2/src/hpack/decode.rs::HpackDecoder`.
+#[total]
+pub fn hpack_encode_prefixed_int_len(value: u64, prefix_bits: u8) -> Option<usize>
+    ensures { prefix_bits < 1 → result ≡ None }
+    ensures { 8 < prefix_bits → result ≡ None }
+    ensures { (len : ℕ) → result ≡ Some len → (1 ≤ len) × (len ≤ 11) }
+{
+    let mask_u8 = match prefix_bit_mask(prefix_bits) {
+        Some(m) => m,
+        None => return None,
+    };
+    let mask = mask_u8 as u64;
+    if value < mask {
+        return Some(1);
+    }
+    let mut rem = value - mask;
+    let mut len: usize = 2;
+    while rem >= 128 && len < 11 {
+        rem /= 128;
+        len += 1;
+    }
+    Some(len)
+}
+
+/// Classifies an RFC 7541 §6 HPACK header-block representation prefix byte:
+/// `0 = Indexed (1xxxxxxx)`, `1 = LiteralIncremental (01xxxxxx)`, `2 = SizeUpdate (001xxxxx)`,
+/// `3 = LiteralNeverIndexed (0001xxxx)`, `4 = LiteralWithoutIndexing (0000xxxx)`,
+/// matching `marbhttp-h2/src/hpack/decode.rs::HpackDecoder`.
+#[total]
+pub fn hpack_classify_repr_byte(b: u8) -> u8
+    ensures { result ≤ 4 }
+    ensures { 128 ≤ b → result ≡ 0 }
+    ensures { 64 ≤ b → b < 128 → result ≡ 1 }
+    ensures { 32 ≤ b → b < 64 → result ≡ 2 }
+    ensures { 16 ≤ b → b < 32 → result ≡ 3 }
+    ensures { b < 16 → result ≡ 4 }
+{
+    if (b & 128) != 0 {
+        0
+    } else if (b & 64) != 0 {
+        1
+    } else if (b & 32) != 0 {
+        2
+    } else if (b & 16) != 0 {
+        3
+    } else {
+        4
+    }
+}
+
+/// Stateful RFC 7541 §4.4 HPACK dynamic table FIFO eviction loop preparing space for
+/// `new_entry_size`, returning `Some((evicted_count, post_insert_size))` with
+/// `post_insert_size <= max_size` (or `None` if `new_entry_size > max_size`),
+/// matching `marbhttp-h2/src/hpack/table.rs::DynamicTable`.
+#[total]
+pub fn hpack_table_evict_for_insert(
+    entry_sizes: &[usize],
+    current_size: usize,
+    new_entry_size: usize,
+    max_size: usize,
+) -> Option<(usize, usize)>
+    requires { current_size ≤ max_size }
+    ensures { max_size < new_entry_size → result ≡ None }
+    ensures {
+        (ev post : ℕ) → result ≡ Some (ev, post)
+        → (ev ≤ length entry_sizes.now) × (post ≤ max_size)
+    }
+{
+    if new_entry_size > max_size {
+        return None;
+    }
+    let target = max_size - new_entry_size;
+    let n = entry_sizes.len();
+    let mut i: usize = 0;
+    let mut size = current_size;
+    while i < n && size > target {
+        let esz = entry_sizes[i];
+        size = if esz >= size { 0 } else { size - esz };
+        i += 1;
+    }
+    if size > target {
+        None
+    } else {
+        Some((i, size + new_entry_size))
+    }
+}
+
+/// Classifies an RFC 9204 §4.3 QPACK encoder-stream instruction first byte:
+/// `0 = SetDynamicTableCapacity (001xxxxx)`, `1 = InsertWithNameRef (1xxxxxxx)`,
+/// `2 = InsertWithLiteralName (01xxxxxx)`, `3 = Duplicate (000xxxxx)`,
+/// matching `marbhttp-h3/src/qpack.rs::QpackDecoder`.
+#[total]
+pub fn qpack_encoder_stream_inst_kind(b: u8) -> u8
+    ensures { result ≤ 3 }
+    ensures { 128 ≤ b → result ≡ 1 }
+    ensures { 64 ≤ b → b < 128 → result ≡ 2 }
+    ensures { 32 ≤ b → b < 64 → result ≡ 0 }
+    ensures { b < 32 → result ≡ 3 }
+{
+    if (b & 128) != 0 {
+        1
+    } else if (b & 64) != 0 {
+        2
+    } else if (b & 32) != 0 {
+        0
+    } else {
+        3
+    }
+}
+
+/// Classifies an RFC 9204 §4.4 QPACK decoder-stream instruction first byte:
+/// `0 = SectionAck (1xxxxxxx)`, `1 = StreamCancellation (01xxxxxx)`,
+/// `2 = InsertCountIncrement (00xxxxxx)`,
+/// matching `marbhttp-h3/src/qpack.rs::QpackDecoder`.
+#[total]
+pub fn qpack_decoder_stream_inst_kind(b: u8) -> u8
+    ensures { result ≤ 2 }
+    ensures { 128 ≤ b → result ≡ 0 }
+    ensures { 64 ≤ b → b < 128 → result ≡ 1 }
+    ensures { b < 64 → result ≡ 2 }
+{
+    if (b & 128) != 0 {
+        0
+    } else if (b & 64) != 0 {
+        1
+    } else {
+        2
+    }
+}
+
+/// Enforces RFC 9204 §4.4.3 QPACK Insert Count Increment bounds: `inc > 0` and
+/// `known_received + inc <= insert_count`, matching `marbhttp-h3/src/qpack.rs::QpackDecoder`.
+#[total]
+pub fn qpack_insert_count_increment_valid(
+    known_received: u64,
+    insert_count: u64,
+    inc: u64,
+) -> Option<u64>
+    requires { known_received ≤ insert_count }
+    ensures { inc ≡ 0 → result ≡ None }
+    ensures { inc > insert_count - known_received → result ≡ None }
+    ensures { 1 ≤ inc → inc ≤ insert_count - known_received → result ≡ Some (known_received + inc) }
+{
+    if inc == 0 || inc > insert_count - known_received {
+        None
+    } else {
+        Some(known_received + inc)
+    }
+}
+
+/// Enforces RFC 9204 §4.3.1 QPACK Set Dynamic Table Capacity bounds:
+/// `new_cap <= max_table_cap` and `referenced_bytes <= new_cap`,
+/// matching `marbhttp-h3/src/qpack.rs::QpackDecoder`.
+#[total]
+pub fn qpack_dynamic_table_capacity_valid(
+    new_cap: usize,
+    max_table_cap: usize,
+    referenced_bytes: usize,
+) -> bool
+    ensures { max_table_cap < new_cap → result ≡ false }
+    ensures { new_cap < referenced_bytes → result ≡ false }
+    ensures { referenced_bytes ≤ new_cap → new_cap ≤ max_table_cap → result ≡ true }
+{
+    new_cap <= max_table_cap && referenced_bytes <= new_cap
+}
+
+

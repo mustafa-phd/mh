@@ -161,3 +161,88 @@ pub fn h2_stream_cap_admit(active: u32, max_concurrent: u32) -> Option<u32>
     }
 }
 
+/// Decodes an RFC 9113 §4.1 9-byte HTTP/2 frame header into `(length, frame_type, flags, stream_id)`,
+/// masking the reserved MSB of `stream_id` and guaranteeing `length <= 16_777_215` and
+/// `stream_id <= 2_147_483_647`, matching `marbhttp-h2/src/frame.rs::decode_raw_header`.
+#[total]
+pub fn decode_h2_frame_header_slice(buf: &[u8]) -> Option<(u32, u8, u8, u32)>
+    ensures { length buf.now < 9 → result ≡ None }
+    ensures {
+        (len ty fl sid : _) → result ≡ Some (len, ty, fl, sid)
+        → (len ≤ 16777215) × (sid ≤ 2147483647)
+    }
+{
+    if buf.len() < 9 {
+        return None;
+    }
+    let len: u32 = ((buf[0] as u32) << 16) | ((buf[1] as u32) << 8) | (buf[2] as u32);
+    let ty = buf[3];
+    let fl = buf[4];
+    let sid: u32 = (((buf[5] & 127) as u32) << 24)
+        | ((buf[6] as u32) << 16)
+        | ((buf[7] as u32) << 8)
+        | (buf[8] as u32);
+    Some((len, ty, fl, sid))
+}
+
+/// Enforces RFC 9113 §6.1 / §6.2 HTTP/2 frame padding bounds:
+/// unpadded returns `Some(payload_len)`; padded requires `pad_len + 1 <= payload_len` and
+/// returns `Some(payload_len - 1 - pad_len)`, matching `marbhttp-h2/src/frame.rs::strip_padding`.
+#[total]
+pub fn strip_h2_frame_padding_bounds(
+    payload_len: usize,
+    pad_len: u8,
+    padded: bool,
+) -> Option<usize>
+    ensures { padded ≡ false → result ≡ Some payload_len }
+    ensures { padded ≡ true → payload_len < pad_len + 1 → result ≡ None }
+    ensures {
+        padded ≡ true → pad_len + 1 ≤ payload_len
+        → result ≡ Some (payload_len - 1 - pad_len)
+    }
+{
+    if !padded {
+        return Some(payload_len);
+    }
+    let overhead = (pad_len as usize) + 1;
+    if overhead > payload_len {
+        None
+    } else {
+        Some(payload_len - overhead)
+    }
+}
+
+/// Stateful RFC 9113 §4.1 HTTP/2 frame-batch scanner decoding consecutive 9-byte headers and
+/// verifying `frame_len <= max_frame_size` and payload bounds, returning
+/// `Some((frame_count, bytes_consumed))`, matching `marbhttp-h2/src/frame.rs::decode_frames_batch`.
+#[total]
+pub fn scan_h2_frames_batch_count(buf: &[u8], max_frame_size: u32) -> Option<(usize, usize)>
+    requires { 16384 ≤ max_frame_size }
+    requires { max_frame_size ≤ 16777215 }
+    ensures {
+        (cnt consumed : ℕ) → result ≡ Some (cnt, consumed)
+        → (cnt ≤ consumed) × (consumed ≤ length buf.now)
+    }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut count: usize = 0;
+    while pos + 9 <= n {
+        let (flen, _ty, _fl, _sid) = match decode_h2_frame_header_slice(&buf[pos..n]) {
+            Some(quad) => quad,
+            None => return None,
+        };
+        if flen > max_frame_size {
+            return None;
+        }
+        let step = 9 + (flen as usize);
+        if step > n - pos {
+            break;
+        }
+        pos += step;
+        count += 1;
+    }
+    Some((count, pos))
+}
+
+

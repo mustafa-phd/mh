@@ -297,3 +297,159 @@ pub fn count_multipart_boundaries(buf: &[u8], boundary: &[u8]) -> usize
     }
     count
 }
+
+/// Stateful RFC 2046 part-header terminator scanner locating the first `\r\n\r\n` sequence
+/// starting at `start` within `max_header_bytes`, returning `Some(body_start)` with
+/// `start + 4 <= body_start <= buf.len()`,
+/// matching `marbhttp-body/src/multipart.rs::MultipartDecoder`.
+#[total]
+pub fn find_multipart_part_headers_end(
+    buf: &[u8],
+    start: usize,
+    max_header_bytes: usize,
+) -> Option<usize>
+    requires { start ≤ length buf.now }
+    ensures {
+        (end : ℕ) → result ≡ Some end
+        → (start + 4 ≤ end) × (end ≤ length buf.now) × (end - start ≤ max_header_bytes)
+    }
+{
+    let n = buf.len();
+    let rem = n - start;
+    let window = if max_header_bytes < rem { max_header_bytes } else { rem };
+    if window < 4 {
+        return None;
+    }
+    let limit = start + window - 4;
+    let mut i = start;
+    while i <= limit {
+        if buf[i] == 13 && buf[i + 1] == 10 && buf[i + 2] == 13 && buf[i + 3] == 10 {
+            return Some(i + 4);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Stateful RFC 2046 multipart boundary-framing loop counting valid parts separated by
+/// `\r\n--<boundary>` up to `max_parts` and stopping cleanly at a closing `--<boundary>--`
+/// delimiter, matching `marbhttp-body/src/multipart.rs::MultipartDecoder`.
+#[total]
+pub fn scan_multipart_parts_bounds(
+    buf: &[u8],
+    boundary: &[u8],
+    max_parts: usize,
+) -> Option<usize>
+    requires { 1 ≤ length boundary.now }
+    requires { length boundary.now ≤ 70 }
+    ensures { (parts : ℕ) → result ≡ Some parts → (parts ≤ max_parts) × (parts ≤ length buf.now) }
+{
+    let n = buf.len();
+    let blen = boundary.len();
+    let open_len = blen + 2;
+    if n < open_len || buf[0] != 45 || buf[1] != 45 || !match_boundary_at(buf, 2, boundary) {
+        return None;
+    }
+    let first_tail = classify_multipart_delimiter_tail(buf, open_len);
+    if first_tail == 2 {
+        return Some(0);
+    }
+    if first_tail != 1 {
+        return None;
+    }
+    let mut pos = match skip_multipart_transport_padding(buf, open_len) {
+        Some(next) => next,
+        None => return None,
+    };
+    let mut parts: usize = 0;
+    while pos < n {
+        if parts >= max_parts {
+            return None;
+        }
+        let delim = find_multipart_boundary_pos(buf, boundary, pos);
+        if delim >= n {
+            return None;
+        }
+        parts += 1;
+        let after_b = delim + 4 + blen;
+        if after_b > n {
+            return None;
+        }
+        let tail_kind = classify_multipart_delimiter_tail(buf, after_b);
+        if tail_kind == 2 {
+            return Some(parts);
+        }
+        if tail_kind != 1 {
+            return None;
+        }
+        pos = match skip_multipart_transport_padding(buf, after_b) {
+            Some(next) => next,
+            None => return None,
+        };
+    }
+    None
+}
+
+/// Computes exact RFC 2046 / RFC 7578 single-part wire byte length
+/// `2 + boundary_len + 2 + header_len + 4 + body_len + 2` with overflow guard,
+/// matching `marbhttp-body-secure/src/multipart.rs::SecureMultipartEncoder`.
+#[total]
+pub fn multipart_form_part_wire_len(
+    boundary_len: usize,
+    header_len: usize,
+    body_len: usize,
+) -> Option<usize>
+    requires { 1 ≤ boundary_len }
+    requires { boundary_len ≤ 70 }
+    ensures { header_len > 65536 → result ≡ None }
+    ensures { body_len > 1073741824 → result ≡ None }
+    ensures {
+        (w : ℕ) → result ≡ Some w
+        → w ≡ boundary_len + header_len + body_len + 10
+    }
+{
+    if header_len > 65536 || body_len > 1073741824 {
+        return None;
+    }
+    Some(boundary_len + header_len + body_len + 10)
+}
+
+/// Stateful RFC 7578 `Content-Disposition` quoted parameter value scanner starting at `'"'`
+/// (`0x22`), handling `\\`-escapes and rejecting CR (`0x0d`), LF (`0x0a`), and NUL (`0x00`),
+/// returning `Some(next_pos)` immediately past the closing `'"'`,
+/// matching `marbhttp-body/src/multipart.rs::MultipartDecoder`.
+#[total]
+pub fn multipart_content_disposition_param_end(buf: &[u8], start: usize) -> Option<usize>
+    requires { start ≤ length buf.now }
+    ensures { length buf.now ≤ start → result ≡ None }
+    ensures { (end : ℕ) → result ≡ Some end → (start + 2 ≤ end) × (end ≤ length buf.now) }
+{
+    let n = buf.len();
+    if start >= n || buf[start] != 34 {
+        return None;
+    }
+    let mut i = start + 1;
+    while i < n {
+        let b = buf[i];
+        if b == 34 {
+            return Some(i + 1);
+        }
+        if b == 0 || b == 10 || b == 13 {
+            return None;
+        }
+        if b == 92 {
+            if i + 1 >= n {
+                return None;
+            }
+            let esc = buf[i + 1];
+            if esc == 0 || esc == 10 || esc == 13 {
+                return None;
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+

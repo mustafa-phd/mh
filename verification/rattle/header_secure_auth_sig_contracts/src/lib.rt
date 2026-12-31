@@ -911,3 +911,275 @@ pub fn validate_http_sig_base_lines(buf: &[u8]) -> Option<usize>
     Some(lines)
 }
 
+/// Splits an RFC 9110 §11.6.2 `Authorization` header value into `(scheme_end, payload_start)`
+/// across mandatory whitespace, guaranteeing `0 < scheme_end < payload_start <= buf.len()`,
+/// matching `marbhttp-header-secure/src/auth.rs::parse_authorization`.
+#[total]
+pub fn parse_authorization_scheme_split(buf: &[u8]) -> Option<(usize, usize)>
+    ensures { length buf.now ≡ 0 → result ≡ None }
+    ensures {
+        (se ps : ℕ) → result ≡ Some (se, ps)
+        → (0 < se) × (se < ps) × (ps ≤ length buf.now)
+    }
+{
+    let n = buf.len();
+    let se = scan_auth_scheme_end(buf);
+    if se == 0 || se >= n {
+        return None;
+    }
+    if buf[se] != 32 && buf[se] != 9 {
+        return None;
+    }
+    let ps = skip_auth_ows(buf, se + 1);
+    Some((se, ps))
+}
+
+/// Stateful RFC 9110 §11.6.1 `WWW-Authenticate` / `Proxy-Authenticate` challenge list counter
+/// scanning comma-separated `<scheme> [token68 | auth-params]` entries with quoted-string support,
+/// matching `marbhttp-header-secure/src/auth.rs::parse_challenges` and
+/// `marbhttp-header-secure/src/auth.rs::ChallengeIter`.
+#[total]
+pub fn count_auth_challenges(buf: &[u8]) -> Option<usize>
+    ensures { (cnt : ℕ) → result ≡ Some cnt → cnt ≤ length buf.now }
+{
+    let n = buf.len();
+    let mut i = skip_auth_ows_comma(buf, 0);
+    let mut count: usize = 0;
+    while i < n {
+        let mut se = i;
+        while se < n {
+            let b = buf[se];
+            let is_tchar = (b >= 48 && b <= 57)
+                || (b >= 65 && b <= 90)
+                || (b >= 97 && b <= 122)
+                || b == 33
+                || b == 35
+                || b == 36
+                || b == 37
+                || b == 38
+                || b == 39
+                || b == 42
+                || b == 43
+                || b == 45
+                || b == 46
+                || b == 94
+                || b == 95
+                || b == 96
+                || b == 124
+                || b == 126;
+            if !is_tchar {
+                break;
+            }
+            se += 1;
+        }
+        if se == i {
+            return None;
+        }
+        count += 1;
+        let mut p = skip_auth_ows(buf, se);
+        while p < n && buf[p] != 44 {
+            if buf[p] == 34 {
+                p = match scan_auth_quoted_string_end(buf, p) {
+                    Some(end) => end,
+                    None => return None,
+                };
+            } else {
+                let b = buf[p];
+                if (b < 32 && b != 9) || b == 127 {
+                    return None;
+                }
+                p += 1;
+            }
+        }
+        i = skip_auth_ows_comma(buf, p);
+    }
+    Some(count)
+}
+
+/// Validates RFC 7616 Digest `qop` token bytes (`"auth"` or `"auth-int"`),
+/// matching `marbhttp-header-secure/src/auth.rs::AuthParam`.
+#[total]
+pub fn validate_digest_qop_token(buf: &[u8]) -> bool
+    ensures { length buf.now ≢ 4 → length buf.now ≢ 8 → result ≡ false }
+{
+    let n = buf.len();
+    if n == 4 {
+        buf[0] == 97 && buf[1] == 117 && buf[2] == 116 && buf[3] == 104
+    } else if n == 8 {
+        buf[0] == 97
+            && buf[1] == 117
+            && buf[2] == 116
+            && buf[3] == 104
+            && buf[4] == 45
+            && buf[5] == 105
+            && buf[6] == 110
+            && buf[7] == 116
+    } else {
+        false
+    }
+}
+
+/// Validates an RFC 7617 §2 Basic `user-id` slice: rejects `':'` (`0x3a`) and ASCII CTL bytes
+/// (`0x00..=0x1f`, `0x7f`), matching `marbhttp-header-secure/src/auth.rs::encode_basic`.
+#[total]
+pub fn validate_basic_user_no_colon(buf: &[u8]) -> bool
+    ensures exact { result ≡ specs.all_valid_basic_user_bytes buf.now }
+    ensures clean {
+        result ≡ true → (j : ℕ) → j < length buf.now
+        → (b : ℕ) → item_at buf.now j ≡ Some b → (32 ≤ b) × (b ≢ 58) × (b ≢ 127)
+    }
+{
+    let n = buf.len();
+    let mut i: usize = 0;
+    while i < n {
+        let b = buf[i];
+        if b < 32 || b == 58 || b == 127 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Computes exact RFC 7617 `"Basic " + base64(user_id:password)` wire byte length
+/// with overflow guard, matching `marbhttp-header-secure/src/auth.rs::encode_basic`.
+#[total]
+pub fn basic_encoded_wire_len(user_len: usize, pass_len: usize) -> Option<usize>
+    ensures { user_len > 1048576 → result ≡ None }
+    ensures { pass_len > 1048576 → result ≡ None }
+    ensures { (w : ℕ) → result ≡ Some w → (10 ≤ w) × ((w - 6) % 4 ≡ 0) }
+{
+    if user_len > 1048576 || pass_len > 1048576 {
+        return None;
+    }
+    let raw = user_len + 1 + pass_len;
+    let q = raw / 3;
+    let groups = if (raw % 3) == 0 { q } else { q + 1 };
+    Some(6 + groups * 4)
+}
+
+/// Validates an RFC 9110 §11.2 `auth-param` name slice (`1*tchar`),
+/// matching `marbhttp-header-secure/src/auth.rs::AuthParam`.
+#[total]
+pub fn validate_auth_param_name_slice(buf: &[u8]) -> bool
+    ensures exact { result ≡ specs.is_valid_tchar_token_spec buf.now }
+    ensures empty_rejected { length buf.now ≡ 0 → result ≡ false }
+    ensures all_tchar {
+        result ≡ true → (j : ℕ) → j < length buf.now
+        → (b : ℕ) → item_at buf.now j ≡ Some b → specs.is_tchar_spec b ≡ true
+    }
+{
+    let n = buf.len();
+    if n == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n {
+        let b = buf[i];
+        let is_tchar = (b >= 48 && b <= 57)
+            || (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122)
+            || b == 33
+            || b == 35
+            || b == 36
+            || b == 37
+            || b == 38
+            || b == 39
+            || b == 42
+            || b == 43
+            || b == 45
+            || b == 46
+            || b == 94
+            || b == 95
+            || b == 96
+            || b == 124
+            || b == 126;
+        if !is_tchar {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Validates an RFC 9421 §2.2 derived component identifier (`"@"` followed by `1..=31` lowercase
+/// ASCII letters or `'-'`), matching `marbhttp-header-secure/src/http_sig.rs::ComponentId`.
+#[total]
+pub fn validate_http_sig_derived_component(buf: &[u8]) -> bool
+    ensures { length buf.now < 2 → result ≡ false }
+    ensures { length buf.now > 32 → result ≡ false }
+{
+    let n = buf.len();
+    if n < 2 || n > 32 || buf[0] != 64 {
+        return false;
+    }
+    let mut i: usize = 1;
+    while i < n {
+        let b = buf[i];
+        if !((b >= 97 && b <= 122) || b == 45) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Stateful RFC 9421 §2.5 canonical signature-base total byte length accumulator over
+/// covered component line lengths plus the `"@signature-params": <params>` line (`21 + sig_params_len`),
+/// matching `marbhttp-header-secure/src/http_sig.rs::encode_signature_base`.
+#[total]
+pub fn http_sig_base_total_len(
+    component_line_lens: &[usize],
+    sig_params_len: usize,
+    max_out: usize,
+) -> Option<usize>
+    requires { sig_params_len ≤ 65536 }
+    ensures { (tot : ℕ) → result ≡ Some tot → (21 + sig_params_len ≤ tot) × (tot ≤ max_out) }
+{
+    let tail = 21 + sig_params_len;
+    if tail > max_out {
+        return None;
+    }
+    let n = component_line_lens.len();
+    let mut i: usize = 0;
+    let mut used: usize = 0;
+    let budget = max_out - tail;
+    while i < n {
+        let line_len = component_line_lens[i];
+        if line_len > budget - used {
+            return None;
+        }
+        used += line_len;
+        i += 1;
+    }
+    Some(used + tail)
+}
+
+/// Validates an RFC 9421 `keyid` string slice: non-empty printable ASCII (`0x20..=0x7e`)
+/// excluding unescaped `'"'` (`0x22`) and `'\\'` (`0x5c`),
+/// matching `marbhttp-header-secure/src/http_sig.rs::SignatureParams`.
+#[total]
+pub fn validate_http_sig_keyid_slice(buf: &[u8]) -> bool
+    ensures exact { result ≡ specs.is_valid_sig_keyid_spec buf.now }
+    ensures empty_rejected { length buf.now ≡ 0 → result ≡ false }
+    ensures clean {
+        result ≡ true → (j : ℕ) → j < length buf.now
+        → (b : ℕ) → item_at buf.now j ≡ Some b → specs.is_sig_keyid_byte_spec b ≡ true
+    }
+{
+    let n = buf.len();
+    if n == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n {
+        let b = buf[i];
+        if b < 32 || b > 126 || b == 34 || b == 92 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+
