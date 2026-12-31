@@ -1,17 +1,13 @@
-use alloc::boxed::Box;
-use alloc::sync::Arc;
-use alloc::vec::Vec;
-
-use marbhttp_header_secure::bail_if;
-
 use super::{
     bit_rev_u16, build_canonical_codes, build_huff_lengths, build_huff_lengths_with_scratch, drain_vec_out, ensure_boxed, Aligned64, CodecError as CE, CodecProgress, CompressionLevel, HashChain4, LsbBitWriter,
     RingWindow, StreamCodec, DEFAULT_MAX_BROTLI_WINDOW_BYTES,
 };
-
+use alloc::boxed::Box;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use marbhttp_header_secure::bail_if;
 /// Default maximum byte length accepted when constructing a [`BrotliSharedDictionary`] (16 MiB).
 pub const DEFAULT_MAX_BROTLI_DICT_BYTES: usize = 16 * 1024 * 1024;
-
 #[derive(Clone, Debug)]
 struct BrotliSharedDictInner {
     bytes: Vec<u8>,
@@ -19,14 +15,12 @@ struct BrotliSharedDictInner {
     prefix_start: usize,
     hc: BrHashChain,
 }
-
 impl BrotliSharedDictInner {
     #[inline(always)]
     fn prefix(&self) -> &[u8] {
         &self.bytes[self.prefix_start..]
     }
 }
-
 /// Reusable, pre-indexed raw shared dictionary for [`BrotliDecoder`], [`BrotliEncoder`], and
 /// RFC 9842 `dcb` (Dictionary-Compressed Brotli) streams.
 ///
@@ -50,14 +44,12 @@ impl BrotliSharedDictInner {
 pub struct BrotliSharedDictionary {
     inner: Arc<BrotliSharedDictInner>,
 }
-
 impl BrotliSharedDictionary {
     /// Creates a reusable Brotli shared dictionary enforcing [`DEFAULT_MAX_BROTLI_DICT_BYTES`].
     #[inline]
     pub fn new(bytes: &[u8]) -> Result<Self, CE> {
         Self::with_max_size(bytes, DEFAULT_MAX_BROTLI_DICT_BYTES)
     }
-
     /// Creates a reusable Brotli shared dictionary enforcing an explicit `max_dict_bytes` cap.
     pub fn with_max_size(bytes: &[u8], max_dict_bytes: usize) -> Result<Self, CE> {
         bail_if!(bytes.len() > max_dict_bytes, CE::DecompressedTooLarge);
@@ -74,30 +66,23 @@ impl BrotliSharedDictionary {
         }
         Ok(Self { inner: Arc::new(BrotliSharedDictInner { bytes: owned, sha256, prefix_start, hc }) })
     }
-
     /// Returns the raw dictionary bytes.
     #[inline(always)]
     pub fn as_bytes(&self) -> &[u8] {
         &self.inner.bytes
     }
-
     /// Returns the precomputed RFC 9842 SHA-256 digest of the dictionary bytes.
     #[inline(always)]
     pub fn sha256(&self) -> [u8; 32] {
         self.inner.sha256
     }
 }
-
 /// RFC 7932 Appendix A static dictionary (122,784 bytes) stored in pure `.rodata`.
 const DICT_DATA: &[u8; 122_784] = include_bytes!("brotli_dict.bin");
-
 const DICT_MIN_LEN: usize = 4;
 const DICT_MAX_LEN: usize = 24;
-
 const DICT_SIZE_BITS: [u8; 25] = [0, 0, 0, 0, 10, 10, 11, 11, 10, 10, 10, 10, 10, 9, 9, 8, 7, 7, 8, 7, 7, 6, 6, 5, 5];
-
 const DICT_OFFSETS: [u32; 25] = [0, 0, 0, 0, 0, 4096, 9216, 21504, 35840, 44032, 53248, 63488, 74752, 87040, 93696, 100864, 104704, 106752, 108928, 113536, 115968, 118528, 119872, 121280, 122016];
-
 /// Packed RFC 7932 Appendix B transform descriptor indexing into [`TRANSFORM_BYTES`] (zero pointers).
 #[derive(Clone, Copy)]
 struct TransformDesc {
@@ -107,7 +92,6 @@ struct TransformDesc {
     suffix_off: u16,
     suffix_len: u8,
 }
-
 const TRANSFORM_SPEC: [(&[u8], u8, &[u8]); 121] = [
     (b"", 0, b""),
     (b"", 0, b" "),
@@ -231,7 +215,6 @@ const TRANSFORM_SPEC: [(&[u8], u8, &[u8]); 121] = [
     (b" ", 11, b"='"),
     (b" ", 10, b"='"),
 ];
-
 const TRANSFORM_BYTES_LEN: usize = {
     let mut total = 0usize;
     let mut i = 0usize;
@@ -241,7 +224,6 @@ const TRANSFORM_BYTES_LEN: usize = {
     }
     total
 };
-
 /// RFC 7932 Appendix B flat prefix/suffix byte pool in pure `.rodata` (zero PIE relocations).
 static TRANSFORM_BYTES: [u8; TRANSFORM_BYTES_LEN] = {
     let mut buf = [0u8; TRANSFORM_BYTES_LEN];
@@ -266,7 +248,6 @@ static TRANSFORM_BYTES: [u8; TRANSFORM_BYTES_LEN] = {
     }
     buf
 };
-
 /// RFC 7932 Appendix B static dictionary transforms (121 entries) in pure `.rodata` (zero PIE relocations).
 static TRANSFORMS: [TransformDesc; 121] = {
     let mut out = [TransformDesc { prefix_off: 0, prefix_len: 0, op: 0, suffix_off: 0, suffix_len: 0 }; 121];
@@ -283,7 +264,6 @@ static TRANSFORMS: [TransformDesc; 121] = {
     }
     out
 };
-
 /// RFC 7932 §7.1 context lookup tables: LUT0 (UTF8 p1), LUT1 (UTF8 p2), LUT2 (Signed).
 static CTX_LUT0: Aligned64<[u8; 256]> = Aligned64([
     0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 12, 16, 12, 12, 20, 12, 16, 24, 28, 12, 12, 32, 12, 36, 12, 44, 44, 44, 44, 44, 44, 44, 44, 44, 44, 32, 32, 24, 40,
@@ -291,33 +271,27 @@ static CTX_LUT0: Aligned64<[u8; 256]> = Aligned64([
     60, 56, 60, 60, 60, 60, 60, 24, 12, 28, 12, 0, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
     0, 1, 0, 1, 0, 1, 0, 1, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3,
 ]);
-
 static CTX_LUT1: Aligned64<[u8; 256]> = Aligned64([
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2,
     2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
 ]);
-
 static CTX_LUT2: Aligned64<[u8; 256]> = Aligned64([
     0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
     3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
     4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
     5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 7,
 ]);
-
 static INSERT_BASE: [u16; 24] = [0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210, 22594];
 static INSERT_EXTRA: [u8; 24] = [0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24];
 static COPY_BASE: [u16; 24] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18, 22, 30, 38, 54, 70, 102, 134, 198, 326, 582, 1094, 2118];
 static COPY_EXTRA: [u8; 24] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24];
 static INSERT_RANGE_LUT: [u8; 11] = [0, 0, 0, 0, 8, 8, 0, 16, 8, 16, 16];
 static COPY_RANGE_LUT: [u8; 11] = [0, 8, 0, 8, 0, 8, 16, 0, 16, 8, 16];
-
 static BLEN_BASE: [u16; 26] = [1, 5, 9, 13, 17, 25, 33, 41, 49, 65, 81, 97, 113, 145, 177, 209, 241, 305, 369, 497, 753, 1265, 2289, 4337, 8433, 16625];
 static BLEN_EXTRA: [u8; 26] = [2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 8, 9, 10, 11, 12, 13, 24];
-
 static CL_CODE_ORDER: [u8; 18] = [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15];
-
 /// Fixed 4-bit LUT for RFC 7932 §3.5 code-length prefix code: `(symbol_len, bits_consumed)`.
 static CL_FIXED_LUT: [(u8, u8); 16] = [
     (0, 2), // 0000
@@ -337,16 +311,13 @@ static CL_FIXED_LUT: [(u8, u8); 16] = [
     (3, 2), // 1110
     (5, 4), // 1111
 ];
-
 static DIST_SHORT_RING_IDX: [u8; 16] = [0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1];
 static DIST_SHORT_DELTA: [i8; 16] = [0, 0, 0, 0, -1, 1, -2, 2, -3, 3, -1, 1, -2, 2, -3, 3];
-
 const MAX_HEADER_BUF: usize = 256 * 1024;
 const BR_FAST_BITS: usize = 9;
 const BR_FAST_SIZE: usize = 1 << BR_FAST_BITS;
 const BR_FAST_MASK: usize = BR_FAST_SIZE - 1;
 const BR_SUB_FLAG: u16 = 0x8000;
-
 #[inline(always)]
 fn lit_context(mode: u8, p1: u8, p2: u8) -> usize {
     match mode {
@@ -356,7 +327,6 @@ fn lit_context(mode: u8, p1: u8, p2: u8) -> usize {
         _ => usize::from((CTX_LUT2.0[usize::from(p1)] << 3) | CTX_LUT2.0[usize::from(p2)]),
     }
 }
-
 #[inline]
 fn ferment_at(buf: &mut [u8], pos: usize) -> usize {
     if pos >= buf.len() {
@@ -380,7 +350,6 @@ fn ferment_at(buf: &mut [u8], pos: usize) -> usize {
         3
     }
 }
-
 #[cold]
 fn apply_dict_transform(word: &[u8], transform_id: usize, out: &mut [u8; 64]) -> Result<usize, CE> {
     let desc = *TRANSFORMS.get(transform_id).ok_or(CE::InvalidData)?;
@@ -419,20 +388,17 @@ fn apply_dict_transform(word: &[u8], transform_id: usize, out: &mut [u8; 64]) ->
     len += suffix.len();
     Ok(len)
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BrReadErr {
     NeedMore,
     Codec(CE),
 }
-
 impl From<CE> for BrReadErr {
     #[inline(always)]
     fn from(e: CE) -> Self {
         Self::Codec(e)
     }
 }
-
 #[derive(Clone, Debug)]
 struct BitBuf {
     buf: Vec<u8>,
@@ -440,18 +406,15 @@ struct BitBuf {
     bits: u64,
     nbits: u8,
 }
-
 impl BitBuf {
     const fn new() -> Self {
         Self { buf: Vec::new(), byte_pos: 0, bits: 0, nbits: 0 }
     }
-
     fn reset(&mut self) {
         self.buf.clear();
         (self.byte_pos, self.bits, self.nbits) = (0, 0, 0);
     }
 }
-
 /// Zero-copy borrowed LSB bit reader over either the caller's `input` slice or the persistent spill buffer.
 struct BitReader<'a> {
     src: &'a [u8],
@@ -459,28 +422,23 @@ struct BitReader<'a> {
     bits: u64,
     nbits: u8,
 }
-
 impl<'a> BitReader<'a> {
     #[inline(always)]
     const fn new(src: &'a [u8], byte_pos: usize, bits: u64, nbits: u8) -> Self {
         Self { src, byte_pos, bits, nbits }
     }
-
     #[inline(always)]
     const fn save(&self) -> (usize, u64, u8) {
         (self.byte_pos, self.bits, self.nbits)
     }
-
     #[inline(always)]
     fn restore(&mut self, saved: (usize, u64, u8)) {
         (self.byte_pos, self.bits, self.nbits) = saved;
     }
-
     #[inline(always)]
     fn bytes_unread(&self) -> usize {
         self.src.len().saturating_sub(self.byte_pos) + usize::from(self.nbits >> 3)
     }
-
     #[inline(always)]
     fn rewind_unused_bytes(&mut self) {
         let whole = usize::from(self.nbits >> 3);
@@ -490,7 +448,6 @@ impl<'a> BitReader<'a> {
             self.bits &= (1u64 << self.nbits) - 1;
         }
     }
-
     #[inline(always)]
     fn refill(&mut self) {
         if self.nbits <= 56 {
@@ -510,7 +467,6 @@ impl<'a> BitReader<'a> {
             }
         }
     }
-
     #[inline(always)]
     fn read_bits(&mut self, nbits: u8) -> Result<u32, BrReadErr> {
         if nbits == 0 {
@@ -528,7 +484,6 @@ impl<'a> BitReader<'a> {
         self.nbits -= nbits;
         Ok(val)
     }
-
     fn align_to_byte_zero(&mut self) -> Result<(), BrReadErr> {
         let rem = self.nbits & 7;
         if rem != 0 {
@@ -541,7 +496,6 @@ impl<'a> BitReader<'a> {
         Ok(())
     }
 }
-
 /// Two-level compact 16-bit canonical LSB-first Huffman table for RFC 7932 prefix codes (up to 15-bit codes, up to 704 symbols).
 ///
 /// Entry encoding (`u16`):
@@ -554,18 +508,15 @@ struct PrefixTree {
     fast_mask: usize,
     single_sym: Option<u16>,
 }
-
 impl PrefixTree {
     const fn empty() -> Self {
         Self { fast: Vec::new(), sub: Vec::new(), fast_mask: 0, single_sym: None }
     }
-
     #[inline]
     fn set_single(&mut self, sym: u16) {
         self.fast_mask = 0;
         self.single_sym = Some(sym);
     }
-
     fn build_simple_into(&mut self, syms: &[u16; 4], n: usize, tree_select: u32) {
         self.single_sym = None;
         self.sub.clear();
@@ -609,7 +560,6 @@ impl PrefixTree {
             }
         }
     }
-
     #[inline(always)]
     fn fill_fast(fast: &mut [u16], entry: u16, l: usize, rev: u16) {
         let (step, mut p, len) = (1usize << l, usize::from(rev), fast.len());
@@ -623,7 +573,6 @@ impl PrefixTree {
             p += step;
         }
     }
-
     fn build_from_lengths_into(&mut self, lengths: &[u8]) -> Result<(), CE> {
         let mut counts = [0u16; 16];
         let mut max_bits = 0u8;
@@ -654,14 +603,12 @@ impl PrefixTree {
             bail_if!(left < 0, CE::InvalidData);
         }
         bail_if!(left != 0, CE::InvalidData);
-
         let mut next_code = [0u16; 16];
         let mut code = 0u16;
         for b in 1..=usize::from(max_bits) {
             next_code[b] = code;
             code = code.wrapping_add(counts[b]) << 1;
         }
-
         let fast_bits = usize::from(max_bits).min(BR_FAST_BITS);
         let fast_size = 1usize << fast_bits;
         if self.fast.len() < fast_size {
@@ -670,7 +617,6 @@ impl PrefixTree {
         self.fast_mask = fast_size - 1;
         self.sub.clear();
         self.single_sym = None;
-
         if usize::from(max_bits) <= BR_FAST_BITS {
             // Complete prefix code (`left == 0`) with max_bits <= BR_FAST_BITS overwrites every slot in `0..fast_size`.
             let fast = &mut self.fast[..fast_size];
@@ -691,7 +637,6 @@ impl PrefixTree {
             }
             return Ok(());
         }
-
         let mut long_next_code = next_code;
         self.fast[..fast_size].fill(0);
         let _ = super::for_each_nonzero_len(lengths, |sym, len| {
@@ -706,7 +651,6 @@ impl PrefixTree {
             }
             Ok(())
         });
-
         super::for_each_nonzero_len(lengths, |sym, len| {
             let l = usize::from(len);
             let rev = bit_rev_u16(long_next_code[l], len);
@@ -737,7 +681,6 @@ impl PrefixTree {
             Ok(())
         })
     }
-
     #[inline(always)]
     fn decode(&self, br: &mut BitReader<'_>) -> Result<u16, BrReadErr> {
         if let Some(sym) = self.single_sym {
@@ -769,7 +712,6 @@ impl PrefixTree {
         Ok(entry & 0x07FF)
     }
 }
-
 /// Incremental/resumable RFC 7932 §3.5 prefix-code parser (zero rollback across `NeedMore`).
 #[derive(Clone, Debug)]
 enum PrefixCodeParser {
@@ -780,13 +722,11 @@ enum PrefixCodeParser {
     ComplexClLens { alphabet_size: usize, idx: usize, cl_lens: [u8; 18], space: i32, num_cl_syms: usize, single_cl: u8 },
     ComplexSymLens { alphabet_size: usize, sym: usize, prev_len: u8, repeat: usize, repeat_code_len: u8, sym_space: i32, pending_code: Option<u16> },
 }
-
 impl PrefixCodeParser {
     #[inline]
     const fn new(alphabet_size: usize) -> Self {
         Self::HSkip { alphabet_size }
     }
-
     fn step(&mut self, br: &mut BitReader<'_>, out: &mut PrefixTree, scratch_lens: &mut Vec<u8>, scratch_cl_tree: &mut PrefixTree) -> Result<(), BrReadErr> {
         loop {
             match self {
@@ -980,7 +920,6 @@ impl PrefixCodeParser {
         }
     }
 }
-
 fn read_nbltypes_or_ntrees(br: &mut BitReader<'_>) -> Result<usize, BrReadErr> {
     let saved = br.save();
     let res = (|| -> Result<usize, BrReadErr> {
@@ -999,7 +938,6 @@ fn read_nbltypes_or_ntrees(br: &mut BitReader<'_>) -> Result<usize, BrReadErr> {
     }
     res
 }
-
 fn read_block_len(br: &mut BitReader<'_>, tree: &PrefixTree) -> Result<u32, BrReadErr> {
     let saved = br.save();
     let res = (|| -> Result<u32, BrReadErr> {
@@ -1015,7 +953,6 @@ fn read_block_len(br: &mut BitReader<'_>, tree: &PrefixTree) -> Result<u32, BrRe
     }
     res
 }
-
 /// Incremental/resumable RFC 7932 §7.3 context-map parser (zero rollback across `NeedMore`).
 #[derive(Clone, Debug)]
 enum ContextMapParser {
@@ -1025,13 +962,11 @@ enum ContextMapParser {
     DecodeEntries { map_size: usize, num_trees: usize, max_rle: usize, tree: PrefixTree, pending_rle_sym: Option<usize> },
     ReadImtf,
 }
-
 impl ContextMapParser {
     #[inline]
     const fn new(map_size: usize, num_trees: usize) -> Self {
         Self::Init { map_size, num_trees }
     }
-
     fn step(&mut self, br: &mut BitReader<'_>, out: &mut Vec<u8>, scratch_lens: &mut Vec<u8>, scratch_cl_tree: &mut PrefixTree) -> Result<(), BrReadErr> {
         loop {
             match self {
@@ -1099,7 +1034,6 @@ impl ContextMapParser {
         }
     }
 }
-
 #[inline]
 fn apply_inverse_mtf(out: &mut [u8]) {
     let mut mtf = [0u8; 256];
@@ -1116,7 +1050,6 @@ fn apply_inverse_mtf(out: &mut [u8]) {
         }
     }
 }
-
 #[derive(Clone, Debug)]
 enum BlockTrackHeaderParser {
     NBlTypes,
@@ -1124,7 +1057,6 @@ enum BlockTrackHeaderParser {
     LenTree(PrefixCodeParser),
     InitLen,
 }
-
 #[derive(Clone, Debug)]
 struct BlockTrack {
     num_types: usize,
@@ -1134,17 +1066,14 @@ struct BlockTrack {
     type_tree: PrefixTree,
     len_tree: PrefixTree,
 }
-
 impl BlockTrack {
     const fn new() -> Self {
         Self { num_types: 1, cur_type: 0, prev_type: 1, rem_len: 1 << 24, type_tree: PrefixTree::empty(), len_tree: PrefixTree::empty() }
     }
-
     #[inline(always)]
     fn reset_single(&mut self) {
         (self.num_types, self.cur_type, self.prev_type, self.rem_len) = (1, 0, 1, 1 << 24);
     }
-
     fn step_header(&mut self, parser: &mut BlockTrackHeaderParser, br: &mut BitReader<'_>, scratch_lens: &mut Vec<u8>, scratch_cl_tree: &mut PrefixTree) -> Result<(), BrReadErr> {
         loop {
             match parser {
@@ -1175,7 +1104,6 @@ impl BlockTrack {
             }
         }
     }
-
     #[cold]
     fn switch_block(&mut self, br: &mut BitReader<'_>) -> Result<(), BrReadErr> {
         let saved = br.save();
@@ -1215,7 +1143,6 @@ impl BlockTrack {
         Ok(())
     }
 }
-
 /// Incremental/resumable compressed meta-block header parser (eliminates quadratic rollback DoS).
 #[derive(Clone, Debug)]
 enum CompressedHeaderPhase {
@@ -1232,19 +1159,16 @@ enum CompressedHeaderPhase {
     TreesI { ntrees_d: usize, parser: PrefixCodeParser },
     TreesD { ntrees_d: usize, dist_alpha: usize, parser: PrefixCodeParser },
 }
-
 #[derive(Clone, Debug)]
 struct CompressedHeaderParser {
     phase: CompressedHeaderPhase,
     bytes_consumed: usize,
 }
-
 impl CompressedHeaderParser {
     const fn new() -> Self {
         Self { phase: CompressedHeaderPhase::BlkL(BlockTrackHeaderParser::NBlTypes), bytes_consumed: 0 }
     }
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BrDecState {
     StreamHeader,
@@ -1260,7 +1184,6 @@ enum BrDecState {
     Done,
     Errored(CE),
 }
-
 #[derive(Clone, Debug)]
 struct BrotliDecInner {
     br: BitBuf,
@@ -1301,7 +1224,6 @@ struct BrotliDecInner {
     dict_len: usize,
     dict: Option<BrotliSharedDictionary>,
 }
-
 impl BrotliDecInner {
     fn new() -> Self {
         Self {
@@ -1342,14 +1264,12 @@ impl BrotliDecInner {
             dict: None,
         }
     }
-
     fn reset(&mut self) {
         self.br.reset();
         self.ring.reset(0);
         (self.window_size, self.is_last, self.meta_rem, self.skip_rem, self.dist_ring, self.dist_idx, self.prev1, self.prev2) = (0, false, 0, 0, [16, 15, 11, 4], 3, 0, 0);
         (self.hdr_parser, self.insert_rem, self.copy_len, self.use_dist0, self.copy_dist, self.dict_pos, self.dict_len) = (CompressedHeaderParser::new(), 0, 0, false, 0, 0, 0);
     }
-
     fn start_compressed_header(&mut self) {
         self.hdr_parser = CompressedHeaderParser::new();
         self.ctx_modes.clear();
@@ -1357,13 +1277,11 @@ impl BrotliDecInner {
         self.trees_i_len = 0;
         self.trees_d_len = 0;
     }
-
     #[inline(always)]
     fn push_dist_ring(&mut self, dist: usize) {
         self.dist_idx = (self.dist_idx + 1) & 3;
         self.dist_ring[self.dist_idx] = dist;
     }
-
     fn parse_wbits(&mut self, br: &mut BitReader<'_>, max_window_bytes: usize) -> Result<(), BrReadErr> {
         let saved = br.save();
         let wbits = (|| -> Result<u32, BrReadErr> {
@@ -1399,7 +1317,6 @@ impl BrotliDecInner {
             }
         }
     }
-
     fn parse_meta_header(&mut self, br: &mut BitReader<'_>) -> Result<BrDecState, BrReadErr> {
         let saved = br.save();
         let res = (|| -> Result<BrDecState, BrReadErr> {
@@ -1446,7 +1363,6 @@ impl BrotliDecInner {
         }
         res
     }
-
     #[inline]
     fn prepare_trees(trees: &mut Vec<PrefixTree>, len: &mut usize, target: usize) {
         *len = 0;
@@ -1454,32 +1370,49 @@ impl BrotliDecInner {
             trees.resize_with(target, PrefixTree::empty);
         }
     }
-
+    #[inline]
+    fn start_trees_l_phase(&mut self, ntrees_l: usize, ntrees_d: usize) {
+        Self::prepare_trees(&mut self.trees_l, &mut self.trees_l_len, ntrees_l);
+        self.hdr_parser.phase = CompressedHeaderPhase::TreesL { ntrees_l, ntrees_d, parser: PrefixCodeParser::new(256) };
+    }
+    #[inline(always)]
+    fn try_consume_single_tree_header_bits(&mut self, br: &mut BitReader<'_>) -> Option<u8> {
+        if br.nbits < 13 {
+            br.refill();
+        }
+        if br.nbits < 13 || (br.bits & 0x1807) != 0 {
+            return None;
+        }
+        let bits = br.bits;
+        br.bits >>= 13;
+        br.nbits -= 13;
+        let npostfix = ((bits >> 3) & 0x3) as u8;
+        self.npostfix = npostfix;
+        self.ndirect = (((bits >> 5) & 0xF) as usize) << npostfix;
+        Some(((bits >> 9) & 0x3) as u8)
+    }
+    #[inline(always)]
+    fn copy_uncompressed_bytes(&mut self, br: &mut BitReader<'_>, output: &mut [u8], out_pos: &mut usize, take: usize) {
+        let src = &br.src[br.byte_pos..br.byte_pos + take];
+        output[*out_pos..*out_pos + take].copy_from_slice(src);
+        self.update_prev(src);
+        (br.byte_pos, *out_pos, self.meta_rem) = (br.byte_pos + take, *out_pos + take, self.meta_rem - take);
+    }
     fn parse_compressed_header(&mut self, br: &mut BitReader<'_>) -> Result<(), BrReadErr> {
         let start_pos = br.byte_pos;
-        if matches!(self.hdr_parser.phase, CompressedHeaderPhase::BlkL(BlockTrackHeaderParser::NBlTypes)) {
-            br.refill();
-            if br.nbits >= 13 {
-                let bits = br.bits;
-                if (bits & 0x1807) == 0 {
-                    br.bits >>= 13;
-                    br.nbits -= 13;
-                    for blk in [&mut self.blk_l, &mut self.blk_i, &mut self.blk_d] {
-                        blk.reset_single();
-                    }
-                    let npostfix = ((bits >> 3) & 0x3) as u8;
-                    self.npostfix = npostfix;
-                    self.ndirect = (((bits >> 5) & 0xF) as usize) << npostfix;
-                    self.ctx_modes.clear();
-                    self.ctx_modes.push(((bits >> 9) & 0x3) as u8);
-                    self.cmap_l.clear();
-                    self.cmap_l.resize(64, 0);
-                    self.cmap_d.clear();
-                    self.cmap_d.resize(4, 0);
-                    Self::prepare_trees(&mut self.trees_l, &mut self.trees_l_len, 1);
-                    self.hdr_parser.phase = CompressedHeaderPhase::TreesL { ntrees_l: 1, ntrees_d: 1, parser: PrefixCodeParser::new(256) };
-                }
+        if matches!(self.hdr_parser.phase, CompressedHeaderPhase::BlkL(BlockTrackHeaderParser::NBlTypes))
+            && let Some(ctx_mode) = self.try_consume_single_tree_header_bits(br)
+        {
+            for blk in [&mut self.blk_l, &mut self.blk_i, &mut self.blk_d] {
+                blk.reset_single();
             }
+            self.ctx_modes.clear();
+            self.ctx_modes.push(ctx_mode);
+            self.cmap_l.clear();
+            self.cmap_l.resize(64, 0);
+            self.cmap_d.clear();
+            self.cmap_d.resize(4, 0);
+            self.start_trees_l_phase(1, 1);
         }
         let res = (|| -> Result<(), BrReadErr> {
             loop {
@@ -1538,8 +1471,7 @@ impl BrotliDecInner {
                         if ntrees_d <= 1 {
                             self.cmap_d.clear();
                             self.cmap_d.resize(self.blk_d.num_types * 4, 0);
-                            Self::prepare_trees(&mut self.trees_l, &mut self.trees_l_len, ntl);
-                            self.hdr_parser.phase = CompressedHeaderPhase::TreesL { ntrees_l: ntl, ntrees_d, parser: PrefixCodeParser::new(256) };
+                            self.start_trees_l_phase(ntl, ntrees_d);
                         } else {
                             self.hdr_parser.phase = CompressedHeaderPhase::CmapD { ntrees_l: ntl, ntrees_d, parser: Box::new(ContextMapParser::new(self.blk_d.num_types * 4, ntrees_d)) };
                         }
@@ -1547,8 +1479,7 @@ impl BrotliDecInner {
                     CompressedHeaderPhase::CmapD { ntrees_l, ntrees_d, parser } => {
                         let (ntl, ntd) = (*ntrees_l, *ntrees_d);
                         parser.step(br, &mut self.cmap_d, &mut self.scratch_lens, &mut self.scratch_cl_tree)?;
-                        Self::prepare_trees(&mut self.trees_l, &mut self.trees_l_len, ntl);
-                        self.hdr_parser.phase = CompressedHeaderPhase::TreesL { ntrees_l: ntl, ntrees_d: ntd, parser: PrefixCodeParser::new(256) };
+                        self.start_trees_l_phase(ntl, ntd);
                     }
                     CompressedHeaderPhase::TreesL { ntrees_l, ntrees_d, parser } => {
                         let (ntl, ntd) = (*ntrees_l, *ntrees_d);
@@ -1578,7 +1509,6 @@ impl BrotliDecInner {
         }
         res
     }
-
     fn step_prefix_trees(
         br: &mut BitReader<'_>, trees: &mut [PrefixTree], done: &mut usize, alphabet: usize, parser: &mut PrefixCodeParser, scratch_lens: &mut Vec<u8>, scratch_cl_tree: &mut PrefixTree,
     ) -> Result<(), BrReadErr> {
@@ -1591,7 +1521,6 @@ impl BrotliDecInner {
         }
         Ok(())
     }
-
     #[inline(always)]
     fn decode_br_dist_code(br: &mut BitReader<'_>, dcode: usize, ndirect: usize, npostfix: u8, dist_ring: &[usize; 4], dist_idx: usize) -> Result<(usize, bool), BrReadErr> {
         if dcode < 16 {
@@ -1616,7 +1545,6 @@ impl BrotliDecInner {
             Ok((((offset + extra) << usize::from(npostfix)) + lcode + ndirect + 1, true))
         }
     }
-
     #[inline(always)]
     fn decode_iac_codes(br: &mut BitReader<'_>, iac: usize) -> Result<(usize, usize, bool), BrReadErr> {
         let group = iac >> 6;
@@ -1629,7 +1557,6 @@ impl BrotliDecInner {
         let copy_len = (u32::from(COPY_BASE[copy_code]) + br.read_bits(COPY_EXTRA[copy_code])?) as usize;
         Ok((ins_len, copy_len, group < 2))
     }
-
     #[inline(always)]
     fn decode_next_cmd(&mut self, br: &mut BitReader<'_>) -> Result<(), BrReadErr> {
         let saved = br.save();
@@ -1655,7 +1582,6 @@ impl BrotliDecInner {
         }
         res
     }
-
     #[inline(always)]
     fn decode_next_dist(&mut self, br: &mut BitReader<'_>, max_dist: usize) -> Result<usize, BrReadErr> {
         if self.use_dist0 {
@@ -1686,7 +1612,6 @@ impl BrotliDecInner {
         }
         res
     }
-
     #[inline(always)]
     fn update_prev(&mut self, slice: &[u8]) {
         let n = slice.len();
@@ -1696,19 +1621,16 @@ impl BrotliDecInner {
             (self.prev2, self.prev1) = (self.prev1, slice[0]);
         }
     }
-
     #[inline(always)]
     fn max_back_dist(&self, out_pos: usize) -> usize {
         let frame_avail = self.ring.total_written.saturating_add(out_pos as u64);
         let avail = if let Some(ref d) = self.dict { frame_avail.saturating_add(d.as_bytes().len() as u64) } else { frame_avail };
         avail.min(self.window_size as u64) as usize
     }
-
     #[inline(always)]
     fn copy_match_out(ring: &RingWindow, dict: &[u8], out_pos: usize, dist: usize, len: usize, output: &mut [u8]) {
         super::copy_match_with_dict(ring, dict, 0, out_pos, dist, len, output);
     }
-
     #[inline]
     fn decode_literals_single(&mut self, br: &mut BitReader<'_>, output: &mut [u8], out_pos: &mut usize) -> Result<bool, BrReadErr> {
         let avail_out = output.len() - *out_pos;
@@ -1757,7 +1679,6 @@ impl BrotliDecInner {
         }
         Ok(self.insert_rem == 0)
     }
-
     #[inline]
     fn decode_literals_multi(&mut self, br: &mut BitReader<'_>, output: &mut [u8], out_pos: &mut usize) -> Result<bool, BrReadErr> {
         // Multi-tree context-modeled literals: hoist block-type state and cmap row across the run.
@@ -1826,7 +1747,6 @@ impl BrotliDecInner {
         }
         Ok(true)
     }
-
     #[inline]
     fn decode_literals_fast(&mut self, br: &mut BitReader<'_>, output: &mut [u8], out_pos: &mut usize) -> Result<bool, BrReadErr> {
         if self.blk_l.num_types == 1 && self.trees_l_len == 1 {
@@ -1839,7 +1759,6 @@ impl BrotliDecInner {
         }
         self.decode_literals_multi(br, output, out_pos)
     }
-
     #[inline]
     fn run_compressed_loop(&mut self, br: &mut BitReader<'_>, output: &mut [u8], out_pos: &mut usize) -> Result<(BrDecState, bool), CE> {
         if self.blk_l.num_types == 1 && self.trees_l_len == 1 {
@@ -1852,7 +1771,6 @@ impl BrotliDecInner {
         }
         self.run_compressed_loop_impl::<false>(br, output, out_pos)
     }
-
     #[inline]
     fn run_compressed_loop_impl<const SINGLE_TREE: bool>(&mut self, br: &mut BitReader<'_>, output: &mut [u8], out_pos: &mut usize) -> Result<(BrDecState, bool), CE> {
         while self.meta_rem > 0 {
@@ -1862,7 +1780,6 @@ impl BrotliDecInner {
                 Err(BrReadErr::NeedMore) => return Ok((BrDecState::CompressedCmd, true)),
                 Err(BrReadErr::Codec(e)) => return Err(e),
             }
-
             // 2. Decode literals
             if self.insert_rem > 0 {
                 let lit_res = if SINGLE_TREE { self.decode_literals_single(br, output, out_pos) } else { self.decode_literals_multi(br, output, out_pos) };
@@ -1876,7 +1793,6 @@ impl BrotliDecInner {
                     return Ok((BrDecState::CompressedCmd, false));
                 }
             }
-
             // 3. Decode distance
             let max_dist = self.max_back_dist(*out_pos);
             let dist = match self.decode_next_dist(br, max_dist) {
@@ -1884,66 +1800,50 @@ impl BrotliDecInner {
                 Err(BrReadErr::NeedMore) => return Ok((BrDecState::CompressedDist, true)),
                 Err(BrReadErr::Codec(e)) => return Err(e),
             };
-
             // 4. Execute copy or static dictionary word
+            let avail_out = output.len() - *out_pos;
             if dist <= max_dist {
                 let clen = self.copy_len;
                 bail_if!(clen > self.meta_rem, CE::InvalidData);
-                let avail_out = output.len() - *out_pos;
-                let dict_bytes = self.dict.as_ref().map_or(&[][..], BrotliSharedDictionary::as_bytes);
-                if clen <= avail_out {
-                    if clen > 0 {
-                        Self::copy_match_out(&self.ring, dict_bytes, *out_pos, dist, clen, output);
-                        if !SINGLE_TREE {
-                            self.update_prev(&output[*out_pos..*out_pos + clen]);
-                        }
-                        *out_pos += clen;
-                        self.meta_rem -= clen;
-                    }
-                    self.copy_len = 0;
-                    continue;
-                }
-                if avail_out > 0 {
-                    Self::copy_match_out(&self.ring, dict_bytes, *out_pos, dist, avail_out, output);
+                let take = clen.min(avail_out);
+                if take > 0 {
+                    let dict_bytes = self.dict.as_ref().map_or(&[][..], BrotliSharedDictionary::as_bytes);
+                    Self::copy_match_out(&self.ring, dict_bytes, *out_pos, dist, take, output);
                     if !SINGLE_TREE {
-                        self.update_prev(&output[*out_pos..*out_pos + avail_out]);
+                        self.update_prev(&output[*out_pos..*out_pos + take]);
                     }
-                    *out_pos += avail_out;
-                    self.copy_len = clen - avail_out;
-                    self.meta_rem -= avail_out;
+                    *out_pos += take;
+                    self.meta_rem -= take;
+                }
+                self.copy_len = clen - take;
+                if self.copy_len == 0 {
+                    continue;
                 }
                 self.copy_dist = dist;
                 return Ok((BrDecState::CompressedCopy, false));
             } else {
                 let mut tmp = [0u8; 64];
                 let tlen = Self::resolve_dict_word(dist, max_dist, self.copy_len, self.meta_rem, &mut tmp)?;
-                let avail_out = output.len() - *out_pos;
-                if tlen <= avail_out {
-                    output[*out_pos..*out_pos + tlen].copy_from_slice(&tmp[..tlen]);
+                let take = tlen.min(avail_out);
+                if take > 0 {
+                    output[*out_pos..*out_pos + take].copy_from_slice(&tmp[..take]);
                     if !SINGLE_TREE {
-                        self.update_prev(&output[*out_pos..*out_pos + tlen]);
+                        self.update_prev(&output[*out_pos..*out_pos + take]);
                     }
-                    *out_pos += tlen;
-                    self.meta_rem -= tlen;
+                    *out_pos += take;
+                    self.meta_rem -= take;
+                }
+                if take == tlen {
                     continue;
                 }
-                if avail_out > 0 {
-                    output[*out_pos..*out_pos + avail_out].copy_from_slice(&tmp[..avail_out]);
-                    if !SINGLE_TREE {
-                        self.update_prev(&output[*out_pos..*out_pos + avail_out]);
-                    }
-                    *out_pos += avail_out;
-                    self.meta_rem -= avail_out;
-                }
                 self.dict_buf = tmp;
-                self.dict_pos = avail_out;
+                self.dict_pos = take;
                 self.dict_len = tlen;
                 return Ok((BrDecState::CompressedDictEmit, false));
             }
         }
         Ok((BrDecState::CompressedCmd, false))
     }
-
     #[cold]
     #[inline(never)]
     fn resolve_dict_word(dist: usize, max_dist: usize, clen: usize, meta_rem: usize, tmp: &mut [u8; 64]) -> Result<usize, CE> {
@@ -1959,7 +1859,6 @@ impl BrotliDecInner {
         bail_if!(tlen > meta_rem, CE::InvalidData);
         Ok(tlen)
     }
-
     #[inline(always)]
     fn decode_fast_literals_4x(br: &mut BitReader<'_>, fast: &[u16], fast_mask: usize, dst: &mut [u8]) -> usize {
         let mut p = 0usize;
@@ -2001,7 +1900,6 @@ impl BrotliDecInner {
         br.nbits = nbits;
         p
     }
-
     #[inline]
     fn run_compressed_oneshot_single(&mut self, br: &mut BitReader<'_>, output: &mut [u8], out_pos: &mut usize) -> Result<(), BrReadErr> {
         let mut op = *out_pos;
@@ -2018,14 +1916,12 @@ impl BrotliDecInner {
         let l_has_fast = !tree_l.fast.is_empty();
         let l_fast = tree_l.fast.as_slice();
         let l_fast_mask = tree_l.fast_mask;
-
         while meta_rem > 0 {
             if br.nbits < 48 {
                 br.refill();
             }
             let iac = usize::from(tree_i.decode(br)?);
             let (ins_len, copy_len, use_dist0) = Self::decode_iac_codes(br, iac)?;
-
             if ins_len > 0 {
                 if ins_len > meta_rem {
                     return Err(BrReadErr::Codec(CE::InvalidData));
@@ -2053,7 +1949,6 @@ impl BrotliDecInner {
                     break;
                 }
             }
-
             let max_dist = op.min(win_size);
             let dist = if use_dist0 {
                 dist_ring[dist_idx]
@@ -2069,7 +1964,6 @@ impl BrotliDecInner {
                 }
                 d
             };
-
             if dist <= max_dist {
                 if copy_len > meta_rem {
                     return Err(BrReadErr::Codec(CE::InvalidData));
@@ -2097,7 +1991,6 @@ impl BrotliDecInner {
         }
         Ok(())
     }
-
     #[inline(always)]
     fn finish_oneshot(state: &mut BrDecState, br: &BitReader<'_>) -> Result<bool, BrReadErr> {
         if br.bytes_unread() > 0 {
@@ -2106,7 +1999,6 @@ impl BrotliDecInner {
         *state = BrDecState::Done;
         Ok(true)
     }
-
     #[inline(always)]
     fn decode_prefix_tree_oneshot(br: &mut BitReader<'_>, alphabet: usize, out: &mut PrefixTree, scratch_lens: &mut Vec<u8>, scratch_cl_tree: &mut PrefixTree) -> Result<(), BrReadErr> {
         let sym_bits = (usize::BITS - (alphabet - 1).leading_zeros()) as u8;
@@ -2126,7 +2018,6 @@ impl BrotliDecInner {
         }
         PrefixCodeParser::new(alphabet).step(br, out, scratch_lens, scratch_cl_tree)
     }
-
     #[inline(always)]
     fn finish_block_drive(&self, state: &mut BrDecState, br: &BitReader<'_>) -> Result<Option<DriveStep>, CE> {
         if self.is_last {
@@ -2137,7 +2028,6 @@ impl BrotliDecInner {
         *state = BrDecState::MetaHeader;
         Ok(None)
     }
-
     fn try_decode_oneshot(&mut self, state: &mut BrDecState, br: &mut BitReader<'_>, output: &mut [u8], out_pos: &mut usize, max_window_bytes: usize) -> Result<bool, BrReadErr> {
         self.parse_wbits(br, max_window_bytes)?;
         *state = BrDecState::MetaHeader;
@@ -2168,12 +2058,7 @@ impl BrotliDecInner {
                         return Err(BrReadErr::NeedMore);
                     }
                     let take = self.meta_rem;
-                    let src = &br.src[br.byte_pos..br.byte_pos + take];
-                    output[*out_pos..*out_pos + take].copy_from_slice(src);
-                    self.update_prev(src);
-                    br.byte_pos += take;
-                    *out_pos += take;
-                    self.meta_rem = 0;
+                    self.copy_uncompressed_bytes(br, output, out_pos, take);
                     if self.is_last {
                         return Self::finish_oneshot(state, br);
                     }
@@ -2185,16 +2070,8 @@ impl BrotliDecInner {
                         return Ok(false);
                     }
                     // Fast single-block-type, single-tree header path (13 bits: 3x nbltypes=1, npostfix, ndirect, ctx_mode, ntrees_l=1, ntrees_d=1).
-                    if br.nbits < 13 {
-                        br.refill();
-                    }
-                    if br.nbits >= 13 && (br.bits & 0x1807) == 0 {
-                        let bits = br.bits;
-                        br.bits >>= 13;
-                        br.nbits -= 13;
+                    if self.try_consume_single_tree_header_bits(br).is_some() {
                         (self.blk_l.num_types, self.blk_i.num_types, self.blk_d.num_types) = (1, 1, 1);
-                        self.npostfix = ((bits >> 3) & 3) as u8;
-                        self.ndirect = (((bits >> 5) & 15) as usize) << self.npostfix;
                         for (trees, len) in [(&mut self.trees_l, &mut self.trees_l_len), (&mut self.trees_i, &mut self.trees_i_len), (&mut self.trees_d, &mut self.trees_d_len)] {
                             if trees.is_empty() {
                                 trees.push(PrefixTree::empty());
@@ -2238,7 +2115,6 @@ impl BrotliDecInner {
             }
         }
     }
-
     fn drive(&mut self, state: &mut BrDecState, br: &mut BitReader<'_>, output: &mut [u8], out_pos: &mut usize, max_window_bytes: usize) -> Result<DriveStep, CE> {
         let res: Result<DriveStep, BrReadErr> = (|| loop {
             match *state {
@@ -2290,10 +2166,7 @@ impl BrotliDecInner {
                         return Ok(DriveStep::NeedMore);
                     }
                     let take = avail_in.min(self.meta_rem).min(avail_out);
-                    let src = &br.src[br.byte_pos..br.byte_pos + take];
-                    output[*out_pos..*out_pos + take].copy_from_slice(src);
-                    self.update_prev(src);
-                    (br.byte_pos, *out_pos, self.meta_rem) = (br.byte_pos + take, *out_pos + take, self.meta_rem - take);
+                    self.copy_uncompressed_bytes(br, output, out_pos, take);
                 }
                 BrDecState::CompressedHeader => match self.parse_compressed_header(br) {
                     Ok(()) => *state = BrDecState::CompressedCmd,
@@ -2385,14 +2258,12 @@ impl BrotliDecInner {
         }
     }
 }
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DriveStep {
     Done,
     OutFull,
     NeedMore,
 }
-
 /// Pure-Rust, zero-dependency, `no_std` + `alloc` streaming RFC 7932 Brotli decoder
 /// with bounded circular history window and full static dictionary + transform support.
 ///
@@ -2416,31 +2287,25 @@ pub struct BrotliDecoder {
     max_window_bytes: usize,
     inner: Option<Box<BrotliDecInner>>,
 }
-
 const _: () = assert!(core::mem::size_of::<BrotliDecoder>() <= 64);
-
 marbhttp_header_secure::impl_default!(BrotliDecoder => Self::new());
-
 impl BrotliDecoder {
     /// Creates a new streaming RFC 7932 Brotli decoder with the default 16 MiB maximum window.
     #[inline]
     pub fn new() -> Self {
         Self::with_max_window_bytes(DEFAULT_MAX_BROTLI_WINDOW_BYTES)
     }
-
     /// Creates a new streaming RFC 7932 Brotli decoder enforcing `max_window_bytes` as the upper
     /// bound on stream window allocation.
     #[inline]
     pub fn with_max_window_bytes(max_window_bytes: usize) -> Self {
         Self { state: BrDecState::StreamHeader, max_window_bytes, inner: None }
     }
-
     /// Returns the configured maximum history window size in bytes.
     #[inline(always)]
     pub const fn max_window_bytes(&self) -> usize {
         self.max_window_bytes
     }
-
     /// Attaches a reusable [`BrotliSharedDictionary`] for RFC 9842 shared-dictionary decoding.
     #[inline]
     pub fn with_dictionary(mut self, dict: BrotliSharedDictionary) -> Self {
@@ -2448,14 +2313,12 @@ impl BrotliDecoder {
         inner.dict = Some(dict);
         self
     }
-
     /// Returns the attached [`BrotliSharedDictionary`], if any.
     #[inline(always)]
     pub fn dictionary(&self) -> Option<&BrotliSharedDictionary> {
         self.inner.as_deref().and_then(|i| i.dict.as_ref())
     }
 }
-
 impl StreamCodec for BrotliDecoder {
     fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
         if let BrDecState::Errored(e) = self.state {
@@ -2464,12 +2327,10 @@ impl StreamCodec for BrotliDecoder {
         if matches!(self.state, BrDecState::Done) {
             return super::check_done(input);
         }
-
         let max_window_bytes = self.max_window_bytes;
         let mut state = self.state;
         let inner = ensure_boxed(&mut self.inner, BrotliDecInner::new);
         let (mut in_pos, mut out_pos) = (0usize, 0usize);
-
         // Contiguous oneshot fast path: decode complete single-buffer frames directly from `input`
         // without spill-buffer copying or per-command save()/restore() cycles.
         if matches!(state, BrDecState::StreamHeader) && is_eof && inner.br.buf.is_empty() && inner.br.nbits == 0 && inner.dict.is_none() && inner.ring.total_written == 0 {
@@ -2493,7 +2354,6 @@ impl StreamCodec for BrotliDecoder {
                 }
             }
         }
-
         let res: Result<bool, CE> = (|| {
             // If leftover spill bytes exist from a prior streaming boundary, drain them first.
             if inner.br.byte_pos < inner.br.buf.len() {
@@ -2544,7 +2404,6 @@ impl StreamCodec for BrotliDecoder {
                 inner.br.buf.clear();
                 inner.br.byte_pos = 0;
             }
-
             // Zero-copy fast path: read directly from caller `input[in_pos..]`.
             let slice = &input[in_pos..];
             let mut br = BitReader::new(slice, 0, inner.br.bits, inner.br.nbits);
@@ -2571,19 +2430,16 @@ impl StreamCodec for BrotliDecoder {
                 }
             }
         })();
-
         if out_pos > 0 && !matches!(res, Ok(true)) {
             inner.ring.push_slice(&output[..out_pos]);
         }
         self.state = state;
         super::inflate::finish_step(res, is_eof, in_pos, input.len(), out_pos, output.len(), |e| self.state = BrDecState::Errored(e))
     }
-
     #[inline(always)]
     fn is_finished(&self) -> bool {
         matches!(self.state, BrDecState::Done)
     }
-
     fn reset(&mut self) {
         self.state = BrDecState::StreamHeader;
         if let Some(inner) = self.inner.as_deref_mut() {
@@ -2591,30 +2447,25 @@ impl StreamCodec for BrotliDecoder {
         }
     }
 }
-
 // ============================================================================
 // Streaming RFC 7932 Brotli Encoder
 // ============================================================================
-
 const BR_ENC_WIN_SIZE: usize = 65_536 - 16; // WBITS = 16 -> window_size = 65520
 const BR_ENC_BLOCK_MAX: usize = 65_536;
 const BR_ENC_HASH_BITS: usize = 14;
 type BrHashChain = HashChain4<BR_ENC_HASH_BITS, BR_ENC_BLOCK_MAX, BR_ENC_WIN_SIZE, 16_384>;
-
 #[inline(always)]
 fn write_cl_fixed<W: super::BitOut>(bw: &mut LsbBitWriter<'_, W>, len: u8) {
     const LUT: [(u8, u8); 6] = [(0b00, 2), (0b0111, 4), (0b011, 3), (0b10, 2), (0b01, 2), (0b1111, 4)];
     let (code, nb) = LUT[usize::from(len.min(5))];
     bw.put_bits_fast(u32::from(code), nb);
 }
-
 #[derive(Clone, Copy)]
 struct PrefixInfo {
     nz: usize,
     syms: [u16; 4],
     tree_select: u8,
 }
-
 fn write_prefix_code<W: super::BitOut>(bw: &mut LsbBitWriter<'_, W>, lens: &[u8], alphabet_size: usize, info: PrefixInfo, tokens: &mut [(u8, u8, u8)]) {
     let al_bits = if alphabet_size <= 1 { 0u8 } else { (usize::BITS - (alphabet_size - 1).leading_zeros()) as u8 };
     if info.nz == 0 {
@@ -2633,7 +2484,6 @@ fn write_prefix_code<W: super::BitOut>(bw: &mut LsbBitWriter<'_, W>, lens: &[u8]
         }
         return;
     }
-
     // Complex prefix code (hskip = 0)
     bw.put_bits_fast(0, 2);
     // Find last non-zero symbol
@@ -2674,7 +2524,6 @@ fn write_prefix_code<W: super::BitOut>(bw: &mut LsbBitWriter<'_, W>, lens: &[u8]
     build_huff_lengths::<18>(&cl_freqs, 5, &mut cl_lens);
     let mut cl_codes = [0u16; 18];
     build_canonical_codes(&cl_lens, &mut cl_codes);
-
     let mut cl_nz = 0usize;
     for &l in &cl_lens {
         if l > 0 {
@@ -2704,7 +2553,6 @@ fn write_prefix_code<W: super::BitOut>(bw: &mut LsbBitWriter<'_, W>, lens: &[u8]
         }
     }
 }
-
 static INSERT_SMALL_CODE: [u8; 130] = {
     let mut lut = [0u8; 130];
     let mut v = 0usize;
@@ -2718,7 +2566,6 @@ static INSERT_SMALL_CODE: [u8; 130] = {
     }
     lut
 };
-
 static COPY_SMALL_CODE: [u8; 132] = {
     let mut lut = [0u8; 132];
     let mut v = 0usize;
@@ -2733,7 +2580,6 @@ static COPY_SMALL_CODE: [u8; 132] = {
     }
     lut
 };
-
 #[inline(always)]
 fn find_insert_code(ins: usize) -> (usize, u32, u8) {
     let code = if ins < 130 {
@@ -2750,7 +2596,6 @@ fn find_insert_code(ins: usize) -> (usize, u32, u8) {
     };
     (code, (ins - INSERT_BASE[code] as usize) as u32, INSERT_EXTRA[code])
 }
-
 #[inline(always)]
 fn find_copy_code(copy: usize) -> (usize, u32, u8) {
     let adj = copy - 2;
@@ -2762,7 +2607,6 @@ fn find_copy_code(copy: usize) -> (usize, u32, u8) {
     };
     (code, (copy - COPY_BASE[code] as usize) as u32, COPY_EXTRA[code])
 }
-
 #[inline]
 fn combine_iac(ins_code: usize, copy_code: usize) -> u16 {
     let ins_grp = ins_code >> 3;
@@ -2781,7 +2625,6 @@ fn combine_iac(ins_code: usize, copy_code: usize) -> u16 {
     };
     ((group << 6) | ((ins_code & 7) << 3) | (copy_code & 7)) as u16
 }
-
 #[inline]
 fn encode_br_distance(dist: usize) -> (u8, u16, u8) {
     // NPOSTFIX = 0, NDIRECT = 0: dcode >= 16 (max 45 for dist <= 65_520)
@@ -2794,9 +2637,7 @@ fn encode_br_distance(dist: usize) -> (u8, u16, u8) {
     let extra = (dist - base) as u16;
     (dcode as u8, extra, nb as u8)
 }
-
 const NO_DCODE: u8 = u8::MAX;
-
 #[inline(always)]
 fn encode_br_distance_with_ring(dist: usize, ins_code: usize, copy_code: usize, last_dist: &mut [usize; 4]) -> (u16, u8, u16, u8) {
     if dist == last_dist[0] {
@@ -2851,7 +2692,6 @@ fn encode_br_distance_with_ring(dist: usize, ins_code: usize, copy_code: usize, 
         (iac, dcode, dist_ex, dist_nb)
     }
 }
-
 #[derive(Clone, Copy, Debug)]
 struct BrCmd {
     lit_start: u32,
@@ -2866,9 +2706,7 @@ struct BrCmd {
     copy_nb: u8,
     dist_nb: u8,
 }
-
 const _: () = assert!(core::mem::size_of::<BrCmd>() == 20);
-
 #[inline(always)]
 fn push_br_match_cmd(cmds: &mut Vec<BrCmd>, anchor: usize, pos: usize, copy_len: usize, dist: usize, last_dist: &mut [usize; 4]) {
     let ins_len = pos - anchor;
@@ -2877,7 +2715,6 @@ fn push_br_match_cmd(cmds: &mut Vec<BrCmd>, anchor: usize, pos: usize, copy_len:
     let (iac, dcode, dist_ex, dist_nb) = encode_br_distance_with_ring(dist, ins_c, copy_c, last_dist);
     cmds.push(BrCmd { lit_start: anchor as u32, ins_len: ins_len as u32, iac, ins_ex: ins_ex as u16, copy_ex: copy_ex as u16, dist_ex, dcode, ins_nb, copy_nb, dist_nb });
 }
-
 /// Single contiguous heap-allocated scratch buffer for Brotli Huffman tree building and context modeling.
 #[derive(Clone, Debug)]
 struct BrotliHuffScratch {
@@ -2897,7 +2734,6 @@ struct BrotliHuffScratch {
     huff_syms: [u16; 704],
     rle_tokens: [(u8, u8, u8); 704],
 }
-
 impl BrotliHuffScratch {
     #[cold]
     fn new() -> Self {
@@ -2920,7 +2756,6 @@ impl BrotliHuffScratch {
         }
     }
 }
-
 /// Compact open-addressed index over RFC 7932 static dictionary words (lengths 4..=12).
 ///
 /// Each non-zero slot packs `(clen << 11) | word_idx` (`clen in 4..=12`, `word_idx < 2048`).
@@ -2928,14 +2763,12 @@ impl BrotliHuffScratch {
 struct BrotliStaticDictIndex {
     slots: [u16; 16_384],
 }
-
 impl BrotliStaticDictIndex {
     #[inline(always)]
     const fn hash4_at(b: &[u8], off: usize) -> usize {
         let v = u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]);
         ((v.wrapping_mul(0x1E35_A7BD)) >> 18) as usize
     }
-
     const fn build() -> Self {
         let mut slots = [0u16; 16_384];
         // Insert longest words first so probing prefers longer dictionary matches.
@@ -2963,15 +2796,8 @@ impl BrotliStaticDictIndex {
         }
         Self { slots }
     }
-
-    /// Searches for a static dictionary word match at `slice`, returning `(output_len, dict_clen, word_idx, transform_id)`.
-    #[inline]
-    fn find_match(&self, slice: &[u8]) -> Option<(usize, usize, usize, usize)> {
-        if slice.len() < 4 {
-            return None;
-        }
-        let mut best: Option<(usize, usize, usize, usize)> = None;
-        // 1. Direct match (and trailing space / quote / dot / newline transforms).
+    #[inline(always)]
+    fn probe_slice(&self, slice: &[u8], best: &mut Option<(usize, usize, usize, usize)>, map_match: impl Fn(usize, &[u8]) -> (usize, usize)) {
         let h = Self::hash4_at(slice, 0);
         for probe in 0..8usize {
             let entry = self.slots[(h + probe) & 16_383];
@@ -2985,52 +2811,37 @@ impl BrotliStaticDictIndex {
             let widx = usize::from(entry & 0x07FF);
             let off = DICT_OFFSETS[clen] as usize + widx * clen;
             if DICT_DATA[off..off + clen] == slice[..clen] {
-                let (tlen, tid) = if clen < slice.len() {
-                    match slice[clen] {
-                        b' ' => (clen + 1, 1usize),
-                        b'"' => (clen + 1, 19usize),
-                        b'.' => (clen + 1, 20usize),
-                        b'\n' => (clen + 1, 22usize),
-                        _ => (clen, 0usize),
-                    }
-                } else {
-                    (clen, 0usize)
-                };
+                let (tlen, tid) = map_match(clen, slice);
                 if best.is_none_or(|b| tlen > b.0) {
-                    best = Some((tlen, clen, widx, tid));
+                    *best = Some((tlen, clen, widx, tid));
                 }
             }
         }
+    }
+    /// Searches for a static dictionary word match at `slice`, returning `(output_len, dict_clen, word_idx, transform_id)`.
+    #[inline]
+    fn find_match(&self, slice: &[u8]) -> Option<(usize, usize, usize, usize)> {
+        if slice.len() < 4 {
+            return None;
+        }
+        let mut best = None;
+        // 1. Direct match (and trailing space / quote / dot / newline transforms).
+        self.probe_slice(slice, &mut best, |clen, s| match s.get(clen) {
+            Some(b' ') => (clen + 1, 1),
+            Some(b'"') => (clen + 1, 19),
+            Some(b'.') => (clen + 1, 20),
+            Some(b'\n') => (clen + 1, 22),
+            _ => (clen, 0),
+        });
         // 2. Leading-space match (`" " + word` -> transform 6, or `" " + word + " "` -> transform 2).
         if slice[0] == b' ' && slice.len() >= 5 {
-            let sub = &slice[1..];
-            let hs = Self::hash4_at(sub, 0);
-            for probe in 0..8usize {
-                let entry = self.slots[(hs + probe) & 16_383];
-                if entry == 0 {
-                    break;
-                }
-                let clen = usize::from(entry >> 11);
-                if clen > sub.len() {
-                    continue;
-                }
-                let widx = usize::from(entry & 0x07FF);
-                let off = DICT_OFFSETS[clen] as usize + widx * clen;
-                if DICT_DATA[off..off + clen] == sub[..clen] {
-                    let (tlen, tid) = if clen < sub.len() && sub[clen] == b' ' { (clen + 2, 2usize) } else { (clen + 1, 6usize) };
-                    if best.is_none_or(|b| tlen > b.0) {
-                        best = Some((tlen, clen, widx, tid));
-                    }
-                }
-            }
+            self.probe_slice(&slice[1..], &mut best, |clen, sub| if sub.get(clen) == Some(&b' ') { (clen + 2, 2) } else { (clen + 1, 6) });
         }
         best
     }
 }
-
 /// Compile-time static dictionary lookup index in pure `.rodata` (eliminates per-encoder 32 KiB rebuilds).
 static BROTLI_STATIC_DICT_INDEX: BrotliStaticDictIndex = BrotliStaticDictIndex::build();
-
 #[inline]
 fn count_nz_freqs(freqs: &[u32]) -> PrefixInfo {
     let mut nz = 0usize;
@@ -3045,97 +2856,55 @@ fn count_nz_freqs(freqs: &[u32]) -> PrefixInfo {
     }
     PrefixInfo { nz, syms, tree_select: 0 }
 }
-
 #[inline]
 fn build_huff_for_alphabet(freqs: &[u32], lens: &mut [u8], codes: &mut [u16], huff_a: &mut [u32], huff_syms: &mut [u16]) -> PrefixInfo {
     let info = count_nz_freqs(freqs);
     build_huff_for_alphabet_with_info(info, freqs, lens, codes, huff_a, huff_syms)
 }
-
 #[inline]
 fn build_huff_for_alphabet_with_info(mut info: PrefixInfo, freqs: &[u32], lens: &mut [u8], codes: &mut [u16], huff_a: &mut [u32], huff_syms: &mut [u16]) -> PrefixInfo {
+    let assign = |lens: &mut [u8], codes: &mut [u16], entries: &[(usize, u8, u16)]| {
+        for &(s, l, c) in entries {
+            (lens[s], codes[s]) = (l, c);
+        }
+    };
     match info.nz {
         0 | 1 => info,
         2 => {
-            let (s0, s1) = (usize::from(info.syms[0]), usize::from(info.syms[1]));
-            lens[s0] = 1;
-            lens[s1] = 1;
-            codes[s0] = 0;
-            codes[s1] = 1;
+            assign(lens, codes, &[(usize::from(info.syms[0]), 1, 0), (usize::from(info.syms[1]), 1, 1)]);
             info
         }
         3 => {
             let mut s = [usize::from(info.syms[0]), usize::from(info.syms[1]), usize::from(info.syms[2])];
             // Put highest-frequency symbol at index 0 (length 1), sort remaining two ascending (length 2).
-            let mut best = 0usize;
-            if freqs[s[1]] > freqs[s[best]] {
-                best = 1;
-            }
-            if freqs[s[2]] > freqs[s[best]] {
-                best = 2;
-            }
+            let best = (1..3).fold(0usize, |b, i| if freqs[s[i]] > freqs[s[b]] { i } else { b });
             s.swap(0, best);
             if s[1] > s[2] {
                 s.swap(1, 2);
             }
-            lens[s[0]] = 1;
-            codes[s[0]] = 0;
-            lens[s[1]] = 2;
-            codes[s[1]] = 1;
-            lens[s[2]] = 2;
-            codes[s[2]] = 3;
+            assign(lens, codes, &[(s[0], 1, 0), (s[1], 2, 1), (s[2], 2, 3)]);
             info.syms = [s[0] as u16, s[1] as u16, s[2] as u16, 0];
             info
         }
         4 => {
-            let mut order = [
-                (freqs[usize::from(info.syms[0])], usize::from(info.syms[0])),
-                (freqs[usize::from(info.syms[1])], usize::from(info.syms[1])),
-                (freqs[usize::from(info.syms[2])], usize::from(info.syms[2])),
-                (freqs[usize::from(info.syms[3])], usize::from(info.syms[3])),
-            ];
-            // Sort 4 elements descending by frequency (6-compare sorting network).
-            if order[0].0 < order[1].0 {
-                order.swap(0, 1);
-            }
-            if order[2].0 < order[3].0 {
-                order.swap(2, 3);
-            }
-            if order[0].0 < order[2].0 {
-                order.swap(0, 2);
-            }
-            if order[1].0 < order[3].0 {
-                order.swap(1, 3);
-            }
-            if order[1].0 < order[2].0 {
-                order.swap(1, 2);
+            let mut order = info.syms.map(|sym| (freqs[usize::from(sym)], usize::from(sym)));
+            // Sort 4 elements descending by frequency (5-compare sorting network).
+            for (a, b) in [(0, 1), (2, 3), (0, 2), (1, 3), (1, 2)] {
+                if order[a].0 < order[b].0 {
+                    order.swap(a, b);
+                }
             }
             if order[0].0 > order[2].0.saturating_add(order[3].0) {
-                let s0 = order[0].1;
-                let s1 = order[1].1;
+                let (s0, s1) = (order[0].1, order[1].1);
                 let (a, b) = if order[2].1 < order[3].1 { (order[2].1, order[3].1) } else { (order[3].1, order[2].1) };
-                lens[s0] = 1;
-                codes[s0] = 0;
-                lens[s1] = 2;
-                codes[s1] = 1;
-                lens[a] = 3;
-                codes[a] = 3;
-                lens[b] = 3;
-                codes[b] = 7;
+                assign(lens, codes, &[(s0, 1, 0), (s1, 2, 1), (a, 3, 3), (b, 3, 7)]);
                 info.syms = [s0 as u16, s1 as u16, a as u16, b as u16];
                 info.tree_select = 1;
             } else {
                 // Balanced tree (tree_select = 0): all 4 symbols have length 2, sorted ascending.
-                let mut s = [info.syms[0], info.syms[1], info.syms[2], info.syms[3]];
+                let mut s = info.syms;
                 s.sort_unstable();
-                lens[usize::from(s[0])] = 2;
-                codes[usize::from(s[0])] = 0;
-                lens[usize::from(s[1])] = 2;
-                codes[usize::from(s[1])] = 2;
-                lens[usize::from(s[2])] = 2;
-                codes[usize::from(s[2])] = 1;
-                lens[usize::from(s[3])] = 2;
-                codes[usize::from(s[3])] = 3;
+                assign(lens, codes, &[(usize::from(s[0]), 2, 0), (usize::from(s[1]), 2, 2), (usize::from(s[2]), 2, 1), (usize::from(s[3]), 2, 3)]);
                 info.syms = s;
                 info.tree_select = 0;
             }
@@ -3148,7 +2917,6 @@ fn build_huff_for_alphabet_with_info(mut info: PrefixInfo, freqs: &[u32], lens: 
         }
     }
 }
-
 #[inline(always)]
 fn build_prefix_for_stream(nz: usize, single_sym: Option<u16>, freqs: &[u32], lens: &mut [u8], codes: &mut [u16], huff_a: &mut [u32], huff_syms: &mut [u16]) -> PrefixInfo {
     if nz == 0 {
@@ -3163,7 +2931,6 @@ fn build_prefix_for_stream(nz: usize, single_sym: Option<u16>, freqs: &[u32], le
         build_huff_for_alphabet(freqs, lens, codes, huff_a, huff_syms)
     }
 }
-
 #[inline(always)]
 const fn mnibbles_for_mlen(mlen: usize) -> (u32, u8) {
     let code = if mlen < (1 << 16) {
@@ -3175,7 +2942,6 @@ const fn mnibbles_for_mlen(mlen: usize) -> (u32, u8) {
     };
     (code, ((code + 4) * 4) as u8)
 }
-
 struct BrMetaOut<'a, W: super::BitOut = Vec<u8>> {
     buf: &'a mut W,
     bit_buf: &'a mut u64,
@@ -3187,7 +2953,6 @@ struct BrMetaOut<'a, W: super::BitOut = Vec<u8>> {
     prev1: u8,
     prev2: u8,
 }
-
 #[inline(always)]
 fn lit_utf8_tree(win: &[u8], i: usize, block_start: usize, prev1: u8, prev2: u8) -> usize {
     let p1 = if i > block_start { win[i - 1] } else { prev1 };
@@ -3200,7 +2965,6 @@ fn lit_utf8_tree(win: &[u8], i: usize, block_start: usize, prev1: u8, prev2: u8)
     };
     usize::from((CTX_LUT0.0[usize::from(p1)] | CTX_LUT1.0[usize::from(p2)]) >= 44)
 }
-
 #[cold]
 #[inline(never)]
 fn try_build_two_lit_trees(win: &[u8], cmds: &[BrCmd], scratch: &mut BrotliHuffScratch, bounds: (usize, usize), ctx: (usize, u8, u8)) -> Option<(PrefixInfo, PrefixInfo, usize, usize)> {
@@ -3247,7 +3011,6 @@ fn try_build_two_lit_trees(win: &[u8], cmds: &[BrCmd], scratch: &mut BrotliHuffS
     scratch.lit_freqs2[min_lit..=max_lit].fill(0);
     res
 }
-
 fn emit_compressed_meta_from_cmds<W: super::BitOut>(win: &[u8], raw_len: usize, cmds: &[BrCmd], scratch: &mut BrotliHuffScratch, out: BrMetaOut<'_, W>) -> bool {
     let (mut max_iac, mut max_dist, mut has_dist, mut min_lit, mut max_lit, mut total_lits) = (0usize, 0usize, false, 255usize, 0usize, 0usize);
     let (mut iac_nz, mut iac_syms) = (0usize, [0u16; 4]);
@@ -3291,7 +3054,6 @@ fn emit_compressed_meta_from_cmds<W: super::BitOut>(win: &[u8], raw_len: usize, 
             }
         }
     }
-
     let lit_bound = if total_lits > 0 { max_lit + 1 } else { 0 };
     let lit_info = build_prefix_for_stream(
         if total_lits == 0 { 0 } else { lit_nz_cnt },
@@ -3302,10 +3064,8 @@ fn emit_compressed_meta_from_cmds<W: super::BitOut>(win: &[u8], raw_len: usize, 
         &mut scratch.huff_a[..],
         &mut scratch.huff_syms[..],
     );
-
     // Optional 2-tree UTF8 literal context modeling at high/best compression levels.
     let two_lit_trees = if out.use_ctx_model && total_lits >= 256 { try_build_two_lit_trees(win, cmds, scratch, (min_lit, max_lit), (out.block_start, out.prev1, out.prev2)) } else { None };
-
     let iac_bound = max_iac + 1;
     let iac_info =
         build_prefix_for_stream(iac_nz, Some(iac_syms[0]), &scratch.iac_freqs[..iac_bound], &mut scratch.iac_lens[..iac_bound], &mut scratch.iac_codes[..iac_bound], &mut scratch.huff_a[..], &mut scratch.huff_syms[..]);
@@ -3340,7 +3100,6 @@ fn emit_compressed_meta_from_cmds<W: super::BitOut>(win: &[u8], raw_len: usize, 
             scratch.lit_freqs[min_lit..=max_lit].fill(0);
         }
     }
-
     // Encode directly into `out.buf`, truncating back to `out_start` if compressed size >= raw_len.
     let out_start = out.buf.cur_len();
     out.buf.reserve_extra(raw_len + 64);
@@ -3348,7 +3107,6 @@ fn emit_compressed_meta_from_cmds<W: super::BitOut>(win: &[u8], raw_len: usize, 
     if !out.header_emitted {
         bw.put_bits_fast(0, 1); // WBITS = 16
     }
-
     let mlen = raw_len - 1;
     let (mnibbles_code, mlen_bits) = mnibbles_for_mlen(mlen);
     bw.put_bits_fast(u32::from(out.is_last), 1);
@@ -3370,19 +3128,16 @@ fn emit_compressed_meta_from_cmds<W: super::BitOut>(win: &[u8], raw_len: usize, 
         bw.put_bits_fast(0, 22);
         bw.put_bits_fast(0, 22);
         bw.put_bits_fast((1u32 << 20) - 1, 22);
-
         write_prefix_code(&mut bw, &scratch.lit_lens[..lit0_bound], 256, lit0_info, &mut scratch.rle_tokens[..]);
         write_prefix_code(&mut bw, &scratch.lit_lens2[..lit1_bound], 256, lit1_info, &mut scratch.rle_tokens[..]);
     } else {
         // NPOSTFIX = 0 (2), NDIRECT = 0 (4), Context mode 0 = LSB6 (2), NTREESL = 1 (1), NTREESD = 1 (1)
         bw.put_bits_fast(0, 10);
-
         write_prefix_code(&mut bw, &scratch.lit_lens[..lit_bound], 256, lit_info, &mut scratch.rle_tokens[..]);
     }
     write_prefix_code(&mut bw, &scratch.iac_lens[..iac_bound], 704, iac_info, &mut scratch.rle_tokens[..]);
     let dist_slice = if has_dist { &scratch.dist_lens[..=max_dist] } else { &[] };
     write_prefix_code(&mut bw, dist_slice, 64, dist_info, &mut scratch.rle_tokens[..]);
-
     let (lit_nz, iac_nz, dist_nz) = (lit_info.nz, iac_info.nz, dist_info.nz);
     for cmd in cmds {
         if iac_nz > 1 {
@@ -3432,7 +3187,6 @@ fn emit_compressed_meta_from_cmds<W: super::BitOut>(win: &[u8], raw_len: usize, 
     *out.bit_len = next_bit_len;
     true
 }
-
 #[inline(always)]
 fn push_br_tail_lits(cmds: &mut Vec<BrCmd>, anchor: usize, end: usize) {
     if anchor < end {
@@ -3442,14 +3196,12 @@ fn push_br_tail_lits(cmds: &mut Vec<BrCmd>, anchor: usize, end: usize) {
         cmds.push(BrCmd { lit_start: anchor as u32, ins_len: ins_len as u32, iac, ins_ex: ins_ex as u16, copy_ex: 0, dist_ex: 0, dcode: NO_DCODE, ins_nb, copy_nb: 0, dist_nb: 0 });
     }
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BrEncState {
     Streaming,
     Finishing,
     Done,
 }
-
 #[derive(Clone, Debug)]
 struct BrotliEncInner {
     window: Vec<u8>,
@@ -3471,7 +3223,6 @@ struct BrotliEncInner {
     dict: Option<BrotliSharedDictionary>,
     oneshot_htab: super::OneshotHtab,
 }
-
 impl BrotliEncInner {
     fn new() -> Self {
         Self {
@@ -3495,7 +3246,6 @@ impl BrotliEncInner {
             oneshot_htab: super::OneshotHtab::new(),
         }
     }
-
     fn reset(&mut self) {
         let used = self.window.len();
         self.window.clear();
@@ -3504,28 +3254,24 @@ impl BrotliEncInner {
         (self.block_start, self.dict_slid, self.total_written, self.last_dist, self.prev1, self.prev2, self.out_pos, self.bit_buf, self.bit_len, self.header_emitted) = (0, 0, 0, [4, 11, 15, 16], 0, 0, 0, 0, 0, false);
         self.hc.reset_advance(&mut self.win_base, used);
     }
-
     #[inline(always)]
     fn record_window_block(&mut self, raw_len: usize) {
         let end = self.window.len();
         (self.prev2, self.prev1) = if raw_len >= 2 { (self.window[end - 2], self.window[end - 1]) } else { (self.prev1, self.window[end - 1]) };
         self.total_written = self.total_written.saturating_add(raw_len);
     }
-
     #[inline(always)]
     fn put_bits(&mut self, val: u32, nbits: u8) {
         let mut bw = LsbBitWriter::from_parts(&mut self.out_buf, self.bit_buf, self.bit_len);
         bw.put_bits(val, nbits);
         (self.bit_buf, self.bit_len) = bw.into_parts_flushed();
     }
-
     #[inline(always)]
     fn align_zero(&mut self) {
         let mut bw = LsbBitWriter::from_parts(&mut self.out_buf, self.bit_buf, self.bit_len);
         bw.align_zero();
         (self.bit_buf, self.bit_len) = bw.into_parts();
     }
-
     fn ensure_stream_header(&mut self) {
         if !self.header_emitted {
             // WBITS = 16: single 0 bit
@@ -3533,7 +3279,6 @@ impl BrotliEncInner {
             self.header_emitted = true;
         }
     }
-
     fn emit_uncompressed_meta_from_window(&mut self) {
         let raw_len = self.window.len() - self.block_start;
         if raw_len == 0 {
@@ -3550,14 +3295,12 @@ impl BrotliEncInner {
         self.out_buf.extend_from_slice(&self.window[self.block_start..]);
         self.record_window_block(raw_len);
     }
-
     fn emit_empty_last_meta(&mut self) {
         self.ensure_stream_header();
         self.put_bits(1, 1); // ISLAST = 1
         self.put_bits(1, 1); // ISLASTEMPTY = 1
         self.align_zero();
     }
-
     fn emit_empty_metadata_sync(&mut self) {
         self.ensure_stream_header();
         self.put_bits(0, 1); // ISLAST = 0
@@ -3566,7 +3309,6 @@ impl BrotliEncInner {
         self.put_bits(0, 2); // MSKIPBYTES = 0
         self.align_zero();
     }
-
     fn try_emit_compressed_meta(&mut self, level: CompressionLevel, is_last: bool) -> bool {
         let max_chain = level.max_chain();
         let start = self.block_start;
@@ -3579,7 +3321,6 @@ impl BrotliEncInner {
         let use_static_dict = level.brotli_use_static_dict();
         self.hc.ensure_tables(use_prev);
         self.cmds.clear();
-
         let saved_last_dist = self.last_dist;
         let mut last_dist = self.last_dist;
         let win = &self.window;
@@ -3588,13 +3329,11 @@ impl BrotliEncInner {
         let mut anchor = start;
         let mut misses = 0usize;
         let mut matched_bytes = 0usize;
-
         let dict_inner = self.dict.as_ref().map(|d| &*d.inner);
         let dict_prefix_len = dict_inner.map_or(0, |d| d.prefix().len());
         let dict_slid = self.dict_slid;
         let static_dict = if use_static_dict { Some(&BROTLI_STATIC_DICT_INDEX) } else { None };
         let stream_base = self.total_written;
-
         while pos + 4 <= end {
             let cand = self.hc.insert(win, pos, win_base, use_prev);
             let mut best = (0usize, 0usize);
@@ -3620,7 +3359,6 @@ impl BrotliEncInner {
                 best = d.hc.probe_dict(prefix, win, pos, prefix.len() + pos + dict_slid, max_chain, best);
             }
             let (best_len, best_dist) = best;
-
             // If LZ77 match is short/absent and static dictionary is enabled, probe RFC 7932 static dictionary.
             let mut dict_hit: Option<(usize, usize, usize, usize)> = None;
             if best_len < 6
@@ -3631,7 +3369,6 @@ impl BrotliEncInner {
             {
                 dict_hit = Some(hit);
             }
-
             if let Some((tlen, clen, widx, tid)) = dict_hit {
                 misses = 0;
                 matched_bytes += tlen;
@@ -3646,23 +3383,19 @@ impl BrotliEncInner {
                 let (dcode, dist_ex, dist_nb) = encode_br_distance(sdist);
                 // Static dictionary matches (dist > max_dist) do NOT push into `last_dist`.
                 self.cmds.push(BrCmd { lit_start: anchor as u32, ins_len: ins_len as u32, iac, ins_ex: ins_ex as u16, copy_ex: copy_ex as u16, dist_ex, dcode, ins_nb, copy_nb, dist_nb });
-
                 self.hc.insert_intermediate(win, pos, tlen, win_base, use_prev);
                 pos += tlen;
                 anchor = pos;
             } else if best_len >= 4 {
                 let (mut best_len, mut best_dist) = (best_len, best_dist);
-                if level.as_level() >= 7 && best_len < 32 && pos + 5 <= end {
-                    let next_cand = self.hc.insert(win, pos + 1, win_base, use_prev);
-                    let next_best = self.hc.probe(win, pos + 1, win_base, next_cand, max_chain >> 1, (best_len + 1, 0));
-                    if next_best.0 >= best_len + 2 {
-                        (pos, best_len, best_dist) = (pos + 1, next_best.0, next_best.1);
-                    }
+                if level.as_level() >= 7
+                    && let Some((nl, nd)) = self.hc.try_lazy_match(win, (pos, end, win_base), use_prev, max_chain, (best_len, best_len + 1))
+                {
+                    (pos, best_len, best_dist) = (pos + 1, nl, nd);
                 }
                 misses = 0;
                 matched_bytes += best_len;
                 push_br_match_cmd(&mut self.cmds, anchor, pos, best_len, best_dist, &mut last_dist);
-
                 self.hc.insert_intermediate(win, pos, best_len, win_base, use_prev);
                 pos += best_len;
                 anchor = pos;
@@ -3671,15 +3404,12 @@ impl BrotliEncInner {
                 pos += 1 + (misses >> 5).min(15);
             }
         }
-
         // Fast bailout on incompressible blocks before allocating/zeroing freq tables or building 3 Huffman trees.
         if raw_len >= 256 && !level.brotli_use_context_model() && (self.cmds.is_empty() || matched_bytes <= self.cmds.len() * 2 + 8) {
             self.last_dist = saved_last_dist;
             return false;
         }
-
         push_br_tail_lits(&mut self.cmds, anchor, end);
-
         let scratch = ensure_boxed(&mut self.huff_scratch, BrotliHuffScratch::new);
         let meta_out = BrMetaOut {
             buf: &mut self.out_buf,
@@ -3702,7 +3432,6 @@ impl BrotliEncInner {
             false
         }
     }
-
     fn flush_block(&mut self, level: CompressionLevel, is_last: bool) {
         let raw_len = self.window.len() - self.block_start;
         if raw_len == 0 {
@@ -3711,25 +3440,20 @@ impl BrotliEncInner {
             }
             return;
         }
-        let max_chain = level.max_chain();
-        if max_chain > 0 && self.try_emit_compressed_meta(level, is_last) {
-            self.hc.slide_window_tracked(&mut self.window, &mut self.block_start, &mut self.win_base, &mut self.dict_slid);
-            return;
-        }
-        // Fallback: uncompressed meta-block
-        self.emit_uncompressed_meta_from_window();
-        if is_last {
-            self.emit_empty_last_meta();
+        if level.max_chain() == 0 || !self.try_emit_compressed_meta(level, is_last) {
+            // Fallback: uncompressed meta-block
+            self.emit_uncompressed_meta_from_window();
+            if is_last {
+                self.emit_empty_last_meta();
+            }
         }
         self.hc.slide_window_tracked(&mut self.window, &mut self.block_start, &mut self.win_base, &mut self.dict_slid);
     }
-
     #[inline]
     fn drain_out(&mut self, output: &mut [u8], out_pos: &mut usize) {
         drain_vec_out(&mut self.out_buf, &mut self.out_pos, output, out_pos);
     }
 }
-
 /// Pure-Rust, zero-dependency, `no_std` + `alloc` streaming RFC 7932 Brotli encoder
 /// implementing [`StreamCodec`] with uncompressed and LZ77+Huffman compressed meta-blocks.
 ///
@@ -3752,30 +3476,24 @@ pub struct BrotliEncoder {
     level: CompressionLevel,
     inner: Option<Box<BrotliEncInner>>,
 }
-
 const _: () = assert!(core::mem::size_of::<BrotliEncoder>() <= 24);
-
 marbhttp_header_secure::impl_default!(BrotliEncoder => Self::new());
-
 impl BrotliEncoder {
     /// Creates a new streaming RFC 7932 Brotli encoder using [`CompressionLevel::Default`].
     #[inline]
     pub fn new() -> Self {
         Self::with_level(CompressionLevel::Default)
     }
-
     /// Creates a new streaming RFC 7932 Brotli encoder with the given [`CompressionLevel`].
     #[inline]
     pub fn with_level(level: CompressionLevel) -> Self {
         Self { state: BrEncState::Streaming, level, inner: None }
     }
-
     /// Returns the configured [`CompressionLevel`].
     #[inline(always)]
     pub const fn level(&self) -> CompressionLevel {
         self.level
     }
-
     /// Attaches a reusable [`BrotliSharedDictionary`] for RFC 9842 shared-dictionary encoding.
     #[inline]
     pub fn with_dictionary(mut self, dict: BrotliSharedDictionary) -> Self {
@@ -3783,7 +3501,6 @@ impl BrotliEncoder {
         inner.dict = Some(dict);
         self
     }
-
     /// Returns the attached [`BrotliSharedDictionary`], if any.
     #[inline(always)]
     pub fn dictionary(&self) -> Option<&BrotliSharedDictionary> {
@@ -3793,7 +3510,6 @@ impl BrotliEncoder {
     fn is_at_stream_start(&self) -> bool {
         self.inner.as_deref().is_none_or(|i| !i.header_emitted && i.window.is_empty() && i.out_buf.is_empty())
     }
-
     #[inline(always)]
     fn emit_oneshot_uncompressed(&mut self, input: &[u8], output: &mut [u8]) -> CodecProgress {
         let len = input.len();
@@ -3807,7 +3523,6 @@ impl BrotliEncoder {
         self.state = BrEncState::Done;
         CodecProgress { consumed: len, produced: len + 4, finished: true }
     }
-
     #[inline]
     fn try_encode_oneshot(&mut self, input: &[u8], output: &mut [u8]) -> Option<CodecProgress> {
         if input.is_empty() {
@@ -3830,25 +3545,25 @@ impl BrotliEncoder {
             let mut local_cmds = Vec::new();
             let mut last_dist = [4usize, 11, 15, 16];
             let end = input.len();
-            let (anchor, matched_bytes, has_cmds, cmds_len) = match self.inner.as_deref_mut() {
+            let (anchor, matched_bytes, cmds_len) = match self.inner.as_deref_mut() {
                 Some(inner) => {
                     inner.cmds.clear();
                     let cmds = &mut inner.cmds;
-                    let (a, m) = inner.oneshot_htab.scan::<15, false>(input, 0, |anchor, pos, best_len, best_dist| {
-                        push_br_match_cmd(cmds, anchor, pos, best_len, best_dist, &mut last_dist);
+                    let (a, m) = inner.oneshot_htab.scan::<15, false>(input, 0, |anchor, pos, len, dist| {
+                        push_br_match_cmd(cmds, anchor, pos, len, dist, &mut last_dist);
                         0
                     });
-                    (a, m, !cmds.is_empty(), cmds.len())
+                    (a, m, cmds.len())
                 }
                 None => {
-                    let (a, m) = super::oneshot_lz77_scan::<15, false>(input, 0, |anchor, pos, best_len, best_dist| {
-                        push_br_match_cmd(&mut local_cmds, anchor, pos, best_len, best_dist, &mut last_dist);
+                    let (a, m) = super::oneshot_lz77_scan::<15, false>(input, 0, |anchor, pos, len, dist| {
+                        push_br_match_cmd(&mut local_cmds, anchor, pos, len, dist, &mut last_dist);
                         0
                     });
-                    (a, m, !local_cmds.is_empty(), local_cmds.len())
+                    (a, m, local_cmds.len())
                 }
             };
-            if has_cmds && (matched_bytes > cmds_len * 2 + 8 || end < 256) {
+            if cmds_len > 0 && (matched_bytes > cmds_len * 2 + 8 || end < 256) {
                 let inner = ensure_boxed(&mut self.inner, BrotliEncInner::new);
                 if !local_cmds.is_empty() {
                     inner.cmds = local_cmds;
@@ -3871,7 +3586,6 @@ impl BrotliEncoder {
         None
     }
 }
-
 impl StreamCodec for BrotliEncoder {
     fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
         if matches!(self.state, BrEncState::Done) {
@@ -3888,7 +3602,6 @@ impl StreamCodec for BrotliEncoder {
         let mut state = self.state;
         let inner = ensure_boxed(&mut self.inner, BrotliEncInner::new);
         let (mut in_pos, mut out_pos) = (0usize, 0usize);
-
         loop {
             inner.drain_out(output, &mut out_pos);
             if inner.out_pos < inner.out_buf.len() {
@@ -3923,7 +3636,6 @@ impl StreamCodec for BrotliEncoder {
             }
         }
     }
-
     fn sync_flush(&mut self, output: &mut [u8]) -> Result<CodecProgress, CE> {
         if matches!(self.state, BrEncState::Done) {
             return Ok(CodecProgress { consumed: 0, produced: 0, finished: true });
@@ -3943,12 +3655,10 @@ impl StreamCodec for BrotliEncoder {
         inner.drain_out(output, &mut out_pos);
         Ok(CodecProgress { consumed: 0, produced: out_pos, finished: inner.out_pos == inner.out_buf.len() })
     }
-
     #[inline(always)]
     fn is_finished(&self) -> bool {
         matches!(self.state, BrEncState::Done)
     }
-
     fn reset(&mut self) {
         self.state = BrEncState::Streaming;
         if let Some(inner) = self.inner.as_deref_mut()

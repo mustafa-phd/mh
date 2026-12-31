@@ -16,25 +16,20 @@
 //! ```
 
 #[cfg(feature = "alloc")]
+use crate::body::{Body, MergeTrailers, NextFrame, WithDeferredTrailers};
+use crate::codec::Aligned64;
+#[cfg(feature = "alloc")]
+use crate::SizeHint;
+#[cfg(feature = "alloc")]
 use alloc::string::String;
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
-
 use marbhttp_header_secure::{
     base64,
     digest::{DigestError, WantContentDigest, WantReprDigest},
     ByteSink,
 };
-
-#[cfg(feature = "alloc")]
-use crate::body::{Body, MergeTrailers, NextFrame, WithDeferredTrailers};
-#[cfg(feature = "alloc")]
-use crate::SizeHint;
-
-use crate::codec::Aligned64;
-
 const SHA256_INIT: [u32; 8] = [0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a, 0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19];
-
 static SHA256_K: Aligned64<[u32; 64]> = Aligned64([
     0x428a_2f98,
     0x7137_4491,
@@ -101,9 +96,7 @@ static SHA256_K: Aligned64<[u32; 64]> = Aligned64([
     0xbef9_a3f7,
     0xc671_78f2,
 ]);
-
 const SHA512_INIT: [u64; 8] = [0x6a09_e667_f3bc_c908, 0xbb67_ae85_84ca_a73b, 0x3c6e_f372_fe94_f82b, 0xa54f_f53a_5f1d_36f1, 0x510e_527f_ade6_82d1, 0x9b05_688c_2b3e_6c1f, 0x1f83_d9ab_fb41_bd6b, 0x5be0_cd19_137e_2179];
-
 static SHA512_K: Aligned64<[u64; 80]> = Aligned64([
     0x428a_2f98_d728_ae22,
     0x7137_4491_23ef_65cd,
@@ -186,7 +179,6 @@ static SHA512_K: Aligned64<[u64; 80]> = Aligned64([
     0x5fcb_6fab_3ad6_faec,
     0x6c44_198c_4a47_5817,
 ]);
-
 #[inline]
 fn update_blocks<const B: usize>(block: &mut [u8; B], block_len: &mut usize, mut data: &[u8], mut compress: impl FnMut(&[u8; B])) {
     if *block_len > 0 {
@@ -201,7 +193,6 @@ fn update_blocks<const B: usize>(block: &mut [u8; B], block_len: &mut usize, mut
         *block_len = 0;
         data = &data[need..];
     }
-
     let (chunks, rem) = data.as_chunks::<B>();
     for chunk in chunks {
         compress(chunk);
@@ -211,12 +202,10 @@ fn update_blocks<const B: usize>(block: &mut [u8; B], block_len: &mut usize, mut
         *block_len = rem.len();
     }
 }
-
 #[inline]
 fn finalize_blocks<const B: usize, const PAD_LIMIT: usize>(block: &mut [u8; B], block_len: &mut usize, len_be: &[u8], mut compress: impl FnMut(&[u8; B])) {
     block[*block_len] = 0x80;
     *block_len += 1;
-
     if *block_len > PAD_LIMIT {
         block[*block_len..B].fill(0);
         compress(block);
@@ -226,14 +215,17 @@ fn finalize_blocks<const B: usize, const PAD_LIMIT: usize>(block: &mut [u8; B], 
     block[PAD_LIMIT..B].copy_from_slice(len_be);
     compress(block);
 }
-
 macro_rules! impl_sha_hasher {
     (
         $name:ident, $doc:literal, $alg:literal,
         word: $word:ty, word_bytes: $wb:literal,
         block_len: $bl:literal, pad_limit: $pl:literal,
         digest_len: $dl:literal, total_ty: $tot:ty,
-        init: $init:expr
+        rounds: $rounds:literal, k: $k:ident, init: $init:expr,
+        s0_sched: ($ss0:literal, $ss1:literal, $ss2:literal),
+        s1_sched: ($st0:literal, $st1:literal, $st2:literal),
+        s0_round: ($ra0:literal, $ra1:literal, $ra2:literal),
+        s1_round: ($re0:literal, $re1:literal, $re2:literal)
     ) => {
         #[doc = $doc]
         #[derive(Clone, Debug)]
@@ -243,21 +235,17 @@ macro_rules! impl_sha_hasher {
             block_len: usize,
             total_bytes: $tot,
         }
-
         marbhttp_header_secure::impl_default!($name => Self::new());
-
         impl $name {
             #[doc = concat!("Output digest size in bytes (`", stringify!($dl), "`).")]
             pub const DIGEST_LEN: usize = $dl;
             #[doc = concat!("Internal compression block size in bytes (`", stringify!($bl), "`).")]
             pub const BLOCK_LEN: usize = $bl;
-
             #[doc = concat!("Creates a new ", $alg, " streaming hasher.")]
             #[inline(always)]
             pub const fn new() -> Self {
                 Self { state: $init, block: [0u8; $bl], block_len: 0, total_bytes: 0 }
             }
-
             /// Resets the hasher state to its initial value for reuse.
             #[inline(always)]
             pub fn reset(&mut self) {
@@ -265,7 +253,14 @@ macro_rules! impl_sha_hasher {
                 self.block_len = 0;
                 self.total_bytes = 0;
             }
-
+            #[inline(always)]
+            fn encode_state(state: &[$word; 8]) -> [u8; $dl] {
+                let mut out = [0u8; $dl];
+                for (dst, &word) in out.as_chunks_mut::<$wb>().0.iter_mut().zip(state) {
+                    *dst = word.to_be_bytes();
+                }
+                out
+            }
             #[doc = concat!("Computes the ", $alg, " digest of `data` in one shot.")]
             #[inline]
             pub fn digest(data: &[u8]) -> [u8; $dl] {
@@ -278,13 +273,8 @@ macro_rules! impl_sha_hasher {
                 block[..block_len].copy_from_slice(rem);
                 let len_be = (data.len() as $tot).wrapping_mul(8).to_be_bytes();
                 finalize_blocks::<$bl, $pl>(&mut block, &mut block_len, &len_be, |blk| Self::compress(&mut state, blk));
-                let mut out = [0u8; $dl];
-                for (dst, &word) in out.as_chunks_mut::<$wb>().0.iter_mut().zip(&state) {
-                    *dst = word.to_be_bytes();
-                }
-                out
+                Self::encode_state(&state)
             }
-
             #[doc = concat!("Feeds `data` into the ", $alg, " hasher.")]
             pub fn update(&mut self, data: &[u8]) {
                 if data.is_empty() {
@@ -294,47 +284,24 @@ macro_rules! impl_sha_hasher {
                 let state = &mut self.state;
                 update_blocks::<$bl>(&mut self.block, &mut self.block_len, data, |blk| Self::compress(state, blk));
             }
-
             #[doc = concat!("Finalizes the ", $alg, " computation and returns the ", stringify!($dl), "-byte digest.")]
             #[inline]
             pub fn finalize(mut self) -> [u8; $dl] {
                 self.finalize_reset()
             }
-
             #[doc = concat!("Finalizes the ", $alg, " computation, returns the ", stringify!($dl), "-byte digest, and resets the hasher for reuse.")]
             pub fn finalize_reset(&mut self) -> [u8; $dl] {
                 let len_be = self.total_bytes.wrapping_mul(8).to_be_bytes();
                 let state = &mut self.state;
                 finalize_blocks::<$bl, $pl>(&mut self.block, &mut self.block_len, &len_be, |blk| Self::compress(state, blk));
-                let mut out = [0u8; $dl];
-                for (dst, &word) in out.as_chunks_mut::<$wb>().0.iter_mut().zip(&self.state) {
-                    *dst = word.to_be_bytes();
-                }
+                let out = Self::encode_state(&self.state);
                 self.reset();
                 out
             }
-        }
-    };
-}
-
-impl_sha_hasher!(
-    Sha256, "Pure-safe, `no_std` FIPS 180-4 SHA-256 streaming hasher.", "SHA-256",
-    word: u32, word_bytes: 4, block_len: 64, pad_limit: 56, digest_len: 32, total_ty: u64, init: SHA256_INIT
-);
-
-macro_rules! impl_sha_compress {
-    (
-        $ty:ident, $word:ty, $word_bytes:literal, $block_len:literal, $rounds:literal, $k:ident,
-        s0_sched: ($ss0:literal, $ss1:literal, $ss2:literal),
-        s1_sched: ($st0:literal, $st1:literal, $st2:literal),
-        s0_round: ($ra0:literal, $ra1:literal, $ra2:literal),
-        s1_round: ($re0:literal, $re1:literal, $re2:literal)
-    ) => {
-        impl $ty {
             #[inline]
-            fn compress(state: &mut [$word; 8], block: &[u8; $block_len]) {
+            fn compress(state: &mut [$word; 8], block: &[u8; $bl]) {
                 let mut w = [0 as $word; $rounds];
-                for (slot, chunk) in w[..16].iter_mut().zip(block.as_chunks::<$word_bytes>().0) {
+                for (slot, chunk) in w[..16].iter_mut().zip(block.as_chunks::<$wb>().0) {
                     *slot = <$word>::from_be_bytes(*chunk);
                 }
                 let sigma1 = |x: $word| x.rotate_right($st0) ^ x.rotate_right($st1) ^ (x >> $st2);
@@ -357,7 +324,6 @@ macro_rules! impl_sha_compress {
                 for ((dst, &wi), &ki) in wk.iter_mut().zip(&w).zip(&$k.0) {
                     *dst = wi.wrapping_add(ki);
                 }
-
                 let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
                 macro_rules! round {
                     ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $idx:expr) => {{
@@ -389,24 +355,20 @@ macro_rules! impl_sha_compress {
         }
     };
 }
-
-impl_sha_compress!(
-    Sha256, u32, 4, 64, 64, SHA256_K,
+impl_sha_hasher!(
+    Sha256, "Pure-safe, `no_std` FIPS 180-4 SHA-256 streaming hasher.", "SHA-256",
+    word: u32, word_bytes: 4, block_len: 64, pad_limit: 56, digest_len: 32, total_ty: u64,
+    rounds: 64, k: SHA256_K, init: SHA256_INIT,
     s0_sched: (7, 18, 3), s1_sched: (17, 19, 10),
     s0_round: (2, 13, 22), s1_round: (6, 11, 25)
 );
-
 impl_sha_hasher!(
     Sha512, "Pure-safe, `no_std` FIPS 180-4 SHA-512 streaming hasher.", "SHA-512",
-    word: u64, word_bytes: 8, block_len: 128, pad_limit: 112, digest_len: 64, total_ty: u128, init: SHA512_INIT
-);
-
-impl_sha_compress!(
-    Sha512, u64, 8, 128, 80, SHA512_K,
+    word: u64, word_bytes: 8, block_len: 128, pad_limit: 112, digest_len: 64, total_ty: u128,
+    rounds: 80, k: SHA512_K, init: SHA512_INIT,
     s0_sched: (1, 8, 7), s1_sched: (19, 61, 6),
     s0_round: (28, 34, 39), s1_round: (14, 18, 41)
 );
-
 /// Supported RFC 9530 cryptographic hash algorithms.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -416,7 +378,6 @@ pub enum DigestAlgorithm {
     /// FIPS 180-4 SHA-512 (`sha-512`).
     Sha512,
 }
-
 impl DigestAlgorithm {
     /// Returns the RFC 9530 SFV dictionary key bytes (`b"sha-256"` or `b"sha-512"`).
     #[inline(always)]
@@ -426,7 +387,6 @@ impl DigestAlgorithm {
             Self::Sha512 => b"sha-512",
         }
     }
-
     /// Returns the RFC 9530 SFV dictionary key string (`"sha-256"` or `"sha-512"`).
     #[inline(always)]
     pub const fn as_str(self) -> &'static str {
@@ -435,7 +395,6 @@ impl DigestAlgorithm {
             Self::Sha512 => "sha-512",
         }
     }
-
     /// Parses an RFC 9530 SFV dictionary key into a supported [`DigestAlgorithm`].
     #[inline]
     pub fn from_sfv_key(key: &[u8]) -> Option<Self> {
@@ -445,7 +404,6 @@ impl DigestAlgorithm {
             _ => None,
         }
     }
-
     /// Returns the raw digest length in bytes (`32` for SHA-256, `64` for SHA-512).
     #[inline(always)]
     pub const fn digest_len(self) -> usize {
@@ -454,7 +412,6 @@ impl DigestAlgorithm {
             Self::Sha512 => Sha512::DIGEST_LEN,
         }
     }
-
     /// Returns the padded standard Base64 length in bytes (`44` for SHA-256, `88` for SHA-512).
     #[inline(always)]
     pub const fn base64_len(self) -> usize {
@@ -464,41 +421,33 @@ impl DigestAlgorithm {
         }
     }
 }
-
 /// Bitmask selecting one or more supported RFC 9530 digest algorithms for single-pass hashing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DigestAlgorithms(u8);
-
 marbhttp_header_secure::impl_default!(DigestAlgorithms => Self::sha256());
-
 impl DigestAlgorithms {
     const SHA256_BIT: u8 = 1 << 0;
     const SHA512_BIT: u8 = 1 << 1;
-
     /// Empty algorithm set.
     #[inline(always)]
     pub const fn none() -> Self {
         Self(0)
     }
-
     /// Selects only SHA-256 (`sha-256`).
     #[inline(always)]
     pub const fn sha256() -> Self {
         Self(Self::SHA256_BIT)
     }
-
     /// Selects only SHA-512 (`sha-512`).
     #[inline(always)]
     pub const fn sha512() -> Self {
         Self(Self::SHA512_BIT)
     }
-
     /// Selects both SHA-256 and SHA-512 (`sha-256` and `sha-512`).
     #[inline(always)]
     pub const fn both() -> Self {
         Self(Self::SHA256_BIT | Self::SHA512_BIT)
     }
-
     /// Constructs a set containing a single [`DigestAlgorithm`].
     #[inline(always)]
     pub const fn from_algorithm(alg: DigestAlgorithm) -> Self {
@@ -507,7 +456,6 @@ impl DigestAlgorithms {
             DigestAlgorithm::Sha512 => Self::sha512(),
         }
     }
-
     /// Enables or disables SHA-256 in the set.
     #[inline(always)]
     pub const fn with_sha256(self, enabled: bool) -> Self {
@@ -517,7 +465,6 @@ impl DigestAlgorithms {
             Self(self.0 & !Self::SHA256_BIT)
         }
     }
-
     /// Enables or disables SHA-512 in the set.
     #[inline(always)]
     pub const fn with_sha512(self, enabled: bool) -> Self {
@@ -527,7 +474,6 @@ impl DigestAlgorithms {
             Self(self.0 & !Self::SHA512_BIT)
         }
     }
-
     /// Returns `true` if `alg` is selected.
     #[inline(always)]
     pub const fn contains(self, alg: DigestAlgorithm) -> bool {
@@ -537,14 +483,12 @@ impl DigestAlgorithms {
         };
         (self.0 & bit) != 0
     }
-
     /// Returns `true` if no algorithms are selected.
     #[inline(always)]
     pub const fn is_empty(self) -> bool {
         self.0 == 0
     }
 }
-
 /// Target RFC 9530 HTTP header/trailer field kind.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -554,7 +498,6 @@ pub enum DigestHeaderKind {
     /// RFC 9530 §3 `Repr-Digest` (integrity over decoded representation bytes).
     ReprDigest,
 }
-
 impl DigestHeaderKind {
     /// Returns the canonical HTTP/1.1 header/trailer field name (`b"Content-Digest"` or `b"Repr-Digest"`).
     #[inline(always)]
@@ -564,7 +507,6 @@ impl DigestHeaderKind {
             Self::ReprDigest => b"Repr-Digest",
         }
     }
-
     /// Returns the lowercase HTTP/2 & HTTP/3 header/trailer field name (`b"content-digest"` or `b"repr-digest"`).
     #[inline(always)]
     pub const fn lowercase_name(self) -> &'static [u8] {
@@ -574,7 +516,6 @@ impl DigestHeaderKind {
         }
     }
 }
-
 #[inline]
 fn scan_want_weights<'a>(iter: impl Iterator<Item = marbhttp_header_secure::digest::DigestPreference<'a>>) -> (u8, u8) {
     let (mut p256, mut p512) = (0u8, 0u8);
@@ -587,7 +528,6 @@ fn scan_want_weights<'a>(iter: impl Iterator<Item = marbhttp_header_secure::dige
     }
     (p256, p512)
 }
-
 #[inline(always)]
 fn negotiate_from_weights(p256: u8, p512: u8) -> Option<DigestAlgorithm> {
     if p256 == 0 && p512 == 0 {
@@ -598,12 +538,10 @@ fn negotiate_from_weights(p256: u8, p512: u8) -> Option<DigestAlgorithm> {
         Some(DigestAlgorithm::Sha256)
     }
 }
-
 #[inline(always)]
 fn negotiate_all_from_weights(p256: u8, p512: u8) -> DigestAlgorithms {
     DigestAlgorithms::none().with_sha256(p256 > 0).with_sha512(p512 > 0)
 }
-
 /// Selects the highest-preference supported algorithm (`sha-256` or `sha-512`) from a parsed `Want-Content-Digest` header.
 ///
 /// Entries with preference weight `0` are excluded per RFC 9530 §4; ties prefer `sha-256`.
@@ -612,7 +550,6 @@ pub fn negotiate_want_content_digest(want: &WantContentDigest<'_>) -> Option<Dig
     let (p256, p512) = scan_want_weights(want.iter());
     negotiate_from_weights(p256, p512)
 }
-
 /// Selects the highest-preference supported algorithm (`sha-256` or `sha-512`) from a parsed `Want-Repr-Digest` header.
 ///
 /// Entries with preference weight `0` are excluded per RFC 9530 §4; ties prefer `sha-256`.
@@ -621,21 +558,18 @@ pub fn negotiate_want_repr_digest(want: &WantReprDigest<'_>) -> Option<DigestAlg
     let (p256, p512) = scan_want_weights(want.iter());
     negotiate_from_weights(p256, p512)
 }
-
 /// Returns all supported algorithms (`sha-256` and/or `sha-512`) requested with non-zero weight in `Want-Content-Digest`.
 #[inline]
 pub fn negotiate_want_content_digests(want: &WantContentDigest<'_>) -> DigestAlgorithms {
     let (p256, p512) = scan_want_weights(want.iter());
     negotiate_all_from_weights(p256, p512)
 }
-
 /// Returns all supported algorithms (`sha-256` and/or `sha-512`) requested with non-zero weight in `Want-Repr-Digest`.
 #[inline]
 pub fn negotiate_want_repr_digests(want: &WantReprDigest<'_>) -> DigestAlgorithms {
     let (p256, p512) = scan_want_weights(want.iter());
     negotiate_all_from_weights(p256, p512)
 }
-
 /// Constant-time encodes a raw 32-byte SHA-256 digest into 44 padded standard Base64 bytes.
 #[inline]
 pub fn encode_sha256_base64(digest: &[u8; 32]) -> [u8; 44] {
@@ -643,7 +577,6 @@ pub fn encode_sha256_base64(digest: &[u8; 32]) -> [u8; 44] {
     let _ = base64::encode_standard(digest, &mut out);
     out
 }
-
 /// Constant-time encodes a raw 64-byte SHA-512 digest into 88 padded standard Base64 bytes.
 #[inline]
 pub fn encode_sha512_base64(digest: &[u8; 64]) -> [u8; 88] {
@@ -651,7 +584,6 @@ pub fn encode_sha512_base64(digest: &[u8; 64]) -> [u8; 88] {
     let _ = base64::encode_standard(digest, &mut out);
     out
 }
-
 #[inline(always)]
 fn write_sfv_entry<const N: usize>(prefix: &[u8; 9], digest: &[u8], dst: &mut [u8]) -> usize {
     dst[..9].copy_from_slice(prefix);
@@ -659,7 +591,6 @@ fn write_sfv_entry<const N: usize>(prefix: &[u8; 9], digest: &[u8], dst: &mut [u
     dst[N - 1] = b':';
     N
 }
-
 #[inline(always)]
 fn encode_sfv_entry<const N: usize, S: ByteSink + ?Sized>(prefix: &[u8; 9], digest: &[u8], out: &mut S) -> Result<usize, DigestError> {
     if !out.claim_is_zero_fill()
@@ -672,48 +603,40 @@ fn encode_sfv_entry<const N: usize, S: ByteSink + ?Sized>(prefix: &[u8; 9], dige
     out.try_extend_from_slice(&buf)?;
     Ok(N)
 }
-
 /// Formats a single SHA-256 digest as an RFC 9530 SFV dictionary (`sha-256=:...:`) into `out`.
 #[inline]
 pub fn encode_digest_sha256<S: ByteSink + ?Sized>(digest: &[u8; 32], out: &mut S) -> Result<usize, DigestError> {
     encode_sfv_entry::<54, _>(b"sha-256=:", digest, out)
 }
-
 /// Formats a single SHA-512 digest as an RFC 9530 SFV dictionary (`sha-512=:...:`) into `out`.
 #[inline]
 pub fn encode_digest_sha512<S: ByteSink + ?Sized>(digest: &[u8; 64], out: &mut S) -> Result<usize, DigestError> {
     encode_sfv_entry::<98, _>(b"sha-512=:", digest, out)
 }
-
 /// Finalized digest bytes produced by [`BodyDigestHasher`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ComputedDigests {
     sha256: Option<[u8; 32]>,
     sha512: Option<[u8; 64]>,
 }
-
 impl ComputedDigests {
     /// Maximum encoded RFC 9530 SFV dictionary length when both `sha-256` and `sha-512` are present (`154` bytes).
     pub const MAX_SFV_LEN: usize = 54 + 2 + 98;
-
     /// Returns the computed SHA-256 digest bytes, if SHA-256 was enabled.
     #[inline(always)]
     pub const fn sha256(&self) -> Option<&[u8; 32]> {
         self.sha256.as_ref()
     }
-
     /// Returns the computed SHA-512 digest bytes, if SHA-512 was enabled.
     #[inline(always)]
     pub const fn sha512(&self) -> Option<&[u8; 64]> {
         self.sha512.as_ref()
     }
-
     /// Returns `true` if no digests were computed.
     #[inline(always)]
     pub const fn is_empty(&self) -> bool {
         self.sha256.is_none() && self.sha512.is_none()
     }
-
     #[inline(always)]
     const fn sfv_len(&self) -> usize {
         match (self.sha256.is_some(), self.sha512.is_some()) {
@@ -723,7 +646,6 @@ impl ComputedDigests {
             (false, false) => 0,
         }
     }
-
     #[inline(always)]
     fn write_sfv_into(&self, dst: &mut [u8]) -> usize {
         let mut pos = 0usize;
@@ -739,7 +661,6 @@ impl ComputedDigests {
         }
         pos
     }
-
     /// Encodes all computed digests as an RFC 9530 SFV dictionary into `out`.
     #[inline]
     pub fn encode_sfv<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, DigestError> {
@@ -757,7 +678,6 @@ impl ComputedDigests {
         out.try_extend_from_slice(&buf[..needed])?;
         Ok(needed)
     }
-
     /// Formats all computed digests as an RFC 9530 SFV dictionary into `buf`, returning bytes written.
     #[inline]
     pub fn format_sfv(&self, buf: &mut [u8]) -> Result<usize, DigestError> {
@@ -770,7 +690,6 @@ impl ComputedDigests {
         }
         Ok(self.write_sfv_into(&mut buf[..needed]))
     }
-
     /// Formats all computed digests as an owned RFC 9530 SFV dictionary byte vector.
     #[cfg(feature = "alloc")]
     pub fn to_sfv_vec(&self) -> Result<Vec<u8>, DigestError> {
@@ -782,21 +701,18 @@ impl ComputedDigests {
         self.encode_sfv(&mut out)?;
         Ok(out)
     }
-
     /// Formats all computed digests as an owned RFC 9530 SFV dictionary UTF-8 string.
     #[cfg(feature = "alloc")]
     pub fn to_sfv_string(&self) -> Result<String, DigestError> {
         let bytes = self.to_sfv_vec()?;
         String::from_utf8(bytes).map_err(|_| DigestError::InvalidDigestValue)
     }
-
     /// Formats all computed digests into an owned `(header_name, header_value)` trailer pair.
     #[cfg(feature = "alloc")]
     pub fn to_trailer_pair(&self, kind: DigestHeaderKind) -> Result<(Vec<u8>, Vec<u8>), DigestError> {
         Ok((kind.header_name().to_vec(), self.to_sfv_vec()?))
     }
 }
-
 /// Multi-algorithm streaming RFC 9530 body hasher updating SHA-256 and/or SHA-512 in a single pass.
 #[derive(Clone, Debug)]
 pub struct BodyDigestHasher {
@@ -804,32 +720,27 @@ pub struct BodyDigestHasher {
     sha256: Option<Sha256>,
     sha512: Option<Sha512>,
 }
-
 impl BodyDigestHasher {
     /// Creates a new multi-algorithm streaming body hasher for `algorithms`.
     #[inline(always)]
     pub const fn new(algorithms: DigestAlgorithms) -> Self {
         Self { algorithms, sha256: if algorithms.contains(DigestAlgorithm::Sha256) { Some(Sha256::new()) } else { None }, sha512: if algorithms.contains(DigestAlgorithm::Sha512) { Some(Sha512::new()) } else { None } }
     }
-
     /// Creates a SHA-256-only streaming body hasher.
     #[inline(always)]
     pub const fn sha256() -> Self {
         Self::new(DigestAlgorithms::sha256())
     }
-
     /// Creates a SHA-512-only streaming body hasher.
     #[inline(always)]
     pub const fn sha512() -> Self {
         Self::new(DigestAlgorithms::sha512())
     }
-
     /// Returns the configured [`DigestAlgorithms`] set.
     #[inline(always)]
     pub const fn algorithms(&self) -> DigestAlgorithms {
         self.algorithms
     }
-
     /// Feeds `data` into every enabled hasher in a single pass.
     #[inline]
     pub fn update(&mut self, data: &[u8]) {
@@ -840,7 +751,6 @@ impl BodyDigestHasher {
             h.update(data);
         }
     }
-
     /// Resets all enabled hashers while keeping the configured algorithm set.
     #[inline]
     pub fn reset(&mut self) {
@@ -851,35 +761,29 @@ impl BodyDigestHasher {
             h.reset();
         }
     }
-
     /// Finalizes all enabled hashers and returns [`ComputedDigests`].
     #[inline]
     pub fn finalize(self) -> ComputedDigests {
         ComputedDigests { sha256: self.sha256.map(Sha256::finalize), sha512: self.sha512.map(Sha512::finalize) }
     }
 }
-
 #[cfg(feature = "alloc")]
 type OwnedTrailers = Vec<(Vec<u8>, Vec<u8>)>;
-
 #[cfg(feature = "alloc")]
 fn digest_body_on_data(state: &mut (BodyDigestHasher, DigestHeaderKind), chunk: &[u8]) {
     state.0.update(chunk);
 }
-
 #[cfg(feature = "alloc")]
 fn digest_body_finish((hasher, kind): (BodyDigestHasher, DigestHeaderKind)) -> Option<OwnedTrailers> {
     let computed = hasher.finalize();
     computed.to_trailer_pair(kind).ok().map(|pair| alloc::vec![pair])
 }
-
 #[cfg(feature = "alloc")]
 type DigestBodyState = (BodyDigestHasher, DigestHeaderKind);
 #[cfg(feature = "alloc")]
 type DigestBodyOnData = fn(&mut DigestBodyState, &[u8]);
 #[cfg(feature = "alloc")]
 type DigestBodyFinish = fn(DigestBodyState) -> Option<OwnedTrailers>;
-
 /// Single-pass streaming [`Body`] combinator built on [`WithDeferredTrailers`] that computes
 /// RFC 9530 `Content-Digest` or `Repr-Digest` trailers at EOF without buffering the payload.
 #[cfg(feature = "alloc")]
@@ -887,7 +791,6 @@ type DigestBodyFinish = fn(DigestBodyState) -> Option<OwnedTrailers>;
 pub struct DigestBody<B> {
     inner: WithDeferredTrailers<B, DigestBodyState, DigestBodyOnData, DigestBodyFinish>,
 }
-
 #[cfg(feature = "alloc")]
 impl<B> DigestBody<B> {
     /// Wraps `inner` to hash streamed chunks and emit an RFC 9530 trailer of `kind` at EOF.
@@ -895,62 +798,52 @@ impl<B> DigestBody<B> {
     pub fn new(inner: B, kind: DigestHeaderKind, algorithms: DigestAlgorithms) -> Self {
         Self { inner: WithDeferredTrailers::new(inner, (BodyDigestHasher::new(algorithms), kind), digest_body_on_data, digest_body_finish) }
     }
-
     /// Wraps `inner` to emit an RFC 9530 `Content-Digest` trailer for `algorithms` at EOF.
     #[inline]
     pub fn content_digest(inner: B, algorithms: DigestAlgorithms) -> Self {
         Self::new(inner, DigestHeaderKind::ContentDigest, algorithms)
     }
-
     /// Wraps `inner` to emit an RFC 9530 `Repr-Digest` trailer for `algorithms` at EOF.
     #[inline]
     pub fn repr_digest(inner: B, algorithms: DigestAlgorithms) -> Self {
         Self::new(inner, DigestHeaderKind::ReprDigest, algorithms)
     }
-
     /// Wraps `inner` to emit a SHA-256 `Content-Digest` trailer at EOF.
     #[inline]
     pub fn sha256_content_digest(inner: B) -> Self {
         Self::content_digest(inner, DigestAlgorithms::sha256())
     }
-
     /// Wraps `inner` to emit a SHA-512 `Content-Digest` trailer at EOF.
     #[inline]
     pub fn sha512_content_digest(inner: B) -> Self {
         Self::content_digest(inner, DigestAlgorithms::sha512())
     }
-
     /// Wraps `inner` to emit a SHA-256 `Repr-Digest` trailer at EOF.
     #[inline]
     pub fn sha256_repr_digest(inner: B) -> Self {
         Self::repr_digest(inner, DigestAlgorithms::sha256())
     }
-
     /// Wraps `inner` to emit a SHA-512 `Repr-Digest` trailer at EOF.
     #[inline]
     pub fn sha512_repr_digest(inner: B) -> Self {
         Self::repr_digest(inner, DigestAlgorithms::sha512())
     }
-
     /// Returns a shared reference to the wrapped body.
     #[inline(always)]
     pub const fn inner(&self) -> &B {
         self.inner.get_ref()
     }
-
     /// Returns a mutable reference to the wrapped body.
     #[inline(always)]
     pub const fn inner_mut(&mut self) -> &mut B {
         self.inner.get_mut()
     }
-
     /// Consumes this combinator and returns the wrapped body.
     #[inline(always)]
     pub fn into_inner(self) -> B {
         self.inner.into_inner()
     }
 }
-
 #[cfg(feature = "alloc")]
 impl<B> Body for DigestBody<B>
 where
@@ -961,23 +854,19 @@ where
     type Data = B::Data;
     type Trailers = <B::Trailers as MergeTrailers<OwnedTrailers>>::Output;
     type Error = B::Error;
-
     #[inline]
     fn next_frame(&mut self) -> NextFrame<Self::Data, Self::Trailers, Self::Error> {
         self.inner.next_frame()
     }
-
     #[inline(always)]
     fn is_end_stream(&self) -> bool {
         self.inner.is_end_stream()
     }
-
     #[inline(always)]
     fn size_hint(&self) -> SizeHint {
         self.inner.size_hint()
     }
 }
-
 #[cfg(feature = "std")]
 macro_rules! impl_digest_io_common {
     ($name:ident<$t:ident>, $noun:literal) => {
@@ -1025,7 +914,6 @@ macro_rules! impl_digest_io_common {
         }
     };
 }
-
 /// Streaming `std::io::Read` adapter computing RFC 9530 digests in a single pass as bytes are read.
 #[cfg(feature = "std")]
 #[derive(Clone, Debug)]
@@ -1033,10 +921,8 @@ pub struct DigestReader<R> {
     inner: R,
     hasher: BodyDigestHasher,
 }
-
 #[cfg(feature = "std")]
 impl_digest_io_common!(DigestReader<R>, "reader");
-
 #[cfg(feature = "std")]
 #[inline]
 fn update_io_slices<B: core::ops::Deref<Target = [u8]>>(hasher: &mut BodyDigestHasher, bufs: &[B], mut rem: usize) {
@@ -1052,7 +938,6 @@ fn update_io_slices<B: core::ops::Deref<Target = [u8]>>(hasher: &mut BodyDigestH
         }
     }
 }
-
 #[cfg(feature = "std")]
 impl<R: std::io::Read> std::io::Read for DigestReader<R> {
     #[inline]
@@ -1063,7 +948,6 @@ impl<R: std::io::Read> std::io::Read for DigestReader<R> {
         }
         Ok(n)
     }
-
     #[inline]
     fn read_vectored(&mut self, bufs: &mut [std::io::IoSliceMut<'_>]) -> std::io::Result<usize> {
         let n = self.inner.read_vectored(bufs)?;
@@ -1071,7 +955,6 @@ impl<R: std::io::Read> std::io::Read for DigestReader<R> {
         Ok(n)
     }
 }
-
 /// Streaming `std::io::Write` adapter computing RFC 9530 digests in a single pass as bytes are written.
 #[cfg(feature = "std")]
 #[derive(Clone, Debug)]
@@ -1079,10 +962,8 @@ pub struct DigestWriter<W> {
     inner: W,
     hasher: BodyDigestHasher,
 }
-
 #[cfg(feature = "std")]
 impl_digest_io_common!(DigestWriter<W>, "writer");
-
 #[cfg(feature = "std")]
 impl<W: std::io::Write> std::io::Write for DigestWriter<W> {
     #[inline]
@@ -1093,14 +974,12 @@ impl<W: std::io::Write> std::io::Write for DigestWriter<W> {
         }
         Ok(n)
     }
-
     #[inline]
     fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
         let n = self.inner.write_vectored(bufs)?;
         update_io_slices(&mut self.hasher, bufs, n);
         Ok(n)
     }
-
     #[inline]
     fn flush(&mut self) -> std::io::Result<()> {
         self.inner.flush()
