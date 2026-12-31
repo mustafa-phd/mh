@@ -1,25 +1,32 @@
 //! All 58 routes / 46 endpoint families of `httpbin`, backed by `marbhttp` primitives,
 //! with full `httpbin-py` / `rattle-benchmark` differential parity.
 
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::io::Write as _;
 use std::time::{Duration, Instant};
 
 use marbhttp_body::digest::{Sha256, Sha512};
 use marbhttp_body::multipart::{extract_multipart_boundary, MultipartConfig, MultipartDecoder, MultipartStep};
+use marbhttp_header::span::RequestN;
 use marbhttp_header_secure::auth::{decode_basic_into, parse_authorization, Credentials};
 use marbhttp_header_secure::base64 as mh_base64;
 use marbhttp_header_secure::cookie::parse_cookies;
 use marbhttp_header_secure::{canonical_reason, SecureOutcome};
 
 use super::assets;
-use super::json::{write_json_str, write_kv_map, write_kv_map_opt, write_pretty_json, write_str_map, write_str_map_opt};
+use super::json::{write_entry_sep, write_json_latin1_bytes, write_json_latin1_inner, write_json_str, write_json_str_inner, write_kv_map, write_nl_indent, write_pretty_json, write_str_map};
 use super::mt19937::{append_fast_random_bytes, append_seeded_py_bytes, append_seeded_py_bytes_slice, generate_hex32, generate_uuid_v4, next_entropy_u64};
 use super::parity::{
     accepts_any_type, caller_may_not_set, contains_header_ctl, content_type_refusal, cookie_attribute_name, cookie_domain_error, cookie_input_error, encode_location_uri, escape_html, format_py_g, format_set_cookie,
-    is_env_cookie, is_env_header, is_inert_media_type, is_true_param, is_valid_cookie_name, is_valid_header_name, is_valid_uri_scheme, parse_cookie_attributes, parse_integer, parse_seconds, prefers_json,
-    redirect_allowed, request_cookie_host, servable_status, set_cookie_error, status_phrase, unsafe_redirect_target, uri_to_iri_part, whole_milliseconds, CookieAttrs, STATUS_REFUSAL,
+    is_env_cookie, is_env_header_bytes, is_inert_media_type, is_true_param, is_valid_cookie_name, is_valid_header_name, is_valid_uri_scheme, parse_cookie_attributes, parse_integer, parse_seconds, prefers_json,
+    redirect_allowed, request_cookie_host, servable_status, set_cookie_error, status_phrase, unsafe_redirect_target, uri_to_iri_part_cow, whole_milliseconds, CookieAttrs, STATUS_REFUSAL,
 };
-use super::{return_large_buf, take_large_buf, ConnState, MAX_IDLE_BUF_CAP};
+use super::{cached_http_date, compress_brotli, compress_gzip, compress_zlib, compress_zstd, return_large_buf, take_large_buf, ConnState, RespBody, MAX_IDLE_BUF_CAP};
+
+thread_local! {
+    static HEADER_NAME_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 /// Non-blocking action returned by [`dispatch`] for the event loop to execute.
 #[derive(Debug, Clone)]
@@ -169,43 +176,69 @@ pub fn dispatch(state: &mut ConnState, outcome: &SecureOutcome, peer_ip: &str, k
         "/image/jpeg" => return handle_get_only(state, &ctx, |st, c| send_fixed_content(st, c, "image/jpeg", assets::IMAGE_JPEG)),
         "/image/webp" => return handle_get_only(state, &ctx, |st, c| send_fixed_content(st, c, "image/webp", assets::IMAGE_WEBP)),
         "/image/svg" => return handle_get_only(state, &ctx, |st, c| send_fixed_content(st, c, "image/svg+xml", assets::IMAGE_SVG)),
-        "/" => return handle_get_only(state, &ctx, |st, c| send_simple(st, c, 200, "text/html; charset=utf-8", assets::INDEX_HTML, &[])),
-        "/legacy" => return handle_get_only(state, &ctx, |st, c| send_simple(st, c, 200, "text/html; charset=utf-8", assets::LEGACY_HTML, &[])),
+        "/" => return handle_get_only(state, &ctx, |st, c| send_static(st, c, 200, "text/html; charset=utf-8", assets::INDEX_HTML, &[])),
+        "/legacy" => return handle_get_only(state, &ctx, |st, c| send_static(st, c, 200, "text/html; charset=utf-8", assets::LEGACY_HTML, &[])),
         "/html" => return handle_get_only(state, &ctx, |st, c| send_fixed_content(st, c, "text/html; charset=utf-8", assets::MOBY_HTML)),
         "/xml" => return handle_get_only(state, &ctx, |st, c| send_fixed_content(st, c, "application/xml", assets::SAMPLE_XML)),
         "/json" => return handle_get_only(state, &ctx, |st, c| send_fixed_content(st, c, "application/json", assets::SAMPLE_JSON)),
         "/robots.txt" => return handle_get_only(state, &ctx, |st, c| send_fixed_content(st, c, "text/plain", assets::ROBOTS_TXT)),
         "/deny" => return handle_get_only(state, &ctx, |st, c| send_fixed_content(st, c, "text/plain", assets::DENY_TXT)),
         "/encoding/utf8" => return handle_get_only(state, &ctx, |st, c| send_fixed_content(st, c, "text/html; charset=utf-8", assets::UTF8_HTML)),
-        "/forms/post" => return handle_get_only(state, &ctx, |st, c| send_simple(st, c, 200, "text/html; charset=utf-8", assets::FORMS_POST_HTML, &[])),
-        "/spec.json" => return handle_get_only(state, &ctx, |st, c| send_simple(st, c, 200, "application/json", assets::SPEC_JSON, &[])),
+        "/forms/post" => return handle_get_only(state, &ctx, |st, c| send_static(st, c, 200, "text/html; charset=utf-8", assets::FORMS_POST_HTML, &[])),
+        "/spec.json" => return handle_get_only(state, &ctx, |st, c| send_static(st, c, 200, "application/json", assets::SPEC_JSON, &[])),
         _ => {}
     }
 
-    // Parameterized routes
+    // Hot parameterized routes with zero path String allocation
+    {
+        let path = ctx.path(&state.read_buf);
+        if let Some(rest) = path.strip_prefix("/bytes/") {
+            if let Ok(n) = rest.parse::<usize>() {
+                return handle_get_only(state, &ctx, |st, c| handle_bytes(st, c, n));
+            }
+        } else if let Some(rest) = path.strip_prefix("/status/") {
+            let codes = rest.split('/').next().unwrap_or("");
+            if !codes.is_empty() {
+                let chosen = pick_status_code(codes);
+                return handle_auth_route(state, &ctx, |st, c| handle_status(st, c, chosen));
+            }
+        } else if path.starts_with("/anything/") {
+            return handle_body_echo_route(state, &ctx, handle_anything);
+        } else if let Some(rest) = path.strip_prefix("/stream-bytes/") {
+            if let Ok(n) = rest.parse::<usize>() {
+                return handle_get_only(state, &ctx, |st, c| handle_stream_bytes(st, c, n));
+            }
+        } else if let Some(rest) = path.strip_prefix("/stream/") {
+            if let Ok(n) = rest.parse::<usize>() {
+                return handle_get_only(state, &ctx, |st, c| handle_stream_json(st, c, n));
+            }
+        } else if let Some(rest) = path.strip_prefix("/range/") {
+            if let Ok(n) = rest.parse::<usize>() {
+                return handle_get_only(state, &ctx, |st, c| handle_range(st, c, n));
+            }
+        } else if let Some(rest) = path.strip_prefix("/cache/") {
+            if let Ok(v) = rest.parse::<u64>() {
+                return handle_get_only(state, &ctx, |st, c| handle_cache_value(st, c, v));
+            }
+        } else if let Some(rest) = path.strip_prefix("/redirect/") {
+            if let Ok(n) = rest.parse::<usize>() {
+                return handle_get_only(state, &ctx, |st, c| handle_redirect(st, c, n, RedirectKind::Default));
+            }
+        } else if let Some(rest) = path.strip_prefix("/relative-redirect/") {
+            if let Ok(n) = rest.parse::<usize>() {
+                return handle_get_only(state, &ctx, |st, c| handle_redirect(st, c, n, RedirectKind::Relative));
+            }
+        } else if let Some(rest) = path.strip_prefix("/absolute-redirect/")
+            && let Ok(n) = rest.parse::<usize>()
+        {
+            return handle_get_only(state, &ctx, |st, c| handle_redirect(st, c, n, RedirectKind::Absolute));
+        }
+    }
+
+    // Remaining parameterized routes
     let path_owned = ctx.path(&state.read_buf).to_owned();
     let path = path_owned.as_str();
-    if let Some(rest) = path.strip_prefix("/bytes/") {
-        if let Ok(n) = rest.parse::<usize>() {
-            return handle_get_only(state, &ctx, |st, c| handle_bytes(st, c, n));
-        }
-    } else if let Some(rest) = path.strip_prefix("/stream-bytes/") {
-        if let Ok(n) = rest.parse::<usize>() {
-            return handle_get_only(state, &ctx, |st, c| handle_stream_bytes(st, c, n));
-        }
-    } else if let Some(rest) = path.strip_prefix("/stream/") {
-        if let Ok(n) = rest.parse::<usize>() {
-            return handle_get_only(state, &ctx, |st, c| handle_stream_json(st, c, n));
-        }
-    } else if let Some(rest) = path.strip_prefix("/status/") {
-        // /status/<codes> or /status/<codes>/<rest>
-        let codes = rest.split('/').next().unwrap_or("");
-        if !codes.is_empty() {
-            return handle_auth_route(state, &ctx, |st, c| handle_status(st, c, codes));
-        }
-    } else if path.starts_with("/anything/") {
-        return handle_body_echo_route(state, &ctx, handle_anything);
-    } else if let Some(rest) = path.strip_prefix("/delay/") {
+    if let Some(rest) = path.strip_prefix("/delay/") {
         if !rest.is_empty() && !rest.contains('/') {
             return handle_body_echo_route(state, &ctx, |st, c| handle_delay(st, c, rest));
         }
@@ -213,29 +246,9 @@ pub fn dispatch(state: &mut ConnState, outcome: &SecureOutcome, peer_ip: &str, k
         if !rest.is_empty() && !rest.contains('/') {
             return handle_get_only(state, &ctx, |st, c| handle_base64(st, c, rest));
         }
-    } else if let Some(rest) = path.strip_prefix("/range/") {
-        if let Ok(n) = rest.parse::<usize>() {
-            return handle_get_only(state, &ctx, |st, c| handle_range(st, c, n));
-        }
-    } else if let Some(rest) = path.strip_prefix("/cache/") {
-        if let Ok(v) = rest.parse::<u64>() {
-            return handle_get_only(state, &ctx, |st, c| handle_cache_value(st, c, v));
-        }
     } else if let Some(etag) = path.strip_prefix("/etag/") {
         if !etag.is_empty() && !etag.contains('/') {
             return handle_get_only(state, &ctx, |st, c| handle_etag(st, c, etag));
-        }
-    } else if let Some(rest) = path.strip_prefix("/redirect/") {
-        if let Ok(n) = rest.parse::<usize>() {
-            return handle_get_only(state, &ctx, |st, c| handle_redirect(st, c, n, RedirectKind::Default));
-        }
-    } else if let Some(rest) = path.strip_prefix("/relative-redirect/") {
-        if let Ok(n) = rest.parse::<usize>() {
-            return handle_get_only(state, &ctx, |st, c| handle_redirect(st, c, n, RedirectKind::Relative));
-        }
-    } else if let Some(rest) = path.strip_prefix("/absolute-redirect/") {
-        if let Ok(n) = rest.parse::<usize>() {
-            return handle_get_only(state, &ctx, |st, c| handle_redirect(st, c, n, RedirectKind::Absolute));
         }
     } else if let Some(rest) = path.strip_prefix("/basic-auth/") {
         if let Some((u, p)) = rest.split_once('/')
@@ -307,15 +320,15 @@ fn handle_options_for_route(state: &mut ConnState, ctx: &ReqCtx<'_>, allow: &str
     send_simple(state, ctx, 200, "text/html; charset=utf-8", b"", &[("Allow", allow)])
 }
 
-fn send_fixed_content(state: &mut ConnState, ctx: &ReqCtx<'_>, content_type: &str, body: &[u8]) -> DispatchAction {
+fn send_fixed_content(state: &mut ConnState, ctx: &ReqCtx<'_>, content_type: &str, body: &'static [u8]) -> DispatchAction {
     let status = match query_param_first(ctx.query(&state.read_buf), "status") {
         Some(val) => match servable_status(&val) {
             Some(s) => s,
-            None => return send_simple(state, ctx, 400, "text/plain; charset=utf-8", STATUS_REFUSAL.as_bytes(), &[]),
+            None => return send_static(state, ctx, 400, "text/plain; charset=utf-8", STATUS_REFUSAL.as_bytes(), &[]),
         },
         None => 200,
     };
-    send_simple(state, ctx, status, content_type, body, &[])
+    send_static(state, ctx, status, content_type, body, &[])
 }
 
 // ---------- /dump/request ----------
@@ -358,71 +371,80 @@ fn handle_dump_request(state: &mut ConnState, ctx: &ReqCtx<'_>) -> DispatchActio
         state.json_buf.extend_from_slice(b"\r\n");
     }
     state.json_buf.extend_from_slice(b"\r\n");
+    let req_body = match state.inline_body {
+        Some((start, end)) => &state.read_buf[start..end],
+        None => &state.body_buf,
+    };
     if ctx.is_chunked {
-        if !state.body_buf.is_empty() {
-            let _ = write!(state.json_buf, "{:x}\r\n", state.body_buf.len());
-            state.json_buf.extend_from_slice(&state.body_buf);
+        if !req_body.is_empty() {
+            let _ = write!(state.json_buf, "{:x}\r\n", req_body.len());
+            state.json_buf.extend_from_slice(req_body);
             state.json_buf.extend_from_slice(b"\r\n");
         }
         state.json_buf.extend_from_slice(b"0\r\n\r\n");
     } else {
-        state.json_buf.extend_from_slice(&state.body_buf);
+        state.json_buf.extend_from_slice(req_body);
     }
 
     let body_len = state.json_buf.len();
     write_response_head(state, ctx, 200, "text/plain; charset=utf-8", Some(body_len), &[]);
-    if !ctx.is_head {
-        append_resp_body(&mut state.resp_buf, &state.json_buf);
+    if !ctx.is_head && body_len > 0 {
+        state.resp_body = RespBody::JsonBuf;
     }
     DispatchAction::Respond { keep_alive: ctx.keep_alive }
 }
 
 // ---------- Core Inspection & Method Handlers ----------
 
-fn handle_get(state: &mut ConnState, ctx: &ReqCtx<'_>) -> DispatchAction {
-    let origin = resolve_origin(state, ctx);
-    let url = build_url(state, ctx);
-    let args = parse_query_params(ctx.query(&state.read_buf));
-    let hdrs = collect_sorted_headers(state, ctx);
+fn write_get_json(state: &mut ConnState, ctx: &ReqCtx<'_>) {
+    let raw = &state.read_buf[..ctx.head_len];
+    let origin = resolve_origin(&state.req, raw, ctx.peer_ip);
+    let query = ctx.query(raw);
 
     state.json_buf.clear();
     state.json_buf.extend_from_slice(b"{\n  \"args\": ");
-    write_kv_map(&mut state.json_buf, &args, 1);
+    write_query_args_json(&mut state.json_buf, query, Some(1));
     state.json_buf.extend_from_slice(b",\n  \"headers\": ");
-    write_str_map(&mut state.json_buf, &hdrs, 1);
+    write_collected_headers_json(&mut state.json_buf, &state.req, raw, query, true, Some(1));
     state.json_buf.extend_from_slice(b",\n  \"origin\": ");
-    write_json_str(&mut state.json_buf, &origin);
+    write_json_str(&mut state.json_buf, origin);
     state.json_buf.extend_from_slice(b",\n  \"url\": ");
-    write_json_str(&mut state.json_buf, &url);
+    write_url_json(&mut state.json_buf, &state.req, raw, ctx);
     state.json_buf.extend_from_slice(b"\n}\n");
+}
 
+fn handle_get(state: &mut ConnState, ctx: &ReqCtx<'_>) -> DispatchAction {
+    write_get_json(state, ctx);
     send_json_buf(state, ctx, 200, &[])
 }
 
 fn handle_headers(state: &mut ConnState, ctx: &ReqCtx<'_>) -> DispatchAction {
-    let hdrs = collect_sorted_headers(state, ctx);
+    let raw = &state.read_buf[..ctx.head_len];
+    let query = ctx.query(raw);
     state.json_buf.clear();
     state.json_buf.extend_from_slice(b"{\n  \"headers\": ");
-    write_str_map(&mut state.json_buf, &hdrs, 1);
+    write_collected_headers_json(&mut state.json_buf, &state.req, raw, query, true, Some(1));
     state.json_buf.extend_from_slice(b"\n}\n");
     send_json_buf(state, ctx, 200, &[])
 }
 
 fn handle_ip(state: &mut ConnState, ctx: &ReqCtx<'_>) -> DispatchAction {
-    let origin = resolve_origin(state, ctx);
+    let raw = &state.read_buf[..ctx.head_len];
+    let origin = resolve_origin(&state.req, raw, ctx.peer_ip);
     state.json_buf.clear();
     state.json_buf.extend_from_slice(b"{\n  \"origin\": ");
-    write_json_str(&mut state.json_buf, &origin);
+    write_json_str(&mut state.json_buf, origin);
     state.json_buf.extend_from_slice(b"\n}\n");
     send_json_buf(state, ctx, 200, &[])
 }
 
 fn handle_user_agent(state: &mut ConnState, ctx: &ReqCtx<'_>) -> DispatchAction {
-    let ua = state.req.get_header(&state.read_buf, b"User-Agent").map(decode_latin1);
+    let raw = &state.read_buf[..ctx.head_len];
+    let ua = state.req.get_header(raw, b"User-Agent");
     state.json_buf.clear();
     state.json_buf.extend_from_slice(b"{\n  \"user-agent\": ");
     match ua {
-        Some(ref s) => write_json_str(&mut state.json_buf, s),
+        Some(bytes) => write_json_latin1_bytes(&mut state.json_buf, bytes),
         None => state.json_buf.extend_from_slice(b"null"),
     }
     state.json_buf.extend_from_slice(b"\n}\n");
@@ -449,47 +471,15 @@ fn handle_anything(state: &mut ConnState, ctx: &ReqCtx<'_>) -> DispatchAction {
 }
 
 fn write_body_echo_json(state: &mut ConnState, ctx: &ReqCtx<'_>, include_json: bool, include_method: bool) {
-    let origin = resolve_origin(state, ctx);
-    let url = build_url(state, ctx);
-    let args = parse_query_params(ctx.query(&state.read_buf));
-    let hdrs = collect_sorted_headers(state, ctx);
-    let ct_bytes = state.req.get_header(&state.read_buf, b"Content-Type").unwrap_or(b"");
+    let body_len = state.request_body().len();
+    let raw_ct = state.req.get_header(&state.read_buf[..ctx.head_len], b"Content-Type").unwrap_or(b"");
+    let is_form_urlencoded = starts_with_ignore_ascii_case(raw_ct, b"application/x-www-form-urlencoded");
+    let is_multipart = !is_form_urlencoded && starts_with_ignore_ascii_case(raw_ct, b"multipart/form-data");
+    let is_raw_utf8 = !is_form_urlencoded && !is_multipart && body_len > 0 && std::str::from_utf8(state.request_body()).is_ok();
 
-    let mut form: Vec<(String, Vec<String>)> = Vec::new();
-    let mut files: Vec<(String, Vec<String>)> = Vec::new();
-    let mut data_str: Option<String> = None;
-    let mut parse_as_json = false;
-    let mut body_utf8: Option<&str> = None;
-
-    if starts_with_ignore_ascii_case(ct_bytes, b"application/x-www-form-urlencoded") {
-        if let Ok(s) = std::str::from_utf8(&state.body_buf) {
-            form = parse_query_params(s);
-        }
-        data_str = Some(String::new());
-    } else if starts_with_ignore_ascii_case(ct_bytes, b"multipart/form-data") {
-        if let Ok(boundary) = extract_multipart_boundary(ct_bytes, 70) {
-            parse_multipart_body(&state.body_buf, boundary, &mut form, &mut files);
-        }
-        data_str = Some(String::new());
-    } else if !state.body_buf.is_empty() {
-        match std::str::from_utf8(&state.body_buf) {
-            Ok(s) => {
-                body_utf8 = Some(s);
-                parse_as_json = true;
-            }
-            Err(_) => {
-                let mut uri = String::from("data:application/octet-stream;base64,");
-                encode_base64_into(&state.body_buf, &mut uri);
-                data_str = Some(uri);
-            }
-        }
-    } else {
-        data_str = Some(String::new());
-    }
-
-    // Pre-size `json_buf` once for large bodies (borrowing a warm buffer from the shared pool)
+    // Pre-size `json_buf` once for large bodies (borrowing a warm buffer from the per-worker pool)
     // to eliminate intermediate reallocations during escaping and pretty-printing.
-    let est_cap = if body_utf8.is_some() && include_json { state.body_buf.len().saturating_mul(4).saturating_add(1024) } else { state.body_buf.len().saturating_add(1024) };
+    let est_cap = if is_raw_utf8 && include_json { body_len.saturating_mul(4).saturating_add(1024) } else { body_len.saturating_add(1024) };
     if est_cap > state.json_buf.capacity() {
         if est_cap > MAX_IDLE_BUF_CAP {
             let old = std::mem::replace(&mut state.json_buf, take_large_buf(est_cap));
@@ -499,46 +489,88 @@ fn write_body_echo_json(state: &mut ConnState, ctx: &ReqCtx<'_>, include_json: b
         }
     }
 
-    state.json_buf.clear();
-    state.json_buf.extend_from_slice(b"{\n  \"args\": ");
-    write_kv_map(&mut state.json_buf, &args, 1);
-    state.json_buf.extend_from_slice(b",\n  \"data\": ");
-    if let Some(ref d) = data_str {
-        write_json_str(&mut state.json_buf, d);
-    } else if let Some(s) = body_utf8 {
-        write_json_str(&mut state.json_buf, s);
+    let raw = &state.read_buf[..ctx.head_len];
+    let body_bytes = match state.inline_body {
+        Some((start, end)) => &state.read_buf[start..end],
+        None => &state.body_buf,
+    };
+    let ct_bytes = state.req.get_header(raw, b"Content-Type").unwrap_or(b"");
+
+    let mut form: Vec<(String, Vec<String>)> = Vec::new();
+    let mut files: Vec<(String, Vec<String>)> = Vec::new();
+    let mut data_str: Option<String> = None;
+    let mut parse_as_json = false;
+    let mut body_utf8: Option<&str> = None;
+
+    if is_form_urlencoded {
+        if let Ok(s) = std::str::from_utf8(body_bytes) {
+            form = parse_query_params(s);
+        }
+        data_str = Some(String::new());
+    } else if is_multipart {
+        if let Ok(boundary) = extract_multipart_boundary(ct_bytes, 70) {
+            parse_multipart_body(body_bytes, boundary, &mut form, &mut files);
+        }
+        data_str = Some(String::new());
+    } else if !body_bytes.is_empty() {
+        match std::str::from_utf8(body_bytes) {
+            Ok(s) => {
+                body_utf8 = Some(s);
+                parse_as_json = true;
+            }
+            Err(_) => {
+                let mut uri = String::from("data:application/octet-stream;base64,");
+                encode_base64_into(body_bytes, &mut uri);
+                data_str = Some(uri);
+            }
+        }
     } else {
-        state.json_buf.extend_from_slice(b"\"\"");
+        data_str = Some(String::new());
     }
-    state.json_buf.extend_from_slice(b",\n  \"files\": ");
-    write_kv_map(&mut state.json_buf, &files, 1);
-    state.json_buf.extend_from_slice(b",\n  \"form\": ");
-    write_kv_map(&mut state.json_buf, &form, 1);
-    state.json_buf.extend_from_slice(b",\n  \"headers\": ");
-    write_str_map(&mut state.json_buf, &hdrs, 1);
+
+    let query = ctx.query(raw);
+    let origin = resolve_origin(&state.req, raw, ctx.peer_ip);
+    let out = &mut state.json_buf;
+    out.clear();
+    out.extend_from_slice(b"{\n  \"args\": ");
+    write_query_args_json(out, query, Some(1));
+    out.extend_from_slice(b",\n  \"data\": ");
+    if let Some(ref d) = data_str {
+        write_json_str(out, d);
+    } else if let Some(s) = body_utf8 {
+        write_json_str(out, s);
+    } else {
+        out.extend_from_slice(b"\"\"");
+    }
+    out.extend_from_slice(b",\n  \"files\": ");
+    write_kv_map(out, &files, 1);
+    out.extend_from_slice(b",\n  \"form\": ");
+    write_kv_map(out, &form, 1);
+    out.extend_from_slice(b",\n  \"headers\": ");
+    write_collected_headers_json(out, &state.req, raw, query, true, Some(1));
     if include_json {
-        state.json_buf.extend_from_slice(b",\n  \"json\": ");
+        out.extend_from_slice(b",\n  \"json\": ");
         if parse_as_json {
             if let Some(s) = body_utf8 {
-                if !write_pretty_json(&mut state.json_buf, s, 1) {
-                    state.json_buf.extend_from_slice(b"null");
+                if !write_pretty_json(out, s, 1) {
+                    out.extend_from_slice(b"null");
                 }
             } else {
-                state.json_buf.extend_from_slice(b"null");
+                out.extend_from_slice(b"null");
             }
         } else {
-            state.json_buf.extend_from_slice(b"null");
+            out.extend_from_slice(b"null");
         }
     }
     if include_method {
-        state.json_buf.extend_from_slice(b",\n  \"method\": ");
-        write_json_str(&mut state.json_buf, ctx.method(&state.read_buf));
+        out.extend_from_slice(b",\n  \"method\": ");
+        write_json_str(out, ctx.method(raw));
     }
-    state.json_buf.extend_from_slice(b",\n  \"origin\": ");
-    write_json_str(&mut state.json_buf, &origin);
-    state.json_buf.extend_from_slice(b",\n  \"url\": ");
-    write_json_str(&mut state.json_buf, &url);
-    state.json_buf.extend_from_slice(b"\n}\n");
+    out.extend_from_slice(b",\n  \"origin\": ");
+    write_json_str(out, origin);
+    out.extend_from_slice(b",\n  \"url\": ");
+    write_url_json(out, &state.req, raw, ctx);
+    out.extend_from_slice(b"\n}\n");
 }
 
 #[inline]
@@ -557,8 +589,9 @@ enum Compression {
 }
 
 fn handle_compressed(state: &mut ConnState, ctx: &ReqCtx<'_>, kind: Compression) -> DispatchAction {
-    let origin = resolve_origin(state, ctx);
-    let hdrs = collect_sorted_headers(state, ctx);
+    let raw = &state.read_buf[..ctx.head_len];
+    let origin = resolve_origin(&state.req, raw, ctx.peer_ip);
+    let query = ctx.query(raw);
 
     let (flag_key, encoding_hdr, flag_after_origin) = match kind {
         Compression::Gzip => ("gzipped", "gzip", false),
@@ -570,11 +603,11 @@ fn handle_compressed(state: &mut ConnState, ctx: &ReqCtx<'_>, kind: Compression)
     state.json_buf.clear();
     if flag_after_origin {
         state.json_buf.extend_from_slice(b"{\n  \"headers\": ");
-        write_str_map(&mut state.json_buf, &hdrs, 1);
+        write_collected_headers_json(&mut state.json_buf, &state.req, raw, query, true, Some(1));
         state.json_buf.extend_from_slice(b",\n  \"method\": ");
-        write_json_str(&mut state.json_buf, ctx.method(&state.read_buf));
+        write_json_str(&mut state.json_buf, ctx.method(raw));
         state.json_buf.extend_from_slice(b",\n  \"origin\": ");
-        write_json_str(&mut state.json_buf, &origin);
+        write_json_str(&mut state.json_buf, origin);
         state.json_buf.extend_from_slice(b",\n  \"");
         state.json_buf.extend_from_slice(flag_key.as_bytes());
         state.json_buf.extend_from_slice(b"\": true\n}\n");
@@ -582,28 +615,28 @@ fn handle_compressed(state: &mut ConnState, ctx: &ReqCtx<'_>, kind: Compression)
         state.json_buf.extend_from_slice(b"{\n  \"");
         state.json_buf.extend_from_slice(flag_key.as_bytes());
         state.json_buf.extend_from_slice(b"\": true,\n  \"headers\": ");
-        write_str_map(&mut state.json_buf, &hdrs, 1);
+        write_collected_headers_json(&mut state.json_buf, &state.req, raw, query, true, Some(1));
         state.json_buf.extend_from_slice(b",\n  \"method\": ");
-        write_json_str(&mut state.json_buf, ctx.method(&state.read_buf));
+        write_json_str(&mut state.json_buf, ctx.method(raw));
         state.json_buf.extend_from_slice(b",\n  \"origin\": ");
-        write_json_str(&mut state.json_buf, &origin);
+        write_json_str(&mut state.json_buf, origin);
         state.json_buf.extend_from_slice(b"\n}\n");
     }
 
     let ok = match kind {
-        Compression::Gzip => ConnState::compress_with(&mut state.gzip_enc, &state.json_buf, &mut state.comp_buf),
-        Compression::Deflate => ConnState::compress_with(&mut state.zlib_enc, &state.json_buf, &mut state.comp_buf),
-        Compression::Brotli => ConnState::compress_with(&mut state.brotli_enc, &state.json_buf, &mut state.comp_buf),
-        Compression::Zstd => ConnState::compress_with(&mut state.zstd_enc, &state.json_buf, &mut state.comp_buf),
+        Compression::Gzip => compress_gzip(&state.json_buf, &mut state.comp_buf),
+        Compression::Deflate => compress_zlib(&state.json_buf, &mut state.comp_buf),
+        Compression::Brotli => compress_brotli(&state.json_buf, &mut state.comp_buf),
+        Compression::Zstd => compress_zstd(&state.json_buf, &mut state.comp_buf),
     };
     if !ok {
-        return send_simple(state, ctx, 500, "text/plain", b"compression error", &[]);
+        return send_static(state, ctx, 500, "text/plain", b"compression error", &[]);
     }
 
     let body_len = state.comp_buf.len();
     write_response_head(state, ctx, 200, "application/json", Some(body_len), &[("Content-Encoding", encoding_hdr)]);
-    if !ctx.is_head {
-        state.resp_buf.extend_from_slice(&state.comp_buf);
+    if !ctx.is_head && body_len > 0 {
+        state.resp_body = RespBody::CompBuf;
     }
     DispatchAction::Respond { keep_alive: ctx.keep_alive }
 }
@@ -622,7 +655,6 @@ fn handle_uuid(state: &mut ConnState, ctx: &ReqCtx<'_>) -> DispatchAction {
 
 fn handle_bytes(state: &mut ConnState, ctx: &ReqCtx<'_>, n: usize) -> DispatchAction {
     let len = n.min(MAX_RANDOM_BYTES);
-    let seed = query_param_first_ci(ctx.query(&state.read_buf), "seed");
 
     write_response_head(state, ctx, 200, "application/octet-stream", Some(len), &[]);
     if !ctx.is_head && len > 0 {
@@ -633,6 +665,7 @@ fn handle_bytes(state: &mut ConnState, ctx: &ReqCtx<'_>, n: usize) -> DispatchAc
             let old = std::mem::replace(&mut state.resp_buf, large);
             return_large_buf(old);
         }
+        let seed = query_param_first_ci(ctx.query(&state.read_buf), "seed");
         let used_seed = seed.as_deref().is_some_and(|s| append_seeded_py_bytes(s, len, &mut state.resp_buf));
         if !used_seed {
             append_fast_random_bytes(&mut state.rng_state, &mut state.resp_buf, len);
@@ -643,14 +676,13 @@ fn handle_bytes(state: &mut ConnState, ctx: &ReqCtx<'_>, n: usize) -> DispatchAc
 
 fn handle_stream_bytes(state: &mut ConnState, ctx: &ReqCtx<'_>, n: usize) -> DispatchAction {
     let total = n.min(MAX_RANDOM_BYTES);
-    let q = ctx.query(&state.read_buf);
-    let chunk_size = query_param_first_ci(q, "chunk_size").and_then(|s| s.parse::<usize>().ok()).filter(|&c| c > 0).unwrap_or(10 * 1024);
-    let seed = query_param_first_ci(q, "seed");
+    let chunk_size = query_param_first_ci(ctx.query(&state.read_buf), "chunk_size").and_then(|s| s.parse::<usize>().ok()).filter(|&c| c > 0).unwrap_or(10 * 1024);
 
     if ctx.is_http10() {
         // RFC 9112 §6.1: never emit Transfer-Encoding: chunked to HTTP/1.0 clients.
         write_response_head(state, ctx, 200, "application/octet-stream", Some(total), &[]);
         if !ctx.is_head && total > 0 {
+            let seed = query_param_first_ci(ctx.query(&state.read_buf), "seed");
             let used_seed = seed.as_deref().is_some_and(|s| append_seeded_py_bytes(s, total, &mut state.resp_buf));
             if !used_seed {
                 append_fast_random_bytes(&mut state.rng_state, &mut state.resp_buf, total);
@@ -661,6 +693,7 @@ fn handle_stream_bytes(state: &mut ConnState, ctx: &ReqCtx<'_>, n: usize) -> Dis
 
     write_response_head(state, ctx, 200, "application/octet-stream", None, &[("Transfer-Encoding", "chunked")]);
     if !ctx.is_head {
+        let seed = query_param_first_ci(ctx.query(&state.read_buf), "seed");
         let mut remaining = total;
         let mut offset = 0usize;
         while remaining > 0 {
@@ -681,21 +714,20 @@ fn handle_stream_bytes(state: &mut ConnState, ctx: &ReqCtx<'_>, n: usize) -> Dis
 
 fn handle_stream_json(state: &mut ConnState, ctx: &ReqCtx<'_>, n: usize) -> DispatchAction {
     let count = n.min(MAX_STREAM_LINES);
-    let origin = resolve_origin(state, ctx);
-    let url = build_url(state, ctx);
-    let args = parse_query_params(ctx.query(&state.read_buf));
-    let hdrs = collect_headers(state, ctx, false);
+    let raw = &state.read_buf[..ctx.head_len];
+    let origin = resolve_origin(&state.req, raw, ctx.peer_ip);
+    let query = ctx.query(raw);
 
     state.json_buf.clear();
     for i in 0..count {
         state.json_buf.extend_from_slice(b"{\"url\": ");
-        write_json_str(&mut state.json_buf, &url);
+        write_url_json(&mut state.json_buf, &state.req, raw, ctx);
         state.json_buf.extend_from_slice(b", \"args\": ");
-        write_kv_map_opt(&mut state.json_buf, &args, None);
+        write_query_args_json(&mut state.json_buf, query, None);
         state.json_buf.extend_from_slice(b", \"headers\": ");
-        write_str_map_opt(&mut state.json_buf, &hdrs, None);
+        write_collected_headers_json(&mut state.json_buf, &state.req, raw, query, false, None);
         state.json_buf.extend_from_slice(b", \"origin\": ");
-        write_json_str(&mut state.json_buf, &origin);
+        write_json_str(&mut state.json_buf, origin);
         let _ = writeln!(state.json_buf, ", \"id\": {i}}}");
     }
     send_json_buf(state, ctx, 200, &[])
@@ -756,13 +788,18 @@ fn handle_drip(state: &mut ConnState, ctx: &ReqCtx<'_>) -> DispatchAction {
         pause * 1000.0,
     );
 
+    let initial_delay = if delay > 0.0 { Duration::from_secs_f64(delay) } else { Duration::ZERO };
+    if status_forbids_body(code) {
+        write_response_head(state, ctx, code, "application/octet-stream", None, &[("Server-Timing", st.as_str())]);
+        return if initial_delay.is_zero() { DispatchAction::Respond { keep_alive: ctx.keep_alive } } else { DispatchAction::DelayedRespond { ready_at: Instant::now() + initial_delay, keep_alive: ctx.keep_alive } };
+    }
+
     if chunked {
         write_response_head(state, ctx, code, "application/octet-stream", None, &[("Server-Timing", st.as_str()), ("Transfer-Encoding", "chunked")]);
     } else {
         write_response_head(state, ctx, code, "application/octet-stream", Some(numbytes), &[("Server-Timing", st.as_str())]);
     }
 
-    let initial_delay = if delay > 0.0 { Duration::from_secs_f64(delay) } else { Duration::ZERO };
     if ctx.is_head {
         return if initial_delay.is_zero() { DispatchAction::Respond { keep_alive: ctx.keep_alive } } else { DispatchAction::DelayedRespond { ready_at: Instant::now() + initial_delay, keep_alive: ctx.keep_alive } };
     }
@@ -897,62 +934,81 @@ fn handle_links(state: &mut ConnState, ctx: &ReqCtx<'_>, rest: &str) -> Dispatch
     state.json_buf.extend_from_slice(b"</body></html>");
     let body_len = state.json_buf.len();
     write_response_head(state, ctx, 200, "text/html; charset=utf-8", Some(body_len), &[]);
-    if !ctx.is_head {
-        state.resp_buf.extend_from_slice(&state.json_buf);
+    if !ctx.is_head && body_len > 0 {
+        state.resp_body = RespBody::JsonBuf;
     }
     DispatchAction::Respond { keep_alive: ctx.keep_alive }
 }
 
 // ---------- Status Codes ----------
 
-fn handle_status(state: &mut ConnState, ctx: &ReqCtx<'_>, codes: &str) -> DispatchAction {
-    let chosen = match pick_status_code(codes) {
-        Some(c) => c,
-        None => return send_simple(state, ctx, 400, "text/html; charset=utf-8", b"Invalid status code", &[]),
+fn handle_status(state: &mut ConnState, ctx: &ReqCtx<'_>, chosen: Option<u16>) -> DispatchAction {
+    let Some(chosen) = chosen else {
+        return send_static(state, ctx, 400, "text/html; charset=utf-8", b"Invalid status code", &[]);
     };
 
     let want_body = query_param_first(ctx.query(&state.read_buf), "body").is_some_and(|v| is_true_param(&v));
     let can_have_opt_body = want_body && chosen >= 200 && !matches!(chosen, 204 | 205 | 304 | 402 | 406 | 418);
 
     if can_have_opt_body {
-        let mut extra: Vec<(&str, &str)> = Vec::with_capacity(2);
+        let mut extra_arr = [("", ""); 2];
+        let mut extra_len = 0usize;
         match chosen {
-            301 | 302 | 303 | 305 | 307 => extra.push(("Location", "/redirect/1")),
-            401 => extra.push(("WWW-Authenticate", "Basic realm=\"Fake Realm\"")),
-            407 => extra.push(("Proxy-Authenticate", "Basic realm=\"Fake Realm\"")),
+            301 | 302 | 303 | 305 | 307 => {
+                extra_arr[extra_len] = ("Location", "/redirect/1");
+                extra_len += 1;
+            }
+            401 => {
+                extra_arr[extra_len] = ("WWW-Authenticate", "Basic realm=\"Fake Realm\"");
+                extra_len += 1;
+            }
+            407 => {
+                extra_arr[extra_len] = ("Proxy-Authenticate", "Basic realm=\"Fake Realm\"");
+                extra_len += 1;
+            }
             _ => {}
         }
-        extra.push(("Vary", "Accept"));
+        extra_arr[extra_len] = ("Vary", "Accept");
+        extra_len += 1;
+        let extra = &extra_arr[..extra_len];
 
-        let accept_vals: Vec<String> = state.req.get_all(&state.read_buf, b"Accept").filter_map(|b| std::str::from_utf8(b).ok().map(str::to_owned)).collect();
-        let accept_refs: Vec<&str> = accept_vals.iter().map(String::as_str).collect();
+        let mut accept_refs = [""; 64];
+        let mut accept_len = 0usize;
+        for b in state.req.get_all(&state.read_buf[..ctx.head_len], b"Accept") {
+            if accept_len < accept_refs.len()
+                && let Ok(s) = std::str::from_utf8(b)
+            {
+                accept_refs[accept_len] = s;
+                accept_len += 1;
+            }
+        }
         let desc = status_phrase(chosen);
 
-        if prefers_json(&accept_refs) {
+        if prefers_json(&accept_refs[..accept_len]) {
             state.json_buf.clear();
             let _ = write!(state.json_buf, "{{\n  \"code\": {chosen},\n  \"description\": ");
             write_json_str(&mut state.json_buf, desc);
             state.json_buf.extend_from_slice(b"\n}\n");
-            return send_json_buf(state, ctx, chosen, &extra);
+            return send_json_buf(state, ctx, chosen, extra);
         } else {
             let text = format!("{chosen} {desc}\n");
-            return send_simple(state, ctx, chosen, "text/plain", text.as_bytes(), &extra);
+            return send_simple(state, ctx, chosen, "text/plain", text.as_bytes(), extra);
         }
     }
 
     match chosen {
-        301 | 302 | 303 | 305 | 307 => send_simple(state, ctx, chosen, "text/html; charset=utf-8", b"", &[("Location", "/redirect/1")]),
+        301 | 302 | 303 | 305 | 307 => send_static(state, ctx, chosen, "text/html; charset=utf-8", b"", &[("Location", "/redirect/1")]),
         304 => send_no_body(state, ctx, 304, &[]),
         204 | 100..=199 => {
             write_response_head(state, ctx, chosen, "text/html; charset=utf-8", None, &[]);
             DispatchAction::Respond { keep_alive: ctx.keep_alive }
         }
-        401 => send_simple(state, ctx, 401, "text/html; charset=utf-8", b"", &[("WWW-Authenticate", "Basic realm=\"Fake Realm\"")]),
-        402 => send_simple(state, ctx, 402, "text/html; charset=utf-8", b"Fuck you, pay me!", &[("X-More-Info", "http://vimeo.com/22053820")]),
-        406 => send_simple(state, ctx, 406, "application/json", assets::NOT_ACCEPTABLE_JSON, &[]),
-        407 => send_simple(state, ctx, 407, "text/html; charset=utf-8", b"", &[("Proxy-Authenticate", "Basic realm=\"Fake Realm\"")]),
-        418 => send_simple(state, ctx, 418, "text/html; charset=utf-8", assets::TEAPOT_TXT, &[("X-More-Info", "http://tools.ietf.org/html/rfc2324")]),
-        _ => send_simple(state, ctx, chosen, "text/html; charset=utf-8", b"", &[]),
+        401 => send_static(state, ctx, 401, "text/html; charset=utf-8", b"", &[("WWW-Authenticate", "Basic realm=\"Fake Realm\"")]),
+        402 => send_static(state, ctx, 402, "text/html; charset=utf-8", b"Fuck you, pay me!", &[("X-More-Info", "http://vimeo.com/22053820")]),
+        406 => send_static(state, ctx, 406, "application/json", assets::NOT_ACCEPTABLE_JSON, &[]),
+        407 => send_static(state, ctx, 407, "text/html; charset=utf-8", b"", &[("Proxy-Authenticate", "Basic realm=\"Fake Realm\"")]),
+        418 => send_static(state, ctx, 418, "text/html; charset=utf-8", assets::TEAPOT_TXT, &[("X-More-Info", "http://tools.ietf.org/html/rfc2324")]),
+        _ => send_static(state, ctx, chosen, "text/html; charset=utf-8", b"", &[]),
     }
 }
 
@@ -997,49 +1053,23 @@ fn handle_cache(state: &mut ConnState, ctx: &ReqCtx<'_>) -> DispatchAction {
     if has_ims || has_inm {
         return send_no_body(state, ctx, 304, &[]);
     }
-    let date = *state.date_header();
+    let date = cached_http_date();
     let date_str = std::str::from_utf8(&date).unwrap_or("Thu, 01 Jan 1970 00:00:00 GMT");
+    let mut etag_buf = [0u8; 34];
+    etag_buf[0] = b'"';
     let mut etag_hex = [0u8; 32];
     generate_hex32(&mut etag_hex);
-    let etag_quoted = format!("\"{}\"", std::str::from_utf8(&etag_hex).unwrap_or("00000000000000000000000000000000"));
+    etag_buf[1..33].copy_from_slice(&etag_hex);
+    etag_buf[33] = b'"';
+    let etag_quoted = std::str::from_utf8(&etag_buf).unwrap_or("\"00000000000000000000000000000000\"");
 
-    let origin = resolve_origin(state, ctx);
-    let url = build_url(state, ctx);
-    let args = parse_query_params(ctx.query(&state.read_buf));
-    let hdrs = collect_sorted_headers(state, ctx);
-
-    state.json_buf.clear();
-    state.json_buf.extend_from_slice(b"{\n  \"args\": ");
-    write_kv_map(&mut state.json_buf, &args, 1);
-    state.json_buf.extend_from_slice(b",\n  \"headers\": ");
-    write_str_map(&mut state.json_buf, &hdrs, 1);
-    state.json_buf.extend_from_slice(b",\n  \"origin\": ");
-    write_json_str(&mut state.json_buf, &origin);
-    state.json_buf.extend_from_slice(b",\n  \"url\": ");
-    write_json_str(&mut state.json_buf, &url);
-    state.json_buf.extend_from_slice(b"\n}\n");
-
-    send_json_buf(state, ctx, 200, &[("Last-Modified", date_str), ("ETag", etag_quoted.as_str())])
+    write_get_json(state, ctx);
+    send_json_buf(state, ctx, 200, &[("Last-Modified", date_str), ("ETag", etag_quoted)])
 }
 
 fn handle_cache_value(state: &mut ConnState, ctx: &ReqCtx<'_>, value: u64) -> DispatchAction {
     let cc = format!("public, max-age={value}");
-    let origin = resolve_origin(state, ctx);
-    let url = build_url(state, ctx);
-    let args = parse_query_params(ctx.query(&state.read_buf));
-    let hdrs = collect_sorted_headers(state, ctx);
-
-    state.json_buf.clear();
-    state.json_buf.extend_from_slice(b"{\n  \"args\": ");
-    write_kv_map(&mut state.json_buf, &args, 1);
-    state.json_buf.extend_from_slice(b",\n  \"headers\": ");
-    write_str_map(&mut state.json_buf, &hdrs, 1);
-    state.json_buf.extend_from_slice(b",\n  \"origin\": ");
-    write_json_str(&mut state.json_buf, &origin);
-    state.json_buf.extend_from_slice(b",\n  \"url\": ");
-    write_json_str(&mut state.json_buf, &url);
-    state.json_buf.extend_from_slice(b"\n}\n");
-
+    write_get_json(state, ctx);
     send_json_buf(state, ctx, 200, &[("Cache-Control", cc.as_str())])
 }
 
@@ -1058,25 +1088,10 @@ fn handle_etag(state: &mut ConnState, ctx: &ReqCtx<'_>, raw_etag: &str) -> Dispa
     } else if let Some(ref val) = im
         && !etag_list_matches(val, &etag)
     {
-        return send_simple(state, ctx, 412, "text/html; charset=utf-8", b"", &[]);
+        return send_static(state, ctx, 412, "text/html; charset=utf-8", b"", &[]);
     }
 
-    let origin = resolve_origin(state, ctx);
-    let url = build_url(state, ctx);
-    let args = parse_query_params(ctx.query(&state.read_buf));
-    let hdrs = collect_sorted_headers(state, ctx);
-
-    state.json_buf.clear();
-    state.json_buf.extend_from_slice(b"{\n  \"args\": ");
-    write_kv_map(&mut state.json_buf, &args, 1);
-    state.json_buf.extend_from_slice(b",\n  \"headers\": ");
-    write_str_map(&mut state.json_buf, &hdrs, 1);
-    state.json_buf.extend_from_slice(b",\n  \"origin\": ");
-    write_json_str(&mut state.json_buf, &origin);
-    state.json_buf.extend_from_slice(b",\n  \"url\": ");
-    write_json_str(&mut state.json_buf, &url);
-    state.json_buf.extend_from_slice(b"\n}\n");
-
+    write_get_json(state, ctx);
     send_json_buf(state, ctx, 200, &[("ETag", etag.as_str())])
 }
 
@@ -1189,10 +1204,11 @@ fn handle_response_headers(state: &mut ConnState, ctx: &ReqCtx<'_>) -> DispatchA
     }
 
     let extra_refs: Vec<(&str, &str)> = extra_headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let status = custom_status.unwrap_or(200);
     let body_len = state.json_buf.len();
-    write_response_head(state, ctx, custom_status.unwrap_or(200), ct, Some(body_len), &extra_refs);
-    if !ctx.is_head {
-        state.resp_buf.extend_from_slice(&state.json_buf);
+    write_response_head(state, ctx, status, ct, Some(body_len), &extra_refs);
+    if !ctx.is_head && !status_forbids_body(status) && body_len > 0 {
+        state.resp_body = RespBody::JsonBuf;
     }
     DispatchAction::Respond { keep_alive: ctx.keep_alive }
 }
@@ -1321,7 +1337,7 @@ fn handle_digest_auth(state: &mut ConnState, ctx: &ReqCtx<'_>, rest: &str) -> Di
         let ha2 = match creds.qop.as_deref() {
             None | Some("auth") => Some(digest_hash(check_alg, &format!("{}:{req_uri}", ctx.method(raw)))),
             Some("auth-int") => {
-                let body_h = digest_hash_bytes(check_alg, &state.body_buf);
+                let body_h = digest_hash_bytes(check_alg, state.request_body());
                 Some(digest_hash(check_alg, &format!("{}:{req_uri}:{body_h}", ctx.method(raw))))
             }
             _ => None,
@@ -1712,14 +1728,15 @@ fn handle_redirect(state: &mut ConnState, ctx: &ReqCtx<'_>, n: usize, kind: Redi
         RedirectKind::Default => query_param_first(ctx.query(&state.read_buf), "absolute").is_some_and(|v| v.eq_ignore_ascii_case("true")),
     };
     let host = ctx.host(&state.read_buf);
+    let scheme = resolve_scheme(&state.req, &state.read_buf[..ctx.head_len]);
     let loc = if n <= 1 {
         if use_absolute {
-            format!("{}://{host}/get", resolve_scheme(state))
+            format!("{scheme}://{host}/get")
         } else {
             "/get".to_owned()
         }
     } else if use_absolute {
-        format!("{}://{host}/absolute-redirect/{}", resolve_scheme(state), n - 1)
+        format!("{scheme}://{host}/absolute-redirect/{}", n - 1)
     } else {
         format!("/relative-redirect/{}", n - 1)
     };
@@ -1743,7 +1760,7 @@ fn redirect_to_arg(state: &ConnState, ctx: &ReqCtx<'_>, name: &str) -> String {
     let ct = state.req.get_header(&state.read_buf, b"Content-Type").and_then(|b| std::str::from_utf8(b).ok()).unwrap_or("");
     let mime = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
     if mime == "application/x-www-form-urlencoded" || mime == "application/x-url-encoded" {
-        if let Ok(body_str) = std::str::from_utf8(&state.body_buf) {
+        if let Ok(body_str) = std::str::from_utf8(state.request_body()) {
             for (k, v) in parse_query_pairs(body_str) {
                 if k.eq_ignore_ascii_case(name) {
                     return v;
@@ -1755,7 +1772,7 @@ fn redirect_to_arg(state: &ConnState, ctx: &ReqCtx<'_>, name: &str) -> String {
     {
         let mut form = Vec::new();
         let mut files = Vec::new();
-        parse_multipart_body(&state.body_buf, boundary, &mut form, &mut files);
+        parse_multipart_body(state.request_body(), boundary, &mut form, &mut files);
         for (k, vals) in form {
             if k.eq_ignore_ascii_case(name)
                 && let Some(first) = vals.into_iter().next()
@@ -1807,22 +1824,28 @@ fn handle_image_negotiate(state: &mut ConnState, ctx: &ReqCtx<'_>) -> DispatchAc
     };
     let accept_opt = state.req.get_header(&state.read_buf, b"Accept").and_then(|b| std::str::from_utf8(b).ok()).map(str::to_ascii_lowercase);
     let Some(accept) = accept_opt else {
-        return send_simple(state, ctx, status, "image/png", assets::IMAGE_PNG, &[]);
+        return send_static(state, ctx, status, "image/png", assets::IMAGE_PNG, &[]);
     };
     if accept.contains("image/webp") {
-        send_simple(state, ctx, status, "image/webp", assets::IMAGE_WEBP, &[])
+        send_static(state, ctx, status, "image/webp", assets::IMAGE_WEBP, &[])
     } else if accept.contains("image/svg+xml") {
-        send_simple(state, ctx, status, "image/svg+xml", assets::IMAGE_SVG, &[])
+        send_static(state, ctx, status, "image/svg+xml", assets::IMAGE_SVG, &[])
     } else if accept.contains("image/jpeg") {
-        send_simple(state, ctx, status, "image/jpeg", assets::IMAGE_JPEG, &[])
+        send_static(state, ctx, status, "image/jpeg", assets::IMAGE_JPEG, &[])
     } else if accept.contains("image/png") || accept.contains("image/*") || accepts_any_type(&accept) {
-        send_simple(state, ctx, status, "image/png", assets::IMAGE_PNG, &[])
+        send_static(state, ctx, status, "image/png", assets::IMAGE_PNG, &[])
     } else {
-        send_simple(state, ctx, 406, "application/json", assets::NOT_ACCEPTABLE_JSON, &[])
+        send_static(state, ctx, 406, "application/json", assets::NOT_ACCEPTABLE_JSON, &[])
     }
 }
 
 // ---------- Response Writing Helpers ----------
+
+/// Returns `true` for HTTP status codes that MUST NOT carry a message body (RFC 9110 §15).
+#[inline]
+fn status_forbids_body(status: u16) -> bool {
+    (100..=199).contains(&status) || status == 204 || status == 304
+}
 
 fn send_error_json(state: &mut ConnState, ctx: &ReqCtx<'_>, status: u16, detail: &str) -> DispatchAction {
     state.json_buf.clear();
@@ -1837,15 +1860,23 @@ fn send_error_json(state: &mut ConnState, ctx: &ReqCtx<'_>, status: u16, detail:
 fn send_json_buf(state: &mut ConnState, ctx: &ReqCtx<'_>, status: u16, extra: &[(&str, &str)]) -> DispatchAction {
     let body_len = state.json_buf.len();
     write_response_head(state, ctx, status, "application/json", Some(body_len), extra);
-    if !ctx.is_head {
-        append_resp_body(&mut state.resp_buf, &state.json_buf);
+    if !ctx.is_head && !status_forbids_body(status) && body_len > 0 {
+        state.resp_body = RespBody::JsonBuf;
+    }
+    DispatchAction::Respond { keep_alive: ctx.keep_alive }
+}
+
+fn send_static(state: &mut ConnState, ctx: &ReqCtx<'_>, status: u16, content_type: &str, body: &'static [u8], extra: &[(&str, &str)]) -> DispatchAction {
+    write_response_head(state, ctx, status, content_type, Some(body.len()), extra);
+    if !ctx.is_head && !status_forbids_body(status) && !body.is_empty() {
+        state.resp_body = RespBody::Static(body);
     }
     DispatchAction::Respond { keep_alive: ctx.keep_alive }
 }
 
 fn send_simple(state: &mut ConnState, ctx: &ReqCtx<'_>, status: u16, content_type: &str, body: &[u8], extra: &[(&str, &str)]) -> DispatchAction {
     write_response_head(state, ctx, status, content_type, Some(body.len()), extra);
-    if !ctx.is_head {
+    if !ctx.is_head && !status_forbids_body(status) {
         append_resp_body(&mut state.resp_buf, body);
     }
     DispatchAction::Respond { keep_alive: ctx.keep_alive }
@@ -1868,27 +1899,53 @@ fn send_redirect_html(state: &mut ConnState, ctx: &ReqCtx<'_>, status: u16, loca
 }
 
 fn send_not_found(state: &mut ConnState, ctx: &ReqCtx<'_>) -> DispatchAction {
-    send_simple(state, ctx, 404, "text/html; charset=utf-8", assets::NOT_FOUND_HTML, &[])
+    send_static(state, ctx, 404, "text/html; charset=utf-8", assets::NOT_FOUND_HTML, &[])
 }
 
 fn send_method_not_allowed(state: &mut ConnState, ctx: &ReqCtx<'_>, allow: &str) -> DispatchAction {
-    send_simple(state, ctx, 405, "text/html; charset=utf-8", assets::METHOD_NOT_ALLOWED_HTML, &[("Allow", allow)])
+    send_static(state, ctx, 405, "text/html; charset=utf-8", assets::METHOD_NOT_ALLOWED_HTML, &[("Allow", allow)])
 }
 
 fn send_internal_error(state: &mut ConnState, ctx: &ReqCtx<'_>) -> DispatchAction {
-    send_simple(state, ctx, 500, "text/html; charset=utf-8", assets::INTERNAL_SERVER_ERROR_HTML, &[])
+    send_static(state, ctx, 500, "text/html; charset=utf-8", assets::INTERNAL_SERVER_ERROR_HTML, &[])
+}
+
+#[inline]
+fn push_usize_dec(out: &mut Vec<u8>, mut v: usize) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&buf[i..]);
 }
 
 fn write_response_head(state: &mut ConnState, ctx: &ReqCtx<'_>, status: u16, content_type: &str, content_length: Option<usize>, extra: &[(&str, &str)]) {
-    let date = *state.date_header();
+    let date = cached_http_date();
     let raw = &state.read_buf[..ctx.head_len];
     let origin_bytes: &[u8] = ctx.origin_hdr(raw).map_or(b"*", str::as_bytes);
     let is_options = ctx.method(raw) == "OPTIONS";
-    let acrh = if is_options { state.req.get_header(raw, b"Access-Control-Request-Headers").map(<[u8]>::to_vec) } else { None };
+    let acrh_range = if is_options {
+        state.req.headers_slice().iter().find(|h| h.name.get(raw).is_some_and(|n| n.eq_ignore_ascii_case(b"Access-Control-Request-Headers"))).map(|h| (h.value.off as usize, (h.value.off + h.value.len) as usize))
+    } else {
+        None
+    };
+    let suppress_cl = (100..=199).contains(&status) || status == 204;
+    let suppress_te = status_forbids_body(status);
+    state.resp_body = RespBody::Inline;
     let out = &mut state.resp_buf;
     out.clear();
     let reason = status_reason(status);
-    let _ = write!(out, "HTTP/1.1 {status} {reason}\r\nServer: mh-httpbin\r\nDate: ");
+    out.extend_from_slice(b"HTTP/1.1 ");
+    push_usize_dec(out, usize::from(status));
+    out.push(b' ');
+    out.extend_from_slice(reason.as_bytes());
+    out.extend_from_slice(b"\r\nServer: mh-httpbin\r\nDate: ");
     out.extend_from_slice(&date);
     out.extend_from_slice(b"\r\n");
     if !content_type.is_empty() {
@@ -1896,8 +1953,10 @@ fn write_response_head(state: &mut ConnState, ctx: &ReqCtx<'_>, status: u16, con
         out.extend_from_slice(content_type.as_bytes());
         out.extend_from_slice(b"\r\n");
     }
-    if let Some(cl) = content_length {
-        let _ = write!(out, "Content-Length: {cl}\r\n");
+    if !suppress_cl && let Some(cl) = content_length {
+        out.extend_from_slice(b"Content-Length: ");
+        push_usize_dec(out, cl);
+        out.extend_from_slice(b"\r\n");
     }
     out.extend_from_slice(if ctx.keep_alive { b"Connection: keep-alive\r\n" } else { b"Connection: close\r\n" });
     out.extend_from_slice(b"Access-Control-Allow-Origin: ");
@@ -1905,13 +1964,16 @@ fn write_response_head(state: &mut ConnState, ctx: &ReqCtx<'_>, status: u16, con
     out.extend_from_slice(b"\r\nAccess-Control-Allow-Credentials: true\r\nAccess-Control-Expose-Headers: WWW-Authenticate\r\nX-Content-Type-Options: nosniff\r\n");
     if is_options {
         out.extend_from_slice(b"Access-Control-Allow-Methods: GET, POST, PUT, DELETE, PATCH, OPTIONS\r\nAccess-Control-Max-Age: 3600\r\n");
-        if let Some(ref rh) = acrh {
+        if let Some((s, e)) = acrh_range {
             out.extend_from_slice(b"Access-Control-Allow-Headers: ");
-            out.extend_from_slice(rh);
+            out.extend_from_slice(&raw[s..e]);
             out.extend_from_slice(b"\r\n");
         }
     }
     for &(k, v) in extra {
+        if suppress_te && k.eq_ignore_ascii_case("Transfer-Encoding") {
+            continue;
+        }
         for &b in k.as_bytes() {
             if !matches!(b, b'\r' | b'\n' | 0) {
                 out.push(b);
@@ -1961,81 +2023,183 @@ fn status_reason(code: u16) -> &'static str {
 
 // ---------- Header, URL, Query, Multipart & Base64 Utilities ----------
 
-fn resolve_scheme(state: &ConnState) -> String {
-    if let Some(proto) = state.req.get_header(&state.read_buf, b"X-Forwarded-Proto").and_then(|b| std::str::from_utf8(b).ok()).filter(|s| is_valid_uri_scheme(s)) {
-        return proto.to_owned();
+#[inline]
+fn resolve_scheme<'a>(req: &RequestN<64>, raw: &'a [u8]) -> &'a str {
+    if let Some(proto) = req.get_header(raw, b"X-Forwarded-Proto").and_then(|b| std::str::from_utf8(b).ok()).filter(|s| is_valid_uri_scheme(s)) {
+        return proto;
     }
-    if let Some(proto) = state.req.get_header(&state.read_buf, b"X-Forwarded-Protocol").and_then(|b| std::str::from_utf8(b).ok()).filter(|s| is_valid_uri_scheme(s)) {
-        return proto.to_owned();
+    if let Some(proto) = req.get_header(raw, b"X-Forwarded-Protocol").and_then(|b| std::str::from_utf8(b).ok()).filter(|s| is_valid_uri_scheme(s)) {
+        return proto;
     }
-    if state.req.get_header(&state.read_buf, b"X-Forwarded-Ssl").is_some_and(|v| v == b"on") {
-        return "https".to_owned();
+    if req.get_header(raw, b"X-Forwarded-Ssl").is_some_and(|v| v == b"on") {
+        return "https";
     }
-    "http".to_owned()
+    "http"
 }
 
+#[inline]
 fn is_secure_request(state: &ConnState) -> bool {
-    resolve_scheme(state) == "https"
+    resolve_scheme(&state.req, &state.read_buf) == "https"
 }
 
-fn resolve_origin(state: &ConnState, ctx: &ReqCtx<'_>) -> String {
-    if let Some(xff) = state.req.get_header(&state.read_buf, b"X-Forwarded-For")
+#[inline]
+fn resolve_origin<'a>(req: &RequestN<64>, raw: &'a [u8], peer_ip: &'a str) -> &'a str {
+    if let Some(xff) = req.get_header(raw, b"X-Forwarded-For")
         && let Ok(s) = std::str::from_utf8(xff)
     {
-        return s.to_owned();
+        return s;
     }
-    ctx.peer_ip.to_owned()
+    peer_ip
 }
 
-fn build_url(state: &ConnState, ctx: &ReqCtx<'_>) -> String {
-    let scheme = resolve_scheme(state);
-    let raw = &state.read_buf[..ctx.head_len];
+/// Streams the full request URL as a JSON string directly into `out` with zero heap allocation
+/// on the common ASCII / non-percent-encoded path.
+#[inline]
+fn write_url_json(out: &mut Vec<u8>, req: &RequestN<64>, raw: &[u8], ctx: &ReqCtx<'_>) {
+    let scheme = resolve_scheme(req, raw);
     let host = ctx.host(raw);
-    let path_iri = uri_to_iri_part(ctx.path(raw), false);
+    let path_iri = uri_to_iri_part_cow(ctx.path(raw), false);
     let query = ctx.query(raw);
-    let mut url = String::with_capacity(scheme.len() + 3 + host.len() + path_iri.len() + query.len() + 1);
-    url.push_str(&scheme);
-    url.push_str("://");
-    url.push_str(host);
-    url.push_str(&path_iri);
+    out.push(b'"');
+    write_json_str_inner(out, scheme);
+    out.extend_from_slice(b"://");
+    write_json_str_inner(out, host);
+    write_json_str_inner(out, &path_iri);
     if !query.is_empty() {
-        url.push('?');
-        url.push_str(&uri_to_iri_part(query, true));
+        out.push(b'?');
+        let query_iri = uri_to_iri_part_cow(query, true);
+        write_json_str_inner(out, &query_iri);
     }
-    url
+    out.push(b'"');
 }
 
 fn decode_latin1(bytes: &[u8]) -> String {
     bytes.iter().map(|&b| b as char).collect()
 }
 
-/// Collects request headers with Werkzeug/Flask title-casing, joining duplicates with `","`,
-/// filtering `ENV_HEADERS` unless `show_env` is present in the query string, sorted by key.
-fn collect_sorted_headers(state: &ConnState, ctx: &ReqCtx<'_>) -> Vec<(String, String)> {
-    collect_headers(state, ctx, true)
-}
+/// Collects request headers with Werkzeug/Flask title-casing, O(H) open-addressed deduplication
+/// (joining duplicates with `","`), filtering `ENV_HEADERS` unless `show_env` is present, and
+/// streaming directly to `out` with zero per-header heap allocations.
+fn write_collected_headers_json(out: &mut Vec<u8>, req: &RequestN<64>, raw: &[u8], query: &str, sort: bool, depth: Option<usize>) {
+    const NONE_IDX: u8 = u8::MAX;
+    const TABLE_MASK: usize = 127;
 
-fn collect_headers(state: &ConnState, ctx: &ReqCtx<'_>, sort: bool) -> Vec<(String, String)> {
-    let raw = &state.read_buf[..ctx.head_len];
-    let show_env = has_query_key(ctx.query(raw), "show_env");
-    let mut map: Vec<(String, String)> = Vec::with_capacity(state.req.count);
-    for (name_b, val_b) in state.req.headers_iter(raw) {
-        let name = title_case_header(name_b);
-        if !show_env && is_env_header(&name.to_ascii_lowercase()) {
-            continue;
-        }
-        let val = decode_latin1(val_b);
-        if let Some((_, existing)) = map.iter_mut().find(|(k, _)| *k == name) {
-            existing.push(',');
-            existing.push_str(&val);
-        } else {
-            map.push((name, val));
-        }
+    #[derive(Clone, Copy)]
+    struct HeaderEntry {
+        name_start: u32,
+        name_end: u32,
+        first_val: u8,
+        last_val: u8,
     }
-    if sort {
-        map.sort_by(|a, b| a.0.cmp(&b.0));
+
+    #[derive(Clone, Copy)]
+    struct ValNode {
+        start: u32,
+        end: u32,
+        next: u8,
     }
-    map
+
+    let show_env = has_query_key(query, "show_env");
+    let mut entries = [HeaderEntry { name_start: 0, name_end: 0, first_val: NONE_IDX, last_val: NONE_IDX }; 64];
+    let mut val_nodes = [ValNode { start: 0, end: 0, next: NONE_IDX }; 64];
+    let mut table = [NONE_IDX; 128];
+    let mut unique_len = 0usize;
+    let mut val_len = 0usize;
+
+    HEADER_NAME_SCRATCH.with(|cell| {
+        let mut names = cell.borrow_mut();
+        names.clear();
+        for h in req.headers_slice() {
+            if unique_len >= 64 || val_len >= 64 {
+                break;
+            }
+            let Some(name_b) = h.name.get(raw) else {
+                continue;
+            };
+            if !show_env && is_env_header_bytes(name_b) {
+                continue;
+            }
+            let name_start = names.len();
+            let mut hash = 0xcbf2_9ce4_8422_2325u64;
+            let mut cap_next = true;
+            for &b in name_b {
+                let c = if cap_next { b.to_ascii_uppercase() } else { b.to_ascii_lowercase() };
+                names.push(c);
+                hash ^= u64::from(c);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                cap_next = b == b'-';
+            }
+            let name_end = names.len();
+
+            let val_start = h.value.off;
+            let val_end = h.value.off + h.value.len;
+            let node_idx = val_len as u8;
+            val_nodes[val_len] = ValNode { start: val_start, end: val_end, next: NONE_IDX };
+            val_len += 1;
+
+            let mut slot = (hash as usize) & TABLE_MASK;
+            loop {
+                let cur = table[slot];
+                if cur == NONE_IDX {
+                    let entry_idx = unique_len as u8;
+                    entries[unique_len] = HeaderEntry { name_start: name_start as u32, name_end: name_end as u32, first_val: node_idx, last_val: node_idx };
+                    table[slot] = entry_idx;
+                    unique_len += 1;
+                    break;
+                }
+                let e = &mut entries[cur as usize];
+                if names[e.name_start as usize..e.name_end as usize] == names[name_start..name_end] {
+                    names.truncate(name_start);
+                    val_nodes[e.last_val as usize].next = node_idx;
+                    e.last_val = node_idx;
+                    break;
+                }
+                slot = (slot + 1) & TABLE_MASK;
+            }
+        }
+
+        if unique_len == 0 {
+            out.extend_from_slice(b"{}");
+            return;
+        }
+
+        let mut order = [0u8; 64];
+        for (i, slot) in order[..unique_len].iter_mut().enumerate() {
+            *slot = i as u8;
+        }
+        if sort {
+            order[..unique_len].sort_by(|&a, &b| {
+                let ea = entries[a as usize];
+                let eb = entries[b as usize];
+                names[ea.name_start as usize..ea.name_end as usize].cmp(&names[eb.name_start as usize..eb.name_end as usize])
+            });
+        }
+
+        let inner = depth.map(|d| d + 1);
+        out.push(b'{');
+        for (idx, &entry_idx) in order[..unique_len].iter().enumerate() {
+            write_entry_sep(out, idx, inner);
+            let e = entries[entry_idx as usize];
+            write_json_latin1_bytes(out, &names[e.name_start as usize..e.name_end as usize]);
+            out.extend_from_slice(b": \"");
+            let mut node_idx = e.first_val;
+            let mut first = true;
+            while node_idx != NONE_IDX {
+                if !first {
+                    out.push(b',');
+                }
+                first = false;
+                let vn = val_nodes[node_idx as usize];
+                write_json_latin1_inner(out, &raw[vn.start as usize..vn.end as usize]);
+                node_idx = vn.next;
+            }
+            out.push(b'"');
+        }
+        if let Some(d) = depth {
+            write_nl_indent(out, d);
+        }
+        out.push(b'}');
+    });
 }
 
 fn title_case_header(name: &[u8]) -> String {
@@ -2047,6 +2211,80 @@ fn title_case_header(name: &[u8]) -> String {
         cap_next = b == b'-';
     }
     out
+}
+
+/// Formats query parameters directly into `out` as sorted Python-compatible JSON
+/// (`single -> "val"`, `multiple -> ["v1", "v2"]`, `empty -> {}`) with zero heap allocation
+/// for empty or single-parameter unencoded queries.
+fn write_query_args_json(out: &mut Vec<u8>, query: &str, depth: Option<usize>) {
+    if query.is_empty() {
+        out.extend_from_slice(b"{}");
+        return;
+    }
+    if !query.contains('&') {
+        let (k_raw, v_raw) = query.split_once('=').unwrap_or((query, ""));
+        let k = percent_decode_cow(k_raw, true);
+        let v = percent_decode_cow(v_raw, true);
+        let inner = depth.map(|d| d + 1);
+        out.push(b'{');
+        write_entry_sep(out, 0, inner);
+        write_json_str(out, &k);
+        out.extend_from_slice(b": ");
+        write_json_str(out, &v);
+        if let Some(d) = depth {
+            write_nl_indent(out, d);
+        }
+        out.push(b'}');
+        return;
+    }
+    let mut pairs: Vec<(Cow<'_, str>, Cow<'_, str>)> = Vec::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k_raw, v_raw) = pair.split_once('=').unwrap_or((pair, ""));
+        pairs.push((percent_decode_cow(k_raw, true), percent_decode_cow(v_raw, true)));
+    }
+    if pairs.is_empty() {
+        out.extend_from_slice(b"{}");
+        return;
+    }
+    // `slice::sort_by` is stable, preserving duplicate value order per key.
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let inner = depth.map(|d| d + 1);
+    let arr_inner = depth.map(|d| d + 2);
+    out.push(b'{');
+    let mut i = 0usize;
+    let mut key_idx = 0usize;
+    while i < pairs.len() {
+        let mut end = i + 1;
+        while end < pairs.len() && pairs[end].0 == pairs[i].0 {
+            end += 1;
+        }
+        write_entry_sep(out, key_idx, inner);
+        write_json_str(out, &pairs[i].0);
+        out.extend_from_slice(b": ");
+        if end - i == 1 {
+            write_json_str(out, &pairs[i].1);
+        } else {
+            out.push(b'[');
+            for (vi, (_, v)) in pairs[i..end].iter().enumerate() {
+                write_entry_sep(out, vi, arr_inner);
+                write_json_str(out, v);
+            }
+            if let Some(d) = inner {
+                write_nl_indent(out, d);
+            }
+            out.push(b']');
+        }
+        key_idx += 1;
+        i = end;
+    }
+    if let Some(d) = depth {
+        write_nl_indent(out, d);
+    }
+    out.push(b'}');
 }
 
 fn parse_query_pairs(query: &str) -> Vec<(String, String)> {
@@ -2083,20 +2321,28 @@ fn parse_query_params(query: &str) -> Vec<(String, Vec<String>)> {
     map
 }
 
+#[inline]
 fn has_query_key(query: &str, name: &str) -> bool {
+    if query.is_empty() {
+        return false;
+    }
     for pair in query.split('&') {
         if pair.is_empty() {
             continue;
         }
         let k_raw = pair.split('=').next().unwrap_or("");
-        if percent_decode(k_raw, true) == name {
+        if percent_decode_cow(k_raw, true) == name {
             return true;
         }
     }
     false
 }
 
-fn query_param_first(query: &str, name: &str) -> Option<String> {
+#[inline]
+fn query_param_first<'a>(query: &'a str, name: &str) -> Option<Cow<'a, str>> {
+    if query.is_empty() {
+        return None;
+    }
     for pair in query.split('&') {
         if pair.is_empty() {
             continue;
@@ -2105,14 +2351,18 @@ fn query_param_first(query: &str, name: &str) -> Option<String> {
             Some((k, v)) => (k, v),
             None => (pair, ""),
         };
-        if percent_decode(k_raw, true) == name {
-            return Some(percent_decode(v_raw, true));
+        if percent_decode_cow(k_raw, true) == name {
+            return Some(percent_decode_cow(v_raw, true));
         }
     }
     None
 }
 
-fn query_param_first_ci(query: &str, name: &str) -> Option<String> {
+#[inline]
+fn query_param_first_ci<'a>(query: &'a str, name: &str) -> Option<Cow<'a, str>> {
+    if query.is_empty() {
+        return None;
+    }
     for pair in query.split('&') {
         if pair.is_empty() {
             continue;
@@ -2121,17 +2371,18 @@ fn query_param_first_ci(query: &str, name: &str) -> Option<String> {
             Some((k, v)) => (k, v),
             None => (pair, ""),
         };
-        if percent_decode(k_raw, true).eq_ignore_ascii_case(name) {
-            return Some(percent_decode(v_raw, true));
+        if percent_decode_cow(k_raw, true).eq_ignore_ascii_case(name) {
+            return Some(percent_decode_cow(v_raw, true));
         }
     }
     None
 }
 
-fn percent_decode(input: &str, plus_as_space: bool) -> String {
+#[inline]
+fn percent_decode_cow(input: &str, plus_as_space: bool) -> Cow<'_, str> {
     let bytes = input.as_bytes();
     if !bytes.contains(&b'%') && (!plus_as_space || !bytes.contains(&b'+')) {
-        return input.to_owned();
+        return Cow::Borrowed(input);
     }
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
@@ -2156,7 +2407,11 @@ fn percent_decode(input: &str, plus_as_space: bool) -> String {
             }
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    Cow::Owned(String::from_utf8_lossy(&out).into_owned())
+}
+
+fn percent_decode(input: &str, plus_as_space: bool) -> String {
+    percent_decode_cow(input, plus_as_space).into_owned()
 }
 
 #[inline]

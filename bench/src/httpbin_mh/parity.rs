@@ -1,6 +1,7 @@
 //! Exact `httpbin-py` parity helpers: redirect target safety, response-headers validation,
 //! cookie attribute parsing, `Accept` negotiation, strict integer/seconds parsing, and status phrases.
 
+use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 pub const ENV_HEADERS: &[&str] = &[
@@ -59,6 +60,11 @@ pub const STATUS_REFUSAL: &str = "invalid status: use a code from 200 to 599 tha
 
 pub fn is_env_header(name_lower: &str) -> bool {
     ENV_HEADERS.contains(&name_lower)
+}
+
+#[inline]
+pub fn is_env_header_bytes(name: &[u8]) -> bool {
+    ENV_HEADERS.iter().any(|h| h.as_bytes().eq_ignore_ascii_case(name))
 }
 
 pub fn is_env_cookie(name: &str) -> bool {
@@ -1009,11 +1015,12 @@ pub fn encode_location_uri(target: &str) -> String {
     out
 }
 
-/// Decodes `%XX` sequences in a URL path or query matching Werkzeug's `uri_to_iri`.
-pub fn uri_to_iri_part(input: &str, is_query: bool) -> String {
+/// Decodes `%XX` sequences in a URL path or query matching Werkzeug's `uri_to_iri`,
+/// borrowing `input` with zero heap allocation when no `%` is present.
+pub fn uri_to_iri_part_cow<'a>(input: &'a str, is_query: bool) -> Cow<'a, str> {
     let b = input.as_bytes();
     if !b.contains(&b'%') {
-        return input.to_owned();
+        return Cow::Borrowed(input);
     }
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
@@ -1052,5 +1059,10 @@ pub fn uri_to_iri_part(input: &str, is_query: bool) -> String {
             break;
         }
     }
-    out
+    Cow::Owned(out)
+}
+
+/// Decodes `%XX` sequences in a URL path or query matching Werkzeug's `uri_to_iri`.
+pub fn uri_to_iri_part(input: &str, is_query: bool) -> String {
+    uri_to_iri_part_cow(input, is_query).into_owned()
 }
