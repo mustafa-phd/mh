@@ -23,7 +23,7 @@ Options:
   --doc-only             Only run parallel per-crate doctests across the 6 library crates.
   --no-default-features  Build and test with `--no-default-features` (split HTTP/1.x vs H2/H3).
   --alloc                Build and test HTTP/1.x + H3 crates with `--no-default-features --features alloc`.
-  --all-features         Build and test HTTP/1.x + H2 with `--all-features` and H3 with `--features std,quinn-proto`.
+  --all-features         Build and test HTTP/1.x + H2 with `--all-features` and H3 with `--features std,quinn-proto,quinn-proto-ring,quinn`.
   --no-cache             Bypass the content-addressed doctest cache and re-run all doctests.
   -h, --help             Show this help message and exit.
 EOF
@@ -105,10 +105,10 @@ case "$FEATURE_MODE" in
         H3_JSON="${TMP_DIR}/h3_features.json"
         if [ "$DOC_ONLY" -eq 1 ]; then
             cargo build --all-features --lib -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 --message-format=json >"$AF_JSON"
-            cargo build --features std,quinn-proto --lib -p marbhttp-h3 --message-format=json >"$H3_JSON"
+            cargo build --features std,quinn-proto,quinn-proto-ring,quinn --lib -p marbhttp-h3 --message-format=json >"$H3_JSON"
         else
             cargo test --all-features --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 --no-run --no-fail-fast --message-format=json >"$AF_JSON"
-            cargo test --features std,quinn-proto --lib --tests -p marbhttp-h3 --no-run --no-fail-fast --message-format=json >"$H3_JSON"
+            cargo test --features std,quinn-proto,quinn-proto-ring,quinn --lib --tests -p marbhttp-h3 --no-run --no-fail-fast --message-format=json >"$H3_JSON"
         fi
         JSON_SPECS=("af:${AF_JSON}:marbhttp_header,marbhttp_header_secure,marbhttp_body,marbhttp_body_secure,marbhttp_h2" "h3:${H3_JSON}:marbhttp_h3")
         ;;

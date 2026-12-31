@@ -167,8 +167,8 @@ cargo run --example h3_roundtrip -p marbhttp-h3
 #  and workspace + optional-feature + HTTP/3 (`std`) + fuzz Clippy;
 #  .githooks/pre-push runs debug workspace tests + parallel per-crate doctests, release `--lib --tests --bins` tests,
 #  rfc_conformance, sec_diff, difffuzz, fuzz_all, proto_harness --self-test, warning-free default + split no_std,
-#  alloc (HTTP/1.x + `marbhttp-h3`), and `marbhttp-h3 --features std,quinn-proto` rustdoc checks, split no_std unit tests +
-#  parallel doctests, --features alloc tests (HTTP/1.x + `marbhttp-h3`), unconditional `marbhttp-h3 --features std,quinn-proto`
+#  alloc (HTTP/1.x + `marbhttp-h3`), and `marbhttp-h3 --features std,quinn-proto,quinn-proto-ring,quinn` rustdoc checks, split no_std unit tests +
+#  parallel doctests, --features alloc tests (HTTP/1.x + `marbhttp-h3`), unconditional `marbhttp-h3 --features std,quinn-proto,quinn-proto-ring,quinn`
 #  Clippy + tests, all 5 x86_64 SIMD tiers (scalar, x86-64-v2, x86-64-v3, non-BMI AVX2, AVX-512),
 #  `scripts/miri_verify.sh --check-targets`, optional Miri (`--quick`), optional tool-gated `marbhttp-h3 --features tokio-quiche`
 #  Clippy + tests (requires `cmake`, `clang`, `perl`, and `go`), optional `antt` and Rattle Bazel checks, shell syntax checks,
@@ -202,14 +202,14 @@ cargo run --release -p bench --bin proto_harness -- --self-test
 bench/verify/fetch_official_corpora.sh --dir /tmp/mh_corpora
 cargo run --release -p bench --bin rfc_conformance -- --corpora-dir /tmp/mh_corpora
 
-# Build warning-free rustdoc across default, no_std, alloc, and H3 quinn-proto feature matrices
+# Build warning-free rustdoc across default, no_std, alloc, and pure-Rust H3 Quinn feature matrices
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features -p marbhttp-h2 -p marbhttp-h3
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features --features alloc -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h3
-RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p marbhttp-h3 --features std,quinn-proto
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p marbhttp-h3 --features std,quinn-proto,quinn-proto-ring,quinn
 
-# Verify no_std Clippy, unit tests, doctests, alloc feature (HTTP/1.x + H3), and pure-Rust H3 quinn-proto adapter
+# Verify no_std Clippy, unit tests, doctests, alloc feature (HTTP/1.x + H3), and pure-Rust H3 Quinn adapters
 cargo clippy --no-deps --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --lib --tests -- -D warnings
 cargo clippy --no-deps --no-default-features --features alloc -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --lib --tests -- -D warnings
 cargo clippy --no-deps --no-default-features -p marbhttp-h2 -p marbhttp-h3 --lib --tests -- -D warnings
@@ -217,8 +217,8 @@ cargo test --no-default-features --lib --tests -p marbhttp-header -p marbhttp-he
 cargo test --no-default-features --lib --tests -p marbhttp-h2 -p marbhttp-h3
 bash scripts/test_debug_fast.sh --doc-only --no-default-features
 cargo test --no-default-features --features alloc --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h3
-cargo clippy --no-deps -p marbhttp-h3 --features std,quinn-proto --all-targets -- -D warnings
-cargo test -p marbhttp-h3 --features std,quinn-proto --lib --tests
+cargo clippy --no-deps -p marbhttp-h3 --features std,quinn-proto,quinn-proto-ring,quinn --all-targets -- -D warnings
+cargo test -p marbhttp-h3 --features std,quinn-proto,quinn-proto-ring,quinn --lib --tests
 
 # Verify all 5 x86_64 SIMD tiers (scalar, x86-64-v2, x86-64-v3, non-BMI AVX2, AVX-512)
 RUSTFLAGS="-D warnings -C target-feature=-sse4.2,-avx2" cargo test --release -p marbhttp-header --tests --target-dir target/simd-scalar
