@@ -37,7 +37,7 @@ Runs automated static guardrails and formal verification checks across the marbh
 Options:
   --feature-matrix  Also run `--no-default-features`, `--no-default-features --features alloc`
                     (HTTP/1.x + H3), `--all-features` (HTTP/1.x + H2, plus H3
-                    `--features std,quinn-proto`) debug tests, and on x86_64 an
+                    `--features std,quinn-proto,quinn-proto-ring,quinn`) debug tests, and on x86_64 an
                     `+avx2,+bmi1,+bmi2` compile check for header crates.
   --verify-antt     Require `antt` and fail non-zero if unavailable or if any proof fails.
   --verify-rattle   Require Bazel + pre-built Rattle (`MH_RATTLE_DIR`) and fail non-zero if
