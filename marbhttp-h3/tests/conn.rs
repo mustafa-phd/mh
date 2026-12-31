@@ -3737,5 +3737,190 @@ mod api_parity {
         assert_eq!(cli.active_stream_count(), 0);
         assert_eq!(cli.feed_request_frame(0, &resp_200, true), Err(H3Error::MaxConcurrentStreamsExceeded));
         assert_eq!(cli.active_stream_count(), 0);
+
+        // Edge cases: 0-RTT safe GET, QPACK blocked streams enabled, and client PUSH_PROMISE must all reject at 0.
+        let mut srv_0rtt = H3Connection::new(H3Config::new().with_max_concurrent_streams(0).with_zero_rtt_policy(ZeroRttPolicy::RejectNonIdempotent));
+        srv_0rtt.lifecycle_mut().on_handshake_alpn(b"h3").unwrap();
+        let pkt_0rtt = QuicPacketHeader::ZeroRtt { version: QUIC_VERSION_1, dcid: b"\x01\x02", scid: b"\x03\x04", payload_len: 16, pn_len: 1 };
+        srv_0rtt.lifecycle_mut().on_zero_rtt_packet(&pkt_0rtt).unwrap();
+        assert_eq!(srv_0rtt.feed_request_frame(0, &req_get, true), Err(H3Error::MaxConcurrentStreamsExceeded));
+        assert_eq!(srv_0rtt.active_stream_count(), 0);
+
+        let mut srv_blocked = srv_cfg(H3Config::new().with_max_concurrent_streams(0).with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(4));
+        assert_eq!(srv_blocked.feed_request_frame(0, &req_get, false), Err(H3Error::MaxConcurrentStreamsExceeded));
+        assert_eq!(srv_blocked.active_stream_count(), 0);
+
+        let mut cli_push = cli_cfg(H3Config::new().with_max_concurrent_streams(0));
+        let mut max_push_wire = Vec::new();
+        cli_push.encode_max_push_id(4, &mut max_push_wire).unwrap();
+        let mut push_promise_wire = Vec::new();
+        let mut qenc = QpackEncoder::new(0, true);
+        let mut fs = Vec::new();
+        qenc.encode_field_section(&req4(b"GET", b"push.example", b"/p"), &mut fs, None);
+        encode_h3_frame(&H3Frame::PushPromise { push_id: 0, encoded_field_section: &fs }, &mut push_promise_wire).unwrap();
+        assert_eq!(cli_push.feed_request_frame(0, &push_promise_wire, false), Err(H3Error::MaxConcurrentStreamsExceeded));
+        assert_eq!(cli_push.active_stream_count(), 0);
+    }
+
+    #[test]
+    fn vectored_h3_frame_header_buf_and_io_slice_parity() {
+        let large_body = vec![0x5a; 16_500];
+        let cases: &[H3Frame<'_>] = &[
+            H3Frame::Data { payload: b"" },
+            H3Frame::Data { payload: b"hi" },
+            H3Frame::Data { payload: &large_body },
+            H3Frame::Headers { encoded_field_section: b"\x00\x00\xd1\xd7" },
+            H3Frame::Settings { payload: b"\x06\x40\x40" },
+            H3Frame::Origin { payload: b"\x00\x0bhttps://a.b" },
+            H3Frame::CancelPush { push_id: 7 },
+            H3Frame::GoAway { id: 16_384 },
+            H3Frame::MaxPushId { push_id: 0x10_0000 },
+            H3Frame::PushPromise { push_id: 3, encoded_field_section: b"\x00\x00\xd1" },
+            H3Frame::PriorityUpdateRequest { element_id: 4, priority_field_value: b"u=1, i" },
+            H3Frame::PriorityUpdatePush { element_id: 9, priority_field_value: b"u=5" },
+            H3Frame::Unknown { frame_type: 0x21, payload: b"grease" },
+        ];
+        for frame in cases {
+            let mut contiguous = Vec::new();
+            let expected_len = encode_h3_frame(frame, &mut contiguous).unwrap();
+            let (hdr, payload) = H3FrameHeaderBuf::for_frame(frame).unwrap();
+            assert!(!hdr.is_empty() && hdr.len() == hdr.as_bytes().len() && hdr.as_ref() == hdr.as_bytes());
+            let [h, p] = hdr.as_slices(payload);
+            let mut joined = Vec::with_capacity(h.len() + p.len());
+            joined.extend_from_slice(h);
+            joined.extend_from_slice(p);
+            assert_eq!((joined.len(), joined), (expected_len, contiguous));
+        }
+
+        // Reserved HTTP/2 frame type and VarInt overflow must fail consistently.
+        assert_eq!(H3FrameHeaderBuf::for_frame(&H3Frame::Unknown { frame_type: 0x02, payload: b"" }), Err(H3Error::FrameUnexpected));
+        assert_eq!(H3FrameHeaderBuf::for_frame(&H3Frame::GoAway { id: MAX_VARINT + 1 }), Err(H3Error::VarIntOverflow));
+        assert_eq!(H3FrameHeaderBuf::encode_data_header(MAX_VARINT + 1), Err(H3Error::VarIntOverflow));
+
+        #[cfg(feature = "std")]
+        {
+            use std::io::{Error, ErrorKind, IoSlice, Result as IoResult, Write};
+
+            struct PartialVectoredWriter {
+                out: Vec<u8>,
+                max_step: usize,
+                calls: usize,
+            }
+            impl Write for PartialVectoredWriter {
+                fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
+                    let take = buf.len().min(self.max_step);
+                    self.out.extend_from_slice(&buf[..take]);
+                    Ok(take)
+                }
+                fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> IoResult<usize> {
+                    self.calls += 1;
+                    if self.calls % 3 == 1 {
+                        return Err(Error::new(ErrorKind::Interrupted, "simulated eintr"));
+                    }
+                    let mut budget = self.max_step;
+                    let mut written = 0usize;
+                    for b in bufs {
+                        if budget == 0 {
+                            break;
+                        }
+                        let take = b.len().min(budget);
+                        self.out.extend_from_slice(&b[..take]);
+                        written += take;
+                        budget -= take;
+                    }
+                    Ok(written)
+                }
+                fn flush(&mut self) -> IoResult<()> {
+                    Ok(())
+                }
+            }
+
+            struct WriteZeroWriter;
+            impl Write for WriteZeroWriter {
+                fn write(&mut self, _buf: &[u8]) -> IoResult<usize> {
+                    Ok(0)
+                }
+                fn write_vectored(&mut self, _bufs: &[IoSlice<'_>]) -> IoResult<usize> {
+                    Ok(0)
+                }
+                fn flush(&mut self) -> IoResult<()> {
+                    Ok(())
+                }
+            }
+
+            for frame in cases {
+                let mut contiguous = Vec::new();
+                encode_h3_frame(frame, &mut contiguous).unwrap();
+                let mut pw = PartialVectoredWriter { out: Vec::new(), max_step: 3, calls: 0 };
+                let n = write_h3_frame_vectored(frame, &mut pw).unwrap();
+                assert_eq!((n, pw.out), (contiguous.len(), contiguous));
+            }
+            assert_eq!(write_h3_frame_vectored(&H3Frame::Data { payload: b"abc" }, &mut WriteZeroWriter).unwrap_err().kind(), ErrorKind::WriteZero);
+            assert_eq!(write_h3_frame_vectored(&H3Frame::Unknown { frame_type: 0x06, payload: b"" }, &mut Vec::new()).unwrap_err().kind(), ErrorKind::InvalidInput);
+
+            // Multi-chunk DATA frame (<=8 stack fast path and >8 heap fallback path).
+            let chunks_small = [IoSlice::new(b"part1-"), IoSlice::new(b""), IoSlice::new(b"part2")];
+            let mut pw_small = PartialVectoredWriter { out: Vec::new(), max_step: 4, calls: 0 };
+            let n_small = write_h3_data_vectored(&chunks_small, &mut pw_small).unwrap();
+            let mut exp_small = Vec::new();
+            encode_h3_frame(&H3Frame::Data { payload: b"part1-part2" }, &mut exp_small).unwrap();
+            assert_eq!((n_small, pw_small.out), (exp_small.len(), exp_small));
+
+            let many: Vec<&[u8]> = (0..12).map(|_| b"ab".as_slice()).collect();
+            let io_many: Vec<IoSlice<'_>> = many.iter().map(|s| IoSlice::new(s)).collect();
+            let mut out_many = Vec::new();
+            let n_many = write_h3_data_vectored(&io_many, &mut out_many).unwrap();
+            let mut exp_many = Vec::new();
+            encode_h3_frame(&H3Frame::Data { payload: &b"ab".repeat(12) }, &mut exp_many).unwrap();
+            assert_eq!((n_many, out_many), (exp_many.len(), exp_many));
+        }
+    }
+
+    #[test]
+    fn rfc8470_early_data_policy_and_too_early_headers_integration() {
+        let mut srv = H3Connection::new(H3Config::new().with_zero_rtt_policy(ZeroRttPolicy::RejectNonIdempotent));
+        srv.lifecycle_mut().on_handshake_alpn(b"h3").unwrap();
+        let pkt_0rtt = QuicPacketHeader::ZeroRtt { version: QUIC_VERSION_1, dcid: b"\x01\x02", scid: b"\x03\x04", payload_len: 32, pn_len: 1 };
+        srv.lifecycle_mut().on_zero_rtt_packet(&pkt_0rtt).unwrap();
+
+        // 0-RTT safe GET without Early-Data header -> AllowAndForwardHeader under default policy.
+        let get_wire = mk_req(b"GET", b"api.example", b"/items");
+        let (H3Event::RequestHeaders { head, level, .. }, _) = srv.feed_request_frame(0, &get_wire, true).unwrap() else {
+            panic!("expected RequestHeaders");
+        };
+        assert_eq!(level, EncryptionLevel::ZeroRtt);
+        assert_eq!(srv.evaluate_early_data(level, &head, &EarlyDataPolicy::new()), EarlyDataDecision::AllowAndForwardHeader);
+        assert_eq!(srv.evaluate_early_data(level, &head, &EarlyDataPolicy::reject_all()), EarlyDataDecision::RejectTooEarly(TooEarlyReason::PolicyRejectAll));
+
+        // 0-RTT GET with query string -> rejected under strict policy, allowed under default policy.
+        let query_wire = mk_req(b"GET", b"api.example", b"/search?q=rust");
+        let (H3Event::RequestHeaders { head: qh, level: ql, .. }, _) = srv.feed_request_frame(4, &query_wire, true).unwrap() else {
+            panic!("expected RequestHeaders");
+        };
+        assert_eq!(srv.evaluate_early_data(ql, &qh, &EarlyDataPolicy::strict()), EarlyDataDecision::RejectTooEarly(TooEarlyReason::QueryStringDisallowed));
+
+        // 0-RTT GET with Cookie credential -> rejected under strict policy.
+        let auth_wire = crate::common::mk_hdrs(&req5(b"GET", b"api.example", b"/me", b"cookie", b"sid=1"));
+        let (H3Event::RequestHeaders { head: ah, level: al, .. }, _) = srv.feed_request_frame(8, &auth_wire, true).unwrap() else {
+            panic!("expected RequestHeaders");
+        };
+        assert!(srv.early_data_request(al, &ah).has_credentials);
+        assert_eq!(srv.evaluate_early_data(al, &ah, &EarlyDataPolicy::strict()), EarlyDataDecision::RejectTooEarly(TooEarlyReason::AuthenticatedDisallowed));
+
+        // Confirm handshake -> 1-RTT POST with Early-Data: 1 -> rejected as UnsafeMethod; encode_too_early_response emits :status 425 + content-length: 0.
+        srv.lifecycle_mut().confirm_handshake().unwrap();
+        let post_ed = crate::common::mk_hdrs(&req5(b"POST", b"api.example", b"/orders", b"early-data", b"1"));
+        let (H3Event::RequestHeaders { head: ph, level: pl, .. }, _) = srv.feed_request_frame(12, &post_ed, true).unwrap() else {
+            panic!("expected RequestHeaders");
+        };
+        assert_eq!(pl, EncryptionLevel::OneRtt);
+        assert_eq!(srv.evaluate_early_data(pl, &ph, &EarlyDataPolicy::new()), EarlyDataDecision::RejectTooEarly(TooEarlyReason::UnsafeMethod));
+        let mut resp_wire = Vec::new();
+        srv.encode_too_early_response(12, &mut resp_wire).unwrap();
+        let mut cli = H3Connection::new_client_established(H3Config::new());
+        let (H3Event::Response { head: rh, .. }, _) = cli.feed_response_frame(12, &resp_wire, true).unwrap() else {
+            panic!("expected 425 Response");
+        };
+        assert_eq!((rh.status, rh.content_length), (TOO_EARLY_STATUS, Some(0)));
     }
 }
