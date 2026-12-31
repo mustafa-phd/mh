@@ -684,3 +684,73 @@ fn h2c_upgrade_rejects_pri_uppercase_h2c_and_malformed_upgrade_connection() {
         assert_eq!(upg_err_def(raw.as_bytes()), H2Error::InvalidH2cUpgrade);
     }
 }
+
+#[test]
+fn pooled_h2c_upgrade_resets_hpack_state_when_dynamic_table_is_empty() {
+    let cfg_256 = H2Config::new().with_header_table_size(256).with_allow_h2c_upgrade(true);
+    let mut out = Vec::new();
+
+    // 1. Server pooled upgrade after SETTINGS ACK leaves dynamic table empty with matching max_size=256
+    //    but a pending mandatory RFC 7541 §4.2 table-size update requirement.
+    let mut srv_conn = H2Connection::new(cfg_256);
+    srv_conn.send_local_settings(&mut out).unwrap();
+    srv_conn.feed_frame(&set_ack_f()).unwrap();
+    assert!(srv_conn.hpack().dynamic_table().is_empty());
+    assert_eq!(srv_conn.hpack().dynamic_table().max_size(), 256);
+
+    let upg = upg_req("GET", "/pooled-1", "pool.example", "AAMAAABk", "");
+    let (_, consumed) = srv_conn.from_h2c_upgrade_into(cfg_256, &upg).unwrap();
+    assert_eq!(consumed, upg.len());
+    assert_eq!(srv_conn.hpack().protocol_max_table_size(), 256);
+
+    srv_conn.feed_preface(CLIENT_PREFACE).unwrap();
+    srv_conn.feed_frame(&set_f(&[])).unwrap();
+    let req3 = enc_headers(&[(b":method", b"GET"), (b":scheme", b"http"), (b":authority", b"pool.example"), (b":path", b"/after-reset")], 0);
+    let req3_frame = hdr_f(3, true, true, &req3);
+    let (ev, _) = srv_conn.feed_frame(&req3_frame).unwrap();
+    assert!(matches!(ev, H2Event::RequestHeaders { stream_id: 3, end_stream: true, .. }));
+    assert_eq!(hdr_val(srv_conn.header_scratch(), b":path"), Some(b"/after-reset".as_slice()));
+
+    // 2. Server pooled upgrade after lowering to 256 then raising protocol_max_table_size to 1024
+    //    while keeping dynamic table empty (max_size still 256) and populating the decode cache.
+    let mut srv_conn2 = H2Connection::new(H2Config::new().with_header_table_size(4096).with_allow_h2c_upgrade(true));
+    srv_conn2.feed_preface(CLIENT_PREFACE).unwrap();
+    srv_conn2.feed_frame(&set_f(&[])).unwrap();
+    for sid in [1u32, 3] {
+        srv_conn2.feed_frame(&hdr_f(sid, true, true, &req3)).unwrap();
+    }
+    out.clear();
+    srv_conn2.send_settings(&[Setting { id: SettingId::HeaderTableSize, value: 256 }], &mut out).unwrap();
+    srv_conn2.feed_frame(&set_ack_f()).unwrap();
+    out.clear();
+    srv_conn2.send_settings(&[Setting { id: SettingId::HeaderTableSize, value: 1024 }], &mut out).unwrap();
+    srv_conn2.feed_frame(&set_ack_f()).unwrap();
+    assert!(srv_conn2.hpack().dynamic_table().is_empty());
+    assert_eq!((srv_conn2.hpack().dynamic_table().max_size(), srv_conn2.hpack().protocol_max_table_size()), (256, 1024));
+
+    srv_conn2.from_h2c_upgrade_into(cfg_256, &upg).unwrap();
+    assert_eq!(srv_conn2.hpack().protocol_max_table_size(), 256);
+    srv_conn2.feed_preface(CLIENT_PREFACE).unwrap();
+    srv_conn2.feed_frame(&set_f(&[])).unwrap();
+    // Dynamic table size update to 512 (0x3F, 0xE1, 0x03) exceeds new protocol_max_table_size=256.
+    let mut over_cap_block = vec![0x3F, 0xE1, 0x03];
+    over_cap_block.extend_from_slice(&req3);
+    assert_eq!(srv_conn2.feed_frame(&hdr_f(3, true, true, &over_cap_block)), Err(H2Error::InvalidDynamicTableSizeUpdate));
+
+    // 3. Client pooled upgrade after SETTINGS ACK leaves dynamic table empty with pending size update.
+    let mut cli_conn = H2Connection::new(cfg_256.with_role(H2Role::Client));
+    out.clear();
+    cli_conn.send_local_settings(&mut out).unwrap();
+    cli_conn.feed_frame(&set_ack_f()).unwrap();
+    assert!(cli_conn.hpack().dynamic_table().is_empty());
+    assert_eq!(cli_conn.hpack().dynamic_table().max_size(), 256);
+
+    out.clear();
+    cli_conn.from_client_h2c_upgrade_into(cfg_256, RequestMethod::Other, &mut out).unwrap();
+    cli_conn.feed_frame(&set_f(&[])).unwrap();
+    let resp1 = enc_headers(&[(b":status", b"200"), (b"x-ok", b"1")], 0);
+    let resp1_frame = hdr_f(1, true, true, &resp1);
+    let (ev_cli, _) = cli_conn.feed_frame(&resp1_frame).unwrap();
+    assert!(matches!(ev_cli, H2Event::Response { stream_id: 1, head, end_stream: true } if head.status == 200));
+    assert_eq!(hdr_val(cli_conn.header_scratch(), b":status"), Some(b"200".as_slice()));
+}

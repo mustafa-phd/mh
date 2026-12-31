@@ -1128,11 +1128,13 @@ impl HpackDecoder {
         let fixed_dec = vstart + suf_dec_len;
         let list_base = fixed_dec + hl * HPACK_ENTRY_OVERHEAD;
         if list_base > max_list || fixed_dec > BLOCK_DEC_MAX {
+            scratch.clear_cold();
             return Ok(false);
         }
         let max_vlen = (max_list - list_base).min(BLOCK_DEC_MAX - fixed_dec);
         let est_vlen = if let Some((pv, _)) = pre_decoded {
             if pv.len() > max_vlen {
+                scratch.clear_cold();
                 return Ok(false);
             }
             pv.len()
@@ -1140,6 +1142,7 @@ impl HpackDecoder {
             raw_v.len().saturating_mul(2).min(max_vlen)
         } else {
             if raw_v.len() > max_vlen {
+                scratch.clear_cold();
                 return Ok(false);
             }
             raw_v.len()
@@ -1221,6 +1224,7 @@ impl HpackDecoder {
         let suf_dec_start = vstart + old_vlen;
         let suf_dec_len = (slot.dec_len as usize) - suf_dec_start;
         let same_prefix = is_tail && slot.stamp != 0 && (scratch.block_stamp & !3) == slot.stamp && !scratch.slow_dirty && scratch.block.len() <= FIELD_BLOCK_INLINE_HDRS;
+        scratch.block_stamp = 0;
         let Some(parts) = scratch.prepare_inline() else { return Ok(false) };
         if !same_prefix {
             copy_padded_32(parts.buf, sbuf, vstart);
@@ -1314,22 +1318,40 @@ impl HpackDecoder {
         let (suf1_start, suf2_start) = (vstart1 + old_vlen1, vstart2 + old_vlen2);
         let mid_dec_len = vstart2 - suf1_start;
         let suf2_dec_len = (slot.dec_len as usize) - suf2_start;
+        scratch.block_stamp = 0;
         let Some(parts) = scratch.prepare_inline() else { return Ok(false) };
         copy_padded_32(parts.buf, sbuf, vstart1);
         copy_hdrs_fast(parts.headers, saux, hl);
-        let Some((vlen1, vf1)) = Self::decode_str_inline(raw_v1, v_huff1, HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_PCHAR, parts.buf, vstart1)? else {
-            return Ok(false);
+        let (vlen1, vf1) = match Self::decode_str_inline(raw_v1, v_huff1, HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_PCHAR, parts.buf, vstart1) {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                scratch.clear_cold();
+                return Ok(false);
+            }
+            Err(e) => {
+                scratch.clear_cold();
+                return Err(e);
+            }
         };
         let mid_dst = vstart1 + vlen1;
         let new_vstart2 = mid_dst + mid_dec_len;
         if new_vstart2 > FIELD_BLOCK_INLINE_BUF {
+            scratch.clear_cold();
             return Ok(false);
         }
         if mid_dec_len > 0 {
             copy_short_inline(&mut parts.buf[mid_dst..new_vstart2], &sbuf[suf1_start..vstart2]);
         }
-        let Some((vlen2, vf2)) = Self::decode_str_inline(raw_v2, v_huff2, HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_PCHAR, parts.buf, new_vstart2)? else {
-            return Ok(false);
+        let (vlen2, vf2) = match Self::decode_str_inline(raw_v2, v_huff2, HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_PCHAR, parts.buf, new_vstart2) {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                scratch.clear_cold();
+                return Ok(false);
+            }
+            Err(e) => {
+                scratch.clear_cold();
+                return Err(e);
+            }
         };
         let new_suf2_start = new_vstart2 + vlen2;
         let new_bpos = new_suf2_start + suf2_dec_len;
