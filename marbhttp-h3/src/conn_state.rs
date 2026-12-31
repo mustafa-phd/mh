@@ -1243,6 +1243,7 @@ impl TransportBidiState {
     }
 }
 
+#[repr(C, align(64))]
 #[derive(Clone, Debug)]
 struct FastStreamSlots {
     slot_mul: u64,
@@ -1568,7 +1569,7 @@ impl StreamRegistry {
             }
         }
     }
-    #[inline(always)]
+    #[inline]
     pub(crate) fn insert_new(&mut self, id: u64, state: RequestStreamState) {
         if self.fast.is_none() && self.active_count == 0 && (self.slow_flags & SLOW_STREAMS) == 0 {
             self.single_id = id;
@@ -1623,121 +1624,80 @@ impl StreamRegistry {
         Ok(())
     }
     #[inline(always)]
-    fn try_insert_new_inline<F: FnOnce() -> Result<RequestStreamState, H3Error>>(&mut self, id: u64, max_concurrent: usize, make_state: F) -> Option<Result<(), H3Error>> {
-        if (self.slow_flags & !SLOW_DISPLACED) == 0 {
-            if let Some(fast) = self.fast.as_deref_mut() {
-                if max_concurrent < FAST_STREAMS && (self.active_count as usize) >= max_concurrent {
-                    return None;
-                }
-                let base = Self::slot_idx_mul(id, fast.slot_mul, self.hash_seed);
-                let bit = 1u64 << base;
-                let target = if (self.active_mask & bit) == 0 {
-                    if (self.slow_flags & SLOW_DISPLACED) != 0 && (self.active_mask & 0x0eu64.rotate_left(base as u32)) != 0 {
-                        for d in 1..PROBE_LEN {
-                            let i = (base + d) & (FAST_STREAMS - 1);
-                            if (self.active_mask & (1u64 << i)) != 0 && fast.slots[i].0 == id {
-                                return None;
-                            }
-                        }
-                    }
-                    base
-                } else {
-                    if fast.slots[base].0 == id {
+    fn find_fast_insert_slot(&self, fast: &FastStreamSlots, id: u64) -> Option<(usize, usize)> {
+        let base = Self::slot_idx_mul(id, fast.slot_mul, self.hash_seed);
+        let bit = 1u64 << base;
+        if (self.active_mask & bit) == 0 {
+            if (self.slow_flags & SLOW_DISPLACED) != 0 && (self.active_mask & 0x0eu64.rotate_left(base as u32)) != 0 {
+                for d in 1..PROBE_LEN {
+                    let i = (base + d) & (FAST_STREAMS - 1);
+                    if (self.active_mask & (1u64 << i)) != 0 && fast.slots[i].0 == id {
                         return None;
                     }
-                    let mut free = usize::MAX;
-                    for d in 1..PROBE_LEN {
-                        let i = (base + d) & (FAST_STREAMS - 1);
-                        if (self.active_mask & (1u64 << i)) == 0 {
-                            if free == usize::MAX {
-                                free = i;
-                            }
-                        } else if fast.slots[i].0 == id {
-                            return None;
-                        }
-                    }
-                    if free == usize::MAX {
-                        return None;
-                    }
-                    free
-                };
-                let state = match make_state() {
-                    Ok(s) => s,
-                    Err(e) => return Some(Err(e)),
-                };
-                fast.slots[target] = (id, state);
-                self.active_mask |= 1u64 << target;
-                self.active_count += 1;
-                if target != base {
-                    self.displaced_count += 1;
-                    self.slow_flags |= SLOW_DISPLACED;
                 }
-                return Some(Ok(()));
-            } else if self.active_count == 0 {
-                let state = match make_state() {
-                    Ok(s) => s,
-                    Err(e) => return Some(Err(e)),
-                };
-                self.single_id = id;
-                self.single_state = state;
-                self.active_count = 1;
-                return Some(Ok(()));
+            }
+            return Some((base, base));
+        }
+        if fast.slots[base].0 == id {
+            return None;
+        }
+        let mut free = usize::MAX;
+        for d in 1..PROBE_LEN {
+            let i = (base + d) & (FAST_STREAMS - 1);
+            if (self.active_mask & (1u64 << i)) == 0 {
+                if free == usize::MAX {
+                    free = i;
+                }
+            } else if fast.slots[i].0 == id {
+                return None;
+            }
+        }
+        (free != usize::MAX).then_some((base, free))
+    }
+    #[inline(always)]
+    pub(crate) fn try_prepare_new_fast(&self, id: u64, max_concurrent: usize) -> Option<(usize, usize)> {
+        if (self.slow_flags & !SLOW_DISPLACED) == 0 && (self.active_count as usize) < max_concurrent {
+            if self.active_count == 0 && self.fast.is_none() {
+                return Some((usize::MAX, usize::MAX));
+            }
+            if let Some(fast) = self.fast.as_deref() {
+                return self.find_fast_insert_slot(fast, id);
             }
         }
         None
     }
     #[inline(always)]
+    pub(crate) fn insert_prepared_fast(&mut self, id: u64, (base, target): (usize, usize), state: RequestStreamState) {
+        if target == usize::MAX {
+            self.single_id = id;
+            self.single_state = state;
+            self.active_count = 1;
+        } else {
+            if let Some(fast) = self.fast.as_deref_mut() {
+                fast.slots[target] = (id, state);
+            }
+            self.active_mask |= 1u64 << target;
+            self.active_count += 1;
+            if target != base {
+                self.displaced_count += 1;
+                self.slow_flags |= SLOW_DISPLACED;
+            }
+        }
+    }
+    #[inline(always)]
+    fn try_insert_new_inline<F: FnOnce() -> Result<RequestStreamState, H3Error>>(&mut self, id: u64, max_concurrent: usize, make_state: F) -> Option<Result<(), H3Error>> {
+        let prepared = self.try_prepare_new_fast(id, max_concurrent)?;
+        let state = match make_state() {
+            Ok(s) => s,
+            Err(e) => return Some(Err(e)),
+        };
+        self.insert_prepared_fast(id, prepared, state);
+        Some(Ok(()))
+    }
+    #[inline(always)]
     pub(crate) fn try_insert_new_prechecked(&mut self, id: u64, max_concurrent: usize, expected_body: Option<u64>, max_body: u64) -> Option<()> {
-        if (self.slow_flags & !SLOW_DISPLACED) == 0 {
-            if self.active_count == 0 && self.fast.is_none() {
-                self.single_id = id;
-                self.single_state = RequestStreamState::from_prechecked(expected_body, max_body);
-                self.active_count = 1;
-                return Some(());
-            }
-            if let Some(fast) = self.fast.as_deref_mut()
-                && (max_concurrent >= FAST_STREAMS || (self.active_count as usize) < max_concurrent)
-            {
-                let base = Self::slot_idx_mul(id, fast.slot_mul, self.hash_seed);
-                let bit = 1u64 << base;
-                let target = if (self.active_mask & bit) == 0 {
-                    if (self.slow_flags & SLOW_DISPLACED) != 0 && (self.active_mask & 0x0eu64.rotate_left(base as u32)) != 0 {
-                        for d in 1..PROBE_LEN {
-                            let i = (base + d) & (FAST_STREAMS - 1);
-                            if (self.active_mask & (1u64 << i)) != 0 && fast.slots[i].0 == id {
-                                return None;
-                            }
-                        }
-                    }
-                    base
-                } else {
-                    if fast.slots[base].0 == id {
-                        return None;
-                    }
-                    let mut free = usize::MAX;
-                    for d in 1..PROBE_LEN {
-                        let i = (base + d) & (FAST_STREAMS - 1);
-                        if (self.active_mask & (1u64 << i)) == 0 {
-                            if free == usize::MAX {
-                                free = i;
-                            }
-                        } else if fast.slots[i].0 == id {
-                            return None;
-                        }
-                    }
-                    free
-                };
-                if target != usize::MAX {
-                    fast.slots[target] = (id, RequestStreamState::from_prechecked(expected_body, max_body));
-                    self.active_mask |= 1u64 << target;
-                    self.active_count += 1;
-                    if target != base {
-                        self.displaced_count += 1;
-                        self.slow_flags |= SLOW_DISPLACED;
-                    }
-                    return Some(());
-                }
-            }
+        if self.try_insert_new_inline(id, max_concurrent, || Ok(RequestStreamState::from_prechecked(expected_body, max_body))).is_some() {
+            return Some(());
         }
         match self.try_insert_new_slow(id, max_concurrent, expected_body, max_body) {
             Some(Ok(())) => Some(()),

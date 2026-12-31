@@ -787,7 +787,8 @@ struct ExtTransportState {
     aborted_wt_bidi: IntSet,
 }
 impl ExtTransportState {
-    #[inline(always)]
+    #[cold]
+    #[inline(never)]
     fn alloc_boxed(seed: u64) -> Box<Self> {
         crate::alloc_boxed_cold(|| Self {
             control_buf: CursorBuf::default(),
@@ -3227,7 +3228,7 @@ impl H3TransportDriver {
         }
         self.commit_out_stream::<IS_PUSH>(sid, push_id, st);
     }
-    #[inline(always)]
+    #[inline]
     fn try_send_headers_cached_fast<const MERGE_PRIO: bool, T: QuicTransport>(&mut self, transport: &mut T, sid: u64, headers: &[(&[u8], &[u8])], body: Option<&[u8]>, fin: bool) -> Option<Result<usize, H3Error>> {
         if self.conn.has_ext() || !self.bidi_out_empty() {
             return None;

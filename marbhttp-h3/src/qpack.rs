@@ -144,6 +144,7 @@ const MAX_STATIC_VAL_LEN: usize = {
 };
 pub(crate) const FAST_STATIC_MIN_BUDGET: usize = FIELD_BLOCK_INLINE_BUF + INLINE_FAST_MAX_HDRS * QPACK_ENTRY_OVERHEAD;
 const FAST_REQ_EMPTY: FastReqCache = FastReqCache::empty_with_val_bound(MAX_STATIC_VAL_LEN as u16);
+#[repr(C, align(64))]
 struct StaticData {
     flags: [u8; 99],
     spans: [u32; 99],
@@ -1783,7 +1784,7 @@ const FIELD_SETS: usize = 64;
 const FIELD_WAYS: usize = 4;
 const FIELD_WIRE_MAX: usize = 48;
 const FIELD_DEC_MAX: usize = 64;
-const DEC_SEC_SETS: usize = 8;
+const DEC_SEC_SETS: usize = 4;
 const DEC_SEC_WAYS: usize = 4;
 const SEC_CACHE_SLOTS: usize = DEC_SEC_SETS * DEC_SEC_WAYS;
 const SEC_WIRE_MAX: usize = 512;
@@ -1791,8 +1792,8 @@ const SEC_DEC_MAX: usize = 512;
 const DEC_SEC_WIRE_MAX: usize = 2048;
 const DEC_SEC_DEC_MAX: usize = 4096;
 const DEC_SEC_HDR_MAX: usize = 32;
-const DEC_SEC_POOL_MAX: usize = 16_384;
-const DEC_SEC_HDR_POOL_MAX: usize = 512;
+const DEC_SEC_POOL_MAX: usize = 8_192;
+const DEC_SEC_HDR_POOL_MAX: usize = 256;
 const DEC_NAME_SLOTS: usize = 8;
 const DEC_NAME_WIRE_MAX: usize = 24;
 const DEC_NAME_DEC_MAX: usize = 32;
@@ -2704,6 +2705,29 @@ impl QpackDecoder {
         *hdr_len += shl;
         *buf_len += sdl;
         true
+    }
+    #[inline(always)]
+    pub(crate) fn try_decode_static_template_inline(&mut self, body: &[u8], scratch: &mut QpackScratch, max_field_section_size: usize) -> Result<bool, H3Error> {
+        if max_field_section_size >= FAST_STATIC_MIN_BUDGET
+            && let Some(fast) = scratch.fast.as_deref()
+            && fast.pfx.valid
+            && !fast.pfx.is_dyn
+            && let pwl = fast.pfx.wire_len as usize
+            && let swl = fast.pfx.sfx_wire_len()
+            && body.len() >= pwl + swl
+            && FastCacheMeta::eq_wire_eqlen(&body[..pwl], &fast.pfx.wire[..pwl])
+            && (swl == 0 || fast.pfx.sfx.as_deref().is_some_and(|s| FastCacheMeta::eq_wire_eqlen(&body[body.len() - swl..], &s.wire[..swl])))
+        {
+            return match self.decode_template_hit::<false>(body, None, (0, 0, 0), scratch, max_field_section_size) {
+                Ok(Some(_)) => Ok(true),
+                Ok(None) => Ok(false),
+                Err(e) => {
+                    scratch.abort_decode();
+                    Err(e)
+                }
+            };
+        }
+        Ok(false)
     }
     #[inline(always)]
     pub(crate) fn decode_static_body_inline(&mut self, body: &[u8], scratch: &mut QpackScratch, max_field_section_size: usize) -> Result<u64, H3Error> {

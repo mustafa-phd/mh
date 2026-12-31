@@ -406,7 +406,10 @@ const BF_DNS_LABEL: u8 = 1 << 2;
 const BF_DIGIT: u8 = 1 << 3;
 const BF_BRACKET: u8 = 1 << 4;
 
-static MASQUE_BYTE_FLAGS: [u8; 256] = {
+#[repr(C, align(64))]
+struct AlignedMasqueFlags([u8; 256]);
+
+static MASQUE_BYTE_FLAGS: AlignedMasqueFlags = {
     let mut t = [0u8; 256];
     let mut i = 0usize;
     while i < 256 {
@@ -430,7 +433,7 @@ static MASQUE_BYTE_FLAGS: [u8; 256] = {
         t[i] = f;
         i += 1;
     }
-    t
+    AlignedMasqueFlags(t)
 };
 
 #[inline]
@@ -556,7 +559,7 @@ impl<'a> ParsedTwoVarTemplate<'a> {
     }
 }
 fn decode_template_var(raw: &str) -> Result<alloc::borrow::Cow<'_, [u8]>, H3Error> {
-    bail_if!(raw.is_empty() || raw.as_bytes().iter().any(|&b| (MASQUE_BYTE_FLAGS[b as usize] & BF_TPL_VAR_FORBIDDEN) != 0), H3Error::InvalidPseudoHeader);
+    bail_if!(raw.is_empty() || raw.as_bytes().iter().any(|&b| (MASQUE_BYTE_FLAGS.0[b as usize] & BF_TPL_VAR_FORBIDDEN) != 0), H3Error::InvalidPseudoHeader);
     percent_decode_cow(raw.as_bytes()).map_err(|_| H3Error::InvalidPseudoHeader)
 }
 fn validate_connect_path<'a>(head: &H3RequestHead, scratch: &'a QpackScratch, proto: &[u8]) -> Result<&'a str, H3Error> {
@@ -575,7 +578,7 @@ fn parse_udp_template(template: &str) -> Result<ParsedTwoVarTemplate<'_>, H3Erro
 pub fn expand_connect_udp_template(template: &str, target_host: &str, target_port: u16) -> Result<String, H3Error> {
     bail_if!(target_host.is_empty() || target_port == 0, H3Error::InvalidPseudoHeader);
     let host = target_host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(target_host);
-    bail_if!(host.is_empty() || host.as_bytes().iter().any(|&b| (MASQUE_BYTE_FLAGS[b as usize] & BF_BRACKET) != 0) || is_dot_segment(host.as_bytes()), H3Error::InvalidPseudoHeader);
+    bail_if!(host.is_empty() || host.as_bytes().iter().any(|&b| (MASQUE_BYTE_FLAGS.0[b as usize] & BF_BRACKET) != 0) || is_dot_segment(host.as_bytes()), H3Error::InvalidPseudoHeader);
     let parts = parse_udp_template(template)?;
     let enc_host = percent_encode_cow(host.as_bytes(), EncodeSet::Unreserved);
     let enc_host = core::str::from_utf8(&enc_host).map_err(|_| H3Error::InvalidPseudoHeader)?;
@@ -603,7 +606,7 @@ impl ConnectUdpTarget {
 
 #[inline(always)]
 fn is_invalid_uri_byte(b: u8) -> bool {
-    (MASQUE_BYTE_FLAGS[b as usize] & BF_INVALID_URI) != 0
+    (MASQUE_BYTE_FLAGS.0[b as usize] & BF_INVALID_URI) != 0
 }
 #[inline]
 fn has_invalid_uri_chars(s: &str) -> bool {
@@ -619,7 +622,7 @@ fn has_invalid_uri_or_dot_segment(s: &str) -> bool {
     let mut seg_start = 0usize;
     let mut in_path = true;
     for (i, &b) in bytes.iter().enumerate() {
-        if (MASQUE_BYTE_FLAGS[b as usize] & BF_INVALID_URI) != 0 {
+        if (MASQUE_BYTE_FLAGS.0[b as usize] & BF_INVALID_URI) != 0 {
             return true;
         }
         if in_path {
@@ -682,7 +685,7 @@ fn validate_connect_udp_host(host: &str) -> Result<&str, H3Error> {
         bail_if!(lb.is_empty() || lb.len() > 63 || lb[0] == b'-' || lb[lb.len() - 1] == b'-', H3Error::InvalidPseudoHeader);
         let mut all_digits = true;
         for &c in lb {
-            let f = MASQUE_BYTE_FLAGS[c as usize];
+            let f = MASQUE_BYTE_FLAGS.0[c as usize];
             bail_if!((f & BF_DNS_LABEL) == 0, H3Error::InvalidPseudoHeader);
             all_digits &= (f & BF_DIGIT) != 0;
         }
