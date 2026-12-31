@@ -184,3 +184,198 @@ pub fn is_forbidden_trailer_flag(is_framing: bool, is_auth: bool, is_routing: bo
     is_framing || is_auth || is_routing
 }
 
+/// Stateful RFC 9112 §7.1 hex chunk-size prefix parser stopping at `';'` or `'\r'`,
+/// returning `Some((chunk_size, hex_end))` with `chunk_size <= max_chunk_size` and
+/// `1 <= hex_end <= buf.len()`, matching `marbhttp-body/src/lib.rs::parse_chunk_size_slow_ext`.
+#[total]
+pub fn parse_chunk_size_prefix_with_ext(buf: &[u8], max_chunk_size: u64) -> Option<(u64, usize)>
+    ensures { length buf.now ≡ 0 → result ≡ None }
+    ensures { (sz end : ℕ) → result ≡ Some (sz, end) → (sz ≤ max_chunk_size) × (1 ≤ end) × (end ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut acc: u64 = 0;
+    while i < n {
+        let b = buf[i];
+        if b == 59 || b == 13 {
+            break;
+        }
+        let nib = hex_nibble(b);
+        if nib >= 16 {
+            return None;
+        }
+        match accumulate_chunk_hex(acc, nib, max_chunk_size) {
+            Some(next) => {
+                acc = next;
+            }
+            None => return None,
+        }
+        i += 1;
+    }
+    if i == 0 {
+        None
+    } else {
+        Some((acc, i))
+    }
+}
+
+/// Stateful RFC 9112 §7.1.1 chunk-extension byte scanner starting at `start` until `'\r'`,
+/// rejecting disallowed control bytes via `is_valid_chunk_ext_qchar`,
+/// matching `marbhttp-body/src/lib.rs::scan_simple_ext_end`.
+#[total]
+pub fn scan_chunk_ext_qchars(buf: &[u8], start: usize) -> Option<usize>
+    requires { start ≤ length buf.now }
+    ensures { (cr : ℕ) → result ≡ Some cr → (start ≤ cr) × (cr < length buf.now) × (item_at buf.now cr ≡ Some 13) }
+{
+    let n = buf.len();
+    let mut i = start;
+    while i < n {
+        let b = buf[i];
+        if b == 13 {
+            return Some(i);
+        }
+        if !is_valid_chunk_ext_qchar(b) {
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Full stateful RFC 9112 §7.1 multi-chunk stream frame scanner loop parsing
+/// `<hex>[;ext]\r\n<payload>\r\n ... 0\r\n` while enforcing `max_chunk_size` and
+/// cumulative `max_body`, returning `Some((chunk_count, total_decoded_bytes))`,
+/// matching `marbhttp-body/src/lib.rs` chunked body decoding.
+#[total]
+pub fn scan_chunked_stream_frames(
+    buf: &[u8],
+    max_chunk_size: u64,
+    max_body: u64,
+) -> Option<(usize, u64)>
+    ensures { (cnt total : ℕ) → result ≡ Some (cnt, total) → (cnt ≤ length buf.now) × (total ≤ max_body) }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut chunks: usize = 0;
+    let mut decoded: u64 = 0;
+    while pos < n {
+        let (sz, hex_len) = match parse_chunk_size_prefix_with_ext(&buf[pos..n], max_chunk_size) {
+            Some(pair) => pair,
+            None => return None,
+        };
+        let cr_pos = match scan_chunk_ext_qchars(buf, pos + hex_len) {
+            Some(c) => c,
+            None => return None,
+        };
+        if cr_pos + 1 >= n || buf[cr_pos + 1] != 10 {
+            return None;
+        }
+        let body_start = cr_pos + 2;
+        if sz == 0 {
+            return Some((chunks, decoded));
+        }
+        let next_decoded = match chunked_body_total_admit(decoded, sz, max_body) {
+            Some(d) => d,
+            None => return None,
+        };
+        let sz_usize = sz as usize;
+        let next_pos = match chunk_data_slice_in_bounds(body_start, sz_usize, n) {
+            Some(p) => p,
+            None => return None,
+        };
+        if buf[body_start + sz_usize] != 13 || buf[body_start + sz_usize + 1] != 10 {
+            return None;
+        }
+        decoded = next_decoded;
+        chunks += 1;
+        pos = next_pos;
+    }
+    None
+}
+
+/// Stateful RFC 9112 §7.1.2 trailer-section scanner loop counting `name: value\r\n` lines
+/// up to the terminating `\r\n`, enforcing `max_trailers` and `max_trailer_bytes`,
+/// matching `marbhttp-body/src/lib.rs::scan_trailers_block`.
+#[total]
+pub fn scan_trailer_lines_count(
+    buf: &[u8],
+    max_trailers: usize,
+    max_trailer_bytes: usize,
+) -> Option<usize>
+    ensures { (cnt : ℕ) → result ≡ Some cnt → cnt ≤ max_trailers }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut count: usize = 0;
+    let mut total_bytes: usize = 0;
+    while pos + 1 < n {
+        if buf[pos] == 13 && buf[pos + 1] == 10 {
+            return Some(count);
+        }
+        let mut i = pos;
+        let mut saw_colon = false;
+        while i + 1 < n && !(buf[i] == 13 && buf[i + 1] == 10) {
+            if buf[i] == 58 {
+                saw_colon = true;
+            }
+            if buf[i] == 0 || buf[i] == 10 || buf[i] == 13 {
+                return None;
+            }
+            i += 1;
+        }
+        if i + 1 >= n || buf[i] != 13 || buf[i + 1] != 10 || !saw_colon {
+            return None;
+        }
+        let line_len = (i + 2) - pos;
+        count = match trailer_count_admit(count, max_trailers) {
+            Some(c) => c,
+            None => return None,
+        };
+        total_bytes = match trailer_bytes_admit(total_bytes, line_len, max_trailer_bytes) {
+            Some(t) => t,
+            None => return None,
+        };
+        pos = i + 2;
+    }
+    None
+}
+
+/// Accumulates an RFC 9112 §7.1 hex chunk size over sub-slice `buf[start..end]` with
+/// `u64` overflow and `max_chunk_size` bounds,
+/// matching `marbhttp-body/src/lib.rs::parse_chunk_hdr_long`.
+#[total]
+pub fn accumulate_chunk_hex_digits_bounded(
+    buf: &[u8],
+    start: usize,
+    end: usize,
+    max_chunk_size: u64,
+) -> Option<u64>
+    requires { start ≤ end }
+    requires { end ≤ length buf.now }
+    ensures { start ≡ end → result ≡ None }
+    ensures { (sz : ℕ) → result ≡ Some sz → sz ≤ max_chunk_size }
+{
+    if start == end {
+        return None;
+    }
+    let mut i = start;
+    let mut acc: u64 = 0;
+    while i < end {
+        let nib = hex_nibble(buf[i]);
+        if nib >= 16 {
+            return None;
+        }
+        match accumulate_chunk_hex(acc, nib, max_chunk_size) {
+            Some(next) => {
+                acc = next;
+            }
+            None => return None,
+        }
+        i += 1;
+    }
+    Some(acc)
+}
+

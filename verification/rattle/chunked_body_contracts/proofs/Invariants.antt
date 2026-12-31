@@ -1,7 +1,13 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.chunked_body_contracts.crate.given use parse_chunk_size_slice-given
+from Rattle.chunked_body_contracts.crate.given use
+    accumulate_chunk_hex_digits_bounded-given,
+    parse_chunk_size_prefix_with_ext-given,
+    parse_chunk_size_slice-given,
+    scan_chunk_ext_qchars-given,
+    scan_chunked_stream_frames-given,
+    scan_trailer_lines_count-given
 from Rattle.chunked_body_contracts.specs use parse_chunk_hex_go, parse_chunk_hex_spec
 from RattleGenerated.Prelude use drop, length, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
 
@@ -14,4 +20,57 @@ parse_chunk_size_slice = record {
     × (parse_chunk_hex_go (drop now.i now.buf.now) now.acc now.max_chunk_size
         ≡ parse_chunk_hex_spec now.buf.now now.max_chunk_size);
   loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub parse_chunk_size_prefix_with_ext {𝓁} : parse_chunk_size_prefix_with_ext-given {𝓁, _}
+parse_chunk_size_prefix_with_ext = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.n)
+    × (now.acc ≤ now.max_chunk_size);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub scan_chunk_ext_qchars {𝓁} : scan_chunk_ext_qchars-given {𝓁, _}
+scan_chunk_ext_qchars = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.start ≤ now.i)
+    × (now.i ≤ now.n);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub scan_chunked_stream_frames {𝓁} : scan_chunked_stream_frames-given {𝓁, _}
+scan_chunked_stream_frames = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.chunks ≤ now.pos)
+    × (now.decoded ≤ now.max_body);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub scan_trailer_lines_count {𝓁} : scan_trailer_lines_count-given {𝓁, _}
+scan_trailer_lines_count = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.count ≤ now.max_trailers)
+    × (now.total_bytes ≤ now.max_trailer_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.i)
+    × (now.i ≤ now.n);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub accumulate_chunk_hex_digits_bounded {𝓁} : accumulate_chunk_hex_digits_bounded-given {𝓁, _}
+accumulate_chunk_hex_digits_bounded = record {
+  loop-i = λ now.
+    (now.start ≤ now.i)
+    × (now.i ≤ now.end)
+    × (now.end ≤ length now.buf.now)
+    × (now.acc ≤ now.max_chunk_size);
+  loop-i-measure = λ now. now.end - now.i;
 }

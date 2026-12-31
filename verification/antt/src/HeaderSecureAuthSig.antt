@@ -151,3 +151,35 @@ pub http_sig_canonical_line_bound :
     → name_len + val_len + 5 ≤ max_out - used
     → used + (name_len + val_len + 5) ≤ max_out
 http_sig_canonical_line_bound used name_len val_len max_out hu hn = omega
+
+-- Theorem 11 (`marbhttp-header-secure/src/auth.rs::parse_authorization`):
+-- Digest parameter scanning monotonically advances `pos <= pos_next <= input_len` and
+-- caps parsed parameter count at `max_params`.
+pub digest_auth_param_scan_bounds :
+    (pos pos_next input_len count max_params : ℕ)
+    → pos < pos_next
+    → pos_next ≤ input_len
+    → count < max_params
+    → (input_len - pos_next < input_len - pos) × (suc count ≤ max_params)
+digest_auth_param_scan_bounds pos pos_next input_len count max_params hadv hlen hcnt =
+  (omega, omega)
+
+-- Theorem 12 (`marbhttp-header-secure/src/auth.rs::parse_authorization`):
+-- Constant-time prefix accumulation over equal-length slices `len` conserves
+-- `prefix + (len - prefix) == len` and strictly reduces remaining bytes on each step.
+pub constant_time_eq_prefix_progress :
+    (prefix len : ℕ)
+    → prefix < len
+    → (suc prefix + (len - suc prefix) ≡ len) × (len - suc prefix < len - prefix)
+constant_time_eq_prefix_progress prefix len hlt = (omega, omega)
+
+-- Theorem 13 (`marbhttp-header-secure/src/http_sig.rs::SignatureInputEntry`):
+-- Scanning a non-empty HTTP-Sig component identifier `[start .. end)` inside `[0 .. n)`
+-- produces `end - start >= 1` and strictly shrinks the unread tail `n - end < n - start`.
+pub http_sig_component_scan_progress :
+    (start end n : ℕ)
+    → start < end
+    → end ≤ n
+    → (1 ≤ end - start) × (n - end < n - start)
+http_sig_component_scan_progress start end n hlt hle = (omega, omega)
+

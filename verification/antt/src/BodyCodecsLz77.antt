@@ -135,3 +135,45 @@ pub zstd_brotli_bit_widths_safe :
     → wbits ≤ 24
     → (huff_bits < 32) × (wbits < 32)
 zstd_brotli_bit_widths_safe huff_bits wbits h1 h11 w10 w24 = (omega, omega)
+
+-- Theorem 9 (`marbhttp-body/src/codec.rs::oneshot_lz77_scan`):
+-- RFC 1951 §3.2.3 Deflate block type `btype < 3` is strictly distinct from reserved `3`,
+-- and a stored block of length `blk_len <= rem_in` leaves `rem_in - blk_len <= rem_in`.
+pub deflate_block_type_and_stored_len :
+    (btype blk_len rem_in : ℕ)
+    → btype < 3
+    → blk_len ≤ rem_in
+    → (btype < 3) × (blk_len + (rem_in - blk_len) ≡ rem_in)
+deflate_block_type_and_stored_len btype blk_len rem_in hbt hle = (hbt, omega)
+
+-- Theorem 10 (`marbhttp-body/src/zstd.rs::ZstdDecoder`):
+-- Scanning a Zstd block (3-byte header + `payload <= min(window_size, 131072)`) within `rem_in`
+-- strictly decreases `rem_in` and keeps `payload <= window_size` and `payload <= 131072`.
+pub zstd_block_stream_step_bounds :
+    (payload window_size rem_in : ℕ)
+    → payload ≤ min_nat window_size ZSTD_MAX_BLOCK_SIZE
+    → 3 + payload ≤ rem_in
+    → (payload ≤ window_size) × (payload ≤ 131072) × (rem_in - (3 + payload) < rem_in)
+zstd_block_stream_step_bounds payload window_size rem_in hpl hrem = (omega, omega, omega)
+
+-- Theorem 11 (`marbhttp-body/src/codec.rs::oneshot_lz77_scan`):
+-- Extending an LZ77 match at `pos` with `1 <= dist <= pos` by `ext` bytes where `pos + ext <= len`
+-- guarantees source range `[pos - dist .. pos - dist + ext)` is strictly in bounds `< len`.
+pub lz77_match_extend_in_bounds :
+    (pos dist ext len : ℕ)
+    → 1 ≤ dist
+    → dist ≤ pos
+    → pos + ext ≤ len
+    → (pos - dist + ext < len) × (ext ≤ len - pos)
+lz77_match_extend_in_bounds pos dist ext len h1 hdp hpe = (omega, omega)
+
+-- Theorem 12 (`marbhttp-body/src/multipart.rs::MultipartDecoder`):
+-- Advancing past a multipart delimiter of length `delim_len >= 4` at `pos` with `pos + delim_len <= len`
+-- strictly reduces the remaining unread slice `len - (pos + delim_len) < len - pos`.
+pub multipart_delimiter_advance_progress :
+    (pos delim_len len : ℕ)
+    → 4 ≤ delim_len
+    → pos + delim_len ≤ len
+    → (pos + delim_len ≤ len) × (len - (pos + delim_len) < len - pos)
+multipart_delimiter_advance_progress pos delim_len len h4 hle = (hle, omega)
+

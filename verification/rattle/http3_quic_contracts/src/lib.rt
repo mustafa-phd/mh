@@ -1,7 +1,8 @@
 // Stage 2 Rattle specification & contract module for RFC 9114 HTTP/3 unidirectional
 // stream uniqueness, control stream monotonicity, WebTransport flow control, prefix
 // reassembly bounds, and MASQUE datagram/capsule invariants
-// (`marbhttp-h3/src/{conn,conn_state,webtransport,quic,masque}.rs`).
+// (`marbhttp-h3/src/conn.rs`, `marbhttp-h3/src/conn_state.rs`,
+// `marbhttp-h3/src/webtransport.rs`, `marbhttp-h3/src/quic.rs`, `marbhttp-h3/src/masque.rs`).
 //
 // Zero proof shortcuts; every function declares complete `requires` and `ensures` contracts.
 
@@ -174,5 +175,232 @@ pub fn h3_field_section_size_admit(used: usize, entry_size: usize, max_size: usi
     } else {
         Some(used + entry_size)
     }
+}
+
+/// Decodes an RFC 9297 §3.2 capsule header `(capsule_type, payload_len, total_len)` from `buf`
+/// using QUIC varints and enforces `payload_len <= max_capsule_len` and buffer bounds,
+/// matching `marbhttp-h3/src/lib.rs::decode_capsule`.
+#[total]
+pub fn decode_capsule_header_slice(
+    buf: &[u8],
+    max_capsule_len: usize,
+) -> Option<(u64, usize, usize)>
+    ensures {
+        (ty plen total : ℕ) → result ≡ Some (ty, plen, total)
+        → (plen ≤ max_capsule_len) × (2 ≤ total) × (total ≤ length buf.now)
+          × (ty ≤ 4611686018427387903)
+    }
+{
+    let n = buf.len();
+    if n < 2 {
+        return None;
+    }
+    let b0 = buf[0];
+    let tag0 = b0 >> 6;
+    let len0: usize = if tag0 == 0 {
+        1
+    } else if tag0 == 1 {
+        2
+    } else if tag0 == 2 {
+        4
+    } else {
+        8
+    };
+    if n <= len0 {
+        return None;
+    }
+    let mut ty: u64 = (b0 & 63) as u64;
+    let mut i: usize = 1;
+    while i < len0 {
+        ty = (ty << 8) | (buf[i] as u64);
+        i += 1;
+    }
+    let b1 = buf[len0];
+    let tag1 = b1 >> 6;
+    let len1: usize = if tag1 == 0 {
+        1
+    } else if tag1 == 1 {
+        2
+    } else if tag1 == 2 {
+        4
+    } else {
+        8
+    };
+    if len1 > n - len0 {
+        return None;
+    }
+    let mut plen_u64: u64 = (b1 & 63) as u64;
+    let mut j: usize = 1;
+    while j < len1 {
+        plen_u64 = (plen_u64 << 8) | (buf[len0 + j] as u64);
+        j += 1;
+    }
+    let hdr_len = len0 + len1;
+    if plen_u64 > (max_capsule_len as u64) {
+        return None;
+    }
+    let plen = plen_u64 as usize;
+    if plen > n - hdr_len {
+        return None;
+    }
+    Some((ty, plen, hdr_len + plen))
+}
+
+/// Stateful RFC 9297 / WebTransport capsule stream scanner loop counting back-to-back
+/// complete capsules in `buf` while enforcing `max_capsule_len`,
+/// matching `marbhttp-h3/src/lib.rs::decode_webtransport_capsule`.
+#[total]
+pub fn scan_capsule_stream_count(buf: &[u8], max_capsule_len: usize) -> Option<usize>
+    ensures { (cnt : ℕ) → result ≡ Some cnt → cnt ≤ length buf.now }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut count: usize = 0;
+    while pos < n {
+        let (_, _, step) = match decode_capsule_header_slice(&buf[pos..n], max_capsule_len) {
+            Some(triple) => triple,
+            None => return None,
+        };
+        pos += step;
+        count += 1;
+    }
+    Some(count)
+}
+
+/// Stateful WebTransport stream-cap batch admission loop: admits each requested stream count
+/// while preserving `active <= max_streams`, returning `(admitted_batches, final_active)`,
+/// matching `marbhttp-h3/src/conn.rs::H3Connection`.
+#[total]
+pub fn wt_stream_cap_batch_admit(
+    requests: &[u64],
+    active: u64,
+    max_streams: u64,
+) -> (usize, u64)
+    requires { active ≤ max_streams }
+    ensures { result.0 ≤ length requests.now }
+    ensures { (active ≤ result.1) × (result.1 ≤ max_streams) }
+{
+    let n = requests.len();
+    let mut i: usize = 0;
+    let mut cur = active;
+    while i < n {
+        let req = requests[i];
+        if req > max_streams - cur {
+            return (i, cur);
+        }
+        cur += req;
+        i += 1;
+    }
+    (i, cur)
+}
+
+/// Stateful WebTransport `WT_MAX_DATA` credit draining loop over outgoing chunk lengths,
+/// conserving `used <= result.1 <= peer_max`,
+/// matching `marbhttp-h3/src/conn.rs::H3Connection`.
+#[total]
+pub fn wt_flow_control_drain_credits(
+    chunks: &[u64],
+    used: u64,
+    peer_max: u64,
+) -> (usize, u64)
+    requires { used ≤ peer_max }
+    ensures { result.0 ≤ length chunks.now }
+    ensures { (used ≤ result.1) × (result.1 ≤ peer_max) }
+{
+    let n = chunks.len();
+    let mut i: usize = 0;
+    let mut cur = used;
+    while i < n {
+        match wt_consume_credit(cur, chunks[i], peer_max) {
+            Some(next) => {
+                cur = next;
+                i += 1;
+            }
+            None => return (i, cur),
+        }
+    }
+    (i, cur)
+}
+
+/// Joint WebTransport session, bidirectional stream, and unidirectional stream cap invariant,
+/// matching `marbhttp-h3/src/conn.rs::H3Config`.
+#[total]
+pub fn wt_session_budget_check(
+    active_sessions: u64,
+    active_bidi: u64,
+    active_uni: u64,
+    max_sessions: u64,
+    max_bidi: u64,
+    max_uni: u64,
+) -> bool
+    ensures { max_sessions < active_sessions → result ≡ false }
+    ensures { max_bidi < active_bidi → result ≡ false }
+    ensures { max_uni < active_uni → result ≡ false }
+    ensures {
+        active_sessions ≤ max_sessions → active_bidi ≤ max_bidi → active_uni ≤ max_uni
+        → result ≡ true
+    }
+{
+    active_sessions <= max_sessions && active_bidi <= max_bidi && active_uni <= max_uni
+}
+
+/// Stateful RFC 9114 §7 HTTP/3 frame stream scanner loop framing consecutive `(type, len, payload)`
+/// records across `buf` with `payload_len <= max_payload`,
+/// matching `marbhttp-h3/src/lib.rs::H3FrameHeader`.
+#[total]
+pub fn h3_frame_stream_scan_count(buf: &[u8], max_payload: usize) -> Option<usize>
+    ensures { (cnt : ℕ) → result ≡ Some cnt → cnt ≤ length buf.now }
+{
+    scan_capsule_stream_count(buf, max_payload)
+}
+
+/// Stateful RFC 9484 §4.7 IP-proxying capsule entry validator loop enforcing
+/// `entries <= max_entries` (`<= 8192`) and per-entry IPv4/IPv6 prefix-length bounds,
+/// matching `marbhttp-h3/src/masque.rs::decode_ip_capsule_raw`.
+#[total]
+pub fn masque_validate_ip_capsule_entries(
+    prefix_lens: &[u8],
+    is_ipv6_flags: &[u8],
+    max_entries: usize,
+) -> bool
+    requires { length prefix_lens.now ≡ length is_ipv6_flags.now }
+    ensures { length prefix_lens.now > max_entries → result ≡ false }
+{
+    let n = prefix_lens.len();
+    if n > max_entries {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n {
+        let is_v6 = is_ipv6_flags[i] != 0;
+        if !is_valid_masque_prefix_len(is_v6, prefix_lens[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Counts RFC 9297 HTTP/3 datagrams in `payload_lens` that fit within `max_dgram`
+/// alongside their `quarter_id_len`-byte Quarter Stream ID prefix,
+/// matching `marbhttp-h3/src/masque.rs::decode_h3_masque_datagram`.
+#[total]
+pub fn h3_datagram_batch_admit(
+    payload_lens: &[usize],
+    quarter_id_len: usize,
+    max_dgram: usize,
+) -> usize
+    ensures { result ≤ length payload_lens.now }
+{
+    let n = payload_lens.len();
+    let mut i: usize = 0;
+    let mut ok_count: usize = 0;
+    while i < n {
+        if h3_datagram_payload_fits(quarter_id_len, payload_lens[i], max_dgram) {
+            ok_count += 1;
+        }
+        i += 1;
+    }
+    ok_count
 }
 

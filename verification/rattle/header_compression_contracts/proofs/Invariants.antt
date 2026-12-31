@@ -3,9 +3,30 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.header_compression_contracts.crate.given use
     count_prefixed_int_continuations-given,
-    decode_prefixed_int_slice-given
-from Rattle.header_compression_contracts.specs use count_cont_go, count_prefixed_int_continuations_spec
-from RattleGenerated.Prelude use drop, length, ◌*◌, ◌+◌, ◌-◌, ◌≡◌, ◌≤◌
+    decode_prefixed_int_sequence-given,
+    decode_prefixed_int_slice-given,
+    hpack_evict_fifo_count-given,
+    hpack_header_block_field_budget-given,
+    hpack_lookup_bounds_batch-given,
+    hpack_validate_size_updates_prefix-given,
+    huffman_bitstream_step_count-given,
+    huffman_encoded_bit_budget-given,
+    huffman_pad_bits_all_ones_slice-given,
+    qpack_blocked_streams_remaining-given,
+    qpack_compute_ric_from_refs-given,
+    qpack_evict_unreferenced_prefix-given,
+    qpack_unblock_streams_count-given,
+    qpack_validate_abs_refs_window-given
+from Rattle.header_compression_contracts.specs use
+    all_hpack_idx_valid,
+    all_in_qpack_window,
+    all_ones_bits,
+    count_blocked_spec,
+    count_cont_go,
+    count_prefixed_int_continuations_spec,
+    count_unblocked_spec
+from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?
 
 abbrev pub count_prefixed_int_continuations {𝓁} : count_prefixed_int_continuations-given {𝓁, _}
 count_prefixed_int_continuations = record {
@@ -27,4 +48,136 @@ decode_prefixed_int_slice = record {
     × (now.shift ≡ (now.pos - 1) * 7)
     × (now.pos ≤ 11);
   loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub decode_prefixed_int_sequence {𝓁} : decode_prefixed_int_sequence-given {𝓁, _}
+decode_prefixed_int_sequence = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.count ≤ now.pos);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub huffman_bitstream_step_count {𝓁} : huffman_bitstream_step_count-given {𝓁, _}
+huffman_bitstream_step_count = record {
+  loop-i = λ now.
+    (now.n ≡ length now.lens.now)
+    × (now.i ≤ now.n)
+    × (now.used ≤ now.avail_bits);
+  loop-i-measure = λ now. length now.lens - now.i;
+}
+
+abbrev pub huffman_pad_bits_all_ones_slice {𝓁} : huffman_pad_bits_all_ones_slice-given {𝓁, _}
+huffman_pad_bits_all_ones_slice = record {
+  loop-i = λ now.
+    (now.n ≡ length now.rem_bits.now)
+    × (now.n ≤ 7)
+    × (now.i ≤ now.n)
+    × (all_ones_bits (drop now.i now.rem_bits.now) ≡ all_ones_bits now.rem_bits.now)
+    × ((j : ℕ) → j < now.i → get_elem? now.rem_bits.now j ≡ Some 1);
+  loop-i-measure = λ now. length now.rem_bits - now.i;
+}
+
+abbrev pub huffman_encoded_bit_budget {𝓁} : huffman_encoded_bit_budget-given {𝓁, _}
+huffman_encoded_bit_budget = record {
+  loop-i = λ now.
+    (now.n ≡ length now.code_lens.now)
+    × (now.i ≤ now.n)
+    × (now.max_bits ≡ now.max_out_bytes * 8)
+    × (now.total_bits ≤ now.max_bits);
+  loop-i-measure = λ now. length now.code_lens - now.i;
+}
+
+abbrev pub hpack_evict_fifo_count {𝓁} : hpack_evict_fifo_count-given {𝓁, _}
+hpack_evict_fifo_count = record {
+  loop-i = λ now.
+    (now.n ≡ length now.entry_sizes.now)
+    × (now.i ≤ now.n)
+    × (now.size ≤ now.current_size);
+  loop-i-measure = λ now. length now.entry_sizes - now.i;
+}
+
+abbrev pub hpack_validate_size_updates_prefix {𝓁} : hpack_validate_size_updates_prefix-given {𝓁, _}
+hpack_validate_size_updates_prefix = record {
+  loop-i = λ now.
+    (now.n ≡ length now.updates.now)
+    × (now.i ≤ now.n)
+    × (now.cur ≤ now.max_allowed);
+  loop-i-measure = λ now. length now.updates - now.i;
+}
+
+abbrev pub hpack_header_block_field_budget {𝓁} : hpack_header_block_field_budget-given {𝓁, _}
+hpack_header_block_field_budget = record {
+  loop-i = λ now.
+    (now.n ≡ length now.entry_sizes.now)
+    × (now.i ≤ now.n)
+    × (now.used ≤ now.max_list_size);
+  loop-i-measure = λ now. length now.entry_sizes - now.i;
+}
+
+abbrev pub hpack_lookup_bounds_batch {𝓁} : hpack_lookup_bounds_batch-given {𝓁, _}
+hpack_lookup_bounds_batch = record {
+  loop-i = λ now.
+    (now.n ≡ length now.indices.now)
+    × (now.limit ≡ 61 + now.dyn_len)
+    × (now.i ≤ now.n)
+    × (all_hpack_idx_valid (drop now.i now.indices.now) now.dyn_len
+        ≡ all_hpack_idx_valid now.indices.now now.dyn_len)
+    × ((j : ℕ) → j < now.i → (idx : ℕ) → get_elem? now.indices.now j ≡ Some idx
+        → (1 ≤ idx) × (idx ≤ 61 + now.dyn_len));
+  loop-i-measure = λ now. length now.indices - now.i;
+}
+
+abbrev pub qpack_evict_unreferenced_prefix {𝓁} : qpack_evict_unreferenced_prefix-given {𝓁, _}
+qpack_evict_unreferenced_prefix = record {
+  loop-i = λ now.
+    (now.n ≡ length now.entry_sizes.now)
+    × (now.n ≡ length now.ref_counts.now)
+    × (now.i ≤ now.n)
+    × (now.size ≤ now.current_size);
+  loop-i-measure = λ now. length now.entry_sizes - now.i;
+}
+
+abbrev pub qpack_compute_ric_from_refs {𝓁} : qpack_compute_ric_from_refs-given {𝓁, _}
+qpack_compute_ric_from_refs = record {
+  loop-i = λ now.
+    (now.n ≡ length now.abs_refs.now)
+    × (now.i ≤ now.n)
+    × ((j : ℕ) → j < now.i → (v : ℕ) → get_elem? now.abs_refs.now j ≡ Some v → v < now.ric);
+  loop-i-measure = λ now. length now.abs_refs - now.i;
+}
+
+abbrev pub qpack_validate_abs_refs_window {𝓁} : qpack_validate_abs_refs_window-given {𝓁, _}
+qpack_validate_abs_refs_window = record {
+  loop-i = λ now.
+    (now.n ≡ length now.abs_refs.now)
+    × (now.i ≤ now.n)
+    × (all_in_qpack_window (drop now.i now.abs_refs.now) now.dropped now.insert_count
+        ≡ all_in_qpack_window now.abs_refs.now now.dropped now.insert_count)
+    × ((j : ℕ) → j < now.i → (idx : ℕ) → get_elem? now.abs_refs.now j ≡ Some idx
+        → (now.dropped ≤ idx) × (idx < now.insert_count));
+  loop-i-measure = λ now. length now.abs_refs - now.i;
+}
+
+abbrev pub qpack_unblock_streams_count {𝓁} : qpack_unblock_streams_count-given {𝓁, _}
+qpack_unblock_streams_count = record {
+  loop-i = λ now.
+    (now.n ≡ length now.stream_rics.now)
+    × (now.i ≤ now.n)
+    × (now.unblocked ≤ now.i)
+    × (now.unblocked + count_unblocked_spec (drop now.i now.stream_rics.now) now.known_received_count
+        ≡ count_unblocked_spec now.stream_rics.now now.known_received_count);
+  loop-i-measure = λ now. length now.stream_rics - now.i;
+}
+
+abbrev pub qpack_blocked_streams_remaining {𝓁} : qpack_blocked_streams_remaining-given {𝓁, _}
+qpack_blocked_streams_remaining = record {
+  loop-i = λ now.
+    (now.n ≡ length now.stream_rics.now)
+    × (now.i ≤ now.n)
+    × (now.blocked ≤ now.i)
+    × (now.blocked + count_blocked_spec (drop now.i now.stream_rics.now) now.known_received_count
+        ≡ count_blocked_spec now.stream_rics.now now.known_received_count);
+  loop-i-measure = λ now. length now.stream_rics - now.i;
 }

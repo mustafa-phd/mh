@@ -211,3 +211,233 @@ pub fn quic_stop_sending_bidi_allowed(sid: u64) -> bool
 {
     sid <= 4611686018427387903 && (sid % 4) < 2
 }
+
+/// Stateful RFC 9000 §16 QUIC varint framing loop decoding back-to-back varints across `buf`,
+/// returning `Some(count)` iff the entire slice decodes cleanly with zero truncation,
+/// matching `marbhttp-h3/src/lib.rs::decode_varint`.
+#[total]
+pub fn decode_quic_varint_stream_count(buf: &[u8]) -> Option<usize>
+    ensures { (cnt : ℕ) → result ≡ Some cnt → cnt ≤ length buf.now }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut count: usize = 0;
+    while pos < n {
+        let (_, len) = match decode_quic_varint_slice(&buf[pos..n]) {
+            Some(pair) => pair,
+            None => return None,
+        };
+        pos += len;
+        count += 1;
+    }
+    Some(count)
+}
+
+/// Decodes a two-varint RFC 9000 / RFC 9114 / RFC 9297 `(type_id, payload_len, hdr_len)` header
+/// prefix from `buf`, matching `marbhttp-h3/src/lib.rs::decode_varint`.
+#[total]
+pub fn decode_quic_varint_pair(buf: &[u8]) -> Option<(u64, u64, usize)>
+    ensures {
+        (ty len hdr : ℕ) → result ≡ Some (ty, len, hdr)
+        → (2 ≤ hdr) × (hdr ≤ 16) × (hdr ≤ length buf.now)
+          × (ty ≤ 4611686018427387903) × (len ≤ 4611686018427387903)
+    }
+{
+    let n = buf.len();
+    let (ty, n1) = match decode_quic_varint_slice(buf) {
+        Some(pair) => pair,
+        None => return None,
+    };
+    let (len, n2) = match decode_quic_varint_slice(&buf[n1..n]) {
+        Some(pair) => pair,
+        None => return None,
+    };
+    Some((ty, len, n1 + n2))
+}
+
+/// Stateful RFC 9000 §12.2 coalesced QUIC packet slicing loop advancing `offset += pkt_len`
+/// across a UDP datagram of `total_len` bytes, rejecting empty packets or overflow,
+/// matching `marbhttp-h3/src/quic.rs::iter_coalesced_quic_packets`.
+#[total]
+pub fn slice_coalesced_quic_packets_count(pkt_lens: &[usize], total_len: usize) -> Option<(usize, usize)>
+    ensures { (cnt used : ℕ) → result ≡ Some (cnt, used) → (cnt ≡ length pkt_lens.now) × (used ≤ total_len) }
+{
+    let n = pkt_lens.len();
+    let mut i: usize = 0;
+    let mut offset: usize = 0;
+    while i < n {
+        let pl = pkt_lens[i];
+        if pl == 0 || pl > total_len - offset {
+            return None;
+        }
+        offset += pl;
+        i += 1;
+    }
+    Some((i, offset))
+}
+
+/// Computes exact UDP GRO segment count matching `marbhttp-h3/src/quic.rs::split_gro_datagrams`
+/// (`0` if empty, `1` if `segment_size == 0`, else `ceil(total_len / segment_size)`).
+#[total]
+pub fn quic_gro_split_count(total_len: usize, segment_size: usize) -> usize
+    ensures { total_len ≡ 0 → result ≡ 0 }
+    ensures { 0 < total_len → segment_size ≡ 0 → result ≡ 1 }
+    ensures { 0 < total_len → 0 < segment_size → result ≤ total_len }
+{
+    if total_len == 0 {
+        0
+    } else if segment_size == 0 {
+        1
+    } else {
+        let q = total_len / segment_size;
+        let r = total_len % segment_size;
+        if r == 0 { q } else { q + 1 }
+    }
+}
+
+/// Stateful UDP GRO receive-buffer draining loop stepping `take = min(rem, segment_size)`
+/// and conserving `drained == total_len`, matching `marbhttp-h3/src/quic.rs::QuicGroIter`.
+#[total]
+pub fn quic_gro_drain_segments(total_len: usize, segment_size: usize) -> (usize, usize)
+    ensures { result.1 ≡ total_len }
+    ensures { total_len ≡ 0 → result.0 ≡ 0 }
+    ensures { 0 < total_len → segment_size ≡ 0 → result.0 ≡ 1 }
+{
+    if total_len == 0 {
+        return (0, 0);
+    }
+    if segment_size == 0 {
+        return (1, total_len);
+    }
+    let mut rem = total_len;
+    let mut segs: usize = 0;
+    let mut drained: usize = 0;
+    while rem > 0 {
+        let take = if rem <= segment_size { rem } else { segment_size };
+        rem -= take;
+        drained += take;
+        segs += 1;
+    }
+    (segs, drained)
+}
+
+/// Computes remaining RFC 9000 §8.1 3x anti-amplification budget (`3 * bytes_recv - bytes_sent`
+/// when unvalidated, or `u64::MAX` once validated),
+/// matching `marbhttp-h3/src/quic.rs::QuicLifecycle::remaining_amplification_budget`.
+#[total]
+pub fn quic_anti_amplification_remaining(validated: bool, bytes_recv: u64, bytes_sent: u64) -> u64
+    requires { bytes_recv ≤ 6148914691236517205 }
+    ensures { validated ≡ true → result ≡ 18446744073709551615 }
+    ensures { validated ≡ false → 3 * bytes_recv ≤ bytes_sent → result ≡ 0 }
+    ensures { validated ≡ false → bytes_sent < 3 * bytes_recv → result ≡ 3 * bytes_recv - bytes_sent }
+{
+    if validated {
+        u64::MAX
+    } else {
+        let limit = bytes_recv * 3;
+        if bytes_sent >= limit {
+            0
+        } else {
+            limit - bytes_sent
+        }
+    }
+}
+
+/// Stateful UDP GSO batcher queueing loop modeling `marbhttp-h3/src/quic.rs::QuicGsoBatcher::try_push`:
+/// enforces `max_segments >= 1`, equal segment size with optional single shorter final segment,
+/// and anti-amplification byte budget `amp_budget`, returning `(queued_packets, queued_bytes)`.
+#[total]
+pub fn quic_gso_batch_queue_loop(
+    pkt_lens: &[usize],
+    max_segments: usize,
+    amp_budget: usize,
+) -> (usize, usize)
+    requires { 1 ≤ max_segments }
+    ensures { result.0 ≤ length pkt_lens.now }
+    ensures { result.0 ≤ max_segments }
+    ensures { result.1 ≤ amp_budget }
+{
+    let n = pkt_lens.len();
+    let mut i: usize = 0;
+    let mut queued: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut seg_size: usize = 0;
+    let mut has_short_tail = false;
+    while i < n {
+        let pl = pkt_lens[i];
+        if pl == 0 || pl > amp_budget - total_bytes {
+            break;
+        }
+        if queued == 0 {
+            seg_size = pl;
+            queued = 1;
+            total_bytes = pl;
+        } else {
+            if queued >= max_segments || has_short_tail || pl > seg_size {
+                break;
+            }
+            queued += 1;
+            total_bytes += pl;
+            if pl < seg_size {
+                has_short_tail = true;
+            }
+        }
+        i += 1;
+    }
+    (queued, total_bytes)
+}
+
+/// Validates UDP GSO epoch coalescing compatibility (same encryption level, and for 1-RTT
+/// `level == 3` identical key-phase bit),
+/// matching `marbhttp-h3/src/quic.rs::QuicLifecycle::can_coalesce_in_gso_batch`.
+#[total]
+pub fn quic_gso_epoch_compatible(
+    batch_level: u8,
+    batch_kp: bool,
+    pkt_level: u8,
+    pkt_kp: bool,
+) -> bool
+    requires { batch_level ≤ 3 }
+    requires { pkt_level ≤ 3 }
+    ensures { batch_level ≢ pkt_level → result ≡ false }
+    ensures { batch_level ≡ pkt_level → batch_level ≢ 3 → result ≡ true }
+    ensures { batch_level ≡ 3 → pkt_level ≡ 3 → result ≡ eqb (cond batch_kp 1 0) (cond pkt_kp 1 0) }
+{
+    batch_level == pkt_level && (batch_level != 3 || batch_kp == pkt_kp)
+}
+
+/// Validates RFC 9000 §12.2 Long-header coalesced packet total length `hdr_len + payload_len <= rem_len`
+/// without `usize` overflow, matching `marbhttp-h3/src/quic.rs::CoalescedQuicPacketIter`.
+#[total]
+pub fn quic_long_header_packet_end(hdr_len: usize, payload_len: usize, rem_len: usize) -> Option<usize>
+    requires { hdr_len ≤ rem_len }
+    ensures { payload_len > rem_len - hdr_len → result ≡ None }
+    ensures { payload_len ≤ rem_len - hdr_len → result ≡ Some (hdr_len + payload_len) }
+{
+    if payload_len > rem_len - hdr_len {
+        None
+    } else {
+        Some(hdr_len + payload_len)
+    }
+}
+
+/// Caps a requested UDP GSO batch byte size against the remaining RFC 9000 §8.1 anti-amplification
+/// budget, matching `marbhttp-h3/src/quic.rs::QuicLifecycle::cap_gso_batch_bytes`.
+#[total]
+pub fn quic_gso_cap_batch_bytes(
+    requested: usize,
+    validated: bool,
+    bytes_recv: u64,
+    bytes_sent: u64,
+) -> usize
+    requires { bytes_recv ≤ 6148914691236517205 }
+    ensures { result ≤ requested }
+    ensures { validated ≡ true → result ≡ requested }
+{
+    let rem = quic_anti_amplification_remaining(validated, bytes_recv, bytes_sent);
+    if (requested as u64) <= rem {
+        requested
+    } else {
+        rem as usize
+    }
+}

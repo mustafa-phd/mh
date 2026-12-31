@@ -1,9 +1,14 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.body_codecs_lz77_contracts.crate.given use find_multipart_dash_dash-given
+from Rattle.body_codecs_lz77_contracts.crate.given use
+    brotli_metablock_window_advance-given,
+    find_multipart_dash_dash-given,
+    lz77_match_extend_len-given,
+    scan_zstd_blocks_in_window-given,
+    validate_lz77_backref_sequence-given
 from Rattle.body_codecs_lz77_contracts.specs use find_dash_dash_go, find_dash_dash_spec
-from RattleGenerated.Prelude use drop, length, ◌-◌, ◌≡◌, ◌≤◌
+from RattleGenerated.Prelude use drop, length, ◌+◌, ◌-◌, ◌≡◌, ◌≤◌
 
 abbrev pub find_multipart_dash_dash {𝓁} : find_multipart_dash_dash-given {𝓁, _}
 find_multipart_dash_dash = record {
@@ -13,4 +18,43 @@ find_multipart_dash_dash = record {
     × (now.i ≤ now.n)
     × (find_dash_dash_go now.i (drop now.i now.buf.now) ≡ find_dash_dash_spec now.buf.now now.start);
   loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub scan_zstd_blocks_in_window {𝓁} : scan_zstd_blocks_in_window-given {𝓁, _}
+scan_zstd_blocks_in_window = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.blocks ≤ now.pos);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub validate_lz77_backref_sequence {𝓁} : validate_lz77_backref_sequence-given {𝓁, _}
+validate_lz77_backref_sequence = record {
+  loop-i = λ now.
+    (now.n ≡ length now.dists.now)
+    × (now.n ≡ length now.lens.now)
+    × (now.i ≤ now.n)
+    × (now.initial_out ≤ now.cur_out)
+    × (now.cur_out ≤ now.max_out);
+  loop-i-measure = λ now. length now.dists - now.i;
+}
+
+abbrev pub lz77_match_extend_len {𝓁} : lz77_match_extend_len-given {𝓁, _}
+lz77_match_extend_len = record {
+  loop-k = λ now.
+    (now.rem ≡ length now.buf.now - now.pos)
+    × (now.cap ≤ now.max_match)
+    × (now.cap ≤ now.rem)
+    × (now.k ≤ now.cap);
+  loop-k-measure = λ now. now.cap - now.k;
+}
+
+abbrev pub brotli_metablock_window_advance {𝓁} : brotli_metablock_window_advance-given {𝓁, _}
+brotli_metablock_window_advance = record {
+  loop-i = λ now.
+    (now.n ≡ length now.cmd_lens.now)
+    × (now.i ≤ now.n)
+    × (now.total_out ≤ now.max_out);
+  loop-i-measure = λ now. length now.cmd_lens - now.i;
 }

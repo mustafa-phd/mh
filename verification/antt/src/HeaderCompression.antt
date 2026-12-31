@@ -343,3 +343,34 @@ pub qpack_ric_unwrap_case_b :
     → ric0 ≤ max_value + full_range
     → (0 < ric0 - full_range) × (ric0 - full_range ≤ max_value)
 qpack_ric_unwrap_case_b ric0 full_range max_value hgt hle = (omega, omega)
+
+-- Theorem 21 (`marbhttp-header-secure/src/arena.rs::DynamicArena`):
+-- HPACK ring-buffer modular index resolution: for `head < cap` and `off < cap`,
+-- wrapping `(head + off) mod cap` always produces an index strictly `< cap`.
+pub hpack_ring_wrap_in_bounds :
+    (head off cap : ℕ)
+    → head < cap
+    → off < cap
+    → (head + off < cap → head + off < cap)
+      × (cap ≤ head + off → head + off - cap < cap)
+hpack_ring_wrap_in_bounds head off cap hh ho = (λ hlt. hlt, λ hge. omega)
+
+-- Theorem 22 (`marbhttp-h3/src/qpack.rs::QpackDecoder`):
+-- Unblocking `unblocked <= blocked` streams from `blocked <= max_blocked` conserves
+-- `unblocked + (blocked - unblocked) == blocked` and preserves `blocked - unblocked <= max_blocked`.
+pub qpack_unblock_conservation :
+    (unblocked blocked max_blocked : ℕ)
+    → unblocked ≤ blocked
+    → blocked ≤ max_blocked
+    → (unblocked + (blocked - unblocked) ≡ blocked) × (blocked - unblocked ≤ max_blocked)
+qpack_unblock_conservation unblocked blocked max_blocked hub hbm = (omega, omega)
+
+-- Theorem 23 (`marbhttp-h3/src/qpack.rs::QpackDecoder`):
+-- RFC 9204 §4.5.1.2 Delta-Base & Pre-Base resolution:
+-- For `rel < base`, pre-base absolute index `base - rel - 1` is strictly `< base` (no underflow).
+pub qpack_pre_base_abs_in_bounds :
+    (base rel : ℕ)
+    → rel < base
+    → (base - rel - 1 < base) × (base - rel - 1 + suc rel ≡ base)
+qpack_pre_base_abs_in_bounds base rel hlt = (omega, omega)
+

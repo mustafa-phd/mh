@@ -6,7 +6,7 @@
 -- Covers the 5 new HTTP/2 & HTTP/3 state machines introduced in Waves 92-94:
 --   1. marbhttp-h2/src/hpack/decode.rs:
 --        * HpackStreamState streaming CONTINUATION decoder (decode_stream_fragment, finish_stream)
---   2. marbhttp-h2/src/conn/{mod,inbound,outbound}.rs & sched.rs:
+--   2. marbhttp-h2/src/conn/mod.rs, marbhttp-h2/src/conn/inbound.rs, marbhttp-h2/src/conn/outbound.rs, marbhttp-h2/src/sched.rs:
 --        * PendingReply queued GOAWAY/RST tracking (effective_local_goaway_last_stream_id,
 --          record_local_goaway) & StreamTable::reclaim_head_prefix tombstone reclamation
 --   3. marbhttp-h3/src/qpack_enc.rs:

@@ -1,6 +1,6 @@
 // Stage 2 Rattle specification & contract module for RFC 3986 URI authority/host/port/SSRF,
 // RFC 3986 §5.2.4 dot-segment path normalization, and RFC 9110 §14.1.2 byte-range parsing
-// & coalescing (`marbhttp-header-secure/src/{uri,range}.rs`, `marbhttp-header/src/lib.rs`).
+// & coalescing (`marbhttp-header-secure/src/uri.rs`, `marbhttp-header-secure/src/range.rs`, `marbhttp-header/src/lib.rs`).
 //
 // Zero proof shortcuts; every function declares complete `requires` and `ensures` contracts.
 
