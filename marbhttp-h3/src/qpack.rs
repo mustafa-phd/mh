@@ -97,7 +97,7 @@ const fn build_static_blob() -> [u8; STATIC_BLOB_LEN + FIELD_BLOCK_INLINE_PAD] {
     }
     blob
 }
-const STATIC_BLOB: [u8; STATIC_BLOB_LEN + FIELD_BLOCK_INLINE_PAD] = build_static_blob();
+const STATIC_BLOB: &[u8; STATIC_BLOB_LEN + FIELD_BLOCK_INLINE_PAD] = &build_static_blob();
 const QPACK_STATIC_LEN: usize = STATIC_RAW.len();
 pub(crate) const STATIC_SENSITIVE_MASK: u128 = {
     let (mut m, mut i) = (0u128, 0usize);
@@ -111,12 +111,11 @@ pub(crate) const STATIC_SENSITIVE_MASK: u128 = {
 };
 #[doc = "Complete 99-entry RFC 9204 Appendix A static table (`0..=98`)."]
 pub const QPACK_STATIC_TABLE: [(&[u8], &[u8]); 99] = {
-    const PACKED: &[u8] = &STATIC_BLOB;
     let (mut t, mut off, mut i) = ([(&[] as &[u8], &[] as &[u8]); 99], 0usize, 0usize);
     while i < 99 {
         let (n, v) = STATIC_RAW[i];
         let (nl, vl) = (n.len(), v.len());
-        t[i] = (PACKED.split_at(off).1.split_at(nl).0, PACKED.split_at(off + nl).1.split_at(vl).0);
+        t[i] = (STATIC_BLOB.split_at(off).1.split_at(nl).0, STATIC_BLOB.split_at(off + nl).1.split_at(vl).0);
         off += nl + vl;
         i += 1;
     }
@@ -812,7 +811,7 @@ impl QpackScratch {
         let b = self.block_mut();
         for (i, &h) in saved[..len].iter().enumerate() {
             b.push_packed_pair_padded(
-                &STATIC_BLOB,
+                STATIC_BLOB,
                 h.name.off as usize,
                 (h.name.len + h.value.len) as usize,
                 h.name.len as usize,
@@ -2529,7 +2528,7 @@ impl QpackDecoder {
     #[inline(always)]
     fn push_packed_static(idx: usize, scratch: &mut QpackScratch) -> (usize, usize) {
         let ((off, nl, vl), sf) = (unpack_static_span(STATIC.spans[idx]), STATIC.flags[idx]);
-        scratch.push_packed_pair(&STATIC_BLOB, off, nl + vl, nl, PROV_VALID_VALUE | if (sf & SM_REG) != 0 { PROV_VALID_NAME | PROV_NON_FORBIDDEN } else { 0 } | if (sf & SM_PCHAR) != 0 { PROV_VALID_PCHAR } else { 0 });
+        scratch.push_packed_pair(STATIC_BLOB, off, nl + vl, nl, PROV_VALID_VALUE | if (sf & SM_REG) != 0 { PROV_VALID_NAME | PROV_NON_FORBIDDEN } else { 0 } | if (sf & SM_PCHAR) != 0 { PROV_VALID_PCHAR } else { 0 });
         (nl, vl)
     }
     #[cold]
@@ -2919,7 +2918,7 @@ impl QpackDecoder {
         if buf_len + total > FIELD_BLOCK_INLINE_BUF {
             return None;
         }
-        copy_short_padded(dst, buf_len, &STATIC_BLOB, off, total);
+        copy_short_padded(dst, buf_len, STATIC_BLOB, off, total);
         Some((SpanHeader { name: Span { off: buf_len as u32, len: nl as u32 }, value: Span { off: (buf_len + nl) as u32, len: vl as u32 } }, total))
     }
     #[inline(always)]
@@ -2981,7 +2980,7 @@ impl QpackDecoder {
             if buf_len + nl > FIELD_BLOCK_INLINE_BUF {
                 return Ok(None);
             }
-            copy_short_padded(dst, buf_len, &STATIC_BLOB, off, nl);
+            copy_short_padded(dst, buf_len, STATIC_BLOB, off, nl);
             (Span { off: buf_len as u32, len: nl as u32 }, n1, if (sf & SM_REG) != 0 { HF_NAME as u16 | HF_SAFE_REG_NAME } else { 0 }, sf & SM_KIND_MASK, buf_len + nl, false, never_idx)
         } else if (b & 0xe0) == 0x20 {
             let never_idx = (b & 0x10) != 0;
@@ -3758,7 +3757,7 @@ impl QpackDecoder {
                 bail_if!(idx >= QPACK_STATIC_LEN as u64, H3Error::QpackDecompressionFailed);
                 let ((off, nl, _), sf) = (unpack_static_span(STATIC.spans[idx as usize]), STATIC.flags[idx as usize]);
                 pos += Self::decode_named_literal_padded(
-                    &STATIC_BLOB,
+                    STATIC_BLOB,
                     (off, nl),
                     (if (sf & SM_REG) != 0 { PROV_VALID_NAME | PROV_NON_FORBIDDEN } else { 0 } | if (b & 0x20) != 0 { PROV_NEVER_INDEXED } else { 0 }, false),
                     &block[pos..],
