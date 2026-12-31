@@ -1,0 +1,20 @@
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], cond, leb, ltb, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌∷◌
+
+abbrev pub hex_nibble_spec : ℕ → ℕ
+hex_nibble_spec b =
+  cond (leb 48 b && leb b 57) (b - 48)
+    (cond (leb 65 b && leb b 70) (b - 55)
+      (cond (leb 97 b && leb b 102) (b - 87) 255))
+
+abbrev pub parse_chunk_hex_go : List ℕ → ℕ → ℕ → Option ℕ
+parse_chunk_hex_go [] acc _ = Some acc
+parse_chunk_hex_go (b ∷ rest) acc cap =
+  let nib = hex_nibble_spec b in
+  cond (ltb nib 16 && ltb acc 1152921504606846976 && leb (acc * 16 + nib) cap)
+    (parse_chunk_hex_go rest (acc * 16 + nib) cap)
+    None
+
+abbrev pub parse_chunk_hex_spec : List ℕ → ℕ → Option ℕ
+parse_chunk_hex_spec [] _ = None
+parse_chunk_hex_spec (b ∷ rest) cap = parse_chunk_hex_go (b ∷ rest) 0 cap

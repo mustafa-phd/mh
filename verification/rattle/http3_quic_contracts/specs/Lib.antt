@@ -1,0 +1,11 @@
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, false, leb, true, ℕ, ◌&&◌, ◌∷◌
+
+abbrev pub is_monotone_noninc_from : ℕ → List ℕ → Bool
+is_monotone_noninc_from _ [] = true
+is_monotone_noninc_from prev (x ∷ rest) =
+  cond (leb x prev) (is_monotone_noninc_from x rest) false
+
+abbrev pub is_monotone_noninc_spec : List ℕ → Bool
+is_monotone_noninc_spec [] = true
+is_monotone_noninc_spec (x ∷ rest) = is_monotone_noninc_from x rest

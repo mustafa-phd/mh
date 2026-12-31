@@ -100,6 +100,7 @@ pub fn push_encoding_layer(depth: usize, max_depth: usize) -> Option<usize>
 /// ceiling `max_output_bytes`, returning the final total or `None` if any chunk overflows.
 #[total]
 pub fn validate_decompressed_chunk_stream(chunks: &[u64], max_output_bytes: u64) -> Option<u64>
+    ensures exact { result ≡ specs.sum_chunks_bounded chunks.now max_output_bytes }
     ensures bounded { (tot : ℕ) → result ≡ Some tot → tot ≤ max_output_bytes }
 {
     let mut i = 0;

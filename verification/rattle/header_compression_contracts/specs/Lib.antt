@@ -1,0 +1,14 @@
+from Prim.Native.Nat use suc
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], bit_and, cond, drop, eqb, ltb, ℕ, ◌+◌, ◌∷◌
+
+abbrev pub count_cont_go : ℕ → ℕ → List ℕ → Option ℕ
+count_cont_go _ _ [] = None
+count_cont_go idx shift (b ∷ rest) =
+  cond (ltb shift 64)
+    (cond (eqb (bit_and b 128) 0) (Some (suc idx)) (count_cont_go (suc idx) (shift + 7) rest))
+    None
+
+abbrev pub count_prefixed_int_continuations_spec : List ℕ → Option ℕ
+count_prefixed_int_continuations_spec [] = None
+count_prefixed_int_continuations_spec (_ ∷ rest) = count_cont_go 1 0 rest

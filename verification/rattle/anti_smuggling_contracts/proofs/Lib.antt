@@ -1,8 +1,54 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+from Prim.Native.Nat use suc
+from Rattle.anti_smuggling_contracts.crate.needs use
+    scan_header_value_no_crlf_nul-returns-clause-clean-goal,
+    scan_header_value_no_crlf_nul-returns-clause-exact-goal,
+    scan_header_value_no_crlf_nul-returns-clause-found-goal
+from Rattle.anti_smuggling_contracts.specs use is_crlf_or_nul, scan_crlf_nul_go
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
-from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some
-from native.List use elements, lengths
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next, has_some
+from RattleGenerated.Prelude use List, None, Some, drop, false, length, true, ℕ, ◌<◌, ◌≡◌, ◌≤◌
+from native.List use elements, get_elem?, lengths
 
-pub ruleset default_tactic = (auto, with_elements, with_lists, elements, lengths, at_bound, has_some)
+pub scan_crlf_nul_step_hit :
+    (xs : List ℕ) (i b : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some b
+    → is_crlf_or_nul b ≡ true
+    → scan_crlf_nul_go i (drop i xs) ≡ Some i
+scan_crlf_nul_step_hit xs i b hlt hget hbad =
+  grind (drop_next xs i b hget, hbad)
+
+pub scan_crlf_nul_step_skip :
+    (xs : List ℕ) (i b : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some b
+    → is_crlf_or_nul b ≡ false
+    → scan_crlf_nul_go i (drop i xs) ≡ scan_crlf_nul_go (suc i) (drop (suc i) xs)
+scan_crlf_nul_step_skip xs i b hlt hget hok =
+  grind (drop_next xs i b hget, hok)
+
+pub scan_crlf_nul_done :
+    (xs : List ℕ) (i : ℕ)
+    → length xs ≤ i
+    → scan_crlf_nul_go i (drop i xs) ≡ None
+scan_crlf_nul_done xs i hge = grind (lengths, hge)
+
+pub ruleset default_tactic = (
+    auto, with_elements, with_lists, elements, lengths, at_bound, drop_next, has_some,
+    scan_crlf_nul_step_hit, scan_crlf_nul_step_skip, scan_crlf_nul_done
+)
+
+pub scan_header_value_no_crlf_nul-returns-clause-clean {𝓁} : scan_header_value_no_crlf_nul-returns-clause-clean-goal {𝓁}
+scan_header_value_no_crlf_nul-returns-clause-clean known _ j hlt =
+  grind (elements, lengths, known.loop-i.invariant.2 j hlt)
+
+pub scan_header_value_no_crlf_nul-returns-clause-found {𝓁} : scan_header_value_no_crlf_nul-returns-clause-found-goal {𝓁}
+scan_header_value_no_crlf_nul-returns-clause-found known idx heq =
+  grind (elements, lengths, known.loop-i.invariant, heq)
+
+pub scan_header_value_no_crlf_nul-returns-clause-exact {𝓁} : scan_header_value_no_crlf_nul-returns-clause-exact-goal {𝓁}
+scan_header_value_no_crlf_nul-returns-clause-exact known =
+  grind (default_tactic, known.loop-i.invariant)

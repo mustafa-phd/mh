@@ -1,0 +1,14 @@
+from Prim.Native.Nat use suc
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, drop, eqb, ℕ, ◌||◌, ◌∷◌
+
+abbrev pub is_colon_or_eol_spec : ℕ → Bool
+is_colon_or_eol_spec b = eqb b 58 || eqb b 13 || eqb b 10
+
+abbrev pub find_colon_or_eol_go : ℕ → List ℕ → ℕ
+find_colon_or_eol_go idx [] = idx
+find_colon_or_eol_go idx (b ∷ rest) =
+  cond (is_colon_or_eol_spec b) idx (find_colon_or_eol_go (suc idx) rest)
+
+abbrev pub find_colon_or_eol_spec : List ℕ → ℕ → ℕ
+find_colon_or_eol_spec xs start = find_colon_or_eol_go start (drop start xs)

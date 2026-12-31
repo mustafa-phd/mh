@@ -1,0 +1,45 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists, with_powers
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next, has_some
+from Rattle.h3_transport_quic_contracts.crate.needs use
+    decode_quic_varint_slice-returns-clause-bounded-goal,
+    decode_quic_varint_slice-returns-clause-exact-goal
+from Rattle.h3_transport_quic_contracts.specs use decode_varint_bytes_go
+from RattleGenerated.Prelude use List, Some, drop, length, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from native.Bits use bit_laws, digit_laws
+from native.List use elements, get_elem?, lengths
+
+pub decode_varint_step :
+    (xs : List ℕ) (i rem b acc : ℕ)
+    → 0 < rem
+    → i < length xs
+    → get_elem? xs i ≡ Some b
+    → decode_varint_bytes_go rem (drop i xs) acc
+        ≡ decode_varint_bytes_go (rem - 1) (drop (suc i) xs) (acc * 256 + b)
+decode_varint_step xs i rem b acc hpos hlt hget =
+  grind (drop_next xs i b hget, hpos)
+
+pub decode_varint_done :
+    (xs : List ℕ) (acc : ℕ)
+    → decode_varint_bytes_go 0 xs acc ≡ acc
+decode_varint_done [] _ = refl
+decode_varint_done (_ ∷ _) _ = refl
+
+pub ruleset default_tactic = (
+    auto, with_elements, with_lists, with_powers, bit_laws, digit_laws,
+    elements, lengths, at_bound, drop_next, has_some,
+    decode_varint_step, decode_varint_done
+)
+
+pub decode_quic_varint_slice-returns-clause-exact {𝓁} :
+    decode_quic_varint_slice-returns-clause-exact-goal {𝓁}
+decode_quic_varint_slice-returns-clause-exact known =
+  grind (default_tactic, known.loop-i.invariant)
+
+pub decode_quic_varint_slice-returns-clause-bounded {𝓁} :
+    decode_quic_varint_slice-returns-clause-bounded-goal {𝓁}
+decode_quic_varint_slice-returns-clause-bounded known v len heq =
+  grind (default_tactic, known.loop-i.invariant, heq)

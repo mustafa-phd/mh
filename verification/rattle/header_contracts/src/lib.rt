@@ -74,7 +74,12 @@ pub fn fold_ascii_byte(b: u8) -> u8
 #[total]
 pub fn scan_path_end_scalar(buf: &[u8], start: usize) -> usize
     requires { start ≤ length buf.now }
+    ensures exact { result ≡ specs.scan_path_end_spec buf.now start }
     ensures bounds { (start ≤ result) × (result ≤ length buf.now) }
+    ensures stop_or_end {
+        (result ≡ length buf.now)
+        ⊎ ((b : ℕ) × (item_at buf.now result ≡ Some b) × ((b ≤ 32) ⊎ (127 ≤ b)))
+    }
     ensures valid_prefix {
         (j : ℕ) → start ≤ j → j < result
         → (b : ℕ) → item_at buf.now j ≡ Some b → (33 ≤ b) × (b < 127)

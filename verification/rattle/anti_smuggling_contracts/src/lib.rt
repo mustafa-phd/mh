@@ -122,10 +122,13 @@ pub fn should_keep_alive(
 /// rejecting any control injection byte matching `marbhttp-header-secure/src/validate.rs`.
 #[total]
 pub fn scan_header_value_no_crlf_nul(buf: &[u8]) -> Option<usize>
+    ensures exact { result ≡ specs.scan_crlf_nul_spec buf.now }
     ensures found {
         (idx : ℕ) → result ≡ Some idx
         → (idx < length buf.now)
           × ((item_at buf.now idx ≡ Some 0) ⊎ ((item_at buf.now idx ≡ Some 10) ⊎ (item_at buf.now idx ≡ Some 13)))
+          × ((j : ℕ) → j < idx
+              → (item_at buf.now j ≢ Some 0) × (item_at buf.now j ≢ Some 10) × (item_at buf.now j ≢ Some 13))
     }
     ensures clean {
         result ≡ None → (j : ℕ) → j < length buf.now

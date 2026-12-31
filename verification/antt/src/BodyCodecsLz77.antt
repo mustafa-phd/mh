@@ -1,0 +1,124 @@
+-- Body Codecs (Zstd, Brotli, Deflate/Gzip LZ77 `oneshot_lz77_scan`) & Multipart State Machine
+--
+-- Stage 1 formal model only (Stage 2 `.rt` counterparts live in
+-- `verification/rattle/body_codecs_lz77_contracts/`).
+--
+-- Rust module mapping:
+--   - marbhttp-body/src/zstd.rs::ZstdDecoder
+--   - marbhttp-body/src/brotli.rs::BrotliDecoder
+--   - marbhttp-body/src/codec.rs::oneshot_lz77_scan
+--   - marbhttp-body/src/multipart.rs::MultipartDecoder
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+
+infix 4 ◌≡◌
+abbrev pub ◌≡◌ {ℓ} : {A : Type ℓ} → A → A → Type ℓ
+◌≡◌ {A = A} a b = (i : 𝕀) → A [ i = 0 ↦ a | i = 1 ↦ b ]
+
+abbrev pub refl {ℓ} : {A : Type ℓ} {a : A} → a ≡ a
+refl {a = a} = λ _. a
+
+abbrev pub min_nat : ℕ → ℕ → ℕ
+min_nat a b = a - (a - b)
+
+-- ---------------------------------------------------------------------------
+-- 1. RFC 8878 Zstd Frame & Block Decoding Bounds (`marbhttp-body/src/zstd.rs::ZstdDecoder`)
+-- ---------------------------------------------------------------------------
+
+abbrev pub ZSTD_MAX_BLOCK_SIZE : ℕ
+ZSTD_MAX_BLOCK_SIZE = 131072
+
+-- Theorem 1 (`marbhttp-body/src/zstd.rs::ZstdDecoder`):
+-- RFC 8878 §3.1.1.2.3: every Zstd block size is bounded by `min(window_size, 128 KiB)`.
+-- Consequently, any accepted block satisfies both `block_size <= window_size` and `block_size <= 131072`.
+pub zstd_block_size_within_window_and_128k :
+    (block_size window_size : ℕ)
+    → block_size ≤ min_nat window_size ZSTD_MAX_BLOCK_SIZE
+    → (block_size ≤ window_size) × (block_size ≤ 131072)
+zstd_block_size_within_window_and_128k block_size window_size h = (omega, omega)
+
+-- ---------------------------------------------------------------------------
+-- 2. RFC 7932 Brotli Window & Back-Distance Clamping (`marbhttp-body/src/brotli.rs::BrotliDecoder`)
+-- ---------------------------------------------------------------------------
+
+-- Theorem 2 (`marbhttp-body/src/brotli.rs::BrotliDecoder`):
+-- Clamping the maximum back-reference distance to `min(total_out, window_size)` guarantees
+-- any valid back-reference `1 <= dist <= min(total_out, window_size)` neither underflows
+-- `total_out` nor reads past the ring window capacity.
+pub brotli_backref_clamped_safe :
+    (dist total_out window_size : ℕ)
+    → 1 ≤ dist
+    → dist ≤ min_nat total_out window_size
+    → (dist ≤ total_out) × (dist ≤ window_size) × (total_out - dist < total_out)
+brotli_backref_clamped_safe dist total_out window_size hpos hle = (omega, omega, omega)
+
+-- ---------------------------------------------------------------------------
+-- 3. LZ77 `oneshot_lz77_scan` `u16` Length Guard (`marbhttp-body/src/codec.rs::oneshot_lz77_scan`)
+-- ---------------------------------------------------------------------------
+
+abbrev pub LZ77_U16_MAX_INPUT : ℕ
+LZ77_U16_MAX_INPUT = 65534
+
+-- Theorem 3 (`marbhttp-body/src/codec.rs::oneshot_lz77_scan`):
+-- When `len <= 65534`, every hash-table store `(pos + 1)` (while `pos + 4 <= len`) and
+-- `(pos + 2)` (while `pos + 6 <= len`) fits strictly in `1..=65535` (no `u16` wraparound
+-- and never colliding with the `0` empty sentinel).
+pub oneshot_lz77_u16_slot_no_wrap :
+    (pos len : ℕ)
+    → len ≤ LZ77_U16_MAX_INPUT
+    → pos + 4 ≤ len
+    → (1 ≤ pos + 1) × (pos + 1 ≤ 65535) × (pos + 2 ≤ 65535)
+oneshot_lz77_u16_slot_no_wrap pos len hlen hpos = (omega, omega, omega)
+
+-- Theorem 4 (`marbhttp-body/src/codec.rs::oneshot_lz77_scan`):
+-- Recovering `cp = prev_slot - 1` from a nonzero `prev_slot <= pos` guarantees `cp < pos`
+-- and strictly positive match distance `dist = pos - cp >= 1`.
+pub oneshot_lz77_slot_decode_distance :
+    (pos prev_slot : ℕ)
+    → 1 ≤ prev_slot
+    → prev_slot ≤ pos
+    → (prev_slot - 1 < pos) × (1 ≤ pos - (prev_slot - 1))
+oneshot_lz77_slot_decode_distance pos prev_slot hpos hle = (omega, omega)
+
+-- ---------------------------------------------------------------------------
+-- 4. Multipart Boundary State Machine (`marbhttp-body/src/multipart.rs::MultipartDecoder`)
+-- ---------------------------------------------------------------------------
+
+pub data MultipartState : Type 0 where
+  mpPreamble : MultipartState
+  mpHeaders : MultipartState
+  mpBody : MultipartState
+  mpEpilogue : MultipartState
+  mpFailed : MultipartState
+
+abbrev pub mp_next_on_boundary : MultipartState → MultipartState
+mp_next_on_boundary mpPreamble = mpHeaders
+mp_next_on_boundary mpHeaders = mpFailed
+mp_next_on_boundary mpBody = mpHeaders
+mp_next_on_boundary mpEpilogue = mpEpilogue
+mp_next_on_boundary mpFailed = mpFailed
+
+abbrev pub mp_next_on_close_boundary : MultipartState → MultipartState
+mp_next_on_close_boundary mpPreamble = mpEpilogue
+mp_next_on_close_boundary mpHeaders = mpFailed
+mp_next_on_close_boundary mpBody = mpEpilogue
+mp_next_on_close_boundary mpEpilogue = mpEpilogue
+mp_next_on_close_boundary mpFailed = mpFailed
+
+-- Theorem 5 (`marbhttp-body/src/multipart.rs::MultipartDecoder`):
+-- Closing boundary transitions `mpBody` to `mpEpilogue`, and `mpFailed` is absorbing.
+pub multipart_state_transitions_sound :
+    (mp_next_on_boundary mpPreamble ≡ mpHeaders)
+    × (mp_next_on_close_boundary mpBody ≡ mpEpilogue)
+    × (mp_next_on_boundary mpFailed ≡ mpFailed)
+    × (mp_next_on_close_boundary mpFailed ≡ mpFailed)
+multipart_state_transitions_sound = (refl, refl, refl, refl)
+
+-- Theorem 6 (`marbhttp-body/src/multipart.rs::MultipartDecoder`):
+-- Holding back `boundary_len + 4` tail bytes when `avail > boundary_len + 4` guarantees
+-- strictly positive forward emission `emit = avail - (boundary_len + 4) >= 1` and `emit < avail`.
+pub multipart_tail_holdback_progress :
+    (avail boundary_len : ℕ)
+    → boundary_len + 4 < avail
+    → (1 ≤ avail - (boundary_len + 4)) × (avail - (boundary_len + 4) < avail)
+multipart_tail_holdback_progress avail boundary_len h = (omega, omega)

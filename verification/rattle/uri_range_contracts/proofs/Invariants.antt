@@ -2,12 +2,17 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.uri_range_contracts.crate.given use parse_port_slice-given
-from RattleGenerated.Prelude use length, ◌-◌, ◌≤◌
+from Rattle.uri_range_contracts.specs use parse_port_go, parse_port_spec
+from RattleGenerated.Prelude use drop, length, ◌-◌, ◌≡◌, ◌≤◌
 
 abbrev pub parse_port_slice {𝓁} : parse_port_slice-given {𝓁, _}
 parse_port_slice = record {
   loop-i = λ now.
-    (now.i ≤ length now.buf.now)
-    × (now.acc ≤ 65535);
+    (now.n ≡ length now.buf.now)
+    × (1 ≤ now.n)
+    × (now.n ≤ 5)
+    × (now.i ≤ now.n)
+    × (now.acc ≤ 65535)
+    × (parse_port_go (drop now.i now.buf.now) now.acc ≡ parse_port_spec now.buf.now);
   loop-i-measure = λ now. length now.buf - now.i;
 }

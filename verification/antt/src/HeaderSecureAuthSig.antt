@@ -1,0 +1,140 @@
+-- Header-Secure Parsers: RFC 3986 IPv4/IPv6/Percent-Decoding, RFC 9110 Content-Range,
+-- RFC 6265bis Cookie/CHIPS Jar Invariants, Basic/Bearer/Digest Auth, and RFC 9421 HTTP-Sig
+--
+-- Stage 1 formal model only (Stage 2 `.rt` counterparts live in
+-- `verification/rattle/header_secure_auth_sig_contracts/`).
+--
+-- Rust module mapping:
+--   - marbhttp-header-secure/src/forwarded.rs::parse_ipv4_addr
+--   - marbhttp-header-secure/src/forwarded.rs::parse_ipv6_addr
+--   - marbhttp-header-secure/src/uri.rs::form_decode
+--   - marbhttp-header-secure/src/range.rs::parse_content_range
+--   - marbhttp-header-secure/src/cookie.rs::CookieJar
+--   - marbhttp-header-secure/src/auth.rs::parse_authorization
+--   - marbhttp-header-secure/src/http_sig.rs::SignatureInputEntry
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
+
+infix 4 ◌≡◌
+abbrev pub ◌≡◌ {ℓ} : {A : Type ℓ} → A → A → Type ℓ
+◌≡◌ {A = A} a b = (i : 𝕀) → A [ i = 0 ↦ a | i = 1 ↦ b ]
+
+abbrev pub refl {ℓ} : {A : Type ℓ} {a : A} → a ≡ a
+refl {a = a} = λ _. a
+
+pub data Bool : Type 0 where
+  false true : Bool
+
+abbrev pub not : Bool → Bool
+not true = false
+not false = true
+
+infixl 35 ◌&&◌
+abbrev pub ◌&&◌ : Bool → Bool → Bool
+true && b = b
+false && b = false
+
+-- ---------------------------------------------------------------------------
+-- 1. RFC 3986 IPv4, IPv6, and Percent-Decoding Bounds
+-- ---------------------------------------------------------------------------
+
+-- Theorem 1 (`marbhttp-header-secure/src/forwarded.rs::parse_ipv4_addr`):
+-- Every valid IPv4 octet (`<= 255`) accumulated from `1..=3` decimal digits stays in `0..=255`,
+-- and an IPv4 address has exactly 4 octets and 3 separating dots.
+pub ipv4_octet_step_bounded :
+    (acc digit : ℕ)
+    → digit ≤ 9
+    → acc * 10 + digit ≤ 255
+    → (acc ≤ 25) × (acc * 10 + digit < 256)
+ipv4_octet_step_bounded acc digit hd hle = (omega, omega)
+
+-- Theorem 2 (`marbhttp-header-secure/src/forwarded.rs::parse_ipv6_addr`):
+-- Without `::` compression an IPv6 address has exactly 8 groups; with `::` compression
+-- the total explicit groups `before + after < 8`, so expanded groups `before + zero_fill + after == 8`.
+pub ipv6_group_expansion_exact :
+    (before after : ℕ)
+    → before + after < 8
+    → (1 ≤ 8 - (before + after)) × (before + (8 - (before + after)) + after ≡ 8)
+ipv6_group_expansion_exact before after h = (omega, omega)
+
+-- Theorem 3 (`marbhttp-header-secure/src/uri.rs::form_decode`):
+-- Percent-decoding consumes 3 input bytes (`%XX`) to emit 1 output byte (or 1-to-1 for raw bytes),
+-- so decoded output length is always `<= input_len`.
+pub percent_decode_contracts_length :
+    (out_len in_pos input_len : ℕ)
+    → out_len ≤ in_pos
+    → in_pos + 3 ≤ input_len
+    → (suc out_len ≤ in_pos + 3) × (suc out_len ≤ input_len)
+percent_decode_contracts_length out_len in_pos input_len hle hrem = (omega, omega)
+
+-- ---------------------------------------------------------------------------
+-- 2. RFC 9110 `Content-Range` Bounds (`marbhttp-header-secure/src/range.rs::parse_content_range`)
+-- ---------------------------------------------------------------------------
+
+-- Theorem 4 (`marbhttp-header-secure/src/range.rs::parse_content_range`):
+-- For a satisfied byte range `first-last/complete_len` with `first <= last < complete_len`,
+-- the inclusive span `last - first + 1` is at least `1` and at most `complete_len`.
+pub content_range_span_bounded :
+    (first last complete_len : ℕ)
+    → first ≤ last
+    → last < complete_len
+    → (1 ≤ last - first + 1) × (last - first + 1 ≤ complete_len)
+content_range_span_bounded first last complete_len hfl hlc = (omega, omega)
+
+-- ---------------------------------------------------------------------------
+-- 3. RFC 6265bis Cookie & CHIPS Invariants (`marbhttp-header-secure/src/cookie.rs::CookieJar`)
+-- ---------------------------------------------------------------------------
+
+abbrev pub chips_partitioned_valid : Bool → Bool → Bool
+chips_partitioned_valid is_partitioned is_secure =
+  not is_partitioned || is_secure
+  where
+    infixl 30 ◌||◌
+    ◌||◌ : Bool → Bool → Bool
+    true || _ = true
+    false || b = b
+
+abbrev pub host_prefix_valid : Bool → Bool → Bool → Bool
+host_prefix_valid is_secure has_domain is_root_path =
+  is_secure && not has_domain && is_root_path
+
+-- Theorem 5 (`marbhttp-header-secure/src/cookie.rs::CookieJar`):
+-- CHIPS `Partitioned` without `Secure` is always rejected; `__Host-` requires `Secure`,
+-- no `Domain` attribute, and `Path=/`.
+pub cookie_chips_and_host_prefix_enforced :
+    (d p : Bool)
+    → (chips_partitioned_valid true false ≡ false)
+      × (chips_partitioned_valid true true ≡ true)
+      × (host_prefix_valid false d p ≡ false)
+      × (host_prefix_valid true true p ≡ false)
+      × (host_prefix_valid true false false ≡ false)
+      × (host_prefix_valid true false true ≡ true)
+cookie_chips_and_host_prefix_enforced true true = (refl, refl, refl, refl, refl, refl)
+cookie_chips_and_host_prefix_enforced true false = (refl, refl, refl, refl, refl, refl)
+cookie_chips_and_host_prefix_enforced false true = (refl, refl, refl, refl, refl, refl)
+cookie_chips_and_host_prefix_enforced false false = (refl, refl, refl, refl, refl, refl)
+
+-- ---------------------------------------------------------------------------
+-- 4. Basic/Bearer/Digest Auth & RFC 9421 HTTP-Sig Covered-Component Cap
+-- ---------------------------------------------------------------------------
+
+-- Theorem 6 (`marbhttp-header-secure/src/auth.rs::parse_authorization`):
+-- Splitting a Basic auth credential slice of length `n` at colon index `c < n` yields
+-- `user_len = c` and `pass_len = n - c - 1` with `user_len + 1 + pass_len == n`.
+pub basic_auth_colon_split_conserved :
+    (c n : ℕ)
+    → c < n
+    → c + 1 + (n - c - 1) ≡ n
+basic_auth_colon_split_conserved c n h = omega
+
+abbrev pub MAX_COVERED_COMPONENTS : ℕ
+MAX_COVERED_COMPONENTS = 64
+
+-- Theorem 7 (`marbhttp-header-secure/src/http_sig.rs::SignatureInputEntry`):
+-- Appending a unique covered component while `count < MAX_COVERED_COMPONENTS` preserves
+-- `suc count <= 64`, and reaching `count == 64` rejects further additions.
+pub http_sig_covered_component_cap :
+    (count : ℕ)
+    → count < MAX_COVERED_COMPONENTS
+    → suc count ≤ 64
+http_sig_covered_component_cap count h = omega

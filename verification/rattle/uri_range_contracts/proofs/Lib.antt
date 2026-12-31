@@ -1,8 +1,49 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+from Prim.Native.Nat use suc
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
-from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some
-from native.List use elements, lengths
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next, has_some
+from Rattle.uri_range_contracts.crate.needs use parse_port_slice-returns-clause-exact-goal
+from Rattle.uri_range_contracts.specs use parse_port_go
+from RattleGenerated.Prelude use List, None, Some, drop, length, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from native.List use elements, get_elem?, lengths
 
-pub ruleset default_tactic = (auto, with_elements, with_lists, elements, lengths, at_bound, has_some)
+pub parse_port_step_ok :
+    (xs : List ℕ) (i b acc : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some b
+    → 48 ≤ b
+    → b ≤ 57
+    → acc * 10 + (b - 48) ≤ 65535
+    → parse_port_go (drop i xs) acc ≡ parse_port_go (drop (suc i) xs) (acc * 10 + (b - 48))
+parse_port_step_ok xs i b acc hlt hget hlo hhi hcap =
+  grind (drop_next xs i b hget, hlo, hhi, hcap)
+
+pub parse_port_step_bad :
+    (xs : List ℕ) (i b acc : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some b
+    → (b < 48 → parse_port_go (drop i xs) acc ≡ None)
+      × (57 < b → parse_port_go (drop i xs) acc ≡ None)
+      × (65535 < acc * 10 + (b - 48) → parse_port_go (drop i xs) acc ≡ None)
+parse_port_step_bad xs i b acc hlt hget =
+  ( λ hlo. grind (drop_next xs i b hget, hlo)
+  , λ hhi. grind (drop_next xs i b hget, hhi)
+  , λ hov. grind (drop_next xs i b hget, hov)
+  )
+
+pub parse_port_done :
+    (xs : List ℕ) (i acc : ℕ)
+    → length xs ≤ i
+    → parse_port_go (drop i xs) acc ≡ Some acc
+parse_port_done xs i acc hge = grind (lengths, hge)
+
+pub ruleset default_tactic = (
+    auto, with_elements, with_lists, elements, lengths, at_bound, drop_next, has_some,
+    parse_port_step_ok, parse_port_step_bad, parse_port_done
+)
+
+pub parse_port_slice-returns-clause-exact {𝓁} : parse_port_slice-returns-clause-exact-goal {𝓁}
+parse_port_slice-returns-clause-exact known =
+  grind (default_tactic, known.loop-i.invariant)

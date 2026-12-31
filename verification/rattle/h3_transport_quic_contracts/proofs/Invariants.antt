@@ -1,0 +1,21 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.h3_transport_quic_contracts.crate.given use decode_quic_varint_slice-given
+from Rattle.h3_transport_quic_contracts.specs use decode_quic_varint_spec, decode_varint_bytes_go
+from RattleGenerated.Prelude use Some, drop, length, ◌-◌, ◌^◌, ◌*◌, ◌<◌, ◌≡◌, ◌≤◌
+
+abbrev pub decode_quic_varint_slice {𝓁} : decode_quic_varint_slice-given {𝓁, _}
+decode_quic_varint_slice = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (1 ≤ now.need)
+    × (now.need ≤ 8)
+    × (now.need ≤ now.n)
+    × (1 ≤ now.i)
+    × (now.i ≤ now.need)
+    × (now.acc < 64 * (256 ^ (now.i - 1)))
+    × (Some (decode_varint_bytes_go (now.need - now.i) (drop now.i now.buf.now) now.acc, now.need)
+        ≡ decode_quic_varint_spec now.buf.now);
+  loop-i-measure = λ now. now.need - now.i;
+}

@@ -382,3 +382,18 @@ short_headers_mask_offset_safe mask_base bit total hbase hbit htot = (omega, hto
 pub next_header_batch_8_safe :
     (count : ℕ) → count < 8 → (count < 8) × (count + 1 ≤ 8)
 next_header_batch_8_safe count h = (h, omega)
+
+-- Theorem 20 (`marbhttp-header/src/simd.rs::scan_abs_http_avx2`):
+-- Trailing-dot short-circuit bounds for the AVX2 authority host scan:
+-- when `avail >= 1`, `auth_start + avail <= len`, and the trailing-dot check
+-- (`(dots & (1 << (avail - 1))) == 0`) short-circuits before dereferencing
+-- `*ptr.add(auth_start + last_ls)`, we have `last_ls < avail` and therefore
+-- `auth_start + last_ls < len` (strictly in bounds, preventing the `last_ls == avail` OOB read).
+pub scan_abs_http_avx2_trailing_dot_short_circuit_bounds :
+    (auth_start avail last_ls len : ℕ)
+    → 1 ≤ avail
+    → auth_start + avail ≤ len
+    → last_ls < avail
+    → (auth_start + last_ls < len) × (last_ls + 1 ≤ avail)
+scan_abs_http_avx2_trailing_dot_short_circuit_bounds auth_start avail last_ls len hav hlen hls =
+  (omega, omega)

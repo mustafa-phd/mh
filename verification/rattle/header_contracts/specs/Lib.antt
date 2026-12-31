@@ -1,0 +1,14 @@
+from Prim.Native.Nat use suc
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, drop, leb, ℕ, ◌||◌, ◌∷◌
+
+abbrev pub is_path_stop_spec : ℕ → Bool
+is_path_stop_spec b = leb b 32 || leb 127 b
+
+abbrev pub scan_path_end_go : ℕ → List ℕ → ℕ
+scan_path_end_go idx [] = idx
+scan_path_end_go idx (b ∷ rest) =
+  cond (is_path_stop_spec b) idx (scan_path_end_go (suc idx) rest)
+
+abbrev pub scan_path_end_spec : List ℕ → ℕ → ℕ
+scan_path_end_spec xs start = scan_path_end_go start (drop start xs)

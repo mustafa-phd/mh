@@ -1,0 +1,150 @@
+// Stage 2 Rattle specification & contract module for header-secure protocol parsers:
+// RFC 3986 IPv4/IPv6/percent-decoding, RFC 9110 Content-Range, RFC 6265bis Cookie/CHIPS
+// jar invariants, Basic/Bearer/Digest auth, and RFC 9421 HTTP-Sig covered-component
+// count and pairwise uniqueness
+// (`marbhttp-header-secure/src/forwarded.rs::parse_ipv4_addr`,
+// `marbhttp-header-secure/src/forwarded.rs::parse_ipv6_addr`,
+// `marbhttp-header-secure/src/uri.rs::form_decode`,
+// `marbhttp-header-secure/src/range.rs::parse_content_range`,
+// `marbhttp-header-secure/src/cookie.rs::CookieJar`,
+// `marbhttp-header-secure/src/auth.rs::parse_authorization`,
+// `marbhttp-header-secure/src/http_sig.rs::SignatureInputEntry`).
+//
+// Zero proof shortcuts; every function declares complete `requires` and `ensures` contracts.
+
+#![targets("x86_64-linux")]
+
+ghost { from native.List use get_elem? as item_at };
+
+/// Validates RFC 3986 IPv4 octet accumulation (`1..=3` digits, no leading zero on multi-digit, `<= 255`).
+#[total]
+pub fn validate_ipv4_octet(digits: u8, has_leading_zero: bool, value: u16) -> bool
+    ensures { digits ≡ 0 → result ≡ false }
+    ensures { digits > 3 → result ≡ false }
+    ensures { digits > 1 → has_leading_zero ≡ true → result ≡ false }
+    ensures { value > 255 → result ≡ false }
+    ensures { 1 ≤ digits → digits ≤ 3 → value ≤ 255 → (digits ≡ 1 ⊎ has_leading_zero ≡ false) → result ≡ true }
+{
+    digits >= 1 && digits <= 3 && value <= 255 && (digits == 1 || !has_leading_zero)
+}
+
+/// Validates RFC 3986 IPv6 group counts (`8` without `::`, `< 8` with single `::`).
+#[total]
+pub fn validate_ipv6_group_count(groups: u8, has_double_colon: bool) -> bool
+    ensures { has_double_colon ≡ false → result ≡ eqb groups 8 }
+    ensures { has_double_colon ≡ true → result ≡ ltb groups 8 }
+{
+    if has_double_colon {
+        groups < 8
+    } else {
+        groups == 8
+    }
+}
+
+/// Validates RFC 9110 §14.4 `Content-Range` byte-range bounds (`first <= last < complete_len`).
+#[total]
+pub fn validate_content_range_bounds(first: u64, last: u64, complete_len: u64) -> bool
+    ensures { last < first → result ≡ false }
+    ensures { complete_len ≤ last → result ≡ false }
+    ensures { first ≤ last → last < complete_len → result ≡ true }
+{
+    first <= last && last < complete_len
+}
+
+/// Enforces RFC 6265bis Cookie & CHIPS jar invariants:
+/// `Partitioned` requires `Secure`; `__Secure-` requires `Secure`;
+/// `__Host-` requires `Secure`, no `Domain`, and `Path=/`.
+#[total]
+pub fn validate_cookie_chips_and_prefixes(
+    is_secure: bool,
+    is_partitioned: bool,
+    is_secure_prefix: bool,
+    is_host_prefix: bool,
+    has_domain: bool,
+    is_root_path: bool,
+) -> bool
+    ensures { is_partitioned ≡ true → is_secure ≡ false → result ≡ false }
+    ensures { is_secure_prefix ≡ true → is_secure ≡ false → result ≡ false }
+    ensures { is_host_prefix ≡ true → is_secure ≡ false → result ≡ false }
+    ensures { is_host_prefix ≡ true → has_domain ≡ true → result ≡ false }
+    ensures { is_host_prefix ≡ true → is_root_path ≡ false → result ≡ false }
+    ensures {
+        (is_partitioned ≡ false ⊎ is_secure ≡ true)
+        → (is_secure_prefix ≡ false ⊎ is_secure ≡ true)
+        → (is_host_prefix ≡ false ⊎ ((is_secure ≡ true) × (has_domain ≡ false) × (is_root_path ≡ true)))
+        → result ≡ true
+    }
+{
+    if is_partitioned && !is_secure {
+        return false;
+    }
+    if is_secure_prefix && !is_secure {
+        return false;
+    }
+    if is_host_prefix && (!is_secure || has_domain || !is_root_path) {
+        return false;
+    }
+    true
+}
+
+/// Checks whether a byte is a valid ASCII hex digit (`0-9`, `A-F`, `a-f`).
+#[total]
+pub fn is_ascii_hex_byte(b: u8) -> bool
+    ensures {
+        result ≡ ((leb 48 b && leb b 57) || (leb 65 b && leb b 70) || (leb 97 b && leb b 102))
+    }
+{
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+/// Validates RFC 3986 percent-encoding (`%XX` must have 2 trailing hex digits) across a slice.
+#[total]
+pub fn validate_percent_encoding_slice(buf: &[u8]) -> bool
+    ensures exact { result ≡ specs.valid_percent_encoding_spec buf.now }
+{
+    let n = buf.len();
+    let mut i: usize = 0;
+    while i < n {
+        if buf[i] == 37 {
+            if i + 2 >= n {
+                return false;
+            }
+            if !is_ascii_hex_byte(buf[i + 1]) || !is_ascii_hex_byte(buf[i + 2]) {
+                return false;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+
+/// Validates RFC 9421 HTTP-Sig covered-component ID slice: count `<= 64` and pairwise distinct.
+#[total]
+pub fn validate_http_sig_covered_ids(ids: &[u64]) -> bool
+    ensures exact { result ≡ specs.valid_http_sig_ids_spec ids.now }
+    ensures cap_rejected { length ids.now > 64 → result ≡ false }
+    ensures distinct {
+        result ≡ true → (i j : ℕ) → i < j → j < length ids.now
+        → item_at ids.now i ≢ item_at ids.now j
+    }
+{
+    let n = ids.len();
+    if n > 64 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n {
+        let cur = ids[i];
+        let mut j: usize = i + 1;
+        while j < n {
+            if ids[j] == cur {
+                return false;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    true
+}

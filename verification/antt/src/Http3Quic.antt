@@ -238,7 +238,7 @@ wt_limit_update_monotone used old_max adv hu =
 abbrev pub MAX_VARINT : ℕ
 MAX_VARINT = 4611686018427387903
 
--- Theorem 9 (marbhttp-h3/src/conn_state.rs::CursorBuf::try_append):
+-- Theorem 9 (marbhttp-h3/src/conn_state.rs::CursorBufExt::append):
 -- Appending `data_len` bytes to a prefix reassembly buffer of length `buf_len <= max_buf`
 -- when `data_len <= max_buf - buf_len` preserves `buf_len + data_len <= max_buf`.
 pub prefix_reassembly_bounded :

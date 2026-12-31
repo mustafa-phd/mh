@@ -1,0 +1,144 @@
+-- H3 Transport (`reset_stream_dyn`, `drain_bidi_state`), QUIC VarInt & Frame Header,
+-- HPACK Indexing, and QPACK Blocked-Stream Invariants
+--
+-- Stage 1 formal model only (Stage 2 `.rt` counterparts live in
+-- `verification/rattle/h3_transport_quic_contracts/`).
+--
+-- Rust module mapping:
+--   - marbhttp-h3/src/quic.rs::parse_quic_packet_header
+--   - marbhttp-h3/src/transport.rs::reset_stream_dyn
+--   - marbhttp-h3/src/transport.rs::drain_bidi_state
+--   - marbhttp-h2/src/hpack/table.rs::DynamicTable
+--   - marbhttp-h3/src/qpack.rs::QpackDecoder
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+
+infix 4 ◌≡◌
+abbrev pub ◌≡◌ {ℓ} : {A : Type ℓ} → A → A → Type ℓ
+◌≡◌ {A = A} a b = (i : 𝕀) → A [ i = 0 ↦ a | i = 1 ↦ b ]
+
+abbrev pub refl {ℓ} : {A : Type ℓ} {a : A} → a ≡ a
+refl {a = a} = λ _. a
+
+pub data Bool : Type 0 where
+  false true : Bool
+
+abbrev pub not : Bool → Bool
+not true = false
+not false = true
+
+infixl 35 ◌&&◌
+abbrev pub ◌&&◌ : Bool → Bool → Bool
+true && b = b
+false && b = false
+
+abbrev pub MAX_VARINT : ℕ
+MAX_VARINT = 4611686018427387903
+
+-- ---------------------------------------------------------------------------
+-- 1. QUIC RFC 9000 §16 VarInt & H3 Frame Header Decoding Bounds
+-- ---------------------------------------------------------------------------
+
+-- Prefix tag `b / 64` (top 2 bits of first byte `b < 256`) determines encoded byte length:
+-- 0 -> 1 byte, 1 -> 2 bytes, 2 -> 4 bytes, 3 -> 8 bytes.
+abbrev pub quic_varint_len : ℕ → ℕ
+quic_varint_len zero = 1
+quic_varint_len (suc zero) = 2
+quic_varint_len (suc (suc zero)) = 4
+quic_varint_len _ = 8
+
+-- Theorem 1 (`marbhttp-h3/src/quic.rs::parse_quic_packet_header`):
+-- Every QUIC varint prefix tag produces an encoded length in `1..=8`,
+-- and any two-varint H3 frame header `(type, length)` fits in `2..=16` bytes.
+pub quic_varint_len_bounds :
+    (t : ℕ) → (1 ≤ quic_varint_len t) × (quic_varint_len t ≤ 8)
+quic_varint_len_bounds zero = (omega, omega)
+quic_varint_len_bounds (suc zero) = (omega, omega)
+quic_varint_len_bounds (suc (suc zero)) = (omega, omega)
+quic_varint_len_bounds (suc (suc (suc _))) = (omega, omega)
+
+pub quic_varint_and_h3_hdr_bounds :
+    (t1 t2 : ℕ)
+    → (2 ≤ quic_varint_len t1 + quic_varint_len t2)
+      × (quic_varint_len t1 + quic_varint_len t2 ≤ 16)
+quic_varint_and_h3_hdr_bounds t1 t2 =
+  let b1 = quic_varint_len_bounds t1 in
+  let b2 = quic_varint_len_bounds t2 in
+  (omega (b1.0, b2.0), omega (b1.1, b2.1))
+
+-- ---------------------------------------------------------------------------
+-- 2. H3 Transport `reset_stream_dyn` Ownership & Critical Stream Guard
+-- ---------------------------------------------------------------------------
+
+-- Models `marbhttp-h3/src/transport.rs::reset_stream_dyn`:
+-- Unidirectional streams `(sid % 4 >= 2)` can only be reset locally if non-critical
+-- AND locally initiated (`sid % 2 == local_role_bit`, 0 = client, 1 = server).
+abbrev pub reset_stream_allowed : Bool → Bool → Bool → Bool → Bool
+reset_stream_allowed sid_in_range is_uni is_local_critical is_locally_owned =
+  sid_in_range && (not is_uni || (not is_local_critical && is_locally_owned))
+  where
+    infixl 30 ◌||◌
+    ◌||◌ : Bool → Bool → Bool
+    true || _ = true
+    false || b = b
+
+-- Theorem 2 (`marbhttp-h3/src/transport.rs::reset_stream_dyn`):
+-- Out-of-range stream IDs, critical uni streams, and peer-initiated uni streams are always rejected.
+pub reset_stream_rejects_invalid_and_peer_uni :
+    (u c o : Bool)
+    → (reset_stream_allowed false u c o ≡ false)
+      × (reset_stream_allowed true true true o ≡ false)
+      × (reset_stream_allowed true true false false ≡ false)
+reset_stream_rejects_invalid_and_peer_uni true true true = (refl, refl, refl)
+reset_stream_rejects_invalid_and_peer_uni true true false = (refl, refl, refl)
+reset_stream_rejects_invalid_and_peer_uni true false true = (refl, refl, refl)
+reset_stream_rejects_invalid_and_peer_uni true false false = (refl, refl, refl)
+reset_stream_rejects_invalid_and_peer_uni false true true = (refl, refl, refl)
+reset_stream_rejects_invalid_and_peer_uni false true false = (refl, refl, refl)
+reset_stream_rejects_invalid_and_peer_uni false false true = (refl, refl, refl)
+reset_stream_rejects_invalid_and_peer_uni false false false = (refl, refl, refl)
+
+-- ---------------------------------------------------------------------------
+-- 3. H3 Transport `drain_bidi_state` Split-Header Consumption Conservation
+-- ---------------------------------------------------------------------------
+
+-- Theorem 3 (`marbhttp-h3/src/transport.rs::drain_bidi_state`):
+-- When `prev_len` bytes are buffered and `take` bytes are copied from `data` to decode
+-- a header of length `hdr_len <= prev_len + take`:
+--   - If `hdr_len <= prev_len`: consuming `hdr_len` from `st.buf` and `0` from `data`
+--     conserves total consumed bytes (`hdr_len + 0 == hdr_len`) with no over-consumption.
+--   - If `prev_len < hdr_len <= prev_len + take`: consuming `prev_len` from `st.buf`
+--     and `hdr_len - prev_len` from `data` conserves `prev_len + (hdr_len - prev_len) == hdr_len`
+--     and stays within `data_len >= take`.
+pub split_header_consumption_conserved :
+    (prev_len take data_len hdr_len : ℕ)
+    → take ≤ data_len
+    → hdr_len ≤ prev_len + take
+    → (hdr_len ≤ prev_len → (hdr_len ≤ prev_len) × (hdr_len + 0 ≡ hdr_len))
+      × (prev_len < hdr_len → (prev_len + (hdr_len - prev_len) ≡ hdr_len) × (hdr_len - prev_len ≤ data_len))
+split_header_consumption_conserved prev_len take data_len hdr_len ht hh =
+  (λ hle. (hle, omega), λ hgt. (omega, omega))
+
+-- ---------------------------------------------------------------------------
+-- 4. HPACK Dynamic-Table Indexing & QPACK Blocked-Stream Invariants
+-- ---------------------------------------------------------------------------
+
+-- Theorem 4 (`marbhttp-h2/src/hpack/table.rs::DynamicTable`):
+-- Static indices `1..=61` and dynamic indices `62..=61 + dyn_len` are strictly disjoint,
+-- and any dynamic index `idx` maps to a valid 0-based offset `idx - 62 < dyn_len`.
+pub hpack_index_partition_and_offset :
+    (idx dyn_len : ℕ)
+    → 62 ≤ idx
+    → idx ≤ 61 + dyn_len
+    → (61 < idx) × (idx - 62 < dyn_len)
+hpack_index_partition_and_offset idx dyn_len hlo hhi = (omega, omega)
+
+-- Theorem 5 (`marbhttp-h3/src/qpack.rs::QpackDecoder`):
+-- Accepting a blocked stream only when `blocked < max_blocked` preserves `blocked + 1 <= max_blocked`,
+-- and when `known_received >= req_insert_count`, the stream is immediately unblocked (`0` wait).
+pub qpack_blocked_stream_cap_preserved :
+    (blocked max_blocked req_ic known_rc : ℕ)
+    → blocked < max_blocked
+    → req_ic ≤ known_rc
+    → (suc blocked ≤ max_blocked) × (req_ic - known_rc ≡ 0)
+qpack_blocked_stream_cap_preserved blocked max_blocked req_ic known_rc hb hr = (omega, omega)

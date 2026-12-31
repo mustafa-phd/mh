@@ -1,8 +1,57 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+from Prim.Native.Nat use suc
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
-from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some
-from native.List use elements, lengths
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next, has_some
+from Rattle.header_contracts.crate.needs use
+    scan_path_end_scalar-returns-clause-exact-goal,
+    scan_path_end_scalar-returns-clause-stop_or_end-goal,
+    scan_path_end_scalar-returns-clause-valid_prefix-goal
+from Rattle.header_contracts.specs use is_path_stop_spec, scan_path_end_go
+from RattleGenerated.Prelude use List, Some, drop, false, length, true, ℕ, ◌<◌, ◌≡◌, ◌≤◌
+from native.List use elements, get_elem?, lengths
 
-pub ruleset default_tactic = (auto, with_elements, with_lists, elements, lengths, at_bound, has_some)
+pub scan_path_end_step_stop :
+    (xs : List ℕ) (i b : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some b
+    → is_path_stop_spec b ≡ true
+    → scan_path_end_go i (drop i xs) ≡ i
+scan_path_end_step_stop xs i b hlt hget hstop =
+  grind (drop_next xs i b hget, hstop)
+
+pub scan_path_end_step_cont :
+    (xs : List ℕ) (i b : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some b
+    → is_path_stop_spec b ≡ false
+    → scan_path_end_go i (drop i xs) ≡ scan_path_end_go (suc i) (drop (suc i) xs)
+scan_path_end_step_cont xs i b hlt hget hcont =
+  grind (drop_next xs i b hget, hcont)
+
+pub scan_path_end_done :
+    (xs : List ℕ) (i : ℕ)
+    → length xs ≤ i
+    → scan_path_end_go i (drop i xs) ≡ i
+scan_path_end_done xs i hge = grind (lengths, hge)
+
+pub ruleset default_tactic = (
+    auto, with_elements, with_lists, elements, lengths, at_bound, drop_next, has_some,
+    scan_path_end_step_stop, scan_path_end_step_cont, scan_path_end_done
+)
+
+pub scan_path_end_scalar-returns-clause-valid_prefix {𝓁} :
+    scan_path_end_scalar-returns-clause-valid_prefix-goal {𝓁}
+scan_path_end_scalar-returns-clause-valid_prefix known j hlo hhi b hget =
+  grind (elements, lengths, known.loop-i.invariant.3 j hlo hhi b hget)
+
+pub scan_path_end_scalar-returns-clause-stop_or_end {𝓁} :
+    scan_path_end_scalar-returns-clause-stop_or_end-goal {𝓁}
+scan_path_end_scalar-returns-clause-stop_or_end known =
+  grind (elements, lengths, known.loop-i.invariant)
+
+pub scan_path_end_scalar-returns-clause-exact {𝓁} :
+    scan_path_end_scalar-returns-clause-exact-goal {𝓁}
+scan_path_end_scalar-returns-clause-exact known =
+  grind (default_tactic, known.loop-i.invariant)

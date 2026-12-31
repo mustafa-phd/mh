@@ -1,0 +1,112 @@
+// Stage 2 Rattle specification & contract module for body compression & framing codecs:
+// RFC 8878 Zstd frame/block bounds, RFC 7932 Brotli window/back-distance clamping,
+// Deflate/Gzip LZ77 `oneshot_lz77_scan` `u16` length guard (`len <= 65534`), and
+// RFC 2046 Multipart boundary state machine
+// (`marbhttp-body/src/zstd.rs::ZstdDecoder`,
+// `marbhttp-body/src/brotli.rs::BrotliDecoder`,
+// `marbhttp-body/src/codec.rs::oneshot_lz77_scan`,
+// `marbhttp-body/src/multipart.rs::MultipartDecoder`).
+//
+// Zero proof shortcuts; every function declares complete `requires` and `ensures` contracts.
+
+#![targets("x86_64-linux")]
+
+ghost { from native.List use get_elem? as item_at };
+
+/// Validates RFC 8878 §3.1.1.2.3 Zstd block size against `min(window_size, 131072)`.
+#[total]
+pub fn zstd_block_size_valid(block_size: usize, window_size: usize) -> bool
+    ensures { block_size > 131072 → result ≡ false }
+    ensures { block_size > window_size → result ≡ false }
+    ensures { block_size ≤ 131072 → block_size ≤ window_size → result ≡ true }
+{
+    let cap = if window_size < 131072 { window_size } else { 131072 };
+    block_size <= cap
+}
+
+/// Clamps an RFC 7932 Brotli back-reference distance against `min(total_out, window_size)`,
+/// rejecting `dist == 0` or out-of-window distances.
+#[total]
+pub fn brotli_backref_valid(dist: usize, total_out: usize, window_size: usize) -> bool
+    ensures { dist ≡ 0 → result ≡ false }
+    ensures { dist > total_out → result ≡ false }
+    ensures { dist > window_size → result ≡ false }
+    ensures { 1 ≤ dist → dist ≤ total_out → dist ≤ window_size → result ≡ true }
+{
+    let max_dist = if total_out < window_size { total_out } else { window_size };
+    dist >= 1 && dist <= max_dist
+}
+
+/// Enforces `marbhttp-body/src/codec.rs::oneshot_lz77_scan` `u16` hash-table length guard:
+/// input length must satisfy `len <= 65534` so `(pos + 1)` and `(pos + 2)` never overflow `u16`.
+#[total]
+pub fn oneshot_lz77_len_guard(len: usize) -> bool
+    ensures { len > 65534 → result ≡ false }
+    ensures { len ≤ 65534 → result ≡ true }
+{
+    len <= 65534
+}
+
+/// Validates a `oneshot_lz77_scan` hash-table slot lookup: given `len <= 65534`, `pos + 4 <= len`,
+/// and nonzero `prev_slot <= pos`, returns `cp = prev_slot - 1 < pos` with `pos - cp >= 1`.
+#[total]
+pub fn oneshot_lz77_slot_offset(pos: usize, prev_slot: u16, len: usize) -> Option<usize>
+    requires { len ≤ 65534 }
+    requires { pos + 4 ≤ len }
+    ensures { prev_slot ≡ 0 → result ≡ None }
+    ensures { (prev_slot as ℕ) > pos → result ≡ None }
+    ensures { 1 ≤ prev_slot → prev_slot ≤ pos → result ≡ Some (prev_slot - 1) }
+{
+    if prev_slot == 0 {
+        None
+    } else {
+        let cp = (prev_slot - 1) as usize;
+        if cp < pos {
+            Some(cp)
+        } else {
+            None
+        }
+    }
+}
+
+/// Computes safe multipart streaming emission count when holding back `boundary_len + 4`
+/// tail bytes to avoid splitting a `\r\n--<boundary>` delimiter across chunks.
+#[total]
+pub fn multipart_safe_emit_len(avail: usize, boundary_len: usize) -> usize
+    requires { boundary_len ≤ 70 }
+    ensures { avail ≤ boundary_len + 4 → result ≡ 0 }
+    ensures { boundary_len + 4 < avail → result ≡ avail - (boundary_len + 4) }
+    ensures { result ≤ avail }
+{
+    let holdback = boundary_len + 4;
+    if avail <= holdback {
+        0
+    } else {
+        avail - holdback
+    }
+}
+
+/// Scans `buf` starting at `start` for the first `"--"` (45, 45) multipart boundary prefix,
+/// returning its index or `buf.len()` if none occurs.
+#[total]
+pub fn find_multipart_dash_dash(buf: &[u8], start: usize) -> usize
+    requires { start ≤ length buf.now }
+    ensures exact { result ≡ specs.find_dash_dash_spec buf.now start }
+    ensures bounds { (start ≤ result) × (result ≤ length buf.now) }
+    ensures stop_or_end {
+        (result ≡ length buf.now)
+        ⊎ ((result + 1 < length buf.now)
+            × (item_at buf.now result ≡ Some 45)
+            × (item_at buf.now (result + 1) ≡ Some 45))
+    }
+{
+    let n = buf.len();
+    let mut i = start;
+    while i + 1 < n {
+        if buf[i] == 45 && buf[i + 1] == 45 {
+            return i;
+        }
+        i += 1;
+    }
+    n
+}

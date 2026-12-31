@@ -2,7 +2,8 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.simd_header_contracts.crate.given use find_colon_or_eol-given
-from RattleGenerated.Prelude use Some, length, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
+from Rattle.simd_header_contracts.specs use find_colon_or_eol_go, find_colon_or_eol_spec
+from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
 from native.List use get_elem?
 
 abbrev pub find_colon_or_eol {𝓁} : find_colon_or_eol-given {𝓁, _}
@@ -10,6 +11,7 @@ find_colon_or_eol = record {
   loop-i = λ now.
     (now.start ≤ now.i)
     × (now.i ≤ length now.buf.now)
+    × (find_colon_or_eol_go now.i (drop now.i now.buf.now) ≡ find_colon_or_eol_spec now.buf.now now.start)
     × ((j : ℕ) → now.start ≤ j → j < now.i →
         (get_elem? now.buf.now j ≢ Some 58)
         × (get_elem? now.buf.now j ≢ Some 13)

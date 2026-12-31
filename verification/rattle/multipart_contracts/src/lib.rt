@@ -88,8 +88,12 @@ pub fn check_secure_part_header_policy(
 /// no trailing space (`0x20`), and printable ASCII (`0x20..=0x7e`) constraints.
 #[total]
 pub fn validate_boundary_slice(boundary: &[u8]) -> bool
+    ensures exact { result ≡ specs.is_valid_boundary_spec boundary.now }
     ensures empty_rejected { length boundary.now ≡ 0 → result ≡ false }
     ensures long_rejected { length boundary.now > 70 → result ≡ false }
+    ensures no_trailing_space {
+        result ≡ true → item_at boundary.now (length boundary.now - 1) ≢ Some 32
+    }
     ensures printable {
         result ≡ true → (j : ℕ) → j < length boundary.now
         → (b : ℕ) → item_at boundary.now j ≡ Some b → (32 ≤ b) × (b ≤ 126)

@@ -1,9 +1,49 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+from Prim.Native.Nat use suc
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists, with_powers
-from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next, has_some
+from Rattle.header_compression_contracts.crate.needs use
+    count_prefixed_int_continuations-returns-clause-exact-goal
+from Rattle.header_compression_contracts.specs use count_cont_go
+from RattleGenerated.Prelude use List, None, Some, bit_and, drop, length, ℕ, ◌+◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
 from native.Bits use bit_laws, digit_laws
-from native.List use elements, lengths
+from native.List use elements, get_elem?, lengths
 
-pub ruleset default_tactic = (auto, with_elements, with_lists, with_powers, bit_laws, digit_laws, elements, lengths, at_bound, has_some)
+pub count_cont_step_done :
+    (xs : List ℕ) (i shift b : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some b
+    → shift < 64
+    → bit_and b 128 ≡ 0
+    → count_cont_go i shift (drop i xs) ≡ Some (suc i)
+count_cont_step_done xs i shift b hlt hget hsh hbit =
+  grind (drop_next xs i b hget, hsh, hbit)
+
+pub count_cont_step_next :
+    (xs : List ℕ) (i shift b : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some b
+    → shift < 64
+    → bit_and b 128 ≢ 0
+    → count_cont_go i shift (drop i xs) ≡ count_cont_go (suc i) (shift + 7) (drop (suc i) xs)
+count_cont_step_next xs i shift b hlt hget hsh hbit =
+  grind (drop_next xs i b hget, hsh, hbit)
+
+pub count_cont_eof :
+    (xs : List ℕ) (i shift : ℕ)
+    → length xs ≤ i
+    → count_cont_go i shift (drop i xs) ≡ None
+count_cont_eof xs i shift hge = grind (lengths, hge)
+
+pub ruleset default_tactic = (
+    auto, with_elements, with_lists, with_powers, bit_laws, digit_laws,
+    elements, lengths, at_bound, drop_next, has_some,
+    count_cont_step_done, count_cont_step_next, count_cont_eof
+)
+
+pub count_prefixed_int_continuations-returns-clause-exact {𝓁} :
+    count_prefixed_int_continuations-returns-clause-exact-goal {𝓁}
+count_prefixed_int_continuations-returns-clause-exact known =
+  grind (default_tactic, known.loop-i.invariant)

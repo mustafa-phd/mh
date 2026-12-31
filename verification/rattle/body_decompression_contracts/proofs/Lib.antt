@@ -1,8 +1,45 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+from Prim.Native.Nat use suc
+from Rattle.body_decompression_contracts.crate.needs use
+    validate_decompressed_chunk_stream-returns-clause-exact-goal
+from Rattle.body_decompression_contracts.specs use sum_chunks_go
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
-from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some
-from native.List use elements, lengths
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next, has_some
+from RattleGenerated.Prelude use List, None, Some, drop, length, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌>◌, ◌≡◌, ◌≤◌
+from native.List use elements, get_elem?, lengths
 
-pub ruleset default_tactic = (auto, with_elements, with_lists, elements, lengths, at_bound, has_some)
+pub sum_chunks_step_ok :
+    (xs : List ℕ) (i c total cap : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some c
+    → c ≤ cap - total
+    → sum_chunks_go (drop i xs) total cap ≡ sum_chunks_go (drop (suc i) xs) (total + c) cap
+sum_chunks_step_ok xs i c total cap hlt hget hle =
+  grind (drop_next xs i c hget, hle)
+
+pub sum_chunks_step_overflow :
+    (xs : List ℕ) (i c total cap : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some c
+    → c > cap - total
+    → sum_chunks_go (drop i xs) total cap ≡ None
+sum_chunks_step_overflow xs i c total cap hlt hget hgt =
+  grind (drop_next xs i c hget, hgt)
+
+pub sum_chunks_done :
+    (xs : List ℕ) (i total cap : ℕ)
+    → length xs ≤ i
+    → sum_chunks_go (drop i xs) total cap ≡ Some total
+sum_chunks_done xs i total cap hge = grind (lengths, hge)
+
+pub ruleset default_tactic = (
+    auto, with_elements, with_lists, elements, lengths, at_bound, drop_next, has_some,
+    sum_chunks_step_ok, sum_chunks_step_overflow, sum_chunks_done
+)
+
+pub validate_decompressed_chunk_stream-returns-clause-exact {𝓁} :
+    validate_decompressed_chunk_stream-returns-clause-exact-goal {𝓁}
+validate_decompressed_chunk_stream-returns-clause-exact known =
+  grind (default_tactic, known.loop-i.invariant)

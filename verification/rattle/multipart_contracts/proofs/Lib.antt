@@ -1,8 +1,58 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+from Prim.Native.Nat use suc
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
-from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some
-from native.List use elements, lengths
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next, has_some
+from Rattle.multipart_contracts.crate.needs use
+    validate_boundary_slice-returns-clause-exact-goal,
+    validate_boundary_slice-returns-clause-no_trailing_space-goal,
+    validate_boundary_slice-returns-clause-printable-goal
+from Rattle.multipart_contracts.specs use all_printable_ascii
+from RattleGenerated.Prelude use List, Some, drop, false, length, true, ℕ, ◌<◌, ◌≡◌, ◌≤◌
+from native.List use elements, get_elem?, lengths
 
-pub ruleset default_tactic = (auto, with_elements, with_lists, elements, lengths, at_bound, has_some)
+pub all_printable_step_ok :
+    (xs : List ℕ) (i b : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some b
+    → 32 ≤ b
+    → b ≤ 126
+    → all_printable_ascii (drop i xs) ≡ all_printable_ascii (drop (suc i) xs)
+all_printable_step_ok xs i b hlt hget hlo hhi =
+  grind (drop_next xs i b hget, hlo, hhi)
+
+pub all_printable_step_bad :
+    (xs : List ℕ) (i b : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some b
+    → (b < 32 → all_printable_ascii (drop i xs) ≡ false)
+      × (126 < b → all_printable_ascii (drop i xs) ≡ false)
+all_printable_step_bad xs i b hlt hget =
+  (λ hlo. grind (drop_next xs i b hget, hlo), λ hhi. grind (drop_next xs i b hget, hhi))
+
+pub all_printable_done :
+    (xs : List ℕ) (i : ℕ)
+    → length xs ≤ i
+    → all_printable_ascii (drop i xs) ≡ true
+all_printable_done xs i hge = grind (lengths, hge)
+
+pub ruleset default_tactic = (
+    auto, with_elements, with_lists, elements, lengths, at_bound, drop_next, has_some,
+    all_printable_step_ok, all_printable_step_bad, all_printable_done
+)
+
+pub validate_boundary_slice-returns-clause-printable {𝓁} :
+    validate_boundary_slice-returns-clause-printable-goal {𝓁}
+validate_boundary_slice-returns-clause-printable known _ j hlt b hget =
+  grind (elements, lengths, known.loop-i.invariant.6 j hlt b hget)
+
+pub validate_boundary_slice-returns-clause-no_trailing_space {𝓁} :
+    validate_boundary_slice-returns-clause-no_trailing_space-goal {𝓁}
+validate_boundary_slice-returns-clause-no_trailing_space known _ =
+  grind (elements, lengths, known.loop-i.invariant.4)
+
+pub validate_boundary_slice-returns-clause-exact {𝓁} :
+    validate_boundary_slice-returns-clause-exact-goal {𝓁}
+validate_boundary_slice-returns-clause-exact known =
+  grind (default_tactic, known.loop-i.invariant)
