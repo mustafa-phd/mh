@@ -2489,12 +2489,21 @@ impl H3TransportDriver {
             if let Ok((hdr, hdr_len)) = H3FrameHeader::decode(&hdr_buf[..prev_len + take])
                 && hdr.frame_type == H3FrameType::Data
             {
-                st.buf.consume(prev_len);
+                st.buf.consume(hdr_len.min(prev_len));
                 data = &data[hdr_len.saturating_sub(prev_len)..];
                 if hdr.length == 0 {
-                    Self::deliver_bidi_data_chunk(&mut self.conn, sid, &[], fin && data.is_empty(), cap_budget, on_event).inspect_err(|_| self.conn.reset_request_stream(sid))?;
+                    Self::deliver_bidi_data_chunk(&mut self.conn, sid, &[], fin && st.buf.is_empty() && data.is_empty(), cap_budget, on_event).inspect_err(|_| self.conn.reset_request_stream(sid))?;
                 } else {
-                    st.remaining_data = hdr.length;
+                    let mut rem = hdr.length;
+                    if !st.buf.is_empty() {
+                        let avail = st.buf.len();
+                        let take_buf = (avail as u64).min(rem) as usize;
+                        rem -= take_buf as u64;
+                        let is_fin = fin && take_buf == avail && data.is_empty() && rem == 0;
+                        Self::deliver_bidi_data_chunk(&mut self.conn, sid, &st.buf.as_slice()[..take_buf], is_fin, cap_budget, on_event).inspect_err(|_| self.conn.reset_request_stream(sid))?;
+                        st.buf.consume(take_buf);
+                    }
+                    st.remaining_data = rem;
                 }
                 had_data = true;
             }
@@ -3780,7 +3789,7 @@ impl H3TransportDriver {
             Err(e) => Err(e),
         }
     }
-    #[doc = "Resets `stream_id` (bidirectional or unidirectional) locally and notifies `transport` with `error_code`, flushing any QPACK cancellation."]
+    #[doc = "Resets `stream_id` (bidirectional or locally initiated non-critical unidirectional) locally and notifies `transport` with `error_code`, flushing any QPACK cancellation."]
     #[inline(always)]
     pub fn reset_stream<T: QuicTransport>(&mut self, transport: &mut T, sid: u64, code: H3ErrorCode) -> Result<(), H3Error> {
         self.reset_stream_dyn(&mut DynTransportRef(transport), sid, code)
@@ -3789,6 +3798,8 @@ impl H3TransportDriver {
     fn reset_stream_dyn(&mut self, transport: &mut DynTransportRef<'_>, sid: u64, code: H3ErrorCode) -> Result<(), H3Error> {
         bail_if!(sid > MAX_VARINT, H3Error::IdError);
         if (sid & 0x02) != 0 {
+            let is_local_uni = (sid & 0x01) == u64::from(self.conn.role() == H3Role::Server);
+            bail_if!(!is_local_uni, H3Error::IdError);
             bail_if!(self.is_local_critical_uni(sid), H3Error::ClosedCriticalStream);
             self.close_non_critical_uni(sid)?;
         } else {
@@ -3818,7 +3829,7 @@ impl H3TransportDriver {
         self.flush_decoder_out(transport)?;
         transport.stop_sending(sid, code).map_err(|_| H3Error::ConnectionClosed)
     }
-    #[doc = "Resets a WebTransport stream (bidirectional or unidirectional) using a 32-bit WebTransport application error code translated via [`crate::error::wt_error_to_h3`]."]
+    #[doc = "Resets a WebTransport stream (bidirectional or locally initiated non-critical unidirectional) using a 32-bit WebTransport application error code translated via [`crate::error::wt_error_to_h3`]."]
     #[inline(always)]
     pub fn reset_webtransport_stream<T: QuicTransport>(&mut self, transport: &mut T, stream_id: u64, error_code: u32) -> Result<(), H3Error> {
         self.reset_stream_dyn(&mut DynTransportRef(transport), stream_id, crate::error::wt_error_to_h3(error_code))

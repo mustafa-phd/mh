@@ -2769,3 +2769,235 @@ fn p2_cached_response_fast_path_streaming_and_large_body() {
     };
     assert_eq!((data, fin), (big.as_slice(), true));
 }
+
+#[test]
+fn reset_stream_enforces_rfc9000_local_uni_ownership() {
+    let (mut cli, mut ct) = drv_tr(H3Connection::new_client_established(H3Config::new()));
+    let (mut srv, mut st) = drv_tr(H3Connection::new_established(H3Config::new()));
+    cli.open_local_control_stream(&mut ct, 2).unwrap();
+    cli.set_local_qpack_encoder_stream(6);
+    cli.set_local_qpack_decoder_stream(10);
+    srv.open_local_control_stream(&mut st, 3).unwrap();
+    srv.set_local_qpack_encoder_stream(7);
+    srv.set_local_qpack_decoder_stream(11);
+
+    // Client rejects RESET_STREAM on server-initiated unidirectional streams (odd uni IDs).
+    for peer_uni in [3u64, 7, 11, 15] {
+        assert_eq!(cli.reset_stream(&mut ct, peer_uni, H3ErrorCode::RequestCancelled), Err(H3Error::IdError));
+    }
+    assert!(ct.resets.is_empty());
+
+    // Server rejects RESET_STREAM on client-initiated unidirectional streams (even uni IDs).
+    for peer_uni in [2u64, 6, 10, 14] {
+        assert_eq!(srv.reset_stream(&mut st, peer_uni, H3ErrorCode::RequestCancelled), Err(H3Error::IdError));
+    }
+    assert!(st.resets.is_empty());
+
+    // Local critical unidirectional streams (control + QPACK encoder/decoder) fail with ClosedCriticalStream.
+    for local_crit in [2u64, 6, 10] {
+        assert_eq!(cli.reset_stream(&mut ct, local_crit, H3ErrorCode::NoError), Err(H3Error::ClosedCriticalStream));
+    }
+    for local_crit in [3u64, 7, 11] {
+        assert_eq!(srv.reset_stream(&mut st, local_crit, H3ErrorCode::NoError), Err(H3Error::ClosedCriticalStream));
+    }
+    assert!(ct.resets.is_empty() && st.resets.is_empty());
+
+    // Valid local non-critical unidirectional streams and both client-/server-initiated bidi streams succeed.
+    cli.reset_stream(&mut ct, 14, H3ErrorCode::RequestCancelled).unwrap();
+    cli.reset_stream(&mut ct, 0, H3ErrorCode::RequestCancelled).unwrap();
+    cli.reset_stream(&mut ct, 1, H3ErrorCode::RequestCancelled).unwrap();
+    assert_eq!(ct.resets, vec![(14, H3ErrorCode::RequestCancelled), (0, H3ErrorCode::RequestCancelled), (1, H3ErrorCode::RequestCancelled)]);
+
+    srv.reset_stream(&mut st, 15, H3ErrorCode::RequestCancelled).unwrap();
+    srv.reset_stream(&mut st, 0, H3ErrorCode::RequestCancelled).unwrap();
+    srv.reset_stream(&mut st, 1, H3ErrorCode::RequestCancelled).unwrap();
+    assert_eq!(st.resets, vec![(15, H3ErrorCode::RequestCancelled), (0, H3ErrorCode::RequestCancelled), (1, H3ErrorCode::RequestCancelled)]);
+}
+
+#[test]
+fn drain_bidi_state_split_header_preserves_trailing_buffered_data() {
+    let cfg = || H3Config::new().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(16).with_max_frame_payload_size(256);
+
+    // Helper: creates a QPACK-blocked request HEADERS frame + its encoder instructions.
+    let make_blocked_req = |sid: u64| -> (Vec<u8>, Vec<u8>) {
+        let mut cli = H3Connection::new_client_established(cfg());
+        let peer_settings = mk_settings(&[setting(H3SettingId::QpackMaxTableCapacity, 4096), setting(H3SettingId::QpackBlockedStreams, 16)]);
+        cli.feed_control_frame(&peer_settings).unwrap();
+        let mut hdr_wire = Vec::new();
+        let mut enc_wire = Vec::new();
+        cli.send_headers(sid, &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/upload"), (b"x-custom-dyn", b"dynamic-entry-value")], &mut hdr_wire, Some(&mut enc_wire))
+            .unwrap();
+        assert!(!enc_wire.is_empty());
+        (hdr_wire, enc_wire)
+    };
+    let push_data_hdr = |buf: &mut Vec<u8>, len: u64| {
+        H3FrameHeader { frame_type: H3FrameType::Data, length: len }.encode(buf).unwrap();
+    };
+
+    // Case 1: hdr_len < prev_len across multiple buffered prefix lengths (prev_len = 3..=15)
+    // where st.buf holds a 2-byte DATA header plus 1..=13 trailing payload bytes.
+    let payload_full = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut data_frame = Vec::new();
+    push_data_hdr(&mut data_frame, payload_full.len() as u64);
+    data_frame.extend_from_slice(payload_full);
+
+    for (idx, prev_len) in (3usize..=15).enumerate() {
+        let sid = (idx as u64) * 4;
+        let (hdr_wire, enc_wire) = make_blocked_req(sid);
+        let (mut srv, mut st) = drv_tr(H3Connection::new_established(cfg()));
+
+        // Feed blocked HEADERS + prev_len bytes of the DATA frame (header + trailing payload).
+        let mut first_chunk = hdr_wire;
+        first_chunk.extend_from_slice(&data_frame[..prev_len]);
+        let mut blocked = false;
+        srv.process_event(&mut st, TransportEvent::BidiStreamData { stream_id: sid, data: &first_chunk, fin: false }, |ev, _| {
+            if matches!(ev, H3Event::HeadersBlocked { .. }) {
+                blocked = true;
+            }
+        })
+        .unwrap();
+        assert!(blocked);
+
+        // Unblock the stream directly in H3Connection so st.buf still retains prev_len bytes when the next chunk arrives.
+        srv.connection_mut().feed_qpack_encoder_stream(&enc_wire).unwrap();
+        assert!(matches!(srv.connection_mut().poll_unblocked(), Some(Ok(H3Event::RequestHeaders { .. }))));
+        assert!(!srv.connection().is_stream_blocked(sid));
+
+        // Feed the remaining DATA bytes with fin=true; drain_bidi_state fast path must NOT drop prev_len - hdr_len bytes.
+        let mut got = Vec::new();
+        let mut saw_fin = false;
+        srv.process_event(&mut st, TransportEvent::BidiStreamData { stream_id: sid, data: &data_frame[prev_len..], fin: true }, |ev, _| {
+            if let H3Event::Data { data, fin, .. } = ev {
+                got.extend_from_slice(data);
+                saw_fin |= fin;
+            }
+        })
+        .unwrap();
+        assert_eq!(got, payload_full, "mismatch for prev_len={prev_len}");
+        assert!(saw_fin, "missing fin for prev_len={prev_len}");
+    }
+
+    // Case 2: hdr_len < prev_len where st.buf holds a complete small DATA frame PLUS the start of a second DATA frame.
+    {
+        let sid = 0;
+        let (hdr_wire, enc_wire) = make_blocked_req(sid);
+        let (mut srv, mut st) = drv_tr(H3Connection::new_established(cfg()));
+        let mut two_frames = Vec::new();
+        push_data_hdr(&mut two_frames, 3);
+        two_frames.extend_from_slice(b"ABC");
+        push_data_hdr(&mut two_frames, 6);
+        two_frames.extend_from_slice(b"defghi");
+
+        // Buffer 8 bytes: [0x00, 0x03, 'A', 'B', 'C', 0x00, 0x06, 'd'] (prev_len = 8 < 16, hdr_len = 2).
+        let mut first_chunk = hdr_wire;
+        first_chunk.extend_from_slice(&two_frames[..8]);
+        srv.process_event(&mut st, TransportEvent::BidiStreamData { stream_id: sid, data: &first_chunk, fin: false }, |_, _| {}).unwrap();
+        srv.connection_mut().feed_qpack_encoder_stream(&enc_wire).unwrap();
+        assert!(matches!(srv.connection_mut().poll_unblocked(), Some(Ok(H3Event::RequestHeaders { .. }))));
+
+        let mut got = Vec::new();
+        let mut saw_fin = false;
+        srv.process_event(&mut st, TransportEvent::BidiStreamData { stream_id: sid, data: &two_frames[8..], fin: true }, |ev, _| {
+            if let H3Event::Data { data, fin, .. } = ev {
+                got.extend_from_slice(data);
+                saw_fin |= fin;
+            }
+        })
+        .unwrap();
+        assert_eq!(got, b"ABCdefghi");
+        assert!(saw_fin);
+    }
+
+    // Case 3: hdr_len < prev_len with hdr.length == 0 (empty DATA frame followed by a second DATA frame in st.buf + data).
+    {
+        let sid = 0;
+        let (hdr_wire, enc_wire) = make_blocked_req(sid);
+        let (mut srv, mut st) = drv_tr(H3Connection::new_established(cfg()));
+        let mut frames = Vec::new();
+        push_data_hdr(&mut frames, 0);
+        push_data_hdr(&mut frames, 5);
+        frames.extend_from_slice(b"hello");
+
+        // Buffer 5 bytes: [0x00, 0x00, 0x00, 0x05, 'h'] (prev_len = 5 < 16, hdr_len = 2, hdr.length = 0).
+        let mut first_chunk = hdr_wire;
+        first_chunk.extend_from_slice(&frames[..5]);
+        srv.process_event(&mut st, TransportEvent::BidiStreamData { stream_id: sid, data: &first_chunk, fin: false }, |_, _| {}).unwrap();
+        srv.connection_mut().feed_qpack_encoder_stream(&enc_wire).unwrap();
+        assert!(matches!(srv.connection_mut().poll_unblocked(), Some(Ok(H3Event::RequestHeaders { .. }))));
+
+        let mut got = Vec::new();
+        let mut fin_count = 0usize;
+        srv.process_event(&mut st, TransportEvent::BidiStreamData { stream_id: sid, data: &frames[5..], fin: true }, |ev, _| {
+            if let H3Event::Data { data, fin, .. } = ev {
+                got.extend_from_slice(data);
+                if fin {
+                    fin_count += 1;
+                }
+            }
+        })
+        .unwrap();
+        assert_eq!(got, b"hello");
+        assert_eq!(fin_count, 1);
+    }
+
+    // Case 4: hdr_len < prev_len with large trailing DATA chunk (> max_frame_payload_size = 256) streams without FrameTooLarge.
+    {
+        let sid = 0;
+        let (hdr_wire, enc_wire) = make_blocked_req(sid);
+        let (mut srv, mut st) = drv_tr(H3Connection::new_established(cfg()));
+        let big_payload: Vec<u8> = (0..1024usize).map(|i| (i & 0xff) as u8).collect();
+        let mut big_frame = Vec::new();
+        push_data_hdr(&mut big_frame, big_payload.len() as u64);
+        big_frame.extend_from_slice(&big_payload);
+
+        // 3-byte DATA header (1B type + 2B length) + 5 buffered payload bytes => prev_len = 8, hdr_len = 3.
+        let mut first_chunk = hdr_wire;
+        first_chunk.extend_from_slice(&big_frame[..8]);
+        srv.process_event(&mut st, TransportEvent::BidiStreamData { stream_id: sid, data: &first_chunk, fin: false }, |_, _| {}).unwrap();
+        srv.connection_mut().feed_qpack_encoder_stream(&enc_wire).unwrap();
+        assert!(matches!(srv.connection_mut().poll_unblocked(), Some(Ok(H3Event::RequestHeaders { .. }))));
+
+        let mut got = Vec::new();
+        let mut saw_fin = false;
+        srv.process_event(&mut st, TransportEvent::BidiStreamData { stream_id: sid, data: &big_frame[8..], fin: true }, |ev, _| {
+            if let H3Event::Data { data, fin, .. } = ev {
+                got.extend_from_slice(data);
+                saw_fin |= fin;
+            }
+        })
+        .unwrap();
+        assert_eq!(got, big_payload);
+        assert!(saw_fin);
+    }
+
+    // Case 5: Split DATA frame header (hdr_len > prev_len and hdr_len == prev_len) across 2-byte and 4-byte varint encodings.
+    let split_headers: &[&[u8]] = &[
+        &[0x00, 0x08],                         // 2B header: 1B type (0) + 1B len (8)
+        &[0x40, 0x00, 0x40, 0x08],             // 4B header: 2B type (0) + 2B len (8)
+        &[0x80, 0x00, 0x00, 0x00, 0x40, 0x08], // 6B header: 4B type (0) + 2B len (8)
+    ];
+    let payload8 = b"split-ok";
+    for raw_hdr in split_headers {
+        let mut frame = Vec::from(*raw_hdr);
+        frame.extend_from_slice(payload8);
+        for split in 1..=raw_hdr.len() {
+            let (mut srv, mut st) = drv_tr(H3Connection::new_established(H3Config::new()));
+            let mut cli = H3Connection::new_client_established(H3Config::new());
+            let mut req_hdr = Vec::new();
+            cli.send_headers(0, &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/split")], &mut req_hdr, None).unwrap();
+            srv.process_event(&mut st, TransportEvent::BidiStreamData { stream_id: 0, data: &req_hdr, fin: false }, |_, _| {}).unwrap();
+            srv.process_event(&mut st, TransportEvent::BidiStreamData { stream_id: 0, data: &frame[..split], fin: false }, |_, _| {}).unwrap();
+            let mut got = Vec::new();
+            let mut saw_fin = false;
+            srv.process_event(&mut st, TransportEvent::BidiStreamData { stream_id: 0, data: &frame[split..], fin: true }, |ev, _| {
+                if let H3Event::Data { data, fin, .. } = ev {
+                    got.extend_from_slice(data);
+                    saw_fin |= fin;
+                }
+            })
+            .unwrap();
+            assert_eq!(got, payload8, "mismatch for hdr_len={} split={split}", raw_hdr.len());
+            assert!(saw_fin);
+        }
+    }
+}
