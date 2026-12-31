@@ -319,30 +319,20 @@ impl HeaderBlockScratch {
 
     /// Writes all RFC 9113 §8.2.3 `cookie` header values in this scratch buffer joined by `"; "` into `out`, returning `Ok(None)` if no `cookie` header is present.
     pub fn write_recombined_cookie(&self, out: &mut (impl ByteSink + ?Sized)) -> Result<Option<usize>, H2Error> {
-        let mut has_cookie = false;
-        for (name, _) in self.iter() {
-            if name == b"cookie" {
-                has_cookie = true;
-                break;
-            }
-        }
-        if !has_cookie {
-            return Ok(None);
-        }
+        let mut found = false;
         let w = write_atomic(out, |out| -> Result<(), H2Error> {
-            let mut first = true;
             for (name, value) in self.iter() {
                 if name == b"cookie" {
-                    if !first {
+                    if found {
                         out.try_extend_from_slice(b"; ")?;
                     }
                     out.try_extend_from_slice(value)?;
-                    first = false;
+                    found = true;
                 }
             }
             Ok(())
         })?;
-        Ok(Some(w))
+        Ok(found.then_some(w))
     }
 
     /// Returns `true` if two or more `cookie` headers are present in this scratch buffer.
@@ -364,31 +354,30 @@ impl HeaderBlockScratch {
     #[cold]
     #[inline(never)]
     pub fn recombine_cookies(&mut self) -> bool {
-        let (mut cookie_count, mut comb_len, mut cookie_ni) = (0usize, 0usize, false);
+        let mut first_val: Option<&[u8]> = None;
+        let mut combined = Vec::new();
+        let mut cookie_ni = false;
         for (i, (name, value)) in self.iter().enumerate() {
             if name == b"cookie" {
-                cookie_count += 1;
-                comb_len = comb_len.saturating_add(value.len());
                 cookie_ni |= self.is_never_indexed(i);
+                match first_val {
+                    None => first_val = Some(value),
+                    Some(first) => {
+                        if combined.is_empty() {
+                            combined.reserve(first.len().saturating_add(value.len()).saturating_add(2));
+                            combined.extend_from_slice(first);
+                        }
+                        combined.extend_from_slice(b"; ");
+                        combined.extend_from_slice(value);
+                    }
+                }
             }
         }
-        if cookie_count < 2 {
+        if combined.is_empty() {
             return false;
         }
         if self.static_key != 0 {
             self.materialize_static();
-        }
-        comb_len = comb_len.saturating_add((cookie_count - 1) * 2);
-        let mut combined = Vec::with_capacity(comb_len);
-        let mut first = true;
-        for (name, value) in self.iter() {
-            if name == b"cookie" {
-                if !first {
-                    combined.extend_from_slice(b"; ");
-                }
-                combined.extend_from_slice(value);
-                first = false;
-            }
         }
         let mut new_block = FieldBlock::new();
         let (mut new_ni_mask, mut new_prio, mut new_prio_multi, mut out_idx, mut emitted_cookie) = (0u64, SPAN_NONE, false, 0usize, false);

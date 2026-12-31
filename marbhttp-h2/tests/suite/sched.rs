@@ -625,3 +625,104 @@ fn priority_scheduler_settings_iws_unblocks_over_64_streams_and_respects_reprior
     sorted.sort_unstable();
     assert_eq!(sorted, sids);
 }
+
+#[test]
+fn batch_frame_encode_decode_and_connection_feed_send_128_streams() {
+    use marbhttp_h2::{decode_frames_batch, encode_frames_batch, Frame, H2Error, SliceSink};
+
+    // 1. encode_frames_batch + decode_frames_batch with trailing partial frame.
+    let frames = [Frame::Ping { ack: false, opaque_data: [1, 2, 3, 4, 5, 6, 7, 8] }, Frame::WindowUpdate { stream_id: 0, increment: 1024 }, Frame::Data { stream_id: 1, end_stream: true, pad_len: 0, data: b"hello" }];
+    let mut wire = Vec::new();
+    let written = encode_frames_batch(&frames, &mut wire).unwrap();
+    assert_eq!(written, wire.len());
+    wire.extend_from_slice(&[0u8, 0, 5, 0, 0]); // trailing partial 5-byte header
+
+    let mut decoded = Vec::new();
+    let (count, consumed) = decode_frames_batch(&wire, 16_384, |f| {
+        decoded.push(f);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!((count, consumed), (3, written));
+    assert_eq!(decoded.len(), 3);
+    assert_eq!(decoded[0], frames[0]);
+    assert_eq!(decoded[1], frames[1]);
+    assert_eq!(decoded[2], frames[2]);
+
+    // 2. H2Connection::feed_frames_batch + send_data_batch across 128 concurrent streams.
+    let (mut cli, mut srv) = (H2Connection::new_client(H2Config::new().with_max_local_concurrent_streams(256)), H2Connection::new(H2Config::new().with_max_concurrent_streams(256).with_require_preface(false)));
+    cli.feed_frame(&set_f(&[Setting { id: SettingId::MaxConcurrentStreams, value: 256 }])).unwrap();
+    let req = post4(b"batch.example", b"/upload");
+    let mut req_wire = Vec::new();
+    let mut sids = Vec::with_capacity(128);
+    for _ in 0..128 {
+        let sid = cli.send_request(&req, false, &mut req_wire).unwrap();
+        sids.push(sid);
+    }
+    let data_items: Vec<(u32, &[u8], bool)> = sids.iter().map(|&sid| (sid, b"payload".as_slice(), true)).collect();
+    // Transactional rollback check on small SliceSink before real send (first frame needs 16B > 8B).
+    let mut tiny = [0u8; 8];
+    assert_eq!(cli.send_data_batch(&data_items, &mut SliceSink::new(&mut tiny)), Err(H2Error::BufferTooSmall));
+    assert_eq!(cli.stream_state(sids[0]), StreamState::Open);
+
+    let data_written = cli.send_data_batch(&data_items, &mut req_wire).unwrap();
+    assert!(data_written > 0);
+    // Append partial trailing frame bytes to ensure feed_frames_batch stops cleanly before them.
+    let full_len = req_wire.len();
+    req_wire.extend_from_slice(&[0u8, 0, 10, 0]);
+
+    let (mut hdr_count, mut data_count) = (0usize, 0usize);
+    let (frame_count, fed) = srv
+        .feed_frames_batch(&req_wire, |ev, _scratch| {
+            match ev {
+                H2Event::RequestHeaders { .. } => hdr_count += 1,
+                H2Event::Data { data, end_stream: true, .. } => {
+                    assert_eq!(data, b"payload");
+                    data_count += 1;
+                }
+                _ => {}
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!((frame_count, fed, hdr_count, data_count, srv.active_stream_count()), (256, full_len, 128, 128, 128));
+}
+
+#[test]
+fn priority_scheduler_next_streams_batch_128_streams_and_bulk_unblock() {
+    let mut client = H2Connection::new_client(H2Config::new().with_max_local_concurrent_streams(256));
+    client.feed_frame(&set_f(&[Setting { id: SettingId::MaxConcurrentStreams, value: 256 }, Setting { id: SettingId::InitialWindowSize, value: 0 }])).unwrap();
+    let (mut sched, mut out, mut sids) = (PriorityScheduler::new(), Vec::new(), Vec::with_capacity(128));
+    let req = post4(b"batch-sched.example", b"/s");
+    for i in 0..128u32 {
+        out.clear();
+        let sid = client.send_request(&req, false, &mut out).unwrap();
+        let prio = StreamPriority::new((i % 8) as u8, (i & 1) != 0);
+        assert!(client.set_stream_priority(sid, prio));
+        sched.push(sid, prio);
+        sids.push(sid);
+    }
+
+    // All 128 streams blocked -> batch returns 0.
+    let mut batch = [0u32; 32];
+    assert_eq!(sched.next_streams_batch(&client, false, &mut batch), 0);
+
+    // Unblock >64 streams via SETTINGS_INITIAL_WINDOW_SIZE and drain in urgency-ordered batches of 32.
+    client.feed_frame(&iws_f(32_768)).unwrap();
+    let (mut all, mut last_u) = (Vec::with_capacity(128), 0u8);
+    loop {
+        let n = sched.next_streams_batch(&client, false, &mut batch);
+        if n == 0 {
+            break;
+        }
+        for &sid in &batch[..n] {
+            let u = client.stream_priority(sid).urgency;
+            assert!(u >= last_u, "urgency decreased in batch: {u} < {last_u}");
+            last_u = u;
+            all.push(sid);
+        }
+    }
+    assert_eq!(all.len(), 128);
+    all.sort_unstable();
+    assert_eq!(all, sids);
+}

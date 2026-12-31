@@ -150,6 +150,26 @@ impl H2Connection {
         self.feed_frame(buf).map_err(|err| (err, self.last_consumed_frame_len as usize))
     }
 
+    /// Parses and processes all complete HTTP/2 frames in `buf` in a single tight loop, invoking `on_event` for each event and returning `(events_emitted, bytes_consumed)`.
+    ///
+    /// Stops cleanly when a partial trailing frame remains (`H2Error::Incomplete`), returning the events emitted and bytes consumed for all complete frames processed so far.
+    #[inline]
+    pub fn feed_frames_batch<'a>(&mut self, buf: &'a [u8], mut on_event: impl FnMut(H2Event<'a>, &H2Connection) -> Result<(), H2Error>) -> Result<(usize, usize), H2Error> {
+        let (mut pos, mut count) = (0usize, 0usize);
+        while pos < buf.len() {
+            match self.feed_frame(&buf[pos..]) {
+                Ok((ev, n)) => {
+                    on_event(ev, self)?;
+                    pos += n;
+                    count += 1;
+                }
+                Err(H2Error::Incomplete) => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok((count, pos))
+    }
+
     #[cold]
     #[inline(never)]
     fn fail_capsule_stream(&mut self, stream_id: u32) -> H2Error {

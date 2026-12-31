@@ -2439,3 +2439,105 @@ fn hpack_fragmented_non_huffman_oversized_header_fails_fast() {
     let err2 = srv2.feed_frame(&hdr_f(1, false, false, &frag2)).unwrap_err();
     assert_eq!(err2, H2Error::HeaderListTooLarge);
 }
+
+#[test]
+fn hpack_encoder_partial_table_shrink_clears_miss_fingerprints() {
+    let (mut enc, mut dec, mut sc) = enc_dec_sc(4096);
+    let h1 = get5(b"shrink.example", b"/p1", b"x-trace", b"trace-value-0001");
+    let h2 = get5(b"shrink.example", b"/p1", b"x-trace", b"trace-value-0002");
+    for _ in 0..3 {
+        rt_check(&mut enc, &mut dec, &mut sc, &h1);
+    }
+    rt_check(&mut enc, &mut dec, &mut sc, &h2);
+    assert!(!enc.dynamic_table().is_empty());
+
+    // Shrink to a smaller non-zero size so dynamic table remains non-empty; stale miss fingerprints must clear.
+    enc.set_max_table_size(256);
+    assert!(!enc.dynamic_table().is_empty());
+    rt_check(&mut enc, &mut dec, &mut sc, &h2);
+    rt_check(&mut enc, &mut dec, &mut sc, &h1);
+    rt_check(&mut enc, &mut dec, &mut sc, &h2);
+}
+
+#[test]
+fn hpack_fragmented_huffman_tight_bound_and_cursor_drain_across_continuations() {
+    // 1. Tightened 30/8 Huffman bound: max_list = 128 => rem_kv = 96, max huffman encoded len = 96 * 30 / 8 = 360.
+    // Encode a Huffman name length of 361 (0x80 | 0x7F, followed by varint 234 = 361 - 127 = 0xEA 0x01).
+    let mut srv = H2Connection::new(H2Config::new().with_require_preface(false).with_max_header_list_size(128));
+    let frag_huff_name = [0x00u8, 0xFF, 0xEA, 0x01, 0xAA, 0xBB];
+    assert_eq!(srv.feed_frame(&hdr_f(1, false, false, &frag_huff_name)), Err(H2Error::HeaderListTooLarge));
+
+    // 2. Multi-CONTINUATION cursor drain: send a full request split into 5-byte chunks across HEADERS + CONTINUATIONs.
+    let mut srv2 = H2Connection::new(H2Config::new().with_require_preface(false).with_max_continuation_frames(32));
+    let hdrs = [
+        (b":method".as_slice(), b"GET".as_slice()),
+        (b":scheme", b"https"),
+        (b":authority", b"cursor.example"),
+        (b":path", b"/multi/chunk/path"),
+        (b"x-one", b"alpha-1111"),
+        (b"x-two", b"beta-2222"),
+        (b"x-three", b"gamma-3333"),
+    ];
+    let block = enc_headers(&hdrs, 4096);
+    let mut wire = Vec::new();
+    let chunks: Vec<&[u8]> = block.chunks(5).collect();
+    for (i, ch) in chunks.iter().enumerate() {
+        let is_last = i + 1 == chunks.len();
+        if i == 0 {
+            wire.extend_from_slice(&hdr_f(1, true, is_last, ch));
+        } else {
+            marbhttp_h2::encode_frame(&marbhttp_h2::Frame::Continuation { stream_id: 1, end_headers: is_last, header_block: ch }, &mut wire).unwrap();
+        }
+    }
+    let mut pos = 0usize;
+    let mut seen = false;
+    while pos < wire.len() {
+        let (ev, used) = srv2.feed_frame(&wire[pos..]).unwrap();
+        pos += used;
+        if let H2Event::RequestHeaders { stream_id, .. } = ev {
+            assert_eq!(stream_id, 1);
+            seen = true;
+        }
+    }
+    assert!(seen);
+    assert_scratch_eq(srv2.header_scratch(), &hdrs);
+}
+
+#[test]
+fn hpack_cookie_recombination_single_pass_edge_cases() {
+    let (mut enc, mut dec, mut sc) = enc_dec_sc(4096);
+    // 0 cookies
+    rt_decode(&mut enc, &mut dec, &mut sc, &get4(b"c.example", b"/0"));
+    let mut out = Vec::new();
+    assert_eq!(sc.write_recombined_cookie(&mut out), Ok(None));
+    assert!(out.is_empty());
+    assert!(!sc.recombine_cookies());
+
+    // 1 cookie
+    rt_decode(&mut enc, &mut dec, &mut sc, &get5(b"c.example", b"/1", b"cookie", b"a=1"));
+    out.clear();
+    assert_eq!(sc.write_recombined_cookie(&mut out), Ok(Some(3)));
+    assert_eq!(out, b"a=1");
+    assert!(!sc.recombine_cookies());
+    assert_eq!(sc.get(4), Some((b"cookie".as_slice(), b"a=1".as_slice())));
+
+    // 2 cookies including an empty value
+    let h2 = [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"c.example"), (b":path", b"/2"), (b"cookie", b""), (b"cookie", b"b=2")];
+    rt_decode(&mut enc, &mut dec, &mut sc, &h2);
+    out.clear();
+    assert_eq!(sc.write_recombined_cookie(&mut out), Ok(Some(5)));
+    assert_eq!(out, b"; b=2");
+    assert!(sc.recombine_cookies());
+    assert_eq!(sc.len(), 5);
+    assert_eq!(sc.get(4), Some((b"cookie".as_slice(), b"; b=2".as_slice())));
+
+    // 3 cookies
+    let h3 = [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"c.example"), (b":path", b"/3"), (b"cookie", b"a=1"), (b"cookie", b"b=2"), (b"cookie", b"c=3")];
+    rt_decode(&mut enc, &mut dec, &mut sc, &h3);
+    out.clear();
+    assert_eq!(sc.write_recombined_cookie(&mut out), Ok(Some(13)));
+    assert_eq!(out, b"a=1; b=2; c=3");
+    assert!(sc.recombine_cookies());
+    assert_eq!(sc.len(), 5);
+    assert_eq!(sc.get(4), Some((b"cookie".as_slice(), b"a=1; b=2; c=3".as_slice())));
+}

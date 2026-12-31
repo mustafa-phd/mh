@@ -64,26 +64,21 @@ fn push_slot_wire_fast(ec: &EncCache, sec: &EncSecSlot, len: usize, out: &mut Ve
 #[inline(never)]
 fn encode_str_hpack_vec_fast(input: &[u8], use_huffman: bool, out: &mut Vec<u8>) {
     let len = input.len();
-    if len < 32 {
+    if len < 127 {
         if use_huffman && len > 2 {
-            let mut buf = [0u8; 32];
-            if let Some(hlen) = marbhttp_header_secure::huffman::huffman_encode_into_slice(input, &mut buf[1..len]) {
-                buf[0] = 0x80 | (hlen as u8);
-                out.extend_from_slice(&buf[..1 + hlen]);
+            let base = out.len();
+            out.resize(base + len, 0);
+            if let Some(hlen) = marbhttp_header_secure::huffman::huffman_encode_into_slice(input, &mut out[base + 1..base + len]) {
+                out[base] = 0x80 | (hlen as u8);
+                out.truncate(base + 1 + hlen);
                 return;
             }
+            out[base] = len as u8;
+            out.push(0);
+            out[base + 1..base + 1 + len].copy_from_slice(input);
+            return;
         }
-        out.push(len as u8);
-        out.extend_from_slice(input);
-    } else if len < 127 {
-        if use_huffman {
-            let mut buf = [0u8; 128];
-            if let Some(hlen) = marbhttp_header_secure::huffman::huffman_encode_into_slice(input, &mut buf[1..len]) {
-                buf[0] = 0x80 | (hlen as u8);
-                out.extend_from_slice(&buf[..1 + hlen]);
-                return;
-            }
-        }
+        out.reserve(1 + len);
         out.push(len as u8);
         out.extend_from_slice(input);
     } else {
@@ -918,7 +913,8 @@ impl HpackEncoder {
         }
     }
 
-    #[inline(always)]
+    #[cold]
+    #[inline(never)]
     fn clear_dyn_indices(&mut self) {
         self.exact_slots.clear();
         self.name_slots.clear();
@@ -940,6 +936,10 @@ impl HpackEncoder {
         self.dyn_gen = self.dyn_gen.wrapping_add(1);
         if self.dynamic.is_empty() {
             self.clear_dyn_indices();
+        } else {
+            self.last_path_miss_fp = 0;
+            self.last_dyn_name_miss_fp = 0;
+            self.last_enc_sig = 0;
         }
         (self.pending_min_size, self.pending_final_size, self.fast_flags) = (Some(self.pending_min_size.map_or(new_max, |m| m.min(new_max))), Some(new_max), 3);
     }
@@ -2826,7 +2826,7 @@ impl HpackEncoder {
                                 encode_str_hpack_vec_fast(lv, *use_huffman, out);
                                 return;
                             }
-                            if (sec.tail_hflags & (EHF_DYN_NON_INS | EHF_PATH_NON_INS)) == EHF_DYN_NON_INS && sec.tail_name_hash != 0 && sec.tail_dyn_val_mask != 0 {
+                            if (sec.tail_hflags & (EHF_DYN_NON_INS | EHF_PATH_NON_INS)) == EHF_DYN_NON_INS && sec.tail_name_hash != 0 {
                                 let he64 = mix_val_hash(sec.tail_name_hash, lv);
                                 let b = tail_val_bloom(he64);
                                 if (sec.tail_dyn_val_mask & b) != b {

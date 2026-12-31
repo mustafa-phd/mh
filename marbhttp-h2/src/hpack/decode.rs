@@ -60,6 +60,18 @@ impl FastMetaAcc {
     }
 }
 
+#[derive(Clone, Copy)]
+struct DecodedLitEntry {
+    next_pos: usize,
+    vpos: usize,
+    reads_dyn: bool,
+    mode: u8,
+    meta: u8,
+    rk: u8,
+    nlen: usize,
+    val_span: Span,
+}
+
 static BLOCK_STAMP: AtomicU32 = AtomicU32::new(4);
 
 #[inline(always)]
@@ -479,11 +491,10 @@ fn inspect_hpack_item_len(buf: &[u8], max_list: usize, list_size: usize) -> Resu
         let Some(&nb0) = buf.get(pos) else { return Ok(InspectItem::NeedMorePrefix) };
         let Some((nlen, nn)) = decode_int_streaming(&buf[pos..], 7)? else { return Ok(InspectItem::NeedMorePrefix) };
         let n_huff = (nb0 & 0x80) != 0;
-        let max_n = if n_huff { rem.saturating_mul(4) } else { rem };
+        let max_n = if n_huff { rem.saturating_mul(30).saturating_add(7) / 8 } else { rem };
         ensure!(nlen <= max_n, H2Error::HeaderListTooLarge);
-        if !n_huff {
-            rem_val = rem - nlen;
-        }
+        let min_n_dec = if n_huff { nlen.saturating_mul(8).saturating_sub(7) / 30 } else { nlen };
+        rem_val = rem.checked_sub(min_n_dec).ok_or(H2Error::HeaderListTooLarge)?;
         pos = pos.checked_add(nn).and_then(|p| p.checked_add(nlen)).ok_or(H2Error::HeaderListTooLarge)?;
         if pos > buf.len() {
             return Ok(InspectItem::NeedAtLeast(pos));
@@ -491,7 +502,7 @@ fn inspect_hpack_item_len(buf: &[u8], max_list: usize, list_size: usize) -> Resu
     }
     let Some(&vb0) = buf.get(pos) else { return Ok(InspectItem::NeedMorePrefix) };
     let Some((vlen, vn)) = decode_int_streaming(&buf[pos..], 7)? else { return Ok(InspectItem::NeedMorePrefix) };
-    let max_v = if (vb0 & 0x80) != 0 { rem_val.saturating_mul(4) } else { rem_val };
+    let max_v = if (vb0 & 0x80) != 0 { rem_val.saturating_mul(30).saturating_add(7) / 8 } else { rem_val };
     ensure!(vlen <= max_v, H2Error::HeaderListTooLarge);
     pos = pos.checked_add(vn).and_then(|p| p.checked_add(vlen)).ok_or(H2Error::HeaderListTooLarge)?;
     if pos > buf.len() {
@@ -507,6 +518,7 @@ pub(crate) struct HpackStreamState {
     list_size: usize,
     pub(crate) total_wire_bytes: usize,
     tail_need: usize,
+    tail_pos: usize,
     tail: Vec<u8>,
 }
 
@@ -784,12 +796,83 @@ impl HpackDecoder {
                 return Ok(());
             }
         }
+        if let Some(cache) = self.cache.as_deref() {
+            let m = &cache.mru;
+            if len.wrapping_sub(1) < WIRE_INLINE_MAX
+                && (m.inline_wire_len as usize) == len
+                && ((m.dyn_gen ^ self.dyn_gen) & m.dyn_gen_mask) == 0
+                && max_header_list_size >= (m.list_size as usize)
+                && block[len - 1] == cache.mru_wire[len - 1]
+                && Self::eq_wire_inline(&cache.mru_wire, block, len)
+            {
+                let need_copy = scratch.block_stamp ^ m.stamp;
+                let need_replay = ((cache.last_replace_gen ^ self.dyn_gen) | (cache.last_replace_key ^ m.stamp)) & m.ins_replay_mask;
+                if (need_copy | need_replay) != 0 {
+                    self.finish_mru_cold(scratch, need_copy != 0, need_replay != 0);
+                }
+                return Ok(());
+            }
+        }
         self.decode_loop_outlined(block, max_header_list_size.min(u32::MAX as usize), scratch)
     }
 
     #[inline(always)]
     pub(crate) fn decode_for_conn(&mut self, block: &[u8], scratch: &mut HeaderBlockScratch, max_header_list_size: usize) -> Result<(), H2Error> {
         self.decode_loop_inline(block, max_header_list_size.min(u32::MAX as usize), scratch)
+    }
+
+    #[inline]
+    fn decode_lit_entry(&mut self, block: &[u8], start_pos: usize, list_size: &mut usize, max_list: usize, scratch: &mut HeaderBlockScratch) -> Result<DecodedLitEntry, H2Error> {
+        let Some((index, mut pos, mode)) = decode_lit_prefix(block, start_pos)? else { return Err(H2Error::InvalidDynamicTableSizeUpdate) };
+        let hpos = scratch.len();
+        let rem_budget = max_list.saturating_sub(*list_size);
+        ensure!(rem_budget >= HPACK_ENTRY_OVERHEAD, H2Error::HeaderListTooLarge);
+        let max_kv = rem_budget - HPACK_ENTRY_OVERHEAD;
+        let mut reads_dyn = false;
+        let (name_span, name_prov, name_known, rk, is_prio) = if index != 0 && index <= STATIC_LEN {
+            let (o, nl, _, pf, raw_rk) = static_entry_meta(index);
+            ensure!(nl <= max_kv, H2Error::HeaderListTooLarge);
+            (scratch.block.append_bytes_padded(&STATIC_PACKED_BUF[..], o, nl), pf & (PROV_VALID_NAME | PROV_NON_FORBIDDEN), true, if raw_rk == RK_METHOD || raw_rk == RK_SCHEME { RK_OTHER } else { raw_rk }, false)
+        } else if index == 0 {
+            let n_huff = block.get(pos).is_some_and(|&x| (x & 0x80) != 0);
+            let (span, n, nf) = scratch.block.decode_string_with_flags::<7, 0x80>(&block[pos..], max_kv).map_err(map_str_err)?;
+            pos += n;
+            let nb = span.as_slice(scratch.block.buffer());
+            let clean_n = if (nf & HUFF_FLAG_CLEAN_NAME) != 0 { span.len != 0 } else { !n_huff && is_valid_strict_header_name(nb) };
+            let (np, rk, is_p) = classify_lit_name(nb, clean_n);
+            (span, np, clean_n, rk, is_p)
+        } else {
+            reads_dyn = true;
+            let (padded, off, _, nlen, meta) = self.dynamic.get_entry_padded(index - STATIC_LEN - 1).ok_or(H2Error::InvalidTableIndex)?;
+            ensure!(nlen <= max_kv, H2Error::HeaderListTooLarge);
+            (scratch.block.append_bytes_padded(padded, off, nlen), meta & (PROV_VALID_NAME | PROV_NON_FORBIDDEN), true, (meta >> 4) & 7, (meta & DYN_META_IS_PRIORITY) != 0)
+        };
+        let vpos = pos;
+        let v_huff = block.get(vpos).is_some_and(|&x| (x & 0x80) != 0);
+        let (val_span, n, vf) = scratch.block.decode_string_with_flags::<7, 0x80>(&block[pos..], max_kv - name_span.len as usize).map_err(map_str_err)?;
+        pos += n;
+        *list_size += (name_span.len + val_span.len) as usize + HPACK_ENTRY_OVERHEAD;
+        let (v_ok, p_ok) = if hpos < BLOCK_HDR_MAX { classify_lit_value(rk, val_span.as_slice(scratch.block.buffer()), vf, v_huff) } else { ((vf & HUFF_FLAG_CLEAN_VALUE) != 0, (vf & HUFF_FLAG_CLEAN_PCHAR) != 0) };
+        let never_indexed = (mode & 1) != 0;
+        scratch.block.push_span_header_provenance(SpanHeader { name: name_span, value: val_span }, (name_prov & PROV_VALID_NAME) != 0, v_ok, (name_prov & PROV_NON_FORBIDDEN) != 0, p_ok, never_indexed);
+        if never_indexed && hpos < BLOCK_HDR_MAX {
+            scratch.never_indexed_mask |= 1u64 << hpos;
+        }
+        if is_prio {
+            scratch.record_priority_span(val_span);
+        }
+        if mode == 2 {
+            Self::insert_dyn_cold(
+                &mut self.dynamic,
+                &mut self.dyn_gen,
+                scratch.block.buffer(),
+                name_span,
+                val_span,
+                (name_prov as u32) | ((vf as u32) << 8) | (u32::from(name_known) << 16) | (u32::from(is_prio) << 17) | ((rk as u32) << 20),
+            );
+        }
+        let meta = pack_lit_meta(name_prov, rk, v_ok, p_ok, is_prio);
+        Ok(DecodedLitEntry { next_pos: pos, vpos, reads_dyn, mode, meta, rk, nlen: name_span.len as usize, val_span })
     }
 
     fn decode_stream_item(&mut self, state: &mut HpackStreamState, item: &[u8], max_list: usize, scratch: &mut HeaderBlockScratch) -> Result<(), H2Error> {
@@ -811,56 +894,13 @@ impl HpackDecoder {
             ensure!(self.required_table_size_update == NO_REQ_TABLE_SIZE_UPDATE, H2Error::InvalidDynamicTableSizeUpdate);
             state.seen_header = true;
         }
-        let hpos = scratch.len();
         if (b & 0x80) != 0 {
             ensure!((b & 0x7F) != 0, H2Error::InvalidTableIndex);
             let (index, _) = decode_int_fast::<7>(item, 0)?;
             let _ = self.decode_indexed_nonzero(index, &mut state.list_size, max_list, scratch)?;
             return Ok(());
         }
-        let Some((index, mut pos, mode)) = decode_lit_prefix(item, 0)? else { return Err(H2Error::InvalidDynamicTableSizeUpdate) };
-        let rem_budget = max_list.saturating_sub(state.list_size);
-        ensure!(rem_budget >= HPACK_ENTRY_OVERHEAD, H2Error::HeaderListTooLarge);
-        let max_kv = rem_budget - HPACK_ENTRY_OVERHEAD;
-        let (name_span, name_prov, name_known, rk, is_prio) = if index != 0 && index <= STATIC_LEN {
-            let (o, nl, _, pf, raw_rk) = static_entry_meta(index);
-            ensure!(nl <= max_kv, H2Error::HeaderListTooLarge);
-            (scratch.block.append_bytes_padded(&STATIC_PACKED_BUF[..], o, nl), pf & (PROV_VALID_NAME | PROV_NON_FORBIDDEN), true, if raw_rk == RK_METHOD || raw_rk == RK_SCHEME { RK_OTHER } else { raw_rk }, false)
-        } else if index == 0 {
-            let n_huff = item.get(pos).is_some_and(|&x| (x & 0x80) != 0);
-            let (span, n, nf) = scratch.block.decode_string_with_flags::<7, 0x80>(&item[pos..], max_kv).map_err(map_str_err)?;
-            pos += n;
-            let nb = span.as_slice(scratch.block.buffer());
-            let clean_n = if (nf & HUFF_FLAG_CLEAN_NAME) != 0 { span.len != 0 } else { !n_huff && is_valid_strict_header_name(nb) };
-            let (np, rk, is_p) = classify_lit_name(nb, clean_n);
-            (span, np, clean_n, rk, is_p)
-        } else {
-            let (padded, off, _, nlen, meta) = self.dynamic.get_entry_padded(index - STATIC_LEN - 1).ok_or(H2Error::InvalidTableIndex)?;
-            ensure!(nlen <= max_kv, H2Error::HeaderListTooLarge);
-            (scratch.block.append_bytes_padded(padded, off, nlen), meta & (PROV_VALID_NAME | PROV_NON_FORBIDDEN), true, (meta >> 4) & 7, (meta & DYN_META_IS_PRIORITY) != 0)
-        };
-        let v_huff = item.get(pos).is_some_and(|&x| (x & 0x80) != 0);
-        let (val_span, _, vf) = scratch.block.decode_string_with_flags::<7, 0x80>(&item[pos..], max_kv - name_span.len as usize).map_err(map_str_err)?;
-        state.list_size += (name_span.len + val_span.len) as usize + HPACK_ENTRY_OVERHEAD;
-        let (v_ok, p_ok) = if hpos < BLOCK_HDR_MAX { classify_lit_value(rk, val_span.as_slice(scratch.block.buffer()), vf, v_huff) } else { ((vf & HUFF_FLAG_CLEAN_VALUE) != 0, (vf & HUFF_FLAG_CLEAN_PCHAR) != 0) };
-        let never_indexed = (mode & 1) != 0;
-        scratch.block.push_span_header_provenance(SpanHeader { name: name_span, value: val_span }, (name_prov & PROV_VALID_NAME) != 0, v_ok, (name_prov & PROV_NON_FORBIDDEN) != 0, p_ok, never_indexed);
-        if never_indexed && hpos < BLOCK_HDR_MAX {
-            scratch.never_indexed_mask |= 1u64 << hpos;
-        }
-        if is_prio {
-            scratch.record_priority_span(val_span);
-        }
-        if mode == 2 {
-            Self::insert_dyn_cold(
-                &mut self.dynamic,
-                &mut self.dyn_gen,
-                scratch.block.buffer(),
-                name_span,
-                val_span,
-                (name_prov as u32) | ((vf as u32) << 8) | (u32::from(name_known) << 16) | (u32::from(is_prio) << 17) | ((rk as u32) << 20),
-            );
-        }
+        let _ = self.decode_lit_entry(item, 0, &mut state.list_size, max_list, scratch)?;
         Ok(())
     }
 
@@ -872,10 +912,11 @@ impl HpackDecoder {
             return Ok(());
         }
         let mut rest = frag;
-        if !state.tail.is_empty() {
+        if state.tail_pos < state.tail.len() {
             loop {
-                if state.tail_need > state.tail.len() {
-                    let missing = state.tail_need - state.tail.len();
+                let avail = state.tail.len() - state.tail_pos;
+                if state.tail_need > avail {
+                    let missing = state.tail_need - avail;
                     if rest.len() < missing {
                         state.tail.extend_from_slice(rest);
                         return Ok(());
@@ -884,22 +925,23 @@ impl HpackDecoder {
                     rest = &rest[missing..];
                     state.tail_need = 0;
                 }
-                match inspect_hpack_item_len(&state.tail, max_list, state.list_size).map_err(|e| Self::clear_err(scratch, e))? {
+                match inspect_hpack_item_len(&state.tail[state.tail_pos..], max_list, state.list_size).map_err(|e| Self::clear_err(scratch, e))? {
                     InspectItem::Complete(item_len) => {
                         let mut tmp = Vec::new();
                         core::mem::swap(&mut tmp, &mut state.tail);
+                        let start = state.tail_pos;
                         state.tail_need = 0;
-                        let res = self.decode_stream_item(state, &tmp[..item_len], max_list, scratch);
-                        let extra = tmp.len() - item_len;
-                        if extra > 0 {
-                            tmp.copy_within(item_len.., 0);
-                            tmp.truncate(extra);
-                        } else {
+                        let res = self.decode_stream_item(state, &tmp[start..start + item_len], max_list, scratch);
+                        let next_pos = start + item_len;
+                        if next_pos >= tmp.len() {
                             tmp.clear();
+                            state.tail_pos = 0;
+                        } else {
+                            state.tail_pos = next_pos;
                         }
                         state.tail = tmp;
                         res.map_err(|e| Self::clear_err(scratch, e))?;
-                        if state.tail.is_empty() {
+                        if state.tail_pos >= state.tail.len() {
                             break;
                         }
                     }
@@ -940,7 +982,7 @@ impl HpackDecoder {
     }
 
     pub(crate) fn finish_stream(&mut self, state: &mut HpackStreamState, scratch: &mut HeaderBlockScratch) -> Result<(), H2Error> {
-        if !state.tail.is_empty() {
+        if state.tail_pos < state.tail.len() {
             return Err(Self::clear_err(scratch, H2Error::CompressionError));
         }
         if self.required_table_size_update != NO_REQ_TABLE_SIZE_UPDATE {
@@ -1654,7 +1696,27 @@ impl HpackDecoder {
 
     #[inline(never)]
     fn decode_loop_outlined(&mut self, block: &[u8], max_list: usize, scratch: &mut HeaderBlockScratch) -> Result<(), H2Error> {
-        self.decode_loop_inline(block, max_list, scratch)
+        let len = block.len();
+        if let Some(cache) = self.cache.as_deref() {
+            if len.wrapping_sub(1) < WIRE_INLINE_MAX {
+                let m = &cache.mru;
+                let tv = m.tail_vpos as usize;
+                if tv > 0 && len > tv && ((m.dyn_gen ^ self.dyn_gen) & m.dyn_gen_mask) == 0 && self.required_table_size_update == NO_REQ_TABLE_SIZE_UPDATE && Self::eq_wire_inline(&cache.mru_wire, block, tv) {
+                    match Self::try_decode_mru_tail_fast(cache, m, block, tv, max_list, scratch) {
+                        Ok(true) => return Ok(()),
+                        Ok(false) => {}
+                        Err(e) => return Err(Self::clear_err(scratch, e)),
+                    }
+                }
+                return self.decode_loop_other_slots(block, max_list, scratch);
+            } else if len.wrapping_sub(1) < BLOCK_WIRE_MAX {
+                if self.decode_loop_large_exact(block, max_list, scratch) {
+                    return Ok(());
+                }
+                return self.decode_loop_other_slots(block, max_list, scratch);
+            }
+        }
+        self.decode_loop_miss(block, max_list, len.wrapping_sub(1) < BLOCK_WIRE_MAX && self.required_table_size_update == NO_REQ_TABLE_SIZE_UPDATE && (block[0] & 0xE0) != 0x20, None, scratch)
     }
 
     #[inline(always)]
@@ -1665,7 +1727,7 @@ impl HpackDecoder {
                 let m = &cache.mru;
                 if ((m.dyn_gen ^ self.dyn_gen) & m.dyn_gen_mask) == 0 {
                     let tv = m.tail_vpos as usize;
-                    if (m.inline_wire_len as usize) == len && max_list >= (m.list_size as usize) && Self::eq_wire_inline(&cache.mru_wire, block, len) {
+                    if (m.inline_wire_len as usize) == len && max_list >= (m.list_size as usize) && block[len - 1] == cache.mru_wire[len - 1] && Self::eq_wire_inline(&cache.mru_wire, block, len) {
                         let need_copy = scratch.block_stamp ^ m.stamp;
                         let need_replay = ((cache.last_replace_gen ^ self.dyn_gen) | (cache.last_replace_key ^ m.stamp)) & m.ins_replay_mask;
                         if (need_copy | need_replay) != 0 {
@@ -1964,58 +2026,17 @@ impl HpackDecoder {
                 hpos += 1;
                 continue;
             }
-            let Some((index, next_pos, mode)) = decode_lit_prefix(block, pos)? else { return Err(H2Error::InvalidDynamicTableSizeUpdate) };
-            pos = next_pos;
-            let rem_budget = max_list.saturating_sub(list_size);
-            ensure!(rem_budget >= HPACK_ENTRY_OVERHEAD, H2Error::HeaderListTooLarge);
-            let max_kv = rem_budget - HPACK_ENTRY_OVERHEAD;
-            let (name_span, name_prov, name_known, rk, is_prio) = if index != 0 && index <= STATIC_LEN {
-                let (o, nl, _, pf, raw_rk) = static_entry_meta(index);
-                ensure!(nl <= max_kv, H2Error::HeaderListTooLarge);
-                (scratch.block.append_bytes_padded(&STATIC_PACKED_BUF[..], o, nl), pf & (PROV_VALID_NAME | PROV_NON_FORBIDDEN), true, if raw_rk == RK_METHOD || raw_rk == RK_SCHEME { RK_OTHER } else { raw_rk }, false)
-            } else if index == 0 {
-                let n_huff = block.get(pos).is_some_and(|&x| (x & 0x80) != 0);
-                let (span, n, nf) = scratch.block.decode_string_with_flags::<7, 0x80>(&block[pos..], max_kv).map_err(map_str_err)?;
-                pos += n;
-                let nb = span.as_slice(scratch.block.buffer());
-                let clean_n = if (nf & HUFF_FLAG_CLEAN_NAME) != 0 { span.len != 0 } else { !n_huff && is_valid_strict_header_name(nb) };
-                let (np, rk, is_p) = classify_lit_name(nb, clean_n);
-                (span, np, clean_n, rk, is_p)
-            } else {
-                reads_dyn = true;
-                let (padded, off, _, nlen, meta) = self.dynamic.get_entry_padded(index - STATIC_LEN - 1).ok_or(H2Error::InvalidTableIndex)?;
-                ensure!(nlen <= max_kv, H2Error::HeaderListTooLarge);
-                (scratch.block.append_bytes_padded(padded, off, nlen), meta & (PROV_VALID_NAME | PROV_NON_FORBIDDEN), true, (meta >> 4) & 7, (meta & DYN_META_IS_PRIORITY) != 0)
-            };
-            let vpos = pos;
-            let v_huff = block.get(vpos).is_some_and(|&x| (x & 0x80) != 0);
-            let (val_span, n, vf) = scratch.block.decode_string_with_flags::<7, 0x80>(&block[pos..], max_kv - name_span.len as usize).map_err(map_str_err)?;
-            pos += n;
-            list_size += (name_span.len + val_span.len) as usize + HPACK_ENTRY_OVERHEAD;
-            let (v_ok, p_ok) = if hpos < BLOCK_HDR_MAX { classify_lit_value(rk, val_span.as_slice(scratch.block.buffer()), vf, v_huff) } else { ((vf & HUFF_FLAG_CLEAN_VALUE) != 0, (vf & HUFF_FLAG_CLEAN_PCHAR) != 0) };
-            scratch.block.push_span_header_provenance(SpanHeader { name: name_span, value: val_span }, (name_prov & PROV_VALID_NAME) != 0, v_ok, (name_prov & PROV_NON_FORBIDDEN) != 0, p_ok, (mode & 1) != 0);
-            let meta = pack_lit_meta(name_prov, rk, v_ok, p_ok, is_prio);
-            fm.record(hpos, meta, rk, name_span.len as usize, val_span, val_span.as_slice(scratch.block.buffer()));
+            let lit = self.decode_lit_entry(block, pos, &mut list_size, max_list, scratch)?;
+            pos = lit.next_pos;
+            reads_dyn |= lit.reads_dyn;
+            fm.record(hpos, lit.meta, lit.rk, lit.nlen, lit.val_span, lit.val_span.as_slice(scratch.buffer()));
             if hpos < BLOCK_HDR_MAX {
                 hdr_wire_off[hpos] = hdr_start as u16;
-                hdr_name_wlen[hpos] = if mode != 2 { u16::try_from(vpos.saturating_sub(hdr_start)).unwrap_or(0) } else { 0 };
-                hdr_meta[hpos] = meta;
-            }
-            if is_prio {
-                scratch.record_priority_span(val_span);
-            }
-            if mode == 2 {
-                if hpos < BLOCK_HDR_MAX {
+                hdr_name_wlen[hpos] = if lit.mode != 2 { u16::try_from(lit.vpos.saturating_sub(hdr_start)).unwrap_or(0) } else { 0 };
+                hdr_meta[hpos] = lit.meta;
+                if lit.mode == 2 {
                     ins_mask |= 1u64 << hpos;
                 }
-                Self::insert_dyn_cold(
-                    &mut self.dynamic,
-                    &mut self.dyn_gen,
-                    scratch.block.buffer(),
-                    name_span,
-                    val_span,
-                    (name_prov as u32) | ((vf as u32) << 8) | (u32::from(name_known) << 16) | (u32::from(is_prio) << 17) | ((rk as u32) << 20),
-                );
             }
             hpos += 1;
         }
