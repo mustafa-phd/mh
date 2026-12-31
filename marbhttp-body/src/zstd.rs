@@ -787,19 +787,23 @@ impl HuffTable {
             let mut reader = RevBitReader::init(bit_data)?;
             let mut states = [reader.read_bits(bit_data, acc_log)? as usize, reader.read_bits(bit_data, acc_log)? as usize];
             let fse = &fse_entries[..fse_size];
+            let fse_mask = fse_size - 1;
             let (mut n, mut cur) = (0usize, 0usize);
             loop {
                 bail_if!(n >= 255, CE::InvalidData);
-                let e = *fse.get(states[cur]).ok_or(CE::InvalidData)?;
+                let e = fse[states[cur] & fse_mask];
                 weights[n] = e.symbol;
                 n += 1;
-                if reader.bits_remaining() < usize::from(e.num_bits) {
-                    bail_if!(n >= 255, CE::InvalidData);
-                    weights[n] = fse.get(states[cur ^ 1]).ok_or(CE::InvalidData)?.symbol;
-                    n += 1;
-                    break;
+                if reader.bits_in_buf < e.num_bits {
+                    reader.refill(bit_data);
+                    if reader.bits_in_buf < e.num_bits {
+                        bail_if!(n >= 255, CE::InvalidData);
+                        weights[n] = fse[states[cur ^ 1] & fse_mask].symbol;
+                        n += 1;
+                        break;
+                    }
                 }
-                states[cur] = usize::from(e.baseline) + reader.read_bits(bit_data, e.num_bits)? as usize;
+                states[cur] = usize::from(e.baseline) + reader.read_bits_unchecked_avail(e.num_bits) as usize;
                 cur ^= 1;
             }
             (n, 1 + comp_len)
@@ -1293,6 +1297,16 @@ impl ZstdInner {
     }
 
     #[inline(always)]
+    fn prepare_oneshot_frame(&mut self, effective_window: usize, fcs: Option<u64>) {
+        (self.frame_window_size, self.max_block_size, self.fcs, self.has_checksum) = (effective_window, effective_window.min(MAX_BLOCK_SIZE), fcs, false);
+        (self.frame_produced, self.frame_clean, self.ring.total_written, self.dict_tables_active, self.rep_offsets, self.seq_exec) = (0, false, 0, 0, [1, 4, 8], None);
+        self.huff_table.invalidate();
+        self.ll_bank.clear_slot();
+        self.of_bank.clear_slot();
+        self.ml_bank.clear_slot();
+    }
+
+    #[inline(always)]
     fn lit_len(&self) -> usize {
         match self.lit_source {
             LiteralSource::Decoded { len } | LiteralSource::Raw { len, .. } | LiteralSource::Rle { len, .. } => len,
@@ -1593,7 +1607,7 @@ impl ZstdInner {
         super::copy_match_with_dict(ring, dict_content, frame_out_start, op, offset, len, output);
     }
 
-    fn step_compressed_exec_from(&mut self, block_buf: &[u8], output: &mut [u8], out_pos: &mut usize, frame_out_start: usize) -> Result<bool, CE> {
+    fn step_compressed_exec_from<const RECORD_OUTPUT: bool>(&mut self, block_buf: &[u8], output: &mut [u8], out_pos: &mut usize, frame_out_start: usize) -> Result<bool, CE> {
         let mut exec = self.seq_exec.take().ok_or(CE::InvalidData)?;
         let start_out = *out_pos;
         let out_len = output.len();
@@ -1607,6 +1621,7 @@ impl ZstdInner {
 
         let res = (|| -> Result<bool, CE> {
             let dict_content: &[u8] = self.dict.as_ref().map_or(&[], ZstdDecoderDictionary::content);
+            let direct_intra_only = ring_total_base == 0 && dict_content.is_empty();
             let hist_base = ring_total_base.saturating_add(dict_content.len() as u64);
             let (ll_entries, of_entries, ml_entries) = if exec.seq_remaining > 0 {
                 let (ll_t, _) = self.active_ll_table()?;
@@ -1682,16 +1697,14 @@ impl ZstdInner {
                     let ll_nbits = ll_entry.extra_bits;
                     let extra_bits = of_code + ml_nbits + ll_nbits;
                     let state_bits = if seq_remaining > 1 { ll_entry.num_bits + ml_entry.num_bits + of_entry.num_bits } else { 0 };
+                    let total_bits = extra_bits.saturating_add(state_bits);
 
-                    if reader.bits_in_buf < extra_bits.saturating_add(state_bits) {
+                    if reader.bits_in_buf < total_bits {
                         reader.refill(seq_data);
                     }
 
-                    let (of_extra, ml_extra, ll_extra) = if reader.bits_in_buf >= extra_bits {
-                        let of_e = u64::from(reader.read_bits_unchecked_avail(of_code));
-                        let ml_e = reader.read_bits_unchecked_avail(ml_nbits);
-                        let ll_e = reader.read_bits_unchecked_avail(ll_nbits);
-                        (of_e, ml_e, ll_e)
+                    let (of_extra, ml_extra, ll_extra) = if reader.bits_in_buf >= total_bits {
+                        (u64::from(reader.read_bits_unchecked_avail(of_code)), reader.read_bits_unchecked_avail(ml_nbits), reader.read_bits_unchecked_avail(ll_nbits))
                     } else {
                         let of_e = u64::from(reader.read_bits(seq_data, of_code)?);
                         let ml_ll = ml_nbits + ll_nbits;
@@ -1699,14 +1712,8 @@ impl ZstdInner {
                             reader.refill(seq_data);
                             bail_if!(reader.bits_in_buf < ml_ll, CE::InvalidData);
                         }
-                        let ml_e = reader.read_bits_unchecked_avail(ml_nbits);
-                        let ll_e = reader.read_bits_unchecked_avail(ll_nbits);
-                        (of_e, ml_e, ll_e)
+                        (of_e, reader.read_bits_unchecked_avail(ml_nbits), reader.read_bits_unchecked_avail(ll_nbits))
                     };
-                    let offset_val = u64::from(of_entry.base) + of_extra;
-                    let ml = (ml_entry.base + ml_extra) as usize;
-                    let ll = (ll_entry.base + ll_extra) as usize;
-
                     seq_remaining -= 1;
                     if seq_remaining > 0 {
                         if reader.bits_in_buf < state_bits {
@@ -1719,6 +1726,9 @@ impl ZstdInner {
                     } else {
                         bail_if!(reader.bits_remaining() != 0, CE::InvalidData);
                     }
+                    let offset_val = u64::from(of_entry.base) + of_extra;
+                    let ml = (ml_entry.base + ml_extra) as usize;
+                    let ll = (ll_entry.base + ll_extra) as usize;
 
                     let actual_offset = if offset_val > 3 {
                         let raw_off = offset_val - 3;
@@ -1756,10 +1766,20 @@ impl ZstdInner {
 
                     if seq_total <= out_len - op {
                         if ll > 0 {
-                            emit_lits(output, &mut op, &mut lit_pos, ll);
+                            if let Some(src) = lit_slice {
+                                output[op..op + ll].copy_from_slice(&src[lit_pos..lit_pos + ll]);
+                            } else {
+                                output[op..op + ll].fill(lit_rle_byte);
+                            }
+                            lit_pos += ll;
+                            op += ll;
                         }
                         if ml > 0 {
-                            Self::copy_match_fast(ring, dict_content, frame_out_start, op, actual_offset, ml, output);
+                            if direct_intra_only {
+                                super::inflate::DeflateDecoder::copy_match_in_output(output, op, actual_offset, ml);
+                            } else {
+                                Self::copy_match_fast(ring, dict_content, frame_out_start, op, actual_offset, ml, output);
+                            }
                             op += ml;
                         }
                         block_produced = next_block_produced;
@@ -1810,7 +1830,7 @@ impl ZstdInner {
 
         (self.rep_offsets, *out_pos) = (rep, op);
         let done_block = res?;
-        if op > start_out {
+        if RECORD_OUTPUT && op > start_out {
             self.record_output(&output[start_out..op])?;
         }
         if !done_block {
@@ -1821,7 +1841,7 @@ impl ZstdInner {
 
     fn step_compressed_exec(&mut self, output: &mut [u8], out_pos: &mut usize, frame_out_start: usize) -> Result<bool, CE> {
         let block_buf = core::mem::take(&mut self.block_buf);
-        let res = self.step_compressed_exec_from(&block_buf, output, out_pos, frame_out_start);
+        let res = self.step_compressed_exec_from::<true>(&block_buf, output, out_pos, frame_out_start);
         self.block_buf = block_buf;
         res
     }
@@ -1961,25 +1981,18 @@ impl ZstdDecoder {
             }
             let block_data = &input[pos..pos + block_size];
             let inner = ensure_boxed(&mut self.inner, ZstdInner::new);
-            inner.reset_frame_state();
-            inner.frame_window_size = effective_window;
-            inner.max_block_size = effective_window.min(MAX_BLOCK_SIZE);
-            inner.fcs = fcs;
-            inner.has_checksum = false;
-            inner.frame_clean = false;
+            inner.prepare_oneshot_frame(effective_window, fcs);
             let mut out_pos = 0usize;
             let res: Result<(), CE> = (|| {
                 if let Some(direct_written) = inner.prepare_compressed_block_from(block_data, Some(output))? {
                     out_pos = direct_written;
                 } else {
-                    let done = inner.step_compressed_exec_from(block_data, output, &mut out_pos, 0)?;
+                    let done = inner.step_compressed_exec_from::<false>(block_data, output, &mut out_pos, 0)?;
                     bail_if!(!done, CE::InvalidData);
                 }
                 bail_if!(out_pos as u64 != expected, CE::InvalidData);
                 if has_checksum {
-                    let mut h = XxHash64::new();
-                    h.update(&output[..out_pos]);
-                    bail_if!(le_u32(input, pos + block_size) != h.digest_u32(), CE::ChecksumMismatch);
+                    bail_if!(le_u32(input, pos + block_size) != XxHash64::hash_u32(&output[..out_pos]), CE::ChecksumMismatch);
                 }
                 Ok(())
             })();
@@ -2191,7 +2204,7 @@ impl StreamCodec for ZstdDecoder {
                         if let Some(written) = inner.prepare_compressed_block_from(block_data, Some(&mut output[out_pos..]))? {
                             inner.finish_direct_literals(output, &mut out_pos, written)?;
                             Self::finish_block(&mut state, inner)?;
-                        } else if inner.step_compressed_exec_from(block_data, output, &mut out_pos, frame_out_start)? {
+                        } else if inner.step_compressed_exec_from::<true>(block_data, output, &mut out_pos, frame_out_start)? {
                             Self::finish_block(&mut state, inner)?;
                         } else {
                             inner.block_buf.extend_from_slice(block_data);
@@ -3002,17 +3015,13 @@ impl ZstdEncInner {
     fn reset(&mut self) {
         let used = self.window.len();
         self.window.clear();
-        self.block_start = 0;
-        self.dict_slid = 0;
         self.out_buf.clear();
-        self.out_pos = 0;
-        self.hc.reset_advance(&mut self.win_base, used);
         self.literals.clear();
         self.seqs.clear();
         self.huff_tmp.clear();
-        self.rep_offsets = [1, 4, 8];
+        (self.block_start, self.dict_slid, self.out_pos, self.rep_offsets, self.total_in) = (0, 0, 0, [1, 4, 8], 0);
+        self.hc.reset_advance(&mut self.win_base, used);
         self.hasher.reset();
-        self.total_in = 0;
         self.seed_from_dict();
     }
 
@@ -3071,14 +3080,13 @@ impl ZstdEncInner {
         out.extend_from_slice(&[b[0], b[1], b[2]]);
     }
 
-    #[inline]
+    #[inline(always)]
     fn is_all_same(data: &[u8]) -> Option<u8> {
         let &first = data.first()?;
-        if data.iter().all(|&b| b == first) {
-            Some(first)
-        } else {
-            None
+        if data.len() >= 2 && data[1] != first {
+            return None;
         }
+        data.iter().all(|&b| b == first).then_some(first)
     }
 
     #[inline]
@@ -3158,7 +3166,17 @@ impl ZstdEncInner {
                     best = d.hc.probe_dict(&d.prefix, win, pos, d.prefix.len() + pos + dict_slid, max_chain, best);
                 }
             }
-            let (best_len, best_dist) = best;
+            let (mut best_len, mut best_dist) = best;
+
+            // 1-byte lazy matching at High/Best levels for stronger compression ratio.
+            if level.as_level() >= 7 && (4..32).contains(&best_len) && pos + 5 <= end {
+                let next_cand = self.hc.insert(win, pos + 1, win_base, use_prev);
+                let next_best = self.hc.probe(win, pos + 1, win_base, next_cand, max_chain >> 1, (best_len, 0));
+                if next_best.0 >= best_len + 2 {
+                    pos += 1;
+                    (best_len, best_dist) = next_best;
+                }
+            }
 
             if best_len >= 4 || (best_len >= 3 && best_dist == r0) {
                 misses = 0;
@@ -3202,10 +3220,14 @@ impl ZstdEncInner {
         true
     }
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
     fn try_emit_compressed_into_vec(dst: &mut Vec<u8>, literals: &[u8], seqs: &[ZstdSeq], raw_len: usize, last_bit: u32, level: super::CompressionLevel, huff_tmp: &mut Vec<u8>) -> bool {
         let hdr_pos = dst.len();
-        dst.reserve(3 + literals.len() + seqs.len() * 4 + 16);
+        let need = 3 + literals.len() + seqs.len() * 4 + 16;
+        if dst.capacity() - hdr_pos < need {
+            dst.reserve(need);
+        }
         dst.extend_from_slice(&[0u8; 3]);
         if !level.zstd_use_adaptive_fse() && literals.len() < level.zstd_huff_min_literals() {
             Self::emit_compressed_block_fast(literals, seqs, dst);
@@ -3570,8 +3592,7 @@ impl ZstdEncoder {
         if input.len() > u32::MAX as usize {
             return None;
         }
-        let fcs_val = self.content_size.unwrap_or(input.len() as u64);
-        let single_seg = input.len() <= MAX_BLOCK_SIZE;
+        let (fcs_val, single_seg, checksum_len) = (self.content_size.unwrap_or(input.len() as u64), input.len() <= MAX_BLOCK_SIZE, usize::from(self.checksum) * 4);
         let (fcs_flag, fcs_len): (u8, usize) = if single_seg && fcs_val <= 255 {
             (0, 1)
         } else if single_seg && fcs_val <= 65_791 {
@@ -3579,12 +3600,11 @@ impl ZstdEncoder {
         } else {
             (2, 4)
         };
-        let checksum_len = usize::from(self.checksum) * 4;
         let block_hdr = |last: u32, btype: u32, len: usize| (last | (btype << 1) | ((len as u32) << 3)).to_le_bytes();
 
         // Ultra-fast single-block Raw/RLE path without allocating ZstdEncInner.
         if single_seg {
-            let is_rle = !input.is_empty() && input.iter().all(|&b| b == input[0]);
+            let is_rle = !input.is_empty() && (input.len() == 1 || (input[0] == input[1] && input.iter().all(|&b| b == input[0])));
             let is_raw = input.is_empty() || self.level.is_none() || input.len() < 16;
             if is_rle || is_raw {
                 let payload_len = if is_rle { 1 } else { input.len() };
@@ -3595,8 +3615,7 @@ impl ZstdEncoder {
                 output[p..p + 3].copy_from_slice(&block_hdr(1, u32::from(is_rle), input.len())[..3]);
                 p += 3;
                 if is_rle {
-                    output[p] = input[0];
-                    p += 1;
+                    (output[p], p) = (input[0], p + 1);
                 } else {
                     output[p..p + input.len()].copy_from_slice(input);
                     p += input.len();
@@ -3616,24 +3635,23 @@ impl ZstdEncoder {
 
         // Single- or multi-block compressed oneshot directly from `input` into `output` (spilling overflow to `inner.out_buf`
         // so compression work is never discarded on small output buffers).
-        let level = self.level;
-        let checksum = self.checksum;
+        let (level, checksum) = (self.level, self.checksum);
         let inner = ensure_boxed(&mut self.inner, ZstdEncInner::new);
         inner.out_buf.clear();
         inner.out_pos = 0;
         let mut sink = SliceOrVecOut::new(output, &mut inner.out_buf);
+        if sink.dst.len() >= 10 {
+            sink.pos = Self::write_oneshot_frame_header(sink.dst, single_seg, fcs_flag, fcs_len, fcs_val, checksum);
+        } else {
+            let mut hdr = [0u8; 10];
+            let hdr_len = Self::write_oneshot_frame_header(&mut hdr, single_seg, fcs_flag, fcs_len, fcs_val, checksum);
+            sink.push_slice(&hdr[..hdr_len]);
+        }
 
-        let mut hdr = [0u8; 10];
-        let hdr_len = Self::write_oneshot_frame_header(&mut hdr, single_seg, fcs_flag, fcs_len, fcs_val, checksum);
-        sink.push_slice(&hdr[..hdr_len]);
-
-        let mut rep = [1usize, 4, 8];
-        let mut offset = 0usize;
+        let (mut rep, mut offset) = ([1usize, 4, 8], 0usize);
         while offset < input.len() {
             let block_end = (offset + MAX_BLOCK_SIZE).min(input.len());
-            let block = &input[offset..block_end];
-            let is_last = block_end == input.len();
-            let last_bit = u32::from(is_last);
+            let (block, last_bit) = (&input[offset..block_end], u32::from(block_end == input.len()));
 
             let mut wrote = false;
             if !single_seg
@@ -3641,8 +3659,7 @@ impl ZstdEncoder {
                 && block.len() >= 4
                 && let Some(b) = ZstdEncInner::is_all_same(block)
             {
-                let bh = last_bit | (1u32 << 1) | ((block.len() as u32) << 3);
-                sink.push_slice(&bh.to_le_bytes()[..3]);
+                sink.push_slice(&block_hdr(last_bit, 1, block.len())[..3]);
                 sink.push_byte(b);
                 wrote = true;
             } else if !level.is_none() && block.len() >= 16 {
@@ -3650,7 +3667,8 @@ impl ZstdEncoder {
                 inner.seqs.clear();
                 let saved_rep = rep;
                 let (literals, seqs, htab) = (&mut inner.literals, &mut inner.seqs, &mut inner.oneshot_htab);
-                let (anchor, matched_bytes) = htab.scan::<31, true>(block, rep[0], |anchor, pos, best_len, best_dist| {
+                let init_r0 = if offset == 0 { 0 } else { rep[0] };
+                let (anchor, matched_bytes) = htab.scan::<31, true>(block, init_r0, |anchor, pos, best_len, best_dist| {
                     let ll = pos - anchor;
                     if ll > 0 {
                         literals.extend_from_slice(&block[anchor..pos]);
@@ -3674,8 +3692,7 @@ impl ZstdEncoder {
                         }
                         let comp_len = direct.pos;
                         if comp_len < block.len() {
-                            let bh = last_bit | (2u32 << 1) | ((comp_len as u32) << 3);
-                            sink.dst[hdr_pos..hdr_pos + 3].copy_from_slice(&bh.to_le_bytes()[..3]);
+                            sink.dst[hdr_pos..hdr_pos + 3].copy_from_slice(&block_hdr(last_bit, 2, comp_len)[..3]);
                             sink.pos = hdr_pos + 3 + comp_len;
                             wrote = true;
                         }
@@ -3695,8 +3712,7 @@ impl ZstdEncoder {
                     }
                 } else if block.len() >= level.zstd_huff_min_literals() && try_build_huff_literals(block, &mut inner.huff_tmp) && inner.huff_tmp.len() + 1 < block.len() {
                     rep = saved_rep;
-                    let bh = last_bit | (2u32 << 1) | (((inner.huff_tmp.len() + 1) as u32) << 3);
-                    sink.push_slice(&bh.to_le_bytes()[..3]);
+                    sink.push_slice(&block_hdr(last_bit, 2, inner.huff_tmp.len() + 1)[..3]);
                     sink.push_slice(&inner.huff_tmp);
                     sink.push_byte(0);
                     wrote = true;
@@ -3706,8 +3722,7 @@ impl ZstdEncoder {
                 }
             }
             if !wrote {
-                let bh = last_bit | ((block.len() as u32) << 3);
-                sink.push_slice(&bh.to_le_bytes()[..3]);
+                sink.push_slice(&block_hdr(last_bit, 0, block.len())[..3]);
                 sink.push_slice(block);
             }
             offset = block_end;

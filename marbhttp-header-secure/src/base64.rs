@@ -273,8 +273,8 @@ pub fn is_valid_csp_token(val: &[u8]) -> bool {
     }
 }
 static B64URL_ENC: crate::Aligned64<[u8; 64]> = crate::Aligned64(*b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_");
-static B64URL_DEC: crate::Aligned64<[u8; 128]> = crate::Aligned64({
-    let (mut t, mut i) = ([0xFFu8; 128], 0usize);
+static B64URL_DEC: crate::Aligned64<[u8; 256]> = crate::Aligned64({
+    let (mut t, mut i) = ([0xFFu8; 256], 0usize);
     while i < 26 {
         (t[b'A' as usize + i], t[b'a' as usize + i]) = (i as u8, (i + 26) as u8);
         if i < 10 {
@@ -288,7 +288,7 @@ static B64URL_DEC: crate::Aligned64<[u8; 128]> = crate::Aligned64({
 /// Decodes a single Base64URL character (`A-Za-z0-9-_`) to `0..=63`, or `0xFF` if invalid.
 #[inline(always)]
 pub fn url_dec(b: u8) -> u8 {
-    B64URL_DEC[(b & 0x7F) as usize] | ((b as i8 >> 7) as u8)
+    B64URL_DEC[b as usize]
 }
 /// Encodes a 6-bit value (`0..=63`) as a Base64URL character.
 #[inline(always)]
@@ -394,12 +394,14 @@ pub fn decode_url_nopad_into(src: &[u8], dst: &mut [u8]) -> Option<usize> {
     }
     let (in4, tail) = src.as_chunks::<4>();
     let (out3, out_tail) = dst[..out_len].as_chunks_mut::<3>();
+    let mut err = 0u8;
     for (&[c0, c1, c2, c3], oc) in in4.iter().zip(out3.iter_mut()) {
         let (a, b, c, d) = (url_dec(c0), url_dec(c1), url_dec(c2), url_dec(c3));
-        if (a | b | c | d) == 0xFF {
-            return None;
-        }
+        err |= a | b | c | d;
         decode_quad([a, b, c, d], oc);
+    }
+    if (err & 0x80) != 0 {
+        return None;
     }
     match tail {
         [] => {}

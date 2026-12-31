@@ -50,13 +50,28 @@ pub enum TranscodeMode {
 /// Returns `true` if `cache_control` contains the RFC 9111 `no-transform` directive (ASCII case-insensitive),
 /// properly skipping quoted-string parameter values.
 pub fn has_no_transform(cache_control: &[u8]) -> bool {
-    let mut i = 0usize;
     let len = cache_control.len();
+    if len < 12 {
+        return false;
+    }
+    let mut i = 0usize;
     while i < len {
         while i < len && matches!(cache_control[i], b' ' | b'\t' | b',') {
             i += 1;
         }
+        if len - i < 12 {
+            return false;
+        }
         let start = i;
+        while i + 8 <= len {
+            let w = crate::read_le_u64(cache_control, i);
+            let m = crate::_swar::word_has_mask(w, b',') | crate::_swar::word_has_mask(w, b'=') | crate::_swar::word_has_mask(w, b' ') | crate::_swar::word_has_mask(w, b'\t');
+            if m != 0 {
+                i += (m.trailing_zeros() >> 3) as usize;
+                break;
+            }
+            i += 8;
+        }
         while i < len && !matches!(cache_control[i], b',' | b'=' | b' ' | b'\t') {
             i += 1;
         }
@@ -72,6 +87,18 @@ pub fn has_no_transform(cache_control: &[u8]) -> bool {
             if i < len && cache_control[i] == b'"' {
                 i += 1;
                 while i < len {
+                    while i + 8 <= len {
+                        let w = crate::read_le_u64(cache_control, i);
+                        let m = crate::_swar::word_has_mask(w, b'"') | crate::_swar::word_has_mask(w, b'\\');
+                        if m != 0 {
+                            i += (m.trailing_zeros() >> 3) as usize;
+                            break;
+                        }
+                        i += 8;
+                    }
+                    if i >= len {
+                        break;
+                    }
                     if cache_control[i] == b'\\' && i + 1 < len {
                         i += 2;
                     } else if cache_control[i] == b'"' {
@@ -81,20 +108,18 @@ pub fn has_no_transform(cache_control: &[u8]) -> bool {
                         i += 1;
                     }
                 }
-            } else {
-                while i < len && cache_control[i] != b',' {
-                    i += 1;
-                }
             }
         } else if name.len() == 12 && eq_ascii_ci_fast(name, b"no-transform") {
             return true;
         }
-        while i < len && cache_control[i] != b',' {
+        if i < len && cache_control[i] == b',' {
             i += 1;
+            continue;
         }
-        if i < len {
-            i += 1;
-        }
+        i = match crate::_swar::find_byte_from_swar(cache_control, i, b',') {
+            Some(c) => c + 1,
+            None => len,
+        };
     }
     false
 }
@@ -112,22 +137,46 @@ pub fn is_weak_etag(etag: &[u8]) -> bool {
     trim_ows(etag).starts_with(b"W/")
 }
 
-/// Validates an RFC 9110 §8.8.3 `entity-tag` (`[ "W/" ] DQUOTE *etagc DQUOTE`).
-///
-/// `etagc = %x21 / %x23-7E / obs-text` (excludes CTLs, SP, DQUOTE, and DEL).
-pub fn is_valid_etag(etag: &[u8]) -> bool {
-    let s = trim_ows(etag);
+#[inline(always)]
+fn swar_bad_etagc8(w: u64) -> u64 {
+    ((!w & w.wrapping_sub(0x2121_2121_2121_2121)) & 0x8080_8080_8080_8080) | crate::_swar::word_has_mask(w, b'"') | crate::_swar::word_has_mask(w, 0x7F)
+}
+
+#[inline]
+fn is_valid_etag_trimmed(s: &[u8]) -> bool {
     let body = s.strip_prefix(b"W/").unwrap_or(s);
     if body.len() < 2 || body[0] != b'"' || body[body.len() - 1] != b'"' {
         return false;
     }
-    body[1..body.len() - 1].iter().all(|&b| b == 0x21 || (0x23..=0x7E).contains(&b) || b >= 0x80)
+    let inner = &body[1..body.len() - 1];
+    let (chunks, rem) = inner.as_chunks::<8>();
+    let mut bad = 0u64;
+    for ch in chunks {
+        bad |= swar_bad_etagc8(u64::from_le_bytes(*ch));
+    }
+    if bad != 0 {
+        return false;
+    }
+    if !rem.is_empty()
+        && let Some(tail) = inner.last_chunk::<8>()
+    {
+        return swar_bad_etagc8(u64::from_le_bytes(*tail)) == 0;
+    }
+    rem.iter().all(|&b| b == 0x21 || (0x23..=0x7E).contains(&b) || b >= 0x80)
+}
+
+/// Validates an RFC 9110 §8.8.3 `entity-tag` (`[ "W/" ] DQUOTE *etagc DQUOTE`).
+///
+/// `etagc = %x21 / %x23-7E / obs-text` (excludes CTLs, SP, DQUOTE, and DEL).
+#[inline]
+pub fn is_valid_etag(etag: &[u8]) -> bool {
+    is_valid_etag_trimmed(trim_ows(etag))
 }
 
 #[inline(never)]
 fn weaken_etag_dyn(etag: &[u8], out: &mut dyn ByteSink) -> Result<usize, TranscodeError> {
     let s = trim_ows(etag);
-    ensure!(is_valid_etag(s), TranscodeError::InvalidETag);
+    ensure!(is_valid_etag_trimmed(s), TranscodeError::InvalidETag);
     write_atomic(out, |dst| {
         if !s.starts_with(b"W/") {
             dst.try_extend_from_slice(b"W/")?;
@@ -218,21 +267,45 @@ pub fn apply_response_transcode(
     if req_cache_control.is_some_and(has_no_transform) || resp_headers.get_all(crate::KnownHeader::CacheControl).any(has_no_transform) {
         return Err(TranscodeError::NoTransformForbidden);
     }
+    enum WeakEtag {
+        None,
+        Inline([u8; 128], usize),
+        Heap(alloc::vec::Vec<u8>),
+    }
     let weakened_etag = match resp_headers.get(crate::KnownHeader::ETag) {
-        Some(raw) if !is_weak_etag(raw) => Some(weaken_etag_header(raw)?),
         Some(raw) => {
-            ensure!(is_valid_etag(raw), TranscodeError::InvalidETag);
-            None
+            let s = trim_ows(raw);
+            ensure!(is_valid_etag_trimmed(s), TranscodeError::InvalidETag);
+            if s.starts_with(b"W/") {
+                WeakEtag::None
+            } else if s.len() + 2 <= 128 {
+                let mut buf = [0u8; 128];
+                buf[0] = b'W';
+                buf[1] = b'/';
+                buf[2..2 + s.len()].copy_from_slice(s);
+                WeakEtag::Inline(buf, s.len() + 2)
+            } else {
+                let mut v = alloc::vec::Vec::with_capacity(s.len() + 2);
+                v.extend_from_slice(b"W/");
+                v.extend_from_slice(s);
+                WeakEtag::Heap(v)
+            }
         }
-        None => None,
+        None => WeakEtag::None,
     };
     if let Some(enc) = new_content_encoding {
         resp_headers.insert(crate::KnownHeader::ContentEncoding, enc).map_err(|_| TranscodeError::InvalidHeaderValue)?;
     } else if matches!(mode, TranscodeMode::RepresentationChange) {
         let _ = resp_headers.remove(crate::KnownHeader::ContentEncoding);
     }
-    if let Some(weak) = weakened_etag {
-        resp_headers.insert(crate::KnownHeader::ETag, &weak).map_err(|_| TranscodeError::InvalidHeaderValue)?;
+    match &weakened_etag {
+        WeakEtag::Inline(buf, n) => {
+            resp_headers.insert(crate::KnownHeader::ETag, &buf[..*n]).map_err(|_| TranscodeError::InvalidHeaderValue)?;
+        }
+        WeakEtag::Heap(v) => {
+            resp_headers.insert(crate::KnownHeader::ETag, v).map_err(|_| TranscodeError::InvalidHeaderValue)?;
+        }
+        WeakEtag::None => {}
     }
     if let Some(cl) = new_content_length {
         let mut buf = [0u8; 20];

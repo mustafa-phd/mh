@@ -620,50 +620,8 @@ fn decode_resume(mut st: ResumeState<'_>, dst: &mut [u8], mut on_flush: Option<F
         };
     }
     loop {
-        while let Some(dst4) = out.first_chunk_mut::<4>() {
-            if st.br.avail < 2 * FAST_BITS {
-                if st.extra_bits != 0 {
-                    st.refill();
-                    if st.br.avail < 2 * FAST_BITS {
-                        break;
-                    }
-                } else if let Some(chunk) = st.br.rem.first_chunk::<8>() {
-                    st.br.refill_chunk8(chunk);
-                } else {
-                    break;
-                }
-            }
-            let e1 = fast[(st.br.bits >> FAST_SHIFT) as usize];
-            if e1 != 0 {
-                let (s1, c1) = (e1 & 0x3F, ((e1 >> 6) & 3) as usize);
-                (cc_acc, st.br.bits, st.br.avail) = (cc_acc | e1, st.br.bits.wrapping_shl(e1), st.br.avail - s1);
-                let e2 = fast[(st.br.bits >> FAST_SHIFT) as usize];
-                if e2 != 0 {
-                    let (s2, c2) = (e2 & 0x3F, ((e2 >> 6) & 3) as usize);
-                    *dst4 = ((e1 >> 16) | ((e2 >> 16) << ((c1 as u32) << 3))).to_le_bytes();
-                    (cc_acc, out, st.br.bits, st.br.avail) = (cc_acc | e2, &mut out[(c1 + c2).min(4)..], st.br.bits.wrapping_shl(e2), st.br.avail - s2);
-                    maybe_flush!(chunked && out.len() <= 4);
-                    continue;
-                }
-                let b1 = ((e1 >> 16) as u16).to_le_bytes();
-                (dst4[0], dst4[1]) = (b1[0], b1[1]);
-                out = &mut out[c1.min(2)..];
-                maybe_flush!(chunked && out.len() <= 4);
-            }
-            emit_slow_resume(&mut st, &mut out, &mut cc_acc, &mut all_vchar)?;
-            maybe_flush!(chunked && out.len() <= 4);
-        }
-        if st.has_more() && st.br.avail < 2 * FAST_BITS {
+        if st.has_more() && st.br.avail < FAST_BITS {
             st.refill();
-            if st.br.avail >= 2 * FAST_BITS && out.len() >= 4 {
-                continue;
-            }
-        }
-        if chunked && out.len() < limit && out.len() < 4 {
-            maybe_flush!(true);
-            if st.br.avail >= 2 * FAST_BITS && out.len() >= 4 {
-                continue;
-            }
         }
         if st.br.avail < FAST_BITS {
             break;
@@ -671,6 +629,9 @@ fn decode_resume(mut st: ResumeState<'_>, dst: &mut [u8], mut on_flush: Option<F
         let e = fast[(st.br.bits >> FAST_SHIFT) as usize];
         if e != 0 {
             let (s, count) = (e & 0x3F, ((e >> 6) & 3) as usize);
+            if chunked && out.len() < count {
+                maybe_flush!(true);
+            }
             bail_if!(out.len() < count, HuffmanError::OutputTooLarge);
             out[0] = (e >> 16) as u8;
             if count == 2 {
@@ -678,12 +639,12 @@ fn decode_resume(mut st: ResumeState<'_>, dst: &mut [u8], mut on_flush: Option<F
             }
             (out, cc_acc, st.br.bits, st.br.avail) = (&mut out[count..], cc_acc | e, st.br.bits << s, st.br.avail - s);
         } else {
+            if chunked && out.is_empty() {
+                maybe_flush!(true);
+            }
             emit_slow_resume(&mut st, &mut out, &mut cc_acc, &mut all_vchar)?;
         }
-        maybe_flush!(chunked && out.len() <= 4);
-        if !st.has_more() && st.br.avail < FAST_BITS {
-            break;
-        }
+        maybe_flush!(chunked && out.len() <= 2);
     }
     while st.br.avail >= 5 {
         let mut step_pos = 0usize;
@@ -803,7 +764,8 @@ const DECODE_ERR_INVALID: u64 = u64::MAX;
 const DECODE_ERR_TOO_LARGE: u64 = u64::MAX - 1;
 #[cold]
 #[inline(never)]
-fn pack_decode_resume(st: ResumeState<'_>, dst: &mut [u8], max_out: usize) -> u64 {
+fn pack_decode_resume(br: BitReader<'_>, extra_bits: u32, last8_val: u64, out_pos: usize, cc: u32, dst: &mut [u8], max_out: usize) -> u64 {
+    let st = ResumeState { br, extra_bits, last8_val, out_pos, rem_limit: max_out, cc, first_byte: 0, last_byte: 0, total_written: 0 };
     match decode_resume(st, &mut dst[..max_out], None) {
         Ok((n, fl)) => ((n as u64) << 8) | (fl as u64),
         Err(HuffmanError::OutputTooLarge) => DECODE_ERR_TOO_LARGE,
@@ -813,13 +775,13 @@ fn pack_decode_resume(st: ResumeState<'_>, dst: &mut [u8], max_out: usize) -> u6
 #[cold]
 #[inline(never)]
 fn decode_slice_resume(bits: u64, avail: u32, rem: &[u8], out_pos: usize, cc: u32, dst: &mut [u8], max_out: usize) -> u64 {
-    pack_decode_resume(ResumeState { br: BitReader { bits, avail, rem }, extra_bits: 0, last8_val: 0, out_pos, rem_limit: max_out, cc, first_byte: 0, last_byte: 0, total_written: 0 }, dst, max_out)
+    pack_decode_resume(BitReader { bits, avail, rem }, 0, 0, out_pos, cc, dst, max_out)
 }
 #[cold]
 #[inline(never)]
 fn decode_slice_resume_lo((bits, avail): (u64, u32), (lo, rem_bits): (u64, u32), out_pos: usize, cc: u32, dst: &mut [u8], max_out: usize) -> u64 {
     let last8_val = if rem_bits == 0 { 0 } else { lo >> (64 - rem_bits) };
-    pack_decode_resume(ResumeState { br: BitReader { bits, avail, rem: &[] }, extra_bits: rem_bits, last8_val, out_pos, rem_limit: max_out, cc, first_byte: 0, last_byte: 0, total_written: 0 }, dst, max_out)
+    pack_decode_resume(BitReader { bits, avail, rem: &[] }, rem_bits, last8_val, out_pos, cc, dst, max_out)
 }
 #[inline(always)]
 fn lookup_e1_spec(fast: &[u32; FAST_SIZE], bits: u64, e0: u32) -> u32 {
@@ -827,14 +789,10 @@ fn lookup_e1_spec(fast: &[u32; FAST_SIZE], bits: u64, e0: u32) -> u32 {
 }
 #[inline]
 fn finish_slice_tail(mut bits: u64, mut avail: u32, mut out_pos: usize, mut cc: u32, dst: &mut [u8], max_out: usize) -> u64 {
-    let (fast, dlen) = (&TABLES.fast, dst.len());
-    let safe_end2 = dlen - 2;
+    let (fast, safe_end2) = (&TABLES.fast, dst.len() - 2);
     while avail >= FAST_BITS {
-        if out_pos > safe_end2 {
-            return decode_slice_resume(bits, avail, &[], out_pos, cc, dst, max_out);
-        }
         let e = fast[(bits >> FAST_SHIFT) as usize];
-        if e == 0 {
+        if out_pos > safe_end2 || e == 0 {
             return decode_slice_resume(bits, avail, &[], out_pos, cc, dst, max_out);
         }
         emit_fast_2b(e, &mut bits, &mut avail, &mut cc, dst, &mut out_pos);

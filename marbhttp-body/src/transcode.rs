@@ -473,7 +473,7 @@ mod alloc_transcode {
                 TranscodeAction::PassThrough(_) => Ok(Self { origin: plan.origin, target: plan.target, mode: TranscoderMode::PassThrough(IdentityCodec::new()) }),
                 TranscodeAction::Encode(to) => Ok(Self { origin: plan.origin, target: plan.target, mode: TranscoderMode::Encode(ContentEncodingEncoder::with_level(to, level)) }),
                 TranscodeAction::Decode(from) | TranscodeAction::Transcode { from, .. } => {
-                    let dec = ContentEncodingDecoder::from_header(from.as_str().as_bytes())?;
+                    let dec = ContentEncodingDecoder::from_encoding(from);
                     Ok(Self::from_guarded_decoder(from, BoundedDecoder::new(dec, guard), plan.target, level))
                 }
             }

@@ -2662,4 +2662,73 @@ mod qpack_security {
             }
         }
     }
+
+    #[test]
+    fn p1_qpack_empty_block_never_returns_stale_headers() {
+        let mut qp = qp_seed(4096, true, 16, 0x31);
+        let req: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"stale.example"), (b":path", b"/first")];
+        let (wire, _) = qp_stream_rt(&mut qp, 0, req, true);
+        assert_eq!(qp.sc.len(), 4);
+        // Second decode warms fast-hit cache.
+        qp.dec.decode_field_section(&wire, &mut qp.sc, 8192).unwrap();
+        assert_eq!(qp.sc.len(), 4);
+        // Empty and 1-byte blocks must fail AND clear scratch (no stale headers).
+        for bad in [&[][..], &[0x00][..]] {
+            assert_eq!(qp.dec.decode_field_section(bad, &mut qp.sc, 8192), Err(H3Error::QpackDecompressionFailed));
+            assert!(qp.sc.is_empty(), "stale headers leaked after bad block len={}", bad.len());
+            qp.dec.decode_field_section(&wire, &mut qp.sc, 8192).unwrap();
+            assert_eq!(qp.dec.decode_field_section_or_block(4, bad, &mut qp.sc, 8192), Err(H3Error::QpackDecompressionFailed));
+            assert!(qp.sc.is_empty(), "stale headers leaked after or_block bad len={}", bad.len());
+        }
+    }
+
+    #[test]
+    fn p1_qpack_small_peer_capacity_never_emits_zeroed_ric() {
+        let mut enc = QpackEncoder::with_seed(512, true, 0x44);
+        enc.set_peer_max_table_capacity(16); // < QPACK_ENTRY_OVERHEAD (32)
+        let mut dec = QpackDecoder::with_seed(16, 8, 0x44);
+        let mut sc = QpackScratch::new();
+        let hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"small.example"), (b":path", b"/cap16"), (b"x-custom", b"val-1")];
+        for round in 0..4u64 {
+            let (mut fs, mut es) = (Vec::new(), Vec::new());
+            enc.encode_field_section_for_stream(round * 4, hdrs, &mut fs, Some(&mut es));
+            assert_eq!(enc.dynamic_table().insert_count(), 0, "peer_max_table_capacity < 32 must not insert dynamic entries");
+            assert_eq!(dec.decode_field_section(&fs, &mut sc, 8192).unwrap(), 0);
+            assert_eq!(sc.len(), hdrs.len());
+        }
+    }
+
+    #[test]
+    fn p1_qpack_never_indexed_bypasses_all_caches() {
+        for cap in [0usize, 4096usize] {
+            let mut enc = QpackEncoder::with_seed(cap, true, 0x77);
+            let mut dec = QpackDecoder::with_seed(cap, 16, 0x77);
+            let mut sc = QpackScratch::new();
+            for i in 0..6u64 {
+                let secret = format!("tok-{i:04}");
+                let modes: &[(&[u8], &[u8], IndexingMode)] = &[
+                    (b":method", b"GET", IndexingMode::Indexed),
+                    (b":scheme", b"https", IndexingMode::Indexed),
+                    (b":authority", b"sec.example", IndexingMode::Indexed),
+                    (b":path", b"/api", IndexingMode::Indexed),
+                    (b"x-secret", secret.as_bytes(), IndexingMode::NeverIndexed),
+                ];
+                let (mut fs, mut es) = (Vec::new(), Vec::new());
+                enc.encode_field_section_for_stream_with_modes(i * 4, modes, &mut fs, Some(&mut es));
+                if !es.is_empty() {
+                    dec.feed_encoder_stream(&es).unwrap();
+                }
+                dec.decode_field_section(&fs, &mut sc, 8192).unwrap();
+                assert_eq!(sc.len(), 5);
+                let items: Vec<_> = sc.iter_with_flags().collect();
+                assert_eq!(items[4], (&b"x-secret"[..], secret.as_bytes(), true), "cap={cap} round={i} lost NeverIndexed flag");
+            }
+            // Also verify dynamic table never stored x-secret.
+            for abs in dec.dynamic_table().dropped_count()..dec.dynamic_table().insert_count() {
+                if let Some((n, _)) = dec.dynamic_table().get_absolute(abs) {
+                    assert_ne!(n, b"x-secret");
+                }
+            }
+        }
+    }
 }
