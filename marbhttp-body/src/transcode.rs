@@ -622,18 +622,11 @@ mod alloc_transcode {
                     loop {
                         // 1. Drain any decoded bytes from `mid` into `enc` -> `output`.
                         if !mid.is_empty() || *dec_done {
-                            let ep = match enc.process(mid.buffered(), &mut output[out_pos..], *dec_done) {
-                                Ok(p) => p,
-                                Err(e) => {
-                                    *err = Some(e);
-                                    return Err(e);
-                                }
-                            };
+                            let ep = enc.process(mid.buffered(), &mut output[out_pos..], *dec_done).inspect_err(|&e| *err = Some(e))?;
                             mid.pos += ep.consumed;
                             out_pos += ep.produced;
                             if mid.pos == mid.filled {
-                                mid.pos = 0;
-                                mid.filled = 0;
+                                (mid.pos, mid.filled) = (0, 0);
                             }
                             if ep.finished {
                                 if in_pos < input.len() {
@@ -642,10 +635,7 @@ mod alloc_transcode {
                                 }
                                 return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: true });
                             }
-                            if out_pos == output.len() {
-                                return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: false });
-                            }
-                            if !mid.is_empty() && ep.consumed == 0 && ep.produced == 0 {
+                            if out_pos == output.len() || (!mid.is_empty() && ep.consumed == 0 && ep.produced == 0) {
                                 return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: false });
                             }
                             if *dec_done {
@@ -660,23 +650,15 @@ mod alloc_transcode {
                         if mid.pos > 0 && mid.pos < mid.filled {
                             let rem = mid.filled - mid.pos;
                             mid.buf.copy_within(mid.pos..mid.filled, 0);
-                            mid.pos = 0;
-                            mid.filled = rem;
+                            (mid.pos, mid.filled) = (0, rem);
                         } else if mid.pos == mid.filled {
-                            mid.pos = 0;
-                            mid.filled = 0;
+                            (mid.pos, mid.filled) = (0, 0);
                         }
                         let dst = &mut mid.buf[mid.filled..];
                         if dst.is_empty() {
                             return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: false });
                         }
-                        let dp = match dec.process(&input[in_pos..], dst, is_eof) {
-                            Ok(p) => p,
-                            Err(e) => {
-                                *err = Some(e);
-                                return Err(e);
-                            }
-                        };
+                        let dp = dec.process(&input[in_pos..], dst, is_eof).inspect_err(|&e| *err = Some(e))?;
                         in_pos += dp.consumed;
                         mid.filled += dp.produced;
                         if dp.finished {
@@ -705,30 +687,17 @@ mod alloc_transcode {
                     }
                     let mut out_pos = 0usize;
                     if !mid.is_empty() {
-                        let ep = match enc.process(mid.buffered(), output, false) {
-                            Ok(p) => p,
-                            Err(e) => {
-                                *err = Some(e);
-                                return Err(e);
-                            }
-                        };
+                        let ep = enc.process(mid.buffered(), output, false).inspect_err(|&e| *err = Some(e))?;
                         mid.pos += ep.consumed;
                         out_pos += ep.produced;
                         if mid.pos == mid.filled {
-                            mid.pos = 0;
-                            mid.filled = 0;
+                            (mid.pos, mid.filled) = (0, 0);
                         }
                         if !mid.is_empty() {
                             return Ok(CodecProgress { consumed: 0, produced: out_pos, finished: false });
                         }
                     }
-                    let fp = match enc.sync_flush(&mut output[out_pos..]) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            *err = Some(e);
-                            return Err(e);
-                        }
-                    };
+                    let fp = enc.sync_flush(&mut output[out_pos..]).inspect_err(|&e| *err = Some(e))?;
                     Ok(CodecProgress { consumed: 0, produced: out_pos + fp.produced, finished: fp.finished })
                 }
             }
