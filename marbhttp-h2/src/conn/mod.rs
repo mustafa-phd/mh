@@ -1645,7 +1645,7 @@ impl H2Connection {
     fn finish_h2c_upgrade_prechecked(&mut self, raw: &[u8], pre: H2cPreLine) -> Result<(H2RequestHead, usize), H2Error> {
         let eff_enc_hts = self.config.encoder_header_table_size.unwrap_or(self.config.header_table_size);
         let parsed = parse_h2c_upgrade_into_scratch(raw, &self.config, self.hpack.hash_seed(), &mut self.scratch, pre)?;
-        let st = decode_h2c_settings_state(parsed.settings_raw, self.active_max_frame_size(), self.config.max_settings_entries, eff_enc_hts, |id, val| self.record_remote_ext_setting_cold(id, val))?;
+        let st = decode_h2c_settings_state(parsed.settings_raw, self.config.max_frame_size, self.config.max_settings_entries, eff_enc_hts, |id, val| self.record_remote_ext_setting_cold(id, val))?;
         self.last_remote_stream_id = 1;
         let iws = st.iws;
         self.commit_remote_settings(st);
@@ -1653,7 +1653,7 @@ impl H2Connection {
         self.remote_open_streams = 1;
         let (entry, large) = StreamEntry::new_fast(
             1,
-            self.active_initial_window_size(),
+            self.config.initial_window_size,
             iws,
             self.config.max_body,
             StreamInit { state: StreamState::HalfClosedRemote, expected: parsed.head.content_length, out_expected: None, headers_received: true, local_headers_sent: false, method, priority: parsed.priority },

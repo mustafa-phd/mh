@@ -66,17 +66,21 @@ fn encode_str_hpack_vec_fast(input: &[u8], use_huffman: bool, out: &mut Vec<u8>)
     let len = input.len();
     if len < 127 {
         if use_huffman && len > 2 {
-            let base = out.len();
-            out.resize(base + len, 0);
-            if let Some(hlen) = marbhttp_header_secure::huffman::huffman_encode_into_slice(input, &mut out[base + 1..base + len]) {
-                out[base] = 0x80 | (hlen as u8);
-                out.truncate(base + 1 + hlen);
-                return;
+            if len <= 64 {
+                let mut tmp = [0u8; 64];
+                if let Some(hlen) = marbhttp_header_secure::huffman::huffman_encode_into_slice(input, &mut tmp[1..len]) {
+                    tmp[0] = 0x80 | (hlen as u8);
+                    out.extend_from_slice(&tmp[..1 + hlen]);
+                    return;
+                }
+            } else {
+                let mut tmp = [0u8; 128];
+                if let Some(hlen) = marbhttp_header_secure::huffman::huffman_encode_into_slice(input, &mut tmp[1..len]) {
+                    tmp[0] = 0x80 | (hlen as u8);
+                    out.extend_from_slice(&tmp[..1 + hlen]);
+                    return;
+                }
             }
-            out[base] = len as u8;
-            out.push(0);
-            out[base + 1..base + 1 + len].copy_from_slice(input);
-            return;
         }
         out.reserve(1 + len);
         out.push(len as u8);
@@ -995,17 +999,6 @@ impl HpackEncoder {
         i8::from(eq_same_len_short(&kv[..nl], k) & eq_same_len_short(&kv[nl..], v))
     }
 
-    #[inline(always)]
-    fn enc_sec_check_one_le64(nl_vl: u16, k: &[u8], v: &[u8], rest: &mut &[u8]) -> i8 {
-        let (nl, vl) = (k.len(), v.len());
-        if ((nl as u32) | ((vl as u32) << 8)) != (nl_vl as u32) {
-            return 0;
-        }
-        let Some((kv, tail)) = rest.split_at_checked(nl + vl) else { return -1 };
-        *rest = tail;
-        i8::from(eq_4_16(&kv[..nl], k) & eq_le64(&kv[nl..], v))
-    }
-
     #[cold]
     #[inline(never)]
     fn enc_sec_check_long(ec: &EncCache, sec: &EncSecSlot, headers: &[(&[u8], &[u8])]) -> EncHit {
@@ -1051,45 +1044,22 @@ impl HpackEncoder {
         let buf = ec.slot_buf(sec);
         let Some(mut rest) = buf.get(..sec.wire_off as usize) else { return EncHit::Miss };
         let prefix_n = n - 1;
-        if prefix_n == 8 {
-            let h8 = &headers[..8];
-            let lv8 = &sec.nl_vl_12[..8];
-            let mut len_bad = 0usize;
-            for i in 0..8 {
-                let (enl, evl) = ((lv8[i] & 0xFF) as usize, (lv8[i] >> 8) as usize);
-                len_bad |= (h8[i].0.len() ^ enl) | (h8[i].1.len() ^ evl);
-            }
-            if len_bad != 0 {
-                return Self::enc_sec_check_prefix_mismatch(ec, sec, headers, 0);
-            }
-            let mut diff = 0u64;
-            macro_rules! cmp_step {
-                ($idx:expr) => {
-                    let (k, v) = h8[$idx];
-                    let (nl, vl) = (k.len(), v.len());
-                    let Some((kv, tail)) = rest.split_at_checked(nl + vl) else { return EncHit::Miss };
-                    rest = tail;
-                    diff |= eq_4_16_diff(&kv[..nl], k) | eq_le64_diff(&kv[nl..], v);
-                };
-            }
-            cmp_step!(0);
-            cmp_step!(1);
-            cmp_step!(2);
-            cmp_step!(3);
-            cmp_step!(4);
-            cmp_step!(5);
-            cmp_step!(6);
-            cmp_step!(7);
-            if diff != 0 {
-                return Self::enc_sec_check_prefix_mismatch(ec, sec, headers, 0);
-            }
-        } else {
-            for (i, &(k, v)) in headers[..prefix_n].iter().enumerate() {
-                let r = Self::enc_sec_check_one_le64(sec.nl_vl_12[i], k, v, &mut rest);
-                if r <= 0 {
-                    return if r < 0 { EncHit::Miss } else { Self::enc_sec_check_prefix_mismatch(ec, sec, headers, i) };
-                }
-            }
+        let mut len_bad = 0usize;
+        for (&(k, v), &lnv) in headers[..prefix_n].iter().zip(&sec.nl_vl_12[..prefix_n]) {
+            len_bad |= (k.len() ^ ((lnv & 0xFF) as usize)) | (v.len() ^ ((lnv >> 8) as usize));
+        }
+        if len_bad != 0 {
+            return Self::enc_sec_check_prefix_mismatch(ec, sec, headers, 0);
+        }
+        let mut diff = 0u64;
+        for &(k, v) in &headers[..prefix_n] {
+            let (nl, vl) = (k.len(), v.len());
+            let Some((kv, tail)) = rest.split_at_checked(nl + vl) else { return EncHit::Miss };
+            rest = tail;
+            diff |= eq_4_16_diff(&kv[..nl], k) | eq_le64_diff(&kv[nl..], v);
+        }
+        if diff != 0 {
+            return Self::enc_sec_check_prefix_mismatch(ec, sec, headers, 0);
         }
         let ((lk, lv), lnv) = (headers[prefix_n], sec.nl_vl_12[prefix_n]);
         let (nl, vl) = ((lnv & 0xFF) as usize, (lnv >> 8) as usize);

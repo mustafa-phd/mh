@@ -161,10 +161,10 @@ fn eq_chunks_diff<const N: usize>(a: &[u8], b: &[u8]) -> u64 {
         return 1;
     };
     let mut diff = 0u64;
-    for (ca, cb) in fa.as_chunks::<8>().0.iter().zip(fb.as_chunks::<8>().0) {
+    for (ca, cb) in la.as_chunks::<8>().0.iter().zip(lb.as_chunks::<8>().0) {
         diff |= u64::from_ne_bytes(*ca) ^ u64::from_ne_bytes(*cb);
     }
-    for (ca, cb) in la.as_chunks::<8>().0.iter().zip(lb.as_chunks::<8>().0) {
+    for (ca, cb) in fa.as_chunks::<8>().0.iter().zip(fb.as_chunks::<8>().0) {
         diff |= u64::from_ne_bytes(*ca) ^ u64::from_ne_bytes(*cb);
     }
     diff

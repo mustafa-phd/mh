@@ -335,46 +335,43 @@ impl HeaderBlockScratch {
         Ok(found.then_some(w))
     }
 
-    /// Returns `true` if two or more `cookie` headers are present in this scratch buffer.
-    #[inline]
-    pub(crate) fn has_multiple_cookies(&self) -> bool {
-        let mut count = 0usize;
-        for (name, _) in self.iter() {
-            if name == b"cookie" {
-                count += 1;
-                if count >= 2 {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    /// Recombines multiple RFC 9113 §8.2.3 `cookie` field lines in-place into a single `"; "`-delimited `cookie` header at the first `cookie` position, returning `true` if recombination occurred.
     #[cold]
     #[inline(never)]
-    pub fn recombine_cookies(&mut self) -> bool {
-        let mut first_val: Option<&[u8]> = None;
-        let mut combined = Vec::new();
+    fn recombine_cookies_inner(&mut self, max_headers: Option<usize>, validator: Option<fn(&[u8]) -> bool>) -> Result<bool, H2Error> {
+        let mut cookie_count = 0usize;
+        let mut combined_len = 0usize;
         let mut cookie_ni = false;
         for (i, (name, value)) in self.iter().enumerate() {
             if name == b"cookie" {
+                cookie_count += 1;
                 cookie_ni |= self.is_never_indexed(i);
-                match first_val {
-                    None => first_val = Some(value),
-                    Some(first) => {
-                        if combined.is_empty() {
-                            combined.reserve(first.len().saturating_add(value.len()).saturating_add(2));
-                            combined.extend_from_slice(first);
-                        }
-                        combined.extend_from_slice(b"; ");
-                        combined.extend_from_slice(value);
-                    }
-                }
+                combined_len = combined_len.saturating_add(value.len());
             }
         }
-        if combined.is_empty() {
-            return false;
+        if cookie_count < 2 {
+            return Ok(false);
+        }
+        if let Some(max_h) = max_headers
+            && self.len() > max_h
+        {
+            return Err(H2Error::HeaderSecurity(marbhttp_header_secure::SecureError::TooLarge));
+        }
+        combined_len = combined_len.saturating_add((cookie_count - 1) * 2);
+        let mut combined = Vec::with_capacity(combined_len);
+        let mut seen_cookie = false;
+        for (name, value) in self.iter() {
+            if name == b"cookie" {
+                if let Some(check) = validator
+                    && !check(value)
+                {
+                    return Err(H2Error::InvalidHeaderValue);
+                }
+                if seen_cookie {
+                    combined.extend_from_slice(b"; ");
+                }
+                seen_cookie = true;
+                combined.extend_from_slice(value);
+            }
         }
         if self.static_key != 0 {
             self.materialize_static();
@@ -415,7 +412,20 @@ impl HeaderBlockScratch {
         (self.block_stamp, self.static_key, self.never_indexed_mask, self.slow_dirty) = (0, 0, new_ni_mask, true);
         self.set_priority_span(new_prio, new_prio_multi);
         self.reset_fast_meta();
-        true
+        Ok(true)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn recombine_cookies_validated(&mut self, max_headers: usize, is_valid_val: fn(&[u8]) -> bool) -> Result<bool, H2Error> {
+        self.recombine_cookies_inner(Some(max_headers), Some(is_valid_val))
+    }
+
+    /// Recombines multiple RFC 9113 §8.2.3 `cookie` field lines in-place into a single `"; "`-delimited `cookie` header at the first `cookie` position, returning `true` if recombination occurred.
+    #[cold]
+    #[inline(never)]
+    pub fn recombine_cookies(&mut self) -> bool {
+        self.recombine_cookies_inner(None, None).unwrap_or(false)
     }
 
     #[inline]
