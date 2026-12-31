@@ -1,5 +1,6 @@
 //! Exact CPython-compatible MT19937 PRNG (`random.Random(seed)` + `randint(0, 255)`) and fast UUID v4 generator.
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -146,6 +147,89 @@ impl Mt19937 {
     }
 }
 
+const MAX_SEED_CACHE_ENTRIES: usize = 4;
+const MAX_SEED_CACHE_BYTES: usize = 100 * 1024;
+
+struct SeedCacheEntry {
+    seed: String,
+    rng: Mt19937,
+    bytes: Vec<u8>,
+}
+
+thread_local! {
+    static SEED_CACHE: RefCell<Vec<SeedCacheEntry>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Appends `len` deterministic CPython `random.Random(seed).randint(0, 255)` bytes starting at
+/// `offset` directly into `dst`, using a bounded lock-free thread-local cache so repeated seeded
+/// `/bytes/<n>?seed=...` and `/stream-bytes/<n>?seed=...` requests run in O(1) `memcpy` time
+/// without re-seeding MT19937 or pre-zeroing `dst`. Returns `false` if `seed_str` is invalid.
+pub fn append_seeded_py_bytes_slice(seed_str: &str, offset: usize, len: usize, dst: &mut Vec<u8>) -> bool {
+    let end = match offset.checked_add(len) {
+        Some(e) => e,
+        None => return false,
+    };
+    let trimmed = seed_str.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if end > MAX_SEED_CACHE_BYTES {
+        let Some(mut rng) = Mt19937::from_decimal_seed(trimmed) else {
+            return false;
+        };
+        for _ in 0..offset {
+            let _ = rng.next_py_byte();
+        }
+        dst.reserve(len);
+        let mut buf = [0u8; 512];
+        let mut rem = len;
+        while rem > 0 {
+            let take = rem.min(buf.len());
+            rng.fill_py_bytes(&mut buf[..take]);
+            dst.extend_from_slice(&buf[..take]);
+            rem -= take;
+        }
+        return true;
+    }
+    SEED_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let pos = if let Some(idx) = cache.iter().position(|e| e.seed == trimmed) {
+            idx
+        } else {
+            let Some(rng) = Mt19937::from_decimal_seed(trimmed) else {
+                return false;
+            };
+            if cache.len() >= MAX_SEED_CACHE_ENTRIES {
+                cache.remove(0);
+            }
+            cache.push(SeedCacheEntry { seed: trimmed.to_owned(), rng, bytes: Vec::with_capacity(end.max(4096)) });
+            cache.len() - 1
+        };
+        let entry = &mut cache[pos];
+        if entry.bytes.len() < end {
+            let need = end - entry.bytes.len();
+            entry.bytes.reserve(need);
+            let mut buf = [0u8; 512];
+            let mut rem = need;
+            while rem > 0 {
+                let take = rem.min(buf.len());
+                entry.rng.fill_py_bytes(&mut buf[..take]);
+                entry.bytes.extend_from_slice(&buf[..take]);
+                rem -= take;
+            }
+        }
+        dst.extend_from_slice(&entry.bytes[offset..end]);
+        true
+    })
+}
+
+/// Appends `len` deterministic CPython `random.Random(seed).randint(0, 255)` bytes directly into
+/// `dst` using the thread-local seed cache. Returns `false` if `seed_str` is invalid.
+#[inline]
+pub fn append_seeded_py_bytes(seed_str: &str, len: usize, dst: &mut Vec<u8>) -> bool {
+    append_seeded_py_bytes_slice(seed_str, 0, len, dst)
+}
+
 static ENTROPY_COUNTER: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
 
 /// Fast splitmix64 entropy generator seeded from wall clock + atomic counter.
@@ -183,6 +267,20 @@ pub fn fill_fast_random_bytes(state: &mut u64, dst: &mut [u8]) {
         rem.copy_from_slice(&tail[..rem.len()]);
     }
     *state = s;
+}
+
+/// Appends `len` high-throughput pseudo-random bytes directly into `dst` without pre-zeroing `dst`.
+#[inline]
+pub fn append_fast_random_bytes(state: &mut u64, dst: &mut Vec<u8>, len: usize) {
+    dst.reserve(len);
+    let mut chunk = [0u8; 512];
+    let mut rem = len;
+    while rem > 0 {
+        let take = rem.min(chunk.len());
+        fill_fast_random_bytes(state, &mut chunk[..take]);
+        dst.extend_from_slice(&chunk[..take]);
+        rem -= take;
+    }
 }
 
 /// Formats an RFC 4122 v4 UUID (36 lowercase ASCII bytes) directly into `out`.
