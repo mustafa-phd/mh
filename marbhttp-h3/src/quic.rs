@@ -502,12 +502,12 @@ pub const STATUS_TOO_EARLY: u16 = 425;
 #[doc = "Returns `true` if `method` is an RFC 9110 §9.2.1 safe HTTP method permitted on `0-RTT`."]
 #[inline]
 pub fn is_safe_zero_rtt_method(method: &[u8]) -> bool {
-    matches!(method, b"GET" | b"HEAD" | b"OPTIONS" | b"TRACE")
+    marbhttp_header_secure::early_data::is_safe_method(method)
 }
 #[doc = "Returns `true` if `headers` contains an RFC 8470 §5.1 `Early-Data: 1` header field."]
 #[inline]
 pub fn has_early_data_header<'a>(headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>) -> bool {
-    headers.into_iter().any(|(n, v)| n.eq_ignore_ascii_case(EARLY_DATA_HEADER.0) && v.trim_ascii() == EARLY_DATA_HEADER.1)
+    marbhttp_header_secure::early_data::has_early_data_header(headers)
 }
 #[doc = "RFC 9000 / RFC 9001 QUIC encryption-level and anti-amplification lifecycle state machine."]
 #[derive(Clone, Debug, PartialEq, Eq)]

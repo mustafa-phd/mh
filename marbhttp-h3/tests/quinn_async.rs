@@ -1128,3 +1128,104 @@ async fn quinn_large_data_frame_streams_without_spurious_rejection_and_detects_t
 
     join_driver(s_uni).await;
 }
+
+#[tokio::test]
+async fn quinn_h3_early_data_425_and_vectored_bytes_data() {
+    use bytes::Bytes;
+    use marbhttp_h3::{EarlyDataDecision, EarlyDataPolicy, TooEarlyReason, TOO_EARLY_STATUS};
+
+    let (_c_ep, _s_ep, c_raw, s_raw) = make_quinn_pair(b"h3", false).await;
+    let cfg = H3Config::new().with_max_frame_payload_size(4096);
+    let server = QuinnH3Connection::new_server(s_raw, cfg).unwrap();
+    let client = QuinnH3Connection::new_client(c_raw, cfg).unwrap();
+
+    server.open_control_streams().await.unwrap();
+    client.open_control_streams().await.unwrap();
+    let s_uni = tokio::spawn({
+        let s = server.clone();
+        async move { s.drive_uni_streams().await }
+    });
+    let c_uni = tokio::spawn({
+        let c = client.clone();
+        async move { c.drive_uni_streams().await }
+    });
+
+    let large_body: Vec<u8> = (0..10_000).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+    let expected_body = large_body.clone();
+
+    let server_task = tokio::spawn(async move {
+        // Stream 1: POST with Early-Data: 1 -> auto-rejected with 425 Too Early.
+        let mut s1 = server.accept_request_stream().await.unwrap();
+        let Some(QuinnH3StreamFrame::RequestHeaders(req1)) = s1.recv_frame().await.unwrap() else {
+            panic!("expected RequestHeaders on stream 1");
+        };
+        assert!(req1.has_early_data_header());
+        assert_eq!(server.evaluate_early_data(&req1, false, &EarlyDataPolicy::new()), EarlyDataDecision::RejectTooEarly(TooEarlyReason::UnsafeMethod));
+        let dec1 = s1.reject_if_too_early(&req1, false, &EarlyDataPolicy::new()).await.unwrap();
+        assert_eq!(dec1, EarlyDataDecision::RejectTooEarly(TooEarlyReason::UnsafeMethod));
+
+        // Stream 2: GET with query string in simulated 0-RTT -> rejected under strict policy.
+        let mut s2 = server.accept_request_stream().await.unwrap();
+        let Some(QuinnH3StreamFrame::RequestHeaders(req2)) = s2.recv_frame().await.unwrap() else {
+            panic!("expected RequestHeaders on stream 2");
+        };
+        let dec2 = s2.reject_if_too_early(&req2, true, &EarlyDataPolicy::strict()).await.unwrap();
+        assert_eq!(dec2, EarlyDataDecision::RejectTooEarly(TooEarlyReason::QueryStringDisallowed));
+
+        // Stream 3: GET /ok with Authorization in simulated 0-RTT -> allowed under default policy, responds via send_data_bytes (> max_frame_payload_size).
+        let mut s3 = server.accept_request_stream().await.unwrap();
+        let Some(QuinnH3StreamFrame::RequestHeaders(req3)) = s3.recv_frame().await.unwrap() else {
+            panic!("expected RequestHeaders on stream 3");
+        };
+        assert!(req3.has_credentials());
+        let dec3 = s3.reject_if_too_early(&req3, true, &EarlyDataPolicy::new()).await.unwrap();
+        assert_eq!(dec3, EarlyDataDecision::AllowAndForwardHeader);
+        let cl = expected_body.len().to_string();
+        s3.send_response(&[(b":status", b"200"), (b"content-length", cl.as_bytes())], false).await.unwrap();
+        let written = s3.send_data_bytes(Bytes::from(expected_body), true).await.unwrap();
+        assert!(written > 10_000);
+    });
+
+    // Request 1: POST /orders with early-data: 1 -> expect 425 Too Early with content-length: 0.
+    let mut c1 = client.open_request_stream().await.unwrap();
+    c1.send_request(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"early.example"), (b":path", b"/orders"), (b"early-data", b"1")], true).await.unwrap();
+    let Some(QuinnH3StreamFrame::ResponseHeaders(resp1)) = c1.recv_frame().await.unwrap() else {
+        panic!("expected 425 ResponseHeaders on stream 1");
+    };
+    assert_eq!((resp1.status, resp1.content_length), (TOO_EARLY_STATUS, Some(0)));
+    if !resp1.fin {
+        assert!(c1.recv_frame().await.unwrap().is_none());
+    }
+
+    // Request 2: GET /search?q=1 -> expect 425 Too Early.
+    let mut c2 = client.open_request_stream().await.unwrap();
+    c2.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"early.example"), (b":path", b"/search?q=1")], true).await.unwrap();
+    let Some(QuinnH3StreamFrame::ResponseHeaders(resp2)) = c2.recv_frame().await.unwrap() else {
+        panic!("expected 425 ResponseHeaders on stream 2");
+    };
+    assert_eq!((resp2.status, resp2.content_length), (TOO_EARLY_STATUS, Some(0)));
+    if !resp2.fin {
+        assert!(c2.recv_frame().await.unwrap().is_none());
+    }
+
+    // Request 3: GET /ok with authorization -> expect 200 + full 10_000-byte body from send_data_bytes.
+    let mut c3 = client.open_request_stream().await.unwrap();
+    c3.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"early.example"), (b":path", b"/ok"), (b"authorization", b"Bearer tok")], true).await.unwrap();
+    let Some(QuinnH3StreamFrame::ResponseHeaders(resp3)) = c3.recv_frame().await.unwrap() else {
+        panic!("expected 200 ResponseHeaders on stream 3");
+    };
+    assert_eq!((resp3.status, resp3.content_length), (200, Some(10_000)));
+    let mut got_body = Vec::with_capacity(10_000);
+    while let Some(frame) = c3.recv_frame().await.unwrap() {
+        match frame {
+            QuinnH3StreamFrame::Data { data, .. } => got_body.extend_from_slice(&data),
+            other => panic!("unexpected frame {other:?}"),
+        }
+    }
+    assert_eq!(got_body, large_body);
+
+    server_task.await.unwrap();
+    client.close(H3ErrorCode::NoError, b"done");
+    join_driver(s_uni).await;
+    join_driver(c_uni).await;
+}

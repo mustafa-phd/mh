@@ -864,6 +864,196 @@ pub mod frame {
     pub fn encode_h3_frame<S: ByteSink + ?Sized>(frame: &H3Frame<'_>, out: &mut S) -> Result<usize, H3Error> {
         encode_h3_frame_dyn(frame, &mut as_dyn_sink(out))
     }
+
+    /// Stack-allocated HTTP/3 frame header prefix buffer (`<= 24` bytes) for zero-copy vectored output.
+    ///
+    /// Encodes the frame `Type` and `Length` varints (plus any leading varint identifier such as
+    /// `push_id` or `element_id`) onto the stack so callers can emit `(header_bytes, payload_slice)`
+    /// directly without copying large `DATA` or `HEADERS` payloads into an intermediate heap buffer.
+    ///
+    /// ```
+    /// use marbhttp_h3::frame::{encode_h3_frame, H3Frame, H3FrameHeaderBuf};
+    ///
+    /// let payload = b"zero-copy payload";
+    /// let frame = H3Frame::Data { payload };
+    /// let (hdr, body) = H3FrameHeaderBuf::for_frame(&frame).unwrap();
+    /// let mut contiguous = Vec::new();
+    /// encode_h3_frame(&frame, &mut contiguous).unwrap();
+    /// let [h, p] = hdr.as_slices(body);
+    /// assert_eq!([h, p].concat(), contiguous);
+    /// ```
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct H3FrameHeaderBuf {
+        buf: [u8; Self::MAX_LEN],
+        len: u8,
+    }
+
+    impl H3FrameHeaderBuf {
+        /// Maximum encoded prefix length in bytes (`Type` + `Length` + optional leading varint ID = `3 * 8`).
+        pub const MAX_LEN: usize = 24;
+
+        /// Encodes an [`H3FrameHeader`] (`Type` + `Length`) into a stack-allocated [`H3FrameHeaderBuf`].
+        #[inline]
+        pub fn encode_header(header: H3FrameHeader) -> Result<Self, H3Error> {
+            let mut buf = [0u8; Self::MAX_LEN];
+            let len = header.encode_into_slice(&mut buf)?;
+            Ok(Self { buf, len: len as u8 })
+        }
+
+        /// Encodes an HTTP/3 `DATA` (`0x00`) frame header for `payload_len` bytes onto the stack.
+        #[inline]
+        pub fn encode_data_header(payload_len: u64) -> Result<Self, H3Error> {
+            Self::encode_header(H3FrameHeader { frame_type: H3FrameType::Data, length: payload_len })
+        }
+
+        /// Encodes an HTTP/3 `HEADERS` (`0x01`) frame header for `encoded_len` bytes onto the stack.
+        #[inline]
+        pub fn encode_headers_header(encoded_len: u64) -> Result<Self, H3Error> {
+            Self::encode_header(H3FrameHeader { frame_type: H3FrameType::Headers, length: encoded_len })
+        }
+
+        #[inline]
+        fn encode_varint_prefixed(frame_type: H3FrameType, id: u64, tail_len: usize) -> Result<Self, H3Error> {
+            let id_len = varint_len(id).ok_or(H3Error::VarIntOverflow)?;
+            let payload_len = (id_len as u64).checked_add(tail_len as u64).ok_or(H3Error::FrameTooLarge)?;
+            let mut buf = [0u8; Self::MAX_LEN];
+            let mut pos = encode_varint(frame_type.as_u64(), &mut buf)?;
+            pos += encode_varint(payload_len, &mut buf[pos..])?;
+            pos += encode_varint(id, &mut buf[pos..])?;
+            Ok(Self { buf, len: pos as u8 })
+        }
+
+        /// Splits any typed [`H3Frame`] into a stack-allocated header prefix and its borrowed payload slice
+        /// (`no_std`-compatible, zero heap allocations, zero payload copies).
+        #[inline]
+        pub fn for_frame<'a>(frame: &H3Frame<'a>) -> Result<(Self, &'a [u8]), H3Error> {
+            match *frame {
+                H3Frame::Data { payload } => Ok((Self::encode_data_header(payload.len() as u64)?, payload)),
+                H3Frame::Headers { encoded_field_section } => Ok((Self::encode_headers_header(encoded_field_section.len() as u64)?, encoded_field_section)),
+                H3Frame::Settings { payload } => Ok((Self::encode_header(H3FrameHeader { frame_type: H3FrameType::Settings, length: payload.len() as u64 })?, payload)),
+                H3Frame::Origin { payload } => Ok((Self::encode_header(H3FrameHeader { frame_type: H3FrameType::Origin, length: payload.len() as u64 })?, payload)),
+                H3Frame::CancelPush { push_id } => Ok((Self::encode_varint_prefixed(H3FrameType::CancelPush, push_id, 0)?, &[])),
+                H3Frame::GoAway { id } => Ok((Self::encode_varint_prefixed(H3FrameType::GoAway, id, 0)?, &[])),
+                H3Frame::MaxPushId { push_id } => Ok((Self::encode_varint_prefixed(H3FrameType::MaxPushId, push_id, 0)?, &[])),
+                H3Frame::PushPromise { push_id, encoded_field_section } => Ok((Self::encode_varint_prefixed(H3FrameType::PushPromise, push_id, encoded_field_section.len())?, encoded_field_section)),
+                H3Frame::PriorityUpdateRequest { element_id, priority_field_value } => {
+                    Ok((Self::encode_varint_prefixed(H3FrameType::PriorityUpdateRequest, element_id, priority_field_value.len())?, priority_field_value))
+                }
+                H3Frame::PriorityUpdatePush { element_id, priority_field_value } => Ok((Self::encode_varint_prefixed(H3FrameType::PriorityUpdatePush, element_id, priority_field_value.len())?, priority_field_value)),
+                H3Frame::Unknown { frame_type, payload } => {
+                    bail_if!(H3FrameType::is_reserved_h2(frame_type), H3Error::FrameUnexpected);
+                    Ok((Self::encode_header(H3FrameHeader { frame_type: H3FrameType::Unknown(frame_type), length: payload.len() as u64 })?, payload))
+                }
+            }
+        }
+
+        /// Returns the encoded frame header prefix bytes.
+        #[inline(always)]
+        pub const fn as_bytes(&self) -> &[u8] {
+            self.buf.split_at(self.len as usize).0
+        }
+
+        /// Returns the encoded frame header prefix length in bytes.
+        #[inline(always)]
+        pub const fn len(&self) -> usize {
+            self.len as usize
+        }
+
+        /// Returns `true` if the encoded prefix length is zero.
+        #[inline(always)]
+        pub const fn is_empty(&self) -> bool {
+            self.len == 0
+        }
+
+        /// Returns the `[header_bytes, payload]` slice pair for `no_std` vectored writers.
+        #[inline(always)]
+        pub const fn as_slices<'a>(&'a self, payload: &'a [u8]) -> [&'a [u8]; 2] {
+            [self.as_bytes(), payload]
+        }
+
+        /// Returns the `[IoSlice(header_bytes), IoSlice(payload)]` pair for `std::io::Write::write_vectored`.
+        #[cfg(feature = "std")]
+        #[inline(always)]
+        pub fn as_io_slices<'a>(&'a self, payload: &'a [u8]) -> [std::io::IoSlice<'a>; 2] {
+            [std::io::IoSlice::new(self.as_bytes()), std::io::IoSlice::new(payload)]
+        }
+    }
+
+    impl AsRef<[u8]> for H3FrameHeaderBuf {
+        #[inline(always)]
+        fn as_ref(&self) -> &[u8] {
+            self.as_bytes()
+        }
+    }
+
+    #[cfg(feature = "std")]
+    fn write_all_io_slices<W: std::io::Write + ?Sized>(mut bufs: &mut [std::io::IoSlice<'_>], writer: &mut W) -> std::io::Result<usize> {
+        let mut total = 0usize;
+        while !bufs.is_empty() {
+            while let Some(first) = bufs.first()
+                && first.is_empty()
+            {
+                bufs = &mut bufs[1..];
+            }
+            if bufs.is_empty() {
+                break;
+            }
+            match writer.write_vectored(bufs) {
+                Ok(0) => return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "failed to write whole HTTP/3 frame")),
+                Ok(n) => {
+                    total = total.saturating_add(n);
+                    std::io::IoSlice::advance_slices(&mut bufs, n);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(total)
+    }
+
+    /// Writes a typed [`H3Frame`] to `writer` using vectored [`std::io::IoSlice`] I/O without copying
+    /// the frame payload into an intermediate buffer, returning total wire bytes written.
+    ///
+    /// ```
+    /// use marbhttp_h3::frame::{encode_h3_frame, write_h3_frame_vectored, H3Frame};
+    ///
+    /// let frame = H3Frame::Data { payload: b"vectored-body" };
+    /// let mut vectored = Vec::new();
+    /// let n = write_h3_frame_vectored(&frame, &mut vectored).unwrap();
+    /// let mut contiguous = Vec::new();
+    /// encode_h3_frame(&frame, &mut contiguous).unwrap();
+    /// assert_eq!((n, vectored), (contiguous.len(), contiguous));
+    /// ```
+    #[cfg(feature = "std")]
+    pub fn write_h3_frame_vectored<W: std::io::Write + ?Sized>(frame: &H3Frame<'_>, writer: &mut W) -> std::io::Result<usize> {
+        let (hdr, payload) = H3FrameHeaderBuf::for_frame(frame).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        let mut slices = hdr.as_io_slices(payload);
+        let active = if payload.is_empty() { &mut slices[..1] } else { &mut slices[..] };
+        write_all_io_slices(active, writer)
+    }
+
+    /// Writes a single HTTP/3 `DATA` frame whose payload is spread across `chunks` using vectored
+    /// [`std::io::IoSlice`] I/O without concatenating the payload chunks, returning total wire bytes written.
+    #[cfg(feature = "std")]
+    pub fn write_h3_data_vectored<W: std::io::Write + ?Sized>(chunks: &[std::io::IoSlice<'_>], writer: &mut W) -> std::io::Result<usize> {
+        let mut payload_len = 0u64;
+        for chunk in chunks {
+            payload_len = payload_len.checked_add(chunk.len() as u64).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, H3Error::FrameTooLarge))?;
+        }
+        let hdr = H3FrameHeaderBuf::encode_data_header(payload_len).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        if chunks.len() <= 8 {
+            let mut stack = [std::io::IoSlice::new(&[]); 9];
+            stack[0] = std::io::IoSlice::new(hdr.as_bytes());
+            for (i, chunk) in chunks.iter().enumerate() {
+                stack[i + 1] = *chunk;
+            }
+            return write_all_io_slices(&mut stack[..chunks.len() + 1], writer);
+        }
+        let mut vec = alloc::vec::Vec::with_capacity(chunks.len() + 1);
+        vec.push(std::io::IoSlice::new(hdr.as_bytes()));
+        vec.extend_from_slice(chunks);
+        write_all_io_slices(&mut vec, writer)
+    }
     impl UniStreamType {
         #[doc = "Returns `true` if this stream type is critical (`Control`, `QpackEncoder`, `QpackDecoder`)."]
         #[inline]
@@ -1219,6 +1409,10 @@ pub use conn_state::{H3PriorityScheduler, WtFlowControlState};
 pub use error::{h3_error_to_wt, wt_error_to_h3, H3Error, H3ErrorCode, H3ErrorScope, QuicTransportErrorCode, WT_ERROR_FIRST, WT_ERROR_LAST};
 pub use frame::*;
 pub use huffman::{huffman_decode, huffman_encode, huffman_encode_into, huffman_encoded_len};
+pub use marbhttp_header_secure::early_data::{
+    can_retry_after_425, is_idempotent_method, is_safe_method, EarlyData, EarlyDataDecision, EarlyDataError, EarlyDataPolicy, EarlyDataRequest, TooEarlyReason, EARLY_DATA_HEADER_NAME, TOO_EARLY_H2_H3_HEADERS,
+    TOO_EARLY_STATUS,
+};
 pub use marbhttp_header_secure::{is_forbidden_trailer_name, BoundedVecSink, ByteSink, ExtensiblePriority, Header, HeaderMap, RequestHead, ResponseHead, SecureConfig, SecureError, SinkOverflow, SliceSink, Span};
 pub use masque::*;
 pub use qlog::*;

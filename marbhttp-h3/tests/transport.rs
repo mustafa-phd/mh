@@ -579,20 +579,6 @@ fn tokio_quiche_loopback_handshake_streams_datagrams_and_close() {
     })
     .unwrap();
     assert_eq!((got_req_path.as_slice(), got_req_body.as_slice(), got_req_fin), (b"/echo".as_slice(), b"hello-quiche".as_slice(), true));
-    assert!(h.s_resp(0, &[(b":status", b"200")], Some(b"pong"), true).unwrap() > 0);
-
-    let (mut got_status, mut got_resp_body) = (0u16, Vec::new());
-    h.x_poll_c(|ev, _| match ev {
-        H3Event::Response { stream_id: 0, head, .. } => got_status = head.status,
-        H3Event::Data { stream_id: 0, data, .. } => got_resp_body.extend_from_slice(data),
-        _ => {}
-    })
-    .unwrap();
-    assert_eq!((got_status, got_resp_body.as_slice()), (200, b"pong".as_slice()));
-
-    assert_eq!((h.c_tr().send_uni_stream_fin(6, &[0x21, 0xaa, 0xbb], true), h.c_tr().send_uni_stream(10, &[0x21, 0xcc]), h.c_tr().send_uni_fin(10)), (Ok(3), Ok(2), Ok(true)));
-    h.x_poll_s(|_, _| {}).unwrap();
-    assert_eq!(h.s.tracked_uni_stream_count(), 0);
 
     assert!(h.c.send_datagram(&mut TokioQuicheTransport::new(&mut h.pair.client), 0, b"too-big-for-1b").unwrap() > 0);
     h.pair.exchange();
@@ -608,6 +594,22 @@ fn tokio_quiche_loopback_handshake_streams_datagrams_and_close() {
         })
         .unwrap();
     assert_eq!(got_dg, b"dgram-payload");
+
+    assert!(h.s_resp(0, &[(b":status", b"200")], Some(b"pong"), true).unwrap() > 0);
+
+    let (mut got_status, mut got_resp_body) = (0u16, Vec::new());
+    h.x_poll_c(|ev, _| match ev {
+        H3Event::Response { stream_id: 0, head, .. } => got_status = head.status,
+        H3Event::Data { stream_id: 0, data, .. } => got_resp_body.extend_from_slice(data),
+        _ => {}
+    })
+    .unwrap();
+    assert_eq!((got_status, got_resp_body.as_slice()), (200, b"pong".as_slice()));
+    assert_eq!(h.c.send_datagram(&mut TokioQuicheTransport::new(&mut h.pair.client), 0, b"after-close"), Err(H3Error::RequestRejected));
+
+    assert_eq!((h.c_tr().send_uni_stream_fin(6, &[0x21, 0xaa, 0xbb], true), h.c_tr().send_uni_stream(10, &[0x21, 0xcc]), h.c_tr().send_uni_fin(10)), (Ok(3), Ok(2), Ok(true)));
+    h.x_poll_s(|_, _| {}).unwrap();
+    assert_eq!(h.s.tracked_uni_stream_count(), 0);
 
     let req = req4(b"POST", b"loop.example", b"/rst");
     h.c_req(4, &req, None, false).unwrap();

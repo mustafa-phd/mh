@@ -12,18 +12,46 @@
 //! - [`QuinnH3BidiStream`] (splittable into [`QuinnH3SendStream`] and [`QuinnH3RecvStream`]) handles
 //!   sending and receiving validated `HEADERS`, `DATA`, trailers, and `1xx` informational responses
 //!   with automatic RFC 9114 error propagation and QPACK stream flushing.
+//!
+//! # Server Example
+//!
+//! ```no_run
+//! use marbhttp_h3::{EarlyDataPolicy, H3Config, QuinnH3Connection, QuinnH3Error, QuinnH3StreamFrame};
+//!
+//! async fn handle_connection(quic_conn: quinn::Connection) -> Result<(), QuinnH3Error> {
+//!     let h3 = QuinnH3Connection::new_server(quic_conn, H3Config::new())?;
+//!     h3.open_control_streams().await?;
+//!     let uni = h3.clone();
+//!     tokio::spawn(async move {
+//!         let _ = uni.drive_uni_streams().await;
+//!     });
+//!
+//!     let policy = EarlyDataPolicy::new();
+//!     while let Ok(mut stream) = h3.accept_request_stream().await {
+//!         if let Some(QuinnH3StreamFrame::RequestHeaders(req)) = stream.recv_frame().await? {
+//!             if stream.reject_if_too_early(&req, false, &policy).await?.is_rejected() {
+//!                 continue;
+//!             }
+//!             stream.send_response(&[(b":status", b"200")], false).await?;
+//!             stream.send_data(b"hello over h3", true).await?;
+//!         }
+//!     }
+//!     Ok(())
+//! }
+//! ```
 
 use crate::{
     conn::{H3Config, H3Connection, H3Event, H3Role, PeerSettings},
     conn_state::WtFcMetric,
     error::{H3Error, H3ErrorCode},
     frame::{
-        decode_webtransport_bidi_header, encode_capsule, encode_h3_datagram, encode_h3_frame, encode_webtransport_bidi_header, encode_webtransport_uni_header, h3_max_datagram_payload_size, Capsule, H3Frame,
-        H3FrameHeader, H3FrameType, H3Priority, UniStreamType, WT_BUFFERED_STREAM_REJECTED,
+        decode_webtransport_bidi_header, encode_capsule, encode_h3_datagram, encode_webtransport_bidi_header, encode_webtransport_uni_header, h3_max_datagram_payload_size, Capsule, H3FrameHeader, H3FrameHeaderBuf,
+        H3FrameType, H3Priority, UniStreamType, WT_BUFFERED_STREAM_REJECTED,
     },
     qlog::H3ConnectionStats,
     quic::ConnectionCloseFrame,
     varint::{decode_varint, varint_len, MAX_VARINT},
+    EarlyDataDecision, EarlyDataPolicy, EarlyDataRequest, TOO_EARLY_H2_H3_HEADERS,
 };
 use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec, vec::Vec};
 use bytes::Bytes;
@@ -225,6 +253,51 @@ pub struct QuinnH3RequestHeaders {
     pub headers: Vec<(Vec<u8>, Vec<u8>)>,
     /// Whether the QUIC stream carried `FIN` with this frame.
     pub fin: bool,
+}
+
+impl QuinnH3RequestHeaders {
+    /// Returns `true` if this request carries an RFC 8470 §5.1 `Early-Data: 1` header field.
+    #[inline]
+    pub fn has_early_data_header(&self) -> bool {
+        crate::quic::has_early_data_header(self.headers.iter().map(|(n, v)| (n.as_slice(), v.as_slice())))
+    }
+
+    /// Returns `true` if this request carries credential headers (`authorization`, `proxy-authorization`, or `cookie`).
+    #[inline]
+    pub fn has_credentials(&self) -> bool {
+        self.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(b"authorization") || name.eq_ignore_ascii_case(b"proxy-authorization") || name.eq_ignore_ascii_case(b"cookie"))
+    }
+
+    /// Builds an RFC 8470 [`EarlyDataRequest`] view over these decoded request headers.
+    #[inline]
+    pub fn early_data_request(&self, received_in_early_data: bool) -> EarlyDataRequest<'_> {
+        EarlyDataRequest::new(&self.method, &self.path).with_received_in_early_data(received_in_early_data).with_has_early_data_header(self.has_early_data_header()).with_has_credentials(self.has_credentials())
+    }
+
+    /// Evaluates these request headers against an RFC 8470 [`EarlyDataPolicy`].
+    ///
+    /// ```
+    /// use marbhttp_h3::{EarlyDataDecision, EarlyDataPolicy, QuinnH3RequestHeaders, TooEarlyReason};
+    ///
+    /// let req = QuinnH3RequestHeaders {
+    ///     method: b"POST".to_vec(),
+    ///     scheme: b"https".to_vec(),
+    ///     authority: b"api.example.com".to_vec(),
+    ///     path: b"/orders".to_vec(),
+    ///     protocol: None,
+    ///     content_length: Some(0),
+    ///     headers: vec![(b"early-data".to_vec(), b"1".to_vec())],
+    ///     fin: true,
+    /// };
+    /// assert_eq!(
+    ///     req.evaluate_early_data(false, &EarlyDataPolicy::new()),
+    ///     EarlyDataDecision::RejectTooEarly(TooEarlyReason::UnsafeMethod),
+    /// );
+    /// ```
+    #[inline]
+    pub fn evaluate_early_data(&self, received_in_early_data: bool, policy: &EarlyDataPolicy) -> EarlyDataDecision {
+        policy.evaluate(&self.early_data_request(received_in_early_data))
+    }
 }
 
 /// Owned, security-validated HTTP/3 response headers decoded from a bidirectional stream.
@@ -900,6 +973,35 @@ fn map_h3_event(ev: H3Event<'_>, h3: &H3Connection) -> Option<QuinnH3StreamFrame
 ///
 /// Cloning [`QuinnH3Connection`] is cheap (`Arc` clone) and allows driving peer unidirectional
 /// streams concurrently with accepting or opening bidirectional request streams.
+///
+/// # Client Example
+///
+/// ```no_run
+/// use marbhttp_h3::{H3Config, QuinnH3Connection, QuinnH3Error, QuinnH3StreamFrame};
+///
+/// async fn send_get(quic_conn: quinn::Connection) -> Result<u16, QuinnH3Error> {
+///     let h3 = QuinnH3Connection::new_client(quic_conn, H3Config::new())?;
+///     h3.open_control_streams().await?;
+///     let uni = h3.clone();
+///     tokio::spawn(async move {
+///         let _ = uni.drive_uni_streams().await;
+///     });
+///
+///     let mut stream = h3.open_request_stream().await?;
+///     stream
+///         .send_request(
+///             &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/")],
+///             true,
+///         )
+///         .await?;
+///     while let Some(frame) = stream.recv_frame().await? {
+///         if let QuinnH3StreamFrame::ResponseHeaders(resp) = frame {
+///             return Ok(resp.status);
+///         }
+///     }
+///     Err(QuinnH3Error::ClosedStream)
+/// }
+/// ```
 #[derive(Clone)]
 pub struct QuinnH3Connection {
     shared: Arc<QuinnH3Shared>,
@@ -1568,6 +1670,12 @@ impl QuinnH3Connection {
         self.encode_and_write_control(|h3, buf| h3.encode_origin(origins, buf).map(|_| ())).await
     }
 
+    /// Evaluates a decoded [`QuinnH3RequestHeaders`] against an RFC 8470 [`EarlyDataPolicy`].
+    #[inline]
+    pub fn evaluate_early_data(&self, req: &QuinnH3RequestHeaders, received_in_early_data: bool, policy: &EarlyDataPolicy) -> EarlyDataDecision {
+        req.evaluate_early_data(received_in_early_data, policy)
+    }
+
     /// Immediately closes the underlying QUIC connection with an RFC 9114 [`H3ErrorCode`] and reason phrase.
     pub fn close(&self, code: H3ErrorCode, reason: &[u8]) {
         self.shared.close_with_h3_code(code, reason);
@@ -1580,6 +1688,23 @@ impl QuinnH3Connection {
 }
 
 /// Async bidirectional HTTP/3 stream wrapping a `quinn` `(SendStream, RecvStream)` pair.
+///
+/// ```no_run
+/// use bytes::Bytes;
+/// use marbhttp_h3::{EarlyDataPolicy, QuinnH3BidiStream, QuinnH3Error, QuinnH3StreamFrame};
+///
+/// async fn respond(mut stream: QuinnH3BidiStream, received_in_0rtt: bool) -> Result<(), QuinnH3Error> {
+///     if let Some(QuinnH3StreamFrame::RequestHeaders(req)) = stream.recv_frame().await? {
+///         if stream.reject_if_too_early(&req, received_in_0rtt, &EarlyDataPolicy::strict()).await?.is_rejected() {
+///             return Ok(());
+///         }
+///         let (mut send, _recv) = stream.split();
+///         send.send_headers(&[(b":status", b"200")], false).await?;
+///         send.send_data_bytes(Bytes::from_static(b"ok"), true).await?;
+///     }
+///     Ok(())
+/// }
+/// ```
 pub struct QuinnH3BidiStream {
     send: QuinnH3SendStream,
     recv: QuinnH3RecvStream,
@@ -1629,9 +1754,31 @@ impl QuinnH3BidiStream {
         self.send.send_headers(headers, fin).await
     }
 
-    /// Encodes and sends an HTTP/3 `DATA` frame, optionally finishing the send side (`fin = true`).
+    /// Encodes and sends an HTTP/3 `DATA` frame without copying `payload` into an intermediate heap buffer,
+    /// optionally finishing the send side (`fin = true`).
     pub async fn send_data(&mut self, payload: &[u8], fin: bool) -> Result<usize, QuinnH3Error> {
         self.send.send_data(payload, fin).await
+    }
+
+    /// Encodes and sends an HTTP/3 `DATA` frame from a [`Bytes`] payload using vectored zero-copy chunks,
+    /// optionally finishing the send side (`fin = true`).
+    pub async fn send_data_bytes(&mut self, payload: Bytes, fin: bool) -> Result<usize, QuinnH3Error> {
+        self.send.send_data_bytes(payload, fin).await
+    }
+
+    /// Sends an RFC 8470 §5.2 `425 Too Early` response (`:status: 425`, `content-length: 0`) and finishes the send side.
+    pub async fn send_too_early(&mut self) -> Result<usize, QuinnH3Error> {
+        self.send.send_too_early().await
+    }
+
+    /// Evaluates `req` against `policy`; if rejected with `425 Too Early`, sends the RFC 8470 §5.2 response
+    /// with `FIN` automatically and returns the [`EarlyDataDecision`].
+    pub async fn reject_if_too_early(&mut self, req: &QuinnH3RequestHeaders, received_in_early_data: bool, policy: &EarlyDataPolicy) -> Result<EarlyDataDecision, QuinnH3Error> {
+        let decision = req.evaluate_early_data(received_in_early_data, policy);
+        if decision.is_rejected() {
+            self.send.send_too_early().await?;
+        }
+        Ok(decision)
     }
 
     /// Encodes and sends an HTTP/3 trailing `HEADERS` frame and finishes the send side.
@@ -1715,6 +1862,17 @@ impl QuinnH3SendStream {
         Ok(())
     }
 
+    async fn write_all_chunks_checked(&mut self, chunks: &mut [Bytes]) -> Result<(), QuinnH3Error> {
+        if let Err(err) = self.send.write_all_chunks(chunks).await {
+            if let quinn::WriteError::Stopped(code) = err {
+                self.shared.lock_h3().on_stream_stop_sending(self.stream_id, H3ErrorCode::from_u64(code.into_inner()));
+            }
+            self.release_if_recv_done();
+            return Err(QuinnH3Error::Write(err));
+        }
+        Ok(())
+    }
+
     /// Returns the numeric QUIC stream ID.
     #[inline]
     pub fn stream_id(&self) -> u64 {
@@ -1743,20 +1901,66 @@ impl QuinnH3SendStream {
         Ok(wire.len())
     }
 
-    /// Encodes and writes an HTTP/3 `DATA` frame, optionally finishing the stream.
+    /// Encodes and writes an HTTP/3 `DATA` frame without copying `payload` into an intermediate heap buffer,
+    /// auto-chunking to `max_frame_payload_size` and optionally finishing the stream.
     pub async fn send_data(&mut self, payload: &[u8], fin: bool) -> Result<usize, QuinnH3Error> {
-        let wire = {
-            let h3 = self.shared.lock_h3();
-            let mut wire = Vec::with_capacity(payload.len().saturating_add(FRAME_HEADER_OVERHEAD));
-            h3.encode_data(payload, &mut wire)?;
-            wire
-        };
-        self.write_all_checked(&wire).await?;
+        let max = self.shared.lock_h3().check_data_frame_limit()?;
+        let mut total = 0usize;
+        if payload.is_empty() {
+            let hdr = H3FrameHeaderBuf::encode_data_header(0)?;
+            self.write_all_checked(hdr.as_bytes()).await?;
+            total = hdr.len();
+        } else {
+            if max == 0 {
+                return Err(QuinnH3Error::H3(H3Error::FrameTooLarge));
+            }
+            for chunk in payload.chunks(max) {
+                let hdr = H3FrameHeaderBuf::encode_data_header(chunk.len() as u64)?;
+                self.write_all_checked(hdr.as_bytes()).await?;
+                self.write_all_checked(chunk).await?;
+                total = total.saturating_add(hdr.len()).saturating_add(chunk.len());
+            }
+        }
         if fin {
             self.send.finish()?;
             self.flags.fetch_or(STREAM_FLAG_SEND_DONE, Ordering::AcqRel);
         }
-        Ok(wire.len())
+        Ok(total)
+    }
+
+    /// Encodes and writes an HTTP/3 `DATA` frame from a [`Bytes`] payload using vectored zero-copy chunks
+    /// (`quinn::SendStream::write_all_chunks`), auto-chunking to `max_frame_payload_size`.
+    pub async fn send_data_bytes(&mut self, mut payload: Bytes, fin: bool) -> Result<usize, QuinnH3Error> {
+        let max = self.shared.lock_h3().check_data_frame_limit()?;
+        let mut total = 0usize;
+        if payload.is_empty() {
+            let hdr = H3FrameHeaderBuf::encode_data_header(0)?;
+            self.write_all_checked(hdr.as_bytes()).await?;
+            total = hdr.len();
+        } else {
+            if max == 0 {
+                return Err(QuinnH3Error::H3(H3Error::FrameTooLarge));
+            }
+            while !payload.is_empty() {
+                let take = payload.len().min(max);
+                let chunk = payload.split_to(take);
+                let hdr = H3FrameHeaderBuf::encode_data_header(chunk.len() as u64)?;
+                let hdr_len = hdr.len();
+                let mut bufs = [Bytes::copy_from_slice(hdr.as_bytes()), chunk];
+                self.write_all_chunks_checked(&mut bufs).await?;
+                total = total.saturating_add(hdr_len).saturating_add(take);
+            }
+        }
+        if fin {
+            self.send.finish()?;
+            self.flags.fetch_or(STREAM_FLAG_SEND_DONE, Ordering::AcqRel);
+        }
+        Ok(total)
+    }
+
+    /// Sends an RFC 8470 §5.2 `425 Too Early` response (`:status: 425`, `content-length: 0`) and finishes the send stream.
+    pub async fn send_too_early(&mut self) -> Result<usize, QuinnH3Error> {
+        self.send_headers(&TOO_EARLY_H2_H3_HEADERS, true).await
     }
 
     /// Encodes and writes an HTTP/3 trailing `HEADERS` frame and finishes the stream.
@@ -1789,14 +1993,17 @@ impl QuinnH3SendStream {
         }
         let mut cap_bytes = Vec::with_capacity(32);
         encode_capsule(capsule, &mut cap_bytes)?;
-        let mut wire = Vec::with_capacity(cap_bytes.len().saturating_add(FRAME_HEADER_OVERHEAD));
-        encode_h3_frame(&H3Frame::Data { payload: &cap_bytes }, &mut wire)?;
-        self.write_all_checked(&wire).await?;
+        let hdr = H3FrameHeaderBuf::encode_data_header(cap_bytes.len() as u64)?;
+        let total = hdr.len().saturating_add(cap_bytes.len());
+        self.write_all_checked(hdr.as_bytes()).await?;
+        if !cap_bytes.is_empty() {
+            self.write_all_checked(&cap_bytes).await?;
+        }
         if fin {
             self.send.finish()?;
             self.flags.fetch_or(STREAM_FLAG_SEND_DONE, Ordering::AcqRel);
         }
-        Ok(wire.len())
+        Ok(total)
     }
 
     /// Finishes the send stream (`FIN`).

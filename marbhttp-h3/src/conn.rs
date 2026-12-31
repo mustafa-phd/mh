@@ -1818,6 +1818,12 @@ impl H3Connection {
     pub fn poll_unblocked(&mut self) -> Option<Result<H3Event<'static>, H3Error>> {
         self.poll_unblocked_with_stream().map(|(_, res)| res)
     }
+    #[cfg(feature = "quinn")]
+    #[inline]
+    pub(crate) fn check_data_frame_limit(&self) -> Result<usize, H3Error> {
+        self.ensure_open()?;
+        Ok(self.config.max_frame_payload_size)
+    }
     #[doc = "Encodes `payload` into one or more bounded `DATA` frames (auto-chunked to `max_frame_payload_size`) into any [`ByteSink`]."]
     #[inline]
     pub fn encode_data<S: ByteSink + ?Sized>(&self, payload: &[u8], out: &mut S) -> Result<usize, H3Error> {
@@ -1989,6 +1995,20 @@ impl H3Connection {
     pub fn is_early_data_request(&self, level: EncryptionLevel) -> bool {
         level == EncryptionLevel::ZeroRtt || crate::quic::has_early_data_header(self.scratch.iter())
     }
+    #[doc = "Builds an RFC 8470 [`crate::EarlyDataRequest`] from the most recently decoded request (`head` at `level`), inspecting `Early-Data: 1` and credential headers (`authorization`, `proxy-authorization`, `cookie`)."]
+    #[inline]
+    pub fn early_data_request<'a>(&'a self, level: EncryptionLevel, head: &H3RequestHead) -> crate::EarlyDataRequest<'a> {
+        let method = head.method(&self.scratch);
+        let target = head.path(&self.scratch).unwrap_or(b"");
+        let has_early_data_header = crate::quic::has_early_data_header(self.scratch.iter());
+        let has_credentials = self.scratch.iter().any(|(name, _)| name.eq_ignore_ascii_case(b"authorization") || name.eq_ignore_ascii_case(b"proxy-authorization") || name.eq_ignore_ascii_case(b"cookie"));
+        crate::EarlyDataRequest::new(method, target).with_received_in_early_data(level == EncryptionLevel::ZeroRtt).with_has_early_data_header(has_early_data_header).with_has_credentials(has_credentials)
+    }
+    #[doc = "Evaluates the most recently decoded request (`head` at `level`) against an RFC 8470 [`crate::EarlyDataPolicy`], returning an [`crate::EarlyDataDecision`]."]
+    #[inline]
+    pub fn evaluate_early_data(&self, level: EncryptionLevel, head: &H3RequestHead, policy: &crate::EarlyDataPolicy) -> crate::EarlyDataDecision {
+        policy.evaluate(&self.early_data_request(level, head))
+    }
     #[doc = "Returns `true` if the most recently decoded request (`head` at `level`) should be rejected with HTTP `425 Too Early` (RFC 8470 §5.2) under the connection's [`ZeroRttPolicy`]."]
     #[inline]
     pub fn should_reject_too_early(&self, level: EncryptionLevel, head: &H3RequestHead) -> bool {
@@ -1996,10 +2016,10 @@ impl H3Connection {
         let has_ed = crate::quic::has_early_data_header(self.scratch.iter());
         self.lifecycle.should_reject_too_early(level, method, has_ed)
     }
-    #[doc = "Encodes an RFC 8470 §5.2 `425 Too Early` HTTP/3 `HEADERS` frame on `stream_id` into `out`."]
+    #[doc = "Encodes an RFC 8470 §5.2 `425 Too Early` HTTP/3 `HEADERS` frame (`:status: 425`, `content-length: 0`) on `stream_id` into `out`."]
     #[inline]
     pub fn encode_too_early_response<S: ByteSink + ?Sized>(&mut self, stream_id: u64, out: &mut S) -> Result<usize, H3Error> {
-        self.encode_headers(stream_id, &[(b":status", b"425")], out, None)
+        self.encode_headers(stream_id, &crate::TOO_EARLY_H2_H3_HEADERS, out, None)
     }
     #[doc = "Alias for [`Self::encode_headers`] (parallel to `marbhttp-h2`'s `H2Connection::send_request` and `H2Connection::send_response`)."]
     #[inline]
@@ -2072,6 +2092,9 @@ impl H3Connection {
             ext.remove_capsule_reader(id);
             if let Some(v) = ext.wt_bidi_streams.remove(id) {
                 ext.remove_wt_child(v & MAX_VARINT, id);
+            }
+            if self.config.role == H3Role::Client {
+                ext.active_datagram_streams.remove(id);
             }
         }
     }
