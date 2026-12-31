@@ -47,7 +47,7 @@ macro_rules! define_binary_http_validate { (@core $proto:literal, $req_head:iden
                 #[doc = "Returns the slice of regular (non-pseudo) header spans from `scratch`."] #[inline] pub fn regular_headers<'a>(&self, sc: &'a $scratch) -> &'a [$crate::Header] { &sc.headers()[self.regular_start..self.header_count] }
                 #[doc = "Returns the [`RequestMethod`] category for response-framing rules."] #[inline] pub fn request_method(&self, sc: &$scratch) -> $crate::binary_http::RequestMethod { $crate::binary_http::RequestMethod::from_bytes(self.method(sc)) }
                 #[doc = "Returns the binary HTTP body [`Framing`] corresponding to this validated request."] #[inline] pub const fn framing(&self) -> $crate::binary_http::Framing { match self.content_length { Some(cl) => $crate::binary_http::Framing::ContentLength(cl), None => $crate::binary_http::Framing::StreamDelimited } }
-                #[doc = "Serializes this validated request head into an HTTP/1.1 request wire block."] pub fn write_http1(&self, sc: &$scratch, out: &mut (impl $crate::ByteSink + ?Sized)) -> Result<(), $err> { if self.protocol.is_some() { return Err(<$err>::InvalidPseudoHeader); } $crate::binary_http::write_http1_request(self.method, self.authority, self.path, self.host, self.regular_headers(sc), sc.buffer(), out).map_err(map_err) }
+                #[doc = "Serializes this validated request head into an HTTP/1.1 request wire block."] pub fn write_http1(&self, sc: &$scratch, out: &mut (impl $crate::ByteSink + ?Sized)) -> Result<(), $err> { if self.protocol.is_some() { return Err(<$err>::InvalidPseudoHeader); } $crate::binary_http::_write_http1_request_trusted(self.method, self.authority, self.path, self.host, self.regular_headers(sc), sc.buffer(), out).map_err(map_err) }
                 #[doc = "Translates this validated request to HTTP/1.1 wire bytes in any [`ByteSink`] and verifies it with `marbhttp-header-secure`."] pub fn to_verified_http1_into(&self, sc: &$scratch, cfg: &$crate::SecureConfig, out: &mut (impl $crate::ByteSink + ?Sized)) -> Result<$crate::SecureOutcome, $err> { if self.protocol.is_some() { return Err(<$err>::InvalidPseudoHeader); } $crate::binary_http::write_verified_http1_request((self.method, self.authority, self.path, self.host), self.regular_headers(sc), sc.buffer(), cfg, out).map_err(map_err) }
                 #[doc = "Translates this validated request to HTTP/1.1 wire bytes and verifies it with `marbhttp-header-secure`."] pub fn to_verified_http1(&self, sc: &$scratch, cfg: &$crate::SecureConfig, out: &mut alloc::vec::Vec<u8>) -> Result<$crate::SecureOutcome, $err> { self.to_verified_http1_into(sc, cfg, out) } }
             #[doc = concat!("Validated ", $proto, " response head with spans indexing into the associated scratch buffer.")] #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,7 +55,7 @@ macro_rules! define_binary_http_validate { (@core $proto:literal, $req_head:iden
             impl From<$crate::binary_http::BinaryResponseHead> for $resp_head { #[inline(always)] fn from(h: $crate::binary_http::BinaryResponseHead) -> Self { Self { status: h.status, content_length: h.content_length, regular_start: h.regular_start, header_count: h.header_count } } }
             impl $resp_head { #[doc = "Returns the slice of regular (non-pseudo) header spans from `scratch`."] #[inline] pub fn regular_headers<'a>(&self, sc: &'a $scratch) -> &'a [$crate::Header] { &sc.headers()[self.regular_start..self.header_count] }
                 #[doc = "Returns the binary HTTP body [`Framing`] for this response given the originating [`RequestMethod`]."] #[inline] pub const fn framing(&self, method: $crate::binary_http::RequestMethod) -> $crate::binary_http::Framing { $crate::binary_http::response_framing(self.status, self.content_length, method) }
-                #[doc = "Serializes this validated response head into an HTTP/1.1 response wire block."] pub fn write_http1(&self, sc: &$scratch, out: &mut (impl $crate::ByteSink + ?Sized)) -> Result<(), $err> { $crate::binary_http::write_http1_response(self.status, self.regular_headers(sc), sc.buffer(), out).map_err(map_err) } }
+                #[doc = "Serializes this validated response head into an HTTP/1.1 response wire block."] pub fn write_http1(&self, sc: &$scratch, out: &mut (impl $crate::ByteSink + ?Sized)) -> Result<(), $err> { $crate::binary_http::_write_http1_response_trusted(self.status, self.regular_headers(sc), sc.buffer(), out).map_err(map_err) } }
             #[doc = concat!("Validates a decoded ", $proto, " response header block against RFC and `marbhttp-header-secure` security policies.")] #[inline] pub fn $resp_fn(sc: &$scratch, cfg: &$crate::SecureConfig) -> Result<$resp_head, $err> { $crate::binary_http::validate_response::<$static_masks>(sc.headers(), sc.buffer(), $masks_expr(sc), cfg).map($resp_head::from).map_err(map_err) }
             #[doc = concat!("Validates a decoded ", $proto, " trailing header block.")] #[inline] pub fn $tr_fn(sc: &$scratch, cfg: &$crate::SecureConfig) -> Result<(), $err> { $crate::binary_http::validate_trailers::<$static_masks>(sc.headers(), sc.buffer(), $masks_expr(sc), cfg).map_err(map_err) }
         }; ($proto:literal, $req_head:ident, $resp_head:ident, $scratch:ty, $err:ty, $static_masks:expr, $check_path:expr, _, $resp_fn:ident, $tr_fn:ident, $masks_expr:expr) => {
@@ -1090,9 +1090,20 @@ fn validate_trailer_allowlist_large<'a>(first: &'a [u8], allowed: &[&[u8]], next
     #[cfg(feature = "alloc")]
     {
         let cap = allowed.len().saturating_mul(2).next_power_of_two().max(TRAILER_ALLOW_STACK_CAP);
-        let mut tab = alloc::vec![0usize; cap];
-        build_trailer_allow_table(allowed, seed, &mut tab);
-        check_trailer_allow_table(first, allowed, seed, &tab, &[], next_name)
+        let mut tab = crate::arena::IndexTable::with_capacity(cap, seed);
+        for (i, &name) in allowed.iter().enumerate() {
+            let h = _swar::hash_bytes_wy::<true>(name, seed);
+            let _ = tab.insert(h, i, |idx| eq_ascii_ci_fast(allowed[idx], name));
+        }
+        let mut cur = first;
+        loop {
+            let h = _swar::hash_bytes_wy::<true>(cur, seed);
+            bail_if!(tab.find(h, |idx| eq_ascii_ci_fast(allowed[idx], cur)).is_none(), BinaryHttpError::ForbiddenHeader);
+            let Some(next) = next_name()? else {
+                return Ok(());
+            };
+            cur = next;
+        }
     }
     #[cfg(not(feature = "alloc"))]
     {
@@ -1553,7 +1564,7 @@ struct H1BlockMeta {
     expect_100: bool,
 }
 #[inline(never)]
-fn write_http1_block(
+fn write_http1_block<const TRUSTED: bool>(
     (prefix, prefix_len): (&[&[u8]], usize), headers: &[Header], buf: &[u8], (forbid_cl, synth_host): (bool, Option<Span>), (max_hosts, expect_host): (usize, Option<&[u8]>), cfg: Option<&SecureConfig>,
     out: &mut dyn ByteSink,
 ) -> Result<H1BlockMeta, BinaryHttpError> {
@@ -1572,28 +1583,19 @@ fn write_http1_block(
             (prefix_len, 0usize, 0usize, Span::default(), usize::MAX, 0usize, None::<u64>, None::<(usize, usize)>, false);
         for (idx, h) in headers.iter().enumerate() {
             let (name, val) = (span_bytes(buf, h.name)?, span_bytes(buf, h.value)?);
-            if let Some(c) = cfg {
-                bail_if!(name.len() > c.max_name || val.len() > c.max_value, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
-            }
-            if !lower_name_fast_ok(name) {
-                validate_h1_name_slow(name, cfg.map(|c| c.strict_no_underscores))?;
-            }
-            bail_if!(is_forbidden_regular(name, val), BinaryHttpError::ForbiddenHeader);
-            validate_value_syntax(val)?;
-            let mut is_cookie = false;
-            match (name.len(), name[0]) {
-                (4, b'h') if name == b"host" => {
-                    hosts += 1;
-                    bail_if!(hosts > max_hosts, BinaryHttpError::HeaderSecurity(SecureError::DuplicateHost));
-                    if expect_host != Some(val) {
-                        bail_if!(!host_valid_outlined(val), BinaryHttpError::HeaderSecurity(SecureError::MalformedHost));
-                        if let Some(exp) = expect_host {
-                            bail_if!(!eq_ascii_ci_fast(val, exp), BinaryHttpError::HeaderSecurity(SecureError::HostAuthorityMismatch));
-                        }
-                    }
-                    host_pos = Some((nc_total + 6, val.len()));
+            if !TRUSTED {
+                if let Some(c) = cfg {
+                    bail_if!(name.len() > c.max_name || val.len() > c.max_value, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
                 }
-                (6, b'c') if name == b"cookie" => {
+                if !lower_name_fast_ok(name) {
+                    validate_h1_name_slow(name, cfg.map(|c| c.strict_no_underscores))?;
+                }
+                bail_if!(is_forbidden_regular(name, val), BinaryHttpError::ForbiddenHeader);
+                validate_value_syntax(val)?;
+            }
+            let mut is_cookie = false;
+            if TRUSTED {
+                if name.len() == 6 && name == b"cookie" {
                     is_cookie = true;
                     if cookies == 0 {
                         first_cookie = h.value;
@@ -1603,37 +1605,63 @@ fn write_http1_block(
                     cookies += 1;
                     cookie_vlen = cookie_vlen.checked_add(val.len()).ok_or(BinaryHttpError::BufferTooSmall)?;
                 }
-                (6, b'e') if name == b"expect" => {
-                    if eq_ascii_ci_fast(val, b"100-continue") {
-                        expect_100 = true;
+            } else {
+                match (name.len(), name[0]) {
+                    (4, b'h') if name == b"host" => {
+                        hosts += 1;
+                        bail_if!(hosts > max_hosts, BinaryHttpError::HeaderSecurity(SecureError::DuplicateHost));
+                        if expect_host != Some(val) {
+                            bail_if!(!host_valid_outlined(val), BinaryHttpError::HeaderSecurity(SecureError::MalformedHost));
+                            if let Some(exp) = expect_host {
+                                bail_if!(!eq_ascii_ci_fast(val, exp), BinaryHttpError::HeaderSecurity(SecureError::HostAuthorityMismatch));
+                            }
+                        }
+                        host_pos = Some((nc_total + 6, val.len()));
                     }
-                }
-                (14, b'c') if name == b"content-length" => {
-                    bail_if!(forbid_cl, BinaryHttpError::HeaderSecurity(SecureError::UnexpectedBody));
-                    bail_if!(cl_val.is_some(), BinaryHttpError::HeaderSecurity(SecureError::DuplicateContentLength));
-                    let cl = parse_content_length(val).ok_or(BinaryHttpError::HeaderSecurity(SecureError::MalformedContentLength))?;
-                    if let Some(c) = cfg {
-                        bail_if!(cl > c.max_content_length, BinaryHttpError::HeaderSecurity(SecureError::ContentLengthTooLarge));
+                    (6, b'c') if name == b"cookie" => {
+                        is_cookie = true;
+                        if cookies == 0 {
+                            first_cookie = h.value;
+                        } else if second_cookie_idx == usize::MAX {
+                            second_cookie_idx = idx;
+                        }
+                        cookies += 1;
+                        cookie_vlen = cookie_vlen.checked_add(val.len()).ok_or(BinaryHttpError::BufferTooSmall)?;
                     }
-                    cl_val = Some(cl);
+                    (6, b'e') if name == b"expect" => {
+                        if eq_ascii_ci_fast(val, b"100-continue") {
+                            expect_100 = true;
+                        }
+                    }
+                    (14, b'c') if name == b"content-length" => {
+                        bail_if!(forbid_cl, BinaryHttpError::HeaderSecurity(SecureError::UnexpectedBody));
+                        bail_if!(cl_val.is_some(), BinaryHttpError::HeaderSecurity(SecureError::DuplicateContentLength));
+                        let cl = parse_content_length(val).ok_or(BinaryHttpError::HeaderSecurity(SecureError::MalformedContentLength))?;
+                        if let Some(c) = cfg {
+                            bail_if!(cl > c.max_content_length, BinaryHttpError::HeaderSecurity(SecureError::ContentLengthTooLarge));
+                        }
+                        cl_val = Some(cl);
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
             if !is_cookie {
                 let step = crate::http1_encode::hdr_wire_step(name.len(), val.len()).ok_or(BinaryHttpError::BufferTooSmall)?;
                 nc_total = nc_total.checked_add(step).ok_or(BinaryHttpError::BufferTooSmall)?;
-                if let Some(c) = cfg {
+                if !TRUSTED && let Some(c) = cfg {
                     bail_if!(nc_total.saturating_add(2) > c.max_head, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
                 }
                 st.push_hdr(name, val, step)?;
             }
         }
-        bail_if!(expect_host.is_some() && hosts == 0, BinaryHttpError::HeaderSecurity(SecureError::MissingHost));
+        if !TRUSTED {
+            bail_if!(expect_host.is_some() && hosts == 0, BinaryHttpError::HeaderSecurity(SecureError::MissingHost));
+        }
         let joined_cookie_val = if cookies > 0 { cookie_vlen.checked_add(2 * (cookies - 1)).ok_or(BinaryHttpError::BufferTooSmall)? } else { 0 };
         let cookie_line_len = if cookies > 0 { joined_cookie_val.checked_add(10).ok_or(BinaryHttpError::BufferTooSmall)? } else { 0 };
         let exact_total = nc_total.checked_add(cookie_line_len).and_then(|n| n.checked_add(2)).ok_or(BinaryHttpError::BufferTooSmall)?;
         let emitted_count = headers.len() + usize::from(synth_host.is_some()) - cookies.saturating_sub(1);
-        if let Some(c) = cfg {
+        if !TRUSTED && let Some(c) = cfg {
             bail_if!(emitted_count > c.max_headers || exact_total > c.max_head || (cookies > 1 && joined_cookie_val > c.max_value), BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
         }
         if cookies > 0 {
@@ -1653,36 +1681,43 @@ fn write_http1_block(
     Ok(meta)
 }
 #[inline(never)]
-fn write_http1_request_inner(
+fn write_http1_request_inner<const TRUSTED: bool>(
     (method, authority, path, host): (Span, Option<Span>, Option<Span>, Option<Span>), regular: &[Header], buf: &[u8], cfg: Option<&SecureConfig>, out: &mut dyn ByteSink,
 ) -> Result<SecureOutcome, BinaryHttpError> {
     let m = span_bytes(buf, method)?;
-    if let Some(c) = cfg {
-        crate::validate::validate_method_slice(m, c)?;
-    } else if !is_standard_method(m) {
-        bail_if!(m.is_empty() || !crate::tchar_name_valid(m), BinaryHttpError::HeaderSecurity(SecureError::MalformedMethod));
+    if !TRUSTED {
+        if let Some(c) = cfg {
+            crate::validate::validate_method_slice(m, c)?;
+        } else if !is_standard_method(m) {
+            bail_if!(m.is_empty() || !crate::tchar_name_valid(m), BinaryHttpError::HeaderSecurity(SecureError::MalformedMethod));
+        }
     }
     let is_connect = m == b"CONNECT";
     let target = if is_connect {
         bail_if!(path.is_some(), BinaryHttpError::InvalidPseudoHeader);
         let auth = span_bytes(buf, authority.ok_or(BinaryHttpError::InvalidPseudoHeader)?)?;
-        bail_if!(!host_valid_outlined(auth) || !has_non_empty_port(auth), BinaryHttpError::HeaderSecurity(SecureError::MalformedHost));
+        if !TRUSTED {
+            bail_if!(!host_valid_outlined(auth) || !has_non_empty_port(auth), BinaryHttpError::HeaderSecurity(SecureError::MalformedHost));
+        }
         auth
     } else {
         let t = span_bytes(buf, path.ok_or(BinaryHttpError::InvalidPseudoHeader)?)?;
-        bail_if!(t.is_empty(), BinaryHttpError::HeaderSecurity(SecureError::MalformedRequestTarget));
-        let tmp_cfg;
-        let pcfg = match cfg {
-            Some(c) => c,
-            None => {
-                tmp_cfg = SecureConfig { max_target: usize::MAX, allow_browser_target: false, ..SecureConfig::default() };
-                &tmp_cfg
-            }
-        };
-        path_valid_provenance(t, m, false, pcfg)?;
+        if !TRUSTED {
+            bail_if!(t.is_empty(), BinaryHttpError::HeaderSecurity(SecureError::MalformedRequestTarget));
+            let tmp_cfg;
+            let pcfg = match cfg {
+                Some(c) => c,
+                None => {
+                    tmp_cfg = SecureConfig { max_target: usize::MAX, allow_browser_target: false, ..SecureConfig::default() };
+                    &tmp_cfg
+                }
+            };
+            path_valid_provenance(t, m, false, pcfg)?;
+        }
         t
     };
-    if let Some(c) = cfg
+    if !TRUSTED
+        && let Some(c) = cfg
         && is_connect
     {
         bail_if!(target.len() > c.max_target, BinaryHttpError::HeaderSecurity(SecureError::TargetTooLarge));
@@ -1693,7 +1728,9 @@ fn write_http1_request_inner(
             Some(_) if is_connect => Some(target),
             Some(a) => {
                 let ab = span_bytes(buf, a)?;
-                bail_if!(!host_valid_outlined(ab), BinaryHttpError::HeaderSecurity(SecureError::MalformedHost));
+                if !TRUSTED {
+                    bail_if!(!host_valid_outlined(ab), BinaryHttpError::HeaderSecurity(SecureError::MalformedHost));
+                }
                 Some(ab)
             }
             None => None,
@@ -1701,14 +1738,14 @@ fn write_http1_request_inner(
     );
     let (prefix_arr, prefix_cnt, prefix_len, synth_host, host_rule) = match (host, auth_val) {
         (None, Some(auth)) => {
-            if let Some(c) = cfg {
+            if !TRUSTED && let Some(c) = cfg {
                 bail_if!(4 > c.max_name || auth.len() > c.max_value, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
             }
             ([m, b" ", target, b" HTTP/1.1\r\nhost: ", auth, b"\r\n"], 6usize, base_len + 8 + auth.len(), Some(Span { off: (base_len + 6) as u32, len: auth.len() as u32 }), (0usize, None))
         }
         (Some(h), auth_opt) => {
             let hb = span_bytes(buf, h)?;
-            if auth_opt != Some(hb) {
+            if !TRUSTED && auth_opt != Some(hb) {
                 bail_if!(!host_valid_outlined(hb), BinaryHttpError::HeaderSecurity(SecureError::MalformedHost));
                 if let Some(ab) = auth_opt {
                     bail_if!(!eq_ascii_ci_fast(ab, hb), BinaryHttpError::HeaderSecurity(SecureError::HostAuthorityMismatch));
@@ -1718,7 +1755,7 @@ fn write_http1_request_inner(
         }
         (None, None) => return Err(BinaryHttpError::HeaderSecurity(SecureError::MissingHost)),
     };
-    let meta = write_http1_block((&prefix_arr[..prefix_cnt], prefix_len), regular, buf, (is_connect, synth_host), host_rule, cfg, out)?;
+    let meta = write_http1_block::<TRUSTED>((&prefix_arr[..prefix_cnt], prefix_len), regular, buf, (is_connect, synth_host), host_rule, cfg, out)?;
     Ok(SecureOutcome::_from_meta(
         meta.exact_total,
         Span { off: 0, len: m.len() as u32 },
@@ -1739,14 +1776,19 @@ fn write_http1_request_inner(
 #[doc = "Serializes a validated binary HTTP request head into an HTTP/1.1 request wire block."]
 #[inline(always)]
 pub fn write_http1_request<S: ByteSink + ?Sized>(method: Span, authority: Option<Span>, path: Option<Span>, host: Option<Span>, regular: &[Header], buf: &[u8], out: &mut S) -> Result<(), BinaryHttpError> {
-    write_http1_request_inner((method, authority, path, host), regular, buf, None, &mut crate::sink::DynSinkRef(out)).map(|_| ())
+    write_http1_request_inner::<false>((method, authority, path, host), regular, buf, None, &mut crate::sink::DynSinkRef(out)).map(|_| ())
+}
+#[doc(hidden)]
+#[inline(always)]
+pub fn _write_http1_request_trusted<S: ByteSink + ?Sized>(method: Span, authority: Option<Span>, path: Option<Span>, host: Option<Span>, regular: &[Header], buf: &[u8], out: &mut S) -> Result<(), BinaryHttpError> {
+    write_http1_request_inner::<true>((method, authority, path, host), regular, buf, None, &mut crate::sink::DynSinkRef(out)).map(|_| ())
 }
 #[doc = "Serializes a validated binary HTTP request head into an HTTP/1.1 wire block and validates it against `cfg` in a single pass without wire re-parsing."]
 #[inline(always)]
 pub fn write_verified_http1_request<S: ByteSink + ?Sized>(
     spans: (Span, Option<Span>, Option<Span>, Option<Span>), regular: &[Header], buf: &[u8], cfg: &SecureConfig, out: &mut S,
 ) -> Result<SecureOutcome, BinaryHttpError> {
-    write_http1_request_inner(spans, regular, buf, Some(cfg), &mut crate::sink::DynSinkRef(out))
+    write_http1_request_inner::<false>(spans, regular, buf, Some(cfg), &mut crate::sink::DynSinkRef(out))
 }
 #[doc = "Serializes a [`BinaryRequestHead`] into an HTTP/1.1 request wire block, explicitly rejecting Extended `CONNECT`."]
 #[inline(always)]
@@ -1759,7 +1801,14 @@ pub fn write_http1_request_head<S: ByteSink + ?Sized>(head: &BinaryRequestHead, 
 pub fn write_http1_response<S: ByteSink + ?Sized>(status: u16, regular: &[Header], buf: &[u8], out: &mut S) -> Result<(), BinaryHttpError> {
     bail_if!(!(100..=599).contains(&status) || status == 101, BinaryHttpError::InvalidPseudoHeader);
     let head = http1_status_prefix(status);
-    write_http1_block((&[head.as_slice(), b"\r\n"], head.len() + 2), regular, buf, (status < 200 || status == 204, None), (usize::MAX, None), None, &mut crate::sink::DynSinkRef(out)).map(|_| ())
+    write_http1_block::<false>((&[head.as_slice(), b"\r\n"], head.len() + 2), regular, buf, (status < 200 || status == 204, None), (usize::MAX, None), None, &mut crate::sink::DynSinkRef(out)).map(|_| ())
+}
+#[doc(hidden)]
+#[inline(always)]
+pub fn _write_http1_response_trusted<S: ByteSink + ?Sized>(status: u16, regular: &[Header], buf: &[u8], out: &mut S) -> Result<(), BinaryHttpError> {
+    bail_if!(!(100..=599).contains(&status) || status == 101, BinaryHttpError::InvalidPseudoHeader);
+    let head = http1_status_prefix(status);
+    write_http1_block::<true>((&[head.as_slice(), b"\r\n"], head.len() + 2), regular, buf, (status < 200 || status == 204, None), (usize::MAX, None), None, &mut crate::sink::DynSinkRef(out)).map(|_| ())
 }
 
 /// Regular-header flag bit in static table metadata.

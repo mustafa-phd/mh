@@ -442,7 +442,10 @@ impl<C: StreamCodec> StreamCodec for BoundedDecoder<C> {
     }
 }
 
-static CRC32_TABLES: [[u32; 256]; 8] = {
+#[repr(C, align(64))]
+pub(crate) struct Aligned64<T>(pub(crate) T);
+
+static CRC32_TABLES: Aligned64<[[u32; 256]; 8]> = {
     let mut tables = [[0u32; 256]; 8];
     let mut i = 0usize;
     while i < 256 {
@@ -465,7 +468,7 @@ static CRC32_TABLES: [[u32; 256]; 8] = {
         }
         t += 1;
     }
-    tables
+    Aligned64(tables)
 };
 
 const fn gf2_matrix_times_const(mat: &[u32; 32], mut vec: u32) -> u32 {
@@ -491,7 +494,7 @@ const fn gf2_matrix_square(mat: &[u32; 32]) -> [u32; 32] {
     out
 }
 
-static CRC32_COMBINE_512_NIB: [[u32; 16]; 8] = {
+static CRC32_COMBINE_512_NIB: Aligned64<[[u32; 16]; 8]> = {
     let mut m = [0u32; 32];
     m[0] = 0xEDB8_8320;
     let mut row = 1u32;
@@ -517,36 +520,39 @@ static CRC32_COMBINE_512_NIB: [[u32; 16]; 8] = {
         }
         nib += 1;
     }
-    lut
+    Aligned64(lut)
 };
 
 #[inline(always)]
 fn crc32_fold_512(vec: u32) -> u32 {
-    CRC32_COMBINE_512_NIB[0][(vec & 0xF) as usize]
-        ^ CRC32_COMBINE_512_NIB[1][((vec >> 4) & 0xF) as usize]
-        ^ CRC32_COMBINE_512_NIB[2][((vec >> 8) & 0xF) as usize]
-        ^ CRC32_COMBINE_512_NIB[3][((vec >> 12) & 0xF) as usize]
-        ^ CRC32_COMBINE_512_NIB[4][((vec >> 16) & 0xF) as usize]
-        ^ CRC32_COMBINE_512_NIB[5][((vec >> 20) & 0xF) as usize]
-        ^ CRC32_COMBINE_512_NIB[6][((vec >> 24) & 0xF) as usize]
-        ^ CRC32_COMBINE_512_NIB[7][(vec >> 28) as usize]
+    let lut = &CRC32_COMBINE_512_NIB.0;
+    lut[0][(vec & 0xF) as usize]
+        ^ lut[1][((vec >> 4) & 0xF) as usize]
+        ^ lut[2][((vec >> 8) & 0xF) as usize]
+        ^ lut[3][((vec >> 12) & 0xF) as usize]
+        ^ lut[4][((vec >> 16) & 0xF) as usize]
+        ^ lut[5][((vec >> 20) & 0xF) as usize]
+        ^ lut[6][((vec >> 24) & 0xF) as usize]
+        ^ lut[7][(vec >> 28) as usize]
 }
 
 #[inline(always)]
 fn crc32_step4(c: u32, ch: [u8; 4]) -> u32 {
+    let t = &CRC32_TABLES.0;
     let w = c ^ u32::from_le_bytes(ch);
-    CRC32_TABLES[3][(w & 0xFF) as usize] ^ CRC32_TABLES[2][((w >> 8) & 0xFF) as usize] ^ CRC32_TABLES[1][((w >> 16) & 0xFF) as usize] ^ CRC32_TABLES[0][(w >> 24) as usize]
+    t[3][(w & 0xFF) as usize] ^ t[2][((w >> 8) & 0xFF) as usize] ^ t[1][((w >> 16) & 0xFF) as usize] ^ t[0][(w >> 24) as usize]
 }
 
 #[inline(always)]
 fn crc32_step8(c: u32, ch: [u8; 8]) -> u32 {
+    let t = &CRC32_TABLES.0;
     let lo = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]) ^ c;
     let hi = u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]);
-    ((CRC32_TABLES[7][(lo & 0xFF) as usize] ^ CRC32_TABLES[6][((lo >> 8) & 0xFF) as usize]) ^ (CRC32_TABLES[5][((lo >> 16) & 0xFF) as usize] ^ CRC32_TABLES[4][(lo >> 24) as usize]))
-        ^ ((CRC32_TABLES[3][(hi & 0xFF) as usize] ^ CRC32_TABLES[2][((hi >> 8) & 0xFF) as usize]) ^ (CRC32_TABLES[1][((hi >> 16) & 0xFF) as usize] ^ CRC32_TABLES[0][(hi >> 24) as usize]))
+    ((t[7][(lo & 0xFF) as usize] ^ t[6][((lo >> 8) & 0xFF) as usize]) ^ (t[5][((lo >> 16) & 0xFF) as usize] ^ t[4][(lo >> 24) as usize]))
+        ^ ((t[3][(hi & 0xFF) as usize] ^ t[2][((hi >> 8) & 0xFF) as usize]) ^ (t[1][((hi >> 16) & 0xFF) as usize] ^ t[0][(hi >> 24) as usize]))
 }
 
-/// Updates a running ISO 3309 / RFC 1952 IEEE CRC-32 checksum (pass `0` initially) using 4-way parallel slice-by-8 lookup with O(1) GF(2) folding.
+/// Updates a running ISO 3309 / RFC 1952 IEEE CRC-32 checksum (pass `0` initially) using 4-way parallel slicing-by-8 lookup with O(1) GF(2) folding.
 #[inline]
 pub fn crc32_update(crc: u32, data: &[u8]) -> u32 {
     let mut c = !crc;
@@ -573,16 +579,17 @@ pub fn crc32_update(crc: u32, data: &[u8]) -> u32 {
     for &ch in chunks4 {
         c = crc32_step4(c, ch);
     }
+    let t0 = &CRC32_TABLES.0[0];
     for &b in tail {
-        c = CRC32_TABLES[0][((c ^ u32::from(b)) & 0xFF) as usize] ^ (c >> 8);
+        c = t0[((c ^ u32::from(b)) & 0xFF) as usize] ^ (c >> 8);
     }
     !c
 }
 
-static ADLER_W64: [u32; 64] = [
+static ADLER_W64: Aligned64<[u32; 64]> = Aligned64([
     64, 63, 62, 61, 60, 59, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49, 48, 47, 46, 45, 44, 43, 42, 41, 40, 39, 38, 37, 36, 35, 34, 33, 32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11,
     10, 9, 8, 7, 6, 5, 4, 3, 2, 1,
-];
+]);
 
 /// Updates a running RFC 1950 Adler-32 checksum (pass `1` initially) using auto-vectorized 64-byte column-sum blocks.
 #[inline]
@@ -606,7 +613,7 @@ pub fn adler32_update(adler: u32, data: &[u8]) -> u32 {
                 s1 = s1.wrapping_add(u32::from(sum_b));
             }
             let mut sum_w = 0u32;
-            for (&cs, &w) in col_sum.iter().zip(&ADLER_W64) {
+            for (&cs, &w) in col_sum.iter().zip(&ADLER_W64.0) {
                 sum_w = sum_w.wrapping_add(u32::from(cs) * w);
             }
             s2 = s2.wrapping_add(s2_blocks << 6).wrapping_add(sum_w);
@@ -634,14 +641,14 @@ static DIST_EXTRA: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7
 static CL_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
 
 #[cfg(feature = "alloc")]
-static REV8: [u8; 256] = {
+static REV8: Aligned64<[u8; 256]> = {
     let mut t = [0u8; 256];
     let mut i = 0usize;
     while i < 256 {
         t[i] = (i as u8).reverse_bits();
         i += 1;
     }
-    t
+    Aligned64(t)
 };
 
 #[cfg(feature = "alloc")]
@@ -650,22 +657,22 @@ const fn bit_rev_u16(v: u16, bits: u8) -> u16 {
     if bits == 0 {
         0
     } else if bits <= 8 {
-        (REV8[(v & 0xFF) as usize] as u16) >> (8 - bits)
+        (REV8.0[(v & 0xFF) as usize] as u16) >> (8 - bits)
     } else {
-        let rev16 = ((REV8[(v & 0xFF) as usize] as u16) << 8) | (REV8[(v >> 8) as usize] as u16);
+        let rev16 = ((REV8.0[(v & 0xFF) as usize] as u16) << 8) | (REV8.0[(v >> 8) as usize] as u16);
         rev16 >> (16 - bits)
     }
 }
 
 #[cfg(feature = "alloc")]
-static FIXED_DIST_LUT: [u8; 32] = {
+static FIXED_DIST_LUT: Aligned64<[u8; 32]> = {
     let mut t = [0u8; 32];
     let mut i = 0usize;
     while i < 32 {
         t[i] = bit_rev_u16(i as u16, 5) as u8;
         i += 1;
     }
-    t
+    Aligned64(t)
 };
 
 /// RFC 1952 gzip header metadata fields (`MTIME`, `XFL`, `OS`, `FEXTRA`, `FNAME`, `FCOMMENT`, `FHCRC`).
@@ -935,7 +942,7 @@ struct OneshotLz77State {
 }
 
 #[cfg(feature = "alloc")]
-#[inline(always)]
+#[inline]
 fn oneshot_lz77_scan_window<const MAX_MISS_SHIFT: usize, const CHECK_REP0: bool>(
     input: &[u8], base: usize, scan_end: usize, st: &mut OneshotLz77State, htab: &mut [u16; 1024], on_match: &mut impl FnMut(usize, usize, usize, usize) -> usize,
 ) {
@@ -1227,23 +1234,98 @@ impl<const HASH_BITS: usize, const PREV_SIZE: usize, const MAX_DIST: usize, cons
     }
 }
 
+#[cfg(feature = "alloc")]
+trait BitOut {
+    fn push_byte(&mut self, b: u8);
+    fn push_slice(&mut self, s: &[u8]);
+    fn reserve_extra(&mut self, extra: usize);
+}
+
+#[cfg(feature = "alloc")]
+impl BitOut for alloc::vec::Vec<u8> {
+    #[inline(always)]
+    fn push_byte(&mut self, b: u8) {
+        self.push(b);
+    }
+    #[inline(always)]
+    fn push_slice(&mut self, s: &[u8]) {
+        self.extend_from_slice(s);
+    }
+    #[inline(always)]
+    fn reserve_extra(&mut self, extra: usize) {
+        self.reserve(extra);
+    }
+}
+
+#[cfg(feature = "alloc")]
+struct SliceOrVecOut<'a> {
+    dst: &'a mut [u8],
+    pos: usize,
+    overflow: &'a mut alloc::vec::Vec<u8>,
+}
+
+#[cfg(feature = "alloc")]
+impl<'a> SliceOrVecOut<'a> {
+    #[inline(always)]
+    fn new(dst: &'a mut [u8], overflow: &'a mut alloc::vec::Vec<u8>) -> Self {
+        Self { dst, pos: 0, overflow }
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl BitOut for SliceOrVecOut<'_> {
+    #[inline(always)]
+    fn push_byte(&mut self, b: u8) {
+        if self.overflow.is_empty() && self.pos < self.dst.len() {
+            self.dst[self.pos] = b;
+            self.pos += 1;
+        } else {
+            self.overflow.push(b);
+        }
+    }
+    #[inline(always)]
+    fn push_slice(&mut self, s: &[u8]) {
+        if self.overflow.is_empty() {
+            let avail = self.dst.len() - self.pos;
+            if s.len() <= avail {
+                self.dst[self.pos..self.pos + s.len()].copy_from_slice(s);
+                self.pos += s.len();
+                return;
+            }
+            if avail > 0 {
+                self.dst[self.pos..self.pos + avail].copy_from_slice(&s[..avail]);
+                self.pos += avail;
+                self.overflow.extend_from_slice(&s[avail..]);
+                return;
+            }
+        }
+        self.overflow.extend_from_slice(s);
+    }
+    #[inline(always)]
+    fn reserve_extra(&mut self, extra: usize) {
+        if !self.overflow.is_empty() || extra > self.dst.len() - self.pos {
+            self.overflow.reserve(extra.saturating_sub(self.dst.len() - self.pos));
+        }
+    }
+}
+
 /// Shared LSB-first bit-writer used by DEFLATE, Zstandard, and Brotli encoders.
 #[cfg(feature = "alloc")]
-struct LsbBitWriter<'a> {
-    out: &'a mut alloc::vec::Vec<u8>,
+struct LsbBitWriter<'a, W: BitOut = alloc::vec::Vec<u8>> {
+    out: &'a mut W,
     bit_buf: u64,
     bit_len: u8,
 }
 
 #[cfg(feature = "alloc")]
-impl<'a> LsbBitWriter<'a> {
+impl<'a, W: BitOut> LsbBitWriter<'a, W> {
     #[inline(always)]
-    fn new(out: &'a mut alloc::vec::Vec<u8>) -> Self {
+    fn new(out: &'a mut W) -> Self {
         Self { out, bit_buf: 0, bit_len: 0 }
     }
 
     #[inline(always)]
-    fn from_parts(out: &'a mut alloc::vec::Vec<u8>, bit_buf: u64, bit_len: u8) -> Self {
+    fn from_parts(out: &'a mut W, bit_buf: u64, bit_len: u8) -> Self {
         Self { out, bit_buf, bit_len }
     }
 
@@ -1253,7 +1335,7 @@ impl<'a> LsbBitWriter<'a> {
         self.bit_buf |= u64::from(bits) << self.bit_len;
         self.bit_len += nbits;
         if self.bit_len >= 32 {
-            self.out.extend_from_slice(&(self.bit_buf as u32).to_le_bytes());
+            self.out.push_slice(&(self.bit_buf as u32).to_le_bytes());
             self.bit_buf >>= 32;
             self.bit_len -= 32;
         }
@@ -1269,7 +1351,7 @@ impl<'a> LsbBitWriter<'a> {
         self.bit_buf |= (u64::from(val) & mask) << self.bit_len;
         self.bit_len += nbits;
         if self.bit_len >= 32 {
-            self.out.extend_from_slice(&(self.bit_buf as u32).to_le_bytes());
+            self.out.push_slice(&(self.bit_buf as u32).to_le_bytes());
             self.bit_buf >>= 32;
             self.bit_len -= 32;
         }
@@ -1279,7 +1361,7 @@ impl<'a> LsbBitWriter<'a> {
     #[inline(always)]
     fn flush_bytes(&mut self) {
         while self.bit_len >= 8 {
-            self.out.push((self.bit_buf & 0xFF) as u8);
+            self.out.push_byte((self.bit_buf & 0xFF) as u8);
             self.bit_buf >>= 8;
             self.bit_len -= 8;
         }
@@ -1290,7 +1372,7 @@ impl<'a> LsbBitWriter<'a> {
     fn align_zero(&mut self) {
         self.flush_bytes();
         if self.bit_len > 0 {
-            self.out.push((self.bit_buf & 0xFF) as u8);
+            self.out.push_byte((self.bit_buf & 0xFF) as u8);
             self.bit_buf = 0;
             self.bit_len = 0;
         }
@@ -1302,7 +1384,7 @@ impl<'a> LsbBitWriter<'a> {
         self.put_bits_fast(1, 1);
         self.flush_bytes();
         if self.bit_len > 0 {
-            self.out.push((self.bit_buf & 0xFF) as u8);
+            self.out.push_byte((self.bit_buf & 0xFF) as u8);
         }
     }
 
@@ -1643,7 +1725,7 @@ mod inflate {
         }
     }
 
-    static FIXED_LIT_FAST: [u16; FIXED_LIT_SIZE] = {
+    static FIXED_LIT_FAST: super::Aligned64<[u16; FIXED_LIT_SIZE]> = {
         let mut fast = [0u16; FIXED_LIT_SIZE];
         let mut sym = 0usize;
         while sym < 288 {
@@ -1665,32 +1747,32 @@ mod inflate {
             }
             sym += 1;
         }
-        fast
+        super::Aligned64(fast)
     };
 
     #[inline(always)]
     fn decode_fixed_lit(bits: u64, nbits: u8) -> Option<(u16, u8)> {
-        let entry = FIXED_LIT_FAST[(bits & FIXED_LIT_MASK) as usize];
+        let entry = FIXED_LIT_FAST.0[(bits & FIXED_LIT_MASK) as usize];
         let len = (entry >> 9) as u8;
         (nbits >= len).then_some((entry & 0x1FF, len))
     }
 
     #[inline(always)]
     fn decode_fixed_dist(bits: u64, nbits: u8) -> Option<(u16, u8)> {
-        (nbits >= 5).then_some((u16::from(FIXED_DIST_LUT[(bits & 31) as usize]), 5))
+        (nbits >= 5).then_some((u16::from(FIXED_DIST_LUT.0[(bits & 31) as usize]), 5))
     }
 
     #[derive(Clone, Debug)]
     struct HuffTable<const MAX_SYMS: usize, const FAST_BITS: usize, const FAST_SIZE: usize, const SUB_CAP: usize> {
-        fast: [u16; FAST_SIZE],
-        sub: [u16; SUB_CAP],
+        fast: Box<[u16]>,
+        sub: Box<[u16]>,
         fast_mask: u64,
         max_bits: u8,
     }
 
     impl<const MAX_SYMS: usize, const FAST_BITS: usize, const FAST_SIZE: usize, const SUB_CAP: usize> HuffTable<MAX_SYMS, FAST_BITS, FAST_SIZE, SUB_CAP> {
-        const fn empty() -> Self {
-            Self { fast: [0; FAST_SIZE], sub: [0; SUB_CAP], fast_mask: 0, max_bits: 0 }
+        fn empty() -> Self {
+            Self { fast: alloc::vec![0u16; FAST_SIZE].into_boxed_slice(), sub: alloc::vec![0u16; SUB_CAP].into_boxed_slice(), fast_mask: 0, max_bits: 0 }
         }
 
         #[inline(always)]
@@ -1865,7 +1947,7 @@ mod inflate {
     }
 
     impl DynTables {
-        const fn new() -> Self {
+        fn new() -> Self {
             Self { lit: HuffTable::empty(), dist: HuffTable::empty(), cl: HuffTable::empty(), cl_lens: [0; 19], code_lens: [0; 320] }
         }
     }
@@ -2155,7 +2237,7 @@ mod inflate {
                                 let _ = Self::refill_fast64(input, &mut ip, &mut bits, &mut nbits);
                             }
                             let (sym, bu) = if FIXED {
-                                let entry = FIXED_LIT_FAST[(bits & FIXED_LIT_MASK) as usize];
+                                let entry = FIXED_LIT_FAST.0[(bits & FIXED_LIT_MASK) as usize];
                                 (entry & 0x1FF, (entry >> 9) as u8)
                             } else if let Some(t) = dt {
                                 t.lit.decode_fast_with_mask(bits, lit_mask)?
@@ -2173,7 +2255,7 @@ mod inflate {
                                         break;
                                     }
                                     let e2 = if FIXED {
-                                        FIXED_LIT_FAST[(bits & FIXED_LIT_MASK) as usize]
+                                        FIXED_LIT_FAST.0[(bits & FIXED_LIT_MASK) as usize]
                                     } else if let Some(t) = dt {
                                         t.lit.fast[((bits & lit_mask) as usize) & (LIT_FAST_SIZE - 1)]
                                     } else {
@@ -2201,7 +2283,7 @@ mod inflate {
                                     nbits -= le;
                                 }
                                 let (dsym, dbu) = if FIXED {
-                                    (u16::from(FIXED_DIST_LUT[(bits & 31) as usize]), 5u8)
+                                    (u16::from(FIXED_DIST_LUT.0[(bits & 31) as usize]), 5u8)
                                 } else if let Some(t) = dt {
                                     t.dist.decode_fast_with_mask(bits, dist_mask)?
                                 } else {
@@ -2241,7 +2323,7 @@ mod inflate {
                         }
                         let (saved_bits, saved_nbits) = (bits, nbits);
                         let (sym, bu) = if FIXED {
-                            let entry = FIXED_LIT_FAST[(bits & FIXED_LIT_MASK) as usize];
+                            let entry = FIXED_LIT_FAST.0[(bits & FIXED_LIT_MASK) as usize];
                             (entry & 0x1FF, (entry >> 9) as u8)
                         } else if let Some(t) = dt {
                             t.lit.decode_fast(bits)?
@@ -2272,7 +2354,7 @@ mod inflate {
                                 nbits -= le;
                             }
                             let (dsym, dbu) = if FIXED {
-                                (u16::from(FIXED_DIST_LUT[(bits & 31) as usize]), 5u8)
+                                (u16::from(FIXED_DIST_LUT.0[(bits & 31) as usize]), 5u8)
                             } else if let Some(t) = dt {
                                 t.dist.decode_fast(bits)?
                             } else {
@@ -3353,14 +3435,7 @@ mod inflate {
                         self.flush_pending = false;
                     }
                     if fp.produced > 0 {
-                        let data = if fp.produced >= out_cap / 2 {
-                            let mut buf = core::mem::take(&mut self.scratch);
-                            buf.truncate(fp.produced);
-                            buf
-                        } else {
-                            self.scratch[..fp.produced].to_vec()
-                        };
-                        return Ok(Some(BodyFrame::Data(data)));
+                        return Ok(Some(BodyFrame::Data(self.scratch[..fp.produced].to_vec())));
                     }
                     if !fp.finished {
                         return Err(self.fail(CE::UnexpectedEof));
@@ -3403,7 +3478,7 @@ mod inflate {
                     self.flush_pending = !fp.finished;
                 }
                 if produced > 0 {
-                    let data = if self.codec_done || produced >= out_cap / 2 {
+                    let data = if self.codec_done && produced >= out_cap / 2 {
                         let mut buf = core::mem::take(&mut self.scratch);
                         buf.truncate(produced);
                         buf
@@ -4092,7 +4167,7 @@ mod deflate {
     }
 
     #[inline(always)]
-    fn put_bits(out: &mut Vec<u8>, bit_buf: &mut u64, bit_len: &mut u8, bits: u32, nbits: u8) {
+    fn put_bits<W: super::BitOut>(out: &mut W, bit_buf: &mut u64, bit_len: &mut u8, bits: u32, nbits: u8) {
         let mut bw = LsbBitWriter::from_parts(out, *bit_buf, *bit_len);
         bw.put_bits_fast(bits, nbits);
         (*bit_buf, *bit_len) = bw.into_parts();
@@ -4159,11 +4234,11 @@ mod deflate {
     }
 
     #[inline(always)]
-    fn push_stored_payload(out: &mut Vec<u8>, raw: &[u8]) {
+    fn push_stored_payload<W: super::BitOut>(out: &mut W, raw: &[u8]) {
         let len16 = raw.len() as u16;
-        out.extend_from_slice(&len16.to_le_bytes());
-        out.extend_from_slice(&(!len16).to_le_bytes());
-        out.extend_from_slice(raw);
+        out.push_slice(&len16.to_le_bytes());
+        out.push_slice(&(!len16).to_le_bytes());
+        out.push_slice(raw);
     }
 
     /// Compression level for [`DeflateEncoder`], [`ZlibEncoder`], and [`GzipEncoder`].
@@ -4377,7 +4452,7 @@ mod deflate {
     }
 
     #[inline(always)]
-    fn flush_bit_buf(out: &mut Vec<u8>, bit_buf: &mut u64, bit_len: &mut u8) {
+    fn flush_bit_buf<W: super::BitOut>(out: &mut W, bit_buf: &mut u64, bit_len: &mut u8) {
         let mut bw = LsbBitWriter::from_parts(out, *bit_buf, *bit_len);
         bw.align_zero();
         (*bit_buf, *bit_len) = bw.into_parts();
@@ -4560,7 +4635,7 @@ mod deflate {
             }
         }
 
-        fn emit_tokens(bw: &mut LsbBitWriter<'_>, tokens: &[u16], (lit_codes, lit_lens): (&[u16; 286], &[u8; 286]), dist_table: Option<(&[u16; 30], &[u8; 30])>) {
+        fn emit_tokens<W: super::BitOut>(bw: &mut LsbBitWriter<'_, W>, tokens: &[u16], (lit_codes, lit_lens): (&[u16; 286], &[u8; 286]), dist_table: Option<(&[u16; 30], &[u8; 30])>) {
             let mut i = 0usize;
             while i < tokens.len() {
                 let t = tokens[i];
@@ -4581,7 +4656,7 @@ mod deflate {
                     let didx = dist_code_index(dist);
                     let (dcode, dlen) = match dist_table {
                         Some((dist_codes, dist_lens)) => (u32::from(dist_codes[didx]), dist_lens[didx]),
-                        None => (u32::from(FIXED_DIST_LUT[didx]), 5),
+                        None => (u32::from(FIXED_DIST_LUT.0[didx]), 5),
                     };
                     let dextra = DIST_EXTRA[didx];
                     let dbits = dcode | (((dist - usize::from(DIST_BASE[didx])) as u32) << dlen);
@@ -4592,7 +4667,7 @@ mod deflate {
         }
 
         #[inline(never)]
-        fn try_write_dynamic_block(out_buf: &mut Vec<u8>, bit_buf: &mut u64, bit_len: &mut u8, tokens: &[u16], freqs: &BlockFreqsBuf, min_other_bits: u64, is_final: bool) -> bool {
+        fn try_write_dynamic_block<W: super::BitOut>(out_buf: &mut W, bit_buf: &mut u64, bit_len: &mut u8, tokens: &[u16], freqs: &BlockFreqsBuf, min_other_bits: u64, is_final: bool) -> bool {
             let (lit_freq, dist_freq) = (&freqs.lit, &freqs.dist);
             let mut lens = [0u8; 316];
             build_huff_lengths::<286>(lit_freq, 15, &mut lens[..286]);
@@ -4659,7 +4734,7 @@ mod deflate {
             if dyn_bits >= min_other_bits {
                 return false;
             }
-            out_buf.reserve((dyn_bits as usize / 8) + 16);
+            out_buf.reserve_extra((dyn_bits as usize / 8) + 16);
             let mut lit_codes = [0u16; 286];
             let mut dist_codes = [0u16; 30];
             let mut cl_codes = [0u16; 19];
@@ -4688,7 +4763,7 @@ mod deflate {
             true
         }
 
-        fn write_block(out_buf: &mut Vec<u8>, bit_buf: &mut u64, bit_len: &mut u8, tokens: &[u16], raw: &[u8], freqs: &BlockFreqsBuf, is_final: bool) {
+        fn write_block<W: super::BitOut>(out_buf: &mut W, bit_buf: &mut u64, bit_len: &mut u8, tokens: &[u16], raw: &[u8], freqs: &BlockFreqsBuf, is_final: bool) {
             let (lit_freq, extra_bits, match_count) = (&freqs.lit, freqs.extra_bits, freqs.match_count);
             let raw_len = raw.len();
             let fixed_bits = 3u64 + extra_bits + weighted_bits(lit_freq, &FIXED_LITLEN.1) + (match_count as u64) * 5;
@@ -4707,7 +4782,7 @@ mod deflate {
             }
 
             let best_bits = stored_bits.min(fixed_bits);
-            out_buf.reserve((best_bits as usize / 8) + 16);
+            out_buf.reserve_extra((best_bits as usize / 8) + 16);
             let fin_bit = u32::from(is_final);
 
             if stored_bits <= fixed_bits {
@@ -4785,7 +4860,7 @@ mod deflate {
             true
         }
 
-        fn encode_oneshot(&mut self, input: &[u8]) {
+        fn encode_oneshot(&mut self, input: &[u8], dst: &mut [u8]) -> usize {
             let end = input.len();
             let hash_bits: u32 = match end {
                 ..=512 => 8,
@@ -4809,16 +4884,17 @@ mod deflate {
             let tok_cap = end.min(TOK_CAP) + 2;
             let mut tables_ready = false;
             let (mut pos, mut misses) = (0usize, 0usize);
+            let mut sink = super::SliceOrVecOut::new(dst, &mut self.out_buf);
 
             while pos < end {
                 let block_start = pos;
                 let raw_limit = (block_start + MAX_STORED_BLOCK).min(end);
                 if Self::is_incompressible_block(&input[block_start..raw_limit]) {
                     let is_final = raw_limit == end;
-                    self.out_buf.reserve((raw_limit - block_start) + 8);
-                    put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, u32::from(is_final), 3);
-                    flush_bit_buf(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len);
-                    push_stored_payload(&mut self.out_buf, &input[block_start..raw_limit]);
+                    super::BitOut::reserve_extra(&mut sink, (raw_limit - block_start) + 8);
+                    put_bits(&mut sink, &mut self.bit_buf, &mut self.bit_len, u32::from(is_final), 3);
+                    flush_bit_buf(&mut sink, &mut self.bit_buf, &mut self.bit_len);
+                    push_stored_payload(&mut sink, &input[block_start..raw_limit]);
                     pos = raw_limit;
                     if is_final {
                         self.finished_encoding = true;
@@ -4854,18 +4930,19 @@ mod deflate {
                 };
                 let is_final = pos == end;
                 if is_fast && freqs.match_count == 0 && (pos - block_start) >= 128 && (pos - block_start) <= MAX_STORED_BLOCK {
-                    put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, u32::from(is_final), 3);
-                    flush_bit_buf(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len);
-                    push_stored_payload(&mut self.out_buf, &input[block_start..pos]);
+                    put_bits(&mut sink, &mut self.bit_buf, &mut self.bit_len, u32::from(is_final), 3);
+                    flush_bit_buf(&mut sink, &mut self.bit_buf, &mut self.bit_len);
+                    push_stored_payload(&mut sink, &input[block_start..pos]);
                 } else {
                     freqs.lit[256] = 1;
-                    Self::write_block(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, &tokens[..tok_len], &input[block_start..pos], freqs, is_final);
+                    Self::write_block(&mut sink, &mut self.bit_buf, &mut self.bit_len, &tokens[..tok_len], &input[block_start..pos], freqs, is_final);
                 }
                 if is_final {
-                    flush_bit_buf(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len);
+                    flush_bit_buf(&mut sink, &mut self.bit_buf, &mut self.bit_len);
                     self.finished_encoding = true;
                 }
             }
+            sink.pos
         }
 
         #[inline]
@@ -5003,8 +5080,13 @@ mod deflate {
             }
 
             if self.end == 0 && self.pos == 0 && is_eof && input.len() <= (u32::MAX as usize) - 1024 && (input.len() <= 65_536 || output.len() >= input.len() / 2) {
-                self.encode_oneshot(input);
-                return Ok(self.finish_drain(output, out_pos, input.len()));
+                let written = self.encode_oneshot(input, &mut output[out_pos..]);
+                out_pos += written;
+                let finished = self.finished_encoding && self.out_pos == self.out_buf.len();
+                if finished {
+                    self.done = true;
+                }
+                return Ok(CodecProgress { consumed: input.len(), produced: out_pos, finished });
             }
 
             self.ensure_lz77_tables(output.len().max(input.len() / 2 + 1024));
@@ -5988,6 +6070,45 @@ mod rfc9842 {
         }
     }
 
+    macro_rules! impl_delegate_stream_codec {
+        ($ty:ident, sync_flush) => {
+            impl StreamCodec for $ty {
+                #[inline]
+                fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
+                    self.inner.process(input, output, is_eof)
+                }
+                #[inline]
+                fn sync_flush(&mut self, output: &mut [u8]) -> Result<CodecProgress, CE> {
+                    self.inner.sync_flush(output)
+                }
+                #[inline(always)]
+                fn is_finished(&self) -> bool {
+                    self.inner.is_finished()
+                }
+                #[inline]
+                fn reset(&mut self) {
+                    self.inner.reset();
+                }
+            }
+        };
+        ($ty:ident) => {
+            impl StreamCodec for $ty {
+                #[inline]
+                fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
+                    self.inner.process(input, output, is_eof)
+                }
+                #[inline(always)]
+                fn is_finished(&self) -> bool {
+                    self.inner.is_finished()
+                }
+                #[inline]
+                fn reset(&mut self) {
+                    self.inner.reset();
+                }
+            }
+        };
+    }
+
     /// Streaming RFC 9842 §4 Dictionary-Compressed Brotli (`dcb`) encoder emitting the 36-byte
     /// `\xffDCB` + SHA-256 dictionary hash header followed by a shared-dictionary Brotli stream.
     #[derive(Clone, Debug)]
@@ -6019,24 +6140,7 @@ mod rfc9842 {
         }
     }
 
-    impl StreamCodec for DcbEncoder {
-        #[inline]
-        fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
-            self.inner.process(input, output, is_eof)
-        }
-        #[inline]
-        fn sync_flush(&mut self, output: &mut [u8]) -> Result<CodecProgress, CE> {
-            self.inner.sync_flush(output)
-        }
-        #[inline(always)]
-        fn is_finished(&self) -> bool {
-            self.inner.is_finished()
-        }
-        #[inline]
-        fn reset(&mut self) {
-            self.inner.reset();
-        }
-    }
+    impl_delegate_stream_codec!(DcbEncoder, sync_flush);
 
     /// Streaming RFC 9842 §4 Dictionary-Compressed Brotli (`dcb`) decoder validating the 36-byte
     /// `\xffDCB` + SHA-256 dictionary hash header before decoding the shared-dictionary Brotli stream.
@@ -6060,20 +6164,7 @@ mod rfc9842 {
         }
     }
 
-    impl StreamCodec for DcbDecoder {
-        #[inline]
-        fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
-            self.inner.process(input, output, is_eof)
-        }
-        #[inline(always)]
-        fn is_finished(&self) -> bool {
-            self.inner.is_finished()
-        }
-        #[inline]
-        fn reset(&mut self) {
-            self.inner.reset();
-        }
-    }
+    impl_delegate_stream_codec!(DcbDecoder);
 
     /// Streaming RFC 9842 §5 Dictionary-Compressed Zstandard (`dcz`) encoder emitting the 40-byte
     /// skippable-frame magic + SHA-256 dictionary hash header followed by a dictionary-compressed Zstd frame.
@@ -6113,24 +6204,7 @@ mod rfc9842 {
         }
     }
 
-    impl StreamCodec for DczEncoder {
-        #[inline]
-        fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
-            self.inner.process(input, output, is_eof)
-        }
-        #[inline]
-        fn sync_flush(&mut self, output: &mut [u8]) -> Result<CodecProgress, CE> {
-            self.inner.sync_flush(output)
-        }
-        #[inline(always)]
-        fn is_finished(&self) -> bool {
-            self.inner.is_finished()
-        }
-        #[inline]
-        fn reset(&mut self) {
-            self.inner.reset();
-        }
-    }
+    impl_delegate_stream_codec!(DczEncoder, sync_flush);
 
     /// Streaming RFC 9842 §5 Dictionary-Compressed Zstandard (`dcz`) decoder validating the 40-byte
     /// skippable-frame magic + SHA-256 dictionary hash header before decoding the Zstd frame.
@@ -6157,20 +6231,7 @@ mod rfc9842 {
         }
     }
 
-    impl StreamCodec for DczDecoder {
-        #[inline]
-        fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
-            self.inner.process(input, output, is_eof)
-        }
-        #[inline(always)]
-        fn is_finished(&self) -> bool {
-            self.inner.is_finished()
-        }
-        #[inline]
-        fn reset(&mut self) {
-            self.inner.reset();
-        }
-    }
+    impl_delegate_stream_codec!(DczDecoder);
 }
 
 #[cfg(feature = "alloc")]

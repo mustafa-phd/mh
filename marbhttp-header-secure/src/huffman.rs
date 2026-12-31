@@ -92,13 +92,13 @@ macro_rules! encode_bits_bf64_exact {
     }};
 }
 impl_error_display!(HuffmanError { InvalidCode => "invalid Huffman code or padding", OutputTooLarge => "Huffman decoded output exceeded maximum length" });
-static HUFFMAN_ENC: [u64; 256] = {
+static HUFFMAN_ENC: crate::Aligned64<[u64; 256]> = crate::Aligned64({
     let (mut t, mut i) = ([0u64; 256], 0);
     while i < 256 {
         (t[i], i) = (((HUFFMAN_CODES[i] as u64) << 8) | (HUFFMAN_LENS[i] as u64), i + 1);
     }
     t
-};
+});
 const FAST_BITS: u32 = 12;
 const FAST_SINGLE_MAX_BITS: u32 = 11;
 const FAST_SIZE: usize = 1 << FAST_BITS;
@@ -125,6 +125,7 @@ const SLOW_SYMS_COUNT: usize = {
     }
     c
 };
+#[repr(align(64))]
 struct HuffmanTables {
     fast: [u32; FAST_SIZE],
     first_code: [u32; SLOW_LENS],
@@ -949,30 +950,12 @@ fn huffman_decode_sink_chunked<S: ByteSink + ?Sized>(input: &[u8], out: &mut S, 
     Ok((written, fl))
 }
 #[inline(never)]
-fn huffman_decode_sink_slow<S: ByteSink + ?Sized>(input: &[u8], out: &mut S, max_out_len: usize) -> Result<(usize, u8), HuffmanError> {
-    let (old_len, max_possible) = (out.len(), input.len().saturating_mul(8) / 5);
-    let rem_limit = max_out_len.saturating_sub(old_len);
-    if rem_limit >= max_possible {
-        if !out.claim_is_zero_fill()
-            && let Some(dst) = out.try_claim_slice(max_possible)
-        {
-            return match huffman_decode_into_slice_checked(input, dst) {
-                Ok((n, fl)) => {
-                    out.truncate(old_len + n);
-                    Ok((n, fl))
-                }
-                Err(e) => {
-                    out.truncate(old_len);
-                    Err(e)
-                }
-            };
-        }
-        if max_possible <= 256 {
-            let mut tmp = [0u8; 264];
-            let (n, fl) = huffman_decode_into_slice_checked(input, &mut tmp)?;
-            out.try_extend_from_slice(&tmp[..n]).map_err(|_| HuffmanError::OutputTooLarge)?;
-            return Ok((n, fl));
-        }
+fn huffman_decode_sink_slow<S: ByteSink + ?Sized>(input: &[u8], out: &mut S, max_possible: usize, rem_limit: usize) -> Result<(usize, u8), HuffmanError> {
+    if rem_limit >= max_possible && max_possible <= 256 {
+        let mut tmp = [0u8; 264];
+        let (n, fl) = huffman_decode_into_slice_checked(input, &mut tmp)?;
+        out.try_extend_from_slice(&tmp[..n]).map_err(|_| HuffmanError::OutputTooLarge)?;
+        return Ok((n, fl));
     }
     huffman_decode_sink_chunked(input, out, max_possible, rem_limit)
 }
@@ -1002,7 +985,7 @@ fn huffman_decode_sink<S: ByteSink + ?Sized>(input: &[u8], out: &mut S, max_out_
             return Ok((n, fl));
         }
     }
-    huffman_decode_sink_slow(input, out, max_out_len)
+    huffman_decode_sink_slow(input, out, max_possible, rem_limit)
 }
 #[cfg(feature = "alloc")]
 #[inline]

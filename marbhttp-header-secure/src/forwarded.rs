@@ -299,42 +299,7 @@ pub fn parse_ipv4_addr(s: &[u8]) -> Option<core::net::Ipv4Addr> {
     if !(7..=15).contains(&s.len()) {
         return None;
     }
-    let mut octets = [0u8; 4];
-    let mut idx = 0usize;
-    let mut i = 0usize;
-    while idx < 4 {
-        let d0 = s.get(i)?.wrapping_sub(b'0');
-        if d0 > 9 {
-            return None;
-        }
-        i += 1;
-        let mut val = d0 as u16;
-        if d0 != 0
-            && let Some(&b1) = s.get(i)
-            && b1.is_ascii_digit()
-        {
-            val = val * 10 + (b1 - b'0') as u16;
-            i += 1;
-            if let Some(&b2) = s.get(i)
-                && b2.is_ascii_digit()
-            {
-                val = val * 10 + (b2 - b'0') as u16;
-                i += 1;
-            }
-        }
-        if val > 255 {
-            return None;
-        }
-        octets[idx] = val as u8;
-        idx += 1;
-        if idx < 4 {
-            if s.get(i) != Some(&b'.') {
-                return None;
-            }
-            i += 1;
-        }
-    }
-    (i == s.len()).then(|| core::net::Ipv4Addr::from(octets))
+    crate::uri::parse_ipv4_prefix(s, 0).filter(|&(_, end)| end == s.len()).map(|(octets, _)| core::net::Ipv4Addr::from(octets))
 }
 
 /// Parses a bare (unbracketed) RFC 3986 / RFC 5952 IPv6 byte slice (including embedded IPv4 tails) into a [`core::net::Ipv6Addr`].

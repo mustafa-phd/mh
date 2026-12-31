@@ -19,41 +19,7 @@
 --   - [ ] Bind FramingState CL+TE rejection to a verified .rt crate under verification/rattle/
 
 from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
-
--- Minimal self-contained propositional equality and booleans so this project
--- checks with zero external mounts or machine-specific paths.
-
-infix 4 ◌≡◌
-abbrev pub ◌≡◌ {ℓ} : {A : Type ℓ} → A → A → Type ℓ
-◌≡◌ {A = A} a b = (i : 𝕀) → A [ i = 0 ↦ a | i = 1 ↦ b ]
-
-abbrev pub refl {ℓ} : {A : Type ℓ} {a : A} → a ≡ a
-refl {a = a} = λ _. a
-
-pub data Bool : Type 0 where
-  false true : Bool
-
-abbrev pub not : Bool → Bool
-not true = false
-not false = true
-
-infixl 35 ◌&&◌
-abbrev pub ◌&&◌ : Bool → Bool → Bool
-true && b = b
-false && b = false
-
-infixl 30 ◌||◌
-abbrev pub ◌||◌ : Bool → Bool → Bool
-true || b = true
-false || b = b
-
-abbrev pub cond {ℓ} : {A : Type ℓ} → Bool → A → A → A
-cond true x y = x
-cond false x y = y
-
-pub data Option (A : Type 0) : Type 0 where
-  none : Option A
-  some : A → Option A
+from mh_verify.Prelude use Bool, Option, cond, false, none, not, refl, some, true, ◌&&◌, ◌||◌, ◌≡◌
 
 -- Native boolean comparisons built via `omega`-friendly structural helpers or
 -- directly via Prim.Native.Nat predicates. For decidable checks in the model,

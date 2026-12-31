@@ -1,0 +1,98 @@
+// Stage 2 Rattle specification & contract module for RFC 6265bis CookieJar,
+// RFC 9292 Binary HTTP framing, and DynamicArena / FieldBlock invariants
+// (`marbhttp-header-secure/src/cookie.rs::CookieJar`,
+// `marbhttp-header-secure/src/binary_http.rs`,
+// `marbhttp-header-secure/src/arena.rs`).
+//
+// Zero proof shortcuts; every function declares complete `requires` and `ensures` contracts.
+
+#![targets("x86_64-linux")]
+
+ghost { from native.List use get_elem? as item_at };
+
+/// Enforces RFC 6265bis cookie outbound transport and SameSite send policy
+/// (`same_site_mode`: `0 = Strict`, `1 = Lax`, `2 = None`).
+#[total]
+pub fn cookie_may_send(
+    attr_secure: bool,
+    is_https: bool,
+    is_same_site: bool,
+    is_safe_top_nav: bool,
+    same_site_mode: u8,
+) -> bool
+    requires { same_site_mode ≤ 2 }
+    ensures { attr_secure ≡ true → is_https ≡ false → result ≡ false }
+    ensures { same_site_mode ≡ 0 → is_same_site ≡ false → result ≡ false }
+    ensures { same_site_mode ≡ 1 → is_same_site ≡ false → is_safe_top_nav ≡ false → result ≡ false }
+    ensures { same_site_mode ≡ 2 → is_same_site ≡ false → attr_secure ≡ false → result ≡ false }
+{
+    if attr_secure && !is_https {
+        return false;
+    }
+    if same_site_mode == 0 {
+        is_same_site
+    } else if same_site_mode == 1 {
+        is_same_site || is_safe_top_nav
+    } else {
+        is_same_site || attr_secure
+    }
+}
+
+/// Validates RFC 9292 §3 Binary HTTP framing indicator (`0..=3`: 0/1 known-length,
+/// 2/3 indeterminate-length) and returns whether the message is a response (`1` or `3`).
+#[total]
+pub fn bhttp_framing_indicator_valid(indicator: u64) -> Option<bool>
+    ensures { indicator > 3 → result ≡ None }
+    ensures { (indicator ≡ 0) ⊎ (indicator ≡ 2) → result ≡ Some false }
+    ensures { (indicator ≡ 1) ⊎ (indicator ≡ 3) → result ≡ Some true }
+{
+    if indicator > 3 {
+        None
+    } else {
+        Some((indicator % 2) == 1)
+    }
+}
+
+/// Validates RFC 9292 §3.2 informational response status code (`100..=199`, excluding `101`
+/// Switching Protocols in Binary HTTP).
+#[total]
+pub fn bhttp_is_valid_informational_status(status: u16) -> bool
+    ensures { status < 100 → result ≡ false }
+    ensures { 200 ≤ status → result ≡ false }
+    ensures { status ≡ 101 → result ≡ false }
+    ensures { 100 ≤ status → status < 200 → status ≢ 101 → result ≡ true }
+{
+    status >= 100 && status < 200 && status != 101
+}
+
+/// Enforces `DynamicArena` ring-buffer byte capacity during insertion:
+/// returns `Some(used + add)` only when `used + add <= cap`.
+#[total]
+pub fn dynamic_arena_admit(used: usize, add: usize, cap: usize) -> Option<usize>
+    requires { used ≤ cap }
+    ensures { add > cap - used → result ≡ None }
+    ensures { add ≤ cap - used → result ≡ Some (used + add) }
+{
+    if add > cap - used {
+        None
+    } else {
+        Some(used + add)
+    }
+}
+
+/// Validates RFC 9292 §3.8 trailing zero-padding slice: every byte must be `0x00`.
+#[total]
+pub fn bhttp_validate_zero_padding(buf: &[u8]) -> bool
+    ensures exact { result ≡ specs.all_zero_bytes buf.now }
+    ensures clean { result ≡ true → (j : ℕ) → j < length buf.now → item_at buf.now j ≡ Some 0 }
+{
+    let n = buf.len();
+    let mut i: usize = 0;
+    while i < n {
+        if buf[i] != 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}

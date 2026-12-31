@@ -1,5 +1,6 @@
 from RattleGenerated.Prelude use
     Bool, List, [], cond, eqb, false, leb, length, not, true, ℕ, ◌&&◌, ◌||◌, ◌∷◌
+from std.List use reverse
 
 abbrev pub is_hex_byte : ℕ → Bool
 is_hex_byte b =
@@ -7,14 +8,12 @@ is_hex_byte b =
 
 abbrev pub valid_percent_encoding_spec : List ℕ → Bool
 valid_percent_encoding_spec [] = true
-valid_percent_encoding_spec (b ∷ rest) =
+valid_percent_encoding_spec [ b ] = not (eqb b 37)
+valid_percent_encoding_spec [ b, c ] = cond (eqb b 37) false (not (eqb c 37))
+valid_percent_encoding_spec (b ∷ h1 ∷ h2 ∷ tail) =
   cond (eqb b 37)
-    (elim rest [
-      [] ↦ false
-    | _ ∷ [] ↦ false
-    | h1 ∷ h2 ∷ tail ↦ cond (is_hex_byte h1 && is_hex_byte h2) (valid_percent_encoding_spec tail) false
-    ])
-    (valid_percent_encoding_spec rest)
+    (cond (is_hex_byte h1 && is_hex_byte h2) (valid_percent_encoding_spec tail) false)
+    (valid_percent_encoding_spec (h1 ∷ h2 ∷ tail))
 
 abbrev pub elem_not_in : ℕ → List ℕ → Bool
 elem_not_in _ [] = true
@@ -26,3 +25,30 @@ all_distinct_spec (x ∷ rest) = elem_not_in x rest && all_distinct_spec rest
 
 abbrev pub valid_http_sig_ids_spec : List ℕ → Bool
 valid_http_sig_ids_spec xs = leb (length xs) 64 && all_distinct_spec xs
+
+abbrev pub is_t68_body_spec : ℕ → Bool
+is_t68_body_spec b =
+  (leb 48 b && leb b 57)
+    || (leb 65 b && leb b 90)
+    || (leb 97 b && leb b 122)
+    || eqb b 45
+    || eqb b 46
+    || eqb b 95
+    || eqb b 126
+    || eqb b 43
+    || eqb b 47
+
+abbrev pub drop_leading_eq : List ℕ → List ℕ
+drop_leading_eq [] = []
+drop_leading_eq (b ∷ rest) = cond (eqb b 61) (drop_leading_eq rest) (b ∷ rest)
+
+abbrev pub all_t68_body : List ℕ → Bool
+all_t68_body [] = true
+all_t68_body (b ∷ rest) = cond (is_t68_body_spec b) (all_t68_body rest) false
+
+abbrev pub is_valid_token68_spec : List ℕ → Bool
+is_valid_token68_spec xs =
+  elim (drop_leading_eq (reverse xs)) [
+    [] ↦ false
+  | b ∷ rest ↦ is_t68_body_spec b && all_t68_body rest
+  ]

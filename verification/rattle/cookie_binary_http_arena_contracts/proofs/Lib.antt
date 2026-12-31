@@ -1,0 +1,42 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc
+from Rattle.cookie_binary_http_arena_contracts.crate.needs use
+    bhttp_validate_zero_padding-returns-clause-clean-goal,
+    bhttp_validate_zero_padding-returns-clause-exact-goal
+from Rattle.cookie_binary_http_arena_contracts.specs use all_zero_bytes
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next, has_some
+from RattleGenerated.Prelude use List, Some, drop, false, length, ℕ, ◌<◌, ◌≡◌, ◌≢◌
+from native.List use elements, get_elem?, lengths
+
+pub all_zero_step_ok :
+    (xs : List ℕ) (i : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some 0
+    → all_zero_bytes (drop i xs) ≡ all_zero_bytes (drop (suc i) xs)
+all_zero_step_ok xs i hlt hget = grind (drop_next xs i 0 hget)
+
+pub all_zero_step_bad :
+    (xs : List ℕ) (i b : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some b
+    → b ≢ 0
+    → all_zero_bytes (drop i xs) ≡ false
+all_zero_step_bad xs i b hlt hget hne = grind (drop_next xs i b hget, hne)
+
+pub ruleset default_tactic = (
+    auto, with_elements, with_lists, elements, lengths, at_bound, drop_next, has_some,
+    all_zero_step_ok, all_zero_step_bad
+)
+
+pub bhttp_validate_zero_padding-returns-clause-clean {𝓁} :
+    bhttp_validate_zero_padding-returns-clause-clean-goal {𝓁}
+bhttp_validate_zero_padding-returns-clause-clean known _ j hlt =
+  grind (elements, lengths, known.loop-i.invariant.3 j hlt)
+
+pub bhttp_validate_zero_padding-returns-clause-exact {𝓁} :
+    bhttp_validate_zero_padding-returns-clause-exact-goal {𝓁}
+bhttp_validate_zero_padding-returns-clause-exact known =
+  grind (default_tactic, known.loop-i.invariant)

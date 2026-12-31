@@ -20,14 +20,95 @@ use crate::{
     qlog::H3ConnectionStats,
     quic::ConnectionCloseFrame,
 };
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 use bytes::Bytes;
 use core::fmt;
 use std::sync::{Mutex, MutexGuard};
-use tokio::sync::Mutex as AsyncMutex;
+use std::time::Duration;
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
 const FRAME_HEADER_OVERHEAD: usize = 16;
 const READ_CHUNK_SIZE: usize = 16 * 1024;
+const CONTROL_READ_CHUNK_SIZE: usize = 4096;
+const QPACK_DECODER_READ_CHUNK_SIZE: usize = 1024;
+const UNI_TYPE_READ_BUF_SIZE: usize = 64;
+const MAX_CONCURRENT_UNI_CLASSIFIERS: usize = 32;
+const UNI_TYPE_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const READ_CURSOR_COMPACT_THRESHOLD: usize = 4096;
+
+struct ReadCursorBuf {
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl ReadCursorBuf {
+    #[inline]
+    fn from_vec(buf: Vec<u8>) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    #[inline]
+    fn new() -> Self {
+        Self { buf: Vec::new(), pos: 0 }
+    }
+
+    #[inline]
+    fn unread(&self) -> &[u8] {
+        &self.buf[self.pos..]
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.pos >= self.buf.len()
+    }
+
+    #[inline]
+    fn consume(&mut self, n: usize) {
+        self.pos = self.pos.saturating_add(n).min(self.buf.len());
+        if self.pos >= self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        } else if self.pos >= READ_CURSOR_COMPACT_THRESHOLD && self.pos.saturating_mul(2) >= self.buf.len() {
+            self.compact();
+        }
+    }
+
+    #[inline]
+    fn extend_from_slice(&mut self, src: &[u8]) {
+        if self.pos > 0 && self.buf.len().saturating_add(src.len()) > self.buf.capacity() {
+            self.compact();
+        }
+        self.buf.extend_from_slice(src);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compact(&mut self) {
+        if self.pos == 0 {
+            return;
+        }
+        let remaining = self.buf.len().saturating_sub(self.pos);
+        if remaining == 0 {
+            self.buf.clear();
+        } else {
+            self.buf.copy_within(self.pos.., 0);
+            self.buf.truncate(remaining);
+        }
+        self.pos = 0;
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CriticalUniKind {
+    Control,
+    QpackEncoder,
+    QpackDecoder,
+}
 
 /// Error type returned by async [`quinn`] HTTP/3 adapter operations.
 #[non_exhaustive]
@@ -529,10 +610,17 @@ impl QuinnH3Connection {
     /// Accepts a peer-initiated unidirectional stream, reads its RFC 9114 stream type varint,
     /// and classifies it into a [`QuinnH3UniStream`].
     pub async fn accept_uni(&self) -> Result<QuinnH3UniStream, QuinnH3Error> {
-        let mut recv = self.shared.quic.accept_uni().await?;
+        let recv = self.shared.quic.accept_uni().await?;
+        match self.classify_uni_stream(recv, None).await? {
+            Some(stream) => Ok(stream),
+            None => Err(QuinnH3Error::ClosedStream),
+        }
+    }
+
+    async fn classify_uni_stream(&self, mut recv: quinn::RecvStream, timeout: Option<Duration>) -> Result<Option<QuinnH3UniStream>, QuinnH3Error> {
         let stream_id = u64::from(recv.id());
         let mut buf = Vec::with_capacity(16);
-        let mut tmp = [0u8; 64];
+        let mut tmp = vec![0u8; UNI_TYPE_READ_BUF_SIZE].into_boxed_slice();
 
         let (uni_type, consumed) = loop {
             if !buf.is_empty() {
@@ -543,194 +631,180 @@ impl QuinnH3Connection {
                     Err(err) => return Err(self.shared.propagate_conn_error(err)),
                 }
             }
-            match recv.read(&mut tmp).await? {
-                Some(n) if n > 0 => buf.extend_from_slice(&tmp[..n]),
-                Some(_) => {}
-                None => {
-                    return Err(self.shared.propagate_conn_error(H3Error::FrameError));
-                }
+            let read_res = match timeout {
+                Some(limit) => match tokio::time::timeout(limit, recv.read(&mut tmp)).await {
+                    Ok(res) => res,
+                    Err(_) => {
+                        let _ = recv.stop(QuinnH3Shared::varint(H3ErrorCode::NoError.as_u64()));
+                        return Ok(None);
+                    }
+                },
+                None => recv.read(&mut tmp).await,
+            };
+            match read_res {
+                Ok(Some(n)) if n > 0 => buf.extend_from_slice(&tmp[..n]),
+                Ok(Some(_)) => {}
+                Ok(None) => return Ok(None),
+                Err(quinn::ReadError::Reset(_)) => return Ok(None),
+                Err(quinn::ReadError::ConnectionLost(e)) => return Err(QuinnH3Error::Connection(e)),
+                Err(err) => return Err(QuinnH3Error::Read(err)),
             }
         };
 
         let buffered = buf.split_off(consumed);
-        Ok(match uni_type {
+        Ok(Some(match uni_type {
             UniStreamType::Control => QuinnH3UniStream::Control { stream_id, recv, buffered },
             UniStreamType::QpackEncoder => QuinnH3UniStream::QpackEncoder { stream_id, recv, buffered },
             UniStreamType::QpackDecoder => QuinnH3UniStream::QpackDecoder { stream_id, recv, buffered },
             UniStreamType::Push => QuinnH3UniStream::Push { stream_id, recv, buffered },
             UniStreamType::WebTransport => QuinnH3UniStream::WebTransport { stream_id, recv, buffered },
             UniStreamType::Unknown(stream_type) => QuinnH3UniStream::ExtensionOrUnknown { stream_id, stream_type, recv, buffered },
-        })
+        }))
+    }
+
+    async fn drive_critical_uni_stream(&self, kind: CriticalUniKind, stream_id: u64, mut recv: quinn::RecvStream, buffered: Vec<u8>) -> Result<(), QuinnH3Error> {
+        let (max_buf, chunk_size, overflow_err) = match kind {
+            CriticalUniKind::Control => (self.shared.lock_h3().config().max_frame_payload_size.saturating_add(FRAME_HEADER_OVERHEAD), CONTROL_READ_CHUNK_SIZE, H3Error::FrameTooLarge),
+            CriticalUniKind::QpackEncoder => {
+                (self.shared.lock_h3().config().qpack_max_table_capacity.max(4096).saturating_mul(2).saturating_add(FRAME_HEADER_OVERHEAD), CONTROL_READ_CHUNK_SIZE, H3Error::QpackEncoderStreamError)
+            }
+            CriticalUniKind::QpackDecoder => (4096, QPACK_DECODER_READ_CHUNK_SIZE, H3Error::QpackDecoderStreamError),
+        };
+        let mut buf = ReadCursorBuf::from_vec(buffered);
+        let mut tmp = vec![0u8; chunk_size].into_boxed_slice();
+        loop {
+            match kind {
+                CriticalUniKind::Control => {
+                    while !buf.is_empty() {
+                        let step = self.shared.lock_h3().feed_control_frame(buf.unread()).map(|(_, consumed)| consumed);
+                        match step {
+                            Ok(consumed) => buf.consume(consumed),
+                            Err(H3Error::Incomplete) => break,
+                            Err(err) => return Err(self.shared.propagate_conn_error(err)),
+                        }
+                    }
+                }
+                CriticalUniKind::QpackEncoder => {
+                    if !buf.is_empty() {
+                        let (consumed_res, dec_bytes) = {
+                            let mut h3 = self.shared.lock_h3();
+                            let res = h3.feed_qpack_encoder_stream(buf.unread());
+                            let dec = h3.take_decoder_stream_bytes();
+                            (res, dec)
+                        };
+                        self.shared.flush_qpack_decoder_bytes(dec_bytes).await?;
+                        match consumed_res {
+                            Ok(consumed) => {
+                                if consumed > 0 {
+                                    buf.consume(consumed);
+                                }
+                            }
+                            Err(H3Error::Incomplete) => {}
+                            Err(err) => return Err(self.shared.propagate_conn_error(err)),
+                        }
+                    }
+                }
+                CriticalUniKind::QpackDecoder => {
+                    if !buf.is_empty() {
+                        let res = self.shared.lock_h3().feed_qpack_decoder_stream(buf.unread());
+                        match res {
+                            Ok(consumed) => {
+                                if consumed > 0 {
+                                    buf.consume(consumed);
+                                }
+                            }
+                            Err(H3Error::Incomplete) => {}
+                            Err(err) => return Err(self.shared.propagate_conn_error(err)),
+                        }
+                    }
+                }
+            }
+            if buf.len() > max_buf {
+                return Err(self.shared.propagate_conn_error(overflow_err));
+            }
+            match recv.read(&mut tmp).await {
+                Ok(Some(n)) => buf.extend_from_slice(&tmp[..n]),
+                Ok(None) => {
+                    let close_res = self.shared.lock_h3().close_uni_stream(stream_id);
+                    return match close_res {
+                        Ok(()) => Ok(()),
+                        Err(err) => Err(self.shared.propagate_conn_error(err)),
+                    };
+                }
+                Err(quinn::ReadError::ConnectionLost(e)) => return Err(QuinnH3Error::Connection(e)),
+                Err(quinn::ReadError::Reset(_)) => {
+                    let close_res = self.shared.lock_h3().close_uni_stream(stream_id);
+                    return match close_res {
+                        Ok(()) => Err(self.shared.propagate_conn_error(H3Error::ClosedCriticalStream)),
+                        Err(err) => Err(self.shared.propagate_conn_error(err)),
+                    };
+                }
+                Err(err) => return Err(QuinnH3Error::Read(err)),
+            }
+        }
     }
 
     /// Drives the peer's HTTP/3 Control unidirectional stream until connection close or protocol error.
     ///
     /// Per RFC 9114 §6.2.1, if the peer closes the Control stream with `FIN`, this method closes the
     /// QUIC connection with [`H3ErrorCode::ClosedCriticalStream`] and returns `Err(QuinnH3Error::H3(H3Error::ClosedCriticalStream))`.
-    pub async fn drive_control_stream(&self, stream_id: u64, mut recv: quinn::RecvStream, mut buf: Vec<u8>) -> Result<(), QuinnH3Error> {
-        let max_buf = self.shared.lock_h3().config().max_frame_payload_size.saturating_add(FRAME_HEADER_OVERHEAD);
-        let mut tmp = [0u8; 4096];
-        loop {
-            while !buf.is_empty() {
-                let step = self.shared.lock_h3().feed_control_frame(&buf).map(|(_, consumed)| consumed);
-                match step {
-                    Ok(consumed) => {
-                        let _ = buf.drain(..consumed);
-                    }
-                    Err(H3Error::Incomplete) => break,
-                    Err(err) => return Err(self.shared.propagate_conn_error(err)),
-                }
-            }
-            if buf.len() > max_buf {
-                return Err(self.shared.propagate_conn_error(H3Error::FrameTooLarge));
-            }
-            match recv.read(&mut tmp).await {
-                Ok(Some(n)) => buf.extend_from_slice(&tmp[..n]),
-                Ok(None) => {
-                    let close_res = self.shared.lock_h3().close_uni_stream(stream_id);
-                    return match close_res {
-                        Ok(()) => Ok(()),
-                        Err(err) => Err(self.shared.propagate_conn_error(err)),
-                    };
-                }
-                Err(quinn::ReadError::ConnectionLost(e)) => return Err(QuinnH3Error::Connection(e)),
-                Err(quinn::ReadError::Reset(_)) => {
-                    let close_res = self.shared.lock_h3().close_uni_stream(stream_id);
-                    return match close_res {
-                        Ok(()) => Err(self.shared.propagate_conn_error(H3Error::ClosedCriticalStream)),
-                        Err(err) => Err(self.shared.propagate_conn_error(err)),
-                    };
-                }
-                Err(err) => return Err(QuinnH3Error::Read(err)),
-            }
-        }
+    pub async fn drive_control_stream(&self, stream_id: u64, recv: quinn::RecvStream, buf: Vec<u8>) -> Result<(), QuinnH3Error> {
+        self.drive_critical_uni_stream(CriticalUniKind::Control, stream_id, recv, buf).await
     }
 
     /// Drives the peer's QPACK encoder unidirectional stream until connection close or protocol error.
-    pub async fn drive_qpack_encoder_stream(&self, stream_id: u64, mut recv: quinn::RecvStream, mut buf: Vec<u8>) -> Result<(), QuinnH3Error> {
-        let max_buf = self.shared.lock_h3().config().qpack_max_table_capacity.max(4096).saturating_mul(2).saturating_add(FRAME_HEADER_OVERHEAD);
-        let mut tmp = [0u8; 4096];
-        loop {
-            if !buf.is_empty() {
-                let (consumed_res, dec_bytes) = {
-                    let mut h3 = self.shared.lock_h3();
-                    let res = h3.feed_qpack_encoder_stream(&buf);
-                    let dec = h3.take_decoder_stream_bytes();
-                    (res, dec)
-                };
-                self.shared.flush_qpack_decoder_bytes(dec_bytes).await?;
-                match consumed_res {
-                    Ok(consumed) => {
-                        if consumed > 0 {
-                            let _ = buf.drain(..consumed);
-                        }
-                    }
-                    Err(H3Error::Incomplete) => {}
-                    Err(err) => return Err(self.shared.propagate_conn_error(err)),
-                }
-            }
-            if buf.len() > max_buf {
-                return Err(self.shared.propagate_conn_error(H3Error::QpackEncoderStreamError));
-            }
-            match recv.read(&mut tmp).await {
-                Ok(Some(n)) => buf.extend_from_slice(&tmp[..n]),
-                Ok(None) => {
-                    let close_res = self.shared.lock_h3().close_uni_stream(stream_id);
-                    return match close_res {
-                        Ok(()) => Ok(()),
-                        Err(err) => Err(self.shared.propagate_conn_error(err)),
-                    };
-                }
-                Err(quinn::ReadError::ConnectionLost(e)) => return Err(QuinnH3Error::Connection(e)),
-                Err(quinn::ReadError::Reset(_)) => {
-                    let close_res = self.shared.lock_h3().close_uni_stream(stream_id);
-                    return match close_res {
-                        Ok(()) => Err(self.shared.propagate_conn_error(H3Error::ClosedCriticalStream)),
-                        Err(err) => Err(self.shared.propagate_conn_error(err)),
-                    };
-                }
-                Err(err) => return Err(QuinnH3Error::Read(err)),
-            }
-        }
+    pub async fn drive_qpack_encoder_stream(&self, stream_id: u64, recv: quinn::RecvStream, buf: Vec<u8>) -> Result<(), QuinnH3Error> {
+        self.drive_critical_uni_stream(CriticalUniKind::QpackEncoder, stream_id, recv, buf).await
     }
 
     /// Drives the peer's QPACK decoder unidirectional stream until connection close or protocol error.
-    pub async fn drive_qpack_decoder_stream(&self, stream_id: u64, mut recv: quinn::RecvStream, mut buf: Vec<u8>) -> Result<(), QuinnH3Error> {
-        let mut tmp = [0u8; 1024];
-        loop {
-            if !buf.is_empty() {
-                let res = self.shared.lock_h3().feed_qpack_decoder_stream(&buf);
-                match res {
-                    Ok(consumed) => {
-                        if consumed > 0 {
-                            let _ = buf.drain(..consumed);
-                        }
-                    }
-                    Err(H3Error::Incomplete) => {}
-                    Err(err) => return Err(self.shared.propagate_conn_error(err)),
-                }
-            }
-            if buf.len() > 4096 {
-                return Err(self.shared.propagate_conn_error(H3Error::QpackDecoderStreamError));
-            }
-            match recv.read(&mut tmp).await {
-                Ok(Some(n)) => buf.extend_from_slice(&tmp[..n]),
-                Ok(None) => {
-                    let close_res = self.shared.lock_h3().close_uni_stream(stream_id);
-                    return match close_res {
-                        Ok(()) => Ok(()),
-                        Err(err) => Err(self.shared.propagate_conn_error(err)),
-                    };
-                }
-                Err(quinn::ReadError::ConnectionLost(e)) => return Err(QuinnH3Error::Connection(e)),
-                Err(quinn::ReadError::Reset(_)) => {
-                    let close_res = self.shared.lock_h3().close_uni_stream(stream_id);
-                    return match close_res {
-                        Ok(()) => Err(self.shared.propagate_conn_error(H3Error::ClosedCriticalStream)),
-                        Err(err) => Err(self.shared.propagate_conn_error(err)),
-                    };
-                }
-                Err(err) => return Err(QuinnH3Error::Read(err)),
-            }
-        }
+    pub async fn drive_qpack_decoder_stream(&self, stream_id: u64, recv: quinn::RecvStream, buf: Vec<u8>) -> Result<(), QuinnH3Error> {
+        self.drive_critical_uni_stream(CriticalUniKind::QpackDecoder, stream_id, recv, buf).await
     }
 
-    /// Continuously accepts peer unidirectional streams and spawns background tasks to drive
+    /// Continuously accepts peer unidirectional streams and spawns background tasks to classify and drive
     /// the peer's Control, QPACK encoder, and QPACK decoder streams until the connection closes.
     ///
-    /// Unknown/GREASE unidirectional streams are stopped cleanly with `H3_NO_ERROR` per RFC 9114 §6.2.
+    /// Incoming stream type varint reads execute concurrently under a bounded concurrency cap with an idle
+    /// read timeout so stalled peer streams cannot head-of-line block critical streams. Per RFC 9114 §6.2,
+    /// unknown/GREASE unidirectional streams are stopped cleanly with `H3_NO_ERROR`, and per-stream resets
+    /// or empty closes before a stream type varint are treated as non-fatal per-stream events.
     pub async fn drive_uni_streams(&self) -> Result<(), QuinnH3Error> {
+        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_UNI_CLASSIFIERS));
         loop {
-            match self.accept_uni().await {
-                Ok(QuinnH3UniStream::Control { stream_id, recv, buffered }) => {
-                    let conn = self.clone();
-                    tokio::spawn(async move {
-                        let _ = conn.drive_control_stream(stream_id, recv, buffered).await;
-                    });
-                }
-                Ok(QuinnH3UniStream::QpackEncoder { stream_id, recv, buffered }) => {
-                    let conn = self.clone();
-                    tokio::spawn(async move {
-                        let _ = conn.drive_qpack_encoder_stream(stream_id, recv, buffered).await;
-                    });
-                }
-                Ok(QuinnH3UniStream::QpackDecoder { stream_id, recv, buffered }) => {
-                    let conn = self.clone();
-                    tokio::spawn(async move {
-                        let _ = conn.drive_qpack_decoder_stream(stream_id, recv, buffered).await;
-                    });
-                }
-                Ok(QuinnH3UniStream::ExtensionOrUnknown { mut recv, .. }) => {
-                    let _ = recv.stop(QuinnH3Shared::varint(H3ErrorCode::NoError.as_u64()));
-                }
-                Ok(QuinnH3UniStream::Push { mut recv, .. } | QuinnH3UniStream::WebTransport { mut recv, .. }) => {
-                    let _ = recv.stop(QuinnH3Shared::varint(H3ErrorCode::RequestRejected.as_u64()));
-                }
-                Err(QuinnH3Error::Connection(quinn::ConnectionError::ApplicationClosed(_) | quinn::ConnectionError::LocallyClosed)) => {
+            let recv = match self.shared.quic.accept_uni().await {
+                Ok(recv) => recv,
+                Err(quinn::ConnectionError::ApplicationClosed(_) | quinn::ConnectionError::LocallyClosed) => {
                     return Ok(());
                 }
-                Err(err) => return Err(err),
-            }
+                Err(err) => return Err(QuinnH3Error::Connection(err)),
+            };
+            let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+                return Ok(());
+            };
+            let conn = self.clone();
+            tokio::spawn(async move {
+                let classified = conn.classify_uni_stream(recv, Some(UNI_TYPE_READ_TIMEOUT)).await;
+                drop(permit);
+                match classified {
+                    Ok(Some(QuinnH3UniStream::Control { stream_id, recv, buffered })) => {
+                        let _ = conn.drive_control_stream(stream_id, recv, buffered).await;
+                    }
+                    Ok(Some(QuinnH3UniStream::QpackEncoder { stream_id, recv, buffered })) => {
+                        let _ = conn.drive_qpack_encoder_stream(stream_id, recv, buffered).await;
+                    }
+                    Ok(Some(QuinnH3UniStream::QpackDecoder { stream_id, recv, buffered })) => {
+                        let _ = conn.drive_qpack_decoder_stream(stream_id, recv, buffered).await;
+                    }
+                    Ok(Some(QuinnH3UniStream::ExtensionOrUnknown { mut recv, .. })) => {
+                        let _ = recv.stop(QuinnH3Shared::varint(H3ErrorCode::NoError.as_u64()));
+                    }
+                    Ok(Some(QuinnH3UniStream::Push { mut recv, .. } | QuinnH3UniStream::WebTransport { mut recv, .. })) => {
+                        let _ = recv.stop(QuinnH3Shared::varint(H3ErrorCode::RequestRejected.as_u64()));
+                    }
+                    Ok(None) | Err(_) => {}
+                }
+            });
         }
     }
 
@@ -849,7 +923,7 @@ impl fmt::Debug for QuinnH3BidiStream {
 impl QuinnH3BidiStream {
     fn new(shared: Arc<QuinnH3Shared>, send: quinn::SendStream, recv: quinn::RecvStream) -> Self {
         let stream_id = u64::from(send.id());
-        Self { send: QuinnH3SendStream { shared: Arc::clone(&shared), stream_id, send }, recv: QuinnH3RecvStream { shared, stream_id, recv, buf: Vec::new(), eof: false } }
+        Self { send: QuinnH3SendStream { shared: Arc::clone(&shared), stream_id, send }, recv: QuinnH3RecvStream { shared, stream_id, recv, buf: ReadCursorBuf::new(), read_buf: None, eof: false } }
     }
 
     /// Returns the numeric QUIC bidirectional stream ID.
@@ -1011,7 +1085,8 @@ pub struct QuinnH3RecvStream {
     shared: Arc<QuinnH3Shared>,
     stream_id: u64,
     recv: quinn::RecvStream,
-    buf: Vec<u8>,
+    buf: ReadCursorBuf,
+    read_buf: Option<Box<[u8]>>,
     eof: bool,
 }
 
@@ -1047,14 +1122,14 @@ impl QuinnH3RecvStream {
     /// Reads and validates the next HTTP/3 frame from this stream, returning `Ok(None)` on clean `FIN`.
     pub async fn recv_frame(&mut self) -> Result<Option<QuinnH3StreamFrame>, QuinnH3Error> {
         let max_buf = self.shared.lock_h3().config().max_frame_payload_size.saturating_add(FRAME_HEADER_OVERHEAD);
-        let mut tmp = [0u8; READ_CHUNK_SIZE];
 
         loop {
             if !self.buf.is_empty() {
                 let (step, dec_bytes) = {
                     let mut h3 = self.shared.lock_h3();
                     let role = h3.role();
-                    let feed_res = if role == H3Role::Server { h3.feed_request_frame(self.stream_id, &self.buf, self.eof) } else { h3.feed_response_frame(self.stream_id, &self.buf, self.eof) };
+                    let unread = self.buf.unread();
+                    let feed_res = if role == H3Role::Server { h3.feed_request_frame(self.stream_id, unread, self.eof) } else { h3.feed_response_frame(self.stream_id, unread, self.eof) };
                     let mapped = match feed_res {
                         Ok((ev, consumed)) => {
                             let frame = match ev {
@@ -1082,11 +1157,11 @@ impl QuinnH3RecvStream {
 
                 match step {
                     Ok((Some(frame), consumed)) => {
-                        let _ = self.buf.drain(..consumed);
+                        self.buf.consume(consumed);
                         return Ok(Some(frame));
                     }
                     Ok((None, consumed)) => {
-                        let _ = self.buf.drain(..consumed);
+                        self.buf.consume(consumed);
                         continue;
                     }
                     Err(H3Error::Incomplete) => {
@@ -1110,7 +1185,8 @@ impl QuinnH3RecvStream {
                 return Err(self.handle_h3_error(H3Error::FrameTooLarge));
             }
 
-            match self.recv.read(&mut tmp).await {
+            let tmp = self.read_buf.get_or_insert_with(|| vec![0u8; READ_CHUNK_SIZE].into_boxed_slice());
+            match self.recv.read(tmp).await {
                 Ok(Some(n)) => self.buf.extend_from_slice(&tmp[..n]),
                 Ok(None) => self.eof = true,
                 Err(err) => return Err(QuinnH3Error::Read(err)),

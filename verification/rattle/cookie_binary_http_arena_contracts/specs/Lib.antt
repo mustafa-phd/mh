@@ -1,0 +1,5 @@
+from RattleGenerated.Prelude use Bool, List, [], cond, eqb, false, true, ℕ, ◌∷◌
+
+abbrev pub all_zero_bytes : List ℕ → Bool
+all_zero_bytes [] = true
+all_zero_bytes (b ∷ rest) = cond (eqb b 0) (all_zero_bytes rest) false

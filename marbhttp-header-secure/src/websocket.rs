@@ -358,7 +358,7 @@ macro_rules! sha1_r2 {
         $b = $b.rotate_left(30);
     };
 }
-#[inline(always)]
+#[inline]
 fn sha1_compress_block0(state: &mut [u32; 5], w: &mut [u32; 16]) {
     const K0: u32 = 0x5A82_7999;
     const K1: u32 = 0x6ED9_EBA1;
@@ -410,7 +410,7 @@ fn sha1_compress_block0(state: &mut [u32; 5], w: &mut [u32; 16]) {
     state[3] = state[3].wrapping_add(d);
     state[4] = state[4].wrapping_add(e);
 }
-#[inline(always)]
+#[inline]
 fn sha1_compress_precomputed(state: &mut [u32; 5], wk: &[u32; 80]) {
     let [mut a, mut b, mut c, mut d, mut e] = *state;
     let mut i = 0usize;
@@ -640,14 +640,6 @@ pub struct WebSocketExtensionParam<'a> {
 pub struct WebSocketExtensionParamIter<'a> {
     rest: &'a [u8],
 }
-#[inline(always)]
-fn scan_ws_token_end_trusted(s: &[u8], mut i: usize) -> usize {
-    let len = s.len();
-    while i < len && !matches!(s[i], b';' | b',' | b'=' | b' ' | b'\t') {
-        i += 1;
-    }
-    i
-}
 impl<'a> Iterator for WebSocketExtensionParamIter<'a> {
     type Item = WebSocketExtensionParam<'a>;
     #[inline]
@@ -658,7 +650,7 @@ impl<'a> Iterator for WebSocketExtensionParamIter<'a> {
             return None;
         }
         i = skip_ows(s, i + 1);
-        let ne = scan_ws_token_end_trusted(s, i);
+        let ne = crate::scan_param_token_end_trusted(s, i);
         let name = &s[i..ne];
         i = skip_ows(s, ne);
         if i < s.len() && s[i] == b'=' {
@@ -672,7 +664,7 @@ impl<'a> Iterator for WebSocketExtensionParamIter<'a> {
                     None
                 };
             }
-            let ve = scan_ws_token_end_trusted(s, i);
+            let ve = crate::scan_param_token_end_trusted(s, i);
             self.rest = &s[ve..];
             Some(WebSocketExtensionParam { name, value: Some(&s[i..ve]), quoted: false })
         } else {
@@ -725,7 +717,7 @@ fn scan_extension_end(s: &[u8], start: usize) -> Result<(usize, usize), WebSocke
 }
 #[inline(always)]
 fn scan_extension_end_trusted(s: &[u8], start: usize) -> Option<(usize, usize)> {
-    let ne = scan_ws_token_end_trusted(s, start);
+    let ne = crate::scan_param_token_end_trusted(s, start);
     if ne == start {
         return None;
     }

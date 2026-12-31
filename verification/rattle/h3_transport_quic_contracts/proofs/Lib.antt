@@ -8,7 +8,7 @@ from Rattle.h3_transport_quic_contracts.crate.needs use
     decode_quic_varint_slice-returns-clause-bounded-goal,
     decode_quic_varint_slice-returns-clause-exact-goal
 from Rattle.h3_transport_quic_contracts.specs use decode_varint_bytes_go
-from RattleGenerated.Prelude use List, Some, drop, length, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from RattleGenerated.Prelude use List, Some, [], drop, length, refl, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
 from native.Bits use bit_laws, digit_laws
 from native.List use elements, get_elem?, lengths
 

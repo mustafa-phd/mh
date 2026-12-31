@@ -1986,22 +1986,6 @@ impl<'a> BatchSink<'a> {
         }
         Ok(())
     }
-    #[inline(always)]
-    fn push_byte(&mut self, byte: u8) -> Result<(), ME> {
-        if self.pos < self.buf.len() {
-            self.buf[self.pos] = byte;
-            self.pos += 1;
-            return Ok(());
-        }
-        self.flush()?;
-        if !self.buf.is_empty() {
-            self.buf[0] = byte;
-            self.pos = 1;
-        } else {
-            self.out.try_push(byte)?;
-        }
-        Ok(())
-    }
     #[inline]
     fn push(&mut self, s: &[u8]) -> Result<(), ME> {
         if s.is_empty() {
@@ -2541,38 +2525,12 @@ impl<P: MultipartEncodePolicy> MultipartEncoder<P> {
                     out.try_extend_from_slice(s)?;
                 }
             }
-            let mut i = pref;
-            while i < fb.len() {
-                let s = i;
-                while i < fb.len() && is_safe_q(fb[i]) {
-                    i += 1;
-                }
-                if i > s {
-                    out.try_extend_from_slice(&fb[s..i])?;
-                }
-                if i < fb.len() {
-                    out.try_push(b'_')?;
-                    i += 1;
-                }
-            }
+            Self::write_safe_q_escaped::<false>(fb, pref, |s| out.try_extend_from_slice(s).map_err(ME::from))?;
             out.try_extend_from_slice(b"\"; filename*=UTF-8''")?;
             if pref > 0 {
                 out.try_extend_from_slice(&fb[..pref])?;
             }
-            let mut j = pref;
-            while j < fb.len() {
-                let s = j;
-                while j < fb.len() && is_attr_char(fb[j]) {
-                    j += 1;
-                }
-                if j > s {
-                    out.try_extend_from_slice(&fb[s..j])?;
-                }
-                if let Some(&c) = fb.get(j) {
-                    out.try_extend_from_slice(&[b'%', HEX_UPPER_STATIC[(c >> 4) as usize], HEX_UPPER_STATIC[(c & 0xF) as usize]])?;
-                    j += 1;
-                }
-            }
+            Self::write_rfc8187_pct_encoded(fb, pref, |s| out.try_extend_from_slice(s).map_err(ME::from))?;
             for s in [ct_pre, ct_val, b"\r\n\r\n".as_slice()] {
                 if !s.is_empty() {
                     out.try_extend_from_slice(s)?;
@@ -2585,12 +2543,7 @@ impl<P: MultipartEncodePolicy> MultipartEncoder<P> {
         Ok(n)
     }
     #[inline]
-    fn write_utf8_filename_params(fb: &[u8], pref: usize, b: &mut BatchSink<'_>) -> Result<(), ME> {
-        if pref == fb.len() {
-            return b.put(&[b"; filename=\"", fb, b"\"; filename*=UTF-8''", fb]);
-        }
-        b.reserve(64usize.saturating_add(fb.len().saturating_mul(4)));
-        b.put(&[b"; filename=\"", &fb[..pref]])?;
+    fn write_safe_q_escaped<const CHECK_CTL: bool>(fb: &[u8], pref: usize, mut push_slice: impl FnMut(&[u8]) -> Result<(), ME>) -> Result<(), ME> {
         let mut i = pref;
         while i < fb.len() {
             let s = i;
@@ -2598,14 +2551,19 @@ impl<P: MultipartEncodePolicy> MultipartEncoder<P> {
                 i += 1;
             }
             if i > s {
-                b.push(&fb[s..i])?;
+                push_slice(&fb[s..i])?;
             }
             let Some(&c) = fb.get(i) else { break };
-            bail_if!(is_strict_ctl(c), ME::InvalidField);
-            b.push_byte(b'_')?;
+            if CHECK_CTL {
+                bail_if!(is_strict_ctl(c), ME::InvalidField);
+            }
+            push_slice(b"_")?;
             i += 1;
         }
-        b.put(&[b"\"; filename*=UTF-8''", &fb[..pref]])?;
+        Ok(())
+    }
+    #[inline]
+    fn write_rfc8187_pct_encoded(fb: &[u8], pref: usize, mut push_slice: impl FnMut(&[u8]) -> Result<(), ME>) -> Result<(), ME> {
         let mut j = pref;
         while j < fb.len() {
             let s = j;
@@ -2613,13 +2571,24 @@ impl<P: MultipartEncodePolicy> MultipartEncoder<P> {
                 j += 1;
             }
             if j > s {
-                b.push(&fb[s..j])?;
+                push_slice(&fb[s..j])?;
             }
             let Some(&c) = fb.get(j) else { break };
-            b.push(&[b'%', HEX_UPPER_STATIC[(c >> 4) as usize], HEX_UPPER_STATIC[(c & 0xF) as usize]])?;
+            push_slice(&[b'%', HEX_UPPER_STATIC[(c >> 4) as usize], HEX_UPPER_STATIC[(c & 0xF) as usize]])?;
             j += 1;
         }
         Ok(())
+    }
+    #[inline]
+    fn write_utf8_filename_params(fb: &[u8], pref: usize, b: &mut BatchSink<'_>) -> Result<(), ME> {
+        if pref == fb.len() {
+            return b.put(&[b"; filename=\"", fb, b"\"; filename*=UTF-8''", fb]);
+        }
+        b.reserve(64usize.saturating_add(fb.len().saturating_mul(4)));
+        b.put(&[b"; filename=\"", &fb[..pref]])?;
+        Self::write_safe_q_escaped::<true>(fb, pref, |s| b.push(s))?;
+        b.put(&[b"\"; filename*=UTF-8''", &fb[..pref]])?;
+        Self::write_rfc8187_pct_encoded(fb, pref, |s| b.push(s))
     }
     #[inline]
     fn attr_char_prefix(fb: &[u8]) -> usize {

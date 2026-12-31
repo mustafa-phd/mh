@@ -1155,6 +1155,14 @@ pub(crate) const fn lower_hex_byte(hi: u8, lo: u8) -> Option<u8> {
 pub(crate) fn skip_ows_comma(s: &[u8], i: usize) -> usize {
     skip_ows_sep(s, i, b',')
 }
+#[inline(always)]
+pub(crate) fn scan_param_token_end_trusted(s: &[u8], mut i: usize) -> usize {
+    let len = s.len();
+    while i < len && !matches!(s[i], b';' | b',' | b'=' | b' ' | b'\t') {
+        i += 1;
+    }
+    i
+}
 pub(crate) const CF_PCHAR_MASK: u16 = 0x0003;
 pub(crate) const CF_AUTH_TCHAR: u16 = 1 << 2;
 pub(crate) const CF_URI_UNRES: u16 = 1 << 3;
@@ -1265,7 +1273,16 @@ impl Utf8ByteStepper {
         self.need == 0
     }
 }
-pub(crate) static LEN_MASK: [[u8; 16]; 17] = {
+#[repr(C, align(64))]
+pub(crate) struct Aligned64<T>(pub(crate) T);
+impl<T> core::ops::Deref for Aligned64<T> {
+    type Target = T;
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+pub(crate) static LEN_MASK: Aligned64<[[u8; 16]; 17]> = Aligned64({
     let (mut t, mut l) = ([[0u8; 16]; 17], 0usize);
     while l <= 16 {
         let mut i = 0;
@@ -1276,7 +1293,7 @@ pub(crate) static LEN_MASK: [[u8; 16]; 17] = {
         l += 1;
     }
     t
-};
+});
 pub(crate) static SEC_FIRST_BYTE_STATIC: [u8; 18] = [0, 0, 0, 0, b'h', 0, b'e', b'u', 0, 0, b'c', 0, 0, 0, b'c', 0, 0, b't'];
 #[inline(always)]
 pub(crate) fn maybe_security_header_first_rt(len: usize, first_byte: u8) -> bool {
@@ -1936,6 +1953,65 @@ pub(crate) fn value_relaxed_free(value: &[u8]) -> bool {
     } else {
         value.iter().all(|&b| b != 0 && b != b'\r' && b != b'\n')
     }
+}
+#[cfg(feature = "alloc")]
+#[inline(always)]
+const fn swar_bad_lower_alnum8(w: u64) -> u64 {
+    (w | (_swar::swar_out8(w, b'a', b'z') & _swar::swar_out8(w, b'0', b'9') & !_swar::word_has_mask(w, b'-'))) & 0x8080_8080_8080_8080
+}
+#[cfg(feature = "alloc")]
+#[inline(always)]
+const fn swar_bad_lower_alnum4(w: u32) -> u32 {
+    (w | (swar_out4(w, b'a', b'z') & swar_out4(w, b'0', b'9') & !_swar::word_has_mask4(w, b'-'))) & 0x8080_8080
+}
+#[cfg(feature = "alloc")]
+#[inline(always)]
+fn bad_lower_alnum16(c: &[u8; 16]) -> [u8; 16] {
+    let mut r = [0u8; 16];
+    for i in 0..16 {
+        r[i] = c[i].wrapping_sub(b'a').saturating_sub(25).min(c[i].wrapping_sub(b'0').saturating_sub(9)).min(c[i] ^ b'-');
+    }
+    r
+}
+#[cfg(feature = "alloc")]
+#[cold]
+#[inline(never)]
+fn validate_tchar_flags_slow(n: &[u8]) -> Result<(bool, bool), SecureError> {
+    let (mut has_us, mut has_up) = (false, false);
+    for &b in n {
+        ensure!(is_tchar_byte(b), SecureError::MalformedHeaderName);
+        has_us |= b == b'_';
+        has_up |= b.is_ascii_uppercase();
+    }
+    Ok((has_us, has_up))
+}
+#[cfg(feature = "alloc")]
+#[inline(always)]
+pub(crate) fn tchar_name_valid_flags(n: &[u8]) -> Result<(bool, bool), SecureError> {
+    let l = n.len();
+    if l >= 16 {
+        if scan_all_16(n, bad_lower_alnum16) {
+            return Ok((false, false));
+        }
+    } else if l >= 8 {
+        if (swar_bad_lower_alnum8(read_le_u64(n, 0)) | swar_bad_lower_alnum8(read_le_u64(n, l - 8))) == 0 {
+            return Ok((false, false));
+        }
+    } else if l >= 4 {
+        if (swar_bad_lower_alnum4(read_le_u32(n, 0)) | swar_bad_lower_alnum4(read_le_u32(n, l - 4))) == 0 {
+            return Ok((false, false));
+        }
+    } else if l > 0 {
+        let w = match l {
+            1 => (n[0] as u32) | 0x6161_6100,
+            2 => (read_le_u16(n, 0) as u32) | 0x6161_0000,
+            _ => (read_le_u16(n, 0) as u32) | ((n[2] as u32) << 16) | 0x6100_0000,
+        };
+        if swar_bad_lower_alnum4(w) == 0 {
+            return Ok((false, false));
+        }
+    }
+    validate_tchar_flags_slow(n)
 }
 #[inline(always)]
 pub(crate) fn tchar_name_valid_no_us(n: &[u8]) -> Result<bool, SecureError> {

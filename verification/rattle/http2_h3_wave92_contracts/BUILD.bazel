@@ -1,0 +1,6 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "http2_h3_wave92_contracts",
+    visibility = ["//visibility:public"],
+)

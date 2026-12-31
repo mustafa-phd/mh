@@ -54,7 +54,7 @@ pub fn oneshot_lz77_slot_offset(pos: usize, prev_slot: u16, len: usize) -> Optio
     requires { len ≤ 65534 }
     requires { pos + 4 ≤ len }
     ensures { prev_slot ≡ 0 → result ≡ None }
-    ensures { (prev_slot as ℕ) > pos → result ≡ None }
+    ensures { prev_slot > pos → result ≡ None }
     ensures { 1 ≤ prev_slot → prev_slot ≤ pos → result ≡ Some (prev_slot - 1) }
 {
     if prev_slot == 0 {
@@ -109,4 +109,78 @@ pub fn find_multipart_dash_dash(buf: &[u8], start: usize) -> usize
         i += 1;
     }
     n
+}
+
+/// Validates RFC 8878 Zstd FSE table accuracy logs matching `marbhttp-body/src/zstd.rs`:
+/// `table_kind`: `0 = LL (<=9)`, `1 = OF (<=8)`, `2 = ML (<=9)`, `3 = Weight (<=6)`.
+#[total]
+pub fn zstd_fse_log_valid(table_kind: u8, accuracy_log: u8) -> bool
+    requires { table_kind ≤ 3 }
+    ensures { table_kind ≡ 0 → result ≡ leb accuracy_log 9 }
+    ensures { table_kind ≡ 1 → result ≡ leb accuracy_log 8 }
+    ensures { table_kind ≡ 2 → result ≡ leb accuracy_log 9 }
+    ensures { table_kind ≡ 3 → result ≡ leb accuracy_log 6 }
+{
+    let cap: u8 = if table_kind == 1 {
+        8
+    } else if table_kind == 3 {
+        6
+    } else {
+        9
+    };
+    accuracy_log <= cap
+}
+
+/// Validates RFC 8878 Zstd Huffman max code bit length (`1 <= max_bits <= 11`)
+/// matching `marbhttp-body/src/zstd.rs::MAX_HUFF_BITS`.
+#[total]
+pub fn zstd_huff_bits_valid(max_bits: u8) -> bool
+    ensures { max_bits ≡ 0 → result ≡ false }
+    ensures { max_bits > 11 → result ≡ false }
+    ensures { 1 ≤ max_bits → max_bits ≤ 11 → result ≡ true }
+{
+    max_bits >= 1 && max_bits <= 11
+}
+
+/// Validates RFC 7932 Brotli window bits `WBITS` (`10..=24`, window size `2^wbits - 16`)
+/// matching `marbhttp-body/src/brotli.rs::BrotliDecoder`.
+#[total]
+pub fn brotli_window_bits_valid(wbits: u8) -> bool
+    ensures { wbits < 10 → result ≡ false }
+    ensures { wbits > 24 → result ≡ false }
+    ensures { 10 ≤ wbits → wbits ≤ 24 → result ≡ true }
+{
+    wbits >= 10 && wbits <= 24
+}
+
+/// Computes the chunked window end `min(base + 65534, end)` for
+/// `marbhttp-body/src/codec.rs::oneshot_lz77_scan_chunked`, guaranteeing
+/// `base <= result <= end` and `result - base <= 65534` so relative `u16` slots never overflow.
+#[total]
+pub fn lz77_chunked_window_end(base: usize, end: usize) -> usize
+    requires { base ≤ end }
+    requires { end ≤ 1073741824 }
+    ensures { base ≤ result }
+    ensures { result ≤ end }
+    ensures { result - base ≤ 65534 }
+{
+    let limit = base + 65534;
+    if limit < end {
+        limit
+    } else {
+        end
+    }
+}
+
+/// Bounds a DEFLATE/LZ77 match length against remaining input `end - pos`,
+/// guaranteeing `cp + ml <= end` and `pos + ml <= end`.
+#[total]
+pub fn lz77_match_len_bound(cp: usize, pos: usize, ml: usize, end: usize) -> bool
+    requires { cp < pos }
+    requires { pos ≤ end }
+    ensures { ml > end - pos → result ≡ false }
+    ensures { ml ≤ end - pos → result ≡ true }
+    ensures { result ≡ true → (pos + ml ≤ end) × (cp + ml < end) }
+{
+    ml <= end - pos
 }

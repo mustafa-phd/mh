@@ -245,7 +245,44 @@ pub struct ComponentId<'a> {
     /// `;name="..."` parameter (required for `@query-param`).
     pub query_param_name: Option<&'a [u8]>,
     raw_params: Option<sfv::Params<'a>>,
+    orig_hash: u64,
     raw_dirty: bool,
+}
+
+#[inline(always)]
+fn hash_opt_slice(h: u64, s: Option<&[u8]>, salt: u64) -> u64 {
+    match s {
+        Some(b) => crate::_swar::splitmix64(h ^ crate::hash_bytes_wy::<false>(b, salt)),
+        None => crate::_swar::splitmix64(h ^ salt),
+    }
+}
+
+#[inline(always)]
+fn hash_component_id(c: &ComponentId<'_>, seed: u64) -> u64 {
+    let flags = u64::from(c.sf) | (u64::from(c.bs) << 1) | (u64::from(c.req) << 2) | (u64::from(c.tr) << 3);
+    let mut h = crate::hash_bytes_wy::<false>(c.name, seed ^ flags.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    if c.key.is_some() || c.query_param_name.is_some() {
+        h = hash_opt_slice(h, c.key, seed ^ 0x517c_c1b7_2722_0a95);
+        h = hash_opt_slice(h, c.query_param_name, seed ^ 0x243f_6a88_85a3_08d3);
+    }
+    h
+}
+
+#[inline(always)]
+fn hash_sig_params(p: &SignatureParams<'_>) -> u64 {
+    const SEED: u64 = 0x243f_6a88_85a3_08d3;
+    let mut h = SEED;
+    if let Some(v) = p.created {
+        h = crate::_swar::splitmix64(h ^ (v as u64) ^ 0x1111_1111_1111_1111);
+    }
+    if let Some(v) = p.expires {
+        h = crate::_swar::splitmix64(h ^ (v as u64) ^ 0x2222_2222_2222_2222);
+    }
+    h = hash_opt_slice(h, p.nonce, 0x3333_3333_3333_3333);
+    h = hash_opt_slice(h, p.alg, 0x4444_4444_4444_4444);
+    h = hash_opt_slice(h, p.keyid, 0x5555_5555_5555_5555);
+    h = hash_opt_slice(h, p.tag, 0x6666_6666_6666_6666);
+    h
 }
 
 impl PartialEq for ComponentId<'_> {
@@ -274,7 +311,7 @@ impl<'a> ComponentId<'a> {
     /// Creates an HTTP field [`ComponentId`] with `name` (must be lowercase `tchar`).
     #[inline(always)]
     pub const fn field(name: &'a [u8]) -> Self {
-        Self { name, sf: false, key: None, bs: false, req: false, tr: false, query_param_name: None, raw_params: None, raw_dirty: false }
+        Self { name, sf: false, key: None, bs: false, req: false, tr: false, query_param_name: None, raw_params: None, orig_hash: 0, raw_dirty: false }
     }
 
     /// Creates a derived [`ComponentId`] from a [`DerivedComponent`].
@@ -286,7 +323,7 @@ impl<'a> ComponentId<'a> {
     /// Creates a `@query-param;name="..."` [`ComponentId`].
     #[inline(always)]
     pub const fn query_param(param_name: &'a [u8]) -> Self {
-        Self { name: b"@query-param", sf: false, key: None, bs: false, req: false, tr: false, query_param_name: Some(param_name), raw_params: None, raw_dirty: false }
+        Self { name: b"@query-param", sf: false, key: None, bs: false, req: false, tr: false, query_param_name: Some(param_name), raw_params: None, orig_hash: 0, raw_dirty: false }
     }
 
     /// Sets `;sf`.
@@ -357,55 +394,75 @@ impl<'a> ComponentId<'a> {
         Ok(())
     }
 
-    fn from_sfv_item(item: sfv::Item<'a>) -> Result<Self, HttpSigError> {
+    #[inline]
+    fn from_sfv_item_inner<const VALIDATE: bool>(item: sfv::Item<'a>) -> Result<Self, HttpSigError> {
         let BareItem::String(name) = item.bare else {
             return Err(HttpSigError::InvalidComponent);
         };
         let mut comp = Self::field(name);
-        for (pk, pv) in item.params.iter() {
-            match pk {
-                b"sf" => match pv {
-                    BareItem::Boolean(true) => comp.sf = true,
+        if !item.params.is_empty() {
+            for (pk, pv) in item.params.iter() {
+                match pk {
+                    b"sf" => match pv {
+                        BareItem::Boolean(true) => comp.sf = true,
+                        _ => return Err(HttpSigError::InvalidComponent),
+                    },
+                    b"bs" => match pv {
+                        BareItem::Boolean(true) => comp.bs = true,
+                        _ => return Err(HttpSigError::InvalidComponent),
+                    },
+                    b"req" => match pv {
+                        BareItem::Boolean(true) => comp.req = true,
+                        _ => return Err(HttpSigError::InvalidComponent),
+                    },
+                    b"tr" => match pv {
+                        BareItem::Boolean(true) => comp.tr = true,
+                        _ => return Err(HttpSigError::InvalidComponent),
+                    },
+                    b"key" => match pv {
+                        BareItem::String(k) => comp.key = Some(k),
+                        _ => return Err(HttpSigError::InvalidComponent),
+                    },
+                    b"name" => match pv {
+                        BareItem::String(n) => comp.query_param_name = Some(n),
+                        _ => return Err(HttpSigError::InvalidComponent),
+                    },
                     _ => return Err(HttpSigError::InvalidComponent),
-                },
-                b"bs" => match pv {
-                    BareItem::Boolean(true) => comp.bs = true,
-                    _ => return Err(HttpSigError::InvalidComponent),
-                },
-                b"req" => match pv {
-                    BareItem::Boolean(true) => comp.req = true,
-                    _ => return Err(HttpSigError::InvalidComponent),
-                },
-                b"tr" => match pv {
-                    BareItem::Boolean(true) => comp.tr = true,
-                    _ => return Err(HttpSigError::InvalidComponent),
-                },
-                b"key" => match pv {
-                    BareItem::String(k) => comp.key = Some(k),
-                    _ => return Err(HttpSigError::InvalidComponent),
-                },
-                b"name" => match pv {
-                    BareItem::String(n) => comp.query_param_name = Some(n),
-                    _ => return Err(HttpSigError::InvalidComponent),
-                },
-                _ => return Err(HttpSigError::InvalidComponent),
+                }
             }
         }
-        comp.validate()?;
+        if VALIDATE {
+            comp.validate()?;
+        }
         comp.raw_params = Some(item.params);
+        comp.orig_hash = hash_component_id(&comp, 0x517c_c1b7_2722_0a95);
         Ok(comp)
     }
 
+    #[inline]
+    fn from_sfv_item(item: sfv::Item<'a>) -> Result<Self, HttpSigError> {
+        Self::from_sfv_item_inner::<true>(item)
+    }
+
+    #[inline]
+    fn from_sfv_item_trusted(item: sfv::Item<'a>) -> Result<Self, HttpSigError> {
+        Self::from_sfv_item_inner::<false>(item)
+    }
+
     fn encode_into_validated(&self, s: &mut dyn ByteSink) -> Result<(), HttpSigError> {
-        let _ = sfv::encode_item(BareItem::String(self.name), &[], s)?;
-        let parsed_orig = self.raw_params.and_then(|raw| Self::from_sfv_item(sfv::Item { bare: BareItem::String(self.name), params: raw }).ok());
+        s.try_push(b'"')?;
+        s.try_extend_from_slice(self.name)?;
+        s.try_push(b'"')?;
         if !self.raw_dirty
-            && let (Some(raw), Some(orig)) = (self.raw_params, parsed_orig)
-            && orig == *self
+            && let Some(raw) = self.raw_params
+            && hash_component_id(self, 0x517c_c1b7_2722_0a95) == self.orig_hash
         {
-            let _ = raw.encode(s)?;
+            if !raw.is_empty() {
+                let _ = raw.encode(s)?;
+            }
             return Ok(());
         }
+        let parsed_orig = self.raw_params.and_then(|raw| Self::from_sfv_item(sfv::Item { bare: BareItem::String(self.name), params: raw }).ok());
         if self.sf {
             s.try_extend_from_slice(b";sf")?;
         }
@@ -453,6 +510,7 @@ pub struct SignatureParams<'a> {
     /// `;tag="..."`
     pub tag: Option<&'a [u8]>,
     raw_params: Option<sfv::Params<'a>>,
+    orig_hash: u64,
     raw_dirty: bool,
 }
 
@@ -481,7 +539,7 @@ impl<'a> SignatureParams<'a> {
     /// Creates an empty [`SignatureParams`].
     #[inline(always)]
     pub const fn new() -> Self {
-        Self { created: None, expires: None, nonce: None, alg: None, keyid: None, tag: None, raw_params: None, raw_dirty: false }
+        Self { created: None, expires: None, nonce: None, alg: None, keyid: None, tag: None, raw_params: None, orig_hash: 0, raw_dirty: false }
     }
 
     /// Returns the original parsed RFC 9651 [`sfv::Params`] (preserving parameter order and any extension parameters),
@@ -492,7 +550,7 @@ impl<'a> SignatureParams<'a> {
             return None;
         }
         let raw = self.raw_params?;
-        (Self::from_sfv_params(raw).ok() == Some(*self)).then_some(raw)
+        (hash_sig_params(self) == self.orig_hash).then_some(raw)
     }
 
     /// Sets `;created=<unix-timestamp>`.
@@ -575,18 +633,16 @@ impl<'a> SignatureParams<'a> {
             }
         }
         out.raw_params = Some(params);
+        out.orig_hash = hash_sig_params(&out);
         Ok(out)
     }
 
     fn encode_into(&self, s: &mut dyn ByteSink) -> Result<(), HttpSigError> {
-        let parsed_orig = self.raw_params.and_then(|raw| Self::from_sfv_params(raw).ok());
-        if !self.raw_dirty
-            && let (Some(raw), Some(orig)) = (self.raw_params, parsed_orig)
-            && orig == *self
-        {
+        if let Some(raw) = self.raw_params() {
             let _ = raw.encode(s)?;
             return Ok(());
         }
+        let parsed_orig = self.raw_params.and_then(|raw| Self::from_sfv_params(raw).ok());
         if let Some(v) = self.created {
             ensure!((SFV_INT_MIN..=SFV_INT_MAX).contains(&v), HttpSigError::InvalidParam);
             s.try_extend_from_slice(b";created=")?;
@@ -644,6 +700,30 @@ pub struct SignatureInputEntry<'a> {
     pub params: SignatureParams<'a>,
 }
 
+#[inline(always)]
+fn write_parsed_comp_id(item: sfv::Item<'_>, s: &mut dyn ByteSink) -> Result<(), HttpSigError> {
+    if item.params.is_empty()
+        && let BareItem::String(name) = item.bare
+    {
+        s.try_push(b'"')?;
+        s.try_extend_from_slice(name)?;
+        s.try_push(b'"')?;
+        return Ok(());
+    }
+    let _ = item.encode_parsed(s)?;
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn verify_dup_in_prefix<'a>(list: InnerList<'a>, count: usize, comp: &ComponentId<'a>) -> Result<(), HttpSigError> {
+    for prev_item in list.iter().take(count) {
+        let prev = ComponentId::from_sfv_item_trusted(prev_item)?;
+        ensure!(prev != *comp, HttpSigError::DuplicateComponent);
+    }
+    Ok(())
+}
+
 impl<'a> SignatureInputEntry<'a> {
     /// Returns a zero-copy iterator over all covered [`ComponentId`] entries.
     #[inline(always)]
@@ -658,18 +738,20 @@ impl<'a> SignatureInputEntry<'a> {
     }
 
     fn encode_signature_params_into(&self, s: &mut dyn ByteSink) -> Result<(), HttpSigError> {
-        if self.params.raw_params() == Some(self.list.params) {
-            let _ = self.list.encode(s)?;
-            return Ok(());
-        }
         s.try_push(b'(')?;
         for (idx, item) in self.list.iter().enumerate() {
             if idx > 0 {
                 s.try_push(b' ')?;
             }
-            let _ = item.encode_parsed(s)?;
+            write_parsed_comp_id(item, s)?;
         }
         s.try_push(b')')?;
+        if self.params.raw_params() == Some(self.list.params) {
+            if !self.list.params.is_empty() {
+                let _ = self.list.params.encode(s)?;
+            }
+            return Ok(());
+        }
         self.params.encode_into(s)
     }
 
@@ -690,8 +772,8 @@ impl<'a> SignatureInputEntry<'a> {
     fn encode_signature_base_with_dyn(&self, resolve_into: &mut dyn FnMut(&ComponentId<'_>, &mut dyn ByteSink) -> Result<(), HttpSigError>, out: &mut dyn ByteSink) -> Result<usize, HttpSigError> {
         write_atomic(out, |s| {
             for item in self.list.iter() {
-                let comp = ComponentId::from_sfv_item(item)?;
-                write_component_line(&comp, |dst| Ok(item.encode_parsed(dst).map(|_| ())?), resolve_into, s)?;
+                let comp = ComponentId::from_sfv_item_trusted(item)?;
+                write_component_line(&comp, |dst| write_parsed_comp_id(item, dst), resolve_into, s)?;
             }
             s.try_extend_from_slice(b"\"@signature-params\": ")?;
             self.encode_signature_params_into(s)
@@ -718,28 +800,95 @@ impl<'a> SignatureInputEntry<'a> {
         self.encode_signature_base_with(|c, s| write_resolved_slice(resolve(c), s), out)
     }
 
+    fn from_validated_dict_entry(label: &'a [u8], member: ListMember<'a>) -> Result<Self, HttpSigError> {
+        let ListMember::InnerList(list) = member else {
+            return Err(HttpSigError::InvalidSyntax);
+        };
+        let params = SignatureParams::from_sfv_params(list.params)?;
+        Ok(Self { label, list, params })
+    }
+
     fn from_dict_entry(label: &'a [u8], member: ListMember<'a>) -> Result<Self, HttpSigError> {
         let ListMember::InnerList(list) = member else {
             return Err(HttpSigError::InvalidSyntax);
         };
-        let mut seen = [ComponentId::field(b""); MAX_COVERED_COMPONENTS];
-        for (count, item) in list.iter().enumerate() {
-            ensure!(count < MAX_COVERED_COMPONENTS, HttpSigError::InvalidComponent);
-            let comp = ComponentId::from_sfv_item(item)?;
-            for prev in &seen[..count] {
-                ensure!(*prev != comp, HttpSigError::DuplicateComponent);
+        const FAST_SEED: u64 = 0xa076_1d64_78bd_642f;
+        let mut hashes8 = [0u64; 8];
+        let mut count = 0usize;
+        let mut it = list.iter();
+        while let Some(item) = it.next() {
+            if count == 8 {
+                let comp8 = ComponentId::from_sfv_item(item)?;
+                let h8 = hash_component_id(&comp8, FAST_SEED);
+                if hashes8.contains(&h8) {
+                    verify_dup_in_prefix(list, 8, &comp8)?;
+                }
+                check_dups_large_from_9(list, &comp8, it)?;
+                break;
             }
-            seen[count] = comp;
+            let comp = ComponentId::from_sfv_item(item)?;
+            let h = hash_component_id(&comp, FAST_SEED);
+            if hashes8[..count].contains(&h) {
+                verify_dup_in_prefix(list, count, &comp)?;
+            }
+            hashes8[count] = h;
+            count += 1;
         }
         let params = SignatureParams::from_sfv_params(list.params)?;
         Ok(Self { label, list, params })
     }
 }
 
+#[cold]
+#[inline(never)]
+fn check_dups_large_from_9<'a>(list: InnerList<'a>, comp8: &ComponentId<'a>, mut it: sfv::InnerListIter<'a>) -> Result<(), HttpSigError> {
+    const EMPTY: u8 = 0xFF;
+    let seed = crate::_swar::next_intmap_seed();
+    let mut tab = [EMPTY; 128];
+    let mut hashes = [0u64; MAX_COVERED_COMPONENTS];
+    for (idx, item) in list.iter().take(8).enumerate() {
+        let comp = ComponentId::from_sfv_item_trusted(item)?;
+        let h = hash_component_id(&comp, seed);
+        hashes[idx] = h;
+        let mut slot = (h as usize) & 127;
+        while tab[slot] != EMPTY {
+            slot = (slot + 1) & 127;
+        }
+        tab[slot] = idx as u8;
+    }
+    let h8 = hash_component_id(comp8, seed);
+    let mut s8 = (h8 as usize) & 127;
+    while tab[s8] != EMPTY {
+        s8 = (s8 + 1) & 127;
+    }
+    hashes[8] = h8;
+    tab[s8] = 8;
+    for (count, item) in (9usize..).zip(&mut it) {
+        ensure!(count < MAX_COVERED_COMPONENTS, HttpSigError::InvalidComponent);
+        let comp = ComponentId::from_sfv_item(item)?;
+        let h = hash_component_id(&comp, seed);
+        let mut slot = (h as usize) & 127;
+        while tab[slot] != EMPTY {
+            let prev_idx = tab[slot] as usize;
+            if hashes[prev_idx] == h
+                && let Some(prev_item) = list.iter().nth(prev_idx)
+            {
+                let prev = ComponentId::from_sfv_item_trusted(prev_item)?;
+                ensure!(prev != comp, HttpSigError::DuplicateComponent);
+            }
+            slot = (slot + 1) & 127;
+        }
+        hashes[count] = h;
+        tab[slot] = count as u8;
+    }
+    Ok(())
+}
+
 /// Zero-copy streaming iterator over RFC 9421 §4.1 `Signature-Input` entries.
 #[derive(Clone, Debug)]
 pub struct SignatureInputIter<'a> {
     inner: sfv::DictIter<'a>,
+    validated: bool,
 }
 
 impl<'a> Iterator for SignatureInputIter<'a> {
@@ -748,7 +897,8 @@ impl<'a> Iterator for SignatureInputIter<'a> {
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         let res = self.inner.next()?;
-        Some(res.map_err(HttpSigError::from).and_then(|(k, m)| SignatureInputEntry::from_dict_entry(k, m)))
+        let validated = self.validated;
+        Some(res.map_err(HttpSigError::from).and_then(|(k, m)| if validated { SignatureInputEntry::from_validated_dict_entry(k, m) } else { SignatureInputEntry::from_dict_entry(k, m) }))
     }
 }
 
@@ -757,7 +907,12 @@ impl core::iter::FusedIterator for SignatureInputIter<'_> {}
 /// Parses an RFC 9421 §4.1 `Signature-Input` Structured Field Dictionary into a zero-copy [`SignatureInputIter`].
 #[inline(always)]
 pub const fn parse_signature_input(input: &[u8]) -> SignatureInputIter<'_> {
-    SignatureInputIter { inner: sfv::parse_dict(input) }
+    SignatureInputIter { inner: sfv::parse_dict(input), validated: false }
+}
+
+#[inline(always)]
+const fn parse_signature_input_validated(input: &[u8]) -> SignatureInputIter<'_> {
+    SignatureInputIter { inner: sfv::parse_dict(input), validated: true }
 }
 
 macro_rules! define_sig_dict_header {
@@ -771,6 +926,8 @@ macro_rules! define_sig_dict_header {
         entry: $entry:ident,
         entry_doc: $entry_doc:literal,
         parse_fn: $parse_fn:ident,
+        iter_fn: $iter_fn:ident,
+        from_member: $from_member:path,
     ) => {
         $(#[$meta])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -814,13 +971,20 @@ macro_rules! define_sig_dict_header {
             #[doc = concat!("Returns a zero-copy iterator over all validated [`", $entry_doc, "`] items.")]
             #[inline(always)]
             pub const fn iter(&self) -> $iter<'a> {
-                $parse_fn(self.raw)
+                $iter_fn(self.raw)
             }
 
             #[doc = concat!("Looks up the last [`", $entry_doc, "`] matching `label` (RFC 9651 §4.2.2 last-wins semantics).")]
             #[inline]
             pub fn get(&self, label: &[u8]) -> Option<$entry<'a>> {
-                self.iter().flatten().filter(|e| e.label == label).last()
+                let mut last: Option<(&'a [u8], ListMember<'a>)> = None;
+                for (k, m) in sfv::parse_dict(self.raw).flatten() {
+                    if k == label {
+                        last = Some((k, m));
+                    }
+                }
+                let (k, m) = last?;
+                $from_member(k, m).ok()
             }
 
             #[doc = concat!("Transactionally encodes this validated `", $header_doc, "` header into `out`.")]
@@ -858,15 +1022,38 @@ define_sig_dict_header! {
     entry: SignatureInputEntry,
     entry_doc: "SignatureInputEntry",
     parse_fn: parse_signature_input,
+    iter_fn: parse_signature_input_validated,
+    from_member: SignatureInputEntry::from_validated_dict_entry,
 }
 
 fn validate_components(components: &[ComponentId<'_>]) -> Result<(), HttpSigError> {
     ensure!(components.len() <= MAX_COVERED_COMPONENTS, HttpSigError::InvalidComponent);
+    if components.len() <= 8 {
+        for (i, c) in components.iter().enumerate() {
+            c.validate()?;
+            for prev in &components[..i] {
+                ensure!(prev != c, HttpSigError::DuplicateComponent);
+            }
+        }
+        return Ok(());
+    }
+    const EMPTY: u8 = 0xFF;
+    let seed = crate::_swar::next_intmap_seed();
+    let mut tab = [EMPTY; 128];
+    let mut hashes = [0u64; MAX_COVERED_COMPONENTS];
     for (i, c) in components.iter().enumerate() {
         c.validate()?;
-        for prev in &components[..i] {
-            ensure!(prev != c, HttpSigError::DuplicateComponent);
+        let h = hash_component_id(c, seed);
+        let mut slot = (h as usize) & 127;
+        while tab[slot] != EMPTY {
+            let prev_idx = tab[slot] as usize;
+            if hashes[prev_idx] == h {
+                ensure!(components[prev_idx] != *c, HttpSigError::DuplicateComponent);
+            }
+            slot = (slot + 1) & 127;
         }
+        hashes[i] = h;
+        tab[slot] = i as u8;
     }
     Ok(())
 }
@@ -946,6 +1133,15 @@ impl<'a> SignatureEntry<'a> {
         ensure!(bad == 0, HttpSigError::InvalidSignature);
         Ok(out_len)
     }
+    fn from_dict_entry(label: &'a [u8], member: ListMember<'a>) -> Result<Self, HttpSigError> {
+        let ListMember::Item(item) = member else {
+            return Err(HttpSigError::InvalidSignature);
+        };
+        let BareItem::ByteSequence(value_b64) = item.bare else {
+            return Err(HttpSigError::InvalidSignature);
+        };
+        Ok(SignatureEntry { label, value_b64 })
+    }
 }
 
 /// Zero-copy streaming iterator over RFC 9421 §4.2 `Signature` entries.
@@ -960,15 +1156,7 @@ impl<'a> Iterator for SignatureIter<'a> {
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         let res = self.inner.next()?;
-        Some(res.map_err(HttpSigError::from).and_then(|(label, member)| {
-            let ListMember::Item(item) = member else {
-                return Err(HttpSigError::InvalidSignature);
-            };
-            let BareItem::ByteSequence(value_b64) = item.bare else {
-                return Err(HttpSigError::InvalidSignature);
-            };
-            Ok(SignatureEntry { label, value_b64 })
-        }))
+        Some(res.map_err(HttpSigError::from).and_then(|(label, member)| SignatureEntry::from_dict_entry(label, member)))
     }
 }
 
@@ -990,6 +1178,8 @@ define_sig_dict_header! {
     entry: SignatureEntry,
     entry_doc: "SignatureEntry",
     parse_fn: parse_signature,
+    iter_fn: parse_signature,
+    from_member: SignatureEntry::from_dict_entry,
 }
 
 #[inline(never)]

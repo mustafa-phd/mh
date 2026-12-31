@@ -2651,4 +2651,19 @@ mod qpack_security {
             }
         }
     }
+
+    #[test]
+    fn qpack_mixed_stream_exact_and_varied_template_roundtrip() {
+        for cap in [0usize, 4096usize] {
+            let mut qp = qp_seed(cap, true, 16, 0x98);
+            let fixed_resp: &[(&[u8], &[u8])] = &[(b":status", b"200"), (b"content-type", b"application/json"), (b"cache-control", b"no-store"), (b"server", b"marbhttp")];
+            for i in 0..16u64 {
+                let rid = format!("req-mixed-{i:04}");
+                let varied_req: &[(&[u8], &[u8])] =
+                    &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"mixed.example.com"), (b":path", b"/v1/items"), (b"accept", b"application/json"), (b"x-request-id", rid.as_bytes())];
+                let (_, _) = qp_stream_rt(&mut qp, i * 8, fixed_resp, cap > 0);
+                let (_, _) = qp_stream_rt(&mut qp, i * 8 + 4, varied_req, cap > 0);
+            }
+        }
+    }
 }
