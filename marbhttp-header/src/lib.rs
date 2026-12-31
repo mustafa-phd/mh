@@ -911,10 +911,14 @@ pub mod range {
         }
     }
     impl core::iter::FusedIterator for ByteRangeIter<'_> {}
+    #[inline(always)]
+    fn has_bytes_eq_fast(input: &[u8]) -> bool {
+        input.len() >= 8 && ((crate::simd::read_le_u64(input, 0) & 0x0000_FFFF_FFFF_FFFF) | 0x0000_0020_2020_2020) == u64::from_le_bytes(*b"bytes=\0\0")
+    }
     #[doc = "Parses a `Range` header value (`bytes=...`) into a zero-allocation iterator of specs."]
     #[inline(always)]
     pub fn parse_range_header(input: &[u8]) -> Result<ByteRangeIter<'_>, RangeError> {
-        if input.len() >= 8 && ((crate::simd::read_le_u64(input, 0) & 0x0000_FFFF_FFFF_FFFF) | 0x0000_0020_2020_2020) == u64::from_le_bytes(*b"bytes=\0\0") {
+        if has_bytes_eq_fast(input) {
             let start = if input[6] == b' ' || input[6] == b'\t' { skip_ows(input, 7) } else { 6 };
             if start < input.len() {
                 return Ok(ByteRangeIter { rest: &input[start..], done: false });
@@ -939,43 +943,28 @@ pub mod range {
     }
     #[inline]
     fn parse_byte_ranges_short(b: &[u8], out: &mut [ByteRangeSpec]) -> Option<usize> {
-        let (len, mut i, mut cnt) = (b.len(), 6usize, 0usize);
-        if i < len && (b[i] == b' ' || b[i] == b'\t') {
-            i = skip_ows(b, i + 1);
-        }
-        if i >= len || out.is_empty() {
+        let mut i = if b[6] == b' ' || b[6] == b'\t' { skip_ows(b, 7) } else { 6 };
+        if i >= b.len() || out.is_empty() {
             return None;
         }
+        let mut cnt = 0usize;
         loop {
-            if i >= len || cnt >= out.len() {
+            if cnt >= out.len() {
                 return None;
             }
-            let (spec, next_i) = parse_one_spec_fast(b, i)?;
+            let (spec, next) = parse_one_fast(&b[i..])?;
             out[cnt] = spec;
             cnt += 1;
-            i = next_i;
-            if i < len && (b[i] == b' ' || b[i] == b'\t') {
-                i = skip_ows(b, i + 1);
-            }
-            if i == len {
-                return Some(cnt);
-            }
-            if b[i] != b',' {
-                return None;
-            }
-            i += 1;
-            if i < len && b[i] == b' ' {
-                i += 1;
-            }
-            if i < len && (b[i] == b' ' || b[i] == b'\t') {
-                i = skip_ows(b, i + 1);
+            match next {
+                Some(rel) => i += rel,
+                None => return Some(cnt),
             }
         }
     }
     #[doc = "Parses a `Range` header value into `out`, returning the number of specs written."]
     #[inline]
     pub fn parse_byte_ranges_into(input: &[u8], out: &mut [ByteRangeSpec]) -> Result<usize, RangeError> {
-        if input.len() >= 8 && ((crate::simd::read_le_u64(input, 0) & 0x0000_FFFF_FFFF_FFFF) | 0x0000_0020_2020_2020) == u64::from_le_bytes(*b"bytes=\0\0") {
+        if has_bytes_eq_fast(input) {
             #[cfg(target_arch = "x86_64")]
             if input.len() >= 16 {
                 return match crate::simd::parse_byte_ranges_fast_x86(input, out) {
@@ -1639,42 +1628,24 @@ pub mod cond {
             match name.len() {
                 6 if crate::eq_ascii_4(name, 0, b"publ") && crate::eq_ascii_4(name, 2, b"blic") => cc.flags |= CC_PUBLIC,
                 7 if crate::eq_ascii_4(name, 0, b"priv") && crate::eq_ascii_4(name, 3, b"vate") => cc.flags |= CC_PRIVATE,
-                7 if crate::eq_ascii_4(name, 0, b"max-") && crate::eq_ascii_4(name, 3, b"-age") => {
-                    if let Some(d) = num_val {
-                        cc.max_age = Some(d);
-                    }
-                }
+                7 if crate::eq_ascii_4(name, 0, b"max-") && crate::eq_ascii_4(name, 3, b"-age") => cc.max_age = num_val.or(cc.max_age),
                 8 if crate::eq_ascii_8(name, 0, b"no-cache") => cc.flags |= CC_NO_CACHE,
                 8 if crate::eq_ascii_8(name, 0, b"no-store") => cc.flags |= CC_NO_STORE,
-                8 if crate::eq_ascii_8(name, 0, b"s-maxage") => {
-                    if let Some(d) = num_val {
-                        cc.s_maxage = Some(d);
-                    }
-                }
+                8 if crate::eq_ascii_8(name, 0, b"s-maxage") => cc.s_maxage = num_val.or(cc.s_maxage),
                 9 if crate::eq_ascii_8(name, 0, b"immutabl") && (name[8] | 0x20) == b'e' => cc.flags |= CC_IMMUTABLE,
-                9 if crate::eq_ascii_8(name, 0, b"min-fres") && (name[8] | 0x20) == b'h' => {
-                    if let Some(d) = num_val {
-                        cc.min_fresh = Some(d);
-                    }
-                }
+                9 if crate::eq_ascii_8(name, 0, b"min-fres") && (name[8] | 0x20) == b'h' => cc.min_fresh = num_val.or(cc.min_fresh),
                 9 if crate::eq_ascii_8(name, 0, b"max-stal") && (name[8] | 0x20) == b'e' => {
                     cc.flags |= CC_MAX_STALE;
                     cc.max_stale = if has_val { num_val.or(cc.max_stale) } else { None };
                 }
                 12 if crate::eq_ascii_8(name, 0, b"no-trans") && crate::eq_ascii_4(name, 8, b"form") => cc.flags |= CC_NO_TRANSFORM,
                 14 if crate::eq_ascii_8(name, 0, b"only-if-") && crate::eq_ascii_8(name, 6, b"f-cached") => cc.flags |= CC_ONLY_IF_CACHED,
-                14 if crate::eq_ascii_8(name, 0, b"stale-if") && crate::eq_ascii_8(name, 6, b"if-error") => {
-                    if let Some(d) = num_val {
-                        cc.stale_if_error = Some(d);
-                    }
-                }
+                14 if crate::eq_ascii_8(name, 0, b"stale-if") && crate::eq_ascii_8(name, 6, b"if-error") => cc.stale_if_error = num_val.or(cc.stale_if_error),
                 15 if crate::eq_ascii_8(name, 0, b"must-rev") && crate::eq_ascii_8(name, 7, b"validate") => cc.flags |= CC_MUST_REVALIDATE,
                 15 if crate::eq_ascii_8(name, 0, b"must-und") && crate::eq_ascii_8(name, 7, b"derstand") => cc.flags |= CC_MUST_UNDERSTAND,
                 16 if crate::eq_ascii_8(name, 0, b"proxy-re") && crate::eq_ascii_8(name, 8, b"validate") => cc.flags |= CC_PROXY_REVALIDATE,
                 22 if crate::eq_ascii_8(name, 0, b"stale-wh") && crate::eq_ascii_8(name, 8, b"ile-reva") && crate::eq_ascii_8(name, 14, b"validate") => {
-                    if let Some(d) = num_val {
-                        cc.stale_while_revalidate = Some(d);
-                    }
+                    cc.stale_while_revalidate = num_val.or(cc.stale_while_revalidate);
                 }
                 _ => {}
             }
