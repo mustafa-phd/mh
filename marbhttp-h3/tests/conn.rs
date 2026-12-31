@@ -3703,4 +3703,38 @@ mod api_parity {
         assert_eq!(srv.stream_goaway_disposition(4), GoAwayStreamDisposition::Active);
         assert!(!srv.is_stream_unprocessed_by_peer(0));
     }
+
+    #[test]
+    fn zero_max_concurrent_streams_rejects_first_stream() {
+        let req_get = mk_req(b"GET", b"zero-limit.example", b"/");
+        let req_post = crate::common::mk_hdrs(&req5(b"POST", b"zero-limit.example", b"/submit", b"content-length", b"4"));
+        let mut fused = req_post.clone();
+        fused.extend_from_slice(&mk_data(b"ping"));
+
+        // H3Connection server with max_concurrent_streams == 0 must reject the very first stream (fin=false and fin=true).
+        let mut srv = srv_cfg(H3Config::new().with_max_concurrent_streams(0));
+        assert_eq!(srv.feed_request_frame(0, &req_get, false), Err(H3Error::MaxConcurrentStreamsExceeded));
+        assert_eq!(srv.active_stream_count(), 0);
+        assert_eq!(srv.feed_request_frame(0, &req_get, true), Err(H3Error::MaxConcurrentStreamsExceeded));
+        assert_eq!(srv.active_stream_count(), 0);
+        assert_eq!(srv.feed_request_frame(4, &req_post, false), Err(H3Error::MaxConcurrentStreamsExceeded));
+        assert_eq!(srv.active_stream_count(), 0);
+
+        // H3TransportDriver fused fast path, full-frame path, and partial-frame path must all reject stream 0.
+        let (mut drv, mut tr) = drv_tr(srv_cfg(H3Config::new().with_max_concurrent_streams(0)));
+        assert_eq!(crate::common::feed_bidi_ok(&mut drv, &mut tr, 0, &fused, true), Err(H3Error::MaxConcurrentStreamsExceeded));
+        assert_eq!(drv.connection().active_stream_count(), 0);
+        assert_eq!(crate::common::feed_bidi_ok(&mut drv, &mut tr, 4, &req_get, false), Err(H3Error::MaxConcurrentStreamsExceeded));
+        assert_eq!(drv.connection().active_stream_count(), 0);
+        assert_eq!(crate::common::feed_bidi_ok(&mut drv, &mut tr, 8, &req_get[..2], false), Err(H3Error::MaxConcurrentStreamsExceeded));
+        assert_eq!(drv.connection().active_stream_count(), 0);
+
+        // Client with max_concurrent_streams == 0 must also reject the very first incoming response stream.
+        let resp_200 = crate::common::mk_hdrs(&[(b":status", b"200")]);
+        let mut cli = cli_cfg(H3Config::new().with_max_concurrent_streams(0));
+        assert_eq!(cli.feed_request_frame(0, &resp_200, false), Err(H3Error::MaxConcurrentStreamsExceeded));
+        assert_eq!(cli.active_stream_count(), 0);
+        assert_eq!(cli.feed_request_frame(0, &resp_200, true), Err(H3Error::MaxConcurrentStreamsExceeded));
+        assert_eq!(cli.active_stream_count(), 0);
+    }
 }
