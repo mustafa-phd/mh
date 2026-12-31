@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Real lazy parsing: parse request line + find end of headers only.
 //! Headers are parsed on demand by `get_header`; for security decisions use `get_header_checked` or `span::parse_request_secure`.
 //!

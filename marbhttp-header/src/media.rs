@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Zero-copy `no_std` RFC 9110 `Accept-Encoding`, `Accept`, `Accept-Language`, and `Content-Type` (`MediaType`) parsers and negotiators.
 //!
 //! ```
@@ -83,9 +84,8 @@ ae_flag_fns!(
         DEFLATE = 1 << 3, "Bitmask flag for `deflate`."; deflate, "Returns `true` if `deflate` was explicitly accepted (`q > 0`) and not rejected.";
         IDENTITY = 1 << 4, "Bitmask flag for `identity`."; identity, "Returns `true` if `identity` was explicitly listed with `q > 0` and not rejected.";
         WILDCARD = 1 << 5, "Bitmask flag for `*` (wildcard)."; wildcard, "Returns `true` if `*` was listed with `q > 0` and not rejected."; );
-const CODING_BYTES: &[u8] = b"gzipbrzstddeflateidentity*";
-const CODING_OFFS: [u8; 7] = [0, 4, 6, 10, 17, 25, 26];
-const _: () = assert!(CODING_BYTES.len() == CODING_OFFS[6] as usize);
+static CODING_BYTES: &[u8; 26] = b"gzipbrzstddeflateidentity*";
+static CODING_OFFS: [u8; 7] = [0, 4, 6, 10, 17, 25, 26];
 #[inline(always)]
 fn coding_name(idx: usize) -> &'static [u8] {
     &CODING_BYTES[CODING_OFFS[idx] as usize..CODING_OFFS[idx + 1] as usize]
