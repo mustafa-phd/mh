@@ -12,7 +12,7 @@ use marbhttp_header_secure::cookie::parse_cookies;
 use marbhttp_header_secure::{canonical_reason, SecureOutcome};
 
 use super::assets;
-use super::json::{write_json_str, write_kv_map, write_pretty_json, write_str_map};
+use super::json::{write_json_str, write_kv_map, write_kv_map_opt, write_pretty_json, write_str_map, write_str_map_opt};
 use super::mt19937::{append_fast_random_bytes, append_seeded_py_bytes, append_seeded_py_bytes_slice, generate_hex32, generate_uuid_v4, next_entropy_u64};
 use super::parity::{
     accepts_any_type, caller_may_not_set, contains_header_ctl, content_type_refusal, cookie_attribute_name, cookie_domain_error, cookie_input_error, encode_location_uri, escape_html, format_py_g, format_set_cookie,
@@ -691,9 +691,9 @@ fn handle_stream_json(state: &mut ConnState, ctx: &ReqCtx<'_>, n: usize) -> Disp
         state.json_buf.extend_from_slice(b"{\"url\": ");
         write_json_str(&mut state.json_buf, &url);
         state.json_buf.extend_from_slice(b", \"args\": ");
-        write_compact_kv(&mut state.json_buf, &args);
+        write_kv_map_opt(&mut state.json_buf, &args, None);
         state.json_buf.extend_from_slice(b", \"headers\": ");
-        write_compact_str_map(&mut state.json_buf, &hdrs);
+        write_str_map_opt(&mut state.json_buf, &hdrs, None);
         state.json_buf.extend_from_slice(b", \"origin\": ");
         write_json_str(&mut state.json_buf, &origin);
         let _ = writeln!(state.json_buf, ", \"id\": {i}}}");
@@ -2344,41 +2344,4 @@ fn decode_base64_urlsafe(input: &[u8]) -> Option<Vec<u8>> {
         }
     }
     Some(out)
-}
-
-fn write_compact_kv(out: &mut Vec<u8>, pairs: &[(String, Vec<String>)]) {
-    out.push(b'{');
-    for (idx, (k, vals)) in pairs.iter().enumerate() {
-        if idx > 0 {
-            out.extend_from_slice(b", ");
-        }
-        write_json_str(out, k);
-        out.extend_from_slice(b": ");
-        if vals.len() == 1 {
-            write_json_str(out, &vals[0]);
-        } else {
-            out.push(b'[');
-            for (vi, v) in vals.iter().enumerate() {
-                if vi > 0 {
-                    out.extend_from_slice(b", ");
-                }
-                write_json_str(out, v);
-            }
-            out.push(b']');
-        }
-    }
-    out.push(b'}');
-}
-
-fn write_compact_str_map(out: &mut Vec<u8>, pairs: &[(String, String)]) {
-    out.push(b'{');
-    for (idx, (k, v)) in pairs.iter().enumerate() {
-        if idx > 0 {
-            out.extend_from_slice(b", ");
-        }
-        write_json_str(out, k);
-        out.extend_from_slice(b": ");
-        write_json_str(out, v);
-    }
-    out.push(b'}');
 }

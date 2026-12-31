@@ -192,7 +192,7 @@ pub fn encode_codec_vec<C: marbhttp_body::codec::StreamCodec>(mut codec: C, inpu
     out
 }
 
-pub fn rejects_decompression_bomb<C: marbhttp_body::codec::StreamCodec>(codec: &mut C, wire: &[u8], max_steps: usize) -> bool {
+fn rejects_decompression_bomb<C: marbhttp_body::codec::StreamCodec>(codec: &mut C, wire: &[u8], max_steps: usize) -> bool {
     use marbhttp_body::codec::CodecError;
     let (mut out, mut pos) = ([0u8; 256], 0usize);
     for _ in 0..max_steps {
@@ -1114,7 +1114,7 @@ pub_structs! {
 }
 
 pub mod loopback {
-    use crate::dbg;
+    use crate::{dbg, httpbin_mh};
     use marbhttp_body_secure::{SecureBodyConfig, SecureBodyDecoder, Step};
     use marbhttp_h2::{ErrorCode, ErrorScope, FrameHeader, H2Config, H2Connection, H2Event, CLIENT_PREFACE, MIN_MAX_FRAME_SIZE};
     use marbhttp_header::span::{parse_request_secure_default, Request, SecureStatus};
@@ -1122,6 +1122,10 @@ pub mod loopback {
         collections::HashMap,
         io::{Read, Write},
         net::{Shutdown, SocketAddr, TcpListener, TcpStream},
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
         thread::{self, JoinHandle},
         time::Duration,
     };
@@ -1142,6 +1146,130 @@ pub mod loopback {
                 }
             }),
         ))
+    }
+    pub fn serve_tcp_loop(listener: TcpListener, stop: Option<Arc<AtomicBool>>, handler: impl Fn(TcpStream) + Send + Sync + 'static) {
+        let handler = Arc::new(handler);
+        let mut workers = Vec::new();
+        while stop.as_ref().is_none_or(|s| !s.load(Ordering::Acquire)) {
+            let Ok((st, _)) = listener.accept() else { break };
+            if stop.as_ref().is_some_and(|s| s.load(Ordering::Acquire)) {
+                break;
+            }
+            let _ = st.set_nodelay(true);
+            let h = Arc::clone(&handler);
+            workers.push(thread::spawn(move || h(st)));
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    }
+    pub struct HttpbinLoopback {
+        pub addr: SocketAddr,
+        stop: Arc<AtomicBool>,
+        handle: JoinHandle<std::io::Result<()>>,
+    }
+    impl HttpbinLoopback {
+        pub fn spawn() -> Result<Self, String> {
+            let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("httpbin bind: {e}"))?;
+            let addr = listener.local_addr().map_err(|e| format!("httpbin local_addr: {e}"))?;
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+            let handle = thread::spawn(move || httpbin_mh::serve_listener(listener, Some(stop_bg)));
+            Ok(Self { addr, stop, handle })
+        }
+        pub fn stop(self) -> Result<(), String> {
+            self.stop.store(true, Ordering::Release);
+            let _ = TcpStream::connect(self.addr);
+            self.handle.join().map_err(|_| "httpbin thread panicked".to_string())?.map_err(|e| e.to_string())
+        }
+    }
+    #[derive(Clone, Copy)]
+    pub enum QuicDir {
+        Uni(bool),
+        Bidi,
+    }
+    #[derive(Default)]
+    pub struct MemQuicTransport {
+        pub uni: Vec<(u64, Vec<u8>, bool)>,
+        pub bidi: Vec<(u64, Vec<u8>, bool)>,
+        pub dgrams: Vec<Vec<u8>>,
+    }
+    impl MemQuicTransport {
+        pub fn clear(&mut self) {
+            self.uni.clear();
+            self.bidi.clear();
+            self.dgrams.clear();
+        }
+        pub fn is_empty(&self) -> bool {
+            self.uni.is_empty() && self.bidi.is_empty() && self.dgrams.is_empty()
+        }
+        pub fn deliver(&mut self, dir: QuicDir, ctx: &str, dst: &mut marbhttp_h3::transport::H3TransportDriver, dst_tx: &mut Self, mut on_ev: impl FnMut(marbhttp_h3::H3Event<'_>)) -> Result<(), String> {
+            match dir {
+                QuicDir::Uni(fin_last) => {
+                    let chunks = std::mem::take(&mut self.uni);
+                    let last = chunks.len().saturating_sub(1);
+                    for (idx, (sid, data, fin)) in chunks.into_iter().enumerate() {
+                        dst.process_event(dst_tx, marbhttp_h3::transport::TransportEvent::UniStreamData { stream_id: sid, data: &data, fin: fin || (fin_last && idx == last) }, |ev, _| on_ev(ev))
+                            .map_err(|e| format!("{ctx}: {e:?}"))?;
+                    }
+                }
+                QuicDir::Bidi => {
+                    for (sid, data, fin) in std::mem::take(&mut self.bidi) {
+                        dst.process_event(dst_tx, marbhttp_h3::transport::TransportEvent::BidiStreamData { stream_id: sid, data: &data, fin }, |ev, _| on_ev(ev)).map_err(|e| format!("{ctx}: {e:?}"))?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        pub fn deliver_dgrams(&mut self, ctx: &str, dst: &mut marbhttp_h3::transport::H3TransportDriver, dst_tx: &mut Self, mut on_ev: impl FnMut(marbhttp_h3::H3Event<'_>)) -> Result<(), String> {
+            for dg in std::mem::take(&mut self.dgrams) {
+                dst.process_event(dst_tx, marbhttp_h3::transport::TransportEvent::Datagram { data: &dg }, |ev, _| on_ev(ev)).map_err(|e| format!("{ctx}: {e:?}"))?;
+            }
+            Ok(())
+        }
+        pub fn expect(&mut self, dir: QuicDir, ctx: &str, msg: &str, dst: &mut marbhttp_h3::transport::H3TransportDriver, dst_tx: &mut Self, mut pred: impl FnMut(marbhttp_h3::H3Event<'_>) -> bool) -> Result<(), String> {
+            let mut got = false;
+            self.deliver(dir, ctx, dst, dst_tx, |ev| got |= pred(ev))?;
+            if !got {
+                return Err(msg.to_string());
+            }
+            Ok(())
+        }
+        pub fn collect_into(
+            &mut self, dir: QuicDir, ctx: &str, dst: &mut marbhttp_h3::transport::H3TransportDriver, dst_tx: &mut Self, out: &mut Vec<u8>, mut pick: impl FnMut(marbhttp_h3::H3Event<'_>) -> Option<&[u8]>,
+        ) -> Result<(), String> {
+            out.clear();
+            self.deliver(dir, ctx, dst, dst_tx, |ev| {
+                if let Some(d) = pick(ev) {
+                    out.extend_from_slice(d);
+                }
+            })
+        }
+    }
+    impl marbhttp_h3::transport::QuicTransport for MemQuicTransport {
+        type Error = ();
+        fn send_uni_stream(&mut self, sid: u64, data: &[u8]) -> Result<usize, ()> {
+            self.uni.push((sid, data.to_vec(), false));
+            Ok(data.len())
+        }
+        fn send_uni_stream_fin(&mut self, sid: u64, data: &[u8], fin: bool) -> Result<usize, ()> {
+            self.uni.push((sid, data.to_vec(), fin));
+            Ok(data.len())
+        }
+        fn send_bidi_stream(&mut self, sid: u64, data: &[u8], fin: bool) -> Result<usize, ()> {
+            self.bidi.push((sid, data.to_vec(), fin));
+            Ok(data.len())
+        }
+        fn close_connection(&mut self, _: marbhttp_h3::H3ErrorCode, _: &[u8]) -> Result<(), ()> {
+            Ok(())
+        }
+        fn send_datagram(&mut self, data: &[u8]) -> Result<usize, ()> {
+            self.dgrams.push(data.to_vec());
+            Ok(data.len())
+        }
+        fn max_datagram_size(&self) -> Option<usize> {
+            Some(1200)
+        }
     }
     pub fn spawn_h1_loopback(conns: usize) -> Result<(SocketAddr, JoinHandle<()>), String> {
         spawn_loopback(conns, serve_h1_conn)
@@ -2162,16 +2290,18 @@ pub mod diff_oracle {
         }
         res
     }
-    fn verify_hdrs_resume(hb: &[u8], exp: &[(&[u8], &[u8])], seed: usize) -> Result<(), String> {
+    fn verify_hdrs_resume(hb: &[u8], full_buf: &[u8], exp: &[SpanHeader], seed: usize) -> Result<(), String> {
         let (mut oh, mut rh, mut cur) = ([SpanHeader::default(); ORACLE_MAX_HEADERS], [SpanHeader::default(); ORACLE_MAX_HEADERS], ParseCursor::default());
         let (one, res) =
             (span::parse_headers(hb, &mut oh), drive_res(hb.len(), seed.wrapping_add(3), Err(SpanError::Incomplete), |k| span::parse_headers_resume(&hb[..k], &mut rh, &mut cur), |r| *r == Err(SpanError::Incomplete)));
         ceq("headers resume", &one, &res)?;
         if let Ok((_, c1)) = one {
             ceq("headers count", &c1, &exp.len())?;
-            exp.iter()
-                .enumerate()
-                .try_for_each(|(i, &(en, ev))| ceq("hdr span", &oh[i], &rh[i]).and_then(|_| cbytes("hdr name", oh[i].name.as_slice(hb), en)).and_then(|_| cbytes("hdr value", oh[i].value.as_slice(hb), ev)))?;
+            exp.iter().enumerate().try_for_each(|(i, eh)| {
+                ceq("hdr span", &oh[i], &rh[i])
+                    .and_then(|_| cbytes("hdr name", oh[i].name.as_slice(hb), eh.name.as_slice(full_buf)))
+                    .and_then(|_| cbytes("hdr value", oh[i].value.as_slice(hb), eh.value.as_slice(full_buf)))
+            })?;
         }
         Ok(())
     }
@@ -2259,7 +2389,7 @@ pub mod diff_oracle {
                         let res_s = drive_res(buf.len(), seed.wrapping_add($off), Ok($sst::Partial), |k| $secr(&buf[..k], &mut s2, &mut sc, &cfg), |r| matches!(r, Ok($sst::Partial)));
                         ceq("secure resume", &sec.1, &res_s)?;
                         if let Ok($sst::Complete($so { consumed, .. })) = sec.1 { ceq("sec resume spans", &snap(buf, &sec.0, consumed), &snap(buf, &s2, consumed))?; }
-                        if let Ok((s1, o1)) = sp && let Some(nl) = buf[..s1.consumed].iter().position(|&b| b == b'\n') { verify_hdrs_resume(&buf[nl + 1..], &o1.headers_iter(buf).collect::<Vec<_>>(), seed)?; } Ok(())
+                        if let Ok((s1, o1)) = sp && let Some(nl) = buf[..s1.consumed].iter().position(|&b| b == b'\n') { verify_hdrs_resume(&buf[nl + 1..], buf, o1.headers_slice(), seed)?; } Ok(())
                     }
                     $($extra)*
                 }
@@ -2287,20 +2417,35 @@ pub mod diff_oracle {
             for kh in KnownHeader::ALL {
                 ceq("lazy idx", &(lidx.contains(kh), lidx.has_multiple(kh)), &(sidx.contains(kh), sidx.has_multiple(kh)))?;
                 if sidx.contains(kh) {
-                    let exp: Vec<&[u8]> = sreq.get_all(b, kh.as_bytes()).collect();
-                    ceq("lazy get_indexed", &h.get_indexed(b, &ih_idx, ih_sl, kh), &exp.first().copied())?;
-                    ceq("lazy get_indexed_span", &h.get_indexed_span(b, &ih_idx, ih_sl, kh).map(|sp| sp.as_slice(b)), &exp.first().copied())?;
-                    ceq("lazy get_all_indexed", &h.get_all_indexed(b, &ih_idx, ih_sl, kh).collect::<Vec<_>>(), &exp)?;
-                    ceq("idx get_all", &sidx.get_all(kh, b, sreq.headers_slice()).collect::<Vec<_>>(), &exp)?;
-                    let lazy_all: Vec<&[u8]> = lazy::get_all(b, &h, kh.as_bytes()).map(|sp| sp.as_slice(b)).collect();
-                    let lazy_fold: Vec<&[u8]> = lazy::get_all(b, &h, kh.as_bytes()).fold(Vec::new(), |mut acc, sp| { acc.push(sp.as_slice(b)); acc });
-                    ceq("lazy get_all", &(&lazy_all, &lazy_fold), &(&exp, &exp))?;
+                    let first_exp = sreq.get_all(b, kh.as_bytes()).next();
+                    ceq("lazy get_indexed", &h.get_indexed(b, &ih_idx, ih_sl, kh), &first_exp)?;
+                    ceq("lazy get_indexed_span", &h.get_indexed_span(b, &ih_idx, ih_sl, kh).map(|sp| sp.as_slice(b)), &first_exp)?;
+                    ensure!(h.get_all_indexed(b, &ih_idx, ih_sl, kh).eq(sreq.get_all(b, kh.as_bytes())), "lazy get_all_indexed mismatch");
+                    ensure!(sidx.get_all(kh, b, sreq.headers_slice()).eq(sreq.get_all(b, kh.as_bytes())), "idx get_all mismatch");
+                    ensure!(lazy::get_all(b, &h, kh.as_bytes()).map(|sp| sp.as_slice(b)).eq(sreq.get_all(b, kh.as_bytes())), "lazy get_all mismatch");
                 }
             }
+            let mut flip_stack = [0u8; 128];
+            let mut flip_heap = Vec::new();
             for (nm, _) in &s.headers {
-                let (exp, fl): (_, Vec<u8>) = (s.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(nm)).map(|(_, v)| &v[..]), nm.iter().map(|&x| if x.is_ascii_alphabetic() { x ^ 0x20 } else { x }).collect());
-                for q in [&nm[..], &fl[..]] { ceq("lazy get", &lazy::get_header(b, &h, q).map(|x| x.as_slice(b)), &exp)?; ceq("lazy chk", &dbg_ctx("chk", lazy::get_header_checked(b, &h, q))?.map(|x| x.as_slice(b)), &exp)?; }
-                if let Some(kh) = classify_known_header(nm) { ceq("known idx get", &sidx.get(kh, b, sreq.headers_slice()), &exp)?; }
+                let exp = s.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(nm)).map(|(_, v)| &v[..]);
+                let fl: &[u8] = if nm.len() <= flip_stack.len() {
+                    for (dst, &x) in flip_stack[..nm.len()].iter_mut().zip(nm.iter()) {
+                        *dst = if x.is_ascii_alphabetic() { x ^ 0x20 } else { x };
+                    }
+                    &flip_stack[..nm.len()]
+                } else {
+                    flip_heap.clear();
+                    flip_heap.extend(nm.iter().map(|&x| if x.is_ascii_alphabetic() { x ^ 0x20 } else { x }));
+                    &flip_heap
+                };
+                for q in [&nm[..], fl] {
+                    ceq("lazy get", &lazy::get_header(b, &h, q).map(|x| x.as_slice(b)), &exp)?;
+                    ceq("lazy chk", &dbg_ctx("chk", lazy::get_header_checked(b, &h, q))?.map(|x| x.as_slice(b)), &exp)?;
+                }
+                if let Some(kh) = classify_known_header(nm) {
+                    ceq("known idx get", &sidx.get(kh, b, sreq.headers_slice()), &exp)?;
+                }
             }
             let abs = b"X-Marb-Diff-Oracle-Absent-Header";
             ensure!(s.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(abs)) || (lazy::get_header(b, &h, abs).is_none() && matches!(lazy::get_header_checked(b, &h, abs), Ok(None)) && lazy::get_all(b, &h, abs).next().is_none()), "lazy absent"); Ok(())
@@ -5265,84 +5410,7 @@ pub mod diff_oracle {
             verify_h3_transport_and_wt_invariants(buf, s)
         })
     }
-    #[derive(Clone, Copy)]
-    enum QuicDir {
-        Uni(bool),
-        Bidi,
-    }
-    #[derive(Default)]
-    struct MemQuic {
-        uni: Vec<(u64, Vec<u8>)>,
-        bidi: Vec<(u64, Vec<u8>, bool)>,
-        dgrams: Vec<Vec<u8>>,
-    }
-    impl MemQuic {
-        fn clear(&mut self) {
-            self.uni.clear();
-            self.bidi.clear();
-            self.dgrams.clear();
-        }
-        fn deliver(&mut self, dir: QuicDir, ctx: &str, dst: &mut marbhttp_h3::transport::H3TransportDriver, dst_tx: &mut Self, mut on_ev: impl FnMut(marbhttp_h3::H3Event<'_>)) -> Result<(), String> {
-            match dir {
-                QuicDir::Uni(fin_last) => {
-                    let chunks = std::mem::take(&mut self.uni);
-                    let last = chunks.len().saturating_sub(1);
-                    for (idx, (sid, data)) in chunks.into_iter().enumerate() {
-                        dbg_ctx(ctx, dst.process_event(dst_tx, marbhttp_h3::transport::TransportEvent::UniStreamData { stream_id: sid, data: &data, fin: fin_last && idx == last }, |ev, _| on_ev(ev)))?;
-                    }
-                }
-                QuicDir::Bidi => {
-                    for (sid, data, fin) in std::mem::take(&mut self.bidi) {
-                        dbg_ctx(ctx, dst.process_event(dst_tx, marbhttp_h3::transport::TransportEvent::BidiStreamData { stream_id: sid, data: &data, fin }, |ev, _| on_ev(ev)))?;
-                    }
-                }
-            }
-            Ok(())
-        }
-        fn deliver_dgrams(&mut self, ctx: &str, dst: &mut marbhttp_h3::transport::H3TransportDriver, dst_tx: &mut Self, mut on_ev: impl FnMut(marbhttp_h3::H3Event<'_>)) -> Result<(), String> {
-            for dg in std::mem::take(&mut self.dgrams) {
-                dbg_ctx(ctx, dst.process_event(dst_tx, marbhttp_h3::transport::TransportEvent::Datagram { data: &dg }, |ev, _| on_ev(ev)))?;
-            }
-            Ok(())
-        }
-        fn expect(&mut self, dir: QuicDir, ctx: &str, msg: &str, dst: &mut marbhttp_h3::transport::H3TransportDriver, dst_tx: &mut Self, mut pred: impl FnMut(marbhttp_h3::H3Event<'_>) -> bool) -> Result<(), String> {
-            let mut got = false;
-            self.deliver(dir, ctx, dst, dst_tx, |ev| got |= pred(ev))?;
-            ensure!(got, "{msg}");
-            Ok(())
-        }
-        fn collect_into(
-            &mut self, dir: QuicDir, ctx: &str, dst: &mut marbhttp_h3::transport::H3TransportDriver, dst_tx: &mut Self, out: &mut Vec<u8>, mut pick: impl FnMut(marbhttp_h3::H3Event<'_>) -> Option<&[u8]>,
-        ) -> Result<(), String> {
-            out.clear();
-            self.deliver(dir, ctx, dst, dst_tx, |ev| {
-                if let Some(d) = pick(ev) {
-                    out.extend_from_slice(d);
-                }
-            })
-        }
-    }
-    impl marbhttp_h3::transport::QuicTransport for MemQuic {
-        type Error = ();
-        fn send_uni_stream(&mut self, sid: u64, data: &[u8]) -> Result<usize, ()> {
-            self.uni.push((sid, data.to_vec()));
-            Ok(data.len())
-        }
-        fn send_bidi_stream(&mut self, sid: u64, data: &[u8], fin: bool) -> Result<usize, ()> {
-            self.bidi.push((sid, data.to_vec(), fin));
-            Ok(data.len())
-        }
-        fn close_connection(&mut self, _: marbhttp_h3::H3ErrorCode, _: &[u8]) -> Result<(), ()> {
-            Ok(())
-        }
-        fn send_datagram(&mut self, data: &[u8]) -> Result<usize, ()> {
-            self.dgrams.push(data.to_vec());
-            Ok(data.len())
-        }
-        fn max_datagram_size(&self) -> Option<usize> {
-            Some(1200)
-        }
-    }
+    use crate::loopback::{MemQuicTransport as MemQuic, QuicDir};
     fn wt_h3_cfg(role: marbhttp_h3::H3Role) -> marbhttp_h3::H3Config {
         marbhttp_h3::H3Config::new().with_role(role).with_enable_connect_protocol(true).with_enable_h3_datagram(true).with_enable_webtransport(true)
     }

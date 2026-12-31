@@ -151,7 +151,7 @@ fn write_u4_escape(out: &mut Vec<u8>, v: u16) {
 
 /// Appends `2 * depth` ASCII space bytes to `out`.
 #[inline]
-pub fn write_indent(out: &mut Vec<u8>, depth: usize) {
+fn write_indent(out: &mut Vec<u8>, depth: usize) {
     const SPACES: &[u8; 32] = b"                                ";
     let mut rem = depth * 2;
     while rem > 0 {
@@ -185,20 +185,30 @@ fn write_nl_indent(out: &mut Vec<u8>, depth: usize) {
     }
 }
 
+/// Writes a JSON separator for either pretty (`Some(depth)`) or compact (`None`) formatting.
+#[inline]
+fn write_entry_sep(out: &mut Vec<u8>, idx: usize, depth: Option<usize>) {
+    match depth {
+        Some(d) if idx > 0 => write_comma_nl_indent(out, d),
+        Some(d) => write_nl_indent(out, d),
+        None if idx > 0 => out.extend_from_slice(b", "),
+        None => {}
+    }
+}
+
 /// Writes a sorted map of `(key, values)` in Python `httpbin` format:
 /// single value -> `"val"`, multiple values -> `["v1", "v2"]`, empty -> `{}`.
-pub fn write_kv_map(out: &mut Vec<u8>, pairs: &[(String, Vec<String>)], depth: usize) {
+/// When `depth` is `Some(d)`, formats with 2-space indentation; when `None`, writes compact JSON.
+pub fn write_kv_map_opt(out: &mut Vec<u8>, pairs: &[(String, Vec<String>)], depth: Option<usize>) {
     if pairs.is_empty() {
         out.extend_from_slice(b"{}");
         return;
     }
+    let inner = depth.map(|d| d + 1);
+    let arr_inner = depth.map(|d| d + 2);
     out.push(b'{');
     for (idx, (k, vals)) in pairs.iter().enumerate() {
-        if idx > 0 {
-            write_comma_nl_indent(out, depth + 1);
-        } else {
-            write_nl_indent(out, depth + 1);
-        }
+        write_entry_sep(out, idx, inner);
         write_json_str(out, k);
         out.extend_from_slice(b": ");
         if vals.len() == 1 {
@@ -206,40 +216,50 @@ pub fn write_kv_map(out: &mut Vec<u8>, pairs: &[(String, Vec<String>)], depth: u
         } else {
             out.push(b'[');
             for (vi, v) in vals.iter().enumerate() {
-                if vi > 0 {
-                    write_comma_nl_indent(out, depth + 2);
-                } else {
-                    write_nl_indent(out, depth + 2);
-                }
+                write_entry_sep(out, vi, arr_inner);
                 write_json_str(out, v);
             }
-            write_nl_indent(out, depth + 1);
+            if let Some(d) = inner {
+                write_nl_indent(out, d);
+            }
             out.push(b']');
         }
     }
-    write_nl_indent(out, depth);
+    if let Some(d) = depth {
+        write_nl_indent(out, d);
+    }
     out.push(b'}');
 }
 
+/// Writes a sorted pretty-printed map of `(key, values)` at indentation `depth`.
+pub fn write_kv_map(out: &mut Vec<u8>, pairs: &[(String, Vec<String>)], depth: usize) {
+    write_kv_map_opt(out, pairs, Some(depth));
+}
+
 /// Writes a sorted map of `(key, single_value)` directly to `out`.
-pub fn write_str_map(out: &mut Vec<u8>, pairs: &[(String, String)], depth: usize) {
+/// When `depth` is `Some(d)`, formats with 2-space indentation; when `None`, writes compact JSON.
+pub fn write_str_map_opt(out: &mut Vec<u8>, pairs: &[(String, String)], depth: Option<usize>) {
     if pairs.is_empty() {
         out.extend_from_slice(b"{}");
         return;
     }
+    let inner = depth.map(|d| d + 1);
     out.push(b'{');
     for (idx, (k, v)) in pairs.iter().enumerate() {
-        if idx > 0 {
-            write_comma_nl_indent(out, depth + 1);
-        } else {
-            write_nl_indent(out, depth + 1);
-        }
+        write_entry_sep(out, idx, inner);
         write_json_str(out, k);
         out.extend_from_slice(b": ");
         write_json_str(out, v);
     }
-    write_nl_indent(out, depth);
+    if let Some(d) = depth {
+        write_nl_indent(out, d);
+    }
     out.push(b'}');
+}
+
+/// Writes a sorted pretty-printed map of `(key, single_value)` at indentation `depth`.
+pub fn write_str_map(out: &mut Vec<u8>, pairs: &[(String, String)], depth: usize) {
+    write_str_map_opt(out, pairs, Some(depth));
 }
 
 /// Compact 8-byte `Copy` string reference into either the input JSON `&str` or `JsonArena::unescaped`.
