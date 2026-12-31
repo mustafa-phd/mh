@@ -699,69 +699,14 @@ pub fn accepts_any_type(accept: &str) -> bool {
 /// Exact `httpbin.org` / Werkzeug `STATUS_PHRASES` for `/status/<code>?body=1`.
 pub fn status_phrase(code: u16) -> &'static str {
     match code {
-        100 => "Continue",
-        101 => "Switching Protocols",
-        102 => "Processing",
-        103 => "Early Hints",
-        200 => "OK",
-        201 => "Created",
-        202 => "Accepted",
-        203 => "Non-Authoritative Information",
-        204 => "No Content",
-        205 => "Reset Content",
-        206 => "Partial Content",
-        207 => "Multi-Status",
-        208 => "Already Reported",
-        226 => "IM Used",
-        300 => "Multiple Choices",
-        301 => "Moved Permanently",
-        302 => "Found",
-        303 => "See Other",
-        304 => "Not Modified",
-        305 => "Use Proxy",
-        307 => "Temporary Redirect",
-        308 => "Permanent Redirect",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        402 => "Payment Required",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        406 => "Not Acceptable",
-        407 => "Proxy Authentication Required",
-        408 => "Request Timeout",
-        409 => "Conflict",
-        410 => "Gone",
-        411 => "Length Required",
-        412 => "Precondition Failed",
         413 => "Request Entity Too Large",
         414 => "Request URI Too Long",
-        415 => "Unsupported Media Type",
         416 => "Requested Range Not Satisfiable",
-        417 => "Expectation Failed",
-        418 => "I'm a teapot",
-        421 => "Misdirected Request",
         422 => "Unprocessable Entity",
-        423 => "Locked",
-        424 => "Failed Dependency",
-        425 => "Too Early",
-        426 => "Upgrade Required",
-        428 => "Precondition Required",
-        429 => "Too Many Requests",
-        431 => "Request Header Fields Too Large",
-        451 => "Unavailable For Legal Reasons",
-        500 => "Internal Server Error",
-        501 => "Not Implemented",
-        502 => "Bad Gateway",
-        503 => "Service Unavailable",
-        504 => "Gateway Timeout",
-        505 => "HTTP Version Not Supported",
-        506 => "Variant Also Negotiates",
-        507 => "Insufficient Storage",
-        508 => "Loop Detected",
-        510 => "Not Extended",
-        511 => "Network Authentication Required",
-        _ => "Unknown Status",
+        _ => match marbhttp_header_secure::canonical_reason(code) {
+            "" => "Unknown Status",
+            reason => reason,
+        },
     }
 }
 
@@ -1047,7 +992,6 @@ fn is_internal_v6(v6: Ipv6Addr) -> bool {
 
 /// Percent-encodes non-ASCII UTF-8 bytes and control characters in a Location URI (matching Werkzeug's `iri_to_uri` for ASCII hosts).
 pub fn encode_location_uri(target: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     if target.bytes().all(|b| (0x20..0x7f).contains(&b)) {
         return target.to_owned();
     }
@@ -1056,9 +1000,10 @@ pub fn encode_location_uri(target: &str) -> String {
         if (0x20..0x7f).contains(&b) {
             out.push(b as char);
         } else {
+            let [hi, lo] = crate::hex_pair_upper(b);
             out.push('%');
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0xf) as usize] as char);
+            out.push(hi as char);
+            out.push(lo as char);
         }
     }
     out

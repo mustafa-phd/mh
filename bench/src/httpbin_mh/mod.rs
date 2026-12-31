@@ -1259,39 +1259,75 @@ mod epoll_sys {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn serve_epoll(listener: TcpListener, stop: Option<Arc<AtomicBool>>) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
+trait EventReactor {
+    fn on_add(&mut self, conn: &mut Connection, token: u64) -> bool;
+    fn on_update(&mut self, conn: &mut Connection, token: u64) -> bool;
+    fn on_remove(&mut self, conn: &Connection);
+}
 
-    use epoll_sys::{Epoll, EpollEvent, EPOLLERR, EPOLLHUP, EPOLLIN, EPOLLOUT, EPOLLRDHUP};
+#[cfg(not(target_os = "linux"))]
+struct NoopReactor;
 
-    const LISTENER_TOKEN: u64 = 0;
+#[cfg(not(target_os = "linux"))]
+impl EventReactor for NoopReactor {
+    #[inline]
+    fn on_add(&mut self, _conn: &mut Connection, _token: u64) -> bool {
+        true
+    }
 
-    let epoll = Epoll::new()?;
-    epoll.add(listener.as_raw_fd(), EPOLLIN, LISTENER_TOKEN)?;
+    #[inline]
+    fn on_update(&mut self, _conn: &mut Connection, _token: u64) -> bool {
+        true
+    }
 
-    let mut pool = ConnStatePool::default();
-    let mut conns: ConnSlab<Connection> = ConnSlab::with_capacity(64);
-    let mut timer_heap: BinaryHeap<Reverse<(Instant, u64)>> = BinaryHeap::with_capacity(32);
-    let mut active_drips: usize = 0;
-    let mut events = [EpollEvent { events: 0, data: 0 }; 256];
-    let mut last_sweep = Instant::now();
-    let mut expired_conns: Vec<u64> = Vec::with_capacity(16);
+    #[inline]
+    fn on_remove(&mut self, _conn: &Connection) {}
+}
 
-    loop {
-        if stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)) {
-            return Ok(());
+#[derive(Clone, Copy)]
+enum DriveReason {
+    #[cfg(unix)]
+    Io { err: bool, hup: bool },
+    #[cfg(unix)]
+    Timer(Instant),
+    #[cfg(not(unix))]
+    Poll,
+}
+
+struct EventLoopState {
+    pool: ConnStatePool,
+    conns: ConnSlab<Connection>,
+    timer_heap: BinaryHeap<Reverse<(Instant, u64)>>,
+    active_drips: usize,
+    #[cfg(unix)]
+    last_sweep: Instant,
+    #[cfg(unix)]
+    expired_conns: Vec<u64>,
+}
+
+impl EventLoopState {
+    fn new() -> Self {
+        Self {
+            pool: ConnStatePool::default(),
+            conns: ConnSlab::with_capacity(64),
+            timer_heap: BinaryHeap::with_capacity(32),
+            active_drips: 0,
+            #[cfg(unix)]
+            last_sweep: Instant::now(),
+            #[cfg(unix)]
+            expired_conns: Vec::with_capacity(16),
         }
+    }
 
-        let now = Instant::now();
-        let max_wait_ms: i32 = if stop.is_some() { 5 } else { 50 };
+    /// O(1) amortized next-deadline lookup via min-heap (zero scan when no timers are active).
+    #[cfg(unix)]
+    #[inline]
+    fn next_timeout_ms(&mut self, now: Instant, max_wait_ms: i32) -> i32 {
         let mut timeout_ms = max_wait_ms;
-
-        // O(1) amortized next-deadline lookup via min-heap (zero scan when no timers are active).
-        while let Some(&Reverse((dl, tok))) = timer_heap.peek() {
-            let valid = conns.get(tok).is_some_and(|c| c.next_deadline() == Some(dl));
+        while let Some(&Reverse((dl, tok))) = self.timer_heap.peek() {
+            let valid = self.conns.get(tok).is_some_and(|c| c.next_deadline() == Some(dl));
             if !valid {
-                timer_heap.pop();
+                self.timer_heap.pop();
                 continue;
             }
             if dl <= now {
@@ -1302,159 +1338,151 @@ fn serve_epoll(listener: TcpListener, stop: Option<Arc<AtomicBool>>) -> std::io:
             }
             break;
         }
+        timeout_ms
+    }
 
-        let n = epoll.wait(&mut events, timeout_ms)?;
-        let now = Instant::now();
-
-        for ev in &events[..n] {
-            let ev_mask = ev.events;
-            let token = ev.data;
-            if token == LISTENER_TOKEN {
-                loop {
-                    match listener.accept() {
-                        Ok((mut stream, peer)) => {
-                            let _ = stream.set_nonblocking(true);
-                            if conns.len() >= MAX_CONNS_PER_WORKER {
-                                let _ = stream.write(SERVICE_UNAVAILABLE_503);
-                                continue;
-                            }
-                            let _ = stream.set_nodelay(true);
-                            let raw_fd = stream.as_raw_fd();
-                            let mut conn = Connection::new(stream, peer, pool.acquire(), now);
-                            let status = conn.drive(now, active_drips < MAX_CONCURRENT_DRIPS);
-                            if status == DriveStatus::Close {
-                                pool.release(conn.state);
-                                continue;
-                            }
-                            let is_drip = conn.is_dripping();
-                            let dl = conn.next_deadline();
-                            let interest = compute_interest(&conn);
-                            conn.interest = interest;
-                            let tok = conns.insert(conn);
-                            if epoll.add(raw_fd, interest, tok).is_ok() {
-                                if is_drip {
-                                    active_drips += 1;
-                                }
-                                if let Some(deadline) = dl {
-                                    timer_heap.push(Reverse((deadline, tok)));
-                                }
-                            } else if let Some(conn) = conns.remove(tok) {
-                                pool.release(conn.state);
-                            }
-                        }
-                        Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
-                        Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
-                        Err(_) => break,
-                    }
-                }
-                continue;
+    #[inline]
+    fn remove_conn<R: EventReactor>(&mut self, token: u64, reactor: &mut R) -> bool {
+        if let Some(conn) = self.conns.remove(token) {
+            if conn.is_dripping() {
+                self.active_drips = self.active_drips.saturating_sub(1);
             }
-
-            let mut remove = false;
-            if let Some(conn) = conns.get_mut(token) {
-                let was_drip = conn.is_dripping();
-                let prev_dl = conn.next_deadline();
-                if (ev_mask & EPOLLERR) != 0 || ((ev_mask & EPOLLHUP) != 0 && !conn.want_read()) || conn.drive(now, active_drips < MAX_CONCURRENT_DRIPS) == DriveStatus::Close {
-                    remove = true;
-                } else {
-                    let is_drip = conn.is_dripping();
-                    if !was_drip && is_drip {
-                        active_drips += 1;
-                    } else if was_drip && !is_drip {
-                        active_drips = active_drips.saturating_sub(1);
-                    }
-                    if let Some(dl) = conn.next_deadline()
-                        && Some(dl) != prev_dl
-                    {
-                        timer_heap.push(Reverse((dl, token)));
-                    }
-                    let desired = compute_interest(conn);
-                    if desired != conn.interest {
-                        if epoll.modify(conn.stream.as_raw_fd(), desired, token).is_ok() {
-                            conn.interest = desired;
-                        } else {
-                            remove = true;
-                        }
-                    }
-                }
-            }
-            if remove && let Some(conn) = conns.remove(token) {
-                if conn.is_dripping() {
-                    active_drips = active_drips.saturating_sub(1);
-                }
-                epoll.del(conn.stream.as_raw_fd());
-                pool.release(conn.state);
-            }
-        }
-
-        // Drive due timer-scheduled connections (/delay, /drip) in O(k log T).
-        while let Some(&Reverse((dl, tok))) = timer_heap.peek() {
-            if dl > now {
-                break;
-            }
-            timer_heap.pop();
-            let mut remove = false;
-            if let Some(conn) = conns.get_mut(tok) {
-                if conn.next_deadline() != Some(dl) {
-                    continue;
-                }
-                let was_drip = conn.is_dripping();
-                if conn.drive(now, active_drips < MAX_CONCURRENT_DRIPS) == DriveStatus::Close {
-                    remove = true;
-                } else {
-                    let is_drip = conn.is_dripping();
-                    if !was_drip && is_drip {
-                        active_drips += 1;
-                    } else if was_drip && !is_drip {
-                        active_drips = active_drips.saturating_sub(1);
-                    }
-                    if let Some(next_dl) = conn.next_deadline() {
-                        timer_heap.push(Reverse((next_dl, tok)));
-                    }
-                    let desired = compute_interest(conn);
-                    if desired != conn.interest {
-                        if epoll.modify(conn.stream.as_raw_fd(), desired, tok).is_ok() {
-                            conn.interest = desired;
-                        } else {
-                            remove = true;
-                        }
-                    }
-                }
-            }
-            if remove && let Some(conn) = conns.remove(tok) {
-                if conn.is_dripping() {
-                    active_drips = active_drips.saturating_sub(1);
-                }
-                epoll.del(conn.stream.as_raw_fd());
-                pool.release(conn.state);
-            }
-        }
-
-        // Periodically sweep idle / header-timeout / body-timeout connections.
-        if conns.len() > 0 && now.duration_since(last_sweep) >= Duration::from_millis(250) {
-            last_sweep = now;
-            expired_conns.clear();
-            for (idx, slot) in conns.slots.iter().enumerate() {
-                if let Some(ref conn) = slot.item
-                    && conn.is_timed_out(now)
-                {
-                    expired_conns.push(ConnSlab::<Connection>::encode(idx, slot.generation));
-                }
-            }
-            for tok in expired_conns.drain(..) {
-                if let Some(conn) = conns.remove(tok) {
-                    if conn.is_dripping() {
-                        active_drips = active_drips.saturating_sub(1);
-                    }
-                    epoll.del(conn.stream.as_raw_fd());
-                    pool.release(conn.state);
-                }
-            }
+            reactor.on_remove(&conn);
+            self.pool.release(conn.state);
+            true
+        } else {
+            false
         }
     }
 
     #[inline]
+    fn accept_ready<R: EventReactor>(&mut self, listener: &TcpListener, now: Instant, reactor: &mut R, drive_immediately: bool) -> bool {
+        let mut accepted = false;
+        loop {
+            match listener.accept() {
+                Ok((mut stream, peer)) => {
+                    accepted = true;
+                    let _ = stream.set_nonblocking(true);
+                    if self.conns.len() >= MAX_CONNS_PER_WORKER {
+                        let _ = stream.write(SERVICE_UNAVAILABLE_503);
+                        continue;
+                    }
+                    let _ = stream.set_nodelay(true);
+                    let mut conn = Connection::new(stream, peer, self.pool.acquire(), now);
+                    if drive_immediately && conn.drive(now, self.active_drips < MAX_CONCURRENT_DRIPS) == DriveStatus::Close {
+                        self.pool.release(conn.state);
+                        continue;
+                    }
+                    let is_drip = conn.is_dripping();
+                    let dl = conn.next_deadline();
+                    let tok = self.conns.insert(conn);
+                    let added = self.conns.get_mut(tok).is_some_and(|c| reactor.on_add(c, tok));
+                    if added {
+                        if is_drip {
+                            self.active_drips += 1;
+                        }
+                        if let Some(deadline) = dl {
+                            self.timer_heap.push(Reverse((deadline, tok)));
+                        }
+                    } else if let Some(conn) = self.conns.remove(tok) {
+                        self.pool.release(conn.state);
+                    }
+                }
+                Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        accepted
+    }
+
+    #[inline]
+    fn drive_token<R: EventReactor>(&mut self, token: u64, now: Instant, reason: DriveReason, reactor: &mut R) -> bool {
+        let mut remove = false;
+        if let Some(conn) = self.conns.get_mut(token) {
+            let (err, hup, check_timeout, expected_deadline) = match reason {
+                #[cfg(unix)]
+                DriveReason::Io { err, hup } => (err, hup, false, None),
+                #[cfg(unix)]
+                DriveReason::Timer(dl) => (false, false, false, Some(dl)),
+                #[cfg(not(unix))]
+                DriveReason::Poll => (false, false, true, None),
+            };
+            if let Some(dl) = expected_deadline
+                && conn.next_deadline() != Some(dl)
+            {
+                return false;
+            }
+            let was_drip = conn.is_dripping();
+            let prev_dl = if expected_deadline.is_some() { None } else { conn.next_deadline() };
+            if err || (hup && !conn.want_read()) || conn.drive(now, self.active_drips < MAX_CONCURRENT_DRIPS) == DriveStatus::Close || (check_timeout && conn.is_timed_out(now)) {
+                remove = true;
+            } else {
+                let is_drip = conn.is_dripping();
+                if !was_drip && is_drip {
+                    self.active_drips += 1;
+                } else if was_drip && !is_drip {
+                    self.active_drips = self.active_drips.saturating_sub(1);
+                }
+                if let Some(dl) = conn.next_deadline()
+                    && Some(dl) != prev_dl
+                {
+                    self.timer_heap.push(Reverse((dl, token)));
+                }
+                if !reactor.on_update(conn, token) {
+                    remove = true;
+                }
+            }
+        }
+        remove && self.remove_conn(token, reactor)
+    }
+
+    /// Drives due timer-scheduled connections (`/delay`, `/drip`) in O(k log T).
+    #[cfg(unix)]
+    #[inline]
+    fn drive_due_timers<R: EventReactor>(&mut self, now: Instant, reactor: &mut R) {
+        while let Some(&Reverse((dl, tok))) = self.timer_heap.peek() {
+            if dl > now {
+                break;
+            }
+            self.timer_heap.pop();
+            self.drive_token(tok, now, DriveReason::Timer(dl), reactor);
+        }
+    }
+
+    /// Periodically sweeps idle / header-timeout / body-timeout connections.
+    #[cfg(unix)]
+    #[inline]
+    fn sweep_expired<R: EventReactor>(&mut self, now: Instant, reactor: &mut R) {
+        if self.conns.len() > 0 && now.duration_since(self.last_sweep) >= Duration::from_millis(250) {
+            self.last_sweep = now;
+            self.expired_conns.clear();
+            for (idx, slot) in self.conns.slots.iter().enumerate() {
+                if let Some(ref conn) = slot.item
+                    && conn.is_timed_out(now)
+                {
+                    self.expired_conns.push(ConnSlab::<Connection>::encode(idx, slot.generation));
+                }
+            }
+            for i in 0..self.expired_conns.len() {
+                let tok = self.expired_conns[i];
+                self.remove_conn(tok, reactor);
+            }
+            self.expired_conns.clear();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct EpollReactor {
+    epoll: epoll_sys::Epoll,
+}
+
+#[cfg(target_os = "linux")]
+impl EpollReactor {
+    #[inline]
     fn compute_interest(conn: &Connection) -> u32 {
+        use epoll_sys::{EPOLLIN, EPOLLOUT, EPOLLRDHUP};
         let mut mask = EPOLLRDHUP;
         if conn.want_read() {
             mask |= EPOLLIN;
@@ -1463,6 +1491,77 @@ fn serve_epoll(listener: TcpListener, stop: Option<Arc<AtomicBool>>) -> std::io:
             mask |= EPOLLOUT;
         }
         mask
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl EventReactor for EpollReactor {
+    #[inline]
+    fn on_add(&mut self, conn: &mut Connection, token: u64) -> bool {
+        use std::os::fd::AsRawFd;
+        let interest = Self::compute_interest(conn);
+        conn.interest = interest;
+        self.epoll.add(conn.stream.as_raw_fd(), interest, token).is_ok()
+    }
+
+    #[inline]
+    fn on_update(&mut self, conn: &mut Connection, token: u64) -> bool {
+        use std::os::fd::AsRawFd;
+        let desired = Self::compute_interest(conn);
+        if desired == conn.interest {
+            return true;
+        }
+        if self.epoll.modify(conn.stream.as_raw_fd(), desired, token).is_ok() {
+            conn.interest = desired;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    fn on_remove(&mut self, conn: &Connection) {
+        use std::os::fd::AsRawFd;
+        self.epoll.del(conn.stream.as_raw_fd());
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn serve_epoll(listener: TcpListener, stop: Option<Arc<AtomicBool>>) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    use epoll_sys::{Epoll, EpollEvent, EPOLLERR, EPOLLHUP, EPOLLIN};
+
+    const LISTENER_TOKEN: u64 = 0;
+
+    let epoll = Epoll::new()?;
+    epoll.add(listener.as_raw_fd(), EPOLLIN, LISTENER_TOKEN)?;
+    let mut reactor = EpollReactor { epoll };
+    let mut state = EventLoopState::new();
+    let mut events = [EpollEvent { events: 0, data: 0 }; 256];
+
+    loop {
+        if stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)) {
+            return Ok(());
+        }
+
+        let max_wait_ms: i32 = if stop.is_some() { 5 } else { 50 };
+        let timeout_ms = state.next_timeout_ms(Instant::now(), max_wait_ms);
+        let n = reactor.epoll.wait(&mut events, timeout_ms)?;
+        let now = Instant::now();
+
+        for ev in &events[..n] {
+            let token = ev.data;
+            if token == LISTENER_TOKEN {
+                let _ = state.accept_ready(&listener, now, &mut reactor, true);
+                continue;
+            }
+            let ev_mask = ev.events;
+            state.drive_token(token, now, DriveReason::Io { err: (ev_mask & EPOLLERR) != 0, hup: (ev_mask & EPOLLHUP) != 0 }, &mut reactor);
+        }
+
+        state.drive_due_timers(now, &mut reactor);
+        state.sweep_expired(now, &mut reactor);
     }
 }
 
@@ -1511,42 +1610,22 @@ fn serve_poll_fallback(listener: TcpListener, stop: Option<Arc<AtomicBool>>) -> 
 
     use poll_sys::{PollFd, POLLERR, POLLHUP, POLLIN, POLLOUT};
 
-    let mut pool = ConnStatePool::default();
-    let mut conns: ConnSlab<Connection> = ConnSlab::with_capacity(64);
-    let mut timer_heap: BinaryHeap<Reverse<(Instant, u64)>> = BinaryHeap::with_capacity(32);
-    let mut active_drips: usize = 0;
+    let mut reactor = NoopReactor;
+    let mut state = EventLoopState::new();
     let mut pollfds: Vec<PollFd> = Vec::with_capacity(65);
     let mut tokens: Vec<u64> = Vec::with_capacity(64);
-    let mut last_sweep = Instant::now();
-    let mut expired_conns: Vec<u64> = Vec::with_capacity(16);
 
     loop {
         if stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)) {
             return Ok(());
         }
-        let now = Instant::now();
         let max_wait_ms: i32 = if stop.is_some() { 5 } else { 50 };
-        let mut timeout_ms = max_wait_ms;
-
-        while let Some(&Reverse((dl, tok))) = timer_heap.peek() {
-            let valid = conns.get(tok).is_some_and(|c| c.next_deadline() == Some(dl));
-            if !valid {
-                timer_heap.pop();
-                continue;
-            }
-            if dl <= now {
-                timeout_ms = 0;
-            } else {
-                let rem_ms = dl.duration_since(now).as_millis().min(max_wait_ms as u128) as i32;
-                timeout_ms = timeout_ms.min(rem_ms.max(1));
-            }
-            break;
-        }
+        let timeout_ms = state.next_timeout_ms(Instant::now(), max_wait_ms);
 
         pollfds.clear();
         tokens.clear();
         pollfds.push(PollFd { fd: listener.as_raw_fd(), events: POLLIN, revents: 0 });
-        for (idx, slot) in conns.slots.iter().enumerate() {
+        for (idx, slot) in state.conns.slots.iter().enumerate() {
             if let Some(ref conn) = slot.item {
                 let mut ev = 0i16;
                 if conn.want_read() {
@@ -1564,130 +1643,25 @@ fn serve_poll_fallback(listener: TcpListener, stop: Option<Arc<AtomicBool>>) -> 
         let now = Instant::now();
 
         if (pollfds[0].revents & POLLIN) != 0 {
-            loop {
-                match listener.accept() {
-                    Ok((mut stream, peer)) => {
-                        let _ = stream.set_nonblocking(true);
-                        if conns.len() >= MAX_CONNS_PER_WORKER {
-                            let _ = stream.write(SERVICE_UNAVAILABLE_503);
-                            continue;
-                        }
-                        let _ = stream.set_nodelay(true);
-                        let mut conn = Connection::new(stream, peer, pool.acquire(), now);
-                        if conn.drive(now, active_drips < MAX_CONCURRENT_DRIPS) == DriveStatus::Close {
-                            pool.release(conn.state);
-                            continue;
-                        }
-                        let is_drip = conn.is_dripping();
-                        let dl = conn.next_deadline();
-                        let tok = conns.insert(conn);
-                        if is_drip {
-                            active_drips += 1;
-                        }
-                        if let Some(deadline) = dl {
-                            timer_heap.push(Reverse((deadline, tok)));
-                        }
-                    }
-                    Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
-                    Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                }
-            }
+            let _ = state.accept_ready(&listener, now, &mut reactor, true);
         }
 
         for (i, &tok) in tokens.iter().enumerate() {
             let revents = pollfds[i + 1].revents;
-            if revents == 0 {
-                continue;
-            }
-            let mut remove = false;
-            if let Some(conn) = conns.get_mut(tok) {
-                let was_drip = conn.is_dripping();
-                let prev_dl = conn.next_deadline();
-                if (revents & POLLERR) != 0 || ((revents & POLLHUP) != 0 && !conn.want_read()) || conn.drive(now, active_drips < MAX_CONCURRENT_DRIPS) == DriveStatus::Close {
-                    remove = true;
-                } else {
-                    let is_drip = conn.is_dripping();
-                    if !was_drip && is_drip {
-                        active_drips += 1;
-                    } else if was_drip && !is_drip {
-                        active_drips = active_drips.saturating_sub(1);
-                    }
-                    if let Some(dl) = conn.next_deadline()
-                        && Some(dl) != prev_dl
-                    {
-                        timer_heap.push(Reverse((dl, tok)));
-                    }
-                }
-            }
-            if remove && let Some(conn) = conns.remove(tok) {
-                if conn.is_dripping() {
-                    active_drips = active_drips.saturating_sub(1);
-                }
-                pool.release(conn.state);
+            if revents != 0 {
+                state.drive_token(tok, now, DriveReason::Io { err: (revents & POLLERR) != 0, hup: (revents & POLLHUP) != 0 }, &mut reactor);
             }
         }
 
-        while let Some(&Reverse((dl, tok))) = timer_heap.peek() {
-            if dl > now {
-                break;
-            }
-            timer_heap.pop();
-            let mut remove = false;
-            if let Some(conn) = conns.get_mut(tok) {
-                if conn.next_deadline() != Some(dl) {
-                    continue;
-                }
-                let was_drip = conn.is_dripping();
-                if conn.drive(now, active_drips < MAX_CONCURRENT_DRIPS) == DriveStatus::Close {
-                    remove = true;
-                } else {
-                    let is_drip = conn.is_dripping();
-                    if !was_drip && is_drip {
-                        active_drips += 1;
-                    } else if was_drip && !is_drip {
-                        active_drips = active_drips.saturating_sub(1);
-                    }
-                    if let Some(next_dl) = conn.next_deadline() {
-                        timer_heap.push(Reverse((next_dl, tok)));
-                    }
-                }
-            }
-            if remove && let Some(conn) = conns.remove(tok) {
-                if conn.is_dripping() {
-                    active_drips = active_drips.saturating_sub(1);
-                }
-                pool.release(conn.state);
-            }
-        }
-
-        if conns.len() > 0 && now.duration_since(last_sweep) >= Duration::from_millis(250) {
-            last_sweep = now;
-            expired_conns.clear();
-            for (idx, slot) in conns.slots.iter().enumerate() {
-                if let Some(ref conn) = slot.item
-                    && conn.is_timed_out(now)
-                {
-                    expired_conns.push(ConnSlab::<Connection>::encode(idx, slot.generation));
-                }
-            }
-            for tok in expired_conns.drain(..) {
-                if let Some(conn) = conns.remove(tok) {
-                    if conn.is_dripping() {
-                        active_drips = active_drips.saturating_sub(1);
-                    }
-                    pool.release(conn.state);
-                }
-            }
-        }
+        state.drive_due_timers(now, &mut reactor);
+        state.sweep_expired(now, &mut reactor);
     }
 }
 
 #[cfg(all(not(target_os = "linux"), not(unix)))]
 fn serve_poll_fallback(listener: TcpListener, stop: Option<Arc<AtomicBool>>) -> std::io::Result<()> {
-    let mut pool = ConnStatePool::default();
-    let mut conns: ConnSlab<Connection> = ConnSlab::with_capacity(64);
-    let mut active_drips: usize = 0;
+    let mut reactor = NoopReactor;
+    let mut state = EventLoopState::new();
     let mut tokens: Vec<u64> = Vec::with_capacity(64);
     let mut idle_spins: u32 = 0;
 
@@ -1696,51 +1670,15 @@ fn serve_poll_fallback(listener: TcpListener, stop: Option<Arc<AtomicBool>>) -> 
             return Ok(());
         }
         let now = Instant::now();
-        let mut did_work = false;
-        loop {
-            match listener.accept() {
-                Ok((mut stream, peer)) => {
-                    did_work = true;
-                    let _ = stream.set_nonblocking(true);
-                    if conns.len() >= MAX_CONNS_PER_WORKER {
-                        let _ = stream.write(SERVICE_UNAVAILABLE_503);
-                        continue;
-                    }
-                    let _ = stream.set_nodelay(true);
-                    let conn = Connection::new(stream, peer, pool.acquire(), now);
-                    conns.insert(conn);
-                }
-                Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
-                Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(_) => break,
-            }
-        }
+        let mut did_work = state.accept_ready(&listener, now, &mut reactor, false);
         tokens.clear();
-        for (idx, slot) in conns.slots.iter().enumerate() {
+        for (idx, slot) in state.conns.slots.iter().enumerate() {
             if slot.item.is_some() {
                 tokens.push(ConnSlab::<Connection>::encode(idx, slot.generation));
             }
         }
         for tok in tokens.drain(..) {
-            let mut remove = false;
-            if let Some(conn) = conns.get_mut(tok) {
-                let was_drip = conn.is_dripping();
-                if conn.drive(now, active_drips < MAX_CONCURRENT_DRIPS) == DriveStatus::Close || conn.is_timed_out(now) {
-                    remove = true;
-                } else {
-                    let is_drip = conn.is_dripping();
-                    if !was_drip && is_drip {
-                        active_drips += 1;
-                    } else if was_drip && !is_drip {
-                        active_drips = active_drips.saturating_sub(1);
-                    }
-                }
-            }
-            if remove && let Some(conn) = conns.remove(tok) {
-                if conn.is_dripping() {
-                    active_drips = active_drips.saturating_sub(1);
-                }
-                pool.release(conn.state);
+            if state.drive_token(tok, now, DriveReason::Poll, &mut reactor) {
                 did_work = true;
             }
         }
