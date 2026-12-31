@@ -34,6 +34,8 @@ pub enum DigestError {
     InvalidDigestValue,
     /// `Want-Content-Digest` / `Want-Repr-Digest` preference was not an SFV integer in `0..=10`.
     InvalidPreference,
+    /// Digest header specified an RFC 9530 §5 deprecated or cryptographically weak hash algorithm.
+    DeprecatedAlgorithm,
     /// Destination [`ByteSink`] overflowed.
     Overflow,
 }
@@ -45,8 +47,27 @@ impl fmt::Display for DigestError {
             Self::Sfv(e) => fmt::Display::fmt(&e, f),
             Self::InvalidDigestValue => f.write_str("RFC 9530 digest member must be an SFV byte sequence"),
             Self::InvalidPreference => f.write_str("RFC 9530 digest preference must be an integer in 0..=10"),
+            Self::DeprecatedAlgorithm => f.write_str("RFC 9530 deprecated or weak digest algorithm rejected"),
             Self::Overflow => f.write_str("RFC 9530 digest sink overflow"),
         }
+    }
+}
+
+/// Returns `true` if `algorithm` is a deprecated or weak digest algorithm per RFC 9530 §5
+/// (`md5`, `sha`, `unixsum`, `unixcksum`, `adler32`, `crc32c`).
+#[inline]
+pub fn is_deprecated_algorithm(algorithm: &[u8]) -> bool {
+    let Some(&first) = algorithm.first() else {
+        return false;
+    };
+    match (algorithm.len(), first) {
+        (3, b'm') => algorithm == b"md5",
+        (3, b's') => algorithm == b"sha",
+        (6, b'c') => algorithm == b"crc32c",
+        (7, b'a') => algorithm == b"adler32",
+        (7, b'u') => algorithm == b"unixsum",
+        (9, b'u') => algorithm == b"unixcksum",
+        _ => false,
     }
 }
 
@@ -192,23 +213,9 @@ fn validate_dict_with(input: &[u8], check: fn(BareItem<'_>) -> bool, err: Digest
 }
 
 #[inline(always)]
-fn scan_sfv_key_eq(input: &[u8], mut i: usize) -> Option<usize> {
-    let &first = input.get(i)?;
-    if !(first.is_ascii_lowercase() || first == b'*') {
-        return None;
-    }
-    i += 1;
-    while i < input.len() {
-        let b = input[i];
-        if b == b'=' {
-            return Some(i);
-        }
-        if !(b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.' | b'*')) {
-            return None;
-        }
-        i += 1;
-    }
-    None
+fn scan_sfv_key_eq(input: &[u8], i: usize) -> Option<usize> {
+    let end = sfv::scan_key_end(input, i)?;
+    (input.get(end) == Some(&b'=')).then_some(end)
 }
 
 #[inline]
@@ -376,9 +383,33 @@ def_digest_dict_header! {
     pub struct ContentDigest (b"content-digest", validate_digest_dict, DigestIter, &'a [u8], value);
 }
 
+impl<'a> ContentDigest<'a> {
+    /// Parses a `Content-Digest` header and rejects RFC 9530 §5 deprecated/weak hash algorithms.
+    #[inline]
+    pub fn parse_strict(input: &'a [u8]) -> Result<Self, DigestError> {
+        let parsed = Self::parse(input)?;
+        for entry in parsed.iter() {
+            ensure!(!is_deprecated_algorithm(entry.algorithm), DigestError::DeprecatedAlgorithm);
+        }
+        Ok(parsed)
+    }
+}
+
 def_digest_dict_header! {
     /// Zero-copy validated RFC 9530 §3 `Repr-Digest` header value.
     pub struct ReprDigest (b"repr-digest", validate_digest_dict, DigestIter, &'a [u8], value);
+}
+
+impl<'a> ReprDigest<'a> {
+    /// Parses a `Repr-Digest` header and rejects RFC 9530 §5 deprecated/weak hash algorithms.
+    #[inline]
+    pub fn parse_strict(input: &'a [u8]) -> Result<Self, DigestError> {
+        let parsed = Self::parse(input)?;
+        for entry in parsed.iter() {
+            ensure!(!is_deprecated_algorithm(entry.algorithm), DigestError::DeprecatedAlgorithm);
+        }
+        Ok(parsed)
+    }
 }
 
 def_digest_dict_header! {
@@ -386,9 +417,35 @@ def_digest_dict_header! {
     pub struct WantContentDigest (b"want-content-digest", validate_want_digest_dict, WantDigestIter, u8, weight);
 }
 
+impl<'a> WantContentDigest<'a> {
+    /// Parses a `Want-Content-Digest` header and rejects any RFC 9530 §5 deprecated/weak hash algorithm
+    /// requested with a non-zero preference weight (`1..=10`).
+    #[inline]
+    pub fn parse_strict(input: &'a [u8]) -> Result<Self, DigestError> {
+        let parsed = Self::parse(input)?;
+        for pref in parsed.iter() {
+            ensure!(pref.weight == 0 || !is_deprecated_algorithm(pref.algorithm), DigestError::DeprecatedAlgorithm);
+        }
+        Ok(parsed)
+    }
+}
+
 def_digest_dict_header! {
     /// Zero-copy validated RFC 9530 §4 `Want-Repr-Digest` header value.
     pub struct WantReprDigest (b"want-repr-digest", validate_want_digest_dict, WantDigestIter, u8, weight);
+}
+
+impl<'a> WantReprDigest<'a> {
+    /// Parses a `Want-Repr-Digest` header and rejects any RFC 9530 §5 deprecated/weak hash algorithm
+    /// requested with a non-zero preference weight (`1..=10`).
+    #[inline]
+    pub fn parse_strict(input: &'a [u8]) -> Result<Self, DigestError> {
+        let parsed = Self::parse(input)?;
+        for pref in parsed.iter() {
+            ensure!(pref.weight == 0 || !is_deprecated_algorithm(pref.algorithm), DigestError::DeprecatedAlgorithm);
+        }
+        Ok(parsed)
+    }
 }
 
 /// Transactionally encodes a non-empty slice of [`DigestEntry`] items as an RFC 9530 SFV dictionary into `out`.

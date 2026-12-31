@@ -44,6 +44,7 @@ pub mod binary_http;
 pub mod browser_sec;
 pub mod cdn_cache;
 mod codec;
+pub mod compression_dict;
 pub mod content_disposition;
 pub mod cookie;
 pub mod cors;
@@ -68,6 +69,7 @@ mod priority;
 pub mod range;
 pub mod redirect;
 pub mod server_timing;
+mod sig_crypto;
 mod sink;
 pub mod trace_context;
 mod trailer_allowlist;
@@ -407,9 +409,12 @@ pub mod _swar {
             *d = b.to_ascii_lowercase();
         }
     }
-    #[doc = "Scans an RFC 9110 `tchar` token starting at `i` using the `TCHAR_LUT` lookup table, returning the index of the first non-`tchar` byte."]
+    #[doc = "Scans an RFC 9110 `tchar` token starting at `i` using 8-byte SWAR + `TCHAR_LUT`, returning the index of the first non-`tchar` byte."]
     #[inline]
     pub fn scan_token_end(input: &[u8], mut i: usize) -> usize {
+        while i + 8 <= input.len() && swar_bad_alnum8(read_le_u64(input, i)) == 0 {
+            i += 8;
+        }
         while i < input.len() && super::is_tchar_byte(input[i]) {
             i += 1;
         }
@@ -1733,9 +1738,8 @@ fn max_sub_lo_16<const LO: u8>(mut a: [u8; 16], c: &[u8; 16]) -> [u8; 16] {
     }
     a
 }
-#[inline]
-fn is_all_ascii_range_ge32<const LO: u8, const SPAN: u8>(value: &[u8]) -> bool {
-    let l = value.len();
+#[inline(never)]
+fn is_all_ascii_range_gt64<const LO: u8, const SPAN: u8>(value: &[u8]) -> bool {
     #[cfg(target_feature = "avx2")]
     {
         #[inline(always)]
@@ -1753,19 +1757,9 @@ fn is_all_ascii_range_ge32<const LO: u8, const SPAN: u8>(value: &[u8]) -> bool {
             }
             any == 0
         }
-        if l <= 64
-            && let (Some(f), Some(t)) = (value.first_chunk::<32>(), value.last_chunk::<32>())
-        {
-            let mut acc = [0u8; 32];
-            for i in 0..32 {
-                acc[i] = f[i].wrapping_sub(LO).max(t[i].wrapping_sub(LO)).saturating_sub(SPAN);
-            }
-            return is_zero_32(acc);
-        }
         let (mut a0, mut a1, (chunks, rem)) = ([0u8; 32], [0u8; 32], value.as_chunks::<64>());
         for ch in chunks {
-            let (c0, c1) = (ch.first_chunk::<32>(), ch.last_chunk::<32>());
-            if let (Some(c0), Some(c1)) = (c0, c1) {
+            if let (Some(c0), Some(c1)) = (ch.first_chunk::<32>(), ch.last_chunk::<32>()) {
                 a0 = max_sub_lo_32::<LO>(a0, c0);
                 a1 = max_sub_lo_32::<LO>(a1, c1);
             }
@@ -1784,22 +1778,17 @@ fn is_all_ascii_range_ge32<const LO: u8, const SPAN: u8>(value: &[u8]) -> bool {
     }
     #[cfg(not(target_feature = "avx2"))]
     {
-        let (mut a0, mut a1) = ([0u8; 16], [0u8; 16]);
-        if l <= 64 {
-            a0 = max_sub_lo_16::<LO>(a0, chunk16(value, 0));
-            a1 = max_sub_lo_16::<LO>(a1, chunk16(value, 16));
-        } else {
-            let (chunks, rem) = value.as_chunks::<64>();
-            for ch in chunks {
-                a0 = max_sub_lo_16::<LO>(a0, chunk16(ch, 0));
-                a1 = max_sub_lo_16::<LO>(a1, chunk16(ch, 16));
-                a0 = max_sub_lo_16::<LO>(a0, chunk16(ch, 32));
-                a1 = max_sub_lo_16::<LO>(a1, chunk16(ch, 48));
-            }
-            if rem.len() > 32 {
-                a0 = max_sub_lo_16::<LO>(a0, chunk16(rem, 0));
-                a1 = max_sub_lo_16::<LO>(a1, chunk16(rem, 16));
-            }
+        let l = value.len();
+        let (mut a0, mut a1, (chunks, rem)) = ([0u8; 16], [0u8; 16], value.as_chunks::<64>());
+        for ch in chunks {
+            a0 = max_sub_lo_16::<LO>(a0, chunk16(ch, 0));
+            a1 = max_sub_lo_16::<LO>(a1, chunk16(ch, 16));
+            a0 = max_sub_lo_16::<LO>(a0, chunk16(ch, 32));
+            a1 = max_sub_lo_16::<LO>(a1, chunk16(ch, 48));
+        }
+        if rem.len() > 32 {
+            a0 = max_sub_lo_16::<LO>(a0, chunk16(rem, 0));
+            a1 = max_sub_lo_16::<LO>(a1, chunk16(rem, 16));
         }
         a0 = max_sub_lo_16::<LO>(a0, chunk16(value, l - 32));
         a1 = max_sub_lo_16::<LO>(a1, chunk16(value, l - 16));
@@ -1811,10 +1800,40 @@ fn is_all_ascii_range_ge32<const LO: u8, const SPAN: u8>(value: &[u8]) -> bool {
     }
 }
 #[inline(always)]
+fn is_all_ascii_range_32_64<const LO: u8, const SPAN: u8>(value: &[u8]) -> bool {
+    #[cfg(target_feature = "avx2")]
+    {
+        if let (Some(f), Some(t)) = (value.first_chunk::<32>(), value.last_chunk::<32>()) {
+            let mut acc = [0u8; 32];
+            for i in 0..32 {
+                acc[i] = f[i].wrapping_sub(LO).max(t[i].wrapping_sub(LO)).saturating_sub(SPAN);
+            }
+            let mut any = 0u8;
+            for &b in &acc {
+                any |= b;
+            }
+            return any == 0;
+        }
+        false
+    }
+    #[cfg(not(target_feature = "avx2"))]
+    {
+        let l = value.len();
+        let (a0, a1, b0, b1) = (chunk16(value, 0), chunk16(value, 16), chunk16(value, l - 32), chunk16(value, l - 16));
+        let mut bad = [0u8; 16];
+        for i in 0..16 {
+            bad[i] = a0[i].wrapping_sub(LO).max(a1[i].wrapping_sub(LO)).max(b0[i].wrapping_sub(LO)).max(b1[i].wrapping_sub(LO)).saturating_sub(SPAN);
+        }
+        !is_nonzero16(bad)
+    }
+}
+#[inline(always)]
 fn is_all_ascii_range<const LO: u8, const SPAN: u8>(value: &[u8]) -> bool {
     let l = value.len();
-    if l >= 32 {
-        is_all_ascii_range_ge32::<LO, SPAN>(value)
+    if l > 64 {
+        is_all_ascii_range_gt64::<LO, SPAN>(value)
+    } else if l >= 32 {
+        is_all_ascii_range_32_64::<LO, SPAN>(value)
     } else if l >= 16 {
         let (a, b, mut bad) = (chunk16(value, 0), chunk16(value, l - 16), [0u8; 16]);
         for i in 0..16 {
@@ -1920,17 +1939,14 @@ pub(crate) fn value_relaxed_free(value: &[u8]) -> bool {
         value.iter().all(|&b| b != 0 && b != b'\r' && b != b'\n')
     }
 }
-#[cfg(feature = "alloc")]
 #[inline(always)]
 const fn swar_bad_lower_alnum8(w: u64) -> u64 {
     (w | (_swar::swar_out8(w, b'a', b'z') & _swar::swar_out8(w, b'0', b'9') & !_swar::word_has_mask(w, b'-'))) & 0x8080_8080_8080_8080
 }
-#[cfg(feature = "alloc")]
 #[inline(always)]
 const fn swar_bad_lower_alnum4(w: u32) -> u32 {
     (w | (swar_out4(w, b'a', b'z') & swar_out4(w, b'0', b'9') & !_swar::word_has_mask4(w, b'-'))) & 0x8080_8080
 }
-#[cfg(feature = "alloc")]
 #[inline(always)]
 fn bad_lower_alnum16(c: &[u8; 16]) -> [u8; 16] {
     let mut r = [0u8; 16];
@@ -1938,6 +1954,41 @@ fn bad_lower_alnum16(c: &[u8; 16]) -> [u8; 16] {
         r[i] = c[i].wrapping_sub(b'a').saturating_sub(25).min(c[i].wrapping_sub(b'0').saturating_sub(9)).min(c[i] ^ b'-');
     }
     r
+}
+#[cold]
+#[inline(never)]
+fn is_lower_tchar_name_slow(n: &[u8]) -> bool {
+    n.iter().all(|&b| is_tchar_byte(b) && !b.is_ascii_uppercase())
+}
+#[inline(always)]
+pub(crate) fn is_lower_tchar_name(n: &[u8]) -> bool {
+    let l = n.len();
+    if l == 0 {
+        return false;
+    }
+    if l >= 16 {
+        if scan_all_16(n, bad_lower_alnum16) {
+            return true;
+        }
+    } else if l >= 8 {
+        if (swar_bad_lower_alnum8(read_le_u64(n, 0)) | swar_bad_lower_alnum8(read_le_u64(n, l - 8))) == 0 {
+            return true;
+        }
+    } else if l >= 4 {
+        if (swar_bad_lower_alnum4(read_le_u32(n, 0)) | swar_bad_lower_alnum4(read_le_u32(n, l - 4))) == 0 {
+            return true;
+        }
+    } else {
+        let w = match l {
+            1 => (n[0] as u32) | 0x6161_6100,
+            2 => (read_le_u16(n, 0) as u32) | 0x6161_0000,
+            _ => (read_le_u16(n, 0) as u32) | ((n[2] as u32) << 16) | 0x6100_0000,
+        };
+        if swar_bad_lower_alnum4(w) == 0 {
+            return true;
+        }
+    }
+    is_lower_tchar_name_slow(n)
 }
 #[cfg(feature = "alloc")]
 #[cold]

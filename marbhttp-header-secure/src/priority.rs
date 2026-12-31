@@ -182,7 +182,7 @@ pub mod sfv {
         scan_tail(s, i, CF_SFV_TOKEN, swar_bad_alnum8)
     }
     #[inline(always)]
-    fn scan_key_end(s: &[u8], start: usize) -> Option<usize> {
+    pub(crate) fn scan_key_end(s: &[u8], start: usize) -> Option<usize> {
         let &b0 = s.get(start)?;
         (b0.is_ascii_lowercase() || b0 == b'*').then(|| scan_key_tail(s, start + 1))
     }
