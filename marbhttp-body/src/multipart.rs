@@ -752,7 +752,7 @@ impl CdSpan {
         let Some(s) = sub else {
             return Some(Self::NONE);
         };
-        Some(Self { off: u32::try_from(s.as_ptr() as usize - base.as_ptr() as usize).ok()?, len: u32::try_from(s.len()).ok()? })
+        Some(Self { off: u32::try_from(s.as_ptr().addr() - base.as_ptr().addr()).ok()?, len: u32::try_from(s.len()).ok()? })
     }
     #[inline(always)]
     fn get(self, base: &[u8]) -> Option<&[u8]> {
@@ -891,11 +891,11 @@ impl RuleIndex {
             }
             slots.insert_if_absent(h, idx, |existing| rules[existing].name == r.name);
         }
-        Self { rules_ptr: rules.as_ptr() as usize, rules_len: rules.len(), seed, fingerprint, is_static_stored, slots }
+        Self { rules_ptr: rules.as_ptr().addr(), rules_len: rules.len(), seed, fingerprint, is_static_stored, slots }
     }
     #[inline(always)]
     fn matches_ptr_len(&self, rules: &[FieldRule<'_>], is_static_stored: bool) -> bool {
-        self.is_static_stored == is_static_stored && self.rules_ptr == (rules.as_ptr() as usize) && self.rules_len == rules.len()
+        self.is_static_stored == is_static_stored && self.rules_ptr == rules.as_ptr().addr() && self.rules_len == rules.len()
     }
     #[inline]
     fn matches_slice(&self, rules: &[FieldRule<'_>]) -> bool {
@@ -3353,7 +3353,7 @@ fn mp_pull_chunk_range<S: MultipartPullSource, D: MultipartStreamDecoder>(src: &
         let (base_ptr, slice) = src.base_and_buffered();
         match decoder.step(slice)? {
             MS::Body { data, consumed } => {
-                let (start, len) = (data.as_ptr() as usize - base_ptr, data.len());
+                let (start, len) = (data.as_ptr().addr() - base_ptr, data.len());
                 src.advance(consumed, false);
                 return Ok(Some((start, start + len)));
             }

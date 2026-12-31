@@ -1337,10 +1337,10 @@ impl<B: Body> BodyPullBuf<B> {
     #[inline(always)]
     pub(crate) fn base_and_buffered(&self) -> (usize, &[u8]) {
         if self.pos < self.buf.len() {
-            (self.buf.as_ptr() as usize, &self.buf[self.pos..])
+            (self.buf.as_ptr().addr(), &self.buf[self.pos..])
         } else if let Some(ref cur) = self.current {
             let s = cur.as_ref();
-            (s.as_ptr() as usize, &s[self.cur_pos..])
+            (s.as_ptr().addr(), &s[self.cur_pos..])
         } else {
             (0, &[])
         }

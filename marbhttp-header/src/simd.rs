@@ -447,32 +447,14 @@ macro_rules! avx2_init_sc {
 }
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 macro_rules! packed_headers_avx2_eager {
-        (@load_both 64, $sc:ident, $ptr:expr, $bp:expr, $bn:ident, $bv:ident) => {{ let (d0, d1) = (simd_block_scanner!(@load avx2, $ptr, $bp), simd_block_scanner!(@load avx2, $ptr, $bp + 32)); $bn = (simd_block_scanner!(@name_mask avx2, $sc, d0) as u64) | ((simd_block_scanner!(@name_mask avx2, $sc, d1) as u64) << 32); $bv = (simd_block_scanner!(@val_mask avx2, $sc, d0) as u64) | ((simd_block_scanner!(@val_mask avx2, $sc, d1) as u64) << 32); }};
-        (@load_both 32, $sc:ident, $ptr:expr, $bp:expr, $bn:ident, $bv:ident) => {{ let d = simd_block_scanner!(@load avx2, $ptr, $bp); $bn = simd_block_scanner!(@name_mask avx2, $sc, d); $bv = simd_block_scanner!(@val_mask avx2, $sc, d); }};
-        (@val_refill $lbl:lifetime, 64, $sc:ident, $ptr:expr, $total:expr, $sp:ident, $bs:ident, $bn:ident, $bv:ident) => { 'vr: loop {
-                macro_rules! set_hit { ($at:expr, $v0:expr, $v1:expr, $m0:expr, $m1:expr) => {{ $bs = $at; $bv = ($m0 as u64) | (($m1 as u64) << 32); $bn = ((simd_block_scanner!(@name_mask avx2, $sc, $v1) as u64) << 32) | if $m0 != 0 { simd_block_scanner!(@name_mask avx2, $sc, $v0) as u64 } else { 0 }; break 'vr; }}; }
-                let (full, bp) = ($total - $sp >= 64, if $total - $sp >= 64 { $sp } else { $total - 64 }); let (d0, d1) = (simd_block_scanner!(@load avx2, $ptr, bp), simd_block_scanner!(@load avx2, $ptr, bp + 32));
-                let (m0, m1) = (simd_block_scanner!(@val_mask avx2, $sc, d0), simd_block_scanner!(@val_mask avx2, $sc, d1)); if full && (m0 | m1) == 0 { $sp += 64; while $sp + 128 <= $total {
-                        let (a0, a1, a2, a3) = (simd_block_scanner!(@load avx2, $ptr, $sp), simd_block_scanner!(@load avx2, $ptr, $sp + 32), simd_block_scanner!(@load avx2, $ptr, $sp + 64), simd_block_scanner!(@load avx2, $ptr, $sp + 96));
-                        let (p0, p1, p2, p3) = (_mm256_add_epi8(a0, $sc.0), _mm256_add_epi8(a1, $sc.0), _mm256_add_epi8(a2, $sc.0), _mm256_add_epi8(a3, $sc.0));
-                        let any = _mm256_cmpgt_epi8($sc.1, _mm256_min_epi8(_mm256_min_epi8(p0, p1), _mm256_min_epi8(p2, p3)));
-                        if _mm256_testz_si256(any, any) == 0 {
-                            let (m0, m1) = (_mm256_movemask_epi8(_mm256_cmpgt_epi8($sc.1, p0)) as u32, _mm256_movemask_epi8(_mm256_cmpgt_epi8($sc.1, p1)) as u32);
-                            if (m0 | m1) != 0 { set_hit!($sp, a0, a1, m0, m1); }
-                            let (m2, m3) = (_mm256_movemask_epi8(_mm256_cmpgt_epi8($sc.1, p2)) as u32, _mm256_movemask_epi8(_mm256_cmpgt_epi8($sc.1, p3)) as u32);
-                            if (m2 | m3) != 0 { $sp += 64; set_hit!($sp, a2, a3, m2, m3); }
-                        } $sp += 128; } while $sp + 64 <= $total {
-                        let (a0, a1) = (simd_block_scanner!(@load avx2, $ptr, $sp), simd_block_scanner!(@load avx2, $ptr, $sp + 32)); let (m0, m1) = (simd_block_scanner!(@val_mask avx2, $sc, a0), simd_block_scanner!(@val_mask avx2, $sc, a1));
-                        if (m0 | m1) != 0 { set_hit!($sp, a0, a1, m0, m1); } $sp += 64; }
-                        if $sp >= $total { break $lbl Err(Error::Incomplete); } continue; } set_hit!(bp, d0, d1, m0, m1); }
-        };
-        (@val_refill $lbl:lifetime, 32, $sc:ident, $ptr:expr, $total:expr, $sp:ident, $bs:ident, $bn:ident, $bv:ident) => {
+        (@load_both $sc:ident, $ptr:expr, $bp:expr, $bn:ident, $bv:ident) => {{ let d = simd_block_scanner!(@load avx2, $ptr, $bp); $bn = simd_block_scanner!(@name_mask avx2, $sc, d); $bv = simd_block_scanner!(@val_mask avx2, $sc, d); }};
+        (@val_refill $lbl:lifetime, $sc:ident, $ptr:expr, $total:expr, $sp:ident, $bs:ident, $bn:ident, $bv:ident) => {
             loop { let (full, bp) = ($total - $sp >= 32, if $total - $sp >= 32 { $sp } else { $total - 32 }); let d = simd_block_scanner!(@load avx2, $ptr, bp); let m = simd_block_scanner!(@val_mask avx2, $sc, d); if full && m == 0 { $sp += 32; if $sp >= $total { break $lbl Err(Error::Incomplete); } continue; } ($bs, $bn, $bv) = (bp, simd_block_scanner!(@name_mask avx2, $sc, d), m); break; }
         };
-        (@scan_val_loop $w:tt, $sc:ident, $ptr:expr, $lim:expr, $sp:ident, $bs:ident, $bn:ident, $bv:ident, $on_eof:expr, |$cr_at:ident| $on_cr_eof:expr, $on_inv:expr) => { loop {
-                if $sp >= $bs + $w { if $sp >= $lim { $on_eof; }
-                if 'vr_wrap: { packed_headers_avx2_eager!(@val_refill 'vr_wrap, $w, $sc, $ptr, $lim, $sp, $bs, $bn, $bv); Ok::<(), Error>(()) }.is_err() { $on_eof; } }
-                let comb = $bv >> ($sp - $bs); if comb == 0 { $sp = $bs + $w; continue; } let at = $sp + comb.trailing_zeros() as usize; simd_block_scanner!(@check_val_eol $ptr, $lim, $sp, at, $on_eof, |$cr_at| $on_cr_eof, $on_inv); }
+        (@scan_val_loop $sc:ident, $ptr:expr, $lim:expr, $sp:ident, $bs:ident, $bn:ident, $bv:ident, $on_eof:expr, |$cr_at:ident| $on_cr_eof:expr, $on_inv:expr) => { loop {
+                if $sp >= $bs + 32 { if $sp >= $lim { $on_eof; }
+                if 'vr_wrap: { packed_headers_avx2_eager!(@val_refill 'vr_wrap, $sc, $ptr, $lim, $sp, $bs, $bn, $bv); Ok::<(), Error>(()) }.is_err() { $on_eof; } }
+                let comb = $bv >> ($sp - $bs); if comb == 0 { $sp = $bs + 32; continue; } let at = $sp + comb.trailing_zeros() as usize; simd_block_scanner!(@check_val_eol $ptr, $lim, $sp, at, $on_eof, |$cr_at| $on_cr_eof, $on_inv); }
         };
         (@init_crlf true, $all_crlf:ident) => { let $all_crlf = true; };
         (@init_crlf false, $all_crlf:ident) => { let mut $all_crlf = true; };
@@ -517,16 +499,16 @@ macro_rules! packed_headers_avx2_eager {
             }
         };
         (@after_val false, $track_crlf:expr, $all_crlf:ident, $is_cr:ident, $hcur:ident, $pos:ident, $next_pos:ident, $do_us:ident) => { if $track_crlf { $all_crlf &= $is_cr; } };
-        (@body_inner $lbl:lifetime, $w:tt, $mty:ty, $stop_us:tt, $track_crlf:expr, $is_resp:expr, $buf:expr, $pos:ident, $hstart:ident, $hcur:ident, $hend:ident, $do_us:ident) => {{
+        (@body_inner $lbl:lifetime, $stop_us:tt, $track_crlf:expr, $is_resp:expr, $buf:expr, $pos:ident, $hstart:ident, $hcur:ident, $hend:ident, $do_us:ident) => {{
             let (total, ptr, tchar_a_ptr) = ($buf.len(), $buf.as_ptr(), if $stop_us { TCHAR_A_NO_US.as_ptr() } else { TCHAR_A.as_ptr() });
             avx2_init_sc!(sc, tchar_a_ptr);
-            let mut block_start = $pos.min(total - $w);
-            let (mut bn, mut bv): ($mty, $mty);
-            packed_headers_avx2_eager!(@load_both $w, sc, ptr, block_start, bn, bv);
+            let mut block_start = $pos.min(total - 32);
+            let (mut bn, mut bv): (u32, u32);
+            packed_headers_avx2_eager!(@load_both sc, ptr, block_start, bn, bv);
             packed_headers_avx2_eager!(@init_crlf $stop_us, all_crlf);
             packed_headers_avx2_eager!(@init_sec $stop_us, $is_resp, sec_mask, sec_ok);
             loop {
-                while $pos - block_start < $w {
+                while $pos - block_start < 32 {
                     let off = $pos - block_start;
                     let nm = bn >> off;
                     let (cp, mut vsp) = if nm != 0 {
@@ -578,20 +560,20 @@ macro_rules! packed_headers_avx2_eager {
                                 continue;
                             }
                         }
-                        (cp, if vm == 0 { block_start + $w } else { cp + 1 })
+                        (cp, if vm == 0 { block_start + 32 } else { cp + 1 })
                     } else {
-                        let mut sp = block_start + $w;
+                        let mut sp = block_start + 32;
                         let cp = loop {
                             if sp >= total {
                                 break $lbl Err(if $hcur >= $hend { Error::TooManyHeaders } else { Error::Incomplete });
                             }
-                            block_start = sp.min(total - $w);
-                            packed_headers_avx2_eager!(@load_both $w, sc, ptr, block_start, bn, bv);
+                            block_start = sp.min(total - 32);
+                            packed_headers_avx2_eager!(@load_both sc, ptr, block_start, bn, bv);
                             let comb = bn >> (sp - block_start);
                             if comb != 0 {
                                 break sp + comb.trailing_zeros() as usize;
                             }
-                            sp = block_start + $w;
+                            sp = block_start + 32;
                         };
                         hdr_line_check!(
                             $stop_us,
@@ -619,7 +601,7 @@ macro_rules! packed_headers_avx2_eager {
                         packed_headers_avx2_eager!(@chk_long_name $stop_us, cp - $pos, sec_ok);
                         (cp, cp + 1)
                     };
-                    let (eol_pos, is_cr, next_pos) = packed_headers_avx2_eager!(@scan_val_loop $w, sc, ptr, total, vsp, block_start, bn, bv, break $lbl Err(Error::Incomplete), |_cr_at| break $lbl Err(Error::Incomplete), break $lbl Err(Error::Invalid));
+                    let (eol_pos, is_cr, next_pos) = packed_headers_avx2_eager!(@scan_val_loop sc, ptr, total, vsp, block_start, bn, bv, break $lbl Err(Error::Incomplete), |_cr_at| break $lbl Err(Error::Incomplete), break $lbl Err(Error::Invalid));
                     packed_headers_avx2_eager!(@emit_hdr $stop_us, $is_resp, ptr, $hcur, $pos, cp, eol_pos, sec_mask);
                     packed_headers_avx2_eager!(@after_val $stop_us, $track_crlf, all_crlf, is_cr, $hcur, $pos, next_pos, $do_us);
                     $hcur = $hcur.add(1);
@@ -628,13 +610,13 @@ macro_rules! packed_headers_avx2_eager {
                 if $pos >= total {
                     break $lbl Err(Error::Incomplete);
                 }
-                block_start = $pos.min(total - $w);
-                packed_headers_avx2_eager!(@load_both $w, sc, ptr, block_start, bn, bv);
+                block_start = $pos.min(total - 32);
+                packed_headers_avx2_eager!(@load_both sc, ptr, block_start, bn, bv);
             }
         }};
-        (@body $w:tt, $mty:ty, true, $track_crlf:expr, $is_resp:expr, $buf:expr, $pos:expr, $hstart:expr, $hend:expr) => {{
+        (@body true, $track_crlf:expr, $is_resp:expr, $buf:expr, $pos:expr, $hstart:expr, $hend:expr) => {{
             let (buf, mut pos, hstart, mut hcur, hend) = ($buf, $pos, $hstart, $hstart, $hend);
-            // SAFETY: AVX2 is enabled on this function; static tables are 16 bytes; `buf.len() >= $w` and `hstart..hend` is valid.
+            // SAFETY: AVX2 is enabled on this function; static tables are 16 bytes; `buf.len() >= 32` and `hstart..hend` is valid.
             unsafe {
                 'hdrs: {
                     macro_rules! do_us {
@@ -642,13 +624,13 @@ macro_rules! packed_headers_avx2_eager {
                             break 'hdrs Ok((0, hcur.offset_from(hstart) as usize, $ac, pos, 0u64, false))
                         };
                     }
-                    packed_headers_avx2_eager!(@body_inner 'hdrs, $w, $mty, true, $track_crlf, $is_resp, buf, pos, hstart, hcur, hend, do_us);
+                    packed_headers_avx2_eager!(@body_inner 'hdrs, true, $track_crlf, $is_resp, buf, pos, hstart, hcur, hend, do_us);
                 }
             }
         }};
-        (@body $w:tt, $mty:ty, false, $track_crlf:expr, $buf:expr, $pos:expr, $hstart:expr, $hend:expr) => {{
+        (@body false, $track_crlf:expr, $buf:expr, $pos:expr, $hstart:expr, $hend:expr) => {{
             let (buf, mut pos, hstart, mut hcur, hend) = ($buf, $pos, $hstart, $hstart, $hend);
-            // SAFETY: AVX2 is enabled on this function; static tables are 16 bytes; `buf.len() >= $w` and `hstart..hend` is valid.
+            // SAFETY: AVX2 is enabled on this function; static tables are 16 bytes; `buf.len() >= 32` and `hstart..hend` is valid.
             unsafe {
                 'hdrs: {
                     macro_rules! no_us {
@@ -657,13 +639,13 @@ macro_rules! packed_headers_avx2_eager {
                             break 'hdrs Err(Error::Invalid)
                         };
                     }
-                    packed_headers_avx2_eager!(@body_inner 'hdrs, $w, $mty, false, $track_crlf, false, buf, pos, hstart, hcur, hend, no_us);
+                    packed_headers_avx2_eager!(@body_inner 'hdrs, false, $track_crlf, false, buf, pos, hstart, hcur, hend, no_us);
                 }
             }
         }};
-        (@body_compat $w:tt, $mty:ty, $buf:expr, $pos:expr, $hstart:expr, $hend:expr) => {{
+        (@body_compat $buf:expr, $pos:expr, $hstart:expr, $hend:expr) => {{
             let (buf, mut pos, hstart, mut hcur, hend) = ($buf, $pos, $hstart, $hstart, $hend);
-            // SAFETY: AVX2 is enabled on this function; static tables are 16 bytes; `buf.len() >= $w` and `hstart..hend` is valid.
+            // SAFETY: AVX2 is enabled on this function; static tables are 16 bytes; `buf.len() >= 32` and `hstart..hend` is valid.
             unsafe {
                 let r: Result<(usize, usize, bool, usize, u64, bool), Error> = 'hdrs: {
                     macro_rules! no_us {
@@ -672,7 +654,7 @@ macro_rules! packed_headers_avx2_eager {
                             break 'hdrs Err(Error::Invalid)
                         };
                     }
-                    packed_headers_avx2_eager!(@body_inner 'hdrs, $w, $mty, false, false, false, buf, pos, hstart, hcur, hend, no_us);
+                    packed_headers_avx2_eager!(@body_inner 'hdrs, false, false, false, buf, pos, hstart, hcur, hend, no_us);
                 };
                 match r {
                     Ok((end, cnt, _, _, _, _)) => Ok((end, cnt)),
@@ -2648,14 +2630,82 @@ unsafe fn parse_request_secure_native_long<const N: usize>(pre: &[u8], o: &mut c
 }
 #[cfg(all(target_arch = "x86_64", any(feature = "simd-tier-override", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl")))))]
 #[cfg_attr(not(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")), target_feature(enable = "avx2", enable = "bmi1", enable = "bmi2"))]
-#[inline(never)]
-unsafe fn parse_request_secure_native_med<const N: usize>(pre: &[u8], o: &mut crate::span::RequestN<N>, mlen: usize, pe: usize, ver: u8) -> (u64, u64) {
-    // SAFETY: AVX2+BMI1+BMI2 verified by caller; `32 <= total <= MAX_TOTAL`; `68 <= rem0 <= 96`; `N >= 3`.
-    // Therefore `hs + 64 < total`, `tail_rem = rem0 - 64` is in `4..=32`, and in the match branch
-    // `ls1 + 16 < ls2 + 16 = hs + b1 + 18 <= total`, `eol0 + 2 <= total`, `eol2 + 4 == total`,
-    // and `hstart.add(1)` / `hstart.add(2)` are within `o.headers[..N]` since `N >= 3`.
+#[inline]
+unsafe fn try_parse_req_1hdr_avx2(ptr: *const u8, total: usize, hs: usize, hstart: *mut Header) -> bool {
+    // SAFETY: Caller verified AVX2+BMI1+BMI2, `32 <= total <= MAX_TOTAL`, `11 <= total - hs <= 32`, and `hstart` is valid for 1 write.
     unsafe {
-        let (total, ptr, hs, prev) = (pre.len(), pre.as_ptr(), pe + 11, o.count.min(N));
+        let rem = total - hs;
+        let hw = read_unaligned_ptr::<u64>(ptr, hs).to_le();
+        let tail8 = read_unaligned_ptr::<u64>(ptr, total - 8).to_le();
+        let ctl_bad = if rem <= 26 {
+            let d = _mm_loadu_si128(ptr.add(total - 20).cast());
+            ((_mm_movemask_epi8(_mm_cmpgt_epi8(_mm_set1_epi8(33), _mm_add_epi8(d, _mm_set1_epi8(1)))) as u32) >> (26 - rem)) as u64
+        } else {
+            let (v1, v33) = (_mm256_set1_epi8(1), _mm256_set1_epi8(33));
+            let ctl = ctl_mask_256!(_mm256_loadu_si256(ptr.add(total - 32).cast()), v1, v33) >> (32 - rem);
+            u64::from(ctl ^ (0xFu32 << (rem - 4)))
+        };
+        let ok_host = ((hw & 0x0000_ffff_ffff_ffff) ^ u64::from_le_bytes(*b"Host: \0\0"))
+            | u64::from(((hw >> 48) as u8) == b' ')
+            | u64::from(((tail8 >> 24) as u8) == b' ')
+            | u64::from(((tail8 >> 32) as u32) ^ u32::from_le_bytes(*b"\r\n\r\n"))
+            | ctl_bad;
+        if ok_host == 0 {
+            write_header_len(hstart, hs, 4, hs + 6, total - 4 - (hs + 6));
+            return true;
+        }
+        false
+    }
+}
+#[cfg(all(target_arch = "x86_64", any(feature = "simd-tier-override", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl")))))]
+#[cfg_attr(not(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")), target_feature(enable = "avx2", enable = "bmi1", enable = "bmi2"))]
+#[inline]
+unsafe fn try_parse_req_2hdr_avx2<const SECURE: bool>(ptr: *const u8, total: usize, hs: usize, hstart: *mut Header) -> Option<u64> {
+    // SAFETY: Caller verified AVX2+BMI1+BMI2, `32 <= total <= MAX_TOTAL`, `33 <= total - hs <= 64`, and `hstart` is valid for 2 writes.
+    unsafe {
+        let rem = total - hs;
+        let (v1, v33) = (_mm256_set1_epi8(1), _mm256_set1_epi8(33));
+        let m0 = ctl_mask_256!(_mm256_loadu_si256(ptr.add(hs).cast()), v1, v33);
+        let m1 = ctl_mask_256!(_mm256_loadu_si256(ptr.add(total - 32).cast()), v1, v33);
+        let ctl = (m0 as u64) | ((m1 as u64) << (rem - 32));
+        let b0 = m0.trailing_zeros() as usize;
+        if m0 != 0 && b0.wrapping_sub(7) <= rem - 25 && ctl == ((3u64 << b0) | (0xFu64 << (rem - 4))) {
+            let (eol0, eol1) = (hs + b0, total - 4);
+            let hw = read_unaligned_ptr::<u64>(ptr, hs).to_le();
+            let tail8 = read_unaligned_ptr::<u64>(ptr, total - 8).to_le();
+            let e0w = read_unaligned_ptr::<u32>(ptr, eol0 - 1).to_le();
+            if (hw & 0x0000_ffff_ffff_ffff) == u64::from_le_bytes(*b"Host: \0\0")
+                && ((hw >> 48) as u8) != b' '
+                && (e0w as u8) != b' '
+                && ((e0w >> 8) as u16) == u16::from_le_bytes(*b"\r\n")
+                && ((tail8 >> 32) as u32) == u32::from_le_bytes(*b"\r\n\r\n")
+                && ((tail8 >> 24) as u8) != b' '
+            {
+                let ls1 = eol0 + 2;
+                let n1 = alnum_dash_mask_16(load16_ptr(ptr, ls1)).trailing_zeros() as usize;
+                if n1.wrapping_sub(1) < 15 {
+                    let cp = ls1 + n1;
+                    let w = read_unaligned_ptr::<u32>(ptr, cp).to_le();
+                    if (w as u16) == u16::from_le_bytes(*b": ") && ((w >> 16) as u8) != b' ' && cp + 2 < eol1 {
+                        write_header_len(hstart.add(1), ls1, n1, cp + 2, eol1 - (cp + 2));
+                        write_header_len(hstart, hs, 4, hs + 6, eol0 - (hs + 6));
+                        let sec_mask = if SECURE { 1u64 | (u64::from(sec_first_hit::<false>(n1, *ptr.add(ls1))) << 1) } else { 0 };
+                        return Some(sec_mask);
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+#[cfg(all(target_arch = "x86_64", any(feature = "simd-tier-override", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl")))))]
+#[cfg_attr(not(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")), target_feature(enable = "avx2", enable = "bmi1", enable = "bmi2"))]
+#[inline]
+unsafe fn try_parse_req_3hdr_med_avx2<const SECURE: bool>(ptr: *const u8, total: usize, hs: usize, hstart: *mut Header) -> Option<Result<u64, ()>> {
+    // SAFETY: Caller verified AVX2+BMI1+BMI2, `32 <= total <= MAX_TOTAL`, `68 <= total - hs <= 96`, and `hstart` is valid for 3 writes.
+    // Therefore `hs + 64 < total`, `tail_rem = rem0 - 64` is in `4..=32`, and in the match branch
+    // `ls1 + 16 < ls2 + 16 = hs + b1 + 18 <= total`, `eol0 + 2 <= total`, and `eol2 + 4 == total`.
+    unsafe {
         let rem0 = total - hs;
         let (v1, v33) = (_mm256_set1_epi8(1), _mm256_set1_epi8(33));
         let m0 = ctl_mask_256!(_mm256_loadu_si256(ptr.add(hs).cast()), v1, v33) as u64;
@@ -2669,32 +2719,47 @@ unsafe fn parse_request_secure_native_med<const N: usize>(pre: &[u8], o: &mut cr
         let b1 = r0.trailing_zeros() as usize;
         if (7..62).contains(&b0) && b1 > b0 + 4 && b1 + 18 <= rem0 && b1 < 62 && ctl0 == ((3u64 << b0) | (3u64 << b1)) && ctl_tail == (0xFu32 << (tail_rem - 4)) {
             let (eol0, eol1, eol2) = (hs + b0, hs + b1, total - 4);
-            let hw = core::ptr::read_unaligned(ptr.add(hs) as *const u64).to_le();
+            let hw = read_unaligned_ptr::<u64>(ptr, hs).to_le();
             if (hw & 0x0000_ffff_ffff_ffff) == u64::from_le_bytes(*b"Host: \0\0")
                 && ((hw >> 48) as u8) != b' '
                 && *ptr.add(eol0 - 1) != b' '
-                && core::ptr::read_unaligned(ptr.add(eol0) as *const u16).to_le() == u16::from_le_bytes(*b"\r\n")
-                && core::ptr::read_unaligned(ptr.add(eol2) as *const u32).to_le() == u32::from_le_bytes(*b"\r\n\r\n")
+                && read_unaligned_ptr::<u16>(ptr, eol0).to_le() == u16::from_le_bytes(*b"\r\n")
+                && read_unaligned_ptr::<u32>(ptr, eol2).to_le() == u32::from_le_bytes(*b"\r\n\r\n")
             {
                 let (ls1, ls2) = (eol0 + 2, eol1 + 2);
-                let d = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(_mm_loadu_si128(ptr.add(ls1).cast())), _mm_loadu_si128(ptr.add(ls2).cast()));
+                let d = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(load16_ptr(ptr, ls1)), load16_ptr(ptr, ls2));
                 let nm = alnum_dash_mask_256(d);
                 let (n1, n2) = (nm.trailing_zeros() as usize, (nm >> 16).trailing_zeros() as usize);
                 if n1.wrapping_sub(1) < 15 && n2.wrapping_sub(1) < 15 {
-                    let hstart = o.headers.as_mut_ptr();
                     if finish_hdr_fast::<true>(ptr, ls1, eol1, n1, hstart.add(1)) && finish_hdr_fast::<false>(ptr, ls2, eol2, n2, hstart.add(2)) {
                         write_header_len(hstart, hs, 4, hs + 6, eol0 - (hs + 6));
-                        let sec_mask = 1u64 | (u64::from(sec_first_hit::<false>(n1, *ptr.add(ls1))) << 1) | (u64::from(sec_first_hit::<false>(n2, *ptr.add(ls2))) << 2);
-                        return (pack_secure_req_native(total, 3, mlen, pe, ver), sec_mask);
+                        let sec_mask = if SECURE { 1u64 | (u64::from(sec_first_hit::<false>(n1, *ptr.add(ls1))) << 1) | (u64::from(sec_first_hit::<false>(n2, *ptr.add(ls2))) << 2) } else { 0 };
+                        return Some(Ok(sec_mask));
                     }
-                    if 3 > prev {
-                        o.count = 3;
-                    }
-                    return (0, 0);
+                    return Some(Err(()));
                 }
             }
         }
-        parse_request_secure_native_long(pre, o, mlen, pe, ver)
+        None
+    }
+}
+#[cfg(all(target_arch = "x86_64", any(feature = "simd-tier-override", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl")))))]
+#[cfg_attr(not(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")), target_feature(enable = "avx2", enable = "bmi1", enable = "bmi2"))]
+#[inline(never)]
+unsafe fn parse_request_secure_native_med<const N: usize>(pre: &[u8], o: &mut crate::span::RequestN<N>, mlen: usize, pe: usize, ver: u8) -> (u64, u64) {
+    // SAFETY: AVX2+BMI1+BMI2 verified by caller; `32 <= pre.len() <= MAX_TOTAL`; `68 <= pre.len() - (pe + 11) <= 96`; `N >= 3`.
+    unsafe {
+        let prev = o.count.min(N);
+        match try_parse_req_3hdr_med_avx2::<true>(pre.as_ptr(), pre.len(), pe + 11, o.headers.as_mut_ptr()) {
+            Some(Ok(sec_mask)) => (pack_secure_req_native(pre.len(), 3, mlen, pe, ver), sec_mask),
+            Some(Err(())) => {
+                if 3 > prev {
+                    o.count = 3;
+                }
+                (0, 0)
+            }
+            None => parse_request_secure_native_long(pre, o, mlen, pe, ver),
+        }
     }
 }
 #[cfg(all(target_arch = "x86_64", any(feature = "simd-tier-override", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl")))))]
@@ -2713,47 +2778,16 @@ unsafe fn parse_request_secure_native_avx2<const N: usize>(pre: &[u8], o: &mut c
         };
         let (hs, rem) = (pe + 11, total - (pe + 11));
         if rem <= 32 {
-            if rem >= 11 && N >= 1 {
-                let (v1, v33) = (_mm256_set1_epi8(1), _mm256_set1_epi8(33));
-                let ctl = ctl_mask_256!(_mm256_loadu_si256(ptr.add(total - 32).cast()), v1, v33) >> (32 - rem);
-                let hw = read_unaligned_ptr::<u64>(ptr, hs).to_le();
-                let ok_host = ((hw & 0x0000_ffff_ffff_ffff) ^ u64::from_le_bytes(*b"Host: \0\0"))
-                    | u64::from(((hw >> 48) as u8) == b' ')
-                    | u64::from(*ptr.add(total - 5) == b' ')
-                    | u64::from(read_unaligned_ptr::<u32>(ptr, total - 4).to_le() ^ u32::from_le_bytes(*b"\r\n\r\n"))
-                    | u64::from(ctl ^ (0xFu32 << (rem - 4)));
-                if ok_host == 0 {
-                    write_header_len(o.headers.as_mut_ptr(), hs, 4, hs + 6, total - 4 - (hs + 6));
-                    return (pack_secure_req_native(total, 1, mlen, pe, ver), 1u64);
-                }
+            if rem >= 11 && N >= 1 && try_parse_req_1hdr_avx2(ptr, total, hs, o.headers.as_mut_ptr()) {
+                return (pack_secure_req_native(total, 1, mlen, pe, ver), 1u64);
             }
             return parse_request_secure_native_long(pre, o, mlen, pe, ver);
         }
-        if rem <= 64 && N >= 2 {
-            let (v1, v33) = (_mm256_set1_epi8(1), _mm256_set1_epi8(33));
-            let ctl = (ctl_mask_256!(_mm256_loadu_si256(ptr.add(hs).cast()), v1, v33) as u64) | ((ctl_mask_256!(_mm256_loadu_si256(ptr.add(total - 32).cast()), v1, v33) as u64) << (rem - 32));
-            let b0 = ctl.trailing_zeros() as usize;
-            if b0 >= 7 && b0 + 18 <= rem && ctl == ((3u64 << b0) | (0xFu64 << (rem - 4))) {
-                let (eol0, eol1) = (hs + b0, total - 4);
-                let hw = read_unaligned_ptr::<u64>(ptr, hs).to_le();
-                let ok_host = ((hw & 0x0000_ffff_ffff_ffff) ^ u64::from_le_bytes(*b"Host: \0\0"))
-                    | u64::from(((hw >> 48) as u8) == b' ')
-                    | u64::from(*ptr.add(eol0 - 1) == b' ')
-                    | u64::from(read_unaligned_ptr::<u16>(ptr, eol0).to_le() ^ u16::from_le_bytes(*b"\r\n"))
-                    | u64::from(read_unaligned_ptr::<u32>(ptr, eol1).to_le() ^ u32::from_le_bytes(*b"\r\n\r\n"));
-                if ok_host == 0 {
-                    let ls1 = eol0 + 2;
-                    let n1 = alnum_dash_mask_16(load16_ptr(ptr, ls1)).trailing_zeros() as usize;
-                    if n1.wrapping_sub(1) < 15 {
-                        let hstart = o.headers.as_mut_ptr();
-                        if finish_hdr_fast::<false>(ptr, ls1, eol1, n1, hstart.add(1)) {
-                            write_header_len(hstart, hs, 4, hs + 6, eol0 - (hs + 6));
-                            let sec_mask = 1u64 | (u64::from(sec_first_hit::<false>(n1, *ptr.add(ls1))) << 1);
-                            return (pack_secure_req_native(total, 2, mlen, pe, ver), sec_mask);
-                        }
-                    }
-                }
-            }
+        if rem <= 64
+            && N >= 2
+            && let Some(sec_mask) = try_parse_req_2hdr_avx2::<true>(ptr, total, hs, o.headers.as_mut_ptr())
+        {
+            return (pack_secure_req_native(total, 2, mlen, pe, ver), sec_mask);
         }
         if (68..=96).contains(&rem) && N >= 3 {
             return parse_request_secure_native_med(pre, o, mlen, pe, ver);
@@ -2815,52 +2849,22 @@ pub(crate) fn try_parse_response_secure_native<const N: usize>(pre: &[u8], o: &m
 #[cfg_attr(not(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")), target_feature(enable = "avx2", enable = "bmi1", enable = "bmi2"))]
 #[inline]
 unsafe fn parse_request_native_med<const N: usize>(b: &[u8], o: &mut crate::span::RequestN<N>, mlen: usize, pe: usize, ver: u8) -> Result<usize, Error> {
-    // SAFETY: AVX2+BMI1+BMI2 verified by caller; `32 <= total <= MAX_TOTAL`; `68 <= rem0 <= 96`; `N >= 3`.
-    // Therefore `hs + 64 < total`, `total >= 32`, `tail_rem = rem0 - 64` is in `4..=32` (so `32 - tail_rem` is in `0..=28` and `tail_rem - 4` is in `0..=28`).
-    // In the match branch: `7 <= b0 < 62`, `b0 + 4 < b1 < 62`, and `b1 + 18 <= rem0`, which guarantees
-    // `ls1 + 16 < ls2 + 16 = hs + b1 + 18 <= total` for both 16-byte loads, `eol0 + 2 <= total`, `eol2 + 4 == total`,
-    // and `hstart.add(1)` / `hstart.add(2)` are within `o.headers[..N]` since `N >= 3`.
+    // SAFETY: AVX2+BMI1+BMI2 verified by caller; `32 <= b.len() <= MAX_TOTAL`; `68 <= b.len() - (pe + 11) <= 96`; `N >= 3`.
     unsafe {
-        let (total, ptr, hs, prev) = (b.len(), b.as_ptr(), pe + 11, o.count.min(N));
-        let rem0 = total - hs;
-        let (v1, v33) = (_mm256_set1_epi8(1), _mm256_set1_epi8(33));
-        let m0 = ctl_mask_256!(_mm256_loadu_si256(ptr.add(hs).cast()), v1, v33) as u64;
-        let m1 = ctl_mask_256!(_mm256_loadu_si256(ptr.add(hs + 32).cast()), v1, v33) as u64;
-        let m2 = ctl_mask_256!(_mm256_loadu_si256(ptr.add(total - 32).cast()), v1, v33);
-        let ctl0 = m0 | (m1 << 32);
-        let tail_rem = rem0 - 64;
-        let ctl_tail = m2 >> (32 - tail_rem);
-        let b0 = ctl0.trailing_zeros() as usize;
-        let r0 = ctl0 & !(3u64.wrapping_shl(b0 as u32));
-        let b1 = r0.trailing_zeros() as usize;
-        if (7..62).contains(&b0) && b1 > b0 + 4 && b1 + 18 <= rem0 && b1 < 62 && ctl0 == ((3u64 << b0) | (3u64 << b1)) && ctl_tail == (0xFu32 << (tail_rem - 4)) {
-            let (eol0, eol1, eol2) = (hs + b0, hs + b1, total - 4);
-            let hw = read_unaligned_ptr::<u64>(ptr, hs).to_le();
-            if (hw & 0x0000_ffff_ffff_ffff) == u64::from_le_bytes(*b"Host: \0\0")
-                && ((hw >> 48) as u8) != b' '
-                && *ptr.add(eol0 - 1) != b' '
-                && read_unaligned_ptr::<u16>(ptr, eol0).to_le() == u16::from_le_bytes(*b"\r\n")
-                && read_unaligned_ptr::<u32>(ptr, eol2).to_le() == u32::from_le_bytes(*b"\r\n\r\n")
-            {
-                let (ls1, ls2) = (eol0 + 2, eol1 + 2);
-                let d = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(load16_ptr(ptr, ls1)), load16_ptr(ptr, ls2));
-                let nm = alnum_dash_mask_256(d);
-                let (n1, n2) = (nm.trailing_zeros() as usize, (nm >> 16).trailing_zeros() as usize);
-                if n1.wrapping_sub(1) < 15 && n2.wrapping_sub(1) < 15 {
-                    let hstart = o.headers.as_mut_ptr();
-                    if finish_hdr_fast::<true>(ptr, ls1, eol1, n1, hstart.add(1)) && finish_hdr_fast::<false>(ptr, ls2, eol2, n2, hstart.add(2)) {
-                        write_header_len(hstart, hs, 4, hs + 6, eol0 - (hs + 6));
-                        finish_native_req(o, mlen, pe, ver, prev, 3);
-                        return Ok(total);
-                    }
-                    if 3 > prev {
-                        o.count = 3;
-                    }
-                    return parse_request_native_fallback(b, o);
-                }
+        let prev = o.count.min(N);
+        match try_parse_req_3hdr_med_avx2::<false>(b.as_ptr(), b.len(), pe + 11, o.headers.as_mut_ptr()) {
+            Some(Ok(_)) => {
+                finish_native_req(o, mlen, pe, ver, prev, 3);
+                Ok(b.len())
             }
+            Some(Err(())) => {
+                if 3 > prev {
+                    o.count = 3;
+                }
+                parse_request_native_fallback(b, o)
+            }
+            None => parse_request_native_long(b, o, mlen, pe, ver),
         }
-        parse_request_native_long(b, o, mlen, pe, ver)
     }
 }
 #[cfg(all(target_arch = "x86_64", any(feature = "simd-tier-override", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl")))))]
@@ -2931,15 +2935,7 @@ unsafe fn parse_request_native_long_path<const N: usize>(b: &[u8], o: &mut crate
         if (68..=96).contains(&rem) && N >= 3 {
             return parse_request_native_med(b, o, mlen, pe, ver);
         }
-        let (hs, prev) = (pe + 11, o.count.min(N));
-        let hstart = o.headers.as_mut_ptr();
-        match parse_headers_avx2_ctl_fast::<Header>(b, hs, hstart, hstart.add(N)) {
-            Ok((end, cnt)) => {
-                finish_native_req(o, mlen, pe, ver, prev, cnt);
-                Ok(end)
-            }
-            Err(bail) => parse_request_native_long_bail(b, o, (mlen, pe, ver, prev), bail),
-        }
+        parse_request_native_long(b, o, mlen, pe, ver)
     }
 }
 #[cfg(all(target_arch = "x86_64", any(feature = "simd-tier-override", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl")))))]
@@ -2991,64 +2987,17 @@ unsafe fn parse_request_native_avx2<const N: usize>(b: &[u8], o: &mut crate::spa
         };
         let (hs, rem) = (pe + 11, total - (pe + 11));
         if rem <= 32 {
-            if rem >= 11 && N >= 1 {
-                let hw = read_unaligned_ptr::<u64>(ptr, hs).to_le();
-                let tail8 = read_unaligned_ptr::<u64>(ptr, total - 8).to_le();
-                let ctl_bad = if rem <= 26 {
-                    let d = _mm_loadu_si128(ptr.add(total - 20).cast());
-                    ((_mm_movemask_epi8(_mm_cmpgt_epi8(_mm_set1_epi8(33), _mm_add_epi8(d, _mm_set1_epi8(1)))) as u32) >> (26 - rem)) as u64
-                } else {
-                    let (v1, v33) = (_mm256_set1_epi8(1), _mm256_set1_epi8(33));
-                    let ctl = ctl_mask_256!(_mm256_loadu_si256(ptr.add(total - 32).cast()), v1, v33) >> (32 - rem);
-                    u64::from(ctl ^ (0xFu32 << (rem - 4)))
-                };
-                let ok_host = ((hw & 0x0000_ffff_ffff_ffff) ^ u64::from_le_bytes(*b"Host: \0\0"))
-                    | u64::from(((hw >> 48) as u8) == b' ')
-                    | u64::from(((tail8 >> 24) as u8) == b' ')
-                    | u64::from(((tail8 >> 32) as u32) ^ u32::from_le_bytes(*b"\r\n\r\n"))
-                    | ctl_bad;
-                if ok_host == 0 {
-                    let prev = o.count.min(N);
-                    write_header_len(o.headers.as_mut_ptr(), hs, 4, hs + 6, total - 4 - (hs + 6));
-                    finish_native_req(o, mlen, pe, ver, prev, 1);
-                    return Ok(total);
-                }
+            if rem >= 11 && N >= 1 && try_parse_req_1hdr_avx2(ptr, total, hs, o.headers.as_mut_ptr()) {
+                let prev = o.count.min(N);
+                finish_native_req(o, mlen, pe, ver, prev, 1);
+                return Ok(total);
             }
             return parse_request_native_long(b, o, mlen, pe, ver);
         }
-        if rem <= 64 && N >= 2 {
-            let (v1, v33) = (_mm256_set1_epi8(1), _mm256_set1_epi8(33));
-            let m0 = ctl_mask_256!(_mm256_loadu_si256(ptr.add(hs).cast()), v1, v33);
-            let m1 = ctl_mask_256!(_mm256_loadu_si256(ptr.add(total - 32).cast()), v1, v33);
-            let ctl = (m0 as u64) | ((m1 as u64) << (rem - 32));
-            let b0 = m0.trailing_zeros() as usize;
-            if m0 != 0 && b0.wrapping_sub(7) <= rem - 25 && ctl == ((3u64 << b0) | (0xFu64 << (rem - 4))) {
-                let (eol0, eol1) = (hs + b0, total - 4);
-                let hw = read_unaligned_ptr::<u64>(ptr, hs).to_le();
-                let tail8 = read_unaligned_ptr::<u64>(ptr, total - 8).to_le();
-                let e0w = read_unaligned_ptr::<u32>(ptr, eol0 - 1).to_le();
-                if (hw & 0x0000_ffff_ffff_ffff) == u64::from_le_bytes(*b"Host: \0\0")
-                    && ((hw >> 48) as u8) != b' '
-                    && (e0w as u8) != b' '
-                    && ((e0w >> 8) as u16) == u16::from_le_bytes(*b"\r\n")
-                    && ((tail8 >> 32) as u32) == u32::from_le_bytes(*b"\r\n\r\n")
-                    && ((tail8 >> 24) as u8) != b' '
-                {
-                    let ls1 = eol0 + 2;
-                    let n1 = alnum_dash_mask_16(load16_ptr(ptr, ls1)).trailing_zeros() as usize;
-                    if n1.wrapping_sub(1) < 15 {
-                        let cp = ls1 + n1;
-                        let w = read_unaligned_ptr::<u32>(ptr, cp).to_le();
-                        if (w as u16) == u16::from_le_bytes(*b": ") && ((w >> 16) as u8) != b' ' && cp + 2 < eol1 {
-                            let (prev, hstart) = (o.count.min(N), o.headers.as_mut_ptr());
-                            write_header_len(hstart.add(1), ls1, n1, cp + 2, eol1 - (cp + 2));
-                            write_header_len(hstart, hs, 4, hs + 6, eol0 - (hs + 6));
-                            finish_native_req(o, mlen, pe, ver, prev, 2);
-                            return Ok(total);
-                        }
-                    }
-                }
-            }
+        if rem <= 64 && N >= 2 && try_parse_req_2hdr_avx2::<false>(ptr, total, hs, o.headers.as_mut_ptr()).is_some() {
+            let prev = o.count.min(N);
+            finish_native_req(o, mlen, pe, ver, prev, 2);
+            return Ok(total);
         }
         parse_request_native_long(b, o, mlen, pe, ver)
     }
@@ -3390,40 +3339,39 @@ unsafe fn parse_responses_batch_avx2<const N: usize>(buf: &[u8], out: &mut [crat
     }
     Ok((count, off))
 }
-macro_rules! def_tier_batch_req {
-    ($(#[$attr:meta])* $name:ident, $inner:path) => {
+macro_rules! def_tier_batch {
+    ($(#[$attr:meta])* $name:ident, $Out:ident, $Head:ident, $reset:ident, $inner:path, |$o:ident, $h:ident| $assign:block) => {
         $(#[$attr])*
         #[inline(never)]
-        unsafe fn $name<const N: usize>(buf: &[u8], out: &mut [crate::span::RequestN<N>]) -> Result<(usize, usize), Error> {
+        unsafe fn $name<const N: usize>(buf: &[u8], out: &mut [crate::span::$Out<N>]) -> Result<(usize, usize), Error> {
             let (mut off, mut count, total_len) = (0usize, 0usize, buf.len());
             while count < out.len() && off < total_len {
                 let sl = &buf[off..];
                 let head = if sl.len() > MAX_TOTAL { &sl[..MAX_TOTAL] } else { sl };
-                let o = &mut out[count];
-                let mut h = RequestHead::default();
-                let hstart = o.headers.as_mut_ptr();
+                let $o = &mut out[count];
+                let mut $h = $Head::default();
+                let hstart = $o.headers.as_mut_ptr();
                 // SAFETY: caller verified target feature; `hstart..hstart.add(N)` is valid for writes.
-                let res = unpack_parse_res(unsafe { $inner(head, &mut h, hstart, hstart.add(N)) });
-                match res {
+                match unpack_parse_res(unsafe { $inner(head, &mut $h, hstart, hstart.add(N)) }) {
                     Ok(n) => {
-                        let prev = o.count.min(N);
-                        if h.count < prev {
-                            o.headers[h.count..prev].fill(Header::default());
+                        let prev = $o.count.min(N);
+                        if $h.count < prev {
+                            $o.headers[$h.count..prev].fill(Header::default());
                         }
-                        (o.method, o.path, o.version, o.count) = (h.method, h.path, h.version, h.count);
+                        $assign
                         off += n;
                         count += 1;
                     }
                     Err(Error::Incomplete) if sl.len() <= MAX_TOTAL => {
-                        crate::span::reset_request(o);
+                        crate::span::$reset($o);
                         break;
                     }
                     Err(Error::Incomplete) => {
-                        crate::span::reset_request(o);
+                        crate::span::$reset($o);
                         return Err(Error::Invalid);
                     }
                     Err(e) => {
-                        crate::span::reset_request(o);
+                        crate::span::$reset($o);
                         return Err(e);
                     }
                 }
@@ -3432,85 +3380,58 @@ macro_rules! def_tier_batch_req {
         }
     };
 }
-macro_rules! def_tier_batch_resp {
-    ($(#[$attr:meta])* $name:ident, $inner:path) => {
-        $(#[$attr])*
-        #[inline(never)]
-        unsafe fn $name<const N: usize>(buf: &[u8], out: &mut [crate::span::ResponseN<N>]) -> Result<(usize, usize), Error> {
-            let (mut off, mut count, total_len) = (0usize, 0usize, buf.len());
-            while count < out.len() && off < total_len {
-                let sl = &buf[off..];
-                let head = if sl.len() > MAX_TOTAL { &sl[..MAX_TOTAL] } else { sl };
-                let o = &mut out[count];
-                let mut h = ResponseHead::default();
-                let hstart = o.headers.as_mut_ptr();
-                // SAFETY: caller verified target feature; `hstart..hstart.add(N)` is valid for writes.
-                let res = unpack_parse_res(unsafe { $inner(head, &mut h, hstart, hstart.add(N)) });
-                match res {
-                    Ok(n) => {
-                        let prev = o.count.min(N);
-                        if h.count < prev {
-                            o.headers[h.count..prev].fill(Header::default());
-                        }
-                        (o.version, o.code, o.reason, o.count) = (h.version, h.code, h.reason, h.count);
-                        off += n;
-                        count += 1;
-                    }
-                    Err(Error::Incomplete) if sl.len() <= MAX_TOTAL => {
-                        crate::span::reset_response(o);
-                        break;
-                    }
-                    Err(Error::Incomplete) => {
-                        crate::span::reset_response(o);
-                        return Err(Error::Invalid);
-                    }
-                    Err(e) => {
-                        crate::span::reset_response(o);
-                        return Err(e);
-                    }
-                }
-            }
-            Ok((count, off))
+macro_rules! dispatch_batch_simd {
+    ($buf:expr, $out:expr, $avx512:ident, $avx2:ident, $sse42:ident, $neon:ident, $scalar:expr) => {{
+        let (buf, out) = ($buf, $out);
+        if buf.is_empty() || out.is_empty() {
+            return Ok((0, 0));
         }
-    };
+        simd_cfg_dispatch! {
+            x86_64_avx512: dispatch_avx512!(@u $avx512(buf, out)),
+            x86_64_avx2: if feature_bits() & FEAT_AVX512 != 0 { dispatch_avx512!(@u $avx512(buf, out)) } else { dispatch_avx2!(@u $avx2(buf, out)) },
+            x86_64_sse42: { let f = feature_bits(); if f & FEAT_AVX512 != 0 { dispatch_avx512!(@u $avx512(buf, out)) } else if f & FEAT_AVX2 != 0 { dispatch_avx2!(@u $avx2(buf, out)) } else { dispatch_sse42!(@u $sse42(buf, out)) } },
+            x86_64_none: { let f = feature_bits(); if f & FEAT_AVX512 != 0 { dispatch_avx512!(@u $avx512(buf, out)) } else if f & FEAT_AVX2 != 0 { dispatch_avx2!(@u $avx2(buf, out)) } else if f & FEAT_SSE42 != 0 { dispatch_sse42!(@u $sse42(buf, out)) } else { $scalar(buf, out) } },
+            x86_avx2: $scalar(buf, out),
+            x86_sse42: if feature_bits() & FEAT_AVX2 == 0 { dispatch_sse42!(@u $sse42(buf, out)) } else { $scalar(buf, out) },
+            x86_none: if (feature_bits() & (FEAT_AVX2 | FEAT_SSE42)) == FEAT_SSE42 { dispatch_sse42!(@u $sse42(buf, out)) } else { $scalar(buf, out) },
+            aarch64: if allow_neon_fast() {
+                // SAFETY: NEON verified by `allow_neon_fast()`.
+                unsafe { $neon(buf, out) }
+            } else {
+                $scalar(buf, out)
+            },
+            other: $scalar(buf, out)
+        }
+    }};
 }
-cfg_tier!(avx512 def_tier_batch_req!(#[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vl")] parse_requests_batch_avx512, parse_request_tight););
-cfg_tier!(avx512 def_tier_batch_resp!(#[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vl")] parse_responses_batch_avx512, parse_response_tight););
+cfg_tier!(avx512 def_tier_batch!(#[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vl")] parse_requests_batch_avx512, RequestN, RequestHead, reset_request, parse_request_tight, |o, h| { (o.method, o.path, o.version, o.count) = (h.method, h.path, h.version, h.count); }););
+cfg_tier!(avx512 def_tier_batch!(#[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vl")] parse_responses_batch_avx512, ResponseN, ResponseHead, reset_response, parse_response_tight, |o, h| { (o.version, o.code, o.reason, o.count) = (h.version, h.code, h.reason, h.count); }););
 #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), any(feature = "simd-tier-override", not(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")))))]
-def_tier_batch_req!(
+def_tier_batch!(
     #[target_feature(enable = "sse4.2")]
     parse_requests_batch_sse42,
-    parse_request_sse42
+    RequestN,
+    RequestHead,
+    reset_request,
+    parse_request_sse42,
+    |o, h| {
+        (o.method, o.path, o.version, o.count) = (h.method, h.path, h.version, h.count);
+    }
 );
 #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), any(feature = "simd-tier-override", not(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")))))]
-def_tier_batch_resp!(
+def_tier_batch!(
     #[target_feature(enable = "sse4.2")]
     parse_responses_batch_sse42,
-    parse_response_sse42
-);
-cfg_tier!(neon def_tier_batch_req!(#[target_feature(enable = "neon")] parse_requests_batch_neon, parse_request_neon););
-cfg_tier!(neon def_tier_batch_resp!(#[target_feature(enable = "neon")] parse_responses_batch_neon, parse_response_neon););
-#[cfg(any(
-    feature = "simd-tier-override",
-    not(all(
-        target_arch = "x86_64",
-        any(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl"), all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"), target_feature = "sse4.2")
-    ))
-))]
-fn parse_requests_batch_scalar<const N: usize>(buf: &[u8], out: &mut [crate::span::RequestN<N>]) -> Result<(usize, usize), Error> {
-    let (mut off, mut count) = (0usize, 0usize);
-    while count < out.len() && off < buf.len() {
-        match crate::span::parse_request(&buf[off..], &mut out[count]) {
-            Ok(n) => {
-                off += n;
-                count += 1;
-            }
-            Err(Error::Incomplete) => break,
-            Err(e) => return Err(e),
-        }
+    ResponseN,
+    ResponseHead,
+    reset_response,
+    parse_response_sse42,
+    |o, h| {
+        (o.version, o.code, o.reason, o.count) = (h.version, h.code, h.reason, h.count);
     }
-    Ok((count, off))
-}
+);
+cfg_tier!(neon def_tier_batch!(#[target_feature(enable = "neon")] parse_requests_batch_neon, RequestN, RequestHead, reset_request, parse_request_neon, |o, h| { (o.method, o.path, o.version, o.count) = (h.method, h.path, h.version, h.count); }););
+cfg_tier!(neon def_tier_batch!(#[target_feature(enable = "neon")] parse_responses_batch_neon, ResponseN, ResponseHead, reset_response, parse_response_neon, |o, h| { (o.version, o.code, o.reason, o.count) = (h.version, h.code, h.reason, h.count); }););
 #[cfg(any(
     feature = "simd-tier-override",
     not(all(
@@ -3518,10 +3439,10 @@ fn parse_requests_batch_scalar<const N: usize>(buf: &[u8], out: &mut [crate::spa
         any(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl"), all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"), target_feature = "sse4.2")
     ))
 ))]
-fn parse_responses_batch_scalar<const N: usize>(buf: &[u8], out: &mut [crate::span::ResponseN<N>]) -> Result<(usize, usize), Error> {
+fn parse_batch_scalar<T>(buf: &[u8], out: &mut [T], mut parse_one: impl FnMut(&[u8], &mut T) -> Result<usize, Error>) -> Result<(usize, usize), Error> {
     let (mut off, mut count) = (0usize, 0usize);
     while count < out.len() && off < buf.len() {
-        match crate::span::parse_response(&buf[off..], &mut out[count]) {
+        match parse_one(&buf[off..], &mut out[count]) {
             Ok(n) => {
                 off += n;
                 count += 1;
@@ -3533,46 +3454,10 @@ fn parse_responses_batch_scalar<const N: usize>(buf: &[u8], out: &mut [crate::sp
     Ok((count, off))
 }
 pub(crate) fn parse_requests_batch_simd<const N: usize>(buf: &[u8], out: &mut [crate::span::RequestN<N>]) -> Result<(usize, usize), Error> {
-    if buf.is_empty() || out.is_empty() {
-        return Ok((0, 0));
-    }
-    simd_cfg_dispatch! {
-        x86_64_avx512: dispatch_avx512!(@u parse_requests_batch_avx512(buf, out)),
-        x86_64_avx2: if feature_bits() & FEAT_AVX512 != 0 { dispatch_avx512!(@u parse_requests_batch_avx512(buf, out)) } else { dispatch_avx2!(@u parse_requests_batch_avx2(buf, out)) },
-        x86_64_sse42: { let f = feature_bits(); if f & FEAT_AVX512 != 0 { dispatch_avx512!(@u parse_requests_batch_avx512(buf, out)) } else if f & FEAT_AVX2 != 0 { dispatch_avx2!(@u parse_requests_batch_avx2(buf, out)) } else { dispatch_sse42!(@u parse_requests_batch_sse42(buf, out)) } },
-        x86_64_none: { let f = feature_bits(); if f & FEAT_AVX512 != 0 { dispatch_avx512!(@u parse_requests_batch_avx512(buf, out)) } else if f & FEAT_AVX2 != 0 { dispatch_avx2!(@u parse_requests_batch_avx2(buf, out)) } else if f & FEAT_SSE42 != 0 { dispatch_sse42!(@u parse_requests_batch_sse42(buf, out)) } else { parse_requests_batch_scalar(buf, out) } },
-        x86_avx2: parse_requests_batch_scalar(buf, out),
-        x86_sse42: if feature_bits() & FEAT_AVX2 == 0 { dispatch_sse42!(@u parse_requests_batch_sse42(buf, out)) } else { parse_requests_batch_scalar(buf, out) },
-        x86_none: if (feature_bits() & (FEAT_AVX2 | FEAT_SSE42)) == FEAT_SSE42 { dispatch_sse42!(@u parse_requests_batch_sse42(buf, out)) } else { parse_requests_batch_scalar(buf, out) },
-        aarch64: if allow_neon_fast() {
-            // SAFETY: NEON verified by `allow_neon_fast()`.
-            unsafe { parse_requests_batch_neon(buf, out) }
-        } else {
-            parse_requests_batch_scalar(buf, out)
-        },
-        other: parse_requests_batch_scalar(buf, out)
-    }
+    dispatch_batch_simd!(buf, out, parse_requests_batch_avx512, parse_requests_batch_avx2, parse_requests_batch_sse42, parse_requests_batch_neon, |b, o| parse_batch_scalar(b, o, crate::span::parse_request))
 }
 pub(crate) fn parse_responses_batch_simd<const N: usize>(buf: &[u8], out: &mut [crate::span::ResponseN<N>]) -> Result<(usize, usize), Error> {
-    if buf.is_empty() || out.is_empty() {
-        return Ok((0, 0));
-    }
-    simd_cfg_dispatch! {
-        x86_64_avx512: dispatch_avx512!(@u parse_responses_batch_avx512(buf, out)),
-        x86_64_avx2: if feature_bits() & FEAT_AVX512 != 0 { dispatch_avx512!(@u parse_responses_batch_avx512(buf, out)) } else { dispatch_avx2!(@u parse_responses_batch_avx2(buf, out)) },
-        x86_64_sse42: { let f = feature_bits(); if f & FEAT_AVX512 != 0 { dispatch_avx512!(@u parse_responses_batch_avx512(buf, out)) } else if f & FEAT_AVX2 != 0 { dispatch_avx2!(@u parse_responses_batch_avx2(buf, out)) } else { dispatch_sse42!(@u parse_responses_batch_sse42(buf, out)) } },
-        x86_64_none: { let f = feature_bits(); if f & FEAT_AVX512 != 0 { dispatch_avx512!(@u parse_responses_batch_avx512(buf, out)) } else if f & FEAT_AVX2 != 0 { dispatch_avx2!(@u parse_responses_batch_avx2(buf, out)) } else if f & FEAT_SSE42 != 0 { dispatch_sse42!(@u parse_responses_batch_sse42(buf, out)) } else { parse_responses_batch_scalar(buf, out) } },
-        x86_avx2: parse_responses_batch_scalar(buf, out),
-        x86_sse42: if feature_bits() & FEAT_AVX2 == 0 { dispatch_sse42!(@u parse_responses_batch_sse42(buf, out)) } else { parse_responses_batch_scalar(buf, out) },
-        x86_none: if (feature_bits() & (FEAT_AVX2 | FEAT_SSE42)) == FEAT_SSE42 { dispatch_sse42!(@u parse_responses_batch_sse42(buf, out)) } else { parse_responses_batch_scalar(buf, out) },
-        aarch64: if allow_neon_fast() {
-            // SAFETY: NEON verified by `allow_neon_fast()`.
-            unsafe { parse_responses_batch_neon(buf, out) }
-        } else {
-            parse_responses_batch_scalar(buf, out)
-        },
-        other: parse_responses_batch_scalar(buf, out)
-    }
+    dispatch_batch_simd!(buf, out, parse_responses_batch_avx512, parse_responses_batch_avx2, parse_responses_batch_sse42, parse_responses_batch_neon, |b, o| parse_batch_scalar(b, o, crate::span::parse_response))
 }
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
@@ -3624,12 +3509,12 @@ macro_rules! parse_request_line_avx2_body { ($lbl:lifetime, $fused:expr, $buf:ex
             } else {
                 match crate::span::version_and_crlf_meta(buf, pe + 1) { Ok(v) => v, Err(e) => break $lbl Err(e) }
             }; if $fused { meta.strict_crlf &= crlf; } Ok((ms, Span { off: ps as u32, len: (pe - ps) as u32 }, v, pos, meta, path_ok)) }}; }
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", any(feature = "simd-tier-override", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl")))))]
 #[target_feature(enable = "avx2", enable = "bmi1", enable = "bmi2")]
 #[cold]
 #[inline(never)]
 unsafe fn parse_headers_avx2_32_compat<'b>(buf: &'b [u8], pos: usize, hstart: *mut crate::Header<'b>, hend: *mut crate::Header<'b>) -> Result<(usize, usize), (Error, usize)> {
-    packed_headers_avx2_eager!(@body_compat 32, u32, buf, pos, hstart, hend)
+    packed_headers_avx2_eager!(@body_compat buf, pos, hstart, hend)
 }
 #[cfg(target_arch = "x86_64")]
 #[cold]
@@ -3703,7 +3588,7 @@ unsafe fn parse_response_avx2_compat<'b>(buf: &'b [u8], out: &mut ResponseHead, 
         }
     }
 }
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", any(feature = "simd-tier-override", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl")))))]
 #[target_feature(enable = "avx2", enable = "bmi1", enable = "bmi2")]
 #[inline(never)]
 unsafe fn parse_headers_avx2_compat<'b>(buf: &'b [u8], pos: usize, hstart: *mut crate::Header<'b>, hend: *mut crate::Header<'b>) -> Result<(usize, usize), (Error, usize)> {
@@ -4019,10 +3904,17 @@ fn parse_headers_short_fast<'b, H: HeaderOut<'b>>(buf: &'b [u8], headers: &mut [
     }
 }
 cfg_tier!(avx2 #[target_feature(enable = "avx2", enable = "bmi1", enable = "bmi2")] #[inline(never)] unsafe fn parse_headers_avx2_at(b: &[u8], pos: usize, hstart: *mut Header, hend: *mut Header) -> Result<(usize, usize, bool, usize, u64, bool), Error> {
-        #[cfg(target_arch = "x86_64")] { if b.len() >= 64 { packed_headers_avx2_eager!(@body 64, u64, false, false, b, pos, hstart, hend) } else {
-            // SAFETY: AVX2+BMI1+BMI2 enabled on this function and `b.len() >= 32`.
-            unsafe { parse_headers_avx2_32_eager(b, pos, hstart, hend) } } }
-        #[cfg(target_arch = "x86")] { packed_headers_avx2_eager!(@body 32, u32, false, false, b, pos, hstart, hend) } });
+        #[cfg(target_arch = "x86_64")] {
+            // SAFETY: AVX2+BMI1+BMI2 enabled on this function, `32 <= b.len() <= MAX_TOTAL`, and `hstart..hend` is valid for writes.
+            unsafe {
+                if pos < b.len() && let Ok((end, cnt)) = parse_headers_avx2_ctl_fast::<Header>(b, pos, hstart, hend) {
+                    Ok((end, cnt, true, cnt, 0, false))
+                } else {
+                    parse_headers_avx2_32_eager(b, pos, hstart, hend)
+                }
+            }
+        }
+        #[cfg(target_arch = "x86")] { packed_headers_avx2_eager!(@body false, false, b, pos, hstart, hend) } });
 #[inline(always)]
 fn dispatch_parse_headers_from_raw(buf: &[u8], pos: usize, headers: &mut [MaybeUninit<Header>]) -> Result<(usize, usize), Error> {
     #[cfg(target_arch = "x86_64")]
@@ -4069,7 +3961,7 @@ pub(crate) fn dispatch_parse_headers_compat<'b>(buf: &'b [u8], headers: &mut [Ma
     }
     #[cfg(target_arch = "x86_64")]
     if buf.len() >= 32 {
-        dispatch_avx2!({
+        dispatch_avx2_only!({
             let hs = headers.as_mut_ptr().cast::<crate::Header<'b>>();
             return match parse_headers_avx2_compat(buf, 0, hs, hs.add(headers.len())) {
                 Ok(v) => Ok(v),
@@ -4102,97 +3994,78 @@ unsafe { parse_request_line_masks::<FUSED>(b) } }), resp: (parse_response_tight,
 cfg_tier!(avx512 define_packed_headers_into!(#[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vl")] #[inline] fn avx512_parse_headers_into, avx512, 64););
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 define_packed_headers_into!(#[target_feature(enable = "sse4.2")] #[inline] fn sse42_parse_headers_into, sse42, 16);
-cfg_tier!(avx2 macro_rules! checked_headers_avx2_body {
-    ($w:tt, $mty:ty, $sl:expr, $hs:expr, |$ptr:ident, $pos:ident, $cp:ident, $le:ident| $on_hdr:expr) => {{
-        let sl = $sl;
-        let (he, $ptr, mut $pos) = (sl.len(), sl.as_ptr(), $hs);
+cfg_tier!(avx2 #[target_feature(enable = "avx2", enable = "bmi1", enable = "bmi2")] #[inline] unsafe fn checked_headers_avx2(sl: &[u8], hs: usize, mut on_hdr: impl FnMut(*const u8, usize, usize, usize) -> Result<(), Error>) -> Result<(), Error> {
+    let (he, ptr, mut pos) = (sl.len(), sl.as_ptr(), hs);
+    // SAFETY: AVX2+BMI1+BMI2 enabled on this function and `he >= 32`.
+    unsafe {
         avx2_init_sc!(sc, TCHAR_A.as_ptr());
-        let mut bs = $pos.min(he - $w);
-        let (mut bn, mut bv): ($mty, $mty);
-        packed_headers_avx2_eager!(@load_both $w, sc, $ptr, bs, bn, bv);
-        'chk: {
-            while $pos < he {
-                if $pos >= bs + $w {
-                    bs = $pos.min(he - $w);
-                    packed_headers_avx2_eager!(@load_both $w, sc, $ptr, bs, bn, bv);
-                }
-                let off = $pos - bs;
-                let (nm, vm) = (bn >> off, bv >> off);
-                let ($cp, refilled) = if nm != 0 {
-                    ($pos + nm.trailing_zeros() as usize, false)
-                } else {
-                    let mut sp = bs + $w;
-                    let c = loop {
-                        if sp >= he {
-                            break 'chk Err(Error::Invalid);
-                        }
-                        bs = sp.min(he - $w);
-                        packed_headers_avx2_eager!(@load_both $w, sc, $ptr, bs, bn, bv);
-                        let m = bn >> (sp - bs);
-                        if m != 0 {
-                            break sp + m.trailing_zeros() as usize;
-                        }
-                        sp = bs + $w;
-                    };
-                    (c, true)
-                };
-                if $cp == $pos || *$ptr.add($cp) != b':' {
-                    break 'chk Err(Error::Invalid);
-                }
-                let ($le, _, next_pos) = if !refilled
-                    && vm != 0
-                    && {
-                        let at = $pos + vm.trailing_zeros() as usize;
-                        at + 1 < he && core::ptr::read_unaligned($ptr.add(at) as *const u16).to_le() == u16::from_le_bytes(*b"\r\n")
-                    } {
-                    let at = $pos + vm.trailing_zeros() as usize;
-                    (at, true, at + 2)
-                } else {
-                    let mut sp = if !refilled && vm == 0 { bs + $w } else { $cp + 1 };
-                    packed_headers_avx2_eager!(@scan_val_loop $w, sc, $ptr, he, sp, bs, bn, bv, break 'chk Err(Error::Invalid), |_cr| break 'chk Err(Error::Invalid), break 'chk Err(Error::Invalid))
-                };
-                $on_hdr;
-                $pos = next_pos;
+        let mut bs = pos.min(he - 32);
+        let (mut bn, mut bv): (u32, u32);
+        packed_headers_avx2_eager!(@load_both sc, ptr, bs, bn, bv);
+        while pos < he {
+            if pos >= bs + 32 {
+                bs = pos.min(he - 32);
+                packed_headers_avx2_eager!(@load_both sc, ptr, bs, bn, bv);
             }
-            Ok(())
+            let off = pos - bs;
+            let (nm, vm) = (bn >> off, bv >> off);
+            let (cp, refilled) = if nm != 0 {
+                (pos + nm.trailing_zeros() as usize, false)
+            } else {
+                let mut sp = bs + 32;
+                let c = loop {
+                    if sp >= he {
+                        return Err(Error::Invalid);
+                    }
+                    bs = sp.min(he - 32);
+                    packed_headers_avx2_eager!(@load_both sc, ptr, bs, bn, bv);
+                    let m = bn >> (sp - bs);
+                    if m != 0 {
+                        break sp + m.trailing_zeros() as usize;
+                    }
+                    sp = bs + 32;
+                };
+                (c, true)
+            };
+            if cp == pos || *ptr.add(cp) != b':' {
+                return Err(Error::Invalid);
+            }
+            let (le, _, next_pos) = if !refilled && vm != 0 && {
+                let at = pos + vm.trailing_zeros() as usize;
+                at + 1 < he && core::ptr::read_unaligned(ptr.add(at) as *const u16).to_le() == u16::from_le_bytes(*b"\r\n")
+            } {
+                let at = pos + vm.trailing_zeros() as usize;
+                (at, true, at + 2)
+            } else {
+                let mut sp = if !refilled && vm == 0 { bs + 32 } else { cp + 1 };
+                packed_headers_avx2_eager!(@scan_val_loop sc, ptr, he, sp, bs, bn, bv, return Err(Error::Invalid), |_cr| return Err(Error::Invalid), return Err(Error::Invalid))
+            };
+            on_hdr(ptr, pos, cp, le)?;
+            pos = next_pos;
         }
-    }};
+    }
+    Ok(())
 });
 def_avx2_fn!(noinline fn checked_lookup_avx2(sl: &[u8], hs: usize, name: &[u8]) -> Result<Option<Span>, Error> {
     let (nlen, mut found) = (name.len(), None);
     let (fm0, t0) = if nlen > 0 { fold_byte(name[0]) } else { (0, 0) };
     // SAFETY: caller verified AVX2+BMI1+BMI2 and `sl.len() >= 32`.
     unsafe {
-        checked_headers_avx2_body!(32, u32, sl, hs, |ptr, pos, cp, le| {
+        checked_headers_avx2(sl, hs, |ptr, pos, cp, le| {
             if found.is_none() && cp - pos == nlen && (nlen == 0 || (*ptr.add(pos) | fm0) == t0) && name_eq_ci_unchecked(core::slice::from_raw_parts(ptr.add(pos), nlen), name) {
                 let (vs, ve) = trim_ows_fast::<false>(ptr, cp, le);
                 found = Some(Span { off: vs as u32, len: (ve - vs) as u32 });
             }
+            Ok(())
         })?;
     }
     Ok(found)
-});
-def_avx2_fn!(noinline_x64 fn parse_header_block_avx2_64(sl: &[u8], hs: usize, start_slot: usize, out: &mut [Header], idx: &mut marbhttp_header_secure::HeaderIndex) -> Result<usize, Error> {
-    let mut slot = start_slot;
-    // SAFETY: caller verified AVX2+BMI1+BMI2 and `sl.len() >= 64`.
-    unsafe {
-        checked_headers_avx2_body!(64, u64, sl, hs, |ptr, pos, cp, le| {
-            if slot >= out.len() {
-                return Err(Error::TooManyHeaders);
-            }
-            let (vs, ve) = trim_ows_fast::<false>(ptr, cp, le);
-            out[slot] = Header { name: Span { off: pos as u32, len: (cp - pos) as u32 }, value: Span { off: vs as u32, len: (ve - vs) as u32 } };
-            record_known_header_slot(idx, core::slice::from_raw_parts(ptr.add(pos), cp - pos), slot);
-            slot += 1;
-        })?;
-    }
-    Ok(slot)
 });
 def_avx2_fn!(noinline fn parse_header_block_avx2(sl: &[u8], hs: usize, start_slot: usize, out: &mut [Header], idx: &mut marbhttp_header_secure::HeaderIndex) -> Result<usize, Error> {
     let mut slot = start_slot;
     // SAFETY: caller verified AVX2+BMI1+BMI2 and `sl.len() >= 32`.
     unsafe {
-        checked_headers_avx2_body!(32, u32, sl, hs, |ptr, pos, cp, le| {
+        checked_headers_avx2(sl, hs, |ptr, pos, cp, le| {
             if slot >= out.len() {
                 return Err(Error::TooManyHeaders);
             }
@@ -4200,6 +4073,7 @@ def_avx2_fn!(noinline fn parse_header_block_avx2(sl: &[u8], hs: usize, start_slo
             out[slot] = Header { name: Span { off: pos as u32, len: (cp - pos) as u32 }, value: Span { off: vs as u32, len: (ve - vs) as u32 } };
             record_known_header_slot(idx, core::slice::from_raw_parts(ptr.add(pos), cp - pos), slot);
             slot += 1;
+            Ok(())
         })?;
     }
     Ok(slot)
@@ -4275,7 +4149,7 @@ fn path_scan_tail(buf: &[u8], q: usize, ps: usize) -> Result<usize, Error> {
 #[cold]
 #[inline(never)]
 unsafe fn parse_headers_avx2_32_eager(b: &[u8], p: usize, hs: *mut Header, he: *mut Header) -> Result<(usize, usize, bool, usize, u64, bool), Error> {
-    packed_headers_avx2_eager!(@body 32, u32, false, false, b, p, hs, he)
+    packed_headers_avx2_eager!(@body false, false, b, p, hs, he)
 }
 #[cfg(all(
     target_arch = "x86_64",
@@ -4285,7 +4159,7 @@ unsafe fn parse_headers_avx2_32_eager(b: &[u8], p: usize, hs: *mut Header, he: *
 #[cold]
 #[inline(never)]
 unsafe fn parse_headers_avx2_32_fused<const IS_RESP: bool>(b: &[u8], p: usize, hs: *mut Header, he: *mut Header) -> Result<(usize, usize, bool, usize, u64, bool), Error> {
-    packed_headers_avx2_eager!(@body 32, u32, true, true, IS_RESP, b, p, hs, he)
+    packed_headers_avx2_eager!(@body true, true, IS_RESP, b, p, hs, he)
 }
 #[cfg(all(
     any(target_arch = "x86", target_arch = "x86_64"),
@@ -4317,7 +4191,7 @@ macro_rules! avx2_tier_headers {
             }
             #[cfg(target_arch = "x86")]
             {
-                packed_headers_avx2_eager!(@body 32, u32, true, true, $is_resp, $b, $p, $hs, $he)
+                packed_headers_avx2_eager!(@body true, true, $is_resp, $b, $p, $hs, $he)
             }
         } else {
             #[cfg(target_arch = "x86_64")]
@@ -4335,7 +4209,7 @@ macro_rules! avx2_tier_headers {
             }
             #[cfg(target_arch = "x86")]
             {
-                packed_headers_avx2_eager!(@body 32, u32, false, false, $b, $p, $hs, $he)
+                packed_headers_avx2_eager!(@body false, false, $b, $p, $hs, $he)
             }
         }
     }};
@@ -4483,56 +4357,213 @@ pub(crate) fn swar_parse_headers_into_const(b: &[u8], pos: usize, h: &mut [Maybe
     // SAFETY: `SwarHeaderScanner` requires no special CPU features.
     unsafe { parse_headers_with::<false, false, SwarHeaderScanner>(b, pos, h, &mut ParseCursor::default(), 0, 0) }.map(|(e, c, crlf, _)| (e, c, crlf, 0, 0, false))
 }
-cfg_tier!(avx2 macro_rules! parse_headers_avx2_resume_body {
-        ($fused:expr, $w:tt, $mty:ty, $buf:expr, $pos:expr, $headers:expr, $cur:expr, $cnt:expr, $sec_len_mask:expr) => {{
-            const FUSED: bool = $fused;
-            let (buf, mut pos, headers, cur, mut cnt, sec_len_mask) = ($buf, $pos, $headers, $cur, $cnt, $sec_len_mask);
-            let (total, ptr, hcap) = (buf.len(), buf.as_ptr(), headers.len());
-            let (mut fl, mut sec_mask) = if FUSED { (cur.flags, cur.sec_mask) } else { (0u8, 0u64) };
-            ensure!(cnt <= hcap && pos <= total && !(pos == 0 && cnt > 0) && cur.phase <= 2 && cur.flags <= 31, Error::Invalid);
-            let (hp, hs, ha) = if cur.offset as usize == pos { let (p, s, a) = (cur.phase, cur.scan as usize, cur.aux as usize); ensure!(p == 0 || (p == 1 && s >= pos && s <= total) || (p == 2 && a > pos && a < total && *ptr.add(a) == b':' && s > a && s <= total), Error::Invalid); (p, s, a) } else { (0, 0, 0) };
-            macro_rules! save_inc { ($p:expr, $s:expr, $a:expr) => {{ *cur = ParseCursor { offset: pos as u32, count: cnt as u32, phase: $p, scan: $s as u32, aux: $a as u32, sec_mask: if FUSED { sec_mask } else { cur.sec_mask }, flags: if FUSED { fl } else { cur.flags } }; return Err(Error::Incomplete); }}; }
-            macro_rules! rec_sec { ($nlen:expr) => { if FUSED { if $nlen >= 64 { fl |= crate::span::CUR_LONG_NAME; } else if cnt < 64 && ((sec_len_mask >> $nlen) & 1) != 0 && marbhttp_header_secure::_swar::maybe_security_header_first($nlen, *ptr.add(pos)) { sec_mask |= 1u64 << cnt; } } }; }
-            let mut stop_us = FUSED && (fl & crate::span::CUR_US) == 0;
-            let mut sc = (_mm256_set1_epi8(1), _mm256_set1_epi8(33), _mm256_set1_epi8(15), _mm256_setzero_si256(), _mm256_broadcastsi128_si256(_mm_loadu_si128((if stop_us { TCHAR_A_NO_US.as_ptr() } else { TCHAR_A.as_ptr() }).cast())), _mm256_broadcastsi128_si256(_mm_loadu_si128(TCHAR_B.as_ptr().cast())));
-            let mut bs = (if hp != 0 { hs } else { pos }).min(total - $w); let (mut bn, mut bv): ($mty, $mty); packed_headers_avx2_eager!(@load_both $w, sc, ptr, bs, bn, bv); macro_rules! scan_val_resume { ($cp:expr, $val_start:expr) => {{
-                let val_res: Result<(usize, bool, usize), (Error, usize)> = 'val: { let mut sp = $val_start; Ok(packed_headers_avx2_eager!(@scan_val_loop $w, sc, ptr, total, sp, bs, bn, bv, break 'val Err((Error::Incomplete, total)), |cr_at| break 'val Err((Error::Incomplete, cr_at)), break 'val Err((Error::Invalid, 0)))) };
-                let (le, is_cr, next_pos) = match val_res { Ok(v) => v, Err((Error::Incomplete, sc_at)) => save_inc!(2, sc_at, $cp), Err((e, _)) => return Err(e) };
-                if FUSED && !is_cr { fl |= crate::span::CUR_NON_CRLF; } let ((vs, ve), nlen) = (trim_ows_fast::<false>(ptr, $cp, le), $cp - pos); rec_sec!(nlen);
-                debug_assert!(cnt < hcap); *headers.as_mut_ptr().add(cnt) = Header { name: Span { off: pos as u32, len: nlen as u32 }, value: Span { off: vs as u32, len: (ve - vs) as u32 } }; cnt += 1; pos = next_pos; }}; } macro_rules! scan_name_slow { ($nsp_init:expr) => {{
-                let mut nsp = $nsp_init; loop { if nsp >= bs + $w { if nsp >= total { if cnt >= hcap { return Err(Error::TooManyHeaders); } save_inc!(1, total, 0); } bs = nsp.min(total - $w); packed_headers_avx2_eager!(@load_both $w, sc, ptr, bs, bn, bv); }
-                    let nm = bn >> (nsp - bs);
-                    let cpos = if nm != 0 { nsp + nm.trailing_zeros() as usize } else { let mut sp = bs + $w; loop { if sp >= total { if cnt >= hcap { return Err(Error::TooManyHeaders); } save_inc!(1, total, 0); } bs = sp.min(total - $w); packed_headers_avx2_eager!(@load_both $w, sc, ptr, bs, bn, bv); let m = bn >> (sp - bs); if m != 0 { break sp + m.trailing_zeros() as usize; } sp = bs + $w; } };
-                    let b = *ptr.add(cpos); if cpos == pos {
-                        if b == b'\r' { if pos + 1 >= total { save_inc!(0, 0, 0); } else if *ptr.add(pos + 1) != b'\n' { return Err(Error::Invalid); } else { pos += 2; if FUSED { cur.flags = fl; cur.sec_mask = sec_mask; } return Ok((pos, cnt)); } }
-                        if b == b'\n' { if FUSED { fl |= crate::span::CUR_NON_CRLF; cur.flags = fl; cur.sec_mask = sec_mask; } pos += 1; return Ok((pos, cnt)); }
-                        if FUSED && stop_us && b == b'_' { if cnt >= hcap { return Err(Error::TooManyHeaders); } fl |= crate::span::CUR_US; stop_us = false; sc.4 = _mm256_broadcastsi128_si256(_mm_loadu_si128(TCHAR_A.as_ptr().cast())); packed_headers_avx2_eager!(@load_both $w, sc, ptr, bs, bn, bv); nsp = cpos + 1; continue; } return Err(Error::Invalid);
+def_avx2_fn!(noinline fn parse_headers_avx2_resume[const FUSED: bool](buf: &[u8], mut pos: usize, headers: &mut [Header], cur: &mut ParseCursor, mut cnt: usize, sec_len_mask: u64) -> Result<(usize, usize), Error> {
+    let (total, ptr, hcap) = (buf.len(), buf.as_ptr(), headers.len());
+    let (mut fl, mut sec_mask) = if FUSED { (cur.flags, cur.sec_mask) } else { (0u8, 0u64) };
+    ensure!(cnt <= hcap && pos <= total && !(pos == 0 && cnt > 0) && cur.phase <= 2 && cur.flags <= 31, Error::Invalid);
+    // SAFETY: caller verified AVX2+BMI1+BMI2 and `total >= 32`.
+    unsafe {
+        let (hp, hs, ha) = if cur.offset as usize == pos {
+            let (p, s, a) = (cur.phase, cur.scan as usize, cur.aux as usize);
+            ensure!(p == 0 || (p == 1 && s >= pos && s <= total) || (p == 2 && a > pos && a < total && *ptr.add(a) == b':' && s > a && s <= total), Error::Invalid);
+            (p, s, a)
+        } else {
+            (0, 0, 0)
+        };
+        macro_rules! save_inc {
+            ($p:expr, $s:expr, $a:expr) => {{
+                *cur = ParseCursor { offset: pos as u32, count: cnt as u32, phase: $p, scan: $s as u32, aux: $a as u32, sec_mask: if FUSED { sec_mask } else { cur.sec_mask }, flags: if FUSED { fl } else { cur.flags } };
+                return Err(Error::Incomplete);
+            }};
+        }
+        macro_rules! rec_sec {
+            ($nlen:expr) => {
+                if FUSED {
+                    if $nlen >= 64 {
+                        fl |= crate::span::CUR_LONG_NAME;
+                    } else if cnt < 64 && ((sec_len_mask >> $nlen) & 1) != 0 && marbhttp_header_secure::_swar::maybe_security_header_first($nlen, *ptr.add(pos)) {
+                        sec_mask |= 1u64 << cnt;
                     }
-                    if cnt >= hcap { return Err(Error::TooManyHeaders); }
-                    if b == b':' { break cpos; }
-                    if FUSED && stop_us && b == b'_' { fl |= crate::span::CUR_US; stop_us = false; sc.4 = _mm256_broadcastsi128_si256(_mm_loadu_si128(TCHAR_A.as_ptr().cast())); packed_headers_avx2_eager!(@load_both $w, sc, ptr, bs, bn, bv); nsp = cpos + 1; continue; } return Err(Error::Invalid);
-                } }}; }
-                if hp != 0 { let (cp, val_start) = if hp == 2 { if cnt >= hcap { return Err(Error::TooManyHeaders); } (ha, hs) } else { let c = scan_name_slow!(hs); (c, c + 1) }; scan_val_resume!(cp, val_start); } loop {
-                if pos >= total { save_inc!(0, 0, 0); }
-                if pos >= bs + $w { bs = pos.min(total - $w); packed_headers_avx2_eager!(@load_both $w, sc, ptr, bs, bn, bv); } let off = pos - bs; let (nm, vm) = (bn >> off, bv >> off);
-                let (cp, val_start) = if nm != 0 { let c = pos + nm.trailing_zeros() as usize; let b = *ptr.add(c); if c != pos && b == b':' { if cnt >= hcap { return Err(Error::TooManyHeaders); }
-                        if vm != 0 { let at = pos + vm.trailing_zeros() as usize; if at + 1 < total && core::ptr::read_unaligned(ptr.add(at) as *const u16).to_le() == u16::from_le_bytes(*b"\r\n") { let ((vs, ve), nlen) = (trim_ows_fast::<false>(ptr, c, at), c - pos); rec_sec!(nlen); *headers.as_mut_ptr().add(cnt) = Header { name: Span { off: pos as u32, len: nlen as u32 }, value: Span { off: vs as u32, len: (ve - vs) as u32 } }; cnt += 1; pos = at + 2; continue; } }
-                        (c, if vm == 0 { bs + $w } else { c + 1 }) } else { let c = scan_name_slow!(pos); (c, c + 1) } } else { let c = scan_name_slow!(bs + $w); (c, c + 1) }; scan_val_resume!(cp, val_start); } }}; });
-def_avx2_fn!(noinline_x64 fn parse_headers_avx2_resume_64(buf: &[u8], pos: usize, headers: &mut [Header], cur: &mut ParseCursor, cnt: usize) -> Result<(usize, usize), Error> {
-    // SAFETY: caller verified AVX2+BMI1+BMI2 and `buf.len() >= 64`.
-    unsafe { parse_headers_avx2_resume_body!(false, 64, u64, buf, pos, headers, cur, cnt, 0) }
-});
-def_avx2_fn!(noinline fn parse_headers_avx2_resume_32(buf: &[u8], pos: usize, headers: &mut [Header], cur: &mut ParseCursor, cnt: usize) -> Result<(usize, usize), Error> {
-    // SAFETY: caller verified AVX2+BMI1+BMI2 and `buf.len() >= 32`.
-    unsafe { parse_headers_avx2_resume_body!(false, 32, u32, buf, pos, headers, cur, cnt, 0) }
-});
-def_avx2_fn!(noinline_x64 fn parse_headers_avx2_resume_64_fused(buf: &[u8], pos: usize, headers: &mut [Header], cur: &mut ParseCursor, cnt: usize, sec_len_mask: u64) -> Result<(usize, usize), Error> {
-    // SAFETY: caller verified AVX2+BMI1+BMI2 and `buf.len() >= 64`.
-    unsafe { parse_headers_avx2_resume_body!(true, 64, u64, buf, pos, headers, cur, cnt, sec_len_mask) }
-});
-def_avx2_fn!(noinline fn parse_headers_avx2_resume_32_fused(buf: &[u8], pos: usize, headers: &mut [Header], cur: &mut ParseCursor, cnt: usize, sec_len_mask: u64) -> Result<(usize, usize), Error> {
-    // SAFETY: caller verified AVX2+BMI1+BMI2 and `buf.len() >= 32`.
-    unsafe { parse_headers_avx2_resume_body!(true, 32, u32, buf, pos, headers, cur, cnt, sec_len_mask) }
+                }
+            };
+        }
+        let mut stop_us = FUSED && (fl & crate::span::CUR_US) == 0;
+        let mut sc = (
+            _mm256_set1_epi8(1),
+            _mm256_set1_epi8(33),
+            _mm256_set1_epi8(15),
+            _mm256_setzero_si256(),
+            _mm256_broadcastsi128_si256(_mm_loadu_si128((if stop_us { TCHAR_A_NO_US.as_ptr() } else { TCHAR_A.as_ptr() }).cast())),
+            _mm256_broadcastsi128_si256(_mm_loadu_si128(TCHAR_B.as_ptr().cast())),
+        );
+        let mut bs = (if hp != 0 { hs } else { pos }).min(total - 32);
+        let (mut bn, mut bv): (u32, u32);
+        packed_headers_avx2_eager!(@load_both sc, ptr, bs, bn, bv);
+        macro_rules! scan_val_resume {
+            ($cp:expr, $val_start:expr) => {{
+                let val_res: Result<(usize, bool, usize), (Error, usize)> = 'val: {
+                    let mut sp = $val_start;
+                    Ok(packed_headers_avx2_eager!(@scan_val_loop sc, ptr, total, sp, bs, bn, bv, break 'val Err((Error::Incomplete, total)), |cr_at| break 'val Err((Error::Incomplete, cr_at)), break 'val Err((Error::Invalid, 0))))
+                };
+                let (le, is_cr, next_pos) = match val_res {
+                    Ok(v) => v,
+                    Err((Error::Incomplete, sc_at)) => save_inc!(2, sc_at, $cp),
+                    Err((e, _)) => return Err(e),
+                };
+                if FUSED && !is_cr {
+                    fl |= crate::span::CUR_NON_CRLF;
+                }
+                let ((vs, ve), nlen) = (trim_ows_fast::<false>(ptr, $cp, le), $cp - pos);
+                rec_sec!(nlen);
+                debug_assert!(cnt < hcap);
+                *headers.as_mut_ptr().add(cnt) = Header { name: Span { off: pos as u32, len: nlen as u32 }, value: Span { off: vs as u32, len: (ve - vs) as u32 } };
+                cnt += 1;
+                pos = next_pos;
+            }};
+        }
+        macro_rules! scan_name_slow {
+            ($nsp_init:expr) => {{
+                let mut nsp = $nsp_init;
+                loop {
+                    if nsp >= bs + 32 {
+                        if nsp >= total {
+                            if cnt >= hcap {
+                                return Err(Error::TooManyHeaders);
+                            }
+                            save_inc!(1, total, 0);
+                        }
+                        bs = nsp.min(total - 32);
+                        packed_headers_avx2_eager!(@load_both sc, ptr, bs, bn, bv);
+                    }
+                    let nm = bn >> (nsp - bs);
+                    let cpos = if nm != 0 {
+                        nsp + nm.trailing_zeros() as usize
+                    } else {
+                        let mut sp = bs + 32;
+                        loop {
+                            if sp >= total {
+                                if cnt >= hcap {
+                                    return Err(Error::TooManyHeaders);
+                                }
+                                save_inc!(1, total, 0);
+                            }
+                            bs = sp.min(total - 32);
+                            packed_headers_avx2_eager!(@load_both sc, ptr, bs, bn, bv);
+                            let m = bn >> (sp - bs);
+                            if m != 0 {
+                                break sp + m.trailing_zeros() as usize;
+                            }
+                            sp = bs + 32;
+                        }
+                    };
+                    let b = *ptr.add(cpos);
+                    if cpos == pos {
+                        if b == b'\r' {
+                            if pos + 1 >= total {
+                                save_inc!(0, 0, 0);
+                            } else if *ptr.add(pos + 1) != b'\n' {
+                                return Err(Error::Invalid);
+                            } else {
+                                pos += 2;
+                                if FUSED {
+                                    cur.flags = fl;
+                                    cur.sec_mask = sec_mask;
+                                }
+                                return Ok((pos, cnt));
+                            }
+                        }
+                        if b == b'\n' {
+                            if FUSED {
+                                fl |= crate::span::CUR_NON_CRLF;
+                                cur.flags = fl;
+                                cur.sec_mask = sec_mask;
+                            }
+                            pos += 1;
+                            return Ok((pos, cnt));
+                        }
+                        if FUSED && stop_us && b == b'_' {
+                            if cnt >= hcap {
+                                return Err(Error::TooManyHeaders);
+                            }
+                            fl |= crate::span::CUR_US;
+                            stop_us = false;
+                            sc.4 = _mm256_broadcastsi128_si256(_mm_loadu_si128(TCHAR_A.as_ptr().cast()));
+                            packed_headers_avx2_eager!(@load_both sc, ptr, bs, bn, bv);
+                            nsp = cpos + 1;
+                            continue;
+                        }
+                        return Err(Error::Invalid);
+                    }
+                    if cnt >= hcap {
+                        return Err(Error::TooManyHeaders);
+                    }
+                    if b == b':' {
+                        break cpos;
+                    }
+                    if FUSED && stop_us && b == b'_' {
+                        fl |= crate::span::CUR_US;
+                        stop_us = false;
+                        sc.4 = _mm256_broadcastsi128_si256(_mm_loadu_si128(TCHAR_A.as_ptr().cast()));
+                        packed_headers_avx2_eager!(@load_both sc, ptr, bs, bn, bv);
+                        nsp = cpos + 1;
+                        continue;
+                    }
+                    return Err(Error::Invalid);
+                }
+            }};
+        }
+        if hp != 0 {
+            let (cp, val_start) = if hp == 2 {
+                if cnt >= hcap {
+                    return Err(Error::TooManyHeaders);
+                }
+                (ha, hs)
+            } else {
+                let c = scan_name_slow!(hs);
+                (c, c + 1)
+            };
+            scan_val_resume!(cp, val_start);
+        }
+        loop {
+            if pos >= total {
+                save_inc!(0, 0, 0);
+            }
+            if pos >= bs + 32 {
+                bs = pos.min(total - 32);
+                packed_headers_avx2_eager!(@load_both sc, ptr, bs, bn, bv);
+            }
+            let off = pos - bs;
+            let (nm, vm) = (bn >> off, bv >> off);
+            let (cp, val_start) = if nm != 0 {
+                let c = pos + nm.trailing_zeros() as usize;
+                let b = *ptr.add(c);
+                if c != pos && b == b':' {
+                    if cnt >= hcap {
+                        return Err(Error::TooManyHeaders);
+                    }
+                    if vm != 0 {
+                        let at = pos + vm.trailing_zeros() as usize;
+                        if at + 1 < total && core::ptr::read_unaligned(ptr.add(at) as *const u16).to_le() == u16::from_le_bytes(*b"\r\n") {
+                            let ((vs, ve), nlen) = (trim_ows_fast::<false>(ptr, c, at), c - pos);
+                            rec_sec!(nlen);
+                            *headers.as_mut_ptr().add(cnt) = Header { name: Span { off: pos as u32, len: nlen as u32 }, value: Span { off: vs as u32, len: (ve - vs) as u32 } };
+                            cnt += 1;
+                            pos = at + 2;
+                            continue;
+                        }
+                    }
+                    (c, if vm == 0 { bs + 32 } else { c + 1 })
+                } else {
+                    let c = scan_name_slow!(pos);
+                    (c, c + 1)
+                }
+            } else {
+                let c = scan_name_slow!(bs + 32);
+                (c, c + 1)
+            };
+            scan_val_resume!(cp, val_start);
+        }
+    }
 });
 #[cold]
 #[inline(never)]
@@ -4540,20 +4571,20 @@ fn swar_parse_headers_resume(buf: &[u8], pos: usize, headers: &mut [Header], cur
     // SAFETY: `SwarHeaderScanner` requires no special CPU features.
     unsafe { parse_headers_with::<true, false, SwarHeaderScanner>(buf, pos, slice_as_uninit_mut(headers), cur, cnt, sec_len_mask) }.map(|(p, c, _, _)| (p, c))
 }
-cfg_tier!(avx2 macro_rules! parse_headers_avx2_partial_body {
-    ($w:tt, $mty:ty, $relaxed:expr, $buf:expr, $pos:expr, $headers:expr, $cnt:expr) => {{
-        let (buf, mut pos, headers, mut cnt) = ($buf, $pos, $headers, $cnt);
-        let (total, ptr, hcap) = (buf.len(), buf.as_ptr(), headers.len());
-        if pos >= total {
-            return PartialHeaders::Incomplete(pos, cnt);
-        }
-        let hptr = headers.as_mut_ptr().cast::<Header>();
+def_avx2_fn!(noinline fn parse_headers_avx2_partial[const RELAXED: bool](buf: &[u8], mut pos: usize, headers: &mut [MaybeUninit<Header>], mut cnt: usize) -> PartialHeaders {
+    let (total, ptr, hcap) = (buf.len(), buf.as_ptr(), headers.len());
+    if pos >= total {
+        return PartialHeaders::Incomplete(pos, cnt);
+    }
+    let hptr = headers.as_mut_ptr().cast::<Header>();
+    // SAFETY: caller verified AVX2+BMI1+BMI2 and `total >= 32`.
+    unsafe {
         avx2_init_sc!(sc, TCHAR_A.as_ptr());
-        let mut block_start = pos.min(total - $w);
-        let (mut bn, mut bv): ($mty, $mty);
-        packed_headers_avx2_eager!(@load_both $w, sc, ptr, block_start, bn, bv);
+        let mut block_start = pos.min(total - 32);
+        let (mut bn, mut bv): (u32, u32);
+        packed_headers_avx2_eager!(@load_both sc, ptr, block_start, bn, bv);
         loop {
-            while pos - block_start < $w {
+            while pos - block_start < 32 {
                 let off = pos - block_start;
                 let nm = bn >> off;
                 let (cp, mut vsp) = if nm != 0 {
@@ -4584,27 +4615,27 @@ cfg_tier!(avx2 macro_rules! parse_headers_avx2_partial_body {
                     if vm != 0 {
                         let at = pos + vm.trailing_zeros() as usize;
                         if at + 1 < total && core::ptr::read_unaligned(ptr.add(at) as *const u16).to_le() == u16::from_le_bytes(*b"\r\n") {
-                            let (vs, ve) = trim_ows_fast::<$relaxed>(ptr, cp, at);
+                            let (vs, ve) = trim_ows_fast::<RELAXED>(ptr, cp, at);
                             write_header_at(hptr.add(cnt), pos, cp, vs, ve);
                             cnt += 1;
                             pos = at + 2;
                             continue;
                         }
                     }
-                    (cp, if vm == 0 { block_start + $w } else { cp + 1 })
+                    (cp, if vm == 0 { block_start + 32 } else { cp + 1 })
                 } else {
-                    let mut sp = block_start + $w;
+                    let mut sp = block_start + 32;
                     let cp = loop {
                         if sp >= total {
                             return if cnt >= hcap { PartialHeaders::TooManyHeaders(pos, cnt) } else { PartialHeaders::Incomplete(pos, cnt) };
                         }
-                        block_start = sp.min(total - $w);
-                        packed_headers_avx2_eager!(@load_both $w, sc, ptr, block_start, bn, bv);
+                        block_start = sp.min(total - 32);
+                        packed_headers_avx2_eager!(@load_both sc, ptr, block_start, bn, bv);
                         let comb = bn >> (sp - block_start);
                         if comb != 0 {
                             break sp + comb.trailing_zeros() as usize;
                         }
-                        sp = block_start + $w;
+                        sp = block_start + 32;
                     };
                     if cnt >= hcap {
                         return PartialHeaders::TooManyHeaders(pos, cnt);
@@ -4615,12 +4646,12 @@ cfg_tier!(avx2 macro_rules! parse_headers_avx2_partial_body {
                     (cp, cp + 1)
                 };
                 let (eol_pos, next_pos) = loop {
-                    if vsp >= block_start + $w {
+                    if vsp >= block_start + 32 {
                         if vsp >= total {
                             return PartialHeaders::Incomplete(pos, cnt);
                         }
                         if 'vr_wrap: {
-                            packed_headers_avx2_eager!(@val_refill 'vr_wrap, $w, sc, ptr, total, vsp, block_start, bn, bv);
+                            packed_headers_avx2_eager!(@val_refill 'vr_wrap, sc, ptr, total, vsp, block_start, bn, bv);
                             Ok::<(), Error>(())
                         }
                         .is_err()
@@ -4630,7 +4661,7 @@ cfg_tier!(avx2 macro_rules! parse_headers_avx2_partial_body {
                     }
                     let comb = bv >> (vsp - block_start);
                     if comb == 0 {
-                        vsp = block_start + $w;
+                        vsp = block_start + 32;
                         continue;
                     }
                     let at = vsp + comb.trailing_zeros() as usize;
@@ -4643,7 +4674,7 @@ cfg_tier!(avx2 macro_rules! parse_headers_avx2_partial_body {
                         if b == b'\n' {
                             break (at, at + 1);
                         }
-                        if $relaxed {
+                        if RELAXED {
                             if b != 0 && b != b'\r' {
                                 vsp = at + 1;
                                 continue;
@@ -4657,13 +4688,13 @@ cfg_tier!(avx2 macro_rules! parse_headers_avx2_partial_body {
                     match *ptr.add(at) {
                         b'\n' => break (at, at + 1),
                         b'\r' => return PartialHeaders::Incomplete(pos, cnt),
-                        0 if $relaxed => return PartialHeaders::Stop(pos, cnt),
-                        _ if $relaxed => return PartialHeaders::Incomplete(pos, cnt),
+                        0 if RELAXED => return PartialHeaders::Stop(pos, cnt),
+                        _ if RELAXED => return PartialHeaders::Incomplete(pos, cnt),
                         b'\t' | 0x80..=0xff => return PartialHeaders::Incomplete(pos, cnt),
                         _ => return PartialHeaders::Stop(pos, cnt),
                     }
                 };
-                let (vs, ve) = trim_ows_fast::<$relaxed>(ptr, cp, eol_pos);
+                let (vs, ve) = trim_ows_fast::<RELAXED>(ptr, cp, eol_pos);
                 write_header_at(hptr.add(cnt), pos, cp, vs, ve);
                 cnt += 1;
                 pos = next_pos;
@@ -4671,18 +4702,10 @@ cfg_tier!(avx2 macro_rules! parse_headers_avx2_partial_body {
             if pos >= total {
                 return PartialHeaders::Incomplete(pos, cnt);
             }
-            block_start = pos.min(total - $w);
-            packed_headers_avx2_eager!(@load_both $w, sc, ptr, block_start, bn, bv);
+            block_start = pos.min(total - 32);
+            packed_headers_avx2_eager!(@load_both sc, ptr, block_start, bn, bv);
         }
-    }};
-});
-def_avx2_fn!(noinline_x64 fn parse_headers_avx2_partial_64[const RELAXED: bool](buf: &[u8], pos: usize, headers: &mut [MaybeUninit<Header>], cnt: usize) -> PartialHeaders {
-    // SAFETY: caller verified AVX2+BMI1+BMI2 and `buf.len() >= 64`.
-    unsafe { parse_headers_avx2_partial_body!(64, u64, RELAXED, buf, pos, headers, cnt) }
-});
-def_avx2_fn!(noinline fn parse_headers_avx2_partial_32[const RELAXED: bool](buf: &[u8], pos: usize, headers: &mut [MaybeUninit<Header>], cnt: usize) -> PartialHeaders {
-    // SAFETY: caller verified AVX2+BMI1+BMI2 and `buf.len() >= 32`.
-    unsafe { parse_headers_avx2_partial_body!(32, u32, RELAXED, buf, pos, headers, cnt) }
+    }
 });
 #[inline]
 pub(crate) fn dispatch_parse_headers_partial(buf: &[u8], pos: usize, headers: &mut InitBuf<'_, Header>, cnt: usize, relaxed: bool) -> PartialHeaders {
@@ -4690,13 +4713,9 @@ pub(crate) fn dispatch_parse_headers_partial(buf: &[u8], pos: usize, headers: &m
     let res = {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         let mut simd_res: Option<PartialHeaders> = None;
-        #[cfg(target_arch = "x86_64")]
-        if buf.len() >= 64 {
-            dispatch_avx2!(simd_res = Some(if relaxed { parse_headers_avx2_partial_64::<true>(buf, pos, raw, cnt) } else { parse_headers_avx2_partial_64::<false>(buf, pos, raw, cnt) }));
-        }
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if simd_res.is_none() && buf.len() >= 32 {
-            dispatch_avx2!(simd_res = Some(if relaxed { parse_headers_avx2_partial_32::<true>(buf, pos, raw, cnt) } else { parse_headers_avx2_partial_32::<false>(buf, pos, raw, cnt) }));
+        if buf.len() >= 32 {
+            dispatch_avx2!(simd_res = Some(if relaxed { parse_headers_avx2_partial::<true>(buf, pos, raw, cnt) } else { parse_headers_avx2_partial::<false>(buf, pos, raw, cnt) }));
         }
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if let Some(r) = simd_res {
@@ -4721,21 +4740,9 @@ pub(crate) fn dispatch_parse_headers_partial(buf: &[u8], pos: usize, headers: &m
 }
 #[inline]
 pub(crate) fn dispatch_parse_headers_resume<const FUSED: bool>(buf: &[u8], pos: usize, headers: &mut [Header], cur: &mut ParseCursor, cnt: usize, sec_len_mask: u64) -> Result<(usize, usize), Error> {
-    #[cfg(target_arch = "x86_64")]
-    if buf.len() >= 64 {
-        if FUSED {
-            dispatch_avx2!(return parse_headers_avx2_resume_64_fused(buf, pos, headers, cur, cnt, sec_len_mask));
-        } else {
-            dispatch_avx2!(return parse_headers_avx2_resume_64(buf, pos, headers, cur, cnt));
-        }
-    }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if buf.len() >= 32 {
-        if FUSED {
-            dispatch_avx2!(return parse_headers_avx2_resume_32_fused(buf, pos, headers, cur, cnt, sec_len_mask));
-        } else {
-            dispatch_avx2!(return parse_headers_avx2_resume_32(buf, pos, headers, cur, cnt));
-        }
+        dispatch_avx2!(return parse_headers_avx2_resume::<FUSED>(buf, pos, headers, cur, cnt, sec_len_mask));
     }
     swar_parse_headers_resume(buf, pos, headers, cur, cnt, sec_len_mask)
 }
@@ -5488,48 +5495,14 @@ def_tier_batch_lazy!(
     blank_search_sse2
 );
 cfg_tier!(neon def_tier_batch_lazy!(#[target_feature(enable = "neon")] parse_lazy_heads_batch_neon, blank_search_neon););
-#[cfg(any(
-    feature = "simd-tier-override",
-    not(all(
-        target_arch = "x86_64",
-        any(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl"), all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"), target_feature = "sse4.2")
-    ))
-))]
-fn parse_lazy_heads_batch_scalar(buf: &[u8], out: &mut [crate::lazy::LazyHead]) -> Result<(usize, usize), Error> {
-    let (mut off, mut count) = (0usize, 0usize);
-    while count < out.len() && off < buf.len() {
-        match crate::lazy::parse_head(&buf[off..]) {
-            Ok((h, n)) => {
-                out[count] = h;
-                off += n;
-                count += 1;
-            }
-            Err(Error::Incomplete) => break,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok((count, off))
-}
 pub(crate) fn parse_lazy_heads_batch_simd(buf: &[u8], out: &mut [crate::lazy::LazyHead]) -> Result<(usize, usize), Error> {
-    if buf.is_empty() || out.is_empty() {
-        return Ok((0, 0));
-    }
-    simd_cfg_dispatch! {
-        x86_64_avx512: dispatch_avx512!(@u parse_lazy_heads_batch_avx512(buf, out)),
-        x86_64_avx2: if feature_bits() & FEAT_AVX512 != 0 { dispatch_avx512!(@u parse_lazy_heads_batch_avx512(buf, out)) } else { dispatch_avx2!(@u parse_lazy_heads_batch_avx2(buf, out)) },
-        x86_64_sse42: { let f = feature_bits(); if f & FEAT_AVX512 != 0 { dispatch_avx512!(@u parse_lazy_heads_batch_avx512(buf, out)) } else if f & FEAT_AVX2 != 0 { dispatch_avx2!(@u parse_lazy_heads_batch_avx2(buf, out)) } else { dispatch_sse42!(@u parse_lazy_heads_batch_sse42(buf, out)) } },
-        x86_64_none: { let f = feature_bits(); if f & FEAT_AVX512 != 0 { dispatch_avx512!(@u parse_lazy_heads_batch_avx512(buf, out)) } else if f & FEAT_AVX2 != 0 { dispatch_avx2!(@u parse_lazy_heads_batch_avx2(buf, out)) } else if f & FEAT_SSE42 != 0 { dispatch_sse42!(@u parse_lazy_heads_batch_sse42(buf, out)) } else { parse_lazy_heads_batch_scalar(buf, out) } },
-        x86_avx2: parse_lazy_heads_batch_scalar(buf, out),
-        x86_sse42: if feature_bits() & FEAT_AVX2 == 0 { dispatch_sse42!(@u parse_lazy_heads_batch_sse42(buf, out)) } else { parse_lazy_heads_batch_scalar(buf, out) },
-        x86_none: if (feature_bits() & (FEAT_AVX2 | FEAT_SSE42)) == FEAT_SSE42 { dispatch_sse42!(@u parse_lazy_heads_batch_sse42(buf, out)) } else { parse_lazy_heads_batch_scalar(buf, out) },
-        aarch64: if allow_neon_fast() {
-            // SAFETY: NEON verified by `allow_neon_fast()`.
-            unsafe { parse_lazy_heads_batch_neon(buf, out) }
-        } else {
-            parse_lazy_heads_batch_scalar(buf, out)
-        },
-        other: parse_lazy_heads_batch_scalar(buf, out)
-    }
+    dispatch_batch_simd!(buf, out, parse_lazy_heads_batch_avx512, parse_lazy_heads_batch_avx2, parse_lazy_heads_batch_sse42, parse_lazy_heads_batch_neon, |b, o| {
+        parse_batch_scalar(b, o, |sl, slot| {
+            let (h, n) = crate::lazy::parse_head(sl)?;
+            *slot = h;
+            Ok(n)
+        })
+    })
 }
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 trait HeaderIndexBlock {
@@ -5808,13 +5781,7 @@ unsafe fn parse_header_block_avx2_ctl_fast(sl: &[u8], hs: usize, out: &mut [Head
         let hend = hstart.add(out.len());
         match parse_headers_avx2_ctl_core::<Header, false, CTL_HOOK_INDEX>(sl, hs, hstart, hend, Some(idx)) {
             Ok((_, written, _)) => Ok(written),
-            Err((line_start, written)) => {
-                if sl.len() >= 64 {
-                    parse_header_block_avx2_64(sl, line_start, written, out, idx)
-                } else {
-                    parse_header_block_avx2(sl, line_start, written, out, idx)
-                }
-            }
+            Err((line_start, written)) => parse_header_block_avx2(sl, line_start, written, out, idx),
         }
     }
 }
@@ -6152,19 +6119,21 @@ cfg_tier!(avx2 macro_rules! avx2_header_cand_loop {
             }
             let _ = $bp_id;
         }}; });
+def_avx2_fn!(inline fn find_header_v0_avx2(buf: &[u8], hs: usize, he: usize, name: &[u8], (fm0, t0, lf0, lt0): (u8, u8, u8, u8)) -> Option<usize> {
+    let nlen = name.len();
+    // SAFETY: caller verified AVX2+BMI1+BMI2 and `buf` is bounded to `..he`.
+    unsafe {
+        avx2_header_cand_loop!(buf, hs, he, nlen, fm0, t0, lf0, lt0, |base, m, _bp| if let Some(v) = check_candidates(buf, base, m, he, name, lf0, lt0) {
+            return Some(v);
+        });
+    }
+    None
+});
 def_avx2_fn!(
-    fn get_header_avx2_pre(buf: &[u8], hs: usize, he: usize, name: &[u8], (fm0, t0, lf0, lt0): (u8, u8, u8, u8)) -> Option<(Span, usize)> {
+    fn get_header_avx2_pre(buf: &[u8], hs: usize, he: usize, name: &[u8], pre: (u8, u8, u8, u8)) -> Option<(Span, usize)> {
         let buf = buf.get(..he)?;
-        let nlen = name.len();
-        let v0 = 'hit: {
-            // SAFETY: caller verified AVX2+BMI1+BMI2 and `buf` is bounded to `..he`.
-            unsafe {
-                avx2_header_cand_loop!(buf, hs, he, nlen, fm0, t0, lf0, lt0, |base, m, _bp| if let Some(v) = check_candidates(buf, base, m, he, name, lf0, lt0) {
-                    break 'hit v;
-                });
-            }
-            return None;
-        };
+        // SAFETY: caller verified AVX2+BMI1+BMI2 and `buf` is bounded to `..he`.
+        let v0 = unsafe { find_header_v0_avx2(buf, hs, he, name, pre) }?;
         let vs = trim_leading_ows(buf, v0, he);
         // SAFETY: AVX2+BMI1+BMI2 enabled on this function and `vs <= he <= buf.len()`.
         let le = unsafe { find_eol_avx2(buf, vs, he) };
@@ -6172,18 +6141,10 @@ def_avx2_fn!(
     }
 );
 def_avx2_fn!(
-    fn get_header_avx2_span(buf: &[u8], hs: usize, he: usize, name: &[u8], (fm0, t0, lf0, lt0): (u8, u8, u8, u8)) -> Option<Span> {
+    fn get_header_avx2_span(buf: &[u8], hs: usize, he: usize, name: &[u8], pre: (u8, u8, u8, u8)) -> Option<Span> {
         let buf = buf.get(..he)?;
-        let nlen = name.len();
-        let v0 = 'hit: {
-            // SAFETY: caller verified AVX2+BMI1+BMI2 and `buf` is bounded to `..he`.
-            unsafe {
-                avx2_header_cand_loop!(buf, hs, he, nlen, fm0, t0, lf0, lt0, |base, m, _bp| if let Some(v) = check_candidates(buf, base, m, he, name, lf0, lt0) {
-                    break 'hit v;
-                });
-            }
-            return None;
-        };
+        // SAFETY: caller verified AVX2+BMI1+BMI2 and `buf` is bounded to `..he`.
+        let v0 = unsafe { find_header_v0_avx2(buf, hs, he, name, pre) }?;
         Some(extract_value_span(buf, v0, he).0)
     }
 );

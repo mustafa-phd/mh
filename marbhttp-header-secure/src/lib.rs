@@ -344,7 +344,7 @@ pub mod _swar {
     pub fn next_intmap_seed() -> u64 {
         use core::sync::atomic::Ordering;
         let (call_ctr, prev) = (INTMAP_COUNTER.fetch_add(1, Ordering::Relaxed), INTMAP_SEED.load(Ordering::Relaxed));
-        let (stack_addr, static_addr) = ((&prev as *const u64 as usize) as u64, (&INTMAP_SEED as *const core::sync::atomic::AtomicU64 as usize) as u64);
+        let (stack_addr, static_addr) = (core::ptr::from_ref(&prev).addr() as u64, core::ptr::from_ref(&INTMAP_SEED).addr() as u64);
         if prev == 0 {
             let entropy = splitmix64(0x243f_6a88_85a3_08d3u64 ^ stack_addr) ^ splitmix64(static_addr.rotate_left(17) ^ call_ctr);
             #[cfg(feature = "std")]

@@ -283,17 +283,9 @@ audited_cold_panic_caps = {
 }
 audited_cold_panic_counts = {k: 0 for k in audited_cold_panic_caps}
 
-# Audited legacy raw pointer-to-integer casts in `#![forbid(unsafe_code)]` crates
-# (address-only offset/ASLR entropy, never int-to-ptr provenance reconstruction) with
-# explicit per-file maximum caps so ZERO new raw ptr-to-int casts can slip into any file
-# (and 0 are allowed in unsafe-containing marbhttp-header/src/).
-audited_legacy_ptr_cast_caps = {
-    "marbhttp-body/src/body.rs": 2,
-    "marbhttp-body/src/codec.rs": 1,
-    "marbhttp-body/src/io.rs": 3,
-    "marbhttp-body/src/multipart.rs": 4,
-    "marbhttp-header-secure/src/lib.rs": 1,
-}
+# Zero raw pointer-to-integer casts are permitted anywhere in marbhttp-*/src/
+# (all sites use Strict Provenance `.addr()`).
+audited_legacy_ptr_cast_caps = {}
 audited_legacy_ptr_cast_counts = {k: 0 for k in audited_legacy_ptr_cast_caps}
 
 # Hot parser/decoder/encoder paths that must remain 100% free of all panicking ops.

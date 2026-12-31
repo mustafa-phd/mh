@@ -535,7 +535,7 @@ where
             if !slice.is_empty() {
                 match step_fn(&mut self.decoder, slice, &mut self.trailers).map_err(|e| to_io_err(ErrorKind::InvalidData, e))? {
                     Step::Data { data, consumed } => {
-                        let off = data.as_ptr() as usize - base_ptr;
+                        let off = data.as_ptr().addr() - base_ptr;
                         (self.data_pos, self.data_end) = (off, off + data.len());
                         self.advance(consumed);
                         return Ok(true);
@@ -576,7 +576,7 @@ where
             let (base_ptr, slice) = self.buf.base_and_slice();
             match self.decoder.step_chunked_with_trailers(slice, |tr| self.trailers.push((tr.name.to_vec(), tr.value.to_vec()))).map_err(|e| to_io_err(ErrorKind::InvalidData, e))? {
                 Step::Data { data: more, consumed } => {
-                    let (off, take) = (more.as_ptr() as usize - base_ptr, rem_cap.min(more.len()));
+                    let (off, take) = (more.as_ptr().addr() - base_ptr, rem_cap.min(more.len()));
                     push(&more[..take]);
                     rem_cap -= take;
                     if take < more.len() {
@@ -671,7 +671,7 @@ where
                 Step::Data { data, consumed } => {
                     let n = data.len();
                     if CHECK && (n as u64) > *remaining {
-                        let off = data.as_ptr() as usize - base_ptr;
+                        let off = data.as_ptr().addr() - base_ptr;
                         (self.data_pos, self.data_end) = (off, off + n);
                         self.buf.advance(consumed, false);
                         return Err(LimitedError::LimitExceeded(LengthLimitError { limit: max_bytes }));

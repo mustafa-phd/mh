@@ -4492,7 +4492,7 @@ mod inflate {
         #[cfg(feature = "std")]
         #[inline(always)]
         pub(crate) fn base_and_slice(&self) -> (usize, &[u8]) {
-            (self.buf.as_ptr() as usize, &self.buf[self.pos..self.filled])
+            (self.buf.as_ptr().addr(), &self.buf[self.pos..self.filled])
         }
 
         #[cfg(feature = "std")]
