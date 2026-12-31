@@ -179,26 +179,32 @@ impl WtFlowControlState {
     pub(crate) const fn from_limits_enforced(
         (local_enforced, local_max_data, local_max_streams_bidi, local_max_streams_uni): (bool, u64, u64, u64), (peer_enforced, peer_max_data, peer_max_streams_bidi, peer_max_streams_uni): (bool, u64, u64, u64),
     ) -> Self {
-        let all = WT_FC_DATA | WT_FC_BIDI | WT_FC_UNI;
-        let local_mask = if local_enforced { all } else { ((local_max_data > 0) as u8) | (((local_max_streams_bidi > 0) as u8) << 1) | (((local_max_streams_uni > 0) as u8) << 2) };
-        let peer_mask = if peer_enforced { all } else { ((peer_max_data > 0) as u8) | (((peer_max_streams_bidi > 0) as u8) << 1) | (((peer_max_streams_uni > 0) as u8) << 2) };
+        const fn mask(enforced: bool, d: u64, b: u64, u: u64) -> u8 {
+            if enforced {
+                WT_FC_DATA | WT_FC_BIDI | WT_FC_UNI
+            } else {
+                ((d > 0) as u8) | (((b > 0) as u8) << 1) | (((u > 0) as u8) << 2)
+            }
+        }
+        let local_mask = mask(local_enforced, local_max_data, local_max_streams_bidi, local_max_streams_uni);
+        let peer_mask = mask(peer_enforced, peer_max_data, peer_max_streams_bidi, peer_max_streams_uni);
         Self {
             local_max_data,
-            local_data_recv: 0,
             peer_max_data,
-            peer_data_sent: 0,
             local_max_streams_bidi,
-            local_streams_bidi_recv: 0,
             peer_max_streams_bidi,
-            peer_streams_bidi_sent: 0,
             local_max_streams_uni,
-            local_streams_uni_recv: 0,
             peer_max_streams_uni,
-            peer_streams_uni_sent: 0,
             enforced_local: local_mask != 0,
             enforced_peer: peer_mask != 0,
             local_mask,
             peer_mask,
+            local_data_recv: 0,
+            peer_data_sent: 0,
+            local_streams_bidi_recv: 0,
+            peer_streams_bidi_sent: 0,
+            local_streams_uni_recv: 0,
+            peer_streams_uni_sent: 0,
         }
     }
     #[doc = "Returns `true` if inbound session `MAX_DATA` enforcement is active."]
@@ -319,10 +325,7 @@ pub(crate) struct ExtConnState {
     pub(crate) opened_push_ids: BoundedIdSet,
     pub(crate) cancelled_push_stream: Option<u64>,
     pub(crate) wt_session_states: IntMap<u8>,
-    wt_active_count: u32,
-    wt_pending_client_count: u32,
-    wt_pending_server_count: u32,
-    ext_connect_pending_count: u32,
+    wt_counts: [u32; 4],
     pub(crate) wt_closed_sessions: BoundedIdSet,
     pub(crate) wt_flow_control: IntMap<WtFlowControlState>,
     pub(crate) capsule_readers: IntMap<CapsuleReader>,
@@ -369,10 +372,7 @@ impl ExtConnState {
             opened_push_ids: BoundedIdSet::with_seed(seed),
             cancelled_push_stream: None,
             wt_session_states: IntMap::with_seed(seed),
-            wt_active_count: 0,
-            wt_pending_client_count: 0,
-            wt_pending_server_count: 0,
-            ext_connect_pending_count: 0,
+            wt_counts: [0; 4],
             wt_closed_sessions: BoundedIdSet::with_seed(seed),
             wt_flow_control: IntMap::with_seed(seed),
             capsule_readers: IntMap::with_seed(seed),
@@ -396,34 +396,26 @@ impl ExtConnState {
     }
     #[inline(always)]
     pub(crate) fn wt_active_count(&self) -> usize {
-        self.wt_active_count as usize
+        self.wt_counts[0] as usize
     }
     #[inline(always)]
     pub(crate) fn wt_pending_client_count(&self) -> usize {
-        self.wt_pending_client_count as usize
+        self.wt_counts[1] as usize
     }
     #[inline(always)]
     pub(crate) fn wt_pending_server_count(&self) -> usize {
-        self.wt_pending_server_count as usize
+        self.wt_counts[2] as usize
     }
     #[inline(always)]
     pub(crate) fn ext_connect_pending_count(&self) -> usize {
-        self.ext_connect_pending_count as usize
+        self.wt_counts[3] as usize
     }
     #[inline]
     fn adj_wt_count(&mut self, bits: u8, add: bool) {
-        let delta = |c: &mut u32| *c = if add { c.saturating_add(1) } else { c.saturating_sub(1) };
-        if (bits & WT_ST_ACTIVE) != 0 {
-            delta(&mut self.wt_active_count);
-        }
-        if (bits & WT_ST_PENDING_CLIENT) != 0 {
-            delta(&mut self.wt_pending_client_count);
-        }
-        if (bits & WT_ST_PENDING_SERVER) != 0 {
-            delta(&mut self.wt_pending_server_count);
-        }
-        if (bits & WT_ST_EXT_CONNECT_PENDING) != 0 {
-            delta(&mut self.ext_connect_pending_count);
+        for (i, c) in self.wt_counts.iter_mut().enumerate() {
+            if (bits & (1u8 << i)) != 0 {
+                *c = if add { c.saturating_add(1) } else { c.saturating_sub(1) };
+            }
         }
     }
     #[inline]
@@ -1017,21 +1009,6 @@ impl TransportBidiState {
             self.prune_if_empty(sid);
         }
     }
-    #[inline]
-    pub(crate) fn remove_out_state(&mut self, sid: u64) {
-        self.take_active_out_state(sid);
-        if (sid & 0x03) == 0x00 {
-            self.finished_remove(sid >> 2);
-        }
-    }
-    #[inline]
-    fn evict_one_active_out(&mut self) -> bool {
-        let Some(old) = self.active_out_order.head() else {
-            return false;
-        };
-        self.take_active_out_state(old);
-        true
-    }
     #[inline(always)]
     pub(crate) fn advance_finished_below(&mut self, below: &mut u64) {
         if let Some(f) = self.finished.as_deref_mut() {
@@ -1047,34 +1024,41 @@ impl TransportBidiState {
         }
     }
     #[inline]
+    pub(crate) fn remove_outbound_state(&mut self, sid: u64) {
+        self.take_active_out_state(sid);
+        if (sid & 0x03) == 0x00 {
+            self.finished_remove(sid >> 2);
+        }
+    }
+    #[inline]
     pub(crate) fn record_out_state(&mut self, sid: u64, st: OutStreamState, cap: usize) {
         if st.phase() == OUT_PHASE_FINISHED {
             self.take_active_out_state(sid);
-            if cap > 0 && (sid & 0x03) == 0x00 {
-                self.finished_mut().insert_monotonic(sid >> 2, cap);
-            }
-        } else {
-            if self.active_out_count > 0
-                && let Some(o) = self.streams.get_mut(sid).and_then(|e| e.out_state.as_mut())
-            {
-                o.state = st;
-                return;
-            }
-            if (sid & 0x03) == 0x00 {
-                self.finished_remove(sid >> 2);
-            }
-            if cap == 0 {
-                return;
-            }
-            if self.active_out_count >= cap {
-                let _ = self.evict_one_active_out();
-            }
-            let old_tail = self.active_out_order.tail_link();
-            let entry = self.streams.get_or_insert_with(sid, BidiStreamEntry::default);
-            entry.out_state = Some(ActiveOutEntry { state: st, link: IntrusiveLink { prev: old_tail, next: None } });
-            self.active_out_count += 1;
-            let _ = self.active_out_order.link_tail(sid, &mut self.streams, Self::active_link_mut);
+            self.record_finished_clean_out(sid, cap);
+            return;
         }
+        if self.active_out_count > 0
+            && let Some(o) = self.streams.get_mut(sid).and_then(|e| e.out_state.as_mut())
+        {
+            o.state = st;
+            return;
+        }
+        if (sid & 0x03) == 0x00 {
+            self.finished_remove(sid >> 2);
+        }
+        if cap == 0 {
+            return;
+        }
+        if self.active_out_count >= cap
+            && let Some(old) = self.active_out_order.head()
+        {
+            self.take_active_out_state(old);
+        }
+        let old_tail = self.active_out_order.tail_link();
+        let entry = self.streams.get_or_insert_with(sid, BidiStreamEntry::default);
+        entry.out_state = Some(ActiveOutEntry { state: st, link: IntrusiveLink { prev: old_tail, next: None } });
+        self.active_out_count += 1;
+        let _ = self.active_out_order.link_tail(sid, &mut self.streams, Self::active_link_mut);
     }
     #[inline]
     pub(crate) fn insert_in(&mut self, sid: u64, mut st: BidiStreamState, is_active: bool) {
@@ -1110,13 +1094,6 @@ impl TransportBidiState {
         self.detach_in_state(&prev);
         self.prune_if_empty(sid);
         Some(prev)
-    }
-    #[inline]
-    pub(crate) fn get_in_mut(&mut self, sid: u64) -> Option<&mut BidiStreamState> {
-        if self.in_count == 0 {
-            return None;
-        }
-        self.streams.get_mut(sid).and_then(|e| e.in_state.as_mut())
     }
     #[inline]
     fn get_out_entry(streams: &mut IntMap<BidiStreamEntry>, sid: u64) -> Option<&mut PendingOutEntry> {
@@ -1726,10 +1703,7 @@ impl StreamRegistry {
         if self.try_insert_new_inline(id, max_concurrent, || Ok(RequestStreamState::from_prechecked(expected_body, max_body))).is_some() {
             return Some(());
         }
-        match self.try_insert_new_slow(id, max_concurrent, expected_body, max_body) {
-            Some(Ok(())) => Some(()),
-            _ => None,
-        }
+        matches!(self.try_insert_new_slow(id, max_concurrent, expected_body, max_body), Some(Ok(()))).then_some(())
     }
     #[inline(always)]
     pub(crate) fn try_insert_new_fast(&mut self, id: u64, max_concurrent: usize, expected_body: Option<u64>, max_body: u64) -> Option<Result<(), H3Error>> {
@@ -1789,15 +1763,6 @@ impl StreamRegistry {
         }
     }
     #[inline(always)]
-    fn release_stream_meta(&mut self, id: u64, role: H3Role, qpack_blocked: bool) {
-        let is_client = role == H3Role::Client;
-        self.finish_or_release_meta(id, is_client, is_client, !qpack_blocked);
-    }
-    #[inline(always)]
-    fn finish_server_meta(&mut self, id: u64, is_err: bool) {
-        self.finish_or_release_meta(id, is_err, false, true);
-    }
-    #[inline(always)]
     const fn check_fin_body(st: RequestStreamState, data_len: usize) -> Result<(), H3Error> {
         let n = data_len as u64;
         if (st.flags & ST_HAS_CL) != 0 {
@@ -1812,7 +1777,7 @@ impl StreamRegistry {
             Err(H3Error::BodyTooLarge)
         }
     }
-    #[inline]
+    #[inline(always)]
     fn take_stream_if(&mut self, id: u64, pred: impl FnOnce(RequestStreamState) -> bool) -> Option<RequestStreamState> {
         if self.single_id == id {
             let st = self.single_state;
@@ -1850,7 +1815,7 @@ impl StreamRegistry {
         const SLOW_DISALLOW: u8 = ST_TRAILERS_RECV | ST_TRAILERS_PEND | ST_AWAIT_FINAL | ST_CONNECT | ST_WT_CLOSED;
         let st = self.take_stream_if(id, |st| (st.flags & SLOW_DISALLOW) == 0)?;
         let res = Self::check_fin_body(st, data_len);
-        self.finish_server_meta(id, res.is_err());
+        self.finish_or_release_meta(id, res.is_err(), false, true);
         Some(res)
     }
     #[inline(never)]
@@ -1920,7 +1885,8 @@ impl StreamRegistry {
     #[inline]
     pub(crate) fn remove(&mut self, id: u64, role: H3Role, qpack_blocked: bool) -> Option<RequestStreamState> {
         let removed = self.take_stream_if(id, |_| true);
-        self.release_stream_meta(id, role, qpack_blocked);
+        let is_client = role == H3Role::Client;
+        self.finish_or_release_meta(id, is_client, is_client, !qpack_blocked);
         removed
     }
     #[inline]

@@ -578,29 +578,16 @@ impl Default for H3Connection {
 impl H3Connection {
     #[inline(never)]
     fn with_lifecycle(mut config: H3Config, lifecycle: QuicLifecycle, seed: u64) -> Self {
-        (
-            config.max_field_section_size,
-            config.qpack_max_table_capacity,
-            config.qpack_blocked_streams,
-            config.webtransport_max_sessions,
-            config.wt_max_sessions,
-            config.wt_initial_max_data,
-            config.wt_initial_max_streams_uni,
-            config.wt_initial_max_streams_bidi,
-            config.max_frame_payload_size,
-        ) = (
-            clamp_varint_usize(config.max_field_section_size),
-            clamp_varint_usize(config.qpack_max_table_capacity),
-            clamp_varint_u64(config.qpack_blocked_streams),
-            clamp_varint_u64(config.webtransport_max_sessions),
-            clamp_varint_u64(config.wt_max_sessions),
-            clamp_varint_u64(config.wt_initial_max_data),
-            clamp_varint_u64(config.wt_initial_max_streams_uni),
-            clamp_varint_u64(config.wt_initial_max_streams_bidi),
-            clamp_varint_usize(config.max_frame_payload_size),
-        );
-        let allow_ext_connect = config.enable_connect_protocol;
-        config.header_security = config.header_security.with_allow_extended_connect(allow_ext_connect);
+        config.max_field_section_size = clamp_varint_usize(config.max_field_section_size);
+        config.qpack_max_table_capacity = clamp_varint_usize(config.qpack_max_table_capacity);
+        config.qpack_blocked_streams = clamp_varint_u64(config.qpack_blocked_streams);
+        config.webtransport_max_sessions = clamp_varint_u64(config.webtransport_max_sessions);
+        config.wt_max_sessions = clamp_varint_u64(config.wt_max_sessions);
+        config.wt_initial_max_data = clamp_varint_u64(config.wt_initial_max_data);
+        config.wt_initial_max_streams_uni = clamp_varint_u64(config.wt_initial_max_streams_uni);
+        config.wt_initial_max_streams_bidi = clamp_varint_u64(config.wt_initial_max_streams_bidi);
+        config.max_frame_payload_size = clamp_varint_usize(config.max_frame_payload_size);
+        config.header_security = config.header_security.with_allow_extended_connect(config.enable_connect_protocol);
         let fast_flags = if config.role == H3Role::Server && config.qpack_blocked_streams == 0 && config.max_concurrent_streams > 0 && config.max_field_section_size >= crate::qpack::FAST_STATIC_MIN_BUDGET {
             FAST_CFG_SERVER
         } else {
@@ -1377,11 +1364,11 @@ impl H3Connection {
         *hi = hi.wrapping_add(hi_delta);
     }
     #[inline(always)]
-    fn add_stat_u64(&mut self, slot: u8, delta: u64) {
+    fn add_stat_bytes(&mut self, slot: u8, len: usize) {
         let s = (slot as usize) & 7;
-        let (lo, carry) = self.stats.0[s].overflowing_add(delta as u32);
+        let (lo, carry) = self.stats.0[s].overflowing_add(len as u32);
         self.stats.0[s] = lo;
-        let hi_delta = (delta >> 32) + u64::from(carry);
+        let hi_delta = ((len as u64) >> 32) + u64::from(carry);
         if hi_delta != 0 {
             self.add_stat_hi_cold(slot, hi_delta as u32);
         }
@@ -1421,10 +1408,6 @@ impl H3Connection {
             let byte_hi = ((bytes as u64) >> 32) + u64::from(c3);
             self.add_stat_hi_pair_cold(f == 0, s == 0, STREAM_SLOT as u8, BYTE_SLOT as u8, byte_hi as u32);
         }
-    }
-    #[inline(always)]
-    fn add_stat_bytes(&mut self, slot: u8, len: usize) {
-        self.add_stat_u64(slot, len as u64);
     }
     #[doc = "Returns a compact O(1) [`H3ConnectionStats`] snapshot of frames, bytes, QPACK streams, active/opened/closed streams, extensions, and errors."]
     #[inline]
@@ -1485,16 +1468,10 @@ impl H3Connection {
             hook.0.on_event(event);
         }
     }
-    #[cold]
-    #[inline(never)]
-    fn emit_qlog_frame_cold(&self, created: bool, stream_id: u64, frame_type: u64, length: u64) {
-        let ev = if created { H3QlogEvent::FrameCreated { stream_id, frame_type, length } } else { H3QlogEvent::FrameParsed { stream_id, frame_type, length } };
-        self.emit_qlog_cold(ev);
-    }
     #[inline(always)]
     fn emit_qlog_frame(&self, created: bool, stream_id: u64, frame_type: u64, length: u64) {
         if (self.fast_flags & FAST_HAS_QLOG) != 0 {
-            self.emit_qlog_frame_cold(created, stream_id, frame_type, length);
+            self.emit_qlog_cold(if created { H3QlogEvent::FrameCreated { stream_id, frame_type, length } } else { H3QlogEvent::FrameParsed { stream_id, frame_type, length } });
         }
     }
     #[cold]
@@ -1551,33 +1528,35 @@ impl H3Connection {
     }
     #[cold]
     #[inline(never)]
-    pub(crate) fn note_qpack_stream_sent(&mut self, is_encoder: bool, bytes: usize) {
+    fn note_qpack_stream_io(&mut self, is_local: bool, is_encoder: bool, bytes: usize) {
         if bytes == 0 {
             return;
         }
-        let ext = self.ext_mut();
-        if is_encoder {
-            ext.cold_stats.qpack_encoder_bytes_sent += bytes as u64;
-        } else {
-            ext.cold_stats.qpack_decoder_bytes_sent += bytes as u64;
-        }
+        let cs = &mut self.ext_mut().cold_stats;
+        let ctr = match (is_local, is_encoder) {
+            (true, true) => &mut cs.qpack_encoder_bytes_sent,
+            (true, false) => &mut cs.qpack_decoder_bytes_sent,
+            (false, true) => &mut cs.qpack_encoder_bytes_recv,
+            (false, false) => &mut cs.qpack_decoder_bytes_recv,
+        };
+        *ctr += bytes as u64;
         if self.has_qlog_observer() {
-            let (ic, krc) = if is_encoder {
+            let (ic, krc) = if is_local == is_encoder {
                 let enc = self.encoder();
                 (enc.dynamic_table().insert_count(), enc.known_received_count())
             } else {
                 (self.qpack.dynamic_table().insert_count(), self.qpack.acknowledged_insert_count())
             };
-            self.emit_qlog_cold(H3QlogEvent::QpackStreamStateUpdated { owner: H3QlogOwner::Local, is_encoder, bytes, insert_count: ic, known_received_count: krc });
+            let owner = if is_local { H3QlogOwner::Local } else { H3QlogOwner::Remote };
+            self.emit_qlog_cold(H3QlogEvent::QpackStreamStateUpdated { owner, is_encoder, bytes, insert_count: ic, known_received_count: krc });
         }
     }
-    #[doc = "Encodes a validated HTTP/3 extension frame into `out`, rejecting RFC 9114 reserved HTTP/2 frame types, built-in HTTP/3 frame types, and payloads exceeding `max_frame_payload_size`."]
-    #[inline(always)]
-    pub fn encode_extension_frame<S: ByteSink + ?Sized>(&self, frame_type: u64, payload: &[u8], out: &mut S) -> Result<usize, H3Error> {
-        self.encode_extension_frame_dyn(frame_type, payload, &mut as_dyn_sink(out))
+    #[inline]
+    pub(crate) fn note_qpack_stream_sent(&mut self, is_encoder: bool, bytes: usize) {
+        self.note_qpack_stream_io(true, is_encoder, bytes);
     }
-    #[inline(never)]
-    fn encode_extension_frame_dyn(&self, frame_type: u64, payload: &[u8], out: &mut dyn ByteSink) -> Result<usize, H3Error> {
+    #[doc = "Encodes a validated HTTP/3 extension frame into `out`, rejecting RFC 9114 reserved HTTP/2 frame types, built-in HTTP/3 frame types, and payloads exceeding `max_frame_payload_size`."]
+    pub fn encode_extension_frame<S: ByteSink + ?Sized>(&self, frame_type: u64, payload: &[u8], out: &mut S) -> Result<usize, H3Error> {
         self.ensure_app_data()?;
         Self::validate_extension_frame_type(frame_type)?;
         bail_if!(payload.len() > self.config.max_frame_payload_size, H3Error::FrameTooLarge);
@@ -1717,22 +1696,8 @@ impl H3Connection {
     #[inline]
     pub fn feed_qpack_encoder_stream(&mut self, buf: &[u8]) -> Result<usize, H3Error> {
         self.ensure_app_data()?;
-        match self.qpack.feed_encoder_stream(buf) {
-            Ok(n) => {
-                if n > 0 {
-                    self.ext_mut().cold_stats.qpack_encoder_bytes_recv += n as u64;
-                    if self.has_qlog_observer() {
-                        let (ic, krc) = (self.qpack.dynamic_table().insert_count(), self.qpack.acknowledged_insert_count());
-                        self.emit_qlog_cold(H3QlogEvent::QpackStreamStateUpdated { owner: H3QlogOwner::Remote, is_encoder: true, bytes: n, insert_count: ic, known_received_count: krc });
-                    }
-                }
-                Ok(n)
-            }
-            Err(e) => {
-                self.record_error(e, id_opt(self.qpack_encoder_stream_id));
-                Err(e)
-            }
-        }
+        let res = self.qpack.feed_encoder_stream(buf);
+        self.finish_qpack_stream_recv(true, self.qpack_encoder_stream_id, res)
     }
     #[doc = "Feeds QPACK decoder stream bytes (`0x03`), enforcing RFC 9204 §4.4 semantic checks and updating [`QpackEncoder`] KRC and references."]
     #[inline]
@@ -1741,20 +1706,18 @@ impl H3Connection {
         if buf.is_empty() {
             return Ok(0);
         }
-        match self.encoder_mut().feed_decoder_stream(buf) {
+        let res = self.encoder_mut().feed_decoder_stream(buf);
+        self.finish_qpack_stream_recv(false, self.qpack_decoder_stream_id, res)
+    }
+    #[inline]
+    fn finish_qpack_stream_recv(&mut self, is_encoder: bool, stream_id: u64, res: Result<usize, H3Error>) -> Result<usize, H3Error> {
+        match res {
             Ok(n) => {
-                if n > 0 {
-                    self.ext_mut().cold_stats.qpack_decoder_bytes_recv += n as u64;
-                    if self.has_qlog_observer() {
-                        let enc = self.encoder();
-                        let (ic, krc) = (enc.dynamic_table().insert_count(), enc.known_received_count());
-                        self.emit_qlog_cold(H3QlogEvent::QpackStreamStateUpdated { owner: H3QlogOwner::Remote, is_encoder: false, bytes: n, insert_count: ic, known_received_count: krc });
-                    }
-                }
+                self.note_qpack_stream_io(false, is_encoder, n);
                 Ok(n)
             }
             Err(e) => {
-                self.record_error(e, id_opt(self.qpack_decoder_stream_id));
+                self.record_error(e, id_opt(stream_id));
                 Err(e)
             }
         }
@@ -1860,10 +1823,6 @@ impl H3Connection {
         if payload.len() <= max {
             return encode_h3_frame(&H3Frame::Data { payload }, out);
         }
-        Self::encode_data_chunked_dyn(payload, max, &mut as_dyn_sink(out))
-    }
-    #[inline(never)]
-    fn encode_data_chunked_dyn(payload: &[u8], max: usize, out: &mut dyn ByteSink) -> Result<usize, H3Error> {
         bail_if!(max == 0, H3Error::FrameTooLarge);
         crate::write_atomic(out, |out| {
             for chunk in payload.chunks(max) {
@@ -1883,24 +1842,14 @@ impl H3Connection {
         self.encode_priority_update(is_push, element_id, priority_field_value, out)
     }
     #[doc = "Encodes an RFC 9218 `PRIORITY_UPDATE` frame for a request or push stream into any [`ByteSink`] (client role only)."]
-    #[inline(always)]
     pub fn encode_priority_update<S: ByteSink + ?Sized>(&self, is_push: bool, element_id: u64, priority_field_value: &[u8], out: &mut S) -> Result<usize, H3Error> {
-        self.encode_priority_update_dyn(is_push, element_id, priority_field_value, &mut as_dyn_sink(out))
-    }
-    #[inline(never)]
-    fn encode_priority_update_dyn(&self, is_push: bool, element_id: u64, priority_field_value: &[u8], out: &mut dyn ByteSink) -> Result<usize, H3Error> {
         self.ensure_app_data()?;
         bail_if!(self.config.role == H3Role::Server, H3Error::FrameUnexpected);
         bail_if!(!is_push && (element_id & 0x03) != 0, H3Error::IdError);
         encode_h3_frame(&if is_push { H3Frame::PriorityUpdatePush { element_id, priority_field_value } } else { H3Frame::PriorityUpdateRequest { element_id, priority_field_value } }, out)
     }
     #[doc = "Encodes an RFC 9412 `ORIGIN` (`0x0c`) frame advertising `origins` into any [`ByteSink`] (server role only)."]
-    #[inline(always)]
     pub fn encode_origin<S: ByteSink + ?Sized>(&self, origins: &[&[u8]], out: &mut S) -> Result<usize, H3Error> {
-        self.encode_origin_dyn(origins, &mut as_dyn_sink(out))
-    }
-    #[inline(never)]
-    fn encode_origin_dyn(&self, origins: &[&[u8]], out: &mut dyn ByteSink) -> Result<usize, H3Error> {
         self.ensure_app_data()?;
         bail_if!(self.config.role != H3Role::Server, H3Error::FrameUnexpected);
         encode_h3_origin(origins, out)
@@ -1977,12 +1926,7 @@ impl H3Connection {
         Ok(H3Event::Datagram { stream_id, payload })
     }
     #[doc = "Records and encodes a graceful `GOAWAY` frame for the local Control stream, enforcing monotonic non-increasing IDs."]
-    #[inline(always)]
     pub fn encode_goaway<S: ByteSink + ?Sized>(&mut self, id: u64, out: &mut S) -> Result<usize, H3Error> {
-        self.encode_goaway_dyn(id, &mut as_dyn_sink(out))
-    }
-    #[inline(never)]
-    fn encode_goaway_dyn(&mut self, id: u64, out: &mut dyn ByteSink) -> Result<usize, H3Error> {
         self.ensure_app_data()?;
         bail_if!((self.config.role == H3Role::Server && (id & 0x03) != 0) || (self.local_goaway_id != NO_ID && id > self.local_goaway_id), H3Error::IdError);
         let written = encode_h3_frame(&H3Frame::GoAway { id }, out)?;
@@ -2152,23 +2096,18 @@ impl H3Connection {
         )
     }
     #[inline]
+    fn decay_control_streak(&mut self, len: usize) {
+        if len >= 64 && self.control_frame_streak > 0 {
+            self.control_frame_streak = self.control_frame_streak.saturating_sub((len >> 6).min(u32::MAX as usize) as u32);
+            if self.control_frame_streak == 0 {
+                self.fast_flags &= !FAST_HAS_STREAK;
+            }
+        }
+    }
+    #[inline]
     fn init_wt_flow_control(&mut self, session_id: u64) {
         let fc = self.default_wt_fc();
         self.ext_mut().wt_flow_control.insert(session_id, fc);
-    }
-    #[inline(always)]
-    fn with_wt_fc(&self, session_id: u64, f: impl FnOnce(&WtFlowControlState) -> Result<(), H3Error>) -> Result<(), H3Error> {
-        if let Some(fc) = self.ext.as_deref().and_then(|e| e.wt_flow_control.get(session_id)) {
-            f(fc)?;
-        }
-        Ok(())
-    }
-    #[inline(always)]
-    fn with_wt_fc_mut(&mut self, session_id: u64, f: impl FnOnce(&mut WtFlowControlState) -> Result<(), H3Error>) -> Result<(), H3Error> {
-        if let Some(fc) = self.ext.as_deref_mut().and_then(|e| e.wt_flow_control.get_mut(session_id)) {
-            f(fc)?;
-        }
-        Ok(())
     }
     #[inline]
     fn update_wt_max(&mut self, session_id: u64, is_local: bool, metric: WtFcMetric, val: u64) {
@@ -2177,17 +2116,14 @@ impl H3Connection {
     }
     #[inline]
     pub(crate) fn record_wt_local_data(&mut self, session_id: u64, len: usize) -> Result<(), H3Error> {
-        if let Err(e) = self.with_wt_fc_mut(session_id, |fc| fc.check_and_add(true, WtFcMetric::Data, len as u64)) {
+        if let Some(fc) = self.ext.as_deref_mut().and_then(|e| e.wt_flow_control.get_mut(session_id))
+            && let Err(e) = fc.check_and_add(true, WtFcMetric::Data, len as u64)
+        {
             self.close_webtransport_session(session_id);
             self.reset_request_stream(session_id);
             return Err(e);
         }
-        if len >= 64 && self.control_frame_streak > 0 {
-            self.control_frame_streak = self.control_frame_streak.saturating_sub((len >> 6).min(u32::MAX as usize) as u32);
-            if self.control_frame_streak == 0 {
-                self.fast_flags &= !FAST_HAS_STREAK;
-            }
-        }
+        self.decay_control_streak(len);
         Ok(())
     }
     #[cfg(feature = "quinn")]
@@ -2213,11 +2149,16 @@ impl H3Connection {
     }
     #[inline]
     pub(crate) fn check_wt_peer_fc(&self, session_id: u64, metric: WtFcMetric, add: u64) -> Result<(), H3Error> {
-        self.with_wt_fc(session_id, |fc| fc.check(false, metric, add))
+        if let Some(fc) = self.ext.as_deref().and_then(|e| e.wt_flow_control.get(session_id)) {
+            fc.check(false, metric, add)?;
+        }
+        Ok(())
     }
     #[inline]
     pub(crate) fn record_wt_peer_fc(&mut self, session_id: u64, metric: WtFcMetric, add: u64) {
-        let _ = self.with_wt_fc_mut(session_id, |fc| fc.check_and_add(false, metric, add));
+        if let Some(fc) = self.ext.as_deref_mut().and_then(|e| e.wt_flow_control.get_mut(session_id)) {
+            let _ = fc.check_and_add(false, metric, add);
+        }
     }
     #[inline]
     pub(crate) fn update_wt_local_max(&mut self, session_id: u64, metric: WtFcMetric, val: u64) {
@@ -2367,12 +2308,7 @@ impl H3Connection {
                 if let Capsule::Datagram { payload } = cap
                     && !payload.is_empty()
                 {
-                    if self.control_frame_streak > 0 && payload.len() >= 64 {
-                        self.control_frame_streak = self.control_frame_streak.saturating_sub((payload.len() >> 6).min(u32::MAX as usize) as u32);
-                        if self.control_frame_streak == 0 {
-                            self.fast_flags &= !FAST_HAS_STREAK;
-                        }
-                    }
+                    self.decay_control_streak(payload.len());
                     on_event(H3Event::Capsule { stream_id, capsule: Capsule::Datagram { payload } }, self);
                     return;
                 }
@@ -2539,12 +2475,7 @@ impl H3Connection {
         Ok((session_id, n))
     }
     #[doc = "Encodes a client `MAX_PUSH_ID` frame into `out`, enforcing monotonic non-decreasing push IDs."]
-    #[inline(always)]
     pub fn encode_max_push_id<S: ByteSink + ?Sized>(&mut self, push_id: u64, out: &mut S) -> Result<usize, H3Error> {
-        self.encode_max_push_id_dyn(push_id, &mut as_dyn_sink(out))
-    }
-    #[inline(never)]
-    fn encode_max_push_id_dyn(&mut self, push_id: u64, out: &mut dyn ByteSink) -> Result<usize, H3Error> {
         self.ensure_app_data()?;
         bail_if!(self.config.role != H3Role::Client, H3Error::FrameUnexpected);
         bail_if!(self.local_max_push_id().is_some_and(|prev| push_id < prev), H3Error::IdError);
@@ -2572,12 +2503,7 @@ impl H3Connection {
         Ok(())
     }
     #[doc = "Encodes a `CANCEL_PUSH` frame into `out`, enforcing `MAX_PUSH_ID` bounds."]
-    #[inline(always)]
     pub fn encode_cancel_push<S: ByteSink + ?Sized>(&mut self, push_id: u64, out: &mut S) -> Result<usize, H3Error> {
-        self.encode_cancel_push_dyn(push_id, &mut as_dyn_sink(out))
-    }
-    #[inline(never)]
-    fn encode_cancel_push_dyn(&mut self, push_id: u64, out: &mut dyn ByteSink) -> Result<usize, H3Error> {
         self.ensure_app_data()?;
         self.check_cancel_push_id(push_id)?;
         let written = encode_h3_frame(&H3Frame::CancelPush { push_id }, out)?;
@@ -2628,12 +2554,7 @@ impl H3Connection {
         Ok(written)
     }
     #[doc = "Encodes a server Push unidirectional stream header (`0x01` + `push_id` VarInt) into `out`, enforcing `MAX_PUSH_ID` and duplicate guards."]
-    #[inline(always)]
     pub fn encode_push_stream_header<S: ByteSink + ?Sized>(&mut self, push_id: u64, out: &mut S) -> Result<usize, H3Error> {
-        self.encode_push_stream_header_dyn(push_id, &mut as_dyn_sink(out))
-    }
-    #[inline(never)]
-    fn encode_push_stream_header_dyn(&mut self, push_id: u64, out: &mut dyn ByteSink) -> Result<usize, H3Error> {
         self.ensure_app_data()?;
         bail_if!(self.config.role != H3Role::Server, H3Error::StreamCreationError);
         bail_if!(self.peer_max_push_id().is_none_or(|m| push_id > m) || self.ext.as_deref().is_some_and(|e| e.opened_push_ids.contains(push_id) || e.cancelled_pushes.contains(push_id)), H3Error::IdError);
@@ -3182,7 +3103,7 @@ impl H3Connection {
         Ok(res)
     }
     #[inline(never)]
-    fn encode_header_map_fast(
+    fn encode_header_map_checked(
         &mut self, stream_id: u64, prefix: &[(&[u8], &[u8])], headers: &marbhttp_header_secure::HeaderMap, (is_trailer, skip_host, skip_protocol, body_len, fin): (bool, bool, bool, usize, bool), out: &mut dyn ByteSink,
         mut encoder_stream_out: Option<&mut dyn ByteSink>,
     ) -> OutboundHdrResult {
@@ -3195,15 +3116,6 @@ impl H3Connection {
             return res;
         }
         self.encode_header_map_slow(stream_id, prefix, headers, (is_trailer, skip_host, skip_protocol, body_len, fin), out, encoder_stream_out)
-    }
-    #[inline]
-    fn encode_header_map_checked(
-        &mut self, stream_id: u64, prefix: &[(&[u8], &[u8])], headers: &marbhttp_header_secure::HeaderMap, flags: (bool, bool, bool, usize, bool), out: &mut dyn ByteSink, encoder_stream_out: Option<&mut dyn ByteSink>,
-    ) -> OutboundHdrResult {
-        if prefix.len().saturating_add(headers.len()) <= crate::qpack_enc::ENC_SEC_HDR_MAX {
-            return self.encode_header_map_fast(stream_id, prefix, headers, flags, out, encoder_stream_out);
-        }
-        self.encode_header_map_slow(stream_id, prefix, headers, flags, out, encoder_stream_out)
     }
     #[cold]
     #[inline(never)]
@@ -3233,48 +3145,30 @@ impl H3Connection {
     ) -> Result<usize, H3Error> {
         self.encode_request_head_checked(stream_id, head, (scheme, authority), (0, false), out, encoder_stream_out).map(|(w, _, _, _)| w)
     }
-    #[inline(always)]
+    #[inline]
     pub(crate) fn encode_request_head_checked<S: ByteSink + ?Sized>(
         &mut self, stream_id: u64, head: &marbhttp_header_secure::RequestHead, (scheme, authority): (&[u8], Option<&[u8]>), (body_len, fin): (usize, bool), out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>,
     ) -> OutboundHdrResult {
-        self.encode_request_head_checked_dyn(stream_id, head, (scheme, authority), (body_len, fin), &mut as_dyn_sink(out), encoder_stream_out.map(|v| v as &mut dyn ByteSink))
-    }
-    #[inline(never)]
-    fn encode_request_head_checked_dyn(
-        &mut self, stream_id: u64, head: &marbhttp_header_secure::RequestHead, (scheme, authority): (&[u8], Option<&[u8]>), (body_len, fin): (usize, bool), out: &mut dyn ByteSink,
-        encoder_stream_out: Option<&mut dyn ByteSink>,
-    ) -> OutboundHdrResult {
         bail_if!(self.config.role != H3Role::Client, H3Error::FrameUnexpected);
         let pfx = marbhttp_header_secure::binary_http::build_request_head_prefix(head, scheme, authority, true);
-        self.encode_header_map_checked(stream_id, pfx.as_slice(), head.headers(), (false, pfx.skip_host, pfx.skip_protocol, body_len, fin), out, encoder_stream_out)
+        self.encode_header_map_checked(stream_id, pfx.as_slice(), head.headers(), (false, pfx.skip_host, pfx.skip_protocol, body_len, fin), &mut as_dyn_sink(out), encoder_stream_out.map(|v| v as &mut dyn ByteSink))
     }
     #[doc = "Encodes a server response `HEADERS` frame from a [`marbhttp_header_secure::ResponseHead`] into any [`ByteSink`] (server role only)."]
     #[inline(always)]
     pub fn encode_response_head<S: ByteSink + ?Sized>(&mut self, stream_id: u64, head: &marbhttp_header_secure::ResponseHead, out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>) -> Result<usize, H3Error> {
         self.encode_response_head_checked(stream_id, head, 0, false, out, encoder_stream_out).map(|(w, _, _, _)| w)
     }
-    #[inline(always)]
+    #[inline]
     pub(crate) fn encode_response_head_checked<S: ByteSink + ?Sized>(
         &mut self, stream_id: u64, head: &marbhttp_header_secure::ResponseHead, body_len: usize, fin: bool, out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>,
-    ) -> OutboundHdrResult {
-        self.encode_response_head_checked_dyn(stream_id, head, body_len, fin, &mut as_dyn_sink(out), encoder_stream_out.map(|v| v as &mut dyn ByteSink))
-    }
-    #[inline(never)]
-    fn encode_response_head_checked_dyn(
-        &mut self, stream_id: u64, head: &marbhttp_header_secure::ResponseHead, body_len: usize, fin: bool, out: &mut dyn ByteSink, encoder_stream_out: Option<&mut dyn ByteSink>,
     ) -> OutboundHdrResult {
         bail_if!(self.config.role != H3Role::Server, H3Error::FrameUnexpected);
         let status_bytes = marbhttp_header_secure::binary_http::format_status_bytes(head.status());
         let prefix = marbhttp_header_secure::binary_http::response_head_prefix(&status_bytes);
-        self.encode_header_map_checked(stream_id, &prefix, head.headers(), (false, false, false, body_len, fin), out, encoder_stream_out)
+        self.encode_header_map_checked(stream_id, &prefix, head.headers(), (false, false, false, body_len, fin), &mut as_dyn_sink(out), encoder_stream_out.map(|v| v as &mut dyn ByteSink))
     }
     #[doc = "Encodes the local HTTP/3 Control unidirectional stream preamble (`0x00`) and initial `SETTINGS` frame into any [`ByteSink`]."]
-    #[inline(always)]
     pub fn encode_local_control_stream<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, H3Error> {
-        self.encode_local_control_stream_dyn(&mut as_dyn_sink(out))
-    }
-    #[inline(never)]
-    fn encode_local_control_stream_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, H3Error> {
         self.ensure_app_data()?;
         crate::write_atomic(out, |out| {
             UniStreamType::Control.encode(out)?;
@@ -3933,19 +3827,12 @@ impl H3Connection {
             self.remove_stream(stream_id);
         })
     }
-    #[cold]
-    #[inline(never)]
-    fn decode_headers_or_block_cold(&mut self, stream_id: u64, encoded_field_section: &[u8]) -> Result<QpackDecodeStatus, H3Error> {
-        self.qpack.decode_field_section_or_block(stream_id, encoded_field_section, &mut self.scratch, self.config.max_field_section_size)
-    }
     #[inline]
-    fn decode_section_or_block(&mut self, stream_id: u64, encoded_field_section: &[u8], stream_blocked: bool) -> Result<QpackDecodeStatus, H3Error> {
+    fn decode_section_or_block(&mut self, stream_id: u64, encoded_field_section: &[u8], _stream_blocked: bool) -> Result<QpackDecodeStatus, H3Error> {
         if self.config.qpack_blocked_streams == 0 {
             self.qpack.decode_field_section(encoded_field_section, &mut self.scratch, self.config.max_field_section_size).map(QpackDecodeStatus::Decoded)
-        } else if !stream_blocked {
-            self.qpack.decode_field_section_or_block(stream_id, encoded_field_section, &mut self.scratch, self.config.max_field_section_size)
         } else {
-            self.decode_headers_or_block_cold(stream_id, encoded_field_section)
+            self.qpack.decode_field_section_or_block(stream_id, encoded_field_section, &mut self.scratch, self.config.max_field_section_size)
         }
     }
     #[cold]
@@ -4003,24 +3890,36 @@ impl H3Connection {
         Ok(ev)
     }
     #[inline(never)]
-    fn handle_request_headers_slow<'a>(&mut self, stream_id: u64, encoded_field_section: &[u8], fin: bool, level: EncryptionLevel) -> Result<H3Event<'a>, H3Error> {
+    fn handle_request_headers_slow<'a>(&mut self, stream_id: u64, encoded_field_section: &[u8], fin: bool, level: EncryptionLevel, fast_ok: bool) -> Result<H3Event<'a>, H3Error> {
         let is_idle = self.streams.is_idle();
-        if (self.fast_flags & (FAST_CFG_SERVER | FAST_HAS_GOAWAY | FAST_HAS_QLOG | FAST_HAS_STREAK | FAST_H3_DATAGRAM)) == FAST_CFG_SERVER
-            && level == EncryptionLevel::OneRtt
-            && encoded_field_section.len() >= 2
-            && (encoded_field_section[0] | encoded_field_section[1]) == 0
-        {
-            let prepared = if is_idle { None } else { self.streams.try_prepare_new_fast(stream_id, self.config.max_concurrent_streams as usize) };
+        if fast_ok && encoded_field_section.len() >= 2 && (encoded_field_section[0] | encoded_field_section[1]) == 0 {
+            let prepared = self.streams.try_prepare_new_fast(stream_id, self.config.max_concurrent_streams as usize);
             let can_fast = is_idle
                 || prepared.is_some()
                 || (!self.streams.has_active(stream_id) && !self.streams.has_blocked(stream_id) && self.streams.active_count() + self.streams.blocked_unstarted_count() < self.config.max_concurrent_streams as usize);
             if can_fast {
-                if let Err(e) = self.qpack.decode_static_body_inline(&encoded_field_section[2..], &mut self.scratch, self.config.max_field_section_size) {
+                let tpl_hit = if prepared.is_some() {
+                    match self.qpack.try_decode_static_template_inline(&encoded_field_section[2..], &mut self.scratch, self.config.max_field_section_size) {
+                        Ok(hit) => hit,
+                        Err(e) => {
+                            self.reset_request_stream(stream_id);
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    false
+                };
+                if !tpl_hit && let Err(e) = self.qpack.decode_static_body_inline(&encoded_field_section[2..], &mut self.scratch, self.config.max_field_section_size) {
                     self.reset_request_stream(stream_id);
                     return Err(e);
                 }
                 if let Some((h, false)) = self.scratch.try_fast_request(&self.config.header_security) {
-                    if fin {
+                    if !fin
+                        && h.content_length.is_none_or(|cl| cl <= self.config.max_body)
+                        && let Some(slot) = prepared
+                    {
+                        self.streams.insert_prepared_fast(stream_id, slot, RequestStreamState::from_prechecked(h.content_length, self.config.max_body));
+                    } else if fin {
                         RequestStreamState::new(h.content_length, self.config.max_body, 0, 0).and_then(|s| s.finish_body())?;
                         self.inc_stat_1(7);
                     } else if is_idle {
@@ -4035,7 +3934,9 @@ impl H3Connection {
                     }
                     self.note_accepted_request_fast(stream_id);
                     self.record_fast_rx_stats::<6, 3>(encoded_field_section.len());
-                    self.scratch.mark_conn_request_ok();
+                    if !tpl_hit {
+                        self.scratch.mark_conn_request_ok();
+                    }
                     return Ok(H3Event::RequestHeaders { stream_id, head: H3RequestHead::from(h), fin, level });
                 }
                 let ev = self.finalize_decoded_headers(stream_id, 0, fin, level, false, true)?;
@@ -4049,38 +3950,6 @@ impl H3Connection {
     #[inline(always)]
     fn note_accepted_request_fast(&mut self, stream_id: u64) {
         self.max_received_stream_id_plus1 = self.max_received_stream_id_plus1.max(stream_id + 1);
-    }
-    #[inline(never)]
-    fn handle_request_headers_template_or_slow<'a>(&mut self, stream_id: u64, encoded_field_section: &[u8], fin: bool, level: EncryptionLevel, fast_ok: bool) -> Result<H3Event<'a>, H3Error> {
-        if fast_ok
-            && encoded_field_section.len() >= 2
-            && (encoded_field_section[0] | encoded_field_section[1]) == 0
-            && let Some(prepared) = self.streams.try_prepare_new_fast(stream_id, self.config.max_concurrent_streams as usize)
-            && match self.qpack.try_decode_static_template_inline(&encoded_field_section[2..], &mut self.scratch, self.config.max_field_section_size) {
-                Ok(hit) => hit,
-                Err(e) => {
-                    self.reset_request_stream(stream_id);
-                    return Err(e);
-                }
-            }
-            && let Some((h, false)) = self.scratch.try_fast_request(&self.config.header_security)
-        {
-            if !fin && h.content_length.is_none_or(|cl| cl <= self.config.max_body) {
-                self.streams.insert_prepared_fast(stream_id, prepared, RequestStreamState::from_prechecked(h.content_length, self.config.max_body));
-            } else {
-                let st = RequestStreamState::new(h.content_length, self.config.max_body, 0, 0)?;
-                if fin {
-                    st.finish_body()?;
-                    self.inc_stat_1(7);
-                } else {
-                    self.streams.insert_prepared_fast(stream_id, prepared, st);
-                }
-            }
-            self.note_accepted_request_fast(stream_id);
-            self.record_fast_rx_stats::<6, 3>(encoded_field_section.len());
-            return Ok(H3Event::RequestHeaders { stream_id, head: H3RequestHead::from(h), fin, level });
-        }
-        self.handle_request_headers_slow(stream_id, encoded_field_section, fin, level)
     }
     #[inline(always)]
     fn handle_request_headers<'a, const KNOWN_ONE_RTT: bool>(&mut self, stream_id: u64, encoded_field_section: &[u8], fin: bool, level: EncryptionLevel) -> Result<H3Event<'a>, H3Error> {
@@ -4099,7 +3968,7 @@ impl H3Connection {
                 return Ok(H3Event::RequestHeaders { stream_id, head: H3RequestHead::from(head), fin: true, level });
             }
         }
-        self.handle_request_headers_template_or_slow(stream_id, encoded_field_section, fin, level, fast_ok)
+        self.handle_request_headers_slow(stream_id, encoded_field_section, fin, level, fast_ok)
     }
     #[cold]
     #[inline(never)]
@@ -4202,11 +4071,8 @@ impl H3Connection {
     fn handle_request_data_slow(&mut self, stream_id: u64, data: &[u8], fin: bool) -> Result<(), H3Error> {
         if data.is_empty() && !fin {
             self.note_control_frame()?;
-        } else if self.control_frame_streak > 0 && data.len() >= 64 {
-            self.control_frame_streak = self.control_frame_streak.saturating_sub((data.len() >> 6).min(u32::MAX as usize) as u32);
-            if self.control_frame_streak == 0 {
-                self.fast_flags &= !FAST_HAS_STREAK;
-            }
+        } else {
+            self.decay_control_streak(data.len());
         }
         let Some(entry) = self.streams.get_mut(stream_id) else { return Err(H3Error::FrameUnexpected) };
         let had_pending_trl = (entry.flags & ST_TRAILERS_PEND) != 0;
@@ -4287,19 +4153,11 @@ impl<'a> OutboundVal<'a, '_> {
         Ok(())
     }
     #[inline(always)]
-    fn check_body_len(&self, expected_body: Option<u64>, is_info: bool) -> Result<(), H3Error> {
-        Self::check_body_len_raw(self.check_body, self.body_len, self.fin, expected_body, is_info)
-    }
-    #[inline(always)]
     fn finish_response_raw(req_m: RequestMethod, (check_body, body_len, fin): (bool, usize, bool), c: u16, cl_opt: Option<u64>, merged_prio: Option<H3Priority>) -> Result<OutboundChecked<'a>, H3Error> {
         bail_if!((c < 200 || c == 204 || (req_m == RequestMethod::Connect && (200..300).contains(&c))) && cl_opt.is_some(), H3Error::HeaderSecurity(SecureError::UnexpectedBody));
         let (is_info, expected_body) = ((100..200).contains(&c), expected_response_body_len(c, cl_opt, req_m));
         Self::check_body_len_raw(check_body, body_len, fin, expected_body, is_info)?;
         Ok(OutboundChecked { expected_body, is_info, is_2xx: (200..300).contains(&c), merged_prio, ..OutboundChecked::default() })
-    }
-    #[inline]
-    fn finish_response(&self, c: u16, cl_opt: Option<u64>, merged_prio: Option<H3Priority>) -> Result<OutboundChecked<'a>, H3Error> {
-        Self::finish_response_raw(self.req_m, (self.check_body, self.body_len, self.fin), c, cl_opt, merged_prio)
     }
     #[inline(always)]
     fn check_cached_raw(
@@ -4421,12 +4279,12 @@ impl<'a> OutboundValidator<'a> for OutboundVal<'a, '_> {
             return Ok(Some((base_meta, OutboundChecked::default())));
         }
         if self.is_client_req {
-            self.check_body_len(summary.content_length, false)?;
+            Self::check_body_len_raw(self.check_body, self.body_len, self.fin, summary.content_length, false)?;
             return Ok(Some((base_meta, OutboundChecked { method: summary.method, expected_body: summary.content_length, is_get_or_head: cm.is_get_or_head, ..OutboundChecked::default() })));
         }
         let Some(c) = summary.status else {
             return Ok(None);
         };
-        self.finish_response(c, summary.content_length, self.prio_updated.then_some(self.prio).flatten()).map(|out| Some((base_meta, out)))
+        Self::finish_response_raw(self.req_m, (self.check_body, self.body_len, self.fin), c, summary.content_length, self.prio_updated.then_some(self.prio).flatten()).map(|out| Some((base_meta, out)))
     }
 }
