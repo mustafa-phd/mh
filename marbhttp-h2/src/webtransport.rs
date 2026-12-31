@@ -283,13 +283,13 @@ fn parse_origin_tuple(raw: &[u8]) -> Result<OriginTuple<'_>, H2Error> {
 
 /// Server-side WebTransport-over-HTTP/2 Extended `CONNECT` request validator.
 ///
-/// Validates `:method = CONNECT`, `:protocol = webtransport`, non-empty `:scheme`, valid non-empty `:authority`,
+/// Validates `:method = CONNECT`, `:protocol = webtransport`, `:scheme` (`https` or `http`), valid non-empty `:authority`,
 /// and non-empty `:path`, enforces `origin_policy` against the `Origin` header (rejecting duplicate `Origin`
 /// headers with [`H2Error::InvalidHeaderValue`] and disallowed origins with [`H2Error::StreamProtocolError`]),
 /// and negotiates an optional subprotocol from `WT-Available-Protocols` via [`negotiate_wt_protocol`].
 pub fn parse_webtransport_request<'a, 'b>(head: &H2RequestHead, scratch: &'a HeaderBlockScratch, origin_policy: OriginPolicy<'_>, supported_protocols: &[&'b [u8]]) -> Result<WebTransportRequest<'a, 'b>, H2Error> {
     ensure!(head.method(scratch) == b"CONNECT" && head.protocol(scratch) == Some(PROTOCOL_WEBTRANSPORT), H2Error::InvalidPseudoHeader);
-    let scheme = head.scheme(scratch).filter(|s| !s.is_empty()).ok_or(H2Error::InvalidPseudoHeader)?;
+    let scheme = head.scheme(scratch).filter(|s| matches!(*s, b"https" | b"http")).ok_or(H2Error::InvalidPseudoHeader)?;
     let authority = head.authority(scratch).filter(|a| !a.is_empty()).ok_or(H2Error::InvalidPseudoHeader)?;
     let path = head.path(scratch).filter(|p| !p.is_empty()).ok_or(H2Error::InvalidPseudoHeader)?;
     let parsed_auth = parse_authority_bytes(authority).map_err(|_| H2Error::InvalidPseudoHeader)?;
@@ -973,11 +973,21 @@ impl WebTransportSession {
         Ok(w)
     }
 
-    /// Transactionally encodes a `WT_STOP_SENDING` capsule into `out`.
+    /// Transactionally encodes a `WT_STOP_SENDING` capsule into `out` and marks the local receive side closed, reclaiming the stream entry once both sides are closed.
     pub fn send_stop_sending_capsule<S: ByteSink + ?Sized>(&mut self, stream_id: u64, error_code: u64, out: &mut S) -> Result<usize, H2Error> {
         self.ensure_open()?;
         self.ensure_stream_dir(stream_id, self.can_receive_on(stream_id))?;
-        encode_wt_capsule(&WtCapsule::StopSending { stream_id, error_code }, out)
+        self.check_stream_id_bounds(stream_id)?;
+        let w = encode_wt_capsule(&WtCapsule::StopSending { stream_id, error_code }, out)?;
+        if let Some(e) = self.streams.get_mut(stream_id) {
+            if e.recv_reset.is_none() {
+                (e.recv_reset, e.recv_fin) = (Some(error_code), true);
+            }
+            let _ = self.reclaim_if_closed(stream_id);
+        } else if !self.is_local_stream(stream_id) && !self.is_peer_stream_closed(stream_id) && !wt_stream_is_bidi(stream_id) {
+            let _ = self.mark_peer_stream_closed(stream_id);
+        }
+        Ok(w)
     }
 
     /// Advances the local session-level receive data limit and encodes a `WT_MAX_DATA` capsule into `out`.

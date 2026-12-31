@@ -223,6 +223,28 @@ impl H2Connection {
         Ok(())
     }
 
+    /// Feeds incremental `DATA` bytes from a WebTransport Extended CONNECT stream into its bounded RFC 9297 [`CapsuleReader`], decoding and applying each WebTransport capsule to `session` and invoking `on_capsule`.
+    pub fn feed_wt_capsule_data<F: FnMut(crate::webtransport::WtCapsule<'_>)>(
+        &mut self, stream_id: u32, session: &mut crate::webtransport::WebTransportSession, data: &[u8], end_stream: bool, mut on_capsule: F,
+    ) -> Result<(), H2Error> {
+        let mut wt_err = None;
+        self.feed_capsule_data(stream_id, data, end_stream, |ev, _| {
+            if wt_err.is_some() {
+                return;
+            }
+            if let H2Event::Capsule { capsule, .. } = ev {
+                match session.feed_h2_capsule(&capsule) {
+                    Ok(wt) => on_capsule(wt),
+                    Err(e) => wt_err = Some(e),
+                }
+            }
+        })?;
+        if let Some(err) = wt_err {
+            return Err(self.record_stream_error(stream_id, err));
+        }
+        Ok(())
+    }
+
     #[cold]
     #[inline(never)]
     fn emit_pending_reply(&mut self, reply: PendingReply, queued: bool, out: &mut dyn ByteSink) -> Result<usize, H2Error> {

@@ -173,6 +173,7 @@ define_h2_config! {
     role: H2Role = H2Role::Server, with_role(v) = v, "Connection endpoint role (`Server` or `Client`).";
     enable_push: bool = false, with_enable_push(v) = v, "Opt-in RFC 9113 §8.4 HTTP/2 Server Push (`false` by default for security: clients advertise `SETTINGS_ENABLE_PUSH = 0` and servers reject `send_push_promise`).";
     enable_connect_protocol: bool = false, with_enable_connect_protocol(v) = v, "Whether to advertise RFC 8441 `SETTINGS_ENABLE_CONNECT_PROTOCOL`.";
+    wt_max_sessions: u32 = 0, with_wt_max_sessions(v) = v, "Maximum concurrent WebTransport-over-HTTP/2 sessions (`SETTINGS_WT_MAX_SESSIONS`, `0x2b60`; `0` disables advertisement, non-zero automatically enables `enable_connect_protocol`).";
     no_rfc7540_priorities: bool = false, with_no_rfc7540_priorities(v) = v, "Whether to advertise RFC 9218 `SETTINGS_NO_RFC7540_PRIORITIES`.";
     require_preface: bool = false, with_require_preface(v) = v, "Enforce RFC 9113 §3.4 client connection preface and mandatory initial `SETTINGS` frame.";
     bdp_auto_tune_stream_window: bool = false, with_bdp_auto_tune_stream_window(v) = v, "Whether [`H2Connection::on_bdp_ping_ack`] also scales local `SETTINGS_INITIAL_WINDOW_SIZE`.";
@@ -301,7 +302,7 @@ const MAX_PENDING_EOF_CAPSULES: usize = 64;
 const MAX_REMOTE_EXTENSION_SETTINGS: usize = 32;
 pub(crate) const DEFAULT_MAX_SETTINGS_ENTRIES: usize = 64;
 pub(crate) const MAX_SETTINGS_ENTRIES_LIMIT: usize = 4_096;
-pub(crate) const MAX_LOCAL_SETTINGS_COUNT: usize = 8;
+pub(crate) const MAX_LOCAL_SETTINGS_COUNT: usize = 14;
 pub(super) const IDLE_MIN_PING_INTERVAL_US: u64 = 7_200_000_000;
 pub(super) const DEFAULT_PRE_ACK_MAX_CONCURRENT_STREAMS: u32 = 100;
 pub(crate) const DATA_FRAME_OVERHEAD_THRESHOLD: usize = 64;
@@ -423,6 +424,31 @@ impl CapsuleState {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PeerWtSettings {
+    pub(crate) max_sessions: Option<u32>,
+    pub(crate) initial_max_data: Option<u32>,
+    pub(crate) initial_max_stream_data_uni: Option<u32>,
+    pub(crate) initial_max_stream_data_bidi: Option<u32>,
+    pub(crate) initial_max_streams_uni: Option<u32>,
+    pub(crate) initial_max_streams_bidi: Option<u32>,
+}
+
+impl PeerWtSettings {
+    #[inline]
+    pub(crate) fn apply(&mut self, id: crate::frame::SettingId, value: u32) {
+        match id {
+            crate::frame::SettingId::WtMaxSessions => self.max_sessions = Some(value),
+            crate::frame::SettingId::WtInitialMaxData => self.initial_max_data = Some(value),
+            crate::frame::SettingId::WtInitialMaxStreamDataUni => self.initial_max_stream_data_uni = Some(value),
+            crate::frame::SettingId::WtInitialMaxStreamDataBidi => self.initial_max_stream_data_bidi = Some(value),
+            crate::frame::SettingId::WtInitialMaxStreamsUni => self.initial_max_streams_uni = Some(value),
+            crate::frame::SettingId::WtInitialMaxStreamsBidi => self.initial_max_streams_bidi = Some(value),
+            _ => {}
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ColdQueues {
     pub(super) pending_priorities: IntMap<StreamPriority>,
@@ -464,6 +490,8 @@ pub(crate) struct ColdQueues {
     pub(crate) timers: Option<Box<TimerState>>,
     pub(super) ext: Option<Box<ExtState>>,
     pub(super) capsules: Option<Box<CapsuleState>>,
+    pub(super) local_wt_settings: Option<PeerWtSettings>,
+    pub(super) peer_wt_settings: Option<PeerWtSettings>,
 }
 impl ColdQueues {
     #[inline]
@@ -506,6 +534,11 @@ impl ColdQueues {
             ext.remote_ext_settings.insert(id as u64, value);
             ext.remote_ext_setting_ids.push(id);
         }
+    }
+    #[cold]
+    #[inline(never)]
+    pub(super) fn record_remote_wt_setting(&mut self, id: crate::frame::SettingId, value: u32) {
+        self.peer_wt_settings.get_or_insert_with(PeerWtSettings::default).apply(id, value);
     }
     #[inline]
     pub(super) fn record_window_unblocked(&mut self, sid: u32, cap: usize) {
@@ -827,6 +860,15 @@ impl H2Connection {
             }
         }
     }
+    #[inline(always)]
+    fn config_enc_cap_and_flags(c: &H2Config) -> (usize, u16) {
+        let enc_cap = c.encoder_header_table_size.unwrap_or(c.header_table_size);
+        let flags = (u16::from(!c.require_preface) * F_FAST_READY)
+            | (u16::from(c.initial_connection_window_size == DEFAULT_INITIAL_WINDOW_SIZE) * F_CONN_WIN_ANNOUNCED)
+            | (u16::from(c.role == H2Role::Server) * F_SERVER)
+            | (u16::from(c.recombine_cookies) * F_RECOMBINE_COOKIES);
+        (enc_cap, flags)
+    }
     #[inline]
     pub(crate) fn normalize_config_in_place(c: &mut H2Config) -> (usize, u16) {
         c.max_frame_size = c.max_frame_size.clamp(MIN_MAX_FRAME_SIZE, MAX_MAX_FRAME_SIZE);
@@ -836,14 +878,12 @@ impl H2Connection {
         c.initial_connection_window_size = c.initial_connection_window_size.clamp(DEFAULT_INITIAL_WINDOW_SIZE, MAX_WINDOW_SIZE);
         c.window_update_threshold = c.window_update_threshold.min(MAX_WINDOW_SIZE);
         c.bdp_max_window_size = c.bdp_max_window_size.min(MAX_WINDOW_SIZE);
+        if c.wt_max_sessions > 0 {
+            c.enable_connect_protocol = true;
+        }
         c.header_security.allow_extended_connect = c.enable_connect_protocol;
         c.outbound_padding = c.outbound_padding.normalize();
-        let enc_cap = c.encoder_header_table_size.unwrap_or(c.header_table_size);
-        let flags = (u16::from(!c.require_preface) * F_FAST_READY)
-            | (u16::from(c.initial_connection_window_size == DEFAULT_INITIAL_WINDOW_SIZE) * F_CONN_WIN_ANNOUNCED)
-            | (u16::from(c.role == H2Role::Server) * F_SERVER)
-            | (u16::from(c.recombine_cookies) * F_RECOMBINE_COOKIES);
-        (enc_cap, flags)
+        Self::config_enc_cap_and_flags(c)
     }
     #[inline]
     pub(crate) fn normalize_config(mut config: H2Config) -> (H2Config, usize, u16) {
@@ -858,7 +898,12 @@ impl H2Connection {
         if clear_scratch {
             self.scratch.clear();
         }
-        (self.outbound, self.cold) = (None, None);
+        if self.outbound.is_some() {
+            self.outbound = None;
+        }
+        if self.cold.is_some() {
+            self.cold = None;
+        }
         self.streams.reset_for_upgrade(self.config.max_concurrent_streams);
         self.queues.reset();
         (self.last_remote_stream_id, self.last_local_stream_id, self.remote_open_streams, self.last_data_flow_len, self.last_consumed_frame_len, self.rst_stream_count) = (0, 0, 0, 0, 0, 0);
@@ -1414,6 +1459,113 @@ impl H2Connection {
         peer_no_rfc7540_priorities / remote_no_rfc7540_priorities: bool => self.has_flag(F_REM_NO_PRIO_SET) && self.has_flag(F_REM_NO_PRIO_VAL), "Returns whether the peer advertised RFC 9218 `SETTINGS_NO_RFC7540_PRIORITIES = 1`.";
         local_goaway_last_stream_id / local_goaway_id: Option<u32> => Self::goaway_opt(self.local_goaway_last_stream_id), "Returns the `last_stream_id` sent in our `GOAWAY` frame, if any.";
         remote_goaway_last_stream_id / remote_goaway_id / peer_goaway_last_stream_id / peer_goaway_id: Option<u32> => Self::goaway_opt(self.remote_goaway_last_stream_id), "Returns the `last_stream_id` received in a peer `GOAWAY` frame, if any.";
+    }
+
+    #[inline]
+    fn peer_wt_settings(&self) -> Option<PeerWtSettings> {
+        self.cold.as_deref().and_then(|c| c.peer_wt_settings)
+    }
+
+    /// Returns the peer's advertised `SETTINGS_WT_MAX_SESSIONS` (`0x2b60`), if received.
+    #[inline]
+    pub fn peer_wt_max_sessions(&self) -> Option<u32> {
+        self.peer_wt_settings().and_then(|w| w.max_sessions)
+    }
+
+    /// Returns the peer's advertised `SETTINGS_WT_INITIAL_MAX_DATA` (`0x2b61`), if received.
+    #[inline]
+    pub fn peer_wt_initial_max_data(&self) -> Option<u32> {
+        self.peer_wt_settings().and_then(|w| w.initial_max_data)
+    }
+
+    /// Returns the peer's advertised `SETTINGS_WT_INITIAL_MAX_STREAM_DATA_UNI` (`0x2b62`), if received.
+    #[inline]
+    pub fn peer_wt_initial_max_stream_data_uni(&self) -> Option<u32> {
+        self.peer_wt_settings().and_then(|w| w.initial_max_stream_data_uni)
+    }
+
+    /// Returns the peer's advertised `SETTINGS_WT_INITIAL_MAX_STREAM_DATA_BIDI` (`0x2b63`), if received.
+    #[inline]
+    pub fn peer_wt_initial_max_stream_data_bidi(&self) -> Option<u32> {
+        self.peer_wt_settings().and_then(|w| w.initial_max_stream_data_bidi)
+    }
+
+    /// Returns the peer's advertised `SETTINGS_WT_INITIAL_MAX_STREAMS_UNI` (`0x2b64`), if received.
+    #[inline]
+    pub fn peer_wt_initial_max_streams_uni(&self) -> Option<u32> {
+        self.peer_wt_settings().and_then(|w| w.initial_max_streams_uni)
+    }
+
+    /// Returns the peer's advertised `SETTINGS_WT_INITIAL_MAX_STREAMS_BIDI` (`0x2b65`), if received.
+    #[inline]
+    pub fn peer_wt_initial_max_streams_bidi(&self) -> Option<u32> {
+        self.peer_wt_settings().and_then(|w| w.initial_max_streams_bidi)
+    }
+
+    /// Returns `true` when both endpoints have negotiated RFC 8441 Extended `CONNECT` (`SETTINGS_ENABLE_CONNECT_PROTOCOL = 1`) and WebTransport-over-HTTP/2 (`SETTINGS_WT_MAX_SESSIONS > 0`).
+    #[inline]
+    pub fn webtransport_negotiated(&self) -> bool {
+        self.config.enable_connect_protocol && self.config.wt_max_sessions > 0 && self.peer_enable_connect_protocol() && self.peer_wt_max_sessions().is_some_and(|n| n > 0)
+    }
+
+    /// Configures optional local Draft-15 WebTransport-over-HTTP/2 initial flow-control and stream-limit `SETTINGS` (`0x2b61..=0x2b65`) to advertise in [`Self::send_local_settings`] and seed into [`Self::webtransport_session_config`].
+    pub fn set_local_wt_settings(&mut self, cfg: &crate::webtransport::WebTransportConfig) {
+        self.cold_mut().local_wt_settings = Some(PeerWtSettings {
+            max_sessions: (self.config.wt_max_sessions > 0).then_some(self.config.wt_max_sessions),
+            initial_max_data: Some(cfg.initial_max_data.min(u32::MAX as u64) as u32),
+            initial_max_stream_data_uni: Some(cfg.initial_max_stream_data_uni.min(u32::MAX as u64) as u32),
+            initial_max_stream_data_bidi: Some(cfg.initial_max_stream_data_bidi.min(u32::MAX as u64) as u32),
+            initial_max_streams_uni: Some(cfg.initial_max_streams_uni.min(u32::MAX as u64) as u32),
+            initial_max_streams_bidi: Some(cfg.initial_max_streams_bidi.min(u32::MAX as u64) as u32),
+        });
+    }
+
+    /// Builds a [`crate::webtransport::WebTransportConfig`] seeded from this connection's local WebTransport settings (if configured via [`Self::set_local_wt_settings`]) and the peer's advertised `SETTINGS_WT_INITIAL_*` parameters.
+    pub fn webtransport_session_config(&self) -> crate::webtransport::WebTransportConfig {
+        let mut cfg = crate::webtransport::WebTransportConfig::new();
+        if let Some(loc) = self.cold.as_deref().and_then(|c| c.local_wt_settings) {
+            if let Some(v) = loc.initial_max_data {
+                cfg = cfg.with_initial_max_data(v as u64);
+            }
+            if let Some(v) = loc.initial_max_stream_data_uni {
+                cfg = cfg.with_initial_max_stream_data_uni(v as u64);
+            }
+            if let Some(v) = loc.initial_max_stream_data_bidi {
+                cfg = cfg.with_initial_max_stream_data_bidi(v as u64);
+            }
+            if let Some(v) = loc.initial_max_streams_uni {
+                cfg = cfg.with_initial_max_streams_uni(v as u64);
+            }
+            if let Some(v) = loc.initial_max_streams_bidi {
+                cfg = cfg.with_initial_max_streams_bidi(v as u64);
+            }
+        }
+        if let Some(peer) = self.peer_wt_settings() {
+            if let Some(v) = peer.initial_max_data {
+                cfg = cfg.with_peer_initial_max_data(v as u64);
+            }
+            if let Some(v) = peer.initial_max_stream_data_uni {
+                cfg = cfg.with_peer_initial_max_stream_data_uni(v as u64);
+            }
+            if let Some(v) = peer.initial_max_stream_data_bidi {
+                cfg = cfg.with_peer_initial_max_stream_data_bidi(v as u64);
+            }
+            if let Some(v) = peer.initial_max_streams_uni {
+                cfg = cfg.with_peer_initial_max_streams_uni(v as u64);
+            }
+            if let Some(v) = peer.initial_max_streams_bidi {
+                cfg = cfg.with_peer_initial_max_streams_bidi(v as u64);
+            }
+        }
+        cfg
+    }
+
+    /// Creates a new [`crate::webtransport::WebTransportSession`] configured from the negotiated HTTP/2 WebTransport settings on this connection.
+    ///
+    /// Returns [`H2Error::ProtocolError`] if [`Self::webtransport_negotiated`] is `false`.
+    pub fn open_webtransport_session(&self) -> Result<crate::webtransport::WebTransportSession, H2Error> {
+        ensure!(self.webtransport_negotiated(), H2Error::ProtocolError);
+        Ok(crate::webtransport::WebTransportSession::with_seed(self.config.role, self.webtransport_session_config(), self.stream_hash_seed()))
     }
 
     #[cold]

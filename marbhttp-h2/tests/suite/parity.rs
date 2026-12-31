@@ -524,3 +524,81 @@ fn rfc9113_cookie_crumbling_and_recombination_e2e_and_helpers() {
     let comb_hm_cookies: Vec<(&[u8], bool)> = srv_comb.header_scratch().iter_with_never_indexed().filter(|(n, _, _)| *n == b"cookie").map(|(_, v, ni)| (v, ni)).collect();
     assert_eq!(comb_hm_cookies, vec![(b"sid=xyz; theme=dark".as_slice(), true)]);
 }
+
+#[test]
+fn send_data_vectored_segments_zero_copy_multiframe_and_partial() {
+    let mut cli = H2Connection::new_client(H2Config::new().with_max_send_frame_size(64));
+    let mut srv = H2Connection::new(H2Config::new().with_initial_window_size(100));
+    let mut s_wire = Vec::new();
+    srv.send_local_settings(&mut s_wire).unwrap();
+    cli.feed_frame(&s_wire).unwrap();
+
+    // 1. Full zero-copy vectored emission across disjoint chunks + empty chunks + multi-frame split.
+    let sid = send_req_sid(&mut cli, &mut srv, &post4(b"zc.test", b"/vec"), false);
+    let c0 = b"first-chunk-0123456789";
+    let c1 = [b'B'; 70]; // exceeds max_send_frame_size (64) -> splits into 64 + 6
+    let c2 = b"tail";
+    let chunks: [&[u8]; 4] = [c0.as_slice(), b"", &c1, c2.as_slice()];
+
+    let mut segs = Vec::new();
+    let wire_len = cli.send_data_vectored_segments(sid, &chunks, true, &mut segs).unwrap();
+    assert_eq!(segs.len(), 4);
+    assert_eq!(segs.iter().map(|s| s.wire_len()).sum::<usize>(), wire_len);
+    // Verify true zero-copy: payload segments point directly into caller slices.
+    assert_eq!(segs[0].payload_segment().as_ptr(), c0.as_ptr());
+    assert_eq!(segs[1].payload_segment().as_ptr(), c1.as_ptr());
+    assert_eq!(segs[2].payload_segment().as_ptr(), c1[64..].as_ptr());
+    assert_eq!(segs[3].payload_segment().as_ptr(), c2.as_ptr());
+    assert_eq!(cli.stream_state(sid), StreamState::HalfClosedLocal);
+
+    let mut wire = Vec::new();
+    marbhttp_h2::FrameSegments::for_each_batch_slice(&segs, |s| wire.extend_from_slice(s));
+    assert_eq!(wire.len(), wire_len);
+    let mut reassembled = Vec::new();
+    let mut saw_end = false;
+    feed_all(&mut srv, &wire, |ev| {
+        if let H2Event::Data { stream_id, data, end_stream } = ev {
+            assert_eq!(stream_id, sid);
+            reassembled.extend_from_slice(data);
+            saw_end |= end_stream;
+        }
+    });
+    assert!(saw_end);
+    let mut expected = Vec::new();
+    expected.extend_from_slice(c0);
+    expected.extend_from_slice(&c1);
+    expected.extend_from_slice(c2);
+    assert_eq!(reassembled, expected);
+
+    // 2. Partial zero-copy vectored emission truncates cleanly at send window and defers END_STREAM.
+    let mut cli2 = H2Connection::new_client(H2Config::new());
+    let mut srv2 = H2Connection::new(H2Config::new().with_initial_window_size(10));
+    s_wire.clear();
+    srv2.send_local_settings(&mut s_wire).unwrap();
+    cli2.feed_frame(&s_wire).unwrap();
+    let sid2 = send_req_sid(&mut cli2, &mut srv2, &post4(b"zc.test", b"/part"), false);
+    let p0 = b"abcd";
+    let p1 = b"efgh";
+    let p2 = b"ijkl";
+    segs.clear();
+    let (sent, wlen) = cli2.send_data_vectored_segments_partial(sid2, &[p0, p1, p2], true, &mut segs).unwrap();
+    assert_eq!((sent, cli2.stream_state(sid2)), (10, StreamState::Open));
+    assert_eq!(segs.len(), 3);
+    assert_eq!(segs[0].payload_segment(), b"abcd");
+    assert_eq!(segs[1].payload_segment(), b"efgh");
+    assert_eq!(segs[2].payload_segment(), b"ij");
+    assert_eq!(segs[2].payload_segment().as_ptr(), p2.as_ptr());
+    assert_eq!(wlen, 3 * 9 + 10);
+
+    // Window exhausted -> (0, 0) without pushing segments.
+    segs.clear();
+    assert_eq!(cli2.send_data_vectored_segments_partial(sid2, &[b"kl"], true, &mut segs), Ok((0, 0)));
+    assert!(segs.is_empty());
+
+    // Replenish window -> final 2 bytes sent with END_STREAM.
+    cli2.feed_frame(&wu_f(sid2, 10)).unwrap();
+    let (sent2, wlen2) = cli2.send_data_vectored_segments_partial(sid2, &[b"", &p2[2..]], true, &mut segs).unwrap();
+    assert_eq!((sent2, wlen2, cli2.stream_state(sid2)), (2, 11, StreamState::HalfClosedLocal));
+    assert_eq!(segs.len(), 1);
+    assert_eq!(segs[0].payload_segment().as_ptr(), p2[2..].as_ptr());
+}
