@@ -105,15 +105,37 @@ macro_rules! define_h2_config {
         impl H2Config {
             /// Creates a fail-closed HTTP/2 configuration with RFC 9113 defaults and DoS guards.
             ///
-            /// `header_security` defaults to `SecureConfig::new()` (`require_authority_or_host = false`)
-            /// to preserve compatibility with HTTP/2 requests that omit `:authority`/`host` for non-origin
-            /// or legacy cases. Use [`Self::strict`] to enforce `require_preface = true` and
-            /// `header_security.require_authority_or_host = true` (matching `marbhttp-h3`'s `H3Config::new()`).
+            /// Preserves `require_preface = false`, `allow_h2c_upgrade = true`, and
+            /// `header_security.require_authority_or_host = false` for backwards compatibility with
+            /// cleartext / framing-only callers. For production TLS servers and clients, prefer
+            /// [`Self::secure`] (or [`Self::strict`]), which enforces client preface + initial
+            /// `SETTINGS`, requires `:authority` / `host`, disables cleartext `h2c` upgrade, and
+            /// enables conservative timeout/DoS guards.
             pub const fn new() -> Self { Self { $($field: $default,)* } }
-            /// Creates a strict RFC 9113 §3.4/§3.5/§8.3.1 HTTP/2 configuration with `require_preface: true`
-            /// and `header_security` requiring `:authority` or `host` (`require_authority_or_host = true`),
-            /// matching `marbhttp-h3`'s `H3Config::new()` default.
-            pub const fn strict() -> Self { Self::new().with_require_preface(true).with_header_security(SecureConfig::new().with_require_authority_or_host(true)) }
+            /// Creates a hardened, secure-by-default production HTTP/2 configuration:
+            /// - `require_preface = true` (RFC 9113 §3.4/§3.5 client preface + initial `SETTINGS`)
+            /// - `header_security.require_authority_or_host = true` (strict `:authority` / `host` validation)
+            /// - `allow_h2c_upgrade = false` (rejects unrequested cleartext `h2c` upgrades; opt in with [`Self::with_h2c_upgrade`])
+            /// - `settings_ack_timeout_us = 10_000_000` (10s `SETTINGS` ACK timeout)
+            /// - `keep_alive_min_ping_interval_us = 300_000_000` (5m server `PING` strike interval)
+            /// - `graceful_shutdown_timeout_us = 5_000_000` (5s graceful `GOAWAY` fallback)
+            /// - `max_connection_idle_us = 300_000_000` (5m idle connection timeout)
+            pub const fn secure() -> Self {
+                Self::new()
+                    .with_require_preface(true)
+                    .with_header_security(SecureConfig::new().with_require_authority_or_host(true))
+                    .with_allow_h2c_upgrade(false)
+                    .with_settings_ack_timeout_us(10_000_000)
+                    .with_keep_alive_min_ping_interval_us(300_000_000)
+                    .with_graceful_shutdown_timeout_us(5_000_000)
+                    .with_max_connection_idle_us(300_000_000)
+            }
+            /// Creates a strict RFC 9113 §3.4/§3.5/§8.3.1 HTTP/2 configuration matching [`Self::secure`].
+            pub const fn strict() -> Self { Self::secure() }
+            /// Ergonomic alias for [`Self::with_allow_h2c_upgrade`] to explicitly opt in to cleartext `h2c` upgrades.
+            pub const fn with_h2c_upgrade(self, v: bool) -> Self { self.with_allow_h2c_upgrade(v) }
+            /// Explicitly opts out of strict client preface + initial `SETTINGS` enforcement (`require_preface = false`).
+            pub const fn with_lenient_preface(self) -> Self { self.with_require_preface(false) }
             $(#[doc = $doc] pub const fn $setter(mut self, $arg: $ty) -> Self { self.$field = $val; self })*
         }
         impl Default for H2Config { fn default() -> Self { Self::new() } }

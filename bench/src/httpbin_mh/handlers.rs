@@ -12,14 +12,14 @@ use marbhttp_header_secure::cookie::parse_cookies;
 use marbhttp_header_secure::{canonical_reason, SecureOutcome};
 
 use super::assets;
-use super::json::{parse_json, write_json_str, write_json_val, write_kv_map, write_str_map};
+use super::json::{write_json_str, write_kv_map, write_pretty_json, write_str_map};
 use super::mt19937::{generate_hex32, generate_uuid_v4, next_entropy_u64, Mt19937};
 use super::parity::{
     accepts_any_type, caller_may_not_set, contains_header_ctl, content_type_refusal, cookie_attribute_name, cookie_domain_error, cookie_input_error, encode_location_uri, escape_html, format_py_g, format_set_cookie,
     is_env_cookie, is_env_header, is_inert_media_type, is_true_param, is_valid_cookie_name, is_valid_header_name, is_valid_uri_scheme, parse_cookie_attributes, parse_integer, parse_seconds, prefers_json,
     redirect_allowed, request_cookie_host, servable_status, set_cookie_error, status_phrase, unsafe_redirect_target, uri_to_iri_part, whole_milliseconds, CookieAttrs, STATUS_REFUSAL,
 };
-use super::ConnState;
+use super::{return_large_buf, take_large_buf, ConnState, MAX_IDLE_BUF_CAP};
 
 /// Non-blocking action returned by [`dispatch`] for the event loop to execute.
 #[derive(Debug, Clone)]
@@ -370,7 +370,7 @@ fn handle_dump_request(state: &mut ConnState, ctx: &ReqCtx<'_>) -> DispatchActio
     let body_len = state.json_buf.len();
     write_response_head(state, ctx, 200, "text/plain; charset=utf-8", Some(body_len), &[]);
     if !ctx.is_head {
-        state.resp_buf.extend_from_slice(&state.json_buf);
+        append_resp_body(&mut state.resp_buf, &state.json_buf);
     }
     DispatchAction::Respond { keep_alive: ctx.keep_alive }
 }
@@ -451,27 +451,28 @@ fn write_body_echo_json(state: &mut ConnState, ctx: &ReqCtx<'_>, include_json: b
     let url = build_url(state, ctx);
     let args = parse_query_params(ctx.query(&state.read_buf));
     let hdrs = collect_sorted_headers(state, ctx);
-    let ct = state.req.get_header(&state.read_buf, b"Content-Type").and_then(|b| std::str::from_utf8(b).ok()).unwrap_or("").to_owned();
+    let ct_bytes = state.req.get_header(&state.read_buf, b"Content-Type").unwrap_or(b"");
 
     let mut form: Vec<(String, Vec<String>)> = Vec::new();
     let mut files: Vec<(String, Vec<String>)> = Vec::new();
     let mut data_str: Option<String> = None;
     let mut parse_as_json = false;
+    let mut body_utf8: Option<&str> = None;
 
-    let ct_lower = ct.to_ascii_lowercase();
-    if ct_lower.starts_with("application/x-www-form-urlencoded") {
+    if starts_with_ignore_ascii_case(ct_bytes, b"application/x-www-form-urlencoded") {
         if let Ok(s) = std::str::from_utf8(&state.body_buf) {
             form = parse_query_params(s);
         }
         data_str = Some(String::new());
-    } else if ct_lower.starts_with("multipart/form-data") {
-        if let Ok(boundary) = extract_multipart_boundary(ct.as_bytes(), 70) {
+    } else if starts_with_ignore_ascii_case(ct_bytes, b"multipart/form-data") {
+        if let Ok(boundary) = extract_multipart_boundary(ct_bytes, 70) {
             parse_multipart_body(&state.body_buf, boundary, &mut form, &mut files);
         }
         data_str = Some(String::new());
     } else if !state.body_buf.is_empty() {
         match std::str::from_utf8(&state.body_buf) {
-            Ok(_) => {
+            Ok(s) => {
+                body_utf8 = Some(s);
                 parse_as_json = true;
             }
             Err(_) => {
@@ -484,13 +485,25 @@ fn write_body_echo_json(state: &mut ConnState, ctx: &ReqCtx<'_>, include_json: b
         data_str = Some(String::new());
     }
 
+    // Pre-size `json_buf` once for large bodies (borrowing a warm buffer from the shared pool)
+    // to eliminate intermediate reallocations during escaping and pretty-printing.
+    let est_cap = if body_utf8.is_some() && include_json { state.body_buf.len().saturating_mul(4).saturating_add(1024) } else { state.body_buf.len().saturating_add(1024) };
+    if est_cap > state.json_buf.capacity() {
+        if est_cap > MAX_IDLE_BUF_CAP {
+            let old = std::mem::replace(&mut state.json_buf, take_large_buf(est_cap));
+            return_large_buf(old);
+        } else {
+            state.json_buf.reserve(est_cap);
+        }
+    }
+
     state.json_buf.clear();
     state.json_buf.extend_from_slice(b"{\n  \"args\": ");
     write_kv_map(&mut state.json_buf, &args, 1);
     state.json_buf.extend_from_slice(b",\n  \"data\": ");
     if let Some(ref d) = data_str {
         write_json_str(&mut state.json_buf, d);
-    } else if let Ok(s) = std::str::from_utf8(&state.body_buf) {
+    } else if let Some(s) = body_utf8 {
         write_json_str(&mut state.json_buf, s);
     } else {
         state.json_buf.extend_from_slice(b"\"\"");
@@ -504,10 +517,8 @@ fn write_body_echo_json(state: &mut ConnState, ctx: &ReqCtx<'_>, include_json: b
     if include_json {
         state.json_buf.extend_from_slice(b",\n  \"json\": ");
         if parse_as_json {
-            if let Ok(s) = std::str::from_utf8(&state.body_buf) {
-                if let Some(mut val) = parse_json(s) {
-                    write_json_val(&mut state.json_buf, &mut val, 1);
-                } else {
+            if let Some(s) = body_utf8 {
+                if !write_pretty_json(&mut state.json_buf, s, 1) {
                     state.json_buf.extend_from_slice(b"null");
                 }
             } else {
@@ -526,6 +537,11 @@ fn write_body_echo_json(state: &mut ConnState, ctx: &ReqCtx<'_>, include_json: b
     state.json_buf.extend_from_slice(b",\n  \"url\": ");
     write_json_str(&mut state.json_buf, &url);
     state.json_buf.extend_from_slice(b"\n}\n");
+}
+
+#[inline]
+fn starts_with_ignore_ascii_case(haystack: &[u8], prefix: &[u8]) -> bool {
+    haystack.len() >= prefix.len() && haystack[..prefix.len()].eq_ignore_ascii_case(prefix)
 }
 
 // ---------- Compression Handlers (Real marbhttp_body Codecs) ----------
@@ -1824,7 +1840,7 @@ fn send_json_buf(state: &mut ConnState, ctx: &ReqCtx<'_>, status: u16, extra: &[
     let body_len = state.json_buf.len();
     write_response_head(state, ctx, status, "application/json", Some(body_len), extra);
     if !ctx.is_head {
-        state.resp_buf.extend_from_slice(&state.json_buf);
+        append_resp_body(&mut state.resp_buf, &state.json_buf);
     }
     DispatchAction::Respond { keep_alive: ctx.keep_alive }
 }
@@ -1832,7 +1848,7 @@ fn send_json_buf(state: &mut ConnState, ctx: &ReqCtx<'_>, status: u16, extra: &[
 fn send_simple(state: &mut ConnState, ctx: &ReqCtx<'_>, status: u16, content_type: &str, body: &[u8], extra: &[(&str, &str)]) -> DispatchAction {
     write_response_head(state, ctx, status, content_type, Some(body.len()), extra);
     if !ctx.is_head {
-        state.resp_buf.extend_from_slice(body);
+        append_resp_body(&mut state.resp_buf, body);
     }
     DispatchAction::Respond { keep_alive: ctx.keep_alive }
 }
@@ -1918,6 +1934,23 @@ fn write_response_head(state: &mut ConnState, ctx: &ReqCtx<'_>, status: u16, con
         out.extend_from_slice(b"\r\n");
     }
     out.extend_from_slice(b"\r\n");
+}
+
+#[inline]
+fn append_resp_body(resp_buf: &mut Vec<u8>, body: &[u8]) {
+    if body.is_empty() {
+        return;
+    }
+    let needed = resp_buf.len().saturating_add(body.len());
+    if needed > resp_buf.capacity() && needed > MAX_IDLE_BUF_CAP {
+        let mut large = take_large_buf(needed);
+        large.extend_from_slice(resp_buf);
+        large.extend_from_slice(body);
+        let old = std::mem::replace(resp_buf, large);
+        return_large_buf(old);
+    } else {
+        resp_buf.extend_from_slice(body);
+    }
 }
 
 fn status_reason(code: u16) -> &'static str {

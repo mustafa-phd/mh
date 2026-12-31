@@ -943,66 +943,66 @@ struct OneshotLz77State {
 
 #[cfg(feature = "alloc")]
 #[inline]
-fn oneshot_lz77_scan_window<const MAX_MISS_SHIFT: usize, const CHECK_REP0: bool>(
-    input: &[u8], base: usize, scan_end: usize, st: &mut OneshotLz77State, htab: &mut [u16; 1024], on_match: &mut impl FnMut(usize, usize, usize, usize) -> usize,
+fn oneshot_lz77_scan_window<const MAX_MISS_SHIFT: usize, const CHECK_REP0: bool, const ZERO_BASE: bool>(
+    input: &[u8], base: usize, scan_end: usize, gen_base: u16, st: &mut OneshotLz77State, htab: &mut [u16; 1024], on_match: &mut impl FnMut(usize, usize, usize, usize) -> usize,
 ) {
     let end = input.len();
-    let mut misses = 0usize;
-    while st.pos < scan_end && st.pos + 4 <= end {
-        let pos = st.pos;
+    let (mut pos, mut anchor, mut r0, mut matched_bytes, mut misses) = (st.pos, st.anchor, st.r0, st.matched_bytes, 0usize);
+    while (ZERO_BASE || pos < scan_end) && pos + 4 <= end {
         let v = u32::from_le_bytes([input[pos], input[pos + 1], input[pos + 2], input[pos + 3]]);
         let h = (v.wrapping_mul(0x1e35_a7bd) >> 22) as usize;
         let prev_slot = htab[h];
-        let rel = pos - base;
-        htab[h] = (rel + 1) as u16;
+        let rel = if ZERO_BASE { pos as u16 } else { (pos - base) as u16 };
+        htab[h] = gen_base + rel;
 
         let mut best = (0usize, 0usize);
-        if CHECK_REP0 && st.r0 > 0 && pos >= st.r0 {
-            let rp = pos - st.r0;
+        if CHECK_REP0 && r0 > 0 && pos >= r0 {
+            let rp = pos - r0;
             if input[rp] == input[pos] && input[rp + 1] == input[pos + 1] && input[rp + 2] == input[pos + 2] {
-                best = (match_len_u64(input, rp, pos, 3, end - pos), st.r0);
+                best = (match_len_u64(input, rp, pos, 3, end - pos), r0);
             }
         }
-        if best.0 < 32 && prev_slot != 0 {
-            let cp = base + usize::from(prev_slot - 1);
-            let dist = pos - cp;
-            if dist > 0 && input[cp] == input[pos] && input[cp + 1] == input[pos + 1] && input[cp + 2] == input[pos + 2] && input[cp + 3] == input[pos + 3] {
+        if best.0 < 32 {
+            let cp = if ZERO_BASE { usize::from(prev_slot.wrapping_sub(gen_base)) } else { base.wrapping_add(usize::from(prev_slot.wrapping_sub(gen_base))) };
+            if cp < pos && input[cp] == input[pos] && input[cp + 1] == input[pos + 1] && input[cp + 2] == input[pos + 2] && input[cp + 3] == input[pos + 3] {
                 let ml = match_len_u64(input, cp, pos, 4, end - pos);
                 if ml > best.0 {
-                    best = (ml, dist);
+                    best = (ml, pos - cp);
                 }
             }
         }
         let (best_len, best_dist) = best;
-        if best_len >= 4 || (CHECK_REP0 && best_len >= 3 && best_dist == st.r0) {
+        if best_len >= 4 || (CHECK_REP0 && best_len >= 3 && best_dist == r0) {
             misses = 0;
-            st.matched_bytes += best_len;
-            st.r0 = on_match(st.anchor, pos, best_len, best_dist);
+            matched_bytes += best_len;
+            r0 = on_match(anchor, pos, best_len, best_dist);
             if pos + 2 + 4 <= end {
                 let v1 = u32::from_le_bytes([input[pos + 1], input[pos + 2], input[pos + 3], input[pos + 4]]);
-                htab[(v1.wrapping_mul(0x1e35_a7bd) >> 22) as usize] = (rel + 2) as u16;
+                htab[(v1.wrapping_mul(0x1e35_a7bd) >> 22) as usize] = gen_base + rel + 1;
             }
-            st.pos = pos + best_len;
-            st.anchor = st.pos;
+            pos += best_len;
+            anchor = pos;
         } else {
             misses += 1;
-            st.pos = pos + 1 + (misses >> 5).min(MAX_MISS_SHIFT);
+            pos = pos + 1 + (misses >> 5).min(MAX_MISS_SHIFT);
         }
     }
+    (st.pos, st.anchor, st.r0, st.matched_bytes) = (pos, anchor, r0, matched_bytes);
 }
 
 #[cfg(feature = "alloc")]
 #[cold]
 #[inline(never)]
-fn oneshot_lz77_scan_chunked<const MAX_MISS_SHIFT: usize, const CHECK_REP0: bool>(input: &[u8], initial_rep0: usize, mut on_match: impl FnMut(usize, usize, usize, usize) -> usize) -> (usize, usize) {
-    let mut htab = [0u16; 1024];
+fn oneshot_lz77_scan_chunked<const MAX_MISS_SHIFT: usize, const CHECK_REP0: bool>(
+    input: &[u8], initial_rep0: usize, htab: &mut [u16; 1024], mut on_match: impl FnMut(usize, usize, usize, usize) -> usize,
+) -> (usize, usize) {
     let mut st = OneshotLz77State { pos: 0, anchor: 0, r0: initial_rep0, matched_bytes: 0 };
     let end = input.len();
     while st.pos + 4 <= end {
         let base = st.pos;
         let scan_end = base.saturating_add(ONESHOT_LZ77_MAX_U16_LEN).min(end);
         htab.fill(0);
-        oneshot_lz77_scan_window::<MAX_MISS_SHIFT, CHECK_REP0>(input, base, scan_end, &mut st, &mut htab, &mut on_match);
+        oneshot_lz77_scan_window::<MAX_MISS_SHIFT, CHECK_REP0, false>(input, base, scan_end, 1, &mut st, htab, &mut on_match);
     }
     (st.anchor, st.matched_bytes)
 }
@@ -1010,14 +1010,57 @@ fn oneshot_lz77_scan_chunked<const MAX_MISS_SHIFT: usize, const CHECK_REP0: bool
 #[cfg(feature = "alloc")]
 #[inline(always)]
 pub(crate) fn oneshot_lz77_scan<const MAX_MISS_SHIFT: usize, const CHECK_REP0: bool>(input: &[u8], initial_rep0: usize, mut on_match: impl FnMut(usize, usize, usize, usize) -> usize) -> (usize, usize) {
-    if input.len() > ONESHOT_LZ77_MAX_U16_LEN {
-        return oneshot_lz77_scan_chunked::<MAX_MISS_SHIFT, CHECK_REP0>(input, initial_rep0, on_match);
-    }
-    // Compact 2 KiB stack hash table avoids allocating large streaming hash chains on fresh oneshot calls.
     let mut htab = [0u16; 1024];
+    if input.len() > ONESHOT_LZ77_MAX_U16_LEN {
+        return oneshot_lz77_scan_chunked::<MAX_MISS_SHIFT, CHECK_REP0>(input, initial_rep0, &mut htab, on_match);
+    }
     let mut st = OneshotLz77State { pos: 0, anchor: 0, r0: initial_rep0, matched_bytes: 0 };
-    oneshot_lz77_scan_window::<MAX_MISS_SHIFT, CHECK_REP0>(input, 0, input.len(), &mut st, &mut htab, &mut on_match);
+    oneshot_lz77_scan_window::<MAX_MISS_SHIFT, CHECK_REP0, true>(input, 0, input.len(), 1, &mut st, &mut htab, &mut on_match);
     (st.anchor, st.matched_bytes)
+}
+
+#[cfg(feature = "alloc")]
+#[derive(Clone, Debug)]
+pub(crate) struct OneshotHtab {
+    slots: [u16; 1024],
+    base: u16,
+}
+
+#[cfg(feature = "alloc")]
+impl OneshotHtab {
+    #[inline(always)]
+    pub(crate) const fn new() -> Self {
+        Self { slots: [0u16; 1024], base: 1 }
+    }
+
+    #[inline(always)]
+    pub(crate) fn scan<const MAX_MISS_SHIFT: usize, const CHECK_REP0: bool>(&mut self, input: &[u8], initial_rep0: usize, mut on_match: impl FnMut(usize, usize, usize, usize) -> usize) -> (usize, usize) {
+        let end = input.len();
+        if end < 4 {
+            return (0, 0);
+        }
+        if end > ONESHOT_LZ77_MAX_U16_LEN {
+            let res = oneshot_lz77_scan_chunked::<MAX_MISS_SHIFT, CHECK_REP0>(input, initial_rep0, &mut self.slots, on_match);
+            self.base = u16::MAX;
+            return res;
+        }
+        let advance = (end as u16).saturating_add(1);
+        let gen_base = match self.base.checked_add(advance) {
+            Some(next) if next < u16::MAX => {
+                let cur = self.base;
+                self.base = next;
+                cur
+            }
+            _ => {
+                self.slots.fill(0);
+                self.base = 1u16.saturating_add(advance);
+                1
+            }
+        };
+        let mut st = OneshotLz77State { pos: 0, anchor: 0, r0: initial_rep0, matched_bytes: 0 };
+        oneshot_lz77_scan_window::<MAX_MISS_SHIFT, CHECK_REP0, true>(input, 0, end, gen_base, &mut st, &mut self.slots, &mut on_match);
+        (st.anchor, st.matched_bytes)
+    }
 }
 
 #[cfg(feature = "alloc")]
@@ -1705,7 +1748,44 @@ mod inflate {
     const FIXED_LIT_BITS: usize = 9;
     const FIXED_LIT_SIZE: usize = 1 << FIXED_LIT_BITS;
     const FIXED_LIT_MASK: u64 = (FIXED_LIT_SIZE as u64) - 1;
-    const SUB_FLAG: u16 = 0x8000;
+    const SUB_FLAG: u32 = 1u32 << 31;
+    const TAG_EOB: u32 = 1u32 << 28;
+    const TAG_LEN: u32 = 2u32 << 28;
+    const TAG_INV: u32 = 3u32 << 28;
+    const TAG_MASK: u32 = 3u32 << 28;
+    const DIST_INV_FLAG: u32 = 1u32 << 15;
+
+    #[inline(always)]
+    const fn pack_lit_entry(sym: usize, len: usize) -> u32 {
+        if sym < 256 {
+            ((sym as u32) << 16) | (len as u32)
+        } else if sym == 256 {
+            TAG_EOB | (len as u32)
+        } else if sym <= 285 {
+            let idx = sym - 257;
+            TAG_LEN | ((LEN_BASE[idx] as u32) << 16) | ((LEN_EXTRA[idx] as u32) << 8) | (len as u32)
+        } else {
+            TAG_INV | (len as u32)
+        }
+    }
+
+    #[inline(always)]
+    const fn pack_dist_entry(sym: usize, len: usize) -> u32 {
+        if sym < 30 {
+            ((DIST_BASE[sym] as u32) << 16) | ((DIST_EXTRA[sym] as u32) << 8) | (len as u32)
+        } else {
+            DIST_INV_FLAG | (len as u32)
+        }
+    }
+
+    #[inline(always)]
+    const fn pack_entry<const KIND: u8>(sym: usize, len: usize) -> u32 {
+        match KIND {
+            1 => pack_lit_entry(sym, len),
+            2 => pack_dist_entry(sym, len),
+            _ => ((len as u32) << 9) | (sym as u32),
+        }
+    }
     const MAX_PENDING_IN_STALL: usize = 64 * 1024;
 
     #[inline(always)]
@@ -1725,8 +1805,8 @@ mod inflate {
         }
     }
 
-    static FIXED_LIT_FAST: super::Aligned64<[u16; FIXED_LIT_SIZE]> = {
-        let mut fast = [0u16; FIXED_LIT_SIZE];
+    static FIXED_LIT_FAST: super::Aligned64<[u32; FIXED_LIT_SIZE]> = {
+        let mut fast = [0u32; FIXED_LIT_SIZE];
         let mut sym = 0usize;
         while sym < 288 {
             let (raw, len) = if sym <= 143 {
@@ -1738,7 +1818,7 @@ mod inflate {
             } else {
                 ((0xC0 + (sym - 280)) as u16, 8usize)
             };
-            let entry = ((len as u16) << 9) | (sym as u16);
+            let entry = pack_lit_entry(sym, len);
             let step = 1usize << len;
             let mut p = bit_rev_u16(raw, len as u8) as usize;
             while p < FIXED_LIT_SIZE {
@@ -1750,40 +1830,50 @@ mod inflate {
         super::Aligned64(fast)
     };
 
+    static FIXED_DIST_FAST: super::Aligned64<[u32; 32]> = {
+        let mut fast = [0u32; 32];
+        let mut i = 0usize;
+        while i < 32 {
+            fast[i] = pack_dist_entry(FIXED_DIST_LUT.0[i] as usize, 5);
+            i += 1;
+        }
+        super::Aligned64(fast)
+    };
+
     #[inline(always)]
-    fn decode_fixed_lit(bits: u64, nbits: u8) -> Option<(u16, u8)> {
+    fn decode_fixed_lit(bits: u64, nbits: u8) -> Option<u32> {
         let entry = FIXED_LIT_FAST.0[(bits & FIXED_LIT_MASK) as usize];
-        let len = (entry >> 9) as u8;
-        (nbits >= len).then_some((entry & 0x1FF, len))
+        let len = (entry & 0xFF) as u8;
+        (nbits >= len).then_some(entry)
     }
 
     #[inline(always)]
-    fn decode_fixed_dist(bits: u64, nbits: u8) -> Option<(u16, u8)> {
-        (nbits >= 5).then_some((u16::from(FIXED_DIST_LUT.0[(bits & 31) as usize]), 5))
+    fn decode_fixed_dist(bits: u64, nbits: u8) -> Option<u32> {
+        (nbits >= 5).then_some(FIXED_DIST_FAST.0[(bits & 31) as usize])
     }
 
     #[derive(Clone, Debug)]
-    struct HuffTable<const MAX_SYMS: usize, const FAST_BITS: usize, const FAST_SIZE: usize, const SUB_CAP: usize> {
-        fast: Box<[u16]>,
-        sub: Box<[u16]>,
+    struct HuffTable<const MAX_SYMS: usize, const FAST_BITS: usize, const FAST_SIZE: usize, const SUB_CAP: usize, const KIND: u8> {
+        fast: Box<[u32]>,
+        sub: Box<[u32]>,
         fast_mask: u64,
         max_bits: u8,
     }
 
-    impl<const MAX_SYMS: usize, const FAST_BITS: usize, const FAST_SIZE: usize, const SUB_CAP: usize> HuffTable<MAX_SYMS, FAST_BITS, FAST_SIZE, SUB_CAP> {
+    impl<const MAX_SYMS: usize, const FAST_BITS: usize, const FAST_SIZE: usize, const SUB_CAP: usize, const KIND: u8> HuffTable<MAX_SYMS, FAST_BITS, FAST_SIZE, SUB_CAP, KIND> {
         fn empty() -> Self {
-            Self { fast: alloc::vec![0u16; FAST_SIZE].into_boxed_slice(), sub: alloc::vec![0u16; SUB_CAP].into_boxed_slice(), fast_mask: 0, max_bits: 0 }
+            Self { fast: alloc::vec![0u32; FAST_SIZE].into_boxed_slice(), sub: alloc::vec![0u32; SUB_CAP].into_boxed_slice(), fast_mask: 0, max_bits: 0 }
         }
 
         #[inline(always)]
-        fn sub_entry(&self, entry: u16, bits: u64) -> u16 {
-            let sub_bits = ((entry >> 11) & 0x0F) as u8;
-            let sub_off = (entry & 0x7FF) as usize;
+        fn sub_entry(&self, entry: u32, bits: u64) -> u32 {
+            let sub_bits = ((entry >> 16) & 0xFF) as u8;
+            let sub_off = (entry & 0xFFFF) as usize;
             self.sub[(sub_off + (((bits >> FAST_BITS) & ((1u64 << sub_bits) - 1)) as usize)) & (SUB_CAP - 1)]
         }
 
         #[inline(always)]
-        fn decode(&self, bits: u64, nbits: u8) -> Result<Option<(u16, u8)>, CE> {
+        fn decode(&self, bits: u64, nbits: u8) -> Result<Option<u32>, CE> {
             bail_if!(self.max_bits == 0, CE::InvalidData);
             let mut entry = self.fast[((bits & self.fast_mask) as usize) & (FAST_SIZE - 1)];
             if entry == 0 {
@@ -1793,28 +1883,28 @@ mod inflate {
                 entry = self.sub_entry(entry, bits);
                 bail_if!(entry == 0, CE::InvalidData);
             }
-            let len = (entry >> 9) as u8;
-            Ok((nbits >= len).then_some((entry & 0x1FF, len)))
+            let len = (entry & 0xFF) as u8;
+            Ok((nbits >= len).then_some(entry))
         }
 
         #[inline(always)]
-        fn decode_fast_with_mask(&self, bits: u64, mask: u64) -> Result<(u16, u8), CE> {
+        fn decode_fast_with_mask(&self, bits: u64, mask: u64) -> Result<u32, CE> {
             let mut entry = self.fast[((bits & mask) as usize) & (FAST_SIZE - 1)];
             if (entry & SUB_FLAG) != 0 {
                 entry = self.sub_entry(entry, bits);
             }
             bail_if!(entry == 0, CE::InvalidData);
-            Ok((entry & 0x1FF, (entry >> 9) as u8))
+            Ok(entry)
         }
 
         #[inline(always)]
-        fn decode_fast(&self, bits: u64) -> Result<(u16, u8), CE> {
+        fn decode_fast(&self, bits: u64) -> Result<u32, CE> {
             self.decode_fast_with_mask(bits, self.fast_mask)
         }
 
         #[inline(always)]
-        fn fill_fast(fast: &mut [u16], sym: usize, l: usize, rev: u16) {
-            let (entry, step, mut p) = (((l as u16) << 9) | (sym as u16), 1usize << l, rev as usize);
+        fn fill_fast(fast: &mut [u32], sym: usize, l: usize, rev: u16) {
+            let (entry, step, mut p) = (pack_entry::<KIND>(sym, l), 1usize << l, rev as usize);
             while p < fast.len() {
                 fast[p] = entry;
                 p += step;
@@ -1853,11 +1943,11 @@ mod inflate {
                     let sub_size = 1usize << sb;
                     bail_if!(sub_used + sub_size > SUB_CAP, CE::InvalidData);
                     self.sub[sub_used..sub_used + sub_size].fill(0);
-                    self.fast[p] = SUB_FLAG | (u16::from(sb) << 11) | (sub_used as u16);
+                    self.fast[p] = SUB_FLAG | (u32::from(sb) << 16) | (sub_used as u32);
                     sub_used += sub_size;
                 }
                 let f = self.fast[p];
-                let (base, sub_size, entry, step) = ((f & 0x7FF) as usize, 1usize << ((f >> 11) & 0x0F), ((len as u16) << 9) | sym, 1usize << (usize::from(len) - FAST_BITS));
+                let (base, sub_size, entry, step) = ((f & 0xFFFF) as usize, 1usize << ((f >> 16) & 0xFF), pack_entry::<KIND>(sym as usize, len as usize), 1usize << (usize::from(len) - FAST_BITS));
                 let sub = &mut self.sub[base..base + sub_size];
                 let mut idx = (rev as usize) >> FAST_BITS;
                 while idx < sub.len() {
@@ -1939,9 +2029,9 @@ mod inflate {
 
     #[derive(Clone, Debug)]
     struct DynTables {
-        lit: HuffTable<288, LIT_FAST_BITS, LIT_FAST_SIZE, 1024>,
-        dist: HuffTable<32, DIST_FAST_BITS, DIST_FAST_SIZE, 512>,
-        cl: HuffTable<19, 7, 128, 1>,
+        lit: HuffTable<288, LIT_FAST_BITS, LIT_FAST_SIZE, 1024, 1>,
+        dist: HuffTable<32, DIST_FAST_BITS, DIST_FAST_SIZE, 512, 2>,
+        cl: HuffTable<19, 7, 128, 1, 0>,
         cl_lens: [u8; 19],
         code_lens: [u8; 320],
     }
@@ -2024,7 +2114,7 @@ mod inflate {
         }
 
         #[inline(always)]
-        fn decode_lit(&self) -> Result<Option<(u16, u8)>, CE> {
+        fn decode_lit(&self) -> Result<Option<u32>, CE> {
             if !self.use_fixed
                 && let Some(dt) = self.dyn_tables.as_deref()
             {
@@ -2034,7 +2124,7 @@ mod inflate {
         }
 
         #[inline(always)]
-        fn decode_dist(&self) -> Result<Option<(u16, u8)>, CE> {
+        fn decode_dist(&self) -> Result<Option<u32>, CE> {
             if !self.use_fixed
                 && let Some(dt) = self.dyn_tables.as_deref()
             {
@@ -2236,18 +2326,18 @@ mod inflate {
                             if nbits < 48 {
                                 let _ = Self::refill_fast64(input, &mut ip, &mut bits, &mut nbits);
                             }
-                            let (sym, bu) = if FIXED {
-                                let entry = FIXED_LIT_FAST.0[(bits & FIXED_LIT_MASK) as usize];
-                                (entry & 0x1FF, (entry >> 9) as u8)
+                            let entry = if FIXED {
+                                FIXED_LIT_FAST.0[(bits & FIXED_LIT_MASK) as usize]
                             } else if let Some(t) = dt {
                                 t.lit.decode_fast_with_mask(bits, lit_mask)?
                             } else {
                                 return Err(CE::InvalidData);
                             };
+                            let bu = (entry & 0xFF) as u8;
                             bits >>= bu;
                             nbits -= bu;
-                            if sym < 256 {
-                                output[op] = sym as u8;
+                            if entry < TAG_EOB {
+                                output[op] = (entry >> 16) as u8;
                                 op += 1;
                                 // Decode up to 2 more fast literals directly from the remaining bits in register.
                                 for _ in 0..2 {
@@ -2261,38 +2351,40 @@ mod inflate {
                                     } else {
                                         0
                                     };
-                                    if (e2 & SUB_FLAG) == 0 && e2 != 0 && (e2 & 0x1FF) < 256 {
-                                        let l2 = (e2 >> 9) as u8;
+                                    if e2.wrapping_sub(1) < TAG_EOB - 1 {
+                                        let l2 = (e2 & 0xFF) as u8;
                                         bits >>= l2;
                                         nbits -= l2;
-                                        output[op] = (e2 & 0xFF) as u8;
+                                        output[op] = (e2 >> 16) as u8;
                                         op += 1;
                                     } else {
                                         break;
                                     }
                                 }
-                            } else if sym == 256 {
+                            } else if (entry & TAG_MASK) == TAG_EOB {
                                 self.state = if self.bfinal { InfState::Done } else { InfState::BlockHeader };
                                 return Ok(true);
-                            } else if sym <= 285 {
-                                let idx = (sym - 257) as usize;
-                                let (mut mlen, le) = (usize::from(LEN_BASE[idx]), LEN_EXTRA[idx]);
+                            } else if (entry & TAG_MASK) == TAG_LEN {
+                                let mut mlen = ((entry >> 16) & 0x1FF) as usize;
+                                let le = ((entry >> 8) & 0xFF) as u8;
                                 if le > 0 {
                                     mlen += (bits & ((1u64 << le) - 1)) as usize;
                                     bits >>= le;
                                     nbits -= le;
                                 }
-                                let (dsym, dbu) = if FIXED {
-                                    (u16::from(FIXED_DIST_LUT.0[(bits & 31) as usize]), 5u8)
+                                let dentry = if FIXED {
+                                    FIXED_DIST_FAST.0[(bits & 31) as usize]
                                 } else if let Some(t) = dt {
                                     t.dist.decode_fast_with_mask(bits, dist_mask)?
                                 } else {
                                     return Err(CE::InvalidData);
                                 };
-                                bail_if!(dsym >= 30, CE::InvalidData);
+                                bail_if!((dentry & DIST_INV_FLAG) != 0, CE::InvalidData);
+                                let dbu = (dentry & 0xFF) as u8;
                                 bits >>= dbu;
                                 nbits -= dbu;
-                                let (db, de) = (usize::from(DIST_BASE[dsym as usize]), DIST_EXTRA[dsym as usize]);
+                                let de = ((dentry >> 8) & 0xFF) as u8;
+                                let db = (dentry >> 16) as usize;
                                 let dist = if de == 0 {
                                     db
                                 } else {
@@ -2322,28 +2414,28 @@ mod inflate {
                             ip += 1;
                         }
                         let (saved_bits, saved_nbits) = (bits, nbits);
-                        let (sym, bu) = if FIXED {
-                            let entry = FIXED_LIT_FAST.0[(bits & FIXED_LIT_MASK) as usize];
-                            (entry & 0x1FF, (entry >> 9) as u8)
+                        let entry = if FIXED {
+                            FIXED_LIT_FAST.0[(bits & FIXED_LIT_MASK) as usize]
                         } else if let Some(t) = dt {
                             t.lit.decode_fast(bits)?
                         } else {
                             return Err(CE::InvalidData);
                         };
+                        let bu = (entry & 0xFF) as u8;
                         if nbits < bu {
                             break;
                         }
                         bits >>= bu;
                         nbits -= bu;
-                        if sym < 256 {
-                            output[op] = sym as u8;
+                        if entry < TAG_EOB {
+                            output[op] = (entry >> 16) as u8;
                             op += 1;
-                        } else if sym == 256 {
+                        } else if (entry & TAG_MASK) == TAG_EOB {
                             self.state = if self.bfinal { InfState::Done } else { InfState::BlockHeader };
                             return Ok(true);
-                        } else if sym <= 285 {
-                            let idx = (sym - 257) as usize;
-                            let (mut mlen, le) = (usize::from(LEN_BASE[idx]), LEN_EXTRA[idx]);
+                        } else if (entry & TAG_MASK) == TAG_LEN {
+                            let mut mlen = ((entry >> 16) & 0x1FF) as usize;
+                            let le = ((entry >> 8) & 0xFF) as u8;
                             if le > 0 {
                                 if nbits < le {
                                     (bits, nbits) = (saved_bits, saved_nbits);
@@ -2353,21 +2445,23 @@ mod inflate {
                                 bits >>= le;
                                 nbits -= le;
                             }
-                            let (dsym, dbu) = if FIXED {
-                                (u16::from(FIXED_DIST_LUT.0[(bits & 31) as usize]), 5u8)
+                            let dentry = if FIXED {
+                                FIXED_DIST_FAST.0[(bits & 31) as usize]
                             } else if let Some(t) = dt {
                                 t.dist.decode_fast(bits)?
                             } else {
                                 return Err(CE::InvalidData);
                             };
+                            let dbu = (dentry & 0xFF) as u8;
                             if nbits < dbu {
                                 (bits, nbits) = (saved_bits, saved_nbits);
                                 break;
                             }
-                            bail_if!(dsym >= 30, CE::InvalidData);
+                            bail_if!((dentry & DIST_INV_FLAG) != 0, CE::InvalidData);
                             bits >>= dbu;
                             nbits -= dbu;
-                            let (db, de) = (usize::from(DIST_BASE[dsym as usize]), DIST_EXTRA[dsym as usize]);
+                            let de = ((dentry >> 8) & 0xFF) as u8;
+                            let db = (dentry >> 16) as usize;
                             let dist = if de == 0 {
                                 db
                             } else {
@@ -2409,27 +2503,27 @@ mod inflate {
         fn inflate_huff_tail(&mut self, input: &[u8], in_pos: &mut usize, output: &mut [u8], out_pos: &mut usize) -> Result<bool, CE> {
             loop {
                 self.refill(input, in_pos);
-                let Some((sym, bu)) = self.decode_lit()? else {
+                let Some(entry) = self.decode_lit()? else {
                     return Ok(false);
                 };
-                if sym < 256 {
+                let bu = (entry & 0xFF) as u8;
+                if entry < TAG_EOB {
                     if *out_pos >= output.len() {
                         return Ok(false);
                     }
                     self.bits >>= bu;
                     self.nbits -= bu;
-                    output[*out_pos] = sym as u8;
+                    output[*out_pos] = (entry >> 16) as u8;
                     *out_pos += 1;
-                } else if sym == 256 {
+                } else if (entry & TAG_MASK) == TAG_EOB {
                     self.bits >>= bu;
                     self.nbits -= bu;
                     self.state = if self.bfinal { InfState::Done } else { InfState::BlockHeader };
                     return Ok(true);
-                } else if sym <= 285 {
+                } else if (entry & TAG_MASK) == TAG_LEN {
                     self.bits >>= bu;
                     self.nbits -= bu;
-                    let idx = (sym - 257) as usize;
-                    let (mut mlen, le) = (LEN_BASE[idx], LEN_EXTRA[idx]);
+                    let (mut mlen, le) = (((entry >> 16) & 0x1FF) as u16, ((entry >> 8) & 0xFF) as u8);
                     if le > 0 {
                         let Some(v) = self.take_bits(le) else {
                             self.state = InfState::HuffLenExtra(mlen, le);
@@ -2438,14 +2532,15 @@ mod inflate {
                         mlen += v as u16;
                     }
                     self.refill(input, in_pos);
-                    let Some((dsym, dbu)) = self.decode_dist()? else {
+                    let Some(dentry) = self.decode_dist()? else {
                         self.state = InfState::HuffDist(mlen);
                         return Ok(false);
                     };
-                    bail_if!(dsym >= 30, CE::InvalidData);
+                    bail_if!((dentry & DIST_INV_FLAG) != 0, CE::InvalidData);
+                    let dbu = (dentry & 0xFF) as u8;
                     self.bits >>= dbu;
                     self.nbits -= dbu;
-                    let (db, de) = (DIST_BASE[dsym as usize], DIST_EXTRA[dsym as usize]);
+                    let (db, de) = ((dentry >> 16) as u16, ((dentry >> 8) & 0xFF) as u8);
                     let dist = if de == 0 {
                         db
                     } else {
@@ -2644,13 +2739,14 @@ mod inflate {
                 }
                 InfState::HuffDist(len) => {
                     self.refill(input, in_pos);
-                    let Some((sym, bu)) = self.decode_dist()? else {
+                    let Some(dentry) = self.decode_dist()? else {
                         return Ok(false);
                     };
-                    bail_if!(sym >= 30, CE::InvalidData);
+                    bail_if!((dentry & DIST_INV_FLAG) != 0, CE::InvalidData);
+                    let bu = (dentry & 0xFF) as u8;
                     self.bits >>= bu;
                     self.nbits -= bu;
-                    let (db, de) = (DIST_BASE[sym as usize], DIST_EXTRA[sym as usize]);
+                    let (db, de) = ((dentry >> 16) as u16, ((dentry >> 8) & 0xFF) as u8);
                     self.state = if de == 0 {
                         bail_if!(usize::from(db) > self.win_filled.saturating_add(*out_pos), CE::InvalidData);
                         InfState::Copy(len, db)
@@ -4123,8 +4219,8 @@ mod deflate {
 
     #[inline(always)]
     fn hash3_bits(win: &[u8], idx: usize, shift: u32, mask: usize) -> usize {
-        let v = (u32::from(win[idx]) << 16) | (u32::from(win[idx + 1]) << 8) | u32::from(win[idx + 2]);
-        ((v.wrapping_mul(0x1E35_A7BD)) >> shift) as usize & mask
+        let v = if idx + 4 <= win.len() { u32::from_be_bytes([win[idx], win[idx + 1], win[idx + 2], win[idx + 3]]) >> 8 } else { (u32::from(win[idx]) << 16) | (u32::from(win[idx + 1]) << 8) | u32::from(win[idx + 2]) };
+        (v.wrapping_mul(0x1E35_A7BD) >> shift) as usize & mask
     }
 
     #[inline(always)]
@@ -4322,34 +4418,24 @@ mod deflate {
         }
         let h = if HASH4 { hash4_bits(buf, pos, p.hash_shift, p.hash_mask) } else { hash3_bits(buf, pos, p.hash_shift, p.hash_mask) };
         let abs_pos = win_base + (pos as u32);
+        let min_abs = abs_pos.saturating_sub(WIN_SIZE as u32).max(win_base);
         let cand = head[h];
         if !DIRECT {
-            let delta = if cand > 0 {
-                let prev_abs = cand - 1;
-                let diff = abs_pos.wrapping_sub(prev_abs);
-                if prev_abs < abs_pos && diff <= WIN_SIZE as u32 {
-                    diff as u16
-                } else {
-                    0
-                }
-            } else {
-                0
-            };
+            let delta = if cand > min_abs && cand <= abs_pos { (abs_pos - (cand - 1)) as u16 } else { 0 };
             prev[(abs_pos as usize) & p.prev_mask] = delta;
         }
         head[h] = abs_pos + 1;
 
+        if cand <= min_abs {
+            return (0, 0);
+        }
         let max_len = avail.min(MAX_MATCH);
         let cur_s = &buf[pos..pos + max_len];
-        let min_abs = abs_pos.saturating_sub(WIN_SIZE as u32).max(win_base);
         let mut steps = p.max_chain;
         let cur_u32 = if HASH4 { le_u32(cur_s, 0) } else { 0 };
         let (b0, b1, b2) = (cur_s[0], cur_s[1], cur_s[2]);
         let (mut best_len, mut best_dist) = (0usize, 0usize);
 
-        if cand == 0 {
-            return (0, 0);
-        }
         let mut c_abs = cand - 1;
         while steps > 0 {
             if c_abs < min_abs || c_abs >= abs_pos {
@@ -4402,7 +4488,7 @@ mod deflate {
                 let delta = if cand > 0 {
                     let prev_abs = cand - 1;
                     let diff = abs_cur.wrapping_sub(prev_abs);
-                    if prev_abs < abs_cur && diff <= WIN_SIZE as u32 {
+                    if prev_abs >= win_base && prev_abs < abs_cur && diff <= WIN_SIZE as u32 {
                         diff as u16
                     } else {
                         0
@@ -4539,14 +4625,14 @@ mod deflate {
             if self.tokens.len() < TOK_CAP {
                 self.tokens.resize(TOK_CAP, 0);
             }
-            if init || self.hash_dirty {
-                if self.head.len() < HASH_SIZE {
-                    self.head.resize(HASH_SIZE, 0);
-                }
-                self.head[..HASH_SIZE].fill(0);
-                if self.level != CompressionLevel::Fast && self.prev.len() < WIN_SIZE {
-                    self.prev.resize(WIN_SIZE, 0);
-                }
+            if self.head.len() < HASH_SIZE {
+                self.head.resize(HASH_SIZE, 0);
+            }
+            if self.level != CompressionLevel::Fast && self.prev.len() < WIN_SIZE {
+                self.prev.resize(WIN_SIZE, 0);
+            }
+            if self.hash_dirty || self.win_base > u32::MAX - (WIN_BUF_LEN as u32 + 16) {
+                self.head.fill(0);
                 self.win_base = 0;
                 self.hash_dirty = false;
             }
@@ -4838,17 +4924,18 @@ mod deflate {
             let hash_size = 1usize << hash_bits;
             let is_fast = self.level == CompressionLevel::Fast;
             let use_hash4 = is_fast || end > 8192;
-            let prev_len = if is_fast { 0 } else { end.min(WIN_SIZE) };
+            let prev_len = if is_fast { 0 } else { end.min(WIN_SIZE).next_power_of_two() };
             let params = Lz77Params {
                 hash_shift: 32 - hash_bits,
                 hash_mask: hash_size - 1,
-                prev_mask: if prev_len == WIN_SIZE { WIN_MASK } else { usize::MAX },
+                prev_mask: prev_len.saturating_sub(1),
                 max_chain: self.level.max_chain(),
                 nice_match: self.level.nice_match(),
                 max_insert: self.level.max_insert(),
             };
             let tok_cap = end.min(TOK_CAP) + 2;
             let mut tables_ready = false;
+            let mut scan_base = 0u32;
             let (mut pos, mut misses) = (0usize, 0usize);
             let mut sink = super::SliceOrVecOut::new(dst, &mut self.out_buf);
 
@@ -4871,11 +4958,17 @@ mod deflate {
                     if self.head.len() < hash_size {
                         self.head.resize(hash_size, 0);
                     }
-                    self.head[..hash_size].fill(0);
+                    let advance = (end as u32).saturating_add(1);
+                    if self.hash_dirty || self.win_base.checked_add(advance).is_none_or(|n| n == u32::MAX) {
+                        self.head.fill(0);
+                        self.win_base = 0;
+                        self.hash_dirty = false;
+                    }
+                    scan_base = self.win_base;
+                    self.win_base = scan_base + advance;
                     if prev_len > 0 && self.prev.len() < prev_len {
                         self.prev.resize(prev_len, 0);
                     }
-                    self.hash_dirty = true;
                     if self.tokens.len() < tok_cap {
                         self.tokens.resize(tok_cap, 0);
                     }
@@ -4888,11 +4981,11 @@ mod deflate {
                 freqs.reset();
                 let tok_len;
                 (pos, tok_len) = if is_fast {
-                    lz77_scan_block::<true, true>(input, (pos, end, 1, raw_limit, 0), (head, prev), (tokens, 0), freqs, params, &mut misses)
+                    lz77_scan_block::<true, true>(input, (pos, end, 1, raw_limit, scan_base), (head, prev), (tokens, 0), freqs, params, &mut misses)
                 } else if use_hash4 {
-                    lz77_scan_block::<true, false>(input, (pos, end, 1, raw_limit, 0), (head, prev), (tokens, 0), freqs, params, &mut misses)
+                    lz77_scan_block::<true, false>(input, (pos, end, 1, raw_limit, scan_base), (head, prev), (tokens, 0), freqs, params, &mut misses)
                 } else {
-                    lz77_scan_block::<false, false>(input, (pos, end, 1, raw_limit, 0), (head, prev), (tokens, 0), freqs, params, &mut misses)
+                    lz77_scan_block::<false, false>(input, (pos, end, 1, raw_limit, scan_base), (head, prev), (tokens, 0), freqs, params, &mut misses)
                 };
                 let is_final = pos == end;
                 if is_fast && freqs.match_count == 0 && (pos - block_start) >= 128 && (pos - block_start) <= MAX_STORED_BLOCK {
@@ -5113,14 +5206,22 @@ mod deflate {
         fn reset(&mut self) {
             if self.level == CompressionLevel::None {
                 self.win.clear();
-            } else if !self.head.is_empty() {
-                self.hash_dirty = true;
+                self.win_base = 0;
+            } else if !self.head.is_empty() && self.end > 0 {
+                let advance = (self.end as u32).saturating_add(1);
+                if let Some(next) = self.win_base.checked_add(advance)
+                    && next < u32::MAX - 16
+                {
+                    self.win_base = next;
+                } else {
+                    self.win_base = 0;
+                    self.hash_dirty = true;
+                }
             }
             if let Some(f) = self.freqs.as_deref_mut() {
                 f.reset();
             }
             self.out_buf.clear();
-            self.win_base = 0;
             self.misses = 0;
             (self.pos, self.end, self.block_raw_start, self.tok_len, self.out_pos, self.bit_buf, self.bit_len, self.finished_encoding, self.sync_flushing, self.done) = (0, 0, 0, 0, 0, 0, 0, false, false, false);
         }

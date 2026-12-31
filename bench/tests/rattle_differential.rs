@@ -36,9 +36,7 @@ use marbhttp_header_secure::redirect::{classify_redirect, sanitize_redirect_head
 use marbhttp_header_secure::uri::{form_decode_cow, normalize_path_cow, parse_authority_bytes};
 use marbhttp_header_secure::HeaderMap;
 
-mod rattle {
-    include!(concat!(env!("OUT_DIR"), "/rattle_models.rs"));
-}
+use bench::rattle_models as rattle;
 
 #[test]
 fn rattle_models_all_crates_loaded_from_source() {
