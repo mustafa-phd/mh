@@ -43,53 +43,37 @@ const HUFFMAN_LENS: [u8; 257] = [
     23, 22, 23, 23, 20, 22, 22, 22, 23, 22, 22, 23, 26, 26, 20, 19, 22, 23, 22, 25, 26, 26, 26, 27, 27, 26, 24, 25, 19, 21, 26, 27, 27, 26, 27, 24, 21, 21, 26, 26, 28, 27, 27, 27, 20, 24, 20, 21, 22, 21, 21, 23, 22, 22,
     25, 25, 24, 24, 26, 23, 26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26, 30,
 ];
-macro_rules! encode_bits_bf64_quads {
-    ($input:expr, $max_quad:expr, $push:ident, $fallback:ident) => {{
-        let (quads, rem) = $input.as_chunks::<4>();
-        for &q in quads {
-            let (e0, e1, e2, e3) = (HUFFMAN_ENC[q[0] as usize], HUFFMAN_ENC[q[1] as usize], HUFFMAN_ENC[q[2] as usize], HUFFMAN_ENC[q[3] as usize]);
-            let (l0, l1, l2, l3) = ((e0 & 0xff) as u32, (e1 & 0xff) as u32, (e2 & 0xff) as u32, (e3 & 0xff) as u32);
-            let (l01, c01, l23, c23) = (l0 + l1, ((e0 >> 8) << l1) | (e1 >> 8), l2 + l3, ((e2 >> 8) << l3) | (e3 >> 8));
-            if l01 + l23 <= $max_quad {
-                $push!((c01 << l23) | c23, l01 + l23);
-            } else {
-                $fallback!(e0, l0, e1, l1, e2, l2, e3, l3, c01, l01, c23, l23);
-            }
+#[inline(always)]
+fn encode_bits_bf64<E>(input: &[u8], mut emit8: impl FnMut([u8; 8]) -> Result<(), E>) -> Result<Option<([u8; 8], usize)>, E> {
+    let (mut acc, mut acc_bits) = (0u64, 0u32);
+    let mut push_bits = |code: u64, bits: u32| -> Result<(), E> {
+        let next = acc_bits + bits;
+        if next < 64 {
+            (acc, acc_bits) = ((acc << bits) | code, next);
+        } else {
+            let (rem, spill) = (64 - acc_bits, next - 64);
+            emit8(((acc << rem) | (code >> spill)).to_be_bytes())?;
+            (acc, acc_bits) = (code, spill);
         }
-        for &b in rem {
-            let e = HUFFMAN_ENC[b as usize];
-            $push!(e >> 8, (e & 0xff) as u32);
+        Ok(())
+    };
+    let (quads, rem) = input.as_chunks::<4>();
+    for &q in quads {
+        let (e0, e1, e2, e3) = (HUFFMAN_ENC[q[0] as usize], HUFFMAN_ENC[q[1] as usize], HUFFMAN_ENC[q[2] as usize], HUFFMAN_ENC[q[3] as usize]);
+        let (l0, l1, l2, l3) = ((e0 & 0xff) as u32, (e1 & 0xff) as u32, (e2 & 0xff) as u32, (e3 & 0xff) as u32);
+        let (l01, c01, l23, c23) = (l0 + l1, ((e0 >> 8) << l1) | (e1 >> 8), l2 + l3, ((e2 >> 8) << l3) | (e3 >> 8));
+        if l01 + l23 <= 63 {
+            push_bits((c01 << l23) | c23, l01 + l23)?;
+        } else {
+            push_bits(c01, l01)?;
+            push_bits(c23, l23)?;
         }
-    }};
-}
-macro_rules! encode_bits_bf64_exact {
-    ($input:expr, $b8:ident => $emit8:expr, ($tb:ident, $tail:ident) => $emit_tail:expr) => {{
-        let (mut acc, mut acc_bits) = (0u64, 0u32);
-        macro_rules! push_bits {
-            ($code:expr, $bits:expr) => {{
-                let (code, bits, next) = ($code, $bits, acc_bits + $bits);
-                if next < 64 {
-                    (acc, acc_bits) = ((acc << bits) | code, next);
-                } else {
-                    let (rem, spill) = (64 - acc_bits, next - 64);
-                    let $b8 = ((acc << rem) | (code >> spill)).to_be_bytes();
-                    $emit8;
-                    (acc, acc_bits) = (code, spill);
-                }
-            }};
-        }
-        macro_rules! fallback_exact {
-            ($_e0:expr, $_l0:expr, $_e1:expr, $_l1:expr, $_e2:expr, $_l2:expr, $_e3:expr, $_l3:expr, $c01:expr, $l01:expr, $c23:expr, $l23:expr) => {{
-                push_bits!($c01, $l01);
-                push_bits!($c23, $l23);
-            }};
-        }
-        encode_bits_bf64_quads!($input, 63, push_bits, fallback_exact);
-        if acc_bits > 0 {
-            let ($tail, $tb) = ((acc_bits as usize).div_ceil(8), ((acc << (64 - acc_bits)) | (u64::MAX >> acc_bits)).to_be_bytes());
-            $emit_tail
-        }
-    }};
+    }
+    for &b in rem {
+        let e = HUFFMAN_ENC[b as usize];
+        push_bits(e >> 8, (e & 0xff) as u32)?;
+    }
+    Ok((acc_bits > 0).then(|| (((acc << (64 - acc_bits)) | (u64::MAX >> acc_bits)).to_be_bytes(), (acc_bits as usize).div_ceil(8))))
 }
 impl_error_display!(HuffmanError { InvalidCode => "invalid Huffman code or padding", OutputTooLarge => "Huffman decoded output exceeded maximum length" });
 static HUFFMAN_ENC: crate::Aligned64<[u64; 256]> = crate::Aligned64({
@@ -209,35 +193,48 @@ pub fn huffman_encode_into_slice_padded(input: &[u8], dst: &mut [u8], max_out: u
 }
 #[doc = "Encodes `input` into `dst` if the result fits in `dst.len()`, returning bytes written or `None`."]
 #[inline(always)]
-pub fn huffman_encode_into_slice(input: &[u8], mut dst: &mut [u8]) -> Option<usize> {
-    let init_len = dst.len();
-    encode_bits_bf64_exact!(input,
-            b8 => { let (chunk, rest) = dst.split_first_chunk_mut::<8>()?; *chunk = b8; dst = rest; },
-            (tb, tail) => { if tail > dst.len() { return None; } dst[..tail].copy_from_slice(&tb[..tail]); dst = &mut dst[tail..]; });
-    Some(init_len - dst.len())
+pub fn huffman_encode_into_slice(input: &[u8], dst: &mut [u8]) -> Option<usize> {
+    let mut pos = 0usize;
+    let tail_opt = encode_bits_bf64(input, |b8| {
+        if dst.len() - pos < 8 {
+            return Err(());
+        }
+        dst[pos..pos + 8].copy_from_slice(&b8);
+        pos += 8;
+        Ok(())
+    })
+    .ok()?;
+    if let Some((tb, tail)) = tail_opt {
+        if tail > dst.len() - pos {
+            return None;
+        }
+        dst[pos..pos + tail].copy_from_slice(&tb[..tail]);
+        pos += tail;
+    }
+    Some(pos)
 }
 #[doc = "Encodes `input` using the RFC 7541/9204 static Huffman code into any [`ByteSink`]."]
 #[inline]
 pub fn huffman_encode_into<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Result<(), SinkOverflow> {
     out.reserve(input.len());
     let (mut tmp, mut pos) = ([0u8; 64], 0usize);
-    encode_bits_bf64_exact!(input,
-    b8 => {
+    let tail_opt = encode_bits_bf64(input, |b8| {
         tmp[pos..pos + 8].copy_from_slice(&b8);
         pos += 8;
         if pos == 64 {
             out.try_extend_from_slice(&tmp)?;
             pos = 0;
         }
-    },
-    (tb, tail) => {
+        Ok(())
+    })?;
+    if let Some((tb, tail)) = tail_opt {
         if pos + tail > 64 {
             out.try_extend_from_slice(&tmp[..pos])?;
             pos = 0;
         }
         tmp[pos..pos + tail].copy_from_slice(&tb[..tail]);
         pos += tail;
-    });
+    }
     if pos > 0 {
         out.try_extend_from_slice(&tmp[..pos])?;
     }
@@ -265,7 +262,9 @@ fn encode_shorter_mid_dyn(input: &[u8], out: &mut dyn ByteSink) -> Option<usize>
 #[inline(never)]
 fn encode_shorter_long_dyn(input: &[u8], out: &mut dyn ByteSink) -> Option<usize> {
     let (start, max_out) = (out.len(), input.len() - 1);
-    if let Some(dst) = out.try_claim_slice(max_out) {
+    if !out.claim_is_zero_fill()
+        && let Some(dst) = out.try_claim_slice(max_out)
+    {
         return match huffman_encode_into_slice(input, dst) {
             Some(hlen) => {
                 out.truncate(start + hlen);
@@ -277,12 +276,41 @@ fn encode_shorter_long_dyn(input: &[u8], out: &mut dyn ByteSink) -> Option<usize
             }
         };
     }
-    let hlen = huffman_encoded_len(input);
-    if hlen >= input.len() {
-        return None;
+    if out.is_unbounded() {
+        out.reserve(max_out.min(1024));
     }
-    out.reserve(hlen);
-    write_atomic(out, |o| huffman_encode_into(input, o)).ok()
+    write_atomic(out, |o| -> Result<(), ()> {
+        let (mut tmp, mut pos, mut rem) = ([0u8; 64], 0usize, max_out);
+        let tail_opt = encode_bits_bf64(input, |b8| {
+            if rem < 8 {
+                return Err(());
+            }
+            rem -= 8;
+            tmp[pos..pos + 8].copy_from_slice(&b8);
+            pos += 8;
+            if pos == 64 {
+                o.try_extend_from_slice(&tmp).map_err(|_| ())?;
+                pos = 0;
+            }
+            Ok(())
+        })?;
+        if let Some((tb, tail)) = tail_opt {
+            if tail > rem {
+                return Err(());
+            }
+            if pos + tail > 64 {
+                o.try_extend_from_slice(&tmp[..pos]).map_err(|_| ())?;
+                pos = 0;
+            }
+            tmp[pos..pos + tail].copy_from_slice(&tb[..tail]);
+            pos += tail;
+        }
+        if pos > 0 {
+            o.try_extend_from_slice(&tmp[..pos]).map_err(|_| ())?;
+        }
+        Ok(())
+    })
+    .ok()
 }
 #[doc = "Single-pass Huffman encoder that writes into `out` only if the encoded length is `< input.len()`."]
 #[inline]
@@ -376,6 +404,20 @@ struct ResumeState<'a> {
     first_byte: u8,
     last_byte: u8,
     total_written: usize,
+}
+impl ResumeState<'_> {
+    #[inline(always)]
+    fn has_more(&self) -> bool {
+        self.extra_bits != 0 || !self.br.rem.is_empty()
+    }
+    #[inline(always)]
+    fn refill(&mut self) {
+        if self.extra_bits != 0 {
+            refill_extra_bits(&mut self.br.bits, &mut self.br.avail, &mut self.extra_bits, self.last8_val);
+        } else if !self.br.rem.is_empty() {
+            self.br.refill();
+        }
+    }
 }
 #[inline(always)]
 fn finalize_flags_edge(total_len: usize, first_byte: u8, last_byte: u8, cc_acc: u32, all_vchar: bool) -> u8 {
@@ -523,6 +565,20 @@ fn decode_tail_step(fast: &[u32; FAST_SIZE], bits: &mut u64, avail: &mut u32, cc
     }
 }
 type FlushFn<'a> = &'a mut dyn FnMut(&[u8]);
+#[inline(always)]
+fn emit_slow_resume(st: &mut ResumeState<'_>, out: &mut &mut [u8], cc_acc: &mut u32, all_vchar: &mut bool) -> Result<(), HuffmanError> {
+    if st.has_more() && st.br.avail < 30 {
+        st.refill();
+    }
+    let (sym, s, cc) = decode_slow(st.br.bits, st.br.avail)?;
+    *cc_acc |= cc;
+    *all_vchar &= (0x20..=0x7e).contains(&sym);
+    let (slot, rest) = core::mem::take(out).split_first_mut().ok_or(HuffmanError::OutputTooLarge)?;
+    *slot = sym;
+    *out = rest;
+    (st.br.bits, st.br.avail) = (st.br.bits << s, st.br.avail - s);
+    Ok(())
+}
 #[cold]
 #[inline(never)]
 fn decode_resume(mut st: ResumeState<'_>, dst: &mut [u8], mut on_flush: Option<FlushFn<'_>>) -> Result<(usize, u8), HuffmanError> {
@@ -544,20 +600,6 @@ fn decode_resume(mut st: ResumeState<'_>, dst: &mut [u8], mut on_flush: Option<F
         limit = max_chunk.min(st.rem_limit);
     }
     let mut out = &mut dst[st.out_pos..limit];
-    macro_rules! refill_res {
-        () => {
-            if st.extra_bits != 0 {
-                refill_extra_bits(&mut st.br.bits, &mut st.br.avail, &mut st.extra_bits, st.last8_val);
-            } else if !st.br.rem.is_empty() {
-                st.br.refill();
-            }
-        };
-    }
-    macro_rules! has_more {
-        () => {
-            st.extra_bits != 0 || !st.br.rem.is_empty()
-        };
-    }
     macro_rules! do_flush {
         () => {{
             let w = limit - out.len();
@@ -578,25 +620,11 @@ fn decode_resume(mut st: ResumeState<'_>, dst: &mut [u8], mut on_flush: Option<F
             }
         };
     }
-    macro_rules! emit_fast_entry { ($e:expr, $s:expr) => {{ let count = (($e >> 6) & 3) as usize; bail_if!(out.len() < count, HuffmanError::OutputTooLarge); out[0] = ($e >> 16) as u8; if count == 2 { out[1] = ($e >> 24) as u8; } (out, cc_acc, st.br.bits, st.br.avail) = (&mut out[count..], cc_acc | $e, st.br.bits << $s, st.br.avail - $s); }}; }
-    macro_rules! emit_slow {
-        () => {{
-            if has_more!() && st.br.avail < 30 {
-                refill_res!();
-            }
-            let (sym, s, cc) = decode_slow(st.br.bits, st.br.avail)?;
-            cc_acc |= cc;
-            all_vchar &= (0x20..=0x7e).contains(&sym);
-            bail_if!(out.is_empty(), HuffmanError::OutputTooLarge);
-            out[0] = sym;
-            (out, st.br.bits, st.br.avail) = (&mut out[1..], st.br.bits << s, st.br.avail - s);
-        }};
-    }
     loop {
         while let Some(dst4) = out.first_chunk_mut::<4>() {
             if st.br.avail < 2 * FAST_BITS {
                 if st.extra_bits != 0 {
-                    refill_res!();
+                    st.refill();
                     if st.br.avail < 2 * FAST_BITS {
                         break;
                     }
@@ -623,11 +651,11 @@ fn decode_resume(mut st: ResumeState<'_>, dst: &mut [u8], mut on_flush: Option<F
                 out = &mut out[c1.min(2)..];
                 maybe_flush!();
             }
-            emit_slow!();
+            emit_slow_resume(&mut st, &mut out, &mut cc_acc, &mut all_vchar)?;
             maybe_flush!();
         }
-        if has_more!() && st.br.avail < 2 * FAST_BITS {
-            refill_res!();
+        if st.has_more() && st.br.avail < 2 * FAST_BITS {
+            st.refill();
             if st.br.avail >= 2 * FAST_BITS && out.len() >= 4 {
                 continue;
             }
@@ -643,12 +671,18 @@ fn decode_resume(mut st: ResumeState<'_>, dst: &mut [u8], mut on_flush: Option<F
         }
         let e = fast[(st.br.bits >> FAST_SHIFT) as usize];
         if e != 0 {
-            emit_fast_entry!(e, e & 0x3F);
+            let (s, count) = (e & 0x3F, ((e >> 6) & 3) as usize);
+            bail_if!(out.len() < count, HuffmanError::OutputTooLarge);
+            out[0] = (e >> 16) as u8;
+            if count == 2 {
+                out[1] = (e >> 24) as u8;
+            }
+            (out, cc_acc, st.br.bits, st.br.avail) = (&mut out[count..], cc_acc | e, st.br.bits << s, st.br.avail - s);
         } else {
-            emit_slow!();
+            emit_slow_resume(&mut st, &mut out, &mut cc_acc, &mut all_vchar)?;
         }
         maybe_flush!();
-        if !has_more!() && st.br.avail < FAST_BITS {
+        if !st.has_more() && st.br.avail < FAST_BITS {
             break;
         }
     }
@@ -668,71 +702,77 @@ fn decode_resume(mut st: ResumeState<'_>, dst: &mut [u8], mut on_flush: Option<F
     }
     Ok((pos, finalize_flags(dst, pos, cc_acc, all_vchar)))
 }
+struct ChunkedCursor<'a> {
+    chunk_cap: usize,
+    rem_limit: usize,
+    limit: usize,
+    out_pos: usize,
+    first_byte: u8,
+    last_byte: u8,
+    total_written: usize,
+    on_flush: &'a mut dyn FnMut(&[u8]),
+}
+impl ChunkedCursor<'_> {
+    #[inline(always)]
+    fn flush(&mut self, dst: &[u8]) {
+        flush_chunk_tail(dst, self.out_pos, &mut self.first_byte, &mut self.last_byte, &mut self.total_written, self.on_flush);
+        self.rem_limit -= self.out_pos;
+        (self.out_pos, self.limit) = (0, self.chunk_cap.min(self.rem_limit));
+    }
+    #[inline(always)]
+    fn ensure_space(&mut self, dst: &[u8]) {
+        if self.out_pos >= self.chunk_cap {
+            self.flush(dst);
+        }
+    }
+    #[inline(always)]
+    fn check_flush(&mut self, dst: &[u8]) -> Result<(), HuffmanError> {
+        if self.out_pos > self.limit {
+            bail_if!(self.out_pos > self.rem_limit, HuffmanError::OutputTooLarge);
+            self.flush(dst);
+        }
+        Ok(())
+    }
+    #[inline(never)]
+    fn resume(self, br: BitReader<'_>, extra_bits: u32, last8_val: u64, cc: u32, dst: &mut [u8]) -> Result<(usize, u8), HuffmanError> {
+        decode_resume(
+            ResumeState { br, extra_bits, last8_val, out_pos: self.out_pos, rem_limit: self.rem_limit, cc, first_byte: self.first_byte, last_byte: self.last_byte, total_written: self.total_written },
+            dst,
+            Some(self.on_flush),
+        )
+    }
+}
 #[inline(never)]
-fn huffman_decode_fast_core_chunked(input: &[u8], dst: &mut [u8], mut rem_limit: usize, mut on_flush: impl FnMut(&[u8])) -> Result<(usize, u8), HuffmanError> {
+fn huffman_decode_fast_core_chunked(input: &[u8], dst: &mut [u8], rem_limit: usize, mut on_flush: impl FnMut(&[u8])) -> Result<(usize, u8), HuffmanError> {
     if input.is_empty() {
         return Ok((0, HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_PCHAR));
     }
-    let dlen = dst.len();
     let BitReader { mut bits, mut avail, mut rem } = BitReader::new(input);
-    let (fast, chunk_cap, mut out_pos, mut cc, mut first_byte, mut last_byte, mut total_written) = (&TABLES.fast, dlen - 8, 0usize, 0u32, 0u8, 0u8, 0usize);
-    let mut limit = chunk_cap.min(rem_limit);
-    macro_rules! resume {
-        ($rem:expr, $eb:expr, $l8:expr) => {{
-            let flush_opt: Option<&mut dyn FnMut(&[u8])> = Some(&mut on_flush);
-            return decode_resume(ResumeState { br: BitReader { bits, avail, rem: $rem }, extra_bits: $eb, last8_val: $l8, out_pos, rem_limit, cc, first_byte, last_byte, total_written }, dst, flush_opt);
-        }};
-    }
-    macro_rules! flush_buf {
-        () => {{
-            if total_written == 0 && out_pos > 0 {
-                first_byte = dst[0];
-            }
-            if out_pos > 0 {
-                last_byte = dst[out_pos - 1];
-                total_written += out_pos;
-            }
-            on_flush(&dst[..out_pos]);
-            rem_limit -= out_pos;
-            (out_pos, limit) = (0, chunk_cap.min(rem_limit));
-        }};
-    }
-    macro_rules! check_space {
-        () => {
-            if out_pos >= chunk_cap {
-                flush_buf!();
-            }
-        };
-    }
-    macro_rules! check_flush {
-        () => {
-            if out_pos > limit {
-                bail_if!(out_pos > rem_limit, HuffmanError::OutputTooLarge);
-                flush_buf!();
-            }
-        };
-    }
+    let (fast, chunk_cap, mut cc) = (&TABLES.fast, dst.len() - 8, 0u32);
+    let mut cur = ChunkedCursor { chunk_cap, rem_limit, limit: chunk_cap.min(rem_limit), out_pos: 0, first_byte: 0, last_byte: 0, total_written: 0, on_flush: &mut on_flush };
     while avail >= 4 * FAST_BITS {
-        check_space!();
-        if !step_fast_quad_spec(fast, &mut bits, &mut avail, &mut cc, dst, &mut out_pos) {
-            resume!(rem, 0, 0);
+        cur.ensure_space(dst);
+        if !step_fast_quad_spec(fast, &mut bits, &mut avail, &mut cc, dst, &mut cur.out_pos) {
+            return cur.resume(BitReader { bits, avail, rem }, 0, 0, cc, dst);
         }
-        check_flush!();
+        cur.check_flush(dst)?;
         let Some(chunk) = rem.first_chunk::<8>() else { break };
         rem = &rem[refill_aligned_chunk8(&mut bits, &mut avail, chunk)..];
     }
     let (mut extra_bits, mut last8_val) = (0u32, 0u64);
     if !rem.is_empty() {
-        let Some(last8) = input.last_chunk::<8>() else { resume!(rem, 0, 0) };
+        let Some(last8) = input.last_chunk::<8>() else {
+            return cur.resume(BitReader { bits, avail, rem }, 0, 0, cc, dst);
+        };
         (last8_val, extra_bits) = (u64::from_be_bytes(*last8), (rem.len() as u32) * 8);
         refill_extra_bits(&mut bits, &mut avail, &mut extra_bits, last8_val);
     }
     while avail >= 2 * FAST_BITS {
-        check_space!();
-        if !step_fast_pair_spec(fast, &mut bits, &mut avail, &mut cc, dst, &mut out_pos) {
-            resume!(&[], extra_bits, last8_val);
+        cur.ensure_space(dst);
+        if !step_fast_pair_spec(fast, &mut bits, &mut avail, &mut cc, dst, &mut cur.out_pos) {
+            return cur.resume(BitReader { bits, avail, rem: &[] }, extra_bits, last8_val, cc, dst);
         }
-        check_flush!();
+        cur.check_flush(dst)?;
         if extra_bits != 0 && avail + extra_bits <= 64 {
             refill_extra_bits(&mut bits, &mut avail, &mut extra_bits, last8_val);
         }
@@ -741,24 +781,24 @@ fn huffman_decode_fast_core_chunked(input: &[u8], dst: &mut [u8], mut rem_limit:
         refill_extra_bits(&mut bits, &mut avail, &mut extra_bits, last8_val);
     }
     while avail >= FAST_BITS {
-        check_space!();
+        cur.ensure_space(dst);
         let e = fast[(bits >> FAST_SHIFT) as usize];
         if e == 0 {
-            resume!(&[], 0, 0);
+            return cur.resume(BitReader { bits, avail, rem: &[] }, 0, 0, cc, dst);
         }
-        emit_fast_2b(e, &mut bits, &mut avail, &mut cc, dst, &mut out_pos);
-        check_flush!();
+        emit_fast_2b(e, &mut bits, &mut avail, &mut cc, dst, &mut cur.out_pos);
+        cur.check_flush(dst)?;
     }
     while avail >= 5 {
-        check_space!();
-        if !decode_tail_step(fast, &mut bits, &mut avail, &mut cc, dst, &mut out_pos)? {
+        cur.ensure_space(dst);
+        if !decode_tail_step(fast, &mut bits, &mut avail, &mut cc, dst, &mut cur.out_pos)? {
             break;
         }
-        check_flush!();
+        cur.check_flush(dst)?;
     }
     verify_huffman_padding(bits, avail)?;
-    flush_chunk_tail(dst, out_pos, &mut first_byte, &mut last_byte, &mut total_written, &mut on_flush);
-    Ok((total_written, finalize_flags_edge(total_written, first_byte, last_byte, cc, true)))
+    flush_chunk_tail(dst, cur.out_pos, &mut cur.first_byte, &mut cur.last_byte, &mut cur.total_written, cur.on_flush);
+    Ok((cur.total_written, finalize_flags_edge(cur.total_written, cur.first_byte, cur.last_byte, cc, true)))
 }
 const DECODE_ERR_INVALID: u64 = u64::MAX;
 const DECODE_ERR_TOO_LARGE: u64 = u64::MAX - 1;
@@ -928,7 +968,7 @@ pub fn huffman_decode_into_slice(input: &[u8], dst: &mut [u8]) -> Result<usize, 
 }
 #[cold]
 #[inline(never)]
-fn huffman_decode_sink_chunked<S: ByteSink + ?Sized>(input: &[u8], out: &mut S, max_possible: usize, rem_limit: usize) -> Result<(usize, u8), HuffmanError> {
+fn huffman_decode_sink_chunked(input: &[u8], out: &mut dyn ByteSink, max_possible: usize, rem_limit: usize) -> Result<(usize, u8), HuffmanError> {
     if out.is_unbounded() {
         out.reserve(max_possible.min(rem_limit));
     }
@@ -950,7 +990,7 @@ fn huffman_decode_sink_chunked<S: ByteSink + ?Sized>(input: &[u8], out: &mut S, 
     Ok((written, fl))
 }
 #[inline(never)]
-fn huffman_decode_sink_slow<S: ByteSink + ?Sized>(input: &[u8], out: &mut S, max_possible: usize, rem_limit: usize) -> Result<(usize, u8), HuffmanError> {
+fn huffman_decode_sink_slow(input: &[u8], out: &mut dyn ByteSink, max_possible: usize, rem_limit: usize) -> Result<(usize, u8), HuffmanError> {
     if rem_limit >= max_possible && max_possible <= 256 {
         let mut tmp = [0u8; 264];
         let (n, fl) = huffman_decode_into_slice_checked(input, &mut tmp)?;
@@ -985,7 +1025,7 @@ fn huffman_decode_sink<S: ByteSink + ?Sized>(input: &[u8], out: &mut S, max_out_
             return Ok((n, fl));
         }
     }
-    huffman_decode_sink_slow(input, out, max_possible, rem_limit)
+    huffman_decode_sink_slow(input, &mut crate::sink::DynSinkRef(out), max_possible, rem_limit)
 }
 #[cfg(feature = "alloc")]
 #[inline]

@@ -194,24 +194,63 @@ impl<'a> Origin<'a> {
         Self::parse_trimmed(trim_ows(input))
     }
     #[inline]
+    fn write_tuple_bytes<S: ByteSink + ?Sized>(scheme: &[u8], host: &[u8], port: Option<u16>, s: &mut S) -> Result<(), CorsError> {
+        let mut pbuf = [0u8; 6];
+        let plen = if let Some(p) = port {
+            pbuf[0] = b':';
+            1 + crate::_swar::write_u64_slice(p as u64, &mut pbuf[1..]).unwrap_or(0)
+        } else {
+            0
+        };
+        let total = scheme.len() + 3 + host.len() + plen;
+        if !s.claim_is_zero_fill()
+            && let Some(dst) = s.try_claim_slice(total)
+        {
+            dst[..scheme.len()].copy_from_slice(scheme);
+            dst[scheme.len()..scheme.len() + 3].copy_from_slice(b"://");
+            let h0 = scheme.len() + 3;
+            dst[h0..h0 + host.len()].copy_from_slice(host);
+            if plen > 0 {
+                dst[h0 + host.len()..].copy_from_slice(&pbuf[..plen]);
+            }
+            return Ok(());
+        }
+        if total <= 128 {
+            let mut stage = [0u8; 128];
+            stage[..scheme.len()].copy_from_slice(scheme);
+            stage[scheme.len()..scheme.len() + 3].copy_from_slice(b"://");
+            let h0 = scheme.len() + 3;
+            stage[h0..h0 + host.len()].copy_from_slice(host);
+            if plen > 0 {
+                stage[h0 + host.len()..total].copy_from_slice(&pbuf[..plen]);
+            }
+            s.try_extend_from_slice(&stage[..total])?;
+            return Ok(());
+        }
+        if s.is_unbounded() {
+            s.reserve(total);
+        }
+        s.try_extend_from_slice(scheme)?;
+        s.try_extend_from_slice(b"://")?;
+        s.try_extend_from_slice(host)?;
+        if plen > 0 {
+            s.try_extend_from_slice(&pbuf[..plen])?;
+        }
+        Ok(())
+    }
+    #[inline]
     fn write_into<S: ByteSink + ?Sized>(&self, s: &mut S) -> Result<(), CorsError> {
         match *self {
             Self::Null => Ok(s.try_extend_from_slice(b"null")?),
-            Self::Tuple { scheme, host, port, .. } => {
-                ensure!(uri::scheme_valid(scheme), CorsError::InvalidOrigin);
-                let a = uri::parse_authority_no_empty_port(host).ok_or(CorsError::InvalidOrigin)?;
-                ensure!(a.host_slice(host).len() == host.len() && a.port().is_none(), CorsError::InvalidOrigin);
-                if s.is_unbounded() {
-                    s.reserve(scheme.len() + 3 + host.len() + if port.is_some() { 6 } else { 0 });
-                }
-                s.try_extend_from_slice(scheme)?;
-                s.try_extend_from_slice(b"://")?;
-                s.try_extend_from_slice(host)?;
-                if let Some(p) = port {
-                    s.try_push(b':')?;
-                    write_u64_sink(p as u64, s)?;
-                }
-                Ok(())
+            Self::Tuple { scheme, host, host_kind, port } => {
+                ensure!(scheme == b"https" || scheme == b"http" || uri::scheme_valid(scheme), CorsError::InvalidOrigin);
+                let host_ok = match host_kind {
+                    HostKind::Ipv4 if uri::_fast_canonical_ipv4(host) => true,
+                    HostKind::Ipv6 if host.len() >= 4 && host[0] == b'[' && host[host.len() - 1] == b']' && uri::is_bare_ipv6(&host[1..host.len() - 1]) => true,
+                    _ => uri::parse_authority_no_empty_port(host).is_some_and(|a| a.host_slice(host).len() == host.len() && a.port().is_none()),
+                };
+                ensure!(host_ok, CorsError::InvalidOrigin);
+                Self::write_tuple_bytes(scheme, host, port, s)
             }
         }
     }
@@ -814,7 +853,7 @@ pub struct CorsDecision<'a> {
     #[doc = "Whether `Vary` must include `Access-Control-Request-Private-Network` (populated for Private Network Access preflight decisions)."]
     pub vary_request_private_network: bool,
 }
-const AUTH_HEADER_SLICE: [&[u8]; 1] = [b"Authorization"];
+static AUTH_HEADER_SLICE: [&[u8]; 1] = [b"Authorization"];
 #[cfg(feature = "alloc")]
 static VARY_PACKED: ([u8; 858], [(u16, u8); 16]) = {
     const PARTS: [&[u8]; 4] = [b"Origin", b"Access-Control-Request-Method", b"Access-Control-Request-Headers", b"Access-Control-Request-Private-Network"];
@@ -1163,7 +1202,7 @@ impl CorsDecision<'_> {
             headers.insert_known_prevalidated_no_compact(KnownHeader::AccessControlAllowCredentials, b"true", true)?;
         }
         if !self.allow_methods.is_empty() {
-            const STD: [CorsMethod<'static>; 9] =
+            static STD: [CorsMethod<'static>; 9] =
                 [CorsMethod::Get, CorsMethod::Head, CorsMethod::Post, CorsMethod::Put, CorsMethod::Delete, CorsMethod::Connect, CorsMethod::Options, CorsMethod::Trace, CorsMethod::Patch];
             let mut mstack = [0u8; 64];
             let mut sink = crate::SliceSink::new(&mut mstack);

@@ -278,6 +278,217 @@ impl ByteSink for alloc::vec::Vec<u8> {
         self.truncate(len);
     }
 }
+#[cfg(feature = "alloc")]
+pub(crate) struct OffsetVecSink<'a> {
+    pub(crate) buf: &'a mut alloc::vec::Vec<u8>,
+    pub(crate) base: usize,
+}
+#[cfg(feature = "alloc")]
+impl ByteSink for OffsetVecSink<'_> {
+    #[inline(always)]
+    fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> {
+        self.buf.try_push(byte)
+    }
+    #[inline(always)]
+    fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> {
+        self.buf.try_extend_from_slice(bytes)
+    }
+    #[inline(always)]
+    fn try_extend_zeros(&mut self, count: usize) -> Result<(), SinkOverflow> {
+        self.buf.try_extend_zeros(count)
+    }
+    #[inline(always)]
+    fn try_claim_slice(&mut self, len: usize) -> Option<&mut [u8]> {
+        self.buf.try_claim_slice(len)
+    }
+    #[inline(always)]
+    fn claim_is_zero_fill(&self) -> bool {
+        true
+    }
+    #[inline(always)]
+    fn reserve(&mut self, additional: usize) {
+        self.buf.reserve(additional);
+    }
+    #[inline(always)]
+    fn is_unbounded(&self) -> bool {
+        true
+    }
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.buf.len() - self.base
+    }
+    #[inline(always)]
+    fn truncate(&mut self, len: usize) {
+        self.buf.truncate(self.base.saturating_add(len));
+    }
+}
+#[cfg(feature = "alloc")]
+#[derive(Clone, Debug)]
+pub(crate) enum StackSpillBuf<const N: usize> {
+    Inline { buf: [u8; N], len: u16 },
+    Heap(alloc::vec::Vec<u8>),
+}
+#[cfg(feature = "alloc")]
+impl<const N: usize> StackSpillBuf<N> {
+    #[inline(always)]
+    pub(crate) fn new() -> Self {
+        Self::Inline { buf: [0u8; N], len: 0 }
+    }
+    #[inline(always)]
+    pub(crate) fn with_zeroed(reserve: usize) -> Self {
+        if reserve <= N {
+            Self::Inline { buf: [0u8; N], len: reserve as u16 }
+        } else {
+            Self::Heap(alloc::vec![0u8; reserve])
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn from_slice(s: &[u8]) -> Self {
+        if s.len() <= N {
+            let mut buf = [0u8; N];
+            buf[..s.len()].copy_from_slice(s);
+            Self::Inline { buf, len: s.len() as u16 }
+        } else {
+            Self::Heap(s.to_vec())
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len as usize],
+            Self::Heap(v) => v,
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn is_inline(&self) -> bool {
+        matches!(self, Self::Inline { .. })
+    }
+    #[inline(always)]
+    pub(crate) fn inline_slice_mut(&mut self) -> Option<(&mut [u8; N], usize)> {
+        match self {
+            Self::Inline { buf, len } => Some((buf, *len as usize)),
+            Self::Heap(_) => None,
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn inline_buf_and_len_mut(&mut self) -> Option<(&mut [u8; N], &mut u16)> {
+        match self {
+            Self::Inline { buf, len } => Some((buf, len)),
+            Self::Heap(_) => None,
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn set(&mut self, s: &[u8]) {
+        if s.len() <= N {
+            match self {
+                Self::Inline { buf, len } => {
+                    buf[..s.len()].copy_from_slice(s);
+                    *len = s.len() as u16;
+                }
+                Self::Heap(_) => *self = Self::from_slice(s),
+            }
+        } else if let Self::Heap(v) = self {
+            v.clear();
+            v.extend_from_slice(s);
+        } else {
+            *self = Self::Heap(s.to_vec());
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn spill_with(&mut self, extra: usize, s: &[u8]) {
+        match self {
+            Self::Heap(v) => {
+                if extra > s.len() {
+                    v.reserve(extra);
+                }
+                v.extend_from_slice(s);
+            }
+            Self::Inline { buf, len } => {
+                let cur = *len as usize;
+                let mut v = alloc::vec::Vec::with_capacity(cur.saturating_add(extra.max(s.len())).max(N.saturating_mul(2)));
+                v.extend_from_slice(&buf[..cur]);
+                v.extend_from_slice(s);
+                *self = Self::Heap(v);
+            }
+        }
+    }
+}
+#[cfg(feature = "alloc")]
+impl<const N: usize> PartialEq for StackSpillBuf<N> {
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+#[cfg(feature = "alloc")]
+impl<const N: usize> Eq for StackSpillBuf<N> {}
+#[cfg(feature = "alloc")]
+impl<const N: usize> ByteSink for StackSpillBuf<N> {
+    #[inline(always)]
+    fn try_push(&mut self, b: u8) -> Result<(), SinkOverflow> {
+        match self {
+            Self::Inline { buf, len } if (*len as usize) < N => {
+                buf[*len as usize] = b;
+                *len += 1;
+            }
+            Self::Heap(v) => v.push(b),
+            _ => self.spill_with(1, &[b]),
+        }
+        Ok(())
+    }
+    #[inline(always)]
+    fn try_extend_from_slice(&mut self, s: &[u8]) -> Result<(), SinkOverflow> {
+        match self {
+            Self::Inline { buf, len } if (*len as usize) + s.len() <= N => {
+                let l = *len as usize;
+                buf[l..l + s.len()].copy_from_slice(s);
+                *len = (l + s.len()) as u16;
+            }
+            Self::Heap(v) => v.extend_from_slice(s),
+            _ => self.spill_with(s.len(), s),
+        }
+        Ok(())
+    }
+    #[inline(always)]
+    fn try_claim_slice(&mut self, extra: usize) -> Option<&mut [u8]> {
+        match self {
+            Self::Inline { buf, len } if (*len as usize).saturating_add(extra) <= N => {
+                let s = *len as usize;
+                *len = (s + extra) as u16;
+                Some(&mut buf[s..s + extra])
+            }
+            _ => None,
+        }
+    }
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+    #[inline(always)]
+    fn truncate(&mut self, new_len: usize) {
+        match self {
+            Self::Inline { len, .. } => {
+                if new_len < *len as usize {
+                    *len = new_len as u16;
+                }
+            }
+            Self::Heap(v) => v.truncate(new_len),
+        }
+    }
+    #[inline(always)]
+    fn is_unbounded(&self) -> bool {
+        true
+    }
+    #[inline(always)]
+    fn reserve(&mut self, additional: usize) {
+        match self {
+            Self::Heap(v) => v.reserve(additional),
+            Self::Inline { len, .. } if (*len as usize).saturating_add(additional) > N => self.spill_with(additional, &[]),
+            Self::Inline { .. } => {}
+        }
+    }
+}
 #[doc = "Executes `f(out)` transactionally, rolling `out` back to its initial length on error and returning bytes written on success."]
 #[inline(always)]
 pub fn write_atomic<S: ByteSink + ?Sized, E, F: FnOnce(&mut S) -> Result<(), E>>(out: &mut S, f: F) -> Result<usize, E> {
