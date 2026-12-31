@@ -30,18 +30,18 @@ pub struct StrictTransportSecurity {
 }
 impl StrictTransportSecurity {
     #[doc = "Creates a new `StrictTransportSecurity` value with `max_age` seconds and both flags disabled."]
-    #[inline(always)]
+    #[inline]
     pub const fn new(max_age: u64) -> Self {
         Self { max_age, include_sub_domains: false, preload: false }
     }
     #[doc = "Consuming builder setter for `includeSubDomains`."]
-    #[inline(always)]
+    #[inline]
     pub const fn with_include_sub_domains(mut self, value: bool) -> Self {
         self.include_sub_domains = value;
         self
     }
     #[doc = "Consuming builder setter for `preload`."]
-    #[inline(always)]
+    #[inline]
     pub const fn with_preload(mut self, value: bool) -> Self {
         self.preload = value;
         self
@@ -55,7 +55,7 @@ impl StrictTransportSecurity {
     fn encoded_len(&self) -> usize {
         8 + crate::_swar::u64_dec_len_rt(self.max_age) + if self.include_sub_domains { 19 } else { 0 } + if self.preload { 9 } else { 0 }
     }
-    #[inline(always)]
+    #[inline]
     fn write_into_slice(&self, dst: &mut [u8]) -> Option<usize> {
         let dst = dst.get_mut(..self.encoded_len())?;
         dst[..8].copy_from_slice(b"max-age=");

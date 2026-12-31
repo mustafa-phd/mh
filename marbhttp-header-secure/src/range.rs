@@ -94,7 +94,7 @@ impl ContentRange {
             Self::Unsatisfied { .. } => true,
         }
     }
-    #[inline(always)]
+    #[inline]
     fn encoded_len(self) -> usize {
         match self {
             Self::Bytes { start, end, complete_len } => {
@@ -108,7 +108,7 @@ impl ContentRange {
             Self::Unsatisfied { complete_len } => 8 + crate::_swar::u64_dec_len_rt(complete_len),
         }
     }
-    #[inline(always)]
+    #[inline]
     fn write_into_bytes_unchecked(&self, buf: &mut [u8]) -> Option<usize> {
         let mut pos = 0usize;
         match *self {

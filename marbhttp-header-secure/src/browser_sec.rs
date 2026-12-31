@@ -410,7 +410,7 @@ pub enum PermissionsAllowlist<'a> {
 }
 
 #[inline]
-fn write_permissions_directive<S: ByteSink + ?Sized>(s: &mut S, emitted: bool, feat: &[u8], allowlist: PermissionsAllowlist<'_>) -> Result<(), BrowserSecError> {
+fn write_permissions_directive(s: &mut dyn ByteSink, emitted: bool, feat: &[u8], allowlist: PermissionsAllowlist<'_>) -> Result<(), BrowserSecError> {
     if emitted {
         s.try_extend_from_slice(b", ")?;
     }
@@ -450,8 +450,8 @@ fn validate_permissions_directive(feat: &[u8], allowlist: PermissionsAllowlist<'
     Ok(())
 }
 
-#[inline]
-fn encode_permissions_policy<S: ByteSink + ?Sized>(directives: &[(&[u8], PermissionsAllowlist<'_>)], out: &mut S) -> Result<usize, BrowserSecError> {
+#[inline(never)]
+fn encode_permissions_policy_dyn(directives: &[(&[u8], PermissionsAllowlist<'_>)], out: &mut dyn ByteSink) -> Result<usize, BrowserSecError> {
     ensure!(!directives.is_empty(), BrowserSecError::Empty);
     write_atomic(out, |s| {
         sfv::write_dedup_iter(
@@ -473,6 +473,11 @@ fn encode_permissions_policy<S: ByteSink + ?Sized>(directives: &[(&[u8], Permiss
             _ => BrowserSecError::InvalidValue,
         })
     })
+}
+
+#[inline]
+fn encode_permissions_policy<S: ByteSink + ?Sized>(directives: &[(&[u8], PermissionsAllowlist<'_>)], out: &mut S) -> Result<usize, BrowserSecError> {
+    encode_permissions_policy_dyn(directives, &mut crate::sink::DynSinkRef(out))
 }
 
 /// Zero-allocation, `no_std`-compatible builder for W3C `Permissions-Policy` headers backed by [`crate::sfv::encode_dict_members`].
