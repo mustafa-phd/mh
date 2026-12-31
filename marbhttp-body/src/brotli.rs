@@ -2836,6 +2836,19 @@ impl BrotliEncoder {
     pub fn dictionary(&self) -> Option<&BrotliSharedDictionary> {
         self.inner.as_deref().and_then(|i| i.dict.as_ref())
     }
+    #[inline(always)]
+    fn emit_oneshot_uncompressed(&mut self, input: &[u8], output: &mut [u8]) -> CodecProgress {
+        let len = input.len();
+        let mlen = (len - 1) as u32;
+        let hdr = (mlen << 4) | (1u32 << 20);
+        output[0] = hdr as u8;
+        output[1] = (hdr >> 8) as u8;
+        output[2] = (hdr >> 16) as u8;
+        output[3..3 + len].copy_from_slice(input);
+        output[3 + len] = 0x03;
+        self.state = BrEncState::Done;
+        CodecProgress { consumed: len, produced: len + 4, finished: true }
+    }
     #[inline]
     fn try_encode_oneshot(&mut self, input: &[u8], output: &mut [u8]) -> Option<CodecProgress> {
         if input.is_empty() {
@@ -2848,55 +2861,20 @@ impl BrotliEncoder {
         }
         let has_dict = self.inner.as_deref().is_some_and(|i| i.dict.is_some());
         if (self.level == CompressionLevel::None || (!has_dict && input.len() <= 32)) && input.len() <= 65_536 && output.len() >= input.len() + 4 {
-            let mlen = (input.len() - 1) as u32;
-            let hdr = (mlen << 4) | (1u32 << 20);
-            output[0] = hdr as u8;
-            output[1] = (hdr >> 8) as u8;
-            output[2] = (hdr >> 16) as u8;
-            output[3..3 + input.len()].copy_from_slice(input);
-            output[3 + input.len()] = 0x03;
-            self.state = BrEncState::Done;
-            return Some(CodecProgress { consumed: input.len(), produced: input.len() + 4, finished: true });
+            return Some(self.emit_oneshot_uncompressed(input, output));
         }
         if !has_dict && self.inner.is_none() && input.len() <= 16_384 && output.len() >= input.len() + 4 {
-            // Compact 2 KiB stack hash table avoids allocating 256 KiB BrHashChain + 64 KiB window on fresh oneshot calls.
-            let mut htab = [0u16; 1024];
             let mut cmds = Vec::new();
-            let (mut pos, mut anchor, mut misses, mut matched_bytes) = (0usize, 0usize, 0usize, 0usize);
             let end = input.len();
-            while pos + 4 <= end {
-                let v = u32::from_le_bytes([input[pos], input[pos + 1], input[pos + 2], input[pos + 3]]);
-                let h = (v.wrapping_mul(0x1e35_a7bd) >> 22) as usize;
-                let prev_slot = htab[h];
-                htab[h] = (pos + 1) as u16;
-                let mut best = (0usize, 0usize);
-                if prev_slot != 0 {
-                    let cp = usize::from(prev_slot - 1);
-                    let dist = pos - cp;
-                    if dist > 0 && input[cp] == input[pos] && input[cp + 1] == input[pos + 1] && input[cp + 2] == input[pos + 2] && input[cp + 3] == input[pos + 3] {
-                        best = (super::match_len_u64(input, cp, pos, 4, end - pos), dist);
-                    }
-                }
-                if best.0 >= 4 {
-                    misses = 0;
-                    matched_bytes += best.0;
-                    let ins_len = pos - anchor;
-                    let (ins_c, ins_ex, ins_nb) = find_insert_code(ins_len);
-                    let (copy_c, copy_ex, copy_nb) = find_copy_code(best.0);
-                    let iac = combine_iac(ins_c, copy_c);
-                    let (dcode, dist_ex, dist_nb) = encode_br_distance(best.1);
-                    cmds.push(BrCmd { lit_start: anchor as u32, ins_len: ins_len as u32, iac, ins_ex: ins_ex as u16, copy_ex: copy_ex as u16, dist_ex, dcode, ins_nb, copy_nb, dist_nb });
-                    if pos + 2 + 4 <= end {
-                        let v1 = u32::from_le_bytes([input[pos + 1], input[pos + 2], input[pos + 3], input[pos + 4]]);
-                        htab[(v1.wrapping_mul(0x1e35_a7bd) >> 22) as usize] = (pos + 2) as u16;
-                    }
-                    pos += best.0;
-                    anchor = pos;
-                } else {
-                    misses += 1;
-                    pos += 1 + (misses >> 5).min(15);
-                }
-            }
+            let (anchor, matched_bytes) = super::oneshot_lz77_scan::<15, false>(input, 0, |anchor, pos, best_len, best_dist| {
+                let ins_len = pos - anchor;
+                let (ins_c, ins_ex, ins_nb) = find_insert_code(ins_len);
+                let (copy_c, copy_ex, copy_nb) = find_copy_code(best_len);
+                let iac = combine_iac(ins_c, copy_c);
+                let (dcode, dist_ex, dist_nb) = encode_br_distance(best_dist);
+                cmds.push(BrCmd { lit_start: anchor as u32, ins_len: ins_len as u32, iac, ins_ex: ins_ex as u16, copy_ex: copy_ex as u16, dist_ex, dcode, ins_nb, copy_nb, dist_nb });
+                0
+            });
             if !cmds.is_empty() && (matched_bytes > cmds.len() * 2 + 8 || end < 256) {
                 if anchor < end {
                     let ins_len = end - anchor;
@@ -2915,15 +2893,7 @@ impl BrotliEncoder {
                 }
             }
             // Incompressible or didn't shrink: emit uncompressed meta-block directly into output (0 heap allocations if no matches).
-            let mlen = (end - 1) as u32;
-            let hdr = (mlen << 4) | (1u32 << 20);
-            output[0] = hdr as u8;
-            output[1] = (hdr >> 8) as u8;
-            output[2] = (hdr >> 16) as u8;
-            output[3..3 + end].copy_from_slice(input);
-            output[3 + end] = 0x03;
-            self.state = BrEncState::Done;
-            return Some(CodecProgress { consumed: end, produced: end + 4, finished: true });
+            return Some(self.emit_oneshot_uncompressed(input, output));
         }
         None
     }

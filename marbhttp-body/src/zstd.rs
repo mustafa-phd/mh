@@ -2656,27 +2656,7 @@ impl ZstdEncInner {
                 if ll > 0 {
                     self.literals.extend_from_slice(&win[anchor..pos]);
                 }
-                let offset_val = if ll > 0 && best_dist == rep[0] {
-                    1u32
-                } else if best_dist == rep[1] {
-                    rep.swap(0, 1);
-                    if ll > 0 {
-                        2
-                    } else {
-                        1
-                    }
-                } else if best_dist == rep[2] {
-                    rep = [best_dist, rep[0], rep[1]];
-                    if ll > 0 {
-                        3
-                    } else {
-                        2
-                    }
-                } else {
-                    let val = if ll == 0 && rep[0] > 1 && best_dist == rep[0] - 1 { 3 } else { (best_dist + 3) as u32 };
-                    rep = [best_dist, rep[0], rep[1]];
-                    val
-                };
+                let offset_val = encode_repeat_offset(&mut rep, best_dist, ll);
                 self.seqs.push(ZstdSeq { ll: ll as u32, ml: best_len as u32, offset_val });
 
                 // Insert a few intermediate positions into hash table for better chaining
@@ -2828,6 +2808,31 @@ pub struct ZstdEncoder {
     inner: Option<Box<ZstdEncInner>>,
 }
 
+#[inline(always)]
+fn encode_repeat_offset(rep: &mut [usize; 3], best_dist: usize, ll: usize) -> u32 {
+    if ll > 0 && best_dist == rep[0] {
+        1
+    } else if best_dist == rep[1] {
+        rep.swap(0, 1);
+        if ll > 0 {
+            2
+        } else {
+            1
+        }
+    } else if best_dist == rep[2] {
+        *rep = [best_dist, rep[0], rep[1]];
+        if ll > 0 {
+            3
+        } else {
+            2
+        }
+    } else {
+        let val = if ll == 0 && rep[0] > 1 && best_dist == rep[0] - 1 { 3 } else { (best_dist + 3) as u32 };
+        *rep = [best_dist, rep[0], rep[1]];
+        val
+    }
+}
+
 const _: () = assert!(core::mem::size_of::<ZstdEncoder>() <= 32);
 
 impl Default for ZstdEncoder {
@@ -2924,78 +2929,19 @@ impl ZstdEncoder {
         let mut comp_tmp = Vec::new();
         let mut use_compressed = false;
         if try_small_compress {
-            // Compact 2 KiB stack hash table avoids allocating 320 KiB streaming HashChain4 on fresh oneshot calls.
-            let mut htab = [0u16; 1024];
             let mut rep = [1usize, 4, 8];
             let mut literals = Vec::new();
             let mut seqs = Vec::new();
-            let (mut pos, mut anchor, mut misses, mut matched_bytes) = (0usize, 0usize, 0usize, 0usize);
             let end = input.len();
-            while pos + 4 <= end {
-                let v = u32::from_le_bytes([input[pos], input[pos + 1], input[pos + 2], input[pos + 3]]);
-                let h = (v.wrapping_mul(0x1e35_a7bd) >> 22) as usize;
-                let prev_slot = htab[h];
-                htab[h] = (pos + 1) as u16;
-
-                let mut best = (0usize, 0usize);
-                let r0 = rep[0];
-                if r0 > 0 && pos >= r0 {
-                    let rp = pos - r0;
-                    if input[rp] == input[pos] && input[rp + 1] == input[pos + 1] && input[rp + 2] == input[pos + 2] {
-                        best = (match_len_u64(input, rp, pos, 3, end - pos), r0);
-                    }
+            let (anchor, matched_bytes) = super::oneshot_lz77_scan::<31, true>(input, rep[0], |anchor, pos, best_len, best_dist| {
+                let ll = pos - anchor;
+                if ll > 0 {
+                    literals.extend_from_slice(&input[anchor..pos]);
                 }
-                if best.0 < 32 && prev_slot != 0 {
-                    let cp = usize::from(prev_slot - 1);
-                    let dist = pos - cp;
-                    if dist > 0 && input[cp] == input[pos] && input[cp + 1] == input[pos + 1] && input[cp + 2] == input[pos + 2] && input[cp + 3] == input[pos + 3] {
-                        let ml = match_len_u64(input, cp, pos, 4, end - pos);
-                        if ml > best.0 {
-                            best = (ml, dist);
-                        }
-                    }
-                }
-                let (best_len, best_dist) = best;
-                if best_len >= 4 || (best_len >= 3 && best_dist == rep[0]) {
-                    misses = 0;
-                    matched_bytes += best_len;
-                    let ll = pos - anchor;
-                    if ll > 0 {
-                        literals.extend_from_slice(&input[anchor..pos]);
-                    }
-                    let offset_val: u32 = if best_dist == rep[0] && ll > 0 {
-                        1u32
-                    } else if best_dist == rep[1] {
-                        rep.swap(0, 1);
-                        if ll > 0 {
-                            2
-                        } else {
-                            1
-                        }
-                    } else if best_dist == rep[2] {
-                        rep = [best_dist, rep[0], rep[1]];
-                        if ll > 0 {
-                            3
-                        } else {
-                            2
-                        }
-                    } else {
-                        let val = if ll == 0 && rep[0] > 1 && best_dist == rep[0] - 1 { 3 } else { (best_dist + 3) as u32 };
-                        rep = [best_dist, rep[0], rep[1]];
-                        val
-                    };
-                    seqs.push(ZstdSeq { ll: ll as u32, ml: best_len as u32, offset_val });
-                    if pos + 2 + 4 <= end {
-                        let v1 = u32::from_le_bytes([input[pos + 1], input[pos + 2], input[pos + 3], input[pos + 4]]);
-                        htab[(v1.wrapping_mul(0x1e35_a7bd) >> 22) as usize] = (pos + 2) as u16;
-                    }
-                    pos += best_len;
-                    anchor = pos;
-                } else {
-                    misses += 1;
-                    pos += 1 + (misses >> 5).min(31);
-                }
-            }
+                let offset_val = encode_repeat_offset(&mut rep, best_dist, ll);
+                seqs.push(ZstdSeq { ll: ll as u32, ml: best_len as u32, offset_val });
+                rep[0]
+            });
             if !seqs.is_empty() && matched_bytes > seqs.len() * 2 + 8 {
                 if anchor < end {
                     literals.extend_from_slice(&input[anchor..end]);

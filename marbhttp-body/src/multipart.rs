@@ -3319,53 +3319,19 @@ fn mp_drain_epilogue<S: MultipartPullSource, D: MultipartStreamDecoder>(src: &mu
 }
 #[cfg(feature = "alloc")]
 struct BodyMultipartSource<B: crate::Body, const BUF: usize> {
-    body: B,
-    current: Option<B::Data>,
-    cur_pos: usize,
-    buf: alloc::vec::Vec<u8>,
-    pos: usize,
-    eof: bool,
+    pull: crate::body::BodyPullBuf<B>,
 }
 #[cfg(feature = "alloc")]
 impl<B: crate::Body + core::fmt::Debug, const BUF: usize> core::fmt::Debug for BodyMultipartSource<B, BUF> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("BodyMultipartSource")
-            .field("body", &self.body)
-            .field("has_current", &self.current.is_some())
-            .field("cur_pos", &self.cur_pos)
-            .field("buf_len", &self.buf.len())
-            .field("pos", &self.pos)
-            .field("eof", &self.eof)
+            .field("body", self.pull.body())
+            .field("has_current", &self.pull.has_current())
+            .field("cur_pos", &self.pull.cur_pos())
+            .field("buf_len", &self.pull.buf_len())
+            .field("pos", &self.pull.pos())
+            .field("eof", &self.pull.is_eof())
             .finish()
-    }
-}
-#[cfg(feature = "alloc")]
-impl<B: crate::Body, const BUF: usize> BodyMultipartSource<B, BUF>
-where
-    B::Data: AsRef<[u8]>,
-{
-    #[inline(always)]
-    fn active_slice(&self) -> &[u8] {
-        if self.pos < self.buf.len() {
-            &self.buf[self.pos..]
-        } else if let Some(ref cur) = self.current {
-            &cur.as_ref()[self.cur_pos..]
-        } else {
-            &[]
-        }
-    }
-    #[inline(always)]
-    fn clear_if_empty(&mut self) {
-        if self.pos >= self.buf.len() {
-            self.buf.clear();
-            self.pos = 0;
-        }
-        if let Some(ref cur) = self.current
-            && self.cur_pos >= cur.as_ref().len()
-        {
-            self.current = None;
-            self.cur_pos = 0;
-        }
     }
 }
 #[cfg(feature = "alloc")]
@@ -3376,136 +3342,29 @@ where
     type Error = BodyMultipartError<B::Error>;
     #[inline(always)]
     fn base_and_buffered(&self) -> (usize, &[u8]) {
-        if self.pos < self.buf.len() {
-            (self.buf.as_ptr() as usize, &self.buf[self.pos..])
-        } else if let Some(ref cur) = self.current {
-            let s = cur.as_ref();
-            (s.as_ptr() as usize, &s[self.cur_pos..])
-        } else {
-            (0, &[])
-        }
+        self.pull.base_and_buffered()
     }
     #[inline(always)]
     fn buffered(&self) -> &[u8] {
-        self.active_slice()
+        self.pull.active_slice()
     }
     #[inline(always)]
     fn slice_range(&self, start: usize, end: usize) -> &[u8] {
-        if !self.buf.is_empty() {
-            &self.buf[start..end]
-        } else if let Some(ref cur) = self.current {
-            &cur.as_ref()[start..end]
-        } else {
-            &[]
-        }
+        self.pull.slice_range(start, end)
     }
     #[inline(always)]
     fn maybe_reset(&mut self) {
-        self.clear_if_empty();
+        self.pull.clear_if_empty();
     }
     #[inline(always)]
     fn advance(&mut self, n: usize, compact: bool) {
-        if self.pos < self.buf.len() {
-            self.pos += n;
-            if compact && self.pos >= self.buf.len() {
-                self.buf.clear();
-                self.pos = 0;
-            }
-        } else if self.current.is_some() {
-            self.cur_pos += n;
-            if compact {
-                self.clear_if_empty();
-            }
-        }
+        self.pull.advance(n, compact);
     }
     fn refill(&mut self, max_buf: usize) -> Result<bool, Self::Error> {
-        if self.pos > 0 {
-            if self.pos >= self.buf.len() {
-                self.buf.clear();
-            } else {
-                self.buf.copy_within(self.pos.., 0);
-                self.buf.truncate(self.buf.len() - self.pos);
-            }
-            self.pos = 0;
-        }
-        // If buf is empty and current still has unread bytes, we need more bytes across a boundary:
-        // spill current into buf (enforcing max_buf BEFORE copying).
-        if self.buf.is_empty()
-            && let Some(cur) = self.current.take()
-        {
-            let rem = &cur.as_ref()[self.cur_pos..];
-            self.cur_pos = 0;
-            if !rem.is_empty() {
-                if rem.len() >= max_buf {
-                    return Err(BodyMultipartError::Multipart(ME::MalformedDelimiter));
-                }
-                if self.buf.capacity() == 0 && BUF > 0 {
-                    self.buf.reserve(BUF.min(max_buf).max(rem.len()));
-                }
-                self.buf.extend_from_slice(rem);
-            }
-        }
-        // If buf is non-empty and current has leftover bytes from a previous capped spill, move them first.
-        if !self.buf.is_empty()
-            && let Some(cur) = self.current.take()
-        {
-            let rem = &cur.as_ref()[self.cur_pos..];
-            if !rem.is_empty() {
-                if self.buf.len() >= max_buf {
-                    return Err(BodyMultipartError::Multipart(ME::MalformedDelimiter));
-                }
-                let room = max_buf - self.buf.len();
-                if rem.len() <= room {
-                    self.buf.extend_from_slice(rem);
-                    self.cur_pos = 0;
-                } else {
-                    self.buf.extend_from_slice(&rem[..room]);
-                    self.cur_pos += room;
-                    self.current = Some(cur);
-                }
-                return Ok(true);
-            }
-            self.cur_pos = 0;
-        }
-        if self.eof {
-            return Ok(false);
-        }
-        if self.buf.len() >= max_buf {
-            return Err(BodyMultipartError::Multipart(ME::MalformedDelimiter));
-        }
-        loop {
-            match self.body.next_frame().map_err(BodyMultipartError::Body)? {
-                Some(crate::BodyFrame::Data(chunk)) => {
-                    let s = chunk.as_ref();
-                    if s.is_empty() {
-                        continue;
-                    }
-                    if self.buf.is_empty() {
-                        // Zero-copy fast path: hold chunk directly without copying into heap Vec!
-                        self.current = Some(chunk);
-                        self.cur_pos = 0;
-                        return Ok(true);
-                    }
-                    let room = max_buf - self.buf.len();
-                    if self.buf.capacity() == 0 && BUF > 0 {
-                        self.buf.reserve(BUF.min(max_buf).max(s.len().min(room)));
-                    }
-                    if s.len() <= room {
-                        self.buf.extend_from_slice(s);
-                    } else {
-                        self.buf.extend_from_slice(&s[..room]);
-                        self.current = Some(chunk);
-                        self.cur_pos = room;
-                    }
-                    return Ok(true);
-                }
-                Some(crate::BodyFrame::Trailers(_)) => {}
-                None => {
-                    self.eof = true;
-                    return Ok(false);
-                }
-            }
-        }
+        self.pull.refill(max_buf, BUF).map_err(|e| match e {
+            crate::body::PullRefillError::Body(e) => BodyMultipartError::Body(e),
+            crate::body::PullRefillError::BufferFull => BodyMultipartError::Multipart(ME::MalformedDelimiter),
+        })
     }
 }
 #[cfg(feature = "alloc")]
@@ -3536,7 +3395,7 @@ impl<B: crate::Body, D, const BUF: usize> BodyMultipart<B, D, BUF> {
     #[doc = "Wraps `body` and `decoder` into a streaming multipart field reader."]
     #[inline]
     pub fn new(body: B, decoder: D) -> Self {
-        Self { src: BodyMultipartSource { body, current: None, cur_pos: 0, buf: alloc::vec::Vec::new(), pos: 0, eof: false }, decoder, constraints: None, in_part: false, done: false }
+        Self { src: BodyMultipartSource { pull: crate::body::BodyPullBuf::new(body) }, decoder, constraints: None, in_part: false, done: false }
     }
     #[doc = "Attaches owned O(1) runtime [`MultipartConstraints`] enforced on every subsequent part."]
     #[inline]
@@ -3572,17 +3431,17 @@ impl<B: crate::Body, D, const BUF: usize> BodyMultipart<B, D, BUF> {
     #[doc = "Returns a shared reference to the underlying [`crate::Body`]."]
     #[inline(always)]
     pub const fn body(&self) -> &B {
-        &self.src.body
+        self.src.pull.body()
     }
     #[doc = "Returns a mutable reference to the underlying [`crate::Body`]."]
     #[inline(always)]
     pub const fn body_mut(&mut self) -> &mut B {
-        &mut self.src.body
+        self.src.pull.body_mut()
     }
     #[doc = "Consumes this reader and returns the underlying `(body, decoder)` pair."]
     #[inline]
     pub fn into_inner(self) -> (B, D) {
-        (self.src.body, self.decoder)
+        (self.src.pull.into_body(), self.decoder)
     }
 }
 #[cfg(feature = "alloc")]
@@ -3593,7 +3452,7 @@ where
     #[doc = "Returns any unconsumed bytes currently buffered after the last consumed token (such as epilogue bytes after `--boundary--`)."]
     #[inline]
     pub fn remaining_buffered(&self) -> &[u8] {
-        self.src.active_slice()
+        self.src.pull.active_slice()
     }
 }
 #[cfg(feature = "alloc")]
