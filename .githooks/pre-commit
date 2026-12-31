@@ -1,25 +1,4 @@
 #!/bin/sh
 set -eu
 
-HOOK_TAG="pre-commit"
-HOOK_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
-. "${HOOK_ROOT}/scripts/_hook_common.sh"
-
-check_rustfmt_tracked() {
-    git ls-files --cached --others --exclude-standard '*.rs' | grep -v '^bench/competitors_ext/' | while IFS= read -r f; do
-        [ -f "$f" ] && printf '%s\n' "$f"
-    done | xargs rustfmt --config-path rustfmt.toml --edition 2024 --check
-}
-
-run_step bash scripts/verify_guardrails.sh
-run_step check_lockfile
-run_step cargo fmt --all -- --check
-run_step check_rustfmt_tracked
-run_step check_rustfmt_fuzz
-run_step cargo clippy --no-deps --no-default-features $H1_PKG_FLAGS --lib --tests -- -D warnings
-run_step cargo clippy --no-deps --no-default-features --features alloc $H1_PKG_FLAGS --lib --tests -- -D warnings
-run_step cargo clippy --no-deps --no-default-features $H23_PKG_FLAGS --lib --tests -- -D warnings
-run_step cargo clippy --no-deps --workspace --all-targets -- -D warnings
-run_step cargo clippy --no-deps $H1_PKG_FLAGS -p marbhttp-h2 --all-features --all-targets -- -D warnings
-run_step cargo clippy --no-deps -p marbhttp-h3 --features std --all-targets -- -D warnings
-run_step check_clippy_fuzz
+exec bash scripts/verify_guardrails.sh --pre-commit "$@"

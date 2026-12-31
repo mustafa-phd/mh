@@ -5,11 +5,23 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
 RUN_FEATURE_MATRIX=0
+RUN_PRE_COMMIT=0
 RUN_RATTLE_DIFF=1
+RUN_OFFLINE_TESTS=1
 REQUIRE_ANTT=0
 REQUIRE_RATTLE=0
-STRICT_PROVENANCE="${STRICT_PROVENANCE:-0}"
+STRICT_PROVENANCE="${STRICT_PROVENANCE:-1}"
 REQUIRE_KANI="${STRICT_KANI:-0}"
+EMIT_JSON=0
+REPORT_JSON_PATH=""
+
+log_msg() {
+    if [ "$EMIT_JSON" -eq 1 ]; then
+        printf '%s\n' "$*" >&2
+    else
+        printf '%s\n' "$*"
+    fi
+}
 
 usage() {
     cat <<'EOF'
@@ -23,9 +35,11 @@ Runs automated static guardrails and formal verification checks across the marbh
      - Zero `.unwrap()`, `todo!(`, or `unimplemented!(` anywhere in library src/ (outside comments).
      - Zero `.expect(`, `panic!(`, or `unreachable!(` in hot parser/decoder/encoder paths, and
        zero new unapproved occurrences in any library src/ file.
-  4. Strict-provenance pointer-cast audit in marbhttp-*/src/:
-     - Audits raw pointer-to-integer casts (`.as_ptr() as usize`, `as *const _ as usize`, etc.;
-       `.addr()` is allowed). Reports count in default mode; fails non-zero with --strict-provenance.
+  4. Strict-provenance pointer-cast audit in marbhttp-*/src/ (STRICT_PROVENANCE=1 by default):
+     - Enforces 0 raw pointer-to-integer casts across `marbhttp-header/src/` and all non-audited
+       library files (and caps audited legacy address-only sites in `#![forbid(unsafe_code)]` crates;
+       `.addr()` is preferred). Use --strict-provenance-zero to fail on audited legacy sites too,
+       or --no-strict-provenance / STRICT_PROVENANCE=0 for audit-only mode.
   5. Proof-shortcut & hole sweep across `.antt`, `.rt`, `BUILD.bazel`/`MODULE.bazel`/`*.bzl`,
      `antt-project.json`, and `verification/**/*.sh`:
      - Zero `unproved`, `proved = False`, `--unproved`, `sorry`, `admit`, `axiom` (`"axioms"`),
@@ -37,9 +51,11 @@ Runs automated static guardrails and formal verification checks across the marbh
   7. Static Kani harness wiring & proof-shortcut audit (`bench/src/kani_proofs.rs`):
      - Verifies `kani_proofs` is wired into `bench/src/lib.rs`, declares non-zero harnesses,
        and contains zero `kani::assume(false)` or empty harness stubs.
-  8. Formal toolchain & Rattle differential verification:
+  8. Formal toolchain, Rattle differential, & offline self-test verification:
      - Runs `cargo test -p bench --test rattle_differential` by default so drift between
        `verification/rattle/*/src/lib.rt` models and `marbhttp-*` Rust crates is caught automatically.
+     - Runs offline self-tests by default: Kani smoke test (`kani_proof_helpers_smoke_test`),
+       `perf_stat_gate.sh --self-test`, `pgo_bolt_gate.sh --self-test`, and `rfc_conformance` unit tests.
      - Automatically runs `antt check --no-cache verification/antt/src` whenever `antt` is
        configured (`ANTT_BIN`, PATH, or `~/.local/bin/antt`) or `--verify-antt` is passed.
      - Automatically runs Rattle Bazel verification whenever Bazel + pre-built Rattle are
@@ -47,25 +63,37 @@ Runs automated static guardrails and formal verification checks across the marbh
      - Runs `cargo kani -p bench` when `--verify-kani` or `STRICT_KANI=1` is set.
 
 Options:
-  --feature-matrix     Also run `--no-default-features`, `--no-default-features --features alloc`
-                       (HTTP/1.x + H3), `--all-features` (HTTP/1.x + H2, plus H3
-                       `--features std,quinn-proto,quinn-proto-ring,quinn`) debug tests, and on x86_64 an
-                       `+avx2,+bmi1,+bmi2` compile check for header crates.
-  --skip-rattle-diff   Skip `cargo test -p bench --test rattle_differential` (static checks only).
-  --strict-provenance  Fail non-zero if any raw pointer-to-integer cast exists in marbhttp-*/src/
-                       (or set STRICT_PROVENANCE=1).
-  --verify-kani        Require `cargo-kani` and run `cargo kani -p bench`, failing non-zero if
-                       unavailable or if any harness fails (or set STRICT_KANI=1).
-  --verify-antt        Require `antt` and fail non-zero if unavailable or if any proof fails.
-  --verify-rattle      Require Bazel + pre-built Rattle (`MH_RATTLE_DIR`) and fail non-zero if
-                       unavailable or if `bazel build //...` fails.
-  --require-formal     Implies both `--verify-antt` and `--verify-rattle`.
-  -h, --help           Show this help message and exit.
+  --pre-commit             Run full pre-commit gates (guardrails + locked metadata + rustfmt +
+                           clippy feature matrix + fuzz clippy; used by `.githooks/pre-commit`).
+  --feature-matrix         Also run `--no-default-features`, `--no-default-features --features alloc`
+                           (HTTP/1.x + H3), `--all-features` (HTTP/1.x + H2, plus H3
+                           `--features std,quinn-proto,quinn-proto-ring,quinn`) debug tests, and on x86_64 an
+                           `+avx2,+bmi1,+bmi2` compile check for header crates.
+  --skip-rattle-diff       Skip `cargo test -p bench --test rattle_differential`.
+  --skip-offline-tests     Skip offline Kani/perf/PGO/rfc_conformance self-tests.
+  --strict-provenance      Enforce strict provenance in marbhttp-*/src/ (default: STRICT_PROVENANCE=1).
+  --strict-provenance-zero Enforce 0 raw pointer-to-integer casts even in audited legacy files.
+  --no-strict-provenance   Downgrade pointer-to-integer cast enforcement to informational reporting.
+  --verify-kani            Require `cargo-kani` and run `cargo kani -p bench`, failing non-zero if
+                           unavailable or if any harness fails (or set STRICT_KANI=1).
+  --verify-antt            Require `antt` and fail non-zero if unavailable or if any proof fails.
+  --verify-rattle          Require Bazel + pre-built Rattle (`MH_RATTLE_DIR`) and fail non-zero if
+                           unavailable or if `bazel build //...` fails.
+  --require-formal         Implies both `--verify-antt` and `--verify-rattle`.
+  --json                   Emit structured machine-readable JSON compliance evidence to stdout
+                           (progress messages are routed to stderr).
+  --report-json <path>     Write structured machine-readable JSON compliance evidence to <path>
+                           alongside normal human-readable output.
+  -h, --help               Show this help message and exit.
 EOF
 }
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        --pre-commit)
+            RUN_PRE_COMMIT=1
+            shift
+            ;;
         --feature-matrix)
             RUN_FEATURE_MATRIX=1
             shift
@@ -74,8 +102,20 @@ while [ "$#" -gt 0 ]; do
             RUN_RATTLE_DIFF=0
             shift
             ;;
+        --skip-offline-tests)
+            RUN_OFFLINE_TESTS=0
+            shift
+            ;;
         --strict-provenance)
             STRICT_PROVENANCE=1
+            shift
+            ;;
+        --strict-provenance-zero)
+            STRICT_PROVENANCE=zero
+            shift
+            ;;
+        --no-strict-provenance)
+            STRICT_PROVENANCE=0
             shift
             ;;
         --verify-kani)
@@ -95,6 +135,18 @@ while [ "$#" -gt 0 ]; do
             REQUIRE_RATTLE=1
             shift
             ;;
+        --json)
+            EMIT_JSON=1
+            shift
+            ;;
+        --report-json)
+            if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+                printf '[guardrails] ERROR: --report-json requires a file path\n' >&2
+                exit 2
+            fi
+            REPORT_JSON_PATH="$2"
+            shift 2
+            ;;
         -h|--help)
             usage
             exit 0
@@ -107,7 +159,93 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-STRICT_PROVENANCE="$STRICT_PROVENANCE" python3 -B - <<'PY'
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/marbhttp_guardrails.XXXXXX")"
+STATIC_JSON="${TMP_DIR}/static.json"
+CHECKS_JSONL="${TMP_DIR}/checks.jsonl"
+: >"$CHECKS_JSONL"
+OVERALL_STATUS="pass"
+
+record_check() {
+    local name="$1"
+    local status="$2"
+    local details="$3"
+    local passed_tests="${4:-}"
+    python3 -B - "$CHECKS_JSONL" "$name" "$status" "$details" "$passed_tests" <<'PY'
+import json
+import sys
+
+path, name, status, details, passed_tests = sys.argv[1:6]
+entry = {"name": name, "status": status, "details": details}
+if passed_tests != "":
+    entry["passed_tests"] = int(passed_tests)
+with open(path, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(entry) + "\n")
+PY
+}
+
+emit_compliance_report() {
+    local exit_code="$1"
+    if [ "$exit_code" -ne 0 ]; then
+        OVERALL_STATUS="fail"
+    fi
+    if [ "$EMIT_JSON" -eq 1 ] || [ -n "$REPORT_JSON_PATH" ]; then
+        local git_commit
+        git_commit="$(git rev-parse HEAD 2>/dev/null || printf 'unknown')"
+        python3 -B - "$STATIC_JSON" "$CHECKS_JSONL" "$OVERALL_STATUS" "$STRICT_PROVENANCE" "$git_commit" "$EMIT_JSON" "$REPORT_JSON_PATH" <<'PY'
+import datetime
+import json
+import os
+import sys
+
+static_path, checks_path, overall_status, strict_prov, git_commit, emit_stdout, report_path = sys.argv[1:8]
+static_data = {}
+if os.path.isfile(static_path):
+    with open(static_path, "r", encoding="utf-8") as fh:
+        static_data = json.load(fh)
+
+checks = []
+if os.path.isfile(checks_path):
+    with open(checks_path, "r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if line:
+                checks.append(json.loads(line))
+
+report = {
+    "schema_version": 1,
+    "tool": "scripts/verify_guardrails.sh",
+    "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "git_commit": git_commit,
+    "status": overall_status,
+    "strict_provenance": strict_prov,
+    "counters": static_data.get("counters", {}),
+    "checks": checks,
+    "violations": static_data.get("violations", []),
+}
+rendered = json.dumps(report, indent=2) + "\n"
+if report_path:
+    parent = os.path.dirname(os.path.abspath(report_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(report_path, "w", encoding="utf-8") as fh:
+        fh.write(rendered)
+if emit_stdout == "1":
+    sys.stdout.write(rendered)
+PY
+    fi
+}
+
+cleanup_and_report() {
+    local rc=$?
+    trap - EXIT
+    emit_compliance_report "$rc" || true
+    rm -rf "$TMP_DIR"
+    exit "$rc"
+}
+trap cleanup_and_report EXIT
+
+STRICT_PROVENANCE="$STRICT_PROVENANCE" STATIC_JSON="$STATIC_JSON" EMIT_JSON="$EMIT_JSON" python3 -B - <<'PY'
+import json
 import os
 import re
 import sys
@@ -131,7 +269,10 @@ kani_empty_harness_re = re.compile(r'\bkani_harness!\s*\([^,]+,\s*(?:unwind\s*=\
 kani_empty_fn_re = re.compile(r'#\[(?:cfg_attr\s*\(\s*kani\s*,\s*)?kani::proof(?:\s*\))?\]\s*(?:#\[[^\]]*\]\s*)*(?:pub\s+)?fn\s+[A-Za-z0-9_]+\s*\(\s*\)\s*\{\s*\}')
 kani_harness_decl_re = re.compile(r'\bkani_harness!\s*\(\s*([A-Za-z0-9_]+)\b')
 kani_proof_attr_re = re.compile(r'#\[(?:cfg_attr\s*\(\s*kani\s*,\s*)?kani::proof(?:\s*\))?\]')
-strict_provenance = os.environ.get("STRICT_PROVENANCE", "0") == "1"
+strict_provenance_mode = os.environ.get("STRICT_PROVENANCE", "1")
+static_json_path = os.environ.get("STATIC_JSON", "")
+emit_json = os.environ.get("EMIT_JSON", "0") == "1"
+out_stream = sys.stderr if emit_json else sys.stdout
 
 # Audited cold/infallible sites in marbhttp-*/src/ (NOT hot parser paths) with explicit
 # per-file maximum occurrence caps so no new `.expect(`, `panic!(`, or `unreachable!(` can
@@ -141,6 +282,19 @@ audited_cold_panic_caps = {
     "marbhttp-header-secure/src/extensions.rs": 1,
 }
 audited_cold_panic_counts = {k: 0 for k in audited_cold_panic_caps}
+
+# Audited legacy raw pointer-to-integer casts in `#![forbid(unsafe_code)]` crates
+# (address-only offset/ASLR entropy, never int-to-ptr provenance reconstruction) with
+# explicit per-file maximum caps so ZERO new raw ptr-to-int casts can slip into any file
+# (and 0 are allowed in unsafe-containing marbhttp-header/src/).
+audited_legacy_ptr_cast_caps = {
+    "marbhttp-body/src/body.rs": 2,
+    "marbhttp-body/src/codec.rs": 1,
+    "marbhttp-body/src/io.rs": 3,
+    "marbhttp-body/src/multipart.rs": 4,
+    "marbhttp-header-secure/src/lib.rs": 1,
+}
+audited_legacy_ptr_cast_counts = {k: 0 for k in audited_legacy_ptr_cast_caps}
 
 # Hot parser/decoder/encoder paths that must remain 100% free of all panicking ops.
 hot_parser_files = {
@@ -213,6 +367,13 @@ hot_parser_files = {
 
 errors = []
 ptr_cast_findings = []
+unapproved_ptr_casts = []
+audited_legacy_ptr_casts = 0
+forbidden_attr_count = 0
+inline_cfg_test_count = 0
+panic_violation_count = 0
+proof_shortcut_count = 0
+invalid_rattle_contract_count = 0
 files_scanned = 0
 lib_src_scanned = 0
 verification_files_scanned = 0
@@ -220,7 +381,9 @@ rattle_crates_checked = 0
 kani_harnesses_audited = 0
 
 # Self-check: ensure every hardcoded file path in guardrail allowlists/hot-lists exists on disk.
-for tracked_path in sorted(hot_parser_files | set(audited_cold_panic_caps.keys())):
+for tracked_path in sorted(
+    hot_parser_files | set(audited_cold_panic_caps.keys()) | set(audited_legacy_ptr_cast_caps.keys())
+):
     if not os.path.isfile(tracked_path):
         errors.append(f"stale-guardrail-path: scripts/verify_guardrails.sh references nonexistent file `{tracked_path}`")
 
@@ -241,6 +404,7 @@ for r in roots:
             for lineno, line in enumerate(fh, 1):
                 code = line.split("//", 1)[0]
                 if forbidden_attr_re.search(code):
+                    forbidden_attr_count += 1
                     errors.append(f"forbidden-attribute: {rel}:{lineno}: {line.strip()}")
 
 # 2 & 3. Inline #[cfg(test)] and panic-freedom sweep across marbhttp-*/src/
@@ -257,19 +421,37 @@ for r in roots:
             for lineno, line in enumerate(fh, 1):
                 code = line.split("//", 1)[0]
                 if inline_cfg_test_re.search(code):
+                    inline_cfg_test_count += 1
                     errors.append(f"inline-cfg-test: {rel}:{lineno}: {line.strip()}")
                 if ptr_to_int_re.search(code):
-                    ptr_cast_findings.append(f"strict-provenance-ptr-cast: {rel}:{lineno}: {line.strip()}")
+                    finding = f"strict-provenance-ptr-cast: {rel}:{lineno}: {line.strip()}"
+                    ptr_cast_findings.append(finding)
+                    if strict_provenance_mode == "zero":
+                        unapproved_ptr_casts.append(finding)
+                    elif rel in audited_legacy_ptr_cast_caps:
+                        audited_legacy_ptr_cast_counts[rel] += 1
+                        audited_legacy_ptr_casts += 1
+                        if audited_legacy_ptr_cast_counts[rel] > audited_legacy_ptr_cast_caps[rel]:
+                            unapproved_ptr_casts.append(
+                                f"strict-provenance-cap-exceeded: {rel}:{lineno}: "
+                                f"found {audited_legacy_ptr_cast_counts[rel]} > cap {audited_legacy_ptr_cast_caps[rel]}: {line.strip()}"
+                            )
+                    else:
+                        unapproved_ptr_casts.append(finding)
                 if always_banned_panic_re.search(code):
+                    panic_violation_count += 1
                     errors.append(f"banned-panic-op: {rel}:{lineno}: {line.strip()}")
                 if cold_only_panic_re.search(code):
                     if rel in hot_parser_files:
+                        panic_violation_count += 1
                         errors.append(f"hot-path-panic-op: {rel}:{lineno}: {line.strip()}")
                     elif rel not in audited_cold_panic_caps:
+                        panic_violation_count += 1
                         errors.append(f"unaudited-panic-op: {rel}:{lineno}: {line.strip()}")
                     else:
                         audited_cold_panic_counts[rel] += 1
                         if audited_cold_panic_counts[rel] > audited_cold_panic_caps[rel]:
+                            panic_violation_count += 1
                             errors.append(
                                 f"audited-panic-cap-exceeded: {rel}:{lineno}: "
                                 f"found {audited_cold_panic_counts[rel]} > cap {audited_cold_panic_caps[rel]}: {line.strip()}"
@@ -300,12 +482,15 @@ for root, dirs, files in os.walk("."):
             text = fh.read()
         for lineno, line in enumerate(text.splitlines(), 1):
             if proof_shortcut_re.search(line):
+                proof_shortcut_count += 1
                 errors.append(f"proof-shortcut: {rel}:{lineno}: {line.strip()}")
             elif is_antt_cfg and antt_project_axioms_re.search(line):
+                proof_shortcut_count += 1
                 errors.append(f"proof-shortcut-axioms-config: {rel}:{lineno}: {line.strip()}")
             if fn.endswith(".antt"):
                 code_only = line.split("--", 1)[0]
                 if antt_hole_re.search(code_only):
+                    proof_shortcut_count += 1
                     errors.append(f"antt-open-hole: {rel}:{lineno}: {line.strip()}")
         if fn.endswith(".rt"):
             for m in rt_clause_re.finditer(text):
@@ -313,6 +498,7 @@ for root, dirs, files in os.walk("."):
                 bad = rt_bad_clause_op_re.search(clause_body)
                 if bad:
                     lineno = text.count("\n", 0, m.start()) + 1
+                    invalid_rattle_contract_count += 1
                     errors.append(
                         f"rattle-invalid-contract-syntax: {rel}:{lineno}: "
                         f"found Rust operator `{bad.group(0)}` in AnTT clause `{m.group(0).strip()}`"
@@ -435,8 +621,31 @@ else:
             f"and {proof_attr_count} kani::proof attributes"
         )
 
-if strict_provenance and ptr_cast_findings:
-    errors.extend(ptr_cast_findings)
+if strict_provenance_mode in ("1", "zero") and unapproved_ptr_casts:
+    errors.extend(unapproved_ptr_casts)
+
+static_payload = {
+    "counters": {
+        "rust_files_scanned": files_scanned,
+        "library_src_files_scanned": lib_src_scanned,
+        "verification_files_scanned": verification_files_scanned,
+        "rattle_crates_checked": rattle_crates_checked,
+        "rust_symbol_citations_verified": citations_checked,
+        "kani_harnesses_audited": kani_harnesses_audited,
+        "forbidden_attributes": forbidden_attr_count,
+        "inline_cfg_test": inline_cfg_test_count,
+        "panic_violations": panic_violation_count,
+        "proof_shortcuts": proof_shortcut_count,
+        "invalid_rattle_contracts": invalid_rattle_contract_count,
+        "unapproved_ptr_to_int_casts": len(unapproved_ptr_casts),
+        "audited_legacy_ptr_to_int_casts": audited_legacy_ptr_casts,
+        "total_ptr_to_int_casts": len(ptr_cast_findings),
+    },
+    "violations": errors,
+}
+if static_json_path:
+    with open(static_json_path, "w", encoding="utf-8") as sfh:
+        json.dump(static_payload, sfh)
 
 if errors:
     sys.stderr.write(f"[guardrails] FAILED: {len(errors)} violation(s) found:\n")
@@ -444,20 +653,22 @@ if errors:
         sys.stderr.write(f"  {err}\n")
     sys.exit(1)
 
-if ptr_cast_findings:
-    print(
-        f"[guardrails] INFO: {len(ptr_cast_findings)} raw pointer-to-integer cast(s) audited in marbhttp-*/src/ "
-        f"(pass --strict-provenance to enforce 0; prefer .addr())."
+if audited_legacy_ptr_casts:
+    out_stream.write(
+        f"[guardrails] INFO: {audited_legacy_ptr_casts} audited legacy ptr-to-int cast(s) in "
+        f"#![forbid(unsafe_code)] crates (0 unapproved; pass --strict-provenance-zero to reject legacy sites).\n"
     )
 
-print(
+out_stream.write(
     f"[guardrails] OK: {files_scanned} Rust files scanned ({lib_src_scanned} library src files), "
     f"{verification_files_scanned} verification files scanned ({rattle_crates_checked} Rattle crates wired, "
     f"{citations_checked} Rust symbol citations verified), {kani_harnesses_audited} Kani harnesses audited; "
     f"0 forbidden attributes, 0 inline #[cfg(test)], 0 hot-path/unaudited panic ops, "
-    f"0 proof shortcuts/holes, 0 invalid Rattle contracts, {len(ptr_cast_findings)} raw ptr-to-int cast(s)."
+    f"0 proof shortcuts/holes, 0 invalid Rattle contracts, "
+    f"{len(unapproved_ptr_casts)} unapproved ptr-to-int cast(s) ({audited_legacy_ptr_casts} audited legacy).\n"
 )
 PY
+record_check "static_guardrails" "pass" "static AST/regex/provenance/formal/Kani sweep passed"
 
 resolve_antt_bin() {
     if [ -n "${ANTT_BIN:-}" ]; then
@@ -493,21 +704,34 @@ resolve_rattle_module_dir() {
     return 1
 }
 
+run_cmd_logged() {
+    if [ "$EMIT_JSON" -eq 1 ]; then
+        "$@" >&2
+    else
+        "$@"
+    fi
+}
+
 # 6a. Stage 1 AnTT proof verification (run whenever configured/available, or mandatory with --verify-antt)
 if [ -d verification/antt/src ]; then
     ANTT_FOUND=""
     ANTT_RC=0
     ANTT_FOUND="$(resolve_antt_bin)" || ANTT_RC=$?
     if [ "$ANTT_RC" -eq 2 ]; then
+        record_check "stage1_antt" "fail" "ANTT_BIN is not executable"
         exit 1
     elif [ "$ANTT_RC" -eq 0 ] && [ -n "$ANTT_FOUND" ]; then
-        printf '[guardrails] Running Stage 1 AnTT check (%s check --no-cache verification/antt/src)...\n' "$ANTT_FOUND"
-        "$ANTT_FOUND" check --no-cache verification/antt/src
-        printf '[guardrails] OK: Stage 1 AnTT proofs verified with 0 errors and 0 open goals.\n'
+        log_msg "[guardrails] Running Stage 1 AnTT check (${ANTT_FOUND} check --no-cache verification/antt/src)..."
+        run_cmd_logged "$ANTT_FOUND" check --no-cache verification/antt/src
+        log_msg "[guardrails] OK: Stage 1 AnTT proofs verified with 0 errors and 0 open goals."
+        record_check "stage1_antt" "pass" "Stage 1 AnTT proofs verified with 0 errors and 0 open goals"
     elif [ "$REQUIRE_ANTT" -eq 1 ]; then
         printf '[guardrails] ERROR: --verify-antt requested but `antt` not found on PATH or %s/antt (run bash verification/antt/setup_antt.sh)\n' \
             "${ANTT_INSTALL_DIR:-${HOME}/.local/bin}" >&2
+        record_check "stage1_antt" "fail" "antt binary not found"
         exit 1
+    else
+        record_check "stage1_antt" "skip" "antt binary not installed locally"
     fi
 fi
 
@@ -527,67 +751,132 @@ if [ -f verification/rattle/MODULE.bazel ] && find verification/rattle -name '*.
     RATTLE_MOD_DIR=""
     RATTLE_MOD_DIR="$(resolve_rattle_module_dir "$RATTLE_CANDIDATE" 2>/dev/null || true)"
     if [ -n "$BAZEL_BIN" ] && [ -n "$RATTLE_MOD_DIR" ]; then
-        printf '[guardrails] Running Stage 2 Rattle Bazel build (%s build --override_module=rattle=%s //...)...\n' "$BAZEL_BIN" "$RATTLE_MOD_DIR"
-        (cd verification/rattle && "$BAZEL_BIN" build --override_module=rattle="$RATTLE_MOD_DIR" //...)
-        printf '[guardrails] OK: Stage 2 Rattle Bazel verification passed.\n'
+        log_msg "[guardrails] Running Stage 2 Rattle Bazel build (${BAZEL_BIN} build --override_module=rattle=${RATTLE_MOD_DIR} //...)..."
+        (cd verification/rattle && run_cmd_logged "$BAZEL_BIN" build --override_module=rattle="$RATTLE_MOD_DIR" //...)
+        log_msg "[guardrails] OK: Stage 2 Rattle Bazel verification passed."
+        record_check "stage2_rattle_bazel" "pass" "Stage 2 Rattle Bazel build passed"
     elif [ "$RATTLE_EXPLICIT" -eq 1 ]; then
         if [ -z "$BAZEL_BIN" ]; then
             printf '[guardrails] ERROR: Rattle verification requires bazelisk or bazel on PATH.\n' >&2
+            record_check "stage2_rattle_bazel" "fail" "bazelisk/bazel not found on PATH"
         else
             printf '[guardrails] ERROR: pre-built Rattle compiler not found under %s (expected build/rattle + MODULE.bazel).\n' "$RATTLE_CANDIDATE" >&2
+            record_check "stage2_rattle_bazel" "fail" "pre-built Rattle compiler not found"
         fi
         exit 1
+    else
+        record_check "stage2_rattle_bazel" "skip" "Bazel or pre-built Rattle not installed locally"
     fi
 fi
 
 # 6c. Rattle-vs-Rust differential parity test suite (enabled by default; catches model/crate drift)
 if [ "$RUN_RATTLE_DIFF" -eq 1 ] && [ -f bench/tests/rattle_differential.rs ]; then
-    printf '[guardrails] Running Rattle-vs-Rust differential suite (cargo test -p bench --test rattle_differential)...\n'
+    log_msg "[guardrails] Running Rattle-vs-Rust differential suite (cargo test -p bench --test rattle_differential)..."
     RATTLE_DIFF_OUT="$(cargo test -p bench --test rattle_differential)"
-    printf '%s\n' "$RATTLE_DIFF_OUT"
+    log_msg "$RATTLE_DIFF_OUT"
     RATTLE_DIFF_PASSED="$(printf '%s\n' "$RATTLE_DIFF_OUT" | sed -nE 's/^test result: ok\. ([0-9]+) passed;.*/\1/p' | awk '{s+=$1} END {print s+0}')"
     if [ "${RATTLE_DIFF_PASSED:-0}" -le 0 ]; then
         printf '[guardrails] ERROR: rattle_differential executed 0 tests; refusing hollow pass.\n' >&2
+        record_check "rattle_differential" "fail" "executed 0 tests" 0
         exit 1
     fi
-    printf '[guardrails] OK: Rattle-vs-Rust differential suite passed (%d test(s)).\n' "$RATTLE_DIFF_PASSED"
+    log_msg "[guardrails] OK: Rattle-vs-Rust differential suite passed (${RATTLE_DIFF_PASSED} test(s))."
+    record_check "rattle_differential" "pass" "Rattle-vs-Rust differential parity suite passed" "$RATTLE_DIFF_PASSED"
+else
+    record_check "rattle_differential" "skip" "skipped via --skip-rattle-diff"
 fi
 
 # 6d. Local Kani formal verification (mandatory when --verify-kani or STRICT_KANI=1 is set)
 if [ "$REQUIRE_KANI" -eq 1 ]; then
     if ! cargo kani --version >/dev/null 2>&1; then
         printf '[guardrails] ERROR: --verify-kani requested but `cargo-kani` is not installed (run: cargo install --locked kani-verifier && cargo kani setup)\n' >&2
+        record_check "kani_formal" "fail" "cargo-kani not installed"
         exit 1
     fi
-    printf '[guardrails] Running Kani formal verification (cargo kani -p bench)...\n'
-    cargo kani -p bench
-    printf '[guardrails] OK: Kani verification passed.\n'
+    log_msg "[guardrails] Running Kani formal verification (cargo kani -p bench)..."
+    run_cmd_logged cargo kani -p bench
+    log_msg "[guardrails] OK: Kani verification passed."
+    record_check "kani_formal" "pass" "cargo kani -p bench passed"
+else
+    record_check "kani_formal" "skip" "optional formal Kani run not requested"
 fi
 
-# 6e. Offline shell syntax & contract self-tests for hooks, scripts, and perf/PGO benchmark gates
-sh -n .githooks/pre-commit .githooks/pre-push scripts/_hook_common.sh
-for d in scripts bench/competitors_ext bench/verify verification/antt verification/rattle; do
-    if [ -d "$d" ]; then
-        for s in "$d"/*.sh; do
-            [ -f "$s" ] && bash -n "$s"
-        done
+# 6e. Offline self-tests: Kani smoke test, perf/PGO gate scripts, and rfc_conformance unit tests
+if [ "$RUN_OFFLINE_TESTS" -eq 1 ]; then
+    log_msg "[guardrails] Running offline Kani harness smoke test (cargo test -p bench --lib kani_proof_helpers_smoke_test)..."
+    KANI_SMOKE_OUT="$(cargo test -p bench --lib kani_proof_helpers_smoke_test)"
+    log_msg "$KANI_SMOKE_OUT"
+    KANI_SMOKE_PASSED="$(printf '%s\n' "$KANI_SMOKE_OUT" | sed -nE 's/^test result: ok\. ([0-9]+) passed;.*/\1/p' | awk '{s+=$1} END {print s+0}')"
+    if [ "${KANI_SMOKE_PASSED:-0}" -le 0 ]; then
+        printf '[guardrails] ERROR: kani_proof_helpers_smoke_test executed 0 tests; refusing hollow pass.\n' >&2
+        record_check "kani_offline_smoke" "fail" "executed 0 tests" 0
+        exit 1
     fi
-done
-bash scripts/perf_stat_gate.sh --self-test
-bash scripts/pgo_bolt_gate.sh --self-test
+    log_msg "[guardrails] OK: Offline Kani smoke test passed (${KANI_SMOKE_PASSED} test(s))."
+    record_check "kani_offline_smoke" "pass" "kani_proof_helpers_smoke_test passed" "$KANI_SMOKE_PASSED"
+
+    log_msg "[guardrails] Running offline shell syntax & perf/PGO gate self-tests..."
+    run_cmd_logged sh -n .githooks/pre-commit .githooks/pre-push
+    for d in scripts bench/competitors_ext bench/verify verification/antt verification/rattle; do
+        if [ -d "$d" ]; then
+            for s in "$d"/*.sh; do
+                [ -f "$s" ] && run_cmd_logged bash -n "$s"
+            done
+        fi
+    done
+    run_cmd_logged bash scripts/perf_stat_gate.sh --self-test
+    run_cmd_logged bash scripts/pgo_bolt_gate.sh --self-test
+    record_check "perf_pgo_gate_self_tests" "pass" "hooks/scripts shell syntax and perf/PGO gate --self-test passed"
+
+    log_msg "[guardrails] Running offline rfc_conformance unit self-tests (cargo test -p bench --bin rfc_conformance)..."
+    RFC_CONF_OUT="$(cargo test -p bench --bin rfc_conformance)"
+    log_msg "$RFC_CONF_OUT"
+    RFC_CONF_PASSED="$(printf '%s\n' "$RFC_CONF_OUT" | sed -nE 's/^test result: ok\. ([0-9]+) passed;.*/\1/p' | awk '{s+=$1} END {print s+0}')"
+    if [ "${RFC_CONF_PASSED:-0}" -le 0 ]; then
+        printf '[guardrails] ERROR: rfc_conformance unit tests executed 0 tests; refusing hollow pass.\n' >&2
+        record_check "rfc_conformance_offline_tests" "fail" "executed 0 tests" 0
+        exit 1
+    fi
+    log_msg "[guardrails] OK: Offline rfc_conformance unit self-tests passed (${RFC_CONF_PASSED} test(s))."
+    record_check "rfc_conformance_offline_tests" "pass" "rfc_conformance offline unit tests passed" "$RFC_CONF_PASSED"
+else
+    record_check "offline_self_tests" "skip" "skipped via --skip-offline-tests"
+fi
+
+if [ "$RUN_PRE_COMMIT" -eq 1 ]; then
+    TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+    log_msg "[guardrails] Running pre-commit lockfile, rustfmt, and clippy feature-matrix gates..."
+    run_cmd_logged cargo metadata --locked --format-version 1 >/dev/null
+    run_cmd_logged cargo metadata --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --format-version 1 >/dev/null
+    run_cmd_logged cargo fmt --all -- --check
+    git ls-files --cached --others --exclude-standard '*.rs' | grep -v '^bench/competitors_ext/' | while IFS= read -r f; do
+        [ -f "$f" ] && printf '%s\n' "$f"
+    done | run_cmd_logged xargs rustfmt --config-path rustfmt.toml --edition 2024 --check
+    run_cmd_logged rustfmt --config-path rustfmt.toml --check marbhttp-header/fuzz/fuzz_targets/*.rs
+    run_cmd_logged cargo clippy --no-deps --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --lib --tests -- -D warnings
+    run_cmd_logged cargo clippy --no-deps --no-default-features --features alloc -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --lib --tests -- -D warnings
+    run_cmd_logged cargo clippy --no-deps --no-default-features -p marbhttp-h2 -p marbhttp-h3 --lib --tests -- -D warnings
+    run_cmd_logged cargo clippy --no-deps --workspace --all-targets -- -D warnings
+    run_cmd_logged cargo clippy --no-deps -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 --all-features --all-targets -- -D warnings
+    run_cmd_logged cargo clippy --no-deps -p marbhttp-h3 --features std --all-targets -- -D warnings
+    run_cmd_logged cargo clippy --no-deps --locked --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir "${TARGET_DIR}/fuzz" --all-targets -- -D warnings
+    log_msg "[guardrails] OK: pre-commit lockfile, rustfmt, and clippy feature-matrix gates passed."
+    record_check "pre_commit_gates" "pass" "locked metadata, rustfmt, and 7-target clippy feature matrix passed"
+fi
 
 if [ "$RUN_FEATURE_MATRIX" -eq 1 ]; then
-    printf '[guardrails] Running feature matrix (--no-default-features, --alloc, --all-features)...\n'
-    bash scripts/test_debug_fast.sh --no-default-features
-    bash scripts/test_debug_fast.sh --alloc
-    bash scripts/test_debug_fast.sh --all-features
+    log_msg "[guardrails] Running feature matrix (--no-default-features, --alloc, --all-features)..."
+    run_cmd_logged bash scripts/test_debug_fast.sh --no-default-features
+    run_cmd_logged bash scripts/test_debug_fast.sh --alloc
+    run_cmd_logged bash scripts/test_debug_fast.sh --all-features
     case "$(uname -m)" in
         x86_64|amd64)
-            printf '[guardrails] Running x86_64 +avx2,+bmi1,+bmi2 check...\n'
+            log_msg "[guardrails] Running x86_64 +avx2,+bmi1,+bmi2 check..."
             RUSTFLAGS="-D warnings -C target-feature=+avx2,+bmi1,+bmi2" \
-                cargo check -p marbhttp-header -p marbhttp-header-secure --all-targets \
+                run_cmd_logged cargo check -p marbhttp-header -p marbhttp-header-secure --all-targets \
                 --target-dir "${CARGO_TARGET_DIR:-target}/guardrails-avx2-bmi"
             ;;
     esac
-    printf '[guardrails] OK: full feature matrix passed.\n'
+    log_msg "[guardrails] OK: full feature matrix passed."
+    record_check "feature_matrix" "pass" "no_std, alloc, all-features debug tests and x86_64 avx2+bmi check passed"
 fi

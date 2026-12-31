@@ -942,3 +942,91 @@ fn oneshot_u16_boundary_roundtrip_all_codecs() {
         }
     }
 }
+
+#[cfg(feature = "alloc")]
+#[test]
+fn oneshot_lz77_chunked_and_generational_reuse_across_u16_boundary() {
+    extern crate alloc;
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use marbhttp_body::codec::{BrotliDecoder, BrotliEncoder, CompressionLevel, DeflateDecoder, DeflateEncoder, StreamCodec, ZstdDecoder, ZstdEncoder};
+
+    // Build a >65,534B compressible payload with repeated patterns straddling 65,534B so
+    // `oneshot_lz77_scan_chunked` is exercised across multiple windows and resets.
+    let unit = b"{\"k\":\"oneshot-chunked-u16-boundary\",\"v\":123456789,\"ok\":true}\n";
+    let mut big = unit.repeat(70_000usize.div_ceil(unit.len()));
+    big.truncate(70_000);
+
+    // 1. Reused ZstdEncoder across small (4 KiB, generational OneshotHtab), >65,534B (chunked fallback),
+    //    and small-output-buffer fallback (comp_tmp path) + direct SliceOut path.
+    let mut zenc = ZstdEncoder::with_level(CompressionLevel::Default);
+    let mut zdec = ZstdDecoder::new();
+    let small = &big[..4096];
+    let mut wire = vec![0u8; 96_000];
+    let mut out = vec![0u8; 96_000];
+    for i in 0..20usize {
+        zenc.reset();
+        zdec.reset();
+        let src: &[u8] = if i == 10 || i == 19 { &big } else { &small[(i * 7) % 64..] };
+        let ep = zenc.process(src, &mut wire, true).unwrap();
+        assert!(ep.finished && ep.consumed == src.len());
+        let dp = zdec.process(&wire[..ep.produced], &mut out, true).unwrap();
+        assert!(dp.finished && dp.consumed == ep.produced);
+        assert_eq!(&out[..dp.produced], src, "zstd reuse iter {i}");
+    }
+
+    // Small output buffer forces Zstd oneshot fallback from direct SliceOut to comp_tmp + out_buf spill.
+    zenc.reset();
+    zdec.reset();
+    let mut tiny_wire = Vec::new();
+    let mut scratch = [0u8; 64];
+    let mut in_pos = 0usize;
+    loop {
+        let p = zenc.process(&big[in_pos..], &mut scratch, true).unwrap();
+        in_pos += p.consumed;
+        tiny_wire.extend_from_slice(&scratch[..p.produced]);
+        if p.finished {
+            break;
+        }
+    }
+    let dp = zdec.process(&tiny_wire, &mut out, true).unwrap();
+    assert!(dp.finished && &out[..dp.produced] == big.as_slice());
+
+    // 2. Reused DeflateEncoder across 20 generational win_base resets + streaming transition.
+    let mut denc = DeflateEncoder::with_level(CompressionLevel::Default);
+    let mut ddec = DeflateDecoder::new();
+    for i in 0..20usize {
+        denc.reset();
+        ddec.reset();
+        let mut varied = small.to_vec();
+        let last = varied.len() - 1;
+        varied[0] = (i as u8).wrapping_mul(37);
+        varied[last] = i as u8;
+        let ep = denc.process(&varied, &mut wire, true).unwrap();
+        assert!(ep.finished && ep.consumed == varied.len());
+        let dp = ddec.process(&wire[..ep.produced], &mut out, true).unwrap();
+        assert!(dp.finished && &out[..dp.produced] == varied.as_slice(), "deflate reuse iter {i}");
+    }
+
+    // 3. Reused BrotliEncoder across small (generational OneshotHtab) and >65,534B payloads.
+    let mut benc = BrotliEncoder::with_level(CompressionLevel::Default);
+    let mut bdec = BrotliDecoder::new();
+    for src in [small, big.as_slice(), small] {
+        benc.reset();
+        bdec.reset();
+        let mut bwire = Vec::new();
+        let mut ip = 0usize;
+        let mut buf = [0u8; 16_384];
+        loop {
+            let p = benc.process(&src[ip..], &mut buf, true).unwrap();
+            ip += p.consumed;
+            bwire.extend_from_slice(&buf[..p.produced]);
+            if p.finished {
+                break;
+            }
+        }
+        let mut bout = vec![0u8; src.len() + 64];
+        let dp = bdec.process(&bwire, &mut bout, true).unwrap();
+        assert!(dp.finished && &bout[..dp.produced] == src);
+    }
+}

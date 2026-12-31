@@ -194,11 +194,11 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
     run_miri "marbhttp-header/perf_security_opt_quick" --no-default-features -p marbhttp-header --test perf_security_opt -- \
         media_buckets_use_randomized_per_table_seeds
     run_miri "marbhttp-header/simd_cliffs_regression_quick" --no-default-features -p marbhttp-header --test simd_cliffs_regression -- \
-        uri_percent_encoding_origin_and_absolute_all_boundaries \
-        uri_short_and_long_host_absolute_and_ports \
-        range_wide_digits_open_suffix_short_and_ows \
         header_block_bailout_resumption_preserves_headers_and_index \
-        uri_abs_http_31_to_42_trailing_dot_and_edge_endings_no_oob
+        range_wide_digits_open_suffix_short_and_ows \
+        uri_abs_http_31_to_42_trailing_dot_and_edge_endings_no_oob \
+        uri_percent_encoding_origin_and_absolute_all_boundaries \
+        uri_short_and_long_host_absolute_and_ports
     run_miri "marbhttp-header/simd_parity_quick" --no-default-features -p marbhttp-header --test simd_parity -- \
         simd_tier_parity_uri_and_range_boundaries \
         underscore_headers_strict_rejected_and_lenient_accepted_all_positions
@@ -437,6 +437,7 @@ if [ "$MODE" = "full" ] || [ "$MODE" = "check-targets" ]; then
     run_miri "marbhttp-body-secure/alloc" --no-default-features --features alloc -p marbhttp-body-secure --lib --tests
     run_miri "marbhttp-body-secure/std" -p marbhttp-body-secure --lib --tests
     run_miri "marbhttp-h2" --no-default-features -p marbhttp-h2 --lib --tests
+    run_miri "marbhttp-h2/alloc" --no-default-features --features alloc -p marbhttp-h2 --lib --tests
     run_miri "marbhttp-h2/std" -p marbhttp-h2 --lib --tests
     run_miri "marbhttp-h3" --no-default-features -p marbhttp-h3 --lib --tests
     run_miri "marbhttp-h3/alloc" --no-default-features --features alloc -p marbhttp-h3 --lib --tests

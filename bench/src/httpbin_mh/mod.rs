@@ -9,7 +9,7 @@ pub mod parity;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -20,8 +20,62 @@ use marbhttp_header_secure::{SecureConfig, SecureError, SecureOutcome};
 
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
-const INITIAL_READ_CAP: usize = 8 * 1024;
-const INITIAL_RESP_CAP: usize = 8 * 1024;
+const INITIAL_READ_CAP: usize = 4 * 1024;
+const INITIAL_RESP_CAP: usize = 2 * 1024;
+const INITIAL_JSON_CAP: usize = 2 * 1024;
+pub(crate) const MAX_IDLE_BUF_CAP: usize = 16 * 1024;
+const MAX_POOL_BUFS: usize = 8;
+const MAX_POOLED_BUF_CAP: usize = 1024 * 1024;
+const CONN_THREAD_STACK_SIZE: usize = 256 * 1024;
+
+static LARGE_BUF_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+/// Borrows a warm buffer of at least `min_cap` bytes from the bounded shared pool,
+/// avoiding per-connection RSS hoarding on large payloads and repeated `mmap`/`munmap` page faults.
+pub(crate) fn take_large_buf(min_cap: usize) -> Vec<u8> {
+    if let Ok(mut pool) = LARGE_BUF_POOL.lock() {
+        let mut best_idx: Option<usize> = None;
+        let mut best_cap = usize::MAX;
+        for (i, b) in pool.iter().enumerate() {
+            let cap = b.capacity();
+            if cap >= min_cap && cap < best_cap {
+                best_cap = cap;
+                best_idx = Some(i);
+            }
+        }
+        if let Some(idx) = best_idx {
+            let mut buf = pool.swap_remove(idx);
+            buf.clear();
+            return buf;
+        }
+        if let Some(mut buf) = pool.pop() {
+            buf.clear();
+            buf.reserve(min_cap);
+            return buf;
+        }
+    }
+    Vec::with_capacity(min_cap)
+}
+
+/// Returns an oversized buffer to the bounded shared pool (or drops it to return pages to the OS).
+pub(crate) fn return_large_buf(mut buf: Vec<u8>) {
+    buf.clear();
+    let cap = buf.capacity();
+    if cap <= MAX_IDLE_BUF_CAP || cap > MAX_POOLED_BUF_CAP {
+        return;
+    }
+    let dropped = if let Ok(mut pool) = LARGE_BUF_POOL.lock() {
+        if pool.len() < MAX_POOL_BUFS {
+            pool.push(buf);
+            None
+        } else {
+            Some(buf)
+        }
+    } else {
+        Some(buf)
+    };
+    drop(dropped);
+}
 
 const SECURE_CFG: SecureConfig =
     SecureConfig::new().with_max_headers(64).with_max_head(65_536).with_max_content_length(MAX_BODY_BYTES).with_allow_any_method(true).with_allow_browser_target(true).with_strict_no_underscores(false);
@@ -55,9 +109,9 @@ impl ConnState {
         let mut s = Self {
             read_buf: vec![0u8; INITIAL_READ_CAP],
             resp_buf: Vec::with_capacity(INITIAL_RESP_CAP),
-            body_buf: Vec::with_capacity(4096),
-            json_buf: Vec::with_capacity(4096),
-            comp_buf: Vec::with_capacity(4096),
+            body_buf: Vec::new(),
+            json_buf: Vec::with_capacity(INITIAL_JSON_CAP),
+            comp_buf: Vec::new(),
             req: RequestN::default(),
             gzip_enc: GzipEncoder::with_level(CompressionLevel::Fast),
             zlib_enc: ZlibEncoder::with_level(CompressionLevel::Fast),
@@ -68,6 +122,32 @@ impl ConnState {
         };
         s.refresh_date();
         s
+    }
+
+    /// Returns oversized per-connection buffers to the bounded shared pool when idle
+    /// so many concurrent keep-alive connections maintain low RSS.
+    #[inline]
+    pub(crate) fn shrink_for_idle(&mut self, filled: usize) {
+        if self.body_buf.capacity() > MAX_IDLE_BUF_CAP {
+            let old = std::mem::take(&mut self.body_buf);
+            return_large_buf(old);
+        }
+        if self.json_buf.capacity() > MAX_IDLE_BUF_CAP {
+            let old = std::mem::replace(&mut self.json_buf, Vec::with_capacity(INITIAL_JSON_CAP));
+            return_large_buf(old);
+        }
+        if self.resp_buf.capacity() > MAX_IDLE_BUF_CAP {
+            let old = std::mem::replace(&mut self.resp_buf, Vec::with_capacity(INITIAL_RESP_CAP));
+            return_large_buf(old);
+        }
+        if self.comp_buf.capacity() > MAX_IDLE_BUF_CAP {
+            let old = std::mem::take(&mut self.comp_buf);
+            return_large_buf(old);
+        }
+        if self.read_buf.len() > MAX_IDLE_BUF_CAP && filled <= INITIAL_READ_CAP {
+            self.read_buf.truncate(INITIAL_READ_CAP);
+            self.read_buf.shrink_to_fit();
+        }
     }
 
     /// Returns the cached RFC 7231 `Date` header value, refreshing at most once per second.
@@ -185,7 +265,7 @@ pub fn serve_listener(listener: TcpListener, stop: Option<Arc<AtomicBool>>) -> s
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_nodelay(true);
                 let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
-                thread::spawn(move || handle_connection(stream, peer));
+                let _ = thread::Builder::new().stack_size(CONN_THREAD_STACK_SIZE).spawn(move || handle_connection(stream, peer));
             }
             Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(2));
@@ -270,8 +350,10 @@ fn handle_connection(mut stream: TcpStream, peer: SocketAddr) {
         }
 
         if !keep_open {
+            state.shrink_for_idle(0);
             return;
         }
+        state.shrink_for_idle(filled);
     }
 }
 
@@ -281,16 +363,51 @@ fn read_request_body(stream: &mut TcpStream, state: &mut ConnState, outcome: &Se
         return Ok(0);
     }
 
-    let mut decoder = SecureBodyDecoder::from_secure_outcome(outcome, BODY_CFG)?;
-    let mut pos = head_len;
-
-    // Fast path for Content-Length bodies: reserve exact capacity once
-    if let Some(cl) = outcome.content_length {
-        if cl == 0 {
+    // Fast path for Content-Length bodies: read directly into `body_buf` without 8 KiB
+    // bounce copies through `read_buf`, keeping `read_buf[..head_len]` intact for `RequestN` spans.
+    if !outcome.is_chunked
+        && let Some(cl_u64) = outcome.content_length
+    {
+        if cl_u64 == 0 {
             return Ok(0);
         }
-        state.body_buf.reserve(cl as usize);
+        if cl_u64 > MAX_BODY_BYTES {
+            return Err(SecureBodyError::BodyTooLarge);
+        }
+        let cl = cl_u64 as usize;
+        if cl > state.body_buf.capacity() {
+            if cl > MAX_IDLE_BUF_CAP {
+                let old = std::mem::replace(&mut state.body_buf, take_large_buf(cl));
+                return_large_buf(old);
+            } else {
+                state.body_buf.reserve(cl);
+            }
+        }
+        let avail = *filled - head_len;
+        if avail >= cl {
+            state.body_buf.extend_from_slice(&state.read_buf[head_len..head_len + cl]);
+            return Ok(cl);
+        }
+        state.body_buf.resize(cl, 0);
+        if avail > 0 {
+            state.body_buf[..avail].copy_from_slice(&state.read_buf[head_len..*filled]);
+            *filled = head_len;
+        }
+        let mut got = avail;
+        while got < cl {
+            match stream.read(&mut state.body_buf[got..cl]) {
+                Ok(0) => return Err(SecureBodyError::Incomplete),
+                Ok(n) => got += n,
+                Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return Err(SecureBodyError::Incomplete),
+            }
+        }
+        // All body bytes were read directly into `body_buf`; `read_buf` holds only `head_len`.
+        return Ok(0);
     }
+
+    let mut decoder = SecureBodyDecoder::from_secure_outcome(outcome, BODY_CFG)?;
+    let mut pos = head_len;
 
     loop {
         match decoder.step(&state.read_buf[pos..*filled])? {

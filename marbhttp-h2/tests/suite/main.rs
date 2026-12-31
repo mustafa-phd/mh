@@ -10,6 +10,7 @@ mod lifecycle;
 mod parity;
 mod sched;
 mod server_push;
+mod webtransport;
 
 use common::{
     assert_sink_too_small, b64url_no_pad as b64url_encode_no_pad, check_sink, cli, collect_frames, cont_f, data_f, enc_dec_sc, enc_frame as enc_f, enc_headers, enc_raw_settings_hdr, feed_all, get4, get5, goaway_f,
