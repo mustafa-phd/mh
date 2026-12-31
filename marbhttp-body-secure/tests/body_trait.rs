@@ -168,3 +168,53 @@ fn body_timeout_guard_packed_ns_and_extreme_durations() {
     assert_eq!(trans.check(Duration::from_secs(1)), Ok(()));
     assert_eq!(trans.check(Duration::MAX), Err(BodyTimeoutError::TotalDeadlineExceeded));
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn secure_body_writer_reader_vectored_and_next_frame_edges() {
+    use marbhttp_body_secure::{Body, SecureBodyConfig, SecureBodyDecoder, SecureBodyEncoder, SecureBodyError, SecureBodyReader, SecureFraming};
+    use std::io::{Cursor, ErrorKind, IoSlice, IoSliceMut, Read, Write};
+
+    // 1. SecureBodyWriter::write_vectored + finish_with_trailers (valid trailers).
+    let mut w = SecureBodyEncoder::new(SecureFraming::Chunked).into_writer(Vec::new());
+    let n = w.write_vectored(&[IoSlice::new(b""), IoSlice::new(b"secure "), IoSlice::new(b"vectored")]).unwrap();
+    assert_eq!(n, 15);
+    let wire = w.finish_with_trailers([(b"X-Sig".as_slice(), b"ok".as_slice())]).unwrap();
+
+    // 2. SecureBodyReader::read_vectored on the chunked wire.
+    let mut r = SecureBodyReader::<_, 16>::new(Cursor::new(wire.as_slice()), SecureBodyDecoder::new(SecureFraming::Chunked, SecureBodyConfig::default()).unwrap());
+    let (mut a, mut b) = ([0u8; 6], [0u8; 16]);
+    let mut got = Vec::new();
+    loop {
+        let k = r.read_vectored(&mut [IoSliceMut::new(&mut a), IoSliceMut::new(&mut b)]).unwrap();
+        if k == 0 {
+            break;
+        }
+        let f = k.min(a.len());
+        got.extend_from_slice(&a[..f]);
+        if k > f {
+            got.extend_from_slice(&b[..k - f]);
+        }
+    }
+    assert_eq!(got.as_slice(), b"secure vectored");
+    assert_eq!(r.trailers(), &[(b"X-Sig".to_vec(), b"ok".to_vec())]);
+
+    // 3. SecureBodyWriter::finish_with_trailers rejects forbidden RFC 9110 trailer atomically.
+    let mut w_bad = SecureBodyEncoder::new(SecureFraming::Chunked).into_writer(Vec::new());
+    w_bad.write_all(b"ok").unwrap();
+    assert!(w_bad.finish_with_trailers([(b"Host".as_slice(), b"evil.example".as_slice())]).is_err());
+
+    // 4. SecureBodyReader::next_frame direct-to-Vec path + max_body enforcement + pipelined remaining_wire.
+    let payload: Vec<u8> = (0..48u8).collect();
+    let cfg = SecureBodyConfig::default().with_max_body(24);
+    let mut r_cd = SecureBodyReader::<_, 16>::new(Cursor::new(payload.as_slice()), SecureBodyDecoder::new(SecureFraming::CloseDelimited, cfg).unwrap());
+    assert_eq!(r_cd.next_frame().unwrap().unwrap().data_ref().unwrap().as_slice(), &payload[..16]);
+    let err = r_cd.next_frame().unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidData);
+    assert_eq!(err.get_ref().and_then(|e| e.downcast_ref::<SecureBodyError>()), Some(&SecureBodyError::BodyTooLarge));
+
+    let mut r_pipe = SecureBodyReader::<_, 32>::new(Cursor::new(b"0123456789NEXT".as_slice()), SecureBodyDecoder::new(SecureFraming::ContentLength(10), SecureBodyConfig::default()).unwrap());
+    assert_eq!(r_pipe.next_frame().unwrap().unwrap().data_ref().unwrap().as_slice(), b"0123456789");
+    assert!(r_pipe.next_frame().unwrap().is_none());
+    assert_eq!(r_pipe.remaining_wire(), b"NEXT");
+}

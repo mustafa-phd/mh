@@ -765,3 +765,133 @@ fn replay_body_bounded_retention_and_overflow_passthrough() {
     assert!(ov.has_overflowed() && !ov.is_replayable() && ov.buffered().is_empty());
     assert!(ov.try_clone_replay().is_none() && ov.try_into_replay().is_none());
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn body_writer_and_reader_vectored_io_and_direct_next_frame_edges() {
+    use marbhttp_body::{BodyConfig, BodyDecoder, BodyEncoder, BodyError, BodyReader, BodyWriter, Framing, ReadBody};
+    use std::io::{Cursor, ErrorKind, IoSlice, IoSliceMut, Read, Write};
+
+    struct PartialSink {
+        out: Vec<u8>,
+        max_write: usize,
+    }
+    impl Write for PartialSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(self.max_write);
+            self.out.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+        fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> std::io::Result<usize> {
+            let mut rem = self.max_write;
+            let mut total = 0usize;
+            for b in bufs {
+                if rem == 0 {
+                    break;
+                }
+                let take = b.len().min(rem);
+                self.out.extend_from_slice(&b[..take]);
+                total += take;
+                rem -= take;
+            }
+            Ok(total)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // 1. BodyWriter::write_vectored on Chunked (including empty leading slices & short-write sink) + finish_with_trailers.
+    let mut w = BodyWriter::new(PartialSink { out: Vec::new(), max_write: 5 }, BodyEncoder::new(Framing::Chunked));
+    let bufs = [IoSlice::new(b""), IoSlice::new(b"hello "), IoSlice::new(b""), IoSlice::new(b"vectored"), IoSlice::new(b" world!")];
+    let n = w.write_vectored(&bufs).unwrap();
+    assert_eq!(n, b"hello vectored world!".len());
+    // Empty vectored write is a no-op.
+    assert_eq!(w.write_vectored(&[IoSlice::new(b""), IoSlice::new(b"")]).unwrap(), 0);
+    let large_val = vec![b'v'; 512];
+    let trailers = [(b"X-One".as_slice(), b"1".as_slice()), (b"X-Large".as_slice(), large_val.as_slice())];
+    let sink = w.finish_with_trailers(trailers).unwrap();
+    let wire = sink.out;
+
+    // 2. BodyReader::read_vectored on the chunked wire with empty leading IoSliceMut and multiple target slices.
+    let mut r = BodyReader::<_, _, 16>::new(Cursor::new(wire.as_slice()), BodyDecoder::new(Framing::Chunked, BodyConfig::default()).unwrap());
+    let mut collected = Vec::new();
+    loop {
+        let (mut s0, mut s1, mut s2) = ([0u8; 0], [0u8; 4], [0u8; 7]);
+        let mut ios = [IoSliceMut::new(&mut s0), IoSliceMut::new(&mut s1), IoSliceMut::new(&mut s2)];
+        let got = r.read_vectored(&mut ios).unwrap();
+        if got == 0 {
+            break;
+        }
+        let first = got.min(s1.len());
+        collected.extend_from_slice(&s1[..first]);
+        if got > first {
+            collected.extend_from_slice(&s2[..got - first]);
+        }
+    }
+    assert_eq!(collected.as_slice(), b"hello vectored world!");
+    assert_eq!(r.trailers().len(), 2);
+    assert_eq!(r.trailers()[1].1.as_slice(), large_val.as_slice());
+
+    // 3. BodyWriter::write_vectored on ContentLength, CloseDelimited, and NoBody error.
+    let mut w_cl = BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::ContentLength(10)));
+    assert_eq!(w_cl.write_vectored(&[IoSlice::new(b"1234"), IoSlice::new(b"567890")]).unwrap(), 10);
+    assert_eq!(w_cl.finish().unwrap(), b"1234567890");
+    let mut w_nb = BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::NoBody));
+    assert!(w_nb.write_vectored(&[IoSlice::new(b"x")]).is_err());
+
+    // 4. BodyReader::read_vectored on ContentLength (direct bypass) and CloseDelimited.
+    let payload: Vec<u8> = (0..128u8).collect();
+    let mut r_cl = BodyReader::<_, _, 16>::new(Cursor::new(payload.as_slice()), BodyDecoder::new(Framing::ContentLength(payload.len() as u64), BodyConfig::default()).unwrap());
+    let (mut a, mut b) = ([0u8; 40], [0u8; 40]);
+    let n1 = r_cl.read_vectored(&mut [IoSliceMut::new(&mut a), IoSliceMut::new(&mut b)]).unwrap();
+    assert_eq!(n1, 80);
+    assert_eq!(&a[..], &payload[..40]);
+    assert_eq!(&b[..], &payload[40..80]);
+
+    // 5. BodyReader::next_frame direct-to-Vec path (direct >= BUF) vs pipelined tail preservation (direct < BUF).
+    let mut r_direct = BodyReader::<_, _, 16>::new(Cursor::new(payload.as_slice()), BodyDecoder::new(Framing::ContentLength(payload.len() as u64), BodyConfig::default()).unwrap());
+    let mut frames_out = Vec::new();
+    while let Some(frame) = r_direct.next_frame().unwrap() {
+        if let BodyFrame::Data(d) = frame {
+            assert!(d.len() <= 16);
+            frames_out.extend_from_slice(&d);
+        }
+    }
+    assert_eq!(frames_out, payload);
+
+    // CloseDelimited direct-to-Vec next_frame with max_body enforcement.
+    let cfg = BodyConfig::default().with_max_body(20);
+    let mut r_cd = BodyReader::<_, _, 16>::new(Cursor::new(payload.as_slice()), BodyDecoder::new(Framing::CloseDelimited, cfg).unwrap());
+    let first_frame = r_cd.next_frame().unwrap().unwrap();
+    assert_eq!(first_frame.data_ref().unwrap().as_slice(), &payload[..16]);
+    let err = r_cd.next_frame().unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidData);
+    assert_eq!(err.get_ref().and_then(|e| e.downcast_ref::<BodyError>()), Some(&BodyError::BodyTooLarge));
+
+    // ReadBody::next_frame direct-to-Vec with Interrupted retry and exact_len.
+    struct FlakyReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        interrupted_once: bool,
+    }
+    impl Read for FlakyReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if !self.interrupted_once {
+                self.interrupted_once = true;
+                return Err(std::io::Error::new(ErrorKind::Interrupted, "retry"));
+            }
+            let take = (self.data.len() - self.pos).min(buf.len()).min(5);
+            buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+            self.pos += take;
+            Ok(take)
+        }
+    }
+    let mut rb = ReadBody::<_, 8>::with_exact_len(FlakyReader { data: b"direct-read-body!", pos: 0, interrupted_once: false }, 17);
+    let mut rb_out = Vec::new();
+    while let Some(frame) = rb.next_frame().unwrap() {
+        rb_out.extend_from_slice(frame.data_ref().unwrap());
+    }
+    assert_eq!(rb_out.as_slice(), b"direct-read-body!");
+    assert!(rb.is_end_stream());
+}
