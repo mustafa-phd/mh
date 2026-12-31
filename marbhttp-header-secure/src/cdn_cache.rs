@@ -118,19 +118,6 @@ fn write_comma_sep(first: &mut bool, s: &mut dyn ByteSink) -> Result<(), CdnCach
     Ok(())
 }
 
-macro_rules! const_setters {
-    ($($(#[$doc:meta])* $fn_name:ident($arg:ident: $ty:ty) => $field:ident = $val:expr;)*) => {
-        $(
-            $(#[$doc])*
-            #[inline]
-            pub const fn $fn_name(mut self, $arg: $ty) -> Self {
-                self.$field = $val;
-                self
-            }
-        )*
-    };
-}
-
 impl CdnCacheControl {
     /// Creates an empty [`CdnCacheControl`] with all directives unset.
     #[inline]
@@ -151,31 +138,31 @@ impl CdnCacheControl {
         }
     }
 
-    const_setters! {
+    crate::const_setters! {
         /// Sets `max-age` in seconds.
-        with_max_age(secs: i64) => max_age = Some(secs);
+        with_max_age(secs: i64) => max_age = Some(secs),
         /// Sets `s-maxage` in seconds.
-        with_s_maxage(secs: i64) => s_maxage = Some(secs);
+        with_s_maxage(secs: i64) => s_maxage = Some(secs),
         /// Sets `no-cache`.
-        with_no_cache(enabled: bool) => no_cache = enabled;
+        with_no_cache(enabled: bool) => no_cache = enabled,
         /// Sets `no-store`.
-        with_no_store(enabled: bool) => no_store = enabled;
+        with_no_store(enabled: bool) => no_store = enabled,
         /// Sets `private`.
-        with_private(enabled: bool) => private = enabled;
+        with_private(enabled: bool) => private = enabled,
         /// Sets `public`.
-        with_public(enabled: bool) => public = enabled;
+        with_public(enabled: bool) => public = enabled,
         /// Sets `must-revalidate`.
-        with_must_revalidate(enabled: bool) => must_revalidate = enabled;
+        with_must_revalidate(enabled: bool) => must_revalidate = enabled,
         /// Sets `must-understand` (RFC 9111 §5.2.2.3).
-        with_must_understand(enabled: bool) => must_understand = enabled;
+        with_must_understand(enabled: bool) => must_understand = enabled,
         /// Sets `only-if-cached` (RFC 9111 §5.2.1.7).
-        with_only_if_cached(enabled: bool) => only_if_cached = enabled;
+        with_only_if_cached(enabled: bool) => only_if_cached = enabled,
         /// Sets `proxy-revalidate`.
-        with_proxy_revalidate(enabled: bool) => proxy_revalidate = enabled;
+        with_proxy_revalidate(enabled: bool) => proxy_revalidate = enabled,
         /// Sets `stale-while-revalidate` in seconds.
-        with_stale_while_revalidate(secs: i64) => stale_while_revalidate = Some(secs);
+        with_stale_while_revalidate(secs: i64) => stale_while_revalidate = Some(secs),
         /// Sets `stale-if-error` in seconds.
-        with_stale_if_error(secs: i64) => stale_if_error = Some(secs);
+        with_stale_if_error(secs: i64) => stale_if_error = Some(secs),
     }
 
     /// Returns `true` if `status` is heuristically cacheable by default under RFC 9110 §15.1 / RFC 9111 §3
@@ -426,21 +413,21 @@ impl<'a> CacheStatusEntry<'a> {
         Self { cache, hit: false, fwd: None, fwd_status: None, ttl: None, stored: None, collapsed: None, key: None, detail: None, detail_is_token: false }
     }
 
-    const_setters! {
+    crate::const_setters! {
         /// Sets `;hit`.
-        with_hit(hit: bool) => hit = hit;
+        with_hit(hit: bool) => hit = hit,
         /// Sets `;fwd=<reason>`.
-        with_fwd(fwd: CacheStatusForward) => fwd = Some(fwd);
+        with_fwd(fwd: CacheStatusForward) => fwd = Some(fwd),
         /// Sets `;fwd-status=<status>`.
-        with_fwd_status(status: u16) => fwd_status = Some(status);
+        with_fwd_status(status: u16) => fwd_status = Some(status),
         /// Sets `;ttl=<seconds>`.
-        with_ttl(ttl: i64) => ttl = Some(ttl);
+        with_ttl(ttl: i64) => ttl = Some(ttl),
         /// Sets `;stored=<bool>`.
-        with_stored(stored: bool) => stored = Some(stored);
+        with_stored(stored: bool) => stored = Some(stored),
         /// Sets `;collapsed=<bool>`.
-        with_collapsed(collapsed: bool) => collapsed = Some(collapsed);
+        with_collapsed(collapsed: bool) => collapsed = Some(collapsed),
         /// Sets `;key="..."`.
-        with_key(key: &'a [u8]) => key = Some(key);
+        with_key(key: &'a [u8]) => key = Some(key),
     }
 
     /// Sets `;detail="..."` as a Structured Field String.

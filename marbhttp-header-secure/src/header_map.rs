@@ -597,42 +597,22 @@ impl HeaderMap {
             }
             let mut guard = self.extend_guard();
             let (mut has_us, mut has_up, mut sec_mask) = (false, false, 0u8);
-            if packed_contig && (expected_off <= buf.len() as u64) {
+            let packed = packed_contig && (expected_off <= buf.len() as u64);
+            if packed {
                 guard.map.buf.extend_from_slice(&buf[first_off as usize..expected_off as usize]);
-                let mut cur_off = 0u32;
-                headers.iter().enumerate().try_for_each(|(i, h)| {
-                    let (n, v, known, us, up, sens) = resolve(i, h)?;
-                    has_us |= us;
-                    has_up |= up;
-                    let map = &mut *guard.map;
+            }
+            let mut cur_off = 0u32;
+            headers.iter().enumerate().try_for_each(|(i, h)| {
+                let (n, v, known, us, up, sens) = resolve(i, h)?;
+                has_us |= us;
+                has_up |= up;
+                let map = &mut *guard.map;
+                let (noff, voff) = if packed {
                     let noff = cur_off;
                     let voff = cur_off + n.len() as u32;
                     cur_off = voff + v.len() as u32;
-                    let (loc, existed, known_id) = if let Some(kh) = known {
-                        let ki = kh.index();
-                        let (l, ex) = map.register_known(ki, &mut sec_mask);
-                        (l, ex, ki as u8)
-                    } else {
-                        let (slot, ex) = insert_custom_key(&mut map.custom, n, &map.entries, &map.buf);
-                        (EntryLoc::Custom(slot), ex, KNOWN_NONE)
-                    };
-                    Self::push_contiguous_slot(
-                        &mut map.entries,
-                        &mut map.known,
-                        &mut map.custom.vals,
-                        loc,
-                        (Span { off: noff, len: n.len() as u32 }, Span { off: voff, len: v.len() as u32 }),
-                        (headers.len(), existed, known_id, sens),
-                    );
-                    map.len += 1;
-                    Ok(())
-                })?;
-            } else {
-                headers.iter().enumerate().try_for_each(|(i, h)| {
-                    let (n, v, known, us, up, sens) = resolve(i, h)?;
-                    has_us |= us;
-                    has_up |= up;
-                    let map = &mut *guard.map;
+                    (noff, voff)
+                } else {
                     let noff = map.buf.len() as u32;
                     let voff = noff + n.len() as u32;
                     if (h.name.off as u64) + (h.name.len as u64) == (h.value.off as u64) {
@@ -641,26 +621,27 @@ impl HeaderMap {
                         map.buf.extend_from_slice(n);
                         map.buf.extend_from_slice(v);
                     }
-                    let (loc, existed, known_id) = if let Some(kh) = known {
-                        let ki = kh.index();
-                        let (l, ex) = map.register_known(ki, &mut sec_mask);
-                        (l, ex, ki as u8)
-                    } else {
-                        let (slot, ex) = insert_custom_key(&mut map.custom, n, &map.entries, &map.buf);
-                        (EntryLoc::Custom(slot), ex, KNOWN_NONE)
-                    };
-                    Self::push_contiguous_slot(
-                        &mut map.entries,
-                        &mut map.known,
-                        &mut map.custom.vals,
-                        loc,
-                        (Span { off: noff, len: n.len() as u32 }, Span { off: voff, len: v.len() as u32 }),
-                        (headers.len(), existed, known_id, sens),
-                    );
-                    map.len += 1;
-                    Ok(())
-                })?;
-            }
+                    (noff, voff)
+                };
+                let (loc, existed, known_id) = if let Some(kh) = known {
+                    let ki = kh.index();
+                    let (l, ex) = map.register_known(ki, &mut sec_mask);
+                    (l, ex, ki as u8)
+                } else {
+                    let (slot, ex) = insert_custom_key(&mut map.custom, n, &map.entries, &map.buf);
+                    (EntryLoc::Custom(slot), ex, KNOWN_NONE)
+                };
+                Self::push_contiguous_slot(
+                    &mut map.entries,
+                    &mut map.known,
+                    &mut map.custom.vals,
+                    loc,
+                    (Span { off: noff, len: n.len() as u32 }, Span { off: voff, len: v.len() as u32 }),
+                    (headers.len(), existed, known_id, sens),
+                );
+                map.len += 1;
+                Ok(())
+            })?;
             guard.map.order = IntrusiveList::from_raw(0, (headers.len() - 1) as u32);
             (guard.map.wire_bytes, guard.map.may_have_underscore, guard.map.may_have_custom_uppercase, guard.map.contiguous, guard.map.sec_mask, guard.map.max_name_len, guard.map.max_val_len) =
                 (total_bytes as usize + headers.len() * 4, has_us, has_up, true, sec_mask, max_n, max_v);
@@ -1103,31 +1084,21 @@ impl HeaderMap {
     #[inline]
     fn rebuild_chains_after_retain(&mut self) {
         let order_head = self.order.head().unwrap_or(ORDER_NONE);
-        if let Some(known) = self.known.as_deref_mut() {
+        if self.known.is_some() || (self.known_mask[0] | self.known_mask[1]) != 0 {
             for word_idx in 0..2 {
                 let mut bits = self.known_mask[word_idx];
                 while bits != 0 {
                     let tz = bits.trailing_zeros() as usize;
                     bits &= bits - 1;
                     let ki = (word_idx << 6) | tz;
-                    if Self::prune_chain(&mut self.entries, &mut self.free_head, order_head, &mut known[ki]) {
-                        self.known_mask[word_idx] &= !(1u64 << tz);
-                        if ki < 7 {
-                            self.sec_mask &= !(1u8 << ki);
-                        }
-                    }
-                }
-            }
-        } else if (self.known_mask[0] | self.known_mask[1]) != 0 {
-            for word_idx in 0..2 {
-                let mut bits = self.known_mask[word_idx];
-                while bits != 0 {
-                    let tz = bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    let ki = (word_idx << 6) | tz;
-                    let head = Self::scan_known_head(&self.entries, ki);
-                    let mut chain = (head, SLOT_NONE);
-                    if head == SLOT_NONE || Self::prune_chain(&mut self.entries, &mut self.free_head, order_head, &mut chain) {
+                    let empty = if let Some(known) = self.known.as_deref_mut() {
+                        Self::prune_chain(&mut self.entries, &mut self.free_head, order_head, &mut known[ki])
+                    } else {
+                        let head = Self::scan_known_head(&self.entries, ki);
+                        let mut chain = (head, SLOT_NONE);
+                        head == SLOT_NONE || Self::prune_chain(&mut self.entries, &mut self.free_head, order_head, &mut chain)
+                    };
+                    if empty {
                         self.known_mask[word_idx] &= !(1u64 << tz);
                         if ki < 7 {
                             self.sec_mask &= !(1u8 << ki);

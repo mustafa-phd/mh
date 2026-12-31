@@ -149,6 +149,19 @@ macro_rules! impl_from_sink_overflow {
     };
 }
 pub(crate) use impl_from_sink_overflow;
+macro_rules! const_setters {
+    ($( $(#[$m:meta])* $fn_name:ident ($arg:ident : $ty:ty) => $field:ident = $val:expr ),+ $(,)?) => {
+        $(
+            $(#[$m])*
+            #[inline]
+            pub const fn $fn_name(mut self, $arg: $ty) -> Self {
+                self.$field = $val;
+                self
+            }
+        )+
+    };
+}
+pub(crate) use const_setters;
 
 #[doc(hidden)]
 #[macro_export]
