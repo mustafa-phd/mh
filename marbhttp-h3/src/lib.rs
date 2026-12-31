@@ -757,8 +757,8 @@ pub mod frame {
         macro_rules! finish_fast {
             ($pl:expr, $hl:expr, |$p:ident| $frame:expr) => {{
                 let (pl, hl): (usize, usize) = ($pl, $hl);
-                let total = hl + pl;
-                if pl <= max_payload_len && total <= buf.len() {
+                if pl <= max_payload_len.min(buf.len() - hl) {
+                    let total = hl + pl;
                     let $p = &buf[hl..total];
                     return Ok(($frame, total));
                 }

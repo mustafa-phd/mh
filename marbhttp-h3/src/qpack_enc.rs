@@ -881,20 +881,16 @@ impl ValWireSlot {
     const EMPTY: Self = Self { val_len: 0, wire_len: 0, flags: 0, val: [0; VAL_WIRE_MAX], wire: [0; VAL_WIRE_ENC_MAX] };
 }
 #[derive(Clone, Debug)]
-struct ValWireSet {
-    tags: u64,
-    slots: [ValWireSlot; VAL_WIRE_WAYS],
+struct ValWireTable {
+    tags: [u64; VAL_WIRE_SETS],
+    slots: Box<[ValWireSlot]>,
 }
-impl ValWireSet {
-    const EMPTY: Self = Self { tags: 0, slots: [ValWireSlot::EMPTY; VAL_WIRE_WAYS] };
-}
-type ValWireTable = Box<[ValWireSet]>;
 struct ValWireCache;
 impl ValWireCache {
     #[cold]
     #[inline(never)]
-    fn alloc_boxed() -> ValWireTable {
-        crate::alloc_boxed_slice_cold(ValWireSet::EMPTY, VAL_WIRE_SETS)
+    fn alloc_boxed() -> Box<ValWireTable> {
+        Box::new(ValWireTable { tags: [0; VAL_WIRE_SETS], slots: crate::alloc_boxed_slice_cold(ValWireSlot::EMPTY, VAL_WIRE_SETS * VAL_WIRE_WAYS) })
     }
     #[inline(always)]
     fn set_idx_hashed(val_hash: u64, use_huff: bool) -> usize {
@@ -906,7 +902,7 @@ impl ValWireCache {
     }
     #[cold]
     #[inline(never)]
-    fn push_val_miss(cache: &mut Option<ValWireTable>, val_hash: u64, buf: &mut [u8], pos: &mut usize, value: &[u8], use_huff: bool) -> bool {
+    fn push_val_miss(cache: &mut Option<Box<ValWireTable>>, val_hash: u64, buf: &mut [u8], pos: &mut usize, value: &[u8], use_huff: bool) -> bool {
         let start = *pos;
         if !push_str_slice(buf, pos, value, (127, 0x80, 0x00), use_huff) {
             return false;
@@ -914,8 +910,9 @@ impl ValWireCache {
         let (vl, wl) = (value.len(), *pos - start);
         if wl <= VAL_WIRE_ENC_MAX {
             let set_idx = Self::set_idx_hashed(val_hash, use_huff);
-            let ws = &mut cache.get_or_insert_with(Self::alloc_boxed)[set_idx];
-            let set = &mut ws.slots;
+            let tbl = cache.get_or_insert_with(Self::alloc_boxed);
+            let sbase = set_idx * VAL_WIRE_WAYS;
+            let set = &mut tbl.slots[sbase..sbase + VAL_WIRE_WAYS];
             let victim = set.iter().position(|s| s.wire_len == 0).or_else(|| set.iter().position(|s| (s.flags & 2) == 0)).unwrap_or_else(|| {
                 set.iter_mut().for_each(|s| s.flags &= !2);
                 0
@@ -924,22 +921,22 @@ impl ValWireCache {
             (s.val_len, s.wire_len, s.flags) = (vl as u8, wl as u8, u8::from(use_huff) | (((val_hash >> 32) as u8) & 0xfc));
             s.val[..vl].copy_from_slice(value);
             s.wire[..wl].copy_from_slice(&buf[start..*pos]);
-            crate::swar_set_u16x4(&mut ws.tags, victim, Self::val_tag(vl, val_hash, use_huff));
+            crate::swar_set_u16x4(&mut tbl.tags[set_idx], victim, Self::val_tag(vl, val_hash, use_huff));
         }
         true
     }
     #[inline]
-    fn push_val_hashed(cache: &mut Option<ValWireTable>, val_hash: u64, buf: &mut [u8], pos: &mut usize, value: &[u8], use_huff: bool) -> bool {
+    fn push_val_hashed(cache: &mut Option<Box<ValWireTable>>, val_hash: u64, buf: &mut [u8], pos: &mut usize, value: &[u8], use_huff: bool) -> bool {
         let vl = value.len();
         if vl.wrapping_sub(1) < VAL_WIRE_MAX {
-            if let Some(c) = cache.as_deref_mut() {
-                let ws = &mut c[Self::set_idx_hashed(val_hash, use_huff)];
+            if let Some(tbl) = cache.as_deref_mut() {
+                let set_idx = Self::set_idx_hashed(val_hash, use_huff);
                 let tag = Self::val_tag(vl, val_hash, use_huff);
-                let mut m = crate::swar_match_u16x4(ws.tags, tag);
+                let mut m = crate::swar_match_u16x4(tbl.tags[set_idx], tag);
                 while m != 0 {
                     let way = (m.trailing_zeros() >> 4) as usize;
                     m &= m - 1;
-                    let s = &mut ws.slots[way];
+                    let s = &mut tbl.slots[set_idx * VAL_WIRE_WAYS + way];
                     if eq_bytes_eqlen(&s.val[..vl], value) {
                         if (s.flags & 2) == 0 {
                             s.flags |= 2;
@@ -948,8 +945,8 @@ impl ValWireCache {
                         if *pos + wl > buf.len() {
                             return false;
                         }
-                        if wl <= 32 && *pos + 32 <= buf.len() {
-                            buf[*pos..*pos + 32].copy_from_slice(&s.wire[..32]);
+                        if *pos + VAL_WIRE_ENC_MAX <= buf.len() {
+                            buf[*pos..*pos + VAL_WIRE_ENC_MAX].copy_from_slice(&s.wire);
                         } else {
                             copy_short_inline(&mut buf[*pos..*pos + wl], &s.wire[..wl]);
                         }
@@ -1568,7 +1565,7 @@ pub struct QpackEncoder {
     total_unacked_sections: usize,
     blocked_streams_count: u64,
     lit_cache: Option<Box<EncodeLitCache>>,
-    val_cache: Option<ValWireTable>,
+    val_cache: Option<Box<ValWireTable>>,
     dyn_sec: Option<Box<DynSecCache>>,
     dyn_state: Option<Box<EncoderDynState>>,
 }
@@ -1787,23 +1784,33 @@ impl QpackEncoder {
     }
     #[cold]
     #[inline(never)]
+    fn flush_uncommitted_refs(dynamic: &mut QpackDynamicTable, d: &mut EncoderDynState, ds: Option<&DynSecCache>) {
+        let mut m = d.inline_uncommitted_mask;
+        d.inline_uncommitted_mask = 0;
+        while m != 0 {
+            let i = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let bit = 1u16 << i;
+            if (d.inline_lazy_mask & bit) != 0 {
+                d.inline_lazy_mask &= !bit;
+                d.inline_slots[i].materialize_from(ds);
+            }
+            let s = &mut d.inline_slots[i];
+            let (n, pending) = (s.refs_len as usize, s.count.saturating_sub(s.committed_count));
+            for _ in 0..pending {
+                for &abs in &s.refs[..n] {
+                    dynamic.add_ref(abs);
+                }
+            }
+            s.committed_count = s.count;
+        }
+    }
+    #[cold]
+    #[inline(never)]
     fn flush_inline_refs_cold(&mut self) {
         self.materialize_inline_lazy();
         if let Some(d) = self.dyn_state.as_deref_mut() {
-            let mut m = d.inline_uncommitted_mask;
-            d.inline_uncommitted_mask = 0;
-            while m != 0 {
-                let i = m.trailing_zeros() as usize;
-                m &= m - 1;
-                let s = &mut d.inline_slots[i];
-                let (n, pending) = (s.refs_len as usize, s.count.saturating_sub(s.committed_count));
-                for _ in 0..pending {
-                    for &abs in &s.refs[..n] {
-                        self.dynamic.add_ref(abs);
-                    }
-                }
-                s.committed_count = s.count;
-            }
+            Self::flush_uncommitted_refs(&mut self.dynamic, d, None);
         }
     }
     #[inline(always)]
@@ -3265,25 +3272,7 @@ impl QpackEncoder {
         };
         if admitted {
             if d.inline_uncommitted_mask != 0 {
-                let mut m = d.inline_uncommitted_mask;
-                d.inline_uncommitted_mask = 0;
-                while m != 0 {
-                    let i = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    let bit = 1u16 << i;
-                    if (d.inline_lazy_mask & bit) != 0 {
-                        d.inline_lazy_mask &= !bit;
-                        d.inline_slots[i].materialize_from(ds);
-                    }
-                    let s = &mut d.inline_slots[i];
-                    let (n, pending) = (s.refs_len as usize, s.count.saturating_sub(s.committed_count));
-                    for _ in 0..pending {
-                        for &abs in &s.refs[..n] {
-                            dynamic.add_ref(abs);
-                        }
-                    }
-                    s.committed_count = s.count;
-                }
+                Self::flush_uncommitted_refs(dynamic, d, ds);
             }
             let (mut ts, mut td) = (cur_size, dynamic.dropped_count());
             return dynamic.sim_evict(esz, &mut ts, &mut td, min_ref);
@@ -3530,7 +3519,8 @@ impl QpackEncoder {
         if fast_fit {
             let mut pos = base_off + pwl;
             let vh = if let (Some(&f8), Some(&l8)) = (value.first_chunk::<8>(), value.last_chunk::<8>()) {
-                (u64::from_ne_bytes(f8) ^ u64::from_ne_bytes(l8).rotate_left(19) ^ cache.seed ^ (value.len() as u64)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                let h = (u64::from_ne_bytes(f8) ^ u64::from_ne_bytes(l8).rotate_left(19) ^ cache.seed ^ (value.len() as u64)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                h ^ (h >> 33)
             } else {
                 hash_bytes_wy::<false>(value, cache.seed)
             };

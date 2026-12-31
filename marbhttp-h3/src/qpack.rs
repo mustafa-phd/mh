@@ -652,6 +652,13 @@ impl FastCacheMeta {
         let acc1 = Self::or32(Self::or32(Self::xor32(&fa32[1], &fb32[1]), Self::xor32(&ma32[1], &mb32[1])), Self::xor32(&la32[1], &lb32[1]));
         Self::or32(acc0, acc1) == [0u8; 32]
     }
+    #[inline(always)]
+    fn eq_wire_33_64(a: &[u8], b: &[u8]) -> bool {
+        let (Some(fa), Some(fb), Some(la), Some(lb)) = (a.first_chunk::<32>(), b.first_chunk::<32>(), a.last_chunk::<32>(), b.last_chunk::<32>()) else {
+            return false;
+        };
+        Self::or32(Self::xor32(fa, fb), Self::xor32(la, lb)) == [0u8; 32]
+    }
     #[inline(never)]
     fn eq_wire_gt32(a: &[u8], b: &[u8]) -> bool {
         let n = a.len();
@@ -659,13 +666,7 @@ impl FastCacheMeta {
             return false;
         }
         if n <= 128 {
-            if n <= 64 {
-                let (Some(fa), Some(fb), Some(la), Some(lb)) = (a.first_chunk::<32>(), b.first_chunk::<32>(), a.last_chunk::<32>(), b.last_chunk::<32>()) else {
-                    return false;
-                };
-                return Self::or32(Self::xor32(fa, fb), Self::xor32(la, lb)) == [0u8; 32];
-            }
-            return Self::eq_wire_65_128(a, b);
+            return if n > 64 { Self::eq_wire_65_128(a, b) } else { Self::eq_wire_33_64(a, b) };
         }
         if n <= 192 {
             return Self::eq_wire_129_192(a, b);
@@ -684,20 +685,9 @@ impl FastCacheMeta {
         Self::or32(acc0, acc1) == [0u8; 32]
     }
     #[inline(always)]
-    fn last_wire_eq_conn(&self, block: &[u8]) -> bool {
-        let len = block.len();
-        if len > 64 && len <= 128 {
-            return Self::eq_wire_65_128(&self.last_wire_inline.0[..len], block);
-        }
-        self.last_wire_eq(block)
-    }
-    #[inline(always)]
     fn eq_wire_eqlen(a: &[u8], b: &[u8]) -> bool {
         if a.len() == b.len() {
-            if a.len() > 32 {
-                return Self::eq_wire_gt32(a, b);
-            }
-            return eq_bytes_fast(a, b);
+            return if a.len() > 32 { Self::eq_wire_gt32(a, b) } else { eq_bytes_fast(a, b) };
         }
         false
     }
@@ -708,13 +698,20 @@ impl FastCacheMeta {
         self.last_wire_overflow.as_deref().is_some_and(|w| w.len() >= len && Self::eq_wire_eqlen(&w[..len], block))
     }
     #[inline(always)]
-    fn last_wire_eq(&self, block: &[u8]) -> bool {
+    fn last_wire_eq_mode<const INLINE_65_128: bool>(&self, block: &[u8]) -> bool {
         let len = block.len();
+        if INLINE_65_128 && len > 64 && len <= 128 {
+            return Self::eq_wire_65_128(&self.last_wire_inline.0[..len], block);
+        }
         if len <= LAST_WIRE_INLINE {
             Self::eq_wire_eqlen(&self.last_wire_inline.0[..len], block)
         } else {
             self.last_wire_eq_overflow(block)
         }
+    }
+    #[inline(always)]
+    fn last_wire_eq(&self, block: &[u8]) -> bool {
+        self.last_wire_eq_mode::<false>(block)
     }
     #[inline(always)]
     fn last_wire_dst_mut(&mut self, len: usize) -> &mut [u8] {
@@ -989,45 +986,7 @@ impl QpackScratch {
         }
     }
     #[inline(always)]
-    pub(crate) fn try_fast_request(&self, cfg: &marbhttp_header_secure::SecureConfig) -> Option<(marbhttp_header_secure::binary_http::BinaryRequestHead, bool)> {
-        let fast = if self.fast_req_valid { self.fast.as_deref()? } else { return None };
-        let r = fast.req;
-        let hdr_len = self.fast_hdr_len as usize;
-        if hdr_len > cfg.max_headers || (r.max_name_len as usize) > cfg.max_name || (r.max_val_bound as usize) > cfg.max_value || (r.path.len as usize) > cfg.max_target || r.cl_val > cfg.max_content_length {
-            return None;
-        }
-        Some((
-            marbhttp_header_secure::binary_http::BinaryRequestHead {
-                method: r.method,
-                scheme: Some(r.scheme),
-                authority: Some(r.authority),
-                path: Some(r.path),
-                protocol: None,
-                host: None,
-                priority: None,
-                content_length: r.has_cl.then_some(r.cl_val),
-                regular_start: r.regular_start as usize,
-                header_count: hdr_len,
-            },
-            r.is_head,
-        ))
-    }
-    #[inline(always)]
-    pub(crate) fn try_cached_conn_request_cl<const INLINE_EQ: bool>(&self, block: &[u8]) -> Option<Option<u64>> {
-        let swl = self.fast_static_wire_len as usize;
-        if self.conn_req_ok
-            && swl != 0
-            && swl == block.len()
-            && let Some(fast) = self.fast.as_deref()
-            && if INLINE_EQ { fast.last_wire_eq_conn(block) } else { fast.last_wire_eq(block) }
-        {
-            return Some(fast.req.has_cl.then_some(fast.req.cl_val));
-        }
-        None
-    }
-    #[inline(always)]
-    pub(crate) fn cached_conn_request_head(&self, cl: Option<u64>) -> marbhttp_header_secure::binary_http::BinaryRequestHead {
-        let r = self.fast.as_deref().map_or(FAST_REQ_EMPTY, |f| f.req);
+    fn fast_req_to_head(r: FastReqCache, content_length: Option<u64>, header_count: usize) -> marbhttp_header_secure::binary_http::BinaryRequestHead {
         marbhttp_header_secure::binary_http::BinaryRequestHead {
             method: r.method,
             scheme: Some(r.scheme),
@@ -1036,10 +995,38 @@ impl QpackScratch {
             protocol: None,
             host: None,
             priority: None,
-            content_length: cl,
+            content_length,
             regular_start: r.regular_start as usize,
-            header_count: self.fast_hdr_len as usize,
+            header_count,
         }
+    }
+    #[inline(always)]
+    pub(crate) fn try_fast_request(&self, cfg: &marbhttp_header_secure::SecureConfig) -> Option<(marbhttp_header_secure::binary_http::BinaryRequestHead, bool)> {
+        let fast = if self.fast_req_valid { self.fast.as_deref()? } else { return None };
+        let r = fast.req;
+        let hdr_len = self.fast_hdr_len as usize;
+        if hdr_len > cfg.max_headers || (r.max_name_len as usize) > cfg.max_name || (r.max_val_bound as usize) > cfg.max_value || (r.path.len as usize) > cfg.max_target || r.cl_val > cfg.max_content_length {
+            return None;
+        }
+        Some((Self::fast_req_to_head(r, r.has_cl.then_some(r.cl_val), hdr_len), r.is_head))
+    }
+    #[inline(always)]
+    pub(crate) fn try_cached_conn_request_cl<const INLINE_EQ: bool>(&self, block: &[u8]) -> Option<Option<u64>> {
+        let swl = self.fast_static_wire_len as usize;
+        if self.conn_req_ok
+            && swl != 0
+            && swl == block.len()
+            && let Some(fast) = self.fast.as_deref()
+            && fast.last_wire_eq_mode::<INLINE_EQ>(block)
+        {
+            return Some(fast.req.has_cl.then_some(fast.req.cl_val));
+        }
+        None
+    }
+    #[inline(always)]
+    pub(crate) fn cached_conn_request_head(&self, cl: Option<u64>) -> marbhttp_header_secure::binary_http::BinaryRequestHead {
+        let r = self.fast.as_deref().map_or(FAST_REQ_EMPTY, |f| f.req);
+        Self::fast_req_to_head(r, cl, self.fast_hdr_len as usize)
     }
     #[inline(always)]
     pub(crate) fn mark_conn_request_ok(&mut self) {
@@ -3113,6 +3100,18 @@ impl QpackDecoder {
         acc.push_field::<false>(req, *hdr_i, ((fl >> KIND_SHIFT) & 0x07) as u8, hdr.name.len, hdr.value, ((fl & HF_VAL as u16) != 0, (fl & HF_HOST) != 0, (fl & HF_PATH_OK) != 0, false));
         *hdr_i += 1;
     }
+    #[inline(always)]
+    fn split_val_str_7(vcur: &[u8]) -> Result<(&[u8], usize, bool), H3Error> {
+        let &vb = vcur.first().ok_or(H3Error::QpackDecompressionFailed)?;
+        let vl = (vb & 0x7f) as usize;
+        if vl < 0x7f {
+            let vend = 1 + vl;
+            bail_if!(vend > vcur.len(), H3Error::QpackDecompressionFailed);
+            Ok((&vcur[1..vend], vend, (vb & 0x80) != 0))
+        } else {
+            split_prefixed_string(vcur, 7, 0x80).map_err(|e| map_str_err(e, H3Error::QpackDecompressionFailed))
+        }
+    }
     #[inline(never)]
     fn decode_literal_miss(mut cache: Option<&mut FieldCache>, cur: &[u8], dst: &mut [u8; FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_PAD], buf_len: usize) -> Result<Option<DecodedLit>, H3Error> {
         let b = cur[0];
@@ -3183,18 +3182,7 @@ impl QpackDecoder {
         } else {
             return Err(H3Error::QpackDecompressionFailed);
         };
-        let (raw_v, v_end, v_huff) = {
-            let vcur = &cur[vpos..];
-            let &vb = vcur.first().ok_or(H3Error::QpackDecompressionFailed)?;
-            let vl = (vb & 0x7f) as usize;
-            if vl < 0x7f {
-                let vend = 1 + vl;
-                bail_if!(vend > vcur.len(), H3Error::QpackDecompressionFailed);
-                (&vcur[1..vend], vend, (vb & 0x80) != 0)
-            } else {
-                split_prefixed_string(vcur, 7, 0x80).map_err(|e| map_str_err(e, H3Error::QpackDecompressionFailed))?
-            }
-        };
+        let (raw_v, v_end, v_huff) = Self::split_val_str_7(&cur[vpos..])?;
         let wlen = vpos + v_end;
         let Some((vlen, vrf)) = Self::decode_str_into::<false>(raw_v, v_huff, dst, dec_start)? else {
             return Ok(None);
@@ -3572,18 +3560,7 @@ impl QpackDecoder {
         if *buf_len + nl > FIELD_BLOCK_INLINE_BUF {
             return Ok(None);
         }
-        let (raw_v, v_end, v_huff) = {
-            let vcur = &cur[n1..];
-            let &vb = vcur.first().ok_or(H3Error::QpackDecompressionFailed)?;
-            let vl = (vb & 0x7f) as usize;
-            if vl < 0x7f {
-                let vend = 1 + vl;
-                bail_if!(vend > vcur.len(), H3Error::QpackDecompressionFailed);
-                (&vcur[1..vend], vend, (vb & 0x80) != 0)
-            } else {
-                split_prefixed_string(vcur, 7, 0x80).map_err(|err| map_str_err(err, H3Error::QpackDecompressionFailed))?
-            }
-        };
+        let (raw_v, v_end, v_huff) = Self::split_val_str_7(&cur[n1..])?;
         copy_short_padded(parts.buf, *buf_len, dyn_padded, off, nl);
         let Some((vlen, vrf)) = Self::decode_str_into::<false>(raw_v, v_huff, parts.buf, *buf_len + nl)? else {
             return Ok(None);
