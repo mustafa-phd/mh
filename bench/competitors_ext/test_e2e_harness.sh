@@ -124,12 +124,33 @@ assert doc["schema_version"] == 1
 assert len(doc["stacks"]) == 1
 s = doc["stacks"][0]
 assert s["stack"] == "std-tcp-baseline"
+assert s["load_mode"] == "closed-loop"
+assert s["isolation"] == "subprocess"
 assert s["requests"] == 8
 assert s["rps"] > 0
 assert "pss_kib" in s and "p999_us" in s and "max_us" in s
+assert "server_rss_kib" in s and "server_pss_kib" in s
+assert "client_rss_kib" in s and "client_pss_kib" in s
 assert s["max_us"] >= s["p999_us"] >= s["p99_us"]
 ' || fail "e2e_servers offline smoke run failed"
-pass "e2e_servers offline build & JSON output verified"
+"${TMP_BIN}" --iters 4 --concurrency 2 --target-rps 200 --json | python3 -B -c '
+import json, sys
+doc = json.load(sys.stdin)
+s = doc["stacks"][0]
+assert s["load_mode"] == "open-loop"
+assert s["isolation"] == "subprocess"
+assert s["requests"] == 8
+assert s["max_us"] >= s["p999_us"] >= s["p99_us"] >= s["p95_us"]
+' || fail "e2e_servers open-loop smoke run failed"
+python3 -B - "${SCRIPT_DIR}/sources.json" <<'PY' || fail "sources.json missing required server/codec competitor pins"
+import json, re, sys
+data = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+by_name = {c["name"]: c for c in data.get("competitors", [])}
+for req in ("uWebSockets", "quiche", "zlib-ng", "brotli", "zstd"):
+    assert req in by_name, f"missing competitor in sources.json: {req}"
+    assert re.fullmatch(r"[0-9a-f]{40}", by_name[req].get("ref", "")), f"invalid sha for {req}"
+PY
+pass "e2e_servers offline build, subprocess isolation, open-loop latency, and sources.json pins verified"
 
 # 6. Optional online/cached feature compile check (--check-features)
 if [[ "${CHECK_FEATURES}" -eq 1 ]]; then

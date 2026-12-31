@@ -546,3 +546,202 @@ pub fn quic_frame_stream_header_bounds(
     Some((sid, off, flen, pos))
 }
 
+/// Classifies an RFC 9000 §17.2/§17.3 QUIC packet first byte:
+/// `0 = Short (1-RTT)`, `1 = Initial`, `2 = ZeroRtt`, `3 = Handshake`, `4 = Retry`,
+/// `5 = Invalid (fixed bit 0x40 unset)`, matching `marbhttp-h3/src/quic.rs::parse_quic_packet_header`.
+#[total]
+pub fn classify_quic_packet_type(first_byte: u8) -> u8
+    ensures { result ≤ 5 }
+    ensures { (first_byte / 64) % 2 ≡ 0 → result ≡ 5 }
+{
+    if (first_byte & 64) == 0 {
+        5
+    } else if (first_byte & 128) == 0 {
+        0
+    } else {
+        let lp_type = (first_byte >> 4) & 3;
+        lp_type + 1
+    }
+}
+
+/// Decodes an RFC 9000 §17.2.2 QUIC Initial packet token length varint at `offset` and verifies
+/// `token_start + token_len <= buf.len()`, returning `(token_start, token_end)`,
+/// matching `marbhttp-h3/src/quic.rs::parse_quic_packet_header`.
+#[total]
+pub fn decode_quic_initial_token_bounds(buf: &[u8], offset: usize) -> Option<(usize, usize)>
+    requires { offset ≤ length buf.now }
+    ensures {
+        (ts te : ℕ) → result ≡ Some (ts, te)
+        → (offset < ts) × (ts ≤ te) × (te ≤ length buf.now)
+    }
+{
+    let n = buf.len();
+    if offset >= n {
+        return None;
+    }
+    let (tok_len_u64, consumed) = match decode_quic_varint_slice(&buf[offset..n]) {
+        Some(pair) => pair,
+        None => return None,
+    };
+    let ts = offset + consumed;
+    if tok_len_u64 > (n - ts) as u64 {
+        None
+    } else {
+        Some((ts, ts + (tok_len_u64 as usize)))
+    }
+}
+
+/// Decodes an RFC 9000 §17.1 big-endian truncated QUIC packet number of width `pn_len` (`1..=4`),
+/// matching `marbhttp-h3/src/quic.rs::parse_quic_packet_header`.
+#[total]
+pub fn decode_quic_packet_number(buf: &[u8], pn_len: usize) -> Option<u32>
+    ensures { ((pn_len ≡ 0) ⊎ (pn_len > 4)) → result ≡ None }
+    ensures { length buf.now < pn_len → result ≡ None }
+{
+    if pn_len == 0 || pn_len > 4 || buf.len() < pn_len {
+        return None;
+    }
+    let mut acc: u32 = 0;
+    let mut i: usize = 0;
+    while i < pn_len {
+        acc = (acc << 8) | (buf[i] as u32);
+        i += 1;
+    }
+    Some(acc)
+}
+
+/// Decodes an RFC 9000 §19.3 QUIC `ACK` frame prefix `(largest_acked, ack_delay, range_count, consumed)`
+/// from three consecutive QUIC varints, matching `marbhttp-h3/src/quic.rs::parse_quic_packet_header`.
+#[total]
+pub fn decode_quic_ack_frame_prefix(buf: &[u8]) -> Option<(u64, u64, u64, usize)>
+    ensures { length buf.now < 3 → result ≡ None }
+    ensures {
+        (la ad rc consumed : ℕ) → result ≡ Some (la, ad, rc, consumed)
+        → (3 ≤ consumed) × (consumed ≤ 24) × (consumed ≤ length buf.now)
+    }
+{
+    let n = buf.len();
+    if n < 3 {
+        return None;
+    }
+    let (largest, c1) = match decode_quic_varint_slice(buf) {
+        Some(pair) => pair,
+        None => return None,
+    };
+    let (delay, c2) = match decode_quic_varint_slice(&buf[c1..n]) {
+        Some(pair) => pair,
+        None => return None,
+    };
+    let pos2 = c1 + c2;
+    let (range_cnt, c3) = match decode_quic_varint_slice(&buf[pos2..n]) {
+        Some(pair) => pair,
+        None => return None,
+    };
+    Some((largest, delay, range_cnt, pos2 + c3))
+}
+
+/// Decodes an RFC 9000 §19.6 QUIC `CRYPTO` frame `(offset, data_start, data_end)` verifying
+/// `data_end <= buf.len()`, matching `marbhttp-h3/src/quic.rs::parse_quic_packet_header`.
+#[total]
+pub fn decode_quic_crypto_frame_bounds(buf: &[u8]) -> Option<(u64, usize, usize)>
+    ensures { length buf.now < 2 → result ≡ None }
+    ensures {
+        (off ds de : ℕ) → result ≡ Some (off, ds, de)
+        → (2 ≤ ds) × (ds ≤ de) × (de ≤ length buf.now)
+    }
+{
+    let n = buf.len();
+    let (off, dlen_u64, hdr) = match decode_quic_varint_pair(buf) {
+        Some(triple) => triple,
+        None => return None,
+    };
+    if dlen_u64 > (n - hdr) as u64 {
+        None
+    } else {
+        Some((off, hdr, hdr + (dlen_u64 as usize)))
+    }
+}
+
+/// Decodes an RFC 9000 §19.19 QUIC `CONNECTION_CLOSE` frame `(error_code, reason_start, reason_end)`
+/// (skipping the transport `frame_type` varint when `!is_app`),
+/// matching `marbhttp-h3/src/quic.rs::parse_quic_packet_header`.
+#[total]
+pub fn decode_quic_connection_close_bounds(buf: &[u8], is_app: bool) -> Option<(u64, usize, usize)>
+    ensures { length buf.now < 2 → result ≡ None }
+    ensures {
+        (ec rs re : ℕ) → result ≡ Some (ec, rs, re)
+        → (2 ≤ rs) × (rs ≤ re) × (re ≤ length buf.now)
+    }
+{
+    let n = buf.len();
+    if n < 2 {
+        return None;
+    }
+    let (err_code, c1) = match decode_quic_varint_slice(buf) {
+        Some(pair) => pair,
+        None => return None,
+    };
+    let mut pos = c1;
+    if !is_app {
+        let (_, c_ft) = match decode_quic_varint_slice(&buf[pos..n]) {
+            Some(pair) => pair,
+            None => return None,
+        };
+        pos += c_ft;
+    }
+    let (rlen_u64, c_rl) = match decode_quic_varint_slice(&buf[pos..n]) {
+        Some(pair) => pair,
+        None => return None,
+    };
+    let rs = pos + c_rl;
+    if rlen_u64 > (n - rs) as u64 {
+        None
+    } else {
+        Some((err_code, rs, rs + (rlen_u64 as usize)))
+    }
+}
+
+/// Validates an RFC 9000 §17.2.1 QUIC Version Negotiation packet slice: long header (`0x80`),
+/// version `0x0000_0000`, valid DCID/SCID lengths, and non-empty 4-byte-aligned supported version
+/// list, returning the supported version count, matching `marbhttp-h3/src/quic.rs::parse_quic_packet_header`.
+#[total]
+pub fn validate_quic_version_negotiation_slice(buf: &[u8]) -> Option<usize>
+    ensures { length buf.now < 11 → result ≡ None }
+    ensures { (cnt : ℕ) → result ≡ Some cnt → (1 ≤ cnt) × (cnt * 4 ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n < 11 || (buf[0] & 128) == 0 {
+        return None;
+    }
+    if buf[1] != 0 || buf[2] != 0 || buf[3] != 0 || buf[4] != 0 {
+        return None;
+    }
+    let dcid_len = buf[5] as usize;
+    if 6 + dcid_len >= n {
+        return None;
+    }
+    let scid_off = 6 + dcid_len;
+    let scid_len = buf[scid_off] as usize;
+    let versions_start = scid_off + 1 + scid_len;
+    if versions_start >= n {
+        return None;
+    }
+    let rem = n - versions_start;
+    if (rem % 4) != 0 {
+        None
+    } else {
+        Some(rem / 4)
+    }
+}
+
+/// Validates RFC 9000 §18.2 `max_udp_payload_size` transport parameter bounds (`1200..=65527`),
+/// matching `marbhttp-h3/src/quic.rs::parse_quic_packet_header`.
+#[total]
+pub fn quic_max_udp_payload_valid(payload_len: usize) -> bool
+    ensures { payload_len < 1200 → result ≡ false }
+    ensures { payload_len > 65527 → result ≡ false }
+    ensures { 1200 ≤ payload_len → payload_len ≤ 65527 → result ≡ true }
+{
+    payload_len >= 1200 && payload_len <= 65527
+}
+

@@ -13,7 +13,7 @@ use marbhttp_header_secure::{canonical_reason, SecureOutcome};
 
 use super::assets;
 use super::json::{write_json_str, write_kv_map, write_pretty_json, write_str_map};
-use super::mt19937::{fill_fast_random_bytes, generate_hex32, generate_uuid_v4, next_entropy_u64, Mt19937};
+use super::mt19937::{append_fast_random_bytes, append_seeded_py_bytes, append_seeded_py_bytes_slice, generate_hex32, generate_uuid_v4, next_entropy_u64};
 use super::parity::{
     accepts_any_type, caller_may_not_set, contains_header_ctl, content_type_refusal, cookie_attribute_name, cookie_domain_error, cookie_input_error, encode_location_uri, escape_html, format_py_g, format_set_cookie,
     is_env_cookie, is_env_header, is_inert_media_type, is_true_param, is_valid_cookie_name, is_valid_header_name, is_valid_uri_scheme, parse_cookie_attributes, parse_integer, parse_seconds, prefers_json,
@@ -622,23 +622,20 @@ fn handle_uuid(state: &mut ConnState, ctx: &ReqCtx<'_>) -> DispatchAction {
 
 fn handle_bytes(state: &mut ConnState, ctx: &ReqCtx<'_>, n: usize) -> DispatchAction {
     let len = n.min(MAX_RANDOM_BYTES);
-    let seeded = query_param_first_ci(ctx.query(&state.read_buf), "seed").and_then(|s| Mt19937::from_decimal_seed(&s));
+    let seed = query_param_first_ci(ctx.query(&state.read_buf), "seed");
 
     write_response_head(state, ctx, 200, "application/octet-stream", Some(len), &[]);
     if !ctx.is_head && len > 0 {
-        let start = state.resp_buf.len();
-        let needed = start + len;
+        let needed = state.resp_buf.len() + len;
         if needed > state.resp_buf.capacity() && needed > MAX_IDLE_BUF_CAP {
             let mut large = take_large_buf(needed);
             large.extend_from_slice(&state.resp_buf);
             let old = std::mem::replace(&mut state.resp_buf, large);
             return_large_buf(old);
         }
-        state.resp_buf.resize(needed, 0);
-        if let Some(mut rng) = seeded {
-            rng.fill_py_bytes(&mut state.resp_buf[start..]);
-        } else {
-            fill_fast_random_bytes(&mut state.rng_state, &mut state.resp_buf[start..]);
+        let used_seed = seed.as_deref().is_some_and(|s| append_seeded_py_bytes(s, len, &mut state.resp_buf));
+        if !used_seed {
+            append_fast_random_bytes(&mut state.rng_state, &mut state.resp_buf, len);
         }
     }
     DispatchAction::Respond { keep_alive: ctx.keep_alive }
@@ -648,18 +645,15 @@ fn handle_stream_bytes(state: &mut ConnState, ctx: &ReqCtx<'_>, n: usize) -> Dis
     let total = n.min(MAX_RANDOM_BYTES);
     let q = ctx.query(&state.read_buf);
     let chunk_size = query_param_first_ci(q, "chunk_size").and_then(|s| s.parse::<usize>().ok()).filter(|&c| c > 0).unwrap_or(10 * 1024);
-    let mut seeded = query_param_first_ci(q, "seed").and_then(|s| Mt19937::from_decimal_seed(&s));
+    let seed = query_param_first_ci(q, "seed");
 
     if ctx.is_http10() {
         // RFC 9112 §6.1: never emit Transfer-Encoding: chunked to HTTP/1.0 clients.
         write_response_head(state, ctx, 200, "application/octet-stream", Some(total), &[]);
         if !ctx.is_head && total > 0 {
-            let start = state.resp_buf.len();
-            state.resp_buf.resize(start + total, 0);
-            if let Some(ref mut rng) = seeded {
-                rng.fill_py_bytes(&mut state.resp_buf[start..]);
-            } else {
-                fill_fast_random_bytes(&mut state.rng_state, &mut state.resp_buf[start..]);
+            let used_seed = seed.as_deref().is_some_and(|s| append_seeded_py_bytes(s, total, &mut state.resp_buf));
+            if !used_seed {
+                append_fast_random_bytes(&mut state.rng_state, &mut state.resp_buf, total);
             }
         }
         return DispatchAction::Respond { keep_alive: ctx.keep_alive };
@@ -668,17 +662,16 @@ fn handle_stream_bytes(state: &mut ConnState, ctx: &ReqCtx<'_>, n: usize) -> Dis
     write_response_head(state, ctx, 200, "application/octet-stream", None, &[("Transfer-Encoding", "chunked")]);
     if !ctx.is_head {
         let mut remaining = total;
+        let mut offset = 0usize;
         while remaining > 0 {
             let take = remaining.min(chunk_size);
             let _ = write!(state.resp_buf, "{take:x}\r\n");
-            let start = state.resp_buf.len();
-            state.resp_buf.resize(start + take, 0);
-            if let Some(ref mut rng) = seeded {
-                rng.fill_py_bytes(&mut state.resp_buf[start..]);
-            } else {
-                fill_fast_random_bytes(&mut state.rng_state, &mut state.resp_buf[start..]);
+            let used_seed = seed.as_deref().is_some_and(|s| append_seeded_py_bytes_slice(s, offset, take, &mut state.resp_buf));
+            if !used_seed {
+                append_fast_random_bytes(&mut state.rng_state, &mut state.resp_buf, take);
             }
             state.resp_buf.extend_from_slice(b"\r\n");
+            offset += take;
             remaining -= take;
         }
         state.resp_buf.extend_from_slice(b"0\r\n\r\n");
