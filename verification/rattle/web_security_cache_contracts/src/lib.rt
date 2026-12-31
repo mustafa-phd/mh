@@ -114,3 +114,96 @@ pub fn validate_csp_wire_slice(buf: &[u8]) -> bool
     }
     true
 }
+
+/// Models `marbhttp-header-secure/src/browser_sec.rs::evaluate_fetch_metadata`:
+/// `site`: `0 = Absent/SameOrigin/SameSite/None`, `1 = CrossSite`.
+/// `mode`: `1 = Navigate`, `0 = Other`.
+/// `dest`: `1 = Object/Embed`, `0 = Other`.
+/// Returns `true = Allow`, `false = Reject`.
+#[total]
+pub fn evaluate_fetch_metadata_policy(site: u8, mode: u8, dest: u8, is_safe_method: bool) -> bool
+    requires { site ≤ 1 }
+    requires { mode ≤ 1 }
+    requires { dest ≤ 1 }
+    ensures { site ≡ 0 → result ≡ true }
+    ensures { site ≡ 1 → is_safe_method ≡ false → result ≡ false }
+    ensures { site ≡ 1 → mode ≡ 0 → result ≡ false }
+    ensures { site ≡ 1 → dest ≡ 1 → result ≡ false }
+    ensures { site ≡ 1 → is_safe_method ≡ true → mode ≡ 1 → dest ≡ 0 → result ≡ true }
+{
+    if site == 0 {
+        true
+    } else {
+        is_safe_method && mode == 1 && dest == 0
+    }
+}
+
+/// Models `marbhttp-header-secure/src/csp.rs::is_csp_ws` (SP `0x20` or HTAB `0x09`).
+#[total]
+pub fn is_csp_ws_byte(b: u8) -> bool
+    ensures { b ≡ 32 → result ≡ true }
+    ensures { b ≡ 9 → result ≡ true }
+    ensures { b ≢ 32 → b ≢ 9 → result ≡ false }
+{
+    b == 32 || b == 9
+}
+
+/// Models `marbhttp-header-secure/src/csp.rs::is_csp_name_byte` (ASCII alphanumeric or `'-'`).
+#[total]
+pub fn is_csp_directive_name_byte(b: u8) -> bool
+    ensures { result ≡ specs.is_csp_name_byte_spec b }
+{
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45
+}
+
+/// Models `marbhttp-header-secure/src/cors.rs::CORS_ORIGIN_SMALL_MAX` (`96` entries in 128-slot table)
+/// ensuring `<= 75%` load factor for open-addressed CORS origin lookup.
+#[total]
+pub fn cors_origin_tab_slot_ok(count: usize) -> bool
+    ensures { count ≤ 96 → result ≡ true }
+    ensures { 96 < count → result ≡ false }
+{
+    count <= 96
+}
+
+/// Models `marbhttp-header-secure/src/hsts.rs::parse_quoted_max_age` overflow-free decimal
+/// accumulation step: returns `Some(acc * 10 + digit)` iff it fits in `u64`.
+#[total]
+pub fn hsts_max_age_accumulate(acc: u64, digit: u8) -> Option<u64>
+    requires { digit ≤ 9 }
+    ensures { acc > (18446744073709551615 - digit) / 10 → result ≡ None }
+    ensures { acc ≤ (18446744073709551615 - digit) / 10 → result ≡ Some (acc * 10 + digit) }
+{
+    let d = digit as u64;
+    if acc > (18446744073709551615 - d) / 10 {
+        None
+    } else {
+        Some(acc * 10 + d)
+    }
+}
+
+/// Models `marbhttp-header-secure/src/csp.rs::validate_directive_name`:
+/// non-empty slice of ASCII alphanumeric or `'-'` bytes.
+#[total]
+pub fn validate_csp_directive_name_slice(buf: &[u8]) -> bool
+    ensures exact { result ≡ specs.valid_csp_name_spec buf.now }
+    ensures empty_rejected { length buf.now ≡ 0 → result ≡ false }
+    ensures clean {
+        result ≡ true → (j : ℕ) → j < length buf.now
+        → (b : ℕ) → item_at buf.now j ≡ Some b → specs.is_csp_name_byte_spec b ≡ true
+    }
+{
+    let n = buf.len();
+    if n == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n {
+        if !is_csp_directive_name_byte(buf[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+

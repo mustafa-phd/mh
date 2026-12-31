@@ -6,3 +6,16 @@ is_csp_wire_byte b = (leb 32 b && leb b 126) || eqb b 9
 abbrev pub all_csp_wire_bytes : List ℕ → Bool
 all_csp_wire_bytes [] = true
 all_csp_wire_bytes (b ∷ rest) = cond (is_csp_wire_byte b) (all_csp_wire_bytes rest) false
+
+abbrev pub is_csp_name_byte_spec : ℕ → Bool
+is_csp_name_byte_spec b =
+  (leb 48 b && leb b 57) || (leb 65 b && leb b 90) || (leb 97 b && leb b 122) || eqb b 45
+
+abbrev pub all_csp_name_bytes : List ℕ → Bool
+all_csp_name_bytes [] = true
+all_csp_name_bytes (b ∷ rest) = cond (is_csp_name_byte_spec b) (all_csp_name_bytes rest) false
+
+abbrev pub valid_csp_name_spec : List ℕ → Bool
+valid_csp_name_spec [] = false
+valid_csp_name_spec (b ∷ rest) = cond (is_csp_name_byte_spec b) (all_csp_name_bytes rest) false
+

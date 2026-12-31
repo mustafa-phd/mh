@@ -4,11 +4,16 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use suc
 from Rattle.cookie_binary_http_arena_contracts.crate.needs use
     bhttp_validate_zero_padding-returns-clause-clean-goal,
-    bhttp_validate_zero_padding-returns-clause-exact-goal
-from Rattle.cookie_binary_http_arena_contracts.specs use all_zero_bytes
+    bhttp_validate_zero_padding-returns-clause-exact-goal,
+    validate_cookie_av_slice-returns-clause-clean-goal,
+    validate_cookie_av_slice-returns-clause-exact-goal
+from Rattle.cookie_binary_http_arena_contracts.specs use
+    all_cookie_av_bytes,
+    all_zero_bytes,
+    is_cookie_av_byte
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next, has_some
-from RattleGenerated.Prelude use List, Some, drop, false, length, ℕ, ◌<◌, ◌≡◌, ◌≢◌
+from RattleGenerated.Prelude use List, Some, drop, false, length, true, ℕ, ◌<◌, ◌≡◌, ◌≢◌
 from native.List use elements, get_elem?, lengths
 
 pub all_zero_step_ok :
@@ -26,9 +31,25 @@ pub all_zero_step_bad :
     → all_zero_bytes (drop i xs) ≡ false
 all_zero_step_bad xs i b hlt hget hne = grind (drop_next xs i b hget, hne)
 
+pub cookie_av_step_ok :
+    (xs : List ℕ) (i b : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some b
+    → is_cookie_av_byte b ≡ true
+    → all_cookie_av_bytes (drop i xs) ≡ all_cookie_av_bytes (drop (suc i) xs)
+cookie_av_step_ok xs i b hlt hget hok = grind (drop_next xs i b hget, hok)
+
+pub cookie_av_step_bad :
+    (xs : List ℕ) (i b : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some b
+    → is_cookie_av_byte b ≡ false
+    → all_cookie_av_bytes (drop i xs) ≡ false
+cookie_av_step_bad xs i b hlt hget hbad = grind (drop_next xs i b hget, hbad)
+
 pub ruleset default_tactic = (
     auto, with_elements, with_lists, elements, lengths, at_bound, drop_next, has_some,
-    all_zero_step_ok, all_zero_step_bad
+    all_zero_step_ok, all_zero_step_bad, cookie_av_step_ok, cookie_av_step_bad
 )
 
 pub bhttp_validate_zero_padding-returns-clause-clean {𝓁} :
@@ -39,4 +60,14 @@ bhttp_validate_zero_padding-returns-clause-clean known _ j hlt =
 pub bhttp_validate_zero_padding-returns-clause-exact {𝓁} :
     bhttp_validate_zero_padding-returns-clause-exact-goal {𝓁}
 bhttp_validate_zero_padding-returns-clause-exact known =
+  grind (default_tactic, known.loop-i.invariant)
+
+pub validate_cookie_av_slice-returns-clause-clean {𝓁} :
+    validate_cookie_av_slice-returns-clause-clean-goal {𝓁}
+validate_cookie_av_slice-returns-clause-clean known _ j hlt b hget =
+  grind (elements, lengths, known.loop-i.invariant.4 j hlt b hget)
+
+pub validate_cookie_av_slice-returns-clause-exact {𝓁} :
+    validate_cookie_av_slice-returns-clause-exact-goal {𝓁}
+validate_cookie_av_slice-returns-clause-exact known =
   grind (default_tactic, known.loop-i.invariant)

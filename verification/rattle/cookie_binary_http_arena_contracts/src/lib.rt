@@ -96,3 +96,110 @@ pub fn bhttp_validate_zero_padding(buf: &[u8]) -> bool
     }
     true
 }
+
+/// Models `marbhttp-header-secure/src/cookie.rs::is_valid_av_no_semi` byte predicate:
+/// permits `0x20..=0x7e` excluding `';'` (`0x3b`).
+#[total]
+pub fn is_valid_cookie_av_byte(b: u8) -> bool
+    ensures { result ≡ (leb 32 b && leb b 126 && not (eqb b 59)) }
+{
+    b >= 32 && b <= 126 && b != 59
+}
+
+/// Models `marbhttp-header-secure/src/cookie.rs::parse_dec2`:
+/// parses 2 ASCII decimal digits into `0..=99`.
+#[total]
+pub fn parse_http_date_dec2(b0: u8, b1: u8) -> Option<u8>
+    ensures { 48 ≤ b0 → b0 ≤ 57 → 48 ≤ b1 → b1 ≤ 57 → result ≡ Some ((b0 - 48) * 10 + (b1 - 48)) }
+    ensures { b0 < 48 → result ≡ None }
+    ensures { 57 < b0 → result ≡ None }
+    ensures { b1 < 48 → result ≡ None }
+    ensures { 57 < b1 → result ≡ None }
+{
+    if b0 >= 48 && b0 <= 57 && b1 >= 48 && b1 <= 57 {
+        Some((b0 - 48) * 10 + (b1 - 48))
+    } else {
+        None
+    }
+}
+
+/// Models `marbhttp-header-secure/src/cookie.rs::parse_dec4`:
+/// parses 4 ASCII decimal digits into `0..=9999`.
+#[total]
+pub fn parse_http_date_dec4(b0: u8, b1: u8, b2: u8, b3: u8) -> Option<u16>
+    ensures {
+        48 ≤ b0 → b0 ≤ 57 → 48 ≤ b1 → b1 ≤ 57 → 48 ≤ b2 → b2 ≤ 57 → 48 ≤ b3 → b3 ≤ 57
+        → result ≡ Some ((b0 - 48) * 1000 + (b1 - 48) * 100 + (b2 - 48) * 10 + (b3 - 48))
+    }
+    ensures { b0 < 48 → result ≡ None }
+    ensures { 57 < b0 → result ≡ None }
+    ensures { b3 < 48 → result ≡ None }
+    ensures { 57 < b3 → result ≡ None }
+{
+    if b0 >= 48 && b0 <= 57 && b1 >= 48 && b1 <= 57 && b2 >= 48 && b2 <= 57 && b3 >= 48 && b3 <= 57 {
+        Some(
+            ((b0 - 48) as u16) * 1000
+                + ((b1 - 48) as u16) * 100
+                + ((b2 - 48) as u16) * 10
+                + ((b3 - 48) as u16),
+        )
+    } else {
+        None
+    }
+}
+
+/// Models `marbhttp-header-secure/src/cookie.rs::parse_hms` RFC 9110 §5.6.7 time bounds
+/// (`hour <= 23`, `minute <= 59`, `second <= 59`).
+#[total]
+pub fn is_valid_http_date_hms(h: u8, m: u8, s: u8) -> bool
+    ensures { h > 23 → result ≡ false }
+    ensures { m > 59 → result ≡ false }
+    ensures { s > 59 → result ≡ false }
+    ensures { h ≤ 23 → m ≤ 59 → s ≤ 59 → result ≡ true }
+{
+    h <= 23 && m <= 59 && s <= 59
+}
+
+/// Models `marbhttp-header-secure/src/cookie.rs::is_valid_cookie_value` quote-stripping bounds:
+/// a leading `"` requires `len >= 2` and a matching trailing `"`, yielding inner slice `(1, len - 1)`.
+#[total]
+pub fn cookie_quoted_inner_bounds(len: usize, first_quote: bool, last_quote: bool) -> Option<(usize, usize)>
+    ensures { first_quote ≡ false → result ≡ Some (0, len) }
+    ensures { first_quote ≡ true → len < 2 → result ≡ None }
+    ensures { first_quote ≡ true → last_quote ≡ false → result ≡ None }
+    ensures { first_quote ≡ true → 2 ≤ len → last_quote ≡ true → result ≡ Some (1, len - 1) }
+{
+    if !first_quote {
+        Some((0, len))
+    } else if len < 2 || !last_quote {
+        None
+    } else {
+        Some((1, len - 1))
+    }
+}
+
+/// Validates a non-empty RFC 6265bis cookie attribute value slice (`0x20..=0x7e` excluding `';'`),
+/// matching `marbhttp-header-secure/src/cookie.rs::is_valid_av_no_semi`.
+#[total]
+pub fn validate_cookie_av_slice(buf: &[u8]) -> bool
+    ensures exact { result ≡ specs.valid_cookie_av_spec buf.now }
+    ensures non_empty { length buf.now ≡ 0 → result ≡ false }
+    ensures clean {
+        result ≡ true → (j : ℕ) → j < length buf.now
+        → (b : ℕ) → item_at buf.now j ≡ Some b → (32 ≤ b) × (b ≤ 126) × (b ≢ 59)
+    }
+{
+    let n = buf.len();
+    if n == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n {
+        if !is_valid_cookie_av_byte(buf[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+

@@ -1,9 +1,12 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.digest_timeout_streaming_contracts.crate.given use find_line_feed_slice-given
-from Rattle.digest_timeout_streaming_contracts.specs use find_lf_go, find_lf_spec
-from RattleGenerated.Prelude use drop, length, ◌-◌, ◌≡◌, ◌≤◌
+from Rattle.digest_timeout_streaming_contracts.crate.given use
+    constant_time_eq_slice-given,
+    find_line_feed_slice-given
+from Rattle.digest_timeout_streaming_contracts.specs use bytes_eq_spec, find_lf_go, find_lf_spec
+from RattleGenerated.Prelude use cond, drop, eqb, false, length, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?
 
 abbrev pub find_line_feed_slice {𝓁} : find_line_feed_slice-given {𝓁, _}
 find_line_feed_slice = record {
@@ -13,4 +16,18 @@ find_line_feed_slice = record {
     × (now.i ≤ now.n)
     × (find_lf_go now.i (drop now.i now.buf.now) ≡ find_lf_spec now.buf.now now.start);
   loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub constant_time_eq_slice {𝓁} : constant_time_eq_slice-given {𝓁, _}
+constant_time_eq_slice = record {
+  loop-i = λ now.
+    (now.n ≡ length now.a.now)
+    × (now.n ≡ length now.b.now)
+    × (now.i ≤ now.n)
+    × (cond (eqb now.diff 0)
+        (bytes_eq_spec (drop now.i now.a.now) (drop now.i now.b.now))
+        false
+        ≡ bytes_eq_spec now.a.now now.b.now)
+    × (now.diff ≡ 0 → (j : ℕ) → j < now.i → get_elem? now.a.now j ≡ get_elem? now.b.now j);
+  loop-i-measure = λ now. length now.a - now.i;
 }
