@@ -1,16 +1,16 @@
-# `marbhttp-header-secure` (24 Security, Extension & Codec Modules) — Technical Reference
+# `marbhttp-header-secure` (28 Security, Extension, Pool, Crypto & Codec Modules) — Technical Reference
 
-Detailed reference for the **24 security, HTTP extension, and wire-codec modules** in `marbhttp-header-secure`. Every module is `#![forbid(unsafe_code)]`, zero-dependency, and `#![no_std]`-compatible (with optional `alloc` conveniences where noted). See [`ref/marbhttp-header-secure.md`](./marbhttp-header-secure.md) for the crate-wide overview and [`ref/marbhttp-header-secure-core.md`](./marbhttp-header-secure-core.md) for the 14 core modules.
+Detailed reference for the **28 security, HTTP extension, connection-pool, cryptographic, and wire-codec modules** in `marbhttp-header-secure`. Every module is `#![forbid(unsafe_code)]`, zero-dependency, and `#![no_std]`-compatible (with optional `alloc` conveniences where noted). See [`ref/marbhttp-header-secure.md`](./marbhttp-header-secure.md) for the crate-wide overview and [`ref/marbhttp-header-secure-core.md`](./marbhttp-header-secure-core.md) for the 14 core modules.
 
 ---
 
 ## Part 1: Module Map & Grouping
 
-| Category | Modules (24 total) | RFC / Standard |
+| Category | Modules (28 total) | RFC / Standard |
 |---|---|---|
 | **Auth, Cookies & Browser Security** | `auth`, `cookie`, `cors`, `csp`, `browser_sec`, `hsts`, `redirect` | RFC 9110 §11, RFC 7617/6750/7616, RFC 6265bis, Fetch/CORS, CSP3, HSTS (RFC 6797) |
-| **Integrity, Signatures & Proxies** | `http_sig`, `digest`, `forwarded` | RFC 9421, RFC 9530, RFC 7239, RFC 9110 §7.6.3 |
-| **Observability, Caching & Links** | `trace_context`, `baggage`, `server_timing`, `cdn_cache`, `altsvc`, `link`, `content_disposition` | W3C Trace Context / Baggage / Server Timing, RFC 9213/9211, RFC 7838, RFC 8288, RFC 6266/8187 |
+| **Integrity, Signatures, Crypto & Proxies** | `http_sig`, `sig_crypto`, `digest`, `forwarded` | RFC 9421, FIPS 180-4 / RFC 2104 / RFC 8032 (HMAC-SHA256/512, Ed25519), RFC 9530, RFC 7239, RFC 9110 §7.6.3 |
+| **Observability, Caching, Dicts, 0-RTT & Pool** | `trace_context`, `baggage`, `server_timing`, `cdn_cache`, `altsvc`, `link`, `content_disposition`, `compression_dict`, `early_data`, `pool` | W3C Trace Context / Baggage / Server Timing, RFC 9213/9211, RFC 7838, RFC 8288, RFC 6266/8187, RFC 9842, RFC 8470 |
 | **Priorities, Upgrades & Origins** | `priority` (`sfv`), `websocket`, `origin` | RFC 9218, RFC 8941/9651 (SFV), RFC 6455, RFC 8336/9412 |
 | **Shared Binary HTTP & Wire Codecs** | `binary_http`, `codec`, `base64`, `huffman` | RFC 9113/9114/9204/9297/7541 (shared by `marbhttp-h2` & `marbhttp-h3`) |
 
@@ -23,7 +23,7 @@ Detailed reference for the **24 security, HTTP extension, and wire-codec modules
 - **Functions**: `parse_authorization`, `decode_basic_into` (constant-time Base64 via `base64.rs`), `zeroize_bytes`, `parse_challenges`, `parse_auth_params_each`, `is_valid_token68`, `unescape_quoted`, `unescape_value`, `encode_basic`, `encode_bearer`, `encode_challenge`, `encode_challenge_token68`, `encode_challenge_params`.
 - **Invariants**: Rejects control chars/CRLF injection in credentials and challenge parameters; scrubs Basic auth bridge scratch buffers via `ZeroizeBuf`/`zeroize_bytes` (PR `#779`); enforces strict `token68` / `auth-param` grammar.
 
-### 2. `src/cookie.rs` (3,170 lines) — RFC 6265bis Cookies & `CookieJar`
+### 2. `src/cookie.rs` (3,205 lines) — RFC 6265bis Cookies & `CookieJar`
 - **Core (`no_std`) types**: `Cookie<'a>`, `Cookies<'a>`, `CookieIter<'a>`, `MultiCookieIter<'a, I>`, `SetCookie<'a>`, `HttpDate` (`DAYS_4`, `MONTHS_4` lookup tables).
 - **Security validation**: `SetCookie::validate_security` enforces `__Secure-` (requires `Secure`) and `__Host-` (requires `Secure`, `Path=/`, no `Domain`) prefixes, plus `SameSite=None` -> `Secure` requirements.
 - **Parsers & encoders**: `parse_cookies`, `parse_cookies_multi`, `find_cookie_multi`, `parse_set_cookie`, `parse_set_cookie_strict`, `SetCookie::removal`, `encode_cookies`.
@@ -39,8 +39,8 @@ Detailed reference for the **24 security, HTTP extension, and wire-codec modules
 - **Constants**: `DEFAULT_STRICT_POLICY: &[u8]` (`csp.rs:862`).
 - **Invariants**: Validates nonce/hash base64 tokens via `base64::is_valid_csp_token`; rejects CRLF and invalid source expressions.
 
-### 5. `src/browser_sec.rs` (763 lines) — Fetch Metadata, Isolation & Helmet Defaults
-- **Typed Enums**: `SecFetchSite`, `SecFetchMode`, `SecFetchDest`, `SecFetchUser`, `CrossOriginOpenerPolicy`, `CrossOriginEmbedderPolicy`, `CrossOriginResourcePolicy`, `XContentTypeOptions`, `XFrameOptions`, `ReferrerPolicy`, `OriginAgentCluster`, `XDnsPrefetchControl`, `XPermittedCrossDomainPolicies`.
+### 5. `src/browser_sec.rs` (790 lines) — Fetch Metadata, Isolation & Helmet Defaults
+- **Typed Enums**: `SecFetchSite`, `SecFetchMode`, `SecFetchDest` (O(1) dispatch, PR `#807`), `SecFetchUser`, `CrossOriginOpenerPolicy`, `CrossOriginEmbedderPolicy`, `CrossOriginResourcePolicy`, `XContentTypeOptions`, `XFrameOptions`, `ReferrerPolicy`, `OriginAgentCluster`, `XDnsPrefetchControl`, `XPermittedCrossDomainPolicies`.
 - **`ClearSiteData`** (`browser_sec.rs:131–265`): Bitflag struct (`EMPTY`, `CACHE`, `COOKIES`, `STORAGE`, `EXECUTION_CONTEXTS`, `CLIENT_HINTS`, `ALL`) with packed `DIRECTIVE_BYTES`/`DIRECTIVE_SPANS`.
 - **`PermissionsPolicy<'a>`** (`browser_sec.rs:288–478`): Parser, `PermissionsAllowlist<'a>`, and stack-allocated `PermissionsPolicyBuilder<'a, const N: usize = 16>`.
 
@@ -48,72 +48,100 @@ Detailed reference for the **24 security, HTTP extension, and wire-codec modules
 - **Types & Functions**: `StrictTransportSecurity` (`new`, `with_include_sub_domains`, `with_preload`, `parse`, `format_into`, `encode`), `parse_hsts`, `HstsError`.
 - **Invariants**: Rejects duplicate `max-age` / `includeSubDomains` / `preload` directives and invalid quoted values per RFC 6797 §6.1.
 
-### 7. `src/redirect.rs` (327 lines) — Safe Redirect Classification & Header Sanitization
+### 7. `src/redirect.rs` (354 lines) — Safe Redirect Classification & Header Sanitization
 - **Types**: `RedirectError`, `RedirectRelation` (`.strips_credentials()`), `RedirectMethodRewrite<'a>`, `UriOrigin<'a>`, `RedirectSanitizeConfig` (`DEFAULT`, `with_strip_referer_on_downgrade`, `with_strip_sensitive_entries`).
 - **Functions**: `parse_uri_origin`, `same_origin`, `is_scheme_downgrade`, `classify_redirect`, `rewrite_redirect_method` (RFC 9110 §15.4 301/302/303/307/308), `is_redirect_body_header`, `strip_redirect_body_headers`, `format_host_for_uri`, `update_redirect_host_header`, `is_sensitive_redirect_header`, `sanitize_redirect_headers`, `sanitize_redirect_headers_with_config`.
 - **Invariants**: Strips `Authorization`, `Proxy-Authorization`, `Cookie`, and sensitive entries on cross-origin redirects or HTTPS->HTTP downgrades; strips `Referer` on scheme downgrade.
 
-### 8. `src/http_sig.rs` (1,283 lines) — RFC 9421 HTTP Message Signatures
+### 8. `src/http_sig.rs` (1,418 lines) — RFC 9421 HTTP Message Signatures
 - **Constants**: `MAX_COVERED_COMPONENTS`, `SFV_INT_MAX`, `SFV_INT_MIN`.
-- **Types**: `HttpSigError`, `DerivedComponent` (`@method`, `@target-uri`, `@authority`, `@scheme`, `@request-target`, `@path`, `@query`, `@query-param`, `@status`), `ComponentId<'a>` (`field`, `derived`, `query_param`, modifiers `with_sf`, `with_key`, `with_bs`, `with_req`, `with_tr`), `SignatureParams<'a>` (`created`, `expires`, `nonce`, `alg`, `keyid`, `tag`), `SignatureInputEntry<'a>`, `ComponentIter<'a>`, plus single-pass `Signature-Input` / `Signature` header codecs and canonical §2.5 signature-base builder (PR `#770`, `#777`).
+- **Types**: `HttpSigError`, `DerivedComponent` (`@method`, `@target-uri`, `@authority`, `@scheme`, `@request-target`, `@path`, `@query`, `@query-param`, `@status`), `ComponentId<'a>` (`field`, `derived`, `query_param`, modifiers `with_sf`, `with_key`, `with_bs`, `with_req`, `with_tr`), `SignatureParams<'a>` (`created`, `expires`, `nonce`, `alg`, `keyid`, `tag`), `SignatureInputEntry<'a>`, `ComponentIter<'a>`, plus single-pass `Signature-Input` / `Signature` header codecs and canonical §2.5 signature-base builder.
 
-### 9. `src/digest.rs` (442 lines) — RFC 9530 HTTP Digest Fields
+### 9. `src/sig_crypto.rs` (962 lines) — Pure-Rust Constant-Time HMAC-SHA256/512 & Ed25519
+- **Purpose**: Zero-dependency, `#![forbid(unsafe_code)]`, `no_std` cryptographic primitives backing RFC 9421 signing/verification without external crates.
+- **Functions & Constants**:
+  - `ct_eq(a: &[u8], b: &[u8]) -> bool` (`sig_crypto.rs:15`): Constant-time byte-slice equality.
+  - `SHA256_K` (`sig_crypto.rs:33`), `hmac_sha256` (`sig_crypto.rs:210`), `verify_hmac_sha256` (`sig_crypto.rs:238`).
+  - `SHA512_K` (`sig_crypto.rs:248`), `hmac_sha512` (`sig_crypto.rs:446`), `verify_hmac_sha512` (`sig_crypto.rs:474`).
+  - Curve25519 field/point arithmetic (`MASK51`, `FOUR_P0`, `FOUR_PN`, `D`, `D2`, `SQRT_M1`, `IDENTITY`, `BASE`) and RFC 8032 Ed25519: `ed25519_public_key` (`sig_crypto.rs:896`), `ed25519_sign` (`sig_crypto.rs:905`), `ed25519_verify` (`sig_crypto.rs:936`).
+
+### 10. `src/digest.rs` (499 lines) — RFC 9530 HTTP Digest Fields
 - **Types**: `DigestError`, `DigestEntry<'a>`, `DigestPreference<'a>`, `DigestIter<'a>`, `WantDigestIter<'a>`, typed headers `ContentDigest`, `ReprDigest`, `WantContentDigest`, `WantReprDigest`.
 - **Functions**: `encode_digests`, `encode_want_digests`. Consumed by `marbhttp-body-secure::digest::DigestVerifier`.
 
-### 10. `src/forwarded.rs` (1,286 lines) — RFC 7239 `Forwarded`, `X-Forwarded-*`, `Via` & CIDR
+### 11. `src/forwarded.rs` (1,286 lines) — RFC 7239 `Forwarded`, `X-Forwarded-*`, `Via` & CIDR
 - **Constants**: `MAX_FORWARDED_EXTENSIONS`.
 - **Types**: `NodeId<'a>`, `NodePort<'a>`, `Node<'a>`, `ForwardedElement<'a>`, `ForwardedIter<'a>`, `XForwardedForIter<'a>`, `ViaHop<'a>`, `ViaIter<'a>`.
 - **CIDR matching**: `Ipv4Cidr`, `Ipv6Cidr`, `IpCidr` (`parse`, `contains`, `contains_bytes`), `parse_ipv4_addr`, `parse_ipv6_addr` — used for trusted-proxy chain stripping (right-to-left) to prevent client IP spoofing.
 
-### 11. `src/trace_context.rs` (469 lines) — W3C Trace Context
+### 12. `src/trace_context.rs` (468 lines) — W3C Trace Context
 - **Constants**: `MAX_TRACESTATE_MEMBERS` (`32`).
 - **Types**: `TraceContextError`, `Traceparent` (16-byte `trace_id`, 8-byte `parent_id`, `trace_flags`, rejects all-zero IDs and version `0xff`), `Tracestate<'a>` (multi-header `append_header`, dedup via `SEEN_EMPTY`, `get`, `encode`).
 
-### 12. `src/baggage.rs` (508 lines) — W3C Baggage
+### 13. `src/baggage.rs` (508 lines) — W3C Baggage
 - **Types & Functions**: `BaggageError`, `BaggageProperty<'a>`, `BaggagePropertyIter<'a>`, `BaggageMember<'a>`, `BaggageIter<'a>`, `Baggage<'a>`, `is_baggage_octet`, `is_valid_baggage_value`, `parse_baggage`, `find_baggage`, `encode_baggage`, `encode_baggage_member_with_properties`.
 
-### 13. `src/server_timing.rs` (566 lines) — W3C `Server-Timing` & `Timing-Allow-Origin`
+### 14. `src/server_timing.rs` (592 lines) — W3C `Server-Timing` & `Timing-Allow-Origin`
 - **Types & Functions**: `ServerTimingError`, `ServerTimingMetric<'a>` (`with_dur`, `with_desc`, `dur_micros`), `ServerTiming<'a>`, `ServerTimingIter<'a>`, `is_valid_duration`, `parse_duration_micros`, `parse_server_timing`, `encode_server_timing`, `TimingAllowOrigin<'a>` (`allows`, `encode_timing_allow_origin`).
 
-### 14. `src/cdn_cache.rs` (691 lines) — RFC 9213 `CDN-Cache-Control` & RFC 9211 `Cache-Status`
+### 15. `src/cdn_cache.rs` (738 lines) — RFC 9213 `CDN-Cache-Control` & RFC 9211 `Cache-Status`
 - **Types**: `CdnCacheError`, `CdnCacheControl` (SFV dictionary builder/parser), `CacheIdentifier<'a>`, `CacheStatusForward`, `CacheStatusEntry<'a>` (`hit`, `fwd`, `fwd_status`, `ttl`, `stored`, `collapsed`, `key`).
 
-### 15. `src/altsvc.rs` (355 lines) — RFC 7838 `Alt-Svc`
-- **Types & Functions**: `AltSvcError`, `AltSvcEntry<'a>` (`new`, `with_max_age`, `with_persist`, `encode`), `AltSvcIter<'a>`, `AltSvc<'a>` (`clear`, `parse`, `is_clear`, `iter`, `encode`), `encode_entries`.
+### 16. `src/altsvc.rs` (794 lines) — RFC 7838 `Alt-Svc`
+- **Types & Functions**: `AltSvcError`, `AltSvcEntry<'a>` (`new`, `with_max_age`, `with_persist`, `encode`), `AltSvcIter<'a>`, `AltSvc<'a>` (`clear`, `parse`, `is_clear`, `iter`, `encode`), `encode_entries`, plus `alloc` `AltSvcCache` / origin alternative-service tracking.
 
-### 16. `src/link.rs` (433 lines) — RFC 8288 `Link`
+### 17. `src/link.rs` (433 lines) — RFC 8288 `Link`
 - **Types & Functions**: `LinkParam<'a>`, `LinkParamsIter<'a>`, `LinkValue<'a>` (`rel`, `has_rel`, `title`, `media_type`, `hreflang`), `LinkIter<'a>`, `Link<'a>` (`find_rel`), `parse_link`, `parse_link_each`, `encode_link_value`.
 
-### 17. `src/content_disposition.rs` (632 lines) — RFC 6266 / RFC 8187 `Content-Disposition`
-- **Types & Functions**: `ExtValue<'a>` (`_parse_ext_value`, `decode`), `ContentDisposition<'a>` (`inline`, `attachment`, `form_data`, `with_name`, `with_filename`, `with_filename_ext`, `unescape_name`, `unescape_filename`, `encode`, `encode_with_filename_utf8`), single-pass encoders (PR `#786`), `encode_ext_value`, `encode_utf8_ext_value`, `parse_content_disposition`, `ATTR_CHAR_MASK`.
+### 18. `src/content_disposition.rs` (639 lines) — RFC 6266 / RFC 8187 `Content-Disposition`
+- **Types & Functions**: `ExtValue<'a>` (`_parse_ext_value`, `decode`), `ContentDisposition<'a>` (`inline`, `attachment`, `form_data`, `with_name`, `with_filename`, `with_filename_ext`, `unescape_name`, `unescape_filename`, `encode`, `encode_with_filename_utf8`), single-pass encoders, `encode_ext_value`, `encode_utf8_ext_value`, `parse_content_disposition`, `ATTR_CHAR_MASK`.
 
-### 18. `src/priority.rs` (1,350 lines) — RFC 9218 `ExtensiblePriority` & RFC 8941/9651 `sfv`
-- **`pub mod sfv`** (`priority.rs:26+`): Zero-copy Structured Field Values parser & encoder (`BareItem`, `Params`, `ParamsIter`, `Item`, `InnerList`, `InnerListIter`, `ListMember`, `ListIter`, `DictIter`, `parse_item`, `write_dedup_iter`, `MAX_INT = 999_999_999_999_999`). Reused by `cdn_cache`, `digest`, `http_sig`, `browser_sec`, `marbhttp-h2`, and `marbhttp-h3`.
+### 19. `src/compression_dict.rs` (373 lines) — RFC 9842 Compression Dictionary Transport Headers
+- **Constants**: `MAX_DICTIONARY_ID_LEN = 1024` (`compression_dict.rs:32`).
+- **Types & Typed Headers**:
+  - `CompressionDictError` (`compression_dict.rs:38`), `MatchDestIter<'a>` (`compression_dict.rs:64`).
+  - `UseAsDictionary<'a>` (`compression_dict.rs:85`): `Use-As-Dictionary` SFV dictionary parser/encoder (`new`, `with_id`, `with_type`, `match_dest_iter`, `parse`, `encode`).
+  - `AvailableDictionary<'a>` (`compression_dict.rs:246`): `Available-Dictionary` SHA-256 byte-sequence parser/encoder (`parse`, `decode_hash -> Result<[u8; 32], _>`, `encode_hash`, `encode`).
+  - `DictionaryId<'a>` (`compression_dict.rs:321`): `Dictionary-ID` SFV string parser/encoder (`new`, `parse`, `encode`).
+- **Pairs with**: `marbhttp-body/src/codec.rs` (`DcbEncoder`/`DcbDecoder`, `DczEncoder`/`DczDecoder`).
+
+### 20. `src/early_data.rs` (381 lines) — RFC 8470 Using Early Data in HTTP (0-RTT Replay Policy)
+- **Constants**: `EARLY_DATA_HEADER_NAME = b"early-data"` (`early_data.rs:37`), `TOO_EARLY_STATUS = 425` (`early_data.rs:40`), `TOO_EARLY_H2_H3_HEADERS` (`early_data.rs:43`), `TOO_EARLY_HTTP1_RESPONSE` (`early_data.rs:46`).
+- **Types & Policy**:
+  - `EarlyData` (`early_data.rs:63`, `TypedHeader`, `VALUE = b"1"`), `EarlyDataError` (`early_data.rs:52`), `TooEarlyReason` (`early_data.rs:150`), `EarlyDataDecision` (`early_data.rs:165`: `is_allowed`, `is_rejected`, `status_code`, `should_add_early_data_header`).
+  - `EarlyDataRequest<'a>` (`early_data.rs:206`), `EarlyDataPolicy` (`early_data.rs:262`: `new`, `strict`, `reject_all`, `with_allow_safe_methods`, `with_allow_idempotent_methods`, `with_allow_query_string`, `with_allow_authenticated`, `evaluate`, `evaluate_method`).
+  - Helpers: `has_early_data_header`, `is_safe_method`, `is_idempotent_method`, `can_retry_after_425`, `encode_too_early_http1`, `too_early_response_head`. Re-exported and integrated by `marbhttp-h3` (PR `#805`).
+
+### 21. `src/pool.rs` (399 lines, `alloc`) — Sans-IO Per-Origin `ConnectionPool<T>`
+- **Types**: `ReuseOrder` (`pool.rs:34`: LIFO/FIFO), `PoolError` (`pool.rs:46`), `PoolConfig` (`pool.rs:54`: `with_max_idle_per_origin`, `with_max_active_per_origin`, `with_max_total_idle`, `with_idle_timeout_secs`, `with_reuse_order`), `AcquireOutcome<T>` (`pool.rs:119`), `PoolStats` (`pool.rs:128`).
+- **`ConnectionPool<T>`** (`pool.rs:166`): Generic sans-IO connection pool (`new`, `config`, `stats`, `origin_counts`, `is_drained`, `acquire`, `release`, `discard`, `evict_expired`, `clear_origin`, `start_drain`) keyed by `OriginKey` without any runtime/async dependency.
+
+### 22. `src/priority.rs` (1,350 lines) — RFC 9218 `ExtensiblePriority` & RFC 8941/9651 `sfv`
+- **`pub mod sfv`** (`priority.rs:26+`): Zero-copy Structured Field Values parser & encoder (`BareItem`, `Params`, `ParamsIter`, `Item`, `InnerList`, `InnerListIter`, `ListMember`, `ListIter`, `DictIter`, `parse_item`, `write_dedup_iter`, `MAX_INT = 999_999_999_999_999`). Reused by `cdn_cache`, `digest`, `http_sig`, `compression_dict`, `browser_sec`, `marbhttp-h2`, and `marbhttp-h3`.
 - **`ExtensiblePriority`**: RFC 9218 urgency (`0..=7`, default `3`) and incremental (`bool`) parser/encoder (`DEFAULT`).
 
-### 19. `src/websocket.rs` (811 lines) — RFC 6455 WebSocket Upgrade & SHA-1
-- **Types**: `UpgradeProtocol<'a>`, `Upgrade<'a>` (`websocket`, `contains_websocket`), `SecWebSocketKey` (`from_nonce`), `SecWebSocketAccept` (`from_key` using built-in pure-Rust SHA-1 with `WS_GUID`, `WS_GUID_WORDS`, `WS_ACCEPT_W1_K`, `K0..K3`), `SecWebSocketVersion` (`V13`), `SecWebSocketProtocol<'a>` (`negotiate`).
+### 23. `src/websocket.rs` (901 lines) — RFC 6455 WebSocket Upgrade & SHA-1
+- **Types**: `UpgradeProtocol<'a>`, `Upgrade<'a>` (`websocket`, `contains_websocket`), `SecWebSocketKey` (`from_nonce`), `SecWebSocketAccept` (`from_key` using built-in pure-Rust SHA-1 with `WS_GUID`, `WS_GUID_WORDS`, `WS_ACCEPT_W1_K`, `K0..K3`), `SecWebSocketVersion` (`V13`), `SecWebSocketProtocol<'a>` (`negotiate` with O(1) subprotocol lookup, PR `#810`).
 
-### 20. `src/origin.rs` (148 lines) — RFC 8336 / RFC 9412 `ORIGIN` Frame Payload
-- **Types & Functions**: `OriginEncodeError`, `payload_len`, `write_payload_into_slice`, `encode_payload_into` (single-pass encoder, PR `#786`). Shared by `marbhttp-h2` and `marbhttp-h3` `ORIGIN` frames.
+### 24. `src/origin.rs` (148 lines) — RFC 8336 / RFC 9412 `ORIGIN` Frame Payload
+- **Types & Functions**: `OriginEncodeError`, `payload_len`, `write_payload_into_slice`, `encode_payload_into` (single-pass encoder). Shared by `marbhttp-h2` and `marbhttp-h3` `ORIGIN` frames.
 
-### 21. `src/binary_http.rs` (2,230 lines, `#[doc(hidden)]`) — Shared H2/H3 Semantic Validator
+### 25. `src/binary_http.rs` (2,228 lines, `#[doc(hidden)]`) — Shared H2/H3 Semantic Validator
 - **Purpose**: Single source of truth for HTTP/2 (RFC 9113) and HTTP/3 (RFC 9114) pseudo-header, regular header, trailer, and outbound header validation.
 - **Types & Constants**: `RequestMethod`, `BodyTracker` (`UNBOUNDED`), `OutboundHeaderValidator`, `OutboundStepInfo`, `OutboundCacheMeta`, static-mask flags (`SM_REG`, `SM_PCHAR`, `SM_KIND_*`), `TRAILER_ALLOW_STACK_CAP`.
 - **Functions**: `validate_request`, `validate_request_ex`, `validate_response`, `validate_response_ex`, `validate_trailers`, `validate_trailers_allowlist`, `validate_trailers_allowlist_compiled`, `is_valid_strict_header_name`, `is_valid_strict_header_value`, `is_sensitive_header`, `is_forbidden_header_name`, `verify_http1_request_head`.
 
-### 22. `src/codec.rs` (1,121 lines) — Shared Wire Codecs (`prefixed_int`, `varint`, `capsule`)
+### 26. `src/codec.rs` (1,121 lines) — Shared Wire Codecs (`prefixed_int`, `varint`, `capsule`)
 - **`pub mod prefixed_int`**: RFC 7541 §5.1 / RFC 9204 N-bit prefix integer codec (`decode`, `encode`, `encode_into`, `encoded_len`).
 - **`pub mod varint`**: RFC 9000 §16 QUIC 62-bit variable-length integer codec (reused by `marbhttp-h3` and `capsule`).
 - **`pub mod capsule`**: RFC 9297 Capsule Protocol `RawCapsuleReader` & encoder (wrapped via `define_capsule_reader!` in `marbhttp-h2` and `marbhttp-h3`).
-- **Helpers**: `IndexingMode` (`Indexed`, `NeverIndexed`, `Literal`), `StageBufN<N>` (backed by `sink::StackSpillBuf<N>`, PR `#786`) / `StageBuf`, `encode_string_prefixed`, `decode_string_prefixed`, `OriginPayloadIter`, `fast_hash_slice`, `fast_hash_pair`, `eq_bytes_eqlen`.
+- **Helpers**: `IndexingMode` (`Indexed`, `NeverIndexed`, `Literal`), `StageBufN<N>` (backed by `sink::StackSpillBuf<N>`) / `StageBuf`, `encode_string_prefixed`, `decode_string_prefixed`, `OriginPayloadIter`, `fast_hash_slice`, `fast_hash_pair`, `eq_bytes_eqlen`.
 
-### 23. `src/base64.rs` (451 lines, `#[doc(hidden)]`) — Constant-Time Base64 & Base64url
+### 27. `src/base64.rs` (451 lines, `#[doc(hidden)]`) — Constant-Time Base64 & Base64url
 - **Standard Base64 (constant-time)**: `ct_val`, `ct_enc`, `decode_standard_ct`, `encode_standard`, `encode_slice`, `decode_16`, `encode_12`, `is_valid_standard`, `is_valid_standard_fixed`, `is_valid_csp_token`.
 - **Base64url (no-pad)**: `B64URL_ENC`, `B64URL_DEC`, `url_nopad_encoded_len`, `url_nopad_decoded_len`, `encode_url_nopad_into`, `decode_url_nopad_into`, `*_into_sink` (used by `h2c` `HTTP2-Settings` and SFV/signatures).
 
-### 24. `src/huffman.rs` (1,045 lines, `#[doc(hidden)]`) — RFC 7541 Appendix B Huffman Codec
-- **Tables**: `HUFFMAN_CODES: [u32; 257]`, `HUFFMAN_LENS: [u8; 257]`, `HUFFMAN_ENC: [u64; 256]`, compact multi-bit fast decode table (`TABLES: HuffmanTables`, `FAST_BITS`, `FAST_SIZE`, `SLOW_MIN_BITS`, `CC_TO_FLAGS`; cleaned up in PRs `#779`, `#786`).
+### 28. `src/huffman.rs` (1,057 lines, `#[doc(hidden)]`) — RFC 7541 Appendix B Huffman Codec
+- **Tables**: `HUFFMAN_CODES: [u32; 257]`, `HUFFMAN_LENS: [u8; 257]`, `HUFFMAN_ENC: [u64; 256]`, compact multi-bit fast decode table (`TABLES: HuffmanTables`, `FAST_BITS`, `FAST_SIZE`, `SLOW_MIN_BITS`, `CC_TO_FLAGS`; shared static `.rodata` LUTs in PR `#810`).
 - **Functions**: `huffman_encoded_len`, `huffman_encode`, `huffman_encode_into`, `huffman_encode_into_slice`, `huffman_encode_shorter`, `huffman_decode`, `huffman_decode_into`, `huffman_decode_into_slice`, `huffman_decode_into_slice_checked`, `huffman_decode_with_flags`.
 - **Invariants**: Rejects non-all-1s EOS padding, padding > 7 bits, and explicit EOS symbol (`256`) per RFC 7541 §5.2 (`DECODE_ERR_INVALID`, `DECODE_ERR_TOO_LARGE`). Shared by `marbhttp-h2` (HPACK) and `marbhttp-h3` (QPACK).
