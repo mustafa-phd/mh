@@ -218,7 +218,7 @@ fn remove_connection_nominated(headers: &mut HeaderMap) -> bool {
     removed
 }
 const CONN_BIT: u64 = 1u64 << KnownHeader::Connection.index();
-static OTHER_HOP: [KnownHeader; 5] = [KnownHeader::ProxyAuthenticate, KnownHeader::ProxyAuthorization, KnownHeader::Trailer, KnownHeader::TransferEncoding, KnownHeader::Upgrade];
+static OTHER_HOP: crate::Aligned64<[KnownHeader; 5]> = crate::Aligned64([KnownHeader::ProxyAuthenticate, KnownHeader::ProxyAuthorization, KnownHeader::Trailer, KnownHeader::TransferEncoding, KnownHeader::Upgrade]);
 #[doc = "Strips RFC 9110 §7.6.1 hop-by-hop headers from `headers` in place.\n\nRemoves `Connection` plus non-protected field-names nominated in `Connection` header values, as well as `Keep-Alive`, `Proxy-Connection`, `Proxy-Authenticate`, `Proxy-Authorization`, `Trailer`, `Transfer-Encoding`, `Upgrade`, and `TE` (unless `keep_te_trailers` is `true` and `TE` includes `trailers`, in which case `TE` is normalized to `trailers`). Ignores `Connection` tokens naming protected framing, authentication, or forwarding headers (`Host`, `Content-Length`, `Authorization`, `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`)."]
 pub fn sanitize_hop_by_hop(headers: &mut HeaderMap, keep_te_trailers: bool) {
     let hop_hit = headers.known_mask()[0] & crate::known_header::HOP_BY_HOP_KNOWN_MASK;
@@ -240,7 +240,7 @@ pub fn sanitize_hop_by_hop(headers: &mut HeaderMap, keep_te_trailers: bool) {
     }
     let other_hop = hop_hit & !CONN_BIT;
     if other_hop != 0 {
-        for kh in OTHER_HOP {
+        for kh in OTHER_HOP.0 {
             if (other_hop & (1u64 << kh.index())) != 0 {
                 removed |= headers.remove_known_no_compact(kh);
             }

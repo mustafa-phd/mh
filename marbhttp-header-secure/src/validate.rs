@@ -1367,6 +1367,7 @@ const FORBIDDEN_BUF_LEN: usize = {
     }
     len
 };
+#[repr(align(64))]
 struct PackedForbiddenTrailers {
     buf: [u8; FORBIDDEN_BUF_LEN],
     offsets: [u16; FORBIDDEN_COUNT + 1],
@@ -1394,7 +1395,7 @@ static FORBIDDEN_TRAILERS: PackedForbiddenTrailers = {
     offsets[FORBIDDEN_COUNT] = pos as u16;
     PackedForbiddenTrailers { buf, offsets, masks }
 };
-static FORBIDDEN_LEN_MASKS: ([u32; 32], [u32; 32]) = {
+static FORBIDDEN_LEN_MASKS: crate::Aligned64<([u32; 32], [u32; 32])> = crate::Aligned64({
     let (mut f, mut l, mut i) = ([0u32; 32], [0u32; 32], 0usize);
     while i < FORBIDDEN_COUNT {
         let s = FORBIDDEN_TRAILERS_DATA[i].0;
@@ -1402,7 +1403,7 @@ static FORBIDDEN_LEN_MASKS: ([u32; 32], [u32; 32]) = {
         (f[(s[0] & 0x1F) as usize], l[(s[s.len() - 1] & 0x1F) as usize], i) = (f[(s[0] & 0x1F) as usize] | bit, l[(s[s.len() - 1] & 0x1F) as usize] | bit, i + 1);
     }
     (f, l)
-};
+});
 static OBF_IDX: crate::Aligned64<[u8; 256]> = crate::Aligned64({
     let (mut idx, mut i) = ([0xFFu8; 256], 0usize);
     while i < FORBIDDEN_COUNT {
@@ -1474,7 +1475,7 @@ pub const fn is_forbidden_trailer_known(header: crate::KnownHeader) -> bool {
 #[inline(always)]
 pub fn is_forbidden_trailer_name(name: &[u8]) -> bool {
     let len = name.len();
-    (2..32).contains(&len) && (((FORBIDDEN_LEN_MASKS.0[(name[0] & 0x1F) as usize] & FORBIDDEN_LEN_MASKS.1[(name[len - 1] & 0x1F) as usize]) >> len) & 1) != 0 && is_forbidden_trailer_match(name)
+    (2..32).contains(&len) && (((FORBIDDEN_LEN_MASKS.0 .0[(name[0] & 0x1F) as usize] & FORBIDDEN_LEN_MASKS.0 .1[(name[len - 1] & 0x1F) as usize]) >> len) & 1) != 0 && is_forbidden_trailer_match(name)
 }
 #[doc = "O(1) perfect-hash lookup checking if an underscore-containing `name` matches any forbidden target in `kind` after stripping `_` and `-`."]
 #[doc(hidden)]

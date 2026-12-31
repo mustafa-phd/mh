@@ -147,7 +147,7 @@ pub mod sfv {
     const fn swar_bad_key8(w: u64) -> u64 {
         (w | (swar_out8(w, b'a', b'z') & swar_out8(w, b'0', b'9') & !_swar::word_has_mask(w, b'-') & !_swar::word_has_mask(w, b'_'))) & 0x8080_8080_8080_8080
     }
-    #[inline(always)]
+    #[inline]
     fn scan_tail(s: &[u8], mut i: usize, flag: u16, swar_bad: impl Fn(u64) -> u64) -> usize {
         let Some(&b) = s.get(i) else {
             return i;
@@ -1328,7 +1328,7 @@ impl ExtensiblePriority {
         }
         Some(())
     }
-    #[inline(always)]
+    #[inline]
     fn parse_into<const MERGE: bool>(&mut self, input: &[u8]) -> Option<()> {
         match input {
             [] => Some(()),
