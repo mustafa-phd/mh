@@ -26,6 +26,22 @@ Options:
 EOF
 }
 
+native_rustflags() {
+    local base="${1:-}"
+    case " ${base} " in
+        *"target-cpu="*|*"target-feature="*)
+            printf '%s' "${base}"
+            ;;
+        *)
+            if [[ -n "${base}" ]]; then
+                printf '%s -C target-cpu=native' "${base}"
+            else
+                printf '%s' "-C target-cpu=native"
+            fi
+            ;;
+    esac
+}
+
 run_codecs_main() {
     local iters="100"
     local corpus="json"
@@ -74,7 +90,9 @@ run_codecs_main() {
     [[ -n "${out_flag}" ]] && cargo_args+=("${out_flag}")
     [[ -n "${self_test_flag}" ]] && cargo_args+=("${self_test_flag}")
 
-    (cd "${CODECS_DIR}" && cargo "${cargo_args[@]}")
+    local rustflags
+    rustflags="$(native_rustflags "${RUSTFLAGS:-}")"
+    (cd "${CODECS_DIR}" && RUSTFLAGS="${rustflags}" cargo "${cargo_args[@]}")
 
     if [[ "${c_brotli}" == "1" ]]; then
         if command -v brotli >/dev/null 2>&1; then
