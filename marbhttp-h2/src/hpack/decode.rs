@@ -23,7 +23,7 @@ use marbhttp_header_secure::{
 const BLOCK_WIRE_MAX: usize = 4096;
 const DEC_POOL_MAX: usize = 16 * 1024;
 const DEC_AUX_MAX: usize = DEC_CACHE_SLOTS * 8;
-const WIRE_INLINE_MAX: usize = 128;
+const WIRE_INLINE_MAX: usize = 256;
 const BF_REQ_VALID: u8 = 1;
 const BF_TAIL_REG: u8 = 2;
 const BF_PRIO_MULTI: u8 = 4;
@@ -587,7 +587,7 @@ impl HpackDecoder {
     pub fn decode_into(&mut self, block: &[u8], scratch: &mut HeaderBlockScratch, max_header_list_size: usize) -> Result<(), H2Error> {
         let max_list = max_header_list_size.min(u32::MAX as usize);
         if self.cache.is_some() {
-            if self.try_mru_decode(block, max_header_list_size, scratch) {
+            if self.try_mru_decode(block, max_list, scratch) {
                 return Ok(());
             }
             return self.decode_loop_outlined(block, max_list, scratch);
@@ -890,7 +890,7 @@ impl HpackDecoder {
                 && len > tv
                 && ((m.dyn_gen ^ self.dyn_gen) & m.dyn_gen_mask) == 0
                 && self.required_table_size_update == NO_REQ_TABLE_SIZE_UPDATE
-                && eq_bounded::<0, 128>(&cache.mru_wire[..tv], &block[..tv])
+                && eq_bounded::<0, 256>(&cache.mru_wire[..tv], &block[..tv])
                 && Self::try_decode_mru_tail_fast(cache, m, block, tv, max_list, scratch).map_err(|e| Self::clear_err(scratch, e))?
             {
                 return Ok(());
@@ -909,7 +909,8 @@ impl HpackDecoder {
             && let Some(w) = cache.mru_wire.get(..len)
             && ((m.dyn_gen ^ self.dyn_gen) & m.dyn_gen_mask) == 0
             && max_list >= (m.list_size as usize)
-            && eq_bounded::<0, 128>(w, block)
+            && (len == 0 || w[len - 1] == block[len - 1])
+            && eq_bounded::<0, 256>(w, block)
         {
             let need_copy = scratch.block_stamp != m.stamp;
             let need_replay = (((cache.last_replace_gen ^ self.dyn_gen) | (cache.last_replace_key ^ m.stamp)) & m.ins_replay_mask) != 0;

@@ -83,21 +83,28 @@ impl H2Connection {
     pub fn feed_frame<'a>(&mut self, buf: &'a [u8]) -> Result<(H2Event<'a>, usize), H2Error> {
         if let Some((hdr_bytes, rest)) = buf.split_first_chunk::<FRAME_HEADER_LEN>() {
             if self.has_flag(F_FAST_READY) {
-                let raw = decode_raw_header(hdr_bytes);
-                if let Some((ty, payload, consumed)) = fast_unpadded_stream_payload(raw, rest, self.config.max_frame_size) {
-                    self.last_consumed_frame_len = consumed as u32;
-                    let r = if ty == 0 {
-                        self.handle_data_fast(raw.sid, (raw.flags & FrameFlags::END_STREAM) != 0, payload, payload.len() as i32, 0, true)
-                    } else {
-                        self.handle_headers_fast(raw.sid, (raw.flags & FrameFlags::END_STREAM) != 0, (raw.flags & FrameFlags::END_HEADERS) != 0, payload, true)
-                    };
-                    return self.finish_frame(raw.sid, consumed, r);
-                }
+                return self.feed_frame_raw(hdr_bytes, decode_raw_header(hdr_bytes), rest);
             }
             self.feed_frame_slow_raw(hdr_bytes, rest)
         } else {
             Err(self.feed_frame_incomplete())
         }
+    }
+
+    #[inline(always)]
+    fn feed_frame_raw<'a>(&mut self, hdr_bytes: &[u8; FRAME_HEADER_LEN], raw: RawHeader, rest: &'a [u8]) -> Result<(H2Event<'a>, usize), H2Error> {
+        if self.has_flag(F_FAST_READY)
+            && let Some((ty, payload, consumed)) = fast_unpadded_stream_payload(raw, rest, self.config.max_frame_size)
+        {
+            self.last_consumed_frame_len = consumed as u32;
+            let r = if ty == 0 {
+                self.handle_data_fast(raw.sid, (raw.flags & FrameFlags::END_STREAM) != 0, payload, payload.len() as i32, 0, true)
+            } else {
+                self.handle_headers_fast(raw.sid, (raw.flags & FrameFlags::END_STREAM) != 0, (raw.flags & FrameFlags::END_HEADERS) != 0, payload, true)
+            };
+            return self.finish_frame(raw.sid, consumed, r);
+        }
+        self.feed_frame_slow_raw(hdr_bytes, rest)
     }
 
     #[cold]
@@ -493,10 +500,11 @@ impl H2Connection {
             0
         };
         let res = if let Some((hdr_bytes, rest)) = buf.split_first_chunk::<FRAME_HEADER_LEN>() {
-            if !out.is_unbounded() && !self.precheck_reply_capacity_raw(decode_raw_header(hdr_bytes), rest, out) {
+            let raw = decode_raw_header(hdr_bytes);
+            if !out.is_unbounded() && !self.precheck_reply_capacity_raw(raw, rest, out) {
                 return Err(FeedError { error: H2Error::BufferTooSmall, consumed: 0, written: prev_w });
             }
-            self.feed_frame_with_consumed(buf)
+            self.feed_frame_raw(hdr_bytes, raw, rest).map_err(|e| (e, self.last_consumed_frame_len as usize))
         } else {
             Err((self.feed_frame_incomplete(), 0))
         };
@@ -1162,6 +1170,7 @@ impl H2Connection {
         let overhead = (super::DATA_FRAME_OVERHEAD_THRESHOLD - len) as u32;
         let c = self.cold_mut();
         c.data_frame_overhead = c.data_frame_overhead.saturating_add(overhead);
+        c.small_data_bytes = c.small_data_bytes.saturating_add(len as u32);
         ensure!(c.data_frame_overhead <= budget, H2Error::DataFrameBudgetExceeded);
         Ok(())
     }
@@ -1177,6 +1186,7 @@ impl H2Connection {
                 if c.data_frame_overhead > 0 {
                     c.data_frame_overhead = c.data_frame_overhead.saturating_sub(len.min(u32::MAX as usize) as u32);
                 }
+                c.small_data_bytes = 0;
             }
             if let Some(t) = c.timers.as_deref_mut() {
                 t.bdp.record_bytes(len);

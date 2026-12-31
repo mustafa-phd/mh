@@ -656,6 +656,10 @@ pub struct WebTransportSession {
     peer_max_streams_uni: u64,
     next_local_bidi_seq: u64,
     next_local_uni_seq: u64,
+    closed_peer_bidi_watermark: u64,
+    closed_peer_uni_watermark: u64,
+    closed_peer_bidi: IntMap<()>,
+    closed_peer_uni: IntMap<()>,
     streams: IntMap<WtStreamEntry>,
 }
 
@@ -667,6 +671,13 @@ impl WebTransportSession {
 
     /// Creates a new WebTransport-over-HTTP/2 session with an explicit hash seed for deterministic testing.
     pub fn with_seed(role: H2Role, config: WebTransportConfig, seed: u64) -> Self {
+        fn new_map<V>(seed: u64) -> IntMap<V> {
+            if seed != 0 {
+                IntMap::with_seed(seed)
+            } else {
+                IntMap::new()
+            }
+        }
         Self {
             role,
             config,
@@ -682,7 +693,11 @@ impl WebTransportSession {
             peer_max_streams_uni: config.peer_initial_max_streams_uni,
             next_local_bidi_seq: 0,
             next_local_uni_seq: 0,
-            streams: if seed != 0 { IntMap::with_seed(seed) } else { IntMap::new() },
+            closed_peer_bidi_watermark: 0,
+            closed_peer_uni_watermark: 0,
+            closed_peer_bidi: new_map(seed),
+            closed_peer_uni: new_map(seed),
+            streams: new_map(seed),
         }
     }
 
@@ -770,10 +785,45 @@ impl WebTransportSession {
     }
 
     #[inline]
-    fn reclaim_if_closed(&mut self, stream_id: u64) {
+    fn is_peer_stream_closed(&self, stream_id: u64) -> bool {
+        if self.is_local_stream(stream_id) {
+            return false;
+        }
+        let seq = stream_id >> 2;
+        let (wm, set) = if wt_stream_is_bidi(stream_id) { (self.closed_peer_bidi_watermark, &self.closed_peer_bidi) } else { (self.closed_peer_uni_watermark, &self.closed_peer_uni) };
+        seq < wm || set.get(seq).is_some()
+    }
+
+    #[inline]
+    fn mark_peer_stream_closed(&mut self, stream_id: u64) -> Result<(), H2Error> {
+        if self.is_local_stream(stream_id) {
+            return Ok(());
+        }
+        let seq = stream_id >> 2;
+        let max_out_of_order = self.config.max_tracked_streams.saturating_mul(2).max(64);
+        let (wm, set) = if wt_stream_is_bidi(stream_id) { (&mut self.closed_peer_bidi_watermark, &mut self.closed_peer_bidi) } else { (&mut self.closed_peer_uni_watermark, &mut self.closed_peer_uni) };
+        if seq < *wm {
+            return Ok(());
+        }
+        if seq == *wm {
+            *wm = wm.saturating_add(1);
+            while set.remove(*wm).is_some() {
+                *wm = wm.saturating_add(1);
+            }
+        } else if set.get(seq).is_none() {
+            ensure!(set.len() < max_out_of_order, H2Error::MaxConcurrentStreamsExceeded);
+            set.insert(seq, ());
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn reclaim_if_closed(&mut self, stream_id: u64) -> Result<(), H2Error> {
         if self.streams.get(stream_id).is_some_and(|e| e.is_closed()) {
+            self.mark_peer_stream_closed(stream_id)?;
             self.streams.remove(stream_id);
         }
+        Ok(())
     }
 
     #[inline]
@@ -781,6 +831,8 @@ impl WebTransportSession {
         self.state = WebTransportSessionState::Closed;
         self.close_error_code = Some(error_code);
         self.streams.clear();
+        self.closed_peer_bidi.clear();
+        self.closed_peer_uni.clear();
     }
 
     #[inline]
@@ -789,7 +841,7 @@ impl WebTransportSession {
         if let Some(entry) = self.streams.get_mut(stream_id) {
             f(entry);
             if reclaim {
-                self.reclaim_if_closed(stream_id);
+                self.reclaim_if_closed(stream_id)?;
             }
         }
         Ok(())
@@ -801,6 +853,7 @@ impl WebTransportSession {
             // Locally-initiated streams are inserted by `open_stream`; if absent after passing
             // `seq < local_opened_seq`, the stream was already closed and reclaimed.
             ensure!(!self.is_local_stream(stream_id), H2Error::StreamClosed);
+            ensure!(!self.is_peer_stream_closed(stream_id), H2Error::StreamClosed);
             ensure!(self.streams.len() < self.config.max_tracked_streams, H2Error::MaxConcurrentStreamsExceeded);
             let entry = self.default_entry(stream_id);
             self.streams.insert(stream_id, entry);
@@ -854,18 +907,31 @@ impl WebTransportSession {
                 entry.recv_fin |= fin;
                 self.session_recv_bytes = next_session_recv;
                 if fin {
-                    self.reclaim_if_closed(stream_id);
+                    self.reclaim_if_closed(stream_id)?;
                 }
                 Ok(())
             }
             WtCapsule::ResetStream { stream_id, error_code } => {
                 self.ensure_stream_dir(stream_id, self.can_receive_on(stream_id))?;
-                self.update_tracked_stream(stream_id, true, |entry| {
+                self.check_stream_id_bounds(stream_id)?;
+                if let Some(entry) = self.streams.get_mut(stream_id) {
                     if entry.recv_reset.is_none() {
                         entry.recv_reset = Some(error_code);
                         entry.recv_fin = true;
                     }
-                })
+                    self.reclaim_if_closed(stream_id)?;
+                } else if !self.is_local_stream(stream_id) && !self.is_peer_stream_closed(stream_id) {
+                    if wt_stream_is_bidi(stream_id) {
+                        ensure!(self.streams.len() < self.config.max_tracked_streams, H2Error::MaxConcurrentStreamsExceeded);
+                        let mut entry = self.default_entry(stream_id);
+                        entry.recv_reset = Some(error_code);
+                        entry.recv_fin = true;
+                        self.streams.insert(stream_id, entry);
+                    } else {
+                        self.mark_peer_stream_closed(stream_id)?;
+                    }
+                }
+                Ok(())
             }
             WtCapsule::StopSending { stream_id, error_code } => {
                 self.ensure_stream_dir(stream_id, self.can_send_on(stream_id))?;
@@ -897,7 +963,10 @@ impl WebTransportSession {
                 ensure!(max_data <= MAX_VARINT, H2Error::CapsuleError);
                 Ok(())
             }
-            WtCapsule::StreamDataBlocked { stream_id, max_stream_data } => self.ensure_stream_dir(stream_id, max_stream_data <= MAX_VARINT && self.can_receive_on(stream_id)),
+            WtCapsule::StreamDataBlocked { stream_id, max_stream_data } => {
+                self.ensure_stream_dir(stream_id, max_stream_data <= MAX_VARINT && self.can_receive_on(stream_id))?;
+                self.check_stream_id_bounds(stream_id)
+            }
             WtCapsule::StreamsBlocked { max_streams, .. } => {
                 ensure!(max_streams <= WT_MAX_STREAMS_LIMIT, H2Error::CapsuleError);
                 Ok(())
@@ -932,8 +1001,13 @@ impl WebTransportSession {
         let data_len = data.len() as u64;
         let next_session_send = self.session_send_bytes.checked_add(data_len).ok_or(H2Error::FlowControlError)?;
         ensure!(next_session_send <= self.peer_max_data, H2Error::FlowControlError);
-        let entry =
-            self.streams.get(stream_id).copied().ok_or_else(|| if self.is_local_stream(stream_id) && (stream_id >> 2) < self.local_opened_seq(stream_id) { H2Error::StreamClosed } else { H2Error::InvalidStreamId })?;
+        let entry = self.streams.get(stream_id).copied().ok_or_else(|| {
+            if (self.is_local_stream(stream_id) && (stream_id >> 2) < self.local_opened_seq(stream_id)) || self.is_peer_stream_closed(stream_id) {
+                H2Error::StreamClosed
+            } else {
+                H2Error::InvalidStreamId
+            }
+        })?;
         ensure!(!entry.send_fin && entry.send_stopped.is_none(), H2Error::StreamClosed);
         let next_stream_send = entry.send_bytes.checked_add(data_len).ok_or(H2Error::StreamFlowControlError)?;
         ensure!(next_stream_send <= entry.send_max_data, H2Error::StreamFlowControlError);
@@ -944,7 +1018,7 @@ impl WebTransportSession {
         }
         self.session_send_bytes = next_session_send;
         if fin {
-            self.reclaim_if_closed(stream_id);
+            let _ = self.reclaim_if_closed(stream_id);
         }
         Ok(w)
     }
@@ -956,7 +1030,7 @@ impl WebTransportSession {
         let w = encode_wt_capsule(&WtCapsule::ResetStream { stream_id, error_code }, out)?;
         if let Some(e) = self.streams.get_mut(stream_id) {
             e.send_fin = true;
-            self.reclaim_if_closed(stream_id);
+            let _ = self.reclaim_if_closed(stream_id);
         }
         Ok(w)
     }

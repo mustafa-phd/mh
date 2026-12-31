@@ -1427,13 +1427,24 @@ fn data_frame_budget_default_custom_disabled_replenish_and_bdp() {
     // 3. Final 1-byte DATA (end_stream = true) is exempt
     assert!(open_post(Some(10), b"/end").feed_frame(&data_f(1, true, b"x")).is_ok());
 
-    // 4. 10,000 consecutive 1-byte non-final DATA frames succeed when calling release_capacity after each
+    // 4. 1-byte non-final DATA flood is STILL rejected even when calling release_capacity(1, 1) after each frame
     let (mut srv_rel, mut wu_out) = (open_post(None, b"/stream"), Vec::new());
-    for _ in 0..10_000 {
+    for _ in 0..520 {
         srv_rel.feed_frame(&one_byte).unwrap();
         wu_out.clear();
         srv_rel.release_capacity(1, 1, &mut wu_out).unwrap();
     }
+    assert_eq!(srv_rel.feed_frame(&one_byte), Err(H2Error::DataFrameBudgetExceeded));
+
+    // 4b. Sub-64B DATA frames batched into 64B release_capacity still cannot cancel their own overhead
+    let mut srv_batch = open_post(Some(200), b"/batch");
+    let small_32 = data_f(1, false, &[b'z'; 32]);
+    for _ in 0..3 {
+        feed_n(&mut srv_batch, &small_32, 2);
+        wu_out.clear();
+        srv_batch.release_capacity(1, 64, &mut wu_out).unwrap();
+    }
+    assert_eq!(srv_batch.feed_frame(&small_32), Err(H2Error::DataFrameBudgetExceeded));
 
     // 5. Replenishment via large DATA (>= 64 B), replenish_recv_window(0, ...), and send_window_update(0, ...)
     let mut srv_rep = open_post(Some(200), b"/rep");

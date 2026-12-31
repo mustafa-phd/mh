@@ -3,7 +3,9 @@
 use super::{is_builtin_frame_type, H2Connection, H2PaddingPolicy, H2Role, StreamState, FLAG_METHOD_MASK, F_HAS_REM_MAX_HDR_LIST, GOAWAY_NONE};
 use crate::{
     error::{ErrorCode, H2Error},
-    frame::{encode_frame, write_client_preface, Capsule, Frame, FrameFlags, FrameHeader, FrameType, StreamPriority, FRAME_HEADER_LEN, MAX_WINDOW_SIZE, STREAM_ID_MASK},
+    frame::{
+        encode_data_segments, encode_frame, encode_frame_inner, write_client_preface, Capsule, Frame, FrameFlags, FrameHeader, FrameSegments, FrameType, StreamPriority, FRAME_HEADER_LEN, MAX_WINDOW_SIZE, STREAM_ID_MASK,
+    },
     hpack::{HpackEncoder, IndexingMode, DEFAULT_HEADER_TABLE_SIZE},
     outbound::{write_header_frames, write_push_promise_frames, H2OutboundKind, H2OutboundMeta, H2OutboundValidator, OutboundEncoder, OutboundHeaders},
     sched::{StreamInit, QUEUE_READY, QUEUE_WRITABLE},
@@ -797,7 +799,7 @@ impl H2Connection {
             if total == 0 {
                 let pad_len = self.select_pad_len(0, max_f.min(avail_win));
                 let flow = if pad_len > 0 { 1 + pad_len as usize } else { 0 };
-                encode_frame(&Frame::Data { stream_id, end_stream, data: &[], pad_len }, out)?;
+                encode_frame_inner(&Frame::Data { stream_id, end_stream, data: &[], pad_len }, out)?;
                 total_flow_len = flow;
                 return Ok(());
             }
@@ -833,7 +835,7 @@ impl H2Connection {
         let max_f = self.effective_max_send_frame_size() as usize;
         let written = write_atomic(out, |out| -> Result<(), H2Error> {
             if total == 0 {
-                return encode_frame(&Frame::Data { stream_id, end_stream, data: &[], pad_len: 0 }, out).map(|_| ());
+                return encode_frame_inner(&Frame::Data { stream_id, end_stream, data: &[], pad_len: 0 }, out);
             }
             let (mut ci, mut off, mut rem_payload) = (0usize, 0usize, total);
             let mut hdr = [0u8; FRAME_HEADER_LEN];
@@ -932,6 +934,38 @@ impl H2Connection {
     pub fn send_data_vectored_partial(&mut self, stream_id: u32, chunks: &[&[u8]], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<(usize, usize), H2Error> {
         let total = Self::checked_chunks_len(chunks)?;
         self.send_data_slices_partial_dyn(stream_id, chunks, total, end_stream, &mut as_dyn_sink(out))
+    }
+
+    #[inline]
+    fn finish_data_segments<'a>(&mut self, stream_id: u32, slot: u32, data: &'a [u8], end_stream: bool, max_f: usize, avail_win: usize) -> Result<FrameSegments<'a>, H2Error> {
+        let pad_len = if self.config.outbound_padding != H2PaddingPolicy::Disabled { self.select_pad_len(data.len(), (max_f - data.len()).min(avail_win.saturating_sub(data.len()))) } else { 0 };
+        let flow_len = data.len() + if pad_len > 0 { 1 + pad_len as usize } else { 0 };
+        let segs = encode_data_segments(stream_id, end_stream, data, pad_len)?;
+        self.finish_data_write(slot, flow_len, data.len(), end_stream);
+        Ok(segs)
+    }
+
+    /// Encodes a single zero-copy vectored `DATA` frame as [`FrameSegments`] without copying `data` into a flat buffer, deducting connection and stream send windows.
+    ///
+    /// Returns [`H2Error::FrameSizeError`] if `data.len()` exceeds the peer's `max_frame_size`, or use [`Self::send_data_segments_partial`] to send up to the available frame/window budget.
+    pub fn send_data_segments<'a>(&mut self, stream_id: u32, data: &'a [u8], end_stream: bool) -> Result<FrameSegments<'a>, H2Error> {
+        let max_f = self.effective_max_send_frame_size() as usize;
+        ensure!(data.len() <= max_f, H2Error::FrameSizeError);
+        let slot = self.check_send_data_slot(stream_id, data.len(), end_stream)?;
+        let avail_win = self.conn_send_window.min(self.streams.get_slot(slot).send_window).max(0) as usize;
+        self.finish_data_segments(stream_id, slot, data, end_stream, max_f, avail_win)
+    }
+
+    /// Encodes up to one zero-copy vectored `DATA` frame as [`FrameSegments`] within the peer's `max_frame_size` and available send windows, returning `(segments, payload_bytes_sent)`.
+    pub fn send_data_segments_partial<'a>(&mut self, stream_id: u32, data: &'a [u8], end_stream: bool) -> Result<(FrameSegments<'a>, usize), H2Error> {
+        let slot = self.writable_stream_slot(stream_id, true)?;
+        let max_f = self.effective_max_send_frame_size() as usize;
+        let avail_win = self.conn_send_window.min(self.streams.get_slot(slot).send_window).max(0) as usize;
+        let send_len = data.len().min(max_f).min(avail_win);
+        let actual_end = end_stream && send_len == data.len();
+        self.check_stream_out_body(slot, stream_id, send_len, actual_end)?;
+        ensure!(send_len > 0 || actual_end, H2Error::FlowControlError);
+        Ok((self.finish_data_segments(stream_id, slot, &data[..send_len], actual_end, max_f, avail_win)?, send_len))
     }
 
     /// Encodes an RFC 9297 [`Capsule`] directly as `DATA` frame(s) on an active Extended CONNECT `stream_id` with zero intermediate heap allocations.

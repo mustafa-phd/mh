@@ -459,6 +459,7 @@ pub(crate) struct ColdQueues {
     hash_seed: u64,
     pub(super) padding_rng_state: u64,
     pub(crate) data_frame_overhead: u32,
+    pub(crate) small_data_bytes: u32,
     pub(super) control_frame_streak: u32,
     pub(super) continuation: Option<Box<ContinuationState>>,
     pub(crate) timers: Option<Box<TimerState>>,
@@ -797,10 +798,14 @@ impl H2Connection {
     pub(crate) fn replenish_data_frame_overhead(&mut self, bytes: u32) {
         if bytes > 0
             && let Some(c) = self.cold.as_deref_mut()
-            && c.data_frame_overhead > 0
+            && (c.data_frame_overhead > 0 || c.small_data_bytes > 0)
         {
-            let credit = bytes.max(DATA_FRAME_OVERHEAD_THRESHOLD as u32);
-            c.data_frame_overhead = c.data_frame_overhead.saturating_sub(credit);
+            let absorbed = bytes.min(c.small_data_bytes);
+            c.small_data_bytes -= absorbed;
+            let credit = bytes - absorbed;
+            if credit > 0 {
+                c.data_frame_overhead = c.data_frame_overhead.saturating_sub(credit);
+            }
         }
     }
     #[cold]
