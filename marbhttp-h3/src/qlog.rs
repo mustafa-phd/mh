@@ -300,22 +300,25 @@ pub struct H3QlogJsonSeqCollector {
 
 #[cfg(feature = "std")]
 impl H3QlogJsonSeqCollector {
+    #[inline]
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, (String, usize)> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
     #[doc = "Creates a new JSON-SEQ qlog collector pre-populated with the RFC 7464 qlog file header record."]
     pub fn new(title: &str, vantage_point: &str) -> Self {
         Self { start: std::time::Instant::now(), state: std::sync::Mutex::new((qlog_json_seq_header(title, vantage_point), 0)) }
     }
     #[doc = "Returns the number of qlog events recorded so far (excluding the initial header record)."]
     pub fn event_count(&self) -> usize {
-        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).1
+        self.lock_state().1
     }
     #[doc = "Returns a cloned snapshot of the accumulated JSON-SEQ qlog document."]
     pub fn snapshot(&self) -> String {
-        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0.clone()
+        self.lock_state().0.clone()
     }
     #[doc = "Drains and returns the accumulated JSON-SEQ records, leaving an empty buffer for incremental flushing."]
     pub fn take(&self) -> String {
-        let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        core::mem::take(&mut guard.0)
+        core::mem::take(&mut self.lock_state().0)
     }
 }
 
@@ -323,7 +326,7 @@ impl H3QlogJsonSeqCollector {
 impl H3QlogObserver for H3QlogJsonSeqCollector {
     fn on_event(&self, event: H3QlogEvent) {
         let elapsed_ms = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self.lock_state();
         let _ = event.write_json_seq(elapsed_ms, &mut guard.0);
         guard.1 = guard.1.saturating_add(1);
     }

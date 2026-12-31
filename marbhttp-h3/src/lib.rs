@@ -493,22 +493,25 @@ pub mod frame {
             let (length, n2) = decode_varint(&buf[n1..])?;
             Ok((Self { frame_type, length }, n1 + n2))
         }
+        #[inline]
+        fn encode_to_stack(ft: H3FrameType, len: u64, tmp: &mut [u8; 16]) -> Result<usize, H3Error> {
+            let n1 = encode_varint(ft.as_u64(), tmp)?;
+            let n2 = encode_varint(len, &mut tmp[n1..])?;
+            Ok(n1 + n2)
+        }
         #[cold]
         #[inline(never)]
         fn encode_slow(ft: H3FrameType, len: u64, out: &mut dyn ByteSink) -> Result<usize, H3Error> {
             let mut tmp = [0u8; 16];
-            let n1 = encode_varint(ft.as_u64(), &mut tmp)?;
-            let n2 = encode_varint(len, &mut tmp[n1..])?;
-            out.try_extend_from_slice(&tmp[..n1 + n2])?;
-            Ok(n1 + n2)
+            let total = Self::encode_to_stack(ft, len, &mut tmp)?;
+            out.try_extend_from_slice(&tmp[..total])?;
+            Ok(total)
         }
         #[cold]
         #[inline(never)]
         fn encode_into_slice_slow(ft: H3FrameType, len: u64, dst: &mut [u8]) -> Result<usize, H3Error> {
             let mut tmp = [0u8; 16];
-            let n1 = encode_varint(ft.as_u64(), &mut tmp)?;
-            let n2 = encode_varint(len, &mut tmp[n1..])?;
-            let total = n1 + n2;
+            let total = Self::encode_to_stack(ft, len, &mut tmp)?;
             bail_if!(dst.len() < total, H3Error::BufferTooSmall);
             dst[..total].copy_from_slice(&tmp[..total]);
             Ok(total)
@@ -633,12 +636,17 @@ pub mod frame {
         }
     }
     impl core::iter::FusedIterator for H3OriginIter<'_> {}
+    #[inline]
+    const fn map_origin_encode_err(e: marbhttp_header_secure::origin::OriginEncodeError) -> H3Error {
+        match e {
+            marbhttp_header_secure::origin::OriginEncodeError::SinkOverflow => H3Error::BufferTooSmall,
+            marbhttp_header_secure::origin::OriginEncodeError::OriginTooLong => H3Error::FrameError,
+            marbhttp_header_secure::origin::OriginEncodeError::PayloadOverflow => H3Error::FrameTooLarge,
+        }
+    }
     #[inline(never)]
     fn encode_h3_origin_dyn(origins: &[&[u8]], out: &mut dyn ByteSink) -> Result<usize, H3Error> {
-        let plen = marbhttp_header_secure::origin::payload_len(origins).map_err(|e| match e {
-            marbhttp_header_secure::origin::OriginEncodeError::OriginTooLong => H3Error::FrameError,
-            _ => H3Error::FrameTooLarge,
-        })?;
+        let plen = marbhttp_header_secure::origin::payload_len(origins).map_err(map_origin_encode_err)?;
         let mut hdr = [0u8; 16];
         let mut hdr_sink = marbhttp_header_secure::SliceSink::new(&mut hdr);
         let hlen = H3FrameHeader { frame_type: H3FrameType::Origin, length: plen as u64 }.encode(&mut hdr_sink)?;
@@ -651,11 +659,7 @@ pub mod frame {
         }
         crate::write_atomic(out, |out| {
             out.try_extend_from_slice(&hdr[..hlen])?;
-            marbhttp_header_secure::origin::encode_payload_into(origins, out).map_err(|e| match e {
-                marbhttp_header_secure::origin::OriginEncodeError::SinkOverflow => H3Error::from(marbhttp_header_secure::SinkOverflow),
-                marbhttp_header_secure::origin::OriginEncodeError::OriginTooLong => H3Error::FrameError,
-                marbhttp_header_secure::origin::OriginEncodeError::PayloadOverflow => H3Error::FrameTooLarge,
-            })?;
+            marbhttp_header_secure::origin::encode_payload_into(origins, out).map_err(map_origin_encode_err)?;
             Ok(())
         })
     }
@@ -809,43 +813,15 @@ pub mod frame {
     pub fn parse_h3_frame(buf: &[u8], max_payload_len: usize) -> Result<(H3Frame<'_>, usize), H3Error> {
         parse_h3_frame_fast::<false>(buf, max_payload_len, true)
     }
-    #[inline]
-    fn encode_raw_frame(frame_type: H3FrameType, payload: &[u8], out: &mut dyn ByteSink) -> Result<(), H3Error> {
-        H3FrameHeader { frame_type, length: payload.len() as u64 }.encode(out)?;
-        out.try_extend_from_slice(payload)?;
-        Ok(())
-    }
-    #[inline]
-    fn encode_varint_prefixed_frame(frame_type: H3FrameType, id: u64, tail: &[u8], out: &mut dyn ByteSink) -> Result<(), H3Error> {
-        let id_len = varint_len(id).ok_or(H3Error::VarIntOverflow)?;
-        let payload_len = (id_len as u64).checked_add(tail.len() as u64).ok_or(H3Error::FrameTooLarge)?;
-        let mut hdr = [0u8; 24];
-        let mut pos = encode_varint(frame_type.as_u64(), &mut hdr)?;
-        pos += encode_varint(payload_len, &mut hdr[pos..])?;
-        pos += encode_varint(id, &mut hdr[pos..])?;
-        out.try_extend_from_slice(&hdr[..pos])?;
-        if !tail.is_empty() {
-            out.try_extend_from_slice(tail)?;
-        }
-        Ok(())
-    }
     #[inline(never)]
     fn encode_h3_frame_dyn(frame: &H3Frame<'_>, out: &mut dyn ByteSink) -> Result<usize, H3Error> {
-        crate::write_atomic(out, |out| match *frame {
-            H3Frame::Data { payload } => encode_raw_frame(H3FrameType::Data, payload, out),
-            H3Frame::Headers { encoded_field_section } => encode_raw_frame(H3FrameType::Headers, encoded_field_section, out),
-            H3Frame::Settings { payload } => encode_raw_frame(H3FrameType::Settings, payload, out),
-            H3Frame::Origin { payload } => encode_raw_frame(H3FrameType::Origin, payload, out),
-            H3Frame::CancelPush { push_id } => encode_varint_prefixed_frame(H3FrameType::CancelPush, push_id, &[], out),
-            H3Frame::GoAway { id } => encode_varint_prefixed_frame(H3FrameType::GoAway, id, &[], out),
-            H3Frame::MaxPushId { push_id } => encode_varint_prefixed_frame(H3FrameType::MaxPushId, push_id, &[], out),
-            H3Frame::PushPromise { push_id, encoded_field_section } => encode_varint_prefixed_frame(H3FrameType::PushPromise, push_id, encoded_field_section, out),
-            H3Frame::PriorityUpdateRequest { element_id, priority_field_value } => encode_varint_prefixed_frame(H3FrameType::PriorityUpdateRequest, element_id, priority_field_value, out),
-            H3Frame::PriorityUpdatePush { element_id, priority_field_value } => encode_varint_prefixed_frame(H3FrameType::PriorityUpdatePush, element_id, priority_field_value, out),
-            H3Frame::Unknown { frame_type, payload } => {
-                bail_if!(H3FrameType::is_reserved_h2(frame_type), H3Error::FrameUnexpected);
-                encode_raw_frame(H3FrameType::Unknown(frame_type), payload, out)
+        let (hdr, payload) = H3FrameHeaderBuf::for_frame(frame)?;
+        crate::write_atomic(out, |out| {
+            out.try_extend_from_slice(hdr.as_bytes())?;
+            if !payload.is_empty() {
+                out.try_extend_from_slice(payload)?;
             }
+            Ok(())
         })
     }
     #[doc = "Encodes a typed [`H3Frame`] into `out`, returning the number of bytes written."]

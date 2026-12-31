@@ -574,6 +574,11 @@ fn validate_connect_path<'a>(head: &H3RequestHead, scratch: &'a QpackScratch, pr
 fn parse_udp_template(template: &str) -> Result<ParsedTwoVarTemplate<'_>, H3Error> {
     parse_two_var_template(template, "target_host", "target_port", true)
 }
+#[inline]
+fn format_u64_stack(value: u64, buf: &mut [u8]) -> Result<&str, H3Error> {
+    let len = write_u64_slice(value, buf).unwrap_or(0);
+    core::str::from_utf8(&buf[..len]).map_err(|_| H3Error::InvalidPseudoHeader)
+}
 #[doc = "Expands an RFC 9298 §3 CONNECT-UDP URI template (RFC 6570 Level 1) containing `{target_host}` and `{target_port}`.\n\nPercent-encodes `target_host` (including IPv6 `:` characters; surrounding `[...]` brackets if present are stripped before encoding). Rejects empty templates/hosts, port `0`, invalid URI characters, adjacent variables, dot-segment path traversal (`.` / `..` or `%2e` equivalents), unclosed/stray braces, unknown or duplicate variables, or templates missing either required variable."]
 pub fn expand_connect_udp_template(template: &str, target_host: &str, target_port: u16) -> Result<String, H3Error> {
     bail_if!(target_host.is_empty() || target_port == 0, H3Error::InvalidPseudoHeader);
@@ -583,8 +588,7 @@ pub fn expand_connect_udp_template(template: &str, target_host: &str, target_por
     let enc_host = percent_encode_cow(host.as_bytes(), EncodeSet::Unreserved);
     let enc_host = core::str::from_utf8(&enc_host).map_err(|_| H3Error::InvalidPseudoHeader)?;
     let mut port_buf = [0u8; 5];
-    let port_len = write_u64_slice(target_port as u64, &mut port_buf).unwrap_or(0);
-    let port_str = core::str::from_utf8(&port_buf[..port_len]).map_err(|_| H3Error::InvalidPseudoHeader)?;
+    let port_str = format_u64_stack(target_port as u64, &mut port_buf)?;
     parts.expand(enc_host, port_str)
 }
 
@@ -649,6 +653,12 @@ fn parse_connect_udp_port(raw: &str) -> Result<u16, H3Error> {
         _ => Err(H3Error::InvalidPseudoHeader),
     }
 }
+fn parse_ipv6_authority(bracketed: &[u8]) -> Result<&[u8], H3Error> {
+    use marbhttp_header_secure::uri::{parse_authority_bytes, HostKind};
+    let auth = parse_authority_bytes(bracketed).map_err(|_| H3Error::InvalidPseudoHeader)?;
+    bail_if!(auth.kind() != HostKind::Ipv6 || auth.port().is_some(), H3Error::InvalidPseudoHeader);
+    Ok(auth.host_unbracketed(bracketed))
+}
 fn validate_connect_udp_host(host: &str) -> Result<&str, H3Error> {
     use marbhttp_header_secure::uri::{_fast_canonical_ipv4, parse_authority_bytes, HostKind};
     let b = host.as_bytes();
@@ -657,9 +667,7 @@ fn validate_connect_udp_host(host: &str) -> Result<&str, H3Error> {
         return Ok(host);
     }
     if b[0] == b'[' {
-        let auth = parse_authority_bytes(b).map_err(|_| H3Error::InvalidPseudoHeader)?;
-        bail_if!(auth.kind() != HostKind::Ipv6 || auth.port().is_some(), H3Error::InvalidPseudoHeader);
-        return core::str::from_utf8(auth.host_unbracketed(b)).map_err(|_| H3Error::InvalidPseudoHeader);
+        return core::str::from_utf8(parse_ipv6_authority(b)?).map_err(|_| H3Error::InvalidPseudoHeader);
     }
     if b.contains(&b':') {
         bail_if!(b.len() > 45, H3Error::InvalidPseudoHeader);
@@ -667,8 +675,7 @@ fn validate_connect_udp_host(host: &str) -> Result<&str, H3Error> {
         bracketed[0] = b'[';
         bracketed[1..1 + b.len()].copy_from_slice(b);
         bracketed[1 + b.len()] = b']';
-        let auth = parse_authority_bytes(&bracketed[..b.len() + 2]).map_err(|_| H3Error::InvalidPseudoHeader)?;
-        bail_if!(auth.kind() != HostKind::Ipv6 || auth.port().is_some(), H3Error::InvalidPseudoHeader);
+        parse_ipv6_authority(&bracketed[..b.len() + 2])?;
         return Ok(host);
     }
     let auth = parse_authority_bytes(b).map_err(|_| H3Error::InvalidPseudoHeader)?;
@@ -794,10 +801,7 @@ pub fn expand_connect_ip_template(template: &str, target: Option<&str>, ip_proto
     let proto_str = if tpl.saw_b {
         match ip_protocol {
             None => "*",
-            Some(p) => {
-                let len = write_u64_slice(p as u64, &mut proto_buf).unwrap_or(0);
-                core::str::from_utf8(&proto_buf[..len]).map_err(|_| H3Error::InvalidPseudoHeader)?
-            }
+            Some(p) => format_u64_stack(p as u64, &mut proto_buf)?,
         }
     } else {
         ""
@@ -1631,6 +1635,18 @@ fn unescape_sfv_str<'a>(raw: &'a [u8]) -> Result<Cow<'a, str>, H3Error> {
     }
 }
 
+fn decode_sfv_token_str(raw: &[u8]) -> Result<Cow<'_, str>, H3Error> {
+    core::str::from_utf8(raw).map(Cow::Borrowed).map_err(|_| H3Error::InvalidHeaderValue)
+}
+
+fn decode_sfv_token_or_string(item: BareItem<'_>) -> Result<(bool, Cow<'_, str>), H3Error> {
+    match item {
+        BareItem::Token(raw) => Ok((true, decode_sfv_token_str(raw)?)),
+        BareItem::String(raw) => Ok((false, unescape_sfv_str(raw)?)),
+        _ => Err(H3Error::InvalidHeaderValue),
+    }
+}
+
 #[doc = "Parses an RFC 9209 `Proxy-Status` Structured Field List in a single pass.\n\nExtracts each proxy hop (Token or String) and known parameters (`error`, `next-hop`, `next-protocol`, `received-status`, `details`, `rcode`), tolerating unknown extension parameters and unknown `error` tokens while rejecting empty lists, inner lists, invalid parameter types, or malformed RFC 9651 syntax with [`H3Error::InvalidHeaderValue`]."]
 pub fn parse_proxy_status(header_value: &[u8]) -> Result<Vec<ProxyStatusEntry<'_>>, H3Error> {
     let mut entries = Vec::new();
@@ -1639,11 +1655,8 @@ pub fn parse_proxy_status(header_value: &[u8]) -> Result<Vec<ProxyStatusEntry<'_
         let ListMember::Item(item) = member else {
             return Err(H3Error::InvalidHeaderValue);
         };
-        let proxy = match item.bare {
-            BareItem::Token(raw) => ProxyId::Token(Cow::Borrowed(core::str::from_utf8(raw).map_err(|_| H3Error::InvalidHeaderValue)?)),
-            BareItem::String(raw) => ProxyId::String(unescape_sfv_str(raw)?),
-            _ => return Err(H3Error::InvalidHeaderValue),
-        };
+        let (is_token, proxy_name) = decode_sfv_token_or_string(item.bare)?;
+        let proxy = if is_token { ProxyId::Token(proxy_name) } else { ProxyId::String(proxy_name) };
         let mut entry = ProxyStatusEntry::from_id(proxy);
         for (key, val) in item.params.iter() {
             match key {
@@ -1653,11 +1666,9 @@ pub fn parse_proxy_status(header_value: &[u8]) -> Result<Vec<ProxyStatusEntry<'_
                     };
                     entry.error = ProxyErrorType::from_token(tok);
                 }
-                b"next-hop" => match val {
-                    BareItem::String(raw) => entry.next_hop = Some(unescape_sfv_str(raw)?),
-                    BareItem::Token(raw) => entry.next_hop = Some(Cow::Borrowed(core::str::from_utf8(raw).map_err(|_| H3Error::InvalidHeaderValue)?)),
-                    _ => return Err(H3Error::InvalidHeaderValue),
-                },
+                b"next-hop" => {
+                    entry.next_hop = Some(decode_sfv_token_or_string(val)?.1);
+                }
                 b"next-protocol" => match val {
                     BareItem::Token(raw) => entry.next_protocol = Some(Cow::Borrowed(raw)),
                     BareItem::ByteSequence(raw) => {

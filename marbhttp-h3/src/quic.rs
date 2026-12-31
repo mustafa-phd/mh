@@ -670,22 +670,26 @@ impl QuicLifecycle {
             Ok(())
         }
     }
+    #[inline]
+    fn is_zero_rtt_method_allowed(&self, method: &[u8]) -> bool {
+        match self.zero_rtt_policy {
+            ZeroRttPolicy::AllowAll => true,
+            ZeroRttPolicy::Disabled => false,
+            ZeroRttPolicy::RejectNonIdempotent => is_safe_zero_rtt_method(method),
+        }
+    }
     #[doc = "Checks whether an HTTP method is allowed at a specific [`EncryptionLevel`]."]
     #[inline]
     pub fn check_method_allowed_at_level(&self, level: EncryptionLevel, method: &[u8]) -> Result<(), H3Error> {
         match level {
             EncryptionLevel::OneRtt => Ok(()),
-            EncryptionLevel::ZeroRtt => match self.zero_rtt_policy {
-                ZeroRttPolicy::AllowAll => Ok(()),
-                ZeroRttPolicy::Disabled => Err(H3Error::ZeroRttReplayRejected),
-                ZeroRttPolicy::RejectNonIdempotent => {
-                    if is_safe_zero_rtt_method(method) {
-                        Ok(())
-                    } else {
-                        Err(H3Error::ZeroRttReplayRejected)
-                    }
+            EncryptionLevel::ZeroRtt => {
+                if self.is_zero_rtt_method_allowed(method) {
+                    Ok(())
+                } else {
+                    Err(H3Error::ZeroRttReplayRejected)
                 }
-            },
+            }
             EncryptionLevel::Initial | EncryptionLevel::Handshake => Err(H3Error::InvalidEncryptionState),
         }
     }
@@ -697,14 +701,7 @@ impl QuicLifecycle {
     #[doc = "Returns `true` if a request received at `level` (or carrying RFC 8470 `Early-Data: 1` when `has_early_data` is `true`) should be rejected with HTTP `425 Too Early` under the active [`ZeroRttPolicy`]."]
     #[inline]
     pub fn should_reject_too_early(&self, level: EncryptionLevel, method: &[u8], has_early_data: bool) -> bool {
-        if level != EncryptionLevel::ZeroRtt && !has_early_data {
-            return false;
-        }
-        match self.zero_rtt_policy {
-            ZeroRttPolicy::AllowAll => false,
-            ZeroRttPolicy::Disabled => true,
-            ZeroRttPolicy::RejectNonIdempotent => !is_safe_zero_rtt_method(method),
-        }
+        (level == EncryptionLevel::ZeroRtt || has_early_data) && !self.is_zero_rtt_method_allowed(method)
     }
     #[doc = "Records `len` bytes received from an unvalidated peer to credit the 3x anti-amplification budget."]
     #[inline]
@@ -859,16 +856,18 @@ impl QuicLifecycle {
     #[doc = "Returns `true` if a packet with `(pkt_level, pkt_key_phase)` may share a UDP GSO batch with packets at `(batch_level, batch_key_phase)` without crossing an encryption-level or 1-RTT key-phase boundary."]
     #[inline]
     pub const fn can_coalesce_in_gso_batch(&self, batch_level: EncryptionLevel, batch_key_phase: bool, pkt_level: EncryptionLevel, pkt_key_phase: bool) -> bool {
-        if batch_level as u8 != pkt_level as u8 {
-            return false;
-        }
-        !matches!(batch_level, EncryptionLevel::OneRtt) || batch_key_phase == pkt_key_phase
+        same_gso_epoch(batch_level, batch_key_phase, pkt_level, pkt_key_phase)
     }
     #[doc = "Accounts for `bytes` flushed in a UDP GSO batch against the RFC 9000 §8.1 anti-amplification budget."]
     #[inline]
     pub fn record_gso_batch_sent(&mut self, bytes: usize) -> Result<(), H3Error> {
         self.record_sent_bytes(bytes)
     }
+}
+
+#[inline]
+const fn same_gso_epoch(batch_level: EncryptionLevel, batch_key_phase: bool, pkt_level: EncryptionLevel, pkt_key_phase: bool) -> bool {
+    batch_level as u8 == pkt_level as u8 && (!matches!(batch_level, EncryptionLevel::OneRtt) || batch_key_phase == pkt_key_phase)
 }
 
 #[doc = "Default maximum number of UDP datagram segments per GSO batch (matches Linux `UDP_MAX_SEGMENTS`)."]
@@ -923,7 +922,7 @@ impl QuicGsoBatcher {
     #[doc = "Creates a new [`QuicGsoBatcher`] allowing up to `max_segments` packets per GSO batch (clamped to at least 1)."]
     #[inline]
     pub fn new(max_segments: usize) -> Self {
-        Self { buf: alloc::vec::Vec::new(), segment_size: 0, max_segments: max_segments.max(1), packet_count: 0, has_short_tail: false, level: EncryptionLevel::OneRtt, key_phase: false }
+        Self::with_capacity(max_segments, 0)
     }
     #[doc = "Creates a new [`QuicGsoBatcher`] pre-allocated for `max_segments` segments of `segment_hint` bytes."]
     #[inline]
@@ -996,7 +995,7 @@ impl QuicGsoBatcher {
             self.buf.extend_from_slice(packet);
             return Ok(QuicGsoPushOutcome::Queued);
         }
-        let same_epoch = self.level as u8 == level as u8 && (!matches!(self.level, EncryptionLevel::OneRtt) || self.key_phase == kp);
+        let same_epoch = same_gso_epoch(self.level, self.key_phase, level, kp);
         if self.packet_count >= self.max_segments || self.has_short_tail || !same_epoch || packet.len() > self.segment_size {
             return Ok(QuicGsoPushOutcome::FlushRequired);
         }
@@ -1086,39 +1085,36 @@ pub struct CoalescedQuicPacketIter<'a> {
     rem: &'a [u8],
     short_dcid_len: usize,
 }
+impl<'a> CoalescedQuicPacketIter<'a> {
+    fn parse_next_packet(rem: &'a [u8], short_dcid_len: usize) -> Result<(CoalescedQuicPacket<'a>, &'a [u8]), H3Error> {
+        let (header, hdr_len) = parse_quic_packet_header(rem, short_dcid_len)?;
+        let pkt_len = match header {
+            QuicPacketHeader::Initial { payload_len, .. } | QuicPacketHeader::ZeroRtt { payload_len, .. } | QuicPacketHeader::Handshake { payload_len, .. } => {
+                let pl = usize::try_from(payload_len).map_err(|_| H3Error::InvalidQuicPacket)?;
+                hdr_len.checked_add(pl).filter(|&total| total <= rem.len()).ok_or(H3Error::Incomplete)?
+            }
+            QuicPacketHeader::ShortOneRtt { .. } | QuicPacketHeader::Retry { .. } | QuicPacketHeader::VersionNegotiation { .. } => rem.len(),
+        };
+        let (raw, tail) = rem.split_at(pkt_len);
+        Ok((CoalescedQuicPacket { header, raw }, tail))
+    }
+}
 impl<'a> Iterator for CoalescedQuicPacketIter<'a> {
     type Item = Result<CoalescedQuicPacket<'a>, H3Error>;
     fn next(&mut self) -> Option<Self::Item> {
         if self.rem.is_empty() {
             return None;
         }
-        let rem = self.rem;
-        let (header, hdr_len) = match parse_quic_packet_header(rem, self.short_dcid_len) {
-            Ok(v) => v,
-            Err(e) => {
+        match Self::parse_next_packet(self.rem, self.short_dcid_len) {
+            Ok((packet, tail)) => {
+                self.rem = tail;
+                Some(Ok(packet))
+            }
+            Err(err) => {
                 self.rem = &[];
-                return Some(Err(e));
+                Some(Err(err))
             }
-        };
-        let pkt_len = match header {
-            QuicPacketHeader::Initial { payload_len, .. } | QuicPacketHeader::ZeroRtt { payload_len, .. } | QuicPacketHeader::Handshake { payload_len, .. } => {
-                let Ok(pl) = usize::try_from(payload_len) else {
-                    self.rem = &[];
-                    return Some(Err(H3Error::InvalidQuicPacket));
-                };
-                match hdr_len.checked_add(pl) {
-                    Some(total) if total <= rem.len() => total,
-                    _ => {
-                        self.rem = &[];
-                        return Some(Err(H3Error::Incomplete));
-                    }
-                }
-            }
-            QuicPacketHeader::ShortOneRtt { .. } | QuicPacketHeader::Retry { .. } | QuicPacketHeader::VersionNegotiation { .. } => rem.len(),
-        };
-        let (raw, tail) = rem.split_at(pkt_len);
-        self.rem = tail;
-        Some(Ok(CoalescedQuicPacket { header, raw }))
+        }
     }
 }
 impl core::iter::FusedIterator for CoalescedQuicPacketIter<'_> {}
