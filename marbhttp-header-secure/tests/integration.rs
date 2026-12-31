@@ -44,3 +44,5 @@ mod wave101_early_data_altsvc_pool;
 mod wave110_vectored_pool_perf;
 #[path = "cases/wave111a_perf_compaction.rs"]
 mod wave111a_perf_compaction;
+#[path = "cases/wave112d_pool_altsvc_transcode.rs"]
+mod wave112d_pool_altsvc_transcode;
