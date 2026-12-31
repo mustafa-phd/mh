@@ -1828,4 +1828,40 @@ mod security_dos_and_uni_isolation {
         assert_eq!(caps, vec![(CAPSULE_TYPE_CLOSE_WEBTRANSPORT_SESSION, 77, b"app shutdown".to_vec())]);
         assert!(!p2.c.connection().is_webtransport_session(0));
     }
+
+    #[test]
+    fn webtransport_stop_sending_rejects_local_uni_streams() {
+        let mut p = DriverPair::wt(4);
+        crate::attach_wt_children(&mut p, 0);
+
+        // Client role: reject locally initiated uni streams (opened 6, unopened 10, local control 2) without mutating state or emitting STOP_SENDING.
+        for local_uni in [6u64, 10, 2] {
+            assert_eq!(p.c.stop_sending_webtransport_stream(&mut p.ct, local_uni, 42), Err(H3Error::IdError));
+        }
+        assert!(p.ct.stopped.is_empty());
+        assert!(p.c.send_webtransport_uni_data(&mut p.ct, 6, b"client-still-open", true).is_ok());
+
+        // Server role: reject locally initiated uni streams (opened 7, unopened 11, local control 3) without mutating state or emitting STOP_SENDING.
+        for local_uni in [7u64, 11, 3] {
+            assert_eq!(p.s.stop_sending_webtransport_stream(&mut p.st, local_uni, 99), Err(H3Error::IdError));
+        }
+        assert!(p.st.stopped.is_empty());
+        assert!(p.s.send_webtransport_uni_data(&mut p.st, 7, b"server-still-open", true).is_ok());
+
+        // Peer-initiated critical uni streams remain rejected with ClosedCriticalStream and emit no STOP_SENDING.
+        assert_eq!(p.c.stop_sending_webtransport_stream(&mut p.ct, 3, 1), Err(H3Error::ClosedCriticalStream));
+        assert_eq!(p.s.stop_sending_webtransport_stream(&mut p.st, 2, 1), Err(H3Error::ClosedCriticalStream));
+        assert!(p.ct.stopped.is_empty() && p.st.stopped.is_empty());
+
+        // Peer-initiated uni streams and both client-/server-initiated bidi streams continue to be accepted.
+        p.c.stop_sending_webtransport_stream(&mut p.ct, 7, 43).unwrap();
+        p.c.stop_sending_webtransport_stream(&mut p.ct, 4, 44).unwrap();
+        p.c.stop_sending_webtransport_stream(&mut p.ct, 1, 45).unwrap();
+        assert_eq!(p.ct.stopped, vec![(7, wt_error_to_h3(43)), (4, wt_error_to_h3(44)), (1, wt_error_to_h3(45))]);
+
+        p.s.stop_sending_webtransport_stream(&mut p.st, 6, 100).unwrap();
+        p.s.stop_sending_webtransport_stream(&mut p.st, 4, 101).unwrap();
+        p.s.stop_sending_webtransport_stream(&mut p.st, 1, 102).unwrap();
+        assert_eq!(p.st.stopped, vec![(6, wt_error_to_h3(100)), (4, wt_error_to_h3(101)), (1, wt_error_to_h3(102))]);
+    }
 }

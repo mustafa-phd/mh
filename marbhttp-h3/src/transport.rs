@@ -3823,7 +3823,7 @@ impl H3TransportDriver {
     pub fn reset_webtransport_stream<T: QuicTransport>(&mut self, transport: &mut T, stream_id: u64, error_code: u32) -> Result<(), H3Error> {
         self.reset_stream_dyn(&mut DynTransportRef(transport), stream_id, crate::error::wt_error_to_h3(error_code))
     }
-    #[doc = "Sends `STOP_SENDING` for a WebTransport stream (bidirectional or non-critical unidirectional) using a 32-bit WebTransport application error code translated via [`crate::error::wt_error_to_h3`]."]
+    #[doc = "Sends `STOP_SENDING` for a WebTransport stream (bidirectional or peer-initiated non-critical unidirectional) using a 32-bit WebTransport application error code translated via [`crate::error::wt_error_to_h3`]."]
     #[inline(always)]
     pub fn stop_sending_webtransport_stream<T: QuicTransport>(&mut self, transport: &mut T, stream_id: u64, error_code: u32) -> Result<(), H3Error> {
         self.stop_sending_webtransport_stream_dyn(&mut DynTransportRef(transport), stream_id, error_code)
@@ -3832,7 +3832,8 @@ impl H3TransportDriver {
     fn stop_sending_webtransport_stream_dyn(&mut self, transport: &mut DynTransportRef<'_>, stream_id: u64, error_code: u32) -> Result<(), H3Error> {
         let code = crate::error::wt_error_to_h3(error_code);
         if (stream_id & 0x02) != 0 {
-            bail_if!(stream_id > MAX_VARINT, H3Error::IdError);
+            let is_local_uni = (stream_id & 0x01) == u64::from(self.conn.role() == H3Role::Server);
+            bail_if!(stream_id > MAX_VARINT || is_local_uni, H3Error::IdError);
             bail_if!(
                 self.is_local_critical_uni(stream_id)
                     || self.conn.control_stream_id() == Some(stream_id)
