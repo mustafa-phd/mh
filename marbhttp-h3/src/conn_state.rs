@@ -1486,7 +1486,11 @@ impl StreamRegistry {
             self.slow.as_deref().map_or(RequestMethod::Other, |s| s.request_methods.get_or(id, RequestMethod::Other))
         }
     }
-    #[inline]
+    #[inline(always)]
+    pub(crate) const fn has_slow_priorities(&self) -> bool {
+        (self.slow_flags & SLOW_PRIOS) != 0
+    }
+    #[inline(always)]
     pub(crate) fn stream_priority(&self, id: u64) -> H3Priority {
         if (self.slow_flags & SLOW_PRIOS) == 0 {
             H3Priority::DEFAULT
@@ -1894,6 +1898,7 @@ impl StreamRegistry {
                                 self.active_mask &= !ibit;
                                 self.active_count -= 1;
                                 if self.active_mask == 0 {
+                                    self.displaced_count = 0;
                                     self.slow_flags &= !SLOW_DISPLACED;
                                 }
                                 return Some(Self::check_fin_body(st, data_len));

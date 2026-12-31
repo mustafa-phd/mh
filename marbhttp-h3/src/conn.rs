@@ -1008,8 +1008,12 @@ impl H3Connection {
     pub fn is_stream_blocked(&self, stream_id: u64) -> bool {
         self.qpack.is_stream_blocked(stream_id)
     }
+    #[inline(always)]
+    pub(crate) fn has_non_default_priorities(&self) -> bool {
+        self.streams.has_slow_priorities()
+    }
     #[doc = "Returns the effective RFC 9218 [`H3Priority`] for `stream_id` (defaulting to [`H3Priority::DEFAULT`])."]
-    #[inline]
+    #[inline(always)]
     pub fn stream_priority(&self, stream_id: u64) -> H3Priority {
         self.streams.stream_priority(stream_id)
     }
@@ -1108,6 +1112,50 @@ impl H3Connection {
     #[inline]
     pub(crate) fn is_connect_stream(&self, stream_id: u64) -> bool {
         self.is_webtransport_session(stream_id) || self.streams.get(stream_id).is_some_and(RequestStreamState::is_connect_tunnel) || self.streams.request_method(stream_id) == RequestMethod::Connect
+    }
+    pub(crate) fn validate_outbound_capsule(&self, stream_id: u64, capsule: &Capsule<'_>, require_ext_connect: bool) -> Result<(), H3Error> {
+        let allowed = if require_ext_connect { self.is_extended_connect_stream(stream_id) } else { self.is_connect_stream(stream_id) };
+        bail_if!(!allowed, H3Error::FrameUnexpected);
+        bail_if!(
+            self.is_webtransport_session(stream_id) && matches!(*capsule, Capsule::Unknown { capsule_type: crate::frame::CAPSULE_TYPE_WT_MAX_STREAM_DATA_H2 | crate::frame::CAPSULE_TYPE_WT_STREAM_DATA_BLOCKED_H2, .. }),
+            H3Error::CapsuleError
+        );
+        Ok(())
+    }
+    pub(crate) fn validate_outbound_datagram(&self, stream_id: u64, payload_len: usize, max_quic_dgram: Option<usize>) -> Result<usize, H3Error> {
+        bail_if!(!self.h3_datagram_enabled(), H3Error::SettingsError);
+        bail_if!(stream_id > MAX_VARINT || (stream_id & 0x03) != 0x00, H3Error::IdError);
+        bail_if!(!self.is_active_datagram_stream(stream_id), H3Error::RequestRejected);
+        let qid_len = crate::varint::varint_len(stream_id >> 2).ok_or(H3Error::IdError)?;
+        if let Some(max_dg) = max_quic_dgram {
+            bail_if!(qid_len.saturating_add(payload_len) > max_dg, H3Error::FrameTooLarge);
+        }
+        Ok(qid_len)
+    }
+    pub(crate) fn commit_outbound_capsule(&mut self, stream_id: u64, capsule: &Capsule<'_>) -> bool {
+        match *capsule {
+            Capsule::DrainWebTransportSession => {
+                self.drain_webtransport_session(stream_id);
+                false
+            }
+            Capsule::CloseWebTransportSession { .. } => {
+                self.close_webtransport_session(stream_id);
+                true
+            }
+            Capsule::WtMaxData { max_data } => {
+                self.update_wt_local_max(stream_id, WtFcMetric::Data, max_data);
+                false
+            }
+            Capsule::WtMaxStreamsBidi { max_streams } => {
+                self.update_wt_local_max(stream_id, WtFcMetric::Bidi, max_streams);
+                false
+            }
+            Capsule::WtMaxStreamsUni { max_streams } => {
+                self.update_wt_local_max(stream_id, WtFcMetric::Uni, max_streams);
+                false
+            }
+            _ => false,
+        }
     }
     #[inline]
     pub(crate) fn has_wt_bidi_stream(&self, stream_id: u64) -> bool {
