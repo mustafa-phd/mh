@@ -927,34 +927,36 @@ fn match_params_noalloc_tail<'a>(first_entries: &[ParamPair<'a>], first_tab: &[u
         }
     }
 }
+/// Builds a temporary hash table for media ranges with >4 parameters and invokes `on_matcher`
+/// with a closure testing whether candidate parameters match the full parameter set.
 #[inline]
-fn with_hashed_params(ov: Overflow4<'_>, range_len: usize, extra_mix: usize, run: impl FnOnce(&mut dyn FnMut(&[u8]) -> bool)) {
+fn with_hashed_params(overflow: Overflow4<'_>, range_len: usize, extra_mix: usize, on_matcher: impl FnOnce(&mut dyn FnMut(&[u8]) -> bool)) {
     let seed = param_hash_seed(range_len, extra_mix);
     let mut entries = [(b"".as_slice(), b"".as_slice()); 64];
     let mut tab = [0u8; 128];
-    entries[..4].copy_from_slice(&ov.init);
-    entries[4] = ov.extra;
+    entries[..4].copy_from_slice(&overflow.init);
+    entries[4] = overflow.extra;
     index_unique_entries(&entries[..5], &mut tab, seed);
-    let mut iter = MediaParamsIter { rest: ov.rest };
+    let mut iter = MediaParamsIter { rest: overflow.rest };
     match fill_params_batch(&mut iter, &mut entries, 5, &mut tab, seed) {
         Fill64::Conflict => {}
-        Fill64::Done(rn) => run(&mut |cp| match_cand_u64(&entries[..rn], &tab, cp, seed)),
+        Fill64::Done(count) => on_matcher(&mut |cand_params| match_cand_u64(&entries[..count], &tab, cand_params, seed)),
         Fill64::Overflow { extra, rest } => {
             #[cfg(feature = "alloc")]
             if let Some(heap) = HeapParamTable::build(&entries, extra, rest, seed) {
                 let mut matched = alloc::vec![0u64; heap.entries.len().div_ceil(64)];
-                run(&mut |cp| heap.matches(cp, &mut matched));
+                on_matcher(&mut |cand_params| heap.matches(cand_params, &mut matched));
             }
             #[cfg(not(feature = "alloc"))]
-            run(&mut |cp| match_params_noalloc_tail(&entries, &tab, extra, rest, cp, seed));
+            on_matcher(&mut |cand_params| match_params_noalloc_tail(&entries, &tab, extra, rest, cand_params, seed));
         }
     }
 }
 #[cold]
 #[inline(never)]
-fn match_params_hash(ov: Overflow4<'_>, range_len: usize, cand_params: &[u8]) -> bool {
+fn match_params_hash(overflow: Overflow4<'_>, range_len: usize, cand_params: &[u8]) -> bool {
     let mut matched = false;
-    with_hashed_params(ov, range_len, cand_params.len(), |f| matched = f(cand_params));
+    with_hashed_params(overflow, range_len, cand_params.len(), |matcher| matched = matcher(cand_params));
     matched
 }
 #[inline(never)]
@@ -1010,11 +1012,12 @@ fn parse_chunk<'b, const CAP: usize, P: Copy>(chunk: &[&'b [u8]], parse: &mut im
     }
     n
 }
+/// Updates `best` and `best_score` with the highest-ranked `(quality, specificity)` candidate.
 #[inline(always)]
-fn pick_best_from<'b>(scores: &[(u16, u16)], mut raw_at: impl FnMut(usize) -> &'b [u8], best: &mut Option<&'b [u8]>, bsc: &mut (u16, u16)) {
-    for (i, &(sp, q)) in scores.iter().enumerate() {
-        if sp != 0 && q != 0 && q != u16::MAX && (q, sp) > *bsc {
-            (*bsc, *best) = ((q, sp), Some(raw_at(i)));
+fn pick_best_from<'b>(scores: &[(u16, u16)], mut raw_at: impl FnMut(usize) -> &'b [u8], best: &mut Option<&'b [u8]>, best_score: &mut (u16, u16)) {
+    for (i, &(specificity, quality)) in scores.iter().enumerate() {
+        if specificity != 0 && quality != 0 && quality != u16::MAX && (quality, specificity) > *best_score {
+            (*best_score, *best) = ((quality, specificity), Some(raw_at(i)));
         }
     }
 }
@@ -1398,9 +1401,9 @@ fn score_media_core<'a, B: BucketIndex>(mr: &MediaRange<'_>, buckets: &B, scores
 }
 #[cold]
 #[inline(never)]
-fn score_media_many_params<'a, B: BucketIndex>(mr: &MediaRange<'_>, buckets: &B, scores: &mut [(u16, u16)], ms: MediaScore, get: impl Fn(usize) -> (&'a [u8], &'a [u8], &'a [u8]), ov: Overflow4<'_>) {
-    with_hashed_params(ov, mr.params.len(), scores.len(), |f| {
-        score_media_core(mr, buckets, scores, ms, &get, |cp| !cp.is_empty() && (mr.params == cp || f(cp)));
+fn score_media_many_params<'a, B: BucketIndex>(mr: &MediaRange<'_>, buckets: &B, scores: &mut [(u16, u16)], ms: MediaScore, get: impl Fn(usize) -> (&'a [u8], &'a [u8], &'a [u8]), overflow: Overflow4<'_>) {
+    with_hashed_params(overflow, mr.params.len(), scores.len(), |matcher| {
+        score_media_core(mr, buckets, scores, ms, &get, |cand_params| !cand_params.is_empty() && (mr.params == cand_params || matcher(cand_params)));
     });
 }
 #[inline(always)]

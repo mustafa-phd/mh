@@ -1594,21 +1594,21 @@ fn finish_secure_req_fast_meta(b: &[u8], pre: &[u8], pre_n: &[u8], init: &[Heade
             && ((host0_valid && hi == 0)
                 || (h0.name.len == 4 && (h0.name.off as usize) + 4 <= pre_n.len() && marbhttp_header_secure::_swar::is_host_w4(crate::simd::read_le_u32(pre_n, h0.name.off as usize) | 0x2020_2020)))
         {
-            let h_ok = |v| (host0_valid && hi == 0) || crate::simd::host_valid_fast(pre, v);
+            let host_valid = |val| (host0_valid && hi == 0) || crate::simd::host_valid_fast(pre, val);
             if let Some(conn) = fast_connection_signal(pre_n, init, ci) {
-                if !h_ok(h0.value) {
+                if !host_valid(h0.value) {
                     return Some(Err(SecureError::MalformedHost));
                 }
                 return Some(Ok(SecureMetadata::_new(None, false, Some(h0.value), None, false, conn)));
             }
             if let Some(cl) = fast_parse_content_length(pre_n, init, ci, g.max_content_length) {
-                if !h_ok(h0.value) {
+                if !host_valid(h0.value) {
                     return Some(Err(SecureError::MalformedHost));
                 }
                 return Some(Ok(SecureMetadata::_new(Some(cl), false, Some(h0.value), None, false, ConnectionSignals::default())));
             }
             if fast_parse_transfer_encoding_chunked(pre_n, init, ci, ver) {
-                if !h_ok(h0.value) {
+                if !host_valid(h0.value) {
                     return Some(Err(SecureError::MalformedHost));
                 }
                 return Some(Ok(SecureMetadata::_new(None, true, Some(h0.value), None, false, ConnectionSignals::default())));

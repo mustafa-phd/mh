@@ -447,9 +447,9 @@ fn eq_normalized_multi_pair(field_name: &[u8], a_headers: &[(&[u8], &[u8])], b_h
 #[cfg(feature = "alloc")]
 #[inline]
 fn eq_normalized_multi(field_name: &[u8], headers: &[(&[u8], &[u8])], expected: &[u8]) -> bool {
-    let mut it = NormalizedChunkIter::new(field_name, headers);
+    let mut iter = NormalizedChunkIter::new(field_name, headers);
     let mut pos = 0usize;
-    while let Some(chunk) = it.next_chunk() {
+    while let Some(chunk) = iter.next_chunk() {
         if expected.get(pos..pos + chunk.len()) != Some(chunk) {
             return false;
         }
@@ -553,6 +553,7 @@ fn parse_vary_header_masked<'a>(val: &'a [u8], fields: &mut [&'a [u8]], count: &
     saw_any
 }
 
+/// Updates O(1) length and first-byte bitmasks with a non-empty `Vary` field name.
 #[inline(always)]
 fn add_vary_mask(field: &[u8], len_mask: &mut u64, first_mask: &mut u32) {
     if !field.is_empty() {
@@ -563,11 +564,11 @@ fn add_vary_mask(field: &[u8], len_mask: &mut u64, first_mask: &mut u32) {
 
 #[inline]
 fn parse_vary_header<'a>(val: &'a [u8], fields: &mut [&'a [u8]], count: &mut usize) -> bool {
-    let (mut lm, mut fm) = (0u64, 0u32);
-    for &f in &fields[..*count] {
-        add_vary_mask(f, &mut lm, &mut fm);
+    let (mut len_mask, mut first_mask) = (0u64, 0u32);
+    for &field in &fields[..*count] {
+        add_vary_mask(field, &mut len_mask, &mut first_mask);
     }
-    parse_vary_header_masked(val, fields, count, &mut lm, &mut fm)
+    parse_vary_header_masked(val, fields, count, &mut len_mask, &mut first_mask)
 }
 
 /// Fast single-token check for the common `Vary: Accept-Encoding` / `Vary: *` case.
@@ -657,11 +658,11 @@ fn lookup_vary_slot<'a>(slots: &[u8; VARY_SLOT_MAP_LEN], name: &[u8], mut field_
 #[cfg(feature = "alloc")]
 #[inline(always)]
 fn vary_masks(fields: &[&[u8]]) -> (u64, u32) {
-    let (mut lm, mut fm) = (0u64, 0u32);
+    let (mut len_mask, mut first_mask) = (0u64, 0u32);
     for &field in fields {
-        add_vary_mask(field, &mut lm, &mut fm);
+        add_vary_mask(field, &mut len_mask, &mut first_mask);
     }
-    (lm, fm)
+    (len_mask, first_mask)
 }
 
 /// Indexes `headers` in a single pass against `fields`, recording the first matching header index
@@ -826,6 +827,7 @@ impl<'a> ScannedRequest<'a> {
         }
     }
 
+    /// Feeds a request header and returns `false` if cache-control validation rejects the request.
     #[cfg(feature = "alloc")]
     #[inline(always)]
     fn feed_checked(&mut self, name: &[u8], val: &'a [u8], parse_cc: bool, reject_no_cache: bool) -> bool {
@@ -1763,12 +1765,12 @@ impl CachePolicy {
             let mut first_idx = [u32::MAX; MAX_VARY_FIELDS];
             let mut multi_mask = 0u16;
             let (len_mask, first_mask) = (self.vary_len_mask, self.vary_first_mask);
-            let slot_map: Option<&[u8; VARY_SLOT_MAP_LEN]> = (vary_count > 4)
-                .then(|| {
-                    let sm_off = vary_count * VARY_ENTRY_BYTES;
-                    self.buf.get(sm_off..sm_off + VARY_SLOT_MAP_LEN).and_then(|s| s.try_into().ok())
-                })
-                .flatten();
+            let slot_map: Option<&[u8; VARY_SLOT_MAP_LEN]> = if vary_count > 4 {
+                let sm_off = vary_count * VARY_ENTRY_BYTES;
+                self.buf.get(sm_off..sm_off + VARY_SLOT_MAP_LEN).and_then(|s| s.try_into().ok())
+            } else {
+                None
+            };
             for (hdr_i, &(name, val)) in req.headers.iter().enumerate() {
                 if !sreq.feed_checked(name, val, parse_cc, reject_no_cache) {
                     return None;
