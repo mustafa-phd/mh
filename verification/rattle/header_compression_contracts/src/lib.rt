@@ -1,6 +1,7 @@
 // Stage 2 Rattle specification & contract module for shared header compression
 // primitives: `prefixed_int`, Huffman decoding, `DynamicArena`, HPACK `DynamicTable`,
-// and QPACK `QpackDynamicTable` (`marbhttp-header-secure/src/{codec,huffman,arena}.rs`,
+// and QPACK `QpackDynamicTable` (`marbhttp-header-secure/src/codec.rs`,
+// `marbhttp-header-secure/src/huffman.rs`, `marbhttp-header-secure/src/arena.rs`,
 // `marbhttp-h2/src/hpack/`, and `marbhttp-h3/src/qpack.rs`).
 //
 // Activated once a cached x86-64 Linux Rattle bootstrap artifact is imported via
@@ -294,5 +295,403 @@ pub fn hpack_table_resize_valid(new_size: usize, max_allowed: usize) -> bool
     ensures { max_allowed < new_size → result ≡ false }
 {
     new_size <= max_allowed
+}
+
+/// Decodes a multi-byte RFC 7541 §5.1 prefixed integer bounded by `max_val`,
+/// returning `Some((val, consumed))` iff `val <= max_val` and `1 <= consumed <= min(buf.len(), 11)`,
+/// matching `marbhttp-header-secure/src/codec.rs::prefixed_int::decode`.
+#[total]
+pub fn decode_prefixed_int_bounded(buf: &[u8], prefix_bits: u8, max_val: u64) -> Option<(u64, usize)>
+    ensures { (v pos : ℕ) → result ≡ Some (v, pos) → (v ≤ max_val) × (1 ≤ pos) × (pos ≤ length buf.now) × (pos ≤ 11) }
+{
+    match decode_prefixed_int_slice(buf, prefix_bits) {
+        Some((v, pos)) => {
+            if v <= max_val {
+                Some((v, pos))
+            } else {
+                None
+            }
+        }
+        None => None,
+    }
+}
+
+/// Stateful loop decoding back-to-back RFC 7541 §5.1 prefixed integers across `buf`,
+/// returning `Some(item_count)` iff the entire slice parses cleanly,
+/// matching `marbhttp-header-secure/src/codec.rs::prefixed_int::decode`.
+#[total]
+pub fn decode_prefixed_int_sequence(buf: &[u8], prefix_bits: u8) -> Option<usize>
+    ensures { ((prefix_bits ≡ 0) ⊎ (prefix_bits > 8)) → result ≡ None }
+    ensures { (cnt : ℕ) → result ≡ Some cnt → cnt ≤ length buf.now }
+{
+    if prefix_bits == 0 || prefix_bits > 8 {
+        return None;
+    }
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut count: usize = 0;
+    while pos < n {
+        let (_, step) = match decode_prefixed_int_slice(&buf[pos..n], prefix_bits) {
+            Some(pair) => pair,
+            None => return None,
+        };
+        pos += step;
+        count += 1;
+    }
+    Some(count)
+}
+
+/// Stateful RFC 7541 §5.2 Huffman bit-stream stepping loop consuming symbol code lengths
+/// (`5..=30` bits per symbol) from `avail_bits`, returning `Some((decoded_syms, bits_used))`,
+/// matching `marbhttp-header-secure/src/huffman.rs::decode_tail_step`.
+#[total]
+pub fn huffman_bitstream_step_count(lens: &[u8], avail_bits: usize) -> Option<(usize, usize)>
+    ensures { (syms used : ℕ) → result ≡ Some (syms, used) → (syms ≤ length lens.now) × (used ≤ avail_bits) }
+{
+    let n = lens.len();
+    let mut i: usize = 0;
+    let mut used: usize = 0;
+    while i < n {
+        let bits = lens[i] as usize;
+        if bits < 5 || bits > 30 {
+            return None;
+        }
+        if bits > avail_bits - used {
+            return Some((i, used));
+        }
+        used += bits;
+        i += 1;
+    }
+    Some((i, used))
+}
+
+/// Validates RFC 7541 §5.2 Huffman trailing padding bit slice:
+/// at most 7 bits remain and every bit is `1`,
+/// matching `marbhttp-header-secure/src/huffman.rs::verify_huffman_padding`.
+#[total]
+pub fn huffman_pad_bits_all_ones_slice(rem_bits: &[u8]) -> bool
+    ensures exact { result ≡ specs.huffman_pad_bits_spec rem_bits.now }
+    ensures too_long { length rem_bits.now > 7 → result ≡ false }
+    ensures all_ones {
+        result ≡ true → (j : ℕ) → j < length rem_bits.now → item_at rem_bits.now j ≡ Some 1
+    }
+{
+    let n = rem_bits.len();
+    if n > 7 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n {
+        if rem_bits[i] != 1 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Accumulates RFC 7541 §5.2 Huffman encoded bit lengths (`5..=30` bits per symbol)
+/// and checks whether the padded byte length `(total_bits + 7) / 8 <= max_out_bytes`,
+/// matching `marbhttp-header-secure/src/huffman.rs::huffman_encoded_len`.
+#[total]
+pub fn huffman_encoded_bit_budget(code_lens: &[u8], max_out_bytes: usize) -> Option<usize>
+    requires { max_out_bytes ≤ 134217728 }
+    ensures { (out_bytes : ℕ) → result ≡ Some out_bytes → out_bytes ≤ max_out_bytes }
+{
+    let max_bits = max_out_bytes * 8;
+    let n = code_lens.len();
+    let mut i: usize = 0;
+    let mut total_bits: usize = 0;
+    while i < n {
+        let b = code_lens[i] as usize;
+        if b < 5 || b > 30 {
+            return None;
+        }
+        if b > max_bits - total_bits {
+            return None;
+        }
+        total_bits += b;
+        i += 1;
+    }
+    Some((total_bits + 7) / 8)
+}
+
+/// Stateful HPACK FIFO ring-buffer eviction loop: evicts oldest entries from `entry_sizes`
+/// until `remaining_size <= target_max`, returning `(evicted_count, remaining_size)`,
+/// matching `marbhttp-h2/src/hpack/table.rs::DynamicTable`.
+#[total]
+pub fn hpack_evict_fifo_count(
+    entry_sizes: &[usize],
+    current_size: usize,
+    target_max: usize,
+) -> (usize, usize)
+    ensures { result.0 ≤ length entry_sizes.now }
+    ensures { result.1 ≤ current_size }
+{
+    let n = entry_sizes.len();
+    let mut i: usize = 0;
+    let mut size = current_size;
+    while i < n && size > target_max {
+        let sz = entry_sizes[i];
+        if sz >= size {
+            size = 0;
+        } else {
+            size -= sz;
+        }
+        i += 1;
+    }
+    (i, size)
+}
+
+/// Resolves a dynamic-table ring-buffer slot `(head + rel_idx) % cap` with strict bounds,
+/// matching `marbhttp-h2/src/hpack/table.rs::DynamicTable`.
+#[total]
+pub fn hpack_ring_index_resolve(head: usize, cap: usize, count: usize, rel_idx: usize) -> Option<usize>
+    requires { 0 < cap }
+    requires { head < cap }
+    requires { count ≤ cap }
+    ensures { count ≤ rel_idx → result ≡ None }
+    ensures { rel_idx < count → (slot : ℕ) → result ≡ Some slot → slot < cap }
+{
+    if rel_idx >= count {
+        return None;
+    }
+    let rem = cap - head;
+    if rel_idx < rem {
+        Some(head + rel_idx)
+    } else {
+        Some(rel_idx - rem)
+    }
+}
+
+/// Stateful RFC 7541 §4.2 loop validating a leading sequence of HPACK dynamic table size updates
+/// (`update <= max_allowed`), returning `Some(final_size)` or `None` on violation,
+/// matching `marbhttp-h2/src/hpack/decode.rs::HpackDecoder`.
+#[total]
+pub fn hpack_validate_size_updates_prefix(updates: &[usize], max_allowed: usize) -> Option<usize>
+    ensures { (final_sz : ℕ) → result ≡ Some final_sz → final_sz ≤ max_allowed }
+{
+    let n = updates.len();
+    let mut i: usize = 0;
+    let mut cur: usize = max_allowed;
+    while i < n {
+        let u = updates[i];
+        if u > max_allowed {
+            return None;
+        }
+        cur = u;
+        i += 1;
+    }
+    Some(cur)
+}
+
+/// Stateful RFC 9113 `SETTINGS_MAX_HEADER_LIST_SIZE` accumulator across decoded header
+/// entry sizes (`name_len + val_len + 32`) without `usize` overflow,
+/// matching `marbhttp-h2/src/hpack/decode.rs::HpackDecoder`.
+#[total]
+pub fn hpack_header_block_field_budget(entry_sizes: &[usize], max_list_size: usize) -> Option<usize>
+    ensures { (total : ℕ) → result ≡ Some total → total ≤ max_list_size }
+{
+    let n = entry_sizes.len();
+    let mut i: usize = 0;
+    let mut used: usize = 0;
+    while i < n {
+        let sz = entry_sizes[i];
+        if sz > max_list_size - used {
+            return None;
+        }
+        used += sz;
+        i += 1;
+    }
+    Some(used)
+}
+
+/// Validates a batch of HPACK header-block indices (`1..=61 + dyn_len`),
+/// matching `marbhttp-h2/src/hpack/decode.rs::HpackDecoder`.
+#[total]
+pub fn hpack_lookup_bounds_batch(indices: &[usize], dyn_len: usize) -> bool
+    requires { dyn_len ≤ 1048576 }
+    ensures exact { result ≡ specs.all_hpack_idx_valid indices.now dyn_len }
+    ensures valid_all {
+        result ≡ true → (j : ℕ) → j < length indices.now
+        → (idx : ℕ) → item_at indices.now j ≡ Some idx → (1 ≤ idx) × (idx ≤ 61 + dyn_len)
+    }
+{
+    let limit = 61 + dyn_len;
+    let n = indices.len();
+    let mut i: usize = 0;
+    while i < n {
+        let idx = indices[i];
+        if idx == 0 || idx > limit {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Stateful QPACK ref-counted FIFO eviction loop (`QpackDynamicTable`):
+/// evicts oldest unreferenced (`ref_counts[i] == 0`) entries until `size <= target_max`,
+/// returning `None` if a live referenced entry blocks eviction before `size <= target_max`,
+/// matching `marbhttp-h3/src/qpack.rs::QpackDynamicTable`.
+#[total]
+pub fn qpack_evict_unreferenced_prefix(
+    entry_sizes: &[usize],
+    ref_counts: &[u32],
+    current_size: usize,
+    target_max: usize,
+) -> Option<(usize, usize)>
+    requires { length entry_sizes.now ≡ length ref_counts.now }
+    ensures { (ev rem : ℕ) → result ≡ Some (ev, rem) → (ev ≤ length entry_sizes.now) × (rem ≤ target_max) }
+{
+    let n = entry_sizes.len();
+    let mut i: usize = 0;
+    let mut size = current_size;
+    while i < n && size > target_max {
+        if ref_counts[i] != 0 {
+            return None;
+        }
+        let sz = entry_sizes[i];
+        if sz >= size {
+            size = 0;
+        } else {
+            size -= sz;
+        }
+        i += 1;
+    }
+    if size <= target_max {
+        Some((i, size))
+    } else {
+        None
+    }
+}
+
+/// Computes RFC 9204 §4.5.1.1 `Required Insert Count = max(abs_ref + 1)` over a header
+/// section's dynamic table absolute index references (`0` when empty),
+/// matching `marbhttp-h3/src/qpack.rs::encode_required_insert_count`.
+#[total]
+pub fn qpack_compute_ric_from_refs(abs_refs: &[u64]) -> u64
+    requires {
+        (j : ℕ) → j < length abs_refs.now → (v : ℕ) → item_at abs_refs.now j ≡ Some v
+        → v ≤ 4611686018427387902
+    }
+    ensures empty_zero { length abs_refs.now ≡ 0 → result ≡ 0 }
+    ensures dominates {
+        (j : ℕ) → j < length abs_refs.now → (v : ℕ) → item_at abs_refs.now j ≡ Some v → v < result
+    }
+{
+    let n = abs_refs.len();
+    let mut i: usize = 0;
+    let mut ric: u64 = 0;
+    while i < n {
+        let need = abs_refs[i] + 1;
+        if need > ric {
+            ric = need;
+        }
+        i += 1;
+    }
+    ric
+}
+
+/// Validates that every QPACK dynamic absolute reference in `abs_refs` lies within
+/// the resident window `dropped <= idx < insert_count`,
+/// matching `marbhttp-h3/src/qpack.rs::QpackDecoder`.
+#[total]
+pub fn qpack_validate_abs_refs_window(abs_refs: &[u64], dropped: u64, insert_count: u64) -> bool
+    requires { dropped ≤ insert_count }
+    ensures exact { result ≡ specs.all_in_qpack_window abs_refs.now dropped insert_count }
+    ensures valid_all {
+        result ≡ true → (j : ℕ) → j < length abs_refs.now
+        → (idx : ℕ) → item_at abs_refs.now j ≡ Some idx → (dropped ≤ idx) × (idx < insert_count)
+    }
+{
+    let n = abs_refs.len();
+    let mut i: usize = 0;
+    while i < n {
+        let idx = abs_refs[i];
+        if idx < dropped || idx >= insert_count {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Counts blocked QPACK streams in `stream_rics` that become unblocked (`ric <= known_received_count`)
+/// after an encoder-stream insert, matching `marbhttp-h3/src/qpack.rs::QpackDecoder`.
+#[total]
+pub fn qpack_unblock_streams_count(stream_rics: &[u64], known_received_count: u64) -> usize
+    ensures exact { result ≡ specs.count_unblocked_spec stream_rics.now known_received_count }
+    ensures bounded { result ≤ length stream_rics.now }
+{
+    let n = stream_rics.len();
+    let mut i: usize = 0;
+    let mut unblocked: usize = 0;
+    while i < n {
+        if stream_rics[i] <= known_received_count {
+            unblocked += 1;
+        }
+        i += 1;
+    }
+    unblocked
+}
+
+/// Counts QPACK streams in `stream_rics` that remain blocked (`ric > known_received_count`),
+/// matching `marbhttp-h3/src/qpack.rs::QpackDecoder`.
+#[total]
+pub fn qpack_blocked_streams_remaining(stream_rics: &[u64], known_received_count: u64) -> usize
+    ensures exact { result ≡ specs.count_blocked_spec stream_rics.now known_received_count }
+    ensures bounded { result ≤ length stream_rics.now }
+{
+    let n = stream_rics.len();
+    let mut i: usize = 0;
+    let mut blocked: usize = 0;
+    while i < n {
+        if stream_rics[i] > known_received_count {
+            blocked += 1;
+        }
+        i += 1;
+    }
+    blocked
+}
+
+/// Reconstructs RFC 9204 §4.5.1.2 QPACK `Base` from `(ric, sign_neg, delta_base)`:
+/// `sign_neg == false => ric + delta_base` (checked against `MAX_VARINT`);
+/// `sign_neg == true => ric - delta_base - 1` (requires `delta_base < ric`),
+/// matching `marbhttp-h3/src/qpack.rs::QpackDecoder`.
+#[total]
+pub fn qpack_delta_base_resolve(ric: u64, sign_neg: bool, delta_base: u64) -> Option<u64>
+    requires { ric ≤ 4611686018427387903 }
+    ensures { sign_neg ≡ false → delta_base > 4611686018427387903 - ric → result ≡ None }
+    ensures { sign_neg ≡ false → delta_base ≤ 4611686018427387903 - ric → result ≡ Some (ric + delta_base) }
+    ensures { sign_neg ≡ true → ric ≤ delta_base → result ≡ None }
+    ensures { sign_neg ≡ true → delta_base < ric → result ≡ Some (ric - delta_base - 1) }
+{
+    if !sign_neg {
+        if delta_base > 4611686018427387903 - ric {
+            None
+        } else {
+            Some(ric + delta_base)
+        }
+    } else if delta_base >= ric {
+        None
+    } else {
+        Some(ric - delta_base - 1)
+    }
+}
+
+/// Translates an RFC 9204 §3.2.5 QPACK pre-base relative index into an absolute index
+/// (`abs = base - rel_idx - 1`), rejecting `rel_idx >= base`,
+/// matching `marbhttp-h3/src/qpack.rs::QpackDecoder`.
+#[total]
+pub fn qpack_pre_base_to_abs(base: u64, rel_idx: u64) -> Option<u64>
+    ensures { base ≤ rel_idx → result ≡ None }
+    ensures { rel_idx < base → result ≡ Some (base - rel_idx - 1) }
+{
+    if rel_idx >= base {
+        None
+    } else {
+        Some(base - rel_idx - 1)
+    }
 }
 

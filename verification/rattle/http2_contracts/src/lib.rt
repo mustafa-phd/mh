@@ -1,6 +1,7 @@
 // Stage 2 Rattle specification & contract module for RFC 9113 HTTP/2 state machine,
 // flow-control window arithmetic, Rapid Reset flood-guard bounds, intrusive queue
-// invariants, and `h2c` upgrade validation (`marbhttp-h2/src/{conn,lifecycle,sched,h2c}.rs`).
+// invariants, and `h2c` upgrade validation (`marbhttp-h2/src/conn/mod.rs`,
+// `marbhttp-h2/src/lifecycle.rs`, `marbhttp-h2/src/sched.rs`, `marbhttp-h2/src/h2c.rs`).
 //
 // Zero proof shortcuts; every function declares complete `requires` and `ensures` contracts.
 

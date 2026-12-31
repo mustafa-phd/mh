@@ -1,9 +1,15 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.multipart_contracts.crate.given use validate_boundary_slice-given
+from Rattle.multipart_contracts.crate.given use
+    classify_multipart_delimiter_tail-given,
+    count_multipart_boundaries-given,
+    find_multipart_boundary_pos-given,
+    match_boundary_at-given,
+    skip_multipart_transport_padding-given,
+    validate_boundary_slice-given
 from Rattle.multipart_contracts.specs use all_bchars, is_bchar_spec, is_valid_boundary_spec
-from RattleGenerated.Prelude use Some, drop, length, true, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
+from RattleGenerated.Prelude use Some, drop, length, true, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
 from native.List use get_elem?
 
 abbrev pub validate_boundary_slice {𝓁} : validate_boundary_slice-given {𝓁, _}
@@ -18,4 +24,54 @@ validate_boundary_slice = record {
     × ((j : ℕ) → j < now.i →
         (b : ℕ) → get_elem? now.boundary.now j ≡ Some b → is_bchar_spec b ≡ true);
   loop-i-measure = λ now. length now.boundary - now.i;
+}
+
+abbrev pub match_boundary_at {𝓁} : match_boundary_at-given {𝓁, _}
+match_boundary_at = record {
+  loop-j = λ now.
+    (now.blen ≡ length now.boundary.now)
+    × (now.pos + now.blen ≤ length now.buf.now)
+    × (now.j ≤ now.blen)
+    × ((k : ℕ) → k < now.j → get_elem? now.buf.now (now.pos + k) ≡ get_elem? now.boundary.now k);
+  loop-j-measure = λ now. now.blen - now.j;
+}
+
+abbrev pub find_multipart_boundary_pos {𝓁} : find_multipart_boundary_pos-given {𝓁, _}
+find_multipart_boundary_pos = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.start ≤ now.i)
+    × (now.i ≤ now.limit + 1)
+    × (now.limit + now.needle_len ≡ now.n);
+  loop-i-measure = λ now. (now.limit + 1) - now.i;
+}
+
+abbrev pub skip_multipart_transport_padding {𝓁} : skip_multipart_transport_padding-given {𝓁, _}
+skip_multipart_transport_padding = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.start ≤ now.i)
+    × (now.i ≤ now.n)
+    × (now.pad ≡ now.i - now.start)
+    × (now.pad ≤ 64);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub classify_multipart_delimiter_tail {𝓁} : classify_multipart_delimiter_tail-given {𝓁, _}
+classify_multipart_delimiter_tail = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.after_boundary + 2 ≤ now.i)
+    × (now.i ≤ now.n)
+    × (now.pad ≤ 64);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub count_multipart_boundaries {𝓁} : count_multipart_boundaries-given {𝓁, _}
+count_multipart_boundaries = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.n)
+    × (now.count ≤ now.i);
+  loop-i-measure = λ now. length now.buf - now.i;
 }

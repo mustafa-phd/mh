@@ -5,6 +5,7 @@ from Prim.Native.Nat use suc
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next, has_some
 from Rattle.multipart_contracts.crate.needs use
+    match_boundary_at-returns-clause-match_exact-goal,
     validate_boundary_slice-returns-clause-bchars_only-goal,
     validate_boundary_slice-returns-clause-exact-goal,
     validate_boundary_slice-returns-clause-no_trailing_space-goal
@@ -55,3 +56,8 @@ pub validate_boundary_slice-returns-clause-exact {𝓁} :
     validate_boundary_slice-returns-clause-exact-goal {𝓁}
 validate_boundary_slice-returns-clause-exact known =
   grind (default_tactic, known.loop-i.invariant)
+
+pub match_boundary_at-returns-clause-match_exact {𝓁} :
+    match_boundary_at-returns-clause-match_exact-goal {𝓁}
+match_boundary_at-returns-clause-match_exact known _ j hlt =
+  grind (elements, lengths, known.loop-j.invariant.3 j hlt)

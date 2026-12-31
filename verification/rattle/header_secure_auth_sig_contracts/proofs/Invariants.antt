@@ -2,8 +2,22 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.header_secure_auth_sig_contracts.crate.given use
+    constant_time_eq_prefix_diff-given,
+    count_digest_auth_params-given,
+    count_http_sig_inner_list_components-given,
+    find_basic_colon-given,
     is_valid_token68_slice-given,
+    scan_auth_param_name_eq-given,
+    scan_auth_quoted_string_end-given,
+    scan_auth_scheme_end-given,
+    scan_http_sig_component_name-given,
+    scan_http_sig_label_end-given,
+    scan_http_sig_param_keys-given,
+    skip_auth_ows-given,
+    skip_auth_ows_comma-given,
+    validate_base64_alphabet_slice-given,
     validate_basic_no_ctl_slice-given,
+    validate_http_sig_base_lines-given,
     validate_http_sig_covered_ids-given,
     validate_percent_encoding_slice-given
 from Rattle.header_secure_auth_sig_contracts.specs use
@@ -11,10 +25,19 @@ from Rattle.header_secure_auth_sig_contracts.specs use
     all_non_ctl_bytes,
     all_t68_body,
     elem_not_in,
+    find_colon_go,
+    find_colon_spec,
     is_valid_token68_spec,
+    scan_tchar_end_go,
+    scan_tchar_end_spec,
+    skip_ows_comma_go,
+    skip_ows_comma_spec,
+    skip_ows_go,
+    skip_ows_spec,
     valid_http_sig_ids_spec,
-    valid_percent_encoding_spec
-from RattleGenerated.Prelude use Some, drop, length, take, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
+    valid_percent_encoding_spec,
+    xor_or_fold_spec
+from RattleGenerated.Prelude use Some, bit_or, drop, length, take, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
 from native.List use get_elem?
 
 abbrev pub validate_percent_encoding_slice {𝓁} : validate_percent_encoding_slice-given {𝓁, _}
@@ -72,5 +95,148 @@ validate_basic_no_ctl_slice = record {
     × (all_non_ctl_bytes (drop now.i now.buf.now) ≡ all_non_ctl_bytes now.buf.now)
     × ((j : ℕ) → j < now.i → (b : ℕ) → get_elem? now.buf.now j ≡ Some b
         → (32 ≤ b) × (b ≢ 127));
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub scan_auth_scheme_end {𝓁} : scan_auth_scheme_end-given {𝓁, _}
+scan_auth_scheme_end = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.n)
+    × (scan_tchar_end_go now.i (drop now.i now.buf.now) ≡ scan_tchar_end_spec now.buf.now 0);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub skip_auth_ows {𝓁} : skip_auth_ows-given {𝓁, _}
+skip_auth_ows = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.start ≤ now.i)
+    × (now.i ≤ now.n)
+    × (skip_ows_go now.i (drop now.i now.buf.now) ≡ skip_ows_spec now.buf.now now.start);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub skip_auth_ows_comma {𝓁} : skip_auth_ows_comma-given {𝓁, _}
+skip_auth_ows_comma = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.start ≤ now.i)
+    × (now.i ≤ now.n)
+    × (skip_ows_comma_go now.i (drop now.i now.buf.now) ≡ skip_ows_comma_spec now.buf.now now.start);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub scan_auth_param_name_eq {𝓁} : scan_auth_param_name_eq-given {𝓁, _}
+scan_auth_param_name_eq = record {
+  loop-ne = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.start ≤ now.ne)
+    × (now.ne ≤ now.n);
+  loop-ne-measure = λ now. length now.buf - now.ne;
+}
+
+abbrev pub scan_auth_quoted_string_end {𝓁} : scan_auth_quoted_string_end-given {𝓁, _}
+scan_auth_quoted_string_end = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.start + 1 ≤ now.i)
+    × (now.i ≤ now.n);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub count_digest_auth_params {𝓁} : count_digest_auth_params-given {𝓁, _}
+count_digest_auth_params = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.n)
+    × (now.count ≤ now.i);
+  loop-i-measure = λ now. length now.buf - now.i;
+  loop-k = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.vs ≤ now.k)
+    × (now.k ≤ now.n);
+  loop-k-measure = λ now. length now.buf - now.k;
+}
+
+abbrev pub find_basic_colon {𝓁} : find_basic_colon-given {𝓁, _}
+find_basic_colon = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.n)
+    × (find_colon_go now.i (drop now.i now.buf.now) ≡ find_colon_spec now.buf.now 0)
+    × ((j : ℕ) → j < now.i → get_elem? now.buf.now j ≢ Some 58);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub constant_time_eq_prefix_diff {𝓁} : constant_time_eq_prefix_diff-given {𝓁, _}
+constant_time_eq_prefix_diff = record {
+  loop-i = λ now.
+    (now.n ≡ length now.a.now)
+    × (now.n ≡ length now.b.now)
+    × (now.i ≤ now.n)
+    × (bit_or now.diff (xor_or_fold_spec (drop now.i now.a.now) (drop now.i now.b.now))
+        ≡ xor_or_fold_spec now.a.now now.b.now)
+    × (now.diff ≡ 0 → (j : ℕ) → j < now.i → get_elem? now.a.now j ≡ get_elem? now.b.now j);
+  loop-i-measure = λ now. length now.a - now.i;
+}
+
+abbrev pub validate_base64_alphabet_slice {𝓁} : validate_base64_alphabet_slice-given {𝓁, _}
+validate_base64_alphabet_slice = record {
+  loop-i = λ now.
+    (now.data_len ≤ length now.buf.now)
+    × (now.i ≤ now.data_len);
+  loop-i-measure = λ now. now.data_len - now.i;
+}
+
+abbrev pub scan_http_sig_label_end {𝓁} : scan_http_sig_label_end-given {𝓁, _}
+scan_http_sig_label_end = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.start + 1 ≤ now.i)
+    × (now.i ≤ now.n);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub scan_http_sig_component_name {𝓁} : scan_http_sig_component_name-given {𝓁, _}
+scan_http_sig_component_name = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.start + 1 ≤ now.i)
+    × (now.i ≤ now.n)
+    × (now.len ≡ now.i - (now.start + 1));
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub count_http_sig_inner_list_components {𝓁} : count_http_sig_inner_list_components-given {𝓁, _}
+count_http_sig_inner_list_components = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (1 ≤ now.i)
+    × (now.i ≤ now.n)
+    × (now.count ≤ 64);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub scan_http_sig_param_keys {𝓁} : scan_http_sig_param_keys-given {𝓁, _}
+scan_http_sig_param_keys = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.n)
+    × (now.count ≤ 16);
+  loop-i-measure = λ now. length now.buf - now.i;
+  loop-k = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.vs ≤ now.k)
+    × (now.k ≤ now.n);
+  loop-k-measure = λ now. length now.buf - now.k;
+}
+
+abbrev pub validate_http_sig_base_lines {𝓁} : validate_http_sig_base_lines-given {𝓁, _}
+validate_http_sig_base_lines = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.n)
+    × (now.lines ≤ now.i);
   loop-i-measure = λ now. length now.buf - now.i;
 }
