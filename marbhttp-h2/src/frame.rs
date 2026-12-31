@@ -313,46 +313,7 @@ pub(crate) fn fast_unpadded_stream_payload(raw: RawHeader, rest: &[u8], max_fram
     }
 }
 #[inline(always)]
-fn parse_frame_inline<const VALIDATE_SETTINGS: bool>(raw: RawHeader, rest: &[u8], max_frame_size: u32) -> Result<(Frame<'_>, usize), H2Error> {
-    let (length, ty) = (raw.length(), raw.ty());
-    let len = length as usize;
-    if length <= max_frame_size && len <= rest.len() {
-        let (payload, end) = (&rest[..len], FRAME_HEADER_LEN + len);
-        if ty <= 1 {
-            if raw.sid != 0 && (raw.flags & (FrameFlags::PADDED | (ty << 5))) == 0 {
-                if ty == 1 {
-                    return Ok((
-                        Frame::Headers {
-                            stream_id: raw.sid,
-                            end_stream: (raw.flags & FrameFlags::END_STREAM) != 0,
-                            end_headers: (raw.flags & FrameFlags::END_HEADERS) != 0,
-                            priority: None,
-                            header_block: payload,
-                            pad_len: 0,
-                        },
-                        end,
-                    ));
-                }
-                return Ok((Frame::Data { stream_id: raw.sid, end_stream: (raw.flags & FrameFlags::END_STREAM) != 0, data: payload, pad_len: 0 }, end));
-            }
-        } else if raw.w0 == 0x0000_0c04 && (((raw.flags & FrameFlags::ACK) as u32) | raw.sid) == 0 && (!VALIDATE_SETTINGS || payload.first_chunk::<12>().is_some_and(setting_ok_12)) {
-            return Ok((Frame::Settings { ack: false, payload }, FRAME_HEADER_LEN + 12));
-        } else if raw.w0 == 0x0000_0408
-            && let Some(&b) = payload.first_chunk::<4>()
-        {
-            let inc = u32::from_be_bytes(b) & STREAM_ID_MASK;
-            if inc != 0 {
-                return Ok((Frame::WindowUpdate { stream_id: raw.sid, increment: inc }, FRAME_HEADER_LEN + 4));
-            }
-        } else if !VALIDATE_SETTINGS && raw.w0 == 0x0000_0004 && (raw.flags & FrameFlags::ACK) != 0 && raw.sid == 0 {
-            return Ok((Frame::Settings { ack: true, payload }, FRAME_HEADER_LEN));
-        }
-    }
-    parse_frame_slow_raw(raw, rest, max_frame_size, VALIDATE_SETTINGS)
-}
-#[doc = "Parses a single HTTP/2 frame from `buf`, enforcing `max_frame_size` and RFC 9113 / RFC 9218 framing rules."]
-#[inline(always)]
-pub fn parse_frame(buf: &[u8], max_frame_size: u32) -> Result<(Frame<'_>, usize), H2Error> {
+fn parse_frame_buf<const VALIDATE_SETTINGS: bool>(buf: &[u8], max_frame_size: u32) -> Result<(Frame<'_>, usize), H2Error> {
     if let Some(hdr) = buf.first_chunk::<FRAME_HEADER_LEN>() {
         let raw = decode_raw_header(hdr);
         let (length, ty) = (raw.length(), raw.ty());
@@ -376,7 +337,7 @@ pub fn parse_frame(buf: &[u8], max_frame_size: u32) -> Result<(Frame<'_>, usize)
                     }
                     return Ok((Frame::Data { stream_id: raw.sid, end_stream: (raw.flags & FrameFlags::END_STREAM) != 0, data: payload, pad_len: 0 }, end));
                 }
-            } else if raw.w0 == 0x0000_0c04 && (((raw.flags & FrameFlags::ACK) as u32) | raw.sid) == 0 && payload.first_chunk::<12>().is_some_and(setting_ok_12) {
+            } else if raw.w0 == 0x0000_0c04 && (((raw.flags & FrameFlags::ACK) as u32) | raw.sid) == 0 && (!VALIDATE_SETTINGS || payload.first_chunk::<12>().is_some_and(setting_ok_12)) {
                 return Ok((Frame::Settings { ack: false, payload }, FRAME_HEADER_LEN + 12));
             } else if raw.w0 == 0x0000_0408
                 && let Some(&b) = payload.first_chunk::<4>()
@@ -388,7 +349,12 @@ pub fn parse_frame(buf: &[u8], max_frame_size: u32) -> Result<(Frame<'_>, usize)
             }
         }
     }
-    parse_frame_slow(buf, max_frame_size, true)
+    parse_frame_slow(buf, max_frame_size, VALIDATE_SETTINGS)
+}
+#[doc = "Parses a single HTTP/2 frame from `buf`, enforcing `max_frame_size` and RFC 9113 / RFC 9218 framing rules."]
+#[inline(always)]
+pub fn parse_frame(buf: &[u8], max_frame_size: u32) -> Result<(Frame<'_>, usize), H2Error> {
+    parse_frame_buf::<true>(buf, max_frame_size)
 }
 #[cold]
 #[inline(never)]
@@ -400,7 +366,19 @@ fn parse_frame_slow(buf: &[u8], max_frame_size: u32, validate_settings: bool) ->
 }
 #[inline(always)]
 pub(crate) fn parse_frame_for_conn_raw(raw: RawHeader, rest: &[u8], max_frame_size: u32) -> Result<(Frame<'_>, usize), H2Error> {
-    parse_frame_inline::<false>(raw, rest, max_frame_size)
+    if raw.w0 == 0x0000_0408
+        && let Some(&b) = rest.first_chunk::<4>()
+    {
+        let inc = u32::from_be_bytes(b) & STREAM_ID_MASK;
+        if inc != 0 {
+            return Ok((Frame::WindowUpdate { stream_id: raw.sid, increment: inc }, FRAME_HEADER_LEN + 4));
+        }
+    } else if raw.w0 == 0x0000_0004 && (raw.flags & FrameFlags::ACK) != 0 && raw.sid == 0 {
+        return Ok((Frame::Settings { ack: true, payload: &[] }, FRAME_HEADER_LEN));
+    } else if raw.w0 == 0x0000_0c04 && (((raw.flags & FrameFlags::ACK) as u32) | raw.sid) == 0 && rest.len() >= 12 {
+        return Ok((Frame::Settings { ack: false, payload: &rest[..12] }, FRAME_HEADER_LEN + 12));
+    }
+    parse_frame_slow_raw(raw, rest, max_frame_size, false)
 }
 #[cold]
 #[inline(never)]
@@ -552,17 +530,7 @@ pub(crate) fn write_frame_parts(hdr: &[u8; FRAME_HEADER_LEN], p0: &[u8], p1: &[u
 fn write_small<const N: usize>(frame_type: FrameType, flags: u8, sid: u32, body: &[u8; N], out: &mut dyn ByteSink) -> Result<(), H2Error> {
     let mut hdr = [0u8; FRAME_HEADER_LEN];
     FrameHeader { length: N as u32, frame_type, flags, stream_id: sid }.encode(&mut hdr)?;
-    let total = FRAME_HEADER_LEN + N;
-    if let Some(dst) = out.try_claim_slice(total) {
-        dst[..FRAME_HEADER_LEN].copy_from_slice(&hdr);
-        dst[FRAME_HEADER_LEN..total].copy_from_slice(body);
-        return Ok(());
-    }
-    let mut buf = [0u8; 17];
-    buf[..FRAME_HEADER_LEN].copy_from_slice(&hdr);
-    buf[FRAME_HEADER_LEN..total].copy_from_slice(body);
-    out.try_extend_from_slice(&buf[..total])?;
-    Ok(())
+    write_frame_parts(&hdr, body, &[], 0, out)
 }
 #[inline]
 fn encode_priority_opt(stream_id: u32, priority: Option<PrioritySpec>) -> Result<Option<[u8; 5]>, H2Error> {
@@ -738,8 +706,8 @@ pub fn encode_frames_batch(frames: &[Frame<'_>], out: &mut (impl ByteSink + ?Siz
 #[inline]
 pub fn decode_frames_batch<'a>(buf: &'a [u8], max_frame_size: u32, mut on_frame: impl FnMut(Frame<'a>) -> Result<(), H2Error>) -> Result<(usize, usize), H2Error> {
     let (mut pos, mut count) = (0usize, 0usize);
-    while let Some((hdr, rest)) = buf[pos..].split_first_chunk::<FRAME_HEADER_LEN>() {
-        let (frame, consumed) = match parse_frame_inline::<true>(decode_raw_header(hdr), rest, max_frame_size) {
+    while pos + FRAME_HEADER_LEN <= buf.len() {
+        let (frame, consumed) = match parse_frame_buf::<true>(&buf[pos..], max_frame_size) {
             Ok(v) => v,
             Err(H2Error::Incomplete) => break,
             Err(e) => return Err(e),
@@ -844,14 +812,10 @@ impl<'a> FrameSegments<'a> {
     /// Appends all segments transactionally into any [`ByteSink`], returning total bytes written.
     #[inline]
     pub fn write_to_sink<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, H2Error> {
-        let mut dyn_sink = as_dyn_sink(out);
-        write_atomic(&mut dyn_sink, |sink| {
-            sink.try_extend_from_slice(self.header_segment())?;
-            if !self.payload.is_empty() {
-                sink.try_extend_from_slice(self.payload)?;
-            }
-            if self.pad_len > 0 {
-                sink.try_extend_from_slice(self.padding_segment())?;
+        let (slices, count) = self.as_slices();
+        write_atomic(&mut as_dyn_sink(out), |sink| {
+            for s in &slices[..count] {
+                sink.try_extend_from_slice(s)?;
             }
             Ok(())
         })
@@ -865,38 +829,68 @@ impl<'a> FrameSegments<'a> {
         ([std::io::IoSlice::new(slices[0]), std::io::IoSlice::new(slices[1]), std::io::IoSlice::new(slices[2])], count)
     }
 
-    /// Writes all segments to `writer` using [`std::io::Write::write_vectored`], handling partial writes and `Interrupted`.
+    /// Returns the total encoded wire length in bytes across all frames in `batch`.
+    #[inline]
+    pub fn batch_wire_len(batch: &[Self]) -> usize {
+        batch.iter().map(Self::wire_len).sum()
+    }
+
+    /// Visits every non-empty wire segment across all frames in `batch` in wire order without copying payload bytes.
+    #[inline]
+    pub fn for_each_batch_slice(batch: &[Self], mut f: impl FnMut(&[u8])) {
+        for seg in batch {
+            seg.for_each_slice(&mut f);
+        }
+    }
+
+    /// Writes all frames in `batch` to `writer` using coalesced [`std::io::Write::write_vectored`] calls (up to 64 `IoSlice`s per syscall), handling partial writes and `Interrupted`.
     #[cfg(feature = "std")]
-    pub fn write_vectored_all<W: std::io::Write + ?Sized>(&self, writer: &mut W) -> std::io::Result<usize> {
-        let (slices, count) = self.as_slices();
-        let total = self.wire_len();
-        let mut idx = 0usize;
-        let mut off = 0usize;
-        while idx < count {
-            let mut io_buf = [std::io::IoSlice::new(&[]); 3];
+    pub fn write_batch_vectored_all<W: std::io::Write + ?Sized>(batch: &[Self], writer: &mut W) -> std::io::Result<usize> {
+        const MAX_IOV: usize = 64;
+        let total = Self::batch_wire_len(batch);
+        let (mut fi, mut si, mut off) = (0usize, 0usize, 0usize);
+        while fi < batch.len() {
+            let mut io_buf = [std::io::IoSlice::new(&[]); MAX_IOV];
             let mut n_io = 0usize;
-            for (j, &s) in slices[idx..count].iter().enumerate() {
-                let part = if j == 0 { &s[off..] } else { s };
-                if !part.is_empty() {
-                    io_buf[n_io] = std::io::IoSlice::new(part);
-                    n_io += 1;
+            let (mut cfi, mut csi, mut coff) = (fi, si, off);
+            while cfi < batch.len() && n_io < MAX_IOV {
+                let (slices, count) = batch[cfi].as_slices();
+                while csi < count && n_io < MAX_IOV {
+                    let part = &slices[csi][coff..];
+                    if !part.is_empty() {
+                        io_buf[n_io] = std::io::IoSlice::new(part);
+                        n_io += 1;
+                    }
+                    csi += 1;
+                    coff = 0;
+                }
+                if csi >= count {
+                    cfi += 1;
+                    csi = 0;
                 }
             }
             if n_io == 0 {
                 break;
             }
             match writer.write_vectored(&io_buf[..n_io]) {
-                Ok(0) => return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "failed to write whole vectored HTTP/2 frame")),
+                Ok(0) => return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "failed to write whole vectored HTTP/2 frame batch")),
                 Ok(mut written) => {
-                    while written > 0 && idx < count {
-                        let rem = slices[idx].len() - off;
-                        if written >= rem {
-                            written -= rem;
-                            idx += 1;
-                            off = 0;
-                        } else {
-                            off += written;
-                            written = 0;
+                    while written > 0 && fi < batch.len() {
+                        let (slices, count) = batch[fi].as_slices();
+                        while written > 0 && si < count {
+                            let rem = slices[si].len() - off;
+                            if written >= rem {
+                                written -= rem;
+                                si += 1;
+                                off = 0;
+                            } else {
+                                off += written;
+                                written = 0;
+                            }
+                        }
+                        if si >= count {
+                            fi += 1;
+                            si = 0;
                         }
                     }
                 }
@@ -905,6 +899,13 @@ impl<'a> FrameSegments<'a> {
             }
         }
         Ok(total)
+    }
+
+    /// Writes all segments to `writer` using [`std::io::Write::write_vectored`], handling partial writes and `Interrupted`.
+    #[cfg(feature = "std")]
+    #[inline]
+    pub fn write_vectored_all<W: std::io::Write + ?Sized>(&self, writer: &mut W) -> std::io::Result<usize> {
+        Self::write_batch_vectored_all(core::slice::from_ref(self), writer)
     }
 }
 
@@ -948,30 +949,14 @@ pub(crate) fn encode_settings_parts_with_dyn(first: &[Setting], second: &[Settin
         Ok(())
     })
 }
-#[inline(always)]
-pub(crate) fn encode_settings_with_dyn(settings: &[Setting], out: &mut dyn ByteSink, on_setting: &mut dyn FnMut(Setting) -> Result<(), H2Error>) -> Result<usize, H2Error> {
-    encode_settings_parts_with_dyn(settings, &[], out, on_setting)
-}
-#[inline(always)]
-pub(crate) fn encode_settings_pair_unchecked(first: &[Setting], second: &[Setting], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
-    encode_settings_parts_with_dyn(first, second, out, &mut |_| Ok(()))
-}
-#[inline(always)]
-pub(crate) fn encode_settings_unchecked(settings: &[Setting], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
-    encode_settings_pair_unchecked(settings, &[], out)
-}
-#[inline(never)]
-fn encode_settings_dyn(settings: &[Setting], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
-    encode_settings_with_dyn(settings, out, &mut |s| s.validate())
-}
 #[doc = "Encodes a slice of [`Setting`] parameters into a `SETTINGS` frame on any [`ByteSink`]."]
 #[inline(always)]
 pub fn encode_settings(settings: &[Setting], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-    encode_settings_dyn(settings, &mut as_dyn_sink(out))
+    encode_settings_parts_with_dyn(settings, &[], &mut as_dyn_sink(out), &mut |s| s.validate())
 }
 
 #[inline(always)]
-const fn map_capsule_err(e: capsule::CapsuleCodecError) -> H2Error {
+pub(crate) const fn map_capsule_err(e: capsule::CapsuleCodecError) -> H2Error {
     match e {
         capsule::CapsuleCodecError::Incomplete => H2Error::Incomplete,
         capsule::CapsuleCodecError::BufferTooSmall => H2Error::BufferTooSmall,
@@ -983,14 +968,10 @@ const fn map_capsule_err(e: capsule::CapsuleCodecError) -> H2Error {
 pub fn decode_capsule(buf: &[u8], max_capsule_len: usize) -> Result<(Capsule<'_>, usize), H2Error> {
     capsule::decode_capsule(buf, max_capsule_len).map_err(map_capsule_err)
 }
-#[inline(never)]
-fn encode_capsule_dyn(capsule: &Capsule<'_>, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
-    capsule::encode_capsule(capsule, out).map_err(map_capsule_err)
-}
 #[doc = "Encodes an RFC 9297 §3.2 [`Capsule`] directly into any [`ByteSink`] with zero intermediate heap allocations."]
-#[inline(always)]
+#[inline]
 pub fn encode_capsule<S: ByteSink + ?Sized>(capsule: &Capsule<'_>, out: &mut S) -> Result<usize, H2Error> {
-    encode_capsule_dyn(capsule, &mut as_dyn_sink(out))
+    capsule::encode_capsule(capsule, &mut as_dyn_sink(out)).map_err(map_capsule_err)
 }
 marbhttp_header_secure::define_capsule_reader!(
     "Bounded streaming RFC 9297 §3.2 HTTP Capsule reader reassembling capsules across incremental HTTP/2 `DATA` slices.",

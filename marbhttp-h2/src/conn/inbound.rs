@@ -188,7 +188,7 @@ impl H2Connection {
     /// Feeds incremental `DATA` bytes from an active (or pending-EOF) Extended CONNECT stream into its bounded RFC 9297 [`CapsuleReader`], emitting [`H2Event::Capsule`] events and isolating framing errors to `stream_id`.
     pub fn feed_capsule_data<F: FnMut(H2Event<'_>, &H2Connection)>(&mut self, stream_id: u32, data: &[u8], end_stream: bool, mut on_event: F) -> Result<(), H2Error> {
         let is_active = self.is_extended_connect_stream(stream_id);
-        let is_pending_eof = !is_active && self.cold.as_deref_mut().is_some_and(|c| c.take_pending_eof_capsule(stream_id));
+        let is_pending_eof = !is_active && self.cold.as_deref_mut().and_then(|c| c.capsules.as_deref_mut()).is_some_and(|cap| cap.take_pending_eof(stream_id));
         ensure!(is_active || is_pending_eof, H2Error::CapsuleError);
         let reader = self.cold.as_deref_mut().and_then(|c| c.capsules.as_deref_mut()).and_then(|cap| {
             let r = cap.capsule_readers.remove(stream_id as u64)?;
@@ -232,7 +232,7 @@ impl H2Connection {
             PendingReply::RstStream(stream_id, error_code) => {
                 let w = encode_frame(&Frame::RstStream { stream_id, error_code }, out)?;
                 if !queued {
-                    self.record_local_reset(stream_id);
+                    self.record_reset(stream_id, true);
                 }
                 Ok(w)
             }
@@ -278,14 +278,16 @@ impl H2Connection {
                 {
                     c.pending_conn_window_update = false;
                 }
-                c.queued_goaway_last_stream_id = if c.queued_goaway_last_stream_id == GOAWAY_NONE { last_stream_id + 1 } else { c.queued_goaway_last_stream_id.min(last_stream_id + 1) };
                 c.queued_goaway_fatal = true;
-                c.pending_replies.push_front(reply);
-                return Ok(());
+            } else {
+                ensure!(c.pending_replies.len() < max_cap, H2Error::OutboundControlFrameLimitExceeded);
             }
-            ensure!(c.pending_replies.len() < max_cap, H2Error::OutboundControlFrameLimitExceeded);
             c.queued_goaway_last_stream_id = if c.queued_goaway_last_stream_id == GOAWAY_NONE { last_stream_id + 1 } else { c.queued_goaway_last_stream_id.min(last_stream_id + 1) };
-            c.pending_replies.push_back(reply);
+            if is_fatal {
+                c.pending_replies.push_front(reply);
+            } else {
+                c.pending_replies.push_back(reply);
+            }
             return Ok(());
         }
         let max_cap = self.config.max_outbound_control_frames;
@@ -299,7 +301,7 @@ impl H2Connection {
         }
         c.pending_replies.push_back(reply);
         if let PendingReply::RstStream(stream_id, _) | PendingReply::RstStreamAndConnWindowUpdate(stream_id, _) = reply {
-            self.record_local_reset(stream_id);
+            self.record_reset(stream_id, true);
         }
         Ok(())
     }
@@ -393,7 +395,7 @@ impl H2Connection {
             return 0;
         }
         match *event {
-            H2Event::Data { data, .. } if !data.is_empty() && !self.timers().is_some_and(|t| t.bdp.is_in_flight() || t.last_now_us.is_some_and(|now| now < t.bdp.next_probe_us)) && sink_has_capacity(out, 17) => {
+            H2Event::Data { data, .. } if !data.is_empty() && !self.timers().is_some_and(|t| t.bdp.ping_in_flight || t.last_now_us.is_some_and(|now| now < t.bdp.next_probe_us)) && sink_has_capacity(out, 17) => {
                 let (now, seq) = {
                     let t = self.timers_mut();
                     t.bdp_ping_seq = t.bdp_ping_seq.wrapping_add(1);
@@ -674,7 +676,7 @@ impl H2Connection {
             ensure!(entry.state != StreamState::ReservedRemote, H2Error::ProtocolError);
             let is_reserved_local = entry.state == StreamState::ReservedLocal;
             let eff_send = if is_reserved_local { (entry.send_window as i64) + ((remote_iws as i64) - (entry.recv_window as i64)) } else { entry.send_window as i64 };
-            let (was_blocked, u, ready, next) = (eff_send <= 0, entry.urgency(), entry.is_data_ready(), eff_send + (increment as i64));
+            let (was_blocked, b, ready, next) = (eff_send <= 0, entry.prio_bucket(), entry.is_data_ready(), eff_send + (increment as i64));
             if next > MAX_WINDOW_SIZE as i64 {
                 self.remove_stream_slot(slot);
                 return Err(H2Error::StreamFlowControlError);
@@ -684,7 +686,7 @@ impl H2Connection {
                 entry.recv_window = remote_iws as i32;
             }
             if was_blocked && entry.send_window > 0 && matches!(entry.state, StreamState::Open | StreamState::HalfClosedRemote) {
-                self.queues.on_window_opened_slot(&mut self.streams, slot, u, ready);
+                self.queues.on_window_opened_slot(&mut self.streams, slot, b, ready);
                 self.record_window_unblocked(stream_id);
             }
             Ok(())
@@ -735,9 +737,9 @@ impl H2Connection {
         let removed = self.remove_stream(stream_id);
         ensure!(removed || self.is_known_closed(stream_id) || self.is_goaway_refused(stream_id), H2Error::ProtocolError);
         if !removed && self.cold.is_some() {
-            self.clear_stream_recv_window_cold(stream_id);
+            self.clear_stream_cold(stream_id, false);
         }
-        self.record_peer_reset(stream_id);
+        self.record_reset(stream_id, false);
         self.record_rst_event()?;
         self.record_control_frame()
     }
@@ -760,7 +762,7 @@ impl H2Connection {
     #[inline(never)]
     fn mark_ext_connect_cold(&mut self, stream_id: u32) {
         if let Some(e) = self.streams.get_mut(stream_id) {
-            e.set_ext_connect(true);
+            e.set_flag(crate::sched::FLAG_EXT_CONNECT, true);
         }
     }
 
@@ -946,7 +948,7 @@ impl H2Connection {
     fn finalize_push_promise<'a>(&mut self, stream_id: u32, promised_stream_id: u32) -> Result<H2Event<'a>, H2Error> {
         if self.push_promise_will_cancel(stream_id, promised_stream_id) {
             self.record_control_frame()?;
-            self.record_local_reset(promised_stream_id);
+            self.record_reset(promised_stream_id, true);
             return Ok(H2Event::PushPromiseCancelled { stream_id, promised_stream_id });
         }
         if self.reserved_remote_streams() >= self.max_reserved_remote_streams() {
@@ -967,7 +969,7 @@ impl H2Connection {
         self.insert_stream(promised_stream_id, StreamInit { state: StreamState::ReservedRemote, expected: None, out_expected: None, headers_received: false, local_headers_sent: true, method, priority: prio })?;
         let base_local_iws = self.active_initial_window_size() as i32;
         if let Some(e) = self.streams.get_mut(promised_stream_id) {
-            e.set_pushed(true);
+            e.set_flag(crate::sched::FLAG_PUSHED, true);
             e.send_window = base_local_iws;
         }
         self.cold_mut().reserved_remote_streams = self.cold_mut().reserved_remote_streams.saturating_add(1);
@@ -1051,7 +1053,7 @@ impl H2Connection {
         {
             w.active = ((w.active as i64) + delta).clamp(0, MAX_WINDOW_SIZE as i64) as u32;
         }
-        self.dec_reserved_remote_stream();
+        self.dec_reserved_stream(true);
         self.remote_open_streams += 1;
         Ok(())
     }
@@ -1083,7 +1085,7 @@ impl H2Connection {
                     true
                 } else {
                     e.flags &= !FLAG_METHOD_MASK;
-                    e.set_ext_connect(false);
+                    e.set_flag(crate::sched::FLAG_EXT_CONNECT, false);
                     false
                 };
             if tunnel && head.content_length.is_some() {
@@ -1097,7 +1099,7 @@ impl H2Connection {
                 return Err(err);
             }
             let e = self.streams.get_slot_mut(slot);
-            e.set_headers_received();
+            e.set_flag(crate::sched::FLAG_HEADERS_RECV, true);
             if e.state == StreamState::ReservedRemote {
                 if end_stream {
                     self.remove_stream_slot(slot);
@@ -1135,24 +1137,8 @@ impl H2Connection {
     #[cold]
     #[inline(never)]
     fn finish_data_remove(&mut self, slot: u32) {
-        let e = self.streams.get_slot(slot);
-        if e.is_ext_connect() {
-            let (sid, counted) = (e.sid, e.state.is_counted_active());
-            if counted {
-                self.dec_open_stream(sid);
-            }
-            self.queues.remove_slot(&mut self.streams, slot);
-            let c = self.cold_mut();
-            if !c.stream_recv_windows.is_empty() {
-                c.stream_recv_windows.remove(sid as u64);
-            }
-            c.record_pending_eof_capsule(sid);
-            if self.streams.is_empty() {
-                self.on_streams_empty_cold();
-            }
-        } else {
-            self.remove_stream_slot(slot);
-        }
+        let keep_capsules = self.streams.get_slot(slot).is_ext_connect();
+        self.remove_stream_slot_inner(slot, keep_capsules);
         self.record_clean_completion();
     }
 

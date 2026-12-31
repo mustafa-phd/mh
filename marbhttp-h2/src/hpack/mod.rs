@@ -153,6 +153,17 @@ fn eq_chunks_diff<const N: usize>(a: &[u8], b: &[u8]) -> u64 {
     let (Some(fa), Some(fb), Some(la), Some(lb)) = (a.first_chunk::<N>(), b.first_chunk::<N>(), a.last_chunk::<N>(), b.last_chunk::<N>()) else {
         return 1;
     };
+    if N == 16 || N == 32 {
+        let (mut d0, mut d1) = (0u128, 0u128);
+        for (ca, cb) in la.as_chunks::<16>().0.iter().zip(lb.as_chunks::<16>().0) {
+            d0 |= u128::from_ne_bytes(*ca) ^ u128::from_ne_bytes(*cb);
+        }
+        for (ca, cb) in fa.as_chunks::<16>().0.iter().zip(fb.as_chunks::<16>().0) {
+            d1 |= u128::from_ne_bytes(*ca) ^ u128::from_ne_bytes(*cb);
+        }
+        let d = d0 | d1;
+        return (d as u64) | ((d >> 64) as u64);
+    }
     let mut diff = 0u64;
     for (ca, cb) in la.as_chunks::<8>().0.iter().zip(lb.as_chunks::<8>().0) {
         diff |= u64::from_ne_bytes(*ca) ^ u64::from_ne_bytes(*cb);
@@ -163,16 +174,11 @@ fn eq_chunks_diff<const N: usize>(a: &[u8], b: &[u8]) -> u64 {
     diff
 }
 
-#[inline(never)]
-fn eq_chunks_diff_128(a: &[u8], b: &[u8]) -> u64 {
-    eq_chunks_diff::<128>(a, b)
-}
-
 #[inline(always)]
 pub(super) fn eq_bounded_diff<const MIN: usize, const MAX: usize>(a: &[u8], b: &[u8]) -> u64 {
     let n = a.len();
-    if MAX > 64 && MAX <= 256 && n >= 64 {
-        return if MAX <= 128 || n <= 128 { eq_chunks_diff::<64>(a, b) } else { eq_chunks_diff_128(a, b) };
+    if MAX > 64 && MAX <= 128 && n >= 64 {
+        return eq_chunks_diff::<64>(a, b);
     }
     if MAX <= 16 || n <= 16 {
         if MIN >= 8 || n >= 8 {
@@ -189,12 +195,10 @@ pub(super) fn eq_bounded_diff<const MIN: usize, const MAX: usize>(a: &[u8], b: &
         }
     } else if MAX <= 32 || n <= 32 {
         eq_chunks_diff::<16>(a, b)
-    } else if MAX <= 256 || n <= 64 {
+    } else if MAX <= 64 || n <= 64 {
         eq_chunks_diff::<32>(a, b)
-    } else if n <= 128 {
+    } else if MAX <= 128 || n <= 128 {
         eq_chunks_diff::<64>(a, b)
-    } else if n <= 256 {
-        eq_chunks_diff_128(a, b)
     } else {
         u64::from(!eq_bytes_swar(a, b))
     }
