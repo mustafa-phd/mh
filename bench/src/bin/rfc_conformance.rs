@@ -1,7 +1,7 @@
 use bench::items;
 
 items! {
-    use bench::{die_arg, diff_oracle::{check_monotonic_secure, drive_sse, trim_ows, RequestOracle, ResponseOracle}, httpbin_mh, loopback::{h1_exchange, h2_connect_and_handshake, h2c_client_roundtrip, read_h2_frame, run_h3_wt_udp_loopback, serve_h2_conn, spawn_h1_loopback, spawn_h2_loopback, H1_LOOPBACK_CASES}, parse_flags, parse_json_bytes, push_json_str, take_flag_val, DiffReport, JVal};
+    use bench::{die_arg, diff_oracle::{check_monotonic_secure, drive_sse, trim_ows, RequestOracle, ResponseOracle}, httpbin_mh, loopback::{h1_exchange, h2_connect_and_handshake, h2c_client_roundtrip, read_h2_frame, run_h3_wt_udp_loopback, serve_h2_conn, spawn_h1_loopback, spawn_h2_loopback, HttpbinLoopback, H1_LOOPBACK_CASES}, parse_flags, parse_json_bytes, push_json_str, take_flag_val, DiffReport, JVal};
     use marbhttp_body::{decode_chunked_with_trailers, BodyConfig};
     use marbhttp_body_secure::{decode_secure_chunked_with_trailers, SecureBodyConfig};
     use marbhttp_h2::{encode_frame, huffman_decode, huffman_encode, parse_frame, validate_h2_request, validate_h2_response, validate_h2_trailers, ErrorCode, Frame, FrameHeader, FrameType, H2Config, H2Connection, H2Event, HeaderBlockScratch, HpackDecoder, HpackEncoder, StreamPriority, CLIENT_PREFACE, MIN_MAX_FRAME_SIZE};
@@ -480,17 +480,14 @@ items! {
     }
     fn run_live_httpbin_oracle(r: &mut ConformanceReport) {
         let s = "live_oracle_httpbin";
-        let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
-            r.httpbin_py_oracle = OracleReport { status: H2SpecStatus::Failed, required: true, detail: "httpbin bind failed".into() };
-            return r.check(s, "httpbin_bind", false, "bind failed");
+        let srv = match HttpbinLoopback::spawn() {
+            Ok(v) => v,
+            Err(e) => {
+                r.httpbin_py_oracle = OracleReport { status: H2SpecStatus::Failed, required: true, detail: e.clone() };
+                return r.check(s, "httpbin_bind", false, &e);
+            }
         };
-        let Ok(addr) = listener.local_addr() else {
-            r.httpbin_py_oracle = OracleReport { status: H2SpecStatus::Failed, required: true, detail: "httpbin local_addr failed".into() };
-            return r.check(s, "httpbin_local_addr", false, "local_addr failed");
-        };
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = Arc::clone(&stop);
-        let srv = thread::spawn(move || httpbin_mh::serve_listener(listener, Some(stop_bg)));
+        let addr = srv.addr;
         let r_get = h1_exchange(addr, b"GET /get?oracle=live HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
         let r_204 = h1_exchange(addr, b"GET /status/204 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
         let r_gz = h1_exchange(addr, b"GET /gzip HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
@@ -559,9 +556,7 @@ items! {
             py_ok = st.as_ref().is_ok_and(|x| x.success());
             py_detail = if py_ok { "executed upstream test_httpbin.py against live httpbin_mh".into() } else { format!("test_httpbin.py failed: {st:?}") };
         }
-        stop.store(true, Ordering::Release);
-        let _ = TcpStream::connect(addr);
-        let srv_ok = srv.join().is_ok_and(|res| res.is_ok());
+        let srv_ok = srv.stop().is_ok();
         let all_ok = get_ok && status_ok && gz_ok && smug_ok && redir_ssrf_ok && resp_hdr_guard_ok && cookie_dom_ok && parity_helpers_ok && py_ok && srv_ok;
         r.httpbin_py_oracle = OracleReport { status: if all_ok { H2SpecStatus::Passed } else { H2SpecStatus::Failed }, required: true, detail: py_detail };
         r.check_all(s, &[

@@ -132,6 +132,8 @@ dependencies = [
  "ntex-httparse",
  "pest",
  "pest_derive",
+ "quinn",
+ "tokio",
  "winnow",
 ]
 
