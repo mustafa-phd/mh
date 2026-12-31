@@ -19,6 +19,8 @@
 #![deny(missing_docs)]
 
 extern crate alloc;
+#[cfg(feature = "std")]
+extern crate std;
 #[macro_use]
 extern crate marbhttp_header_secure;
 
@@ -138,6 +140,7 @@ pub mod hpack;
 mod lifecycle;
 mod outbound;
 mod sched;
+pub mod webtransport;
 /// RFC 7541 Appendix B static Huffman codec backed by [`marbhttp_header_secure::huffman`].
 ///
 /// ```
@@ -227,8 +230,9 @@ pub mod validate {
 pub use conn::{ActiveStreams, FeedError, FeedOutcome, H2Config, H2Connection, H2ConnectionStats, H2Event, H2PaddingPolicy, H2Role, PriorityScheduler, RemoteExtensionSettings, StreamState};
 pub use error::{ErrorCode, ErrorScope, H2Error, StreamErrorContext};
 pub use frame::{
-    decode_capsule, encode_capsule, encode_frame, encode_settings, parse_frame, verify_preface, write_client_preface, Capsule, CapsuleReader, Frame, FrameFlags, FrameHeader, FrameType, OriginIter, PrioritySpec, Setting,
-    SettingId, SettingsIter, StreamPriority, CAPSULE_TYPE_DATAGRAM, CLIENT_PREFACE, DEFAULT_INITIAL_WINDOW_SIZE, FRAME_HEADER_LEN, MAX_MAX_FRAME_SIZE, MAX_WINDOW_SIZE, MIN_MAX_FRAME_SIZE,
+    decode_capsule, encode_capsule, encode_data_segments, encode_frame, encode_headers_segments, encode_settings, parse_frame, verify_preface, write_client_preface, Capsule, CapsuleReader, Frame, FrameFlags,
+    FrameHeader, FrameSegments, FrameType, OriginIter, PrioritySpec, Setting, SettingId, SettingsIter, StreamPriority, CAPSULE_TYPE_DATAGRAM, CLIENT_PREFACE, DEFAULT_INITIAL_WINDOW_SIZE, FRAME_HEADER_LEN,
+    MAX_MAX_FRAME_SIZE, MAX_WINDOW_SIZE, MIN_MAX_FRAME_SIZE,
 };
 pub use h2c::{
     decode_base64url_no_pad, decode_base64url_no_pad_into, decode_http2_settings, decode_http2_settings_into, detect_cleartext_protocol, encode_base64url_no_pad, encode_base64url_no_pad_into,
@@ -241,6 +245,11 @@ pub use marbhttp_header_secure::{
     TrailerAllowlistError, MAX_CUSTOM_ALLOWLIST,
 };
 pub use validate::{validate_h2_request, validate_h2_response, validate_h2_trailers, validate_h2_trailers_allowlist, validate_h2_trailers_with_allowlist, Framing, H2RequestHead, H2ResponseHead, RequestMethod};
+pub use webtransport::{
+    check_same_origin, decode_wt_capsule, decode_wt_capsule_wire, decode_wt_protocol, encode_wt_available_protocols, encode_wt_capsule, encode_wt_protocol, negotiate_wt_protocol, parse_webtransport_request,
+    parse_wt_available_protocols, webtransport_request_headers, webtransport_request_headers_with_protocols, webtransport_response_headers, webtransport_response_headers_with_protocol, OriginPolicy, WebTransportConfig,
+    WebTransportRequest, WebTransportSession, WebTransportSessionState, WebTransportStreamDir, WtCapsule,
+};
 
 #[inline(never)]
 pub(crate) fn copy_lower_ascii_outlined(dst: &mut [u8], src: &[u8]) {
