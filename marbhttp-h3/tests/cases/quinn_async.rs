@@ -1403,3 +1403,281 @@ async fn wave112b_rfc9297_datagram_drop_masque_and_0rtt_safety() {
     join_driver(s0_uni).await;
     pair.close_and_join().await;
 }
+
+#[tokio::test]
+async fn quinn_finished_recv_drop_then_send_drop_cleans_up_wt_session_and_datagram_stream() {
+    use marbhttp_h3::webtransport::{webtransport_request_headers, webtransport_response_headers};
+
+    // Allow at most 1 concurrent WebTransport session so any leaked session blocks opening session #2.
+    let cfg = H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true).with_enable_webtransport(true).with_webtransport_max_sessions(1).with_wt_enabled(true);
+    let pair = QuinnH3Pair::established(cfg, cfg, true).await;
+    let client = pair.client.clone();
+    let server = pair.server.clone();
+
+    let (wt_cleaned_tx, wt_cleaned_rx) = tokio::sync::oneshot::channel::<u64>();
+    let (dg_cleaned_tx, dg_cleaned_rx) = tokio::sync::oneshot::channel::<u64>();
+    let srv_handle = tokio::spawn(async move {
+        // 1. WebTransport session: peer finishes recv half -> recv drops FIRST -> send drops LATER.
+        let mut s_wt = server.accept_request_stream().await.unwrap();
+        let wt_sid = s_wt.stream_id();
+        assert!(matches!(s_wt.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::RequestHeaders(r) if r.protocol.as_deref() == Some(b"webtransport")));
+        s_wt.send_response(&webtransport_response_headers(), false).await.unwrap();
+
+        let (s_wt_send, mut s_wt_recv) = s_wt.split();
+        // Wait for client FIN on the session stream -> marks STREAM_FLAG_RECV_DONE.
+        assert_eq!(tokio::time::timeout(Duration::from_secs(5), s_wt_recv.recv_frame()).await.unwrap().unwrap(), None);
+        // Drop finished recv half FIRST while send half is still alive.
+        drop(s_wt_recv);
+        // Now drop send half -> must clean up WT session & datagram state (not skip due to premature CLEANED_UP).
+        drop(s_wt_send);
+        let _ = wt_cleaned_tx.send(wt_sid);
+
+        // Second WebTransport session MUST succeed (proving the single WT session slot was NOT leaked).
+        let mut s_wt2 = tokio::time::timeout(Duration::from_secs(5), server.accept_request_stream()).await.unwrap().unwrap();
+        assert!(matches!(s_wt2.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::RequestHeaders(r) if r.protocol.as_deref() == Some(b"webtransport")));
+        s_wt2.send_response(&webtransport_response_headers(), false).await.unwrap();
+        s_wt2.close_webtransport_session(0, b"ok").await.unwrap();
+
+        // 2. Normal request stream with active datagram state: recv finishes with FIN -> recv drops FIRST -> send drops without finish().
+        let s_dg = tokio::time::timeout(Duration::from_secs(5), server.accept_request_stream()).await.unwrap().unwrap();
+        let dg_sid = s_dg.stream_id();
+        let (s_dg_send, mut s_dg_recv) = s_dg.split();
+        let req = match s_dg_recv.recv_frame().await.unwrap().unwrap() {
+            QuinnH3StreamFrame::RequestHeaders(h) => h,
+            other => panic!("expected RequestHeaders, got {other:?}"),
+        };
+        if !req.fin {
+            assert_eq!(s_dg_recv.recv_frame().await.unwrap(), None);
+        }
+        drop(s_dg_recv);
+        drop(s_dg_send);
+        // Active datagram state for dg_sid must be cleaned up immediately after both halves are dropped.
+        assert!(matches!(server.send_datagram(dg_sid, b"stale-dg"), Err(QuinnH3Error::H3(H3Error::RequestRejected))));
+        let _ = dg_cleaned_tx.send(dg_sid);
+    });
+
+    // Establish WT session #1, then finish client send half so server recv sees clean FIN.
+    let mut c_wt1 = client.open_request_stream().await.unwrap();
+    c_wt1.send_request(&webtransport_request_headers(b"wt.example", b"/s1"), false).await.unwrap();
+    assert!(matches!(c_wt1.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::ResponseHeaders(r) if r.status == 200));
+    c_wt1.finish().unwrap();
+    let wt1_sid = tokio::time::timeout(Duration::from_secs(5), wt_cleaned_rx).await.unwrap().unwrap();
+    assert!(matches!(pair.server.send_datagram(wt1_sid, b"after-wt-drop"), Err(QuinnH3Error::H3(H3Error::RequestRejected))));
+    drop(c_wt1);
+
+    // Open WT session #2 (max_sessions == 1): succeeds only if session #1 was cleaned up.
+    let mut c_wt2 = client.open_request_stream().await.unwrap();
+    c_wt2.send_request(&webtransport_request_headers(b"wt.example", b"/s2"), false).await.unwrap();
+    assert!(matches!(c_wt2.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::ResponseHeaders(r) if r.status == 200));
+    while matches!(c_wt2.recv_capsules().await, Ok(Some(_))) {}
+
+    // Open normal GET request with FIN for datagram stream cleanup verification.
+    let mut c_dg = client.open_request_stream().await.unwrap();
+    c_dg.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"dg.example"), (b":path", b"/fin")], true).await.unwrap();
+    let _dg_sid = tokio::time::timeout(Duration::from_secs(5), dg_cleaned_rx).await.unwrap().unwrap();
+
+    srv_handle.await.unwrap();
+    pair.close_and_join().await;
+}
+
+#[tokio::test]
+async fn quinn_recv_frame_cancel_mid_select_does_not_duplicate_frames() {
+    let cfg = H3Config::new().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(16);
+    let pair = QuinnH3Pair::established(cfg, cfg, false).await;
+    let client = pair.client.clone();
+    let server = pair.server.clone();
+
+    const ROUNDS: usize = 8;
+    let srv_handle = tokio::spawn(async move {
+        for i in 0..ROUNDS {
+            let mut stream = server.accept_request_stream().await.unwrap();
+            let mut headers_count = 0usize;
+            let mut body = Vec::new();
+            let mut expected_hdr_val = None;
+            loop {
+                let maybe_frame = tokio::select! {
+                    biased;
+                    _ = tokio::task::yield_now() => continue,
+                    res = stream.recv_frame() => res.unwrap(),
+                };
+                match maybe_frame {
+                    Some(QuinnH3StreamFrame::RequestHeaders(h)) => {
+                        headers_count += 1;
+                        expected_hdr_val = h.headers.iter().find(|(k, _)| k == b"x-cancel-token").map(|(_, v)| v.clone());
+                    }
+                    Some(QuinnH3StreamFrame::Data { data, .. }) => body.extend_from_slice(&data),
+                    Some(other) => panic!("unexpected frame {other:?}"),
+                    None => break,
+                }
+            }
+            assert_eq!(headers_count, 1, "RequestHeaders must not be duplicated or dropped on round {i}");
+            assert_eq!(expected_hdr_val.as_deref(), Some(format!("tok-{i:02}").as_bytes()));
+            assert_eq!(body, format!("payload-{i:02}").as_bytes());
+            stream.send_response(&[(b":status", b"200")], true).await.unwrap();
+        }
+    });
+
+    for i in 0..ROUNDS {
+        let mut s = client.open_request_stream().await.unwrap();
+        let tok = format!("tok-{i:02}");
+        let body = format!("payload-{i:02}");
+        s.send_request(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"cancel.example"), (b":path", b"/test"), (b"x-cancel-token", tok.as_bytes())], false).await.unwrap();
+        s.send_data(body.as_bytes(), true).await.unwrap();
+        let resp = tokio::time::timeout(Duration::from_secs(5), s.recv_frame()).await.unwrap().unwrap().unwrap();
+        assert!(matches!(resp, QuinnH3StreamFrame::ResponseHeaders(r) if r.status == 200));
+    }
+
+    srv_handle.await.unwrap();
+    pair.close_and_join().await;
+}
+
+#[tokio::test]
+async fn quinn_flush_wt_max_data_preserves_unsent_updates_on_cancellation() {
+    use core::future::Future;
+    use core::task::{Context, Waker};
+    use marbhttp_h3::webtransport::{webtransport_request_headers, webtransport_response_headers};
+
+    let wt_cfg = H3Config::new()
+        .with_enable_connect_protocol(true)
+        .with_enable_h3_datagram(true)
+        .with_enable_webtransport(true)
+        .with_webtransport_max_sessions(4)
+        .with_wt_enabled(true)
+        .with_wt_initial_max_data(64)
+        .with_wt_initial_max_streams_uni(2)
+        .with_wt_initial_max_streams_bidi(2);
+    let pair = QuinnH3Pair::established(wt_cfg, wt_cfg, true).await;
+    let client = pair.client.clone();
+    let server = pair.server.clone();
+
+    let srv_handle = tokio::spawn(async move {
+        let mut sess = server.accept_request_stream().await.unwrap();
+        assert!(matches!(sess.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::RequestHeaders(_)));
+        sess.send_response(&webtransport_response_headers(), false).await.unwrap();
+
+        // Trigger all 3 replenishment metrics: WT_MAX_DATA (64 bytes consumed), WT_MAX_STREAMS_UNI, and WT_MAX_STREAMS_BIDI.
+        let mut u = server.accept_webtransport_uni().await.unwrap().unwrap();
+        let mut tmp = [0u8; 64];
+        let mut total = 0;
+        while let Some(n) = u.read(&mut tmp).await.unwrap() {
+            total += n;
+        }
+        assert_eq!(total, 64);
+        drop(u);
+
+        let mut b = server.accept_webtransport_bidi().await.unwrap();
+        while b.read(&mut tmp).await.unwrap().is_some() {}
+        b.finish().unwrap();
+        drop(b);
+
+        // Poll flush_wt_max_data() once with a noop waker and immediately drop (cancel) it if Pending.
+        // Any in-flight or remaining queued flow-control capsules MUST be preserved and sent on the subsequent flush!
+        {
+            let mut fut = Box::pin(sess.flush_wt_max_data());
+            let mut cx = Context::from_waker(Waker::noop());
+            let _ = fut.as_mut().poll(&mut cx);
+        }
+        // Subsequent flush must deliver every remaining pending replenishment capsule cleanly.
+        let _ = sess.flush_wt_max_data().await.unwrap();
+        sess.close_webtransport_session(0, b"done").await.unwrap();
+    });
+
+    let mut c_sess = client.open_request_stream().await.unwrap();
+    let sid = c_sess.stream_id();
+    c_sess.send_request(&webtransport_request_headers(b"wt.example", b"/fc-cancel"), false).await.unwrap();
+    assert!(matches!(c_sess.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::ResponseHeaders(r) if r.status == 200));
+
+    let mut u1 = client.open_webtransport_uni(sid).await.unwrap();
+    u1.write(&[b'a'; 64]).await.unwrap();
+    u1.finish().unwrap();
+
+    let mut b1 = client.open_webtransport_bidi(sid).await.unwrap();
+    b1.finish().unwrap();
+    let mut tmp = [0u8; 16];
+    while b1.read(&mut tmp).await.unwrap().is_some() {}
+
+    let (mut got_data, mut got_uni, mut got_bidi) = (false, false, false);
+    while let Some(caps) = tokio::time::timeout(Duration::from_secs(5), c_sess.recv_capsules()).await.unwrap().unwrap() {
+        for cap in caps {
+            match cap {
+                marbhttp_h3::QuinnH3Capsule::WtMaxData(v) if v > 64 => got_data = true,
+                marbhttp_h3::QuinnH3Capsule::WtMaxStreamsUni(v) if v >= 3 => got_uni = true,
+                marbhttp_h3::QuinnH3Capsule::WtMaxStreamsBidi(v) if v >= 3 => got_bidi = true,
+                _ => {}
+            }
+        }
+    }
+    assert!(got_data, "WT_MAX_DATA replenishment must not be dropped on cancellation");
+    assert!(got_uni, "WT_MAX_STREAMS_UNI replenishment must not be dropped on cancellation");
+    assert!(got_bidi, "WT_MAX_STREAMS_BIDI replenishment must not be dropped on cancellation");
+
+    srv_handle.await.unwrap();
+    pair.close_and_join().await;
+}
+
+#[tokio::test]
+async fn quinn_wt_concurrent_flow_control_driver_wakeup_ordering() {
+    use marbhttp_h3::webtransport::{webtransport_request_headers, webtransport_response_headers};
+
+    // Single-stream, 64-byte window forces a wakeup on every single round.
+    let wt_cfg = H3Config::new()
+        .with_enable_connect_protocol(true)
+        .with_enable_h3_datagram(true)
+        .with_enable_webtransport(true)
+        .with_webtransport_max_sessions(4)
+        .with_wt_enabled(true)
+        .with_wt_initial_max_data(64)
+        .with_wt_initial_max_streams_uni(1)
+        .with_wt_initial_max_streams_bidi(1);
+    let pair = QuinnH3Pair::established(wt_cfg, wt_cfg, true).await;
+    let client = pair.client.clone();
+    let server = pair.server.clone();
+
+    const ROUNDS: usize = 12;
+    let srv_handle = tokio::spawn(async move {
+        let mut sess = server.accept_request_stream().await.unwrap();
+        assert!(matches!(sess.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::RequestHeaders(_)));
+        sess.send_response(&webtransport_response_headers(), false).await.unwrap();
+
+        let (mut ctrl_send, mut ctrl_recv) = sess.split();
+        // Drive flow-control replenishment via drive_wt_flow_control() concurrently with capsule reads and stream reads.
+        let fc_driver = tokio::spawn(async move { ctrl_send.drive_wt_flow_control().await });
+        let cap_reader = tokio::spawn(async move { while matches!(ctrl_recv.recv_capsules().await, Ok(Some(_))) {} });
+
+        for _ in 0..ROUNDS {
+            let mut u = tokio::time::timeout(Duration::from_secs(5), server.accept_webtransport_uni()).await.unwrap().unwrap().unwrap();
+            let mut buf = [0u8; 64];
+            let mut got = 0usize;
+            while let Some(n) = u.read(&mut buf).await.unwrap() {
+                got += n;
+            }
+            assert_eq!(got, 64);
+            drop(u);
+        }
+
+        // Wait for client's CLOSE_WEBTRANSPORT_SESSION to wake and cleanly terminate both cap_reader and fc_driver.
+        tokio::time::timeout(Duration::from_secs(5), cap_reader).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), fc_driver).await.unwrap().unwrap().unwrap();
+    });
+
+    let mut c_sess = client.open_request_stream().await.unwrap();
+    let sid = c_sess.stream_id();
+    c_sess.send_request(&webtransport_request_headers(b"wt.example", b"/fc-wake"), false).await.unwrap();
+    assert!(matches!(c_sess.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::ResponseHeaders(r) if r.status == 200));
+
+    let (mut c_send, mut c_recv) = c_sess.split();
+    let c_cap_pump = tokio::spawn(async move { while matches!(c_recv.recv_capsules().await, Ok(Some(_))) {} });
+
+    for r in 0..ROUNDS {
+        let mut u = tokio::time::timeout(Duration::from_secs(5), client.open_webtransport_uni(sid)).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), u.write(&[r as u8; 64])).await.unwrap().unwrap();
+        u.finish().unwrap();
+        drop(u);
+    }
+
+    c_send.close_webtransport_session(0, b"done").await.unwrap();
+    srv_handle.await.unwrap();
+    c_cap_pump.abort();
+    let _ = c_cap_pump.await;
+    pair.close_and_join().await;
+}

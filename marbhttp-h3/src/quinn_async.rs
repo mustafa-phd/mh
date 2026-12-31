@@ -839,6 +839,7 @@ impl QuinnH3Shared {
         self.wt_uni_any_notify.notify_waiters();
         self.wt_bidi_any_notify.notify_waiters();
         self.wt_peer_fc_notify.notify_waiters();
+        self.wt_max_data_notify.notify_waiters();
         self.wt_session_notify.notify_waiters();
     }
     fn close_all_wt_queues(&self) {
@@ -874,6 +875,27 @@ impl QuinnH3Shared {
                 self.wt_max_data_notify.notify_waiters();
             }
         }
+    }
+    fn take_next_wt_fc(&self, session_id: u64) -> Option<(WtFcMetric, u64)> {
+        let mut map = Self::lock_mutex(&self.wt_fc_pending);
+        let entry = map.get_mut(&session_id)?;
+        let next = if let Some(val) = entry.max_data.take() {
+            Some((WtFcMetric::Data, val))
+        } else if let Some(val) = entry.max_streams_bidi.take() {
+            Some((WtFcMetric::Bidi, val))
+        } else {
+            entry.max_streams_uni.take().map(|val| (WtFcMetric::Uni, val))
+        };
+        if entry.max_data.is_none() && entry.max_streams_bidi.is_none() && entry.max_streams_uni.is_none() {
+            map.remove(&session_id);
+        }
+        next
+    }
+    fn requeue_wt_fc(&self, session_id: u64, metric: WtFcMetric, val: u64) {
+        if !self.lock_h3().is_webtransport_session(session_id) {
+            return;
+        }
+        self.maybe_queue_wt_fc(session_id, metric, Some(val));
     }
     async fn bind_wt_stream_with_wait(&self, stream_id: u64, session_id: u64, is_uni: bool) -> Result<(), H3Error> {
         let deadline = tokio::time::Instant::now() + UNI_TYPE_READ_TIMEOUT;
@@ -1479,12 +1501,17 @@ impl QuinnH3Connection {
                             }
                             (res, unblocked, conn_err)
                         };
+                        if let Ok(n) = res
+                            && n > 0
+                        {
+                            buf.consume(n);
+                        }
                         self.shared.deliver_unblocked_frames(unblocked);
                         self.shared.flush_qpack_decoder().await?;
                         if let Some(err) = conn_err {
                             return Err(self.shared.propagate_conn_error(err));
                         }
-                        res
+                        res.map(|_| 0)
                     }
                     CriticalUniKind::QpackDecoder => self.shared.lock_h3().feed_qpack_decoder_stream(buf.as_slice()),
                 };
@@ -2079,7 +2106,7 @@ impl QuinnH3BidiStream {
         let wt_fc_send = Arc::downgrade(&shared_send);
         Self {
             send: QuinnH3SendStream { shared: Arc::clone(&shared), stream_id, send: shared_send, flags: Arc::clone(&flags), early_data: Arc::clone(&early_data), last_synced_prio: None },
-            recv: QuinnH3RecvStream { shared, stream_id, recv, buf, read_buf: None, eof, remaining_data: 0, pending_blocked: 0, flags, early_data, wt_fc_send },
+            recv: QuinnH3RecvStream { shared, stream_id, recv, buf, read_buf: None, eof, remaining_data: 0, pending_blocked: 0, pending_frame: None, flags, early_data, wt_fc_send },
         }
     }
     /// Splits this bidirectional stream into independent send and receive halves.
@@ -2161,23 +2188,62 @@ async fn write_capsule_on_send(shared: &QuinnH3Shared, stream_id: u64, send: &As
     Ok(total)
 }
 
+struct WtFcInFlightGuard<'a> {
+    shared: &'a QuinnH3Shared,
+    stream_id: u64,
+    pending: Option<(WtFcMetric, u64)>,
+}
+
+impl Drop for WtFcInFlightGuard<'_> {
+    fn drop(&mut self) {
+        if let Some((metric, val)) = self.pending.take() {
+            self.shared.requeue_wt_fc(self.stream_id, metric, val);
+        }
+    }
+}
+
 async fn flush_wt_fc_for_stream(shared: &QuinnH3Shared, stream_id: u64, send: &AsyncMutex<quinn::SendStream>) -> Result<bool, QuinnH3Error> {
-    let Some(p) = QuinnH3Shared::lock_mutex(&shared.wt_fc_pending).remove(&stream_id) else {
-        return Ok(false);
-    };
     let mut sent = false;
-    for cap in [
-        p.max_data.map(|max_data| Capsule::WtMaxData { max_data }),
-        p.max_streams_bidi.map(|max_streams| Capsule::WtMaxStreamsBidi { max_streams }),
-        p.max_streams_uni.map(|max_streams| Capsule::WtMaxStreamsUni { max_streams }),
-    ]
-    .into_iter()
-    .flatten()
-    {
+    while let Some((metric, val)) = shared.take_next_wt_fc(stream_id) {
+        let cap = match metric {
+            WtFcMetric::Data => Capsule::WtMaxData { max_data: val },
+            WtFcMetric::Bidi => Capsule::WtMaxStreamsBidi { max_streams: val },
+            WtFcMetric::Uni => Capsule::WtMaxStreamsUni { max_streams: val },
+        };
+        let mut guard = WtFcInFlightGuard { shared, stream_id, pending: Some((metric, val)) };
         let _ = write_capsule_on_send(shared, stream_id, send, &cap).await?;
+        guard.pending = None;
         sent = true;
     }
     Ok(sent)
+}
+
+#[inline]
+fn update_stream_flags(flags: &AtomicU8, f: impl Fn(u8) -> u8) -> u8 {
+    let mut cur = flags.load(Ordering::Acquire);
+    loop {
+        let next = f(cur);
+        match flags.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(prev) => return prev,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+fn cleanup_request_stream(shared: &QuinnH3Shared, stream_id: u64, only_if_wt_or_datagram: bool) {
+    let was_wt = {
+        let mut h3 = shared.lock_h3();
+        let was_wt = h3.is_webtransport_session(stream_id);
+        if !only_if_wt_or_datagram || was_wt || h3.is_active_datagram_stream(stream_id) {
+            h3.reset_request_stream(stream_id);
+        }
+        was_wt
+    };
+    if was_wt {
+        QuinnH3Shared::lock_mutex(&shared.wt_fc_pending).remove(&stream_id);
+        shared.close_wt_session_queues(stream_id);
+    }
+    shared.remove_unblock_stream(stream_id);
 }
 
 /// Send half of a [`QuinnH3BidiStream`].
@@ -2198,21 +2264,15 @@ impl fmt::Debug for QuinnH3SendStream {
 
 impl QuinnH3SendStream {
     fn release_if_recv_done(&self) {
-        let prev = self.flags.fetch_or(STREAM_FLAG_SEND_DONE, Ordering::AcqRel);
-        if (prev & STREAM_FLAG_RECV_DONE) != 0 && (prev & STREAM_FLAG_CLEANED_UP) == 0 {
-            let prev2 = self.flags.fetch_or(STREAM_FLAG_CLEANED_UP, Ordering::AcqRel);
-            if (prev2 & STREAM_FLAG_CLEANED_UP) == 0 {
-                let mut h3 = self.shared.lock_h3();
-                let was_wt = h3.is_webtransport_session(self.stream_id);
-                if was_wt || h3.is_active_datagram_stream(self.stream_id) {
-                    h3.reset_request_stream(self.stream_id);
-                }
-                drop(h3);
-                if was_wt {
-                    self.shared.close_wt_session_queues(self.stream_id);
-                }
-                self.shared.remove_unblock_stream(self.stream_id);
+        let prev = update_stream_flags(&self.flags, |cur| {
+            let mut next = cur | STREAM_FLAG_SEND_DONE;
+            if (cur & STREAM_FLAG_RECV_DONE) != 0 && (cur & STREAM_FLAG_CLEANED_UP) == 0 {
+                next |= STREAM_FLAG_CLEANED_UP;
             }
+            next
+        });
+        if (prev & STREAM_FLAG_RECV_DONE) != 0 && (prev & STREAM_FLAG_CLEANED_UP) == 0 {
+            cleanup_request_stream(&self.shared, self.stream_id, true);
         }
     }
     fn handle_write_err(&self, err: quinn::WriteError) -> QuinnH3Error {
@@ -2482,6 +2542,7 @@ pub struct QuinnH3RecvStream {
     eof: bool,
     remaining_data: u64,
     pending_blocked: usize,
+    pending_frame: Option<QuinnH3StreamFrame>,
     flags: Arc<AtomicU8>,
     early_data: Arc<AtomicBool>,
     wt_fc_send: Weak<AsyncMutex<quinn::SendStream>>,
@@ -2496,22 +2557,33 @@ impl fmt::Debug for QuinnH3RecvStream {
 impl QuinnH3RecvStream {
     #[inline]
     fn mark_recv_done(&self) {
-        self.flags.fetch_or(STREAM_FLAG_RECV_DONE, Ordering::AcqRel);
-        self.shared.remove_unblock_stream(self.stream_id);
+        let prev = update_stream_flags(&self.flags, |cur| {
+            let mut next = cur | STREAM_FLAG_RECV_DONE;
+            if (cur & STREAM_FLAG_SEND_DONE) != 0 && (cur & STREAM_FLAG_CLEANED_UP) == 0 {
+                next |= STREAM_FLAG_CLEANED_UP;
+            }
+            next
+        });
+        if (prev & STREAM_FLAG_SEND_DONE) != 0 && (prev & STREAM_FLAG_CLEANED_UP) == 0 {
+            cleanup_request_stream(&self.shared, self.stream_id, true);
+        } else {
+            self.shared.remove_unblock_stream(self.stream_id);
+        }
     }
     fn release_stream_state(&self) {
-        let prev = self.flags.fetch_or(STREAM_FLAG_RECV_DONE | STREAM_FLAG_CLEANED_UP, Ordering::AcqRel);
-        if (prev & STREAM_FLAG_CLEANED_UP) == 0 && (prev & STREAM_FLAG_RECV_DONE) == 0 {
-            let was_wt = {
-                let mut h3 = self.shared.lock_h3();
-                let was_wt = h3.is_webtransport_session(self.stream_id);
-                h3.reset_request_stream(self.stream_id);
-                was_wt
-            };
-            if was_wt {
-                self.shared.close_wt_session_queues(self.stream_id);
+        let prev = update_stream_flags(&self.flags, |cur| {
+            let mut next = cur | STREAM_FLAG_RECV_DONE;
+            if (cur & STREAM_FLAG_CLEANED_UP) == 0 && ((cur & STREAM_FLAG_RECV_DONE) == 0 || (cur & STREAM_FLAG_SEND_DONE) != 0) {
+                next |= STREAM_FLAG_CLEANED_UP;
             }
-            self.shared.remove_unblock_stream(self.stream_id);
+            next
+        });
+        if (prev & STREAM_FLAG_CLEANED_UP) == 0 {
+            if (prev & STREAM_FLAG_RECV_DONE) == 0 {
+                cleanup_request_stream(&self.shared, self.stream_id, false);
+            } else if (prev & STREAM_FLAG_SEND_DONE) != 0 {
+                cleanup_request_stream(&self.shared, self.stream_id, true);
+            }
         }
     }
     fn mark_done_if_frame_fin(&self, frame: &QuinnH3StreamFrame) {
@@ -2587,6 +2659,14 @@ impl QuinnH3RecvStream {
     pub async fn recv_frame(&mut self) -> Result<Option<QuinnH3StreamFrame>, QuinnH3Error> {
         let max_buf = self.shared.lock_h3().config().max_frame_payload_size.saturating_add(FRAME_HEADER_OVERHEAD);
         loop {
+            if self.pending_frame.is_some() {
+                if self.shared.lock_h3().has_decoder_stream_bytes() {
+                    self.shared.flush_qpack_decoder().await?;
+                }
+                if let Some(frame) = self.pending_frame.take() {
+                    return Ok(Some(frame));
+                }
+            }
             if self.pending_blocked > 0 {
                 let unblocked = self.shared.wait_unblocked(self.stream_id).await.inspect_err(|_| self.release_stream_state())?;
                 self.pending_blocked -= 1;
@@ -2651,13 +2731,13 @@ impl QuinnH3RecvStream {
                                 let res = h3.feed_request_frame_parsed(self.stream_id, hdr.frame_type, payload, self.eof && total == self.buf.len()).map(|ev| map_h3_event(ev, &h3));
                                 (res, h3.has_decoder_stream_bytes())
                             };
-                            if has_dec_bytes {
-                                self.shared.flush_qpack_decoder().await?;
-                            }
                             self.buf.consume(total);
                             match step.map_err(|err| self.handle_h3_error(err))? {
                                 Some(QuinnH3StreamFrame::Blocked) => {
                                     self.pending_blocked += 1;
+                                    if has_dec_bytes {
+                                        self.shared.flush_qpack_decoder().await?;
+                                    }
                                     continue;
                                 }
                                 Some(frame) => {
@@ -2665,9 +2745,19 @@ impl QuinnH3RecvStream {
                                     if matches!(frame, QuinnH3StreamFrame::ResponseHeaders(_)) {
                                         self.shared.wt_session_notify.notify_waiters();
                                     }
+                                    if has_dec_bytes {
+                                        self.pending_frame = Some(frame);
+                                        self.shared.flush_qpack_decoder().await?;
+                                        return Ok(self.pending_frame.take());
+                                    }
                                     return Ok(Some(frame));
                                 }
-                                None => continue,
+                                None => {
+                                    if has_dec_bytes {
+                                        self.shared.flush_qpack_decoder().await?;
+                                    }
+                                    continue;
+                                }
                             }
                         } else if self.eof {
                             return Err(self.handle_h3_error(H3Error::FrameError));
