@@ -869,3 +869,76 @@ fn brotli_small_wbits_large_shared_dict_and_deflate_reset_and_codec_body_flush_r
     assert!(gp.finished);
     assert_eq!(&plain[..gp.produced], b"hello sync flush body!");
 }
+
+#[cfg(feature = "alloc")]
+#[test]
+fn oneshot_u16_boundary_roundtrip_all_codecs() {
+    extern crate alloc;
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use marbhttp_body::codec::{BrotliDecoder, BrotliEncoder, CompressionLevel, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, StreamCodec, ZlibDecoder, ZlibEncoder, ZstdDecoder, ZstdEncoder};
+
+    fn oneshot_roundtrip<E: StreamCodec, D: StreamCodec>(mut enc: E, mut dec: D, input: &[u8]) {
+        let mut wire = vec![0u8; input.len() + 65_536];
+        let mut in_pos = 0usize;
+        let mut wire_len = 0usize;
+        loop {
+            let p = enc.process(&input[in_pos..], &mut wire[wire_len..], true).unwrap();
+            in_pos += p.consumed;
+            wire_len += p.produced;
+            if p.finished {
+                break;
+            }
+            if wire_len == wire.len() {
+                wire.resize(wire.len() * 2, 0);
+            }
+        }
+        assert_eq!(in_pos, input.len());
+
+        let mut plain = vec![0u8; input.len() + 64];
+        let mut w_pos = 0usize;
+        let mut out_len = 0usize;
+        loop {
+            let p = dec.process(&wire[w_pos..wire_len], &mut plain[out_len..], true).unwrap();
+            w_pos += p.consumed;
+            out_len += p.produced;
+            if p.finished {
+                break;
+            }
+        }
+        assert_eq!(w_pos, wire_len);
+        assert_eq!(&plain[..out_len], input);
+    }
+
+    fn build_boundary_payload(len: usize, seed_init: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len);
+        let mut seed = seed_init;
+        let phrase = b"marbhttp-oneshot-lz77-u16-boundary-pattern-0123456789abcdef\n";
+        while out.len() < len {
+            let rem = len - out.len();
+            if (out.len() / 256) % 3 == 0 {
+                let take = rem.min(phrase.len());
+                out.extend_from_slice(&phrase[..take]);
+            } else {
+                let take = rem.min(64);
+                for _ in 0..take {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    out.push((seed >> 33) as u8);
+                }
+            }
+        }
+        assert_eq!(out.len(), len);
+        out
+    }
+
+    for &len in &[65_534usize, 65_535, 65_536, 131_072] {
+        let payload = build_boundary_payload(len, 0xD1B5_4A32_D192_ED03 ^ (len as u64));
+        for &level in &[CompressionLevel::Fast, CompressionLevel::Default, CompressionLevel::None] {
+            oneshot_roundtrip(DeflateEncoder::with_level(level), DeflateDecoder::new(), &payload);
+            oneshot_roundtrip(GzipEncoder::with_level(level), GzipDecoder::new(), &payload);
+            oneshot_roundtrip(ZlibEncoder::with_level(level), ZlibDecoder::new(), &payload);
+            oneshot_roundtrip(ZstdEncoder::with_level(level), ZstdDecoder::new(), &payload);
+            oneshot_roundtrip(BrotliEncoder::with_level(level), BrotliDecoder::new(), &payload);
+        }
+    }
+}

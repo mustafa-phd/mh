@@ -924,28 +924,40 @@ fn match_len_u64(buf: &[u8], a: usize, b: usize, initial: usize, max_len: usize)
 }
 
 #[cfg(feature = "alloc")]
+const ONESHOT_LZ77_MAX_U16_LEN: usize = (u16::MAX as usize) - 1;
+
+#[cfg(feature = "alloc")]
+struct OneshotLz77State {
+    pos: usize,
+    anchor: usize,
+    r0: usize,
+    matched_bytes: usize,
+}
+
+#[cfg(feature = "alloc")]
 #[inline(always)]
-pub(crate) fn oneshot_lz77_scan<const MAX_MISS_SHIFT: usize, const CHECK_REP0: bool>(input: &[u8], initial_rep0: usize, mut on_match: impl FnMut(usize, usize, usize, usize) -> usize) -> (usize, usize) {
-    // Compact 2 KiB stack hash table avoids allocating large streaming hash chains on fresh oneshot calls.
-    let mut htab = [0u16; 1024];
-    let (mut pos, mut anchor, mut misses, mut matched_bytes) = (0usize, 0usize, 0usize, 0usize);
-    let mut r0 = initial_rep0;
+fn oneshot_lz77_scan_window<const MAX_MISS_SHIFT: usize, const CHECK_REP0: bool>(
+    input: &[u8], base: usize, scan_end: usize, st: &mut OneshotLz77State, htab: &mut [u16; 1024], on_match: &mut impl FnMut(usize, usize, usize, usize) -> usize,
+) {
     let end = input.len();
-    while pos + 4 <= end {
+    let mut misses = 0usize;
+    while st.pos < scan_end && st.pos + 4 <= end {
+        let pos = st.pos;
         let v = u32::from_le_bytes([input[pos], input[pos + 1], input[pos + 2], input[pos + 3]]);
         let h = (v.wrapping_mul(0x1e35_a7bd) >> 22) as usize;
         let prev_slot = htab[h];
-        htab[h] = (pos + 1) as u16;
+        let rel = pos - base;
+        htab[h] = (rel + 1) as u16;
 
         let mut best = (0usize, 0usize);
-        if CHECK_REP0 && r0 > 0 && pos >= r0 {
-            let rp = pos - r0;
+        if CHECK_REP0 && st.r0 > 0 && pos >= st.r0 {
+            let rp = pos - st.r0;
             if input[rp] == input[pos] && input[rp + 1] == input[pos + 1] && input[rp + 2] == input[pos + 2] {
-                best = (match_len_u64(input, rp, pos, 3, end - pos), r0);
+                best = (match_len_u64(input, rp, pos, 3, end - pos), st.r0);
             }
         }
         if best.0 < 32 && prev_slot != 0 {
-            let cp = usize::from(prev_slot - 1);
+            let cp = base + usize::from(prev_slot - 1);
             let dist = pos - cp;
             if dist > 0 && input[cp] == input[pos] && input[cp + 1] == input[pos + 1] && input[cp + 2] == input[pos + 2] && input[cp + 3] == input[pos + 3] {
                 let ml = match_len_u64(input, cp, pos, 4, end - pos);
@@ -955,22 +967,50 @@ pub(crate) fn oneshot_lz77_scan<const MAX_MISS_SHIFT: usize, const CHECK_REP0: b
             }
         }
         let (best_len, best_dist) = best;
-        if best_len >= 4 || (CHECK_REP0 && best_len >= 3 && best_dist == r0) {
+        if best_len >= 4 || (CHECK_REP0 && best_len >= 3 && best_dist == st.r0) {
             misses = 0;
-            matched_bytes += best_len;
-            r0 = on_match(anchor, pos, best_len, best_dist);
+            st.matched_bytes += best_len;
+            st.r0 = on_match(st.anchor, pos, best_len, best_dist);
             if pos + 2 + 4 <= end {
                 let v1 = u32::from_le_bytes([input[pos + 1], input[pos + 2], input[pos + 3], input[pos + 4]]);
-                htab[(v1.wrapping_mul(0x1e35_a7bd) >> 22) as usize] = (pos + 2) as u16;
+                htab[(v1.wrapping_mul(0x1e35_a7bd) >> 22) as usize] = (rel + 2) as u16;
             }
-            pos += best_len;
-            anchor = pos;
+            st.pos = pos + best_len;
+            st.anchor = st.pos;
         } else {
             misses += 1;
-            pos += 1 + (misses >> 5).min(MAX_MISS_SHIFT);
+            st.pos = pos + 1 + (misses >> 5).min(MAX_MISS_SHIFT);
         }
     }
-    (anchor, matched_bytes)
+}
+
+#[cfg(feature = "alloc")]
+#[cold]
+#[inline(never)]
+fn oneshot_lz77_scan_chunked<const MAX_MISS_SHIFT: usize, const CHECK_REP0: bool>(input: &[u8], initial_rep0: usize, mut on_match: impl FnMut(usize, usize, usize, usize) -> usize) -> (usize, usize) {
+    let mut htab = [0u16; 1024];
+    let mut st = OneshotLz77State { pos: 0, anchor: 0, r0: initial_rep0, matched_bytes: 0 };
+    let end = input.len();
+    while st.pos + 4 <= end {
+        let base = st.pos;
+        let scan_end = base.saturating_add(ONESHOT_LZ77_MAX_U16_LEN).min(end);
+        htab.fill(0);
+        oneshot_lz77_scan_window::<MAX_MISS_SHIFT, CHECK_REP0>(input, base, scan_end, &mut st, &mut htab, &mut on_match);
+    }
+    (st.anchor, st.matched_bytes)
+}
+
+#[cfg(feature = "alloc")]
+#[inline(always)]
+pub(crate) fn oneshot_lz77_scan<const MAX_MISS_SHIFT: usize, const CHECK_REP0: bool>(input: &[u8], initial_rep0: usize, mut on_match: impl FnMut(usize, usize, usize, usize) -> usize) -> (usize, usize) {
+    if input.len() > ONESHOT_LZ77_MAX_U16_LEN {
+        return oneshot_lz77_scan_chunked::<MAX_MISS_SHIFT, CHECK_REP0>(input, initial_rep0, on_match);
+    }
+    // Compact 2 KiB stack hash table avoids allocating large streaming hash chains on fresh oneshot calls.
+    let mut htab = [0u16; 1024];
+    let mut st = OneshotLz77State { pos: 0, anchor: 0, r0: initial_rep0, matched_bytes: 0 };
+    oneshot_lz77_scan_window::<MAX_MISS_SHIFT, CHECK_REP0>(input, 0, input.len(), &mut st, &mut htab, &mut on_match);
+    (st.anchor, st.matched_bytes)
 }
 
 #[cfg(feature = "alloc")]
