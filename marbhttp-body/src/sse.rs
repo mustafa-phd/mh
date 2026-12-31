@@ -1451,6 +1451,28 @@ impl<B: crate::Body, D: SseStreamDecoder> BodySse<B, D> {
             }
             self.cur_pos = 0;
         }
+        if !self.buf.is_empty()
+            && let Some(cur) = self.current.take()
+        {
+            let rem = &cur.as_ref()[self.cur_pos..];
+            if !rem.is_empty() {
+                if self.buf.len() >= cap {
+                    self.current = Some(cur);
+                    return Err(BodySseError::Sse(SE::LineTooLong));
+                }
+                let room = cap - self.buf.len();
+                if rem.len() <= room {
+                    self.buf.extend_from_slice(rem);
+                    self.cur_pos = 0;
+                } else {
+                    self.buf.extend_from_slice(&rem[..room]);
+                    self.cur_pos += room;
+                    self.current = Some(cur);
+                }
+                return Ok(true);
+            }
+            self.cur_pos = 0;
+        }
         if self.buf.len() >= cap {
             return Err(BodySseError::Sse(SE::LineTooLong));
         }
