@@ -54,19 +54,26 @@ impl From<SfvError> for ClientCertError {
         }
     }
 }
-#[inline]
-fn validate_cert_b64(b64: &[u8]) -> Result<(), ClientCertError> {
-    ensure!(!b64.is_empty(), ClientCertError::Empty);
-    ensure!(base64::is_valid_standard(b64, false), ClientCertError::InvalidBase64);
-    Ok(())
+#[inline(always)]
+const fn der_byte_seq_len(der_len: usize) -> usize {
+    der_len.div_ceil(3).saturating_mul(4).saturating_add(2)
 }
 #[inline]
 fn write_der_byte_seq(der: &[u8], out: &mut dyn ByteSink) -> Result<(), ClientCertError> {
     ensure!(!der.is_empty(), ClientCertError::Empty);
+    let total = der_byte_seq_len(der.len());
+    if !out.claim_is_zero_fill()
+        && let Some(dst) = out.try_claim_slice(total)
+    {
+        dst[0] = b':';
+        let n = base64::encode_standard(der, &mut dst[1..total - 1]);
+        dst[1 + n] = b':';
+        return Ok(());
+    }
     out.try_push(b':')?;
-    let (mut chunk_buf, mut rest) = ([0u8; 64], der);
+    let (mut chunk_buf, mut rest) = ([0u8; 512], der);
     while !rest.is_empty() {
-        let (head, tail) = rest.split_at(rest.len().min(48));
+        let (head, tail) = rest.split_at(rest.len().min(384));
         let n = base64::encode_standard(head, &mut chunk_buf);
         out.try_extend_from_slice(&chunk_buf[..n])?;
         rest = tail;
@@ -84,7 +91,7 @@ impl<'a> ClientCert<'a> {
         let s = trim_ows(input);
         ensure!(!s.is_empty(), ClientCertError::Empty);
         let b64 = sfv::parse_item(s)?.bare.as_byte_seq().ok_or(ClientCertError::InvalidSyntax)?;
-        validate_cert_b64(b64)?;
+        ensure!(!b64.is_empty(), ClientCertError::Empty);
         Ok(Self { raw_b64: b64 })
     }
     /// Returns the validated Base64 payload slice (without the surrounding `:` delimiters).
@@ -105,9 +112,16 @@ impl<'a> ClientCert<'a> {
             out.reserve(expected);
         }
         write_atomic(out, |s| {
-            let (mut rest, mut tmp) = (self.raw_b64, [0u8; 48]);
+            if !s.claim_is_zero_fill()
+                && let Some(dst) = s.try_claim_slice(expected)
+            {
+                let (n, err) = base64::decode_standard_ct(self.raw_b64, dst).ok_or(ClientCertError::InvalidBase64)?;
+                ensure!(err == 0 && n == expected, ClientCertError::InvalidBase64);
+                return Ok(());
+            }
+            let (mut rest, mut tmp) = (self.raw_b64, [0u8; 384]);
             while !rest.is_empty() {
-                let (head, tail) = rest.split_at(rest.len().min(64));
+                let (head, tail) = rest.split_at(rest.len().min(512));
                 let (n, err) = base64::decode_standard_ct(head, &mut tmp).ok_or(ClientCertError::InvalidBase64)?;
                 ensure!(err == 0, ClientCertError::InvalidBase64);
                 s.try_extend_from_slice(&tmp[..n])?;
@@ -136,6 +150,9 @@ impl<'a> ClientCert<'a> {
 }
 #[inline(never)]
 fn encode_client_cert_dyn(der: &[u8], out: &mut dyn ByteSink) -> Result<usize, ClientCertError> {
+    if out.is_unbounded() && !der.is_empty() {
+        out.reserve(der_byte_seq_len(der.len()));
+    }
     write_atomic(out, |s| write_der_byte_seq(der, s))
 }
 /// Transactionally Base64-encodes a raw DER certificate as an RFC 9440 `Client-Cert` header value (`:<base64>:`).
@@ -159,7 +176,10 @@ impl<'a> Iterator for ClientCertChainIter<'a> {
         let Some(b64) = member.as_bare().and_then(BareItem::as_byte_seq) else {
             return Some(Err(ClientCertError::InvalidSyntax));
         };
-        Some(validate_cert_b64(b64).map(|()| ClientCert { raw_b64: b64 }))
+        if b64.is_empty() {
+            return Some(Err(ClientCertError::Empty));
+        }
+        Some(Ok(ClientCert { raw_b64: b64 }))
     }
 }
 impl core::iter::FusedIterator for ClientCertChainIter<'_> {}
@@ -200,7 +220,7 @@ impl<'a> ClientCertChain<'a> {
     /// Returns a zero-copy iterator over all [`ClientCert`] entries in the chain.
     #[inline]
     pub const fn iter(&self) -> ClientCertChainIter<'a> {
-        ClientCertChainIter { inner: sfv::parse_list(self.raw) }
+        ClientCertChainIter { inner: sfv::parse_list_trusted(self.raw) }
     }
     /// Transactionally encodes this validated `Client-Cert-Chain` header into `out`.
     #[inline]
@@ -215,6 +235,13 @@ crate::typed::impl_typed_headers! {
 #[inline(never)]
 fn encode_client_cert_chain_dyn(chain_der: &[&[u8]], out: &mut dyn ByteSink) -> Result<usize, ClientCertError> {
     ensure!(!chain_der.is_empty(), ClientCertError::Empty);
+    if out.is_unbounded() {
+        let mut total = chain_der.len().saturating_sub(1).saturating_mul(2);
+        for &der in chain_der {
+            total = total.saturating_add(der_byte_seq_len(der.len()));
+        }
+        out.reserve(total);
+    }
     write_atomic(out, |s| write_separated(s, chain_der.iter().copied(), b", ", write_der_byte_seq))
 }
 /// Transactionally Base64-encodes a slice of raw DER certificates as an RFC 9440 `Client-Cert-Chain` header value.

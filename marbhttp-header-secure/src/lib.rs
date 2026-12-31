@@ -1572,10 +1572,6 @@ impl<'a> StreamCursor<'a> {
     }
 }
 #[inline(always)]
-const fn swar_bad_alnum4(w: u32) -> u32 {
-    (w | (swar_out4(w | 0x2020_2020, b'a', b'z') & swar_out4(w, b'0', b'9') & !_swar::word_has_mask4(w, b'-'))) & 0x8080_8080
-}
-#[inline(always)]
 pub(crate) fn bad_alnum(c: &[u8; 16]) -> [u8; 16] {
     map_bytes(c, |b| (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'0').saturating_sub(9)).min(b ^ b'-'))
 }
@@ -1782,101 +1778,42 @@ pub(crate) fn reject_if_forbidden_underscore(name: &[u8], strict_no_underscores:
     ensure!(!(strict_no_underscores || matches_obfuscated_header(name, OBF_FRAMING)), SecureError::UnderscoreInHeaderName);
     Ok(())
 }
-#[cfg(not(target_feature = "avx2"))]
 #[inline(always)]
-fn max_sub_lo_16<const LO: u8>(mut a: [u8; 16], c: &[u8; 16]) -> [u8; 16] {
-    for i in 0..16 {
-        a[i] = a[i].max(c[i].wrapping_sub(LO));
+const fn swar_bad_ascii_range8<const LO: u8, const SPAN: u8>(w: u64) -> u64 {
+    let lo8 = (LO as u64) * 0x0101_0101_0101_0101;
+    let hi8 = (0x7fu8.wrapping_sub(LO.wrapping_add(SPAN)) as u64) * 0x0101_0101_0101_0101;
+    (w | w.wrapping_sub(lo8) | w.wrapping_add(hi8)) & 0x8080_8080_8080_8080
+}
+#[inline(always)]
+fn chunk32_pair_in_range<const LO: u8, const SPAN: u8>(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut bad = [0u8; 32];
+    for i in 0..32 {
+        bad[i] = a[i].wrapping_sub(LO).max(b[i].wrapping_sub(LO)).saturating_sub(SPAN);
     }
-    a
+    let mut any = 0u8;
+    for &x in &bad {
+        any |= x;
+    }
+    any == 0
 }
 #[inline(never)]
 fn is_all_ascii_range_gt64<const LO: u8, const SPAN: u8>(value: &[u8]) -> bool {
-    #[cfg(target_feature = "avx2")]
-    {
-        #[inline(always)]
-        fn max_sub_lo_32<const LO: u8>(mut a: [u8; 32], c: &[u8; 32]) -> [u8; 32] {
-            for i in 0..32 {
-                a[i] = a[i].max(c[i].wrapping_sub(LO));
-            }
-            a
+    let (chunks, rem) = value.as_chunks::<64>();
+    for ch in chunks {
+        if let (Some(c0), Some(c1)) = (ch.first_chunk::<32>(), ch.last_chunk::<32>())
+            && !chunk32_pair_in_range::<LO, SPAN>(c0, c1)
+        {
+            return false;
         }
-        #[inline(always)]
-        fn is_zero_32(acc: [u8; 32]) -> bool {
-            let mut any = 0u8;
-            for &b in &acc {
-                any |= b;
-            }
-            any == 0
-        }
-        let (mut a0, mut a1, (chunks, rem)) = ([0u8; 32], [0u8; 32], value.as_chunks::<64>());
-        for ch in chunks {
-            if let (Some(c0), Some(c1)) = (ch.first_chunk::<32>(), ch.last_chunk::<32>()) {
-                a0 = max_sub_lo_32::<LO>(a0, c0);
-                a1 = max_sub_lo_32::<LO>(a1, c1);
-            }
-        }
-        if let Some(r0) = rem.first_chunk::<32>() {
-            a0 = max_sub_lo_32::<LO>(a0, r0);
-        }
-        if let Some(tail) = value.last_chunk::<32>() {
-            a1 = max_sub_lo_32::<LO>(a1, tail);
-        }
-        let mut bad = [0u8; 32];
-        for i in 0..32 {
-            bad[i] = a0[i].max(a1[i]).saturating_sub(SPAN);
-        }
-        is_zero_32(bad)
     }
-    #[cfg(not(target_feature = "avx2"))]
-    {
-        let l = value.len();
-        let (mut a0, mut a1, (chunks, rem)) = ([0u8; 16], [0u8; 16], value.as_chunks::<64>());
-        for ch in chunks {
-            a0 = max_sub_lo_16::<LO>(a0, chunk16(ch, 0));
-            a1 = max_sub_lo_16::<LO>(a1, chunk16(ch, 16));
-            a0 = max_sub_lo_16::<LO>(a0, chunk16(ch, 32));
-            a1 = max_sub_lo_16::<LO>(a1, chunk16(ch, 48));
-        }
-        if rem.len() > 32 {
-            a0 = max_sub_lo_16::<LO>(a0, chunk16(rem, 0));
-            a1 = max_sub_lo_16::<LO>(a1, chunk16(rem, 16));
-        }
-        a0 = max_sub_lo_16::<LO>(a0, chunk16(value, l - 32));
-        a1 = max_sub_lo_16::<LO>(a1, chunk16(value, l - 16));
-        let mut bad = [0u8; 16];
-        for i in 0..16 {
-            bad[i] = a0[i].max(a1[i]).saturating_sub(SPAN);
-        }
-        !is_nonzero16(bad)
+    if rem.is_empty() {
+        return true;
     }
-}
-#[inline(always)]
-fn is_all_ascii_range_32_64<const LO: u8, const SPAN: u8>(value: &[u8]) -> bool {
-    #[cfg(target_feature = "avx2")]
-    {
-        if let (Some(f), Some(t)) = (value.first_chunk::<32>(), value.last_chunk::<32>()) {
-            let mut acc = [0u8; 32];
-            for i in 0..32 {
-                acc[i] = f[i].wrapping_sub(LO).max(t[i].wrapping_sub(LO)).saturating_sub(SPAN);
-            }
-            let mut any = 0u8;
-            for &b in &acc {
-                any |= b;
-            }
-            return any == 0;
-        }
-        false
-    }
-    #[cfg(not(target_feature = "avx2"))]
-    {
-        let l = value.len();
-        let (a0, a1, b0, b1) = (chunk16(value, 0), chunk16(value, 16), chunk16(value, l - 32), chunk16(value, l - 16));
-        let mut bad = [0u8; 16];
-        for i in 0..16 {
-            bad[i] = a0[i].wrapping_sub(LO).max(a1[i].wrapping_sub(LO)).max(b0[i].wrapping_sub(LO)).max(b1[i].wrapping_sub(LO)).saturating_sub(SPAN);
-        }
-        !is_nonzero16(bad)
+    let tail = value.last_chunk::<32>();
+    match (rem.first_chunk::<32>(), tail) {
+        (Some(r0), Some(t)) => chunk32_pair_in_range::<LO, SPAN>(r0, t),
+        (None, Some(t)) => chunk32_pair_in_range::<LO, SPAN>(t, t),
+        _ => false,
     }
 }
 #[inline(always)]
@@ -1884,8 +1821,8 @@ pub(crate) fn is_all_ascii_range<const LO: u8, const SPAN: u8>(value: &[u8]) -> 
     let l = value.len();
     if l > 64 {
         is_all_ascii_range_gt64::<LO, SPAN>(value)
-    } else if l >= 32 {
-        is_all_ascii_range_32_64::<LO, SPAN>(value)
+    } else if let (Some(f), Some(t)) = (value.first_chunk::<32>(), value.last_chunk::<32>()) {
+        chunk32_pair_in_range::<LO, SPAN>(f, t)
     } else if l >= 16 {
         let (a, b, mut bad) = (chunk16(value, 0), chunk16(value, l - 16), [0u8; 16]);
         for i in 0..16 {
@@ -1893,13 +1830,12 @@ pub(crate) fn is_all_ascii_range<const LO: u8, const SPAN: u8>(value: &[u8]) -> 
         }
         !is_nonzero16(bad)
     } else if l >= 8 {
-        let lo8 = (LO as u64) * 0x0101_0101_0101_0101;
-        let (w0, w1) = (read_le_u64(value, 0), read_le_u64(value, l - 8));
-        (((w0 | w0.wrapping_sub(lo8) | w0.wrapping_add(0x0101_0101_0101_0101)) | (w1 | w1.wrapping_sub(lo8) | w1.wrapping_add(0x0101_0101_0101_0101))) & 0x8080_8080_8080_8080) == 0
+        (swar_bad_ascii_range8::<LO, SPAN>(read_le_u64(value, 0)) | swar_bad_ascii_range8::<LO, SPAN>(read_le_u64(value, l - 8))) == 0
     } else if l >= 4 {
         let lo4 = (LO as u32) * 0x0101_0101;
+        let hi4 = (0x7fu8.wrapping_sub(LO.wrapping_add(SPAN)) as u32) * 0x0101_0101;
         let (w0, w1) = (read_le_u32(value, 0), read_le_u32(value, l - 4));
-        (((w0 | w0.wrapping_sub(lo4) | w0.wrapping_add(0x0101_0101)) | (w1 | w1.wrapping_sub(lo4) | w1.wrapping_add(0x0101_0101))) & 0x8080_8080) == 0
+        (((w0 | w0.wrapping_sub(lo4) | w0.wrapping_add(hi4)) | (w1 | w1.wrapping_sub(lo4) | w1.wrapping_add(hi4))) & 0x8080_8080) == 0
     } else {
         value.iter().fold(0u8, |a, &b| a | b.wrapping_sub(LO).saturating_sub(SPAN)) == 0
     }
@@ -1928,50 +1864,31 @@ fn value_uri_ref_free_slow(value: &[u8]) -> bool {
 pub(crate) fn value_uri_ref_free(value: &[u8]) -> bool {
     is_all_ascii_range::<0x21, 0x5d>(value) || value_uri_ref_free_slow(value)
 }
-#[inline]
+#[inline(always)]
+fn chunk32_pair_relaxed_free(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut bad = 0u8;
+    for i in 0..32 {
+        let (x, y) = (a[i], b[i]);
+        bad |= u8::from(x == 0 || x == b'\r' || x == b'\n' || y == 0 || y == b'\r' || y == b'\n');
+    }
+    bad == 0
+}
+#[inline(never)]
 fn value_relaxed_free_ge32(value: &[u8]) -> bool {
-    #[cfg(target_feature = "avx2")]
-    {
-        #[inline(always)]
-        fn or_bad_relaxed_32(mut a: [u8; 32], c: &[u8; 32]) -> [u8; 32] {
-            for i in 0..32 {
-                let b = c[i];
-                a[i] |= u8::from(b == 0) | u8::from(b == b'\r') | u8::from(b == b'\n');
-            }
-            a
+    let (chunks, rem) = value.as_chunks::<64>();
+    for ch in chunks {
+        if let (Some(c0), Some(c1)) = (ch.first_chunk::<32>(), ch.last_chunk::<32>())
+            && !chunk32_pair_relaxed_free(c0, c1)
+        {
+            return false;
         }
-        let (mut a0, mut a1, (chunks, rem)) = ([0u8; 32], [0u8; 32], value.as_chunks::<64>());
-        for ch in chunks {
-            if let (Some(c0), Some(c1)) = (ch.first_chunk::<32>(), ch.last_chunk::<32>()) {
-                a0 = or_bad_relaxed_32(a0, c0);
-                a1 = or_bad_relaxed_32(a1, c1);
-            }
-        }
-        if let Some(r0) = rem.first_chunk::<32>() {
-            a0 = or_bad_relaxed_32(a0, r0);
-        }
-        if let Some(tail) = value.last_chunk::<32>() {
-            a1 = or_bad_relaxed_32(a1, tail);
-        }
-        let mut any = 0u8;
-        for i in 0..32 {
-            any |= a0[i] | a1[i];
-        }
-        any == 0
     }
-    #[cfg(not(target_feature = "avx2"))]
+    if !rem.is_empty()
+        && let (Some(a), Some(b)) = (rem.first_chunk::<32>().or_else(|| value.last_chunk::<32>()), value.last_chunk::<32>())
     {
-        let (mut a0, mut a1, (chunks, rem)) = ([0u8; 16], [0u8; 16], value.as_chunks::<32>());
-        for ch in chunks {
-            a0 = or16(a0, bad_relaxed(chunk16(ch, 0)));
-            a1 = or16(a1, bad_relaxed(chunk16(ch, 16)));
-        }
-        if !rem.is_empty() {
-            a0 = or16(a0, bad_relaxed(chunk16(value, value.len() - 32)));
-            a1 = or16(a1, bad_relaxed(chunk16(value, value.len() - 16)));
-        }
-        !is_nonzero16(or16(a0, a1))
+        return chunk32_pair_relaxed_free(a, b);
     }
+    true
 }
 /// True when `value` contains no NUL (`0x00`), CR (`\r`), or LF (`\n`) bytes (SIMD/SWAR).
 #[inline(always)]
@@ -1992,12 +1909,14 @@ pub(crate) fn value_relaxed_free(value: &[u8]) -> bool {
     }
 }
 #[inline(always)]
-const fn swar_bad_lower_alnum8(w: u64) -> u64 {
-    (w | (_swar::swar_out8(w, b'a', b'z') & _swar::swar_out8(w, b'0', b'9') & !_swar::word_has_mask(w, b'-'))) & 0x8080_8080_8080_8080
+const fn swar_bad_alnum8_case<const LOWER_ONLY: bool>(w: u64) -> u64 {
+    let alpha = if LOWER_ONLY { w } else { w | _swar::LOWER };
+    (w | (swar_out8(alpha, b'a', b'z') & swar_out8(w, b'0', b'9') & !_swar::word_has_mask(w, b'-'))) & 0x8080_8080_8080_8080
 }
 #[inline(always)]
-const fn swar_bad_lower_alnum4(w: u32) -> u32 {
-    (w | (swar_out4(w, b'a', b'z') & swar_out4(w, b'0', b'9') & !_swar::word_has_mask4(w, b'-'))) & 0x8080_8080
+const fn swar_bad_alnum4_case<const LOWER_ONLY: bool>(w: u32) -> u32 {
+    let alpha = if LOWER_ONLY { w } else { w | 0x2020_2020 };
+    (w | (swar_out4(alpha, b'a', b'z') & swar_out4(w, b'0', b'9') & !_swar::word_has_mask4(w, b'-'))) & 0x8080_8080
 }
 #[inline(always)]
 fn bad_lower_alnum16(c: &[u8; 16]) -> [u8; 16] {
@@ -2014,30 +1933,16 @@ pub(crate) fn is_alnum_dash_fast<const LOWER_ONLY: bool>(n: &[u8]) -> bool {
     if l >= 16 {
         scan_all_16(n, if LOWER_ONLY { bad_lower_alnum16 } else { bad_alnum })
     } else if l >= 8 {
-        let (a, b) = (read_le_u64(n, 0), read_le_u64(n, l - 8));
-        if LOWER_ONLY {
-            (swar_bad_lower_alnum8(a) | swar_bad_lower_alnum8(b)) == 0
-        } else {
-            (swar_bad_alnum8(a) | swar_bad_alnum8(b)) == 0
-        }
+        (swar_bad_alnum8_case::<LOWER_ONLY>(read_le_u64(n, 0)) | swar_bad_alnum8_case::<LOWER_ONLY>(read_le_u64(n, l - 8))) == 0
     } else if l >= 4 {
-        let (a, b) = (read_le_u32(n, 0), read_le_u32(n, l - 4));
-        if LOWER_ONLY {
-            (swar_bad_lower_alnum4(a) | swar_bad_lower_alnum4(b)) == 0
-        } else {
-            (swar_bad_alnum4(a) | swar_bad_alnum4(b)) == 0
-        }
+        (swar_bad_alnum4_case::<LOWER_ONLY>(read_le_u32(n, 0)) | swar_bad_alnum4_case::<LOWER_ONLY>(read_le_u32(n, l - 4))) == 0
     } else if l > 0 {
         let w = match l {
             1 => (n[0] as u32) | 0x6161_6100,
             2 => (read_le_u16(n, 0) as u32) | 0x6161_0000,
             _ => (read_le_u16(n, 0) as u32) | ((n[2] as u32) << 16) | 0x6100_0000,
         };
-        if LOWER_ONLY {
-            swar_bad_lower_alnum4(w) == 0
-        } else {
-            swar_bad_alnum4(w) == 0
-        }
+        swar_bad_alnum4_case::<LOWER_ONLY>(w) == 0
     } else {
         false
     }
