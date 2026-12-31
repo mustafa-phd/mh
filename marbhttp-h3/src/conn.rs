@@ -1547,9 +1547,15 @@ impl H3Connection {
         static DEFAULT_POLICY: crate::webtransport::H3OriginPolicy = crate::webtransport::H3OriginPolicy::SameOrigin;
         self.ext.as_deref().map_or(&DEFAULT_POLICY, |e| &e.wt_origin_policy)
     }
+    #[inline]
+    fn ensure_no_unsafe_zero_rtt(&self) -> Result<(), H3Error> {
+        bail_if!(self.lifecycle.app_data_level() == Some(EncryptionLevel::ZeroRtt) && self.lifecycle.zero_rtt_policy() != ZeroRttPolicy::AllowAll, H3Error::ZeroRttReplayRejected);
+        Ok(())
+    }
     #[doc = "Decodes an incoming RFC 9297 HTTP/3 Datagram, returning [`H3Event::Datagram`]."]
     pub fn feed_datagram<'a>(&self, buf: &'a [u8]) -> Result<H3Event<'a>, H3Error> {
         self.ensure_app_data()?;
+        self.ensure_no_unsafe_zero_rtt()?;
         bail_if!(!self.h3_datagram_enabled(), H3Error::SettingsError);
         let (stream_id, payload) = decode_h3_datagram(buf)?;
         bail_if!(!self.is_active_datagram_stream(stream_id), H3Error::RequestRejected);
@@ -1666,8 +1672,12 @@ impl H3Connection {
         proto == crate::webtransport::PROTOCOL_WEBTRANSPORT || proto == b"webtransport-h3"
     }
     #[inline]
-    fn is_capsule_protocol(proto: &[u8], has_capsule_hdr: bool) -> bool {
-        has_capsule_hdr || Self::is_wt_protocol(proto) || proto == b"connect-udp" || proto == b"connect-ip"
+    fn is_capsule_protocol(proto: &[u8], has_capsule_hdr: bool, wt_enabled: bool) -> bool {
+        if Self::is_wt_protocol(proto) {
+            wt_enabled
+        } else {
+            has_capsule_hdr || proto == b"connect-udp" || proto == b"connect-ip"
+        }
     }
     #[inline]
     const fn effective_wt_max_sessions(&self) -> u64 {
@@ -1731,36 +1741,42 @@ impl H3Connection {
     }
     #[cfg(feature = "quinn")]
     #[inline]
-    pub(crate) fn maybe_replenish_wt_local_data(&mut self, session_id: u64) -> Option<u64> {
-        let window = self.config.wt_initial_max_data;
+    pub(crate) fn maybe_replenish_wt_local(&mut self, session_id: u64, metric: WtFcMetric) -> Option<u64> {
+        let window = match metric {
+            WtFcMetric::Data => self.config.wt_initial_max_data,
+            WtFcMetric::Bidi => self.config.wt_initial_max_streams_bidi,
+            WtFcMetric::Uni => self.config.wt_initial_max_streams_uni,
+        };
         if window == 0 {
             return None;
         }
         let fc = self.ext.as_deref_mut()?.wt_flow_control.get_mut(session_id)?;
-        if !fc.is_local_data_enforced() {
+        let (enforced, cur, max) = match metric {
+            WtFcMetric::Data => (fc.is_local_data_enforced(), fc.local_data_recv, &mut fc.local_max_data),
+            WtFcMetric::Bidi => (fc.is_local_streams_bidi_enforced(), fc.local_streams_bidi_recv, &mut fc.local_max_streams_bidi),
+            WtFcMetric::Uni => (fc.is_local_streams_uni_enforced(), fc.local_streams_uni_recv, &mut fc.local_max_streams_uni),
+        };
+        if !enforced || max.saturating_sub(cur) > window / 2 {
             return None;
         }
-        let remaining = fc.local_max_data.saturating_sub(fc.local_data_recv);
-        if remaining <= window / 2 {
-            let next = fc.local_data_recv.saturating_add(window).min(MAX_VARINT);
-            if next > fc.local_max_data {
-                fc.local_max_data = next;
-                return Some(next);
-            }
-        }
-        None
+        let next = cur.saturating_add(window).min(MAX_VARINT);
+        (next > *max).then(|| {
+            *max = next;
+            next
+        })
     }
     #[cold]
     #[inline(never)]
     fn check_client_ext_connect(&self, stream_id: u64, proto: Option<&[u8]>, has_capsule_hdr: bool) -> Result<(bool, bool), H3Error> {
         let Some(proto) = proto else { return Ok((false, false)) };
-        if Self::is_wt_protocol(proto) && self.local_enable_webtransport() {
+        let wt_enabled = self.local_enable_webtransport();
+        if wt_enabled && Self::is_wt_protocol(proto) {
             let cap = usize::try_from(self.effective_wt_max_sessions()).unwrap_or(usize::MAX).min(self.metadata_cap());
             let (used, already) = self.ext.as_deref().map_or((0, false), |e| (e.wt_active_count().saturating_add(e.wt_pending_client_count()), e.wt_has_state(stream_id, WT_ST_ACTIVE | WT_ST_PENDING_CLIENT)));
             bail_if!(cap == 0 || (!already && used >= cap), H3Error::MaxConcurrentStreamsExceeded);
             return Ok((true, true));
         }
-        if Self::is_capsule_protocol(proto, has_capsule_hdr) {
+        if Self::is_capsule_protocol(proto, has_capsule_hdr, wt_enabled) {
             let cap = self.metadata_cap();
             bail_if!(self.ext.as_deref().is_some_and(|e| !e.wt_has_state(stream_id, WT_ST_EXT_CONNECT_PENDING) && e.ext_connect_pending_count() >= cap), H3Error::MaxConcurrentStreamsExceeded);
             return Ok((true, false));
@@ -2009,9 +2025,14 @@ impl H3Connection {
         Ok(())
     }
     #[inline]
-    pub(crate) fn bind_webtransport_uni_session(&mut self, stream_id: u64, session_id: u64) -> Result<(), H3Error> {
+    fn check_wt_inbound_prefix(&self, stream_id: u64, is_uni: bool) -> Result<(), H3Error> {
         self.ensure_app_data()?;
-        self.check_peer_stream_id(stream_id, true)?;
+        self.ensure_no_unsafe_zero_rtt()?;
+        self.check_peer_stream_id(stream_id, is_uni)
+    }
+    #[inline]
+    pub(crate) fn bind_webtransport_uni_session(&mut self, stream_id: u64, session_id: u64) -> Result<(), H3Error> {
+        self.check_wt_inbound_prefix(stream_id, true)?;
         bail_if!(self.ext.as_deref().is_some_and(|e| e.wt_uni_streams.contains_key(stream_id)), H3Error::IdError);
         bail_if!((session_id & 0x03) != 0 || !self.is_webtransport_session(session_id), H3Error::IdError);
         bail_if!(self.ext.as_deref().is_some_and(|e| e.wt_uni_streams.len() >= self.config.max_uni_streams), H3Error::MaxConcurrentStreamsExceeded);
@@ -2019,8 +2040,7 @@ impl H3Connection {
     }
     #[doc = "Binds a peer-initiated WebTransport unidirectional stream (`0x54`) by decoding its `session_id` VarInt and validating it against active sessions."]
     pub fn bind_webtransport_uni_stream(&mut self, stream_id: u64, buf: &[u8]) -> Result<(u64, usize), H3Error> {
-        self.ensure_app_data()?;
-        self.check_peer_stream_id(stream_id, true)?;
+        self.check_wt_inbound_prefix(stream_id, true)?;
         bail_if!(self.ext.as_deref().is_some_and(|e| e.wt_uni_streams.contains_key(stream_id)), H3Error::IdError);
         let (session_id, n) = decode_varint(buf)?;
         self.bind_webtransport_uni_session(stream_id, session_id)?;
@@ -2028,8 +2048,7 @@ impl H3Connection {
     }
     #[inline]
     pub(crate) fn bind_webtransport_bidi_session(&mut self, stream_id: u64, session_id: u64) -> Result<(), H3Error> {
-        self.ensure_app_data()?;
-        self.check_peer_stream_id(stream_id, false)?;
+        self.check_wt_inbound_prefix(stream_id, false)?;
         bail_if!(
             self.streams.has_active(stream_id)
                 || self.streams.has_blocked(stream_id)
@@ -2042,8 +2061,7 @@ impl H3Connection {
     }
     #[doc = "Decodes and binds a WebTransport bidirectional stream signal header (`0x41` + `session_id`), validating against active sessions."]
     pub fn feed_webtransport_bidi_header(&mut self, stream_id: u64, buf: &[u8]) -> Result<(u64, usize), H3Error> {
-        self.ensure_app_data()?;
-        self.check_peer_stream_id(stream_id, false)?;
+        self.check_wt_inbound_prefix(stream_id, false)?;
         let (session_id, n) = decode_webtransport_bidi_header(buf)?;
         self.bind_webtransport_bidi_session(stream_id, session_id)?;
         Ok((session_id, n))
@@ -3603,14 +3621,15 @@ impl H3Connection {
         let is_head = method.len() == 4 && method == b"HEAD";
         let is_connect_tunnel = method.len() == 7 && method == b"CONNECT";
         let proto = if is_connect_tunnel { head.protocol(scratch) } else { None };
+        let wt_enabled = self.local_enable_webtransport();
         if let Some(p) = proto {
             bail_if!(!self.config.enable_connect_protocol, H3Error::InvalidPseudoHeader);
-            if Self::is_wt_protocol(p) && self.local_enable_webtransport() {
+            if wt_enabled && Self::is_wt_protocol(p) {
                 crate::webtransport::validate_wt_origin_header(&head, scratch, self.wt_origin_policy())?;
             }
         }
-        let is_ext_connect = proto.is_some_and(|p| Self::is_capsule_protocol(p, scratch.has_capsule_protocol()));
-        let is_wt_connect = is_ext_connect && self.local_enable_webtransport() && proto.is_some_and(Self::is_wt_protocol);
+        let is_ext_connect = proto.is_some_and(|p| Self::is_capsule_protocol(p, scratch.has_capsule_protocol(), wt_enabled));
+        let is_wt_connect = is_ext_connect && wt_enabled && proto.is_some_and(Self::is_wt_protocol);
         let flags = u8::from(is_head) | (u8::from(is_connect_tunnel) << 1) | (u8::from(is_ext_connect) << 2) | (u8::from(is_wt_connect) << 3);
         Ok((head, priority, flags))
     }
