@@ -170,6 +170,8 @@ pub fn parse_uri_origin(raw: &[u8]) -> Result<UriOrigin<'_>, RedirectError> {
     ensure!(!auth_raw.is_empty(), RedirectError::InvalidUri);
     // Reject userinfo (`user:pass@host`) in redirect origin comparison to prevent credential confusion.
     ensure!(crate::_swar::find_byte_swar(auth_raw, b'@').is_none(), RedirectError::InvalidUri);
+    // Reject control bytes (including CR, LF, NUL, DEL) and ASCII space in the URI tail (path/query/fragment).
+    ensure!(!after[auth_end..].iter().any(|&b| b <= 0x20 || b == 0x7F), RedirectError::InvalidUri);
     let auth = uri::parse_authority_bytes(auth_raw).map_err(|_| RedirectError::InvalidUri)?;
     let host = auth.host.as_slice(auth_raw);
     let port = auth.port.or_else(|| default_port_for_scheme(scheme));

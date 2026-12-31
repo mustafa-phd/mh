@@ -165,7 +165,8 @@ models).
 - **Secure outbound encoders, `std::io` adapters, & bounded `alloc` collection**:
   - Compact encoders (recommended for default/hot-path usage, `<= 96B` chunked / `<= 104B` body / `<= 192B` resumable trailers): construct directly from `SecureBodyConfig` (`chunked_encoder`, `body_encoder`, `for_response`, `for_request`, `resumable_trailers`, and `std` `body_writer`) or with a borrowed O(1) `TrailerAllowlist` via `SecureAllowlistEncodePolicy` (`CompactSecureChunkedEncoder`, `CompactSecureBodyEncoder`, `CompactSecureBodyWriter` with `write_body`).
   - Owned-allowlist compatibility encoders: `SecureBodyEncoder` (`BodyEncoder`), `SecureChunkedEncoder` (`ChunkedEncoder`), `SecureEncodePolicy`, and `std`-gated `SecureBodyWriter` (`BodyWriter<W, SecureEncodePolicy>`, supporting `write_body`).
-  - Inbound O(1) `TrailerAllowlist` (`parse_trailer_header`, `SecureAllowlistConfig`, `validate_trailers_with_allowlist`).
+  - Inbound O(1) `TrailerAllowlist` (`parse_trailer_header`, `SecureAllowlistConfig`, `validate_trailers_with_allowlist`), sharing the compiled bitmask + seeded open-addressed table implementation from `marbhttp-header-secure`.
+  - **Streaming digest verification (`digest` module, re-exported at crate root)**: `constant_time_eq`, `DigestVerifier`, `VerifyDigestBody`, `DigestVerifyError`, `VerifyDigestBodyError`, and (`std`) `VerifyDigestReader`.
   - `std`-gated `SecureBodyReader` (`BodyReader<R, SecureBodyConfig, BUF>`), plus `BodyReader` / `BodyWriter` re-exports.
   - `alloc`-gated `CollectedBody`, `collect_secure_body_bounded`, `BoundedVecSink`, and `SecureSseEventDecoder`.
 - **Slow-body / trickle-read timeout guards** (`timeout` module, re-exported at crate root):
@@ -190,7 +191,8 @@ with identical security verdicts.
 ## Tests
 
 Integration suites live in `tests/body_trait.rs`, `tests/chunked.rs`,
-`tests/competitor_parity.rs`, `tests/multipart.rs`, `tests/sse_form.rs`, and
+`tests/competitor_parity.rs`, `tests/decompression_policy.rs`,
+`tests/digest_verify.rs`, `tests/multipart.rs`, `tests/sse_form.rs`, and
 `tests/streaming_secure.rs`, covering: `Body` trait
 integration and `write_body`, secure CL exact/short/over-limit, unified
 `SecureBodyDecoder` + `reset`, in-place secure chunked decoding,

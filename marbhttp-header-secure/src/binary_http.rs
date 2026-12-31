@@ -17,6 +17,7 @@ pub use crate::priority::ExtensiblePriority;
 pub use crate::sink::{as_dyn_sink, write_atomic, DynSinkRef};
 #[doc(hidden)]
 pub use crate::{unescape_quoted_to_sink, walk_quoted_chunks};
+pub use crate::{TrailerAllowlist, TrailerAllowlistError, MAX_CUSTOM_ALLOWLIST};
 
 use crate::{
     _swar, bad_val_fast, bail_if, chunk16, doc_enum, doc_struct, eq_ascii_ci_fast, eq_ascii_lower_const, host_valid, http1_status_prefix, impl_error_display, is_all_vchar_sp, is_connect_2xx, is_ctl_byte,
@@ -659,6 +660,9 @@ fn validate_request_pseudos_final(
 }
 #[inline(always)]
 fn all_prov_clean(prov: ValidationProvenance, start: usize, count: usize) -> bool {
+    if count == 0 {
+        return true;
+    }
     if start + count > 64 {
         return false;
     }
@@ -700,8 +704,12 @@ fn walk_reg_slow(
         bail_if!(b0 == b':', BinaryHttpError::InvalidPseudoHeader);
         let (is_sn, is_sv, is_nf) = pop_prov(static_masks, &mut vn, &mut vv, &mut nf);
         bail_if!(name.len() > cfg.max_name, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
-        if !is_sn && !lower_name_fast_ok(name) {
-            validate_name_slow(name, Some(cfg.strict_no_underscores))?;
+        if !is_sn {
+            if !lower_name_fast_ok(name) {
+                validate_name_slow(name, Some(cfg.strict_no_underscores))?;
+            }
+        } else if _swar::find_byte_swar(name, b'_').is_some() {
+            reject_if_forbidden_underscore(name, cfg.strict_no_underscores).map_err(BinaryHttpError::HeaderSecurity)?;
         }
         on_hdr(name, value, h.value, is_sv, is_nf)?;
     }
@@ -776,16 +784,20 @@ fn walk_clean_fast(headers: &[Header], buf: &[u8], cfg: &SecureConfig, len_mask:
     let (blen, mn, mv, mut bad) = (buf.len() as u64, cfg.max_name as u64, cfg.max_value as u64, false);
     for &h in headers {
         bad |= span_hdr_bad(h, blen, mn, mv);
-        let nl = h.name.len as usize;
+        if bad {
+            return Ok(false);
+        }
+        let (no, nl) = (h.name.off as usize, h.name.len as usize);
+        let name = &buf[no..no + nl];
+        if _swar::find_byte_swar(name, b'_').is_some() {
+            return Ok(false);
+        }
         if nl <= 14 && ((len_mask >> nl) & 1) != 0 {
-            if bad {
-                return Ok(false);
-            }
-            let (no, vo, vl) = (h.name.off as usize, h.value.off as usize, h.value.len as usize);
-            on_match(&buf[no..no + nl], &buf[vo..vo + vl], h.value)?;
+            let (vo, vl) = (h.value.off as usize, h.value.len as usize);
+            on_match(name, &buf[vo..vo + vl], h.value)?;
         }
     }
-    Ok(!bad)
+    Ok(true)
 }
 #[inline]
 fn validate_pseudo_method(value: &[u8], cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
@@ -982,7 +994,12 @@ fn validate_trailers_core(headers: &[Header], buf: &[u8], prov: ValidationProven
                 bad = true;
                 break;
             }
-            bail_if!(crate::is_forbidden_trailer_name(&buf[h.name.off as usize..h.name.off as usize + h.name.len as usize]), BinaryHttpError::ForbiddenHeader);
+            let name = &buf[h.name.off as usize..h.name.off as usize + h.name.len as usize];
+            if _swar::find_byte_swar(name, b'_').is_some() {
+                bad = true;
+                break;
+            }
+            bail_if!(crate::is_forbidden_trailer_name(name), BinaryHttpError::ForbiddenHeader);
         }
         if !bad {
             return Ok(());
@@ -1130,6 +1147,23 @@ pub fn validate_trailers_allowlist(headers: &[Header], buf: &[u8], allowed: &[&[
         Some(h) => Ok(Some(span_bytes(buf, h.name)?)),
         None => Ok(None),
     })
+}
+/// Validates that every trailer name in `trailers` is permitted by a precompiled O(1) [`TrailerAllowlist`] without rebuilding hash tables or allocating.
+#[inline]
+pub fn validate_trailer_allowlist_compiled<'a>(trailers: impl IntoIterator<Item = &'a [u8]>, allowlist: &TrailerAllowlist<'_>) -> Result<(), BinaryHttpError> {
+    for name in trailers {
+        bail_if!(!allowlist.contains(name), BinaryHttpError::ForbiddenHeader);
+    }
+    Ok(())
+}
+/// Validates that every decoded trailer [`Header`] name in `headers` (backed by `buf`) is permitted by a precompiled O(1) [`TrailerAllowlist`] without rebuilding hash tables or allocating.
+#[inline]
+pub fn validate_trailers_allowlist_compiled(headers: &[Header], buf: &[u8], allowlist: &TrailerAllowlist<'_>) -> Result<(), BinaryHttpError> {
+    for &h in headers {
+        let name = span_bytes(buf, h.name)?;
+        bail_if!(!allowlist.contains(name), BinaryHttpError::ForbiddenHeader);
+    }
+    Ok(())
 }
 doc_enum! { /// Header block kind validated by [`OutboundHeaderValidator`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum OutboundMode { Request => "HTTP/2 or HTTP/3 request header block (`:method`, `:scheme`, `:authority`, `:path`, optional `:protocol`, plus regular headers)."; Response => "HTTP/2 or HTTP/3 response header block (`:status` plus regular headers)."; Trailers => "HTTP/2 or HTTP/3 trailing header block (regular non-forbidden trailer headers only)."; } }

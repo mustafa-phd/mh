@@ -407,15 +407,6 @@ fn write_permissions_directive<S: ByteSink + ?Sized>(s: &mut S, emitted: bool, f
     Ok(())
 }
 
-#[inline(always)]
-fn hash_perm_key(k: &[u8]) -> usize {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &b in k {
-        h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
-    }
-    ((h ^ (h >> 32)) as usize) & 127
-}
-
 #[inline]
 fn validate_permissions_directives(directives: &[(&[u8], PermissionsAllowlist<'_>)]) -> Result<(), BrowserSecError> {
     ensure!(!directives.is_empty(), BrowserSecError::Empty);
@@ -436,52 +427,22 @@ fn validate_permissions_directives(directives: &[(&[u8], PermissionsAllowlist<'_
 #[inline]
 fn encode_permissions_policy<S: ByteSink + ?Sized>(directives: &[(&[u8], PermissionsAllowlist<'_>)], out: &mut S) -> Result<usize, BrowserSecError> {
     validate_permissions_directives(directives)?;
-    if directives.len() <= 64 {
-        const EMPTY: u8 = 0xFF;
-        let mut table = [EMPTY; 128];
-        let mut last_idx = [0u8; 64];
-        let mut is_first = 0u64;
-        for (idx, &(feat, _)) in directives.iter().enumerate() {
-            let mut slot = hash_perm_key(feat);
-            loop {
-                let cur = table[slot];
-                if cur == EMPTY {
-                    table[slot] = idx as u8;
-                    last_idx[idx] = idx as u8;
-                    is_first |= 1u64 << idx;
-                    break;
-                }
-                if directives[cur as usize].0 == feat {
-                    last_idx[cur as usize] = idx as u8;
-                    break;
-                }
-                slot = (slot + 1) & 127;
-            }
-        }
-        return write_atomic(out, |s| {
-            let mut emitted = false;
-            let mut bits = is_first;
-            while bits != 0 {
-                let idx = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                let (feat, allowlist) = (directives[idx].0, directives[last_idx[idx] as usize].1);
-                write_permissions_directive(s, emitted, feat, allowlist)?;
-                emitted = true;
-            }
-            Ok(())
-        });
-    }
     write_atomic(out, |s| {
-        let mut emitted = false;
-        for (idx, &(feat, _)) in directives.iter().enumerate() {
-            if directives[..idx].iter().any(|&(k, _)| k == feat) {
-                continue;
-            }
-            let allowlist = directives[idx..].iter().rev().find(|&&(k, _)| k == feat).map_or(directives[idx].1, |&(_, a)| a);
-            write_permissions_directive(s, emitted, feat, allowlist)?;
-            emitted = true;
-        }
-        Ok(())
+        sfv::write_dedup_iter(
+            directives.iter().map(|&(feat, allowlist)| Ok((feat, allowlist))),
+            PermissionsAllowlist::None,
+            |idx, feat, allowlist, dst| {
+                write_permissions_directive(dst, idx > 0, feat, allowlist).map_err(|e| match e {
+                    BrowserSecError::Overflow => sfv::SfvError::Overflow,
+                    _ => sfv::SfvError::InvalidValue,
+                })
+            },
+            s,
+        )
+        .map_err(|e| match e {
+            sfv::SfvError::Overflow => BrowserSecError::Overflow,
+            _ => BrowserSecError::InvalidValue,
+        })
     })
 }
 

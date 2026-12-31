@@ -247,28 +247,55 @@ impl HeaderIndex {
     pub const fn empty() -> Self {
         Self { multi_lo: 0, slots: [INDEX_EMPTY; KnownHeader::COUNT], multi_hi: 0 }
     }
-    #[doc = "Records a [`KnownHeader`] occurrence at slot `slot_idx`."]
-    #[doc(hidden)]
     #[inline(always)]
-    pub fn record_slot(&mut self, header: KnownHeader, slot_idx: usize) {
+    fn record_slot_u8(&mut self, header: KnownHeader, slot_u8: u8) {
         let k = header.index();
         if self.slots[k] == INDEX_EMPTY {
-            self.slots[k] = if slot_idx < INDEX_OVERFLOW as usize { slot_idx as u8 } else { INDEX_OVERFLOW };
+            self.slots[k] = slot_u8;
         } else if k < 64 {
             self.multi_lo |= 1u64 << k;
         } else {
             self.multi_hi |= 1u8 << (k - 64);
         }
     }
+    #[doc = "Records a [`KnownHeader`] occurrence at slot `slot_idx`."]
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn record_slot(&mut self, header: KnownHeader, slot_idx: usize) {
+        self.record_slot_u8(header, if slot_idx < INDEX_OVERFLOW as usize { slot_idx as u8 } else { INDEX_OVERFLOW });
+    }
     #[doc = "Builds a [`HeaderIndex`] in a single O(N) pass over parsed [`Header`] spans referencing `buf`."]
     #[inline]
     pub fn from_headers(buf: &[u8], headers: &[Header]) -> Self {
         let mut idx = Self::empty();
-        for (i, h) in headers.iter().enumerate() {
-            if let Some(name) = h.name.get(buf).filter(|_| h.value.get(buf).is_some())
-                && let Some(kh) = classify_known_header(name)
-            {
-                idx.record_slot(kh, i);
+        let blen = buf.len() as u64;
+        let split = headers.len().min(INDEX_OVERFLOW as usize);
+        for (i, h) in headers[..split].iter().enumerate() {
+            let nl = h.name.len as usize;
+            if !(2..=32).contains(&nl) {
+                continue;
+            }
+            let (no, vo, vl) = (h.name.off as u64, h.value.off as u64, h.value.len as u64);
+            if ((no + nl as u64) > blen) | ((vo + vl) > blen) {
+                continue;
+            }
+            let start = no as usize;
+            if let Some(kh) = classify_known_header(&buf[start..start + nl]) {
+                idx.record_slot_u8(kh, i as u8);
+            }
+        }
+        for h in &headers[split..] {
+            let nl = h.name.len as usize;
+            if !(2..=32).contains(&nl) {
+                continue;
+            }
+            let (no, vo, vl) = (h.name.off as u64, h.value.off as u64, h.value.len as u64);
+            if ((no + nl as u64) > blen) | ((vo + vl) > blen) {
+                continue;
+            }
+            let start = no as usize;
+            if let Some(kh) = classify_known_header(&buf[start..start + nl]) {
+                idx.record_slot_u8(kh, INDEX_OVERFLOW);
             }
         }
         idx
@@ -305,7 +332,15 @@ impl HeaderIndex {
     #[doc = "Returns the first value byte slice for `header` in O(1) (or scanning from slot 254 on overflow)."]
     #[inline]
     pub fn get<'a>(&self, header: KnownHeader, buf: &'a [u8], headers: &[Header]) -> Option<&'a [u8]> {
-        self.get_span(header, buf, headers).and_then(|s| s.get(buf))
+        let slot = self.slots[header.index()];
+        if slot == INDEX_EMPTY {
+            None
+        } else if slot < INDEX_OVERFLOW {
+            headers.get(slot as usize)?.value.get(buf)
+        } else {
+            let t = header.as_bytes();
+            headers.get(INDEX_OVERFLOW as usize..)?.iter().find_map(|h| header_matches_target(h, buf, t))
+        }
     }
     #[doc = "Returns a zero-allocation iterator over all value byte slices matching `header`."]
     #[inline]

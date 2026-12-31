@@ -868,3 +868,46 @@ fn hardened_response_headers_header_map_and_response_head() {
         (Some(CrossOriginOpenerPolicy::SameOrigin), Some(pp), Some(ClearSiteData::ALL))
     );
 }
+
+#[test]
+fn permissions_policy_more_than_64_directives_dedup() {
+    use marbhttp_header_secure::browser_sec::{PermissionsPolicy, PermissionsPolicyBuilder};
+
+    let mut names = [[0u8; 6]; 72];
+    for (i, slot) in names.iter_mut().enumerate() {
+        slot[0] = b'f';
+        slot[1] = b'-';
+        slot[2] = b'0' + ((i / 100) as u8);
+        slot[3] = b'0' + (((i / 10) % 10) as u8);
+        slot[4] = b'0' + ((i % 10) as u8);
+        slot[5] = b'a';
+    }
+
+    let mut b = PermissionsPolicyBuilder::<96>::new();
+    for name in &names {
+        b = b.disallow(name).unwrap();
+    }
+    // Duplicate overrides for early, middle, and >64 directives (last value wins, first-occurrence order preserved).
+    b = b.allow_self(&names[0]).unwrap();
+    b = b.allow_all(&names[35]).unwrap();
+    b = b.allow_self(&names[70]).unwrap();
+
+    let mut out = [0u8; 2048];
+    let mut sink = SliceSink::new(&mut out);
+    let n = b.encode(&mut sink).unwrap();
+    let encoded = &sink.as_slice()[..n];
+    assert_eq!(PermissionsPolicy::parse(encoded).unwrap().as_bytes(), encoded);
+
+    let mut count = 0usize;
+    for entry in marbhttp_header_secure::sfv::parse_dict(encoded) {
+        let (key, member) = entry.unwrap();
+        assert_eq!(key, &names[count][..]);
+        match count {
+            0 | 70 => assert!(matches!(member, marbhttp_header_secure::sfv::ListMember::InnerList(il) if il.iter().count() == 1)),
+            35 => assert!(matches!(member, marbhttp_header_secure::sfv::ListMember::Item(it) if it.bare == marbhttp_header_secure::sfv::BareItem::Token(b"*"))),
+            _ => assert!(matches!(member, marbhttp_header_secure::sfv::ListMember::InnerList(il) if il.iter().count() == 0)),
+        }
+        count += 1;
+    }
+    assert_eq!(count, 72);
+}

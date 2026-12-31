@@ -271,3 +271,113 @@ fn rfc9213_cdn_cache_control_and_rfc9211_cache_status_no_std() {
     assert_eq!(encode_cache_status(&[CacheStatusEntry::token(b"Edge").with_hit(true)], &mut tsink), Err(CdnCacheError::Overflow));
     assert!(tsink.as_slice().is_empty());
 }
+
+#[test]
+fn redirect_uri_tail_rejects_ctls_and_spaces() {
+    use marbhttp_header_secure::redirect::format_host_for_uri;
+
+    let bad_uris: &[&[u8]] = &[
+        b"https://example.com/ok\r\nX-Injected: 1",
+        b"https://example.com/a\rb",
+        b"https://example.com/a\nb",
+        b"https://example.com/a\0b",
+        b"https://example.com/a\tb",
+        b"https://example.com/a\x1fb",
+        b"https://example.com/a\x7fb",
+        b"https://example.com/has space",
+        b"https://example.com?q=1\r\nHost: evil.test",
+        b"https://example.com#frag\x00tail",
+        b"https://[::1]:8443/path\nfoo",
+    ];
+    let mut host_buf = [0u8; 64];
+    for &uri in bad_uris {
+        assert_eq!(parse_uri_origin(uri), Err(RedirectError::InvalidUri), "expected InvalidUri for {uri:?}");
+        assert_eq!(classify_redirect(b"https://example.com/start", uri), Err(RedirectError::InvalidUri), "classify_redirect should reject {uri:?}");
+        assert_eq!(same_origin(b"https://example.com/start", uri), Err(RedirectError::InvalidUri), "same_origin should reject {uri:?}");
+        let mut sink = SliceSink::new(&mut host_buf);
+        assert_eq!(format_host_for_uri(uri, &mut sink), Err(RedirectError::InvalidUri), "format_host_for_uri should reject {uri:?}");
+        assert!(sink.as_slice().is_empty());
+    }
+    // Valid path, query, and fragment bytes continue to parse cleanly.
+    let ok = parse_uri_origin(b"https://example.com/p/q?a=1&b=2#frag").unwrap();
+    assert_eq!((ok.scheme, ok.host, ok.port), (b"https".as_slice(), b"example.com".as_slice(), Some(443)));
+}
+
+#[test]
+fn cdn_cache_builders_invalid_syntax_and_baggage_raw_properties() {
+    // CdnCacheError::InvalidSyntax on malformed Structured Field syntax
+    assert_eq!(CdnCacheControl::parse(b"max-age=\"unterminated"), Err(CdnCacheError::InvalidSyntax));
+    assert_eq!(CdnCacheControl::parse(b",max-age=10"), Err(CdnCacheError::InvalidSyntax));
+    assert_eq!(CacheStatus::parse(b"\"unterminated"), Err(CdnCacheError::InvalidSyntax));
+    assert_eq!(CacheStatus::parse(b"Edge; hit; =bad"), Err(CdnCacheError::InvalidSyntax));
+
+    // Exercise all CdnCacheControl builder methods and round-trip encode -> parse
+    let cc = CdnCacheControl::new()
+        .with_max_age(600)
+        .with_s_maxage(1200)
+        .with_no_cache(true)
+        .with_no_store(true)
+        .with_private(true)
+        .with_public(true)
+        .with_must_revalidate(true)
+        .with_proxy_revalidate(true)
+        .with_stale_while_revalidate(30)
+        .with_stale_if_error(90);
+    let mut cc_buf = [0u8; 256];
+    let mut cc_sink = SliceSink::new(&mut cc_buf);
+    let n_cc = cc.encode(&mut cc_sink).unwrap();
+    assert_eq!(CdnCacheControl::parse(&cc_sink.as_slice()[..n_cc]), Ok(cc));
+
+    // Exercise all CacheStatusEntry builder methods and round-trip encode -> parse
+    let entry_tok =
+        CacheStatusEntry::token(b"EdgeTok").with_hit(true).with_fwd(CacheStatusForward::Stale).with_fwd_status(200).with_ttl(45).with_stored(true).with_collapsed(false).with_key(b"k1").with_detail_token(b"fast-path");
+    let entry_str = CacheStatusEntry::string(b"Edge Str").with_hit(false).with_detail(b"human detail");
+    let mut cs_buf = [0u8; 256];
+    let mut cs_sink = SliceSink::new(&mut cs_buf);
+    let n_cs = encode_cache_status(&[entry_tok, entry_str], &mut cs_sink).unwrap();
+    let mut parsed = parse_cache_status(&cs_sink.as_slice()[..n_cs]);
+    assert_eq!(parsed.next().unwrap(), Ok(entry_tok));
+    assert_eq!(parsed.next().unwrap(), Ok(entry_str));
+    assert!(parsed.next().is_none());
+
+    // BaggageMember::raw_properties() for both empty and populated properties
+    let mut bit = parse_baggage(b"a=1, b=2;p1=v1;flag");
+    let m0 = bit.next().unwrap().unwrap();
+    let m1 = bit.next().unwrap().unwrap();
+    assert_eq!((m0.key, m0.value, m0.raw_properties()), (b"a".as_slice(), b"1".as_slice(), b"".as_slice()));
+    assert_eq!((m1.key, m1.value, m1.raw_properties()), (b"b".as_slice(), b"2".as_slice(), b"p1=v1;flag".as_slice()));
+    assert!(bit.next().is_none());
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn redirect_sanitize_with_strip_sensitive_entries_toggle() {
+    use marbhttp_header_secure::{
+        redirect::{sanitize_redirect_headers_with_config, RedirectSanitizeConfig},
+        HeaderMap,
+    };
+
+    let make_map = || {
+        let mut m = HeaderMap::new();
+        m.insert_sensitive(b"x-api-key", b"secret-token").unwrap();
+        m.insert(b"authorization", b"Bearer tok").unwrap();
+        m.insert(b"accept", b"application/json").unwrap();
+        m
+    };
+
+    // Default strips sensitive entries on cross-origin redirect
+    let mut m_strip = make_map();
+    let rel = sanitize_redirect_headers_with_config(&mut m_strip, b"https://a.example/x", b"https://b.example/y", &RedirectSanitizeConfig::default().with_strip_sensitive_entries(true)).unwrap();
+    assert_eq!(rel, RedirectRelation::CrossOrigin);
+    assert!(m_strip.get(b"x-api-key").is_none());
+    assert!(m_strip.get(b"authorization").is_none());
+    assert_eq!(m_strip.get(b"accept"), Some(b"application/json".as_slice()));
+
+    // Disabling strip_sensitive_entries preserves non-credential sensitive headers while still stripping credentials
+    let mut m_keep = make_map();
+    let rel2 = sanitize_redirect_headers_with_config(&mut m_keep, b"https://a.example/x", b"https://b.example/y", &RedirectSanitizeConfig::default().with_strip_sensitive_entries(false)).unwrap();
+    assert_eq!(rel2, RedirectRelation::CrossOrigin);
+    assert_eq!(m_keep.get(b"x-api-key"), Some(b"secret-token".as_slice()));
+    assert!(m_keep.get(b"authorization").is_none());
+    assert_eq!(m_keep.get(b"accept"), Some(b"application/json".as_slice()));
+}
