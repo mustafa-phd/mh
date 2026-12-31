@@ -55,6 +55,18 @@ fn write_all_vectored_slices<W: Write>(writer: &mut W, parts: &[&[u8]], total_le
     if total_len == 0 {
         return Ok(());
     }
+    #[inline(always)]
+    fn write_iov_once<W: Write>(writer: &mut W, iov: &[IoSlice<'_>], parts: &[&[u8]], total_len: usize) -> io::Result<()> {
+        loop {
+            match writer.write_vectored(iov) {
+                Ok(n) if n == total_len => return Ok(()),
+                Ok(0) => return Err(io::Error::new(ErrorKind::WriteZero, "failed to write vectored body slices")),
+                Ok(n) => return write_all_vectored_tail(writer, parts, n),
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
     if parts.len() <= 16 {
         let mut iov = [IoSlice::new(b""); 16];
         let mut cnt = 0usize;
@@ -64,15 +76,7 @@ fn write_all_vectored_slices<W: Write>(writer: &mut W, parts: &[&[u8]], total_le
                 cnt += 1;
             }
         }
-        loop {
-            match writer.write_vectored(&iov[..cnt]) {
-                Ok(n) if n == total_len => return Ok(()),
-                Ok(0) => return Err(io::Error::new(ErrorKind::WriteZero, "failed to write vectored body slices")),
-                Ok(n) => return write_all_vectored_tail(writer, parts, n),
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
-        }
+        return write_iov_once(writer, &iov[..cnt], parts, total_len);
     }
     let mut iov = std::vec::Vec::with_capacity(parts.len());
     for &p in parts {
@@ -80,15 +84,7 @@ fn write_all_vectored_slices<W: Write>(writer: &mut W, parts: &[&[u8]], total_le
             iov.push(IoSlice::new(p));
         }
     }
-    loop {
-        match writer.write_vectored(&iov) {
-            Ok(n) if n == total_len => return Ok(()),
-            Ok(0) => return Err(io::Error::new(ErrorKind::WriteZero, "failed to write vectored body slices")),
-            Ok(n) => return write_all_vectored_tail(writer, parts, n),
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
+    write_iov_once(writer, &iov, parts, total_len)
 }
 #[cold]
 #[inline(never)]
@@ -1313,8 +1309,9 @@ impl<W: Write, P: EncodePolicy> Write for BodyWriter<W, P> {
         }
         let (hdr, hdr_start, wire_len) = self.encoder.begin_vectored_chunk(total_len).map_err(|e| to_io_err(ErrorKind::InvalidInput, e))?;
         let hdr_slice = &hdr[usize::from(hdr_start)..];
-        if total_len <= 116 {
-            let mut tmp = [0u8; 128];
+        #[inline(always)]
+        fn write_chunked_stack<const N: usize, W: Write>(w: &mut W, hdr_slice: &[u8], bufs: &[IoSlice<'_>]) -> io::Result<()> {
+            let mut tmp = [0u8; N];
             let mut pos = hdr_slice.len();
             tmp[..pos].copy_from_slice(hdr_slice);
             for b in bufs {
@@ -1325,21 +1322,13 @@ impl<W: Write, P: EncodePolicy> Write for BodyWriter<W, P> {
             }
             tmp[pos] = b'\r';
             tmp[pos + 1] = b'\n';
-            self.inner.write_all(&tmp[..pos + 2])?;
+            w.write_all(&tmp[..pos + 2])
+        }
+        if total_len <= 116 {
+            write_chunked_stack::<128, _>(&mut self.inner, hdr_slice, bufs)?;
             return Ok(total_len);
         } else if total_len <= 500 {
-            let mut tmp = [0u8; 512];
-            let mut pos = hdr_slice.len();
-            tmp[..pos].copy_from_slice(hdr_slice);
-            for b in bufs {
-                if !b.is_empty() {
-                    tmp[pos..pos + b.len()].copy_from_slice(b);
-                    pos += b.len();
-                }
-            }
-            tmp[pos] = b'\r';
-            tmp[pos + 1] = b'\n';
-            self.inner.write_all(&tmp[..pos + 2])?;
+            write_chunked_stack::<512, _>(&mut self.inner, hdr_slice, bufs)?;
             return Ok(total_len);
         }
         if non_empty <= 14 {
