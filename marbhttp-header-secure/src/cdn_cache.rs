@@ -323,6 +323,7 @@ impl CdnCacheControl {
             out.reserve(64);
         }
         write_atomic(out, |s| {
+            let mut st = crate::sink::StageSink::<256>::new(s);
             let mut first = true;
             let mut sep = |s: &mut dyn ByteSink| -> Result<(), CdnCacheError> {
                 if !first {
@@ -332,14 +333,14 @@ impl CdnCacheControl {
                 Ok(())
             };
             if let Some(secs) = self.max_age {
-                sep(s)?;
-                s.try_extend_from_slice(b"max-age=")?;
-                write_i64_sink(secs, s)?;
+                sep(&mut st)?;
+                st.try_extend_from_slice(b"max-age=")?;
+                write_i64_sink(secs, &mut st)?;
             }
             if let Some(secs) = self.s_maxage {
-                sep(s)?;
-                s.try_extend_from_slice(b"s-maxage=")?;
-                write_i64_sink(secs, s)?;
+                sep(&mut st)?;
+                st.try_extend_from_slice(b"s-maxage=")?;
+                write_i64_sink(secs, &mut st)?;
             }
             for (k, flag) in [
                 (b"no-cache".as_slice(), self.no_cache),
@@ -352,20 +353,21 @@ impl CdnCacheControl {
                 (b"proxy-revalidate", self.proxy_revalidate),
             ] {
                 if flag {
-                    sep(s)?;
-                    s.try_extend_from_slice(k)?;
+                    sep(&mut st)?;
+                    st.try_extend_from_slice(k)?;
                 }
             }
             if let Some(secs) = self.stale_while_revalidate {
-                sep(s)?;
-                s.try_extend_from_slice(b"stale-while-revalidate=")?;
-                write_i64_sink(secs, s)?;
+                sep(&mut st)?;
+                st.try_extend_from_slice(b"stale-while-revalidate=")?;
+                write_i64_sink(secs, &mut st)?;
             }
             if let Some(secs) = self.stale_if_error {
-                sep(s)?;
-                s.try_extend_from_slice(b"stale-if-error=")?;
-                write_i64_sink(secs, s)?;
+                sep(&mut st)?;
+                st.try_extend_from_slice(b"stale-if-error=")?;
+                write_i64_sink(secs, &mut st)?;
             }
+            st.finish()?;
             Ok(())
         })
     }
@@ -627,8 +629,7 @@ impl<'a> CacheStatusEntry<'a> {
         Ok(entry)
     }
 
-    #[inline(never)]
-    fn encode_into(&self, out: &mut dyn ByteSink) -> Result<usize, CdnCacheError> {
+    fn write_body(&self, s: &mut dyn ByteSink) -> Result<(), CdnCacheError> {
         if let Some(st) = self.fwd_status {
             ensure!((100..=999).contains(&st), CdnCacheError::InvalidDirective);
         }
@@ -639,38 +640,49 @@ impl<'a> CacheStatusEntry<'a> {
             CacheIdentifier::Token(t) => BareItem::Token(t),
             CacheIdentifier::String(s) => BareItem::String(s),
         };
+        sfv::write_bare_item(bare, s)?;
+        if self.hit {
+            s.try_extend_from_slice(b";hit")?;
+        }
+        if let Some(fwd) = self.fwd {
+            s.try_extend_from_slice(b";fwd=")?;
+            s.try_extend_from_slice(fwd.as_token())?;
+        }
+        if let Some(st) = self.fwd_status {
+            s.try_extend_from_slice(b";fwd-status=")?;
+            write_i64_sink(st as i64, s)?;
+        }
+        if let Some(ttl) = self.ttl {
+            s.try_extend_from_slice(b";ttl=")?;
+            write_i64_sink(ttl, s)?;
+        }
+        if let Some(stored) = self.stored {
+            s.try_extend_from_slice(if stored { b";stored" } else { b";stored=?0" })?;
+        }
+        if let Some(collapsed) = self.collapsed {
+            s.try_extend_from_slice(if collapsed { b";collapsed" } else { b";collapsed=?0" })?;
+        }
+        if let Some(key) = self.key {
+            s.try_extend_from_slice(b";key=")?;
+            sfv::write_bare_item(BareItem::String(key), s)?;
+        }
+        if let Some(detail) = self.detail {
+            s.try_extend_from_slice(b";detail=")?;
+            let item = if self.detail_is_token { BareItem::Token(detail) } else { BareItem::String(detail) };
+            sfv::write_bare_item(item, s)?;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn encode_into(&self, out: &mut dyn ByteSink) -> Result<usize, CdnCacheError> {
+        if out.is_unbounded() {
+            out.reserve(64);
+        }
         write_atomic(out, |s| {
-            let _ = sfv::encode_item(bare, &[], s)?;
-            if self.hit {
-                s.try_extend_from_slice(b";hit")?;
-            }
-            if let Some(fwd) = self.fwd {
-                s.try_extend_from_slice(b";fwd=")?;
-                s.try_extend_from_slice(fwd.as_token())?;
-            }
-            if let Some(st) = self.fwd_status {
-                s.try_extend_from_slice(b";fwd-status=")?;
-                write_i64_sink(st as i64, s)?;
-            }
-            if let Some(ttl) = self.ttl {
-                s.try_extend_from_slice(b";ttl=")?;
-                write_i64_sink(ttl, s)?;
-            }
-            if let Some(stored) = self.stored {
-                s.try_extend_from_slice(if stored { b";stored" } else { b";stored=?0" })?;
-            }
-            if let Some(collapsed) = self.collapsed {
-                s.try_extend_from_slice(if collapsed { b";collapsed" } else { b";collapsed=?0" })?;
-            }
-            if let Some(key) = self.key {
-                s.try_extend_from_slice(b";key=")?;
-                let _ = sfv::encode_item(BareItem::String(key), &[], s)?;
-            }
-            if let Some(detail) = self.detail {
-                s.try_extend_from_slice(b";detail=")?;
-                let item = if self.detail_is_token { BareItem::Token(detail) } else { BareItem::String(detail) };
-                let _ = sfv::encode_item(item, &[], s)?;
-            }
+            let mut st = crate::sink::StageSink::<256>::new(s);
+            self.write_body(&mut st)?;
+            st.finish()?;
             Ok(())
         })
     }
@@ -709,13 +721,18 @@ pub const fn parse_cache_status(input: &[u8]) -> CacheStatusIter<'_> {
 #[inline(never)]
 fn encode_cache_status_dyn(entries: &[CacheStatusEntry<'_>], out: &mut dyn ByteSink) -> Result<usize, CdnCacheError> {
     ensure!(!entries.is_empty(), CdnCacheError::Empty);
+    if out.is_unbounded() {
+        out.reserve(entries.len().saturating_mul(48));
+    }
     write_atomic(out, |s| {
+        let mut st = crate::sink::StageSink::<256>::new(s);
         for (i, entry) in entries.iter().enumerate() {
             if i > 0 {
-                s.try_extend_from_slice(b", ")?;
+                st.try_extend_from_slice(b", ")?;
             }
-            let _ = entry.encode_into(s)?;
+            entry.write_body(&mut st)?;
         }
+        st.finish()?;
         Ok(())
     })
 }
@@ -935,7 +952,11 @@ impl<'a> NoVarySearch<'a> {
     #[inline(never)]
     fn encode_into(&self, out: &mut dyn ByteSink) -> Result<usize, CdnCacheError> {
         ensure!(self.key_order || !matches!(self.params, NoVarySearchParams::None) || self.except.is_some(), CdnCacheError::Empty);
+        if out.is_unbounded() {
+            out.reserve(64);
+        }
         write_atomic(out, |s| {
+            let mut st = crate::sink::StageSink::<256>::new(s);
             let mut first = true;
             let mut sep = |s: &mut dyn ByteSink| -> Result<(), CdnCacheError> {
                 if !first {
@@ -950,32 +971,33 @@ impl<'a> NoVarySearch<'a> {
                     if i > 0 {
                         s.try_push(b' ')?;
                     }
-                    let _ = sfv::encode_item(BareItem::String(name), &[], s)?;
+                    sfv::write_bare_item(BareItem::String(name), s)?;
                 }
                 s.try_push(b')')?;
                 Ok(())
             };
             if self.key_order {
-                sep(s)?;
-                s.try_extend_from_slice(b"key-order")?;
+                sep(&mut st)?;
+                st.try_extend_from_slice(b"key-order")?;
             }
             match self.params {
                 NoVarySearchParams::None => {}
                 NoVarySearchParams::All => {
-                    sep(s)?;
-                    s.try_extend_from_slice(b"params")?;
+                    sep(&mut st)?;
+                    st.try_extend_from_slice(b"params")?;
                 }
                 NoVarySearchParams::List(_) => {
-                    sep(s)?;
-                    s.try_extend_from_slice(b"params=")?;
-                    write_str_list(s, self.params_iter())?;
+                    sep(&mut st)?;
+                    st.try_extend_from_slice(b"params=")?;
+                    write_str_list(&mut st, self.params_iter())?;
                 }
             }
             if self.except.is_some() {
-                sep(s)?;
-                s.try_extend_from_slice(b"except=")?;
-                write_str_list(s, self.except_iter())?;
+                sep(&mut st)?;
+                st.try_extend_from_slice(b"except=")?;
+                write_str_list(&mut st, self.except_iter())?;
             }
+            st.finish()?;
             Ok(())
         })
     }

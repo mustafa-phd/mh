@@ -492,6 +492,7 @@ struct Fe([u64; 5]);
 impl Fe {
     const ZERO: Self = Self([0; 5]);
     const ONE: Self = Self([1, 0, 0, 0, 0]);
+    const TWO: Self = Self([2, 0, 0, 0, 0]);
     /// Edwards curve constant `d = -121665 / 121666 mod p`.
     const D: Self = Self([929_955_233_495_203, 466_365_720_129_213, 1_662_059_464_998_953, 2_033_849_074_728_123, 1_442_794_654_840_575]);
     /// `2 * d mod p`.
@@ -563,7 +564,29 @@ impl Fe {
 
     #[inline]
     fn sq(self) -> Self {
-        self.mul(self)
+        let [a0, a1, a2, a3, a4] = [self.0[0] as u128, self.0[1] as u128, self.0[2] as u128, self.0[3] as u128, self.0[4] as u128];
+        let [a0_2, a1_2, a3_19, a4_19] = [a0 * 2, a1 * 2, a3 * 19, a4 * 19];
+        let [a3_38, a4_38] = [a3_19 * 2, a4_19 * 2];
+
+        let mut t0 = a0 * a0 + a1 * a4_38 + a2 * a3_38;
+        let mut t1 = a0_2 * a1 + a2 * a4_38 + a3 * a3_19;
+        let mut t2 = a0_2 * a2 + a1 * a1 + a3 * a4_38;
+        let mut t3 = a0_2 * a3 + a1_2 * a2 + a4 * a4_19;
+        let mut t4 = a0_2 * a4 + a1_2 * a3 + a2 * a2;
+
+        let mut r0 = (t0 as u64) & MASK51;
+        t1 += t0 >> 51;
+        let mut r1 = (t1 as u64) & MASK51;
+        t2 += t1 >> 51;
+        let r2 = (t2 as u64) & MASK51;
+        t3 += t2 >> 51;
+        let r3 = (t3 as u64) & MASK51;
+        t4 += t3 >> 51;
+        let r4 = (t4 as u64) & MASK51;
+        t0 = (r0 as u128) + (t4 >> 51) * 19;
+        r0 = (t0 as u64) & MASK51;
+        r1 += (t0 >> 51) as u64;
+        Self([r0, r1, r2, r3, r4])
     }
 
     fn sq_n(mut self, n: usize) -> Self {
@@ -666,6 +689,29 @@ impl Fe {
     }
 }
 
+/// Precomputed cached representation `(Y - X, Y + X, 2*Z, 2*d*T)` for fast unified addition.
+#[derive(Clone, Copy)]
+struct CachedPoint {
+    y_minus_x: Fe,
+    y_plus_x: Fe,
+    z2: Fe,
+    t2d: Fe,
+}
+
+impl CachedPoint {
+    const IDENTITY: Self = Self { y_minus_x: Fe::ONE, y_plus_x: Fe::ONE, z2: Fe::TWO, t2d: Fe::ZERO };
+
+    #[inline]
+    fn from_point(p: Point) -> Self {
+        Self { y_minus_x: p.y.sub(p.x), y_plus_x: p.y.add(p.x), z2: p.z.add(p.z), t2d: p.t.mul(Fe::D2) }
+    }
+
+    #[inline]
+    const fn ct_select(a: Self, b: Self, choice: u64) -> Self {
+        Self { y_minus_x: Fe::ct_select(a.y_minus_x, b.y_minus_x, choice), y_plus_x: Fe::ct_select(a.y_plus_x, b.y_plus_x, choice), z2: Fe::ct_select(a.z2, b.z2, choice), t2d: Fe::ct_select(a.t2d, b.t2d, choice) }
+    }
+}
+
 /// Extended twisted Edwards point `(X : Y : Z : T)` with `x = X/Z`, `y = Y/Z`, `x*y = T/Z`.
 #[derive(Clone, Copy)]
 struct Point {
@@ -686,13 +732,27 @@ impl Point {
         t: Fe([1_841_354_044_333_475, 16_398_895_984_059, 755_974_180_946_558, 900_171_276_175_154, 1_821_297_809_914_039]),
     };
 
-    /// Complete unified addition for `a = -1` twisted Edwards curves (`add-2008-hwcd-3`).
-    fn add(self, rhs: Self) -> Self {
-        let a = self.y.sub(self.x).mul(rhs.y.sub(rhs.x));
-        let b = self.y.add(self.x).mul(rhs.y.add(rhs.x));
-        let c = self.t.mul(Fe::D2).mul(rhs.t);
-        let d = self.z.mul(rhs.z);
-        let d = d.add(d);
+    /// Dedicated doubling for `a = -1` twisted Edwards curves (`dbl-2008-hwcd`).
+    #[inline]
+    fn double(self) -> Self {
+        let a = self.x.sq();
+        let b = self.y.sq();
+        let c = self.z.sq();
+        let c = c.add(c);
+        let g = b.sub(a);
+        let f = c.sub(g);
+        let h = a.add(b);
+        let e = self.x.add(self.y).sq().sub(h);
+        Self { x: e.mul(f), y: g.mul(h), z: f.mul(g), t: e.mul(h) }
+    }
+
+    /// Complete unified addition with a [`CachedPoint`] (`add-2008-hwcd-3`).
+    #[inline]
+    fn add_cached(self, rhs: CachedPoint) -> Self {
+        let a = self.y.sub(self.x).mul(rhs.y_minus_x);
+        let b = self.y.add(self.x).mul(rhs.y_plus_x);
+        let c = self.t.mul(rhs.t2d);
+        let d = self.z.mul(rhs.z2);
         let e = b.sub(a);
         let f = d.sub(c);
         let g = d.add(c);
@@ -705,21 +765,65 @@ impl Point {
         Self { x: self.x.neg(), y: self.y, z: self.z, t: self.t.neg() }
     }
 
-    #[inline]
-    const fn ct_select(a: Self, b: Self, choice: u64) -> Self {
-        Self { x: Fe::ct_select(a.x, b.x, choice), y: Fe::ct_select(a.y, b.y, choice), z: Fe::ct_select(a.z, b.z, choice), t: Fe::ct_select(a.t, b.t, choice) }
+    fn build_window_table(self) -> [CachedPoint; 16] {
+        let mut table = [CachedPoint::IDENTITY; 16];
+        let p_cached = CachedPoint::from_point(self);
+        table[1] = p_cached;
+        let mut cur = self;
+        let mut i = 2usize;
+        while i < 16 {
+            cur = cur.add_cached(p_cached);
+            table[i] = CachedPoint::from_point(cur);
+            i += 1;
+        }
+        table
     }
 
-    /// Constant-time scalar multiplication `scalar * self`.
+    #[inline]
+    fn ct_lookup_window(table: &[CachedPoint; 16], idx: u8) -> CachedPoint {
+        let mut res = table[0];
+        let mut i = 1usize;
+        while i < 16 {
+            let eq = (((idx ^ (i as u8)) as u64).wrapping_sub(1) >> 63) & 1;
+            res = CachedPoint::ct_select(res, table[i], eq);
+            i += 1;
+        }
+        res
+    }
+
+    /// Constant-time 4-bit fixed-window scalar multiplication `scalar * self`.
     fn scalar_mul(self, scalar: &[u8; 32]) -> Self {
+        let table = self.build_window_table();
         let mut acc = Self::IDENTITY;
-        let mut bit_idx = 256usize;
-        while bit_idx > 0 {
-            bit_idx -= 1;
-            acc = acc.add(acc);
-            let added = acc.add(self);
-            let bit = ((scalar[bit_idx >> 3] >> (bit_idx & 7)) & 1) as u64;
-            acc = Self::ct_select(acc, added, bit);
+        let mut nibble_idx = 64usize;
+        while nibble_idx > 0 {
+            nibble_idx -= 1;
+            if nibble_idx < 63 {
+                acc = acc.double().double().double().double();
+            }
+            let nib = (scalar[nibble_idx >> 1] >> ((nibble_idx & 1) << 2)) & 0x0f;
+            acc = acc.add_cached(Self::ct_lookup_window(&table, nib));
+        }
+        acc
+    }
+
+    /// Constant-time 4-bit Shamir's trick double scalar multiplication `s1 * p1 + s2 * p2`.
+    fn double_scalar_mul(s1: &[u8; 32], p1: Self, s2: &[u8; 32], p2: Self) -> Self {
+        let t1 = p1.build_window_table();
+        let t2 = p2.build_window_table();
+        let mut acc = Self::IDENTITY;
+        let mut nibble_idx = 64usize;
+        while nibble_idx > 0 {
+            nibble_idx -= 1;
+            if nibble_idx < 63 {
+                acc = acc.double().double().double().double();
+            }
+            let byte_idx = nibble_idx >> 1;
+            let shift = (nibble_idx & 1) << 2;
+            let n1 = (s1[byte_idx] >> shift) & 0x0f;
+            let n2 = (s2[byte_idx] >> shift) & 0x0f;
+            acc = acc.add_cached(Self::ct_lookup_window(&t1, n1));
+            acc = acc.add_cached(Self::ct_lookup_window(&t2, n2));
         }
         acc
     }
@@ -945,9 +1049,9 @@ pub fn ed25519_verify(public_key: &[u8; 32], msg: &[u8], signature: &[u8; 64]) -
     let Some(a_point) = Point::from_bytes(public_key) else {
         return false;
     };
-    if Point::from_bytes(&r_bytes).is_none() {
+    let Some(r_point) = Point::from_bytes(&r_bytes) else {
         return false;
-    }
+    };
 
     let mut k_hash = Sha512::new();
     k_hash.update(&r_bytes);
@@ -955,8 +1059,8 @@ pub fn ed25519_verify(public_key: &[u8; 32], msg: &[u8], signature: &[u8; 64]) -
     k_hash.update(msg);
     let k = scalar_from_hash64(&k_hash.finalize());
 
-    let sb = Point::BASE.scalar_mul(&s_bytes);
-    let ka = a_point.scalar_mul(&k);
-    let check = sb.add(ka.neg()).to_bytes();
-    ct_eq(&check, &r_bytes)
+    let check = Point::double_scalar_mul(&s_bytes, Point::BASE, &k, a_point.neg());
+    let rx_z = r_point.x.mul(check.z);
+    let ry_z = r_point.y.mul(check.z);
+    ct_eq(&check.x.to_bytes(), &rx_z.to_bytes()) & ct_eq(&check.y.to_bytes(), &ry_z.to_bytes())
 }
