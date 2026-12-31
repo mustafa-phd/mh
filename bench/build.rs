@@ -271,7 +271,8 @@ fn normalize_rattle_for_clippy(src: &str) -> String {
     let bytes = cur.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        // 1. `if <a> <= <b> { 0 } else { <a> - <b> }` or `if <a> >= <b> { <a> - <b> } else { 0 }`
+        // 1. `if <a> <= <b> { 0 } else { <a> - <b> }` / `if <a> < <b> { 0 } else { <a> - <b> }`
+        //    `if <a> >= <b> { <a> - <b> } else { 0 }` / `if <a> > <b> { <a> - <b> } else { 0 }`
         if starts_with_kw(bytes, i, b"if") {
             let rest = &cur[i + 2..];
             if let Some((lhs, r1)) = parse_ident(rest) {
@@ -280,6 +281,10 @@ fn normalize_rattle_for_clippy(src: &str) -> String {
                     ("<=", r)
                 } else if let Some(r) = r1t.strip_prefix(">=") {
                     (">=", r)
+                } else if let Some(r) = r1t.strip_prefix('<') {
+                    ("<", r)
+                } else if let Some(r) = r1t.strip_prefix('>') {
+                    (">", r)
                 } else {
                     ("", r1t)
                 };
@@ -299,7 +304,7 @@ fn normalize_rattle_for_clippy(src: &str) -> String {
                                 let body1 = cur[b1_start + 1..b1_end - 1].trim();
                                 let body2 = cur[b2_start + 1..b2_end - 1].trim();
                                 let sub_expr = format!("{lhs} - {rhs}");
-                                let is_sat_sub = (op == "<=" && body1 == "0" && body2 == sub_expr) || (op == ">=" && body1 == sub_expr && body2 == "0");
+                                let is_sat_sub = ((op == "<=" || op == "<") && body1 == "0" && body2 == sub_expr) || ((op == ">=" || op == ">") && body1 == sub_expr && body2 == "0");
                                 if is_sat_sub {
                                     out.push_str(&format!("{lhs}.saturating_sub({rhs})"));
                                     i = b2_end;
@@ -312,7 +317,52 @@ fn normalize_rattle_for_clippy(src: &str) -> String {
             }
         }
 
-        // 2. `(x % N) == 0` / `(x % N == 0)` / `x % N != 0`
+        // 1b. `else if <c1> { false } else if <c2> { false } else { true }` -> `else { !((<c1>) || (<c2>)) }`
+        if starts_with_kw(bytes, i, b"else") {
+            let after_else1 = cur[i + 4..].trim_start();
+            if let Some(after_if1) = after_else1.strip_prefix("if")
+                && after_if1.starts_with(|c: char| c.is_ascii_whitespace())
+                && let Some(brace1_rel) = after_if1.find('{')
+            {
+                let c1 = after_if1[..brace1_rel].trim();
+                let b1_start = cur.len() - after_if1.len() + brace1_rel;
+                let b1_end = skip_balanced_braces(bytes, b1_start);
+                let body1 = cur[b1_start + 1..b1_end - 1].trim();
+                if body1 == "false" {
+                    let after_b1 = cur[b1_end..].trim_start();
+                    if let Some(after_else2) = after_b1.strip_prefix("else") {
+                        let after_else2_t = after_else2.trim_start();
+                        if let Some(after_if2) = after_else2_t.strip_prefix("if")
+                            && after_if2.starts_with(|c: char| c.is_ascii_whitespace())
+                            && let Some(brace2_rel) = after_if2.find('{')
+                        {
+                            let c2 = after_if2[..brace2_rel].trim();
+                            let b2_start = cur.len() - after_if2.len() + brace2_rel;
+                            let b2_end = skip_balanced_braces(bytes, b2_start);
+                            let body2 = cur[b2_start + 1..b2_end - 1].trim();
+                            if body2 == "false" {
+                                let after_b2 = cur[b2_end..].trim_start();
+                                if let Some(after_else3) = after_b2.strip_prefix("else") {
+                                    let after_else3_t = after_else3.trim_start();
+                                    if after_else3_t.starts_with('{') {
+                                        let b3_start = cur.len() - after_else3_t.len();
+                                        let b3_end = skip_balanced_braces(bytes, b3_start);
+                                        let body3 = cur[b3_start + 1..b3_end - 1].trim();
+                                        if body3 == "true" {
+                                            out.push_str(&format!("else {{ !({c1} || ({c2})) }}"));
+                                            i = b3_end;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. `(x % N) == 0` / `(x % N) != 0` / `(x % N == 0)` / `(x % N != 0)`
         if bytes[i] == b'(' {
             let rest = &cur[i + 1..];
             if let Some((var, r1)) = parse_ident(rest)
@@ -320,19 +370,36 @@ fn normalize_rattle_for_clippy(src: &str) -> String {
                 && let Some((num, r3)) = parse_uint(r2)
             {
                 let r3t = r3.trim_start();
-                if let Some(r4) = r3t.strip_prefix(")")
-                    && let Some(r5) = r4.trim_start().strip_prefix("==")
-                    && let Some(("0", r6)) = parse_uint(r5)
-                {
-                    out.push_str(&format!("{var}.is_multiple_of({num})"));
-                    i = cur.len() - r6.len();
-                    continue;
+                if let Some(r4) = r3t.strip_prefix(")") {
+                    let r4t = r4.trim_start();
+                    if let Some(r5) = r4t.strip_prefix("==")
+                        && let Some(("0", r6)) = parse_uint(r5)
+                    {
+                        out.push_str(&format!("{var}.is_multiple_of({num})"));
+                        i = cur.len() - r6.len();
+                        continue;
+                    }
+                    if let Some(r5) = r4t.strip_prefix("!=")
+                        && let Some(("0", r6)) = parse_uint(r5)
+                    {
+                        out.push_str(&format!("!{var}.is_multiple_of({num})"));
+                        i = cur.len() - r6.len();
+                        continue;
+                    }
                 }
                 if let Some(r4) = r3t.strip_prefix("==")
                     && let Some(("0", r5)) = parse_uint(r4)
                     && let Some(r6) = r5.trim_start().strip_prefix(')')
                 {
                     out.push_str(&format!("{var}.is_multiple_of({num})"));
+                    i = cur.len() - r6.len();
+                    continue;
+                }
+                if let Some(r4) = r3t.strip_prefix("!=")
+                    && let Some(("0", r5)) = parse_uint(r4)
+                    && let Some(r6) = r5.trim_start().strip_prefix(')')
+                {
+                    out.push_str(&format!("!{var}.is_multiple_of({num})"));
                     i = cur.len() - r6.len();
                     continue;
                 }
@@ -354,18 +421,31 @@ fn normalize_rattle_for_clippy(src: &str) -> String {
                     continue;
                 }
                 // `var >= lo && var <= hi` -> `(lo..=hi).contains(&var)`
+                // `var >= lo && var < hi`  -> `(lo..hi).contains(&var)`
                 if let Some(r2) = r1t.strip_prefix(">=")
                     && let Some((lo, r3)) = parse_uint(r2)
                     && let Some(r4) = r3.trim_start().strip_prefix("&&")
                     && let Some((var2, r5)) = parse_ident(r4)
                     && var2 == var
-                    && let Some(r6) = r5.trim_start().strip_prefix("<=")
-                    && let Some((hi, r7)) = parse_uint(r6)
-                    && is_expr_boundary(r7)
                 {
-                    out.push_str(&format!("({lo}..={hi}).contains(&{var})"));
-                    i = cur.len() - r7.len();
-                    continue;
+                    let r5t = r5.trim_start();
+                    if let Some(r6) = r5t.strip_prefix("<=")
+                        && let Some((hi, r7)) = parse_uint(r6)
+                        && is_expr_boundary(r7)
+                    {
+                        out.push_str(&format!("({lo}..={hi}).contains(&{var})"));
+                        i = cur.len() - r7.len();
+                        continue;
+                    }
+                    if let Some(r6) = r5t.strip_prefix('<')
+                        && !r6.starts_with('=')
+                        && let Some((hi, r7)) = parse_uint(r6)
+                        && is_expr_boundary(r7)
+                    {
+                        out.push_str(&format!("({lo}..{hi}).contains(&{var})"));
+                        i = cur.len() - r7.len();
+                        continue;
+                    }
                 }
                 // `var < lo || var > hi` -> `!(lo..=hi).contains(&var)`
                 // `var < lo || var >= hi` -> `!(lo..hi).contains(&var)`

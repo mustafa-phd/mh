@@ -1,6 +1,6 @@
 //! Automated Rattle/AnTT-vs-Rust differential test suite.
 //!
-//! Directly compiles all 13 staged Rattle verification crates under
+//! Directly compiles all 18 staged Rattle verification crates under
 //! `verification/rattle/*/src/lib.rt` via `bench/build.rs` (zero hand-copied
 //! model mirrors) and tests every exported Rattle model function for 1:1 parity
 //! against the live `marbhttp-*` Rust crates across deterministic edge cases
@@ -10,24 +10,31 @@ use bench::diff_oracle::Rng;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use marbhttp_body::codec::{DecompressionGuard, DecompressionGuardConfig};
 use marbhttp_body::{BodyConfig, ChunkedDecoder, MultipartConfig, MultipartConstraints, MultipartDecoder, Step};
+use marbhttp_body_secure::digest::DigestVerifier;
 use marbhttp_body_secure::{SecureBodyConfig, SecureChunkedDecoder, SecureMultipartConfig, SecureMultipartDecoder};
 use marbhttp_h2::h2c::{decode_http2_settings_into, encode_base64url_no_pad};
 use marbhttp_h2::{H2Config, H2Connection, HeaderBlockScratch, HpackDecoder, HpackEncoder};
 use marbhttp_h3::masque::{decode_h3_masque_datagram, decode_ip_capsule_raw, encode_address_assign, encode_h3_masque_datagram, AssignedAddress, CAPSULE_TYPE_ADDRESS_ASSIGN};
 use marbhttp_h3::qpack::decode_prefixed_int;
+use marbhttp_h3::quic::parse_quic_packet_header;
 use marbhttp_h3::{decode_varint, encode_varint, H3Config, H3Connection, H3FrameHeader, H3FrameType, QpackDecoder, QpackEncoder, QpackScratch};
 use marbhttp_header::range::{parse_byte_ranges_into, ByteRangeSpec};
 use marbhttp_header::span::{
-    parse_request, parse_request_secure, parse_request_secure_default, parse_request_with_headers, parse_response, parse_response_secure_default, Header, Request, RequestHead, RequestMethod, Response, SecureConfig,
-    SecureResponseStatus, SecureStatus,
+    parse_request, parse_request_secure, parse_request_secure_default, parse_request_with_headers, parse_response, parse_response_secure_default, Header, Request, RequestHead, RequestMethod, Response, ResponseFraming,
+    SecureConfig, SecureResponseStatus, SecureStatus,
 };
 use marbhttp_header_secure::auth::{is_valid_token68, parse_authorization, Credentials};
-use marbhttp_header_secure::cookie::parse_set_cookie_strict;
+use marbhttp_header_secure::cookie::{parse_set_cookie_strict, CookieJar, CookieRequestContext};
+use marbhttp_header_secure::cors::{CorsAllowedOrigins, CorsPolicy};
+use marbhttp_header_secure::csp::ContentSecurityPolicy;
+use marbhttp_header_secure::digest::ContentDigest;
 use marbhttp_header_secure::forwarded::{parse_ipv4_addr, parse_ipv6_addr};
 use marbhttp_header_secure::http_sig::{encode_signature_base, encode_signature_input, parse_signature_input, ComponentId, SignatureParams};
 use marbhttp_header_secure::huffman::huffman_decode;
 use marbhttp_header_secure::range::{parse_content_range, ContentRange};
+use marbhttp_header_secure::redirect::{classify_redirect, sanitize_redirect_headers, RedirectRelation};
 use marbhttp_header_secure::uri::{form_decode_cow, normalize_path_cow, parse_authority_bytes};
+use marbhttp_header_secure::HeaderMap;
 
 mod rattle {
     include!(concat!(env!("OUT_DIR"), "/rattle_models.rs"));
@@ -35,22 +42,27 @@ mod rattle {
 
 #[test]
 fn rattle_models_all_crates_loaded_from_source() {
-    assert_eq!(rattle::RATTLE_CRATE_COUNT, 13, "expected all 13 staged Rattle crates");
+    assert_eq!(rattle::RATTLE_CRATE_COUNT, 18, "expected all 18 staged Rattle crates");
     assert_eq!(rattle::RATTLE_CRATES.len(), rattle::RATTLE_CRATE_COUNT);
     for expected in [
         "anti_smuggling_contracts",
         "body_codecs_lz77_contracts",
         "body_decompression_contracts",
         "chunked_body_contracts",
+        "cookie_binary_http_arena_contracts",
+        "digest_timeout_streaming_contracts",
         "h3_transport_quic_contracts",
         "header_compression_contracts",
         "header_contracts",
         "header_secure_auth_sig_contracts",
+        "http1_framing_contracts",
         "http2_contracts",
+        "http2_h3_wave92_contracts",
         "http3_quic_contracts",
         "multipart_contracts",
         "simd_header_contracts",
         "uri_range_contracts",
+        "web_security_cache_contracts",
     ] {
         assert!(rattle::RATTLE_CRATES.contains(&expected), "missing Rattle crate: {expected}");
     }
@@ -260,19 +272,35 @@ fn diff_header_and_simd_vs_marbhttp_header() {
         }
     }
 
-    // 4. AVX2 tail-shift / medium-tail / long-loop-step arithmetic contracts.
+    // 4. AVX2 tail-shift / medium-tail / long-loop-step / range-shift arithmetic contracts.
     for rem in 11..=32usize {
         let shift = rt_simd::avx2_short_tail_shift(rem, 64);
         assert_eq!(shift, 32 - rem);
         assert!(shift < 32);
+        let mask_shift = rt_simd::avx2_short_header_mask_shift_safe(rem);
+        assert_eq!(mask_shift, rem - 4);
+        assert!((7..=28).contains(&mask_shift));
     }
     for rem in 68..=96usize {
         let tail_rem = rt_simd::avx2_med_tail_rem(rem, 16, 16 + rem);
         assert_eq!(tail_rem, rem - 64);
         assert!((4..=32).contains(&tail_rem));
+        assert!(rt_simd::avx2_med_header_loads_in_bounds(16, 10, 20, rem, 16 + rem));
+        assert!(!rt_simd::avx2_med_header_loads_in_bounds(16, 6, 20, rem, 16 + rem));
     }
     assert_eq!(rt_simd::avx2_long_loop_step(0, 64, 128, 148), Some(64));
     assert_eq!(rt_simd::avx2_long_loop_step(64, 128, 128, 148), None);
+    for rem in 33..=63usize {
+        assert_eq!(rt_simd::avx2_range_pair_shift_safe(0, rem, 64), rem - 32);
+    }
+    for rem in 1..=32usize {
+        assert_eq!(rt_simd::avx2_range_tail_shift_safe(32, rem, 64), 32 - rem);
+    }
+    for n in 1..=4usize {
+        assert_eq!(rt_simd::avx2_range_dec4_shift_safe(n), (4 - n) * 8);
+    }
+    assert!(rt_simd::avx2_range_sentinel_shift_safe(63));
+    assert!(!rt_simd::avx2_range_sentinel_shift_safe(64));
 
     // 5. `push_header_prefix` capacity parity against `parse_request_with_headers` slice cap.
     for max_h in 1..=4usize {
@@ -444,6 +472,25 @@ fn diff_body_decompression_codecs_and_multipart_vs_marbhttp_body() {
     assert!(rt_lz::zstd_block_size_valid(131_072, 262_144));
     assert!(!rt_lz::zstd_block_size_valid(131_073, 262_144));
     assert!(!rt_lz::zstd_block_size_valid(4096, 2048));
+    assert!(rt_lz::zstd_fse_log_valid(0, 9));
+    assert!(!rt_lz::zstd_fse_log_valid(0, 10));
+    assert!(rt_lz::zstd_fse_log_valid(1, 8));
+    assert!(!rt_lz::zstd_fse_log_valid(1, 9));
+    assert!(rt_lz::zstd_fse_log_valid(2, 9));
+    assert!(rt_lz::zstd_fse_log_valid(3, 6));
+    assert!(!rt_lz::zstd_fse_log_valid(3, 7));
+    assert!(rt_lz::zstd_huff_bits_valid(1));
+    assert!(rt_lz::zstd_huff_bits_valid(11));
+    assert!(!rt_lz::zstd_huff_bits_valid(0));
+    assert!(!rt_lz::zstd_huff_bits_valid(12));
+    assert!(rt_lz::brotli_window_bits_valid(10));
+    assert!(rt_lz::brotli_window_bits_valid(24));
+    assert!(!rt_lz::brotli_window_bits_valid(9));
+    assert!(!rt_lz::brotli_window_bits_valid(25));
+    assert_eq!(rt_lz::lz77_chunked_window_end(100, 100_000), 65_634);
+    assert_eq!(rt_lz::lz77_chunked_window_end(100, 500), 500);
+    assert!(rt_lz::lz77_match_len_bound(10, 20, 30, 50));
+    assert!(!rt_lz::lz77_match_len_bound(10, 20, 31, 50));
     assert!(rt_lz::brotli_backref_valid(1, 100, 65_536));
     assert!(!rt_lz::brotli_backref_valid(0, 100, 65_536));
     assert!(!rt_lz::brotli_backref_valid(101, 100, 65_536));
@@ -455,12 +502,25 @@ fn diff_body_decompression_codecs_and_multipart_vs_marbhttp_body() {
     assert_eq!(rt_lz::multipart_safe_emit_len(20, 10), 6);
     assert_eq!(rt_lz::multipart_safe_emit_len(14, 10), 0);
 
-    // 4. Multipart boundary validation, `--` scanning, field allowlist & body chunk budgets vs live decoders.
+    // 4. Multipart boundary validation (`is_bchar`, `multipart_needle_len`, `multipart_transport_pad_valid`),
+    // `--` scanning, field allowlist & body chunk budgets vs live decoders.
+    for b in 0u8..=255 {
+        let rt_bchar = rt_mp::is_bchar(b);
+        // Single-byte boundary `[b, b'a']` avoids trailing-space rejection so we test `is_bchar(b)` directly.
+        let pair = [b, b'a'];
+        assert_eq!(MultipartDecoder::new(&pair, MultipartConfig::default()).is_ok(), rt_bchar, "is_bchar parity b=0x{b:02x}");
+    }
+    assert_eq!(rt_mp::multipart_needle_len(0), None);
+    assert_eq!(rt_mp::multipart_needle_len(1), Some(5));
+    assert_eq!(rt_mp::multipart_needle_len(70), Some(74));
+    assert_eq!(rt_mp::multipart_needle_len(71), None);
+    assert!(rt_mp::multipart_transport_pad_valid(64));
+    assert!(!rt_mp::multipart_transport_pad_valid(65));
     for &(boundary, expect_ok) in &[(b"abc123".as_slice(), true), (b"----WebKitFormBoundary".as_slice(), true), (b"".as_slice(), false), (b"trailing ".as_slice(), false), (b"bad\x01byte".as_slice(), false)] {
         let rt_ok = rt_mp::validate_boundary_slice(boundary);
         assert_eq!(rt_ok, expect_ok, "boundary={boundary:?}");
         let meta_ok = rt_mp::is_valid_boundary_meta(boundary.len(), 70, boundary.last() == Some(&b' '));
-        if boundary.iter().all(|&b| (32..=126).contains(&b)) {
+        if boundary.iter().all(|&b| rt_mp::is_bchar(b)) {
             assert_eq!(meta_ok, rt_ok);
         }
         let rust_dec = MultipartDecoder::new(boundary, MultipartConfig::default());
@@ -530,7 +590,9 @@ fn diff_header_compression_and_h2_vs_marbhttp_h2() {
             }
         }
         let rt_len = rt_hc::count_prefixed_int_continuations(&buf);
+        let rt_decoded = rt_hc::decode_prefixed_int_slice(&buf, 5);
         let rust = decode_prefixed_int(&buf, 5);
+        assert_eq!(rt_decoded, rust.ok(), "decode_prefixed_int_slice parity mismatch: {buf:?}");
         match rt_len {
             None => assert!(rust.is_err(), "truncated/too-long prefixed int must fail: {buf:?}"),
             Some(expected_len) => {
@@ -561,6 +623,18 @@ fn diff_header_compression_and_h2_vs_marbhttp_h2() {
             }
         }
     }
+    // Verify QPACK Required Insert Count encode/decode kernel round-trips and HPACK post-insert size.
+    assert_eq!(rt_hc::encode_required_insert_count_kernel(0, 4096), 0);
+    assert_eq!(rt_hc::encode_required_insert_count_kernel(5, 0), 0);
+    assert_eq!(rt_hc::decode_required_insert_count_kernel(0, 4096, 10), Some(0));
+    assert_eq!(rt_hc::decode_required_insert_count_kernel(1, 0, 10), None);
+    for ric in 1..=300u64 {
+        let enc_ric = rt_hc::encode_required_insert_count_kernel(ric, 4096);
+        assert_eq!(rt_hc::decode_required_insert_count_kernel(enc_ric, 4096, ric), Some(ric));
+    }
+    assert_eq!(rt_hc::hpack_table_post_insert_size(100, 50, 200), Some(150));
+    assert_eq!(rt_hc::hpack_table_post_insert_size(160, 50, 200), None);
+    assert_eq!(rt_hc::hpack_table_post_insert_size(0, 201, 200), None);
 
     // 3. Huffman padding contract parity against `marbhttp_header_secure::huffman::decode`.
     assert!(rt_hc::verify_huffman_padding_contract(u64::MAX, 0));
@@ -640,12 +714,13 @@ fn diff_h3_quic_and_transport_vs_marbhttp_h3() {
     use rattle::h3_transport_quic_contracts as rt_tr;
     use rattle::http3_quic_contracts as rt_h3;
 
-    // 1. QUIC varint slice decoder 1:1 parity against live `marbhttp_h3::decode_varint`.
+    // 1. QUIC varint slice decoder & encoder length 1:1 parity against live `marbhttp_h3`.
     let mut rng = Rng::new(0x5155_4943_4833_9000);
     let edge_vals = [0u64, 1, 63, 64, 16_383, 16_384, 1_073_741_823, 1_073_741_824, 4_611_686_018_427_387_903];
     for &v in &edge_vals {
         let mut wire = [0u8; 8];
         let n = encode_varint(v, &mut wire).expect("encode varint");
+        assert_eq!(rt_tr::encode_quic_varint_len(v), Some(n));
         assert_eq!(rt_tr::decode_quic_varint_slice(&wire[..n]), Some((v, n)));
         assert_eq!(decode_varint(&wire[..n]).ok(), Some((v, n)));
         if n > 1 {
@@ -653,6 +728,9 @@ fn diff_h3_quic_and_transport_vs_marbhttp_h3() {
             assert!(decode_varint(&wire[..n - 1]).is_err());
         }
     }
+    let mut overflow_wire = [0u8; 8];
+    assert_eq!(rt_tr::encode_quic_varint_len(4_611_686_018_427_387_904), None);
+    assert!(encode_varint(4_611_686_018_427_387_904, &mut overflow_wire).is_err());
     for _ in 0..300 {
         let len = rng.next_usize(10);
         let mut buf = vec![0u8; len];
@@ -660,6 +738,23 @@ fn diff_h3_quic_and_transport_vs_marbhttp_h3() {
             *b = (rng.next_u64() & 0xff) as u8;
         }
         assert_eq!(rt_tr::decode_quic_varint_slice(&buf), decode_varint(&buf).ok(), "varint buf={buf:?}");
+    }
+    // QUIC stream classification and Short 1-RTT header bounds parity against `parse_quic_packet_header`.
+    for sid in [0u64, 1, 2, 3, 4, 5, 6, 7] {
+        assert_eq!(rt_tr::quic_stream_is_bidi(sid), (sid & 2) == 0);
+        assert_eq!(rt_tr::quic_stream_is_client_initiated(sid), (sid & 1) == 0);
+        assert_eq!(rt_tr::quic_stop_sending_bidi_allowed(sid), (sid & 2) == 0);
+    }
+    assert!(!rt_tr::quic_stop_sending_bidi_allowed(4_611_686_018_427_387_904));
+    for dcid_len in [0usize, 8, 20, 21] {
+        for buf_len in [0usize, 1, 8, 9, 20, 21, 25] {
+            let mut pkt = vec![0x40u8; buf_len]; // Short header: bit 7 = 0, fixed bit 6 = 1
+            if !pkt.is_empty() {
+                pkt[0] = 0x40;
+            }
+            let rust_len = parse_quic_packet_header(&pkt, dcid_len).ok().map(|(_, n)| n);
+            assert_eq!(rust_len, rt_tr::quic_short_header_len(dcid_len, buf_len), "dcid_len={dcid_len} buf_len={buf_len}");
+        }
     }
 
     // 2. H3 frame header & split-header consumption conservation.
@@ -876,18 +971,51 @@ fn diff_uri_range_cookie_auth_http_sig_vs_marbhttp_header_secure() {
         assert_eq!(rust_ok, rt_ok, "cookie={:?}", core::str::from_utf8(raw));
     }
 
-    // 6. Basic / Bearer / Digest auth checks.
-    assert!(is_valid_token68(b"dXNlcjpwYXNz=="));
-    assert!(!is_valid_token68(b"bad token!"));
+    // 6. Basic / Bearer / Digest auth + token68 + base64 contracts 1:1 parity.
+    for b in 0u8..=255 {
+        let rt_body = rt_sec::is_token68_body_byte(b);
+        let single = [b];
+        assert_eq!(is_valid_token68(&single), rt_body, "token68 body byte=0x{b:02x}");
+    }
+    for s in [b"".as_slice(), b"=", b"==", b"dXNlcjpwYXNz==", b"tok.123-abc_~+/", b"bad token!", b"a=b"] {
+        assert_eq!(is_valid_token68(s), rt_sec::is_valid_token68_slice(s), "token68 slice={s:?}");
+    }
+    assert_eq!(rt_sec::base64_pad_len(b""), None);
+    assert_eq!(rt_sec::base64_pad_len(b"abc"), None);
+    assert_eq!(rt_sec::base64_pad_len(b"abcd"), Some(0));
+    assert_eq!(rt_sec::base64_pad_len(b"abc="), Some(1));
+    assert_eq!(rt_sec::base64_pad_len(b"ab=="), Some(2));
+    assert_eq!(rt_sec::base64_pad_len(b"ab=c"), None);
+    assert_eq!(rt_sec::base64_decoded_len(0, 0), None);
+    assert_eq!(rt_sec::base64_decoded_len(5, 0), None);
+    assert_eq!(rt_sec::base64_decoded_len(4, 0), Some(3));
+    assert_eq!(rt_sec::base64_decoded_len(4, 1), Some(2));
+    assert_eq!(rt_sec::base64_decoded_len(4, 2), Some(1));
+    assert!(rt_sec::base64_trailing_bits_ok(0, 0));
+    assert!(rt_sec::base64_trailing_bits_ok(4, 1));
+    assert!(!rt_sec::base64_trailing_bits_ok(5, 1));
+    assert!(rt_sec::base64_trailing_bits_ok(16, 2));
+    assert!(!rt_sec::base64_trailing_bits_ok(17, 2));
+    assert!(rt_sec::basic_cred_split_bounds(4, 9, 16));
+    assert!(!rt_sec::basic_cred_split_bounds(9, 9, 16));
+    assert!(rt_sec::basic_encode_stack_zeroize_bound(29, 30));
+    assert!(!rt_sec::basic_encode_stack_zeroize_bound(30, 30));
     assert!(matches!(parse_authorization(b"Basic dXNlcjpwYXNz"), Ok(Credentials::Basic(_))));
     assert!(matches!(parse_authorization(b"Bearer tok.123-abc"), Ok(Credentials::Bearer(_))));
     assert!(matches!(parse_authorization(b"Digest username=\"alice\", realm=\"api\", nonce=\"123\", uri=\"/\", response=\"deadbeef\""), Ok(Credentials::Digest(_))));
 
-    // 7. RFC 9421 HTTP-Sig covered-component uniqueness & cap parity.
+    // 7. RFC 9421 HTTP-Sig covered-component uniqueness, timestamp window & canonical line bounds parity.
     assert!(rt_sec::validate_http_sig_covered_ids(&[1, 2, 3, 4]));
     assert!(!rt_sec::validate_http_sig_covered_ids(&[1, 2, 1]));
     let over_cap: Vec<u64> = (0..65).collect();
     assert!(!rt_sec::validate_http_sig_covered_ids(&over_cap));
+    assert!(rt_sec::http_sig_created_expires_valid(true, 100, true, 100));
+    assert!(rt_sec::http_sig_created_expires_valid(true, 100, true, 200));
+    assert!(!rt_sec::http_sig_created_expires_valid(true, 200, true, 100));
+    assert!(rt_sec::http_sig_created_expires_valid(false, 200, true, 100));
+    assert!(rt_sec::http_sig_created_expires_valid(true, 200, false, 100));
+    assert_eq!(rt_sec::http_sig_canonical_line_fits(0, 4, 11, 20), Some(20));
+    assert_eq!(rt_sec::http_sig_canonical_line_fits(0, 4, 11, 19), None);
 
     let comps = [ComponentId::field(b"host"), ComponentId::field(b"date")];
     let params = SignatureParams::new().with_created(1_700_000_000);
@@ -902,4 +1030,255 @@ fn diff_uri_range_cookie_auth_http_sig_vs_marbhttp_header_secure() {
     let dup_comps = [ComponentId::field(b"host"), ComponentId::field(b"host")];
     let mut dup_base = Vec::new();
     assert!(encode_signature_base(&dup_comps, &params, |_| Some(b"example.com".as_slice()), &mut dup_base).is_err());
+}
+
+#[test]
+fn diff_cookie_bhttp_arena_vs_marbhttp_header_secure() {
+    use rattle::cookie_binary_http_arena_contracts as rt;
+
+    // 1. RFC 6265bis CookieJar outbound send policy (`cookie_may_send`) 1:1 parity.
+    for &(set_cookie, attr_secure, same_site_mode) in &[
+        (b"sid=1; Path=/; Secure; SameSite=Strict".as_slice(), true, 0u8),
+        (b"sid=1; Path=/; Secure; SameSite=Lax".as_slice(), true, 1u8),
+        (b"sid=1; Path=/; Secure; SameSite=None".as_slice(), true, 2u8),
+        (b"sid=1; Path=/; SameSite=Strict".as_slice(), false, 0u8),
+        (b"sid=1; Path=/; SameSite=Lax".as_slice(), false, 1u8),
+    ] {
+        let mut jar = CookieJar::new();
+        assert!(jar.store_raw(set_cookie, b"example.com", b"/", true, 1_700_000_000).expect("store"));
+        for &is_https in &[false, true] {
+            for &(ctx, is_same_site, is_safe_top_nav) in
+                &[(CookieRequestContext::same_site(), true, true), (CookieRequestContext::cross_site_top_level_navigation(), false, true), (CookieRequestContext::cross_site_subresource(), false, false)]
+            {
+                let mut out = Vec::new();
+                let count = jar.write_cookie_header_in_context(b"example.com", b"/", is_https, 1_700_000_001, ctx, &mut out).expect("encode cookie");
+                let rust_sent = count > 0;
+                let rt_sent = rt::cookie_may_send(attr_secure, is_https, is_same_site, is_safe_top_nav, same_site_mode);
+                assert_eq!(rust_sent, rt_sent, "cookie={:?} https={is_https} same_site={is_same_site} top_nav={is_safe_top_nav}", core::str::from_utf8(set_cookie));
+            }
+        }
+    }
+    assert!(!rt::cookie_may_send(false, true, false, false, 2));
+
+    // 2. RFC 9292 Binary HTTP framing indicator, informational status & zero-padding contracts.
+    assert_eq!(rt::bhttp_framing_indicator_valid(0), Some(false));
+    assert_eq!(rt::bhttp_framing_indicator_valid(1), Some(true));
+    assert_eq!(rt::bhttp_framing_indicator_valid(2), Some(false));
+    assert_eq!(rt::bhttp_framing_indicator_valid(3), Some(true));
+    assert_eq!(rt::bhttp_framing_indicator_valid(4), None);
+
+    for status in [99u16, 100, 101, 102, 103, 199, 200] {
+        let rt_ok = rt::bhttp_is_valid_informational_status(status);
+        assert_eq!(rt_ok, (100..200).contains(&status) && status != 101);
+    }
+
+    assert!(rt::bhttp_validate_zero_padding(b""));
+    assert!(rt::bhttp_validate_zero_padding(b"\x00\x00\x00"));
+    assert!(!rt::bhttp_validate_zero_padding(b"\x00\x01\x00"));
+
+    // 3. DynamicArena admission capacity contract.
+    assert_eq!(rt::dynamic_arena_admit(0, 40, 64), Some(40));
+    assert_eq!(rt::dynamic_arena_admit(40, 25, 64), None);
+    assert_eq!(rt::dynamic_arena_admit(40, 24, 64), Some(64));
+}
+
+#[test]
+fn diff_digest_timeout_streaming_vs_marbhttp_body() {
+    use rattle::digest_timeout_streaming_contracts as rt;
+
+    // 1. RFC 9530 Digest algorithm lengths and `VerifyDigestBody` sticky state machine parity.
+    assert_eq!(rt::digest_alg_output_len(0), Some(32));
+    assert_eq!(rt::digest_alg_output_len(1), Some(64));
+    assert_eq!(rt::digest_alg_output_len(2), None);
+
+    let payload = b"hello rattle digest";
+    let cd = ContentDigest::parse(b"sha-256=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=:").expect("parse content-digest");
+    let mut sha256_v = DigestVerifier::from_content_digest(&cd).expect("sha256 verifier");
+    sha256_v.update(payload);
+    assert!(sha256_v.verify().is_err());
+
+    for state in 0u8..=3 {
+        for event in 0u8..=3 {
+            let next = rt::verify_digest_step(state, event);
+            if state == 0 {
+                assert_eq!(next, event);
+            } else {
+                assert_eq!(next, state);
+            }
+        }
+    }
+
+    // 2. Timeout deadline checks & streaming byte budgets.
+    assert!(rt::timeout_within_deadlines(100, 100, 150));
+    assert!(!rt::timeout_within_deadlines(101, 100, 150));
+    assert!(!rt::timeout_within_deadlines(151, 200, 150));
+    assert_eq!(rt::streaming_budget_consume(100, 50, 150), Some(150));
+    assert_eq!(rt::streaming_budget_consume(100, 51, 150), None);
+
+    // 3. `find_line_feed_slice` 1:1 parity against standard slice scanning across seeded PRNG inputs.
+    let mut rng = Rng::new(0xD16E_5710_55E0_1234);
+    for _ in 0..100 {
+        let len = rng.next_usize(64);
+        let mut buf = Vec::with_capacity(len);
+        for _ in 0..len {
+            buf.push(if rng.next_usize(8) == 0 { b'\n' } else { b'a' + (rng.next_usize(26) as u8) });
+        }
+        let start = if len == 0 { 0 } else { rng.next_usize(len + 1) };
+        let expected = buf[start..].iter().position(|&b| b == b'\n').map_or(len, |p| start + p);
+        assert_eq!(rt::find_line_feed_slice(&buf, start), expected);
+    }
+}
+
+#[test]
+fn diff_http1_framing_vs_marbhttp_header() {
+    use rattle::http1_framing_contracts as rt;
+
+    // 1. `is_no_body_status`, `is_connect_2xx_response`, `select_response_framing`, and `keep_alive_from_framing`
+    // 1:1 parity against live `parse_response_secure_default`.
+    for status in [100u16, 101, 199, 200, 204, 299, 300, 304, 404, 500] {
+        assert_eq!(rt::is_no_body_status(status), status < 200 || status == 204 || status == 304);
+        assert_eq!(rt::is_connect_2xx_response(true, status), (200..300).contains(&status));
+        assert!(!rt::is_connect_2xx_response(false, status));
+    }
+
+    for &(status, method, te_chunked, has_cl) in &[
+        (200u16, RequestMethod::Other, false, true),
+        (200, RequestMethod::Other, true, false),
+        (200, RequestMethod::Other, false, false),
+        (200, RequestMethod::Head, false, true),
+        (200, RequestMethod::Connect, false, false),
+        (204, RequestMethod::Other, false, false),
+        (304, RequestMethod::Other, false, false),
+        (101, RequestMethod::Other, false, false),
+    ] {
+        let mut raw = format!("HTTP/1.1 {status} OK\r\n");
+        if te_chunked {
+            raw.push_str("Transfer-Encoding: chunked\r\n");
+        }
+        if has_cl {
+            raw.push_str("Content-Length: 5\r\n");
+        }
+        raw.push_str("\r\n");
+        let mut resp = Response::default();
+        let outcome = match parse_response_secure_default(raw.as_bytes(), &mut resp) {
+            Ok(SecureResponseStatus::Complete(o)) => o,
+            other => panic!("expected complete response for {raw:?}, got {other:?}"),
+        };
+        let rust_code = match outcome.response_framing(method) {
+            ResponseFraming::NoBody => 0u8,
+            ResponseFraming::Chunked => 1u8,
+            ResponseFraming::ContentLength(_) => 2u8,
+            ResponseFraming::CloseDelimited => 3u8,
+        };
+        let is_head = method == RequestMethod::Head;
+        let is_connect = method == RequestMethod::Connect;
+        let rt_code = rt::select_response_framing(is_head, is_connect, status, te_chunked, has_cl);
+        assert_eq!(rust_code, rt_code, "framing mismatch status={status} method={method:?} te={te_chunked} cl={has_cl}");
+
+        let rt_ka = rt::keep_alive_from_framing(status == 101, rt::is_connect_2xx_response(is_connect, status), true, rt_code);
+        assert_eq!(outcome.should_keep_alive_for_method(method), rt_ka, "keep_alive mismatch status={status} method={method:?}");
+    }
+
+    // 2. Duplicate Content-Length equality contract + strict `parse_request_secure_default` enforcement
+    // (`marbhttp-header-secure` strictly rejects all duplicate `Content-Length` headers, even equal ones).
+    for &(cls, expect_equal) in &[(&[10u64, 10][..], true), (&[10, 20][..], false), (&[][..], true), (&[42][..], true)] {
+        assert_eq!(rt::all_content_lengths_equal(cls), expect_equal);
+        if !cls.is_empty() {
+            let mut raw = String::from("POST /dup HTTP/1.1\r\nHost: example.com\r\n");
+            for &cl in cls {
+                raw.push_str(&format!("Content-Length: {cl}\r\n"));
+            }
+            raw.push_str("\r\n");
+            let mut req = Request::default();
+            let rust_ok = matches!(parse_request_secure_default(raw.as_bytes(), &mut req), Ok(SecureStatus::Complete(_)));
+            assert_eq!(rust_ok, cls.len() == 1, "duplicate CL={cls:?}");
+        }
+    }
+}
+
+#[test]
+fn diff_http2_h3_wave92_vs_marbhttp_h2_h3() {
+    use rattle::http2_h3_wave92_contracts as rt;
+
+    // 1. HPACK streaming finish & incremental list size accounting.
+    assert!(rt::hpack_stream_finish_ok(0));
+    assert!(!rt::hpack_stream_finish_ok(1));
+    assert_eq!(rt::hpack_stream_account_entry(0, 10, 20, 62), Some(62));
+    assert_eq!(rt::hpack_stream_account_entry(0, 10, 20, 61), None);
+
+    // 2. QPACK dynamic index growth cap, H3 stalled swap-remove, H3 DATA chunking, and effective GOAWAY min ID.
+    assert_eq!(rt::qpack_dyn_index_next_sets(8), Some(16));
+    assert_eq!(rt::qpack_dyn_index_next_sets(524_288), Some(1_048_576));
+    assert_eq!(rt::qpack_dyn_index_next_sets(1_048_576), None);
+
+    assert_eq!(rt::stalled_swap_remove_len(0, 3), Some(2));
+    assert_eq!(rt::stalled_swap_remove_len(2, 3), Some(2));
+    assert_eq!(rt::stalled_swap_remove_len(3, 3), None);
+
+    assert_eq!(rt::h3_data_chunk_size(100, 16_384), 100);
+    assert_eq!(rt::h3_data_chunk_size(50_000, 16_384), 16_384);
+    assert_eq!(rt::h3_data_chunk_size(0, 16_384), 0);
+
+    assert_eq!(rt::effective_goaway_min_id(100, &[80, 90, 40, 60]), 40);
+    assert_eq!(rt::effective_goaway_min_id(10, &[80, 90]), 10);
+    assert_eq!(rt::effective_goaway_min_id(10, &[]), 10);
+}
+
+#[test]
+fn diff_web_security_cache_vs_marbhttp_header_secure() {
+    use rattle::web_security_cache_contracts as rt;
+
+    // 1. CORS credentials vs wildcard/null origin prohibition parity against live `CorsPolicy`.
+    let wildcard_policy = CorsPolicy::new(CorsAllowedOrigins::Any).with_credentials(true);
+    let exact_policy = CorsPolicy::new(CorsAllowedOrigins::Exact(b"https://app.example")).with_credentials(true);
+    assert!(!rt::cors_origin_allowed_with_creds(1, true));
+    assert!(!rt::cors_origin_allowed_with_creds(2, true));
+    assert!(rt::cors_origin_allowed_with_creds(0, true));
+    assert!(rt::cors_origin_allowed_with_creds(1, false));
+    assert!(wildcard_policy.evaluate_actual(Some(b"https://app.example")).is_err());
+    assert!(exact_policy.evaluate_actual(Some(b"https://app.example")).is_ok());
+
+    // 2. Redirect classification & sensitive/Referer header sanitization 1:1 parity against live `redirect`.
+    for &(from_uri, to_uri, is_same, is_down) in &[
+        (b"https://example.com/a".as_slice(), b"https://example.com/b".as_slice(), true, false),
+        (b"https://example.com/a".as_slice(), b"https://other.example/b".as_slice(), false, false),
+        (b"https://example.com/a".as_slice(), b"http://example.com/b".as_slice(), false, true),
+    ] {
+        let rel = classify_redirect(from_uri, to_uri).expect("classify_redirect");
+        let rust_code = match rel {
+            RedirectRelation::SameOrigin => 0u8,
+            RedirectRelation::CrossOrigin => 1u8,
+            RedirectRelation::SchemeDowngrade => 2u8,
+        };
+        let rt_code = rt::classify_redirect_relation(is_same, is_down);
+        assert_eq!(rust_code, rt_code);
+
+        let mut hmap = HeaderMap::new();
+        hmap.append(b"authorization", b"Bearer secret").expect("auth");
+        hmap.append(b"referer", b"https://example.com/a").expect("referer");
+        hmap.append(b"accept", b"text/plain").expect("accept");
+        sanitize_redirect_headers(&mut hmap, from_uri, to_uri).expect("sanitize");
+
+        assert_eq!(hmap.get(b"authorization").is_some(), rt::redirect_should_keep_header(rt_code, true, false));
+        assert_eq!(hmap.get(b"referer").is_some(), rt::redirect_should_keep_header(rt_code, false, true));
+        assert_eq!(hmap.get(b"accept").is_some(), rt::redirect_should_keep_header(rt_code, false, false));
+    }
+
+    // 3. RFC 9111 §5.1 corrected initial age calculation without underflow.
+    assert_eq!(rt::rfc9111_corrected_age(1000, 900, 50, 20), 120);
+    assert_eq!(rt::rfc9111_corrected_age(900, 1000, 50, 20), 70);
+    assert_eq!(rt::rfc9111_corrected_age(900, 1000, 0, 15), 15);
+
+    // 4. CSP wire byte & slice validation 1:1 parity against live `ContentSecurityPolicy::parse`.
+    for b in 0u8..=255 {
+        let rt_ok = rt::is_csp_wire_byte_allowed(b);
+        assert_eq!(rt_ok, (32..=126).contains(&b) || b == 9);
+        let mut hdr = b"default-src 'self' ".to_vec();
+        hdr.push(b);
+        assert_eq!(rt::validate_csp_wire_slice(&hdr), rt_ok);
+        if !rt_ok {
+            assert!(ContentSecurityPolicy::parse(&hdr).is_err(), "disallowed CSP byte 0x{b:02x} must be rejected");
+        }
+    }
+    assert!(ContentSecurityPolicy::parse(b"default-src 'self'; img-src https:").is_ok());
 }
