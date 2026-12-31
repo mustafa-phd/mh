@@ -29,7 +29,7 @@
 
 use crate::{
     cors::parse_origin, doc_err_enum, ensure, eq_ascii_ci_fast, is_ctl_byte, is_tchar, scan_quoted_checked, sink::write_atomic, skip_ows, split_byte_swar, trim_ows, write_quoted_escaped, write_raw_quoted, ByteSink,
-    TypedHeader, TypedHeaderName,
+    TypedHeaderName,
 };
 
 doc_err_enum! {
@@ -378,7 +378,7 @@ pub fn encode_server_timing<S: ByteSink + ?Sized>(metrics: &[ServerTimingMetric<
     encode_server_timing_dyn(metrics, &mut crate::sink::DynSinkRef(out))
 }
 
-/// Zero-copy validated W3C `Server-Timing` header wrapper implementing [`TypedHeader`].
+/// Zero-copy validated W3C `Server-Timing` header wrapper implementing [`crate::TypedHeader`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ServerTiming<'a> {
     raw: &'a [u8],
@@ -436,22 +436,6 @@ impl<'a> ServerTiming<'a> {
     }
 }
 
-impl<'a> TypedHeader<'a> for ServerTiming<'a> {
-    type DecodeError = ServerTimingError;
-    type EncodeError = ServerTimingError;
-    const NAME: TypedHeaderName = TypedHeaderName::Custom(b"server-timing");
-
-    #[inline]
-    fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> {
-        Self::parse(value)
-    }
-
-    #[inline]
-    fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> {
-        Self::encode(self, out)
-    }
-}
-
 /// Zero-copy iterator over validated origins in a [`TimingAllowOrigin`] header.
 #[derive(Clone, Debug)]
 pub struct TimingAllowOriginIter<'a> {
@@ -479,7 +463,7 @@ impl<'a> Iterator for TimingAllowOriginIter<'a> {
 
 impl core::iter::FusedIterator for TimingAllowOriginIter<'_> {}
 
-/// Zero-copy validated W3C Resource Timing `Timing-Allow-Origin` header implementing [`TypedHeader`].
+/// Zero-copy validated W3C Resource Timing `Timing-Allow-Origin` header implementing [`crate::TypedHeader`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TimingAllowOrigin<'a> {
     /// Wildcard `*` allowing timing exposure to all origins.
@@ -548,20 +532,9 @@ impl<'a> TimingAllowOrigin<'a> {
     }
 }
 
-impl<'a> TypedHeader<'a> for TimingAllowOrigin<'a> {
-    type DecodeError = ServerTimingError;
-    type EncodeError = ServerTimingError;
-    const NAME: TypedHeaderName = TypedHeaderName::Custom(b"timing-allow-origin");
-
-    #[inline]
-    fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> {
-        Self::parse(value)
-    }
-
-    #[inline]
-    fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> {
-        Self::encode(self, out)
-    }
+crate::typed::impl_typed_headers! {
+    ServerTiming<'a> => (TypedHeaderName::Custom(b"server-timing"), ServerTimingError, ServerTimingError, Self::parse, Self::encode);
+    TimingAllowOrigin<'a> => (TypedHeaderName::Custom(b"timing-allow-origin"), ServerTimingError, ServerTimingError, Self::parse, Self::encode);
 }
 
 #[inline(never)]

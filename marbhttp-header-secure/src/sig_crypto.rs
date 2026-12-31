@@ -879,111 +879,85 @@ impl Point {
 /// Group order `L = 2^252 + 27742317777372353535851937790883648493` in 4 little-endian `u64` limbs.
 static SCALAR_L: [u64; 4] = [0x5812_631a_5cf5_d3ed, 0x14de_f9de_a2f7_9cd6, 0x0000_0000_0000_0000, 0x1000_0000_0000_0000];
 
-/// Returns `true` iff the 256-bit little-endian scalar is strictly less than `L`.
-fn scalar_is_canonical(s: &[u8; 32]) -> bool {
-    let limbs = [
+/// Decodes a 32-byte little-endian integer into 4 `u64` limbs.
+#[inline]
+fn bytes32_to_limbs4(s: &[u8; 32]) -> [u64; 4] {
+    [
         u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]),
         u64::from_le_bytes([s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15]]),
         u64::from_le_bytes([s[16], s[17], s[18], s[19], s[20], s[21], s[22], s[23]]),
         u64::from_le_bytes([s[24], s[25], s[26], s[27], s[28], s[29], s[30], s[31]]),
-    ];
-    let mut borrow = 0u64;
-    let mut i = 0usize;
+    ]
+}
+
+/// Computes `limbs - SCALAR_L`, returning `(diff, borrow)`.
+#[inline]
+fn sub_scalar_l(limbs: &[u64; 4]) -> ([u64; 4], u64) {
+    let (mut diff, mut borrow, mut i) = ([0u64; 4], 0u64, 0usize);
     while i < 4 {
         let (d0, b0) = limbs[i].overflowing_sub(SCALAR_L[i]);
-        let (_, b1) = d0.overflowing_sub(borrow);
-        borrow = u64::from(b0 || b1);
-        i += 1;
+        let (d1, b1) = d0.overflowing_sub(borrow);
+        (diff[i], borrow, i) = (d1, u64::from(b0 || b1), i + 1);
     }
-    borrow == 1
+    (diff, borrow)
+}
+
+/// Returns `true` iff the 256-bit little-endian scalar is strictly less than `L`.
+fn scalar_is_canonical(s: &[u8; 32]) -> bool {
+    sub_scalar_l(&bytes32_to_limbs4(s)).1 == 1
 }
 
 /// Constant-time reduction of a 512-bit little-endian integer modulo `L`.
 fn reduce_512_mod_l(x: &[u64; 8]) -> [u8; 32] {
-    let mut rem = [0u64; 4];
-    let mut bit_idx = 512usize;
+    let (mut rem, mut bit_idx) = ([0u64; 4], 512usize);
     while bit_idx > 0 {
         bit_idx -= 1;
         let bit = (x[bit_idx >> 6] >> (bit_idx & 63)) & 1;
-        rem[3] = (rem[3] << 1) | (rem[2] >> 63);
-        rem[2] = (rem[2] << 1) | (rem[1] >> 63);
-        rem[1] = (rem[1] << 1) | (rem[0] >> 63);
-        rem[0] = (rem[0] << 1) | bit;
-
-        let mut diff = [0u64; 4];
-        let mut borrow = 0u64;
-        let mut k = 0usize;
-        while k < 4 {
-            let (d0, b0) = rem[k].overflowing_sub(SCALAR_L[k]);
-            let (d1, b1) = d0.overflowing_sub(borrow);
-            diff[k] = d1;
-            borrow = u64::from(b0 || b1);
-            k += 1;
-        }
+        rem = [(rem[0] << 1) | bit, (rem[1] << 1) | (rem[0] >> 63), (rem[2] << 1) | (rem[1] >> 63), (rem[3] << 1) | (rem[2] >> 63)];
+        let (diff, borrow) = sub_scalar_l(&rem);
         let mask = borrow.wrapping_sub(1);
-        k = 0;
-        while k < 4 {
+        for k in 0..4 {
             rem[k] = (diff[k] & mask) | (rem[k] & !mask);
-            k += 1;
         }
     }
     let mut out = [0u8; 32];
-    out[0..8].copy_from_slice(&rem[0].to_le_bytes());
-    out[8..16].copy_from_slice(&rem[1].to_le_bytes());
-    out[16..24].copy_from_slice(&rem[2].to_le_bytes());
-    out[24..32].copy_from_slice(&rem[3].to_le_bytes());
+    for i in 0..4 {
+        out[i * 8..i * 8 + 8].copy_from_slice(&rem[i].to_le_bytes());
+    }
     out
 }
 
 fn scalar_from_hash64(hash: &[u8; 64]) -> [u8; 32] {
     let mut x = [0u64; 8];
-    let mut i = 0usize;
-    while i < 8 {
+    for (i, slot) in x.iter_mut().enumerate() {
         let o = i * 8;
-        x[i] = u64::from_le_bytes([hash[o], hash[o + 1], hash[o + 2], hash[o + 3], hash[o + 4], hash[o + 5], hash[o + 6], hash[o + 7]]);
-        i += 1;
+        *slot = u64::from_le_bytes([hash[o], hash[o + 1], hash[o + 2], hash[o + 3], hash[o + 4], hash[o + 5], hash[o + 6], hash[o + 7]]);
     }
     reduce_512_mod_l(&x)
 }
 
 /// Computes `(a * b + c) mod L` in constant time.
 fn scalar_muladd(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 32] {
-    let to_limbs = |s: &[u8; 32]| -> [u64; 4] {
-        [
-            u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]),
-            u64::from_le_bytes([s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15]]),
-            u64::from_le_bytes([s[16], s[17], s[18], s[19], s[20], s[21], s[22], s[23]]),
-            u64::from_le_bytes([s[24], s[25], s[26], s[27], s[28], s[29], s[30], s[31]]),
-        ]
-    };
-    let (al, bl, cl) = (to_limbs(a), to_limbs(b), to_limbs(c));
-    let mut prod = [0u64; 8];
-    let mut i = 0usize;
-    while i < 4 {
+    let (al, bl, cl, mut prod) = (bytes32_to_limbs4(a), bytes32_to_limbs4(b), bytes32_to_limbs4(c), [0u64; 8]);
+    for i in 0..4 {
         let mut carry = 0u128;
-        let mut j = 0usize;
-        while j < 4 {
+        for j in 0..4 {
             let acc = (prod[i + j] as u128) + (al[i] as u128) * (bl[j] as u128) + carry;
-            prod[i + j] = acc as u64;
-            carry = acc >> 64;
-            j += 1;
+            (prod[i + j], carry) = (acc as u64, acc >> 64);
         }
         prod[i + 4] = prod[i + 4].wrapping_add(carry as u64);
-        i += 1;
     }
     let mut carry = 0u128;
-    i = 0;
-    while i < 4 {
+    for i in 0..4 {
         let acc = (prod[i] as u128) + (cl[i] as u128) + carry;
-        prod[i] = acc as u64;
-        carry = acc >> 64;
-        i += 1;
+        (prod[i], carry) = (acc as u64, acc >> 64);
     }
-    while i < 8 && carry != 0 {
-        let acc = (prod[i] as u128) + carry;
-        prod[i] = acc as u64;
-        carry = acc >> 64;
-        i += 1;
+    for slot in &mut prod[4..] {
+        if carry == 0 {
+            break;
+        }
+        let acc = (*slot as u128) + carry;
+        (*slot, carry) = (acc as u64, acc >> 64);
     }
     reduce_512_mod_l(&prod)
 }
@@ -998,34 +972,33 @@ fn clamp_ed25519_scalar(mut s: [u8; 32]) -> [u8; 32] {
 
 /// Derives the 32-byte RFC 8032 Ed25519 public key from a 32-byte private seed.
 pub fn ed25519_public_key(seed: &[u8; 32]) -> [u8; 32] {
-    let h = Sha512::digest(seed);
-    let mut a = [0u8; 32];
-    a.copy_from_slice(&h[..32]);
-    let a = clamp_ed25519_scalar(a);
-    Point::BASE.scalar_mul(&a).to_bytes()
+    let h = crate::auth::ZeroizeBuf(Sha512::digest(seed));
+    let mut a = crate::auth::ZeroizeBuf([0u8; 32]);
+    a.0.copy_from_slice(&h.0[..32]);
+    a.0 = clamp_ed25519_scalar(a.0);
+    Point::BASE.scalar_mul(&a.0).to_bytes()
 }
 
 /// Signs `msg` with a 32-byte RFC 8032 Ed25519 private seed, returning the 64-byte signature `(R || S)`.
 pub fn ed25519_sign(seed: &[u8; 32], msg: &[u8]) -> [u8; 64] {
-    let h = Sha512::digest(seed);
-    let mut a = [0u8; 32];
-    a.copy_from_slice(&h[..32]);
-    let a = clamp_ed25519_scalar(a);
-    let prefix = &h[32..64];
-    let pk = Point::BASE.scalar_mul(&a).to_bytes();
+    let h = crate::auth::ZeroizeBuf(Sha512::digest(seed));
+    let mut a = crate::auth::ZeroizeBuf([0u8; 32]);
+    a.0.copy_from_slice(&h.0[..32]);
+    a.0 = clamp_ed25519_scalar(a.0);
+    let pk = Point::BASE.scalar_mul(&a.0).to_bytes();
 
     let mut r_hash = Sha512::new();
-    r_hash.update(prefix);
+    r_hash.update(&h.0[32..64]);
     r_hash.update(msg);
-    let r = scalar_from_hash64(&r_hash.finalize());
-    let cap_r = Point::BASE.scalar_mul(&r).to_bytes();
+    let r = crate::auth::ZeroizeBuf(scalar_from_hash64(&crate::auth::ZeroizeBuf(r_hash.finalize()).0));
+    let cap_r = Point::BASE.scalar_mul(&r.0).to_bytes();
 
     let mut k_hash = Sha512::new();
     k_hash.update(&cap_r);
     k_hash.update(&pk);
     k_hash.update(msg);
     let k = scalar_from_hash64(&k_hash.finalize());
-    let s = scalar_muladd(&k, &a, &r);
+    let s = scalar_muladd(&k, &a.0, &r.0);
 
     let mut sig = [0u8; 64];
     sig[..32].copy_from_slice(&cap_r);

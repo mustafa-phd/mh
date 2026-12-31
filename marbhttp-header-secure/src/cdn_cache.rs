@@ -26,8 +26,8 @@
 use crate::{
     doc_err_enum, ensure,
     sfv::{self, BareItem, ListMember, SfvError},
-    sink::write_atomic,
-    trim_ows, write_i64_sink, ByteSink, TypedHeader, TypedHeaderName,
+    sink::{stage_atomic, write_atomic},
+    trim_ows, write_i64_sink, ByteSink, TypedHeaderName,
 };
 
 const SFV_INT_MAX: i64 = 999_999_999_999_999;
@@ -109,6 +109,28 @@ fn expect_bool_directive(member: ListMember<'_>) -> Result<bool, CdnCacheError> 
     }
 }
 
+#[inline]
+fn write_comma_sep(first: &mut bool, s: &mut dyn ByteSink) -> Result<(), CdnCacheError> {
+    if !*first {
+        s.try_extend_from_slice(b", ")?;
+    }
+    *first = false;
+    Ok(())
+}
+
+macro_rules! const_setters {
+    ($($(#[$doc:meta])* $fn_name:ident($arg:ident: $ty:ty) => $field:ident = $val:expr;)*) => {
+        $(
+            $(#[$doc])*
+            #[inline]
+            pub const fn $fn_name(mut self, $arg: $ty) -> Self {
+                self.$field = $val;
+                self
+            }
+        )*
+    };
+}
+
 impl CdnCacheControl {
     /// Creates an empty [`CdnCacheControl`] with all directives unset.
     #[inline]
@@ -129,88 +151,31 @@ impl CdnCacheControl {
         }
     }
 
-    /// Sets `max-age` in seconds.
-    #[inline]
-    pub const fn with_max_age(mut self, secs: i64) -> Self {
-        self.max_age = Some(secs);
-        self
-    }
-
-    /// Sets `s-maxage` in seconds.
-    #[inline]
-    pub const fn with_s_maxage(mut self, secs: i64) -> Self {
-        self.s_maxage = Some(secs);
-        self
-    }
-
-    /// Sets `no-cache`.
-    #[inline]
-    pub const fn with_no_cache(mut self, enabled: bool) -> Self {
-        self.no_cache = enabled;
-        self
-    }
-
-    /// Sets `no-store`.
-    #[inline]
-    pub const fn with_no_store(mut self, enabled: bool) -> Self {
-        self.no_store = enabled;
-        self
-    }
-
-    /// Sets `private`.
-    #[inline]
-    pub const fn with_private(mut self, enabled: bool) -> Self {
-        self.private = enabled;
-        self
-    }
-
-    /// Sets `public`.
-    #[inline]
-    pub const fn with_public(mut self, enabled: bool) -> Self {
-        self.public = enabled;
-        self
-    }
-
-    /// Sets `must-revalidate`.
-    #[inline]
-    pub const fn with_must_revalidate(mut self, enabled: bool) -> Self {
-        self.must_revalidate = enabled;
-        self
-    }
-
-    /// Sets `must-understand` (RFC 9111 §5.2.2.3).
-    #[inline]
-    pub const fn with_must_understand(mut self, enabled: bool) -> Self {
-        self.must_understand = enabled;
-        self
-    }
-
-    /// Sets `only-if-cached` (RFC 9111 §5.2.1.7).
-    #[inline]
-    pub const fn with_only_if_cached(mut self, enabled: bool) -> Self {
-        self.only_if_cached = enabled;
-        self
-    }
-
-    /// Sets `proxy-revalidate`.
-    #[inline]
-    pub const fn with_proxy_revalidate(mut self, enabled: bool) -> Self {
-        self.proxy_revalidate = enabled;
-        self
-    }
-
-    /// Sets `stale-while-revalidate` in seconds.
-    #[inline]
-    pub const fn with_stale_while_revalidate(mut self, secs: i64) -> Self {
-        self.stale_while_revalidate = Some(secs);
-        self
-    }
-
-    /// Sets `stale-if-error` in seconds.
-    #[inline]
-    pub const fn with_stale_if_error(mut self, secs: i64) -> Self {
-        self.stale_if_error = Some(secs);
-        self
+    const_setters! {
+        /// Sets `max-age` in seconds.
+        with_max_age(secs: i64) => max_age = Some(secs);
+        /// Sets `s-maxage` in seconds.
+        with_s_maxage(secs: i64) => s_maxage = Some(secs);
+        /// Sets `no-cache`.
+        with_no_cache(enabled: bool) => no_cache = enabled;
+        /// Sets `no-store`.
+        with_no_store(enabled: bool) => no_store = enabled;
+        /// Sets `private`.
+        with_private(enabled: bool) => private = enabled;
+        /// Sets `public`.
+        with_public(enabled: bool) => public = enabled;
+        /// Sets `must-revalidate`.
+        with_must_revalidate(enabled: bool) => must_revalidate = enabled;
+        /// Sets `must-understand` (RFC 9111 §5.2.2.3).
+        with_must_understand(enabled: bool) => must_understand = enabled;
+        /// Sets `only-if-cached` (RFC 9111 §5.2.1.7).
+        with_only_if_cached(enabled: bool) => only_if_cached = enabled;
+        /// Sets `proxy-revalidate`.
+        with_proxy_revalidate(enabled: bool) => proxy_revalidate = enabled;
+        /// Sets `stale-while-revalidate` in seconds.
+        with_stale_while_revalidate(secs: i64) => stale_while_revalidate = Some(secs);
+        /// Sets `stale-if-error` in seconds.
+        with_stale_if_error(secs: i64) => stale_if_error = Some(secs);
     }
 
     /// Returns `true` if `status` is heuristically cacheable by default under RFC 9110 §15.1 / RFC 9111 §3
@@ -303,71 +268,45 @@ impl CdnCacheControl {
 
     #[inline(never)]
     fn encode_into(&self, out: &mut dyn ByteSink) -> Result<usize, CdnCacheError> {
+        let head_ints = [(b"max-age=".as_slice(), self.max_age), (b"s-maxage=", self.s_maxage)];
+        let tail_ints = [(b"stale-while-revalidate=".as_slice(), self.stale_while_revalidate), (b"stale-if-error=", self.stale_if_error)];
+        let flags = [
+            (b"no-cache".as_slice(), self.no_cache),
+            (b"no-store", self.no_store),
+            (b"private", self.private),
+            (b"public", self.public),
+            (b"must-revalidate", self.must_revalidate),
+            (b"must-understand", self.must_understand),
+            (b"only-if-cached", self.only_if_cached),
+            (b"proxy-revalidate", self.proxy_revalidate),
+        ];
         for secs in [self.max_age, self.s_maxage, self.stale_while_revalidate, self.stale_if_error].into_iter().flatten() {
             ensure!((0..=SFV_INT_MAX).contains(&secs), CdnCacheError::InvalidDirective);
         }
-        let has_any = self.max_age.is_some()
-            || self.s_maxage.is_some()
-            || self.no_cache
-            || self.no_store
-            || self.private
-            || self.public
-            || self.must_revalidate
-            || self.must_understand
-            || self.only_if_cached
-            || self.proxy_revalidate
-            || self.stale_while_revalidate.is_some()
-            || self.stale_if_error.is_some();
+        let has_any = head_ints.iter().chain(&tail_ints).any(|(_, v)| v.is_some()) || flags.iter().any(|(_, f)| *f);
         ensure!(has_any, CdnCacheError::Empty);
-        if out.is_unbounded() {
-            out.reserve(64);
-        }
-        write_atomic(out, |s| {
-            let mut st = crate::sink::StageSink::<256>::new(s);
+        stage_atomic::<256, _>(out, 64, |st| {
             let mut first = true;
-            let mut sep = |s: &mut dyn ByteSink| -> Result<(), CdnCacheError> {
-                if !first {
-                    s.try_extend_from_slice(b", ")?;
+            for &(k, v) in &head_ints {
+                if let Some(secs) = v {
+                    write_comma_sep(&mut first, st)?;
+                    st.try_extend_from_slice(k)?;
+                    write_i64_sink(secs, st)?;
                 }
-                first = false;
-                Ok(())
-            };
-            if let Some(secs) = self.max_age {
-                sep(&mut st)?;
-                st.try_extend_from_slice(b"max-age=")?;
-                write_i64_sink(secs, &mut st)?;
             }
-            if let Some(secs) = self.s_maxage {
-                sep(&mut st)?;
-                st.try_extend_from_slice(b"s-maxage=")?;
-                write_i64_sink(secs, &mut st)?;
-            }
-            for (k, flag) in [
-                (b"no-cache".as_slice(), self.no_cache),
-                (b"no-store", self.no_store),
-                (b"private", self.private),
-                (b"public", self.public),
-                (b"must-revalidate", self.must_revalidate),
-                (b"must-understand", self.must_understand),
-                (b"only-if-cached", self.only_if_cached),
-                (b"proxy-revalidate", self.proxy_revalidate),
-            ] {
+            for &(k, flag) in &flags {
                 if flag {
-                    sep(&mut st)?;
+                    write_comma_sep(&mut first, st)?;
                     st.try_extend_from_slice(k)?;
                 }
             }
-            if let Some(secs) = self.stale_while_revalidate {
-                sep(&mut st)?;
-                st.try_extend_from_slice(b"stale-while-revalidate=")?;
-                write_i64_sink(secs, &mut st)?;
+            for &(k, v) in &tail_ints {
+                if let Some(secs) = v {
+                    write_comma_sep(&mut first, st)?;
+                    st.try_extend_from_slice(k)?;
+                    write_i64_sink(secs, st)?;
+                }
             }
-            if let Some(secs) = self.stale_if_error {
-                sep(&mut st)?;
-                st.try_extend_from_slice(b"stale-if-error=")?;
-                write_i64_sink(secs, &mut st)?;
-            }
-            st.finish()?;
             Ok(())
         })
     }
@@ -376,22 +315,6 @@ impl CdnCacheControl {
     #[inline(always)]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CdnCacheError> {
         self.encode_into(&mut crate::sink::DynSinkRef(out))
-    }
-}
-
-impl<'a> TypedHeader<'a> for CdnCacheControl {
-    type DecodeError = CdnCacheError;
-    type EncodeError = CdnCacheError;
-    const NAME: TypedHeaderName = TypedHeaderName::Custom(b"cdn-cache-control");
-
-    #[inline]
-    fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> {
-        Self::parse(value)
-    }
-
-    #[inline]
-    fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> {
-        Self::encode(self, out)
     }
 }
 
@@ -503,53 +426,21 @@ impl<'a> CacheStatusEntry<'a> {
         Self { cache, hit: false, fwd: None, fwd_status: None, ttl: None, stored: None, collapsed: None, key: None, detail: None, detail_is_token: false }
     }
 
-    /// Sets `;hit`.
-    #[inline]
-    pub const fn with_hit(mut self, hit: bool) -> Self {
-        self.hit = hit;
-        self
-    }
-
-    /// Sets `;fwd=<reason>`.
-    #[inline]
-    pub const fn with_fwd(mut self, fwd: CacheStatusForward) -> Self {
-        self.fwd = Some(fwd);
-        self
-    }
-
-    /// Sets `;fwd-status=<status>`.
-    #[inline]
-    pub const fn with_fwd_status(mut self, status: u16) -> Self {
-        self.fwd_status = Some(status);
-        self
-    }
-
-    /// Sets `;ttl=<seconds>`.
-    #[inline]
-    pub const fn with_ttl(mut self, ttl: i64) -> Self {
-        self.ttl = Some(ttl);
-        self
-    }
-
-    /// Sets `;stored=<bool>`.
-    #[inline]
-    pub const fn with_stored(mut self, stored: bool) -> Self {
-        self.stored = Some(stored);
-        self
-    }
-
-    /// Sets `;collapsed=<bool>`.
-    #[inline]
-    pub const fn with_collapsed(mut self, collapsed: bool) -> Self {
-        self.collapsed = Some(collapsed);
-        self
-    }
-
-    /// Sets `;key="..."`.
-    #[inline]
-    pub const fn with_key(mut self, key: &'a [u8]) -> Self {
-        self.key = Some(key);
-        self
+    const_setters! {
+        /// Sets `;hit`.
+        with_hit(hit: bool) => hit = hit;
+        /// Sets `;fwd=<reason>`.
+        with_fwd(fwd: CacheStatusForward) => fwd = Some(fwd);
+        /// Sets `;fwd-status=<status>`.
+        with_fwd_status(status: u16) => fwd_status = Some(status);
+        /// Sets `;ttl=<seconds>`.
+        with_ttl(ttl: i64) => ttl = Some(ttl);
+        /// Sets `;stored=<bool>`.
+        with_stored(stored: bool) => stored = Some(stored);
+        /// Sets `;collapsed=<bool>`.
+        with_collapsed(collapsed: bool) => collapsed = Some(collapsed);
+        /// Sets `;key="..."`.
+        with_key(key: &'a [u8]) => key = Some(key);
     }
 
     /// Sets `;detail="..."` as a Structured Field String.
@@ -676,15 +567,7 @@ impl<'a> CacheStatusEntry<'a> {
 
     #[inline(never)]
     fn encode_into(&self, out: &mut dyn ByteSink) -> Result<usize, CdnCacheError> {
-        if out.is_unbounded() {
-            out.reserve(64);
-        }
-        write_atomic(out, |s| {
-            let mut st = crate::sink::StageSink::<256>::new(s);
-            self.write_body(&mut st)?;
-            st.finish()?;
-            Ok(())
-        })
+        stage_atomic::<256, _>(out, 64, |st| self.write_body(st))
     }
 
     /// Transactionally encodes this [`CacheStatusEntry`] as an RFC 9651 Structured Field Item into `out`.
@@ -721,18 +604,13 @@ pub const fn parse_cache_status(input: &[u8]) -> CacheStatusIter<'_> {
 #[inline(never)]
 fn encode_cache_status_dyn(entries: &[CacheStatusEntry<'_>], out: &mut dyn ByteSink) -> Result<usize, CdnCacheError> {
     ensure!(!entries.is_empty(), CdnCacheError::Empty);
-    if out.is_unbounded() {
-        out.reserve(entries.len().saturating_mul(48));
-    }
-    write_atomic(out, |s| {
-        let mut st = crate::sink::StageSink::<256>::new(s);
+    stage_atomic::<256, _>(out, entries.len().saturating_mul(48), |st| {
         for (i, entry) in entries.iter().enumerate() {
             if i > 0 {
                 st.try_extend_from_slice(b", ")?;
             }
-            entry.write_body(&mut st)?;
+            entry.write_body(st)?;
         }
-        st.finish()?;
         Ok(())
     })
 }
@@ -743,7 +621,7 @@ pub fn encode_cache_status<S: ByteSink + ?Sized>(entries: &[CacheStatusEntry<'_>
     encode_cache_status_dyn(entries, &mut crate::sink::DynSinkRef(out))
 }
 
-/// Zero-copy validated RFC 9211 `Cache-Status` header wrapper implementing [`TypedHeader`].
+/// Zero-copy validated RFC 9211 `Cache-Status` header wrapper implementing [`crate::TypedHeader`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CacheStatus<'a> {
     raw: &'a [u8],
@@ -792,22 +670,6 @@ impl<'a> CacheStatus<'a> {
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CdnCacheError> {
         write_atomic(out, |s| Ok(s.try_extend_from_slice(self.raw)?))
-    }
-}
-
-impl<'a> TypedHeader<'a> for CacheStatus<'a> {
-    type DecodeError = CdnCacheError;
-    type EncodeError = CdnCacheError;
-    const NAME: TypedHeaderName = TypedHeaderName::Custom(b"cache-status");
-
-    #[inline]
-    fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> {
-        Self::parse(value)
-    }
-
-    #[inline]
-    fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> {
-        Self::encode(self, out)
     }
 }
 
@@ -952,19 +814,8 @@ impl<'a> NoVarySearch<'a> {
     #[inline(never)]
     fn encode_into(&self, out: &mut dyn ByteSink) -> Result<usize, CdnCacheError> {
         ensure!(self.key_order || !matches!(self.params, NoVarySearchParams::None) || self.except.is_some(), CdnCacheError::Empty);
-        if out.is_unbounded() {
-            out.reserve(64);
-        }
-        write_atomic(out, |s| {
-            let mut st = crate::sink::StageSink::<256>::new(s);
+        stage_atomic::<256, _>(out, 64, |st| {
             let mut first = true;
-            let mut sep = |s: &mut dyn ByteSink| -> Result<(), CdnCacheError> {
-                if !first {
-                    s.try_extend_from_slice(b", ")?;
-                }
-                first = false;
-                Ok(())
-            };
             let write_str_list = |s: &mut dyn ByteSink, it: NoVarySearchStringIter<'a>| -> Result<(), CdnCacheError> {
                 s.try_push(b'(')?;
                 for (i, name) in it.enumerate() {
@@ -977,27 +828,26 @@ impl<'a> NoVarySearch<'a> {
                 Ok(())
             };
             if self.key_order {
-                sep(&mut st)?;
+                write_comma_sep(&mut first, st)?;
                 st.try_extend_from_slice(b"key-order")?;
             }
             match self.params {
                 NoVarySearchParams::None => {}
                 NoVarySearchParams::All => {
-                    sep(&mut st)?;
+                    write_comma_sep(&mut first, st)?;
                     st.try_extend_from_slice(b"params")?;
                 }
                 NoVarySearchParams::List(_) => {
-                    sep(&mut st)?;
+                    write_comma_sep(&mut first, st)?;
                     st.try_extend_from_slice(b"params=")?;
-                    write_str_list(&mut st, self.params_iter())?;
+                    write_str_list(st, self.params_iter())?;
                 }
             }
             if self.except.is_some() {
-                sep(&mut st)?;
+                write_comma_sep(&mut first, st)?;
                 st.try_extend_from_slice(b"except=")?;
-                write_str_list(&mut st, self.except_iter())?;
+                write_str_list(st, self.except_iter())?;
             }
-            st.finish()?;
             Ok(())
         })
     }
@@ -1009,18 +859,8 @@ impl<'a> NoVarySearch<'a> {
     }
 }
 
-impl<'a> TypedHeader<'a> for NoVarySearch<'a> {
-    type DecodeError = CdnCacheError;
-    type EncodeError = CdnCacheError;
-    const NAME: TypedHeaderName = TypedHeaderName::Custom(b"no-vary-search");
-
-    #[inline]
-    fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> {
-        Self::parse(value)
-    }
-
-    #[inline]
-    fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> {
-        Self::encode(self, out)
-    }
+crate::typed::impl_typed_headers! {
+    CdnCacheControl => (TypedHeaderName::Custom(b"cdn-cache-control"), CdnCacheError, CdnCacheError, Self::parse, Self::encode);
+    CacheStatus<'a> => (TypedHeaderName::Custom(b"cache-status"), CdnCacheError, CdnCacheError, Self::parse, Self::encode);
+    NoVarySearch<'a> => (TypedHeaderName::Custom(b"no-vary-search"), CdnCacheError, CdnCacheError, Self::parse, Self::encode);
 }

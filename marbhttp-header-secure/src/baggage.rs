@@ -22,7 +22,7 @@
 //! assert_eq!(sink.as_slice(), b"k1=v1;p=1, k2=v2");
 //! ```
 
-use crate::{bail_if, doc_err_enum, ensure, is_tchar, sink::write_atomic, split_byte_swar, trim_ows, ByteSink, StreamCursor, TypedHeader, TypedHeaderName};
+use crate::{bail_if, doc_err_enum, ensure, is_tchar, sink::write_atomic, split_byte_swar, trim_ows, ByteSink, StreamCursor, TypedHeaderName};
 
 doc_err_enum! {
     /// Error returned when parsing or encoding a W3C `baggage` header.
@@ -408,7 +408,7 @@ pub fn encode_baggage_member_with_properties<S: ByteSink + ?Sized>(key: &[u8], v
     encode_member_with_props_dyn(key, value, properties, total, &mut crate::sink::DynSinkRef(out))
 }
 
-/// Zero-copy validated W3C `baggage` header wrapper implementing [`TypedHeader`].
+/// Zero-copy validated W3C `baggage` header wrapper implementing [`crate::TypedHeader`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Baggage<'a> {
     raw: &'a [u8],
@@ -471,18 +471,6 @@ impl<'a> Baggage<'a> {
     }
 }
 
-impl<'a> TypedHeader<'a> for Baggage<'a> {
-    type DecodeError = BaggageError;
-    type EncodeError = BaggageError;
-    const NAME: TypedHeaderName = TypedHeaderName::Custom(b"baggage");
-
-    #[inline]
-    fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> {
-        Self::parse(value)
-    }
-
-    #[inline]
-    fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> {
-        Self::encode(self, out)
-    }
+crate::typed::impl_typed_headers! {
+    Baggage<'a> => (TypedHeaderName::Custom(b"baggage"), BaggageError, BaggageError, Self::parse, Self::encode);
 }

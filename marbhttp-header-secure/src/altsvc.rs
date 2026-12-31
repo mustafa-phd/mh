@@ -16,7 +16,7 @@
 
 use crate::{
     _swar, doc_err_enum, ensure, eq_ascii_ci_fast, is_ctl_byte, is_tchar, parse_u64_decimal, scan_quoted_checked, scan_tchar_end, sink::write_atomic, skip_ows, trim_ows, uri::parse_authority_bytes, write_u64_sink,
-    ByteSink, KnownHeader, SinkOverflow, TypedHeader, TypedHeaderName,
+    ByteSink, KnownHeader, SinkOverflow, TypedHeaderName,
 };
 
 doc_err_enum! {
@@ -330,20 +330,8 @@ impl<'a> AltSvc<'a> {
     }
 }
 
-impl<'a> TypedHeader<'a> for AltSvc<'a> {
-    type DecodeError = AltSvcError;
-    type EncodeError = SinkOverflow;
-    const NAME: TypedHeaderName = TypedHeaderName::Known(KnownHeader::AltSvc);
-
-    #[inline]
-    fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> {
-        Self::parse(value)
-    }
-
-    #[inline]
-    fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> {
-        Self::encode(self, out)
-    }
+crate::typed::impl_typed_headers! {
+    AltSvc<'a> => (TypedHeaderName::Known(KnownHeader::AltSvc), AltSvcError, SinkOverflow, Self::parse, Self::encode);
 }
 
 #[inline(never)]
@@ -660,22 +648,23 @@ mod cache {
         }
 
         #[inline]
-        fn compute_backoff(&self, failures: u32) -> u64 {
+        fn backoff_secs(cfg: AltSvcCacheConfig, failures: u32) -> u64 {
             let shift = failures.saturating_sub(1).min(30);
-            let factor = 1u64 << shift;
-            self.config.initial_broken_backoff_secs.saturating_mul(factor).min(self.config.max_broken_backoff_secs)
+            cfg.initial_broken_backoff_secs.saturating_mul(1u64 << shift).min(cfg.max_broken_backoff_secs)
+        }
+
+        #[inline]
+        fn is_broken_key(&self, origin: &OriginKey, protocol_id: &[u8], host: &[u8], port: u16, now_secs: u64) -> bool {
+            if self.broken_alts.is_empty() {
+                return false;
+            }
+            let key = BrokenKeyRef { origin, protocol_id, host, port };
+            self.broken_alts.get(&key as &dyn BrokenKeyLike).is_some_and(|st| now_secs < st.broken_until)
         }
 
         #[inline]
         fn is_alt_broken_at(&self, origin: &OriginKey, alt: &CachedAltSvc, now_secs: u64) -> bool {
-            if alt.is_h3() && self.is_h3_broken(origin, now_secs) {
-                return true;
-            }
-            if self.broken_alts.is_empty() {
-                return false;
-            }
-            let key = BrokenKeyRef { origin, protocol_id: &alt.protocol_id, host: alt.effective_host(origin.host()), port: alt.port };
-            self.broken_alts.get(&key as &dyn BrokenKeyLike).is_some_and(|st| now_secs < st.broken_until)
+            (alt.is_h3() && self.is_h3_broken(origin, now_secs)) || self.is_broken_key(origin, &alt.protocol_id, alt.effective_host(origin.host()), alt.port, now_secs)
         }
 
         fn evict_one_origin(&mut self, now_secs: u64) {
@@ -759,17 +748,14 @@ mod cache {
         /// Marks a specific alternative `(protocol_id, host, port)` for `origin` as broken at `now_secs`,
         /// applying exponential backoff cooldown. Returns the monotonic timestamp until which it is cooled down.
         pub fn mark_broken(&mut self, origin: &OriginKey, protocol_id: &[u8], host: Option<&[u8]>, port: u16, now_secs: u64) -> u64 {
-            let eff_host = host.unwrap_or(origin.host());
+            let (cfg, eff_host) = (self.config, host.unwrap_or(origin.host()));
             let key_ref = BrokenKeyRef { origin, protocol_id, host: eff_host, port };
             if let Some(st) = self.broken_alts.get_mut(&key_ref as &dyn BrokenKeyLike) {
-                let failures = st.failures.saturating_add(1);
-                let shift = failures.saturating_sub(1).min(30);
-                let until = now_secs.saturating_add(self.config.initial_broken_backoff_secs.saturating_mul(1u64 << shift).min(self.config.max_broken_backoff_secs));
-                st.failures = failures;
-                st.broken_until = until;
-                return until;
+                st.failures = st.failures.saturating_add(1);
+                st.broken_until = now_secs.saturating_add(Self::backoff_secs(cfg, st.failures));
+                return st.broken_until;
             }
-            let until = now_secs.saturating_add(self.compute_backoff(1));
+            let until = now_secs.saturating_add(Self::backoff_secs(cfg, 1));
             let key = BrokenKey { origin: origin.clone(), protocol_id: Box::from(protocol_id), host: to_ascii_lower_box(eff_host), port };
             self.broken_alts.insert(key, BrokenState { failures: 1, broken_until: until });
             until
@@ -777,28 +763,28 @@ mod cache {
 
         /// Marks a specific alternative for `origin` as healthy, clearing any broken backoff state.
         pub fn mark_healthy(&mut self, origin: &OriginKey, protocol_id: &[u8], host: Option<&[u8]>, port: u16) {
-            if self.broken_alts.is_empty() {
-                return;
+            if !self.broken_alts.is_empty() {
+                let key = BrokenKeyRef { origin, protocol_id, host: host.unwrap_or(origin.host()), port };
+                self.broken_alts.remove(&key as &dyn BrokenKeyLike);
             }
-            let key = BrokenKeyRef { origin, protocol_id, host: host.unwrap_or(origin.host()), port };
-            self.broken_alts.remove(&key as &dyn BrokenKeyLike);
         }
 
         /// Returns `true` if the specific alternative `(protocol_id, host, port)` is currently in broken cooldown.
         pub fn is_broken(&self, origin: &OriginKey, protocol_id: &[u8], host: Option<&[u8]>, port: u16, now_secs: u64) -> bool {
-            if self.broken_alts.is_empty() {
-                return false;
-            }
-            let key = BrokenKeyRef { origin, protocol_id, host: host.unwrap_or(origin.host()), port };
-            self.broken_alts.get(&key as &dyn BrokenKeyLike).is_some_and(|st| now_secs < st.broken_until)
+            self.is_broken_key(origin, protocol_id, host.unwrap_or(origin.host()), port, now_secs)
         }
 
         /// Marks HTTP/3 as broken for `origin` at `now_secs` with exponential backoff cooldown,
         /// causing all `h3` / `h3-*` alternatives for `origin` to be skipped until cooldown expires.
         pub fn mark_h3_broken(&mut self, origin: &OriginKey, now_secs: u64) -> u64 {
-            let failures = self.broken_h3_origins.get(origin).map_or(1, |st| st.failures.saturating_add(1));
-            let until = now_secs.saturating_add(self.compute_backoff(failures));
-            self.broken_h3_origins.insert(origin.clone(), BrokenState { failures, broken_until: until });
+            let cfg = self.config;
+            if let Some(st) = self.broken_h3_origins.get_mut(origin) {
+                st.failures = st.failures.saturating_add(1);
+                st.broken_until = now_secs.saturating_add(Self::backoff_secs(cfg, st.failures));
+                return st.broken_until;
+            }
+            let until = now_secs.saturating_add(Self::backoff_secs(cfg, 1));
+            self.broken_h3_origins.insert(origin.clone(), BrokenState { failures: 1, broken_until: until });
             until
         }
 
