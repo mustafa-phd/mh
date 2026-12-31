@@ -1,5 +1,5 @@
 from RattleGenerated.Prelude use
-    Bool, List, [], cond, eqb, false, leb, length, not, true, ℕ, ◌&&◌, ◌||◌, ◌∷◌
+    Bool, List, [], cond, eqb, false, leb, length, ltb, not, true, ℕ, ◌&&◌, ◌||◌, ◌∷◌
 from std.List use reverse
 
 abbrev pub is_hex_byte : ℕ → Bool
@@ -52,3 +52,11 @@ is_valid_token68_spec xs =
     [] ↦ false
   | b ∷ rest ↦ is_t68_body_spec b && all_t68_body rest
   ]
+
+abbrev pub is_ctl_byte_spec : ℕ → Bool
+is_ctl_byte_spec b = ltb b 32 || eqb b 127
+
+abbrev pub all_non_ctl_bytes : List ℕ → Bool
+all_non_ctl_bytes [] = true
+all_non_ctl_bytes (b ∷ rest) = cond (is_ctl_byte_spec b) false (all_non_ctl_bytes rest)
+

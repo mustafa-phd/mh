@@ -97,3 +97,97 @@ pub fn find_line_feed_slice(buf: &[u8], start: usize) -> usize
     }
     n
 }
+
+/// Models `marbhttp-body-secure/src/timeout.rs::sub_ts`:
+/// monotonic saturating `(secs, nanos)` subtraction with `result.1 < 1_000_000_000`.
+#[total]
+pub fn sub_timestamp_elapsed(now_s: u64, now_ns: u32, start_s: u64, start_ns: u32) -> (u64, u32)
+    requires { now_ns < 1000000000 }
+    requires { start_ns < 1000000000 }
+    ensures { result.1 < 1000000000 }
+    ensures { now_s < start_s → result ≡ (0, 0) }
+    ensures { now_s ≡ start_s → now_ns ≤ start_ns → result ≡ (0, 0) }
+    ensures { start_s ≤ now_s → start_ns ≤ now_ns → result ≡ (now_s - start_s, now_ns - start_ns) }
+    ensures { start_s < now_s → now_ns < start_ns → result ≡ (now_s - start_s - 1, now_ns + 1000000000 - start_ns) }
+{
+    if now_s < start_s || (now_s == start_s && now_ns <= start_ns) {
+        (0, 0)
+    } else if now_ns >= start_ns {
+        (now_s - start_s, now_ns - start_ns)
+    } else {
+        (now_s - start_s - 1, now_ns + 1000000000 - start_ns)
+    }
+}
+
+/// Models `marbhttp-body-secure/src/timeout.rs::exceeds_duration`:
+/// strict lexicographic comparison `(elapsed_s, elapsed_ns) > (limit_s, limit_ns)`.
+#[total]
+pub fn exceeds_duration_limit(elapsed_s: u64, elapsed_ns: u32, limit_s: u64, limit_ns: u32) -> bool
+    requires { elapsed_ns < 1000000000 }
+    requires { limit_ns < 1000000000 }
+    ensures { limit_s < elapsed_s → result ≡ true }
+    ensures { elapsed_s < limit_s → result ≡ false }
+    ensures { elapsed_s ≡ limit_s → limit_ns < elapsed_ns → result ≡ true }
+    ensures { elapsed_s ≡ limit_s → elapsed_ns ≤ limit_ns → result ≡ false }
+{
+    elapsed_s > limit_s || (elapsed_s == limit_s && elapsed_ns > limit_ns)
+}
+
+/// Models `marbhttp-body-secure/src/timeout.rs::BodyTimeoutGuard` minimum throughput floor:
+/// after `elapsed_secs > 0`, `bytes_read` must be at least `elapsed_secs * min_bps`.
+#[total]
+pub fn min_throughput_rate_ok(bytes_read: u64, elapsed_secs: u64, min_bps: u64) -> bool
+    requires { elapsed_secs ≤ 4294967295 }
+    requires { min_bps ≤ 4294967295 }
+    ensures { elapsed_secs ≡ 0 → result ≡ true }
+    ensures { 0 < elapsed_secs → elapsed_secs * min_bps ≤ bytes_read → result ≡ true }
+    ensures { 0 < elapsed_secs → bytes_read < elapsed_secs * min_bps → result ≡ false }
+{
+    if elapsed_secs == 0 {
+        true
+    } else {
+        bytes_read >= elapsed_secs * min_bps
+    }
+}
+
+/// Models `marbhttp-body-secure/src/timeout.rs::BodyTimeoutGuard` sticky error latching:
+/// `0 = Active`, `1 = TotalTimeout`, `2 = IdleTimeout`, `3 = MinThroughput`.
+#[total]
+pub fn timeout_guard_latch_error(latched: u8, new_err: u8) -> u8
+    requires { latched ≤ 3 }
+    requires { new_err ≤ 3 }
+    ensures { 1 ≤ latched → result ≡ latched }
+    ensures { latched ≡ 0 → result ≡ new_err }
+    ensures { result ≤ 3 }
+{
+    if latched != 0 {
+        latched
+    } else {
+        new_err
+    }
+}
+
+/// Models `marbhttp-body-secure/src/digest.rs::constant_time_eq`:
+/// compares two byte slices without early return on byte mismatch.
+#[total]
+pub fn constant_time_eq_slice(a: &[u8], b: &[u8]) -> bool
+    ensures exact { result ≡ specs.bytes_eq_spec a.now b.now }
+    ensures len_mismatch { length a.now ≢ length b.now → result ≡ false }
+    ensures eq_all {
+        result ≡ true → (j : ℕ) → j < length a.now
+        → item_at a.now j ≡ item_at b.now j
+    }
+{
+    let n = a.len();
+    if n != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    let mut i: usize = 0;
+    while i < n {
+        diff |= a[i] ^ b[i];
+        i += 1;
+    }
+    diff == 0
+}
+

@@ -113,3 +113,74 @@ pub fn parse_chunk_size_slice(buf: &[u8], max_chunk_size: u64) -> Option<u64>
     }
     Some(acc)
 }
+
+/// Validates that a chunk payload of length `chunk_len` plus its 2-byte trailing CRLF
+/// fits inside `buf_len` starting at `pos` without `usize` overflow.
+#[total]
+pub fn chunk_data_slice_in_bounds(pos: usize, chunk_len: usize, buf_len: usize) -> Option<usize>
+    requires { pos ≤ buf_len }
+    ensures { buf_len - pos < 2 → result ≡ None }
+    ensures { 2 ≤ buf_len - pos → chunk_len > buf_len - pos - 2 → result ≡ None }
+    ensures { 2 ≤ buf_len - pos → chunk_len ≤ buf_len - pos - 2 → result ≡ Some (pos + chunk_len + 2) }
+{
+    if buf_len - pos < 2 || chunk_len > buf_len - pos - 2 {
+        None
+    } else {
+        Some(pos + chunk_len + 2)
+    }
+}
+
+/// Models `marbhttp-body-secure/src/lib.rs::validate_trailers_slow` trailer count cap.
+#[total]
+pub fn trailer_count_admit(count: usize, max_trailers: usize) -> Option<usize>
+    requires { count ≤ max_trailers }
+    ensures { count ≡ max_trailers → result ≡ None }
+    ensures { count < max_trailers → result ≡ Some (count + 1) }
+{
+    if count == max_trailers {
+        None
+    } else {
+        Some(count + 1)
+    }
+}
+
+/// Models `marbhttp-body-secure/src/lib.rs::validate_trailers_slow` cumulative trailer byte cap.
+#[total]
+pub fn trailer_bytes_admit(total: usize, line_len: usize, max_trailer_bytes: usize) -> Option<usize>
+    requires { total ≤ max_trailer_bytes }
+    ensures { line_len > max_trailer_bytes - total → result ≡ None }
+    ensures { line_len ≤ max_trailer_bytes - total → result ≡ Some (total + line_len) }
+{
+    if line_len > max_trailer_bytes - total {
+        None
+    } else {
+        Some(total + line_len)
+    }
+}
+
+/// Enforces cumulative decoded chunked body byte ceiling without `u64` overflow.
+#[total]
+pub fn chunked_body_total_admit(decoded: u64, chunk_len: u64, max_body: u64) -> Option<u64>
+    requires { decoded ≤ max_body }
+    ensures { chunk_len > max_body - decoded → result ≡ None }
+    ensures { chunk_len ≤ max_body - decoded → result ≡ Some (decoded + chunk_len) }
+{
+    if chunk_len > max_body - decoded {
+        None
+    } else {
+        Some(decoded + chunk_len)
+    }
+}
+
+/// Models `marbhttp-body-secure/src/lib.rs::is_forbidden_classified` (RFC 9110 §6.5.1):
+/// framing (`Content-Length`, `Transfer-Encoding`), auth, or routing headers are forbidden in trailers.
+#[total]
+pub fn is_forbidden_trailer_flag(is_framing: bool, is_auth: bool, is_routing: bool) -> bool
+    ensures { is_framing ≡ true → result ≡ true }
+    ensures { is_auth ≡ true → result ≡ true }
+    ensures { is_routing ≡ true → result ≡ true }
+    ensures { is_framing ≡ false → is_auth ≡ false → is_routing ≡ false → result ≡ false }
+{
+    is_framing || is_auth || is_routing
+}
+

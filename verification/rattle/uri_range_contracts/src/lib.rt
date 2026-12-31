@@ -187,3 +187,59 @@ pub fn parse_port_slice(buf: &[u8]) -> Option<u16>
     }
     Some(acc as u16)
 }
+
+/// Resolves an RFC 9110 §14.1.2 open-ended byte range (`bytes=start-`) against `entity_len`,
+/// returning `Some((start, entity_len - 1))` iff `start < entity_len`.
+#[total]
+pub fn resolve_open_ended_range(start: u64, entity_len: u64) -> Option<(u64, u64)>
+    ensures { entity_len ≡ 0 → result ≡ None }
+    ensures { start ≥ entity_len → result ≡ None }
+    ensures { start < entity_len → result ≡ Some (start, entity_len - 1) }
+{
+    if start >= entity_len {
+        None
+    } else {
+        Some((start, entity_len - 1))
+    }
+}
+
+/// Models `marbhttp-header-secure/src/range.rs::ResolvedByteRange` inclusive byte count `end - start + 1`.
+#[total]
+pub fn resolved_range_len(start: u64, end: u64) -> u64
+    requires { start ≤ end }
+    requires { end < 18446744073709551615 }
+    ensures { result ≡ end - start + 1 }
+    ensures { 1 ≤ result }
+{
+    end - start + 1
+}
+
+/// Overflow-safe RFC 9110 byte-range coalescing predicate: returns `true` iff `next_start`
+/// overlaps or lies within `max_gap` bytes after `prev_end`.
+#[total]
+pub fn ranges_should_coalesce(prev_end: u64, next_start: u64, max_gap: u64) -> bool
+    ensures { next_start ≤ prev_end → result ≡ true }
+    ensures { prev_end < next_start → next_start - prev_end - 1 ≤ max_gap → result ≡ true }
+    ensures { prev_end < next_start → max_gap < next_start - prev_end - 1 → result ≡ false }
+{
+    if next_start <= prev_end {
+        true
+    } else {
+        next_start - prev_end - 1 <= max_gap
+    }
+}
+
+/// Models `marbhttp-header-secure/src/range.rs::write_lit` checked buffer append bound.
+#[total]
+pub fn format_content_range_fits(pos: usize, lit_len: usize, cap: usize) -> Option<usize>
+    requires { pos ≤ cap }
+    ensures { lit_len > cap - pos → result ≡ None }
+    ensures { lit_len ≤ cap - pos → result ≡ Some (pos + lit_len) }
+{
+    if lit_len > cap - pos {
+        None
+    } else {
+        Some(pos + lit_len)
+    }
+}
+

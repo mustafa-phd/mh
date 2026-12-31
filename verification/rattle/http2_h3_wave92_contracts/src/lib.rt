@@ -112,3 +112,74 @@ pub fn effective_goaway_min_id(initial_id: u32, queued_ids: &[u32]) -> u32
     }
     best
 }
+
+/// Models `marbhttp-h2/src/conn/settings.rs::track_min_final`:
+/// tracks the minimum peer `SETTINGS_HEADER_TABLE_SIZE` across a SETTINGS frame.
+#[total]
+pub fn h2_track_min_table_size(cur_min: usize, val: usize) -> usize
+    ensures { result ≤ cur_min }
+    ensures { result ≤ val }
+    ensures { val ≤ cur_min → result ≡ val }
+    ensures { cur_min < val → result ≡ cur_min }
+{
+    if val <= cur_min {
+        val
+    } else {
+        cur_min
+    }
+}
+
+/// Models `marbhttp-h2/src/conn/settings.rs::update_immutable_bool_setting` (RFC 9218):
+/// accepts `0`/`1`, and once set forbids changing the boolean value.
+#[total]
+pub fn h2_immutable_bool_setting(has_prev: bool, prev: bool, val: u32) -> Option<bool>
+    ensures { 1 < val → result ≡ None }
+    ensures { has_prev ≡ false → val ≡ 0 → result ≡ Some false }
+    ensures { has_prev ≡ false → val ≡ 1 → result ≡ Some true }
+    ensures { has_prev ≡ true → prev ≡ true → val ≡ 0 → result ≡ None }
+    ensures { has_prev ≡ true → prev ≡ false → val ≡ 1 → result ≡ None }
+{
+    if val > 1 {
+        return None;
+    }
+    let b = val == 1;
+    if has_prev && prev != b {
+        None
+    } else {
+        Some(b)
+    }
+}
+
+/// Models `marbhttp-h3/src/conn.rs::clamp_varint_u64`:
+/// clamps any `u64` setting value to QUIC `MAX_VARINT` (`2^62 - 1 = 4_611_686_018_427_387_903`).
+#[total]
+pub fn h3_clamp_varint_u64(v: u64) -> u64
+    ensures { result ≤ 4611686018427387903 }
+    ensures { v ≤ 4611686018427387903 → result ≡ v }
+    ensures { 4611686018427387903 < v → result ≡ 4611686018427387903 }
+{
+    if v > 4611686018427387903 {
+        4611686018427387903
+    } else {
+        v
+    }
+}
+
+/// Models `marbhttp-h3/src/conn.rs::GoAwayStreamDisposition` (RFC 9114 §5.2):
+/// returns `0 = Active`, `1 = MayHaveBeenProcessed` (`stream_id < goaway_id`),
+/// `2 = GuaranteedUnprocessed` (`goaway_id <= stream_id`).
+#[total]
+pub fn h3_goaway_stream_disposition(has_goaway: bool, goaway_id: u64, stream_id: u64) -> u8
+    ensures { has_goaway ≡ false → result ≡ 0 }
+    ensures { has_goaway ≡ true → stream_id < goaway_id → result ≡ 1 }
+    ensures { has_goaway ≡ true → goaway_id ≤ stream_id → result ≡ 2 }
+{
+    if !has_goaway {
+        0
+    } else if stream_id < goaway_id {
+        1
+    } else {
+        2
+    }
+}
+

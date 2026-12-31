@@ -3,10 +3,12 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.header_secure_auth_sig_contracts.crate.given use
     is_valid_token68_slice-given,
+    validate_basic_no_ctl_slice-given,
     validate_http_sig_covered_ids-given,
     validate_percent_encoding_slice-given
 from Rattle.header_secure_auth_sig_contracts.specs use
     all_distinct_spec,
+    all_non_ctl_bytes,
     all_t68_body,
     elem_not_in,
     is_valid_token68_spec,
@@ -60,4 +62,15 @@ is_valid_token68_slice = record {
     × (now.i ≤ now.n)
     × (all_t68_body (drop now.i (take now.n now.buf.now)) ≡ is_valid_token68_spec now.buf.now);
   loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub validate_basic_no_ctl_slice {𝓁} : validate_basic_no_ctl_slice-given {𝓁, _}
+validate_basic_no_ctl_slice = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.n)
+    × (all_non_ctl_bytes (drop now.i now.buf.now) ≡ all_non_ctl_bytes now.buf.now)
+    × ((j : ℕ) → j < now.i → (b : ℕ) → get_elem? now.buf.now j ≡ Some b
+        → (32 ≤ b) × (b ≢ 127));
+  loop-i-measure = λ now. length now.buf - now.i;
 }

@@ -115,3 +115,57 @@ pub fn validate_decompressed_chunk_stream(chunks: &[u64], max_output_bytes: u64)
     }
     Some(total)
 }
+
+/// Models `marbhttp-body/src/codec.rs::DEFAULT_MAX_ZSTD_WINDOW_BYTES` (`8 MiB = 8_388_608`).
+#[total]
+pub fn zstd_window_within_default(window_bytes: usize) -> bool
+    ensures { window_bytes ≡ 0 → result ≡ false }
+    ensures { 8388608 < window_bytes → result ≡ false }
+    ensures { 1 ≤ window_bytes → window_bytes ≤ 8388608 → result ≡ true }
+{
+    window_bytes >= 1 && window_bytes <= 8388608
+}
+
+/// Models `marbhttp-body/src/codec.rs::DEFAULT_MAX_BROTLI_WINDOW_BYTES` (`16 MiB = 16_777_216`).
+#[total]
+pub fn brotli_window_within_default(window_bytes: usize) -> bool
+    ensures { window_bytes ≡ 0 → result ≡ false }
+    ensures { 16777216 < window_bytes → result ≡ false }
+    ensures { 1 ≤ window_bytes → window_bytes ≤ 16777216 → result ≡ true }
+{
+    window_bytes >= 1 && window_bytes <= 16777216
+}
+
+/// Models `marbhttp-body/src/codec.rs::DEFAULT_MAX_GZIP_HEADER_BYTES` (`64 KiB = 65_536`).
+#[total]
+pub fn gzip_header_within_default(header_bytes: usize) -> bool
+    ensures { header_bytes ≤ 65536 → result ≡ true }
+    ensures { 65536 < header_bytes → result ≡ false }
+{
+    header_bytes <= 65536
+}
+
+/// Models `marbhttp-body/src/codec.rs::DEFAULT_MAX_ENCODING_DEPTH` (`4` stacked layers).
+#[total]
+pub fn encoding_depth_within_default(depth: usize) -> bool
+    ensures { depth ≤ 4 → result ≡ true }
+    ensures { 4 < depth → result ≡ false }
+{
+    depth <= 4
+}
+
+/// Models `marbhttp-body/src/codec.rs::drain_vec_out` bounded drain length `min(avail, dst_rem)`.
+#[total]
+pub fn drain_vec_out_step(avail: usize, dst_rem: usize) -> usize
+    ensures { result ≤ avail }
+    ensures { result ≤ dst_rem }
+    ensures { avail ≤ dst_rem → result ≡ avail }
+    ensures { dst_rem < avail → result ≡ dst_rem }
+{
+    if avail <= dst_rem {
+        avail
+    } else {
+        dst_rem
+    }
+}
+

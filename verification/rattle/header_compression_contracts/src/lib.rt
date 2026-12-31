@@ -253,3 +253,46 @@ pub fn hpack_table_post_insert_size(evicted_size: usize, entry_sz: usize, max_si
         Some(evicted_size + entry_sz)
     }
 }
+
+/// Models `marbhttp-h3/src/qpack.rs::static_entry` RFC 9204 Appendix A static table bound (`idx < 99`).
+#[total]
+pub fn qpack_static_index_valid(idx: u64) -> bool
+    ensures { idx < 99 → result ≡ true }
+    ensures { 99 ≤ idx → result ≡ false }
+{
+    idx < 99
+}
+
+/// Models RFC 9204 §3.2.2 `MaxEntries = floor(MaxTableCapacity / 32)` for QPACK dynamic tables.
+#[total]
+pub fn qpack_max_entries_from_capacity(capacity: usize) -> usize
+    ensures { result ≡ capacity / 32 }
+    ensures { result * 32 ≤ capacity }
+{
+    capacity / 32
+}
+
+/// Models RFC 9204 §3.2.6 QPACK post-base index translation:
+/// `abs = base + post_base_idx` is valid iff `abs < insert_count` without `u64` overflow.
+#[total]
+pub fn qpack_post_base_to_abs(base: u64, post_base_idx: u64, insert_count: u64) -> Option<u64>
+    requires { base ≤ insert_count }
+    ensures { post_base_idx ≥ insert_count - base → result ≡ None }
+    ensures { post_base_idx < insert_count - base → result ≡ Some (base + post_base_idx) }
+{
+    if post_base_idx >= insert_count - base {
+        None
+    } else {
+        Some(base + post_base_idx)
+    }
+}
+
+/// Enforces RFC 7541 §6.3 HPACK dynamic table size update bound (`new_size <= max_allowed`).
+#[total]
+pub fn hpack_table_resize_valid(new_size: usize, max_allowed: usize) -> bool
+    ensures { new_size ≤ max_allowed → result ≡ true }
+    ensures { max_allowed < new_size → result ≡ false }
+{
+    new_size <= max_allowed
+}
+

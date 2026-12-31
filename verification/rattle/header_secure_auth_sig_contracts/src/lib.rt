@@ -305,3 +305,63 @@ pub fn http_sig_canonical_line_fits(
         Some(used + need)
     }
 }
+
+/// Models `marbhttp-header-secure/src/auth.rs::has_basic_ctl` byte predicate:
+/// returns `true` for ASCII control bytes (`0x00..=0x1f` or `0x7f`).
+#[total]
+pub fn is_basic_ctl_byte(b: u8) -> bool
+    ensures { result ≡ (ltb b 32 || eqb b 127) }
+{
+    b < 32 || b == 127
+}
+
+/// Models `marbhttp-header-secure/src/auth.rs::parse_param_val_end` slice bounds (`vs <= ve <= len`).
+#[total]
+pub fn auth_param_val_bounds(vs: usize, ve: usize, len: usize) -> bool
+    ensures { result ≡ true → (vs ≤ ve) × (ve ≤ len) }
+    ensures { vs ≤ ve → ve ≤ len → result ≡ true }
+{
+    vs <= ve && ve <= len
+}
+
+/// Validates an RFC 9421 signature label length (`1 <= len <= max_len`).
+#[total]
+pub fn validate_http_sig_label_len(len: usize, max_len: usize) -> bool
+    ensures { len ≡ 0 → result ≡ false }
+    ensures { max_len < len → result ≡ false }
+    ensures { 1 ≤ len → len ≤ max_len → result ≡ true }
+{
+    len >= 1 && len <= max_len
+}
+
+/// Enforces RFC 9421 signature timestamp validity window (`created <= now_secs <= expires`).
+#[total]
+pub fn http_sig_window_not_expired(now_secs: u64, created: u64, expires: u64) -> bool
+    ensures { now_secs < created → result ≡ false }
+    ensures { expires < now_secs → result ≡ false }
+    ensures { created ≤ now_secs → now_secs ≤ expires → result ≡ true }
+{
+    now_secs >= created && now_secs <= expires
+}
+
+/// Models `marbhttp-header-secure/src/auth.rs::has_basic_ctl`:
+/// validates that a decoded RFC 7617 Basic credential slice contains zero ASCII control bytes.
+#[total]
+pub fn validate_basic_no_ctl_slice(buf: &[u8]) -> bool
+    ensures exact { result ≡ specs.all_non_ctl_bytes buf.now }
+    ensures clean {
+        result ≡ true → (j : ℕ) → j < length buf.now
+        → (b : ℕ) → item_at buf.now j ≡ Some b → (32 ≤ b) × (b ≢ 127)
+    }
+{
+    let n = buf.len();
+    let mut i: usize = 0;
+    while i < n {
+        if is_basic_ctl_byte(buf[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
