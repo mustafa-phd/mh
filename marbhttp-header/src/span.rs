@@ -1543,6 +1543,30 @@ fn finish_secure_req_scan_meta(b: &[u8], pre: &[u8], pre_n: &[u8], init: &[Heade
     }
 }
 #[inline(always)]
+fn fast_parse_content_length(pre_n: &[u8], init: &[Header], cli: usize, max_cl: u64) -> Option<u64> {
+    let hk = init.get(cli)?;
+    if hk.name.len != 14 {
+        return None;
+    }
+    let kn = hk.name.get(pre_n)?;
+    if !marbhttp_header_secure::_swar::eq_ascii_8(kn, 0, b"content-") || !marbhttp_header_secure::_swar::eq_ascii_4(kn, 8, b"leng") || (crate::simd::read_le_u16(kn, 12) | 0x2020) != u16::from_le_bytes(*b"th") {
+        return None;
+    }
+    let kv = hk.value.get(pre_n)?;
+    if kv.is_empty() || kv.len() > 10 {
+        return None;
+    }
+    let mut cl = 0u64;
+    for &c in kv {
+        let d = c.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        cl = cl * 10 + d as u64;
+    }
+    (cl <= max_cl).then_some(cl)
+}
+#[inline(always)]
 fn finish_secure_req_fast_meta(b: &[u8], pre: &[u8], pre_n: &[u8], init: &[Header], sec_mask: u64, (ver, strict_crlf): (u8, bool), g: &SecureConfig) -> Option<Result<SecureMetadata, SecureError>> {
     if sec_mask != 0 {
         let (hi, ci) = split_two_sec_slots(sec_mask, init, 4);
@@ -1550,12 +1574,50 @@ fn finish_secure_req_fast_meta(b: &[u8], pre: &[u8], pre_n: &[u8], init: &[Heade
             && h0.name.len == 4
             && (h0.name.off as usize) + 4 <= pre_n.len()
             && marbhttp_header_secure::_swar::is_host_w4(crate::simd::read_le_u32(pre_n, h0.name.off as usize) | 0x2020_2020)
-            && let Some(conn) = fast_connection_signal(pre_n, init, ci)
         {
-            if !crate::simd::host_valid_fast(pre, h0.value) {
-                return Some(Err(SecureError::MalformedHost));
+            if let Some(conn) = fast_connection_signal(pre_n, init, ci) {
+                if !crate::simd::host_valid_fast(pre, h0.value) {
+                    return Some(Err(SecureError::MalformedHost));
+                }
+                return Some(Ok(SecureMetadata::_new(None, false, Some(h0.value), None, false, conn)));
             }
-            return Some(Ok(SecureMetadata::_new(None, false, Some(h0.value), None, false, conn)));
+            if let Some(cl) = fast_parse_content_length(pre_n, init, ci, g.max_content_length) {
+                if !crate::simd::host_valid_fast(pre, h0.value) {
+                    return Some(Err(SecureError::MalformedHost));
+                }
+                return Some(Ok(SecureMetadata::_new(Some(cl), false, Some(h0.value), None, false, ConnectionSignals::default())));
+            }
+        } else {
+            let r1 = sec_mask & (sec_mask - 1);
+            let r2 = r1 & (r1.wrapping_sub(1));
+            if r2 != 0 && (r2 & (r2 - 1)) == 0 {
+                let (s0, s1, s2) = (sec_mask.trailing_zeros() as usize, r1.trailing_zeros() as usize, r2.trailing_zeros() as usize);
+                let (mut hi, mut cli, mut ci) = (usize::MAX, usize::MAX, usize::MAX);
+                let mut ok = true;
+                for s in [s0, s1, s2] {
+                    match init.get(s).map(|h| h.name.len) {
+                        Some(4) if hi == usize::MAX => hi = s,
+                        Some(14) if cli == usize::MAX => cli = s,
+                        Some(10) if ci == usize::MAX => ci = s,
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok
+                    && let Some(h0) = init.get(hi)
+                    && (h0.name.off as usize) + 4 <= pre_n.len()
+                    && marbhttp_header_secure::_swar::is_host_w4(crate::simd::read_le_u32(pre_n, h0.name.off as usize) | 0x2020_2020)
+                    && let Some(cl) = fast_parse_content_length(pre_n, init, cli, g.max_content_length)
+                    && let Some(conn) = fast_connection_signal(pre_n, init, ci)
+                {
+                    if !crate::simd::host_valid_fast(pre, h0.value) {
+                        return Some(Err(SecureError::MalformedHost));
+                    }
+                    return Some(Ok(SecureMetadata::_new(Some(cl), false, Some(h0.value), None, false, conn)));
+                }
+            }
         }
     }
     finish_secure_req_scan_meta(b, pre, pre_n, init, sec_mask, (ver, strict_crlf), g)
@@ -1567,30 +1629,10 @@ fn finish_secure_resp_fast_meta(b: &[u8], pre: &[u8], pre_n: &[u8], init: &[Head
     }
     if code >= 200 && code != 204 {
         let (cli, ci) = split_two_sec_slots(sec_mask, init, 14);
-        if let Some(hk) = init.get(cli)
-            && hk.name.len == 14
-            && let Some(kn) = hk.name.get(pre_n)
-            && marbhttp_header_secure::_swar::eq_ascii_8(kn, 0, b"content-")
-            && marbhttp_header_secure::_swar::eq_ascii_4(kn, 8, b"leng")
-            && (crate::simd::read_le_u16(kn, 12) | 0x2020) == u16::from_le_bytes(*b"th")
-            && let Some(kv) = hk.value.get(pre_n)
-            && !kv.is_empty()
-            && kv.len() <= 10
+        if let Some(cl) = fast_parse_content_length(pre_n, init, cli, g.max_content_length)
             && let Some(conn) = fast_connection_signal(pre_n, init, ci)
         {
-            let mut cl = 0u64;
-            let mut ok = true;
-            for &c in kv {
-                let d = c.wrapping_sub(b'0');
-                if d > 9 {
-                    ok = false;
-                    break;
-                }
-                cl = cl * 10 + d as u64;
-            }
-            if ok && cl <= g.max_content_length {
-                return Some(Ok(SecureMetadata::_new(Some(cl), false, None, None, false, conn)));
-            }
+            return Some(Ok(SecureMetadata::_new(Some(cl), false, None, None, false, conn)));
         }
     }
     let scan = FramingState::_scan_fused_masked::<true>(pre_n, init, sec_mask, ver, code, g)?;
@@ -1828,15 +1870,28 @@ fn continue_short_sec_resp(
     let packed = crate::simd::pack_fused(end, cnt, false, HeadMeta::new(HeadMeta::METHOD_UNKNOWN, tail_crlf, 0));
     (finish_secure_resp(b, b, head, init, (packed, 0), mh, g), total_cnt)
 }
+#[doc = "Parses a contiguous buffer of pipelined HTTP/1.x request heads into `out`, returning `(parsed_count, bytes_consumed)`."]
+#[doc = "Stops cleanly on an incomplete trailing head and hoists runtime SIMD dispatch once across the entire batch."]
+#[inline]
+pub fn parse_requests_batch<const N: usize>(buf: &[u8], out: &mut [RequestN<N>]) -> Result<(usize, usize), Error> {
+    crate::simd::parse_requests_batch_simd(buf, out)
+}
+#[doc = "Parses a contiguous buffer of pipelined HTTP/1.x response heads into `out`, returning `(parsed_count, bytes_consumed)`."]
+#[doc = "Stops cleanly on an incomplete trailing head and hoists runtime SIMD dispatch once across the entire batch."]
+#[inline]
+pub fn parse_responses_batch<const N: usize>(buf: &[u8], out: &mut [ResponseN<N>]) -> Result<(usize, usize), Error> {
+    crate::simd::parse_responses_batch_simd(buf, out)
+}
 macro_rules! define_msg_pipeline { (@short_fast , $b:ident, $o:ident, $rc:ident) => {
-            #[cfg(target_arch = "x86_64")] if (16..=80).contains(&$b.len()) { let (prev, (r, _)) = ($o.count.min($o.headers.len()), crate::simd::parse_request_short_fast::<false>($b, &mut crate::simd::InitBuf::from_slice(&mut $o.headers)));
+            #[cfg(target_arch = "x86_64")] if $b.len() >= 16 { let (prev, pre) = ($o.count.min($o.headers.len()), if $b.len() > 80 { &$b[..80] } else { $b }); let (r, _) = crate::simd::parse_request_short_fast::<false>(pre, &mut crate::simd::InitBuf::from_slice(&mut $o.headers));
                 if (r & crate::simd::SHORT_OK_BIT) != 0 { let (cnt, mlen) = (((r >> 24) & 0xff) as usize, ((r >> 17) & 7) as u32); ($o.method, $o.path, $o.version, $o.count) = (Span { off: 0, len: mlen }, Span { off: mlen + 1, len: ((r >> 8) & 0xff) as u32 }, ((r >> 16) & 1) as u8, cnt); clear_tail_if(&mut $o.headers, cnt, prev); return Ok((r & 0xff) as usize); }
                 if (r & crate::simd::SHORT_PARTIAL_BIT) != 0 { let (pos, cnt, mlen) = ((r & 0xff) as usize, ((r >> 24) & 0xff) as usize, ((r >> 17) & 7) as u32);
                     match crate::simd::dispatch_parse_headers_from(capped_head($b), pos, &mut crate::simd::InitBuf::from_slice(&mut $o.headers[cnt..])) {
                         Ok((end, more)) => { let total = cnt + more; ($o.method, $o.path, $o.version, $o.count) = (Span { off: 0, len: mlen }, Span { off: mlen + 1, len: ((r >> 8) & 0xff) as u32 }, ((r >> 16) & 1) as u8, total); clear_tail_if(&mut $o.headers, total, prev); return Ok(end); }
                         Err(e) => { $o.count = cnt.max(prev); $rc($o); return Err(cap_inc(e, $b.len() > crate::simd::MAX_TOTAL)); }
-                    } } } }; (@short_fast $len:ident, $b:ident, $o:ident, $rc:ident) => { #[cfg(target_arch = "x86_64")] if (16..=80).contains(&$b.len()) {
-                let (prev, r) = ($o.count.min($o.headers.len()), crate::simd::parse_response_short_fast::<false>($b, &mut crate::simd::InitBuf::from_slice(&mut $o.headers)));
+                    } } } }; (@short_fast $len:ident, $b:ident, $o:ident, $rc:ident) => { #[cfg(target_arch = "x86_64")] if $b.len() >= 16 {
+                let (prev, pre) = ($o.count.min($o.headers.len()), if $b.len() > 80 { &$b[..80] } else { $b });
+                let r = crate::simd::parse_response_short_fast::<false>(pre, &mut crate::simd::InitBuf::from_slice(&mut $o.headers));
                 if (r & crate::simd::SHORT_OK_BIT) != 0 { let cnt = ((r >> 8) & 0xff) as usize; ($o.version, $o.code, $o.reason, $o.count) = (((r >> 26) & 1) as u8, ((r >> 16) & 0x3ff) as u16, Span { off: ((r >> 27) & 0x7f) as u32, len: ((r >> 34) & 0x7f) as u32 }, cnt); clear_tail_if(&mut $o.headers, cnt, prev); return Ok((r & 0xff) as usize); }
                 if (r & crate::simd::SHORT_PARTIAL_BIT) != 0 { let (pos, cnt) = ((r & 0xff) as usize, ((r >> 8) & 0xff) as usize);
                     match crate::simd::dispatch_parse_headers_from(capped_head($b), pos, &mut crate::simd::InitBuf::from_slice(&mut $o.headers[cnt..])) {
