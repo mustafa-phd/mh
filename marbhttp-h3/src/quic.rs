@@ -312,7 +312,7 @@ fn encode_quic_packet_header_slow(header: &QuicPacketHeader<'_>, out: &mut dyn B
         QuicPacketHeader::ShortOneRtt { spin_bit, key_phase, pn_len, dcid } => {
             bail_if!(dcid.len() > MAX_CID_LEN || !(1..=4).contains(&pn_len), H3Error::InvalidQuicPacket);
             let mut hdr = [0u8; 1 + MAX_CID_LEN];
-            hdr[0] = 0x40 | (u8::from(spin_bit) << 5) | (u8::from(key_phase) << 2) | (pn_len - 1);
+            hdr[0] = short_header_first_byte(spin_bit, key_phase, pn_len);
             hdr[1..1 + dcid.len()].copy_from_slice(dcid);
             out.try_extend_from_slice(&hdr[..1 + dcid.len()])?;
             Ok(1 + dcid.len())
@@ -379,14 +379,7 @@ fn encode_quic_packet_header_slow(header: &QuicPacketHeader<'_>, out: &mut dyn B
 }
 #[inline(always)]
 fn short_header_first_byte(spin_bit: bool, key_phase: bool, pn_len: u8) -> u8 {
-    let mut b = 0x40 | (pn_len - 1);
-    if spin_bit {
-        b |= 0x20;
-    }
-    if key_phase {
-        b |= 0x04;
-    }
-    b
+    0x40 | (u8::from(spin_bit) << 5) | (u8::from(key_phase) << 2) | (pn_len - 1)
 }
 #[cold]
 #[inline(never)]
@@ -530,6 +523,14 @@ pub struct QuicLifecycle {
     close_kind: u8,
     close_code: u64,
 }
+macro_rules! quic_getters {
+    (@const $($doc:literal $name:ident -> $ret:ty = |$s:ident| $body:expr;)*) => {$(
+        #[doc = $doc] #[inline] pub const fn $name(&self) -> $ret { let $s = self; $body }
+    )*};
+    (@fn $($doc:literal $name:ident -> $ret:ty = |$s:ident| $body:expr;)*) => {$(
+        #[doc = $doc] #[inline] pub fn $name(&self) -> $ret { let $s = self; $body }
+    )*};
+}
 impl Default for QuicLifecycle {
     #[inline]
     fn default() -> Self {
@@ -565,74 +566,20 @@ impl QuicLifecycle {
         (s.level, s.alpn_h3_negotiated, s.handshake_confirmed, s.address_validated, s.one_rtt_open) = (EncryptionLevel::OneRtt, true, true, true, true);
         s
     }
-    #[doc = "Returns the active [`EncryptionLevel`]."]
-    #[inline]
-    pub const fn level(&self) -> EncryptionLevel {
-        self.level
-    }
-    #[doc = "Returns `true` if `0-RTT` early-data has been accepted on this connection."]
-    #[inline]
-    pub const fn zero_rtt_accepted(&self) -> bool {
-        self.zero_rtt_accepted
-    }
-    #[doc = "Returns `true` if TLS ALPN `h3` has been negotiated."]
-    #[inline]
-    pub const fn alpn_h3_negotiated(&self) -> bool {
-        self.alpn_h3_negotiated
-    }
-    #[doc = "Returns `true` if the TLS 1.3 handshake has been confirmed (`1-RTT` active)."]
-    #[inline]
-    pub const fn handshake_confirmed(&self) -> bool {
-        self.handshake_confirmed
-    }
-    #[doc = "Returns `true` if the peer address has been validated."]
-    #[inline]
-    pub const fn address_validated(&self) -> bool {
-        self.address_validated
-    }
-    #[doc = "Returns the current `1-RTT` key phase bit."]
-    #[inline]
-    pub const fn key_phase(&self) -> bool {
-        self.key_phase
-    }
-    #[doc = "Returns the number of `1-RTT` key-phase flips observed."]
-    #[inline]
-    pub const fn key_updates(&self) -> u32 {
-        self.key_updates
-    }
-    #[doc = "Returns the active [`ZeroRttPolicy`]."]
-    #[inline]
-    pub const fn zero_rtt_policy(&self) -> ZeroRttPolicy {
-        self.zero_rtt_policy
-    }
-    #[doc = "Returns the number of completed connection migrations."]
-    #[inline]
-    pub const fn migrations_completed(&self) -> u32 {
-        self.migrations_completed
-    }
-    #[doc = "Returns `true` if the connection has been closed."]
-    #[inline]
-    pub const fn is_closed(&self) -> bool {
-        self.closed
-    }
-    #[doc = "Returns the error code from the received `CONNECTION_CLOSE` frame, if any."]
-    #[inline]
-    pub const fn close_error_code(&self) -> Option<u64> {
-        if self.close_kind == 0 {
-            None
-        } else {
-            Some(self.close_code)
-        }
-    }
-    #[doc = "Returns `Some(true)` for an application `CONNECTION_CLOSE`, `Some(false)` for a transport `CONNECTION_CLOSE`, or `None` if no close frame was recorded."]
-    #[inline]
-    pub const fn close_is_application(&self) -> Option<bool> {
-        match self.close_kind {
-            1 => Some(false),
-            2 => Some(true),
-            _ => None,
-        }
-    }
+    quic_getters!(@const
+        "Returns the active [`EncryptionLevel`]." level -> EncryptionLevel = |s| s.level;
+        "Returns `true` if `0-RTT` early-data has been accepted on this connection." zero_rtt_accepted -> bool = |s| s.zero_rtt_accepted;
+        "Returns `true` if TLS ALPN `h3` has been negotiated." alpn_h3_negotiated -> bool = |s| s.alpn_h3_negotiated;
+        "Returns `true` if the TLS 1.3 handshake has been confirmed (`1-RTT` active)." handshake_confirmed -> bool = |s| s.handshake_confirmed;
+        "Returns `true` if the peer address has been validated." address_validated -> bool = |s| s.address_validated;
+        "Returns the current `1-RTT` key phase bit." key_phase -> bool = |s| s.key_phase;
+        "Returns the number of `1-RTT` key-phase flips observed." key_updates -> u32 = |s| s.key_updates;
+        "Returns the active [`ZeroRttPolicy`]." zero_rtt_policy -> ZeroRttPolicy = |s| s.zero_rtt_policy;
+        "Returns the number of completed connection migrations." migrations_completed -> u32 = |s| s.migrations_completed;
+        "Returns `true` if the connection has been closed." is_closed -> bool = |s| s.closed;
+        "Returns the error code from the received `CONNECTION_CLOSE` frame, if any." close_error_code -> Option<u64> = |s| if s.close_kind == 0 { None } else { Some(s.close_code) };
+        "Returns `Some(true)` for an application `CONNECTION_CLOSE`, `Some(false)` for a transport `CONNECTION_CLOSE`, or `None` if no close frame was recorded." close_is_application -> Option<bool> = |s| match s.close_kind { 1 => Some(false), 2 => Some(true), _ => None };
+    );
     #[doc = "Returns the effective [`EncryptionLevel`] for incoming application stream data."]
     #[inline]
     pub const fn app_data_level(&self) -> Option<EncryptionLevel> {
@@ -930,31 +877,15 @@ impl QuicGsoBatcher {
         let max_segments = max_segments.max(1);
         Self { buf: alloc::vec::Vec::with_capacity(max_segments.saturating_mul(segment_hint)), segment_size: 0, max_segments, packet_count: 0, has_short_tail: false, level: EncryptionLevel::OneRtt, key_phase: false }
     }
-    #[doc = "Returns `true` if no packets are currently queued."]
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.packet_count == 0
-    }
-    #[doc = "Returns the number of packets currently queued in this batch."]
-    #[inline]
-    pub const fn packet_count(&self) -> usize {
-        self.packet_count
-    }
-    #[doc = "Returns the total buffered payload bytes currently queued in this batch."]
-    #[inline]
-    pub fn buffered_bytes(&self) -> usize {
-        self.buf.len()
-    }
-    #[doc = "Returns the active UDP GSO segment size in bytes, or `0` when empty."]
-    #[inline]
-    pub const fn segment_size(&self) -> usize {
-        self.segment_size
-    }
-    #[doc = "Returns the maximum number of segments permitted per batch."]
-    #[inline]
-    pub const fn max_segments(&self) -> usize {
-        self.max_segments
-    }
+    quic_getters!(@fn
+        "Returns `true` if no packets are currently queued." is_empty -> bool = |s| s.packet_count == 0;
+        "Returns the total buffered payload bytes currently queued in this batch." buffered_bytes -> usize = |s| s.buf.len();
+    );
+    quic_getters!(@const
+        "Returns the number of packets currently queued in this batch." packet_count -> usize = |s| s.packet_count;
+        "Returns the active UDP GSO segment size in bytes, or `0` when empty." segment_size -> usize = |s| s.segment_size;
+        "Returns the maximum number of segments permitted per batch." max_segments -> usize = |s| s.max_segments;
+    );
     #[doc = "Updates the maximum number of segments permitted per batch (clamped to at least 1)."]
     #[inline]
     pub fn set_max_segments(&mut self, max_segments: usize) {

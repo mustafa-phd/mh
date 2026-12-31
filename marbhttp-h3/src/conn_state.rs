@@ -174,6 +174,11 @@ pub struct WtFlowControlState {
     #[doc = "Bitmask of independently enforced outbound limits (data, bidi, uni)."]
     peer_mask: u8,
 }
+macro_rules! wt_fc_enforced_getters {
+    ($($doc:literal => $fn_name:ident($field:ident, $bit:ident);)*) => {
+        $(#[doc = $doc] #[inline] pub const fn $fn_name(&self) -> bool { (self.$field & $bit) != 0 })*
+    };
+}
 impl WtFlowControlState {
     #[inline]
     pub(crate) const fn from_limits_enforced(
@@ -186,56 +191,33 @@ impl WtFlowControlState {
                 ((d > 0) as u8) | (((b > 0) as u8) << 1) | (((u > 0) as u8) << 2)
             }
         }
-        let local_mask = mask(local_enforced, local_max_data, local_max_streams_bidi, local_max_streams_uni);
-        let peer_mask = mask(peer_enforced, peer_max_data, peer_max_streams_bidi, peer_max_streams_uni);
+        let (local_mask, peer_mask) = (mask(local_enforced, local_max_data, local_max_streams_bidi, local_max_streams_uni), mask(peer_enforced, peer_max_data, peer_max_streams_bidi, peer_max_streams_uni));
         Self {
             local_max_data,
+            local_data_recv: 0,
             peer_max_data,
+            peer_data_sent: 0,
             local_max_streams_bidi,
+            local_streams_bidi_recv: 0,
             peer_max_streams_bidi,
+            peer_streams_bidi_sent: 0,
             local_max_streams_uni,
+            local_streams_uni_recv: 0,
             peer_max_streams_uni,
+            peer_streams_uni_sent: 0,
             enforced_local: local_mask != 0,
             enforced_peer: peer_mask != 0,
             local_mask,
             peer_mask,
-            local_data_recv: 0,
-            peer_data_sent: 0,
-            local_streams_bidi_recv: 0,
-            peer_streams_bidi_sent: 0,
-            local_streams_uni_recv: 0,
-            peer_streams_uni_sent: 0,
         }
     }
-    #[doc = "Returns `true` if inbound session `MAX_DATA` enforcement is active."]
-    #[inline]
-    pub const fn is_local_data_enforced(&self) -> bool {
-        (self.local_mask & WT_FC_DATA) != 0
-    }
-    #[doc = "Returns `true` if inbound session `MAX_STREAMS_BIDI` enforcement is active."]
-    #[inline]
-    pub const fn is_local_streams_bidi_enforced(&self) -> bool {
-        (self.local_mask & WT_FC_BIDI) != 0
-    }
-    #[doc = "Returns `true` if inbound session `MAX_STREAMS_UNI` enforcement is active."]
-    #[inline]
-    pub const fn is_local_streams_uni_enforced(&self) -> bool {
-        (self.local_mask & WT_FC_UNI) != 0
-    }
-    #[doc = "Returns `true` if outbound session `MAX_DATA` enforcement is active."]
-    #[inline]
-    pub const fn is_peer_data_enforced(&self) -> bool {
-        (self.peer_mask & WT_FC_DATA) != 0
-    }
-    #[doc = "Returns `true` if outbound session `MAX_STREAMS_BIDI` enforcement is active."]
-    #[inline]
-    pub const fn is_peer_streams_bidi_enforced(&self) -> bool {
-        (self.peer_mask & WT_FC_BIDI) != 0
-    }
-    #[doc = "Returns `true` if outbound session `MAX_STREAMS_UNI` enforcement is active."]
-    #[inline]
-    pub const fn is_peer_streams_uni_enforced(&self) -> bool {
-        (self.peer_mask & WT_FC_UNI) != 0
+    wt_fc_enforced_getters! {
+        "Returns `true` if inbound session `MAX_DATA` enforcement is active." => is_local_data_enforced(local_mask, WT_FC_DATA);
+        "Returns `true` if inbound session `MAX_STREAMS_BIDI` enforcement is active." => is_local_streams_bidi_enforced(local_mask, WT_FC_BIDI);
+        "Returns `true` if inbound session `MAX_STREAMS_UNI` enforcement is active." => is_local_streams_uni_enforced(local_mask, WT_FC_UNI);
+        "Returns `true` if outbound session `MAX_DATA` enforcement is active." => is_peer_data_enforced(peer_mask, WT_FC_DATA);
+        "Returns `true` if outbound session `MAX_STREAMS_BIDI` enforcement is active." => is_peer_streams_bidi_enforced(peer_mask, WT_FC_BIDI);
+        "Returns `true` if outbound session `MAX_STREAMS_UNI` enforcement is active." => is_peer_streams_uni_enforced(peer_mask, WT_FC_UNI);
     }
     #[inline(always)]
     fn check_limit(enforced: bool, cur: u64, add: u64, max: u64, err: H3Error) -> Result<u64, H3Error> {
@@ -245,19 +227,6 @@ impl WtFlowControlState {
         let next = cur.checked_add(add).ok_or(err)?;
         bail_if!(next > max, err);
         Ok(next)
-    }
-    #[inline(always)]
-    fn slot(&self, is_local: bool, metric: WtFcMetric) -> (bool, u64, u64) {
-        let enforced = ((if is_local { self.local_mask } else { self.peer_mask }) & metric.bit()) != 0;
-        let (cur, max) = match (is_local, metric) {
-            (true, WtFcMetric::Data) => (self.local_data_recv, self.local_max_data),
-            (true, WtFcMetric::Bidi) => (self.local_streams_bidi_recv, self.local_max_streams_bidi),
-            (true, WtFcMetric::Uni) => (self.local_streams_uni_recv, self.local_max_streams_uni),
-            (false, WtFcMetric::Data) => (self.peer_data_sent, self.peer_max_data),
-            (false, WtFcMetric::Bidi) => (self.peer_streams_bidi_sent, self.peer_max_streams_bidi),
-            (false, WtFcMetric::Uni) => (self.peer_streams_uni_sent, self.peer_max_streams_uni),
-        };
-        (enforced, cur, max)
     }
     #[inline(always)]
     fn slot_mut(&mut self, is_local: bool, metric: WtFcMetric) -> (&mut u64, &mut u64, &mut u8, &mut bool) {
@@ -281,13 +250,12 @@ impl WtFlowControlState {
     }
     #[inline]
     pub(crate) fn check(&self, is_local: bool, metric: WtFcMetric, add: u64) -> Result<(), H3Error> {
-        let (enforced, cur, max) = self.slot(is_local, metric);
-        Self::check_limit(enforced, cur, add, max, metric.err(is_local)).map(|_| ())
+        let mut copy = *self;
+        copy.check_and_add(is_local, metric, add)
     }
     #[inline]
     pub(crate) fn check_and_add(&mut self, is_local: bool, metric: WtFcMetric, add: u64) -> Result<(), H3Error> {
-        let bit = metric.bit();
-        let err = metric.err(is_local);
+        let (bit, err) = (metric.bit(), metric.err(is_local));
         let (cur, max, mask, _) = self.slot_mut(is_local, metric);
         *cur = Self::check_limit((*mask & bit) != 0, *cur, add, *max, err)?;
         Ok(())
@@ -798,83 +766,136 @@ impl Default for PendingOutEntry {
 struct BidiStreamEntry {
     out_state: Option<ActiveOutEntry>,
     in_state: Option<BidiStreamState>,
-    out_queue: Option<PendingOutEntry>,
 }
 impl BidiStreamEntry {
     #[inline(always)]
     fn is_empty(&self) -> bool {
-        self.out_state.is_none() && self.in_state.is_none() && self.out_queue.is_none()
+        self.out_state.is_none() && self.in_state.is_none()
     }
 }
 #[derive(Clone, Debug, Default)]
-pub(crate) struct StalledList(Vec<u64>);
-impl StalledList {
+pub(crate) struct OutStreamQueue {
+    entries: IntMap<PendingOutEntry>,
+    sched: H3PriorityScheduler,
+    stalled: Vec<u64>,
+    total_bytes: usize,
+}
+impl OutStreamQueue {
     #[inline]
-    pub(crate) const fn new() -> Self {
-        Self(Vec::new())
+    pub(crate) fn with_seed(seed: u64) -> Self {
+        Self { entries: IntMap::with_seed(seed), sched: H3PriorityScheduler::with_seed(seed), stalled: Vec::new(), total_bytes: 0 }
     }
-    #[cfg(any(feature = "tokio-quiche", feature = "quinn-proto"))]
-    #[inline]
-    pub(crate) fn clear(&mut self) {
-        self.0.clear();
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+    #[inline(always)]
+    pub(crate) const fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+    #[inline(always)]
+    pub(crate) fn contains(&self, sid: u64) -> bool {
+        self.entries.contains_key(sid)
+    }
+    #[inline(always)]
+    pub(crate) fn has_queued_fin(&self, sid: u64) -> bool {
+        self.entries.get(sid).is_some_and(|e| e.fin)
+    }
+    #[inline(always)]
+    pub(crate) fn has_active(&self) -> bool {
+        self.sched.active_len() > 0
+    }
+    #[inline(always)]
+    pub(crate) fn next_scheduled(&mut self) -> Option<(u64, H3Priority)> {
+        self.sched.next_stream()
+    }
+    #[inline(always)]
+    pub(crate) fn get_mut(&mut self, sid: u64) -> Option<&mut PendingOutEntry> {
+        self.entries.get_mut(sid)
+    }
+    #[inline(always)]
+    pub(crate) fn sub_bytes(&mut self, consumed: usize) {
+        self.total_bytes = self.total_bytes.saturating_sub(consumed);
     }
     #[inline]
-    pub(crate) fn remove_at<M>(&mut self, pos: u32, map: &mut M, get: fn(&mut M, u64) -> Option<&mut PendingOutEntry>) {
+    fn remove_stalled_at(&mut self, pos: u32) {
         let idx = pos as usize;
-        if idx < self.0.len() {
-            self.0.swap_remove(idx);
-            if let Some(&moved_sid) = self.0.get(idx)
-                && let Some(e) = get(map, moved_sid)
+        if idx < self.stalled.len() {
+            self.stalled.swap_remove(idx);
+            if let Some(&moved_sid) = self.stalled.get(idx)
+                && let Some(e) = self.entries.get_mut(moved_sid)
             {
                 e.stalled_pos = pos;
             }
         }
     }
     #[inline]
-    pub(crate) fn mark_stalled(&mut self, sid: u64, sched: Option<&mut H3PriorityScheduler>, entry: Option<&mut PendingOutEntry>) {
-        if let Some(s) = sched {
-            s.on_stream_blocked(sid);
+    pub(crate) fn take_entry(&mut self, sid: u64) -> Option<PendingOutEntry> {
+        let e = self.entries.remove(sid)?;
+        self.total_bytes = self.total_bytes.saturating_sub(e.buf.len());
+        if e.stalled_pos != NOT_STALLED {
+            self.remove_stalled_at(e.stalled_pos);
         }
-        if let Some(e) = entry
+        self.sched.remove(sid);
+        Some(e)
+    }
+    #[inline]
+    pub(crate) fn remove(&mut self, sid: u64) {
+        let _ = self.take_entry(sid);
+    }
+    #[inline]
+    pub(crate) fn insert_and_enqueue(&mut self, sid: u64, entry: PendingOutEntry, prio: H3Priority) {
+        self.total_bytes = self.total_bytes.saturating_add(entry.buf.len());
+        if let Some(prev) = self.entries.insert(sid, entry) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.buf.len());
+            if prev.stalled_pos != NOT_STALLED {
+                self.remove_stalled_at(prev.stalled_pos);
+            }
+        }
+        self.sched.push(sid, prio);
+    }
+    #[inline]
+    pub(crate) fn reprioritize(&mut self, sid: u64, prio: H3Priority) {
+        self.sched.reprioritize(sid, prio);
+    }
+    #[inline]
+    pub(crate) fn mark_stalled(&mut self, sid: u64) {
+        self.sched.on_stream_blocked(sid);
+        if let Some(e) = self.entries.get_mut(sid)
             && e.stalled_pos == NOT_STALLED
-            && let Ok(pos) = u32::try_from(self.0.len())
+            && let Ok(pos) = u32::try_from(self.stalled.len())
             && pos < NOT_STALLED
         {
             e.stalled_pos = pos;
-            self.0.push(sid);
+            self.stalled.push(sid);
         }
     }
     #[inline]
-    pub(crate) fn mark_writable<M>(&mut self, sid: u64, sched: Option<&mut H3PriorityScheduler>, map: &mut M, get: fn(&mut M, u64) -> Option<&mut PendingOutEntry>) {
-        let pos = if let Some(e) = get(map, sid)
+    pub(crate) fn mark_writable(&mut self, sid: u64) {
+        if let Some(e) = self.entries.get_mut(sid)
             && e.stalled_pos != NOT_STALLED
         {
             let p = e.stalled_pos;
             e.stalled_pos = NOT_STALLED;
-            Some(p)
-        } else {
-            None
-        };
-        if let Some(p) = pos {
-            self.remove_at(p, map, get);
-            if let Some(s) = sched {
-                s.on_stream_writable(sid);
-            }
+            self.remove_stalled_at(p);
+            self.sched.on_stream_writable(sid);
         }
     }
     #[inline]
-    pub(crate) fn requeue_all<M>(&mut self, sched: Option<&mut H3PriorityScheduler>, map: &mut M, get: fn(&mut M, u64) -> Option<&mut PendingOutEntry>) {
-        if let Some(s) = sched {
-            for &sid in &self.0 {
-                if let Some(e) = get(map, sid)
-                    && e.stalled_pos != NOT_STALLED
-                {
-                    e.stalled_pos = NOT_STALLED;
-                    s.on_stream_writable(sid);
-                }
+    pub(crate) fn requeue_all_stalled(&mut self) {
+        for &sid in &self.stalled {
+            if let Some(e) = self.entries.get_mut(sid)
+                && e.stalled_pos != NOT_STALLED
+            {
+                e.stalled_pos = NOT_STALLED;
+                self.sched.on_stream_writable(sid);
             }
         }
-        self.0.clear();
+        self.stalled.clear();
     }
 }
 #[derive(Clone, Debug)]
@@ -887,29 +908,13 @@ pub(crate) struct TransportBidiState {
     in_count: usize,
     unstarted_in: usize,
     in_bytes: usize,
-    out_queue_count: usize,
-    out_bytes: usize,
-    sched: Option<Box<H3PriorityScheduler>>,
-    stalled_buf: StalledList,
+    out_queue: Option<Box<OutStreamQueue>>,
 }
 impl TransportBidiState {
     #[cold]
     #[inline(never)]
     pub(crate) fn alloc_boxed(seed: u64) -> Box<Self> {
-        Box::new(Self {
-            streams: IntMap::with_seed(seed),
-            active_out_order: IntrusiveList::EMPTY,
-            active_out_count: 0,
-            finished: None,
-            hash_seed: seed,
-            in_count: 0,
-            unstarted_in: 0,
-            in_bytes: 0,
-            out_queue_count: 0,
-            out_bytes: 0,
-            sched: None,
-            stalled_buf: StalledList::new(),
-        })
+        Box::new(Self { streams: IntMap::with_seed(seed), active_out_order: IntrusiveList::EMPTY, active_out_count: 0, finished: None, hash_seed: seed, in_count: 0, unstarted_in: 0, in_bytes: 0, out_queue: None })
     }
     #[cold]
     #[inline(never)]
@@ -940,16 +945,16 @@ impl TransportBidiState {
         self.unstarted_in
     }
     #[inline(always)]
-    pub(crate) const fn buffered_bytes(&self) -> usize {
-        self.in_bytes.saturating_add(self.out_bytes)
+    pub(crate) fn buffered_bytes(&self) -> usize {
+        self.in_bytes.saturating_add(self.out_queue.as_deref().map_or(0, OutStreamQueue::total_bytes))
     }
     #[inline(always)]
-    pub(crate) const fn out_queue_is_empty(&self) -> bool {
-        self.out_queue_count == 0
+    pub(crate) fn out_queue_is_empty(&self) -> bool {
+        self.out_queue.as_deref().is_none_or(OutStreamQueue::is_empty)
     }
     #[inline(always)]
-    pub(crate) const fn out_queue_len(&self) -> usize {
-        self.out_queue_count
+    pub(crate) fn out_queue_len(&self) -> usize {
+        self.out_queue.as_deref().map_or(0, OutStreamQueue::len)
     }
     #[inline(always)]
     pub(crate) fn in_contains(&self, sid: u64) -> bool {
@@ -957,11 +962,19 @@ impl TransportBidiState {
     }
     #[inline(always)]
     pub(crate) fn out_queue_contains(&self, sid: u64) -> bool {
-        self.out_queue_count > 0 && self.streams.get(sid).is_some_and(|e| e.out_queue.is_some())
+        self.out_queue.as_deref().is_some_and(|q| q.contains(sid))
     }
     #[inline(always)]
     pub(crate) fn has_queued_fin(&self, sid: u64) -> bool {
-        self.out_queue_count > 0 && self.streams.get(sid).and_then(|e| e.out_queue.as_ref()).is_some_and(|q| q.fin)
+        self.out_queue.as_deref().is_some_and(|q| q.has_queued_fin(sid))
+    }
+    #[inline(always)]
+    pub(crate) fn take_out_queue(&mut self) -> Option<Box<OutStreamQueue>> {
+        self.out_queue.take()
+    }
+    #[inline(always)]
+    pub(crate) fn restore_out_queue(&mut self, q: Box<OutStreamQueue>) {
+        self.out_queue = Some(q);
     }
     #[inline(always)]
     pub(crate) fn get_out_state(&self, sid: u64) -> OutStreamState {
@@ -1009,6 +1022,13 @@ impl TransportBidiState {
             self.prune_if_empty(sid);
         }
     }
+    #[inline]
+    pub(crate) fn remove_out_state(&mut self, sid: u64) {
+        self.take_active_out_state(sid);
+        if (sid & 0x03) == 0x00 {
+            self.finished_remove(sid >> 2);
+        }
+    }
     #[inline(always)]
     pub(crate) fn advance_finished_below(&mut self, below: &mut u64) {
         if let Some(f) = self.finished.as_deref_mut() {
@@ -1021,13 +1041,6 @@ impl TransportBidiState {
     pub(crate) fn record_finished_clean_out(&mut self, sid: u64, cap: usize) {
         if cap > 0 && (sid & 0x03) == 0x00 {
             self.finished_mut().insert_monotonic(sid >> 2, cap);
-        }
-    }
-    #[inline]
-    pub(crate) fn remove_outbound_state(&mut self, sid: u64) {
-        self.take_active_out_state(sid);
-        if (sid & 0x03) == 0x00 {
-            self.finished_remove(sid >> 2);
         }
     }
     #[inline]
@@ -1055,23 +1068,18 @@ impl TransportBidiState {
             self.take_active_out_state(old);
         }
         let old_tail = self.active_out_order.tail_link();
-        let entry = self.streams.get_or_insert_with(sid, BidiStreamEntry::default);
-        entry.out_state = Some(ActiveOutEntry { state: st, link: IntrusiveLink { prev: old_tail, next: None } });
+        self.streams.get_or_insert_with(sid, BidiStreamEntry::default).out_state = Some(ActiveOutEntry { state: st, link: IntrusiveLink { prev: old_tail, next: None } });
         self.active_out_count += 1;
         let _ = self.active_out_order.link_tail(sid, &mut self.streams, Self::active_link_mut);
     }
     #[inline]
     pub(crate) fn insert_in(&mut self, sid: u64, mut st: BidiStreamState, is_active: bool) {
         st.counted_unstarted = !is_active;
-        if !is_active {
-            self.unstarted_in += 1;
-        }
+        self.unstarted_in += usize::from(!is_active);
         self.in_bytes = self.in_bytes.saturating_add(st.buf.len());
         let entry = self.streams.get_or_insert_with(sid, BidiStreamEntry::default);
         if let Some(prev) = entry.in_state.replace(st) {
-            if prev.counted_unstarted {
-                self.unstarted_in = self.unstarted_in.saturating_sub(1);
-            }
+            self.unstarted_in = self.unstarted_in.saturating_sub(usize::from(prev.counted_unstarted));
             self.in_bytes = self.in_bytes.saturating_sub(prev.buf.len());
         } else {
             self.in_count += 1;
@@ -1080,9 +1088,7 @@ impl TransportBidiState {
     #[inline]
     fn detach_in_state(&mut self, inc: &BidiStreamState) {
         self.in_count = self.in_count.saturating_sub(1);
-        if inc.counted_unstarted {
-            self.unstarted_in = self.unstarted_in.saturating_sub(1);
-        }
+        self.unstarted_in = self.unstarted_in.saturating_sub(usize::from(inc.counted_unstarted));
         self.in_bytes = self.in_bytes.saturating_sub(inc.buf.len());
     }
     #[inline]
@@ -1096,65 +1102,19 @@ impl TransportBidiState {
         Some(prev)
     }
     #[inline]
-    fn get_out_entry(streams: &mut IntMap<BidiStreamEntry>, sid: u64) -> Option<&mut PendingOutEntry> {
-        streams.get_mut(sid).and_then(|e| e.out_queue.as_mut())
-    }
-    #[inline]
-    fn remove_stalled_at(&mut self, pos: u32) {
-        self.stalled_buf.remove_at(pos, &mut self.streams, Self::get_out_entry);
-    }
-    #[inline]
     pub(crate) fn insert_and_enqueue_out(&mut self, sid: u64, entry: PendingOutEntry, prio: H3Priority) {
-        self.out_bytes = self.out_bytes.saturating_add(entry.buf.len());
-        let prev = self.streams.get_or_insert_with(sid, BidiStreamEntry::default).out_queue.replace(entry);
-        if let Some(prev) = prev {
-            self.out_bytes = self.out_bytes.saturating_sub(prev.buf.len());
-            if prev.stalled_pos != NOT_STALLED {
-                self.remove_stalled_at(prev.stalled_pos);
-            }
-        } else {
-            self.out_queue_count += 1;
-        }
         let seed = self.hash_seed;
-        self.sched.get_or_insert_with(|| Box::new(H3PriorityScheduler::with_seed(seed))).push(sid, prio);
-    }
-    #[inline]
-    fn detach_out_queue(&mut self, sid: u64, q: &PendingOutEntry) {
-        self.out_queue_count = self.out_queue_count.saturating_sub(1);
-        self.out_bytes = self.out_bytes.saturating_sub(q.buf.len());
-        if q.stalled_pos != NOT_STALLED {
-            self.remove_stalled_at(q.stalled_pos);
-        }
-        if let Some(s) = self.sched.as_deref_mut() {
-            s.remove(sid);
-        }
+        self.out_queue.get_or_insert_with(|| Box::new(OutStreamQueue::with_seed(seed))).insert_and_enqueue(sid, entry, prio);
     }
     #[inline]
     pub(crate) fn take_out_queue_entry(&mut self, sid: u64) -> Option<PendingOutEntry> {
-        if self.out_queue_count == 0 {
-            return None;
-        }
-        let q = self.streams.get_mut(sid)?.out_queue.take()?;
-        self.detach_out_queue(sid, &q);
-        self.prune_if_empty(sid);
-        Some(q)
+        self.out_queue.as_deref_mut()?.take_entry(sid)
     }
     #[inline]
     pub(crate) fn remove_out(&mut self, sid: u64) {
-        if let Some(e) = self.streams.get_mut(sid) {
-            let (out_state, out_queue, empty) = (e.out_state.take(), e.out_queue.take(), e.is_empty());
-            if let Some(o) = out_state {
-                self.unlink_out_state_entry(o.link);
-            }
-            if let Some(q) = out_queue {
-                self.detach_out_queue(sid, &q);
-            }
-            if empty {
-                self.streams.remove(sid);
-            }
-        }
-        if (sid & 0x03) == 0x00 {
-            self.finished_remove(sid >> 2);
+        self.remove_out_state(sid);
+        if let Some(q) = self.out_queue.as_deref_mut() {
+            q.remove(sid);
         }
     }
     #[inline]
@@ -1166,49 +1126,25 @@ impl TransportBidiState {
             if let Some(inc) = e.in_state {
                 self.detach_in_state(&inc);
             }
-            if let Some(q) = e.out_queue {
-                self.detach_out_queue(sid, &q);
-            }
         }
         if (sid & 0x03) == 0x00 {
             self.finished_remove(sid >> 2);
         }
-    }
-    #[inline]
-    pub(crate) fn reprioritize(&mut self, sid: u64, prio: H3Priority) {
-        if self.out_queue_count > 0
-            && let Some(s) = self.sched.as_deref_mut()
-        {
-            s.reprioritize(sid, prio);
+        if let Some(q) = self.out_queue.as_deref_mut() {
+            q.remove(sid);
         }
     }
     #[inline]
-    pub(crate) fn has_active_out(&self) -> bool {
-        self.sched.as_deref().is_some_and(|s| s.active_len() > 0)
-    }
-    #[inline]
-    pub(crate) fn next_scheduled(&mut self) -> Option<(u64, H3Priority)> {
-        self.sched.as_deref_mut()?.next_stream()
-    }
-    #[inline]
-    pub(crate) fn get_out_mut(&mut self, sid: u64) -> Option<&mut PendingOutEntry> {
-        self.streams.get_mut(sid).and_then(|e| e.out_queue.as_mut())
-    }
-    #[inline]
-    pub(crate) fn sub_out_bytes(&mut self, consumed: usize) {
-        self.out_bytes = self.out_bytes.saturating_sub(consumed);
-    }
-    #[inline]
-    pub(crate) fn mark_stalled(&mut self, sid: u64) {
-        self.stalled_buf.mark_stalled(sid, self.sched.as_deref_mut(), self.streams.get_mut(sid).and_then(|e| e.out_queue.as_mut()));
+    pub(crate) fn reprioritize(&mut self, sid: u64, prio: H3Priority) {
+        if let Some(q) = self.out_queue.as_deref_mut() {
+            q.reprioritize(sid, prio);
+        }
     }
     #[inline]
     pub(crate) fn mark_writable(&mut self, sid: u64) {
-        self.stalled_buf.mark_writable(sid, self.sched.as_deref_mut(), &mut self.streams, Self::get_out_entry);
-    }
-    #[inline]
-    pub(crate) fn requeue_all_stalled(&mut self) {
-        self.stalled_buf.requeue_all(self.sched.as_deref_mut(), &mut self.streams, Self::get_out_entry);
+        if let Some(q) = self.out_queue.as_deref_mut() {
+            q.mark_writable(sid);
+        }
     }
     #[cfg(any(feature = "tokio-quiche", feature = "quinn-proto"))]
     pub(crate) fn clear(&mut self) {
@@ -1218,13 +1154,7 @@ impl TransportBidiState {
         if let Some(f) = self.finished.as_deref_mut() {
             f.clear();
         }
-        self.in_count = 0;
-        self.unstarted_in = 0;
-        self.in_bytes = 0;
-        self.out_queue_count = 0;
-        self.out_bytes = 0;
-        self.sched = None;
-        self.stalled_buf.clear();
+        (self.in_count, self.unstarted_in, self.in_bytes, self.out_queue) = (0, 0, 0, None);
     }
 }
 
@@ -1703,7 +1633,10 @@ impl StreamRegistry {
         if self.try_insert_new_inline(id, max_concurrent, || Ok(RequestStreamState::from_prechecked(expected_body, max_body))).is_some() {
             return Some(());
         }
-        matches!(self.try_insert_new_slow(id, max_concurrent, expected_body, max_body), Some(Ok(()))).then_some(())
+        match self.try_insert_new_slow(id, max_concurrent, expected_body, max_body) {
+            Some(Ok(())) => Some(()),
+            _ => None,
+        }
     }
     #[inline(always)]
     pub(crate) fn try_insert_new_fast(&mut self, id: u64, max_concurrent: usize, expected_body: Option<u64>, max_body: u64) -> Option<Result<(), H3Error>> {
@@ -1763,6 +1696,15 @@ impl StreamRegistry {
         }
     }
     #[inline(always)]
+    fn release_stream_meta(&mut self, id: u64, role: H3Role, qpack_blocked: bool) {
+        let is_client = role == H3Role::Client;
+        self.finish_or_release_meta(id, is_client, is_client, !qpack_blocked);
+    }
+    #[inline(always)]
+    fn finish_server_meta(&mut self, id: u64, is_err: bool) {
+        self.finish_or_release_meta(id, is_err, false, true);
+    }
+    #[inline(always)]
     const fn check_fin_body(st: RequestStreamState, data_len: usize) -> Result<(), H3Error> {
         let n = data_len as u64;
         if (st.flags & ST_HAS_CL) != 0 {
@@ -1777,7 +1719,7 @@ impl StreamRegistry {
             Err(H3Error::BodyTooLarge)
         }
     }
-    #[inline(always)]
+    #[inline]
     fn take_stream_if(&mut self, id: u64, pred: impl FnOnce(RequestStreamState) -> bool) -> Option<RequestStreamState> {
         if self.single_id == id {
             let st = self.single_state;
@@ -1815,7 +1757,7 @@ impl StreamRegistry {
         const SLOW_DISALLOW: u8 = ST_TRAILERS_RECV | ST_TRAILERS_PEND | ST_AWAIT_FINAL | ST_CONNECT | ST_WT_CLOSED;
         let st = self.take_stream_if(id, |st| (st.flags & SLOW_DISALLOW) == 0)?;
         let res = Self::check_fin_body(st, data_len);
-        self.finish_or_release_meta(id, res.is_err(), false, true);
+        self.finish_server_meta(id, res.is_err());
         Some(res)
     }
     #[inline(never)]
@@ -1885,8 +1827,7 @@ impl StreamRegistry {
     #[inline]
     pub(crate) fn remove(&mut self, id: u64, role: H3Role, qpack_blocked: bool) -> Option<RequestStreamState> {
         let removed = self.take_stream_if(id, |_| true);
-        let is_client = role == H3Role::Client;
-        self.finish_or_release_meta(id, is_client, is_client, !qpack_blocked);
+        self.release_stream_meta(id, role, qpack_blocked);
         removed
     }
     #[inline]
@@ -1995,6 +1936,14 @@ impl Default for H3PriorityScheduler {
     }
 }
 
+macro_rules! fwd_sched {
+    ($($doc:literal => $fn_name:ident($($arg:ident: $ty:ty),*) -> $ret:ty => |$s:ident| $body:expr;)*) => {
+        $(#[doc = $doc] #[inline] pub fn $fn_name(&self $(, $arg: $ty)*) -> $ret { let $s = self; $body })*
+    };
+    (@mut $($doc:literal => $fn_name:ident($($arg:ident: $ty:ty),*) -> $ret:ty => |$s:ident| $body:expr;)*) => {
+        $(#[doc = $doc] #[inline] pub fn $fn_name(&mut self $(, $arg: $ty)*) -> $ret { let $s = self; $body })*
+    };
+}
 impl H3PriorityScheduler {
     #[doc = "Creates an empty [`H3PriorityScheduler`] using the default HashDoS seed."]
     #[inline]
@@ -2006,71 +1955,21 @@ impl H3PriorityScheduler {
     pub const fn with_seed(seed: u64) -> Self {
         Self { inner: SlabPriorityScheduler::with_seed(seed) }
     }
-    #[doc = "Returns `true` if no streams are currently tracked (active or blocked)."]
-    #[inline(always)]
-    pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
+    fwd_sched! {
+        "Returns `true` if no streams are currently tracked (active or blocked)." => is_empty() -> bool => |s| s.inner.is_empty();
+        "Returns the total number of tracked streams (active plus blocked)." => len() -> usize => |s| s.inner.len();
+        "Returns the number of currently active (non-blocked) schedulable streams." => active_len() -> usize => |s| s.inner.active_len();
+        "Returns `true` if `stream_id` is currently tracked by this scheduler." => contains(stream_id: u64) -> bool => |s| s.inner.contains(stream_id);
+        "Peeks the highest-urgency active `(stream_id, H3Priority)` without rotating incremental buckets." => peek_next() -> Option<(u64, H3Priority)> => |s| s.inner.peek_next().and_then(|sid| Some((sid, s.inner.priority(sid)?)));
     }
-    #[doc = "Returns the total number of tracked streams (active plus blocked)."]
-    #[inline(always)]
-    pub fn len(&self) -> usize {
-        self.inner.len()
-    }
-    #[doc = "Returns the number of currently active (non-blocked) schedulable streams."]
-    #[inline(always)]
-    pub fn active_len(&self) -> usize {
-        self.inner.active_len()
-    }
-    #[doc = "Returns `true` if `stream_id` is currently tracked by this scheduler."]
-    #[inline(always)]
-    pub fn contains(&self, stream_id: u64) -> bool {
-        self.inner.contains(stream_id)
-    }
-    #[doc = "Queues or reprioritizes `stream_id` into its RFC 9218 urgency bucket (`0..=7`) in O(1) with zero stale entries."]
-    #[inline]
-    pub fn push(&mut self, stream_id: u64, priority: H3Priority) {
-        self.inner.push(stream_id, priority);
-    }
-    #[doc = "Queues or reprioritizes `stream_id` using its current RFC 9218 priority from `conn`."]
-    #[inline]
-    pub fn push_from_connection(&mut self, stream_id: u64, conn: &crate::conn::H3Connection) {
-        self.inner.push(stream_id, conn.stream_priority(stream_id));
-    }
-    #[doc = "Updates an already-tracked `stream_id`'s bucket when its RFC 9218 [`H3Priority`] changes in O(1); untracked or removed streams are ignored."]
-    #[inline]
-    pub fn reprioritize(&mut self, stream_id: u64, priority: H3Priority) {
-        let _ = self.inner.reprioritize(stream_id, priority);
-    }
-    #[doc = "Removes `stream_id` in O(1) with immediate intrusive unlinking and slab slot reuse, returning `true` if present."]
-    #[inline]
-    pub fn remove(&mut self, stream_id: u64) -> bool {
-        self.inner.remove(stream_id)
-    }
-    #[doc = "Unlinks flow-control-blocked `stream_id` from active urgency queues in O(1) until [`Self::on_stream_writable`] is called."]
-    #[inline]
-    pub fn on_stream_blocked(&mut self, stream_id: u64) {
-        let _ = self.inner.mark_blocked(stream_id);
-    }
-    #[doc = "Re-links a previously blocked `stream_id` into its urgency queue in O(1) when QUIC stream capacity becomes available."]
-    #[inline]
-    pub fn on_stream_writable(&mut self, stream_id: u64) {
-        let _ = self.inner.mark_unblocked(stream_id);
-    }
-    #[doc = "Peeks the highest-urgency active `(stream_id, H3Priority)` without rotating incremental buckets."]
-    #[inline]
-    pub fn peek_next(&self) -> Option<(u64, H3Priority)> {
-        let sid = self.inner.peek_next()?;
-        Some((sid, self.inner.priority(sid)?))
-    }
-    #[doc = "Selects the next active `(stream_id, H3Priority)` in O(1), rotating incremental streams round-robin and keeping non-incremental streams FIFO."]
-    #[inline]
-    pub fn next_stream(&mut self) -> Option<(u64, H3Priority)> {
-        let sid = self.inner.next_stream()?;
-        Some((sid, self.inner.priority(sid)?))
-    }
-    #[doc = "Removes all tracked streams while retaining allocated slab capacity."]
-    #[inline]
-    pub fn clear(&mut self) {
-        self.inner.clear();
+    fwd_sched! { @mut
+        "Queues or reprioritizes `stream_id` into its RFC 9218 urgency bucket (`0..=7`) in O(1) with zero stale entries." => push(stream_id: u64, priority: H3Priority) -> () => |s| s.inner.push(stream_id, priority);
+        "Queues or reprioritizes `stream_id` using its current RFC 9218 priority from `conn`." => push_from_connection(stream_id: u64, conn: &crate::conn::H3Connection) -> () => |s| s.inner.push(stream_id, conn.stream_priority(stream_id));
+        "Updates an already-tracked `stream_id`'s bucket when its RFC 9218 [`H3Priority`] changes in O(1); untracked or removed streams are ignored." => reprioritize(stream_id: u64, priority: H3Priority) -> () => |s| { let _ = s.inner.reprioritize(stream_id, priority); };
+        "Removes `stream_id` in O(1) with immediate intrusive unlinking and slab slot reuse, returning `true` if present." => remove(stream_id: u64) -> bool => |s| s.inner.remove(stream_id);
+        "Unlinks flow-control-blocked `stream_id` from active urgency queues in O(1) until [`Self::on_stream_writable`] is called." => on_stream_blocked(stream_id: u64) -> () => |s| { let _ = s.inner.mark_blocked(stream_id); };
+        "Re-links a previously blocked `stream_id` into its urgency queue in O(1) when QUIC stream capacity becomes available." => on_stream_writable(stream_id: u64) -> () => |s| { let _ = s.inner.mark_unblocked(stream_id); };
+        "Selects the next active `(stream_id, H3Priority)` in O(1), rotating incremental streams round-robin and keeping non-incremental streams FIFO." => next_stream() -> Option<(u64, H3Priority)> => |s| s.inner.next_stream().and_then(|sid| Some((sid, s.inner.priority(sid)?)));
+        "Removes all tracked streams while retaining allocated slab capacity." => clear() -> () => |s| s.inner.clear();
     }
 }
