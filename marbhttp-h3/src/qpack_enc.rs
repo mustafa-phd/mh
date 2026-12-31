@@ -59,6 +59,7 @@ pub(crate) const TPL_VAR_REG: u8 = 1;
 pub(crate) const TPL_VAR_PATH: u8 = 2;
 const TPL_VAR_NEVER: u8 = 1;
 const TPL_VAR_STATIC_EXACT: u8 = 2;
+const TPL_VAR_NO_DYN_EXACT: u8 = 4;
 const DYN_TPL_WIRE_MAX: usize = 64;
 const DYN_TPL_BUF_LEN: usize = 256;
 const SEC_KV_USABLE: usize = 512;
@@ -66,8 +67,8 @@ const SEC_KV_BYTES: usize = SEC_KV_USABLE;
 const STAGE_BUF_LEN: usize = 512;
 const STAGE_FLUSH_LIM: usize = 448;
 const PREFIX_RESERVE: usize = 24;
-const VAL_WIRE_SETS: usize = 64;
-const VAL_WIRE_WAYS: usize = 3;
+const VAL_WIRE_SETS: usize = 128;
+const VAL_WIRE_WAYS: usize = 2;
 const VAL_WIRE_MAX: usize = 40;
 const VAL_WIRE_ENC_MAX: usize = 42;
 const PLAN_STATIC_BIT: u64 = 1u64 << 60;
@@ -1402,6 +1403,7 @@ impl InlineStreamSlot {
         }
     }
 }
+type DynAdmitTable = ([(u32, u32); 32], u32);
 #[repr(C)]
 #[derive(Clone, Debug)]
 struct EncoderDynState {
@@ -1411,7 +1413,7 @@ struct EncoderDynState {
     tpl_staged_slot: u8,
     inline_slots: [InlineStreamSlot; INLINE_STREAMS],
     refs: Option<Box<EncoderRefState>>,
-    dyn_admit: Option<Box<([u32; 16], u8)>>,
+    dyn_admit: Option<Box<DynAdmitTable>>,
     tpl_buf: [u8; DYN_TPL_BUF_LEN],
 }
 #[derive(Clone, Copy)]
@@ -1478,12 +1480,15 @@ impl EncoderDynState {
     #[inline(always)]
     fn check_admit(&mut self, pair_hash: u64) -> bool {
         let sig = ((pair_hash as u32) ^ ((pair_hash >> 32) as u32)) | 1;
-        let (ring, pos) = &mut **self.dyn_admit.get_or_insert_with(|| Box::new(([0u32; 16], 0)));
-        if ring.contains(&sig) {
+        let idx = ((pair_hash >> 16) as usize) & 31;
+        let (slots, epoch) = &mut **self.dyn_admit.get_or_insert_with(|| Box::new(([(0u32, 0u32); 32], 0)));
+        let now = *epoch;
+        let slot = &mut slots[idx];
+        if slot.0 == sig && now.wrapping_sub(slot.1) <= 16 {
             true
         } else {
-            ring[(*pos as usize) & 15] = sig;
-            *pos = pos.wrapping_add(1);
+            *slot = (sig, now);
+            *epoch = now.wrapping_add(1);
             false
         }
     }
@@ -2349,7 +2354,9 @@ impl QpackEncoder {
                     return None;
                 }
                 matched_slot = true;
-            } else if let Some(abs) = self.dynamic.find_exact_fast_hashed(pair_hash, name, value, eff_max_abs).filter(|&a| a >= drain_before) {
+            } else if !(vn_hit && (var_flags & TPL_VAR_NO_DYN_EXACT) != 0)
+                && let Some(abs) = self.dynamic.find_exact_fast_hashed(pair_hash, name, value, eff_max_abs).filter(|&a| a >= drain_before)
+            {
                 let rel = base - abs - 1;
                 ric = ric.max(abs + 1);
                 extra_ref = Some(abs);
@@ -2402,7 +2409,9 @@ impl QpackEncoder {
                     return Some(Ok(Err(e)));
                 }
             };
-            if let Some(ds_mut) = self.dyn_sec.as_deref_mut() {
+            if let Some(ds_mut) = self.dyn_sec.as_deref_mut()
+                && !ds_mut.prefer_tpl(headers)
+            {
                 ds_mut.set_prefer_tpl(headers, true);
             }
             if let Some(sid) = stream_id.filter(|_| ric > 0)
@@ -2536,21 +2545,23 @@ impl QpackEncoder {
         let (vname, _) = headers[var_idx];
         let var_never = (sens_mask != 0 && var_idx < 32 && ((sens_mask >> var_idx) & 1) != 0) || is_sensitive_header(vname);
         let (mut vname_buf, mut vname_wire, mut vname_abs) = ([0u8; LIT_NAME_MAX], [0u8; LIT_NAME_WIRE_MAX], u64::MAX);
-        let (vnl, vnwl, var_flags) = if !var_never
-            && static_lookup(vname, b"").is_none()
-            && let Some(na) = self.dynamic.find_name_fast(vname, u64::MAX)
-        {
-            if vname.len().wrapping_sub(1) < LIT_NAME_MAX {
-                let mut npos = 0usize;
-                if push_short_prefixed(&mut vname_wire, &mut npos, base - na - 1, 15, 0x40) {
-                    vname_buf[..vname.len()].copy_from_slice(vname);
-                    vname_abs = na;
-                    (vname.len() as u8, npos as u8, 0u8)
+        let (vnl, vnwl, var_flags) = if !var_never && static_lookup(vname, b"").is_none() {
+            if let Some(na) = self.dynamic.find_name_fast(vname, u64::MAX) {
+                if vname.len().wrapping_sub(1) < LIT_NAME_MAX {
+                    let mut npos = 0usize;
+                    if push_short_prefixed(&mut vname_wire, &mut npos, base - na - 1, 15, 0x40) {
+                        vname_buf[..vname.len()].copy_from_slice(vname);
+                        vname_abs = na;
+                        (vname.len() as u8, npos as u8, 0u8)
+                    } else {
+                        (0, 0, 0)
+                    }
                 } else {
                     (0, 0, 0)
                 }
             } else {
-                (0, 0, 0)
+                let (vnl, vnwl, vf) = Self::cache_var_name_wire(vname, var_never, self.use_huffman, &mut vname_buf, &mut vname_wire);
+                (vnl, vnwl, vf | TPL_VAR_NO_DYN_EXACT)
             }
         } else {
             Self::cache_var_name_wire(vname, var_never, self.use_huffman, &mut vname_buf, &mut vname_wire)
@@ -3519,7 +3530,9 @@ impl QpackEncoder {
                 let fstart = if framed { prepend_headers_prefix(&mut cache.stage, 3, pos - 3) } else { 0 };
                 let written = pos - fstart;
                 out.try_extend_from_slice(&cache.stage[fstart..pos]).map_err(H3Error::from)?;
-                cache.set_prefer_tpl(headers, true);
+                if !cache.prefer_tpl(headers) {
+                    cache.set_prefer_tpl(headers, true);
+                }
                 if !framed && cacheable && pos <= ENC_SEC_WIRE_MAX {
                     Self::maybe_promote_tpl_hashed(cache, ti, headers, (sens_mask, vh, use_huff), (0, pos), OutboundMeta::NONE);
                 }

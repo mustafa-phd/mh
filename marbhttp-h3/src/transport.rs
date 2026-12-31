@@ -565,6 +565,16 @@ pub trait QuicTransport {
     fn is_stream_error(&self, _err: &Self::Error) -> bool {
         false
     }
+    #[doc = "Returns the maximum number of UDP GSO segments supported per transmit batch (`1` when GSO is unavailable)."]
+    #[inline]
+    fn max_gso_segments(&self) -> usize {
+        1
+    }
+    #[doc = "Transmits a contiguous UDP GSO packet batch with per-segment size `segment_size`, returning bytes accepted (optional, no-op by default)."]
+    #[inline]
+    fn send_packet_batch(&mut self, _batch: &[u8], _segment_size: usize) -> Result<usize, Self::Error> {
+        Ok(0)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1298,11 +1308,22 @@ impl H3TransportDriver {
     #[cold]
     #[inline(never)]
     fn buffer_early_wt_stream<T: QuicTransport>(&mut self, transport: &mut T, sid: u64, session_id: u64, is_uni: bool, payload: &[u8], fin: bool) {
-        let max_streams = self.conn.config().wt_max_buffered_streams;
+        let cfg = self.conn.config();
+        let max_streams = cfg.wt_max_buffered_streams;
+        let max_per_session = max_streams.min(usize::from(cfg.wt_max_buffered_streams_per_session));
         let cur_streams = self.buffered_webtransport_stream_count();
+        let cur_session_streams = self.buffered_webtransport_stream_count_for_session(session_id);
         let max_frame = self.max_frame_buf();
         let max_total = self.max_total_stream_buf();
-        if self.conn.is_webtransport_session_closed(session_id) || max_streams == 0 || cur_streams >= max_streams || payload.len() > max_frame || self.buffered_stream_bytes().saturating_add(payload.len()) > max_total {
+        let wt_eligible = self.conn.local_enable_webtransport() && cfg.enable_connect_protocol && !self.conn.is_webtransport_session_closed(session_id) && !self.conn.is_non_wt_request_stream(session_id);
+        if !wt_eligible
+            || max_streams == 0
+            || max_per_session == 0
+            || cur_streams >= max_streams
+            || cur_session_streams >= max_per_session
+            || payload.len() > max_frame
+            || self.buffered_stream_bytes().saturating_add(payload.len()) > max_total
+        {
             self.reject_wt_buffered_stream(transport, sid, is_uni, fin);
             return;
         }
@@ -1387,7 +1408,7 @@ impl H3TransportDriver {
         if self.ext.as_deref().is_some_and(|e| e.wt_buffered_by_session.contains_key(session_id)) {
             if self.conn.is_webtransport_session(session_id) {
                 self.drain_buffered_wt_for_session(transport, session_id, on_event)?;
-            } else if self.conn.is_webtransport_session_closed(session_id) {
+            } else if self.conn.is_webtransport_session_closed(session_id) || self.conn.is_non_wt_request_stream(session_id) {
                 self.reject_buffered_wt_for_session(transport, session_id);
             }
         }
@@ -3644,6 +3665,7 @@ impl H3TransportDriver {
         self.conn.ensure_app_data()?;
         bail_if!(!self.conn.h3_datagram_enabled(), H3Error::SettingsError);
         bail_if!(sid > MAX_VARINT || (sid & 0x03) != 0x00, H3Error::IdError);
+        bail_if!(!self.conn.is_active_datagram_stream(sid), H3Error::RequestRejected);
         let qid = sid >> 2;
         let qid_len = varint_len(qid).ok_or(H3Error::IdError)?;
         if let Some(max_dg) = transport.max_datagram_size() {
@@ -4245,6 +4267,21 @@ impl core::fmt::Display for QuinnProtoError {
 #[cfg(feature = "quinn-proto")]
 impl core::error::Error for QuinnProtoError {}
 
+/// Metadata for a QUIC UDP transmit buffer produced by [`QuinnProtoTransport::poll_transmit_gso`],
+/// preserving `quinn-proto` UDP GSO segmentation (`segment_size`).
+#[cfg(feature = "quinn-proto")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuinnProtoTransmit {
+    #[doc = "Destination UDP socket address."]
+    pub destination: std::net::SocketAddr,
+    #[doc = "Number of bytes written into the caller's transmit buffer."]
+    pub size: usize,
+    #[doc = "Optional UDP GSO segment size (`UDP_SEGMENT`) when multiple packets were coalesced."]
+    pub segment_size: Option<usize>,
+    #[doc = "Optional ECN codepoint requested by `quinn-proto`."]
+    pub ecn: Option<quinn_proto::EcnCodepoint>,
+}
+
 /// Optional pure-Rust sans-IO [`QuicTransport`] adapter wrapping a mutable [`quinn_proto::Connection`].
 ///
 /// Enabled via the `quinn-proto` Cargo feature (not enabled by default). Requires no BoringSSL or
@@ -4297,6 +4334,23 @@ impl<'a> QuinnProtoTransport<'a> {
     #[inline]
     pub fn open_stream(&mut self, dir: quinn_proto::Dir) -> Option<u64> {
         self.conn.streams().open(dir).map(u64::from)
+    }
+    #[doc = "Polls `quinn-proto` for up to `max_datagrams` coalesced/GSO-segmented UDP packets into `buf`, preserving `segment_size` for UDP GSO."]
+    #[inline]
+    pub fn poll_transmit_gso(&mut self, max_datagrams: usize, buf: &mut Vec<u8>) -> Option<QuinnProtoTransmit> {
+        buf.clear();
+        let tx = self.conn.poll_transmit(self.now, max_datagrams.max(1), buf)?;
+        Some(QuinnProtoTransmit { destination: tx.destination, size: tx.size, segment_size: tx.segment_size, ecn: tx.ecn })
+    }
+    #[doc = "Splits a UDP GRO receive buffer into individual datagram slices and invokes `on_datagram` for each, returning the number of datagrams dispatched."]
+    #[inline]
+    pub fn handle_gro_datagrams<F: FnMut(&[u8])>(buf: &[u8], segment_size: usize, mut on_datagram: F) -> usize {
+        let mut count = 0usize;
+        for dgram in crate::quic::split_gro_datagrams(buf, segment_size) {
+            on_datagram(dgram);
+            count += 1;
+        }
+        count
     }
     #[inline]
     fn stream_id(sid: u64) -> Result<quinn_proto::StreamId, QuinnProtoError> {
@@ -4434,6 +4488,7 @@ impl<'a> QuinnProtoTransport<'a> {
         }
         self.poll_stopped(driver, &mut on_event)?;
         self.drain_accepted_uni_streams(driver, &mut on_event)?;
+        let mut has_datagrams = false;
         while let Some(ev) = self.conn.poll() {
             match ev {
                 quinn_proto::Event::HandshakeDataReady | quinn_proto::Event::Connected => {
@@ -4447,12 +4502,7 @@ impl<'a> QuinnProtoTransport<'a> {
                     self.sync_lifecycle(driver)?;
                 }
                 quinn_proto::Event::DatagramReceived => {
-                    let disabled_zero_rtt = self.is_disabled_zero_rtt(driver);
-                    while let Some(dg) = self.conn.datagrams().recv() {
-                        if !disabled_zero_rtt {
-                            dispatch_adapter_event(self, driver, TransportEvent::Datagram { data: &dg }, &mut on_event)?;
-                        }
-                    }
+                    has_datagrams = true;
                 }
                 quinn_proto::Event::Stream(quinn_proto::StreamEvent::Opened { dir }) => {
                     if !(dir == quinn_proto::Dir::Uni && self.is_disabled_zero_rtt(driver)) {
@@ -4477,6 +4527,14 @@ impl<'a> QuinnProtoTransport<'a> {
                     dispatch_adapter_event(self, driver, stream_stopped_event(u64::from(id), error_code.into_inner()), &mut on_event)?;
                 }
                 quinn_proto::Event::Stream(quinn_proto::StreamEvent::Finished { .. } | quinn_proto::StreamEvent::Available { .. }) | quinn_proto::Event::DatagramsUnblocked => {}
+            }
+        }
+        if has_datagrams {
+            let disabled_zero_rtt = self.is_disabled_zero_rtt(driver);
+            while let Some(dg) = self.conn.datagrams().recv() {
+                if !disabled_zero_rtt {
+                    dispatch_adapter_event(self, driver, TransportEvent::Datagram { data: &dg }, &mut on_event)?;
+                }
             }
         }
         if (self.conn.is_closed() || self.conn.is_drained()) && !driver.connection().lifecycle().is_closed() {
