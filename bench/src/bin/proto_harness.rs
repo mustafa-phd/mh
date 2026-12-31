@@ -1,14 +1,29 @@
 use bench::items;
 
 items! {
-    use std::{fs, io::Read, net::TcpListener, path::{Path, PathBuf}, process::ExitCode};
-    use bench::{loopback::{handle_h1_bytes, serve_h1_conn, serve_h2_conn, verify_h1_loopback_suite, verify_h2c_loopback_roundtrip}, split_flag};
+    use std::{
+        fs,
+        io::{Read, Write},
+        net::{TcpListener, TcpStream, UdpSocket},
+        path::{Path, PathBuf},
+        process::ExitCode,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
+        time::Duration,
+    };
+    use bench::{
+        httpbin_mh,
+        loopback::{handle_h1_bytes, serve_h1_conn, serve_h2_conn, verify_h1_loopback_suite, verify_h2c_loopback_roundtrip},
+        split_flag,
+    };
     use marbhttp_body_secure::{decode_secure_chunked_with, SecureBodyConfig};
     use marbhttp_h2::{parse_frame, Frame, HeaderBlockScratch, HpackDecoder, HpackEncoder, MIN_MAX_FRAME_SIZE};
     use marbhttp_h3::{decode_varint, encode_h3_frame, encode_varint, parse_h3_frame, H3Frame, QpackDecoder, QpackEncoder, QpackScratch};
     use marbhttp_header_secure::uri::parse_target_bytes;
     const SEED_HDRS: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b":authority", b"example.com")];
-    const USAGE: &str = "Usage: proto_harness [OPTIONS]\n\nLightweight stdin, loopback TCP (HTTP/1.1 + h2c), qlog/qvis trace, and ABNF seed-corpus harness\nfor external coverage-guided, grammar-aware, stateful, and QUIC/H3 fuzzers.\n\nOptions:\n  --self-test                  Run deterministic in-memory + loopback TCP (H1 + h2c) + qlog verification.\n  --stdin <mode>               Read raw bytes from stdin and parse (h1|h2|h3|uri|range|chunked).\n  --tcp-server <addr>          Run loopback HTTP/1.1 stateful TCP server on <addr> (e.g. 127.0.0.1:18080).\n  --h2-tcp-server <addr>       Run loopback HTTP/2 (h2c) TCP server on <addr> (e.g. 127.0.0.1:18082).\n  --emit-qlog <path>           Emit a qlog JSON-SEQ trace (compatible with qvis) for an H3/QUIC session.\n  --dump-grammar-seeds <dir>   Export RFC/ABNF seed files into <dir> for external fuzzers.\n  -h, --help                   Show this help message and exit.";
+    const USAGE: &str = "Usage: proto_harness [OPTIONS]\n\nLightweight stdin, loopback TCP (HTTP/1.1 + h2c + httpbin_mh), live UDP HTTP/3, qlog/qvis trace, and ABNF seed-corpus harness\nfor external coverage-guided, grammar-aware, stateful, and QUIC/H3 fuzzers.\n\nOptions:\n  --self-test                  Run deterministic in-memory + loopback TCP (H1 + h2c + httpbin_mh) + UDP H3 + qlog verification.\n  --stdin <mode>               Read raw bytes from stdin and parse (h1|h2|h3|uri|range|chunked).\n  --tcp-server <addr>          Run loopback HTTP/1.1 stateful TCP server on <addr> (e.g. 127.0.0.1:18080).\n  --h2-tcp-server <addr>       Run loopback HTTP/2 (h2c) TCP server on <addr> (e.g. 127.0.0.1:18082).\n  --h3-udp-server <addr>       Run live UDP HTTP/3 frame/QPACK server on <addr> (e.g. 127.0.0.1:18083).\n  --httpbin-server <addr>      Run live httpbin_mh HTTP/1.1 oracle server on <addr> (e.g. 127.0.0.1:18084).\n  --emit-qlog <path>           Emit a qlog JSON-SEQ trace (compatible with qvis) for an H3/QUIC session.\n  --dump-grammar-seeds <dir>   Export RFC/ABNF seed files into <dir> for external fuzzers.\n  -h, --help                   Show this help message and exit.";
 
     fn handle_stdin_mode(mode: &str, data: &[u8]) -> Result<usize, &'static str> {
         match mode {
@@ -22,8 +37,157 @@ items! {
         }
     }
     const H2_GET_BODY: &[u8] = b"ok-marbhttp-h2";
+    const H3_GET_BODY: &[u8] = b"ok-marbhttp-h3";
     fn serve_listener(l: TcpListener, tag: &str, handle: fn(std::net::TcpStream)) -> Result<(), String> { eprintln!("[proto_harness] {tag} listening on {}", l.local_addr().map_err(|e| e.to_string())?); for inc in l.incoming() { let stream = inc.map_err(|e| format!("accept error: {e}"))?; std::thread::spawn(move || handle(stream)); } Ok(()) }
     fn run_server(addr: &str, tag: &str, handle: fn(std::net::TcpStream)) -> Result<(), String> { serve_listener(TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?, tag, handle) }
+    fn handle_h3_udp_datagram(pkt: &[u8], out: &mut Vec<u8>) {
+        out.clear();
+        let (mut pos, mut saw_headers, mut valid) = (0usize, false, !pkt.is_empty());
+        let (mut dec, mut sc) = (QpackDecoder::new(4096, 100), QpackScratch::new());
+        while pos < pkt.len() {
+            match parse_h3_frame(&pkt[pos..], 65_536) {
+                Ok((H3Frame::Headers { encoded_field_section }, consumed)) => {
+                    sc.clear();
+                    if dec.decode_field_section(encoded_field_section, &mut sc, 65_536).is_err() {
+                        valid = false;
+                        break;
+                    }
+                    let (mut has_method, mut has_path) = (false, false);
+                    for (n, v) in sc.iter() {
+                        if n == b":method" && !v.is_empty() { has_method = true; }
+                        if n == b":path" && !v.is_empty() { has_path = true; }
+                    }
+                    if !has_method || !has_path {
+                        valid = false;
+                        break;
+                    }
+                    saw_headers = true;
+                    pos += consumed;
+                }
+                Ok((_, consumed)) => {
+                    pos += consumed;
+                }
+                Err(_) => {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if valid && saw_headers {
+            let mut hdr_blk = Vec::new();
+            let resp_hdrs: [(&[u8], &[u8]); 3] = [(b":status", b"200"), (b"server", b"marbhttp-h3"), (b"content-type", b"text/plain")];
+            QpackEncoder::new(0, false).encode_field_section(&resp_hdrs, &mut hdr_blk, None);
+            let _ = encode_h3_frame(&H3Frame::Headers { encoded_field_section: &hdr_blk }, out);
+            let _ = encode_h3_frame(&H3Frame::Data { payload: H3_GET_BODY }, out);
+        } else {
+            let _ = encode_h3_frame(&H3Frame::GoAway { id: 0 }, out);
+        }
+    }
+    fn serve_h3_udp_socket(sock: UdpSocket, stop: Option<Arc<AtomicBool>>) -> Result<(), String> {
+        if stop.is_some() {
+            sock.set_read_timeout(Some(Duration::from_millis(20))).map_err(|e| e.to_string())?;
+        }
+        let (mut buf, mut resp) = ([0u8; 65_535], Vec::with_capacity(256));
+        loop {
+            if stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)) {
+                return Ok(());
+            }
+            match sock.recv_from(&mut buf) {
+                Ok((n, peer)) => {
+                    handle_h3_udp_datagram(&buf[..n], &mut resp);
+                    let _ = sock.send_to(&resp, peer);
+                }
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => continue,
+                Err(e) => return Err(format!("h3 udp recv_from: {e}")),
+            }
+        }
+    }
+    fn run_h3_udp_server(addr: &str) -> Result<(), String> {
+        let sock = UdpSocket::bind(addr).map_err(|e| format!("bind udp {addr}: {e}"))?;
+        eprintln!("[proto_harness] h3-udp listening on {}", sock.local_addr().map_err(|e| e.to_string())?);
+        serve_h3_udp_socket(sock, None)
+    }
+    fn run_httpbin_server(addr: &str) -> Result<(), String> {
+        let l = TcpListener::bind(addr).map_err(|e| format!("bind httpbin {addr}: {e}"))?;
+        eprintln!("[proto_harness] httpbin_mh listening on {}", l.local_addr().map_err(|e| e.to_string())?);
+        httpbin_mh::serve_listener(l, None).map_err(|e| format!("httpbin_mh server error: {e}"))
+    }
+    fn verify_h3_udp_loopback() -> Result<(), String> {
+        let srv = UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("h3 udp bind: {e}"))?;
+        let addr = srv.local_addr().map_err(|e| e.to_string())?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || serve_h3_udp_socket(srv, Some(stop_bg)));
+        let cli = UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("h3 udp client bind: {e}"))?;
+        cli.set_read_timeout(Some(Duration::from_secs(2))).map_err(|e| e.to_string())?;
+        // 1. Valid H3 HEADERS + DATA datagram -> expect HEADERS(:status=200) + DATA(ok-marbhttp-h3)
+        let (mut hdr_blk, mut req) = (Vec::new(), Vec::new());
+        QpackEncoder::new(0, false).encode_field_section(SEED_HDRS, &mut hdr_blk, None);
+        encode_h3_frame(&H3Frame::Headers { encoded_field_section: &hdr_blk }, &mut req).map_err(|e| format!("encode h3 req headers: {e:?}"))?;
+        encode_h3_frame(&H3Frame::Data { payload: b"ping" }, &mut req).map_err(|e| format!("encode h3 req data: {e:?}"))?;
+        cli.send_to(&req, addr).map_err(|e| format!("h3 udp send valid: {e}"))?;
+        let mut rbuf = [0u8; 2048];
+        let (rn, _) = cli.recv_from(&mut rbuf).map_err(|e| format!("h3 udp recv valid: {e}"))?;
+        let (f1, c1) = parse_h3_frame(&rbuf[..rn], 65_536).map_err(|e| format!("parse h3 resp headers: {e:?}"))?;
+        let H3Frame::Headers { encoded_field_section } = f1 else { return Err("expected H3 HEADERS response".into()); };
+        let (mut qdec, mut qsc) = (QpackDecoder::new(4096, 100), QpackScratch::new());
+        qdec.decode_field_section(encoded_field_section, &mut qsc, 65_536).map_err(|e| format!("decode h3 resp qpack: {e:?}"))?;
+        if !qsc.iter().any(|(n, v)| n == b":status" && v == b"200") {
+            return Err("expected :status 200 in H3 UDP response".into());
+        }
+        let (f2, _) = parse_h3_frame(&rbuf[c1..rn], 65_536).map_err(|e| format!("parse h3 resp data: {e:?}"))?;
+        if !matches!(f2, H3Frame::Data { payload } if payload == H3_GET_BODY) {
+            return Err("expected H3 DATA body in H3 UDP response".into());
+        }
+        // 2. Malformed H3 frame (truncated length) -> expect GOAWAY
+        cli.send_to(&[0x01, 0x3f], addr).map_err(|e| format!("h3 udp send malformed: {e}"))?;
+        let (mn, _) = cli.recv_from(&mut rbuf).map_err(|e| format!("h3 udp recv malformed: {e}"))?;
+        let (mf, _) = parse_h3_frame(&rbuf[..mn], 65_536).map_err(|e| format!("parse h3 goaway: {e:?}"))?;
+        if !matches!(mf, H3Frame::GoAway { id: 0 }) {
+            return Err("expected H3 GOAWAY for malformed UDP datagram".into());
+        }
+        stop.store(true, Ordering::Relaxed);
+        handle.join().map_err(|_| "h3 udp thread panicked".to_string())??;
+        Ok(())
+    }
+    fn httpbin_roundtrip(addr: std::net::SocketAddr, req: &[u8]) -> Result<Vec<u8>, String> {
+        let mut s = TcpStream::connect(addr).map_err(|e| format!("httpbin connect: {e}"))?;
+        s.set_read_timeout(Some(Duration::from_secs(2))).map_err(|e| e.to_string())?;
+        s.write_all(req).map_err(|e| format!("httpbin write: {e}"))?;
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).map_err(|e| format!("httpbin read: {e}"))?;
+        Ok(out)
+    }
+    fn verify_httpbin_loopback() -> Result<(), String> {
+        let l = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("httpbin bind: {e}"))?;
+        let addr = l.local_addr().map_err(|e| e.to_string())?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || httpbin_mh::serve_listener(l, Some(stop_bg)));
+        let r1 = httpbin_roundtrip(addr, b"GET /get?probe=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+        let r1s = String::from_utf8_lossy(&r1);
+        if !r1s.starts_with("HTTP/1.1 200 ") || !r1s.contains("\"probe\": \"1\"") {
+            return Err(format!("httpbin /get mismatch: {r1s}"));
+        }
+        let r2 = httpbin_roundtrip(addr, b"GET /status/204 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+        if !r2.starts_with(b"HTTP/1.1 204 ") {
+            return Err("httpbin /status/204 did not return 204".into());
+        }
+        let r3 = httpbin_roundtrip(addr, b"GET /gzip HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+        let sep = r3.windows(4).position(|w| w == b"\r\n\r\n").ok_or("httpbin /gzip missing header terminator")?;
+        let r3h = String::from_utf8_lossy(&r3[..sep]).to_ascii_lowercase();
+        let r3b = &r3[sep + 4..];
+        if !r3h.starts_with("http/1.1 200 ") || !r3h.contains("content-encoding: gzip") || r3b.len() < 2 || r3b[0] != 0x1f || r3b[1] != 0x8b {
+            return Err("httpbin /gzip did not return valid gzip response".into());
+        }
+        let r4 = httpbin_roundtrip(addr, b"POST /anything HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n")?;
+        if !r4.starts_with(b"HTTP/1.1 400 ") {
+            return Err("httpbin did not reject CL+TE smuggling probe with 400".into());
+        }
+        stop.store(true, Ordering::Relaxed);
+        handle.join().map_err(|_| "httpbin thread panicked".to_string())?.map_err(|e| e.to_string())?;
+        Ok(())
+    }
     fn emit_qlog_trace(path: &Path) -> Result<usize, String> {
         if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) { fs::create_dir_all(p).map_err(|e| format!("create_dir_all: {e}"))?; }
         let (mut vb, mut blk, mut dec, mut sc) = ([0u8; 8], Vec::new(), QpackDecoder::new(0, 0), QpackScratch::new());
@@ -46,13 +210,15 @@ items! {
         assert_eq!((handle_stdin_mode("range", b"bytes=0-499, 500-999"), handle_stdin_mode("chunked", b"4\r\nWiki\r\n0\r\n\r\n")), (Ok(2), Ok(4)));
         verify_h1_loopback_suite()?;
         verify_h2c_loopback_roundtrip(*b"mh2probe", b"/health", b"ok", b"proto", b"loopback-h2c-payload")?;
+        verify_h3_udp_loopback()?;
+        verify_httpbin_loopback()?;
         let tmp = std::env::temp_dir().join(format!("marbhttp_proto_harness_{}", std::process::id())); let _ = fs::remove_dir_all(&tmp);
         let seeds = dump_grammar_seeds(&tmp.join("seeds"))?;
         assert_eq!((handle_stdin_mode("h2", &fs::read(tmp.join("seeds/h2_headers_frame.bin")).map_err(|e| e.to_string())?), handle_stdin_mode("h3", &fs::read(tmp.join("seeds/h3_headers_frame.bin")).map_err(|e| e.to_string())?)), (Ok(4), Ok(4)));
         let qlog_bytes = emit_qlog_trace(&tmp.join("trace.sqlog"))?; assert!(qlog_bytes > 100); let _ = fs::remove_dir_all(&tmp);
-        println!("proto_harness: PASS (stdin=6 modes, loopback_h1=4/4, loopback_h2c=4/4, grammar_seeds={seeds}, qlog_bytes={qlog_bytes})"); Ok(())
+        println!("proto_harness: PASS (stdin=6 modes, loopback_h1=4/4, loopback_h2c=4/4, loopback_h3_udp=2/2, loopback_httpbin=4/4, grammar_seeds={seeds}, qlog_bytes={qlog_bytes})"); Ok(())
     }
-    #[derive(Debug, Clone, PartialEq, Eq)] enum ProtoCmd { Help, SelfTest, Stdin(String), TcpServer(String), H2TcpServer(String), EmitQlog(PathBuf), DumpGrammarSeeds(PathBuf) }
+    #[derive(Debug, Clone, PartialEq, Eq)] enum ProtoCmd { Help, SelfTest, Stdin(String), TcpServer(String), H2TcpServer(String), H3UdpServer(String), HttpbinServer(String), EmitQlog(PathBuf), DumpGrammarSeeds(PathBuf) }
     fn parse_cli_args<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<ProtoCmd, String> {
         let args: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
         if args.is_empty() { return Ok(ProtoCmd::Help); }
@@ -68,6 +234,8 @@ items! {
             "--stdin" => { let m = req_val("--stdin", "a mode (h1|h2|h3|uri|range|chunked)")?; if !matches!(m.as_str(), "h1" | "h2" | "h3" | "uri" | "range" | "chunked") { return Err(format!("unknown --stdin mode '{m}'")); } Ok(ProtoCmd::Stdin(m)) }
             "--tcp-server" => Ok(ProtoCmd::TcpServer(opt_addr("--tcp-server", "127.0.0.1:18080")?)),
             "--h2-tcp-server" => Ok(ProtoCmd::H2TcpServer(opt_addr("--h2-tcp-server", "127.0.0.1:18082")?)),
+            "--h3-udp-server" => Ok(ProtoCmd::H3UdpServer(opt_addr("--h3-udp-server", "127.0.0.1:18083")?)),
+            "--httpbin-server" => Ok(ProtoCmd::HttpbinServer(opt_addr("--httpbin-server", "127.0.0.1:18084")?)),
             "--emit-qlog" => Ok(ProtoCmd::EmitQlog(PathBuf::from(req_val("--emit-qlog", "an output path")?))),
             "--dump-grammar-seeds" => Ok(ProtoCmd::DumpGrammarSeeds(PathBuf::from(req_val("--dump-grammar-seeds", "an output directory")?))),
             _ => Err(format!("unknown argument '{}'", args[0])),
@@ -83,6 +251,8 @@ items! {
             ProtoCmd::Stdin(m) => { let mut b = Vec::new(); if std::io::stdin().read_to_end(&mut b).is_err() { return ExitCode::FAILURE; } run_stdin_bytes(&m, &b) }
             ProtoCmd::TcpServer(a) => run_res(run_server(&a, "h1", serve_h1_conn)),
             ProtoCmd::H2TcpServer(a) => run_res(run_server(&a, "h2c", |s| serve_h2_conn(s, H2_GET_BODY, b"proto"))),
+            ProtoCmd::H3UdpServer(a) => run_res(run_h3_udp_server(&a)),
+            ProtoCmd::HttpbinServer(a) => run_res(run_httpbin_server(&a)),
             ProtoCmd::EmitQlog(p) => run_res(emit_qlog_trace(&p).map(|n| println!("proto_harness: wrote qlog JSON-SEQ ({n} bytes) to {}", p.display()))),
             ProtoCmd::DumpGrammarSeeds(d) => run_res(dump_grammar_seeds(&d).map(|n| println!("proto_harness: wrote {n} grammar seed files to {}", d.display()))),
         }
@@ -95,10 +265,10 @@ mod tests {
     items! {
         #[test] fn proto_harness_self_test_passes() { run_self_test().unwrap(); }
         #[test] fn proto_harness_cli_supports_inline_and_separate_flags() {
-            for (a, e) in [(&[][..], ProtoCmd::Help), (&["-h"], ProtoCmd::Help), (&["--help"], ProtoCmd::Help), (&["--self-test"], ProtoCmd::SelfTest), (&["--stdin", "h1"], ProtoCmd::Stdin("h1".into())), (&["--stdin=h3"], ProtoCmd::Stdin("h3".into())), (&["--tcp-server"], ProtoCmd::TcpServer("127.0.0.1:18080".into())), (&["--tcp-server", "127.0.0.1:9000"], ProtoCmd::TcpServer("127.0.0.1:9000".into())), (&["--tcp-server=127.0.0.1:9001"], ProtoCmd::TcpServer("127.0.0.1:9001".into())), (&["--h2-tcp-server"], ProtoCmd::H2TcpServer("127.0.0.1:18082".into())), (&["--h2-tcp-server=127.0.0.1:9002"], ProtoCmd::H2TcpServer("127.0.0.1:9002".into())), (&["--emit-qlog=/tmp/a.sqlog"], ProtoCmd::EmitQlog("/tmp/a.sqlog".into())), (&["--dump-grammar-seeds", "/tmp/seeds"], ProtoCmd::DumpGrammarSeeds("/tmp/seeds".into())), (&["--dump-grammar-seeds=/tmp/seeds"], ProtoCmd::DumpGrammarSeeds("/tmp/seeds".into()))] { assert_eq!(parse_cli_args(a.iter().copied()), Ok(e)); }
+            for (a, e) in [(&[][..], ProtoCmd::Help), (&["-h"], ProtoCmd::Help), (&["--help"], ProtoCmd::Help), (&["--self-test"], ProtoCmd::SelfTest), (&["--stdin", "h1"], ProtoCmd::Stdin("h1".into())), (&["--stdin=h3"], ProtoCmd::Stdin("h3".into())), (&["--tcp-server"], ProtoCmd::TcpServer("127.0.0.1:18080".into())), (&["--tcp-server", "127.0.0.1:9000"], ProtoCmd::TcpServer("127.0.0.1:9000".into())), (&["--tcp-server=127.0.0.1:9001"], ProtoCmd::TcpServer("127.0.0.1:9001".into())), (&["--h2-tcp-server"], ProtoCmd::H2TcpServer("127.0.0.1:18082".into())), (&["--h2-tcp-server=127.0.0.1:9002"], ProtoCmd::H2TcpServer("127.0.0.1:9002".into())), (&["--h3-udp-server"], ProtoCmd::H3UdpServer("127.0.0.1:18083".into())), (&["--h3-udp-server=127.0.0.1:9003"], ProtoCmd::H3UdpServer("127.0.0.1:9003".into())), (&["--httpbin-server"], ProtoCmd::HttpbinServer("127.0.0.1:18084".into())), (&["--httpbin-server=127.0.0.1:9004"], ProtoCmd::HttpbinServer("127.0.0.1:9004".into())), (&["--emit-qlog=/tmp/a.sqlog"], ProtoCmd::EmitQlog("/tmp/a.sqlog".into())), (&["--dump-grammar-seeds", "/tmp/seeds"], ProtoCmd::DumpGrammarSeeds("/tmp/seeds".into())), (&["--dump-grammar-seeds=/tmp/seeds"], ProtoCmd::DumpGrammarSeeds("/tmp/seeds".into()))] { assert_eq!(parse_cli_args(a.iter().copied()), Ok(e)); }
         }
         #[test] fn proto_harness_cli_rejects_unknown_and_trailing_flags() {
-            for b in [&["--unknown"][..], &["--self-test", "--extra"], &["--self-test=1"], &["--help", "--extra"], &["--stdin"], &["--stdin="], &["--stdin=bogus"], &["--stdin", "h1", "--extra"], &["--stdin=h1", "extra"], &["--emit-qlog"], &["--emit-qlog="], &["--emit-qlog", "a.sqlog", "extra"], &["--dump-grammar-seeds"], &["--dump-grammar-seeds="], &["--dump-grammar-seeds=/tmp/s", "--extra"], &["--tcp-server="], &["--tcp-server", "--extra"], &["--h2-tcp-server="], &["--h2-tcp-server", "--extra"]] { assert!(parse_cli_args(b.iter().copied()).is_err(), "{b:?}"); }
+            for b in [&["--unknown"][..], &["--self-test", "--extra"], &["--self-test=1"], &["--help", "--extra"], &["--stdin"], &["--stdin="], &["--stdin=bogus"], &["--stdin", "h1", "--extra"], &["--stdin=h1", "extra"], &["--emit-qlog"], &["--emit-qlog="], &["--emit-qlog", "a.sqlog", "extra"], &["--dump-grammar-seeds"], &["--dump-grammar-seeds="], &["--dump-grammar-seeds=/tmp/s", "--extra"], &["--tcp-server="], &["--tcp-server", "--extra"], &["--h2-tcp-server="], &["--h2-tcp-server", "--extra"], &["--h3-udp-server="], &["--h3-udp-server", "--extra"], &["--httpbin-server="], &["--httpbin-server", "--extra"]] { assert!(parse_cli_args(b.iter().copied()).is_err(), "{b:?}"); }
         }
         #[test] fn proto_harness_stdin_mode_returns_nonzero_on_invalid_input() {
             for &(m, b, e) in &[("h1", &b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"[..], ExitCode::SUCCESS), ("h1", b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", ExitCode::FAILURE), ("uri", b"http://evil.com\\@good.com/", ExitCode::FAILURE), ("range", b"items=0-1", ExitCode::FAILURE), ("chunked", b"ZZ\r\n", ExitCode::FAILURE), ("bogus", b"", ExitCode::from(2))] { assert_eq!(run_stdin_bytes(m, b), e); }
