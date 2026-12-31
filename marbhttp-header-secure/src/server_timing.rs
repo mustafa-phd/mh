@@ -29,7 +29,7 @@
 
 use crate::{
     cors::parse_origin, doc_err_enum, ensure, eq_ascii_ci_fast, is_ctl_byte, is_tchar, scan_quoted_checked, sink::write_atomic, skip_ows, split_byte_swar, trim_ows, write_quoted_escaped, write_raw_quoted, ByteSink,
-    TypedHeader, TypedHeaderName,
+    TypedHeaderName,
 };
 
 doc_err_enum! {
@@ -198,16 +198,8 @@ impl<'a> ServerTimingMetric<'a> {
     #[cold]
     #[inline(never)]
     fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, ServerTimingError> {
-        if out.is_unbounded() {
-            let est = self.name.len().saturating_add(self.dur.map_or(0, |d| d.len() + 5)).saturating_add(self.desc.map_or(0, |d| d.len() + 8));
-            out.reserve(est);
-        }
-        write_atomic(out, |s| {
-            let mut st = crate::sink::StageSink::<256>::new(s);
-            self.write_validated(&mut st)?;
-            st.finish()?;
-            Ok(())
-        })
+        let est = self.name.len().saturating_add(self.dur.map_or(0, |d| d.len() + 5)).saturating_add(self.desc.map_or(0, |d| d.len() + 8));
+        crate::sink::stage_atomic::<256, _>(out, est, |st| self.write_validated(st))
     }
 
     /// Validates and transactionally encodes this [`ServerTimingMetric`] into `out`.
@@ -215,33 +207,13 @@ impl<'a> ServerTimingMetric<'a> {
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, ServerTimingError> {
         self.validate_head()?;
         if self.desc.is_none() {
-            let dur_extra = match self.dur {
-                Some(d) => 5usize.checked_add(d.len()).ok_or(ServerTimingError::Overflow)?,
-                None => 0,
-            };
-            let total = self.name.len().checked_add(dur_extra).ok_or(ServerTimingError::Overflow)?;
-            if !out.claim_is_zero_fill()
-                && let Some(dst) = out.try_claim_slice(total)
-            {
-                dst[..self.name.len()].copy_from_slice(self.name);
-                if let Some(d) = self.dur {
-                    let off = self.name.len();
-                    dst[off..off + 5].copy_from_slice(b";dur=");
-                    dst[off + 5..].copy_from_slice(d);
-                }
-                return Ok(total);
+            let total = self.name.len().checked_add(self.dur.map_or(0, |d| 5 + d.len())).ok_or(ServerTimingError::Overflow)?;
+            let mut dyn_out = crate::sink::DynSinkRef(out);
+            match self.dur {
+                Some(d) => crate::sink::write_slices::<128>(&mut dyn_out, &[self.name, b";dur=", d])?,
+                None => crate::sink::write_slices::<128>(&mut dyn_out, &[self.name])?,
             }
-            if total <= 128 {
-                let mut stage = [0u8; 128];
-                stage[..self.name.len()].copy_from_slice(self.name);
-                if let Some(d) = self.dur {
-                    let off = self.name.len();
-                    stage[off..off + 5].copy_from_slice(b";dur=");
-                    stage[off + 5..total].copy_from_slice(d);
-                }
-                out.try_extend_from_slice(&stage[..total])?;
-                return Ok(total);
-            }
+            return Ok(total);
         }
         self.encode_dyn(&mut crate::sink::DynSinkRef(out))
     }
@@ -354,20 +326,15 @@ pub const fn parse_server_timing(input: &[u8]) -> ServerTimingIter<'_> {
 #[inline(never)]
 fn encode_server_timing_dyn(metrics: &[ServerTimingMetric<'_>], out: &mut dyn ByteSink) -> Result<usize, ServerTimingError> {
     ensure!(!metrics.is_empty(), ServerTimingError::Empty);
-    if out.is_unbounded() {
-        let est: usize = metrics.iter().map(|m| m.name.len() + m.dur.map_or(0, |d| d.len() + 5) + m.desc.map_or(0, |d| d.len() + 8) + 2).sum();
-        out.reserve(est);
-    }
-    write_atomic(out, |s| {
-        let mut st = crate::sink::StageSink::<256>::new(s);
+    let est: usize = metrics.iter().map(|m| m.name.len() + m.dur.map_or(0, |d| d.len() + 5) + m.desc.map_or(0, |d| d.len() + 8) + 2).sum();
+    crate::sink::stage_atomic::<256, _>(out, est, |st| {
         for (idx, m) in metrics.iter().enumerate() {
             m.validate_head()?;
             if idx > 0 {
                 st.try_extend_from_slice(b", ")?;
             }
-            m.write_validated(&mut st)?;
+            m.write_validated(st)?;
         }
-        st.finish()?;
         Ok(())
     })
 }
@@ -378,7 +345,7 @@ pub fn encode_server_timing<S: ByteSink + ?Sized>(metrics: &[ServerTimingMetric<
     encode_server_timing_dyn(metrics, &mut crate::sink::DynSinkRef(out))
 }
 
-/// Zero-copy validated W3C `Server-Timing` header wrapper implementing [`TypedHeader`].
+/// Zero-copy validated W3C `Server-Timing` header wrapper implementing [`crate::TypedHeader`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ServerTiming<'a> {
     raw: &'a [u8],
@@ -436,22 +403,6 @@ impl<'a> ServerTiming<'a> {
     }
 }
 
-impl<'a> TypedHeader<'a> for ServerTiming<'a> {
-    type DecodeError = ServerTimingError;
-    type EncodeError = ServerTimingError;
-    const NAME: TypedHeaderName = TypedHeaderName::Custom(b"server-timing");
-
-    #[inline]
-    fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> {
-        Self::parse(value)
-    }
-
-    #[inline]
-    fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> {
-        Self::encode(self, out)
-    }
-}
-
 /// Zero-copy iterator over validated origins in a [`TimingAllowOrigin`] header.
 #[derive(Clone, Debug)]
 pub struct TimingAllowOriginIter<'a> {
@@ -479,7 +430,7 @@ impl<'a> Iterator for TimingAllowOriginIter<'a> {
 
 impl core::iter::FusedIterator for TimingAllowOriginIter<'_> {}
 
-/// Zero-copy validated W3C Resource Timing `Timing-Allow-Origin` header implementing [`TypedHeader`].
+/// Zero-copy validated W3C Resource Timing `Timing-Allow-Origin` header implementing [`crate::TypedHeader`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TimingAllowOrigin<'a> {
     /// Wildcard `*` allowing timing exposure to all origins.
@@ -548,20 +499,9 @@ impl<'a> TimingAllowOrigin<'a> {
     }
 }
 
-impl<'a> TypedHeader<'a> for TimingAllowOrigin<'a> {
-    type DecodeError = ServerTimingError;
-    type EncodeError = ServerTimingError;
-    const NAME: TypedHeaderName = TypedHeaderName::Custom(b"timing-allow-origin");
-
-    #[inline]
-    fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> {
-        Self::parse(value)
-    }
-
-    #[inline]
-    fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> {
-        Self::encode(self, out)
-    }
+crate::typed::impl_typed_headers! {
+    ServerTiming<'a> => (TypedHeaderName::Custom(b"server-timing"), ServerTimingError, ServerTimingError, Self::parse, Self::encode);
+    TimingAllowOrigin<'a> => (TypedHeaderName::Custom(b"timing-allow-origin"), ServerTimingError, ServerTimingError, Self::parse, Self::encode);
 }
 
 #[inline(never)]

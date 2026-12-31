@@ -15,7 +15,7 @@ pingora = ["dep:pingora-core", "dep:http", "dep:async-trait"]
 axum = { version = "0.8", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"], optional = true }
 xitca-web = { version = "0.7", optional = true }
-pingora-core = { version = "0.4", optional = true }
+pingora-core = { version = "0.9", optional = true }
 http = { version = "1", optional = true }
 async-trait = { version = "0.1", optional = true }
 

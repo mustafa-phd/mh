@@ -118,7 +118,8 @@ mod tests {
     #[test]
     fn stateful_libfuzzer_entrypoints_pass_on_empty_and_seeded_bytes() {
         let sample: Vec<u8> = (0..192u8).map(|i| i.wrapping_mul(37).wrapping_add(11)).collect();
-        for input in [&[][..], &sample[..]] {
+        let reset_heavy: Vec<u8> = (0..=255u8).map(|i| i.wrapping_mul(73).wrapping_add(5)).collect();
+        for input in [&[][..], &sample[..], &reset_heavy[..]] {
             fuzz_h2_bytes(input).unwrap_or_else(|e| panic!("fuzz_h2_bytes failed: {e}"));
             fuzz_h3_bytes(input).unwrap_or_else(|e| panic!("fuzz_h3_bytes failed: {e}"));
             fuzz_quic_bytes(input).unwrap_or_else(|e| panic!("fuzz_quic_bytes failed: {e}"));

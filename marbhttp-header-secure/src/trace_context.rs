@@ -1,6 +1,6 @@
 //! Zero-copy, `no_std`-compatible W3C Trace Context (`traceparent` and `tracestate`) parser and [`ByteSink`] encoder.
 //!
-//! Both [`Traceparent`] and [`Tracestate`] use [`TypedHeaderName::Custom`] so [`crate::KnownHeader::COUNT`] remains unchanged.
+//! Both [`Traceparent`] and [`Tracestate`] use [`crate::TypedHeaderName::Custom`] so [`crate::KnownHeader::COUNT`] remains unchanged.
 //!
 //! ```
 //! use marbhttp_header_secure::trace_context::{Traceparent, Tracestate};
@@ -17,7 +17,7 @@
 //! assert_eq!(ts.get(b"rojo"), Some(b"00f067aa0ba902b7".as_slice()));
 //! ```
 
-use crate::{_swar::HEX_LOWER, doc_err_enum, ensure, lower_hex_byte, read_le_u64, sink::write_atomic, swar_out8, trim_ows, ByteSink, CombinableTypedHeader, TypedHeader, TypedHeaderName};
+use crate::{_swar::HEX_LOWER, doc_err_enum, ensure, lower_hex_byte, read_le_u64, sink::write_atomic, swar_out8, trim_ows, ByteSink, CombinableTypedHeader};
 
 /// Maximum number of list members permitted in a W3C `tracestate` header (32).
 pub const MAX_TRACESTATE_MEMBERS: usize = 32;
@@ -166,20 +166,8 @@ impl Traceparent {
     }
 }
 
-impl<'a> TypedHeader<'a> for Traceparent {
-    type DecodeError = TraceContextError;
-    type EncodeError = TraceContextError;
-    const NAME: TypedHeaderName = TypedHeaderName::Custom(b"traceparent");
-
-    #[inline]
-    fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> {
-        Self::parse(value)
-    }
-
-    #[inline]
-    fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> {
-        Self::encode(self, out)
-    }
+crate::typed::impl_typed_headers! {
+    Traceparent => (crate::TypedHeaderName::Custom(b"traceparent"), TraceContextError, TraceContextError, Traceparent::parse, Traceparent::encode);
 }
 
 #[cold]
@@ -235,20 +223,31 @@ impl<'a> Tracestate<'a> {
         fn hash_key(k: &[u8], seed: u64) -> usize {
             (crate::hash_bytes_wy::<false>(k, seed) as usize) & 63
         }
-        let mut seed = 0u64;
-        let mut seen_tab: Option<[u8; 64]> = None;
-        if self.len >= 4 {
-            seed = crate::_swar::next_intmap_seed();
+        #[inline]
+        fn build_seen_tab(entries: &[(&[u8], &[u8])], extra_key: Option<&[u8]>) -> (u64, [u8; 64]) {
+            let seed = crate::_swar::next_intmap_seed();
             let mut tab = [SEEN_EMPTY; 64];
-            for (idx, &(k, _)) in self.as_slice().iter().enumerate() {
+            let mut insert = |k: &[u8], idx: usize| {
                 let mut slot = hash_key(k, seed);
                 while tab[slot] != SEEN_EMPTY {
                     slot = (slot + 1) & 63;
                 }
                 tab[slot] = idx as u8;
+            };
+            for (idx, &(k, _)) in entries.iter().enumerate() {
+                insert(k, idx);
             }
-            seen_tab = Some(tab);
+            if let Some(k) = extra_key {
+                insert(k, entries.len());
+            }
+            (seed, tab)
         }
+        let (mut seed, mut seen_tab) = if self.len >= 4 {
+            let (s, t) = build_seen_tab(self.as_slice(), None);
+            (s, Some(t))
+        } else {
+            (0u64, None)
+        };
         let (len, mut i) = (input.len(), 0usize);
         while i < len {
             while i < len && matches!(input[i], b' ' | b'\t' | b',') {
@@ -336,21 +335,9 @@ impl<'a> Tracestate<'a> {
                 }
                 ensure!(n < MAX_TRACESTATE_MEMBERS, TraceContextError::TooManyMembers);
                 if n + 1 >= 4 {
-                    seed = crate::_swar::next_intmap_seed();
-                    let mut tab = [SEEN_EMPTY; 64];
-                    for (idx, &(k, _)) in self.entries[..n].iter().enumerate() {
-                        let mut slot = hash_key(k, seed);
-                        while tab[slot] != SEEN_EMPTY {
-                            slot = (slot + 1) & 63;
-                        }
-                        tab[slot] = idx as u8;
-                    }
-                    let mut slot = hash_key(key, seed);
-                    while tab[slot] != SEEN_EMPTY {
-                        slot = (slot + 1) & 63;
-                    }
-                    tab[slot] = n as u8;
-                    seen_tab = Some(tab);
+                    let (s, t) = build_seen_tab(&self.entries[..n], Some(key));
+                    seed = s;
+                    seen_tab = Some(t);
                 }
             }
             self.entries[n] = (key, val);
@@ -444,20 +431,8 @@ impl<'a> Tracestate<'a> {
     }
 }
 
-impl<'a> TypedHeader<'a> for Tracestate<'a> {
-    type DecodeError = TraceContextError;
-    type EncodeError = TraceContextError;
-    const NAME: TypedHeaderName = TypedHeaderName::Custom(b"tracestate");
-
-    #[inline]
-    fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> {
-        Self::parse(value)
-    }
-
-    #[inline]
-    fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> {
-        Self::encode(self, out)
-    }
+crate::typed::impl_typed_headers! {
+    Tracestate<'a> => (crate::TypedHeaderName::Custom(b"tracestate"), TraceContextError, TraceContextError, Tracestate::parse, Tracestate::encode);
 }
 
 impl<'a> CombinableTypedHeader<'a> for Tracestate<'a> {

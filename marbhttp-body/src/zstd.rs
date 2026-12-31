@@ -112,6 +112,28 @@ struct XxHash64 {
     mem_len: usize,
 }
 
+/// Compile-time XXH64 accumulator state after 64 stripes (2048 bytes) of each repeated byte value `0..=255`.
+static XXH64_RLE64_LUT: [[u64; 4]; 256] = {
+    let mut lut = [[0u64; 4]; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let byte = b as u8;
+        let k_mul = u64::from_le_bytes([byte; 8]).wrapping_mul(PRIME64_2);
+        let mut v = XxHash64::INIT_V;
+        let mut s = 0usize;
+        while s < 64 {
+            v[0] = v[0].wrapping_add(k_mul).rotate_left(31).wrapping_mul(PRIME64_1);
+            v[1] = v[1].wrapping_add(k_mul).rotate_left(31).wrapping_mul(PRIME64_1);
+            v[2] = v[2].wrapping_add(k_mul).rotate_left(31).wrapping_mul(PRIME64_1);
+            v[3] = v[3].wrapping_add(k_mul).rotate_left(31).wrapping_mul(PRIME64_1);
+            s += 1;
+        }
+        lut[b] = v;
+        b += 1;
+    }
+    lut
+};
+
 impl XxHash64 {
     const INIT_V: [u64; 4] = [PRIME64_1.wrapping_add(PRIME64_2), PRIME64_2, 0, 0u64.wrapping_sub(PRIME64_1)];
 
@@ -135,17 +157,14 @@ impl XxHash64 {
 
     #[inline(always)]
     fn fold_stripes(v: &mut [u64; 4], stripes: &[[u8; 32]]) {
-        let (mut v0, mut v1, mut v2, mut v3) = (v[0], v[1], v[2], v[3]);
-        let (quads, rem) = stripes.as_chunks::<4>();
-        for quad in quads {
-            for s in quad {
-                (v0, v1, v2, v3) = (xxh64_round(v0, le_u64(s, 0)), xxh64_round(v1, le_u64(s, 8)), xxh64_round(v2, le_u64(s, 16)), xxh64_round(v3, le_u64(s, 24)));
+        let mut acc = *v;
+        for s in stripes {
+            let lanes = [le_u64(s, 0), le_u64(s, 8), le_u64(s, 16), le_u64(s, 24)];
+            for k in 0..4 {
+                acc[k] = acc[k].wrapping_add(lanes[k].wrapping_mul(PRIME64_2)).rotate_left(31).wrapping_mul(PRIME64_1);
             }
         }
-        for s in rem {
-            (v0, v1, v2, v3) = (xxh64_round(v0, le_u64(s, 0)), xxh64_round(v1, le_u64(s, 8)), xxh64_round(v2, le_u64(s, 16)), xxh64_round(v3, le_u64(s, 24)));
-        }
-        *v = [v0, v1, v2, v3];
+        *v = acc;
     }
 
     #[inline(always)]
@@ -261,23 +280,38 @@ impl XxHash64 {
         h as u32
     }
 
-    #[inline]
+    #[inline(always)]
+    fn hash_u32(data: &[u8]) -> u32 {
+        let (stripes, rem) = data.as_chunks::<32>();
+        let h = if !stripes.is_empty() {
+            let mut v = Self::INIT_V;
+            Self::fold_stripes(&mut v, stripes);
+            Self::finalize_acc(v)
+        } else {
+            PRIME64_5
+        };
+        Self::finalize_tail(h.wrapping_add(data.len() as u64), rem)
+    }
+
+    #[inline(always)]
     fn copy_and_hash_u32(src: &[u8], dst: &mut [u8]) -> u32 {
         let (src_stripes, src_rem) = src.as_chunks::<32>();
         let (dst_stripes, dst_rem) = dst.as_chunks_mut::<32>();
         let h = if !src_stripes.is_empty() {
             let [mut v0, mut v1, mut v2, mut v3] = Self::INIT_V;
-            let (s_quads, s_tail) = src_stripes.as_chunks::<4>();
-            let (d_quads, d_tail) = dst_stripes.as_chunks_mut::<4>();
-            for (sq, dq) in s_quads.iter().zip(d_quads.iter_mut()) {
-                for (s, d) in sq.iter().zip(dq.iter_mut()) {
-                    *d = *s;
-                    (v0, v1, v2, v3) = (xxh64_round(v0, le_u64(s, 0)), xxh64_round(v1, le_u64(s, 8)), xxh64_round(v2, le_u64(s, 16)), xxh64_round(v3, le_u64(s, 24)));
-                }
-            }
-            for (s, d) in s_tail.iter().zip(d_tail.iter_mut()) {
-                *d = *s;
-                (v0, v1, v2, v3) = (xxh64_round(v0, le_u64(s, 0)), xxh64_round(v1, le_u64(s, 8)), xxh64_round(v2, le_u64(s, 16)), xxh64_round(v3, le_u64(s, 24)));
+            for (s, d) in src_stripes.iter().zip(dst_stripes.iter_mut()) {
+                let w0 = le_u64(s, 0);
+                v0 = xxh64_round(v0, w0);
+                d[0..8].copy_from_slice(&w0.to_le_bytes());
+                let w1 = le_u64(s, 8);
+                v1 = xxh64_round(v1, w1);
+                d[8..16].copy_from_slice(&w1.to_le_bytes());
+                let w2 = le_u64(s, 16);
+                v2 = xxh64_round(v2, w2);
+                d[16..24].copy_from_slice(&w2.to_le_bytes());
+                let w3 = le_u64(s, 24);
+                v3 = xxh64_round(v3, w3);
+                d[24..32].copy_from_slice(&w3.to_le_bytes());
             }
             Self::finalize_acc([v0, v1, v2, v3])
         } else {
@@ -292,32 +326,27 @@ impl XxHash64 {
     #[inline]
     fn fill_and_hash_u32(byte: u8, dst: &mut [u8]) -> u32 {
         let total_len = dst.len();
-        let fill_stripe = [byte; 32];
-        let (dst_stripes, dst_rem) = dst.as_chunks_mut::<32>();
-        let h = if !dst_stripes.is_empty() {
-            let k_mul = u64::from_ne_bytes([byte; 8]).wrapping_mul(PRIME64_2);
-            let step = |x: u64| x.wrapping_add(k_mul).rotate_left(31).wrapping_mul(PRIME64_1);
-            let [mut v0, mut v1, mut v2, mut v3] = Self::INIT_V;
-            let (d_quads, d_tail) = dst_stripes.as_chunks_mut::<4>();
-            for dq in d_quads {
-                for d in dq {
-                    *d = fill_stripe;
-                    (v0, v1, v2, v3) = (step(v0), step(v1), step(v2), step(v3));
+        dst.fill(byte);
+        let n_stripes = total_len >> 5;
+        let rem_len = total_len & 31;
+        let h = if n_stripes > 0 {
+            let v = if n_stripes >= 64 {
+                let mut v = XXH64_RLE64_LUT[usize::from(byte)];
+                if n_stripes > 64 {
+                    Self::fold_repeated(&mut v, byte, n_stripes - 64);
                 }
-            }
-            for d in d_tail {
-                *d = fill_stripe;
-                (v0, v1, v2, v3) = (step(v0), step(v1), step(v2), step(v3));
-            }
-            Self::finalize_acc([v0, v1, v2, v3])
+                v
+            } else {
+                let mut v = Self::INIT_V;
+                Self::fold_repeated(&mut v, byte, n_stripes);
+                v
+            };
+            Self::finalize_acc(v)
         } else {
             PRIME64_5
         };
-        let rem_len = dst_rem.len();
-        if rem_len > 0 {
-            dst_rem.fill(byte);
-        }
-        Self::finalize_tail(h.wrapping_add(total_len as u64), &fill_stripe[..rem_len])
+        let tail = [byte; 32];
+        Self::finalize_tail(h.wrapping_add(total_len as u64), &tail[..rem_len])
     }
 
     fn digest_u32(&self) -> u32 {
@@ -3182,7 +3211,7 @@ impl ZstdEncInner {
         }
     }
 
-    fn try_compress_block(&mut self, level: super::CompressionLevel) -> bool {
+    fn try_compress_block(&mut self, level: super::CompressionLevel, last: bool) -> bool {
         let max_chain = level.max_chain();
         let start = self.block_start;
         let end = self.window.len();
@@ -3282,12 +3311,23 @@ impl ZstdEncInner {
             self.literals.extend_from_slice(&win[anchor..end]);
         }
 
-        Self::emit_compressed_block(&self.literals, &self.seqs, level, &mut self.huff_tmp, &mut self.comp_tmp);
+        let hdr_pos = self.out_buf.len();
+        self.out_buf.reserve(3 + self.literals.len() + self.seqs.len() * 4 + 16);
+        self.out_buf.extend_from_slice(&[0u8; 3]);
+        if !level.zstd_use_adaptive_fse() && self.literals.len() < level.zstd_huff_min_literals() {
+            Self::emit_compressed_block_fast(&self.literals, &self.seqs, &mut self.out_buf);
+        } else {
+            Self::emit_compressed_block(&self.literals, &self.seqs, level, &mut self.huff_tmp, &mut self.out_buf);
+        }
 
-        if self.comp_tmp.len() >= raw_len {
+        let comp_len = self.out_buf.len() - (hdr_pos + 3);
+        if comp_len >= raw_len {
+            self.out_buf.truncate(hdr_pos);
             self.rep_offsets = saved_rep;
             return false;
         }
+        let bh = u32::from(last) | (2u32 << 1) | ((comp_len as u32) << 3);
+        self.out_buf[hdr_pos..hdr_pos + 3].copy_from_slice(&bh.to_le_bytes()[..3]);
         self.rep_offsets = rep;
         true
     }
@@ -3352,7 +3392,7 @@ impl ZstdEncInner {
         bw.finish_with_sentinel();
     }
 
-    #[inline(never)]
+    #[inline]
     fn emit_compressed_block_fast<W: super::BitOut>(literals: &[u8], seqs: &[ZstdSeq], out: &mut W) {
         if literals.len() >= 4
             && let Some(b) = Self::is_all_same(literals)
@@ -3398,18 +3438,34 @@ impl ZstdEncInner {
     #[cold]
     #[inline(never)]
     fn emit_sequences_adaptive<W: super::BitOut>(seqs: &[ZstdSeq], huff_tmp: &mut Vec<u8>, out: &mut W) {
+        #[derive(Clone, Copy)]
+        struct EncSeq {
+            ll_c: u8,
+            ml_c: u8,
+            of_c: u8,
+            ll_nb: u8,
+            ml_nb: u8,
+            of_nb: u8,
+            ll_ex: u16,
+            ml_ex: u16,
+            of_ex: u32,
+        }
         let n_seq = seqs.len();
-        // High/Best path: select Predefined, RLE, or adaptive FSE tables per stream.
+        // High/Best path: encode sequences once while collecting frequencies, then select Predefined, RLE, or adaptive FSE tables.
         let mut ll_freqs = [0u32; 36];
         let mut ml_freqs = [0u32; 53];
         let mut of_freqs = [0u32; 29];
+        let mut enc_seqs = Vec::with_capacity(n_seq);
         for seq in seqs {
-            ll_freqs[usize::from(encode_ll(seq.ll as usize).0)] += 1;
-            ml_freqs[usize::from(encode_ml(seq.ml as usize).0)] += 1;
-            let of_c = usize::from(encode_of(seq.offset_val).0);
-            if of_c < 29 {
-                of_freqs[of_c] += 1;
+            let (ll_c, ll_ex, ll_nb) = encode_ll(seq.ll as usize);
+            let (ml_c, ml_ex, ml_nb) = encode_ml(seq.ml as usize);
+            let (of_c, of_ex, of_nb) = encode_of(seq.offset_val);
+            ll_freqs[usize::from(ll_c)] += 1;
+            ml_freqs[usize::from(ml_c)] += 1;
+            if usize::from(of_c) < 29 {
+                of_freqs[usize::from(of_c)] += 1;
             }
+            enc_seqs.push(EncSeq { ll_c, ml_c, of_c, ll_nb, ml_nb, of_nb, ll_ex: ll_ex as u16, ml_ex: ml_ex as u16, of_ex });
         }
         huff_tmp.clear();
         let ll_mode = select_seq_fse_mode(&ll_freqs, n_seq, &PREDEF_LL_ENC, 6, true, huff_tmp);
@@ -3420,33 +3476,27 @@ impl ZstdEncInner {
         out.push_slice(huff_tmp);
 
         let mut bw = LsbBitWriter::new(out);
-        let last = seqs[n_seq - 1];
-        let (ll_c, ll_ex, ll_nb) = encode_ll(last.ll as usize);
-        let (ml_c, ml_ex, ml_nb) = encode_ml(last.ml as usize);
-        let (of_c, of_ex, of_nb) = encode_of(last.offset_val);
-        let (mut ll_st, ll_log) = ll_mode.init_state(ll_c);
-        let (mut ml_st, ml_log) = ml_mode.init_state(ml_c);
-        let (mut of_st, of_log) = of_mode.init_state(of_c);
-        bw.put_bits_fast(ll_ex, ll_nb);
-        bw.put_bits_fast(ml_ex, ml_nb);
-        bw.put_bits_fast(of_ex, of_nb);
+        let last = enc_seqs[n_seq - 1];
+        let (mut ll_st, ll_log) = ll_mode.init_state(last.ll_c);
+        let (mut ml_st, ml_log) = ml_mode.init_state(last.ml_c);
+        let (mut of_st, of_log) = of_mode.init_state(last.of_c);
+        bw.put_bits_fast(u32::from(last.ll_ex), last.ll_nb);
+        bw.put_bits_fast(u32::from(last.ml_ex), last.ml_nb);
+        bw.put_bits_fast(last.of_ex, last.of_nb);
 
         let mut idx = n_seq - 1;
         while idx > 0 {
             idx -= 1;
-            let seq = seqs[idx];
-            let (ll_c, ll_ex, ll_nb) = encode_ll(seq.ll as usize);
-            let (ml_c, ml_ex, ml_nb) = encode_ml(seq.ml as usize);
-            let (of_c, of_ex, of_nb) = encode_of(seq.offset_val);
-            let (next_ll, ll_bits, ll_b) = ll_mode.prev_state(ll_c, ll_st);
-            let (next_ml, ml_bits, ml_b) = ml_mode.prev_state(ml_c, ml_st);
-            let (next_of, of_bits, of_b) = of_mode.prev_state(of_c, of_st);
+            let seq = enc_seqs[idx];
+            let (next_ll, ll_bits, ll_b) = ll_mode.prev_state(seq.ll_c, ll_st);
+            let (next_ml, ml_bits, ml_b) = ml_mode.prev_state(seq.ml_c, ml_st);
+            let (next_of, of_bits, of_b) = of_mode.prev_state(seq.of_c, of_st);
             (ll_st, ml_st, of_st) = (next_ll, next_ml, next_of);
             let fse_bits = of_bits | (ml_bits << of_b) | (ll_bits << (of_b + ml_b));
             bw.put_bits_fast(fse_bits, of_b + ml_b + ll_b);
-            bw.put_bits_fast(ll_ex, ll_nb);
-            bw.put_bits_fast(ml_ex, ml_nb);
-            bw.put_bits_fast(of_ex, of_nb);
+            bw.put_bits_fast(u32::from(seq.ll_ex), seq.ll_nb);
+            bw.put_bits_fast(u32::from(seq.ml_ex), seq.ml_nb);
+            bw.put_bits_fast(seq.of_ex, seq.of_nb);
         }
         bw.put_bits_fast(ml_st as u32, ml_log);
         bw.put_bits_fast(of_st as u32, of_log);
@@ -3467,9 +3517,8 @@ impl ZstdEncInner {
         {
             Self::push_block_header(&mut self.out_buf, last, 1, raw_len);
             self.out_buf.push(b);
-        } else if max_chain > 0 && self.try_compress_block(level) {
-            Self::push_block_header(&mut self.out_buf, last, 2, self.comp_tmp.len());
-            self.out_buf.extend_from_slice(&self.comp_tmp);
+        } else if max_chain > 0 && self.try_compress_block(level, last) {
+            // Compressed block and its 3-byte header were written directly into `self.out_buf`.
         } else {
             Self::push_block_header(&mut self.out_buf, last, 0, raw_len);
             self.out_buf.extend_from_slice(&self.window[self.block_start..]);
@@ -3711,6 +3760,73 @@ impl ZstdEncoder {
         let level = self.level;
         let checksum = self.checksum;
         let inner = ensure_boxed(&mut self.inner, ZstdEncInner::new);
+        if single_seg && output.len() >= input.len() + 16 {
+            output[..4].copy_from_slice(&ZSTD_MAGIC.to_le_bytes());
+            output[4] = (fcs_flag << 6) | 0x20 | (u8::from(checksum) << 2);
+            let mut p = 5usize;
+            match fcs_len {
+                1 => {
+                    output[p] = fcs_val as u8;
+                    p += 1;
+                }
+                2 => {
+                    output[p..p + 2].copy_from_slice(&((fcs_val - 256) as u16).to_le_bytes());
+                    p += 2;
+                }
+                _ => {
+                    output[p..p + 4].copy_from_slice(&(fcs_val as u32).to_le_bytes());
+                    p += 4;
+                }
+            }
+            inner.literals.clear();
+            inner.seqs.clear();
+            let mut rep = [1usize, 4, 8];
+            let (literals, seqs, htab) = (&mut inner.literals, &mut inner.seqs, &mut inner.oneshot_htab);
+            let (anchor, matched_bytes) = htab.scan::<31, true>(input, rep[0], |anchor, pos, best_len, best_dist| {
+                let ll = pos - anchor;
+                if ll > 0 {
+                    literals.extend_from_slice(&input[anchor..pos]);
+                }
+                let offset_val = encode_repeat_offset(&mut rep, best_dist, ll);
+                seqs.push(ZstdSeq { ll: ll as u32, ml: best_len as u32, offset_val });
+                rep[0]
+            });
+            let mut wrote_comp = false;
+            if !seqs.is_empty() && matched_bytes > seqs.len() * 2 + 8 {
+                if anchor < input.len() {
+                    literals.extend_from_slice(&input[anchor..]);
+                }
+                let max_comp = literals.len() + seqs.len() * 10 + 16;
+                if output.len() - p >= 3 + max_comp {
+                    let mut direct = SliceOut::new(&mut output[p + 3..]);
+                    if literals.len() < level.zstd_huff_min_literals() {
+                        ZstdEncInner::emit_compressed_block_fast(literals, seqs, &mut direct);
+                    } else {
+                        ZstdEncInner::emit_compressed_block(literals, seqs, level, &mut inner.huff_tmp, &mut direct);
+                    }
+                    let comp_len = direct.pos;
+                    if comp_len < input.len() {
+                        let bh = 1u32 | (2u32 << 1) | ((comp_len as u32) << 3);
+                        output[p..p + 3].copy_from_slice(&bh.to_le_bytes()[..3]);
+                        p += 3 + comp_len;
+                        wrote_comp = true;
+                    }
+                }
+            }
+            if !wrote_comp {
+                let bh = 1u32 | ((input.len() as u32) << 3);
+                output[p..p + 3].copy_from_slice(&bh.to_le_bytes()[..3]);
+                p += 3;
+                output[p..p + input.len()].copy_from_slice(input);
+                p += input.len();
+            }
+            if checksum {
+                output[p..p + 4].copy_from_slice(&XxHash64::hash_u32(input).to_le_bytes());
+                p += 4;
+            }
+            self.state = ZstdEncState::Done;
+            return Some(Ok(CodecProgress { consumed: input.len(), produced: p, finished: true }));
+        }
         inner.out_buf.clear();
         inner.out_pos = 0;
         let mut sink = SliceOrVecOut::new(output, &mut inner.out_buf);
@@ -3736,7 +3852,8 @@ impl ZstdEncoder {
             let is_last = block_end == input.len();
             let last_bit = u32::from(is_last);
 
-            if !level.is_none()
+            if !single_seg
+                && !level.is_none()
                 && block.len() >= 4
                 && let Some(b) = ZstdEncInner::is_all_same(block)
             {
@@ -3778,10 +3895,27 @@ impl ZstdEncoder {
                             sink.pos = hdr_pos + 3 + comp_len;
                             wrote_comp = true;
                         }
+                    } else if !sink.overflow.is_empty() {
+                        let hdr_pos = sink.overflow.len();
+                        sink.overflow.reserve(3 + literals.len() + seqs.len() * 4 + 16);
+                        sink.overflow.extend_from_slice(&[0u8; 3]);
+                        if !level.zstd_use_adaptive_fse() && literals.len() < level.zstd_huff_min_literals() {
+                            ZstdEncInner::emit_compressed_block_fast(literals, seqs, sink.overflow);
+                        } else {
+                            ZstdEncInner::emit_compressed_block(literals, seqs, level, &mut inner.huff_tmp, sink.overflow);
+                        }
+                        let comp_len = sink.overflow.len() - (hdr_pos + 3);
+                        if comp_len < block.len() {
+                            let bh = last_bit | (2u32 << 1) | ((comp_len as u32) << 3);
+                            sink.overflow[hdr_pos..hdr_pos + 3].copy_from_slice(&bh.to_le_bytes()[..3]);
+                            wrote_comp = true;
+                        } else {
+                            sink.overflow.truncate(hdr_pos);
+                        }
                     } else {
                         inner.comp_tmp.clear();
                         inner.comp_tmp.reserve(literals.len() + seqs.len() * 4 + 16);
-                        if literals.len() < level.zstd_huff_min_literals() {
+                        if !level.zstd_use_adaptive_fse() && literals.len() < level.zstd_huff_min_literals() {
                             ZstdEncInner::emit_compressed_block_fast(literals, seqs, &mut inner.comp_tmp);
                         } else {
                             ZstdEncInner::emit_compressed_block(literals, seqs, level, &mut inner.huff_tmp, &mut inner.comp_tmp);
@@ -3816,9 +3950,7 @@ impl ZstdEncoder {
             offset = block_end;
         }
         if checksum {
-            let mut h = XxHash64::new();
-            h.update(input);
-            sink.push_slice(&h.digest_u32().to_le_bytes());
+            sink.push_slice(&XxHash64::hash_u32(input).to_le_bytes());
         }
         let produced = sink.pos;
         let finished = inner.out_buf.is_empty();
@@ -3949,7 +4081,9 @@ impl StreamCodec for ZstdEncoder {
 
     fn reset(&mut self) {
         self.state = ZstdEncState::Header;
-        if let Some(inner) = self.inner.as_deref_mut() {
+        if let Some(inner) = self.inner.as_deref_mut()
+            && !(inner.window.is_empty() && inner.out_buf.is_empty() && inner.total_in == 0 && inner.dict.is_none())
+        {
             inner.reset();
         }
     }

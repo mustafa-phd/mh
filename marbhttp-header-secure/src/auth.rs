@@ -685,12 +685,12 @@ pub const fn parse_challenges(input: &[u8]) -> ChallengeIter<'_> {
     ChallengeIter { rest: input, started: false, done: false }
 }
 #[inline(always)]
-fn zeroize_bytes(buf: &mut [u8]) {
+pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
     buf.fill(0);
     core::hint::black_box(buf);
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
-struct ZeroizeBuf<const N: usize>([u8; N]);
+pub(crate) struct ZeroizeBuf<const N: usize>(pub(crate) [u8; N]);
 impl<const N: usize> Drop for ZeroizeBuf<N> {
     #[inline(always)]
     fn drop(&mut self) {
@@ -732,12 +732,14 @@ fn encode_basic_into(user_id: &[u8], password: &[u8], dst: &mut [u8]) {
 fn encode_basic_sink(user_id: &[u8], password: &[u8], out: &mut dyn ByteSink) -> Result<usize, AuthError> {
     let enc_len = (user_id.len() + 1 + password.len()).div_ceil(3) * 4;
     out.reserve(6 + enc_len);
-    write_atomic(out, |s| {
-        s.try_extend_from_slice(b"Basic ")?;
+    let start = out.len();
+    let res = (|| -> Result<usize, AuthError> {
+        out.try_extend_from_slice(b"Basic ")?;
         if enc_len <= 128 {
             let mut tmp = ZeroizeBuf([0u8; 128]);
             encode_basic_into(user_id, password, &mut tmp.0[..enc_len]);
-            return Ok(s.try_extend_from_slice(&tmp.0[..enc_len])?);
+            out.try_extend_from_slice(&tmp.0[..enc_len])?;
+            return Ok(out.len() - start);
         }
         let (mut in_buf, mut out_buf, mut fill) = (ZeroizeBuf([0u8; 48]), ZeroizeBuf([0u8; 64]), 0usize);
         for mut src in [user_id, b":".as_slice(), password] {
@@ -748,17 +750,28 @@ fn encode_basic_sink(user_id: &[u8], password: &[u8], out: &mut dyn ByteSink) ->
                 src = &src[n..];
                 if fill == 48 {
                     base64::encode_slice(&in_buf.0, &mut out_buf.0);
-                    s.try_extend_from_slice(&out_buf.0)?;
+                    out.try_extend_from_slice(&out_buf.0)?;
                     fill = 0;
                 }
             }
         }
         if fill > 0 {
             let n = base64::encode_standard(&in_buf.0[..fill], &mut out_buf.0);
-            s.try_extend_from_slice(&out_buf.0[..n])?;
+            out.try_extend_from_slice(&out_buf.0[..n])?;
         }
-        Ok(())
-    })
+        Ok(out.len() - start)
+    })();
+    if res.is_err() {
+        let written = out.len().saturating_sub(start);
+        out.truncate(start);
+        if written > 0
+            && let Some(stale) = out.try_claim_slice(written)
+        {
+            zeroize_bytes(stale);
+            out.truncate(start);
+        }
+    }
+    res
 }
 #[inline(always)]
 fn check_basic_user(s: &[u8]) -> Result<(), AuthError> {
@@ -786,30 +799,10 @@ pub fn encode_basic<S: ByteSink + ?Sized>(user_id: &[u8], password: &[u8], out: 
     }
     encode_basic_sink(user_id, password, &mut crate::sink::DynSinkRef(out))
 }
-#[inline(never)]
-fn encode_bearer_dyn(token: &[u8], out: &mut dyn ByteSink) -> Result<usize, AuthError> {
-    if !is_valid_token68(token) {
-        return Err(ctl_or(token, AuthError::InvalidToken68));
-    }
-    let out_len = 7usize.checked_add(token.len()).ok_or(AuthError::BufferTooSmall)?;
-    if !out.claim_is_zero_fill()
-        && let Some(dst) = out.try_claim_slice(out_len)
-    {
-        dst[..7].copy_from_slice(b"Bearer ");
-        dst[7..].copy_from_slice(token);
-        return Ok(out_len);
-    }
-    out.reserve(out_len);
-    write_atomic(out, |s| {
-        s.try_extend_from_slice(b"Bearer ")?;
-        s.try_extend_from_slice(token)?;
-        Ok(())
-    })
-}
 #[doc = "Transactionally encodes a `Bearer` `Authorization` header value (`Bearer <token>`)."]
 #[inline(always)]
 pub fn encode_bearer<S: ByteSink + ?Sized>(token: &[u8], out: &mut S) -> Result<usize, AuthError> {
-    encode_bearer_dyn(token, &mut crate::sink::DynSinkRef(out))
+    encode_challenge_token68_dyn(AuthScheme::Bearer, token, &mut crate::sink::DynSinkRef(out))
 }
 #[inline]
 fn write_challenge(scheme: AuthScheme<'_>, out: &mut dyn ByteSink, body: impl FnOnce(&mut dyn ByteSink) -> Result<(), AuthError>) -> Result<usize, AuthError> {
@@ -852,23 +845,8 @@ fn encode_challenge_token68_dyn(scheme: AuthScheme<'_>, token68: &[u8], out: &mu
         return Err(ctl_or(token68, AuthError::InvalidToken68));
     }
     let sb = scheme.as_bytes();
-    let total = sb.len().checked_add(1).and_then(|n| n.checked_add(token68.len())).ok_or(AuthError::BufferTooSmall)?;
-    if !out.claim_is_zero_fill()
-        && let Some(dst) = out.try_claim_slice(total)
-    {
-        dst[..sb.len()].copy_from_slice(sb);
-        dst[sb.len()] = b' ';
-        dst[sb.len() + 1..].copy_from_slice(token68);
-        return Ok(total);
-    }
-    if out.is_unbounded() {
-        out.reserve(total);
-    }
-    write_atomic(out, |s| {
-        s.try_extend_from_slice(sb)?;
-        s.try_push(b' ')?;
-        Ok(s.try_extend_from_slice(token68)?)
-    })
+    let _ = sb.len().checked_add(1).and_then(|n| n.checked_add(token68.len())).ok_or(AuthError::BufferTooSmall)?;
+    write_atomic(out, |s| Ok(crate::sink::write_slices::<128>(s, &[sb, b" ", token68])?))
 }
 #[doc = "Transactionally encodes an RFC 9110 challenge carrying a `token68` payload."]
 #[inline(always)]

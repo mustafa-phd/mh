@@ -472,98 +472,18 @@ impl<'a> ContentDisposition<'a> {
         })
     }
     #[cfg(feature = "alloc")]
-    #[inline]
-    fn push_ascii_bytes(out: &mut String, bytes: &[u8]) {
-        out.reserve(bytes.len());
-        for &b in bytes {
-            out.push(b as char);
-        }
-    }
-    #[cfg(feature = "alloc")]
-    fn encode_body_to_string(&self, out: &mut String) -> Result<(), DispositionError> {
-        match self.kind {
-            DispositionType::Inline => out.push_str("inline"),
-            DispositionType::Attachment => out.push_str("attachment"),
-            DispositionType::FormData => out.push_str("form-data"),
-            DispositionType::Other(t) => {
-                ensure!(!t.is_empty(), DispositionError::InvalidType);
-                check_token_ctl(t, is_tchar_byte, DispositionError::InvalidType)?;
-                Self::push_ascii_bytes(out, t);
-            }
-        }
-        if let Some(n) = self.name {
-            out.push_str("; name=");
-            Self::push_quoted_param_to_string(n, self.name_quoted, out)?;
-        }
-        if let Some(f) = self.filename {
-            out.push_str("; filename=");
-            Self::push_quoted_param_to_string(f, self.filename_quoted, out)?;
-        }
-        if let Some(ext) = self.filename_ext {
-            let lang = ext.language.unwrap_or(b"");
-            validate_ext_parts(ext.charset, lang, ext.value)?;
-            out.push_str("; filename*=");
-            Self::push_ascii_bytes(out, ext.charset);
-            out.push('\'');
-            Self::push_ascii_bytes(out, lang);
-            out.push('\'');
-            Self::push_ascii_bytes(out, ext.value);
-        }
-        Ok(())
-    }
-    #[cfg(feature = "alloc")]
-    fn push_quoted_param_to_string(val: &[u8], quoted: bool, out: &mut String) -> Result<(), DispositionError> {
-        if crate::scan_clean_quoted(val, 0) == val.len() {
-            out.reserve(val.len() + 2);
-            out.push('"');
-            Self::push_ascii_bytes(out, val);
-            out.push('"');
-            return Ok(());
-        }
-        let mut tmp = Vec::with_capacity(val.len() + 4);
-        if quoted {
-            write_raw_quoted(val, is_encode_ctl, DispositionError::ControlChar, DispositionError::InvalidQuotedString, &mut tmp)?;
-        } else {
-            write_quoted_escaped(val, is_encode_ctl, DispositionError::ControlChar, &mut tmp)?;
-        }
-        let s = core::str::from_utf8(&tmp).map_err(|_| DispositionError::InvalidUtf8)?;
-        out.push_str(s);
-        Ok(())
-    }
-    #[cfg(feature = "alloc")]
     #[doc = "Validates all fields and encodes this `Content-Disposition` value into a `String`."]
     pub fn encode_to_string(&self) -> Result<String, DispositionError> {
-        let mut out = String::with_capacity(
-            self.kind.as_bytes().len()
-                + self.name.map_or(0, |n| 9 + n.len())
-                + self.filename.map_or(0, |f| 13 + f.len())
-                + self.filename_ext.map_or(0, |e| 14 + e.charset.len() + e.language.map_or(0, <[u8]>::len) + e.value.len()),
-        );
-        self.encode_body_to_string(&mut out)?;
-        Ok(out)
+        let mut out = Vec::new();
+        self.encode(&mut out)?;
+        String::from_utf8(out).map_err(|_| DispositionError::InvalidUtf8)
     }
     #[cfg(feature = "alloc")]
     #[doc = "Validates all fields and encodes this `Content-Disposition` plus an RFC 8187 UTF-8 `filename*` parameter into a `String`."]
     pub fn encode_with_filename_utf8_to_string(&self, language: Option<&[u8]>, filename_utf8: &str) -> Result<String, DispositionError> {
-        ensure!(self.filename_ext.is_none(), DispositionError::DuplicateParameter);
-        let lang = language.unwrap_or(b"");
-        let mut out = String::with_capacity(self.kind.as_bytes().len() + self.name.map_or(0, |n| 9 + n.len()) + self.filename.map_or(0, |f| 13 + f.len()) + filename_utf8.len().saturating_mul(3) + 32);
-        self.encode_body_to_string(&mut out)?;
-        validate_ext_header(b"UTF-8", lang)?;
-        out.push_str("; filename*=UTF-8'");
-        Self::push_ascii_bytes(&mut out, lang);
-        out.push('\'');
-        for &b in filename_utf8.as_bytes() {
-            bail_if!(is_encode_ctl(b), DispositionError::ControlChar);
-            if ATTR_CHAR_MASK[b as usize] != 0 {
-                out.push(b as char);
-            } else {
-                out.push('%');
-                out.push(_swar::HEX_UPPER_STATIC[(b >> 4) as usize] as char);
-                out.push(_swar::HEX_UPPER_STATIC[(b & 0x0f) as usize] as char);
-            }
-        }
-        Ok(out)
+        let mut out = Vec::new();
+        self.encode_with_filename_utf8(language, filename_utf8, &mut out)?;
+        String::from_utf8(out).map_err(|_| DispositionError::InvalidUtf8)
     }
 }
 static ATTR_CHAR_MASK: crate::Aligned64<[u8; 256]> = crate::Aligned64({
@@ -578,20 +498,7 @@ static ATTR_CHAR_MASK: crate::Aligned64<[u8; 256]> = crate::Aligned64({
 fn write_ext_value_inner(charset: &[u8], language: Option<&[u8]>, raw_value: &[u8], out: &mut dyn ByteSink) -> Result<(), DispositionError> {
     let lang = language.unwrap_or(b"");
     validate_ext_header(charset, lang)?;
-    let prefix_len = charset.len() + lang.len() + 2;
-    if prefix_len <= 64 {
-        let mut hdr = [0u8; 64];
-        hdr[..charset.len()].copy_from_slice(charset);
-        hdr[charset.len()] = b'\'';
-        hdr[charset.len() + 1..charset.len() + 1 + lang.len()].copy_from_slice(lang);
-        hdr[prefix_len - 1] = b'\'';
-        out.try_extend_from_slice(&hdr[..prefix_len])?;
-    } else {
-        out.try_extend_from_slice(charset)?;
-        out.try_push(b'\'')?;
-        out.try_extend_from_slice(lang)?;
-        out.try_push(b'\'')?;
-    }
+    crate::sink::write_slices::<64>(out, &[charset, b"'", lang, b"'"])?;
     crate::sink::write_percent_encoded_from::<true, _, _>(raw_value, 0, out, &ATTR_CHAR_MASK, 1, DispositionError::ControlChar)
 }
 #[doc = "Transactionally encodes an RFC 8187 extended parameter value (`charset'language'value-chars`) into `out`, rejecting CR/LF/NUL/CTL bytes (`< 0x20` or `0x7F`)."]

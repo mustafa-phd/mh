@@ -585,6 +585,54 @@ impl<'a, const N: usize> StageSink<'a, N> {
         Ok(())
     }
 }
+#[inline]
+pub(crate) fn stage_atomic<const N: usize, E: From<SinkOverflow>>(out: &mut dyn ByteSink, reserve_hint: usize, f: impl FnOnce(&mut StageSink<'_, N>) -> Result<(), E>) -> Result<usize, E> {
+    if reserve_hint > 0 && out.is_unbounded() {
+        out.reserve(reserve_hint);
+    }
+    write_atomic(out, |s| {
+        let mut st = StageSink::<N>::new(s);
+        f(&mut st)?;
+        st.finish()?;
+        Ok(())
+    })
+}
+#[inline]
+pub(crate) fn write_slices<const N: usize>(out: &mut dyn ByteSink, parts: &[&[u8]]) -> Result<(), SinkOverflow> {
+    let mut total = 0usize;
+    for &p in parts {
+        total += p.len();
+    }
+    let copy_all = |dst: &mut [u8]| {
+        let mut pos = 0usize;
+        for &p in parts {
+            if !p.is_empty() {
+                dst[pos..pos + p.len()].copy_from_slice(p);
+                pos += p.len();
+            }
+        }
+    };
+    if !out.claim_is_zero_fill()
+        && let Some(dst) = out.try_claim_slice(total)
+    {
+        copy_all(dst);
+        return Ok(());
+    }
+    if total <= N {
+        let mut stage = [0u8; N];
+        copy_all(&mut stage[..total]);
+        return out.try_extend_from_slice(&stage[..total]);
+    }
+    if out.is_unbounded() {
+        out.reserve(total);
+    }
+    for &p in parts {
+        if !p.is_empty() {
+            out.try_extend_from_slice(p)?;
+        }
+    }
+    Ok(())
+}
 impl<const N: usize> ByteSink for StageSink<'_, N> {
     #[inline(always)]
     fn try_push(&mut self, b: u8) -> Result<(), SinkOverflow> {

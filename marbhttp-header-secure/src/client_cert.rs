@@ -31,7 +31,7 @@ use crate::{
     base64, doc_err_enum, ensure,
     sfv::{self, BareItem, ListMember, SfvError},
     sink::write_atomic,
-    trim_ows, ByteSink, TypedHeader, TypedHeaderName,
+    trim_ows, ByteSink, TypedHeaderName,
 };
 
 doc_err_enum! {
@@ -69,20 +69,14 @@ fn validate_cert_b64(b64: &[u8]) -> Result<(), ClientCertError> {
 fn write_der_byte_seq(der: &[u8], out: &mut dyn ByteSink) -> Result<(), ClientCertError> {
     ensure!(!der.is_empty(), ClientCertError::Empty);
     out.try_push(b':')?;
-    let mut chunk_buf = [0u8; 64];
-    let mut rest = der;
-    while rest.len() >= 48 {
-        let (head, tail) = rest.split_at(48);
+    let (mut chunk_buf, mut rest) = ([0u8; 64], der);
+    while !rest.is_empty() {
+        let (head, tail) = rest.split_at(rest.len().min(48));
         let n = base64::encode_standard(head, &mut chunk_buf);
         out.try_extend_from_slice(&chunk_buf[..n])?;
         rest = tail;
     }
-    if !rest.is_empty() {
-        let n = base64::encode_standard(rest, &mut chunk_buf);
-        out.try_extend_from_slice(&chunk_buf[..n])?;
-    }
-    out.try_push(b':')?;
-    Ok(())
+    Ok(out.try_push(b':')?)
 }
 
 /// Zero-copy parsed RFC 9440 §2 `Client-Cert` Structured Field Byte Sequence Item.
@@ -126,19 +120,13 @@ impl<'a> ClientCert<'a> {
             out.reserve(expected);
         }
         write_atomic(out, |s| {
-            let mut rest = self.raw_b64;
-            let mut tmp = [0u8; 48];
-            while rest.len() > 64 {
-                let (head, tail) = rest.split_at(64);
+            let (mut rest, mut tmp) = (self.raw_b64, [0u8; 48]);
+            while !rest.is_empty() {
+                let (head, tail) = rest.split_at(rest.len().min(64));
                 let (n, err) = base64::decode_standard_ct(head, &mut tmp).ok_or(ClientCertError::InvalidBase64)?;
                 ensure!(err == 0, ClientCertError::InvalidBase64);
                 s.try_extend_from_slice(&tmp[..n])?;
                 rest = tail;
-            }
-            if !rest.is_empty() {
-                let (n, err) = base64::decode_standard_ct(rest, &mut tmp).ok_or(ClientCertError::InvalidBase64)?;
-                ensure!(err == 0, ClientCertError::InvalidBase64);
-                s.try_extend_from_slice(&tmp[..n])?;
             }
             Ok(())
         })
@@ -164,25 +152,8 @@ impl<'a> ClientCert<'a> {
         write_atomic(out, |s| {
             s.try_push(b':')?;
             s.try_extend_from_slice(self.raw_b64)?;
-            s.try_push(b':')?;
-            Ok(())
+            Ok(s.try_push(b':')?)
         })
-    }
-}
-
-impl<'a> TypedHeader<'a> for ClientCert<'a> {
-    type DecodeError = ClientCertError;
-    type EncodeError = ClientCertError;
-    const NAME: TypedHeaderName = TypedHeaderName::Custom(b"client-cert");
-
-    #[inline]
-    fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> {
-        Self::parse(value)
-    }
-
-    #[inline]
-    fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> {
-        Self::encode(self, out)
     }
 }
 
@@ -276,20 +247,9 @@ impl<'a> ClientCertChain<'a> {
     }
 }
 
-impl<'a> TypedHeader<'a> for ClientCertChain<'a> {
-    type DecodeError = ClientCertError;
-    type EncodeError = ClientCertError;
-    const NAME: TypedHeaderName = TypedHeaderName::Custom(b"client-cert-chain");
-
-    #[inline]
-    fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> {
-        Self::parse(value)
-    }
-
-    #[inline]
-    fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> {
-        Self::encode(self, out)
-    }
+crate::typed::impl_typed_headers! {
+    ClientCert<'a> => (TypedHeaderName::Custom(b"client-cert"), ClientCertError, ClientCertError, Self::parse, Self::encode);
+    ClientCertChain<'a> => (TypedHeaderName::Custom(b"client-cert-chain"), ClientCertError, ClientCertError, Self::parse, Self::encode);
 }
 
 #[inline(never)]

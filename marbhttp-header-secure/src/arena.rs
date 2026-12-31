@@ -816,8 +816,12 @@ impl<M: Copy + Default> DynamicArena<M> {
         if u32::try_from(proj_off).is_err() || proj_off.checked_add(add).and_then(|n| n.checked_add(FIELD_BLOCK_INLINE_PAD)).is_none() {
             return None;
         }
-        if self.size + entry_size > self.capacity {
-            self.evict_to(self.capacity - entry_size);
+        if proj_count != self.count {
+            self.dropped += (self.count - proj_count) as u64;
+            (self.head, self.count, self.size) = (proj_head, proj_count, proj_size);
+            if self.count == 0 {
+                (self.data_len, self.head) = (0, 0);
+            }
         }
         if self.count > 0 {
             let dead = self.entries[self.head].off as usize;
@@ -897,7 +901,10 @@ impl<M: Copy + Default> DynamicArena<M> {
             None => self.buf.copy_within(src_start..src_start + add, dst_off),
         }
         self.data_len = dst_off + add;
-        self.evict_to(target);
+        if proj_count != self.count {
+            self.dropped += (self.count - proj_count) as u64;
+            (self.head, self.count, self.size) = (proj_head, proj_count, proj_size);
+        }
         if self.count == 0 {
             self.buf.copy_within(dst_off..dst_off + add, 0);
             (self.data_len, self.head) = (add, 0);

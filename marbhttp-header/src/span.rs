@@ -2039,9 +2039,7 @@ macro_rules! define_msg_pipeline { (@short_fast , $b:ident, $o:ident, $rc:ident)
         }};
         (@parse_body $len:ident, $b:ident, $o:ident, $H:ty, $rh:ident, $rc:ident, $d:path) => {{
             #[cfg(target_arch = "x86_64")]
-            if $b.len() > 80
-                && let Some(r) = crate::simd::try_parse_response_native($b, $o)
-            {
+            if let Some(r) = crate::simd::try_parse_response_native($b, $o) {
                 return r;
             }
             define_msg_pipeline!(@short_fast $len, $b, $o, $rc);
