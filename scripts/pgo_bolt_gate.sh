@@ -4,7 +4,9 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
-DEFAULT_BINS="allbench,bodybench,h2bench,h3bench"
+# shellcheck source=scripts/_bench_gate_common.sh
+. "${ROOT_DIR}/scripts/_bench_gate_common.sh"
+
 BINS_CSV="$DEFAULT_BINS"
 WORKDIR="${CARGO_TARGET_DIR:-target}/pgo-bolt"
 BOLT_MODE="auto"
@@ -46,17 +48,10 @@ Options:
 EOF
 }
 
-require_val() {
-    if [ "$#" -lt 2 ] || [ -z "$2" ]; then
-        printf '[pgo-bolt] ERROR: %s requires a non-empty value\n' "$1" >&2
-        exit 2
-    fi
-}
-
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --bins)
-            require_val "$1" "${2:-}"
+            gate_require_val "pgo-bolt" "$1" "${2:-}"
             BINS_CSV="$2"
             shift 2
             ;;
@@ -65,7 +60,7 @@ while [ "$#" -gt 0 ]; do
             shift
             ;;
         --workdir)
-            require_val "$1" "${2:-}"
+            gate_require_val "pgo-bolt" "$1" "${2:-}"
             WORKDIR="$2"
             shift 2
             ;;
@@ -82,7 +77,7 @@ while [ "$#" -gt 0 ]; do
             shift
             ;;
         --out-json)
-            require_val "$1" "${2:-}"
+            gate_require_val "pgo-bolt" "$1" "${2:-}"
             OUT_JSON="$2"
             shift 2
             ;;
@@ -91,7 +86,7 @@ while [ "$#" -gt 0 ]; do
             shift
             ;;
         --max-regression-pct)
-            require_val "$1" "${2:-}"
+            gate_require_val "pgo-bolt" "$1" "${2:-}"
             MAX_REG_PCT="$2"
             shift 2
             ;;
@@ -100,7 +95,7 @@ while [ "$#" -gt 0 ]; do
             shift
             ;;
         --min-delta-ns)
-            require_val "$1" "${2:-}"
+            gate_require_val "pgo-bolt" "$1" "${2:-}"
             MIN_DELTA_NS="$2"
             shift 2
             ;;
@@ -133,20 +128,7 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-IFS=',' read -r -a BINS <<< "$BINS_CSV"
-if [ "${#BINS[@]}" -eq 0 ]; then
-    printf '[pgo-bolt] ERROR: --bins cannot be empty\n' >&2
-    exit 2
-fi
-for b in "${BINS[@]}"; do
-    case "$b" in
-        allbench|bodybench|h2bench|h3bench) ;;
-        *)
-            printf '[pgo-bolt] ERROR: unsupported benchmark binary: %s (expected one of %s)\n' "$b" "$DEFAULT_BINS" >&2
-            exit 2
-            ;;
-    esac
-done
+gate_parse_bins "pgo-bolt" "$BINS_CSV"
 
 resolve_llvm_profdata() {
     if [ -n "${LLVM_PROFDATA:-}" ] && [ -x "$LLVM_PROFDATA" ]; then

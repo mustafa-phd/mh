@@ -1,0 +1,458 @@
+//! Build script that directly translates every staged Rattle model under
+//! `verification/rattle/*/src/lib.rt` into callable Rust modules in
+//! `$OUT_DIR/rattle_models.rs` by stripping Rattle-only verification clauses
+//! (`#![targets(...)]`, `#[total]`, `ghost { ... };`, `requires ... { ... }`,
+//! `ensures ... { ... }`). This eliminates hand-copied drift between the
+//! verified `.rt` sources and `bench/tests/rattle_differential.rs`.
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn is_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn skip_balanced_braces(bytes: &[u8], start: usize) -> usize {
+    let mut i = start;
+    if i >= bytes.len() || bytes[i] != b'{' {
+        return i;
+    }
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    i
+}
+
+fn starts_with_kw(bytes: &[u8], i: usize, kw: &[u8]) -> bool {
+    if i + kw.len() > bytes.len() || &bytes[i..i + kw.len()] != kw {
+        return false;
+    }
+    let prev_ok = i == 0 || !is_ident_char(bytes[i - 1]);
+    let next_ok = i + kw.len() == bytes.len() || !is_ident_char(bytes[i + kw.len()]);
+    prev_ok && next_ok
+}
+
+fn parse_fn_param_names(sig: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let Some(open) = sig.find('(') else {
+        return names;
+    };
+    let Some(close) = sig.rfind(')') else {
+        return names;
+    };
+    if close <= open + 1 {
+        return names;
+    }
+    for part in sig[open + 1..close].split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some(colon) = part.find(':') {
+            let lhs = part[..colon].trim();
+            let ident = lhs.trim_start_matches("mut ").trim();
+            if !ident.is_empty() && ident.bytes().all(is_ident_char) {
+                names.push(ident.to_string());
+            }
+        }
+    }
+    names
+}
+
+fn strip_rattle_contracts(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    let mut pending_params: Option<Vec<String>> = None;
+    let mut brace_depth = 0usize;
+    while i < bytes.len() {
+        // Preserve line comments verbatim so doc-comments stay valid and keywords inside comments are untouched.
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            let start = i;
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            out.push_str(&src[start..i]);
+            continue;
+        }
+
+        // Strip `#![targets(...)]` and `#[total]`.
+        if bytes[i] == b'#' {
+            if src[i..].starts_with("#![targets(") {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+                continue;
+            }
+            if src[i..].starts_with("#[total]") {
+                i += "#[total]".len();
+                while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t' || bytes[i] == b'\r' || bytes[i] == b'\n') {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+
+        // Strip `ghost { ... };`.
+        if starts_with_kw(bytes, i, b"ghost") {
+            let j = skip_ws(bytes, i + b"ghost".len());
+            if j < bytes.len() && bytes[j] == b'{' {
+                let mut end = skip_balanced_braces(bytes, j);
+                end = skip_ws(bytes, end);
+                if end < bytes.len() && bytes[end] == b';' {
+                    end += 1;
+                }
+                while end < bytes.len() && (bytes[end] == b' ' || bytes[end] == b'\t' || bytes[end] == b'\r' || bytes[end] == b'\n') {
+                    end += 1;
+                }
+                i = end;
+                continue;
+            }
+        }
+
+        // Capture top-level `fn ...(...)` parameter names so contract-only parameters are bound cleanly.
+        if brace_depth == 0 && starts_with_kw(bytes, i, b"fn") {
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j] != b'(' && bytes[j] != b'{' {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'(' {
+                let mut pdepth = 0usize;
+                let mut k = j;
+                while k < bytes.len() {
+                    match bytes[k] {
+                        b'(' => pdepth += 1,
+                        b')' => {
+                            pdepth -= 1;
+                            if pdepth == 0 {
+                                pending_params = Some(parse_fn_param_names(&src[j..=k]));
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+            }
+        }
+
+        // Strip `requires [label] { ... }` and `ensures [label] { ... }`.
+        let kw_len = if starts_with_kw(bytes, i, b"requires") {
+            Some(b"requires".len())
+        } else if starts_with_kw(bytes, i, b"ensures") {
+            Some(b"ensures".len())
+        } else {
+            None
+        };
+        if let Some(klen) = kw_len {
+            let mut j = skip_ws(bytes, i + klen);
+            // Optional clause label identifier before `{`.
+            if j < bytes.len() && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
+                while j < bytes.len() && is_ident_char(bytes[j]) {
+                    j += 1;
+                }
+                j = skip_ws(bytes, j);
+            }
+            if j < bytes.len() && bytes[j] == b'{' {
+                let mut end = skip_balanced_braces(bytes, j);
+                while end < bytes.len() && (bytes[end] == b' ' || bytes[end] == b'\t' || bytes[end] == b'\r' || bytes[end] == b'\n') {
+                    end += 1;
+                }
+                i = end;
+                continue;
+            }
+        }
+
+        if bytes[i] == b'{' {
+            out.push('{');
+            if brace_depth == 0
+                && let Some(params) = pending_params.take()
+                && !params.is_empty()
+            {
+                out.push_str("\n    let _ = (");
+                for (idx, p) in params.iter().enumerate() {
+                    if idx > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(p);
+                }
+                out.push_str(",);");
+            }
+            brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            out.push('}');
+            i += 1;
+            continue;
+        }
+
+        let ch = src[i..].chars().next().expect("valid UTF-8 char");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn parse_ident(s: &str) -> Option<(&str, &str)> {
+    let s = s.trim_start();
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return None;
+    }
+    let mut i = 1;
+    while i < bytes.len() && is_ident_char(bytes[i]) {
+        i += 1;
+    }
+    Some((&s[..i], &s[i..]))
+}
+
+fn parse_uint(s: &str) -> Option<(&str, &str)> {
+    let s = s.trim_start();
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_digit() {
+        return None;
+    }
+    let mut i = 1;
+    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+        i += 1;
+    }
+    Some((&s[..i], &s[i..]))
+}
+
+fn is_expr_boundary(s: &str) -> bool {
+    let t = s.trim_start();
+    t.is_empty() || t.starts_with("&&") || t.starts_with("||") || matches!(t.as_bytes()[0], b')' | b'{' | b'}' | b';' | b',')
+}
+
+/// Rewrites semantics-equivalent Rattle idioms (which lack `.is_empty()`,
+/// `.is_multiple_of()`, `.saturating_sub()`, and `Range::contains`) into
+/// clippy-clean Rust without suppressing any lints.
+fn normalize_rattle_for_clippy(src: &str) -> String {
+    let mut cur = src.replace(".len() == 0", ".is_empty()");
+    let mut out = String::with_capacity(cur.len());
+    let bytes = cur.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // 1. `if <a> <= <b> { 0 } else { <a> - <b> }` or `if <a> >= <b> { <a> - <b> } else { 0 }`
+        if starts_with_kw(bytes, i, b"if") {
+            let rest = &cur[i + 2..];
+            if let Some((lhs, r1)) = parse_ident(rest) {
+                let r1t = r1.trim_start();
+                let (op, r2) = if let Some(r) = r1t.strip_prefix("<=") {
+                    ("<=", r)
+                } else if let Some(r) = r1t.strip_prefix(">=") {
+                    (">=", r)
+                } else {
+                    ("", r1t)
+                };
+                if !op.is_empty()
+                    && let Some((rhs, r3)) = parse_ident(r2)
+                {
+                    let r3t = r3.trim_start();
+                    if r3t.starts_with('{') {
+                        let b1_start = cur.len() - r3t.len();
+                        let b1_end = skip_balanced_braces(bytes, b1_start);
+                        let after_b1 = cur[b1_end..].trim_start();
+                        if let Some(after_else) = after_b1.strip_prefix("else") {
+                            let after_else_t = after_else.trim_start();
+                            if after_else_t.starts_with('{') {
+                                let b2_start = cur.len() - after_else_t.len();
+                                let b2_end = skip_balanced_braces(bytes, b2_start);
+                                let body1 = cur[b1_start + 1..b1_end - 1].trim();
+                                let body2 = cur[b2_start + 1..b2_end - 1].trim();
+                                let sub_expr = format!("{lhs} - {rhs}");
+                                let is_sat_sub = (op == "<=" && body1 == "0" && body2 == sub_expr) || (op == ">=" && body1 == sub_expr && body2 == "0");
+                                if is_sat_sub {
+                                    out.push_str(&format!("{lhs}.saturating_sub({rhs})"));
+                                    i = b2_end;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. `(x % N) == 0` / `(x % N == 0)` / `x % N != 0`
+        if bytes[i] == b'(' {
+            let rest = &cur[i + 1..];
+            if let Some((var, r1)) = parse_ident(rest)
+                && let Some(r2) = r1.trim_start().strip_prefix('%')
+                && let Some((num, r3)) = parse_uint(r2)
+            {
+                let r3t = r3.trim_start();
+                if let Some(r4) = r3t.strip_prefix(")")
+                    && let Some(r5) = r4.trim_start().strip_prefix("==")
+                    && let Some(("0", r6)) = parse_uint(r5)
+                {
+                    out.push_str(&format!("{var}.is_multiple_of({num})"));
+                    i = cur.len() - r6.len();
+                    continue;
+                }
+                if let Some(r4) = r3t.strip_prefix("==")
+                    && let Some(("0", r5)) = parse_uint(r4)
+                    && let Some(r6) = r5.trim_start().strip_prefix(')')
+                {
+                    out.push_str(&format!("{var}.is_multiple_of({num})"));
+                    i = cur.len() - r6.len();
+                    continue;
+                }
+            }
+        }
+
+        // 3. `x % N != 0` or range comparisons starting at an identifier.
+        if (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') && (i == 0 || !is_ident_char(bytes[i - 1])) {
+            let rest = &cur[i..];
+            if let Some((var, r1)) = parse_ident(rest) {
+                let r1t = r1.trim_start();
+                if let Some(r2) = r1t.strip_prefix('%')
+                    && let Some((num, r3)) = parse_uint(r2)
+                    && let Some(r4) = r3.trim_start().strip_prefix("!=")
+                    && let Some(("0", r5)) = parse_uint(r4)
+                {
+                    out.push_str(&format!("!{var}.is_multiple_of({num})"));
+                    i = cur.len() - r5.len();
+                    continue;
+                }
+                // `var >= lo && var <= hi` -> `(lo..=hi).contains(&var)`
+                if let Some(r2) = r1t.strip_prefix(">=")
+                    && let Some((lo, r3)) = parse_uint(r2)
+                    && let Some(r4) = r3.trim_start().strip_prefix("&&")
+                    && let Some((var2, r5)) = parse_ident(r4)
+                    && var2 == var
+                    && let Some(r6) = r5.trim_start().strip_prefix("<=")
+                    && let Some((hi, r7)) = parse_uint(r6)
+                    && is_expr_boundary(r7)
+                {
+                    out.push_str(&format!("({lo}..={hi}).contains(&{var})"));
+                    i = cur.len() - r7.len();
+                    continue;
+                }
+                // `var < lo || var > hi` -> `!(lo..=hi).contains(&var)`
+                // `var < lo || var >= hi` -> `!(lo..hi).contains(&var)`
+                if let Some(r2) = r1t.strip_prefix('<')
+                    && !r2.starts_with('=')
+                    && let Some((lo, r3)) = parse_uint(r2)
+                    && let Some(r4) = r3.trim_start().strip_prefix("||")
+                    && let Some((var2, r5)) = parse_ident(r4)
+                    && var2 == var
+                {
+                    let r5t = r5.trim_start();
+                    if let Some(r6) = r5t.strip_prefix(">=")
+                        && let Some((hi, r7)) = parse_uint(r6)
+                        && is_expr_boundary(r7)
+                    {
+                        out.push_str(&format!("!({lo}..{hi}).contains(&{var})"));
+                        i = cur.len() - r7.len();
+                        continue;
+                    }
+                    if let Some(r6) = r5t.strip_prefix('>')
+                        && !r6.starts_with('=')
+                        && let Some((hi, r7)) = parse_uint(r6)
+                        && is_expr_boundary(r7)
+                    {
+                        out.push_str(&format!("!({lo}..={hi}).contains(&{var})"));
+                        i = cur.len() - r7.len();
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let ch = cur[i..].chars().next().expect("valid UTF-8 char");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    cur = out;
+    cur
+}
+
+fn collect_rattle_crates(rattle_root: &Path) -> Vec<(String, PathBuf)> {
+    let mut crates = Vec::new();
+    let entries = fs::read_dir(rattle_root).expect("read verification/rattle directory");
+    for entry in entries {
+        let entry = entry.expect("dir entry");
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let lib_rt = path.join("src").join("lib.rt");
+        if lib_rt.is_file() {
+            let name = entry.file_name().into_string().expect("UTF-8 Rattle crate directory name");
+            crates.push((name, lib_rt));
+        }
+    }
+    crates.sort_by(|a, b| a.0.cmp(&b.0));
+    crates
+}
+
+fn main() {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let rattle_root = manifest_dir.join("..").join("verification").join("rattle");
+    println!("cargo:rerun-if-changed={}", rattle_root.display());
+
+    let crates = collect_rattle_crates(&rattle_root);
+    assert!(!crates.is_empty(), "expected staged Rattle crates under {}", rattle_root.display());
+
+    let mut generated = String::new();
+    generated.push_str("// Auto-generated by bench/build.rs from verification/rattle/*/src/lib.rt.\n");
+    generated.push_str("// Do not edit manually.\n\n");
+    generated.push_str(&format!("pub const RATTLE_CRATE_COUNT: usize = {};\n", crates.len()));
+    generated.push_str("pub const RATTLE_CRATES: &[&str] = &[\n");
+    for (name, _) in &crates {
+        generated.push_str(&format!("    \"{name}\",\n"));
+    }
+    generated.push_str("];\n\n");
+
+    for (name, lib_rt) in &crates {
+        println!("cargo:rerun-if-changed={}", lib_rt.display());
+        let raw = fs::read_to_string(lib_rt).expect("read Rattle lib.rt");
+        let stripped = normalize_rattle_for_clippy(&strip_rattle_contracts(&raw));
+        generated.push_str(&format!("pub mod {name} {{\n"));
+        generated.push_str(&stripped);
+        generated.push_str("\n}\n\n");
+    }
+
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    let out_file = out_dir.join("rattle_models.rs");
+    fs::write(&out_file, generated).expect("write rattle_models.rs");
+}
