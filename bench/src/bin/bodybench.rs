@@ -4,9 +4,9 @@ macro_rules! impl_ip { ($($t:ty),*) => {$(impl IpDec for $t { #[inline] fn step_
 
 items! {
     use std::hint::black_box;
-    use bench::{bench_gated_ns_per_iter, build_chunked_payload as chunked, build_chunked_payload_with_trailers as chunked_trl, eager_chunked_len as eager_n, eager_secure_chunked_len as sec_eager_n, finish_or_exit, init_baseline_cli, run_step_full, run_step_full_mut, BaselineGate, BenchReport, BenchRole, StepDecoder, TimingSpec};
+    use bench::{bench_gated_ns_per_iter, build_chunked_payload as chunked, build_chunked_payload_with_trailers as chunked_trl, eager_chunked_len as eager_n, eager_secure_chunked_len as sec_eager_n, encode_codec_vec, finish_or_exit, init_baseline_cli, run_codec_all, run_step_full, run_step_full_mut, BaselineGate, BenchReport, BenchRole, StepDecoder, TimingSpec};
     use marbhttp_body::{
-        codec::{BrotliDecoder, BrotliEncoder, ContentEncodingDecoder, ContentEncodingEncoder, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, StreamCodec, ZlibDecoder, ZlibEncoder, ZstdDecoder, ZstdEncoder},
+        codec::{BrotliDecoder, BrotliEncoder, ContentEncodingDecoder, ContentEncodingEncoder, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, ZlibDecoder, ZlibEncoder, ZstdDecoder, ZstdEncoder},
         decode_chunked_in_place, decode_chunked_with, decode_chunked_with_trailers, decode_cl, BodyConfig, BodyDecoder, ChunkedDecoder, ClDecoder, CloseDelimitedDecoder, Framing, InPlaceChunkedDecoder, InPlaceStep,
         Step, Trailer, TrailerIter,
     };
@@ -26,26 +26,6 @@ items! {
         zlib: Vec<u8>,
         deflate: Vec<u8>,
         zstd_gzip: Vec<u8>,
-    }
-    fn run_codec_all<C: StreamCodec>(codec: &mut C, input: &[u8], out: &mut [u8]) -> usize {
-        codec.reset();
-        let (mut in_pos, mut out_pos) = (0usize, 0usize);
-        loop {
-            let p = codec.process(&input[in_pos..], &mut out[out_pos..], true).unwrap();
-            in_pos += p.consumed;
-            out_pos += p.produced;
-            if p.finished {
-                assert_eq!(in_pos, input.len());
-                return out_pos;
-            }
-            assert!(p.consumed > 0 || p.produced > 0, "codec stalled");
-        }
-    }
-    fn encode_codec_vec<C: StreamCodec>(mut codec: C, input: &[u8]) -> Vec<u8> {
-        let mut out = vec![0u8; input.len().saturating_mul(2).max(256)];
-        let n = run_codec_all(&mut codec, input, &mut out);
-        out.truncate(n);
-        out
     }
     impl CodecPayloads {
         fn build() -> Self {

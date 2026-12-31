@@ -7,6 +7,8 @@ cd "$ROOT_DIR"
 RUN_FEATURE_MATRIX=0
 REQUIRE_ANTT=0
 REQUIRE_RATTLE=0
+STRICT_PROVENANCE="${STRICT_PROVENANCE:-0}"
+REQUIRE_KANI="${STRICT_KANI:-0}"
 
 usage() {
     cat <<'EOF'
@@ -20,30 +22,41 @@ Runs automated static guardrails and formal verification checks across the marbh
      - Zero `.unwrap()`, `todo!(`, or `unimplemented!(` anywhere in library src/ (outside comments).
      - Zero `.expect(`, `panic!(`, or `unreachable!(` in hot parser/decoder/encoder paths, and
        zero new unapproved occurrences in any library src/ file.
-  4. Proof-shortcut & hole sweep across `.antt`, `.rt`, `BUILD.bazel`/`MODULE.bazel`/`*.bzl`,
+  4. Strict-provenance pointer-cast audit in marbhttp-*/src/:
+     - Audits raw pointer-to-integer casts (`.as_ptr() as usize`, `as *const _ as usize`, etc.;
+       `.addr()` is allowed). Reports count in default mode; fails non-zero with --strict-provenance.
+  5. Proof-shortcut & hole sweep across `.antt`, `.rt`, `BUILD.bazel`/`MODULE.bazel`/`*.bzl`,
      `antt-project.json`, and `verification/**/*.sh`:
      - Zero `unproved`, `proved = False`, `--unproved`, `sorry`, `admit`, `axiom` (`"axioms"`),
        or open AnTT holes (`?name` / `?`).
-  5. Staged Rattle crate wiring & AnTT contract syntax sweep:
+  6. Staged Rattle crate wiring & AnTT contract syntax sweep:
      - Every `.rt` crate under `verification/rattle/` must have a `BUILD.bazel` with
        `rattle_library(` and a `proofs/Lib.antt` file, and be wired in `verification/rattle/BUILD.bazel`.
      - Zero Rust-only operators (`==>`, `==`, `!=`, `<=`, `>=`) inside `.rt` `requires`/`ensures` clauses.
-  6. Formal toolchain verification:
+  7. Static Kani harness wiring & proof-shortcut audit (`bench/src/kani_proofs.rs`):
+     - Verifies `kani_proofs` is wired into `bench/src/lib.rs`, declares non-zero harnesses,
+       and contains zero `kani::assume(false)` or empty harness stubs.
+  8. Formal toolchain verification:
      - Automatically runs `antt check --no-cache verification/antt/src` whenever `antt` is
        configured (`ANTT_BIN`, PATH, or `~/.local/bin/antt`) or `--verify-antt` is passed.
      - Automatically runs Rattle Bazel verification whenever `MH_RATTLE_DIR` is set or
        `--verify-rattle` is passed. Never silently exits 0 on a missing/broken toolchain.
+     - Runs `cargo kani -p bench` when `--verify-kani` or `STRICT_KANI=1` is set.
 
 Options:
-  --feature-matrix  Also run `--no-default-features`, `--no-default-features --features alloc`
-                    (HTTP/1.x + H3), `--all-features` (HTTP/1.x + H2, plus H3
-                    `--features std,quinn-proto,quinn-proto-ring,quinn`) debug tests, and on x86_64 an
-                    `+avx2,+bmi1,+bmi2` compile check for header crates.
-  --verify-antt     Require `antt` and fail non-zero if unavailable or if any proof fails.
-  --verify-rattle   Require Bazel + pre-built Rattle (`MH_RATTLE_DIR`) and fail non-zero if
-                    unavailable or if `bazel build //...` fails.
-  --require-formal  Implies both `--verify-antt` and `--verify-rattle`.
-  -h, --help        Show this help message and exit.
+  --feature-matrix     Also run `--no-default-features`, `--no-default-features --features alloc`
+                       (HTTP/1.x + H3), `--all-features` (HTTP/1.x + H2, plus H3
+                       `--features std,quinn-proto,quinn-proto-ring,quinn`) debug tests, and on x86_64 an
+                       `+avx2,+bmi1,+bmi2` compile check for header crates.
+  --strict-provenance  Fail non-zero if any raw pointer-to-integer cast exists in marbhttp-*/src/
+                       (or set STRICT_PROVENANCE=1).
+  --verify-kani        Require `cargo-kani` and run `cargo kani -p bench`, failing non-zero if
+                       unavailable or if any harness fails (or set STRICT_KANI=1).
+  --verify-antt        Require `antt` and fail non-zero if unavailable or if any proof fails.
+  --verify-rattle      Require Bazel + pre-built Rattle (`MH_RATTLE_DIR`) and fail non-zero if
+                       unavailable or if `bazel build //...` fails.
+  --require-formal     Implies both `--verify-antt` and `--verify-rattle`.
+  -h, --help           Show this help message and exit.
 EOF
 }
 
@@ -51,6 +64,14 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --feature-matrix)
             RUN_FEATURE_MATRIX=1
+            shift
+            ;;
+        --strict-provenance)
+            STRICT_PROVENANCE=1
+            shift
+            ;;
+        --verify-kani)
+            REQUIRE_KANI=1
             shift
             ;;
         --verify-antt)
@@ -78,7 +99,7 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-python3 -B - <<'PY'
+STRICT_PROVENANCE="$STRICT_PROVENANCE" python3 -B - <<'PY'
 import os
 import re
 import sys
@@ -92,6 +113,17 @@ antt_project_axioms_re = re.compile(r'"axioms"\s*:')
 antt_hole_re = re.compile(r'(?<![A-Za-z0-9_])(\?[A-Za-z0-9_]*)(?![A-Za-z0-9_])')
 rt_clause_re = re.compile(r'\b(?:requires|ensures)(?:\s+[A-Za-z0-9_]+)?\s*\{([^}]*)\}')
 rt_bad_clause_op_re = re.compile(r'==>|==|!=|<=|>=')
+ptr_to_int_re = re.compile(
+    r'\.as_(?:mut_)?ptr\s*\(\s*\)\s*as\s+(?:usize|isize|u64|u32|u128)\b'
+    r'|\bas\s+\*(?:const|mut)\b[^;]*\bas\s+(?:usize|isize|u64|u32|u128)\b'
+)
+kani_assume_false_re = re.compile(r'\bkani::assume\s*\(\s*false\s*\)')
+kani_assert_true_re = re.compile(r'\bkani::assert\s*\(\s*true\b')
+kani_empty_harness_re = re.compile(r'\bkani_harness!\s*\([^,]+,\s*(?:unwind\s*=\s*\d+\s*,\s*)?(?:buf\s*=\s*\d+\s*,\s*)?(?:\|[A-Za-z0-9_]+\|\s*)?\{\s*\}\s*\)')
+kani_empty_fn_re = re.compile(r'#\[(?:cfg_attr\s*\(\s*kani\s*,\s*)?kani::proof(?:\s*\))?\]\s*(?:#\[[^\]]*\]\s*)*(?:pub\s+)?fn\s+[A-Za-z0-9_]+\s*\(\s*\)\s*\{\s*\}')
+kani_harness_decl_re = re.compile(r'\bkani_harness!\s*\(\s*([A-Za-z0-9_]+)\b')
+kani_proof_attr_re = re.compile(r'#\[(?:cfg_attr\s*\(\s*kani\s*,\s*)?kani::proof(?:\s*\))?\]')
+strict_provenance = os.environ.get("STRICT_PROVENANCE", "0") == "1"
 
 # Audited cold/infallible sites in marbhttp-*/src/ (NOT hot parser paths) with explicit
 # per-file maximum occurrence caps so no new `.expect(`, `panic!(`, or `unreachable!(` can
@@ -173,10 +205,12 @@ hot_parser_files = {
 }
 
 errors = []
+ptr_cast_findings = []
 files_scanned = 0
 lib_src_scanned = 0
 verification_files_scanned = 0
 rattle_crates_checked = 0
+kani_harnesses_audited = 0
 
 def walk_rs(base_dir):
     for root, dirs, files in os.walk(base_dir):
@@ -212,6 +246,8 @@ for r in roots:
                 code = line.split("//", 1)[0]
                 if inline_cfg_test_re.search(code):
                     errors.append(f"inline-cfg-test: {rel}:{lineno}: {line.strip()}")
+                if ptr_to_int_re.search(code):
+                    ptr_cast_findings.append(f"strict-provenance-ptr-cast: {rel}:{lineno}: {line.strip()}")
                 if always_banned_panic_re.search(code):
                     errors.append(f"banned-panic-op: {rel}:{lineno}: {line.strip()}")
                 if cold_only_panic_re.search(code):
@@ -353,18 +389,61 @@ if os.path.isdir("verification"):
                                     f"(leaf `{leaf}`) not found in `{rs_path}`"
                                 )
 
+# 7. Static Kani harness wiring & proof-shortcut audit (`bench/src/kani_proofs.rs`)
+kani_file = "bench/src/kani_proofs.rs"
+bench_lib = "bench/src/lib.rs"
+if not os.path.isfile(kani_file):
+    errors.append(f"kani-missing-file: {kani_file} not found")
+else:
+    if os.path.isfile(bench_lib):
+        with open(bench_lib, "r", encoding="utf-8") as fh:
+            bench_lib_text = fh.read()
+        if not re.search(r'\b(?:pub\s+)?mod\s+kani_proofs\s*;', bench_lib_text):
+            errors.append(f"kani-unwired-module: {bench_lib} does not declare `mod kani_proofs;`")
+    with open(kani_file, "r", encoding="utf-8") as fh:
+        kani_text = fh.read()
+    for lineno, line in enumerate(kani_text.splitlines(), 1):
+        code = line.split("//", 1)[0]
+        if kani_assume_false_re.search(code):
+            errors.append(f"kani-proof-shortcut-assume-false: {kani_file}:{lineno}: {line.strip()}")
+        if kani_assert_true_re.search(code):
+            errors.append(f"kani-proof-shortcut-vacuous-assert: {kani_file}:{lineno}: {line.strip()}")
+    for m in kani_empty_harness_re.finditer(kani_text):
+        lineno = kani_text.count("\n", 0, m.start()) + 1
+        errors.append(f"kani-empty-harness-stub: {kani_file}:{lineno}: {m.group(0).strip()}")
+    for m in kani_empty_fn_re.finditer(kani_text):
+        lineno = kani_text.count("\n", 0, m.start()) + 1
+        errors.append(f"kani-empty-fn-stub: {kani_file}:{lineno}: empty #[kani::proof] function")
+    harness_names = kani_harness_decl_re.findall(kani_text)
+    proof_attr_count = len(kani_proof_attr_re.findall(kani_text))
+    kani_harnesses_audited = len(harness_names)
+    if kani_harnesses_audited == 0 or proof_attr_count == 0:
+        errors.append(
+            f"kani-zero-harnesses: {kani_file} declares {kani_harnesses_audited} kani_harness!() "
+            f"and {proof_attr_count} kani::proof attributes"
+        )
+
+if strict_provenance and ptr_cast_findings:
+    errors.extend(ptr_cast_findings)
+
 if errors:
     sys.stderr.write(f"[guardrails] FAILED: {len(errors)} violation(s) found:\n")
     for err in errors:
         sys.stderr.write(f"  {err}\n")
     sys.exit(1)
 
+if ptr_cast_findings:
+    print(
+        f"[guardrails] INFO: {len(ptr_cast_findings)} raw pointer-to-integer cast(s) audited in marbhttp-*/src/ "
+        f"(pass --strict-provenance to enforce 0; prefer .addr())."
+    )
+
 print(
     f"[guardrails] OK: {files_scanned} Rust files scanned ({lib_src_scanned} library src files), "
     f"{verification_files_scanned} verification files scanned ({rattle_crates_checked} Rattle crates wired, "
-    f"{citations_checked} Rust symbol citations verified); "
+    f"{citations_checked} Rust symbol citations verified), {kani_harnesses_audited} Kani harnesses audited; "
     f"0 forbidden attributes, 0 inline #[cfg(test)], 0 hot-path/unaudited panic ops, "
-    f"0 proof shortcuts/holes, 0 invalid Rattle contracts."
+    f"0 proof shortcuts/holes, 0 invalid Rattle contracts, {len(ptr_cast_findings)} raw ptr-to-int cast(s)."
 )
 PY
 
@@ -440,6 +519,17 @@ if [ "$REQUIRE_RATTLE" -eq 1 ] || [ -n "${MH_RATTLE_DIR:-}" ]; then
     printf '[guardrails] Running Stage 2 Rattle Bazel build (%s build --override_module=rattle=%s //...)...\n' "$BAZEL_BIN" "$RATTLE_MOD_DIR"
     (cd verification/rattle && "$BAZEL_BIN" build --override_module=rattle="$RATTLE_MOD_DIR" //...)
     printf '[guardrails] OK: Stage 2 Rattle Bazel verification passed.\n'
+fi
+
+# 6c. Local Kani formal verification (mandatory when --verify-kani or STRICT_KANI=1 is set)
+if [ "$REQUIRE_KANI" -eq 1 ]; then
+    if ! cargo kani --version >/dev/null 2>&1; then
+        printf '[guardrails] ERROR: --verify-kani requested but `cargo-kani` is not installed (run: cargo install --locked kani-verifier && cargo kani setup)\n' >&2
+        exit 1
+    fi
+    printf '[guardrails] Running Kani formal verification (cargo kani -p bench)...\n'
+    cargo kani -p bench
+    printf '[guardrails] OK: Kani verification passed.\n'
 fi
 
 if [ "$RUN_FEATURE_MATRIX" -eq 1 ]; then

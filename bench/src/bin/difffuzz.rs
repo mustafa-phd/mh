@@ -2,7 +2,8 @@ use bench::{
     die_arg,
     diff_oracle::{
         all_oracle_seeds, apply_byte_mutation, log_capped, parse_iters_cli as parse_iters, run_http_message_oracle, verify_static_protocol_invariants, HttpMessageOracle, HttpOracleFailure, RequestOracle, ResponseOracle,
-        Rng, MODE_BODY, MODE_CHUNKED, MODE_COND, MODE_H2, MODE_H3, MODE_HMAP, MODE_RANGE, MODE_REQ, MODE_RESP, MODE_URI, ORACLE_MODES,
+        Rng, MODE_BODY, MODE_CHUNKED, MODE_COND, MODE_H2, MODE_H3, MODE_HMAP, MODE_RANGE, MODE_REQ, MODE_RESP, MODE_URI, MUT_CODES, MUT_METHODS, MUT_TOKS_BINARY, MUT_TOKS_CHUNKED, MUT_TOKS_COND, MUT_TOKS_HTTP,
+        MUT_TOKS_RANGE, MUT_TOKS_URI, ORACLE_MODES,
     },
     DiffReport,
 };
@@ -238,40 +239,14 @@ fn gen_structured(rng: &mut Rng, kind: u8, seeds: &[&[u8]], out: &mut Vec<u8>) {
 }
 
 fn mutate_in_place(rng: &mut Rng, v: &mut Vec<u8>, kind: u8) {
-    const HT: &[&[u8]] = &[b"\r\n", b"\r", b"\n", b"\x00", b":", b" ", b"\t", b";"];
-    const CT: &[&[u8]] = &[b"\r\n", b"\r", b"\n", b";ext=1", b"0\r\n\r\n", b" ", b"\t", b"X-Tr: v\r\n"];
-    const RT: &[&[u8]] = &[b"bytes=", b",", b"-", b"0", b"99999", b" ", b"\t", b"18446744073709551615"];
-    const BT: &[&[u8]] = &[b"\x00", b"\x20", b"\x3f\xe1\x1f", b"\x40\x40", b"\x80", b"\x82", b"\xc0\x00", b"\xff\xff"];
-    const KDT: &[&[u8]] = &[
-        b" GMT",
-        b"W/",
-        b"\"",
-        b", ",
-        b"max-age=60",
-        b"for=",
-        b"Basic ",
-        b"Bearer ",
-        b"u=1, i",
-        b"https://",
-        b"; Partitioned",
-        b"/24",
-        b"; error=dns_timeout",
-        b"sha-256=:",
-        b"; hit; ttl=45",
-        b"userId=alice;p=1",
-        b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
-    ];
-    const UT: &[&[u8]] = &[b"/", b"\\", b"@", b":", b"?", b"%", b"[::1]", b".."];
-    const CODES: &[&[u8]] = &[b"100", b"200", b"204", b"304", b"400", b"404", b"503"];
-    const METHODS: &[&[u8]] = &[b"GET", b"POST", b"FOO", b"DELETE", b"HEAD", b"XYZ"];
     let (toks, op) = (
         match kind {
-            2 => CT,
-            3 => RT,
-            4 | 6 | 7 => BT,
-            5 => KDT,
-            8 => UT,
-            _ => HT,
+            2 => MUT_TOKS_CHUNKED,
+            3 => MUT_TOKS_RANGE,
+            4 | 6 | 7 => MUT_TOKS_BINARY,
+            5 => MUT_TOKS_COND,
+            8 => MUT_TOKS_URI,
+            _ => MUT_TOKS_HTTP,
         },
         rng.below(7),
     );
@@ -293,10 +268,10 @@ fn mutate_in_place(rng: &mut Rng, v: &mut Vec<u8>, kind: u8) {
                 *v = ls.join(&b'\n');
             }
         }
-        6 if kind == 1 && v.len() >= 12 && v.starts_with(b"HTTP/1.") => v[9..12].copy_from_slice(CODES[rng.below(CODES.len())]),
+        6 if kind == 1 && v.len() >= 12 && v.starts_with(b"HTTP/1.") => v[9..12].copy_from_slice(MUT_CODES[rng.below(MUT_CODES.len())]),
         6 if kind == 0 => {
             if let Some(sp) = v.iter().position(|&b| b == b' ') {
-                v.splice(..sp, METHODS[rng.below(METHODS.len())].iter().copied());
+                v.splice(..sp, MUT_METHODS[rng.below(MUT_METHODS.len())].iter().copied());
             }
         }
         _ => {}
