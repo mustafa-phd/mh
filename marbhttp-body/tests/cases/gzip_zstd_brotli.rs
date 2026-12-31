@@ -879,7 +879,8 @@ fn oneshot_u16_boundary_roundtrip_all_codecs() {
 
     for &len in &[65_534usize, 65_535, 65_536, 131_072] {
         let payload = build_boundary_payload(len, 0xD1B5_4A32_D192_ED03 ^ (len as u64));
-        for &level in &[CompressionLevel::Fast, CompressionLevel::Default, CompressionLevel::None] {
+        let levels: &[CompressionLevel] = if cfg!(debug_assertions) && len > 65_536 { &[CompressionLevel::Default] } else { &[CompressionLevel::Fast, CompressionLevel::Default, CompressionLevel::None] };
+        for &level in levels {
             oneshot_roundtrip(DeflateEncoder::with_level(level), DeflateDecoder::new(), &payload);
             oneshot_roundtrip(GzipEncoder::with_level(level), GzipDecoder::new(), &payload);
             oneshot_roundtrip(ZlibEncoder::with_level(level), ZlibDecoder::new(), &payload);

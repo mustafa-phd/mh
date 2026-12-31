@@ -391,11 +391,7 @@ mod std_secure_tests {
         }
     }
 
-    fn read_ok(mut r: impl Read) -> Vec<u8> {
-        let mut out = Vec::new();
-        r.read_to_end(&mut out).unwrap();
-        out
-    }
+    use super::io_err::read_to_vec as read_ok;
 
     fn check_codec_err(mut r: impl Read, exp: marbhttp_body_secure::codec::CodecError) {
         super::io_err::assert_io_err(&r.read_to_end(&mut Vec::new()).unwrap_err(), ErrorKind::InvalidData, &exp);

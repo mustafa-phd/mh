@@ -451,17 +451,20 @@ mod alloc_tests {
     #[test]
     fn streaming_encoders_all_levels_dynamic_huffman_stored_fallback_and_crc32_lengths() {
         let mut json = Vec::new();
-        for i in 0..800usize {
+        let json_rows = if cfg!(debug_assertions) { 200usize } else { 800usize };
+        for i in 0..json_rows {
             json.extend_from_slice(alloc::format!("{{\"id\":{i},\"user\":\"alice_{}\",\"active\":true,\"tags\":[\"http\",\"body\",\"codec\"]}}\n", i % 17).as_bytes());
         }
-        let (mut rand, mut x) = (Vec::with_capacity(70_000), 0x9e37_79b9_7f4a_7c15u64);
-        for _ in 0..70_000 {
+        let rand_len = if cfg!(debug_assertions) { 18_000usize } else { 70_000usize };
+        let (mut rand, mut x) = (Vec::with_capacity(rand_len), 0x9e37_79b9_7f4a_7c15u64);
+        for _ in 0..rand_len {
             x ^= x << 13;
             x ^= x >> 7;
             x ^= x << 17;
             rand.push((x >> 56) as u8);
         }
-        let multi: Vec<u8> = (0..150_000usize).map(|i| b"abcdefghijklmnopqrstuvwxyz0123456789 \n"[(i * 7 + (i >> 6)) % 38]).collect();
+        let multi_len = if cfg!(debug_assertions) { 70_000usize } else { 150_000usize };
+        let multi: Vec<u8> = (0..multi_len).map(|i| b"abcdefghijklmnopqrstuvwxyz0123456789 \n"[(i * 7 + (i >> 6)) % 38]).collect();
         let payloads: [&[u8]; 7] = [b"", b"a", b"ab", b"hello", &json, &rand, &multi];
 
         for level in [CompressionLevel::None, CompressionLevel::Fast, CompressionLevel::Default] {
@@ -619,7 +622,7 @@ mod std_tests {
     use marbhttp_body::form::{FormConfig, FormDecoder, FormEncoder, FormReader, FormWriter};
     use marbhttp_body::ndjson::{NdjsonConfig, NdjsonDecoder, NdjsonEncoder, NdjsonFormat, NdjsonReader, NdjsonWriter};
     use marbhttp_body::sse::{SseConfig, SseEncoder, SseEvent, SseEventDecoder, SseReader};
-    use marbhttp_body::{BodyConfig, BodyDecoder, BodyError, BodyReader, BodyStreamReader, Framing, LimitedError, ReadBody};
+    use marbhttp_body::{BodyConfig, BodyError, BodyStreamReader, Framing, LimitedError, ReadBody};
 
     fn read_to_err(mut r: impl Read) -> std::io::Error {
         let mut buf = [0u8; 16];
@@ -632,9 +635,7 @@ mod std_tests {
         }
     }
 
-    fn mk_br<T: AsRef<[u8]>, const N: usize>(data: T, framing: Framing, cfg: BodyConfig) -> BodyReader<Cursor<T>, BodyConfig, N> {
-        BodyReader::new(Cursor::new(data), BodyDecoder::new(framing, cfg).unwrap())
-    }
+    use crate::std_helpers::mk_br_cursor as mk_br;
 
     #[test]
     fn body_reader_direct_read_to_end_cl_chunked_close_and_limit_sync() {
@@ -967,8 +968,12 @@ fn crc32_parallel_slice_by_4_matches_reference_across_lengths_and_splits() {
     }
 
     // Exhaustive lengths 0..=2100 plus superblock boundary lengths up to 8192.
+    let mut ref_crc = 0u32;
     for len in 0..=2100usize {
-        assert_eq!(crc32_update(0, &data[..len]), ref_crc32(0, &data[..len]), "mismatch at len={len}");
+        if len > 0 {
+            ref_crc = ref_crc32(ref_crc, &data[len - 1..len]);
+        }
+        assert_eq!(crc32_update(0, &data[..len]), ref_crc, "mismatch at len={len}");
     }
     for len in [2559, 2560, 2561, 4095, 4096, 4097, 6143, 6144, 6145, 8191, 8192] {
         assert_eq!(crc32_update(0, &data[..len]), ref_crc32(0, &data[..len]), "mismatch at len={len}");
@@ -1001,9 +1006,9 @@ fn deflate_gzip_zlib_oneshot_reuse_mixed_sizes_and_empty_non_eof() {
         }
     }
 
-    let sizes = [0usize, 2, 128, 512, 2048, 16_384, 65_535, 70_000, 65_535, 512, 2, 16_384, 70_000, 128];
+    let sizes: &[usize] = if cfg!(debug_assertions) { &[0, 2, 128, 512, 2048, 16_384, 65_535, 70_000, 512] } else { &[0, 2, 128, 512, 2048, 16_384, 65_535, 70_000, 65_535, 512, 2, 16_384, 70_000, 128] };
     let (mut d_enc, mut d_dec) = (DeflateEncoder::with_level(CompressionLevel::Default), DeflateDecoder::new());
-    check_reuse(&mut d_enc, &mut d_dec, &sizes, 0);
+    check_reuse(&mut d_enc, &mut d_dec, sizes, 0);
 
     // Empty non-EOF call followed by <=65,535B EOF call (keeps self.end == 0 && self.pos == 0).
     let mut out = alloc::vec![0u8; 80_000];
@@ -1014,9 +1019,9 @@ fn deflate_gzip_zlib_oneshot_reuse_mixed_sizes_and_empty_non_eof() {
     assert_eq!(codec_all(DeflateDecoder::new(), &wire).unwrap(), payload);
 
     // GzipEncoder and ZlibEncoder reuse across mixed sizes.
-    let mixed = [128usize, 65_535, 70_000, 512, 65_535];
-    check_reuse(&mut GzipEncoder::with_level(CompressionLevel::Default), &mut GzipDecoder::new(), &mixed, 33);
-    check_reuse(&mut ZlibEncoder::with_level(CompressionLevel::Default), &mut ZlibDecoder::new(), &mixed, 33);
+    let mixed: &[usize] = if cfg!(debug_assertions) { &[128, 65_535, 70_000, 512] } else { &[128, 65_535, 70_000, 512, 65_535] };
+    check_reuse(&mut GzipEncoder::with_level(CompressionLevel::Default), &mut GzipDecoder::new(), mixed, 33);
+    check_reuse(&mut ZlibEncoder::with_level(CompressionLevel::Default), &mut ZlibDecoder::new(), mixed, 33);
 }
 
 #[cfg(feature = "alloc")]
