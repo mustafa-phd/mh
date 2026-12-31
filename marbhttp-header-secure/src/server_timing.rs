@@ -28,8 +28,8 @@
 //! ```
 
 use crate::{
-    cors::parse_origin, doc_err_enum, ensure, eq_ascii_ci_fast, is_ctl_byte, is_tchar, scan_quoted_checked, sink::write_atomic, skip_ows, split_byte_swar, trim_ows, write_quoted_escaped, ByteSink, TypedHeader,
-    TypedHeaderName,
+    cors::parse_origin, doc_err_enum, ensure, eq_ascii_ci_fast, is_ctl_byte, is_tchar, scan_quoted_checked, sink::write_atomic, skip_ows, split_byte_swar, trim_ows, write_quoted_escaped, write_raw_quoted, ByteSink,
+    TypedHeader, TypedHeaderName,
 };
 
 doc_err_enum! {
@@ -161,6 +161,8 @@ impl<'a> ServerTimingMetric<'a> {
                 s.try_extend_from_slice(b";desc=")?;
                 if !desc.is_empty() && is_tchar(desc) && !self.desc_quoted {
                     s.try_extend_from_slice(desc)?;
+                } else if self.desc_quoted {
+                    write_raw_quoted(desc, is_ctl_byte, ServerTimingError::InvalidParam, ServerTimingError::InvalidParam, s)?;
                 } else {
                     write_quoted_escaped(desc, is_ctl_byte, ServerTimingError::InvalidParam, s)?;
                 }

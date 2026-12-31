@@ -47,7 +47,7 @@ use crate::{
     base64, doc_err_enum, ensure,
     sfv::{self, BareItem, InnerList, ListMember, SfvError},
     sink::write_atomic,
-    trim_ows, write_i64_sink, ByteSink, TypedHeader, TypedHeaderName,
+    trim_ows, write_i64_sink, ByteSink, SinkOverflow, TypedHeader, TypedHeaderName,
 };
 
 const SFV_INT_MAX: i64 = 999_999_999_999_999;
@@ -160,8 +160,75 @@ fn is_valid_component_name(name: &[u8]) -> bool {
     }
 }
 
+#[inline(always)]
+fn same_slice(a: &[u8], b: Option<&[u8]>) -> bool {
+    matches!(b, Some(other) if core::ptr::eq(a.as_ptr(), other.as_ptr()) && a.len() == other.len())
+}
+
+#[inline]
+fn encode_sfv_str(val: &[u8], parsed_raw: Option<&[u8]>, s: &mut dyn ByteSink) -> Result<(), HttpSigError> {
+    let bare = if same_slice(val, parsed_raw) { BareItem::RawString(val) } else { BareItem::String(val) };
+    let _ = sfv::encode_item(bare, &[], s)?;
+    Ok(())
+}
+
+#[inline(always)]
+fn contains_crlf(bytes: &[u8]) -> bool {
+    bytes.iter().any(|&b| b == b'\r' || b == b'\n')
+}
+
+struct NoCrLfSink<'a> {
+    inner: &'a mut dyn ByteSink,
+    saw_crlf: bool,
+}
+
+impl ByteSink for NoCrLfSink<'_> {
+    #[inline(always)]
+    fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> {
+        if byte == b'\r' || byte == b'\n' {
+            self.saw_crlf = true;
+            return Err(SinkOverflow);
+        }
+        self.inner.try_push(byte)
+    }
+
+    #[inline(always)]
+    fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> {
+        if contains_crlf(bytes) {
+            self.saw_crlf = true;
+            return Err(SinkOverflow);
+        }
+        self.inner.try_extend_from_slice(bytes)
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    #[inline(always)]
+    fn truncate(&mut self, len: usize) {
+        self.inner.truncate(len);
+    }
+
+    #[inline(always)]
+    fn reserve(&mut self, additional: usize) {
+        self.inner.reserve(additional);
+    }
+
+    #[inline(always)]
+    fn is_unbounded(&self) -> bool {
+        self.inner.is_unbounded()
+    }
+
+    #[inline(always)]
+    fn try_extend_zeros(&mut self, count: usize) -> Result<(), SinkOverflow> {
+        self.inner.try_extend_zeros(count)
+    }
+}
+
 /// Zero-copy RFC 9421 §2.1 covered component identifier (`"name";params`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug)]
 pub struct ComponentId<'a> {
     /// Component name: lowercase HTTP field name (e.g. `b"content-type"`) or derived identifier (e.g. `b"@method"`).
     pub name: &'a [u8],
@@ -177,13 +244,36 @@ pub struct ComponentId<'a> {
     pub tr: bool,
     /// `;name="..."` parameter (required for `@query-param`).
     pub query_param_name: Option<&'a [u8]>,
+    raw_params: Option<sfv::Params<'a>>,
+}
+
+impl PartialEq for ComponentId<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.sf == other.sf && self.key == other.key && self.bs == other.bs && self.req == other.req && self.tr == other.tr && self.query_param_name == other.query_param_name
+    }
+}
+
+impl Eq for ComponentId<'_> {}
+
+impl core::hash::Hash for ComponentId<'_> {
+    #[inline]
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.name.hash(state);
+        self.sf.hash(state);
+        self.key.hash(state);
+        self.bs.hash(state);
+        self.req.hash(state);
+        self.tr.hash(state);
+        self.query_param_name.hash(state);
+    }
 }
 
 impl<'a> ComponentId<'a> {
     /// Creates an HTTP field [`ComponentId`] with `name` (must be lowercase `tchar`).
     #[inline(always)]
     pub const fn field(name: &'a [u8]) -> Self {
-        Self { name, sf: false, key: None, bs: false, req: false, tr: false, query_param_name: None }
+        Self { name, sf: false, key: None, bs: false, req: false, tr: false, query_param_name: None, raw_params: None }
     }
 
     /// Creates a derived [`ComponentId`] from a [`DerivedComponent`].
@@ -195,7 +285,7 @@ impl<'a> ComponentId<'a> {
     /// Creates a `@query-param;name="..."` [`ComponentId`].
     #[inline(always)]
     pub const fn query_param(param_name: &'a [u8]) -> Self {
-        Self { name: b"@query-param", sf: false, key: None, bs: false, req: false, tr: false, query_param_name: Some(param_name) }
+        Self { name: b"@query-param", sf: false, key: None, bs: false, req: false, tr: false, query_param_name: Some(param_name), raw_params: None }
     }
 
     /// Sets `;sf`.
@@ -296,18 +386,26 @@ impl<'a> ComponentId<'a> {
             }
         }
         comp.validate()?;
+        comp.raw_params = Some(item.params);
         Ok(comp)
     }
 
     fn encode_into(&self, s: &mut dyn ByteSink) -> Result<(), HttpSigError> {
         self.validate()?;
         let _ = sfv::encode_item(BareItem::String(self.name), &[], s)?;
+        let parsed_orig = self.raw_params.and_then(|raw| Self::from_sfv_item(sfv::Item { bare: BareItem::String(self.name), params: raw }).ok());
+        if let (Some(raw), Some(orig)) = (self.raw_params, parsed_orig)
+            && orig == *self
+        {
+            let _ = raw.encode(s)?;
+            return Ok(());
+        }
         if self.sf {
             s.try_extend_from_slice(b";sf")?;
         }
         if let Some(k) = self.key {
             s.try_extend_from_slice(b";key=")?;
-            let _ = sfv::encode_item(BareItem::String(k), &[], s)?;
+            encode_sfv_str(k, parsed_orig.and_then(|o| o.key), s)?;
         }
         if self.bs {
             s.try_extend_from_slice(b";bs")?;
@@ -320,7 +418,7 @@ impl<'a> ComponentId<'a> {
         }
         if let Some(n) = self.query_param_name {
             s.try_extend_from_slice(b";name=")?;
-            let _ = sfv::encode_item(BareItem::String(n), &[], s)?;
+            encode_sfv_str(n, parsed_orig.and_then(|o| o.query_param_name), s)?;
         }
         Ok(())
     }
@@ -333,7 +431,7 @@ impl<'a> ComponentId<'a> {
 }
 
 /// Zero-copy RFC 9421 §2.3 signature metadata parameters.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct SignatureParams<'a> {
     /// `;created=<unix-timestamp>`
     pub created: Option<i64>,
@@ -347,13 +445,41 @@ pub struct SignatureParams<'a> {
     pub keyid: Option<&'a [u8]>,
     /// `;tag="..."`
     pub tag: Option<&'a [u8]>,
+    raw_params: Option<sfv::Params<'a>>,
+}
+
+impl PartialEq for SignatureParams<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.created == other.created && self.expires == other.expires && self.nonce == other.nonce && self.alg == other.alg && self.keyid == other.keyid && self.tag == other.tag
+    }
+}
+
+impl Eq for SignatureParams<'_> {}
+
+impl core::hash::Hash for SignatureParams<'_> {
+    #[inline]
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.created.hash(state);
+        self.expires.hash(state);
+        self.nonce.hash(state);
+        self.alg.hash(state);
+        self.keyid.hash(state);
+        self.tag.hash(state);
+    }
 }
 
 impl<'a> SignatureParams<'a> {
     /// Creates an empty [`SignatureParams`].
     #[inline(always)]
     pub const fn new() -> Self {
-        Self { created: None, expires: None, nonce: None, alg: None, keyid: None, tag: None }
+        Self { created: None, expires: None, nonce: None, alg: None, keyid: None, tag: None, raw_params: None }
+    }
+
+    /// Returns the original parsed RFC 9651 [`sfv::Params`] (preserving parameter order and any extension parameters), if parsed from wire bytes.
+    #[inline(always)]
+    pub const fn raw_params(&self) -> Option<sfv::Params<'a>> {
+        self.raw_params
     }
 
     /// Sets `;created=<unix-timestamp>`.
@@ -429,10 +555,18 @@ impl<'a> SignatureParams<'a> {
                 _ => {}
             }
         }
+        out.raw_params = Some(params);
         Ok(out)
     }
 
     fn encode_into(&self, s: &mut dyn ByteSink) -> Result<(), HttpSigError> {
+        let parsed_orig = self.raw_params.and_then(|raw| Self::from_sfv_params(raw).ok());
+        if let (Some(raw), Some(orig)) = (self.raw_params, parsed_orig)
+            && orig == *self
+        {
+            let _ = raw.encode(s)?;
+            return Ok(());
+        }
         if let Some(v) = self.created {
             ensure!((SFV_INT_MIN..=SFV_INT_MAX).contains(&v), HttpSigError::InvalidParam);
             s.try_extend_from_slice(b";created=")?;
@@ -445,19 +579,19 @@ impl<'a> SignatureParams<'a> {
         }
         if let Some(v) = self.nonce {
             s.try_extend_from_slice(b";nonce=")?;
-            let _ = sfv::encode_item(BareItem::String(v), &[], s)?;
+            encode_sfv_str(v, parsed_orig.and_then(|o| o.nonce), s)?;
         }
         if let Some(v) = self.alg {
             s.try_extend_from_slice(b";alg=")?;
-            let _ = sfv::encode_item(BareItem::String(v), &[], s)?;
+            encode_sfv_str(v, parsed_orig.and_then(|o| o.alg), s)?;
         }
         if let Some(v) = self.keyid {
             s.try_extend_from_slice(b";keyid=")?;
-            let _ = sfv::encode_item(BareItem::String(v), &[], s)?;
+            encode_sfv_str(v, parsed_orig.and_then(|o| o.keyid), s)?;
         }
         if let Some(v) = self.tag {
             s.try_extend_from_slice(b";tag=")?;
-            let _ = sfv::encode_item(BareItem::String(v), &[], s)?;
+            encode_sfv_str(v, parsed_orig.and_then(|o| o.tag), s)?;
         }
         Ok(())
     }
@@ -495,6 +629,70 @@ impl<'a> SignatureInputEntry<'a> {
     #[inline(always)]
     pub const fn components(&self) -> ComponentIter<'a> {
         ComponentIter { inner: self.list.iter() }
+    }
+
+    /// Returns the parsed RFC 9651 [`InnerList`] backing this signature input entry (preserving parameter order and extension parameters).
+    #[inline(always)]
+    pub const fn inner_list(&self) -> InnerList<'a> {
+        self.list
+    }
+
+    /// Transactionally serializes the canonical `@signature-params` value for this entry into `out`,
+    /// preserving original parameter order, unknown extension parameters, and wire-escaped strings without double-escaping.
+    #[inline]
+    pub fn encode_signature_params<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, HttpSigError> {
+        self.list.encode(out).map_err(HttpSigError::from)
+    }
+
+    /// Canonicalizes and transactionally writes an RFC 9421 §2.5 signature base for this parsed entry into `out`,
+    /// invoking `resolve_into` to stream each covered component's value.
+    ///
+    /// Preserves exact component and signature parameter ordering and unknown extension parameters,
+    /// rejects duplicate covered components, and rejects `\r` or `\n` in resolved values.
+    pub fn encode_signature_base_with<S: ByteSink + ?Sized, F>(&self, mut resolve_into: F, out: &mut S) -> Result<usize, HttpSigError>
+    where
+        F: FnMut(&ComponentId<'_>, &mut dyn ByteSink) -> Result<(), HttpSigError>,
+    {
+        for (i, item) in self.list.iter().enumerate() {
+            ensure!(i < MAX_COVERED_COMPONENTS, HttpSigError::InvalidComponent);
+            let comp = ComponentId::from_sfv_item(item)?;
+            for prev_item in self.list.iter().take(i) {
+                let prev = ComponentId::from_sfv_item(prev_item)?;
+                ensure!(prev != comp, HttpSigError::DuplicateComponent);
+            }
+        }
+        write_atomic(&mut crate::sink::DynSinkRef(out), |s| {
+            for item in self.list.iter() {
+                let comp = ComponentId::from_sfv_item(item)?;
+                let _ = item.encode_parsed(s)?;
+                s.try_extend_from_slice(b": ")?;
+                let mut guarded = NoCrLfSink { inner: s, saw_crlf: false };
+                let res = resolve_into(&comp, &mut guarded);
+                if guarded.saw_crlf {
+                    return Err(HttpSigError::InvalidComponent);
+                }
+                res?;
+                s.try_push(b'\n')?;
+            }
+            s.try_extend_from_slice(b"\"@signature-params\": ")?;
+            let _ = self.list.encode(s)?;
+            Ok(())
+        })
+    }
+
+    /// Canonicalizes and transactionally writes an RFC 9421 §2.5 signature base for this parsed entry into `out`,
+    /// resolving each covered component's value via `resolve`.
+    #[inline]
+    pub fn encode_signature_base<'v, S: ByteSink + ?Sized>(&self, mut resolve: impl FnMut(&ComponentId<'_>) -> Option<&'v [u8]>, out: &mut S) -> Result<usize, HttpSigError> {
+        self.encode_signature_base_with(
+            |c, s| {
+                let val = resolve(c).ok_or(HttpSigError::MissingComponent)?;
+                ensure!(!contains_crlf(val), HttpSigError::InvalidComponent);
+                s.try_extend_from_slice(val)?;
+                Ok(())
+            },
+            out,
+        )
     }
 
     fn from_dict_entry(label: &'a [u8], member: ListMember<'a>) -> Result<Self, HttpSigError> {
@@ -578,10 +776,10 @@ impl<'a> SignatureInput<'a> {
         parse_signature_input(self.raw)
     }
 
-    /// Looks up the first [`SignatureInputEntry`] matching `label`.
+    /// Looks up the last [`SignatureInputEntry`] matching `label` (RFC 9651 §4.2.2 last-wins semantics).
     #[inline]
     pub fn get(&self, label: &[u8]) -> Option<SignatureInputEntry<'a>> {
-        self.iter().flatten().find(|e| e.label == label)
+        self.iter().flatten().filter(|e| e.label == label).last()
     }
 
     /// Transactionally encodes this validated `Signature-Input` header into `out`.
@@ -749,10 +947,10 @@ impl<'a> Signature<'a> {
         parse_signature(self.raw)
     }
 
-    /// Looks up the first [`SignatureEntry`] matching `label`.
+    /// Looks up the last [`SignatureEntry`] matching `label` (RFC 9651 §4.2.2 last-wins semantics).
     #[inline]
     pub fn get(&self, label: &[u8]) -> Option<SignatureEntry<'a>> {
-        self.iter().flatten().find(|e| e.label == label)
+        self.iter().flatten().filter(|e| e.label == label).last()
     }
 
     /// Transactionally encodes this validated `Signature` header into `out`.
@@ -843,7 +1041,7 @@ pub fn encode_signature<S: ByteSink + ?Sized>(label: &[u8], raw_sig: &[u8], out:
 /// Canonicalizes and transactionally writes an RFC 9421 §2.5 signature base into `out`,
 /// invoking `resolve_into` to stream each covered component's canonical value directly into the sink.
 ///
-/// Rejects duplicate covered component identifiers per RFC 9421 §2.5.
+/// Rejects duplicate covered component identifiers and `\r` / `\n` in resolved values per RFC 9421 §2.5.
 pub fn encode_signature_base_with<S: ByteSink + ?Sized, F>(components: &[ComponentId<'_>], params: &SignatureParams<'_>, mut resolve_into: F, out: &mut S) -> Result<usize, HttpSigError>
 where
     F: FnMut(&ComponentId<'_>, &mut dyn ByteSink) -> Result<(), HttpSigError>,
@@ -859,7 +1057,12 @@ where
         for c in components {
             c.encode_into(s)?;
             s.try_extend_from_slice(b": ")?;
-            resolve_into(c, s)?;
+            let mut guarded = NoCrLfSink { inner: s, saw_crlf: false };
+            let res = resolve_into(c, &mut guarded);
+            if guarded.saw_crlf {
+                return Err(HttpSigError::InvalidComponent);
+            }
+            res?;
             s.try_push(b'\n')?;
         }
         s.try_extend_from_slice(b"\"@signature-params\": ")?;
@@ -870,8 +1073,8 @@ where
 /// Canonicalizes and transactionally writes an RFC 9421 §2.5 signature base into `out`,
 /// resolving each covered component's canonical value via `resolve`.
 ///
-/// Rejects duplicate covered component identifiers per RFC 9421 §2.5 and returns
-/// [`HttpSigError::MissingComponent`] if `resolve` returns `None`.
+/// Rejects duplicate covered component identifiers and `\r` / `\n` in resolved values per RFC 9421 §2.5,
+/// and returns [`HttpSigError::MissingComponent`] if `resolve` returns `None`.
 #[inline]
 pub fn encode_signature_base<'v, S: ByteSink + ?Sized>(
     components: &[ComponentId<'_>], params: &SignatureParams<'_>, mut resolve: impl FnMut(&ComponentId<'_>) -> Option<&'v [u8]>, out: &mut S,
@@ -881,6 +1084,7 @@ pub fn encode_signature_base<'v, S: ByteSink + ?Sized>(
         params,
         |c, s| {
             let val = resolve(c).ok_or(HttpSigError::MissingComponent)?;
+            ensure!(!contains_crlf(val), HttpSigError::InvalidComponent);
             s.try_extend_from_slice(val)?;
             Ok(())
         },
