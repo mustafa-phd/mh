@@ -7,9 +7,10 @@ pub mod json;
 pub mod mt19937;
 pub mod parity;
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -22,15 +23,24 @@ use marbhttp_header_secure::{SecureConfig, SecureError, SecureOutcome};
 use self::handlers::{DispatchAction, DripPlan};
 
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
+const HEADER_TIMEOUT: Duration = Duration::from_secs(2);
+const BODY_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
 const INITIAL_READ_CAP: usize = 4 * 1024;
+const INITIAL_BODY_CAP: usize = 8 * 1024;
+const BODY_READ_CHUNK: usize = 16 * 1024;
+const MAX_CHUNK_META_BYTES: usize = 256 * 1024;
 const INITIAL_RESP_CAP: usize = 2 * 1024;
 const INITIAL_JSON_CAP: usize = 2 * 1024;
 pub(crate) const MAX_IDLE_BUF_CAP: usize = 16 * 1024;
 const MAX_POOL_BUFS: usize = 8;
 const MAX_POOLED_BUF_CAP: usize = 1024 * 1024;
 const MAX_POOL_SIZE: usize = 128;
+const MAX_CONNS_PER_WORKER: usize = 1024;
+const MAX_CONCURRENT_DRIPS: usize = 64;
+const MAX_DRIP_COALESCE_BYTES: usize = 4096;
 const CONTINUE_100_BYTES: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+const SERVICE_UNAVAILABLE_503: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 19\r\nConnection: close\r\n\r\nService Unavailable";
 
 static LARGE_BUF_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
@@ -98,6 +108,7 @@ pub struct ConnState {
     pub zlib_enc: ZlibEncoder,
     pub brotli_enc: BrotliEncoder,
     pub zstd_enc: ZstdEncoder,
+    pub rng_state: u64,
     cached_date_sec: u64,
     cached_date: [u8; 29],
 }
@@ -121,6 +132,7 @@ impl ConnState {
             zlib_enc: ZlibEncoder::with_level(CompressionLevel::Fast),
             brotli_enc: BrotliEncoder::with_level(CompressionLevel::Fast),
             zstd_enc: ZstdEncoder::with_level(CompressionLevel::Fast),
+            rng_state: mt19937::next_entropy_u64(),
             cached_date_sec: 0,
             cached_date: *b"Thu, 01 Jan 1970 00:00:00 GMT",
         };
@@ -293,11 +305,86 @@ pub fn format_http_date(epoch_secs: u64, out: &mut [u8; 29]) {
     out[25..29].copy_from_slice(b" GMT");
 }
 
-/// Entrypoint for `httpbin_mh`: reads `BIND` (default `127.0.0.1:8080`) and serves forever.
+/// Entrypoint for `httpbin_mh`: reads `BIND` (default `127.0.0.1:8080`) and optional
+/// `--workers <N>` CLI flag or `HTTPBIN_WORKERS` / `WORKERS` env var, then serves forever.
 pub fn run_from_env() -> std::io::Result<()> {
     let bind = std::env::var("BIND").unwrap_or_else(|_| "127.0.0.1:8080".to_owned());
-    let listener = TcpListener::bind(&bind)?;
-    serve_listener(listener, None)
+    let workers = parse_worker_count();
+    if workers <= 1 {
+        let listener = TcpListener::bind(&bind)?;
+        return serve_listener(listener, None);
+    }
+    let addr = bind.to_socket_addrs()?.next().ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "failed to resolve BIND address"))?;
+    serve_multi(addr, workers, None)
+}
+
+fn parse_worker_count() -> usize {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if let Some(val) = arg.strip_prefix("--workers=")
+            && let Ok(n) = val.parse::<usize>()
+        {
+            return n.clamp(1, 32);
+        }
+        if arg == "--workers"
+            && let Some(val) = args.next()
+            && let Ok(n) = val.parse::<usize>()
+        {
+            return n.clamp(1, 32);
+        }
+    }
+    for var in ["HTTPBIN_WORKERS", "WORKERS"] {
+        if let Ok(val) = std::env::var(var)
+            && let Ok(n) = val.parse::<usize>()
+        {
+            return n.clamp(1, 32);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 16)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        1
+    }
+}
+
+/// Serves incoming TCP connections on `addr` across `workers` event-loop threads using
+/// `SO_REUSEPORT` on Linux (falling back to a single listener when `workers <= 1` or on non-Linux).
+pub fn serve_multi(addr: SocketAddr, workers: usize, stop: Option<Arc<AtomicBool>>) -> std::io::Result<()> {
+    let workers = workers.max(1);
+    #[cfg(target_os = "linux")]
+    {
+        if workers == 1 {
+            let listener = TcpListener::bind(addr)?;
+            return serve_listener(listener, stop);
+        }
+        let first = epoll_sys::bind_reuseport_listener(addr)?;
+        let bound_addr = first.local_addr()?;
+        let mut listeners = Vec::with_capacity(workers);
+        listeners.push(first);
+        for _ in 1..workers {
+            listeners.push(epoll_sys::bind_reuseport_listener(bound_addr)?);
+        }
+        let mut handles = Vec::with_capacity(workers - 1);
+        for listener in listeners.drain(1..) {
+            let stop_clone = stop.clone();
+            handles.push(std::thread::spawn(move || serve_listener(listener, stop_clone)));
+        }
+        let primary = listeners.remove(0);
+        let res = serve_listener(primary, stop);
+        for handle in handles {
+            let _ = handle.join();
+        }
+        res
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = workers;
+        let listener = TcpListener::bind(addr)?;
+        serve_listener(listener, stop)
+    }
 }
 
 /// Serves incoming TCP connections on `listener` using a non-blocking event loop
@@ -338,6 +425,7 @@ struct Connection {
     filled: usize,
     phase: ConnPhase,
     last_activity: Instant,
+    phase_started: Instant,
     #[cfg(target_os = "linux")]
     interest: u32,
 }
@@ -351,6 +439,7 @@ impl Connection {
             filled: 0,
             phase: ConnPhase::ReadingHead,
             last_activity: now,
+            phase_started: now,
             #[cfg(target_os = "linux")]
             interest: 0,
         }
@@ -358,7 +447,7 @@ impl Connection {
 
     #[inline]
     fn want_read(&self) -> bool {
-        matches!(self.phase, ConnPhase::ReadingHead | ConnPhase::ReadingBody { .. })
+        matches!(self.phase, ConnPhase::ReadingHead | ConnPhase::ReadingFixedBody { .. } | ConnPhase::ReadingBody { .. })
     }
 
     #[inline]
@@ -371,6 +460,11 @@ impl Connection {
     }
 
     #[inline]
+    fn is_dripping(&self) -> bool {
+        matches!(self.phase, ConnPhase::Dripping { .. })
+    }
+
+    #[inline]
     fn next_deadline(&self) -> Option<Instant> {
         match self.phase {
             ConnPhase::Delayed { ready_at, .. } => Some(ready_at),
@@ -379,12 +473,29 @@ impl Connection {
         }
     }
 
+    #[inline]
+    fn is_timed_out(&self, now: Instant) -> bool {
+        let idle = now.duration_since(self.last_activity);
+        match self.phase {
+            ConnPhase::ReadingHead => {
+                if self.filled > 0 && now.duration_since(self.phase_started) > HEADER_TIMEOUT {
+                    return true;
+                }
+                idle > READ_TIMEOUT
+            }
+            ConnPhase::ReadingFixedBody { .. } | ConnPhase::ReadingBody { .. } => idle > READ_TIMEOUT || now.duration_since(self.phase_started) > BODY_TOTAL_TIMEOUT,
+            ConnPhase::Delayed { .. } => false,
+            ConnPhase::Dripping { write_pos, .. } => write_pos < self.state.resp_buf.len() && idle > READ_TIMEOUT,
+            ConnPhase::SendingContinue { .. } | ConnPhase::Writing { .. } | ConnPhase::ClosingError { .. } => idle > READ_TIMEOUT,
+        }
+    }
+
     fn enter_error(&mut self, status: u16, reason: &str) {
         build_error_response(&mut self.state, status, reason);
         self.phase = ConnPhase::ClosingError { write_pos: 0 };
     }
 
-    fn finish_request(&mut self, keep_alive: bool, total_consumed: usize) -> bool {
+    fn finish_request(&mut self, keep_alive: bool, total_consumed: usize, now: Instant) -> bool {
         if total_consumed < self.filled {
             self.state.read_buf.copy_within(total_consumed..self.filled, 0);
             self.filled -= total_consumed;
@@ -395,13 +506,14 @@ impl Connection {
         self.state.shrink_for_idle(if keep_alive { self.filled } else { 0 });
         if keep_alive {
             self.phase = ConnPhase::ReadingHead;
+            self.phase_started = now;
             true
         } else {
             false
         }
     }
 
-    fn dispatch_ready(&mut self, outcome: &SecureOutcome, head_len: usize, body_wire_len: usize, keep_alive: bool, now: Instant) {
+    fn dispatch_ready(&mut self, outcome: &SecureOutcome, head_len: usize, body_wire_len: usize, keep_alive: bool, now: Instant, allow_drip: bool) {
         let total_consumed = head_len + body_wire_len;
         match handlers::dispatch(&mut self.state, outcome, &self.peer_ip, keep_alive) {
             DispatchAction::Respond { keep_alive: ka } => {
@@ -411,6 +523,10 @@ impl Connection {
                 self.phase = ConnPhase::Delayed { ready_at, keep_alive: ka, total_consumed };
             }
             DispatchAction::Drip(plan) => {
+                if !allow_drip {
+                    self.enter_error(503, "Service Unavailable");
+                    return;
+                }
                 if plan.initial_delay.is_zero() {
                     self.phase = ConnPhase::Dripping { next_at: now, plan, write_pos: 0, head_flushed: false, final_sent: false, total_consumed };
                 } else {
@@ -421,7 +537,7 @@ impl Connection {
     }
 
     /// Drives the connection state machine forward without blocking.
-    fn drive(&mut self, now: Instant) -> DriveStatus {
+    fn drive(&mut self, now: Instant, allow_drip: bool) -> DriveStatus {
         loop {
             let phase = std::mem::replace(&mut self.phase, ConnPhase::ReadingHead);
             match phase {
@@ -439,7 +555,7 @@ impl Connection {
                                     self.phase = ConnPhase::SendingContinue { offset: 0, outcome, head_len, keep_alive };
                                     continue;
                                 }
-                                self.start_body_or_dispatch(outcome, head_len, keep_alive, now);
+                                self.start_body_or_dispatch(outcome, head_len, keep_alive, now, allow_drip);
                                 continue;
                             }
                             Ok(SecureStatus::Partial) => {}
@@ -461,6 +577,9 @@ impl Connection {
                     match self.stream.read(&mut self.state.read_buf[self.filled..]) {
                         Ok(0) => return DriveStatus::Close,
                         Ok(n) => {
+                            if self.filled == 0 {
+                                self.phase_started = now;
+                            }
                             self.filled += n;
                             self.last_activity = now;
                             continue;
@@ -489,17 +608,21 @@ impl Connection {
                             Err(_) => return DriveStatus::Close,
                         }
                     }
-                    self.start_body_or_dispatch(outcome, head_len, keep_alive, now);
+                    self.start_body_or_dispatch(outcome, head_len, keep_alive, now, allow_drip);
                 }
                 ConnPhase::ReadingFixedBody { outcome, head_len, cl, mut got, keep_alive } => {
                     let mut closed = false;
+                    let mut tmp = [0u8; BODY_READ_CHUNK];
                     while got < cl {
-                        match self.stream.read(&mut self.state.body_buf[got..cl]) {
+                        let want = (cl - got).min(tmp.len());
+                        match self.stream.read(&mut tmp[..want]) {
                             Ok(0) => {
                                 closed = true;
                                 break;
                             }
                             Ok(n) => {
+                                grow_body_buf_incremental(&mut self.state.body_buf, n, cl);
+                                self.state.body_buf.extend_from_slice(&tmp[..n]);
                                 got += n;
                                 self.last_activity = now;
                             }
@@ -515,8 +638,8 @@ impl Connection {
                         self.enter_error(400, "Bad Request");
                         continue;
                     }
-                    // All body bytes were read directly into `body_buf`; `read_buf` holds only `head_len`.
-                    self.dispatch_ready(&outcome, head_len, 0, keep_alive, now);
+                    // All body bytes were read incrementally into `body_buf`; `read_buf` holds only `head_len`.
+                    self.dispatch_ready(&outcome, head_len, 0, keep_alive, now, allow_drip);
                     continue;
                 }
                 ConnPhase::ReadingBody { mut decoder, outcome, head_len, mut pos, keep_alive } => {
@@ -552,7 +675,7 @@ impl Connection {
                         continue;
                     }
                     if let Some(wire_len) = done_wire {
-                        self.dispatch_ready(&outcome, head_len, wire_len, keep_alive, now);
+                        self.dispatch_ready(&outcome, head_len, wire_len, keep_alive, now, allow_drip);
                         continue;
                     }
                     // Need more bytes from socket while keeping [0..head_len] intact so RequestN spans stay valid.
@@ -563,12 +686,13 @@ impl Connection {
                             pos = head_len;
                             self.filled = head_len + unparsed;
                         } else {
-                            let new_len = (self.state.read_buf.len() * 2).min(head_len + 256 * 1024);
-                            if new_len <= self.state.read_buf.len() {
-                                self.state.read_buf.resize(self.state.read_buf.len() + 64 * 1024, 0);
-                            } else {
-                                self.state.read_buf.resize(new_len, 0);
+                            let max_len = head_len + MAX_CHUNK_META_BYTES;
+                            if self.state.read_buf.len() >= max_len {
+                                self.enter_error(400, "Bad Request");
+                                continue;
                             }
+                            let new_len = (self.state.read_buf.len() * 2).min(max_len);
+                            self.state.read_buf.resize(new_len, 0);
                         }
                     }
                     match self.stream.read(&mut self.state.read_buf[self.filled..]) {
@@ -632,7 +756,7 @@ impl Connection {
                         next_at = now;
                     }
                     if final_sent {
-                        if !self.finish_request(plan.keep_alive, total_consumed) {
+                        if !self.finish_request(plan.keep_alive, total_consumed, now) {
                             return DriveStatus::Close;
                         }
                         continue;
@@ -646,7 +770,7 @@ impl Connection {
                             self.phase = ConnPhase::Dripping { next_at, plan, write_pos, head_flushed, final_sent, total_consumed };
                             continue;
                         }
-                        if !self.finish_request(plan.keep_alive, total_consumed) {
+                        if !self.finish_request(plan.keep_alive, total_consumed, now) {
                             return DriveStatus::Close;
                         }
                         continue;
@@ -655,16 +779,35 @@ impl Connection {
                         self.phase = ConnPhase::Dripping { next_at, plan, write_pos, head_flushed, final_sent, total_consumed };
                         return DriveStatus::WaitIo;
                     }
+                    // Coalesce bytes already due by `now` (up to MAX_DRIP_COALESCE_BYTES) so sub-millisecond
+                    // pauses never busy-spin 1-byte write syscalls.
+                    let pause_ns = plan.pause.as_nanos();
+                    let due = match now.duration_since(next_at).as_nanos().checked_div(pause_ns) {
+                        Some(q) => {
+                            let extra = q.min(MAX_DRIP_COALESCE_BYTES as u128) as usize;
+                            (1 + extra).min(plan.remaining).min(MAX_DRIP_COALESCE_BYTES)
+                        }
+                        None => plan.remaining.min(MAX_DRIP_COALESCE_BYTES),
+                    };
                     self.state.resp_buf.clear();
                     write_pos = 0;
                     if plan.chunked {
-                        self.state.resp_buf.extend_from_slice(b"1\r\n*\r\n");
+                        if due == 1 {
+                            self.state.resp_buf.extend_from_slice(b"1\r\n*\r\n");
+                        } else {
+                            let _ = write!(self.state.resp_buf, "{due:x}\r\n");
+                            let base = self.state.resp_buf.len();
+                            self.state.resp_buf.resize(base + due, b'*');
+                            self.state.resp_buf.extend_from_slice(b"\r\n");
+                        }
                     } else {
-                        self.state.resp_buf.push(b'*');
+                        self.state.resp_buf.resize(due, b'*');
                     }
-                    plan.remaining -= 1;
+                    plan.remaining -= due;
                     if plan.remaining > 0 {
-                        next_at = now + plan.pause;
+                        let step = plan.pause.saturating_mul(due as u32);
+                        let scheduled = next_at + step;
+                        next_at = if scheduled <= now { now + plan.pause } else { scheduled };
                     } else {
                         next_at = now;
                     }
@@ -687,7 +830,7 @@ impl Connection {
                             Err(_) => return DriveStatus::Close,
                         }
                     }
-                    if !self.finish_request(keep_alive, total_consumed) {
+                    if !self.finish_request(keep_alive, total_consumed, now) {
                         return DriveStatus::Close;
                     }
                     if self.filled > 0 {
@@ -718,19 +861,19 @@ impl Connection {
         }
     }
 
-    fn start_body_or_dispatch(&mut self, outcome: SecureOutcome, head_len: usize, keep_alive: bool, now: Instant) {
+    fn start_body_or_dispatch(&mut self, outcome: SecureOutcome, head_len: usize, keep_alive: bool, now: Instant, allow_drip: bool) {
         self.state.body_buf.clear();
         if outcome.content_length.is_none() && !outcome.is_chunked {
-            self.dispatch_ready(&outcome, head_len, 0, keep_alive, now);
+            self.dispatch_ready(&outcome, head_len, 0, keep_alive, now, allow_drip);
             return;
         }
-        // Fast path for Content-Length bodies: read directly into `body_buf` without
-        // bounce copies through `read_buf`, keeping `read_buf[..head_len]` intact for `RequestN` spans.
+        // Fast path for Content-Length bodies: never eagerly allocate `cl` bytes before body bytes
+        // arrive; grow `body_buf` incrementally as TCP segments are actually received.
         if !outcome.is_chunked
             && let Some(cl_u64) = outcome.content_length
         {
             if cl_u64 == 0 {
-                self.dispatch_ready(&outcome, head_len, 0, keep_alive, now);
+                self.dispatch_ready(&outcome, head_len, 0, keep_alive, now, allow_drip);
                 return;
             }
             if cl_u64 > MAX_BODY_BYTES {
@@ -738,25 +881,19 @@ impl Connection {
                 return;
             }
             let cl = cl_u64 as usize;
-            if cl > self.state.body_buf.capacity() {
-                if cl > MAX_IDLE_BUF_CAP {
-                    let old = std::mem::replace(&mut self.state.body_buf, take_large_buf(cl));
-                    return_large_buf(old);
-                } else {
-                    self.state.body_buf.reserve(cl);
-                }
-            }
             let avail = self.filled - head_len;
             if avail >= cl {
+                grow_body_buf_incremental(&mut self.state.body_buf, cl, cl);
                 self.state.body_buf.extend_from_slice(&self.state.read_buf[head_len..head_len + cl]);
-                self.dispatch_ready(&outcome, head_len, cl, keep_alive, now);
+                self.dispatch_ready(&outcome, head_len, cl, keep_alive, now, allow_drip);
                 return;
             }
-            self.state.body_buf.resize(cl, 0);
             if avail > 0 {
-                self.state.body_buf[..avail].copy_from_slice(&self.state.read_buf[head_len..self.filled]);
+                grow_body_buf_incremental(&mut self.state.body_buf, avail, cl);
+                self.state.body_buf.extend_from_slice(&self.state.read_buf[head_len..self.filled]);
                 self.filled = head_len;
             }
+            self.phase_started = now;
             self.phase = ConnPhase::ReadingFixedBody { outcome, head_len, cl, got: avail, keep_alive };
             return;
         }
@@ -772,10 +909,30 @@ impl Connection {
             }
         };
         if let Some(cl) = outcome.content_length {
-            let cap = (cl as usize).min(MAX_IDLE_BUF_CAP);
+            let cap = (cl as usize).min(INITIAL_BODY_CAP);
             self.state.body_buf.reserve(cap);
         }
+        self.phase_started = now;
         self.phase = ConnPhase::ReadingBody { decoder, outcome, head_len, pos: head_len, keep_alive };
+    }
+}
+
+/// Incrementally grows `body_buf` to hold `additional` newly-arrived bytes without ever
+/// pre-allocating an unreceived `Content-Length` payload.
+#[inline]
+fn grow_body_buf_incremental(body_buf: &mut Vec<u8>, additional: usize, max_len: usize) {
+    let needed = body_buf.len().saturating_add(additional);
+    if needed <= body_buf.capacity() {
+        return;
+    }
+    let target = needed.next_power_of_two().max(INITIAL_BODY_CAP).min(max_len).max(needed);
+    if body_buf.capacity() <= MAX_IDLE_BUF_CAP && target > MAX_IDLE_BUF_CAP && target <= MAX_POOLED_BUF_CAP {
+        let mut pooled = take_large_buf(target);
+        pooled.extend_from_slice(body_buf);
+        let old = std::mem::replace(body_buf, pooled);
+        return_large_buf(old);
+    } else {
+        body_buf.reserve(target - body_buf.len());
     }
 }
 
@@ -799,10 +956,100 @@ fn build_error_response(state: &mut ConnState, status: u16, reason: &str) {
     );
 }
 
+/// O(1) indexed generational slab keyed by packed `u64` tokens stored in `epoll_event.data`.
+/// Token encoding: `(generation << 32) | (slot_index + 1)`, reserving `0` for `LISTENER_TOKEN`.
+struct ConnSlab<T> {
+    slots: Vec<SlabSlot<T>>,
+    free: Vec<u32>,
+    active: usize,
+}
+
+struct SlabSlot<T> {
+    generation: u32,
+    item: Option<T>,
+}
+
+impl<T> ConnSlab<T> {
+    fn with_capacity(cap: usize) -> Self {
+        Self { slots: Vec::with_capacity(cap), free: Vec::with_capacity(cap), active: 0 }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.active
+    }
+
+    #[inline]
+    fn encode(idx: usize, generation: u32) -> u64 {
+        (u64::from(generation) << 32) | ((idx as u64) + 1)
+    }
+
+    #[inline]
+    fn decode(token: u64) -> Option<(usize, u32)> {
+        let low = (token & 0xffff_ffff) as u32;
+        if low == 0 {
+            return None;
+        }
+        Some(((low - 1) as usize, (token >> 32) as u32))
+    }
+
+    #[inline]
+    fn insert(&mut self, item: T) -> u64 {
+        self.active += 1;
+        if let Some(idx_u32) = self.free.pop() {
+            let idx = idx_u32 as usize;
+            let slot = &mut self.slots[idx];
+            slot.item = Some(item);
+            Self::encode(idx, slot.generation)
+        } else {
+            let idx = self.slots.len();
+            self.slots.push(SlabSlot { generation: 0, item: Some(item) });
+            Self::encode(idx, 0)
+        }
+    }
+
+    #[inline]
+    fn get(&self, token: u64) -> Option<&T> {
+        let (idx, generation) = Self::decode(token)?;
+        let slot = self.slots.get(idx)?;
+        if slot.generation == generation {
+            slot.item.as_ref()
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self, token: u64) -> Option<&mut T> {
+        let (idx, generation) = Self::decode(token)?;
+        let slot = self.slots.get_mut(idx)?;
+        if slot.generation == generation {
+            slot.item.as_mut()
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, token: u64) -> Option<T> {
+        let (idx, generation) = Self::decode(token)?;
+        let slot = self.slots.get_mut(idx)?;
+        if slot.generation != generation {
+            return None;
+        }
+        let item = slot.item.take()?;
+        slot.generation = slot.generation.wrapping_add(1);
+        self.free.push(idx as u32);
+        self.active -= 1;
+        Some(item)
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod epoll_sys {
     use std::io;
-    use std::os::fd::RawFd;
+    use std::net::{SocketAddr, TcpListener};
+    use std::os::fd::{FromRawFd, RawFd};
 
     pub const EPOLL_CLOEXEC: i32 = 0x80000;
     pub const EPOLL_CTL_ADD: i32 = 1;
@@ -814,6 +1061,32 @@ mod epoll_sys {
     pub const EPOLLERR: u32 = 0x008;
     pub const EPOLLHUP: u32 = 0x010;
     pub const EPOLLRDHUP: u32 = 0x2000;
+
+    const AF_INET: i32 = 2;
+    const AF_INET6: i32 = 10;
+    const SOCK_STREAM: i32 = 1;
+    const SOCK_CLOEXEC: i32 = 0x80000;
+    const SOL_SOCKET: i32 = 1;
+    const SO_REUSEADDR: i32 = 2;
+    const SO_REUSEPORT: i32 = 15;
+    const LISTEN_BACKLOG: i32 = 1024;
+
+    #[repr(C)]
+    struct SockAddrIn {
+        sin_family: u16,
+        sin_port: u16,
+        sin_addr: u32,
+        sin_zero: [u8; 8],
+    }
+
+    #[repr(C)]
+    struct SockAddrIn6 {
+        sin6_family: u16,
+        sin6_port: u16,
+        sin6_flowinfo: u32,
+        sin6_addr: [u8; 16],
+        sin6_scope_id: u32,
+    }
 
     #[cfg_attr(target_arch = "x86_64", repr(C, packed))]
     #[cfg_attr(not(target_arch = "x86_64"), repr(C))]
@@ -827,7 +1100,68 @@ mod epoll_sys {
         fn epoll_create1(flags: i32) -> i32;
         fn epoll_ctl(epfd: i32, op: i32, fd: i32, event: *mut EpollEvent) -> i32;
         fn epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeout: i32) -> i32;
+        fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
+        fn setsockopt(fd: i32, level: i32, optname: i32, optval: *const std::ffi::c_void, optlen: u32) -> i32;
+        fn bind(fd: i32, addr: *const std::ffi::c_void, addrlen: u32) -> i32;
+        fn listen(fd: i32, backlog: i32) -> i32;
         fn close(fd: i32) -> i32;
+    }
+
+    /// Binds a TCP listener with `SO_REUSEADDR` and `SO_REUSEPORT` for multi-worker epoll scaling.
+    pub fn bind_reuseport_listener(addr: SocketAddr) -> io::Result<TcpListener> {
+        let domain = match addr {
+            SocketAddr::V4(_) => AF_INET,
+            SocketAddr::V6(_) => AF_INET6,
+        };
+        // SAFETY: `socket` takes integer constants (`AF_INET`/`AF_INET6`, `SOCK_STREAM | SOCK_CLOEXEC`, 0)
+        // with no pointer arguments; a non-negative return value is a newly created owned socket fd.
+        let fd = unsafe { socket(domain, SOCK_STREAM | SOCK_CLOEXEC, 0) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let one: i32 = 1;
+        for opt in [SO_REUSEADDR, SO_REUSEPORT] {
+            // SAFETY: `fd` is a valid open socket fd; `&one` points to an initialized `i32` of size 4
+            // valid for the duration of the `setsockopt` call.
+            let rc = unsafe { setsockopt(fd, SOL_SOCKET, opt, (&raw const one).cast(), std::mem::size_of::<i32>() as u32) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                // SAFETY: `fd` is uniquely owned here and not yet transferred to `TcpListener`; close once on error.
+                let _ = unsafe { close(fd) };
+                return Err(err);
+            }
+        }
+        let bind_rc = match addr {
+            SocketAddr::V4(v4) => {
+                let sa = SockAddrIn { sin_family: AF_INET as u16, sin_port: v4.port().to_be(), sin_addr: u32::from_ne_bytes(v4.ip().octets()), sin_zero: [0u8; 8] };
+                // SAFETY: `fd` is a valid open IPv4 socket fd; `&sa` is an initialized `sockaddr_in`
+                // with exact byte size `size_of::<SockAddrIn>()` valid for the duration of `bind`.
+                unsafe { bind(fd, (&raw const sa).cast(), std::mem::size_of::<SockAddrIn>() as u32) }
+            }
+            SocketAddr::V6(v6) => {
+                let sa = SockAddrIn6 { sin6_family: AF_INET6 as u16, sin6_port: v6.port().to_be(), sin6_flowinfo: v6.flowinfo().to_be(), sin6_addr: v6.ip().octets(), sin6_scope_id: v6.scope_id() };
+                // SAFETY: `fd` is a valid open IPv6 socket fd; `&sa` is an initialized `sockaddr_in6`
+                // with exact byte size `size_of::<SockAddrIn6>()` valid for the duration of `bind`.
+                unsafe { bind(fd, (&raw const sa).cast(), std::mem::size_of::<SockAddrIn6>() as u32) }
+            }
+        };
+        if bind_rc < 0 {
+            let err = io::Error::last_os_error();
+            // SAFETY: `fd` is uniquely owned here and not yet transferred to `TcpListener`; close once on error.
+            let _ = unsafe { close(fd) };
+            return Err(err);
+        }
+        // SAFETY: `fd` is a valid bound TCP socket fd; `listen` takes only integer arguments.
+        let listen_rc = unsafe { listen(fd, LISTEN_BACKLOG) };
+        if listen_rc < 0 {
+            let err = io::Error::last_os_error();
+            // SAFETY: `fd` is uniquely owned here and not yet transferred to `TcpListener`; close once on error.
+            let _ = unsafe { close(fd) };
+            return Err(err);
+        }
+        // SAFETY: `fd` is a valid, bound, listening TCP socket fd uniquely owned by this function;
+        // ownership is transferred exactly once to `TcpListener`.
+        Ok(unsafe { TcpListener::from_raw_fd(fd) })
     }
 
     pub struct Epoll {
@@ -920,11 +1254,11 @@ fn serve_epoll(listener: TcpListener, stop: Option<Arc<AtomicBool>>) -> std::io:
     epoll.add(listener.as_raw_fd(), EPOLLIN, LISTENER_TOKEN)?;
 
     let mut pool = ConnStatePool::default();
-    let mut conns: HashMap<u64, Connection> = HashMap::with_capacity(64);
-    let mut next_token: u64 = 1;
+    let mut conns: ConnSlab<Connection> = ConnSlab::with_capacity(64);
+    let mut timer_heap: BinaryHeap<Reverse<(Instant, u64)>> = BinaryHeap::with_capacity(32);
+    let mut active_drips: usize = 0;
     let mut events = [EpollEvent { events: 0, data: 0 }; 256];
     let mut last_sweep = Instant::now();
-    let mut ready_timers: Vec<u64> = Vec::with_capacity(16);
     let mut expired_conns: Vec<u64> = Vec::with_capacity(16);
 
     loop {
@@ -935,15 +1269,21 @@ fn serve_epoll(listener: TcpListener, stop: Option<Arc<AtomicBool>>) -> std::io:
         let now = Instant::now();
         let max_wait_ms: i32 = if stop.is_some() { 5 } else { 50 };
         let mut timeout_ms = max_wait_ms;
-        for conn in conns.values() {
-            if let Some(dl) = conn.next_deadline() {
-                if dl <= now {
-                    timeout_ms = 0;
-                    break;
-                }
+
+        // O(1) amortized next-deadline lookup via min-heap (zero scan when no timers are active).
+        while let Some(&Reverse((dl, tok))) = timer_heap.peek() {
+            let valid = conns.get(tok).is_some_and(|c| c.next_deadline() == Some(dl));
+            if !valid {
+                timer_heap.pop();
+                continue;
+            }
+            if dl <= now {
+                timeout_ms = 0;
+            } else {
                 let rem_ms = dl.duration_since(now).as_millis().min(max_wait_ms as u128) as i32;
                 timeout_ms = timeout_ms.min(rem_ms.max(1));
             }
+            break;
         }
 
         let n = epoll.wait(&mut events, timeout_ms)?;
@@ -955,22 +1295,33 @@ fn serve_epoll(listener: TcpListener, stop: Option<Arc<AtomicBool>>) -> std::io:
             if token == LISTENER_TOKEN {
                 loop {
                     match listener.accept() {
-                        Ok((stream, peer)) => {
+                        Ok((mut stream, peer)) => {
                             let _ = stream.set_nonblocking(true);
+                            if conns.len() >= MAX_CONNS_PER_WORKER {
+                                let _ = stream.write(SERVICE_UNAVAILABLE_503);
+                                continue;
+                            }
                             let _ = stream.set_nodelay(true);
                             let raw_fd = stream.as_raw_fd();
-                            let tok = next_token;
-                            next_token = next_token.wrapping_add(1).max(1);
                             let mut conn = Connection::new(stream, peer, pool.acquire(), now);
-                            if conn.drive(now) == DriveStatus::Close {
+                            let status = conn.drive(now, active_drips < MAX_CONCURRENT_DRIPS);
+                            if status == DriveStatus::Close {
                                 pool.release(conn.state);
                                 continue;
                             }
+                            let is_drip = conn.is_dripping();
+                            let dl = conn.next_deadline();
                             let interest = compute_interest(&conn);
                             conn.interest = interest;
+                            let tok = conns.insert(conn);
                             if epoll.add(raw_fd, interest, tok).is_ok() {
-                                conns.insert(tok, conn);
-                            } else {
+                                if is_drip {
+                                    active_drips += 1;
+                                }
+                                if let Some(deadline) = dl {
+                                    timer_heap.push(Reverse((deadline, tok)));
+                                }
+                            } else if let Some(conn) = conns.remove(tok) {
                                 pool.release(conn.state);
                             }
                         }
@@ -983,10 +1334,23 @@ fn serve_epoll(listener: TcpListener, stop: Option<Arc<AtomicBool>>) -> std::io:
             }
 
             let mut remove = false;
-            if let Some(conn) = conns.get_mut(&token) {
-                if (ev_mask & EPOLLERR) != 0 || ((ev_mask & EPOLLHUP) != 0 && !conn.want_read()) || conn.drive(now) == DriveStatus::Close {
+            if let Some(conn) = conns.get_mut(token) {
+                let was_drip = conn.is_dripping();
+                let prev_dl = conn.next_deadline();
+                if (ev_mask & EPOLLERR) != 0 || ((ev_mask & EPOLLHUP) != 0 && !conn.want_read()) || conn.drive(now, active_drips < MAX_CONCURRENT_DRIPS) == DriveStatus::Close {
                     remove = true;
                 } else {
+                    let is_drip = conn.is_dripping();
+                    if !was_drip && is_drip {
+                        active_drips += 1;
+                    } else if was_drip && !is_drip {
+                        active_drips = active_drips.saturating_sub(1);
+                    }
+                    if let Some(dl) = conn.next_deadline()
+                        && Some(dl) != prev_dl
+                    {
+                        timer_heap.push(Reverse((dl, token)));
+                    }
                     let desired = compute_interest(conn);
                     if desired != conn.interest {
                         if epoll.modify(conn.stream.as_raw_fd(), desired, token).is_ok() {
@@ -997,25 +1361,39 @@ fn serve_epoll(listener: TcpListener, stop: Option<Arc<AtomicBool>>) -> std::io:
                     }
                 }
             }
-            if remove && let Some(conn) = conns.remove(&token) {
+            if remove && let Some(conn) = conns.remove(token) {
+                if conn.is_dripping() {
+                    active_drips = active_drips.saturating_sub(1);
+                }
                 epoll.del(conn.stream.as_raw_fd());
                 pool.release(conn.state);
             }
         }
 
-        // Drive any timer-scheduled connections (/delay, /drip) whose deadlines arrived.
-        ready_timers.clear();
-        for (&tok, conn) in &conns {
-            if conn.next_deadline().is_some_and(|dl| dl <= now) {
-                ready_timers.push(tok);
+        // Drive due timer-scheduled connections (/delay, /drip) in O(k log T).
+        while let Some(&Reverse((dl, tok))) = timer_heap.peek() {
+            if dl > now {
+                break;
             }
-        }
-        for tok in ready_timers.drain(..) {
+            timer_heap.pop();
             let mut remove = false;
-            if let Some(conn) = conns.get_mut(&tok) {
-                if conn.drive(now) == DriveStatus::Close {
+            if let Some(conn) = conns.get_mut(tok) {
+                if conn.next_deadline() != Some(dl) {
+                    continue;
+                }
+                let was_drip = conn.is_dripping();
+                if conn.drive(now, active_drips < MAX_CONCURRENT_DRIPS) == DriveStatus::Close {
                     remove = true;
                 } else {
+                    let is_drip = conn.is_dripping();
+                    if !was_drip && is_drip {
+                        active_drips += 1;
+                    } else if was_drip && !is_drip {
+                        active_drips = active_drips.saturating_sub(1);
+                    }
+                    if let Some(next_dl) = conn.next_deadline() {
+                        timer_heap.push(Reverse((next_dl, tok)));
+                    }
                     let desired = compute_interest(conn);
                     if desired != conn.interest {
                         if epoll.modify(conn.stream.as_raw_fd(), desired, tok).is_ok() {
@@ -1026,23 +1404,31 @@ fn serve_epoll(listener: TcpListener, stop: Option<Arc<AtomicBool>>) -> std::io:
                     }
                 }
             }
-            if remove && let Some(conn) = conns.remove(&tok) {
+            if remove && let Some(conn) = conns.remove(tok) {
+                if conn.is_dripping() {
+                    active_drips = active_drips.saturating_sub(1);
+                }
                 epoll.del(conn.stream.as_raw_fd());
                 pool.release(conn.state);
             }
         }
 
-        // Periodically sweep idle connections exceeding READ_TIMEOUT.
-        if now.duration_since(last_sweep) >= Duration::from_millis(250) {
+        // Periodically sweep idle / header-timeout / body-timeout connections.
+        if conns.len() > 0 && now.duration_since(last_sweep) >= Duration::from_millis(250) {
             last_sweep = now;
             expired_conns.clear();
-            for (&tok, conn) in &conns {
-                if conn.next_deadline().is_none() && now.duration_since(conn.last_activity) > READ_TIMEOUT {
-                    expired_conns.push(tok);
+            for (idx, slot) in conns.slots.iter().enumerate() {
+                if let Some(ref conn) = slot.item
+                    && conn.is_timed_out(now)
+                {
+                    expired_conns.push(ConnSlab::<Connection>::encode(idx, slot.generation));
                 }
             }
             for tok in expired_conns.drain(..) {
-                if let Some(conn) = conns.remove(&tok) {
+                if let Some(conn) = conns.remove(tok) {
+                    if conn.is_dripping() {
+                        active_drips = active_drips.saturating_sub(1);
+                    }
                     epoll.del(conn.stream.as_raw_fd());
                     pool.release(conn.state);
                 }
@@ -1066,9 +1452,9 @@ fn serve_epoll(listener: TcpListener, stop: Option<Arc<AtomicBool>>) -> std::io:
 #[cfg(not(target_os = "linux"))]
 fn serve_poll_fallback(listener: TcpListener, stop: Option<Arc<AtomicBool>>) -> std::io::Result<()> {
     let mut pool = ConnStatePool::default();
-    let mut conns: HashMap<u64, Connection> = HashMap::with_capacity(64);
-    let mut next_token: u64 = 1;
-    let mut keys: Vec<u64> = Vec::with_capacity(64);
+    let mut conns: ConnSlab<Connection> = ConnSlab::with_capacity(64);
+    let mut active_drips: usize = 0;
+    let mut tokens: Vec<u64> = Vec::with_capacity(64);
 
     loop {
         if stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)) {
@@ -1078,30 +1464,47 @@ fn serve_poll_fallback(listener: TcpListener, stop: Option<Arc<AtomicBool>>) -> 
         let mut did_work = false;
         loop {
             match listener.accept() {
-                Ok((stream, peer)) => {
+                Ok((mut stream, peer)) => {
                     did_work = true;
                     let _ = stream.set_nonblocking(true);
+                    if conns.len() >= MAX_CONNS_PER_WORKER {
+                        let _ = stream.write(SERVICE_UNAVAILABLE_503);
+                        continue;
+                    }
                     let _ = stream.set_nodelay(true);
-                    let tok = next_token;
-                    next_token = next_token.wrapping_add(1).max(1);
                     let conn = Connection::new(stream, peer, pool.acquire(), now);
-                    conns.insert(tok, conn);
+                    conns.insert(conn);
                 }
                 Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }
         }
-        keys.clear();
-        keys.extend(conns.keys().copied());
-        for tok in keys.drain(..) {
+        tokens.clear();
+        for (idx, slot) in conns.slots.iter().enumerate() {
+            if slot.item.is_some() {
+                tokens.push(ConnSlab::<Connection>::encode(idx, slot.generation));
+            }
+        }
+        for tok in tokens.drain(..) {
             let mut remove = false;
-            if let Some(conn) = conns.get_mut(&tok) {
-                if conn.drive(now) == DriveStatus::Close || (conn.next_deadline().is_none() && now.duration_since(conn.last_activity) > READ_TIMEOUT) {
+            if let Some(conn) = conns.get_mut(tok) {
+                let was_drip = conn.is_dripping();
+                if conn.drive(now, active_drips < MAX_CONCURRENT_DRIPS) == DriveStatus::Close || conn.is_timed_out(now) {
                     remove = true;
+                } else {
+                    let is_drip = conn.is_dripping();
+                    if !was_drip && is_drip {
+                        active_drips += 1;
+                    } else if was_drip && !is_drip {
+                        active_drips = active_drips.saturating_sub(1);
+                    }
                 }
             }
-            if remove && let Some(conn) = conns.remove(&tok) {
+            if remove && let Some(conn) = conns.remove(tok) {
+                if conn.is_dripping() {
+                    active_drips = active_drips.saturating_sub(1);
+                }
                 pool.release(conn.state);
                 did_work = true;
             }
@@ -1109,5 +1512,158 @@ fn serve_poll_fallback(listener: TcpListener, stop: Option<Arc<AtomicBool>>) -> 
         if !did_work {
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spawn_test_server() -> (SocketAddr, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+        let addr = listener.local_addr().expect("local_addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let _ = serve_listener(listener, Some(stop_bg));
+        });
+        (addr, stop, handle)
+    }
+
+    fn read_response_all(stream: &mut TcpStream) -> Vec<u8> {
+        let mut out = Vec::new();
+        let _ = stream.read_to_end(&mut out);
+        out
+    }
+
+    #[test]
+    fn conn_slab_o1_lookup_and_generation_safety() {
+        let mut slab = ConnSlab::with_capacity(4);
+        let t1 = slab.insert(10u32);
+        let t2 = slab.insert(20u32);
+        assert_eq!(slab.len(), 2);
+        assert_eq!(slab.get(t1), Some(&10));
+        assert_eq!(slab.get(t2), Some(&20));
+        assert_eq!(slab.remove(t1), Some(10));
+        assert_eq!(slab.get(t1), None);
+        let t3 = slab.insert(30u32);
+        assert_ne!(t1, t3, "recycled slot must bump generation");
+        assert_eq!(slab.get(t1), None, "stale token must not alias recycled slot");
+        assert_eq!(slab.get(t3), Some(&30));
+        assert_eq!(slab.len(), 2);
+    }
+
+    #[test]
+    fn split_packet_64kb_post_does_not_stall() {
+        let (addr, stop, handle) = spawn_test_server();
+        let body = vec![b'a'; 64 * 1024];
+        let head = format!("POST /post HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+
+        let t0 = Instant::now();
+        let mut stream = TcpStream::connect(addr).expect("connect");
+        stream.set_nodelay(true).expect("nodelay");
+        stream.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
+        // Send headers first, pause briefly so server enters ReadingFixedBody and waits in epoll,
+        // then stream the 64 KiB body in split segments.
+        stream.write_all(head.as_bytes()).expect("write head");
+        std::thread::sleep(Duration::from_millis(15));
+        for chunk in body.chunks(8192) {
+            stream.write_all(chunk).expect("write body chunk");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let resp = read_response_all(&mut stream);
+        let elapsed = t0.elapsed();
+
+        stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(addr);
+        let _ = handle.join();
+
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "unexpected response: {}", &text[..text.len().min(200)]);
+        assert!(elapsed < Duration::from_millis(800), "split-packet 64 KiB POST stalled: {elapsed:?}");
+    }
+
+    #[test]
+    fn header_only_64mb_post_does_not_eagerly_allocate() {
+        let mut state = ConnState::new();
+        let req = b"POST /post HTTP/1.1\r\nHost: localhost\r\nContent-Length: 67108864\r\n\r\n";
+        state.read_buf[..req.len()].copy_from_slice(req);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let client = TcpStream::connect(addr).expect("connect");
+        let (server_stream, peer) = listener.accept().expect("accept");
+        server_stream.set_nonblocking(true).expect("nonblocking");
+        let now = Instant::now();
+        let mut conn = Connection::new(server_stream, peer, state, now);
+        conn.filled = req.len();
+        let status = conn.drive(now, true);
+        assert!(status == DriveStatus::WaitIo);
+        assert!(conn.want_read(), "ReadingFixedBody must want_read for epoll");
+        assert_eq!(conn.state.body_buf.len(), 0);
+        assert!(conn.state.body_buf.capacity() <= INITIAL_BODY_CAP, "body_buf eagerly allocated {} bytes", conn.state.body_buf.capacity());
+        drop(client);
+    }
+
+    #[test]
+    fn drip_caps_enforced_in_server_timing() {
+        let (addr, stop, handle) = spawn_test_server();
+        let mut stream = TcpStream::connect(addr).expect("connect");
+        stream.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
+        // Request huge duration/delay/numbytes with HEAD so response is immediate after delay check;
+        // verify Server-Timing reflects capped values (<= 10000 ms each) and Content-Length <= 65536.
+        stream.write_all(b"HEAD /drip?duration=999999&delay=0&numbytes=99999999 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").expect("write");
+        let resp = read_response_all(&mut stream);
+
+        stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(addr);
+        let _ = handle.join();
+
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "resp={text}");
+        assert!(text.contains("Content-Length: 65536\r\n"), "numbytes should be capped at 65536: {text}");
+        assert!(text.contains("write_duration;dur=10000.00"), "duration should be capped at 10s: {text}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn multi_worker_reuseport_serves_concurrent_requests() {
+        let probe = epoll_sys::bind_reuseport_listener("127.0.0.1:0".parse().expect("addr")).expect("bind reuseport");
+        let addr = probe.local_addr().expect("local_addr");
+        drop(probe);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            let _ = serve_multi(addr, 2, Some(stop_bg));
+        });
+        // Wait briefly for listeners to bind.
+        let mut ready = false;
+        for _ in 0..50 {
+            if TcpStream::connect(addr).is_ok() {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(ready, "serve_multi did not become ready");
+
+        let mut clients = Vec::new();
+        for _ in 0..8 {
+            clients.push(std::thread::spawn(move || {
+                let mut s = TcpStream::connect(addr).expect("connect");
+                s.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
+                s.write_all(b"GET /bytes/4096 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").expect("write");
+                let resp = read_response_all(&mut s);
+                assert!(resp.starts_with(b"HTTP/1.1 200 OK\r\n"));
+                let head_end = resp.windows(4).position(|w| w == b"\r\n\r\n").expect("head end") + 4;
+                assert_eq!(resp.len() - head_end, 4096);
+            }));
+        }
+        for c in clients {
+            c.join().expect("client join");
+        }
+        stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(addr);
+        let _ = srv.join();
     }
 }

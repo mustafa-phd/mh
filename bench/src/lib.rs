@@ -483,6 +483,12 @@ pub fn take_flag_val<'a>(args: &'a [String], i: &mut usize, fl: &str, inl: Optio
     ensure!(!v.is_empty(), "{fl} cannot be empty");
     Ok(v)
 }
+pub fn parse_usize_flag(args: &[String], i: &mut usize, fl: &str, inl: Option<&str>, min: usize) -> Result<usize, String> {
+    let raw = take_flag_val(args, i, fl, inl)?;
+    let n = raw.parse::<usize>().map_err(|_| format!("invalid {fl} value '{raw}'"))?;
+    ensure!(n >= min, "{fl} must be >= {min}");
+    Ok(n)
+}
 pub fn parse_flags<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I, mut on_flag: impl FnMut(&[String], &mut usize, &str, Option<&str>) -> Result<(), String>) -> Result<(), String> {
     let (args, mut i): (Vec<String>, usize) = (args.into_iter().map(|s| s.as_ref().to_string()).collect(), 0);
     while i < args.len() {
@@ -756,19 +762,19 @@ pub fn format_json(r: &BenchReport) -> Result<String, String> {
     ensure!(!r.binary.is_empty(), "empty binary");
     let (mut seen, mut o) = (HashSet::with_capacity(r.results.len()), String::with_capacity(128 + r.results.len() * 96));
     o.push_str("{\n  \"binary\": ");
-    push_jstr(&mut o, &r.binary);
+    push_json_str(&mut o, &r.binary);
     let _ = write!(o, ",\n  \"schema_version\": {},\n  \"results\": [", r.schema_version);
     for (i, e) in r.results.iter().enumerate() {
         ensure!(!e.key.is_empty() && seen.insert(e.key.as_str()), "bad/dup key '{}'", e.key);
         ensure!(e.ns_per_iter.is_finite() && e.ns_per_iter >= 0.0, "bad ns '{}'", e.key);
         o.push_str(if i == 0 { "\n    {\n      \"key\": " } else { ",\n    {\n      \"key\": " });
-        push_jstr(&mut o, &e.key);
+        push_json_str(&mut o, &e.key);
         let _ = write!(o, ",\n      \"payload_bytes\": {},\n      \"ns_per_iter\": {:.3},\n      \"role\": \"{}\"\n    }}", e.payload_bytes, e.ns_per_iter, e.role.as_str());
     }
     o.push_str(if r.results.is_empty() { "]\n}\n" } else { "\n  ]\n}\n" });
     Ok(o)
 }
-fn push_jstr(o: &mut String, s: &str) {
+pub fn push_json_str(o: &mut String, s: &str) {
     o.push('"');
     for c in s.chars() {
         if let Some(k) = (c as u32 <= 0x7f).then(|| b"\"\\\x08\x0c\n\r\t".iter().position(|&x| x == c as u8)).flatten() {
@@ -924,6 +930,67 @@ pub fn parse_json_value(input: &str) -> Result<JVal, String> {
     p.ws();
     ensure!(p.0.is_empty(), "trailing");
     Ok(v)
+}
+pub fn parse_json_bytes(raw: &[u8]) -> Result<JVal, String> {
+    parse_json_value(std::str::from_utf8(raw).map_err(|_| "utf8")?)
+}
+pub fn read_rss_kib() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:")
+                    && let Ok(kib) = rest.split_whitespace().next().unwrap_or("0").parse::<u64>()
+                {
+                    return kib;
+                }
+            }
+        }
+        0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+pub fn read_pss_kib() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(rollup) = std::fs::read_to_string("/proc/self/smaps_rollup") {
+            for line in rollup.lines() {
+                if let Some(rest) = line.strip_prefix("Pss:")
+                    && let Ok(kib) = rest.split_whitespace().next().unwrap_or("0").parse::<u64>()
+                {
+                    return kib;
+                }
+            }
+        }
+        if let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps") {
+            let mut sum = 0u64;
+            for line in smaps.lines() {
+                if let Some(rest) = line.strip_prefix("Pss:")
+                    && let Ok(kib) = rest.split_whitespace().next().unwrap_or("0").parse::<u64>()
+                {
+                    sum = sum.saturating_add(kib);
+                }
+            }
+            if sum > 0 {
+                return sum;
+            }
+        }
+        read_rss_kib()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+pub fn percentile_us(sorted_ns: &[u64], pct: f64) -> f64 {
+    if sorted_ns.is_empty() {
+        return 0.0;
+    }
+    let idx = (((sorted_ns.len() - 1) as f64) * pct.clamp(0.0, 1.0)).round() as usize;
+    sorted_ns[idx.min(sorted_ns.len() - 1)] as f64 / 1_000.0
 }
 fn parse_json(input: &str) -> Result<BenchReport, String> {
     let (root, mut bin, mut ver, mut res) = (parse_json_value(input)?, None, None, None);
@@ -6602,5 +6669,23 @@ mod tests {
         assert!(ns.is_finite() && ns >= 0.0);
         // 64 warmup + 100 measured iterations
         assert_eq!(calls, 164);
+    }
+    #[test]
+    fn shared_json_cli_memory_and_percentile_helpers() {
+        let mut s = String::new();
+        push_json_str(&mut s, "a\"b\\c\n\t\x01");
+        assert_eq!(s, "\"a\\\"b\\\\c\\n\\t\\u0001\"");
+        assert!(parse_json_bytes(br#"{"k":1}"#).is_ok());
+        assert!(parse_json_bytes(&[0xff]).is_err());
+        let args = vec!["--iters".to_string(), "12".to_string()];
+        let mut idx = 0;
+        assert_eq!(parse_usize_flag(&args, &mut idx, "--iters", None, 1), Ok(12));
+        assert_eq!(idx, 1);
+        assert!(parse_usize_flag(&args, &mut 0, "--iters", Some("0"), 1).is_err());
+        assert!((percentile_us(&[1000, 2000, 3000, 4000, 10_000], 0.50) - 3.0).abs() < 1e-6);
+        assert!((percentile_us(&[1000, 2000, 3000, 4000, 10_000], 1.0) - 10.0).abs() < 1e-6);
+        assert_eq!(percentile_us(&[], 0.99), 0.0);
+        #[cfg(target_os = "linux")]
+        assert!(read_rss_kib() > 0 && read_pss_kib() > 0);
     }
 }

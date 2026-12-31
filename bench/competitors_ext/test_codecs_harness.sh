@@ -28,7 +28,10 @@ pass "codecs harness has zero forbidden attributes"
 
 # 3. Verify run_codecs.sh syntax and --help output
 bash -n "${SCRIPT_DIR}/run_codecs.sh" || fail "bash -n failed for run_codecs.sh"
-bash "${SCRIPT_DIR}/run_codecs.sh" --help | grep -q 'mimalloc' || fail "run_codecs.sh --help missing mimalloc"
+help_out="$(bash "${SCRIPT_DIR}/run_codecs.sh" --help)"
+for token in mimalloc --corpus --c-zlib-ng --c-brotli; do
+    echo "${help_out}" | grep -q -- "${token}" || fail "run_codecs.sh --help missing ${token}"
+done
 pass "run_codecs.sh syntax and --help verified"
 
 # 4. Offline compile and smoke run against local marbhttp-body crate (zero crates.io access needed)
@@ -92,4 +95,12 @@ assert len(lines) == 21, f"expected header + 20 TSV rows, got {len(lines)}"
 assert lines[0].startswith("allocator\tcodec\tengine\t")
 ' || fail "codecs offline TSV smoke run failed"
 
-pass "codecs offline build & 20-row JSON/TSV smoke run verified"
+"${TMP_BIN}" --self-test --corpus web --json | python3 -B -c '
+import json, sys
+doc = json.load(sys.stdin)
+assert doc["schema_version"] == 1
+assert doc["corpus"] == "web"
+assert len(doc["results"]) == 20
+' || fail "codecs offline web corpus JSON smoke run failed"
+
+pass "codecs offline build & 20-row JSON/TSV + web corpus smoke run verified"

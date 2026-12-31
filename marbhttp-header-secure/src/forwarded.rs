@@ -11,7 +11,7 @@
 use crate::{
     _swar, bail_if, doc_enum, ensure, eq_ascii_4, impl_error_display, is_all_vchar_sp, is_ctl_byte, is_tchar, is_tchar_byte, read_le_u64, scan_quoted_checked, scan_tchar_end,
     sink::write_atomic,
-    skip_ows, split_byte_swar, swar_bad_vchar8, trim_ows, unescape_quoted_to_sink,
+    skip_ows, split_byte_swar, trim_ows, unescape_quoted_to_sink,
     uri::{self, Authority},
     write_quoted_escaped, write_raw_quoted, write_u64_sink, ByteSink, Span, StreamCursor,
 };
@@ -890,6 +890,15 @@ where
     Ok(last_untrusted)
 }
 
+#[inline(always)]
+fn is_unescaped_quote(s: &[u8], i: usize) -> bool {
+    let (mut bs, mut j) = (0usize, i);
+    while j > 0 && s[j - 1] == b'\\' {
+        bs += 1;
+        j -= 1;
+    }
+    (bs & 1) == 0
+}
 #[inline]
 fn rsplit_forwarded_comma(s: &[u8]) -> (&[u8], Option<&[u8]>) {
     let mut i = s.len();
@@ -904,13 +913,7 @@ fn rsplit_forwarded_comma(s: &[u8]) -> (&[u8], Option<&[u8]>) {
                     if s[i] == b',' {
                         return (&s[i + 1..], Some(&s[..i]));
                     }
-                    let mut bs = 0usize;
-                    let mut j = i;
-                    while j > 0 && s[j - 1] == b'\\' {
-                        bs += 1;
-                        j -= 1;
-                    }
-                    if (bs & 1) == 0 {
+                    if is_unescaped_quote(s, i) {
                         in_quote = true;
                     }
                     break;
@@ -924,13 +927,7 @@ fn rsplit_forwarded_comma(s: &[u8]) -> (&[u8], Option<&[u8]>) {
         i -= 1;
         let b = s[i];
         if b == b'"' {
-            let mut bs = 0usize;
-            let mut j = i;
-            while j > 0 && s[j - 1] == b'\\' {
-                bs += 1;
-                j -= 1;
-            }
-            if (bs & 1) == 0 {
+            if is_unescaped_quote(s, i) {
                 in_quote = !in_quote;
             }
         } else if b == b',' && !in_quote {
@@ -1139,23 +1136,8 @@ pub fn encode_x_forwarded_host<S: ByteSink + ?Sized>(host: &[u8], out: &mut S) -
     write_atomic(out, |o| Ok(o.try_extend_from_slice(s)?))
 }
 #[inline(always)]
-fn scan_clean_comment(s: &[u8], mut i: usize) -> usize {
-    while i + 8 <= s.len() {
-        let w = read_le_u64(s, i);
-        let m = swar_bad_vchar8(w) | _swar::word_has_mask(w, b'(') | _swar::word_has_mask(w, b')') | _swar::word_has_mask(w, b'\\');
-        if m != 0 {
-            return i + (m.trailing_zeros() >> 3) as usize;
-        }
-        i += 8;
-    }
-    while i < s.len() {
-        let b = s[i];
-        if !(0x20..=0x7e).contains(&b) || matches!(b, b'(' | b')' | b'\\') {
-            break;
-        }
-        i += 1;
-    }
-    i
+fn scan_clean_comment(s: &[u8], i: usize) -> usize {
+    crate::scan_clean_vchar_sp_3::<b'(', b')', b'\\'>(s, i)
 }
 fn scan_comment(s: &[u8], start: usize) -> Result<usize, ForwardedError> {
     ensure!(s.get(start) == Some(&b'('), ForwardedError::InvalidVia);

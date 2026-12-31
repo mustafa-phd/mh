@@ -1,0 +1,54 @@
+[package]
+name = "marbhttp-workspace-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+rust-version = "1.89"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.bench]
+path = "../bench"
+
+[dependencies.marbhttp-h2]
+path = "../marbhttp-h2"
+
+[dependencies.marbhttp-h3]
+path = "../marbhttp-h3"
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "fuzz_all"
+path = "fuzz_targets/fuzz_all.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_stateful_h2"
+path = "fuzz_targets/fuzz_stateful_h2.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_stateful_h3"
+path = "fuzz_targets/fuzz_stateful_h3.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_stateful_quic"
+path = "fuzz_targets/fuzz_stateful_quic.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_stateful_wt"
+path = "fuzz_targets/fuzz_stateful_wt.rs"
+test = false
+doc = false

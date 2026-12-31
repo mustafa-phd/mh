@@ -288,6 +288,16 @@ pub struct WebTransportRequest<'a, 'b> {
     pub negotiated_protocol: Option<&'b [u8]>,
 }
 
+type OriginTuple<'a> = (&'a [u8], &'a [u8], Option<u16>);
+
+#[inline]
+fn parse_origin_tuple(raw: &[u8]) -> Result<OriginTuple<'_>, H2Error> {
+    let Origin::Tuple { scheme, host, port, .. } = parse_origin(raw).map_err(|_| H2Error::InvalidHeaderValue)? else {
+        return Err(H2Error::StreamProtocolError);
+    };
+    Ok((scheme, host, port))
+}
+
 /// Server-side WebTransport-over-HTTP/2 Extended `CONNECT` request validator.
 ///
 /// Validates `:method = CONNECT`, `:protocol = webtransport`, non-empty `:scheme`, valid non-empty `:authority`,
@@ -302,17 +312,14 @@ pub fn parse_webtransport_request<'a, 'b>(head: &H2RequestHead, scratch: &'a Hea
     let parsed_auth = parse_authority_bytes(authority).map_err(|_| H2Error::InvalidPseudoHeader)?;
 
     let buf = scratch.buffer();
-    let mut origin: Option<&'a [u8]> = None;
-    let mut negotiated_protocol: Option<&'b [u8]> = None;
-
+    let (mut origin, mut negotiated_protocol) = (None, None);
     for hdr in scratch.headers() {
         let name = hdr.name.as_slice(buf);
         if name == ORIGIN_HEADER {
             ensure!(origin.is_none(), H2Error::InvalidHeaderValue);
             origin = Some(hdr.value.as_slice(buf));
         } else if name == WT_AVAILABLE_PROTOCOLS_HEADER {
-            let val = hdr.value.as_slice(buf);
-            let matched = negotiate_wt_protocol(val, supported_protocols)?;
+            let matched = negotiate_wt_protocol(hdr.value.as_slice(buf), supported_protocols)?;
             if negotiated_protocol.is_none() {
                 negotiated_protocol = matched;
             }
@@ -321,31 +328,22 @@ pub fn parse_webtransport_request<'a, 'b>(head: &H2RequestHead, scratch: &'a Hea
 
     match origin_policy {
         OriginPolicy::SameOrigin => {
-            if let Some(raw_origin) = origin {
-                let parsed_origin = parse_origin(raw_origin).map_err(|_| H2Error::InvalidHeaderValue)?;
-                let Origin::Tuple { scheme: orig_scheme, host: orig_host, port: orig_port, .. } = parsed_origin else {
-                    return Err(H2Error::StreamProtocolError);
-                };
-                ensure!(origins_match_tuple(orig_scheme, orig_host, orig_port, scheme, parsed_auth.host_slice(authority), parsed_auth.port()), H2Error::StreamProtocolError);
+            if let Some(raw) = origin {
+                let (os, oh, op) = parse_origin_tuple(raw)?;
+                ensure!(origins_match_tuple(os, oh, op, scheme, parsed_auth.host_slice(authority), parsed_auth.port()), H2Error::StreamProtocolError);
             }
         }
         OriginPolicy::AllowList(allowed) => {
-            let raw_origin = origin.ok_or(H2Error::StreamProtocolError)?;
-            let parsed_origin = parse_origin(raw_origin).map_err(|_| H2Error::InvalidHeaderValue)?;
-            let Origin::Tuple { scheme: orig_scheme, host: orig_host, port: orig_port, .. } = parsed_origin else {
-                return Err(H2Error::StreamProtocolError);
-            };
+            let (os, oh, op) = parse_origin_tuple(origin.ok_or(H2Error::StreamProtocolError)?)?;
             let matched = allowed.iter().any(|&cand| {
                 matches!(
                     parse_origin(cand),
-                    Ok(Origin::Tuple { scheme: cs, host: ch, port: cp, .. }) if origins_match_tuple(orig_scheme, orig_host, orig_port, cs, ch, cp)
+                    Ok(Origin::Tuple { scheme: cs, host: ch, port: cp, .. }) if origins_match_tuple(os, oh, op, cs, ch, cp)
                 )
             });
             ensure!(matched, H2Error::StreamProtocolError);
         }
-        OriginPolicy::Custom(pred) => {
-            ensure!(pred(origin), H2Error::StreamProtocolError);
-        }
+        OriginPolicy::Custom(pred) => ensure!(pred(origin), H2Error::StreamProtocolError),
         OriginPolicy::AllowAny => {}
     }
 
@@ -489,58 +487,39 @@ fn write_capsule_with_prefix(capsule_type: u64, prefix: &[u8], body: &[u8], out:
     })
 }
 
+#[inline]
+fn write_varint1(ty: u64, v0: u64, body: &[u8], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
+    let mut pre = [0u8; 8];
+    let n = encode_varint(v0, &mut pre).map_err(map_varint_err)?;
+    write_capsule_with_prefix(ty, &pre[..n], body, out)
+}
+
+#[inline]
+fn write_varint2(ty: u64, v0: u64, v1: u64, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
+    let mut pre = [0u8; 16];
+    let n0 = encode_varint(v0, &mut pre).map_err(map_varint_err)?;
+    let n1 = encode_varint(v1, &mut pre[n0..]).map_err(map_varint_err)?;
+    write_capsule_with_prefix(ty, &pre[..n0 + n1], &[], out)
+}
+
 #[inline(never)]
 fn encode_wt_capsule_dyn(capsule: &WtCapsule<'_>, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
-    let mut pre = [0u8; 16];
+    let ty = capsule.capsule_type();
     match *capsule {
-        WtCapsule::Datagram { payload } => write_capsule_with_prefix(CAPSULE_TYPE_DATAGRAM, &[], payload, out),
-        WtCapsule::Stream { stream_id, data, fin } => {
-            let n = encode_varint(stream_id, &mut pre).map_err(map_varint_err)?;
-            write_capsule_with_prefix(if fin { CAPSULE_TYPE_WT_STREAM_FIN } else { CAPSULE_TYPE_WT_STREAM }, &pre[..n], data, out)
-        }
-        WtCapsule::ResetStream { stream_id, error_code } => {
-            let n0 = encode_varint(stream_id, &mut pre).map_err(map_varint_err)?;
-            let n1 = encode_varint(error_code, &mut pre[n0..]).map_err(map_varint_err)?;
-            write_capsule_with_prefix(CAPSULE_TYPE_WT_RESET_STREAM, &pre[..n0 + n1], &[], out)
-        }
-        WtCapsule::StopSending { stream_id, error_code } => {
-            let n0 = encode_varint(stream_id, &mut pre).map_err(map_varint_err)?;
-            let n1 = encode_varint(error_code, &mut pre[n0..]).map_err(map_varint_err)?;
-            write_capsule_with_prefix(CAPSULE_TYPE_WT_STOP_SENDING, &pre[..n0 + n1], &[], out)
-        }
-        WtCapsule::MaxData { max_data } => {
-            let n = encode_varint(max_data, &mut pre).map_err(map_varint_err)?;
-            write_capsule_with_prefix(CAPSULE_TYPE_WT_MAX_DATA, &pre[..n], &[], out)
-        }
-        WtCapsule::MaxStreamData { stream_id, max_stream_data } => {
-            let n0 = encode_varint(stream_id, &mut pre).map_err(map_varint_err)?;
-            let n1 = encode_varint(max_stream_data, &mut pre[n0..]).map_err(map_varint_err)?;
-            write_capsule_with_prefix(CAPSULE_TYPE_WT_MAX_STREAM_DATA, &pre[..n0 + n1], &[], out)
-        }
-        WtCapsule::MaxStreams { bidi, max_streams } => {
+        WtCapsule::Datagram { payload } => write_capsule_with_prefix(ty, &[], payload, out),
+        WtCapsule::Stream { stream_id, data, .. } => write_varint1(ty, stream_id, data, out),
+        WtCapsule::ResetStream { stream_id, error_code } | WtCapsule::StopSending { stream_id, error_code } => write_varint2(ty, stream_id, error_code, out),
+        WtCapsule::MaxData { max_data } | WtCapsule::DataBlocked { max_data } => write_varint1(ty, max_data, &[], out),
+        WtCapsule::MaxStreamData { stream_id, max_stream_data } | WtCapsule::StreamDataBlocked { stream_id, max_stream_data } => write_varint2(ty, stream_id, max_stream_data, out),
+        WtCapsule::MaxStreams { max_streams, .. } | WtCapsule::StreamsBlocked { max_streams, .. } => {
             ensure!(max_streams <= WT_MAX_STREAMS_LIMIT, H2Error::CapsuleError);
-            let n = encode_varint(max_streams, &mut pre).map_err(map_varint_err)?;
-            write_capsule_with_prefix(if bidi { CAPSULE_TYPE_WT_MAX_STREAMS_BIDI } else { CAPSULE_TYPE_WT_MAX_STREAMS_UNI }, &pre[..n], &[], out)
-        }
-        WtCapsule::DataBlocked { max_data } => {
-            let n = encode_varint(max_data, &mut pre).map_err(map_varint_err)?;
-            write_capsule_with_prefix(CAPSULE_TYPE_WT_DATA_BLOCKED, &pre[..n], &[], out)
-        }
-        WtCapsule::StreamDataBlocked { stream_id, max_stream_data } => {
-            let n0 = encode_varint(stream_id, &mut pre).map_err(map_varint_err)?;
-            let n1 = encode_varint(max_stream_data, &mut pre[n0..]).map_err(map_varint_err)?;
-            write_capsule_with_prefix(CAPSULE_TYPE_WT_STREAM_DATA_BLOCKED, &pre[..n0 + n1], &[], out)
-        }
-        WtCapsule::StreamsBlocked { bidi, max_streams } => {
-            ensure!(max_streams <= WT_MAX_STREAMS_LIMIT, H2Error::CapsuleError);
-            let n = encode_varint(max_streams, &mut pre).map_err(map_varint_err)?;
-            write_capsule_with_prefix(if bidi { CAPSULE_TYPE_WT_STREAMS_BLOCKED_BIDI } else { CAPSULE_TYPE_WT_STREAMS_BLOCKED_UNI }, &pre[..n], &[], out)
+            write_varint1(ty, max_streams, &[], out)
         }
         WtCapsule::CloseSession { error_code, message } => {
             ensure!(message.len() <= WT_CLOSE_MESSAGE_MAX_LEN && core::str::from_utf8(message).is_ok(), H2Error::CapsuleError);
-            write_capsule_with_prefix(CAPSULE_TYPE_WT_CLOSE_SESSION, &error_code.to_be_bytes(), message, out)
+            write_capsule_with_prefix(ty, &error_code.to_be_bytes(), message, out)
         }
-        WtCapsule::DrainSession {} => write_capsule_with_prefix(CAPSULE_TYPE_WT_DRAIN_SESSION, &[], &[], out),
+        WtCapsule::DrainSession {} => write_capsule_with_prefix(ty, &[], &[], out),
         WtCapsule::Unknown { capsule_type, value } => {
             ensure!(varint_len(capsule_type).is_some(), H2Error::CapsuleError);
             write_capsule_with_prefix(capsule_type, &[], value, out)
@@ -690,88 +669,20 @@ impl WebTransportSession {
         }
     }
 
-    /// Returns the endpoint role (`Client` or `Server`).
-    #[inline]
-    pub const fn role(&self) -> H2Role {
-        self.role
-    }
-
-    /// Returns the session configuration.
-    #[inline]
-    pub const fn config(&self) -> &WebTransportConfig {
-        &self.config
-    }
-
-    /// Returns the current session lifecycle state.
-    #[inline]
-    pub const fn state(&self) -> WebTransportSessionState {
-        self.state
-    }
-
-    /// Returns the `WT_CLOSE_SESSION` application error code if the session is closed.
-    #[inline]
-    pub const fn close_error_code(&self) -> Option<u32> {
-        self.close_error_code
-    }
-
-    /// Returns the number of currently tracked WebTransport streams.
-    #[inline]
-    pub fn tracked_stream_count(&self) -> usize {
-        self.streams.len()
-    }
-
-    /// Returns cumulative received stream payload bytes across the session.
-    #[inline]
-    pub const fn session_recv_bytes(&self) -> u64 {
-        self.session_recv_bytes
-    }
-
-    /// Returns cumulative sent stream payload bytes across the session.
-    #[inline]
-    pub const fn session_send_bytes(&self) -> u64 {
-        self.session_send_bytes
-    }
-
-    /// Returns the local session-level receive data limit (`WT_MAX_DATA`).
-    #[inline]
-    pub const fn local_max_data(&self) -> u64 {
-        self.local_max_data
-    }
-
-    /// Returns the peer's advertised session-level receive data limit.
-    #[inline]
-    pub const fn peer_max_data(&self) -> u64 {
-        self.peer_max_data
-    }
-
-    /// Returns the local cumulative peer-initiated stream limit for `dir`.
-    #[inline]
-    pub const fn local_max_streams(&self, dir: WebTransportStreamDir) -> u64 {
-        match dir {
-            WebTransportStreamDir::Bidi => self.local_max_streams_bidi,
-            WebTransportStreamDir::Uni => self.local_max_streams_uni,
-        }
-    }
-
-    /// Returns the peer's advertised cumulative stream limit for locally-initiated `dir` streams.
-    #[inline]
-    pub const fn peer_max_streams(&self, dir: WebTransportStreamDir) -> u64 {
-        match dir {
-            WebTransportStreamDir::Bidi => self.peer_max_streams_bidi,
-            WebTransportStreamDir::Uni => self.peer_max_streams_uni,
-        }
-    }
-
-    /// Returns `(received_bytes, recv_max_data)` for `stream_id`, if tracked.
-    #[inline]
-    pub fn stream_recv_window(&self, stream_id: u64) -> Option<(u64, u64)> {
-        self.streams.get(stream_id).map(|e| (e.recv_bytes, e.recv_max_data))
-    }
-
-    /// Returns `(sent_bytes, send_max_data)` for `stream_id`, if tracked.
-    #[inline]
-    pub fn stream_send_window(&self, stream_id: u64) -> Option<(u64, u64)> {
-        self.streams.get(stream_id).map(|e| (e.send_bytes, e.send_max_data))
+    pub_getters! {
+        #[inline] const role(&self) -> H2Role => self.role, "Returns the endpoint role (`Client` or `Server`).";
+        #[inline] const config(&self) -> &WebTransportConfig => &self.config, "Returns the session configuration.";
+        #[inline] const state(&self) -> WebTransportSessionState => self.state, "Returns the current session lifecycle state.";
+        #[inline] const close_error_code(&self) -> Option<u32> => self.close_error_code, "Returns the `WT_CLOSE_SESSION` application error code if the session is closed.";
+        #[inline] tracked_stream_count(&self) -> usize => self.streams.len(), "Returns the number of currently tracked WebTransport streams.";
+        #[inline] const session_recv_bytes(&self) -> u64 => self.session_recv_bytes, "Returns cumulative received stream payload bytes across the session.";
+        #[inline] const session_send_bytes(&self) -> u64 => self.session_send_bytes, "Returns cumulative sent stream payload bytes across the session.";
+        #[inline] const local_max_data(&self) -> u64 => self.local_max_data, "Returns the local session-level receive data limit (`WT_MAX_DATA`).";
+        #[inline] const peer_max_data(&self) -> u64 => self.peer_max_data, "Returns the peer's advertised session-level receive data limit.";
+        #[inline] const local_max_streams(&self, dir: WebTransportStreamDir) -> u64 => match dir { WebTransportStreamDir::Bidi => self.local_max_streams_bidi, WebTransportStreamDir::Uni => self.local_max_streams_uni }, "Returns the local cumulative peer-initiated stream limit for `dir`.";
+        #[inline] const peer_max_streams(&self, dir: WebTransportStreamDir) -> u64 => match dir { WebTransportStreamDir::Bidi => self.peer_max_streams_bidi, WebTransportStreamDir::Uni => self.peer_max_streams_uni }, "Returns the peer's advertised cumulative stream limit for locally-initiated `dir` streams.";
+        #[inline] stream_recv_window(&self, stream_id: u64) -> Option<(u64, u64)> => self.streams.get(stream_id).map(|e| (e.recv_bytes, e.recv_max_data)), "Returns `(received_bytes, recv_max_data)` for `stream_id`, if tracked.";
+        #[inline] stream_send_window(&self, stream_id: u64) -> Option<(u64, u64)> => self.streams.get(stream_id).map(|e| (e.send_bytes, e.send_max_data)), "Returns `(sent_bytes, send_max_data)` for `stream_id`, if tracked.";
     }
 
     #[inline(always)]

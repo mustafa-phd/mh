@@ -1,0 +1,509 @@
+//! Behavioral coverage tests for `oneshot_lz77_scan_chunked` and public APIs across `marbhttp-body`.
+
+#[cfg(feature = "alloc")]
+use marbhttp_body::body::{Body, BodyFrame, Empty, Full};
+use marbhttp_body::codec::{negotiate_transcoding, AcceptEncoding, AllowedEncodings, BoundedDecoder, CodecError, ContentEncoding, DecompressionGuardConfig, IdentityCodec, StreamCodec, TranscodePolicy};
+#[cfg(feature = "alloc")]
+use marbhttp_body::codec::{TranscodeBody, TranscodeData};
+#[cfg(feature = "alloc")]
+use marbhttp_body::digest::DigestBody;
+use marbhttp_body::digest::{encode_sha256_base64, encode_sha512_base64, BodyDigestHasher, DigestAlgorithms, Sha256, Sha512};
+use marbhttp_body::form::{FormConfig, FormDecoder};
+#[cfg(feature = "alloc")]
+use marbhttp_body::multipart::BodyMultipart;
+use marbhttp_body::multipart::{MultipartConfig, MultipartDecoder, MultipartEncoder};
+use marbhttp_body::ndjson::{NdjsonConfig, NdjsonEncoder, NdjsonFormat};
+#[cfg(feature = "alloc")]
+use marbhttp_body::sse::SseEventDecoder;
+use marbhttp_body::sse::{SseConfig, SseDecoder};
+use marbhttp_body::{BodyConfig, BodyDecoder, BodyEncoder, ChunkedEncoder, Framing, RequestMethod, SizeHint, Step};
+use marbhttp_header_secure::{validate_request_headers_strict, validate_response_headers, Header, SecureConfig, SecureOutcome, SecureResponseOutcome, Span};
+
+#[test]
+fn no_std_codec_guard_and_allowed_encodings_behavior() {
+    let custom = AllowedEncodings::none().with_identity(true).with_gzip(true).with_deflate(false).with_zstd(true).with_br(false);
+    assert!(custom.allows(ContentEncoding::Identity));
+    assert!(custom.allows(ContentEncoding::Gzip));
+    assert!(!custom.allows(ContentEncoding::Deflate));
+    assert!(custom.allows(ContentEncoding::Zstd));
+    assert!(!custom.allows(ContentEncoding::Br));
+
+    let flipped = custom.with_deflate(true).with_br(true).with_gzip(false).with_identity(false).with_zstd(false);
+    assert!(!flipped.allows(ContentEncoding::Identity));
+    assert!(!flipped.allows(ContentEncoding::Gzip));
+    assert!(flipped.allows(ContentEncoding::Deflate));
+    assert!(!flipped.allows(ContentEncoding::Zstd));
+    assert!(flipped.allows(ContentEncoding::Br));
+
+    let mut dec = BoundedDecoder::new(IdentityCodec::new(), DecompressionGuardConfig::new().with_max_output_bytes(10));
+    let mut out = [0u8; 16];
+    let p = dec.process(b"hello", &mut out, false).unwrap();
+    assert_eq!((p.consumed, p.produced, &out[..p.produced]), (5, 5, b"hello".as_slice()));
+    assert_eq!((dec.guard().in_bytes(), dec.guard().out_bytes()), (5, 5));
+
+    let err = dec.process(b"123456", &mut out, true).unwrap_err();
+    assert_eq!(err, CodecError::DecompressedTooLarge);
+}
+
+#[test]
+fn no_std_digest_algorithms_sfv_and_repr_digest_body() {
+    let algs = DigestAlgorithms::none().with_sha256(true).with_sha512(true);
+    let sha256_only = algs.with_sha512(false);
+    assert_eq!(sha256_only, DigestAlgorithms::sha256());
+
+    let d256 = Sha256::digest(b"hello");
+    let d512 = Sha512::digest(b"hello");
+    let b256 = encode_sha256_base64(&d256);
+    let b512 = encode_sha512_base64(&d512);
+    assert_eq!(&b256, b"LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=");
+    assert_eq!(b512.len(), 88);
+
+    #[cfg(feature = "alloc")]
+    {
+        let mut body = DigestBody::repr_digest(Full::new(b"hello".as_slice()), algs);
+        assert!(matches!(body.next_frame().unwrap(), Some(BodyFrame::Data(b)) if b == b"hello"));
+        assert!(matches!(body.next_frame().unwrap(), Some(BodyFrame::Trailers(_))));
+        assert!(body.next_frame().unwrap().is_none());
+    }
+
+    let mut hasher = BodyDigestHasher::new(algs);
+    hasher.update(b"hello");
+    let computed = hasher.finalize();
+    let mut sfv_buf = [0u8; 256];
+    let mut sink = marbhttp_header_secure::SliceSink::new(&mut sfv_buf);
+    let n = computed.encode_sfv(&mut sink).unwrap();
+    let sfv = core::str::from_utf8(&sfv_buf[..n]).unwrap();
+    assert!(sfv.contains("sha-256=:LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=:"));
+    assert!(sfv.contains("sha-512=:"));
+}
+
+#[test]
+fn no_std_chunked_trailers_policy_swap_and_secure_outcomes() {
+    // ResumableTrailerEncoder::next_vectored -> VectoredTrailer::write_to incremental writes
+    let trailers = [(b"x-digest".as_slice(), b"sha256=ok".as_slice())];
+    let mut ce_vt = ChunkedEncoder::new();
+    let mut rte_vt = ce_vt.resumable_trailers(&trailers).unwrap();
+    let mut assembled = [0u8; 64];
+    let mut pos = 0;
+    while let Some(mut vt) = rte_vt.next_vectored().unwrap() {
+        while !vt.is_empty() {
+            let mut small = [0u8; 5];
+            let n = vt.write_to(&mut small);
+            assert!(n > 0);
+            assembled[pos..pos + n].copy_from_slice(&small[..n]);
+            pos += n;
+        }
+    }
+    assert_eq!(&assembled[..pos], b"0\r\nx-digest: sha256=ok\r\n\r\n");
+
+    // ResumableTrailerEncoder::write_to incremental writes
+    let trailers2 = [(b"x-a".as_slice(), b"1".as_slice()), (b"x-b".as_slice(), b"two".as_slice())];
+    let mut ce_r = ChunkedEncoder::new();
+    let mut rte = ce_r.resumable_trailers(&trailers2).unwrap();
+    let mut rbuf = [0u8; 64];
+    let mut rpos = 0;
+    while !rte.is_finished() {
+        let mut small = [0u8; 4];
+        let n = rte.write_to(&mut small).unwrap();
+        assert!(n > 0);
+        rbuf[rpos..rpos + n].copy_from_slice(&small[..n]);
+        rpos += n;
+    }
+    assert_eq!(&rbuf[..rpos], b"0\r\nx-a: 1\r\nx-b: two\r\n\r\n");
+
+    // ChunkedEncoder::swap_policy + policy() and BodyEncoder::swap_policy + policy()
+    let ce = ChunkedEncoder::with_policy(());
+    let _: () = ce.policy();
+    let (ce2, _prev_ce) = ce.swap_policy(());
+    let _: () = ce2.policy();
+
+    let be = BodyEncoder::with_policy(Framing::Chunked, ());
+    let _: () = be.policy();
+    let (be2, _prev_be) = be.swap_policy(());
+    let _: () = be2.policy();
+
+    // SizeHint::lower
+    let hint = SizeHint::with_exact(42);
+    assert_eq!(hint.lower(), 42);
+
+    // BodyDecoder::from_secure_outcome & from_secure_response_outcome
+    let req_buf = b"POST /submit HTTP/1.1\r\nHost: ex.com\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n";
+    let req_hdrs = [
+        Header { name: Span { off: 23, len: 4 }, value: Span { off: 29, len: 6 } },
+        Header { name: Span { off: 37, len: 14 }, value: Span { off: 53, len: 1 } },
+        Header { name: Span { off: 56, len: 6 }, value: Span { off: 64, len: 12 } },
+    ];
+    let req_meta = validate_request_headers_strict(req_buf, &req_hdrs, &SecureConfig::new(), Some(Span { off: 5, len: 7 }), 1, Some(Span { off: 0, len: 4 })).unwrap();
+    let req_out = SecureOutcome::_from_meta(req_buf.len(), Span { off: 0, len: 4 }, Span { off: 5, len: 7 }, 1, req_hdrs.len(), req_meta);
+    let mut req_dec = BodyDecoder::from_secure_outcome(&req_out, BodyConfig::new()).unwrap();
+    assert_eq!(req_dec.framing(), Framing::ContentLength(4));
+    assert!(req_dec.expects_100_continue());
+    assert!(!req_dec.can_keep_alive());
+    assert_eq!(req_dec.step(b"abcd").unwrap(), Step::Data { data: b"abcd", consumed: 4 });
+    assert_eq!(req_dec.step(b"").unwrap(), Step::End { consumed: 0, trailers: b"" });
+    assert!(req_dec.can_keep_alive());
+
+    let resp_buf = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n";
+    let resp_hdrs = [Header { name: Span { off: 17, len: 14 }, value: Span { off: 33, len: 1 } }, Header { name: Span { off: 36, len: 10 }, value: Span { off: 48, len: 5 } }];
+    let resp_meta = validate_response_headers(resp_buf, &resp_hdrs, &SecureConfig::new(), 1, Some(200)).unwrap();
+    let resp_out = SecureResponseOutcome::_from_meta(resp_buf.len(), 1, 200, Span { off: 13, len: 2 }, resp_hdrs.len(), resp_meta);
+    let mut resp_dec = BodyDecoder::from_secure_response_outcome(&resp_out, RequestMethod::Other, BodyConfig::new()).unwrap();
+    assert_eq!(resp_dec.framing(), Framing::ContentLength(3));
+    assert!(!resp_dec.can_keep_alive());
+    assert_eq!(resp_dec.step(b"xyz").unwrap(), Step::Data { data: b"xyz", consumed: 3 });
+
+    let head_resp_dec = BodyDecoder::from_secure_response_outcome(&resp_out, RequestMethod::Head, BodyConfig::new()).unwrap();
+    assert_eq!(head_resp_dec.framing(), Framing::NoBody);
+}
+
+#[test]
+fn no_std_form_sse_ndjson_multipart_and_transcode_accessors() {
+    let fcfg = FormConfig::new().with_max_fields(7);
+    let fdec = FormDecoder::new(fcfg);
+    assert_eq!((fdec.policy().max_fields, fdec.secure_config().max_fields), (7, 7));
+
+    let scfg = SseConfig::new().with_max_line_bytes(512);
+    let sdec = SseDecoder::new(scfg);
+    assert_eq!((sdec.policy().max_line_bytes, sdec.secure_config().max_line_bytes), (512, 512));
+    #[cfg(feature = "alloc")]
+    {
+        let sedec = SseEventDecoder::new(scfg);
+        assert_eq!((sedec.policy().max_line_bytes, sedec.secure_config().max_line_bytes), (512, 512));
+    }
+
+    let mcfg = MultipartConfig::new().with_max_parts(9);
+    let mdec = MultipartDecoder::new(b"bnd", mcfg).unwrap();
+    assert_eq!((mdec.policy().max_parts, mdec.secure_config().max_parts), (9, 9));
+    #[cfg(feature = "alloc")]
+    {
+        let mut bm: BodyMultipart<Empty<&[u8]>, _, 256> = mdec.into_body_multipart(Empty::new());
+        assert!(bm.body_mut().is_end_stream());
+    }
+
+    let menc = MultipartEncoder::from_random_bytes_with_policy([0x42; 30], mcfg);
+    assert_eq!(menc.policy().max_parts, 9);
+    assert!(!menc.boundary().is_empty());
+
+    let ncfg = NdjsonConfig::new().with_format(NdjsonFormat::JsonSeq).with_max_record_bytes(16);
+    let mut nenc = NdjsonEncoder::new(ncfg);
+    assert_eq!((nenc.records_written(), nenc.format(), nenc.policy().max_record_bytes), (0, NdjsonFormat::JsonSeq, 16));
+    let mut buf = [0u8; 64];
+    let mut sink = marbhttp_header_secure::SliceSink::new(&mut buf);
+    let n = nenc.write_record_checked(b"{\"a\":1}", &ncfg, &mut sink).unwrap();
+    assert_eq!((nenc.records_written(), &buf[..n]), (1, b"\x1e{\"a\":1}\n".as_slice()));
+
+    // TranscodePolicy builders + AcceptEncoding::identity_only + TranscodeBody::pass_through/with_codec
+    let ae = AcceptEncoding::identity_only();
+    assert!(ae.quality(ContentEncoding::Identity) > 0);
+    assert_eq!(ae.quality(ContentEncoding::Gzip), 0);
+
+    let pref = [ContentEncoding::Zstd, ContentEncoding::Br, ContentEncoding::Gzip, ContentEncoding::Deflate, ContentEncoding::Identity];
+    let policy = TranscodePolicy::new()
+        .with_allowed_client(AllowedEncodings::all())
+        .with_allowed_origin(AllowedEncodings::all())
+        .with_min_compress_bytes(64)
+        .with_prefer_pass_through(false)
+        .with_skip_incompressible_types(false)
+        .with_preference(pref);
+    let plan = negotiate_transcoding(ContentEncoding::Identity, Some(b"zstd, gzip"), Some(b"image/png"), Some(128), &policy).unwrap();
+    assert_eq!(plan.target, ContentEncoding::Zstd);
+
+    #[cfg(feature = "alloc")]
+    {
+        let mut pt: TranscodeBody<_, IdentityCodec, 64> = TranscodeBody::pass_through(Full::new(b"raw-bytes".as_slice()));
+        assert!(matches!(pt.next_frame().unwrap(), Some(BodyFrame::Data(TranscodeData::PassThrough(b))) if b == b"raw-bytes"));
+        let mut wc: TranscodeBody<_, IdentityCodec, 64> = TranscodeBody::with_codec(Full::new(b"codec-bytes".as_slice()), IdentityCodec::new());
+        assert!(matches!(wc.next_frame().unwrap(), Some(BodyFrame::Data(b)) if b.as_ref() == b"codec-bytes"));
+    }
+}
+
+#[cfg(feature = "alloc")]
+mod alloc_coverage {
+    extern crate alloc;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    use marbhttp_body::body::{Body, BodyFrame, Full, ReplayBody};
+    use marbhttp_body::codec::{
+        negotiate_transcoding, BoundedDecoder, BrotliDecoder, BrotliEncoder, BrotliSharedDictionary, CodecBody, CodecError, CompressionLevel, ContentEncoding, ContentEncodingDecoder, ContentTranscoder, DcbDecoder,
+        DcbEncoder, DczDecoder, DczEncoder, DecompressionGuardConfig, DeflateEncoder, GzipDecoder, GzipEncoder, GzipHeader, StreamCodec, TranscodeBody, TranscodePolicy, ZstdDecoder, ZstdDecoderDictionary, ZstdEncoder,
+        ZstdEncoderDictionary,
+    };
+    use marbhttp_body::digest::{BodyDigestHasher, DigestAlgorithms, DigestHeaderKind};
+    use marbhttp_body::multipart::{BodyMultipart, MultipartBodyBuilder, MultipartConfig, MultipartDecoder};
+
+    use crate::body_drain::drain_body_data;
+    use crate::codec_driver::{codec_all, run_codec_chunked};
+
+    /// Exercises `oneshot_lz77_scan_chunked` thoroughly across:
+    /// 1. Exact u16 window boundary lengths (65_533..=65_538),
+    /// 2. Exact u16::MAX slot value at offset 65_533 (`gen_base + rel + 1 == 65_535`),
+    /// 3. Multi-chunk (> 3 * 65_534B) inputs with mixed compressible, incompressible, and rep0 matches,
+    /// 4. Generational `OneshotHtab` reuse after chunked scan (`self.base = u16::MAX`) -> small inputs.
+    #[test]
+    fn oneshot_lz77_scan_chunked_overflow_boundaries_and_multichunk() {
+        // 1. Exact boundary lengths around ONESHOT_LZ77_MAX_U16_LEN (65_534).
+        for &len in &[65_533usize, 65_534, 65_535, 65_536, 65_537, 65_538] {
+            let mut payload = vec![0u8; len];
+            let mut s = 0x9E37_79B9_7F4A_7C15u64 ^ (len as u64);
+            for (i, b) in payload.iter_mut().enumerate() {
+                if (i / 128) % 3 == 0 {
+                    *b = b"boundary-lz77-repeat-pattern-0123456789"[i % 39];
+                } else {
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    *b = (s >> 56) as u8;
+                }
+            }
+            for &level in &[CompressionLevel::Fast, CompressionLevel::Default] {
+                let z_wire = codec_all(ZstdEncoder::with_level(level), &payload).unwrap();
+                let z_out = codec_all(ZstdDecoder::new(), &z_wire).unwrap();
+                assert_eq!(z_out, payload, "zstd boundary len={len} level={level:?}");
+
+                let b_wire = codec_all(BrotliEncoder::with_level(level), &payload).unwrap();
+                let b_out = codec_all(BrotliDecoder::new(), &b_wire).unwrap();
+                assert_eq!(b_out, payload, "brotli boundary len={len} level={level:?}");
+            }
+        }
+
+        // 2. Exact u16::MAX slot boundary: force a match starting at offset 65_533
+        //    with at least 6 bytes remaining (`pos + 2 + 4 <= end`), so
+        //    `gen_base + rel + 1 == 1 + 65_533 + 1 == 65_535 == u16::MAX`.
+        let mut edge = vec![0u8; 65_544];
+        let mut st = 0x1234_5678_9ABC_DEF0u64;
+        for b in &mut edge {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *b = (st >> 56) as u8;
+        }
+        let marker = b"EXACT_U16_MAX_SLOT_MATCH!";
+        edge[100..100 + marker.len()].copy_from_slice(marker);
+        edge[65_533..65_533 + 11].copy_from_slice(&marker[..11]);
+        let z_edge = codec_all(ZstdEncoder::with_level(CompressionLevel::Default), &edge).unwrap();
+        assert_eq!(codec_all(ZstdDecoder::new(), &z_edge).unwrap(), edge);
+        let b_edge = codec_all(BrotliEncoder::with_level(CompressionLevel::Default), &edge).unwrap();
+        assert_eq!(codec_all(BrotliDecoder::new(), &b_edge).unwrap(), edge);
+
+        // 3. Multi-chunk payload spanning 3+ windows (200_000 bytes > 3 * 65_534) with:
+        //    - repeated JSON blocks straddling 65_534 and 131_068 (exercises CHECK_REP0=true across chunks),
+        //    - incompressible 32 KiB middle sections (exercises misses>>5 skip stride up to MAX_MISS_SHIFT),
+        //    - exact tail remainders (0, 1, 2, 3, 5 bytes).
+        let mut multi = Vec::with_capacity(200_005);
+        let unit = b"{\"chunk\":true,\"seq\":\"abcdefghijklmnopqrstuvwxyz0123456789\"}\n";
+        while multi.len() < 70_000 {
+            multi.extend_from_slice(unit);
+        }
+        let mut rng = 0xCAFE_BABE_DEAD_BEEFu64;
+        for _ in 0..32_768 {
+            rng = rng.wrapping_mul(2862933555777941757).wrapping_add(3037000493);
+            multi.push((rng >> 56) as u8);
+        }
+        while multi.len() < 200_000 {
+            multi.extend_from_slice(unit);
+        }
+        for extra in [0usize, 1, 2, 3, 5] {
+            let mut slice = multi.clone();
+            slice.extend_from_slice(&b"TAIL!"[..extra]);
+            let mut zenc = ZstdEncoder::with_level(CompressionLevel::Default);
+            let mut wire = vec![0u8; slice.len() + 4096];
+            let ep = zenc.process(&slice, &mut wire, true).unwrap();
+            assert!(ep.finished && ep.consumed == slice.len());
+            assert!(ep.produced < slice.len(), "multi-chunk zstd payload should compress");
+            let dec = codec_all(ZstdDecoder::new(), &wire[..ep.produced]).unwrap();
+            assert_eq!(dec, slice, "zstd multi-chunk extra={extra}");
+
+            // Reuse same encoder (base == u16::MAX) on small inputs then large again.
+            zenc.reset();
+            let small = b"small-after-chunked-reset-1234567890-small-after-chunked-reset";
+            let sp = zenc.process(small, &mut wire, true).unwrap();
+            assert!(sp.finished && sp.consumed == small.len());
+            assert_eq!(codec_all(ZstdDecoder::new(), &wire[..sp.produced]).unwrap(), small);
+
+            let mut benc = BrotliEncoder::with_level(CompressionLevel::Default);
+            let bwire = codec_all(benc.clone(), &slice).unwrap();
+            assert!(bwire.len() < slice.len(), "multi-chunk brotli payload should compress");
+            assert_eq!(codec_all(BrotliDecoder::new(), &bwire).unwrap(), slice, "brotli multi-chunk extra={extra}");
+            benc.reset();
+            let sbwire = codec_all(benc, small).unwrap();
+            assert_eq!(codec_all(BrotliDecoder::new(), &sbwire).unwrap(), small);
+        }
+    }
+
+    #[test]
+    fn alloc_replay_gzip_header_codec_body_and_content_encoding_decoders() {
+        let rb = ReplayBody::new(Full::new(b"replay-me".as_slice()), 1024);
+        assert_eq!(rb.max_buffer_bytes(), 1024);
+
+        // GzipHeader::builder() + GzipHeader fluent setters full metadata roundtrip
+        let default_built = GzipHeader::builder().build();
+        assert_eq!((default_built.mtime, default_built.os), (0, 255));
+        let hdr = GzipHeader::new()
+            .with_mtime(1_700_000_000)
+            .with_os(3)
+            .with_extra(vec![0x41, 0x42, 0x02, 0x00, 0xDE, 0xAD])
+            .with_filename(b"report.txt".to_vec())
+            .with_comment(b"generated".to_vec())
+            .with_xfl(2)
+            .with_fhcrc(true);
+        let mut gz_enc = GzipEncoder::with_header(CompressionLevel::Fast, hdr);
+        let wire = run_codec_chunked(&mut gz_enc, b"gzip-header-builder-payload", 7, 11).unwrap();
+        let mut gz_dec = GzipDecoder::new();
+        let plain = run_codec_chunked(&mut gz_dec, &wire, 5, 9).unwrap();
+        assert_eq!(plain, b"gzip-header-builder-payload");
+        let parsed = gz_dec.header().unwrap();
+        assert_eq!(parsed.mtime, 1_700_000_000);
+        assert_eq!(parsed.os, 3);
+        assert_eq!(parsed.extra.as_deref(), Some(&[0x41, 0x42, 0x02, 0x00, 0xDE, 0xAD][..]));
+        assert_eq!(parsed.filename.as_deref(), Some(b"report.txt".as_slice()));
+        assert_eq!(parsed.comment.as_deref(), Some(b"generated".as_slice()));
+        assert_eq!(parsed.xfl, 2);
+        assert!(parsed.fhcrc);
+
+        // CodecBody::set_sync_flush + codec()
+        let mut cbody: CodecBody<_, _, 1024> = CodecBody::new(Full::new(b"sync-flush-body".as_slice()), DeflateEncoder::with_level(CompressionLevel::Fast));
+        cbody.set_sync_flush(true);
+        let _ = cbody.codec();
+        let compressed = drain_body_data(cbody).unwrap();
+        assert!(!compressed.is_empty());
+
+        // ContentEncodingDecoder::from_header_with_max_depth / guarded_with_max_zstd_window
+        assert_eq!(ContentEncodingDecoder::from_header_with_max_depth(b"gzip, deflate", 1).unwrap_err(), CodecError::EncodingDepthExceeded);
+        let mut dec_depth = ContentEncodingDecoder::from_header_with_max_depth(b"gzip", 2).unwrap();
+        let gz_bytes = codec_all(GzipEncoder::with_level(CompressionLevel::Fast), b"depth-ok").unwrap();
+        assert_eq!(run_codec_chunked(&mut dec_depth, &gz_bytes, 4, 8).unwrap(), b"depth-ok");
+
+        let guard = DecompressionGuardConfig::new().with_max_output_bytes(64);
+        let mut dec_zwin = ContentEncodingDecoder::from_header_guarded_with_max_zstd_window(b"zstd", 2, guard, 128 * 1024).unwrap();
+        let z_bytes = codec_all(ZstdEncoder::with_level(CompressionLevel::Fast), b"zwin-ok").unwrap();
+        assert_eq!(run_codec_chunked(&mut dec_zwin, &z_bytes, 5, 8).unwrap(), b"zwin-ok");
+
+        // DcbDecoder::with_decoder, DczEncoder/DczDecoder::from_dictionary_and_sha256, Zstd dict max_size, ZstdEncoder::checksum
+        let dict_bytes = b"shared-dictionary-content-for-dcb-and-dcz-compression-tests-0123456789";
+        let dict_sha = marbhttp_body::digest::Sha256::digest(dict_bytes);
+        let bdict = BrotliSharedDictionary::new(dict_bytes).unwrap();
+        let dcb_wire = codec_all(DcbEncoder::with_level(bdict.clone(), CompressionLevel::Fast), b"shared-dictionary-content payload").unwrap();
+        let dcb_out = codec_all(DcbDecoder::with_decoder(bdict, BrotliDecoder::new()), &dcb_wire).unwrap();
+        assert_eq!(dcb_out, b"shared-dictionary-content payload");
+
+        assert_eq!(ZstdEncoderDictionary::from_raw_with_max_size(dict_bytes, 8).unwrap_err(), CodecError::DecompressedTooLarge);
+        assert_eq!(ZstdDecoderDictionary::from_raw_with_max_size(dict_bytes, 8).unwrap_err(), CodecError::DecompressedTooLarge);
+        assert_eq!(ZstdEncoderDictionary::from_formatted_with_max_size(&[0x37, 0xA4, 0x30, 0xEC, 1, 2], 4).unwrap_err(), CodecError::DecompressedTooLarge);
+        assert_eq!(ZstdDecoderDictionary::from_formatted_with_max_size(&[0x37, 0xA4, 0x30, 0xEC, 1, 2], 4).unwrap_err(), CodecError::DecompressedTooLarge);
+
+        let z_enc_dict = ZstdEncoderDictionary::from_raw_with_max_size(dict_bytes, 1024).unwrap();
+        let z_dec_dict = ZstdDecoderDictionary::from_raw_with_max_size(dict_bytes, 1024).unwrap();
+        let dcz_wire = codec_all(DczEncoder::from_dictionary_and_sha256(z_enc_dict, dict_sha, CompressionLevel::Fast), b"shared-dictionary-content zstd").unwrap();
+        let dcz_out = codec_all(DczDecoder::from_dictionary_and_sha256(z_dec_dict, dict_sha, 1024 * 1024), &dcz_wire).unwrap();
+        assert_eq!(dcz_out, b"shared-dictionary-content zstd");
+
+        let zchk = ZstdEncoder::with_level(CompressionLevel::Fast).with_checksum(true);
+        assert!(zchk.checksum());
+
+        // ComputedDigests::to_trailer_pair
+        let mut ds = BodyDigestHasher::new(DigestAlgorithms::sha256());
+        ds.update(b"trailer-body");
+        let (tname, tval) = ds.finalize().to_trailer_pair(DigestHeaderKind::ReprDigest).unwrap();
+        assert_eq!(tname, b"Repr-Digest");
+        assert!(tval.starts_with(b"sha-256=:"));
+    }
+
+    #[test]
+    fn alloc_multipart_builder_variants_text_bounded_and_transcoder_variants() {
+        let cfg = MultipartConfig::new().with_max_parts(8);
+        let b1: MultipartBodyBuilder<core::convert::Infallible> = MultipartBodyBuilder::byteranges_from_random_bytes([0x11; 30]);
+        assert!(b1.content_type().starts_with("multipart/byteranges; boundary="));
+
+        let b4: MultipartBodyBuilder<core::convert::Infallible, _> = MultipartBodyBuilder::from_random_bytes_with_policy([0x33; 30], cfg);
+        assert_eq!(b4.policy().max_parts, 8);
+
+        let b5: MultipartBodyBuilder<core::convert::Infallible, _> = MultipartBodyBuilder::byteranges_with_policy(b"br-pol", 70, cfg).unwrap();
+        assert_eq!(b5.boundary(), b"br-pol");
+
+        let b6: MultipartBodyBuilder<core::convert::Infallible, _> = MultipartBodyBuilder::byteranges_from_random_bytes_with_policy([0x44; 30], cfg);
+        assert_eq!(b6.policy().max_parts, 8);
+
+        // stream_part_utf8 & stream_part_utf8_with_headers + BodyMultipartField::text_bounded
+        let built = MultipartBodyBuilder::<core::convert::Infallible>::new(b"utf8-bnd")
+            .unwrap()
+            .stream_part_utf8(b"doc", Some("café.txt"), Some(b"text/plain"), Full::new(b"hello utf8"))
+            .unwrap()
+            .stream_part_utf8_with_headers(b"note", Some("naïve.md"), Some(b"text/markdown"), [(b"X-Tag".as_slice(), b"v1".as_slice())], Full::new(b"0123456789"))
+            .unwrap()
+            .build()
+            .unwrap();
+        let wire = drain_body_data(built).unwrap();
+
+        let dec = MultipartDecoder::new(b"utf8-bnd", cfg).unwrap();
+        let mut mp: BodyMultipart<_, _, 128> = dec.into_body_multipart(Full::new(wire.as_slice()));
+        let mut f1 = mp.next_field().unwrap().unwrap();
+        assert_eq!(f1.text_bounded(64).unwrap(), "hello utf8");
+        let mut f2 = mp.next_field().unwrap().unwrap();
+        assert!(f2.text_bounded(4).is_err(), "text_bounded must reject payloads exceeding max_bytes");
+
+        // ContentTranscoder::{from_plan_with_guard, from_guarded_decoder, origin, target} + TranscodeBody::from_plan_with_guard
+        let plain = b"transcode-guard-payload-repeated-repeated-repeated-repeated-repeated".repeat(4);
+        let gz = codec_all(GzipEncoder::with_level(CompressionLevel::Fast), &plain).unwrap();
+        let plan = negotiate_transcoding(ContentEncoding::Gzip, Some(b"zstd"), Some(b"text/plain"), Some(plain.len() as u64), &TranscodePolicy::new()).unwrap();
+        let guard = DecompressionGuardConfig::new().with_max_output_bytes(4096);
+
+        let mut tc = ContentTranscoder::from_plan_with_guard(&plan, CompressionLevel::Fast, guard).unwrap();
+        assert_eq!((tc.origin(), tc.target()), (ContentEncoding::Gzip, ContentEncoding::Zstd));
+        let z_out = run_codec_chunked(&mut tc, &gz, 13, 29).unwrap();
+        assert_eq!(codec_all(ZstdDecoder::new(), &z_out).unwrap(), plain);
+
+        let inner_dec = BoundedDecoder::new(ContentEncodingDecoder::from_header(b"gzip").unwrap(), guard);
+        let mut tc2 = ContentTranscoder::from_guarded_decoder(ContentEncoding::Gzip, inner_dec, ContentEncoding::Br, CompressionLevel::Fast);
+        assert_eq!((tc2.origin(), tc2.target()), (ContentEncoding::Gzip, ContentEncoding::Br));
+        let br_out = run_codec_chunked(&mut tc2, &gz, 11, 23).unwrap();
+        assert_eq!(codec_all(BrotliDecoder::new(), &br_out).unwrap(), plain);
+
+        let mut tb = TranscodeBody::from_plan_with_guard(Full::new(gz.as_slice()), &plan, CompressionLevel::Fast, guard).unwrap();
+        let mut tb_bytes = Vec::new();
+        while let Some(frame) = tb.next_frame().unwrap() {
+            if let BodyFrame::Data(d) = frame {
+                tb_bytes.extend_from_slice(&d);
+            }
+        }
+        assert_eq!(codec_all(ZstdDecoder::new(), &tb_bytes).unwrap(), plain);
+    }
+}
+
+#[cfg(feature = "std")]
+mod std_coverage {
+    use std::io::{Cursor, Read, Write};
+
+    use marbhttp_body::codec::{CodecReader, CodecWriter, CompressionLevel, GzipDecoder, GzipEncoder};
+    use marbhttp_body::multipart::{MultipartBodyBuilder, MultipartConfig, MultipartEncoder};
+    use marbhttp_body::ndjson::{NdjsonConfig, NdjsonEncoder, NdjsonWriter};
+
+    #[test]
+    fn std_codec_reader_writer_multipart_random_and_ndjson_writer() {
+        let mut w: CodecWriter<_, _, 1024> = CodecWriter::new(Vec::new(), GzipEncoder::with_level(CompressionLevel::Fast));
+        let _ = w.codec();
+        let _ = w.codec_mut();
+        w.write_all(b"std-codec-reader-writer-roundtrip").unwrap();
+        let compressed = w.finish().unwrap();
+
+        let mut r: CodecReader<_, _, 1024> = CodecReader::new(Cursor::new(compressed), GzipDecoder::new());
+        let _ = r.codec();
+        let _ = r.codec_mut();
+        let mut out = Vec::new();
+        r.read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"std-codec-reader-writer-roundtrip");
+
+        let cfg = MultipartConfig::new().with_max_parts(6);
+        let menc = MultipartEncoder::with_random_boundary_and_policy(cfg);
+        assert_eq!(menc.policy().max_parts, 6);
+
+        let b1: MultipartBodyBuilder<core::convert::Infallible> = MultipartBodyBuilder::byteranges_with_random_boundary();
+        assert!(b1.content_type().starts_with("multipart/byteranges; boundary="));
+        let b3: MultipartBodyBuilder<core::convert::Infallible, _> = MultipartBodyBuilder::with_random_boundary_and_policy(cfg);
+        assert_eq!(b3.policy().max_parts, 6);
+        let b4: MultipartBodyBuilder<core::convert::Infallible, _> = MultipartBodyBuilder::byteranges_with_random_boundary_and_policy(cfg);
+        assert_eq!(b4.policy().max_parts, 6);
+
+        let mut nw = NdjsonWriter::new(Vec::new(), NdjsonEncoder::new(NdjsonConfig::new()));
+        assert_eq!(nw.records_written(), 0);
+        nw.write_record(b"{\"id\":1}").unwrap();
+        nw.write_record(b"{\"id\":2}").unwrap();
+        assert_eq!(nw.records_written(), 2);
+    }
+}
