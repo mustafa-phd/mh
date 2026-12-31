@@ -143,4 +143,12 @@ assert doc["corpus"] == "web"
 assert len(doc["results"]) == 20
 ' || fail "codecs offline web corpus JSON smoke run failed"
 
-pass "codecs offline build & 20-row JSON/TSV + web corpus smoke run verified"
+"${TMP_BIN}" --self-test --corpus mixed --json | python3 -B -c '
+import json, sys
+doc = json.load(sys.stdin)
+assert doc["schema_version"] == 1
+assert doc["corpus"] == "mixed"
+assert len(doc["results"]) == 20
+' || fail "codecs offline mixed corpus JSON smoke run failed"
+
+pass "codecs offline build & 20-row JSON/TSV + web/mixed multi-block corpus smoke run verified"
