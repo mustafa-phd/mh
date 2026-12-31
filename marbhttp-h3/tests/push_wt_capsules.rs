@@ -1864,4 +1864,66 @@ mod security_dos_and_uni_isolation {
         p.s.stop_sending_webtransport_stream(&mut p.st, 1, 102).unwrap();
         assert_eq!(p.st.stopped, vec![(6, wt_error_to_h3(100)), (4, wt_error_to_h3(101)), (1, wt_error_to_h3(102))]);
     }
+
+    #[test]
+    fn webtransport_reset_stream_rejects_peer_uni_streams() {
+        let mut p = DriverPair::wt(4);
+        crate::attach_wt_children(&mut p, 0);
+
+        // Client role: reject peer-initiated uni streams (opened 7, unopened 11, peer control 3) without mutating state or emitting RESET_STREAM.
+        for peer_uni in [7u64, 11, 3] {
+            assert_eq!(p.c.reset_stream(&mut p.ct, peer_uni, H3ErrorCode::RequestCancelled), Err(H3Error::IdError));
+            assert_eq!(p.c.reset_webtransport_stream(&mut p.ct, peer_uni, 42), Err(H3Error::IdError));
+        }
+        assert!(p.ct.resets.is_empty());
+
+        // Server role: reject peer-initiated uni streams (opened 6, unopened 10, peer control 2) without mutating state or emitting RESET_STREAM.
+        for peer_uni in [6u64, 10, 2] {
+            assert_eq!(p.s.reset_stream(&mut p.st, peer_uni, H3ErrorCode::RequestCancelled), Err(H3Error::IdError));
+            assert_eq!(p.s.reset_webtransport_stream(&mut p.st, peer_uni, 99), Err(H3Error::IdError));
+        }
+        assert!(p.st.resets.is_empty());
+
+        // Peer-initiated uni streams remain intact and still deliver incoming data.
+        p.clear_io();
+        p.s.send_webtransport_uni_data(&mut p.st, 7, b"server-still-readable", true).unwrap();
+        let s_uni7 = uni_bytes(&p.st.uni, 7);
+        let mut cli_got = Vec::new();
+        p.c.process_event(&mut p.ct, TransportEvent::UniStreamData { stream_id: 7, data: &s_uni7, fin: true }, |ev, _| {
+            if let H3Event::WebTransportUniData { stream_id: 7, data, .. } = ev {
+                cli_got.extend_from_slice(data);
+            }
+        })
+        .unwrap();
+        assert_eq!(cli_got, b"server-still-readable");
+
+        p.c.send_webtransport_uni_data(&mut p.ct, 6, b"client-still-readable", true).unwrap();
+        let c_uni6 = uni_bytes(&p.ct.uni, 6);
+        let mut srv_got = Vec::new();
+        p.s.process_event(&mut p.st, TransportEvent::UniStreamData { stream_id: 6, data: &c_uni6, fin: true }, |ev, _| {
+            if let H3Event::WebTransportUniData { stream_id: 6, data, .. } = ev {
+                srv_got.extend_from_slice(data);
+            }
+        })
+        .unwrap();
+        assert_eq!(srv_got, b"client-still-readable");
+
+        // Locally initiated critical uni streams remain rejected with ClosedCriticalStream and emit no RESET_STREAM.
+        assert_eq!(p.c.reset_stream(&mut p.ct, 2, H3ErrorCode::NoError), Err(H3Error::ClosedCriticalStream));
+        assert_eq!(p.c.reset_webtransport_stream(&mut p.ct, 2, 1), Err(H3Error::ClosedCriticalStream));
+        assert_eq!(p.s.reset_stream(&mut p.st, 3, H3ErrorCode::NoError), Err(H3Error::ClosedCriticalStream));
+        assert_eq!(p.s.reset_webtransport_stream(&mut p.st, 3, 1), Err(H3Error::ClosedCriticalStream));
+        assert!(p.ct.resets.is_empty() && p.st.resets.is_empty());
+
+        // Locally initiated non-critical uni streams and both client-/server-initiated bidi streams continue to be accepted.
+        p.c.reset_webtransport_stream(&mut p.ct, 6, 43).unwrap();
+        p.c.reset_webtransport_stream(&mut p.ct, 4, 44).unwrap();
+        p.c.reset_webtransport_stream(&mut p.ct, 1, 45).unwrap();
+        assert_eq!(p.ct.resets, vec![(6, wt_error_to_h3(43)), (4, wt_error_to_h3(44)), (1, wt_error_to_h3(45))]);
+
+        p.s.reset_webtransport_stream(&mut p.st, 7, 100).unwrap();
+        p.s.reset_webtransport_stream(&mut p.st, 4, 101).unwrap();
+        p.s.reset_webtransport_stream(&mut p.st, 1, 102).unwrap();
+        assert_eq!(p.st.resets, vec![(7, wt_error_to_h3(100)), (4, wt_error_to_h3(101)), (1, wt_error_to_h3(102))]);
+    }
 }
