@@ -1935,8 +1935,7 @@ impl QuinnH3SendStream {
     /// Maps RFC 9218 urgency (`0..=7`) to `quinn` stream priority (`7` highest .. `0` lowest).
     #[inline]
     pub fn set_priority(&self, priority: H3Priority) -> Result<(), QuinnH3Error> {
-        let quinn_prio = i32::from(7u8.saturating_sub(priority.urgency.min(7)));
-        self.send.set_priority(quinn_prio)?;
+        self.send.set_priority(crate::transport::h3_priority_to_quinn(priority))?;
         Ok(())
     }
 }
