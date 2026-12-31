@@ -2495,9 +2495,7 @@ impl<P: MultipartEncodePolicy> MultipartEncoder<P> {
             .and_then(|n| n.checked_add(ct_pre.len()))
             .and_then(|n| n.checked_add(ct_val.len()))
             .ok_or(ME::SinkOverflow)?;
-        if !out.claim_is_zero_fill()
-            && let Some(dst) = out.try_claim_slice(total)
-        {
+        if let Some(dst) = out.try_claim_slice(total) {
             let mut p = 0usize;
             for s in [delim, bnd, b"\r\nContent-Disposition: form-data; name=\"", name, b"\"; filename=\"", &fb[..pref]] {
                 if !s.is_empty() {
@@ -2703,8 +2701,9 @@ impl<P: MultipartEncodePolicy> MultipartEncoder<P> {
             Ok(())
         })
     }
-    #[inline(never)]
-    fn start_byterange_part_dyn(&mut self, content_type: &[u8], start: u64, end: u64, total: u64, out: &mut dyn ByteSink) -> Result<usize, ME> {
+    #[doc = "Starts a `multipart/byteranges` part with `Content-Type` and `Content-Range: bytes start-end/total`."]
+    #[inline]
+    pub fn start_byterange_part<S: ByteSink + ?Sized>(&mut self, content_type: &[u8], start: u64, end: u64, total: u64, out: &mut S) -> Result<usize, ME> {
         self.policy.check_boundary()?;
         bail_if!(start > end || end >= total, ME::InvalidRange);
         bail_if!(self.is_finished(), ME::AlreadyFinished);
@@ -2729,11 +2728,6 @@ impl<P: MultipartEncodePolicy> MultipartEncoder<P> {
         self.policy.commit_part(budget);
         Ok(n)
     }
-    #[doc = "Starts a `multipart/byteranges` part with `Content-Type` and `Content-Range: bytes start-end/total`."]
-    #[inline(always)]
-    pub fn start_byterange_part<S: ByteSink + ?Sized>(&mut self, content_type: &[u8], start: u64, end: u64, total: u64, out: &mut S) -> Result<usize, ME> {
-        self.start_byterange_part_dyn(content_type, start, end, total, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
-    }
     #[doc = "Writes part payload bytes directly into `out`."]
     #[inline]
     pub fn write_body<S: ByteSink + ?Sized>(&mut self, data: &[u8], out: &mut S) -> Result<usize, ME> {
@@ -2748,19 +2742,15 @@ impl<P: MultipartEncodePolicy> MultipartEncoder<P> {
         self.policy.commit_body(body_budget);
         Ok(data.len())
     }
-    #[inline(never)]
-    fn finish_dyn(&mut self, out: &mut dyn ByteSink) -> Result<usize, ME> {
+    #[doc = "Writes the closing `--boundary--\\r\\n` delimiter into `out`, marking the encoder finished."]
+    #[inline]
+    pub fn finish<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, ME> {
         self.policy.check_boundary()?;
         bail_if!(self.is_finished(), ME::AlreadyFinished);
         let n = write_segments(out, &[self.delim_prefix(), self.boundary(), b"--\r\n"])?;
         self.flags |= ENC_FLG_FINISHED;
         self.wire_written += n as u64;
         Ok(n)
-    }
-    #[doc = "Writes the closing `--boundary--\\r\\n` delimiter into `out`, marking the encoder finished."]
-    #[inline(always)]
-    pub fn finish<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, ME> {
-        self.finish_dyn(&mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
     }
     #[doc = "Writes the `multipart/form-data; boundary=...` `Content-Type` header value into `out`, quoting the boundary if required by RFC 2046."]
     #[inline]

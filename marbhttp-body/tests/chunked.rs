@@ -1426,3 +1426,65 @@ fn te_list_parser_fast_path_and_chunked_drain_incremental_splits() {
     assert!(matches!(bd(F::Chunked, BodyConfig::new()).drain(wire, 4).unwrap(), DrainStep::LimitExceeded { .. }));
     assert_eq!(drive_uni(&mut bd(F::Chunked, BodyConfig::new()), wire, wire.len(), false).unwrap().0, b"hello world");
 }
+
+#[test]
+fn body_decoder_drain_after_partial_uniform_step_parity() {
+    let chunk_body = [b'x'; 256];
+    let mut one = Vec::with_capacity(263);
+    one.extend_from_slice(b"100\r\n");
+    one.extend_from_slice(&chunk_body);
+    one.extend_from_slice(b"\r\n");
+    let mut wire = one.repeat(32);
+    let body_end = wire.len() + 5;
+    wire.extend_from_slice(b"0\r\n\r\nGET /next HTTP/1.1\r\n");
+
+    let mut base = bd(F::Chunked, BodyConfig::new());
+    let base_res = base.drain(&wire, usize::MAX).unwrap();
+    assert_eq!((base_res, base.is_done(), base.total_decoded(), base.wire_read(), base.can_keep_alive()), (DrainStep::Done { consumed: body_end }, true, 32 * 256, body_end as u64, true));
+
+    // Partial step(s) leave ChunkedPullCore in PS::SizeCached; draining the rest must match baseline exactly.
+    for pre_steps in [1usize, 3, 15] {
+        let (mut dec, mut off) = (bd(F::Chunked, BodyConfig::new()), 0usize);
+        for _ in 0..pre_steps {
+            let Step::Data { data, consumed } = dec.step(&wire[off..]).unwrap() else { panic!() };
+            assert_eq!(data.len(), 256);
+            off += consumed;
+        }
+        let step = dec.drain(&wire[off..], usize::MAX).unwrap();
+        assert_eq!((step, dec.is_done(), dec.total_decoded(), dec.wire_read(), dec.can_keep_alive()), (DrainStep::Done { consumed: body_end - off }, true, base.total_decoded(), base.wire_read(), true));
+    }
+
+    // Mid-run max_wire_bytes limit after partial step preserves exact accounting and completes cleanly.
+    let (mut lim_dec, mut lim_off) = (bd(F::Chunked, BodyConfig::new()), 0usize);
+    let Step::Data { consumed: c0, .. } = lim_dec.step(&wire).unwrap() else { panic!() };
+    lim_off += c0;
+    let first_drain = lim_dec.drain(&wire[lim_off..], 1000).unwrap();
+    let DrainStep::LimitExceeded { consumed: d1 } = first_drain else { panic!("expected LimitExceeded, got {first_drain:?}") };
+    lim_off += d1;
+    assert!(!lim_dec.is_done() && !lim_dec.can_keep_alive());
+    let mut fresh_lim = bd(F::Chunked, BodyConfig::new());
+    let fresh_first = fresh_lim.drain(&wire, c0 + 1000).unwrap();
+    assert_eq!(
+        (fresh_first, lim_dec.total_decoded(), lim_dec.wire_read(), lim_dec.can_keep_alive()),
+        (DrainStep::LimitExceeded { consumed: lim_off }, fresh_lim.total_decoded(), fresh_lim.wire_read(), fresh_lim.can_keep_alive())
+    );
+    let second_drain = lim_dec.drain(&wire[lim_off..], usize::MAX).unwrap();
+    assert_eq!(
+        (second_drain, lim_dec.is_done(), lim_dec.total_decoded(), lim_dec.wire_read(), lim_dec.can_keep_alive()),
+        (DrainStep::Done { consumed: body_end - lim_off }, true, base.total_decoded(), base.wire_read(), true)
+    );
+
+    // Fallback with trailers and max_body enforcement after PS::SizeCached.
+    let mut trl_wire = one.repeat(8);
+    let trl_end = trl_wire.len() + b"0\r\nX-Trl: ok\r\n\r\n".len();
+    trl_wire.extend_from_slice(b"0\r\nX-Trl: ok\r\n\r\n");
+    let mut trl_dec = bd(F::Chunked, BodyConfig::new());
+    let Step::Data { consumed: tc0, .. } = trl_dec.step(&trl_wire).unwrap() else { panic!() };
+    assert_eq!(
+        (trl_dec.drain(&trl_wire[tc0..], usize::MAX).unwrap(), trl_dec.total_decoded(), trl_dec.wire_read(), trl_dec.can_keep_alive()),
+        (DrainStep::Done { consumed: trl_end - tc0 }, 8 * 256, trl_end as u64, true)
+    );
+    let mut tight = bd(F::Chunked, BodyConfig::new().with_max_body(1024));
+    let Step::Data { consumed: mc0, .. } = tight.step(&trl_wire).unwrap() else { panic!() };
+    assert_eq!((tight.drain(&trl_wire[mc0..], usize::MAX), tight.is_errored(), tight.can_keep_alive()), (Err(E::BodyTooLarge), true, false));
+}
