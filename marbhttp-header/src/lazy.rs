@@ -27,42 +27,11 @@ pub struct LazyHead {
     #[doc = "Byte offset where the terminating blank line starts."]
     pub headers_end: u32,
 }
-#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2", not(feature = "simd-tier-override"))))]
-#[cold]
-#[inline(never)]
-fn parse_head_err_code(status: u64, over: bool) -> Error {
-    match status {
-        1 if over => Error::Invalid,
-        1 => Error::Incomplete,
-        2 => Error::Invalid,
-        _ => Error::TooManyHeaders,
-    }
-}
 #[doc = "Parses the HTTP/1.x request line and locates the terminating blank line without eagerly parsing headers."]
 #[inline(always)]
 pub fn parse_head(buf: &[u8]) -> Result<(LazyHead, usize), Error> {
     let head = if buf.len() > crate::simd::MAX_TOTAL { &buf[..crate::simd::MAX_TOTAL] } else { buf };
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2", not(feature = "simd-tier-override")))]
-    {
-        crate::simd::parse_lazy_head_native(head).map_err(|e| if e == Error::Incomplete && buf.len() > crate::simd::MAX_TOTAL { Error::Invalid } else { e })
-    }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2", not(feature = "simd-tier-override"))))]
-    {
-        let (w0, w1) = crate::simd::parse_lazy_head(head);
-        let status = w1 >> 62;
-        if status != 0 {
-            return Err(parse_head_err_code(status, buf.len() > crate::simd::MAX_TOTAL));
-        }
-        let hs = (w0 & 0x1f_ffff) as u32;
-        let end = ((w0 >> 21) & 0x1f_ffff) as u32;
-        let mlen = ((w0 >> 42) & 0xf_ffff) as u32;
-        let version = ((w0 >> 62) & 1) as u8;
-        let consumed = (end as usize) + 1 + ((w0 >> 63) as usize);
-        let poff = (w1 & 0x1f_ffff) as u32;
-        let plen = ((w1 >> 21) & 0x1f_ffff) as u32;
-        let moff = ((w1 >> 42) & 0xf_ffff) as u32;
-        Ok((LazyHead { method: Span { off: moff, len: mlen }, path: Span { off: poff, len: plen }, version, headers_start: hs, headers_end: end }, consumed))
-    }
+    crate::simd::parse_lazy_head(head).map_err(|e| if e == Error::Incomplete && buf.len() > crate::simd::MAX_TOTAL { Error::Invalid } else { e })
 }
 #[doc = "Parses a contiguous buffer of pipelined HTTP/1.x request heads lazily into `out`, returning `(parsed_count, bytes_consumed)`."]
 #[doc = "Stops cleanly on an incomplete trailing head and hoists runtime SIMD dispatch once across the entire batch."]

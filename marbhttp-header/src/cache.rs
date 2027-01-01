@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! RFC 9111 HTTP caching codecs re-exported from [`marbhttp_header_secure::cache`].
 
 pub use marbhttp_header_secure::cache::*;
