@@ -1,6 +1,6 @@
 # Verification
 
-Workspace crates: `marbhttp-header` (`RequestN<N>`, `Request = RequestN<48>`, `ResponseN<N>`, `Response = ResponseN<48>`), `marbhttp-header-secure`, `marbhttp-body`, `marbhttp-body-secure`, `marbhttp-h2`, and `marbhttp-h3` (plus `bench` harnesses and `marbhttp-header/fuzz`).
+Workspace crates: `marbhttp-header` (`RequestN<N>`, `Request = RequestN<48>`, `ResponseN<N>`, `Response = ResponseN<48>`), `marbhttp-header-secure`, `marbhttp-body`, `marbhttp-body-secure`, `marbhttp-h2`, and `marbhttp-h3` (plus `bench` harnesses, `marbhttp-header/fuzz`, and root `fuzz`).
 Baseline toolchains: stable rustc 1.89+ (MSRV) / 1.100.1, nightly rustc for Miri/ASan.
 Zero memory errors and zero UB in every run below. No run reported
 an AddressSanitizer error, a Miri UB error, or a test failure.
@@ -81,8 +81,10 @@ invalid UTF-8 target) — all rejected with 0 errors.
 - ASan redzones catch reads past the allocation; reads inside a Vec's
   spare capacity are not flagged. The boundary and fuzz inputs are
   exact-size, so this gap does not apply to the tail proof above.
-- Bounded model checking (Kani harnesses in `bench/src/kani_proofs.rs`,
-  run via `cargo kani -p bench` / `bench/verify/run_security_verify.sh`)
+- Bounded model checking (Kani harnesses in `bench/src/kani_proofs.rs` and
+  `marbhttp-header/src/kani_proofs.rs`, run via `cargo kani -p bench`,
+  `cargo kani -p marbhttp-header`, `bash scripts/verify_guardrails.sh --verify-kani`,
+  or `bench/verify/run_security_verify.sh`)
   and staged formal verification (AnTT models in `verification/antt/`
   and Rattle Bazel sidecar in `verification/rattle/`) are available when
   their respective toolchains are installed.
@@ -95,9 +97,11 @@ Matches `.githooks/pre-commit` (including `scripts/verify_guardrails.sh` for for
 bash scripts/verify_guardrails.sh
 cargo metadata --locked --format-version 1 >/dev/null
 cargo metadata --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --format-version 1 >/dev/null
+cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 >/dev/null
 cargo fmt --all -- --check
 git ls-files --cached --others --exclude-standard '*.rs' | grep -v '^bench/competitors_ext/' | xargs rustfmt --config-path rustfmt.toml --edition 2024 --check
 rustfmt --config-path rustfmt.toml --check marbhttp-header/fuzz/fuzz_targets/*.rs
+rustfmt --config-path rustfmt.toml --edition 2024 --check fuzz/fuzz_targets/*.rs
 bash scripts/test_debug_fast.sh
 cargo test --release --workspace --lib --tests --bins
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
@@ -136,9 +140,12 @@ cargo clippy --no-deps --workspace --all-targets -- -D warnings
 cargo clippy --no-deps -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 --all-features --all-targets -- -D warnings
 cargo clippy --no-deps -p marbhttp-h3 --features std --all-targets -- -D warnings
 cargo check --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --target-dir target/fuzz --all-targets
+cargo check --manifest-path fuzz/Cargo.toml --locked --target-dir target/fuzz --all-targets
 cargo clippy --no-deps --locked --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir target/fuzz --all-targets -- -D warnings
+cargo clippy --no-deps --locked --manifest-path fuzz/Cargo.toml --target-dir target/fuzz --all-targets -- -D warnings
 ```
 
+- Optional tool-gated Kani bounded model checking (run automatically by `.githooks/pre-push` when `cargo-kani` is installed, or enforced via `STRICT_KANI=1`): `cargo kani -p bench` and `cargo kani -p marbhttp-header` (or `bash scripts/verify_guardrails.sh --verify-kani`)
 - Optional tool-gated HTTP/3 `tokio-quiche` transport-adapter Clippy & tests (run automatically by `.githooks/pre-push` when `cmake`, `clang`, `perl`, and `go` are installed): `cargo clippy --no-deps -p marbhttp-h3 --features tokio-quiche --all-targets -- -D warnings` and `cargo test -p marbhttp-h3 --features tokio-quiche --lib --tests`
 
 - Differential & security parity: `cargo run --release --bin difffuzz -p bench` and `cargo run --release --bin sec_diff -p bench`
