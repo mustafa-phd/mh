@@ -123,10 +123,18 @@ pub(super) const RK_PATH: u8 = 4;
 pub(super) const RK_CL: u8 = 5;
 pub(super) const RK_OTHER: u8 = 6;
 
-def_methods! {
-    @raw #[cold] #[inline(never)] pub(super) fn next_seed64() -> u64 => { next_intmap_seed() | 1 }
-    @raw #[inline(always)] pub(super) fn static_name_hash(seed: u64, static_idx: usize) -> u64 => { splitmix64_mix(seed ^ (static_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) }
-    @raw #[inline(always)] pub(super) fn mix_val_hash(hn: u64, v: &[u8]) -> u64 => { hash_bytes_wy::<false>(v, hn) }
+#[cold]
+#[inline(never)]
+pub(super) fn next_seed64() -> u64 {
+    next_intmap_seed() | 1
+}
+#[inline(always)]
+pub(super) fn static_name_hash(seed: u64, static_idx: usize) -> u64 {
+    splitmix64_mix(seed ^ (static_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+}
+#[inline(always)]
+pub(super) fn mix_val_hash(hn: u64, v: &[u8]) -> u64 {
+    hash_bytes_wy::<false>(v, hn)
 }
 
 #[inline(always)]
@@ -189,7 +197,10 @@ pub(super) fn eq_bounded_diff<const MIN: usize, const MAX: usize>(a: &[u8], b: &
 pub(super) fn eq_bounded<const MIN: usize, const MAX: usize>(a: &[u8], b: &[u8]) -> bool {
     eq_bounded_diff::<MIN, MAX>(a, b) == 0
 }
-def_methods! { @raw #[inline(always)] pub(super) const fn pack_exact_fp(h: u64, nl: usize, vl: usize) -> u32 => { ((h as u32) ^ ((nl as u32) << 16) ^ (vl as u32)) | 1 } }
+#[inline(always)]
+pub(super) const fn pack_exact_fp(h: u64, nl: usize, vl: usize) -> u32 {
+    ((h as u32) ^ ((nl as u32) << 16) ^ (vl as u32)) | 1
+}
 
 #[inline(always)]
 pub(super) fn decode_int_fast<const PB: u8>(buf: &[u8], pos: usize) -> Result<(usize, usize), H2Error> {
@@ -213,7 +224,11 @@ pub(super) fn split_hpack_str_at(buf: &[u8], pos: usize) -> Result<(&[u8], usize
     Ok((buf.get(s..e).ok_or(H2Error::CompressionError)?, e, (first & 0x80) != 0))
 }
 
-def_methods! { @raw #[inline(always)] const fn static_name_slot(name: &[u8]) -> usize => { let l = name.len(); (((((name[0] as u32) | ((name[1] as u32) << 8) | ((name[l - 2] as u32) << 16) | ((name[l - 1] as u32) << 24)) ^ ((l as u32) << 5)).wrapping_mul(1429) >> 14) & 127) as usize } }
+#[inline(always)]
+const fn static_name_slot(name: &[u8]) -> usize {
+    let l = name.len();
+    (((((name[0] as u32) | ((name[1] as u32) << 8) | ((name[l - 2] as u32) << 16) | ((name[l - 1] as u32) << 24)) ^ ((l as u32) << 5)).wrapping_mul(1429) >> 14) & 127) as usize
+}
 
 static STATIC_NAME_HASH: Aligned64<[u8; 128]> = Aligned64({
     let (mut t, mut i) = ([0u8; 128], 14usize);
@@ -259,7 +274,12 @@ fn find_static_pseudo(name: &[u8], value: &[u8]) -> Option<(usize, bool)> {
     }
 }
 
-def_methods! { @raw #[inline(always)] pub(super) fn static_name_at(idx: usize) -> &'static [u8] => { let m = STATIC_META_U32[idx]; let (off, nl) = ((m & 0xFFF) as usize, ((m >> 12) & 0x3F) as usize); &STATIC_PACKED_BUF[off..off + nl] } }
+#[inline(always)]
+pub(super) fn static_name_at(idx: usize) -> &'static [u8] {
+    let m = STATIC_META_U32[idx];
+    let (off, nl) = ((m & 0xFFF) as usize, ((m >> 12) & 0x3F) as usize);
+    &STATIC_PACKED_BUF[off..off + nl]
+}
 
 #[inline(always)]
 pub(super) fn find_static(name: &[u8], value: &[u8]) -> Option<(usize, bool)> {
@@ -272,22 +292,46 @@ pub(super) fn find_static(name: &[u8], value: &[u8]) -> Option<(usize, bool)> {
     (idx != 0 && eq_bytes_swar(static_name_at(idx), name)).then(|| (idx, if idx == 16 { eq_bytes_swar(value, b"gzip, deflate") } else { value.is_empty() }))
 }
 
-def_methods! {
-    @raw #[inline(always)] pub(super) fn static_entry_meta(index: usize) -> (usize, usize, usize, u8, u8) => { let m = STATIC_META_U32[index]; ((m & 0xFFF) as usize, ((m >> 12) & 0x3F) as usize, ((m >> 18) & 0x3F) as usize, (m >> 24) as u8, ((m >> 28) & 7) as u8) }
-    @raw #[inline(always)] pub(super) const fn static_span_header(m: u32) -> SpanHeader => { let (o, nl, t) = (m & 0xFFF, (m >> 12) & 0x3F, (m >> 18) & 0x3F); SpanHeader { name: Span { off: o, len: nl }, value: Span { off: o + nl, len: t - nl } } }
+#[inline(always)]
+pub(super) fn static_entry_meta(index: usize) -> (usize, usize, usize, u8, u8) {
+    let m = STATIC_META_U32[index];
+    ((m & 0xFFF) as usize, ((m >> 12) & 0x3F) as usize, ((m >> 18) & 0x3F) as usize, (m >> 24) as u8, ((m >> 28) & 7) as u8)
+}
+#[inline(always)]
+pub(super) const fn static_span_header(m: u32) -> SpanHeader {
+    let (o, nl, t) = (m & 0xFFF, (m >> 12) & 0x3F, (m >> 18) & 0x3F);
+    SpanHeader { name: Span { off: o, len: nl }, value: Span { off: o + nl, len: t - nl } }
 }
 
 macro_rules! impl_lru4_arena_slot {
     ($ty:ty, is_live: |$s_live:ident| $live:expr, invalidate: |$s_inv:ident| $inv:expr, aux_len: $aux_len:ident) => {
         impl marbhttp_header_secure::binary_http::Lru4ArenaSlot for $ty {
             const EMPTY: Self = Self::EMPTY;
-            def_methods! {
-                @raw #[inline(always)] fn is_live(&self) -> bool => { let $s_live = self; $live }
-                @raw #[inline(always)] fn invalidate(&mut self) => { let $s_inv = self; $inv }
-                @raw #[inline(always)] fn buf_span(&self) -> (usize, usize) => { (self.buf_off as usize, self.buf_len as usize) }
-                @raw #[inline(always)] fn aux_span(&self) -> (usize, usize) => { (self.aux_off as usize, self.$aux_len as usize) }
-                @raw #[inline(always)] fn set_buf_off(&mut self, new_off: usize) => { self.buf_off = new_off as u32; }
-                @raw #[inline(always)] fn set_aux_off(&mut self, new_off: usize) => { self.aux_off = new_off as u16; }
+            #[inline(always)]
+            fn is_live(&self) -> bool {
+                let $s_live = self;
+                $live
+            }
+            #[inline(always)]
+            fn invalidate(&mut self) {
+                let $s_inv = self;
+                $inv
+            }
+            #[inline(always)]
+            fn buf_span(&self) -> (usize, usize) {
+                (self.buf_off as usize, self.buf_len as usize)
+            }
+            #[inline(always)]
+            fn aux_span(&self) -> (usize, usize) {
+                (self.aux_off as usize, self.$aux_len as usize)
+            }
+            #[inline(always)]
+            fn set_buf_off(&mut self, new_off: usize) {
+                self.buf_off = new_off as u32;
+            }
+            #[inline(always)]
+            fn set_aux_off(&mut self, new_off: usize) {
+                self.aux_off = new_off as u16;
             }
         }
     };
@@ -302,7 +346,17 @@ pub(super) const DEC_CACHE_SETS: usize = 8;
 pub(super) const DEC_CACHE_SLOTS: usize = DEC_CACHE_SETS * CACHE_WAYS;
 pub(super) const CACHE_RECENT_LEN: usize = 64;
 
-def_methods! { @raw #[inline(always)] pub(super) fn check_or_insert_recent(table: &mut [u16; CACHE_RECENT_LEN], sig: u64) -> bool => { let tag = ((sig ^ (sig >> 32)) as u16) | 1; let base = (((sig >> 16) as usize) & ((CACHE_RECENT_LEN / 2) - 1)) * 2; if table[base] == tag || table[base + 1] == tag { return true; } table[base + 1] = table[base]; table[base] = tag; false } }
+#[inline(always)]
+pub(super) fn check_or_insert_recent(table: &mut [u16; CACHE_RECENT_LEN], sig: u64) -> bool {
+    let tag = ((sig ^ (sig >> 32)) as u16) | 1;
+    let base = (((sig >> 16) as usize) & ((CACHE_RECENT_LEN / 2) - 1)) * 2;
+    if table[base] == tag || table[base + 1] == tag {
+        return true;
+    }
+    table[base + 1] = table[base];
+    table[base] = tag;
+    false
+}
 
 /// Decodes an RFC 7541 §5.1 variable-length integer with `prefix_bits` in `1..=8`, returning `(value, bytes_consumed)`.
 #[inline]
@@ -320,4 +374,8 @@ pub fn encode_int_into<S: ByteSink + ?Sized>(value: usize, prefix_bits: u8, pref
     prefixed_int::encode_into(value as u64, prefix_bits, prefix_mask, out)
 }
 
-def_methods! { "Encodes an RFC 7541 §5.1 variable-length integer with `prefix_bits` in `1..=8` and high-bit `prefix_mask`." => pub fn encode_int(value: usize, prefix_bits: u8, prefix_mask: u8, out: &mut Vec<u8>) => { let _ = encode_int_into(value, prefix_bits, prefix_mask, out); } }
+/// Encodes an RFC 7541 §5.1 variable-length integer with `prefix_bits` in `1..=8` and high-bit `prefix_mask`.
+#[inline]
+pub fn encode_int(value: usize, prefix_bits: u8, prefix_mask: u8, out: &mut Vec<u8>) {
+    let _ = encode_int_into(value, prefix_bits, prefix_mask, out);
+}

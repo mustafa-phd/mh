@@ -26,34 +26,6 @@ extern crate marbhttp_header_secure;
 
 pub(crate) use marbhttp_header_secure::binary_http::get_or_alloc_boxed;
 
-macro_rules! def_methods {
-    () => {};
-    ($doc:literal => $vis:vis fn $name:ident $(<$($g:tt),*>)? ($($a:tt)*) $(-> $ret:ty)? => { $($b:tt)* } $($r:tt)*) => {
-        #[doc = $doc] #[inline] $vis fn $name $(<$($g),*>)? ($($a)*) $(-> $ret)? { $($b)* }
-        def_methods!($($r)*);
-    };
-    ($doc:literal => $vis:vis const fn $name:ident $(<$($g:tt),*>)? ($($a:tt)*) $(-> $ret:ty)? => { $($b:tt)* } $($r:tt)*) => {
-        #[doc = $doc] #[inline] $vis const fn $name $(<$($g),*>)? ($($a)*) $(-> $ret)? { $($b)* }
-        def_methods!($($r)*);
-    };
-    ($vis:vis fn $name:ident $(<$($g:tt),*>)? ($($a:tt)*) $(-> $ret:ty)? => { $($b:tt)* } $($r:tt)*) => {
-        #[inline] $vis fn $name $(<$($g),*>)? ($($a)*) $(-> $ret)? { $($b)* }
-        def_methods!($($r)*);
-    };
-    ($vis:vis const fn $name:ident $(<$($g:tt),*>)? ($($a:tt)*) $(-> $ret:ty)? => { $($b:tt)* } $($r:tt)*) => {
-        #[inline] $vis const fn $name $(<$($g),*>)? ($($a)*) $(-> $ret)? { $($b)* }
-        def_methods!($($r)*);
-    };
-    (@raw $(#[$m:meta])* $($doc:literal =>)? $vis:vis fn $name:ident $(<$($g:tt),*>)? ($($a:tt)*) $(-> $ret:ty)? => { $($b:tt)* } $($r:tt)*) => {
-        $(#[$m])* $(#[doc = $doc])? $vis fn $name $(<$($g),*>)? ($($a)*) $(-> $ret)? { $($b)* }
-        def_methods!($($r)*);
-    };
-    (@raw $(#[$m:meta])* $($doc:literal =>)? $vis:vis const fn $name:ident $(<$($g:tt),*>)? ($($a:tt)*) $(-> $ret:ty)? => { $($b:tt)* } $($r:tt)*) => {
-        $(#[$m])* $(#[doc = $doc])? $vis const fn $name $(<$($g),*>)? ($($a)*) $(-> $ret)? { $($b)* }
-        def_methods!($($r)*);
-    };
-}
-
 macro_rules! wire_enum {
     ($(#[$ed:meta])* pub enum $name:ident ($repr:ty, $from:ident, $as:ident, $udoc:literal) { $($var:ident = $val:literal $(=> $disp:literal)?, $doc:literal;)* }) => {
         $(#[$ed])* #[repr($repr)] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum $name { $(#[doc = $doc] $var = $val,)* #[doc = $udoc] Unknown($repr) = <$repr>::MAX }
@@ -182,7 +154,13 @@ pub mod huffman {
     use crate::error::H2Error;
     pub use marbhttp_header_secure::huffman::{huffman_encode, huffman_encode_into, huffman_encoded_len};
     use marbhttp_header_secure::{binary_http::as_dyn_sink, huffman as shared, ByteSink};
-    def_methods! { @raw #[inline(never)] fn huffman_decode_dyn(input: &[u8], out: &mut dyn ByteSink, max_out_len: usize) -> Result<(), H2Error> => { shared::huffman_decode_into(input, out, max_out_len).map(|_| ()).map_err(|e| match e { shared::HuffmanError::OutputTooLarge => H2Error::HeaderListTooLarge, _ => H2Error::InvalidHuffman, }) } }
+    #[inline(never)]
+    fn huffman_decode_dyn(input: &[u8], out: &mut dyn ByteSink, max_out_len: usize) -> Result<(), H2Error> {
+        shared::huffman_decode_into(input, out, max_out_len).map(|_| ()).map_err(|e| match e {
+            shared::HuffmanError::OutputTooLarge => H2Error::HeaderListTooLarge,
+            _ => H2Error::InvalidHuffman,
+        })
+    }
     #[doc = "Decodes RFC 7541 Appendix B Huffman-encoded bytes from `input` into any [`ByteSink`], enforcing `max_out_len`."]
     #[inline(always)]
     pub fn huffman_decode<S: ByteSink + ?Sized>(input: &[u8], out: &mut S, max_out_len: usize) -> Result<(), H2Error> {
@@ -220,7 +198,11 @@ pub mod validate {
             validate_h2_trailers,
             crate::hpack::HeaderBlockScratch::validation_provenance
         );
-        def_methods! { @raw #[cold] #[inline(never)] pub(crate) fn validate_req_cold(sc: &crate::hpack::HeaderBlockScratch, cfg: &marbhttp_header_secure::SecureConfig) -> Result<H2RequestHead, crate::error::H2Error> => { validate_h2_request_inner(sc, cfg) } }
+        #[cold]
+        #[inline(never)]
+        pub(crate) fn validate_req_cold(sc: &crate::hpack::HeaderBlockScratch, cfg: &marbhttp_header_secure::SecureConfig) -> Result<H2RequestHead, crate::error::H2Error> {
+            validate_h2_request_inner(sc, cfg)
+        }
     }
     pub(crate) use inner::{map_err, validate_req_cold};
     pub use inner::{validate_h2_response, validate_h2_trailers, H2RequestHead, H2ResponseHead};
@@ -293,7 +275,12 @@ pub use webtransport::{
     WebTransportRequest, WebTransportSession, WebTransportSessionState, WebTransportStreamDir, WtCapsule,
 };
 
-def_methods! { @raw #[inline(never)] pub(crate) fn copy_lower_ascii_outlined(dst: &mut [u8], src: &[u8]) => { for (d, &b) in dst.iter_mut().zip(src) { *d = b.to_ascii_lowercase(); } } }
+#[inline(never)]
+pub(crate) fn copy_lower_ascii_outlined(dst: &mut [u8], src: &[u8]) {
+    for (d, &b) in dst.iter_mut().zip(src) {
+        *d = b.to_ascii_lowercase();
+    }
+}
 
 macro_rules! pub_aliases { ($($doc:literal => $a:ident $(<$lt:lifetime>)? = $t:ty;)*) => { $(#[doc = $doc] pub type $a $(<$lt>)? = $t;)* }; }
 pub_aliases! {
