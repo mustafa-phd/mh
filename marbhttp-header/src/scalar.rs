@@ -268,17 +268,18 @@ fn value_stop_mask(c: u64) -> u64 {
     (c.wrapping_sub(0x2020_2020_2020_2020) & !c & 0x8080_8080_8080_8080) | word_has_mask(c, 0x7f)
 }
 #[inline]
-pub(crate) fn swar_value_scan(buf: &[u8], mut pos: usize) -> SwarValueScan {
+fn swar_value_scan_inner<const RELAXED: bool>(buf: &[u8], mut pos: usize) -> SwarValueScan {
     let tot = buf.len();
     macro_rules! chk8 {
         ($o:expr) => {{
-            let s = value_stop_mask(read_le_u64(buf, $o));
+            let w = read_le_u64(buf, $o);
+            let s = if RELAXED { word_has_mask(w, b'\r') | word_has_mask(w, b'\n') | word_has_mask(w, 0) } else { value_stop_mask(w) };
             if s != 0 {
                 let at = $o + ((s.trailing_zeros() as usize) >> 3);
                 match buf[at] {
                     b'\r' => return SwarValueScan::Eol(at, true),
                     b'\n' => return SwarValueScan::Eol(at, false),
-                    9 => {
+                    9 if !RELAXED => {
                         pos = at + 1;
                         continue;
                     }
@@ -287,57 +288,37 @@ pub(crate) fn swar_value_scan(buf: &[u8], mut pos: usize) -> SwarValueScan {
             }
         }};
     }
-    while pos + 16 <= tot {
-        chk8!(pos);
-        chk8!(pos + 8);
-        pos += 16;
+    if !RELAXED {
+        while pos + 16 <= tot {
+            chk8!(pos);
+            chk8!(pos + 8);
+            pos += 16;
+        }
     }
     while pos + 8 <= tot {
         chk8!(pos);
-        pos += 8;
-    }
-    while pos < tot {
-        let b = buf[pos];
-        if b == b'\r' || b == b'\n' {
-            return SwarValueScan::Eol(pos, b == b'\r');
-        } else if !(b == 9 || b > 31) || b == 127 {
-            return SwarValueScan::Invalid;
-        }
-        pos += 1;
-    }
-    SwarValueScan::Eof
-}
-pub(crate) enum PartialHeaders {
-    Done(usize, usize),
-    Stop(usize, usize),
-    Incomplete(usize, usize),
-    TooManyHeaders(usize, usize),
-}
-#[inline]
-fn swar_value_scan_relaxed(buf: &[u8], mut pos: usize) -> SwarValueScan {
-    let tot = buf.len();
-    while pos + 8 <= tot {
-        let w = read_le_u64(buf, pos);
-        let s = word_has_mask(w, b'\r') | word_has_mask(w, b'\n') | word_has_mask(w, 0);
-        if s != 0 {
-            let at = pos + ((s.trailing_zeros() as usize) >> 3);
-            return match buf[at] {
-                b'\r' => SwarValueScan::Eol(at, true),
-                b'\n' => SwarValueScan::Eol(at, false),
-                _ => SwarValueScan::Invalid,
-            };
-        }
         pos += 8;
     }
     while pos < tot {
         match buf[pos] {
             b'\r' => return SwarValueScan::Eol(pos, true),
             b'\n' => return SwarValueScan::Eol(pos, false),
-            0 => return SwarValueScan::Invalid,
+            0 if RELAXED => return SwarValueScan::Invalid,
+            b if !RELAXED && (!(b == 9 || b > 31) || b == 127) => return SwarValueScan::Invalid,
             _ => pos += 1,
         }
     }
     SwarValueScan::Eof
+}
+#[inline]
+pub(crate) fn swar_value_scan(buf: &[u8], pos: usize) -> SwarValueScan {
+    swar_value_scan_inner::<false>(buf, pos)
+}
+pub(crate) enum PartialHeaders {
+    Done(usize, usize),
+    Stop(usize, usize),
+    Incomplete(usize, usize),
+    TooManyHeaders(usize, usize),
 }
 #[cold]
 #[inline(never)]
@@ -365,7 +346,7 @@ pub(crate) fn swar_parse_headers_partial<const RELAXED: bool>(buf: &[u8], mut po
             SwarNameScan::Eof => return PartialHeaders::Incomplete(pos, cnt),
             _ => return PartialHeaders::Stop(pos, cnt),
         };
-        let (eol, cr) = match if RELAXED { swar_value_scan_relaxed(buf, cp + 1) } else { swar_value_scan(buf, cp + 1) } {
+        let (eol, cr) = match swar_value_scan_inner::<RELAXED>(buf, cp + 1) {
             SwarValueScan::Eol(e, c) => (e, c),
             SwarValueScan::Invalid => return PartialHeaders::Stop(pos, cnt),
             SwarValueScan::Eof => return PartialHeaders::Incomplete(pos, cnt),

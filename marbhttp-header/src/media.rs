@@ -14,7 +14,7 @@
 //! assert_eq!((mt.ty, mt.subtype, mt.boundary(), mt.charset()), (b"multipart".as_slice(), b"form-data".as_slice(), Some(b"----abc;123".as_slice()), Some(b"utf-8".as_slice())));
 //! ```
 
-use crate::{def_err_enum, ensure, skip_ows, skip_ows_sep, validate_token_list, TokenListIter};
+use crate::{def_err_enum, ensure, skip_ows, skip_ows_sep, validate_token_list};
 use core::fmt;
 use marbhttp_header_secure::{
     _swar::{eq_ascii_4, eq_ascii_8, find_byte_from_swar, find_byte_swar},
@@ -115,14 +115,11 @@ impl AcceptEncoding {
                 let q = if (self.rejected & (1u8 << idx)) != 0 { 0 } else { self.weights[idx] };
                 if q < 1000 {
                     let qb = [b';', b'q', b'=', b'0', b'.', b'0' + (q / 100) as u8, b'0' + ((q / 10) % 10) as u8, b'0' + (q % 10) as u8];
-                    let qlen = if q == 0 {
-                        4
-                    } else if q % 10 != 0 {
-                        8
-                    } else if q % 100 != 0 {
-                        7
-                    } else {
-                        6
+                    let qlen = match q {
+                        0 => 4,
+                        _ if q % 10 != 0 => 8,
+                        _ if q % 100 != 0 => 7,
+                        _ => 6,
                     };
                     o.try_extend_from_slice(&qb[..qlen])?;
                 }
@@ -169,10 +166,8 @@ fn parse_qvalue_at<const VALIDATE: bool>(b: &[u8], mut i: usize) -> Result<(u16,
     if i < len && b[i] == b'.' {
         i += 1;
         for mul in [100u16, 10, 1] {
-            if i >= len {
-                break;
-            }
-            let d = b[i].wrapping_sub(b'0');
+            let Some(&c) = b.get(i) else { break };
+            let d = c.wrapping_sub(b'0');
             if d > 9 {
                 break;
             }
@@ -1143,6 +1138,28 @@ impl MediaCandSpan {
         }
     }
 }
+macro_rules! impl_offered_common {
+    ($ty:ident, $len_doc:literal, $empty_doc:literal) => {
+        impl $ty<'_> {
+            /// Internal bucket hash seed for testing randomized seeding.
+            #[doc(hidden)]
+            #[inline]
+            pub const fn _bucket_seed(&self) -> u64 {
+                self.buckets.seed
+            }
+            #[doc = $len_doc]
+            #[inline]
+            pub const fn len(&self) -> usize {
+                self.len as usize
+            }
+            #[doc = $empty_doc]
+            #[inline]
+            pub const fn is_empty(&self) -> bool {
+                self.len == 0
+            }
+        }
+    };
+}
 #[doc = "Pre-parsed, O(1)-indexed set of up to 32 offered media types for repeated zero-reparse [`Accept::negotiate_offered`] calls."]
 pub struct OfferedMedia<'a> {
     raw: [&'a [u8]; 32],
@@ -1170,23 +1187,8 @@ impl<'a> OfferedMedia<'a> {
         let buckets = CandBuckets::build_n(len, |i, seed| hash_media_ci(spans_init[i].ty(raw_init[i]), spans_init[i].subtype(raw_init[i]), seed));
         Self { raw, spans, buckets, len: len as u8 }
     }
-    /// Internal bucket hash seed for testing randomized seeding.
-    #[doc(hidden)]
-    #[inline]
-    pub const fn _bucket_seed(&self) -> u64 {
-        self.buckets.seed
-    }
-    #[doc = "Returns the number of valid indexed offered media types."]
-    #[inline]
-    pub const fn len(&self) -> usize {
-        self.len as usize
-    }
-    #[doc = "Returns `true` if no valid media types were indexed."]
-    #[inline]
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
 }
+impl_offered_common!(OfferedMedia, "Returns the number of valid indexed offered media types.", "Returns `true` if no valid media types were indexed.");
 #[doc = "Pre-parsed, O(1)-indexed set of up to 32 offered BCP 47 language tags for repeated zero-reparse [`AcceptLanguage::negotiate_offered`] calls."]
 pub struct OfferedLanguages<'a> {
     raw: [&'a [u8]; 32],
@@ -1215,12 +1217,6 @@ impl<'a> OfferedLanguages<'a> {
         let buckets = CandBuckets::build_n(len, |i, seed| hash_lang_primary_ci(Self::trimmed_at(raw_init[i], trim_init[i]), seed));
         Self { raw, trim, buckets, len: len as u8 }
     }
-    /// Internal bucket hash seed for testing randomized seeding.
-    #[doc(hidden)]
-    #[inline]
-    pub const fn _bucket_seed(&self) -> u64 {
-        self.buckets.seed
-    }
     #[inline(always)]
     fn trimmed_at(c: &'a [u8], packed: u8) -> &'a [u8] {
         if packed == 0 {
@@ -1233,17 +1229,8 @@ impl<'a> OfferedLanguages<'a> {
             trim_ows(c)
         }
     }
-    #[doc = "Returns the number of valid indexed offered language tags."]
-    #[inline]
-    pub const fn len(&self) -> usize {
-        self.len as usize
-    }
-    #[doc = "Returns `true` if no valid language tags were indexed."]
-    #[inline]
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
 }
+impl_offered_common!(OfferedLanguages, "Returns the number of valid indexed offered language tags.", "Returns `true` if no valid language tags were indexed.");
 trait NegotiateOps<'b, 'r> {
     type Cand: Copy;
     type Range: Copy;
@@ -1437,6 +1424,20 @@ fn score_media_dispatch<'a, B: BucketIndex>(mr: &MediaRange<'_>, buckets: &B, sc
             }
         }
     }
+}
+#[inline(always)]
+fn negotiate_offered_core<'b, R>(raw: &[&'b [u8]], iter: impl Iterator<Item = R>, mut score: impl FnMut(&R, &mut [(u16, u16)])) -> Option<&'b [u8]> {
+    if raw.is_empty() {
+        return None;
+    }
+    let mut scores = [(0u16, 0u16); 32];
+    let ss = &mut scores[..raw.len()];
+    for item in iter {
+        score(&item, ss);
+    }
+    let (mut best, mut bsc) = (None, (0u16, 0u16));
+    pick_best_from(ss, |i| raw[i], &mut best, &mut bsc);
+    best
 }
 #[inline(always)]
 fn score_media_range<B: BucketIndex>(mr: &MediaRange<'_>, cands: &[MediaCand<'_>], buckets: &B, scores: &mut [(u16, u16)]) {
@@ -1660,18 +1661,7 @@ macro_rules! def_negotiated_header {
             }
             #[inline(never)]
             fn negotiate_offered_inner<'b>(&self, offered: &$offered_ty<'b>) -> Option<&'b [u8]> {
-                let n = offered.len as usize;
-                if n == 0 {
-                    return None;
-                }
-                let mut scores = [(0u16, 0u16); 32];
-                let ss = &mut scores[..n];
-                for item in self.iter() {
-                    ($score_offered)(&item, offered, ss);
-                }
-                let (mut best, mut bsc) = (None, (0u16, 0u16));
-                pick_best_from(ss, |i| offered.raw[i], &mut best, &mut bsc);
-                best
+                negotiate_offered_core(&offered.raw[..offered.len as usize], self.iter(), |item, ss| ($score_offered)(item, offered, ss))
             }
             #[doc = "Selects the highest-ranked value from a pre-parsed, O(1)-indexed offered set without reparsing offered items."]
             #[inline]
@@ -1821,17 +1811,18 @@ pub struct ContentEncoding<'a> {
     raw: &'a [u8],
 }
 crate::def_token_list_iter!("Zero-allocation iterator over validated content-coding tokens in a [`ContentEncoding`] header value.", ContentEncodingIter);
+crate::impl_token_list_header!(
+    ContentEncoding,
+    ContentEncodingIter,
+    MediaError,
+    ContentEncoding,
+    parse_content_encoding,
+    "Parses an RFC 9110 §8.4 `Content-Encoding` header value.",
+    "Returns a zero-allocation iterator over listed content-coding token slices in wire order.",
+    "Encodes this `Content-Encoding` header value into `out` without allocation.",
+    "Formats this `Content-Encoding` header value into `dst` without allocation, returning `None` if `dst` is too small."
+);
 impl<'a> ContentEncoding<'a> {
-    #[doc = "Parses an RFC 9110 §8.4 `Content-Encoding` header value."]
-    #[inline]
-    pub fn parse(input: &'a [u8]) -> Result<Self, MediaError> {
-        parse_content_encoding(input)
-    }
-    #[doc = "Returns a zero-allocation iterator over listed content-coding token slices in wire order."]
-    #[inline(always)]
-    pub const fn iter(&self) -> ContentEncodingIter<'a> {
-        ContentEncodingIter(TokenListIter::new(self.raw))
-    }
     #[doc = "Returns `true` if `coding` is listed (ASCII case-insensitive)."]
     #[inline]
     pub fn contains(&self, coding: &[u8]) -> bool {
@@ -1841,22 +1832,6 @@ impl<'a> ContentEncoding<'a> {
     #[inline]
     pub fn contains_coding(&self, coding: ContentCoding) -> bool {
         self.iter().any(|c| classify_coding(c) == coding as u8)
-    }
-    #[doc = "Encodes this `Content-Encoding` header value into `out` without allocation."]
-    #[inline]
-    pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
-        crate::encode_raw_token_list(self.raw, out)
-    }
-    #[doc = "Formats this `Content-Encoding` header value into `dst` without allocation, returning `None` if `dst` is too small."]
-    #[inline]
-    pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> {
-        crate::format_raw_token_list(self.raw, dst)
-    }
-}
-crate::impl_typed_header!(ContentEncoding<'a>, MediaError, ContentEncoding);
-impl fmt::Display for ContentEncoding<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        crate::display_raw_token_list(self.raw, f)
     }
 }
 #[doc = "Parses an RFC 9110 §8.4 `Content-Encoding` header value (non-empty comma-separated `token` list)."]
