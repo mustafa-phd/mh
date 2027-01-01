@@ -2,8 +2,8 @@
 mod e2e_common;
 
 use bench::httpbin_mh::serve_multi_ready;
-use bench::loopback::{h2_connect_and_handshake, serve_h2_conn, serve_tcp_loop};
-use bench::{die_arg, parse_flags, parse_json_value, parse_usize_flag, take_flag_val, JVal};
+use bench::loopback::{h2_connect_and_handshake, serve_h1_static_conn, serve_h2_conn, serve_tcp_loop};
+use bench::{decode_base64_standard, die_arg, parse_flags, parse_json_value, parse_usize_flag, take_flag_val, JVal};
 use e2e_common::{
     announce_ready, connect_tcp_stream, paced_start, percentile_us, read_http1_response, read_http1_response_from, read_proc_pss_kib, read_proc_rss_kib, run_concurrent_workers_raw, scheduled_instant, ChildGuard,
     PeakProcMemSampler, SyncGate,
@@ -328,31 +328,8 @@ fn wake_tcp_listeners(addr: SocketAddr, server_threads: usize) {
 }
 
 fn serve_h1_loop(listener: TcpListener, server_threads: usize, stop: Option<Arc<AtomicBool>>) {
-    serve_tcp_multithreaded(listener, server_threads, stop, |mut st| {
-        let _ = st.set_read_timeout(Some(Duration::from_secs(5)));
-        let mut rbuf = Vec::with_capacity(4096);
-        let mut tmp = [0u8; 4096];
-        let mut req = SpanReq::default();
-        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
-        loop {
-            match st.read(&mut tmp) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => rbuf.extend_from_slice(&tmp[..n]),
-            }
-            loop {
-                match parse_request_secure_default(&rbuf, &mut req) {
-                    Ok(SecureStatus::Complete(out)) => {
-                        rbuf.drain(..out.consumed);
-                        if st.write_all(resp).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(SecureStatus::Partial) => break,
-                    Err(_) => return,
-                }
-            }
-        }
-    });
+    const RESP: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+    serve_tcp_multithreaded(listener, server_threads, stop, |st| serve_h1_static_conn(st, RESP));
 }
 
 fn serve_h1_proxy_loop(listener: TcpListener, server_threads: usize, stop: Option<Arc<AtomicBool>>) {
@@ -364,30 +341,7 @@ fn serve_h1_proxy_loop(listener: TcpListener, server_threads: usize, stop: Optio
         let mut resp_bytes = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n", UPSTREAM_BODY.len()).into_bytes();
         resp_bytes.extend_from_slice(UPSTREAM_BODY);
         let resp_bytes: Arc<[u8]> = Arc::from(resp_bytes);
-        serve_tcp_loop(up_listener, up_stop, move |mut st| {
-            let _ = st.set_read_timeout(Some(Duration::from_secs(5)));
-            let mut rbuf = Vec::with_capacity(4096);
-            let mut tmp = [0u8; 4096];
-            let mut req = SpanReq::default();
-            loop {
-                match st.read(&mut tmp) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => rbuf.extend_from_slice(&tmp[..n]),
-                }
-                loop {
-                    match parse_request_secure_default(&rbuf, &mut req) {
-                        Ok(SecureStatus::Complete(out)) => {
-                            rbuf.drain(..out.consumed);
-                            if st.write_all(&resp_bytes).is_err() {
-                                return;
-                            }
-                        }
-                        Ok(SecureStatus::Partial) => break,
-                        Err(_) => return,
-                    }
-                }
-            }
-        });
+        serve_tcp_loop(up_listener, up_stop, move |st| serve_h1_static_conn(st, &resp_bytes));
     });
 
     let pool: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::with_capacity(32)));
@@ -866,134 +820,14 @@ fn run_h3_bench(cfg: RunCfg) -> Result<BenchMetric, String> {
 #[cfg(feature = "h3-quic")]
 mod h3_quic_tls {
     use super::{announce_ready, run_concurrent_workers, scheduled_instant, spawn_isolated_server, BenchMetric, MetricContext, RunCfg, ServerGuardKind, ServerHandle};
+    use bench::loopback::quic_tls::{build_pinned_client_config, build_server_config, test_cert_der};
     use marbhttp_h3::{H3Config, H3ErrorCode, QuinnH3BidiStream, QuinnH3Connection, QuinnH3StreamFrame};
-    use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-    use quinn::rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-    use quinn::rustls::crypto::{CryptoProvider, GetRandomFailed, KeyProvider, SecureRandom, WebPkiSupportedAlgorithms};
-    use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
-    use quinn::rustls::sign::SigningKey;
-    use quinn::rustls::{DigitallySignedStruct, Error as RustlsError, SignatureScheme};
-    use quinn::{ClientConfig, Endpoint, ServerConfig};
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
+    use quinn::Endpoint;
     use std::net::SocketAddr;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::thread;
     use std::time::{Duration, Instant};
-
-    const TEST_CERT_B64: &str = concat!(
-        "MIIBgjCCASmgAwIBAgIUYaLh6RLDI4oRGSVIzhW9NM2V8PgwCgYIKoZIzj0EAwIw",
-        "FjEUMBIGA1UEAwwLZXhhbXBsZS5jb20wIBcNMjYxMjI2MDMxOTQyWhgPMjEyNjEy",
-        "MDIwMzE5NDJaMBYxFDASBgNVBAMMC2V4YW1wbGUuY29tMFkwEwYHKoZIzj0CAQYI",
-        "KoZIzj0DAQcDQgAEszb9UyjAvp18Jn005tOBaLXREtJoJ1xV8uJ6YyrEUYhXpXLq",
-        "x3yUYPSHBFTFMwOxDz9ICV/0rprET1/VYxQFtaNTMFEwHQYDVR0OBBYEFEbqGiHQ",
-        "My7dLQXvmmDY8mKKjf9WMB8GA1UdIwQYMBaAFEbqGiHQMy7dLQXvmmDY8mKKjf9W",
-        "MA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDRwAwRAIgQh4UYrRqL0nTW0dZ",
-        "j4kLX3Hgomn1hHsxPJCC4DpFgBkCIDo+ruCeC6ylYJFE8ZoX2KayyL48yWroY/65",
-        "jxx1eK6n"
-    );
-
-    const TEST_KEY_B64: &str =
-        concat!("MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg6r7HVPuKgxlzkTQH", "GBzoBrwFp3QT/y8ldnHhfKPLKMShRANCAASzNv1TKMC+nXwmfTTm04FotdES0mgn", "XFXy4npjKsRRiFelcurHfJRg9IcEVMUzA7EPP0gJX/SumsRPX9VjFAW1");
-
-    fn decode_b64(input: &str) -> Result<Vec<u8>, String> {
-        let cleaned: Vec<u8> = input.bytes().filter(|b| !matches!(b, b'\n' | b'\r' | b' ')).collect();
-        let mut out = vec![0u8; (cleaned.len() / 4) * 3];
-        let (n, bad) = marbhttp_header_secure::base64::decode_standard_ct(&cleaned, &mut out).ok_or_else(|| "invalid base64 length/padding".to_string())?;
-        if bad != 0 {
-            return Err("invalid base64 byte".to_string());
-        }
-        out.truncate(n);
-        Ok(out)
-    }
-
-    #[derive(Debug)]
-    struct BenchRingProvider;
-
-    impl SecureRandom for BenchRingProvider {
-        fn fill(&self, buf: &mut [u8]) -> Result<(), GetRandomFailed> {
-            static COUNTER: AtomicU64 = AtomicU64::new(1);
-            for chunk in buf.chunks_mut(8) {
-                let mut h = RandomState::new().build_hasher();
-                h.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
-                let bytes = h.finish().to_ne_bytes();
-                chunk.copy_from_slice(&bytes[..chunk.len()]);
-            }
-            Ok(())
-        }
-    }
-
-    impl KeyProvider for BenchRingProvider {
-        fn load_private_key(&self, key_der: PrivateKeyDer<'static>) -> Result<Arc<dyn SigningKey>, RustlsError> {
-            quinn::rustls::crypto::ring::sign::any_supported_type(&key_der)
-        }
-    }
-
-    fn crypto_provider() -> Arc<CryptoProvider> {
-        Arc::new(CryptoProvider {
-            cipher_suites: quinn::rustls::crypto::ring::DEFAULT_CIPHER_SUITES.to_vec(),
-            kx_groups: quinn::rustls::crypto::ring::DEFAULT_KX_GROUPS.to_vec(),
-            signature_verification_algorithms: WebPkiSupportedAlgorithms { all: &[], mapping: &[] },
-            secure_random: &BenchRingProvider,
-            key_provider: &BenchRingProvider,
-        })
-    }
-
-    #[derive(Debug)]
-    struct PinnedCertVerifier {
-        expected: Vec<u8>,
-    }
-
-    impl ServerCertVerifier for PinnedCertVerifier {
-        fn verify_server_cert(
-            &self, end_entity: &CertificateDer<'_>, _intermediates: &[CertificateDer<'_>], _server_name: &ServerName<'_>, _ocsp_response: &[u8], _now: UnixTime,
-        ) -> Result<ServerCertVerified, RustlsError> {
-            if end_entity.as_ref() == self.expected.as_slice() {
-                Ok(ServerCertVerified::assertion())
-            } else {
-                Err(RustlsError::InvalidCertificate(quinn::rustls::CertificateError::UnknownIssuer))
-            }
-        }
-
-        fn verify_tls12_signature(&self, _message: &[u8], _cert: &CertificateDer<'_>, _dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, RustlsError> {
-            Ok(HandshakeSignatureValid::assertion())
-        }
-
-        fn verify_tls13_signature(&self, _message: &[u8], _cert: &CertificateDer<'_>, _dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, RustlsError> {
-            Ok(HandshakeSignatureValid::assertion())
-        }
-
-        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            vec![SignatureScheme::ECDSA_NISTP256_SHA256, SignatureScheme::ECDSA_NISTP384_SHA384, SignatureScheme::ED25519]
-        }
-    }
-
-    fn build_server_config() -> Result<(ServerConfig, Vec<u8>), String> {
-        let cert_der = decode_b64(TEST_CERT_B64)?;
-        let key_der = decode_b64(TEST_KEY_B64)?;
-        let mut tls_server = quinn::rustls::ServerConfig::builder_with_provider(crypto_provider())
-            .with_protocol_versions(&[&quinn::rustls::version::TLS13])
-            .map_err(|e| format!("tls13 server config: {e}"))?
-            .with_no_client_auth()
-            .with_single_cert(vec![CertificateDer::from(cert_der.clone())], PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der)))
-            .map_err(|e| format!("tls cert/key: {e}"))?;
-        tls_server.alpn_protocols = vec![b"h3".to_vec()];
-        let quic_srv = QuicServerConfig::try_from(tls_server).map_err(|e| format!("quic server config: {e}"))?;
-        Ok((ServerConfig::with_crypto(Arc::new(quic_srv)), cert_der))
-    }
-
-    fn build_client_config(cert_der: Vec<u8>) -> Result<ClientConfig, String> {
-        let mut tls_client = quinn::rustls::ClientConfig::builder_with_provider(crypto_provider())
-            .with_protocol_versions(&[&quinn::rustls::version::TLS13])
-            .map_err(|e| format!("tls13 client config: {e}"))?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(PinnedCertVerifier { expected: cert_der }))
-            .with_no_client_auth();
-        tls_client.alpn_protocols = vec![b"h3".to_vec()];
-        let quic_cli = QuicClientConfig::try_from(tls_client).map_err(|e| format!("quic client config: {e}"))?;
-        Ok(ClientConfig::new(Arc::new(quic_cli)))
-    }
 
     async fn handle_request_stream(mut stream: QuinnH3BidiStream) {
         let mut saw_headers = false;
@@ -1162,10 +996,10 @@ mod h3_quic_tls {
     pub fn run_h3_quic_tls_bench(cfg: RunCfg) -> Result<BenchMetric, String> {
         let srv = start_h3_quic_server(cfg)?;
         let addr = srv.addr;
-        let cert_der = decode_b64(TEST_CERT_B64)?;
+        let cert_der = test_cert_der()?;
         let ctx = MetricContext { name: "h3_quic_tls_get", protocol: "http/3", load_mode: if cfg.target_rps > 0 { "open-loop" } else { "closed-loop" }, isolation: srv.isolation, server_pid: srv.server_pid() };
         run_concurrent_workers(cfg.concurrency, cfg.iters, "h3-quic", ctx, move |worker_idx, gate| {
-            let client_cfg = build_client_config(cert_der.clone())?;
+            let client_cfg = build_pinned_client_config(cert_der.clone())?;
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| format!("h3 client rt: {e}"))?;
             rt.block_on(async move {
                 let bind_addr: SocketAddr = "127.0.0.1:0".parse().map_err(|e| format!("addr: {e}"))?;
@@ -1233,18 +1067,7 @@ fn decode_corpus_body_b64(input: &str) -> Vec<u8> {
     if input.is_empty() {
         return Vec::new();
     }
-    let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if cleaned.is_empty() || !cleaned.len().is_multiple_of(4) {
-        return input.as_bytes().to_vec();
-    }
-    let mut out = vec![0u8; (cleaned.len() / 4) * 3];
-    match marbhttp_header_secure::base64::decode_standard_ct(&cleaned, &mut out) {
-        Some((n, 0)) => {
-            out.truncate(n);
-            out
-        }
-        _ => input.as_bytes().to_vec(),
-    }
+    decode_base64_standard(input).unwrap_or_else(|_| input.as_bytes().to_vec())
 }
 
 fn load_rattle_corpus_requests(corpus_path: &Path, limit: usize) -> Vec<CorpusRequest> {
@@ -1258,21 +1081,23 @@ fn load_rattle_corpus_requests(corpus_path: &Path, limit: usize) -> Vec<CorpusRe
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(JVal::Obj(fields)) = parse_json_value(trimmed) else {
+        let Ok(obj) = parse_json_value(trimmed) else {
             continue;
         };
-        let get_str = |k: &str| fields.iter().find(|(fk, _)| fk == k).and_then(|(_, v)| v.as_str());
-        let family = get_str("family").unwrap_or("unknown").to_string();
-        let method = get_str("method").unwrap_or("GET");
-        let path = get_str("path").unwrap_or("/get");
-        let body_b64 = get_str("body").unwrap_or("");
+        if obj.as_obj().is_none() {
+            continue;
+        }
+        let family = obj.get_str("family").unwrap_or("unknown").to_string();
+        let method = obj.get_str("method").unwrap_or("GET");
+        let path = obj.get_str("path").unwrap_or("/get");
+        let body_b64 = obj.get_str("body").unwrap_or("");
         let body_bytes = decode_corpus_body_b64(body_b64);
         if !is_valid_http_method(method) || !path.starts_with('/') || path.contains('\r') || path.contains('\n') {
             continue;
         }
         let mut req = format!("{method} {path} HTTP/1.1\r\n");
         let mut has_host = false;
-        if let Some(hdrs) = fields.iter().find(|(fk, _)| fk == "headers").and_then(|(_, v)| v.as_arr()) {
+        if let Some(hdrs) = obj.get_arr("headers") {
             for entry in hdrs {
                 let Some(pair) = entry.as_arr() else { continue };
                 if pair.len() != 2 {

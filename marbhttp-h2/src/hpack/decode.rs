@@ -221,6 +221,7 @@ impl MruHdr {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[repr(C, align(64))]
 struct TailValEntry {
     lb: u8,
     dec_len: u8,
@@ -861,7 +862,7 @@ impl HpackDecoder {
         Self::copy_slot_inline(cache, slot, m.tail_vstart as usize, m.hdr_len as usize, false, scratch)
     }
 
-    #[inline(always)]
+    #[inline]
     fn try_decode_mru_tail_fast(cache: &mut DecCache, m: &MruHdr, block: &[u8], tv: usize, max_list: usize, scratch: &mut HeaderBlockScratch) -> Result<bool, H2Error> {
         let lb = block[tv];
         let raw_len = (lb & 0x7F) as usize;
@@ -873,13 +874,13 @@ impl HpackDecoder {
             return Ok(false);
         }
         let (raw_v, v_huff, hl, vstart) = (&block[tv + 1..], (lb & 0x80) != 0, m.hdr_len as usize, m.tail_vstart as usize);
-        let Some(parts) = scratch.block.try_inline_parts_mut() else { return Ok(false) };
         let can_cache_val = v_huff && raw_len.wrapping_sub(1) < TAIL_RAW_MAX;
         let tail_idx = if can_cache_val { tail_val_idx(raw_v, cache.seed) } else { 0 };
         if can_cache_val
             && let Some(tv_table) = cache.tail_vals.as_deref()
             && let Some(dec) = tail_val_lookup(tv_table, tail_idx, lb, raw_v)
         {
+            let Some(parts) = scratch.block.try_inline_parts_mut() else { return Ok(false) };
             let vlen = dec.len();
             let new_bpos = vstart + vlen;
             if new_bpos <= FIELD_BLOCK_INLINE_BUF && new_bpos + hl * HPACK_ENTRY_OVERHEAD <= max_list {
@@ -895,6 +896,14 @@ impl HpackDecoder {
             scratch.clear_cold();
             return Ok(false);
         }
+        Self::decode_mru_tail_miss(cache, m, (raw_v, lb, tail_idx, can_cache_val), max_list, scratch)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decode_mru_tail_miss(cache: &mut DecCache, m: &MruHdr, (raw_v, lb, tail_idx, can_cache_val): (&[u8], u8, usize, bool), max_list: usize, scratch: &mut HeaderBlockScratch) -> Result<bool, H2Error> {
+        let Some(parts) = scratch.block.try_inline_parts_mut() else { return Ok(false) };
+        let (v_huff, hl, vstart) = ((lb & 0x80) != 0, m.hdr_len as usize, m.tail_vstart as usize);
         let Some((vlen, vf)) = Self::decode_str_inline(raw_v, v_huff, HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_PCHAR, parts.buf, vstart)? else {
             scratch.clear_cold();
             return Ok(false);
@@ -1054,12 +1063,20 @@ impl HpackDecoder {
                 let Self { dynamic, cache, dyn_gen, hash_seed, .. } = self;
                 let res: Result<(), H2Error> = (|| {
                     while pos < block.len() && hpos < max_fast_hdrs {
-                        if block[pos].wrapping_sub(0x81) < 126 {
+                        if (block[pos] & 0x80) != 0 && block[pos] != 0x80 {
                             let (entries, dyn_buf, head, count) = dynamic.arena.ring_parts();
                             let (count, emask, top) = (if entries.is_empty() { 0 } else { count }, entries.len().wrapping_sub(1), head.wrapping_add(count).wrapping_sub(1));
-                            while pos < block.len() && hpos < max_fast_hdrs && block[pos].wrapping_sub(0x81) < 126 {
+                            while pos < block.len() && hpos < max_fast_hdrs && (block[pos] & 0x80) != 0 && block[pos] != 0x80 {
                                 (prev_pos, last_vpos) = (pos, 0);
-                                let idx = (block[pos] & 0x7F) as usize;
+                                let (idx, step) = if block[pos] != 0xFF {
+                                    ((block[pos] & 0x7F) as usize, 1usize)
+                                } else if let Some(&b1) = block.get(pos + 1)
+                                    && b1 < 0x80
+                                {
+                                    (127 + (b1 as usize), 2usize)
+                                } else {
+                                    decode_int(&block[pos..], 7)?
+                                };
                                 let (total, nlen, flags, rk) = if idx <= STATIC_LEN {
                                     let (o, nlen, total, pf, rk) = static_entry_meta(idx);
                                     if bpos + total > FIELD_BLOCK_INLINE_BUF {
@@ -1085,7 +1102,7 @@ impl HpackDecoder {
                                 let val_span = Span { off: (bpos + nlen) as u32, len: (total - nlen) as u32 };
                                 ihdrs[hpos] = SpanHeader { name: Span { off: bpos as u32, len: nlen as u32 }, value: val_span };
                                 fm.record(hpos, flags, rk, nlen, val_span, &ibuf[bpos + nlen..bpos + total]);
-                                (bpos, hpos, pos) = (bpos + total, hpos + 1, pos + 1);
+                                (bpos, hpos, pos) = (bpos + total, hpos + 1, pos + step);
                             }
                             continue;
                         }

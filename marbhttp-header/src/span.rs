@@ -1830,7 +1830,7 @@ fn finish_host_meta(pre: &[u8], host: Span, host_prevalidated: bool, cl: Option<
     }
     Some(Ok(SecureMetadata::_new(cl, chunked, Some(host), None, false, conn)))
 }
-#[inline(always)]
+#[inline]
 fn finish_secure_req_fast_meta(b: &[u8], pre: &[u8], pre_n: &[u8], init: &[Header], sec_mask: u64, (ver, strict_crlf, host0_valid): (u8, bool, bool), g: &SecureConfig) -> Option<Result<SecureMetadata, SecureError>> {
     if sec_mask != 0 {
         let (hi, ci) = split_two_sec_slots(sec_mask, init, 4);
@@ -1887,7 +1887,7 @@ fn finish_secure_req_fast_meta(b: &[u8], pre: &[u8], pre_n: &[u8], init: &[Heade
     }
     finish_secure_req_scan_meta(b, pre, pre_n, init, sec_mask, (ver, strict_crlf), g)
 }
-#[inline(always)]
+#[inline]
 fn finish_secure_resp_fast_meta(b: &[u8], pre: &[u8], pre_n: &[u8], init: &[Header], sec_mask: u64, (ver, code, strict_crlf): (u8, u16, bool), g: &SecureConfig) -> Option<Result<SecureMetadata, SecureError>> {
     if sec_mask == 0 {
         return Some(Ok(SecureMetadata::_new(None, false, None, None, false, ConnectionSignals::default())));
@@ -1935,7 +1935,7 @@ fn finish_secure_req(b: &[u8], pre: &[u8], h: &RequestHead, init: &[Header], (pa
     if us_idx == init.len()
         && (packed & crate::simd::FUSED_SEC_MASK_BIT) != 0
         && n <= mh
-        && n <= g.max_value
+        && (n <= g.max_value || init.iter().all(|hdr| (hdr.value.len as usize) <= g.max_value))
         && g.max_name >= 63
         && h.count <= g.max_headers
         && !(g.strict_crlf && !meta.strict_crlf)
@@ -1961,7 +1961,7 @@ fn finish_secure_resp(b: &[u8], pre: &[u8], h: &ResponseHead, init: &[Header], (
     if us_idx == init.len()
         && (packed & crate::simd::FUSED_SEC_MASK_BIT) != 0
         && n <= mh
-        && n <= g.max_value
+        && (n <= g.max_value || init.iter().all(|hdr| (hdr.value.len as usize) <= g.max_value))
         && g.max_name >= 63
         && h.count <= g.max_headers
         && !(g.strict_crlf && !meta.strict_crlf)
@@ -1977,23 +1977,22 @@ fn finish_secure_resp(b: &[u8], pre: &[u8], h: &ResponseHead, init: &[Header], (
 }
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-fn secure_native_prefix<'a>(b: &'a [u8], g: &SecureConfig) -> (&'a [u8], usize) {
+pub(crate) fn secure_native_prefix<'a>(b: &'a [u8], g: &SecureConfig) -> (&'a [u8], usize) {
     let mh = g.max_head.min(crate::simd::MAX_TOTAL);
     (if b.len() > mh { &b[..(mh + 1).min(crate::simd::MAX_TOTAL)] } else { b }, mh)
 }
 #[cfg(target_arch = "x86_64")]
-#[inline(always)]
-fn try_secure_req_native<const N: usize>(b: &[u8], o: &mut RequestN<N>, g: &SecureConfig) -> Option<Result<SecureStatus, SecureError>> {
-    let (pre, mh) = secure_native_prefix(b, g);
-    let prev = o.count.min(N);
-    let (packed, sec_mask) = crate::simd::try_parse_request_secure_native(pre, o);
+#[inline]
+pub(crate) fn finish_secure_req_native_packed<const N: usize>(
+    b: &[u8], pre: &[u8], mh: usize, o: &mut RequestN<N>, prev: usize, (packed, sec_mask): (u64, u64), g: &SecureConfig,
+) -> Option<Result<SecureStatus, SecureError>> {
     if packed == 0 {
         return None;
     }
     let (end, cnt, mlen, pe, ver) = ((packed & 0x1_ffff) as usize, ((packed >> 17) & 0xff) as usize, ((packed >> 25) & 7) as usize, ((packed >> 28) & 0xffff) as usize, ((packed >> 44) & 1) as u8);
     let host0_valid = (packed & crate::simd::SEC_NATIVE_HOST0_VALID_BIT) != 0;
     let (ps, plen) = (mlen + 1, pe - (mlen + 1));
-    if end <= mh && end <= g.max_value && g.max_name >= 63 && cnt <= g.max_headers && plen <= g.max_target {
+    if end <= mh && (end <= g.max_value || o.headers[..cnt].iter().all(|hdr| (hdr.value.len as usize) <= g.max_value)) && g.max_name >= 63 && cnt <= g.max_headers && plen <= g.max_target {
         let pre_n = &pre[..end];
         if host0_valid {
             let rest = sec_mask & !1;
@@ -2032,19 +2031,23 @@ fn try_secure_req_native<const N: usize>(b: &[u8], o: &mut RequestN<N>, g: &Secu
 }
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-fn try_secure_resp_native<const N: usize>(b: &[u8], o: &mut ResponseN<N>, g: &SecureConfig) -> Option<Result<SecureResponseStatus, SecureError>> {
-    if g.has_response_leniency() {
-        return None;
-    }
+fn try_secure_req_native<const N: usize>(b: &[u8], o: &mut RequestN<N>, g: &SecureConfig) -> Option<Result<SecureStatus, SecureError>> {
     let (pre, mh) = secure_native_prefix(b, g);
     let prev = o.count.min(N);
-    let (packed, sec_mask) = crate::simd::try_parse_response_secure_native(pre, o);
+    let (packed, sec_mask) = crate::simd::try_parse_request_secure_native(pre, o);
+    finish_secure_req_native_packed(b, pre, mh, o, prev, (packed, sec_mask), g)
+}
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn finish_secure_resp_native_packed<const N: usize>(
+    b: &[u8], pre: &[u8], mh: usize, o: &mut ResponseN<N>, prev: usize, (packed, sec_mask): (u64, u64), g: &SecureConfig,
+) -> Option<Result<SecureResponseStatus, SecureError>> {
     if packed == 0 {
         return None;
     }
     let (end, cnt, code, ver, reason) =
         ((packed & 0x1_ffff) as usize, ((packed >> 17) & 0xff) as usize, ((packed >> 25) & 0x3ff) as u16, ((packed >> 35) & 1) as u8, Span { off: ((packed >> 36) & 0x1f) as u32, len: ((packed >> 41) & 0xffff) as u32 });
-    if end <= mh && end <= g.max_value && g.max_name >= 63 && cnt <= g.max_headers {
+    if end <= mh && (end <= g.max_value || o.headers[..cnt].iter().all(|hdr| (hdr.value.len as usize) <= g.max_value)) && g.max_name >= 63 && cnt <= g.max_headers {
         let pre_n = &pre[..end];
         if let Some(res) = finish_secure_resp_fast_meta(b, pre, pre_n, &o.headers[..cnt], sec_mask, (ver, code, true), g) {
             return Some(match res {
@@ -2063,6 +2066,17 @@ fn try_secure_resp_native<const N: usize>(b: &[u8], o: &mut ResponseN<N>, g: &Se
     }
     o.count = prev.max(cnt);
     None
+}
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn try_secure_resp_native<const N: usize>(b: &[u8], o: &mut ResponseN<N>, g: &SecureConfig) -> Option<Result<SecureResponseStatus, SecureError>> {
+    if g.has_response_leniency() {
+        return None;
+    }
+    let (pre, mh) = secure_native_prefix(b, g);
+    let prev = o.count.min(N);
+    let (packed, sec_mask) = crate::simd::try_parse_response_secure_native(pre, o);
+    finish_secure_resp_native_packed(b, pre, mh, o, prev, (packed, sec_mask), g)
 }
 #[cold]
 #[inline(never)]
@@ -2151,8 +2165,9 @@ pub fn parse_responses_batch<const N: usize>(buf: &[u8], out: &mut [ResponseN<N>
 pub fn parse_responses_batch_with_offsets<const N: usize>(buf: &[u8], out: &mut [ResponseN<N>], offsets: &mut [usize]) -> Result<(usize, usize), Error> {
     crate::simd::parse_responses_batch_simd(buf, out, Some(offsets))
 }
+#[cfg(any(feature = "simd-tier-override", not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"))))]
 #[inline(always)]
-fn parse_secure_batch_core<T, O>(
+pub(crate) fn parse_secure_batch_core<T, O>(
     buf: &[u8], out: &mut [T], outcomes: &mut [Option<O>], mut offsets: Option<&mut [usize]>, mut parse_one: impl FnMut(&[u8], &mut T) -> Result<Option<(O, usize)>, SecureError>,
 ) -> Result<(usize, usize), SecureError> {
     let mut cap = out.len().min(outcomes.len());
@@ -2175,15 +2190,17 @@ fn parse_secure_batch_core<T, O>(
     }
     Ok((count, off))
 }
+#[cfg(any(feature = "simd-tier-override", not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"))))]
 #[inline(always)]
-fn parse_req_secure_one<const N: usize>(slice: &[u8], out: &mut RequestN<N>, cfg: &SecureConfig) -> Result<Option<(SecureOutcome, usize)>, SecureError> {
+pub(crate) fn parse_req_secure_one<const N: usize>(slice: &[u8], out: &mut RequestN<N>, cfg: &SecureConfig) -> Result<Option<(SecureOutcome, usize)>, SecureError> {
     Ok(match parse_request_secure(slice, out, cfg)? {
         SecureStatus::Complete(o) => Some((o, o.consumed)),
         SecureStatus::Partial => None,
     })
 }
+#[cfg(any(feature = "simd-tier-override", not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"))))]
 #[inline(always)]
-fn parse_resp_secure_one<const N: usize>(slice: &[u8], out: &mut ResponseN<N>, cfg: &SecureConfig) -> Result<Option<(SecureResponseOutcome, usize)>, SecureError> {
+pub(crate) fn parse_resp_secure_one<const N: usize>(slice: &[u8], out: &mut ResponseN<N>, cfg: &SecureConfig) -> Result<Option<(SecureResponseOutcome, usize)>, SecureError> {
     Ok(match parse_response_secure(slice, out, cfg)? {
         SecureResponseStatus::Complete(o) => Some((o, o.consumed)),
         SecureResponseStatus::Partial => None,
@@ -2192,7 +2209,7 @@ fn parse_resp_secure_one<const N: usize>(slice: &[u8], out: &mut ResponseN<N>, c
 #[doc = "Parses and security-validates a contiguous buffer of pipelined HTTP/1.x request heads into `out` and `outcomes`, returning `(parsed_count, bytes_consumed)`."]
 #[inline]
 pub fn parse_requests_secure_batch<const N: usize>(buf: &[u8], out: &mut [RequestN<N>], outcomes: &mut [Option<SecureOutcome>], cfg: &SecureConfig) -> Result<(usize, usize), SecureError> {
-    parse_secure_batch_core(buf, out, outcomes, None, |s, o| parse_req_secure_one(s, o, cfg))
+    crate::simd::parse_requests_secure_batch_simd(buf, out, outcomes, None, cfg)
 }
 /// Parses and security-validates a contiguous buffer of pipelined HTTP/1.x request heads into
 /// `out` and `outcomes`, recording each message's starting byte offset in `offsets` and returning
@@ -2201,12 +2218,12 @@ pub fn parse_requests_secure_batch<const N: usize>(buf: &[u8], out: &mut [Reques
 pub fn parse_requests_secure_batch_with_offsets<const N: usize>(
     buf: &[u8], out: &mut [RequestN<N>], outcomes: &mut [Option<SecureOutcome>], offsets: &mut [usize], cfg: &SecureConfig,
 ) -> Result<(usize, usize), SecureError> {
-    parse_secure_batch_core(buf, out, outcomes, Some(offsets), |s, o| parse_req_secure_one(s, o, cfg))
+    crate::simd::parse_requests_secure_batch_simd(buf, out, outcomes, Some(offsets), cfg)
 }
 #[doc = "Parses and security-validates a contiguous buffer of pipelined HTTP/1.x response heads into `out` and `outcomes`, returning `(parsed_count, bytes_consumed)`."]
 #[inline]
 pub fn parse_responses_secure_batch<const N: usize>(buf: &[u8], out: &mut [ResponseN<N>], outcomes: &mut [Option<SecureResponseOutcome>], cfg: &SecureConfig) -> Result<(usize, usize), SecureError> {
-    parse_secure_batch_core(buf, out, outcomes, None, |s, o| parse_resp_secure_one(s, o, cfg))
+    crate::simd::parse_responses_secure_batch_simd(buf, out, outcomes, None, cfg)
 }
 /// Parses and security-validates a contiguous buffer of pipelined HTTP/1.x response heads into
 /// `out` and `outcomes`, recording each message's starting byte offset in `offsets` and returning
@@ -2215,7 +2232,7 @@ pub fn parse_responses_secure_batch<const N: usize>(buf: &[u8], out: &mut [Respo
 pub fn parse_responses_secure_batch_with_offsets<const N: usize>(
     buf: &[u8], out: &mut [ResponseN<N>], outcomes: &mut [Option<SecureResponseOutcome>], offsets: &mut [usize], cfg: &SecureConfig,
 ) -> Result<(usize, usize), SecureError> {
-    parse_secure_batch_core(buf, out, outcomes, Some(offsets), |s, o| parse_resp_secure_one(s, o, cfg))
+    crate::simd::parse_responses_secure_batch_simd(buf, out, outcomes, Some(offsets), cfg)
 }
 #[inline(always)]
 fn prepare_secure_resume_prefix<'a>(b: &'a [u8], c: &ParseCursor, g: &SecureConfig) -> Result<(&'a [u8], usize), SecureError> {

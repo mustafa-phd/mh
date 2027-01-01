@@ -242,14 +242,8 @@ impl PriorityScheduler {
                         continue;
                     }
                     if stored_prio != prio {
-                        if stored_prio.urgency != prio.urgency {
-                            self.push(sid, prio);
-                            continue;
-                        }
-                        if requeue_if_incremental {
-                            self.push(sid, prio);
-                            return Some(sid);
-                        }
+                        self.push(sid, prio);
+                        continue;
                     }
                     if !requeue_if_incremental {
                         if use_non_inc {
@@ -306,6 +300,7 @@ pub(crate) const FLAG_READY_LINKED: u16 = 1 << 8;
 pub(crate) const FLAG_HAS_OUT_CL: u16 = 1 << 9;
 pub(crate) const FLAG_EXT_CONNECT: u16 = 1 << 10;
 pub(crate) const FLAG_PUSHED: u16 = 1 << 11;
+pub(crate) const FLAG_WT_SESSION: u16 = 1 << 12;
 const PRIORITY_URGENCY_SHIFT: u16 = 12;
 const PRIORITY_INCREMENTAL_BIT: u16 = 1 << 15;
 const PRIORITY_MASK: u16 = 0xF000;
@@ -825,7 +820,6 @@ impl StreamTable {
     pub(crate) fn get(&self, sid: u32) -> Option<&StreamEntry> {
         self.slot_of(sid).map(|s| self.get_slot(s))
     }
-    #[cold]
     #[inline(never)]
     fn get_mut_overflow_slow<'a>(inline: &'a mut [StreamEntry; INLINE_SLOTS], inline_mask: u16, ov: &'a mut StreamOverflow, count: u32, sid: u32) -> Option<(u32, &'a mut StreamEntry)> {
         if ov.last_sid == sid {
@@ -922,21 +916,20 @@ impl StreamTable {
     #[inline(always)]
     pub(crate) fn insert_new_request_slot(&mut self, sid: u32, entry: StreamEntry, seed_hint: u64) -> u32 {
         if self.inline_mask == FULL_INLINE_MASK {
-            if let Some(ov) = self.overflow.as_deref_mut()
-                && ov.fast_append
-                && ov.entries.len() < ov.entries.capacity()
-                && sid > ov.max_sid
-            {
-                let slot = ov.append_monotonic(sid, entry);
-                self.count += 1;
-                return slot;
+            if let Some(ov) = self.overflow.as_deref_mut() {
+                if ov.fast_append && ov.entries.len() < ov.entries.capacity() && sid > ov.max_sid && (sid == ov.max_sid + 2 || (self.count as usize) == (ov.entries.len() - ov.head_idx) + INLINE_SLOTS) {
+                    let slot = ov.append_monotonic(sid, entry);
+                    self.count += 1;
+                    return slot;
+                }
+                if let Some(slot) = ov.try_insert_dir_fast(sid, entry, self.count) {
+                    self.count += 1;
+                    return slot;
+                }
             }
             return self.insert_new_request_slow(sid, entry, seed_hint);
         }
-        if self.overflow.as_deref().is_none_or(|ov| ov.active_links.is_empty()) {
-            return self.insert_inline_slot(sid, entry, false);
-        }
-        self.insert_new_request_slow(sid, entry, seed_hint)
+        self.insert_inline_slot(sid, entry, true)
     }
     #[inline(always)]
     pub(crate) fn insert_slot(&mut self, sid: u32, entry: StreamEntry, seed_hint: u64) -> u32 {
@@ -952,12 +945,13 @@ impl StreamTable {
                 self.count += 1;
                 return slot;
             }
+            let no_tombstones = (self.count as usize) == (ov.entries.len() - ov.head_idx) + INLINE_SLOTS;
             if ov.free_head == SLOT_NONE
                 && ov.entries.len() < ov.entries.capacity()
                 && ov.active_links.is_empty()
                 && ov.sorted
                 && sid > ov.max_sid
-                && (ov.contiguous || ov.entries.len() == ov.head_idx || sid == ov.max_sid + 2)
+                && (sid == ov.max_sid + 2 || ov.entries.len() == ov.head_idx || no_tombstones)
             {
                 let slot = ov.append_monotonic(sid, entry);
                 self.count += 1;
@@ -1089,13 +1083,16 @@ impl StreamTable {
                 Self::reclaim_head_prefix(ov);
                 return;
             }
-            if ov.contiguous {
-                ov.entries[idx].sid = 0;
-                return;
-            }
             if idx + 1 == ov.entries.len() {
                 ov.entries.pop();
+                while ov.entries.len() > ov.head_idx && ov.entries[ov.entries.len() - 1].sid == 0 {
+                    ov.entries.pop();
+                }
                 ov.max_sid = if ov.head_idx < ov.entries.len() { ov.entries[ov.entries.len() - 1].sid } else { 0 };
+                return;
+            }
+            if ov.contiguous {
+                ov.entries[idx].sid = 0;
                 return;
             }
         }
@@ -1419,5 +1416,71 @@ impl StreamQueues {
         if self.inner.is_none() && any_blocked {
             let _ = self.materialize_inner(table);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{H2Config, H2Connection, HpackEncoder};
+    use alloc::vec::Vec;
+
+    fn mk_entry(sid: u32) -> StreamEntry {
+        StreamEntry::new(
+            sid,
+            65_535,
+            65_535,
+            u64::MAX,
+            StreamInit { state: StreamState::Open, expected: None, out_expected: None, headers_received: true, local_headers_sent: false, method: RequestMethod::Other, priority: StreamPriority::DEFAULT },
+        )
+        .unwrap()
+        .0
+    }
+
+    #[test]
+    fn stream_table_overflow_close_and_gap_insert_never_corrupts_lookup() {
+        let mut tbl = StreamTable::new();
+        tbl.set_retain_cap(64);
+        for i in 0..24u32 {
+            let sid = i * 2 + 1;
+            tbl.insert_new_request_slot(sid, mk_entry(sid), 0x1234_5678);
+        }
+        // Remove a middle overflow stream (leaves a tombstone in contiguous mode) and tail stream.
+        let mid_slot = tbl.slot_of(25).unwrap();
+        tbl.remove_slot(mid_slot);
+        let tail_slot = tbl.slot_of(47).unwrap();
+        tbl.remove_slot(tail_slot);
+        // Insert a stream with a gap (sid 55 != max_sid + 2) so contiguous transitions to false.
+        tbl.insert_new_request_slot(55, mk_entry(55), 0x1234_5678);
+        for i in 0..24u32 {
+            let sid = i * 2 + 1;
+            let expected = sid != 25 && sid != 47;
+            assert_eq!(tbl.slot_of(sid).is_some(), expected, "sid {sid}");
+        }
+        assert!(tbl.slot_of(55).is_some());
+    }
+
+    #[test]
+    fn priority_scheduler_incremental_flip_never_inverts_non_incremental_order() {
+        let mut conn = H2Connection::new(H2Config::new().with_require_preface(false));
+        let mut enc = HpackEncoder::default();
+        let mut blk = Vec::new();
+        enc.encode_into(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ex"), (b":path", b"/a")], &mut blk);
+        let mut f1 = Vec::new();
+        crate::encode_frame(&crate::Frame::Headers { stream_id: 1, end_stream: false, end_headers: true, priority: None, header_block: &blk, pad_len: 0 }, &mut f1).unwrap();
+        let mut f3 = Vec::new();
+        crate::encode_frame(&crate::Frame::Headers { stream_id: 3, end_stream: false, end_headers: true, priority: None, header_block: &blk, pad_len: 0 }, &mut f3).unwrap();
+        conn.feed_frame(&f1).unwrap();
+        conn.feed_frame(&f3).unwrap();
+
+        let mut sched = PriorityScheduler::new();
+        let non_inc = StreamPriority { urgency: 3, incremental: false };
+        sched.push(1, non_inc);
+        sched.push(3, non_inc);
+        // Flip stream 1 to incremental on the connection; stream 3 (still non-incremental at urgency 3) MUST be served first.
+        let mut pu = Vec::new();
+        crate::encode_frame(&crate::Frame::PriorityUpdate { push: false, prioritized_element_id: 1, priority_field_value: b"u=3, i" }, &mut pu).unwrap();
+        conn.feed_frame(&pu).unwrap();
+        assert_eq!(sched.next_stream(&conn, false), Some(3));
     }
 }
