@@ -546,16 +546,22 @@ fn check_h3_masque_and_wt_draft15_bounds(s: &[u8], limit: u64, ip_octets: [u8; 4
     let start_ip = Ipv4Addr::new(ip_octets[0], ip_octets[1], ip_octets[2], ip_octets[3].min(ip_octets[2]));
     let routes = [IpAddressRange { start: IpAddr::V4(start_ip), end: IpAddr::V4(end_ip), ip_protocol: ip_octets[0] }];
     chk_ip_cap_rt!(32, encode_route_advertisement, &routes, RouteAdvertisement, true);
+    const MAX_WT_STREAMS: u64 = 1u64 << 60;
     if limit <= MAX_VARINT {
-        for cap in [
-            Capsule::WtMaxData { max_data: limit },
-            Capsule::WtMaxStreamsBidi { max_streams: limit },
-            Capsule::WtMaxStreamsUni { max_streams: limit },
-            Capsule::WtDataBlocked { limit },
-            Capsule::WtStreamsBlockedBidi { limit },
-            Capsule::WtStreamsBlockedUni { limit },
-        ] {
+        for cap in [Capsule::WtMaxData { max_data: limit }, Capsule::WtDataBlocked { limit }] {
             check_sink_rt_len!(32, cap, 32, |sink| encode_capsule(&cap, sink), |b| decode_webtransport_capsule(b, 64));
+        }
+        if limit <= MAX_WT_STREAMS {
+            for cap in [Capsule::WtMaxStreamsBidi { max_streams: limit }, Capsule::WtMaxStreamsUni { max_streams: limit }, Capsule::WtStreamsBlockedBidi { limit }, Capsule::WtStreamsBlockedUni { limit }] {
+                check_sink_rt_len!(32, cap, 32, |sink| encode_capsule(&cap, sink), |b| decode_webtransport_capsule(b, 64));
+            }
+        } else {
+            for cap in [Capsule::WtStreamsBlockedBidi { limit }, Capsule::WtStreamsBlockedUni { limit }] {
+                with_sink::<32, _>(|sink| {
+                    encode_capsule(&cap, sink).expect("over-limit stream-blocked capsule encodes");
+                    assert_eq!(decode_webtransport_capsule(sink.as_slice(), 64), Err(marbhttp_h3::H3Error::CapsuleError));
+                });
+            }
         }
     }
 }
