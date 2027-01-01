@@ -1134,5 +1134,172 @@ pub fn secure_multipart_part_header_admit(part_headers: usize, max_headers_per_p
     }
 }
 
+/// Stateful RFC 2046 multipart boundary search modeling `marbhttp-body/src/multipart.rs::MultipartDecoder`.
+/// Searches `buf[start..]` for `--` followed by `boundary` using a bounded outer scan and inner
+/// byte-comparison loop, returning `Some(pos)` with `start <= pos` and `pos + 2 + boundary.len() <= buf.len()`.
+#[total]
+pub fn multipart_kmp_boundary_search(buf: &[u8], boundary: &[u8], start: usize) -> Option<usize>
+    requires { start ≤ length buf.now }
+    ensures { length boundary.now ≡ 0 → result ≡ None }
+    ensures { (pos : ℕ) → result ≡ Some pos → (start ≤ pos) × (pos + 2 + length boundary.now ≤ length buf.now) }
+{
+    let n = buf.len();
+    let blen = boundary.len();
+    if blen == 0 || blen > 70 || n < start + 2 + blen {
+        return None;
+    }
+    let limit = n - (2 + blen);
+    let mut i = start;
+    while i <= limit {
+        if buf[i] == b'-' && buf[i + 1] == b'-' {
+            let mut j: usize = 0;
+            let mut matched = true;
+            while j < blen {
+                if buf[i + 2 + j] != boundary[j] {
+                    matched = false;
+                    break;
+                }
+                j += 1;
+            }
+            if matched {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Stateful RFC 2046 streaming multipart boundary state machine modeling
+/// `marbhttp-body/src/multipart.rs::MultipartDecoder`.
+/// Transitions through states (`0` = preamble, `1` = part body/headers, `2` = closed) across `buf`,
+/// counting observed part delimiters up to `max_parts`, and returning `Some((final_state, parts))`.
+#[total]
+pub fn multipart_streaming_state_step_loop(
+    buf: &[u8],
+    boundary: &[u8],
+    max_parts: usize,
+) -> Option<(u8, usize)>
+    ensures { length boundary.now ≡ 0 → result ≡ None }
+    ensures { (st : ℕ) → (parts : ℕ) → result ≡ Some (st, parts) → (st ≤ 2) × (parts ≤ max_parts) }
+{
+    let n = buf.len();
+    let blen = boundary.len();
+    if blen == 0 || blen > 70 {
+        return None;
+    }
+    let mut pos: usize = 0;
+    let mut state: u8 = 0;
+    let mut parts: usize = 0;
+    while pos < n {
+        let hit = match multipart_kmp_boundary_search(buf, boundary, pos) {
+            Some(p) => p,
+            None => break,
+        };
+        let after = hit + 2 + blen;
+        if after + 2 <= n && buf[after] == b'-' && buf[after + 1] == b'-' {
+            state = 2;
+            break;
+        }
+        if parts >= max_parts {
+            return None;
+        }
+        parts += 1;
+        state = 1;
+        pos = after;
+    }
+    Some((state, parts))
+}
+
+/// Stateful RFC 6266 / RFC 9110 `Content-Disposition` parameter scanner modeling
+/// `marbhttp-header-secure/src/content_disposition.rs::ContentDisposition`.
+/// Scans `; token=(token | "quoted-string")` parameters starting at `start` using a single-pass
+/// state machine (`0`=seek `;`, `1`=skip OWS before name, `2`=name token, `3`=value start,
+/// `4`=quoted value, `5`=quoted escape, `6`=token value), returning `Some(param_count)`.
+#[total]
+pub fn content_disposition_param_scan_loop(buf: &[u8], start: usize) -> Option<usize>
+    requires { start ≤ length buf.now }
+    ensures { (cnt : ℕ) → result ≡ Some cnt → cnt ≤ length buf.now }
+{
+    let n = buf.len();
+    let mut pos = start;
+    let mut count: usize = 0;
+    let mut state: u8 = 0;
+    while pos < n {
+        let b = buf[pos];
+        if state == 0 {
+            if b == b' ' || b == b'\t' {
+                pos += 1;
+            } else if b == b';' {
+                state = 1;
+                pos += 1;
+            } else {
+                return None;
+            }
+        } else if state == 1 {
+            if b == b' ' || b == b'\t' {
+                pos += 1;
+            } else if b > 0x20 && b < 0x7f && b != b'=' && b != b';' {
+                state = 2;
+                pos += 1;
+            } else {
+                return None;
+            }
+        } else if state == 2 {
+            if b == b'=' {
+                state = 3;
+                pos += 1;
+            } else if b > 0x20 && b < 0x7f && b != b';' {
+                pos += 1;
+            } else {
+                return None;
+            }
+        } else if state == 3 {
+            if b == b'"' {
+                state = 4;
+                pos += 1;
+            } else if b > 0x20 && b < 0x7f && b != b';' {
+                count += 1;
+                state = 6;
+                pos += 1;
+            } else {
+                return None;
+            }
+        } else if state == 4 {
+            if b == b'\\' {
+                state = 5;
+                pos += 1;
+            } else if b == b'"' {
+                count += 1;
+                state = 0;
+                pos += 1;
+            } else if b < 0x20 && b != b'\t' {
+                return None;
+            } else {
+                pos += 1;
+            }
+        } else if state == 5 {
+            state = 4;
+            pos += 1;
+        } else if b == b';' {
+            state = 1;
+            pos += 1;
+        } else if b == b' ' || b == b'\t' {
+            state = 0;
+            pos += 1;
+        } else if b > 0x20 && b < 0x7f {
+            pos += 1;
+        } else {
+            return None;
+        }
+    }
+    if state == 0 || state == 6 {
+        Some(count)
+    } else {
+        None
+    }
+}
+
+
 
 

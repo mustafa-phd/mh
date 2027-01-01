@@ -69,6 +69,10 @@ Runs automated static guardrails and formal verification checks across the marbh
        `unsafe fn` safety invariants in `marbhttp-header/src/`.
      - Runs `cargo check -p marbhttp-header --lib --target aarch64-unknown-linux-gnu` with `-D warnings`
        when the `aarch64-unknown-linux-gnu` rustup target is installed, or logs a clear skip status locally.
+  10. Static per-domain Rattle coverage tracker & non-regression ratchets:
+     - Computes per-domain Rust LOC, Rattle function LOC, coverage %, total kernels, and stateful
+       slice-and-loop kernels across all 7 protocol domains (all 18 Rattle crates), enforces
+       non-regression baseline ratchets, and emits `rattle_domain_coverage` in `--json` output.
 
 Options:
   --pre-commit             Run full pre-commit gates (guardrails + locked metadata + rustfmt +
@@ -228,6 +232,7 @@ report = {
     "status": overall_status,
     "strict_provenance": strict_prov,
     "counters": static_data.get("counters", {}),
+    "rattle_domain_coverage": static_data.get("rattle_domain_coverage", {}),
     "checks": checks,
     "violations": static_data.get("violations", []),
 }
@@ -789,6 +794,177 @@ if os.path.isdir(header_src_dir):
 if aarch64_cfg_blocks_checked == 0:
     errors.append("aarch64-cfg-missing: expected at least one #[cfg(...target_arch = \"aarch64\"...)] block in marbhttp-header/src/")
 
+# 10. Static per-domain Rattle coverage tracker & non-regression baseline ratchets
+rattle_domain_specs = [
+    (
+        "zstd_brotli_deflate",
+        ["marbhttp-body/src/zstd.rs", "marbhttp-body/src/brotli.rs", "marbhttp-body/src/codec.rs", "marbhttp-body/src/lib.rs"],
+        ["body_codecs_lz77_contracts", "body_decompression_contracts"],
+        1344,
+        14,
+    ),
+    (
+        "uri_range",
+        ["marbhttp-header-secure/src/uri.rs", "marbhttp-header-secure/src/range.rs", "marbhttp-header-secure/src/origin.rs", "marbhttp-header-secure/src/redirect.rs", "marbhttp-header-secure/src/link.rs"],
+        ["uri_range_contracts"],
+        399,
+        6,
+    ),
+    (
+        "qpack_hpack_huffman",
+        ["marbhttp-h3/src/qpack.rs", "marbhttp-h3/src/qpack_enc.rs", "marbhttp-h2/src/hpack/decode.rs", "marbhttp-h2/src/hpack/encode.rs", "marbhttp-h2/src/hpack/table.rs", "marbhttp-header-secure/src/huffman.rs"],
+        ["header_compression_contracts"],
+        1494,
+        22,
+    ),
+    (
+        "quic_h3",
+        ["marbhttp-h3/src/quic.rs", "marbhttp-h3/src/conn.rs", "marbhttp-h3/src/lib.rs", "marbhttp-h3/src/masque.rs", "marbhttp-h3/src/webtransport.rs"],
+        ["h3_transport_quic_contracts", "http3_quic_contracts"],
+        1763,
+        19,
+    ),
+    (
+        "multipart",
+        ["marbhttp-body/src/multipart.rs", "marbhttp-body-secure/src/multipart.rs", "marbhttp-header-secure/src/content_disposition.rs"],
+        ["multipart_contracts"],
+        1059,
+        17,
+    ),
+    (
+        "cookie_auth_http_sig",
+        ["marbhttp-header-secure/src/cookie.rs", "marbhttp-header-secure/src/auth.rs", "marbhttp-header-secure/src/binary_http.rs", "marbhttp-header-secure/src/arena.rs"],
+        ["cookie_binary_http_arena_contracts", "header_secure_auth_sig_contracts"],
+        2395,
+        39,
+    ),
+    (
+        "chunked_http1_http2",
+        ["marbhttp-header/src/lib.rs", "marbhttp-header/src/simd.rs", "marbhttp-header-secure/src/head.rs", "marbhttp-header-secure/src/validate.rs", "marbhttp-h2/src/frame.rs", "marbhttp-h2/src/conn/inbound.rs", "marbhttp-h2/src/conn/outbound.rs", "marbhttp-body/src/ndjson.rs", "marbhttp-body/src/sse.rs", "marbhttp-body/src/digest.rs"],
+        ["anti_smuggling_contracts", "chunked_body_contracts", "digest_timeout_streaming_contracts", "header_contracts", "http1_framing_contracts", "http2_contracts", "http2_h3_wave92_contracts", "simd_header_contracts", "web_security_cache_contracts"],
+        2970,
+        17,
+    ),
+]
+
+rt_fn_decl_re = re.compile(r'^\s*(?:pub\s+)?fn\s+[A-Za-z0-9_]+\s*\(')
+rt_slice_param_re = re.compile(r'&(?:mut\s+)?\[')
+rt_loop_kw_re = re.compile(r'\b(?:while|for|loop)\b')
+
+def measure_rattle_crate(rt_path):
+    with open(rt_path, "r", encoding="utf-8") as rfh:
+        lines = rfh.readlines()
+    total_kernels = 0
+    slice_loop_kernels = 0
+    fn_loc = 0
+    idx = 0
+    n = len(lines)
+    while idx < n:
+        if rt_fn_decl_re.match(lines[idx]):
+            total_kernels += 1
+            start = idx
+            depth = 0
+            saw_open = False
+            sig_lines = []
+            body_lines = []
+            j = idx
+            while j < n:
+                code = lines[j].split("//", 1)[0]
+                if not saw_open:
+                    sig_lines.append(code)
+                else:
+                    body_lines.append(code)
+                opens = code.count("{")
+                closes = code.count("}")
+                if not saw_open:
+                    stripped = code.strip()
+                    if stripped.startswith(("requires", "ensures")):
+                        cdepth = opens - closes
+                        while cdepth > 0 and j + 1 < n:
+                            j += 1
+                            c2 = lines[j].split("//", 1)[0]
+                            cdepth += c2.count("{") - c2.count("}")
+                        j += 1
+                        continue
+                    if opens > 0:
+                        saw_open = True
+                        depth = opens - closes
+                        if depth == 0:
+                            break
+                else:
+                    depth += opens - closes
+                    if depth <= 0:
+                        break
+                j += 1
+            fn_loc += (j - start + 1)
+            if rt_slice_param_re.search(" ".join(sig_lines)) and rt_loop_kw_re.search(" ".join(body_lines)):
+                slice_loop_kernels += 1
+            idx = j + 1
+        else:
+            idx += 1
+    return fn_loc, total_kernels, slice_loop_kernels
+
+def count_rust_code_loc(rs_paths):
+    total = 0
+    for rp in rs_paths:
+        if not os.path.isfile(rp):
+            errors.append(f"rattle-coverage-missing-rust-src: `{rp}` does not exist")
+            continue
+        with open(rp, "r", encoding="utf-8") as rfh:
+            total += sum(1 for ln in rfh if ln.strip() and not ln.strip().startswith("//"))
+    return total
+
+rattle_domain_coverage = {}
+rattle_total_rust_loc = 0
+rattle_total_fn_loc = 0
+rattle_total_kernels = 0
+rattle_total_slice_loop = 0
+mapped_rattle_crates = set()
+if os.path.isdir(rattle_root):
+    for dname, rs_paths, crate_names, min_fn_loc, min_slice_loop in rattle_domain_specs:
+        d_rust_loc = count_rust_code_loc(rs_paths)
+        d_fn_loc = 0
+        d_kernels = 0
+        d_slice_loop = 0
+        for cname in crate_names:
+            mapped_rattle_crates.add(cname)
+            rt_file = os.path.join(rattle_root, cname, "src", "lib.rt")
+            if not os.path.isfile(rt_file):
+                errors.append(f"rattle-coverage-missing-crate: `{rt_file}` not found for domain `{dname}`")
+                continue
+            fl, tk, sl = measure_rattle_crate(rt_file)
+            d_fn_loc += fl
+            d_kernels += tk
+            d_slice_loop += sl
+        d_pct = round((100.0 * d_fn_loc / d_rust_loc), 2) if d_rust_loc else 0.0
+        rattle_domain_coverage[dname] = {
+            "rust_loc": d_rust_loc,
+            "rattle_fn_loc": d_fn_loc,
+            "coverage_pct": d_pct,
+            "total_kernels": d_kernels,
+            "slice_and_loop_kernels": d_slice_loop,
+            "min_fn_loc_ratchet": min_fn_loc,
+            "min_slice_and_loop_ratchet": min_slice_loop,
+            "crates": crate_names,
+        }
+        rattle_total_rust_loc += d_rust_loc
+        rattle_total_fn_loc += d_fn_loc
+        rattle_total_kernels += d_kernels
+        rattle_total_slice_loop += d_slice_loop
+        if d_fn_loc < min_fn_loc:
+            errors.append(
+                f"rattle-coverage-fn-loc-regression: domain `{dname}` rattle_fn_loc={d_fn_loc} < baseline {min_fn_loc}"
+            )
+        if d_slice_loop < min_slice_loop:
+            errors.append(
+                f"rattle-coverage-slice-loop-regression: domain `{dname}` slice_and_loop_kernels={d_slice_loop} < baseline {min_slice_loop}"
+            )
+    for entry in sorted(os.listdir(rattle_root)):
+        if os.path.isfile(os.path.join(rattle_root, entry, "src", "lib.rt")) and entry not in mapped_rattle_crates:
+            errors.append(
+                f"rattle-coverage-unmapped-crate: `{entry}` is not mapped to any domain in scripts/verify_guardrails.sh"
+            )
+
 if strict_provenance_mode in ("1", "zero") and unapproved_ptr_casts:
     errors.extend(unapproved_ptr_casts)
 
@@ -798,6 +974,10 @@ static_payload = {
         "library_src_files_scanned": lib_src_scanned,
         "verification_files_scanned": verification_files_scanned,
         "rattle_crates_checked": rattle_crates_checked,
+        "rattle_total_kernels": rattle_total_kernels,
+        "rattle_slice_and_loop_kernels": rattle_total_slice_loop,
+        "rattle_domain_fn_loc": rattle_total_fn_loc,
+        "rattle_domain_rust_loc": rattle_total_rust_loc,
         "rust_symbol_citations_verified": citations_checked,
         "kani_harnesses_audited": kani_harnesses_audited,
         "standards_docs_checked": standards_docs_checked,
@@ -814,6 +994,7 @@ static_payload = {
         "audited_legacy_ptr_to_int_casts": audited_legacy_ptr_casts,
         "total_ptr_to_int_casts": len(ptr_cast_findings),
     },
+    "rattle_domain_coverage": rattle_domain_coverage,
     "violations": errors,
 }
 if static_json_path:
@@ -835,6 +1016,7 @@ if audited_legacy_ptr_casts:
 out_stream.write(
     f"[guardrails] OK: {files_scanned} Rust files scanned ({lib_src_scanned} library src files), "
     f"{verification_files_scanned} verification files scanned ({rattle_crates_checked} Rattle crates wired, "
+    f"{rattle_total_kernels} kernels / {rattle_total_slice_loop} slice+loop / {rattle_total_fn_loc} fn LOC across {len(rattle_domain_coverage)} domains, "
     f"{citations_checked} Rust symbol citations verified), {kani_harnesses_audited} Kani harnesses audited, "
     f"{standards_docs_checked} standards docs checked ({standards_refs_verified} path refs, {standards_test_targets_verified} test targets verified), "
     f"{aarch64_cfg_blocks_checked} aarch64 cfg blocks & {aarch64_neon_fns_checked} NEON fns verified; "
@@ -842,6 +1024,12 @@ out_stream.write(
     f"0 proof shortcuts/holes, 0 invalid Rattle contracts, "
     f"{len(unapproved_ptr_casts)} unapproved ptr-to-int cast(s) ({audited_legacy_ptr_casts} audited legacy).\n"
 )
+if rattle_domain_coverage:
+    dom_parts = [
+        f"{dn}={info['rattle_fn_loc']}/{info['rust_loc']} ({info['coverage_pct']:.1f}%, {info['slice_and_loop_kernels']} slice+loop)"
+        for dn, info in rattle_domain_coverage.items()
+    ]
+    out_stream.write("[guardrails] Rattle domain coverage: " + "; ".join(dom_parts) + ".\n")
 PY
 record_check "static_guardrails" "pass" "static AST/regex/provenance/formal/Kani sweep passed"
 

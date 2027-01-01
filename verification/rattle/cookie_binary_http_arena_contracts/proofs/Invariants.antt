@@ -3,6 +3,8 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.cookie_binary_http_arena_contracts.crate.given use
     bhttp_validate_zero_padding-given,
+    cookie_domain_match_loop-given,
+    cookie_path_match_loop-given,
     validate_cookie_av_slice-given
 from Rattle.cookie_binary_http_arena_contracts.specs use
     all_cookie_av_bytes,
@@ -31,4 +33,25 @@ validate_cookie_av_slice = record {
     × ((j : ℕ) → j < now.i → (b : ℕ) → get_elem? now.buf.now j ≡ Some b
         → (32 ≤ b) × (b ≤ 126) × (b ≢ 59));
   loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub cookie_domain_match_loop {𝓁} : cookie_domain_match_loop-given {𝓁, _}
+cookie_domain_match_loop = record {
+  loop-i = λ now.
+    (now.hlen ≡ length now.req_host.now)
+    × (now.dlen ≡ length now.cookie_domain.now)
+    × (now.dlen ≤ now.hlen)
+    × (now.off ≡ now.hlen - now.dlen)
+    × (now.i ≤ now.dlen);
+  loop-i-measure = λ now. now.dlen - now.i;
+}
+
+abbrev pub cookie_path_match_loop {𝓁} : cookie_path_match_loop-given {𝓁, _}
+cookie_path_match_loop = record {
+  loop-i = λ now.
+    (now.rlen ≡ length now.req_path.now)
+    × (now.plen ≡ length now.cookie_path.now)
+    × (now.plen ≤ now.rlen)
+    × (now.i ≤ now.plen);
+  loop-i-measure = λ now. now.plen - now.i;
 }

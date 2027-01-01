@@ -4,6 +4,8 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 from Rattle.http3_quic_contracts.crate.given use
     decode_capsule_header_slice-given,
     decode_h3_frame_header_slice-given,
+    h3_capsule_dispatch_loop-given,
+    h3_control_frame_dispatch_loop-given,
     h3_datagram_batch_admit-given,
     h3_settings_pair_stream_valid-given,
     masque_validate_ip_capsule_entries-given,
@@ -129,6 +131,26 @@ h3_settings_pair_stream_valid = record {
     (now.n ≡ length now.buf.now)
     × (now.pos ≤ now.n)
     × (now.count ≤ now.max_pairs)
+    × (now.count ≤ now.pos);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub h3_control_frame_dispatch_loop {𝓁} : h3_control_frame_dispatch_loop-given {𝓁, _}
+h3_control_frame_dispatch_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.frames ≤ now.max_frames)
+    × (now.frames ≤ now.pos);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub h3_capsule_dispatch_loop {𝓁} : h3_capsule_dispatch_loop-given {𝓁, _}
+h3_capsule_dispatch_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.count ≤ now.max_capsules)
     × (now.count ≤ now.pos);
   loop-pos-measure = λ now. length now.buf - now.pos;
 }

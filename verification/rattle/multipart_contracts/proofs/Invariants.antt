@@ -3,12 +3,15 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.multipart_contracts.crate.given use
     classify_multipart_delimiter_tail-given,
+    content_disposition_param_scan_loop-given,
     count_multipart_boundaries-given,
     find_multipart_boundary_pos-given,
     find_multipart_part_headers_end-given,
     match_boundary_at-given,
     multipart_boundary_needs_quotes-given,
     multipart_content_disposition_param_end-given,
+    multipart_kmp_boundary_search-given,
+    multipart_streaming_state_step_loop-given,
     parse_multipart_header_line_bounds-given,
     parse_rfc8187_ext_delimiters-given,
     scan_multipart_parts_bounds-given,
@@ -162,4 +165,41 @@ validate_rfc8187_ext_value_slice = record {
     (now.n ≡ length now.buf.now)
     × (now.i ≤ now.n);
   loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub multipart_kmp_boundary_search {𝓁} : multipart_kmp_boundary_search-given {𝓁, _}
+multipart_kmp_boundary_search = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.blen ≡ length now.boundary.now)
+    × (now.start ≤ now.i)
+    × (now.i ≤ now.limit + 1)
+    × (now.limit + 2 + now.blen ≡ now.n);
+  loop-i-measure = λ now. (now.limit + 1) - now.i;
+  loop-j = λ now.
+    (now.blen ≡ length now.boundary.now)
+    × (now.i + 2 + now.blen ≤ length now.buf.now)
+    × (now.j ≤ now.blen);
+  loop-j-measure = λ now. now.blen - now.j;
+}
+
+abbrev pub multipart_streaming_state_step_loop {𝓁} : multipart_streaming_state_step_loop-given {𝓁, _}
+multipart_streaming_state_step_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.blen ≡ length now.boundary.now)
+    × (now.pos ≤ now.n)
+    × (now.state ≤ 2)
+    × (now.parts ≤ now.max_parts);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub content_disposition_param_scan_loop {𝓁} : content_disposition_param_scan_loop-given {𝓁, _}
+content_disposition_param_scan_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.start ≤ now.pos)
+    × (now.pos ≤ now.n)
+    × (now.count ≤ now.pos);
+  loop-pos-measure = λ now. length now.buf - now.pos;
 }

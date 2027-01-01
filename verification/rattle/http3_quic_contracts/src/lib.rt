@@ -825,6 +825,76 @@ pub fn masque_ip_addr_wire_len(ip_version: u8) -> Option<usize>
     }
 }
 
+/// Stateful RFC 9114 §6.2.1 HTTP/3 control-stream frame dispatch loop modeling
+/// `marbhttp-h3/src/conn.rs::H3Connection`.
+/// Decodes sequential `(frame_type, frame_len, payload)` frames using `decode_h3_frame_header_slice`,
+/// enforcing that DATA (`0x00`), HEADERS (`0x01`), and PUSH_PROMISE (`0x05`) are rejected on the
+/// control stream and that the first frame is SETTINGS (`0x04`), returning `Some(frame_count)`.
+#[total]
+pub fn h3_control_frame_dispatch_loop(buf: &[u8], max_frames: usize) -> Option<usize>
+    ensures { (cnt : ℕ) → result ≡ Some cnt → (cnt ≤ max_frames) × (cnt ≤ length buf.now) }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut frames: usize = 0;
+    while pos < n {
+        if frames >= max_frames {
+            return None;
+        }
+        let (fty, flen, hdr_len) = match decode_h3_frame_header_slice(&buf[pos..]) {
+            Some(triple) => triple,
+            None => return None,
+        };
+        // First control-stream frame MUST be SETTINGS (0x04); DATA/HEADERS/PUSH_PROMISE are forbidden.
+        if frames == 0 && fty != 4 {
+            return None;
+        }
+        if fty == 0 || fty == 1 || fty == 5 {
+            return None;
+        }
+        // Duplicate SETTINGS frame on control stream is a connection error.
+        if frames > 0 && fty == 4 {
+            return None;
+        }
+        pos += hdr_len;
+        if flen > ((n - pos) as u64) {
+            return None;
+        }
+        pos += flen as usize;
+        frames += 1;
+    }
+    Some(frames)
+}
+
+/// Stateful RFC 9297 / RFC 9484 HTTP/3 capsule dispatch loop modeling
+/// `marbhttp-h3/src/masque.rs::decode_ip_capsule_raw` and `marbhttp-h3/src/conn.rs::H3Connection`.
+/// Decodes sequential `(capsule_type, capsule_len, payload)` frames via `decode_capsule_header_slice`
+/// with a strict `max_capsules` cap and exact slice bounds, returning `Some(capsule_count)`.
+#[total]
+pub fn h3_capsule_dispatch_loop(buf: &[u8], max_capsules: usize) -> Option<usize>
+    ensures { (cnt : ℕ) → result ≡ Some cnt → (cnt ≤ max_capsules) × (cnt ≤ length buf.now) }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut count: usize = 0;
+    while pos < n {
+        if count >= max_capsules {
+            return None;
+        }
+        let (_, _, total) = match decode_capsule_header_slice(&buf[pos..], n - pos) {
+            Some(triple) => triple,
+            None => return None,
+        };
+        if total == 0 || total > n - pos {
+            return None;
+        }
+        pos += total;
+        count += 1;
+    }
+    Some(count)
+}
+
+
 
 
 

@@ -5,6 +5,9 @@ from Rattle.h3_transport_quic_contracts.crate.given use
     decode_quic_packet_number-given,
     decode_quic_varint_slice-given,
     decode_quic_varint_stream_count-given,
+    h3_uni_stream_frame_scan-given,
+    quic_decode_long_header_slice-given,
+    quic_decode_short_header_slice-given,
     quic_gro_drain_segments-given,
     quic_gso_batch_queue_loop-given,
     slice_coalesced_quic_packets_count-given
@@ -71,4 +74,33 @@ decode_quic_packet_number = record {
     × (now.pn_len ≤ length now.buf.now)
     × (now.i ≤ now.pn_len);
   loop-i-measure = λ now. now.pn_len - now.i;
+}
+
+abbrev pub quic_decode_long_header_slice {𝓁} : quic_decode_long_header_slice-given {𝓁, _}
+quic_decode_long_header_slice = record {
+  loop-vi = λ now.
+    (now.n ≡ length now.buf.now)
+    × (7 ≤ now.n)
+    × (1 ≤ now.vi)
+    × (now.vi ≤ 5);
+  loop-vi-measure = λ now. 5 - now.vi;
+}
+
+abbrev pub quic_decode_short_header_slice {𝓁} : quic_decode_short_header_slice-given {𝓁, _}
+quic_decode_short_header_slice = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.dcid_len ≤ 20)
+    × (1 + now.dcid_len ≤ now.n)
+    × (now.i ≤ now.dcid_len);
+  loop-i-measure = λ now. now.dcid_len - now.i;
+}
+
+abbrev pub h3_uni_stream_frame_scan {𝓁} : h3_uni_stream_frame_scan-given {𝓁, _}
+h3_uni_stream_frame_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.frames ≤ now.pos);
+  loop-pos-measure = λ now. length now.buf - now.pos;
 }
