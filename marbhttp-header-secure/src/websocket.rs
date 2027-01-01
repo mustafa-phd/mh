@@ -576,43 +576,22 @@ impl<'a> SecWebSocketProtocol<'a> {
         self.iter().any(|p| p == protocol)
     }
     #[inline]
-    fn negotiate_stack<const N: usize, T: Copy + Into<usize>>(&self, supported: &[&[u8]], seed: u64, mut tab: [T; N], pack: fn(usize) -> T) -> Option<&'a [u8]> {
-        let mask = N - 1;
+    fn negotiate_stack<const N: usize, T: crate::codec::SlotInt>(&self, supported: &[&[u8]], seed: u64) -> Option<&'a [u8]> {
+        let mut tab = crate::codec::StackIndexTable::<T, N>::new();
         for (idx, &proto) in supported.iter().enumerate() {
-            let mut slot = (crate::hash_bytes_wy::<false>(proto, seed) as usize) & mask;
-            loop {
-                let cur: usize = tab[slot].into();
-                if cur == 0 {
-                    tab[slot] = pack(idx + 1);
-                    break;
-                } else if supported[cur - 1] == proto {
-                    break;
-                }
-                slot = (slot + 1) & mask;
-            }
+            tab.insert_unique(crate::hash_bytes_wy::<false>(proto, seed) as usize, idx, |i| supported[i] == proto);
         }
-        self.iter().find(|&p| {
-            let mut slot = (crate::hash_bytes_wy::<false>(p, seed) as usize) & mask;
-            loop {
-                let cur: usize = tab[slot].into();
-                if cur == 0 {
-                    return false;
-                } else if supported[cur - 1] == p {
-                    return true;
-                }
-                slot = (slot + 1) & mask;
-            }
-        })
+        self.iter().find(|&p| tab.find(crate::hash_bytes_wy::<false>(p, seed) as usize, |i| supported[i] == p).is_some())
     }
     #[cold]
     #[inline(never)]
     fn negotiate_indexed(&self, supported: &[&[u8]]) -> Option<&'a [u8]> {
         let seed = crate::_swar::next_intmap_seed();
         if supported.len() <= 64 {
-            return self.negotiate_stack(supported, seed, [0u8; 128], |i| i as u8);
+            return self.negotiate_stack::<128, u8>(supported, seed);
         }
         if supported.len() <= 256 {
-            return self.negotiate_stack(supported, seed, [0u16; 512], |i| i as u16);
+            return self.negotiate_stack::<512, u16>(supported, seed);
         }
         #[cfg(feature = "alloc")]
         {

@@ -283,6 +283,7 @@ macro_rules! def_sha2_hmac {
                 state[5] = state[5].wrapping_add(f);
                 state[6] = state[6].wrapping_add(g);
                 state[7] = state[7].wrapping_add(h);
+                zeroize_slice(&mut w, 0 as $word);
             }
             #[doc = concat!("Feeds `data` into the ", $alg, " hasher.")]
             pub fn update(&mut self, data: &[u8]) {
@@ -701,8 +702,8 @@ impl Fe {
         Some((Self([h0, h1, h2, h3, h4]), sign))
     }
     #[inline(always)]
-    const fn ct_select(a: Self, b: Self, choice: u64) -> Self {
-        let mask = 0u64.wrapping_sub(choice & 1);
+    fn ct_select(a: Self, b: Self, choice: u64) -> Self {
+        let mask = core::hint::black_box(0u64.wrapping_sub(choice & 1));
         Self([a.0[0] ^ (mask & (a.0[0] ^ b.0[0])), a.0[1] ^ (mask & (a.0[1] ^ b.0[1])), a.0[2] ^ (mask & (a.0[2] ^ b.0[2])), a.0[3] ^ (mask & (a.0[3] ^ b.0[3])), a.0[4] ^ (mask & (a.0[4] ^ b.0[4]))])
     }
 }
@@ -724,7 +725,8 @@ impl NielsPoint {
         Self { y_plus_x: self.y_minus_x, y_minus_x: self.y_plus_x, xy2d: self.xy2d.neg() }
     }
     #[inline(always)]
-    const fn ct_select(a: Self, b: Self, choice: u64) -> Self {
+    fn ct_select(a: Self, b: Self, choice: u64) -> Self {
+        let choice = core::hint::black_box(choice);
         Self { y_plus_x: Fe::ct_select(a.y_plus_x, b.y_plus_x, choice), y_minus_x: Fe::ct_select(a.y_minus_x, b.y_minus_x, choice), xy2d: Fe::ct_select(a.xy2d, b.xy2d, choice) }
     }
 }
@@ -960,11 +962,11 @@ impl Point {
         let mut res = NielsPoint::IDENTITY;
         let mut j = 1u8;
         while j <= 8 {
-            let eq = (((abs ^ j) as u64).wrapping_sub(1) >> 63) & 1;
+            let eq = core::hint::black_box((((abs ^ j) as u64).wrapping_sub(1) >> 63) & 1);
             res = NielsPoint::ct_select(res, table[(j - 1) as usize], eq);
             j += 1;
         }
-        NielsPoint::ct_select(res, res.neg(), sign as u64)
+        NielsPoint::ct_select(res, res.neg(), core::hint::black_box(sign as u64))
     }
     /// Constant-time fixed-base scalar multiplication `scalar * B` for `scalar < 2^255`.
     fn scalar_mul_base(scalar: &[u8; 32]) -> Self {
@@ -1141,14 +1143,14 @@ fn reduce_512_mod_l(x: &[u64; 8]) -> [u8; 32] {
     let mut r3 = [z[0], z[1], z[2], z[3] & 0x0fff_ffff_ffff_ffff];
     let t0 = (q3 as u128) * (SCALAR_L[0] as u128);
     let t1 = (q3 as u128) * (SCALAR_L[1] as u128) + (t0 >> 64);
-    let t = [t0 as u64, t1 as u64, (t1 >> 64) as u64, 0u64];
+    let mut t = [t0 as u64, t1 as u64, (t1 >> 64) as u64, 0u64];
     let mut b = 0u64;
     for i in 0..4 {
         let (d0, b0) = r3[i].overflowing_sub(t[i]);
         let (d1, b1) = d0.overflowing_sub(b);
         (r3[i], b) = (d1, u64::from(b0 || b1));
     }
-    let mask = 0u64.wrapping_sub(b);
+    let mask = core::hint::black_box(0u64.wrapping_sub(b));
     let mut c = 0u128;
     for i in 0..4 {
         let acc = (r3[i] as u128) + ((SCALAR_L[i] & mask) as u128) + c;
@@ -1161,6 +1163,7 @@ fn reduce_512_mod_l(x: &[u64; 8]) -> [u8; 32] {
     zeroize_slice(&mut y, 0);
     zeroize_slice(&mut p, 0);
     zeroize_slice(&mut z, 0);
+    zeroize_slice(&mut t, 0);
     zeroize_slice(&mut r3, 0);
     out
 }

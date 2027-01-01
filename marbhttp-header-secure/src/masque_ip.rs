@@ -1,16 +1,9 @@
 //! HTTP-version-independent RFC 9484 IPv4/IPv6/ICMP packet validation, TTL decrement,
 //! ICMP error builders, and RFC 9298/9484 URI-template codecs shared across HTTP/2 and HTTP/3.
 
-use crate::{binary_http::as_dyn_sink, ByteSink};
+use crate::{bail_if, binary_http::as_dyn_sink, ByteSink};
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-macro_rules! bail_if {
-    ($cond:expr, $err:expr) => {
-        if $cond {
-            return Err($err);
-        }
-    };
-}
 macro_rules! ret_if {
     ($cond:expr, $val:expr) => {
         if $cond {
@@ -454,6 +447,7 @@ mod templates {
     use super::{is_valid_ip_prefix, IpAddr, Ipv6Addr};
     use crate::{
         _swar::write_u64_slice,
+        bail_if,
         uri::{percent_decode_cow, percent_encode_cow, EncodeSet},
     };
     use alloc::string::{String, ToString};
@@ -475,32 +469,6 @@ mod templates {
         }
     }
 
-    const BF_INVALID_URI: u8 = 1 << 0;
-    const BF_TPL_VAR_FORBIDDEN: u8 = 1 << 1;
-    const BF_DNS_LABEL: u8 = 1 << 2;
-    const BF_DIGIT: u8 = 1 << 3;
-    const BF_BRACKET: u8 = 1 << 4;
-    const fn mask_if(c: bool, m: u8) -> u8 {
-        if c {
-            m
-        } else {
-            0
-        }
-    }
-    static MASQUE_BYTE_FLAGS: crate::Aligned64<[u8; 256]> = {
-        let mut t = [0u8; 256];
-        let mut i = 0usize;
-        while i < 256 {
-            let b = i as u8;
-            t[i] = mask_if(b <= 0x20 || b == 0x7f || b == b'#' || b == b'\\', BF_INVALID_URI)
-                | mask_if(matches!(b, b'/' | b'?' | b'#' | b'&' | b'=' | b'\\'), BF_TPL_VAR_FORBIDDEN)
-                | mask_if(b.is_ascii_alphanumeric() || b == b'-' || b == b'_', BF_DNS_LABEL)
-                | mask_if(b.is_ascii_digit(), BF_DIGIT)
-                | mask_if(b == b'[' || b == b']', BF_BRACKET);
-            i += 1;
-        }
-        crate::Aligned64(t)
-    };
     fn is_dot_token(b: &[u8]) -> Option<usize> {
         if b.first() == Some(&b'.') {
             Some(1)
@@ -622,7 +590,7 @@ mod templates {
         }
     }
     fn decode_template_var(raw: &str) -> Result<alloc::borrow::Cow<'_, [u8]>, MasqueTemplateError> {
-        bail_if!(raw.is_empty() || raw.as_bytes().iter().any(|&b| (MASQUE_BYTE_FLAGS.0[b as usize] & BF_TPL_VAR_FORBIDDEN) != 0), MasqueTemplateError::InvalidTemplate);
+        bail_if!(raw.is_empty() || raw.as_bytes().iter().any(|&b| matches!(b, b'/' | b'?' | b'#' | b'&' | b'=' | b'\\')), MasqueTemplateError::InvalidTemplate);
         percent_decode_cow(raw.as_bytes()).map_err(|_| MasqueTemplateError::InvalidTemplate)
     }
     fn format_u64_stack(value: u64, buf: &mut [u8]) -> Result<&str, MasqueTemplateError> {
@@ -637,7 +605,7 @@ mod templates {
     pub fn expand_connect_udp_template(template: &str, target_host: &str, target_port: u16) -> Result<String, MasqueTemplateError> {
         bail_if!(target_host.is_empty() || target_port == 0, MasqueTemplateError::InvalidTemplate);
         let host = target_host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(target_host);
-        bail_if!(host.is_empty() || host.as_bytes().iter().any(|&b| (MASQUE_BYTE_FLAGS.0[b as usize] & BF_BRACKET) != 0) || is_dot_segment(host.as_bytes()), MasqueTemplateError::InvalidTemplate);
+        bail_if!(host.is_empty() || host.as_bytes().iter().any(|&b| matches!(b, b'[' | b']')) || is_dot_segment(host.as_bytes()), MasqueTemplateError::InvalidTemplate);
         let parts = parse_two_var_template(template, "target_host", "target_port", true)?;
         let enc_host = percent_encode_cow(host.as_bytes(), EncodeSet::Unreserved);
         let enc_host = core::str::from_utf8(&enc_host).map_err(|_| MasqueTemplateError::InvalidTemplate)?;
@@ -661,8 +629,8 @@ mod templates {
         }
     }
     #[inline(always)]
-    fn is_invalid_uri_byte(b: u8) -> bool {
-        (MASQUE_BYTE_FLAGS.0[b as usize] & BF_INVALID_URI) != 0
+    const fn is_invalid_uri_byte(b: u8) -> bool {
+        b <= 0x20 || b == 0x7f || b == b'#' || b == b'\\'
     }
     fn has_invalid_uri_chars(s: &str) -> bool {
         s.as_bytes().iter().any(|&b| is_invalid_uri_byte(b))
@@ -732,9 +700,8 @@ mod templates {
             bail_if!(lb.is_empty() || lb.len() > 63 || lb[0] == b'-' || lb[lb.len() - 1] == b'-', MasqueTemplateError::InvalidTemplate);
             let mut all_digits = true;
             for &c in lb {
-                let f = MASQUE_BYTE_FLAGS.0[c as usize];
-                bail_if!((f & BF_DNS_LABEL) == 0, MasqueTemplateError::InvalidTemplate);
-                all_digits &= (f & BF_DIGIT) != 0;
+                bail_if!(!(c.is_ascii_alphanumeric() || c == b'-' || c == b'_'), MasqueTemplateError::InvalidTemplate);
+                all_digits &= c.is_ascii_digit();
             }
             last_all_digits = all_digits;
         }

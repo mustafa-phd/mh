@@ -1437,18 +1437,7 @@ impl<'a> CorsPolicy<'a> {
     }
     #[inline]
     fn probe_ci_table(tab: &[u8], list: &[&[u8]], key: &[u8], seed: u64) -> bool {
-        let mask = tab.len() - 1;
-        let mut slot = (crate::hash_bytes_wy::<true>(key, seed) as usize) & mask;
-        loop {
-            let e = tab[slot] as usize;
-            if e == 0 {
-                return false;
-            }
-            if crate::eq_ascii_ci_fast(key, list[e - 1]) {
-                return true;
-            }
-            slot = (slot + 1) & mask;
-        }
+        crate::codec::probe_index_slice(tab, crate::hash_bytes_wy::<true>(key, seed) as usize, |idx| crate::eq_ascii_ci_fast(key, list[idx])).is_ok()
     }
     #[inline]
     fn bloom_list_contains(list: &[&[u8]], key: &[u8], bloom: u64, seed: u64) -> bool {

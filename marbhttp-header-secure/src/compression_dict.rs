@@ -434,7 +434,18 @@ impl DictionaryMatchPolicy {
     #[cold]
     #[inline(never)]
     fn matches_request_unescaped(&self, raw_match: &[u8], dict_uri: &[u8], request_uri: &[u8]) -> bool {
-        let mut unesc_buf = StackOrVec::<DEFAULT_MAX_PATTERN_LEN>::new();
+        if raw_match.is_empty() || raw_match.len().div_ceil(2) > self.max_pattern_len {
+            return false;
+        }
+        if self.max_pattern_len <= DEFAULT_MAX_PATTERN_LEN {
+            let mut stack = [0u8; DEFAULT_MAX_PATTERN_LEN];
+            let mut sink = crate::SliceSink::new(&mut stack[..self.max_pattern_len]);
+            if sfv::unescape_string(raw_match, &mut sink).is_err() {
+                return false;
+            }
+            return self.matches_request_pattern(sink.as_slice(), dict_uri, request_uri);
+        }
+        let mut unesc_buf = crate::sink::StackSpillBuf::<DEFAULT_MAX_PATTERN_LEN>::new();
         if sfv::unescape_string(raw_match, &mut unesc_buf).is_err() {
             return false;
         }
@@ -444,7 +455,7 @@ impl DictionaryMatchPolicy {
     #[cold]
     #[inline(never)]
     fn matches_request_resolve_dot_path(&self, raw_path: &[u8], pat_query: Option<&[u8]>, req_path: &[u8], req_query: Option<&[u8]>) -> bool {
-        let mut resolved_buf = StackOrVec::<DEFAULT_MAX_PATTERN_LEN>::new();
+        let mut resolved_buf = crate::sink::StackSpillBuf::<DEFAULT_MAX_PATTERN_LEN>::new();
         if !resolve_dot_segments_buf(raw_path, &mut resolved_buf) {
             return false;
         }
@@ -454,7 +465,7 @@ impl DictionaryMatchPolicy {
     #[cold]
     #[inline(never)]
     fn matches_request_resolve_relative(&self, pat_path_raw: &[u8], pat_query: Option<&[u8]>, dict_uri: &[u8], req_path: &[u8], req_query: Option<&[u8]>) -> bool {
-        let mut resolved_buf = StackOrVec::<DEFAULT_MAX_PATTERN_LEN>::new();
+        let mut resolved_buf = crate::sink::StackSpillBuf::<DEFAULT_MAX_PATTERN_LEN>::new();
         let dict_path = extract_path_and_query_parts(strip_fragment(dict_uri)).0;
         let dir_end = dict_path.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
         let dir = if dir_end > 0 { &dict_path[..dir_end] } else { b"/".as_slice() };
@@ -491,7 +502,7 @@ impl DictionaryMatchPolicy {
     #[cold]
     #[inline(never)]
     fn matches_request_req_dots(&self, pat_path_raw: &[u8], pat_query: Option<&[u8]>, dict_uri: &[u8], req_path_raw: &[u8], req_query: Option<&[u8]>) -> bool {
-        let mut req_path_buf = StackOrVec::<DEFAULT_MAX_PATTERN_LEN>::new();
+        let mut req_path_buf = crate::sink::StackSpillBuf::<DEFAULT_MAX_PATTERN_LEN>::new();
         if !resolve_dot_segments_buf(req_path_raw, &mut req_path_buf) {
             return false;
         }
@@ -549,7 +560,7 @@ impl DictionaryMatchPolicy {
     }
 
     fn match_full_uri(&self, pat_scheme: &[u8], pat_rest: &[u8], req_scheme: &[u8], req_rest: &[u8]) -> bool {
-        let mut pat_buf = StackOrVec::<DEFAULT_MAX_PATTERN_LEN>::new();
+        let mut pat_buf = crate::sink::StackSpillBuf::<DEFAULT_MAX_PATTERN_LEN>::new();
         let Some(pat_query) = normalize_full_uri(pat_scheme, pat_rest, &mut pat_buf) else {
             return false;
         };
@@ -558,155 +569,11 @@ impl DictionaryMatchPolicy {
         if total_pat_len > self.max_pattern_len {
             return false;
         }
-        let mut req_buf = StackOrVec::<DEFAULT_MAX_PATTERN_LEN>::new();
+        let mut req_buf = crate::sink::StackSpillBuf::<DEFAULT_MAX_PATTERN_LEN>::new();
         let Some(req_query) = normalize_full_uri(req_scheme, req_rest, &mut req_buf) else {
             return false;
         };
         wildcard_match_linear(pat_base, req_buf.as_slice()) && pat_query.is_none_or(|pq| wildcard_match_linear(pq, req_query.unwrap_or(b"")))
-    }
-}
-
-enum StackOrVec<const N: usize> {
-    Stack {
-        buf: [u8; N],
-        len: usize,
-    },
-    #[cfg(feature = "alloc")]
-    Heap(alloc::vec::Vec<u8>),
-}
-
-impl<const N: usize> StackOrVec<N> {
-    #[inline(always)]
-    const fn new() -> Self {
-        Self::Stack { buf: [0u8; N], len: 0 }
-    }
-
-    #[inline(always)]
-    fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Stack { buf, len } => &buf[..*len],
-            #[cfg(feature = "alloc")]
-            Self::Heap(v) => v.as_slice(),
-        }
-    }
-
-    #[inline(always)]
-    fn len(&self) -> usize {
-        self.as_slice().len()
-    }
-
-    #[inline(always)]
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    #[inline(always)]
-    fn last(&self) -> Option<u8> {
-        self.as_slice().last().copied()
-    }
-
-    #[inline(always)]
-    fn pop(&mut self) {
-        match self {
-            Self::Stack { len, .. } => {
-                if *len > 0 {
-                    *len -= 1;
-                }
-            }
-            #[cfg(feature = "alloc")]
-            Self::Heap(v) => {
-                let _ = v.pop();
-            }
-        }
-    }
-
-    #[inline]
-    fn push_byte(&mut self, b: u8) -> Result<(), crate::SinkOverflow> {
-        match self {
-            Self::Stack { buf, len } => {
-                if *len < N {
-                    buf[*len] = b;
-                    *len += 1;
-                    Ok(())
-                } else {
-                    #[cfg(feature = "alloc")]
-                    {
-                        let mut v = alloc::vec::Vec::with_capacity(N.saturating_mul(2).max(1));
-                        v.extend_from_slice(&buf[..*len]);
-                        v.push(b);
-                        *self = Self::Heap(v);
-                        Ok(())
-                    }
-                    #[cfg(not(feature = "alloc"))]
-                    {
-                        Err(crate::SinkOverflow)
-                    }
-                }
-            }
-            #[cfg(feature = "alloc")]
-            Self::Heap(v) => {
-                v.push(b);
-                Ok(())
-            }
-        }
-    }
-
-    #[inline]
-    fn push_slice(&mut self, s: &[u8]) -> Result<(), crate::SinkOverflow> {
-        match self {
-            Self::Stack { buf, len } => {
-                if let Some(end) = len.checked_add(s.len())
-                    && end <= N
-                {
-                    buf[*len..end].copy_from_slice(s);
-                    *len = end;
-                    return Ok(());
-                }
-                #[cfg(feature = "alloc")]
-                {
-                    let mut v = alloc::vec::Vec::with_capacity(len.saturating_add(s.len()));
-                    v.extend_from_slice(&buf[..*len]);
-                    v.extend_from_slice(s);
-                    *self = Self::Heap(v);
-                    Ok(())
-                }
-                #[cfg(not(feature = "alloc"))]
-                {
-                    Err(crate::SinkOverflow)
-                }
-            }
-            #[cfg(feature = "alloc")]
-            Self::Heap(v) => {
-                v.extend_from_slice(s);
-                Ok(())
-            }
-        }
-    }
-}
-
-impl<const N: usize> ByteSink for StackOrVec<N> {
-    #[inline]
-    fn try_push(&mut self, b: u8) -> Result<(), crate::SinkOverflow> {
-        self.push_byte(b)
-    }
-
-    #[inline]
-    fn try_extend_from_slice(&mut self, s: &[u8]) -> Result<(), crate::SinkOverflow> {
-        self.push_slice(s)
-    }
-
-    #[inline(always)]
-    fn len(&self) -> usize {
-        self.as_slice().len()
-    }
-
-    #[inline]
-    fn truncate(&mut self, len: usize) {
-        match self {
-            Self::Stack { len: cur, .. } => *cur = (*cur).min(len),
-            #[cfg(feature = "alloc")]
-            Self::Heap(v) => v.truncate(len),
-        }
     }
 }
 
@@ -715,35 +582,6 @@ fn write_sfv_string(val: &[u8], raw_wire: bool, s: &mut dyn ByteSink) -> Result<
     let bare = if raw_wire { BareItem::RawString(val) } else { BareItem::String(val) };
     sfv::write_bare_item(bare, s)?;
     Ok(())
-}
-
-#[inline]
-fn default_port_for_scheme(scheme: &[u8]) -> Option<u16> {
-    if scheme.eq_ignore_ascii_case(b"http") || scheme.eq_ignore_ascii_case(b"ws") {
-        Some(80)
-    } else if scheme.eq_ignore_ascii_case(b"https") || scheme.eq_ignore_ascii_case(b"wss") {
-        Some(443)
-    } else {
-        None
-    }
-}
-
-#[inline]
-fn parse_decimal_u16(bytes: &[u8]) -> Option<u16> {
-    if bytes.is_empty() {
-        return None;
-    }
-    let mut val = 0u32;
-    for &b in bytes {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        val = val.saturating_mul(10).saturating_add(u32::from(b - b'0'));
-        if val > u32::from(u16::MAX) {
-            return None;
-        }
-    }
-    Some(val as u16)
 }
 
 #[inline]
@@ -770,11 +608,11 @@ fn split_authority_host_port(authority: &[u8]) -> (&[u8], &[u8], Option<&[u8]>) 
 
 /// Normalizes a full URI (`scheme`, `rest` after `://`) into `out` (`scheme://authority/path`),
 /// returning the optional query slice without `?`.
-fn normalize_full_uri<'a, const N: usize>(scheme: &[u8], rest: &'a [u8], out: &mut StackOrVec<N>) -> Option<Option<&'a [u8]>> {
+fn normalize_full_uri<'a, const N: usize>(scheme: &[u8], rest: &'a [u8], out: &mut crate::sink::StackSpillBuf<N>) -> Option<Option<&'a [u8]>> {
     for &b in scheme {
-        out.push_byte(b.to_ascii_lowercase()).ok()?;
+        out.try_push(b.to_ascii_lowercase()).ok()?;
     }
-    out.push_slice(b"://").ok()?;
+    out.try_extend_from_slice(b"://").ok()?;
     let sl = crate::find_byte_from(rest, 0, b'/');
     let q = crate::find_byte_from(rest, 0, b'?');
     let auth_end = sl.min(q);
@@ -784,37 +622,39 @@ fn normalize_full_uri<'a, const N: usize>(scheme: &[u8], rest: &'a [u8], out: &m
     }
     let (userinfo, host, port_opt) = split_authority_host_port(authority);
     if !userinfo.is_empty() {
-        out.push_slice(userinfo).ok()?;
+        out.try_extend_from_slice(userinfo).ok()?;
     }
     for &b in host {
-        out.push_byte(b.to_ascii_lowercase()).ok()?;
+        out.try_push(b.to_ascii_lowercase()).ok()?;
     }
     if let Some(port) = port_opt
         && !port.is_empty()
     {
-        let def = default_port_for_scheme(scheme);
-        if let Some(pnum) = parse_decimal_u16(port) {
+        let def = crate::uri::default_port_for_scheme(scheme);
+        if let Some((Some(pnum), end)) = crate::uri::_parse_port_tail(port, 0, false)
+            && end == port.len()
+        {
             if def != Some(pnum) {
-                out.push_byte(b':').ok()?;
+                out.try_push(b':').ok()?;
                 crate::write_u64_sink(u64::from(pnum), out).ok()?;
             }
         } else {
-            out.push_byte(b':').ok()?;
-            out.push_slice(port).ok()?;
+            out.try_push(b':').ok()?;
+            out.try_extend_from_slice(port).ok()?;
         }
     }
     let path_raw = if sl < q { &rest[sl..q] } else { b"/".as_slice() };
     let query = if q < rest.len() { Some(&rest[q + 1..]) } else { None };
     if has_dot_segment(path_raw) {
-        let mut path_buf = StackOrVec::<N>::new();
+        let mut path_buf = crate::sink::StackSpillBuf::<N>::new();
         if !resolve_dot_segments_buf(path_raw, &mut path_buf) {
             return None;
         }
-        out.push_slice(path_buf.as_slice()).ok()?;
+        out.try_extend_from_slice(path_buf.as_slice()).ok()?;
     } else if path_raw.is_empty() {
-        out.push_byte(b'/').ok()?;
+        out.try_push(b'/').ok()?;
     } else {
-        out.push_slice(path_raw).ok()?;
+        out.try_extend_from_slice(path_raw).ok()?;
     }
     Some(query)
 }
@@ -837,7 +677,7 @@ fn split_query(s: &[u8]) -> (&[u8], Option<&[u8]>) {
 #[inline]
 fn scheme_colon_index(s: &[u8]) -> Option<usize> {
     let colon = crate::find_byte_from(s, 0, b':');
-    if colon > 0 && s.get(colon..colon + 3) == Some(b"://") {
+    if colon > 0 && s.get(colon..colon + 3) == Some(b"://") && crate::uri::scheme_valid(&s[..colon]) {
         Some(colon)
     } else {
         None
@@ -874,19 +714,19 @@ fn has_dot_segment(path: &[u8]) -> bool {
     false
 }
 
-fn resolve_relative_path_buf<const N: usize>(base_dir: &[u8], rel: &[u8], out: &mut StackOrVec<N>) -> bool {
+fn resolve_relative_path_buf<const N: usize>(base_dir: &[u8], rel: &[u8], out: &mut crate::sink::StackSpillBuf<N>) -> bool {
     if !has_dot_segment(base_dir) && !rel.starts_with(b".") && !has_dot_segment(rel) {
-        return out.push_slice(base_dir).is_ok() && out.push_slice(rel).is_ok();
+        return out.try_extend_from_slice(base_dir).is_ok() && out.try_extend_from_slice(rel).is_ok();
     }
-    let mut tmp = StackOrVec::<N>::new();
-    if tmp.push_slice(base_dir).is_err() || tmp.push_slice(rel).is_err() {
+    let mut tmp = crate::sink::StackSpillBuf::<N>::new();
+    if tmp.try_extend_from_slice(base_dir).is_err() || tmp.try_extend_from_slice(rel).is_err() {
         return false;
     }
     resolve_dot_segments_buf(tmp.as_slice(), out)
 }
 
 /// RFC 3986 §5.2.4 `remove_dot_segments` into a stack-fast-path / `alloc`-fallback buffer.
-fn resolve_dot_segments_buf<const N: usize>(input: &[u8], out: &mut StackOrVec<N>) -> bool {
+fn resolve_dot_segments_buf<const N: usize>(input: &[u8], out: &mut crate::sink::StackSpillBuf<N>) -> bool {
     let mut i = 0usize;
     while i < input.len() {
         let leading_slash = input[i] == b'/';
@@ -899,38 +739,37 @@ fn resolve_dot_segments_buf<const N: usize>(input: &[u8], out: &mut StackOrVec<N
         }
         let seg = &input[seg_start..i];
         if seg == b"." {
-            if i == input.len() && out.last() != Some(b'/') && out.push_byte(b'/').is_err() {
+            if i == input.len() && out.last() != Some(b'/') && out.try_push(b'/').is_err() {
                 return false;
             }
         } else if seg == b".." {
             if out.last() == Some(b'/') {
-                out.pop();
+                let _ = out.pop();
             }
             while !out.is_empty() && out.last() != Some(b'/') {
-                out.pop();
+                let _ = out.pop();
             }
             if out.last() == Some(b'/') {
-                out.pop();
+                let _ = out.pop();
             }
-            if i == input.len() && out.push_byte(b'/').is_err() {
+            if i == input.len() && out.try_push(b'/').is_err() {
                 return false;
             }
         } else {
-            if (leading_slash || out.is_empty()) && out.push_byte(b'/').is_err() {
+            if (leading_slash || out.is_empty()) && out.try_push(b'/').is_err() {
                 return false;
             }
-            if out.push_slice(seg).is_err() {
+            if out.try_extend_from_slice(seg).is_err() {
                 return false;
             }
         }
     }
-    !(out.is_empty() && out.push_byte(b'/').is_err())
+    !(out.is_empty() && out.try_push(b'/').is_err())
 }
 
 #[inline]
 fn extract_path_and_query_parts(uri: &[u8]) -> (&[u8], Option<&[u8]>) {
-    let colon = crate::find_byte_from(uri, 0, b':');
-    if colon > 0 && uri.get(colon..colon + 3) == Some(b"://") {
+    if let Some(colon) = scheme_colon_index(uri) {
         let rest = &uri[colon + 3..];
         let sl = crate::find_byte_from(rest, 0, b'/');
         let q = crate::find_byte_from(rest, 0, b'?');

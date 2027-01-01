@@ -979,38 +979,6 @@ fn validate_trailers_core(headers: &[Header], buf: &[u8], prov: ValidationProven
 pub fn validate_trailers<const STATIC_MASKS: bool>(headers: &[Header], buf: &[u8], provenance: impl Into<ValidationProvenance>, cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
     validate_trailers_core(headers, buf, provenance.into(), STATIC_MASKS, cfg)
 }
-const TRAILER_ALLOW_STACK_CAP: usize = 32;
-#[inline]
-fn build_trailer_allow_table(allowed: &[&[u8]], seed: u64, tab: &mut [u16]) {
-    let mask = tab.len() - 1;
-    for (i, &name) in allowed.iter().enumerate() {
-        let mut slot = (_swar::hash_bytes_wy::<true>(name, seed) as usize) & mask;
-        while tab[slot] != 0 {
-            if eq_ascii_ci_fast(allowed[tab[slot] as usize - 1], name) {
-                break;
-            }
-            slot = (slot + 1) & mask;
-        }
-        if tab[slot] == 0 {
-            tab[slot] = (i + 1) as u16;
-        }
-    }
-}
-#[inline]
-fn trailer_allow_table_contains(allowed: &[&[u8]], seed: u64, tab: &[u16], name: &[u8]) -> bool {
-    let mask = tab.len() - 1;
-    let mut slot = (_swar::hash_bytes_wy::<true>(name, seed) as usize) & mask;
-    loop {
-        let entry = tab[slot] as usize;
-        if entry == 0 {
-            return false;
-        }
-        if eq_ascii_ci_fast(allowed[entry - 1], name) {
-            return true;
-        }
-        slot = (slot + 1) & mask;
-    }
-}
 #[inline]
 fn check_trailer_names<'a>(first: &'a [u8], next_name: &mut dyn FnMut() -> Result<Option<&'a [u8]>, BinaryHttpError>, mut is_allowed: impl FnMut(&[u8]) -> bool) -> Result<(), BinaryHttpError> {
     let mut cur = first;
@@ -1022,9 +990,16 @@ fn check_trailer_names<'a>(first: &'a [u8], next_name: &mut dyn FnMut() -> Resul
         cur = next;
     }
 }
+#[cfg(not(feature = "alloc"))]
 #[inline]
-fn check_trailer_allow_table<'a>(first: &'a [u8], allowed: &[&[u8]], seed: u64, tab: &[u16], tail: &[&[u8]], next_name: &mut dyn FnMut() -> Result<Option<&'a [u8]>, BinaryHttpError>) -> Result<(), BinaryHttpError> {
-    check_trailer_names(first, next_name, |cur| trailer_allow_table_contains(allowed, seed, tab, cur) || (!tail.is_empty() && tail.iter().any(|&a| eq_ascii_ci_fast(cur, a))))
+fn check_trailer_stack<'a, const N: usize>(first: &'a [u8], allowed: &[&[u8]], tail: &[&[u8]], seed: u64, next_name: &mut dyn FnMut() -> Result<Option<&'a [u8]>, BinaryHttpError>) -> Result<(), BinaryHttpError> {
+    let mut tab = crate::codec::StackIndexTable::<u16, N>::new();
+    for (i, &name) in allowed.iter().enumerate() {
+        tab.insert_unique(_swar::hash_bytes_wy::<true>(name, seed) as usize, i, |idx| eq_ascii_ci_fast(allowed[idx], name));
+    }
+    check_trailer_names(first, next_name, |cur| {
+        tab.find(_swar::hash_bytes_wy::<true>(cur, seed) as usize, |idx| eq_ascii_ci_fast(allowed[idx], cur)).is_some() || (!tail.is_empty() && tail.iter().any(|&a| eq_ascii_ci_fast(cur, a)))
+    })
 }
 #[cold]
 #[inline(never)]
@@ -1032,7 +1007,7 @@ fn validate_trailer_allowlist_large<'a>(first: &'a [u8], allowed: &[&[u8]], next
     let seed = _swar::next_intmap_seed();
     #[cfg(feature = "alloc")]
     {
-        let cap = allowed.len().saturating_mul(2).next_power_of_two().max(TRAILER_ALLOW_STACK_CAP);
+        let cap = allowed.len().saturating_mul(2).next_power_of_two().max(32);
         let mut tab = crate::arena::IndexTable::with_capacity(cap, seed);
         for (i, &name) in allowed.iter().enumerate() {
             let h = _swar::hash_bytes_wy::<true>(name, seed);
@@ -1043,14 +1018,10 @@ fn validate_trailer_allowlist_large<'a>(first: &'a [u8], allowed: &[&[u8]], next
     #[cfg(not(feature = "alloc"))]
     {
         if allowed.len() <= 128 {
-            let mut tab = [0u16; 256];
-            build_trailer_allow_table(allowed, seed, &mut tab);
-            check_trailer_allow_table(first, allowed, seed, &tab, &[], next_name)
+            check_trailer_stack::<256>(first, allowed, &[], seed, next_name)
         } else {
             let (head, tail) = allowed.split_at(256.min(allowed.len()));
-            let mut tab = [0u16; 512];
-            build_trailer_allow_table(head, seed, &mut tab);
-            check_trailer_allow_table(first, head, seed, &tab, tail, next_name)
+            check_trailer_stack::<512>(first, head, tail, seed, next_name)
         }
     }
 }
@@ -1064,11 +1035,8 @@ fn validate_trailer_allowlist_core<'a>(allowed: &[&[u8]], next_name: &mut dyn Fn
     if allowed.len() <= 8 {
         return check_trailer_names(first, next_name, |cur| allowed.iter().any(|&a| eq_ascii_ci_fast(cur, a)));
     }
-    if allowed.len() <= 16 {
-        let seed = _swar::next_intmap_seed();
-        let mut tab = [0u16; TRAILER_ALLOW_STACK_CAP];
-        build_trailer_allow_table(allowed, seed, &mut tab);
-        return check_trailer_allow_table(first, allowed, seed, &tab, &[], next_name);
+    if let Some(compiled) = TrailerAllowlist::from_raw_slice_unchecked(allowed) {
+        return check_trailer_names(first, next_name, |cur| compiled.contains(cur));
     }
     validate_trailer_allowlist_large(first, allowed, next_name)
 }

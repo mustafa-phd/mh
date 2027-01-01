@@ -216,7 +216,7 @@ pub mod sfv {
         (b0.is_ascii_lowercase() || b0 == b'*').then(|| scan_key_tail(s, start + 1))
     }
     #[inline(always)]
-    fn scan_token_end(s: &[u8], start: usize) -> Option<usize> {
+    pub(crate) fn scan_token_end(s: &[u8], start: usize) -> Option<usize> {
         let &b0 = s.get(start)?;
         (b0.is_ascii_alphabetic() || b0 == b'*').then(|| scan_token_tail(s, start + 1))
     }
@@ -390,6 +390,11 @@ pub mod sfv {
             return Ok(BareItem::Decimal(if neg { -total } else { total }));
         }
         Ok(BareItem::Integer(if neg { -val } else { val }))
+    }
+    #[cfg(all(feature = "alloc", feature = "proto-h2-h3"))]
+    #[inline]
+    pub(crate) fn parse_bare_item_at<'a>(s: &'a [u8], i: &mut usize) -> Result<BareItem<'a>, SfvError> {
+        parse_bare_item::<true>(s, i)
     }
     #[inline(never)]
     fn parse_bare_item<'a, const VALIDATE: bool>(s: &'a [u8], i: &mut usize) -> Result<BareItem<'a>, SfvError> {
@@ -577,6 +582,7 @@ pub mod sfv {
             Ok(ListMember::Item(Item { bare, params: parse_params_opt::<VALIDATE>(s, i)? }))
         }
     }
+    #[cfg(feature = "crypto")]
     #[inline]
     fn skip_trusted_dict_member(s: &[u8], mut i: usize) -> usize {
         while i < s.len() {
@@ -602,6 +608,7 @@ pub mod sfv {
         }
         s.len()
     }
+    #[cfg(feature = "crypto")]
     #[inline]
     pub(crate) fn find_dict_member_trusted<'a>(raw: &'a [u8], target: &[u8]) -> Option<(&'a [u8], ListMember<'a>)> {
         let (mut i, mut last) = (0usize, None::<(&'a [u8], usize, bool)>);
@@ -1099,6 +1106,7 @@ pub mod sfv {
                 _ => None,
             }
         }
+        #[cfg(any(feature = "crypto", feature = "extensions"))]
         #[inline(always)]
         pub(crate) const fn as_byte_seq(self) -> Option<&'a [u8]> {
             match self {
@@ -1134,6 +1142,7 @@ pub mod sfv {
     pub(crate) fn is_string_inner_list(list: InnerList<'_>) -> bool {
         list.iter().all(|item| matches!(item.bare, BareItem::String(_)))
     }
+    #[cfg(any(feature = "crypto", feature = "extensions"))]
     #[inline]
     pub(crate) fn write_parsed_item<S: ByteSink + ?Sized>(item: &Item<'_>, out: &mut S) -> Result<(), SfvError> {
         write_bare_item(as_parsed_bare(item.bare), out)?;
@@ -1263,6 +1272,7 @@ pub mod sfv {
     pub const fn parse_list(input: &[u8]) -> ListIter<'_> {
         ListIter(SfvCursor::new(input, false))
     }
+    #[cfg(feature = "crypto")]
     #[inline]
     pub(crate) const fn parse_list_trusted(input: &[u8]) -> ListIter<'_> {
         ListIter(SfvCursor::new(input, true))
@@ -1272,6 +1282,7 @@ pub mod sfv {
     pub const fn parse_dict(input: &[u8]) -> DictIter<'_> {
         DictIter(SfvCursor::new(input, false))
     }
+    #[cfg(feature = "crypto")]
     #[inline]
     pub(crate) const fn parse_dict_trusted(input: &[u8]) -> DictIter<'_> {
         DictIter(SfvCursor::new(input, true))
@@ -1281,6 +1292,7 @@ pub mod sfv {
     pub fn unescape_string<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S) -> Result<usize, SfvError> {
         write_atomic(out, |s| walk_raw_string(raw, true, SfvError::InvalidSyntax, |seg| Ok(s.try_extend_from_slice(seg)?)))
     }
+    #[cfg(feature = "extensions")]
     #[inline]
     pub(crate) fn unescaped_string_len(raw: &[u8]) -> Result<usize, SfvError> {
         let mut len = 0usize;
@@ -1290,6 +1302,7 @@ pub mod sfv {
         })?;
         Ok(len)
     }
+    #[cfg(any(feature = "proto-h2-h3", feature = "extensions"))]
     #[inline]
     pub(crate) fn unescaped_string_eq(raw: &[u8], expected: &[u8]) -> Result<bool, SfvError> {
         let (mut rest, mut matched) = (expected, true);

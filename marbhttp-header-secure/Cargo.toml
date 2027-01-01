@@ -12,12 +12,16 @@ edition = "2024"
 rust-version = "1.89"
 
 [package.metadata.docs.rs]
-features = ["std"]
+all-features = true
 
 [features]
-default = ["std"]
-alloc = []
+default = ["std", "proto-h2-h3", "crypto", "extensions", "pool"]
+alloc = ["proto-h2-h3", "pool"]
 std = ["alloc"]
+proto-h2-h3 = []
+crypto = []
+extensions = []
+pool = ["proto-h2-h3"]
 
 [lib]
 bench = false

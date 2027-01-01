@@ -764,37 +764,38 @@ impl<'a> SignatureInputEntry<'a> {
         Ok(Self { label, list, params })
     }
 }
-struct LargeDupTable {
+struct LargeDupTable<'a> {
     seed: u64,
     tab: [u8; 128],
     hashes: [u64; MAX_COVERED_COMPONENTS],
+    comps: [Option<ComponentId<'a>>; MAX_COVERED_COMPONENTS],
 }
-impl LargeDupTable {
+impl<'a> LargeDupTable<'a> {
     #[inline]
     fn new() -> Self {
-        Self { seed: crate::_swar::next_intmap_seed(), tab: [0xFF; 128], hashes: [0; MAX_COVERED_COMPONENTS] }
+        Self { seed: crate::_swar::next_intmap_seed(), tab: [0xFF; 128], hashes: [0; MAX_COVERED_COMPONENTS], comps: [None; MAX_COVERED_COMPONENTS] }
     }
     #[inline]
-    fn insert_unchecked(&mut self, idx: usize, comp: &ComponentId<'_>) {
-        let h = hash_component_id(comp, self.seed);
+    fn insert_unchecked(&mut self, idx: usize, comp: ComponentId<'a>) {
+        let h = hash_component_id(&comp, self.seed);
         let mut slot = (h as usize) & 127;
         while self.tab[slot] != 0xFF {
             slot = (slot + 1) & 127;
         }
-        (self.hashes[idx], self.tab[slot]) = (h, idx as u8);
+        (self.hashes[idx], self.comps[idx], self.tab[slot]) = (h, Some(comp), idx as u8);
     }
     #[inline]
-    fn check_and_insert(&mut self, idx: usize, comp: &ComponentId<'_>, mut eq_at: impl FnMut(usize) -> Result<bool, HttpSigError>) -> Result<(), HttpSigError> {
-        let h = hash_component_id(comp, self.seed);
+    fn check_and_insert(&mut self, idx: usize, comp: ComponentId<'a>) -> Result<(), HttpSigError> {
+        let h = hash_component_id(&comp, self.seed);
         let mut slot = (h as usize) & 127;
         while self.tab[slot] != 0xFF {
             let prev_idx = self.tab[slot] as usize;
-            if self.hashes[prev_idx] == h && eq_at(prev_idx)? {
+            if self.hashes[prev_idx] == h && self.comps[prev_idx] == Some(comp) {
                 return Err(HttpSigError::DuplicateComponent);
             }
             slot = (slot + 1) & 127;
         }
-        (self.hashes[idx], self.tab[slot]) = (h, idx as u8);
+        (self.hashes[idx], self.comps[idx], self.tab[slot]) = (h, Some(comp), idx as u8);
         Ok(())
     }
 }
@@ -803,16 +804,13 @@ impl LargeDupTable {
 fn check_dups_large_from_9<'a>(list: InnerList<'a>, comp8: &ComponentId<'a>, mut it: sfv::InnerListIter<'a>) -> Result<(), HttpSigError> {
     let mut dup = LargeDupTable::new();
     for (idx, item) in list.iter().take(8).enumerate() {
-        dup.insert_unchecked(idx, &ComponentId::from_sfv_item_trusted(item)?);
+        dup.insert_unchecked(idx, ComponentId::from_sfv_item_trusted(item)?);
     }
-    dup.insert_unchecked(8, comp8);
+    dup.insert_unchecked(8, *comp8);
     for (count, item) in (9usize..).zip(&mut it) {
         ensure!(count < MAX_COVERED_COMPONENTS, HttpSigError::InvalidComponent);
         let comp = ComponentId::from_sfv_item_validate(item)?;
-        dup.check_and_insert(count, &comp, |prev_idx| match list.iter().nth(prev_idx) {
-            Some(prev_item) => Ok(ComponentId::from_sfv_item_trusted(prev_item)? == comp),
-            None => Ok(false),
-        })?;
+        dup.check_and_insert(count, comp)?;
     }
     Ok(())
 }
@@ -971,7 +969,7 @@ fn validate_components(components: &[ComponentId<'_>]) -> Result<(), HttpSigErro
     let mut dup = LargeDupTable::new();
     for (i, c) in components.iter().enumerate() {
         c.validate()?;
-        dup.check_and_insert(i, c, |prev_idx| Ok(components[prev_idx] == *c))?;
+        dup.check_and_insert(i, *c)?;
     }
     Ok(())
 }

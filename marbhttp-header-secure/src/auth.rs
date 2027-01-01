@@ -197,11 +197,7 @@ fn scan_token(s: &[u8], i: usize) -> usize {
 }
 #[inline(always)]
 fn skip_ows_opt(s: &[u8], i: usize) -> usize {
-    if i < s.len() && (CHAR_FLAGS[s[i] as usize] & CF_AUTH_OWS) != 0 {
-        skip_ows(s, i + 1)
-    } else {
-        i
-    }
+    skip_ows(s, i)
 }
 #[inline(always)]
 fn skip_oc_opt(s: &[u8], i: usize) -> usize {
@@ -597,7 +593,7 @@ impl<'a> ChallengeIter<'a> {
         }
         let probe_param = |pos: usize| -> Option<usize> {
             let eq = scan_param_name_eq(s, pos).ok()?;
-            let vs = skip_ows_opt(s, eq + 1);
+            let vs = skip_ows(s, eq + 1);
             matches!(s.get(vs), Some(&b) if b == b'"' || (CHAR_FLAGS[b as usize] & CF_AUTH_TCHAR) != 0).then_some(vs)
         };
         let mut i = sp;
@@ -612,9 +608,9 @@ impl<'a> ChallengeIter<'a> {
             i += 1;
         }
         let first_param = if i > sp && tchar_ok {
-            let eq = skip_ows_opt(s, i);
+            let eq = skip_ows(s, i);
             if s.get(eq) == Some(&b'=') {
-                let vs = skip_ows_opt(s, eq + 1);
+                let vs = skip_ows(s, eq + 1);
                 matches!(s.get(vs), Some(&b) if b == b'"' || (CHAR_FLAGS[b as usize] & CF_AUTH_TCHAR) != 0).then_some(vs)
             } else {
                 None
@@ -625,7 +621,7 @@ impl<'a> ChallengeIter<'a> {
         if let Some(mut vs) = first_param {
             loop {
                 let nx = parse_param_val_end(s, vs)?;
-                let after_p = skip_ows_opt(s, nx);
+                let after_p = skip_ows(s, nx);
                 let nt = if after_p == len {
                     len
                 } else {

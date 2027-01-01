@@ -314,6 +314,25 @@ impl<'a> OhttpKeyConfig<'a> {
     }
 }
 
+/// RFC 9180 §7.3 export-only HPKE AEAD identifier (`0xFFFF`), forbidden in OHTTP (RFC 9458 §3.1).
+const HPKE_AEAD_EXPORT_ONLY: u16 = 0xFFFF;
+
+#[inline]
+fn check_symmetric_algorithms(symmetric_algorithms: &[u8]) -> Result<(), OhttpError> {
+    if symmetric_algorithms.is_empty() {
+        return Err(OhttpError::EmptySymmetricAlgorithms);
+    }
+    if (symmetric_algorithms.len() & 3) != 0 {
+        return Err(OhttpError::InvalidKeyConfig);
+    }
+    for &[_, _, a0, a1] in symmetric_algorithms.as_chunks::<4>().0 {
+        if u16::from_be_bytes([a0, a1]) == HPKE_AEAD_EXPORT_ONLY {
+            return Err(OhttpError::UnsupportedAead);
+        }
+    }
+    Ok(())
+}
+
 /// Parses a single RFC 9458 §3.1 OHTTP Key Configuration from `buf`, returning `(config, bytes_consumed)`.
 pub fn parse_key_config(buf: &[u8]) -> Result<(OhttpKeyConfig<'_>, usize), OhttpError> {
     let (&[key_id, k0, k1], rest) = buf.split_first_chunk::<3>().ok_or(OhttpError::Truncated)?;
@@ -336,6 +355,7 @@ pub fn parse_key_config(buf: &[u8]) -> Result<(OhttpKeyConfig<'_>, usize), Ohttp
         return Err(OhttpError::Truncated);
     }
     let symmetric_algorithms = &sym_rest[..sym_len];
+    check_symmetric_algorithms(symmetric_algorithms)?;
     let consumed = 3 + pk_len + 2 + sym_len;
     Ok((OhttpKeyConfig { key_id, kem_id, public_key, symmetric_algorithms }, consumed))
 }
@@ -347,13 +367,8 @@ fn validate_key_config(cfg: &OhttpKeyConfig<'_>) -> Result<(usize, u16), OhttpEr
     if cfg.public_key.len() != pk_len {
         return Err(OhttpError::InvalidKeyConfig);
     }
+    check_symmetric_algorithms(cfg.symmetric_algorithms)?;
     let sym_len = cfg.symmetric_algorithms.len();
-    if sym_len == 0 {
-        return Err(OhttpError::EmptySymmetricAlgorithms);
-    }
-    if (sym_len & 3) != 0 {
-        return Err(OhttpError::InvalidKeyConfig);
-    }
     let sym_len_u16 = u16::try_from(sym_len).map_err(|_| OhttpError::LengthOverflow)?;
     let entry_len = 5usize.checked_add(pk_len).and_then(|n| n.checked_add(sym_len)).ok_or(OhttpError::LengthOverflow)?;
     Ok((entry_len, sym_len_u16))
@@ -555,6 +570,9 @@ pub fn encode_encapsulated_request<S: ByteSink + ?Sized>(req: &OhttpEncapsulated
 /// Writes the RFC 9458 §4.3 HPKE `info` byte string (`"message/bhttp request\0" || hdr`) into `out`.
 #[inline]
 pub fn encode_request_info<S: ByteSink + ?Sized>(key_id: u8, kem_id: u16, kdf_id: u16, aead_id: u16, out: &mut S) -> Result<usize, OhttpError> {
+    if aead_id == HPKE_AEAD_EXPORT_ONLY {
+        return Err(OhttpError::UnsupportedAead);
+    }
     let mut buf = [0u8; 29];
     buf[..22].copy_from_slice(OHTTP_REQUEST_INFO_LABEL);
     buf[22] = key_id;

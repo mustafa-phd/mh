@@ -1014,3 +1014,104 @@ pub mod capsule {
         }
     }
 }
+
+pub(crate) trait SlotInt: Copy {
+    const ZERO: Self;
+    fn to_usize(self) -> usize;
+    fn from_usize(v: usize) -> Self;
+}
+impl SlotInt for u8 {
+    const ZERO: Self = 0;
+    #[inline(always)]
+    fn to_usize(self) -> usize {
+        self as usize
+    }
+    #[inline(always)]
+    fn from_usize(v: usize) -> Self {
+        v as u8
+    }
+}
+impl SlotInt for u16 {
+    const ZERO: Self = 0;
+    #[inline(always)]
+    fn to_usize(self) -> usize {
+        self as usize
+    }
+    #[inline(always)]
+    fn from_usize(v: usize) -> Self {
+        v as u16
+    }
+}
+
+/// Shared 1-based linear-probing stack index table (`0` = empty, `idx + 1` = occupied).
+/// `N` MUST be a power of two.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StackIndexTable<T: SlotInt, const N: usize>(pub(crate) [T; N]);
+
+impl<T: SlotInt, const N: usize> StackIndexTable<T, N> {
+    #[inline(always)]
+    pub(crate) const fn new() -> Self {
+        Self([T::ZERO; N])
+    }
+    #[inline(always)]
+    pub(crate) fn insert_unchecked(&mut self, hash: usize, idx: usize) {
+        let mask = N - 1;
+        let mut slot = hash & mask;
+        while self.0[slot].to_usize() != 0 {
+            slot = (slot + 1) & mask;
+        }
+        self.0[slot] = T::from_usize(idx + 1);
+    }
+    #[inline(always)]
+    pub(crate) fn probe(&self, hash: usize, mut eq: impl FnMut(usize) -> bool) -> Result<usize, usize> {
+        let mask = N - 1;
+        let mut slot = hash & mask;
+        loop {
+            let cur = self.0[slot].to_usize();
+            if cur == 0 {
+                return Err(slot);
+            }
+            let idx = cur - 1;
+            if eq(idx) {
+                return Ok(idx);
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn insert_unique(&mut self, hash: usize, idx: usize, eq: impl FnMut(usize) -> bool) -> bool {
+        match self.probe(hash, eq) {
+            Ok(_) => false,
+            Err(slot) => {
+                self.0[slot] = T::from_usize(idx + 1);
+                true
+            }
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn find(&self, hash: usize, eq: impl FnMut(usize) -> bool) -> Option<usize> {
+        self.probe(hash, eq).ok()
+    }
+    #[inline(always)]
+    pub(crate) fn set_slot(&mut self, slot: usize, idx: usize) {
+        self.0[slot] = T::from_usize(idx + 1);
+    }
+}
+
+/// Probes a power-of-two 1-based linear-probing slice table (`0` = empty, `idx + 1` = occupied).
+#[inline(always)]
+pub(crate) fn probe_index_slice<T: SlotInt>(tab: &[T], hash: usize, mut eq: impl FnMut(usize) -> bool) -> Result<usize, usize> {
+    let mask = tab.len() - 1;
+    let mut slot = hash & mask;
+    loop {
+        let cur = tab[slot].to_usize();
+        if cur == 0 {
+            return Err(slot);
+        }
+        let idx = cur - 1;
+        if eq(idx) {
+            return Ok(idx);
+        }
+        slot = (slot + 1) & mask;
+    }
+}

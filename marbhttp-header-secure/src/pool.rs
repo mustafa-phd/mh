@@ -560,8 +560,7 @@ impl OriginSet {
         self.index.find_by(h, |&slot| items[slot as usize].as_ref_key() == origin).is_some()
     }
     #[inline]
-    fn insert(&mut self, origin: OriginKey) -> bool {
-        let oref = origin.as_ref_key();
+    fn insert_with(&mut self, oref: OriginKeyRef<'_>, make: impl FnOnce() -> OriginKey) -> bool {
         let h = hash_origin_ref(oref, self.index.ensure_seed());
         let items = &self.items;
         let (bucket, existed) = self.index.probe_or_grow_fill(h, u32::MAX, |&slot| items[slot as usize].as_ref_key() == oref);
@@ -569,9 +568,22 @@ impl OriginSet {
             return false;
         }
         let idx = self.items.len() as u32;
-        self.items.push(origin);
+        self.items.push(make());
         (self.index.keys[bucket], self.index.vals[bucket], self.index.len) = (h, idx, self.index.len + 1);
         true
+    }
+    #[inline]
+    fn insert_ref(&mut self, oref: OriginKeyRef<'_>) -> Option<&OriginKey> {
+        let h = hash_origin_ref(oref, self.index.ensure_seed());
+        let items = &self.items;
+        let (bucket, existed) = self.index.probe_or_grow_fill(h, u32::MAX, |&slot| items[slot as usize].as_ref_key() == oref);
+        if existed {
+            return None;
+        }
+        let idx = self.items.len() as u32;
+        self.items.push(oref.to_owned_key());
+        (self.index.keys[bucket], self.index.vals[bucket], self.index.len) = (h, idx, self.index.len + 1);
+        self.items.last()
     }
 }
 
@@ -1351,9 +1363,14 @@ impl<T> ConnectionPool<T> {
         Some((bucket, self.coalesce_index.vals[bucket]))
     }
 
-    fn insert_coalesce_id(&mut self, origin: OriginKey, id: MuxConnId) {
-        if let Some((_, slot)) = self.find_coalesce_slot(origin.as_ref_key()) {
-            if let Some(cb) = self.coalesce_buckets.get_mut(slot)
+    fn insert_coalesce_id_parts(coalesce_index: &mut KeyValTable<u32>, coalesce_buckets: &mut IndexedSlab<CoalesceBucket>, origin: OriginKey, id: MuxConnId) {
+        let oref = origin.as_ref_key();
+        let seed = coalesce_index.ensure_seed();
+        let h = hash_origin_ref(oref, seed);
+        let (bucket, existed) = coalesce_index.probe_or_grow_fill(h, u32::MAX, |&slot| coalesce_buckets.get(slot).is_some_and(|b| b.origin.as_ref_key() == oref));
+        if existed {
+            let slot = coalesce_index.vals[bucket];
+            if let Some(cb) = coalesce_buckets.get_mut(slot)
                 && !cb.pos.contains_key(id.0)
             {
                 let idx = cb.ids.len() as u32;
@@ -1362,13 +1379,10 @@ impl<T> ConnectionPool<T> {
             }
             return;
         }
-        let oref = origin.as_ref_key();
-        let seed = self.coalesce_index.ensure_seed();
-        let h = hash_origin_ref(oref, seed);
         let mut pos = IntMap::with_seed(seed);
         pos.insert(id.0, 0);
-        let slot = self.coalesce_buckets.alloc(CoalesceBucket { origin, ids: alloc::vec![id], pos });
-        let _ = self.coalesce_index.insert_new_fill(h, slot, u32::MAX);
+        let slot = coalesce_buckets.alloc(CoalesceBucket { origin, ids: alloc::vec![id], pos });
+        (coalesce_index.keys[bucket], coalesce_index.vals[bucket], coalesce_index.len) = (h, slot, coalesce_index.len + 1);
     }
 
     fn remove_coalesce_id(&mut self, origin: &OriginKey, id: MuxConnId) {
@@ -1858,18 +1872,14 @@ impl<T> ConnectionPool<T> {
         }
         let max_per_conn = self.config.max_coalesced_origins_per_conn;
         let max_total = self.config.max_total_coalesced_origins;
-        let mut to_index = Vec::new();
         for origin in origins {
             if entry.coalesced_origins.len() >= max_per_conn || self.total_coalesced_entries >= max_total {
                 break;
             }
-            if origin.scheme() == b"https" && entry.coalesced_origins.insert(origin.clone()) {
-                to_index.push(origin.clone());
+            if origin.scheme() == b"https" && entry.coalesced_origins.insert_with(origin.as_ref_key(), || origin.clone()) {
+                Self::insert_coalesce_id_parts(&mut self.coalesce_index, &mut self.coalesce_buckets, origin.clone(), id);
                 self.total_coalesced_entries += 1;
             }
-        }
-        for origin in to_index {
-            self.insert_coalesce_id(origin, id);
         }
         self.reheap_mux(id);
         true
@@ -1913,7 +1923,6 @@ impl<T> ConnectionPool<T> {
             return Ok(0);
         }
         let mut added = 0usize;
-        let mut to_index = Vec::new();
         for item in OriginPayloadIter::new(origin_frame_payload) {
             let Ok(raw) = item else {
                 break;
@@ -1921,12 +1930,8 @@ impl<T> ConnectionPool<T> {
             let Some(origin_ref) = parse_ascii_origin_ref(raw) else {
                 continue;
             };
-            if entry.coalesced_origins.contains_ref(origin_ref) {
-                continue;
-            }
-            let owned = origin_ref.to_owned_key();
-            if entry.coalesced_origins.insert(owned.clone()) {
-                to_index.push(owned);
+            if let Some(inserted) = entry.coalesced_origins.insert_ref(origin_ref) {
+                Self::insert_coalesce_id_parts(&mut self.coalesce_index, &mut self.coalesce_buckets, inserted.clone(), id);
                 self.total_coalesced_entries += 1;
                 added += 1;
                 remaining -= 1;
@@ -1934,9 +1939,6 @@ impl<T> ConnectionPool<T> {
                     break;
                 }
             }
-        }
-        for origin in to_index {
-            self.insert_coalesce_id(origin, id);
         }
         self.reheap_mux(id);
         Ok(added)

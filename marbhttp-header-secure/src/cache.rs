@@ -590,7 +590,6 @@ fn record_vary_hit(first_idx: &mut [u32; MAX_VARY_FIELDS], multi_mask: &mut u16,
 }
 
 const VARY_SLOT_MAP_LEN: usize = 32;
-const VARY_SLOT_MAP_MASK: usize = VARY_SLOT_MAP_LEN - 1;
 
 #[inline(always)]
 fn vary_name_hash(name: &[u8]) -> usize {
@@ -605,34 +604,18 @@ fn vary_name_hash(name: &[u8]) -> usize {
 
 #[inline]
 fn build_vary_slot_map(fields: &[&[u8]]) -> [u8; VARY_SLOT_MAP_LEN] {
-    let mut slots = [0u8; VARY_SLOT_MAP_LEN];
+    let mut tab = crate::codec::StackIndexTable::<u8, VARY_SLOT_MAP_LEN>::new();
     for (k, &field) in fields.iter().enumerate() {
-        if field.is_empty() {
-            continue;
+        if !field.is_empty() {
+            tab.insert_unchecked(vary_name_hash(field), k);
         }
-        let mut idx = vary_name_hash(field) & VARY_SLOT_MAP_MASK;
-        while slots[idx] != 0 {
-            idx = (idx + 1) & VARY_SLOT_MAP_MASK;
-        }
-        slots[idx] = (k + 1) as u8;
     }
-    slots
+    tab.0
 }
 
 #[inline(always)]
 fn lookup_vary_slot<'a>(slots: &[u8; VARY_SLOT_MAP_LEN], name: &[u8], mut field_at: impl FnMut(usize) -> &'a [u8]) -> Option<usize> {
-    let mut idx = vary_name_hash(name) & VARY_SLOT_MAP_MASK;
-    loop {
-        let entry = slots[idx];
-        if entry == 0 {
-            return None;
-        }
-        let k = (entry - 1) as usize;
-        if crate::_swar::eq_ascii_ci(name, field_at(k)) {
-            return Some(k);
-        }
-        idx = (idx + 1) & VARY_SLOT_MAP_MASK;
-    }
+    crate::codec::probe_index_slice(slots, vary_name_hash(name), |k| crate::_swar::eq_ascii_ci(name, field_at(k))).ok()
 }
 
 /// Looks up `name` in the `Vary` field set using O(1) length/first-byte filters and an optional slot map.

@@ -36,6 +36,7 @@ pub mod altsvc;
 #[cfg(feature = "alloc")]
 mod arena;
 pub mod auth;
+#[cfg(feature = "extensions")]
 pub mod baggage;
 #[doc(hidden)]
 pub mod base64;
@@ -44,8 +45,10 @@ pub mod binary_http;
 pub mod browser_sec;
 pub mod cache;
 pub mod cdn_cache;
+#[cfg(feature = "crypto")]
 pub mod client_cert;
 mod codec;
+#[cfg(feature = "extensions")]
 pub mod compression_dict;
 pub mod cond;
 pub mod content_disposition;
@@ -53,6 +56,7 @@ pub mod cookie;
 pub mod cors;
 pub mod csp;
 pub mod digest;
+#[cfg(feature = "proto-h2-h3")]
 pub mod early_data;
 #[cfg(feature = "alloc")]
 mod extensions;
@@ -63,24 +67,29 @@ mod head;
 mod header_map;
 mod hsts;
 mod http1_encode;
+#[cfg(feature = "crypto")]
 pub mod http_sig;
 #[doc(hidden)]
 pub mod huffman;
 mod known_header;
 pub mod link;
+#[cfg(feature = "proto-h2-h3")]
 pub mod masque_ip;
 pub mod media;
+#[cfg(feature = "crypto")]
 pub mod ohttp;
 pub mod origin;
-#[cfg(feature = "alloc")]
+#[cfg(all(feature = "alloc", feature = "pool"))]
 pub mod pool;
 mod priority;
 #[cfg(feature = "alloc")]
 #[doc(hidden)]
 pub mod proto_shared;
+#[cfg(feature = "proto-h2-h3")]
 pub mod proxy_status;
 pub mod range;
 pub mod redirect;
+#[cfg(feature = "extensions")]
 pub mod server_timing;
 pub mod sig_crypto;
 mod sink;
@@ -92,11 +101,13 @@ mod types;
 pub mod uri;
 mod validate;
 pub mod websocket;
+#[cfg(feature = "proto-h2-h3")]
 pub mod webtransport;
 #[cfg(feature = "alloc")]
 pub use altsvc::{AltSvcCache, AltSvcCacheConfig, CachedAltSvc, OriginKey, OriginKeyRef};
 pub use binary_http::RequestMethod;
 pub use codec::{capsule, prefixed_int, varint, IndexingMode};
+#[cfg(feature = "proto-h2-h3")]
 pub use early_data::{EarlyData, EarlyDataDecision, EarlyDataError, EarlyDataPolicy, EarlyDataRequest, TooEarlyReason};
 #[cfg(feature = "alloc")]
 pub use extensions::Extensions;
@@ -122,7 +133,7 @@ pub use http1_encode::{
     write_http1_response_map_vectored_version, write_http1_response_vectored, write_http1_response_vectored_version, write_vectored_head_and_body, Http1WriteError,
 };
 pub use known_header::{classify_known_header, is_hop_by_hop_header, is_hop_by_hop_known, is_protected_connection_target, is_protected_forwarding_header, HeaderIndex, IndexedHeaderValuesIter, KnownHeader};
-#[cfg(feature = "alloc")]
+#[cfg(all(feature = "alloc", feature = "pool"))]
 pub use pool::{
     AcquireOutcome, AltSvcPoolDecision, ConnectionPool, DialFinishOutcome, DialOutcome, MuxAcquireOutcome, MuxConnId, MuxConnState, MuxPoolStats, MuxReleaseOutcome, PoolConfig, PoolError, PoolKey, PoolKeyRef, PoolStats,
     ReuseOrder,
@@ -2047,6 +2058,7 @@ const fn swar_bad_alnum4_case<const LOWER_ONLY: bool>(w: u32) -> u32 {
 fn bad_lower_alnum16(c: &[u8; 16]) -> [u8; 16] {
     map_bytes(c, |b| b.wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'0').saturating_sub(9)).min(b ^ b'-'))
 }
+#[cfg(feature = "crypto")]
 #[cold]
 #[inline(never)]
 fn is_lower_tchar_name_slow(n: &[u8]) -> bool {
@@ -2072,6 +2084,7 @@ pub(crate) fn is_alnum_dash_fast<const LOWER_ONLY: bool>(n: &[u8]) -> bool {
         false
     }
 }
+#[cfg(feature = "crypto")]
 #[inline(always)]
 pub(crate) fn is_lower_tchar_name(n: &[u8]) -> bool {
     !n.is_empty() && (is_alnum_dash_fast::<true>(n) || is_lower_tchar_name_slow(n))
