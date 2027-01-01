@@ -1162,3 +1162,115 @@ impl core::iter::FusedIterator for CoalescedQuicPacketIter<'_> {}
 pub const fn iter_coalesced_quic_packets(datagram: &[u8], short_dcid_len: usize) -> CoalescedQuicPacketIter<'_> {
     CoalescedQuicPacketIter { rem: datagram, short_dcid_len, expected_dcid: None }
 }
+#[doc = "RFC 9368 §3 `version_information` QUIC transport parameter ID (`0x11`)."]
+pub const TP_VERSION_INFORMATION: u64 = 0x11;
+#[doc = "Returns `true` if `version` is a QUIC GREASE version (`0x?a?a?a?a`, RFC 9000 §15)."]
+#[inline]
+pub const fn is_grease_quic_version(version: u32) -> bool {
+    (version & 0x0f0f_0f0f) == 0x0a0a_0a0a
+}
+#[doc = "Returns `true` if `original` can be compatibly upgraded to `target` without an extra round trip (RFC 9368 §5 / RFC 9369: QUIC v1 <-> v2)."]
+#[inline]
+pub const fn is_compatible_quic_version(original: u32, target: u32) -> bool {
+    original != 0 && target != 0 && (original == target || matches!((original, target), (QUIC_VERSION_1, QUIC_VERSION_2) | (QUIC_VERSION_2, QUIC_VERSION_1)))
+}
+/// Zero-copy parsed RFC 9368 §3 `version_information` QUIC transport parameter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct VersionInformation<'a> {
+    #[doc = "Chosen QUIC version (big-endian `u32`, non-zero)."]
+    pub chosen_version: u32,
+    #[doc = "Raw big-endian 4-byte-aligned slice of `other_versions` (offered by client or available on server)."]
+    pub other_versions: &'a [u8],
+}
+impl<'a> VersionInformation<'a> {
+    #[doc = "Returns the number of 32-bit version entries in [`Self::other_versions`]."]
+    #[inline]
+    pub const fn other_version_count(&self) -> usize {
+        self.other_versions.len() / 4
+    }
+    #[doc = "Iterates over all big-endian `u32` versions in [`Self::other_versions`]."]
+    #[inline]
+    pub fn other_versions_iter(&self) -> impl Iterator<Item = u32> + 'a {
+        self.other_versions.as_chunks::<4>().0.iter().copied().map(u32::from_be_bytes)
+    }
+    #[doc = "Returns `true` if `version` is listed in [`Self::other_versions`]."]
+    #[inline]
+    pub fn contains_other_version(&self, version: u32) -> bool {
+        self.other_versions_iter().any(|v| v == version)
+    }
+}
+/// Decodes an RFC 9368 §3 `version_information` transport parameter in zero-copy `O(n)`.
+///
+/// Rejects payloads shorter than 4 bytes, trailing bytes not a multiple of 4, a zero `chosen_version`, or any zero entry in `other_versions`.
+pub fn decode_version_information(buf: &[u8]) -> Result<VersionInformation<'_>, H3Error> {
+    let Some((&chosen_be, other_versions)) = buf.split_first_chunk::<4>() else {
+        return Err(H3Error::InvalidQuicPacket);
+    };
+    bail_if!(other_versions.len() % 4 != 0, H3Error::InvalidQuicPacket);
+    let chosen_version = u32::from_be_bytes(chosen_be);
+    bail_if!(chosen_version == 0, H3Error::InvalidQuicPacket);
+    for &c in other_versions.as_chunks::<4>().0 {
+        bail_if!(u32::from_be_bytes(c) == 0, H3Error::InvalidQuicPacket);
+    }
+    Ok(VersionInformation { chosen_version, other_versions })
+}
+/// Transactionally encodes an RFC 9368 §3 `version_information` transport parameter into `out`.
+pub fn encode_version_information<S: ByteSink + ?Sized>(chosen_version: u32, other_versions: &[u32], out: &mut S) -> Result<usize, H3Error> {
+    bail_if!(chosen_version == 0 || other_versions.contains(&0), H3Error::InvalidQuicPacket);
+    let start = out.len();
+    if out.try_extend_from_slice(&chosen_version.to_be_bytes()).is_err() {
+        out.truncate(start);
+        return Err(H3Error::BufferTooSmall);
+    }
+    for &v in other_versions {
+        if out.try_extend_from_slice(&v.to_be_bytes()).is_err() {
+            out.truncate(start);
+            return Err(H3Error::BufferTooSmall);
+        }
+    }
+    Ok(4 + other_versions.len() * 4)
+}
+/// Server-side RFC 9368 §5.2 compatible QUIC version selection.
+///
+/// Validates `client_info.chosen_version == client_initial_version` and returns the first version in
+/// `client_info.other_versions` that is both present in `server_supported` and compatible with `client_initial_version`.
+pub fn select_compatible_version(client_initial_version: u32, client_info: &VersionInformation<'_>, server_supported: &[u32]) -> Result<u32, H3Error> {
+    bail_if!(client_initial_version == 0 || client_info.chosen_version != client_initial_version, H3Error::InvalidQuicPacket);
+    for offered in client_info.other_versions_iter() {
+        if !is_grease_quic_version(offered) && is_compatible_quic_version(client_initial_version, offered) && server_supported.contains(&offered) {
+            return Ok(offered);
+        }
+    }
+    Err(H3Error::InvalidQuicPacket)
+}
+/// Client-side RFC 9368 §6.2 downgrade-protection verification of the server's `version_information` transport parameter.
+///
+/// Verifies `server_info.chosen_version == negotiated_version`, that `negotiated_version` appears in `server_info.other_versions`,
+/// and that no higher-priority version offered by the client before `negotiated_version` was also advertised by the server (blocking downgrade attacks).
+pub fn validate_server_version_information(negotiated_version: u32, client_offered: &[u32], server_info: &VersionInformation<'_>) -> Result<(), H3Error> {
+    bail_if!(negotiated_version == 0 || server_info.chosen_version != negotiated_version || !server_info.contains_other_version(negotiated_version), H3Error::InvalidQuicPacket);
+    for &preferred in client_offered {
+        if preferred == negotiated_version {
+            return Ok(());
+        }
+        if !is_grease_quic_version(preferred) && server_info.contains_other_version(preferred) {
+            return Err(H3Error::InvalidQuicPacket);
+        }
+    }
+    Err(H3Error::InvalidQuicPacket)
+}
+/// Transactionally encodes an RFC 9000 §17.2.1 / RFC 9368 §4 QUIC Version Negotiation packet into `out`.
+pub fn encode_version_negotiation_packet<S: ByteSink + ?Sized>(dcid: &[u8], scid: &[u8], supported_versions: &[u32], out: &mut S) -> Result<usize, H3Error> {
+    bail_if!(dcid.len() > u8::MAX as usize || scid.len() > u8::MAX as usize || supported_versions.is_empty() || supported_versions.contains(&0), H3Error::InvalidQuicPacket);
+    let start = out.len();
+    let ok = out.try_extend_from_slice(&[0xc0, 0, 0, 0, 0, dcid.len() as u8]).is_ok()
+        && out.try_extend_from_slice(dcid).is_ok()
+        && out.try_push(scid.len() as u8).is_ok()
+        && out.try_extend_from_slice(scid).is_ok()
+        && supported_versions.iter().all(|v| out.try_extend_from_slice(&v.to_be_bytes()).is_ok());
+    if !ok {
+        out.truncate(start);
+        return Err(H3Error::BufferTooSmall);
+    }
+    Ok(7 + dcid.len() + scid.len() + supported_versions.len() * 4)
+}

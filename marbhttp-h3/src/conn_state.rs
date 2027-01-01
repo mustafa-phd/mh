@@ -8,9 +8,22 @@ use crate::{
     quic::EncryptionLevel,
     validate::RequestMethod,
 };
-use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
+use alloc::{boxed::Box, vec::Vec};
 pub(crate) use marbhttp_header_secure::binary_http::CursorBuf;
 use marbhttp_header_secure::binary_http::{BoundedIdSet, IntMap, IntSet, IntrusiveLink, IntrusiveList, SlabPriorityScheduler};
+pub(crate) use marbhttp_header_secure::proto_shared::{BlockedQueue, InactiveLruTable};
+pub(crate) use marbhttp_header_secure::webtransport::WtFcMetric;
+pub(crate) const WT_FC_DATA: u8 = marbhttp_header_secure::webtransport::WT_FC_DATA;
+const _: u8 = WT_FC_DATA;
+pub use marbhttp_header_secure::webtransport::WtFlowControlState;
+#[inline(always)]
+pub(crate) const fn wt_fc_err(metric: WtFcMetric, is_local: bool) -> H3Error {
+    match (metric, is_local) {
+        (WtFcMetric::Data, _) => H3Error::BodyTooLarge,
+        (WtFcMetric::Bidi | WtFcMetric::Uni, true) => H3Error::RequestRejected,
+        (WtFcMetric::Bidi | WtFcMetric::Uni, false) => H3Error::MaxConcurrentStreamsExceeded,
+    }
+}
 pub(crate) trait CursorBufExt {
     fn append(&mut self, data: &[u8], max_buf: usize) -> Result<(), H3Error>;
 }
@@ -65,204 +78,6 @@ pub(crate) struct BlockedPushMeta {
     pub(crate) push_id: u64,
     pub(crate) fin: bool,
     pub(crate) is_trailers: bool,
-}
-#[derive(Clone, Debug)]
-pub(crate) struct BlockedQueue<T> {
-    queue: VecDeque<T>,
-    trailers_count: u32,
-}
-impl<T> Default for BlockedQueue<T> {
-    fn default() -> Self {
-        Self { queue: VecDeque::new(), trailers_count: 0 }
-    }
-}
-impl<T> BlockedQueue<T> {
-    pub(crate) fn push(&mut self, item: T, is_trailers: bool) {
-        self.trailers_count += u32::from(is_trailers);
-        self.queue.push_back(item);
-    }
-    pub(crate) fn pop(&mut self, is_trailers: impl FnOnce(&T) -> bool) -> Option<T> {
-        let item = self.queue.pop_front()?;
-        self.trailers_count -= u32::from(is_trailers(&item));
-        Some(item)
-    }
-    fwd_state! {
-        @ref
-        is_empty() -> bool = |s| s.queue.is_empty();
-    }
-    fwd_state! {
-        @mut
-        back_mut() -> Option<&mut T> = |s| s.queue.back_mut();
-    }
-    pub(crate) fn closed_or_has_trailers(&self, is_fin: impl FnOnce(&T) -> bool) -> bool {
-        self.trailers_count > 0 || self.queue.back().is_some_and(is_fin)
-    }
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WtFcMetric {
-    Data,
-    Bidi,
-    Uni,
-}
-impl WtFcMetric {
-    #[inline(always)]
-    const fn bit(self) -> u8 {
-        match self {
-            Self::Data => WT_FC_DATA,
-            Self::Bidi => WT_FC_BIDI,
-            Self::Uni => WT_FC_UNI,
-        }
-    }
-    #[inline(always)]
-    const fn err(self, is_local: bool) -> H3Error {
-        match (self, is_local) {
-            (Self::Data, _) => H3Error::BodyTooLarge,
-            (Self::Bidi | Self::Uni, true) => H3Error::RequestRejected,
-            (Self::Bidi | Self::Uni, false) => H3Error::MaxConcurrentStreamsExceeded,
-        }
-    }
-}
-pub(crate) const WT_FC_DATA: u8 = 1;
-pub(crate) const WT_FC_BIDI: u8 = 2;
-pub(crate) const WT_FC_UNI: u8 = 4;
-/// Compact O(1) per-session WebTransport draft-15 flow-control credit state.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct WtFlowControlState {
-    #[doc = "Local advertised maximum cumulative inbound session data bytes."]
-    pub local_max_data: u64,
-    #[doc = "Cumulative inbound session data bytes received so far."]
-    pub local_data_recv: u64,
-    #[doc = "Peer advertised maximum cumulative outbound session data bytes."]
-    pub peer_max_data: u64,
-    #[doc = "Cumulative outbound session data bytes sent so far."]
-    pub peer_data_sent: u64,
-    #[doc = "Local advertised maximum cumulative peer-initiated bidirectional streams."]
-    pub local_max_streams_bidi: u64,
-    #[doc = "Cumulative peer-initiated bidirectional streams opened so far."]
-    pub local_streams_bidi_recv: u64,
-    #[doc = "Peer advertised maximum cumulative locally initiated bidirectional streams."]
-    pub peer_max_streams_bidi: u64,
-    #[doc = "Cumulative locally initiated bidirectional streams opened so far."]
-    pub peer_streams_bidi_sent: u64,
-    #[doc = "Local advertised maximum cumulative peer-initiated unidirectional streams."]
-    pub local_max_streams_uni: u64,
-    #[doc = "Cumulative peer-initiated unidirectional streams opened so far."]
-    pub local_streams_uni_recv: u64,
-    #[doc = "Peer advertised maximum cumulative locally initiated unidirectional streams."]
-    pub peer_max_streams_uni: u64,
-    #[doc = "Cumulative locally initiated unidirectional streams opened so far."]
-    pub peer_streams_uni_sent: u64,
-    #[doc = "Whether any inbound draft-15 session flow-control limit is enforced."]
-    pub enforced_local: bool,
-    #[doc = "Whether any outbound draft-15 session flow-control limit is enforced."]
-    pub enforced_peer: bool,
-    #[doc = "Bitmask of independently enforced inbound limits (data, bidi, uni)."]
-    local_mask: u8,
-    #[doc = "Bitmask of independently enforced outbound limits (data, bidi, uni)."]
-    peer_mask: u8,
-}
-macro_rules! wt_fc_enforced_getters {
-    ($($doc:literal => $fn_name:ident($field:ident, $bit:ident);)*) => {
-        $(#[doc = $doc] #[inline] pub const fn $fn_name(&self) -> bool { (self.$field & $bit) != 0 })*
-    };
-}
-impl WtFlowControlState {
-    pub(crate) const fn from_limits_enforced(
-        (local_enforced, local_max_data, local_max_streams_bidi, local_max_streams_uni): (bool, u64, u64, u64), (peer_enforced, peer_max_data, peer_max_streams_bidi, peer_max_streams_uni): (bool, u64, u64, u64),
-    ) -> Self {
-        const fn mask(enforced: bool, d: u64, b: u64, u: u64) -> u8 {
-            if enforced {
-                WT_FC_DATA | WT_FC_BIDI | WT_FC_UNI
-            } else {
-                ((d > 0) as u8) | (((b > 0) as u8) << 1) | (((u > 0) as u8) << 2)
-            }
-        }
-        let (local_mask, peer_mask) = (mask(local_enforced, local_max_data, local_max_streams_bidi, local_max_streams_uni), mask(peer_enforced, peer_max_data, peer_max_streams_bidi, peer_max_streams_uni));
-        Self {
-            local_max_data,
-            local_data_recv: 0,
-            peer_max_data,
-            peer_data_sent: 0,
-            local_max_streams_bidi,
-            local_streams_bidi_recv: 0,
-            peer_max_streams_bidi,
-            peer_streams_bidi_sent: 0,
-            local_max_streams_uni,
-            local_streams_uni_recv: 0,
-            peer_max_streams_uni,
-            peer_streams_uni_sent: 0,
-            enforced_local: local_mask != 0,
-            enforced_peer: peer_mask != 0,
-            local_mask,
-            peer_mask,
-        }
-    }
-    wt_fc_enforced_getters! {
-        "Returns `true` if inbound session `MAX_DATA` enforcement is active." => is_local_data_enforced(local_mask, WT_FC_DATA);
-        "Returns `true` if inbound session `MAX_STREAMS_BIDI` enforcement is active." => is_local_streams_bidi_enforced(local_mask, WT_FC_BIDI);
-        "Returns `true` if inbound session `MAX_STREAMS_UNI` enforcement is active." => is_local_streams_uni_enforced(local_mask, WT_FC_UNI);
-        "Returns `true` if outbound session `MAX_DATA` enforcement is active." => is_peer_data_enforced(peer_mask, WT_FC_DATA);
-        "Returns `true` if outbound session `MAX_STREAMS_BIDI` enforcement is active." => is_peer_streams_bidi_enforced(peer_mask, WT_FC_BIDI);
-        "Returns `true` if outbound session `MAX_STREAMS_UNI` enforcement is active." => is_peer_streams_uni_enforced(peer_mask, WT_FC_UNI);
-    }
-    #[inline(always)]
-    fn slot_mut(&mut self, is_local: bool, metric: WtFcMetric) -> (&mut u64, &mut u64, &mut u8, &mut bool) {
-        let (mask, flag) = if is_local { (&mut self.local_mask, &mut self.enforced_local) } else { (&mut self.peer_mask, &mut self.enforced_peer) };
-        let (cur, max) = match (is_local, metric) {
-            (true, WtFcMetric::Data) => (&mut self.local_data_recv, &mut self.local_max_data),
-            (true, WtFcMetric::Bidi) => (&mut self.local_streams_bidi_recv, &mut self.local_max_streams_bidi),
-            (true, WtFcMetric::Uni) => (&mut self.local_streams_uni_recv, &mut self.local_max_streams_uni),
-            (false, WtFcMetric::Data) => (&mut self.peer_data_sent, &mut self.peer_max_data),
-            (false, WtFcMetric::Bidi) => (&mut self.peer_streams_bidi_sent, &mut self.peer_max_streams_bidi),
-            (false, WtFcMetric::Uni) => (&mut self.peer_streams_uni_sent, &mut self.peer_max_streams_uni),
-        };
-        (cur, max, mask, flag)
-    }
-    pub(crate) fn update_limit(&mut self, is_local: bool, metric: WtFcMetric, val: u64) {
-        let (_, target, mask, flag) = self.slot_mut(is_local, metric);
-        (*target, *mask, *flag) = ((*target).max(val), *mask | metric.bit(), true);
-    }
-    pub(crate) fn check(&self, is_local: bool, metric: WtFcMetric, add: u64) -> Result<(), H3Error> {
-        let mut copy = *self;
-        copy.check_and_add(is_local, metric, add)
-    }
-    pub(crate) fn check_and_add(&mut self, is_local: bool, metric: WtFcMetric, add: u64) -> Result<(), H3Error> {
-        let (bit, err) = (metric.bit(), metric.err(is_local));
-        let (cur, max, mask, _) = self.slot_mut(is_local, metric);
-        ret_if!((*mask & bit) == 0, Ok(()));
-        let next = cur.checked_add(add).ok_or(err)?;
-        bail_if!(next > *max, err);
-        *cur = next;
-        Ok(())
-    }
-    #[cfg(feature = "quinn")]
-    pub(crate) fn rollback_peer(&mut self, metric: WtFcMetric, sub: u64) {
-        let cur = self.slot_mut(false, metric).0;
-        *cur = cur.saturating_sub(sub);
-    }
-    #[cfg(feature = "quinn")]
-    const fn peer_slot(&self, metric: WtFcMetric) -> Option<(u64, u64)> {
-        let (enforced, cur, max) = match metric {
-            WtFcMetric::Data => (self.is_peer_data_enforced(), self.peer_data_sent, self.peer_max_data),
-            WtFcMetric::Bidi => (self.is_peer_streams_bidi_enforced(), self.peer_streams_bidi_sent, self.peer_max_streams_bidi),
-            WtFcMetric::Uni => (self.is_peer_streams_uni_enforced(), self.peer_streams_uni_sent, self.peer_max_streams_uni),
-        };
-        if enforced {
-            Some((cur, max))
-        } else {
-            None
-        }
-    }
-    #[cfg(feature = "quinn")]
-    pub(crate) const fn peer_available(&self, metric: WtFcMetric) -> Option<u64> {
-        let Some((cur, max)) = self.peer_slot(metric) else { return None };
-        Some(max.saturating_sub(cur))
-    }
-    #[cfg(feature = "quinn")]
-    pub(crate) const fn peer_limit(&self, metric: WtFcMetric) -> Option<u64> {
-        let Some((_, max)) = self.peer_slot(metric) else { return None };
-        Some(max)
-    }
 }
 pub(crate) const WT_ST_ACTIVE: u8 = 1;
 pub(crate) const WT_ST_PENDING_CLIENT: u8 = 2;
@@ -502,118 +317,6 @@ pub(crate) struct BlockedStreamMeta {
 struct BlockedMetaQueue {
     q: BlockedQueue<BlockedStreamMeta>,
     counted_unstarted: bool,
-}
-#[derive(Clone, Copy, Debug)]
-struct InactiveEntry {
-    val: u16,
-    in_inactive: bool,
-    link: IntrusiveLink<u64>,
-}
-#[derive(Clone, Debug)]
-pub(crate) struct InactiveLruTable<T: PackedU16> {
-    entries: IntMap<InactiveEntry>,
-    inactive: IntrusiveList<u64>,
-    _marker: core::marker::PhantomData<T>,
-}
-impl<T: PackedU16> Default for InactiveLruTable<T> {
-    fn default() -> Self {
-        Self::with_seed(crate::default_hash_seed())
-    }
-}
-impl<T: PackedU16> InactiveLruTable<T> {
-    pub(crate) const fn with_seed(seed: u64) -> Self {
-        Self { entries: IntMap::with_seed(seed), inactive: IntrusiveList::EMPTY, _marker: core::marker::PhantomData }
-    }
-    fn link_mut(m: &mut IntMap<InactiveEntry>, k: u64) -> Option<&mut IntrusiveLink<u64>> {
-        m.get_mut(k).map(|e| &mut e.link)
-    }
-    fwd_state! {
-        @ref
-        is_empty() -> bool = |s| s.entries.is_empty();
-        get_or(id: u64, default: T) -> T = |s| s.entries.get(id).map_or(default, |e| T::unpack_u16(e.val));
-    }
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn mark_inactive(&mut self, id: u64) {
-        let old_tail = self.inactive.tail_link();
-        let Some(e) = self.entries.get_mut(id) else { return };
-        ret_if!(e.in_inactive);
-        (e.in_inactive, e.link) = (true, IntrusiveLink { prev: old_tail, next: None });
-        let _ = self.inactive.link_tail(id, &mut self.entries, Self::link_mut);
-    }
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn mark_active(&mut self, id: u64) {
-        if !self.entries.is_empty()
-            && let Some(e) = self.entries.get_mut(id)
-            && e.in_inactive
-        {
-            e.in_inactive = false;
-            let link = core::mem::replace(&mut e.link, IntrusiveLink::EMPTY);
-            self.inactive.unlink_links(link, &mut self.entries, Self::link_mut);
-        }
-    }
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn remove(&mut self, id: u64) {
-        if !self.entries.is_empty()
-            && let Some(e) = self.entries.remove(id)
-            && e.in_inactive
-        {
-            self.inactive.unlink_links(e.link, &mut self.entries, Self::link_mut);
-        }
-    }
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn record(&mut self, id: u64, val: T, override_existing: bool, is_active: bool, cap: usize) {
-        let raw = val.pack_u16();
-        if let Some(e) = self.entries.get_mut(id) {
-            if override_existing {
-                e.val = raw;
-            }
-            return;
-        }
-        if self.entries.len() >= cap {
-            let Some(evict_id) = self.inactive.head() else { return };
-            self.remove(evict_id);
-        }
-        self.entries.insert(id, InactiveEntry { val: raw, in_inactive: false, link: IntrusiveLink::EMPTY });
-        if !is_active {
-            self.mark_inactive(id);
-        }
-    }
-}
-pub(crate) trait PackedU16: Copy {
-    fn pack_u16(self) -> u16;
-    fn unpack_u16(raw: u16) -> Self;
-}
-impl PackedU16 for H3Priority {
-    #[inline(always)]
-    fn pack_u16(self) -> u16 {
-        (self.urgency as u16) | ((self.incremental as u16) << 8)
-    }
-    #[inline(always)]
-    fn unpack_u16(raw: u16) -> Self {
-        Self { urgency: (raw & 0xff) as u8, incremental: (raw >> 8) != 0 }
-    }
-}
-impl PackedU16 for RequestMethod {
-    #[inline(always)]
-    fn pack_u16(self) -> u16 {
-        match self {
-            Self::Other => 0,
-            Self::Head => 1,
-            Self::Connect => 2,
-        }
-    }
-    #[inline(always)]
-    fn unpack_u16(raw: u16) -> Self {
-        match raw {
-            1 => Self::Head,
-            2 => Self::Connect,
-            _ => Self::Other,
-        }
-    }
 }
 pub(crate) type PriorityTable = InactiveLruTable<H3Priority>;
 pub(crate) type MethodTable = InactiveLruTable<RequestMethod>;

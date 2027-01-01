@@ -39,11 +39,13 @@ use marbhttp_header_secure::{
     ByteSink,
 };
 
+use marbhttp_header_secure::webtransport::advance_flow_counter;
 pub use marbhttp_header_secure::webtransport::{
-    check_same_origin, webtransport_request_headers, webtransport_request_headers_with_protocols, webtransport_response_headers, webtransport_response_headers_with_protocol, OriginPolicy, WebTransportRequest,
-    CAPSULE_TYPE_WT_CLOSE_SESSION, CAPSULE_TYPE_WT_DATA_BLOCKED, CAPSULE_TYPE_WT_DRAIN_SESSION, CAPSULE_TYPE_WT_MAX_DATA, CAPSULE_TYPE_WT_MAX_STREAMS_BIDI, CAPSULE_TYPE_WT_MAX_STREAMS_UNI,
-    CAPSULE_TYPE_WT_MAX_STREAM_DATA, CAPSULE_TYPE_WT_RESET_STREAM, CAPSULE_TYPE_WT_STOP_SENDING, CAPSULE_TYPE_WT_STREAM, CAPSULE_TYPE_WT_STREAMS_BLOCKED_BIDI, CAPSULE_TYPE_WT_STREAMS_BLOCKED_UNI,
-    CAPSULE_TYPE_WT_STREAM_DATA_BLOCKED, CAPSULE_TYPE_WT_STREAM_FIN, ORIGIN_HEADER, PROTOCOL_WEBTRANSPORT, WT_AVAILABLE_PROTOCOLS_HEADER, WT_CLOSE_MESSAGE_MAX_LEN, WT_MAX_STREAMS_LIMIT, WT_PROTOCOL_HEADER,
+    check_same_origin, webtransport_request_headers, webtransport_request_headers_with_protocols, webtransport_response_headers, webtransport_response_headers_with_protocol, wt_stream_dir, wt_stream_is_bidi,
+    wt_stream_is_client, OriginPolicy, WebTransportRequest, WebTransportSessionState, WebTransportStreamDir, CAPSULE_TYPE_WT_CLOSE_SESSION, CAPSULE_TYPE_WT_DATA_BLOCKED, CAPSULE_TYPE_WT_DRAIN_SESSION,
+    CAPSULE_TYPE_WT_MAX_DATA, CAPSULE_TYPE_WT_MAX_STREAMS_BIDI, CAPSULE_TYPE_WT_MAX_STREAMS_UNI, CAPSULE_TYPE_WT_MAX_STREAM_DATA, CAPSULE_TYPE_WT_RESET_STREAM, CAPSULE_TYPE_WT_STOP_SENDING, CAPSULE_TYPE_WT_STREAM,
+    CAPSULE_TYPE_WT_STREAMS_BLOCKED_BIDI, CAPSULE_TYPE_WT_STREAMS_BLOCKED_UNI, CAPSULE_TYPE_WT_STREAM_DATA_BLOCKED, CAPSULE_TYPE_WT_STREAM_FIN, ORIGIN_HEADER, PROTOCOL_WEBTRANSPORT, WT_AVAILABLE_PROTOCOLS_HEADER,
+    WT_CLOSE_MESSAGE_MAX_LEN, WT_MAX_STREAMS_LIMIT, WT_PROTOCOL_HEADER,
 };
 #[inline]
 const fn map_wt_err(err: WtProtocolError) -> H2Error {
@@ -284,44 +286,6 @@ pub fn encode_wt_capsule<S: ByteSink + ?Sized>(capsule: &WtCapsule<'_>, out: &mu
     })
 }
 
-doc_enum! {
-    /// WebTransport stream directionality (QUIC RFC 9000 §2.1 bit 1).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum WebTransportStreamDir {
-        Bidi => "Bidirectional WebTransport stream (`(stream_id & 0x02) == 0`).";
-        Uni => "Unidirectional WebTransport stream (`(stream_id & 0x02) != 0`).";
-    }
-}
-
-doc_enum! {
-    /// Lifecycle state of a [`WebTransportSession`].
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum WebTransportSessionState {
-        Active => "Session is open and accepting new streams, data, and datagrams.";
-        Draining => "Session received or sent `WT_DRAIN_SESSION`; existing streams may finish, new local streams are rejected.";
-        Closed => "Session received or sent `WT_CLOSE_SESSION` and rejects further capsules.";
-    }
-}
-/// Returns `true` if `stream_id` is client-initiated (`(stream_id & 1) == 0`).
-#[inline(always)]
-pub const fn wt_stream_is_client(stream_id: u64) -> bool {
-    (stream_id & 1) == 0
-}
-/// Returns `true` if `stream_id` is bidirectional (`(stream_id & 2) == 0`).
-#[inline(always)]
-pub const fn wt_stream_is_bidi(stream_id: u64) -> bool {
-    (stream_id & 2) == 0
-}
-/// Returns the [`WebTransportStreamDir`] of `stream_id`.
-#[inline(always)]
-pub const fn wt_stream_dir(stream_id: u64) -> WebTransportStreamDir {
-    if wt_stream_is_bidi(stream_id) {
-        WebTransportStreamDir::Bidi
-    } else {
-        WebTransportStreamDir::Uni
-    }
-}
-
 macro_rules! define_wt_config {
     ($($field:ident: $ty:ty = $default:expr, $setter:ident($arg:ident) = $val:expr, $doc:literal;)*) => {
         /// Flow-control and anti-DoS configuration for a [`WebTransportSession`].
@@ -381,12 +345,6 @@ const fn dir_idx(dir: WebTransportStreamDir) -> usize {
 #[inline(always)]
 const fn sid_dir_idx(stream_id: u64) -> usize {
     ((stream_id >> 1) & 1) as usize
-}
-#[inline(always)]
-fn advance_flow_counter(cur: u64, add: u64, limit: u64, err: H2Error) -> Result<u64, H2Error> {
-    let next = cur.checked_add(add).ok_or(err)?;
-    ensure!(next <= limit, err);
-    Ok(next)
 }
 /// Bounded, `#![no_std]` + `alloc` WebTransport-over-HTTP/2 session state machine with stream multiplexing,
 /// per-session and per-stream flow control, and anti-DoS resource bounds.

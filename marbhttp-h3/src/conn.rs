@@ -684,7 +684,7 @@ impl H3Connection {
         "Internal helper."
             => pub(crate) is_non_wt_request_stream(s, stream_id: u64) -> bool
             = s.streams.has_active(stream_id) && !s.ext.as_deref().is_some_and(|e| e.wt_has_state(stream_id, WT_ST_ACTIVE | WT_ST_PENDING_CLIENT | WT_ST_PENDING_SERVER));
-        "Internal helper." => pub(crate) check_wt_peer_fc(s, session_id: u64, metric: WtFcMetric, add: u64) -> Result<(), H3Error> = s.with_wt_fc(session_id, |fc| fc.check(false, metric, add));
+        "Internal helper." => pub(crate) check_wt_peer_fc(s, session_id: u64, metric: WtFcMetric, add: u64) -> Result<(), H3Error> = s.with_wt_fc(session_id, |fc| fc.check(false, metric, add, crate::conn_state::wt_fc_err(metric, false)));
         "Internal helper."
             => pub(crate) is_connect_stream(s, stream_id: u64) -> bool
             = s.is_webtransport_session(stream_id) || s.streams.get(stream_id).is_some_and(|st| st.is_connect_tunnel()) || s.streams.request_method(stream_id) == RequestMethod::Connect;
@@ -715,7 +715,7 @@ impl H3Connection {
         "Internal helper." => pub(crate) clear_push_method(s, push_id: u64) -> () = if let Some(ext) = s.ext.as_deref_mut() { ext.push_methods.remove(push_id); };
         "Internal helper." => pub(crate) clear_request_method(s, stream_id: u64) -> () = s.streams.clear_request_method(stream_id);
         "Internal helper." => pub(crate) clear_active_datagram_stream(s, stream_id: u64) -> () = if let Some(ext) = s.ext.as_deref_mut() { ext.active_datagram_streams.remove(stream_id); };
-        "Internal helper." => pub(crate) record_wt_peer_fc(s, session_id: u64, metric: WtFcMetric, add: u64) -> () = { let _ = s.with_wt_fc_mut(session_id, |fc| fc.check_and_add(false, metric, add)); };
+        "Internal helper." => pub(crate) record_wt_peer_fc(s, session_id: u64, metric: WtFcMetric, add: u64) -> () = { let _ = s.with_wt_fc_mut(session_id, |fc| fc.check_and_add(false, metric, add, crate::conn_state::wt_fc_err(metric, false))); };
         "Internal helper." => pub(crate) update_wt_local_max(s, session_id: u64, metric: WtFcMetric, val: u64) -> () = if s.is_webtransport_session(session_id) { s.update_wt_max(session_id, true, metric, val); };
         "Internal helper."
             => pub(crate) register_wt_bidi_stream(s, stream_id: u64, session_id: u64) -> () = { let ext = s.ext_mut(); ext.wt_bidi_streams.insert(stream_id, session_id); ext.add_wt_child(session_id, stream_id); };
@@ -1550,7 +1550,7 @@ impl H3Connection {
         }
     }
     pub(crate) fn record_wt_local_data(&mut self, session_id: u64, len: usize) -> Result<(), H3Error> {
-        if let Err(e) = self.with_wt_fc_mut(session_id, |fc| fc.check_and_add(true, WtFcMetric::Data, len as u64)) {
+        if let Err(e) = self.with_wt_fc_mut(session_id, |fc| fc.check_and_add(true, WtFcMetric::Data, len as u64, crate::conn_state::wt_fc_err(WtFcMetric::Data, true))) {
             self.close_webtransport_session(session_id);
             self.reset_request_stream(session_id);
             return Err(e);
@@ -1814,7 +1814,7 @@ impl H3Connection {
     fn register_wt_inbound_stream(&mut self, stream_id: u64, session_id: u64, metric: WtFcMetric) -> Result<(), H3Error> {
         let ext = self.ext_mut();
         if let Some(fc) = ext.wt_flow_control.get_mut(session_id) {
-            fc.check_and_add(true, metric, 1)?;
+            fc.check_and_add(true, metric, 1, crate::conn_state::wt_fc_err(metric, true))?;
         }
         if metric == WtFcMetric::Uni {
             ext.wt_uni_streams.insert(stream_id, session_id);

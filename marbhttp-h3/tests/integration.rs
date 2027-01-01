@@ -37,3 +37,5 @@ mod qpack;
 mod quinn_async;
 #[path = "cases/transport.rs"]
 mod transport;
+#[path = "cases/wave122b.rs"]
+mod wave122b;

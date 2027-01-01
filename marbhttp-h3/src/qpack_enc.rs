@@ -1,5 +1,5 @@
 //! Transactional RFC 9204 QPACK encoder with RAII rollback, sensitive-header enforcement, and zero-copy single-pass staging.
-use crate::{eq_bytes_fast as eq_bytes_eqlen, eq_diff_eqlen};
+use crate::eq_bytes_fast as eq_bytes_eqlen;
 use crate::{
     error::H3Error,
     frame::{H3FrameHeader, H3FrameType},
@@ -13,9 +13,16 @@ use alloc::{
     collections::{BTreeMap, VecDeque},
     vec::Vec,
 };
+pub(crate) use marbhttp_header_secure::proto_shared::{for_each_header_map_entry, with_header_map_stack, ENC_SEC_HDR_MAX};
+pub(crate) const SEC_KV_NAME_MAX: usize = marbhttp_header_secure::proto_shared::SEC_KV_NAME_MAX;
+const _: usize = SEC_KV_NAME_MAX;
 use marbhttp_header_secure::{
-    _swar::{copy_lower_ascii_swar, has_ascii_upper, hash_bytes_wy},
-    binary_http::{as_dyn_sink, copy_short_inline, encode_string_prefixed, is_sensitive_header, push_str_slice, IntMap, Lru4, Lru4ArenaSlot, Lru4SectionArena, StageBuf},
+    _swar::hash_bytes_wy,
+    binary_http::{as_dyn_sink, copy_short_inline, encode_string_prefixed, is_sensitive_header, push_str_slice, IntMap, Lru4SectionArena, StageBuf},
+    proto_shared::{
+        fast_val_hash, has_tpl_mask, kv_matches_at, kv_matches_split, prepend_headers_prefix, push_short_prefixed, set_tpl_mask, store_kv_split, tpl_shape_bit, validate_enc_sec_kv, EncSecArenaExt, EncSecSlot,
+        EncSlotExtra, TemplateSet, TemplateSlot, TplBase, ValWireTable, LIT_NAME_MAX, LIT_NAME_WIRE_MAX, SEC_KV_HDR_MAX,
+    },
     ByteSink, HeaderMap, SliceSink,
 };
 const DEFAULT_MAX_TRACKED_SECTIONS: usize = 4096;
@@ -23,103 +30,26 @@ const MAX_TRACKED_SECTIONS_PER_STREAM: usize = 4;
 const INLINE_SECTION_REFS: usize = 8;
 const INLINE_STREAMS: usize = 16;
 const WARM_MAX_HEADERS: usize = 64;
-const SEC_KV_NAME_MAX: usize = 24;
-const SEC_KV_VAL_MAX: usize = 192;
-const LIT_NAME_MAX: usize = 24;
-const LIT_NAME_WIRE_MAX: usize = 28;
 const ENC_SEC_SETS: usize = 4;
 const ENC_SEC_WAYS: usize = 4;
 const ENC_SEC_SLOTS: usize = ENC_SEC_SETS * ENC_SEC_WAYS;
 const DYN_ENC_WIRE_MAX: usize = 256;
 const DYN_ENC_REFS_MAX: usize = 16;
-const SEC_KV_HDR_MAX: usize = 24;
-pub(crate) const ENC_SEC_HDR_MAX: usize = 32;
 const ENC_SEC_WIRE_MAX: usize = 2048;
-const ENC_SEC_KV_MAX: usize = 4096;
 const ENC_SEC_POOL_MAX: usize = 8_192;
 const ENC_SEC_META_MAX: usize = 256;
 const ENC_TPL_WIRE_MAX: usize = 512;
-const TPL_SLOTS: usize = 4;
 const TPL_VAR_NEVER: u8 = 1;
 const TPL_VAR_STATIC_EXACT: u8 = 2;
 const TPL_VAR_NO_DYN_EXACT: u8 = 4;
 const DYN_TPL_WIRE_MAX: usize = 64;
 const DYN_TPL_BUF_LEN: usize = 256;
-const SEC_KV_USABLE: usize = 512;
 const STAGE_BUF_LEN: usize = 512;
 const STAGE_FLUSH_LIM: usize = 448;
 const PREFIX_RESERVE: usize = 24;
-const VAL_WIRE_SETS: usize = 64;
-const VAL_WIRE_WAYS: usize = 4;
-const VAL_WIRE_MAX: usize = 30;
-const VAL_WIRE_ENC_MAX: usize = 31;
 const PLAN_STATIC_BIT: u64 = 1u64 << 60;
 const PLAN_VAL_MASK: u64 = (1u64 << 59) - 1;
 type DynTplOutcome = Option<Result<Result<usize, H3Error>, ()>>;
-pub(crate) fn for_each_header_map_entry<'a>(prefix: &[(&'a [u8], &'a [u8])], headers: &'a HeaderMap, (skip_host, skip_protocol): (bool, bool), mut emit: impl FnMut(&[u8], &'a [u8], IndexingMode)) {
-    let all_lower = headers._all_custom_names_lowercase();
-    let mut lower_heap = Vec::new();
-    for &(k, v) in prefix {
-        emit(k, v, IndexingMode::Indexed);
-    }
-    for (name, value, known, sensitive) in headers._iter_outbound() {
-        if marbhttp_header_secure::binary_http::should_skip_head_entry(skip_host, skip_protocol, name, known) {
-            continue;
-        }
-        let mode = if sensitive { IndexingMode::NeverIndexed } else { IndexingMode::Indexed };
-        if known.is_none() && !all_lower && has_ascii_upper(name) {
-            if name.len() <= 64 {
-                let mut stack = [0u8; 64];
-                copy_lower_ascii_swar(&mut stack[..name.len()], name);
-                emit(&stack[..name.len()], value, mode);
-            } else {
-                lower_heap.resize(name.len(), 0);
-                copy_lower_ascii_swar(&mut lower_heap, name);
-                emit(&lower_heap, value, mode);
-            }
-        } else {
-            emit(name, value, mode);
-        }
-    }
-}
-pub(crate) fn with_header_map_stack<R>(prefix: &[(&[u8], &[u8])], headers: &HeaderMap, (skip_host, skip_protocol): (bool, bool), on_packed: impl FnOnce(&[(&[u8], &[u8])], u32) -> R) -> Option<R> {
-    ret_if!(prefix.len() > ENC_SEC_HDR_MAX, None);
-    let all_lower = headers._all_custom_names_lowercase();
-    let mut stack_pairs = [(&[][..], &[][..]); ENC_SEC_HDR_MAX];
-    let mut lower_buf = [0u8; 256];
-    let mut lower_spans = [(0u16, 0u16); ENC_SEC_HDR_MAX];
-    let (mut n, mut lower_len, mut sens_mask) = (prefix.len(), 0usize, 0u32);
-    stack_pairs[..n].copy_from_slice(prefix);
-    for (name, value, known, sensitive) in headers._iter_outbound() {
-        if marbhttp_header_secure::binary_http::should_skip_head_entry(skip_host, skip_protocol, name, known) {
-            continue;
-        }
-        ret_if!(n >= ENC_SEC_HDR_MAX, None);
-        if known.is_none() && !all_lower && has_ascii_upper(name) {
-            let end = lower_len.saturating_add(name.len());
-            ret_if!(end > lower_buf.len(), None);
-            copy_lower_ascii_swar(&mut lower_buf[lower_len..end], name);
-            lower_spans[n] = (lower_len as u16, end as u16);
-            lower_len = end;
-            stack_pairs[n] = (&[], value);
-        } else {
-            stack_pairs[n] = (name, value);
-        }
-        if sensitive {
-            sens_mask |= 1u32 << n;
-        }
-        n += 1;
-    }
-    if lower_len != 0 {
-        for i in prefix.len()..n {
-            let (s, e) = lower_spans[i];
-            if e != 0 {
-                stack_pairs[i].0 = &lower_buf[s as usize..e as usize];
-            }
-        }
-    }
-    Some(on_packed(&stack_pairs[..n], sens_mask))
-}
 #[inline(always)]
 const fn raw_mode_for(sens_mask: u32, idx: usize) -> IndexingMode {
     if sens_mask != 0 && idx < 32 && ((sens_mask >> idx) & 1) != 0 {
@@ -272,15 +202,6 @@ impl SectionRef {
         }
     }
 }
-#[repr(C)]
-#[derive(Clone, Debug)]
-struct SecKv {
-    meta: [(u16, u8, u8); SEC_KV_HDR_MAX],
-    bytes: Box<[u8]>,
-}
-trait EncSlotExtra: Copy {
-    const EMPTY: Self;
-}
 #[derive(Clone, Copy, Debug)]
 struct StaticEncExtra {
     sens_mask: u32,
@@ -319,149 +240,6 @@ impl DynEncExtra {
 impl EncSlotExtra for DynEncExtra {
     const EMPTY: Self = Self { ric: 0, sens_mask: 0, min_abs_delta: 0, refs_len: 0 };
 }
-#[derive(Clone, Copy, Debug)]
-struct EncSecSlot<E: EncSlotExtra = StaticEncExtra> {
-    sig: u64,
-    kv_off: u32,
-    wire_off: u32,
-    meta_off: u16,
-    wire_len: u16,
-    hdr_len: u8,
-    hdr_pfx_len: u8,
-    valid: bool,
-    extra: E,
-}
-impl<E: EncSlotExtra> EncSecSlot<E> {
-    const EMPTY: Self = Self { sig: 0, kv_off: 0, wire_off: 0, meta_off: 0, wire_len: 0, hdr_len: 0, hdr_pfx_len: 0, valid: false, extra: E::EMPTY };
-}
-#[inline(always)]
-fn pooled_kv_matches(buf: &[u8], kv_meta: &[u32], (kv_off, wire_off, meta_off): (usize, usize, usize), headers: &[(&[u8], &[u8])]) -> bool {
-    let Some(mut rest) = buf.get(kv_off..wire_off) else {
-        return false;
-    };
-    let Some(metas) = kv_meta.get(meta_off..meta_off + headers.len()) else {
-        return false;
-    };
-    if let (Some(&lm), Some(&(ln, lv))) = (metas.last(), headers.last()) {
-        let (lo, lnlu, lvlu) = ((lm >> 20) as usize, ((lm >> 12) & 0xff) as usize, (lm & 0xfff) as usize);
-        ret_if!(((ln.len() ^ lnlu) | (lv.len() ^ lvlu)) != 0, false);
-        let Some(lpair) = rest.get(lo..lo + lnlu + lvlu) else {
-            return false;
-        };
-        let (lsn, lsv) = lpair.split_at(lnlu);
-        ret_if!((eq_diff_eqlen::<false>(lsn, ln) | eq_diff_eqlen::<true>(lsv, lv)) != 0, false);
-        rest = &rest[..lo];
-    }
-    let mut diff = 0u64;
-    for (&m, &(name, val)) in metas[..metas.len().saturating_sub(1)].iter().zip(headers) {
-        let (nlu, vlu) = (((m >> 12) & 0xff) as usize, (m & 0xfff) as usize);
-        ret_if!(((name.len() ^ nlu) | (val.len() ^ vlu)) != 0, false);
-        let Some((pair, next)) = rest.split_at_checked(nlu + vlu) else {
-            return false;
-        };
-        rest = next;
-        let (sn, sv) = pair.split_at(nlu);
-        diff |= eq_diff_eqlen::<false>(sn, name) | eq_diff_eqlen::<true>(sv, val);
-    }
-    diff == 0
-}
-impl<E: EncSlotExtra> Lru4ArenaSlot for EncSecSlot<E> {
-    const EMPTY: Self = Self::EMPTY;
-    #[inline(always)]
-    fn is_live(&self) -> bool {
-        self.valid
-    }
-    #[inline(always)]
-    fn invalidate(&mut self) {
-        self.valid = false;
-    }
-    #[inline(always)]
-    fn buf_span(&self) -> (usize, usize) {
-        (self.kv_off as usize, (self.wire_off as usize).saturating_sub(self.kv_off as usize) + (self.hdr_pfx_len as usize) + (self.wire_len as usize))
-    }
-    #[inline(always)]
-    fn aux_span(&self) -> (usize, usize) {
-        (self.meta_off as usize, self.hdr_len as usize)
-    }
-    #[inline(always)]
-    fn set_buf_off(&mut self, new_off: usize) {
-        let kv_len = self.wire_off.saturating_sub(self.kv_off);
-        self.kv_off = new_off as u32;
-        self.wire_off = (new_off as u32) + kv_len;
-    }
-    #[inline(always)]
-    fn set_aux_off(&mut self, new_off: usize) {
-        self.meta_off = new_off as u16;
-    }
-}
-#[cold]
-#[inline(never)]
-fn validate_enc_sec_kv(headers: &[(&[u8], &[u8])], wire: &[u8], max_wire: usize) -> Option<(usize, [u8; 3], usize)> {
-    ret_if!(headers.is_empty() || headers.len() > ENC_SEC_HDR_MAX || wire.len() < 2 || wire.len() > max_wire, None);
-    let mut kv_len = 0usize;
-    for &(n, v) in headers {
-        ret_if!(n.len() > 255 || v.len() > 4095, None);
-        kv_len = kv_len.saturating_add(n.len()).saturating_add(v.len());
-        ret_if!(kv_len > ENC_SEC_KV_MAX, None);
-    }
-    let mut hdr = [0u8; 3];
-    let hs = 3 - prepend_headers_prefix(&mut hdr, 3, wire.len());
-    hdr.copy_within(3 - hs..3, 0);
-    Some((kv_len + hs + wire.len(), hdr, hs))
-}
-trait EncSecArenaExt<E: EncSlotExtra> {
-    fn kv_matches(&self, slot: &EncSecSlot<E>, headers: &[(&[u8], &[u8])]) -> bool;
-    fn wire_slice(&self, slot: &EncSecSlot<E>, framed: bool) -> &[u8];
-    fn slot_matches(&self, slot: &EncSecSlot<E>, headers: &[(&[u8], &[u8])], extra_ok: impl FnOnce(&E) -> bool) -> bool;
-    fn pack_enc_slot(&mut self, loc_sig: (usize, usize, Option<usize>, u64), headers: &[(&[u8], &[u8])], wire_info: (&[u8; 3], usize, &[u8]), extra: E, limits: (usize, usize, usize)) -> bool;
-}
-impl<E: EncSlotExtra, const SETS: usize, const SLOTS: usize> EncSecArenaExt<E> for Lru4SectionArena<EncSecSlot<E>, u32, SETS, SLOTS> {
-    #[inline(always)]
-    fn kv_matches(&self, slot: &EncSecSlot<E>, headers: &[(&[u8], &[u8])]) -> bool {
-        pooled_kv_matches(&self.buf, &self.aux, (slot.kv_off as usize, slot.wire_off as usize, slot.meta_off as usize), headers)
-    }
-    #[inline(always)]
-    fn slot_matches(&self, slot: &EncSecSlot<E>, headers: &[(&[u8], &[u8])], extra_ok: impl FnOnce(&E) -> bool) -> bool {
-        slot.valid && (slot.hdr_len as usize) == headers.len() && extra_ok(&slot.extra) && self.kv_matches(slot, headers)
-    }
-    #[inline(always)]
-    fn wire_slice(&self, slot: &EncSecSlot<E>, framed: bool) -> &[u8] {
-        let w0 = slot.wire_off as usize;
-        if framed {
-            &self.buf[w0..w0 + (slot.hdr_pfx_len as usize) + (slot.wire_len as usize)]
-        } else {
-            let start = w0 + (slot.hdr_pfx_len as usize);
-            &self.buf[start..start + (slot.wire_len as usize)]
-        }
-    }
-    #[cold]
-    #[inline(never)]
-    fn pack_enc_slot(
-        &mut self, (set, victim, existing_ord, sig): (usize, usize, Option<usize>, u64), headers: &[(&[u8], &[u8])], (hdr, hs, wire): (&[u8; 3], usize, &[u8]), extra: E,
-        (need_bytes, max_pool, max_meta): (usize, usize, usize),
-    ) -> bool {
-        ret_if!(!self.ensure_space(victim, need_bytes, headers.len(), max_pool, max_meta), false);
-        let (meta_off, kv_off) = (self.aux.len() as u16, self.buf.len() as u32);
-        let mut rel = 0usize;
-        for &(n, v) in headers {
-            self.aux.push(((rel as u32) << 20) | ((n.len() as u32) << 12) | (v.len() as u32));
-            self.buf.extend_from_slice(n);
-            self.buf.extend_from_slice(v);
-            rel += n.len() + v.len();
-        }
-        let wire_off = self.buf.len() as u32;
-        self.buf.extend_from_slice(&hdr[..hs]);
-        self.buf.extend_from_slice(wire);
-        self.slots[victim] = EncSecSlot { sig, kv_off, wire_off, meta_off, wire_len: wire.len() as u16, hdr_len: headers.len() as u8, hdr_pfx_len: hs as u8, valid: true, extra };
-        if let Some(ord) = existing_ord {
-            self.promote(set, ord);
-        } else {
-            self.promote_victim(set);
-        }
-        self.set_tag(victim, sig);
-        true
-    }
-}
 fn has_never_indexed(headers: &[(&[u8], &[u8])], skip_idx: usize, sens_mask: u32) -> bool {
     if skip_idx == usize::MAX {
         sens_mask != 0 || headers.iter().any(|(n, _)| is_sensitive_header(n))
@@ -472,7 +250,7 @@ fn has_never_indexed(headers: &[(&[u8], &[u8])], skip_idx: usize, sens_mask: u32
 #[derive(Clone, Debug)]
 struct EncSecCache {
     last_slot: u8,
-    arena: Lru4SectionArena<EncSecSlot, u32, ENC_SEC_SETS, ENC_SEC_SLOTS>,
+    arena: Lru4SectionArena<EncSecSlot<StaticEncExtra>, u32, ENC_SEC_SETS, ENC_SEC_SLOTS>,
 }
 impl EncSecCache {
     #[inline(never)]
@@ -529,88 +307,22 @@ impl EncSecCache {
         let Some((need_bytes, hdr, hs)) = validate_enc_sec_kv(headers, wire, ENC_SEC_WIRE_MAX) else {
             return;
         };
-        let set = Lru4SectionArena::<EncSecSlot, u32, ENC_SEC_SETS, ENC_SEC_SLOTS>::set_of(sig);
+        let set = Lru4SectionArena::<EncSecSlot<StaticEncExtra>, u32, ENC_SEC_SETS, ENC_SEC_SLOTS>::set_of(sig);
         let victim = self.arena.victim_idx(set);
         if self.arena.pack_enc_slot((set, victim, None, sig), headers, (&hdr, hs, wire), StaticEncExtra { sens_mask, use_huff, resp_meta: 0, resp_size: 0 }, (need_bytes, ENC_SEC_POOL_MAX, ENC_SEC_META_MAX)) {
             self.last_slot = victim as u8;
         }
     }
 }
-#[derive(Clone, Debug)]
-struct TplBase {
-    valid: bool,
-    pfx_hdr_len: u8,
-    sfx_hdr_len: u8,
-    var_name_len: u8,
-    var_name_wire_len: u8,
-    var_flags: u8,
-    sens_mask: u32,
-    var_name: [u8; LIT_NAME_MAX],
-    var_name_wire: [u8; LIT_NAME_WIRE_MAX],
-    kv: SecKv,
-}
-impl TplBase {
-    #[cold]
-    #[inline(never)]
-    fn new() -> Self {
-        Self {
-            valid: false,
-            pfx_hdr_len: 0,
-            sfx_hdr_len: 0,
-            var_name_len: 0,
-            var_name_wire_len: 0,
-            var_flags: 0,
-            sens_mask: 0,
-            var_name: [0; LIT_NAME_MAX],
-            var_name_wire: [0; LIT_NAME_WIRE_MAX],
-            kv: SecKv { meta: [(0, 0, 0); SEC_KV_HDR_MAX], bytes: alloc::vec![0u8; SEC_KV_USABLE].into_boxed_slice() },
-        }
+#[inline(always)]
+fn try_push_static_exact(base: &TplBase, buf: &mut [u8], pos: &mut usize, name: &[u8], value: &[u8]) -> Option<bool> {
+    if (base.var_flags & TPL_VAR_STATIC_EXACT) != 0
+        && value.len() <= 47
+        && let Some((s_idx, true)) = static_lookup(name, value)
+    {
+        return Some(push_short_prefixed(buf, pos, s_idx as u64, 63, 0xc0));
     }
-    #[inline(always)]
-    fn matches_common(&self, headers: &[(&[u8], &[u8])], sens_mask: u32) -> bool {
-        self.valid
-            && self.sens_mask == sens_mask
-            && (self.pfx_hdr_len as usize) + 1 + (self.sfx_hdr_len as usize) == headers.len()
-            && kv_matches_split(&self.kv, &headers[..self.pfx_hdr_len as usize], &headers[self.pfx_hdr_len as usize + 1..])
-    }
-    #[inline(always)]
-    fn var_name_matches(&self, name: &[u8]) -> bool {
-        self.var_name_wire_len != 0 && (self.var_name_len as usize) == name.len() && eq_bytes_eqlen(&self.var_name[..name.len()], name)
-    }
-    #[inline(always)]
-    fn try_push_static_exact(&self, buf: &mut [u8], pos: &mut usize, name: &[u8], value: &[u8]) -> Option<bool> {
-        if (self.var_flags & TPL_VAR_STATIC_EXACT) != 0
-            && value.len() <= 47
-            && let Some((s_idx, true)) = static_lookup(name, value)
-        {
-            return Some(push_short_prefixed(buf, pos, s_idx as u64, 63, 0xc0));
-        }
-        None
-    }
-    #[inline(always)]
-    fn push_var_wire_and_val(&self, val_cache: &mut Option<Box<ValWireTable>>, buf: &mut [u8], pos: &mut usize, value: &[u8], val_hash: u64, (never, use_huff): (bool, bool)) -> bool {
-        let vnwl = self.var_name_wire_len as usize;
-        ret_if!(*pos + vnwl > buf.len(), false);
-        copy_short_inline(&mut buf[*pos..*pos + vnwl], &self.var_name_wire[..vnwl]);
-        *pos += vnwl;
-        if never {
-            push_str_slice(buf, pos, value, (127, 0x80, 0x00), use_huff)
-        } else {
-            ValWireTable::push_val_hashed(val_cache, val_hash, buf, pos, value, use_huff)
-        }
-    }
-    #[inline(always)]
-    fn push_suffix(buf: &mut [u8], pos: &mut usize, swire: &[u8]) -> bool {
-        ret_if!(swire.is_empty(), true);
-        let end = *pos + swire.len();
-        ret_if!(end > buf.len(), false);
-        buf[*pos..end].copy_from_slice(swire);
-        *pos = end;
-        true
-    }
-    fn commit_meta(&mut self, var_idx: usize, hdr_len: usize, (vnl, vnwl, var_flags): (u8, u8, u8), sens_mask: u32) {
-        (self.valid, self.pfx_hdr_len, self.sfx_hdr_len, self.var_name_len, self.var_name_wire_len, self.var_flags, self.sens_mask) = (true, var_idx as u8, (hdr_len - 1 - var_idx) as u8, vnl, vnwl, var_flags, sens_mask);
-    }
+    None
 }
 #[derive(Clone, Debug)]
 struct EncTemplate {
@@ -621,10 +333,6 @@ struct EncTemplate {
     last_var_hash: u64,
     wire: Box<[u8]>,
 }
-trait TemplateSlot {
-    fn base(&self) -> &TplBase;
-    fn new_slot() -> Self;
-}
 impl TemplateSlot for EncTemplate {
     #[inline(always)]
     fn base(&self) -> &TplBase {
@@ -634,133 +342,6 @@ impl TemplateSlot for EncTemplate {
     #[inline(never)]
     fn new_slot() -> Self {
         Self { base: TplBase::new(), use_huff: false, pfx_wire_len: 0, sfx_wire_len: 0, last_var_hash: 0, wire: alloc::vec![0u8; ENC_TPL_WIRE_MAX].into_boxed_slice() }
-    }
-}
-#[derive(Clone, Debug)]
-struct TemplateSet<T> {
-    lru: Lru4,
-    slots: [T; TPL_SLOTS],
-}
-impl<T: TemplateSlot> TemplateSet<T> {
-    #[inline(always)]
-    fn alloc_boxed() -> Box<Self> {
-        crate::alloc_boxed_cold(|| Self { lru: Lru4::INIT, slots: core::array::from_fn(|_| T::new_slot()) })
-    }
-    #[inline(always)]
-    fn last_slot(&self) -> usize {
-        self.lru.slot(0)
-    }
-    #[inline(always)]
-    fn promote(&mut self, slot: usize) {
-        if self.lru.slot(0) != slot {
-            for ord in 1..TPL_SLOTS {
-                if self.lru.slot(ord) == slot {
-                    self.lru.promote(ord);
-                    break;
-                }
-            }
-        }
-    }
-    #[inline(always)]
-    fn victim(&self) -> usize {
-        self.slots.iter().position(|s| !s.base().valid).unwrap_or_else(|| self.lru.victim())
-    }
-    #[inline(always)]
-    fn find_slot_matching(&self, mut matches: impl FnMut(&T) -> bool) -> Option<usize> {
-        self.slots.iter().position(&mut matches)
-    }
-    #[inline(always)]
-    fn find_and_promote(&mut self, mut matches: impl FnMut(&T) -> bool) -> Option<usize> {
-        let first = self.lru.slot(0);
-        ret_if!(matches(&self.slots[first]), Some(first));
-        for ord in 1..TPL_SLOTS {
-            let ti = self.lru.slot(ord);
-            if matches(&self.slots[ti]) {
-                self.lru.promote(ord);
-                return Some(ti);
-            }
-        }
-        None
-    }
-}
-#[repr(C, align(64))]
-#[derive(Clone, Copy, Debug)]
-struct ValWireSlot {
-    val_len: u8,
-    wire_len: u8,
-    flags: u8,
-    val: [u8; VAL_WIRE_MAX],
-    wire: [u8; VAL_WIRE_ENC_MAX],
-}
-const _: () = assert!(core::mem::size_of::<ValWireSlot>() == 64);
-impl ValWireSlot {
-    const EMPTY: Self = Self { val_len: 0, wire_len: 0, flags: 0, val: [0; VAL_WIRE_MAX], wire: [0; VAL_WIRE_ENC_MAX] };
-}
-#[derive(Clone, Debug)]
-struct ValWireTable {
-    tags: [u64; VAL_WIRE_SETS],
-    slots: Box<[ValWireSlot]>,
-}
-impl ValWireTable {
-    #[cold]
-    #[inline(never)]
-    fn alloc_boxed() -> Box<Self> {
-        Box::new(Self { tags: [0; VAL_WIRE_SETS], slots: crate::alloc_boxed_slice_cold(ValWireSlot::EMPTY, VAL_WIRE_SETS * VAL_WIRE_WAYS) })
-    }
-    #[cold]
-    #[inline(never)]
-    fn push_val_miss(cache: &mut Option<Box<Self>>, val_hash: u64, buf: &mut [u8], pos: &mut usize, value: &[u8], use_huff: bool) -> bool {
-        let start = *pos;
-        ret_if!(!push_str_slice(buf, pos, value, (127, 0x80, 0x00), use_huff), false);
-        let (vl, wl) = (value.len(), *pos - start);
-        if wl <= VAL_WIRE_ENC_MAX {
-            let set_idx = ((val_hash ^ u64::from(use_huff)) & (VAL_WIRE_SETS as u64 - 1)) as usize;
-            let tbl = cache.get_or_insert_with(Self::alloc_boxed);
-            let sbase = set_idx * VAL_WIRE_WAYS;
-            let set = &mut tbl.slots[sbase..sbase + VAL_WIRE_WAYS];
-            let victim = set.iter().position(|s| s.wire_len == 0).or_else(|| set.iter().position(|s| (s.flags & 2) == 0)).unwrap_or_else(|| {
-                set.iter_mut().for_each(|s| s.flags &= !2);
-                0
-            });
-            let s = &mut set[victim];
-            (s.val_len, s.wire_len, s.flags) = (vl as u8, wl as u8, u8::from(use_huff) | (((val_hash >> 32) as u8) & 0xfc));
-            s.val[..vl].copy_from_slice(value);
-            s.wire[..wl].copy_from_slice(&buf[start..*pos]);
-            crate::swar_set_u16x4(&mut tbl.tags[set_idx], victim, ((vl as u16) << 8) | ((val_hash as u16) & 0xfe) | u16::from(use_huff));
-        }
-        true
-    }
-    #[inline]
-    fn push_val_hashed(cache: &mut Option<Box<Self>>, val_hash: u64, buf: &mut [u8], pos: &mut usize, value: &[u8], use_huff: bool) -> bool {
-        let vl = value.len();
-        if vl.wrapping_sub(1) < VAL_WIRE_MAX {
-            if let Some(tbl) = cache.as_deref_mut() {
-                let set_idx = ((val_hash ^ u64::from(use_huff)) & (VAL_WIRE_SETS as u64 - 1)) as usize;
-                let tag = ((vl as u16) << 8) | ((val_hash as u16) & 0xfe) | u16::from(use_huff);
-                let mut m = crate::swar_match_u16x4(tbl.tags[set_idx], tag);
-                while m != 0 {
-                    let way = (m.trailing_zeros() >> 4) as usize;
-                    m &= m - 1;
-                    let s = &mut tbl.slots[set_idx * VAL_WIRE_WAYS + way];
-                    if eq_bytes_eqlen(&s.val[..vl], value) {
-                        if (s.flags & 2) == 0 {
-                            s.flags |= 2;
-                        }
-                        let wl = s.wire_len as usize;
-                        ret_if!(*pos + wl > buf.len(), false);
-                        if *pos + VAL_WIRE_ENC_MAX <= buf.len() {
-                            buf[*pos..*pos + VAL_WIRE_ENC_MAX].copy_from_slice(&s.wire);
-                        } else {
-                            copy_short_inline(&mut buf[*pos..*pos + wl], &s.wire[..wl]);
-                        }
-                        *pos += wl;
-                        return true;
-                    }
-                }
-            }
-            return Self::push_val_miss(cache, val_hash, buf, pos, value, use_huff);
-        }
-        push_str_slice(buf, pos, value, (127, 0x80, 0x00), use_huff)
     }
 }
 type DynSecEntry = EncSecSlot<DynEncExtra>;
@@ -801,37 +382,6 @@ impl TemplateSlot for DynSecTemplate {
             refs: [0; SEC_KV_HDR_MAX],
             wire: [0; DYN_TPL_WIRE_MAX],
         }
-    }
-}
-#[inline(always)]
-fn tpl_shape_bit(headers: &[(&[u8], &[u8])]) -> u32 {
-    ret_if!(headers.is_empty(), 0);
-    let n = headers.len();
-    let (n0, v0) = headers[0];
-    let (nl, _) = headers[n - 1];
-    let h = (n as u32).wrapping_mul(7) ^ ((n0.len() as u32) << 3) ^ ((nl.len() as u32) << 1) ^ (v0.first().copied().unwrap_or(0) as u32) ^ (nl.first().copied().unwrap_or(0) as u32);
-    1u32 << (h & 31)
-}
-#[inline(always)]
-fn set_tpl_mask(mask: &mut u32, headers: &[(&[u8], &[u8])], is_tpl: bool) {
-    let bit = tpl_shape_bit(headers);
-    if is_tpl {
-        *mask |= bit;
-    } else {
-        *mask &= !bit;
-    }
-}
-#[inline(always)]
-fn has_tpl_mask(mask: u32, headers: &[(&[u8], &[u8])]) -> bool {
-    mask != 0 && (mask & tpl_shape_bit(headers)) != 0
-}
-#[inline(always)]
-fn fast_val_hash(value: &[u8], seed: u64) -> u64 {
-    if let (Some(&f8), Some(&l8)) = (value.first_chunk::<8>(), value.last_chunk::<8>()) {
-        let h = (u64::from_ne_bytes(f8) ^ u64::from_ne_bytes(l8).rotate_left(19) ^ seed ^ (value.len() as u64)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        h ^ (h >> 33)
-    } else {
-        hash_bytes_wy::<false>(value, seed)
     }
 }
 const DYN_VAR_SETS: usize = 64;
@@ -1023,55 +573,6 @@ impl DynSecCache {
         }
     }
 }
-#[inline(always)]
-fn store_kv_split(kv: &mut SecKv, pfx: &[(&[u8], &[u8])], sfx: &[(&[u8], &[u8])]) -> bool {
-    ret_if!(pfx.len() + sfx.len() > SEC_KV_HDR_MAX, false);
-    let mut off = 0usize;
-    for (m, &(n, v)) in kv.meta.iter_mut().zip(pfx.iter().chain(sfx.iter())) {
-        ret_if!(n.len().wrapping_sub(1) >= SEC_KV_NAME_MAX || v.len().wrapping_sub(1) >= SEC_KV_VAL_MAX || off + n.len() + v.len() > SEC_KV_USABLE, false);
-        *m = (off as u16, n.len() as u8, v.len() as u8);
-        kv.bytes[off..off + n.len()].copy_from_slice(n);
-        off += n.len();
-        kv.bytes[off..off + v.len()].copy_from_slice(v);
-        off += v.len();
-    }
-    true
-}
-#[inline(always)]
-fn kv_matches_at(kv: &SecKv, start_idx: usize, headers: &[(&[u8], &[u8])]) -> bool {
-    let Some(metas) = kv.meta.get(start_idx..start_idx + headers.len()) else {
-        return false;
-    };
-    let mut diff = 0u64;
-    for (&(o, nlu, vlu), &(name, value)) in metas.iter().zip(headers) {
-        let (o, nlu, vlu) = (o as usize, nlu as usize, vlu as usize);
-        ret_if!(((name.len() ^ nlu) | (value.len() ^ vlu)) != 0, false);
-        let Some(pair) = kv.bytes.get(o..o + nlu + vlu) else {
-            return false;
-        };
-        let (sn, sv) = pair.split_at(nlu);
-        diff |= eq_diff_eqlen::<false>(sn, name) | eq_diff_eqlen::<true>(sv, value);
-    }
-    diff == 0
-}
-#[inline(always)]
-fn kv_matches_split(kv: &SecKv, pfx: &[(&[u8], &[u8])], sfx: &[(&[u8], &[u8])]) -> bool {
-    (pfx.is_empty() || kv_matches_at(kv, 0, pfx)) && (sfx.is_empty() || kv_matches_at(kv, pfx.len(), sfx))
-}
-#[inline(always)]
-fn push_short_prefixed(buf: &mut [u8], pos: &mut usize, val: u64, max1: u64, pfx: u8) -> bool {
-    if val < max1 {
-        if *pos < buf.len() {
-            buf[*pos] = pfx | (val as u8);
-            *pos += 1;
-            return true;
-        }
-    } else if val < max1 + 128 && *pos + 2 <= buf.len() {
-        (buf[*pos], buf[*pos + 1], *pos) = (pfx | (max1 as u8), (val - max1) as u8, *pos + 2);
-        return true;
-    }
-    false
-}
 #[inline(never)]
 fn push_str_buf(buf: &mut [u8], pos: &mut usize, out: &mut dyn ByteSink, input: &[u8], (prefix_bits, h_bit, pfx): (u8, u8, u8), use_huff: bool) -> Result<bool, H3Error> {
     let (mask, lim) = ((1usize << prefix_bits) - 1, STAGE_FLUSH_LIM);
@@ -1091,17 +592,6 @@ fn push_str_buf(buf: &mut [u8], pos: &mut usize, out: &mut dyn ByteSink, input: 
     }
     encode_string_prefixed(input, prefix_bits, h_bit, pfx, use_huff, out).map_err(H3Error::from)?;
     Ok(true)
-}
-#[inline(always)]
-fn prepend_headers_prefix(buf: &mut [u8], payload_start: usize, len: usize) -> usize {
-    if len <= 63 {
-        (buf[payload_start - 2], buf[payload_start - 1]) = (0x01, len as u8);
-        payload_start - 2
-    } else {
-        let b = ((len as u16) | 0x4000).to_be_bytes();
-        (buf[payload_start - 3], buf[payload_start - 2], buf[payload_start - 1]) = (0x01, b[0], b[1]);
-        payload_start - 3
-    }
 }
 fn write_framed_via_stack(push_meta: Option<(u64, usize)>, out: &mut dyn ByteSink, mut encode: impl FnMut(&mut dyn ByteSink) -> Result<usize, H3Error>) -> Result<usize, H3Error> {
     if let Some((push_id, max_payload)) = push_meta {
@@ -1891,7 +1381,7 @@ impl QpackEncoder {
             (effective_indexing_mode(name, raw_mode), seeded_hash_pair(seed, name, value), false, None)
         };
         if mode == IndexingMode::Indexed {
-            if let Some(ok) = tpl.base.try_push_static_exact(&mut d.tpl_buf, &mut pos, name, value) {
+            if let Some(ok) = try_push_static_exact(&tpl.base, &mut d.tpl_buf, &mut pos, name, value) {
                 ret_if!(!ok, None);
                 matched_slot = true;
             } else if !(vn_hit && (var_flags & TPL_VAR_NO_DYN_EXACT) != 0)
@@ -2588,9 +2078,7 @@ impl QpackEncoder {
             cache.tpl_staged_slot = ti as u8;
         }
         let (mut pos, vh) = (pwl, fast_val_hash(value, cache.seed));
-        let encoded_var = tpl
-            .base
-            .try_push_static_exact(&mut cache.stage[..STAGE_FLUSH_LIM], &mut pos, name, value)
+        let encoded_var = try_push_static_exact(&tpl.base, &mut cache.stage[..STAGE_FLUSH_LIM], &mut pos, name, value)
             .unwrap_or_else(|| tpl.base.push_var_wire_and_val(&mut self.val_cache, &mut cache.stage[..STAGE_FLUSH_LIM], &mut pos, value, vh, ((var_flags & TPL_VAR_NEVER) != 0, use_huff)));
         if encoded_var && TplBase::push_suffix(&mut cache.stage[..STAGE_BUF_LEN], &mut pos, &tpl.wire[pwl..pwl + swl]) {
             if let Err(e) = out.try_extend_from_slice(&cache.stage[..pos]).map_err(H3Error::from) {
