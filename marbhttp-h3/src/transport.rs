@@ -1838,7 +1838,7 @@ impl H3TransportDriver {
                 if hdr.length > max_payload {
                     return (pos, Some(H3Error::FrameTooLarge));
                 }
-                match self.conn.feed_push_frame(sid, &slice[pos..], fin) {
+                match self.conn.feed_push_frame_parsed(sid, hdr, hdr_len, &slice[pos..], fin) {
                     Ok((ev, n)) => {
                         let is_blk = matches!(ev, H3Event::HeadersBlocked { .. });
                         on_event(ev, &self.conn);
@@ -2190,9 +2190,7 @@ impl H3TransportDriver {
     fn handle_bidi_data<T: QuicTransport, F: FnMut(H3Event<'_>, &H3Connection)>(&mut self, transport: &mut T, sid: u64, data: &[u8], fin: bool, on_event: &mut F) -> Result<(), H3Error> {
         bail_if!(sid > MAX_VARINT, H3Error::IdError);
         if self.bidi_in_empty() && self.ext.is_none() && !self.conn.has_ext() && !self.conn.is_stream_blocked(sid) && !data.is_empty() && !self.needs_capsule_budget() {
-            if !(fin && self.conn.try_feed_request_headers_data_fin(sid, data, on_event)) {
-                self.drain_bidi_frames_fast(sid, data, fin, on_event)?;
-            }
+            self.drain_bidi_frames_fast(sid, data, fin, on_event)?;
         } else {
             self.handle_bidi_data_slow(transport, sid, data, fin, on_event)?;
         }
@@ -2387,6 +2385,15 @@ impl H3TransportDriver {
     #[inline]
     pub fn process_event<T: QuicTransport, F: FnMut(H3Event<'_>, &H3Connection)>(&mut self, transport: &mut T, event: TransportEvent<'_>, mut on_event: F) -> Result<(), H3Error> {
         if let TransportEvent::BidiStreamData { stream_id, data, fin } = event {
+            if fin && self.ext.is_none() && self.conn.transport_bidi().is_none() && !self.needs_capsule_budget() && self.conn.try_feed_request_headers_data_fin(stream_id, data, &mut on_event) {
+                if self.conn.has_non_default_priorities() {
+                    let prio = self.conn.stream_priority(stream_id);
+                    if prio != H3Priority::DEFAULT {
+                        self.sync_transport_stream_priority(transport, stream_id, prio);
+                    }
+                }
+                return Ok(());
+            }
             let res = self.handle_bidi_data(transport, stream_id, data, fin, &mut on_event);
             if res.is_ok() && self.ext.is_none() && !self.conn.has_ext() {
                 return Ok(());
@@ -2858,7 +2865,8 @@ impl H3TransportDriver {
         if body_len > self.conn.config().max_frame_payload_size || body_len > 16_383 {
             return None;
         }
-        let avail = if self.ext.is_none() && self.conn.transport_bidi().is_none() {
+        let fast_clean = self.ext.is_none() && self.conn.transport_bidi().is_none();
+        let avail = if fast_clean {
             if !self.conn.lifecycle().is_one_rtt_open()
                 && let Err(e) = self.conn.ensure_app_data()
             {
@@ -2888,15 +2896,16 @@ impl H3TransportDriver {
         } else {
             3 + body_len
         };
-        let hdr_count = self.tx_wire_buf[20] as usize;
-        let wire_off = u16::from_le_bytes([self.tx_wire_buf[16], self.tx_wire_buf[17]]) as usize;
-        let hlen = u16::from_le_bytes([self.tx_wire_buf[18], self.tx_wire_buf[19]]) as usize;
-        let max_fs = u64::from_le_bytes(self.tx_wire_buf[8..16].try_into().unwrap_or([0; 8]));
-        if headers.len() != hdr_count || hlen + data_wire_len > avail || !self.conn.can_use_inline_tx_hdr_cache(max_fs) || !Self::inline_tx_hdr_matches(&self.tx_wire_buf, hdr_count, wire_off, headers) {
+        let buf = self.tx_wire_buf.as_slice();
+        let hdr_count = buf[20] as usize;
+        let wire_off = u16::from_le_bytes([buf[16], buf[17]]) as usize;
+        let hlen = u16::from_le_bytes([buf[18], buf[19]]) as usize;
+        let max_fs = u64::from_le_bytes(buf[8..16].try_into().unwrap_or([0; 8]));
+        if headers.len() != hdr_count || hlen + data_wire_len > avail || !self.conn.can_use_inline_tx_hdr_cache(max_fs) || !Self::inline_tx_hdr_matches(buf, hdr_count, wire_off, headers) {
             return None;
         }
-        let has_cl = self.tx_wire_buf[21] != 0;
-        let expected_body_val = u64::from_le_bytes(self.tx_wire_buf[0..8].try_into().unwrap_or([0; 8]));
+        let has_cl = buf[21] != 0;
+        let expected_body_val = u64::from_le_bytes(buf[0..8].try_into().unwrap_or([0; 8]));
         let cl_ok = !has_cl || if fin { body_len as u64 == expected_body_val } else { body_len as u64 <= expected_body_val };
         if !cl_ok {
             return None;
@@ -2920,8 +2929,6 @@ impl H3TransportDriver {
         };
         let total = hlen + data_wire_len;
         self.conn.note_cached_headers_and_data_sent(hlen, body_len);
-        let cap = self.conn.metadata_cap();
-        let expected_body = has_cl.then_some(expected_body_val);
         let send_res = if body_slice.is_empty() {
             transport.send_bidi_stream(sid, &self.tx_wire_buf[wire_off..wire_off + hlen], fin)
         } else {
@@ -2930,16 +2937,24 @@ impl H3TransportDriver {
         Some(match send_res {
             Ok(n) if n >= total => {
                 if fin {
-                    if self.conn.has_non_default_priorities() || self.conn.transport_bidi().is_some() {
-                        self.conn.clear_stream_priority(sid);
+                    if fast_clean && !self.conn.has_non_default_priorities() && (sid >> 2) == (self.finished_contiguous & FINISHED_MASK) && (sid >> 2) < FINISHED_MASK {
+                        self.finished_contiguous += 1;
+                    } else {
+                        if self.conn.has_non_default_priorities() || self.conn.transport_bidi().is_some() {
+                            self.conn.clear_stream_priority(sid);
+                        }
+                        let cap = self.conn.metadata_cap();
+                        self.record_finished_bidi_out(sid, cap);
                     }
-                    self.record_finished_bidi_out(sid, cap);
                 } else {
+                    let expected_body = has_cl.then_some(expected_body_val);
                     self.commit_out_stream::<false>(sid, 0, Self::next_out_state(false, false, false, expected_body, body));
                 }
                 Ok(total)
             }
             res => {
+                let cap = self.conn.metadata_cap();
+                let expected_body = has_cl.then_some(expected_body_val);
                 self.finished_contiguous &= !TX_HDR_CACHE_VALID;
                 self.tx_wire_buf.copy_within(wire_off..wire_off + hlen, 0);
                 self.tx_wire_buf.truncate(hlen);
@@ -3758,11 +3773,53 @@ fn flush_adapter_writable<T: QuicTransport>(transport: &mut T, driver: &mut H3Tr
     }
 }
 
+#[cfg(any(feature = "tokio-quiche", feature = "quinn-proto"))]
+#[derive(Default)]
+struct GsoBatchQueue {
+    batches: Vec<(Vec<u8>, usize)>,
+}
+#[cfg(any(feature = "tokio-quiche", feature = "quinn-proto"))]
+impl GsoBatchQueue {
+    const MAX_QUEUED_BATCHES: usize = crate::quic::DEFAULT_GSO_MAX_SEGMENTS;
+    #[inline]
+    fn push_batch(&mut self, batch: &[u8], segment_size: usize) -> usize {
+        if batch.is_empty() || self.batches.len() >= Self::MAX_QUEUED_BATCHES {
+            return 0;
+        }
+        let clamped_len = batch.len().min(crate::quic::MAX_GSO_PAYLOAD_BYTES);
+        let seg = if segment_size == 0 { clamped_len } else { segment_size.min(clamped_len) };
+        let accepted = if clamped_len == batch.len() { clamped_len } else { clamped_len - (clamped_len % seg) };
+        if accepted == 0 {
+            return 0;
+        }
+        self.batches.push((batch[..accepted].to_vec(), seg));
+        accepted
+    }
+    #[inline]
+    fn take_all(&mut self) -> Vec<(Vec<u8>, usize)> {
+        core::mem::take(&mut self.batches)
+    }
+}
+#[cfg(any(feature = "tokio-quiche", feature = "quinn-proto"))]
+#[inline]
+fn dispatch_gro_datagrams<F: FnMut(&[u8])>(buf: &[u8], segment_size: usize, mut lifecycle: Option<&mut crate::quic::QuicLifecycle>, mut on_datagram: F) -> usize {
+    let mut count = 0usize;
+    for dgram in crate::quic::split_gro_datagrams(buf, segment_size) {
+        if let Some(lc) = lifecycle.as_deref_mut() {
+            lc.record_received_bytes(dgram.len());
+        }
+        on_datagram(dgram);
+        count += 1;
+    }
+    count
+}
+
 #[cfg(feature = "tokio-quiche")]
 #[doc = "Minimal [`QuicTransport`] adapter wrapping a mutable [`tokio_quiche::quic::QuicheConnection`] with O(1) stream dispatch."]
 pub struct TokioQuicheTransport<'a> {
     conn: &'a mut tokio_quiche::quic::QuicheConnection,
     stopped: StoppedStreamQueue,
+    gso_out: GsoBatchQueue,
 }
 #[cfg(feature = "tokio-quiche")]
 impl core::fmt::Debug for TokioQuicheTransport<'_> {
@@ -3780,7 +3837,17 @@ impl<'a> TokioQuicheTransport<'a> {
     #[doc = "Wraps a mutable `tokio-quiche` connection handle with an explicit HashDoS `seed`."]
     #[inline]
     pub fn with_seed(conn: &'a mut tokio_quiche::quic::QuicheConnection, seed: u64) -> Self {
-        Self { conn, stopped: StoppedStreamQueue::with_seed(seed) }
+        Self { conn, stopped: StoppedStreamQueue::with_seed(seed), gso_out: GsoBatchQueue::default() }
+    }
+    #[doc = "Drains all UDP GSO packet batches staged via [`QuicTransport::send_packet_batch`] as `(batch_bytes, segment_size)` pairs."]
+    #[inline]
+    pub fn take_gso_batches(&mut self) -> Vec<(Vec<u8>, usize)> {
+        self.gso_out.take_all()
+    }
+    #[doc = "Splits a UDP GRO receive buffer into individual datagram slices, crediting RFC 9000 §8.1 anti-amplification bytes on optional `lifecycle` before invoking `on_datagram` for each datagram."]
+    #[inline]
+    pub fn handle_gro_datagrams<F: FnMut(&[u8])>(buf: &[u8], segment_size: usize, lifecycle: Option<&mut crate::quic::QuicLifecycle>, on_datagram: F) -> usize {
+        dispatch_gro_datagrams(buf, segment_size, lifecycle, on_datagram)
     }
     #[doc = "Returns a shared reference to the underlying `tokio-quiche` connection."]
     #[inline]
@@ -3816,7 +3883,7 @@ impl<'a> TokioQuicheTransport<'a> {
             return Ok(());
         }
         let established = self.conn.is_established();
-        sync_adapter_handshake(driver, Some(self.conn.application_proto()), !established && self.conn.is_in_early_data(), established, false)
+        sync_adapter_handshake(driver, Some(self.conn.application_proto()), !established && self.conn.is_in_early_data(), established, true)
     }
     #[doc = "Drains all currently queued inbound QUIC `DATAGRAM` frames into `driver` using `scratch`."]
     pub fn poll_datagrams<F: FnMut(H3Event<'_>, &H3Connection)>(&mut self, driver: &mut H3TransportDriver, scratch: &mut [u8], mut on_event: F) -> Result<(), H3Error> {
@@ -3986,6 +4053,14 @@ impl QuicTransport for TokioQuicheTransport<'_> {
             Err(e) => Err(e),
         }
     }
+    #[inline]
+    fn max_gso_segments(&self) -> usize {
+        crate::quic::DEFAULT_GSO_MAX_SEGMENTS
+    }
+    #[inline]
+    fn send_packet_batch(&mut self, batch: &[u8], segment_size: usize) -> Result<usize, Qe> {
+        Ok(self.gso_out.push_batch(batch, segment_size))
+    }
 }
 
 /// Error type returned by [`QuinnProtoTransport`].
@@ -4044,6 +4119,7 @@ pub struct QuinnProtoTransport<'a> {
     max_dgram_size: Option<usize>,
     stopped: StoppedStreamQueue,
     last_close: Option<quinn_proto::ConnectionError>,
+    gso_out: GsoBatchQueue,
 }
 #[cfg(feature = "quinn-proto")]
 impl core::fmt::Debug for QuinnProtoTransport<'_> {
@@ -4062,7 +4138,12 @@ impl<'a> QuinnProtoTransport<'a> {
     #[inline]
     pub fn with_seed(conn: &'a mut quinn_proto::Connection, now: std::time::Instant, seed: u64) -> Self {
         let max_dgram_size = conn.datagrams().max_size();
-        Self { conn, now, max_dgram_size, stopped: StoppedStreamQueue::with_seed(seed), last_close: None }
+        Self { conn, now, max_dgram_size, stopped: StoppedStreamQueue::with_seed(seed), last_close: None, gso_out: GsoBatchQueue::default() }
+    }
+    #[doc = "Drains all UDP GSO packet batches staged via [`QuicTransport::send_packet_batch`] as `(batch_bytes, segment_size)` pairs."]
+    #[inline]
+    pub fn take_gso_batches(&mut self) -> Vec<(Vec<u8>, usize)> {
+        self.gso_out.take_all()
     }
     #[doc = "Updates the current timestamp used when closing the underlying `quinn-proto` connection."]
     #[inline]
@@ -4084,22 +4165,20 @@ impl<'a> QuinnProtoTransport<'a> {
     pub fn open_stream(&mut self, dir: quinn_proto::Dir) -> Option<u64> {
         self.conn.streams().open(dir).map(u64::from)
     }
-    #[doc = "Polls `quinn-proto` for up to `max_datagrams` coalesced/GSO-segmented UDP packets into `buf`, preserving `segment_size` for UDP GSO."]
+    #[doc = "Polls `quinn-proto` for up to `max_datagrams` coalesced/GSO-segmented UDP packets into `buf`, clamping segment count to [`crate::quic::DEFAULT_GSO_MAX_SEGMENTS`] and total payload size to [`crate::quic::MAX_GSO_PAYLOAD_BYTES`]."]
     #[inline]
     pub fn poll_transmit_gso(&mut self, max_datagrams: usize, buf: &mut Vec<u8>) -> Option<QuinnProtoTransmit> {
         buf.clear();
-        let tx = self.conn.poll_transmit(self.now, max_datagrams.max(1), buf)?;
+        let mtu = usize::from(self.conn.current_mtu()).max(1);
+        let max_by_bytes = (crate::quic::MAX_GSO_PAYLOAD_BYTES / mtu).max(1);
+        let capped = max_datagrams.clamp(1, crate::quic::DEFAULT_GSO_MAX_SEGMENTS).min(max_by_bytes);
+        let tx = self.conn.poll_transmit(self.now, capped, buf)?;
         Some(QuinnProtoTransmit { destination: tx.destination, size: tx.size, segment_size: tx.segment_size, ecn: tx.ecn })
     }
-    #[doc = "Splits a UDP GRO receive buffer into individual datagram slices and invokes `on_datagram` for each, returning the number of datagrams dispatched."]
+    #[doc = "Splits a UDP GRO receive buffer into individual datagram slices, crediting RFC 9000 §8.1 anti-amplification bytes on optional `lifecycle` before invoking `on_datagram` for each datagram."]
     #[inline]
-    pub fn handle_gro_datagrams<F: FnMut(&[u8])>(buf: &[u8], segment_size: usize, mut on_datagram: F) -> usize {
-        let mut count = 0usize;
-        for dgram in crate::quic::split_gro_datagrams(buf, segment_size) {
-            on_datagram(dgram);
-            count += 1;
-        }
-        count
+    pub fn handle_gro_datagrams<F: FnMut(&[u8])>(buf: &[u8], segment_size: usize, lifecycle: Option<&mut crate::quic::QuicLifecycle>, on_datagram: F) -> usize {
+        dispatch_gro_datagrams(buf, segment_size, lifecycle, on_datagram)
     }
     #[inline]
     fn stream_id(sid: u64) -> Result<quinn_proto::StreamId, QuinnProtoError> {
@@ -4413,6 +4492,10 @@ impl QuicTransport for QuinnProtoTransport<'_> {
     #[inline]
     fn max_gso_segments(&self) -> usize {
         crate::quic::DEFAULT_GSO_MAX_SEGMENTS
+    }
+    #[inline]
+    fn send_packet_batch(&mut self, batch: &[u8], segment_size: usize) -> Result<usize, QuinnProtoError> {
+        Ok(self.gso_out.push_batch(batch, segment_size))
     }
 }
 

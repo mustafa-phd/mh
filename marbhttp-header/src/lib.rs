@@ -531,7 +531,7 @@ macro_rules! def_strict_msg {
                 #[doc = "Creates a new message backed by `headers`."] #[inline] pub fn new(headers: &'h mut [Header<'b>]) -> Self { Self { $($f: None,)* headers } }
                 #[cold] #[inline(never)] fn parse_core_slow(&mut self, $b: &'b [u8], $c: &span::SpanConfig, dst: &mut simd::InitBuf<'_, Header<'b>>) -> Result<(usize, usize)> { $(self.$f = None;)* dst.clear(); let ($s, mut sink) = (self, CompatSliceSink(dst));
                     DiagOutcome::into_compat($line.and_then(|pos| scalar_headers($b, (pos, 0), &mut sink, $c, $is_resp, None))) }
-                #[inline(always)] fn parse_core<const RESTORE_ON_ERR: bool>(&mut self, $fb: &'b [u8], $fc: &span::SpanConfig, out: &mut simd::InitBuf<'_, Header<'b>>) -> Result<(usize, usize)> { if $fb.len() <= simd::MAX_TOTAL {
+                #[inline] fn parse_core<const RESTORE_ON_ERR: bool>(&mut self, $fb: &'b [u8], $fc: &span::SpanConfig, out: &mut simd::InitBuf<'_, Header<'b>>) -> Result<(usize, usize)> { if $fb.len() <= simd::MAX_TOTAL {
                         let mut $fh = <$Head>::default(); match $($disp)::+::<RESTORE_ON_ERR>($fb, &mut $fh, out) { Ok((pos, $fa)) => { let $fs = self; $fast; return Ok(Status::Complete((pos, $fh.count))); }
                             Err(span::Error::Incomplete) => { $(self.$f = None;)* return Ok(Status::Partial); } Err(_) => {} } } self.parse_core_slow($fb, $fc, out) }
                 #[inline(always)] fn finish_slice(&mut self, orig: &'h mut [Header<'b>], res: Result<(usize, usize)>) -> Result<usize> {
@@ -540,7 +540,7 @@ macro_rules! def_strict_msg {
                 #[inline(always)] fn finish_uninit(&mut self, ib: simd::InitBuf<'h, Header<'b>>, res: Result<(usize, usize)>) -> Result<usize> {
                     match res? { Status::Complete((pos, _)) => { self.headers = ib.into_init_mut(); Ok(Status::Complete(pos)) } Status::Partial => Ok(Status::Partial) }
                 }
-                #[inline(always)] fn parse_cfg(&mut self, buf: &'b [u8], cfg: &span::SpanConfig) -> Result<usize> { let o = core::mem::take(&mut self.headers); let mut ib = simd::InitBuf::from_slice(o); let r = self.parse_core::<true>(buf, cfg, &mut ib); self.finish_slice(o, r) }
+                #[inline] fn parse_cfg(&mut self, buf: &'b [u8], cfg: &span::SpanConfig) -> Result<usize> { let o = core::mem::take(&mut self.headers); let mut ib = simd::InitBuf::from_slice(o); let r = self.parse_core::<true>(buf, cfg, &mut ib); self.finish_slice(o, r) }
                 #[inline] fn parse_uninit_cfg(&mut self, buf: &'b [u8], cfg: &span::SpanConfig, h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> { let mut ib = simd::InitBuf::new(h); let r = self.parse_core::<false>(buf, cfg, &mut ib); self.finish_uninit(ib, r) }
                 #[cold] #[inline(never)] fn parse_slow_slice(&mut self, buf: &'b [u8], orig: &'h mut [Header<'b>]) -> Result<usize> { let mut ib = simd::InitBuf::from_slice(orig); let r = self.parse_core_slow(buf, &span::SpanConfig::new(), &mut ib); self.finish_slice(orig, r) }
                 #[cold] #[inline(never)] fn parse_slow_uninit(&mut self, buf: &'b [u8], h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> { let mut ib = simd::InitBuf::new(h); let r = self.parse_core_slow(buf, &span::SpanConfig::new(), &mut ib); self.finish_uninit(ib, r) }
@@ -563,7 +563,7 @@ macro_rules! def_strict_msg {
                     match $native {
                         Some(Ok((pos, c))) => {
                             let mut ib = simd::InitBuf::new($no);
-                            // SAFETY: `$native` initialized the first `c <= $no.len()` slots of `$no` on `Ok`.
+                            // SAFETY: Native compat parser initialized `$no[..c]` with `c <= $no.len()`.
                             unsafe { ib.set_init(c) };
                             $ns.headers = ib.into_init_mut();
                             return Ok(Status::Complete(pos));

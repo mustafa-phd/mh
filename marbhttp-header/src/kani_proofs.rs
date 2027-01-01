@@ -9,18 +9,16 @@
 //! - Native AVX2 header tail name scanner 16-byte window bounds
 //! - Native AVX2 short/medium request fast-path shift and load bounds
 //! - Native AVX2 blank-line search 32-byte alignment advance bounds
-//! - ARM64 NEON range classification, header index, and absolute-form HTTP URI bounds/shifts
-//! - x86_64 AVX-512 64-byte nibble-LUT path scan, URI path/query scan, and header index bounds/shifts
+//! - ARM64 NEON range classification, `HeaderIndexNeon`, and `scan_abs_http_neon` window/shift bounds
+//! - x86_64 AVX-512 64-byte `nibble_lut_bad_512_mask`, `path_scan_avx512_64`, `scan_uri_pq_avx512`, and `HeaderIndexAvx512` bounds
 
 use super::MAX_TOTAL;
 #[cfg(target_arch = "x86_64")]
 use super::{
-    avx2_align32_advance, avx2_ctl_tail_plan, hdr_tail_window, hdr_tail_window_32, merge_range_pair, range_dec_shift32, range_dec_shift64, range_ows_span_clean, range_pair_shift, range_tail_shift, shift_range_tail,
-    Avx2CtlTailPlan,
+    avx2_align32_advance, avx2_ctl_tail_plan, hdr_tail_window, hdr_tail_window_32, merge_range_pair, pack_secure_req_native, pack_secure_resp_native, range_dec_shift32, range_dec_shift64, range_ows_span_clean,
+    range_pair_shift, range_tail_shift, shift_range_tail, Avx2CtlTailPlan, MAX_SECURE_NATIVE_TOTAL,
 };
-#[cfg(all(target_arch = "x86_64", any(feature = "simd-tier-override", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl")))))]
-use super::{pack_secure_req_native, pack_secure_resp_native, MAX_SECURE_NATIVE_TOTAL};
-#[cfg(all(target_arch = "x86_64", any(feature = "simd-tier-override", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl")))))]
+#[cfg(target_arch = "x86_64")]
 use crate::span::Span;
 
 /// Proves that `range_tail_shift` and `shift_range_tail` keep shift counts strictly `< 32`
@@ -322,7 +320,7 @@ fn kani_avx2_blank_search_align32_bounds() {
 
 /// Proves that `pack_secure_req_native` and the unpacker in `span::try_secure_req_native`
 /// round-trip losslessly with zero bit-field overflow for all lengths up to `MAX_SECURE_NATIVE_TOTAL`.
-#[cfg(all(target_arch = "x86_64", any(feature = "simd-tier-override", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl")))))]
+#[cfg(target_arch = "x86_64")]
 #[kani::proof]
 fn kani_pack_secure_req_native_roundtrip() {
     let total: usize = kani::any();
@@ -351,7 +349,7 @@ fn kani_pack_secure_req_native_roundtrip() {
 
 /// Proves that `pack_secure_resp_native` and the unpacker in `span::try_secure_resp_native`
 /// round-trip losslessly with zero bit-field overflow for all lengths up to `MAX_SECURE_NATIVE_TOTAL`.
-#[cfg(all(target_arch = "x86_64", any(feature = "simd-tier-override", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl")))))]
+#[cfg(target_arch = "x86_64")]
 #[kani::proof]
 fn kani_pack_secure_resp_native_roundtrip() {
     let total: usize = kani::any();
@@ -550,6 +548,13 @@ fn kani_avx512_path_scan_and_nibble_lut_bounds() {
             assert!(next_pos + 32 <= total);
         }
     }
+
+    // Masked tail load in `parse_request_line_masks_long` when `0 < total - bs < 64`.
+    let bs: usize = kani::any();
+    kani::assume(bs < total && total - bs < 64);
+    let rem = total - bs;
+    let keep = (1u64 << rem) - 1;
+    assert!(rem < 64 && keep != 0 && keep.count_ones() as usize == rem);
 }
 
 /// Proves 64-byte chunk/tail load window and percent-encoding offset bounds for x86_64

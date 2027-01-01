@@ -99,8 +99,7 @@ const fn build_static_blob() -> [u8; STATIC_BLOB_LEN + FIELD_BLOCK_INLINE_PAD] {
 }
 #[repr(C, align(64))]
 struct AlignedStaticBlob([u8; STATIC_BLOB_LEN + FIELD_BLOCK_INLINE_PAD]);
-const STATIC_BLOB_CONST: &AlignedStaticBlob = &AlignedStaticBlob(build_static_blob());
-static STATIC_BLOB: AlignedStaticBlob = AlignedStaticBlob(build_static_blob());
+const STATIC_BLOB: &AlignedStaticBlob = &AlignedStaticBlob(build_static_blob());
 const QPACK_STATIC_LEN: usize = STATIC_RAW.len();
 pub(crate) const STATIC_SENSITIVE_MASK: u128 = {
     let (mut m, mut i) = (0u128, 0usize);
@@ -118,7 +117,7 @@ pub const QPACK_STATIC_TABLE: [(&[u8], &[u8]); 99] = {
     while i < 99 {
         let (n, v) = STATIC_RAW[i];
         let (nl, vl) = (n.len(), v.len());
-        t[i] = (STATIC_BLOB_CONST.0.split_at(off).1.split_at(nl).0, STATIC_BLOB_CONST.0.split_at(off + nl).1.split_at(vl).0);
+        t[i] = (STATIC_BLOB.0.split_at(off).1.split_at(nl).0, STATIC_BLOB.0.split_at(off + nl).1.split_at(vl).0);
         off += nl + vl;
         i += 1;
     }
@@ -290,6 +289,9 @@ struct DecodePrefixCache {
     pfx_b1: u8,
     wire_len: u16,
     buf_len: u16,
+    tail_vpos: u16,
+    tail_vstart: u16,
+    tail_name_pflags: u8,
     prov: u64,
     dyn_sig: u128,
     dyn_base: u64,
@@ -298,6 +300,8 @@ struct DecodePrefixCache {
     acc: FastReqAcc,
     req: FastReqCache,
     req_fin: FastReqCache,
+    tail_req_fin: FastReqCache,
+    tail_vals: Option<Box<[TailValEntry]>>,
 }
 impl DecodePrefixCache {
     const EMPTY: Self = Self {
@@ -313,6 +317,9 @@ impl DecodePrefixCache {
         pfx_b1: 0,
         wire_len: 0,
         buf_len: 0,
+        tail_vpos: 0,
+        tail_vstart: 0,
+        tail_name_pflags: 0,
         prov: 0,
         dyn_sig: 0,
         dyn_base: 0,
@@ -321,6 +328,8 @@ impl DecodePrefixCache {
         acc: FastReqAcc::new(),
         req: FAST_REQ_EMPTY,
         req_fin: FAST_REQ_EMPTY,
+        tail_req_fin: FAST_REQ_EMPTY,
+        tail_vals: None,
     };
     #[inline(always)]
     fn matches_static_body(&self, body: &[u8]) -> bool {
@@ -350,7 +359,8 @@ impl DecodePrefixCache {
         let fin_ready = (acc.state & 0x4f) == 0x4f && ((acc.state & (1 << 4)) == 0 || (acc.state & (1 << 5)) != 0) && ((acc.state >> 8) as u8) != 0xff;
         let req_fin_valid = fin_ready && acc.finish(&mut rfin, &[], hdr_len);
         let ric_ok = !is_dyn || (if min_idx == u64::MAX { 0 } else { dyn_base - min_idx } == dyn_ric);
-        (self.valid, self.is_dyn, self.has_cap, self.req_fin_valid, self.ric_ok, self.hdr_len, self.wire_len, self.buf_len) = (true, is_dyn, has_cap, req_fin_valid, ric_ok, hdr_len as u8, pwl as u16, buf_len as u16);
+        (self.valid, self.is_dyn, self.has_cap, self.req_fin_valid, self.ric_ok, self.hdr_len, self.wire_len, self.buf_len, self.tail_vpos) =
+            (true, is_dyn, has_cap, req_fin_valid, ric_ok, hdr_len as u8, pwl as u16, buf_len as u16, 0);
         (self.prov, self.dyn_sig, self.dyn_base, self.dyn_ric, self.min_idx, self.acc, self.req, self.req_fin) = (prov, dyn_sig, dyn_base, dyn_ric, min_idx, acc, req, rfin);
         self.wire[..pwl].copy_from_slice(&body[..pwl]);
         if let Some(fw) = full_wire
@@ -1651,6 +1661,82 @@ struct DecoderBlockedState {
 const MAX_BLOCKED_SECTIONS_PER_STREAM: usize = 8;
 const DEFAULT_MAX_BLOCKED_BYTES_PER_STREAM: usize = 65_536;
 const MAX_DEFAULT_BLOCKED_BYTES: usize = 4 * 1024 * 1024;
+const TAIL_CACHE_SLOTS: usize = 256;
+const TAIL_RAW_MAX: usize = 30;
+const TAIL_DEC_MAX: usize = 32;
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug)]
+struct TailValEntry {
+    lb: u8,
+    dec_len_pchar: u8,
+    raw: [u8; TAIL_RAW_MAX],
+    dec: [u8; TAIL_DEC_MAX],
+}
+impl TailValEntry {
+    const EMPTY: Self = Self { lb: 0, dec_len_pchar: 0, raw: [0; TAIL_RAW_MAX], dec: [0; TAIL_DEC_MAX] };
+}
+#[inline(always)]
+fn tail_val_idx(raw: &[u8]) -> usize {
+    const SEED: u64 = 0x517c_c1b7_2722_0a95;
+    let h = if let (Some(&f8), Some(&l8)) = (raw.first_chunk::<8>(), raw.last_chunk::<8>()) {
+        (u64::from_ne_bytes(f8) ^ u64::from_ne_bytes(l8).rotate_left(19) ^ SEED ^ (raw.len() as u64)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    } else {
+        hash_bytes_wy::<false>(raw, SEED)
+    };
+    ((h >> 32) as usize) & (TAIL_CACHE_SLOTS - 1)
+}
+#[inline(always)]
+fn tail_val_lookup<'a>(table: &'a [TailValEntry], idx0: usize, lb: u8, raw: &[u8]) -> Option<(&'a TailValEntry, usize, bool)> {
+    let rl = raw.len();
+    for p in 0..4 {
+        let e = &table[(idx0 + p) & (TAIL_CACHE_SLOTS - 1)];
+        if e.lb == lb && eq_bytes_fast(&e.raw[..rl], raw) {
+            return Some((e, (e.dec_len_pchar & 0x7f) as usize, (e.dec_len_pchar & 0x80) != 0));
+        }
+    }
+    None
+}
+#[cold]
+#[inline(never)]
+fn tail_val_insert(slot: &mut Option<Box<[TailValEntry]>>, idx0: usize, lb: u8, raw: &[u8], dec: &[u8], is_pchar: bool) {
+    let table = slot.get_or_insert_with(|| crate::alloc_boxed_slice_cold(TailValEntry::EMPTY, TAIL_CACHE_SLOTS));
+    let mut dst = (idx0 + ((raw.first().copied().unwrap_or(0) as usize) & 3)) & (TAIL_CACHE_SLOTS - 1);
+    for p in 0..4 {
+        let i = (idx0 + p) & (TAIL_CACHE_SLOTS - 1);
+        if table[i].lb == 0 {
+            dst = i;
+            break;
+        }
+    }
+    let e = &mut table[dst];
+    (e.lb, e.dec_len_pchar) = (lb, (dec.len() as u8) | (u8::from(is_pchar) << 7));
+    e.raw[..raw.len()].copy_from_slice(raw);
+    e.dec[..dec.len()].copy_from_slice(dec);
+}
+#[inline(always)]
+fn literal_val_pos_fast(cur: &[u8]) -> Option<usize> {
+    let b = *cur.first()?;
+    if (b & 0xf0) == 0x50 || (b & 0xf0) == 0x40 {
+        if (b & 0x0f) < 0x0f {
+            Some(1)
+        } else if cur.len() > 1 && cur[1] < 0x80 {
+            Some(2)
+        } else {
+            None
+        }
+    } else if (b & 0xf0) == 0x20 {
+        let n0 = (b & 0x07) as usize;
+        if n0 < 7 {
+            Some(1 + n0)
+        } else if cur.len() > 1 && cur[1] < 0x80 {
+            Some(9 + (cur[1] as usize))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
 #[doc = "RFC 9204 QPACK decoder with dynamic table (starting at capacity 0), O(1) blocked-stream wakeup, and bomb guards."]
 #[derive(Clone, Debug)]
 pub struct QpackDecoder {
@@ -2258,6 +2344,46 @@ impl QpackDecoder {
                 && max_field_section_size >= 8 * MAX_STATIC_FAST_ENTRY_SIZE
             {
                 return Some(0);
+            } else if max_field_section_size >= FAST_STATIC_MIN_BUDGET
+                && let Some((fast, parts)) = scratch.fast_and_block_inline_opt(false)
+                && fast.pfx.valid
+                && let tv = fast.pfx.tail_vpos as usize
+                && tv != 0
+                && len > 2 + tv
+            {
+                let body = &block[2..];
+                let lb = body[tv];
+                let raw_len = (lb & 0x7f) as usize;
+                let hdr_match = if fast.pfx.is_dyn { fast.pfx.pfx_len == 2 && block[0] == fast.pfx.pfx_b0 && block[1] == fast.pfx.pfx_b1 && fast.pfx.dyn_sig == self.dynamic.sig() } else { (block[0] | block[1]) == 0 };
+                if hdr_match
+                    && raw_len.wrapping_sub(1) < TAIL_RAW_MAX
+                    && tv + 1 + raw_len == body.len()
+                    && FastCacheMeta::eq_wire_eqlen(&body[..tv], &fast.pfx.wire[..tv])
+                    && let raw_v = &body[tv + 1..]
+                    && let Some(tv_table) = fast.pfx.tail_vals.as_deref()
+                    && let Some((entry, vlen, is_pchar)) = tail_val_lookup(tv_table, tail_val_idx(raw_v), lb, raw_v)
+                {
+                    let hl = fast.pfx.hdr_len as usize + 1;
+                    let vstart = fast.pfx.tail_vstart as usize;
+                    let new_bpos = vstart + vlen;
+                    if vstart <= FIELD_BLOCK_INLINE_BUF - TAIL_DEC_MAX && new_bpos + hl * QPACK_ENTRY_OVERHEAD <= max_field_section_size {
+                        parts.buf[vstart..vstart + TAIL_DEC_MAX].copy_from_slice(&entry.dec);
+                        parts.headers[hl - 1].value.len = vlen as u32;
+                        let mut prov = fast.pfx.prov;
+                        let pflags = fast.pfx.tail_name_pflags | 0x02 | (u8::from(is_pchar) << 3);
+                        merge_prov16(&mut prov, pack_prov(pflags), hl - 1);
+                        (*parts.buf_len, *parts.hdr_len, *parts.prov_packed) = (new_bpos, hl, prov);
+                        let mut req = fast.pfx.tail_req_fin;
+                        req.max_val_bound = req.max_val_bound.max(vlen as u16);
+                        fast.req = req;
+                        fast.last_wire_len = INVALID_WIRE_LEN;
+                        let (has_cap, out_ric) = (fast.pfx.has_cap, if fast.pfx.is_dyn { fast.pfx.dyn_ric } else { 0 });
+                        scratch.block_prov = unpack_prov16(prov);
+                        scratch.set_fast_meta(0, 0, hl as u8, true, has_cap);
+                        scratch.inline_ni_mask = 0;
+                        return Some(out_ric);
+                    }
+                }
             }
         }
         None
@@ -2786,10 +2912,124 @@ impl QpackDecoder {
         (*parts.buf_len, *parts.hdr_len, *parts.prov_packed) = (buf_len, hdr_i, prov);
         Ok((section_size, acc.finish(req, &parts.buf[..buf_len], hdr_i)))
     }
+    #[inline(always)]
+    fn try_decode_tail_val_fast<const IS_DYN: bool>(&mut self, tail: &[u8], scratch: &mut QpackScratch, max_field_section_size: usize) -> Result<Option<u64>, H3Error> {
+        let Some((fast, parts)) = scratch.fast_and_block_inline_opt(false) else {
+            return Ok(None);
+        };
+        let tv = fast.pfx.tail_vpos as usize;
+        if tv == 0 || tv >= tail.len() {
+            return Ok(None);
+        }
+        let lb = tail[tv];
+        let raw_len = (lb & 0x7f) as usize;
+        if raw_len >= 127 || tv + 1 + raw_len != tail.len() {
+            return Ok(None);
+        }
+        let pwl = fast.pfx.wire_len as usize;
+        if tv > pwl && !eq_bytes_fast(&tail[pwl..tv], &fast.pfx.wire[pwl..tv]) {
+            return Ok(None);
+        }
+        let raw_v = &tail[tv + 1..];
+        let hl = fast.pfx.hdr_len as usize + 1;
+        let vstart = fast.pfx.tail_vstart as usize;
+        let can_cache = raw_len.wrapping_sub(1) < TAIL_RAW_MAX;
+        let tail_idx = if can_cache { tail_val_idx(raw_v) } else { 0 };
+        if can_cache
+            && let Some(tv_table) = fast.pfx.tail_vals.as_deref()
+            && let Some((entry, vlen, is_pchar)) = tail_val_lookup(tv_table, tail_idx, lb, raw_v)
+        {
+            let new_bpos = vstart + vlen;
+            if vstart <= FIELD_BLOCK_INLINE_BUF - TAIL_DEC_MAX && new_bpos + hl * QPACK_ENTRY_OVERHEAD <= max_field_section_size {
+                parts.buf[vstart..vstart + TAIL_DEC_MAX].copy_from_slice(&entry.dec);
+                parts.headers[hl - 1].value.len = vlen as u32;
+                let mut prov = fast.pfx.prov;
+                let pflags = fast.pfx.tail_name_pflags | 0x02 | (u8::from(is_pchar) << 3);
+                merge_prov16(&mut prov, pack_prov(pflags), hl - 1);
+                (*parts.buf_len, *parts.hdr_len, *parts.prov_packed) = (new_bpos, hl, prov);
+                let mut req = fast.pfx.tail_req_fin;
+                req.max_val_bound = req.max_val_bound.max(vlen as u16);
+                fast.req = req;
+                fast.last_wire_len = INVALID_WIRE_LEN;
+                let (has_cap, out_ric) = (fast.pfx.has_cap, if IS_DYN { fast.pfx.dyn_ric } else { 0 });
+                scratch.block_prov = unpack_prov16(prov);
+                scratch.set_fast_meta(0, 0, hl as u8, true, has_cap);
+                scratch.inline_ni_mask = 0;
+                return Ok(Some(out_ric));
+            }
+            return Ok(None);
+        }
+        self.try_decode_tail_val_miss::<IS_DYN>(raw_v, (lb, can_cache, tail_idx), (hl, vstart), scratch, max_field_section_size)
+    }
+    #[cold]
+    #[inline(never)]
+    fn try_decode_tail_val_miss<const IS_DYN: bool>(
+        &mut self, raw_v: &[u8], (lb, can_cache, tail_idx): (u8, bool, usize), (hl, vstart): (usize, usize), scratch: &mut QpackScratch, max_field_section_size: usize,
+    ) -> Result<Option<u64>, H3Error> {
+        let Some((fast, parts)) = scratch.fast_and_block_inline_opt(false) else {
+            return Ok(None);
+        };
+        let Some((vlen, vrf)) = Self::decode_str_into::<false>(raw_v, (lb & 0x80) != 0, parts.buf, vstart)? else {
+            return Ok(None);
+        };
+        let new_bpos = vstart + vlen;
+        if new_bpos > FIELD_BLOCK_INLINE_BUF || new_bpos + hl * QPACK_ENTRY_OVERHEAD > max_field_section_size {
+            return Ok(None);
+        }
+        let val_slice = &parts.buf[vstart..new_bpos];
+        let vflags = Self::enrich_val_flags(val_slice, vrf, SM_KIND_REG);
+        if (vflags & HF_VAL as u16) == 0 {
+            return Ok(None);
+        }
+        let is_pchar = (vflags & HF_PCHAR as u16) != 0;
+        if can_cache && vlen <= TAIL_DEC_MAX {
+            tail_val_insert(&mut fast.pfx.tail_vals, tail_idx, lb, raw_v, val_slice, is_pchar);
+        }
+        parts.headers[hl - 1].value.len = vlen as u32;
+        let mut prov = fast.pfx.prov;
+        let pflags = fast.pfx.tail_name_pflags | 0x02 | (u8::from(is_pchar) << 3);
+        merge_prov16(&mut prov, pack_prov(pflags), hl - 1);
+        (*parts.buf_len, *parts.hdr_len, *parts.prov_packed) = (new_bpos, hl, prov);
+        let mut req = fast.pfx.tail_req_fin;
+        req.max_val_bound = req.max_val_bound.max(vlen as u16);
+        fast.req = req;
+        fast.last_wire_len = INVALID_WIRE_LEN;
+        let (has_cap, out_ric) = (fast.pfx.has_cap, if IS_DYN { fast.pfx.dyn_ric } else { 0 });
+        scratch.block_prov = unpack_prov16(prov);
+        scratch.set_fast_meta(0, 0, hl as u8, true, has_cap);
+        scratch.inline_ni_mask = 0;
+        Ok(Some(out_ric))
+    }
+    #[inline]
+    fn arm_tail_val_prefix(fast: &mut FastCacheMeta, tail: &[u8], hdr: SpanHeader, pflags: u8, ric_ok_after: bool) {
+        let pwl = fast.pfx.wire_len as usize;
+        let cur = &tail[pwl..];
+        if ric_ok_after
+            && fast.pfx.req_fin_valid
+            && let Some(vpos) = literal_val_pos_fast(cur)
+            && let tv = pwl + vpos
+            && tv < tail.len()
+            && tv <= SEC_WIRE_MAX
+            && (tail[tv] & 0x7f) < 127
+            && tv + 1 + ((tail[tv] & 0x7f) as usize) == tail.len()
+            && (hdr.value.off as usize) <= FIELD_BLOCK_INLINE_BUF - TAIL_DEC_MAX
+        {
+            fast.pfx.wire[pwl..tv].copy_from_slice(&tail[pwl..tv]);
+            fast.pfx.tail_vpos = tv as u16;
+            fast.pfx.tail_vstart = hdr.value.off as u16;
+            fast.pfx.tail_name_pflags = pflags & 0b0101;
+            let mut treq = fast.pfx.req_fin;
+            treq.max_name_len = treq.max_name_len.max(hdr.name.len.min(u16::MAX as u32) as u16);
+            fast.pfx.tail_req_fin = treq;
+        }
+    }
     #[inline]
     fn decode_template_hit<const IS_DYN: bool>(
         &mut self, tail: &[u8], full_wire: Option<&[u8]>, (sig, base, ric): (u128, u64, u64), scratch: &mut QpackScratch, max_field_section_size: usize,
     ) -> Result<Option<u64>, H3Error> {
+        if let Some(ric_out) = self.try_decode_tail_val_fast::<IS_DYN>(tail, scratch, max_field_section_size)? {
+            return Ok(Some(ric_out));
+        }
         if let Some(cache) = self.field_cache.as_deref_mut()
             && let Some((fast, mut parts)) = scratch.fast_and_block_inline_opt(false)
         {
@@ -2821,6 +3061,9 @@ impl QpackDecoder {
                     req.max_name_len = req.max_name_len.max(hdr.name.len.min(u16::MAX as u32) as u16);
                     req.max_val_bound = req.max_val_bound.max(hdr.value.len.min(u16::MAX as u32) as u16);
                     fast.req = req;
+                    if fast.pfx.tail_vpos == 0 {
+                        Self::arm_tail_val_prefix(fast, tail, hdr, pflags, true);
+                    }
                     true
                 } else {
                     let mut acc = fast.pfx.acc;
@@ -2870,6 +3113,24 @@ impl QpackDecoder {
         }
         if pos == tail.len() {
             let (_, valid) = Self::finalize_inline_parts::<IS_DYN>((base, ric, min_idx), (buf_len, hdr_i, prov), &mut parts, &mut fast.req, acc, max_field_section_size).inspect_err(|_| fast.pfx.valid = false)?;
+            if ni_mask == 0 && hdr_i <= INLINE_PROV16_MAX_HDRS && hdr_i == fast.pfx.hdr_len as usize + 1 && !has_cap && valid && acc.state == fast.pfx.acc.state {
+                let last_hdr = parts.headers[hdr_i - 1];
+                let pflags = ((prov >> (hdr_i - 1)) & 1) as u8 | ((((prov >> (16 + hdr_i - 1)) & 1) as u8) << 1) | ((((prov >> (32 + hdr_i - 1)) & 1) as u8) << 2) | ((((prov >> (48 + hdr_i - 1)) & 1) as u8) << 3);
+                if (pflags & 0b0111) == 0b0111 {
+                    let ric_ok_after = !IS_DYN || (if min_idx == u64::MAX { 0 } else { base - min_idx } == ric);
+                    Self::arm_tail_val_prefix(fast, tail, last_hdr, pflags, ric_ok_after);
+                    let tv = fast.pfx.tail_vpos as usize;
+                    if tv > 0 {
+                        let lb = tail[tv];
+                        let raw_v = &tail[tv + 1..];
+                        let val_slice = last_hdr.value.as_slice(parts.buf);
+                        if raw_v.len().wrapping_sub(1) < TAIL_RAW_MAX && val_slice.len() <= TAIL_DEC_MAX {
+                            let idx0 = tail_val_idx(raw_v);
+                            tail_val_insert(&mut fast.pfx.tail_vals, idx0, lb, raw_v, val_slice, (pflags & 0x08) != 0);
+                        }
+                    }
+                }
+            }
             fast.last_wire_len = INVALID_WIRE_LEN;
             scratch.block_prov = unpack_prov16(prov);
             scratch.set_fast_meta(0, 0, hdr_i as u8, valid, has_cap);

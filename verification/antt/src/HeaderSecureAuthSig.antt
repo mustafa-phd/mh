@@ -70,11 +70,6 @@ content_range_span_bounded first last complete_len hfl hlc = (omega, omega)
 abbrev pub chips_partitioned_valid : Bool → Bool → Bool
 chips_partitioned_valid is_partitioned is_secure =
   not is_partitioned || is_secure
-  where
-    infixl 30 ◌||◌
-    ◌||◌ : Bool → Bool → Bool
-    true || _ = true
-    false || b = b
 
 abbrev pub host_prefix_valid : Bool → Bool → Bool → Bool
 host_prefix_valid is_secure has_domain is_root_path =

@@ -1019,16 +1019,16 @@ fn pick_best_from<'b>(scores: &[(u16, u16)], mut raw_at: impl FnMut(usize) -> &'
 trait BucketIndex {
     fn for_each_cand(&self, hash: impl FnOnce(u64) -> usize, scores: &mut [(u16, u16)], f: impl FnMut(usize, &mut (u16, u16)));
 }
-struct CandBuckets {
-    head: [u8; 32],
-    next: [u8; 32],
+struct CandBuckets<const N: usize = 32> {
+    head: [u8; N],
+    next: [u8; N],
     seed: u64,
     indexed: bool,
 }
-impl CandBuckets {
+impl<const N: usize> CandBuckets<N> {
     #[inline(always)]
     const fn empty() -> Self {
-        Self { head: [0xFF; 32], next: [0xFF; 32], seed: 0, indexed: false }
+        Self { head: [0xFF; N], next: [0xFF; N], seed: 0, indexed: false }
     }
     #[inline(always)]
     fn build_n(len: usize, mut hash: impl FnMut(usize, u64) -> usize) -> Self {
@@ -1036,20 +1036,20 @@ impl CandBuckets {
             return Self::empty();
         }
         let seed = marbhttp_header_secure::_swar::next_intmap_seed();
-        let mut b = Self { head: [0xFF; 32], next: [0xFF; 32], seed, indexed: true };
+        let mut b = Self { head: [0xFF; N], next: [0xFF; N], seed, indexed: true };
         for i in 0..len {
-            let slot = hash(i, seed) & 31;
+            let slot = hash(i, seed) & (N - 1);
             b.next[i] = b.head[slot];
             b.head[slot] = i as u8;
         }
         b
     }
 }
-impl BucketIndex for CandBuckets {
+impl<const N: usize> BucketIndex for CandBuckets<N> {
     #[inline(always)]
     fn for_each_cand(&self, hash: impl FnOnce(u64) -> usize, scores: &mut [(u16, u16)], mut f: impl FnMut(usize, &mut (u16, u16))) {
         if self.indexed {
-            let mut cur = self.head[hash(self.seed) & 31];
+            let mut cur = self.head[hash(self.seed) & (N - 1)];
             while cur != 0xFF {
                 let i = cur as usize;
                 cur = self.next[i];
@@ -1283,7 +1283,7 @@ fn negotiate_chunk_into<'b, 'r, const CAP: usize, O: NegotiateOps<'b, 'r>, I: It
         return;
     }
     let (ps, os, ss) = (&parsed[..n], &orig[..n], &mut scores[..n]);
-    let idx = if ps.len() <= 8 { CandBuckets::empty() } else { CandBuckets::build_n(ps.len(), |i, seed| O::hash_cand(&ps[i], seed)) };
+    let idx = if ps.len() <= 8 { CandBuckets::<CAP>::empty() } else { CandBuckets::<CAP>::build_n(ps.len(), |i, seed| O::hash_cand(&ps[i], seed)) };
     for item in ranges_iter {
         O::score_range(&item, ps, &idx, ss);
     }
@@ -1300,6 +1300,9 @@ fn negotiate_single_chunk<'b, 'r, const CAP: usize, O: NegotiateOps<'b, 'r>, I: 
 fn negotiate_core_large<'b, 'r, O: NegotiateOps<'b, 'r>, I: Iterator<Item = O::Range> + Clone>(offered: &[&'b [u8]], ranges_iter: I) -> Option<&'b [u8]> {
     if offered.len() <= 32 {
         return negotiate_single_chunk::<32, O, I>(offered, ranges_iter);
+    }
+    if offered.len() <= 64 {
+        return negotiate_single_chunk::<64, O, I>(offered, ranges_iter);
     }
     #[cfg(feature = "alloc")]
     {

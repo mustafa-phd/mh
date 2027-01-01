@@ -83,8 +83,9 @@ if [ "${STRICT_KANI:-0}" = "1" ]; then
     run_step bash scripts/verify_guardrails.sh --verify-kani
 elif cargo kani --version >/dev/null 2>&1; then
     run_step cargo kani -p bench
+    run_step cargo kani -p marbhttp-header
 else
-    printf '[pre-push] SKIP: cargo kani -p bench (cargo-kani not installed; install via `cargo install --locked kani-verifier && cargo kani setup`, or set STRICT_KANI=1 to enforce)\n'
+    printf '[pre-push] SKIP: cargo kani -p bench && cargo kani -p marbhttp-header (cargo-kani not installed; install via `cargo install --locked kani-verifier && cargo kani setup`, or set STRICT_KANI=1 to enforce)\n'
 fi
 missing_quiche_tools=""
 for tool in cmake clang perl go; do

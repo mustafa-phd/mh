@@ -682,6 +682,22 @@ fn index_vary_headers(fields: &[&[u8]], len_mask: u64, first_mask: u32, slot_map
     }
     multi_mask
 }
+#[cfg(feature = "alloc")]
+#[inline]
+fn index_vary_headers_masked(
+    fields: &[&[u8]], len_mask: u64, first_mask: u32, slot_map: Option<&[u8; VARY_SLOT_MAP_LEN]>, headers: &[(&[u8], &[u8])], first_idx: &mut [u32; MAX_VARY_FIELDS], match_masks: &mut [u64; MAX_VARY_FIELDS],
+) -> u16 {
+    let mut multi_mask = 0u16;
+    for (hdr_i, &(name, _)) in headers.iter().enumerate() {
+        if let Some(k) = match_vary_field_slot(name, fields.len(), len_mask, first_mask, slot_map, |i| fields[i]) {
+            record_vary_hit(first_idx, &mut multi_mask, k, hdr_i);
+            if hdr_i < 64 {
+                match_masks[k] |= 1u64 << hdr_i;
+            }
+        }
+    }
+    multi_mask
+}
 
 #[inline]
 fn find_single_vary_header(field: &[u8], headers: &[(&[u8], &[u8])]) -> (usize, bool) {
@@ -1380,6 +1396,25 @@ fn push_normalized_single_bounded(buf: &mut Vec<u8>, trimmed: &[u8], max_buf_len
 
 #[cfg(feature = "alloc")]
 #[inline]
+fn push_normalized_multi_masked(buf: &mut Vec<u8>, mut mask: u64, headers: &[(&[u8], &[u8])], max_buf_len: usize) -> Option<ByteRange> {
+    let off = buf.len();
+    let mut first = true;
+    while mask != 0 {
+        let idx = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        if !first {
+            if buf.len().checked_add(2)? > max_buf_len {
+                return None;
+            }
+            buf.extend_from_slice(b", ");
+        }
+        first = false;
+        push_normalized_single_bounded(buf, trim_ows(headers[idx].1), max_buf_len)?;
+    }
+    Some(ByteRange { off: off as u32, len: (buf.len() - off) as u32 })
+}
+#[cfg(feature = "alloc")]
+#[inline]
 fn push_normalized_multi_bounded(buf: &mut Vec<u8>, field_name: &[u8], headers: &[(&[u8], &[u8])], max_buf_len: usize) -> Option<ByteRange> {
     let off = buf.len();
     let mut first = true;
@@ -1432,6 +1467,7 @@ fn pack_policy_arena(meta: CachePolicyMeta, method_bytes: &[u8], uri_bytes: &[u8
     }
 
     let mut first_idx = [u32::MAX; MAX_VARY_FIELDS];
+    let mut match_masks = [0u64; MAX_VARY_FIELDS];
     let mut trimmed_vals: [&[u8]; MAX_VARY_FIELDS] = [b""; MAX_VARY_FIELDS];
     let mut multi_mask = 0u16;
     let mut slot_map_buf = [0u8; VARY_SLOT_MAP_LEN];
@@ -1445,7 +1481,11 @@ fn pack_policy_arena(meta: CachePolicyMeta, method_bytes: &[u8], uri_bytes: &[u8
             } else {
                 None
             };
-            multi_mask = index_vary_headers(fields, len_mask, first_mask, sm, req_headers, &mut first_idx);
+            multi_mask = if req_headers.len() <= 64 {
+                index_vary_headers_masked(fields, len_mask, first_mask, sm, req_headers, &mut first_idx, &mut match_masks)
+            } else {
+                index_vary_headers(fields, len_mask, first_mask, sm, req_headers, &mut first_idx)
+            };
             let mut est = base_total;
             for (k, &field) in fields.iter().enumerate() {
                 est = est.saturating_add(field.len());
@@ -1504,6 +1544,8 @@ fn pack_policy_arena(meta: CachePolicyMeta, method_bytes: &[u8], uri_bytes: &[u8
                     RANGE_NONE
                 } else if (multi_mask & (1u16 << k)) == 0 {
                     push_normalized_single_bounded(&mut buf, trimmed_vals[k], max_buf_len)?
+                } else if req_headers.len() <= 64 {
+                    push_normalized_multi_masked(&mut buf, match_masks[k], req_headers, max_buf_len)?
                 } else {
                     push_normalized_multi_bounded(&mut buf, field, &req_headers[first_idx[k] as usize..], max_buf_len)?
                 };

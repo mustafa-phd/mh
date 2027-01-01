@@ -12,7 +12,7 @@ Variants:
   go-v2        the Go port as it passed the judge: an idiomatic net/http rewrite with the same brief as port B
   go           the Go port after one performance round: compressors reused with sync.Pool
   go-gogc      same binary as go, with GOGC=400 (the GC runs when the heap grows 400% instead of 100%)
-  rattle       the Rattle port, std only (rattle build --unproved -O3)
+  rattle       the Rattle port, std only (verified `rattle build -O3` by default; pass `--allow-unproved` to opt into `--unproved`)
   rattle-src-rustc     the same source as rattle compiled by rustc, fat LTO, codegen-units 1
   rattle-src-rustc-mi  the same binary with mimalloc preloaded, since Rattle's allocator is modelled on mimalloc
   rust-axum-mi         the same binary as rust-axum with mimalloc preloaded
@@ -320,10 +320,25 @@ def main():
     ap.add_argument("--variants", nargs="*", default=["httpbin_mh"])
     ap.add_argument("--max-load", type=float, default=2.5, help="wait for the load average to drop below this")
     ap.add_argument("--dry", action="store_true")
+    ap.add_argument(
+        "--allow-unproved",
+        action="store_true",
+        default=os.environ.get("ALLOW_UNPROVED", "") == "1",
+        help="explicitly opt in to benchmarking an unproved Rattle binary built with --unproved",
+    )
     ap.add_argument("--out", default=str(OUT))
     args = ap.parse_args()
     if args.dry:
         args.rounds, args.duration, args.rate = 1, 2, 100
+
+    if "rattle" in args.variants and not args.allow_unproved:
+        proof_marker = RATTLE.parent / ".verified-proofs"
+        if not proof_marker.is_file():
+            raise SystemExit(
+                "error: refusing to benchmark `rattle` variant without verified proof marker "
+                f"({proof_marker}); run verified proofs via `bench/rattle-benchmark/tools/proofs.sh` "
+                "or pass --allow-unproved (or ALLOW_UNPROVED=1) to explicitly opt in."
+            )
 
     load = os.getloadavg()
     meta = {
@@ -344,7 +359,11 @@ def main():
             "rust-axum": "opt-level 3, lto thin, codegen-units 1, flate2 default backend (agent's choice)",
             "go-v2": "go build with default flags (GOGC=100, GOMAXPROCS=cores)",
             "go": "go build with default flags (GOGC=100)", "go-gogc": "same binary as go, env GOGC=400",
-            "rattle": "rattle build --unproved -O3, library at O3",
+            "rattle": (
+                "rattle build --unproved -O3, library at O3 (explicit --allow-unproved opt-in)"
+                if args.allow_unproved
+                else "rattle build -O3, library at O3 (verified)"
+            ),
             "rattle-src-rustc": "same source, rustc -C opt-level=3 -C codegen-units=1 -C lto=fat",
             "rattle-src-rustc-mi": "same binary, LD_PRELOAD libmimalloc 3.2.8",
         },

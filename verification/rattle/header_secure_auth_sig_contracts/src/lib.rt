@@ -652,16 +652,6 @@ pub fn classify_auth_scheme_tag(buf: &[u8]) -> u8
     }
 }
 
-/// Validates an RFC 6750 Bearer `b64token` slice (non-empty `token68`),
-/// matching `marbhttp-header-secure/src/auth.rs::Credentials`.
-#[total]
-pub fn validate_bearer_token_slice(buf: &[u8]) -> bool
-    ensures exact { result ≡ specs.is_valid_token68_spec buf.now }
-    ensures empty_rejected { length buf.now ≡ 0 → result ≡ false }
-{
-    is_valid_token68_slice(buf)
-}
-
 /// Constant-time bytewise XOR-OR accumulator over equal-length slices without early exit,
 /// returning `0` iff every byte position matches,
 /// matching `marbhttp-body-secure/src/digest.rs::constant_time_eq`.
@@ -681,21 +671,6 @@ pub fn constant_time_eq_prefix_diff(a: &[u8], b: &[u8]) -> u8
         i += 1;
     }
     diff
-}
-
-/// Constant-time slice equality check verifying equal lengths and zero XOR-OR fold,
-/// matching `marbhttp-body-secure/src/digest.rs::constant_time_eq`.
-#[total]
-pub fn constant_time_eq_slice(a: &[u8], b: &[u8]) -> bool
-    ensures len_mismatch { length a.now ≢ length b.now → result ≡ false }
-    ensures same_len_eq {
-        length a.now ≡ length b.now → result ≡ eqb (specs.xor_or_fold_spec a.now b.now) 0
-    }
-{
-    if a.len() != b.len() {
-        return false;
-    }
-    constant_time_eq_prefix_diff(a, b) == 0
 }
 
 /// Validates RFC 4648 §4 standard Base64 alphabet and trailing `'='` padding positions across
@@ -813,11 +788,9 @@ pub fn count_http_sig_inner_list_components(buf: &[u8]) -> Option<usize>
     let mut i: usize = 1;
     let mut count: usize = 0;
     while i < n {
-        while i < n && buf[i] == 32 {
+        if buf[i] == 32 {
             i += 1;
-        }
-        if i >= n {
-            return None;
+            continue;
         }
         if buf[i] == 41 {
             return Some(count);
@@ -1047,6 +1020,8 @@ pub fn validate_basic_user_no_colon(buf: &[u8]) -> bool
 pub fn basic_encoded_wire_len(user_len: usize, pass_len: usize) -> Option<usize>
     ensures { user_len > 1048576 → result ≡ None }
     ensures { pass_len > 1048576 → result ≡ None }
+    ensures { user_len ≤ 1048576 → pass_len ≤ 1048576 → (user_len + 1 + pass_len) % 3 ≡ 0 → result ≡ Some (6 + ((user_len + 1 + pass_len) / 3) * 4) }
+    ensures { user_len ≤ 1048576 → pass_len ≤ 1048576 → (user_len + 1 + pass_len) % 3 ≢ 0 → result ≡ Some (6 + ((user_len + 1 + pass_len) / 3 + 1) * 4) }
     ensures { (w : ℕ) → result ≡ Some w → (10 ≤ w) × ((w - 6) % 4 ≡ 0) }
 {
     if user_len > 1048576 || pass_len > 1048576 {
@@ -1610,12 +1585,13 @@ pub fn basic_decoded_cred_split(buf: &[u8]) -> Option<(usize, usize)>
     Some((col, n - col - 1))
 }
 
-/// Validates an RFC 7486 HOBA `Authorization: HOBA <token68>` credential payload slice
+/// Validates an RFC 7486 HOBA / RFC 6750 Bearer `token68` credential payload slice
 /// (non-empty RFC 9110 `token68` without control bytes),
 /// matching `marbhttp-header-secure/src/auth.rs::is_valid_token68`.
 #[total]
 pub fn validate_hoba_token_slice(buf: &[u8]) -> bool
-    ensures { length buf.now ≡ 0 → result ≡ false }
+    ensures exact { result ≡ specs.is_valid_token68_spec buf.now }
+    ensures empty_rejected { length buf.now ≡ 0 → result ≡ false }
 {
     is_valid_token68_slice(buf)
 }
@@ -1930,7 +1906,7 @@ pub fn validate_http_sig_component_params(kind: u8, flags: u8) -> bool
 /// used for `created` / `expires` timestamps in `marbhttp-header-secure/src/http_sig.rs::SFV_INT_MAX`.
 #[total]
 pub fn validate_http_sig_sfv_int_abs(abs_val: u64) -> bool
-    ensures { result ≡ true ↔ abs_val ≤ 999_999_999_999_999 }
+    ensures { result ≡ true ↔ abs_val ≤ 999999999999999 }
 {
     abs_val <= 999_999_999_999_999
 }
@@ -2042,6 +2018,8 @@ pub fn http_sig_params_nonce_valid_slice(buf: &[u8]) -> bool
 /// matching `marbhttp-header-secure/src/http_sig.rs::encode_signature_base`.
 #[total]
 pub fn http_sig_component_line_overhead(name_len: usize, val_len: usize, max_line: usize) -> Option<usize>
+    ensures { max_line < 5 → result ≡ None }
+    ensures { 5 ≤ max_line → name_len ≤ max_line - 5 → val_len ≤ max_line - 5 - name_len → result ≡ Some (name_len + val_len + 5) }
     ensures { (tot : ℕ) → result ≡ Some tot → (tot ≡ name_len + val_len + 5) × (tot ≤ max_line) }
 {
     if max_line < 5 {
@@ -2059,6 +2037,7 @@ pub fn http_sig_component_line_overhead(name_len: usize, val_len: usize, max_lin
 /// matching `marbhttp-header-secure/src/http_sig.rs::MAX_COVERED_COMPONENTS`.
 #[total]
 pub fn http_sig_covered_count_accept(current: usize) -> Option<usize>
+    ensures { current < 64 → result ≡ Some (current + 1) }
     ensures { (nx : ℕ) → result ≡ Some nx → (nx ≡ current + 1) × (nx ≤ 64) }
     ensures { current ≥ 64 → result ≡ None }
 {
@@ -2073,11 +2052,128 @@ pub fn http_sig_covered_count_accept(current: usize) -> Option<usize>
 /// `;req` parameter, matching `marbhttp-header-secure/src/http_sig.rs::DerivedComponent`.
 #[total]
 pub fn http_sig_derived_allows_req(derived_tag: u8) -> bool
+    ensures { result ≡ true ↔ (1 ≤ derived_tag) × (derived_tag ≤ 8) }
     ensures { derived_tag ≡ 9 → result ≡ false }
     ensures { derived_tag ≡ 0 → result ≡ false }
     ensures { derived_tag > 9 → result ≡ false }
 {
     derived_tag >= 1 && derived_tag <= 8
 }
+
+/// Validates RFC 8941 §3.3.1 Structured Fields integer magnitude (`|val| <= 999_999_999_999_999`),
+/// matching `marbhttp-header-secure/src/priority.rs::MAX_INT`.
+#[total]
+pub fn sfv_int_magnitude_valid(abs_val: u64) -> bool
+    ensures { abs_val ≤ 999999999999999 → result ≡ true }
+    ensures { 999999999999999 < abs_val → result ≡ false }
+{
+    abs_val <= 999_999_999_999_999
+}
+
+/// Validates RFC 9218 §4 HTTP Priority `urgency` parameter (`0..=7`),
+/// matching `marbhttp-header-secure/src/priority.rs::Item`.
+#[total]
+pub fn priority_urgency_valid(urgency: u8) -> bool
+    ensures { urgency ≤ 7 → result ≡ true }
+    ensures { 7 < urgency → result ≡ false }
+{
+    urgency <= 7
+}
+
+/// Validates RFC 7838 `Alt-Svc` port range (`1..=65535`, rejecting port 0),
+/// matching `marbhttp-header-secure/src/altsvc.rs::parse_alt_authority`.
+#[total]
+pub fn altsvc_port_valid(port: u16) -> bool
+    ensures { port ≡ 0 → result ≡ false }
+    ensures { 1 ≤ port → result ≡ true }
+{
+    port != 0
+}
+
+/// Validates RFC 6455 §4.1 `Sec-WebSocket-Key` base64-encoded 16-byte nonce wire length (`24` bytes),
+/// matching `marbhttp-header-secure/src/websocket.rs::validate_b64_fixed`.
+#[total]
+pub fn websocket_key_b64_len_valid(len: usize) -> bool
+    ensures { len ≡ 24 → result ≡ true }
+    ensures { len ≢ 24 → result ≡ false }
+{
+    len == 24
+}
+
+/// Validates RFC 6455 §4.2.2 `Sec-WebSocket-Accept` base64-encoded 20-byte SHA-1 digest length (`28` bytes),
+/// matching `marbhttp-header-secure/src/websocket.rs::validate_b64_fixed`.
+#[total]
+pub fn websocket_accept_b64_len_valid(len: usize) -> bool
+    ensures { len ≡ 28 → result ≡ true }
+    ensures { len ≢ 28 → result ≡ false }
+{
+    len == 28
+}
+
+/// Validates W3C Trace Context `traceparent` fixed wire length (`55` bytes: `2 + 1 + 32 + 1 + 16 + 1 + 2`),
+/// matching `marbhttp-header-secure/src/trace_context.rs::Traceparent`.
+#[total]
+pub fn traceparent_wire_len_valid(len: usize) -> bool
+    ensures { len ≡ 55 → result ≡ true }
+    ensures { len ≢ 55 → result ≡ false }
+{
+    len == 55
+}
+
+/// Validates W3C Trace Context `tracestate` list member count ceiling (`<= 32`),
+/// matching `marbhttp-header-secure/src/trace_context.rs::MAX_TRACESTATE_MEMBERS`.
+#[total]
+pub fn tracestate_member_admit(count: usize) -> Option<usize>
+    requires { count ≤ 32 }
+    ensures { count ≡ 32 → result ≡ None }
+    ensures { count < 32 → result ≡ Some (count + 1) }
+{
+    if count >= 32 {
+        None
+    } else {
+        Some(count + 1)
+    }
+}
+
+/// Validates RFC 7239 `Forwarded` CIDR prefix length (`<= 32` for IPv4, `<= 128` for IPv6),
+/// matching `marbhttp-header-secure/src/forwarded.rs::Ipv4Cidr` and `marbhttp-header-secure/src/forwarded.rs::Ipv6Cidr`.
+#[total]
+pub fn forwarded_cidr_prefix_valid(is_ipv6: bool, prefix_len: u8) -> bool
+    ensures { is_ipv6 ≡ false → prefix_len ≤ 32 → result ≡ true }
+    ensures { is_ipv6 ≡ false → 32 < prefix_len → result ≡ false }
+    ensures { is_ipv6 ≡ true → prefix_len ≤ 128 → result ≡ true }
+    ensures { is_ipv6 ≡ true → 128 < prefix_len → result ≡ false }
+{
+    if is_ipv6 {
+        prefix_len <= 128
+    } else {
+        prefix_len <= 32
+    }
+}
+
+/// Models RFC 8470 §5.2 `425 Too Early` retry policy: safe methods may always retry after 425,
+/// matching `marbhttp-header-secure/src/early_data.rs::can_retry_after_425`.
+#[total]
+pub fn early_data_retry_allowed(is_safe: bool, is_idempotent: bool, allow_idempotent: bool) -> bool
+    ensures { is_safe ≡ true → result ≡ true }
+    ensures { is_safe ≡ false → allow_idempotent ≡ false → result ≡ false }
+    ensures { is_safe ≡ false → is_idempotent ≡ false → result ≡ false }
+    ensures { is_safe ≡ false → is_idempotent ≡ true → allow_idempotent ≡ true → result ≡ true }
+{
+    is_safe || (is_idempotent && allow_idempotent)
+}
+
+/// Validates W3C Trace Context lowercase hex digit (`'0'..='9' | 'a'..='f'`),
+/// matching `marbhttp-header-secure/src/trace_context.rs::swar_bad_lhex8`.
+#[total]
+pub fn is_trace_lower_hex_byte(b: u8) -> bool
+    ensures { 48 ≤ b → b ≤ 57 → result ≡ true }
+    ensures { 97 ≤ b → b ≤ 102 → result ≡ true }
+    ensures { b < 48 → result ≡ false }
+    ensures { 102 < b → result ≡ false }
+{
+    (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+}
+
 
 

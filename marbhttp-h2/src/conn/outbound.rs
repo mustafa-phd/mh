@@ -963,7 +963,7 @@ impl H2Connection {
 
     /// Zero-copy coalesced multistream `DATA` batch encoder: appends [`FrameSegments`] for each `(stream_id, data, end_stream)` item into `out` without copying payload bytes, respecting `max_frame_size`, send windows, and padding policy.
     ///
-    /// Pair with [`FrameSegments::write_batch_vectored_all`] (under `std`) or [`FrameSegments::for_each_batch_slice`] (`#![no_std]`) to flush all frames in a single vectored write. Returns total wire bytes queued; on error, earlier committed items remain queued in `out`.
+    /// Pair with `FrameSegments::write_batch_vectored_all` (under `std`) or [`FrameSegments::for_each_batch_slice`] (`#![no_std]`) to flush all frames in a single vectored write. Returns total wire bytes queued; on error, earlier committed items remain queued in `out`.
     pub fn send_data_batch_segments<'a>(&mut self, items: &[(u32, &'a [u8], bool)], out: &mut Vec<FrameSegments<'a>>) -> Result<usize, H2Error> {
         if items.is_empty() {
             return Ok(0);

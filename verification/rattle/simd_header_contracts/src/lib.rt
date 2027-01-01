@@ -213,6 +213,9 @@ pub fn avx2_med_header_loads_in_bounds(
     requires { 68 ≤ rem0 }
     requires { rem0 ≤ 96 }
     ensures {
+        result ≡ true ↔ (7 ≤ b0) × (b0 < 62) × (b0 + 4 < b1) × (b1 < 62) × (b1 + 18 ≤ rem0)
+    }
+    ensures {
         7 ≤ b0 → b0 < 62 → b0 + 4 < b1 → b1 < 62 → b1 + 18 ≤ rem0
         → (result ≡ true) × (hs + b0 + 18 < hs + b1 + 18) × (hs + b1 + 18 ≤ total)
     }
@@ -374,4 +377,261 @@ pub fn parse_resume_cursor_valid(phase: u8, pos: usize, hs: usize, ha: usize, to
         false
     }
 }
+
+/// Classifies a single byte in the ARM64 NEON 16B range-mask classifier
+/// (`marbhttp-header/src/simd.rs::range_classify_neon`):
+/// returns `0 = digit ('0'..='9')`, `1 = dash ('-')`, `2 = comma (',')`,
+/// `3 = OWS (' ' | '\t')`, `4 = bad/invalid byte`, proving disjoint classification.
+#[total]
+pub fn neon_range_classify_byte(b: u8) -> u8
+    ensures { result ≤ 4 }
+    ensures { 48 ≤ b → b ≤ 57 → result ≡ 0 }
+    ensures { b ≡ 45 → result ≡ 1 }
+    ensures { b ≡ 44 → result ≡ 2 }
+    ensures { ((b ≡ 32) ⊎ (b ≡ 9)) → result ≡ 3 }
+    ensures { (b < 48 ⊎ 57 < b) → b ≢ 45 → b ≢ 44 → b ≢ 32 → b ≢ 9 → result ≡ 4 }
+{
+    if b >= 48 && b <= 57 {
+        0
+    } else if b == 45 {
+        1
+    } else if b == 44 {
+        2
+    } else if b == 32 || b == 9 {
+        3
+    } else {
+        4
+    }
+}
+
+/// Validates ARM64 NEON `marbhttp-header/src/simd.rs::HeaderIndexNeon` 16B clamped refill window:
+/// given `16 <= he` and `p <= he`, computes `bs = min(p, he - 16)` guaranteeing
+/// `bs + 16 <= he`, `bs <= p`, and lane offset `p - bs <= 16`.
+#[total]
+pub fn neon_header_index_refill_base(p: usize, he: usize) -> usize
+    requires { 16 ≤ he }
+    requires { p ≤ he }
+    ensures { result + 16 ≤ he }
+    ensures { result ≤ p }
+    ensures { p - result ≤ 16 }
+    ensures { p ≤ he - 16 → result ≡ p }
+    ensures { he - 16 < p → result ≡ he - 16 }
+{
+    let max_bs = he - 16;
+    if p <= max_bs {
+        p
+    } else {
+        max_bs
+    }
+}
+
+/// Validates ARM64 NEON `marbhttp-header/src/simd.rs::scan_abs_http_neon` dual-16B host scan
+/// shift and window bounds: given `16 <= len`, `auth_start < len`, and `rem_auth = len - auth_start`:
+/// - `rem_auth < 16`: tail load at `len - 16` with shift `16 - rem_auth < 16` (`avail = rem_auth`).
+/// - `16 <= rem_auth < 32`: second load at `len - 16` with shift `32 - rem_auth` in `1..=16` (`avail = rem_auth`).
+/// - `32 <= rem_auth`: second load at `auth_start + 16` with shift `0` (`avail = 32`).
+///
+/// Returns `(load_off, shift, avail)`.
+#[total]
+pub fn neon_scan_abs_http_window(auth_start: usize, len: usize) -> (usize, usize, usize)
+    requires { 16 ≤ len }
+    requires { auth_start < len }
+    ensures { result.0 + 16 ≤ len }
+    ensures { result.1 ≤ 16 }
+    ensures { 1 ≤ result.2 }
+    ensures { result.2 ≤ 32 }
+    ensures { auth_start + result.2 ≤ len }
+    ensures { len - auth_start < 16 → (result.0 ≡ len - 16) × (result.1 ≡ 16 - (len - auth_start)) × (result.2 ≡ len - auth_start) }
+    ensures { 32 ≤ len - auth_start → (result.0 ≡ auth_start + 16) × (result.1 ≡ 0) × (result.2 ≡ 32) }
+{
+    let rem_auth = len - auth_start;
+    if rem_auth < 16 {
+        (len - 16, 16 - rem_auth, rem_auth)
+    } else if rem_auth < 32 {
+        (len - 16, 32 - rem_auth, rem_auth)
+    } else {
+        (auth_start + 16, 0, 32)
+    }
+}
+
+/// Validates x86_64 AVX-512 64B `marbhttp-header/src/simd.rs::nibble_lut_bad_512_mask`
+/// prefix-masking shift for `path_scan_avx512_64`: given `1 <= o < 64`, `o` is strictly `< 64`
+/// so `(1u64 << o) - 1` never overflows `u64`, and `pos + o < total` when `pos + 64 <= total`.
+#[total]
+pub fn avx512_nibble_prefix_mask_safe(pos: usize, o: usize, total: usize) -> bool
+    requires { pos + 64 ≤ total }
+    ensures { result ≡ true ↔ (1 ≤ o) × (o < 64) }
+    ensures { result ≡ true → pos + o < total }
+{
+    o >= 1 && o < 64
+}
+
+/// Validates x86_64 AVX-512 64B `marbhttp-header/src/simd.rs::path_scan_avx512_64` main loop
+/// stride and AVX2 32B fallback dispatch (`64B` while `pos + 64 <= total`, then `32B` if `pos + 32 <= total`).
+/// Returns the next stride (`64`, `32`, or `0` for scalar tail).
+#[total]
+pub fn avx512_path_scan_stride(pos: usize, total: usize) -> usize
+    requires { pos ≤ total }
+    ensures { total - pos ≥ 64 → (result ≡ 64) × (pos + 64 ≤ total) }
+    ensures { 32 ≤ total - pos → total - pos < 64 → (result ≡ 32) × (pos + 32 ≤ total) }
+    ensures { total - pos < 32 → result ≡ 0 }
+{
+    let rem = total - pos;
+    if rem >= 64 {
+        64
+    } else if rem >= 32 {
+        32
+    } else {
+        0
+    }
+}
+
+/// Validates x86_64 AVX-512 64B `marbhttp-header/src/simd.rs::scan_uri_pq_avx512` 64-byte chunk
+/// loop & clamped tail offset: given `64 <= len` and `off <= len`, computes safe 64B load base
+/// `min(off, len - 64)` and proves any `'?'` hit at `tz < 64` lands strictly within `len`.
+#[total]
+pub fn avx512_scan_uri_pq_query_pos(off: usize, tz: usize, len: usize) -> usize
+    requires { 64 ≤ len }
+    requires { off + 64 ≤ len }
+    requires { tz < 64 }
+    ensures { result ≡ off + tz }
+    ensures { result < len }
+    ensures { result + 1 ≤ len }
+{
+    off + tz
+}
+
+/// Validates x86_64 AVX-512 64B `marbhttp-header/src/simd.rs::HeaderIndexAvx512` refill &
+/// 128B/64B unrolled `eol_refill_avx512` base offset: given `64 <= he` and `p <= he`,
+/// computes `bs = min(p, he - 64)` guaranteeing `bs + 64 <= he`, `bs <= p`, and `p - bs <= 64`.
+#[total]
+pub fn avx512_header_index_refill_base(p: usize, he: usize) -> usize
+    requires { 64 ≤ he }
+    requires { p ≤ he }
+    ensures { result + 64 ≤ he }
+    ensures { result ≤ p }
+    ensures { p - result ≤ 64 }
+    ensures { p ≤ he - 64 → result ≡ p }
+    ensures { he - 64 < p → result ≡ he - 64 }
+{
+    let max_bs = he - 64;
+    if p <= max_bs {
+        p
+    } else {
+        max_bs
+    }
+}
+
+/// Models `marbhttp-header/src/simd.rs::load16_sse2` 16-byte SIMD vector load safety:
+/// given `off + 16 <= len`, the load `[off..off+16)` is strictly in bounds.
+#[total]
+pub fn sse2_load16_in_bounds(off: usize, len: usize) -> bool
+    requires { off ≤ len }
+    ensures { result ≡ true ↔ off + 16 ≤ len }
+    ensures { result ≡ false ↔ len - off < 16 }
+{
+    len - off >= 16
+}
+
+/// Models `marbhttp-header/src/simd.rs::path_scan` AVX2 32-byte chunk stride selection:
+/// returns `32` if `len - pos >= 32`, `16` if `len - pos >= 16`, else `0` (scalar tail).
+#[total]
+pub fn avx2_path_scan_stride(pos: usize, len: usize) -> usize
+    requires { pos ≤ len }
+    ensures { len - pos ≥ 32 → (result ≡ 32) × (pos + 32 ≤ len) }
+    ensures { 16 ≤ len - pos → len - pos < 32 → (result ≡ 16) × (pos + 16 ≤ len) }
+    ensures { len - pos < 16 → result ≡ 0 }
+{
+    let rem = len - pos;
+    if rem >= 32 {
+        32
+    } else if rem >= 16 {
+        16
+    } else {
+        0
+    }
+}
+
+/// Models `marbhttp-header/src/simd.rs::find_colon_or_eol_swar_slice` 8-byte SWAR hit position:
+/// given `off + 8 <= len` and trailing-zero lane index `lane < 8`, `off + lane < len`.
+#[total]
+pub fn swar_hit_offset_in_bounds(off: usize, lane: usize, len: usize) -> usize
+    requires { off + 8 ≤ len }
+    requires { lane < 8 }
+    ensures { result ≡ off + lane }
+    ensures { result < len }
+{
+    off + lane
+}
+
+/// Models `marbhttp-header/src/simd.rs::uninit_headers_from_raw` initialized prefix length:
+/// clamps reported initialized count to buffer capacity `cap`.
+#[total]
+pub fn simd_init_headers_count(written: usize, cap: usize) -> usize
+    ensures { result ≤ cap }
+    ensures { result ≤ written }
+    ensures { written ≤ cap → result ≡ written }
+    ensures { cap < written → result ≡ cap }
+{
+    if written <= cap {
+        written
+    } else {
+        cap
+    }
+}
+
+/// Models `marbhttp-header/src/simd.rs::TCHAR_A_NO_US` underscore-rejection refinement:
+/// returns `true` iff byte is `0x5f` (`'_'`), which strict mode rejects in header names.
+#[total]
+pub fn simd_is_underscore_byte(b: u8) -> bool
+    ensures { b ≡ 95 → result ≡ true }
+    ensures { b ≢ 95 → result ≡ false }
+{
+    b == 95
+}
+
+/// Models `marbhttp-header/src/simd.rs::PCHAR_LO_T` nibble split:
+/// splits byte `b` into low nibble `b % 16` (`< 16`) and high nibble `b / 16` (`< 16`).
+#[total]
+pub fn simd_nibble_lut_indices(b: u8) -> (u8, u8)
+    ensures { result.0 < 16 }
+    ensures { result.1 < 16 }
+    ensures { result.1 * 16 + result.0 ≡ b }
+{
+    (b & 15, b >> 4)
+}
+
+/// Models `marbhttp-header/src/simd.rs::HOST_LO_T` dual-load overlap window for 32-byte AVX2 tail:
+/// given `32 <= len` and `pos <= len`, returns `min(pos, len - 32)` with `result + 32 <= len`.
+#[total]
+pub fn avx2_clamped_tail_base(pos: usize, len: usize) -> usize
+    requires { 32 ≤ len }
+    requires { pos ≤ len }
+    ensures { result + 32 ≤ len }
+    ensures { result ≤ pos }
+    ensures { pos - result ≤ 32 }
+{
+    let max_base = len - 32;
+    if pos <= max_base {
+        pos
+    } else {
+        max_base
+    }
+}
+
+/// Models `marbhttp-header/src/simd.rs::InitBuf` remaining writable capacity check:
+/// given `len <= cap`, returns `Some(len + add)` iff `add <= cap - len`.
+#[total]
+pub fn init_buf_reserve_step(len: usize, add: usize, cap: usize) -> Option<usize>
+    requires { len ≤ cap }
+    ensures { add > cap - len → result ≡ None }
+    ensures { add ≤ cap - len → result ≡ Some (len + add) }
+{
+    if add > cap - len {
+        None
+    } else {
+        Some(len + add)
+    }
+}
+
 

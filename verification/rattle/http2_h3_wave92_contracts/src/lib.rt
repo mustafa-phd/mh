@@ -183,3 +183,191 @@ pub fn h3_goaway_stream_disposition(has_goaway: bool, goaway_id: u64, stream_id:
     }
 }
 
+/// Models RFC 9113 §6.9.1 `WINDOW_UPDATE` increment validation (`1 <= inc <= 0x7fff_ffff`),
+/// matching `marbhttp-h2/src/lifecycle.rs::validate_window_inc`.
+#[total]
+pub fn h2_window_update_inc_valid(inc: u32) -> bool
+    ensures { inc ≡ 0 → result ≡ false }
+    ensures { 2147483647 < inc → result ≡ false }
+    ensures { 1 ≤ inc → inc ≤ 2147483647 → result ≡ true }
+{
+    inc >= 1 && inc <= 2_147_483_647
+}
+
+/// Models RFC 9113 §6.9.1 flow-control window addition overflow guard (`cur + inc <= 0x7fff_ffff`),
+/// matching `marbhttp-h2/src/lifecycle.rs::StreamRecvWindow`.
+#[total]
+pub fn h2_window_add_checked(cur: u32, inc: u32) -> Option<u32>
+    requires { cur ≤ 2147483647 }
+    ensures { inc ≡ 0 → result ≡ None }
+    ensures { 1 ≤ inc → inc > 2147483647 - cur → result ≡ None }
+    ensures { 1 ≤ inc → inc ≤ 2147483647 - cur → result ≡ Some (cur + inc) }
+{
+    if inc == 0 || inc > 2_147_483_647 - cur {
+        None
+    } else {
+        Some(cur + inc)
+    }
+}
+
+/// Models RFC 9113 §6.9 connection & stream outbound send window budget:
+/// returns `min(payload, min(conn_win, stream_win))`.
+#[total]
+pub fn h2_effective_send_budget(payload: u32, conn_win: u32, stream_win: u32) -> u32
+    ensures { result ≤ payload }
+    ensures { result ≤ conn_win }
+    ensures { result ≤ stream_win }
+{
+    let w = if conn_win <= stream_win {
+        conn_win
+    } else {
+        stream_win
+    };
+    if payload <= w {
+        payload
+    } else {
+        w
+    }
+}
+
+/// Models `marbhttp-h2/src/lifecycle.rs::clamp_stream_window_target`:
+/// clamps BDP-computed window target into `[min_win, max_win]`.
+#[total]
+pub fn h2_clamp_window_target(target: u32, min_win: u32, max_win: u32) -> u32
+    requires { min_win ≤ max_win }
+    ensures { min_win ≤ result }
+    ensures { result ≤ max_win }
+    ensures { target < min_win → result ≡ min_win }
+    ensures { max_win < target → result ≡ max_win }
+{
+    if target < min_win {
+        min_win
+    } else if target > max_win {
+        max_win
+    } else {
+        target
+    }
+}
+
+/// Models RFC 9113 §5.1 HTTP/2 stream state transitions on `END_STREAM`:
+/// state `0 = Idle`, `1 = Open`, `2 = HalfClosedLocal`, `3 = HalfClosedRemote`, `4 = Closed`.
+/// Receiving peer `END_STREAM`: `Open(1) -> HalfClosedRemote(3)`, `HalfClosedLocal(2) -> Closed(4)`.
+#[total]
+pub fn h2_stream_recv_end_stream(state: u8) -> Option<u8>
+    requires { state ≤ 4 }
+    ensures { state ≡ 1 → result ≡ Some 3 }
+    ensures { state ≡ 2 → result ≡ Some 4 }
+    ensures { state ≡ 0 → result ≡ None }
+    ensures { state ≡ 3 → result ≡ None }
+    ensures { state ≡ 4 → result ≡ None }
+{
+    if state == 1 {
+        Some(3)
+    } else if state == 2 {
+        Some(4)
+    } else {
+        None
+    }
+}
+
+/// Models RFC 9113 §5.1 HTTP/2 stream state transitions on sending local `END_STREAM`:
+/// `Open(1) -> HalfClosedLocal(2)`, `HalfClosedRemote(3) -> Closed(4)`.
+#[total]
+pub fn h2_stream_send_end_stream(state: u8) -> Option<u8>
+    requires { state ≤ 4 }
+    ensures { state ≡ 1 → result ≡ Some 2 }
+    ensures { state ≡ 3 → result ≡ Some 4 }
+    ensures { state ≡ 0 → result ≡ None }
+    ensures { state ≡ 2 → result ≡ None }
+    ensures { state ≡ 4 → result ≡ None }
+{
+    if state == 1 {
+        Some(2)
+    } else if state == 3 {
+        Some(4)
+    } else {
+        None
+    }
+}
+
+/// Models `marbhttp-h2/src/frame.rs::STREAM_ID_MASK` RFC 9113 §4.1 reserved R-bit masking:
+/// clears bit 31 so decoded stream ID is always `<= 0x7fff_ffff`.
+#[total]
+pub fn h2_mask_stream_id_rbit(raw_be: u32) -> u32
+    ensures { result ≤ 2147483647 }
+{
+    raw_be & 2_147_483_647
+}
+
+/// Models `marbhttp-h2/src/frame.rs::FrameHeader` RFC 9113 §6.5 SETTINGS frame validation:
+/// SETTINGS must have `stream_id == 0`, and payload length must be a multiple of 6 (0 when ACK).
+#[total]
+pub fn h2_settings_frame_valid(stream_id: u32, payload_len: u32, is_ack: bool) -> bool
+    ensures { stream_id ≢ 0 → result ≡ false }
+    ensures { is_ack ≡ true → payload_len ≢ 0 → result ≡ false }
+    ensures { stream_id ≡ 0 → is_ack ≡ true → payload_len ≡ 0 → result ≡ true }
+{
+    if stream_id != 0 {
+        false
+    } else if is_ack {
+        payload_len == 0
+    } else {
+        (payload_len % 6) == 0
+    }
+}
+
+/// Models `marbhttp-h2/src/sched.rs::prio_bucket_of` RFC 9218 priority bucket mapping:
+/// maps `urgency in 0..=7` and `incremental` to bucket `urgency * 2 + (if incremental { 1 } else { 0 })` in `0..=15`.
+#[total]
+pub fn h2_prio_bucket_index(urgency: u8, incremental: bool) -> u8
+    requires { urgency ≤ 7 }
+    ensures { result ≤ 15 }
+    ensures { incremental ≡ false → result ≡ urgency * 2 }
+    ensures { incremental ≡ true → result ≡ urgency * 2 + 1 }
+{
+    if incremental {
+        urgency * 2 + 1
+    } else {
+        urgency * 2
+    }
+}
+
+/// Models `marbhttp-h2/src/webtransport.rs::default_port_for_scheme`:
+/// `0 = http (80)`, `1 = https (443)`, other -> `None`.
+#[total]
+pub fn h2_wt_default_port(scheme_tag: u8) -> Option<u16>
+    ensures { scheme_tag ≡ 0 → result ≡ Some 80 }
+    ensures { scheme_tag ≡ 1 → result ≡ Some 443 }
+    ensures { 1 < scheme_tag → result ≡ None }
+{
+    if scheme_tag == 0 {
+        Some(80)
+    } else if scheme_tag == 1 {
+        Some(443)
+    } else {
+        None
+    }
+}
+
+/// Models `marbhttp-h2/src/conn/inbound.rs::feed_frames_batch_progress` monotonic buffer advance:
+/// after consuming `consumed <= total`, remaining unread bytes are `total - consumed`.
+#[total]
+pub fn h2_batch_remaining_bytes(total: usize, consumed: usize) -> usize
+    requires { consumed ≤ total }
+    ensures { result ≡ total - consumed }
+    ensures { result ≤ total }
+{
+    total - consumed
+}
+
+/// Models `marbhttp-h2/src/conn/outbound.rs::open_reserved_local_slot` server push stream ID parity:
+/// server-initiated streams must be non-zero even IDs (`id >= 2 && id % 2 == 0 && id <= 0x7fff_ffff`).
+#[total]
+pub fn h2_server_push_stream_id_valid(stream_id: u32) -> bool
+    ensures { stream_id ≡ 0 → result ≡ false }
+    ensures { 2147483647 < stream_id → result ≡ false }
+{
+    stream_id >= 2 && stream_id <= 2_147_483_647 && (stream_id & 1) == 0
+}
+
+
