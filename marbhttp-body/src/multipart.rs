@@ -508,6 +508,7 @@ const _: () = assert!(core::mem::size_of::<ConstraintEntry>() <= 32);
 /// Under `std`, the table seed is drawn automatically from `std::collections::hash_map::RandomState`.
 /// In `no_std` + `alloc` deployments without ASLR handling untrusted input, pass a CSPRNG-derived seed via
 /// [`MultipartConstraints::with_seed`] or [`MultipartConstraints::allowlist_with_seed`].
+#[non_exhaustive]
 #[derive(Clone, Debug)]
 pub struct MultipartConstraints {
     names: alloc::vec::Vec<u8>,
@@ -3083,7 +3084,7 @@ impl<P: MultipartPolicy> MultipartDecoder<P> {
 #[cfg(feature = "alloc")]
 #[doc = "Error returned by [`BodyMultipart`] and [`BodyMultipartField`]."]
 #[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BodyMultipartError<E> {
     #[doc = "Underlying [`crate::Body`] error."]
     Body(E),

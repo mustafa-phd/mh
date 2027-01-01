@@ -149,6 +149,7 @@ impl DigestVerifier {
     }
 }
 /// Error returned by [`VerifyDigestBody`].
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum VerifyDigestBodyError<E> {
     /// Underlying [`Body`] error.

@@ -1326,7 +1326,7 @@ pub mod encode {
         pub fn reset(&mut self, framing: Framing) {
             (self.a, self.b, self.state) = Self::init_state(framing);
         }
-        #[inline(always)]
+        #[inline]
         fn frame_inner<'a>(&mut self, payload: &'a [u8], is_final: bool) -> Result<VectoredChunk<'a>, EE> {
             bail_if!(self.is_finished(), EE::AlreadyFinished);
             let frame = match self.kind() {
@@ -1355,7 +1355,7 @@ pub mod encode {
             Ok(frame)
         }
         #[doc = "Writes `data` into `out` according to the active [`Framing`] mode, returning wire bytes written."]
-        #[inline(always)]
+        #[inline]
         pub fn write<S: ByteSink + ?Sized>(&mut self, data: &[u8], out: &mut S) -> Result<usize, EE> {
             bail_if!(self.is_finished(), EE::AlreadyFinished);
             match self.kind() {
@@ -1385,7 +1385,7 @@ pub mod encode {
             }
         }
         #[doc = "Finishes the body (writing `0\\r\\n\\r\\n` for chunked, or checking `Content-Length` completion)."]
-        #[inline(always)]
+        #[inline]
         pub fn finish<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, EE> {
             bail_if!(self.is_finished(), EE::AlreadyFinished);
             let n = match self.kind() {
@@ -1404,7 +1404,7 @@ pub mod encode {
             Ok(n)
         }
         #[doc(hidden)]
-        #[inline(always)]
+        #[inline]
         pub fn finish_with_trailers_with_policy<'a, S: ByteSink + ?Sized, F: FnMut(&P, usize, usize, &[u8], &[u8], bool) -> Result<(), EE>>(
             &mut self, trailers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S, mut check: F,
         ) -> Result<usize, EE> {

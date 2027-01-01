@@ -109,6 +109,7 @@ impl MultipartPolicy for SecureMultipartConfig {
 pub type SecureMultipartDecoder = MultipartDecoder<SecureMultipartConfig>;
 
 #[doc = "Compile-time multipart encoding policy enforcing [`SecureMultipartConfig`] limits on boundaries, parts, headers, and streaming body budgets."]
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SecureMultipartEncodePolicy {
     config: SecureMultipartConfig,

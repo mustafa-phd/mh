@@ -3189,7 +3189,7 @@ fn encode_br_distance(dist: usize) -> (u8, u16, u8) {
     (dcode as u8, extra, nb as u8)
 }
 const NO_DCODE: u8 = u8::MAX;
-#[inline(always)]
+#[inline]
 fn encode_br_distance_with_ring(dist: usize, ins_code: usize, copy_code: usize, last_dist: &mut [usize; 4]) -> (u16, u8, u16, u8) {
     if dist == last_dist[0] {
         if ins_code < 8 && copy_code < 16 {

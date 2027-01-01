@@ -705,6 +705,7 @@ macro_rules! impl_outbound_policy {
 }
 impl_outbound_policy!(SC, |s| (OutboundTrailerLimits::from_config(*s), None));
 #[doc = "Compact, zero-allocation outbound trailer policy combining [`SecureBodyConfig`] with an optional borrowed [`TrailerAllowlist`]."]
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SecureAllowlistEncodePolicy<'a> {
     #[doc = "Underlying secure outbound trailer limits."]
@@ -751,6 +752,7 @@ const _: () = assert!(core::mem::size_of::<ResumableTrailerEncoder<'_, SC>>() <=
 /// Owned-allowlist compatibility outbound trailer security policy enforcing RFC 9110 §6.5.1 forbidden checks and an optional owned O(1) [`TrailerAllowlist`] (up to [`MAX_CUSTOM_ALLOWLIST`] custom names).
 ///
 /// For minimal stack footprint on hot paths, prefer [`SecureBodyConfig`] or [`SecureAllowlistEncodePolicy`] constructors.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SecureEncodePolicy {
     limits: OutboundTrailerLimits,
