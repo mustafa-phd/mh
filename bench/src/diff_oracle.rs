@@ -694,8 +694,17 @@ pub fn check_monotonic_secure<M: HttpMessageOracle>(raw: &[u8]) -> (bool, bool) 
 }
 pub(super) fn verify_http_message_oracle<M: HttpMessageOracle>(buf: &[u8]) -> Result<(), String> {
     let mut err = None;
-    run_http_message_oracle_raw::<M>(buf, Some(buf.len()), true, |_, msg| err = Some(msg));
-    err.map_or(Ok(()), Err)
+    let _ = run_http_message_oracle_raw::<M>(buf, Some(buf.len()), true, |_, msg| err = Some(msg));
+    if let Some(e) = err {
+        return Err(e);
+    }
+    if M::IS_RESPONSE {
+        let mut resp = SpanResp::default();
+        if span::parse_response(buf, &mut resp).is_ok() {
+            verify_combinator_response_if_applicable(buf, Some(&resp))?;
+        }
+    }
+    Ok(())
 }
 pub fn verify_combinator_request_if_applicable(buf: &[u8], req: Option<&SpanReq>) -> Result<(), String> {
     let Some(r) = req else {
@@ -717,6 +726,29 @@ pub fn verify_combinator_request_if_applicable(buf: &[u8], req: Option<&SpanReq>
             let expected = crate::parser_competitors::ParsedRequest { method: r.method_slice(buf), target, version: r.version, header_count: r.count, consumed: n };
             let expected_headers: Vec<(&[u8], &[u8])> = r.headers_slice().iter().map(|h| (h.name.as_slice(buf), trim_ows(h.value.as_slice(buf)))).collect();
             crate::parser_competitors::verify_combinator_request_parity(head, expected, &expected_headers)?;
+        }
+    }
+    Ok(())
+}
+pub fn verify_combinator_response_if_applicable(buf: &[u8], resp: Option<&SpanResp>) -> Result<(), String> {
+    let Some(r) = resp else {
+        return Ok(());
+    };
+    if r.version <= 1
+        && let Ok(n) = span::parse_response(buf, &mut SpanResp::default())
+        && n <= buf.len()
+    {
+        let head = &buf[..n];
+        let strict_crlf = head.ends_with(b"\r\n\r\n")
+            && head.iter().enumerate().all(|(i, &b)| match b {
+                b'\r' => head.get(i + 1) == Some(&b'\n'),
+                b'\n' => i > 0 && head[i - 1] == b'\r',
+                _ => true,
+            });
+        if strict_crlf {
+            let expected = crate::parser_competitors::ParsedResponse { version: r.version, code: r.code, reason: r.reason.as_slice(buf), header_count: r.count, consumed: n };
+            let expected_headers: Vec<(&[u8], &[u8])> = r.headers_slice().iter().map(|h| (h.name.as_slice(buf), trim_ows(h.value.as_slice(buf)))).collect();
+            crate::parser_competitors::verify_combinator_response_parity(head, expected, &expected_headers)?;
         }
     }
     Ok(())
@@ -1140,7 +1172,7 @@ pub(super) fn verify_range_parity(input: &[u8]) -> Result<(), String> {
                     Err(e) => ensure!(!canon(s, *n), "range parse mismatch: {v:?} vs {e:?}"),
                 }
                 if input.starts_with(b"bytes=") && canon(s, *n) && !s[6..].starts_with([' ', '\t']) && !s.contains(",,") {
-                    crate::parser_competitors::verify_combinator_range_parity(input, *n)?;
+                    crate::parser_competitors::verify_combinator_range_parity(input, &specs[..*n])?;
                 }
             }
         }
@@ -1217,7 +1249,14 @@ pub fn verify_uri_invariants_verdict(input: &[u8]) -> Result<bool, String> {
             if comb_eligible && t.authority().is_none_or(|a| !a.host_slice(input).is_empty() && a.port().is_none_or(|_| !input.ends_with(b":"))) {
                 let empty_port_before_path = t.form() == TargetForm::Absolute && input.windows(2).enumerate().any(|(idx, w)| idx > 0 && (w == b":/" || w == b":?") && input.get(idx..idx + 3) != Some(b"://"));
                 if !empty_port_before_path {
-                    crate::parser_competitors::verify_combinator_uri_parity(input)?;
+                    let expected = crate::parser_competitors::ParsedUri {
+                        scheme: t.scheme_slice(input),
+                        host: t.authority().map(|a| a.host_unbracketed(input)),
+                        port: t.authority().and_then(|a| a.port()),
+                        path: t.path_slice(input).filter(|p| !p.is_empty()),
+                        query: t.query_slice(input),
+                    };
+                    crate::parser_competitors::verify_combinator_uri_parity(input, expected)?;
                 }
             }
         } else if let Ok(bt) = browser {

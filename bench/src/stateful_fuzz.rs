@@ -1530,5 +1530,107 @@ pub fn verify_wave112_114_invariants() -> Result<(), String> {
     if !matches!(h3_srv.evaluate_early_data(EncryptionLevel::ZeroRtt, &head, &ed_policy), EarlyDataDecision::RejectTooEarly(TooEarlyReason::UnsafeMethod)) {
         return Err("H3Connection::evaluate_early_data did not reject 0-RTT POST".into());
     }
+
+    // 7. Wave 115-123: RFC 9458 OHTTP key config + request/response encapsulation roundtrip
+    {
+        use marbhttp_header_secure::ohttp::{
+            encode_encapsulated_request, encode_encapsulated_response, encode_key_configs, parse_encapsulated_request, parse_encapsulated_response, parse_key_configs, HpkeAeadId, HpkeKdfId, HpkeKemId,
+            OhttpEncapsulatedRequest, OhttpEncapsulatedResponse, OhttpKeyConfig,
+        };
+        let pub_key = [0x42u8; 32];
+        let suites: [u8; 4] = [0x00, 0x01, 0x00, 0x01];
+        let cfg_item = OhttpKeyConfig { key_id: 1, kem_id: HpkeKemId::DhkemX25519HkdfSha256 as u16, public_key: &pub_key, symmetric_algorithms: &suites };
+        let mut kc_wire = Vec::new();
+        encode_key_configs(&[cfg_item], &mut kc_wire).map_err(|e| format!("ohttp encode_key_configs: {e:?}"))?;
+        let parsed_kc: Vec<_> = parse_key_configs(&kc_wire).collect::<Result<Vec<_>, _>>().map_err(|e| format!("ohttp parse_key_configs: {e:?}"))?;
+        if parsed_kc.len() != 1 || parsed_kc[0].key_id != 1 || parsed_kc[0].public_key != pub_key {
+            return Err("ohttp key config roundtrip mismatch".into());
+        }
+        let enc_req = OhttpEncapsulatedRequest {
+            key_id: 1,
+            kem_id: HpkeKemId::DhkemX25519HkdfSha256 as u16,
+            kdf_id: HpkeKdfId::HkdfSha256 as u16,
+            aead_id: HpkeAeadId::Aes128Gcm as u16,
+            enc: &[0x11u8; 32],
+            ciphertext: &[0x22u8; 24],
+        };
+        let mut req_wire = Vec::new();
+        encode_encapsulated_request(&enc_req, &mut req_wire).map_err(|e| format!("ohttp encode req: {e:?}"))?;
+        let dec_req = parse_encapsulated_request(&req_wire).map_err(|e| format!("ohttp parse req: {e:?}"))?;
+        if dec_req.key_id != 1 || dec_req.ciphertext != enc_req.ciphertext {
+            return Err("ohttp encapsulated request roundtrip mismatch".into());
+        }
+        let enc_resp = OhttpEncapsulatedResponse { response_nonce: &[0x33u8; 16], ciphertext: &[0x44u8; 20] };
+        let mut resp_wire = Vec::new();
+        encode_encapsulated_response(&enc_resp, HpkeAeadId::Aes128Gcm, &mut resp_wire).map_err(|e| format!("ohttp encode resp: {e:?}"))?;
+        let dec_resp = parse_encapsulated_response(&resp_wire, HpkeAeadId::Aes128Gcm).map_err(|e| format!("ohttp parse resp: {e:?}"))?;
+        if dec_resp.response_nonce != enc_resp.response_nonce || dec_resp.ciphertext != enc_resp.ciphertext {
+            return Err("ohttp encapsulated response roundtrip mismatch".into());
+        }
+    }
+
+    // 8. Wave 115-123: RFC 9209 Proxy-Status parse/encode roundtrip
+    {
+        use marbhttp_header_secure::proxy_status::{encode_proxy_status, parse_proxy_status};
+        let raw = b"ExampleCDN; error=dns_timeout; next-hop=\"192.0.2.1\"; received-status=504";
+        let entries = parse_proxy_status(raw).map_err(|e| format!("proxy_status parse: {e:?}"))?;
+        if entries.len() != 1 || entries[0].received_status != Some(504) {
+            return Err("proxy_status parse mismatch".into());
+        }
+        let mut out = Vec::new();
+        encode_proxy_status(&entries, &mut out).map_err(|e| format!("proxy_status encode: {e:?}"))?;
+        let rt = parse_proxy_status(&out).map_err(|e| format!("proxy_status roundtrip parse: {e:?}"))?;
+        if rt.len() != 1 || rt[0].received_status != Some(504) {
+            return Err("proxy_status roundtrip mismatch".into());
+        }
+    }
+
+    // 9. Wave 115-123: RFC 9368 QUIC Compatible Version Negotiation
+    {
+        use marbhttp_h3::quic::{decode_version_information, encode_version_information, select_compatible_version, validate_server_version_information};
+        const QUIC_V1: u32 = 0x0000_0001;
+        const QUIC_V2: u32 = 0x6b33_43cf;
+        let mut vi_wire = Vec::new();
+        encode_version_information(QUIC_V1, &[QUIC_V2, QUIC_V1], &mut vi_wire).map_err(|e| format!("cvn encode: {e:?}"))?;
+        let vi = decode_version_information(&vi_wire).map_err(|e| format!("cvn decode: {e:?}"))?;
+        let chosen = select_compatible_version(QUIC_V1, &vi, &[QUIC_V2, QUIC_V1]).map_err(|e| format!("cvn select: {e:?}"))?;
+        if chosen != QUIC_V2 {
+            return Err(format!("cvn expected QUIC_V2, got {chosen:#x}"));
+        }
+        let mut srv_vi_wire = Vec::new();
+        encode_version_information(QUIC_V2, &[QUIC_V2, QUIC_V1], &mut srv_vi_wire).map_err(|e| format!("cvn srv encode: {e:?}"))?;
+        let srv_vi = decode_version_information(&srv_vi_wire).map_err(|e| format!("cvn srv decode: {e:?}"))?;
+        validate_server_version_information(QUIC_V2, &[QUIC_V2, QUIC_V1], &srv_vi).map_err(|e| format!("cvn validate: {e:?}"))?;
+    }
+
+    // 10. Wave 115-123: Transcoding negotiation + browser security headers + modern RFC 9421/9842/9440 headers
+    {
+        use marbhttp_header_secure::{
+            browser_sec::{ClearSiteData, OriginAgentCluster, PermissionsPolicy},
+            client_cert::ClientCert,
+            compression_dict::UseAsDictionary,
+            csp::ContentSecurityPolicy,
+            http_sig::SignatureInput,
+            transcode::{negotiate_transcoding, TranscodeAction, TranscodeEncoding, TranscodePolicy, TranscodeRequest},
+        };
+        let mut treq = TranscodeRequest::new();
+        treq.accept_encoding = Some(b"zstd, gzip;q=0.8");
+        treq.content_type = Some(b"application/json");
+        treq.content_length = Some(4096);
+        let plan = negotiate_transcoding(&treq, &TranscodePolicy::default()).map_err(|e| format!("negotiate_transcoding: {e:?}"))?;
+        if !matches!(plan.action, TranscodeAction::Encode(TranscodeEncoding::Zstd)) {
+            return Err(format!("unexpected transcode action: {:?}", plan.action));
+        }
+        if OriginAgentCluster::parse(b"?1").is_err()
+            || ClearSiteData::parse(b"\"cache\", \"cookies\"").is_err()
+            || PermissionsPolicy::parse(b"camera=(), geolocation=(self)").is_err()
+            || ContentSecurityPolicy::parse(b"default-src 'self'; script-src 'none'").is_err()
+            || SignatureInput::parse(b"sig1=(\"@method\" \"@path\");created=1618884473;alg=\"ed25519\"").is_err()
+            || UseAsDictionary::parse(b"match=\"/app/*.js\", type=raw").is_err()
+            || ClientCert::parse(b":MIIDBA==:").is_err()
+        {
+            return Err("Wave 115-123 browser_sec/modern-RFC header parse failed".into());
+        }
+    }
     Ok(())
 }

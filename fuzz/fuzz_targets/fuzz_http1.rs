@@ -6,9 +6,8 @@ use libfuzzer_sys::fuzz_target;
 const MODES: [usize; 2] = [0, 1];
 
 fuzz_target!(|data: &[u8]| {
-    if let Some((&sel, rest)) = data.split_first() {
-        let idx = MODES[(sel as usize) % MODES.len()];
-        if let Err(e) = (ORACLE_MODES[idx].verify)(rest) {
+    for &idx in &MODES {
+        if let Err(e) = (ORACLE_MODES[idx].verify)(data) {
             panic!("fuzz_http1 mode {} failed: {e}", ORACLE_MODES[idx].name);
         }
     }

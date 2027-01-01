@@ -1,9 +1,9 @@
 use bench::{
     die_arg,
     diff_oracle::{
-        all_oracle_seeds, apply_byte_mutation, log_capped, parse_iters_cli as parse_iters, run_http_message_oracle, verify_combinator_request_if_applicable, verify_static_protocol_invariants, HttpMessageOracle,
-        HttpOracleFailure, RequestOracle, ResponseOracle, Rng, MODE_BODY, MODE_CHUNKED, MODE_COND, MODE_H2, MODE_H3, MODE_HMAP, MODE_RANGE, MODE_REQ, MODE_RESP, MODE_URI, MUT_CODES, MUT_METHODS, MUT_TOKS_BINARY,
-        MUT_TOKS_CHUNKED, MUT_TOKS_COND, MUT_TOKS_HTTP, MUT_TOKS_RANGE, MUT_TOKS_URI, ORACLE_MODES,
+        all_oracle_seeds, apply_byte_mutation, log_capped, parse_iters_cli as parse_iters, run_http_message_oracle, verify_combinator_request_if_applicable, verify_combinator_response_if_applicable,
+        verify_static_protocol_invariants, HttpMessageOracle, HttpOracleFailure, RequestOracle, ResponseOracle, Rng, MODE_BODY, MODE_CHUNKED, MODE_COND, MODE_H2, MODE_H3, MODE_HMAP, MODE_RANGE, MODE_REQ, MODE_RESP,
+        MODE_URI, MUT_CODES, MUT_METHODS, MUT_TOKS_BINARY, MUT_TOKS_CHUNKED, MUT_TOKS_COND, MUT_TOKS_HTTP, MUT_TOKS_RANGE, MUT_TOKS_URI, ORACLE_MODES,
     },
     DiffReport,
 };
@@ -321,12 +321,21 @@ fn run_http<M: HttpMessageOracle>(rng: &mut Rng, iters: usize, stride: usize, se
                 log_capped(&mut r.fails[fi], &mut shown, 5, || format!("{msg} buf={:?}", String::from_utf8_lossy(&buf)));
             }
         });
-        if ok && !M::IS_RESPONSE {
-            let mut mreq = marbhttp_header::span::Request::default();
-            if marbhttp_header::span::parse_request(&buf, &mut mreq).is_ok()
-                && let Err(e) = verify_combinator_request_if_applicable(&buf, Some(&mreq))
-            {
-                log_capped(&mut r.fails[0], &mut shown, 5, || format!("COMBINATOR-DIFF {e} buf={:?}", String::from_utf8_lossy(&buf)));
+        if ok {
+            if !M::IS_RESPONSE {
+                let mut mreq = marbhttp_header::span::Request::default();
+                if marbhttp_header::span::parse_request(&buf, &mut mreq).is_ok()
+                    && let Err(e) = verify_combinator_request_if_applicable(&buf, Some(&mreq))
+                {
+                    log_capped(&mut r.fails[0], &mut shown, 5, || format!("COMBINATOR-DIFF {e} buf={:?}", String::from_utf8_lossy(&buf)));
+                }
+            } else {
+                let mut mresp = marbhttp_header::span::Response::default();
+                if marbhttp_header::span::parse_response(&buf, &mut mresp).is_ok()
+                    && let Err(e) = verify_combinator_response_if_applicable(&buf, Some(&mresp))
+                {
+                    log_capped(&mut r.fails[1], &mut shown, 5, || format!("COMBINATOR-DIFF-RESP {e} buf={:?}", String::from_utf8_lossy(&buf)));
+                }
             }
         }
         r.agrees[idx] += usize::from(ok);

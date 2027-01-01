@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-TARGET_DIR="${MH_BYTESINK_TARGET_DIR:-/tmp/mh_bytesink_sz}"
+TARGET_DIR="${MH_BYTESINK_TARGET_DIR:-${CARGO_TARGET_DIR:+${CARGO_TARGET_DIR%/}/bytesink_sz}}"
+TARGET_DIR="${TARGET_DIR:-/tmp/mh_bytesink_sz}"
 MAX_RATIO="${MH_BYTESINK_MAX_RATIO:-1.35}"
 MAX_DELTA_BYTES="${MH_BYTESINK_MAX_DELTA_BYTES:-}"
 USE_LTO=0

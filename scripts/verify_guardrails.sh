@@ -3,6 +3,8 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
+# shellcheck source=scripts/_compliance_common.sh
+. "${ROOT_DIR}/scripts/_compliance_common.sh"
 
 RUN_FEATURE_MATRIX=0
 RUN_PRE_COMMIT=0
@@ -491,6 +493,13 @@ hot_parser_files = {
     "marbhttp-header/src/lazy.rs",
     "marbhttp-header/src/media.rs",
     "marbhttp-header/src/simd.rs",
+    "marbhttp-header/src/simd/avx2.rs",
+    "marbhttp-header/src/simd/avx512.rs",
+    "marbhttp-header/src/simd/dispatch.rs",
+    "marbhttp-header/src/simd/lazy_scan.rs",
+    "marbhttp-header/src/simd/neon.rs",
+    "marbhttp-header/src/simd/sse.rs",
+    "marbhttp-header/src/simd/uri_range.rs",
     "marbhttp-header/src/span.rs",
     "marbhttp-header-secure/src/altsvc.rs",
     "marbhttp-header-secure/src/arena.rs",
@@ -546,11 +555,15 @@ hot_parser_files = {
     "marbhttp-h2/src/hpack/table.rs",
     "marbhttp-h2/src/outbound.rs",
     "marbhttp-h3/src/conn.rs",
+    "marbhttp-h3/src/conn_state.rs",
     "marbhttp-h3/src/lib.rs",
     "marbhttp-h3/src/masque.rs",
+    "marbhttp-h3/src/qlog.rs",
     "marbhttp-h3/src/qpack.rs",
     "marbhttp-h3/src/qpack_enc.rs",
     "marbhttp-h3/src/quic.rs",
+    "marbhttp-h3/src/quinn_async.rs",
+    "marbhttp-h3/src/transport.rs",
     "marbhttp-h3/src/webtransport.rs",
 }
 
@@ -1448,37 +1461,11 @@ PY
 record_check "static_guardrails" "pass" "static AST/regex/provenance/formal/Kani sweep passed"
 
 resolve_antt_bin() {
-    if [ -n "${ANTT_BIN:-}" ]; then
-        if [ -x "$ANTT_BIN" ]; then
-            printf '%s\n' "$ANTT_BIN"
-            return 0
-        fi
-        printf '[guardrails] ERROR: ANTT_BIN=%s is not executable\n' "$ANTT_BIN" >&2
-        return 2
-    fi
-    if command -v antt >/dev/null 2>&1; then
-        command -v antt
-        return 0
-    fi
-    local local_bin="${ANTT_INSTALL_DIR:-${HOME}/.local/bin}/antt"
-    if [ -x "$local_bin" ]; then
-        printf '%s\n' "$local_bin"
-        return 0
-    fi
-    return 1
+    mh_resolve_antt_bin guardrails
 }
 
 resolve_rattle_module_dir() {
-    local candidate="$1"
-    if [ -x "${candidate}/build/rattle" ] && [ -f "${candidate}/MODULE.bazel" ]; then
-        printf '%s\n' "$candidate"
-        return 0
-    fi
-    if [ -x "${candidate}/rattle/build/rattle" ] && [ -f "${candidate}/rattle/MODULE.bazel" ]; then
-        printf '%s\n' "${candidate}/rattle"
-        return 0
-    fi
-    return 1
+    mh_resolve_rattle_module_dir "$1"
 }
 
 run_cmd_logged() {
@@ -1519,12 +1506,7 @@ if [ -f verification/rattle/MODULE.bazel ] && find verification/rattle -name '*.
         RATTLE_EXPLICIT=1
     fi
     RATTLE_CANDIDATE="${MH_RATTLE_DIR:-${MH_RATTLE_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME}/.cache}/mh-rattle}}"
-    BAZEL_BIN=""
-    if command -v bazelisk >/dev/null 2>&1; then
-        BAZEL_BIN="$(command -v bazelisk)"
-    elif command -v bazel >/dev/null 2>&1; then
-        BAZEL_BIN="$(command -v bazel)"
-    fi
+    BAZEL_BIN="$(mh_resolve_bazel_bin 2>/dev/null || true)"
     RATTLE_MOD_DIR=""
     RATTLE_MOD_DIR="$(resolve_rattle_module_dir "$RATTLE_CANDIDATE" 2>/dev/null || true)"
     if [ -n "$BAZEL_BIN" ] && [ -n "$RATTLE_MOD_DIR" ]; then
@@ -1573,13 +1555,10 @@ if [ "$REQUIRE_KANI" -eq 1 ] || cargo kani --version >/dev/null 2>&1; then
     log_msg "[guardrails] Running Kani formal verification (cargo kani -p bench && cargo kani -p marbhttp-header)..."
     KANI_TOTAL_VERIFIED=0
     KANI_PKG_SUMMARY=""
-    for kani_pkg in bench marbhttp-header; do
+    for kani_pkg in $(mh_list_kani_packages); do
         KANI_OUT="$(cargo kani -p "$kani_pkg")"
         log_msg "$KANI_OUT"
-        KANI_VERIFIED="$(printf '%s\n' "$KANI_OUT" | sed -nE 's/^Complete - ([0-9]+) successfully verified harnesses,.*/\1/p' | tail -n 1)"
-        if [ -z "$KANI_VERIFIED" ]; then
-            KANI_VERIFIED="$(printf '%s\n' "$KANI_OUT" | grep -c 'VERIFICATION:- SUCCESSFUL' || true)"
-        fi
+        KANI_VERIFIED="$(mh_kani_count_verified "$KANI_OUT")"
         if [ "${KANI_VERIFIED:-0}" -lt 1 ]; then
             printf '[guardrails] ERROR: cargo kani -p %s verified 0 proof harnesses; refusing hollow pass.\n' "$kani_pkg" >&2
             record_check "kani_formal" "fail" "cargo kani -p ${kani_pkg} verified 0 proof harnesses" 0
@@ -1672,7 +1651,7 @@ if [ "$HOST_ARCH" = "aarch64" ] || [ "$HOST_ARCH" = "arm64" ]; then
     record_check "aarch64_neon_tests" "pass" "native aarch64 NEON cargo test --release -p marbhttp-header --tests passed"
 else
     HAS_AARCH64_TARGET=0
-    if command -v rustup >/dev/null 2>&1 && rustup target list --installed 2>/dev/null | grep -qx 'aarch64-unknown-linux-gnu'; then
+    if mh_has_aarch64_target; then
         HAS_AARCH64_TARGET=1
     fi
     if [ "$HAS_AARCH64_TARGET" -eq 1 ]; then
@@ -1692,14 +1671,9 @@ else
         record_check "aarch64_cross_compile" "skip" "$diag_cc"
     fi
 
-    QEMU_AARCH64_BIN=""
-    if command -v qemu-aarch64 >/dev/null 2>&1; then
-        QEMU_AARCH64_BIN="$(command -v qemu-aarch64)"
-    elif command -v qemu-aarch64-static >/dev/null 2>&1; then
-        QEMU_AARCH64_BIN="$(command -v qemu-aarch64-static)"
-    fi
+    QEMU_AARCH64_BIN="$(mh_resolve_qemu_aarch64_bin 2>/dev/null || true)"
     HAS_AARCH64_LINKER=0
-    if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+    if mh_has_aarch64_linker; then
         HAS_AARCH64_LINKER=1
     fi
 
@@ -1767,11 +1741,13 @@ if [ "$RUN_FEATURE_MATRIX" -eq 1 ]; then
     run_cmd_logged bash scripts/test_debug_fast.sh --all-features
     for codec_feat in deflate brotli zstd; do
         run_cmd_logged cargo test --no-default-features --features "$codec_feat" -p marbhttp-body --lib --tests
+        run_cmd_logged cargo clippy --no-deps --no-default-features --features "$codec_feat" -p marbhttp-body-secure --lib --tests -- -D warnings
         run_cmd_logged cargo test --no-default-features --features "$codec_feat" -p marbhttp-body-secure --lib --tests
     done
     run_cmd_logged cargo test -p marbhttp-h2 --features tokio-async --lib --tests
     run_cmd_logged cargo clippy --no-deps -p bench --features h3-quic --all-targets -- -D warnings
     run_cmd_logged cargo test --no-default-features --features simd-tier-override -p marbhttp-header --tests
+    run_cmd_logged cargo test --no-default-features --features alloc,simd-tier-override -p marbhttp-header --tests
     case "$(uname -m)" in
         x86_64|amd64)
             log_msg "[guardrails] Running x86_64 +avx2,+bmi1,+bmi2 check..."

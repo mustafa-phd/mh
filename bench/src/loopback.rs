@@ -147,6 +147,9 @@ impl Drop for HttpbinTestServer {
     }
 }
 
+const MAX_LOOPBACK_HEAD_BYTES: usize = 64 * 1024;
+const MAX_LOOPBACK_BODY_BYTES: usize = 4 * 1024 * 1024;
+
 pub fn read_http_response(stream: &mut TcpStream, is_head: bool) -> HttpResp {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
@@ -154,6 +157,7 @@ pub fn read_http_response(stream: &mut TcpStream, is_head: bool) -> HttpResp {
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break pos + 4;
         }
+        assert!(buf.len() < MAX_LOOPBACK_HEAD_BYTES, "HTTP response head exceeded {MAX_LOOPBACK_HEAD_BYTES} bytes");
         let n = stream.read(&mut tmp).expect("read head");
         assert!(n > 0, "unexpected EOF before header end");
         buf.extend_from_slice(&tmp[..n]);
@@ -186,6 +190,7 @@ pub fn read_http_response(stream: &mut TcpStream, is_head: bool) -> HttpResp {
             if body.windows(5).any(|w| w == b"0\r\n\r\n") || body.starts_with(b"0\r\n\r\n") {
                 break;
             }
+            assert!(body.len() < MAX_LOOPBACK_BODY_BYTES, "chunked response exceeded {MAX_LOOPBACK_BODY_BYTES} bytes");
             let n = stream.read(&mut tmp).expect("read chunked");
             if n == 0 {
                 break;
@@ -196,6 +201,7 @@ pub fn read_http_response(stream: &mut TcpStream, is_head: bool) -> HttpResp {
         return HttpResp { status, raw_head, headers, body: decoded };
     }
     if let Some(cl) = content_length {
+        assert!(cl <= MAX_LOOPBACK_BODY_BYTES, "Content-Length {cl} exceeded {MAX_LOOPBACK_BODY_BYTES} bytes");
         while body.len() < cl {
             let n = stream.read(&mut tmp).expect("read cl body");
             assert!(n > 0, "unexpected EOF reading CL body");
@@ -371,21 +377,29 @@ pub fn handle_h1_bytes(buf: &[u8]) -> Result<usize, &'static str> {
 }
 pub fn serve_h1_conn(mut st: TcpStream) {
     let (_, mut buf) = (st.set_read_timeout(Some(Duration::from_secs(2))), Vec::new());
-    if st.read_to_end(&mut buf).is_err() || buf.is_empty() {
+    if (&mut st).take((MAX_LOOPBACK_BODY_BYTES + 1) as u64).read_to_end(&mut buf).is_err() || buf.is_empty() {
         return;
     }
-    let resp = match handle_h1_bytes(&buf) {
-        Ok(n) => {
-            let b = format!("OK:{n}");
-            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len()).into_bytes()
+    let resp = if buf.len() > MAX_LOOPBACK_BODY_BYTES {
+        b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 3\r\nConnection: close\r\n\r\nBIG".to_vec()
+    } else {
+        match handle_h1_bytes(&buf) {
+            Ok(n) => {
+                let b = format!("OK:{n}");
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len()).into_bytes()
+            }
+            Err(_) => b"HTTP/1.1 400 Bad Request\r\nContent-Length: 3\r\nConnection: close\r\n\r\nBAD".to_vec(),
         }
-        Err(_) => b"HTTP/1.1 400 Bad Request\r\nContent-Length: 3\r\nConnection: close\r\n\r\nBAD".to_vec(),
     };
     let _ = st.write_all(&resp);
 }
 pub fn h1_exchange(addr: SocketAddr, req: &[u8]) -> Result<Vec<u8>, String> {
     let (mut c, mut resp) = (tcp_connect(addr)?, Vec::new());
-    c.write_all(req).and_then(|_| c.shutdown(Shutdown::Write)).and_then(|_| c.read_to_end(&mut resp)).map_err(|e| e.to_string())?;
+    c.write_all(req).and_then(|_| c.shutdown(Shutdown::Write)).map_err(|e| e.to_string())?;
+    (&mut c).take((MAX_LOOPBACK_BODY_BYTES + 1) as u64).read_to_end(&mut resp).map_err(|e| e.to_string())?;
+    if resp.len() > MAX_LOOPBACK_BODY_BYTES {
+        return Err(format!("h1_exchange response exceeded {MAX_LOOPBACK_BODY_BYTES} bytes"));
+    }
     Ok(resp)
 }
 fn read_h2_frame_capped(st: &mut TcpStream, out: &mut Vec<u8>, max_frame_size: u32) -> Result<(), String> {
@@ -487,10 +501,17 @@ pub fn serve_h2_conn(mut st: TcpStream, get_body: &[u8], err_msg: &[u8]) {
                 }
             }
             Ok((H2Event::Data { stream_id, data, end_stream }, _)) => {
-                let _ = bodies.get_mut(&stream_id).map(|b| b.extend_from_slice(data));
-                if end_stream {
-                    let p = bodies.remove(&stream_id).unwrap_or_default();
-                    send_ok(&mut conn, &mut pending_tx, stream_id, &p, &mut out);
+                let total_buffered: usize = bodies.values().map(Vec::len).sum();
+                if total_buffered.saturating_add(data.len()) > MAX_LOOPBACK_BODY_BYTES {
+                    bodies.remove(&stream_id);
+                    pending_tx.remove(&stream_id);
+                    let _ = conn.send_rst_stream(stream_id, ErrorCode::EnhanceYourCalm, &mut out);
+                } else {
+                    let _ = bodies.get_mut(&stream_id).map(|b| b.extend_from_slice(data));
+                    if end_stream {
+                        let p = bodies.remove(&stream_id).unwrap_or_default();
+                        send_ok(&mut conn, &mut pending_tx, stream_id, &p, &mut out);
+                    }
                 }
             }
             Ok((H2Event::Trailers { stream_id, .. }, _)) => {

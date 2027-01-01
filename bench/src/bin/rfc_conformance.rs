@@ -1150,13 +1150,21 @@ items! {
                 }
                 wire.extend_from_slice(b"\r\n");
                 let mut mreq = SpanReq::default();
-                if matches!(span::parse_request_secure_default(&wire, &mut mreq), Ok(SecureStatus::Partial)) {
+                let bad_target = path.bytes().any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b'<' | b'>' | b'"' | b'{' | b'}' | b'|' | b'\\' | b'^' | b'`'));
+                let std_method = matches!(method, "GET" | "HEAD" | "POST" | "PUT" | "DELETE" | "CONNECT" | "OPTIONS" | "TRACE" | "PATCH");
+                let row_ok = match span::parse_request_secure_default(&wire, &mut mreq) {
+                    Err(marbhttp_header::span::SecureError::MalformedRequestTarget) if bad_target => true,
+                    Err(marbhttp_header::span::SecureError::UnknownMethod) if !std_method => true,
+                    Ok(SecureStatus::Complete(_)) if !bad_target && std_method => true,
+                    _ => false,
+                };
+                if !row_ok {
                     ok = false;
                     break;
                 }
                 rows += 1;
             }
-            rows > 0 && ok
+            rows >= 500 && ok
         });
         let srv_ok = srv.stop().is_ok();
         let probes_ok = get_ok && status_ok && gz_ok && zstd_ok && smug_ok && redir_ssrf_ok && resp_hdr_guard_ok && cookie_dom_ok && parity_helpers_ok && holdout_ok && srv_ok;

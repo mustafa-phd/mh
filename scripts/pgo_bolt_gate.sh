@@ -277,9 +277,9 @@ PY
 run_self_test() {
     local rf_default rf_override
     rf_default="$(gate_native_rustflags "")"
-    [ "$rf_default" = "-C target-cpu=native" ] || { echo "[pgo-bolt] SELF-TEST FAIL: default RUSTFLAGS='$rf_default'" >&2; exit 1; }
+    [ "$rf_default" = "-C target-cpu=native" ] || { echo "[pgo-bolt] SELF-TEST FAIL: default RUSTFLAGS='$rf_default'" >&2; return 1; }
     rf_override="$(gate_native_rustflags "-C target-cpu=x86-64-v3")"
-    [ "$rf_override" = "-C target-cpu=x86-64-v3" ] || { echo "[pgo-bolt] SELF-TEST FAIL: override RUSTFLAGS='$rf_override'" >&2; exit 1; }
+    [ "$rf_override" = "-C target-cpu=x86-64-v3" ] || { echo "[pgo-bolt] SELF-TEST FAIL: override RUSTFLAGS='$rf_override'" >&2; return 1; }
 
     local st_dir
     st_dir="$(mktemp -d "${TMPDIR:-/tmp}/mh_pgo_bolt_selftest.XXXXXX")"
@@ -303,7 +303,7 @@ PY
 EOF
     if compare_pgo_results "$st_dir" "allbench" "5.0" "1.5" "" >/dev/null 2>&1; then
         echo "[pgo-bolt] SELF-TEST FAIL: expected regression failure was not triggered" >&2
-        exit 1
+        return 1
     fi
     # Verify zero-overlap baseline fails non-zero instead of silently passing.
     cat > "${st_dir}/allbench.pgo.json" <<'EOF'
@@ -311,7 +311,7 @@ EOF
 EOF
     if compare_pgo_results "$st_dir" "allbench" "5.0" "1.5" "" >/dev/null 2>&1; then
         echo "[pgo-bolt] SELF-TEST FAIL: expected zero-overlap baseline failure was not triggered" >&2
-        exit 1
+        return 1
     fi
     # Verify --json stdout purity.
     cat > "${st_dir}/allbench.pgo.json" <<'EOF'
@@ -332,10 +332,10 @@ PY
             bad_rc=0
             # shellcheck disable=SC2086
             _PGO_GATE_SELFTEST_CHILD=1 bash "$0" $bad_args --self-test >/dev/null 2>&1 || bad_rc=$?
-            [ "$bad_rc" -eq 2 ] || { echo "[pgo-bolt] SELF-TEST FAIL: expected exit 2 for '$bad_args', got $bad_rc" >&2; exit 1; }
+            [ "$bad_rc" -eq 2 ] || { echo "[pgo-bolt] SELF-TEST FAIL: expected exit 2 for '$bad_args', got $bad_rc" >&2; return 1; }
         done
-        _PGO_GATE_SELFTEST_CHILD=1 bash "$0" --json --self-test >/dev/null 2>&1 || { echo "[pgo-bolt] SELF-TEST FAIL: --json --self-test failed" >&2; exit 1; }
-        _PGO_GATE_SELFTEST_CHILD=1 bash "$0" --bins e2e_bench --self-test >/dev/null 2>&1 || { echo "[pgo-bolt] SELF-TEST FAIL: --bins e2e_bench --self-test failed" >&2; exit 1; }
+        _PGO_GATE_SELFTEST_CHILD=1 bash "$0" --json --self-test >/dev/null 2>&1 || { echo "[pgo-bolt] SELF-TEST FAIL: --json --self-test failed" >&2; return 1; }
+        _PGO_GATE_SELFTEST_CHILD=1 bash "$0" --bins e2e_bench --self-test >/dev/null 2>&1 || { echo "[pgo-bolt] SELF-TEST FAIL: --bins e2e_bench --self-test failed" >&2; return 1; }
     fi
     # Verify e2e_bench JSON (`benchmarks` array with p50_us) comparison works cleanly.
     cat > "${st_dir}/e2e_bench.base.json" <<'EOF'
@@ -353,7 +353,7 @@ s = d["benchmarks"]["e2e_bench"]["pgo"]
 assert s["workloads"] == 2 and s["geomean_speedup"] > 1.09 and len(s["regressions"]) == 0
 PY
     # Verify non-LBR fallback passes --no-lbr to perf2bolt.
-    grep -q -- '--no-lbr' "$0" || { echo "[pgo-bolt] SELF-TEST FAIL: missing --no-lbr fallback for perf2bolt" >&2; exit 1; }
+    grep -q -- '--no-lbr' "$0" || { echo "[pgo-bolt] SELF-TEST FAIL: missing --no-lbr fallback for perf2bolt" >&2; return 1; }
     # Verify --check --json --strict-bolt emits status=error (not ok) when strict tools are missing.
     if [ "${_PGO_GATE_SELFTEST_CHILD:-0}" != "1" ]; then
         local strict_json strict_rc=0

@@ -127,7 +127,8 @@ if [[ -n "${EXTRA_BAZEL_FLAGS}" ]]; then
     BAZEL_ARGS+=(${EXTRA_BAZEL_FLAGS})
 fi
 
-PROOF_MARKER="${PROOF_MARKER:-${REPO_ROOT}/target/rattle-verified-proofs}"
+DEFAULT_TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
+PROOF_MARKER="${PROOF_MARKER:-${DEFAULT_TARGET_DIR%/}/rattle-verified-proofs}"
 
 failed_rounds=0
 for round in $(seq 1 "${ROUNDS}"); do
