@@ -488,15 +488,16 @@ impl CacheControl {
     }
     #[inline(never)]
     fn encode_dyn(&self, out: &mut dyn crate::ByteSink) -> Result<usize, crate::SinkOverflow> {
-        crate::write_atomic(out, |o| {
+        crate::sink::stage_atomic::<256, crate::SinkOverflow>(out, 64, |o| {
             let mut wrote = false;
-            let push_sep = |o: &mut dyn crate::ByteSink, wrote: &mut bool, src: &[u8]| -> Result<(), crate::SinkOverflow> {
+            #[inline(always)]
+            fn push_sep<S: crate::ByteSink + ?Sized>(o: &mut S, wrote: &mut bool, src: &[u8]) -> Result<(), crate::SinkOverflow> {
                 if *wrote {
                     o.try_extend_from_slice(b", ")?;
                 }
                 *wrote = true;
                 o.try_extend_from_slice(src)
-            };
+            }
             let mut rem = self.flags & 0x03FF;
             while rem != 0 {
                 let idx = rem.trailing_zeros() as usize;

@@ -126,16 +126,20 @@ pub fn strip_range_for_transcode(req_headers: &mut crate::HeaderMap) {
 
 #[cfg(feature = "alloc")]
 const INTEGRITY_DIGEST_HEADERS: [&[u8]; 5] = [b"content-md5", b"content-digest", b"repr-digest", b"digest", b"unencoded-digest"];
+#[cfg(feature = "alloc")]
+const REPRESENTATION_DIGEST_HEADERS: [&[u8]; 4] = [b"content-md5", b"content-digest", b"repr-digest", b"digest"];
 
-/// Applies RFC 9110 / RFC 9111 transcode header mutations to `resp_headers` atomically with respect to
-/// `Cache-Control: no-transform` enforcement.
+/// Applies RFC 9110 / RFC 9111 / RFC 9530 transcode header mutations to `resp_headers` atomically with
+/// respect to `Cache-Control: no-transform` enforcement.
 ///
 /// When transcoding is permitted:
 /// 1. Weakens any strong `ETag` (`"v1"` -> `W/"v1"`) per RFC 9110 §8.8.3.2.
 /// 2. Updates `Content-Length` to `new_content_length`, or removes stale `Content-Length` when `None`.
 /// 3. Removes stale `Content-Range` and `Accept-Ranges` headers (representation byte offsets changed).
 /// 4. Updates `Content-Encoding` to `new_content_encoding`, or removes it when `None` under [`TranscodeMode::RepresentationChange`].
-/// 5. Removes invalidated representation/content integrity headers (`Content-MD5`, `Content-Digest`, `Repr-Digest`, `Digest`, `Unencoded-Digest`).
+/// 5. Removes invalidated representation integrity headers (`Content-MD5`, `Content-Digest`, `Repr-Digest`, `Digest`),
+///    preserving RFC 9530 `Unencoded-Digest` under [`TranscodeMode::RepresentationChange`] and stripping it under
+///    [`TranscodeMode::SemanticChange`].
 ///
 /// ```
 /// # #[cfg(feature = "alloc")]
@@ -155,7 +159,7 @@ const INTEGRITY_DIGEST_HEADERS: [&[u8]; 5] = [b"content-md5", b"content-digest",
 /// assert_eq!(resp.get(KnownHeader::ContentLength), Some(b"412".as_slice()));
 /// assert!(resp.get(KnownHeader::AcceptRanges).is_none());
 /// assert!(resp.get(b"content-digest".as_slice()).is_none());
-/// assert!(resp.get(b"unencoded-digest".as_slice()).is_none());
+/// assert_eq!(resp.get(b"unencoded-digest".as_slice()), Some(b"sha-256=:BBBB:".as_slice()));
 ///
 /// let mut semantic = HeaderMap::new();
 /// semantic.insert(b"unencoded-digest".as_slice(), b"sha-256=:CCCC:").unwrap();
@@ -208,8 +212,11 @@ pub fn apply_response_transcode(
     }
     let _ = resp_headers.remove(crate::KnownHeader::ContentRange);
     let _ = resp_headers.remove(crate::KnownHeader::AcceptRanges);
-    for &hdr in &INTEGRITY_DIGEST_HEADERS {
+    for &hdr in &REPRESENTATION_DIGEST_HEADERS {
         let _ = resp_headers.remove(hdr);
+    }
+    if matches!(mode, TranscodeMode::SemanticChange) {
+        let _ = resp_headers.remove(b"unencoded-digest".as_slice());
     }
     Ok(())
 }

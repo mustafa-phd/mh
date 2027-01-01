@@ -15,11 +15,8 @@
 //! ```
 
 use crate::{
-    _swar, doc_err_enum, ensure, eq_ascii_ci_fast, is_ctl_byte, is_tchar, parse_u64_decimal, scan_quoted_checked, scan_tchar_end,
-    sink::{write_atomic_slice, write_separated},
-    skip_ows, trim_ows,
-    uri::parse_authority_bytes,
-    write_u64_sink, ByteSink, KnownHeader, SinkOverflow, TypedHeaderName,
+    _swar, doc_err_enum, ensure, eq_ascii_ci_fast, is_ctl_byte, is_tchar, parse_u64_decimal, scan_quoted_checked, scan_tchar_end, sink::write_atomic_slice, skip_ows, trim_ows, uri::parse_authority_bytes, write_u64_sink,
+    ByteSink, KnownHeader, SinkOverflow, TypedHeaderName,
 };
 doc_err_enum! {
     /// Error returned when parsing or encoding an RFC 7838 `Alt-Svc` header value.
@@ -165,7 +162,8 @@ impl<'a> AltSvcEntry<'a> {
     fn estimated_len(&self) -> usize {
         self.protocol_id.len() + self.host.map_or(0, <[u8]>::len) + 10 + usize::from(self.max_age.is_some()) * 16 + usize::from(self.persist) * 11
     }
-    fn write_into(&self, s: &mut dyn ByteSink) -> Result<(), AltSvcError> {
+    #[inline]
+    fn write_into<S: ByteSink + ?Sized>(&self, s: &mut S) -> Result<(), AltSvcError> {
         ensure!(is_tchar(self.protocol_id), AltSvcError::InvalidProtocol);
         if let Some(h) = self.host {
             let bare = !h.is_empty() && if h[0] == b'[' { h[h.len() - 1] == b']' } else { !h.contains(&b':') };
@@ -288,7 +286,15 @@ crate::typed::impl_typed_headers! {
 fn encode_entries_dyn(entries: &[AltSvcEntry<'_>], out: &mut dyn ByteSink) -> Result<usize, AltSvcError> {
     ensure!(!entries.is_empty(), AltSvcError::Empty);
     let est: usize = entries.iter().map(|e| e.estimated_len() + 2).sum();
-    crate::sink::stage_atomic::<256, AltSvcError>(out, est, |st| write_separated(st, entries, b", ", |entry, s| entry.write_into(s)))
+    crate::sink::stage_atomic::<256, AltSvcError>(out, est, |st| {
+        for (i, entry) in entries.iter().enumerate() {
+            if i > 0 {
+                st.try_extend_from_slice(b", ")?;
+            }
+            entry.write_into(st)?;
+        }
+        Ok(())
+    })
 }
 /// Transactionally encodes a non-empty slice of [`AltSvcEntry`] items into `out`.
 #[inline]

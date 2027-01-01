@@ -37,11 +37,7 @@ use crate::{
     to_ascii_lower_box,
     uri::parse_origin_tuple,
 };
-use alloc::{
-    boxed::Box,
-    collections::{BTreeMap, BTreeSet, VecDeque},
-    vec::Vec,
-};
+use alloc::{boxed::Box, collections::BTreeSet, vec::Vec};
 
 #[inline]
 fn eq_opt_ascii_lower(a: Option<&[u8]>, b: Option<&[u8]>) -> bool {
@@ -505,11 +501,31 @@ pub enum AltSvcPoolDecision {
     },
 }
 
+const IDLE_NONE: u32 = u32::MAX;
+
 #[derive(Debug)]
-struct IdleEntry<T> {
+struct IdleNode<T> {
     conn: T,
     idle_since: u64,
-    seq: u64,
+    bucket_slot: u32,
+    b_prev: u32,
+    b_next: u32,
+    g_prev: u32,
+    g_next: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MuxHeapEntry {
+    id: MuxConnId,
+    unavailable: bool,
+    active_streams: usize,
+}
+
+impl MuxHeapEntry {
+    #[inline(always)]
+    const fn key(self) -> (bool, usize, u64) {
+        (self.unavailable, self.active_streams, self.id.0)
+    }
 }
 
 #[derive(Debug)]
@@ -545,9 +561,9 @@ impl<T> MuxEntry<T> {
         }
     }
     #[inline(always)]
-    fn heap_key(&self, id: MuxConnId, bucket_origin: &OriginKey) -> (bool, usize, u64) {
+    fn heap_entry(&self, id: MuxConnId, bucket_origin: &OriginKey) -> MuxHeapEntry {
         let unavailable = self.state != MuxConnState::Active || self.active_streams >= self.max_streams || !self.is_authoritative_for(bucket_origin);
-        (unavailable, self.active_streams, id.0)
+        MuxHeapEntry { id, unavailable, active_streams: self.active_streams }
     }
 }
 
@@ -565,22 +581,25 @@ struct CoalesceBucket {
 #[derive(Debug)]
 struct OriginBucket<T> {
     key: PoolKey,
-    idle: VecDeque<IdleEntry<T>>,
+    idle_head: u32,
+    idle_tail: u32,
+    idle_len: usize,
     active: usize,
     pending_mux_dials: usize,
     dial_in_flight: bool,
     in_flight_dial_waiters: usize,
-    mux_heap: Vec<MuxConnId>,
+    mux_heap: Vec<MuxHeapEntry>,
+    _marker: core::marker::PhantomData<T>,
 }
 
 impl<T> OriginBucket<T> {
     #[inline]
     fn new(key: PoolKey) -> Self {
-        Self { key, idle: VecDeque::new(), active: 0, pending_mux_dials: 0, dial_in_flight: false, in_flight_dial_waiters: 0, mux_heap: Vec::new() }
+        Self { key, idle_head: IDLE_NONE, idle_tail: IDLE_NONE, idle_len: 0, active: 0, pending_mux_dials: 0, dial_in_flight: false, in_flight_dial_waiters: 0, mux_heap: Vec::new(), _marker: core::marker::PhantomData }
     }
     #[inline]
     fn is_empty(&self) -> bool {
-        self.active == 0 && self.pending_mux_dials == 0 && !self.dial_in_flight && self.in_flight_dial_waiters == 0 && self.idle.is_empty() && self.mux_heap.is_empty()
+        self.active == 0 && self.pending_mux_dials == 0 && !self.dial_in_flight && self.in_flight_dial_waiters == 0 && self.idle_len == 0 && self.mux_heap.is_empty()
     }
     #[inline]
     fn total_active_slots(&self) -> usize {
@@ -617,7 +636,10 @@ pub struct ConnectionPool<T> {
     bucket_index: KeyValTable<u32>,
     buckets: Vec<Option<OriginBucket<T>>>,
     free_buckets: Vec<u32>,
-    idle_index: BTreeMap<(u64, u64), u32>,
+    idle_nodes: Vec<Option<IdleNode<T>>>,
+    free_idle: Vec<u32>,
+    global_idle_head: u32,
+    global_idle_tail: u32,
     mux_conns: IntMap<MuxEntry<T>>,
     mux_idle: IntrusiveList<u64>,
     coalesce_index: KeyValTable<u32>,
@@ -631,7 +653,6 @@ pub struct ConnectionPool<T> {
     total_dial_waiters: usize,
     draining_mux_count: usize,
     draining: bool,
-    next_seq: u64,
     next_mux_id: u64,
 }
 
@@ -651,7 +672,10 @@ impl<T> ConnectionPool<T> {
             bucket_index: KeyValTable::new(),
             buckets: Vec::new(),
             free_buckets: Vec::new(),
-            idle_index: BTreeMap::new(),
+            idle_nodes: Vec::new(),
+            free_idle: Vec::new(),
+            global_idle_head: IDLE_NONE,
+            global_idle_tail: IDLE_NONE,
             mux_conns: IntMap::new(),
             mux_idle: IntrusiveList::EMPTY,
             coalesce_index: KeyValTable::new(),
@@ -665,7 +689,6 @@ impl<T> ConnectionPool<T> {
             total_dial_waiters: 0,
             draining_mux_count: 0,
             draining: false,
-            next_seq: 0,
             next_mux_id: 1,
         }
     }
@@ -764,7 +787,7 @@ impl<T> ConnectionPool<T> {
     /// Zero-allocation variant of [`Self::key_counts`] accepting a borrowed [`PoolKeyRef`].
     #[inline]
     pub fn key_counts_ref(&self, key: PoolKeyRef<'_>) -> (usize, usize) {
-        self.get_bucket(key).map_or((0, 0), |b| (b.idle.len(), b.active))
+        self.get_bucket(key).map_or((0, 0), |b| (b.idle_len, b.active))
     }
 
     /// Returns `true` once [`Self::start_drain`] has been called and all exclusive and multiplexed
@@ -775,45 +798,143 @@ impl<T> ConnectionPool<T> {
     }
 
     #[inline]
-    fn evict_expired_in_bucket(bucket: &mut OriginBucket<T>, idle_index: &mut BTreeMap<(u64, u64), u32>, timeout: u64, now_secs: u64, total_idle: &mut usize) {
-        let mut evicted = 0usize;
-        while let Some(front) = bucket.idle.front() {
-            if timeout == 0 || now_secs.saturating_sub(front.idle_since) >= timeout {
-                if let Some(entry) = bucket.idle.pop_front() {
-                    idle_index.remove(&(entry.idle_since, entry.seq));
-                    evicted += 1;
-                }
-            } else {
-                break;
+    fn unlink_and_take_idle(&mut self, idx: u32) -> Option<(T, u32)> {
+        let node = self.idle_nodes.get_mut(idx as usize)?.take()?;
+        let (b_prev, b_next, g_prev, g_next, bucket_slot) = (node.b_prev, node.b_next, node.g_prev, node.g_next, node.bucket_slot);
+        if g_prev != IDLE_NONE {
+            if let Some(prev) = self.idle_nodes.get_mut(g_prev as usize).and_then(Option::as_mut) {
+                prev.g_next = g_next;
             }
+        } else {
+            self.global_idle_head = g_next;
         }
-        *total_idle = total_idle.saturating_sub(evicted);
+        if g_next != IDLE_NONE {
+            if let Some(next) = self.idle_nodes.get_mut(g_next as usize).and_then(Option::as_mut) {
+                next.g_prev = g_prev;
+            }
+        } else {
+            self.global_idle_tail = g_prev;
+        }
+        if b_prev != IDLE_NONE {
+            if let Some(prev) = self.idle_nodes.get_mut(b_prev as usize).and_then(Option::as_mut) {
+                prev.b_next = b_next;
+            }
+        } else if let Some(bucket) = self.buckets.get_mut(bucket_slot as usize).and_then(Option::as_mut) {
+            bucket.idle_head = b_next;
+        }
+        if b_next != IDLE_NONE {
+            if let Some(next) = self.idle_nodes.get_mut(b_next as usize).and_then(Option::as_mut) {
+                next.b_prev = b_prev;
+            }
+        } else if let Some(bucket) = self.buckets.get_mut(bucket_slot as usize).and_then(Option::as_mut) {
+            bucket.idle_tail = b_prev;
+        }
+        if let Some(bucket) = self.buckets.get_mut(bucket_slot as usize).and_then(Option::as_mut) {
+            bucket.idle_len = bucket.idle_len.saturating_sub(1);
+        }
+        self.total_idle = self.total_idle.saturating_sub(1);
+        self.free_idle.push(idx);
+        Some((node.conn, bucket_slot))
     }
 
-    /// Evicts the globally oldest idle exclusive connection in O(log M) / O(1) amortized time
-    /// using the eager `idle_index` rather than linearly scanning all buckets.
-    fn evict_globally_oldest_idle(&mut self) -> Option<T> {
-        let ((idle_since, seq), victim_slot) = self.idle_index.pop_first()?;
-        let mut removed = None;
-        let mut empty = false;
-        if let Some(bucket) = self.buckets.get_mut(victim_slot as usize).and_then(Option::as_mut) {
-            if bucket.idle.front().is_some_and(|e| e.seq == seq && e.idle_since == idle_since) {
-                if let Some(entry) = bucket.idle.pop_front() {
-                    self.total_idle = self.total_idle.saturating_sub(1);
-                    removed = Some(entry.conn);
-                }
-            } else if let Some(pos) = bucket.idle.iter().position(|e| e.seq == seq)
-                && let Some(entry) = bucket.idle.remove(pos)
-            {
-                self.total_idle = self.total_idle.saturating_sub(1);
-                removed = Some(entry.conn);
+    #[inline]
+    fn push_idle_node(&mut self, slot: u32, conn: T, idle_since: u64) {
+        let idx = if let Some(free) = self.free_idle.pop() {
+            free
+        } else {
+            let i = self.idle_nodes.len() as u32;
+            self.idle_nodes.push(None);
+            i
+        };
+        // Fast path: monotonic timestamp appends in O(1) to bucket tail and global tail.
+        let b_tail = self.buckets.get(slot as usize).and_then(Option::as_ref).map_or(IDLE_NONE, |b| b.idle_tail);
+        let b_prev = if b_tail == IDLE_NONE || self.idle_nodes.get(b_tail as usize).and_then(Option::as_ref).is_some_and(|n| n.idle_since <= idle_since) {
+            b_tail
+        } else {
+            let mut cur = b_tail;
+            while cur != IDLE_NONE && self.idle_nodes.get(cur as usize).and_then(Option::as_ref).is_some_and(|n| n.idle_since > idle_since) {
+                cur = self.idle_nodes[cur as usize].as_ref().map_or(IDLE_NONE, |n| n.b_prev);
             }
-            empty = bucket.is_empty();
+            cur
+        };
+        let b_next = if b_prev != IDLE_NONE {
+            self.idle_nodes.get(b_prev as usize).and_then(Option::as_ref).map_or(IDLE_NONE, |n| n.b_next)
+        } else {
+            self.buckets.get(slot as usize).and_then(Option::as_ref).map_or(IDLE_NONE, |b| b.idle_head)
+        };
+        let g_tail = self.global_idle_tail;
+        let g_prev = if g_tail == IDLE_NONE || self.idle_nodes.get(g_tail as usize).and_then(Option::as_ref).is_some_and(|n| n.idle_since <= idle_since) {
+            g_tail
+        } else {
+            let mut cur = g_tail;
+            while cur != IDLE_NONE && self.idle_nodes.get(cur as usize).and_then(Option::as_ref).is_some_and(|n| n.idle_since > idle_since) {
+                cur = self.idle_nodes[cur as usize].as_ref().map_or(IDLE_NONE, |n| n.g_prev);
+            }
+            cur
+        };
+        let g_next = if g_prev != IDLE_NONE { self.idle_nodes.get(g_prev as usize).and_then(Option::as_ref).map_or(IDLE_NONE, |n| n.g_next) } else { self.global_idle_head };
+        if let Some(cell) = self.idle_nodes.get_mut(idx as usize) {
+            *cell = Some(IdleNode { conn, idle_since, bucket_slot: slot, b_prev, b_next, g_prev, g_next });
         }
-        if empty {
-            self.remove_bucket_slot(victim_slot);
+        if b_prev != IDLE_NONE {
+            if let Some(prev) = self.idle_nodes.get_mut(b_prev as usize).and_then(Option::as_mut) {
+                prev.b_next = idx;
+            }
+        } else if let Some(bucket) = self.buckets.get_mut(slot as usize).and_then(Option::as_mut) {
+            bucket.idle_head = idx;
         }
-        removed
+        if b_next != IDLE_NONE {
+            if let Some(next) = self.idle_nodes.get_mut(b_next as usize).and_then(Option::as_mut) {
+                next.b_prev = idx;
+            }
+        } else if let Some(bucket) = self.buckets.get_mut(slot as usize).and_then(Option::as_mut) {
+            bucket.idle_tail = idx;
+        }
+        if let Some(bucket) = self.buckets.get_mut(slot as usize).and_then(Option::as_mut) {
+            bucket.idle_len += 1;
+        }
+        if g_prev != IDLE_NONE {
+            if let Some(prev) = self.idle_nodes.get_mut(g_prev as usize).and_then(Option::as_mut) {
+                prev.g_next = idx;
+            }
+        } else {
+            self.global_idle_head = idx;
+        }
+        if g_next != IDLE_NONE {
+            if let Some(next) = self.idle_nodes.get_mut(g_next as usize).and_then(Option::as_mut) {
+                next.g_prev = idx;
+            }
+        } else {
+            self.global_idle_tail = idx;
+        }
+        self.total_idle += 1;
+    }
+
+    #[inline]
+    fn evict_expired_in_slot(&mut self, slot: u32, now_secs: u64) {
+        let timeout = self.config.idle_timeout_secs;
+        loop {
+            let head = self.buckets.get(slot as usize).and_then(Option::as_ref).map_or(IDLE_NONE, |b| b.idle_head);
+            if head == IDLE_NONE {
+                break;
+            }
+            let expired = self.idle_nodes.get(head as usize).and_then(Option::as_ref).is_some_and(|n| timeout == 0 || now_secs.saturating_sub(n.idle_since) >= timeout);
+            if !expired {
+                break;
+            }
+            let _ = self.unlink_and_take_idle(head);
+        }
+    }
+
+    /// Evicts the globally oldest idle exclusive connection in O(1) time via the intrusive idle list.
+    fn evict_globally_oldest_idle(&mut self) -> Option<T> {
+        let head = self.global_idle_head;
+        if head == IDLE_NONE {
+            return None;
+        }
+        let (conn, victim_slot) = self.unlink_and_take_idle(head)?;
+        self.prune_slot_if_empty(victim_slot);
+        Some(conn)
     }
 
     /// Acquires an exclusive connection lease for `origin` (default context) at `now_secs`
@@ -838,23 +959,24 @@ impl<T> ConnectionPool<T> {
         if self.draining {
             return Err(PoolError::Draining);
         }
-        if let Some((_, slot)) = self.find_bucket_slot(key)
-            && let Some(bucket) = self.buckets.get_mut(slot as usize).and_then(Option::as_mut)
-        {
-            Self::evict_expired_in_bucket(bucket, &mut self.idle_index, self.config.idle_timeout_secs, now_secs, &mut self.total_idle);
+        if let Some((_, slot)) = self.find_bucket_slot(key) {
+            self.evict_expired_in_slot(slot, now_secs);
+            let Some(bucket) = self.buckets.get_mut(slot as usize).and_then(Option::as_mut) else {
+                return Err(PoolError::OriginLimitReached);
+            };
             if bucket.total_active_slots() >= self.config.max_active_per_origin {
                 return Err(PoolError::OriginLimitReached);
             }
-            let popped = match self.config.reuse_order {
-                ReuseOrder::Lifo => bucket.idle.pop_back(),
-                ReuseOrder::Fifo => bucket.idle.pop_front(),
+            let pop_idx = match self.config.reuse_order {
+                ReuseOrder::Lifo => bucket.idle_tail,
+                ReuseOrder::Fifo => bucket.idle_head,
             };
             bucket.active += 1;
             self.total_active += 1;
-            return if let Some(entry) = popped {
-                self.idle_index.remove(&(entry.idle_since, entry.seq));
-                self.total_idle = self.total_idle.saturating_sub(1);
-                Ok(AcquireOutcome::Reused(entry.conn))
+            return if pop_idx != IDLE_NONE
+                && let Some((conn, _)) = self.unlink_and_take_idle(pop_idx)
+            {
+                Ok(AcquireOutcome::Reused(conn))
             } else {
                 Ok(AcquireOutcome::NeedNew)
             };
@@ -891,10 +1013,10 @@ impl<T> ConnectionPool<T> {
         let can_pool = !(self.draining || self.config.max_idle_per_origin == 0 || self.config.max_total_idle == 0 || self.config.idle_timeout_secs == 0);
         let mut evicted = None;
         let mut found_slot = self.find_bucket_slot(key).map(|(_, s)| s);
-        if let Some(slot) = found_slot
-            && let Some(bucket) = self.buckets.get_mut(slot as usize).and_then(Option::as_mut)
-        {
-            if bucket.active > 0 {
+        if let Some(slot) = found_slot {
+            if let Some(bucket) = self.buckets.get_mut(slot as usize).and_then(Option::as_mut)
+                && bucket.active > 0
+            {
                 bucket.active -= 1;
                 self.total_active = self.total_active.saturating_sub(1);
             }
@@ -902,13 +1024,12 @@ impl<T> ConnectionPool<T> {
                 self.prune_slot_if_empty(slot);
                 return Some(conn);
             }
-            Self::evict_expired_in_bucket(bucket, &mut self.idle_index, self.config.idle_timeout_secs, now_secs, &mut self.total_idle);
-            if bucket.idle.len() >= self.config.max_idle_per_origin
-                && let Some(old) = bucket.idle.pop_front()
+            self.evict_expired_in_slot(slot, now_secs);
+            let per_origin_victim = self.buckets.get(slot as usize).and_then(Option::as_ref).filter(|b| b.idle_len >= self.config.max_idle_per_origin).map_or(IDLE_NONE, |b| b.idle_head);
+            if per_origin_victim != IDLE_NONE
+                && let Some((old_conn, _)) = self.unlink_and_take_idle(per_origin_victim)
             {
-                self.idle_index.remove(&(old.idle_since, old.seq));
-                self.total_idle = self.total_idle.saturating_sub(1);
-                evicted = Some(old.conn);
+                evicted = Some(old_conn);
             }
         } else if !can_pool {
             return Some(conn);
@@ -925,18 +1046,11 @@ impl<T> ConnectionPool<T> {
                 found_slot = None;
             }
         }
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(1);
-        let entry = IdleEntry { conn, idle_since: now_secs, seq };
         let slot = match found_slot {
             Some(s) => s,
             None => self.insert_new_bucket(key.to_owned_key()),
         };
-        if let Some(bucket) = self.buckets.get_mut(slot as usize).and_then(Option::as_mut) {
-            bucket.idle.push_back(entry);
-        }
-        self.idle_index.insert((now_secs, seq), slot);
-        self.total_idle += 1;
+        self.push_idle_node(slot, conn, now_secs);
         evicted
     }
 
@@ -967,13 +1081,17 @@ impl<T> ConnectionPool<T> {
         self.prune_slot_if_empty(slot);
     }
 
-    /// Evicts up to `max_evictions` expired idle exclusive connections at `now_secs` in O(k log M) time,
+    /// Evicts up to `max_evictions` expired idle exclusive connections at `now_secs` in O(k) time,
     /// without scanning non-expired buckets.
     pub fn evict_expired_bounded(&mut self, now_secs: u64, max_evictions: usize) -> Vec<T> {
         let mut out = Vec::new();
         let timeout = self.config.idle_timeout_secs;
         while out.len() < max_evictions {
-            let Some((&(idle_since, _), _)) = self.idle_index.first_key_value() else {
+            let head = self.global_idle_head;
+            if head == IDLE_NONE {
+                break;
+            }
+            let Some(idle_since) = self.idle_nodes.get(head as usize).and_then(Option::as_ref).map(|n| n.idle_since) else {
                 break;
             };
             if timeout != 0 && now_secs.saturating_sub(idle_since) < timeout {
@@ -1035,11 +1153,15 @@ impl<T> ConnectionPool<T> {
         let Some((_, slot)) = self.find_bucket_slot(key) else {
             return out;
         };
-        if let Some(bucket) = self.buckets.get_mut(slot as usize).and_then(Option::as_mut) {
-            while let Some(entry) = bucket.idle.pop_front() {
-                self.idle_index.remove(&(entry.idle_since, entry.seq));
-                self.total_idle = self.total_idle.saturating_sub(1);
-                out.push(entry.conn);
+        loop {
+            let head = self.buckets.get(slot as usize).and_then(Option::as_ref).map_or(IDLE_NONE, |b| b.idle_head);
+            if head == IDLE_NONE {
+                break;
+            }
+            if let Some((conn, _)) = self.unlink_and_take_idle(head) {
+                out.push(conn);
+            } else {
+                break;
             }
         }
         self.prune_slot_if_empty(slot);
@@ -1228,21 +1350,16 @@ impl<T> ConnectionPool<T> {
         }
     }
 
-    #[inline]
-    fn mux_heap_key(mux_conns: &IntMap<MuxEntry<T>>, id: MuxConnId, bucket_origin: &OriginKey) -> (bool, usize, u64) {
-        mux_conns.get(id.0).map_or((true, usize::MAX, id.0), |e| e.heap_key(id, bucket_origin))
-    }
-
-    fn heap_sift_up(heap: &mut [MuxConnId], mux_conns: &mut IntMap<MuxEntry<T>>, bucket_origin: &OriginKey, mut pos: usize) {
+    fn heap_sift_up(heap: &mut [MuxHeapEntry], mux_conns: &mut IntMap<MuxEntry<T>>, mut pos: usize) -> usize {
+        let item = heap[pos];
+        let item_key = item.key();
+        let start = pos;
         while pos > 0 {
             let parent = (pos - 1) >> 1;
-            let (cid, pid) = (heap[pos], heap[parent]);
-            if Self::mux_heap_key(mux_conns, cid, bucket_origin) < Self::mux_heap_key(mux_conns, pid, bucket_origin) {
-                heap.swap(pos, parent);
-                if let Some(e) = mux_conns.get_mut(cid.0) {
-                    e.bucket_heap_pos = parent;
-                }
-                if let Some(e) = mux_conns.get_mut(pid.0) {
+            let parent_entry = heap[parent];
+            if item_key < parent_entry.key() {
+                heap[pos] = parent_entry;
+                if let Some(e) = mux_conns.get_mut(parent_entry.id.0) {
                     e.bucket_heap_pos = pos;
                 }
                 pos = parent;
@@ -1250,10 +1367,20 @@ impl<T> ConnectionPool<T> {
                 break;
             }
         }
+        if pos != start {
+            heap[pos] = item;
+            if let Some(e) = mux_conns.get_mut(item.id.0) {
+                e.bucket_heap_pos = pos;
+            }
+        }
+        pos
     }
 
-    fn heap_sift_down(heap: &mut [MuxConnId], mux_conns: &mut IntMap<MuxEntry<T>>, bucket_origin: &OriginKey, mut pos: usize) {
+    fn heap_sift_down(heap: &mut [MuxHeapEntry], mux_conns: &mut IntMap<MuxEntry<T>>, mut pos: usize) {
         let len = heap.len();
+        let item = heap[pos];
+        let item_key = item.key();
+        let start = pos;
         loop {
             let left = (pos << 1) + 1;
             if left >= len {
@@ -1261,21 +1388,24 @@ impl<T> ConnectionPool<T> {
             }
             let right = left + 1;
             let mut best = left;
-            if right < len && Self::mux_heap_key(mux_conns, heap[right], bucket_origin) < Self::mux_heap_key(mux_conns, heap[left], bucket_origin) {
+            if right < len && heap[right].key() < heap[left].key() {
                 best = right;
             }
-            let (cid, bid) = (heap[pos], heap[best]);
-            if Self::mux_heap_key(mux_conns, bid, bucket_origin) < Self::mux_heap_key(mux_conns, cid, bucket_origin) {
-                heap.swap(pos, best);
-                if let Some(e) = mux_conns.get_mut(bid.0) {
+            let best_entry = heap[best];
+            if best_entry.key() < item_key {
+                heap[pos] = best_entry;
+                if let Some(e) = mux_conns.get_mut(best_entry.id.0) {
                     e.bucket_heap_pos = pos;
-                }
-                if let Some(e) = mux_conns.get_mut(cid.0) {
-                    e.bucket_heap_pos = best;
                 }
                 pos = best;
             } else {
                 break;
+            }
+        }
+        if pos != start {
+            heap[pos] = item;
+            if let Some(e) = mux_conns.get_mut(item.id.0) {
+                e.bucket_heap_pos = pos;
             }
         }
     }
@@ -1285,12 +1415,16 @@ impl<T> ConnectionPool<T> {
         let Some(bucket) = self.buckets.get_mut(bucket_slot as usize).and_then(Option::as_mut) else {
             return;
         };
-        if bucket.mux_heap.len() <= 1 || pos >= bucket.mux_heap.len() || bucket.mux_heap[pos] != id {
+        if pos >= bucket.mux_heap.len() || bucket.mux_heap[pos].id != id {
             return;
         }
-        Self::heap_sift_up(&mut bucket.mux_heap, &mut self.mux_conns, bucket.key.origin(), pos);
-        let new_pos = self.mux_conns.get(id.0).map_or(pos, |e| e.bucket_heap_pos);
-        Self::heap_sift_down(&mut bucket.mux_heap, &mut self.mux_conns, bucket.key.origin(), new_pos);
+        let updated = self.mux_conns.get(id.0).map_or(MuxHeapEntry { id, unavailable: true, active_streams: usize::MAX }, |e| e.heap_entry(id, bucket.key.origin()));
+        bucket.mux_heap[pos] = updated;
+        if bucket.mux_heap.len() <= 1 {
+            return;
+        }
+        let new_pos = Self::heap_sift_up(&mut bucket.mux_heap, &mut self.mux_conns, pos);
+        Self::heap_sift_down(&mut bucket.mux_heap, &mut self.mux_conns, new_pos);
     }
 
     fn reheap_mux(&mut self, id: MuxConnId) {
@@ -1317,11 +1451,10 @@ impl<T> ConnectionPool<T> {
     }
 
     #[inline]
-    fn select_mux_in_slot(&self, slot: u32, origin: &OriginKey) -> Option<MuxConnId> {
+    fn select_mux_in_slot(&self, slot: u32, _origin: &OriginKey) -> Option<MuxConnId> {
         let bucket = self.buckets.get(slot as usize)?.as_ref()?;
-        let &id = bucket.mux_heap.first()?;
-        let entry = self.mux_conns.get(id.0)?;
-        (entry.state == MuxConnState::Active && entry.active_streams < entry.max_streams && entry.is_authoritative_for(origin)).then_some(id)
+        let top = *bucket.mux_heap.first()?;
+        (!top.unavailable).then_some(top.id)
     }
 
     #[inline]
@@ -1454,6 +1587,7 @@ impl<T> ConnectionPool<T> {
         }
         let id = MuxConnId(self.next_mux_id);
         self.next_mux_id = self.next_mux_id.wrapping_add(1).max(1);
+        let init_heap_entry = MuxHeapEntry { id, unavailable: initial_streams >= max_streams, active_streams: initial_streams };
         let (bucket_slot, heap_pos) = if let Some(slot) = found_slot {
             let mut pos = 0usize;
             if let Some(bucket) = self.buckets.get_mut(slot as usize).and_then(Option::as_mut) {
@@ -1462,13 +1596,13 @@ impl<T> ConnectionPool<T> {
                     self.total_pending_mux_dials = self.total_pending_mux_dials.saturating_sub(1);
                 }
                 pos = bucket.mux_heap.len();
-                bucket.mux_heap.push(id);
+                bucket.mux_heap.push(init_heap_entry);
             }
             (slot, pos)
         } else {
             let slot = self.insert_new_bucket(key.clone());
             if let Some(bucket) = self.buckets.get_mut(slot as usize).and_then(Option::as_mut) {
-                bucket.mux_heap.push(id);
+                bucket.mux_heap.push(init_heap_entry);
             }
             (slot, 0)
         };
@@ -1628,16 +1762,15 @@ impl<T> ConnectionPool<T> {
         }
         if let Some(bucket) = self.buckets.get_mut(entry.bucket_slot as usize).and_then(Option::as_mut) {
             let pos = entry.bucket_heap_pos;
-            if pos < bucket.mux_heap.len() && bucket.mux_heap[pos] == id {
+            if pos < bucket.mux_heap.len() && bucket.mux_heap[pos].id == id {
                 bucket.mux_heap.swap_remove(pos);
                 if pos < bucket.mux_heap.len() {
-                    let moved_id = bucket.mux_heap[pos];
+                    let moved_id = bucket.mux_heap[pos].id;
                     if let Some(me) = self.mux_conns.get_mut(moved_id.0) {
                         me.bucket_heap_pos = pos;
                     }
-                    Self::heap_sift_up(&mut bucket.mux_heap, &mut self.mux_conns, bucket.key.origin(), pos);
-                    let new_pos = self.mux_conns.get(moved_id.0).map_or(pos, |e| e.bucket_heap_pos);
-                    Self::heap_sift_down(&mut bucket.mux_heap, &mut self.mux_conns, bucket.key.origin(), new_pos);
+                    let new_pos = Self::heap_sift_up(&mut bucket.mux_heap, &mut self.mux_conns, pos);
+                    Self::heap_sift_down(&mut bucket.mux_heap, &mut self.mux_conns, new_pos);
                 }
             }
         }
@@ -1847,21 +1980,14 @@ impl<T> ConnectionPool<T> {
     pub fn start_drain(&mut self) -> Vec<T> {
         self.draining = true;
         let mut out = Vec::with_capacity(self.total_idle);
-        self.idle_index.clear();
-        let mut empty_slots = Vec::new();
-        for (idx, cell) in self.buckets.iter_mut().enumerate() {
-            if let Some(bucket) = cell.as_mut() {
-                while let Some(entry) = bucket.idle.pop_front() {
-                    self.total_idle = self.total_idle.saturating_sub(1);
-                    out.push(entry.conn);
-                }
-                if bucket.is_empty() {
-                    empty_slots.push(idx as u32);
-                }
+        while self.global_idle_head != IDLE_NONE {
+            let head = self.global_idle_head;
+            if let Some((conn, slot)) = self.unlink_and_take_idle(head) {
+                out.push(conn);
+                self.prune_slot_if_empty(slot);
+            } else {
+                break;
             }
-        }
-        for slot in empty_slots {
-            self.remove_bucket_slot(slot);
         }
         let mux_ids: Vec<MuxConnId> = self.mux_conns.iter().map(|(id, _)| MuxConnId(id)).collect();
         for id in mux_ids {

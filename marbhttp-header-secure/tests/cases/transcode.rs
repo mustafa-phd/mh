@@ -479,16 +479,20 @@ fn apply_response_transcode_strips_unencoded_digest_case_insensitively() {
     assert_eq!(resp_protected.get(b"unencoded-digest".as_slice()), Some(b"sha-256=:AAAA:".as_slice()));
 
     // 2. Policy allowing digest stripping (allow_strip_integrity_digests == true): negotiates Encode
-    //    with strip_integrity_digests == true, and apply_response_transcode strips Unencoded-Digest
-    //    case-insensitively alongside Content-Digest, Repr-Digest, Digest, and Content-MD5.
+    //    with strip_integrity_digests == true. Per RFC 9530, apply_response_transcode strips
+    //    Content-Digest, Repr-Digest, Digest, and Content-MD5 for all modes, preserves Unencoded-Digest
+    //    under RepresentationChange, and strips Unencoded-Digest case-insensitively under SemanticChange.
     let allow_strip = TranscodePolicy::new().with_allow_strip_integrity_digests(true);
     let plan = negotiate_transcoding_headers(Some(200), Some(&req), &resp_protected, &allow_strip).unwrap();
     assert_eq!(plan.action, TranscodeAction::Encode(TranscodeEncoding::Zstd));
     assert!(plan.headers.strip_integrity_digests);
 
-    for (variant, mode) in
-        [(b"Unencoded-Digest".as_slice(), TranscodeMode::RepresentationChange), (b"UNENCODED-DIGEST".as_slice(), TranscodeMode::SemanticChange), (b"unencoded-digest".as_slice(), TranscodeMode::RepresentationChange)]
-    {
+    for (variant, mode) in [
+        (b"Unencoded-Digest".as_slice(), TranscodeMode::RepresentationChange),
+        (b"UNENCODED-DIGEST".as_slice(), TranscodeMode::SemanticChange),
+        (b"unencoded-digest".as_slice(), TranscodeMode::RepresentationChange),
+        (b"Unencoded-Digest".as_slice(), TranscodeMode::SemanticChange),
+    ] {
         let mut resp = HeaderMap::new();
         resp.insert(KnownHeader::ContentType, b"application/json").unwrap();
         resp.insert(KnownHeader::ContentLength, b"4096").unwrap();
@@ -505,7 +509,11 @@ fn apply_response_transcode_strips_unencoded_digest_case_insensitively() {
         assert!(resp.get(b"content-digest".as_slice()).is_none());
         assert!(resp.get(b"repr-digest".as_slice()).is_none());
         assert!(resp.get(b"digest".as_slice()).is_none());
-        assert!(resp.get(b"unencoded-digest".as_slice()).is_none());
+        if matches!(mode, TranscodeMode::RepresentationChange) {
+            assert_eq!(resp.get(b"unencoded-digest".as_slice()), Some(b"sha-256=:EEEE:".as_slice()));
+        } else {
+            assert!(resp.get(b"unencoded-digest".as_slice()).is_none());
+        }
         assert_eq!(resp.get(KnownHeader::ETag), Some(b"W/\"v1\"".as_slice()));
         assert_eq!(resp.get(KnownHeader::ContentEncoding), Some(b"zstd".as_slice()));
         assert_eq!(resp.get(KnownHeader::ContentLength), Some(b"1024".as_slice()));

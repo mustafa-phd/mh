@@ -1448,3 +1448,302 @@ fn shared_webtransport_protocol_codec_and_origin_policy() {
     assert_eq!(validate_origin_policy(Some(b"https://evil.example"), b"https", b"example.com", None, OriginPolicy::SameOrigin), Err(WtProtocolError::OriginRejected));
     assert!(validate_origin_policy(Some(b"https://app.example"), b"https", b"api.example", None, OriginPolicy::AllowList(&[b"https://app.example"])).is_ok());
 }
+
+#[test]
+fn sig_crypto_ed25519_and_hmac_long_key_and_edge_vectors() {
+    use marbhttp_header_secure::http_sig::{ed25519_public_key, ed25519_sign, ed25519_verify, hmac_sha256, hmac_sha512, verify_hmac_sha256, verify_hmac_sha512};
+
+    // Exercise Ed25519 sign/verify across diverse seeds and message lengths (including 0, block-boundary, multi-block).
+    for seed_byte in [0x00u8, 0x01, 0x55, 0xaa, 0xff] {
+        let seed = [seed_byte; 32];
+        let pk = ed25519_public_key(&seed);
+        for msg_len in [0usize, 1, 31, 32, 63, 64, 127, 128, 257] {
+            let mut msg = [0u8; 257];
+            for (i, b) in msg[..msg_len].iter_mut().enumerate() {
+                *b = (i as u8).wrapping_mul(37).wrapping_add(seed_byte);
+            }
+            let sig = ed25519_sign(&seed, &msg[..msg_len]);
+            assert!(ed25519_verify(&pk, &msg[..msg_len], &sig));
+
+            // Flip a bit in signature -> must reject.
+            let mut bad_sig = sig;
+            bad_sig[0] ^= 0x01;
+            assert!(!ed25519_verify(&pk, &msg[..msg_len], &bad_sig));
+
+            // Non-canonical S (all 0xff in upper half) -> must reject.
+            let mut non_canon = sig;
+            non_canon[32..64].fill(0xff);
+            assert!(!ed25519_verify(&pk, &msg[..msg_len], &non_canon));
+        }
+    }
+
+    // HMAC-SHA256 and HMAC-SHA512 with keys longer than block size (64 / 128 bytes).
+    let long_key_256 = [0xabu8; 131];
+    let long_key_512 = [0xcdu8; 200];
+    let msg = b"RFC 9421 HTTP message signature payload";
+    let mac256 = hmac_sha256(&long_key_256, msg);
+    assert!(verify_hmac_sha256(&long_key_256, msg, &mac256));
+    let mut bad256 = mac256;
+    bad256[31] ^= 0x80;
+    assert!(!verify_hmac_sha256(&long_key_256, msg, &bad256));
+
+    let mac512 = hmac_sha512(&long_key_512, msg);
+    assert!(verify_hmac_sha512(&long_key_512, msg, &mac512));
+    let mut bad512 = mac512;
+    bad512[63] ^= 0x01;
+    assert!(!verify_hmac_sha512(&long_key_512, msg, &bad512));
+}
+
+#[test]
+fn sfv_unescaping_roundtrip_and_limits_for_dict_and_no_vary_search() {
+    use marbhttp_header_secure::{
+        cdn_cache::NoVarySearch,
+        compression_dict::{CompressionDictError, DictionaryId, UseAsDictionary},
+    };
+
+    // UseAsDictionary: escaped \" and \\ in id, match, and match-dest must not double-escape on round-trip.
+    let raw_hdr = br#"match="/app/a\"b\\c/*", id="dict\"1\\2", match-dest=("doc\"a" "script\\b")"#;
+    let parsed = UseAsDictionary::parse(raw_hdr).unwrap();
+    let encoded = enc_with(256, |s| parsed.encode(s));
+    let reparsed = UseAsDictionary::parse(&encoded).unwrap();
+    assert!(reparsed.match_pattern == parsed.match_pattern);
+    assert_eq!(reparsed.id, parsed.id);
+    let policy = marbhttp_header_secure::compression_dict::DictionaryMatchPolicy::new();
+    assert!(policy.matches_dest(&reparsed, Some(b"doc\"a")));
+    assert!(policy.matches_dest(&reparsed, Some(b"script\\b")));
+    assert!(!policy.matches_dest(&reparsed, Some(br#"doc\"a"#)));
+
+    // DictionaryId: escaped \" and \\ must not double-escape on round-trip.
+    let raw_did = br#""my\"dict\\id""#;
+    let did = DictionaryId::parse(raw_did).unwrap();
+    let did_enc = enc_with(64, |s| did.encode(s));
+    assert_eq!(did_enc, raw_did);
+
+    // Logical 1024-byte ID limit: 512 escaped \" pairs => 1024 raw bytes, 512 logical bytes (OK);
+    // 1024 logical bytes with escapes (raw > 1024) => OK; 1025 logical bytes => IdTooLong.
+    let mut exact_1024_logical = [0u8; 1030];
+    exact_1024_logical[0] = b'"';
+    exact_1024_logical[1] = b'\\';
+    exact_1024_logical[2] = b'"';
+    exact_1024_logical[3] = b'\\';
+    exact_1024_logical[4] = b'\\';
+    // 2 logical bytes written above; fill 1022 more 'a' => 1024 logical bytes, 1026 raw bytes inside quotes.
+    for b in &mut exact_1024_logical[5..1027] {
+        *b = b'a';
+    }
+    exact_1024_logical[1027] = b'"';
+    assert!(DictionaryId::parse(&exact_1024_logical[..1028]).is_ok());
+
+    let mut over_1025_logical = [0u8; 1030];
+    over_1025_logical[..1027].copy_from_slice(&exact_1024_logical[..1027]);
+    over_1025_logical[1027] = b'b';
+    over_1025_logical[1028] = b'"';
+    assert_eq!(DictionaryId::parse(&over_1025_logical[..1029]), Err(CompressionDictError::IdTooLong));
+
+    // NoVarySearch: SFV escaped rule strings match percent-encoded query keys and round-trip without double-escaping.
+    let nvs_raw = br#"params=("a\"b" "c\\d"), key-order"#;
+    let nvs = NoVarySearch::parse(nvs_raw).unwrap();
+    let nvs_enc = enc_with(128, |s| nvs.encode(s));
+    let nvs2 = NoVarySearch::parse(&nvs_enc).unwrap();
+    assert!(nvs2.ignores_param(b"a\"b"));
+    assert!(nvs2.ignores_param(b"c\\d"));
+    assert!(nvs2.ignores_param(b"a%22b"));
+    assert!(nvs2.ignores_param(b"c%5Cd"));
+    assert!(!nvs2.ignores_param(b"other"));
+    assert!(nvs2.urls_equivalent(b"/x?k=1&a%22b=9&c%5Cd=8", b"/x?k=1"));
+    assert!(nvs2.urls_equivalent(b"/x?p=1&q=2&a%22b=foo", b"/x?q=2&p=1"));
+}
+
+#[test]
+fn compression_dict_url_pattern_relative_query_regex_and_linear_wildcard() {
+    use marbhttp_header_secure::compression_dict::{DictionaryMatchPolicy, UseAsDictionary};
+
+    let policy = DictionaryMatchPolicy::new();
+    let dict_uri = b"https://example.com/static/v1/dict.bin";
+
+    // Relative path pattern ("*.js") resolves relative to /static/v1/
+    let rel_js = UseAsDictionary::parse(b"match=\"*.js\"").unwrap();
+    assert!(policy.matches_request(&rel_js, dict_uri, b"https://example.com/static/v1/app.js", Some(b"script")));
+    assert!(!policy.matches_request(&rel_js, dict_uri, b"https://example.com/other/app.js", Some(b"script")));
+
+    // Dot-segment relative pattern ("../shared/*.js") resolves to /static/shared/*.js
+    let dot_rel = UseAsDictionary::parse(b"match=\"../shared/*.js\"").unwrap();
+    assert!(policy.matches_request(&dot_rel, dict_uri, b"https://example.com/static/shared/lib.js", Some(b"script")));
+    assert!(!policy.matches_request(&dot_rel, dict_uri, b"https://example.com/static/v1/lib.js", Some(b"script")));
+
+    // Query-only relative pattern ("?v=*") resolves against dict_uri path /static/v1/dict.bin
+    let q_rel = UseAsDictionary::parse(b"match=\"?v=*\"").unwrap();
+    assert!(policy.matches_request(&q_rel, dict_uri, b"https://example.com/static/v1/dict.bin?v=42", None));
+    assert!(!policy.matches_request(&q_rel, dict_uri, b"https://example.com/static/v1/dict.bin", None));
+    assert!(!policy.matches_request(&q_rel, dict_uri, b"https://example.com/static/v1/dict.bin?x=1", None));
+
+    // Protocol-relative pattern ("//example.com/app/*") inherits scheme from dict_uri
+    let proto_rel = UseAsDictionary::parse(b"match=\"//example.com/app/*\"").unwrap();
+    assert!(policy.matches_request(&proto_rel, dict_uri, b"https://example.com/app/main.js", None));
+    assert!(!policy.matches_request(&proto_rel, dict_uri, b"http://example.com/app/main.js", None));
+
+    // Pattern without '?' matches requests both with and without query strings (RFC 9842 / URLPattern)
+    let no_q = UseAsDictionary::parse(b"match=\"/app/*.js\"").unwrap();
+    assert!(policy.matches_request(&no_q, dict_uri, b"https://example.com/app/main.js", None));
+    assert!(policy.matches_request(&no_q, dict_uri, b"https://example.com/app/main.js?v=123&cache=bust", None));
+
+    // Pattern with '?' enforces query matching; trailing '?' matches empty query only
+    let with_q = UseAsDictionary::parse(b"match=\"/app/*.js?v=1\"").unwrap();
+    assert!(policy.matches_request(&with_q, dict_uri, b"https://example.com/app/main.js?v=1", None));
+    assert!(!policy.matches_request(&with_q, dict_uri, b"https://example.com/app/main.js?v=2", None));
+    assert!(!policy.matches_request(&with_q, dict_uri, b"https://example.com/app/main.js", None));
+
+    let empty_q = UseAsDictionary::parse(b"match=\"/app/main.js?\"").unwrap();
+    assert!(policy.matches_request(&empty_q, dict_uri, b"https://example.com/app/main.js", None));
+    assert!(policy.matches_request(&empty_q, dict_uri, b"https://example.com/app/main.js?", None));
+    assert!(!policy.matches_request(&empty_q, dict_uri, b"https://example.com/app/main.js?a=1", None));
+
+    // Custom URLPattern regex groups (...) must be rejected (RFC 9842 ReDoS safeguard)
+    let regex_grp = UseAsDictionary::parse(b"match=\"/app/([0-9]+).js\"").unwrap();
+    assert!(!policy.matches_request(&regex_grp, dict_uri, b"https://example.com/app/123.js", None));
+    let regex_alt = UseAsDictionary::parse(b"match=\"/app/(a|b).js\"").unwrap();
+    assert!(!policy.matches_request(&regex_alt, dict_uri, b"https://example.com/app/a.js", None));
+
+    // Adversarial multi-wildcard pattern must execute in linear time without backtracking blowup.
+    let pat = b"match=\"/a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b\"";
+    let adv = UseAsDictionary::parse(pat).unwrap();
+    let mut long_req = [b'a'; 2048];
+    let prefix = b"https://example.com/";
+    long_req[..prefix.len()].copy_from_slice(prefix);
+    assert!(!policy.matches_request(&adv, dict_uri, &long_req, None));
+    long_req[2047] = b'b';
+    assert!(policy.matches_request(&adv, dict_uri, &long_req, None));
+}
+
+#[test]
+fn websocket_canonical_fast_path_and_http_sig_slice_parity() {
+    use marbhttp_header_secure::websocket::{SecWebSocketExtensions, SecWebSocketProtocol, Upgrade};
+
+    // Canonical inputs emit identically; non-canonical inputs normalize OWS cleanly.
+    let up_canon = Upgrade::parse(b"websocket, h2c/1.0").unwrap();
+    let up_dirty = Upgrade::parse(b"  websocket ,   h2c/1.0  ").unwrap();
+    assert_eq!(enc_with(64, |s| up_canon.encode(s)), b"websocket, h2c/1.0");
+    assert_eq!(enc_with(64, |s| up_dirty.encode(s)), b"websocket, h2c/1.0");
+
+    let proto_canon = SecWebSocketProtocol::parse(b"chat, superchat").unwrap();
+    let proto_dirty = SecWebSocketProtocol::parse(b"chat,superchat").unwrap();
+    assert_eq!(enc_with(64, |s| proto_canon.encode(s)), b"chat, superchat");
+    assert_eq!(enc_with(64, |s| proto_dirty.encode(s)), b"chat, superchat");
+
+    let ext_canon = SecWebSocketExtensions::parse(b"permessage-deflate; client_max_window_bits=15, x-webkit-deflate-frame").unwrap();
+    let ext_dirty = SecWebSocketExtensions::parse(b"permessage-deflate ; client_max_window_bits = 15 , x-webkit-deflate-frame").unwrap();
+    assert_eq!(enc_with(128, |s| ext_canon.encode(s)), b"permessage-deflate; client_max_window_bits=15, x-webkit-deflate-frame");
+    assert_eq!(enc_with(128, |s| ext_dirty.encode(s)), b"permessage-deflate; client_max_window_bits=15, x-webkit-deflate-frame");
+
+    // HTTP signature slice-resolver fast path matches streaming path and rejects CRLF with InvalidComponent.
+    let comps = [ComponentId::derived(DerivedComponent::Method), ComponentId::field(b"host")];
+    let params = SignatureParams::new().with_created(1_700_000_000);
+    let fast = enc_with(256, |s| {
+        encode_signature_base(
+            &comps,
+            &params,
+            |c| match c.name {
+                b"@method" => Some(b"GET".as_slice()),
+                b"host" => Some(b"example.com".as_slice()),
+                _ => None,
+            },
+            s,
+        )
+    });
+    let stream = enc_with(256, |s| {
+        encode_signature_base_with(
+            &comps,
+            &params,
+            |c, dst| {
+                let v = match c.name {
+                    b"@method" => b"GET".as_slice(),
+                    b"host" => b"example.com".as_slice(),
+                    _ => return Err(HttpSigError::MissingComponent),
+                };
+                dst.try_extend_from_slice(v)?;
+                Ok(())
+            },
+            s,
+        )
+    });
+    assert_eq!(fast, stream);
+
+    let mut crlf_buf = [0u8; 256];
+    let mut crlf_sink = SliceSink::new(&mut crlf_buf);
+    let err = encode_signature_base(&comps, &params, |_| Some(b"bad\r\nvalue".as_slice()), &mut crlf_sink);
+    assert_eq!(err, Err(HttpSigError::InvalidComponent));
+    assert!(crlf_sink.as_slice().is_empty());
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn connection_pool_intrusive_idle_non_monotonic_and_mux_heap_edge_cases() {
+    use marbhttp_header_secure::{AcquireOutcome, ConnectionPool, MuxAcquireOutcome, MuxReleaseOutcome, OriginKey, PoolConfig, PoolKey, ReuseOrder};
+
+    let key_a = OriginKey::new(b"https", b"a.example", 443);
+    let key_b = OriginKey::new(b"https", b"b.example", 443);
+    let mux_key = PoolKey::from_origin(key_a.clone());
+
+    // Non-monotonic timestamps + global idle eviction + evict_expired.
+    let cfg = PoolConfig::new().with_max_total_idle(3).with_max_idle_per_origin(3).with_idle_timeout_secs(100).with_reuse_order(ReuseOrder::Lifo);
+    let mut pool = ConnectionPool::<u32>::new(cfg);
+
+    assert_eq!(pool.acquire(&key_a, 10), Ok(AcquireOutcome::NeedNew));
+    assert_eq!(pool.acquire(&key_a, 10), Ok(AcquireOutcome::NeedNew));
+    assert_eq!(pool.acquire(&key_b, 10), Ok(AcquireOutcome::NeedNew));
+    assert_eq!(pool.acquire(&key_b, 10), Ok(AcquireOutcome::NeedNew));
+
+    // Release with out-of-order timestamps (50, 20, 40) to exercise sorted fallback in intrusive list.
+    assert_eq!(pool.release(&key_a, 101, 50), None);
+    assert_eq!(pool.release(&key_a, 102, 20), None);
+    assert_eq!(pool.release(&key_b, 103, 40), None);
+    // Global cap is 3; releasing 104 at ts=60 must evict the globally oldest idle (102 @ ts=20).
+    assert_eq!(pool.release(&key_b, 104, 60), Some(102));
+    assert_eq!(pool.stats().total_idle, 3);
+
+    // At now=145, 103 (ts=40, age 105 >= 100) expires; 101 (ts=50) and 104 (ts=60) remain.
+    let expired = pool.evict_expired(145);
+    assert_eq!(expired.as_slice(), &[103]);
+    assert_eq!(pool.stats().total_idle, 2);
+
+    // LIFO checkout from key_a returns 101.
+    assert_eq!(pool.acquire(&key_a, 145), Ok(AcquireOutcome::Reused(101)));
+    assert_eq!(pool.stats().total_idle, 1);
+    pool.discard(&key_a);
+
+    // Mux heap: 3 H2 connections with varying active streams must always select least-loaded.
+    let mut mux_pool = ConnectionPool::<&'static str>::new(PoolConfig::new());
+    let m1 = mux_pool.register_mux_conn(&mux_key, "c1", 4, 0, 10).unwrap();
+    let m2 = mux_pool.register_mux_conn(&mux_key, "c2", 4, 0, 10).unwrap();
+    let m3 = mux_pool.register_mux_conn(&mux_key, "c3", 4, 0, 10).unwrap();
+
+    // First 3 acquisitions spread across m1, m2, m3 (0 -> 1 each).
+    let s1 = match mux_pool.acquire_mux_stream(&mux_key, 11).unwrap() {
+        MuxAcquireOutcome::Reused { id, active_streams: 1, .. } => id,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let s2 = match mux_pool.acquire_mux_stream(&mux_key, 11).unwrap() {
+        MuxAcquireOutcome::Reused { id, active_streams: 1, .. } => id,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let s3 = match mux_pool.acquire_mux_stream(&mux_key, 11).unwrap() {
+        MuxAcquireOutcome::Reused { id, active_streams: 1, .. } => id,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert_ne!(s1, s2);
+    assert_ne!(s2, s3);
+    assert_ne!(s1, s3);
+
+    // Release stream on s2 -> s2 now has 0 active streams and must be picked next.
+    assert_eq!(mux_pool.release_mux_stream(s2, 12), MuxReleaseOutcome::StillActive { active_streams: 0 });
+    assert_eq!(mux_pool.acquire_mux_stream(&mux_key, 13), Ok(MuxAcquireOutcome::Reused { id: s2, active_streams: 1, max_streams: 4 }));
+
+    // Mark m1 draining/goaway -> must not be selected even if it has 0 streams.
+    assert_eq!(mux_pool.release_mux_stream(m1, 14), MuxReleaseOutcome::StillActive { active_streams: 0 });
+    assert_eq!(mux_pool.mark_mux_goaway(m1), Some("c1"));
+    let next = match mux_pool.acquire_mux_stream(&mux_key, 15).unwrap() {
+        MuxAcquireOutcome::Reused { id, .. } => id,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert!(next == m2 || next == m3);
+}
