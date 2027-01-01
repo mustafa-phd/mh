@@ -67,7 +67,6 @@ fn hash_type_id(tid: TypeId, seed: u64) -> u64 {
 }
 const SMALL_CAP: usize = 4;
 type ExtSlot = Option<(TypeId, Box<dyn AnyClone>)>;
-
 enum ExtensionsInner {
     Small { entries: [ExtSlot; SMALL_CAP], len: u8, seed: u64 },
     Map(KeyValTable<ExtSlot>),
@@ -126,9 +125,7 @@ impl ExtensionsInner {
     }
     #[inline(always)]
     fn map_find(kv: &KeyValTable<ExtSlot>, tid: TypeId) -> Option<usize> {
-        if kv.len() == 0 {
-            return None;
-        }
+        crate::ret_if!(kv.len() == 0, None);
         kv.find_by(hash_type_id(tid, kv.seed()), |e| e.as_ref().is_some_and(|e| e.0 == tid))
     }
     #[inline(always)]
@@ -286,9 +283,7 @@ impl ExtensionsInner {
                         if v.is_some() {
                             *v = None;
                             rem -= 1;
-                            if rem == 0 {
-                                break;
-                            }
+                            crate::brk_if!(rem == 0);
                         }
                     }
                 }
@@ -296,7 +291,6 @@ impl ExtensionsInner {
         }
     }
 }
-
 /// Lazily allocated type map for attaching arbitrary `Clone + Send + Sync + 'static` state to [`crate::RequestHead`] and [`crate::ResponseHead`].
 ///
 /// Empty instances occupy a single pointer word and perform zero heap allocations.
@@ -308,12 +302,8 @@ impl ExtensionsInner {
 /// #[derive(Clone, Debug, PartialEq, Eq)]
 /// struct RequestId(u64);
 ///
-/// let mut ext = Extensions::new();
-/// assert!(ext.is_empty());
-/// assert_eq!(ext.insert(RequestId(42)), None);
-/// assert_eq!(ext.get::<RequestId>(), Some(&RequestId(42)));
-/// assert_eq!(ext.remove::<RequestId>(), Some(RequestId(42)));
-/// assert!(ext.is_empty());
+/// let mut ext = Extensions::new(); assert!(ext.is_empty()); assert_eq!(ext.insert(RequestId(42)), None); assert_eq!(ext.get::<RequestId>(), Some(&RequestId(42)));
+/// assert_eq!(ext.remove::<RequestId>(), Some(RequestId(42))); assert!(ext.is_empty());
 /// ```
 #[derive(Clone, Default)]
 pub struct Extensions {
@@ -326,55 +316,31 @@ impl fmt::Debug for Extensions {
     }
 }
 impl Extensions {
-    #[doc = "Creates an empty [`Extensions`] container with zero heap allocations."]
-    #[inline(always)]
-    pub const fn new() -> Self {
-        Self { map: None }
-    }
-    #[doc = "Creates an empty [`Extensions`] container seeded explicitly for `TypeId` hashing."]
-    #[inline]
-    pub fn with_seed(seed: u64) -> Self {
-        Self { map: Some(Box::new(ExtensionsInner::with_seed(seed))) }
+    crate::pub_getters! {
+        #[inline(always)] const fn new() -> Self => Self { map: None }, "Creates an empty [`Extensions`] container with zero heap allocations.";
+        "Creates an empty [`Extensions`] container seeded explicitly for `TypeId` hashing." => fn with_seed(seed: u64) -> Self = Self { map: Some(Box::new(ExtensionsInner::with_seed(seed))) };
+        #[inline(always)] is_empty(&self) -> bool => self.len() == 0, "Returns `true` if no extension values are stored.";
+        #[inline(always)] len(&self) -> usize => self.map.as_deref().map_or(0, |inner| inner.len()), "Returns the number of stored extension values.";
+        "Returns a shared reference to the stored value of type `T`, if present." => fn get[T: Send + Sync + 'static](&self) -> Option<&T> = self.map.as_deref()?.get_any(TypeId::of::<T>())?.downcast_ref::<T>();
+        "Returns `true` if a value of type `T` is stored in this container." => fn contains[T: Send + Sync + 'static](&self) -> bool = self.map.as_deref().is_some_and(|inner| inner.contains(TypeId::of::<T>()));
+        "Returns a mutable reference to the stored value of type `T`, if present." =>
+            fn get_mut[T: Send + Sync + 'static](&mut self) -> Option<&mut T> = self.map.as_deref_mut()?.get_any_mut(TypeId::of::<T>())?.downcast_mut::<T>();
+        "Returns a mutable reference to the stored value of type `T`, inserting `value` if absent." =>
+            fn get_or_insert[T: Clone + Send + Sync + 'static](&mut self, value: T) -> &mut T = self.get_or_insert_with(|| value);
+        "Returns a mutable reference to the stored value of type `T`, inserting `T::default()` if absent." =>
+            fn get_or_insert_default[T: Default + Clone + Send + Sync + 'static](&mut self) -> &mut T = self.get_or_insert_with(T::default);
+        "Removes and returns the stored value of type `T`, if present." =>
+            fn remove[T: Send + Sync + 'static](&mut self) -> Option<T> = self.map.as_deref_mut()?.remove_boxed(TypeId::of::<T>()).and_then(|b| b.into_any().downcast::<T>().ok()).map(|b| *b);
     }
     #[doc = "Inserts a typed value into this map, returning the previous value of the same type if present."]
     #[inline]
     pub fn insert<T: Clone + Send + Sync + 'static>(&mut self, val: T) -> Option<T> {
         self.map.get_or_insert_with(|| Box::new(ExtensionsInner::new())).insert_boxed(TypeId::of::<T>(), Box::new(val)).and_then(|b| b.into_any().downcast::<T>().ok()).map(|b| *b)
     }
-    #[doc = "Returns a shared reference to the stored value of type `T`, if present."]
-    #[inline]
-    pub fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
-        self.map.as_deref()?.get_any(TypeId::of::<T>())?.downcast_ref::<T>()
-    }
-    #[doc = "Returns a mutable reference to the stored value of type `T`, if present."]
-    #[inline]
-    pub fn get_mut<T: Send + Sync + 'static>(&mut self) -> Option<&mut T> {
-        self.map.as_deref_mut()?.get_any_mut(TypeId::of::<T>())?.downcast_mut::<T>()
-    }
-    #[doc = "Returns a mutable reference to the stored value of type `T`, inserting `value` if absent."]
-    #[inline]
-    pub fn get_or_insert<T: Clone + Send + Sync + 'static>(&mut self, value: T) -> &mut T {
-        self.get_or_insert_with(|| value)
-    }
     #[doc = "Returns a mutable reference to the stored value of type `T`, inserting `f()` if absent."]
     #[inline]
     pub fn get_or_insert_with<T: Clone + Send + Sync + 'static, F: FnOnce() -> T>(&mut self, f: F) -> &mut T {
         self.map.get_or_insert_with(|| Box::new(ExtensionsInner::new())).get_or_insert_with(TypeId::of::<T>(), f)
-    }
-    #[doc = "Returns a mutable reference to the stored value of type `T`, inserting `T::default()` if absent."]
-    #[inline]
-    pub fn get_or_insert_default<T: Default + Clone + Send + Sync + 'static>(&mut self) -> &mut T {
-        self.get_or_insert_with(T::default)
-    }
-    #[doc = "Returns `true` if a value of type `T` is stored in this container."]
-    #[inline]
-    pub fn contains<T: Send + Sync + 'static>(&self) -> bool {
-        self.map.as_deref().is_some_and(|inner| inner.contains(TypeId::of::<T>()))
-    }
-    #[doc = "Removes and returns the stored value of type `T`, if present."]
-    #[inline]
-    pub fn remove<T: Send + Sync + 'static>(&mut self) -> Option<T> {
-        self.map.as_deref_mut()?.remove_boxed(TypeId::of::<T>()).and_then(|b| b.into_any().downcast::<T>().ok()).map(|b| *b)
     }
     #[doc = "Removes all stored extensions while retaining backing table capacity."]
     #[inline]
@@ -383,22 +349,10 @@ impl Extensions {
             inner.clear();
         }
     }
-    #[doc = "Returns `true` if no extension values are stored."]
-    #[inline(always)]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-    #[doc = "Returns the number of stored extension values."]
-    #[inline(always)]
-    pub fn len(&self) -> usize {
-        self.map.as_deref().map_or(0, |inner| inner.len())
-    }
     #[doc = "Moves all extensions from `other` into `self`, overwriting any colliding types."]
     pub fn extend(&mut self, other: Self) {
         let Some(other_inner) = other.map else { return };
-        if other_inner.len() == 0 {
-            return;
-        }
+        crate::ret_if!(other_inner.len() == 0);
         if self.is_empty() {
             self.map = Some(other_inner);
             return;

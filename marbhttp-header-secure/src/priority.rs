@@ -15,13 +15,8 @@ use crate::{doc_struct, impl_default, ByteSink, SinkOverflow};
 /// Zero-allocation RFC 9651 Structured Field Values parser and [`ByteSink`] serializer.
 ///
 /// ```
-/// use marbhttp_header_secure::{sfv::{encode_item, parse_item, BareItem}, SliceSink};
-/// let item = parse_item(b"42;foo=bar").unwrap();
-/// assert_eq!(item.bare, BareItem::Integer(42));
-/// let mut buf = [0u8; 32];
-/// let mut sink = SliceSink::new(&mut buf);
-/// encode_item(item.bare, &[(b"foo", BareItem::Token(b"bar"))], &mut sink).unwrap();
-/// assert_eq!(sink.as_slice(), b"42;foo=bar");
+/// use marbhttp_header_secure::{sfv::{encode_item, parse_item, BareItem}, SliceSink}; let item = parse_item(b"42;foo=bar").unwrap(); assert_eq!(item.bare, BareItem::Integer(42)); let mut buf = [0u8; 32];
+/// let mut sink = SliceSink::new(&mut buf); encode_item(item.bare, &[(b"foo", BareItem::Token(b"bar"))], &mut sink).unwrap(); assert_eq!(sink.as_slice(), b"42;foo=bar");
 /// ```
 pub mod sfv {
     use crate::{
@@ -31,7 +26,6 @@ pub mod sfv {
 
     pub(crate) const MAX_INT: i64 = 999_999_999_999_999;
     pub(crate) const MIN_INT: i64 = -MAX_INT;
-
     doc_enum! {
         /// Error returned when parsing or serializing an RFC 9651 Structured Field Value.
         #[non_exhaustive]
@@ -44,27 +38,20 @@ pub mod sfv {
             Overflow => "Destination [`ByteSink`] overflowed.";
         }
     }
-    #[doc = "Zero-copy RFC 9651 §3.3 Bare Item."]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum BareItem<'a> {
-        #[doc = "RFC 9651 §3.3.1 Integer (`-999_999_999_999_999..=999_999_999_999_999`)."]
-        Integer(i64),
-        #[doc = "RFC 9651 §3.3.2 Decimal scaled by `1000` (thousandths, e.g. `1.5` => `1500`, `-0.25` => `-250`)."]
-        Decimal(i64),
-        #[doc = "RFC 9651 §3.3.3 String (borrowed raw bytes inside `\"...\"` when parsed; unescaped bytes when passed to [`encode_item`]/[`encode_list`]/[`encode_dict`])."]
-        String(&'a [u8]),
-        #[doc = "RFC 9651 §3.3.3 pre-escaped wire String bytes (emitted verbatim inside `\"...\"` without re-escaping)."]
-        RawString(&'a [u8]),
-        #[doc = "RFC 9651 §3.3.4 Token."]
-        Token(&'a [u8]),
-        #[doc = "RFC 9651 §3.3.5 Byte Sequence (borrowed base64 bytes inside `:...:`)."]
-        ByteSequence(&'a [u8]),
-        #[doc = "RFC 9651 §3.3.6 Boolean (`?0` / `?1`)."]
-        Boolean(bool),
-        #[doc = "RFC 9651 §3.3.7 Date (`@<integer>`)."]
-        Date(i64),
-        #[doc = "RFC 9651 §3.3.8 Display String (borrowed bytes inside `%\"...\"`)."]
-        DisplayString(&'a [u8]),
+    crate::doc_enum! {
+        #[doc = "Zero-copy RFC 9651 §3.3 Bare Item."]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum BareItem<'a> {
+            "RFC 9651 §3.3.1 Integer (`-999_999_999_999_999..=999_999_999_999_999`)." => Integer(i64);
+            "RFC 9651 §3.3.2 Decimal scaled by `1000` (thousandths, e.g. `1.5` => `1500`, `-0.25` => `-250`)." => Decimal(i64);
+            "RFC 9651 §3.3.3 String (borrowed raw bytes inside `\"...\"` when parsed; unescaped bytes when passed to [`encode_item`]/[`encode_list`]/[`encode_dict`])." => String(&'a [u8]);
+            "RFC 9651 §3.3.3 pre-escaped wire String bytes (emitted verbatim inside `\"...\"` without re-escaping)." => RawString(&'a [u8]);
+            "RFC 9651 §3.3.4 Token." => Token(&'a [u8]);
+            "RFC 9651 §3.3.5 Byte Sequence (borrowed base64 bytes inside `:...:`)." => ByteSequence(&'a [u8]);
+            "RFC 9651 §3.3.6 Boolean (`?0` / `?1`)." => Boolean(bool);
+            "RFC 9651 §3.3.7 Date (`@<integer>`)." => Date(i64);
+            "RFC 9651 §3.3.8 Display String (borrowed bytes inside `%\"...\"`)." => DisplayString(&'a [u8]);
+        }
     }
     #[doc = "Zero-copy RFC 9651 §3.1.2 Parameters slice (`;k=v;k2`)."]
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -181,9 +168,7 @@ pub mod sfv {
         let Some(&b) = s.get(i) else {
             return i;
         };
-        if (CHAR_FLAGS[b as usize] & flag) == 0 {
-            return i;
-        }
+        crate::ret_if!((CHAR_FLAGS[b as usize] & flag) == 0, i);
         i += 1;
         while i + 8 <= s.len() {
             let m = swar_bad(read_le_u64(s, i));
@@ -242,9 +227,7 @@ pub mod sfv {
                     }
                     i += 8;
                 }
-                if i == s.len() {
-                    break;
-                }
+                crate::brk_if!(i == s.len());
             }
             let b = match s[i] {
                 b'"' if REQUIRE_QUOTE => return utf8.is_complete().then_some(i),
@@ -260,9 +243,7 @@ pub mod sfv {
                 }
                 _ => return None,
             };
-            if !utf8.push(b) {
-                return None;
-            }
+            crate::ret_if!(!utf8.push(b), None);
         }
         (!REQUIRE_QUOTE && utf8.is_complete()).then_some(i)
     }
@@ -278,9 +259,7 @@ pub mod sfv {
             if next > i {
                 on_slice(&raw[i..next])?;
             }
-            if next == raw.len() {
-                break;
-            }
+            crate::brk_if!(next == raw.len());
             ensure!(raw[next] == b'\\' && matches!(raw.get(next + 1), Some(b'"' | b'\\')), err);
             on_slice(&raw[next + usize::from(unescape)..next + 2])?;
             i = next + 2;
@@ -290,9 +269,7 @@ pub mod sfv {
     #[inline]
     fn finish_member_delim(raw: &[u8], pos: &mut usize) -> Result<bool, SfvError> {
         let p = *pos;
-        if p == raw.len() {
-            return Ok(true);
-        }
+        crate::ret_if!(p == raw.len(), Ok(true));
         if raw[p] == b',' {
             if p + 2 < raw.len() && raw[p + 1] == b' ' && !matches!(raw[p + 2], b' ' | b'\t') {
                 *pos = p + 2;
@@ -335,9 +312,7 @@ pub mod sfv {
         let (mut val, mut int_digits) = (0i64, 0u8);
         while p + 4 <= len && (!VALIDATE || int_digits <= 11) {
             let w = crate::read_le_u32(s, p);
-            if ((w | w.wrapping_sub(0x3030_3030) | w.wrapping_add(0x4646_4646)) & 0x8080_8080) != 0 {
-                break;
-            }
+            crate::brk_if!(((w | w.wrapping_sub(0x3030_3030) | w.wrapping_add(0x4646_4646)) & 0x8080_8080) != 0);
             let d = w & 0x0f0f_0f0f;
             let d = (d * 10 + (d >> 8)) & 0x00ff_00ff;
             val = val * 10_000 + ((d * 100 + (d >> 16)) & 0x0000_ffff) as i64;
@@ -346,9 +321,7 @@ pub mod sfv {
         }
         while p < len {
             let d = s[p].wrapping_sub(b'0');
-            if d > 9 {
-                break;
-            }
+            crate::brk_if!(d > 9);
             if VALIDATE {
                 int_digits += 1;
                 ensure!(int_digits <= 15, SfvError::NumberOutOfRange);
@@ -368,9 +341,7 @@ pub mod sfv {
             let (mut frac_val, mut frac) = (0i64, 0u8);
             while let Some(&b) = s.get(*i) {
                 let d = b.wrapping_sub(b'0');
-                if d > 9 {
-                    break;
-                }
+                crate::brk_if!(d > 9);
                 frac += 1;
                 if VALIDATE {
                     ensure!(frac <= 3, SfvError::InvalidSyntax);
@@ -540,9 +511,7 @@ pub mod sfv {
                 while s.get(*i) == Some(&b' ') {
                     (*i, sp) = (*i + 1, true);
                 }
-                if s.get(*i) == Some(&b')') {
-                    break;
-                }
+                crate::brk_if!(s.get(*i) == Some(&b')'));
                 ensure!(sp, SfvError::InvalidSyntax);
             }
         } else {
@@ -556,9 +525,7 @@ pub mod sfv {
                     }
                     *i += 8;
                 }
-                if *i >= s.len() {
-                    return Err(SfvError::InvalidSyntax);
-                }
+                crate::bail_if!(*i >= s.len(), SfvError::InvalidSyntax);
                 match s[*i] {
                     b')' => break,
                     b'"' => {
@@ -595,9 +562,7 @@ pub mod sfv {
                 }
                 i += 8;
             }
-            if i >= s.len() {
-                return s.len();
-            }
+            crate::ret_if!(i >= s.len(), s.len());
             match s[i] {
                 b',' => return i,
                 b'"' => {
@@ -822,9 +787,7 @@ pub mod sfv {
                 }
                 s = (s + 1) & mask;
             }
-            if spill.is_some() {
-                break;
-            }
+            crate::brk_if!(spill.is_some());
         }
         if let Some(first) = spill {
             return on_spill(&entries, first, &mut iter, default_v, &mut emit);
@@ -907,9 +870,7 @@ pub mod sfv {
     }
     #[inline]
     pub(crate) fn write_parsed_params(params: &Params<'_>, out: &mut dyn ByteSink) -> Result<(), SfvError> {
-        if params.is_empty() {
-            return Ok(());
-        }
+        crate::ret_if!(params.is_empty(), Ok(()));
         write_dedup_iter(params.iter().map(|(k, v)| Ok((k, as_parsed_bare(v)))), BareItem::Boolean(true), |_, k, v| write_param_kv::<true>(k, v, out))
     }
     #[inline]
@@ -946,28 +907,16 @@ pub mod sfv {
     impl<'a> Params<'a> {
         #[doc = "Empty parameter set."]
         pub const EMPTY: Self = Self { raw: b"" };
-        #[doc = "Returns the validated raw wire bytes of these parameters."]
-        #[inline]
-        pub const fn as_bytes(&self) -> &'a [u8] {
-            self.raw
-        }
-        #[doc = "Returns `true` when no parameters are present."]
-        #[inline]
-        pub const fn is_empty(&self) -> bool {
-            self.raw.is_empty()
-        }
-        #[doc = "Returns a zero-copy iterator over `(key, BareItem)` parameters."]
-        #[inline]
-        pub const fn iter(&self) -> ParamsIter<'a> {
-            ParamsIter { raw: self.raw, pos: 0 }
+        crate::pub_getters! {
+            "Returns the validated raw wire bytes of these parameters." => const as_bytes(&self) -> &'a [u8] = self.raw;
+            "Returns `true` when no parameters are present." => const is_empty(&self) -> bool = self.raw.is_empty();
+            "Returns a zero-copy iterator over `(key, BareItem)` parameters." => const iter(&self) -> ParamsIter<'a> = ParamsIter { raw: self.raw, pos: 0 };
         }
         #[doc = "Looks up `key`, returning the last value per RFC 9651 §3.1.2 overwrite rules."]
         #[inline]
         pub fn get(&self, key: &[u8]) -> Option<BareItem<'a>> {
             let s = self.raw;
-            if s.is_empty() {
-                return None;
-            }
+            crate::ret_if!(s.is_empty(), None);
             let (mut pos, mut found_val_pos) = (0usize, None::<Option<usize>>);
             while s.get(pos) == Some(&b';') {
                 pos += 1;
@@ -995,9 +944,7 @@ pub mod sfv {
         #[doc = "Transactionally serializes these parsed parameters in canonical RFC 9651 form without double-escaping strings."]
         #[inline]
         pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SfvError> {
-            if self.is_empty() {
-                return Ok(0);
-            }
+            crate::ret_if!(self.is_empty(), Ok(0));
             crate::sink::stage_atomic::<128, _>(&mut crate::sink::DynSinkRef(out), self.raw.len(), |s| write_parsed_params(self, s))
         }
     }
@@ -1005,9 +952,7 @@ pub mod sfv {
         type Item = (&'a [u8], BareItem<'a>);
         #[inline]
         fn next(&mut self) -> Option<Self::Item> {
-            if self.raw.get(self.pos) != Some(&b';') {
-                return None;
-            }
+            crate::ret_if!(self.raw.get(self.pos) != Some(&b';'), None);
             self.pos += 1;
             skip_sp(self.raw, &mut self.pos);
             let key = parse_key::<false>(self.raw, &mut self.pos).ok()?;
@@ -1022,10 +967,10 @@ pub mod sfv {
     }
     impl core::iter::FusedIterator for ParamsIter<'_> {}
     impl<'a> InnerList<'a> {
-        #[doc = "Returns a zero-copy iterator over [`Item`] members of this inner list."]
-        #[inline]
-        pub const fn iter(&self) -> InnerListIter<'a> {
-            InnerListIter { raw: self.inner, pos: 0 }
+        crate::pub_getters! {
+            "Returns a zero-copy iterator over [`Item`] members of this inner list." => const iter(&self) -> InnerListIter<'a> = InnerListIter { raw: self.inner, pos: 0 };
+            "Transactionally serializes this parsed [`InnerList`] in canonical RFC 9651 form without double-escaping strings." =>
+                fn encode[S: ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, SfvError> = self.encode_dyn(&mut crate::sink::DynSinkRef(out));
         }
         #[inline(never)]
         fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, SfvError> {
@@ -1047,29 +992,20 @@ pub mod sfv {
                 Ok(())
             })
         }
-        #[doc = "Transactionally serializes this parsed [`InnerList`] in canonical RFC 9651 form without double-escaping strings."]
-        #[inline]
-        pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SfvError> {
-            self.encode_dyn(&mut crate::sink::DynSinkRef(out))
-        }
     }
     impl<'a> Iterator for InnerListIter<'a> {
         type Item = Item<'a>;
         #[inline]
         fn next(&mut self) -> Option<Self::Item> {
             skip_sp(self.raw, &mut self.pos);
-            if self.pos >= self.raw.len() {
-                return None;
-            }
+            crate::ret_if!(self.pos >= self.raw.len(), None);
             Some(Item { bare: parse_bare_item::<false>(self.raw, &mut self.pos).ok()?, params: parse_params_opt::<false>(self.raw, &mut self.pos).ok()? })
         }
     }
     impl core::iter::FusedIterator for InnerListIter<'_> {}
     impl<'a> BareItem<'a> {
-        #[doc = "Transactionally serializes this [`BareItem`] into `out`."]
-        #[inline]
-        pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SfvError> {
-            write_atomic(&mut crate::sink::DynSinkRef(out), |s| write_bare_item(*self, s))
+        crate::pub_getters! {
+            "Transactionally serializes this [`BareItem`] into `out`." => sink encode(&self, out) -> Result<usize, SfvError> = write_atomic(&mut crate::sink::DynSinkRef(out), |s| write_bare_item(*self, s));
         }
         #[inline(always)]
         pub(crate) const fn as_bool(self) -> Option<bool> {
@@ -1173,15 +1109,11 @@ pub mod sfv {
                 Ok(())
             })
         }
-        #[doc = "Transactionally serializes this [`Item`] (escaping [`BareItem::String`]) and its canonical parameters into `out`."]
-        #[inline]
-        pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SfvError> {
-            self.encode_impl::<false>(&mut crate::sink::DynSinkRef(out))
-        }
-        #[doc = "Transactionally serializes a parsed [`Item`] in canonical RFC 9651 form without double-escaping [`BareItem::String`]."]
-        #[inline]
-        pub fn encode_parsed<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SfvError> {
-            self.encode_impl::<true>(&mut crate::sink::DynSinkRef(out))
+        crate::pub_getters! {
+            "Transactionally serializes this [`Item`] (escaping [`BareItem::String`]) and its canonical parameters into `out`." =>
+                fn encode[S: ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, SfvError> = self.encode_impl::<false>(&mut crate::sink::DynSinkRef(out));
+            "Transactionally serializes a parsed [`Item`] in canonical RFC 9651 form without double-escaping [`BareItem::String`]." =>
+                fn encode_parsed[S: ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, SfvError> = self.encode_impl::<true>(&mut crate::sink::DynSinkRef(out));
         }
     }
     impl ListMember<'_> {
@@ -1201,9 +1133,7 @@ pub mod sfv {
         }
         #[inline]
         fn step<T>(&mut self, parse_one: impl FnOnce(&'a [u8], &mut usize, bool) -> Result<T, SfvError>) -> Option<Result<T, SfvError>> {
-            if self.done {
-                return None;
-            }
+            crate::ret_if!(self.done, None);
             if !self.started {
                 self.started = true;
                 skip_sp(self.raw, &mut self.pos);
@@ -1262,25 +1192,17 @@ pub mod sfv {
         }
     }
     impl core::iter::FusedIterator for DictIter<'_> {}
-    #[doc = "Parses an RFC 9651 §4.2.3 Structured Field Item."]
-    #[inline]
-    pub fn parse_item(input: &[u8]) -> Result<Item<'_>, SfvError> {
-        Item::parse(input)
-    }
-    #[doc = "Parses an RFC 9651 §4.2.1 Structured Field List into a zero-copy streaming [`ListIter`]."]
-    #[inline]
-    pub const fn parse_list(input: &[u8]) -> ListIter<'_> {
-        ListIter(SfvCursor::new(input, false))
+    crate::pub_getters! {
+        "Parses an RFC 9651 §4.2.3 Structured Field Item." => fn parse_item(input: &[u8]) -> Result<Item<'_>, SfvError> = Item::parse(input);
+        "Parses an RFC 9651 §4.2.1 Structured Field List into a zero-copy streaming [`ListIter`]." => const fn parse_list(input: &[u8]) -> ListIter<'_> = ListIter(SfvCursor::new(input, false));
     }
     #[cfg(feature = "crypto")]
     #[inline]
     pub(crate) const fn parse_list_trusted(input: &[u8]) -> ListIter<'_> {
         ListIter(SfvCursor::new(input, true))
     }
-    #[doc = "Parses an RFC 9651 §4.2.2 Structured Field Dictionary into a zero-copy streaming [`DictIter`]."]
-    #[inline]
-    pub const fn parse_dict(input: &[u8]) -> DictIter<'_> {
-        DictIter(SfvCursor::new(input, false))
+    crate::pub_getters! {
+        "Parses an RFC 9651 §4.2.2 Structured Field Dictionary into a zero-copy streaming [`DictIter`]." => const fn parse_dict(input: &[u8]) -> DictIter<'_> = DictIter(SfvCursor::new(input, false));
     }
     #[cfg(feature = "crypto")]
     #[inline]
@@ -1352,9 +1274,7 @@ pub mod sfv {
     #[doc = "Transactionally serializes RFC 9651 parameters into `out` (canonical form, omitting `=?1` for boolean `true`)."]
     #[inline]
     pub fn encode_params<S: ByteSink + ?Sized>(params: &[ParamEntry<'_>], out: &mut S) -> Result<usize, SfvError> {
-        if params.is_empty() {
-            return Ok(0);
-        }
+        crate::ret_if!(params.is_empty(), Ok(0));
         crate::sink::stage_atomic::<128, _>(&mut crate::sink::DynSinkRef(out), params.len() * 8, |s| write_params(params, s))
     }
     #[doc = "Transactionally serializes an RFC 9651 Item (`bare` + `params`) into `out`."]
@@ -1414,7 +1334,6 @@ pub mod sfv {
         encode_dict_slice(entries, &mut crate::sink::DynSinkRef(out), |&(k, m)| (k, m))
     }
 }
-
 doc_struct! { /// Canonical RFC 9218 §4 HTTP Extensible Priority parameters (`u` urgency `0..=7`, `i` incremental delivery).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct ExtensiblePriority { urgency: u8 => "Urgency level (`0` = highest, `7` = lowest, default `3`).";
     incremental: bool => "Whether response bytes can be processed incrementally (default `false`)."; } }
@@ -1422,10 +1341,11 @@ impl_default!(ExtensiblePriority => Self::DEFAULT);
 impl ExtensiblePriority {
     #[doc = "Default RFC 9218 priority (`urgency = 3`, `incremental = false`)."]
     pub const DEFAULT: Self = Self { urgency: 3, incremental: false };
-    #[doc = "Creates a validated [`ExtensiblePriority`], clamping `urgency` to `0..=7`."]
-    #[inline(always)]
-    pub const fn new(urgency: u8, incremental: bool) -> Self {
-        Self { urgency: if urgency > 7 { 7 } else { urgency }, incremental }
+    crate::pub_getters! {
+        #[inline(always)] const fn new(urgency: u8, incremental: bool) -> Self =>
+            Self { urgency: if urgency > 7 { 7 } else { urgency }, incremental }, "Creates a validated [`ExtensiblePriority`], clamping `urgency` to `0..=7`.";
+        "Alias for [`Self::parse`] matching HTTP/2 `StreamPriority::try_parse`." => fn try_parse(input: &[u8]) -> Option<Self> = Self::parse(input);
+        "Parses an RFC 9218 §4 priority value, falling back to [`Self::DEFAULT`] if `input` is malformed." => fn parse_or_default(input: &[u8]) -> Self = Self::parse(input).unwrap_or_default();
     }
     #[cold]
     #[inline(never)]
@@ -1519,16 +1439,6 @@ impl ExtensiblePriority {
     pub fn parse_headers_or_default<'a, I: IntoIterator<Item = &'a [u8]>>(values: I) -> Self {
         Self::parse_headers(values).unwrap_or_default()
     }
-    #[doc = "Alias for [`Self::parse`] matching HTTP/2 `StreamPriority::try_parse`."]
-    #[inline]
-    pub fn try_parse(input: &[u8]) -> Option<Self> {
-        Self::parse(input)
-    }
-    #[doc = "Parses an RFC 9218 §4 priority value, falling back to [`Self::DEFAULT`] if `input` is malformed."]
-    #[inline]
-    pub fn parse_or_default(input: &[u8]) -> Self {
-        Self::parse(input).unwrap_or_default()
-    }
     #[doc = "Serializes this [`ExtensiblePriority`] into RFC 9218 Structured Fields wire bytes in `out` (omitting defaults)."]
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(self, out: &mut S) -> Result<usize, SinkOverflow> {
@@ -1545,147 +1455,84 @@ impl ExtensiblePriority {
         Ok(sl.len())
     }
 }
-
-/// Zero-copy parsed `Incremental` HTTP streaming hint (`draft-ietf-httpbis-incremental`).
-///
-/// Encoded as an RFC 9651 Structured Field Boolean (`?1` or `?0`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct Incremental {
-    /// Whether the HTTP message can be processed or forwarded incrementally (`?1`).
-    pub enabled: bool,
+macro_rules! def_sfv_scalar_header {
+    ($(#[$meta:meta])* $name:ident { $(#[$fmeta:meta])* $field:ident: $ty:ty }, $parse:ident, $encode:ident, $enc_err:ty) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+        pub struct $name {
+            $(#[$fmeta])*
+            pub $field: $ty,
+        }
+        impl $name {
+            /// Creates a new header value.
+            #[inline(always)]
+            pub const fn new($field: $ty) -> Self { Self { $field } }
+            /// Parses this Structured Field header value.
+            #[inline]
+            pub fn parse(input: &[u8]) -> Result<Self, sfv::SfvError> { Ok(Self { $field: $parse(input)? }) }
+            /// Encodes this Structured Field header value into `out`.
+            #[inline]
+            pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, $enc_err> { $encode(self.$field, out) }
+        }
+    };
 }
-
-impl Incremental {
-    /// Creates an [`Incremental`] header value.
-    #[inline(always)]
-    pub const fn new(enabled: bool) -> Self {
-        Self { enabled }
-    }
-
-    /// Parses an `Incremental` Structured Field Boolean header value.
-    #[inline]
-    pub fn parse(input: &[u8]) -> Result<Self, sfv::SfvError> {
-        let enabled = parse_sfv_bool_header(input)?;
-        Ok(Self { enabled })
-    }
-
-    /// Encodes this [`Incremental`] header value (`?1` or `?0`) into `out`.
-    #[inline]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
-        encode_sfv_bool_header(self.enabled, out)
-    }
-}
-
-/// Zero-copy parsed `Upload-Complete` header (`draft-ietf-httpbis-resumable-upload`).
-///
-/// Encoded as an RFC 9651 Structured Field Boolean (`?1` or `?0`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct UploadComplete {
-    /// Whether the resumable upload is complete (`?1`) or more data will follow (`?0`).
-    pub complete: bool,
-}
-
-impl UploadComplete {
-    /// Creates an [`UploadComplete`] header value.
-    #[inline(always)]
-    pub const fn new(complete: bool) -> Self {
-        Self { complete }
-    }
-
-    /// Parses an `Upload-Complete` Structured Field Boolean header value.
-    #[inline]
-    pub fn parse(input: &[u8]) -> Result<Self, sfv::SfvError> {
-        let complete = parse_sfv_bool_header(input)?;
-        Ok(Self { complete })
-    }
-
-    /// Encodes this [`UploadComplete`] header value (`?1` or `?0`) into `out`.
-    #[inline]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
-        encode_sfv_bool_header(self.complete, out)
-    }
-}
-
-/// Zero-copy parsed `Upload-Offset` header (`draft-ietf-httpbis-resumable-upload`).
-///
-/// Encoded as a non-negative RFC 9651 Structured Field Integer (`0..=999_999_999_999_999`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct UploadOffset {
-    /// Current byte offset of the resumable upload.
-    pub offset: u64,
-}
-
-impl UploadOffset {
-    /// Creates an [`UploadOffset`] header value.
-    #[inline(always)]
-    pub const fn new(offset: u64) -> Self {
-        Self { offset }
-    }
-
-    /// Parses a non-negative `Upload-Offset` Structured Field Integer header value.
-    #[inline]
-    pub fn parse(input: &[u8]) -> Result<Self, sfv::SfvError> {
-        Ok(Self { offset: parse_sfv_nonneg_int(input)? })
-    }
-
-    /// Encodes this [`UploadOffset`] into `out`.
-    #[inline]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, sfv::SfvError> {
-        encode_sfv_nonneg_int(self.offset, out)
+def_sfv_scalar_header!(
+    /// Zero-copy parsed `Incremental` HTTP streaming hint (`draft-ietf-httpbis-incremental`, RFC 9651 Boolean `?1` or `?0`).
+    Incremental {
+        /// Whether the HTTP message can be processed or forwarded incrementally (`?1`).
+        enabled: bool
+    },
+    parse_sfv_bool_header,
+    encode_sfv_bool_header,
+    SinkOverflow
+);
+def_sfv_scalar_header!(
+    /// Zero-copy parsed `Upload-Complete` header (`draft-ietf-httpbis-resumable-upload`, RFC 9651 Boolean `?1` or `?0`).
+    UploadComplete {
+        /// Whether the resumable upload is complete (`?1`) or more data will follow (`?0`).
+        complete: bool
+    },
+    parse_sfv_bool_header,
+    encode_sfv_bool_header,
+    SinkOverflow
+);
+def_sfv_scalar_header!(
+    /// Zero-copy parsed `Upload-Offset` header (`draft-ietf-httpbis-resumable-upload`, non-negative RFC 9651 Integer).
+    UploadOffset {
+        /// Current byte offset of the resumable upload.
+        offset: u64
+    },
+    parse_sfv_nonneg_int,
+    encode_sfv_nonneg_int,
+    sfv::SfvError
+);
+def_sfv_scalar_header!(
+    /// Zero-copy parsed `Upload-Length` header (`draft-ietf-httpbis-resumable-upload`, non-negative RFC 9651 Integer).
+    UploadLength {
+        /// Total expected byte length of the resumable upload.
+        length: u64
+    },
+    parse_sfv_nonneg_int,
+    encode_sfv_nonneg_int,
+    sfv::SfvError
+);
+crate::doc_struct! {
+    /// Zero-copy parsed `Upload-Limit` Structured Field Dictionary (`draft-ietf-httpbis-resumable-upload`).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub struct UploadLimit {
+        max_size: Option<u64> => "Maximum total upload size in bytes (`max-size`).";
+        min_size: Option<u64> => "Minimum total upload size in bytes (`min-size`).";
+        expires: Option<u64> => "Expiration timestamp in seconds (`expires`).";
+        max_append_size: Option<u64> => "Maximum single append chunk size in bytes (`max-append-size`).";
+        min_append_size: Option<u64> => "Minimum single append chunk size in bytes (`min-append-size`).";
     }
 }
-
-/// Zero-copy parsed `Upload-Length` header (`draft-ietf-httpbis-resumable-upload`).
-///
-/// Encoded as a non-negative RFC 9651 Structured Field Integer (`0..=999_999_999_999_999`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct UploadLength {
-    /// Total expected byte length of the resumable upload.
-    pub length: u64,
-}
-
-impl UploadLength {
-    /// Creates an [`UploadLength`] header value.
-    #[inline(always)]
-    pub const fn new(length: u64) -> Self {
-        Self { length }
-    }
-
-    /// Parses a non-negative `Upload-Length` Structured Field Integer header value.
-    #[inline]
-    pub fn parse(input: &[u8]) -> Result<Self, sfv::SfvError> {
-        Ok(Self { length: parse_sfv_nonneg_int(input)? })
-    }
-
-    /// Encodes this [`UploadLength`] into `out`.
-    #[inline]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, sfv::SfvError> {
-        encode_sfv_nonneg_int(self.length, out)
-    }
-}
-
-/// Zero-copy parsed `Upload-Limit` Structured Field Dictionary (`draft-ietf-httpbis-resumable-upload`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct UploadLimit {
-    /// Maximum total upload size in bytes (`max-size`).
-    pub max_size: Option<u64>,
-    /// Minimum total upload size in bytes (`min-size`).
-    pub min_size: Option<u64>,
-    /// Expiration timestamp in seconds (`expires`).
-    pub expires: Option<u64>,
-    /// Maximum single append chunk size in bytes (`max-append-size`).
-    pub max_append_size: Option<u64>,
-    /// Minimum single append chunk size in bytes (`min-append-size`).
-    pub min_append_size: Option<u64>,
-}
-
 impl UploadLimit {
-    /// Creates an empty [`UploadLimit`] with all fields unset.
-    #[inline(always)]
-    pub const fn new() -> Self {
-        Self { max_size: None, min_size: None, expires: None, max_append_size: None, min_append_size: None }
+    crate::pub_getters! {
+        #[inline(always)] const fn new() -> Self =>
+            Self { max_size: None, min_size: None, expires: None, max_append_size: None, min_append_size: None }, "Creates an empty [`UploadLimit`] with all fields unset.";
+        "Transactionally encodes this [`UploadLimit`] dictionary into `out`." => sink encode(&self, out) -> Result<usize, sfv::SfvError> = self.encode_dyn(&mut crate::sink::DynSinkRef(out));
     }
-
     crate::const_setters! {
         /// Sets the `max-size` member.
         with_max_size(v: u64) => max_size = Some(v),
@@ -1698,7 +1545,6 @@ impl UploadLimit {
         /// Sets the `min-append-size` member.
         with_min_append_size(v: u64) => min_append_size = Some(v),
     }
-
     /// Parses an `Upload-Limit` Structured Field Dictionary header value.
     pub fn parse(input: &[u8]) -> Result<Self, sfv::SfvError> {
         let s = crate::trim_ows(input);
@@ -1720,7 +1566,6 @@ impl UploadLimit {
         }
         Ok(out)
     }
-
     #[inline(never)]
     fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, sfv::SfvError> {
         let fields: [(&[u8], Option<u64>); 5] =
@@ -1743,14 +1588,7 @@ impl UploadLimit {
             Ok(())
         })
     }
-
-    /// Transactionally encodes this [`UploadLimit`] dictionary into `out`.
-    #[inline]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, sfv::SfvError> {
-        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
-    }
 }
-
 #[inline]
 fn parse_sfv_bool_header(input: &[u8]) -> Result<bool, sfv::SfvError> {
     let s = crate::trim_ows(input);
@@ -1762,14 +1600,12 @@ fn parse_sfv_bool_header(input: &[u8]) -> Result<bool, sfv::SfvError> {
     }
     sfv::parse_item(s)?.bare.as_bool().ok_or(sfv::SfvError::InvalidValue)
 }
-
 #[inline]
 fn encode_sfv_bool_header<S: ByteSink + ?Sized>(val: bool, out: &mut S) -> Result<usize, SinkOverflow> {
     let bytes = if val { b"?1" } else { b"?0" };
     out.try_extend_from_slice(bytes)?;
     Ok(2)
 }
-
 #[inline]
 fn parse_sfv_nonneg_int(input: &[u8]) -> Result<u64, sfv::SfvError> {
     let s = crate::trim_ows(input);
@@ -1785,15 +1621,12 @@ fn parse_sfv_nonneg_int(input: &[u8]) -> Result<u64, sfv::SfvError> {
             }
             val = val * 10 + d as u64;
         }
-        if all_digits {
-            return Ok(val);
-        }
+        crate::ret_if!(all_digits, Ok(val));
     }
     let n = sfv::parse_item(s)?.bare.as_int().ok_or(sfv::SfvError::InvalidValue)?;
     crate::ensure!(n >= 0, sfv::SfvError::NumberOutOfRange);
     Ok(n as u64)
 }
-
 #[inline]
 fn encode_sfv_nonneg_int<S: ByteSink + ?Sized>(val: u64, out: &mut S) -> Result<usize, sfv::SfvError> {
     crate::ensure!(val <= sfv::MAX_INT as u64, sfv::SfvError::NumberOutOfRange);
@@ -1802,7 +1635,6 @@ fn encode_sfv_nonneg_int<S: ByteSink + ?Sized>(val: u64, out: &mut S) -> Result<
     out.try_extend_from_slice(&buf[..n])?;
     Ok(n)
 }
-
 crate::typed::impl_typed_headers! {
     Incremental => (crate::TypedHeaderName::Custom(b"incremental"), sfv::SfvError, SinkOverflow, Self::parse, Self::encode);
     UploadComplete => (crate::TypedHeaderName::Custom(b"upload-complete"), sfv::SfvError, SinkOverflow, Self::parse, Self::encode);

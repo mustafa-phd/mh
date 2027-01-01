@@ -78,9 +78,7 @@ fn parse_ws_list(input: &[u8], err: WebSocketError, mut item_end: impl FnMut(&[u
         }
         count += 1;
         if i < s.len() {
-            if s[i] != b',' {
-                return Err(classify_ws_err(s, err));
-            }
+            crate::bail_if!(s[i] != b',', classify_ws_err(s, err));
             i += 1;
             if i >= s.len() {
                 canonical = false;
@@ -93,9 +91,7 @@ fn parse_ws_list(input: &[u8], err: WebSocketError, mut item_end: impl FnMut(&[u
 #[inline]
 fn validate_b64_fixed<const N: usize>(input: &[u8], expected_pad: usize, invalid_err: WebSocketError) -> Result<[u8; N], WebSocketError> {
     let s = trim_ws_input(input)?;
-    if !base64::is_valid_standard_fixed(s, N, expected_pad) {
-        return Err(classify_ws_err(s, invalid_err));
-    }
+    crate::bail_if!(!base64::is_valid_standard_fixed(s, N, expected_pad), classify_ws_err(s, invalid_err));
     let mut out = [0u8; N];
     out.copy_from_slice(s);
     Ok(out)
@@ -178,10 +174,13 @@ pub struct Upgrade<'a> {
     canonical: bool,
 }
 impl<'a> Upgrade<'a> {
-    #[doc = "Returns a canonical `Upgrade: websocket` header value."]
-    #[inline(always)]
-    pub const fn websocket() -> Upgrade<'static> {
-        Upgrade { raw: b"websocket", canonical: true }
+    crate::pub_getters! {
+        #[inline(always)] const fn websocket() -> Upgrade<'static> => Upgrade { raw: b"websocket", canonical: true }, "Returns a canonical `Upgrade: websocket` header value.";
+        #[inline(always)] const as_bytes(&self) -> &'a [u8] => self.raw, "Returns the validated raw wire slice.";
+        #[inline(always)] const iter(&self) -> UpgradeIter<'a> => UpgradeIter { rest: self.raw }, "Returns a zero-copy iterator over listed [`UpgradeProtocol`] entries.";
+        "Returns `true` if `name` matches any listed protocol name (ASCII case-insensitive)." => contains(&self, name: &[u8]) -> bool = self.iter().any(|p| eq_ascii_ci_fast(p.name, name));
+        "Returns `true` if the RFC 6455 `websocket` upgrade token (with no version suffix) is present." =>
+            fn contains_websocket(&self) -> bool = self.iter().any(|p| p.version.is_none() && eq_ascii_ci_fast(p.name, b"websocket"));
     }
     #[doc = "Parses and validates an RFC 9110 §7.8 `Upgrade` protocol list."]
     pub fn parse(input: &'a [u8]) -> Result<Self, WebSocketError> {
@@ -196,26 +195,6 @@ impl<'a> Upgrade<'a> {
             Ok((e, true))
         })?;
         Ok(Self { raw, canonical })
-    }
-    #[doc = "Returns the validated raw wire slice."]
-    #[inline(always)]
-    pub const fn as_bytes(&self) -> &'a [u8] {
-        self.raw
-    }
-    #[doc = "Returns a zero-copy iterator over listed [`UpgradeProtocol`] entries."]
-    #[inline(always)]
-    pub const fn iter(&self) -> UpgradeIter<'a> {
-        UpgradeIter { rest: self.raw }
-    }
-    #[doc = "Returns `true` if `name` matches any listed protocol name (ASCII case-insensitive)."]
-    #[inline]
-    pub fn contains(&self, name: &[u8]) -> bool {
-        self.iter().any(|p| eq_ascii_ci_fast(p.name, name))
-    }
-    #[doc = "Returns `true` if the RFC 6455 `websocket` upgrade token (with no version suffix) is present."]
-    #[inline]
-    pub fn contains_websocket(&self) -> bool {
-        self.iter().any(|p| p.version.is_none() && eq_ascii_ci_fast(p.name, b"websocket"))
     }
     #[inline]
     fn write_to<W: WsWriter + ?Sized>(&self, w: &mut W) -> Result<(), W::Err> {
@@ -243,13 +222,10 @@ impl<'a> Upgrade<'a> {
 }
 impl fmt::Display for Upgrade<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.canonical {
-            return f.write_str(core::str::from_utf8(self.raw).unwrap_or(""));
-        }
+        crate::ret_if!(self.canonical, f.write_str(core::str::from_utf8(self.raw).unwrap_or("")));
         self.write_to(&mut FmtWsWriter(f))
     }
 }
-
 macro_rules! def_ws_b64 {
     ($ty:ident, $n:literal, $pad:literal, $err:ident, $sdoc:literal, $pdoc:literal, $bdoc:literal, $stdoc:literal, $edoc:literal) => {
         #[doc = $sdoc]
@@ -472,12 +448,7 @@ impl SecWebSocketAccept {
         Self(out)
     }
 }
-impl From<SecWebSocketKey> for SecWebSocketAccept {
-    #[inline]
-    fn from(key: SecWebSocketKey) -> Self {
-        Self::from_key(key)
-    }
-}
+crate::impl_from!(SecWebSocketKey => SecWebSocketAccept: |key| Self::from_key(key));
 #[doc = "Validated RFC 6455 §4.1 `Sec-WebSocket-Version` header (strict version `13`)."]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SecWebSocketVersion(u8);
@@ -488,20 +459,12 @@ impl SecWebSocketVersion {
     #[inline]
     pub fn parse(input: &[u8]) -> Result<Self, WebSocketError> {
         let s = trim_ws_input(input)?;
-        if s != b"13" {
-            return Err(classify_ws_err(s, WebSocketError::InvalidVersion));
-        }
+        crate::bail_if!(s != b"13", classify_ws_err(s, WebSocketError::InvalidVersion));
         Ok(Self::V13)
     }
-    #[doc = "Returns the numeric version (`13`)."]
-    #[inline(always)]
-    pub const fn as_u8(self) -> u8 {
-        self.0
-    }
-    #[doc = "Returns the wire bytes (`b\"13\"`)."]
-    #[inline(always)]
-    pub const fn as_bytes(self) -> &'static [u8] {
-        b"13"
+    crate::pub_getters! {
+        #[inline(always)] const as_u8(self) -> u8 => self.0, "Returns the numeric version (`13`).";
+        #[inline(always)] const as_bytes(self) -> &'static [u8] => b"13", "Returns the wire bytes (`b\"13\"`).";
     }
     #[doc = "Encodes this version into `out`."]
     #[inline]
@@ -555,25 +518,13 @@ impl<'a> SecWebSocketProtocol<'a> {
     #[inline]
     pub fn single(token: &'a [u8]) -> Result<Self, WebSocketError> {
         ensure!(!token.is_empty(), WebSocketError::Empty);
-        if !is_tchar(token) {
-            return Err(classify_ws_err(token, WebSocketError::InvalidSubprotocol));
-        }
+        crate::bail_if!(!is_tchar(token), classify_ws_err(token, WebSocketError::InvalidSubprotocol));
         Ok(Self { raw: token, canonical: true })
     }
-    #[doc = "Returns the validated raw wire slice."]
-    #[inline(always)]
-    pub const fn as_bytes(&self) -> &'a [u8] {
-        self.raw
-    }
-    #[doc = "Returns a zero-copy iterator over offered subprotocol tokens."]
-    #[inline(always)]
-    pub const fn iter(&self) -> SecWebSocketProtocolIter<'a> {
-        SecWebSocketProtocolIter { rest: self.raw }
-    }
-    #[doc = "Returns `true` if `protocol` is listed (case-sensitive per RFC 6455 §11.3.4)."]
-    #[inline]
-    pub fn contains(&self, protocol: &[u8]) -> bool {
-        self.iter().any(|p| p == protocol)
+    crate::pub_getters! {
+        #[inline(always)] const as_bytes(&self) -> &'a [u8] => self.raw, "Returns the validated raw wire slice.";
+        #[inline(always)] const iter(&self) -> SecWebSocketProtocolIter<'a> => SecWebSocketProtocolIter { rest: self.raw }, "Returns a zero-copy iterator over offered subprotocol tokens.";
+        "Returns `true` if `protocol` is listed (case-sensitive per RFC 6455 §11.3.4)." => contains(&self, protocol: &[u8]) -> bool = self.iter().any(|p| p == protocol);
     }
     #[inline]
     fn negotiate_stack<const N: usize, T: crate::codec::SlotInt>(&self, supported: &[&[u8]], seed: u64) -> Option<&'a [u8]> {
@@ -587,12 +538,8 @@ impl<'a> SecWebSocketProtocol<'a> {
     #[inline(never)]
     fn negotiate_indexed(&self, supported: &[&[u8]]) -> Option<&'a [u8]> {
         let seed = crate::_swar::next_intmap_seed();
-        if supported.len() <= 64 {
-            return self.negotiate_stack::<128, u8>(supported, seed);
-        }
-        if supported.len() <= 256 {
-            return self.negotiate_stack::<512, u16>(supported, seed);
-        }
+        crate::ret_if!(supported.len() <= 64, self.negotiate_stack::<128, u8>(supported, seed));
+        crate::ret_if!(supported.len() <= 256, self.negotiate_stack::<512, u16>(supported, seed));
         #[cfg(feature = "alloc")]
         {
             let mut tab = crate::arena::IndexTable::with_capacity(supported.len(), seed);
@@ -620,12 +567,8 @@ impl<'a> SecWebSocketProtocol<'a> {
     #[doc = "Selects the first client-preferred subprotocol supported by `supported`, if any."]
     #[inline]
     pub fn negotiate(&self, supported: &[&[u8]]) -> Option<&'a [u8]> {
-        if supported.is_empty() {
-            return None;
-        }
-        if supported.len() <= 8 {
-            return self.iter().find(|p| supported.contains(p));
-        }
+        crate::ret_if!(supported.is_empty(), None);
+        crate::ret_if!(supported.len() <= 8, self.iter().find(|p| supported.contains(p)));
         self.negotiate_indexed(supported)
     }
     #[inline]
@@ -650,21 +593,18 @@ impl<'a> SecWebSocketProtocol<'a> {
 }
 impl fmt::Display for SecWebSocketProtocol<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.canonical {
-            return f.write_str(core::str::from_utf8(self.raw).unwrap_or(""));
-        }
+        crate::ret_if!(self.canonical, f.write_str(core::str::from_utf8(self.raw).unwrap_or("")));
         self.write_to(&mut FmtWsWriter(f))
     }
 }
-#[doc = "Single parameter (`token [ \"=\" (token | quoted-string) ]`) of an RFC 6455 §9.1 WebSocket extension."]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WebSocketExtensionParam<'a> {
-    #[doc = "Validated parameter name token."]
-    pub name: &'a [u8],
-    #[doc = "Optional parameter value (outer quotes stripped when `quoted` is `true`)."]
-    pub value: Option<&'a [u8]>,
-    #[doc = "Whether the wire value was a quoted-string."]
-    pub quoted: bool,
+crate::doc_struct! {
+    #[doc = "Single parameter (`token [ \"=\" (token | quoted-string) ]`) of an RFC 6455 §9.1 WebSocket extension."]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct WebSocketExtensionParam<'a> {
+        name: &'a [u8] => "Validated parameter name token.";
+        value: Option<&'a [u8]> => "Optional parameter value (outer quotes stripped when `quoted` is `true`).";
+        quoted: bool => "Whether the wire value was a quoted-string.";
+    }
 }
 #[doc = "Zero-copy iterator over validated parameters of a [`WebSocketExtension`]."]
 #[derive(Clone, Debug)]
@@ -713,10 +653,8 @@ pub struct WebSocketExtension<'a> {
     params_raw: &'a [u8],
 }
 impl<'a> WebSocketExtension<'a> {
-    #[doc = "Returns a zero-copy iterator over this extension's parameters."]
-    #[inline(always)]
-    pub const fn params(&self) -> WebSocketExtensionParamIter<'a> {
-        WebSocketExtensionParamIter { rest: self.params_raw }
+    crate::pub_getters! {
+        #[inline(always)] const params(&self) -> WebSocketExtensionParamIter<'a> => WebSocketExtensionParamIter { rest: self.params_raw }, "Returns a zero-copy iterator over this extension's parameters.";
     }
 }
 #[inline]
@@ -765,9 +703,7 @@ fn scan_extension_end(s: &[u8], start: usize) -> Result<(usize, usize, bool), We
 #[inline(always)]
 fn scan_extension_end_trusted(s: &[u8], start: usize) -> Option<(usize, usize)> {
     let ne = crate::scan_param_token_end_trusted(s, start);
-    if ne == start {
-        return None;
-    }
+    crate::ret_if!(ne == start, None);
     Some((ne, scan_comma_outside_quotes(s, ne)?))
 }
 #[doc = "Zero-copy iterator over validated [`WebSocketExtension`] offers in [`SecWebSocketExtensions`]."]
@@ -808,20 +744,10 @@ impl<'a> SecWebSocketExtensions<'a> {
         })?;
         Ok(Self { raw, canonical })
     }
-    #[doc = "Returns the validated raw wire slice."]
-    #[inline(always)]
-    pub const fn as_bytes(&self) -> &'a [u8] {
-        self.raw
-    }
-    #[doc = "Returns a zero-copy iterator over validated [`WebSocketExtension`] offers."]
-    #[inline(always)]
-    pub const fn iter(&self) -> SecWebSocketExtensionsIter<'a> {
-        SecWebSocketExtensionsIter { rest: self.raw }
-    }
-    #[doc = "Returns `true` if an extension with exact token `name` is offered."]
-    #[inline]
-    pub fn contains(&self, name: &[u8]) -> bool {
-        self.iter().any(|e| e.name == name)
+    crate::pub_getters! {
+        #[inline(always)] const as_bytes(&self) -> &'a [u8] => self.raw, "Returns the validated raw wire slice.";
+        #[inline(always)] const iter(&self) -> SecWebSocketExtensionsIter<'a> => SecWebSocketExtensionsIter { rest: self.raw }, "Returns a zero-copy iterator over validated [`WebSocketExtension`] offers.";
+        "Returns `true` if an extension with exact token `name` is offered." => contains(&self, name: &[u8]) -> bool = self.iter().any(|e| e.name == name);
     }
     #[inline]
     fn write_to<W: WsWriter + ?Sized>(&self, w: &mut W) -> Result<(), W::Err> {
@@ -859,9 +785,7 @@ impl<'a> SecWebSocketExtensions<'a> {
 }
 impl fmt::Display for SecWebSocketExtensions<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.canonical {
-            return f.write_str(core::str::from_utf8(self.raw).unwrap_or(""));
-        }
+        crate::ret_if!(self.canonical, f.write_str(core::str::from_utf8(self.raw).unwrap_or("")));
         self.write_to(&mut FmtWsWriter(f))
     }
 }

@@ -92,53 +92,20 @@ macro_rules! define_binary_http_validate {
             }
         }
         impl $req_head {
-            #[doc = "Returns the `:method` slice from `scratch`."]
-            #[inline]
-            pub fn method<'a>(&self, sc: &'a $scratch) -> &'a [u8] {
-                self.method.as_slice(sc.buffer())
-            }
-            #[doc = "Returns the `:scheme` slice from `scratch`, if present."]
-            #[inline]
-            pub fn scheme<'a>(&self, sc: &'a $scratch) -> Option<&'a [u8]> {
-                self.scheme.map(|s| s.as_slice(sc.buffer()))
-            }
-            #[doc = "Returns the `:authority` slice from `scratch`, if present."]
-            #[inline]
-            pub fn authority<'a>(&self, sc: &'a $scratch) -> Option<&'a [u8]> {
-                self.authority.map(|s| s.as_slice(sc.buffer()))
-            }
-            #[doc = "Returns the `:path` slice from `scratch`, if present."]
-            #[inline]
-            pub fn path<'a>(&self, sc: &'a $scratch) -> Option<&'a [u8]> {
-                self.path.map(|s| s.as_slice(sc.buffer()))
-            }
-            #[doc = "Returns the `:protocol` slice from `scratch`, if present."]
-            #[inline]
-            pub fn protocol<'a>(&self, sc: &'a $scratch) -> Option<&'a [u8]> {
-                self.protocol.map(|s| s.as_slice(sc.buffer()))
-            }
-            #[doc = "Returns the effective host (`:authority` preferred, falling back to `host` header)."]
-            #[inline]
-            pub fn effective_host<'a>(&self, sc: &'a $scratch) -> Option<&'a [u8]> {
-                self.authority.or(self.host).map(|s| s.as_slice(sc.buffer()))
-            }
-            #[doc = "Returns the slice of regular (non-pseudo) header spans from `scratch`."]
-            #[inline]
-            pub fn regular_headers<'a>(&self, sc: &'a $scratch) -> &'a [$crate::Header] {
-                &sc.headers()[self.regular_start..self.header_count]
-            }
-            #[doc = "Returns the [`RequestMethod`] category for response-framing rules."]
-            #[inline]
-            pub fn request_method(&self, sc: &$scratch) -> $crate::binary_http::RequestMethod {
-                $crate::binary_http::RequestMethod::from_bytes(self.method(sc))
+            $crate::pub_getters! {
+                "Returns the `:method` slice from `scratch`." => method<'a>(&self, sc: &'a $scratch) -> &'a [u8] = self.method.as_slice(sc.buffer());
+                "Returns the `:scheme` slice from `scratch`, if present." => scheme<'a>(&self, sc: &'a $scratch) -> Option<&'a [u8]> = self.scheme.map(|s| s.as_slice(sc.buffer()));
+                "Returns the `:authority` slice from `scratch`, if present." => authority<'a>(&self, sc: &'a $scratch) -> Option<&'a [u8]> = self.authority.map(|s| s.as_slice(sc.buffer()));
+                "Returns the `:path` slice from `scratch`, if present." => path<'a>(&self, sc: &'a $scratch) -> Option<&'a [u8]> = self.path.map(|s| s.as_slice(sc.buffer()));
+                "Returns the `:protocol` slice from `scratch`, if present." => protocol<'a>(&self, sc: &'a $scratch) -> Option<&'a [u8]> = self.protocol.map(|s| s.as_slice(sc.buffer()));
+                "Returns effective host (`:authority` or `host`)." => effective_host<'a>(&self, sc: &'a $scratch) -> Option<&'a [u8]> = self.authority.or(self.host).map(|s| s.as_slice(sc.buffer()));
+                "Returns the slice of regular (non-pseudo) header spans from `scratch`." => regular_headers<'a>(&self, sc: &'a $scratch) -> &'a [$crate::Header] = &sc.headers()[self.regular_start..self.header_count];
+                "Returns [`RequestMethod`] for response framing." => request_method(&self, sc: &$scratch) -> $crate::binary_http::RequestMethod = $crate::binary_http::RequestMethod::from_bytes(self.method(sc));
             }
             #[doc = "Returns the binary HTTP body [`Framing`] corresponding to this validated request."]
             #[inline]
             pub const fn framing(&self) -> $crate::binary_http::Framing {
-                match self.content_length {
-                    Some(cl) => $crate::binary_http::Framing::ContentLength(cl),
-                    None => $crate::binary_http::Framing::StreamDelimited,
-                }
+                if let Some(cl) = self.content_length { $crate::binary_http::Framing::ContentLength(cl) } else { $crate::binary_http::Framing::StreamDelimited }
             }
             #[doc = "Serializes this validated request head into an HTTP/1.1 request wire block."]
             pub fn write_http1(&self, sc: &$scratch, out: &mut (impl $crate::ByteSink + ?Sized)) -> Result<(), $err> {
@@ -351,12 +318,7 @@ impl core::error::Error for BinaryHttpError {
     }
 }
 impl_error_display!(BodyTrackerError { BodyTooLarge => "body exceeded maximum allowed length", ContentLengthMismatch => "body length did not match content-length" });
-impl From<SecureError> for BinaryHttpError {
-    #[inline(always)]
-    fn from(err: SecureError) -> Self {
-        Self::HeaderSecurity(err)
-    }
-}
+crate::impl_from!(SecureError => BinaryHttpError: |err| Self::HeaderSecurity(err));
 crate::impl_from_sink_overflow!(BinaryHttpError => BufferTooSmall);
 impl From<(u64, u64)> for ValidationProvenance {
     #[inline(always)]
@@ -410,23 +372,18 @@ fn lower_name_fast_ok(name: &[u8]) -> bool {
 pub fn is_valid_strict_header_name(name: &[u8]) -> bool {
     !name.is_empty() && (lower_name_fast_ok(name) || name.iter().fold(0u16, |a, &b| a | (CHAR_FLAGS[b as usize] & (CF_CC_NOT_LOWER_TCHAR | CF_CC_UNDERSCORE))) == 0)
 }
-#[doc = "Returns `true` when `value` is empty, or has no leading/trailing OWS and contains only printable ASCII (`0x20..=0x7E`)."]
-#[inline]
-pub fn is_valid_strict_header_value(value: &[u8]) -> bool {
-    value.is_empty() || (!matches!(value[0], b' ' | b'\t') && !matches!(value[value.len() - 1], b' ' | b'\t') && is_all_vchar_sp(value))
+crate::pub_getters! {
+    "Returns `true` when `value` is empty, or has no leading/trailing OWS and contains only printable ASCII (`0x20..=0x7E`)." =>
+        fn is_valid_strict_header_value(value: &[u8]) -> bool = value.is_empty() || (!matches!(value[0], b' ' | b'\t') && !matches!(value[value.len() - 1], b' ' | b'\t') && is_all_vchar_sp(value));
 }
 #[doc = "Returns `true` when every byte in `value` is a strict RFC 3986 `pchar` (excluding `%`-escapes and browser-only chars)."]
 #[inline]
 pub fn is_valid_strict_pchar(value: &[u8]) -> bool {
     let len = value.len();
     if len >= 16 {
-        if scan_all_16(value, bad_pchar) {
-            return true;
-        }
+        crate::ret_if!(scan_all_16(value, bad_pchar), true);
     } else if len >= 8 {
-        if value.first_chunk::<8>().zip(value.last_chunk::<8>()).is_some_and(|(&a, &b)| (swar_bad_path_fast8(u64::from_ne_bytes(a)) | swar_bad_path_fast8(u64::from_ne_bytes(b))) == 0) {
-            return true;
-        }
+        crate::ret_if!(value.first_chunk::<8>().zip(value.last_chunk::<8>()).is_some_and(|(&a, &b)| (swar_bad_path_fast8(u64::from_ne_bytes(a)) | swar_bad_path_fast8(u64::from_ne_bytes(b))) == 0), true);
     } else if len >= 4 && value.first_chunk::<4>().zip(value.last_chunk::<4>()).is_some_and(|(&a, &b)| (swar_bad_path_fast4(u32::from_ne_bytes(a)) | swar_bad_path_fast4(u32::from_ne_bytes(b))) == 0) {
         return true;
     }
@@ -472,9 +429,7 @@ fn validate_value_ctl_slow(value: &[u8]) -> Result<(), BinaryHttpError> {
 fn validate_value_syntax(value: &[u8]) -> Result<(), BinaryHttpError> {
     if let (Some(&f), Some(&l)) = (value.first(), value.last()) {
         bail_if!(matches!(f, b' ' | b'\t') || matches!(l, b' ' | b'\t'), BinaryHttpError::InvalidHeaderValue);
-        if !is_all_vchar_sp(value) {
-            return validate_value_ctl_slow(value);
-        }
+        crate::ret_if!(!is_all_vchar_sp(value), validate_value_ctl_slow(value));
     }
     Ok(())
 }
@@ -549,35 +504,26 @@ fn parse_cl_checked(value: &[u8], current: &mut Option<u64>, cfg: &SecureConfig)
 fn path_valid_provenance(path: &[u8], method: &[u8], pchar_clean: bool, cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
     bail_if!(path.is_empty(), BinaryHttpError::InvalidPseudoHeader);
     bail_if!(path.len() > cfg.max_target, BinaryHttpError::HeaderSecurity(SecureError::TargetTooLarge));
-    if path[0] != b'/' {
-        return if path == b"*" && method == b"OPTIONS" { Ok(()) } else { Err(BinaryHttpError::HeaderSecurity(SecureError::MalformedRequestTarget)) };
-    }
+    crate::ret_if!(path[0] != b'/', if path == b"*" && method == b"OPTIONS" { Ok(()) } else { Err(BinaryHttpError::HeaderSecurity(SecureError::MalformedRequestTarget)) });
     bail_if!(path.len() > 1 && path[1] == b'/', BinaryHttpError::HeaderSecurity(SecureError::MalformedRequestTarget));
-    if path.len() == 1 || pchar_clean || pchar_valid(&path[1..], cfg.allow_browser_target) {
-        return Ok(());
-    }
+    crate::ret_if!(path.len() == 1 || pchar_clean || pchar_valid(&path[1..], cfg.allow_browser_target), Ok(()));
     Err(BinaryHttpError::HeaderSecurity(SecureError::MalformedRequestTarget))
 }
-/// Validates a binary HTTP `:path` pseudo-header value against RFC 3986 pchar rules.
-#[inline]
-pub fn path_valid(path: &[u8], method: &[u8], cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
-    path_valid_provenance(path, method, false, cfg)
+crate::pub_getters! {
+    "Validates a binary HTTP `:path` pseudo-header value against RFC 3986 pchar rules." =>
+        fn path_valid(path: &[u8], method: &[u8], cfg: &SecureConfig) -> Result<(), BinaryHttpError> = path_valid_provenance(path, method, false, cfg);
 }
 #[inline]
 fn parse_status(v: &[u8]) -> Option<u16> {
     let &[a, b, c] = v else { return None };
     let (d0, d1, d2) = (a.wrapping_sub(b'0'), b.wrapping_sub(b'0'), c.wrapping_sub(b'0'));
-    if d0 == 0 || d0 > 5 || d1 > 9 || d2 > 9 {
-        return None;
-    }
+    crate::ret_if!(d0 == 0 || d0 > 5 || d1 > 9 || d2 > 9, None);
     let code = (d0 as u16) * 100 + (d1 as u16) * 10 + (d2 as u16);
     (code != 101).then_some(code)
 }
 #[inline(always)]
 fn pop_prov(static_masks: bool, vn: &mut u64, vv: &mut u64, nf: &mut u64) -> (bool, bool, bool) {
-    if !static_masks {
-        return (false, false, false);
-    }
+    crate::ret_if!(!static_masks, (false, false, false));
     let res = ((*vn & 1) != 0, (*vv & 1) != 0, (*nf & 1) != 0);
     (*vn, *vv, *nf) = (*vn >> 1, *vv >> 1, *nf >> 1);
     res
@@ -613,9 +559,7 @@ fn validate_connect_request((scheme, authority, path, protocol): PseudoParts<'_>
 fn validate_request_pseudos_final(
     method_sl: &[u8], pseudos: PseudoParts<'_>, has_host: bool, content_length: Option<u64>, (path_pchar_clean, check_path_value, allow_options_star_no_host): (bool, bool, bool), cfg: &SecureConfig,
 ) -> Result<(), BinaryHttpError> {
-    if method_sl == b"CONNECT" {
-        return validate_connect_request(pseudos, content_length, path_pchar_clean, check_path_value, cfg);
-    }
+    crate::ret_if!(method_sl == b"CONNECT", validate_connect_request(pseudos, content_length, path_pchar_clean, check_path_value, cfg));
     let (scheme, authority, path, protocol) = pseudos;
     bail_if!(protocol.is_some(), BinaryHttpError::InvalidPseudoHeader);
     let (scheme_sl, path_sl) = (scheme.ok_or(BinaryHttpError::InvalidPseudoHeader)?, path.ok_or(BinaryHttpError::InvalidPseudoHeader)?);
@@ -632,12 +576,8 @@ fn validate_request_pseudos_final(
 }
 #[inline(always)]
 fn all_prov_clean(prov: ValidationProvenance, start: usize, count: usize) -> bool {
-    if count == 0 {
-        return true;
-    }
-    if start + count > 64 {
-        return false;
-    }
+    crate::ret_if!(count == 0, true);
+    crate::ret_if!(start + count > 64, false);
     let mask = if count == 64 { u64::MAX } else { (1u64 << count) - 1 };
     (((prov.valid_name & prov.valid_value & prov.non_forbidden) >> start) & mask) == mask
 }
@@ -756,14 +696,10 @@ fn walk_clean_fast(headers: &[Header], buf: &[u8], cfg: &SecureConfig, len_mask:
     let (blen, mn, mv, mut bad) = (buf.len() as u64, cfg.max_name as u64, cfg.max_value as u64, false);
     for &h in headers {
         bad |= span_hdr_bad(h, blen, mn, mv);
-        if bad {
-            return Ok(false);
-        }
+        crate::ret_if!(bad, Ok(false));
         let (no, nl) = (h.name.off as usize, h.name.len as usize);
         let name = &buf[no..no + nl];
-        if _swar::find_byte_swar(name, b'_').is_some() {
-            return Ok(false);
-        }
+        crate::ret_if!(_swar::find_byte_swar(name, b'_').is_some(), Ok(false));
         if len_mask == u32::MAX || (nl <= 14 && ((len_mask >> nl) & 1) != 0) {
             let (vo, vl) = (h.value.off as usize, h.value.len as usize);
             on_match(name, &buf[vo..vo + vl], h.value)?;
@@ -814,9 +750,7 @@ fn validate_request_core(headers: &[Header], buf: &[u8], prov: ValidationProvena
     while idx < headers.len() {
         let h = headers[idx];
         let name = span_bytes(buf, h.name)?;
-        if name.first() != Some(&b':') {
-            break;
-        }
+        crate::brk_if!(name.first() != Some(&b':'));
         let value = span_bytes(buf, h.value)?;
         match name {
             b":method" if method.is_none() => {
@@ -974,10 +908,9 @@ fn validate_trailers_core(headers: &[Header], buf: &[u8], prov: ValidationProven
     }
     validate_trailers_slow(headers, buf, prov, static_masks, cfg)
 }
-/// Validates a decoded HTTP/2 or HTTP/3 trailing header block.
-#[inline(always)]
-pub fn validate_trailers<const STATIC_MASKS: bool>(headers: &[Header], buf: &[u8], provenance: impl Into<ValidationProvenance>, cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
-    validate_trailers_core(headers, buf, provenance.into(), STATIC_MASKS, cfg)
+crate::pub_getters! {
+    #[inline(always)] fn validate_trailers[const STATIC_MASKS: bool](headers: &[Header], buf: &[u8], provenance: impl Into<ValidationProvenance>, cfg: &SecureConfig) -> Result<(), BinaryHttpError> =>
+        validate_trailers_core(headers, buf, provenance.into(), STATIC_MASKS, cfg), "Validates a decoded HTTP/2 or HTTP/3 trailing header block.";
 }
 #[inline]
 fn check_trailer_names<'a>(first: &'a [u8], next_name: &mut dyn FnMut() -> Result<Option<&'a [u8]>, BinaryHttpError>, mut is_allowed: impl FnMut(&[u8]) -> bool) -> Result<(), BinaryHttpError> {
@@ -1029,12 +962,8 @@ fn validate_trailer_allowlist_core<'a>(allowed: &[&[u8]], next_name: &mut dyn Fn
     let Some(first) = next_name()? else {
         return Ok(());
     };
-    if allowed.is_empty() {
-        return Err(BinaryHttpError::ForbiddenHeader);
-    }
-    if allowed.len() <= 8 {
-        return check_trailer_names(first, next_name, |cur| allowed.iter().any(|&a| eq_ascii_ci_fast(cur, a)));
-    }
+    crate::bail_if!(allowed.is_empty(), BinaryHttpError::ForbiddenHeader);
+    crate::ret_if!(allowed.len() <= 8, check_trailer_names(first, next_name, |cur| allowed.iter().any(|&a| eq_ascii_ci_fast(cur, a))));
     if let Some(compiled) = TrailerAllowlist::from_raw_slice_unchecked(allowed) {
         return check_trailer_names(first, next_name, |cur| compiled.contains(cur));
     }
@@ -1095,37 +1024,29 @@ doc_struct! {
         has_capsule_protocol: bool => "Whether a `capsule-protocol` header (RFC 9297) was observed.";
     }
 }
-/// Per-header classification returned by [`OutboundHeaderValidator::step`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OutboundStepInfo {
-    /// Whether the header was a pseudo-header (name starting with `':'`).
-    pub is_pseudo: bool,
-    /// Whether the header was `priority` (RFC 9218).
-    pub is_priority: bool,
-    /// Whether the header was `capsule-protocol` (RFC 9297).
-    pub is_capsule_protocol: bool,
+crate::doc_struct! {
+    /// Per-header classification returned by [`OutboundHeaderValidator::step`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct OutboundStepInfo {
+        is_pseudo: bool => "Whether the header was a pseudo-header (name starting with `':'`).";
+        is_priority: bool => "Whether the header was `priority` (RFC 9218).";
+        is_capsule_protocol: bool => "Whether the header was `capsule-protocol` (RFC 9297).";
+    }
 }
-/// Cached outbound validation metadata compatible with H2/H3 section caches.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OutboundCacheMeta {
-    /// Total number of headers validated.
-    pub header_count: usize,
-    /// Accumulated RFC 9113/9114 header list size (`sum(name.len() + value.len() + 32)`).
-    pub total_list_size: usize,
-    /// Maximum header name length observed.
-    pub max_name_len: usize,
-    /// Maximum header value length observed.
-    pub max_val_len: usize,
-    /// Length of `:path` (`0` when absent).
-    pub path_len: usize,
-    /// Whether `:authority` or `host` was present.
-    pub has_auth_or_host: bool,
-    /// Whether the request `:method` is `GET` or `HEAD`.
-    pub is_get_or_head: bool,
-    /// Whether a `priority` header (RFC 9218) was observed.
-    pub has_priority: bool,
-    /// Whether a `capsule-protocol` header (RFC 9297) was observed.
-    pub has_capsule_protocol: bool,
+crate::doc_struct! {
+    /// Cached outbound validation metadata compatible with H2/H3 section caches.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct OutboundCacheMeta {
+        header_count: usize => "Total number of headers validated.";
+        total_list_size: usize => "Accumulated RFC 9113/9114 header list size (`sum(name.len() + value.len() + 32)`).";
+        max_name_len: usize => "Maximum header name length observed.";
+        max_val_len: usize => "Maximum header value length observed.";
+        path_len: usize => "Length of `:path` (`0` when absent).";
+        has_auth_or_host: bool => "Whether `:authority` or `host` was present.";
+        is_get_or_head: bool => "Whether the request `:method` is `GET` or `HEAD`.";
+        has_priority: bool => "Whether a `priority` header (RFC 9218) was observed.";
+        has_capsule_protocol: bool => "Whether a `capsule-protocol` header (RFC 9297) was observed.";
+    }
 }
 /// Zero-allocation streaming outbound HTTP/2 and HTTP/3 header validator shared by request, response, and trailer encoders.
 #[derive(Clone, Copy, Debug)]
@@ -1698,17 +1619,15 @@ fn write_http1_response_inner<const TRUSTED: bool, S: ByteSink + ?Sized>(status:
     let head = http1_status_prefix(status);
     write_http1_block::<TRUSTED>((&[head.as_slice(), b"\r\n"], head.len() + 2), regular, buf, (status < 200 || status == 204, None), (usize::MAX, None), None, &mut crate::sink::DynSinkRef(out)).map(|_| ())
 }
-#[doc = "Serializes a validated binary HTTP response head into an HTTP/1.1 response wire block."]
-#[inline(always)]
-pub fn write_http1_response<S: ByteSink + ?Sized>(status: u16, regular: &[Header], buf: &[u8], out: &mut S) -> Result<(), BinaryHttpError> {
-    write_http1_response_inner::<false, _>(status, regular, buf, out)
+crate::pub_getters! {
+    #[inline(always)] fn write_http1_response[S: ByteSink + ?Sized](status: u16, regular: &[Header], buf: &[u8], out: &mut S) -> Result<(), BinaryHttpError> =>
+        write_http1_response_inner::<false, _>(status, regular, buf, out), "Serializes a validated binary HTTP response head into an HTTP/1.1 response wire block.";
 }
 #[doc(hidden)]
 #[inline(always)]
 pub fn _write_http1_response_trusted<S: ByteSink + ?Sized>(status: u16, regular: &[Header], buf: &[u8], out: &mut S) -> Result<(), BinaryHttpError> {
     write_http1_response_inner::<true, _>(status, regular, buf, out)
 }
-
 /// Regular-header flag bit in static table metadata.
 #[doc(hidden)]
 pub const SM_REG: u8 = 1 << 7;
@@ -1739,7 +1658,6 @@ pub const SM_KIND_CL: u8 = 5;
 /// Other pseudo-header or ineligible regular header kind.
 #[doc(hidden)]
 pub const SM_KIND_OTHER_PSEUDO: u8 = 6;
-
 /// Validation provenance sink for static-table header pushes.
 #[doc(hidden)]
 pub trait StaticProv {
@@ -1770,31 +1688,22 @@ impl StaticProv for u64 {
         }
     }
 }
-
-/// Pre-validated binary HTTP request-head cache for fused HPACK/QPACK decoding.
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug)]
-pub struct FastReqCache {
-    /// `:method` value span.
-    pub method: Span,
-    /// `:scheme` value span.
-    pub scheme: Span,
-    /// `:authority` value span.
-    pub authority: Span,
-    /// `:path` value span.
-    pub path: Span,
-    /// Parsed `content-length` value.
-    pub cl_val: u64,
-    /// Maximum header name length.
-    pub max_name_len: u16,
-    /// Maximum header value length upper bound.
-    pub max_val_bound: u16,
-    /// Index of first regular header.
-    pub regular_start: u8,
-    /// Whether `content-length` is present.
-    pub has_cl: bool,
-    /// Whether `:method` is `HEAD`.
-    pub is_head: bool,
+crate::doc_struct! {
+    /// Pre-validated binary HTTP request-head cache for fused HPACK/QPACK decoding.
+    #[doc(hidden)]
+    #[derive(Clone, Copy, Debug)]
+    pub struct FastReqCache {
+        method: Span => "`:method` value span.";
+        scheme: Span => "`:scheme` value span.";
+        authority: Span => "`:authority` value span.";
+        path: Span => "`:path` value span.";
+        cl_val: u64 => "Parsed `content-length` value.";
+        max_name_len: u16 => "Maximum header name length.";
+        max_val_bound: u16 => "Maximum header value length upper bound.";
+        regular_start: u8 => "Index of first regular header.";
+        has_cl: bool => "Whether `content-length` is present.";
+        is_head: bool => "Whether `:method` is `HEAD`.";
+    }
 }
 impl FastReqCache {
     /// Returns an empty [`FastReqCache`] with the given initial `max_val_bound`.
@@ -1828,27 +1737,22 @@ impl FastReqCache {
         })
     }
 }
-
-/// Incremental request-head validator state accumulated during fused HPACK/QPACK decoding.
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug)]
-pub struct FastReqAcc {
-    /// Packed state bitmask (`bits 0..4`: seen pseudos, `bit 4`: has CL, `bit 5`: CL parsed, `bit 6`: still valid, `bits 8..16`: regular_start).
-    pub state: u32,
-    /// Running maximum header name length.
-    pub max_nl: u32,
-    /// Running maximum header value length.
-    pub max_vl: u32,
-    /// Whether `:method` is `HEAD`.
-    pub is_head: bool,
-    /// Span of the `content-length` header value.
-    pub cl_span: Span,
+crate::doc_struct! {
+    /// Incremental request-head validator state accumulated during fused HPACK/QPACK decoding.
+    #[doc(hidden)]
+    #[derive(Clone, Copy, Debug)]
+    pub struct FastReqAcc {
+        state: u32 => "Packed state bitmask (`bits 0..4`: seen pseudos, `bit 4`: has CL, `bit 5`: CL parsed, `bit 6`: still valid, `bits 8..16`: regular_start).";
+        max_nl: u32 => "Running maximum header name length.";
+        max_vl: u32 => "Running maximum header value length.";
+        is_head: bool => "Whether `:method` is `HEAD`.";
+        cl_span: Span => "Span of the `content-length` header value.";
+    }
 }
 impl FastReqAcc {
-    /// Creates a fresh [`FastReqAcc`] ready to accumulate request headers.
-    #[inline(always)]
-    pub const fn new() -> Self {
-        Self { state: 0xff40, max_nl: 0, max_vl: 0, is_head: false, cl_span: Span { off: 0, len: 0 } }
+    crate::pub_getters! {
+        #[inline(always)] const fn new() -> Self =>
+            Self { state: 0xff40, max_nl: 0, max_vl: 0, is_head: false, cl_span: Span { off: 0, len: 0 } }, "Creates a fresh [`FastReqAcc`] ready to accumulate request headers.";
     }
     /// Fast-path initializer when the first two headers are static `:method` and `:scheme`.
     #[inline(always)]
@@ -1945,52 +1849,42 @@ impl FastReqAcc {
     }
 }
 crate::impl_default!(FastReqAcc => Self::new());
-
-/// Returns `true` if a `HeaderMap` entry should be skipped when encoding outbound H2/H3 headers
-/// because `:authority` (replacing `Host`) or `:protocol` was already emitted in the pseudo-header prefix.
+/// Returns `true` if a `HeaderMap` entry should be skipped when encoding outbound H2/H3 headers because `:authority` (replacing `Host`) or `:protocol` was already emitted in the pseudo-header prefix.
 #[doc(hidden)]
 #[inline(always)]
 pub fn should_skip_head_entry(skip_host: bool, skip_protocol: bool, name: &[u8], known: Option<crate::KnownHeader>) -> bool {
     (skip_host && known == Some(crate::KnownHeader::Host)) || (skip_protocol && known.is_none() && name.eq_ignore_ascii_case(b":protocol"))
 }
-
 /// Formats a 3-digit HTTP status code into a stack-allocated ASCII byte array for `:status` pseudo-headers.
 #[doc(hidden)]
 #[inline(always)]
 pub const fn format_status_bytes(status: u16) -> [u8; 3] {
     [b'0' + ((status / 100) as u8), b'0' + (((status / 10) % 10) as u8), b'0' + ((status % 10) as u8)]
 }
-
 /// Builds the 1-entry `:status` pseudo-header prefix slice from pre-formatted `status_bytes`.
 #[doc(hidden)]
 #[inline(always)]
 pub const fn response_head_prefix(status_bytes: &[u8; 3]) -> [(&'static [u8], &[u8]); 1] {
     [(b":status".as_slice(), status_bytes.as_slice())]
 }
-
-/// Stack-allocated zero-copy pseudo-header prefix built from a [`crate::RequestHead`] for HTTP/2 or HTTP/3 encoding.
-#[cfg(feature = "alloc")]
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RequestHeadPrefix<'a> {
-    /// Fixed-capacity array of `(name, value)` pseudo-header pairs.
-    pub prefix: [(&'a [u8], &'a [u8]); 5],
-    /// Number of populated entries in `prefix`.
-    pub len: usize,
-    /// Whether `Host` entries in the `HeaderMap` should be skipped because an explicit authority was supplied.
-    pub skip_host: bool,
-    /// Whether `:protocol` entries in the `HeaderMap` should be skipped because `:protocol` was promoted to the prefix.
-    pub skip_protocol: bool,
+crate::doc_struct! {
+    /// Stack-allocated zero-copy pseudo-header prefix built from a [`crate::RequestHead`] for HTTP/2 or HTTP/3 encoding.
+    #[cfg(feature = "alloc")]
+    #[doc(hidden)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct RequestHeadPrefix<'a> {
+        "Fixed-capacity array of `(name, value)` pseudo-header pairs." => pub prefix: [(&'a [u8], &'a [u8]); 5],
+        "Number of populated entries in `prefix`." => pub len: usize,
+        "Whether `Host` entries in the `HeaderMap` should be skipped because an explicit authority was supplied." => pub skip_host: bool,
+        "Whether `:protocol` entries in the `HeaderMap` should be skipped because `:protocol` was promoted to the prefix." => pub skip_protocol: bool,
+    }
 }
 #[cfg(feature = "alloc")]
 impl<'a> RequestHeadPrefix<'a> {
-    /// Returns the populated pseudo-header slice `&self.prefix[..self.len]`.
-    #[inline(always)]
-    pub fn as_slice(&self) -> &[(&'a [u8], &'a [u8])] {
-        &self.prefix[..self.len]
+    crate::pub_getters! {
+        #[inline(always)] as_slice(&self) -> &[(&'a [u8], &'a [u8])] => &self.prefix[..self.len], "Returns the populated pseudo-header slice `&self.prefix[..self.len]`.";
     }
 }
-
 /// Builds a zero-copy stack-allocated pseudo-header prefix for a [`crate::RequestHead`] for HTTP/2 or HTTP/3 encoding.
 #[cfg(feature = "alloc")]
 #[doc(hidden)]
@@ -2023,7 +1917,6 @@ pub fn build_request_head_prefix<'a>(head: &'a crate::RequestHead, scheme: &'a [
     }
     RequestHeadPrefix { prefix, len: plen, skip_host: authority.is_some(), skip_protocol: protocol.is_some() }
 }
-
 /// Finds the first strict `\r\n` line ending in `buf` using SWAR scanning, rejecting bare `\r` or `\n`.
 ///
 /// Returns `Ok(Some(eol))` when `\r\n` is found, `Ok(None)` when more bytes are needed, or `Err(SecureError::BareLineEnding)` on bare `\r`/`\n`.
@@ -2039,18 +1932,15 @@ pub fn find_h1_line_crlf(buf: &[u8]) -> Result<Option<usize>, SecureError> {
         _ => Err(SecureError::BareLineEnding),
     }
 }
-
 #[cold]
 #[inline(never)]
 fn find_h1_line_crlf_cold(buf: &[u8]) -> Result<Option<usize>, SecureError> {
     find_h1_line_crlf(buf)
 }
-
 /// Scans an HTTP/1.1 header value starting after `colon` to the next strict `\r\n` using safe 8-byte SWAR.
 ///
 /// Returns `Ok(Some((val_start, val_end, eol, ctrl_free)))` where `buf[val_start..val_end]` is the OWS-trimmed value,
-/// `eol` is the offset of `\r`, and `ctrl_free` indicates no disallowed control bytes were encountered;
-/// returns `Ok(None)` on EOF or `Err(SecureError::BareLineEnding)` on bare `\r`/`\n`.
+/// `eol` is the offset of `\r`, and `ctrl_free` indicates no disallowed control bytes were encountered; returns `Ok(None)` on EOF or `Err(SecureError::BareLineEnding)` on bare `\r`/`\n`.
 #[doc(hidden)]
 #[inline]
 pub fn scan_h1_header_value_swar(buf: &[u8], colon: usize) -> Result<Option<(usize, usize, usize, bool)>, SecureError> {

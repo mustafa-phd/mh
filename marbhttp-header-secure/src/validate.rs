@@ -25,16 +25,16 @@ impl FusedScan {
     const FL_CL_TE_MASK: u8 = Self::FL_CL | Self::FL_TE_CHUNKED;
     const FL_HOST: u8 = 1 << 4;
     const FL_NON_HOST_MASK: u8 = Self::FL_CONN_MASK | Self::FL_CL_TE_MASK;
-
-    /// Returns an empty fused scan result with no flags or remainder mask set.
-    #[inline(always)]
-    pub const fn empty() -> Self {
-        Self { host_p: 0, cl_val: 0, rem: 0, flags: 0 }
-    }
-    /// Returns `true` if a `Content-Length` header was recorded.
-    #[inline(always)]
-    pub const fn has_cl(self) -> bool {
-        (self.flags & Self::FL_CL) != 0
+    crate::pub_getters! {
+        #[inline(always)] const fn empty() -> Self => Self { host_p: 0, cl_val: 0, rem: 0, flags: 0 }, "Returns an empty fused scan result with no flags or remainder mask set.";
+        #[inline(always)] const has_cl(self) -> bool => (self.flags & Self::FL_CL) != 0, "Returns `true` if a `Content-Length` header was recorded.";
+        #[inline(always)] const is_chunked(self) -> bool => (self.flags & Self::FL_TE_CHUNKED) != 0, "Returns `true` if `Transfer-Encoding: chunked` was recorded.";
+        #[inline(always)] const has_host(self) -> bool => (self.flags & Self::FL_HOST) != 0, "Returns `true` if a `Host` header was recorded.";
+        #[inline(always)] const connection_signals(self) -> ConnectionSignals => ConnectionSignals::_from_bits(self.flags & Self::FL_CONN_MASK), "Returns the recorded `Connection` keep-alive/close signals.";
+        #[inline(always)] const rem_mask(self) -> u64 => self.rem, "Returns the bitmask of header indices that still require full `FramingState` validation.";
+        #[inline(always)] const has_rem(self) -> bool => self.rem != 0, "Returns `true` if any headers remain for full `FramingState` validation.";
+        #[inline(always)] const fn is_simple(self) -> bool =>
+            self.rem == 0 && (self.flags & Self::FL_NON_HOST_MASK) == 0, "Returns `true` if no remainder headers and no non-`Host` framing/connection flags were recorded.";
     }
     /// Returns the parsed `Content-Length` value, if present.
     #[inline(always)]
@@ -45,16 +45,6 @@ impl FusedScan {
             None
         }
     }
-    /// Returns `true` if `Transfer-Encoding: chunked` was recorded.
-    #[inline(always)]
-    pub const fn is_chunked(self) -> bool {
-        (self.flags & Self::FL_TE_CHUNKED) != 0
-    }
-    /// Returns `true` if a `Host` header was recorded.
-    #[inline(always)]
-    pub const fn has_host(self) -> bool {
-        (self.flags & Self::FL_HOST) != 0
-    }
     /// Returns the recorded `Host` header value span, if present.
     #[inline(always)]
     pub const fn host_span(self) -> Option<Span> {
@@ -63,26 +53,6 @@ impl FusedScan {
         } else {
             None
         }
-    }
-    /// Returns the recorded `Connection` keep-alive/close signals.
-    #[inline(always)]
-    pub const fn connection_signals(self) -> ConnectionSignals {
-        ConnectionSignals::_from_bits(self.flags & Self::FL_CONN_MASK)
-    }
-    /// Returns the bitmask of header indices that still require full `FramingState` validation.
-    #[inline(always)]
-    pub const fn rem_mask(self) -> u64 {
-        self.rem
-    }
-    /// Returns `true` if any headers remain for full `FramingState` validation.
-    #[inline(always)]
-    pub const fn has_rem(self) -> bool {
-        self.rem != 0
-    }
-    /// Returns `true` if no remainder headers and no non-`Host` framing/connection flags were recorded.
-    #[inline(always)]
-    pub const fn is_simple(self) -> bool {
-        self.rem == 0 && (self.flags & Self::FL_NON_HOST_MASK) == 0
     }
 }
 /// Incremental framing validator shared by post-parse validators and fused SIMD parsers.
@@ -148,9 +118,7 @@ fn match_conn_known(v: &[u8]) -> u32 {
 #[inline(always)]
 fn match_conn_fast(v: &[u8]) -> Option<u32> {
     let known = match_conn_known(v);
-    if known != 0 {
-        return Some(known);
-    }
+    crate::ret_if!(known != 0, Some(known));
     match v.len() {
         0 => return None,
         4 if is_host_name_4(v, 0) => return None,
@@ -161,30 +129,12 @@ fn match_conn_fast(v: &[u8]) -> Option<u32> {
     tchar_name_valid(v).then_some(0)
 }
 impl FramingState {
-    #[doc = "Creates a request framing validator from `cfg`."]
-    #[inline]
-    pub fn new(cfg: &SecureConfig) -> Self {
-        Self::init(false, cfg)
-    }
-    #[doc = "Creates a response framing validator from `cfg`."]
-    #[inline]
-    pub fn new_response(cfg: &SecureConfig) -> Self {
-        Self::init(true, cfg)
-    }
-    #[doc = "Returns the first framing error recorded so far, if any."]
-    #[inline]
-    pub fn error(&self) -> Option<SecureError> {
-        self.error
-    }
-    #[doc = "Returns `true` if all observed line endings were strict CRLF."]
-    #[inline]
-    pub fn crlf_ok(&self) -> bool {
-        (self.flags & FS_BAD_CRLF) == 0
-    }
-    #[doc = "Records whether a line ending was strict CRLF."]
-    #[inline(always)]
-    pub fn record_crlf(&mut self, crlf: bool) {
-        self.flags |= u32::from(!crlf) * FS_BAD_CRLF;
+    crate::pub_getters! {
+        "Creates a request framing validator from `cfg`." => fn new(cfg: &SecureConfig) -> Self = Self::init(false, cfg);
+        "Creates a response framing validator from `cfg`." => fn new_response(cfg: &SecureConfig) -> Self = Self::init(true, cfg);
+        "Returns the first framing error recorded so far, if any." => error(&self) -> Option<SecureError> = self.error;
+        "Returns `true` if all observed line endings were strict CRLF." => crlf_ok(&self) -> bool = (self.flags & FS_BAD_CRLF) == 0;
+        #[inline(always)] fn record_crlf(&mut self, crlf: bool) => self.flags |= u32::from(!crlf) * FS_BAD_CRLF, "Records whether a line ending was strict CRLF.";
     }
     #[inline(always)]
     fn init(resp: bool, c: &SecureConfig) -> Self {
@@ -272,9 +222,7 @@ impl FramingState {
             return true;
         };
         let k = classify_name_kind(nb);
-        if k == NameKind::Other {
-            return false;
-        }
+        crate::ret_if!(k == NameKind::Other, false);
         if !self.try_fast_span(buf, val, ver, k) {
             let skip = matches!(k, NameKind::Http2Settings) || (k == NameKind::Host && (self.flags & FS_RESP) != 0);
             let vb = if skip { Ok(&[][..]) } else { span_bytes(buf, val) };
@@ -290,9 +238,7 @@ impl FramingState {
     }
     #[inline(always)]
     fn header_inner<const CHECK_US: bool>(&mut self, buf: &[u8], name: Span, value: Span, ver: u8) {
-        if self.error.is_some() {
-            return;
-        }
+        crate::ret_if!(self.error.is_some());
         if name.len.wrapping_sub(1) >= self.max_name || value.len > self.max_value {
             self.header_slow(buf, name, value, ver);
             return;
@@ -302,9 +248,7 @@ impl FramingState {
             self.set_err(buf, SecureError::Parse(ParseError::Invalid));
             return;
         }
-        if nl <= 17 && SEC_FIRST_BYTE_STATIC[nl] != 0 && maybe_security_header_first_rt(nl, buf[no]) && self.header_sec_outlined(buf, name, value, ver) {
-            return;
-        }
+        crate::ret_if!(nl <= 17 && SEC_FIRST_BYTE_STATIC[nl] != 0 && maybe_security_header_first_rt(nl, buf[no]) && self.header_sec_outlined(buf, name, value, ver));
         if CHECK_US && !name_has_no_us_fast(buf, no, nl) {
             self.header_slow(buf, name, value, ver);
         }
@@ -328,9 +272,7 @@ impl FramingState {
     }
     #[inline(always)]
     fn try_host_4(&mut self, buf: &[u8], h: &Header, no: usize, ver: u8) -> bool {
-        if !is_host_name_4(buf, no) {
-            return true;
-        }
+        crate::ret_if!(!is_host_name_4(buf, no), true);
         if (self.flags & (FS_RESP | FS_HOST)) == 0 {
             (self.flags, self.host_span) = (self.flags | FS_HOST | FS_HOST_U, h.value);
             true
@@ -348,9 +290,7 @@ impl FramingState {
             let nl_u32 = h.name.len;
             if (nl_u32.wrapping_sub(1) >= mn) | (h.value.len > mv) {
                 self.header_slow(buf, h.name, h.value, ver);
-                if self.error.is_some() {
-                    return;
-                }
+                crate::ret_if!(self.error.is_some());
                 continue;
             }
             let (nl, no) = (nl_u32 as usize, h.name.off as usize);
@@ -367,9 +307,7 @@ impl FramingState {
                     return;
                 } else if maybe_security_header_first_rt(nl, buf[no]) {
                     self.header_sec_inline(buf, h.name, h.value, ver);
-                    if self.error.is_some() {
-                        return;
-                    }
+                    crate::ret_if!(self.error.is_some());
                 }
             }
         }
@@ -377,9 +315,7 @@ impl FramingState {
     /// Feeds a batch of headers whose names are already proven free of `'_'`.
     #[inline(never)]
     pub fn headers_no_underscores(&mut self, buf: &[u8], headers: &[Header], ver: u8) {
-        if self.error.is_some() || headers.is_empty() {
-            return;
-        }
+        crate::ret_if!(self.error.is_some() || headers.is_empty());
         if headers.len() == 1 {
             let h = &headers[0];
             let no = h.name.off as usize;
@@ -405,13 +341,9 @@ impl FramingState {
         }
         let us = has_underscore_fast(name);
         let kind = if us || !maybe_security_header_first_rt(name.len(), name[0]) { NameKind::Other } else { classify_name_kind(name) };
-        if kind == NameKind::Other && !us {
-            return;
-        }
+        crate::ret_if!(kind == NameKind::Other && !us);
         let vb = trim_slice(value, 0).0;
-        if !us && kind != NameKind::Host && self.try_fast_slice(Span::default(), vb, ver, kind) {
-            return;
-        }
+        crate::ret_if!(!us && kind != NameKind::Host && self.try_fast_slice(Span::default(), vb, ver, kind));
         if let Err(e) = self.apply_cold(name, vb, Span::default(), ver, (us, kind)) {
             self.error = Some(e);
         }
@@ -433,11 +365,8 @@ impl FramingState {
         }
         Ok((cl.then_some(self.cl_value), has(FS_CHUNK)))
     }
-    #[doc = "Returns an empty fused scan result for messages with no security-relevant headers."]
-    #[doc(hidden)]
-    #[inline(always)]
-    pub const fn _empty_fused() -> FusedScan {
-        FusedScan::empty()
+    crate::pub_getters! {
+        #[inline(always)] #[doc(hidden)] "Returns an empty fused scan result for messages with no security-relevant headers." => const fn _empty_fused() -> FusedScan = FusedScan::empty();
     }
     #[doc = "Seeds already-scanned fused framing flags and Content-Length before feeding remaining security headers."]
     #[doc(hidden)]
@@ -476,9 +405,7 @@ impl FramingState {
         match nl {
             4 if !IS_RESP => {
                 if pre.len() >= no + 4 && is_host_name_4(pre, no) {
-                    if scan.has_host() {
-                        return None;
-                    }
+                    crate::ret_if!(scan.has_host(), None);
                     scan.flags |= FusedScan::FL_HOST;
                     scan.host_p = (hdr.value.off as u64) | ((hdr.value.len as u64) << 32);
                 }
@@ -498,9 +425,7 @@ impl FramingState {
                 let ns = pre.get(no..no + 14)?;
                 if (ns[0] | 0x20) == b'c' {
                     if _swar::is_content_length_14(ns) {
-                        if scan.has_cl() || (IS_RESP && (code < 200 || code == 204)) {
-                            return None;
-                        }
+                        crate::ret_if!(scan.has_cl() || (IS_RESP && (code < 200 || code == 204)), None);
                         scan.cl_val = parse_cl_fast(hdr.value.get(pre)?, max_cl)?;
                         scan.flags |= FusedScan::FL_CL;
                     }
@@ -511,9 +436,7 @@ impl FramingState {
             17 => {
                 let ns = pre.get(no..no + 17)?;
                 if _swar::is_transfer_encoding_17(ns) {
-                    if scan.is_chunked() || ver != 1 || (IS_RESP && (code < 200 || code == 204 || code == 304)) {
-                        return None;
-                    }
+                    crate::ret_if!(scan.is_chunked() || ver != 1 || (IS_RESP && (code < 200 || code == 204 || code == 304)), None);
                     if eq_ascii_7(hdr.value.get(pre)?, b"chun", b"nked") {
                         scan.flags |= FusedScan::FL_TE_CHUNKED;
                     } else if allow_te {
@@ -538,17 +461,13 @@ impl FramingState {
     #[doc(hidden)]
     #[inline(never)]
     pub fn _scan_fused_masked<const IS_RESP: bool>(pre: &[u8], init: &[Header], mut sec_mask: u64, ver: u8, code: u16, g: &SecureConfig) -> Option<FusedScan> {
-        if init.len() > 64 {
-            return None;
-        }
+        crate::ret_if!(init.len() > 64, None);
         let mut scan = FusedScan::empty();
         let cfg = (ver, code, g.max_content_length, g.allow_te_list);
         while sec_mask != 0 {
             let idx = sec_mask.trailing_zeros() as usize;
             sec_mask &= sec_mask - 1;
-            if idx >= init.len() {
-                return None;
-            }
+            crate::ret_if!(idx >= init.len(), None);
             scan = Self::scan_fused_sec_hdr::<IS_RESP>(pre, init[idx], idx, cfg, scan)?;
         }
         ((scan.flags & FusedScan::FL_CL_TE_MASK) != FusedScan::FL_CL_TE_MASK).then_some(scan)
@@ -558,16 +477,10 @@ impl FramingState {
     #[cold]
     #[inline(never)]
     pub fn _scan_fused_fast<const IS_RESP: bool>(pre: &[u8], init: &[Header], ver: u8, code: u16, g: &SecureConfig) -> Option<FusedScan> {
-        if init.len() > 64 {
-            return None;
-        }
+        crate::ret_if!(init.len() > 64, None);
         let (max_n, max_v) = (g.max_name, g.max_value);
-        if max_n < 17 {
-            return None;
-        }
-        if pre.len() > max_v && init.iter().any(|h| (h.value.len as usize) > max_v) {
-            return None;
-        }
+        crate::ret_if!(max_n < 17, None);
+        crate::ret_if!(pre.len() > max_v && init.iter().any(|h| (h.value.len as usize) > max_v), None);
         let len_bits = if IS_RESP { SEC_LEN_MASK_RESP } else { SEC_LEN_MASK_REQ };
         let mut scan = FusedScan::empty();
         let cfg = (ver, code, g.max_content_length, g.allow_te_list);
@@ -617,9 +530,7 @@ impl FramingState {
             return;
         };
         let (us, k) = classify_name_trusted(buf, name.off as usize, name.len as usize);
-        if k == NameKind::Other && !us {
-            return;
-        }
+        crate::ret_if!(k == NameKind::Other && !us);
         let skip = matches!(k, NameKind::Other | NameKind::Http2Settings) || (k == NameKind::Host && (self.flags & FS_RESP) != 0);
         let vb = if skip { Ok(&[][..]) } else { span_bytes(buf, val) };
         if let Err(e) = vb.and_then(|v| self.apply_cold(nb, v, val, ver, (us, k))) {
@@ -767,9 +678,7 @@ fn check_resp_status_sp(buf: &[u8], multi_sp: bool) -> Result<(), SecureError> {
         i += 1;
     }
     let rem = &buf[i..];
-    if rem.len() < 12 || &rem[..7] != b"HTTP/1." || !matches!(rem[7], b'0' | b'1') || rem[8] != b' ' {
-        return Ok(());
-    }
+    crate::ret_if!(rem.len() < 12 || &rem[..7] != b"HTTP/1." || !matches!(rem[7], b'0' | b'1') || rem[8] != b' ', Ok(()));
     let mut p = 9usize;
     if multi_sp {
         while p < rem.len() && rem[p] == b' ' {
@@ -789,17 +698,13 @@ fn check_leading_empty_lines(prefix: &[u8], strict_crlf: bool, max_leading: usiz
     while i < prefix.len() {
         match prefix[i] {
             b'\r' => {
-                if prefix.get(i + 1) != Some(&b'\n') {
-                    return Err(SecureError::BareLineEnding);
-                }
+                crate::bail_if!(prefix.get(i + 1) != Some(&b'\n'), SecureError::BareLineEnding);
                 lines += 1;
                 ensure!(lines <= max_leading, SecureError::TooManyLeadingEmptyLines);
                 i += 2;
             }
             b'\n' => {
-                if strict_crlf {
-                    return Err(SecureError::BareLineEnding);
-                }
+                crate::bail_if!(strict_crlf, SecureError::BareLineEnding);
                 lines += 1;
                 ensure!(lines <= max_leading, SecureError::TooManyLeadingEmptyLines);
                 i += 1;
@@ -847,16 +752,13 @@ fn validate_any_method(m: &[u8]) -> Result<(), SecureError> {
 }
 #[inline(always)]
 pub(crate) fn validate_method_slice(m: &[u8], config: &SecureConfig) -> Result<(), SecureError> {
-    if config.allow_any_method {
-        return validate_any_method(m);
-    }
+    crate::ret_if!(config.allow_any_method, validate_any_method(m));
     ensure!(is_standard_method(m), SecureError::UnknownMethod);
     Ok(())
 }
-/// Validates a request method against the 9-method whitelist (or tchar token syntax if `allow_any_method`).
-#[inline(always)]
-pub fn validate_method(buf: &[u8], method: Span, config: &SecureConfig) -> Result<(), SecureError> {
-    validate_method_slice(span_bytes(buf, method)?, config)
+crate::pub_getters! {
+    #[inline(always)] fn validate_method(buf: &[u8], method: Span, config: &SecureConfig) -> Result<(), SecureError> =>
+        validate_method_slice(span_bytes(buf, method)?, config), "Validates a request method against the 9-method whitelist (or tchar token syntax if `allow_any_method`).";
 }
 static SEC_FIRST_BITS_REQ: crate::Aligned64<[u32; 17]> = crate::Aligned64({
     let mut t = [0u32; 17];
@@ -1006,12 +908,8 @@ fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs
             }
         }
     }
-    if line_bad_acc != 0 || (!TRUSTED && is_nonzero16(name_bad_acc)) {
-        return FastScan::Bail(FastResume { start_idx: 0, flags: 0, host_p: 0, cl_value: 0 });
-    }
-    if bail_idx != usize::MAX {
-        return FastScan::Bail(FastResume { start_idx: bail_idx, flags, host_p, cl_value });
-    }
+    crate::ret_if!(line_bad_acc != 0 || (!TRUSTED && is_nonzero16(name_bad_acc)), FastScan::Bail(FastResume { start_idx: 0, flags: 0, host_p: 0, cl_value: 0 }));
+    crate::ret_if!(bail_idx != usize::MAX, FastScan::Bail(FastResume { start_idx: bail_idx, flags, host_p, cl_value }));
     FastScan::Done(flags, host_p, cl_value)
 }
 #[inline]
@@ -1019,22 +917,16 @@ fn try_validate_fast<const TRUSTED: bool, const RESP: bool>(
     buf: &[u8], hs: &[Header], cfg: &SecureConfig, ver: u8, method: Option<Span>, path: Option<Span>, status: Option<u16>,
 ) -> Result<SecureMetadata, Option<FastResume>> {
     let blen = buf.len();
-    if !cfg.strict_crlf || hs.is_empty() || hs.len() > cfg.max_headers || ver > 1 || blen < 16 || cfg.max_name < 16 || cfg.max_value < blen - 2 {
-        return Err(None);
-    }
+    crate::bail_if!(!cfg.strict_crlf || hs.is_empty() || hs.len() > cfg.max_headers || ver > 1 || blen < 16 || cfg.max_name < 16 || cfg.max_value < blen - 2, None);
     if !RESP {
         if let Some(ms) = method {
             let (mo, ml) = (ms.off as usize, ms.len as usize);
-            if mo != 0 || cfg.allow_any_method || ml == 0 || ml > blen {
-                return Err(None);
-            }
+            crate::bail_if!(mo != 0 || cfg.allow_any_method || ml == 0 || ml > blen, None);
             let m = &buf[..ml];
             let ok = (ml == 3 && (read_le_u32(buf, 0) & 0x00ff_ffff) == u32::from_le_bytes(*b"GET\0"))
                 || (ml == 4 && read_le_u32(buf, 0) == u32::from_le_bytes(*b"POST"))
                 || (is_standard_method(m) && !(ml == 7 && m == b"CONNECT"));
-            if !ok {
-                return Err(None);
-            }
+            crate::bail_if!(!ok, None);
         }
         if let Some(p) = path {
             let (po, pl) = (p.off as usize, p.len as usize);
@@ -1053,9 +945,7 @@ fn try_validate_fast<const TRUSTED: bool, const RESP: bool>(
     };
     let (last, has_cl, is_chunked) = (hs[hs.len() - 1].value, (flags & FS_CL) != 0, (flags & FS_CHUNK) != 0);
     let last_ve = last.off as usize + last.len as usize;
-    if blen - last_ve < 4 || read_le_u32(buf, last_ve) != u32::from_le_bytes(*b"\r\n\r\n") {
-        return Err(Some(FastResume { start_idx: hs.len(), flags, host_p, cl_value }));
-    }
+    crate::bail_if!(blen - last_ve < 4 || read_le_u32(buf, last_ve) != u32::from_le_bytes(*b"\r\n\r\n"), Some(FastResume { start_idx: hs.len(), flags, host_p, cl_value }));
     let host = if !RESP {
         let (has_host, hs_span) = ((flags & FS_HOST) != 0, Span { off: host_p as u32, len: (host_p >> 32) as u32 });
         if (ver == 1 && !has_host) || (has_host && !host_valid(&buf[hs_span.off as usize..hs_span.off as usize + hs_span.len as usize])) {
@@ -1063,9 +953,7 @@ fn try_validate_fast<const TRUSTED: bool, const RESP: bool>(
         }
         has_host.then_some(hs_span)
     } else {
-        if matches!(status, Some(s) if ((s < 200 || s == 204) && (has_cl || is_chunked)) || (s == 304 && is_chunked)) {
-            return Err(Some(FastResume { start_idx: hs.len(), flags, host_p, cl_value }));
-        }
+        crate::bail_if!(matches!(status, Some(s) if ((s < 200 || s == 204) && (has_cl || is_chunked)) || (s == 304 && is_chunked)), Some(FastResume { start_idx: hs.len(), flags, host_p, cl_value }));
         None
     };
     Ok(SecureMetadata { content_length: has_cl.then_some(cl_value), is_chunked, host, upgrade: None, h2c_upgrade: false, connection: ConnectionSignals(((flags >> 13) & 0x7) as u8), expect_100_continue: false })
@@ -1114,9 +1002,7 @@ fn scan_trusted_headers<const RESP: bool>(buf: &[u8], hs: &[Header], fr: &mut Fr
         }
         let no_us = if nl <= 16 && buf.len() - no >= 16 { !has_us_le16(chunk16(buf, no), nl) } else { name_has_no_us_fast(buf, no, nl) };
         if no_us {
-            if !_swar::maybe_security_header_first(nl, buf[no]) {
-                continue;
-            }
+            crate::cont_if!(!_swar::maybe_security_header_first(nl, buf[no]));
             if !RESP && nl == 4 && is_host_name_4(buf, no) && (fr.flags & FS_HOST) == 0 {
                 (fr.flags, fr.host_span) = (fr.flags | FS_HOST | FS_HOST_U, h.value);
                 continue;
@@ -1222,9 +1108,7 @@ fn validate_headers_loop<const T: bool, const RESP: bool>(
         } else {
             value_control_free(vb)
         };
-        if !ok {
-            return fail_with_eol(buf, &hs[start_idx..idx + 1], crlf_bad, &mut fr, SecureError::MalformedHeaderValue);
-        }
+        crate::ret_if!(!ok, fail_with_eol(buf, &hs[start_idx..idx + 1], crlf_bad, &mut fr, SecureError::MalformedHeaderValue));
         let (us, nk) = match classify_name_untrusted(buf, no, nl) {
             Ok(p) => p,
             Err(e) => return fail_with_eol(buf, &hs[start_idx..idx + 1], crlf_bad, &mut fr, e),
@@ -1255,8 +1139,7 @@ pub fn validate_preparsed_response_headers(buf: &[u8], headers: &[Header], confi
 }
 /// Fail-closed request header validator over already-parsed spans.
 /// ```
-/// use marbhttp_header_secure::{validate_request_headers_strict, Header, SecureConfig, Span};
-/// let raw = b"GET / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\n";
+/// use marbhttp_header_secure::{validate_request_headers_strict, Header, SecureConfig, Span}; let raw = b"GET / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\n";
 /// let hs = [Header { name: Span { off: 16, len: 4 }, value: Span { off: 22, len: 11 } }, Header { name: Span { off: 35, len: 14 }, value: Span { off: 51, len: 1 } }];
 /// let m = validate_request_headers_strict(raw, &hs, &SecureConfig::default(), Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 })).unwrap();
 /// assert_eq!((m.content_length, m.host.unwrap().as_slice(raw)), (Some(5), b"example.com".as_slice()));
@@ -1280,9 +1163,7 @@ pub(crate) fn finish_short_secure_headers(buf: &[u8], hdrs: &[Header], host: Opt
                 let no = h.name.off as usize;
                 if is_connection_name_10(buf, no) {
                     let b = match_conn_fast(h.value.as_slice(buf))?;
-                    if (b & FS_CUPG) != 0 {
-                        return None;
-                    }
+                    crate::ret_if!((b & FS_CUPG) != 0, None);
                     flags |= b;
                 }
             }
@@ -1290,9 +1171,7 @@ pub(crate) fn finish_short_secure_headers(buf: &[u8], hdrs: &[Header], host: Opt
                 let no = h.name.off as usize;
                 let name = &buf[no..no + 14];
                 if _swar::is_content_length_14(name) {
-                    if cl.is_some() || code.is_some_and(|c| c < 200 || c == 204) {
-                        return None;
-                    }
+                    crate::ret_if!(cl.is_some() || code.is_some_and(|c| c < 200 || c == 204), None);
                     cl = Some(parse_cl_fast(h.value.as_slice(buf), g.max_content_length)?);
                 } else if (name[0] | 0x20) == b'h' {
                     return None;
@@ -1450,10 +1329,9 @@ const FORBIDDEN_TRAILER_KNOWN_MASK: u128 = {
     }
     mask
 };
-#[doc = "Returns `true` if `header` is one of the RFC 9110 §6.5.1 forbidden HTTP trailer field names in O(1) via a compile-time bitmask."]
-#[inline(always)]
-pub const fn is_forbidden_trailer_known(header: crate::KnownHeader) -> bool {
-    ((FORBIDDEN_TRAILER_KNOWN_MASK >> (header as u8)) & 1) != 0
+crate::pub_getters! {
+    #[inline(always)] const fn is_forbidden_trailer_known(header: crate::KnownHeader) -> bool =>
+        ((FORBIDDEN_TRAILER_KNOWN_MASK >> (header as u8)) & 1) != 0, "Returns `true` if `header` is one of the RFC 9110 §6.5.1 forbidden HTTP trailer field names in O(1) via a compile-time bitmask.";
 }
 #[doc = "Returns `true` if `name` (ASCII case-insensitively) is one of the 41 RFC 9110 §6.5.1 forbidden HTTP trailer field names, using an O(1) first/last/length bitmask prefilter."]
 #[inline(always)]
@@ -1479,15 +1357,11 @@ pub fn matches_obfuscated_header(name: &[u8], kind: u8) -> bool {
         }
         (buf[len], len) = (b.to_ascii_lowercase(), len + 1);
     }
-    if len == 0 {
-        return false;
-    }
+    crate::ret_if!(len == 0, false);
     let stripped = &buf[..len];
     for idx in 0..FORBIDDEN_COUNT {
         let (target, mask) = FORBIDDEN_TRAILERS.entry(idx);
-        if (mask & kind) != 0 && target.iter().copied().filter(|&b| b != b'-').eq(stripped.iter().copied()) {
-            return true;
-        }
+        crate::ret_if!((mask & kind) != 0 && target.iter().copied().filter(|&b| b != b'-').eq(stripped.iter().copied()), true);
     }
     false
 }

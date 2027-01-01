@@ -28,148 +28,56 @@ use crate::{
 use alloc::vec::Vec;
 
 macro_rules! impl_head_map_methods {
+    (@builder $kind:literal, $(#[$m:meta])* $name:ident => $inner:ident, $doc:literal) => {
+        #[doc = concat!($doc, " on this ", $kind, " head.")]
+        $(#[$m])*
+        #[inline]
+        pub fn $name<K: HeaderKey>(mut self, name: K, value: impl AsRef<[u8]>) -> Result<Self, SecureError> {
+            self.headers.$inner(name, value)?;
+            Ok(self)
+        }
+    };
+    (@typed_builder $kind:literal, $name:ident => $inner:ident, $doc:literal) => {
+        #[doc = concat!($doc, " on this ", $kind, " head.")]
+        #[inline]
+        pub fn $name<'a, H: TypedHeader<'a>>(mut self, value: &H) -> Result<Self, TypedInsertError<H::EncodeError>> {
+            self.headers.$inner(value)?;
+            Ok(self)
+        }
+    };
     ($kind:literal) => {
-        #[doc = concat!("Inserts or replaces a header entry on this ", $kind, " head.")]
-        #[inline]
-        pub fn header<K: HeaderKey>(mut self, name: K, value: impl AsRef<[u8]>) -> Result<Self, SecureError> {
-            self.headers.insert(name, value)?;
-            Ok(self)
-        }
-        #[doc = concat!("Appends a header entry to this ", $kind, " head without removing existing values.")]
-        #[inline]
-        pub fn append_header<K: HeaderKey>(mut self, name: K, value: impl AsRef<[u8]>) -> Result<Self, SecureError> {
-            self.headers.append(name, value)?;
-            Ok(self)
-        }
-        #[doc = concat!("Inserts or replaces a sensitive header entry (redacted in `Debug`) on this ", $kind, " head.")]
-        #[inline]
-        pub fn sensitive_header<K: HeaderKey>(mut self, name: K, value: impl AsRef<[u8]>) -> Result<Self, SecureError> {
-            self.headers.insert_sensitive(name, value)?;
-            Ok(self)
-        }
-        #[doc = concat!("Appends a sensitive header entry (redacted in `Debug`) to this ", $kind, " head without removing existing values.")]
-        #[inline]
-        pub fn append_sensitive_header<K: HeaderKey>(mut self, name: K, value: impl AsRef<[u8]>) -> Result<Self, SecureError> {
-            self.headers.append_sensitive(name, value)?;
-            Ok(self)
-        }
-        #[doc = concat!("Encodes and inserts or replaces a [`TypedHeader`] on this ", $kind, " head.")]
-        #[inline]
-        pub fn typed_header<'a, H: TypedHeader<'a>>(mut self, value: &H) -> Result<Self, TypedInsertError<H::EncodeError>> {
-            self.headers.typed_insert(value)?;
-            Ok(self)
-        }
-        #[doc = concat!("Encodes and appends a [`TypedHeader`] to this ", $kind, " head without removing existing values.")]
-        #[inline]
-        pub fn append_typed_header<'a, H: TypedHeader<'a>>(mut self, value: &H) -> Result<Self, TypedInsertError<H::EncodeError>> {
-            self.headers.typed_append(value)?;
-            Ok(self)
-        }
-        #[doc = concat!("Returns the first raw value for `key` on this ", $kind, " head, if present.")]
-        #[inline]
-        pub fn get_header<K: HeaderKey>(&self, key: K) -> Option<&[u8]> {
-            self.headers.get(key)
-        }
-        #[doc = concat!("Returns the first UTF-8 value for `key` on this ", $kind, " head, or `None` if absent.")]
-        #[inline]
-        pub fn get_header_str<K: HeaderKey>(&self, key: K) -> Option<Result<&str, core::str::Utf8Error>> {
-            self.headers.get_str(key)
-        }
-        #[doc = concat!("Returns an iterator over all raw values for `key` on this ", $kind, " head in insertion order.")]
-        #[inline]
-        pub fn get_all_headers<K: HeaderKey>(&self, key: K) -> HeaderMapValues<'_> {
-            self.headers.get_all(key)
-        }
-        #[doc = concat!("Looks up and decodes the first [`TypedHeader`] value on this ", $kind, " head.")]
-        #[inline]
-        pub fn typed_get<'a, H: TypedHeader<'a>>(&'a self) -> Option<Result<H, H::DecodeError>> {
-            self.headers.typed_get()
-        }
-        #[doc = concat!("Looks up and decodes the first [`TypedHeader`] value on this ", $kind, " head, returning `Ok(None)` if absent.")]
-        #[inline]
-        pub fn typed_try_get<'a, H: TypedHeader<'a>>(&'a self) -> Result<Option<H>, H::DecodeError> {
-            self.headers.typed_try_get()
-        }
-        #[doc = concat!("Returns an iterator decoding all values for [`TypedHeader`] `H` on this ", $kind, " head in insertion order.")]
-        #[inline]
-        pub fn typed_get_all<'a, H: TypedHeader<'a> + 'a>(&'a self) -> impl Iterator<Item = Result<H, H::DecodeError>> + 'a {
-            self.headers.typed_get_all()
-        }
-        #[doc = concat!("Decodes and combines all values for [`CombinableTypedHeader`] `H` on this ", $kind, " head in insertion order.")]
-        #[inline]
-        pub fn typed_get_combined<'a, H: CombinableTypedHeader<'a>>(&'a self) -> Option<Result<H, H::DecodeError>> {
-            self.headers.typed_get_combined()
-        }
-        #[doc = concat!("Decodes and combines all values for [`CombinableTypedHeader`] `H` on this ", $kind, " head, returning `Ok(None)` if absent.")]
-        #[inline]
-        pub fn typed_try_get_combined<'a, H: CombinableTypedHeader<'a>>(&'a self) -> Result<Option<H>, H::DecodeError> {
-            self.headers.typed_try_get_combined()
-        }
-        #[doc = "Returns the HTTP/1.x minor version (`0` for HTTP/1.0, `1` for HTTP/1.1)."]
-        #[inline(always)]
-        pub const fn version(&self) -> u8 {
-            self.version
-        }
-        #[doc = "Sets the HTTP/1.x minor version (`0` for HTTP/1.0, `1` for HTTP/1.1) atomically."]
-        #[inline]
-        pub fn set_version(&mut self, version: u8) -> Result<(), SecureError> {
-            ensure!(version <= 1, SecureError::Parse(ParseError::Invalid));
-            self.version = version;
-            Ok(())
-        }
-        #[doc = "Builder variant of [`Self::set_version`] (`0` for HTTP/1.0, `1` for HTTP/1.1)."]
-        #[inline]
-        pub fn with_version(mut self, version: u8) -> Result<Self, SecureError> {
-            self.set_version(version)?;
-            Ok(self)
-        }
-        #[doc = "Replaces the underlying [`HeaderMap`]."]
-        #[inline]
-        pub fn with_headers(mut self, headers: HeaderMap) -> Self {
-            self.headers = headers;
-            self
-        }
-        #[doc = concat!("Returns a shared reference to the ", $kind, " [`HeaderMap`].")]
-        #[inline(always)]
-        pub const fn headers(&self) -> &HeaderMap {
-            &self.headers
-        }
-        #[doc = concat!("Returns a mutable reference to the ", $kind, " [`HeaderMap`].")]
-        #[inline(always)]
-        pub const fn headers_mut(&mut self) -> &mut HeaderMap {
-            &mut self.headers
-        }
-        #[doc = "Consumes this builder and returns the owned [`HeaderMap`]."]
-        #[inline]
-        pub fn into_headers(self) -> HeaderMap {
-            self.headers
-        }
-        #[doc = "Strips RFC 9110 §7.6.1 hop-by-hop headers in place."]
-        #[inline]
-        pub fn sanitize_hop_by_hop(&mut self, keep_te_trailers: bool) {
-            sanitize_hop_by_hop(&mut self.headers, keep_te_trailers);
-        }
-        #[doc = concat!("Returns a shared reference to the ", $kind, " [`Extensions`] type map.")]
-        #[inline(always)]
-        pub const fn extensions(&self) -> &Extensions {
-            &self.extensions
-        }
-        #[doc = concat!("Returns a mutable reference to the ", $kind, " [`Extensions`] type map.")]
-        #[inline(always)]
-        pub const fn extensions_mut(&mut self) -> &mut Extensions {
-            &mut self.extensions
-        }
-        #[doc = "Replaces the underlying [`Extensions`] type map."]
-        #[inline]
-        pub fn with_extensions(mut self, extensions: Extensions) -> Self {
-            self.extensions = extensions;
-            self
-        }
-        #[doc = concat!("Inserts a typed extension value into this ", $kind, " head.")]
-        #[inline]
-        pub fn extension<T: Clone + Send + Sync + 'static>(mut self, value: T) -> Self {
-            let _ = self.extensions.insert(value);
-            self
+        impl_head_map_methods!(@builder $kind, header => insert, "Inserts or replaces a header entry");
+        impl_head_map_methods!(@builder $kind, append_header => append, "Appends a header entry without removing existing values");
+        impl_head_map_methods!(@builder $kind, sensitive_header => insert_sensitive, "Inserts or replaces a sensitive header entry (redacted in `Debug`)");
+        impl_head_map_methods!(@builder $kind, append_sensitive_header => append_sensitive, "Appends a sensitive header entry (redacted in `Debug`) without removing existing values");
+        impl_head_map_methods!(@typed_builder $kind, typed_header => typed_insert, "Encodes and inserts or replaces a [`TypedHeader`]");
+        impl_head_map_methods!(@typed_builder $kind, append_typed_header => typed_append, "Encodes and appends a [`TypedHeader`] without removing existing values");
+        crate::pub_getters! {
+            "Returns the first raw value for `key`, if present." => fn get_header[K: HeaderKey](&self, key: K) -> Option<&[u8]> = self.headers.get(key);
+            "Returns the first UTF-8 value for `key`, or `None` if absent." => fn get_header_str[K: HeaderKey](&self, key: K) -> Option<Result<&str, core::str::Utf8Error>> = self.headers.get_str(key);
+            "Returns an iterator over all raw values for `key` in insertion order." => fn get_all_headers[K: HeaderKey](&self, key: K) -> HeaderMapValues<'_> = self.headers.get_all(key);
+            "Looks up and decodes the first [`TypedHeader`] value." => fn typed_get['a, H: TypedHeader<'a>](&'a self) -> Option<Result<H, H::DecodeError>> = self.headers.typed_get();
+            "Looks up and decodes the first [`TypedHeader`] value, returning `Ok(None)` if absent." =>
+                fn typed_try_get['a, H: TypedHeader<'a>](&'a self) -> Result<Option<H>, H::DecodeError> = self.headers.typed_try_get();
+            "Returns an iterator decoding all values for [`TypedHeader`] `H` in insertion order." =>
+                fn typed_get_all['a, H: TypedHeader<'a> + 'a](&'a self) -> impl Iterator<Item = Result<H, H::DecodeError>> + 'a = self.headers.typed_get_all();
+            "Decodes and combines all values for [`CombinableTypedHeader`] `H` in insertion order." =>
+                fn typed_get_combined['a, H: CombinableTypedHeader<'a>](&'a self) -> Option<Result<H, H::DecodeError>> = self.headers.typed_get_combined();
+            "Decodes and combines all values for [`CombinableTypedHeader`] `H`, returning `Ok(None)` if absent." =>
+                fn typed_try_get_combined['a, H: CombinableTypedHeader<'a>](&'a self) -> Result<Option<H>, H::DecodeError> = self.headers.typed_try_get_combined();
+            #[inline(always)] const version(&self) -> u8 => self.version, "Returns the HTTP/1.x minor version (`0` for HTTP/1.0, `1` for HTTP/1.1).";
+            #[inline(always)] const headers(&self) -> &HeaderMap => &self.headers, "Returns a shared reference to the [`HeaderMap`].";
+            #[inline(always)] "Returns a mutable reference to the [`HeaderMap`]." => const fn headers_mut(&mut self) -> &mut HeaderMap = &mut self.headers;
+            "Consumes this builder and returns the owned [`HeaderMap`]." => into_headers(self) -> HeaderMap = self.headers;
+            "Strips RFC 9110 §7.6.1 hop-by-hop headers in place." => fn sanitize_hop_by_hop(&mut self, keep_te_trailers: bool) -> () = sanitize_hop_by_hop(&mut self.headers, keep_te_trailers);
+            #[inline(always)] const extensions(&self) -> &Extensions => &self.extensions, "Returns a shared reference to the [`Extensions`] type map.";
+            #[inline(always)] "Returns a mutable reference to the [`Extensions`] type map." => const fn extensions_mut(&mut self) -> &mut Extensions = &mut self.extensions;
+            "Replaces the underlying [`HeaderMap`]." => fn with_headers(mut self, headers: HeaderMap) -> Self = { self.headers = headers; self };
+            "Replaces the underlying [`Extensions`] type map." => fn with_extensions(mut self, extensions: Extensions) -> Self = { self.extensions = extensions; self };
+            "Inserts a typed extension value." => fn extension[T: Clone + Send + Sync + 'static](mut self, value: T) -> Self = { let _ = self.extensions.insert(value); self };
+            "Sets the HTTP/1.x minor version (`0` for HTTP/1.0, `1` for HTTP/1.1) atomically." =>
+                fn set_version(&mut self, version: u8) -> Result<(), SecureError> = { ensure!(version <= 1, SecureError::Parse(ParseError::Invalid)); self.version = version; Ok(()) };
+            "Builder variant of [`Self::set_version`] (`0` for HTTP/1.0, `1` for HTTP/1.1)." => fn with_version(mut self, version: u8) -> Result<Self, SecureError> = { self.set_version(version)?; Ok(self) };
         }
     };
 }
@@ -180,9 +88,7 @@ fn remove_connection_nominated(headers: &mut HeaderMap) -> bool {
     for val in headers.get_all(KnownHeader::Connection) {
         for raw in val.split(|&b| b == b',') {
             let tok = trim_ows(raw);
-            if tok.is_empty() {
-                continue;
-            }
+            crate::cont_if!(tok.is_empty());
             if let Some(kh) = classify_known_header(tok) {
                 if !is_hop_by_hop_known(kh) && !is_protected_connection_target_known(kh) {
                     extra_known |= 1u128 << kh.index();
@@ -221,17 +127,12 @@ const CONN_BIT: u64 = 1u64 << KnownHeader::Connection.index();
 static OTHER_HOP: crate::Aligned64<[KnownHeader; 5]> = crate::Aligned64([KnownHeader::ProxyAuthenticate, KnownHeader::ProxyAuthorization, KnownHeader::Trailer, KnownHeader::TransferEncoding, KnownHeader::Upgrade]);
 /// Strips RFC 9110 §7.6.1 hop-by-hop headers from `headers` in place.
 ///
-/// Removes `Connection` plus non-protected field-names nominated in `Connection` header values,
-/// as well as `Keep-Alive`, `Proxy-Connection`, `Proxy-Authenticate`, `Proxy-Authorization`,
-/// `Trailer`, `Transfer-Encoding`, `Upgrade`, and `TE` (unless `keep_te_trailers` is `true` and
-/// `TE` includes `trailers`, in which case `TE` is normalized to `trailers`). Ignores `Connection`
-/// tokens naming protected framing, authentication, or forwarding headers (`Host`, `Content-Length`,
-/// `Authorization`, `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`).
+/// Removes `Connection` plus non-protected field-names nominated in `Connection` header values, as well as `Keep-Alive`, `Proxy-Connection`, `Proxy-Authenticate`, `Proxy-Authorization`,
+/// `Trailer`, `Transfer-Encoding`, `Upgrade`, and `TE` (unless `keep_te_trailers` is `true` and `TE` includes `trailers`, in which case `TE` is normalized to `trailers`). Ignores `Connection`
+/// tokens naming protected framing, authentication, or forwarding headers (`Host`, `Content-Length`, `Authorization`, `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`).
 pub fn sanitize_hop_by_hop(headers: &mut HeaderMap, keep_te_trailers: bool) {
     let hop_hit = headers.known_mask()[0] & crate::known_header::HOP_BY_HOP_KNOWN_MASK;
-    if hop_hit == 0 && !headers.may_have_custom_hop() {
-        return;
-    }
+    crate::ret_if!(hop_hit == 0 && !headers.may_have_custom_hop());
     let mut removed = false;
     if (hop_hit & CONN_BIT) != 0 {
         let mut conn_it = headers.get_all(KnownHeader::Connection);
@@ -305,10 +206,11 @@ impl RequestHead {
         let tlen = u32::try_from(target.len()).map_err(|_| SecureError::TargetTooLarge)?;
         crate::uri::validate_target(target, method, Span { off: 0, len: tlen }, None, cfg.max_target, cfg.allow_browser_target)
     }
-    #[doc = "Creates a new HTTP/1.1 request head after validating `method` and `target` strictly against default [`SecureConfig`]."]
-    #[inline]
-    pub fn new(method: impl AsRef<[u8]>, target: impl AsRef<[u8]>) -> Result<Self, SecureError> {
-        Self::new_with_config(method, target, &SecureConfig::new())
+    crate::pub_getters! {
+        "Creates a new HTTP/1.1 request head after validating `method` and `target` strictly against default [`SecureConfig`]." =>
+            fn new(method: impl AsRef<[u8]>, target: impl AsRef<[u8]>) -> Result<Self, SecureError> = Self::new_with_config(method, target, &SecureConfig::new());
+        #[inline(always)] method(&self) -> &[u8] => self.method.as_slice(), "Returns the request method bytes.";
+        #[inline(always)] target(&self) -> &[u8] => self.target.as_slice(), "Returns the request target bytes.";
     }
     #[doc = "Creates a new HTTP/1.1 request head after validating `method` and `target` against `cfg`."]
     #[inline]
@@ -349,16 +251,6 @@ impl RequestHead {
         Ok(Self { method: SmallBytes::from_slice(m), target: SmallBytes::from_slice(t), version, headers: HeaderMap::from_prevalidated_headers(raw, headers)?, extensions: Extensions::new() })
     }
     impl_head_map_methods!("request");
-    #[doc = "Returns the request method bytes."]
-    #[inline(always)]
-    pub fn method(&self) -> &[u8] {
-        self.method.as_slice()
-    }
-    #[doc = "Returns the request target bytes."]
-    #[inline(always)]
-    pub fn target(&self) -> &[u8] {
-        self.target.as_slice()
-    }
     #[doc = "Atomically validates and updates the request method against `cfg` and the current target."]
     #[inline]
     pub fn set_method(&mut self, method: impl AsRef<[u8]>, cfg: &SecureConfig) -> Result<(), SecureError> {
@@ -408,14 +300,11 @@ impl RequestHead {
     pub fn encode_http1<S: ByteSink + ?Sized>(&self, cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> {
         encode_http1_request_head_map_version(self.method.as_slice(), self.target.as_slice(), self.version, &self.headers, cfg, out)
     }
-    /// Streams this HTTP/1.x request head as RFC 9113 §8.3.1 / RFC 9114 §4.3.1 HTTP/2 & HTTP/3
-    /// pseudo-headers and lowercase non-hop-by-hop regular headers `(name, value, sensitive)`
+    /// Streams this HTTP/1.x request head as RFC 9113 §8.3.1 / RFC 9114 §4.3.1 HTTP/2 & HTTP/3 pseudo-headers and lowercase non-hop-by-hop regular headers `(name, value, sensitive)`
     /// into `emit` without per-header heap allocations.
     ///
-    /// Emits `:method`, `:scheme` (omitted for standard `CONNECT`), `:authority` (using `authority`
-    /// if provided, else the `Host` header if present), and `:path` (omitted for standard `CONNECT`),
-    /// followed by all non-hop-by-hop headers (stripping `Host`, `Connection`, `Keep-Alive`,
-    /// `Proxy-Connection`, `Transfer-Encoding`, `Upgrade`, and normalizing `TE` to `trailers`).
+    /// Emits `:method`, `:scheme` (omitted for standard `CONNECT`), `:authority` (using `authority` if provided, else the `Host` header if present), and `:path` (omitted for standard `CONNECT`),
+    /// followed by all non-hop-by-hop headers (stripping `Host`, `Connection`, `Keep-Alive`, `Proxy-Connection`, `Transfer-Encoding`, `Upgrade`, and normalizing `TE` to `trailers`).
     pub fn visit_h2_h3_headers<E>(&self, scheme: &[u8], authority: Option<&[u8]>, mut emit: impl FnMut(&[u8], &[u8], bool) -> Result<(), E>) -> Result<(), E> {
         let method = self.method.as_slice();
         let is_connect = method == b"CONNECT";
@@ -437,20 +326,14 @@ impl RequestHead {
 }
 #[inline]
 fn scan_connection_nominations(headers: &HeaderMap) -> (u128, bool) {
-    if (headers.known_mask()[0] & CONN_BIT) == 0 {
-        return (0, false);
-    }
+    crate::ret_if!((headers.known_mask()[0] & CONN_BIT) == 0, (0, false));
     let (mut nominated_known, mut has_custom) = (0u128, false);
     for val in headers.get_all(KnownHeader::Connection) {
         let t = trim_ows(val);
-        if eq_ascii_ci_fast(t, b"keep-alive") || eq_ascii_ci_fast(t, b"close") {
-            continue;
-        }
+        crate::cont_if!(eq_ascii_ci_fast(t, b"keep-alive") || eq_ascii_ci_fast(t, b"close"));
         for raw in val.split(|&b| b == b',') {
             let tok = trim_ows(raw);
-            if tok.is_empty() {
-                continue;
-            }
+            crate::cont_if!(tok.is_empty());
             if let Some(kh) = classify_known_header(tok) {
                 if !is_hop_by_hop_known(kh) && !is_protected_connection_target_known(kh) {
                     nominated_known |= 1u128 << kh.index();
@@ -468,18 +351,14 @@ fn is_custom_connection_nominated(headers: &HeaderMap, name: &[u8]) -> bool {
     for val in headers.get_all(KnownHeader::Connection) {
         for raw in val.split(|&b| b == b',') {
             let tok = trim_ows(raw);
-            if !tok.is_empty() && eq_ascii_ci_fast(tok, name) {
-                return true;
-            }
+            crate::ret_if!(!tok.is_empty() && eq_ascii_ci_fast(tok, name), true);
         }
     }
     false
 }
 #[inline]
 fn emit_lowercased<E>(name: &[u8], value: &[u8], sensitive: bool, emit: &mut impl FnMut(&[u8], &[u8], bool) -> Result<(), E>) -> Result<(), E> {
-    if !name.iter().any(u8::is_ascii_uppercase) {
-        return emit(name, value, sensitive);
-    }
+    crate::ret_if!(!name.iter().any(u8::is_ascii_uppercase), emit(name, value, sensitive));
     if name.len() <= 128 {
         let mut buf = [0u8; 128];
         crate::_swar::copy_lower_ascii_swar(&mut buf[..name.len()], name);
@@ -493,9 +372,7 @@ fn visit_h2_h3_regular_headers<E>(headers: &HeaderMap, skip_host: bool, keep_te_
     let check_custom_hop = headers.may_have_custom_hop();
     if (headers.known_mask()[0] & crate::known_header::HOP_BY_HOP_KNOWN_MASK) == 0 && !check_custom_hop && all_custom_lower {
         for (name, value, known, sensitive) in headers._iter_outbound() {
-            if skip_host && known == Some(KnownHeader::Host) {
-                continue;
-            }
+            crate::cont_if!(skip_host && known == Some(KnownHeader::Host));
             emit(name, value, sensitive)?;
         }
         return Ok(());
@@ -504,9 +381,7 @@ fn visit_h2_h3_regular_headers<E>(headers: &HeaderMap, skip_host: bool, keep_te_
     let mut emitted_te = false;
     for (name, value, known, sensitive) in headers._iter_outbound() {
         if let Some(kh) = known {
-            if skip_host && kh == KnownHeader::Host {
-                continue;
-            }
+            crate::cont_if!(skip_host && kh == KnownHeader::Host);
             if kh == KnownHeader::Te {
                 if keep_te_trailers && !emitted_te && value.split(|&b| b == b',').any(|p| eq_ascii_ci_fast(trim_ows(p), b"trailers")) {
                     emitted_te = true;
@@ -514,9 +389,7 @@ fn visit_h2_h3_regular_headers<E>(headers: &HeaderMap, skip_host: bool, keep_te_
                 }
                 continue;
             }
-            if is_hop_by_hop_known(kh) || (nominated_known != 0 && (nominated_known & (1u128 << kh.index())) != 0) {
-                continue;
-            }
+            crate::cont_if!(is_hop_by_hop_known(kh) || (nominated_known != 0 && (nominated_known & (1u128 << kh.index())) != 0));
             emit(name, value, sensitive)?;
         } else {
             if (check_custom_hop && (eq_ascii_ci_fast(name, b"keep-alive") || eq_ascii_ci_fast(name, b"proxy-connection"))) || (has_nominated_custom && is_custom_connection_nominated(headers, name)) {
@@ -560,10 +433,11 @@ impl ResponseHead {
         Ok(Self { status, version, headers: HeaderMap::from_prevalidated_headers(raw, headers)?, extensions: Extensions::new() })
     }
     impl_head_map_methods!("response");
-    #[doc = "Returns the numeric HTTP status code (`100..=599`)."]
-    #[inline(always)]
-    pub const fn status(&self) -> u16 {
-        self.status
+    crate::pub_getters! {
+        #[inline(always)] const status(&self) -> u16 => self.status, "Returns the numeric HTTP status code (`100..=599`).";
+        #[inline(always)] const reason(&self) -> &'static str => canonical_reason(self.status), "Returns the canonical RFC 9110 reason phrase for [`Self::status`].";
+        "Applies a [`crate::browser_sec::HardenedResponseHeaders`] preset to this response head in place." =>
+            fn apply_hardened_headers(&mut self, preset: &crate::browser_sec::HardenedResponseHeaders<'_>) -> Result<(), SecureError> = preset.apply_to_header_map(&mut self.headers);
     }
     #[doc = "Atomically validates and updates the numeric HTTP status code (`100..=599`)."]
     #[inline]
@@ -571,16 +445,6 @@ impl ResponseHead {
         ensure!((100..=599).contains(&status), SecureError::Parse(ParseError::Invalid));
         self.status = status;
         Ok(())
-    }
-    #[doc = "Returns the canonical RFC 9110 reason phrase for [`Self::status`]."]
-    #[inline(always)]
-    pub const fn reason(&self) -> &'static str {
-        canonical_reason(self.status)
-    }
-    #[doc = "Applies a [`crate::browser_sec::HardenedResponseHeaders`] preset to this response head in place."]
-    #[inline]
-    pub fn apply_hardened_headers(&mut self, preset: &crate::browser_sec::HardenedResponseHeaders<'_>) -> Result<(), SecureError> {
-        preset.apply_to_header_map(&mut self.headers)
     }
     #[doc = "Builder variant of [`Self::apply_hardened_headers`], applying a [`crate::browser_sec::HardenedResponseHeaders`] preset."]
     #[inline]
@@ -593,8 +457,7 @@ impl ResponseHead {
     pub fn encode_http1<S: ByteSink + ?Sized>(&self, cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> {
         encode_http1_response_head_map_version(self.version, self.status, &self.headers, cfg, out)
     }
-    /// Streams this HTTP/1.x response head as RFC 9113 §8.3.2 / RFC 9114 §4.3.2 `:status` and
-    /// lowercase non-hop-by-hop regular headers `(name, value, sensitive)` into `emit` without
+    /// Streams this HTTP/1.x response head as RFC 9113 §8.3.2 / RFC 9114 §4.3.2 `:status` and lowercase non-hop-by-hop regular headers `(name, value, sensitive)` into `emit` without
     /// per-header heap allocations.
     pub fn visit_h2_h3_headers<E>(&self, mut emit: impl FnMut(&[u8], &[u8], bool) -> Result<(), E>) -> Result<(), E> {
         let s = self.status;

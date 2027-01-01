@@ -130,27 +130,23 @@ fn scan_alt_entry_inner<const VALIDATE: bool>(s: &[u8], start: usize) -> Result<
     }
     Ok((AltSvcEntry { protocol_id, authority, host, port, max_age, persist }, i))
 }
-/// Single parsed or constructed RFC 7838 alternative service entry (`protocol-id="alt-authority"; ...`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct AltSvcEntry<'a> {
-    /// ALPN protocol identifier token (e.g. `b"h3"`, `b"h3-29"`, `b"h2"`).
-    pub protocol_id: &'a [u8],
-    /// Raw unquoted `[host]:port` authority bytes when parsed (empty when constructed via [`Self::new`]).
-    pub authority: &'a [u8],
-    /// Optional alternative host (`None` means same host as the origin).
-    pub host: Option<&'a [u8]>,
-    /// Alternative service port number.
-    pub port: u16,
-    /// Optional freshness lifetime (`ma` parameter in seconds).
-    pub max_age: Option<u64>,
-    /// Whether `persist=1` was specified.
-    pub persist: bool,
+crate::doc_struct! {
+    /// Single parsed or constructed RFC 7838 alternative service entry (`protocol-id="alt-authority"; ...`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct AltSvcEntry<'a> {
+        protocol_id: &'a [u8] => "ALPN protocol identifier token (e.g. `b\"h3\"`, `b\"h3-29\"`, `b\"h2\"`).";
+        authority: &'a [u8] => "Raw unquoted `[host]:port` authority bytes when parsed (empty when constructed via [`Self::new`]).";
+        host: Option<&'a [u8]> => "Optional alternative host (`None` means same host as the origin).";
+        port: u16 => "Alternative service port number.";
+        max_age: Option<u64> => "Optional freshness lifetime (`ma` parameter in seconds).";
+        persist: bool => "Whether `persist=1` was specified.";
+    }
 }
 impl<'a> AltSvcEntry<'a> {
-    /// Constructs a new [`AltSvcEntry`] for `protocol_id`, optional `host`, and `port`.
-    #[inline(always)]
-    pub const fn new(protocol_id: &'a [u8], host: Option<&'a [u8]>, port: u16) -> Self {
-        Self { protocol_id, authority: b"", host, port, max_age: None, persist: false }
+    crate::pub_getters! {
+        #[inline(always)] const fn new(protocol_id: &'a [u8], host: Option<&'a [u8]>, port: u16) -> Self =>
+            Self { protocol_id, authority: b"", host, port, max_age: None, persist: false }, "Constructs a new [`AltSvcEntry`] for `protocol_id`, optional `host`, and `port`.";
+        "Transactionally encodes this single `Alt-Svc` entry into `out`." => sink encode(&self, out) -> Result<usize, AltSvcError> = self.encode_dyn(&mut crate::sink::DynSinkRef(out));
     }
     crate::const_setters! {
         /// Sets the `ma` freshness lifetime parameter in seconds.
@@ -193,11 +189,6 @@ impl<'a> AltSvcEntry<'a> {
     fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, AltSvcError> {
         crate::sink::stage_atomic::<256, AltSvcError>(out, self.estimated_len(), |st| self.write_into(st))
     }
-    /// Transactionally encodes this single `Alt-Svc` entry into `out`.
-    #[inline]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, AltSvcError> {
-        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
-    }
 }
 /// Zero-copy fused iterator over validated [`AltSvcEntry`] items in an [`AltSvc`] header.
 #[derive(Clone, Debug)]
@@ -208,9 +199,7 @@ impl<'a> Iterator for AltSvcIter<'a> {
     type Item = AltSvcEntry<'a>;
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        if self.rest.is_empty() {
-            return None;
-        }
+        crate::ret_if!(self.rest.is_empty(), None);
         let Ok((entry, end)) = scan_alt_entry_inner::<false>(self.rest, 0) else {
             self.rest = b"";
             return None;
@@ -231,52 +220,31 @@ pub struct AltSvc<'a> {
     clear: bool,
 }
 impl<'a> AltSvc<'a> {
-    /// Constructs an `Alt-Svc: clear` header value.
-    #[inline(always)]
-    pub const fn clear() -> Self {
-        Self { raw: b"clear", clear: true }
+    crate::pub_getters! {
+        #[inline(always)] const fn clear() -> Self => Self { raw: b"clear", clear: true }, "Constructs an `Alt-Svc: clear` header value.";
+        #[inline(always)] const is_clear(&self) -> bool => self.clear, "Returns `true` if this header is the RFC 7838 `clear` directive.";
+        #[inline(always)] const as_bytes(&self) -> &'a [u8] => self.raw, "Returns the validated raw wire bytes of this `Alt-Svc` header value.";
+        "Transactionally encodes the validated `Alt-Svc` wire bytes into `out`." => sink encode(&self, out) -> Result<usize, SinkOverflow> = write_atomic_slice(out, self.raw);
+        #[inline(always)] const fn iter(&self) -> AltSvcIter<'a> =>
+            AltSvcIter { rest: if self.clear { b"" } else { self.raw } }, "Returns a zero-copy fused iterator over [`AltSvcEntry`] items (empty when [`Self::is_clear`] is `true`).";
     }
     /// Parses and validates an RFC 7838 `Alt-Svc` header value in a single pass.
     pub fn parse(input: &'a [u8]) -> Result<Self, AltSvcError> {
         let s = trim_ows(input);
         ensure!(!s.is_empty(), AltSvcError::Empty);
-        if s == b"clear" {
-            return Ok(Self { raw: s, clear: true });
-        }
+        crate::ret_if!(s == b"clear", Ok(Self { raw: s, clear: true }));
         let mut i = 0usize;
         let mut count = 0usize;
         loop {
             let (_, next_i) = scan_alt_entry_inner::<true>(s, i)?;
             count += 1;
-            if next_i >= s.len() {
-                break;
-            }
+            crate::brk_if!(next_i >= s.len());
             ensure!(s[next_i] == b',', AltSvcError::InvalidSyntax);
             i = skip_ows(s, next_i + 1);
             ensure!(i < s.len(), AltSvcError::InvalidSyntax);
         }
         ensure!(count > 0, AltSvcError::Empty);
         Ok(Self { raw: s, clear: false })
-    }
-    /// Returns `true` if this header is the RFC 7838 `clear` directive.
-    #[inline(always)]
-    pub const fn is_clear(&self) -> bool {
-        self.clear
-    }
-    /// Returns the validated raw wire bytes of this `Alt-Svc` header value.
-    #[inline(always)]
-    pub const fn as_bytes(&self) -> &'a [u8] {
-        self.raw
-    }
-    /// Returns a zero-copy fused iterator over [`AltSvcEntry`] items (empty when [`Self::is_clear`] is `true`).
-    #[inline(always)]
-    pub const fn iter(&self) -> AltSvcIter<'a> {
-        AltSvcIter { rest: if self.clear { b"" } else { self.raw } }
-    }
-    /// Transactionally encodes the validated `Alt-Svc` wire bytes into `out`.
-    #[inline]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
-        write_atomic_slice(out, self.raw)
     }
 }
 crate::typed::impl_typed_headers! {
@@ -296,10 +264,9 @@ fn encode_entries_dyn(entries: &[AltSvcEntry<'_>], out: &mut dyn ByteSink) -> Re
         Ok(())
     })
 }
-/// Transactionally encodes a non-empty slice of [`AltSvcEntry`] items into `out`.
-#[inline]
-pub fn encode_entries<S: ByteSink + ?Sized>(entries: &[AltSvcEntry<'_>], out: &mut S) -> Result<usize, AltSvcError> {
-    encode_entries_dyn(entries, &mut crate::sink::DynSinkRef(out))
+crate::pub_getters! {
+    "Transactionally encodes a non-empty slice of [`AltSvcEntry`] items into `out`." =>
+        fn encode_entries[S: ByteSink + ?Sized](entries: &[AltSvcEntry<'_>], out: &mut S) -> Result<usize, AltSvcError> = encode_entries_dyn(entries, &mut crate::sink::DynSinkRef(out));
 }
 #[cfg(feature = "alloc")]
 mod cache {
@@ -311,7 +278,6 @@ mod cache {
     use alloc::{boxed::Box, vec::Vec};
     use core::cmp::Ordering;
     use core::hash::{Hash, Hasher};
-
     #[inline]
     pub(crate) fn hash_origin_ref(origin: OriginKeyRef<'_>, seed: u64) -> u64 {
         let hs = hash_bytes_wy::<true>(origin.scheme, seed);
@@ -323,7 +289,6 @@ mod cache {
             h
         }
     }
-
     /// Canonicalized HTTP origin key `(scheme, host, port)` with ASCII-lowercased `scheme` and `host`.
     #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct OriginKey {
@@ -332,36 +297,19 @@ mod cache {
         port: u16,
     }
     impl OriginKey {
-        /// Constructs a canonical [`OriginKey`] by ASCII-lowercasing `scheme` and `host`.
-        #[inline]
-        pub fn new(scheme: &[u8], host: &[u8], port: u16) -> Self {
-            Self { scheme: to_ascii_lower_box(scheme), host: to_ascii_lower_box(host), port }
-        }
-        /// Returns the canonical lowercase scheme bytes (e.g. `b"https"`).
-        #[inline(always)]
-        pub fn scheme(&self) -> &[u8] {
-            &self.scheme
-        }
-        /// Returns the canonical lowercase host bytes (e.g. `b"example.com"`).
-        #[inline(always)]
-        pub fn host(&self) -> &[u8] {
-            &self.host
-        }
-        /// Returns the origin port number (e.g. `443`).
-        #[inline(always)]
-        pub const fn port(&self) -> u16 {
-            self.port
-        }
-        /// Returns a zero-allocation borrowed [`OriginKeyRef`] view of this origin.
-        #[inline(always)]
-        pub fn as_ref_key(&self) -> OriginKeyRef<'_> {
-            OriginKeyRef { scheme: &self.scheme, host: &self.host, port: self.port }
+        crate::pub_getters! {
+            "Constructs a canonical [`OriginKey`] by ASCII-lowercasing `scheme` and `host`." =>
+                fn new(scheme: &[u8], host: &[u8], port: u16) -> Self = Self { scheme: to_ascii_lower_box(scheme), host: to_ascii_lower_box(host), port };
+            #[inline(always)] scheme(&self) -> &[u8] => &self.scheme, "Returns the canonical lowercase scheme bytes (e.g. `b\"https\"`).";
+            #[inline(always)] host(&self) -> &[u8] => &self.host, "Returns the canonical lowercase host bytes (e.g. `b\"example.com\"`).";
+            #[inline(always)] const port(&self) -> u16 => self.port, "Returns the origin port number (e.g. `443`).";
+            #[inline(always)] fn as_ref_key(&self) -> OriginKeyRef<'_> =>
+                OriginKeyRef { scheme: &self.scheme, host: &self.host, port: self.port }, "Returns a zero-allocation borrowed [`OriginKeyRef`] view of this origin.";
         }
     }
     /// Zero-allocation borrowed lookup key for HTTP origins `(scheme, host, port)`.
     ///
-    /// Comparisons are ASCII case-insensitive for `scheme` and `host`, matching [`OriginKey`]'s
-    /// canonical ordering without heap allocation.
+    /// Comparisons are ASCII case-insensitive for `scheme` and `host`, matching [`OriginKey`]'s canonical ordering without heap allocation.
     #[derive(Clone, Copy, Debug)]
     pub struct OriginKeyRef<'a> {
         scheme: &'a [u8],
@@ -369,30 +317,13 @@ mod cache {
         port: u16,
     }
     impl<'a> OriginKeyRef<'a> {
-        /// Constructs a borrowed [`OriginKeyRef`] from `(scheme, host, port)` without allocating.
-        #[inline(always)]
-        pub const fn new(scheme: &'a [u8], host: &'a [u8], port: u16) -> Self {
-            Self { scheme, host, port }
-        }
-        /// Returns the scheme bytes.
-        #[inline(always)]
-        pub const fn scheme(&self) -> &'a [u8] {
-            self.scheme
-        }
-        /// Returns the host bytes.
-        #[inline(always)]
-        pub const fn host(&self) -> &'a [u8] {
-            self.host
-        }
-        /// Returns the port number.
-        #[inline(always)]
-        pub const fn port(&self) -> u16 {
-            self.port
-        }
-        /// Converts this borrowed key into an owned canonical [`OriginKey`].
-        #[inline]
-        pub fn to_owned_key(&self) -> OriginKey {
-            OriginKey::new(self.scheme, self.host, self.port)
+        crate::pub_getters! {
+            #[inline(always)] const fn new(scheme: &'a [u8], host: &'a [u8], port: u16) -> Self =>
+                Self { scheme, host, port }, "Constructs a borrowed [`OriginKeyRef`] from `(scheme, host, port)` without allocating.";
+            #[inline(always)] const scheme(&self) -> &'a [u8] => self.scheme, "Returns the scheme bytes.";
+            #[inline(always)] const host(&self) -> &'a [u8] => self.host, "Returns the host bytes.";
+            #[inline(always)] const port(&self) -> u16 => self.port, "Returns the port number.";
+            "Converts this borrowed key into an owned canonical [`OriginKey`]." => to_owned_key(&self) -> OriginKey = OriginKey::new(self.scheme, self.host, self.port);
         }
     }
     impl PartialEq for OriginKeyRef<'_> {
@@ -427,22 +358,18 @@ mod cache {
             self.port.hash(state);
         }
     }
-    /// Configuration for [`AltSvcCache`].
-    #[non_exhaustive]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub struct AltSvcCacheConfig {
-        /// Maximum number of distinct origins cached concurrently (default `256`).
-        pub max_origins: usize,
-        /// Maximum number of alternative service entries retained per origin (default `8`).
-        pub max_alternatives_per_origin: usize,
-        /// Default freshness lifetime in seconds when `ma` is omitted (RFC 7838 §3.1: `86_400`).
-        pub default_max_age_secs: u64,
-        /// Upper bound on any entry's `ma` freshness lifetime in seconds (default `2_592_000` / 30 days).
-        pub max_max_age_secs: u64,
-        /// Initial cooldown duration in seconds when an alternative or H3 host is marked broken (default `60`).
-        pub initial_broken_backoff_secs: u64,
-        /// Maximum exponential backoff cooldown duration in seconds (default `3_600`).
-        pub max_broken_backoff_secs: u64,
+    crate::doc_struct! {
+        /// Configuration for [`AltSvcCache`].
+        #[non_exhaustive]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub struct AltSvcCacheConfig {
+            max_origins: usize => "Maximum number of distinct origins cached concurrently (default `256`).";
+            max_alternatives_per_origin: usize => "Maximum number of alternative service entries retained per origin (default `8`).";
+            default_max_age_secs: u64 => "Default freshness lifetime in seconds when `ma` is omitted (RFC 7838 §3.1: `86_400`).";
+            max_max_age_secs: u64 => "Upper bound on any entry's `ma` freshness lifetime in seconds (default `2_592_000` / 30 days).";
+            initial_broken_backoff_secs: u64 => "Initial cooldown duration in seconds when an alternative or H3 host is marked broken (default `60`).";
+            max_broken_backoff_secs: u64 => "Maximum exponential backoff cooldown duration in seconds (default `3_600`).";
+        }
     }
     crate::impl_default!(AltSvcCacheConfig => Self::new());
     impl AltSvcCacheConfig {
@@ -466,35 +393,23 @@ mod cache {
             with_max_broken_backoff_secs(secs: u64) => max_broken_backoff_secs = secs,
         }
     }
-    /// Owned cached RFC 7838 alternative service entry with monotonic expiration timestamp.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct CachedAltSvc {
-        /// ALPN protocol identifier (e.g. `b"h3"`, `b"h2"`).
-        pub protocol_id: Box<[u8]>,
-        /// Optional alternative host (`None` means same host as the origin).
-        pub host: Option<Box<[u8]>>,
-        /// Alternative service port number.
-        pub port: u16,
-        /// Monotonic expiration timestamp in seconds (`now_secs >= expires_at` means expired).
-        pub expires_at: u64,
-        /// Whether `persist=1` was advertised (survives network changes).
-        pub persist: bool,
+    crate::doc_struct! {
+        /// Owned cached RFC 7838 alternative service entry with monotonic expiration timestamp.
+        #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+        pub struct CachedAltSvc {
+            protocol_id: Box<[u8]> => "ALPN protocol identifier (e.g. `b\"h3\"`, `b\"h2\"`).";
+            host: Option<Box<[u8]>> => "Optional alternative host (`None` means same host as the origin).";
+            port: u16 => "Alternative service port number.";
+            expires_at: u64 => "Monotonic expiration timestamp in seconds (`now_secs >= expires_at` means expired).";
+            persist: bool => "Whether `persist=1` was advertised (survives network changes).";
+        }
     }
     impl CachedAltSvc {
-        /// Returns the effective target host (`self.host` if set, otherwise `origin_host`).
-        #[inline(always)]
-        pub fn effective_host<'a>(&'a self, origin_host: &'a [u8]) -> &'a [u8] {
-            self.host.as_deref().unwrap_or(origin_host)
-        }
-        /// Returns `true` if this entry has expired at monotonic timestamp `now_secs`.
-        #[inline(always)]
-        pub const fn is_expired(&self, now_secs: u64) -> bool {
-            now_secs >= self.expires_at
-        }
-        /// Returns `true` if `protocol_id` identifies an HTTP/3 ALPN (`"h3"` or `"h3-..."`).
-        #[inline]
-        pub fn is_h3(&self) -> bool {
-            self.protocol_id.as_ref() == b"h3" || self.protocol_id.starts_with(b"h3-")
+        crate::pub_getters! {
+            #[inline(always)] fn effective_host['a](&'a self, origin_host: &'a [u8]) -> &'a [u8] =>
+                self.host.as_deref().unwrap_or(origin_host), "Returns the effective target host (`self.host` if set, otherwise `origin_host`).";
+            #[inline(always)] const is_expired(&self, now_secs: u64) -> bool => now_secs >= self.expires_at, "Returns `true` if this entry has expired at monotonic timestamp `now_secs`.";
+            "Returns `true` if `protocol_id` identifies an HTTP/3 ALPN (`\"h3\"` or `\"h3-...\"`)." => is_h3(&self) -> bool = self.protocol_id.as_ref() == b"h3" || self.protocol_id.starts_with(b"h3-");
         }
     }
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -565,18 +480,14 @@ mod cache {
         }
         #[inline]
         fn find_bucket(&self, h: u64, mut eq: impl FnMut(&K) -> bool) -> Option<(usize, u32)> {
-            if self.index.len() == 0 {
-                return None;
-            }
+            crate::ret_if!(self.index.len() == 0, None);
             let nodes = &self.nodes;
             let bucket = self.index.find_by(h, |&slot| nodes.get(slot).is_some_and(|n| eq(&n.key)))?;
             Some((bucket, self.index.vals[bucket]))
         }
         #[inline]
         fn is_active(&self, hash_fn: impl FnOnce(u64) -> u64, eq: impl FnMut(&K) -> bool, now_secs: u64) -> bool {
-            if self.index.len() == 0 {
-                return false;
-            }
+            crate::ret_if!(self.index.len() == 0, false);
             let h = hash_fn(self.index.seed());
             self.find_bucket(h, eq).and_then(|(_, slot)| self.nodes.get(slot)).is_some_and(|n| now_secs < n.state.broken_until)
         }
@@ -590,9 +501,7 @@ mod cache {
             }
         }
         fn remove(&mut self, hash_fn: impl FnOnce(u64) -> u64, eq: impl FnMut(&K) -> bool) {
-            if self.index.len() == 0 {
-                return;
-            }
+            crate::ret_if!(self.index.len() == 0);
             let h = hash_fn(self.index.seed());
             if let Some((bucket, slot)) = self.find_bucket(h, eq) {
                 self.index.delete_at_copy(bucket);
@@ -617,9 +526,7 @@ mod cache {
                 }
             }
             let until = now_secs.saturating_add(AltSvcCache::backoff_secs(cfg, 1));
-            if max_entries == 0 {
-                return until;
-            }
+            crate::ret_if!(max_entries == 0, until);
             if self.index.len() >= max_entries
                 && let Some(victim) = self.lru.head()
             {
@@ -661,8 +568,7 @@ mod cache {
     fn node_link(nodes: &mut IndexedSlab<OriginNode>, slot: u32) -> Option<&mut IntrusiveLink<u32>> {
         nodes.get_mut(slot).map(|n| &mut n.link)
     }
-    /// Sans-IO RFC 7838 `Alt-Svc` cache with monotonic TTLs, `clear`/`persist` handling,
-    /// O(1) intrusive FIFO/LRU origin eviction, and O(1) bounded broken-alternative / broken-H3
+    /// Sans-IO RFC 7838 `Alt-Svc` cache with monotonic TTLs, `clear`/`persist` handling, O(1) intrusive FIFO/LRU origin eviction, and O(1) bounded broken-alternative / broken-H3
     /// exponential backoff cooldown tracking.
     #[derive(Clone, Debug)]
     pub struct AltSvcCache {
@@ -680,21 +586,17 @@ mod cache {
         pub fn new(config: AltSvcCacheConfig) -> Self {
             Self { config, origins: KeyValTable::new(), nodes: IndexedSlab::new(), lru: IntrusiveList::EMPTY, broken_alts: BoundedBrokenMap::new(), broken_h3_origins: BoundedBrokenMap::new() }
         }
-        /// Returns the active [`AltSvcCacheConfig`].
-        #[inline(always)]
-        pub const fn config(&self) -> AltSvcCacheConfig {
-            self.config
-        }
-        /// Returns the number of origins currently holding cached alternatives.
-        #[inline]
-        pub fn origin_count(&self) -> usize {
-            self.origins.len()
+        crate::pub_getters! {
+            #[inline(always)] const config(&self) -> AltSvcCacheConfig => self.config, "Returns the active [`AltSvcCacheConfig`].";
+            "Returns the number of origins currently holding cached alternatives." => origin_count(&self) -> usize = self.origins.len();
+            "Returns all non-expired, non-broken cached alternatives for `origin` at `now_secs`." =>
+                fn lookup(&self, origin: &OriginKey, now_secs: u64) -> Vec<&CachedAltSvc> = self.lookup_ref(origin.as_ref_key(), now_secs);
+            "Returns `true` if HTTP/3 is currently in broken cooldown for `origin` at `now_secs`." =>
+                fn is_h3_broken(&self, origin: &OriginKey, now_secs: u64) -> bool = self.is_h3_broken_ref(origin.as_ref_key(), now_secs);
         }
         #[inline]
         fn find_origin_bucket(&self, origin: OriginKeyRef<'_>) -> Option<(usize, u32)> {
-            if self.origins.len() == 0 {
-                return None;
-            }
+            crate::ret_if!(self.origins.len() == 0, None);
             let h = hash_origin_ref(origin, self.origins.seed());
             let nodes = &self.nodes;
             let bucket = self.origins.find_by(h, |&slot| nodes.get(slot).is_some_and(|n| n.key.as_ref_key() == origin))?;
@@ -707,17 +609,13 @@ mod cache {
         }
         #[inline]
         fn is_broken_key_ref(&self, origin: OriginKeyRef<'_>, protocol_id: &[u8], host: &[u8], port: u16, now_secs: u64) -> bool {
-            if self.broken_alts.is_empty() {
-                return false;
-            }
+            crate::ret_if!(self.broken_alts.is_empty(), false);
             let key = BrokenKeyRef { origin, protocol_id, host, port };
             self.broken_alts.is_active(|seed| hash_broken_ref(key, seed), |k| k.eq_ref(key), now_secs)
         }
         #[inline]
         fn is_h3_broken_ref(&self, origin: OriginKeyRef<'_>, now_secs: u64) -> bool {
-            if self.broken_h3_origins.is_empty() {
-                return false;
-            }
+            crate::ret_if!(self.broken_h3_origins.is_empty(), false);
             self.broken_h3_origins.is_active(|seed| hash_origin_ref(origin, seed), |k| k.as_ref_key() == origin, now_secs)
         }
         #[inline]
@@ -729,9 +627,7 @@ mod cache {
             Some(self.nodes.take(slot)?.key)
         }
         fn remove_origin_key_from_index(&mut self, origin: OriginKeyRef<'_>, slot: u32) {
-            if self.origins.len() == 0 {
-                return;
-            }
+            crate::ret_if!(self.origins.len() == 0);
             let h = hash_origin_ref(origin, self.origins.seed());
             if let Some(bucket) = self.origins.find_by(h, |&s| s == slot) {
                 self.origins.delete_at_copy(bucket);
@@ -760,8 +656,7 @@ mod cache {
         }
         /// Ingests a pre-parsed [`AltSvc`] header for `origin` at monotonic timestamp `now_secs`.
         ///
-        /// Handles `Alt-Svc: clear` by removing all cached alternatives for `origin`.
-        /// Otherwise replaces the origin's alternatives per RFC 7838 §3.1.
+        /// Handles `Alt-Svc: clear` by removing all cached alternatives for `origin`. Otherwise replaces the origin's alternatives per RFC 7838 §3.1.
         pub fn ingest(&mut self, origin: &OriginKey, alt_svc: AltSvc<'_>, now_secs: u64) {
             if alt_svc.is_clear() || self.config.max_origins == 0 || self.config.max_alternatives_per_origin == 0 {
                 self.remove_origin_slot(origin);
@@ -769,13 +664,9 @@ mod cache {
             }
             let mut entries = Vec::new();
             for item in alt_svc.iter() {
-                if entries.len() >= self.config.max_alternatives_per_origin {
-                    break;
-                }
+                crate::brk_if!(entries.len() >= self.config.max_alternatives_per_origin);
                 let ma = item.max_age.unwrap_or(self.config.default_max_age_secs).min(self.config.max_max_age_secs);
-                if ma == 0 {
-                    continue;
-                }
+                crate::cont_if!(ma == 0);
                 entries.push(CachedAltSvc { protocol_id: Box::from(item.protocol_id), host: item.host.map(to_ascii_lower_box), port: item.port, expires_at: now_secs.saturating_add(ma), persist: item.persist });
             }
             if entries.is_empty() {
@@ -799,10 +690,6 @@ mod cache {
             let h = hash_origin_ref(origin.as_ref_key(), seed);
             let _ = self.origins.insert_new_fill(h, slot, u32::MAX);
         }
-        /// Returns all non-expired, non-broken cached alternatives for `origin` at `now_secs`.
-        pub fn lookup(&self, origin: &OriginKey, now_secs: u64) -> Vec<&CachedAltSvc> {
-            self.lookup_ref(origin.as_ref_key(), now_secs)
-        }
         /// Zero-allocation-key variant of [`Self::lookup`] accepting a borrowed [`OriginKeyRef`].
         pub fn lookup_ref(&self, origin: OriginKeyRef<'_>, now_secs: u64) -> Vec<&CachedAltSvc> {
             let Some((_, slot)) = self.find_origin_bucket(origin) else {
@@ -815,8 +702,7 @@ mod cache {
         }
         /// Selects the best non-expired, non-broken alternative for `origin` at `now_secs`.
         ///
-        /// If `preferred_protocols` is non-empty, returns the first matching alternative in
-        /// `preferred_protocols` preference order; otherwise returns the first healthy alternative.
+        /// If `preferred_protocols` is non-empty, returns the first matching alternative in `preferred_protocols` preference order; otherwise returns the first healthy alternative.
         pub fn best_alternative(&self, origin: &OriginKey, preferred_protocols: &[&[u8]], now_secs: u64) -> Option<&CachedAltSvc> {
             self.best_alternative_ref(origin.as_ref_key(), preferred_protocols, now_secs)
         }
@@ -824,9 +710,7 @@ mod cache {
         pub fn best_alternative_ref(&self, origin: OriginKeyRef<'_>, preferred_protocols: &[&[u8]], now_secs: u64) -> Option<&CachedAltSvc> {
             let (_, slot) = self.find_origin_bucket(origin)?;
             let node = self.nodes.get(slot)?;
-            if preferred_protocols.is_empty() {
-                return node.alternatives.iter().find(|alt| !alt.is_expired(now_secs) && !self.is_alt_broken_at_ref(origin, alt, now_secs));
-            }
+            crate::ret_if!(preferred_protocols.is_empty(), node.alternatives.iter().find(|alt| !alt.is_expired(now_secs) && !self.is_alt_broken_at_ref(origin, alt, now_secs)));
             for &proto in preferred_protocols {
                 if let Some(found) = node.alternatives.iter().find(|alt| alt.protocol_id.as_ref() == proto && !alt.is_expired(now_secs) && !self.is_alt_broken_at_ref(origin, alt, now_secs)) {
                     return Some(found);
@@ -834,8 +718,7 @@ mod cache {
             }
             None
         }
-        /// Marks a specific alternative `(protocol_id, host, port)` for `origin` as broken at `now_secs`,
-        /// applying exponential backoff cooldown. Returns the monotonic timestamp until which it is cooled down.
+        /// Marks a specific alternative `(protocol_id, host, port)` for `origin` as broken at `now_secs`, applying exponential backoff cooldown. Returns the monotonic timestamp until which it is cooled down.
         pub fn mark_broken(&mut self, origin: &OriginKey, protocol_id: &[u8], host: Option<&[u8]>, port: u16, now_secs: u64) -> u64 {
             let eff_host = host.unwrap_or(origin.host());
             let key_ref = BrokenKeyRef { origin: origin.as_ref_key(), protocol_id, host: eff_host, port };
@@ -859,8 +742,7 @@ mod cache {
         pub fn is_broken(&self, origin: &OriginKey, protocol_id: &[u8], host: Option<&[u8]>, port: u16, now_secs: u64) -> bool {
             self.is_broken_key_ref(origin.as_ref_key(), protocol_id, host.unwrap_or(origin.host()), port, now_secs)
         }
-        /// Marks HTTP/3 as broken for `origin` at `now_secs` with exponential backoff cooldown,
-        /// causing all `h3` / `h3-*` alternatives for `origin` to be skipped until cooldown expires.
+        /// Marks HTTP/3 as broken for `origin` at `now_secs` with exponential backoff cooldown, causing all `h3` / `h3-*` alternatives for `origin` to be skipped until cooldown expires.
         pub fn mark_h3_broken(&mut self, origin: &OriginKey, now_secs: u64) -> u64 {
             let oref = origin.as_ref_key();
             self.broken_h3_origins.bump(
@@ -875,10 +757,6 @@ mod cache {
         pub fn mark_h3_healthy(&mut self, origin: &OriginKey) {
             let oref = origin.as_ref_key();
             self.broken_h3_origins.remove(|seed| hash_origin_ref(oref, seed), |k| k.as_ref_key() == oref);
-        }
-        /// Returns `true` if HTTP/3 is currently in broken cooldown for `origin` at `now_secs`.
-        pub fn is_h3_broken(&self, origin: &OriginKey, now_secs: u64) -> bool {
-            self.is_h3_broken_ref(origin.as_ref_key(), now_secs)
         }
         fn retain_origin_alternatives(&mut self, mut keep: impl FnMut(&CachedAltSvc) -> bool) -> usize {
             let mut removed = 0usize;
@@ -900,8 +778,7 @@ mod cache {
             }
             removed
         }
-        /// Handles a client network change per RFC 7838 §3.1: removes all cached alternatives where
-        /// `persist == false`, retaining only `persist=1` entries, and clears transient broken cooldowns.
+        /// Handles a client network change per RFC 7838 §3.1: removes all cached alternatives where `persist == false`, retaining only `persist=1` entries, and clears transient broken cooldowns.
         pub fn on_network_change(&mut self) {
             let _ = self.retain_origin_alternatives(|alt| alt.persist);
             self.broken_alts.clear();
