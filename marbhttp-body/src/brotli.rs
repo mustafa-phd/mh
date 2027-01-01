@@ -296,17 +296,17 @@ static CTX_LUT2: Aligned64<[u8; 256]> = Aligned64([
     4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
     5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 7,
 ]);
-static INSERT_BASE: [u16; 24] = [0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210, 22594];
-static INSERT_EXTRA: [u8; 24] = [0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24];
-static COPY_BASE: [u16; 24] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18, 22, 30, 38, 54, 70, 102, 134, 198, 326, 582, 1094, 2118];
-static COPY_EXTRA: [u8; 24] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24];
+static INSERT_BASE: super::Aligned64<[u16; 24]> = super::Aligned64([0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210, 22594]);
+static INSERT_EXTRA: super::Aligned64<[u8; 24]> = super::Aligned64([0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24]);
+static COPY_BASE: super::Aligned64<[u16; 24]> = super::Aligned64([2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18, 22, 30, 38, 54, 70, 102, 134, 198, 326, 582, 1094, 2118]);
+static COPY_EXTRA: super::Aligned64<[u8; 24]> = super::Aligned64([0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24]);
 static INSERT_RANGE_LUT: [u8; 11] = [0, 0, 0, 0, 8, 8, 0, 16, 8, 16, 16];
 static COPY_RANGE_LUT: [u8; 11] = [0, 8, 0, 8, 0, 8, 16, 0, 16, 8, 16];
-static BLEN_BASE: [u16; 26] = [1, 5, 9, 13, 17, 25, 33, 41, 49, 65, 81, 97, 113, 145, 177, 209, 241, 305, 369, 497, 753, 1265, 2289, 4337, 8433, 16625];
-static BLEN_EXTRA: [u8; 26] = [2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 8, 9, 10, 11, 12, 13, 24];
+static BLEN_BASE: super::Aligned64<[u16; 26]> = super::Aligned64([1, 5, 9, 13, 17, 25, 33, 41, 49, 65, 81, 97, 113, 145, 177, 209, 241, 305, 369, 497, 753, 1265, 2289, 4337, 8433, 16625]);
+static BLEN_EXTRA: super::Aligned64<[u8; 26]> = super::Aligned64([2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 8, 9, 10, 11, 12, 13, 24]);
 static CL_CODE_ORDER: [u8; 18] = [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 /// Fixed 4-bit LUT for RFC 7932 §3.5 code-length prefix code: `(symbol_len, bits_consumed)`.
-static CL_FIXED_LUT: [(u8, u8); 16] = [
+static CL_FIXED_LUT: super::Aligned64<[(u8, u8); 16]> = super::Aligned64([
     (0, 2), // 0000
     (4, 2), // 0001
     (3, 2), // 0010
@@ -323,9 +323,9 @@ static CL_FIXED_LUT: [(u8, u8); 16] = [
     (4, 2), // 1101
     (3, 2), // 1110
     (5, 4), // 1111
-];
-static DIST_SHORT_RING_IDX: [u8; 16] = [0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1];
-static DIST_SHORT_DELTA: [i8; 16] = [0, 0, 0, 0, -1, 1, -2, 2, -3, 3, -1, 1, -2, 2, -3, 3];
+]);
+static DIST_SHORT_RING_IDX: super::Aligned64<[u8; 16]> = super::Aligned64([0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1]);
+static DIST_SHORT_DELTA: super::Aligned64<[i8; 16]> = super::Aligned64([0, 0, 0, 0, -1, 1, -2, 2, -3, 3, -1, 1, -2, 2, -3, 3]);
 const MAX_HEADER_BUF: usize = 256 * 1024;
 const BR_FAST_BITS: usize = 9;
 const BR_FAST_SIZE: usize = 1 << BR_FAST_BITS;
@@ -658,11 +658,11 @@ impl PrefixTree {
             let sub_size = 1usize << sb;
             let entry = (u16::from(len) << 11) | (sym as u16);
             let step = 1usize << (l - BR_FAST_BITS);
-            let idx = usize::from(rev) >> BR_FAST_BITS;
-            if let Some(sub_tail) = self.sub[sub_off..sub_off + sub_size].get_mut(idx..) {
-                for slot in sub_tail.iter_mut().step_by(step) {
-                    *slot = entry;
-                }
+            let mut idx = usize::from(rev) >> BR_FAST_BITS;
+            let sub = &mut self.sub[sub_off..sub_off + sub_size];
+            while idx < sub.len() {
+                sub[idx] = entry;
+                idx += step;
             }
             Ok(())
         })
@@ -891,11 +891,11 @@ impl PrefixTreeGroup {
             let sub_size = 1usize << sb;
             let entry = (u16::from(len) << 11) | (sym as u16);
             let step = 1usize << (l - BR_FAST_BITS);
-            let idx2 = usize::from(rev) >> BR_FAST_BITS;
-            if let Some(sub_tail) = self.arena[sub_off..sub_off + sub_size].get_mut(idx2..) {
-                for slot in sub_tail.iter_mut().step_by(step) {
-                    *slot = entry;
-                }
+            let mut idx2 = usize::from(rev) >> BR_FAST_BITS;
+            let sub = &mut self.arena[sub_off..sub_off + sub_size];
+            while idx2 < sub.len() {
+                sub[idx2] = entry;
+                idx2 += step;
             }
             Ok(())
         })?;
@@ -1008,7 +1008,7 @@ impl PrefixCodeParser {
                             return Err(BrReadErr::NeedMore);
                         }
                         let peek = (br.bits & 0x0F) as usize;
-                        let (v, nb) = CL_FIXED_LUT[peek];
+                        let (v, nb) = CL_FIXED_LUT.0[peek];
                         if br.nbits < nb {
                             return Err(BrReadErr::NeedMore);
                         }
@@ -1035,7 +1035,6 @@ impl PrefixCodeParser {
                     if scratch_lens.len() < al {
                         scratch_lens.resize(al, 0);
                     }
-                    scratch_lens[..al].fill(0);
                     *self = Self::ComplexSymLens { alphabet_size: al, sym: 0, prev_len: 8, repeat: 0, repeat_code_len: 0, sym_space: 32768, pending_code: None };
                 }
                 Self::ComplexSymLens { alphabet_size, sym, prev_len, repeat, repeat_code_len, sym_space, pending_code } => {
@@ -1064,6 +1063,8 @@ impl PrefixCodeParser {
                                 return Err(BrReadErr::Codec(CE::InvalidData));
                             }
                             lens[*cur_sym..*cur_sym + delta].fill(cur_prev);
+                        } else {
+                            lens[*cur_sym..*cur_sym + delta].fill(0);
                         }
                         *cur_sym += delta;
                         Ok(())
@@ -1139,7 +1140,7 @@ impl PrefixCodeParser {
                     if cur_space != 0 {
                         return Err(BrReadErr::Codec(CE::InvalidData));
                     }
-                    return out.build_from_lengths_into(lens).map_err(BrReadErr::Codec);
+                    return out.build_from_lengths_into(&lens[..cur_sym]).map_err(BrReadErr::Codec);
                 }
             }
         }
@@ -1167,11 +1168,11 @@ fn read_block_len(br: &mut BitReader<'_>, tree: &PrefixTree) -> Result<u32, BrRe
     let saved = br.save();
     let res = (|| -> Result<u32, BrReadErr> {
         let code = usize::from(tree.decode(br)?);
-        if code >= BLEN_BASE.len() {
+        if code >= BLEN_BASE.0.len() {
             return Err(BrReadErr::Codec(CE::InvalidData));
         }
-        let extra = br.read_bits(BLEN_EXTRA[code])?;
-        Ok(u32::from(BLEN_BASE[code]) + extra)
+        let extra = br.read_bits(BLEN_EXTRA.0[code])?;
+        Ok(u32::from(BLEN_BASE.0[code]) + extra)
     })();
     if res.is_err() {
         br.restore(saved);
@@ -1737,8 +1738,8 @@ impl BrotliDecInner {
     #[inline(always)]
     fn decode_br_dist_code(br: &mut BitReader<'_>, dcode: usize, ndirect: usize, npostfix: u8, dist_ring: &[usize; 4], dist_idx: usize) -> Result<(usize, bool), BrReadErr> {
         if dcode < 16 {
-            let r_idx = (dist_idx.wrapping_sub(usize::from(DIST_SHORT_RING_IDX[dcode]))) & 3;
-            let val = (dist_ring[r_idx] as i64) + i64::from(DIST_SHORT_DELTA[dcode]);
+            let r_idx = (dist_idx.wrapping_sub(usize::from(DIST_SHORT_RING_IDX.0[dcode]))) & 3;
+            let val = (dist_ring[r_idx] as i64) + i64::from(DIST_SHORT_DELTA.0[dcode]);
             if val <= 0 {
                 return Err(BrReadErr::Codec(CE::InvalidData));
             }
@@ -1766,8 +1767,8 @@ impl BrotliDecInner {
         }
         let ins_code = usize::from(INSERT_RANGE_LUT[group]) + ((iac >> 3) & 7);
         let copy_code = usize::from(COPY_RANGE_LUT[group]) + (iac & 7);
-        let ins_len = (u32::from(INSERT_BASE[ins_code]) + br.read_bits(INSERT_EXTRA[ins_code])?) as usize;
-        let copy_len = (u32::from(COPY_BASE[copy_code]) + br.read_bits(COPY_EXTRA[copy_code])?) as usize;
+        let ins_len = (u32::from(INSERT_BASE.0[ins_code]) + br.read_bits(INSERT_EXTRA.0[ins_code])?) as usize;
+        let copy_len = (u32::from(COPY_BASE.0[copy_code]) + br.read_bits(COPY_EXTRA.0[copy_code])?) as usize;
         Ok((ins_len, copy_len, group < 2))
     }
     #[inline(always)]
@@ -2781,37 +2782,37 @@ fn write_prefix_code<W: super::BitOut>(bw: &mut LsbBitWriter<'_, W>, lens: &[u8]
         }
     }
 }
-static INSERT_SMALL_CODE: [u8; 130] = {
+static INSERT_SMALL_CODE: super::Aligned64<[u8; 130]> = super::Aligned64({
     let mut lut = [0u8; 130];
     let mut v = 0usize;
     while v < 130 {
         let mut c = 0usize;
-        while c + 1 < 24 && (INSERT_BASE[c + 1] as usize) <= v {
+        while c + 1 < 24 && (INSERT_BASE.0[c + 1] as usize) <= v {
             c += 1;
         }
         lut[v] = c as u8;
         v += 1;
     }
     lut
-};
-static COPY_SMALL_CODE: [u8; 132] = {
+});
+static COPY_SMALL_CODE: super::Aligned64<[u8; 132]> = super::Aligned64({
     let mut lut = [0u8; 132];
     let mut v = 0usize;
     while v < 132 {
         let copy = v + 2;
         let mut c = 0usize;
-        while c + 1 < 24 && (COPY_BASE[c + 1] as usize) <= copy {
+        while c + 1 < 24 && (COPY_BASE.0[c + 1] as usize) <= copy {
             c += 1;
         }
         lut[v] = c as u8;
         v += 1;
     }
     lut
-};
+});
 #[inline(always)]
 fn find_insert_code(ins: usize) -> (usize, u32, u8) {
     let code = if ins < 130 {
-        usize::from(INSERT_SMALL_CODE[ins])
+        usize::from(INSERT_SMALL_CODE.0[ins])
     } else if ins < 2114 {
         let log2 = (usize::BITS - 1 - (ins - 66).leading_zeros()) as usize;
         10 + log2
@@ -2822,18 +2823,18 @@ fn find_insert_code(ins: usize) -> (usize, u32, u8) {
     } else {
         23
     };
-    (code, (ins - INSERT_BASE[code] as usize) as u32, INSERT_EXTRA[code])
+    (code, (ins - INSERT_BASE.0[code] as usize) as u32, INSERT_EXTRA.0[code])
 }
 #[inline(always)]
 fn find_copy_code(copy: usize) -> (usize, u32, u8) {
     let adj = copy - 2;
     let code = if adj < 132 {
-        usize::from(COPY_SMALL_CODE[adj])
+        usize::from(COPY_SMALL_CODE.0[adj])
     } else {
         let log2 = (usize::BITS - 1 - (copy - 70).leading_zeros()) as usize;
         (12 + log2).min(23)
     };
-    (code, (copy - COPY_BASE[code] as usize) as u32, COPY_EXTRA[code])
+    (code, (copy - COPY_BASE.0[code] as usize) as u32, COPY_EXTRA.0[code])
 }
 #[inline]
 fn combine_iac(ins_code: usize, copy_code: usize) -> u16 {
