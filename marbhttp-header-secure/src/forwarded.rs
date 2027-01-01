@@ -17,7 +17,6 @@ use crate::{
 
 /// Maximum number of unknown extension parameters recorded per RFC 7239 `Forwarded` element.
 pub const MAX_FORWARDED_EXTENSIONS: usize = 8;
-
 doc_enum! { /// Error returned when parsing or formatting `Forwarded`, `X-Forwarded-*`, or `Via` headers.
 #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum ForwardedError {
     Empty => "Forwarding header value was empty."; InvalidSyntax => "Forwarding header violated RFC 7239 / RFC 9110 syntax or contained control bytes.";
@@ -26,17 +25,15 @@ doc_enum! { /// Error returned when parsing or formatting `Forwarded`, `X-Forwar
     InvalidCidr => "CIDR block syntax or prefix length was invalid.";
     TooManyExtensions => "`Forwarded` element exceeded `MAX_FORWARDED_EXTENSIONS`."; Overflow => "Destination [`ByteSink`] overflowed.";
 } }
-#[doc = "Validated RFC 7239 §6 `nodename` identifier."]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NodeId<'a> {
-    #[doc = "Canonical dotted-quad IPv4 address (e.g. `192.0.2.60`)."]
-    Ipv4(&'a [u8]),
-    #[doc = "Unbracketed validated IPv6 address (e.g. `2001:db8::1`)."]
-    Ipv6(&'a [u8]),
-    #[doc = "Literal `unknown` identifier."]
-    Unknown,
-    #[doc = "Obfuscated `_node` identifier per RFC 7239 §6.3."]
-    Obfuscated(&'a [u8]),
+crate::doc_enum! {
+    #[doc = "Validated RFC 7239 §6 `nodename` identifier."]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum NodeId<'a> {
+        "Canonical dotted-quad IPv4 address (e.g. `192.0.2.60`)." => Ipv4(&'a [u8]);
+        "Unbracketed validated IPv6 address (e.g. `2001:db8::1`)." => Ipv6(&'a [u8]);
+        "Literal `unknown` identifier." => Unknown;
+        "Obfuscated `_node` identifier per RFC 7239 §6.3." => Obfuscated(&'a [u8]);
+    }
 }
 #[doc = "Validated RFC 7239 §6.2 `node-port`."]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,17 +72,15 @@ pub struct ForwardedIter<'a>(StreamCursor<'a>);
 #[doc = "Zero-copy streaming iterator over comma-separated `X-Forwarded-For` IP hops."]
 #[derive(Clone, Debug)]
 pub struct XForwardedForIter<'a>(StreamCursor<'a>);
-#[doc = "Zero-copy parsed RFC 9110 §7.6.3 `Via` hop entry."]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ViaHop<'a> {
-    #[doc = "Optional `protocol-name` before `/` (defaults to HTTP when `None`)."]
-    pub protocol_name: Option<&'a [u8]>,
-    #[doc = "Required `protocol-version` token (e.g. `1.1`, `2`)."]
-    pub protocol_version: &'a [u8],
-    #[doc = "Required `received-by` authority (`host[:port]`) or pseudonym token."]
-    pub received_by: &'a [u8],
-    #[doc = "Optional outer `comment` slice (including enclosing `(...)`)."]
-    pub comment: Option<&'a [u8]>,
+crate::doc_struct! {
+    #[doc = "Zero-copy parsed RFC 9110 §7.6.3 `Via` hop entry."]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ViaHop<'a> {
+        protocol_name: Option<&'a [u8]> => "Optional `protocol-name` before `/` (defaults to HTTP when `None`).";
+        protocol_version: &'a [u8] => "Required `protocol-version` token (e.g. `1.1`, `2`).";
+        received_by: &'a [u8] => "Required `received-by` authority (`host[:port]`) or pseudonym token.";
+        comment: Option<&'a [u8]> => "Optional outer `comment` slice (including enclosing `(...)`).";
+    }
 }
 #[doc = "Zero-copy streaming iterator over comma-separated RFC 9110 `Via` hops."]
 #[derive(Clone, Debug)]
@@ -102,7 +97,6 @@ impl_error_display!(ForwardedError {
     Overflow => "forwarding sink overflow"
 });
 crate::impl_from_sink_overflow!(ForwardedError => Overflow);
-
 /// Validated `no_std` IPv4/IPv6 CIDR block macros.
 macro_rules! def_ip_cidr {
     (
@@ -136,32 +130,20 @@ macro_rules! def_ip_cidr {
             pub fn parse(input: &[u8]) -> Result<Self, ForwardedError> {
                 let s = trim_ows(input);
                 ensure!(!s.is_empty(), ForwardedError::Empty);
-                let (addr_raw, Some(prefix_raw)) = split_byte_swar(s, b'/') else {
-                    return Err(ForwardedError::InvalidCidr);
-                };
+                let (addr_raw, Some(prefix_raw)) = split_byte_swar(s, b'/') else { return Err(ForwardedError::InvalidCidr); };
                 let addr = $parse_addr(addr_raw).ok_or(ForwardedError::InvalidCidr)?;
                 let prefix_len = parse_prefix_len(prefix_raw, $max).ok_or(ForwardedError::InvalidCidr)?;
                 Self::$from_fn(addr, prefix_len)
             }
-            #[doc = "Returns the masked network address."]
-            #[inline(always)]
-            pub const fn network(&self) -> $addr {
-                <$addr>::from_bits(self.network)
-            }
-            #[doc = "Returns the CIDR prefix length."]
-            #[inline(always)]
-            pub const fn prefix_len(&self) -> u8 {
-                self.prefix_len
+            crate::pub_getters! {
+                #[inline(always)] const network(&self) -> $addr => <$addr>::from_bits(self.network), "Returns the masked network address.";
+                #[inline(always)] const prefix_len(&self) -> u8 => self.prefix_len, "Returns the CIDR prefix length.";
+                #[inline(always)] const contains(&self, addr: $addr) -> bool => self.contains_octets(addr.octets()), "Returns `true` if `addr` falls inside this CIDR range in O(1) time.";
             }
             #[doc = "Returns `true` if `octets` falls inside this CIDR range in O(1) time."]
             #[inline(always)]
             pub const fn contains_octets(&self, octets: [u8; $octets]) -> bool {
                 (<$bits>::from_be_bytes(octets) & self.mask) == self.network
-            }
-            #[doc = "Returns `true` if `addr` falls inside this CIDR range in O(1) time."]
-            #[inline(always)]
-            pub const fn contains(&self, addr: $addr) -> bool {
-                self.contains_octets(addr.octets())
             }
         }
     };
@@ -174,30 +156,16 @@ def_ip_cidr! {
     /// Validated `no_std` IPv6 CIDR block (`network/prefix_len`, `prefix_len <= 128`) with O(1) bitmask membership checks.
     pub struct Ipv6Cidr(u128, 128, 16, core::net::Ipv6Addr, from_ipv6, parse_ipv6_addr, "Parses a canonical IPv6 CIDR byte slice (e.g. `b\"2001:db8::/32\"`, `b\"::1/128\"`).");
 }
-
-/// Validated `no_std` IPv4 or IPv6 CIDR block for trusted-proxy matching.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum IpCidr {
-    /// IPv4 CIDR block.
-    V4(Ipv4Cidr),
-    /// IPv6 CIDR block.
-    V6(Ipv6Cidr),
-}
-
-impl From<Ipv4Cidr> for IpCidr {
-    #[inline(always)]
-    fn from(v: Ipv4Cidr) -> Self {
-        Self::V4(v)
+crate::doc_enum! {
+    /// Validated `no_std` IPv4 or IPv6 CIDR block for trusted-proxy matching.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum IpCidr {
+        V4(Ipv4Cidr) => "IPv4 CIDR block.";
+        V6(Ipv6Cidr) => "IPv6 CIDR block.";
     }
 }
-
-impl From<Ipv6Cidr> for IpCidr {
-    #[inline(always)]
-    fn from(v: Ipv6Cidr) -> Self {
-        Self::V6(v)
-    }
-}
-
+crate::impl_from!(Ipv4Cidr => IpCidr: |v| Self::V4(v));
+crate::impl_from!(Ipv6Cidr => IpCidr: |v| Self::V6(v));
 impl IpCidr {
     /// Parses either an IPv4 or IPv6 CIDR byte slice (e.g. `b"10.0.0.0/8"` or `b"2001:db8::/32"`).
     #[inline]
@@ -210,7 +178,6 @@ impl IpCidr {
             Ipv4Cidr::parse(s).map(Self::V4)
         }
     }
-
     /// Returns `true` if `ip` matches this CIDR block in O(1) time.
     #[inline(always)]
     pub const fn contains(&self, ip: core::net::IpAddr) -> bool {
@@ -220,124 +187,81 @@ impl IpCidr {
             _ => false,
         }
     }
-
-    /// Parses a validated IP byte slice (including optional `[...]` brackets for IPv6) and checks CIDR membership.
-    #[inline]
-    pub fn contains_bytes(&self, ip: &[u8]) -> bool {
-        parse_ip_addr(ip).is_some_and(|a| self.contains(a))
+    crate::pub_getters! {
+        "Parses a validated IP byte slice (including optional `[...]` brackets for IPv6) and checks CIDR membership." =>
+            fn contains_bytes(&self, ip: &[u8]) -> bool = parse_ip_addr(ip).is_some_and(|a| self.contains(a));
     }
 }
-
 #[inline]
 fn parse_prefix_len(s: &[u8], max: u8) -> Option<u8> {
-    if s.is_empty() || s.len() > 3 || (s.len() > 1 && s[0] == b'0') {
-        return None;
-    }
+    crate::ret_if!(s.is_empty() || s.len() > 3 || (s.len() > 1 && s[0] == b'0'), None);
     let mut val = 0u16;
     for &b in s {
         let d = b.wrapping_sub(b'0');
-        if d > 9 {
-            return None;
-        }
+        crate::ret_if!(d > 9, None);
         val = val * 10 + d as u16;
     }
     (val <= max as u16).then_some(val as u8)
 }
-
 /// Parses a canonical dotted-quad IPv4 byte slice (`0.0.0.0`..`255.255.255.255`, no leading zeros) into a [`core::net::Ipv4Addr`].
 #[inline]
 pub fn parse_ipv4_addr(s: &[u8]) -> Option<core::net::Ipv4Addr> {
-    if !(7..=15).contains(&s.len()) {
-        return None;
-    }
+    crate::ret_if!(!(7..=15).contains(&s.len()), None);
     crate::uri::parse_ipv4_prefix(s, 0).filter(|&(_, end)| end == s.len()).map(|(octets, _)| core::net::Ipv4Addr::from(octets))
 }
-
 /// Parses a bare (unbracketed) RFC 3986 / RFC 5952 IPv6 byte slice (including embedded IPv4 tails) into a [`core::net::Ipv6Addr`].
 #[inline]
 pub fn parse_ipv6_addr(s: &[u8]) -> Option<core::net::Ipv6Addr> {
     let len = s.len();
-    if !(2..=45).contains(&len) {
-        return None;
-    }
+    crate::ret_if!(!(2..=45).contains(&len), None);
     let mut groups = [0u16; 8];
     let (mut head_len, mut tail_start, mut i) = (0usize, None::<usize>, 0usize);
     if s[0] == b':' {
-        if s[1] != b':' {
-            return None;
-        }
+        crate::ret_if!(s[1] != b':', None);
         tail_start = Some(0);
         i = 2;
-        if i == len {
-            return Some(core::net::Ipv6Addr::from(groups));
-        }
+        crate::ret_if!(i == len, Some(core::net::Ipv6Addr::from(groups)));
     }
     while i < len {
-        if head_len == 8 {
-            return None;
-        }
+        crate::ret_if!(head_len == 8, None);
         let seg_start = i;
         let (mut val, mut digits) = (0u16, 0usize);
         while i < len {
             let d = crate::HEX_LUT_STATIC[s[i] as usize];
-            if d == 0xFF {
-                break;
-            }
+            crate::brk_if!(d == 0xFF);
             digits += 1;
-            if digits > 4 {
-                return None;
-            }
+            crate::ret_if!(digits > 4, None);
             val = (val << 4) | u16::from(d);
             i += 1;
         }
         if i < len && s[i] == b'.' {
-            if digits == 0 || head_len > 6 {
-                return None;
-            }
+            crate::ret_if!(digits == 0 || head_len > 6, None);
             let (oct, end) = crate::uri::parse_ipv4_prefix(s, seg_start)?;
-            if end != len {
-                return None;
-            }
+            crate::ret_if!(end != len, None);
             groups[head_len] = u16::from_be_bytes([oct[0], oct[1]]);
             groups[head_len + 1] = u16::from_be_bytes([oct[2], oct[3]]);
             head_len += 2;
             break;
         }
-        if digits == 0 {
-            return None;
-        }
+        crate::ret_if!(digits == 0, None);
         groups[head_len] = val;
         head_len += 1;
-        if i == len {
-            break;
-        }
-        if s[i] != b':' {
-            return None;
-        }
+        crate::brk_if!(i == len);
+        crate::ret_if!(s[i] != b':', None);
         i += 1;
-        if i == len {
-            return None;
-        }
+        crate::ret_if!(i == len, None);
         if s[i] == b':' {
-            if tail_start.is_some() {
-                return None;
-            }
+            crate::ret_if!(tail_start.is_some(), None);
             tail_start = Some(head_len);
             i += 1;
-            if i == len {
-                break;
-            }
-            if s[i] == b':' {
-                return None;
-            }
+            crate::brk_if!(i == len);
+            crate::ret_if!(s[i] == b':', None);
         }
     }
     match tail_start {
         None => (head_len == 8).then(|| core::net::Ipv6Addr::from(groups)),
         Some(ts) => {
-            if head_len >= 8 {
-                return None;
-            }
+            crate::ret_if!(head_len >= 8, None);
             let tail_len = head_len - ts;
             let dst = 8 - tail_len;
             groups.copy_within(ts..head_len, dst);
@@ -346,7 +270,6 @@ pub fn parse_ipv6_addr(s: &[u8]) -> Option<core::net::Ipv6Addr> {
         }
     }
 }
-
 /// Parses a validated IPv4 or IPv6 byte slice (accepting optional `[...]` brackets for IPv6) into a [`core::net::IpAddr`].
 #[inline]
 pub fn parse_ip_addr(s: &[u8]) -> Option<core::net::IpAddr> {
@@ -358,7 +281,6 @@ pub fn parse_ip_addr(s: &[u8]) -> Option<core::net::IpAddr> {
         parse_ipv4_addr(s).map(core::net::IpAddr::V4)
     }
 }
-
 impl NodeId<'_> {
     /// Converts an IPv4 or IPv6 [`NodeId`] into a [`core::net::IpAddr`], returning `None` for `Unknown` or `Obfuscated`.
     #[inline]
@@ -381,6 +303,39 @@ fn is_bad_ascii_qbyte(b: u8) -> bool {
 #[inline]
 fn is_valid_host(s: &[u8]) -> bool {
     uri::parse_authority_no_empty_port(s).is_some()
+}
+#[inline(always)]
+fn scan_clean_comment(s: &[u8], i: usize) -> usize {
+    crate::scan_clean_vchar_sp_3::<b'(', b')', b'\\'>(s, i)
+}
+#[inline]
+fn encode_raw_quoted(val: &[u8], out: &mut dyn ByteSink) -> Result<(), ForwardedError> {
+    write_raw_quoted(val, is_bad_ascii_qbyte, ForwardedError::InvalidSyntax, ForwardedError::InvalidSyntax, out)
+}
+#[inline]
+fn encode_param_val(val: &[u8], out: &mut dyn ByteSink) -> Result<(), ForwardedError> {
+    if is_tchar(val) {
+        Ok(out.try_extend_from_slice(val)?)
+    } else {
+        write_quoted_escaped(val, is_bad_ascii_qbyte, ForwardedError::InvalidSyntax, out)
+    }
+}
+#[inline]
+fn parse_forwarded_elem_for_ip(s: &[u8]) -> Result<(Option<NodeId<'_>>, Option<core::net::IpAddr>), ForwardedError> {
+    let (el, _) = parse_forwarded_step(s, false)?;
+    Ok(match el.for_node {
+        Some(node) => (Some(node.id), node.id.to_ip_addr()),
+        None => (None, None),
+    })
+}
+#[inline(always)]
+fn is_unescaped_quote(s: &[u8], i: usize) -> bool {
+    let (mut bs, mut j) = (0usize, i);
+    while j > 0 && s[j - 1] == b'\\' {
+        bs += 1;
+        j -= 1;
+    }
+    (bs & 1) == 0
 }
 fn parse_node_port(p: &[u8]) -> Result<NodePort<'_>, ForwardedError> {
     if let Some(n) = uri::parse_port_u16(p) {
@@ -427,17 +382,13 @@ fn parse_node(s: &[u8]) -> Result<Node<'_>, ForwardedError> {
             },
         });
     }
-    if s[0].is_ascii_digit() && uri::_fast_canonical_ipv4(s) {
-        return Ok(Node { id: NodeId::Ipv4(s), port: None });
-    }
+    crate::ret_if!(s[0].is_ascii_digit() && uri::_fast_canonical_ipv4(s), Ok(Node { id: NodeId::Ipv4(s), port: None }));
     parse_node_ipv4_slow(s)
 }
 #[inline]
 fn scan_forwarded_params<'a>(s: &'a [u8], allow_comma: bool, mut on_param: impl FnMut(&'a [u8], &'a [u8], bool) -> Result<(), ForwardedError>) -> Result<Option<&'a [u8]>, ForwardedError> {
     let mut i = skip_ows(s, 0);
-    if i == s.len() || (allow_comma && s[i] == b',') {
-        return Err(ForwardedError::Empty);
-    }
+    crate::bail_if!(i == s.len() || (allow_comma && s[i] == b','), ForwardedError::Empty);
     loop {
         i = skip_ows(s, i);
         let ks = i;
@@ -458,12 +409,8 @@ fn scan_forwarded_params<'a>(s: &'a [u8], allow_comma: bool, mut on_param: impl 
         };
         on_param(key, val, had_esc)?;
         i = skip_ows(s, i);
-        if i == s.len() {
-            return Ok(None);
-        }
-        if allow_comma && s[i] == b',' {
-            return Ok(Some(&s[i + 1..]));
-        }
+        crate::ret_if!(i == s.len(), Ok(None));
+        crate::ret_if!(allow_comma && s[i] == b',', Ok(Some(&s[i + 1..])));
         ensure!(s[i] == b';', ForwardedError::InvalidSyntax);
         i += 1;
         ensure!(i < s.len(), ForwardedError::InvalidSyntax);
@@ -506,15 +453,14 @@ fn parse_forwarded_step<'a>(s: &'a [u8], allow_comma: bool) -> Result<(Forwarded
     Ok((el, rest))
 }
 impl<'a> ForwardedElement<'a> {
+    crate::pub_getters! {
+    "Returns the slice of parsed extension `(key, value)` pairs." => extensions(&self) -> &[(&'a [u8], &'a [u8])] = &self.extensions[..self.extension_count as usize];
+    "Parses a single RFC 7239 `forwarded-element` (semicolon-separated parameters)." => fn parse(raw: &'a [u8]) -> Result<Self, ForwardedError> = parse_forwarded_step(raw, false).map(|(el, _)| el);
+    }
     #[doc = "Creates an empty [`ForwardedElement`] for builder-style construction before encoding."]
     #[inline]
     pub const fn empty() -> Self {
         Self { by: None, for_node: None, host: None, proto: None, extensions: [(b"", b""); MAX_FORWARDED_EXTENSIONS], extension_count: 0, raw_ext_mask: 0 }
-    }
-    #[doc = "Returns the slice of parsed extension `(key, value)` pairs."]
-    #[inline]
-    pub fn extensions(&self) -> &[(&'a [u8], &'a [u8])] {
-        &self.extensions[..self.extension_count as usize]
     }
     #[doc = "Appends an unescaped extension `(key, value)` pair for builder-style construction."]
     #[inline]
@@ -525,11 +471,6 @@ impl<'a> ForwardedElement<'a> {
         self.extensions[cnt] = (key, value);
         self.extension_count += 1;
         Ok(())
-    }
-    #[doc = "Parses a single RFC 7239 `forwarded-element` (semicolon-separated parameters)."]
-    #[inline]
-    pub fn parse(raw: &'a [u8]) -> Result<Self, ForwardedError> {
-        parse_forwarded_step(raw, false).map(|(el, _)| el)
     }
     #[inline(never)]
     fn encode_into(&self, s: &mut dyn ByteSink) -> Result<(), ForwardedError> {
@@ -590,22 +531,10 @@ impl<'a> ForwardedElement<'a> {
         crate::sink::stage_atomic::<128, _>(&mut crate::sink::DynSinkRef(out), est, |s| self.encode_into(s))
     }
 }
-#[inline]
-fn encode_raw_quoted(val: &[u8], out: &mut dyn ByteSink) -> Result<(), ForwardedError> {
-    write_raw_quoted(val, is_bad_ascii_qbyte, ForwardedError::InvalidSyntax, ForwardedError::InvalidSyntax, out)
-}
 #[doc = "Unescapes a parsed RFC 7239 quoted-string extension value (`quoted-pair`) into `out` without heap allocation."]
 #[inline]
 pub fn unescape_quoted<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S) -> Result<usize, ForwardedError> {
     unescape_quoted_to_sink(raw, is_bad_ascii_qbyte, ForwardedError::InvalidSyntax, ForwardedError::InvalidSyntax, &mut crate::sink::DynSinkRef(out))
-}
-#[inline]
-fn encode_param_val(val: &[u8], out: &mut dyn ByteSink) -> Result<(), ForwardedError> {
-    if is_tchar(val) {
-        Ok(out.try_extend_from_slice(val)?)
-    } else {
-        write_quoted_escaped(val, is_bad_ascii_qbyte, ForwardedError::InvalidSyntax, out)
-    }
 }
 #[inline(never)]
 fn encode_node(node: Node<'_>, out: &mut dyn ByteSink) -> Result<(), ForwardedError> {
@@ -674,10 +603,23 @@ impl<'a> Iterator for ForwardedIter<'a> {
     }
 }
 impl core::iter::FusedIterator for ForwardedIter<'_> {}
-#[doc = "Parses an RFC 7239 `Forwarded` header value into a zero-copy streaming [`ForwardedIter`]."]
+crate::pub_getters! {
+"Parses an RFC 7239 `Forwarded` header value into a zero-copy streaming [`ForwardedIter`]." => const fn parse_forwarded(input: &[u8]) -> ForwardedIter<'_> = ForwardedIter(StreamCursor::new(input));
+"Parses an `X-Forwarded-For` header value into a zero-copy iterator of validated IP hops." =>
+        const fn parse_x_forwarded_for(input: &[u8]) -> XForwardedForIter<'_> = XForwardedForIter(StreamCursor::new(input));
+}
+#[doc = "Transactionally encodes an `X-Forwarded-Proto` scheme into `out`."]
 #[inline]
-pub const fn parse_forwarded(input: &[u8]) -> ForwardedIter<'_> {
-    ForwardedIter(StreamCursor::new(input))
+pub fn encode_x_forwarded_proto<S: ByteSink + ?Sized>(proto: &[u8], out: &mut S) -> Result<usize, ForwardedError> {
+    crate::sink::write_atomic_slice(out, parse_x_forwarded_proto(proto)?)
+}
+crate::pub_getters! {
+"Parses an RFC 9110 §7.6.3 `Via` header value into a zero-copy [`ViaIter`]." => const fn parse_via(input: &[u8]) -> ViaIter<'_> = ViaIter(StreamCursor::new(input));
+}
+#[doc = "Transactionally formats or appends a validated IP hop onto an optional existing `X-Forwarded-For` value."]
+#[inline]
+pub fn append_x_forwarded_for<S: ByteSink + ?Sized>(existing: Option<&[u8]>, ip: &[u8], out: &mut S) -> Result<usize, ForwardedError> {
+    append_x_forwarded_for_dyn(existing, ip, &mut crate::sink::DynSinkRef(out))
 }
 #[doc = "Transactionally formats or appends a [`ForwardedElement`] hop onto an optional existing `Forwarded` value."]
 #[inline]
@@ -697,9 +639,7 @@ fn rsplit_byte_swar(s: &[u8], delim: u8) -> (&[u8], Option<&[u8]>) {
     }
     while i > 0 {
         i -= 1;
-        if s[i] == delim {
-            return (&s[i + 1..], Some(&s[..i]));
-        }
+        crate::ret_if!(s[i] == delim, (&s[i + 1..], Some(&s[..i])));
     }
     (s, None)
 }
@@ -728,11 +668,6 @@ impl<'a> Iterator for XForwardedForIter<'a> {
     }
 }
 impl core::iter::FusedIterator for XForwardedForIter<'_> {}
-#[doc = "Parses an `X-Forwarded-For` header value into a zero-copy iterator of validated IP hops."]
-#[inline]
-pub const fn parse_x_forwarded_for(input: &[u8]) -> XForwardedForIter<'_> {
-    XForwardedForIter(StreamCursor::new(input))
-}
 #[doc = "Validates all hops in `X-Forwarded-For` and resolves the client IP right-to-left skipping `trusted_proxies` rightmost hops."]
 #[inline]
 pub fn resolve_x_forwarded_for_client(input: &[u8], trusted_proxies: usize) -> Result<Option<&[u8]>, ForwardedError> {
@@ -753,7 +688,6 @@ pub fn resolve_x_forwarded_for_client(input: &[u8], trusted_proxies: usize) -> R
         }
     }
 }
-
 #[inline]
 fn resolve_rightmost_untrusted<'a, T, Elem, Iter>(
     headers: impl IntoIterator<Item = &'a [u8]>, mut parse_header: impl FnMut(&'a [u8]) -> Iter, mut extract: impl FnMut(Elem) -> Option<T>, mut is_trusted: impl FnMut(&T) -> bool,
@@ -778,28 +712,21 @@ where
     ensure!(saw_any, ForwardedError::Empty);
     Ok(last_untrusted)
 }
-
-/// Validates all hops across multiple `X-Forwarded-For` header values in a single zero-allocation pass
-/// and returns the rightmost IP hop for which `is_trusted(ip)` returns `false`.
+/// Validates all hops across multiple `X-Forwarded-For` header values in a single zero-allocation pass and returns the rightmost IP hop for which `is_trusted(ip)` returns `false`.
 ///
-/// Returns `Ok(None)` when every hop is trusted, `Err(ForwardedError::Empty)` when no headers or an
-/// empty header value is supplied, or `Err(ForwardedError::InvalidNode)` if any hop is malformed.
+/// Returns `Ok(None)` when every hop is trusted, `Err(ForwardedError::Empty)` when no headers or an empty header value is supplied, or `Err(ForwardedError::InvalidNode)` if any hop is malformed.
 pub fn resolve_x_forwarded_for_client_by<'a, I>(headers: I, mut is_trusted: impl FnMut(&'a [u8]) -> bool) -> Result<Option<&'a [u8]>, ForwardedError>
 where
     I: IntoIterator<Item = &'a [u8]>,
 {
     resolve_rightmost_untrusted(headers, parse_x_forwarded_for, Some, |ip| is_trusted(ip))
 }
-
-/// Validates all hops across multiple `X-Forwarded-For` header values in a single zero-allocation pass
-/// and returns the rightmost IP hop not matching any CIDR in `trusted_cidrs`.
+/// Validates all hops across multiple `X-Forwarded-For` header values in a single zero-allocation pass and returns the rightmost IP hop not matching any CIDR in `trusted_cidrs`.
 ///
-/// Scans each header right-to-left, parsing each rightmost hop once until the rightmost untrusted hop
-/// is found, and only syntax-validating remaining attacker-controlled prefix hops without redundant
+/// Scans each header right-to-left, parsing each rightmost hop once until the rightmost untrusted hop is found, and only syntax-validating remaining attacker-controlled prefix hops without redundant
 /// IP parsing or CIDR checks.
 ///
-/// Returns `Ok(None)` when every hop matches a trusted CIDR, `Err(ForwardedError::Empty)` when no
-/// headers or an empty header value is supplied, or `Err(ForwardedError::InvalidNode)` on malformed hops.
+/// Returns `Ok(None)` when every hop matches a trusted CIDR, `Err(ForwardedError::Empty)` when no headers or an empty header value is supplied, or `Err(ForwardedError::InvalidNode)` on malformed hops.
 #[inline]
 pub fn resolve_x_forwarded_for_client_cidrs<'a, I>(headers: I, trusted_cidrs: &[IpCidr]) -> Result<Option<&'a [u8]>, ForwardedError>
 where
@@ -835,16 +762,6 @@ where
     ensure!(saw_any, ForwardedError::Empty);
     Ok(last_untrusted)
 }
-
-#[inline(always)]
-fn is_unescaped_quote(s: &[u8], i: usize) -> bool {
-    let (mut bs, mut j) = (0usize, i);
-    while j > 0 && s[j - 1] == b'\\' {
-        bs += 1;
-        j -= 1;
-    }
-    (bs & 1) == 0
-}
 #[inline]
 fn rsplit_forwarded_comma(s: &[u8]) -> (&[u8], Option<&[u8]>) {
     let mut i = s.len();
@@ -856,9 +773,7 @@ fn rsplit_forwarded_comma(s: &[u8]) -> (&[u8], Option<&[u8]>) {
                 let m = _swar::word_has_mask(w, b',') | _swar::word_has_mask(w, b'"');
                 if m != 0 {
                     i -= 1 + (m.trailing_zeros() >> 3) as usize;
-                    if s[i] == b',' {
-                        return (&s[i + 1..], Some(&s[..i]));
-                    }
+                    crate::ret_if!(s[i] == b',', (&s[i + 1..], Some(&s[..i])));
                     if is_unescaped_quote(s, i) {
                         in_quote = true;
                     }
@@ -866,9 +781,7 @@ fn rsplit_forwarded_comma(s: &[u8]) -> (&[u8], Option<&[u8]>) {
                 }
                 i -= 8;
             }
-            if in_quote || i == 0 {
-                continue;
-            }
+            crate::cont_if!(in_quote || i == 0);
         }
         i -= 1;
         let b = s[i];
@@ -882,21 +795,9 @@ fn rsplit_forwarded_comma(s: &[u8]) -> (&[u8], Option<&[u8]>) {
     }
     (s, None)
 }
-
-#[inline]
-fn parse_forwarded_elem_for_ip(s: &[u8]) -> Result<(Option<NodeId<'_>>, Option<core::net::IpAddr>), ForwardedError> {
-    let (el, _) = parse_forwarded_step(s, false)?;
-    Ok(match el.for_node {
-        Some(node) => (Some(node.id), node.id.to_ip_addr()),
-        None => (None, None),
-    })
-}
-
-/// Validates all elements across multiple RFC 7239 `Forwarded` header values in a single zero-allocation pass
-/// and returns the rightmost `for=` [`NodeId`] for which `is_trusted(node_id)` returns `false`.
+/// Validates all elements across multiple RFC 7239 `Forwarded` header values in a single zero-allocation pass and returns the rightmost `for=` [`NodeId`] for which `is_trusted(node_id)` returns `false`.
 ///
-/// Elements without a `for=` parameter are still syntax-validated and skipped when selecting the client node.
-/// Returns `Ok(None)` when all `for=` nodes are trusted (or no `for=` parameters were present),
+/// Elements without a `for=` parameter are still syntax-validated and skipped when selecting the client node. Returns `Ok(None)` when all `for=` nodes are trusted (or no `for=` parameters were present),
 /// `Err(ForwardedError::Empty)` when no headers or an empty header value is supplied, or an error on malformed syntax/nodes.
 pub fn resolve_forwarded_client_by<'a, I>(headers: I, mut is_trusted: impl FnMut(NodeId<'a>) -> bool) -> Result<Option<NodeId<'a>>, ForwardedError>
 where
@@ -904,16 +805,13 @@ where
 {
     resolve_rightmost_untrusted(headers, parse_forwarded, |el| el.for_node.map(|n| n.id), |id| is_trusted(*id))
 }
-
 /// Validates all elements across multiple RFC 7239 `Forwarded` header values in a single zero-allocation pass
 /// and returns the rightmost `for=` [`NodeId`] whose IP address does not match any CIDR in `trusted_cidrs`.
 ///
 /// Scans each header right-to-left, parsing each rightmost `for=` node once until the rightmost untrusted
-/// hop is found, and only syntax-validating remaining attacker-controlled prefix elements without redundant
-/// IP parsing or CIDR checks.
+/// hop is found, and only syntax-validating remaining attacker-controlled prefix elements without redundant IP parsing or CIDR checks.
 ///
-/// Non-IP nodes (`NodeId::Unknown` and `NodeId::Obfuscated`) never match an IP CIDR and are treated as untrusted.
-/// Returns `Ok(None)` when all `for=` nodes match a trusted CIDR (or none were present).
+/// Non-IP nodes (`NodeId::Unknown` and `NodeId::Obfuscated`) never match an IP CIDR and are treated as untrusted. Returns `Ok(None)` when all `for=` nodes match a trusted CIDR (or none were present).
 #[inline]
 pub fn resolve_forwarded_client_cidrs<'a, I>(headers: I, trusted_cidrs: &[IpCidr]) -> Result<Option<NodeId<'a>>, ForwardedError>
 where
@@ -969,11 +867,6 @@ fn append_x_forwarded_for_dyn(existing: Option<&[u8]>, ip: &[u8], out: &mut dyn 
         |s| Ok(s.try_extend_from_slice(ip)?),
     )
 }
-#[doc = "Transactionally formats or appends a validated IP hop onto an optional existing `X-Forwarded-For` value."]
-#[inline]
-pub fn append_x_forwarded_for<S: ByteSink + ?Sized>(existing: Option<&[u8]>, ip: &[u8], out: &mut S) -> Result<usize, ForwardedError> {
-    append_x_forwarded_for_dyn(existing, ip, &mut crate::sink::DynSinkRef(out))
-}
 #[doc = "Parses and validates an `X-Forwarded-Proto` scheme (RFC 3986 scheme syntax)."]
 #[inline]
 pub fn parse_x_forwarded_proto(input: &[u8]) -> Result<&[u8], ForwardedError> {
@@ -981,11 +874,6 @@ pub fn parse_x_forwarded_proto(input: &[u8]) -> Result<&[u8], ForwardedError> {
     ensure!(!s.is_empty(), ForwardedError::Empty);
     ensure!(uri::scheme_valid(s), ForwardedError::InvalidProto);
     Ok(s)
-}
-#[doc = "Transactionally encodes an `X-Forwarded-Proto` scheme into `out`."]
-#[inline]
-pub fn encode_x_forwarded_proto<S: ByteSink + ?Sized>(proto: &[u8], out: &mut S) -> Result<usize, ForwardedError> {
-    crate::sink::write_atomic_slice(out, parse_x_forwarded_proto(proto)?)
 }
 #[doc = "Parses and validates an `X-Forwarded-Host` RFC 3986 authority (rejecting empty ports), returning an [`Authority`] whose span offsets are anchored to `input`."]
 #[inline]
@@ -1005,18 +893,12 @@ pub fn encode_x_forwarded_host<S: ByteSink + ?Sized>(host: &[u8], out: &mut S) -
     ensure!(is_valid_host(s), ForwardedError::InvalidHost);
     crate::sink::write_atomic_slice(out, s)
 }
-#[inline(always)]
-fn scan_clean_comment(s: &[u8], i: usize) -> usize {
-    crate::scan_clean_vchar_sp_3::<b'(', b')', b'\\'>(s, i)
-}
 fn scan_comment(s: &[u8], start: usize) -> Result<usize, ForwardedError> {
     ensure!(s.get(start) == Some(&b'('), ForwardedError::InvalidVia);
     let (mut i, mut depth) = (start + 1, 1usize);
     while i < s.len() && depth > 0 {
         i = scan_clean_comment(s, i);
-        if i >= s.len() {
-            break;
-        }
+        crate::brk_if!(i >= s.len());
         let b = s[i];
         if b == b'\\' {
             i += 1;
@@ -1036,9 +918,7 @@ fn scan_comment(s: &[u8], start: usize) -> Result<usize, ForwardedError> {
 }
 fn parse_via_step<'a>(s: &'a [u8], allow_comma: bool) -> Result<(ViaHop<'a>, Option<&'a [u8]>), ForwardedError> {
     let mut i = skip_ows(s, 0);
-    if i == s.len() || (allow_comma && s[i] == b',') {
-        return Err(ForwardedError::Empty);
-    }
+    crate::bail_if!(i == s.len() || (allow_comma && s[i] == b','), ForwardedError::Empty);
     let p_start = i;
     i = scan_tchar_end(s, i);
     ensure!(i > p_start, ForwardedError::InvalidVia);
@@ -1058,9 +938,7 @@ fn parse_via_step<'a>(s: &'a [u8], allow_comma: bool) -> Result<(ViaHop<'a>, Opt
     let (rb_start, mut all_tchar) = (i, true);
     while i < s.len() {
         let b = s[i];
-        if matches!(b, b' ' | b'\t') || (allow_comma && b == b',') {
-            break;
-        }
+        crate::brk_if!(matches!(b, b' ' | b'\t') || (allow_comma && b == b','));
         all_tchar &= is_tchar_byte(b);
         i += 1;
     }
@@ -1085,10 +963,8 @@ fn parse_via_step<'a>(s: &'a [u8], allow_comma: bool) -> Result<(ViaHop<'a>, Opt
     }
 }
 impl<'a> ViaHop<'a> {
-    #[doc = "Parses a single RFC 9110 §7.6.3 `Via` hop (`[proto/]version received-by [comment]`)."]
-    #[inline]
-    pub fn parse(raw: &'a [u8]) -> Result<Self, ForwardedError> {
-        parse_via_step(raw, false).map(|(hop, _)| hop)
+    crate::pub_getters! {
+        "Parses a single RFC 9110 §7.6.3 `Via` hop (`[proto/]version received-by [comment]`)." => fn parse(raw: &'a [u8]) -> Result<Self, ForwardedError> = parse_via_step(raw, false).map(|(hop, _)| hop);
     }
     #[inline(never)]
     fn encode_into(&self, s: &mut dyn ByteSink) -> Result<(), ForwardedError> {
@@ -1124,11 +1000,6 @@ impl<'a> Iterator for ViaIter<'a> {
     }
 }
 impl core::iter::FusedIterator for ViaIter<'_> {}
-#[doc = "Parses an RFC 9110 §7.6.3 `Via` header value into a zero-copy [`ViaIter`]."]
-#[inline]
-pub const fn parse_via(input: &[u8]) -> ViaIter<'_> {
-    ViaIter(StreamCursor::new(input))
-}
 #[doc = "Transactionally formats or appends a [`ViaHop`] onto an optional existing `Via` value."]
 #[inline]
 pub fn append_via<S: ByteSink + ?Sized>(existing: Option<&[u8]>, hop: &ViaHop<'_>, out: &mut S) -> Result<usize, ForwardedError> {

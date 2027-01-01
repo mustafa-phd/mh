@@ -34,12 +34,10 @@ const FORM_SAFE_HI: u64 = {
     }
     m
 };
-#[inline(always)]
 const fn is_form_safe(b: u8) -> bool {
     let word = if b < 64 { FORM_SAFE_LO } else { FORM_SAFE_HI };
     b < 128 && (word & (1u64 << (b & 63))) != 0
 }
-#[inline(always)]
 const fn is_form_unquoted(b: u8, is_name: bool) -> bool {
     b != 0 && b != b'&' && b != b'+' && b != b'%' && (!is_name || b != b'=')
 }
@@ -81,12 +79,10 @@ doc_struct_enum!(#[doc = "One explicit-advance pull step from [`FormDecoder::ste
 type FE = FormError;
 type FS<'a> = FormStep<'a>;
 impl From<SinkOverflow> for FE {
-    #[inline(always)]
     fn from(_: SinkOverflow) -> Self {
         Self::SinkOverflow
     }
 }
-#[inline]
 fn scan_form_unquoted_run<const IS_NAME: bool, const TRACK_ASCII: bool>(s: &[u8]) -> (usize, bool) {
     const HI128: u128 = 0x8080_8080_8080_8080_8080_8080_8080_8080;
     let (mut i, mut hi_acc) = (0usize, 0u128);
@@ -128,7 +124,6 @@ fn scan_form_unquoted_run<const IS_NAME: bool, const TRACK_ASCII: bool>(s: &[u8]
     }
     (i, TRACK_ASCII && (((hi_acc & HI128) != 0) || (hi_tail & 0x80) != 0))
 }
-#[inline]
 fn decode_esc_byte(raw: &[u8], i: &mut usize, strict: bool) -> Result<u8, FE> {
     if raw[*i] == b'+' {
         *i += 1;
@@ -169,7 +164,6 @@ fn form_decode_into_fallback(raw: &[u8], out: &mut dyn ByteSink, strict_percent:
     })
 }
 #[doc = "Decodes one `application/x-www-form-urlencoded` field component (`+` -> `0x20`, `%XX` via O(1) LUT) into `out`, returning bytes written."]
-#[inline]
 pub fn form_decode_into<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S, strict_percent: bool) -> Result<usize, FE> {
     if strict_percent {
         use marbhttp_header_secure::uri::{self, Decoded, UriNormalizeError};
@@ -189,7 +183,6 @@ pub fn form_decode_into<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S, strict_pe
     form_decode_into_fallback(raw, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out), strict_percent)
 }
 #[doc = "Decodes one `application/x-www-form-urlencoded` field component into `buf`, returning the decoded subslice."]
-#[inline]
 pub fn form_decode_slice<'b>(raw: &[u8], buf: &'b mut [u8], strict_percent: bool) -> Result<&'b [u8], FE> {
     let n = form_decode_into(raw, &mut SliceSink::new(buf), strict_percent)?;
     Ok(&buf[..n])
@@ -201,14 +194,12 @@ pub struct FormIter<'a> {
 }
 impl<'a> FormIter<'a> {
     #[doc = "Creates a new iterator over raw form bytes `raw`."]
-    #[inline(always)]
     pub const fn new(raw: &'a [u8]) -> Self {
         Self { rem: raw }
     }
 }
 impl<'a> core::iter::Iterator for FormIter<'a> {
     type Item = (&'a [u8], &'a [u8]);
-    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         while let Some((&b'&', rest)) = self.rem.split_first() {
             self.rem = rest;
@@ -239,7 +230,6 @@ impl<'a> core::iter::Iterator for FormIter<'a> {
     }
 }
 impl core::iter::FusedIterator for FormIter<'_> {}
-#[inline]
 fn check_utf8_buf(ubuf: &mut [u8; 4], ulen: &mut u8, mut data: &[u8]) -> bool {
     if *ulen > 0 {
         let (old, take) = (*ulen as usize, (4 - *ulen as usize).min(data.len()));
@@ -287,7 +277,6 @@ pub trait FormPolicy: Copy {
     fn config(&self) -> FormConfig;
 }
 impl FormPolicy for FormConfig {
-    #[inline(always)]
     fn config(&self) -> FormConfig {
         *self
     }
@@ -295,14 +284,12 @@ impl FormPolicy for FormConfig {
 #[doc = "Zero-cost encode policy trait parameterizing [`FormEncoder`]."]
 pub trait FormEncodePolicy: Copy {
     #[doc = "Returns optional outbound [`FormConfig`] enforcement limits (`None` for unchecked encoding)."]
-    #[inline(always)]
     fn limits(&self) -> Option<FormConfig> {
         None
     }
 }
 impl FormEncodePolicy for () {}
 impl FormEncodePolicy for FormConfig {
-    #[inline(always)]
     fn limits(&self) -> Option<FormConfig> {
         Some(*self)
     }
@@ -324,44 +311,36 @@ pub struct FormDecoder<P = FormConfig> {
 }
 impl<P> FormDecoder<P> {
     #[doc = "Creates a new streaming form decoder enforcing `config`."]
-    #[inline(always)]
     pub const fn new(config: P) -> Self {
         Self { config, state: FormState::Between, latched_err: 0, carry: [0; 2], carry_len: 0, scratch: [0; 64], utf8_buf: [0; 4], utf8_len: 0, field_count: 0, cur_len: 0, total_bytes: 0 }
     }
     #[doc = "Resets the decoder for reuse while preserving configuration."]
-    #[inline]
     pub fn reset(&mut self) {
         (self.state, self.latched_err, self.carry_len, self.utf8_len, self.field_count, self.cur_len, self.total_bytes) = (FormState::Between, 0, 0, 0, 0, 0, 0);
     }
     #[doc = "Returns `true` once [`Self::finish`] has emitted [`FormStep::End`]."]
-    #[inline(always)]
     pub const fn is_done(&self) -> bool {
         matches!(self.state, FormState::Done)
     }
     #[doc = "Returns the number of non-empty fields started so far."]
-    #[inline(always)]
     pub const fn field_count(&self) -> usize {
         self.field_count
     }
     #[doc = "Returns cumulative wire bytes consumed so far."]
-    #[inline(always)]
     pub const fn total_bytes(&self) -> u64 {
         self.total_bytes
     }
 }
 impl<P: FormPolicy> FormDecoder<P> {
     #[doc = "Returns a copy of the effective [`FormConfig`] limits."]
-    #[inline(always)]
     pub fn config(&self) -> FormConfig {
         self.config.config()
     }
     #[doc = "Returns a copy of the decoder's full policy configuration."]
-    #[inline(always)]
     pub const fn policy(&self) -> P {
         self.config
     }
     #[doc = "Returns a copy of the decoder's full policy configuration (compatibility alias for [`Self::policy`])."]
-    #[inline(always)]
     pub const fn secure_config(&self) -> P {
         self.config
     }
@@ -376,16 +355,12 @@ impl<P: FormPolicy> FormDecoder<P> {
     fn latched(&self) -> FE {
         FE::_from_u8(self.latched_err).unwrap_or(FE::InvalidPercentEncoding)
     }
-    #[inline(always)]
     fn charge_wire(&mut self, n: usize) -> Result<(), FE> {
         let next = self.total_bytes.saturating_add(n as u64);
-        if next > self.config.config().max_total_bytes {
-            return Err(self.fail(FE::TotalBytesTooLarge));
-        }
+        bail_if!(next > self.config.config().max_total_bytes, self.fail(FE::TotalBytesTooLarge));
         self.total_bytes = next;
         Ok(())
     }
-    #[inline]
     fn validate_decoded(cfg: &FormConfig, cur_len: &mut usize, utf8_buf: &mut [u8; 4], utf8_len: &mut u8, data: &[u8], (is_name, check_nul, check_utf8): (bool, bool, bool)) -> Result<(), FE> {
         let next = cur_len.saturating_add(data.len());
         if next > if is_name { cfg.max_name_bytes } else { cfg.max_value_bytes } {
@@ -398,7 +373,6 @@ impl<P: FormPolicy> FormDecoder<P> {
         *cur_len = next;
         Ok(())
     }
-    #[inline(always)]
     fn emit_checked<'a>(&mut self, data: &'a [u8], consumed: usize, is_name: bool, check_nul: bool, has_non_ascii: bool) -> Result<FS<'a>, FE> {
         let cfg = self.config.config();
         if let Err(e) = Self::validate_decoded(&cfg, &mut self.cur_len, &mut self.utf8_buf, &mut self.utf8_len, data, (is_name, check_nul, has_non_ascii)) {
@@ -406,7 +380,6 @@ impl<P: FormPolicy> FormDecoder<P> {
         }
         Ok(if is_name { FS::Name { data, consumed } } else { FS::Value { data, consumed } })
     }
-    #[inline(always)]
     fn emit_scratch_checked<'a>(&'a mut self, w: usize, consumed: usize, is_name: bool, check_nul: bool, check_utf8: bool) -> Result<FS<'a>, FE> {
         let cfg = self.config.config();
         if let Err(e) = Self::validate_decoded(&cfg, &mut self.cur_len, &mut self.utf8_buf, &mut self.utf8_len, &self.scratch[..w], (is_name, check_nul, check_utf8)) {
@@ -415,7 +388,6 @@ impl<P: FormPolicy> FormDecoder<P> {
         let data = &self.scratch[..w];
         Ok(if is_name { FS::Name { data, consumed } } else { FS::Value { data, consumed } })
     }
-    #[inline(always)]
     fn flush_carry<'a>(&'a mut self, consumed: usize, is_name: bool) -> Result<FS<'a>, FE> {
         let n = self.carry_len as usize;
         self.scratch[..n].copy_from_slice(&self.carry[..n]);
@@ -467,9 +439,7 @@ impl<P: FormPolicy> FormDecoder<P> {
             }
             let b = buf[pos];
             if b == b'&' || (is_name && b == b'=') {
-                if cfg.require_utf8 && self.utf8_len != 0 {
-                    return Err(self.fail(FE::InvalidUtf8));
-                }
+                bail_if!(cfg.require_utf8 && self.utf8_len != 0, self.fail(FE::InvalidUtf8));
                 self.charge_wire(1)?;
                 pos += 1;
                 (self.cur_len, self.utf8_len) = (0, 0);
@@ -578,7 +548,6 @@ impl<P: FormPolicy> FormDecoder<P> {
         }
     }
 }
-#[inline(always)]
 fn find_form_unsafe(s: &[u8]) -> usize {
     let mut i = find_simd_32_16(s, |b| !(((b | 0x20).wrapping_sub(b'a') <= 25) | (b.wrapping_sub(b'0') <= 9) | (b == b'*') | (b == b'-') | (b == b'.') | (b == b'_')));
     while i + 4 <= s.len() && is_form_safe(s[i]) && is_form_safe(s[i + 1]) && is_form_safe(s[i + 2]) && is_form_safe(s[i + 3]) {
@@ -589,7 +558,6 @@ fn find_form_unsafe(s: &[u8]) -> usize {
     }
     i
 }
-#[inline]
 fn encode_component_inner<const CHECK: bool, S: ByteSink + ?Sized>(raw: &[u8], first: usize, reject_nul: bool, require_utf8: bool, other_for_nul: &[u8], out: &mut S) -> Result<(), FE> {
     if first == raw.len() {
         return out.try_extend_from_slice(raw).map_err(FE::from);
@@ -618,9 +586,7 @@ fn encode_component_inner<const CHECK: bool, S: ByteSink + ?Sized>(raw: &[u8], f
                 return Err(FE::NullByte);
             } else if !utf8_ok && b >= 0x80 {
                 if core::str::from_utf8(&raw[i..]).is_err() {
-                    if reject_nul && (find_byte_simd(&raw[i..], 0).is_some() || find_byte_simd(other_for_nul, 0).is_some()) {
-                        return Err(FE::NullByte);
-                    }
+                    bail_if!(reject_nul && (find_byte_simd(&raw[i..], 0).is_some() || find_byte_simd(other_for_nul, 0).is_some()), FE::NullByte);
                     return Err(FE::InvalidUtf8);
                 }
                 utf8_ok = true;
@@ -678,12 +644,10 @@ pub struct FormEncoder<P = ()> {
 }
 impl FormEncoder<()> {
     #[doc = "Creates a new form encoder."]
-    #[inline(always)]
     pub const fn new() -> Self {
         Self::with_policy(())
     }
     #[doc = "Returns the exact WHATWG §5.2 encoded byte length of one field name or value."]
-    #[inline]
     pub const fn encoded_len(raw: &[u8]) -> usize {
         let (mut i, mut len) = (0usize, 0usize);
         while i < raw.len() {
@@ -696,28 +660,23 @@ impl FormEncoder<()> {
 }
 impl<P> FormEncoder<P> {
     #[doc = "Creates a new form encoder enforcing `policy`."]
-    #[inline(always)]
     pub const fn with_policy(policy: P) -> Self {
         Self { fields_written: 0, wire_written: 0, policy }
     }
     #[doc = "Resets the encoder for a new form payload."]
-    #[inline(always)]
     pub fn reset(&mut self) {
         (self.fields_written, self.wire_written) = (0, 0);
     }
     #[doc = "Returns the number of fields written so far."]
-    #[inline(always)]
     pub const fn fields_written(&self) -> usize {
         self.fields_written
     }
     #[doc = "Returns total wire bytes written so far."]
-    #[inline(always)]
     pub const fn wire_written(&self) -> u64 {
         self.wire_written
     }
     #[cfg(feature = "std")]
     #[doc = "Wraps this encoder around `writer` as a streaming [`FormWriter`]."]
-    #[inline(always)]
     pub const fn into_writer<W>(self, writer: W) -> FormWriter<W, Self> {
         FormWriter::new(writer, self)
     }
@@ -748,11 +707,10 @@ impl<P: FormEncodePolicy> FormEncoder<P> {
         }
         FE::SinkOverflow
     }
-    #[inline(always)]
-    fn check_field_limits<const CHECK: bool>(&self, name: &[u8], value: &[u8], cfg: Option<&FormConfig>) -> Result<(bool, usize, u64), FE> {
+    fn check_field_limits(&self, name: &[u8], value: &[u8], cfg: Option<&FormConfig>) -> Result<(bool, usize, u64), FE> {
         let need_amp = self.fields_written > 0;
         let base = usize::from(need_amp) + 1;
-        let rem_budget = if CHECK && let Some(cfg) = cfg {
+        let rem_budget = if let Some(cfg) = cfg {
             bail_if!(self.fields_written >= cfg.max_fields, FE::TooManyFields);
             bail_if!(name.len() > cfg.max_name_bytes, FE::NameTooLong);
             bail_if!(value.len() > cfg.max_value_bytes, FE::ValueTooLong);
@@ -762,7 +720,6 @@ impl<P: FormEncodePolicy> FormEncoder<P> {
         };
         Ok((need_amp, base, rem_budget))
     }
-    #[inline(always)]
     fn copy_raw_field(dst: &mut [u8], need_amp: bool, name: &[u8], value: &[u8]) {
         let mut p = usize::from(need_amp);
         if need_amp {
@@ -773,16 +730,13 @@ impl<P: FormEncodePolicy> FormEncoder<P> {
         dst[p] = b'=';
         dst[p + 1..p + 1 + value.len()].copy_from_slice(value);
     }
-    #[inline(always)]
     fn commit_field(&mut self, written: usize) -> usize {
         self.fields_written += 1;
         self.wire_written = self.wire_written.saturating_add(written as u64);
         written
     }
-    #[inline]
-    fn field_inner<const CHECK: bool, S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], cfg: Option<&FormConfig>, out: &mut S) -> Result<usize, FE> {
-        let (need_amp, base, rem_budget) = self.check_field_limits::<CHECK>(name, value, cfg)?;
-        #[inline]
+    fn field_inner<S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], cfg: Option<&FormConfig>, out: &mut S) -> Result<usize, FE> {
+        let (need_amp, base, rem_budget) = self.check_field_limits(name, value, cfg)?;
         fn write_raw_field<S2: ByteSink + ?Sized>(need_amp: bool, name: &[u8], value: &[u8], total: usize, out: &mut S2) -> Result<(), FE> {
             out.reserve(total);
             if need_amp {
@@ -796,7 +750,7 @@ impl<P: FormEncodePolicy> FormEncoder<P> {
         let ((reject_nul, require_utf8), (nf, vf)) = (cfg.map_or((false, false), |c| (c.reject_nul, c.require_utf8)), (find_form_unsafe(name), find_form_unsafe(value)));
         if nf == name.len() && vf == value.len() {
             let total = base.checked_add(name.len()).and_then(|n| n.checked_add(value.len())).ok_or(FE::SinkOverflow)?;
-            bail_if!(CHECK && (total as u64) > rem_budget, FE::TotalBytesTooLarge);
+            bail_if!(cfg.is_some() && (total as u64) > rem_budget, FE::TotalBytesTooLarge);
             if out.is_unbounded() {
                 write_raw_field(need_amp, name, value, total, out)?;
                 return Ok(self.commit_field(total));
@@ -813,19 +767,24 @@ impl<P: FormEncodePolicy> FormEncoder<P> {
                 return write_raw_field(need_amp, name, value, base + name.len() + value.len(), out);
             }
             let (start, est) = (out.len(), base.saturating_add(name.len()).saturating_add(value.len()).saturating_add((name.len() - nf).saturating_add(value.len() - vf).saturating_mul(2).min(4096)));
-            out.reserve(if CHECK { est.min(rem_budget.min(usize::MAX as u64) as usize) } else { est });
+            out.reserve(if cfg.is_some() { est.min(rem_budget.min(usize::MAX as u64) as usize) } else { est });
             if need_amp {
                 out.try_push(b'&')?;
             }
-            encode_component_inner::<CHECK, _>(name, nf, reject_nul, require_utf8, value, out)?;
-            out.try_push(b'=')?;
-            encode_component_inner::<CHECK, _>(value, vf, reject_nul, require_utf8, b"", out)?;
-            bail_if!(CHECK && ((out.len() - start) as u64) > rem_budget, FE::TotalBytesTooLarge);
+            if cfg.is_some() {
+                encode_component_inner::<true, _>(name, nf, reject_nul, require_utf8, value, out)?;
+                out.try_push(b'=')?;
+                encode_component_inner::<true, _>(value, vf, reject_nul, require_utf8, b"", out)?;
+                bail_if!(((out.len() - start) as u64) > rem_budget, FE::TotalBytesTooLarge);
+            } else {
+                encode_component_inner::<false, _>(name, nf, false, false, value, out)?;
+                out.try_push(b'=')?;
+                encode_component_inner::<false, _>(value, vf, false, false, b"", out)?;
+            }
             Ok(())
         })
         .map_err(|e| {
-            if CHECK
-                && e == FE::SinkOverflow
+            if e == FE::SinkOverflow
                 && let Some(cfg) = cfg
             {
                 Self::overflow_or_budget(name, value, base, cfg, rem_budget)
@@ -836,61 +795,43 @@ impl<P: FormEncodePolicy> FormEncoder<P> {
         Ok(self.commit_field(n))
     }
     #[doc = "Encodes one `(name, value)` pair atomically into `out` per WHATWG URL Standard §5.2, enforcing any configured policy and returning wire bytes written."]
-    #[inline]
     pub fn field<S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], out: &mut S) -> Result<usize, FE> {
-        match self.policy.limits() {
-            Some(cfg) => self.field_inner::<true, _>(name, value, Some(&cfg), out),
-            None => self.field_inner::<false, _>(name, value, None, out),
-        }
+        self.field_inner(name, value, self.policy.limits().as_ref(), out)
     }
     #[cfg(feature = "std")]
-    #[cold]
-    #[inline(never)]
-    fn write_field_encoded_heap<const CHECK: bool, W: std::io::Write>(&mut self, name: &[u8], value: &[u8], cfg: Option<&FormConfig>, writer: &mut W) -> Result<usize, FormWriteError> {
-        let mut buf = alloc::vec::Vec::new();
-        let n = self.field_inner::<CHECK, _>(name, value, cfg, &mut buf)?;
-        writer.write_all(&buf)?;
-        Ok(n)
-    }
-    #[cfg(feature = "std")]
-    #[inline]
-    fn write_field_vectored_inner<const CHECK: bool, W: std::io::Write>(&mut self, name: &[u8], value: &[u8], cfg: Option<&FormConfig>, writer: &mut W) -> Result<usize, FormWriteError> {
-        let (need_amp, base, rem_budget) = self.check_field_limits::<CHECK>(name, value, cfg).map_err(FormWriteError::Form)?;
+    #[doc = "Encodes and writes one `(name, value)` pair directly to `writer` using stack staging or zero-copy vectored [`std::io::IoSlice`] I/O."]
+    pub fn write_field_vectored<W: std::io::Write>(&mut self, name: &[u8], value: &[u8], writer: &mut W) -> Result<usize, FormWriteError> {
+        let cfg = self.policy.limits();
+        let (need_amp, base, rem_budget) = self.check_field_limits(name, value, cfg.as_ref()).map_err(FormWriteError::Form)?;
         let (nf, vf) = (find_form_unsafe(name), find_form_unsafe(value));
         if nf == name.len() && vf == value.len() {
             let total = base.checked_add(name.len()).and_then(|n| n.checked_add(value.len())).ok_or(FormWriteError::Form(FE::SinkOverflow))?;
-            bail_if!(CHECK && (total as u64) > rem_budget, FormWriteError::Form(FE::TotalBytesTooLarge));
+            bail_if!(cfg.is_some() && (total as u64) > rem_budget, FormWriteError::Form(FE::TotalBytesTooLarge));
             if total <= 256 {
                 let mut stack = [0u8; 256];
                 Self::copy_raw_field(&mut stack[..total], need_amp, name, value);
                 writer.write_all(&stack[..total])?;
             } else if need_amp {
-                let iov = [std::io::IoSlice::new(b"&"), std::io::IoSlice::new(name), std::io::IoSlice::new(b"="), std::io::IoSlice::new(value)];
-                crate::io::write_all_io_slices(writer, &iov)?;
+                crate::io::write_all_io_slices(writer, &[std::io::IoSlice::new(b"&"), std::io::IoSlice::new(name), std::io::IoSlice::new(b"="), std::io::IoSlice::new(value)])?;
             } else {
-                let iov = [std::io::IoSlice::new(name), std::io::IoSlice::new(b"="), std::io::IoSlice::new(value)];
-                crate::io::write_all_io_slices(writer, &iov)?;
+                crate::io::write_all_io_slices(writer, &[std::io::IoSlice::new(name), std::io::IoSlice::new(b"="), std::io::IoSlice::new(value)])?;
             }
             return Ok(self.commit_field(total));
         }
         let mut stack = [0u8; 512];
         let mut sink = crate::SliceSink::new(&mut stack);
-        match self.field_inner::<CHECK, _>(name, value, cfg, &mut sink) {
+        match self.field_inner(name, value, cfg.as_ref(), &mut sink) {
             Ok(n) => {
                 writer.write_all(&stack[..n])?;
                 Ok(n)
             }
-            Err(FE::SinkOverflow) => self.write_field_encoded_heap::<CHECK, _>(name, value, cfg, writer),
+            Err(FE::SinkOverflow) => {
+                let mut buf = alloc::vec::Vec::new();
+                let n = self.field_inner(name, value, cfg.as_ref(), &mut buf)?;
+                writer.write_all(&buf)?;
+                Ok(n)
+            }
             Err(e) => Err(FormWriteError::Form(e)),
-        }
-    }
-    #[cfg(feature = "std")]
-    #[doc = "Encodes and writes one `(name, value)` pair directly to `writer` using stack staging or zero-copy vectored [`std::io::IoSlice`] I/O."]
-    #[inline]
-    pub fn write_field_vectored<W: std::io::Write>(&mut self, name: &[u8], value: &[u8], writer: &mut W) -> Result<usize, FormWriteError> {
-        match self.policy.limits() {
-            Some(cfg) => self.write_field_vectored_inner::<true, _>(name, value, Some(&cfg), writer),
-            None => self.write_field_vectored_inner::<false, _>(name, value, None, writer),
         }
     }
 }
@@ -906,7 +847,6 @@ pub trait FormStreamEncoder {
     fn reset(&mut self);
     #[cfg(feature = "std")]
     #[doc = "Encodes and writes one `(name, value)` pair directly to `writer` using stack staging or zero-copy vectored [`std::io::IoSlice`] I/O."]
-    #[inline]
     fn write_field_vectored<W: std::io::Write>(&mut self, name: &[u8], value: &[u8], writer: &mut W) -> Result<usize, FormWriteError> {
         let mut stack = [0u8; 512];
         let mut sink = crate::SliceSink::new(&mut stack);
@@ -930,16 +870,11 @@ pub trait FormStreamEncoder {
 macro_rules! impl_form_stream_encoder {
     (impl $(<$($g:ident $(: $b:path)?),*>)? for $ty:ty => |$s:ident| $target:expr) => {
         impl $(<$($g $(: $b)?),*>)? $crate::form::FormStreamEncoder for $ty {
-            #[inline(always)]
             fn field<S: $crate::ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], out: &mut S) -> Result<usize, $crate::form::FormError> { let $s = self; $target.field(name, value, out) }
-            #[inline(always)]
             fn fields_written(&self) -> usize { let $s = self; $target.fields_written() }
-            #[inline(always)]
             fn wire_written(&self) -> u64 { let $s = self; $target.wire_written() }
-            #[inline(always)]
             fn reset(&mut self) { let $s = self; $target.reset() }
             #[cfg(feature = "std")]
-            #[inline(always)]
             fn write_field_vectored<W: std::io::Write>(&mut self, name: &[u8], value: &[u8], writer: &mut W) -> Result<usize, $crate::form::FormWriteError> {
                 let $s = self;
                 $target.write_field_vectored(name, value, writer)
@@ -960,19 +895,15 @@ pub trait FormStreamDecoder {
     fn is_done(&self) -> bool;
 }
 impl<P: FormPolicy> FormStreamDecoder for FormDecoder<P> {
-    #[inline]
     fn step<'a>(&'a mut self, buf: &'a [u8]) -> Result<FormStep<'a>, FE> {
         FormDecoder::step(self, buf)
     }
-    #[inline]
     fn finish(&mut self) -> Result<FormStep<'_>, FE> {
         FormDecoder::finish(self)
     }
-    #[inline(always)]
     fn config(&self) -> FormConfig {
         FormDecoder::config(self)
     }
-    #[inline(always)]
     fn is_done(&self) -> bool {
         FormDecoder::is_done(self)
     }
@@ -1033,14 +964,12 @@ impl<W, E> FormWriter<W, E> {
 #[cfg(feature = "std")]
 impl<W: std::io::Write, E: FormStreamEncoder> FormWriter<W, E> {
     #[doc = "Encodes and writes one `(name, value)` pair to the underlying writer using stack staging or zero-copy vectored [`std::io::IoSlice`] I/O, returning wire bytes written."]
-    #[inline]
     pub fn field(&mut self, name: &[u8], value: &[u8]) -> Result<usize, FormWriteError> {
         self.encoder.write_field_vectored(name, value, self.io.get_mut())
     }
     #[doc = "Encodes and writes an iterator of `(name, value)` pairs, returning total wire bytes written."]
-    #[inline]
     pub fn fields<'a>(&mut self, iter: impl IntoIterator<Item = (&'a [u8], &'a [u8])>) -> Result<usize, FormWriteError> {
-        self.io.run_stack_sink::<512, _, _, _>(|s| {
+        self.io.run_sink(|s| {
             let mut total = 0usize;
             for (n, v) in iter {
                 total = total.saturating_add(self.encoder.field(n, v, s)?);
@@ -1049,17 +978,14 @@ impl<W: std::io::Write, E: FormStreamEncoder> FormWriter<W, E> {
         })
     }
     #[doc = "Flushes the underlying writer."]
-    #[inline]
     pub fn flush(&mut self) -> Result<(), FormWriteError> {
         self.io.flush()
     }
     #[doc = "Returns the number of fields written so far."]
-    #[inline(always)]
     pub fn fields_written(&self) -> usize {
         self.encoder.fields_written()
     }
     #[doc = "Returns total wire bytes written so far."]
-    #[inline(always)]
     pub fn wire_written(&self) -> u64 {
         self.encoder.wire_written()
     }
@@ -1079,7 +1005,6 @@ impl<R, D, const BUF: usize> FormReader<R, D, BUF> {
 }
 #[cfg(feature = "std")]
 impl<R: std::io::Read, D: FormStreamDecoder, const BUF: usize> FormReader<R, D, BUF> {
-    #[inline]
     fn refill(&mut self) -> Result<bool, FormReadError> {
         self.io.refill(BUF.max(64), FormReadError::Io, || FormReadError::Form(FE::TotalBytesTooLarge))
     }
@@ -1145,7 +1070,6 @@ impl<R: std::io::Read, D: FormStreamDecoder, const BUF: usize> FormReader<R, D, 
 #[cfg(feature = "std")]
 impl<R: std::io::Read, D: FormStreamDecoder, const BUF: usize> core::iter::Iterator for FormReader<R, D, BUF> {
     type Item = Result<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>), FormReadError>;
-    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         self.next_field().transpose()
     }

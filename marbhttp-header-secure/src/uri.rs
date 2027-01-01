@@ -22,6 +22,138 @@ const fn is_unres(b: u8) -> bool {
     matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=')
 }
 #[inline(always)]
+fn bad_host(c: &[u8; 16]) -> [u8; 16] {
+    crate::map_bytes(c, |b| (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'0').saturating_sub(9)).min(b.wrapping_sub(b'-').saturating_sub(1)))
+}
+#[inline(always)]
+fn nonzero_mask_16(a: [u8; 16]) -> u16 {
+    let mut m = 0u16;
+    for (i, &b) in a.iter().enumerate() {
+        m |= u16::from(b != 0) << i;
+    }
+    m
+}
+#[inline(always)]
+const fn swar_bad_pchar4(w: u32) -> u32 {
+    (w | (swar_out4(w | 0x2020_2020, b'a', b'z') & (swar_out4(w, 0x26, 0x3f) | _swar::word_has_mask4(w | 0x0202_0202, b'>')) & !_swar::word_has_mask4(w, b'_'))) & 0x8080_8080
+}
+#[inline]
+fn parse_port_opt(p: &[u8]) -> Option<Option<u16>> {
+    if p.is_empty() {
+        Some(None)
+    } else {
+        parse_port_u16(p).map(Some)
+    }
+}
+#[inline(always)]
+fn pchar_in_buf(buf: &[u8], off: usize, len: usize, br: bool) -> bool {
+    let s = &buf[off..off + len];
+    crate::ret_if!(len >= 16 && scan_all_16(s, bad_pchar), true);
+    pchar_scan::<false, false>(buf, off, len, br).is_some()
+}
+#[inline(always)]
+pub(crate) fn scheme_valid(s: &[u8]) -> bool {
+    s == b"https" || s == b"http" || (s.first().is_some_and(u8::is_ascii_alphabetic) && s.iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')))
+}
+#[inline(always)]
+fn find_port_colon(h: &[u8]) -> Option<usize> {
+    if h.first() == Some(&b'[') {
+        h.iter().position(|&b| b == b']').and_then(|c| (h.get(c + 1) == Some(&b':')).then_some(c + 1))
+    } else {
+        h.iter().position(|&b| b == b':')
+    }
+}
+#[cold]
+#[inline(never)]
+fn parse_pq_slow(buf: &[u8], off: usize, len: usize, base_off: u32, br: bool) -> Result<PathAndQuery, SecureError> {
+    let q = pchar_scan::<true, false>(buf, off, len, br).ok_or(SecureError::MalformedRequestTarget)?;
+    Ok(_make_pq(base_off, len, q))
+}
+#[inline]
+fn parse_pq_inner(buf: &[u8], off: usize, len: usize, base_off: u32, br: bool) -> Result<PathAndQuery, SecureError> {
+    if let Some(pq) = scan_pq_fast(&buf[off..off + len], base_off) {
+        return Ok(pq);
+    }
+    parse_pq_slow(buf, off, len, base_off, br)
+}
+#[cold]
+#[inline(never)]
+fn parse_abs_host_fallback(ps: &[u8], a_start: usize) -> Result<(usize, Option<u16>, HostKind, usize), SecureError> {
+    let end = a_start + find_auth_end_swar(&ps[a_start..]);
+    let (hl, p, k) = parse_host_parts(&ps[a_start..end]).ok_or(SecureError::MalformedRequestTarget)?;
+    Ok((hl, p, k, end))
+}
+#[inline(always)]
+fn is_dot_seg_sep<const STOP_QF: bool>(b: Option<&u8>) -> bool {
+    match b {
+        None | Some(b'/') => true,
+        Some(b'?' | b'#') => STOP_QF,
+        _ => false,
+    }
+}
+#[inline(always)]
+fn is_dot_segment_at_with<const STOP_QF: bool>(p: &[u8], d: usize) -> bool {
+    is_dot_seg_sep::<STOP_QF>(p.get(d + 1)) || (p.get(d + 1) == Some(&b'.') && is_dot_seg_sep::<STOP_QF>(p.get(d + 2)))
+}
+#[inline(always)]
+fn decoded_to_slice<'a, E>(input: &'a [u8], buf: &'a mut [u8], f: impl FnOnce(&'a [u8], &mut SliceSink<'a>) -> Result<Decoded<'a>, E>) -> Result<&'a [u8], E> {
+    let mut sink = SliceSink::new(buf);
+    match f(input, &mut sink)? {
+        Decoded::Borrowed(s) => Ok(s),
+        Decoded::Written(_) => Ok(sink.into_written()),
+    }
+}
+#[cold]
+#[inline(never)]
+fn find_first_encode_unsafe_from(input: &[u8], set: EncodeSet, mut i: usize) -> Option<usize> {
+    while i < input.len() {
+        crate::ret_if!(!is_encode_safe(input[i], set), Some(i));
+        i += 1;
+    }
+    None
+}
+#[inline(always)]
+fn write_opt_port<S: ByteSink + ?Sized>(port: Option<u16>, out: &mut S) -> Result<(), SinkOverflow> {
+    if let Some(p) = port {
+        out.try_push(b':')?;
+        crate::write_u64_sink(p as u64, out)?;
+    }
+    Ok(())
+}
+#[cold]
+#[inline(never)]
+fn classify_build_err(s: &[u8], err: UriBuildError) -> UriBuildError {
+    if has_ctl_or_frag(s) {
+        UriBuildError::InvalidControlByte
+    } else {
+        err
+    }
+}
+#[cold]
+#[inline(never)]
+fn invalid_ref_or_nul(tail: &[u8]) -> UriResolveError {
+    if crate::_swar::find_byte_swar(tail, 0).is_some() {
+        UriResolveError::EmbeddedNul
+    } else {
+        UriResolveError::InvalidReference
+    }
+}
+#[inline(always)]
+fn pair_byte(a: &[u8], b: &[u8], i: usize) -> u8 {
+    if i < a.len() {
+        a[i]
+    } else {
+        b[i - a.len()]
+    }
+}
+#[inline(always)]
+fn map_decoded<'a>(res: Result<Decoded<'a>, UriNormalizeError>, out: &'a [u8]) -> Result<NormalizedPath<'a>, PathNormError> {
+    match res.map_err(PathNormError::from)? {
+        Decoded::Borrowed(s) => Ok(NormalizedPath::Borrowed(s)),
+        Decoded::Written(n) => Ok(NormalizedPath::Normalized(&out[..n])),
+    }
+}
+#[inline(always)]
 const fn swar_bad_host8(w: u64) -> u64 {
     (w | (swar_out8(w | _swar::LOWER, b'a', b'z') & swar_out8(w, b'0', b'9') & swar_out8(w, b'-', b'.'))) & 0x8080_8080_8080_8080
 }
@@ -34,28 +166,6 @@ pub(crate) const fn swar_bad_path_fast4(w: u32) -> u32 {
     (w | (swar_out4(w | 0x2020_2020, b'a', b'z') & swar_out4(w, b'-', b'9'))) & 0x8080_8080
 }
 #[inline(always)]
-fn bad_host(c: &[u8; 16]) -> [u8; 16] {
-    crate::map_bytes(c, |b| (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'0').saturating_sub(9)).min(b.wrapping_sub(b'-').saturating_sub(1)))
-}
-#[inline(always)]
-fn nonzero_mask_16(a: [u8; 16]) -> u16 {
-    let mut m = 0u16;
-    for (i, &b) in a.iter().enumerate() {
-        m |= u16::from(b != 0) << i;
-    }
-    m
-}
-#[doc = "Returns a SWAR bitmask for non-fast-pchar bytes in an 8-byte word."]
-#[doc(hidden)]
-#[inline(always)]
-pub const fn _swar_bad_pchar8(w: u64) -> u64 {
-    (w | (swar_out8(w | _swar::LOWER, b'a', b'z') & (swar_out8(w, 0x26, 0x3f) | _swar::word_has_mask(w | 0x0202_0202_0202_0202, b'>')) & !_swar::word_has_mask(w, b'_'))) & 0x8080_8080_8080_8080
-}
-#[inline(always)]
-const fn swar_bad_pchar4(w: u32) -> u32 {
-    (w | (swar_out4(w | 0x2020_2020, b'a', b'z') & (swar_out4(w, 0x26, 0x3f) | _swar::word_has_mask4(w | 0x0202_0202, b'>')) & !_swar::word_has_mask4(w, b'_'))) & 0x8080_8080
-}
-#[inline(always)]
 fn bad_pchar_byte(b: u8) -> u8 {
     (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(0x26).saturating_sub(25) | if (b | 2) == b'>' { 0xff } else { 0 }).min(b ^ b'_')
 }
@@ -64,41 +174,163 @@ pub(crate) fn bad_pchar(c: &[u8; 16]) -> [u8; 16] {
     crate::map_bytes(c, bad_pchar_byte)
 }
 #[inline(always)]
+pub(crate) fn parse_port_u16(p: &[u8]) -> Option<u16> {
+    (!p.is_empty() && p.len() <= 5).then(|| parse_cl_le19(p).filter(|&n| n <= 65_535).map(|n| n as u16)).flatten()
+}
+#[inline(always)]
+fn hex2_ok(s: &[u8], i: usize) -> bool {
+    s.get(i + 1..i + 3).is_some_and(|x| (HEX_LUT_STATIC[x[0] as usize] | HEX_LUT_STATIC[x[1] as usize]) != 0xFF)
+}
+#[inline(always)]
+fn scan_ipv4_end(s: &[u8], start: usize) -> Option<usize> {
+    parse_ipv4_prefix(s, start).map(|(_, end)| end)
+}
+#[inline]
+pub(crate) fn pchar_valid(pq: &[u8], br: bool) -> bool {
+    pchar_in_buf(pq, 0, pq.len(), br)
+}
+#[inline]
+pub(crate) fn has_non_empty_port(auth: &[u8]) -> bool {
+    find_port_colon(auth).is_some_and(|c| c + 1 < auth.len())
+}
+fn split_auth_port(h: &[u8]) -> (&[u8], Option<u16>) {
+    match find_port_colon(h) {
+        Some(c) if c > 0 => (&h[..c], parse_port_opt(&h[c + 1..]).flatten()),
+        _ => (h, None),
+    }
+}
+#[inline(always)]
+fn find_q_word(w: u64, off: usize) -> Option<usize> {
+    let m = _swar::word_has_mask(w, b'?');
+    (m != 0).then(|| off + ((m.trailing_zeros() >> 3) as usize))
+}
+#[cold]
+#[inline(never)]
+fn scan_pchar_16_cold(s: &[u8]) -> bool {
+    scan_all_16(s, bad_pchar)
+}
+#[cold]
+#[inline(never)]
+pub(crate) fn origin_target_fallback(buf: &[u8], off: usize, len: usize, br: bool) -> bool {
+    origin_target_valid(buf, off, len, br)
+}
+#[inline(always)]
+pub(crate) fn origin_target_valid(buf: &[u8], off: usize, len: usize, br: bool) -> bool {
+    len == 1 || (buf[off + 1] != b'/' && pchar_in_buf(buf, off, len, br))
+}
+#[inline(always)]
+const fn movemask8(m: u64) -> u32 {
+    ((m.wrapping_mul(0x0002_0408_1020_4081) >> 56) & 0xFF) as u32
+}
+#[inline(never)]
+fn parse_ipv4_prefix_fast(ps: &[u8], a_start: usize) -> Option<usize> {
+    scan_ipv4_end(ps, a_start).filter(|&i| i == ps.len() || matches!(ps[i], b':' | b'/' | b'?')).map(|i| i - a_start)
+}
+#[inline(always)]
+fn is_dot_segment_at(p: &[u8], d: usize) -> bool {
+    is_dot_segment_at_with::<false>(p, d)
+}
+#[inline(always)]
+fn scan_pct_or_nul_swar(input: &[u8]) -> Result<Option<usize>, UriNormalizeError> {
+    Ok(scan_path_swar::<false, false, false>(input, false)?.0)
+}
+#[inline(always)]
+fn scan_form_dirty_swar(input: &[u8]) -> Result<Option<usize>, UriNormalizeError> {
+    Ok(scan_path_swar::<false, false, true>(input, false)?.0)
+}
+#[inline(always)]
+fn is_encode_safe(b: u8, set: EncodeSet) -> bool {
+    is_encode_safe_flags(b, CHAR_FLAGS[b as usize], set)
+}
+#[inline(always)]
+const fn is_encode_safe_const(b: u8, set: EncodeSet) -> bool {
+    is_encode_safe_flags(b, crate::CHAR_FLAGS_CONST[b as usize], set)
+}
+#[inline]
+pub(crate) fn parse_authority_no_empty_port(s: &[u8]) -> Option<Authority> {
+    (!s.is_empty() && s.last() != Some(&b':')).then(|| parse_authority_bytes(s).ok()).flatten()
+}
+#[inline(always)]
+fn has_ctl_or_frag(s: &[u8]) -> bool {
+    s.iter().any(|&b| b < 0x20 || b == 0x7F || b == b'#')
+}
+#[inline]
+fn path_no_query_valid(path: &[u8]) -> bool {
+    pchar_scan::<true, false>(path, 0, path.len(), false) == Some(None)
+}
+#[inline]
+fn validate_build_path(path: &[u8]) -> Result<(), UriBuildError> {
+    crate::bail_if!(!path_no_query_valid(path), classify_build_err(path, UriBuildError::InvalidPath));
+    Ok(())
+}
+#[inline]
+fn validate_build_query(query: &[u8]) -> Result<(), UriBuildError> {
+    crate::bail_if!(!pchar_valid(query, false), classify_build_err(query, UriBuildError::InvalidQuery));
+    Ok(())
+}
+#[inline(always)]
+fn is_dot_segment_in_ref(s: &[u8], d: usize) -> bool {
+    (d == 0 || s[d - 1] == b'/') && is_dot_segment_at_with::<true>(s, d)
+}
+#[inline(always)]
+fn pchar_step(pq: &[u8], i: usize, br: bool) -> usize {
+    match CHAR_FLAGS[pq[i] as usize] & CF_PCHAR_MASK {
+        1 => 1,
+        2 if br => 1,
+        3 if hex2_ok(pq, i) => 3,
+        _ => 0,
+    }
+}
+#[inline(always)]
+fn pick_q(q0: u64, q1: impl FnOnce() -> u64, off1: usize, shift: u32) -> Option<usize> {
+    if q0 != 0 {
+        Some((q0.trailing_zeros() >> shift) as usize)
+    } else {
+        let m = q1();
+        (m != 0).then(|| off1 + ((m.trailing_zeros() >> shift) as usize))
+    }
+}
+#[inline(always)]
+const fn swar_bad_unreserved8(w: u64) -> u64 {
+    (w | (swar_out8(w | _swar::LOWER, b'a', b'z') & swar_out8(w, b'0', b'9') & swar_out8(w, b'-', b'.') & !_swar::word_has_mask(w, b'_') & !_swar::word_has_mask(w, b'~'))) & 0x8080_8080_8080_8080
+}
+#[cold]
+#[inline(never)]
+fn encode_percent_slow<const REJECT_CTL: bool, E: From<SinkOverflow>>(input: &[u8], set: EncodeSet, first: usize, ctl_err: E, out: &mut dyn ByteSink) -> Result<usize, E> {
+    if out.is_unbounded() {
+        out.reserve(input.len().saturating_add(16));
+    }
+    write_atomic(out, |o| crate::sink::write_percent_encoded_from::<REJECT_CTL, _>(input, first, o, set.safe_fn(), ctl_err))
+}
+#[inline(always)]
+fn check_ref_bytes(s: &[u8]) -> Result<(), UriResolveError> {
+    crate::ret_if!(crate::is_all_vchar_sp(s), Ok(()));
+    for &b in s {
+        bail_if!(b == 0, UriResolveError::EmbeddedNul);
+        bail_if!(b < 0x20 || b == 0x7F, UriResolveError::InvalidReference);
+    }
+    Ok(())
+}
+#[doc = "Returns a SWAR bitmask for non-fast-pchar bytes in an 8-byte word."]
+#[doc(hidden)]
+#[inline(always)]
+pub const fn _swar_bad_pchar8(w: u64) -> u64 {
+    (w | (swar_out8(w | _swar::LOWER, b'a', b'z') & (swar_out8(w, 0x26, 0x3f) | _swar::word_has_mask(w | 0x0202_0202_0202_0202, b'>')) & !_swar::word_has_mask(w, b'_'))) & 0x8080_8080_8080_8080
+}
+#[inline(always)]
 fn ipv6_struct_valid(colon_mask: u64, n: usize) -> bool {
     let double = colon_mask & (colon_mask >> 1);
-    if (double & (double >> 1)) != 0 || (double & double.wrapping_sub(1)) != 0 {
-        return false;
-    }
-    if ((colon_mask & 1) != 0 && (colon_mask & 2) == 0) || (((colon_mask >> (n - 1)) & 1) != 0 && ((colon_mask >> (n - 2)) & 1) == 0) {
-        return false;
-    }
+    crate::ret_if!((double & (double >> 1)) != 0 || (double & double.wrapping_sub(1)) != 0, false);
+    crate::ret_if!(((colon_mask & 1) != 0 && (colon_mask & 2) == 0) || (((colon_mask >> (n - 1)) & 1) != 0 && ((colon_mask >> (n - 2)) & 1) == 0), false);
     let non_colon = (!colon_mask) & ((1u64 << n) - 1);
     let g2 = non_colon & (non_colon >> 1);
-    if (g2 & (g2 >> 2) & (non_colon >> 4)) != 0 {
-        return false;
-    }
+    crate::ret_if!((g2 & (g2 >> 2) & (non_colon >> 4)) != 0, false);
     let groups = (non_colon & !(non_colon << 1)).count_ones();
     if double == 0 {
         groups == 8
     } else {
         groups <= 7
     }
-}
-#[inline(always)]
-pub(crate) fn parse_port_u16(p: &[u8]) -> Option<u16> {
-    (!p.is_empty() && p.len() <= 5).then(|| parse_cl_le19(p).filter(|&n| n <= 65_535).map(|n| n as u16)).flatten()
-}
-#[inline]
-fn parse_port_opt(p: &[u8]) -> Option<Option<u16>> {
-    if p.is_empty() {
-        Some(None)
-    } else {
-        parse_port_u16(p).map(Some)
-    }
-}
-#[inline(always)]
-fn hex2_ok(s: &[u8], i: usize) -> bool {
-    s.get(i + 1..i + 3).is_some_and(|x| (HEX_LUT_STATIC[x[0] as usize] | HEX_LUT_STATIC[x[1] as usize]) != 0xFF)
 }
 #[inline(always)]
 fn hex2_non_ctl(s: &[u8], i: usize) -> bool {
@@ -113,51 +345,33 @@ fn hex2_non_ctl(s: &[u8], i: usize) -> bool {
 #[inline]
 fn parse_v4_oct_val<const LAST: bool>(s: &[u8], i: usize) -> Option<(u8, usize)> {
     let (l, d0) = (s.len(), s.get(i)?.wrapping_sub(b'0'));
-    if d0 > 9 {
-        return None;
-    }
+    crate::ret_if!(d0 > 9, None);
     let j = i + 1;
-    if d0 == 0 || j >= l || s[j] == b'.' {
-        return Some((d0, j));
-    }
+    crate::ret_if!(d0 == 0 || j >= l || s[j] == b'.', Some((d0, j)));
     let d1 = s[j].wrapping_sub(b'0');
-    if d1 > 9 {
-        return LAST.then_some((d0, j));
-    }
+    crate::ret_if!(d1 > 9, LAST.then_some((d0, j)));
     let k = j + 1;
     let v2 = d0 * 10 + d1;
-    if k >= l || s[k] == b'.' {
-        return Some((v2, k));
-    }
+    crate::ret_if!(k >= l || s[k] == b'.', Some((v2, k)));
     let d2 = s[k].wrapping_sub(b'0');
-    if d2 > 9 {
-        return LAST.then_some((v2, k));
-    }
+    crate::ret_if!(d2 > 9, LAST.then_some((v2, k)));
     let v3 = (v2 as u32) * 10 + (d2 as u32);
     (v3 <= 255).then_some((v3 as u8, k + 1))
 }
 #[inline(always)]
 pub(crate) fn parse_ipv4_prefix(s: &[u8], start: usize) -> Option<([u8; 4], usize)> {
     let (l, mut i) = (s.len(), start);
-    if l - i < 7 {
-        return None;
-    }
+    crate::ret_if!(l - i < 7, None);
     let mut octets = [0u8; 4];
     for slot in &mut octets[..3] {
         let (v, next) = parse_v4_oct_val::<false>(s, i)?;
-        if next >= l || s[next] != b'.' {
-            return None;
-        }
+        crate::ret_if!(next >= l || s[next] != b'.', None);
         *slot = v;
         i = next + 1;
     }
     let (v, end) = parse_v4_oct_val::<true>(s, i)?;
     octets[3] = v;
     Some((octets, end))
-}
-#[inline(always)]
-fn scan_ipv4_end(s: &[u8], start: usize) -> Option<usize> {
-    parse_ipv4_prefix(s, start).map(|(_, end)| end)
 }
 /// Validates a canonical dotted-quad IPv4 literal (`0.0.0.0`..`255.255.255.255`, no leading zeros).
 #[doc(hidden)]
@@ -172,9 +386,7 @@ pub fn _parse_port_tail(v: &[u8], i: usize, allow_tail: bool) -> Option<(Option<
     let rest = &v[i..];
     if allow_tail && rest.len() >= 5 && (rest[4] == b'/' || rest[4] == b'?') {
         let d = read_le_u32(rest, 0).wrapping_sub(0x3030_3030);
-        if ((d | d.wrapping_add(0x0606_0606)) & 0xF0F0_F0F0) == 0 {
-            return Some((Some(((d & 0xff) * 1000 + ((d >> 8) & 0xff) * 100 + ((d >> 16) & 0xff) * 10 + (d >> 24)) as u16), i + 4));
-        }
+        crate::ret_if!(((d | d.wrapping_add(0x0606_0606)) & 0xF0F0_F0F0) == 0, Some((Some(((d & 0xff) * 1000 + ((d >> 8) & 0xff) * 100 + ((d >> 16) & 0xff) * 10 + (d >> 24)) as u16), i + 4)));
     }
     let (lim, mut n, mut p) = (rest.len().min(5), 0usize, 0u32);
     while n < lim {
@@ -186,9 +398,7 @@ pub fn _parse_port_tail(v: &[u8], i: usize, allow_tail: bool) -> Option<(Option<
         }
     }
     let end = i + n;
-    if end < v.len() && !(allow_tail && (v[end] == b'/' || v[end] == b'?')) {
-        return None;
-    }
+    crate::ret_if!(end < v.len() && !(allow_tail && (v[end] == b'/' || v[end] == b'?')), None);
     if n == 0 {
         Some((None, end))
     } else if p > 65_535 {
@@ -210,8 +420,15 @@ fn parse_bracketed_ipv6_slow(v: &[u8], start: usize) -> Option<usize> {
     is_bare_ipv6(&v[s_off..s_off + rel]).then_some(s_off + rel)
 }
 #[inline(always)]
-fn bad_hex_col(c: &[u8; 16]) -> [u8; 16] {
-    crate::map_bytes(c, |b| (b | 0x20).wrapping_sub(b'a').saturating_sub(5).min(b.wrapping_sub(b'0').saturating_sub(10)))
+const fn swar_bad_hex_col8(w: u64) -> u64 {
+    const L: u64 = 0x0101_0101_0101_0101;
+    const H: u64 = 0x8080_8080_8080_8080;
+    const M7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    let d = w ^ 0x3030_3030_3030_3030;
+    let non_dig = (d | (d & M7).wrapping_add(0x7676_7676_7676_7676)) & H;
+    let a = (w | 0x2020_2020_2020_2020) ^ 0x6060_6060_6060_6060;
+    let non_hex = (a | (a & M7).wrapping_add(0x7979_7979_7979_7979) | (a.wrapping_sub(L) & !a)) & H;
+    non_dig & non_hex & !_swar::word_has_mask(w, b':') & H
 }
 #[cold]
 #[inline(never)]
@@ -219,17 +436,10 @@ fn parse_bracketed_ipv6_long(v: &[u8], start: usize) -> Option<usize> {
     let s_off = start + 1;
     let max_end = v.len().min(s_off + 40);
     let (mut i, mut colon_mask) = (s_off, 0u64);
-    const L: u64 = 0x0101_0101_0101_0101;
-    const H: u64 = 0x8080_8080_8080_8080;
-    const M7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
     while i + 8 <= max_end {
         let w = read_le_u64(v, i);
-        let d = w ^ 0x3030_3030_3030_3030;
-        let non_dig = (d | (d & M7).wrapping_add(0x7676_7676_7676_7676)) & H;
-        let a = (w | 0x2020_2020_2020_2020) ^ 0x6060_6060_6060_6060;
-        let non_hex = (a | (a & M7).wrapping_add(0x7979_7979_7979_7979) | (a.wrapping_sub(L) & !a)) & H;
         let col_z = _swar::word_has_mask(w, b':');
-        let bad = non_dig & non_hex & !col_z & H;
+        let bad = swar_bad_hex_col8(w);
         let col_bits = ((col_z >> 7).wrapping_mul(0x0102_0408_1020_4080) >> 56) & 0xFF;
         let shift = i - s_off;
         if bad != 0 {
@@ -267,20 +477,18 @@ fn parse_bracketed_ipv6_long(v: &[u8], start: usize) -> Option<usize> {
 fn parse_bracketed_ipv6_end(v: &[u8], start: usize) -> Option<usize> {
     let s_off = start + 1;
     if v.len() - s_off >= 16 {
-        let c = chunk16(v, s_off);
-        let rb = byte_mask_16(c, b']');
-        if rb != 0 {
-            let n = rb.trailing_zeros() as usize;
-            if n < 2 {
-                return None;
-            }
-            let mask = (1u16 << n) - 1;
-            let bad = nonzero_mask_16(bad_hex_col(c)) & mask;
-            if bad == 0 {
-                let col = byte_mask_16(c, b':') & mask;
-                return ipv6_struct_valid(u64::from(col), n).then_some(s_off + n);
-            }
-            return if v[s_off + bad.trailing_zeros() as usize] == b'.' { parse_bracketed_ipv6_slow(v, start) } else { None };
+        let (w0, w1) = (read_le_u64(v, s_off), read_le_u64(v, s_off + 8));
+        let (b0, b1) = (swar_bad_hex_col8(w0), swar_bad_hex_col8(w1));
+        if (b0 | b1) != 0 {
+            let n = if b0 != 0 { (b0.trailing_zeros() >> 3) as usize } else { 8 + (b1.trailing_zeros() >> 3) as usize };
+            return match v[s_off + n] {
+                b']' if n >= 2 => {
+                    let col = (movemask8(_swar::word_has_mask(w0, b':')) | (movemask8(_swar::word_has_mask(w1, b':')) << 8)) & ((1u32 << n) - 1);
+                    ipv6_struct_valid(u64::from(col), n).then_some(s_off + n)
+                }
+                b'.' => parse_bracketed_ipv6_slow(v, start),
+                _ => None,
+            };
         }
     }
     parse_bracketed_ipv6_long(v, start)
@@ -305,22 +513,16 @@ fn host_fast_long(s: &[u8]) -> bool {
     loop {
         let c = chunk16(s, i);
         let dots = byte_mask_16(c, b'.');
-        if u128::from_ne_bytes(bad_host(c)) != 0 || ((dots & (dots >> 1)) | (ph & (dots & 1))) != 0 {
-            return false;
-        }
+        crate::ret_if!(u128::from_ne_bytes(bad_host(c)) != 0 || ((dots & (dots >> 1)) | (ph & (dots & 1))) != 0, false);
         let nd = dots & (u16::MAX << (pe - i));
         if nd != 0 {
-            if (i + nd.trailing_zeros() as usize) - ls > 63 {
-                return false;
-            }
+            crate::ret_if!((i + nd.trailing_zeros() as usize) - ls > 63, false);
             ls = i + 16 - nd.leading_zeros() as usize;
         } else if i + 16 - ls > 63 {
             return false;
         }
         pe = i + 16;
-        if pe == sl {
-            break;
-        }
+        crate::brk_if!(pe == sl);
         (ph, i) = if i + 32 <= sl { (dots >> 15, i + 16) } else { (0, sl - 16) };
     }
     !s[ls].is_ascii_digit()
@@ -329,16 +531,12 @@ fn host_fast_long(s: &[u8]) -> bool {
 fn host_fast_ok(v: &[u8]) -> bool {
     let s = v.strip_suffix(b".").unwrap_or(v);
     let sl = s.len();
-    if sl == 0 || v.len() > 255 || s[0] == b'.' || s[sl - 1] == b'.' {
-        return false;
-    }
+    crate::ret_if!(sl == 0 || v.len() > 255 || s[0] == b'.' || s[sl - 1] == b'.', false);
     let ls = if sl < 8 {
         let (mut pd, mut ls) = (false, 0);
         for (i, &b) in s.iter().enumerate() {
             if b == b'.' {
-                if pd {
-                    return false;
-                }
+                crate::ret_if!(pd, false);
                 (pd, ls) = (true, i + 1);
             } else if b.is_ascii_alphanumeric() || b == b'-' {
                 pd = false;
@@ -349,13 +547,9 @@ fn host_fast_ok(v: &[u8]) -> bool {
         ls
     } else if sl < 16 {
         let (w0, w1) = (read_le_u64(s, 0), read_le_u64(s, sl - 8));
-        if (swar_bad_host8(w0) | swar_bad_host8(w1)) != 0 {
-            return false;
-        }
+        crate::ret_if!((swar_bad_host8(w0) | swar_bad_host8(w1)) != 0, false);
         let (d0, d1) = (_swar::word_has_mask(w0, b'.'), _swar::word_has_mask(w1, b'.'));
-        if ((d0 & (d0 >> 8)) | (d1 & (d1 >> 8))) != 0 {
-            return false;
-        }
+        crate::ret_if!(((d0 & (d0 >> 8)) | (d1 & (d1 >> 8))) != 0, false);
         if d1 != 0 {
             sl - (d1.leading_zeros() as usize >> 3)
         } else if d0 != 0 {
@@ -365,9 +559,7 @@ fn host_fast_ok(v: &[u8]) -> bool {
         }
     } else if sl <= 32 {
         let (c0, c1) = (chunk16(s, 0), chunk16(s, sl - 16));
-        if crate::is_nonzero16(crate::or16(bad_host(c0), bad_host(c1))) {
-            return false;
-        }
+        crate::ret_if!(crate::is_nonzero16(crate::or16(bad_host(c0), bad_host(c1))), false);
         let (d0, d1) = (byte_mask_16(c0, b'.'), byte_mask_16(c1, b'.'));
         if ((d0 & (d0 >> 1)) | (d1 & (d1 >> 1)) | if sl == 32 { (d0 >> 15) & (d1 & 1) } else { 0 }) != 0 {
             return false;
@@ -402,9 +594,7 @@ pub fn _split_digit_end_port(value: &[u8]) -> Option<(&[u8], Option<u16>)> {
         i -= 1;
         let c = value[i];
         if c == b':' {
-            if i == 0 {
-                return None;
-            }
+            crate::ret_if!(i == 0, None);
             let tail = &value[i + 1..];
             let p = match tail.len() {
                 1 => (tail[0] - b'0') as u32,
@@ -415,25 +605,19 @@ pub fn _split_digit_end_port(value: &[u8]) -> Option<(&[u8], Option<u16>)> {
             };
             return (p <= 65_535).then_some((&value[..i], Some(p as u16)));
         }
-        if c.wrapping_sub(b'0') > 9 {
-            break;
-        }
+        crate::brk_if!(c.wrapping_sub(b'0') > 9);
     }
     Some((value, None))
 }
 #[cold]
 #[inline(never)]
 fn validate_host_slow(hp_orig: &[u8]) -> Option<HostKind> {
-    if hp_orig.is_empty() || hp_orig.len() > 255 {
-        return None;
-    }
+    crate::ret_if!(hp_orig.is_empty() || hp_orig.len() > 255, None);
     let has_trailing_dot = hp_orig.len() > 1 && hp_orig.ends_with(b".");
     let hp = if has_trailing_dot { &hp_orig[..hp_orig.len() - 1] } else { hp_orig };
     let (mut vals, mut n, mut num, mut dec, mut lnum) = ([0u64; 4], 0usize, true, true, false);
     for l in hp.split(|&b| b == b'.') {
-        if !(1..=63).contains(&l.len()) {
-            return None;
-        }
+        crate::ret_if!(!(1..=63).contains(&l.len()), None);
         let mut i = 0;
         while i < l.len() {
             let b = l[i];
@@ -472,9 +656,7 @@ fn validate_host_slow(hp_orig: &[u8]) -> Option<HostKind> {
 #[cold]
 #[inline(never)]
 fn host_valid_slow(v: &[u8]) -> Option<(usize, Option<u16>, HostKind)> {
-    if v[0] == b'[' {
-        return parse_ipv6_authority(v);
-    }
+    crate::ret_if!(v[0] == b'[', parse_ipv6_authority(v));
     let (hp_orig, pp) = v.iter().position(|&b| b == b':').map_or((v, None), |c| (&v[..c], Some(&v[c + 1..])));
     let port = match pp {
         Some(p) => parse_port_opt(p)?,
@@ -492,14 +674,10 @@ fn split_host_fast(value: &[u8]) -> Result<(&[u8], Option<u16>, bool), bool> {
     }
     if value[l - 1].is_ascii_digit() {
         let Some((h, p)) = _split_digit_end_port(value) else { return Err(false) };
-        if h.len() > 255 {
-            return Err(false);
-        }
+        crate::bail_if!(h.len() > 255, false);
         return Ok((h, p, h[h.len() - 1].is_ascii_digit() && _fast_canonical_ipv4(h)));
     }
-    if l > 255 && !(l == 256 && value[255] == b':') {
-        return Err(false);
-    }
+    crate::bail_if!(l > 255 && !(l == 256 && value[255] == b':'), false);
     Ok((value, None, false))
 }
 #[inline]
@@ -514,33 +692,30 @@ fn parse_host_parts(value: &[u8]) -> Option<(usize, Option<u16>, HostKind)> {
 }
 #[inline(always)]
 fn ipv4_and_port_fast(v: &[u8]) -> bool {
-    (7..=21).contains(&v.len()) && scan_ipv4_end(v, 0).is_some_and(|i| i == v.len() || (v[i] == b':' && parse_port_u16(&v[i + 1..]).is_some()))
+    (7..=21).contains(&v.len())
+        && scan_ipv4_end(v, 0).is_some_and(|i| {
+            i == v.len()
+                || (v[i] == b':' && {
+                    let p = &v[i + 1..];
+                    if p.len() == 4 {
+                        let d = read_le_u32(p, 0).wrapping_sub(0x3030_3030);
+                        ((d | d.wrapping_add(0x0606_0606)) & 0xF0F0_F0F0) == 0
+                    } else {
+                        parse_port_u16(p).is_some()
+                    }
+                })
+        })
 }
 #[inline(never)]
 pub(crate) fn host_valid_impl(value: &[u8]) -> bool {
     let l = value.len();
-    if l == 0 || l > 261 {
-        return false;
-    }
-    if value[0].is_ascii_digit() && value[l - 1].is_ascii_digit() && ipv4_and_port_fast(value) {
-        return true;
-    }
+    crate::ret_if!(l == 0 || l > 261, false);
+    crate::ret_if!(value[0].is_ascii_digit() && value[l - 1].is_ascii_digit() && ipv4_and_port_fast(value), true);
     parse_host_parts(value).is_some()
-}
-#[inline(always)]
-fn pchar_step(pq: &[u8], i: usize, br: bool) -> usize {
-    match CHAR_FLAGS[pq[i] as usize] & CF_PCHAR_MASK {
-        1 => 1,
-        2 if br => 1,
-        3 if hex2_ok(pq, i) => 3,
-        _ => 0,
-    }
 }
 #[inline]
 fn pchar_scan<const FIND_Q: bool, const FAST_ONLY: bool>(buf: &[u8], off: usize, len: usize, br: bool) -> Option<Option<usize>> {
-    if len == 0 {
-        return Some(None);
-    }
+    crate::ret_if!(len == 0, Some(None));
     let s = &buf[off..off + len];
     if len <= 16 {
         let fast_ok = if len <= 8 {
@@ -555,12 +730,8 @@ fn pchar_scan<const FIND_Q: bool, const FAST_ONLY: bool>(buf: &[u8], off: usize,
         } else {
             (swar_bad_path_fast8(read_le_u64(buf, off)) | swar_bad_path_fast8(read_le_u64(buf, off + len - 8))) == 0
         };
-        if fast_ok {
-            return Some(None);
-        }
-        if FAST_ONLY {
-            return None;
-        }
+        crate::ret_if!(fast_ok, Some(None));
+        crate::ret_if!(FAST_ONLY, None);
     } else if FAST_ONLY {
         return None;
     }
@@ -605,40 +776,6 @@ fn pchar_scan<const FIND_Q: bool, const FAST_ONLY: bool>(buf: &[u8], off: usize,
     }
     Some(q)
 }
-#[inline(always)]
-fn pchar_in_buf(buf: &[u8], off: usize, len: usize, br: bool) -> bool {
-    let s = &buf[off..off + len];
-    if len >= 16 && scan_all_16(s, bad_pchar) {
-        return true;
-    }
-    pchar_scan::<false, false>(buf, off, len, br).is_some()
-}
-#[inline]
-pub(crate) fn pchar_valid(pq: &[u8], br: bool) -> bool {
-    pchar_in_buf(pq, 0, pq.len(), br)
-}
-#[inline(always)]
-pub(crate) fn scheme_valid(s: &[u8]) -> bool {
-    s == b"https" || s == b"http" || (s.first().is_some_and(u8::is_ascii_alphabetic) && s.iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')))
-}
-#[inline(always)]
-fn find_port_colon(h: &[u8]) -> Option<usize> {
-    if h.first() == Some(&b'[') {
-        h.iter().position(|&b| b == b']').and_then(|c| (h.get(c + 1) == Some(&b':')).then_some(c + 1))
-    } else {
-        h.iter().position(|&b| b == b':')
-    }
-}
-#[inline]
-pub(crate) fn has_non_empty_port(auth: &[u8]) -> bool {
-    find_port_colon(auth).is_some_and(|c| c + 1 < auth.len())
-}
-fn split_auth_port(h: &[u8]) -> (&[u8], Option<u16>) {
-    match find_port_colon(h) {
-        Some(c) if c > 0 => (&h[..c], parse_port_opt(&h[c + 1..]).flatten()),
-        _ => (h, None),
-    }
-}
 fn authority_matches(ha: &[u8], pa: Option<u16>, b: &[u8], sch: &[u8]) -> bool {
     let def = if sch.eq_ignore_ascii_case(b"http") {
         Some(80)
@@ -658,37 +795,18 @@ fn _make_pq(base_off: u32, len: usize, q: Option<usize>) -> PathAndQuery {
     }
 }
 #[inline(always)]
-fn pick_q(q0: u64, q1: impl FnOnce() -> u64, off1: usize, shift: u32) -> Option<usize> {
-    if q0 != 0 {
-        Some((q0.trailing_zeros() >> shift) as usize)
-    } else {
-        let m = q1();
-        (m != 0).then(|| off1 + ((m.trailing_zeros() >> shift) as usize))
-    }
-}
-#[inline(always)]
-fn find_q_word(w: u64, off: usize) -> Option<usize> {
-    let m = _swar::word_has_mask(w, b'?');
-    (m != 0).then(|| off + ((m.trailing_zeros() >> 3) as usize))
-}
-#[inline]
 fn scan_pq_fast(s: &[u8], base_off: u32) -> Option<PathAndQuery> {
     let len = s.len();
     let q = if len >= 16 {
         if len <= 32 {
-            let (c0, c1) = (chunk16(s, 0), chunk16(s, len - 16));
-            if crate::is_nonzero16(crate::or16(bad_pchar(c0), bad_pchar(c1))) {
-                return None;
-            }
-            let qm = u32::from(byte_mask_16(c0, b'?')) | (u32::from(byte_mask_16(c1, b'?')) << (len - 16));
-            (qm != 0).then(|| qm.trailing_zeros() as usize)
+            let (w0, w1, w2, w3) = (read_le_u64(s, 0), read_le_u64(s, 8), read_le_u64(s, len - 16), read_le_u64(s, len - 8));
+            crate::ret_if!((_swar_bad_pchar8(w0) | _swar_bad_pchar8(w1) | _swar_bad_pchar8(w2) | _swar_bad_pchar8(w3)) != 0, None);
+            find_q_word(w0, 0).or_else(|| find_q_word(w1, 8)).or_else(|| find_q_word(w2, len - 16)).or_else(|| find_q_word(w3, len - 8))
         } else {
             let (mut i, mut q) = (0usize, None);
             while i + 16 <= len {
                 let (w0, w1) = (read_le_u64(s, i), read_le_u64(s, i + 8));
-                if (_swar_bad_pchar8(w0) | _swar_bad_pchar8(w1)) != 0 {
-                    return None;
-                }
+                crate::ret_if!((_swar_bad_pchar8(w0) | _swar_bad_pchar8(w1)) != 0, None);
                 if q.is_none() {
                     q = find_q_word(w0, i).or_else(|| find_q_word(w1, i + 8));
                 }
@@ -696,9 +814,7 @@ fn scan_pq_fast(s: &[u8], base_off: u32) -> Option<PathAndQuery> {
             }
             if i < len {
                 let (w0, w1) = (read_le_u64(s, len - 16), read_le_u64(s, len - 8));
-                if (_swar_bad_pchar8(w0) | _swar_bad_pchar8(w1)) != 0 {
-                    return None;
-                }
+                crate::ret_if!((_swar_bad_pchar8(w0) | _swar_bad_pchar8(w1)) != 0, None);
                 if q.is_none() {
                     q = find_q_word(w0, len - 16).or_else(|| find_q_word(w1, len - 8));
                 }
@@ -707,15 +823,11 @@ fn scan_pq_fast(s: &[u8], base_off: u32) -> Option<PathAndQuery> {
         }
     } else if len >= 8 {
         let (w0, w1) = (read_le_u64(s, 0), read_le_u64(s, len - 8));
-        if (_swar_bad_pchar8(w0) | _swar_bad_pchar8(w1)) != 0 {
-            return None;
-        }
+        crate::ret_if!((_swar_bad_pchar8(w0) | _swar_bad_pchar8(w1)) != 0, None);
         find_q_word(w0, 0).or_else(|| find_q_word(w1, len - 8))
     } else if len >= 4 {
         let (w0, w1) = (read_le_u32(s, 0), read_le_u32(s, len - 4));
-        if (swar_bad_pchar4(w0) | swar_bad_pchar4(w1)) != 0 {
-            return None;
-        }
+        crate::ret_if!((swar_bad_pchar4(w0) | swar_bad_pchar4(w1)) != 0, None);
         pick_q(_swar::word_has_mask4(w0, b'?') as u64, || _swar::word_has_mask4(w1, b'?') as u64, len - 4, 3)
     } else {
         return None;
@@ -724,40 +836,20 @@ fn scan_pq_fast(s: &[u8], base_off: u32) -> Option<PathAndQuery> {
 }
 #[cold]
 #[inline(never)]
-fn parse_pq_slow(buf: &[u8], off: usize, len: usize, base_off: u32, br: bool) -> Result<PathAndQuery, SecureError> {
-    let q = pchar_scan::<true, false>(buf, off, len, br).ok_or(SecureError::MalformedRequestTarget)?;
-    Ok(_make_pq(base_off, len, q))
-}
-#[inline]
-fn parse_pq_inner(buf: &[u8], off: usize, len: usize, base_off: u32, br: bool) -> Result<PathAndQuery, SecureError> {
-    if let Some(pq) = scan_pq_fast(&buf[off..off + len], base_off) {
-        return Ok(pq);
-    }
-    parse_pq_slow(buf, off, len, base_off, br)
-}
-#[cold]
-#[inline(never)]
-fn scan_pchar_16_cold(s: &[u8]) -> bool {
-    scan_all_16(s, bad_pchar)
-}
-#[cold]
-#[inline(never)]
 fn origin_target_long(s: &[u8]) -> bool {
     let (len, mut i) = (s.len(), 0usize);
     while i + 16 <= len {
-        if (swar_bad_path_fast8(read_le_u64(s, i)) | swar_bad_path_fast8(read_le_u64(s, i + 8))) != 0 {
-            return scan_pchar_16_cold(&s[i..]);
-        }
+        crate::ret_if!((_swar_bad_pchar8(read_le_u64(s, i)) | _swar_bad_pchar8(read_le_u64(s, i + 8))) != 0, scan_pchar_16_cold(&s[i..]));
         i += 16;
     }
-    i == len || (swar_bad_path_fast8(read_le_u64(s, len - 16)) | swar_bad_path_fast8(read_le_u64(s, len - 8))) == 0 || scan_pchar_16_cold(&s[len - 16..])
+    i == len || (_swar_bad_pchar8(read_le_u64(s, len - 16)) | _swar_bad_pchar8(read_le_u64(s, len - 8))) == 0 || scan_pchar_16_cold(&s[len - 16..])
 }
 #[doc(hidden)]
 #[inline(always)]
 pub fn _origin_target_fast(buf: &[u8], off: usize, len: usize) -> bool {
     len > 0 && off + len <= buf.len() && buf[off] == b'/' && origin_target_fast(buf, off, len)
 }
-#[inline]
+#[inline(always)]
 pub(crate) fn origin_target_fast(buf: &[u8], off: usize, len: usize) -> bool {
     if len == 1 {
         return true;
@@ -767,32 +859,25 @@ pub(crate) fn origin_target_fast(buf: &[u8], off: usize, len: usize) -> bool {
     let s = &buf[off..off + len];
     if len >= 32 {
         if len <= 64 {
-            let bad = swar_bad_path_fast8(read_le_u64(s, 0))
-                | swar_bad_path_fast8(read_le_u64(s, 8))
-                | swar_bad_path_fast8(read_le_u64(s, 16))
-                | swar_bad_path_fast8(read_le_u64(s, 24))
-                | swar_bad_path_fast8(read_le_u64(s, len - 32))
-                | swar_bad_path_fast8(read_le_u64(s, len - 24))
-                | swar_bad_path_fast8(read_le_u64(s, len - 16))
-                | swar_bad_path_fast8(read_le_u64(s, len - 8));
+            let bad = _swar_bad_pchar8(read_le_u64(s, 0))
+                | _swar_bad_pchar8(read_le_u64(s, 8))
+                | _swar_bad_pchar8(read_le_u64(s, 16))
+                | _swar_bad_pchar8(read_le_u64(s, 24))
+                | _swar_bad_pchar8(read_le_u64(s, len - 32))
+                | _swar_bad_pchar8(read_le_u64(s, len - 24))
+                | _swar_bad_pchar8(read_le_u64(s, len - 16))
+                | _swar_bad_pchar8(read_le_u64(s, len - 8));
             return bad == 0 || scan_pchar_16_cold(s);
         }
         return origin_target_long(s);
     }
     if len >= 16 {
         (_swar_bad_pchar8(read_le_u64(s, 0)) | _swar_bad_pchar8(read_le_u64(s, 8)) | _swar_bad_pchar8(read_le_u64(s, len - 16)) | _swar_bad_pchar8(read_le_u64(s, len - 8))) == 0
+    } else if len >= 8 {
+        (_swar_bad_pchar8(read_le_u64(s, 0)) | _swar_bad_pchar8(read_le_u64(s, len - 8))) == 0 || pchar_scan::<false, true>(buf, off, len, false).is_some()
     } else {
         pchar_scan::<false, true>(buf, off, len, false).is_some()
     }
-}
-#[cold]
-#[inline(never)]
-pub(crate) fn origin_target_fallback(buf: &[u8], off: usize, len: usize, br: bool) -> bool {
-    origin_target_valid(buf, off, len, br)
-}
-#[inline(always)]
-pub(crate) fn origin_target_valid(buf: &[u8], off: usize, len: usize, br: bool) -> bool {
-    len == 1 || (buf[off + 1] != b'/' && pchar_in_buf(buf, off, len, br))
 }
 #[inline(always)]
 fn find_auth_end_swar(s: &[u8]) -> usize {
@@ -800,15 +885,11 @@ fn find_auth_end_swar(s: &[u8]) -> usize {
     while i + 8 <= s.len() {
         let w = read_le_u64(s, i);
         let m = _swar::word_has_mask(w, b'/') | _swar::word_has_mask(w, b'?');
-        if m != 0 {
-            return i + (m.trailing_zeros() >> 3) as usize;
-        }
+        crate::ret_if!(m != 0, i + (m.trailing_zeros() >> 3) as usize);
         i += 8;
     }
     while i < s.len() {
-        if s[i] == b'/' || s[i] == b'?' {
-            return i;
-        }
+        crate::ret_if!(s[i] == b'/' || s[i] == b'?', i);
         i += 1;
     }
     s.len()
@@ -817,9 +898,7 @@ fn find_auth_end_swar(s: &[u8]) -> usize {
 fn check_dots_mask(mut dm: u16, off: usize, mut last_ls: usize) -> Option<usize> {
     while dm != 0 {
         let dp = off + dm.trailing_zeros() as usize;
-        if dp - last_ls > 63 {
-            return None;
-        }
+        crate::ret_if!(dp - last_ls > 63, None);
         last_ls = dp + 1;
         dm &= dm - 1;
     }
@@ -832,9 +911,7 @@ fn scan_regname_long_from(rest: &[u8], mut i: usize, mut prev_dot: bool, mut las
         let c = chunk16(rest, i);
         let (dm, bh) = (byte_mask_16(c, b'.'), nonzero_mask_16(bad_host(c)));
         if bh == 0 {
-            if (prev_dot && (dm & 1) != 0) || (dm & (dm >> 1)) != 0 {
-                return None;
-            }
+            crate::ret_if!((prev_dot && (dm & 1) != 0) || (dm & (dm >> 1)) != 0, None);
             if dm != 0 {
                 last_ls = check_dots_mask(dm, i, last_ls)?;
             } else if i + 16 - last_ls > 63 {
@@ -846,9 +923,7 @@ fn scan_regname_long_from(rest: &[u8], mut i: usize, mut prev_dot: bool, mut las
         }
         let h = bh.trailing_zeros() as usize;
         let d = dm & ((1u16 << h) - 1);
-        if (prev_dot && (h == 0 || (d & 1) != 0)) || (d & (d >> 1)) != 0 || (h > 0 && ((d >> (h - 1)) & 1) != 0) {
-            return None;
-        }
+        crate::ret_if!((prev_dot && (h == 0 || (d & 1) != 0)) || (d & (d >> 1)) != 0 || (h > 0 && ((d >> (h - 1)) & 1) != 0), None);
         last_ls = if i == 0 {
             if d != 0 {
                 16 - d.leading_zeros() as usize
@@ -864,9 +939,7 @@ fn scan_regname_long_from(rest: &[u8], mut i: usize, mut prev_dot: bool, mut las
     while i < max_end {
         let b = rest[i];
         if b == b'.' {
-            if prev_dot || i - last_ls > 63 {
-                return None;
-            }
+            crate::ret_if!(prev_dot || i - last_ls > 63, None);
             (prev_dot, last_ls) = (true, i + 1);
         } else if b.is_ascii_alphanumeric() || b == b'-' {
             prev_dot = false;
@@ -875,57 +948,37 @@ fn scan_regname_long_from(rest: &[u8], mut i: usize, mut prev_dot: bool, mut las
         }
         i += 1;
     }
-    if i == 255 && rest.len() > 255 && (rest[255].is_ascii_alphanumeric() || matches!(rest[255], b'-' | b'.')) {
-        return None;
-    }
+    crate::ret_if!(i == 255 && rest.len() > 255 && (rest[255].is_ascii_alphanumeric() || matches!(rest[255], b'-' | b'.')), None);
     (i > 0 && !prev_dot && i - last_ls <= 63 && !rest[last_ls].is_ascii_digit()).then_some(i)
 }
 #[inline(always)]
-const fn movemask8(m: u64) -> u32 {
-    ((m.wrapping_mul(0x0002_0408_1020_4081) >> 56) & 0xFF) as u32
-}
-#[inline(always)]
 fn check_short_regname(bytes: &[u8], host_len: usize, dot_mask: u16) -> Option<usize> {
-    if host_len == 0 {
-        return None;
-    }
+    crate::ret_if!(host_len == 0, None);
     let dots = dot_mask & ((1u16 << host_len) - 1);
-    if (dots & (dots >> 1)) != 0 || ((dots >> (host_len - 1)) & 1) != 0 {
-        return None;
-    }
+    crate::ret_if!((dots & (dots >> 1)) != 0 || ((dots >> (host_len - 1)) & 1) != 0, None);
     let last_label_start = if dots != 0 { 16 - dots.leading_zeros() as usize } else { 0 };
     (!bytes[last_label_start].is_ascii_digit()).then_some(host_len)
 }
 #[inline(never)]
 fn scan_regname_short(rest: &[u8]) -> Option<usize> {
-    if rest.is_empty() || rest[0] == b'.' {
-        return None;
-    }
+    crate::ret_if!(rest.is_empty() || rest[0] == b'.', None);
     if rest.len() >= 8 {
         let w = read_le_u64(rest, 0);
         let bm = swar_bad_host8(w);
-        if bm != 0 {
-            return check_short_regname(rest, (bm.trailing_zeros() >> 3) as usize, movemask8(_swar::word_has_mask(w, b'.')) as u16);
-        }
+        crate::ret_if!(bm != 0, check_short_regname(rest, (bm.trailing_zeros() >> 3) as usize, movemask8(_swar::word_has_mask(w, b'.')) as u16));
     }
     scan_regname_long_from(rest, 0, false, 0)
 }
 #[inline(always)]
 fn _scan_regname_prefix_swar(ps: &[u8], a_start: usize) -> Option<usize> {
     let rest = &ps[a_start..];
-    if rest.is_empty() || rest[0] == b'.' {
-        return None;
-    }
+    crate::ret_if!(rest.is_empty() || rest[0] == b'.', None);
     if rest.len() >= 16 {
         let c = chunk16(rest, 0);
         let bm = nonzero_mask_16(bad_host(c));
         let dm = (movemask8(_swar::word_has_mask(read_le_u64(rest, 0), b'.')) | (movemask8(_swar::word_has_mask(read_le_u64(rest, 8), b'.')) << 8)) as u16;
-        if bm != 0 {
-            return check_short_regname(c, bm.trailing_zeros() as usize, dm);
-        }
-        if (dm & (dm >> 1)) != 0 {
-            return None;
-        }
+        crate::ret_if!(bm != 0, check_short_regname(c, bm.trailing_zeros() as usize, dm));
+        crate::ret_if!((dm & (dm >> 1)) != 0, None);
         let last_ls = if dm != 0 { 16 - dm.leading_zeros() as usize } else { 0 };
         return scan_regname_long_from(rest, 16, (dm >> 15) != 0, last_ls);
     }
@@ -971,16 +1024,10 @@ pub(crate) fn parse_origin_tuple(s: &[u8]) -> Option<(&[u8], Authority, &[u8])> 
     let parsed = parse_authority_no_empty_port(auth)?;
     Some((scheme, parsed, auth))
 }
-#[inline(never)]
-fn parse_ipv4_prefix_fast(ps: &[u8], a_start: usize) -> Option<usize> {
-    scan_ipv4_end(ps, a_start).filter(|&i| i == ps.len() || matches!(ps[i], b':' | b'/' | b'?')).map(|i| i - a_start)
-}
 #[inline(always)]
 fn parse_abs_host_fast(ps: &[u8], a_start: usize) -> Option<(usize, Option<u16>, HostKind, usize)> {
     let len = ps.len();
-    if a_start >= len {
-        return None;
-    }
+    crate::ret_if!(a_start >= len, None);
     let (host_len, kind) = if ps[a_start] == b'[' {
         (parse_bracketed_ipv6_end(ps, a_start)? - a_start + 1, HostKind::Ipv6)
     } else {
@@ -1028,11 +1075,42 @@ fn parse_target_non_origin(ps: &[u8], base_off: u32, br: bool) -> Result<ParsedT
 pub fn _parse_target_fast_direct(ps: &[u8], base_off: u32, br: bool) -> Result<ParsedTarget, SecureError> {
     parse_target_fast_entry(ps, Span { off: base_off, len: ps.len() as u32 }, ps, br)
 }
-/// Fast-path path-and-query scanner shared with `marbhttp-header`.
-#[doc(hidden)]
-#[inline(always)]
-pub fn _scan_pq_fast(s: &[u8], base_off: u32) -> Option<PathAndQuery> {
-    scan_pq_fast(s, base_off)
+crate::pub_getters! {
+#[inline(always)] #[doc(hidden)] "Fast-path path-and-query scanner shared with `marbhttp-header`." => fn _scan_pq_fast(s: &[u8], base_off: u32) -> Option<PathAndQuery> = scan_pq_fast(s, base_off);
+#[inline] fn parse_authority_bytes(bytes: &[u8]) -> Result<Authority, SecureError> => parse_authority(bytes, Span { off: 0, len: u32::try_from(bytes.len()).map_err(|_| SecureError::MalformedHost)? }),
+        "Convenience wrapper around [`parse_authority`] for a standalone byte slice (`off = 0`).";
+#[cfg(feature = "alloc")] #[inline] fn form_decode_cow(input: &[u8]) -> Result<Cow<'_, [u8]>, UriNormalizeError> =>
+        decoded_to_cow(input, form_decode), "Decodes a WHATWG `application/x-www-form-urlencoded` component, returning [`Cow::Borrowed`] zero-copy when clean or [`Cow::Owned`] when decoded.";
+#[cfg(feature = "alloc")] #[inline] fn normalize_path_cow(path: &[u8]) -> Result<Cow<'_, [u8]>, UriNormalizeError> =>
+        decoded_to_cow(path, normalize_path), "Normalizes an RFC 3986 URI path, returning [`Cow::Borrowed`] zero-copy when no `%` is present or [`Cow::Owned`] when rewritten.";
+}
+#[doc = "Encodes a slice of `(key, value)` query pairs atomically into `out` without allocation, returning [`QueryBuildError`]."]
+#[inline]
+pub fn encode_query_pairs_checked<S: ByteSink + ?Sized>(pairs: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, QueryBuildError> {
+    Ok(encode_query_pairs(pairs, out)?)
+}
+crate::pub_getters! {
+"Parses and validates an RFC 9112 §3.2 request-target at `span` in `buf` using strict RFC 3986 character rules." =>
+        fn parse_target(buf: &[u8], span: Span) -> Result<ParsedTarget, SecureError> = parse_target_with_browser(buf, span, false);
+"Percent-decodes `input` into a caller-supplied stack slice `buf`, returning `input` zero-copy when no `%` is present." =>
+        fn percent_decode_slice['a](input: &'a [u8], buf: &'a mut [u8]) -> Result<&'a [u8], UriNormalizeError> = decoded_to_slice(input, buf, percent_decode);
+#[cfg(feature = "alloc")] "Percent-decodes `input`, returning [`Cow::Borrowed`] zero-copy when no `%` is present or [`Cow::Owned`] when decoded." =>
+        fn percent_decode_cow(input: &[u8]) -> Result<Cow<'_, [u8]>, UriNormalizeError> = decoded_to_cow(input, percent_decode);
+"Percent-encodes `input` into a caller-supplied stack slice `buf`, returning `input` zero-copy when all bytes are safe." =>
+        fn percent_encode_slice['a](input: &'a [u8], set: EncodeSet, buf: &'a mut [u8]) -> Result<&'a [u8], SinkOverflow> = decoded_to_slice(input, buf, |i, s| percent_encode(i, set, s));
+"Decodes a WHATWG `application/x-www-form-urlencoded` component into `buf`, returning `input` zero-copy when clean." =>
+        fn form_decode_slice['a](input: &'a [u8], buf: &'a mut [u8]) -> Result<&'a [u8], UriNormalizeError> = decoded_to_slice(input, buf, form_decode);
+"Normalizes an RFC 3986 URI path into a caller-supplied stack slice `buf`, returning `path` zero-copy on the fast path." =>
+        fn normalize_path_slice['a](path: &'a [u8], buf: &'a mut [u8]) -> Result<&'a [u8], UriNormalizeError> = decoded_to_slice(path, buf, normalize_path);
+}
+#[doc = "Alias for [`resolve_reference`] writing the resolved URI into `out`."]
+#[inline]
+pub fn resolve_reference_into<S: ByteSink + ?Sized>(base: &[u8], reference: &[u8], out: &mut S) -> Result<usize, UriResolveError> {
+    resolve_reference(base, reference, out)
+}
+crate::pub_getters! {
+"Percent-decodes `input` into `out` with a zero-copy fast path when no `%` is present, failing closed on `\\0`, `%00`, and malformed `%XX`." =>
+        fn percent_decode_norm['a](input: &'a [u8], out: &'a mut [u8]) -> Result<NormalizedPath<'a>, PathNormError> = map_decoded(percent_decode(input, &mut SliceSink::new(out)), out);
 }
 /// Fast-path absolute HTTP(S) target parser shared with `marbhttp-header` for short/medium URLs.
 #[doc(hidden)]
@@ -1054,13 +1132,9 @@ pub fn _parse_abs_http_fast(ps: &[u8], base_off: u32) -> Option<ParsedTarget> {
 #[cold]
 #[inline(never)]
 pub fn _parse_target_slow(ps: &[u8], base_off: u32, br: bool) -> Result<ParsedTarget, SecureError> {
-    if ps.is_empty() {
-        return Err(SecureError::MalformedRequestTarget);
-    }
+    crate::bail_if!(ps.is_empty(), SecureError::MalformedRequestTarget);
     if ps[0] == b'/' {
-        if ps.len() == 1 {
-            return Ok(ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(PathAndQuery { path: Span { off: base_off, len: 1 }, query: None }) });
-        }
+        crate::ret_if!(ps.len() == 1, Ok(ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(PathAndQuery { path: Span { off: base_off, len: 1 }, query: None }) }));
         bail_if!(ps[1] == b'/', SecureError::MalformedRequestTarget);
         let pq = parse_pq_slow(ps, 0, ps.len(), base_off, br)?;
         return Ok(ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(pq) });
@@ -1073,13 +1147,9 @@ pub fn _parse_target_slow(ps: &[u8], base_off: u32, br: bool) -> Result<ParsedTa
 #[inline(always)]
 fn parse_target_fast_entry(_buf: &[u8], span: Span, ps: &[u8], br: bool) -> Result<ParsedTarget, SecureError> {
     let len = ps.len();
-    if len == 0 {
-        return Err(SecureError::MalformedRequestTarget);
-    }
+    crate::bail_if!(len == 0, SecureError::MalformedRequestTarget);
     if ps[0] == b'/' {
-        if len == 1 {
-            return Ok(ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(PathAndQuery { path: Span { off: span.off, len: 1 }, query: None }) });
-        }
+        crate::ret_if!(len == 1, Ok(ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(PathAndQuery { path: Span { off: span.off, len: 1 }, query: None }) }));
         bail_if!(ps[1] == b'/', SecureError::MalformedRequestTarget);
         let pq = match scan_pq_fast(ps, span.off) {
             Some(pq) => pq,
@@ -1088,13 +1158,6 @@ fn parse_target_fast_entry(_buf: &[u8], span: Span, ps: &[u8], br: bool) -> Resu
         return Ok(ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(pq) });
     }
     parse_target_non_origin(ps, span.off, br)
-}
-#[cold]
-#[inline(never)]
-fn parse_abs_host_fallback(ps: &[u8], a_start: usize) -> Result<(usize, Option<u16>, HostKind, usize), SecureError> {
-    let end = a_start + find_auth_end_swar(&ps[a_start..]);
-    let (hl, p, k) = parse_host_parts(&ps[a_start..end]).ok_or(SecureError::MalformedRequestTarget)?;
-    Ok((hl, p, k, end))
 }
 #[cold]
 #[inline(never)]
@@ -1129,9 +1192,7 @@ fn parse_authority_split(ps: &[u8], col: usize, base_off: u32) -> Result<ParsedT
 #[inline(never)]
 fn parse_target_other(ps: &[u8], base_off: u32, br: bool) -> Result<ParsedTarget, SecureError> {
     let bad = SecureError::MalformedRequestTarget;
-    if ps == b"*" {
-        return Ok(ParsedTarget { form: TargetForm::Asterisk, scheme: None, authority: None, path_and_query: None });
-    }
+    crate::ret_if!(ps == b"*", Ok(ParsedTarget { form: TargetForm::Asterisk, scheme: None, authority: None, path_and_query: None }));
     if ps[0] == b'[' {
         let (host_len, port, kind) = parse_ipv6_authority(ps).ok_or(bad)?;
         ensure!(port.is_some(), bad);
@@ -1149,9 +1210,7 @@ pub(crate) fn validate_target(buf: &[u8], m: &[u8], p: Span, hs: Option<Span>, m
     let ps = span_bytes(buf, p)?;
     ensure!(!ps.is_empty(), SecureError::MalformedRequestTarget);
     ensure!(ps.len() <= max_t, SecureError::TargetTooLarge);
-    if ps[0] != b'/' {
-        return validate_target_non_origin(buf, m, ps, hs, br);
-    }
+    crate::ret_if!(ps[0] != b'/', validate_target_non_origin(buf, m, ps, hs, br));
     ensure!(m != b"CONNECT" && origin_target_valid(buf, p.off as usize, ps.len(), br), SecureError::MalformedRequestTarget);
     Ok(())
 }
@@ -1274,17 +1333,14 @@ impl ParsedTarget {
 }
 /// Zero-allocation iterator yielding raw `(key, value)` byte slice pairs from an `&`-delimited query string.
 ///
-/// Skips empty segments caused by leading, trailing, or consecutive `&` delimiters.
-/// Pairs without `=` yield `(pair, b"")`; pairs starting with `=` yield `(b"", value)`.
+/// Skips empty segments caused by leading, trailing, or consecutive `&` delimiters. Pairs without `=` yield `(pair, b"")`; pairs starting with `=` yield `(b"", value)`.
 #[derive(Clone, Debug)]
 pub struct QueryIter<'a> {
     rest: &'a [u8],
 }
 impl<'a> QueryIter<'a> {
-    /// Creates a [`QueryIter`] over a raw query byte slice (without leading `?`).
-    #[inline]
-    pub const fn new(query: &'a [u8]) -> Self {
-        Self { rest: query }
+    crate::pub_getters! {
+        "Creates a [`QueryIter`] over a raw query byte slice (without leading `?`)." => const fn new(query: &'a [u8]) -> Self = Self { rest: query };
     }
 }
 impl<'a> Iterator for QueryIter<'a> {
@@ -1342,21 +1398,11 @@ pub fn parse_authority(buf: &[u8], span: Span) -> Result<Authority, SecureError>
     let (host_len, port, kind) = parse_host_parts(span_bytes(buf, span)?).ok_or(SecureError::MalformedHost)?;
     Ok(Authority { host: Span { off: span.off, len: host_len as u32 }, port, kind })
 }
-#[doc = "Convenience wrapper around [`parse_authority`] for a standalone byte slice (`off = 0`)."]
-#[inline]
-pub fn parse_authority_bytes(bytes: &[u8]) -> Result<Authority, SecureError> {
-    parse_authority(bytes, Span { off: 0, len: u32::try_from(bytes.len()).map_err(|_| SecureError::MalformedHost)? })
-}
 #[doc = "Parses and validates an RFC 9112 §3.2 request-target at `span` in `buf` with configurable browser-target leniency."]
 #[inline]
 pub fn parse_target_with_browser(buf: &[u8], span: Span, allow_browser_target: bool) -> Result<ParsedTarget, SecureError> {
     let ps = span_bytes(buf, span)?;
     parse_target_fast_entry(buf, span, ps, allow_browser_target)
-}
-#[doc = "Parses and validates an RFC 9112 §3.2 request-target at `span` in `buf` using strict RFC 3986 character rules."]
-#[inline]
-pub fn parse_target(buf: &[u8], span: Span) -> Result<ParsedTarget, SecureError> {
-    parse_target_with_browser(buf, span, false)
 }
 #[doc = "Convenience wrapper around [`parse_target`] for a standalone byte slice (`off = 0`)."]
 #[inline]
@@ -1379,27 +1425,11 @@ impl_error_display!(UriNormalizeError {
 });
 crate::impl_from_sink_overflow!(UriNormalizeError => BufferTooSmall);
 impl<'a> Decoded<'a> {
-    #[doc = "Returns `true` when the zero-copy fast path was taken."]
-    #[inline(always)]
-    pub const fn is_borrowed(&self) -> bool {
-        matches!(self, Self::Borrowed(_))
-    }
-    #[doc = "Returns the borrowed input slice if the zero-copy fast path was taken."]
-    #[inline(always)]
-    pub const fn as_borrowed(&self) -> Option<&'a [u8]> {
-        match *self {
-            Self::Borrowed(s) => Some(s),
-            Self::Written(_) => None,
-        }
-    }
-    #[doc = "Returns the number of bytes written to the destination sink if the slow path was taken."]
-    #[inline(always)]
-    pub const fn written_len(&self) -> Option<usize> {
-        match *self {
-            Self::Borrowed(_) => None,
-            Self::Written(n) => Some(n),
-        }
-    }
+    crate::pub_getters!(
+        #[inline(always)] const is_borrowed(&self) -> bool => matches!(self, Self::Borrowed(_)), "Returns `true` when the zero-copy fast path was taken.";
+        #[inline(always)] const as_borrowed(&self) -> Option<&'a [u8]> => match *self { Self::Borrowed(s) => Some(s), Self::Written(_) => None }, "Returns the borrowed slice on the zero-copy fast path.";
+        #[inline(always)] const written_len(&self) -> Option<usize> => match *self { Self::Borrowed(_) => None, Self::Written(n) => Some(n) }, "Returns the byte count written to the sink on the slow path.";
+    );
 }
 #[inline(always)]
 fn decode_pct(s: &[u8], i: usize) -> Result<u8, UriNormalizeError> {
@@ -1409,22 +1439,6 @@ fn decode_pct(s: &[u8], i: usize) -> Result<u8, UriNormalizeError> {
     let d = (hi << 4) | lo;
     bail_if!(d == 0, UriNormalizeError::EmbeddedNul);
     Ok(d)
-}
-#[inline(always)]
-fn is_dot_seg_sep<const STOP_QF: bool>(b: Option<&u8>) -> bool {
-    match b {
-        None | Some(b'/') => true,
-        Some(b'?' | b'#') => STOP_QF,
-        _ => false,
-    }
-}
-#[inline(always)]
-fn is_dot_segment_at_with<const STOP_QF: bool>(p: &[u8], d: usize) -> bool {
-    is_dot_seg_sep::<STOP_QF>(p.get(d + 1)) || (p.get(d + 1) == Some(&b'.') && is_dot_seg_sep::<STOP_QF>(p.get(d + 2)))
-}
-#[inline(always)]
-fn is_dot_segment_at(p: &[u8], d: usize) -> bool {
-    is_dot_segment_at_with::<false>(p, d)
 }
 #[inline(always)]
 fn path_bad_dirty16<const PLUS: bool>(c: &[u8; 16]) -> [u8; 16] {
@@ -1441,9 +1455,7 @@ fn path_bad_dirty16<const PLUS: bool>(c: &[u8; 16]) -> [u8; 16] {
 fn scan_path_chunk16<const NORM: bool, const COUNT_SL: bool, const PLUS: bool>(path: &[u8], off: usize, c: &[u8; 16], prev_sl: bool, slashes: &mut usize) -> Result<(Option<usize>, bool), UriNormalizeError> {
     let zp = path_bad_dirty16::<PLUS>(c);
     if !NORM {
-        if !crate::is_nonzero16(zp) {
-            return Ok((None, false));
-        }
+        crate::ret_if!(!crate::is_nonzero16(zp), Ok((None, false)));
         let mut dm = byte_mask_16(c, 0) | byte_mask_16(c, b'%');
         if PLUS {
             dm |= byte_mask_16(c, b'+');
@@ -1458,9 +1470,7 @@ fn scan_path_chunk16<const NORM: bool, const COUNT_SL: bool, const PLUS: bool>(p
     }
     let aft = (sm << 1) | u16::from(prev_sl);
     let (dd, mut da) = (aft & sm, aft & dm);
-    if !crate::is_nonzero16(zp) && (dd | da) == 0 {
-        return Ok((None, (sm >> 15) != 0));
-    }
+    crate::ret_if!(!crate::is_nonzero16(zp) && (dd | da) == 0, Ok((None, (sm >> 15) != 0)));
     bail_if!(byte_mask_16(c, 0) != 0, UriNormalizeError::EmbeddedNul);
     let pm = byte_mask_16(c, b'%');
     let mut dirty = if pm != 0 { off + pm.trailing_zeros() as usize } else { usize::MAX };
@@ -1486,9 +1496,7 @@ fn scan_path_swar<const NORM: bool, const COUNT_SL: bool, const PLUS: bool>(path
         let ((chunks, rem), mut i) = (path.as_chunks::<16>(), 0usize);
         for c in chunks {
             let (d, ns) = scan_path_chunk16::<NORM, COUNT_SL, PLUS>(path, i, c, prev_sl, &mut slashes)?;
-            if d.is_some() {
-                return Ok((d, slashes));
-            }
+            crate::ret_if!(d.is_some(), Ok((d, slashes)));
             (prev_sl, i) = (ns, i + 16);
         }
         if !rem.is_empty() {
@@ -1512,38 +1520,22 @@ fn scan_path_swar<const NORM: bool, const COUNT_SL: bool, const PLUS: bool>(path
             let (s1, d1) = (_swar::word_has_mask(w1, b'/'), _swar::word_has_mask(w1, b'.'));
             m |= ((s0 << 8) & (s0 | d0)) | ((s1 << 8) & (s1 | d1));
         }
-        if m == 0 {
-            return Ok((None, 0));
-        }
+        crate::ret_if!(m == 0, Ok((None, 0)));
     }
     for (i, &b) in path.iter().enumerate() {
         bail_if!(b == 0, UriNormalizeError::EmbeddedNul);
-        if b == b'%' || (PLUS && b == b'+') {
-            return Ok((Some(i), slashes));
-        }
+        crate::ret_if!(b == b'%' || (PLUS && b == b'+'), Ok((Some(i), slashes)));
         if NORM {
             if b == b'/' {
-                if prev_sl {
-                    return Ok((Some(i), slashes));
-                }
+                crate::ret_if!(prev_sl, Ok((Some(i), slashes)));
                 (prev_sl, slashes) = (true, slashes + 1);
             } else {
-                if prev_sl && b == b'.' && is_dot_segment_at(path, i) {
-                    return Ok((Some(i), slashes));
-                }
+                crate::ret_if!(prev_sl && b == b'.' && is_dot_segment_at(path, i), Ok((Some(i), slashes)));
                 prev_sl = false;
             }
         }
     }
     Ok((None, slashes))
-}
-#[inline(always)]
-fn scan_pct_or_nul_swar(input: &[u8]) -> Result<Option<usize>, UriNormalizeError> {
-    Ok(scan_path_swar::<false, false, false>(input, false)?.0)
-}
-#[inline(always)]
-fn scan_form_dirty_swar(input: &[u8]) -> Result<Option<usize>, UriNormalizeError> {
-    Ok(scan_path_swar::<false, false, true>(input, false)?.0)
 }
 #[cold]
 #[inline(never)]
@@ -1581,14 +1573,6 @@ fn decode_pct_or_form_slow<const FORM: bool>(input: &[u8], first: usize, out: &m
         Ok(())
     })
 }
-#[inline(always)]
-fn decoded_to_slice<'a, E>(input: &'a [u8], buf: &'a mut [u8], f: impl FnOnce(&'a [u8], &mut SliceSink<'a>) -> Result<Decoded<'a>, E>) -> Result<&'a [u8], E> {
-    let mut sink = SliceSink::new(buf);
-    match f(input, &mut sink)? {
-        Decoded::Borrowed(s) => Ok(s),
-        Decoded::Written(_) => Ok(sink.into_written()),
-    }
-}
 #[cfg(feature = "alloc")]
 #[inline(always)]
 fn decoded_to_cow<'a>(input: &'a [u8], f: impl FnOnce(&'a [u8], &mut Vec<u8>) -> Result<Decoded<'a>, UriNormalizeError>) -> Result<Cow<'a, [u8]>, UriNormalizeError> {
@@ -1605,17 +1589,6 @@ pub fn percent_decode<'a, S: ByteSink + ?Sized>(input: &'a [u8], out: &mut S) ->
         None => Ok(Decoded::Borrowed(input)),
         Some(p) => Ok(Decoded::Written(decode_pct_or_form_slow::<false>(input, p, &mut crate::sink::DynSinkRef(out))?)),
     }
-}
-#[doc = "Percent-decodes `input` into a caller-supplied stack slice `buf`, returning `input` zero-copy when no `%` is present."]
-#[inline]
-pub fn percent_decode_slice<'a>(input: &'a [u8], buf: &'a mut [u8]) -> Result<&'a [u8], UriNormalizeError> {
-    decoded_to_slice(input, buf, percent_decode)
-}
-#[doc = "Percent-decodes `input`, returning [`Cow::Borrowed`] zero-copy when no `%` is present or [`Cow::Owned`] when decoded."]
-#[cfg(feature = "alloc")]
-#[inline]
-pub fn percent_decode_cow(input: &[u8]) -> Result<Cow<'_, [u8]>, UriNormalizeError> {
-    decoded_to_cow(input, percent_decode)
 }
 /// RFC 3986 character-set bitmask selecting bytes that pass through [`percent_encode`] verbatim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1642,10 +1615,6 @@ const fn is_encode_safe_flags(b: u8, f: u16, set: EncodeSet) -> bool {
         EncodeSet::Userinfo => (f & CF_PCHAR_MASK) == 1 && b != b'?' && b != b'/' && b != b'@',
     }
 }
-#[inline(always)]
-fn is_encode_safe(b: u8, set: EncodeSet) -> bool {
-    is_encode_safe_flags(b, CHAR_FLAGS[b as usize], set)
-}
 impl EncodeSet {
     #[inline(always)]
     fn safe_fn(self) -> fn(u8) -> bool {
@@ -1657,10 +1626,6 @@ impl EncodeSet {
             Self::Userinfo => |b| is_encode_safe(b, Self::Userinfo),
         }
     }
-}
-#[inline(always)]
-const fn is_encode_safe_const(b: u8, set: EncodeSet) -> bool {
-    is_encode_safe_flags(b, crate::CHAR_FLAGS_CONST[b as usize], set)
 }
 #[inline]
 fn bad_encode_16(c: &[u8; 16], set: EncodeSet) -> [u8; 16] {
@@ -1689,21 +1654,6 @@ fn bad_encode_16(c: &[u8; 16], set: EncodeSet) -> [u8; 16] {
         }
     }
 }
-#[cold]
-#[inline(never)]
-fn find_first_encode_unsafe_from(input: &[u8], set: EncodeSet, mut i: usize) -> Option<usize> {
-    while i < input.len() {
-        if !is_encode_safe(input[i], set) {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-#[inline(always)]
-const fn swar_bad_unreserved8(w: u64) -> u64 {
-    (w | (swar_out8(w | _swar::LOWER, b'a', b'z') & swar_out8(w, b'0', b'9') & swar_out8(w, b'-', b'.') & !_swar::word_has_mask(w, b'_') & !_swar::word_has_mask(w, b'~'))) & 0x8080_8080_8080_8080
-}
 #[inline]
 fn find_first_encode_unsafe(input: &[u8], set: EncodeSet) -> Option<usize> {
     let len = input.len();
@@ -1711,22 +1661,16 @@ fn find_first_encode_unsafe(input: &[u8], set: EncodeSet) -> Option<usize> {
         let mut i = 0usize;
         while i + 8 <= len {
             let m = swar_bad_unreserved8(read_le_u64(input, i));
-            if m != 0 {
-                return Some(i + (m.trailing_zeros() >> 3) as usize);
-            }
+            crate::ret_if!(m != 0, Some(i + (m.trailing_zeros() >> 3) as usize));
             i += 8;
         }
         if len >= 8 {
             let m = swar_bad_unreserved8(read_le_u64(input, len - 8));
-            if m != 0 {
-                return Some((len - 8) + (m.trailing_zeros() >> 3) as usize);
-            }
+            crate::ret_if!(m != 0, Some((len - 8) + (m.trailing_zeros() >> 3) as usize));
             return None;
         }
         while i < len {
-            if !is_encode_safe(input[i], EncodeSet::Unreserved) {
-                return Some(i);
-            }
+            crate::ret_if!(!is_encode_safe(input[i], EncodeSet::Unreserved), Some(i));
             i += 1;
         }
         return None;
@@ -1734,9 +1678,7 @@ fn find_first_encode_unsafe(input: &[u8], set: EncodeSet) -> Option<usize> {
     if len >= 16 {
         let ((chunks, rem), mut i) = (input.as_chunks::<16>(), 0usize);
         for c in chunks {
-            if crate::is_nonzero16(bad_encode_16(c, set)) {
-                return find_first_encode_unsafe_from(input, set, i);
-            }
+            crate::ret_if!(crate::is_nonzero16(bad_encode_16(c, set)), find_first_encode_unsafe_from(input, set, i));
             i += 16;
         }
         return (!rem.is_empty() && crate::is_nonzero16(bad_encode_16(chunk16(input, len - 16), set))).then(|| find_first_encode_unsafe_from(input, set, i)).flatten();
@@ -1755,14 +1697,6 @@ pub const fn percent_encoded_len(input: &[u8], set: EncodeSet) -> usize {
     }
     input.len().saturating_add(extra)
 }
-#[cold]
-#[inline(never)]
-fn encode_percent_slow<const REJECT_CTL: bool, E: From<SinkOverflow>>(input: &[u8], set: EncodeSet, first: usize, ctl_err: E, out: &mut dyn ByteSink) -> Result<usize, E> {
-    if out.is_unbounded() {
-        out.reserve(input.len().saturating_add(16));
-    }
-    write_atomic(out, |o| crate::sink::write_percent_encoded_from::<REJECT_CTL, _>(input, first, o, set.safe_fn(), ctl_err))
-}
 #[doc = "Percent-encodes `input` (RFC 3986 §2.1) using `set`, returning [`Decoded::Borrowed`] zero-copy when all bytes are already safe."]
 #[inline]
 pub fn percent_encode<'a, S: ByteSink + ?Sized>(input: &'a [u8], set: EncodeSet, out: &mut S) -> Result<Decoded<'a>, SinkOverflow> {
@@ -1770,11 +1704,6 @@ pub fn percent_encode<'a, S: ByteSink + ?Sized>(input: &'a [u8], set: EncodeSet,
         None => Ok(Decoded::Borrowed(input)),
         Some(i) => Ok(Decoded::Written(encode_percent_slow::<false, _>(input, set, i, SinkOverflow, &mut crate::sink::DynSinkRef(out))?)),
     }
-}
-#[doc = "Percent-encodes `input` into a caller-supplied stack slice `buf`, returning `input` zero-copy when all bytes are safe."]
-#[inline]
-pub fn percent_encode_slice<'a>(input: &'a [u8], set: EncodeSet, buf: &'a mut [u8]) -> Result<&'a [u8], SinkOverflow> {
-    decoded_to_slice(input, buf, |i, s| percent_encode(i, set, s))
 }
 #[doc = "Percent-encodes `input`, returning [`Cow::Borrowed`] zero-copy when all bytes are safe or [`Cow::Owned`] when encoded."]
 #[cfg(feature = "alloc")]
@@ -1797,39 +1726,20 @@ pub fn form_decode<'a, S: ByteSink + ?Sized>(input: &'a [u8], out: &mut S) -> Re
         Some(p) => Ok(Decoded::Written(decode_pct_or_form_slow::<true>(input, p, &mut crate::sink::DynSinkRef(out))?)),
     }
 }
-#[doc = "Decodes a WHATWG `application/x-www-form-urlencoded` component into `buf`, returning `input` zero-copy when clean."]
-#[inline]
-pub fn form_decode_slice<'a>(input: &'a [u8], buf: &'a mut [u8]) -> Result<&'a [u8], UriNormalizeError> {
-    decoded_to_slice(input, buf, form_decode)
-}
-#[doc = "Decodes a WHATWG `application/x-www-form-urlencoded` component, returning [`Cow::Borrowed`] zero-copy when clean or [`Cow::Owned`] when decoded."]
-#[cfg(feature = "alloc")]
-#[inline]
-pub fn form_decode_cow(input: &[u8]) -> Result<Cow<'_, [u8]>, UriNormalizeError> {
-    decoded_to_cow(input, form_decode)
-}
 #[cold]
 #[inline(never)]
 fn find_dirty_path_deep(path: &[u8]) -> Result<Option<usize>, UriNormalizeError> {
     let (dirty, slashes) = scan_path_swar::<true, true, false>(path, false)?;
-    if dirty.is_some() {
-        return Ok(dirty);
-    }
+    crate::ret_if!(dirty.is_some(), Ok(dirty));
     bail_if!(slashes + usize::from(path[0] != b'/') - usize::from(path[path.len() - 1] == b'/') > MAX_NORMALIZE_DEPTH, UriNormalizeError::PathTooDeep);
     Ok(None)
 }
 #[inline(always)]
 fn find_dirty_path_swar(path: &[u8]) -> Result<Option<usize>, UriNormalizeError> {
-    if path.is_empty() {
-        return Ok(None);
-    }
+    crate::ret_if!(path.is_empty(), Ok(None));
     bail_if!(path[0] == 0, UriNormalizeError::EmbeddedNul);
-    if path[0] == b'.' && is_dot_segment_at(path, 0) {
-        return Ok(Some(0));
-    }
-    if path.len() >= MAX_NORMALIZE_DEPTH * 2 - 1 {
-        return find_dirty_path_deep(path);
-    }
+    crate::ret_if!(path[0] == b'.' && is_dot_segment_at(path, 0), Ok(Some(0)));
+    crate::ret_if!(path.len() >= MAX_NORMALIZE_DEPTH * 2 - 1, find_dirty_path_deep(path));
     Ok(scan_path_swar::<true, false, false>(path, false)?.0)
 }
 #[inline(always)]
@@ -1859,9 +1769,7 @@ fn scan_seg_delim_swar(path: &[u8], mut i: usize) -> Result<usize, UriNormalizeE
     while i < path.len() {
         let b = path[i];
         bail_if!(b == 0, UriNormalizeError::EmbeddedNul);
-        if b == b'/' || b == b'%' {
-            return Ok(i);
-        }
+        crate::ret_if!(b == b'/' || b == b'%', Ok(i));
         i += 1;
     }
     Ok(path.len())
@@ -1877,6 +1785,13 @@ impl SegmentStack {
         Self { starts: [0u32; MAX_NORMALIZE_DEPTH], depth: 0, base }
     }
     #[inline(always)]
+    fn pop_seg(&mut self, out: &mut dyn ByteSink) -> bool {
+        crate::ret_if!(self.depth == 0, false);
+        self.depth -= 1;
+        out.truncate(self.base + self.starts[self.depth] as usize);
+        true
+    }
+    #[inline(always)]
     fn push_seg<const LEADING_SLASH: bool>(&mut self, has_leading: bool, out: &mut dyn ByteSink) -> Result<(), UriNormalizeError> {
         bail_if!(self.depth >= MAX_NORMALIZE_DEPTH, UriNormalizeError::PathTooDeep);
         self.starts[self.depth] = u32::try_from(out.len() - self.base).map_err(|_| UriNormalizeError::BufferTooSmall)?;
@@ -1885,15 +1800,6 @@ impl SegmentStack {
         }
         self.depth += 1;
         Ok(())
-    }
-    #[inline(always)]
-    fn pop_seg(&mut self, out: &mut dyn ByteSink) -> bool {
-        if self.depth == 0 {
-            return false;
-        }
-        self.depth -= 1;
-        out.truncate(self.base + self.starts[self.depth] as usize);
-        true
     }
 }
 #[inline]
@@ -1950,9 +1856,7 @@ fn normalize_main_loop(path: &[u8], segs: &mut SegmentStack, i: &mut usize, trai
                     nxt @ (None | Some(b'/')) => {
                         bail_if!(!segs.pop_seg(o), UriNormalizeError::PathTraversal);
                         *trailing_slash = true;
-                        if nxt.is_none() {
-                            break;
-                        }
+                        crate::brk_if!(nxt.is_none());
                         cur = next_decoded_byte(path, i)?;
                         continue;
                     }
@@ -2021,21 +1925,6 @@ pub fn normalize_path<'a, S: ByteSink + ?Sized>(path: &'a [u8], out: &mut S) -> 
 pub fn _is_clean_path(path: &[u8]) -> bool {
     !path.is_empty() && path[0] == b'/' && matches!(scan_path_swar::<true, false, false>(path, false), Ok((None, _)))
 }
-#[doc = "Normalizes an RFC 3986 URI path into a caller-supplied stack slice `buf`, returning `path` zero-copy on the fast path."]
-#[inline]
-pub fn normalize_path_slice<'a>(path: &'a [u8], buf: &'a mut [u8]) -> Result<&'a [u8], UriNormalizeError> {
-    decoded_to_slice(path, buf, normalize_path)
-}
-#[doc = "Normalizes an RFC 3986 URI path, returning [`Cow::Borrowed`] zero-copy when no `%` is present or [`Cow::Owned`] when rewritten."]
-#[cfg(feature = "alloc")]
-#[inline]
-pub fn normalize_path_cow(path: &[u8]) -> Result<Cow<'_, [u8]>, UriNormalizeError> {
-    decoded_to_cow(path, normalize_path)
-}
-#[inline]
-pub(crate) fn parse_authority_no_empty_port(s: &[u8]) -> Option<Authority> {
-    (!s.is_empty() && s.last() != Some(&b':')).then(|| parse_authority_bytes(s).ok()).flatten()
-}
 crate::doc_err_enum! {
     /// Error returned by [`UriBuilder`] when validating or emitting a URI target.
     #[non_exhaustive]
@@ -2066,58 +1955,15 @@ crate::doc_err_enum! {
     }
 }
 crate::impl_from_sink_overflow!(UriResolveError => BufferTooSmall);
-#[inline(always)]
-fn has_ctl_or_frag(s: &[u8]) -> bool {
-    s.iter().any(|&b| b < 0x20 || b == 0x7F || b == b'#')
-}
-#[inline(always)]
-fn write_opt_port<S: ByteSink + ?Sized>(port: Option<u16>, out: &mut S) -> Result<(), SinkOverflow> {
-    if let Some(p) = port {
-        out.try_push(b':')?;
-        crate::write_u64_sink(p as u64, out)?;
-    }
-    Ok(())
-}
-#[cold]
-#[inline(never)]
-fn classify_build_err(s: &[u8], err: UriBuildError) -> UriBuildError {
-    if has_ctl_or_frag(s) {
-        UriBuildError::InvalidControlByte
-    } else {
-        err
-    }
-}
-#[inline]
-fn path_no_query_valid(path: &[u8]) -> bool {
-    pchar_scan::<true, false>(path, 0, path.len(), false) == Some(None)
-}
 #[inline]
 fn validate_host_parts(host: &[u8]) -> Result<(&[u8], bool), UriBuildError> {
     bail_if!(host.is_empty(), UriBuildError::InvalidHost);
-    if host[0] != b'[' && crate::_swar::find_byte_swar(host, b':').is_some() && is_bare_ipv6(host) {
-        return Ok((host, true));
-    }
+    crate::ret_if!(host[0] != b'[' && crate::_swar::find_byte_swar(host, b':').is_some() && is_bare_ipv6(host), Ok((host, true)));
     let Some((hl, port, _)) = parse_host_parts(host) else {
         return Err(classify_build_err(host, UriBuildError::InvalidHost));
     };
-    if hl != host.len() || port.is_some() {
-        return Err(classify_build_err(host, UriBuildError::InvalidHost));
-    }
+    crate::bail_if!(hl != host.len() || port.is_some(), classify_build_err(host, UriBuildError::InvalidHost));
     Ok((host, false))
-}
-#[inline]
-fn validate_build_path(path: &[u8]) -> Result<(), UriBuildError> {
-    if !path_no_query_valid(path) {
-        return Err(classify_build_err(path, UriBuildError::InvalidPath));
-    }
-    Ok(())
-}
-#[inline]
-fn validate_build_query(query: &[u8]) -> Result<(), UriBuildError> {
-    if !pchar_valid(query, false) {
-        return Err(classify_build_err(query, UriBuildError::InvalidQuery));
-    }
-    Ok(())
 }
 struct ValidatedUri<'a> {
     form: TargetForm,
@@ -2183,30 +2029,14 @@ pub struct UriBuilder<'a> {
     asterisk: bool,
 }
 impl<'a> UriBuilder<'a> {
-    #[doc = "Creates an empty [`UriBuilder`]."]
-    #[inline(always)]
-    pub const fn new() -> Self {
-        Self { scheme: None, authority_raw: None, host: None, port: None, path: None, query: None, asterisk: false }
+    crate::pub_getters! {
+    #[inline(always)] const fn new() -> Self => Self { scheme: None, authority_raw: None, host: None, port: None, path: None, query: None, asterisk: false }, "Creates an empty [`UriBuilder`].";
+    #[inline(always)] const fn asterisk() -> Self => Self { asterisk: true, ..Self::new() }, "Creates a [`UriBuilder`] configured for RFC 9112 §3.2.4 asterisk-form (`*`).";
     }
-    #[doc = "Creates a [`UriBuilder`] configured for RFC 9112 §3.2.4 asterisk-form (`*`)."]
-    #[inline(always)]
-    pub const fn asterisk() -> Self {
-        Self { asterisk: true, ..Self::new() }
-    }
-    #[doc = "Seeds a [`UriBuilder`] from an existing [`ParsedTarget`] and its backing buffer `buf`."]
+    #[doc = "Validates all components and transactionally writes the formatted URI into `out`."]
     #[inline]
-    pub fn from_parsed(target: ParsedTarget, buf: &'a [u8]) -> Self {
-        if matches!(target.form, TargetForm::Asterisk) {
-            return Self::asterisk();
-        }
-        let mut b = Self { scheme: target.scheme_slice(buf), ..Self::new() };
-        if let Some(a) = target.authority {
-            (b.host, b.port) = (Some(a.host_slice(buf)), a.port);
-        }
-        if let Some(pq) = target.path_and_query {
-            (b.path, b.query) = (Some(pq.path_slice(buf)), pq.query_slice(buf));
-        }
-        b
+    pub fn write_into<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, UriBuildError> {
+        self.write_into_with_form(out).map(|(n, _)| n)
     }
     #[doc = "Sets the URI scheme (e.g. `b\"https\"`)."]
     #[inline(always)]
@@ -2225,6 +2055,22 @@ impl<'a> UriBuilder<'a> {
     pub const fn host(mut self, host: &'a [u8]) -> Self {
         (self.host, self.authority_raw, self.asterisk) = (Some(host), None, false);
         self
+    }
+    #[doc = "Sets both path and optional query from a combined `path[?query]` slice."]
+    #[inline]
+    pub fn path_and_query(mut self, pq: &'a [u8]) -> Self {
+        let (p, q) = crate::split_byte_swar(pq, b'?');
+        (self.path, self.query, self.asterisk) = (Some(p), q, false);
+        self
+    }
+    #[doc = "Validates and formats this URI into a newly allocated `Vec<u8>`."]
+    #[cfg(feature = "alloc")]
+    #[inline]
+    pub fn build_vec(&self) -> Result<Vec<u8>, UriBuildError> {
+        let v = self.validate()?;
+        let mut out = Vec::with_capacity(v.total_len);
+        v.write_long_dyn(&mut out)?;
+        Ok(out)
     }
     #[doc = "Sets the numeric TCP port."]
     #[inline(always)]
@@ -2250,12 +2096,18 @@ impl<'a> UriBuilder<'a> {
         (self.query, self.asterisk) = (Some(query), false);
         self
     }
-    #[doc = "Sets both path and optional query from a combined `path[?query]` slice."]
+    #[doc = "Seeds a [`UriBuilder`] from an existing [`ParsedTarget`] and its backing buffer `buf`."]
     #[inline]
-    pub fn path_and_query(mut self, pq: &'a [u8]) -> Self {
-        let (p, q) = crate::split_byte_swar(pq, b'?');
-        (self.path, self.query, self.asterisk) = (Some(p), q, false);
-        self
+    pub fn from_parsed(target: ParsedTarget, buf: &'a [u8]) -> Self {
+        crate::ret_if!(matches!(target.form, TargetForm::Asterisk), Self::asterisk());
+        let mut b = Self { scheme: target.scheme_slice(buf), ..Self::new() };
+        if let Some(a) = target.authority {
+            (b.host, b.port) = (Some(a.host_slice(buf)), a.port);
+        }
+        if let Some(pq) = target.path_and_query {
+            (b.path, b.query) = (Some(pq.path_slice(buf)), pq.query_slice(buf));
+        }
+        b
     }
     #[inline]
     fn validate_authority(&self, require_port: bool) -> Result<(&'a [u8], bool, Option<u16>), UriBuildError> {
@@ -2286,9 +2138,7 @@ impl<'a> UriBuilder<'a> {
             return Ok(ValidatedUri { form: TargetForm::Asterisk, scheme: None, host: None, bracket_ipv6: false, port: None, path: None, query: None, total_len: 1 });
         }
         if let Some(scheme) = self.scheme {
-            if !scheme_valid(scheme) {
-                return Err(classify_build_err(scheme, UriBuildError::InvalidScheme));
-            }
+            crate::bail_if!(!scheme_valid(scheme), classify_build_err(scheme, UriBuildError::InvalidScheme));
             let (host, bracket_ipv6, port) = self.validate_authority(false)?;
             let path = match self.path {
                 Some(p) if !p.is_empty() => {
@@ -2332,11 +2182,6 @@ impl<'a> UriBuilder<'a> {
         }
         v.write_long_dyn(&mut crate::sink::DynSinkRef(out)).map(|n| (n, v.form))
     }
-    #[doc = "Validates all components and transactionally writes the formatted URI into `out`."]
-    #[inline]
-    pub fn write_into<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, UriBuildError> {
-        self.write_into_with_form(out).map(|(n, _)| n)
-    }
     #[doc = "Validates and formats this URI into a caller-supplied stack slice `dst`."]
     #[inline]
     pub fn write_slice<'b>(&self, dst: &'b mut [u8]) -> Result<&'b [u8], UriBuildError> {
@@ -2345,39 +2190,6 @@ impl<'a> UriBuilder<'a> {
         v.write_to_slice(out);
         Ok(&dst[..v.total_len])
     }
-    #[doc = "Validates and formats this URI into a newly allocated `Vec<u8>`."]
-    #[cfg(feature = "alloc")]
-    #[inline]
-    pub fn build_vec(&self) -> Result<Vec<u8>, UriBuildError> {
-        let v = self.validate()?;
-        let mut out = Vec::with_capacity(v.total_len);
-        v.write_long_dyn(&mut out)?;
-        Ok(out)
-    }
-}
-#[inline(always)]
-fn check_ref_bytes(s: &[u8]) -> Result<(), UriResolveError> {
-    if crate::is_all_vchar_sp(s) {
-        return Ok(());
-    }
-    for &b in s {
-        bail_if!(b == 0, UriResolveError::EmbeddedNul);
-        bail_if!(b < 0x20 || b == 0x7F, UriResolveError::InvalidReference);
-    }
-    Ok(())
-}
-#[cold]
-#[inline(never)]
-fn invalid_ref_or_nul(tail: &[u8]) -> UriResolveError {
-    if crate::_swar::find_byte_swar(tail, 0).is_some() {
-        UriResolveError::EmbeddedNul
-    } else {
-        UriResolveError::InvalidReference
-    }
-}
-#[inline(always)]
-fn is_dot_segment_in_ref(s: &[u8], d: usize) -> bool {
-    (d == 0 || s[d - 1] == b'/') && is_dot_segment_at_with::<true>(s, d)
 }
 type ScannedRefPq<'a> = (&'a [u8], Option<&'a [u8]>, bool);
 #[inline(always)]
@@ -2389,9 +2201,7 @@ fn scan_pq_masks(s: &[u8], i: usize, qm: u64, mut dm: u64, shift: u32, query_pos
         let q_lim = query_pos.unwrap_or(usize::MAX);
         while dm != 0 {
             let pos = i + (dm.trailing_zeros() >> shift) as usize;
-            if pos >= q_lim {
-                break;
-            }
+            crate::brk_if!(pos >= q_lim);
             if is_dot_segment_in_ref(s, pos) {
                 *path_has_dot_seg = true;
                 break;
@@ -2406,9 +2216,7 @@ fn scan_ref_pq_single_pass(s: &[u8], mut i: usize) -> Result<ScannedRefPq<'_>, U
     while i < len {
         while i + 16 <= len {
             let c = chunk16(s, i);
-            if u128::from_ne_bytes(bad_pchar(c)) != 0 {
-                break;
-            }
+            crate::brk_if!(u128::from_ne_bytes(bad_pchar(c)) != 0);
             if query_pos.is_none() {
                 scan_pq_masks(s, i, byte_mask_16(c, b'?') as u64, byte_mask_16(c, b'.') as u64, 0, &mut query_pos, &mut path_has_dot_seg);
             }
@@ -2416,39 +2224,27 @@ fn scan_ref_pq_single_pass(s: &[u8], mut i: usize) -> Result<ScannedRefPq<'_>, U
         }
         while i + 8 <= len {
             let w = read_le_u64(s, i);
-            if _swar_bad_pchar8(w) != 0 {
-                break;
-            }
+            crate::brk_if!(_swar_bad_pchar8(w) != 0);
             if query_pos.is_none() {
                 scan_pq_masks(s, i, _swar::word_has_mask(w, b'?'), _swar::word_has_mask(w, b'.'), 3, &mut query_pos, &mut path_has_dot_seg);
             }
             i += 8;
         }
-        if i == len {
-            break;
-        }
+        crate::brk_if!(i == len);
         let b = s[i];
         if b == b'#' {
             check_ref_bytes(&s[i + 1..])?;
             end = i;
             break;
         }
-        if b == 0 {
-            return Err(UriResolveError::EmbeddedNul);
-        }
-        if b < 0x20 || b == 0x7F {
-            return Err(UriResolveError::InvalidReference);
-        }
+        crate::bail_if!(b == 0, UriResolveError::EmbeddedNul);
+        crate::bail_if!(b < 0x20 || b == 0x7F, UriResolveError::InvalidReference);
         if b == b'%' {
-            if !hex2_ok(s, i) {
-                return Err(invalid_ref_or_nul(&s[i + 1..]));
-            }
+            crate::bail_if!(!hex2_ok(s, i), invalid_ref_or_nul(&s[i + 1..]));
             i += 3;
             continue;
         }
-        if (CHAR_FLAGS[b as usize] & CF_PCHAR_MASK) != 1 {
-            return Err(invalid_ref_or_nul(&s[i + 1..]));
-        }
+        crate::bail_if!((CHAR_FLAGS[b as usize] & CF_PCHAR_MASK) != 1, invalid_ref_or_nul(&s[i + 1..]));
         if query_pos.is_none() {
             if b == b'?' {
                 query_pos = Some(i);
@@ -2507,23 +2303,13 @@ fn parse_ref_single_pass(reference: &[u8]) -> Result<ParsedRef<'_>, UriResolveEr
                 let no_frag = split_ref_head_no_frag(&reference[i + 1..])?;
                 return Ok(ParsedRef::Scheme(&reference[..i], no_frag));
             }
-            if !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
-                break;
-            }
+            crate::brk_if!(!(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')));
             i += 1;
         }
         resume = i;
     }
     let (r_path, r_query, has_dot_seg) = scan_ref_pq_single_pass(reference, resume)?;
     Ok(ParsedRef::Relative(r_path, r_query, has_dot_seg))
-}
-#[inline(always)]
-fn pair_byte(a: &[u8], b: &[u8], i: usize) -> u8 {
-    if i < a.len() {
-        a[i]
-    } else {
-        b[i - a.len()]
-    }
 }
 #[inline(always)]
 fn write_pair_range(a: &[u8], b: &[u8], start: usize, end: usize, out: &mut dyn ByteSink) -> Result<(), SinkOverflow> {
@@ -2541,9 +2327,7 @@ pub(crate) fn slice_has_dot_segment(a: &[u8]) -> bool {
     let mut off = 0usize;
     while let Some(rel) = crate::_swar::find_byte_swar(&a[off..], b'.') {
         let i = off + rel;
-        if (i == 0 || a[i - 1] == b'/') && is_dot_segment_at(a, i) {
-            return true;
-        }
+        crate::ret_if!((i == 0 || a[i - 1] == b'/') && is_dot_segment_at(a, i), true);
         off = i + 1;
     }
     false
@@ -2607,9 +2391,7 @@ fn count_slashes_simd(s: &[u8]) -> usize {
 #[inline(never)]
 fn check_pair_depth(a: &[u8], b: &[u8]) -> Result<(), UriResolveError> {
     let total = a.len().saturating_add(b.len());
-    if total == 0 {
-        return Ok(());
-    }
+    crate::ret_if!(total == 0, Ok(()));
     let lead = usize::from(pair_byte(a, b, 0) == b'/');
     let slashes = count_slashes_simd(a) + count_slashes_simd(b) - lead;
     let trailing = usize::from(total > lead && pair_byte(a, b, total - 1) != b'/');
@@ -2619,9 +2401,7 @@ fn check_pair_depth(a: &[u8], b: &[u8]) -> Result<(), UriResolveError> {
 #[inline]
 fn remove_dot_segments_pair(a: &[u8], b: &[u8], b_has_dot_seg: bool, out: &mut dyn ByteSink) -> Result<(), UriResolveError> {
     let total = a.len().saturating_add(b.len());
-    if total == 0 {
-        return Ok(());
-    }
+    crate::ret_if!(total == 0, Ok(()));
     if !b_has_dot_seg && !slice_has_dot_segment(a) {
         if total >= MAX_NORMALIZE_DEPTH {
             check_pair_depth(a, b)?;
@@ -2747,11 +2527,6 @@ pub fn resolve_reference<S: ByteSink + ?Sized>(base: &[u8], reference: &[u8], ou
     };
     resolve_parsed_reference(parsed, base, reference, out)
 }
-#[doc = "Alias for [`resolve_reference`] writing the resolved URI into `out`."]
-#[inline]
-pub fn resolve_reference_into<S: ByteSink + ?Sized>(base: &[u8], reference: &[u8], out: &mut S) -> Result<usize, UriResolveError> {
-    resolve_reference(base, reference, out)
-}
 #[doc = "Resolves an RFC 3986 §5.2 URI `reference` against an absolute `base` URI into a stack slice `dst`."]
 #[inline]
 pub fn resolve_reference_slice<'a>(base: &[u8], reference: &[u8], dst: &'a mut [u8]) -> Result<&'a [u8], UriResolveError> {
@@ -2790,23 +2565,6 @@ fn write_query_entry_to(sep: Option<u8>, key: &[u8], value: Option<&[u8]>, out: 
 fn write_query_entry(sep: Option<u8>, key: &[u8], value: Option<&[u8]>, out: &mut dyn ByteSink) -> Result<usize, UriBuildError> {
     if find_first_encode_unsafe(key, EncodeSet::Unreserved).is_none() && value.is_none_or(|v| find_first_encode_unsafe(v, EncodeSet::Unreserved).is_none()) {
         let total = usize::from(sep.is_some()) + key.len() + value.map_or(0, |v| 1 + v.len());
-        if !out.claim_is_zero_fill()
-            && let Some(dst) = out.try_claim_slice(total)
-        {
-            let mut pos = 0usize;
-            if let Some(s) = sep {
-                dst[0] = s;
-                pos = 1;
-            }
-            dst[pos..pos + key.len()].copy_from_slice(key);
-            pos += key.len();
-            if let Some(v) = value {
-                dst[pos] = b'=';
-                pos += 1;
-                dst[pos..pos + v.len()].copy_from_slice(v);
-            }
-            return Ok(total);
-        }
         let sep_arr = [sep.unwrap_or(0)];
         let sep_slice: &[u8] = if sep.is_some() { &sep_arr } else { b"" };
         match value {
@@ -2817,11 +2575,9 @@ fn write_query_entry(sep: Option<u8>, key: &[u8], value: Option<&[u8]>, out: &mu
     }
     crate::sink::stage_atomic::<128, _>(out, 0, |st| write_query_entry_to(sep, key, value, st))
 }
-/// Transactionally percent-encodes a single URI query key or value into `out` using RFC 3986
-/// `unreserved` bytes verbatim and uppercase `%XX` for all other non-control bytes.
+/// Transactionally percent-encodes a single URI query key or value into `out` using RFC 3986 `unreserved` bytes verbatim and uppercase `%XX` for all other non-control bytes.
 ///
-/// Rejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) with
-/// [`UriBuildError::InvalidControlByte`] to prevent request-line or header injection.
+/// Rejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) with [`UriBuildError::InvalidControlByte`] to prevent request-line or header injection.
 #[inline]
 pub fn encode_query_component<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Result<usize, UriBuildError> {
     match find_first_encode_unsafe(input, EncodeSet::Unreserved) {
@@ -2834,9 +2590,7 @@ pub fn encode_query_component<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -
 }
 #[inline(never)]
 fn encode_query_pairs_dyn(pairs: &[(&[u8], &[u8])], out: &mut dyn ByteSink) -> Result<usize, UriBuildError> {
-    if pairs.is_empty() {
-        return Ok(0);
-    }
+    crate::ret_if!(pairs.is_empty(), Ok(0));
     let mut total = 0usize;
     let mut all_safe = true;
     for (idx, &(k, v)) in pairs.iter().enumerate() {
@@ -2846,38 +2600,36 @@ fn encode_query_pairs_dyn(pairs: &[(&[u8], &[u8])], out: &mut dyn ByteSink) -> R
         }
     }
     if all_safe {
-        if !out.claim_is_zero_fill()
-            && let Some(dst) = out.try_claim_slice(total)
-        {
-            let mut pos = 0usize;
-            for (idx, &(k, v)) in pairs.iter().enumerate() {
-                if idx > 0 {
-                    dst[pos] = b'&';
+        return crate::sink::write_claimed_or_atomic(
+            out,
+            total,
+            |dst| {
+                let mut pos = 0usize;
+                for (idx, &(k, v)) in pairs.iter().enumerate() {
+                    if idx > 0 {
+                        dst[pos] = b'&';
+                        pos += 1;
+                    }
+                    dst[pos..pos + k.len()].copy_from_slice(k);
+                    pos += k.len();
+                    dst[pos] = b'=';
                     pos += 1;
+                    dst[pos..pos + v.len()].copy_from_slice(v);
+                    pos += v.len();
                 }
-                dst[pos..pos + k.len()].copy_from_slice(k);
-                pos += k.len();
-                dst[pos] = b'=';
-                pos += 1;
-                dst[pos..pos + v.len()].copy_from_slice(v);
-                pos += v.len();
-            }
-            return Ok(total);
-        }
-        if out.is_unbounded() {
-            out.reserve(total);
-        }
-        return write_atomic(out, |s| {
-            for (idx, &(k, v)) in pairs.iter().enumerate() {
-                if idx > 0 {
-                    s.try_push(b'&')?;
+            },
+            |s| {
+                for (idx, &(k, v)) in pairs.iter().enumerate() {
+                    if idx > 0 {
+                        s.try_push(b'&')?;
+                    }
+                    s.try_extend_from_slice(k)?;
+                    s.try_push(b'=')?;
+                    s.try_extend_from_slice(v)?;
                 }
-                s.try_extend_from_slice(k)?;
-                s.try_push(b'=')?;
-                s.try_extend_from_slice(v)?;
-            }
-            Ok::<(), UriBuildError>(())
-        });
+                Ok(())
+            },
+        );
     }
     let est = if out.is_unbounded() { total } else { 0 };
     crate::sink::stage_atomic::<128, _>(out, est, |st| {
@@ -2896,8 +2648,7 @@ pub fn encode_query_pairs<S: ByteSink + ?Sized>(pairs: &[(&[u8], &[u8])], out: &
 }
 /// Canonical zero-allocation streaming RFC 3986 query string encoder writing directly into any [`ByteSink`].
 ///
-/// Rejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) atomically on every appended
-/// parameter. Prefer this type for streaming sink encoding; see `QueryStringBuilder` (requires `alloc`)
+/// Rejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) atomically on every appended parameter. Prefer this type for streaming sink encoding; see `QueryStringBuilder` (requires `alloc`)
 /// for owned `String` construction.
 pub struct QueryEncoder<'a, S: ByteSink + ?Sized> {
     out: &'a mut S,
@@ -2906,10 +2657,19 @@ pub struct QueryEncoder<'a, S: ByteSink + ?Sized> {
     written: usize,
 }
 impl<'a, S: ByteSink + ?Sized> QueryEncoder<'a, S> {
-    #[doc = "Creates a new [`QueryEncoder`] writing into `out`."]
+    crate::pub_getters! {
+    "Creates a new [`QueryEncoder`] writing into `out`." => fn new(out: &'a mut S) -> Self = Self { out, has_pair: false, first_sep: 0, written: 0 };
+    #[inline(always)] const bytes_written(&self) -> usize => self.written, "Returns the total number of bytes written by this encoder so far.";
+    }
+    #[doc = "Transactionally appends a percent-encoded `key=value` parameter (preceded by `&` if not the first parameter)."]
     #[inline]
-    pub fn new(out: &'a mut S) -> Self {
-        Self { out, has_pair: false, first_sep: 0, written: 0 }
+    pub fn pair(&mut self, key: &[u8], value: &[u8]) -> Result<&mut Self, UriBuildError> {
+        self.push_entry(key, Some(value))
+    }
+    #[doc = "Transactionally appends a percent-encoded value-less flag parameter `key` (preceded by `&` if not the first parameter)."]
+    #[inline]
+    pub fn flag(&mut self, key: &[u8]) -> Result<&mut Self, UriBuildError> {
+        self.push_entry(key, None)
     }
     #[doc(hidden)]
     #[inline]
@@ -2929,21 +2689,6 @@ impl<'a, S: ByteSink + ?Sized> QueryEncoder<'a, S> {
         self.has_pair = true;
         self.written += n;
         Ok(self)
-    }
-    #[doc = "Transactionally appends a percent-encoded `key=value` parameter (preceded by `&` if not the first parameter)."]
-    #[inline]
-    pub fn pair(&mut self, key: &[u8], value: &[u8]) -> Result<&mut Self, UriBuildError> {
-        self.push_entry(key, Some(value))
-    }
-    #[doc = "Transactionally appends a percent-encoded value-less flag parameter `key` (preceded by `&` if not the first parameter)."]
-    #[inline]
-    pub fn flag(&mut self, key: &[u8]) -> Result<&mut Self, UriBuildError> {
-        self.push_entry(key, None)
-    }
-    #[doc = "Returns the total number of bytes written by this encoder so far."]
-    #[inline(always)]
-    pub const fn bytes_written(&self) -> usize {
-        self.written
     }
 }
 #[cfg(feature = "alloc")]
@@ -2990,22 +2735,16 @@ pub struct QueryBuilder {
 }
 #[cfg(feature = "alloc")]
 impl QueryBuilder {
-    #[doc = "Creates an empty [`QueryBuilder`] without allocating."]
-    #[inline]
-    pub const fn new() -> Self {
-        Self { buf: String::new(), has_pair: false }
+    crate::pub_getters! {
+    "Creates an empty [`QueryBuilder`] without allocating." => const fn new() -> Self = Self { buf: String::new(), has_pair: false };
+    "Creates an empty [`QueryBuilder`] pre-allocated for at least `capacity` bytes." => fn with_capacity(capacity: usize) -> Self = Self { buf: String::with_capacity(capacity), has_pair: false };
+    #[inline(always)] into_string(self) -> String => self.buf, "Consumes this builder and returns the encoded `String` (without leading `?`).";
+    #[inline(always)] into_bytes(self) -> Vec<u8> => self.buf.into_bytes(), "Consumes this builder and returns the encoded `Vec<u8>` (without leading `?`).";
     }
-    #[doc = "Creates an empty [`QueryBuilder`] pre-allocated for at least `capacity` bytes."]
+    #[doc = "Transactionally appends a percent-encoded value-less flag parameter `key`."]
     #[inline]
-    pub fn with_capacity(capacity: usize) -> Self {
-        Self { buf: String::with_capacity(capacity), has_pair: false }
-    }
-    #[inline]
-    fn push_entry(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<&mut Self, UriBuildError> {
-        let mut sink = AsciiStringSink(&mut self.buf);
-        write_query_entry(self.has_pair.then_some(b'&'), key, value, &mut sink)?;
-        self.has_pair = true;
-        Ok(self)
+    pub fn flag(&mut self, key: impl AsRef<[u8]>) -> Result<&mut Self, UriBuildError> {
+        self.push_entry(key.as_ref(), None)
     }
     #[doc = "Transactionally appends a percent-encoded `key=value` parameter."]
     #[inline]
@@ -3018,23 +2757,12 @@ impl QueryBuilder {
         self.pair(key, value)?;
         Ok(self)
     }
-    #[doc = "Transactionally appends a percent-encoded value-less flag parameter `key`."]
-    #[inline]
-    pub fn flag(&mut self, key: impl AsRef<[u8]>) -> Result<&mut Self, UriBuildError> {
-        self.push_entry(key.as_ref(), None)
-    }
     #[doc = "Fluent builder variant of [`Self::flag`]."]
     #[inline]
     pub fn append_flag(mut self, key: impl AsRef<[u8]>) -> Result<Self, UriBuildError> {
         self.flag(key)?;
         Ok(self)
     }
-    crate::pub_getters!(
-        #[inline(always)] as_bytes(&self) -> &[u8] => self.buf.as_bytes(), "Returns the encoded query bytes (without leading `?`).";
-        #[inline(always)] as_str(&self) -> &str => self.buf.as_str(), "Returns the encoded query string (without leading `?`).";
-        #[inline(always)] len(&self) -> usize => self.buf.len(), "Returns the encoded byte length.";
-        #[inline(always)] is_empty(&self) -> bool => self.buf.is_empty(), "Returns `true` if no parameters have been appended.";
-    );
     #[doc = "Clears all appended parameters while retaining allocated capacity."]
     #[inline]
     pub fn clear(&mut self) {
@@ -3047,16 +2775,19 @@ impl QueryBuilder {
         out.try_extend_from_slice(self.buf.as_bytes())?;
         Ok(self.buf.len())
     }
-    #[doc = "Consumes this builder and returns the encoded `String` (without leading `?`)."]
-    #[inline(always)]
-    pub fn into_string(self) -> String {
-        self.buf
+    #[inline]
+    fn push_entry(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<&mut Self, UriBuildError> {
+        let mut sink = AsciiStringSink(&mut self.buf);
+        write_query_entry(self.has_pair.then_some(b'&'), key, value, &mut sink)?;
+        self.has_pair = true;
+        Ok(self)
     }
-    #[doc = "Consumes this builder and returns the encoded `Vec<u8>` (without leading `?`)."]
-    #[inline(always)]
-    pub fn into_bytes(self) -> Vec<u8> {
-        self.buf.into_bytes()
-    }
+    crate::pub_getters!(
+        #[inline(always)] as_bytes(&self) -> &[u8] => self.buf.as_bytes(), "Returns the encoded query bytes (without leading `?`).";
+        #[inline(always)] as_str(&self) -> &str => self.buf.as_str(), "Returns the encoded query string (without leading `?`).";
+        #[inline(always)] len(&self) -> usize => self.buf.len(), "Returns the encoded byte length.";
+        #[inline(always)] is_empty(&self) -> bool => self.buf.is_empty(), "Returns `true` if no parameters have been appended.";
+    );
 }
 #[cfg(feature = "alloc")]
 impl core::fmt::Display for QueryBuilder {
@@ -3064,7 +2795,6 @@ impl core::fmt::Display for QueryBuilder {
         f.write_str(&self.buf)
     }
 }
-
 crate::def_err_enum!(
     #[doc = "Errors returned by [`percent_decode_norm`] and [`normalize_path_norm`]."]
     pub enum PathNormError {
@@ -3103,22 +2833,8 @@ impl<'a> NormalizedPath<'a> {
         #[inline(always)] const is_borrowed(&self) -> bool => matches!(*self, Self::Borrowed(_)), "Returns `true` if the fast path returned a zero-copy borrow of the original input.";
     );
 }
-#[doc = "Fast SWAR check returning `true` iff `path` starts with `'/'` and contains no NUL, `%`, `//`, or `.`/`..` dot-segments."]
-#[inline]
-pub fn is_clean_path(path: &[u8]) -> bool {
-    _is_clean_path(path)
-}
-#[inline(always)]
-fn map_decoded<'a>(res: Result<Decoded<'a>, UriNormalizeError>, out: &'a [u8]) -> Result<NormalizedPath<'a>, PathNormError> {
-    match res.map_err(PathNormError::from)? {
-        Decoded::Borrowed(s) => Ok(NormalizedPath::Borrowed(s)),
-        Decoded::Written(n) => Ok(NormalizedPath::Normalized(&out[..n])),
-    }
-}
-#[doc = "Percent-decodes `input` into `out` with a zero-copy fast path when no `%` is present, failing closed on `\\0`, `%00`, and malformed `%XX`."]
-#[inline]
-pub fn percent_decode_norm<'a>(input: &'a [u8], out: &'a mut [u8]) -> Result<NormalizedPath<'a>, PathNormError> {
-    map_decoded(percent_decode(input, &mut SliceSink::new(out)), out)
+crate::pub_getters! {
+    "Fast SWAR check returning `true` iff `path` starts with `'/'` and contains no NUL, `%`, `//`, or `.`/`..` dot-segments." => fn is_clean_path(path: &[u8]) -> bool = _is_clean_path(path);
 }
 #[doc = "Percent-decodes and normalizes an origin-form URI path (`/`-prefixed) into `out` with a zero-copy fast path."]
 #[inline]
@@ -3127,7 +2843,6 @@ pub fn normalize_path_norm<'a>(input: &'a [u8], out: &'a mut [u8]) -> Result<Nor
     ensure!(input[0] == b'/', PathNormError::InvalidPath);
     map_decoded(normalize_path(input, &mut SliceSink::new(out)), out)
 }
-
 crate::def_err_enum!(
     #[doc = "Error returned when building a structured URI query string."]
     pub enum QueryBuildError {
@@ -3145,11 +2860,9 @@ impl From<UriBuildError> for QueryBuildError {
         }
     }
 }
-
 /// Zero-allocation, injection-safe structured URI query string builder writing into a [`ByteSink`].
 ///
-/// Percent-encodes every key and value using [`EncodeSet::Unreserved`] so `&`, `=`, `+`, `#`,
-/// `%`, spaces, and non-ASCII bytes cannot smuggle additional parameters, and rejects CR, LF,
+/// Percent-encodes every key and value using [`EncodeSet::Unreserved`] so `&`, `=`, `+`, `#`, `%`, spaces, and non-ASCII bytes cannot smuggle additional parameters, and rejects CR, LF,
 /// NUL, and all ASCII control characters (`< 0x20` or `0x7F`).
 pub struct SinkQueryBuilder<'a, S: ByteSink + ?Sized> {
     enc: QueryEncoder<'a, S>,
@@ -3161,15 +2874,11 @@ impl<S: ByteSink + ?Sized> core::fmt::Debug for SinkQueryBuilder<'_, S> {
     }
 }
 impl<'a, S: ByteSink + ?Sized> SinkQueryBuilder<'a, S> {
-    /// Creates a new [`SinkQueryBuilder`] writing bare `k=v&k2=v2` query pairs into `out`.
-    #[inline(always)]
-    pub fn new(out: &'a mut S) -> Self {
-        Self { enc: QueryEncoder::new(out), count: 0 }
-    }
-    /// Creates a new [`SinkQueryBuilder`] that prefixes the first emitted entry with `?`.
-    #[inline(always)]
-    pub fn with_leading_question_mark(out: &'a mut S) -> Self {
-        Self { enc: QueryEncoder::_with_leading_question_mark(out), count: 0 }
+    crate::pub_getters! {
+        #[inline(always)] fn new(out: &'a mut S) -> Self => Self { enc: QueryEncoder::new(out), count: 0 }, "Creates a new [`SinkQueryBuilder`] writing bare `k=v&k2=v2` query pairs into `out`.";
+        #[inline(always)] fn with_leading_question_mark(out: &'a mut S) -> Self =>
+            Self { enc: QueryEncoder::_with_leading_question_mark(out), count: 0 }, "Creates a new [`SinkQueryBuilder`] that prefixes the first emitted entry with `?`.";
+        #[inline(always)] finish(self) -> usize => self.enc.bytes_written(), "Finishes building and returns the total number of bytes written to the sink.";
     }
     /// Appends a percent-encoded `key=value` pair, rejecting CR/LF/NUL/CTL bytes.
     ///
@@ -3193,17 +2902,6 @@ impl<'a, S: ByteSink + ?Sized> SinkQueryBuilder<'a, S> {
         #[inline(always)] len(&self) -> usize => self.enc.bytes_written(), "Returns the number of bytes written by this builder so far.";
         #[inline(always)] const is_empty(&self) -> bool => self.count == 0, "Returns `true` if no query entries have been appended yet.";
     );
-    /// Finishes building and returns the total number of bytes written to the sink.
-    #[inline(always)]
-    pub fn finish(self) -> usize {
-        self.enc.bytes_written()
-    }
-}
-
-/// Encodes a slice of `(key, value)` query pairs atomically into `out` without allocation, returning [`QueryBuildError`].
-#[inline]
-pub fn encode_query_pairs_checked<S: ByteSink + ?Sized>(pairs: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, QueryBuildError> {
-    Ok(encode_query_pairs(pairs, out)?)
 }
 /// Encodes a slice of `(key, value)` query pairs into `dst` and returns the ASCII `&str`.
 #[inline]

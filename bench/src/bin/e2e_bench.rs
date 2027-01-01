@@ -4,10 +4,8 @@ mod e2e_common;
 use bench::httpbin_mh::serve_multi_ready;
 use bench::loopback::{h2_connect_and_handshake, serve_h1_static_conn, serve_h2_conn, serve_tcp_loop};
 use bench::{decode_base64_standard, die_arg, parse_flags, parse_json_value, parse_usize_flag, take_flag_val};
-use e2e_common::{
-    announce_ready, connect_tcp_stream, paced_start, percentile_us, read_http1_response, read_http1_response_from, read_proc_pss_kib, read_proc_rss_kib, run_concurrent_workers_raw, scheduled_instant, ChildGuard,
-    PeakProcMemSampler, SyncGate,
-};
+use e2e_common::proc_metrics::{read_proc_pss_kib, read_proc_rss_kib};
+use e2e_common::{announce_ready, connect_tcp_stream, paced_start, percentile_us, read_http1_response, read_http1_response_from, run_concurrent_workers_sampled, scheduled_instant, ChildGuard, PeakMemSample, SyncGate};
 use marbhttp_h2::H2Event;
 #[cfg(not(feature = "h3-quic"))]
 use marbhttp_h3::{
@@ -227,19 +225,14 @@ struct MetricContext {
     server_pid: Option<u32>,
 }
 
-fn summarize(ctx: MetricContext, mut samples_ns: Vec<u64>, wall: Duration, peak_srv_mem: Option<(u64, u64)>) -> BenchMetric {
+fn summarize(ctx: MetricContext, mut samples_ns: Vec<u64>, wall: Duration, peak_mem: PeakMemSample) -> BenchMetric {
     samples_ns.sort_unstable();
     let requests = samples_ns.len();
     let elapsed_s = wall.as_secs_f64().max(1e-9);
-    let client_rss_kib = read_proc_rss_kib(None);
-    let client_pss_kib = read_proc_pss_kib(None);
-    let (server_rss_kib, server_pss_kib) = match peak_srv_mem {
-        Some(pair) => pair,
-        None => match ctx.server_pid {
-            Some(pid) => (read_proc_rss_kib(Some(pid)), read_proc_pss_kib(Some(pid))),
-            None => (client_rss_kib, client_pss_kib),
-        },
-    };
+    let client_rss_kib = peak_mem.client_rss_kib;
+    let client_pss_kib = peak_mem.client_pss_kib;
+    let server_rss_kib = peak_mem.server_rss_kib;
+    let server_pss_kib = peak_mem.server_pss_kib;
     BenchMetric {
         name: ctx.name,
         protocol: ctx.protocol,
@@ -380,10 +373,8 @@ fn run_concurrent_workers<F>(concurrency: usize, iters: usize, label: &'static s
 where
     F: Fn(usize, &SyncGate) -> Result<Vec<u64>, String> + Send + Sync + 'static,
 {
-    let mem_sampler = PeakProcMemSampler::start(ctx.server_pid);
-    let (all_samples, wall) = run_concurrent_workers_raw(concurrency, iters, label, worker_fn)?;
-    let peak_srv_mem = mem_sampler.finish();
-    Ok(summarize(ctx, all_samples, wall, Some(peak_srv_mem)))
+    let (all_samples, wall, peak_mem) = run_concurrent_workers_sampled(concurrency, iters, label, ctx.server_pid, worker_fn)?;
+    Ok(summarize(ctx, all_samples, wall, peak_mem))
 }
 
 fn serve_tcp_multithreaded(listener: TcpListener, server_threads: usize, stop: Option<Arc<AtomicBool>>, handler: impl Fn(TcpStream) + Send + Sync + 'static) {
@@ -1962,6 +1953,97 @@ impl H3UdpClientState {
     }
 }
 
+#[cfg(all(not(feature = "h3-quic"), target_os = "linux"))]
+fn wait_h3_udp_readable(sock: &UdpSocket, timeout: Duration) {
+    use std::os::unix::io::AsRawFd;
+
+    if timeout.is_zero() {
+        return;
+    }
+    let capped = timeout.min(Duration::from_millis(50));
+    let ts = libc::timespec { tv_sec: capped.as_secs() as libc::time_t, tv_nsec: capped.subsec_nanos() as libc::c_long };
+    let mut pfd = libc::pollfd { fd: sock.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: `pfd` is a valid stack-allocated `pollfd` for 1 descriptor and `ts` is a valid `timespec`.
+    let _ = unsafe { libc::ppoll(&mut pfd, 1, &ts, std::ptr::null()) };
+}
+
+#[cfg(all(not(feature = "h3-quic"), not(target_os = "linux")))]
+fn wait_h3_udp_readable(_sock: &UdpSocket, timeout: Duration) {
+    let wait = timeout.min(Duration::from_millis(1));
+    if !wait.is_zero() {
+        thread::sleep(wait);
+    }
+}
+
+#[cfg(not(feature = "h3-quic"))]
+fn run_h3_udp_open_loop_worker(state: &mut H3UdpClientState, sock: &UdpSocket, worker_idx: usize, cfg: RunCfg, iters: usize, samples: &mut Vec<u64>) -> Result<usize, String> {
+    sock.set_nonblocking(true).map_err(|e| format!("h3 set_nonblocking: {e}"))?;
+    let max_in_flight = cfg.h2_in_flight.clamp(1, 64);
+    let mut in_flight: [Option<Instant>; 256] = [None; 256];
+    let mut in_flight_len = 0usize;
+    let mut peak_in_flight = 0usize;
+    let mut rbuf = [0u8; 4096];
+    let worker_start = Instant::now();
+    let mut sent = 0usize;
+    let mut last_progress = Instant::now();
+
+    while sent < iters || in_flight_len > 0 {
+        let mut progressed = false;
+        while sent < iters && in_flight_len < max_in_flight {
+            let due = scheduled_instant(worker_start, worker_idx, sent, cfg.concurrency, cfg.target_rps);
+            if due > Instant::now() {
+                break;
+            }
+            let seq = cfg.warmup + sent;
+            let pn = (seq & 0xff) as u8;
+            if in_flight[pn as usize].is_some() {
+                break;
+            }
+            state.build_request_pkt(pn, (seq as u64) * 4)?;
+            match sock.send(&state.req_pkt) {
+                Ok(_) => {
+                    in_flight[pn as usize] = Some(due);
+                    in_flight_len += 1;
+                    peak_in_flight = peak_in_flight.max(in_flight_len);
+                    sent += 1;
+                    progressed = true;
+                    last_progress = Instant::now();
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) => return Err(format!("h3 open-loop send: {e}")),
+            }
+        }
+        loop {
+            match sock.recv(&mut rbuf) {
+                Ok(n) => {
+                    progressed = true;
+                    let resp_pn = state.verify_h3_response(&rbuf[..n])?;
+                    let t0 = in_flight[resp_pn as usize].take().ok_or_else(|| format!("h3 open-loop unexpected pn {resp_pn}"))?;
+                    in_flight_len -= 1;
+                    samples.push(t0.elapsed().as_nanos() as u64);
+                    last_progress = Instant::now();
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) => return Err(format!("h3 open-loop recv: {e}")),
+            }
+        }
+        if in_flight_len > 0 && last_progress.elapsed() > Duration::from_secs(2) {
+            return Err(format!("h3 open-loop recv timed out (sent={sent}/{iters} in_flight={in_flight_len})"));
+        }
+        if !progressed && (sent < iters || in_flight_len > 0) {
+            let wait = if sent < iters && in_flight_len < max_in_flight {
+                scheduled_instant(worker_start, worker_idx, sent, cfg.concurrency, cfg.target_rps).saturating_duration_since(Instant::now())
+            } else {
+                Duration::from_millis(50)
+            };
+            if !wait.is_zero() {
+                wait_h3_udp_readable(sock, wait);
+            }
+        }
+    }
+    Ok(peak_in_flight)
+}
+
 #[cfg(not(feature = "h3-quic"))]
 fn run_h3_bench(cfg: RunCfg) -> Result<BenchMetric, String> {
     let srv = start_udp_server(cfg, "h3-quic-udp", serve_h3_quic_udp_loop)?;
@@ -2006,9 +2088,12 @@ fn run_h3_bench(cfg: RunCfg) -> Result<BenchMetric, String> {
             return Err("h3 warmup aborted by sibling worker".into());
         }
         let mut samples = Vec::with_capacity(cfg.iters);
-        let worker_start = Instant::now();
+        if cfg.target_rps > 0 {
+            run_h3_udp_open_loop_worker(&mut state, &sock, worker_idx, cfg, cfg.iters, &mut samples)?;
+            return Ok(samples);
+        }
         for i in 0..cfg.iters {
-            let t0 = paced_start(worker_start, worker_idx, i, cfg.concurrency, cfg.target_rps);
+            let t0 = Instant::now();
             state.roundtrip(&sock, ((cfg.warmup + i) & 0xff) as u8, ((cfg.warmup + i) as u64) * 4)?;
             samples.push(t0.elapsed().as_nanos() as u64);
         }
@@ -2160,41 +2245,70 @@ mod h3_quic_tls {
         Ok(t0.elapsed().as_nanos() as u64)
     }
 
-    async fn run_h3_phase(client: &QuinnH3Connection, worker_idx: usize, cfg: RunCfg, iters: usize, record_samples: bool) -> Result<Vec<u64>, String> {
+    pub(super) async fn run_h3_phase(client: &QuinnH3Connection, worker_idx: usize, cfg: RunCfg, iters: usize, record_samples: bool) -> Result<(Vec<u64>, usize), String> {
         let max_in_flight = cfg.h2_in_flight.clamp(1, 32);
         let mut join_set: tokio::task::JoinSet<Result<u64, String>> = tokio::task::JoinSet::new();
         let mut samples = if record_samples { Vec::with_capacity(iters) } else { Vec::new() };
         let worker_start = Instant::now();
         let target_rps = if record_samples { cfg.target_rps } else { 0 };
         let mut sent = 0usize;
+        let mut peak_in_flight = 0usize;
 
         while sent < iters || !join_set.is_empty() {
+            while let Some(res) = join_set.try_join_next() {
+                let ns = res.map_err(|e| format!("h3 stream task join: {e}"))??;
+                if record_samples {
+                    samples.push(ns);
+                }
+            }
             while sent < iters && join_set.len() < max_in_flight {
                 let t0 = if target_rps > 0 {
                     let due = scheduled_instant(worker_start, worker_idx, sent, cfg.concurrency, target_rps);
-                    let now = Instant::now();
-                    if due > now {
-                        if join_set.is_empty() {
-                            tokio::time::sleep(due - now).await;
-                        } else {
-                            break;
-                        }
+                    if due > Instant::now() {
+                        break;
                     }
                     due
                 } else {
                     Instant::now()
                 };
                 join_set.spawn(run_one_h3_stream(client.clone(), t0));
+                peak_in_flight = peak_in_flight.max(join_set.len());
                 sent += 1;
             }
-            if let Some(res) = join_set.join_next().await {
-                let ns = res.map_err(|e| format!("h3 stream task join: {e}"))??;
-                if record_samples {
-                    samples.push(ns);
+            if sent >= iters && join_set.is_empty() {
+                break;
+            }
+            let next_due = (target_rps > 0 && sent < iters && join_set.len() < max_in_flight).then(|| scheduled_instant(worker_start, worker_idx, sent, cfg.concurrency, target_rps));
+            match (join_set.is_empty(), next_due) {
+                (true, Some(dl)) => {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await;
                 }
+                (false, Some(dl)) => {
+                    tokio::select! {
+                        biased;
+                        res = join_set.join_next() => {
+                            if let Some(res) = res {
+                                let ns = res.map_err(|e| format!("h3 stream task join: {e}"))??;
+                                if record_samples {
+                                    samples.push(ns);
+                                }
+                            }
+                        }
+                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(dl)) => {}
+                    }
+                }
+                (false, None) => {
+                    if let Some(res) = join_set.join_next().await {
+                        let ns = res.map_err(|e| format!("h3 stream task join: {e}"))??;
+                        if record_samples {
+                            samples.push(ns);
+                        }
+                    }
+                }
+                (true, None) => break,
             }
         }
-        Ok(samples)
+        Ok((samples, peak_in_flight))
     }
 
     pub fn run_h3_quic_tls_bench(cfg: RunCfg) -> Result<BenchMetric, String> {
@@ -2227,7 +2341,7 @@ mod h3_quic_tls {
                     uni_task.abort();
                     return Err("h3 warmup aborted by sibling worker".into());
                 }
-                let samples = run_h3_phase(&client, worker_idx, cfg, cfg.iters, true).await?;
+                let (samples, _) = run_h3_phase(&client, worker_idx, cfg, cfg.iters, true).await?;
                 client.close(H3ErrorCode::NoError, b"done");
                 uni_task.abort();
                 ep.wait_idle().await;
@@ -2432,7 +2546,11 @@ fn format_json(cli: &E2eCli, metrics: &[BenchMetric]) -> String {
     let mut out = String::with_capacity(1536);
     let _ = write!(
         out,
-        "{{\"schema_version\":1,\"iters\":{},\"warmup\":{},\"concurrency\":{},\"h2_in_flight\":{},\"server_threads\":{},\"target_rps\":{},\"tcp_transport\":\"{}\",\"udp_offload\":{},\"allocator\":\"{}\",\"rss_kib\":{},\"pss_kib\":{},\"benchmarks\":[",
+        concat!(
+            "{{\"schema_version\":1,\"iters\":{},\"warmup\":{},\"concurrency\":{},\"h2_in_flight\":{},",
+            "\"server_threads\":{},\"target_rps\":{},\"tcp_transport\":\"{}\",\"udp_offload\":{},",
+            "\"allocator\":\"{}\",\"rss_kib\":{},\"pss_kib\":{},\"benchmarks\":["
+        ),
         cli.iters,
         cli.warmup,
         cli.concurrency,
@@ -2742,6 +2860,30 @@ mod tests {
         let peak = run_h2c_worker_loop(&mut io, hdrs, 0, cfg, cfg.iters, Some(&mut samples)).expect("open-loop h2 worker");
         assert_eq!(samples.len(), cfg.iters);
         assert!(peak > 1, "expected open-loop H2 multiplexing peak_in_flight > 1, got {peak}");
+    }
+
+    #[cfg(not(feature = "h3-quic"))]
+    #[test]
+    fn open_loop_h3_multiplexes_beyond_single_stream() {
+        let cfg = RunCfg { iters: 16, warmup: 2, concurrency: 1, h2_in_flight: 8, server_threads: 1, target_rps: 500_000, transport: TcpTransport::Auto, udp_offload: true, isolate: false };
+        let srv = start_udp_server(cfg, "h3-quic-udp", serve_h3_quic_udp_loop).expect("start h3 udp server");
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("h3 client bind");
+        sock.connect(srv.addr).expect("h3 client connect");
+        let mut state = H3UdpClientState::new();
+        let mut samples = Vec::with_capacity(cfg.iters);
+        let peak = run_h3_udp_open_loop_worker(&mut state, &sock, 0, cfg, cfg.iters, &mut samples).expect("open-loop h3 udp worker");
+        assert_eq!(samples.len(), cfg.iters);
+        assert!(peak > 1, "expected open-loop H3 UDP multiplexing peak_in_flight > 1, got {peak}");
+    }
+
+    #[cfg(feature = "h3-quic")]
+    #[test]
+    fn open_loop_h3_multiplexes_beyond_single_stream() {
+        let cfg = RunCfg { iters: 16, warmup: 2, concurrency: 1, h2_in_flight: 8, server_threads: 1, target_rps: 500_000, transport: TcpTransport::Auto, udp_offload: true, isolate: false };
+        let metric = run_h3_bench(cfg).expect("open-loop h3 quic bench");
+        assert_eq!(metric.requests, cfg.iters);
+        assert_eq!(metric.load_mode, "open-loop");
+        assert!(metric.rps > 0.0);
     }
 
     #[cfg(target_os = "linux")]

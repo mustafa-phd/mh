@@ -2,6 +2,15 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.cookie_binary_http_arena_contracts.crate.given use
+    cba_cookie_lifetime_400d_and_domain_path_match_fsm_loop-given,
+    cba_binary_http_strict_header_and_framing_fsm_loop-given,
+    cba_dynamic_arena_intmap_and_bounded_id_set_fsm_loop-given,
+    bhttp_arena_slab_and_body_tracker_fsm_loop-given,
+    cba_bhttp_indeterminate_chunked_fsm_loop-given,
+    cba_set_cookie_prefix_and_attrs_fsm_loop-given,
+    cba_cookie_request_pairs_fsm_loop-given,
+    cba_bhttp_known_length_message_fsm_loop-given,
+    cba_csp_directives_and_cors_audit_loop-given,
     bhttp_known_length_fields_scan_loop-given,
     bhttp_validate_zero_padding-given,
     cookie_domain_match_loop-given,
@@ -16,7 +25,10 @@ from Rattle.cookie_binary_http_arena_contracts.crate.given use
     cookie_jar_host_prefix_guard-given,
     cookie_request_context_match-given,
     cookie_parse_pair_eq_split_scan-given,
-    cookie_valid_value_quoted_scan-given
+    cookie_valid_value_quoted_scan-given,
+    cookie_header_pairs_strict_scan_loop-given,
+    set_cookie_attributes_prefix_fsm_loop-given,
+    bhttp_indeterminate_message_walk_loop-given
 from Rattle.cookie_binary_http_arena_contracts.specs use
     all_cookie_av_bytes,
     all_zero_bytes,
@@ -246,4 +258,126 @@ cookie_valid_value_quoted_scan = record {
     × (now.seg_start ≤ now.scan_i)
     × (now.scan_i ≤ now.n);
   loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub cookie_header_pairs_strict_scan_loop {𝓁} : cookie_header_pairs_strict_scan_loop-given {𝓁, _}
+cookie_header_pairs_strict_scan_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.pairs ≤ now.max_pairs);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  ws = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  ws-measure = λ now. length now.buf - now.pos;
+  name = λ now. (now.n ≡ length now.buf.now) × (now.name_start ≤ now.pos) × (now.pos ≤ now.n);
+  name-measure = λ now. length now.buf - now.pos;
+  val = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  val-measure = λ now. length now.buf - now.pos;
+  trail_ws = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  trail_ws-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub set_cookie_attributes_prefix_fsm_loop {𝓁} : set_cookie_attributes_prefix_fsm_loop-given {𝓁, _}
+set_cookie_attributes_prefix_fsm_loop = record {
+  cname = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  cname-measure = λ now. length now.buf - now.pos;
+  cval = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  cval-measure = λ now. length now.buf - now.pos;
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.attrs ≤ now.max_attrs);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  aws = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  aws-measure = λ now. length now.buf - now.pos;
+  aname = λ now. (now.n ≡ length now.buf.now) × (now.a_start ≤ now.pos) × (now.pos ≤ now.n);
+  aname-measure = λ now. length now.buf - now.pos;
+  aval = λ now. (now.n ≡ length now.buf.now) × (now.v_start ≤ now.pos) × (now.pos ≤ now.n);
+  aval-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub bhttp_indeterminate_message_walk_loop {𝓁} : bhttp_indeterminate_message_walk_loop-given {𝓁, _}
+bhttp_indeterminate_message_walk_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.chunks ≤ now.max_chunks) × (now.body_bytes ≤ now.n);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  pad = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  pad-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub cba_set_cookie_prefix_and_attrs_fsm_loop {𝓁} : cba_set_cookie_prefix_and_attrs_fsm_loop-given {𝓁, _}
+cba_set_cookie_prefix_and_attrs_fsm_loop = record {
+  nm = λ now. (now.n ≡ length now.buf.now) × (now.ns ≤ now.pos) × (now.pos ≤ now.n);
+  nm-measure = λ now. length now.buf - now.pos;
+  val = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  val-measure = λ now. length now.buf - now.pos;
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.attrs ≤ now.max_attrs);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  ws = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  ws-measure = λ now. length now.buf - now.pos;
+  an = λ now. (now.n ≡ length now.buf.now) × (now.as0 ≤ now.pos) × (now.pos ≤ now.n);
+  an-measure = λ now. length now.buf - now.pos;
+  av = λ now. (now.n ≡ length now.buf.now) × (now.vs ≤ now.pos) × (now.pos ≤ now.n);
+  av-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub cba_cookie_request_pairs_fsm_loop {𝓁} : cba_cookie_request_pairs_fsm_loop-given {𝓁, _}
+cba_cookie_request_pairs_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.pairs ≤ now.max_pairs) × (now.val_bytes ≤ now.pos);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  cn = λ now. (now.n ≡ length now.buf.now) × (now.ns ≤ now.pos) × (now.pos ≤ now.n);
+  cn-measure = λ now. length now.buf - now.pos;
+  cv = λ now. (now.n ≡ length now.buf.now) × (now.vs ≤ now.pos) × (now.pos ≤ now.n);
+  cv-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub cba_bhttp_known_length_message_fsm_loop {𝓁} : cba_bhttp_known_length_message_fsm_loop-given {𝓁, _}
+cba_bhttp_known_length_message_fsm_loop = record {
+  ctrl = λ now. (now.n ≡ length now.buf.now) × (now.part ≤ 4) × (now.pos ≤ now.n);
+  ctrl-measure = λ now. 4 - now.part;
+  hdrs = λ now. (now.hend ≤ now.n) × (now.pos ≤ now.hend) × (now.fields ≤ now.max_fields);
+  hdrs-measure = λ now. now.hend - now.pos;
+}
+
+abbrev pub cba_csp_directives_and_cors_audit_loop {𝓁} : cba_csp_directives_and_cors_audit_loop-given {𝓁, _}
+cba_csp_directives_and_cors_audit_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.csp.now) × (now.pos ≤ now.n) × (now.dirs ≤ now.max_dirs);
+  loop-pos-measure = λ now. length now.csp - now.pos;
+  ws = λ now. (now.n ≡ length now.csp.now) × (now.pos ≤ now.n);
+  ws-measure = λ now. length now.csp - now.pos;
+  dn = λ now. (now.n ≡ length now.csp.now) × (now.ds ≤ now.pos) × (now.pos ≤ now.n);
+  dn-measure = λ now. length now.csp - now.pos;
+  dv = λ now. (now.n ≡ length now.csp.now) × (now.pos ≤ now.n);
+  dv-measure = λ now. length now.csp - now.pos;
+}
+
+abbrev pub cba_bhttp_indeterminate_chunked_fsm_loop {𝓁} : cba_bhttp_indeterminate_chunked_fsm_loop-given {𝓁, _}
+cba_bhttp_indeterminate_chunked_fsm_loop = record {
+  ctrl = λ now. (now.n ≡ length now.buf.now) × (now.p ≤ 4) × (now.pos ≤ now.n);
+  ctrl-measure = λ now. 4 - now.p;
+  hf = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.hdrs ≤ 256);
+  hf-measure = λ now. length now.buf - now.pos;
+  bf = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.chunks ≤ now.max_chunks);
+  bf-measure = λ now. length now.buf - now.pos;
+  tf = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.trailers ≤ 64);
+  tf-measure = λ now. length now.buf - now.pos;
+  pad = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  pad-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub bhttp_arena_slab_and_body_tracker_fsm_loop {𝓁} : bhttp_arena_slab_and_body_tracker_fsm_loop-given {𝓁, _}
+bhttp_arena_slab_and_body_tracker_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.slab_used ≤ now.slab_cap) × (now.body_bytes ≤ now.max_body);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub cba_cookie_lifetime_400d_and_domain_path_match_fsm_loop {𝓁} : cba_cookie_lifetime_400d_and_domain_path_match_fsm_loop-given {𝓁, _}
+cba_cookie_lifetime_400d_and_domain_path_match_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.max_ages.now) × (now.i ≤ now.n) × (now.peak_age ≤ 34560000) × (now.matched ≤ now.max_cookies) × (now.wire_bytes ≤ now.max_wire);
+  loop-i-measure = λ now. length now.max_ages - now.i;
+}
+
+abbrev pub cba_binary_http_strict_header_and_framing_fsm_loop {𝓁} : cba_binary_http_strict_header_and_framing_fsm_loop-given {𝓁, _}
+cba_binary_http_strict_header_and_framing_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.statuses.now) × (now.i ≤ now.n) × (100 ≤ now.last_status) × (now.last_status ≤ 599) × (now.body_total ≤ now.max_body) × (now.hdrs_ok ≤ now.max_hdrs);
+  loop-i-measure = λ now. length now.statuses - now.i;
+}
+
+abbrev pub cba_dynamic_arena_intmap_and_bounded_id_set_fsm_loop {𝓁} : cba_dynamic_arena_intmap_and_bounded_id_set_fsm_loop-given {𝓁, _}
+cba_dynamic_arena_intmap_and_bounded_id_set_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.arena_used ≤ now.arena_cap) × (now.map_len ≤ now.map_cap) × (now.id_set_len ≤ now.id_cap);
+  loop-i-measure = λ now. length now.ops - now.i;
 }

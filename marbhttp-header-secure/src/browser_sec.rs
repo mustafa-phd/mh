@@ -123,6 +123,23 @@ macro_rules! def_browser_sec_header {
             };
             c.filter(|v| $s.eq_ignore_ascii_case(v.as_bytes())).ok_or(BrowserSecError::InvalidValue)
         }};
+        (@extra $ty:ident, sfv_token, $($var:ident => $wire:literal),+) => {
+            impl $ty {
+                #[doc = concat!("Parses a `", stringify!($ty), "` RFC 9651 Structured Field Item, returning both the policy and its zero-copy [`sfv::Params`] (e.g. `; report-to=\"...\"`).")]
+                #[inline]
+                pub fn parse_with_params(input: &[u8]) -> Result<(Self, sfv::Params<'_>), BrowserSecError> {
+                    let s = trim_ows(input);
+                    ensure!(!s.is_empty(), BrowserSecError::Empty);
+                    let item = sfv::parse_item(s).map_err(|_| BrowserSecError::InvalidValue)?;
+                    let policy = match item.bare {
+                        sfv::BareItem::Token(tok) => match tok { $($wire => Self::$var,)+ _ => return Err(BrowserSecError::InvalidValue) },
+                        _ => return Err(BrowserSecError::InvalidValue),
+                    };
+                    Ok((policy, item.params))
+                }
+            }
+        };
+        (@extra $ty:ident, $other:tt, $($var:ident => $wire:literal),+) => {};
         ($(#[$m:meta])* pub enum $ty:ident ($hdr_name:literal, $ci:tt) { $($var:ident => ($wire:literal, $doc:literal)),+ $(,)? }) => {
             $(#[$m])* #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum $ty { $(#[doc = $doc] $var,)+ }
             impl $ty {
@@ -138,6 +155,7 @@ macro_rules! def_browser_sec_header {
                     Ok(b.len())
                 }
             }
+            def_browser_sec_header!(@extra $ty, $ci, $($var => $wire),+);
             impl core::fmt::Display for $ty { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.write_str(core::str::from_utf8(self.as_bytes()).unwrap_or("")) } }
             impl<'a> TypedHeader<'a> for $ty {
                 type DecodeError = BrowserSecError; type EncodeError = SinkOverflow; const NAME: TypedHeaderName = TypedHeaderName::Custom($hdr_name);
@@ -183,45 +201,12 @@ pub enum CrossOriginOpenerPolicy (b"cross-origin-opener-policy", sfv_token) {
     SameOrigin => (b"same-origin", "`same-origin`"),
     NoopenerAllowPopups => (b"noopener-allow-popups", "`noopener-allow-popups`"),
 } }
-impl CrossOriginOpenerPolicy {
-    /// Parses a `Cross-Origin-Opener-Policy` RFC 9651 Structured Field Item, returning both the policy and its zero-copy [`sfv::Params`] (e.g. `; report-to="..."`).
-    #[inline]
-    pub fn parse_with_params(input: &[u8]) -> Result<(Self, sfv::Params<'_>), BrowserSecError> {
-        let s = trim_ows(input);
-        ensure!(!s.is_empty(), BrowserSecError::Empty);
-        let item = sfv::parse_item(s).map_err(|_| BrowserSecError::InvalidValue)?;
-        let policy = match item.bare {
-            sfv::BareItem::Token(b"unsafe-none") => Self::UnsafeNone,
-            sfv::BareItem::Token(b"same-origin-allow-popups") => Self::SameOriginAllowPopups,
-            sfv::BareItem::Token(b"same-origin") => Self::SameOrigin,
-            sfv::BareItem::Token(b"noopener-allow-popups") => Self::NoopenerAllowPopups,
-            _ => return Err(BrowserSecError::InvalidValue),
-        };
-        Ok((policy, item.params))
-    }
-}
 def_browser_sec_header! { /// HTML `Cross-Origin-Embedder-Policy` response header value (RFC 9651 Structured Field Item).
 pub enum CrossOriginEmbedderPolicy (b"cross-origin-embedder-policy", sfv_token) {
     UnsafeNone => (b"unsafe-none", "`unsafe-none`"),
     RequireCorp => (b"require-corp", "`require-corp`"),
     Credentialless => (b"credentialless", "`credentialless`")
 } }
-impl CrossOriginEmbedderPolicy {
-    /// Parses a `Cross-Origin-Embedder-Policy` RFC 9651 Structured Field Item, returning both the policy and its zero-copy [`sfv::Params`] (e.g. `; report-to="..."`).
-    #[inline]
-    pub fn parse_with_params(input: &[u8]) -> Result<(Self, sfv::Params<'_>), BrowserSecError> {
-        let s = trim_ows(input);
-        ensure!(!s.is_empty(), BrowserSecError::Empty);
-        let item = sfv::parse_item(s).map_err(|_| BrowserSecError::InvalidValue)?;
-        let policy = match item.bare {
-            sfv::BareItem::Token(b"unsafe-none") => Self::UnsafeNone,
-            sfv::BareItem::Token(b"require-corp") => Self::RequireCorp,
-            sfv::BareItem::Token(b"credentialless") => Self::Credentialless,
-            _ => return Err(BrowserSecError::InvalidValue),
-        };
-        Ok((policy, item.params))
-    }
-}
 def_browser_sec_header! { /// Fetch `Cross-Origin-Resource-Policy` response header value.
 pub enum CrossOriginResourcePolicy (b"cross-origin-resource-policy", false) {
     SameSite => (b"same-site", "`same-site`"),
@@ -264,44 +249,24 @@ pub enum XPermittedCrossDomainPolicies (b"x-permitted-cross-domain-policies", cr
 } }
 /// W3C `Clear-Site-Data` response header directive bitmask.
 ///
-/// Represents one or more quoted directives (`"cache"`, `"cookies"`, `"storage"`,
-/// `"executionContexts"`, `"clientHints"`, or wildcard `"*"`) in a `Copy` 1-byte mask.
+/// Represents one or more quoted directives (`"cache"`, `"cookies"`, `"storage"`, `"executionContexts"`, `"clientHints"`, or wildcard `"*"`) in a `Copy` 1-byte mask.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ClearSiteData(u8);
 impl ClearSiteData {
-    /// Empty directive set (invalid on the wire).
-    pub const EMPTY: Self = Self(0);
-    /// `"cache"` directive.
-    pub const CACHE: Self = Self(1 << 0);
-    /// `"cookies"` directive.
-    pub const COOKIES: Self = Self(1 << 1);
-    /// `"storage"` directive.
-    pub const STORAGE: Self = Self(1 << 2);
-    /// `"executionContexts"` directive.
-    pub const EXECUTION_CONTEXTS: Self = Self(1 << 3);
-    /// `"clientHints"` directive.
-    pub const CLIENT_HINTS: Self = Self(1 << 4);
-    /// Wildcard `"*"` directive (clears all supported data types).
-    pub const ALL: Self = Self(1 << 5);
-    /// Returns the raw underlying bitmask.
-    #[inline(always)]
-    pub const fn bits(self) -> u8 {
-        self.0
+    crate::pub_consts! {
+        "Empty directive set (invalid on the wire)." => EMPTY: Self = Self(0);
+        "`\"cache\"` directive." => CACHE: Self = Self(1 << 0);
+        "`\"cookies\"` directive." => COOKIES: Self = Self(1 << 1);
+        "`\"storage\"` directive." => STORAGE: Self = Self(1 << 2);
+        "`\"executionContexts\"` directive." => EXECUTION_CONTEXTS: Self = Self(1 << 3);
+        "`\"clientHints\"` directive." => CLIENT_HINTS: Self = Self(1 << 4);
+        "Wildcard `\"*\"` directive (clears all supported data types)." => ALL: Self = Self(1 << 5);
     }
-    /// Returns `true` if no directives are set.
-    #[inline(always)]
-    pub const fn is_empty(self) -> bool {
-        self.0 == 0
-    }
-    /// Returns the bitwise union of `self` and `other`.
-    #[inline(always)]
-    pub const fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
-    /// Returns `true` if all bits in `other` are set in `self`.
-    #[inline(always)]
-    pub const fn contains(self, other: Self) -> bool {
-        (self.0 & other.0) == other.0
+    crate::pub_getters! {
+        #[inline(always)] const bits(self) -> u8 => self.0, "Returns the raw underlying bitmask.";
+        #[inline(always)] const is_empty(self) -> bool => self.0 == 0, "Returns `true` if no directives are set.";
+        #[inline(always)] const union(self, other: Self) -> Self => Self(self.0 | other.0), "Returns the bitwise union of `self` and `other`.";
+        #[inline(always)] const contains(self, other: Self) -> bool => (self.0 & other.0) == other.0, "Returns `true` if all bits in `other` are set in `self`.";
     }
     /// Parses a comma-separated `Clear-Site-Data` header value in a single pass.
     ///
@@ -345,9 +310,7 @@ impl ClearSiteData {
                 };
             }
             i = crate::skip_ows(s, inner_end + 1);
-            if i == s.len() {
-                break;
-            }
+            crate::brk_if!(i == s.len());
             ensure!(s[i] == b',', BrowserSecError::InvalidValue);
             i = crate::skip_ows(s, i + 1);
             ensure!(i < s.len(), BrowserSecError::InvalidValue);
@@ -415,9 +378,7 @@ crate::typed::impl_typed_headers! {
 }
 #[inline]
 fn is_valid_permissions_origin(origin: &[u8]) -> bool {
-    if origin.is_empty() || matches!(origin[0], b' ' | b'\t') || matches!(origin[origin.len() - 1], b' ' | b'\t') {
-        return false;
-    }
+    crate::ret_if!(origin.is_empty() || matches!(origin[0], b' ' | b'\t') || matches!(origin[origin.len() - 1], b' ' | b'\t'), false);
     matches!(crate::cors::parse_origin(origin), Ok(crate::cors::Origin::Tuple { .. }))
 }
 /// Validated zero-copy W3C `Permissions-Policy` response header (RFC 9651 Structured Field Dictionary).
@@ -428,8 +389,7 @@ pub struct PermissionsPolicy<'a> {
 impl<'a> PermissionsPolicy<'a> {
     /// Validates and wraps a `Permissions-Policy` header value in a single pass using [`crate::sfv::parse_dict`].
     ///
-    /// Each dictionary member must be either wildcard `*` or a parenthesized inner list whose items are
-    /// `self`, `*`, or a valid RFC 6454 origin string (e.g. `"https://example.com"`). Valid RFC 9651 SFV
+    /// Each dictionary member must be either wildcard `*` or a parenthesized inner list whose items are `self`, `*`, or a valid RFC 6454 origin string (e.g. `"https://example.com"`). Valid RFC 9651 SFV
     /// parameters on dictionary members and inner-list items are accepted per W3C Permissions Policy §6.
     /// Rejects empty values, non-inner-list items (other than `*`), invalid origins, malformed SFV parameters, and control bytes.
     pub fn parse(input: &'a [u8]) -> Result<Self, BrowserSecError> {
@@ -457,17 +417,11 @@ impl<'a> PermissionsPolicy<'a> {
         ensure!(count > 0, BrowserSecError::Empty);
         Ok(Self { raw: s })
     }
-    /// Returns the validated raw `Permissions-Policy` header bytes.
-    #[inline(always)]
-    pub const fn as_bytes(&self) -> &'a [u8] {
-        self.raw
+    crate::pub_getters! {
+    #[inline(always)] const as_bytes(&self) -> &'a [u8] => self.raw, "Returns the validated raw `Permissions-Policy` header bytes.";
+    "Returns a zero-copy [`crate::sfv::DictIter`] over the validated `(feature, allowlist)` directives." => const iter(&self) -> sfv::DictIter<'a> = sfv::parse_dict(self.raw);
     }
-    /// Returns a zero-copy [`crate::sfv::DictIter`] over the validated `(feature, allowlist)` directives.
-    #[inline]
-    pub const fn iter(&self) -> sfv::DictIter<'a> {
-        sfv::parse_dict(self.raw)
-    }
-    /// Transactionally encodes this `Permissions-Policy` header value into `out`.
+    #[doc = "Transactionally encodes this `Permissions-Policy` header value into `out`."]
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
         out.try_extend_from_slice(self.raw)?;
@@ -482,19 +436,16 @@ impl core::fmt::Display for PermissionsPolicy<'_> {
 crate::typed::impl_typed_headers! {
     PermissionsPolicy<'a> => (TypedHeaderName::Custom(b"permissions-policy"), BrowserSecError, SinkOverflow, PermissionsPolicy::parse, PermissionsPolicy::encode);
 }
-/// Allowlist specification for a single `Permissions-Policy` feature directive.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PermissionsAllowlist<'a> {
-    /// Disable the feature for all origins (`()`).
-    None,
-    /// Allow the feature for all origins (`*`).
-    All,
-    /// Allow the feature only for the document's own origin (`(self)`).
-    SelfOnly,
-    /// Allow the feature for `self` plus the given RFC 6454 origin strings (`(self "https://...")`).
-    SelfAndOrigins(&'a [&'a [u8]]),
-    /// Allow the feature only for the given RFC 6454 origin strings (`("https://...")`).
-    Origins(&'a [&'a [u8]]),
+crate::doc_enum! {
+    /// Allowlist specification for a single `Permissions-Policy` feature directive.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum PermissionsAllowlist<'a> {
+        "Disable the feature for all origins (`()`)." => None;
+        "Allow the feature for all origins (`*`)." => All;
+        "Allow the feature only for the document's own origin (`(self)`)." => SelfOnly;
+        "Allow the feature for `self` plus the given RFC 6454 origin strings (`(self \"https://...\")`)." => SelfAndOrigins(&'a [&'a [u8]]);
+        "Allow the feature only for the given RFC 6454 origin strings (`(\"https://...\")`)." => Origins(&'a [&'a [u8]]);
+    }
 }
 #[inline]
 fn write_permissions_directive(s: &mut dyn ByteSink, emitted: bool, feat: &[u8], allowlist: PermissionsAllowlist<'_>) -> Result<(), BrowserSecError> {
@@ -571,20 +522,26 @@ impl<'a, const N: usize> Default for PermissionsPolicyBuilder<'a, N> {
     }
 }
 impl<'a, const N: usize> PermissionsPolicyBuilder<'a, N> {
-    /// Creates an empty [`PermissionsPolicyBuilder`].
+    #[doc = "Creates an empty [`PermissionsPolicyBuilder`]."]
     #[inline]
     pub const fn new() -> Self {
         Self { directives: [(b"", PermissionsAllowlist::None); N], len: 0 }
     }
-    /// Returns the number of configured directives.
-    #[inline(always)]
-    pub const fn len(&self) -> usize {
-        self.len
+    crate::pub_getters! {
+    #[inline(always)] const len(&self) -> usize => self.len, "Returns the number of configured directives.";
+    #[inline(always)] const is_empty(&self) -> bool => self.len == 0, "Returns `true` if no directives have been added.";
+    "Disallows `feature` for all origins (`feature=()`)." => disallow(self, feature: &'a [u8]) -> Result<Self, BrowserSecError> = self.directive(feature, PermissionsAllowlist::None);
+    "Allows `feature` only for `self` (`feature=(self)`)." => allow_self(self, feature: &'a [u8]) -> Result<Self, BrowserSecError> = self.directive(feature, PermissionsAllowlist::SelfOnly);
+    "Allows `feature` for all origins (`feature=*`)." => allow_all(self, feature: &'a [u8]) -> Result<Self, BrowserSecError> = self.directive(feature, PermissionsAllowlist::All);
+    "Allows `feature` for `self` plus `origins` (`feature=(self \"https://...\")`)." =>
+                fn allow_self_and(self, feature: &'a [u8], origins: &'a [&'a [u8]]) -> Result<Self, BrowserSecError> = self.directive(feature, PermissionsAllowlist::SelfAndOrigins(origins));
+    "Allows `feature` only for `origins` (`feature=(\"https://...\")`)." =>
+                fn allow_origins(self, feature: &'a [u8], origins: &'a [&'a [u8]]) -> Result<Self, BrowserSecError> = self.directive(feature, PermissionsAllowlist::Origins(origins));
     }
-    /// Returns `true` if no directives have been added.
-    #[inline(always)]
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
+    #[doc = "Validates and transactionally encodes all directives into `out` via [`crate::sfv::encode_dict_members`]."]
+    #[inline]
+    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, BrowserSecError> {
+        encode_permissions_policy_dyn(&self.directives[..self.len], &mut crate::sink::DynSinkRef(out))
     }
     /// Appends a `(feature, allowlist)` directive, returning [`BrowserSecError::Overflow`] if capacity `N` is exceeded.
     #[inline]
@@ -594,37 +551,7 @@ impl<'a, const N: usize> PermissionsPolicyBuilder<'a, N> {
         self.len += 1;
         Ok(self)
     }
-    /// Disallows `feature` for all origins (`feature=()`).
-    #[inline]
-    pub fn disallow(self, feature: &'a [u8]) -> Result<Self, BrowserSecError> {
-        self.directive(feature, PermissionsAllowlist::None)
-    }
-    /// Allows `feature` only for `self` (`feature=(self)`).
-    #[inline]
-    pub fn allow_self(self, feature: &'a [u8]) -> Result<Self, BrowserSecError> {
-        self.directive(feature, PermissionsAllowlist::SelfOnly)
-    }
-    /// Allows `feature` for all origins (`feature=*`).
-    #[inline]
-    pub fn allow_all(self, feature: &'a [u8]) -> Result<Self, BrowserSecError> {
-        self.directive(feature, PermissionsAllowlist::All)
-    }
-    /// Allows `feature` for `self` plus `origins` (`feature=(self "https://...")`).
-    #[inline]
-    pub fn allow_self_and(self, feature: &'a [u8], origins: &'a [&'a [u8]]) -> Result<Self, BrowserSecError> {
-        self.directive(feature, PermissionsAllowlist::SelfAndOrigins(origins))
-    }
-    /// Allows `feature` only for `origins` (`feature=("https://...")`).
-    #[inline]
-    pub fn allow_origins(self, feature: &'a [u8], origins: &'a [&'a [u8]]) -> Result<Self, BrowserSecError> {
-        self.directive(feature, PermissionsAllowlist::Origins(origins))
-    }
-    /// Validates and transactionally encodes all directives into `out` via [`crate::sfv::encode_dict_members`].
-    #[inline]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, BrowserSecError> {
-        encode_permissions_policy_dyn(&self.directives[..self.len], &mut crate::sink::DynSinkRef(out))
-    }
-    /// Validates and encodes all directives into an owned `Vec<u8>`.
+    #[doc = "Validates and encodes all directives into an owned `Vec<u8>`."]
     #[cfg(feature = "alloc")]
     #[inline]
     pub fn build_vec(&self) -> Result<alloc::vec::Vec<u8>, BrowserSecError> {
@@ -633,50 +560,34 @@ impl<'a, const N: usize> PermissionsPolicyBuilder<'a, N> {
         Ok(out)
     }
 }
-/// Hardened HTTP response security header bundle with Helmet-compatible defaults.
-///
-/// Use [`HardenedResponseHeaders::helmet_defaults`] for a one-call baseline matching Helmet defaults
-/// (`Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy: same-origin`,
-/// `Origin-Agent-Cluster: ?1`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`,
-/// `X-Frame-Options: sameorigin`, `X-DNS-Prefetch-Control: off`, `X-Permitted-Cross-Domain-Policies: none`),
-/// with optional `Cross-Origin-Embedder-Policy`, `Permissions-Policy`, and `Clear-Site-Data`.
-///
-/// ```
-/// use marbhttp_header_secure::browser_sec::{HardenedResponseHeaders, XFrameOptions};
-/// use marbhttp_header_secure::SliceSink;
-///
-/// let preset = HardenedResponseHeaders::helmet_defaults().with_x_frame_options(Some(XFrameOptions::Deny));
-/// let mut buf = [0u8; 512];
-/// let mut sink = SliceSink::new(&mut buf);
-/// let n = preset.write_http1_headers(&mut sink).unwrap();
-/// let wire = core::str::from_utf8(&sink.as_slice()[..n]).unwrap();
-/// assert!(wire.contains("x-content-type-options: nosniff\r\n"));
-/// assert!(wire.contains("x-frame-options: deny\r\n"));
-/// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct HardenedResponseHeaders<'a> {
-    /// `Cross-Origin-Opener-Policy` header value.
-    pub coop: Option<CrossOriginOpenerPolicy>,
-    /// Optional `Cross-Origin-Embedder-Policy` header value.
-    pub coep: Option<CrossOriginEmbedderPolicy>,
-    /// `Cross-Origin-Resource-Policy` header value.
-    pub corp: Option<CrossOriginResourcePolicy>,
-    /// `Origin-Agent-Cluster` header value.
-    pub origin_agent_cluster: Option<OriginAgentCluster>,
-    /// `Referrer-Policy` header value.
-    pub referrer_policy: Option<ReferrerPolicy>,
-    /// `X-Content-Type-Options` header value.
-    pub x_content_type_options: Option<XContentTypeOptions>,
-    /// `X-Frame-Options` header value.
-    pub x_frame_options: Option<XFrameOptions>,
-    /// `X-DNS-Prefetch-Control` header value.
-    pub x_dns_prefetch_control: Option<XDnsPrefetchControl>,
-    /// `X-Permitted-Cross-Domain-Policies` header value.
-    pub x_permitted_cross_domain_policies: Option<XPermittedCrossDomainPolicies>,
-    /// Optional validated `Permissions-Policy` header value.
-    pub permissions_policy: Option<PermissionsPolicy<'a>>,
-    /// Optional `Clear-Site-Data` header value (skipped if [`ClearSiteData::EMPTY`]).
-    pub clear_site_data: Option<ClearSiteData>,
+crate::doc_struct! {
+    /// Hardened HTTP response security header bundle with Helmet-compatible defaults.
+    ///
+    /// Use [`HardenedResponseHeaders::helmet_defaults`] for a one-call baseline matching Helmet defaults (`Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy: same-origin`,
+    /// `Origin-Agent-Cluster: ?1`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: sameorigin`, `X-DNS-Prefetch-Control: off`, `X-Permitted-Cross-Domain-Policies: none`),
+    /// with optional `Cross-Origin-Embedder-Policy`, `Permissions-Policy`, and `Clear-Site-Data`.
+    ///
+    /// ```
+    /// use marbhttp_header_secure::browser_sec::{HardenedResponseHeaders, XFrameOptions}; use marbhttp_header_secure::SliceSink;
+    ///
+    /// let preset = HardenedResponseHeaders::helmet_defaults().with_x_frame_options(Some(XFrameOptions::Deny)); let mut buf = [0u8; 512]; let mut sink = SliceSink::new(&mut buf);
+    /// let n = preset.write_http1_headers(&mut sink).unwrap(); let wire = core::str::from_utf8(&sink.as_slice()[..n]).unwrap(); assert!(wire.contains("x-content-type-options: nosniff\r\n"));
+    /// assert!(wire.contains("x-frame-options: deny\r\n"));
+    /// ```
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct HardenedResponseHeaders<'a> {
+        coop: Option<CrossOriginOpenerPolicy> => "`Cross-Origin-Opener-Policy` header value.";
+        coep: Option<CrossOriginEmbedderPolicy> => "Optional `Cross-Origin-Embedder-Policy` header value.";
+        corp: Option<CrossOriginResourcePolicy> => "`Cross-Origin-Resource-Policy` header value.";
+        origin_agent_cluster: Option<OriginAgentCluster> => "`Origin-Agent-Cluster` header value.";
+        referrer_policy: Option<ReferrerPolicy> => "`Referrer-Policy` header value.";
+        x_content_type_options: Option<XContentTypeOptions> => "`X-Content-Type-Options` header value.";
+        x_frame_options: Option<XFrameOptions> => "`X-Frame-Options` header value.";
+        x_dns_prefetch_control: Option<XDnsPrefetchControl> => "`X-DNS-Prefetch-Control` header value.";
+        x_permitted_cross_domain_policies: Option<XPermittedCrossDomainPolicies> => "`X-Permitted-Cross-Domain-Policies` header value.";
+        permissions_policy: Option<PermissionsPolicy<'a>> => "Optional validated `Permissions-Policy` header value.";
+        clear_site_data: Option<ClearSiteData> => "Optional `Clear-Site-Data` header value (skipped if [`ClearSiteData::EMPTY`]).";
+    }
 }
 crate::impl_default!(HardenedResponseHeaders<'_> => Self::helmet_defaults());
 impl<'a> HardenedResponseHeaders<'a> {
@@ -723,36 +634,16 @@ impl<'a> HardenedResponseHeaders<'a> {
     }
     #[inline]
     fn visit_headers_with_csd<E>(&self, csd: &[u8], mut emit: impl FnMut(&'static [u8], &[u8]) -> Result<(), E>) -> Result<(), E> {
-        if let Some(v) = self.coop {
-            emit(CrossOriginOpenerPolicy::NAME.as_bytes(), v.as_bytes())?;
+        macro_rules! emit_opt {
+            ($($field:ident => $ty:ty),+ $(,)?) => { $(if let Some(ref v) = self.$field { emit(<$ty>::NAME.as_bytes(), v.as_bytes())?; })+ };
         }
-        if let Some(v) = self.coep {
-            emit(CrossOriginEmbedderPolicy::NAME.as_bytes(), v.as_bytes())?;
-        }
-        if let Some(v) = self.corp {
-            emit(CrossOriginResourcePolicy::NAME.as_bytes(), v.as_bytes())?;
-        }
-        if let Some(v) = self.origin_agent_cluster {
-            emit(OriginAgentCluster::NAME.as_bytes(), v.as_bytes())?;
-        }
-        if let Some(v) = self.referrer_policy {
-            emit(ReferrerPolicy::NAME.as_bytes(), v.as_bytes())?;
-        }
-        if let Some(v) = self.x_content_type_options {
-            emit(XContentTypeOptions::NAME.as_bytes(), v.as_bytes())?;
-        }
-        if let Some(v) = self.x_frame_options {
-            emit(XFrameOptions::NAME.as_bytes(), v.as_bytes())?;
-        }
-        if let Some(v) = self.x_dns_prefetch_control {
-            emit(XDnsPrefetchControl::NAME.as_bytes(), v.as_bytes())?;
-        }
-        if let Some(v) = self.x_permitted_cross_domain_policies {
-            emit(XPermittedCrossDomainPolicies::NAME.as_bytes(), v.as_bytes())?;
-        }
-        if let Some(ref v) = self.permissions_policy {
-            emit(PermissionsPolicy::NAME.as_bytes(), v.as_bytes())?;
-        }
+        emit_opt!(
+            coop => CrossOriginOpenerPolicy, coep => CrossOriginEmbedderPolicy, corp => CrossOriginResourcePolicy,
+            origin_agent_cluster => OriginAgentCluster, referrer_policy => ReferrerPolicy,
+            x_content_type_options => XContentTypeOptions, x_frame_options => XFrameOptions,
+            x_dns_prefetch_control => XDnsPrefetchControl, x_permitted_cross_domain_policies => XPermittedCrossDomainPolicies,
+            permissions_policy => PermissionsPolicy,
+        );
         if !csd.is_empty() {
             emit(ClearSiteData::NAME.as_bytes(), csd)?;
         }
@@ -796,25 +687,16 @@ impl<'a> HardenedResponseHeaders<'a> {
             total += name.len() + val.len() + 4;
             Ok(())
         });
-        if total == 0 {
-            return Ok(0);
-        }
-        if !out.claim_is_zero_fill()
-            && let Some(dst) = out.try_claim_slice(total)
-        {
-            self.write_into_slice(dst, csd);
-            return Ok(total);
-        }
+        crate::ret_if!(total == 0, Ok(0));
         if total <= 512 {
-            let mut stage = [0u8; 512];
-            self.write_into_slice(&mut stage[..total], csd);
-            out.try_extend_from_slice(&stage[..total])?;
-            return Ok(total);
+            return crate::sink::write_exact_buf::<512>(out, total, |dst| {
+                self.write_into_slice(dst, csd);
+                Some(total)
+            });
         }
-        out.reserve(total);
-        crate::sink::stage_atomic::<512, SinkOverflow>(out, 0, |st| self.visit_headers_with_csd(csd, |name, val| st.push_hdr(name, val, name.len() + val.len() + 4)))
+        crate::sink::write_claimed_or_atomic(out, total, |dst| self.write_into_slice(dst, csd), |s| self.visit_headers_with_csd(csd, |name, val| crate::http1_encode::write_hdr_direct(s, name, val)))
     }
-    /// Transactionally writes all configured headers as HTTP/1.x `name: value\r\n` lines into `out` without heap allocation.
+    #[doc = "Transactionally writes all configured headers as HTTP/1.x `name: value\\r\\n` lines into `out` without heap allocation."]
     #[inline]
     pub fn write_http1_headers<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
         self.write_http1_headers_dyn(&mut crate::sink::DynSinkRef(out))
@@ -833,19 +715,18 @@ impl<'a> HardenedResponseHeaders<'a> {
         Ok(())
     }
 }
-#[doc = "Result of evaluating W3C Fetch Metadata CSRF / Resource Isolation Policy."]
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum FetchMetadataDecision {
-    #[doc = "Request is permitted under the Resource Isolation Policy."]
-    Allow,
-    #[doc = "Cross-site request is rejected as a potential CSRF / XS-Leak vector."]
-    Reject,
+crate::doc_enum! {
+    #[doc = "Result of evaluating W3C Fetch Metadata CSRF / Resource Isolation Policy."]
+    #[non_exhaustive]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum FetchMetadataDecision {
+        Allow => "Request is permitted under the Resource Isolation Policy.";
+        Reject => "Cross-site request is rejected as a potential CSRF / XS-Leak vector.";
+    }
 }
 /// Evaluates the standard W3C Fetch Metadata Resource Isolation Policy for CSRF protection.
 ///
-/// Permits requests when `Sec-Fetch-Site` is absent (older user agents), `same-origin`, `same-site`,
-/// or `none` (direct user navigation). For `cross-site` requests, permits only safe-method
+/// Permits requests when `Sec-Fetch-Site` is absent (older user agents), `same-origin`, `same-site`, or `none` (direct user navigation). For `cross-site` requests, permits only safe-method
 /// (`GET`/`HEAD`) top-level navigations whose destination is not `object` or `embed`.
 #[inline]
 pub const fn evaluate_fetch_metadata(site: Option<SecFetchSite>, mode: Option<SecFetchMode>, dest: Option<SecFetchDest>, is_safe_method: bool) -> FetchMetadataDecision {

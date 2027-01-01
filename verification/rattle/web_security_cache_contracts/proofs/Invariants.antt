@@ -2,6 +2,21 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.web_security_cache_contracts.crate.given use
+    wsc_altsvc_cache_ttl_evict_and_proto_fsm_loop-given,
+    wsc_connection_pool_checkout_idle_evict_fsm_loop-given,
+    wsc_cors_preflight_and_csp_source_policy_fsm_loop-given,
+    wsc_rfc9111_cache_store_age_and_vary_fsm_loop-given,
+    wsc_redirect_chain_method_rewrite_and_cred_strip_fsm_loop-given,
+    wsc_websocket_handshake_and_rfc9218_priority_fsm_loop-given,
+    wsc_cache_control_and_etag_revalidation_fsm_loop-given,
+    wsc_cors_csp_and_security_headers_fsm_loop-given,
+    wsc_cache_control_and_cdn_policy_fsm_loop-given,
+    cors_origin_and_allow_list_scan_loop-given,
+    csp_policy_directives_full_scan_loop-given,
+    cache_control_directives_scan_loop-given,
+    hsts_and_security_headers_policy_loop-given,
+    forwarded_rfc7239_elements_fsm_loop-given,
+    cors_preflight_request_audit_loop-given,
     proxy_status_list_scan_loop-given,
     proxy_status_error_and_status_scan-given,
     validate_csp_directive_name_slice-given,
@@ -103,3 +118,217 @@ proxy_status_error_and_status_scan = record {
     × (now.ei ≤ now.elen);
   loop-ei-measure = λ now. length now.error_token - now.ei;
 }
+
+abbrev pub cors_origin_and_allow_list_scan_loop {𝓁} : cors_origin_and_allow_list_scan_loop-given {𝓁, _}
+cors_origin_and_allow_list_scan_loop = record {
+  loop-si = λ now.
+    (now.on ≡ length now.origin.now)
+    × (now.si ≤ now.on);
+  loop-si-measure = λ now. length now.origin - now.si;
+  loop-hi = λ now.
+    (now.on ≡ length now.origin.now)
+    × (now.hstart ≤ now.hi)
+    × (now.hi ≤ now.on);
+  loop-hi-measure = λ now. length now.origin - now.hi;
+  loop-pi = λ now.
+    (now.on ≡ length now.origin.now)
+    × (now.pstart ≤ now.pi)
+    × (now.pi ≤ now.on)
+    × (now.pval ≤ 65535);
+  loop-pi-measure = λ now. length now.origin - now.pi;
+  loop-pos = λ now.
+    (now.an ≡ length now.allow_list.now)
+    × (now.pos ≤ now.an)
+    × (now.cnt ≤ now.max_allow);
+  loop-pos-measure = λ now. length now.allow_list - now.pos;
+  loop-ws0 = λ now.
+    (now.an ≡ length now.allow_list.now)
+    × (now.pos ≤ now.ws0)
+    × (now.ws0 ≤ now.an);
+  loop-ws0-measure = λ now. length now.allow_list - now.ws0;
+  loop-ti = λ now.
+    (now.an ≡ length now.allow_list.now)
+    × (now.tstart ≤ now.ti)
+    × (now.ti ≤ now.an);
+  loop-ti-measure = λ now. length now.allow_list - now.ti;
+  loop-ws1 = λ now.
+    (now.an ≡ length now.allow_list.now)
+    × (now.pos ≤ now.ws1)
+    × (now.ws1 ≤ now.an);
+  loop-ws1-measure = λ now. length now.allow_list - now.ws1;
+}
+
+abbrev pub csp_policy_directives_full_scan_loop {𝓁} : csp_policy_directives_full_scan_loop-given {𝓁, _}
+csp_policy_directives_full_scan_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.dirs ≤ now.max_dirs)
+    × (now.srcs ≤ now.max_srcs);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-ws0 = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.ws0)
+    × (now.ws0 ≤ now.n);
+  loop-ws0-measure = λ now. length now.buf - now.ws0;
+  loop-ni = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.nstart ≤ now.ni)
+    × (now.ni ≤ now.n);
+  loop-ni-measure = λ now. length now.buf - now.ni;
+  src_list = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.srcs ≤ now.max_srcs);
+  src_list-measure = λ now. length now.buf - now.pos;
+  loop-ws1 = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.ws1)
+    × (now.ws1 ≤ now.n);
+  loop-ws1-measure = λ now. length now.buf - now.ws1;
+  loop-si = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.si)
+    × (now.si ≤ now.n);
+  loop-si-measure = λ now. length now.buf - now.si;
+}
+
+abbrev pub cache_control_directives_scan_loop {𝓁} : cache_control_directives_scan_loop-given {𝓁, _}
+cache_control_directives_scan_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.cnt ≤ now.max_dirs)
+    × (now.max_age ≤ 2147483648);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-ws0 = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.ws0)
+    × (now.ws0 ≤ now.n);
+  loop-ws0-measure = λ now. length now.buf - now.ws0;
+  loop-ki = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.kstart ≤ now.ki)
+    × (now.ki ≤ now.n);
+  loop-ki-measure = λ now. length now.buf - now.ki;
+  loop-qi = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.qi)
+    × (now.qi ≤ now.n);
+  loop-qi-measure = λ now. length now.buf - now.qi;
+  loop-vi = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.vstart ≤ now.vi)
+    × (now.vi ≤ now.n);
+  loop-vi-measure = λ now. length now.buf - now.vi;
+  loop-ws1 = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.ws1)
+    × (now.ws1 ≤ now.n);
+  loop-ws1-measure = λ now. length now.buf - now.ws1;
+}
+
+abbrev pub hsts_and_security_headers_policy_loop {𝓁} : hsts_and_security_headers_policy_loop-given {𝓁, _}
+hsts_and_security_headers_policy_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.max_age ≤ 315360000);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  ws = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  ws-measure = λ now. length now.buf - now.pos;
+  dn = λ now. (now.n ≡ length now.buf.now) × (now.ns ≤ now.pos) × (now.pos ≤ now.n);
+  dn-measure = λ now. length now.buf - now.pos;
+  dg = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.digs ≤ 9);
+  dg-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub forwarded_rfc7239_elements_fsm_loop {𝓁} : forwarded_rfc7239_elements_fsm_loop-given {𝓁, _}
+forwarded_rfc7239_elements_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.hops ≤ now.max_hops) × (now.params ≤ 256);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  ws = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  ws-measure = λ now. length now.buf - now.pos;
+  hop = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.params ≤ 256);
+  hop-measure = λ now. length now.buf - now.pos;
+  hws = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  hws-measure = λ now. length now.buf - now.pos;
+  kn = λ now. (now.n ≡ length now.buf.now) × (now.ks ≤ now.pos) × (now.pos ≤ now.n);
+  kn-measure = λ now. length now.buf - now.pos;
+  qv = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  qv-measure = λ now. length now.buf - now.pos;
+  tv = λ now. (now.n ≡ length now.buf.now) × (now.vs ≤ now.pos) × (now.pos ≤ now.n);
+  tv-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub cors_preflight_request_audit_loop {𝓁} : cors_preflight_request_audit_loop-given {𝓁, _}
+cors_preflight_request_audit_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.hdrs ≤ now.max_hdrs) × (now.has_wildcard ≤ 1);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  ws = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  ws-measure = λ now. length now.buf - now.pos;
+  tok = λ now. (now.n ≡ length now.buf.now) × (now.ts ≤ now.pos) × (now.pos ≤ now.n);
+  tok-measure = λ now. length now.buf - now.pos;
+  tws = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  tws-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub wsc_cache_control_and_cdn_policy_fsm_loop {𝓁} : wsc_cache_control_and_cdn_policy_fsm_loop-given {𝓁, _}
+wsc_cache_control_and_cdn_policy_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.dirs ≤ now.max_dirs);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  ws = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  ws-measure = λ now. length now.buf - now.pos;
+  kn = λ now. (now.n ≡ length now.buf.now) × (now.ks ≤ now.pos) × (now.pos ≤ now.n);
+  kn-measure = λ now. length now.buf - now.pos;
+  qv = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  qv-measure = λ now. length now.buf - now.pos;
+  tv = λ now. (now.n ≡ length now.buf.now) × (now.vs ≤ now.pos) × (now.pos ≤ now.n);
+  tv-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub wsc_cache_control_and_etag_revalidation_fsm_loop {𝓁} : wsc_cache_control_and_etag_revalidation_fsm_loop-given {𝓁, _}
+wsc_cache_control_and_etag_revalidation_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.directives.now) × (now.i ≤ now.n) × (now.eff_ttl ≤ now.max_ttl);
+  loop-i-measure = λ now. length now.directives - now.i;
+}
+
+abbrev pub wsc_cors_csp_and_security_headers_fsm_loop {𝓁} : wsc_cors_csp_and_security_headers_fsm_loop-given {𝓁, _}
+wsc_cors_csp_and_security_headers_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.headers.now) × (now.i ≤ now.n) × (now.directives ≤ now.max_directives);
+  loop-i-measure = λ now. length now.headers - now.i;
+}
+
+abbrev pub wsc_altsvc_cache_ttl_evict_and_proto_fsm_loop {𝓁} : wsc_altsvc_cache_ttl_evict_and_proto_fsm_loop-given {𝓁, _}
+wsc_altsvc_cache_ttl_evict_and_proto_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.entries ≤ now.max_entries) × (now.peak_ttl ≤ now.max_ttl);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub wsc_connection_pool_checkout_idle_evict_fsm_loop {𝓁} : wsc_connection_pool_checkout_idle_evict_fsm_loop-given {𝓁, _}
+wsc_connection_pool_checkout_idle_evict_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.active ≤ now.max_active) × (now.idle ≤ now.max_idle);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub wsc_cors_preflight_and_csp_source_policy_fsm_loop {𝓁} : wsc_cors_preflight_and_csp_source_policy_fsm_loop-given {𝓁, _}
+wsc_cors_preflight_and_csp_source_policy_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.cors_max_age ≤ 86400) × (now.csp_sources ≤ now.max_sources);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub wsc_rfc9111_cache_store_age_and_vary_fsm_loop {𝓁} : wsc_rfc9111_cache_store_age_and_vary_fsm_loop-given {𝓁, _}
+wsc_rfc9111_cache_store_age_and_vary_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.stored_bytes ≤ now.max_store_bytes) × (now.vary_keys ≤ 32);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub wsc_redirect_chain_method_rewrite_and_cred_strip_fsm_loop {𝓁} : wsc_redirect_chain_method_rewrite_and_cred_strip_fsm_loop-given {𝓁, _}
+wsc_redirect_chain_method_rewrite_and_cred_strip_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.statuses.now) × (now.i ≤ now.n) × (now.hops ≤ now.max_hops);
+  loop-i-measure = λ now. length now.statuses - now.i;
+}
+
+abbrev pub wsc_websocket_handshake_and_rfc9218_priority_fsm_loop {𝓁} : wsc_websocket_handshake_and_rfc9218_priority_fsm_loop-given {𝓁, _}
+wsc_websocket_handshake_and_rfc9218_priority_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.subprotos ≤ now.max_subprotos) × (now.urgency ≤ 7);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+

@@ -2,6 +2,24 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.header_secure_auth_sig_contracts.crate.given use
+    auth_clear_site_data_quoted_comma_escape_fsm_loop-given,
+    auth_http_sig_covered_components_max64_fsm_loop-given,
+    auth_browser_sec_fetch_metadata_and_permissions_fsm_loop-given,
+    auth_client_cert_and_hsts_preload_policy_fsm_loop-given,
+    auth_sig_http_message_signature_params_fsm_loop-given,
+    auth_digest_and_altsvc_authority_fsm_loop-given,
+    auth_rfc9421_sig_base_canonical_audit_loop-given,
+    auth_rfc9421_sig_input_dict_fsm_loop-given,
+    auth_rfc9421_signature_byteseq_fsm_loop-given,
+    auth_multi_scheme_challenge_fsm_loop-given,
+    auth_client_cert_chain_sfv_fsm_loop-given,
+    rfc9421_sig_input_dict_scan_loop-given,
+    rfc9421_sig_bytes_dict_scan_loop-given,
+    rfc9421_sig_base_lines_build_loop-given,
+    rfc9421_sig_params_timestamp_and_alg_fsm_loop-given,
+    auth_bearer_and_basic_scheme_fsm_loop-given,
+    w3c_traceparent_and_tracestate_fsm_loop-given,
+    w3c_baggage_list_members_fsm_loop-given,
     clear_site_data_header_scan_loop-given,
     permissions_policy_sfv_dict_scan_loop-given,
     coop_coep_corp_sfv_item_scan_loop-given,
@@ -761,4 +779,261 @@ sec_fetch_metadata_batch_eval_loop = record {
     × (now.i ≤ now.n)
     × (now.allowed + now.rejected ≡ now.i);
   loop-i-measure = λ now. length now.sites - now.i;
+}
+
+abbrev pub rfc9421_sig_input_dict_scan_loop {𝓁} : rfc9421_sig_input_dict_scan_loop-given {𝓁, _}
+rfc9421_sig_input_dict_scan_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.members ≤ now.max_members)
+    × (now.total_comps ≤ now.max_comps);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-ws0 = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.ws0)
+    × (now.ws0 ≤ now.n);
+  loop-ws0-measure = λ now. length now.buf - now.ws0;
+  loop-ki = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.ki)
+    × (now.ki ≤ now.n);
+  loop-ki-measure = λ now. length now.buf - now.ki;
+  inner_list = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.total_comps ≤ now.max_comps);
+  inner_list-measure = λ now. length now.buf - now.pos;
+  loop-ws1 = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.ws1)
+    × (now.ws1 ≤ now.n);
+  loop-ws1-measure = λ now. length now.buf - now.ws1;
+  loop-ci = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.cstart ≤ now.ci)
+    × (now.ci ≤ now.n);
+  loop-ci-measure = λ now. length now.buf - now.ci;
+  loop-pskip = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.pskip)
+    × (now.pskip ≤ now.n);
+  loop-pskip-measure = λ now. length now.buf - now.pskip;
+  loop-mparam = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.mparam)
+    × (now.mparam ≤ now.n);
+  loop-mparam-measure = λ now. length now.buf - now.mparam;
+}
+
+abbrev pub rfc9421_sig_bytes_dict_scan_loop {𝓁} : rfc9421_sig_bytes_dict_scan_loop-given {𝓁, _}
+rfc9421_sig_bytes_dict_scan_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.cnt ≤ now.max_sigs)
+    × (now.total_b64 ≤ now.pos);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-ws0 = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.ws0)
+    × (now.ws0 ≤ now.n);
+  loop-ws0-measure = λ now. length now.buf - now.ws0;
+  loop-ki = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.ki)
+    × (now.ki ≤ now.n);
+  loop-ki-measure = λ now. length now.buf - now.ki;
+  loop-bi = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.bstart ≤ now.bi)
+    × (now.bi ≤ now.n);
+  loop-bi-measure = λ now. length now.buf - now.bi;
+  loop-ws1 = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.ws1)
+    × (now.ws1 ≤ now.n);
+  loop-ws1-measure = λ now. length now.buf - now.ws1;
+}
+
+abbrev pub rfc9421_sig_base_lines_build_loop {𝓁} : rfc9421_sig_base_lines_build_loop-given {𝓁, _}
+rfc9421_sig_base_lines_build_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-qi = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.qi)
+    × (now.qi ≤ now.n);
+  loop-qi-measure = λ now. length now.buf - now.qi;
+  loop-vi = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.qi ≤ now.vi)
+    × (now.vi ≤ now.n);
+  loop-vi-measure = λ now. length now.buf - now.vi;
+}
+
+abbrev pub rfc9421_sig_params_timestamp_and_alg_fsm_loop {𝓁} : rfc9421_sig_params_timestamp_and_alg_fsm_loop-given {𝓁, _}
+rfc9421_sig_params_timestamp_and_alg_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.params ≤ 32);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  kn = λ now. (now.n ≡ length now.buf.now) × (now.ks ≤ now.pos) × (now.pos ≤ now.n);
+  kn-measure = λ now. length now.buf - now.pos;
+  cd = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.d ≤ 10);
+  cd-measure = λ now. length now.buf - now.pos;
+  ed = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.d ≤ 10);
+  ed-measure = λ now. length now.buf - now.pos;
+  qs = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  qs-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub auth_bearer_and_basic_scheme_fsm_loop {𝓁} : auth_bearer_and_basic_scheme_fsm_loop-given {𝓁, _}
+auth_bearer_and_basic_scheme_fsm_loop = record {
+  sch = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  sch-measure = λ now. length now.buf - now.pos;
+  sp = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  sp-measure = λ now. length now.buf - now.pos;
+  tok68 = λ now. (now.n ≡ length now.buf.now) × (now.cs ≤ now.pos) × (now.pos ≤ now.n);
+  tok68-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub w3c_traceparent_and_tracestate_fsm_loop {𝓁} : w3c_traceparent_and_tracestate_fsm_loop-given {𝓁, _}
+w3c_traceparent_and_tracestate_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ 55) × (now.i ≤ 55);
+  loop-i-measure = λ now. 55 - now.i;
+}
+
+abbrev pub w3c_baggage_list_members_fsm_loop {𝓁} : w3c_baggage_list_members_fsm_loop-given {𝓁, _}
+w3c_baggage_list_members_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.members ≤ now.max_members) × (now.props ≤ now.n);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  ws = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  ws-measure = λ now. length now.buf - now.pos;
+  kn = λ now. (now.n ≡ length now.buf.now) × (now.ks ≤ now.pos) × (now.pos ≤ now.n);
+  kn-measure = λ now. length now.buf - now.pos;
+  val = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  val-measure = λ now. length now.buf - now.pos;
+  pr = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  pr-measure = λ now. length now.buf - now.pos;
+  pt = λ now. (now.n ≡ length now.buf.now) × (now.ps ≤ now.pos) × (now.pos ≤ now.n);
+  pt-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub auth_rfc9421_sig_input_dict_fsm_loop {𝓁} : auth_rfc9421_sig_input_dict_fsm_loop-given {𝓁, _}
+auth_rfc9421_sig_input_dict_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.total_comps ≤ now.max_components);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  ws1 = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  ws1-measure = λ now. length now.buf - now.pos;
+  lbl = λ now. (now.n ≡ length now.buf.now) × (now.ls ≤ now.pos) × (now.pos ≤ now.n);
+  lbl-measure = λ now. length now.buf - now.pos;
+  ilist = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.total_comps ≤ now.max_components);
+  ilist-measure = λ now. length now.buf - now.pos;
+  iws = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  iws-measure = λ now. length now.buf - now.pos;
+  comp = λ now. (now.n ≡ length now.buf.now) × (now.cs ≤ now.pos) × (now.pos ≤ now.n);
+  comp-measure = λ now. length now.buf - now.pos;
+  params = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  params-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub auth_rfc9421_signature_byteseq_fsm_loop {𝓁} : auth_rfc9421_signature_byteseq_fsm_loop-given {𝓁, _}
+auth_rfc9421_signature_byteseq_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.sigs ≤ now.max_sigs);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  ws = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  ws-measure = λ now. length now.buf - now.pos;
+  lbl = λ now. (now.n ≡ length now.buf.now) × (now.ls ≤ now.pos) × (now.pos ≤ now.n);
+  lbl-measure = λ now. length now.buf - now.pos;
+  b64 = λ now. (now.n ≡ length now.buf.now) × (now.bs ≤ now.pos) × (now.pos ≤ now.n) × (now.pad ≤ 2);
+  b64-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub auth_multi_scheme_challenge_fsm_loop {𝓁} : auth_multi_scheme_challenge_fsm_loop-given {𝓁, _}
+auth_multi_scheme_challenge_fsm_loop = record {
+  sch = λ now. (now.n ≡ length now.buf.now) × (now.ss ≤ now.pos) × (now.pos ≤ now.n);
+  sch-measure = λ now. length now.buf - now.pos;
+  tok68 = λ now. (now.n ≡ length now.buf.now) × (now.ts ≤ now.pos) × (now.pos ≤ now.n);
+  tok68-measure = λ now. length now.buf - now.pos;
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.params ≤ now.max_params);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  dws = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  dws-measure = λ now. length now.buf - now.pos;
+  dk = λ now. (now.n ≡ length now.buf.now) × (now.ks ≤ now.pos) × (now.pos ≤ now.n);
+  dk-measure = λ now. length now.buf - now.pos;
+  dq = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  dq-measure = λ now. length now.buf - now.pos;
+  dv = λ now. (now.n ≡ length now.buf.now) × (now.vs ≤ now.pos) × (now.pos ≤ now.n);
+  dv-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub auth_client_cert_chain_sfv_fsm_loop {𝓁} : auth_client_cert_chain_sfv_fsm_loop-given {𝓁, _}
+auth_client_cert_chain_sfv_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.certs ≤ now.max_certs);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  ws = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  ws-measure = λ now. length now.buf - now.pos;
+  b64 = λ now. (now.n ≡ length now.buf.now) × (now.bs ≤ now.pos) × (now.pos ≤ now.n) × (now.pad ≤ 2);
+  b64-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub auth_rfc9421_sig_base_canonical_audit_loop {𝓁} : auth_rfc9421_sig_base_canonical_audit_loop-given {𝓁, _}
+auth_rfc9421_sig_base_canonical_audit_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.comps ≤ now.max_comps);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  cn = λ now. (now.n ≡ length now.buf.now) × (now.ns ≤ now.pos) × (now.pos ≤ now.n);
+  cn-measure = λ now. length now.buf - now.pos;
+  vl = λ now. (now.n ≡ length now.buf.now) × (now.vs ≤ now.pos) × (now.pos ≤ now.n);
+  vl-measure = λ now. length now.buf - now.pos;
+  sp = λ now. (now.ve ≤ now.n) × (now.k ≤ now.ve);
+  sp-measure = λ now. now.ve - now.k;
+  pk = λ now. (now.ve ≤ now.n) × (now.pks ≤ now.k) × (now.k ≤ now.ve);
+  pk-measure = λ now. now.ve - now.k;
+  pv = λ now. (now.ve ≤ now.n) × (now.pvs ≤ now.k) × (now.k ≤ now.ve);
+  pv-measure = λ now. now.ve - now.k;
+}
+
+abbrev pub auth_sig_http_message_signature_params_fsm_loop {𝓁} : auth_sig_http_message_signature_params_fsm_loop-given {𝓁, _}
+auth_sig_http_message_signature_params_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.comp_kinds.now) × (now.i ≤ now.n) × (now.comps ≤ now.max_components) × (now.derived_comps ≤ now.comps);
+  loop-i-measure = λ now. length now.comp_kinds - now.i;
+}
+
+abbrev pub auth_digest_and_altsvc_authority_fsm_loop {𝓁} : auth_digest_and_altsvc_authority_fsm_loop-given {𝓁, _}
+auth_digest_and_altsvc_authority_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.events.now) × (now.i ≤ now.n) × (now.entries ≤ now.max_entries) × (now.h3_entries ≤ now.entries);
+  loop-i-measure = λ now. length now.events - now.i;
+}
+
+abbrev pub auth_clear_site_data_quoted_comma_escape_fsm_loop {𝓁} : auth_clear_site_data_quoted_comma_escape_fsm_loop-given {𝓁, _}
+auth_clear_site_data_quoted_comma_escape_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.buf.now) × (now.i ≤ now.n) × (now.mask ≤ 63);
+  loop-i-measure = λ now. length now.buf - now.i;
+  qscan = λ now. (now.n ≡ length now.buf.now) × (now.i ≤ now.n);
+  qscan-measure = λ now. length now.buf - now.i;
+  ows1 = λ now. (now.n ≡ length now.buf.now) × (now.i ≤ now.n);
+  ows1-measure = λ now. length now.buf - now.i;
+  ows2 = λ now. (now.n ≡ length now.buf.now) × (now.i ≤ now.n);
+  ows2-measure = λ now. length now.buf - now.i;
+  ows3 = λ now. (now.n ≡ length now.buf.now) × (now.i ≤ now.n);
+  ows3-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub auth_http_sig_covered_components_max64_fsm_loop {𝓁} : auth_http_sig_covered_components_max64_fsm_loop-given {𝓁, _}
+auth_http_sig_covered_components_max64_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.comp_kinds.now) × (now.i ≤ now.n) × (now.covered ≤ 64) × (now.base_bytes ≤ now.max_base_bytes) × (now.chosen_alg ≤ 6);
+  loop-i-measure = λ now. length now.comp_kinds - now.i;
+}
+
+abbrev pub auth_browser_sec_fetch_metadata_and_permissions_fsm_loop {𝓁} : auth_browser_sec_fetch_metadata_and_permissions_fsm_loop-given {𝓁, _}
+auth_browser_sec_fetch_metadata_and_permissions_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.sites.now) × (now.i ≤ now.n) × (now.last_decision ≤ 2) × (now.features_ok ≤ now.max_features) × (now.origins_ok ≤ now.max_origins);
+  loop-i-measure = λ now. length now.sites - now.i;
+}
+
+abbrev pub auth_client_cert_and_hsts_preload_policy_fsm_loop {𝓁} : auth_client_cert_and_hsts_preload_policy_fsm_loop-given {𝓁, _}
+auth_client_cert_and_hsts_preload_policy_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.chain_len ≤ now.max_chain) × (now.der_bytes ≤ now.max_der_bytes) × (now.max_age ≤ now.max_age_cap);
+  loop-i-measure = λ now. length now.ops - now.i;
 }

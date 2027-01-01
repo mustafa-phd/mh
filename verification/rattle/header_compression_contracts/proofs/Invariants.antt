@@ -2,6 +2,25 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.header_compression_contracts.crate.given use
+    hc_hpack_full_wire_decoder_and_table_sync_fsm_loop-given,
+    hc_qpack_field_section_ric_and_base_decode_fsm_loop-given,
+    hc_huffman_bit_accumulator_fast_slow_eos_fsm_loop-given,
+    hc_hpack_dynamic_table_fifo_eviction_and_resize_fsm_loop-given,
+    hc_hpack_huffman_decoder_bounds_and_eos_fsm_loop-given,
+    hc_hpack_encoder_indexing_mode_and_cache_fsm_loop-given,
+    hc_hpack_cookie_recombine_and_scratch_cap_fsm_loop-given,
+    hc_qpack_ric_buckets_and_blocked_streams_fsm_loop-given,
+    hc_qpack_dynamic_table_draining_and_capacity_fsm_loop-given,
+    hc_qpack_encoder_stream_and_ack_sync_fsm_loop-given,
+    hc_hpack_dyn_table_and_pseudo_order_fsm_loop-given,
+    hpack_dyn_table_evict_insert_loop-given,
+    hpack_header_list_size_enforce_loop-given,
+    qpack_dyn_table_capacity_and_evict_loop-given,
+    qpack_header_block_ric_and_size_loop-given,
+    hpack_indexed_and_literal_block_decode_loop-given,
+    qpack_encoder_instructions_stream_loop-given,
+    qpack_decoder_instructions_stream_loop-given,
+    hpack_huffman_eos_and_padding_audit_loop-given,
     hpack_dynamic_table_evict_loop-given,
     hpack_huffman_eos_padding_scan-given,
     hpack_ring_buffer_lookup_loop-given,
@@ -1133,4 +1152,158 @@ qpack_blocked_streams_accounting_loop = record {
     × (now.unblocked + now.blocked ≡ now.i)
     × (now.blocked ≤ now.max_blocked_streams);
   loop-i-measure = λ now. length now.stream_rics - now.i;
+}
+
+abbrev pub hpack_dyn_table_evict_insert_loop {𝓁} : hpack_dyn_table_evict_insert_loop-given {𝓁, _}
+hpack_dyn_table_evict_insert_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.op_kinds.now)
+    × (now.n ≡ length now.op_sizes.now)
+    × (now.i ≤ now.n)
+    × (now.cap ≤ now.protocol_max)
+    × (now.used ≤ now.cap)
+    × (now.head ≤ now.tail);
+  loop-i-measure = λ now. length now.op_kinds - now.i;
+  loop-used = λ now.
+    (now.head ≤ now.tail)
+    × (now.ev_step ≤ 64);
+  loop-used-measure = λ now. 64 - now.ev_step;
+  loop-sz = λ now.
+    (now.head ≤ now.tail)
+    × (now.ev_ins ≤ 64);
+  loop-sz-measure = λ now. 64 - now.ev_ins;
+}
+
+abbrev pub hpack_header_list_size_enforce_loop {𝓁} : hpack_header_list_size_enforce_loop-given {𝓁, _}
+hpack_header_list_size_enforce_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.kinds.now)
+    × (now.n ≡ length now.name_lens.now)
+    × (now.n ≡ length now.val_lens.now)
+    × (now.i ≤ now.n)
+    × (now.total_bytes ≤ now.max_header_list_size)
+    × (now.cur_cap ≤ now.protocol_max)
+    × (now.header_count ≤ now.i);
+  loop-i-measure = λ now. length now.kinds - now.i;
+}
+
+abbrev pub qpack_dyn_table_capacity_and_evict_loop {𝓁} : qpack_dyn_table_capacity_and_evict_loop-given {𝓁, _}
+qpack_dyn_table_capacity_and_evict_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.ops.now)
+    × (now.n ≡ length now.arg1.now)
+    × (now.n ≡ length now.arg2.now)
+    × (now.i ≤ now.n)
+    × (now.cap ≤ now.max_table_cap)
+    × (now.used ≤ now.cap)
+    × (now.dropped ≤ now.inserted);
+  loop-i-measure = λ now. length now.ops - now.i;
+  loop-used = λ now.
+    (now.dropped ≤ now.inserted)
+    × (now.ev0 ≤ 64);
+  loop-used-measure = λ now. 64 - now.ev0;
+  loop-entry_sz = λ now.
+    (now.dropped ≤ now.inserted)
+    × (now.ev1 ≤ 64);
+  loop-entry_sz-measure = λ now. 64 - now.ev1;
+}
+
+abbrev pub qpack_header_block_ric_and_size_loop {𝓁} : qpack_header_block_ric_and_size_loop-given {𝓁, _}
+qpack_header_block_ric_and_size_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.name_lens.now)
+    × (now.n ≡ length now.val_lens.now)
+    × (now.i ≤ now.n)
+    × (now.total ≤ now.max_field_section_size);
+  loop-i-measure = λ now. length now.name_lens - now.i;
+}
+
+abbrev pub hpack_indexed_and_literal_block_decode_loop {𝓁} : hpack_indexed_and_literal_block_decode_loop-given {𝓁, _}
+hpack_indexed_and_literal_block_decode_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.headers ≤ now.max_headers) × (now.cur_cap ≤ now.max_table);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub qpack_encoder_instructions_stream_loop {𝓁} : qpack_encoder_instructions_stream_loop-given {𝓁, _}
+qpack_encoder_instructions_stream_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.inserts ≤ 1024) × (now.cap ≤ now.max_cap);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub qpack_decoder_instructions_stream_loop {𝓁} : qpack_decoder_instructions_stream_loop-given {𝓁, _}
+qpack_decoder_instructions_stream_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.acks ≤ now.pos) × (now.known_received ≤ now.insert_count);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub hpack_huffman_eos_and_padding_audit_loop {𝓁} : hpack_huffman_eos_and_padding_audit_loop-given {𝓁, _}
+hpack_huffman_eos_and_padding_audit_loop = record {
+  lens = λ now. (now.m ≡ length now.sym_bit_lens.now) × (now.i ≤ now.m) × (now.total_bits ≤ 131072);
+  lens-measure = λ now. length now.sym_bit_lens - now.i;
+}
+
+abbrev pub hc_hpack_dyn_table_and_pseudo_order_fsm_loop {𝓁} : hc_hpack_dyn_table_and_pseudo_order_fsm_loop-given {𝓁, _}
+hc_hpack_dyn_table_and_pseudo_order_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.cur_table_size ≤ now.max_table_size);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hc_hpack_dynamic_table_fifo_eviction_and_resize_fsm_loop {𝓁} : hc_hpack_dynamic_table_fifo_eviction_and_resize_fsm_loop-given {𝓁, _}
+hc_hpack_dynamic_table_fifo_eviction_and_resize_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.cur_size ≤ now.active_max) × (now.active_max ≤ now.proto_max);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hc_hpack_huffman_decoder_bounds_and_eos_fsm_loop {𝓁} : hc_hpack_huffman_decoder_bounds_and_eos_fsm_loop-given {𝓁, _}
+hc_hpack_huffman_decoder_bounds_and_eos_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.code_lens.now) × (now.i ≤ now.n) × (now.out_len ≤ now.max_out_len) × (now.rem_bits < 8);
+  loop-i-measure = λ now. length now.code_lens - now.i;
+}
+
+abbrev pub hc_hpack_encoder_indexing_mode_and_cache_fsm_loop {𝓁} : hc_hpack_encoder_indexing_mode_and_cache_fsm_loop-given {𝓁, _}
+hc_hpack_encoder_indexing_mode_and_cache_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.modes.now) × (now.i ≤ now.n) × (now.out_bytes ≤ now.max_out_bytes) × (now.last_mode ≤ 2);
+  loop-i-measure = λ now. length now.modes - now.i;
+}
+
+abbrev pub hc_hpack_cookie_recombine_and_scratch_cap_fsm_loop {𝓁} : hc_hpack_cookie_recombine_and_scratch_cap_fsm_loop-given {𝓁, _}
+hc_hpack_cookie_recombine_and_scratch_cap_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.is_cookie.now) × (now.i ≤ now.n) × (now.list_bytes ≤ now.max_list_bytes) × (now.fields ≤ now.max_fields);
+  loop-i-measure = λ now. length now.is_cookie - now.i;
+}
+
+abbrev pub hc_qpack_ric_buckets_and_blocked_streams_fsm_loop {𝓁} : hc_qpack_ric_buckets_and_blocked_streams_fsm_loop-given {𝓁, _}
+hc_qpack_ric_buckets_and_blocked_streams_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.blocked_streams ≤ now.max_blocked_streams) × (now.blocked_bytes ≤ now.max_blocked_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hc_qpack_dynamic_table_draining_and_capacity_fsm_loop {𝓁} : hc_qpack_dynamic_table_draining_and_capacity_fsm_loop-given {𝓁, _}
+hc_qpack_dynamic_table_draining_and_capacity_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used_bytes ≤ now.cur_cap) × (now.krc ≤ now.insert_count) × (now.dropped ≤ now.krc);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hc_qpack_encoder_stream_and_ack_sync_fsm_loop {𝓁} : hc_qpack_encoder_stream_and_ack_sync_fsm_loop-given {𝓁, _}
+hc_qpack_encoder_stream_and_ack_sync_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.inst_kinds.now) × (now.i ≤ now.n) × (now.acked ≤ now.sent_sections) × (now.last_kind ≤ 3);
+  loop-i-measure = λ now. length now.inst_kinds - now.i;
+}
+
+abbrev pub hc_hpack_full_wire_decoder_and_table_sync_fsm_loop {𝓁} : hc_hpack_full_wire_decoder_and_table_sync_fsm_loop-given {𝓁, _}
+hc_hpack_full_wire_decoder_and_table_sync_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.dyn_bytes ≤ now.max_dyn_bytes) × (now.hdrs_emitted ≤ now.max_hdrs);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hc_qpack_field_section_ric_and_base_decode_fsm_loop {𝓁} : hc_qpack_field_section_ric_and_base_decode_fsm_loop-given {𝓁, _}
+hc_qpack_field_section_ric_and_base_decode_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.peak_blocked ≤ now.max_blocked) × (now.insert_count ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hc_huffman_bit_accumulator_fast_slow_eos_fsm_loop {𝓁} : hc_huffman_bit_accumulator_fast_slow_eos_fsm_loop-given {𝓁, _}
+hc_huffman_bit_accumulator_fast_slow_eos_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.bytes.now) × (now.i ≤ now.n) × (now.out_len ≤ now.max_out);
+  loop-i-measure = λ now. length now.bytes - now.i;
 }

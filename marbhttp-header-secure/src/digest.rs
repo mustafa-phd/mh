@@ -20,22 +20,18 @@ use crate::{
     skip_ows, ByteSink, SinkOverflow, TypedHeader, TypedHeaderName,
 };
 use core::fmt;
-/// Error returned when parsing or encoding RFC 9530 digest headers.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum DigestError {
-    /// Digest header value was empty.
-    Empty,
-    /// Underlying RFC 9651 Structured Field Value syntax or encoding error.
-    Sfv(SfvError),
-    /// `Content-Digest` / `Repr-Digest` dictionary member was not an SFV Byte Sequence (`:base64:`).
-    InvalidDigestValue,
-    /// `Want-Content-Digest` / `Want-Repr-Digest` preference was not an SFV integer in `0..=10`.
-    InvalidPreference,
-    /// Digest header specified an RFC 9530 §5 deprecated or cryptographically weak hash algorithm.
-    DeprecatedAlgorithm,
-    /// Destination [`ByteSink`] overflowed.
-    Overflow,
+crate::doc_enum! {
+    /// Error returned when parsing or encoding RFC 9530 digest headers.
+    #[non_exhaustive]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum DigestError {
+        Empty => "Digest header value was empty.";
+        Sfv(SfvError) => "Underlying RFC 9651 Structured Field Value syntax or encoding error.";
+        InvalidDigestValue => "`Content-Digest` / `Repr-Digest` dictionary member was not an SFV Byte Sequence (`:base64:`).";
+        InvalidPreference => "`Want-Content-Digest` / `Want-Repr-Digest` preference was not an SFV integer in `0..=10`.";
+        DeprecatedAlgorithm => "Digest header specified an RFC 9530 §5 deprecated or cryptographically weak hash algorithm.";
+        Overflow => "Destination [`ByteSink`] overflowed.";
+    }
 }
 impl fmt::Display for DigestError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -49,8 +45,7 @@ impl fmt::Display for DigestError {
         }
     }
 }
-/// Returns `true` if `algorithm` is a deprecated or weak digest algorithm per RFC 9530 §5
-/// (`md5`, `sha`, `unixsum`, `unixcksum`, `adler32`, `crc32c`).
+/// Returns `true` if `algorithm` is a deprecated or weak digest algorithm per RFC 9530 §5 (`md5`, `sha`, `unixsum`, `unixcksum`, `adler32`, `crc32c`).
 #[inline]
 pub fn is_deprecated_algorithm(algorithm: &[u8]) -> bool {
     let Some(&first) = algorithm.first() else {
@@ -103,16 +98,23 @@ pub struct DigestPreference<'a> {
 #[inline]
 fn advance_past_dict_member(s: &[u8], i: usize) -> &[u8] {
     let j = skip_ows(s, i);
-    if j >= s.len() {
-        return b"";
-    }
-    if s[j] == b',' {
-        return &s[j + 1..];
-    }
+    crate::ret_if!(j >= s.len(), b"");
+    crate::ret_if!(s[j] == b',', &s[j + 1..]);
     match _swar::scan_comma_outside_quotes(s, j) {
         Some(comma) if comma < s.len() => &s[comma + 1..],
         _ => b"",
     }
+}
+#[inline]
+fn next_dict_key<'a>(rest: &mut &'a [u8]) -> Option<(&'a [u8], &'a [u8], usize)> {
+    let s = *rest;
+    let i = skip_ows(s, 0);
+    if i >= s.len() {
+        *rest = b"";
+        return None;
+    }
+    let eq = _swar::find_byte_from_swar(s, i, b'=')?;
+    Some((s, &s[i..eq], eq))
 }
 /// Zero-copy fused iterator over validated [`DigestEntry`] items in a `Content-Digest` or `Repr-Digest` header.
 #[derive(Clone, Debug)]
@@ -123,19 +125,11 @@ impl<'a> Iterator for DigestIter<'a> {
     type Item = DigestEntry<'a>;
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let s = self.rest;
-        let i = skip_ows(s, 0);
-        if i >= s.len() {
-            self.rest = b"";
-            return None;
-        }
-        let eq = _swar::find_byte_from_swar(s, i, b'=')?;
-        let algorithm = &s[i..eq];
+        let (s, algorithm, eq) = next_dict_key(&mut self.rest)?;
         let vstart = eq + 2;
         let vend = _swar::find_byte_from_swar(s, vstart, b':')?;
-        let value = &s[vstart..vend];
         self.rest = advance_past_dict_member(s, vend + 1);
-        Some(DigestEntry { algorithm, value })
+        Some(DigestEntry { algorithm, value: &s[vstart..vend] })
     }
 }
 impl core::iter::FusedIterator for DigestIter<'_> {}
@@ -148,31 +142,17 @@ impl<'a> Iterator for WantDigestIter<'a> {
     type Item = DigestPreference<'a>;
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let s = self.rest;
-        let i = skip_ows(s, 0);
-        if i >= s.len() {
-            self.rest = b"";
-            return None;
-        }
-        let eq = _swar::find_byte_from_swar(s, i, b'=')?;
-        let algorithm = &s[i..eq];
-        let mut p = eq + 1;
-        if s.get(p) == Some(&b'-') {
-            p += 1;
-        }
+        let (s, algorithm, eq) = next_dict_key(&mut self.rest)?;
+        let mut p = eq + 1 + usize::from(s.get(eq + 1) == Some(&b'-'));
         let mut weight = 0u8;
         let dstart = p;
         while let Some(&b) = s.get(p) {
             let d = b.wrapping_sub(b'0');
-            if d > 9 {
-                break;
-            }
+            crate::brk_if!(d > 9);
             weight = weight.saturating_mul(10).saturating_add(d);
             p += 1;
         }
-        if p == dstart {
-            return None;
-        }
+        crate::ret_if!(p == dstart, None);
         self.rest = advance_past_dict_member(s, p);
         Some(DigestPreference { algorithm, weight })
     }
@@ -204,15 +184,21 @@ fn scan_sfv_key_eq(input: &[u8], i: usize) -> Option<usize> {
     (input.get(end) == Some(&b'=')).then_some(end)
 }
 #[inline]
+fn encode_digest_list_dyn<T>(items: &[T], est: impl Fn(&T) -> usize, emit: impl FnMut(&T, &mut dyn ByteSink) -> Result<(), DigestError>, out: &mut dyn ByteSink) -> Result<usize, DigestError> {
+    ensure!(!items.is_empty(), DigestError::Empty);
+    if out.is_unbounded() {
+        out.reserve(items.iter().map(est).sum());
+    }
+    write_atomic(out, |s| write_separated(s, items, b", ", emit))
+}
+#[inline]
 fn validate_dict_fast<const STRICT: bool>(input: &[u8], parse_val: impl Fn(&[u8], usize, usize) -> Option<(usize, bool)>) -> Option<Result<(), DigestError>> {
     let len = input.len();
     let mut i = 0usize;
     while i < len && input[i] == b' ' {
         i += 1;
     }
-    if i >= len {
-        return None;
-    }
+    crate::ret_if!(i >= len, None);
     let mut deprecated = false;
     loop {
         let eq = scan_sfv_key_eq(input, i)?;
@@ -221,9 +207,7 @@ fn validate_dict_fast<const STRICT: bool>(input: &[u8], parse_val: impl Fn(&[u8]
             deprecated = true;
         }
         i = next_i;
-        if i == len {
-            return Some(if deprecated { Err(DigestError::DeprecatedAlgorithm) } else { Ok(()) });
-        }
+        crate::ret_if!(i == len, Some(if deprecated { Err(DigestError::DeprecatedAlgorithm) } else { Ok(()) }));
         if input[i] != b',' {
             while i < len && input[i] == b' ' {
                 i += 1;
@@ -231,9 +215,7 @@ fn validate_dict_fast<const STRICT: bool>(input: &[u8], parse_val: impl Fn(&[u8]
             return (i == len).then_some(if deprecated { Err(DigestError::DeprecatedAlgorithm) } else { Ok(()) });
         }
         i = skip_ows(input, i + 1);
-        if i >= len {
-            return None;
-        }
+        crate::ret_if!(i >= len, None);
     }
 }
 #[inline]
@@ -286,15 +268,9 @@ macro_rules! def_digest_dict_header {
                 $validate::<true>(input)?;
                 Ok(Self { raw: input })
             }
-            /// Returns the validated raw wire bytes of this header.
-            #[inline(always)]
-            pub const fn as_bytes(&self) -> &'a [u8] {
-                self.raw
-            }
-            /// Returns a zero-copy fused iterator over the validated dictionary entries.
-            #[inline(always)]
-            pub const fn iter(&self) -> $iter<'a> {
-                $iter { rest: self.raw }
+            crate::pub_getters! {
+                #[inline(always)] const as_bytes(&self) -> &'a [u8] => self.raw, "Returns the validated raw wire bytes of this header.";
+                #[inline(always)] const iter(&self) -> $iter<'a> => $iter { rest: self.raw }, "Returns a zero-copy fused iterator over the validated dictionary entries.";
             }
             /// Looks up `algorithm`, returning the last matching value per RFC 9651 §3.2 dictionary rules.
             #[inline]
@@ -307,11 +283,11 @@ macro_rules! def_digest_dict_header {
                 }
                 found
             }
-            /// Transactionally encodes the validated wire bytes into `out`.
-            #[inline]
-            pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
-                write_atomic_slice(out, self.raw)
-            }
+            #[doc = "Transactionally encodes the validated wire bytes into `out`."]
+#[inline]
+pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
+write_atomic_slice(out, self.raw)
+}
         }
         impl<'a> TypedHeader<'a> for $ty<'a> {
             type DecodeError = DigestError;
@@ -340,12 +316,10 @@ def_digest_dict_header! {
     /// Zero-copy validated `Unencoded-Digest` header value (digest of the unencoded content before `Content-Encoding`).
     ///
     /// ```
-    /// use marbhttp_header_secure::digest::{DigestError, UnencodedDigest};
-    /// use marbhttp_header_secure::TypedHeader;
+    /// use marbhttp_header_secure::digest::{DigestError, UnencodedDigest}; use marbhttp_header_secure::TypedHeader;
     ///
     /// let ud = UnencodedDigest::parse_strict(b"sha-256=:X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=:").unwrap();
-    /// assert_eq!(ud.get(b"sha-256"), Some(b"X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=".as_slice()));
-    /// assert_eq!(UnencodedDigest::NAME.as_bytes(), b"unencoded-digest");
+    /// assert_eq!(ud.get(b"sha-256"), Some(b"X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=".as_slice())); assert_eq!(UnencodedDigest::NAME.as_bytes(), b"unencoded-digest");
     /// assert_eq!(UnencodedDigest::parse_strict(b"md5=:XrY7u+Ae7tCTyyK7j1rNww==:"), Err(DigestError::DeprecatedAlgorithm));
     /// ```
     pub struct UnencodedDigest (b"unencoded-digest", validate_digest_dict, DigestIter, &'a [u8], value);
@@ -362,22 +336,12 @@ def_digest_dict_header! {
     /// Zero-copy validated `Want-Unencoded-Digest` preference header value.
     ///
     /// ```
-    /// use marbhttp_header_secure::digest::WantUnencodedDigest;
-    /// use marbhttp_header_secure::TypedHeader;
+    /// use marbhttp_header_secure::digest::WantUnencodedDigest; use marbhttp_header_secure::TypedHeader;
     ///
-    /// let want = WantUnencodedDigest::parse_strict(b"sha-256=10, md5=0").unwrap();
-    /// assert_eq!((want.get(b"sha-256"), want.get(b"md5")), (Some(10), Some(0)));
+    /// let want = WantUnencodedDigest::parse_strict(b"sha-256=10, md5=0").unwrap(); assert_eq!((want.get(b"sha-256"), want.get(b"md5")), (Some(10), Some(0)));
     /// assert_eq!(WantUnencodedDigest::NAME.as_bytes(), b"want-unencoded-digest");
     /// ```
     pub struct WantUnencodedDigest (b"want-unencoded-digest", validate_want_digest_dict, WantDigestIter, u8, weight);
-}
-#[inline]
-fn encode_digest_list_dyn<T>(items: &[T], est: impl Fn(&T) -> usize, emit: impl FnMut(&T, &mut dyn ByteSink) -> Result<(), DigestError>, out: &mut dyn ByteSink) -> Result<usize, DigestError> {
-    ensure!(!items.is_empty(), DigestError::Empty);
-    if out.is_unbounded() {
-        out.reserve(items.iter().map(est).sum());
-    }
-    write_atomic(out, |s| write_separated(s, items, b", ", emit))
 }
 #[inline(never)]
 fn encode_digests_dyn(entries: &[DigestEntry<'_>], out: &mut dyn ByteSink) -> Result<usize, DigestError> {
@@ -392,10 +356,15 @@ fn encode_digests_dyn(entries: &[DigestEntry<'_>], out: &mut dyn ByteSink) -> Re
         out,
     )
 }
-/// Transactionally encodes a non-empty slice of [`DigestEntry`] items as an RFC 9530 SFV dictionary into `out`.
+#[doc = "Transactionally encodes a non-empty slice of [`DigestEntry`] items as an RFC 9530 SFV dictionary into `out`."]
 #[inline]
 pub fn encode_digests<S: ByteSink + ?Sized>(entries: &[DigestEntry<'_>], out: &mut S) -> Result<usize, DigestError> {
     encode_digests_dyn(entries, &mut crate::sink::DynSinkRef(out))
+}
+#[doc = "Transactionally encodes a non-empty slice of [`DigestPreference`] items (`0..=10`) as an RFC 9530 SFV dictionary into `out`."]
+#[inline]
+pub fn encode_want_digests<S: ByteSink + ?Sized>(prefs: &[DigestPreference<'_>], out: &mut S) -> Result<usize, DigestError> {
+    encode_want_digests_dyn(prefs, &mut crate::sink::DynSinkRef(out))
 }
 #[inline(never)]
 fn encode_want_digests_dyn(prefs: &[DigestPreference<'_>], out: &mut dyn ByteSink) -> Result<usize, DigestError> {
@@ -410,9 +379,4 @@ fn encode_want_digests_dyn(prefs: &[DigestPreference<'_>], out: &mut dyn ByteSin
         },
         out,
     )
-}
-/// Transactionally encodes a non-empty slice of [`DigestPreference`] items (`0..=10`) as an RFC 9530 SFV dictionary into `out`.
-#[inline]
-pub fn encode_want_digests<S: ByteSink + ?Sized>(prefs: &[DigestPreference<'_>], out: &mut S) -> Result<usize, DigestError> {
-    encode_want_digests_dyn(prefs, &mut crate::sink::DynSinkRef(out))
 }

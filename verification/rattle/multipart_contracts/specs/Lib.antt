@@ -1,5 +1,5 @@
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, min, not, true, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, min, not, true, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
 from native.List use get_elem?
 
 abbrev pub is_bchar_spec : ℕ → Bool
@@ -65,3 +65,95 @@ all_transport_pad_bytes_spec [] = true
 all_transport_pad_bytes_spec (b ∷ rest) =
   cond (is_transport_pad_byte_spec b) (all_transport_pad_bytes_spec rest) false
 
+abbrev pub is_mp_tchar_spec : ℕ → Bool
+is_mp_tchar_spec b =
+  (leb 48 b && leb b 57)
+    || (leb 65 b && leb b 90)
+    || (leb 97 b && leb b 122)
+    || eqb b 33 || eqb b 35 || eqb b 36 || eqb b 37 || eqb b 38
+    || eqb b 39 || eqb b 42 || eqb b 43 || eqb b 45 || eqb b 46
+    || eqb b 94 || eqb b 95 || eqb b 96 || eqb b 124 || eqb b 126
+
+abbrev pub is_rfc8187_attr_char_spec : ℕ → Bool
+is_rfc8187_attr_char_spec b =
+  (leb 48 b && leb b 57)
+    || (leb 65 b && leb b 90)
+    || (leb 97 b && leb b 122)
+    || eqb b 33 || eqb b 35 || eqb b 36 || eqb b 38 || eqb b 43
+    || eqb b 45 || eqb b 46 || eqb b 94 || eqb b 95 || eqb b 96
+    || eqb b 124 || eqb b 126
+
+abbrev pub is_rfc8187_hex_spec : ℕ → Bool
+is_rfc8187_hex_spec b =
+  (leb 48 b && leb b 57) || (leb 65 b && leb b 70) || (leb 97 b && leb b 102)
+
+abbrev pub is_rfc8187_lang_byte_spec : ℕ → Bool
+is_rfc8187_lang_byte_spec b =
+  (leb 48 b && leb b 57) || (leb 65 b && leb b 90) || (leb 97 b && leb b 122) || eqb b 45
+
+abbrev pub mp_part_count_admit_spec : ℕ → ℕ → Bool
+mp_part_count_admit_spec parts max_parts = leb parts max_parts
+
+abbrev pub mp_header_block_admit_spec : ℕ → ℕ → Bool
+mp_header_block_admit_spec hdr_bytes max_hdr_bytes = leb hdr_bytes max_hdr_bytes
+
+abbrev pub mp_delim_is_close_spec : ℕ → ℕ → Bool
+mp_delim_is_close_spec b0 b1 = eqb b0 45 && eqb b1 45
+
+abbrev pub mp_delim_is_crlf_spec : ℕ → ℕ → Bool
+mp_delim_is_crlf_spec b0 b1 = eqb b0 13 && eqb b1 10
+
+abbrev pub disp_type_len_valid_spec : ℕ → Bool
+disp_type_len_valid_spec len = ltb 0 len && leb len 64
+
+abbrev pub disp_param_count_valid_spec : ℕ → ℕ → Bool
+disp_param_count_valid_spec cnt max_params = leb cnt max_params
+
+abbrev pub disp_qchar_valid_spec : ℕ → Bool
+disp_qchar_valid_spec b =
+  eqb b 9 || (leb 32 b && leb b 126) || leb 128 b
+
+abbrev pub mp_obs_fold_byte_spec : ℕ → Bool
+mp_obs_fold_byte_spec b = eqb b 32 || eqb b 9
+
+
+
+-- Wave 124-F4: RFC 7578 multipart boundary/preamble/parts, RFC 8187 Content-Disposition, Form specs
+abbrev pub mp_boundary_len_rfc2046_spec : ℕ → Bool
+mp_boundary_len_rfc2046_spec blen = leb 1 blen && leb blen 70
+
+abbrev pub mp_parts_count_bounded_spec : ℕ → ℕ → Bool
+mp_parts_count_bounded_spec parts max_parts = leb parts max_parts
+
+abbrev pub mp_part_headers_bounded_spec : ℕ → ℕ → Bool
+mp_part_headers_bounded_spec hdrs max_hdrs = leb hdrs max_hdrs
+
+abbrev pub mp_body_bytes_bounded_spec : ℕ → ℕ → Bool
+mp_body_bytes_bounded_spec body total = leb body total
+
+abbrev pub mp_disp_type_valid_spec : ℕ → Bool
+mp_disp_type_valid_spec kind = leb 1 kind && leb kind 3
+
+abbrev pub mp_disp_param_count_spec : ℕ → ℕ → Bool
+mp_disp_param_count_spec params max_p = leb params max_p
+
+abbrev pub mp_ext_value_charset_utf8_spec : ℕ → Bool
+mp_ext_value_charset_utf8_spec clen = eqb clen 5
+
+abbrev pub mp_form_fields_bounded_spec : ℕ → ℕ → Bool
+mp_form_fields_bounded_spec fields max_f = leb fields max_f
+
+abbrev pub mp_form_pct_decoded_le_raw_spec : ℕ → ℕ → Bool
+mp_form_pct_decoded_le_raw_spec dec raw = leb dec raw
+
+abbrev pub mp_closing_dash_dash_seen_spec : Bool → Bool
+mp_closing_dash_dash_seen_spec saw_close = saw_close
+
+abbrev pub mp_parts_within_limit_spec : ℕ → ℕ → Bool
+mp_parts_within_limit_spec parts max_parts = leb parts max_parts
+
+abbrev pub mp_encoded_bytes_within_cap_spec : ℕ → ℕ → Bool
+mp_encoded_bytes_within_cap_spec encoded max_bytes = leb encoded max_bytes
+
+abbrev pub mp_nested_depth_bounded_spec : ℕ → ℕ → Bool
+mp_nested_depth_bounded_spec depth max_depth = leb depth max_depth

@@ -815,7 +815,12 @@ fn handle_drip(state: &mut ConnState, ctx: &ReqCtx<'_>) -> DispatchAction {
     };
 
     let st = format!(
-        "total_duration;dur={:.2};desc=\"total request duration\", initial_delay;dur={:.2};desc=\"initial delay\", write_duration;dur={:.2};desc=\"duration of writes after initial delay\", pause_per_write;dur={:.2};desc=\"computed pause between writes\"",
+        concat!(
+            "total_duration;dur={:.2};desc=\"total request duration\", ",
+            "initial_delay;dur={:.2};desc=\"initial delay\", ",
+            "write_duration;dur={:.2};desc=\"duration of writes after initial delay\", ",
+            "pause_per_write;dur={:.2};desc=\"computed pause between writes\""
+        ),
         (delay + duration) * 1000.0,
         delay * 1000.0,
         duration * 1000.0,
@@ -1900,7 +1905,12 @@ fn send_no_body(state: &mut ConnState, ctx: &ReqCtx<'_>, status: u16, extra: &[(
 fn send_redirect_html(state: &mut ConnState, ctx: &ReqCtx<'_>, status: u16, location: &str, extra: &[(&str, &str)]) -> DispatchAction {
     let escaped = escape_html(location);
     let body = format!(
-        "<!doctype html>\n<html lang=en>\n<title>Redirecting...</title>\n<h1>Redirecting...</h1>\n<p>You should be redirected automatically to the target URL: <a href=\"{escaped}\">{escaped}</a>. If not, click the link.\n"
+        concat!(
+            "<!doctype html>\n<html lang=en>\n<title>Redirecting...</title>\n",
+            "<h1>Redirecting...</h1>\n",
+            "<p>You should be redirected automatically to the target URL: <a href=\"{escaped}\">{escaped}</a>. If not, click the link.\n"
+        ),
+        escaped = escaped
     );
     let mut all_extra: Vec<(&str, &str)> = Vec::with_capacity(extra.len() + 1);
     all_extra.push(("Location", location));

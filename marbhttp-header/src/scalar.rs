@@ -668,38 +668,7 @@ pub(crate) fn host_valid_cold(buf: &[u8], hs: Span) -> bool {
 #[cold]
 #[inline(never)]
 pub(crate) fn fast_ipv4_inline(s: &[u8]) -> bool {
-    let (mut i, len) = (0usize, s.len());
-    for octet in 0..4 {
-        if i >= len {
-            return false;
-        }
-        let d0 = s[i].wrapping_sub(b'0');
-        if d0 > 9 {
-            return false;
-        }
-        let mut val = u16::from(d0);
-        i += 1;
-        if d0 != 0 {
-            while i < len && s[i] != b'.' {
-                let d = s[i].wrapping_sub(b'0');
-                if d > 9 || val > 25 {
-                    return false;
-                }
-                val = val * 10 + u16::from(d);
-                i += 1;
-            }
-            if val > 255 {
-                return false;
-            }
-        }
-        if octet < 3 {
-            if i >= len || s[i] != b'.' {
-                return false;
-            }
-            i += 1;
-        }
-    }
-    i == len
+    marbhttp_header_secure::uri::_fast_canonical_ipv4(s)
 }
 #[inline(always)]
 pub(crate) fn is_ascii_hex_pair(b1: u8, b2: u8) -> bool {

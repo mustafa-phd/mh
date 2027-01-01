@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+cd "$ROOT_DIR"
+
 TARGET_DIR="${MH_BYTESINK_TARGET_DIR:-${CARGO_TARGET_DIR:+${CARGO_TARGET_DIR%/}/bytesink_sz}}"
 TARGET_DIR="${TARGET_DIR:-/tmp/mh_bytesink_sz}"
 MAX_RATIO="${MH_BYTESINK_MAX_RATIO:-1.35}"
@@ -20,6 +24,14 @@ while [ $# -gt 0 ]; do
             fi
             TARGET_DIR="$2"
             shift 2
+            ;;
+        --target-dir=*)
+            TARGET_DIR="${1#--target-dir=}"
+            if [ -z "$TARGET_DIR" ]; then
+                echo "error: --target-dir requires a non-empty directory argument" >&2
+                exit 2
+            fi
+            shift
             ;;
         --max-ratio)
             if [ $# -lt 2 ] || [ -z "$2" ]; then
@@ -64,6 +76,7 @@ EOF
     esac
 done
 
+TARGET_DIR="${TARGET_DIR%/}"
 if ! awk -v m="$MAX_RATIO" 'BEGIN { exit !(m + 0 > 0) }'; then
     echo "error: --max-ratio must be a positive number, got '$MAX_RATIO'" >&2
     exit 2

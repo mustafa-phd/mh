@@ -75,15 +75,14 @@ impl<'a> DispositionType<'a> {
         }
     }
 }
-#[doc = "Parsed RFC 8187 extended parameter value (`charset'language'value`)."]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ExtValue<'a> {
-    #[doc = "Character set token (e.g. `UTF-8`)."]
-    pub charset: &'a [u8],
-    #[doc = "Optional BCP 47 language tag."]
-    pub language: Option<&'a [u8]>,
-    #[doc = "Raw percent-encoded `value-chars` slice."]
-    pub value: &'a [u8],
+crate::doc_struct! {
+    #[doc = "Parsed RFC 8187 extended parameter value (`charset'language'value`)."]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct ExtValue<'a> {
+        charset: &'a [u8] => "Character set token (e.g. `UTF-8`).";
+        language: Option<&'a [u8]> => "Optional BCP 47 language tag.";
+        value: &'a [u8] => "Raw percent-encoded `value-chars` slice.";
+    }
 }
 #[inline(always)]
 const fn is_attr_char(b: u8) -> bool {
@@ -96,6 +95,18 @@ const fn is_lang_char(b: u8) -> bool {
 #[inline(always)]
 const fn is_encode_ctl(b: u8) -> bool {
     b < 0x20 || b == 0x7f
+}
+fn validate_ext_parts(charset: &[u8], lang: &[u8], val: &[u8]) -> Result<(), DispositionError> {
+    validate_ext_header(charset, lang)?;
+    scan_ext_val::<true, false>(val, &mut 0)
+}
+#[inline(always)]
+fn scan_clean_ext_ascii(val: &[u8], i: usize) -> usize {
+    scan_clean_vchar_sp_3::<b'%', b'%', b'%'>(val, i)
+}
+#[inline(always)]
+fn is_rfc8187_attr_char(b: u8) -> bool {
+    crate::is_tchar_byte(b) && !matches!(b, b'%' | b'\'' | b'*')
 }
 fn scan_ext_val<const REJECT_TAB: bool, const STOP_DELIM: bool>(raw: &[u8], i: &mut usize) -> Result<(), DispositionError> {
     let ctl = if REJECT_TAB { is_encode_ctl } else { is_ctl_byte };
@@ -110,17 +121,11 @@ fn scan_ext_val<const REJECT_TAB: bool, const STOP_DELIM: bool>(raw: &[u8], i: &
             }
             *i += 8;
         }
-        if *i == raw.len() {
-            break;
-        }
+        crate::brk_if!(*i == raw.len());
         let b = raw[*i];
-        if STOP_DELIM && matches!(b, b';' | b' ' | b'\t') {
-            break;
-        }
+        crate::brk_if!(STOP_DELIM && matches!(b, b';' | b' ' | b'\t'));
         if b == b'%' {
-            let Some(&[h0, h1]) = raw.get(*i + 1..*i + 3) else {
-                return Err(DispositionError::InvalidPercentEncoding);
-            };
+            let &[h0, h1] = raw.get(*i + 1..).and_then(<[u8]>::first_chunk::<2>).ok_or(DispositionError::InvalidPercentEncoding)?;
             bail_if!(STOP_DELIM && (matches!(h0, b';' | b' ' | b'\t') || matches!(h1, b';' | b' ' | b'\t')), DispositionError::InvalidPercentEncoding);
             bail_if!(ctl(h0) || ctl(h1), DispositionError::ControlChar);
             let (hi, lo) = (HEX_LUT_STATIC[h0 as usize], HEX_LUT_STATIC[h1 as usize]);
@@ -150,10 +155,6 @@ fn validate_ext_header(charset: &[u8], lang: &[u8]) -> Result<(), DispositionErr
     ensure!(lang.is_empty() || (lang[0] != b'-' && lang[lang.len() - 1] != b'-'), DispositionError::InvalidExtValue);
     check_token_ctl(lang, is_lang_char, DispositionError::InvalidExtValue)
 }
-fn validate_ext_parts(charset: &[u8], lang: &[u8], val: &[u8]) -> Result<(), DispositionError> {
-    validate_ext_header(charset, lang)?;
-    scan_ext_val::<true, false>(val, &mut 0)
-}
 fn parse_ext_value_impl<'a, const REJECT_TAB: bool, const STOP_DELIM: bool>(raw: &'a [u8], i: &mut usize) -> Result<(&'a [u8], ExtValue<'a>), DispositionError> {
     let v0 = *i;
     let (charset, lang) = if let Some(prefix) = raw.get(v0..v0 + 7)
@@ -168,9 +169,7 @@ fn parse_ext_value_impl<'a, const REJECT_TAB: bool, const STOP_DELIM: bool>(raw:
             while *i < raw.len() {
                 let b = raw[*i];
                 bail_if!(ctl(b), DispositionError::ControlChar);
-                if b == b'\'' || (STOP_DELIM && matches!(b, b';' | b' ' | b'\t')) {
-                    break;
-                }
+                crate::brk_if!(b == b'\'' || (STOP_DELIM && matches!(b, b';' | b' ' | b'\t')));
                 ok &= pred(b);
                 *i += 1;
             }
@@ -194,10 +193,6 @@ fn parse_ext_value_impl<'a, const REJECT_TAB: bool, const STOP_DELIM: bool>(raw:
 #[inline]
 pub fn _parse_ext_value(raw: &[u8]) -> Result<ExtValue<'_>, DispositionError> {
     parse_ext_value_impl::<false, false>(raw, &mut 0).map(|(_, ev)| ev)
-}
-#[inline(always)]
-fn scan_clean_ext_ascii(val: &[u8], i: usize) -> usize {
-    scan_clean_vchar_sp_3::<b'%', b'%', b'%'>(val, i)
 }
 impl<'a> ExtValue<'a> {
     #[inline(never)]
@@ -275,21 +270,17 @@ impl<'a> ExtValue<'a> {
         self._decode_with::<true, false, S>(out)
     }
 }
-#[doc = "Parsed RFC 6266 `Content-Disposition` header value."]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ContentDisposition<'a> {
-    #[doc = "Disposition type (`inline`, `attachment`, `form-data`, or custom token)."]
-    pub kind: DispositionType<'a>,
-    #[doc = "Optional `name` parameter value (raw slice; may contain `\\` escapes when `name_quoted` is `true`)."]
-    pub name: Option<&'a [u8]>,
-    #[doc = "Whether `name` was encoded as an HTTP quoted-string."]
-    pub name_quoted: bool,
-    #[doc = "Optional `filename` parameter value (raw slice; may contain `\\` escapes when `filename_quoted` is `true`)."]
-    pub filename: Option<&'a [u8]>,
-    #[doc = "Whether `filename` was encoded as an HTTP quoted-string."]
-    pub filename_quoted: bool,
-    #[doc = "Optional RFC 8187 `filename*` extended parameter."]
-    pub filename_ext: Option<ExtValue<'a>>,
+crate::doc_struct! {
+    #[doc = "Parsed RFC 6266 `Content-Disposition` header value."]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct ContentDisposition<'a> {
+        kind: DispositionType<'a> => "Disposition type (`inline`, `attachment`, `form-data`, or custom token).";
+        name: Option<&'a [u8]> => "Optional `name` parameter value (raw slice; may contain `\\` escapes when `name_quoted` is `true`).";
+        name_quoted: bool => "Whether `name` was encoded as an HTTP quoted-string.";
+        filename: Option<&'a [u8]> => "Optional `filename` parameter value (raw slice; may contain `\\` escapes when `filename_quoted` is `true`).";
+        filename_quoted: bool => "Whether `filename` was encoded as an HTTP quoted-string.";
+        filename_ext: Option<ExtValue<'a>> => "Optional RFC 8187 `filename*` extended parameter.";
+    }
 }
 type ParsedDispositionInner<'a> = (&'a [u8], Option<&'a [u8]>, bool, Option<&'a [u8]>, bool, Option<(&'a [u8], ExtValue<'a>)>);
 #[doc = "Raw parsed `Content-Disposition` fields: `(kind, name, filename, filename_quoted, filename_ext)`."]
@@ -305,9 +296,7 @@ fn parse_disposition_inner<const REJECT_TAB: bool>(raw: &[u8]) -> Result<ParsedD
     let (raw_kind, mut name, mut name_quoted, mut filename, mut filename_quoted, mut filename_ext) = (&raw[t0..i], None, false, None, false, None);
     loop {
         i = skip_ows(raw, i);
-        if i >= raw.len() {
-            break;
-        }
+        crate::brk_if!(i >= raw.len());
         ensure!(raw[i] == b';', DispositionError::InvalidParameter);
         i = skip_ows(raw, i + 1);
         let p0 = i;
@@ -393,25 +382,22 @@ fn write_quoted_param(prefix: &[u8], val: &[u8], quoted: bool, o: &mut dyn ByteS
     }
 }
 impl<'a> ContentDisposition<'a> {
-    #[doc = "Constructs a [`ContentDisposition`] with the given disposition `kind` and no parameters."]
-    #[inline(always)]
-    pub const fn new(kind: DispositionType<'a>) -> Self {
-        Self { kind, name: None, name_quoted: false, filename: None, filename_quoted: false, filename_ext: None }
+    crate::pub_getters! {
+    #[inline(always)] const fn new(kind: DispositionType<'a>) -> Self =>
+                Self { kind, name: None, name_quoted: false, filename: None, filename_quoted: false, filename_ext: None }, "Constructs a [`ContentDisposition`] with the given disposition `kind` and no parameters.";
+    #[inline(always)] const fn inline() -> Self => Self::new(DispositionType::Inline), "Constructs an `inline` [`ContentDisposition`] with no parameters.";
+    #[inline(always)] const fn attachment() -> Self => Self::new(DispositionType::Attachment), "Constructs an `attachment` [`ContentDisposition`] with no parameters.";
+    #[inline(always)] const fn form_data() -> Self => Self::new(DispositionType::FormData), "Constructs a `form-data` [`ContentDisposition`] with no parameters.";
     }
-    #[doc = "Constructs an `inline` [`ContentDisposition`] with no parameters."]
-    #[inline(always)]
-    pub const fn inline() -> Self {
-        Self::new(DispositionType::Inline)
+    #[doc = "Writes the unescaped `name` parameter into `out`, returning `Ok(None)` if absent."]
+    #[inline]
+    pub fn unescape_name<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<Option<usize>, DispositionError> {
+        unescape_param(self.name, self.name_quoted, &mut crate::sink::DynSinkRef(out))
     }
-    #[doc = "Constructs an `attachment` [`ContentDisposition`] with no parameters."]
-    #[inline(always)]
-    pub const fn attachment() -> Self {
-        Self::new(DispositionType::Attachment)
-    }
-    #[doc = "Constructs a `form-data` [`ContentDisposition`] with no parameters."]
-    #[inline(always)]
-    pub const fn form_data() -> Self {
-        Self::new(DispositionType::FormData)
+    #[doc = "Writes the unescaped `filename` parameter into `out`, returning `Ok(None)` if absent."]
+    #[inline]
+    pub fn unescape_filename<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<Option<usize>, DispositionError> {
+        unescape_param(self.filename, self.filename_quoted, &mut crate::sink::DynSinkRef(out))
     }
     #[doc = "Sets the unescaped `name` parameter (will be quoted and escaped on encode)."]
     #[inline(always)]
@@ -443,16 +429,6 @@ impl<'a> ContentDisposition<'a> {
             _ => DispositionType::Other(raw_kind),
         };
         Ok(Self { kind, name, name_quoted, filename, filename_quoted, filename_ext: ext.map(|(_, e)| e) })
-    }
-    #[doc = "Writes the unescaped `name` parameter into `out`, returning `Ok(None)` if absent."]
-    #[inline]
-    pub fn unescape_name<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<Option<usize>, DispositionError> {
-        unescape_param(self.name, self.name_quoted, &mut crate::sink::DynSinkRef(out))
-    }
-    #[doc = "Writes the unescaped `filename` parameter into `out`, returning `Ok(None)` if absent."]
-    #[inline]
-    pub fn unescape_filename<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<Option<usize>, DispositionError> {
-        unescape_param(self.filename, self.filename_quoted, &mut crate::sink::DynSinkRef(out))
     }
     #[inline(never)]
     fn encode_body(&self, o: &mut dyn ByteSink) -> Result<(), DispositionError> {
@@ -517,10 +493,6 @@ impl<'a> ContentDisposition<'a> {
         String::from_utf8(out).map_err(|_| DispositionError::InvalidUtf8)
     }
 }
-#[inline(always)]
-fn is_rfc8187_attr_char(b: u8) -> bool {
-    crate::is_tchar_byte(b) && !matches!(b, b'%' | b'\'' | b'*')
-}
 #[inline(never)]
 fn write_ext_value_inner(charset: &[u8], language: Option<&[u8]>, raw_value: &[u8], out: &mut dyn ByteSink) -> Result<(), DispositionError> {
     let lang = language.unwrap_or(b"");
@@ -541,32 +513,25 @@ pub fn encode_ext_value<S: ByteSink + ?Sized>(charset: &[u8], language: Option<&
 pub fn encode_utf8_ext_value<S: ByteSink + ?Sized>(language: Option<&[u8]>, value: &str, out: &mut S) -> Result<usize, DispositionError> {
     encode_ext_value(b"UTF-8", language, value.as_bytes(), out)
 }
-#[doc = "Parses a `Content-Disposition` header value per RFC 6266 and RFC 8187."]
-#[inline]
-pub fn parse_content_disposition(raw: &[u8]) -> Result<ContentDisposition<'_>, DispositionError> {
-    ContentDisposition::parse(raw)
+crate::pub_getters! {
+"Parses a `Content-Disposition` header value per RFC 6266 and RFC 8187." => fn parse_content_disposition(raw: &[u8]) -> Result<ContentDisposition<'_>, DispositionError> = ContentDisposition::parse(raw);
 }
-
 /// Encodes a UTF-8 value as an RFC 8187 `ext-value` (`UTF-8'<lang>'<percent-encoded>`) into `out`.
 ///
-/// Rejects CR, LF, NUL, and all ASCII control characters (`< 0x20` or `0x7F`) with
-/// [`DispositionError::ControlChar`], and rolls back `out` atomically on error.
+/// Rejects CR, LF, NUL, and all ASCII control characters (`< 0x20` or `0x7F`) with [`DispositionError::ControlChar`], and rolls back `out` atomically on error.
 #[inline]
 pub fn encode_rfc8187_utf8<S: ByteSink + ?Sized>(value: &str, language: Option<&str>, out: &mut S) -> Result<usize, DispositionError> {
     encode_utf8_ext_value(language.map(str::as_bytes), value, out)
 }
-
 /// Structured, injection-safe RFC 6266 / RFC 8187 `Content-Disposition` header builder.
 ///
-/// Rejects CR, LF, NUL, and control characters in all fields, escapes quotes/backslashes in
-/// `name` and `filename`, and RFC 8187 percent-encodes `filename*` (`UTF-8''...`).
+/// Rejects CR, LF, NUL, and control characters in all fields, escapes quotes/backslashes in `name` and `filename`, and RFC 8187 percent-encodes `filename*` (`UTF-8''...`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ContentDispositionBuilder<'a> {
     cd: ContentDisposition<'a>,
     filename_utf8: Option<&'a str>,
     language: Option<&'a str>,
 }
-
 macro_rules! def_cd_ctors {
     ($($doc:literal, $fn:ident => $var:ident),* $(,)?) => {
         $(
@@ -578,56 +543,50 @@ macro_rules! def_cd_ctors {
         )*
     };
 }
-
 impl<'a> ContentDispositionBuilder<'a> {
     def_cd_ctors!(
         "Starts a builder with `inline` disposition.", inline => Inline,
         "Starts a builder with `attachment` disposition.", attachment => Attachment,
         "Starts a builder with `form-data` disposition (RFC 7578).", form_data => FormData,
     );
-
-    /// Starts a builder with a custom RFC 9110 disposition type token.
-    #[inline(always)]
-    pub const fn custom(kind: &'a [u8]) -> Self {
-        Self::new(DispositionType::Other(kind))
+    crate::pub_getters! {
+    #[inline(always)] const fn custom(kind: &'a [u8]) -> Self => Self::new(DispositionType::Other(kind)), "Starts a builder with a custom RFC 9110 disposition type token.";
     }
-
-    /// Starts a builder with an explicit [`DispositionType`].
-    #[inline(always)]
-    pub const fn new(kind: DispositionType<'a>) -> Self {
-        Self { cd: ContentDisposition::new(kind), filename_utf8: None, language: None }
+    #[doc = "Formats this `Content-Disposition` header value into `dst` without allocation."]
+    #[inline]
+    pub fn format_into(&self, dst: &mut [u8]) -> Result<usize, DispositionError> {
+        self.encode(&mut crate::SliceSink::new(dst))
     }
-
-    /// Sets the quoted `name` parameter (commonly used with `form-data`).
+    crate::pub_getters! {
+    #[inline(always)] const fn new(kind: DispositionType<'a>) -> Self =>
+                Self { cd: ContentDisposition::new(kind), filename_utf8: None, language: None }, "Starts a builder with an explicit [`DispositionType`].";
+    }
+    #[doc = "Sets the quoted `name` parameter (commonly used with `form-data`)."]
     #[inline(always)]
     pub const fn name(mut self, name: &'a [u8]) -> Self {
         self.cd = self.cd.with_name(name);
         self
     }
-
-    /// Sets the ASCII fallback `filename` quoted-string parameter.
-    #[inline(always)]
-    pub const fn filename(mut self, filename: &'a [u8]) -> Self {
-        self.cd = self.cd.with_filename(filename);
-        self
-    }
-
-    /// Sets the RFC 8187 UTF-8 `filename*` parameter (percent-encoded on encode).
+    #[doc = "Sets the RFC 8187 UTF-8 `filename*` parameter (percent-encoded on encode)."]
     #[inline(always)]
     pub const fn filename_utf8(mut self, filename: &'a str) -> Self {
         self.filename_utf8 = Some(filename);
         self.language = None;
         self
     }
-
-    /// Sets the RFC 8187 UTF-8 `filename*` parameter with a BCP 47 language tag.
+    #[doc = "Sets the RFC 8187 UTF-8 `filename*` parameter with a BCP 47 language tag."]
     #[inline(always)]
     pub const fn filename_utf8_with_lang(mut self, filename: &'a str, language: &'a str) -> Self {
         self.filename_utf8 = Some(filename);
         self.language = Some(language);
         self
     }
-
+    #[doc = "Sets the ASCII fallback `filename` quoted-string parameter."]
+    #[inline(always)]
+    pub const fn filename(mut self, filename: &'a [u8]) -> Self {
+        self.cd = self.cd.with_filename(filename);
+        self
+    }
     /// Encodes this `Content-Disposition` header value into `out` atomically without allocation.
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, DispositionError> {
@@ -637,13 +596,6 @@ impl<'a> ContentDispositionBuilder<'a> {
             self.cd.encode(out)
         }
     }
-
-    /// Formats this `Content-Disposition` header value into `dst` without allocation.
-    #[inline]
-    pub fn format_into(&self, dst: &mut [u8]) -> Result<usize, DispositionError> {
-        self.encode(&mut crate::SliceSink::new(dst))
-    }
-
     /// Encodes this `Content-Disposition` header value into a newly allocated `String`.
     #[cfg(feature = "alloc")]
     #[inline]

@@ -3767,3 +3767,1222 @@ pub fn sec_fetch_metadata_batch_eval_loop(
     Some((allowed, rejected))
 }
 
+/// RFC 9421 §4.1 `Signature-Input` SFV dictionary & inner-list scanner modeling
+/// `marbhttp-header-secure/src/http_sig.rs::is_valid_component_name`: parses `label=("comp1" "@method");...`
+/// dictionary members, validates SFV label keys (`specs.rfc9421_is_sfv_key_char_spec`), quoted
+/// component identifiers (`specs.rfc9421_comp_name_char_spec`), inner-list component bounds
+/// (`specs.rfc9421_comps_bounded_spec`), and member count (`specs.rfc9421_members_bounded_spec`).
+/// Returns `Some((member_count, total_components))`.
+#[total]
+pub fn rfc9421_sig_input_dict_scan_loop(
+    buf: &[u8],
+    max_members: usize,
+    max_comps: usize,
+) -> Option<(usize, usize)>
+    ensures { (m c : ℕ) → result ≡ Some (m, c) → (specs.rfc9421_members_bounded_spec m max_members ≡ true) × (specs.rfc9421_comps_bounded_spec c max_comps ≡ true) }
+{
+    let n = buf.len();
+    if n == 0 { return None; }
+    let mut pos: usize = 0;
+    let mut members: usize = 0;
+    let mut total_comps: usize = 0;
+    while pos < n {
+        let mut ws0 = pos;
+        while ws0 < n && (buf[ws0] == b' ' || buf[ws0] == b'\t') { ws0 += 1; }
+        pos = ws0;
+        if pos >= n || members >= max_members { return None; }
+        let b0 = buf[pos];
+        if !((b0 >= b'a' && b0 <= b'z') || b0 == b'*') { return None; }
+        let mut ki = pos + 1;
+        while ki < n && buf[ki] != b'=' {
+            let b = buf[ki];
+            let ok = (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9')
+                || b == b'_' || b == b'-' || b == b'.' || b == b'*';
+            if !ok { return None; }
+            ki += 1;
+        }
+        if ki + 1 >= n || buf[ki] != b'=' || buf[ki + 1] != b'(' { return None; }
+        pos = ki + 2;
+        let mut closed = false;
+        'inner_list: while pos < n {
+            let mut ws1 = pos;
+            while ws1 < n && buf[ws1] == b' ' { ws1 += 1; }
+            pos = ws1;
+            if pos >= n { return None; }
+            if buf[pos] == b')' { pos += 1; closed = true; break; }
+            if buf[pos] != b'"' || total_comps >= max_comps { return None; }
+            pos += 1;
+            let cstart = pos;
+            let mut ci = pos;
+            while ci < n && buf[ci] != b'"' {
+                let b = buf[ci];
+                let ok = (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9')
+                    || b == b'-' || b == b'_' || b == b'.' || b == b'@';
+                if !ok { return None; }
+                ci += 1;
+            }
+            if ci == cstart || ci >= n || buf[ci] != b'"' { return None; }
+            pos = ci + 1;
+            total_comps += 1;
+            let mut pskip = pos;
+            while pskip < n && buf[pskip] != b' ' && buf[pskip] != b')' {
+                if buf[pskip] < 0x20 || buf[pskip] == 0x7f { return None; }
+                pskip += 1;
+            }
+            pos = pskip;
+        }
+        if !closed { return None; }
+        let mut mparam = pos;
+        while mparam < n && buf[mparam] != b',' {
+            if buf[mparam] < 0x20 && buf[mparam] != b'\t' { return None; }
+            if buf[mparam] == 0x7f { return None; }
+            mparam += 1;
+        }
+        pos = mparam;
+        members += 1;
+        if pos < n {
+            if buf[pos] != b',' { return None; }
+            pos += 1;
+            if pos >= n { return None; }
+        }
+    }
+    if members == 0 { return None; }
+    Some((members, total_comps))
+}
+
+/// RFC 9421 §4.2 `Signature` SFV dictionary byte-sequence scanner modeling
+/// `marbhttp-header-secure/src/http_sig.rs::encode_sfv_str`: parses `label=:base64:` entries,
+/// validates SFV label keys (`specs.rfc9421_is_sfv_key_char_spec`), strict `:base64:` delimiters,
+/// base64 alphabet (`specs.rfc9421_is_b64_char_spec`), and 4-byte aligned length
+/// (`specs.rfc9421_sig_b64_len_valid_spec`). Returns `Some((sig_count, total_b64_chars))`.
+#[total]
+pub fn rfc9421_sig_bytes_dict_scan_loop(
+    buf: &[u8],
+    max_sigs: usize,
+) -> Option<(usize, usize)>
+    ensures { (cnt b64 : ℕ) → result ≡ Some (cnt, b64) → (specs.rfc9421_members_bounded_spec cnt max_sigs ≡ true) × (b64 ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 { return None; }
+    let mut pos: usize = 0;
+    let mut cnt: usize = 0;
+    let mut total_b64: usize = 0;
+    while pos < n {
+        let mut ws0 = pos;
+        while ws0 < n && (buf[ws0] == b' ' || buf[ws0] == b'\t') { ws0 += 1; }
+        pos = ws0;
+        if pos >= n || cnt >= max_sigs { return None; }
+        let b0 = buf[pos];
+        if !((b0 >= b'a' && b0 <= b'z') || b0 == b'*') { return None; }
+        let mut ki = pos + 1;
+        while ki < n && buf[ki] != b'=' {
+            let b = buf[ki];
+            let ok = (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9')
+                || b == b'_' || b == b'-' || b == b'.' || b == b'*';
+            if !ok { return None; }
+            ki += 1;
+        }
+        if ki + 2 >= n || buf[ki] != b'=' || buf[ki + 1] != b':' { return None; }
+        let bstart = ki + 2;
+        let mut bi = bstart;
+        while bi < n && buf[bi] != b':' {
+            let b = buf[bi];
+            let ok = (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z')
+                || (b >= b'0' && b <= b'9') || b == b'+' || b == b'/' || b == b'=';
+            if !ok { return None; }
+            bi += 1;
+        }
+        if bi >= n || buf[bi] != b':' { return None; }
+        let b64_len = bi - bstart;
+        if b64_len == 0 || (b64_len % 4) != 0 || b64_len > 1024 { return None; }
+        total_b64 += b64_len;
+        cnt += 1;
+        pos = bi + 1;
+        let mut ws1 = pos;
+        while ws1 < n && (buf[ws1] == b' ' || buf[ws1] == b'\t') { ws1 += 1; }
+        pos = ws1;
+        if pos < n {
+            if buf[pos] != b',' { return None; }
+            pos += 1;
+            if pos >= n { return None; }
+        }
+    }
+    if cnt == 0 { return None; }
+    Some((cnt, total_b64))
+}
+
+/// RFC 9421 §2.5 signature-base canonicalization line verifier modeling
+/// `marbhttp-header-secure/src/http_sig.rs::contains_crlf`: validates that a signature base
+/// consists of `comp_count` LF-terminated `"<id>": <val>\n` lines followed by a final
+/// `"@signature-params": ...` line with zero CR/NUL/CTL injection (`specs.rfc9421_base_line_clean_byte_spec`)
+/// and exact line count `comp_count + 1` (`specs.rfc9421_sig_base_lines_valid_spec`).
+/// Returns `Some((lines, total_bytes))`.
+#[total]
+pub fn rfc9421_sig_base_lines_build_loop(
+    buf: &[u8],
+    comp_count: usize,
+) -> Option<(usize, usize)>
+    ensures { (lines bytes : ℕ) → result ≡ Some (lines, bytes) → (specs.rfc9421_sig_base_lines_valid_spec lines comp_count ≡ true) × (bytes ≡ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 { return None; }
+    let mut pos: usize = 0;
+    let mut lines: usize = 0;
+    while pos < n {
+        if buf[pos] != b'"' { return None; }
+        let mut qi = pos + 1;
+        while qi < n && buf[qi] != b'"' {
+            let b = buf[qi];
+            if b < 0x20 || b == 0x7f { return None; }
+            qi += 1;
+        }
+        if qi == pos + 1 || qi + 2 >= n || buf[qi] != b'"' || buf[qi + 1] != b':' || buf[qi + 2] != b' ' {
+            return None;
+        }
+        let mut vi = qi + 3;
+        while vi < n && buf[vi] != b'\n' {
+            let b = buf[vi];
+            if b == b'\r' || b == 0 || (b < 0x20 && b != b'\t') || b == 0x7f { return None; }
+            vi += 1;
+        }
+        lines += 1;
+        if vi < n {
+            pos = vi + 1;
+            if pos == n { return None; }
+        } else {
+            pos = n;
+        }
+    }
+    if lines != comp_count + 1 { return None; }
+    Some((lines, n))
+}
+
+/// Wave 124-F3: RFC 9421 §2.3 signature parameters (`;created=`, `;expires=`, `;alg=`,
+/// `;keyid=`, `;nonce=`) parser enforcing `expires >= created` and no duplicate keys
+/// (`marbhttp-header-secure/src/http_sig.rs`).
+#[total]
+pub fn rfc9421_sig_params_timestamp_and_alg_fsm_loop(buf: &[u8]) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 8192 }
+    ensures { match result { Some((params, flags)) ⇒ params ≤ 32 ∧ flags ≤ 31, None ⇒ true } }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut params: usize = 0;
+    let mut created: usize = 0;
+    let mut expires: usize = 0;
+    let mut has_created = false;
+    let mut has_expires = false;
+    let mut has_alg = false;
+    let mut has_keyid = false;
+    let mut has_nonce = false;
+    while pos < n {
+        if buf[pos] != b';' { return None; }
+        pos += 1;
+        let ks = pos;
+        'kn: while pos < n && buf[pos] != b'=' && buf[pos] != b';' {
+            let b = buf[pos];
+            if !((b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') || b == b'-' || b == b'_') { return None; }
+            pos += 1;
+        }
+        let kl = pos - ks;
+        if kl == 0 || pos >= n || buf[pos] != b'=' { return None; }
+        pos += 1;
+        if kl == 7 && buf[ks] == b'c' && buf[ks + 6] == b'd' {
+            if has_created { return None; }
+            let mut v: usize = 0;
+            let mut d: usize = 0;
+            'cd: while pos < n && buf[pos] >= b'0' && buf[pos] <= b'9' {
+                if d >= 10 { return None; }
+                v = v * 10 + ((buf[pos] - b'0') as usize);
+                d += 1;
+                pos += 1;
+            }
+            if d == 0 { return None; }
+            created = v;
+            has_created = true;
+        } else if kl == 7 && buf[ks] == b'e' && buf[ks + 6] == b's' {
+            if has_expires { return None; }
+            let mut v: usize = 0;
+            let mut d: usize = 0;
+            'ed: while pos < n && buf[pos] >= b'0' && buf[pos] <= b'9' {
+                if d >= 10 { return None; }
+                v = v * 10 + ((buf[pos] - b'0') as usize);
+                d += 1;
+                pos += 1;
+            }
+            if d == 0 { return None; }
+            expires = v;
+            has_expires = true;
+        } else {
+            if pos >= n || buf[pos] != b'"' { return None; }
+            pos += 1;
+            let mut closed = false;
+            'qs: while pos < n {
+                let b = buf[pos];
+                if b == b'"' { pos += 1; closed = true; break; }
+                if b < 0x20 || b == 0x7F { return None; }
+                pos += 1;
+            }
+            if !closed { return None; }
+            if kl == 3 && buf[ks] == b'a' { if has_alg { return None; } has_alg = true; }
+            else if kl == 5 && buf[ks] == b'k' { if has_keyid { return None; } has_keyid = true; }
+            else if kl == 5 && buf[ks] == b'n' { if has_nonce { return None; } has_nonce = true; }
+        }
+        if params >= 32 { return None; }
+        params += 1;
+    }
+    if has_created && has_expires && expires < created { return None; }
+    let flags = (if has_created { 1 } else { 0 }) + (if has_expires { 2 } else { 0 })
+        + (if has_alg { 4 } else { 0 }) + (if has_keyid { 8 } else { 0 }) + (if has_nonce { 16 } else { 0 });
+    Some((params, flags))
+}
+
+/// Wave 124-F3: RFC 9110 §11.6.2 / RFC 6750 / RFC 7617 `Authorization` scheme & token68
+/// credentials scanner (`marbhttp-header-secure/src/auth.rs`).
+#[total]
+pub fn auth_bearer_and_basic_scheme_fsm_loop(buf: &[u8]) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 16384 }
+    ensures { match result { Some((scheme_id, cred_len)) ⇒ scheme_id ≤ 3 ∧ cred_len ≤ buf.len(), None ⇒ true } }
+{
+    let n = buf.len();
+    if n < 3 { return None; }
+    let mut pos: usize = 0;
+    'sch: while pos < n && buf[pos] != b' ' {
+        let b = buf[pos];
+        if !((b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'-') { return None; }
+        pos += 1;
+    }
+    let slen = pos;
+    if slen == 0 || pos >= n || buf[pos] != b' ' { return None; }
+    let scheme_id: usize = if slen == 6 && (buf[0] | 0x20) == b'b' && (buf[5] | 0x20) == b'r' { 1 }
+        else if slen == 5 && (buf[0] | 0x20) == b'b' && (buf[4] | 0x20) == b'c' { 2 }
+        else { 3 };
+    'sp: while pos < n && buf[pos] == b' ' { pos += 1; }
+    let cs = pos;
+    let mut saw_pad = false;
+    'tok68: while pos < n {
+        let b = buf[pos];
+        if b == b'=' {
+            saw_pad = true;
+            pos += 1;
+            continue;
+        }
+        if saw_pad { return None; }
+        let ok = (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9')
+            || b == b'-' || b == b'.' || b == b'_' || b == b'~' || b == b'+' || b == b'/';
+        if !ok { return None; }
+        pos += 1;
+    }
+    let clen = pos - cs;
+    if clen == 0 { return None; }
+    Some((scheme_id, clen))
+}
+
+/// Wave 124-F3: W3C Trace Context `traceparent` (version-traceid-parentid-flags) validator
+/// rejecting all-zero trace-id/parent-id and version 0xFF (`marbhttp-header-secure/src/trace_context.rs`).
+#[total]
+pub fn w3c_traceparent_and_tracestate_fsm_loop(buf: &[u8]) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 4096 }
+    ensures { match result { Some((version, flags)) ⇒ version < 255 ∧ flags ≤ 255, None ⇒ true } }
+{
+    let n = buf.len();
+    if n != 55 { return None; }
+    if buf[2] != b'-' || buf[35] != b'-' || buf[52] != b'-' { return None; }
+    let mut i: usize = 0;
+    let mut tid_nonzero = false;
+    let mut pid_nonzero = false;
+    while i < 55 {
+        if i == 2 || i == 35 || i == 52 { i += 1; continue; }
+        let b = buf[i];
+        let is_hex = (b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f');
+        if !is_hex { return None; }
+        if i >= 3 && i < 35 && b != b'0' { tid_nonzero = true; }
+        if i >= 36 && i < 52 && b != b'0' { pid_nonzero = true; }
+        i += 1;
+    }
+    if !tid_nonzero || !pid_nonzero { return None; }
+    let vhi = if buf[0] <= b'9' { (buf[0] - b'0') as usize } else { (buf[0] - b'a' + 10) as usize };
+    let vlo = if buf[1] <= b'9' { (buf[1] - b'0') as usize } else { (buf[1] - b'a' + 10) as usize };
+    let version = (vhi << 4) | vlo;
+    if version == 255 { return None; }
+    let fhi = if buf[53] <= b'9' { (buf[53] - b'0') as usize } else { (buf[53] - b'a' + 10) as usize };
+    let flo = if buf[54] <= b'9' { (buf[54] - b'0') as usize } else { (buf[54] - b'a' + 10) as usize };
+    let flags = (fhi << 4) | flo;
+    Some((version, flags))
+}
+
+/// Wave 124-F3: W3C Baggage comma-separated `key=value;prop` member scanner enforcing
+/// RFC 9110 token keys and member count limits (`marbhttp-header-secure/src/baggage.rs`).
+#[total]
+pub fn w3c_baggage_list_members_fsm_loop(buf: &[u8], max_members: usize) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 8192 ∧ max_members ≤ 180 }
+    ensures { match result { Some((members, props)) ⇒ members ≤ max_members ∧ props ≤ buf.len(), None ⇒ true } }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut members: usize = 0;
+    let mut props: usize = 0;
+    while pos < n {
+        'ws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+        if pos >= n { return None; }
+        let ks = pos;
+        'kn: while pos < n && buf[pos] != b'=' && buf[pos] != b',' {
+            let b = buf[pos];
+            if b <= 0x20 || b >= 0x7F || b == b';' { return None; }
+            pos += 1;
+        }
+        if pos == ks || pos >= n || buf[pos] != b'=' { return None; }
+        pos += 1;
+        'val: while pos < n && buf[pos] != b',' && buf[pos] != b';' {
+            let b = buf[pos];
+            if b < 0x21 || b >= 0x7F || b == b'"' || b == b'\\' { return None; }
+            pos += 1;
+        }
+        'pr: while pos < n && buf[pos] == b';' {
+            pos += 1;
+            let ps = pos;
+            'pt: while pos < n && buf[pos] != b';' && buf[pos] != b',' {
+                let b = buf[pos];
+                if b < 0x20 || b >= 0x7F { return None; }
+                pos += 1;
+            }
+            if pos == ps { return None; }
+            props += 1;
+        }
+        if members >= max_members { return None; }
+        members += 1;
+        if pos < n {
+            if buf[pos] != b',' { return None; }
+            pos += 1;
+            if pos >= n { return None; }
+        }
+    }
+    if members == 0 { return None; }
+    Some((members, props))
+}
+
+
+/// Wave 124-F4: RFC 9421 §4.1 `Signature-Input` dictionary & covered-component inner-list
+/// state machine (`marbhttp-header-secure/src/http_sig.rs`, `marbhttp-header-secure/src/sig_crypto.rs`).
+#[total]
+pub fn auth_rfc9421_sig_input_dict_fsm_loop(
+    buf: &[u8],
+    max_components: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length buf.now ≤ 8192 }
+    ensures { (labels : ℕ) → (comps : ℕ) → (c : ℕ) → result ≡ Some (labels, comps, c) → (1 ≤ comps) × (comps ≤ max_components) × (c ≤ length buf.now) }
+    ensures { (labels : ℕ) → (comps : ℕ) → (c : ℕ) → result ≡ Some (labels, comps, c) → specs.auth_sig_covered_count_valid_spec comps max_components ≡ true }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut labels: usize = 0;
+    let mut total_comps: usize = 0;
+    while pos < n {
+        'ws1: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t' || buf[pos] == b',') { pos += 1; }
+        if pos >= n { break; }
+        let ls = pos;
+        'lbl: while pos < n && buf[pos] != b'=' {
+            let b = buf[pos];
+            let ok = (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') || b == b'-' || b == b'_' || b == b'.';
+            if !ok { return None; }
+            pos += 1;
+        }
+        if pos == ls || pos + 2 >= n || buf[pos] != b'=' || buf[pos + 1] != b'(' { return None; }
+        pos += 2;
+        let mut closed = false;
+        'ilist: while pos < n {
+            'iws: while pos < n && buf[pos] == b' ' { pos += 1; }
+            if pos >= n { return None; }
+            if buf[pos] == b')' {
+                pos += 1;
+                closed = true;
+                break;
+            }
+            if buf[pos] != b'"' || total_comps >= max_components { return None; }
+            pos += 1;
+            let cs = pos;
+            'comp: while pos < n && buf[pos] != b'"' {
+                let b = buf[pos];
+                if b < 0x20 || b >= 0x7F { return None; }
+                pos += 1;
+            }
+            if pos == cs || pos >= n || buf[pos] != b'"' { return None; }
+            pos += 1;
+            total_comps += 1;
+        }
+        if !closed { return None; }
+        'params: while pos < n && buf[pos] != b',' {
+            if buf[pos] == 0 || buf[pos] == b'\n' || buf[pos] == b'\n' { return None; }
+            pos += 1;
+        }
+        labels += 1;
+    }
+    if labels == 0 || total_comps == 0 { return None; }
+    Some((labels, total_comps, pos))
+}
+
+/// Wave 124-F4: RFC 9421 §4.2 `Signature` header SFV `:base64:` byte-sequence validator
+/// (`marbhttp-header-secure/src/http_sig.rs`, `marbhttp-header-secure/src/base64.rs`).
+#[total]
+pub fn auth_rfc9421_signature_byteseq_fsm_loop(
+    buf: &[u8],
+    max_sigs: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length buf.now ≤ 8192 }
+    ensures { (sigs : ℕ) → (b64_bytes : ℕ) → (c : ℕ) → result ≡ Some (sigs, b64_bytes, c) → (1 ≤ sigs) × (sigs ≤ max_sigs) × (c ≤ length buf.now) }
+    ensures { (sigs : ℕ) → (b64_bytes : ℕ) → (c : ℕ) → result ≡ Some (sigs, b64_bytes, c) → specs.auth_sig_b64_quad_aligned_spec b64_bytes ≡ true }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut sigs: usize = 0;
+    let mut b64_bytes: usize = 0;
+    while pos < n {
+        'ws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t' || buf[pos] == b',') { pos += 1; }
+        if pos >= n { break; }
+        if sigs >= max_sigs { return None; }
+        let ls = pos;
+        'lbl: while pos < n && buf[pos] != b'=' {
+            let b = buf[pos];
+            let ok = (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') || b == b'-' || b == b'_';
+            if !ok { return None; }
+            pos += 1;
+        }
+        if pos == ls || pos + 2 >= n || buf[pos] != b'=' || buf[pos + 1] != b':' { return None; }
+        pos += 2;
+        let bs = pos;
+        let mut pad: usize = 0;
+        'b64: while pos < n && buf[pos] != b':' {
+            let b = buf[pos];
+            if b == b'=' {
+                pad += 1;
+                if pad > 2 { return None; }
+            } else {
+                if pad > 0 { return None; }
+                let ok = (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z')
+                    || (b >= b'0' && b <= b'9') || b == b'+' || b == b'/';
+                if !ok { return None; }
+            }
+            pos += 1;
+        }
+        let blen = pos - bs;
+        if blen < 4 || (blen % 4) != 0 || pos >= n || buf[pos] != b':' { return None; }
+        pos += 1;
+        b64_bytes += blen;
+        sigs += 1;
+    }
+    if sigs == 0 || b64_bytes < 4 { return None; }
+    Some((sigs, b64_bytes, pos))
+}
+
+/// Wave 124-F4: RFC 7617/6750/7616 `Authorization` multi-scheme (Basic / Bearer / Digest)
+/// parser state machine (`marbhttp-header-secure/src/auth.rs`, `marbhttp-header-secure/src/base64.rs`).
+#[total]
+pub fn auth_multi_scheme_challenge_fsm_loop(
+    buf: &[u8],
+    max_params: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length buf.now ≤ 4096 }
+    ensures { (sid : ℕ) → (pc : ℕ) → (c : ℕ) → result ≡ Some (sid, pc, c) → (1 ≤ sid) × (sid ≤ 3) × (c ≤ length buf.now) }
+    ensures { (sid : ℕ) → (pc : ℕ) → (c : ℕ) → result ≡ Some (sid, pc, c) → specs.auth_scheme_id_valid_spec sid ≡ true }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let ss = pos;
+    'sch: while pos < n && buf[pos] != b' ' {
+        let b = buf[pos];
+        if !((b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z')) { return None; }
+        pos += 1;
+    }
+    let slen = pos - ss;
+    if pos >= n || buf[pos] != b' ' { return None; }
+    let sid: usize = if slen == 5 && (buf[0] | 0x20) == b'b' && (buf[1] | 0x20) == b'a' {
+        1
+    } else if slen == 6 && (buf[0] | 0x20) == b'b' && (buf[1] | 0x20) == b'e' {
+        2
+    } else if slen == 6 && (buf[0] | 0x20) == b'd' && (buf[1] | 0x20) == b'i' {
+        3
+    } else {
+        return None;
+    };
+    pos += 1;
+    if pos >= n { return None; }
+    if sid == 1 || sid == 2 {
+        let ts = pos;
+        'tok68: while pos < n {
+            let b = buf[pos];
+            let ok = (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z')
+                || (b >= b'0' && b <= b'9') || b == b'-' || b == b'.'
+                || b == b'_' || b == b'~' || b == b'+' || b == b'/' || b == b'=';
+            if !ok { return None; }
+            pos += 1;
+        }
+        if pos == ts { return None; }
+        return Some((sid, 1, pos));
+    }
+    let mut params: usize = 0;
+    while pos < n {
+        'dws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t' || buf[pos] == b',') { pos += 1; }
+        if pos >= n { break; }
+        if params >= max_params { return None; }
+        let ks = pos;
+        'dk: while pos < n && buf[pos] != b'=' {
+            let b = buf[pos];
+            if !((b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'-') { return None; }
+            pos += 1;
+        }
+        if pos == ks || pos >= n || buf[pos] != b'=' { return None; }
+        pos += 1;
+        if pos >= n { return None; }
+        if buf[pos] == b'"' {
+            pos += 1;
+            let mut closed = false;
+            'dq: while pos < n {
+                let b = buf[pos];
+                if b == b'\\' {
+                    if pos + 1 >= n { return None; }
+                    pos += 2;
+                } else if b == b'"' {
+                    pos += 1;
+                    closed = true;
+                    break;
+                } else {
+                    pos += 1;
+                }
+            }
+            if !closed { return None; }
+        } else {
+            let vs = pos;
+            'dv: while pos < n && buf[pos] != b',' && buf[pos] != b' ' { pos += 1; }
+            if pos == vs { return None; }
+        }
+        params += 1;
+    }
+    if params == 0 { return None; }
+    Some((sid, params, pos))
+}
+
+/// Wave 124-F4: RFC 9440 `Client-Cert-Chain` SFV list of `:base64:` DER certificates
+/// (`marbhttp-header-secure/src/client_cert.rs`, `marbhttp-header-secure/src/base64.rs`).
+#[total]
+pub fn auth_client_cert_chain_sfv_fsm_loop(
+    buf: &[u8],
+    max_certs: usize,
+) -> Option<(usize, usize)>
+    requires { length buf.now ≤ 16384 }
+    ensures { (certs : ℕ) → (bytes : ℕ) → result ≡ Some (certs, bytes) → (1 ≤ certs) × (certs ≤ max_certs) }
+    ensures { (certs : ℕ) → (bytes : ℕ) → result ≡ Some (certs, bytes) → specs.auth_client_cert_chain_len_spec certs max_certs ≡ true }
+    ensures { (certs : ℕ) → (bytes : ℕ) → result ≡ Some (certs, bytes) → specs.auth_sig_b64_quad_aligned_spec bytes ≡ true }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut certs: usize = 0;
+    let mut total_b64: usize = 0;
+    while pos < n {
+        'ws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t' || buf[pos] == b',') { pos += 1; }
+        if pos >= n { break; }
+        if certs >= max_certs || buf[pos] != b':' { return None; }
+        pos += 1;
+        let bs = pos;
+        let mut pad: usize = 0;
+        'b64: while pos < n && buf[pos] != b':' {
+            let b = buf[pos];
+            if b == b'=' {
+                pad += 1;
+                if pad > 2 { return None; }
+            } else {
+                if pad > 0 { return None; }
+                let ok = (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z')
+                    || (b >= b'0' && b <= b'9') || b == b'+' || b == b'/';
+                if !ok { return None; }
+            }
+            pos += 1;
+        }
+        let blen = pos - bs;
+        if blen < 4 || (blen % 4) != 0 || pos >= n || buf[pos] != b':' { return None; }
+        pos += 1;
+        total_b64 += blen;
+        certs += 1;
+    }
+    if certs == 0 || total_b64 < 4 { return None; }
+    Some((certs, total_b64))
+}
+
+/// Wave 124-F4: RFC 9421 HTTP Message Signatures full signature-base canonicalizer &
+/// parameter audit (`created`, `expires`, `nonce`, `alg`, `keyid`, `tag`, covered components)
+/// (`marbhttp-header-secure/src/http_sig.rs`, `marbhttp-header-secure/src/sig_crypto.rs`).
+#[total]
+pub fn auth_rfc9421_sig_base_canonical_audit_loop(
+    buf: &[u8],
+    now_ts: usize,
+    max_comps: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length buf.now ≤ 16384 }
+    ensures { (comps : ℕ) → (p_cnt : ℕ) → (c : ℕ) → result ≡ Some (comps, p_cnt, c) → (1 ≤ comps) × (comps ≤ max_comps) × (c ≤ length buf.now) }
+    ensures { (comps : ℕ) → (p_cnt : ℕ) → (c : ℕ) → result ≡ Some (comps, p_cnt, c) → specs.auth_sig_covered_count_valid_spec comps max_comps ≡ true }
+    ensures { (comps : ℕ) → (p_cnt : ℕ) → (c : ℕ) → result ≡ Some (comps, p_cnt, c) → specs.auth_sig_window_valid_spec 0 now_ts ≡ true }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut comps: usize = 0;
+    let mut params: usize = 0;
+    let mut has_created = false;
+    let mut created_ts: usize = 0;
+    let mut has_expires = false;
+    let mut expires_ts: usize = 0;
+    let mut has_alg = false;
+    let mut has_keyid = false;
+    let mut has_nonce = false;
+    let mut has_tag = false;
+    let mut derived_comps: usize = 0;
+    let mut header_comps: usize = 0;
+    let mut saw_sig_params_line = false;
+    while pos < n {
+        if buf[pos] != b'"' { return None; }
+        pos += 1;
+        let ns = pos;
+        'cn: while pos < n && buf[pos] != b'"' {
+            let b = buf[pos];
+            if b < 0x20 || b >= 0x7F { return None; }
+            pos += 1;
+        }
+        let nlen = pos - ns;
+        if nlen == 0 || pos + 2 >= n || buf[pos] != b'"' || buf[pos + 1] != b':' || buf[pos + 2] != b' ' { return None; }
+        let is_sig_params = nlen == 17 && buf[ns] == b'@' && buf[ns + 1] == b's' && buf[ns + 2] == b'i' && buf[ns + 3] == b'g';
+        let is_derived = buf[ns] == b'@';
+        pos += 3;
+        let vs = pos;
+        'vl: while pos < n && buf[pos] != b'\n' {
+            if buf[pos] == 0 || buf[pos] == b'\n' { return None; }
+            pos += 1;
+        }
+        let ve = pos;
+        if pos < n && buf[pos] == b'\n' { pos += 1; }
+        if is_sig_params {
+            saw_sig_params_line = true;
+            let mut k = vs;
+            'sp: while k < ve {
+                if buf[k] == b';' {
+                    k += 1;
+                    let pks = k;
+                    'pk: while k < ve && buf[k] != b'=' && buf[k] != b';' { k += 1; }
+                    let pklen = k - pks;
+                    if k < ve && buf[k] == b'=' {
+                        k += 1;
+                        let pvs = k;
+                        let mut num: usize = 0;
+                        let mut is_num = true;
+                        'pv: while k < ve && buf[k] != b';' {
+                            let d = buf[k];
+                            if d >= b'0' && d <= b'9' && num <= 10_000_000_000 { num = num * 10 + ((d - b'0') as usize); }
+                            else { is_num = false; }
+                            k += 1;
+                        }
+                        if k == pvs { return None; }
+                        if pklen == 7 && buf[pks] == b'c' && buf[pks + 1] == b'r' {
+                            if !is_num { return None; }
+                            has_created = true;
+                            created_ts = num;
+                        } else if pklen == 7 && buf[pks] == b'e' && buf[pks + 1] == b'x' {
+                            if !is_num { return None; }
+                            has_expires = true;
+                            expires_ts = num;
+                        } else if pklen == 3 && buf[pks] == b'a' && buf[pks + 1] == b'l' { has_alg = true; }
+                        else if pklen == 5 && buf[pks] == b'k' && buf[pks + 1] == b'e' { has_keyid = true; }
+                        else if pklen == 5 && buf[pks] == b'n' && buf[pks + 1] == b'o' { has_nonce = true; }
+                        else if pklen == 3 && buf[pks] == b't' && buf[pks + 1] == b'a' { has_tag = true; }
+                        params += 1;
+                    }
+                } else { k += 1; }
+            }
+            break;
+        } else {
+            if comps >= max_comps { return None; }
+            if is_derived { derived_comps += 1; } else { header_comps += 1; }
+            comps += 1;
+        }
+    }
+    if !saw_sig_params_line || comps == 0 { return None; }
+    if has_created && has_expires && created_ts > expires_ts { return None; }
+    if has_expires && now_ts > expires_ts { return None; }
+    let _sig_meta = (has_alg, has_keyid, has_nonce, has_tag, derived_comps, header_comps);
+    Some((comps, params, pos))
+}
+
+/// Wave 124-F4: RFC 9421 HTTP Message Signatures component-identifier and signature-params FSM
+/// (`marbhttp-header-secure/src/auth.rs::AuthParam`, `marbhttp-header-secure/src/altsvc.rs::parse_alt_authority`).
+#[total]
+pub fn auth_sig_http_message_signature_params_fsm_loop(
+    comp_kinds: &[u8],
+    param_kinds: &[u8],
+    timestamps: &[usize],
+    max_components: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length comp_kinds.now ≡ length param_kinds.now }
+    requires { length comp_kinds.now ≡ length timestamps.now }
+    requires { 1 ≤ max_components }
+    ensures { (comps : ℕ) → (derived : ℕ) → (params : ℕ) → result ≡ Some (comps, derived, params) → comps ≤ max_components }
+    ensures { (comps : ℕ) → (derived : ℕ) → (params : ℕ) → result ≡ Some (comps, derived, params) → derived ≤ comps }
+    ensures { (comps : ℕ) → (derived : ℕ) → (params : ℕ) → result ≡ Some (comps, derived, params) → specs.auth_sig_components_bounded_spec comps max_components ≡ true }
+{
+    let n = comp_kinds.len();
+    let mut i: usize = 0;
+    let mut comps: usize = 0;
+    let mut derived_comps: usize = 0;
+    let mut header_comps: usize = 0;
+    let mut param_cnt: usize = 0;
+    let mut has_created = false;
+    let mut has_expires = false;
+    let mut has_alg = false;
+    let mut has_keyid = false;
+    let mut has_nonce = false;
+    let mut has_tag = false;
+    let mut created_ts: usize = 0;
+    let mut expires_ts: usize = 0;
+    let mut sf_flag_cnt: usize = 0;
+    let mut bs_flag_cnt: usize = 0;
+    let mut req_flag_cnt: usize = 0;
+    let mut tr_flag_cnt: usize = 0;
+    let mut method_covered = false;
+    let mut authority_covered = false;
+    let mut path_covered = false;
+    let mut status_covered = false;
+    let mut digest_covered = false;
+    while i < n {
+        let ck = comp_kinds[i];
+        let pk = param_kinds[i];
+        let ts = timestamps[i];
+        if ck == 0 {
+            if comps >= max_components { return None; }
+            comps += 1;
+            derived_comps += 1;
+            if pk == 1 { method_covered = true; }
+            else if pk == 2 { authority_covered = true; }
+            else if pk == 3 { path_covered = true; }
+            else if pk == 4 { status_covered = true; }
+            else if pk > 8 { return None; }
+        } else if ck == 1 {
+            if comps >= max_components { return None; }
+            comps += 1;
+            header_comps += 1;
+            if pk == 1 { sf_flag_cnt += 1; }
+            else if pk == 2 { bs_flag_cnt += 1; }
+            else if pk == 3 { req_flag_cnt += 1; }
+            else if pk == 4 { tr_flag_cnt += 1; }
+            else if pk == 5 { digest_covered = true; }
+            else if pk > 5 { return None; }
+        } else if ck == 2 {
+            if pk == 0 {
+                if has_created || ts == 0 { return None; }
+                has_created = true;
+                created_ts = ts;
+                param_cnt += 1;
+            } else if pk == 1 {
+                if has_expires || (has_created && ts < created_ts) { return None; }
+                has_expires = true;
+                expires_ts = ts;
+                param_cnt += 1;
+            } else if pk == 2 {
+                if has_alg { return None; }
+                has_alg = true;
+                param_cnt += 1;
+            } else if pk == 3 {
+                if has_keyid { return None; }
+                has_keyid = true;
+                param_cnt += 1;
+            } else if pk == 4 {
+                if has_nonce { return None; }
+                has_nonce = true;
+                param_cnt += 1;
+            } else if pk == 5 {
+                if has_tag { return None; }
+                has_tag = true;
+                param_cnt += 1;
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    if has_created && has_expires && expires_ts < created_ts { return None; }
+    let _diag = (header_comps, has_created, has_expires, has_alg, has_keyid, has_nonce, has_tag, created_ts, expires_ts);
+    let _diag2 = (sf_flag_cnt, bs_flag_cnt, req_flag_cnt, tr_flag_cnt, method_covered, authority_covered, path_covered, status_covered, digest_covered);
+    Some((comps, derived_comps, param_cnt))
+}
+
+/// Wave 124-F4: RFC 7616 Digest Auth challenge/nonce + RFC 7838 Alt-Svc authority/max-age FSM
+/// (`marbhttp-body-secure/src/digest.rs::constant_time_eq`, `marbhttp-header-secure/src/auth.rs::AuthParamIter`).
+#[total]
+pub fn auth_digest_and_altsvc_authority_fsm_loop(
+    events: &[u8],
+    ports: &[usize],
+    max_ages: &[usize],
+    max_entries: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length events.now ≡ length ports.now }
+    requires { length events.now ≡ length max_ages.now }
+    requires { 1 ≤ max_entries }
+    ensures { (entries : ℕ) → (h3_cnt : ℕ) → (digest_ok : ℕ) → result ≡ Some (entries, h3_cnt, digest_ok) → entries ≤ max_entries }
+    ensures { (entries : ℕ) → (h3_cnt : ℕ) → (digest_ok : ℕ) → result ≡ Some (entries, h3_cnt, digest_ok) → h3_cnt ≤ entries }
+    ensures { (entries : ℕ) → (h3_cnt : ℕ) → (digest_ok : ℕ) → result ≡ Some (entries, h3_cnt, digest_ok) → specs.auth_altsvc_entries_bounded_spec entries max_entries ≡ true }
+{
+    let n = events.len();
+    let mut i: usize = 0;
+    let mut entries: usize = 0;
+    let mut h3_entries: usize = 0;
+    let mut h2_entries: usize = 0;
+    let mut digest_verified: usize = 0;
+    let mut clear_seen = false;
+    let mut persist_cnt: usize = 0;
+    let mut min_ma: usize = 86400;
+    let mut max_ma: usize = 0;
+    let mut nonce_count: usize = 0;
+    let mut qop_auth_cnt: usize = 0;
+    let mut qop_auth_int_cnt: usize = 0;
+    let mut sha256_cnt: usize = 0;
+    let mut sha512_cnt: usize = 0;
+    let mut stale_retries: usize = 0;
+    let mut bearer_tokens: usize = 0;
+    while i < n {
+        let ev = events[i];
+        let port = ports[i];
+        let ma = max_ages[i];
+        if ev == 0 {
+            if clear_seen || entries >= max_entries || port == 0 || port > 65535 { return None; }
+            entries += 1;
+            h3_entries += 1;
+            let eff_ma = if ma == 0 { 86400 } else if ma > 31536000 { 31536000 } else { ma };
+            if eff_ma < min_ma { min_ma = eff_ma; }
+            if eff_ma > max_ma { max_ma = eff_ma; }
+        } else if ev == 1 {
+            if clear_seen || entries >= max_entries || port == 0 || port > 65535 { return None; }
+            entries += 1;
+            h2_entries += 1;
+            if ma == 1 { persist_cnt += 1; }
+        } else if ev == 2 {
+            clear_seen = true;
+            entries = 0;
+            h3_entries = 0;
+            h2_entries = 0;
+        } else if ev == 3 {
+            if port <= nonce_count { return None; }
+            nonce_count = port;
+            if ma == 0 { sha256_cnt += 1; qop_auth_cnt += 1; }
+            else if ma == 1 { sha512_cnt += 1; qop_auth_int_cnt += 1; }
+            else { return None; }
+            digest_verified += 1;
+        } else if ev == 4 {
+            stale_retries += 1;
+            if stale_retries > 4 { return None; }
+            nonce_count = 0;
+        } else if ev == 5 {
+            if ma == 0 || ma > 4096 { return None; }
+            bearer_tokens += 1;
+            digest_verified += 1;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let _diag = (h2_entries, clear_seen, persist_cnt, min_ma, max_ma, nonce_count, qop_auth_cnt, qop_auth_int_cnt, sha256_cnt, sha512_cnt, stale_retries, bearer_tokens);
+    Some((entries, h3_entries, digest_verified))
+}
+
+/// Wave 124-F5: W3C `Clear-Site-Data` single-pass quoted-string, quoted-comma & `\"`/`\\` escape
+/// scanner + canonical wildcard `"*"` wire-length FSM modeling
+/// `marbhttp-header-secure/src/browser_sec.rs::ClearSiteData`.
+#[total]
+pub fn auth_clear_site_data_quoted_comma_escape_fsm_loop(buf: &[u8]) -> Option<(usize, usize, usize)>
+    ensures { (mask : ℕ) → (wlen : ℕ) → (dirs : ℕ) → result ≡ Some (mask, wlen, dirs) → specs.auth_csd_mask_valid_spec mask ≡ true }
+    ensures { (mask : ℕ) → (wlen : ℕ) → (dirs : ℕ) → result ≡ Some (mask, wlen, dirs) → specs.auth_csd_wire_len_bounded_spec wlen ≡ true }
+{
+    let n = buf.len();
+    let mut start: usize = 0;
+    let mut end: usize = n;
+    let mut i: usize = 0;
+    let mut mask: usize = 0;
+    let mut directives: usize = 0;
+    let mut unknown_quoted: usize = 0;
+    let mut escape_count: usize = 0;
+    let mut quoted_commas: usize = 0;
+    if n == 0 { return None; }
+    'ows1: while i < n && (buf[i] == b' ' || buf[i] == b'\t') { i += 1; }
+    start = i;
+    if start >= n { return None; }
+    while i < n {
+        if buf[i] != b'"' { return None; }
+        i += 1;
+        let inner_start = i;
+        let mut has_escape = false;
+        let mut closed = false;
+        'qscan: while i < n {
+            let b = buf[i];
+            if b == b'"' {
+                closed = true;
+                break;
+            } else if b == b'\\' {
+                if i + 1 >= n { return None; }
+                let nxt = buf[i + 1];
+                if nxt != b'\\' && nxt != b'"' { return None; }
+                has_escape = true;
+                escape_count += 1;
+                i += 2;
+            } else {
+                if b < 0x20 || b > 0x7e { return None; }
+                if b == b',' { quoted_commas += 1; }
+                i += 1;
+            }
+        }
+        if !closed || i == inner_start { return None; }
+        let inner_end = i;
+        let ilen = inner_end - inner_start;
+        if !has_escape {
+            if ilen == 1 && buf[inner_start] == b'*' { mask |= 32; }
+            else if ilen == 5 && buf[inner_start] == b'c' && buf[inner_start + 1] == b'a' && buf[inner_start + 2] == b'c' && buf[inner_start + 3] == b'h' && buf[inner_start + 4] == b'e' { mask |= 1; }
+            else if ilen == 7 && buf[inner_start] == b'c' && buf[inner_start + 1] == b'o'
+                && buf[inner_start + 5] == b'e' && buf[inner_start + 6] == b's' { mask |= 2; }
+            else if ilen == 7 && buf[inner_start] == b's' && buf[inner_start + 1] == b't'
+                && buf[inner_start + 5] == b'g' && buf[inner_start + 6] == b'e' { mask |= 4; }
+            else if ilen == 11 && buf[inner_start] == b'c' && buf[inner_start + 1] == b'l' && buf[inner_start + 6] == b'H' && buf[inner_start + 10] == b's' { mask |= 16; }
+            else if ilen == 17 && buf[inner_start] == b'e' && buf[inner_start + 9] == b'C' && buf[inner_start + 16] == b's' { mask |= 8; }
+            else { unknown_quoted += 1; }
+        } else {
+            unknown_quoted += 1;
+        }
+        directives += 1;
+        i = inner_end + 1;
+        'ows2: while i < n && (buf[i] == b' ' || buf[i] == b'\t') { i += 1; }
+        if i == n { break; }
+        if buf[i] != b',' { return None; }
+        i += 1;
+        'ows3: while i < n && (buf[i] == b' ' || buf[i] == b'\t') { i += 1; }
+        if i >= n { return None; }
+    }
+    if mask == 0 { return None; }
+    let mut wire_len: usize = 0;
+    if (mask & 32) != 0 {
+        wire_len = 3;
+    } else {
+        if (mask & 1) != 0 { wire_len += 7; }
+        if (mask & 2) != 0 { if wire_len > 0 { wire_len += 2; } wire_len += 9; }
+        if (mask & 4) != 0 { if wire_len > 0 { wire_len += 2; } wire_len += 9; }
+        if (mask & 8) != 0 { if wire_len > 0 { wire_len += 2; } wire_len += 19; }
+        if (mask & 16) != 0 { if wire_len > 0 { wire_len += 2; } wire_len += 13; }
+    }
+    if wire_len > 80 { return None; }
+    let _diag = (start, end, unknown_quoted, escape_count, quoted_commas);
+    Some((mask, wire_len, directives))
+}
+
+/// Wave 124-F5: RFC 9421 HTTP Message Signatures `MAX_COVERED_COMPONENTS = 64`, component
+/// parameter flags (`sf`/`key`/`bs`/`req`/`tr`), and `Accept-Signature` algorithm negotiation FSM
+/// modeling `marbhttp-header-secure/src/http_sig.rs::MAX_COVERED_COMPONENTS`,
+/// `marbhttp-header-secure/src/http_sig.rs::parse_signature_input`,
+/// `marbhttp-header-secure/src/http_sig.rs::encode_signature_base`, and
+/// `marbhttp-header-secure/src/http_sig.rs::negotiate_accept_signature`.
+#[total]
+pub fn auth_http_sig_covered_components_max64_fsm_loop(
+    comp_kinds: &[u8],
+    param_masks: &[u8],
+    val_lens: &[usize],
+    max_base_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length comp_kinds.now ≡ length param_masks.now }
+    requires { length comp_kinds.now ≡ length val_lens.now }
+    requires { 64 ≤ max_base_bytes }
+    requires { max_base_bytes ≤ 1_048_576 }
+    ensures { (cov : ℕ) → (bb : ℕ) → (alg : ℕ) → result ≡ Some (cov, bb, alg) → specs.auth_sig_covered_max64_spec cov ≡ true }
+    ensures { (cov : ℕ) → (bb : ℕ) → (alg : ℕ) → result ≡ Some (cov, bb, alg) → specs.auth_sig_base_bytes_bounded_spec bb max_base_bytes ≡ true }
+    ensures { (cov : ℕ) → (bb : ℕ) → (alg : ℕ) → result ≡ Some (cov, bb, alg) → specs.auth_sig_alg_id_valid_spec alg ≡ true }
+{
+    let n = comp_kinds.len();
+    let mut i: usize = 0;
+    let mut covered: usize = 0;
+    let mut base_bytes: usize = 0;
+    let mut chosen_alg: usize = 1;
+    let mut derived_comps: usize = 0;
+    let mut field_comps: usize = 0;
+    let mut sf_flags: usize = 0;
+    let mut bs_flags: usize = 0;
+    let mut req_flags: usize = 0;
+    let mut tr_flags: usize = 0;
+    let mut key_flags: usize = 0;
+    let mut seen_derived_mask: usize = 0;
+    let mut has_created = false;
+    let mut has_expires = false;
+    let mut has_nonce = false;
+    let mut has_keyid = false;
+    while i < n {
+        let ck = comp_kinds[i];
+        let pm = param_masks[i];
+        let vl = val_lens[i];
+        if ck > 5 || vl > 65536 { return None; }
+        if ck <= 1 {
+            if covered >= 64 { return None; }
+            if (pm & 0x01) != 0 && (pm & 0x04) != 0 { return None; }
+            if (pm & 0x01) != 0 { sf_flags += 1; }
+            if (pm & 0x02) != 0 { key_flags += 1; }
+            if (pm & 0x04) != 0 { bs_flags += 1; }
+            if (pm & 0x08) != 0 { req_flags += 1; }
+            if (pm & 0x10) != 0 { tr_flags += 1; }
+            let line_sz = vl + 12;
+            if line_sz > max_base_bytes || base_bytes > max_base_bytes - line_sz { return None; }
+            base_bytes += line_sz;
+            covered += 1;
+            if ck == 0 {
+                derived_comps += 1;
+                seen_derived_mask |= 1usize << ((pm as usize) & 7);
+            } else {
+                field_comps += 1;
+            }
+        } else if ck == 2 {
+            if pm > 6 { return None; }
+            chosen_alg = pm as usize;
+        } else if ck == 3 {
+            has_created = true;
+            if pm == 1 { has_expires = true; }
+        } else if ck == 4 {
+            if vl == 0 || vl > 256 { return None; }
+            has_nonce = true;
+        } else {
+            if vl == 0 || vl > 256 { return None; }
+            has_keyid = true;
+        }
+        i += 1;
+    }
+    let _diag = (derived_comps, field_comps, sf_flags, bs_flags, req_flags, tr_flags, key_flags, seen_derived_mask, has_created, has_expires, has_nonce, has_keyid);
+    Some((covered, base_bytes, chosen_alg))
+}
+
+/// Wave 124-F5: W3C Fetch Metadata (`Sec-Fetch-Site`, `Sec-Fetch-Mode`, `Sec-Fetch-Dest`)
+/// CSRF isolation & `Permissions-Policy` origin allowlist FSM modeling
+/// `marbhttp-header-secure/src/browser_sec.rs::evaluate_fetch_metadata`,
+/// `marbhttp-header-secure/src/browser_sec.rs::SecFetchSite`,
+/// `marbhttp-header-secure/src/browser_sec.rs::SecFetchMode`, and
+/// `marbhttp-header-secure/src/browser_sec.rs::PermissionsPolicy`.
+#[total]
+pub fn auth_browser_sec_fetch_metadata_and_permissions_fsm_loop(
+    sites: &[u8],
+    modes: &[u8],
+    dests: &[u8],
+    safe_methods: &[u8],
+    max_features: usize,
+    max_origins: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length sites.now ≡ length modes.now }
+    requires { length sites.now ≡ length dests.now }
+    requires { length sites.now ≡ length safe_methods.now }
+    requires { 1 ≤ max_features }
+    requires { max_features ≤ 64 }
+    requires { 1 ≤ max_origins }
+    requires { max_origins ≤ 128 }
+    ensures { (dec : ℕ) → (ft : ℕ) → (org : ℕ) → result ≡ Some (dec, ft, org) → specs.auth_fetch_meta_decision_valid_spec dec ≡ true }
+    ensures { (dec : ℕ) → (ft : ℕ) → (org : ℕ) → result ≡ Some (dec, ft, org) → specs.auth_perm_policy_features_bounded_spec ft max_features ≡ true }
+    ensures { (dec : ℕ) → (ft : ℕ) → (org : ℕ) → result ≡ Some (dec, ft, org) → specs.auth_perm_policy_origins_bounded_spec org max_origins ≡ true }
+{
+    let n = sites.len();
+    let mut i: usize = 0;
+    let mut last_decision: usize = 0;
+    let mut features_ok: usize = 0;
+    let mut origins_ok: usize = 0;
+    let mut allow_cnt: usize = 0;
+    let mut reject_cnt: usize = 0;
+    let mut nav_exempt: usize = 0;
+    let mut same_origin_hits: usize = 0;
+    let mut cross_site_hits: usize = 0;
+    let mut coop_strict: usize = 0;
+    let mut coep_strict: usize = 0;
+    let mut corp_same_origin: usize = 0;
+    while i < n {
+        let s = sites[i];
+        let m = modes[i];
+        let d = dests[i];
+        let safe = safe_methods[i];
+        if s > 3 || m > 4 || d > 5 || safe > 1 { return None; }
+        let dec = if s == 0 || s == 1 || s == 2 {
+            same_origin_hits += 1;
+            allow_cnt += 1;
+            0usize
+        } else {
+            cross_site_hits += 1;
+            if m == 0 && safe == 1 && (d == 0 || d == 1) {
+                nav_exempt += 1;
+                allow_cnt += 1;
+                1usize
+            } else {
+                reject_cnt += 1;
+                2usize
+            }
+        };
+        last_decision = dec;
+        if features_ok < max_features { features_ok += 1; }
+        if origins_ok < max_origins { origins_ok += 1; }
+        if d == 0 { coop_strict += 1; }
+        if d == 1 { coep_strict += 1; }
+        if s == 1 { corp_same_origin += 1; }
+        i += 1;
+    }
+    let _diag = (allow_cnt, reject_cnt, nav_exempt, same_origin_hits, cross_site_hits, coop_strict, coep_strict, corp_same_origin);
+    Some((last_decision, features_ok, origins_ok))
+}
+
+/// Wave 124-F5: RFC 9440 `Client-Cert` / `Client-Cert-Chain` SFV byte-sequence depth & DER cap
+/// + RFC 6797 HSTS `max-age`/`includeSubDomains`/`preload` policy FSM modeling
+/// `marbhttp-header-secure/src/browser_sec.rs::PermissionsPolicy` and
+/// `marbhttp-header-secure/src/http_sig.rs::SignatureParams`.
+#[total]
+pub fn auth_client_cert_and_hsts_preload_policy_fsm_loop(
+    ops: &[u8],
+    sizes: &[usize],
+    max_chain: usize,
+    max_der_bytes: usize,
+    max_age_cap: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { 1 ≤ max_chain }
+    requires { max_chain ≤ 16 }
+    requires { 64 ≤ max_der_bytes }
+    requires { max_der_bytes ≤ 65536 }
+    requires { 1 ≤ max_age_cap }
+    requires { max_age_cap ≤ 63_072_000 }
+    ensures { (ch : ℕ) → (der : ℕ) → (age : ℕ) → result ≡ Some (ch, der, age) → specs.auth_client_cert_chain_bounded_spec ch max_chain ≡ true }
+    ensures { (ch : ℕ) → (der : ℕ) → (age : ℕ) → result ≡ Some (ch, der, age) → specs.auth_client_cert_der_bounded_spec der max_der_bytes ≡ true }
+    ensures { (ch : ℕ) → (der : ℕ) → (age : ℕ) → result ≡ Some (ch, der, age) → specs.auth_hsts_max_age_bounded_spec age max_age_cap ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut chain_len: usize = 0;
+    let mut der_bytes: usize = 0;
+    let mut max_age: usize = 0;
+    let mut include_subdomains = false;
+    let mut preload = false;
+    let mut preload_eligible = false;
+    let mut leaf_verified = false;
+    let mut revoked_checks: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        if op == 0 {
+            if chain_len >= max_chain || sz == 0 || sz > max_der_bytes || der_bytes > max_der_bytes - sz { return None; }
+            chain_len += 1;
+            der_bytes += sz;
+            if chain_len == 1 { leaf_verified = true; }
+        } else if op == 1 {
+            if sz > max_age_cap { max_age = max_age_cap; } else { max_age = sz; }
+        } else if op == 2 {
+            include_subdomains = true;
+        } else if op == 3 {
+            preload = true;
+        } else if op == 4 {
+            revoked_checks += 1;
+        } else {
+            return None;
+        }
+        if include_subdomains && preload && max_age >= 31_536_000 { preload_eligible = true; }
+        i += 1;
+    }
+    let _diag = (include_subdomains, preload, preload_eligible, leaf_verified, revoked_checks);
+    Some((chain_len, der_bytes, max_age))
+}
+

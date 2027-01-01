@@ -368,7 +368,7 @@ pub fn websocket_handshake_concat_len(key_b64_len: usize) -> Option<usize>
 
 /// RFC 9209 `Proxy-Status` Structured Field List scanner modeling
 /// `marbhttp-header-secure/src/proxy_status.rs::parse_proxy_status` and
-/// `marbhttp-header-secure/src/proxy_status.rs::MAX_PROXY_STATUS_ENTRIES`.
+/// `marbhttp-header-secure/src/proxy_status.rs::ProxyStatusEntry`.
 /// Enforces `len <= 8192` (`specs.proxy_status_header_len_valid_spec`), `entries <= 64`
 /// (`specs.proxy_status_entries_bounded_spec`), `params <= 16` (`specs.proxy_status_params_bounded_spec`),
 /// `param_len <= 1024` (`specs.proxy_status_param_len_valid_spec`), SP/HTAB OWS outside tokens
@@ -605,6 +605,1084 @@ pub fn proxy_status_error_and_status_scan(
     Some(code)
 }
 
+/// Strict CORS `Origin` (`scheme://host[:port]` or `null`) + comma-separated allow-list token
+/// scanner modeling `marbhttp-header-secure/src/cors.rs::parse_origin` and
+/// `marbhttp-header-secure/src/cors.rs::parse_comma_list`: validates scheme
+/// (`specs.cors_scheme_byte_spec`), non-empty host, optional port `1..=65535`
+/// (`specs.cors_port_valid_spec`), and allow-list token count (`specs.cors_allow_list_count_spec`).
+/// Returns `Some((host_len, port, allow_count))`.
+#[total]
+pub fn cors_origin_and_allow_list_scan_loop(
+    origin: &[u8],
+    allow_list: &[u8],
+    max_allow: usize,
+) -> Option<(usize, u16, usize)>
+    ensures { (hlen port cnt : ℕ) → result ≡ Some (hlen, port, cnt) → (specs.cors_origin_len_valid_spec (length origin.now) ≡ true) × (specs.cors_allow_list_count_spec cnt max_allow ≡ true) }
+{
+    let on = origin.len();
+    if on == 0 || on > 4096 { return None; }
+    let mut host_len: usize = 0;
+    let mut port: u16 = 0;
+    if on == 4 && origin[0] == b'n' && origin[1] == b'u' && origin[2] == b'l' && origin[3] == b'l' {
+        host_len = 4;
+    } else {
+        let mut si: usize = 0;
+        while si < on && origin[si] != b':' {
+            let b = origin[si];
+            let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z')
+                || (b >= b'0' && b <= b'9') || b == b'+' || b == b'-' || b == b'.';
+            if !ok { return None; }
+            si += 1;
+        }
+        if si == 0 || si + 3 >= on || origin[si] != b':' || origin[si + 1] != b'/' || origin[si + 2] != b'/' {
+            return None;
+        }
+        let hstart = si + 3;
+        let mut hi = hstart;
+        while hi < on && origin[hi] != b':' {
+            let b = origin[hi];
+            if b <= 0x20 || b == b'/' || b == b'?' || b == b'#' || b == 0x7f { return None; }
+            hi += 1;
+        }
+        host_len = hi - hstart;
+        if host_len == 0 { return None; }
+        if hi < on {
+            let pstart = hi + 1;
+            if pstart >= on { return None; }
+            let mut pi = pstart;
+            let mut pval: u32 = 0;
+            while pi < on {
+                let b = origin[pi];
+                if b < b'0' || b > b'9' { return None; }
+                pval = pval * 10 + ((b - b'0') as u32);
+                if pval > 65535 { return None; }
+                pi += 1;
+            }
+            if pval == 0 { return None; }
+            port = pval as u16;
+        }
+    }
+    let an = allow_list.len();
+    let mut pos: usize = 0;
+    let mut cnt: usize = 0;
+    while pos < an {
+        let mut ws0 = pos;
+        while ws0 < an && (allow_list[ws0] == b' ' || allow_list[ws0] == b'\t') { ws0 += 1; }
+        pos = ws0;
+        if pos >= an { break; }
+        if cnt >= max_allow { return None; }
+        let tstart = pos;
+        let mut ti = pos;
+        while ti < an && allow_list[ti] != b',' && allow_list[ti] != b' ' && allow_list[ti] != b'\t' {
+            let b = allow_list[ti];
+            let is_t = (b >= b'0' && b <= b'9') || (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z')
+                || b == b'!' || b == b'#' || b == b'$' || b == b'%' || b == b'&' || b == b'\''
+                || b == b'*' || b == b'+' || b == b'-' || b == b'.' || b == b'^' || b == b'_'
+                || b == b'`' || b == b'|' || b == b'~';
+            if !is_t { return None; }
+            ti += 1;
+        }
+        if ti == tstart { return None; }
+        cnt += 1;
+        pos = ti;
+        let mut ws1 = pos;
+        while ws1 < an && (allow_list[ws1] == b' ' || allow_list[ws1] == b'\t') { ws1 += 1; }
+        pos = ws1;
+        if pos < an {
+            if allow_list[pos] != b',' { return None; }
+            pos += 1;
+        }
+    }
+    if cnt == 0 { return None; }
+    Some((host_len, port, cnt))
+}
+
+/// W3C CSP Level 3 full policy directive & source-expression scanner modeling
+/// `marbhttp-header-secure/src/csp.rs::validate_csp_wire` and
+/// `marbhttp-header-secure/src/csp.rs::validate_directive_name`: splits `;`-delimited directives,
+/// validates directive names (`specs.is_csp_name_byte_spec`), splits whitespace-separated source
+/// expressions, rejects CTL/0x7F/comma (`specs.is_csp_wire_byte`), and enforces `max_dirs` /
+/// `max_srcs` (`specs.csp_directives_bounded_spec`, `specs.csp_sources_bounded_spec`).
+/// Returns `Some((directive_count, source_count))`.
+#[total]
+pub fn csp_policy_directives_full_scan_loop(
+    buf: &[u8],
+    max_dirs: usize,
+    max_srcs: usize,
+) -> Option<(usize, usize)>
+    ensures { (dirs srcs : ℕ) → result ≡ Some (dirs, srcs) → (specs.csp_directives_bounded_spec dirs max_dirs ≡ true) × (specs.csp_sources_bounded_spec srcs max_srcs ≡ true) }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut dirs: usize = 0;
+    let mut srcs: usize = 0;
+    while pos < n {
+        let mut ws0 = pos;
+        while ws0 < n && (buf[ws0] == b' ' || buf[ws0] == b'\t') { ws0 += 1; }
+        pos = ws0;
+        if pos >= n { break; }
+        if buf[pos] == b';' { pos += 1; continue; }
+        if dirs >= max_dirs { return None; }
+        let nstart = pos;
+        let mut ni = pos;
+        while ni < n && buf[ni] != b' ' && buf[ni] != b'\t' && buf[ni] != b';' {
+            let b = buf[ni];
+            let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z')
+                || (b >= b'0' && b <= b'9') || b == b'-';
+            if !ok { return None; }
+            ni += 1;
+        }
+        if ni == nstart { return None; }
+        dirs += 1;
+        pos = ni;
+        'src_list: while pos < n && buf[pos] != b';' {
+            let mut ws1 = pos;
+            while ws1 < n && (buf[ws1] == b' ' || buf[ws1] == b'\t') { ws1 += 1; }
+            pos = ws1;
+            if pos >= n || buf[pos] == b';' { break; }
+            if srcs >= max_srcs { return None; }
+            let mut si = pos;
+            while si < n && buf[si] != b' ' && buf[si] != b'\t' && buf[si] != b';' {
+                let b = buf[si];
+                if b < 0x21 || b == 0x7f || b == b',' { return None; }
+                si += 1;
+            }
+            srcs += 1;
+            pos = si;
+        }
+        if pos < n && buf[pos] == b';' { pos += 1; }
+    }
+    Some((dirs, srcs))
+}
+
+/// RFC 9111 §5.2 `Cache-Control` directive list scanner modeling
+/// `marbhttp-header-secure/src/cache.rs`: parses comma-separated `token[=(token|quoted-string)]`
+/// directives, rejects CTL/unclosed quotes, enforces `max_dirs`
+/// (`specs.cache_ctl_directives_bounded_spec`), and extracts `max-age` delta-seconds
+/// (`specs.cache_ctl_delta_seconds_valid_spec`). Returns `Some((directive_count, max_age_opt_val))`.
+#[total]
+pub fn cache_control_directives_scan_loop(
+    buf: &[u8],
+    max_dirs: usize,
+) -> Option<(usize, u32)>
+    ensures { (cnt ma : ℕ) → result ≡ Some (cnt, ma) → (specs.cache_ctl_directives_bounded_spec cnt max_dirs ≡ true) × (specs.cache_ctl_delta_seconds_valid_spec ma ≡ true) }
+{
+    let n = buf.len();
+    if n == 0 { return None; }
+    let mut pos: usize = 0;
+    let mut cnt: usize = 0;
+    let mut max_age: u32 = 0;
+    while pos < n {
+        let mut ws0 = pos;
+        while ws0 < n && (buf[ws0] == b' ' || buf[ws0] == b'\t') { ws0 += 1; }
+        pos = ws0;
+        if pos >= n { break; }
+        if cnt >= max_dirs { return None; }
+        let kstart = pos;
+        let mut ki = pos;
+        while ki < n && buf[ki] != b'=' && buf[ki] != b',' && buf[ki] != b' ' && buf[ki] != b'\t' {
+            let b = buf[ki];
+            let ok = (b >= b'0' && b <= b'9') || (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z')
+                || b == b'-' || b == b'_' || b == b'.';
+            if !ok { return None; }
+            ki += 1;
+        }
+        let klen = ki - kstart;
+        if klen == 0 { return None; }
+        let is_max_age = klen == 7
+            && (buf[kstart] | 0x20) == b'm'
+            && (buf[kstart + 3] == b'-')
+            && (buf[kstart + 4] | 0x20) == b'a'
+            && (buf[kstart + 6] | 0x20) == b'e';
+        pos = ki;
+        if pos < n && buf[pos] == b'=' {
+            pos += 1;
+            if pos >= n { return None; }
+            if buf[pos] == b'"' {
+                pos += 1;
+                let mut qi = pos;
+                let mut closed = false;
+                while qi < n {
+                    let b = buf[qi];
+                    if b == b'"' { qi += 1; closed = true; break; }
+                    if b < 0x20 || b == 0x7f { return None; }
+                    qi += 1;
+                }
+                if !closed { return None; }
+                pos = qi;
+            } else {
+                let vstart = pos;
+                let mut vi = pos;
+                let mut num: u64 = 0;
+                let mut all_digits = true;
+                while vi < n && buf[vi] != b',' && buf[vi] != b' ' && buf[vi] != b'\t' {
+                    let b = buf[vi];
+                    if b < 0x21 || b == 0x7f || b == b'"' { return None; }
+                    if b >= b'0' && b <= b'9' {
+                        if num <= 2_147_483_648 { num = num * 10 + ((b - b'0') as u64); }
+                    } else {
+                        all_digits = false;
+                    }
+                    vi += 1;
+                }
+                if vi == vstart { return None; }
+                if is_max_age {
+                    if !all_digits { return None; }
+                    max_age = if num > 2_147_483_648 { 2_147_483_648 } else { num as u32 };
+                }
+                pos = vi;
+            }
+        }
+        cnt += 1;
+        let mut ws1 = pos;
+        while ws1 < n && (buf[ws1] == b' ' || buf[ws1] == b'\t') { ws1 += 1; }
+        pos = ws1;
+        if pos < n {
+            if buf[pos] != b',' { return None; }
+            pos += 1;
+        }
+    }
+    if cnt == 0 { return None; }
+    Some((cnt, max_age))
+}
+
+/// Wave 124-F3: RFC 6797 `Strict-Transport-Security` directive parser rejecting duplicate
+/// directives and malformed `max-age` (`marbhttp-header-secure/src/hsts.rs`).
+#[total]
+pub fn hsts_and_security_headers_policy_loop(buf: &[u8]) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 4096 }
+    ensures { match result { Some((max_age, flags)) ⇒ max_age ≤ 315360000 ∧ flags ≤ 3, None ⇒ true } }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut saw_max_age = false;
+    let mut max_age: usize = 0;
+    let mut inc_sub = false;
+    let mut preload = false;
+    while pos < n {
+        'ws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t' || buf[pos] == b';') { pos += 1; }
+        if pos >= n { break; }
+        let ns = pos;
+        'dn: while pos < n && buf[pos] != b'=' && buf[pos] != b';' && buf[pos] != b' ' && buf[pos] != b'\t' {
+            let b = buf[pos];
+            if !((b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'-') { return None; }
+            pos += 1;
+        }
+        let nl = pos - ns;
+        if nl == 0 { return None; }
+        if nl == 7 && (buf[ns] | 0x20) == b'm' && buf[ns + 3] == b'-' {
+            if saw_max_age || pos >= n || buf[pos] != b'=' { return None; }
+            pos += 1;
+            let mut val: usize = 0;
+            let mut digs: usize = 0;
+            'dg: while pos < n && buf[pos] >= b'0' && buf[pos] <= b'9' {
+                if digs >= 9 { return None; }
+                val = val * 10 + ((buf[pos] - b'0') as usize);
+                if val > 315360000 { return None; }
+                digs += 1;
+                pos += 1;
+            }
+            if digs == 0 { return None; }
+            max_age = val;
+            saw_max_age = true;
+        } else if nl == 17 && (buf[ns] | 0x20) == b'i' && (buf[ns + 16] | 0x20) == b's' {
+            if inc_sub { return None; }
+            inc_sub = true;
+        } else if nl == 7 && (buf[ns] | 0x20) == b'p' && (buf[ns + 6] | 0x20) == b'd' {
+            if preload { return None; }
+            preload = true;
+        } else {
+            return None;
+        }
+    }
+    if !saw_max_age { return None; }
+    let flags = (if inc_sub { 1 } else { 0 }) + (if preload { 2 } else { 0 });
+    Some((max_age, flags))
+}
+
+/// Wave 124-F3: RFC 7239 `Forwarded` proxy-chain parser (`for=`, `by=`, `host=`, `proto=`)
+/// (`marbhttp-header-secure/src/forwarded.rs`).
+#[total]
+pub fn forwarded_rfc7239_elements_fsm_loop(buf: &[u8], max_hops: usize) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 16384 ∧ max_hops ≤ 64 }
+    ensures { match result { Some((hops, params)) ⇒ hops ≤ max_hops ∧ params ≤ 256, None ⇒ true } }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut hops: usize = 0;
+    let mut params: usize = 0;
+    while pos < n {
+        'ws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t' || buf[pos] == b',') { pos += 1; }
+        if pos >= n { break; }
+        if hops >= max_hops { return None; }
+        let mut hop_params: usize = 0;
+        'hop: while pos < n && buf[pos] != b',' {
+            'hws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t' || buf[pos] == b';') { pos += 1; }
+            if pos >= n || buf[pos] == b',' { break; }
+            let ks = pos;
+            'kn: while pos < n && buf[pos] != b'=' && buf[pos] != b';' && buf[pos] != b',' {
+                let b = buf[pos];
+                if !((b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'-') { return None; }
+                pos += 1;
+            }
+            if pos == ks || pos >= n || buf[pos] != b'=' { return None; }
+            pos += 1;
+            if pos < n && buf[pos] == b'"' {
+                pos += 1;
+                let mut closed = false;
+                'qv: while pos < n {
+                    let b = buf[pos];
+                    if b == b'"' { pos += 1; closed = true; break; }
+                    if b < 0x20 || b == 0x7F { return None; }
+                    pos += 1;
+                }
+                if !closed { return None; }
+            } else {
+                let vs = pos;
+                'tv: while pos < n && buf[pos] != b';' && buf[pos] != b',' && buf[pos] != b' ' && buf[pos] != b'\t' {
+                    let b = buf[pos];
+                    if b <= 0x20 || b >= 0x7F { return None; }
+                    pos += 1;
+                }
+                if pos == vs { return None; }
+            }
+            if params >= 256 { return None; }
+            params += 1;
+            hop_params += 1;
+        }
+        if hop_params == 0 { return None; }
+        hops += 1;
+    }
+    if hops == 0 { return None; }
+    Some((hops, params))
+}
+
+/// Wave 124-F3: Fetch CORS preflight `Access-Control-Request-Headers` token-list & wildcard
+/// credential-conflict audit (`marbhttp-header-secure/src/cors.rs`).
+#[total]
+pub fn cors_preflight_request_audit_loop(buf: &[u8], allow_credentials: bool, max_hdrs: usize) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 8192 ∧ max_hdrs ≤ 128 }
+    ensures { match result { Some((hdrs, has_wildcard)) ⇒ hdrs ≤ max_hdrs ∧ has_wildcard ≤ 1, None ⇒ true } }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut hdrs: usize = 0;
+    let mut has_wildcard: usize = 0;
+    while pos < n {
+        'ws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t' || buf[pos] == b',') { pos += 1; }
+        if pos >= n { break; }
+        let ts = pos;
+        'tok: while pos < n && buf[pos] != b',' && buf[pos] != b' ' && buf[pos] != b'\t' {
+            let b = buf[pos];
+            let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9')
+                || b == b'-' || b == b'_' || b == b'*';
+            if !ok { return None; }
+            pos += 1;
+        }
+        let tl = pos - ts;
+        if tl == 0 || hdrs >= max_hdrs { return None; }
+        if tl == 1 && buf[ts] == b'*' {
+            if allow_credentials { return None; }
+            has_wildcard = 1;
+        }
+        hdrs += 1;
+        'tws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+        if pos < n && buf[pos] != b',' { return None; }
+    }
+    if hdrs == 0 { return None; }
+    Some((hdrs, has_wildcard))
+}
 
 
+
+
+
+/// Wave 124-F4: RFC 9111 `Cache-Control` & RFC 9213 `CDN-Cache-Control` multi-directive
+/// freshness/shared-cache policy evaluator (`marbhttp-header-secure/src/cache.rs`,
+/// `marbhttp-header-secure/src/cdn_cache.rs`).
+#[total]
+pub fn wsc_cache_control_and_cdn_policy_fsm_loop(buf: &[u8], max_dirs: usize) -> Option<(usize, usize, usize)>
+    requires { length buf.now ≤ 4096 }
+    ensures { (dirs : ℕ) → (max_age : ℕ) → (flags : ℕ) → result ≡ Some (dirs, max_age, flags) → (1 ≤ dirs) × (dirs ≤ max_dirs) }
+    ensures { (dirs : ℕ) → (max_age : ℕ) → (flags : ℕ) → result ≡ Some (dirs, max_age, flags) → specs.cache_directives_bounded_spec dirs max_dirs ≡ true }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut dirs: usize = 0;
+    let mut max_age: usize = 0;
+    let mut flags: usize = 0;
+    while pos < n {
+        'ws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t' || buf[pos] == b',') { pos += 1; }
+        if pos >= n { break; }
+        if dirs >= max_dirs { return None; }
+        let ks = pos;
+        'kn: while pos < n && buf[pos] != b'=' && buf[pos] != b',' && buf[pos] != b' ' && buf[pos] != b'\t' {
+            let b = buf[pos];
+            if !((b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'-') { return None; }
+            pos += 1;
+        }
+        let klen = pos - ks;
+        if klen == 0 { return None; }
+        let mut val: usize = 0;
+        let mut has_num = false;
+        if pos < n && buf[pos] == b'=' {
+            pos += 1;
+            if pos >= n { return None; }
+            if buf[pos] == b'"' {
+                pos += 1;
+                let mut closed = false;
+                'qv: while pos < n {
+                    if buf[pos] == b'\\' { if pos + 1 >= n { return None; } pos += 2; }
+                    else if buf[pos] == b'"' { pos += 1; closed = true; break; }
+                    else { pos += 1; }
+                }
+                if !closed { return None; }
+            } else {
+                let vs = pos;
+                let mut all_dig = true;
+                'tv: while pos < n && buf[pos] != b',' && buf[pos] != b' ' && buf[pos] != b'\t' {
+                    let b = buf[pos];
+                    if b >= b'0' && b <= b'9' && val <= 100_000_000 { val = val * 10 + ((b - b'0') as usize); }
+                    else { all_dig = false; }
+                    pos += 1;
+                }
+                if pos == vs { return None; }
+                has_num = all_dig;
+            }
+        }
+        if klen == 7 && (buf[ks] | 0x20) == b'm' && (buf[ks + 3] | 0x20) == b'-' {
+            if !has_num { return None; }
+            max_age = val;
+            flags |= 1;
+        } else if klen == 8 && (buf[ks] | 0x20) == b'n' && (buf[ks + 2] | 0x20) == b'-' && (buf[ks + 3] | 0x20) == b's' {
+            flags |= 2;
+        } else if klen == 8 && (buf[ks] | 0x20) == b'n' && (buf[ks + 2] | 0x20) == b'-' && (buf[ks + 3] | 0x20) == b'c' {
+            flags |= 4;
+        } else if klen == 7 && (buf[ks] | 0x20) == b'p' && (buf[ks + 1] | 0x20) == b'r' {
+            flags |= 8;
+        } else if klen == 6 && (buf[ks] | 0x20) == b'p' && (buf[ks + 1] | 0x20) == b'u' {
+            flags |= 16;
+        }
+        dirs += 1;
+    }
+    if dirs == 0 { return None; }
+    Some((dirs, max_age, flags))
+}
+
+/// Wave 124-F4: RFC 9111 Cache-Control directives, freshness lifetime, and ETag revalidation FSM
+/// (`marbhttp-header-secure/src/cache.rs::CacheOptions`).
+#[total]
+pub fn wsc_cache_control_and_etag_revalidation_fsm_loop(
+    directives: &[u8],
+    secs: &[usize],
+    max_ttl: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length directives.now ≡ length secs.now }
+    requires { 1 ≤ max_ttl }
+    ensures { (ttl : ℕ) → (storable : ℕ) → (reval : ℕ) → result ≡ Some (ttl, storable, reval) → ttl ≤ max_ttl }
+    ensures { (ttl : ℕ) → (storable : ℕ) → (reval : ℕ) → result ≡ Some (ttl, storable, reval) → storable ≤ 1 }
+    ensures { (ttl : ℕ) → (storable : ℕ) → (reval : ℕ) → result ≡ Some (ttl, storable, reval) → specs.wsc_cache_age_within_cap_spec ttl max_ttl ≡ true }
+{
+    let n = directives.len();
+    let mut i: usize = 0;
+    let mut eff_ttl: usize = 0;
+    let mut has_max_age = false;
+    let mut has_s_maxage = false;
+    let mut no_store = false;
+    let mut no_cache = false;
+    let mut is_private = false;
+    let mut is_public = false;
+    let mut must_revalidate = false;
+    let mut proxy_revalidate = false;
+    let mut immutable_flag = false;
+    let mut no_transform = false;
+    let mut swr_secs: usize = 0;
+    let mut sie_secs: usize = 0;
+    let mut etag_strong: usize = 0;
+    let mut etag_weak: usize = 0;
+    let mut reval_count: usize = 0;
+    let mut vary_star = false;
+    let mut vary_fields: usize = 0;
+    let mut age_header: usize = 0;
+    while i < n {
+        let d = directives[i];
+        let v = secs[i];
+        if d == 0 {
+            let clamped = if v > max_ttl { max_ttl } else { v };
+            if !has_s_maxage { eff_ttl = clamped; }
+            has_max_age = true;
+        } else if d == 1 {
+            let clamped = if v > max_ttl { max_ttl } else { v };
+            eff_ttl = clamped;
+            has_s_maxage = true;
+        } else if d == 2 {
+            no_store = true;
+            eff_ttl = 0;
+        } else if d == 3 {
+            no_cache = true;
+            reval_count += 1;
+        } else if d == 4 {
+            is_private = true;
+        } else if d == 5 {
+            is_public = true;
+        } else if d == 6 {
+            must_revalidate = true;
+            reval_count += 1;
+        } else if d == 7 {
+            proxy_revalidate = true;
+            reval_count += 1;
+        } else if d == 8 {
+            immutable_flag = true;
+        } else if d == 9 {
+            no_transform = true;
+        } else if d == 10 {
+            swr_secs = if v > max_ttl { max_ttl } else { v };
+        } else if d == 11 {
+            sie_secs = if v > max_ttl { max_ttl } else { v };
+        } else if d == 12 {
+            if v == 0 { etag_strong += 1; } else { etag_weak += 1; }
+        } else if d == 13 {
+            if v == 0 { vary_star = true; } else { vary_fields += 1; }
+        } else if d == 14 {
+            age_header = v;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    if no_store || vary_star { eff_ttl = 0; }
+    let storable: usize = if no_store || vary_star { 0 } else { 1 };
+    let _diag = (has_max_age, has_s_maxage, no_store, no_cache, is_private, is_public, must_revalidate, proxy_revalidate);
+    let _diag2 = (immutable_flag, no_transform, swr_secs, sie_secs, etag_strong, etag_weak, vary_star, vary_fields, age_header);
+    Some((eff_ttl, storable, reval_count))
+}
+
+/// Wave 124-F4: Fetch CORS preflight, CSP directive, HSTS, COOP/COEP/CORP security policy FSM
+/// (`marbhttp-header-secure/src/cache.rs::CacheOptions`).
+#[total]
+pub fn wsc_cors_csp_and_security_headers_fsm_loop(
+    headers: &[u8],
+    flags: &[u8],
+    max_directives: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length headers.now ≡ length flags.now }
+    requires { 1 ≤ max_directives }
+    ensures { (dirs : ℕ) → (score : ℕ) → (isolated : ℕ) → result ≡ Some (dirs, score, isolated) → dirs ≤ max_directives }
+    ensures { (dirs : ℕ) → (score : ℕ) → (isolated : ℕ) → result ≡ Some (dirs, score, isolated) → isolated ≤ 1 }
+    ensures { (dirs : ℕ) → (score : ℕ) → (isolated : ℕ) → result ≡ Some (dirs, score, isolated) → specs.wsc_sec_directives_bounded_spec dirs max_directives ≡ true }
+{
+    let n = headers.len();
+    let mut i: usize = 0;
+    let mut directives: usize = 0;
+    let mut sec_score: usize = 0;
+    let mut cors_wildcard = false;
+    let mut cors_creds = false;
+    let mut cors_origin_set = false;
+    let mut hsts_enabled = false;
+    let mut hsts_subdomains = false;
+    let mut hsts_preload = false;
+    let mut coop_same_origin = false;
+    let mut coep_require_corp = false;
+    let mut corp_same_origin = false;
+    let mut nosniff_set = false;
+    let mut csp_default_src = false;
+    let mut csp_script_src = false;
+    let mut csp_unsafe_inline = false;
+    let mut xfo_deny = false;
+    let mut referrer_strict = false;
+    while i < n {
+        let h = headers[i];
+        let f = flags[i];
+        if directives >= max_directives { return None; }
+        directives += 1;
+        if h == 0 {
+            if f == 0 { cors_wildcard = true; } else { cors_origin_set = true; }
+            if cors_wildcard && cors_creds { return None; }
+        } else if h == 1 {
+            if f == 1 { cors_creds = true; }
+            if cors_wildcard && cors_creds { return None; }
+        } else if h == 2 {
+            hsts_enabled = true;
+            if (f & 1) != 0 { hsts_subdomains = true; }
+            if (f & 2) != 0 { hsts_preload = true; }
+            sec_score += 2;
+        } else if h == 3 {
+            if f == 1 { coop_same_origin = true; sec_score += 2; }
+        } else if h == 4 {
+            if f == 1 { coep_require_corp = true; sec_score += 2; }
+        } else if h == 5 {
+            if f == 1 { corp_same_origin = true; sec_score += 1; }
+        } else if h == 6 {
+            nosniff_set = true;
+            sec_score += 1;
+        } else if h == 7 {
+            if f == 0 { csp_default_src = true; sec_score += 2; }
+            else if f == 1 { csp_script_src = true; sec_score += 2; }
+            else if f == 2 { csp_unsafe_inline = true; }
+            else { return None; }
+        } else if h == 8 {
+            xfo_deny = true;
+            sec_score += 1;
+        } else if h == 9 {
+            referrer_strict = true;
+            sec_score += 1;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let cross_origin_isolated: usize = if coop_same_origin && coep_require_corp { 1 } else { 0 };
+    let _diag = (cors_wildcard, cors_creds, cors_origin_set, hsts_enabled, hsts_subdomains, hsts_preload);
+    let _diag2 = (corp_same_origin, nosniff_set, csp_default_src, csp_script_src, csp_unsafe_inline, xfo_deny, referrer_strict);
+    Some((directives, sec_score, cross_origin_isolated))
+}
+
+/// Models RFC 7838 `AltSvcCache` entry insertion, TTL expiration, `clear` eviction, and origin-keyed
+/// protocol selection (`marbhttp-header-secure/src/altsvc.rs::AltSvcCache`,
+/// `marbhttp-header-secure/src/altsvc.rs::AltSvcCacheConfig`, `marbhttp-header-secure/src/altsvc.rs::AltSvcEntry`).
+#[total]
+pub fn wsc_altsvc_cache_ttl_evict_and_proto_fsm_loop(ops: &[u8], ttls: &[usize], protos: &[u8], max_entries: usize, max_ttl: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length ttls.now }
+    requires { length ops.now ≡ length protos.now }
+    requires { max_entries ≥ 2 }
+    requires { max_ttl ≥ 60 }
+    ensures { (entries : ℕ) → (peak_ttl : ℕ) → (v2 : ℕ) → result ≡ Some (entries, peak_ttl, v2) → specs.wsc_altsvc_cache_entries_bounded_spec entries max_entries ≡ true }
+    ensures { (entries : ℕ) → (peak_ttl : ℕ) → (v2 : ℕ) → result ≡ Some (entries, peak_ttl, v2) → specs.wsc_cache_age_within_cap_spec peak_ttl max_ttl ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut entries: usize = 0;
+    let mut h3_entries: usize = 0;
+    let mut h2_entries: usize = 0;
+    let mut persist_entries: usize = 0;
+    let mut peak_ttl: usize = 0;
+    let mut now_sec: usize = 0;
+    let mut lookups_hit: usize = 0;
+    let mut lookups_miss: usize = 0;
+    let mut clears_applied: usize = 0;
+    let mut expired_evicted: usize = 0;
+    let mut lru_evicted: usize = 0;
+    let mut malformed_proto_rejected: usize = 0;
+    let mut total_inserts: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let ttl = ttls[i];
+        let pr = protos[i];
+        if op == 0 {
+            if pr == 0 || pr > 3 { malformed_proto_rejected += 1; return None; }
+            let eff_ttl = if ttl == 0 { 86400 } else if ttl <= max_ttl { ttl } else { max_ttl };
+            if eff_ttl > peak_ttl { peak_ttl = eff_ttl; }
+            if entries >= max_entries {
+                entries -= 1;
+                lru_evicted += 1;
+                if h2_entries > 0 { h2_entries -= 1; } else if h3_entries > 0 { h3_entries -= 1; }
+            }
+            entries += 1;
+            total_inserts += 1;
+            if pr == 1 { h2_entries += 1; }
+            else if pr == 2 { h3_entries += 1; }
+            else { h3_entries += 1; persist_entries += 1; }
+        } else if op == 1 {
+            if ttl > 1000000 { return None; }
+            now_sec += ttl;
+            if entries > 0 && ttl >= 3600 {
+                let drop_n = if entries >= 2 { entries / 2 } else { 1 };
+                entries -= drop_n;
+                expired_evicted += drop_n;
+                if h2_entries >= drop_n { h2_entries -= drop_n; } else { h2_entries = 0; }
+                if h3_entries > entries { h3_entries = entries; }
+                if persist_entries > entries { persist_entries = entries; }
+            }
+        } else if op == 2 {
+            entries = 0;
+            h2_entries = 0;
+            h3_entries = 0;
+            persist_entries = 0;
+            clears_applied += 1;
+        } else if op == 3 {
+            if entries > 0 && ((pr == 2 && h3_entries > 0) || (pr == 1 && h2_entries > 0) || pr == 0) {
+                lookups_hit += 1;
+            } else {
+                lookups_miss += 1;
+            }
+        } else if op == 4 {
+            if entries == 0 { return None; }
+            entries -= 1;
+            if pr == 1 && h2_entries > 0 { h2_entries -= 1; }
+            else if pr == 2 && h3_entries > 0 { h3_entries -= 1; }
+            if persist_entries > entries { persist_entries = entries; }
+        } else if op == 5 {
+            if ttl > max_ttl { return None; }
+            if ttl > peak_ttl { peak_ttl = ttl; }
+            if entries > 0 && ttl == 0 {
+                entries -= 1;
+                expired_evicted += 1;
+            }
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (h3_entries, h2_entries, persist_entries, now_sec, lookups_miss, clears_applied, expired_evicted, lru_evicted, malformed_proto_rejected, total_inserts);
+    Some((entries, peak_ttl, lookups_hit))
+}
+
+/// Models HTTP/1+H2+H3 `ConnectionPool` checkout, idle return, health-check eviction, and multiplexed stream
+/// capacity accounting (`marbhttp-header-secure/src/pool.rs::ConnectionPool`,
+/// `marbhttp-header-secure/src/pool.rs::PoolConfig`, `marbhttp-header-secure/src/pool.rs::MuxPoolStats`).
+#[total]
+pub fn wsc_connection_pool_checkout_idle_evict_fsm_loop(ops: &[u8], counts: &[usize], max_active: usize, max_idle: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length counts.now }
+    requires { max_active ≥ 2 }
+    requires { max_idle ≥ 1 }
+    ensures { (active : ℕ) → (idle : ℕ) → (v2 : ℕ) → result ≡ Some (active, idle, v2) → specs.wsc_pool_active_conns_bounded_spec active max_active ≡ true }
+    ensures { (active : ℕ) → (idle : ℕ) → (v2 : ℕ) → result ≡ Some (active, idle, v2) → specs.wsc_pool_idle_conns_bounded_spec idle max_idle ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut active: usize = 0;
+    let mut idle: usize = 0;
+    let mut mux_streams: usize = 0;
+    let mut checkouts_reused: usize = 0;
+    let mut checkouts_new: usize = 0;
+    let mut idle_evictions: usize = 0;
+    let mut health_failures: usize = 0;
+    let mut goaway_drains: usize = 0;
+    let mut total_returns: usize = 0;
+    let mut peak_active: usize = 0;
+    let mut peak_idle: usize = 0;
+    let mut wait_queue: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let c = counts[i];
+        if op == 0 {
+            if idle > 0 {
+                if active >= max_active { return None; }
+                idle -= 1;
+                active += 1;
+                checkouts_reused += 1;
+                if active > peak_active { peak_active = active; }
+            } else {
+                if active >= max_active { wait_queue += 1; return None; }
+                active += 1;
+                checkouts_new += 1;
+                if active > peak_active { peak_active = active; }
+            }
+        } else if op == 1 {
+            if active == 0 { return None; }
+            active -= 1;
+            total_returns += 1;
+            if c == 1 && idle < max_idle {
+                idle += 1;
+                if idle > peak_idle { peak_idle = idle; }
+            } else if c == 1 {
+                idle_evictions += 1;
+            }
+        } else if op == 2 {
+            if c == 0 || active == 0 { return None; }
+            mux_streams += c;
+        } else if op == 3 {
+            if c > mux_streams { return None; }
+            mux_streams -= c;
+        } else if op == 4 {
+            let drop_n = if c <= idle { c } else { idle };
+            idle -= drop_n;
+            idle_evictions += drop_n;
+        } else if op == 5 {
+            if active == 0 { return None; }
+            active -= 1;
+            health_failures += 1;
+        } else if op == 6 {
+            goaway_drains += 1;
+            idle = 0;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (mux_streams, checkouts_new, idle_evictions, health_failures, goaway_drains, total_returns, peak_active, peak_idle, wait_queue);
+    Some((active, idle, checkouts_reused))
+}
+
+/// Models CORS preflight (`OPTIONS`) & response validation (`Access-Control-Allow-Origin`, `Credentials`,
+/// `Max-Age <= 86400`, `Vary: Origin`) and CSP source-list compilation
+/// (`marbhttp-header-secure/src/cors.rs::AccessControlAllowOrigin`, `marbhttp-header-secure/src/cors.rs::parse_origin`,
+/// `marbhttp-header-secure/src/csp.rs::validate_csp_wire`, `marbhttp-header-secure/src/csp.rs::validate_directive_name`).
+#[total]
+pub fn wsc_cors_preflight_and_csp_source_policy_fsm_loop(ops: &[u8], vals: &[usize], max_sources: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length vals.now }
+    requires { max_sources ≥ 4 }
+    ensures { (max_age : ℕ) → (sources : ℕ) → (v2 : ℕ) → result ≡ Some (max_age, sources, v2) → specs.wsc_cors_preflight_max_age_spec max_age ≡ true }
+    ensures { (max_age : ℕ) → (sources : ℕ) → (v2 : ℕ) → result ≡ Some (max_age, sources, v2) → specs.wsc_csp_policy_sources_bounded_spec sources max_sources ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut cors_wildcard = false;
+    let mut cors_exact_origin = false;
+    let mut cors_creds = false;
+    let mut cors_vary_origin = false;
+    let mut cors_max_age: usize = 0;
+    let mut cors_methods: usize = 0;
+    let mut cors_headers: usize = 0;
+    let mut csp_sources: usize = 0;
+    let mut csp_nonces: usize = 0;
+    let mut csp_hashes: usize = 0;
+    let mut csp_strict_dynamic = false;
+    let mut csp_upgrade_insecure = false;
+    let mut csp_frame_ancestors_none = false;
+    let mut preflights_ok: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let v = vals[i];
+        if op == 0 {
+            if cors_creds { return None; }
+            cors_wildcard = true;
+            cors_exact_origin = false;
+        } else if op == 1 {
+            if v == 0 || v > 4096 { return None; }
+            cors_exact_origin = true;
+            cors_wildcard = false;
+            cors_vary_origin = true;
+        } else if op == 2 {
+            if cors_wildcard { return None; }
+            cors_creds = v != 0;
+        } else if op == 3 {
+            cors_max_age = if v <= 86400 { v } else { 86400 };
+        } else if op == 4 {
+            if v == 0 || v > 16 { return None; }
+            cors_methods += 1;
+        } else if op == 5 {
+            if v == 0 || v > 64 { return None; }
+            cors_headers += 1;
+        } else if op == 6 {
+            if !cors_wildcard && !cors_exact_origin { return None; }
+            if cors_exact_origin && !cors_vary_origin { return None; }
+            preflights_ok += 1;
+        } else if op == 7 {
+            if csp_sources >= max_sources || v == 0 || v > 512 { return None; }
+            csp_sources += 1;
+        } else if op == 8 {
+            if csp_sources >= max_sources || v < 16 || v > 128 { return None; }
+            csp_sources += 1;
+            csp_nonces += 1;
+        } else if op == 9 {
+            if csp_sources >= max_sources || (v != 32 && v != 48 && v != 64) { return None; }
+            csp_sources += 1;
+            csp_hashes += 1;
+        } else if op == 10 {
+            if v == 1 { csp_strict_dynamic = true; }
+            else if v == 2 { csp_upgrade_insecure = true; }
+            else if v == 3 { csp_frame_ancestors_none = true; }
+            else { return None; }
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (cors_wildcard, cors_exact_origin, cors_creds, cors_vary_origin, cors_methods, cors_headers);
+    let _diag2 = (csp_nonces, csp_hashes, csp_strict_dynamic, csp_upgrade_insecure, csp_frame_ancestors_none);
+    Some((cors_max_age, csp_sources, preflights_ok))
+}
+
+/// Models RFC 9111 HTTP cache storage, `Age` calculation, `Vary` header key matching (`MAX_VARY_FIELDS <= 32`),
+/// heuristic freshness (`DEFAULT_HEURISTIC_PERCENT`), and `DEFAULT_MAX_STORED_BYTES` eviction
+/// (`marbhttp-header/src/cache.rs::calculate_age`, `marbhttp-header/src/cache.rs::MAX_VARY_FIELDS`,
+/// `marbhttp-header/src/cache.rs::DEFAULT_MAX_STORED_BYTES`, `marbhttp-header-secure/src/cache.rs::CacheOptions`).
+#[total]
+pub fn wsc_rfc9111_cache_store_age_and_vary_fsm_loop(ops: &[u8], sizes: &[usize], ages: &[usize], max_store_bytes: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length ages.now }
+    requires { max_store_bytes ≥ 1024 }
+    ensures { (stored_bytes : ℕ) → (vary_keys : ℕ) → (v2 : ℕ) → result ≡ Some (stored_bytes, vary_keys, v2) → specs.wsc_cache_stored_bytes_bounded_spec stored_bytes max_store_bytes ≡ true }
+    ensures { (stored_bytes : ℕ) → (vary_keys : ℕ) → (v2 : ℕ) → result ≡ Some (stored_bytes, vary_keys, v2) → specs.wsc_vary_header_keys_bounded_spec vary_keys ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut stored_bytes: usize = 0;
+    let mut stored_entries: usize = 0;
+    let mut vary_keys: usize = 0;
+    let mut vary_star = false;
+    let mut cache_hits: usize = 0;
+    let mut cache_misses: usize = 0;
+    let mut stale_served: usize = 0;
+    let mut revalidations_304: usize = 0;
+    let mut evictions: usize = 0;
+    let mut cur_age: usize = 0;
+    let mut cur_freshness: usize = 0;
+    let mut no_store_skipped: usize = 0;
+    let mut private_skipped: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let ag = ages[i];
+        if op == 0 {
+            if sz == 0 || sz > max_store_bytes { return None; }
+            if vary_star { no_store_skipped += 1; }
+            else {
+                if stored_bytes + sz > max_store_bytes {
+                    stored_bytes = sz;
+                    stored_entries = 1;
+                    evictions += 1;
+                } else {
+                    stored_bytes += sz;
+                    stored_entries += 1;
+                }
+                cur_age = ag;
+                cur_freshness = if ag < 3600 { 3600 } else { ag + 600 };
+            }
+        } else if op == 1 {
+            if sz == 0 { vary_star = true; vary_keys = 0; }
+            else {
+                if vary_keys >= 32 { return None; }
+                vary_keys += 1;
+            }
+        } else if op == 2 {
+            if stored_entries == 0 || vary_star { cache_misses += 1; }
+            else if cur_age + ag <= cur_freshness { cur_age += ag; cache_hits += 1; }
+            else if sz == 1 && cur_age + ag <= cur_freshness + 300 { cur_age += ag; stale_served += 1; }
+            else { cache_misses += 1; }
+        } else if op == 3 {
+            if stored_entries == 0 { return None; }
+            cur_age = 0;
+            cur_freshness = if ag > 0 { ag } else { 3600 };
+            revalidations_304 += 1;
+        } else if op == 4 {
+            if sz == 1 { no_store_skipped += 1; }
+            else if sz == 2 { private_skipped += 1; }
+            else { return None; }
+        } else if op == 5 {
+            stored_bytes = 0;
+            stored_entries = 0;
+            vary_keys = 0;
+            vary_star = false;
+            evictions += 1;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (stored_entries, vary_star, cache_misses, stale_served, revalidations_304, evictions, cur_age, cur_freshness, no_store_skipped, private_skipped);
+    Some((stored_bytes, vary_keys, cache_hits))
+}
+
+/// Models HTTP redirect classification (301/302/303/307/308), method rewrite (`POST -> GET` on 301/302/303),
+/// cross-origin credential stripping (`Authorization`/`Cookie`), and hop-limit enforcement
+/// (`marbhttp-header-secure/src/redirect.rs::classify_redirect`, `marbhttp-header-secure/src/hsts.rs::parse_quoted_max_age`).
+#[total]
+pub fn wsc_redirect_chain_method_rewrite_and_cred_strip_fsm_loop(statuses: &[usize], cross_origins: &[u8], methods: &[u8], max_hops: usize) -> Option<(usize, usize, usize)>
+    requires { length statuses.now ≡ length cross_origins.now }
+    requires { length statuses.now ≡ length methods.now }
+    requires { max_hops ≥ 1 }
+    requires { max_hops ≤ 32 }
+    ensures { (hops : ℕ) → (v1 : ℕ) → (v2 : ℕ) → result ≡ Some (hops, v1, v2) → specs.wsc_redirect_hops_bounded_spec hops max_hops ≡ true }
+{
+    let n = statuses.len();
+    let mut i: usize = 0;
+    let mut hops: usize = 0;
+    let mut cur_method: u8 = 0;
+    let mut has_auth = true;
+    let mut has_cookie = true;
+    let mut has_body = false;
+    let mut rewrites_to_get: usize = 0;
+    let mut creds_stripped: usize = 0;
+    let mut hsts_upgrades: usize = 0;
+    let mut downgrade_blocked: usize = 0;
+    let mut permanent_redirects: usize = 0;
+    let mut temporary_redirects: usize = 0;
+    let mut final_reached = false;
+    while i < n {
+        let st = statuses[i];
+        let xo = cross_origins[i];
+        let m = methods[i];
+        if i == 0 {
+            cur_method = m;
+            has_body = m == 2 || m == 3 || m == 4;
+        }
+        if final_reached { return None; }
+        if st == 301 || st == 302 || st == 303 || st == 307 || st == 308 {
+            if hops >= max_hops { return None; }
+            hops += 1;
+            if st == 301 || st == 308 { permanent_redirects += 1; } else { temporary_redirects += 1; }
+            if st == 303 && cur_method != 0 && cur_method != 1 {
+                cur_method = 0;
+                has_body = false;
+                rewrites_to_get += 1;
+            } else if (st == 301 || st == 302) && cur_method == 2 {
+                cur_method = 0;
+                has_body = false;
+                rewrites_to_get += 1;
+            }
+            if xo == 1 {
+                if has_auth { has_auth = false; creds_stripped += 1; }
+                if has_cookie { has_cookie = false; creds_stripped += 1; }
+            } else if xo == 2 {
+                hsts_upgrades += 1;
+            } else if xo == 3 {
+                downgrade_blocked += 1;
+                return None;
+            }
+        } else if st >= 200 && st < 300 {
+            final_reached = true;
+        } else if st >= 400 && st < 600 {
+            final_reached = true;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (cur_method, has_auth, has_cookie, has_body, hsts_upgrades, downgrade_blocked, permanent_redirects, temporary_redirects, final_reached);
+    Some((hops, rewrites_to_get, creds_stripped))
+}
+
+/// Models RFC 6455 WebSocket handshake (`Upgrade: websocket`, `Sec-WebSocket-Key` 24-byte base64,
+/// `Sec-WebSocket-Version: 13`, subprotocol negotiation) and RFC 9218 `Priority` (`u=0..=7`, `i`) parsing
+/// (`marbhttp-header-secure/src/websocket.rs::WS_GUID`, `marbhttp-header-secure/src/priority.rs::MAX_INT`,
+/// `marbhttp-header-secure/src/transcode.rs::allows_transcode`).
+#[total]
+pub fn wsc_websocket_handshake_and_rfc9218_priority_fsm_loop(ops: &[u8], vals: &[usize], max_subprotos: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length vals.now }
+    requires { max_subprotos ≥ 1 }
+    requires { max_subprotos ≤ 32 }
+    ensures { (subprotos : ℕ) → (urgency : ℕ) → (v2 : ℕ) → result ≡ Some (subprotos, urgency, v2) → specs.wsc_ws_handshake_subprotos_bounded_spec subprotos max_subprotos ≡ true }
+    ensures { (subprotos : ℕ) → (urgency : ℕ) → (v2 : ℕ) → result ≡ Some (subprotos, urgency, v2) → specs.wsc_priority_urgency_valid_spec urgency ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut has_upgrade_ws = false;
+    let mut has_conn_upgrade = false;
+    let mut has_ws_key = false;
+    let mut ws_ver_13 = false;
+    let mut subprotos: usize = 0;
+    let mut extensions: usize = 0;
+    let mut urgency: usize = 3;
+    let mut incremental = false;
+    let mut transcode_allowed = true;
+    let mut handshakes_ok: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let v = vals[i];
+        if op == 0 {
+            if v != 1 { return None; }
+            has_upgrade_ws = true;
+        } else if op == 1 {
+            if v != 1 { return None; }
+            has_conn_upgrade = true;
+        } else if op == 2 {
+            if v != 24 { return None; }
+            has_ws_key = true;
+        } else if op == 3 {
+            if v != 13 { return None; }
+            ws_ver_13 = true;
+        } else if op == 4 {
+            if subprotos >= max_subprotos || v == 0 || v > 128 { return None; }
+            subprotos += 1;
+        } else if op == 5 {
+            if extensions >= 16 || v == 0 || v > 256 { return None; }
+            extensions += 1;
+        } else if op == 6 {
+            if !has_upgrade_ws || !has_conn_upgrade || !has_ws_key || !ws_ver_13 { return None; }
+            handshakes_ok += 1;
+        } else if op == 7 {
+            if v > 7 { return None; }
+            urgency = v;
+        } else if op == 8 {
+            incremental = v != 0;
+        } else if op == 9 {
+            transcode_allowed = v != 0;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (has_upgrade_ws, has_conn_upgrade, has_ws_key, ws_ver_13, extensions, incremental, transcode_allowed);
+    Some((subprotos, urgency, handshakes_ok))
+}
 

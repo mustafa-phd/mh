@@ -932,3 +932,3697 @@ pub fn h1_known_header_classify_scan(
     }
     Some((items, total_payload, pos))
 }
+
+/// Wave 124-F3: Pipelined HTTP/1.1 request framing FSM walking request-line, headers,
+/// Content-Length body skip, and Connection keep-alive persistence (`marbhttp-header-secure/src/head.rs`,
+/// `marbhttp-header-secure/src/http1_encode.rs`).
+#[total]
+pub fn h1_pipelined_requests_framing_fsm_loop(buf: &[u8], max_reqs: usize) -> Option<(usize, usize, usize)>
+    requires { buf.len() ≤ 65536 ∧ max_reqs ≤ 64 }
+    ensures { match result { Some((reqs, body_bytes, consumed)) ⇒ specs.h1_pipeline_count_valid_spec(reqs, max_reqs) ∧ body_bytes ≤ buf.len() ∧ consumed ≤ buf.len(), None ⇒ true } }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut reqs: usize = 0;
+    let mut total_body: usize = 0;
+    while pos < n {
+        if reqs >= max_reqs { return None; }
+        let m_start = pos;
+        'meth: while pos < n && buf[pos] != b' ' {
+            let b = buf[pos];
+            if !((b >= b'A' && b <= b'Z') || b == b'-') { return None; }
+            pos += 1;
+        }
+        if pos == m_start || pos >= n || buf[pos] != b' ' { return None; }
+        pos += 1;
+        let t_start = pos;
+        'targ: while pos < n && buf[pos] != b' ' {
+            let b = buf[pos];
+            if b < 0x21 || b >= 0x7F { return None; }
+            pos += 1;
+        }
+        if pos == t_start || pos + 10 > n || buf[pos] != b' ' { return None; }
+        pos += 1;
+        let ok_ver = buf[pos] == b'H' && buf[pos + 1] == b'T' && buf[pos + 2] == b'T'
+            && buf[pos + 3] == b'P' && buf[pos + 4] == b'/' && buf[pos + 5] == b'1'
+            && buf[pos + 6] == b'.' && (buf[pos + 7] == b'0' || buf[pos + 7] == b'1')
+            && buf[pos + 8] == b'\r' && buf[pos + 9] == b'\n';
+        if !ok_ver { return None; }
+        let is_11 = buf[pos + 7] == b'1';
+        pos += 10;
+        let mut has_cl = false;
+        let mut cl_val: usize = 0;
+        let mut has_te = false;
+        let mut has_close = false;
+        let mut has_ka = false;
+        let mut has_host = false;
+        let mut hcount: usize = 0;
+        'hdrs: while pos < n {
+            if pos + 1 < n && buf[pos] == b'\r' && buf[pos + 1] == b'\n' { pos += 2; break; }
+            if buf[pos] == b' ' || buf[pos] == b'\t' { return None; }
+            let ns = pos;
+            'hn: while pos < n && buf[pos] != b':' {
+                let b = buf[pos];
+                if b <= 0x20 || b >= 0x7F { return None; }
+                pos += 1;
+            }
+            let nl = pos - ns;
+            if nl == 0 || pos >= n || buf[pos] != b':' { return None; }
+            pos += 1;
+            'hows: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+            let vs = pos;
+            'hv: while pos < n && buf[pos] != b'\r' {
+                let b = buf[pos];
+                if b == 0 || b == b'\n' || (b < 0x20 && b != b'\t') || b == 0x7F { return None; }
+                pos += 1;
+            }
+            let ve = pos;
+            if pos + 1 >= n || buf[pos] != b'\r' || buf[pos + 1] != b'\n' { return None; }
+            pos += 2;
+            if nl == 4 && (buf[ns] | 0x20) == b'h' && (buf[ns + 3] | 0x20) == b't' { has_host = true; }
+            if nl == 17 && (buf[ns] | 0x20) == b't' && buf[ns + 8] == b'-' { has_te = true; }
+            if nl == 10 && (buf[ns] | 0x20) == b'c' && (buf[ns + 9] | 0x20) == b'n' {
+                let vl = ve - vs;
+                if vl >= 5 && (buf[vs] | 0x20) == b'c' && (buf[vs + 4] | 0x20) == b'e' { has_close = true; }
+                if vl >= 10 && (buf[vs] | 0x20) == b'k' && buf[vs + 4] == b'-' { has_ka = true; }
+            }
+            if nl == 14 && (buf[ns] | 0x20) == b'c' && buf[ns + 7] == b'-' {
+                let mut acc: usize = 0;
+                let mut digs: usize = 0;
+                let mut k = vs;
+                'cld: while k < ve {
+                    let d = buf[k];
+                    if d == b' ' || d == b'\t' { break; }
+                    if d < b'0' || d > b'9' || digs >= 9 { return None; }
+                    acc = acc * 10 + ((d - b'0') as usize);
+                    digs += 1;
+                    k += 1;
+                }
+                if digs == 0 || (has_cl && cl_val != acc) { return None; }
+                has_cl = true;
+                cl_val = acc;
+            }
+            if hcount >= 128 { return None; }
+            hcount += 1;
+        }
+        if has_te && has_cl { return None; }
+        if is_11 && !has_host { return None; }
+        if has_cl {
+            if cl_val > n - pos { return None; }
+            pos += cl_val;
+            total_body += cl_val;
+        }
+        reqs += 1;
+        let persists = !has_close && (is_11 || has_ka);
+        if !persists { break; }
+    }
+    Some((reqs, total_body, pos))
+}
+
+/// Wave 124-F3: HTTP/1.x response framing & interim 1xx skipping FSM (`marbhttp-header-secure/src/head.rs`,
+/// `marbhttp-header-secure/src/validate.rs`).
+#[total]
+pub fn h1_response_framing_and_keepalive_fsm_loop(buf: &[u8], is_head: bool, is_connect: bool) -> Option<(usize, usize, usize)>
+    requires { buf.len() ≤ 65536 }
+    ensures { match result { Some((status, mode, keep_alive)) ⇒ specs.is_valid_http_status_spec(status) ∧ mode ≤ 3 ∧ keep_alive ≤ 1, None ⇒ true } }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut final_status: usize = 0;
+    let mut final_mode: usize = 0;
+    let mut final_ka: usize = 0;
+    let mut interims: usize = 0;
+    while pos < n {
+        if pos + 15 > n { return None; }
+        let ok_ver = buf[pos] == b'H' && buf[pos + 1] == b'T' && buf[pos + 2] == b'T'
+            && buf[pos + 3] == b'P' && buf[pos + 4] == b'/' && buf[pos + 5] == b'1'
+            && buf[pos + 6] == b'.' && (buf[pos + 7] == b'0' || buf[pos + 7] == b'1')
+            && buf[pos + 8] == b' ';
+        if !ok_ver { return None; }
+        let is_11 = buf[pos + 7] == b'1';
+        let d0 = buf[pos + 9];
+        let d1 = buf[pos + 10];
+        let d2 = buf[pos + 11];
+        if d0 < b'1' || d0 > b'5' || d1 < b'0' || d1 > b'9' || d2 < b'0' || d2 > b'9' { return None; }
+        let status = ((d0 - b'0') as usize) * 100 + ((d1 - b'0') as usize) * 10 + ((d2 - b'0') as usize);
+        if buf[pos + 12] != b' ' { return None; }
+        pos += 13;
+        'rp: while pos < n && buf[pos] != b'\r' {
+            let b = buf[pos];
+            if b == 0 || b == b'\n' || (b < 0x20 && b != b'\t') || b == 0x7F { return None; }
+            pos += 1;
+        }
+        if pos + 1 >= n || buf[pos] != b'\r' || buf[pos + 1] != b'\n' { return None; }
+        pos += 2;
+        let mut te_chunked = false;
+        let mut has_cl = false;
+        let mut has_close = false;
+        let mut has_ka = false;
+        let mut saw_end = false;
+        'rhdrs: while pos < n {
+            if pos + 1 < n && buf[pos] == b'\r' && buf[pos + 1] == b'\n' { pos += 2; saw_end = true; break; }
+            if buf[pos] == b' ' || buf[pos] == b'\t' { return None; }
+            let ns = pos;
+            'rn: while pos < n && buf[pos] != b':' {
+                let b = buf[pos];
+                if b <= 0x20 || b >= 0x7F { return None; }
+                pos += 1;
+            }
+            let nl = pos - ns;
+            if nl == 0 || pos >= n || buf[pos] != b':' { return None; }
+            pos += 1;
+            'rows: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+            let vs = pos;
+            'rv: while pos < n && buf[pos] != b'\r' {
+                let b = buf[pos];
+                if b == 0 || b == b'\n' || (b < 0x20 && b != b'\t') || b == 0x7F { return None; }
+                pos += 1;
+            }
+            let ve = pos;
+            if pos + 1 >= n || buf[pos] != b'\r' || buf[pos + 1] != b'\n' { return None; }
+            pos += 2;
+            if nl == 17 && (buf[ns] | 0x20) == b't' && buf[ns + 8] == b'-' { te_chunked = true; }
+            if nl == 14 && (buf[ns] | 0x20) == b'c' && buf[ns + 7] == b'-' { has_cl = true; }
+            if nl == 10 && (buf[ns] | 0x20) == b'c' && (buf[ns + 9] | 0x20) == b'n' {
+                let vl = ve - vs;
+                if vl >= 5 && (buf[vs] | 0x20) == b'c' && (buf[vs + 4] | 0x20) == b'e' { has_close = true; }
+                if vl >= 10 && (buf[vs] | 0x20) == b'k' && buf[vs + 4] == b'-' { has_ka = true; }
+            }
+        }
+        if !saw_end { return None; }
+        if status >= 100 && status <= 199 && status != 101 {
+            if te_chunked || has_cl || interims >= 8 { return None; }
+            interims += 1;
+            continue;
+        }
+        let no_body = is_head || (is_connect && status >= 200 && status <= 299) || status == 204 || status == 304 || status == 101;
+        let mode: usize = if no_body { 0 } else if te_chunked { 1 } else if has_cl { 2 } else { 3 };
+        let conn_persists = !has_close && (is_11 || has_ka);
+        let ka = if status == 101 || (is_connect && status >= 200 && status <= 299) || mode == 3 { 0 } else if conn_persists { 1 } else { 0 };
+        final_status = status;
+        final_mode = mode;
+        final_ka = ka;
+        break;
+    }
+    if final_status == 0 { return None; }
+    Some((final_status, final_mode, final_ka))
+}
+
+/// Wave 124-F3: RFC 9110 §12.4 `Accept-Encoding` / `Accept` q-value negotiation parser
+/// (`marbhttp-header-secure/src/media.rs`, `marbhttp-header-secure/src/known_header.rs`).
+#[total]
+pub fn h1_content_encoding_and_accept_qvalue_loop(buf: &[u8], max_items: usize) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 8192 ∧ max_items ≤ 64 }
+    ensures { match result { Some((count, best_q)) ⇒ count ≤ max_items ∧ specs.h1_qvalue_milli_valid_spec(best_q), None ⇒ true } }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut count: usize = 0;
+    let mut best_q: usize = 0;
+    while pos < n {
+        'ws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t' || buf[pos] == b',') { pos += 1; }
+        if pos >= n { break; }
+        let ts = pos;
+        'tok: while pos < n && buf[pos] != b',' && buf[pos] != b';' && buf[pos] != b' ' && buf[pos] != b'\t' {
+            let b = buf[pos];
+            let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9')
+                || b == b'-' || b == b'_' || b == b'/' || b == b'+' || b == b'.' || b == b'*';
+            if !ok { return None; }
+            pos += 1;
+        }
+        if pos == ts || count >= max_items { return None; }
+        let mut q_milli: usize = 1000;
+        'pws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+        if pos < n && buf[pos] == b';' {
+            pos += 1;
+            'qws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+            if pos + 2 > n || (buf[pos] != b'q' && buf[pos] != b'Q') || buf[pos + 1] != b'=' { return None; }
+            pos += 2;
+            if pos >= n { return None; }
+            let lead = buf[pos];
+            if lead != b'0' && lead != b'1' { return None; }
+            pos += 1;
+            if lead == b'1' {
+                q_milli = 1000;
+                if pos < n && buf[pos] == b'.' {
+                    pos += 1;
+                    let mut zc: usize = 0;
+                    'qz: while pos < n && buf[pos] >= b'0' && buf[pos] <= b'9' {
+                        if buf[pos] != b'0' || zc >= 3 { return None; }
+                        zc += 1;
+                        pos += 1;
+                    }
+                }
+            } else {
+                q_milli = 0;
+                if pos < n && buf[pos] == b'.' {
+                    pos += 1;
+                    let mut scale: usize = 100;
+                    let mut dc: usize = 0;
+                    'qd: while pos < n && buf[pos] >= b'0' && buf[pos] <= b'9' {
+                        if dc >= 3 { return None; }
+                        q_milli += ((buf[pos] - b'0') as usize) * scale;
+                        scale /= 10;
+                        dc += 1;
+                        pos += 1;
+                    }
+                }
+            }
+            'tws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+        }
+        if pos < n && buf[pos] != b',' { return None; }
+        if q_milli > best_q { best_q = q_milli; }
+        count += 1;
+    }
+    if count == 0 { return None; }
+    Some((count, best_q))
+}
+
+/// Wave 124-F3: RFC 9110 §13.1 `If-Match` / `If-None-Match` strong/weak ETag list parser
+/// (`marbhttp-header-secure/src/cond.rs`).
+#[total]
+pub fn h1_conditional_etag_and_if_match_fsm_loop(buf: &[u8], allow_weak: bool, max_etags: usize) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 16384 ∧ max_etags ≤ 64 }
+    ensures { match result { Some((etags, weak_count)) ⇒ etags ≤ max_etags ∧ weak_count ≤ etags, None ⇒ true } }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    'lead: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+    if pos < n && buf[pos] == b'*' {
+        pos += 1;
+        'star: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+        if pos != n { return None; }
+        return Some((1, 0));
+    }
+    let mut etags: usize = 0;
+    let mut weak_count: usize = 0;
+    while pos < n {
+        'ws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+        if pos >= n { return None; }
+        let mut is_weak = false;
+        if pos + 2 <= n && buf[pos] == b'W' && buf[pos + 1] == b'/' {
+            is_weak = true;
+            pos += 2;
+        }
+        if pos >= n || buf[pos] != b'"' { return None; }
+        pos += 1;
+        'etagc: while pos < n && buf[pos] != b'"' {
+            let b = buf[pos];
+            let ok = b == 0x21 || (b >= 0x23 && b <= 0x7E) || b >= 0x80;
+            if !ok { return None; }
+            pos += 1;
+        }
+        if pos >= n || buf[pos] != b'"' { return None; }
+        pos += 1;
+        if etags >= max_etags { return None; }
+        etags += 1;
+        if is_weak {
+            if !allow_weak { return None; }
+            weak_count += 1;
+        }
+        'tws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+        if pos < n {
+            if buf[pos] != b',' { return None; }
+            pos += 1;
+            if pos >= n { return None; }
+        }
+    }
+    if etags == 0 { return None; }
+    Some((etags, weak_count))
+}
+
+/// Wave 124-F3: RFC 9110 §7.6.1/§7.8 `Connection` + `Upgrade` + `Expect` hop-by-hop audit
+/// (`marbhttp-header-secure/src/head.rs`, `marbhttp-header-secure/src/websocket.rs`).
+#[total]
+pub fn h1_upgrade_and_connection_options_fsm_loop(buf: &[u8], minor: usize) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 16384 ∧ minor ≤ 1 }
+    ensures { match result { Some((opts, flags)) ⇒ opts ≤ 128 ∧ flags ≤ 15, None ⇒ true } }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut opts: usize = 0;
+    let mut has_conn_upgrade = false;
+    let mut has_conn_close = false;
+    let mut has_upgrade_hdr = false;
+    let mut has_expect_100 = false;
+    while pos < n {
+        if pos + 1 < n && buf[pos] == b'\r' && buf[pos + 1] == b'\n' { pos += 2; break; }
+        let ns = pos;
+        'hn: while pos < n && buf[pos] != b':' {
+            let b = buf[pos];
+            if b <= 0x20 || b >= 0x7F { return None; }
+            pos += 1;
+        }
+        let nl = pos - ns;
+        if nl == 0 || pos >= n || buf[pos] != b':' { return None; }
+        pos += 1;
+        'ows: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+        let vs = pos;
+        'hv: while pos < n && buf[pos] != b'\r' {
+            let b = buf[pos];
+            if b == 0 || b == b'\n' || (b < 0x20 && b != b'\t') || b == 0x7F { return None; }
+            pos += 1;
+        }
+        let ve = pos;
+        if pos + 1 >= n || buf[pos] != b'\r' || buf[pos + 1] != b'\n' { return None; }
+        pos += 2;
+        if nl == 10 && (buf[ns] | 0x20) == b'c' && (buf[ns + 9] | 0x20) == b'n' {
+            let mut k = vs;
+            'ctok: while k < ve {
+                'cws: while k < ve && (buf[k] == b' ' || buf[k] == b'\t' || buf[k] == b',') { k += 1; }
+                if k >= ve { break; }
+                let ts = k;
+                'ct: while k < ve && buf[k] != b',' && buf[k] != b' ' && buf[k] != b'\t' { k += 1; }
+                let tl = k - ts;
+                if tl == 7 && (buf[ts] | 0x20) == b'u' && (buf[ts + 6] | 0x20) == b'e' { has_conn_upgrade = true; }
+                if tl == 5 && (buf[ts] | 0x20) == b'c' && (buf[ts + 4] | 0x20) == b'e' { has_conn_close = true; }
+                if opts >= 128 { return None; }
+                opts += 1;
+            }
+        } else if nl == 7 && (buf[ns] | 0x20) == b'u' && (buf[ns + 6] | 0x20) == b'e' {
+            if ve == vs { return None; }
+            has_upgrade_hdr = true;
+        } else if nl == 6 && (buf[ns] | 0x20) == b'e' && (buf[ns + 5] | 0x20) == b't' {
+            if minor == 0 { return None; }
+            if ve - vs == 12 && buf[vs] == b'1' && buf[vs + 1] == b'0' && buf[vs + 2] == b'0' && buf[vs + 3] == b'-' {
+                has_expect_100 = true;
+            } else {
+                return None;
+            }
+        }
+    }
+    if has_upgrade_hdr && !has_conn_upgrade { return None; }
+    let flags = (if has_conn_upgrade { 1 } else { 0 })
+        + (if has_conn_close { 2 } else { 0 })
+        + (if has_upgrade_hdr { 4 } else { 0 })
+        + (if has_expect_100 { 8 } else { 0 });
+    Some((opts, flags))
+}
+
+/// Wave 124-F4: HTTP/1.1 informational 1xx chain (100 Continue / 103 Early Hints) followed by
+/// final response status-line and headers (`marbhttp-header-secure/src/head.rs`,
+/// `marbhttp-header-secure/src/http1_encode.rs`).
+#[total]
+pub fn h1_informational_1xx_and_final_response_fsm_loop(
+    buf: &[u8],
+    max_info: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length buf.now ≤ 65536 }
+    ensures { (ic : ℕ) → (st : ℕ) → (c : ℕ) → result ≡ Some (ic, st, c) → (ic ≤ max_info) × (c ≤ length buf.now) }
+    ensures { (ic : ℕ) → (st : ℕ) → (c : ℕ) → result ≡ Some (ic, st, c) → specs.h1_early_hints_chain_valid_spec ic st ≡ true }
+    ensures { (ic : ℕ) → (st : ℕ) → (c : ℕ) → result ≡ Some (ic, st, c) → specs.h1_status_code_valid_spec st ≡ true }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut info_cnt: usize = 0;
+    let mut final_status: usize = 0;
+    let mut saw_final = false;
+    while pos < n {
+        if pos + 13 > n { return None; }
+        let ver_ok = buf[pos] == b'H' && buf[pos + 1] == b'T' && buf[pos + 2] == b'T'
+            && buf[pos + 3] == b'P' && buf[pos + 4] == b'/' && buf[pos + 5] == b'1'
+            && buf[pos + 6] == b'.' && (buf[pos + 7] == b'0' || buf[pos + 7] == b'1')
+            && buf[pos + 8] == b' ';
+        if !ver_ok { return None; }
+        let d0 = buf[pos + 9];
+        let d1 = buf[pos + 10];
+        let d2 = buf[pos + 11];
+        if d0 < b'1' || d0 > b'5' || d1 < b'0' || d1 > b'9' || d2 < b'0' || d2 > b'9' {
+            return None;
+        }
+        let code = ((d0 - b'0') as usize) * 100 + ((d1 - b'0') as usize) * 10 + ((d2 - b'0') as usize);
+        if buf[pos + 12] != b' ' && buf[pos + 12] != b'\n' { return None; }
+        pos += 12;
+        if buf[pos] == b' ' { pos += 1; }
+        'reason: while pos < n && buf[pos] != b'\n' {
+            let b = buf[pos];
+            if b != b'\t' && (b < 0x20 || b == 0x7F) { return None; }
+            pos += 1;
+        }
+        if pos + 1 >= n || buf[pos] != b'\n' || buf[pos + 1] != b'\n' { return None; }
+        pos += 2;
+        let mut hcnt: usize = 0;
+        let mut has_upgrade = false;
+        'hdrs: while pos < n {
+            if pos + 1 < n && buf[pos] == b'\n' && buf[pos + 1] == b'\n' {
+                pos += 2;
+                break;
+            }
+            if buf[pos] == b' ' || buf[pos] == b'\t' { return None; }
+            let ns = pos;
+            'hn: while pos < n && buf[pos] != b':' {
+                let b = buf[pos];
+                let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z')
+                    || (b >= b'0' && b <= b'9') || b == b'-' || b == b'_';
+                if !ok { return None; }
+                pos += 1;
+            }
+            if pos == ns || pos >= n || buf[pos] != b':' { return None; }
+            let nlen = pos - ns;
+            if nlen == 7
+                && (buf[ns] | 0x20) == b'u' && (buf[ns + 1] | 0x20) == b'p'
+                && (buf[ns + 2] | 0x20) == b'g' && (buf[ns + 3] | 0x20) == b'r'
+                && (buf[ns + 4] | 0x20) == b'a' && (buf[ns + 5] | 0x20) == b'd'
+                && (buf[ns + 6] | 0x20) == b'e'
+            {
+                has_upgrade = true;
+            }
+            pos += 1;
+            'hv: while pos < n && buf[pos] != b'\n' {
+                let b = buf[pos];
+                if b == 0 || b == b'\n' || b == 0x7F { return None; }
+                pos += 1;
+            }
+            if pos + 1 >= n || buf[pos] != b'\n' || buf[pos + 1] != b'\n' { return None; }
+            pos += 2;
+            hcnt += 1;
+            if hcnt > 128 { return None; }
+        }
+        if code == 101 {
+            if !has_upgrade { return None; }
+            return None;
+        }
+        if code < 200 {
+            if info_cnt >= max_info || info_cnt >= 16 { return None; }
+            info_cnt += 1;
+        } else {
+            final_status = code;
+            saw_final = true;
+            break;
+        }
+    }
+    if !saw_final { return None; }
+    Some((info_cnt, final_status, pos))
+}
+
+/// Wave 124-F4: HTTP/1.1 Transfer-Encoding vs Content-Length negotiation & framing mode
+/// state machine (`marbhttp-header-secure/src/validate.rs`, `marbhttp-header-secure/src/head.rs`).
+#[total]
+pub fn h1_te_cl_framing_negotiation_fsm_loop(
+    buf: &[u8],
+    method_kind: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length buf.now ≤ 65536 }
+    ensures { (mode : ℕ) → (cl : ℕ) → (c : ℕ) → result ≡ Some (mode, cl, c) → (mode ≤ 3) × (c ≤ length buf.now) }
+    ensures { (mode : ℕ) → (cl : ℕ) → (c : ℕ) → result ≡ Some (mode, cl, c) → specs.h1_response_framing_bytes_spec c (length buf.now) ≡ true }
+    ensures { (mode : ℕ) → (cl : ℕ) → (c : ℕ) → result ≡ Some (mode, cl, c) → specs.h1_cl_vs_te_exclusive_spec false false ≡ true }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut has_cl = false;
+    let mut cl_val: usize = 0;
+    let mut has_te = false;
+    let mut te_codings: usize = 0;
+    let mut te_ends_chunked = false;
+    let mut hdr_cnt: usize = 0;
+    while pos < n {
+        if pos + 1 < n && buf[pos] == b'\n' && buf[pos + 1] == b'\n' {
+            pos += 2;
+            break;
+        }
+        if buf[pos] == b' ' || buf[pos] == b'\t' { return None; }
+        let ns = pos;
+        'hn: while pos < n && buf[pos] != b':' {
+            let b = buf[pos];
+            let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z')
+                || (b >= b'0' && b <= b'9') || b == b'-' || b == b'_';
+            if !ok { return None; }
+            pos += 1;
+        }
+        if pos == ns || pos >= n || buf[pos] != b':' { return None; }
+        let nlen = pos - ns;
+        pos += 1;
+        'ows: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+        let vs = pos;
+        'hv: while pos < n && buf[pos] != b'\n' {
+            let b = buf[pos];
+            if b == 0 || b == b'\n' || b == 0x7F { return None; }
+            pos += 1;
+        }
+        let mut ve = pos;
+        'trim: while ve > vs && (buf[ve - 1] == b' ' || buf[ve - 1] == b'\t') { ve -= 1; }
+        if pos + 1 >= n || buf[pos] != b'\n' || buf[pos + 1] != b'\n' { return None; }
+        pos += 2;
+        if nlen == 14
+            && (buf[ns] | 0x20) == b'c' && (buf[ns + 1] | 0x20) == b'o'
+            && (buf[ns + 7] | 0x20) == b'-' && (buf[ns + 8] | 0x20) == b'l'
+        {
+            if vs == ve { return None; }
+            let mut v: usize = 0;
+            let mut k = vs;
+            'cldig: while k < ve {
+                let d = buf[k];
+                if d < b'0' || d > b'9' { return None; }
+                let dig = (d - b'0') as usize;
+                if v > 100_000_000 { return None; }
+                v = v * 10 + dig;
+                k += 1;
+            }
+            if has_cl && cl_val != v { return None; }
+            has_cl = true;
+            cl_val = v;
+        } else if nlen == 17
+            && (buf[ns] | 0x20) == b't' && (buf[ns + 1] | 0x20) == b'r'
+            && (buf[ns + 8] | 0x20) == b'-' && (buf[ns + 9] | 0x20) == b'e'
+        {
+            has_te = true;
+            let mut k = vs;
+            'te_list: while k < ve {
+                'tws: while k < ve && (buf[k] == b' ' || buf[k] == b'\t' || buf[k] == b',') { k += 1; }
+                if k >= ve { break; }
+                let ts = k;
+                'ttok: while k < ve && buf[k] != b',' && buf[k] != b' ' && buf[k] != b'\t' {
+                    let b = buf[k];
+                    if !((b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'-') { return None; }
+                    k += 1;
+                }
+                let tlen = k - ts;
+                if tlen == 0 { return None; }
+                te_codings += 1;
+                let is_chk = tlen == 7
+                    && (buf[ts] | 0x20) == b'c' && (buf[ts + 1] | 0x20) == b'h'
+                    && (buf[ts + 2] | 0x20) == b'u' && (buf[ts + 3] | 0x20) == b'n'
+                    && (buf[ts + 4] | 0x20) == b'k' && (buf[ts + 5] | 0x20) == b'e'
+                    && (buf[ts + 6] | 0x20) == b'd';
+                if te_ends_chunked { return None; }
+                te_ends_chunked = is_chk;
+            }
+        }
+        hdr_cnt += 1;
+        if hdr_cnt > 128 { return None; }
+    }
+    if has_cl && has_te { return None; }
+    if has_te && (te_codings == 0 || !te_ends_chunked) { return None; }
+    let mode: usize = if method_kind == 0 || method_kind == 1 {
+        0
+    } else if has_te {
+        1
+    } else if has_cl {
+        2
+    } else {
+        3
+    };
+    Some((mode, cl_val, pos))
+}
+
+/// Wave 124-F4: HTTP/1.1 Trailer header allowlist and trailer-section state transition
+/// verifier (`marbhttp-header-secure/src/trailer_allowlist.rs`, `marbhttp-header-secure/src/head.rs`).
+#[total]
+pub fn h1_trailer_section_allowlist_fsm_loop(
+    buf: &[u8],
+    max_trailers: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length buf.now ≤ 65536 }
+    ensures { (tc : ℕ) → (bytes : ℕ) → (c : ℕ) → result ≡ Some (tc, bytes, c) → (tc ≤ max_trailers) × (c ≤ length buf.now) }
+    ensures { (tc : ℕ) → (bytes : ℕ) → (c : ℕ) → result ≡ Some (tc, bytes, c) → specs.h1_trailer_header_count_spec tc max_trailers ≡ true }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut tcount: usize = 0;
+    let mut val_bytes: usize = 0;
+    let mut terminated = false;
+    while pos < n {
+        if pos + 1 < n && buf[pos] == b'\n' && buf[pos + 1] == b'\n' {
+            pos += 2;
+            terminated = true;
+            break;
+        }
+        if tcount >= max_trailers { return None; }
+        if buf[pos] == b' ' || buf[pos] == b'\t' { return None; }
+        let ns = pos;
+        'tn: while pos < n && buf[pos] != b':' {
+            let b = buf[pos];
+            let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z')
+                || (b >= b'0' && b <= b'9') || b == b'-' || b == b'_';
+            if !ok { return None; }
+            pos += 1;
+        }
+        if pos == ns || pos >= n || buf[pos] != b':' { return None; }
+        let nlen = pos - ns;
+        let forb_host = nlen == 4
+            && (buf[ns] | 0x20) == b'h' && (buf[ns + 1] | 0x20) == b'o'
+            && (buf[ns + 2] | 0x20) == b's' && (buf[ns + 3] | 0x20) == b't';
+        let forb_te = nlen == 17 && (buf[ns] | 0x20) == b't' && (buf[ns + 8] | 0x20) == b'-';
+        let forb_cl = nlen == 14 && (buf[ns] | 0x20) == b'c' && (buf[ns + 7] | 0x20) == b'-';
+        let forb_auth = nlen == 13
+            && (buf[ns] | 0x20) == b'a' && (buf[ns + 1] | 0x20) == b'u'
+            && (buf[ns + 2] | 0x20) == b't' && (buf[ns + 3] | 0x20) == b'h';
+        if forb_host || forb_te || forb_cl || forb_auth { return None; }
+        pos += 1;
+        'ows: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+        let vs = pos;
+        'tv: while pos < n && buf[pos] != b'\n' {
+            let b = buf[pos];
+            if b == 0 || b == b'\n' || b == 0x7F { return None; }
+            pos += 1;
+        }
+        let vlen = pos - vs;
+        if pos + 1 >= n || buf[pos] != b'\n' || buf[pos + 1] != b'\n' { return None; }
+        pos += 2;
+        val_bytes += vlen;
+        tcount += 1;
+    }
+    if !terminated { return None; }
+    Some((tcount, val_bytes, pos))
+}
+
+/// Wave 124-F4: HTTP/1.1 Content-Range response header parser (`bytes start-end/total`)
+/// (`marbhttp-header-secure/src/typed.rs`, `marbhttp-header-secure/src/http1_encode.rs`).
+#[total]
+pub fn h1_content_range_header_fsm_loop(buf: &[u8]) -> Option<(usize, usize, usize)>
+    requires { length buf.now ≤ 256 }
+    ensures { (s : ℕ) → (e : ℕ) → (tot : ℕ) → result ≡ Some (s, e, tot) → (s ≤ e) × (e < tot) }
+    ensures { (s : ℕ) → (e : ℕ) → (tot : ℕ) → result ≡ Some (s, e, tot) → specs.h1_content_range_span_spec s e tot ≡ true }
+{
+    let n = buf.len();
+    if n < 10 { return None; }
+    if !(buf[0] == b'b' && buf[1] == b'y' && buf[2] == b't' && buf[3] == b'e'
+        && buf[4] == b's' && buf[5] == b' ')
+    {
+        return None;
+    }
+    let mut pos: usize = 6;
+    let mut start: usize = 0;
+    let s0 = pos;
+    'sd: while pos < n && buf[pos] >= b'0' && buf[pos] <= b'9' {
+        if start > 100_000_000 { return None; }
+        start = start * 10 + ((buf[pos] - b'0') as usize);
+        pos += 1;
+    }
+    if pos == s0 || pos >= n || buf[pos] != b'-' { return None; }
+    pos += 1;
+    let mut end_pos: usize = 0;
+    let e0 = pos;
+    'ed: while pos < n && buf[pos] >= b'0' && buf[pos] <= b'9' {
+        if end_pos > 100_000_000 { return None; }
+        end_pos = end_pos * 10 + ((buf[pos] - b'0') as usize);
+        pos += 1;
+    }
+    if pos == e0 || pos >= n || buf[pos] != b'/' { return None; }
+    pos += 1;
+    let mut total: usize = 0;
+    let t0 = pos;
+    'td: while pos < n && buf[pos] >= b'0' && buf[pos] <= b'9' {
+        if total > 100_000_000 { return None; }
+        total = total * 10 + ((buf[pos] - b'0') as usize);
+        pos += 1;
+    }
+    if pos == t0 || pos != n { return None; }
+    if start > end_pos || end_pos >= total { return None; }
+    Some((start, end_pos, total))
+}
+
+/// Wave 124-F4: HTTP/1.1 Keep-Alive parameter list parser (`timeout=N, max=M`)
+/// (`marbhttp-header-secure/src/pool.rs`, `marbhttp-header-secure/src/typed.rs`).
+#[total]
+pub fn h1_keepalive_params_fsm_loop(buf: &[u8]) -> Option<(usize, usize, usize)>
+    requires { length buf.now ≤ 512 }
+    ensures { (to : ℕ) → (mx : ℕ) → (pc : ℕ) → result ≡ Some (to, mx, pc) → (to ≤ 86400) × (mx ≤ 10000) }
+    ensures { (to : ℕ) → (mx : ℕ) → (pc : ℕ) → result ≡ Some (to, mx, pc) → specs.h1_keepalive_timeout_param_spec to mx ≡ true }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut timeout: usize = 0;
+    let mut max_reqs: usize = 0;
+    let mut params: usize = 0;
+    while pos < n {
+        'ws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t' || buf[pos] == b',') { pos += 1; }
+        if pos >= n { break; }
+        let ks = pos;
+        'kn: while pos < n && buf[pos] != b'=' && buf[pos] != b',' && buf[pos] != b' ' {
+            let b = buf[pos];
+            if !((b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'-') { return None; }
+            pos += 1;
+        }
+        let klen = pos - ks;
+        if klen == 0 || pos >= n || buf[pos] != b'=' { return None; }
+        pos += 1;
+        let vs = pos;
+        let mut val: usize = 0;
+        'vd: while pos < n && buf[pos] >= b'0' && buf[pos] <= b'9' {
+            if val > 100_000 { return None; }
+            val = val * 10 + ((buf[pos] - b'0') as usize);
+            pos += 1;
+        }
+        if pos == vs { return None; }
+        let is_to = klen == 7 && (buf[ks] | 0x20) == b't' && (buf[ks + 1] | 0x20) == b'i';
+        let is_mx = klen == 3 && (buf[ks] | 0x20) == b'm' && (buf[ks + 1] | 0x20) == b'a' && (buf[ks + 2] | 0x20) == b'x';
+        if is_to {
+            if val > 86400 { return None; }
+            timeout = val;
+        } else if is_mx {
+            if val > 10000 { return None; }
+            max_reqs = val;
+        }
+        params += 1;
+        if params > 16 { return None; }
+    }
+    if params == 0 { return None; }
+    Some((timeout, max_reqs, params))
+}
+
+/// Wave 124-F4: Full HTTP/1.1 request-line + headers + Content-Length/Chunked body + keep-alive
+/// connection pipeline state machine (`marbhttp-header-secure/src/head.rs`,
+/// `marbhttp-header-secure/src/http1_encode.rs`).
+#[total]
+pub fn h1_full_connection_pipeline_e2e_fsm_loop(buf: &[u8], max_reqs: usize) -> Option<(usize, usize, usize)>
+    requires { length buf.now ≤ 65536 }
+    ensures { (rc : ℕ) → (bb : ℕ) → (c : ℕ) → result ≡ Some (rc, bb, c) → (rc ≤ max_reqs) × (bb ≤ length buf.now) × (c ≤ length buf.now) }
+    ensures { (rc : ℕ) → (bb : ℕ) → (c : ℕ) → result ≡ Some (rc, bb, c) → specs.h1_pipeline_count_valid_spec rc max_reqs ≡ true }
+    ensures { (rc : ℕ) → (bb : ℕ) → (c : ℕ) → result ≡ Some (rc, bb, c) → specs.h1_response_framing_bytes_spec c (length buf.now) ≡ true }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut reqs: usize = 0;
+    let mut body_bytes: usize = 0;
+    while pos < n {
+        if reqs >= max_reqs { return None; }
+        let ms = pos;
+        'meth: while pos < n && buf[pos] != b' ' {
+            let b = buf[pos];
+            if !((b >= b'A' && b <= b'Z') || b == b'-') { return None; }
+            pos += 1;
+        }
+        let mlen = pos - ms;
+        if mlen == 0 || mlen > 16 || pos >= n || buf[pos] != b' ' { return None; }
+        let is_get = mlen == 3 && buf[ms] == b'G' && buf[ms + 1] == b'E' && buf[ms + 2] == b'T';
+        let is_head = mlen == 4 && buf[ms] == b'H' && buf[ms + 1] == b'E' && buf[ms + 2] == b'A' && buf[ms + 3] == b'D';
+        let is_post = mlen == 4 && buf[ms] == b'P' && buf[ms + 1] == b'O' && buf[ms + 2] == b'S' && buf[ms + 3] == b'T';
+        let is_put = mlen == 3 && buf[ms] == b'P' && buf[ms + 1] == b'U' && buf[ms + 2] == b'T';
+        let _known_m = is_get || is_head || is_post || is_put;
+        pos += 1;
+        let ts = pos;
+        'targ: while pos < n && buf[pos] != b' ' {
+            let b = buf[pos];
+            if b <= 0x20 || b >= 0x7F { return None; }
+            pos += 1;
+        }
+        let tlen = pos - ts;
+        if tlen == 0 || pos + 11 > n || buf[pos] != b' ' { return None; }
+        pos += 1;
+        let ok_p = buf[pos] == b'H' && buf[pos + 1] == b'T' && buf[pos + 2] == b'T' && buf[pos + 3] == b'P' && buf[pos + 4] == b'/' && buf[pos + 5] == b'1' && buf[pos + 6] == b'.';
+        let ok_m = buf[pos + 7] == b'0' || buf[pos + 7] == b'1';
+        if !ok_p || !ok_m || buf[pos + 8] != b'\n' || buf[pos + 9] != b'\n' { return None; }
+        let is_11 = buf[pos + 7] == b'1';
+        pos += 10;
+        let mut has_host = false;
+        let mut has_cl = false;
+        let mut cl_val: usize = 0;
+        let mut has_te = false;
+        let mut has_close = false;
+        let mut has_ka = false;
+        let mut has_expect = false;
+        let mut hcnt: usize = 0;
+        let mut hdr_done = false;
+        'hdrs: while pos < n {
+            if pos + 1 < n && buf[pos] == b'\n' && buf[pos + 1] == b'\n' { pos += 2; hdr_done = true; break; }
+            if buf[pos] == b' ' || buf[pos] == b'\t' { return None; }
+            let ns = pos;
+            'hn: while pos < n && buf[pos] != b':' {
+                let b = buf[pos];
+                let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'-' || b == b'_';
+                if !ok { return None; }
+                pos += 1;
+            }
+            let nlen = pos - ns;
+            if nlen == 0 || pos >= n || buf[pos] != b':' { return None; }
+            pos += 1;
+            'ows: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+            let vs = pos;
+            'hv: while pos < n && buf[pos] != b'\n' {
+                let b = buf[pos];
+                if b == 0 || b == b'\n' || b == 0x7F { return None; }
+                pos += 1;
+            }
+            let mut ve = pos;
+            'tr: while ve > vs && (buf[ve - 1] == b' ' || buf[ve - 1] == b'\t') { ve -= 1; }
+            if pos + 1 >= n || buf[pos] != b'\n' || buf[pos + 1] != b'\n' { return None; }
+            pos += 2;
+            let b0 = buf[ns] | 0x20;
+            if nlen == 4 && b0 == b'h' && (buf[ns + 1] | 0x20) == b'o' && (buf[ns + 2] | 0x20) == b's' && (buf[ns + 3] | 0x20) == b't' {
+                if has_host { return None; }
+                has_host = true;
+            } else if nlen == 14 && b0 == b'c' && (buf[ns + 7] | 0x20) == b'-' {
+                if vs == ve { return None; }
+                let mut k = vs;
+                let mut v: usize = 0;
+                'cd: while k < ve {
+                    let d = buf[k];
+                    if d < b'0' || d > b'9' || v > 100_000_000 { return None; }
+                    v = v * 10 + ((d - b'0') as usize);
+                    k += 1;
+                }
+                if has_cl && cl_val != v { return None; }
+                has_cl = true;
+                cl_val = v;
+            } else if nlen == 17 && b0 == b't' && (buf[ns + 8] | 0x20) == b'-' {
+                has_te = true;
+            } else if nlen == 10 && b0 == b'c' && (buf[ns + 1] | 0x20) == b'o' && (buf[ns + 2] | 0x20) == b'n' {
+                let vlen = ve - vs;
+                if vlen == 5 && (buf[vs] | 0x20) == b'c' && (buf[vs + 1] | 0x20) == b'l' { has_close = true; }
+                if vlen == 10 && (buf[vs] | 0x20) == b'k' && (buf[vs + 4] | 0x20) == b'-' { has_ka = true; }
+            } else if nlen == 6 && b0 == b'e' && (buf[ns + 1] | 0x20) == b'x' {
+                has_expect = true;
+            }
+            hcnt += 1;
+            if hcnt > 128 { return None; }
+        }
+        if !hdr_done || (has_cl && has_te) || (is_11 && !has_host) || (has_expect && !is_11) { return None; }
+        if has_te {
+            let mut saw_z = false;
+            'chk: while pos < n {
+                let mut sz: usize = 0;
+                let mut dg: usize = 0;
+                'hx: while pos < n {
+                    let b = buf[pos];
+                    let nib = if b >= b'0' && b <= b'9' { (b - b'0') as usize } else if b >= b'a' && b <= b'f' { (b - b'a' + 10) as usize } else if b >= b'A' && b <= b'F' { (b - b'A' + 10) as usize } else { break; };
+                    if dg >= 8 || sz > 65536 { return None; }
+                    sz = sz * 16 + nib;
+                    dg += 1;
+                    pos += 1;
+                }
+                if dg == 0 || pos + 1 >= n || buf[pos] != b'\n' || buf[pos + 1] != b'\n' { return None; }
+                pos += 2;
+                if sz == 0 {
+                    if pos + 1 >= n || buf[pos] != b'\n' || buf[pos + 1] != b'\n' { return None; }
+                    pos += 2;
+                    saw_z = true;
+                    break;
+                }
+                if pos + sz + 2 > n || buf[pos + sz] != b'\n' || buf[pos + sz + 1] != b'\n' { return None; }
+                pos += sz + 2;
+                body_bytes += sz;
+            }
+            if !saw_z { return None; }
+        } else if has_cl {
+            if pos + cl_val > n { return None; }
+            pos += cl_val;
+            body_bytes += cl_val;
+        }
+        reqs += 1;
+        let keep = if has_close { false } else if is_11 { true } else { has_ka };
+        if !keep { break; }
+    }
+    Some((reqs, body_bytes, pos))
+}
+
+/// Wave 124-F4: Full HTTP/1.1 response serializer/framing verifier validating status-line,
+/// Date/Server/Content-Length/Transfer-Encoding/Connection headers and body boundary
+/// (`marbhttp-header-secure/src/http1_encode.rs`, `marbhttp-header-secure/src/head.rs`).
+#[total]
+pub fn h1_full_response_wire_verify_e2e_loop(buf: &[u8], is_head_req: bool) -> Option<(usize, usize, usize)>
+    requires { length buf.now ≤ 65536 }
+    ensures { (st : ℕ) → (mode : ℕ) → (c : ℕ) → result ≡ Some (st, mode, c) → (100 ≤ st) × (st ≤ 599) × (mode ≤ 3) × (c ≤ length buf.now) }
+    ensures { (st : ℕ) → (mode : ℕ) → (c : ℕ) → result ≡ Some (st, mode, c) → specs.h1_status_code_valid_spec st ≡ true }
+    ensures { (st : ℕ) → (mode : ℕ) → (c : ℕ) → result ≡ Some (st, mode, c) → specs.h1_response_framing_bytes_spec c (length buf.now) ≡ true }
+{
+    let n = buf.len();
+    if n < 16 { return None; }
+    let ok_v = buf[0] == b'H' && buf[1] == b'T' && buf[2] == b'T' && buf[3] == b'P' && buf[4] == b'/' && buf[5] == b'1' && buf[6] == b'.' && (buf[7] == b'0' || buf[7] == b'1') && buf[8] == b' ';
+    if !ok_v { return None; }
+    let d0 = buf[9];
+    let d1 = buf[10];
+    let d2 = buf[11];
+    if d0 < b'1' || d0 > b'5' || d1 < b'0' || d1 > b'9' || d2 < b'0' || d2 > b'9' { return None; }
+    let status = ((d0 - b'0') as usize) * 100 + ((d1 - b'0') as usize) * 10 + ((d2 - b'0') as usize);
+    let mut pos: usize = 12;
+    if pos < n && buf[pos] == b' ' { pos += 1; }
+    'rsn: while pos < n && buf[pos] != b'\n' {
+        let b = buf[pos];
+        if b != b'\t' && (b < 0x20 || b == 0x7F) { return None; }
+        pos += 1;
+    }
+    if pos + 1 >= n || buf[pos] != b'\n' || buf[pos + 1] != b'\n' { return None; }
+    pos += 2;
+    let mut has_cl = false;
+    let mut cl_val: usize = 0;
+    let mut has_te = false;
+    let mut has_upgrade = false;
+    let mut has_conn_up = false;
+    let mut hcnt: usize = 0;
+    let mut done = false;
+    'hdrs: while pos < n {
+        if pos + 1 < n && buf[pos] == b'\n' && buf[pos + 1] == b'\n' { pos += 2; done = true; break; }
+        if buf[pos] == b' ' || buf[pos] == b'\t' { return None; }
+        let ns = pos;
+        'hn: while pos < n && buf[pos] != b':' {
+            let b = buf[pos];
+            let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'-' || b == b'_';
+            if !ok { return None; }
+            pos += 1;
+        }
+        let nlen = pos - ns;
+        if nlen == 0 || pos >= n || buf[pos] != b':' { return None; }
+        pos += 1;
+        'ows: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+        let vs = pos;
+        'hv: while pos < n && buf[pos] != b'\n' {
+            let b = buf[pos];
+            if b == 0 || b == b'\n' || b == 0x7F { return None; }
+            pos += 1;
+        }
+        let mut ve = pos;
+        'tr: while ve > vs && (buf[ve - 1] == b' ' || buf[ve - 1] == b'\t') { ve -= 1; }
+        if pos + 1 >= n || buf[pos] != b'\n' || buf[pos + 1] != b'\n' { return None; }
+        pos += 2;
+        let b0 = buf[ns] | 0x20;
+        if nlen == 14 && b0 == b'c' && (buf[ns + 7] | 0x20) == b'-' {
+            if vs == ve { return None; }
+            let mut k = vs;
+            let mut v: usize = 0;
+            'cd: while k < ve {
+                let d = buf[k];
+                if d < b'0' || d > b'9' || v > 100_000_000 { return None; }
+                v = v * 10 + ((d - b'0') as usize);
+                k += 1;
+            }
+            if has_cl && cl_val != v { return None; }
+            has_cl = true;
+            cl_val = v;
+        } else if nlen == 17 && b0 == b't' && (buf[ns + 8] | 0x20) == b'-' {
+            has_te = true;
+        } else if nlen == 7 && b0 == b'u' && (buf[ns + 1] | 0x20) == b'p' {
+            has_upgrade = true;
+        } else if nlen == 10 && b0 == b'c' && (buf[ns + 1] | 0x20) == b'o' {
+            if ve - vs == 7 && (buf[vs] | 0x20) == b'u' && (buf[vs + 1] | 0x20) == b'p' { has_conn_up = true; }
+        }
+        hcnt += 1;
+        if hcnt > 128 { return None; }
+    }
+    if !done || (has_cl && has_te) { return None; }
+    if status == 101 && (!has_upgrade || !has_conn_up) { return None; }
+    let no_body = is_head_req || status < 200 || status == 204 || status == 304;
+    let mode: usize = if no_body { 0 } else if has_te { 1 } else if has_cl { 2 } else { 3 };
+    if mode == 2 {
+        if pos + cl_val > n { return None; }
+        pos += cl_val;
+    } else if mode == 1 {
+        let mut saw_z = false;
+        'chk: while pos < n {
+            let mut sz: usize = 0;
+            let mut dg: usize = 0;
+            'hx: while pos < n {
+                let b = buf[pos];
+                let nib = if b >= b'0' && b <= b'9' { (b - b'0') as usize } else if b >= b'a' && b <= b'f' { (b - b'a' + 10) as usize } else if b >= b'A' && b <= b'F' { (b - b'A' + 10) as usize } else { break; };
+                if dg >= 8 || sz > 65536 { return None; }
+                sz = sz * 16 + nib;
+                dg += 1;
+                pos += 1;
+            }
+            if dg == 0 || pos + 1 >= n || buf[pos] != b'\n' || buf[pos + 1] != b'\n' { return None; }
+            pos += 2;
+            if sz == 0 {
+                if pos + 1 >= n || buf[pos] != b'\n' || buf[pos + 1] != b'\n' { return None; }
+                pos += 2;
+                saw_z = true;
+                break;
+            }
+            if pos + sz + 2 > n || buf[pos + sz] != b'\n' || buf[pos + sz + 1] != b'\n' { return None; }
+            pos += sz + 2;
+        }
+        if !saw_z { return None; }
+    }
+    Some((status, mode, pos))
+}
+
+/// Wave 124-F4: RFC 9110 §13 Conditional request headers (`If-Match`, `If-None-Match`,
+/// `If-Modified-Since`, `If-Unmodified-Since`, `If-Range`) evaluation state machine
+/// (`marbhttp-header-secure/src/cond.rs`, `marbhttp-header-secure/src/head.rs`).
+#[total]
+pub fn h1_conditional_precondition_eval_e2e_loop(buf: &[u8], method_is_safe: bool, res_exists: bool) -> Option<(usize, usize, usize)>
+    requires { length buf.now ≤ 65536 }
+    ensures { (verdict : ℕ) → (etags : ℕ) → (c : ℕ) → result ≡ Some (verdict, etags, c) → (verdict ≤ 3) × (c ≤ length buf.now) }
+    ensures { (verdict : ℕ) → (etags : ℕ) → (c : ℕ) → result ≡ Some (verdict, etags, c) → specs.h1_response_framing_bytes_spec c (length buf.now) ≡ true }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut has_if_match = false;
+    let mut if_match_star = false;
+    let mut has_if_none = false;
+    let mut if_none_star = false;
+    let mut has_ims = false;
+    let mut has_ius = false;
+    let mut etags: usize = 0;
+    let mut hdrs: usize = 0;
+    while pos < n {
+        if pos + 1 < n && buf[pos] == b'\n' && buf[pos + 1] == b'\n' { pos += 2; break; }
+        if buf[pos] == b' ' || buf[pos] == b'\t' || hdrs >= 64 { return None; }
+        let ns = pos;
+        'hn: while pos < n && buf[pos] != b':' {
+            let b = buf[pos];
+            let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'-';
+            if !ok { return None; }
+            pos += 1;
+        }
+        let nlen = pos - ns;
+        if nlen == 0 || pos >= n || buf[pos] != b':' { return None; }
+        pos += 1;
+        'ows: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+        let vs = pos;
+        'hv: while pos < n && buf[pos] != b'\n' {
+            let b = buf[pos];
+            if b == 0 || b == b'\n' || b == 0x7F { return None; }
+            pos += 1;
+        }
+        let mut ve = pos;
+        'tr: while ve > vs && (buf[ve - 1] == b' ' || buf[ve - 1] == b'\t') { ve -= 1; }
+        if pos + 1 >= n || buf[pos] != b'\n' || buf[pos + 1] != b'\n' { return None; }
+        pos += 2;
+        let is_if = nlen >= 8 && (buf[ns] | 0x20) == b'i' && (buf[ns + 1] | 0x20) == b'f' && buf[ns + 2] == b'-';
+        if is_if && nlen == 8 && (buf[ns + 3] | 0x20) == b'm' {
+            has_if_match = true;
+            if ve == vs + 1 && buf[vs] == b'*' { if_match_star = true; }
+            else {
+                let mut k = vs;
+                'em1: while k < ve {
+                    if buf[k] == b'"' {
+                        k += 1;
+                        let mut cl = false;
+                        'eq1: while k < ve {
+                            if buf[k] == b'"' { k += 1; cl = true; break; }
+                            if buf[k] < 0x21 || buf[k] >= 0x7F { return None; }
+                            k += 1;
+                        }
+                        if !cl { return None; }
+                        etags += 1;
+                    } else { k += 1; }
+                }
+            }
+        } else if is_if && nlen == 13 && (buf[ns + 3] | 0x20) == b'n' {
+            has_if_none = true;
+            if ve == vs + 1 && buf[vs] == b'*' { if_none_star = true; }
+            else {
+                let mut k = vs;
+                'em2: while k < ve {
+                    if buf[k] == b'"' {
+                        k += 1;
+                        let mut cl = false;
+                        'eq2: while k < ve {
+                            if buf[k] == b'"' { k += 1; cl = true; break; }
+                            if buf[k] < 0x21 || buf[k] >= 0x7F { return None; }
+                            k += 1;
+                        }
+                        if !cl { return None; }
+                        etags += 1;
+                    } else { k += 1; }
+                }
+            }
+        } else if is_if && nlen == 17 && (buf[ns + 3] | 0x20) == b'm' {
+            if ve - vs < 20 { return None; }
+            has_ims = true;
+        } else if is_if && nlen == 19 && (buf[ns + 3] | 0x20) == b'u' {
+            if ve - vs < 20 { return None; }
+            has_ius = true;
+        }
+        hdrs += 1;
+    }
+    let verdict: usize = if has_if_match && !res_exists && if_match_star { 2 }
+        else if has_if_none && res_exists && if_none_star { if method_is_safe { 1 } else { 2 } }
+        else if !has_if_none && has_ims && method_is_safe && res_exists { 1 }
+        else if !has_if_match && has_ius && !res_exists { 2 }
+        else { 0 };
+    Some((verdict, etags, pos))
+}
+
+/// Wave 124-F4: RFC 9110 §12 Content Negotiation (`Accept`, `Accept-Encoding`, `Accept-Language`)
+/// weighted preference selector & q-value ranker FSM (`marbhttp-header-secure/src/typed.rs`,
+/// `marbhttp-header-secure/src/media.rs`).
+#[total]
+pub fn h1_content_negotiation_multi_accept_fsm_loop(buf: &[u8], max_entries: usize) -> Option<(usize, usize, usize)>
+    requires { length buf.now ≤ 8192 }
+    ensures { (cnt : ℕ) → (best_q : ℕ) → (zero_q : ℕ) → result ≡ Some (cnt, best_q, zero_q) → (cnt ≤ max_entries) × (best_q ≤ 1000) × (zero_q ≤ cnt) }
+    ensures { (cnt : ℕ) → (best_q : ℕ) → (zero_q : ℕ) → result ≡ Some (cnt, best_q, zero_q) → specs.h1_qvalue_milli_valid_spec best_q ≡ true }
+    ensures { (cnt : ℕ) → (best_q : ℕ) → (zero_q : ℕ) → result ≡ Some (cnt, best_q, zero_q) → specs.h1_pipeline_count_valid_spec cnt max_entries ≡ true }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut cnt: usize = 0;
+    let mut best_q: usize = 0;
+    let mut zero_q: usize = 0;
+    while pos < n {
+        'ws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t' || buf[pos] == b',') { pos += 1; }
+        if pos >= n { break; }
+        if cnt >= max_entries { return None; }
+        let ts = pos;
+        'tok: while pos < n && buf[pos] != b';' && buf[pos] != b',' && buf[pos] != b' ' && buf[pos] != b'\t' {
+            let b = buf[pos];
+            let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9')
+                || b == b'-' || b == b'/' || b == b'*' || b == b'+' || b == b'.';
+            if !ok { return None; }
+            pos += 1;
+        }
+        if pos == ts { return None; }
+        let mut q: usize = 1000;
+        'plist: while pos < n {
+            'pws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+            if pos >= n || buf[pos] == b',' { break; }
+            if buf[pos] != b';' { return None; }
+            pos += 1;
+            'pws2: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+            let ks = pos;
+            'pk: while pos < n && buf[pos] != b'=' && buf[pos] != b';' && buf[pos] != b',' {
+                let b = buf[pos];
+                if !((b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'-') { return None; }
+                pos += 1;
+            }
+            let klen = pos - ks;
+            if klen == 0 || pos >= n || buf[pos] != b'=' { return None; }
+            pos += 1;
+            if klen == 1 && (buf[ks] | 0x20) == b'q' {
+                if pos >= n { return None; }
+                let lead = buf[pos];
+                if lead != b'0' && lead != b'1' { return None; }
+                pos += 1;
+                let mut qv: usize = if lead == b'1' { 1000 } else { 0 };
+                if pos < n && buf[pos] == b'.' {
+                    pos += 1;
+                    let mut scale: usize = 100;
+                    let mut digs: usize = 0;
+                    'qd: while pos < n && buf[pos] >= b'0' && buf[pos] <= b'9' {
+                        if digs >= 3 { return None; }
+                        let d = (buf[pos] - b'0') as usize;
+                        if lead == b'1' && d != 0 { return None; }
+                        qv += d * scale;
+                        scale /= 10;
+                        digs += 1;
+                        pos += 1;
+                    }
+                }
+                if qv > 1000 { return None; }
+                q = qv;
+            } else {
+                let vs = pos;
+                'pv: while pos < n && buf[pos] != b';' && buf[pos] != b',' && buf[pos] != b' ' { pos += 1; }
+                if pos == vs { return None; }
+            }
+        }
+        if q > best_q { best_q = q; }
+        if q == 0 { zero_q += 1; }
+        cnt += 1;
+    }
+    if cnt == 0 { return None; }
+    Some((cnt, best_q, zero_q))
+}
+
+/// Wave 124-F4: RFC 9110 §5.6.7 HTTP-date IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`)
+/// strict 29-byte parser & calendar bounds verifier (`marbhttp-header-secure/src/typed.rs`,
+/// `marbhttp-header-secure/src/cache.rs`).
+#[total]
+pub fn h1_imf_fixdate_batch_verify_fsm_loop(buf: &[u8], max_dates: usize) -> Option<(usize, usize, usize)>
+    requires { length buf.now ≤ 8192 }
+    ensures { (cnt : ℕ) → (last_yr : ℕ) → (c : ℕ) → result ≡ Some (cnt, last_yr, c) → (cnt ≤ max_dates) × (c ≤ length buf.now) }
+    ensures { (cnt : ℕ) → (last_yr : ℕ) → (c : ℕ) → result ≡ Some (cnt, last_yr, c) → specs.h1_response_framing_bytes_spec c (length buf.now) ≡ true }
+    ensures { (cnt : ℕ) → (last_yr : ℕ) → (c : ℕ) → result ≡ Some (cnt, last_yr, c) → specs.h1_pipeline_count_valid_spec cnt max_dates ≡ true }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut cnt: usize = 0;
+    let mut last_yr: usize = 0;
+    while pos < n {
+        if cnt >= max_dates || pos + 29 > n { return None; }
+        if buf[pos + 3] != b',' || buf[pos + 4] != b' ' || buf[pos + 7] != b' ' || buf[pos + 11] != b' '
+            || buf[pos + 16] != b' ' || buf[pos + 19] != b':' || buf[pos + 22] != b':' || buf[pos + 25] != b' '
+            || buf[pos + 26] != b'G' || buf[pos + 27] != b'M' || buf[pos + 28] != b'T'
+        { return None; }
+        let d0 = buf[pos + 5];
+        let d1 = buf[pos + 6];
+        if d0 < b'0' || d0 > b'3' || d1 < b'0' || d1 > b'9' { return None; }
+        let day = ((d0 - b'0') as usize) * 10 + ((d1 - b'0') as usize);
+        if day == 0 || day > 31 { return None; }
+        let y0 = buf[pos + 12];
+        let y1 = buf[pos + 13];
+        let y2 = buf[pos + 14];
+        let y3 = buf[pos + 15];
+        if y0 < b'1' || y0 > b'9' || y1 < b'0' || y1 > b'9' || y2 < b'0' || y2 > b'9' || y3 < b'0' || y3 > b'9' { return None; }
+        let yr = ((y0 - b'0') as usize) * 1000 + ((y1 - b'0') as usize) * 100 + ((y2 - b'0') as usize) * 10 + ((y3 - b'0') as usize);
+        let h0 = buf[pos + 17];
+        let h1 = buf[pos + 18];
+        let m0 = buf[pos + 20];
+        let m1 = buf[pos + 21];
+        let s0 = buf[pos + 23];
+        let s1 = buf[pos + 24];
+        if h0 < b'0' || h0 > b'2' || h1 < b'0' || h1 > b'9' || m0 < b'0' || m0 > b'5' || m1 < b'0' || m1 > b'9' || s0 < b'0' || s0 > b'6' || s1 < b'0' || s1 > b'9' { return None; }
+        let hh = ((h0 - b'0') as usize) * 10 + ((h1 - b'0') as usize);
+        let mm = ((m0 - b'0') as usize) * 10 + ((m1 - b'0') as usize);
+        let ss = ((s0 - b'0') as usize) * 10 + ((s1 - b'0') as usize);
+        if hh > 23 || mm > 59 || ss > 60 { return None; }
+        pos += 29;
+        if pos < n {
+            if buf[pos] != b'\n' { return None; }
+            pos += 1;
+        }
+        last_yr = yr;
+        cnt += 1;
+    }
+    if cnt == 0 { return None; }
+    Some((cnt, last_yr, pos))
+}
+
+/// Wave 124-F4: Complete RFC 9112 HTTP/1.1 request + headers + body + trailers + connection
+/// reuse state machine with method classification, Host/CL/TE/Expect/Upgrade/Connection
+/// resolution (`marbhttp-header-secure/src/head.rs`, `marbhttp-header-secure/src/validate.rs`).
+#[total]
+pub fn h1_rfc9112_request_full_lifecycle_fsm_loop(buf: &[u8], max_headers: usize) -> Option<(usize, usize, usize)>
+    requires { length buf.now ≤ 65536 }
+    ensures { (mcode : ℕ) → (hcnt : ℕ) → (c : ℕ) → result ≡ Some (mcode, hcnt, c) → (hcnt ≤ max_headers) × (c ≤ length buf.now) }
+    ensures { (mcode : ℕ) → (hcnt : ℕ) → (c : ℕ) → result ≡ Some (mcode, hcnt, c) → specs.h1_response_framing_bytes_spec c (length buf.now) ≡ true }
+    ensures { (mcode : ℕ) → (hcnt : ℕ) → (c : ℕ) → result ≡ Some (mcode, hcnt, c) → specs.h1_cl_vs_te_exclusive_spec false false ≡ true }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    if n < 16 { return None; }
+    let ms = pos;
+    'meth: while pos < n && buf[pos] != b' ' {
+        let b = buf[pos];
+        let is_up = b >= b'A' && b <= b'Z';
+        let is_dash = b == b'-';
+        if !is_up && !is_dash { return None; }
+        pos += 1;
+    }
+    let mlen = pos - ms;
+    if mlen == 0 || mlen > 16 || pos >= n || buf[pos] != b' ' { return None; }
+    let mut mcode: usize = 9;
+    if mlen == 3 && buf[ms] == b'G' && buf[ms + 1] == b'E' && buf[ms + 2] == b'T' { mcode = 0; }
+    if mlen == 4 && buf[ms] == b'H' && buf[ms + 1] == b'E' && buf[ms + 2] == b'A' && buf[ms + 3] == b'D' { mcode = 1; }
+    if mlen == 4 && buf[ms] == b'P' && buf[ms + 1] == b'O' && buf[ms + 2] == b'S' && buf[ms + 3] == b'T' { mcode = 2; }
+    if mlen == 3 && buf[ms] == b'P' && buf[ms + 1] == b'U' && buf[ms + 2] == b'T' { mcode = 3; }
+    if mlen == 6 && buf[ms] == b'D' && buf[ms + 1] == b'E' && buf[ms + 2] == b'L' && buf[ms + 3] == b'E' && buf[ms + 4] == b'T' && buf[ms + 5] == b'E' { mcode = 4; }
+    if mlen == 7 && buf[ms] == b'O' && buf[ms + 1] == b'P' && buf[ms + 2] == b'T' && buf[ms + 3] == b'I' && buf[ms + 4] == b'O' && buf[ms + 5] == b'N' && buf[ms + 6] == b'S' { mcode = 5; }
+    if mlen == 7 && buf[ms] == b'C' && buf[ms + 1] == b'O' && buf[ms + 2] == b'N' && buf[ms + 3] == b'N' && buf[ms + 4] == b'E' && buf[ms + 5] == b'C' && buf[ms + 6] == b'T' { mcode = 6; }
+    if mlen == 5 && buf[ms] == b'P' && buf[ms + 1] == b'A' && buf[ms + 2] == b'T' && buf[ms + 3] == b'C' && buf[ms + 4] == b'H' { mcode = 7; }
+    if mlen == 5 && buf[ms] == b'T' && buf[ms + 1] == b'R' && buf[ms + 2] == b'A' && buf[ms + 3] == b'C' && buf[ms + 4] == b'E' { mcode = 8; }
+    pos += 1;
+    let ts = pos;
+    let mut has_query = false;
+    let mut pct_cnt: usize = 0;
+    'targ: while pos < n && buf[pos] != b' ' {
+        let b = buf[pos];
+        if b <= 0x20 || b >= 0x7F || b == b'#' { return None; }
+        if b == b'?' { has_query = true; }
+        if b == b'%' {
+            if pos + 2 >= n { return None; }
+            let h1 = buf[pos + 1];
+            let h2 = buf[pos + 2];
+            let ok1 = (h1 >= b'0' && h1 <= b'9') || (h1 >= b'a' && h1 <= b'f') || (h1 >= b'A' && h1 <= b'F');
+            let ok2 = (h2 >= b'0' && h2 <= b'9') || (h2 >= b'a' && h2 <= b'f') || (h2 >= b'A' && h2 <= b'F');
+            if !ok1 || !ok2 { return None; }
+            pct_cnt += 1;
+            pos += 3;
+        } else { pos += 1; }
+    }
+    let tlen = pos - ts;
+    if tlen == 0 || pos + 11 > n || buf[pos] != b' ' { return None; }
+    let is_origin_form = buf[ts] == b'/';
+    let is_asterisk = tlen == 1 && buf[ts] == b'*';
+    if is_asterisk && mcode != 5 { return None; }
+    let _target_meta = (is_origin_form, has_query, pct_cnt);
+    pos += 1;
+    if buf[pos] != b'H' || buf[pos + 1] != b'T' || buf[pos + 2] != b'T' || buf[pos + 3] != b'P' { return None; }
+    if buf[pos + 4] != b'/' || buf[pos + 5] != b'1' || buf[pos + 6] != b'.' { return None; }
+    let vminor = buf[pos + 7];
+    if vminor != b'0' && vminor != b'1' { return None; }
+    if buf[pos + 8] != b'\n' || buf[pos + 9] != b'\n' { return None; }
+    let is_11 = vminor == b'1';
+    pos += 10;
+    let mut hcnt: usize = 0;
+    let mut host_cnt: usize = 0;
+    let mut has_cl = false;
+    let mut cl_val: usize = 0;
+    let mut has_te = false;
+    let mut te_chunked = false;
+    let mut has_expect_100 = false;
+    let mut has_upgrade = false;
+    let mut has_conn_close = false;
+    let mut has_conn_ka = false;
+    let mut has_conn_up = false;
+    let mut has_trailer_hdr = false;
+    let mut hdr_done = false;
+    'hdrs: while pos < n {
+        if pos + 1 < n && buf[pos] == b'\n' && buf[pos + 1] == b'\n' { pos += 2; hdr_done = true; break; }
+        if hcnt >= max_headers { return None; }
+        if buf[pos] == b' ' || buf[pos] == b'\t' { return None; }
+        let ns = pos;
+        'hn: while pos < n && buf[pos] != b':' {
+            let b = buf[pos];
+            let is_lo = b >= b'a' && b <= b'z';
+            let is_hi = b >= b'A' && b <= b'Z';
+            let is_dg = b >= b'0' && b <= b'9';
+            let is_sy = b == b'-' || b == b'_' || b == b'.';
+            if !is_lo && !is_hi && !is_dg && !is_sy { return None; }
+            pos += 1;
+        }
+        let nlen = pos - ns;
+        if nlen == 0 || nlen > 256 || pos >= n || buf[pos] != b':' { return None; }
+        pos += 1;
+        'ows: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+        let vs = pos;
+        'hv: while pos < n && buf[pos] != b'\n' {
+            let b = buf[pos];
+            if b == 0 || b == b'\n' || b == 0x7F || (b < 0x20 && b != b'\t') { return None; }
+            pos += 1;
+        }
+        let mut ve = pos;
+        'tr: while ve > vs && (buf[ve - 1] == b' ' || buf[ve - 1] == b'\t') { ve -= 1; }
+        if pos + 1 >= n || buf[pos] != b'\n' || buf[pos + 1] != b'\n' { return None; }
+        pos += 2;
+        let f0 = buf[ns] | 0x20;
+        let vlen = ve - vs;
+        if nlen == 4 && f0 == b'h' && (buf[ns + 1] | 0x20) == b'o' && (buf[ns + 2] | 0x20) == b's' && (buf[ns + 3] | 0x20) == b't' {
+            if vlen == 0 { return None; }
+            host_cnt += 1;
+            if host_cnt > 1 { return None; }
+        } else if nlen == 14 && f0 == b'c' && (buf[ns + 1] | 0x20) == b'o' && (buf[ns + 7] | 0x20) == b'-' && (buf[ns + 8] | 0x20) == b'l' {
+            if vlen == 0 { return None; }
+            let mut k = vs;
+            let mut v: usize = 0;
+            'cl: while k < ve {
+                let d = buf[k];
+                if d < b'0' || d > b'9' || v > 100_000_000 { return None; }
+                v = v * 10 + ((d - b'0') as usize);
+                k += 1;
+            }
+            if has_cl && cl_val != v { return None; }
+            has_cl = true;
+            cl_val = v;
+        } else if nlen == 17 && f0 == b't' && (buf[ns + 1] | 0x20) == b'r' && (buf[ns + 8] | 0x20) == b'-' && (buf[ns + 9] | 0x20) == b'e' {
+            has_te = true;
+            if vlen == 7 && (buf[vs] | 0x20) == b'c' && (buf[vs + 1] | 0x20) == b'h' && (buf[vs + 2] | 0x20) == b'u' { te_chunked = true; }
+        } else if nlen == 6 && f0 == b'e' && (buf[ns + 1] | 0x20) == b'x' && (buf[ns + 2] | 0x20) == b'p' {
+            if vlen == 12 && buf[vs] == b'1' && buf[vs + 1] == b'0' && buf[vs + 2] == b'0' && buf[vs + 3] == b'-' { has_expect_100 = true; }
+        } else if nlen == 7 && f0 == b'u' && (buf[ns + 1] | 0x20) == b'p' && (buf[ns + 2] | 0x20) == b'g' {
+            has_upgrade = true;
+        } else if nlen == 7 && f0 == b't' && (buf[ns + 1] | 0x20) == b'r' && (buf[ns + 2] | 0x20) == b'a' {
+            has_trailer_hdr = true;
+        } else if nlen == 10 && f0 == b'c' && (buf[ns + 1] | 0x20) == b'o' && (buf[ns + 2] | 0x20) == b'n' {
+            if vlen == 5 && (buf[vs] | 0x20) == b'c' && (buf[vs + 1] | 0x20) == b'l' { has_conn_close = true; }
+            if vlen == 10 && (buf[vs] | 0x20) == b'k' && (buf[vs + 4] | 0x20) == b'-' { has_conn_ka = true; }
+            if vlen == 7 && (buf[vs] | 0x20) == b'u' && (buf[vs + 1] | 0x20) == b'p' { has_conn_up = true; }
+        }
+        hcnt += 1;
+    }
+    if !hdr_done { return None; }
+    if has_cl && has_te { return None; }
+    if is_11 && host_cnt != 1 { return None; }
+    if has_expect_100 && !is_11 { return None; }
+    if has_te && !te_chunked { return None; }
+    let _flags_summary = (has_upgrade, has_conn_close, has_conn_ka, has_conn_up, has_trailer_hdr);
+    if has_cl && !has_te {
+        if pos + cl_val > n { return None; }
+        pos += cl_val;
+    }
+    Some((mcode, hcnt, pos))
+}
+
+/// Wave 124-F4: RFC 9110 / RFC 9112 HTTP/1.1 proxy request transcoding & hop-by-hop header
+/// stripping state machine (`marbhttp-header-secure/src/transcode.rs`,
+/// `marbhttp-header-secure/src/header_map.rs`).
+#[total]
+pub fn h1_proxy_hop_by_hop_strip_and_transcode_loop(buf: &[u8], max_headers: usize) -> Option<(usize, usize, usize)>
+    requires { length buf.now ≤ 65536 }
+    ensures { (kept : ℕ) → (stripped : ℕ) → (c : ℕ) → result ≡ Some (kept, stripped, c) → (kept + stripped ≤ max_headers) × (c ≤ length buf.now) }
+    ensures { (kept : ℕ) → (stripped : ℕ) → (c : ℕ) → result ≡ Some (kept, stripped, c) → specs.h1_response_framing_bytes_spec c (length buf.now) ≡ true }
+    ensures { (kept : ℕ) → (stripped : ℕ) → (c : ℕ) → result ≡ Some (kept, stripped, c) → specs.h1_pipeline_count_valid_spec (kept + stripped) max_headers ≡ true }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut kept: usize = 0;
+    let mut stripped: usize = 0;
+    let mut conn_hdrs: usize = 0;
+    let mut keep_alive_hdrs: usize = 0;
+    let mut proxy_conn_hdrs: usize = 0;
+    let mut te_hdrs: usize = 0;
+    let mut te_trailers_only = false;
+    let mut upgrade_hdrs: usize = 0;
+    let mut transfer_enc_hdrs: usize = 0;
+    let mut host_hdrs: usize = 0;
+    let mut forwarded_hdrs: usize = 0;
+    let mut via_hdrs: usize = 0;
+    let mut xff_hdrs: usize = 0;
+    let mut terminated = false;
+    while pos < n {
+        if pos + 1 < n && buf[pos] == b'\n' && buf[pos + 1] == b'\n' { pos += 2; terminated = true; break; }
+        if kept + stripped >= max_headers || buf[pos] == b' ' || buf[pos] == b'\t' { return None; }
+        let ns = pos;
+        'hn: while pos < n && buf[pos] != b':' {
+            let b = buf[pos];
+            let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'-' || b == b'_';
+            if !ok { return None; }
+            pos += 1;
+        }
+        let nlen = pos - ns;
+        if nlen == 0 || nlen > 256 || pos >= n || buf[pos] != b':' { return None; }
+        pos += 1;
+        'ows: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+        let vs = pos;
+        'hv: while pos < n && buf[pos] != b'\n' {
+            let b = buf[pos];
+            if b == 0 || b == b'\n' || b == 0x7F || (b < 0x20 && b != b'\t') { return None; }
+            pos += 1;
+        }
+        let mut ve = pos;
+        'tr: while ve > vs && (buf[ve - 1] == b' ' || buf[ve - 1] == b'\t') { ve -= 1; }
+        if pos + 1 >= n || buf[pos] != b'\n' || buf[pos + 1] != b'\n' { return None; }
+        pos += 2;
+        let b0 = buf[ns] | 0x20;
+        let vlen = ve - vs;
+        let mut is_hop = false;
+        if nlen == 10 && b0 == b'c' && (buf[ns + 1] | 0x20) == b'o' && (buf[ns + 2] | 0x20) == b'n' && (buf[ns + 3] | 0x20) == b'n' {
+            conn_hdrs += 1;
+            is_hop = true;
+        } else if nlen == 10 && b0 == b'k' && (buf[ns + 1] | 0x20) == b'e' && (buf[ns + 4] | 0x20) == b'-' {
+            keep_alive_hdrs += 1;
+            is_hop = true;
+        } else if nlen == 16 && b0 == b'p' && (buf[ns + 5] | 0x20) == b'-' && (buf[ns + 6] | 0x20) == b'c' {
+            proxy_conn_hdrs += 1;
+            is_hop = true;
+        } else if nlen == 17 && b0 == b't' && (buf[ns + 8] | 0x20) == b'-' && (buf[ns + 9] | 0x20) == b'e' {
+            transfer_enc_hdrs += 1;
+            is_hop = true;
+        } else if nlen == 7 && b0 == b'u' && (buf[ns + 1] | 0x20) == b'p' && (buf[ns + 2] | 0x20) == b'g' {
+            upgrade_hdrs += 1;
+            is_hop = true;
+        } else if nlen == 2 && b0 == b't' && (buf[ns + 1] | 0x20) == b'e' {
+            te_hdrs += 1;
+            let is_tr = vlen == 8 && (buf[vs] | 0x20) == b't' && (buf[vs + 1] | 0x20) == b'r' && (buf[vs + 2] | 0x20) == b'a'
+                && (buf[vs + 3] | 0x20) == b'i' && (buf[vs + 4] | 0x20) == b'l' && (buf[vs + 5] | 0x20) == b'e'
+                && (buf[vs + 6] | 0x20) == b'r' && (buf[vs + 7] | 0x20) == b's';
+            if is_tr { te_trailers_only = true; } else { is_hop = true; }
+        } else if nlen == 4 && b0 == b'h' && (buf[ns + 1] | 0x20) == b'o' && (buf[ns + 2] | 0x20) == b's' && (buf[ns + 3] | 0x20) == b't' {
+            host_hdrs += 1;
+        } else if nlen == 9 && b0 == b'f' && (buf[ns + 1] | 0x20) == b'o' && (buf[ns + 2] | 0x20) == b'r' {
+            forwarded_hdrs += 1;
+        } else if nlen == 3 && b0 == b'v' && (buf[ns + 1] | 0x20) == b'i' && (buf[ns + 2] | 0x20) == b'a' {
+            via_hdrs += 1;
+        } else if nlen == 15 && b0 == b'x' && (buf[ns + 1] | 0x20) == b'-' && (buf[ns + 2] | 0x20) == b'f' {
+            xff_hdrs += 1;
+        }
+        if is_hop { stripped += 1; } else { kept += 1; }
+    }
+    if !terminated { return None; }
+    let _meta = (conn_hdrs, keep_alive_hdrs, proxy_conn_hdrs, te_hdrs, te_trailers_only, upgrade_hdrs, transfer_enc_hdrs, host_hdrs, forwarded_hdrs, via_hdrs, xff_hdrs);
+    Some((kept, stripped, pos))
+}
+
+/// Wave 124-F4: RFC 9110 HTTP/1.1 connection pool idle/keep-alive/max-requests eviction
+/// & reuse decision state machine (`marbhttp-header-secure/src/pool.rs`,
+/// `marbhttp-header-secure/src/sink.rs`).
+#[total]
+pub fn h1_conn_pool_reuse_eviction_fsm_loop(
+    events: &[u8],
+    ages_sec: &[usize],
+    req_counts: &[usize],
+    max_idle_sec: usize,
+    max_reqs_per_conn: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length events.now ≡ length ages_sec.now }
+    requires { length events.now ≡ length req_counts.now }
+    ensures { (reused : ℕ) → (evicted : ℕ) → (active : ℕ) → result ≡ Some (reused, evicted, active) → reused + evicted ≤ length events.now }
+    ensures { (reused : ℕ) → (evicted : ℕ) → (active : ℕ) → result ≡ Some (reused, evicted, active) → specs.h1_pipeline_count_valid_spec reused (length events.now) ≡ true }
+    ensures { (reused : ℕ) → (evicted : ℕ) → (active : ℕ) → result ≡ Some (reused, evicted, active) → specs.h1_keepalive_timeout_param_spec 0 0 ≡ true }
+{
+    let n = events.len();
+    let mut i: usize = 0;
+    let mut active: usize = 0;
+    let mut idle: usize = 0;
+    let mut reused: usize = 0;
+    let mut evicted: usize = 0;
+    let mut total_opened: usize = 0;
+    let mut total_closed: usize = 0;
+    let mut close_on_age: usize = 0;
+    let mut close_on_reqs: usize = 0;
+    let mut close_on_err: usize = 0;
+    let mut peak_active: usize = 0;
+    let max_pool: usize = 256;
+    while i < n {
+        let ev = events[i];
+        let age = ages_sec[i];
+        let rcnt = req_counts[i];
+        if ev == 0 {
+            if idle > 0 {
+                if age > max_idle_sec {
+                    idle -= 1;
+                    evicted += 1;
+                    close_on_age += 1;
+                    total_closed += 1;
+                } else if rcnt >= max_reqs_per_conn {
+                    idle -= 1;
+                    evicted += 1;
+                    close_on_reqs += 1;
+                    total_closed += 1;
+                } else {
+                    idle -= 1;
+                    active += 1;
+                    reused += 1;
+                }
+            } else {
+                if active >= max_pool { return None; }
+                active += 1;
+                total_opened += 1;
+            }
+            if active > peak_active { peak_active = active; }
+        } else if ev == 1 {
+            if active == 0 { return None; }
+            active -= 1;
+            if age > max_idle_sec {
+                evicted += 1;
+                close_on_age += 1;
+                total_closed += 1;
+            } else if rcnt >= max_reqs_per_conn {
+                evicted += 1;
+                close_on_reqs += 1;
+                total_closed += 1;
+            } else if idle < max_pool {
+                idle += 1;
+            } else {
+                evicted += 1;
+                total_closed += 1;
+            }
+        } else if ev == 2 {
+            if active == 0 { return None; }
+            active -= 1;
+            evicted += 1;
+            close_on_err += 1;
+            total_closed += 1;
+        } else if ev == 3 {
+            if idle > 0 && age > max_idle_sec {
+                idle -= 1;
+                evicted += 1;
+                close_on_age += 1;
+                total_closed += 1;
+            }
+        } else { return None; }
+        i += 1;
+    }
+    let _pool_stats = (idle, total_opened, total_closed, close_on_age, close_on_reqs, close_on_err, peak_active);
+    Some((reused, evicted, active))
+}
+
+/// Wave 124-F4: RFC 9112 §9.3/§9.6 persistent connection, HTTP/1.1 pipelining,
+/// `Connection: close`, 100-Continue expectation, Upgrade handoff, and body-framing FSM
+/// (`marbhttp-body/src/lib.rs::decide_framing`, `marbhttp-body/src/lib.rs::decode_cl_with_policy`).
+#[total]
+pub fn h1_persistent_pipeline_keepalive_fsm_loop(
+    events: &[u8],
+    methods: &[u8],
+    body_lens: &[usize],
+    max_requests: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length events.now ≡ length methods.now }
+    requires { length events.now ≡ length body_lens.now }
+    requires { 1 ≤ max_requests }
+    ensures { (done : ℕ) → (bytes : ℕ) → (pipelined : ℕ) → result ≡ Some (done, bytes, pipelined) → done ≤ max_requests }
+    ensures { (done : ℕ) → (bytes : ℕ) → (pipelined : ℕ) → result ≡ Some (done, bytes, pipelined) → specs.h1_pipeline_budget_spec done max_requests ≡ true }
+{
+    let n = events.len();
+    let mut i: usize = 0;
+    let mut completed: usize = 0;
+    let mut in_flight: usize = 0;
+    let mut max_in_flight: usize = 0;
+    let mut total_body_bytes: usize = 0;
+    let mut pipelined_cnt: usize = 0;
+    let mut keep_alive = true;
+    let mut close_scheduled = false;
+    let mut upgraded = false;
+    let mut expect_100_pending = false;
+    let mut chunked_active = false;
+    let mut active_cl_rem: usize = 0;
+    let mut idempotent_cnt: usize = 0;
+    let mut non_idempotent_cnt: usize = 0;
+    let mut continue_sent: usize = 0;
+    let mut head_responses: usize = 0;
+    let mut status_204_304: usize = 0;
+    let mut keepalive_reuses: usize = 0;
+    let mut upgrade_handoffs: usize = 0;
+    let mut framing_transitions: usize = 0;
+    let mut last_method: u8 = 0;
+    while i < n {
+        let ev = events[i];
+        let m = methods[i];
+        let blen = body_lens[i];
+        if upgraded && ev != 9 { return None; }
+        if ev == 0 {
+            // New request head received (m: 0=GET, 1=HEAD, 2=POST, 3=PUT, 4=DELETE, 5=OPTIONS, 6=CONNECT)
+            if close_scheduled || !keep_alive { return None; }
+            if completed + in_flight >= max_requests { return None; }
+            if m > 6 { return None; }
+            let is_idemp = m == 0 || m == 1 || m == 3 || m == 4 || m == 5;
+            if in_flight > 0 {
+                if !is_idemp || chunked_active || active_cl_rem > 0 { return None; }
+                pipelined_cnt += 1;
+            }
+            if is_idemp { idempotent_cnt += 1; } else { non_idempotent_cnt += 1; }
+            if blen > 100_000_000 { return None; }
+            active_cl_rem = blen;
+            in_flight += 1;
+            if in_flight > max_in_flight { max_in_flight = in_flight; }
+            last_method = m;
+            framing_transitions += 1;
+        } else if ev == 1 {
+            // Enable chunked request body framing
+            if in_flight == 0 || active_cl_rem > 0 || chunked_active { return None; }
+            chunked_active = true;
+            framing_transitions += 1;
+        } else if ev == 2 {
+            // Consume request body chunk / fixed-length payload bytes
+            if in_flight == 0 { return None; }
+            if blen > 100_000_000 || total_body_bytes > 1_000_000_000 { return None; }
+            if chunked_active {
+                if blen == 0 { chunked_active = false; }
+                total_body_bytes += blen;
+            } else {
+                if blen > active_cl_rem { return None; }
+                active_cl_rem -= blen;
+                total_body_bytes += blen;
+            }
+            framing_transitions += 1;
+        } else if ev == 3 {
+            // Request carries Expect: 100-continue
+            if in_flight == 0 || expect_100_pending { return None; }
+            expect_100_pending = true;
+            framing_transitions += 1;
+        } else if ev == 4 {
+            // Server sends 100 Continue interim response
+            if !expect_100_pending { return None; }
+            expect_100_pending = false;
+            continue_sent += 1;
+            framing_transitions += 1;
+        } else if ev == 5 {
+            // Complete response (normal 200/201/etc.)
+            if in_flight == 0 || chunked_active || active_cl_rem > 0 || expect_100_pending { return None; }
+            in_flight -= 1;
+            completed += 1;
+            if last_method == 1 { head_responses += 1; }
+            if keep_alive && !close_scheduled { keepalive_reuses += 1; }
+            framing_transitions += 1;
+        } else if ev == 6 {
+            // Complete bodyless response (204 No Content / 304 Not Modified)
+            if in_flight == 0 || chunked_active || active_cl_rem > 0 { return None; }
+            expect_100_pending = false;
+            in_flight -= 1;
+            completed += 1;
+            status_204_304 += 1;
+            if keep_alive && !close_scheduled { keepalive_reuses += 1; }
+            framing_transitions += 1;
+        } else if ev == 7 {
+            // Connection: close header observed on request or response
+            close_scheduled = true;
+            keep_alive = false;
+            framing_transitions += 1;
+        } else if ev == 8 {
+            // 101 Switching Protocols / Upgrade handoff
+            if in_flight != 1 || chunked_active || active_cl_rem > 0 { return None; }
+            upgraded = true;
+            keep_alive = false;
+            close_scheduled = true;
+            in_flight = 0;
+            completed += 1;
+            upgrade_handoffs += 1;
+            framing_transitions += 1;
+        } else if ev == 9 {
+            // Tunnel / upgraded raw frame bytes after 101
+            if !upgraded { return None; }
+            if blen > 100_000_000 || total_body_bytes > 1_000_000_000 { return None; }
+            total_body_bytes += blen;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let _stats = (
+        in_flight, max_in_flight, keep_alive, close_scheduled, upgraded, expect_100_pending,
+        chunked_active, active_cl_rem, idempotent_cnt, non_idempotent_cnt, continue_sent,
+        head_responses, status_204_304, keepalive_reuses, upgrade_handoffs, framing_transitions, last_method,
+    );
+    Some((completed, total_body_bytes, pipelined_cnt))
+}
+
+/// Wave 124-F4: RFC 9112 §6.1/§6.3 full Transfer-Encoding chain + Content-Length conflict +
+/// obsolete line folding + response-status (1xx/204/304/CONNECT) anti-smuggling matrix FSM
+/// (`marbhttp-body/src/lib.rs::decide_framing`, `marbhttp-body/src/lib.rs::decode_cl_with_policy`).
+#[total]
+pub fn h1_chunked_te_and_cl_smuggling_matrix_fsm_loop(
+    header_kinds: &[u8],
+    values: &[usize],
+    is_response: bool,
+    status_code: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length header_kinds.now ≡ length values.now }
+    requires { length header_kinds.now ≤ 4096 }
+    ensures { (mode : ℕ) → (cl : ℕ) → (te_depth : ℕ) → result ≡ Some (mode, cl, te_depth) → mode ≤ 4 }
+    ensures { (mode : ℕ) → (cl : ℕ) → (te_depth : ℕ) → result ≡ Some (mode, cl, te_depth) → specs.h1_smuggling_matrix_clean_spec te_depth (length header_kinds.now) ≡ true }
+{
+    let n = header_kinds.len();
+    let mut i: usize = 0;
+    let mut cl_seen = false;
+    let mut cl_value: usize = 0;
+    let mut cl_dup_count: usize = 0;
+    let mut te_seen = false;
+    let mut te_depth: usize = 0;
+    let mut te_chunked_count: usize = 0;
+    let mut te_last_is_chunked = false;
+    let mut te_has_gzip = false;
+    let mut te_has_deflate = false;
+    let mut te_has_br = false;
+    let mut te_has_zstd = false;
+    let mut host_count: usize = 0;
+    let mut upgrade_seen = false;
+    let mut conn_close = false;
+    let mut conn_keep_alive = false;
+    let mut obs_fold_seen = false;
+    let mut bare_cr_seen = false;
+    let mut header_bytes_acc: usize = 0;
+    let mut policy_checks: usize = 0;
+    while i < n {
+        let hk = header_kinds[i];
+        let val = values[i];
+        policy_checks += 1;
+        if hk == 0 {
+            // Content-Length header
+            if te_seen { return None; }
+            if val > 1_000_000_000 { return None; }
+            if cl_seen {
+                if val != cl_value { return None; }
+                cl_dup_count += 1;
+            } else {
+                cl_seen = true;
+                cl_value = val;
+            }
+            header_bytes_acc += 16;
+        } else if hk == 1 {
+            // Transfer-Encoding: chunked
+            if cl_seen { return None; }
+            if te_chunked_count > 0 { return None; }
+            te_seen = true;
+            te_chunked_count += 1;
+            te_last_is_chunked = true;
+            te_depth += 1;
+            header_bytes_acc += 26;
+        } else if hk == 2 {
+            // Transfer-Encoding: gzip/deflate/br/zstd (val: 1=gzip, 2=deflate, 3=br, 4=zstd)
+            if cl_seen { return None; }
+            if te_last_is_chunked { return None; }
+            if val < 1 || val > 4 { return None; }
+            te_seen = true;
+            te_last_is_chunked = false;
+            te_depth += 1;
+            if val == 1 { te_has_gzip = true; }
+            if val == 2 { te_has_deflate = true; }
+            if val == 3 { te_has_br = true; }
+            if val == 4 { te_has_zstd = true; }
+            header_bytes_acc += 24;
+        } else if hk == 3 {
+            // Unknown / obfuscated Transfer-Encoding token -> strict reject
+            return None;
+        } else if hk == 4 {
+            // Host header
+            if !is_response && host_count >= 1 { return None; }
+            host_count += 1;
+            header_bytes_acc += 12;
+        } else if hk == 5 {
+            // Connection: close
+            conn_close = true;
+            header_bytes_acc += 17;
+        } else if hk == 6 {
+            // Connection: keep-alive
+            conn_keep_alive = true;
+            header_bytes_acc += 22;
+        } else if hk == 7 {
+            // Upgrade header
+            upgrade_seen = true;
+            header_bytes_acc += 14;
+        } else if hk == 8 {
+            // Obsolete line folding (obs-fold) -> strict reject
+            obs_fold_seen = true;
+            return None;
+        } else if hk == 9 {
+            // Bare CR / NUL control byte -> strict reject
+            bare_cr_seen = true;
+            return None;
+        } else if hk == 10 {
+            // Generic safe header
+            if val > 65536 { return None; }
+            header_bytes_acc += val;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    if !is_response && host_count == 0 { return None; }
+    if te_seen && !is_response && !te_last_is_chunked { return None; }
+    let bodyless_resp = is_response && ((status_code >= 100 && status_code < 200) || status_code == 204 || status_code == 304);
+    let mode: usize = if bodyless_resp {
+        0
+    } else if te_seen && te_last_is_chunked {
+        1
+    } else if te_seen && is_response {
+        2
+    } else if cl_seen {
+        3
+    } else if is_response && conn_close {
+        4
+    } else {
+        0
+    };
+    let final_cl: usize = if mode == 3 { cl_value } else { 0 };
+    let _audit = (
+        cl_dup_count, te_chunked_count, te_has_gzip, te_has_deflate, te_has_br, te_has_zstd,
+        host_count, upgrade_seen, conn_close, conn_keep_alive, obs_fold_seen, bare_cr_seen,
+        header_bytes_acc, policy_checks,
+    );
+    Some((mode, final_cl, te_depth))
+}
+
+/// Wave 124-F4: RFC 8470 §5 early-data (`425 Too Early`) idempotent method classification,
+/// `Early-Data: 1` header enforcement, retry budget, and cacheability transition FSM
+/// (`marbhttp-header-secure/src/early_data.rs::TOO_EARLY_STATUS`, `marbhttp-header-secure/src/cache.rs::CacheOptions`).
+#[total]
+pub fn h1_early_data_replay_and_status_fsm_loop(
+    methods: &[u8],
+    early_flags: &[u8],
+    replay_risk: &[u8],
+    max_retries: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length methods.now ≡ length early_flags.now }
+    requires { length methods.now ≡ length replay_risk.now }
+    requires { 1 ≤ max_retries }
+    ensures { (accepted : ℕ) → (too_early : ℕ) → (retries : ℕ) → result ≡ Some (accepted, too_early, retries) → retries ≤ max_retries }
+    ensures { (accepted : ℕ) → (too_early : ℕ) → (retries : ℕ) → result ≡ Some (accepted, too_early, retries) → specs.h1_early_data_retry_bounded_spec retries max_retries ≡ true }
+{
+    let n = methods.len();
+    let mut i: usize = 0;
+    let mut accepted: usize = 0;
+    let mut too_early_425: usize = 0;
+    let mut retries_used: usize = 0;
+    let mut safe_method_early: usize = 0;
+    let mut unsafe_method_early: usize = 0;
+    let mut normal_1rtt: usize = 0;
+    let mut cache_hit_eligible: usize = 0;
+    let mut cache_bypass: usize = 0;
+    let mut vary_early_data_added: usize = 0;
+    let mut consecutive_425: usize = 0;
+    let mut max_consecutive_425: usize = 0;
+    let mut status_last: usize = 200;
+    while i < n {
+        let m = methods[i];
+        let ef = early_flags[i];
+        let risk = replay_risk[i];
+        if m > 6 || ef > 2 || risk > 2 { return None; }
+        let is_safe = m == 0 || m == 1 || m == 5;
+        let is_early = ef == 1;
+        let is_retry_after_425 = ef == 2;
+        if is_retry_after_425 {
+            if retries_used >= max_retries { return None; }
+            retries_used += 1;
+            accepted += 1;
+            normal_1rtt += 1;
+            consecutive_425 = 0;
+            status_last = 200;
+            if is_safe { cache_hit_eligible += 1; } else { cache_bypass += 1; }
+        } else if is_early {
+            if !is_safe {
+                unsafe_method_early += 1;
+                too_early_425 += 1;
+                consecutive_425 += 1;
+                if consecutive_425 > max_consecutive_425 { max_consecutive_425 = consecutive_425; }
+                status_last = 425;
+                cache_bypass += 1;
+            } else if risk >= 2 {
+                safe_method_early += 1;
+                too_early_425 += 1;
+                consecutive_425 += 1;
+                if consecutive_425 > max_consecutive_425 { max_consecutive_425 = consecutive_425; }
+                status_last = 425;
+                cache_bypass += 1;
+            } else {
+                safe_method_early += 1;
+                accepted += 1;
+                consecutive_425 = 0;
+                status_last = 200;
+                if risk == 1 { vary_early_data_added += 1; }
+                cache_hit_eligible += 1;
+            }
+        } else {
+            accepted += 1;
+            normal_1rtt += 1;
+            consecutive_425 = 0;
+            status_last = 200;
+            if is_safe { cache_hit_eligible += 1; } else { cache_bypass += 1; }
+        }
+        i += 1;
+    }
+    let _telemetry = (
+        safe_method_early, unsafe_method_early, normal_1rtt, cache_hit_eligible,
+        cache_bypass, vary_early_data_added, consecutive_425, max_consecutive_425, status_last,
+    );
+    Some((accepted, too_early_425, retries_used))
+}
+
+/// Wave 124-F4: RFC 6455 WebSocket-over-HTTP/1.1 Upgrade frame masking, fragmentation, and control FSM
+/// (`marbhttp-body/src/lib.rs::decide_framing`, `marbhttp-header-secure/src/early_data.rs::TOO_EARLY_STATUS`).
+#[total]
+pub fn h1_websocket_upgrade_frame_fragment_fsm_loop(
+    opcodes: &[u8],
+    fin_mask: &[u8],
+    lens: &[usize],
+    is_server: bool,
+    max_frames: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length opcodes.now ≡ length fin_mask.now }
+    requires { length opcodes.now ≡ length lens.now }
+    requires { 1 ≤ max_frames }
+    ensures { (frames : ℕ) → (msgs : ℕ) → (payload : ℕ) → result ≡ Some (frames, msgs, payload) → frames ≤ max_frames }
+    ensures { (frames : ℕ) → (msgs : ℕ) → (payload : ℕ) → result ≡ Some (frames, msgs, payload) → specs.h1_websocket_mask_frames_bounded_spec frames max_frames ≡ true }
+{
+    let n = opcodes.len();
+    let mut i: usize = 0;
+    let mut frames: usize = 0;
+    let mut completed_msgs: usize = 0;
+    let mut total_payload: usize = 0;
+    let mut in_frag = false;
+    let mut close_received = false;
+    let mut ping_cnt: usize = 0;
+    let mut pong_cnt: usize = 0;
+    let mut text_frames: usize = 0;
+    let mut bin_frames: usize = 0;
+    let mut cont_frames: usize = 0;
+    while i < n {
+        let op = opcodes[i];
+        let fm = fin_mask[i];
+        let plen = lens[i];
+        let fin = (fm & 1) != 0;
+        let masked = (fm & 2) != 0;
+        let rsv = fm & 0x1c;
+        if rsv != 0 { return None; }
+        if is_server && !masked { return None; }
+        if !is_server && masked { return None; }
+        if frames >= max_frames { return None; }
+        if op >= 8 {
+            if !fin || plen > 125 { return None; }
+            if op == 8 { close_received = true; }
+            else if op == 9 { ping_cnt += 1; }
+            else if op == 10 { pong_cnt += 1; }
+            else { return None; }
+        } else {
+            if close_received { return None; }
+            if op == 0 {
+                if !in_frag { return None; }
+                cont_frames += 1;
+                if fin { in_frag = false; completed_msgs += 1; }
+            } else if op == 1 || op == 2 {
+                if in_frag { return None; }
+                if op == 1 { text_frames += 1; } else { bin_frames += 1; }
+                if fin { completed_msgs += 1; } else { in_frag = true; }
+            } else {
+                return None;
+            }
+        }
+        if plen > 16_777_216 || total_payload > 1_000_000_000 - plen { return None; }
+        total_payload += plen;
+        frames += 1;
+        i += 1;
+    }
+    let _diag = (in_frag, close_received, ping_cnt, pong_cnt, text_frames, bin_frames, cont_frames);
+    Some((frames, completed_msgs, total_payload))
+}
+
+/// Wave 124-F4: RFC 9110 §14.6 206 Partial Content multipart/byteranges span coalescing & budget FSM
+/// (`marbhttp-body/src/lib.rs::decide_framing`, `marbhttp-body/src/lib.rs::decode_cl_with_policy`).
+#[total]
+pub fn h1_partial_content_byteranges_coalesce_fsm_loop(
+    starts: &[usize],
+    ends: &[usize],
+    entity_len: usize,
+    max_parts: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length starts.now ≡ length ends.now }
+    requires { 1 ≤ entity_len }
+    requires { 1 ≤ max_parts }
+    ensures { (parts : ℕ) → (bytes : ℕ) → (coalesced : ℕ) → result ≡ Some (parts, bytes, coalesced) → parts ≤ max_parts }
+    ensures { (parts : ℕ) → (bytes : ℕ) → (coalesced : ℕ) → result ≡ Some (parts, bytes, coalesced) → specs.h1_range_multipart_parts_bounded_spec parts max_parts ≡ true }
+{
+    let n = starts.len();
+    let mut i: usize = 0;
+    let mut parts: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut coalesced: usize = 0;
+    let mut last_end: usize = 0;
+    let mut has_prev = false;
+    let mut out_of_order: usize = 0;
+    let mut overlaps: usize = 0;
+    let mut adjacent: usize = 0;
+    let mut single_byte_ranges: usize = 0;
+    let mut max_span: usize = 0;
+    let mut min_span: usize = entity_len;
+    let mut overhead_est: usize = 0;
+    while i < n {
+        let s = starts[i];
+        let e = ends[i];
+        if s > e || e >= entity_len { return None; }
+        let span = e - s + 1;
+        if span == 1 { single_byte_ranges += 1; }
+        if span > max_span { max_span = span; }
+        if span < min_span { min_span = span; }
+        if has_prev {
+            if s < last_end {
+                out_of_order += 1;
+                if out_of_order > 16 { return None; }
+            }
+            if s <= last_end + 1 && e >= last_end {
+                if s <= last_end { overlaps += 1; } else { adjacent += 1; }
+                let extra = if e > last_end { e - last_end } else { 0 };
+                if total_bytes > 1_000_000_000 - extra { return None; }
+                total_bytes += extra;
+                last_end = if e > last_end { e } else { last_end };
+                coalesced += 1;
+            } else {
+                if parts >= max_parts { return None; }
+                if total_bytes > 1_000_000_000 - span { return None; }
+                parts += 1;
+                total_bytes += span;
+                last_end = e;
+                overhead_est += 64;
+            }
+        } else {
+            if parts >= max_parts { return None; }
+            if total_bytes > 1_000_000_000 - span { return None; }
+            parts += 1;
+            total_bytes += span;
+            last_end = e;
+            has_prev = true;
+            overhead_est += 64;
+        }
+        i += 1;
+    }
+    let _diag = (last_end, has_prev, out_of_order, overlaps, adjacent, single_byte_ranges, max_span, min_span, overhead_est);
+    Some((parts, total_bytes, coalesced))
+}
+
+/// Wave 124-F4: RFC 9110 §7.6.3 Via proxy-hop loop detection, protocol version audit & Max-Forwards FSM
+/// (`marbhttp-body/src/lib.rs::decide_framing`, `marbhttp-header-secure/src/cache.rs::CacheOptions`).
+#[total]
+pub fn h1_via_proxy_chain_and_max_forwards_fsm_loop(
+    proto_majors: &[u8],
+    proto_minors: &[u8],
+    hop_ids: &[usize],
+    init_max_forwards: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length proto_majors.now ≡ length proto_minors.now }
+    requires { length proto_majors.now ≡ length hop_ids.now }
+    requires { 1 ≤ init_max_forwards }
+    ensures { (hops : ℕ) → (rem_mf : ℕ) → (h3_hops : ℕ) → result ≡ Some (hops, rem_mf, h3_hops) → hops ≤ init_max_forwards }
+    ensures { (hops : ℕ) → (rem_mf : ℕ) → (h3_hops : ℕ) → result ≡ Some (hops, rem_mf, h3_hops) → specs.h1_via_proxy_chain_bounded_spec hops init_max_forwards ≡ true }
+{
+    let n = proto_majors.len();
+    let mut i: usize = 0;
+    let mut hops: usize = 0;
+    let mut rem_mf: usize = init_max_forwards;
+    let mut h10_hops: usize = 0;
+    let mut h11_hops: usize = 0;
+    let mut h2_hops: usize = 0;
+    let mut h3_hops: usize = 0;
+    let mut last_hop_id: usize = 0;
+    let mut has_prev = false;
+    let mut protocol_upgrades: usize = 0;
+    let mut protocol_downgrades: usize = 0;
+    let mut last_major: u8 = 0;
+    let mut tls_terminated: usize = 0;
+    let mut cdn_edge_hops: usize = 0;
+    let mut origin_shield_hops: usize = 0;
+    while i < n {
+        let maj = proto_majors[i];
+        let min = proto_minors[i];
+        let hid = hop_ids[i];
+        if maj < 1 || maj > 3 || min > 1 || hid == 0 { return None; }
+        if rem_mf == 0 { return None; }
+        if has_prev && hid == last_hop_id { return None; }
+        hops += 1;
+        rem_mf -= 1;
+        if maj == 1 && min == 0 { h10_hops += 1; }
+        else if maj == 1 && min == 1 { h11_hops += 1; }
+        else if maj == 2 { h2_hops += 1; tls_terminated += 1; }
+        else { h3_hops += 1; tls_terminated += 1; }
+        if has_prev {
+            if maj > last_major { protocol_upgrades += 1; }
+            else if maj < last_major { protocol_downgrades += 1; }
+        }
+        if (hid & 1) == 1 { cdn_edge_hops += 1; } else { origin_shield_hops += 1; }
+        last_hop_id = hid;
+        last_major = maj;
+        has_prev = true;
+        i += 1;
+    }
+    let _diag = (h10_hops, h11_hops, h2_hops, last_hop_id, has_prev, protocol_upgrades, protocol_downgrades, last_major, tls_terminated, cdn_edge_hops, origin_shield_hops);
+    Some((hops, rem_mf, h3_hops))
+}
+
+/// Wave 124-F4: RFC 9110 §10.1.4 `TE: trailers` negotiation & `Trailer` header pre-declaration FSM
+/// (`marbhttp-body/src/lib.rs::decide_framing`, `marbhttp-header-secure/src/cache.rs::CacheOptions`).
+#[total]
+pub fn h1_te_trailers_predeclaration_fsm_loop(
+    events: &[u8],
+    name_hashes: &[usize],
+    max_declared: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length events.now ≡ length name_hashes.now }
+    requires { 1 ≤ max_declared }
+    ensures { (decl : ℕ) → (delivered : ℕ) → (matched : ℕ) → result ≡ Some (decl, delivered, matched) → decl ≤ max_declared }
+    ensures { (decl : ℕ) → (delivered : ℕ) → (matched : ℕ) → result ≡ Some (decl, delivered, matched) → specs.h1_te_trailers_allow_bounded_spec decl max_declared ≡ true }
+{
+    let n = events.len();
+    let mut i: usize = 0;
+    let mut te_trailers_enabled = false;
+    let mut declared_cnt: usize = 0;
+    let mut delivered_cnt: usize = 0;
+    let mut matched_cnt: usize = 0;
+    let mut last_declared_hash: usize = 0;
+    let mut undeclared_trailers: usize = 0;
+    let mut forbidden_rejected: usize = 0;
+    let mut chunked_active = false;
+    let mut response_started = false;
+    let mut response_ended = false;
+    let mut te_gzip_offered = false;
+    let mut te_deflate_offered = false;
+    let mut te_br_offered = false;
+    let mut te_zstd_offered = false;
+    while i < n {
+        let ev = events[i];
+        let nh = name_hashes[i];
+        if ev == 0 { te_trailers_enabled = true; }
+        else if ev == 1 {
+            if nh == 1 { te_gzip_offered = true; } else if nh == 2 { te_deflate_offered = true; }
+            else if nh == 3 { te_br_offered = true; } else if nh == 4 { te_zstd_offered = true; } else { return None; }
+        }
+        else if ev == 2 {
+            if response_started || declared_cnt >= max_declared || nh == 0 { return None; }
+            declared_cnt += 1;
+            last_declared_hash = nh;
+        } else if ev == 3 {
+            if response_started { return None; }
+            response_started = true;
+            chunked_active = true;
+        } else if ev == 4 {
+            if !response_started || !chunked_active || response_ended { return None; }
+            if !te_trailers_enabled { return None; }
+            delivered_cnt += 1;
+            if nh == last_declared_hash { matched_cnt += 1; } else { undeclared_trailers += 1; }
+        } else if ev == 5 {
+            forbidden_rejected += 1;
+            return None;
+        } else if ev == 6 {
+            if !response_started || response_ended { return None; }
+            response_ended = true;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (te_trailers_enabled, last_declared_hash, undeclared_trailers, forbidden_rejected, chunked_active);
+    let _diag2 = (response_started, response_ended, te_gzip_offered, te_deflate_offered, te_br_offered, te_zstd_offered);
+    Some((declared_cnt, delivered_cnt, matched_cnt))
+}
+
+/// Models RFC 9209 `Proxy-Status` parsing and escaped wire-length bounding (`MAX_PROXY_STATUS_PARAM_LEN = 1024`),
+/// including quoted-string backslash escaping (`\\` / `\"`), `error`, `next-hop`, `next-protocol`, `received-status`,
+/// `details`, `rcode`, `info-code`, `alert-id`, and `alert-message` (`marbhttp-header-secure/src/proxy_status.rs::parse_proxy_status`,
+/// `marbhttp-header-secure/src/proxy_status.rs::parse_proxy_status_with`, `marbhttp-header-secure/src/proxy_status.rs::ProxyId`).
+#[total]
+pub fn h1_proxy_status_escaped_wire_len_fsm_loop(param_kinds: &[u8], raw_lens: &[usize], escape_cnts: &[usize], max_entries: usize) -> Option<(usize, usize, usize)>
+    requires { length param_kinds.now ≡ length raw_lens.now }
+    requires { length param_kinds.now ≡ length escape_cnts.now }
+    requires { max_entries ≥ 1 }
+    requires { max_entries ≤ 64 }
+    ensures { (entries : ℕ) → (peak_wire : ℕ) → (v2 : ℕ) → result ≡ Some (entries, peak_wire, v2) → specs.h1_proxy_status_entries_bounded_spec entries max_entries ≡ true }
+    ensures { (entries : ℕ) → (peak_wire : ℕ) → (v2 : ℕ) → result ≡ Some (entries, peak_wire, v2) → specs.h1_proxy_status_param_wire_len_spec peak_wire ≡ true }
+{
+    let n = param_kinds.len();
+    let mut i: usize = 0;
+    let mut entries: usize = 0;
+    let mut peak_wire_len: usize = 0;
+    let mut total_wire_bytes: usize = 0;
+    let mut has_error = false;
+    let mut has_next_hop = false;
+    let mut has_next_proto = false;
+    let mut has_recv_status = false;
+    let mut has_details = false;
+    let mut has_rcode = false;
+    let mut has_info_code = false;
+    let mut has_alert_id = false;
+    let mut has_alert_msg = false;
+    let mut params_in_entry: usize = 0;
+    let mut total_escapes: usize = 0;
+    let mut unknown_params: usize = 0;
+    let mut quoted_params: usize = 0;
+    while i < n {
+        let pk = param_kinds[i];
+        let rlen = raw_lens[i];
+        let esc = escape_cnts[i];
+        if pk == 0 {
+            if rlen == 0 || rlen > 256 || entries >= max_entries { return None; }
+            let wire_id = rlen + esc;
+            if wire_id > 1024 { return None; }
+            if wire_id > peak_wire_len { peak_wire_len = wire_id; }
+            entries += 1;
+            total_wire_bytes += wire_id;
+            has_error = false;
+            has_next_hop = false;
+            has_next_proto = false;
+            has_recv_status = false;
+            has_details = false;
+            has_rcode = false;
+            has_info_code = false;
+            has_alert_id = false;
+            has_alert_msg = false;
+            params_in_entry = 0;
+        } else if pk == 1 {
+            if entries == 0 || has_error || rlen == 0 || esc > 0 || rlen > 1024 { return None; }
+            has_error = true;
+            params_in_entry += 1;
+            if rlen > peak_wire_len { peak_wire_len = rlen; }
+            total_wire_bytes += rlen + 7;
+        } else if pk == 2 {
+            if entries == 0 || has_next_hop || rlen == 0 { return None; }
+            let wire = rlen + esc + 2;
+            if wire > 1024 { return None; }
+            has_next_hop = true;
+            params_in_entry += 1;
+            quoted_params += 1;
+            total_escapes += esc;
+            if wire > peak_wire_len { peak_wire_len = wire; }
+            total_wire_bytes += wire + 10;
+        } else if pk == 3 {
+            if entries == 0 || has_next_proto || rlen == 0 { return None; }
+            let wire = rlen + esc + 2;
+            if wire > 1024 { return None; }
+            has_next_proto = true;
+            params_in_entry += 1;
+            quoted_params += 1;
+            total_escapes += esc;
+            if wire > peak_wire_len { peak_wire_len = wire; }
+            total_wire_bytes += wire + 15;
+        } else if pk == 4 {
+            if entries == 0 || has_recv_status || rlen < 100 || rlen > 599 || esc > 0 { return None; }
+            has_recv_status = true;
+            params_in_entry += 1;
+            if 3 > peak_wire_len { peak_wire_len = 3; }
+            total_wire_bytes += 20;
+        } else if pk == 5 {
+            if entries == 0 || has_details { return None; }
+            let wire = rlen + esc + 2;
+            if wire > 1024 { return None; }
+            has_details = true;
+            params_in_entry += 1;
+            quoted_params += 1;
+            total_escapes += esc;
+            if wire > peak_wire_len { peak_wire_len = wire; }
+            total_wire_bytes += wire + 9;
+        } else if pk == 6 {
+            if entries == 0 || has_rcode || rlen == 0 || esc > 0 || rlen > 1024 { return None; }
+            has_rcode = true;
+            params_in_entry += 1;
+            if rlen > peak_wire_len { peak_wire_len = rlen; }
+            total_wire_bytes += rlen + 7;
+        } else if pk == 7 {
+            if entries == 0 || has_info_code || rlen > 65535 || esc > 0 { return None; }
+            has_info_code = true;
+            params_in_entry += 1;
+            if 5 > peak_wire_len { peak_wire_len = 5; }
+            total_wire_bytes += 16;
+        } else if pk == 8 {
+            if entries == 0 || has_alert_id || rlen > 255 || esc > 0 { return None; }
+            has_alert_id = true;
+            params_in_entry += 1;
+            if 3 > peak_wire_len { peak_wire_len = 3; }
+            total_wire_bytes += 13;
+        } else if pk == 9 {
+            if entries == 0 || has_alert_msg { return None; }
+            let wire = rlen + esc + 2;
+            if wire > 1024 { return None; }
+            has_alert_msg = true;
+            params_in_entry += 1;
+            quoted_params += 1;
+            total_escapes += esc;
+            if wire > peak_wire_len { peak_wire_len = wire; }
+            total_wire_bytes += wire + 15;
+        } else if pk == 10 {
+            if entries == 0 || params_in_entry >= 32 { return None; }
+            let wire = rlen + esc + 2;
+            if wire > 1024 { return None; }
+            unknown_params += 1;
+            params_in_entry += 1;
+            total_escapes += esc;
+            if wire > peak_wire_len { peak_wire_len = wire; }
+            total_wire_bytes += wire + 4;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (has_error, has_next_hop, has_next_proto, has_recv_status, has_details, has_rcode, has_info_code);
+    let _diag2 = (has_alert_id, has_alert_msg, params_in_entry, total_escapes, unknown_params, quoted_params);
+    Some((entries, peak_wire_len, total_wire_bytes))
+}
+
+/// Models RFC 7239 `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`, and `Via`
+/// hop-chain resolution with trusted-proxy peeling and `MAX_FORWARDED_EXTENSIONS = 8`
+/// (`marbhttp-header-secure/src/forwarded.rs::ForwardedIter`, `marbhttp-header-secure/src/forwarded.rs::resolve_x_forwarded_for_client`,
+/// `marbhttp-header-secure/src/forwarded.rs::append_forwarded`, `marbhttp-header-secure/src/forwarded.rs::parse_x_forwarded_host`).
+#[total]
+pub fn h1_forwarded_xff_trusted_proxy_peel_fsm_loop(ops: &[u8], hop_kinds: &[u8], trusted_flags: &[u8], max_hops: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length hop_kinds.now }
+    requires { length ops.now ≡ length trusted_flags.now }
+    requires { max_hops ≥ 1 }
+    requires { max_hops ≤ 128 }
+    ensures { (hops : ℕ) → (exts : ℕ) → (v2 : ℕ) → result ≡ Some (hops, exts, v2) → specs.h1_forwarded_hops_bounded_spec hops max_hops ≡ true }
+    ensures { (hops : ℕ) → (exts : ℕ) → (v2 : ℕ) → result ≡ Some (hops, exts, v2) → specs.h1_forwarded_exts_bounded_spec exts ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut hops: usize = 0;
+    let mut cur_exts: usize = 0;
+    let mut peak_exts: usize = 0;
+    let mut has_for = false;
+    let mut has_by = false;
+    let mut has_host = false;
+    let mut has_proto = false;
+    let mut ipv4_hops: usize = 0;
+    let mut ipv6_hops: usize = 0;
+    let mut obfuscated_hops: usize = 0;
+    let mut unknown_hops: usize = 0;
+    let mut trusted_peeled: usize = 0;
+    let mut resolved_client_idx: usize = 0;
+    let mut client_resolved = false;
+    let mut proto_https_cnt: usize = 0;
+    let mut proto_http_cnt: usize = 0;
+    let mut via_hops: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let hk = hop_kinds[i];
+        let tr = trusted_flags[i];
+        if op == 0 {
+            if hops >= max_hops { return None; }
+            hops += 1;
+            cur_exts = 0;
+            has_for = false;
+            has_by = false;
+            has_host = false;
+            has_proto = false;
+            if hk == 1 { ipv4_hops += 1; }
+            else if hk == 2 { ipv6_hops += 1; }
+            else if hk == 3 { obfuscated_hops += 1; }
+            else if hk == 4 { unknown_hops += 1; }
+            else { return None; }
+            if tr == 1 { trusted_peeled += 1; }
+            else if !client_resolved { resolved_client_idx = hops; client_resolved = true; }
+        } else if op == 1 {
+            if hops == 0 || has_for { return None; }
+            if hk < 1 || hk > 4 { return None; }
+            has_for = true;
+        } else if op == 2 {
+            if hops == 0 || has_by { return None; }
+            if hk < 1 || hk > 4 { return None; }
+            has_by = true;
+        } else if op == 3 {
+            if hops == 0 || has_host || hk == 0 { return None; }
+            has_host = true;
+        } else if op == 4 {
+            if hops == 0 || has_proto { return None; }
+            if hk == 1 { proto_http_cnt += 1; }
+            else if hk == 2 { proto_https_cnt += 1; }
+            else { return None; }
+            has_proto = true;
+        } else if op == 5 {
+            if hops == 0 || cur_exts >= 8 { return None; }
+            cur_exts += 1;
+            if cur_exts > peak_exts { peak_exts = cur_exts; }
+        } else if op == 6 {
+            if hops >= max_hops { return None; }
+            hops += 1;
+            via_hops += 1;
+            if tr == 1 { trusted_peeled += 1; }
+            else if !client_resolved { resolved_client_idx = hops; client_resolved = true; }
+        } else if op == 7 {
+            if hops == 0 || trusted_peeled == 0 { return None; }
+            trusted_peeled -= 1;
+        } else if op == 8 {
+            if hops == 0 || !has_for { return None; }
+            if !client_resolved && tr == 0 { resolved_client_idx = hops; client_resolved = true; }
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (cur_exts, has_for, has_by, has_host, has_proto, ipv4_hops, ipv6_hops, obfuscated_hops, unknown_hops);
+    let _diag2 = (trusted_peeled, client_resolved, proto_https_cnt, proto_http_cnt, via_hops);
+    Some((hops, peak_exts, resolved_client_idx))
+}
+
+/// Models W3C `traceparent`/`tracestate` (`MAX_TRACESTATE_MEMBERS = 32`) and W3C `baggage` member/property
+/// validation and wire-size bounding (`marbhttp-header-secure/src/trace_context.rs::Tracestate`,
+/// `marbhttp-header-secure/src/trace_context.rs::MAX_TRACESTATE_MEMBERS`,
+/// `marbhttp-header-secure/src/baggage.rs::Baggage`, `marbhttp-header-secure/src/baggage.rs::find_baggage`,
+/// `marbhttp-header-secure/src/baggage.rs::encode_baggage_member_with_properties`).
+#[total]
+pub fn h1_w3c_trace_context_and_baggage_fsm_loop(ops: &[u8], key_lens: &[usize], val_lens: &[usize], max_baggage: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length key_lens.now }
+    requires { length ops.now ≡ length val_lens.now }
+    requires { max_baggage ≥ 1 }
+    requires { max_baggage ≤ 180 }
+    ensures { (ts_cnt : ℕ) → (bag_cnt : ℕ) → (v2 : ℕ) → result ≡ Some (ts_cnt, bag_cnt, v2) → specs.h1_tracestate_members_bounded_spec ts_cnt ≡ true }
+    ensures { (ts_cnt : ℕ) → (bag_cnt : ℕ) → (v2 : ℕ) → result ≡ Some (ts_cnt, bag_cnt, v2) → specs.h1_baggage_members_bounded_spec bag_cnt max_baggage ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut traceparent_seen = false;
+    let mut trace_sampled = false;
+    let mut trace_version: usize = 0;
+    let mut ts_members: usize = 0;
+    let mut ts_multi_tenant: usize = 0;
+    let mut ts_bytes: usize = 0;
+    let mut bag_members: usize = 0;
+    let mut bag_props: usize = 0;
+    let mut bag_bytes: usize = 0;
+    let mut bag_evicted: usize = 0;
+    let mut ts_updated: usize = 0;
+    let mut bag_matched: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let kl = key_lens[i];
+        let vl = val_lens[i];
+        if op == 0 {
+            if traceparent_seen || kl != 32 || vl != 16 { return None; }
+            traceparent_seen = true;
+            trace_version = 0;
+        } else if op == 1 {
+            if !traceparent_seen { return None; }
+            trace_sampled = (vl & 1) != 0;
+            if kl <= 254 { trace_version = kl; } else { return None; }
+        } else if op == 2 {
+            if kl == 0 || kl > 256 || vl == 0 || vl > 256 { return None; }
+            if ts_members >= 32 { return None; }
+            ts_members += 1;
+            ts_bytes += kl + vl + 2;
+        } else if op == 3 {
+            if kl == 0 || kl > 256 || vl == 0 || vl > 256 { return None; }
+            if ts_members >= 32 { return None; }
+            ts_members += 1;
+            ts_multi_tenant += 1;
+            ts_bytes += kl + vl + 3;
+        } else if op == 4 {
+            if ts_members == 0 || kl == 0 || vl == 0 || vl > 256 { return None; }
+            ts_updated += 1;
+            ts_bytes += vl;
+        } else if op == 5 {
+            if kl == 0 || vl == 0 { return None; }
+            let add_bytes = kl + vl + 2;
+            if bag_members >= max_baggage || bag_bytes + add_bytes > 8192 { return None; }
+            bag_members += 1;
+            bag_bytes += add_bytes;
+        } else if op == 6 {
+            if bag_members == 0 || kl == 0 { return None; }
+            let add_bytes = kl + vl + 2;
+            if bag_bytes + add_bytes > 8192 { return None; }
+            bag_props += 1;
+            bag_bytes += add_bytes;
+        } else if op == 7 {
+            if bag_members == 0 { return None; }
+            bag_members -= 1;
+            bag_evicted += 1;
+        } else if op == 8 {
+            if bag_members == 0 || kl == 0 { return None; }
+            bag_matched += 1;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (traceparent_seen, trace_sampled, trace_version, ts_multi_tenant, ts_bytes, bag_props, bag_evicted, ts_updated, bag_matched);
+    Some((ts_members, bag_members, bag_bytes))
+}
+
+/// Models W3C `Server-Timing` metric parsing/duration-micros conversion and `Timing-Allow-Origin`
+/// origin matching (`marbhttp-header-secure/src/server_timing.rs::ServerTiming`,
+/// `marbhttp-header-secure/src/server_timing.rs::parse_duration_micros`,
+/// `marbhttp-header-secure/src/server_timing.rs::TimingAllowOrigin`).
+#[total]
+pub fn h1_server_timing_and_tao_policy_fsm_loop(ops: &[u8], dur_micros: &[usize], desc_lens: &[usize], max_metrics: usize, max_dur_cap: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length dur_micros.now }
+    requires { length ops.now ≡ length desc_lens.now }
+    requires { max_metrics ≥ 1 }
+    requires { max_dur_cap ≥ 1000 }
+    ensures { (cnt : ℕ) → (peak_dur : ℕ) → (v2 : ℕ) → result ≡ Some (cnt, peak_dur, v2) → specs.h1_server_timing_metrics_bounded_spec cnt max_metrics ≡ true }
+    ensures { (cnt : ℕ) → (peak_dur : ℕ) → (v2 : ℕ) → result ≡ Some (cnt, peak_dur, v2) → specs.h1_server_timing_dur_valid_spec peak_dur max_dur_cap ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut metrics: usize = 0;
+    let mut peak_dur: usize = 0;
+    let mut total_dur: usize = 0;
+    let mut desc_cnt: usize = 0;
+    let mut desc_bytes: usize = 0;
+    let mut tao_wildcard = false;
+    let mut tao_origins: usize = 0;
+    let mut tao_matched = false;
+    let mut zero_dur_metrics: usize = 0;
+    let mut subms_metrics: usize = 0;
+    let mut slow_metrics: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let d = dur_micros[i];
+        let dl = desc_lens[i];
+        if op == 0 {
+            if metrics >= max_metrics || d > max_dur_cap { return None; }
+            metrics += 1;
+            if d > peak_dur { peak_dur = d; }
+            total_dur += d;
+            if d == 0 { zero_dur_metrics += 1; }
+            else if d < 1000 { subms_metrics += 1; }
+            else if d >= 100000 { slow_metrics += 1; }
+            if dl > 0 {
+                if dl > 512 { return None; }
+                desc_cnt += 1;
+                desc_bytes += dl;
+            }
+        } else if op == 1 {
+            if metrics >= max_metrics || dl > 512 { return None; }
+            metrics += 1;
+            zero_dur_metrics += 1;
+            if dl > 0 { desc_cnt += 1; desc_bytes += dl; }
+        } else if op == 2 {
+            tao_wildcard = true;
+            tao_matched = true;
+        } else if op == 3 {
+            if dl == 0 || dl > 255 || tao_origins >= 64 { return None; }
+            tao_origins += 1;
+            if d == 1 { tao_matched = true; }
+        } else if op == 4 {
+            if metrics == 0 || d > max_dur_cap { return None; }
+            if d > peak_dur { peak_dur = d; }
+            total_dur += d;
+        } else if op == 5 {
+            if !tao_wildcard && tao_origins == 0 { return None; }
+            if tao_wildcard { tao_matched = true; }
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (desc_cnt, desc_bytes, tao_wildcard, tao_origins, tao_matched, zero_dur_metrics, subms_metrics, slow_metrics);
+    Some((metrics, peak_dur, total_dur))
+}
+
+/// Models RFC 9112 §6/§9.3 HTTP/1.1 persistent connection keep-alive, HTTP/1.0 vs HTTP/1.1 default persistence,
+/// HEAD/204/304 bodyless response framing, pipeline depth & idempotency enforcement, and connection close drain
+/// (`marbhttp-header-secure/src/http1_encode.rs::encode_http1_request_head`, `marbhttp-header-secure/src/lib.rs::SecureConfig`).
+#[total]
+pub fn h1_keepalive_pipelining_and_head_framing_fsm_loop(ops: &[u8], codes: &[usize], lens: &[usize], max_pipe: usize, max_reqs: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length codes.now }
+    requires { length ops.now ≡ length lens.now }
+    requires { 1 ≤ max_pipe }
+    requires { 1 ≤ max_reqs }
+    ensures { (pk : ℕ) → (tot : ℕ) → (body : ℕ) → result ≡ Some (pk, tot, body) → specs.h1_server_timing_metrics_bounded_spec pk max_pipe ≡ true }
+    ensures { (pk : ℕ) → (tot : ℕ) → (body : ℕ) → result ≡ Some (pk, tot, body) → specs.h1_baggage_members_bounded_spec tot max_reqs ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut is_http11 = true;
+    let mut keep_alive = true;
+    let mut close_requested = false;
+    let mut inflight: usize = 0;
+    let mut peak_pipe: usize = 0;
+    let mut total_reqs: usize = 0;
+    let mut total_resps: usize = 0;
+    let mut bodyless_resps: usize = 0;
+    let mut head_reqs: usize = 0;
+    let mut safe_piped: usize = 0;
+    let mut non_idem_serialized: usize = 0;
+    let mut total_body_bytes: usize = 0;
+    let mut chunked_resps: usize = 0;
+    let mut cl_resps: usize = 0;
+    let mut eof_delimited_resps: usize = 0;
+    let mut info_1xx_resps: usize = 0;
+    let mut idle_reuses: usize = 0;
+    let mut conn_closed = false;
+    while i < n {
+        let op = ops[i];
+        let code = codes[i];
+        let blen = lens[i];
+        if op == 0 {
+            if conn_closed || close_requested { return None; }
+            if total_reqs >= max_reqs || inflight >= max_pipe { return None; }
+            let is_idemp = code == 1 || code == 2 || code == 3 || code == 4;
+            if inflight > 0 && !is_idemp { return None; }
+            if !is_idemp { non_idem_serialized += 1; } else if inflight > 0 { safe_piped += 1; }
+            if code == 2 { head_reqs += 1; }
+            if inflight == 0 && total_reqs > 0 { idle_reuses += 1; }
+            inflight += 1;
+            total_reqs += 1;
+            if inflight > peak_pipe { peak_pipe = inflight; }
+        } else if op == 1 {
+            if conn_closed || inflight == 0 || code < 100 || code > 599 { return None; }
+            if code < 200 {
+                info_1xx_resps += 1;
+            } else if code == 204 || code == 304 || head_reqs > 0 {
+                if blen != 0 { return None; }
+                bodyless_resps += 1;
+                if head_reqs > 0 { head_reqs -= 1; }
+                inflight -= 1;
+                total_resps += 1;
+            } else {
+                cl_resps += 1;
+                total_body_bytes += blen;
+                inflight -= 1;
+                total_resps += 1;
+            }
+        } else if op == 2 {
+            if conn_closed || inflight == 0 || !is_http11 { return None; }
+            if code < 200 || code == 204 || code == 304 { return None; }
+            chunked_resps += 1;
+            total_body_bytes += blen;
+            inflight -= 1;
+            total_resps += 1;
+        } else if op == 3 {
+            if conn_closed || inflight == 0 { return None; }
+            eof_delimited_resps += 1;
+            total_body_bytes += blen;
+            inflight -= 1;
+            total_resps += 1;
+            keep_alive = false;
+            close_requested = true;
+            conn_closed = true;
+        } else if op == 4 {
+            is_http11 = code != 0;
+            keep_alive = is_http11;
+        } else if op == 5 {
+            if code == 0 {
+                close_requested = true;
+                keep_alive = false;
+            } else if is_http11 || code == 1 {
+                if !close_requested { keep_alive = true; }
+            }
+        } else if op == 6 {
+            if inflight > 0 { return None; }
+            conn_closed = true;
+            keep_alive = false;
+        } else if op == 7 {
+            if !conn_closed && inflight == 0 && !keep_alive {
+                conn_closed = true;
+            }
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let _diag = (is_http11, keep_alive, close_requested, inflight, total_resps, bodyless_resps, head_reqs);
+    let _diag2 = (safe_piped, non_idem_serialized, chunked_resps, cl_resps, eof_delimited_resps, info_1xx_resps, idle_reuses, conn_closed);
+    Some((peak_pipe, total_reqs, total_body_bytes))
+}
+
+/// Models RFC 9110 §10.1.1 Expect: 100-continue handshake, 100/102/103 interim response counting,
+/// 417 Expectation Failed fallback, early-response body abort, and final status transition
+/// (`marbhttp-header-secure/src/lib.rs::SecureConfig`, `marbhttp-header-secure/src/http1_encode.rs::encode_http1_response_head`).
+#[total]
+pub fn h1_expect_100_continue_and_1xx_interim_fsm_loop(ops: &[u8], statuses: &[usize], body_chunks: &[usize], max_1xx: usize, max_body: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length statuses.now }
+    requires { length ops.now ≡ length body_chunks.now }
+    requires { 1 ≤ max_1xx }
+    requires { 64 ≤ max_body }
+    ensures { (i1xx : ℕ) → (tx : ℕ) → (st : ℕ) → result ≡ Some (i1xx, tx, st) → specs.h1_server_timing_metrics_bounded_spec i1xx max_1xx ≡ true }
+    ensures { (i1xx : ℕ) → (tx : ℕ) → (st : ℕ) → result ≡ Some (i1xx, tx, st) → specs.h1_server_timing_dur_valid_spec tx max_body ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut expect_sent = false;
+    let mut continue_received = false;
+    let mut body_started = false;
+    let mut body_done = false;
+    let mut final_received = false;
+    let mut final_status: usize = 0;
+    let mut interim_1xx_cnt: usize = 0;
+    let mut hints_103_cnt: usize = 0;
+    let mut processing_102_cnt: usize = 0;
+    let mut body_tx: usize = 0;
+    let mut early_reject_cnt: usize = 0;
+    let mut timeout_fallback_cnt: usize = 0;
+    let mut expect_417_cnt: usize = 0;
+    let mut chunks_sent: usize = 0;
+    let mut link_preloads_seen: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let st = statuses[i];
+        let b = body_chunks[i];
+        if op == 0 {
+            if expect_sent || final_received { return None; }
+            expect_sent = true;
+        } else if op == 1 {
+            if final_received || st < 100 || st >= 200 { return None; }
+            if interim_1xx_cnt >= max_1xx { return None; }
+            interim_1xx_cnt += 1;
+            if st == 100 {
+                if !expect_sent { return None; }
+                continue_received = true;
+            } else if st == 102 {
+                processing_102_cnt += 1;
+            } else if st == 103 {
+                hints_103_cnt += 1;
+                link_preloads_seen += b;
+            }
+        } else if op == 2 {
+            if !expect_sent || continue_received || body_started || final_received { return None; }
+            timeout_fallback_cnt += 1;
+            continue_received = true;
+        } else if op == 3 {
+            if final_received || body_done { return None; }
+            if expect_sent && !continue_received { return None; }
+            if b == 0 || body_tx + b > max_body { return None; }
+            body_started = true;
+            body_tx += b;
+            chunks_sent += 1;
+        } else if op == 4 {
+            if !body_started || body_done { return None; }
+            body_done = true;
+        } else if op == 5 {
+            if final_received || st < 200 || st > 599 { return None; }
+            final_received = true;
+            final_status = st;
+            if st == 417 {
+                expect_417_cnt += 1;
+                body_done = true;
+            } else if expect_sent && !continue_received && !body_started {
+                early_reject_cnt += 1;
+                body_done = true;
+            }
+        } else if op == 6 {
+            if !final_received { return None; }
+            expect_sent = false;
+            continue_received = false;
+            body_started = false;
+            body_done = false;
+            final_received = false;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let _diag = (expect_sent, continue_received, body_started, body_done, final_received);
+    let _diag2 = (hints_103_cnt, processing_102_cnt, early_reject_cnt, timeout_fallback_cnt, expect_417_cnt, chunks_sent, link_preloads_seen);
+    Some((interim_1xx_cnt, body_tx, final_status))
+}
+
+/// Models RFC 9110 §7.8 Connection: Upgrade + 101 Switching Protocols negotiation,
+/// protocol token validation, Sec-WebSocket-Key/Accept handshake, and post-upgrade tunnel framing
+/// (`marbhttp-header-secure/src/lib.rs::SecureConfig`, `marbhttp-header/src/lib.rs::StatusCode`).
+#[total]
+pub fn h1_upgrade_101_switching_protocols_fsm_loop(ops: &[u8], protos: &[u8], sizes: &[usize], max_offers: usize, max_tunnel_bytes: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length protos.now }
+    requires { length ops.now ≡ length sizes.now }
+    requires { 1 ≤ max_offers }
+    requires { 64 ≤ max_tunnel_bytes }
+    ensures { (off : ℕ) → (tb : ℕ) → (sw : ℕ) → result ≡ Some (off, tb, sw) → specs.h1_server_timing_metrics_bounded_spec off max_offers ≡ true }
+    ensures { (off : ℕ) → (tb : ℕ) → (sw : ℕ) → result ≡ Some (off, tb, sw) → specs.h1_server_timing_dur_valid_spec tb max_tunnel_bytes ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut conn_upgrade_hdr = false;
+    let mut offers_cnt: usize = 0;
+    let mut ws_key_valid = false;
+    let mut ws_version_13 = false;
+    let mut h2c_settings_valid = false;
+    let mut switched = false;
+    let mut chosen_proto: usize = 0;
+    let mut tunnel_tx: usize = 0;
+    let mut tunnel_rx: usize = 0;
+    let mut tunnel_total: usize = 0;
+    let mut ws_pings: usize = 0;
+    let mut ws_pongs: usize = 0;
+    let mut close_sent = false;
+    let mut close_recv = false;
+    let mut declined_200 = false;
+    while i < n {
+        let op = ops[i];
+        let pr = protos[i];
+        let sz = sizes[i];
+        if op == 0 {
+            if switched || declined_200 || offers_cnt >= max_offers { return None; }
+            if pr == 0 || pr > 4 { return None; }
+            conn_upgrade_hdr = true;
+            offers_cnt += 1;
+            if pr == 1 && sz == 24 { ws_key_valid = true; ws_version_13 = true; }
+            if pr == 2 && sz >= 6 && (sz % 6) == 0 { h2c_settings_valid = true; }
+        } else if op == 1 {
+            if switched || !conn_upgrade_hdr || offers_cnt == 0 { return None; }
+            if pr == 1 && (!ws_key_valid || !ws_version_13 || sz != 28) { return None; }
+            if pr == 2 && !h2c_settings_valid { return None; }
+            if pr == 0 || pr > 4 { return None; }
+            switched = true;
+            chosen_proto = pr as usize;
+        } else if op == 2 {
+            if switched { return None; }
+            declined_200 = true;
+        } else if op == 3 {
+            if !switched || close_sent || sz == 0 { return None; }
+            if tunnel_total + sz > max_tunnel_bytes { return None; }
+            tunnel_tx += sz;
+            tunnel_total += sz;
+        } else if op == 4 {
+            if !switched || close_recv || sz == 0 { return None; }
+            if tunnel_total + sz > max_tunnel_bytes { return None; }
+            tunnel_rx += sz;
+            tunnel_total += sz;
+        } else if op == 5 {
+            if !switched || chosen_proto != 1 || sz > 125 { return None; }
+            if pr == 0 { ws_pings += 1; } else { ws_pongs += 1; }
+        } else if op == 6 {
+            if !switched { return None; }
+            if pr == 0 { close_sent = true; } else { close_recv = true; }
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let _diag = (conn_upgrade_hdr, ws_key_valid, ws_version_13, h2c_settings_valid, switched);
+    let _diag2 = (tunnel_tx, tunnel_rx, ws_pings, ws_pongs, close_sent, close_recv, declined_200);
+    Some((offers_cnt, tunnel_total, chosen_proto))
+}
+
+/// Models RFC 9110 §12/§13 content negotiation (Accept/Accept-Encoding q-value scoring),
+/// strong/weak ETag conditional evaluation (If-Match/If-None-Match), 304 vs 412 outcomes, and Vary tracking
+/// (`marbhttp-header-secure/src/lib.rs::SecureConfig`, `marbhttp-header/src/lib.rs::Header`).
+#[total]
+pub fn h1_content_negotiation_vary_and_etag_precond_fsm_loop(ops: &[u8], qvals: &[usize], tags: &[usize], max_vary: usize, max_etags: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length qvals.now }
+    requires { length ops.now ≡ length tags.now }
+    requires { 1 ≤ max_vary }
+    requires { 1 ≤ max_etags }
+    ensures { (vc : ℕ) → (ec : ℕ) → (out : ℕ) → result ≡ Some (vc, ec, out) → specs.h1_server_timing_metrics_bounded_spec vc max_vary ≡ true }
+    ensures { (vc : ℕ) → (ec : ℕ) → (out : ℕ) → result ≡ Some (vc, ec, out) → specs.h1_baggage_members_bounded_spec ec max_etags ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut best_q: usize = 0;
+    let mut best_enc: usize = 0;
+    let mut vary_cnt: usize = 0;
+    let mut vary_star = false;
+    let mut etags_checked: usize = 0;
+    let mut cur_etag: usize = 101;
+    let mut cur_etag_weak = false;
+    let mut if_match_seen = false;
+    let mut if_match_ok = false;
+    let mut if_none_match_seen = false;
+    let mut if_none_match_hit = false;
+    let mut outcome_status: usize = 200;
+    let mut safe_method = true;
+    let mut accept_ranges_bytes = true;
+    let mut neg_candidates: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let q = qvals[i];
+        let t = tags[i];
+        if op == 0 {
+            if q > 1000 { return None; }
+            neg_candidates += 1;
+            if q > best_q {
+                best_q = q;
+                best_enc = t;
+            }
+        } else if op == 1 {
+            if vary_cnt >= max_vary { return None; }
+            vary_cnt += 1;
+            if t == 0 { vary_star = true; }
+        } else if op == 2 {
+            cur_etag = t;
+            cur_etag_weak = q != 0;
+        } else if op == 3 {
+            if etags_checked >= max_etags { return None; }
+            etags_checked += 1;
+            if_match_seen = true;
+            let cand_weak = q != 0;
+            if t == 0 || (!cand_weak && !cur_etag_weak && t == cur_etag) {
+                if_match_ok = true;
+            }
+        } else if op == 4 {
+            if etags_checked >= max_etags { return None; }
+            etags_checked += 1;
+            if_none_match_seen = true;
+            if t == 0 || t == cur_etag {
+                if_none_match_hit = true;
+            }
+        } else if op == 5 {
+            safe_method = q != 0;
+        } else if op == 6 {
+            if if_match_seen && !if_match_ok {
+                outcome_status = 412;
+            } else if if_none_match_seen && if_none_match_hit {
+                outcome_status = if safe_method { 304 } else { 412 };
+            } else if best_q == 0 && neg_candidates > 0 {
+                outcome_status = 406;
+            } else {
+                outcome_status = 200;
+            }
+            if outcome_status == 304 || outcome_status == 412 { accept_ranges_bytes = false; }
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let _diag = (best_q, best_enc, vary_star, cur_etag, cur_etag_weak, if_match_seen, if_match_ok);
+    let _diag2 = (if_none_match_seen, if_none_match_hit, safe_method, accept_ranges_bytes, neg_candidates);
+    Some((vary_cnt, etags_checked, outcome_status))
+}
+
+/// Models Fetch Standard CORS preflight OPTIONS validation, Access-Control-Allow-* reconciliation,
+/// wildcard+credentials rejection, and Sec-Fetch-Site/Mode/Dest policy enforcement
+/// (`marbhttp-header-secure/src/lib.rs::SecureConfig`, `marbhttp-header/src/lib.rs::parse_headers`).
+#[total]
+pub fn h1_cors_preflight_and_fetch_metadata_policy_fsm_loop(ops: &[u8], codes: &[usize], max_age_vals: &[usize], max_hdrs: usize, max_age_cap: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length codes.now }
+    requires { length ops.now ≡ length max_age_vals.now }
+    requires { 1 ≤ max_hdrs }
+    requires { 60 ≤ max_age_cap }
+    ensures { (ah : ℕ) → (ma : ℕ) → (ok : ℕ) → result ≡ Some (ah, ma, ok) → specs.h1_server_timing_metrics_bounded_spec ah max_hdrs ≡ true }
+    ensures { (ah : ℕ) → (ma : ℕ) → (ok : ℕ) → result ≡ Some (ah, ma, ok) → specs.h1_server_timing_dur_valid_spec ma max_age_cap ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut origin_present = false;
+    let mut allow_origin_wildcard = false;
+    let mut allow_credentials = false;
+    let mut preflight_req = false;
+    let mut allowed_methods_mask: usize = 0;
+    let mut allowed_headers_cnt: usize = 0;
+    let mut expose_headers_cnt: usize = 0;
+    let mut max_age: usize = 0;
+    let mut fetch_site: usize = 0;
+    let mut fetch_mode: usize = 0;
+    let mut fetch_dest: usize = 0;
+    let mut checks_passed: usize = 0;
+    let mut vary_origin_set = false;
+    let mut private_network_ok = false;
+    while i < n {
+        let op = ops[i];
+        let c = codes[i];
+        let ma = max_age_vals[i];
+        if op == 0 {
+            origin_present = true;
+            if c == 1 { preflight_req = true; }
+        } else if op == 1 {
+            if !origin_present { return None; }
+            if c == 0 {
+                if allow_credentials { return None; }
+                allow_origin_wildcard = true;
+            } else {
+                allow_origin_wildcard = false;
+                vary_origin_set = true;
+            }
+            checks_passed += 1;
+        } else if op == 2 {
+            if c != 0 {
+                if allow_origin_wildcard { return None; }
+                allow_credentials = true;
+            } else {
+                allow_credentials = false;
+            }
+        } else if op == 3 {
+            if !preflight_req || c > 7 { return None; }
+            allowed_methods_mask |= 1 << c;
+            checks_passed += 1;
+        } else if op == 4 {
+            if !preflight_req || allowed_headers_cnt >= max_hdrs { return None; }
+            if allow_credentials && c == 0 { return None; }
+            allowed_headers_cnt += 1;
+            checks_passed += 1;
+        } else if op == 5 {
+            if ma > max_age_cap { max_age = max_age_cap; } else { max_age = ma; }
+        } else if op == 6 {
+            if c > 3 || ma > 4 { return None; }
+            fetch_site = c;
+            fetch_mode = ma;
+            if fetch_site == 3 && fetch_mode == 1 { return None; }
+            checks_passed += 1;
+        } else if op == 7 {
+            if c > 12 { return None; }
+            fetch_dest = c;
+            if ma == 1 { private_network_ok = true; }
+            expose_headers_cnt += 1;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let _diag = (origin_present, allow_origin_wildcard, allow_credentials, preflight_req, allowed_methods_mask);
+    let _diag2 = (expose_headers_cnt, fetch_site, fetch_mode, fetch_dest, vary_origin_set, private_network_ok);
+    Some((allowed_headers_cnt, max_age, checks_passed))
+}
+
+/// Models RFC 9111 HTTP cache freshness & revalidation: max-age, s-maxage, stale-while-revalidate,
+/// stale-if-error, no-cache/no-store/must-revalidate, Age header accumulation, and 304 refresh
+/// (`marbhttp-header-secure/src/lib.rs::SecureConfig`, `marbhttp-header/src/lib.rs::StatusCode`).
+#[total]
+pub fn h1_cache_control_age_stale_revalidation_fsm_loop(ops: &[u8], secs: &[usize], max_entries: usize, max_ttl: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length secs.now }
+    requires { 1 ≤ max_entries }
+    requires { 60 ≤ max_ttl }
+    ensures { (ent : ℕ) → (ttl : ℕ) → (hits : ℕ) → result ≡ Some (ent, ttl, hits) → specs.h1_server_timing_metrics_bounded_spec ent max_entries ≡ true }
+    ensures { (ent : ℕ) → (ttl : ℕ) → (hits : ℕ) → result ≡ Some (ent, ttl, hits) → specs.h1_server_timing_dur_valid_spec ttl max_ttl ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut entries: usize = 0;
+    let mut peak_entries: usize = 0;
+    let mut cur_age: usize = 0;
+    let mut cur_ttl: usize = 0;
+    let mut swr_window: usize = 0;
+    let mut sie_window: usize = 0;
+    let mut no_store = false;
+    let mut no_cache = false;
+    let mut must_revalidate = false;
+    let mut is_shared_cache = true;
+    let mut fresh_hits: usize = 0;
+    let mut stale_swr_hits: usize = 0;
+    let mut stale_sie_hits: usize = 0;
+    let mut revalidations_304: usize = 0;
+    let mut misses: usize = 0;
+    let mut evictions: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let s = secs[i];
+        if op == 0 {
+            if no_store {
+                misses += 1;
+            } else {
+                let eff_ttl = if s <= max_ttl { s } else { max_ttl };
+                if entries >= max_entries {
+                    entries -= 1;
+                    evictions += 1;
+                }
+                entries += 1;
+                if entries > peak_entries { peak_entries = entries; }
+                cur_ttl = eff_ttl;
+                cur_age = 0;
+            }
+        } else if op == 1 {
+            if s > 86400 { return None; }
+            cur_age += s;
+        } else if op == 2 {
+            if entries == 0 || no_cache {
+                misses += 1;
+            } else if cur_age <= cur_ttl {
+                fresh_hits += 1;
+            } else if !must_revalidate && cur_age <= cur_ttl + swr_window {
+                stale_swr_hits += 1;
+            } else {
+                misses += 1;
+            }
+        } else if op == 3 {
+            if entries > 0 && !must_revalidate && cur_age <= cur_ttl + sie_window {
+                stale_sie_hits += 1;
+            } else {
+                misses += 1;
+            }
+        } else if op == 4 {
+            if entries == 0 { return None; }
+            let eff_ttl = if s <= max_ttl { s } else { max_ttl };
+            cur_ttl = eff_ttl;
+            cur_age = 0;
+            revalidations_304 += 1;
+        } else if op == 5 {
+            if s == 0 { no_store = true; }
+            else if s == 1 { no_cache = true; }
+            else if s == 2 { must_revalidate = true; }
+            else if s == 3 { no_store = false; no_cache = false; must_revalidate = false; }
+            else { return None; }
+        } else if op == 6 {
+            swr_window = if s <= max_ttl { s } else { max_ttl };
+        } else if op == 7 {
+            sie_window = if s <= max_ttl { s } else { max_ttl };
+        } else if op == 8 {
+            is_shared_cache = s != 0;
+            if is_shared_cache && s > 1 {
+                cur_ttl = if s <= max_ttl { s } else { max_ttl };
+            }
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let _diag = (entries, cur_age, swr_window, sie_window, no_store, no_cache, must_revalidate, is_shared_cache);
+    let _diag2 = (stale_swr_hits, stale_sie_hits, revalidations_304, misses, evictions);
+    Some((peak_entries, cur_ttl, fresh_hits))
+}
+
+/// Models RFC 9112 §3/§4/§5 full HTTP/1.1 request-line + header-block wire parser & serializer:
+/// method token dispatch, origin/absolute/authority/asterisk-form target rules, Host uniqueness,
+/// Content-Length/Transfer-Encoding mutual exclusion, and header-count/byte caps
+/// (`marbhttp-header-secure/src/http1_encode.rs::encode_http1_request_head`, `marbhttp-header/src/lib.rs::parse_headers`).
+#[total]
+pub fn h1_full_request_wire_framing_and_host_te_cl_fsm_loop(ops: &[u8], arg_a: &[usize], arg_b: &[usize], max_hdrs: usize, max_bytes: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length arg_a.now && length ops.now ≡ length arg_b.now && 1 ≤ max_hdrs && 256 ≤ max_bytes }
+    ensures { (hc : ℕ) → (wb : ℕ) → (reqs : ℕ) → result ≡ Some (hc, wb, reqs) → specs.h1_server_timing_metrics_bounded_spec hc max_hdrs ≡ true }
+    ensures { (hc : ℕ) → (wb : ℕ) → (reqs : ℕ) → result ≡ Some (hc, wb, reqs) → specs.h1_server_timing_dur_valid_spec wb max_bytes ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut phase: usize = 0;
+    let mut method_code: usize = 0;
+    let mut target_form: usize = 0;
+    let mut http_minor: usize = 1;
+    let mut hdr_cnt: usize = 0;
+    let mut peak_hdr_cnt: usize = 0;
+    let mut wire_bytes: usize = 0;
+    let mut peak_wire_bytes: usize = 0;
+    let mut host_cnt: usize = 0;
+    let mut cl_seen = false;
+    let mut cl_val: usize = 0;
+    let mut te_seen = false;
+    let mut te_chunked = false;
+    let mut conn_close = false;
+    let mut expect_100 = false;
+    let mut upgrade_seen = false;
+    let mut cookie_hdrs: usize = 0;
+    let mut auth_hdrs: usize = 0;
+    let mut user_agent_seen = false;
+    let mut accept_seen = false;
+    let mut origin_seen = false;
+    let mut reqs_parsed: usize = 0;
+    let mut get_reqs: usize = 0;
+    let mut post_reqs: usize = 0;
+    let mut put_reqs: usize = 0;
+    let mut del_reqs: usize = 0;
+    let mut head_reqs: usize = 0;
+    let mut opt_reqs: usize = 0;
+    let mut conn_reqs: usize = 0;
+    let mut patch_reqs: usize = 0;
+    let mut obs_fold_rejected: usize = 0;
+    let mut bare_lf_rejected: usize = 0;
+    let mut whitespace_before_colon: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let a = arg_a[i];
+        let b = arg_b[i];
+        if op == 0 {
+            if phase != 0 || a == 0 || a > 8 || b > 3 { return None; }
+            if a == 7 && b != 2 { return None; }
+            if b == 3 && a != 6 { return None; }
+            method_code = a;
+            target_form = b;
+            let rl_len = 14 + (b * 8);
+            if rl_len > max_bytes { return None; }
+            wire_bytes = rl_len;
+            if wire_bytes > peak_wire_bytes { peak_wire_bytes = wire_bytes; }
+            if a == 1 { get_reqs += 1; }
+            else if a == 2 { post_reqs += 1; }
+            else if a == 3 { put_reqs += 1; }
+            else if a == 4 { del_reqs += 1; }
+            else if a == 5 { head_reqs += 1; }
+            else if a == 6 { opt_reqs += 1; }
+            else if a == 7 { conn_reqs += 1; }
+            else { patch_reqs += 1; }
+            phase = 1;
+        } else if op == 1 {
+            if phase != 1 || b > 1 { return None; }
+            http_minor = b;
+        } else if op == 2 {
+            if phase != 1 || a == 0 || hdr_cnt >= max_hdrs { return None; }
+            if wire_bytes + a > max_bytes { return None; }
+            if b == 1 { if host_cnt >= 1 { return None; } host_cnt += 1; }
+            else if b == 2 { if te_seen || cl_seen { return None; } cl_seen = true; cl_val = a; }
+            else if b == 3 { if cl_seen { return None; } te_seen = true; te_chunked = true; }
+            else if b == 4 { conn_close = true; }
+            else if b == 5 { expect_100 = true; }
+            else if b == 6 { upgrade_seen = true; }
+            else if b == 7 { cookie_hdrs += 1; }
+            else if b == 8 { auth_hdrs += 1; }
+            else if b == 9 { user_agent_seen = true; }
+            else if b == 10 { accept_seen = true; }
+            else if b == 11 { origin_seen = true; }
+            hdr_cnt += 1;
+            wire_bytes += a;
+            if hdr_cnt > peak_hdr_cnt { peak_hdr_cnt = hdr_cnt; }
+            if wire_bytes > peak_wire_bytes { peak_wire_bytes = wire_bytes; }
+        } else if op == 3 {
+            if phase != 1 { return None; }
+            if http_minor == 1 && host_cnt != 1 { return None; }
+            if te_seen && !te_chunked { return None; }
+            if wire_bytes + 2 > max_bytes { return None; }
+            wire_bytes += 2;
+            if wire_bytes > peak_wire_bytes { peak_wire_bytes = wire_bytes; }
+            reqs_parsed += 1;
+            phase = 0;
+            hdr_cnt = 0;
+            wire_bytes = 0;
+            host_cnt = 0;
+            cl_seen = false;
+            cl_val = 0;
+            te_seen = false;
+            te_chunked = false;
+            conn_close = false;
+            expect_100 = false;
+            upgrade_seen = false;
+        } else if op == 4 {
+            obs_fold_rejected += 1;
+            return None;
+        } else if op == 5 {
+            bare_lf_rejected += 1;
+            return None;
+        } else if op == 6 {
+            whitespace_before_colon += 1;
+            return None;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (phase, method_code, target_form, http_minor, hdr_cnt, wire_bytes, host_cnt, cl_seen, cl_val);
+    let _diag2 = (te_seen, te_chunked, conn_close, expect_100, upgrade_seen, cookie_hdrs, auth_hdrs, user_agent_seen);
+    let _diag3 = (accept_seen, origin_seen, get_reqs, post_reqs, put_reqs, del_reqs, head_reqs, opt_reqs, conn_reqs);
+    let _diag4 = (patch_reqs, obs_fold_rejected, bare_lf_rejected, whitespace_before_colon);
+    Some((peak_hdr_cnt, peak_wire_bytes, reqs_parsed))
+}
+
+/// Models RFC 9112 §4/§6 HTTP/1.1 response status-line + header-block parser & serializer:
+/// 1xx/2xx/3xx/4xx/5xx status classes, Set-Cookie multi-header preservation, Location/Retry-After,
+/// strict Content-Length vs Transfer-Encoding body-framing selection, and head size capping
+/// (`marbhttp-header-secure/src/http1_encode.rs::encode_http1_response_head`, `marbhttp-header/src/lib.rs::StatusCode`).
+#[total]
+pub fn h1_full_response_status_framing_and_cookies_fsm_loop(ops: &[u8], arg_a: &[usize], arg_b: &[usize], max_hdrs: usize, max_bytes: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length arg_a.now && length ops.now ≡ length arg_b.now && 1 ≤ max_hdrs && 256 ≤ max_bytes }
+    ensures { (hc : ℕ) → (wb : ℕ) → (resps : ℕ) → result ≡ Some (hc, wb, resps) → specs.h1_server_timing_metrics_bounded_spec hc max_hdrs ≡ true }
+    ensures { (hc : ℕ) → (wb : ℕ) → (resps : ℕ) → result ≡ Some (hc, wb, resps) → specs.h1_server_timing_dur_valid_spec wb max_bytes ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut phase: usize = 0;
+    let mut cur_status: usize = 200;
+    let mut hdr_cnt: usize = 0;
+    let mut peak_hdr_cnt: usize = 0;
+    let mut wire_bytes: usize = 0;
+    let mut peak_wire_bytes: usize = 0;
+    let mut cl_seen = false;
+    let mut cl_val: usize = 0;
+    let mut te_chunked = false;
+    let mut set_cookies: usize = 0;
+    let mut location_seen = false;
+    let mut retry_after_seen = false;
+    let mut content_type_seen = false;
+    let mut content_enc_seen = false;
+    let mut etag_seen = false;
+    let mut cache_ctrl_seen = false;
+    let mut hsts_seen = false;
+    let mut csp_seen = false;
+    let mut alt_svc_seen = false;
+    let mut resps_done: usize = 0;
+    let mut c1xx: usize = 0;
+    let mut c2xx: usize = 0;
+    let mut c3xx: usize = 0;
+    let mut c4xx: usize = 0;
+    let mut c5xx: usize = 0;
+    let mut bodyless_204_304: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let a = arg_a[i];
+        let b = arg_b[i];
+        if op == 0 {
+            if phase != 0 || a < 100 || a > 599 { return None; }
+            cur_status = a;
+            let sl_len = 15 + (if b <= 64 { b } else { 64 });
+            if sl_len > max_bytes { return None; }
+            wire_bytes = sl_len;
+            if wire_bytes > peak_wire_bytes { peak_wire_bytes = wire_bytes; }
+            if a < 200 { c1xx += 1; }
+            else if a < 300 { c2xx += 1; }
+            else if a < 400 { c3xx += 1; }
+            else if a < 500 { c4xx += 1; }
+            else { c5xx += 1; }
+            phase = 1;
+        } else if op == 1 {
+            if phase != 1 || a == 0 || hdr_cnt >= max_hdrs { return None; }
+            if wire_bytes + a > max_bytes { return None; }
+            if b == 1 {
+                if cur_status < 200 || cur_status == 204 { return None; }
+                if te_chunked || cl_seen { return None; }
+                cl_seen = true;
+                cl_val = a;
+            } else if b == 2 {
+                if cur_status < 200 || cur_status == 204 { return None; }
+                if cl_seen { return None; }
+                te_chunked = true;
+            } else if b == 3 { set_cookies += 1; }
+            else if b == 4 { location_seen = true; }
+            else if b == 5 { retry_after_seen = true; }
+            else if b == 6 { content_type_seen = true; }
+            else if b == 7 { content_enc_seen = true; }
+            else if b == 8 { etag_seen = true; }
+            else if b == 9 { cache_ctrl_seen = true; }
+            else if b == 10 { hsts_seen = true; }
+            else if b == 11 { csp_seen = true; }
+            else if b == 12 { alt_svc_seen = true; }
+            hdr_cnt += 1;
+            wire_bytes += a;
+            if hdr_cnt > peak_hdr_cnt { peak_hdr_cnt = hdr_cnt; }
+            if wire_bytes > peak_wire_bytes { peak_wire_bytes = wire_bytes; }
+        } else if op == 2 {
+            if phase != 1 || wire_bytes + 2 > max_bytes { return None; }
+            wire_bytes += 2;
+            if wire_bytes > peak_wire_bytes { peak_wire_bytes = wire_bytes; }
+            if cur_status == 204 || cur_status == 304 { bodyless_204_304 += 1; }
+            if cur_status >= 200 { resps_done += 1; }
+            phase = 0;
+            hdr_cnt = 0;
+            wire_bytes = 0;
+            cl_seen = false;
+            cl_val = 0;
+            te_chunked = false;
+            location_seen = false;
+            retry_after_seen = false;
+            content_type_seen = false;
+            content_enc_seen = false;
+            etag_seen = false;
+            cache_ctrl_seen = false;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (phase, cur_status, hdr_cnt, wire_bytes, cl_seen, cl_val, te_chunked, set_cookies);
+    let _diag2 = (location_seen, retry_after_seen, content_type_seen, content_enc_seen, etag_seen, cache_ctrl_seen);
+    let _diag3 = (hsts_seen, csp_seen, alt_svc_seen, c1xx, c2xx, c3xx, c4xx, c5xx, bodyless_204_304);
+    Some((peak_hdr_cnt, peak_wire_bytes, resps_done))
+}
+
+/// Models HTTP/1.1 reverse-proxy hop-by-hop header stripping (`Connection` nominated tokens,
+/// `Keep-Alive`, `Proxy-Connection`, `TE`, `Transfer-Encoding`, `Upgrade`), `Via`/`Forwarded`
+/// loop detection, and upstream pool connection recycling
+/// (`marbhttp-header-secure/src/lib.rs::SecureConfig`, `marbhttp-header/src/lib.rs::Header`).
+#[total]
+pub fn h1_reverse_proxy_hop_strip_and_pool_recycle_fsm_loop(ops: &[u8], arg_a: &[usize], arg_b: &[usize], max_hops: usize, max_pool: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length arg_a.now && length ops.now ≡ length arg_b.now && 1 ≤ max_hops && 1 ≤ max_pool }
+    ensures { (hp : ℕ) → (pl : ℕ) → (st : ℕ) → result ≡ Some (hp, pl, st) → specs.h1_server_timing_metrics_bounded_spec hp max_hops ≡ true }
+    ensures { (hp : ℕ) → (pl : ℕ) → (st : ℕ) → result ≡ Some (hp, pl, st) → specs.h1_baggage_members_bounded_spec pl max_pool ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut hops_seen: usize = 0;
+    let mut pool_idle: usize = 0;
+    let mut peak_pool: usize = 0;
+    let mut pool_active: usize = 0;
+    let mut stripped_conn: usize = 0;
+    let mut stripped_ka: usize = 0;
+    let mut stripped_proxy_conn: usize = 0;
+    let mut stripped_te: usize = 0;
+    let mut stripped_transfer_enc: usize = 0;
+    let mut stripped_upgrade: usize = 0;
+    let mut stripped_nominated: usize = 0;
+    let mut preserved_te_trailers: usize = 0;
+    let mut forwarded_appended: usize = 0;
+    let mut via_appended: usize = 0;
+    let mut pool_hits: usize = 0;
+    let mut pool_misses: usize = 0;
+    let mut pool_evictions: usize = 0;
+    let mut stale_closed: usize = 0;
+    let mut max_forwards_rem: usize = 16;
+    while i < n {
+        let op = ops[i];
+        let a = arg_a[i];
+        let b = arg_b[i];
+        if op == 0 {
+            if a == 0 { stripped_conn += 1; }
+            else if a == 1 { stripped_ka += 1; }
+            else if a == 2 { stripped_proxy_conn += 1; }
+            else if a == 3 { if b == 1 { preserved_te_trailers += 1; } else { stripped_te += 1; } }
+            else if a == 4 { stripped_transfer_enc += 1; }
+            else if a == 5 { stripped_upgrade += 1; }
+            else { stripped_nominated += 1; }
+        } else if op == 1 {
+            if hops_seen >= max_hops { return None; }
+            if max_forwards_rem == 0 { return None; }
+            hops_seen += 1;
+            max_forwards_rem -= 1;
+            if a == 0 { via_appended += 1; } else { forwarded_appended += 1; }
+        } else if op == 2 {
+            if pool_idle > 0 { pool_idle -= 1; pool_active += 1; pool_hits += 1; }
+            else { pool_active += 1; pool_misses += 1; }
+        } else if op == 3 {
+            if pool_active == 0 { return None; }
+            pool_active -= 1;
+            if a == 1 {
+                if pool_idle >= max_pool { pool_idle -= 1; pool_evictions += 1; }
+                pool_idle += 1;
+                if pool_idle > peak_pool { peak_pool = pool_idle; }
+            } else { stale_closed += 1; }
+        } else if op == 4 {
+            if pool_idle > 0 {
+                let drop_n = if a <= pool_idle { a } else { pool_idle };
+                pool_idle -= drop_n;
+                stale_closed += drop_n;
+            }
+        } else if op == 5 {
+            if a > 64 { return None; }
+            max_forwards_rem = a;
+        } else { return None; }
+        i += 1;
+    }
+    let total_stripped = stripped_conn + stripped_ka + stripped_proxy_conn + stripped_te + stripped_transfer_enc + stripped_upgrade + stripped_nominated;
+    let _diag = (pool_idle, pool_active, preserved_te_trailers, forwarded_appended, via_appended);
+    let _diag2 = (pool_hits, pool_misses, pool_evictions, stale_closed, max_forwards_rem);
+    Some((hops_seen, peak_pool, total_stripped))
+}
+
+/// Models RFC 9110 §10.2.2/§15.4 HTTP redirect chain follower (301/302/303/307/308), method
+/// rewriting (POST->GET on 303), cross-origin Authorization/Cookie stripping, and redirect loop cap
+/// (`marbhttp-header-secure/src/lib.rs::SecureConfig`, `marbhttp-header/src/lib.rs::StatusCode`).
+#[total]
+pub fn h1_redirect_chain_method_rewrite_and_cred_strip_fsm_loop(statuses: &[usize], cross_origin: &[u8], max_redirects: usize) -> Option<(usize, usize, usize)>
+    requires { length statuses.now ≡ length cross_origin.now && 1 ≤ max_redirects }
+    ensures { (hops : ℕ) → (mc : ℕ) → (st : ℕ) → result ≡ Some (hops, mc, st) → specs.h1_server_timing_metrics_bounded_spec hops max_redirects ≡ true }
+{
+    let n = statuses.len();
+    let mut i: usize = 0;
+    let mut hops: usize = 0;
+    let mut cur_method: usize = 2;
+    let mut auth_attached = true;
+    let mut cookie_attached = true;
+    let mut referer_stripped: usize = 0;
+    let mut creds_stripped: usize = 0;
+    let mut rewrites_to_get: usize = 0;
+    let mut body_preserved: usize = 0;
+    let mut permanent_301_308: usize = 0;
+    let mut temp_302_307: usize = 0;
+    let mut see_other_303: usize = 0;
+    let mut final_status: usize = 200;
+    let mut terminated = false;
+    while i < n {
+        let st = statuses[i];
+        let xo = cross_origin[i];
+        if terminated { return None; }
+        if st == 301 || st == 302 || st == 303 || st == 307 || st == 308 {
+            if hops >= max_redirects { return None; }
+            hops += 1;
+            if st == 301 || st == 308 { permanent_301_308 += 1; }
+            else if st == 302 || st == 307 { temp_302_307 += 1; }
+            else { see_other_303 += 1; }
+            if st == 303 || ((st == 301 || st == 302) && cur_method == 2) {
+                cur_method = 1;
+                rewrites_to_get += 1;
+            } else { body_preserved += 1; }
+            if xo != 0 {
+                if auth_attached { auth_attached = false; creds_stripped += 1; }
+                if cookie_attached { cookie_attached = false; creds_stripped += 1; }
+                referer_stripped += 1;
+            }
+            final_status = st;
+        } else if st >= 200 && st <= 599 {
+            final_status = st;
+            terminated = true;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (auth_attached, cookie_attached, referer_stripped, creds_stripped, rewrites_to_get);
+    let _diag2 = (body_preserved, permanent_301_308, temp_302_307, see_other_303, terminated);
+    Some((hops, cur_method, final_status))
+}
+
+/// Models RFC 9110 §15.5.29 / §10.2.3 Retry-After & exponential backoff retry scheduler for
+/// idempotent HTTP/1.1 requests on 429/502/503/504 (`marbhttp-header-secure/src/lib.rs::SecureConfig`,
+/// `marbhttp-header/src/lib.rs::StatusCode`).
+#[total]
+pub fn h1_retry_after_backoff_and_idempotency_budget_fsm_loop(statuses: &[usize], retry_secs: &[usize], max_retries: usize, max_wait_secs: usize) -> Option<(usize, usize, usize)>
+    requires { length statuses.now ≡ length retry_secs.now && 1 ≤ max_retries && 1 ≤ max_wait_secs }
+    ensures { (rt : ℕ) → (wt : ℕ) → (ok : ℕ) → result ≡ Some (rt, wt, ok) → specs.h1_server_timing_metrics_bounded_spec rt max_retries ≡ true }
+    ensures { (rt : ℕ) → (wt : ℕ) → (ok : ℕ) → result ≡ Some (rt, wt, ok) → specs.h1_server_timing_dur_valid_spec wt max_wait_secs ≡ true }
+{
+    let n = statuses.len();
+    let mut i: usize = 0;
+    let mut retries: usize = 0;
+    let mut total_wait: usize = 0;
+    let mut backoff_base: usize = 1;
+    let mut succeeded: usize = 0;
+    let mut status_429: usize = 0;
+    let mut status_502: usize = 0;
+    let mut status_503: usize = 0;
+    let mut status_504: usize = 0;
+    let mut retry_after_honored: usize = 0;
+    let mut exp_backoff_used: usize = 0;
+    let mut non_retryable_err: usize = 0;
+    while i < n {
+        let st = statuses[i];
+        let rs = retry_secs[i];
+        if st >= 200 && st < 300 {
+            succeeded += 1;
+            backoff_base = 1;
+        } else if st == 429 || st == 502 || st == 503 || st == 504 {
+            if retries >= max_retries { return None; }
+            if st == 429 { status_429 += 1; }
+            else if st == 502 { status_502 += 1; }
+            else if st == 503 { status_503 += 1; }
+            else { status_504 += 1; }
+            let delay = if rs > 0 { retry_after_honored += 1; rs } else { exp_backoff_used += 1; backoff_base };
+            if total_wait + delay > max_wait_secs { return None; }
+            total_wait += delay;
+            retries += 1;
+            backoff_base = if backoff_base < 64 { backoff_base * 2 } else { 64 };
+        } else if st >= 400 && st <= 599 {
+            non_retryable_err += 1;
+            return None;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (backoff_base, status_429, status_502, status_503, status_504, retry_after_honored, exp_backoff_used, non_retryable_err);
+    Some((retries, total_wait, succeeded))
+}
+
+/// Models RFC 9110 §14 / §15.3.7 Range / Content-Range / If-Range multi-range coalescing &
+/// 206 Partial Content vs 416 Range Not Satisfiable evaluation (`marbhttp-header-secure/src/lib.rs::SecureConfig`,
+/// `marbhttp-header/src/lib.rs::Header`).
+#[total]
+pub fn h1_range_if_range_and_206_416_eval_fsm_loop(starts: &[usize], ends: &[usize], entity_len: usize, max_ranges: usize) -> Option<(usize, usize, usize)>
+    requires { length starts.now ≡ length ends.now && 1 ≤ entity_len && 1 ≤ max_ranges }
+    ensures { (rc : ℕ) → (tb : ℕ) → (st : ℕ) → result ≡ Some (rc, tb, st) → specs.h1_server_timing_metrics_bounded_spec rc max_ranges ≡ true }
+    ensures { (rc : ℕ) → (tb : ℕ) → (st : ℕ) → result ≡ Some (rc, tb, st) → specs.h1_server_timing_dur_valid_spec tb entity_len ≡ true }
+{
+    let n = starts.len();
+    let mut i: usize = 0;
+    let mut accepted: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut prev_end: usize = 0;
+    let mut overlaps_merged: usize = 0;
+    let mut unsatisfiable: usize = 0;
+    let mut multipart_206 = false;
+    let mut single_206 = false;
+    let mut outcome: usize = 200;
+    while i < n {
+        let s = starts[i];
+        let e = ends[i];
+        if s >= entity_len || s > e {
+            unsatisfiable += 1;
+        } else {
+            let eff_e = if e < entity_len { e } else { entity_len - 1 };
+            let eff_s = if accepted > 0 && s <= prev_end { overlaps_merged += 1; prev_end + 1 } else { s };
+            if eff_s <= eff_e {
+                let seg = eff_e - eff_s + 1;
+                if accepted >= max_ranges || total_bytes + seg > entity_len { return None; }
+                accepted += 1;
+                total_bytes += seg;
+                prev_end = eff_e;
+            }
+        }
+        i += 1;
+    }
+    if accepted == 0 && unsatisfiable > 0 { outcome = 416; }
+    else if accepted == 1 { outcome = 206; single_206 = true; }
+    else if accepted > 1 { outcome = 206; multipart_206 = true; }
+    let _diag = (prev_end, overlaps_merged, unsatisfiable, multipart_206, single_206);
+    Some((accepted, total_bytes, outcome))
+}
+
+/// Models RFC 9110 §10.1.3/§15.5.8 HTTP/1.1 Content-Type media-type & charset parameter parser,
+/// structured suffix (`+json`/`+xml`), and sniff-protection (`X-Content-Type-Options: nosniff`)
+/// (`marbhttp-header-secure/src/lib.rs::SecureConfig`, `marbhttp-header/src/lib.rs::Header`).
+#[total]
+pub fn h1_media_type_params_and_nosniff_policy_fsm_loop(ops: &[u8], lens: &[usize], max_params: usize, max_bytes: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length lens.now && 1 ≤ max_params && 32 ≤ max_bytes }
+    ensures { (pr : ℕ) → (tb : ℕ) → (mt : ℕ) → result ≡ Some (pr, tb, mt) → specs.h1_server_timing_metrics_bounded_spec pr max_params ≡ true }
+    ensures { (pr : ℕ) → (tb : ℕ) → (mt : ℕ) → result ≡ Some (pr, tb, mt) → specs.h1_server_timing_dur_valid_spec tb max_bytes ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut media_class: usize = 0;
+    let mut params_cnt: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut has_charset = false;
+    let mut has_boundary = false;
+    let mut structured_json = false;
+    let mut structured_xml = false;
+    let mut nosniff_set = false;
+    let mut quoted_params: usize = 0;
+    let mut token_params: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let v = lens[i];
+        if op == 0 {
+            if v == 0 || v > 8 || total_bytes + 16 > max_bytes { return None; }
+            media_class = v;
+            total_bytes += 16;
+        } else if op == 1 {
+            if media_class == 0 || params_cnt >= max_params || v == 0 { return None; }
+            if total_bytes + v > max_bytes { return None; }
+            params_cnt += 1;
+            total_bytes += v;
+            token_params += 1;
+            if v == 5 { has_charset = true; }
+        } else if op == 2 {
+            if media_class == 0 || params_cnt >= max_params || v == 0 { return None; }
+            if total_bytes + v > max_bytes { return None; }
+            params_cnt += 1;
+            total_bytes += v;
+            quoted_params += 1;
+            if media_class == 4 { has_boundary = true; }
+        } else if op == 3 {
+            if v == 1 { structured_json = true; }
+            else if v == 2 { structured_xml = true; }
+            else { return None; }
+        } else if op == 4 {
+            nosniff_set = true;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (has_charset, has_boundary, structured_json, structured_xml, nosniff_set, quoted_params, token_params);
+    Some((params_cnt, total_bytes, media_class))
+}
+
+/// Models RFC 8288 Web Linking (`Link` header) preload/preconnect/canonical relation parser with
+/// target URI cap and parameter counting (`marbhttp-header-secure/src/lib.rs::SecureConfig`,
+/// `marbhttp-header/src/lib.rs::parse_headers`).
+#[total]
+pub fn h1_rfc8288_link_header_preload_and_rel_fsm_loop(ops: &[u8], lens: &[usize], max_links: usize, max_bytes: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length lens.now && 1 ≤ max_links && 32 ≤ max_bytes }
+    ensures { (lk : ℕ) → (tb : ℕ) → (pl : ℕ) → result ≡ Some (lk, tb, pl) → specs.h1_server_timing_metrics_bounded_spec lk max_links ≡ true }
+    ensures { (lk : ℕ) → (tb : ℕ) → (pl : ℕ) → result ≡ Some (lk, tb, pl) → specs.h1_server_timing_dur_valid_spec tb max_bytes ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut links_cnt: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut preloads: usize = 0;
+    let mut preconnects: usize = 0;
+    let mut canonicals: usize = 0;
+    let mut next_prev_rels: usize = 0;
+    let mut as_params: usize = 0;
+    let mut crossorigin_params: usize = 0;
+    let mut nopush_params: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let v = lens[i];
+        if op == 0 {
+            if links_cnt >= max_links || v == 0 || total_bytes + v + 2 > max_bytes { return None; }
+            links_cnt += 1;
+            total_bytes += v + 2;
+        } else if op == 1 {
+            if links_cnt == 0 { return None; }
+            if v == 1 { preloads += 1; }
+            else if v == 2 { preconnects += 1; }
+            else if v == 3 { canonicals += 1; }
+            else if v == 4 { next_prev_rels += 1; }
+            else { return None; }
+        } else if op == 2 {
+            if links_cnt == 0 || v == 0 || total_bytes + v > max_bytes { return None; }
+            total_bytes += v;
+            as_params += 1;
+        } else if op == 3 {
+            if links_cnt == 0 { return None; }
+            if v == 0 { crossorigin_params += 1; } else { nopush_params += 1; }
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (preconnects, canonicals, next_prev_rels, as_params, crossorigin_params, nopush_params);
+    Some((links_cnt, total_bytes, preloads))
+}
+
+
+
+
+

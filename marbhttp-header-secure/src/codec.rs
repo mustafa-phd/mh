@@ -8,12 +8,8 @@ use alloc::vec::Vec;
 /// Shared RFC 7541 §5.1 / RFC 9204 §4.1.1 variable-length prefixed integer codec.
 ///
 /// ```
-/// use marbhttp_header_secure::{prefixed_int, SliceSink};
-/// let mut buf = [0u8; 8];
-/// let mut sink = SliceSink::new(&mut buf);
-/// prefixed_int::encode_into(1337, 5, 0x20, &mut sink).unwrap();
-/// let (val, used) = prefixed_int::decode(sink.as_slice(), 5).unwrap();
-/// assert_eq!((val, used), (1337, sink.as_slice().len()));
+/// use marbhttp_header_secure::{prefixed_int, SliceSink}; let mut buf = [0u8; 8]; let mut sink = SliceSink::new(&mut buf); prefixed_int::encode_into(1337, 5, 0x20, &mut sink).unwrap();
+/// let (val, used) = prefixed_int::decode(sink.as_slice(), 5).unwrap(); assert_eq!((val, used), (1337, sink.as_slice().len()));
 /// ```
 pub mod prefixed_int {
     use crate::{doc_enum, impl_error_display, ByteSink, SinkOverflow};
@@ -32,22 +28,16 @@ pub mod prefixed_int {
             let &b = buf.get(pos).ok_or(PrefixedIntError::Incomplete)?;
             pos += 1;
             let chunk = (b & 0x7f) as u64;
-            if shift >= 64 || (shift >= 57 && (chunk >> (64 - shift)) != 0) {
-                return Err(PrefixedIntError::Overflow);
-            }
+            crate::bail_if!(shift >= 64 || (shift >= 57 && (chunk >> (64 - shift)) != 0), PrefixedIntError::Overflow);
             val = val.checked_add(chunk << shift).ok_or(PrefixedIntError::Overflow)?;
-            if (b & 0x80) == 0 {
-                return Ok((val, pos));
-            }
+            crate::ret_if!((b & 0x80) == 0, Ok((val, pos)));
             shift += 7;
         }
     }
     #[doc = "Decodes an RFC 7541 §5.1 / RFC 9204 §4.1.1 prefixed integer with `prefix_bits` in `1..=8`, returning `(value, bytes_consumed)`."]
     #[inline(always)]
     pub fn decode(buf: &[u8], prefix_bits: u8) -> Result<(u64, usize), PrefixedIntError> {
-        if prefix_bits == 0 || prefix_bits > 8 {
-            return Err(PrefixedIntError::Overflow);
-        }
+        crate::bail_if!(prefix_bits == 0 || prefix_bits > 8, PrefixedIntError::Overflow);
         let (&first, mask) = (buf.first().ok_or(PrefixedIntError::Incomplete)?, ((1u16 << prefix_bits) - 1) as u8);
         let initial = (first & mask) as u64;
         if initial < mask as u64 {
@@ -70,9 +60,7 @@ pub mod prefixed_int {
     #[doc = "Encodes `value` into any [`ByteSink`] using an RFC 7541 §5.1 / RFC 9204 §4.1.1 prefixed integer with `prefix_bits` in `1..=8` and high-bit `first_byte_prefix`."]
     #[inline(always)]
     pub fn encode_into<S: ByteSink + ?Sized>(value: u64, prefix_bits: u8, first_byte_prefix: u8, out: &mut S) -> Result<(), SinkOverflow> {
-        if prefix_bits == 0 || prefix_bits > 8 {
-            return Err(SinkOverflow);
-        }
+        crate::bail_if!(prefix_bits == 0 || prefix_bits > 8, SinkOverflow);
         let mask = ((1u16 << prefix_bits) - 1) as u64;
         let hi = first_byte_prefix & !(mask as u8);
         if value < mask {
@@ -90,9 +78,7 @@ pub mod prefixed_int {
     #[doc = "Returns the encoded byte length of `value` for `prefix_bits` in `1..=8`."]
     #[inline(always)]
     pub const fn encoded_len(value: u64, prefix_bits: u8) -> usize {
-        if prefix_bits == 0 || prefix_bits > 8 {
-            return 0;
-        }
+        crate::ret_if!(prefix_bits == 0 || prefix_bits > 8, 0);
         let mask = ((1u16 << prefix_bits) - 1) as u64;
         if value < mask {
             1
@@ -101,17 +87,14 @@ pub mod prefixed_int {
         }
     }
 }
-
-#[doc = "Per-header HPACK / QPACK indexing policy."]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum IndexingMode {
-    #[doc = "Allow static/dynamic table lookup and incremental indexing."]
-    #[default]
-    Indexed,
-    #[doc = "Encode as literal without updating the dynamic table."]
-    WithoutIndexing,
-    #[doc = "Encode as literal never-indexed; intermediaries must preserve non-indexing."]
-    NeverIndexed,
+crate::doc_enum! {
+    #[doc = "Per-header HPACK / QPACK indexing policy."]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub enum IndexingMode {
+        "Allow static/dynamic table lookup and incremental indexing." => #[default] Indexed;
+        "Encode as literal without updating the dynamic table." => WithoutIndexing;
+        "Encode as literal never-indexed; intermediaries must preserve non-indexing." => NeverIndexed;
+    }
 }
 doc_enum! { /// Error returned by shared HPACK / QPACK prefixed-string codecs.
 #[non_exhaustive]
@@ -155,23 +138,14 @@ impl_error_display!(StringCodecError {
     TooLarge => "prefixed string exceeds maximum length",
     InvalidHuffman => "invalid Huffman string encoding"
 });
-#[inline(never)]
-fn try_huff_stack_mid(input: &[u8], prefix_bits: u8, max_1b: usize, prefix_h: u8, out: &mut dyn ByteSink) -> Result<bool, SinkOverflow> {
-    let mut buf = [0u8; 256];
-    try_huff_buf(input, &mut buf, prefix_bits, max_1b, prefix_h, out)
-}
 #[cold]
 #[inline(never)]
 fn encode_string_prefixed_long_huff(input: &[u8], prefix_bits: u8, h_bit_mask: u8, first_byte_prefix: u8, out: &mut dyn ByteSink) -> Result<bool, SinkOverflow> {
     let max_huff = input.len() - 1;
     let max_int_len = prefixed_int::encoded_len(max_huff as u64, prefix_bits);
-    if max_int_len == 0 {
-        return Err(SinkOverflow);
-    }
+    crate::bail_if!(max_int_len == 0, SinkOverflow);
     let start = out.len();
-    if out.is_unbounded() && input.len() <= 240 {
-        return try_huff_stack_mid(input, prefix_bits, ((1u16 << prefix_bits) - 1) as usize, first_byte_prefix | h_bit_mask, out);
-    }
+    crate::ret_if!(out.is_unbounded() && input.len() <= 240, try_huff_stack_mid(input, prefix_bits, ((1u16 << prefix_bits) - 1) as usize, first_byte_prefix | h_bit_mask, out));
     if !out.claim_is_zero_fill()
         && let Some(dst) = max_int_len.checked_add(max_huff).and_then(|n| out.try_claim_slice(n))
     {
@@ -240,9 +214,7 @@ fn encode_string_prefixed_dyn(input: &[u8], prefix_bits: u8, h_bit_mask: u8, fir
     {
         return Ok(());
     }
-    if input.len() < max_1b && input.len() <= 31 {
-        return write_short_literal(input, first_byte_prefix, max_1b, out);
-    }
+    crate::ret_if!(input.len() < max_1b && input.len() <= 31, write_short_literal(input, first_byte_prefix, max_1b, out));
     let int_len = prefixed_int::encoded_len(input.len() as u64, prefix_bits);
     let total = int_len + input.len();
     if !out.claim_is_zero_fill()
@@ -268,13 +240,9 @@ fn encode_string_prefixed_dyn(input: &[u8], prefix_bits: u8, h_bit_mask: u8, fir
 #[doc = "Encodes `input` as an RFC 7541/9204 prefixed string (optionally Huffman-compressed when shorter) into any [`ByteSink`]."]
 #[inline(always)]
 pub fn encode_string_prefixed<S: ByteSink + ?Sized>(input: &[u8], prefix_bits: u8, h_bit_mask: u8, first_byte_prefix: u8, use_huffman: bool, out: &mut S) -> Result<(), SinkOverflow> {
-    if prefix_bits == 0 || prefix_bits > 8 {
-        return Err(SinkOverflow);
-    }
+    crate::bail_if!(prefix_bits == 0 || prefix_bits > 8, SinkOverflow);
     let max_1b = ((1u16 << prefix_bits) - 1) as usize;
-    if !use_huffman && input.len() < max_1b && input.len() <= 31 {
-        return write_short_literal(input, first_byte_prefix, max_1b, out);
-    }
+    crate::ret_if!(!use_huffman && input.len() < max_1b && input.len() <= 31, write_short_literal(input, first_byte_prefix, max_1b, out));
     encode_string_prefixed_dyn(input, prefix_bits, h_bit_mask, first_byte_prefix, use_huffman, &mut crate::sink::DynSinkRef(out))
 }
 #[doc = "Encodes an RFC 7541/9204 prefixed string directly into `Vec<u8>` in a single pass."]
@@ -283,15 +251,22 @@ pub fn encode_string_prefixed<S: ByteSink + ?Sized>(input: &[u8], prefix_bits: u
 pub fn encode_string_prefixed_vec(input: &[u8], prefix_bits: u8, h_bit_mask: u8, first_byte_prefix: u8, use_huffman: bool, out: &mut Vec<u8>) {
     let _ = encode_string_prefixed(input, prefix_bits, h_bit_mask, first_byte_prefix, use_huffman, out);
 }
+#[doc = "Decodes an RFC 7541/9204 prefixed string from `buf` into `out`, enforcing `max_out_len` and returning bytes consumed."]
+#[cfg(feature = "alloc")]
+#[inline]
+pub fn decode_string_prefixed(buf: &[u8], prefix_bits: u8, h_bit_mask: u8, out: &mut Vec<u8>, max_out_len: usize) -> Result<usize, StringCodecError> {
+    decode_string_prefixed_into(buf, prefix_bits, h_bit_mask, out, max_out_len)
+}
+crate::pub_getters! {
+#[inline(always)] #[doc(hidden)] "SWAR-accelerated byte-slice equality check for equal-length slices." => fn eq_bytes_eqlen(a: &[u8], b: &[u8]) -> bool = eq_diff_eqlen::<true>(a, b) == 0;
+}
 #[doc = "Encodes a short RFC 7541/9204 prefixed string into a fixed stack slice `buf` at `*pos`, returning `false` if it does not fit."]
 #[doc(hidden)]
 #[inline(never)]
 pub fn push_str_slice(buf: &mut [u8], pos: &mut usize, input: &[u8], (mask, h_bit, pfx): (usize, u8, u8), use_huff: bool) -> bool {
     let len = input.len();
     let hdr_len = 1 + usize::from(len >= mask);
-    if len >= mask + 128 || *pos + hdr_len + len > buf.len() {
-        return false;
-    }
+    crate::ret_if!(len >= mask + 128 || *pos + hdr_len + len > buf.len(), false);
     let p = *pos;
     if use_huff
         && len > 1
@@ -328,25 +303,16 @@ pub struct StageBufN<const N: usize> {
 pub type StageBuf = StageBufN<256>;
 #[cfg(feature = "alloc")]
 impl<const N: usize> StageBufN<N> {
-    #[doc = "Creates a new [`StageBuf`] with `reserve` leading bytes reserved for a later prefix."]
-    #[inline(always)]
-    pub fn new(reserve: usize) -> Self {
-        Self { buf: crate::sink::StackSpillBuf::with_zeroed(reserve) }
-    }
-    #[doc = "Returns `true` if the staged bytes still reside in the inline stack buffer."]
-    #[inline(always)]
-    pub fn is_inline(&self) -> bool {
-        self.buf.is_inline()
+    crate::pub_getters! {
+    #[inline(always)] fn new(reserve: usize) -> Self =>
+                Self { buf: crate::sink::StackSpillBuf::with_zeroed(reserve) }, "Creates a new [`StageBuf`] with `reserve` leading bytes reserved for a later prefix.";
+    #[inline(always)] is_inline(&self) -> bool => self.buf.is_inline(), "Returns `true` if the staged bytes still reside in the inline stack buffer.";
+    #[inline(always)] payload_from(&self, start: usize) -> &[u8] => &self.buf.as_slice()[start..], "Returns the staged bytes starting at `start`.";
     }
     #[doc = "Returns mutable access to the inline stack buffer and current write cursor if not yet spilled."]
     #[inline(always)]
     pub fn inline_slice_mut(&mut self) -> Option<(&mut [u8; N], usize)> {
         self.buf.inline_slice_mut()
-    }
-    #[doc = "Returns the staged bytes starting at `start`."]
-    #[inline(always)]
-    pub fn payload_from(&self, start: usize) -> &[u8] {
-        &self.buf.as_slice()[start..]
     }
     #[doc = "Appends a single byte to the staging buffer."]
     #[inline(always)]
@@ -442,12 +408,6 @@ pub fn decode_string_prefixed_into<S: ByteSink + ?Sized>(buf: &[u8], prefix_bits
     }
     Ok(end)
 }
-#[doc = "Decodes an RFC 7541/9204 prefixed string from `buf` into `out`, enforcing `max_out_len` and returning bytes consumed."]
-#[cfg(feature = "alloc")]
-#[inline]
-pub fn decode_string_prefixed(buf: &[u8], prefix_bits: u8, h_bit_mask: u8, out: &mut Vec<u8>, max_out_len: usize) -> Result<usize, StringCodecError> {
-    decode_string_prefixed_into(buf, prefix_bits, h_bit_mask, out, max_out_len)
-}
 pub use crate::origin::{OriginPayloadError, OriginPayloadIter};
 #[doc = "Fast non-cryptographic 64-bit hash over a byte slice for HPACK/QPACK lookup tables."]
 #[inline(always)]
@@ -495,13 +455,16 @@ fn xor32_into(acc: &mut [u8; 32], a: &[u8; 32], b: &[u8; 32]) {
         acc[i] |= a[i] ^ b[i];
     }
 }
+#[inline(never)]
+fn try_huff_stack_mid(input: &[u8], prefix_bits: u8, max_1b: usize, prefix_h: u8, out: &mut dyn ByteSink) -> Result<bool, SinkOverflow> {
+    let mut buf = [0u8; 256];
+    try_huff_buf(input, &mut buf, prefix_bits, max_1b, prefix_h, out)
+}
 #[doc = "Dual-accumulator 64-byte/iteration byte-slice equality check for slices of length `> 32`."]
 #[doc(hidden)]
 #[inline(never)]
 pub fn eq_bytes_gt32(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
+    crate::ret_if!(a.len() != b.len(), false);
     if a.len() <= 64 {
         let (Some(fa), Some(fb), Some(la), Some(lb)) = (a.first_chunk::<32>(), b.first_chunk::<32>(), a.last_chunk::<32>(), b.last_chunk::<32>()) else {
             return false;
@@ -558,34 +521,20 @@ pub fn eq_diff_eqlen<const LONG_INLINE: bool>(a: &[u8], b: &[u8]) -> u64 {
         };
         return ((u32::from_ne_bytes(a0) ^ u32::from_ne_bytes(b0)) | (u32::from_ne_bytes(a1) ^ u32::from_ne_bytes(b1))) as u64;
     }
-    if !LONG_INLINE {
-        return eq_diff_swar_cold(a, b);
-    }
-    if b.len() != n {
-        return 1;
-    }
+    crate::ret_if!(!LONG_INLINE, eq_diff_swar_cold(a, b));
+    crate::ret_if!(b.len() != n, 1);
     let (Some(&a0), Some(&b0), Some(&am), Some(&bm), Some(&ae), Some(&be)) = (a.first(), b.first(), a.get(n >> 1), b.get(n >> 1), a.last(), b.last()) else {
         return u64::from(n != 0);
     };
     ((a0 ^ b0) | (am ^ bm) | (ae ^ be)) as u64
-}
-#[doc = "SWAR-accelerated byte-slice equality check for equal-length slices."]
-#[doc(hidden)]
-#[inline(always)]
-pub fn eq_bytes_eqlen(a: &[u8], b: &[u8]) -> bool {
-    eq_diff_eqlen::<true>(a, b) == 0
 }
 #[doc = "SWAR-accelerated byte-slice equality check."]
 #[doc(hidden)]
 #[inline(always)]
 pub fn eq_bytes_swar(a: &[u8], b: &[u8]) -> bool {
     let len = a.len();
-    if len != b.len() {
-        return false;
-    }
-    if len <= 32 {
-        return eq_diff_eqlen::<true>(a, b) == 0;
-    }
+    crate::ret_if!(len != b.len(), false);
+    crate::ret_if!(len <= 32, eq_diff_eqlen::<true>(a, b) == 0);
     eq_bytes_gt32(a, b)
 }
 #[cold]
@@ -661,18 +610,14 @@ pub const fn pack_prov(flags: u8) -> u64 {
 pub const fn unpack_prov16(prov: u64) -> crate::binary_http::ValidationProvenance {
     crate::binary_http::ValidationProvenance { valid_name: prov & 0xffff, valid_value: (prov >> 16) & 0xffff, non_forbidden: (prov >> 32) & 0xffff, valid_pchar: prov >> 48 }
 }
-
 /// Shared RFC 9000 §16 QUIC variable-length integer (`u64` up to `2^62 - 1`) codec.
 ///
 /// ```
-/// use marbhttp_header_secure::varint::{decode_varint_minimal, encode_varint};
-/// let mut buf = [0u8; 8];
-/// let n = encode_varint(15_293, &mut buf).unwrap();
+/// use marbhttp_header_secure::varint::{decode_varint_minimal, encode_varint}; let mut buf = [0u8; 8]; let n = encode_varint(15_293, &mut buf).unwrap();
 /// assert_eq!(decode_varint_minimal(&buf[..n]).unwrap(), (15_293, n));
 /// ```
 pub mod varint {
     use crate::{bail_if, doc_err_enum, pub_consts, ByteSink};
-
     pub_consts! {
         "Maximum representable QUIC variable-length integer (`2^62 - 1`)." => MAX_VARINT: u64 = (1u64 << 62) - 1;
         "Maximum value representable in a 1-byte QUIC VarInt (`2^6 - 1 = 63`)." => MAX_VARINT_1B: u64 = 63;
@@ -688,9 +633,7 @@ pub mod varint {
     #[doc = "Returns the encoded byte length (`1`, `2`, `4`, or `8`) for `v`, or `None` if `v > MAX_VARINT`."]
     #[inline(always)]
     pub const fn varint_len(v: u64) -> Option<usize> {
-        if v > MAX_VARINT {
-            return None;
-        }
+        crate::ret_if!(v > MAX_VARINT, None);
         Some(1usize << ((v > MAX_VARINT_1B) as u32 + (v > MAX_VARINT_2B) as u32 + (v > MAX_VARINT_4B) as u32))
     }
     #[doc = "Decodes an RFC 9000 §16 QUIC variable-length integer from `buf`, returning `(value, bytes_consumed)`."]
@@ -743,15 +686,11 @@ pub mod varint {
         Ok(n)
     }
 }
-
 /// Shared RFC 9297 §3.2 HTTP Capsule (`Type` VarInt + `Length` VarInt + `Value`) framing helpers.
 ///
 /// ```
-/// use marbhttp_header_secure::{capsule::{decode_raw_capsule, encode_raw_capsule_parts, CAPSULE_TYPE_DATAGRAM}, SliceSink};
-/// let mut buf = [0u8; 32];
-/// let mut sink = SliceSink::new(&mut buf);
-/// encode_raw_capsule_parts(CAPSULE_TYPE_DATAGRAM, b"", b"ping", &mut sink).unwrap();
-/// let (ty, payload, used) = decode_raw_capsule(sink.as_slice(), 64).unwrap();
+/// use marbhttp_header_secure::{capsule::{decode_raw_capsule, encode_raw_capsule_parts, CAPSULE_TYPE_DATAGRAM}, SliceSink}; let mut buf = [0u8; 32]; let mut sink = SliceSink::new(&mut buf);
+/// encode_raw_capsule_parts(CAPSULE_TYPE_DATAGRAM, b"", b"ping", &mut sink).unwrap(); let (ty, payload, used) = decode_raw_capsule(sink.as_slice(), 64).unwrap();
 /// assert_eq!((ty, payload, used), (CAPSULE_TYPE_DATAGRAM, b"ping".as_slice(), sink.as_slice().len()));
 /// ```
 pub mod capsule {
@@ -759,7 +698,6 @@ pub mod capsule {
     use crate::{bail_if, doc_err_enum, pub_consts, sink::write_atomic, ByteSink};
     #[cfg(feature = "alloc")]
     use alloc::vec::Vec;
-
     pub_consts! { "RFC 9297 §3.5 `DATAGRAM` HTTP Capsule type identifier (`0x00`)." => CAPSULE_TYPE_DATAGRAM: u64 = 0x00; }
     /// Generic RFC 9297 §3.2 HTTP Capsule (`DATAGRAM` or extension `Unknown`).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -787,26 +725,12 @@ pub mod capsule {
                 Self::Unknown { capsule_type, value }
             }
         }
-        /// Returns the wire VarInt capsule type identifier.
-        #[inline(always)]
-        pub const fn capsule_type(&self) -> u64 {
-            match *self {
-                Self::Datagram { .. } => CAPSULE_TYPE_DATAGRAM,
-                Self::Unknown { capsule_type, .. } => capsule_type,
-            }
-        }
-        /// Returns the borrowed capsule payload/value slice.
-        #[inline(always)]
-        pub const fn payload(&self) -> &'a [u8] {
-            match *self {
-                Self::Datagram { payload } => payload,
-                Self::Unknown { value, .. } => value,
-            }
-        }
-        /// Returns `true` if this capsule has an unrecognized type.
-        #[inline(always)]
-        pub const fn is_unknown(&self) -> bool {
-            matches!(self, Self::Unknown { .. })
+        crate::pub_getters! {
+            #[inline(always)] const fn capsule_type(&self) -> u64 =>
+                match *self { Self::Datagram { .. } => CAPSULE_TYPE_DATAGRAM, Self::Unknown { capsule_type, .. } => capsule_type, }, "Returns the wire VarInt capsule type identifier.";
+            #[inline(always)] const fn payload(&self) -> &'a [u8] =>
+                match *self { Self::Datagram { payload } => payload, Self::Unknown { value, .. } => value, }, "Returns the borrowed capsule payload/value slice.";
+            #[inline(always)] const is_unknown(&self) -> bool => matches!(self, Self::Unknown { .. }), "Returns `true` if this capsule has an unrecognized type.";
         }
     }
     /// Decodes a single generic RFC 9297 §3.2 [`Capsule`] from `buf`, returning `(capsule, bytes_consumed)`.
@@ -815,7 +739,7 @@ pub mod capsule {
         let (ty, value, total) = decode_raw_capsule(buf, max_capsule_len)?;
         Ok((Capsule::from_raw(ty, value), total))
     }
-    /// Encodes a generic RFC 9297 §3.2 [`Capsule`] directly into any [`ByteSink`].
+    #[doc = "Encodes a generic RFC 9297 §3.2 [`Capsule`] directly into any [`ByteSink`]."]
     #[inline(always)]
     pub fn encode_capsule<S: ByteSink + ?Sized>(capsule: &Capsule<'_>, out: &mut S) -> Result<usize, CapsuleCodecError> {
         encode_raw_capsule_parts(capsule.capsule_type(), &[], capsule.payload(), out)
@@ -894,39 +818,27 @@ pub mod capsule {
         pub const fn new(max_capsule_len: usize) -> Self {
             Self { max_capsule_len, hdr_buf: [0; 16], hdr_len: 0, parsed: None, payload: Vec::new() }
         }
-        #[doc = "Returns the configured maximum capsule payload length in bytes."]
+        crate::pub_getters! {
+        #[inline] const fn finish(&self) -> Result<(), CapsuleCodecError> =>
+                        if self.is_empty() { Ok(()) } else { Err(CapsuleCodecError::Incomplete) }, "Verifies that no truncated trailing capsule bytes remain at stream end.";
+        }
+        #[doc = "Resets all buffered partial capsule state."]
         #[inline]
-        pub const fn max_capsule_len(&self) -> usize {
-            self.max_capsule_len
+        pub fn clear(&mut self) {
+            (self.hdr_len, self.parsed) = (0, None);
+            self.payload.clear();
+        }
+        crate::pub_getters! {
+        "Returns the configured maximum capsule payload length in bytes." => const max_capsule_len(&self) -> usize = self.max_capsule_len;
+        "Returns `true` if no partial capsule header or payload bytes are currently buffered." => const is_empty(&self) -> bool = self.hdr_len == 0 && self.parsed.is_none();
+        "Returns the number of partial capsule bytes currently buffered awaiting completion." => buffered_len(&self) -> usize = self.hdr_len as usize + self.payload.len();
+        "Verifies that no truncated trailing capsule bytes remain at stream end, mapping any error via `map_err`." =>
+                        fn finish_or[E](&self, map_err: impl FnOnce(CapsuleCodecError) -> E) -> Result<(), E> = self.finish().map_err(map_err);
         }
         #[doc = "Updates the maximum capsule payload length in bytes."]
         #[inline]
         pub fn set_max_capsule_len(&mut self, max_capsule_len: usize) {
-            self.max_capsule_len = max_capsule_len;
-        }
-        #[doc = "Returns `true` if no partial capsule header or payload bytes are currently buffered."]
-        #[inline]
-        pub const fn is_empty(&self) -> bool {
-            self.hdr_len == 0 && self.parsed.is_none()
-        }
-        #[doc = "Returns the number of partial capsule bytes currently buffered awaiting completion."]
-        #[inline]
-        pub fn buffered_len(&self) -> usize {
-            self.hdr_len as usize + self.payload.len()
-        }
-        #[doc = "Verifies that no truncated trailing capsule bytes remain at stream end."]
-        #[inline]
-        pub const fn finish(&self) -> Result<(), CapsuleCodecError> {
-            if self.is_empty() {
-                Ok(())
-            } else {
-                Err(CapsuleCodecError::Incomplete)
-            }
-        }
-        #[doc = "Verifies that no truncated trailing capsule bytes remain at stream end, mapping any error via `map_err`."]
-        #[inline]
-        pub fn finish_or<E>(&self, map_err: impl FnOnce(CapsuleCodecError) -> E) -> Result<(), E> {
-            self.finish().map_err(map_err)
+            self.max_capsule_len = max_capsule_len
         }
         #[doc = "Feeds an incremental stream `DATA` slice, parsing each raw `(capsule_type, payload)` via `parse` and forwarding the parsed capsule to `on_capsule`."]
         #[inline]
@@ -935,12 +847,6 @@ pub mod capsule {
                 let parsed = parse(ty, payload)?;
                 on_capsule(parsed)
             })
-        }
-        #[doc = "Resets all buffered partial capsule state."]
-        #[inline]
-        pub fn clear(&mut self) {
-            (self.hdr_len, self.parsed) = (0, None);
-            self.payload.clear();
         }
         #[doc = "Feeds an incremental stream `DATA` slice, invoking `on_capsule` for each complete `(capsule_type, payload)` pair."]
         pub fn feed<E>(&mut self, mut chunk: &[u8], map_err: impl Fn(CapsuleCodecError) -> E, mut on_capsule: impl FnMut(u64, &[u8]) -> Result<(), E>) -> Result<usize, E> {
@@ -952,9 +858,7 @@ pub mod capsule {
             };
             while !chunk.is_empty() {
                 if let Some((ty, plen)) = self.parsed {
-                    if plen > self.max_capsule_len {
-                        return Err(map_err(CapsuleCodecError::TooLarge));
-                    }
+                    crate::bail_if!(plen > self.max_capsule_len, map_err(CapsuleCodecError::TooLarge));
                     let take = (plen - self.payload.len()).min(chunk.len());
                     self.payload.extend_from_slice(&chunk[..take]);
                     chunk = &chunk[take..];
@@ -996,9 +900,7 @@ pub mod capsule {
                 let Ok(plen) = usize::try_from(length) else {
                     return Err(map_err(CapsuleCodecError::TooLarge));
                 };
-                if plen > self.max_capsule_len {
-                    return Err(map_err(CapsuleCodecError::TooLarge));
-                }
+                crate::bail_if!(plen > self.max_capsule_len, map_err(CapsuleCodecError::TooLarge));
                 if chunk.len() >= plen {
                     on_capsule(ty, &chunk[..plen])?;
                     count += 1;
@@ -1014,7 +916,6 @@ pub mod capsule {
         }
     }
 }
-
 pub(crate) trait SlotInt: Copy {
     const ZERO: Self;
     fn to_usize(self) -> usize;
@@ -1042,16 +943,21 @@ impl SlotInt for u16 {
         v as u16
     }
 }
-
-/// Shared 1-based linear-probing stack index table (`0` = empty, `idx + 1` = occupied).
-/// `N` MUST be a power of two.
+/// Shared 1-based linear-probing stack index table (`0` = empty, `idx + 1` = occupied). `N` MUST be a power of two.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct StackIndexTable<T: SlotInt, const N: usize>(pub(crate) [T; N]);
-
 impl<T: SlotInt, const N: usize> StackIndexTable<T, N> {
     #[inline(always)]
     pub(crate) const fn new() -> Self {
         Self([T::ZERO; N])
+    }
+    #[inline(always)]
+    pub(crate) fn find(&self, hash: usize, eq: impl FnMut(usize) -> bool) -> Option<usize> {
+        self.probe(hash, eq).ok()
+    }
+    #[inline(always)]
+    pub(crate) fn set_slot(&mut self, slot: usize, idx: usize) {
+        self.0[slot] = T::from_usize(idx + 1);
     }
     #[inline(always)]
     pub(crate) fn insert_unchecked(&mut self, hash: usize, idx: usize) {
@@ -1068,13 +974,9 @@ impl<T: SlotInt, const N: usize> StackIndexTable<T, N> {
         let mut slot = hash & mask;
         loop {
             let cur = self.0[slot].to_usize();
-            if cur == 0 {
-                return Err(slot);
-            }
+            crate::bail_if!(cur == 0, slot);
             let idx = cur - 1;
-            if eq(idx) {
-                return Ok(idx);
-            }
+            crate::ret_if!(eq(idx), Ok(idx));
             slot = (slot + 1) & mask;
         }
     }
@@ -1088,16 +990,7 @@ impl<T: SlotInt, const N: usize> StackIndexTable<T, N> {
             }
         }
     }
-    #[inline(always)]
-    pub(crate) fn find(&self, hash: usize, eq: impl FnMut(usize) -> bool) -> Option<usize> {
-        self.probe(hash, eq).ok()
-    }
-    #[inline(always)]
-    pub(crate) fn set_slot(&mut self, slot: usize, idx: usize) {
-        self.0[slot] = T::from_usize(idx + 1);
-    }
 }
-
 /// Probes a power-of-two 1-based linear-probing slice table (`0` = empty, `idx + 1` = occupied).
 #[inline(always)]
 pub(crate) fn probe_index_slice<T: SlotInt>(tab: &[T], hash: usize, mut eq: impl FnMut(usize) -> bool) -> Result<usize, usize> {
@@ -1105,13 +998,9 @@ pub(crate) fn probe_index_slice<T: SlotInt>(tab: &[T], hash: usize, mut eq: impl
     let mut slot = hash & mask;
     loop {
         let cur = tab[slot].to_usize();
-        if cur == 0 {
-            return Err(slot);
-        }
+        crate::bail_if!(cur == 0, slot);
         let idx = cur - 1;
-        if eq(idx) {
-            return Ok(idx);
-        }
+        crate::ret_if!(eq(idx), Ok(idx));
         slot = (slot + 1) & mask;
     }
 }

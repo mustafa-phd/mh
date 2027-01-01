@@ -19,14 +19,10 @@
 
 /// Compares two byte slices in constant time with respect to their contents.
 ///
-/// Returns `false` immediately when lengths differ (length is not secret for
-/// fixed-size MACs and signatures); when lengths match, every byte is XORed
-/// into an accumulator without data-dependent branches.
+/// Returns `false` immediately when lengths differ (length is not secret for fixed-size MACs and signatures); when lengths match, every byte is XORed into an accumulator without data-dependent branches.
 #[inline]
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
+    crate::ret_if!(a.len() != b.len(), false);
     let mut diff = 0u8;
     let mut i = 0usize;
     while i < a.len() {
@@ -35,20 +31,20 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     }
     core::hint::black_box(diff) == 0
 }
-
-/// Alias for [`ct_eq`]: compares two byte slices in constant time without early exit on mismatch.
-#[inline]
-pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    ct_eq(a, b)
+crate::pub_getters! {
+"Alias for [`ct_eq`]: compares two byte slices in constant time without early exit on mismatch." => fn constant_time_eq(a: &[u8], b: &[u8]) -> bool = ct_eq(a, b);
 }
-
+#[doc = "Derives the 32-byte RFC 8032 Ed25519 public key from a 32-byte private seed."]
+pub fn ed25519_public_key(seed: &[u8; 32]) -> [u8; 32] {
+    let (_h, a) = ed25519_expand_seed(seed);
+    Point::scalar_mul_base(&a.0).to_bytes()
+}
 #[inline(always)]
 fn zeroize_slice<T: Copy>(buf: &mut [T], zero: T) {
     buf.fill(zero);
     core::hint::black_box(buf);
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
-
 #[inline]
 fn update_blocks<const B: usize>(block: &mut [u8; B], block_len: &mut usize, mut data: &[u8], mut compress: impl FnMut(&[u8; B])) {
     if *block_len > 0 {
@@ -72,7 +68,6 @@ fn update_blocks<const B: usize>(block: &mut [u8; B], block_len: &mut usize, mut
         *block_len = rem.len();
     }
 }
-
 #[inline]
 fn finalize_blocks<const B: usize, const PAD_LIMIT: usize>(block: &mut [u8; B], block_len: &mut usize, len_be: &[u8], mut compress: impl FnMut(&[u8; B])) {
     block[*block_len] = 0x80;
@@ -86,11 +81,9 @@ fn finalize_blocks<const B: usize, const PAD_LIMIT: usize>(block: &mut [u8; B], 
     block[PAD_LIMIT..B].copy_from_slice(len_be);
     compress(block);
 }
-
 // ============================================================================
 // SHA-256 (FIPS 180-4) & HMAC-SHA256 (RFC 2104)
 // ============================================================================
-
 /// FIPS 180-4 SHA-256 round constants (64-byte aligned).
 pub static SHA256_K: crate::Aligned64<[u32; 64]> = crate::Aligned64([
     0x428a_2f98,
@@ -213,7 +206,7 @@ macro_rules! def_sha2_hmac {
                 self.block_len = 0;
                 self.total_bytes = 0;
             }
-            /// Resets the hasher state to its initial value for reuse.
+            #[doc = "Resets the hasher state to its initial value for reuse."]
             #[inline(always)]
             pub fn reset(&mut self) {
                 self.reset_with_iv(Self::INIT);
@@ -387,11 +380,9 @@ def_sha2_hmac! {
     hmac = hmac_sha256, hmac_doc = "Computes an RFC 2104 HMAC-SHA256 authentication tag over `msg` using `key`.",
     verify = verify_hmac_sha256, verify_doc = "Verifies an RFC 2104 HMAC-SHA256 tag in constant time."
 }
-
 // ============================================================================
 // SHA-512 (FIPS 180-4) & HMAC-SHA512 (RFC 2104)
 // ============================================================================
-
 /// FIPS 180-4 SHA-512 round constants (64-byte aligned).
 pub static SHA512_K: crate::Aligned64<[u64; 80]> = crate::Aligned64([
     0x428a_2f98_d728_ae22,
@@ -485,7 +476,6 @@ def_sha2_hmac! {
     hmac = hmac_sha512, hmac_doc = "Computes an RFC 2104 HMAC-SHA512 authentication tag over `msg` using `key`.",
     verify = verify_hmac_sha512, verify_doc = "Verifies an RFC 2104 HMAC-SHA512 tag in constant time."
 }
-
 /// Pure-safe, `no_std` FIPS 180-4 SHA-384 streaming hasher sharing [`Sha512`] compression and `SHA512_K`.
 #[derive(Clone, Debug)]
 pub struct Sha384 {
@@ -493,20 +483,39 @@ pub struct Sha384 {
 }
 crate::impl_default!(Sha384 => Self::new());
 impl Sha384 {
-    /// Output digest size in bytes (`48`).
-    pub const DIGEST_LEN: usize = 48;
-    /// Internal compression block size in bytes (`128`).
-    pub const BLOCK_LEN: usize = 128;
-    const INIT: [u64; 8] = [0xcbbb_9d5d_c105_9ed8, 0x629a_292a_367c_d507, 0x9159_015a_3070_dd17, 0x152f_ecd8_f70e_5939, 0x6733_2667_ffc0_0b31, 0x8eb4_4a87_6858_1511, 0xdb0c_2e0d_64f9_8fa7, 0x47b5_481d_befa_4fa4];
-    /// Creates a new SHA-384 streaming hasher.
-    #[inline]
-    pub const fn new() -> Self {
-        Self { inner: Sha512::from_iv(Self::INIT) }
+    crate::pub_consts! {
+        "Output digest size in bytes (`48`)." => DIGEST_LEN: usize = 48;
+        "Internal compression block size in bytes (`128`)." => BLOCK_LEN: usize = 128;
     }
-    /// Resets the hasher state to its initial value for reuse.
+    const INIT: [u64; 8] = [0xcbbb_9d5d_c105_9ed8, 0x629a_292a_367c_d507, 0x9159_015a_3070_dd17, 0x152f_ecd8_f70e_5939, 0x6733_2667_ffc0_0b31, 0x8eb4_4a87_6858_1511, 0xdb0c_2e0d_64f9_8fa7, 0x47b5_481d_befa_4fa4];
+    crate::pub_getters! {
+    "Creates a new SHA-384 streaming hasher." => const fn new() -> Self = Self { inner: Sha512::from_iv(Self::INIT) };
+    }
+    #[doc = "Resets the hasher state to its initial value for reuse."]
     #[inline]
     pub fn reset(&mut self) {
-        self.inner.reset_with_iv(Self::INIT);
+        self.inner.reset_with_iv(Self::INIT)
+    }
+    #[doc = "Feeds `data` into the SHA-384 hasher."]
+    #[inline]
+    pub fn update(&mut self, data: &[u8]) {
+        self.inner.update(data)
+    }
+    #[doc = "Finalizes the SHA-384 computation, returns the 48-byte digest, and resets the hasher for reuse."]
+    #[inline]
+    pub fn finalize_reset(&mut self) -> [u8; 48] {
+        let mut state = self.inner.finalize_state_reset(Self::INIT);
+        let out = Self::encode_state(&state);
+        zeroize_slice(&mut state, 0u64);
+        out
+    }
+    #[doc = "Computes the SHA-384 digest of `data` in one shot."]
+    #[inline]
+    pub fn digest(data: &[u8]) -> [u8; 48] {
+        let mut state = Sha512::digest_state_with_iv(Self::INIT, data);
+        let out = Self::encode_state(&state);
+        zeroize_slice(&mut state, 0u64);
+        out
     }
     #[inline]
     fn encode_state(state: &[u64; 8]) -> [u8; 48] {
@@ -516,11 +525,6 @@ impl Sha384 {
         }
         out
     }
-    /// Feeds `data` into the SHA-384 hasher.
-    #[inline]
-    pub fn update(&mut self, data: &[u8]) {
-        self.inner.update(data);
-    }
     /// Finalizes the SHA-384 computation and returns the 48-byte digest.
     #[inline]
     pub fn finalize(mut self) -> [u8; 48] {
@@ -529,28 +533,10 @@ impl Sha384 {
         finalize_blocks::<128, 112>(&mut self.inner.block, &mut self.inner.block_len, &len_be, |blk| Sha512::compress(state, blk));
         Self::encode_state(&self.inner.state)
     }
-    /// Finalizes the SHA-384 computation, returns the 48-byte digest, and resets the hasher for reuse.
-    #[inline]
-    pub fn finalize_reset(&mut self) -> [u8; 48] {
-        let mut state = self.inner.finalize_state_reset(Self::INIT);
-        let out = Self::encode_state(&state);
-        zeroize_slice(&mut state, 0u64);
-        out
-    }
-    /// Computes the SHA-384 digest of `data` in one shot.
-    #[inline]
-    pub fn digest(data: &[u8]) -> [u8; 48] {
-        let mut state = Sha512::digest_state_with_iv(Self::INIT, data);
-        let out = Self::encode_state(&state);
-        zeroize_slice(&mut state, 0u64);
-        out
-    }
 }
-
 // ============================================================================
 // RFC 8032 Ed25519 (GF(2^255 - 19), Extended Edwards Coordinates)
 // ============================================================================
-
 const MASK51: u64 = (1u64 << 51) - 1;
 // 2 * p and 4 * p in 5x51-bit limbs: prevent underflow without per-op carry propagation.
 const TWO_P0: u64 = 2 * ((1u64 << 51) - 19);
@@ -602,6 +588,10 @@ impl Fe {
         Self([self.0[0] + rhs.0[0], self.0[1] + rhs.0[1], self.0[2] + rhs.0[2], self.0[3] + rhs.0[3], self.0[4] + rhs.0[4]])
     }
     #[inline(always)]
+    const fn neg(self) -> Self {
+        Self::ZERO.sub2(self)
+    }
+    #[inline(always)]
     const fn sub2(self, rhs: Self) -> Self {
         Self([self.0[0] + TWO_P0 - rhs.0[0], self.0[1] + TWO_PN - rhs.0[1], self.0[2] + TWO_PN - rhs.0[2], self.0[3] + TWO_PN - rhs.0[3], self.0[4] + TWO_PN - rhs.0[4]])
     }
@@ -609,9 +599,13 @@ impl Fe {
     const fn sub(self, rhs: Self) -> Self {
         Self([self.0[0] + FOUR_P0 - rhs.0[0], self.0[1] + FOUR_PN - rhs.0[1], self.0[2] + FOUR_PN - rhs.0[2], self.0[3] + FOUR_PN - rhs.0[3], self.0[4] + FOUR_PN - rhs.0[4]])
     }
-    #[inline(always)]
-    const fn neg(self) -> Self {
-        Self::ZERO.sub2(self)
+    const fn sq_n(mut self, n: usize) -> Self {
+        let mut i = 0usize;
+        while i < n {
+            self = self.sq();
+            i += 1;
+        }
+        self
     }
     #[inline]
     const fn mul(self, rhs: Self) -> Self {
@@ -632,14 +626,6 @@ impl Fe {
         let [a0_2, a1_2, a3_19, a4_19] = [a0 * 2, a1 * 2, a3 * 19, a4 * 19];
         let [a3_38, a4_38] = [a3_19 * 2, a4_19 * 2];
         Self::reduce_u128([a0 * a0 + a1 * a4_38 + a2 * a3_38, a0_2 * a1 + a2 * a4_38 + a3 * a3_19, a0_2 * a2 + a1 * a1 + a3 * a4_38, a0_2 * a3 + a1_2 * a2 + a4 * a4_19, a0_2 * a4 + a1_2 * a3 + a2 * a2])
-    }
-    const fn sq_n(mut self, n: usize) -> Self {
-        let mut i = 0usize;
-        while i < n {
-            self = self.sq();
-            i += 1;
-        }
-        self
     }
     /// Computes `self^((p - 5) / 8) = self^(2^252 - 3)`.
     const fn pow22523(self) -> Self {
@@ -684,8 +670,7 @@ impl Fe {
         }
         out
     }
-    /// Decodes a 255-bit canonical `y` coordinate and top sign bit from a compressed Ed25519 point.
-    /// Rejects non-canonical encodings `y >= 2^255 - 19`.
+    /// Decodes a 255-bit canonical `y` coordinate and top sign bit from a compressed Ed25519 point. Rejects non-canonical encodings `y >= 2^255 - 19`.
     fn from_compressed_y(bytes: &[u8; 32]) -> Option<(Self, u8)> {
         let sign = bytes[31] >> 7;
         let mut b = *bytes;
@@ -696,9 +681,7 @@ impl Fe {
         let h2 = ((w1 >> 38) | (w2 << 26)) & MASK51;
         let h3 = ((w2 >> 25) | (w3 << 39)) & MASK51;
         let h4 = (w3 >> 12) & MASK51;
-        if h1 == MASK51 && h2 == MASK51 && h3 == MASK51 && h4 == MASK51 && h0 >= (MASK51 - 18) {
-            return None;
-        }
+        crate::ret_if!(h1 == MASK51 && h2 == MASK51 && h3 == MASK51 && h4 == MASK51 && h0 >= (MASK51 - 18), None);
         Some((Self([h0, h1, h2, h3, h4]), sign))
     }
     #[inline(always)]
@@ -847,6 +830,18 @@ impl Point {
     const fn double(self) -> Self {
         self.double_inner::<true>()
     }
+    #[inline]
+    const fn neg(self) -> Self {
+        Self { x: self.x.neg(), y: self.y, z: self.z, t: self.t.neg() }
+    }
+    fn to_bytes(self) -> [u8; 32] {
+        let z_inv = self.z.invert();
+        let x = self.x.mul(z_inv);
+        let y = self.y.mul(z_inv);
+        let mut out = y.to_bytes();
+        out[31] |= (x.to_bytes()[0] & 1) << 7;
+        out
+    }
     /// Doubling without computing `T` (safe when immediately followed by another doubling).
     #[inline]
     const fn double_no_t(self) -> Self {
@@ -877,10 +872,6 @@ impl Point {
         let g = d.add(c);
         let h = b.add(a);
         Self { x: e.mul(f), y: g.mul(h), z: f.mul(g), t: e.mul(h) }
-    }
-    #[inline]
-    const fn neg(self) -> Self {
-        Self { x: self.x.neg(), y: self.y, z: self.z, t: self.t.neg() }
     }
     fn build_wnaf_table(self) -> [CachedPoint; 8] {
         let mut table = [CachedPoint::IDENTITY; 8];
@@ -996,9 +987,7 @@ impl Point {
         while i > 0 && (n1[i] | n2[i]) == 0 {
             i -= 1;
         }
-        if (n1[i] | n2[i]) == 0 {
-            return Self::IDENTITY;
-        }
+        crate::ret_if!((n1[i] | n2[i]) == 0, Self::IDENTITY);
         let mut acc = Self::IDENTITY;
         loop {
             let d1 = n1[i];
@@ -1011,21 +1000,11 @@ impl Point {
                 let pt = t2[(d2.unsigned_abs() >> 1) as usize];
                 acc = acc.add_cached(if d2 > 0 { pt } else { pt.neg() });
             }
-            if i == 0 {
-                break;
-            }
+            crate::brk_if!(i == 0);
             i -= 1;
             acc = if (n1[i] | n2[i]) == 0 { acc.double_no_t() } else { acc.double() };
         }
         acc
-    }
-    fn to_bytes(self) -> [u8; 32] {
-        let z_inv = self.z.invert();
-        let x = self.x.mul(z_inv);
-        let y = self.y.mul(z_inv);
-        let mut out = y.to_bytes();
-        out[31] |= (x.to_bytes()[0] & 1) << 7;
-        out
     }
     /// Strict RFC 8032 §5.1.3 point decompression.
     fn from_bytes(bytes: &[u8; 32]) -> Option<Self> {
@@ -1050,9 +1029,7 @@ impl Point {
         }
         let x_bytes = x.to_bytes();
         let is_zero = ct_eq(&x_bytes, &[0u8; 32]);
-        if is_zero && sign == 1 {
-            return None;
-        }
+        crate::ret_if!(is_zero && sign == 1, None);
         if (x_bytes[0] & 1) != sign {
             x = Fe::carry(x.neg().0);
         }
@@ -1088,11 +1065,8 @@ fn scalar_is_canonical(s: &[u8; 32]) -> bool {
 }
 /// Constant-time reduction of a 512-bit little-endian integer modulo `L`.
 ///
-/// Uses fixed-width word-wise reduction:
-/// 1. `y = x[0..4] + x[4..6] * (2^256 mod L) + x[6..8] * (2^384 mod L)` (`y < 2^381`)
-/// 2. `p = (y >> 256) * (16 * (L - 2^252))` (`p < 1.5 * L`)
-/// 3. `z = (y & (2^256 - 1)) + 3 * L - p` (`0 < z < 19 * L`)
-/// 4. `r = (z & (2^252 - 1)) - (z >> 252) * (L - 2^252)` with one constant-time conditional `+ L`.
+/// Uses fixed-width word-wise reduction: 1. `y = x[0..4] + x[4..6] * (2^256 mod L) + x[6..8] * (2^384 mod L)` (`y < 2^381`) 2. `p = (y >> 256) * (16 * (L - 2^252))` (`p < 1.5 * L`)
+/// 3. `z = (y & (2^256 - 1)) + 3 * L - p` (`0 < z < 19 * L`) 4. `r = (z & (2^252 - 1)) - (z >> 252) * (L - 2^252)` with one constant-time conditional `+ L`.
 fn reduce_512_mod_l(x: &[u64; 8]) -> [u8; 32] {
     const C256: [u64; 4] = [0xd6ec_3174_8d98_951d, 0xc6ef_5bf4_737d_cf70, 0xffff_ffff_ffff_fffe, 0x0fff_ffff_ffff_ffff];
     const C384: [u64; 4] = [0x3982_2129_a02a_6271, 0xb64a_7f43_5e4f_dd95, 0x7ed9_ce5a_30a2_c131, 0x0210_6215_d086_329a];
@@ -1213,11 +1187,6 @@ fn ed25519_expand_seed(seed: &[u8; 32]) -> (crate::auth::ZeroizeBuf<64>, crate::
     a.0[31] = (a.0[31] & 127) | 64;
     (h, a)
 }
-/// Derives the 32-byte RFC 8032 Ed25519 public key from a 32-byte private seed.
-pub fn ed25519_public_key(seed: &[u8; 32]) -> [u8; 32] {
-    let (_h, a) = ed25519_expand_seed(seed);
-    Point::scalar_mul_base(&a.0).to_bytes()
-}
 /// Signs `msg` with a 32-byte RFC 8032 Ed25519 private seed, returning the 64-byte signature `(R || S)`.
 pub fn ed25519_sign(seed: &[u8; 32], msg: &[u8]) -> [u8; 64] {
     let (h, a) = ed25519_expand_seed(seed);
@@ -1241,16 +1210,13 @@ pub fn ed25519_sign(seed: &[u8; 32], msg: &[u8]) -> [u8; 64] {
 }
 /// Verifies an RFC 8032 Ed25519 signature over `msg` against `public_key`.
 ///
-/// Enforces canonical scalar `S < L` and canonical point decoding for both
-/// `public_key` and `R`, checking `S * B - k * A == R`.
+/// Enforces canonical scalar `S < L` and canonical point decoding for both `public_key` and `R`, checking `S * B - k * A == R`.
 pub fn ed25519_verify(public_key: &[u8; 32], msg: &[u8], signature: &[u8; 64]) -> bool {
     let mut r_bytes = [0u8; 32];
     let mut s_bytes = [0u8; 32];
     r_bytes.copy_from_slice(&signature[..32]);
     s_bytes.copy_from_slice(&signature[32..64]);
-    if !scalar_is_canonical(&s_bytes) {
-        return false;
-    }
+    crate::ret_if!(!scalar_is_canonical(&s_bytes), false);
     let Some(a_point) = Point::from_bytes(public_key) else {
         return false;
     };

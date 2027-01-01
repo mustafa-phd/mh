@@ -1,39 +1,27 @@
 //! HTTP-version-independent RFC 9484 IPv4/IPv6/ICMP packet validation, TTL decrement,
 //! ICMP error builders, and RFC 9298/9484 URI-template codecs shared across HTTP/2 and HTTP/3.
 
-use crate::{bail_if, binary_http::as_dyn_sink, ByteSink};
+use crate::{bail_if, binary_http::as_dyn_sink, ret_if, ByteSink};
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-macro_rules! ret_if {
-    ($cond:expr, $val:expr) => {
-        if $cond {
-            return $val;
-        }
-    };
+crate::doc_struct! {
+    /// A single assigned IP prefix entry from an RFC 9484 §4.7.1 `ADDRESS_ASSIGN` capsule.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct AssignedAddress {
+        request_id: u64 => "Request ID correlating with an `ADDRESS_REQUEST` (`0` if unsolicited).";
+        addr: IpAddr => "Assigned IPv4 or IPv6 network address (all host bits zero).";
+        prefix_len: u8 => "Prefix length in bits (`1..=32` for IPv4, `1..=128` for IPv6).";
+    }
 }
-
-/// A single assigned IP prefix entry from an RFC 9484 §4.7.1 `ADDRESS_ASSIGN` capsule.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct AssignedAddress {
-    /// Request ID correlating with an `ADDRESS_REQUEST` (`0` if unsolicited).
-    pub request_id: u64,
-    /// Assigned IPv4 or IPv6 network address (all host bits zero).
-    pub addr: IpAddr,
-    /// Prefix length in bits (`1..=32` for IPv4, `1..=128` for IPv6).
-    pub prefix_len: u8,
+crate::doc_struct! {
+    /// A single inclusive IP address range entry from an RFC 9484 §4.7.3 `ROUTE_ADVERTISEMENT` capsule.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct IpAddressRange {
+        start: IpAddr => "Inclusive starting IPv4 or IPv6 address.";
+        end: IpAddr => "Inclusive ending IPv4 or IPv6 address (same IP version as `start`, `start <= end`).";
+        ip_protocol: u8 => "IP protocol number (`0` matches all IP protocols).";
+    }
 }
-
-/// A single inclusive IP address range entry from an RFC 9484 §4.7.3 `ROUTE_ADVERTISEMENT` capsule.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct IpAddressRange {
-    /// Inclusive starting IPv4 or IPv6 address.
-    pub start: IpAddr,
-    /// Inclusive ending IPv4 or IPv6 address (same IP version as `start`, `start <= end`).
-    pub end: IpAddr,
-    /// IP protocol number (`0` matches all IP protocols).
-    pub ip_protocol: u8,
-}
-
 impl AssignedAddress {
     #[doc = "Returns `true` if `addr` belongs to this assigned IP prefix (`1..=32` for IPv4, `1..=128` for IPv6)."]
     #[inline]
@@ -59,6 +47,11 @@ const fn ip_to_u128_bits(addr: IpAddr) -> (u128, u8) {
         IpAddr::V6(v6) => (u128::from_be_bytes(v6.octets()), 128),
     }
 }
+const fn fold_ones_complement(mut sum: u32) -> u16 {
+    sum = (sum & 0xffff) + (sum >> 16);
+    sum = (sum & 0xffff) + (sum >> 16);
+    !(sum as u16)
+}
 const fn has_nonzero_host_bits(ip: u128, bits: u8, prefix_len: u8) -> bool {
     if prefix_len >= bits {
         false
@@ -68,42 +61,35 @@ const fn has_nonzero_host_bits(ip: u128, bits: u8, prefix_len: u8) -> bool {
         (ip & ((1u128 << (bits - prefix_len)) - 1)) != 0
     }
 }
-
 /// Validates that `addr`/`prefix_len` has no non-zero host bits (`allow_zero_prefix` permits `/0`).
 #[doc(hidden)]
 #[inline]
 pub const fn is_valid_ip_prefix(addr: IpAddr, prefix_len: u8, allow_zero_prefix: bool) -> bool {
-    if !allow_zero_prefix && prefix_len == 0 {
-        return false;
-    }
+    crate::ret_if!(!allow_zero_prefix && prefix_len == 0, false);
     let (ip, bits) = ip_to_u128_bits(addr);
     prefix_len <= bits && !has_nonzero_host_bits(ip, bits, prefix_len)
 }
-
-/// Returns `(u128_value, bit_width)` for `addr`.
-#[doc(hidden)]
-#[inline]
-pub const fn ip_addr_to_u128_bits(addr: IpAddr) -> (u128, u8) {
-    ip_to_u128_bits(addr)
+crate::pub_getters! {
+    #[doc(hidden)] "Returns `(u128_value, bit_width)` for `addr`." => const fn ip_addr_to_u128_bits(addr: IpAddr) -> (u128, u8) = ip_to_u128_bits(addr);
+    "Computes the RFC 1071 16-bit one's-complement internet checksum over `data` (used by IPv4 headers and ICMPv4 messages)." =>
+        fn ipv4_checksum(data: &[u8]) -> u16 = fold_ones_complement(ones_complement_sum(0, data));
+    "Computes the RFC 4443 §2.3 / RFC 8200 §8.1 ICMPv6 checksum over the IPv6 pseudo-header (`src`, `dst`, `icmpv6_packet.len()`, `58`) and `icmpv6_packet`." =>
+        fn icmpv6_checksum(src: Ipv6Addr, dst: Ipv6Addr, icmpv6_packet: &[u8]) -> u16 = fold_ones_complement(ones_complement_sum(icmpv6_pseudo_sum(src, dst, icmpv6_packet.len()), icmpv6_packet));
+    fn validate_ip_packet(packet: &[u8]) -> Result<IpPacketInfo, IpPacketError> =>
+        parse_ip_header_inner(packet, true), "Validates an encapsulated IPv4 or IPv6 packet in a single O(1), allocation-free pass per RFC 9484 §6.";
 }
-
-/// Validated metadata extracted from an encapsulated IPv4 or IPv6 packet (RFC 9484 §6).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct IpPacketInfo {
-    #[doc = "IP version (`4` or `6`)."]
-    pub version: u8,
-    #[doc = "IP header length in bytes (`20..=60` for IPv4, `40` for IPv6)."]
-    pub header_len: usize,
-    #[doc = "Total packet length in bytes (matches the validated slice length)."]
-    pub total_len: usize,
-    #[doc = "Source IPv4 or IPv6 address."]
-    pub src: IpAddr,
-    #[doc = "Destination IPv4 or IPv6 address."]
-    pub dst: IpAddr,
-    #[doc = "IPv4 Protocol or IPv6 Next Header number."]
-    pub ip_protocol: u8,
-    #[doc = "IPv4 TTL or IPv6 Hop Limit (post-decrement value when returned from [`decrement_ip_ttl`])."]
-    pub ttl: u8,
+crate::doc_struct! {
+    /// Validated metadata extracted from an encapsulated IPv4 or IPv6 packet (RFC 9484 §6).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct IpPacketInfo {
+        version: u8 => "IP version (`4` or `6`).";
+        header_len: usize => "IP header length in bytes (`20..=60` for IPv4, `40` for IPv6).";
+        total_len: usize => "Total packet length in bytes (matches the validated slice length).";
+        src: IpAddr => "Source IPv4 or IPv6 address.";
+        dst: IpAddr => "Destination IPv4 or IPv6 address.";
+        ip_protocol: u8 => "IPv4 Protocol or IPv6 Next Header number.";
+        ttl: u8 => "IPv4 TTL or IPv6 Hop Limit (post-decrement value when returned from [`decrement_ip_ttl`]).";
+    }
 }
 crate::doc_err_enum! {
     /// Validation or forwarding error returned by [`validate_ip_packet`] and [`decrement_ip_ttl`].
@@ -125,26 +111,18 @@ crate::doc_err_enum! {
         RouteNotPermitted => "IP packet destination or protocol is not permitted by any advertised route on this `connect-ip` session.", "IP route not permitted by connect-ip session";
     }
 }
-#[doc = "IPv4 Protocol number for ICMPv4 (`1`, RFC 792)."]
-pub const IP_PROTOCOL_ICMPV4: u8 = 1;
-#[doc = "IPv6 Next Header number for ICMPv6 (`58`, RFC 4443)."]
-pub const IP_PROTOCOL_ICMPV6: u8 = 58;
-#[doc = "ICMPv4 Destination Unreachable message type (`3`, RFC 792)."]
-pub const ICMPV4_TYPE_DEST_UNREACHABLE: u8 = 3;
-#[doc = "ICMPv4 Destination Unreachable code for Fragmentation Needed and DF Set (`4`, RFC 792 / RFC 1191)."]
-pub const ICMPV4_CODE_FRAGMENTATION_NEEDED: u8 = 4;
-#[doc = "ICMPv4 Time Exceeded message type (`11`, RFC 792)."]
-pub const ICMPV4_TYPE_TIME_EXCEEDED: u8 = 11;
-#[doc = "ICMPv6 Destination Unreachable message type (`1`, RFC 4443)."]
-pub const ICMPV6_TYPE_DEST_UNREACHABLE: u8 = 1;
-#[doc = "ICMPv6 Packet Too Big message type (`2`, RFC 4443)."]
-pub const ICMPV6_TYPE_PACKET_TOO_BIG: u8 = 2;
-#[doc = "ICMPv6 Time Exceeded message type (`3`, RFC 4443)."]
-pub const ICMPV6_TYPE_TIME_EXCEEDED: u8 = 3;
-#[doc = "Maximum total IPv4 packet length for a generated ICMPv4 error message (`576` bytes, RFC 1812 §4.3.2.3)."]
-pub const ICMPV4_MAX_PACKET_LEN: usize = 576;
-#[doc = "Maximum total IPv6 packet length for a generated ICMPv6 error message (`1280` bytes, RFC 4443 §2.4)."]
-pub const ICMPV6_MAX_PACKET_LEN: usize = 1280;
+crate::pub_consts! {
+    "IPv4 Protocol number for ICMPv4 (`1`, RFC 792)." => IP_PROTOCOL_ICMPV4: u8 = 1;
+    "IPv6 Next Header number for ICMPv6 (`58`, RFC 4443)." => IP_PROTOCOL_ICMPV6: u8 = 58;
+    "ICMPv4 Destination Unreachable message type (`3`, RFC 792)." => ICMPV4_TYPE_DEST_UNREACHABLE: u8 = 3;
+    "ICMPv4 Destination Unreachable code for Fragmentation Needed and DF Set (`4`, RFC 792 / RFC 1191)." => ICMPV4_CODE_FRAGMENTATION_NEEDED: u8 = 4;
+    "ICMPv4 Time Exceeded message type (`11`, RFC 792)." => ICMPV4_TYPE_TIME_EXCEEDED: u8 = 11;
+    "ICMPv6 Destination Unreachable message type (`1`, RFC 4443)." => ICMPV6_TYPE_DEST_UNREACHABLE: u8 = 1;
+    "ICMPv6 Packet Too Big message type (`2`, RFC 4443)." => ICMPV6_TYPE_PACKET_TOO_BIG: u8 = 2;
+    "ICMPv6 Time Exceeded message type (`3`, RFC 4443)." => ICMPV6_TYPE_TIME_EXCEEDED: u8 = 3;
+    "Maximum total IPv4 packet length for a generated ICMPv4 error message (`576` bytes, RFC 1812 §4.3.2.3)." => ICMPV4_MAX_PACKET_LEN: usize = 576;
+    "Maximum total IPv6 packet length for a generated ICMPv6 error message (`1280` bytes, RFC 4443 §2.4)." => ICMPV6_MAX_PACKET_LEN: usize = 1280;
+}
 fn ones_complement_sum(mut sum: u32, data: &[u8]) -> u32 {
     let (chunks8, rem8) = data.as_chunks::<8>();
     if !chunks8.is_empty() {
@@ -168,26 +146,11 @@ fn ones_complement_sum(mut sum: u32, data: &[u8]) -> u32 {
     }
     sum
 }
-const fn fold_ones_complement(mut sum: u32) -> u16 {
-    sum = (sum & 0xffff) + (sum >> 16);
-    sum = (sum & 0xffff) + (sum >> 16);
-    !(sum as u16)
-}
-#[doc = "Computes the RFC 1071 16-bit one's-complement internet checksum over `data` (used by IPv4 headers and ICMPv4 messages)."]
-#[inline]
-pub fn ipv4_checksum(data: &[u8]) -> u16 {
-    fold_ones_complement(ones_complement_sum(0, data))
-}
 fn icmpv6_pseudo_sum(src: Ipv6Addr, dst: Ipv6Addr, payload_len: usize) -> u32 {
     let mut sum = ones_complement_sum(0, &src.octets());
     sum = ones_complement_sum(sum, &dst.octets());
     sum = ones_complement_sum(sum, &(payload_len as u32).to_be_bytes());
     sum + IP_PROTOCOL_ICMPV6 as u32
-}
-#[doc = "Computes the RFC 4443 §2.3 / RFC 8200 §8.1 ICMPv6 checksum over the IPv6 pseudo-header (`src`, `dst`, `icmpv6_packet.len()`, `58`) and `icmpv6_packet`."]
-#[inline]
-pub fn icmpv6_checksum(src: Ipv6Addr, dst: Ipv6Addr, icmpv6_packet: &[u8]) -> u16 {
-    fold_ones_complement(ones_complement_sum(icmpv6_pseudo_sum(src, dst, icmpv6_packet.len()), icmpv6_packet))
 }
 /// RFC 792 / RFC 1191 / RFC 9484 ICMPv4 error message parameters.
 #[non_exhaustive]
@@ -267,42 +230,17 @@ fn write_icmp_error(out: &mut dyn ByteSink, ip_hdr: &[u8], pseudo_sum: u32, (icm
     let mut icmp_hdr = [icmp_type, icmp_code, 0, 0, rest[0], rest[1], rest[2], rest[3]];
     let sum = ones_complement_sum(ones_complement_sum(pseudo_sum, &icmp_hdr), embedded);
     icmp_hdr[2..4].copy_from_slice(&fold_ones_complement(sum).to_be_bytes());
-    let total = ip_hdr.len() + 8 + embedded.len();
-    if !out.claim_is_zero_fill()
-        && let Some(dst) = out.try_claim_slice(total)
-    {
-        let il = ip_hdr.len();
-        dst[..il].copy_from_slice(ip_hdr);
-        dst[il..il + 8].copy_from_slice(&icmp_hdr);
-        dst[il + 8..].copy_from_slice(embedded);
-        return Ok(total);
-    }
-    out.reserve(total);
-    let start = out.len();
-    if out.try_extend_from_slice(ip_hdr).is_err() || out.try_extend_from_slice(&icmp_hdr).is_err() || out.try_extend_from_slice(embedded).is_err() {
-        out.truncate(start);
-        return Err(IpPacketError::BufferTooSmall);
-    }
-    Ok(total)
+    crate::sink::write_slices::<256>(out, &[ip_hdr, &icmp_hdr, embedded]).map_err(|_| IpPacketError::BufferTooSmall)?;
+    Ok(ip_hdr.len() + 8 + embedded.len())
 }
 /// Builds a complete RFC 792 / RFC 9484 IPv4 + ICMPv4 error packet addressed to `invoking_packet`'s source IP with accurate RFC 1071 IPv4 and ICMPv4 checksums, capped at 576 bytes total.
 ///
 /// ```
-/// use core::net::Ipv4Addr;
-/// use marbhttp_header_secure::masque_ip::{build_icmpv4_time_exceeded, ipv4_checksum, parse_icmp_error_packet};
-/// use marbhttp_header_secure::SliceSink;
+/// use core::net::Ipv4Addr; use marbhttp_header_secure::masque_ip::{build_icmpv4_time_exceeded, ipv4_checksum, parse_icmp_error_packet}; use marbhttp_header_secure::SliceSink;
 ///
-/// let mut invoking: [u8; 20] = [
-///     0x45, 0x00, 0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x01, 0x11, 0x00, 0x00,
-///     192, 0, 2, 10, 198, 51, 100, 1,
-/// ];
-/// let csum = ipv4_checksum(&invoking);
-/// invoking[10..12].copy_from_slice(&csum.to_be_bytes());
-/// let mut buf = [0u8; 64];
-/// let mut sink = SliceSink::new(&mut buf);
-/// let len = build_icmpv4_time_exceeded(Ipv4Addr::new(192, 0, 2, 1), &invoking, &mut sink).unwrap();
-/// assert_eq!(len, sink.as_slice().len());
-/// let info = parse_icmp_error_packet(sink.as_slice()).unwrap();
+/// let mut invoking: [u8; 20] = [ 0x45, 0x00, 0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x01, 0x11, 0x00, 0x00, 192, 0, 2, 10, 198, 51, 100, 1, ]; let csum = ipv4_checksum(&invoking);
+/// invoking[10..12].copy_from_slice(&csum.to_be_bytes()); let mut buf = [0u8; 64]; let mut sink = SliceSink::new(&mut buf);
+/// let len = build_icmpv4_time_exceeded(Ipv4Addr::new(192, 0, 2, 1), &invoking, &mut sink).unwrap(); assert_eq!(len, sink.as_slice().len()); let info = parse_icmp_error_packet(sink.as_slice()).unwrap();
 /// assert_eq!((info.version, info.icmp_type, info.icmp_code), (4, 11, 0));
 /// ```
 #[inline(always)]
@@ -345,23 +283,18 @@ icmp_builders!(build_icmpv6_error, Ipv6Addr =>
     "Builds an ICMPv6 Packet Too Big (Type `2`, Code `0`) packet advertising `mtu` for `invoking_packet`." build_icmpv6_packet_too_big(mtu: u32) => Icmpv6Error::PacketTooBig { mtu };
     "Builds an ICMPv6 Destination Unreachable (Type `1`, `code`) packet for `invoking_packet`." build_icmpv6_dest_unreachable(code: u8) => Icmpv6Error::DestinationUnreachable { code };
 );
-/// Validated metadata extracted from an ICMPv4 or ICMPv6 error packet and its embedded invoking IP header.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct IcmpErrorInfo {
-    #[doc = "IP version (`4` for ICMPv4, `6` for ICMPv6)."]
-    pub version: u8,
-    #[doc = "ICMPv4 or ICMPv6 error type."]
-    pub icmp_type: u8,
-    #[doc = "ICMPv4 or ICMPv6 error code."]
-    pub icmp_code: u8,
-    #[doc = "Four-byte ICMP rest-of-header field (e.g. next-hop MTU)."]
-    pub rest_of_header: [u8; 4],
-    #[doc = "Validated outer IP header metadata."]
-    pub outer: IpPacketInfo,
-    #[doc = "Validated embedded invoking IP header metadata (note: `total_len` reflects the invoking header's declared length, which may exceed `invoking_len`)."]
-    pub invoking: IpPacketInfo,
-    #[doc = "Number of embedded invoking packet bytes actually present in the ICMP error payload."]
-    pub invoking_len: usize,
+crate::doc_struct! {
+    /// Validated metadata extracted from an ICMPv4 or ICMPv6 error packet and its embedded invoking IP header.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct IcmpErrorInfo {
+        version: u8 => "IP version (`4` for ICMPv4, `6` for ICMPv6).";
+        icmp_type: u8 => "ICMPv4 or ICMPv6 error type.";
+        icmp_code: u8 => "ICMPv4 or ICMPv6 error code.";
+        rest_of_header: [u8; 4] => "Four-byte ICMP rest-of-header field (e.g. next-hop MTU).";
+        outer: IpPacketInfo => "Validated outer IP header metadata.";
+        invoking: IpPacketInfo => "Validated embedded invoking IP header metadata (note: `total_len` reflects the invoking header's declared length, which may exceed `invoking_len`).";
+        invoking_len: usize => "Number of embedded invoking packet bytes actually present in the ICMP error payload.";
+    }
 }
 fn parse_ip_header_inner(packet: &[u8], require_full_len: bool) -> Result<IpPacketInfo, IpPacketError> {
     let &v_ihl = packet.first().ok_or(IpPacketError::Truncated)?;
@@ -419,10 +352,6 @@ pub fn validate_tunneled_icmp_error(packet: &[u8], assigned_addresses: &[Assigne
     bail_if!(!allowed_routes.iter().any(|r| r.matches(info.invoking.dst, info.invoking.ip_protocol)), IpPacketError::SpoofedInvokingPacket);
     Ok(info)
 }
-/// Validates an encapsulated IPv4 or IPv6 packet in a single O(1), allocation-free pass per RFC 9484 §6.
-pub fn validate_ip_packet(packet: &[u8]) -> Result<IpPacketInfo, IpPacketError> {
-    parse_ip_header_inner(packet, true)
-}
 /// Validates an encapsulated IPv4 or IPv6 packet and decrements its TTL (IPv4) or Hop Limit (IPv6) in O(1) with an incremental RFC 1624 IPv4 header checksum update.
 ///
 /// If TTL or Hop Limit is `<= 1`, returns [`IpPacketError::TtlExpired`] without mutating `packet`.
@@ -443,17 +372,15 @@ pub fn decrement_ip_ttl(packet: &mut [u8]) -> Result<IpPacketInfo, IpPacketError
     }
     Ok(info)
 }
-
 #[cfg(feature = "alloc")]
 mod templates {
     use super::{is_valid_ip_prefix, IpAddr, Ipv6Addr};
     use crate::{
         _swar::write_u64_slice,
-        bail_if,
+        bail_if, ret_if,
         uri::{percent_decode_cow, percent_encode_cow, EncodeSet},
     };
     use alloc::string::{String, ToString};
-
     crate::doc_err_enum! {
         /// Error returned by RFC 9298 / RFC 9484 URI template expansion and parsing.
         #[non_exhaustive]
@@ -462,7 +389,6 @@ mod templates {
             InvalidTemplate => "URI template, target host/IP, port, or request target was invalid.", "invalid MASQUE URI template or target";
         }
     }
-
     const fn validate_ip_prefix(addr: IpAddr, prefix_len: u8, allow_zero_prefix: bool) -> Result<(), MasqueTemplateError> {
         if is_valid_ip_prefix(addr, prefix_len, allow_zero_prefix) {
             Ok(())
@@ -470,7 +396,24 @@ mod templates {
             Err(MasqueTemplateError::InvalidTemplate)
         }
     }
-
+    fn is_dot_segment(seg: &[u8]) -> bool {
+        let Some(n1) = is_dot_token(seg) else { return false };
+        n1 == seg.len() || is_dot_token(&seg[n1..]).is_some_and(|n2| n1 + n2 == seg.len())
+    }
+    fn format_u64_stack(value: u64, buf: &mut [u8]) -> Result<&str, MasqueTemplateError> {
+        let len = write_u64_slice(value, buf).unwrap_or(0);
+        core::str::from_utf8(&buf[..len]).map_err(|_| MasqueTemplateError::InvalidTemplate)
+    }
+    #[inline(always)]
+    const fn is_invalid_uri_byte(b: u8) -> bool {
+        b <= 0x20 || b == 0x7f || b == b'#' || b == b'\\'
+    }
+    fn has_invalid_uri_chars(s: &str) -> bool {
+        s.as_bytes().iter().any(|&b| is_invalid_uri_byte(b))
+    }
+    fn has_dot_segments(s: &str) -> bool {
+        s.split(['?', '#']).next().unwrap_or(s).as_bytes().split(|&b| b == b'/').any(is_dot_segment)
+    }
     fn is_dot_token(b: &[u8]) -> Option<usize> {
         if b.first() == Some(&b'.') {
             Some(1)
@@ -479,10 +422,6 @@ mod templates {
         } else {
             None
         }
-    }
-    fn is_dot_segment(seg: &[u8]) -> bool {
-        let Some(n1) = is_dot_token(seg) else { return false };
-        n1 == seg.len() || is_dot_token(&seg[n1..]).is_some_and(|n2| n1 + n2 == seg.len())
     }
     struct ParsedTwoVarTemplate<'a> {
         lit0: &'a str,
@@ -507,9 +446,7 @@ mod templates {
                     let mut rel_end = 0usize;
                     while start + rel_end < bytes.len() {
                         let vb = bytes[start + rel_end];
-                        if vb == b'}' {
-                            break;
-                        }
+                        crate::brk_if!(vb == b'}');
                         bail_if!(is_invalid_uri_byte(vb), MasqueTemplateError::InvalidTemplate);
                         rel_end += 1;
                     }
@@ -595,10 +532,6 @@ mod templates {
         bail_if!(raw.is_empty() || raw.as_bytes().iter().any(|&b| matches!(b, b'/' | b'?' | b'#' | b'&' | b'=' | b'\\')), MasqueTemplateError::InvalidTemplate);
         percent_decode_cow(raw.as_bytes()).map_err(|_| MasqueTemplateError::InvalidTemplate)
     }
-    fn format_u64_stack(value: u64, buf: &mut [u8]) -> Result<&str, MasqueTemplateError> {
-        let len = write_u64_slice(value, buf).unwrap_or(0);
-        core::str::from_utf8(&buf[..len]).map_err(|_| MasqueTemplateError::InvalidTemplate)
-    }
     /// Expands an RFC 9298 §3 CONNECT-UDP URI template (RFC 6570 Level 1) containing `{target_host}` and `{target_port}`.
     ///
     /// Percent-encodes `target_host` (including IPv6 `:` characters; surrounding `[...]` brackets if present are stripped
@@ -624,40 +557,22 @@ mod templates {
         pub port: u16,
     }
     impl ConnectUdpTarget {
-        #[doc = "Returns the parsed [`IpAddr`] if [`Self::host`] is an IPv4 or IPv6 literal, or `None` for a domain name."]
-        #[inline]
-        pub fn ip(&self) -> Option<IpAddr> {
-            self.host.parse::<IpAddr>().ok()
+        crate::pub_getters! {
+            "Returns the parsed [`IpAddr`] if [`Self::host`] is an IPv4 or IPv6 literal, or `None` for a domain name." => ip(&self) -> Option<IpAddr> = self.host.parse::<IpAddr>().ok();
         }
-    }
-    #[inline(always)]
-    const fn is_invalid_uri_byte(b: u8) -> bool {
-        b <= 0x20 || b == 0x7f || b == b'#' || b == b'\\'
-    }
-    fn has_invalid_uri_chars(s: &str) -> bool {
-        s.as_bytes().iter().any(|&b| is_invalid_uri_byte(b))
-    }
-    fn has_dot_segments(s: &str) -> bool {
-        s.split(['?', '#']).next().unwrap_or(s).as_bytes().split(|&b| b == b'/').any(is_dot_segment)
     }
     fn has_invalid_uri_or_dot_segment(s: &str) -> bool {
         let bytes = s.as_bytes();
         let mut seg_start = 0usize;
         let mut in_path = true;
         for (i, &b) in bytes.iter().enumerate() {
-            if is_invalid_uri_byte(b) {
-                return true;
-            }
+            crate::ret_if!(is_invalid_uri_byte(b), true);
             if in_path {
                 if b == b'/' {
-                    if is_dot_segment(&bytes[seg_start..i]) {
-                        return true;
-                    }
+                    crate::ret_if!(is_dot_segment(&bytes[seg_start..i]), true);
                     seg_start = i + 1;
                 } else if b == b'?' {
-                    if is_dot_segment(&bytes[seg_start..i]) {
-                        return true;
-                    }
+                    crate::ret_if!(is_dot_segment(&bytes[seg_start..i]), true);
                     in_path = false;
                 }
             }
@@ -737,7 +652,6 @@ mod templates {
         };
         Ok(ConnectUdpTarget { host, port })
     }
-
     /// Parsed and validated RFC 9484 §3 `CONNECT-IP` target (`target`, `ip_protocol`).
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ConnectIpTarget {
@@ -823,6 +737,5 @@ mod templates {
         Ok(ConnectIpTarget { target, ip_protocol })
     }
 }
-
 #[cfg(feature = "alloc")]
 pub use templates::{expand_connect_ip_template, expand_connect_udp_template, parse_connect_ip_template, parse_connect_udp_template, ConnectIpTarget, ConnectUdpTarget, MasqueTemplateError};

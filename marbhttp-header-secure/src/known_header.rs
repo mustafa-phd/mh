@@ -71,7 +71,6 @@ define_known_headers! {
     SecWebSocketVersion => "sec-websocket-version", SecWebSocketProtocol => "sec-websocket-protocol",
     SecWebSocketExtensions => "sec-websocket-extensions",
 }
-
 const INDEX_EMPTY: u8 = 0xFF;
 const INDEX_OVERFLOW: u8 = 0xFE;
 #[derive(Clone, Copy)]
@@ -106,6 +105,10 @@ pub struct IndexedHeaderValuesIter<'a> {
 #[inline(always)]
 const fn phf_slot(len: usize, b0: u8, bm2: u8, bm1: u8) -> usize {
     (((len as u32) | (((b0 | 0x20) as u32) << 8) | (((bm2 | 0x20) as u32) << 16) | (((bm1 | 0x20) as u32) << 24)).wrapping_mul(PHF_MUL) >> 24) as usize
+}
+#[inline(always)]
+fn header_matches_target<'a>(h: &Header, buf: &'a [u8], target: &[u8]) -> Option<&'a [u8]> {
+    (h.name.len as usize == target.len() && h.name.get(buf).is_some_and(|n| eq_ascii_ci_fast(n, target))).then(|| h.value.get(buf)).flatten()
 }
 #[repr(C, align(64))]
 struct KnownTable {
@@ -163,14 +166,10 @@ fn eq_known_lower_row(a: &[u8], row: &[u8], len: usize) -> bool {
 #[inline(always)]
 pub fn classify_known_header(name: &[u8]) -> Option<KnownHeader> {
     let len = name.len();
-    if !(2..=32).contains(&len) {
-        return None;
-    }
+    crate::ret_if!(!(2..=32).contains(&len), None);
     let tail2 = u16::from_le_bytes([name[len - 2], name[len - 1]]) | 0x2020;
     let slot = KNOWN_TABLE_STATIC.phf[(((len as u32) | (((name[0] | 0x20) as u32) << 8) | ((tail2 as u32) << 16)).wrapping_mul(PHF_MUL) >> 24) as usize];
-    if slot.len as usize != len {
-        return None;
-    }
+    crate::ret_if!(slot.len as usize != len, None);
     let off = slot.off as usize;
     let row = KNOWN_TABLE_STATIC.buf.get(off..off + len)?;
     if eq_known_lower_row(name, row, len) {
@@ -182,9 +181,7 @@ pub fn classify_known_header(name: &[u8]) -> Option<KnownHeader> {
 #[inline]
 pub(crate) const fn classify_known_header_const(name: &[u8]) -> Option<KnownHeader> {
     let len = name.len();
-    if len < 2 || len > 32 {
-        return None;
-    }
+    crate::ret_if!(len < 2 || len > 32, None);
     let mut id = 0usize;
     while id < KnownHeader::COUNT {
         let row = known_name_bytes(id);
@@ -199,9 +196,7 @@ pub(crate) const fn classify_known_header_const(name: &[u8]) -> Option<KnownHead
                 }
                 i += 1;
             }
-            if matched {
-                return Some(KnownHeader::ALL[id]);
-            }
+            crate::ret_if!(matched, Some(KnownHeader::ALL[id]));
         }
         id += 1;
     }
@@ -245,15 +240,32 @@ pub(crate) const fn is_protected_connection_target_known(header: KnownHeader) ->
 pub fn is_protected_connection_target(name: &[u8]) -> bool {
     classify_known_header(name).is_some_and(is_protected_connection_target_known)
 }
-#[inline(always)]
-fn header_matches_target<'a>(h: &Header, buf: &'a [u8], target: &[u8]) -> Option<&'a [u8]> {
-    (h.name.len as usize == target.len() && h.name.get(buf).is_some_and(|n| eq_ascii_ci_fast(n, target))).then(|| h.value.get(buf)).flatten()
-}
 impl HeaderIndex {
     #[doc = "Creates an empty [`HeaderIndex`] with no headers recorded."]
     #[inline]
     pub const fn empty() -> Self {
         Self { multi_lo: 0, slots: [INDEX_EMPTY; KnownHeader::COUNT], multi_hi: 0 }
+    }
+    crate::pub_getters! {
+    #[inline(always)] const contains(&self, header: KnownHeader) -> bool => self.slots[header as usize] != INDEX_EMPTY, "Returns `true` in O(1) if `header` was observed at least once.";
+    #[inline] fn typed_try_get['a, H: crate::TypedHeader<'a>](&self, buf: &'a [u8], headers: &'a [Header]) -> Result<Option<H>, H::DecodeError> =>
+                self.typed_get(buf, headers).transpose(), "Looks up and decodes the first [`crate::TypedHeader`] occurrence, returning `Ok(None)` if absent.";
+    #[inline] fn typed_get_all['a, H: crate::TypedHeader<'a> + 'a](&self, buf: &'a [u8], headers: &'a [Header]) -> impl Iterator<Item = Result<H, H::DecodeError>> + 'a =>
+                self.iter_for_name(H::NAME, buf, headers).map(H::decode), "Returns a zero-allocation iterator decoding all [`crate::TypedHeader`] occurrences in `headers` referencing `buf`.";
+    #[inline] fn typed_get_combined['a, H: crate::CombinableTypedHeader<'a>](&self, buf: &'a [u8], headers: &'a [Header]) -> Option<Result<H, H::DecodeError>> =>
+                crate::decode_combined(self.iter_for_name(H::NAME, buf, headers)), "Decodes and combines all occurrences of [`crate::CombinableTypedHeader`] `H` in wire order.";
+    #[inline] fn typed_try_get_combined['a, H: crate::CombinableTypedHeader<'a>](&self, buf: &'a [u8], headers: &'a [Header]) -> Result<Option<H>, H::DecodeError> =>
+                self.typed_get_combined(buf, headers).transpose(), "Decodes and combines all occurrences of [`crate::CombinableTypedHeader`] `H`, returning `Ok(None)` if absent.";
+    }
+    #[doc = "Returns `true` in O(1) if `header` was observed two or more times."]
+    #[inline(always)]
+    pub const fn has_multiple(&self, header: KnownHeader) -> bool {
+        let k = header as u8;
+        if k < 64 {
+            (self.multi_lo & (1u64 << k)) != 0
+        } else {
+            (self.multi_hi & (1u8 << (k - 64))) != 0
+        }
     }
     #[inline(always)]
     fn record_slot_u8(&mut self, header: KnownHeader, slot_u8: u8) {
@@ -278,50 +290,23 @@ impl HeaderIndex {
         let mut idx = Self::empty();
         let blen = buf.len() as u64;
         let split = headers.len().min(INDEX_OVERFLOW as usize);
-        for (i, h) in headers[..split].iter().enumerate() {
+        let mut record = |h: &Header, slot: u8| {
             let nl = h.name.len as usize;
-            if !(2..=32).contains(&nl) {
-                continue;
-            }
+            crate::ret_if!(!(2..=32).contains(&nl));
             let (no, vo, vl) = (h.name.off as u64, h.value.off as u64, h.value.len as u64);
-            if ((no + nl as u64) > blen) | ((vo + vl) > blen) {
-                continue;
-            }
+            crate::ret_if!(((no + nl as u64) > blen) | ((vo + vl) > blen));
             let start = no as usize;
             if let Some(kh) = classify_known_header(&buf[start..start + nl]) {
-                idx.record_slot_u8(kh, i as u8);
+                idx.record_slot_u8(kh, slot);
             }
+        };
+        for (i, h) in headers[..split].iter().enumerate() {
+            record(h, i as u8);
         }
         for h in &headers[split..] {
-            let nl = h.name.len as usize;
-            if !(2..=32).contains(&nl) {
-                continue;
-            }
-            let (no, vo, vl) = (h.name.off as u64, h.value.off as u64, h.value.len as u64);
-            if ((no + nl as u64) > blen) | ((vo + vl) > blen) {
-                continue;
-            }
-            let start = no as usize;
-            if let Some(kh) = classify_known_header(&buf[start..start + nl]) {
-                idx.record_slot_u8(kh, INDEX_OVERFLOW);
-            }
+            record(h, INDEX_OVERFLOW);
         }
         idx
-    }
-    #[doc = "Returns `true` in O(1) if `header` was observed at least once."]
-    #[inline(always)]
-    pub const fn contains(&self, header: KnownHeader) -> bool {
-        self.slots[header as usize] != INDEX_EMPTY
-    }
-    #[doc = "Returns `true` in O(1) if `header` was observed two or more times."]
-    #[inline(always)]
-    pub const fn has_multiple(&self, header: KnownHeader) -> bool {
-        let k = header as u8;
-        if k < 64 {
-            (self.multi_lo & (1u64 << k)) != 0
-        } else {
-            (self.multi_hi & (1u8 << (k - 64))) != 0
-        }
     }
     #[doc = "Returns the first value [`Span`] for `header` in O(1) (or scanning from slot 254 on overflow)."]
     #[inline]
@@ -378,26 +363,6 @@ impl HeaderIndex {
             crate::TypedHeaderName::Custom(target) => headers.iter().find_map(|h| header_matches_target(h, buf, target))?,
         }))
     }
-    #[doc = "Looks up and decodes the first [`crate::TypedHeader`] occurrence, returning `Ok(None)` if absent."]
-    #[inline]
-    pub fn typed_try_get<'a, H: crate::TypedHeader<'a>>(&self, buf: &'a [u8], headers: &'a [Header]) -> Result<Option<H>, H::DecodeError> {
-        self.typed_get(buf, headers).transpose()
-    }
-    #[doc = "Returns a zero-allocation iterator decoding all [`crate::TypedHeader`] occurrences in `headers` referencing `buf`."]
-    #[inline]
-    pub fn typed_get_all<'a, H: crate::TypedHeader<'a> + 'a>(&self, buf: &'a [u8], headers: &'a [Header]) -> impl Iterator<Item = Result<H, H::DecodeError>> + 'a {
-        self.iter_for_name(H::NAME, buf, headers).map(H::decode)
-    }
-    #[doc = "Decodes and combines all occurrences of [`crate::CombinableTypedHeader`] `H` in wire order."]
-    #[inline]
-    pub fn typed_get_combined<'a, H: crate::CombinableTypedHeader<'a>>(&self, buf: &'a [u8], headers: &'a [Header]) -> Option<Result<H, H::DecodeError>> {
-        crate::decode_combined(self.iter_for_name(H::NAME, buf, headers))
-    }
-    #[doc = "Decodes and combines all occurrences of [`crate::CombinableTypedHeader`] `H`, returning `Ok(None)` if absent."]
-    #[inline]
-    pub fn typed_try_get_combined<'a, H: crate::CombinableTypedHeader<'a>>(&self, buf: &'a [u8], headers: &'a [Header]) -> Result<Option<H>, H::DecodeError> {
-        self.typed_get_combined(buf, headers).transpose()
-    }
 }
 impl<'a> Iterator for IndexedHeaderValuesIter<'a> {
     type Item = &'a [u8];
@@ -407,9 +372,7 @@ impl<'a> Iterator for IndexedHeaderValuesIter<'a> {
             self.first_direct = false;
             let val = self.headers.get(self.pos).and_then(|h| h.value.get(self.buf));
             self.pos = if self.scan_rest { self.pos + 1 } else { self.headers.len() };
-            if val.is_some() {
-                return val;
-            }
+            crate::ret_if!(val.is_some(), val);
         }
         while self.pos < self.headers.len() {
             let h = &self.headers[self.pos];

@@ -14,7 +14,7 @@
 //! assert_eq!(&sink.as_slice()[2..], b"https://example.com");
 //! ```
 
-use crate::{doc_err_enum, impl_error_display, sink::write_atomic, ByteSink};
+use crate::{doc_err_enum, impl_error_display, sink::ByteSink};
 
 /// Error returned while iterating a 16-bit big-endian length-prefixed RFC 8336 / RFC 9412 `ORIGIN` frame payload.
 #[non_exhaustive]
@@ -24,31 +24,22 @@ pub enum OriginPayloadError {
     Truncated,
 }
 impl_error_display!(OriginPayloadError { Truncated => "truncated ORIGIN frame payload" });
-
 /// Zero-copy iterator over 16-bit big-endian length-prefixed origin entries in an RFC 8336 / RFC 9412 `ORIGIN` frame payload.
 #[derive(Clone, Copy, Debug)]
 pub struct OriginPayloadIter<'a> {
     rest: &'a [u8],
 }
 impl<'a> OriginPayloadIter<'a> {
-    /// Creates a new [`OriginPayloadIter`] over `payload`.
-    #[inline(always)]
-    pub const fn new(payload: &'a [u8]) -> Self {
-        Self { rest: payload }
-    }
-    /// Returns the remaining unparsed bytes of the payload.
-    #[inline(always)]
-    pub const fn remaining(&self) -> &'a [u8] {
-        self.rest
+    crate::pub_getters! {
+        #[inline(always)] const fn new(payload: &'a [u8]) -> Self => Self { rest: payload }, "Creates a new [`OriginPayloadIter`] over `payload`.";
+        #[inline(always)] const remaining(&self) -> &'a [u8] => self.rest, "Returns the remaining unparsed bytes of the payload.";
     }
 }
 impl<'a> Iterator for OriginPayloadIter<'a> {
     type Item = Result<&'a [u8], OriginPayloadError>;
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        if self.rest.is_empty() {
-            return None;
-        }
+        crate::ret_if!(self.rest.is_empty(), None);
         let Some((&hdr, tail)) = self.rest.split_first_chunk::<2>() else {
             self.rest = b"";
             return Some(Err(OriginPayloadError::Truncated));
@@ -63,7 +54,6 @@ impl<'a> Iterator for OriginPayloadIter<'a> {
     }
 }
 impl core::iter::FusedIterator for OriginPayloadIter<'_> {}
-
 doc_err_enum! {
     /// Error returned while validating or encoding an RFC 8336 / RFC 9412 `ORIGIN` payload.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -73,9 +63,7 @@ doc_err_enum! {
         SinkOverflow => "The destination [`ByteSink`] ran out of capacity.", "ORIGIN destination byte sink overflow";
     }
 }
-
 crate::impl_from_sink_overflow!(OriginEncodeError => SinkOverflow);
-
 /// Validates `origins` and returns the exact encoded `ORIGIN` frame payload length in bytes.
 #[inline]
 pub fn payload_len(origins: &[&[u8]]) -> Result<usize, OriginEncodeError> {
@@ -86,7 +74,6 @@ pub fn payload_len(origins: &[&[u8]]) -> Result<usize, OriginEncodeError> {
     }
     Ok(plen)
 }
-
 /// Writes the length-prefixed `ORIGIN` payload directly into a pre-sized slice `dst`, returning bytes written.
 #[inline]
 pub fn write_payload_into_slice(origins: &[&[u8]], dst: &mut [u8]) -> usize {
@@ -101,40 +88,25 @@ pub fn write_payload_into_slice(origins: &[&[u8]], dst: &mut [u8]) -> usize {
     }
     off
 }
-
-#[cold]
-#[inline(never)]
-fn encode_payload_into_fallback(origins: &[&[u8]], total: usize, out: &mut dyn ByteSink) -> Result<usize, OriginEncodeError> {
-    if total <= 256 {
-        let mut buf = [0u8; 256];
-        write_payload_into_slice(origins, &mut buf[..total]);
-        out.try_extend_from_slice(&buf[..total])?;
-        return Ok(total);
-    }
-    if out.is_unbounded() {
-        out.reserve(total);
-    }
-    write_atomic(out, |s| {
-        for &o in origins {
-            s.try_extend_from_slice(&(o.len() as u16).to_be_bytes())?;
-            if !o.is_empty() {
-                s.try_extend_from_slice(o)?;
-            }
-        }
-        Ok(())
-    })
-}
-
 /// Transactionally appends the length-prefixed `ORIGIN` payload into `out`, returning bytes written.
 #[inline]
 pub fn encode_payload_into<S: ByteSink + ?Sized>(origins: &[&[u8]], out: &mut S) -> Result<usize, OriginEncodeError> {
     let total = payload_len(origins)?;
-    if total == 0 {
-        return Ok(0);
-    }
-    if let Some(dst) = out.try_claim_slice(total) {
-        write_payload_into_slice(origins, dst);
-        return Ok(total);
-    }
-    encode_payload_into_fallback(origins, total, &mut crate::sink::DynSinkRef(out))
+    crate::ret_if!(total == 0, Ok(0));
+    crate::sink::write_claimed_or_atomic(
+        &mut crate::sink::DynSinkRef(out),
+        total,
+        |dst| {
+            write_payload_into_slice(origins, dst);
+        },
+        |s| {
+            for &o in origins {
+                s.try_extend_from_slice(&(o.len() as u16).to_be_bytes())?;
+                if !o.is_empty() {
+                    s.try_extend_from_slice(o)?;
+                }
+            }
+            Ok(())
+        },
+    )
 }

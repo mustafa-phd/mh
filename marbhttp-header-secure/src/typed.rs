@@ -15,30 +15,19 @@ use crate::{
     link::{Link, LinkError},
     websocket::{SecWebSocketAccept, SecWebSocketExtensions, SecWebSocketKey, SecWebSocketProtocol, SecWebSocketVersion, Upgrade, WebSocketError},
 };
-#[doc = "Canonical header name for a [`TypedHeader`] implementation."]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum TypedHeaderName {
-    #[doc = "One of the 70 pre-indexed [`KnownHeader`] variants (O(1) lookup on [`crate::HeaderIndex`] and `HeaderMap`)."]
-    Known(KnownHeader),
-    #[doc = "A custom lowercase ASCII header name (e.g. `b\"x-custom\"`)."]
-    Custom(&'static [u8]),
+crate::doc_enum! {
+    #[doc = "Canonical header name for a [`TypedHeader`] implementation."]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum TypedHeaderName {
+        Known(KnownHeader) => "One of the 70 pre-indexed [`KnownHeader`] variants (O(1) lookup on [`crate::HeaderIndex`] and `HeaderMap`).";
+        Custom(&'static [u8]) => "A custom lowercase ASCII header name (e.g. `b\"x-custom\"`).";
+    }
 }
 impl TypedHeaderName {
-    #[doc = "Returns the canonical lowercase ASCII header name bytes."]
-    #[inline(always)]
-    pub const fn as_bytes(&self) -> &'static [u8] {
-        match *self {
-            Self::Known(kh) => kh.as_bytes(),
-            Self::Custom(name) => name,
-        }
-    }
-    #[doc = "Returns the [`KnownHeader`] variant if this name is pre-indexed."]
-    #[inline(always)]
-    pub const fn as_known(&self) -> Option<KnownHeader> {
-        match *self {
-            Self::Known(kh) => Some(kh),
-            Self::Custom(_) => None,
-        }
+    crate::pub_getters! {
+        #[inline(always)] const fn as_bytes(&self) -> &'static [u8] => match *self { Self::Known(kh) => kh.as_bytes(), Self::Custom(name) => name, }, "Returns the canonical lowercase ASCII header name bytes.";
+        #[inline(always)] const fn as_known(&self) -> Option<KnownHeader> =>
+            match *self { Self::Known(kh) => Some(kh), Self::Custom(_) => None, }, "Returns the [`KnownHeader`] variant if this name is pre-indexed.";
     }
 }
 #[doc = "Error returned when encoding and inserting/appending a [`TypedHeader`] into a header container."]
@@ -69,12 +58,8 @@ impl<E: core::error::Error + 'static> core::error::Error for TypedInsertError<E>
 /// Strongly-typed HTTP header codec bridging raw wire slices and structured header types.
 ///
 /// ```
-/// use marbhttp_header_secure::{SliceSink, StrictTransportSecurity, TypedHeader};
-/// let hsts = StrictTransportSecurity::decode(b"max-age=31536000; includeSubDomains").unwrap();
-/// assert_eq!((hsts.max_age, hsts.include_sub_domains), (31_536_000, true));
-/// let mut buf = [0u8; 64];
-/// let mut sink = SliceSink::new(&mut buf);
-/// TypedHeader::encode(&hsts, &mut sink).unwrap();
+/// use marbhttp_header_secure::{SliceSink, StrictTransportSecurity, TypedHeader}; let hsts = StrictTransportSecurity::decode(b"max-age=31536000; includeSubDomains").unwrap();
+/// assert_eq!((hsts.max_age, hsts.include_sub_domains), (31_536_000, true)); let mut buf = [0u8; 64]; let mut sink = SliceSink::new(&mut buf); TypedHeader::encode(&hsts, &mut sink).unwrap();
 /// assert_eq!(sink.as_slice(), b"max-age=31536000; includeSubDomains");
 /// ```
 pub trait TypedHeader<'a>: Sized {
@@ -173,11 +158,11 @@ macro_rules! def_known_newtype {
             pub fn parse(value: &$($lt)? [u8]) -> Result<Self, $de> {
                 ($dec)(value).map(Self)
             }
-            /// Transactionally encodes `self` into `out`.
-            #[inline]
-            pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, $ee> {
-                ($enc)(&self.0, out)
-            }
+            #[doc = "Transactionally encodes `self` into `out`."]
+#[inline]
+pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, $ee> {
+($enc)(&self.0, out)
+}
         }
         impl_typed_headers! {
             $ty $(<$lt>)? => (TypedHeaderName::Known(KnownHeader::$kh), $de, $ee, Self::parse, Self::encode);
@@ -213,10 +198,8 @@ macro_rules! def_validated_slice_header {
                 ($validate)(s)?;
                 Ok(Self(s))
             }
-            /// Returns the validated, OWS-trimmed wire byte slice.
-            #[inline(always)]
-            pub const fn as_bytes(&self) -> &'a [u8] {
-                self.0
+            crate::pub_getters! {
+                #[inline(always)] const as_bytes(&self) -> &'a [u8] => self.0, "Returns the validated, OWS-trimmed wire byte slice.";
             }
             /// Transactionally encodes the validated wire bytes into `out`.
             #[inline]
@@ -254,10 +237,8 @@ def_validated_slice_header! {
     pub struct Host => Host, validate_host_header;
 }
 impl<'a> Host<'a> {
-    /// Parses the validated `Host` header into its [`crate::uri::Authority`] components.
-    #[inline]
-    pub fn authority(&self) -> Result<crate::uri::Authority, SecureError> {
-        crate::uri::parse_authority_bytes(self.0)
+    crate::pub_getters! {
+        "Parses the validated `Host` header into its [`crate::uri::Authority`] components." => authority(&self) -> Result<crate::uri::Authority, SecureError> = crate::uri::parse_authority_bytes(self.0);
     }
 }
 def_known_newtype! {
@@ -371,9 +352,7 @@ fn validate_connection_line(raw: &[u8]) -> Result<&[u8], SecureError> {
     let mut count = 0usize;
     for part in s.split(|&b| b == b',') {
         let tok = crate::trim_ows(part);
-        if tok.is_empty() {
-            continue;
-        }
+        crate::cont_if!(tok.is_empty());
         crate::ensure!(crate::is_tchar(tok), SecureError::MalformedHeaderValue);
         count += 1;
     }
@@ -384,40 +363,22 @@ fn validate_connection_line(raw: &[u8]) -> Result<&[u8], SecureError> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Connection<'a>(CombinedLines<'a>);
 impl<'a> Connection<'a> {
-    /// Parses and validates a single `Connection` header field value.
+    crate::pub_getters! {
+    "Parses and validates a single `Connection` header field value." => fn parse(value: &'a [u8]) -> Result<Self, SecureError> = Ok(Self(CombinedLines::single(validate_connection_line(value)?)));
+    #[inline(always)] lines(&self) -> &[&'a [u8]] => self.0.as_slice(), "Returns the validated header line slices combined in this `Connection` header.";
+    "Returns `true` if `close` is present in the combined `Connection` options." => has_close(&self) -> bool = self.contains(b"close");
+    "Returns `true` if `keep-alive` is present in the combined `Connection` options." => has_keep_alive(&self) -> bool = self.contains(b"keep-alive");
+    "Returns `true` if `upgrade` is present in the combined `Connection` options." => has_upgrade(&self) -> bool = self.contains(b"upgrade");
+    }
+    #[doc = "Transactionally encodes the combined `Connection` header value into `out`."]
     #[inline]
-    pub fn parse(value: &'a [u8]) -> Result<Self, SecureError> {
-        Ok(Self(CombinedLines::single(validate_connection_line(value)?)))
+    pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
+        self.0.encode(out)
     }
-    /// Returns the validated header line slices combined in this `Connection` header.
-    #[inline(always)]
-    pub fn lines(&self) -> &[&'a [u8]] {
-        self.0.as_slice()
-    }
-    /// Returns `true` if any combined `Connection` option matches `token` ASCII case-insensitively.
+    #[doc = "Returns `true` if any combined `Connection` option matches `token` ASCII case-insensitively."]
     #[inline]
     pub fn contains(&self, token: &[u8]) -> bool {
         self.lines().iter().flat_map(|line| line.split(|&b| b == b',')).map(crate::trim_ows).any(|tok| !tok.is_empty() && crate::eq_ascii_ci_fast(tok, token))
-    }
-    /// Returns `true` if `close` is present in the combined `Connection` options.
-    #[inline]
-    pub fn has_close(&self) -> bool {
-        self.contains(b"close")
-    }
-    /// Returns `true` if `keep-alive` is present in the combined `Connection` options.
-    #[inline]
-    pub fn has_keep_alive(&self) -> bool {
-        self.contains(b"keep-alive")
-    }
-    /// Returns `true` if `upgrade` is present in the combined `Connection` options.
-    #[inline]
-    pub fn has_upgrade(&self) -> bool {
-        self.contains(b"upgrade")
-    }
-    /// Transactionally encodes the combined `Connection` header value into `out`.
-    #[inline]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
-        self.0.encode(out)
     }
 }
 impl<'a> CombinableTypedHeader<'a> for Connection<'a> {
@@ -439,19 +400,13 @@ impl<'a> TransferEncoding<'a> {
         let chunked = crate::te_list_line(value).ok_or(SecureError::MalformedTransferEncoding)?;
         Ok(Self { lines: CombinedLines::single(crate::trim_ows(value)), chunked })
     }
-    /// Returns `true` if `chunked` is the final transfer coding.
-    #[inline(always)]
-    pub const fn is_chunked(&self) -> bool {
-        self.chunked
+    crate::pub_getters! {
+    #[inline(always)] const is_chunked(&self) -> bool => self.chunked, "Returns `true` if `chunked` is the final transfer coding.";
+    #[inline(always)] lines(&self) -> &[&'a [u8]] => self.lines.as_slice(), "Returns the validated header line slices combined in this `Transfer-Encoding` header.";
     }
-    /// Returns the validated header line slices combined in this `Transfer-Encoding` header.
-    #[inline(always)]
-    pub fn lines(&self) -> &[&'a [u8]] {
-        self.lines.as_slice()
-    }
-    /// Transactionally encodes the combined `Transfer-Encoding` header value into `out`.
+    #[doc = "Transactionally encodes the combined `Transfer-Encoding` header value into `out`."]
     #[inline]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
+    pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
         self.lines.encode(out)
     }
 }

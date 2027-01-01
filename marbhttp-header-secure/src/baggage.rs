@@ -46,13 +46,24 @@ crate::impl_from_sink_overflow!(BaggageError => Overflow);
 pub const fn is_baggage_octet(b: u8) -> bool {
     b >= 0x21 && b <= 0x7e && !matches!(b, b'"' | b',' | b';' | b'\\')
 }
-/// Returns `true` if every byte in `val` is a valid W3C Baggage `baggage-octet`.
+#[doc = "Returns `true` if every byte in `val` is a valid W3C Baggage `baggage-octet`."]
 #[inline]
 pub fn is_valid_baggage_value(val: &[u8]) -> bool {
-    if val.len() < 8 {
-        return val.iter().all(|&b| is_baggage_octet(b));
-    }
+    crate::ret_if!(val.len() < 8, val.iter().all(|&b| is_baggage_octet(b)));
     crate::cookie::is_cookie_octets(val)
+}
+#[doc = "Transactionally validates and encodes a single `(key, value, properties)` member into `out`."]
+#[inline]
+pub fn encode_baggage_member_with_properties<S: ByteSink + ?Sized>(key: &[u8], value: &[u8], properties: &[BaggageProperty<'_>], out: &mut S) -> Result<usize, BaggageError> {
+    encode_member_with_props_dyn(key, value, properties, &mut crate::sink::DynSinkRef(out))
+}
+crate::pub_getters! {
+#[inline(always)] const fn parse_baggage(input: &[u8]) -> BaggageIter<'_> => BaggageIter(StreamCursor::new(input)), "Parses a W3C `baggage` header value into a zero-copy streaming [`BaggageIter`].";
+}
+#[doc = "Transactionally validates and encodes a slice of [`BaggageMember`] entries into `out` as a comma-separated W3C `baggage` header value."]
+#[inline]
+pub fn encode_baggage<S: ByteSink + ?Sized>(members: &[BaggageMember<'_>], out: &mut S) -> Result<usize, BaggageError> {
+    encode_baggage_dyn(members, &mut crate::sink::DynSinkRef(out))
 }
 /// A single validated property (`key` or `key=value`) attached to a [`BaggageMember`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -71,9 +82,7 @@ impl<'a> Iterator for BaggagePropertyIter<'a> {
     type Item = BaggageProperty<'a>;
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        if self.rem.is_empty() {
-            return None;
-        }
+        crate::ret_if!(self.rem.is_empty(), None);
         let (seg, rest) = split_byte_swar(self.rem, b';');
         self.rem = rest.unwrap_or(b"");
         let seg = trim_ows(seg);
@@ -94,10 +103,12 @@ pub struct BaggageMember<'a> {
     raw_properties: &'a [u8],
 }
 impl<'a> BaggageMember<'a> {
-    /// Creates a new [`BaggageMember`] without properties (validated on [`Self::encode`]).
-    #[inline(always)]
-    pub const fn new(key: &'a [u8], value: &'a [u8]) -> Self {
-        Self { key, value, raw_properties: b"" }
+    crate::pub_getters! {
+        #[inline(always)] const fn new(key: &'a [u8], value: &'a [u8]) -> Self => Self { key, value, raw_properties: b"" }, "Creates a new [`BaggageMember`] without properties (validated on [`Self::encode`]).";
+        #[inline(always)] const raw_properties(&self) -> &'a [u8] => self.raw_properties, "Returns the raw `;`-separated properties slice (empty if no properties are attached).";
+        #[inline(always)] const has_properties(&self) -> bool => !self.raw_properties.is_empty(), "Returns `true` if this member has at least one property.";
+        #[inline(always)] const fn properties(&self) -> BaggagePropertyIter<'a> =>
+            BaggagePropertyIter { rem: self.raw_properties }, "Returns a zero-copy iterator over all validated [`BaggageProperty`] items on this member.";
     }
     /// Parses and validates a single W3C Baggage list member (without commas).
     pub fn parse(raw: &'a [u8]) -> Result<Self, BaggageError> {
@@ -121,21 +132,6 @@ impl<'a> BaggageMember<'a> {
             return Err(BaggageError::InvalidProperty);
         }
         Ok(Self { key, value, raw_properties: raw_props })
-    }
-    /// Returns the raw `;`-separated properties slice (empty if no properties are attached).
-    #[inline(always)]
-    pub const fn raw_properties(&self) -> &'a [u8] {
-        self.raw_properties
-    }
-    /// Returns `true` if this member has at least one property.
-    #[inline(always)]
-    pub const fn has_properties(&self) -> bool {
-        !self.raw_properties.is_empty()
-    }
-    /// Returns a zero-copy iterator over all validated [`BaggageProperty`] items on this member.
-    #[inline(always)]
-    pub const fn properties(&self) -> BaggagePropertyIter<'a> {
-        BaggagePropertyIter { rem: self.raw_properties }
     }
     /// Looks up the first property matching `key` (exact case-sensitive match per W3C Baggage).
     ///
@@ -225,13 +221,7 @@ impl<'a> Iterator for BaggageIter<'a> {
     }
 }
 impl core::iter::FusedIterator for BaggageIter<'_> {}
-/// Parses a W3C `baggage` header value into a zero-copy streaming [`BaggageIter`].
-#[inline(always)]
-pub const fn parse_baggage(input: &[u8]) -> BaggageIter<'_> {
-    BaggageIter(StreamCursor::new(input))
-}
-/// Validates all members in `input` and returns the last [`BaggageMember`] matching `key`
-/// (last-wins deduplication semantics per W3C Baggage §3.2.1.3).
+/// Validates all members in `input` and returns the last [`BaggageMember`] matching `key` (last-wins deduplication semantics per W3C Baggage §3.2.1.3).
 pub fn find_baggage<'a>(input: &'a [u8], key: &[u8]) -> Result<Option<BaggageMember<'a>>, BaggageError> {
     let mut found = None;
     for res in parse_baggage(input) {
@@ -253,11 +243,6 @@ fn encode_baggage_dyn(members: &[BaggageMember<'_>], out: &mut dyn ByteSink) -> 
         est = est.saturating_add(m.key.len() + 1 + m.value.len() + m.raw_properties.len() + usize::from(!m.raw_properties.is_empty()));
     }
     crate::sink::stage_atomic::<256, _>(out, est, |st| write_separated(st, members, b", ", |m, s| m.encode_into(s)))
-}
-/// Transactionally validates and encodes a slice of [`BaggageMember`] entries into `out` as a comma-separated W3C `baggage` header value.
-#[inline]
-pub fn encode_baggage<S: ByteSink + ?Sized>(members: &[BaggageMember<'_>], out: &mut S) -> Result<usize, BaggageError> {
-    encode_baggage_dyn(members, &mut crate::sink::DynSinkRef(out))
 }
 #[cold]
 #[inline(never)]
@@ -288,11 +273,6 @@ fn encode_member_with_props_dyn(key: &[u8], value: &[u8], properties: &[BaggageP
         Ok(())
     })
 }
-/// Transactionally validates and encodes a single `(key, value, properties)` member into `out`.
-#[inline]
-pub fn encode_baggage_member_with_properties<S: ByteSink + ?Sized>(key: &[u8], value: &[u8], properties: &[BaggageProperty<'_>], out: &mut S) -> Result<usize, BaggageError> {
-    encode_member_with_props_dyn(key, value, properties, &mut crate::sink::DynSinkRef(out))
-}
 /// Zero-copy validated W3C `baggage` header wrapper implementing [`crate::TypedHeader`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Baggage<'a> {
@@ -311,25 +291,16 @@ impl<'a> Baggage<'a> {
         }
         Ok(Self { raw: trimmed, count })
     }
-    /// Returns the number of list members in this `baggage` header.
-    #[inline(always)]
-    pub const fn len(&self) -> usize {
-        self.count
+    crate::pub_getters! {
+    #[inline(always)] const len(&self) -> usize => self.count, "Returns the number of list members in this `baggage` header.";
+    #[inline(always)] const is_empty(&self) -> bool => self.count == 0, "Returns `true` if this `baggage` header contains zero members.";
+    #[inline(always)] const as_bytes(&self) -> &'a [u8] => self.raw, "Returns the validated raw header bytes.";
+    #[inline(always)] const iter(&self) -> BaggageIter<'a> => parse_baggage(self.raw), "Returns a zero-copy iterator over all validated [`BaggageMember`] items.";
     }
-    /// Returns `true` if this `baggage` header contains zero members.
-    #[inline(always)]
-    pub const fn is_empty(&self) -> bool {
-        self.count == 0
-    }
-    /// Returns the validated raw header bytes.
-    #[inline(always)]
-    pub const fn as_bytes(&self) -> &'a [u8] {
-        self.raw
-    }
-    /// Returns a zero-copy iterator over all validated [`BaggageMember`] items.
-    #[inline(always)]
-    pub const fn iter(&self) -> BaggageIter<'a> {
-        parse_baggage(self.raw)
+    #[doc = "Transactionally encodes this validated `baggage` header into `out`."]
+    #[inline]
+    pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, BaggageError> {
+        write_atomic_slice(out, self.raw)
     }
     /// Returns the last [`BaggageMember`] matching `key` (per W3C Baggage deduplication rules).
     #[inline]
@@ -354,11 +325,6 @@ impl<'a> Baggage<'a> {
             rem = prev;
         }
         None
-    }
-    /// Transactionally encodes this validated `baggage` header into `out`.
-    #[inline]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, BaggageError> {
-        write_atomic_slice(out, self.raw)
     }
 }
 crate::typed::impl_typed_headers! {

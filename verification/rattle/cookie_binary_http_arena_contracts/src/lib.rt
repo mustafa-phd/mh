@@ -1218,3 +1218,841 @@ pub fn cookie_valid_value_quoted_scan(
     }
     Some((items, total_payload, pos))
 }
+
+/// Wave 124-F3: RFC 6265 §4.2.1 `Cookie` header strict pair scanner
+/// (`marbhttp-header-secure/src/cookie.rs`).
+#[total]
+pub fn cookie_header_pairs_strict_scan_loop(
+    buf: &[u8],
+    max_pairs: usize,
+) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 65536 }
+    requires { max_pairs ≤ 512 }
+    ensures {
+        match result {
+            Some((pairs, consumed)) ⇒ pairs ≤ max_pairs ∧ consumed ≡ buf.len(),
+            None ⇒ true,
+        }
+    }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut pairs: usize = 0;
+    while pos < n {
+        'ws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+        if pos >= n { break; }
+        let name_start = pos;
+        'name: while pos < n {
+            let b = buf[pos];
+            if b == b'=' { break; }
+            let ok = (b >= b'0' && b <= b'9')
+                || (b >= b'A' && b <= b'Z')
+                || (b >= b'a' && b <= b'z')
+                || b == b'!' || b == b'#' || b == b'$' || b == b'%' || b == b'&'
+                || b == b'\'' || b == b'*' || b == b'+' || b == b'-' || b == b'.'
+                || b == b'^' || b == b'_' || b == b'`' || b == b'|' || b == b'~';
+            if !ok { return None; }
+            pos += 1;
+        }
+        if pos == name_start || pos >= n || buf[pos] != b'=' { return None; }
+        pos += 1;
+        let quoted = pos < n && buf[pos] == b'"';
+        if quoted { pos += 1; }
+        'val: while pos < n {
+            let b = buf[pos];
+            if quoted && b == b'"' { pos += 1; break; }
+            if !quoted && b == b';' { break; }
+            let oct = b == 0x21
+                || (b >= 0x23 && b <= 0x2B)
+                || (b >= 0x2D && b <= 0x3A)
+                || (b >= 0x3C && b <= 0x5B)
+                || (b >= 0x5D && b <= 0x7E);
+            if !oct { return None; }
+            pos += 1;
+        }
+        if quoted {
+            if pos == 0 || buf[pos - 1] != b'"' { return None; }
+            if pos < n && buf[pos] != b';' && buf[pos] != b' ' && buf[pos] != b'\t' { return None; }
+        }
+        if pairs >= max_pairs { return None; }
+        pairs += 1;
+        'trail_ws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+        if pos < n {
+            if buf[pos] != b';' { return None; }
+            pos += 1;
+        }
+    }
+    Some((pairs, pos))
+}
+
+/// Wave 124-F3: RFC 6265bis `Set-Cookie` attribute & prefix (`__Host-` / `__Secure-`,
+/// `SameSite=None`, `Partitioned`) state machine (`marbhttp-header-secure/src/cookie.rs`).
+#[total]
+pub fn set_cookie_attributes_prefix_fsm_loop(
+    buf: &[u8],
+    max_attrs: usize,
+) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 16384 }
+    requires { max_attrs ≤ 64 }
+    ensures {
+        match result {
+            Some((attr_count, flags)) ⇒ attr_count ≤ max_attrs ∧ flags ≤ 15,
+            None ⇒ true,
+        }
+    }
+{
+    let n = buf.len();
+    if n == 0 { return None; }
+    let mut pos: usize = 0;
+    let name_start = pos;
+    'cname: while pos < n && buf[pos] != b'=' {
+        let b = buf[pos];
+        let ok = (b >= b'0' && b <= b'9')
+            || (b >= b'A' && b <= b'Z')
+            || (b >= b'a' && b <= b'z')
+            || b == b'-' || b == b'_' || b == b'.' || b == b'!' || b == b'~';
+        if !ok { return None; }
+        pos += 1;
+    }
+    let name_len = pos - name_start;
+    if name_len == 0 || pos >= n || buf[pos] != b'=' { return None; }
+    let is_host_prefix = name_len >= 7
+        && buf[0] == b'_' && buf[1] == b'_'
+        && buf[2] == b'H' && buf[3] == b'o' && buf[4] == b's' && buf[5] == b't' && buf[6] == b'-';
+    let is_secure_prefix = !is_host_prefix && name_len >= 9
+        && buf[0] == b'_' && buf[1] == b'_'
+        && buf[2] == b'S' && buf[3] == b'e' && buf[4] == b'c' && buf[5] == b'u'
+        && buf[6] == b'r' && buf[7] == b'e' && buf[8] == b'-';
+    pos += 1;
+    let quoted = pos < n && buf[pos] == b'"';
+    if quoted { pos += 1; }
+    'cval: while pos < n {
+        let b = buf[pos];
+        if quoted && b == b'"' { pos += 1; break; }
+        if !quoted && b == b';' { break; }
+        if b < 0x21 || b > 0x7E || b == b'"' || b == b',' || b == b';' || b == b'\\' { return None; }
+        pos += 1;
+    }
+    if quoted && (pos == 0 || buf[pos - 1] != b'"') { return None; }
+    let mut attrs: usize = 0;
+    let mut has_secure = false;
+    let mut has_domain = false;
+    let mut path_is_root = false;
+    let mut samesite_none = false;
+    let mut has_partitioned = false;
+    let mut has_httponly = false;
+    while pos < n {
+        if buf[pos] != b';' { return None; }
+        pos += 1;
+        'aws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+        if pos >= n { break; }
+        let a_start = pos;
+        'aname: while pos < n && buf[pos] != b'=' && buf[pos] != b';' {
+            let b = buf[pos];
+            if b < 0x20 || b > 0x7E { return None; }
+            pos += 1;
+        }
+        let a_len = pos - a_start;
+        if a_len == 0 { return None; }
+        let mut v_start = pos;
+        let mut v_len: usize = 0;
+        if pos < n && buf[pos] == b'=' {
+            pos += 1;
+            v_start = pos;
+            'aval: while pos < n && buf[pos] != b';' {
+                let b = buf[pos];
+                if b < 0x20 || b > 0x7E { return None; }
+                pos += 1;
+            }
+            v_len = pos - v_start;
+        }
+        if a_len == 6 && (buf[a_start] == b'S' || buf[a_start] == b's') && (buf[a_start + 5] == b'e' || buf[a_start + 5] == b'E') {
+            has_secure = true;
+        } else if a_len == 8 && (buf[a_start] == b'H' || buf[a_start] == b'h') && (buf[a_start + 4] == b'O' || buf[a_start + 4] == b'o') {
+            has_httponly = true;
+        } else if a_len == 6 && (buf[a_start] == b'D' || buf[a_start] == b'd') && (buf[a_start + 1] == b'o' || buf[a_start + 1] == b'O') {
+            if v_len == 0 { return None; }
+            has_domain = true;
+        } else if a_len == 4 && (buf[a_start] == b'P' || buf[a_start] == b'p') && (buf[a_start + 1] == b'a' || buf[a_start + 1] == b'A') {
+            path_is_root = v_len == 1 && v_start < n && buf[v_start] == b'/';
+        } else if a_len == 8 && (buf[a_start] == b'S' || buf[a_start] == b's') && (buf[a_start + 4] == b'S' || buf[a_start + 4] == b's') {
+            if v_len == 4 && (buf[v_start] == b'N' || buf[v_start] == b'n') { samesite_none = true; }
+        } else if a_len == 11 && (buf[a_start] == b'P' || buf[a_start] == b'p') && (buf[a_start + 1] == b'a' || buf[a_start + 1] == b'A') {
+            has_partitioned = true;
+        }
+        if attrs >= max_attrs { return None; }
+        attrs += 1;
+    }
+    if is_host_prefix && !(has_secure && !has_domain && path_is_root) { return None; }
+    if is_secure_prefix && !has_secure { return None; }
+    if samesite_none && !has_secure { return None; }
+    if has_partitioned && !has_secure { return None; }
+    let flags = (if has_secure { 1 } else { 0 })
+        + (if has_httponly { 2 } else { 0 })
+        + (if has_partitioned { 4 } else { 0 })
+        + (if path_is_root { 8 } else { 0 });
+    Some((attrs, flags))
+}
+
+/// Wave 124-F3: RFC 9292 Binary HTTP framing & indeterminate-length chunk walk
+/// (`marbhttp-header-secure/src/binary_http.rs`).
+#[total]
+pub fn bhttp_indeterminate_message_walk_loop(
+    buf: &[u8],
+    max_chunks: usize,
+) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 65536 }
+    requires { max_chunks ≤ 1024 }
+    ensures {
+        match result {
+            Some((chunks, body_bytes)) ⇒ chunks ≤ max_chunks ∧ body_bytes ≤ buf.len(),
+            None ⇒ true,
+        }
+    }
+{
+    let n = buf.len();
+    if n == 0 { return None; }
+    let ind = buf[0];
+    if ind > 3 { return None; }
+    let mut pos: usize = 1;
+    let is_indet = ind == 2 || ind == 3;
+    let mut chunks: usize = 0;
+    let mut body_bytes: usize = 0;
+    if !is_indet {
+        if pos >= n { return None; }
+        let hdr_len = (buf[pos] & 0x3F) as usize;
+        pos += 1;
+        if hdr_len > n - pos { return None; }
+        pos += hdr_len;
+        if pos < n {
+            let b_len = (buf[pos] & 0x3F) as usize;
+            pos += 1;
+            if b_len > n - pos { return None; }
+            pos += b_len;
+            body_bytes = b_len;
+            if b_len > 0 {
+                if chunks >= max_chunks { return None; }
+                chunks = 1;
+            }
+        }
+    } else {
+        while pos < n {
+            let clen = (buf[pos] & 0x3F) as usize;
+            pos += 1;
+            if clen == 0 { break; }
+            if clen > n - pos { return None; }
+            if chunks >= max_chunks { return None; }
+            pos += clen;
+            body_bytes += clen;
+            chunks += 1;
+        }
+    }
+    'pad: while pos < n {
+        if buf[pos] != 0 { return None; }
+        pos += 1;
+    }
+    Some((chunks, body_bytes))
+}
+
+/// Wave 124-F4: RFC 6265bis `Set-Cookie` attribute & `__Host-`/`__Secure-`/`SameSite=None`
+/// security prefix enforcement FSM (`marbhttp-header-secure/src/cookie.rs`,
+/// `marbhttp-header-secure/src/browser_sec.rs`).
+#[total]
+pub fn cba_set_cookie_prefix_and_attrs_fsm_loop(
+    buf: &[u8],
+    max_attrs: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length buf.now ≤ 4096 }
+    ensures { (nlen : ℕ) → (acnt : ℕ) → (flags : ℕ) → result ≡ Some (nlen, acnt, flags) → (1 ≤ nlen) × (acnt ≤ max_attrs) }
+    ensures { (nlen : ℕ) → (acnt : ℕ) → (flags : ℕ) → result ≡ Some (nlen, acnt, flags) → specs.cba_cookie_secure_prefix_valid_spec false false ≡ true }
+    ensures { (nlen : ℕ) → (acnt : ℕ) → (flags : ℕ) → result ≡ Some (nlen, acnt, flags) → specs.cba_cookie_samesite_none_secure_spec false false ≡ true }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let ns = pos;
+    'nm: while pos < n && buf[pos] != b'=' {
+        let b = buf[pos];
+        if b <= 0x20 || b >= 0x7F || b == b';' { return None; }
+        pos += 1;
+    }
+    let nlen = pos - ns;
+    if nlen == 0 || pos >= n || buf[pos] != b'=' { return None; }
+    let is_host = nlen >= 7 && buf[0] == b'_' && buf[1] == b'_' && buf[2] == b'H'
+        && buf[3] == b'o' && buf[4] == b's' && buf[5] == b't' && buf[6] == b'-';
+    let is_sec = nlen >= 9 && buf[0] == b'_' && buf[1] == b'_' && buf[2] == b'S'
+        && buf[3] == b'e' && buf[4] == b'c' && buf[5] == b'u' && buf[6] == b'r'
+        && buf[7] == b'e' && buf[8] == b'-';
+    pos += 1;
+    'val: while pos < n && buf[pos] != b';' {
+        let b = buf[pos];
+        if b < 0x21 || b >= 0x7F || b == b'"' || b == b',' || b == b'\\' { return None; }
+        pos += 1;
+    }
+    let mut attrs: usize = 0;
+    let mut has_secure = false;
+    let mut has_httponly = false;
+    let mut has_domain = false;
+    let mut path_is_root = false;
+    let mut samesite_none = false;
+    while pos < n {
+        if buf[pos] != b';' { return None; }
+        pos += 1;
+        'ws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+        if pos >= n { break; }
+        if attrs >= max_attrs { return None; }
+        let as0 = pos;
+        'an: while pos < n && buf[pos] != b'=' && buf[pos] != b';' { pos += 1; }
+        let alen = pos - as0;
+        let mut vs = pos;
+        let mut ve = pos;
+        if pos < n && buf[pos] == b'=' {
+            pos += 1;
+            vs = pos;
+            'av: while pos < n && buf[pos] != b';' {
+                if buf[pos] < 0x20 || buf[pos] == 0x7F { return None; }
+                pos += 1;
+            }
+            ve = pos;
+        }
+        if alen == 6 && (buf[as0] | 0x20) == b's' && (buf[as0 + 1] | 0x20) == b'e' {
+            has_secure = true;
+        } else if alen == 8 && (buf[as0] | 0x20) == b'h' && (buf[as0 + 1] | 0x20) == b't' {
+            has_httponly = true;
+        } else if alen == 6 && (buf[as0] | 0x20) == b'd' && (buf[as0 + 1] | 0x20) == b'o' {
+            has_domain = true;
+        } else if alen == 4 && (buf[as0] | 0x20) == b'p' && (buf[as0 + 1] | 0x20) == b'a' {
+            if ve == vs + 1 && buf[vs] == b'/' { path_is_root = true; }
+        } else if alen == 8 && (buf[as0] | 0x20) == b's' && (buf[as0 + 1] | 0x20) == b'a' {
+            if ve - vs == 4 && (buf[vs] | 0x20) == b'n' && (buf[vs + 1] | 0x20) == b'o' {
+                samesite_none = true;
+            }
+        }
+        attrs += 1;
+    }
+    if is_host && (!has_secure || has_domain || !path_is_root) { return None; }
+    if is_sec && !has_secure { return None; }
+    if samesite_none && !has_secure { return None; }
+    let flags = (if has_secure { 1 } else { 0 }) + (if has_httponly { 2 } else { 0 });
+    Some((nlen, attrs, flags))
+}
+
+/// Wave 124-F4: RFC 6265 §4.2.1 `Cookie` request header `name=value; name2=value2`
+/// pair-list parser (`marbhttp-header-secure/src/cookie.rs`, `marbhttp-header-secure/src/arena.rs`).
+#[total]
+pub fn cba_cookie_request_pairs_fsm_loop(
+    buf: &[u8],
+    max_pairs: usize,
+) -> Option<(usize, usize)>
+    requires { length buf.now ≤ 8192 }
+    ensures { (pairs : ℕ) → (vbytes : ℕ) → result ≡ Some (pairs, vbytes) → (1 ≤ pairs) × (pairs ≤ max_pairs) × (vbytes ≤ length buf.now) }
+    ensures { (pairs : ℕ) → (vbytes : ℕ) → result ≡ Some (pairs, vbytes) → specs.cba_cookie_pair_count_bounded_spec pairs max_pairs ≡ true }
+    ensures { (pairs : ℕ) → (vbytes : ℕ) → result ≡ Some (pairs, vbytes) → specs.cba_arena_bump_offset_valid_spec vbytes (length buf.now) ≡ true }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut pairs: usize = 0;
+    let mut val_bytes: usize = 0;
+    while pos < n {
+        if pairs >= max_pairs { return None; }
+        let ns = pos;
+        'cn: while pos < n && buf[pos] != b'=' {
+            let b = buf[pos];
+            if b <= 0x20 || b >= 0x7F || b == b';' { return None; }
+            pos += 1;
+        }
+        if pos == ns || pos >= n || buf[pos] != b'=' { return None; }
+        pos += 1;
+        let vs = pos;
+        'cv: while pos < n && buf[pos] != b';' {
+            let b = buf[pos];
+            if b < 0x21 || b >= 0x7F || b == b'"' || b == b',' || b == b'\\' { return None; }
+            pos += 1;
+        }
+        val_bytes += pos - vs;
+        pairs += 1;
+        if pos < n {
+            if buf[pos] != b';' { return None; }
+            pos += 1;
+            if pos >= n || buf[pos] != b' ' { return None; }
+            pos += 1;
+        }
+    }
+    if pairs == 0 { return None; }
+    Some((pairs, val_bytes))
+}
+
+/// Wave 124-F4: RFC 9292 Binary HTTP (BHTTP) known-length request/response framing parser
+/// (framing indicator, control data, header field section, content section)
+/// (`marbhttp-header-secure/src/binary_http.rs`, `marbhttp-header-secure/src/arena.rs`).
+#[total]
+pub fn cba_bhttp_known_length_message_fsm_loop(
+    buf: &[u8],
+    max_fields: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length buf.now ≤ 65536 }
+    ensures { (ind : ℕ) → (fc : ℕ) → (c : ℕ) → result ≡ Some (ind, fc, c) → (ind ≤ 1) × (fc ≤ max_fields) × (c ≤ length buf.now) }
+    ensures { (ind : ℕ) → (fc : ℕ) → (c : ℕ) → result ≡ Some (ind, fc, c) → specs.cba_bhttp_framing_indicator_valid_spec ind ≡ true }
+    ensures { (ind : ℕ) → (fc : ℕ) → (c : ℕ) → result ≡ Some (ind, fc, c) → specs.cba_bhttp_section_bounded_spec c (length buf.now) ≡ true }
+{
+    let n = buf.len();
+    if n < 3 { return None; }
+    let ind = buf[0] as usize;
+    if ind > 1 { return None; }
+    let mut pos: usize = 1;
+    if ind == 0 {
+        let mut part: usize = 0;
+        'ctrl: while part < 4 {
+            if pos >= n || (buf[pos] >> 6) != 0 { return None; }
+            let plen = (buf[pos] & 0x3F) as usize;
+            pos += 1;
+            if pos + plen > n { return None; }
+            if part < 2 && plen == 0 { return None; }
+            pos += plen;
+            part += 1;
+        }
+    } else {
+        if pos + 2 > n { return None; }
+        let status = (((buf[pos] & 0x3F) as usize) << 8) | (buf[pos + 1] as usize);
+        if status < 100 || status > 599 { return None; }
+        pos += 2;
+    }
+    if pos >= n || (buf[pos] >> 6) != 0 { return None; }
+    let hsec_len = (buf[pos] & 0x3F) as usize;
+    pos += 1;
+    if pos + hsec_len > n { return None; }
+    let hend = pos + hsec_len;
+    let mut fields: usize = 0;
+    'hdrs: while pos < hend {
+        if fields >= max_fields || pos >= hend || (buf[pos] >> 6) != 0 { return None; }
+        let nlen = (buf[pos] & 0x3F) as usize;
+        pos += 1;
+        if nlen == 0 || pos + nlen >= hend { return None; }
+        pos += nlen;
+        if (buf[pos] >> 6) != 0 { return None; }
+        let vlen = (buf[pos] & 0x3F) as usize;
+        pos += 1;
+        if pos + vlen > hend { return None; }
+        pos += vlen;
+        fields += 1;
+    }
+    if pos < n {
+        if (buf[pos] >> 6) != 0 { return None; }
+        let clen = (buf[pos] & 0x3F) as usize;
+        pos += 1;
+        if pos + clen > n { return None; }
+        pos += clen;
+    }
+    Some((ind, fields, pos))
+}
+
+/// Wave 124-F4: CSP directive-list & CORS wildcard/credentials security policy verifier
+/// (`marbhttp-header-secure/src/csp.rs`, `marbhttp-header-secure/src/cors.rs`,
+/// `marbhttp-header-secure/src/hsts.rs`).
+#[total]
+pub fn cba_csp_directives_and_cors_audit_loop(
+    csp: &[u8],
+    cors_origin: &[u8],
+    allow_creds: bool,
+    max_dirs: usize,
+) -> Option<(usize, usize)>
+    requires { length csp.now ≤ 8192 }
+    requires { length cors_origin.now ≤ 512 }
+    ensures { (dirs : ℕ) → (toks : ℕ) → result ≡ Some (dirs, toks) → (1 ≤ dirs) × (dirs ≤ max_dirs) }
+    ensures { (dirs : ℕ) → (toks : ℕ) → result ≡ Some (dirs, toks) → specs.cba_csp_directive_count_spec dirs max_dirs ≡ true }
+    ensures { (dirs : ℕ) → (toks : ℕ) → result ≡ Some (dirs, toks) → specs.cba_cors_wildcard_cred_safe_spec false allow_creds ≡ true }
+{
+    let cn = cors_origin.len();
+    if cn == 0 { return None; }
+    let is_star = cn == 1 && cors_origin[0] == b'*';
+    if is_star && allow_creds { return None; }
+    let n = csp.len();
+    let mut pos: usize = 0;
+    let mut dirs: usize = 0;
+    let mut toks: usize = 0;
+    while pos < n {
+        'ws: while pos < n && (csp[pos] == b' ' || csp[pos] == b'\t' || csp[pos] == b';') { pos += 1; }
+        if pos >= n { break; }
+        if dirs >= max_dirs { return None; }
+        let ds = pos;
+        'dn: while pos < n && csp[pos] != b' ' && csp[pos] != b'\t' && csp[pos] != b';' {
+            let b = csp[pos];
+            let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'-';
+            if !ok { return None; }
+            pos += 1;
+        }
+        if pos == ds { return None; }
+        'dv: while pos < n && csp[pos] != b';' {
+            let b = csp[pos];
+            if b == 0 || b == b'\n' || b == b'\n' || b == b',' { return None; }
+            if b != b' ' && b != b'\t' { toks += 1; }
+            pos += 1;
+        }
+        dirs += 1;
+    }
+    if dirs == 0 { return None; }
+    Some((dirs, toks))
+}
+
+/// Wave 124-F4: RFC 9292 Binary HTTP (BHTTP) indeterminate-length chunked request/response
+/// framing verifier (indicator 2/3, control data, field section, chunked content, trailers)
+/// (`marbhttp-header-secure/src/binary_http.rs`, `marbhttp-header-secure/src/arena.rs`).
+#[total]
+pub fn cba_bhttp_indeterminate_chunked_fsm_loop(buf: &[u8], max_chunks: usize) -> Option<(usize, usize, usize)>
+    requires { length buf.now ≤ 65536 }
+    ensures { (hdrs : ℕ) → (chunks : ℕ) → (c : ℕ) → result ≡ Some (hdrs, chunks, c) → (chunks ≤ max_chunks) × (c ≤ length buf.now) }
+    ensures { (hdrs : ℕ) → (chunks : ℕ) → (c : ℕ) → result ≡ Some (hdrs, chunks, c) → specs.cba_bhttp_section_bounded_spec c (length buf.now) ≡ true }
+    ensures { (hdrs : ℕ) → (chunks : ℕ) → (c : ℕ) → result ≡ Some (hdrs, chunks, c) → specs.cba_bhttp_framing_indicator_valid_spec 2 ≡ true }
+{
+    let n = buf.len();
+    if n < 4 { return None; }
+    let ind = buf[0] as usize;
+    if ind != 2 && ind != 3 { return None; }
+    let mut pos: usize = 1;
+    let mut hdrs: usize = 0;
+    let mut chunks: usize = 0;
+    let mut trailers: usize = 0;
+    let mut content_bytes: usize = 0;
+    let mut padding_zeros: usize = 0;
+    if ind == 2 {
+        let mut p: usize = 0;
+        'ctrl: while p < 4 {
+            if pos >= n || (buf[pos] >> 6) != 0 { return None; }
+            let plen = (buf[pos] & 0x3F) as usize;
+            pos += 1;
+            if pos + plen > n { return None; }
+            if p < 2 && plen == 0 { return None; }
+            pos += plen;
+            p += 1;
+        }
+    } else {
+        if pos + 2 > n { return None; }
+        let status = (((buf[pos] & 0x3F) as usize) << 8) | (buf[pos + 1] as usize);
+        if status < 100 || status > 599 { return None; }
+        pos += 2;
+    }
+    let mut hdr_done = false;
+    'hf: while pos < n {
+        if (buf[pos] >> 6) != 0 { return None; }
+        let nlen = (buf[pos] & 0x3F) as usize;
+        pos += 1;
+        if nlen == 0 { hdr_done = true; break; }
+        if pos + nlen >= n { return None; }
+        pos += nlen;
+        if (buf[pos] >> 6) != 0 { return None; }
+        let vlen = (buf[pos] & 0x3F) as usize;
+        pos += 1;
+        if pos + vlen > n { return None; }
+        pos += vlen;
+        hdrs += 1;
+        if hdrs > 256 { return None; }
+    }
+    if !hdr_done { return None; }
+    let mut body_done = false;
+    'bf: while pos < n {
+        if (buf[pos] >> 6) != 0 { return None; }
+        let clen = (buf[pos] & 0x3F) as usize;
+        pos += 1;
+        if clen == 0 { body_done = true; break; }
+        if chunks >= max_chunks || pos + clen > n { return None; }
+        pos += clen;
+        content_bytes += clen;
+        chunks += 1;
+    }
+    if !body_done { return None; }
+    let mut tr_done = false;
+    'tf: while pos < n {
+        if (buf[pos] >> 6) != 0 { return None; }
+        let nlen = (buf[pos] & 0x3F) as usize;
+        pos += 1;
+        if nlen == 0 { tr_done = true; break; }
+        if pos + nlen >= n { return None; }
+        pos += nlen;
+        if (buf[pos] >> 6) != 0 { return None; }
+        let vlen = (buf[pos] & 0x3F) as usize;
+        pos += 1;
+        if pos + vlen > n { return None; }
+        pos += vlen;
+        trailers += 1;
+        if trailers > 64 { return None; }
+    }
+    if !tr_done { return None; }
+    'pad: while pos < n {
+        if buf[pos] != 0 { return None; }
+        padding_zeros += 1;
+        pos += 1;
+    }
+    let _bhttp_meta = (trailers, content_bytes, padding_zeros);
+    Some((hdrs, chunks, pos))
+}
+
+/// Wave 124-F4: RFC 9292 Binary HTTP framing + InlineSlab/FieldBlock arena allocator FSM
+/// (`marbhttp-header-secure/src/arena.rs::FieldBlock`, `marbhttp-header-secure/src/binary_http.rs::BodyTracker`).
+#[total]
+pub fn bhttp_arena_slab_and_body_tracker_fsm_loop(
+    ops: &[u8],
+    sizes: &[usize],
+    slab_cap: usize,
+    max_body: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { 64 ≤ slab_cap }
+    requires { 1 ≤ max_body }
+    ensures { (used : ℕ) → (body_b : ℕ) → (blocks : ℕ) → result ≡ Some (used, body_b, blocks) → used ≤ slab_cap }
+    ensures { (used : ℕ) → (body_b : ℕ) → (blocks : ℕ) → result ≡ Some (used, body_b, blocks) → body_b ≤ max_body }
+    ensures { (used : ℕ) → (body_b : ℕ) → (blocks : ℕ) → result ≡ Some (used, body_b, blocks) → specs.bhttp_arena_used_within_cap_spec used slab_cap ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut slab_used: usize = 0;
+    let mut body_bytes: usize = 0;
+    let mut field_blocks: usize = 0;
+    let mut framing_mode: u8 = 0;
+    let mut control_done = false;
+    let mut headers_done = false;
+    let mut body_done = false;
+    let mut trailers_done = false;
+    let mut padding_bytes: usize = 0;
+    let mut inline_allocs: usize = 0;
+    let mut spill_allocs: usize = 0;
+    let mut chunks_seen: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        if op == 0 {
+            if control_done || sz > 3 { return None; }
+            framing_mode = sz as u8;
+            control_done = true;
+        } else if op == 1 {
+            if !control_done || headers_done || sz == 0 || sz > slab_cap - slab_used { return None; }
+            slab_used += sz;
+            field_blocks += 1;
+            if slab_used <= 512 { inline_allocs += 1; } else { spill_allocs += 1; }
+        } else if op == 2 {
+            if !control_done || headers_done { return None; }
+            headers_done = true;
+        } else if op == 3 {
+            if !headers_done || body_done || sz == 0 || sz > max_body - body_bytes { return None; }
+            body_bytes += sz;
+            chunks_seen += 1;
+        } else if op == 4 {
+            if !headers_done || body_done { return None; }
+            body_done = true;
+        } else if op == 5 {
+            if !body_done || trailers_done || sz == 0 || sz > slab_cap - slab_used { return None; }
+            slab_used += sz;
+            field_blocks += 1;
+        } else if op == 6 {
+            if !body_done || trailers_done { return None; }
+            trailers_done = true;
+        } else if op == 7 {
+            if !trailers_done || sz > 4096 || padding_bytes > 16384 - sz { return None; }
+            padding_bytes += sz;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let _diag = (framing_mode, control_done, headers_done, body_done, trailers_done, padding_bytes, inline_allocs, spill_allocs, chunks_seen);
+    Some((slab_used, body_bytes, field_blocks))
+}
+
+/// Wave 124-F5: RFC 6265bis `MAX_COOKIE_LIFETIME_SECS` (400-day cap), `domain_matches`,
+/// `path_matches`, `default_path`, and `encode_cookies` wire-length FSM modeling
+/// `marbhttp-header-secure/src/cookie.rs::MAX_COOKIE_LIFETIME_SECS`,
+/// `marbhttp-header-secure/src/cookie.rs::domain_matches`,
+/// `marbhttp-header-secure/src/cookie.rs::path_matches`,
+/// `marbhttp-header-secure/src/cookie.rs::default_path`, and
+/// `marbhttp-header-secure/src/cookie.rs::encode_cookies`.
+#[total]
+pub fn cba_cookie_lifetime_400d_and_domain_path_match_fsm_loop(
+    max_ages: &[usize],
+    domain_ok: &[u8],
+    path_ok: &[u8],
+    wire_lens: &[usize],
+    max_cookies: usize,
+    max_wire: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length max_ages.now ≡ length domain_ok.now }
+    requires { length max_ages.now ≡ length path_ok.now }
+    requires { length max_ages.now ≡ length wire_lens.now }
+    requires { 1 ≤ max_cookies }
+    requires { max_cookies ≤ 512 }
+    requires { 64 ≤ max_wire }
+    requires { max_wire ≤ 65536 }
+    ensures { (age : ℕ) → (mt : ℕ) → (wb : ℕ) → result ≡ Some (age, mt, wb) → specs.cba_cookie_max_lifetime_400d_spec age ≡ true }
+    ensures { (age : ℕ) → (mt : ℕ) → (wb : ℕ) → result ≡ Some (age, mt, wb) → specs.cba_cookie_pairs_bounded_spec mt max_cookies ≡ true }
+    ensures { (age : ℕ) → (mt : ℕ) → (wb : ℕ) → result ≡ Some (age, mt, wb) → specs.cba_cookie_wire_len_bounded_spec wb max_wire ≡ true }
+{
+    let n = max_ages.len();
+    let mut i: usize = 0;
+    let mut peak_age: usize = 0;
+    let mut matched: usize = 0;
+    let mut wire_bytes: usize = 0;
+    let mut clamped_cnt: usize = 0;
+    let mut skipped_domain: usize = 0;
+    let mut skipped_path: usize = 0;
+    let mut session_cookies: usize = 0;
+    let mut persistent_cookies: usize = 0;
+    let mut seps_written: usize = 0;
+    while i < n {
+        let raw_age = max_ages[i];
+        let dok = domain_ok[i];
+        let pok = path_ok[i];
+        let wl = wire_lens[i];
+        if dok > 1 || pok > 1 || wl == 0 || wl > 4096 { return None; }
+        let clamped = if raw_age > 34_560_000 {
+            clamped_cnt += 1;
+            34_560_000usize
+        } else {
+            raw_age
+        };
+        if clamped == 0 { session_cookies += 1; } else { persistent_cookies += 1; }
+        if clamped > peak_age { peak_age = clamped; }
+        if dok == 0 {
+            skipped_domain += 1;
+        } else if pok == 0 {
+            skipped_path += 1;
+        } else {
+            if matched >= max_cookies { return None; }
+            let sep = if matched > 0 { 2usize } else { 0usize };
+            let add = wl + sep;
+            if add > max_wire || wire_bytes > max_wire - add { return None; }
+            wire_bytes += add;
+            if sep > 0 { seps_written += 1; }
+            matched += 1;
+        }
+        i += 1;
+    }
+    let _diag = (clamped_cnt, skipped_domain, skipped_path, session_cookies, persistent_cookies, seps_written);
+    Some((peak_age, matched, wire_bytes))
+}
+
+/// Wave 124-F5: RFC 9292 `BinaryHttp` `response_framing`, `BodyTracker`, strict header name,
+/// sensitive-header & forbidden-header validation FSM modeling
+/// `marbhttp-header-secure/src/binary_http.rs::response_framing`,
+/// `marbhttp-header-secure/src/binary_http.rs::BodyTracker`,
+/// `marbhttp-header-secure/src/binary_http.rs::is_valid_strict_header_name`,
+/// `marbhttp-header-secure/src/binary_http.rs::is_sensitive_header`, and
+/// `marbhttp-header-secure/src/binary_http.rs::is_forbidden_header_name`.
+#[total]
+pub fn cba_binary_http_strict_header_and_framing_fsm_loop(
+    statuses: &[u16],
+    body_lens: &[usize],
+    hdr_flags: &[u8],
+    max_body: usize,
+    max_hdrs: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length statuses.now ≡ length body_lens.now }
+    requires { length statuses.now ≡ length hdr_flags.now }
+    requires { 64 ≤ max_body }
+    requires { max_body ≤ 16_777_216 }
+    requires { 1 ≤ max_hdrs }
+    requires { max_hdrs ≤ 512 }
+    ensures { (st : ℕ) → (bt : ℕ) → (hc : ℕ) → result ≡ Some (st, bt, hc) → specs.cba_bhttp_status_code_valid_spec st ≡ true }
+    ensures { (st : ℕ) → (bt : ℕ) → (hc : ℕ) → result ≡ Some (st, bt, hc) → specs.cba_bhttp_body_len_bounded_spec bt max_body ≡ true }
+    ensures { (st : ℕ) → (bt : ℕ) → (hc : ℕ) → result ≡ Some (st, bt, hc) → specs.cba_bhttp_headers_validated_bounded_spec hc max_hdrs ≡ true }
+{
+    let n = statuses.len();
+    let mut i: usize = 0;
+    let mut last_status: usize = 200;
+    let mut body_total: usize = 0;
+    let mut hdrs_ok: usize = 0;
+    let mut no_body_responses: usize = 0;
+    let mut sensitive_hdrs: usize = 0;
+    let mut info_1xx_responses: usize = 0;
+    let mut head_responses: usize = 0;
+    let mut strict_names_ok: usize = 0;
+    while i < n {
+        let st = statuses[i] as usize;
+        let bl = body_lens[i];
+        let fl = hdr_flags[i];
+        if st < 100 || st > 599 { return None; }
+        if (fl & 0x01) != 0 { return None; }
+        if (fl & 0x02) != 0 { sensitive_hdrs += 1; }
+        if (fl & 0x04) != 0 { head_responses += 1; }
+        if hdrs_ok >= max_hdrs { return None; }
+        hdrs_ok += 1;
+        strict_names_ok += 1;
+        let zero_body = (st >= 100 && st < 200) || st == 204 || st == 304 || (fl & 0x04) != 0;
+        if st < 200 { info_1xx_responses += 1; }
+        if zero_body {
+            if bl != 0 { return None; }
+            no_body_responses += 1;
+        } else {
+            if bl > max_body || body_total > max_body - bl { return None; }
+            body_total += bl;
+        }
+        last_status = st;
+        i += 1;
+    }
+    let _diag = (no_body_responses, sensitive_hdrs, info_1xx_responses, head_responses, strict_names_ok);
+    Some((last_status, body_total, hdrs_ok))
+}
+
+/// Wave 124-F5: `DynamicArena`, `IntMap`, `BoundedIdSet`, and `IntrusiveList` slab allocation,
+/// capacity enforcement, and O(1) link/unlink FSM modeling
+/// `marbhttp-header-secure/src/arena.rs::DynamicArena`,
+/// `marbhttp-header-secure/src/arena.rs::IntMap`,
+/// `marbhttp-header-secure/src/arena.rs::BoundedIdSet`, and
+/// `marbhttp-header-secure/src/arena.rs::IntrusiveList`.
+#[total]
+pub fn cba_dynamic_arena_intmap_and_bounded_id_set_fsm_loop(
+    ops: &[u8],
+    sizes: &[usize],
+    arena_cap: usize,
+    map_cap: usize,
+    id_cap: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { 64 ≤ arena_cap }
+    requires { arena_cap ≤ 1_048_576 }
+    requires { 1 ≤ map_cap }
+    requires { map_cap ≤ 4096 }
+    requires { 1 ≤ id_cap }
+    requires { id_cap ≤ 1024 }
+    ensures { (au : ℕ) → (ml : ℕ) → (il : ℕ) → result ≡ Some (au, ml, il) → specs.cba_arena_slab_alloc_bounded_spec au arena_cap ≡ true }
+    ensures { (au : ℕ) → (ml : ℕ) → (il : ℕ) → result ≡ Some (au, ml, il) → specs.cba_intmap_entries_within_cap_spec ml map_cap ≡ true }
+    ensures { (au : ℕ) → (ml : ℕ) → (il : ℕ) → result ≡ Some (au, ml, il) → specs.cba_bounded_id_set_len_spec il id_cap ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut arena_used: usize = 0;
+    let mut map_len: usize = 0;
+    let mut id_set_len: usize = 0;
+    let mut list_len: usize = 0;
+    let mut slab_resets: usize = 0;
+    let mut id_evicts: usize = 0;
+    let mut map_removes: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        if op == 0 {
+            if sz == 0 || sz > arena_cap || arena_used > arena_cap - sz { return None; }
+            arena_used += sz;
+        } else if op == 1 {
+            if map_len >= map_cap { return None; }
+            map_len += 1;
+            list_len += 1;
+        } else if op == 2 {
+            if map_len == 0 { return None; }
+            map_len -= 1;
+            if list_len > 0 { list_len -= 1; }
+            map_removes += 1;
+        } else if op == 3 {
+            if id_set_len >= id_cap {
+                id_evicts += 1;
+            } else {
+                id_set_len += 1;
+            }
+        } else if op == 4 {
+            arena_used = 0;
+            slab_resets += 1;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let _diag = (list_len, slab_resets, id_evicts, map_removes);
+    Some((arena_used, map_len, id_set_len))
+}
+

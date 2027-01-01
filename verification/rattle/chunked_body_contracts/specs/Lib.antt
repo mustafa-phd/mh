@@ -1,6 +1,6 @@
 from Prim.Native.Nat use suc
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, eqb, leb, ltb, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, ltb, not, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌||◌, ◌∷◌
 
 abbrev pub hex_nibble_spec : ℕ → ℕ
 hex_nibble_spec b =
@@ -55,4 +55,150 @@ sse_event_budget_admit_spec count max_events =
 
 abbrev pub is_trailer_forbidden_byte_spec : ℕ → Bool
 is_trailer_forbidden_byte_spec b = eqb b 0 || eqb b 13 || eqb b 10
+
+abbrev pub is_chunk_bws_spec : ℕ → Bool
+is_chunk_bws_spec b = eqb b 32 || eqb b 9
+
+abbrev pub is_chunk_ext_qchar_spec : ℕ → Bool
+is_chunk_ext_qchar_spec b =
+  eqb b 9 || (leb 32 b && not (eqb b 127))
+
+abbrev pub is_chunk_tchar_spec : ℕ → Bool
+is_chunk_tchar_spec b =
+  (leb 48 b && leb b 57)
+    || (leb 65 b && leb b 90)
+    || (leb 97 b && leb b 122)
+    || eqb b 33 || eqb b 35 || eqb b 36 || eqb b 37 || eqb b 38
+    || eqb b 39 || eqb b 42 || eqb b 43 || eqb b 45 || eqb b 46
+    || eqb b 94 || eqb b 95 || eqb b 96 || eqb b 124 || eqb b 126
+
+abbrev pub is_chunk_vchar_or_ows_spec : ℕ → Bool
+is_chunk_vchar_or_ows_spec b =
+  eqb b 9 || (leb 32 b && leb b 126) || leb 128 b
+
+abbrev pub chunk_hex_step_spec : ℕ → ℕ → ℕ → Option ℕ
+chunk_hex_step_spec acc nib cap =
+  cond (ltb nib 16 && ltb acc 1152921504606846976 && leb (acc * 16 + nib) cap)
+    (Some (acc * 16 + nib))
+    None
+
+abbrev pub chunk_data_window_admit_spec : ℕ → ℕ → ℕ → Option ℕ
+chunk_data_window_admit_spec pos chunk_len buf_len =
+  cond (leb pos buf_len && leb 2 (buf_len - pos) && leb chunk_len (buf_len - pos - 2))
+    (Some (pos + chunk_len + 2))
+    None
+
+abbrev pub is_forbidden_trailer_flag_spec : Bool → Bool → Bool → Bool
+is_forbidden_trailer_flag_spec is_framing is_auth is_routing =
+  is_framing || is_auth || is_routing
+
+abbrev pub chunk_overhead_exceeded_spec : ℕ → ℕ → Bool
+chunk_overhead_exceeded_spec bytes_read decoded_bytes =
+  cond (ltb bytes_read (decoded_bytes + 102400)) false
+    (ltb decoded_bytes (bytes_read / 4))
+
+abbrev pub chunk_ext_quoted_pair_valid_spec : ℕ → Bool
+chunk_ext_quoted_pair_valid_spec b =
+  eqb b 9 || (leb 32 b && leb b 126) || leb 128 b
+
+abbrev pub chunk_trailer_line_bounds_spec : ℕ → ℕ → ℕ → Bool
+chunk_trailer_line_bounds_spec name_len val_len max_line =
+  ltb 0 name_len && leb (name_len + 1 + val_len + 2) max_line
+
+abbrev pub chunk_stream_summary_valid_spec : ℕ → ℕ → ℕ → ℕ → Bool
+chunk_stream_summary_valid_spec payload max_body trailers max_trailers =
+  leb payload max_body && leb trailers max_trailers
+
+abbrev pub chunk_hex_digits_bounded_spec : ℕ → ℕ → Bool
+chunk_hex_digits_bounded_spec digits sz =
+  ltb 0 digits && leb digits 16 && leb sz 18446744073709551615
+
+
+
+-- Wave 124-F4: Chunked transfer-coding, NDJSON, and SSE streaming state machine specs
+abbrev pub chunked_hex_digit_count_valid_spec : ℕ → Bool
+chunked_hex_digit_count_valid_spec digits = leb 1 digits && leb digits 16
+
+abbrev pub chunked_body_budget_valid_spec : ℕ → ℕ → Bool
+chunked_body_budget_valid_spec body_bytes max_body = leb body_bytes max_body
+
+abbrev pub chunked_ext_count_bounded_spec : ℕ → ℕ → Bool
+chunked_ext_count_bounded_spec exts max_exts = leb exts max_exts
+
+abbrev pub chunked_trailer_count_bounded_spec : ℕ → ℕ → Bool
+chunked_trailer_count_bounded_spec trailers max_tr = leb trailers max_tr
+
+abbrev pub chunked_crlf_pair_spec : ℕ → ℕ → Bool
+chunked_crlf_pair_spec b0 b1 = eqb b0 13 && eqb b1 10
+
+abbrev pub chunked_obs_text_or_qdtext_spec : ℕ → Bool
+chunked_obs_text_or_qdtext_spec b =
+  eqb b 9 || eqb b 32 || eqb b 33 || (leb 35 b && leb b 91) || (leb 93 b && leb b 126) || leb 128 b
+
+abbrev pub ndjson_line_count_bounded_spec : ℕ → ℕ → Bool
+ndjson_line_count_bounded_spec lines max_lines = leb lines max_lines
+
+abbrev pub ndjson_record_len_valid_spec : ℕ → ℕ → Bool
+ndjson_record_len_valid_spec rlen max_len = leb 1 rlen && leb rlen max_len
+
+abbrev pub ndjson_json_object_delims_spec : ℕ → ℕ → Bool
+ndjson_json_object_delims_spec first_b last_b =
+  (eqb first_b 123 && eqb last_b 125) || (eqb first_b 91 && eqb last_b 93)
+
+abbrev pub sse_event_count_bounded_spec : ℕ → ℕ → Bool
+sse_event_count_bounded_spec evs max_evs = leb evs max_evs
+
+abbrev pub sse_retry_millis_valid_spec : ℕ → Bool
+sse_retry_millis_valid_spec ms = leb ms 3600000
+
+abbrev pub sse_field_id_no_nul_spec : ℕ → Bool
+sse_field_id_no_nul_spec b = not (eqb b 0 || eqb b 10 || eqb b 13)
+
+abbrev pub body_fixed_length_remaining_spec : ℕ → ℕ → Bool
+body_fixed_length_remaining_spec consumed expected = leb consumed expected
+
+abbrev pub body_stream_eof_complete_spec : ℕ → ℕ → Bool
+body_stream_eof_complete_spec consumed expected = eqb consumed expected
+
+abbrev pub chunked_stream_body_within_cap_spec : ℕ → ℕ → Bool
+chunked_stream_body_within_cap_spec decoded cap = leb decoded cap
+
+abbrev pub chunked_trailer_count_within_cap_spec : ℕ → ℕ → Bool
+chunked_trailer_count_within_cap_spec trailers max_trailers = leb trailers max_trailers
+
+abbrev pub chunked_ext_params_bounded_spec : ℕ → ℕ → Bool
+chunked_ext_params_bounded_spec params cap = leb params cap
+
+abbrev pub chunked_verified_chunks_bounded_spec : ℕ → ℕ → Bool
+chunked_verified_chunks_bounded_spec chunks cap = leb chunks cap
+
+abbrev pub ndjson_records_bounded_spec : ℕ → ℕ → Bool
+ndjson_records_bounded_spec recs cap = leb recs cap
+
+abbrev pub ndjson_line_bytes_bounded_spec : ℕ → ℕ → Bool
+ndjson_line_bytes_bounded_spec peak cap = leb peak cap
+
+abbrev pub sse_secure_data_bytes_bounded_spec : ℕ → ℕ → Bool
+sse_secure_data_bytes_bounded_spec peak cap = leb peak cap
+
+abbrev pub sse_secure_fields_bounded_spec : ℕ → ℕ → Bool
+sse_secure_fields_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub timeout_guard_total_ms_bounded_spec : ℕ → ℕ → Bool
+timeout_guard_total_ms_bounded_spec elapsed cap = leb elapsed cap
+
+abbrev pub timeout_guard_idle_ms_bounded_spec : ℕ → ℕ → Bool
+timeout_guard_idle_ms_bounded_spec idle cap = leb idle cap
+
+abbrev pub timeout_guard_min_rate_bytes_ok_spec : ℕ → ℕ → Bool
+timeout_guard_min_rate_bytes_ok_spec bytes cap = leb bytes cap
+
+abbrev pub chunked_wire_encoder_frames_bounded_spec : ℕ → ℕ → Bool
+chunked_wire_encoder_frames_bounded_spec frames cap = leb frames cap
+
+abbrev pub chunked_wire_encoder_bytes_bounded_spec : ℕ → ℕ → Bool
+chunked_wire_encoder_bytes_bounded_spec bytes cap = leb bytes cap
+
+abbrev pub sse_reconnection_id_len_bounded_spec : ℕ → ℕ → Bool
+sse_reconnection_id_len_bounded_spec len cap = leb len cap
 

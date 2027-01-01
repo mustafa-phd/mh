@@ -45,27 +45,34 @@ const fn swar_bad_lhex8(w: u64) -> u64 {
     (w | (swar_out8(w, b'0', b'9') & swar_out8(w, b'a', b'f'))) & 0x8080_8080_8080_8080
 }
 #[inline(always)]
+const fn write_hex_byte(dst: &mut [u8; 55], off: usize, v: u8) {
+    dst[off] = HEX_LOWER[(v >> 4) as usize];
+    dst[off + 1] = HEX_LOWER[(v & 0x0f) as usize];
+}
+#[inline(always)]
 const fn decode_lhex8_unchecked(w: u64) -> [u8; 4] {
     let n = (w & 0x0f0f_0f0f_0f0f_0f0f) + (((w & 0x4040_4040_4040_4040) >> 6) * 9);
     let b = n.to_le_bytes();
     [(b[0] << 4) | b[1], (b[2] << 4) | b[3], (b[4] << 4) | b[5], (b[6] << 4) | b[7]]
 }
-#[inline(always)]
-const fn write_hex_byte(dst: &mut [u8; 55], off: usize, v: u8) {
-    dst[off] = HEX_LOWER[(v >> 4) as usize];
-    dst[off + 1] = HEX_LOWER[(v & 0x0f) as usize];
+#[cold]
+#[inline(never)]
+fn classify_key_scan_err(input: &[u8], i: usize) -> TraceContextError {
+    for &b in &input[i..] {
+        crate::ret_if!(b == b',', TraceContextError::InvalidValue);
+        crate::ret_if!(b == b'=', TraceContextError::InvalidKey);
+    }
+    TraceContextError::InvalidValue
 }
-/// Parsed W3C Trace Context `traceparent` header (`version-trace_id-parent_id-trace_flags`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Traceparent {
-    /// 8-bit version (`0x00`..=`0xfe`; `0xff` is forbidden).
-    pub version: u8,
-    /// 16-byte globally unique trace identifier (non-zero).
-    pub trace_id: [u8; 16],
-    /// 8-byte parent span identifier (non-zero).
-    pub parent_id: [u8; 8],
-    /// 8-bit trace flags (bit 0 = sampled).
-    pub trace_flags: u8,
+crate::doc_struct! {
+    /// Parsed W3C Trace Context `traceparent` header (`version-trace_id-parent_id-trace_flags`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct Traceparent {
+        version: u8 => "8-bit version (`0x00`..=`0xfe`; `0xff` is forbidden).";
+        trace_id: [u8; 16] => "16-byte globally unique trace identifier (non-zero).";
+        parent_id: [u8; 8] => "8-byte parent span identifier (non-zero).";
+        trace_flags: u8 => "8-bit trace flags (bit 0 = sampled).";
+    }
 }
 impl Traceparent {
     /// Parses and validates a W3C `traceparent` header value in a single pass using SWAR lowercase-hex checks.
@@ -95,18 +102,16 @@ impl Traceparent {
         ensure!(u64::from_ne_bytes(parent_id) != 0, TraceContextError::ZeroParentId);
         Ok(Self { version, trace_id, parent_id, trace_flags })
     }
-    /// Returns `true` when the W3C `sampled` bit (`0x01`) is set in `trace_flags`.
-    #[inline(always)]
-    pub const fn is_sampled(&self) -> bool {
-        (self.trace_flags & 0x01) != 0
+    crate::pub_getters! {
+    #[inline(always)] const is_sampled(&self) -> bool => (self.trace_flags & 0x01) != 0, "Returns `true` when the W3C `sampled` bit (`0x01`) is set in `trace_flags`.";
     }
-    /// Returns a copy of this `traceparent` with an updated `parent_id`.
+    #[doc = "Returns a copy of this `traceparent` with an updated `parent_id`."]
     #[inline(always)]
     pub const fn with_parent_id(mut self, parent_id: [u8; 8]) -> Self {
         self.parent_id = parent_id;
         self
     }
-    /// Returns a copy of this `traceparent` with the `sampled` flag bit set or cleared.
+    #[doc = "Returns a copy of this `traceparent` with the `sampled` flag bit set or cleared."]
     #[inline]
     pub const fn with_sampled(mut self, sampled: bool) -> Self {
         if sampled {
@@ -149,19 +154,6 @@ impl Traceparent {
 crate::typed::impl_typed_headers! {
     Traceparent => (crate::TypedHeaderName::Custom(b"traceparent"), TraceContextError, TraceContextError, Traceparent::parse, Traceparent::encode);
 }
-#[cold]
-#[inline(never)]
-fn classify_key_scan_err(input: &[u8], i: usize) -> TraceContextError {
-    for &b in &input[i..] {
-        if b == b',' {
-            return TraceContextError::InvalidValue;
-        }
-        if b == b'=' {
-            return TraceContextError::InvalidKey;
-        }
-    }
-    TraceContextError::InvalidValue
-}
 /// Zero-copy, allocation-free W3C Trace Context `tracestate` list (at most 32 vendor members).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Tracestate<'a> {
@@ -169,12 +161,19 @@ pub struct Tracestate<'a> {
     len: u8,
 }
 impl<'a> Tracestate<'a> {
-    /// Creates an empty [`Tracestate`].
+    #[doc = "Creates an empty [`Tracestate`]."]
     #[inline(always)]
     pub const fn empty() -> Self {
         Self { entries: [(b"", b""); MAX_TRACESTATE_MEMBERS], len: 0 }
     }
-    /// Parses and validates a W3C `tracestate` header value in a single pass.
+    crate::pub_getters! {
+    #[inline(always)] const len(&self) -> usize => self.len as usize, "Returns the number of vendor list members.";
+    #[inline(always)] const is_empty(&self) -> bool => self.len == 0, "Returns `true` when this `tracestate` has no list members.";
+    #[inline(always)] as_slice(&self) -> &[(&'a [u8], &'a [u8])] => &self.entries[..self.len as usize], "Returns the validated `(key, value)` members as a slice.";
+    #[inline(always)] iter(&self) -> core::slice::Iter<'_, (&'a [u8], &'a [u8])> => self.as_slice().iter(), "Returns an iterator over `(key, value)` members in list order.";
+    "Looks up the value for vendor `key`." => get(&self, key: &[u8]) -> Option<&'a [u8]> = self.as_slice().iter().find(|&&(k, _)| k == key).map(|&(_, v)| v);
+    }
+    #[doc = "Parses and validates a W3C `tracestate` header value in a single pass."]
     #[inline]
     pub fn parse(input: &'a [u8]) -> Result<Self, TraceContextError> {
         let mut state = Self::empty();
@@ -215,9 +214,7 @@ impl<'a> Tracestate<'a> {
             while i < len && matches!(input[i], b' ' | b'\t' | b',') {
                 i += 1;
             }
-            if i >= len {
-                break;
-            }
+            crate::brk_if!(i >= len);
             let (key_start, mut at_pos) = (i, usize::MAX);
             while i < len {
                 let b = input[i];
@@ -290,31 +287,6 @@ impl<'a> Tracestate<'a> {
         }
         Ok(())
     }
-    /// Returns the number of vendor list members.
-    #[inline(always)]
-    pub const fn len(&self) -> usize {
-        self.len as usize
-    }
-    /// Returns `true` when this `tracestate` has no list members.
-    #[inline(always)]
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-    /// Returns the validated `(key, value)` members as a slice.
-    #[inline(always)]
-    pub fn as_slice(&self) -> &[(&'a [u8], &'a [u8])] {
-        &self.entries[..self.len as usize]
-    }
-    /// Returns an iterator over `(key, value)` members in list order.
-    #[inline(always)]
-    pub fn iter(&self) -> core::slice::Iter<'_, (&'a [u8], &'a [u8])> {
-        self.as_slice().iter()
-    }
-    /// Looks up the value for vendor `key`.
-    #[inline]
-    pub fn get(&self, key: &[u8]) -> Option<&'a [u8]> {
-        self.as_slice().iter().find(|&&(k, _)| k == key).map(|&(_, v)| v)
-    }
     #[inline]
     fn write_into_slice(slice: &[(&[u8], &[u8])], dst: &mut [u8]) {
         let mut p = 0usize;
@@ -334,37 +306,35 @@ impl<'a> Tracestate<'a> {
     #[inline(never)]
     fn encode_dyn(&self, total: usize, out: &mut dyn ByteSink) -> Result<usize, TraceContextError> {
         let slice = self.as_slice();
-        if !out.claim_is_zero_fill()
-            && let Some(dst) = out.try_claim_slice(total)
-        {
-            Self::write_into_slice(slice, dst);
-            return Ok(total);
-        }
         if total <= 512 {
-            let mut stage = [0u8; 512];
-            Self::write_into_slice(slice, &mut stage[..total]);
-            out.try_extend_from_slice(&stage[..total])?;
-            return Ok(total);
+            return crate::sink::write_exact_buf::<512>(out, total, |dst| {
+                Self::write_into_slice(slice, dst);
+                Some(total)
+            })
+            .map_err(TraceContextError::from);
         }
-        crate::sink::stage_atomic::<512, TraceContextError>(out, total, |st| {
-            for (i, &(k, v)) in slice.iter().enumerate() {
-                if i > 0 {
-                    st.try_push(b',')?;
+        crate::sink::write_claimed_or_atomic(
+            out,
+            total,
+            |dst| Self::write_into_slice(slice, dst),
+            |s| {
+                for (i, &(k, v)) in slice.iter().enumerate() {
+                    if i > 0 {
+                        s.try_push(b',')?;
+                    }
+                    s.try_extend_from_slice(k)?;
+                    s.try_push(b'=')?;
+                    s.try_extend_from_slice(v)?;
                 }
-                st.try_extend_from_slice(k)?;
-                st.try_push(b'=')?;
-                st.try_extend_from_slice(v)?;
-            }
-            Ok(())
-        })
+                Ok(())
+            },
+        )
     }
     /// Transactionally encodes this `tracestate` list into `out`.
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, TraceContextError> {
         let slice = self.as_slice();
-        if slice.is_empty() {
-            return Ok(0);
-        }
+        crate::ret_if!(slice.is_empty(), Ok(0));
         let mut total = slice.len() - 1;
         for &(k, v) in slice {
             total = total.checked_add(1).and_then(|n| n.checked_add(k.len())).and_then(|n| n.checked_add(v.len())).ok_or(TraceContextError::Overflow)?;

@@ -10,11 +10,7 @@ pub struct SinkOverflow;
 /// ```
 /// use marbhttp_header_secure::{ByteSink, SliceSink};
 ///
-/// let mut buf = [0u8; 16];
-/// let mut sink = SliceSink::new(&mut buf);
-/// sink.try_extend_from_slice(b"HTTP/1.1").unwrap();
-/// sink.try_push(b' ').unwrap();
-/// assert_eq!(sink.as_slice(), b"HTTP/1.1 ");
+/// let mut buf = [0u8; 16]; let mut sink = SliceSink::new(&mut buf); sink.try_extend_from_slice(b"HTTP/1.1").unwrap(); sink.try_push(b' ').unwrap(); assert_eq!(sink.as_slice(), b"HTTP/1.1 ");
 /// assert_eq!(sink.remaining(), 7);
 /// ```
 pub trait ByteSink {
@@ -81,38 +77,24 @@ impl core::fmt::Display for SinkOverflow {
 }
 impl core::error::Error for SinkOverflow {}
 impl<'a> SliceSink<'a> {
-    #[doc = "Wraps `buf` as an empty [`SliceSink`]."]
-    #[inline(always)]
-    pub fn new(buf: &'a mut [u8]) -> Self {
-        Self { buf, pos: 0 }
-    }
-    #[doc = "Returns the written prefix of the backing buffer."]
-    #[inline(always)]
-    pub fn as_slice(&self) -> &[u8] {
-        &self.buf[..self.pos]
-    }
-    #[doc = "Consumes the sink and returns the written prefix with lifetime `'a`."]
-    #[inline(always)]
-    pub fn into_written(self) -> &'a [u8] {
-        &self.buf[..self.pos]
-    }
-    #[doc = "Returns the remaining writable capacity in bytes."]
-    #[inline(always)]
-    pub fn remaining(&self) -> usize {
-        self.buf.len() - self.pos
+    crate::pub_getters! {
+    #[inline(always)] fn new(buf: &'a mut [u8]) -> Self => Self { buf, pos: 0 }, "Wraps `buf` as an empty [`SliceSink`].";
+    #[inline(always)] as_slice(&self) -> &[u8] => &self.buf[..self.pos], "Returns the written prefix of the backing buffer.";
+    #[inline(always)] into_written(self) -> &'a [u8] => &self.buf[..self.pos], "Consumes the sink and returns the written prefix with lifetime `'a`.";
     }
     #[doc = "Resets the write cursor to zero."]
     #[inline(always)]
     pub fn clear(&mut self) {
-        self.pos = 0;
+        self.pos = 0
+    }
+    crate::pub_getters! {
+    #[inline(always)] fn remaining(&self) -> usize => self.buf.len() - self.pos, "Returns the remaining writable capacity in bytes.";
     }
 }
 impl ByteSink for SliceSink<'_> {
     #[inline(always)]
     fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> {
-        if self.pos >= self.buf.len() {
-            return Err(SinkOverflow);
-        }
+        crate::bail_if!(self.pos >= self.buf.len(), SinkOverflow);
         (self.buf[self.pos], self.pos) = (byte, self.pos + 1);
         Ok(())
     }
@@ -151,7 +133,6 @@ impl ByteSink for SliceSink<'_> {
 #[cfg(feature = "alloc")]
 mod alloc_sinks {
     use super::{ByteSink, SinkOverflow};
-
     #[doc = "Bounded growable [`ByteSink`] wrapping a `&mut Vec<u8>` with a hard `limit` in bytes."]
     #[derive(Debug)]
     pub struct BoundedVecSink<'a> {
@@ -159,46 +140,28 @@ mod alloc_sinks {
         limit: usize,
     }
     impl<'a> BoundedVecSink<'a> {
-        #[doc = "Wraps `buf` as a [`BoundedVecSink`] capped at `limit` total bytes."]
-        #[inline(always)]
-        pub fn new(buf: &'a mut alloc::vec::Vec<u8>, limit: usize) -> Self {
-            Self { buf, limit }
-        }
-        #[doc = "Returns the current bytes in the backing buffer."]
-        #[inline(always)]
-        pub fn as_slice(&self) -> &[u8] {
-            self.buf.as_slice()
-        }
-        #[doc = "Returns the configured byte limit."]
-        #[inline(always)]
-        pub const fn limit(&self) -> usize {
-            self.limit
-        }
-        #[doc = "Returns the remaining writable capacity before reaching `limit`."]
-        #[inline(always)]
-        pub fn remaining(&self) -> usize {
-            self.limit.saturating_sub(self.buf.len())
+        crate::pub_getters! {
+        #[inline(always)] fn new(buf: &'a mut alloc::vec::Vec<u8>, limit: usize) -> Self => Self { buf, limit }, "Wraps `buf` as a [`BoundedVecSink`] capped at `limit` total bytes.";
+        #[inline(always)] as_slice(&self) -> &[u8] => self.buf.as_slice(), "Returns the current bytes in the backing buffer.";
+        #[inline(always)] const limit(&self) -> usize => self.limit, "Returns the configured byte limit.";
+        #[inline(always)] remaining(&self) -> usize => self.limit.saturating_sub(self.buf.len()), "Returns the remaining writable capacity before reaching `limit`.";
         }
         #[doc = "Clears the backing buffer while retaining its allocation."]
         #[inline(always)]
         pub fn clear(&mut self) {
-            self.buf.clear();
+            self.buf.clear()
         }
     }
     impl ByteSink for BoundedVecSink<'_> {
         #[inline(always)]
         fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> {
-            if self.buf.len() >= self.limit {
-                return Err(SinkOverflow);
-            }
+            crate::bail_if!(self.buf.len() >= self.limit, SinkOverflow);
             self.buf.push(byte);
             Ok(())
         }
         #[inline(always)]
         fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> {
-            if self.buf.len().saturating_add(bytes.len()) > self.limit {
-                return Err(SinkOverflow);
-            }
+            crate::bail_if!(self.buf.len().saturating_add(bytes.len()) > self.limit, SinkOverflow);
             self.buf.extend_from_slice(bytes);
             Ok(())
         }
@@ -325,7 +288,6 @@ mod alloc_sinks {
 pub use alloc_sinks::BoundedVecSink;
 #[cfg(feature = "alloc")]
 pub(crate) use alloc_sinks::OffsetVecSink;
-
 #[cfg(any(feature = "alloc", feature = "extensions"))]
 #[derive(Clone, Debug)]
 pub(crate) enum StackSpillBuf<const N: usize> {
@@ -342,6 +304,21 @@ impl<const N: usize> StackSpillBuf<N> {
     pub(crate) fn new() -> Self {
         Self::Inline { buf: [0u8; N], len: 0 }
     }
+    #[cfg(feature = "extensions")]
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+    #[cfg(feature = "extensions")]
+    #[inline(always)]
+    pub(crate) fn last(&self) -> Option<u8> {
+        self.as_slice().last().copied()
+    }
+    #[cfg(feature = "alloc")]
+    #[inline(always)]
+    pub(crate) fn is_inline(&self) -> bool {
+        matches!(self, Self::Inline { .. })
+    }
     #[cfg(feature = "alloc")]
     #[inline(always)]
     pub(crate) fn with_zeroed(reserve: usize) -> Self {
@@ -349,6 +326,30 @@ impl<const N: usize> StackSpillBuf<N> {
             Self::Inline { buf: [0u8; N], len: reserve as u16 }
         } else {
             Self::Heap(alloc::vec![0u8; reserve])
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len as usize],
+            #[cfg(feature = "alloc")]
+            Self::Heap(v) => v,
+        }
+    }
+    #[cfg(feature = "alloc")]
+    #[inline(always)]
+    pub(crate) fn inline_slice_mut(&mut self) -> Option<(&mut [u8; N], usize)> {
+        match self {
+            Self::Inline { buf, len } => Some((buf, *len as usize)),
+            Self::Heap(_) => None,
+        }
+    }
+    #[cfg(feature = "alloc")]
+    #[inline(always)]
+    pub(crate) fn inline_buf_and_len_mut(&mut self) -> Option<(&mut [u8; N], &mut u16)> {
+        match self {
+            Self::Inline { buf, len } => Some((buf, len)),
+            Self::Heap(_) => None,
         }
     }
     #[cfg(feature = "alloc")]
@@ -362,23 +363,15 @@ impl<const N: usize> StackSpillBuf<N> {
             Self::Heap(s.to_vec())
         }
     }
-    #[inline(always)]
-    pub(crate) fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Inline { buf, len } => &buf[..*len as usize],
-            #[cfg(feature = "alloc")]
-            Self::Heap(v) => v,
+    #[cfg(feature = "alloc")]
+    #[inline]
+    pub(crate) fn from_ascii_lower(src: &[u8]) -> Self {
+        let mut out = Self::with_zeroed(src.len());
+        match &mut out {
+            Self::Inline { buf, .. } => crate::_swar::copy_lower_ascii_swar(buf, src),
+            Self::Heap(v) => crate::_swar::copy_lower_ascii_swar(v, src),
         }
-    }
-    #[cfg(feature = "extensions")]
-    #[inline(always)]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.as_slice().is_empty()
-    }
-    #[cfg(feature = "extensions")]
-    #[inline(always)]
-    pub(crate) fn last(&self) -> Option<u8> {
-        self.as_slice().last().copied()
+        out
     }
     #[cfg(feature = "extensions")]
     #[inline(always)]
@@ -395,27 +388,6 @@ impl<const N: usize> StackSpillBuf<N> {
             }
             #[cfg(feature = "alloc")]
             Self::Heap(v) => v.pop(),
-        }
-    }
-    #[cfg(feature = "alloc")]
-    #[inline(always)]
-    pub(crate) fn is_inline(&self) -> bool {
-        matches!(self, Self::Inline { .. })
-    }
-    #[cfg(feature = "alloc")]
-    #[inline(always)]
-    pub(crate) fn inline_slice_mut(&mut self) -> Option<(&mut [u8; N], usize)> {
-        match self {
-            Self::Inline { buf, len } => Some((buf, *len as usize)),
-            Self::Heap(_) => None,
-        }
-    }
-    #[cfg(feature = "alloc")]
-    #[inline(always)]
-    pub(crate) fn inline_buf_and_len_mut(&mut self) -> Option<(&mut [u8; N], &mut u16)> {
-        match self {
-            Self::Inline { buf, len } => Some((buf, len)),
-            Self::Heap(_) => None,
         }
     }
     #[cfg(feature = "alloc")]
@@ -571,10 +543,8 @@ pub fn write_atomic<S: ByteSink + ?Sized, E, F: FnOnce(&mut S) -> Result<(), E>>
 #[doc = "Zero-cost wrapper that erases a concrete [`ByteSink`] behind `&mut dyn ByteSink` for cold or multi-step encoders."]
 pub struct DynSinkRef<'a, S: ByteSink + ?Sized>(pub(crate) &'a mut S);
 impl<'a, S: ByteSink + ?Sized> DynSinkRef<'a, S> {
-    #[doc = "Wraps a mutable [`ByteSink`] reference so it can be passed as `&mut dyn ByteSink`."]
-    #[inline(always)]
-    pub fn new(sink: &'a mut S) -> Self {
-        Self(sink)
+    crate::pub_getters! {
+        #[inline(always)] fn new(sink: &'a mut S) -> Self => Self(sink), "Wraps a mutable [`ByteSink`] reference so it can be passed as `&mut dyn ByteSink`.";
     }
 }
 #[doc = "Wraps `sink` in a [`DynSinkRef`] so generic callers can invoke `&mut dyn ByteSink` helpers without monomorphization bloat."]
@@ -635,15 +605,6 @@ impl<'a, const N: usize> StageSink<'a, N> {
     pub(crate) fn new(inner: &'a mut dyn ByteSink) -> Self {
         Self { inner, buf: [0u8; N], pos: 0 }
     }
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn flush(&mut self) -> Result<(), SinkOverflow> {
-        if self.pos > 0 {
-            self.inner.try_extend_from_slice(&self.buf[..self.pos])?;
-            self.pos = 0;
-        }
-        Ok(())
-    }
     #[inline(always)]
     pub(crate) fn finish(self) -> Result<(), SinkOverflow> {
         if self.pos > 0 {
@@ -655,6 +616,23 @@ impl<'a, const N: usize> StageSink<'a, N> {
     pub(crate) fn finish_with(mut self, tail: &[u8]) -> Result<(), SinkOverflow> {
         self.try_extend_from_slice(tail)?;
         self.finish()
+    }
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn flush(&mut self) -> Result<(), SinkOverflow> {
+        if self.pos > 0 {
+            self.inner.try_extend_from_slice(&self.buf[..self.pos])?;
+            self.pos = 0;
+        }
+        Ok(())
+    }
+    #[inline(always)]
+    pub(crate) fn push_hdr(&mut self, n: &[u8], v: &[u8], step: usize) -> Result<(), SinkOverflow> {
+        if self.pos + step <= N {
+            crate::http1_encode::write_hdr_to(&mut self.buf, &mut self.pos, n, v);
+            return Ok(());
+        }
+        self.push_hdr_slow(n, v, step)
     }
     #[inline(always)]
     pub(crate) fn push_prefixed(&mut self, prefix: &[u8], val: &[u8]) -> Result<(), SinkOverflow> {
@@ -695,14 +673,6 @@ impl<'a, const N: usize> StageSink<'a, N> {
         self.try_extend_from_slice(v)?;
         self.try_extend_from_slice(b"\r\n")
     }
-    #[inline(always)]
-    pub(crate) fn push_hdr(&mut self, n: &[u8], v: &[u8], step: usize) -> Result<(), SinkOverflow> {
-        if self.pos + step <= N {
-            crate::http1_encode::write_hdr_to(&mut self.buf, &mut self.pos, n, v);
-            return Ok(());
-        }
-        self.push_hdr_slow(n, v, step)
-    }
 }
 #[inline]
 pub(crate) fn stage_atomic<const N: usize, E: From<SinkOverflow>>(out: &mut dyn ByteSink, reserve_hint: usize, f: impl FnOnce(&mut StageSink<'_, N>) -> Result<(), E>) -> Result<usize, E> {
@@ -741,6 +711,34 @@ pub(crate) fn write_separated<T, E: From<SinkOverflow>>(out: &mut dyn ByteSink, 
         write_item(item, out)?;
     }
     Ok(())
+}
+#[inline]
+pub(crate) fn write_claimed_or_atomic<E: From<SinkOverflow>>(
+    out: &mut dyn ByteSink, total: usize, write_slice: impl FnOnce(&mut [u8]), write_fallback: impl FnOnce(&mut dyn ByteSink) -> Result<(), E>,
+) -> Result<usize, E> {
+    if !out.claim_is_zero_fill()
+        && let Some(dst) = out.try_claim_slice(total)
+    {
+        write_slice(dst);
+        return Ok(total);
+    }
+    if out.is_unbounded() {
+        out.reserve(total);
+    }
+    write_atomic(out, |s| write_fallback(s))
+}
+#[inline]
+pub(crate) fn write_exact_buf<const N: usize>(out: &mut dyn ByteSink, total: usize, write_slice: impl FnOnce(&mut [u8]) -> Option<usize>) -> Result<usize, SinkOverflow> {
+    if !out.claim_is_zero_fill()
+        && let Some(dst) = out.try_claim_slice(total)
+    {
+        let _ = write_slice(dst);
+        return Ok(total);
+    }
+    let mut buf = [0u8; N];
+    let written = write_slice(&mut buf).ok_or(SinkOverflow)?;
+    out.try_extend_from_slice(&buf[..written])?;
+    Ok(written)
 }
 #[inline]
 pub(crate) fn write_slices<const N: usize>(out: &mut dyn ByteSink, parts: &[&[u8]]) -> Result<(), SinkOverflow> {
@@ -846,18 +844,12 @@ pub(crate) fn write_percent_encoded_from<const REJECT_CTL: bool, E: From<SinkOve
         while i + 8 <= len {
             let w = crate::read_le_u64(input, i);
             let ok = crate::_swar::word_has_mask(w, b'_') | crate::_swar::word_has_mask(w, b'.') | crate::_swar::word_has_mask(w, b'-') | crate::_swar::word_has_mask(w, b'~');
-            if (crate::swar_bad_alnum8(w) & !ok) != 0 {
-                break;
-            }
+            crate::brk_if!((crate::swar_bad_alnum8(w) & !ok) != 0);
             i += 8;
         }
-        if i >= len {
-            break;
-        }
+        crate::brk_if!(i >= len);
         let mut b = input[i];
-        if REJECT_CTL && (b < 0x20 || b == 0x7F) {
-            return Err(ctl_err);
-        }
+        crate::bail_if!(REJECT_CTL && (b < 0x20 || b == 0x7F), ctl_err);
         if is_safe(b) {
             i += 1;
             continue;
@@ -876,16 +868,10 @@ pub(crate) fn write_percent_encoded_from<const REJECT_CTL: bool, E: From<SinkOve
             enc_buf[enc_len + 2] = crate::_swar::HEX_UPPER_STATIC[(b & 0x0f) as usize];
             enc_len += 3;
             i += 1;
-            if i >= len {
-                break;
-            }
+            crate::brk_if!(i >= len);
             let next = input[i];
-            if REJECT_CTL && (next < 0x20 || next == 0x7F) {
-                return Err(ctl_err);
-            }
-            if is_safe(next) {
-                break;
-            }
+            crate::bail_if!(REJECT_CTL && (next < 0x20 || next == 0x7F), ctl_err);
+            crate::brk_if!(is_safe(next));
             b = next;
         }
         out.try_extend_from_slice(&enc_buf[..enc_len])?;

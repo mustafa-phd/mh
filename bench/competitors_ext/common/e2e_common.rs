@@ -1,7 +1,6 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -94,62 +93,8 @@ pub fn connect_tcp_stream(addr: SocketAddr, label: &str) -> Result<TcpStream, St
 }
 
 #[path = "proc_metrics.rs"]
-mod proc_metrics;
-pub use proc_metrics::{percentile_us, read_proc_pss_kib, read_proc_rss_kib};
-
-/// Periodically samples a target process's RSS and PSS *during* active benchmark load
-/// so peak memory under load is captured rather than only post-load idle memory.
-pub struct PeakProcMemSampler {
-    pid: Option<u32>,
-    stop: Arc<AtomicBool>,
-    peak_rss: Arc<AtomicU64>,
-    peak_pss: Arc<AtomicU64>,
-    handle: Option<thread::JoinHandle<()>>,
-}
-
-impl PeakProcMemSampler {
-    pub fn start(pid: Option<u32>) -> Self {
-        let init_rss = read_proc_rss_kib(pid);
-        let init_pss = read_proc_pss_kib(pid);
-        let stop = Arc::new(AtomicBool::new(false));
-        let peak_rss = Arc::new(AtomicU64::new(init_rss));
-        let peak_pss = Arc::new(AtomicU64::new(init_pss));
-        let s = Arc::clone(&stop);
-        let r = Arc::clone(&peak_rss);
-        let p = Arc::clone(&peak_pss);
-        let handle = thread::spawn(move || {
-            while !s.load(Ordering::Acquire) {
-                let rss = read_proc_rss_kib(pid);
-                let pss = read_proc_pss_kib(pid);
-                r.fetch_max(rss, Ordering::Relaxed);
-                p.fetch_max(pss, Ordering::Relaxed);
-                thread::sleep(Duration::from_millis(10));
-            }
-        });
-        Self { pid, stop, peak_rss, peak_pss, handle: Some(handle) }
-    }
-
-    pub fn finish(mut self) -> (u64, u64) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-        let end_rss = read_proc_rss_kib(self.pid);
-        let end_pss = read_proc_pss_kib(self.pid);
-        let rss = self.peak_rss.load(Ordering::Relaxed).max(end_rss);
-        let pss = self.peak_pss.load(Ordering::Relaxed).max(end_pss);
-        (rss, pss)
-    }
-}
-
-impl Drop for PeakProcMemSampler {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-    }
-}
+pub mod proc_metrics;
+pub use proc_metrics::{percentile_us, scheduled_instant, PeakMemSample, PeakProcMemSampler};
 
 pub fn validate_http1_status_any(head_str: &str) -> Result<u16, String> {
     let first = head_str.lines().next().unwrap_or("");
@@ -286,16 +231,6 @@ pub fn read_http1_response(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Result<
     read_http1_response_from(stream, buf, false, true, None).map(|_| ())
 }
 
-pub fn scheduled_instant(worker_start: Instant, worker_idx: usize, iter_idx: usize, concurrency: usize, target_rps: usize) -> Instant {
-    if target_rps == 0 {
-        return Instant::now();
-    }
-    let worker_rps = ((target_rps as f64) / (concurrency.max(1) as f64)).max(1e-6);
-    let interval = Duration::from_secs_f64(1.0 / worker_rps);
-    let stagger = interval.mul_f64((worker_idx as f64) / (concurrency.max(1) as f64));
-    worker_start + stagger + interval.saturating_mul(iter_idx as u32)
-}
-
 pub fn paced_start(worker_start: Instant, worker_idx: usize, iter_idx: usize, concurrency: usize, target_rps: usize) -> Instant {
     let scheduled = scheduled_instant(worker_start, worker_idx, iter_idx, concurrency, target_rps);
     let now = Instant::now();
@@ -305,7 +240,7 @@ pub fn paced_start(worker_start: Instant, worker_idx: usize, iter_idx: usize, co
     scheduled
 }
 
-pub fn run_concurrent_workers_raw<F>(concurrency: usize, iters: usize, label: &str, worker_fn: F) -> Result<(Vec<u64>, Duration), String>
+pub fn run_concurrent_workers_sampled<F>(concurrency: usize, iters: usize, label: &str, server_pid: Option<u32>, worker_fn: F) -> Result<(Vec<u64>, Duration, PeakMemSample), String>
 where
     F: Fn(usize, &SyncGate) -> Result<Vec<u64>, String> + Send + Sync + 'static,
 {
@@ -323,6 +258,7 @@ where
             }
         }));
     }
+    let mem_sampler = PeakProcMemSampler::start(server_pid);
     let _ = gate.arrive();
     let start = Instant::now();
     let mut all_samples = Vec::with_capacity(iters * concurrency);
@@ -336,8 +272,9 @@ where
         }
     }
     let wall = start.elapsed();
+    let peak_mem = mem_sampler.finish_all();
     if let Some(e) = err {
         return Err(e);
     }
-    Ok((all_samples, wall))
+    Ok((all_samples, wall, peak_mem))
 }

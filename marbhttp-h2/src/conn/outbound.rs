@@ -209,21 +209,20 @@ impl H2Connection {
     #[inline]
     pub(crate) fn validate_recv_window_inc(&mut self, stream_id: u32, increment: u32) -> Result<(), H2Error> {
         ensure!(increment != 0 && increment <= MAX_WINDOW_SIZE, H2Error::WindowOverflow);
-        let cur = if stream_id == 0 {
-            self.conn_recv_window
+        if stream_id == 0 {
+            return crate::lifecycle::validate_window_inc(self.conn_recv_window, increment);
+        }
+        let (local_iws, pending_peak) = (self.active_initial_window_size(), self.pending_local_iws_peak_delta());
+        let e = self.active_stream_mut(stream_id)?;
+        ensure!(e.state != StreamState::ReservedLocal, H2Error::ProtocolError);
+        let cur = if e.state == StreamState::ReservedRemote {
+            let eff = (e.recv_window as i64) + ((local_iws as i64) - (e.send_window as i64));
+            ensure!((i32::MIN as i64..=MAX_WINDOW_SIZE as i64).contains(&eff), H2Error::WindowOverflow);
+            eff as i32
         } else {
-            let local_iws = self.active_initial_window_size();
-            let e = self.active_stream_mut(stream_id)?;
-            ensure!(e.state != StreamState::ReservedLocal, H2Error::ProtocolError);
-            if e.state == StreamState::ReservedRemote {
-                let eff = (e.recv_window as i64) + ((local_iws as i64) - (e.send_window as i64));
-                ensure!((i32::MIN as i64..=MAX_WINDOW_SIZE as i64).contains(&eff), H2Error::WindowOverflow);
-                eff as i32
-            } else {
-                e.recv_window
-            }
+            e.recv_window
         };
-        crate::lifecycle::validate_window_inc(cur, increment)
+        crate::lifecycle::validate_window_inc_with_peak(cur, increment, pending_peak)
     }
     /// Transactionally replenishes the connection or stream receive window and encodes `WINDOW_UPDATE` into `out`.
     pub fn send_window_update(&mut self, stream_id: u32, increment: u32, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
@@ -451,15 +450,20 @@ impl H2Connection {
         &mut self, stream_id: u32, end_stream: bool, kind: H2OutboundKind, headers: OutboundHeaders<'a>, precond: OutboundPrecond, out: &mut dyn ByteSink,
     ) -> Result<(H2OutboundMeta, Option<u64>, usize), H2Error> {
         let crumble = self.config.crumble_cookies;
-        let (max_f, max_list, sec_cfg) = (self.effective_max_send_frame_size(), self.has_flag(F_HAS_REM_MAX_HDR_LIST).then_some(self.remote_max_header_list_size), self.config.header_security);
+        let (max_f, max_list) = (self.effective_max_send_frame_size(), self.has_flag(F_HAS_REM_MAX_HDR_LIST).then_some(self.remote_max_header_list_size));
         let (had_outbound, (saved_min, saved_fin), saved_rng) =
             (self.outbound.is_some(), self.cold.as_deref().map_or((None, None), |c| (c.outbound_pending_min, c.outbound_pending_final)), self.cold.as_deref().map(|c| c.padding_rng_state));
-        let mut val = H2OutboundValidator::new(kind, max_list, &sec_cfg);
-        let ob = self.ensure_outbound();
-        ob.buf.clear();
-        ob.buf.extend_from_slice(&[0u8; FRAME_HEADER_LEN]);
-        let res = ob.hpack.encode_validated_deferred(headers, &mut val, crumble, &mut ob.buf).and_then(|log| {
-            let meta = val.finish()?;
+        let _ = self.ensure_outbound();
+        let encoded = {
+            let mut val = H2OutboundValidator::new(kind, max_list, &self.config.header_security);
+            let Some(ob) = self.outbound.as_deref_mut() else {
+                return Err(H2Error::ProtocolError);
+            };
+            ob.buf.clear();
+            ob.buf.extend_from_slice(&[0u8; FRAME_HEADER_LEN]);
+            ob.hpack.encode_validated_deferred(headers, &mut val, crumble, &mut ob.buf).and_then(|log| Ok((log, val.finish()?)))
+        };
+        let res = encoded.and_then(|(log, meta)| {
             let extra = self.check_outbound_precond(precond, meta)?;
             let plen = self.outbound.as_deref().map_or(0, |o| o.buf.len() - FRAME_HEADER_LEN);
             let fixed_prefix = if matches!(precond, OutboundPrecond::PushPromise { .. }) { 4 } else { 0 };

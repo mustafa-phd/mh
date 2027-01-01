@@ -22,7 +22,16 @@ const MIXED_LITERAL: &[(&[u8], &[u8])] = &[
     (b"cookie", b"session=abcdef0123456789; theme=dark"),
     (b"x-request-id", b"req-0192837465abcdef"),
 ];
-const HTTP1_UPGRADE: &[u8] = b"GET /v1/users/profile?include=roles&lang=en HTTP/1.1\r\nHost: api.example.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQAAgAA\r\nUser-Agent: marbhttp-h2-bench/0.1\r\nAccept: application/json\r\n\r\n";
+const HTTP1_UPGRADE: &[u8] = concat!(
+    "GET /v1/users/profile?include=roles&lang=en HTTP/1.1\r\n",
+    "Host: api.example.com\r\n",
+    "Connection: Upgrade, HTTP2-Settings\r\n",
+    "Upgrade: h2c\r\n",
+    "HTTP2-Settings: AAMAAABkAAQAAgAA\r\n",
+    "User-Agent: marbhttp-h2-bench/0.1\r\n",
+    "Accept: application/json\r\n\r\n"
+)
+.as_bytes();
 const EVICT_TABLE_SIZE: usize = 256;
 struct H2Payloads {
     hdr: FrameHeader,

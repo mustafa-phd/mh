@@ -34,7 +34,6 @@ pub struct SecureMultipartConfig {
 }
 impl SecureMultipartConfig {
     #[doc = "Creates a new hardened configuration with conservative caps and strict CRLF enforcement."]
-    #[inline]
     pub const fn new() -> Self {
         Self {
             inner: MultipartConfig::new()
@@ -53,17 +52,14 @@ impl SecureMultipartConfig {
         }
     }
     #[doc = "Sets the underlying [`MultipartConfig`] limits while keeping `strict_crlf = true`."]
-    #[inline(always)]
     pub const fn with_limits(mut self, limits: MultipartConfig) -> Self {
         (self.inner = limits.with_strict_crlf(true), self).1
     }
     #[doc = "Configures whether underscores `_` are rejected in part header names."]
-    #[inline(always)]
     pub const fn with_strict_no_underscores(mut self, strict: bool) -> Self {
         (self.strict_no_underscores = strict, self).1
     }
     #[doc = "Configures the maximum byte length of a single part header name."]
-    #[inline(always)]
     pub const fn with_max_header_name(mut self, max_header_name: usize) -> Self {
         (self.max_header_name = max_header_name, self).1
     }
@@ -81,26 +77,21 @@ impl SecureMultipartConfig {
     );
 }
 marbhttp_header_secure::impl_default!(SecureMultipartConfig => Self::new());
-#[inline(always)]
 fn check_part_policy(name: &[u8], has_us: bool, ctl_ok: bool, strict_us: bool, max_name: usize) -> Result<(), MultipartError> {
     bail_if!(name.len() > max_name || !ctl_ok || (has_us && (strict_us || crate::matches_obfuscated(name, crate::OBF_FRAMING))), MultipartError::ForbiddenHeader);
     Ok(())
 }
 impl MultipartPolicy for SecureMultipartConfig {
-    #[inline(always)]
     fn config(&self) -> MultipartConfig {
         self.inner.with_strict_crlf(true)
     }
-    #[inline(always)]
     fn normalize(mut self) -> Self {
         self.inner = self.inner.with_strict_crlf(true);
         self
     }
-    #[inline(always)]
     fn max_header_name(&self) -> usize {
         self.max_header_name
     }
-    #[inline(always)]
     fn check_header(&self, name: &[u8], _value: &[u8], has_us: bool) -> Result<(), MultipartError> {
         check_part_policy(name, has_us, true, self.strict_no_underscores, self.max_header_name)
     }
@@ -120,7 +111,6 @@ pub struct SecureMultipartEncodePolicy {
 }
 impl SecureMultipartEncodePolicy {
     #[doc = "Creates a new multipart encoding policy from `config` and `boundary_valid`."]
-    #[inline(always)]
     pub const fn new(config: SecureMultipartConfig, boundary_valid: bool) -> Self {
         Self { config, boundary_valid, total_header_bytes: 0, cur_part_body: 0, total_body_bytes: 0 }
     }
@@ -130,7 +120,6 @@ impl MultipartEncodePolicy for SecureMultipartEncodePolicy {
     const CHARGE_SYNTHETIC_HEADERS: bool = true;
     type PartBudget = [usize; 3];
     type BodyBudget = (u64, u64);
-    #[inline(always)]
     fn check_boundary(&self) -> Result<(), MultipartError> {
         if self.boundary_valid {
             Ok(())
@@ -138,12 +127,10 @@ impl MultipartEncodePolicy for SecureMultipartEncodePolicy {
             Err(MultipartError::InvalidBoundary)
         }
     }
-    #[inline(always)]
     fn begin_part(&self, parts_started: u64) -> Result<[usize; 3], MultipartError> {
         bail_if!(parts_started >= self.config.inner.max_parts as u64, MultipartError::TooManyParts);
         Ok([0, 0, self.total_header_bytes])
     }
-    #[inline]
     fn check_header(&self, budget: &mut [usize; 3], name: &[u8], val_len: usize, tok: Option<bool>, ctl_ok: bool) -> Result<(), MultipartError> {
         budget[0] += 1;
         bail_if!(budget[0] > self.config.inner.max_part_headers, MultipartError::TooManyHeaders);
@@ -158,12 +145,10 @@ impl MultipartEncodePolicy for SecureMultipartEncodePolicy {
         bail_if!(budget[2] > self.config.inner.max_total_header_bytes, MultipartError::HeaderBytesTooLarge);
         Ok(())
     }
-    #[inline(always)]
     fn commit_part(&mut self, budget: [usize; 3]) {
         self.total_header_bytes = budget[2];
         self.cur_part_body = 0;
     }
-    #[inline(always)]
     fn check_body(&self, len: u64) -> Result<(u64, u64), MultipartError> {
         let next_part = self.cur_part_body.checked_add(len).ok_or(MultipartError::PartBodyTooLarge)?;
         bail_if!(next_part > self.config.inner.max_part_body, MultipartError::PartBodyTooLarge);
@@ -171,11 +156,9 @@ impl MultipartEncodePolicy for SecureMultipartEncodePolicy {
         bail_if!(next_total > self.config.inner.max_total_body, MultipartError::TotalBodyTooLarge);
         Ok((next_part, next_total))
     }
-    #[inline(always)]
     fn commit_body(&mut self, (next_part, next_total): (u64, u64)) {
         (self.cur_part_body, self.total_body_bytes) = (next_part, next_total);
     }
-    #[inline]
     fn check_and_commit_stream_chunk(&mut self, prev_part_bytes: u64, reserved_bytes: u64, chunk_len: u64) -> Result<(), MultipartError> {
         let next_part = prev_part_bytes.checked_add(chunk_len).ok_or(MultipartError::PartBodyTooLarge)?;
         bail_if!(next_part > self.config.inner.max_part_body, MultipartError::PartBodyTooLarge);
@@ -189,22 +172,18 @@ impl MultipartEncodePolicy for SecureMultipartEncodePolicy {
         }
         Ok(())
     }
-    #[inline(always)]
     fn reset(&mut self) {
         (self.total_header_bytes, self.cur_part_body, self.total_body_bytes) = (0, 0, 0);
     }
 }
 impl MultipartPolicyConfig for SecureMultipartEncodePolicy {
     type Config = SecureMultipartConfig;
-    #[inline(always)]
     fn max_boundary_len(config: SecureMultipartConfig) -> usize {
         config.inner.max_boundary_len
     }
-    #[inline(always)]
     fn from_config(config: SecureMultipartConfig, boundary_valid: bool) -> Self {
         Self::new(config, boundary_valid)
     }
-    #[inline(always)]
     fn config(&self) -> SecureMultipartConfig {
         self.config
     }
@@ -216,62 +195,48 @@ impl MultipartPolicyConfig for SecureMultipartEncodePolicy {
 pub struct SecureMultipartEncoder(MultipartEncoder<SecureMultipartEncodePolicy>);
 impl SecureMultipartEncoder {
     #[doc = "Creates a new hardened multipart encoder after validating `boundary` against `config`."]
-    #[inline]
     pub fn new(boundary: &[u8], config: SecureMultipartConfig) -> Result<Self, MultipartError> {
         Ok(Self(MultipartEncoder::with_policy(boundary, config.inner.max_boundary_len, SecureMultipartEncodePolicy::new(config, true))?))
     }
     #[doc = "Creates a new hardened multipart encoder with a 60-character lowercase hex RFC 2046 boundary derived from 30 caller-supplied CSPRNG bytes."]
-    #[inline]
     pub const fn from_random_bytes(bytes: [u8; 30], config: SecureMultipartConfig) -> Self {
         Self(MultipartEncoder::from_random_bytes_with_policy(bytes, SecureMultipartEncodePolicy::new(config, config.inner.max_boundary_len >= 60)))
     }
     /// Creates a new hardened multipart encoder with a 60-character lowercase hex RFC 2046 boundary derived from
     /// 30 caller-supplied CSPRNG bytes, eagerly returning `Err(MultipartError::InvalidBoundary)` if `max_boundary_len < 60`.
-    #[inline]
     pub const fn try_from_random_bytes(bytes: [u8; 30], config: SecureMultipartConfig) -> Result<Self, MultipartError> {
-        if config.inner.max_boundary_len < 60 {
-            return Err(MultipartError::InvalidBoundary);
-        }
+        bail_if!(config.inner.max_boundary_len < 60, MultipartError::InvalidBoundary);
         Ok(Self::from_random_bytes(bytes, config))
     }
     #[cfg(feature = "std")]
     #[doc = "Creates a new hardened multipart encoder with a random 60-character lowercase hex boundary."]
-    #[inline]
     pub fn with_random_boundary(config: SecureMultipartConfig) -> Self {
         Self(MultipartEncoder::with_random_boundary_and_policy(SecureMultipartEncodePolicy::new(config, config.inner.max_boundary_len >= 60)))
     }
     #[cfg(feature = "std")]
     #[doc = "Creates a new hardened multipart encoder with a random 60-character lowercase hex boundary, eagerly returning `Err(MultipartError::InvalidBoundary)` if `max_boundary_len < 60`."]
-    #[inline]
     pub fn try_with_random_boundary(config: SecureMultipartConfig) -> Result<Self, MultipartError> {
-        if config.inner.max_boundary_len < 60 {
-            return Err(MultipartError::InvalidBoundary);
-        }
+        bail_if!(config.inner.max_boundary_len < 60, MultipartError::InvalidBoundary);
         Ok(Self::with_random_boundary(config))
     }
     #[doc = "Returns the validated boundary bytes."]
-    #[inline(always)]
     pub const fn boundary(&self) -> &[u8] {
         self.0.boundary()
     }
     #[doc = "Computes the exact checked wire `Content-Length` for a `multipart/form-data` payload."]
-    #[inline(always)]
     pub const fn form_data_wire_len(boundary: &[u8], parts: &[FormPartSpec<'_>]) -> Option<u64> {
         MultipartEncoder::form_data_wire_len(boundary, parts)
     }
     #[doc = "Computes the exact checked wire `Content-Length` for a `multipart/byteranges` response."]
-    #[inline(always)]
     pub const fn byteranges_wire_len(boundary: &[u8], content_type: &[u8], total: u64, ranges: &[(u64, u64)]) -> Option<u64> {
         MultipartEncoder::byteranges_wire_len(boundary, content_type, total, ranges)
     }
     #[doc = "Consumes this encoder and returns the underlying policy-parameterized [`MultipartEncoder`]."]
-    #[inline(always)]
     pub const fn into_inner(self) -> MultipartEncoder<SecureMultipartEncodePolicy> {
         self.0
     }
     #[cfg(feature = "std")]
     #[doc = "Wraps this encoder around `writer` as a streaming [`SecureMultipartWriter`]."]
-    #[inline(always)]
     pub const fn into_writer<W>(self, writer: W) -> SecureMultipartWriter<W> {
         MultipartWriter::from_encoder(writer, self)
     }
@@ -280,7 +245,6 @@ crate::impl_newtype_deref!(SecureMultipartEncoder => MultipartEncoder<SecureMult
 marbhttp_body::impl_multipart_stream_encoder!(impl for SecureMultipartEncoder => |s| s.0);
 #[cfg(feature = "std")]
 impl RandomBoundaryEncoder for SecureMultipartEncoder {
-    #[inline]
     fn from_random_bytes_default(bytes: [u8; 30]) -> Self {
         Self::from_random_bytes(bytes, SecureMultipartConfig::new())
     }

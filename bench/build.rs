@@ -5,6 +5,7 @@
 //! `ensures ... { ... }`). This eliminates hand-copied drift between the
 //! verified `.rt` sources and `bench/tests/rattle_differential.rs`.
 
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -299,25 +300,422 @@ fn is_expr_boundary(s: &str) -> bool {
     t.is_empty() || t.starts_with("&&") || t.starts_with("||") || matches!(t.as_bytes()[0], b')' | b'{' | b'}' | b';' | b',')
 }
 
+fn skip_balanced_parens(bytes: &[u8], start: usize) -> usize {
+    let mut i = start;
+    if i >= bytes.len() || bytes[i] != b'(' {
+        return i;
+    }
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    i
+}
+
+fn has_top_level_or(cond: &str) -> bool {
+    let bytes = cond.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b'|' if depth == 0 && bytes[i + 1] == b'|' => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn wrap_for_and(cond: &str) -> String {
+    let t = cond.trim();
+    if has_top_level_or(t) {
+        format!("({t})")
+    } else {
+        t.to_string()
+    }
+}
+
+/// Strips loop labels (`'label: while|for|loop`) that are never referenced by
+/// `break 'label` or `continue 'label` within the module.
+fn strip_unused_loop_labels(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut used = HashSet::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        let kw_len = if starts_with_kw(bytes, i, b"break") {
+            Some(5)
+        } else if starts_with_kw(bytes, i, b"continue") {
+            Some(8)
+        } else {
+            None
+        };
+        if let Some(klen) = kw_len {
+            let j = skip_ws(bytes, i + klen);
+            if j + 1 < bytes.len() && bytes[j] == b'\'' && (bytes[j + 1].is_ascii_alphabetic() || bytes[j + 1] == b'_') {
+                let mut k = j + 2;
+                while k < bytes.len() && is_ident_char(bytes[k]) {
+                    k += 1;
+                }
+                if k == bytes.len() || bytes[k] != b'\'' {
+                    used.insert(src[j..k].to_string());
+                }
+                i = k;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    let mut out = String::with_capacity(src.len());
+    i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            let start = i;
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&src[start..i]);
+            continue;
+        }
+        if bytes[i] == b'\'' && (i == 0 || (!is_ident_char(bytes[i - 1]) && bytes[i - 1] != b'&')) && i + 1 < bytes.len() && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_') {
+            let mut k = i + 2;
+            while k < bytes.len() && is_ident_char(bytes[k]) {
+                k += 1;
+            }
+            if k < bytes.len() && bytes[k] == b':' && (k + 1 == bytes.len() || bytes[k + 1] != b':') {
+                let after_colon = skip_ws(bytes, k + 1);
+                let is_loop = starts_with_kw(bytes, after_colon, b"while") || starts_with_kw(bytes, after_colon, b"for") || starts_with_kw(bytes, after_colon, b"loop");
+                if is_loop && !used.contains(&src[i..k]) {
+                    i = after_colon;
+                    continue;
+                }
+            }
+        }
+        let ch = src[i..].chars().next().expect("valid UTF-8 char");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Indents doc-comment lines that immediately follow a Markdown bullet item
+/// (`/// + ...`, `/// - ...`, `/// * ...`) so `clippy::doc_lazy_continuation` stays clean.
+fn fix_doc_lazy_continuations(src: &str) -> String {
+    let mut out = String::with_capacity(src.len() + 64);
+    let mut in_list_item = false;
+    for line in src.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("///") {
+            let is_bullet = rest.starts_with(" + ") || rest.starts_with(" - ") || rest.starts_with(" * ");
+            let is_blank = rest.trim().is_empty();
+            if is_bullet {
+                in_list_item = true;
+                out.push_str(line);
+            } else if is_blank {
+                in_list_item = false;
+                out.push_str(line);
+            } else if in_list_item && rest.starts_with(' ') && !rest.starts_with("   ") {
+                let prefix_len = line.len() - trimmed.len() + 3;
+                out.push_str(&line[..prefix_len]);
+                out.push_str("  ");
+                out.push_str(&line[prefix_len..]);
+            } else {
+                out.push_str(line);
+            }
+        } else {
+            in_list_item = false;
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+fn is_var_mutated_in(body: &str, var: &str) -> bool {
+    let bytes = body.as_bytes();
+    let vbytes = var.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if starts_with_kw(bytes, i, vbytes) {
+            // Check `&mut <var>` before `i`.
+            let before = body[..i].trim_end();
+            if before.ends_with("&mut") || before.ends_with("& mut") {
+                return true;
+            }
+            let after = body[i + vbytes.len()..].trim_start();
+            // Skip `let mut <var> = ...`
+            if !before.ends_with("mut") {
+                if (after.starts_with('=') && !after.starts_with("=="))
+                    || after.starts_with("+=")
+                    || after.starts_with("-=")
+                    || after.starts_with("*=")
+                    || after.starts_with("/=")
+                    || after.starts_with("%=")
+                    || after.starts_with("|=")
+                    || after.starts_with("&=")
+                    || after.starts_with("^=")
+                    || after.starts_with("<<=")
+                    || after.starts_with(">>=")
+                {
+                    return true;
+                }
+                if after.starts_with('[')
+                    && let Some(close_b) = after.find(']')
+                {
+                    let post = after[close_b + 1..].trim_start();
+                    if (post.starts_with('=') && !post.starts_with("==")) || post.starts_with("+=") || post.starts_with("-=") {
+                        return true;
+                    }
+                }
+            }
+            i += vbytes.len();
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Removes `mut` from `let mut <v>` bindings that are never mutated in their
+/// enclosing top-level function, and emits `let _ = <v>;` after `let mut <v>`
+/// initializers or assignments immediately preceding `return None;` / `break;`
+/// so `unused_mut` and `unused_assignments` stay clean without `#[allow]`.
+fn clean_mut_and_dead_assigns(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len() + 256);
+    let mut i = 0usize;
+    let mut fn_end = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            let start = i;
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&src[start..i]);
+            continue;
+        }
+        if i >= fn_end
+            && starts_with_kw(bytes, i, b"fn")
+            && let Some(brace_rel) = src[i..].find('{')
+        {
+            fn_end = skip_balanced_braces(bytes, i + brace_rel);
+        }
+        if i < fn_end && starts_with_kw(bytes, i, b"let") {
+            let after_let = &src[i + 3..];
+            let ws_len = after_let.len() - after_let.trim_start().len();
+            let after_ws = &after_let[ws_len..];
+            if let Some(after_mut) = after_ws.strip_prefix("mut")
+                && after_mut.starts_with(|c: char| c.is_ascii_whitespace())
+                && let Some((var, rest)) = parse_ident(after_mut)
+            {
+                let rest_trim = rest.trim_start();
+                let is_typed_or_assigned = rest_trim.starts_with(':') || rest_trim.starts_with('=');
+                if is_typed_or_assigned {
+                    let fn_tail = &src[i..fn_end];
+                    if !is_var_mutated_in(fn_tail, var) {
+                        out.push_str("let ");
+                        out.push_str(var);
+                        i = src.len() - rest.len();
+                        continue;
+                    }
+                    // Bind initial value cleanly so overwritten initializers do not trigger `unused_assignments`.
+                    if let Some(semi_rel) = rest.find(';') {
+                        let stmt_end = src.len() - rest.len() + semi_rel + 1;
+                        if src[i..stmt_end].contains('=') && !src[i..stmt_end].contains('\n') {
+                            out.push_str(&src[i..stmt_end]);
+                            out.push_str(&format!(" let _ = {var};"));
+                            i = stmt_end;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        // `<var> <op>= <expr>; return None;` or `<var> <op>= <expr>; break;` -> insert `let _ = <var>;`
+        if i < fn_end && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') && (i == 0 || !is_ident_char(bytes[i - 1])) {
+            let before = src[..i].trim_end_matches([' ', '\t']);
+            let stmt_start_ok = before.is_empty() || matches!(before.as_bytes()[before.len() - 1], b';' | b'{' | b'}' | b'\n');
+            if stmt_start_ok && let Some((var, r1)) = parse_ident(&src[i..]) {
+                let r1t = r1.trim_start();
+                let is_assign = (r1t.starts_with('=') && !r1t.starts_with("==")) || r1t.starts_with("+=") || r1t.starts_with("-=");
+                if is_assign && let Some(semi_rel) = r1t.find(';') {
+                    let assign_end = src.len() - r1t.len() + semi_rel + 1;
+                    if !src[i..assign_end].contains('\n') {
+                        let after_assign = src[assign_end..].trim_start();
+                        if after_assign.starts_with("return None;") || after_assign.starts_with("break;") {
+                            out.push_str(&src[i..assign_end]);
+                            out.push_str(&format!(" let _ = {var};"));
+                            i = assign_end;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        let ch = src[i..].chars().next().expect("valid UTF-8 char");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn strip_trailing_assign<'a>(body: &'a str, var: &str) -> Option<(&'a str, &'a str)> {
+    let trimmed = body.trim_end();
+    let without_semi = trimmed.strip_suffix(';')?;
+    let line_start = without_semi.rfind('\n').map_or(0, |p| p + 1);
+    let last_stmt = without_semi[line_start..].trim_start();
+    let after_var = last_stmt.strip_prefix(var)?;
+    if after_var.starts_with(|c: char| is_ident_char(c as u8)) {
+        return None;
+    }
+    let after_eq = after_var.trim_start().strip_prefix('=')?;
+    if after_eq.starts_with('=') {
+        return None;
+    }
+    let expr = after_eq.trim();
+    Some((&without_semi[..line_start], expr))
+}
+
+/// Collapses nested `if <c1> { if <c2> { <body> } }` (when no `else` follows either `if`),
+/// merges adjacent `if`/`else if` branches with identical bodies, and drops dead `else if`
+/// branches with identical conditions.
+fn normalize_if_chains(src: &str) -> String {
+    let mut cur = src.to_string();
+    for _ in 0..4 {
+        let bytes = cur.as_bytes();
+        let mut out = String::with_capacity(cur.len());
+        let mut i = 0usize;
+        let mut changed = false;
+        while i < bytes.len() {
+            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                let start = i;
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                out.push_str(&cur[start..i]);
+                continue;
+            }
+            if starts_with_kw(bytes, i, b"if") {
+                let after_if = &cur[i + 2..];
+                if let Some(brace_rel) = after_if.find('{') {
+                    let c1 = after_if[..brace_rel].trim();
+                    let b1_start = cur.len() - after_if.len() + brace_rel;
+                    let b1_end = skip_balanced_braces(bytes, b1_start);
+                    if b1_end > b1_start + 1 && !c1.is_empty() && !c1.contains(';') {
+                        let body1 = cur[b1_start + 1..b1_end - 1].trim();
+                        let after_b1 = cur[b1_end..].trim_start();
+                        let has_else = after_b1.starts_with("else") && after_b1[4..].starts_with(|c: char| c.is_ascii_whitespace() || c == '{');
+
+                        // A. Collapsible `if c1 { if c2 { inner } }` (only when no `else` follows outer `if`).
+                        if !has_else && body1.starts_with("if") && body1[2..].starts_with(|c: char| c.is_ascii_whitespace()) {
+                            let inner_after_if = &body1[2..];
+                            if let Some(ib_rel) = inner_after_if.find('{') {
+                                let c2 = inner_after_if[..ib_rel].trim();
+                                let ib_start = body1.len() - inner_after_if.len() + ib_rel;
+                                let ib_end = skip_balanced_braces(body1.as_bytes(), ib_start);
+                                if ib_end == body1.len() && !c2.is_empty() && !c2.contains(';') && !c1.starts_with("let ") && !c2.starts_with("let ") {
+                                    let inner_body = &body1[ib_start + 1..ib_end - 1];
+                                    let w1 = wrap_for_and(c1);
+                                    let w2 = wrap_for_and(c2);
+                                    out.push_str(&format!("if {w1} && {w2} {{{inner_body}}}"));
+                                    i = b1_end;
+                                    changed = true;
+                                    continue;
+                                }
+                            }
+                        }
+
+                        // B. Adjacent `if c1 { b1 } else if c2 { b2 }`: same condition or same body.
+                        if has_else {
+                            let after_else = after_b1[4..].trim_start();
+                            if after_else.starts_with("if") && after_else[2..].starts_with(|c: char| c.is_ascii_whitespace()) {
+                                let after_if2 = &after_else[2..];
+                                if let Some(b2_rel) = after_if2.find('{') {
+                                    let c2 = after_if2[..b2_rel].trim();
+                                    let b2_start = cur.len() - after_if2.len() + b2_rel;
+                                    let b2_end = skip_balanced_braces(bytes, b2_start);
+                                    if b2_end > b2_start + 1 && !c2.is_empty() && !c2.contains(';') {
+                                        let body2 = cur[b2_start + 1..b2_end - 1].trim();
+                                        if c1 == c2 {
+                                            out.push_str(&cur[i..b1_end]);
+                                            i = b2_end;
+                                            changed = true;
+                                            continue;
+                                        }
+                                        if !body1.is_empty() && body1 == body2 && !c1.starts_with("let ") && !c2.starts_with("let ") {
+                                            out.push_str(&format!("if {c1} || {c2} {{ {body1} }}"));
+                                            i = b2_end;
+                                            changed = true;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let ch = cur[i..].chars().next().expect("valid UTF-8 char");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        cur = out;
+        if !changed {
+            break;
+        }
+    }
+    cur
+}
+
 /// Rewrites semantics-equivalent Rattle idioms (which lack `.is_empty()`,
 /// `.is_multiple_of()`, `.saturating_sub()`, and `Range::contains`) into
 /// clippy-clean Rust without suppressing any lints.
 fn normalize_rattle_for_clippy(src: &str) -> String {
-    let mut cur = src
+    let mut cur = fix_doc_lazy_continuations(&strip_unused_loop_labels(src))
         .replace(".len() == 0", ".is_empty()")
         .replace("(total_bits + 7) / 8", "total_bits.div_ceil(8)")
         .replace("((cmf << 8) + flg) % 31 != 0", "!((cmf << 8) + flg).is_multiple_of(31)")
         .replace("((cmf * 256) + flg) % 31 != 0", "!((cmf * 256) + flg).is_multiple_of(31)")
-        .replace("let off = r2;\n                r2 = r1;\n                r1 = off;\n                off", "std::mem::swap(&mut r2, &mut r1);\n                r1")
-        .replace("let off = r2;\n            r2 = r1;\n            r1 = off;\n            off", "std::mem::swap(&mut r2, &mut r1);\n            r1")
-        .replace("if depth > 0 {\n                    depth -= 1;\n                }", "depth = depth.saturating_sub(1);")
         .replace(
             "if c >= win_size {\n            fill = win_size;\n            slides += 1;\n        } else if fill + c > win_size {\n            fill = win_size;\n            slides += 1;",
             "if c >= win_size || fill + c > win_size {\n            fill = win_size;\n            slides += 1;",
-        )
-        .replace(
-            "if val_end > val_start && buf[val_start] == b'\"' {\n            if val_end - val_start < 2 || buf[val_end - 1] != b'\"' {\n                return None;\n            }\n        }",
-            "if val_end > val_start && buf[val_start] == b'\"' && (val_end - val_start < 2 || buf[val_end - 1] != b'\"') {\n            return None;\n        }",
         )
         .replace(
             "else if segment_size == 0 {\n        1\n    } else {\n        let q = total_len / segment_size;\n        let r = total_len % segment_size;\n        if r == 0 { q } else { q + 1 }\n    }",
@@ -336,6 +734,29 @@ fn normalize_rattle_for_clippy(src: &str) -> String {
             }
             out.push_str(&cur[start..i]);
             continue;
+        }
+
+        // Split `} if ` on the same line to avoid `clippy::possible_missing_else`.
+        if bytes[i] == b'}' && cur[i + 1..].starts_with(" if ") {
+            out.push_str("}\n        if ");
+            i += 5;
+            continue;
+        }
+
+        // Strip redundant outer parens around assigned values: `= (<expr>);` -> `= <expr>;`
+        if bytes[i] == b'=' && (i == 0 || !matches!(bytes[i - 1], b'=' | b'!' | b'<' | b'>')) && cur[i + 1..].starts_with(" (") {
+            let p_start = i + 2;
+            let p_end = skip_balanced_parens(bytes, p_start);
+            if p_end > p_start + 2 && cur[p_end..].starts_with(';') {
+                let inner = &cur[p_start + 1..p_end - 1];
+                if !inner.contains(',') {
+                    out.push_str("= ");
+                    out.push_str(inner);
+                    out.push(';');
+                    i = p_end + 1;
+                    continue;
+                }
+            }
         }
 
         // 0. `match <expr> { Some(<v>) => <v>, None => return None, }` -> `<expr>?`
@@ -389,6 +810,8 @@ fn normalize_rattle_for_clippy(src: &str) -> String {
         }
 
         // 0b. `let Some(<pat>) = <expr> else { return None; };` -> `let <pat> = <expr>?;`
+        // 0c. `let <tmp> = <a>; <a> = <b>; <b> = <tmp>; [<tmp>]` -> `std::mem::swap(&mut <a>, &mut <b>); [<b>]`
+        // 0d. `let <v>: <ty>; if <cond> { ... <v> = <e1>; } else { ... <v> = <e2>; }` -> `let <v>: <ty> = if ...;`
         if starts_with_kw(bytes, i, b"let") {
             let after_let = cur[i + 3..].trim_start();
             if let Some(after_some) = after_let.strip_prefix("Some(") {
@@ -431,14 +854,116 @@ fn normalize_rattle_for_clippy(src: &str) -> String {
                     }
                 }
             }
+            if let Some((tmp, r1)) = parse_ident(after_let) {
+                let r1t = r1.trim_start();
+                // 0c. Manual swap pattern.
+                if let Some(r2) = r1t.strip_prefix('=')
+                    && !r2.starts_with('=')
+                    && let Some((a, r3)) = parse_ident(r2)
+                    && let Some(r4) = r3.trim_start().strip_prefix(';')
+                    && let Some((a2, r5)) = parse_ident(r4)
+                    && a2 == a
+                    && let Some(r6) = r5.trim_start().strip_prefix('=')
+                    && !r6.starts_with('=')
+                    && let Some((b, r7)) = parse_ident(r6)
+                    && let Some(r8) = r7.trim_start().strip_prefix(';')
+                    && let Some((b2, r9)) = parse_ident(r8)
+                    && b2 == b
+                    && let Some(r10) = r9.trim_start().strip_prefix('=')
+                    && !r10.starts_with('=')
+                    && let Some((tmp2, r11)) = parse_ident(r10)
+                    && tmp2 == tmp
+                    && let Some(r12) = r11.trim_start().strip_prefix(';')
+                {
+                    out.push_str(&format!("std::mem::swap(&mut {a}, &mut {b});"));
+                    if let Some((ret_tmp, r13)) = parse_ident(r12)
+                        && ret_tmp == tmp
+                        && is_expr_boundary(r13)
+                    {
+                        out.push(' ');
+                        out.push_str(b);
+                        i = cur.len() - r13.len();
+                    } else {
+                        i = cur.len() - r12.len();
+                    }
+                    continue;
+                }
+                // 0d. Needless late init: `let <v>: <ty>; if <cond> { ... <v> = <e1>; } else { ... <v> = <e2>; }`
+                if let Some(after_colon) = r1t.strip_prefix(':')
+                    && let Some(semi_rel) = after_colon.find(';')
+                {
+                    let ty = after_colon[..semi_rel].trim();
+                    let after_semi = after_colon[semi_rel + 1..].trim_start();
+                    if !ty.is_empty()
+                        && !ty.contains('=')
+                        && after_semi.starts_with("if")
+                        && after_semi[2..].starts_with(|c: char| c.is_ascii_whitespace())
+                        && let Some(b1_rel) = after_semi[2..].find('{')
+                    {
+                        let cond = after_semi[2..2 + b1_rel].trim();
+                        let b1_start = cur.len() - after_semi.len() + 2 + b1_rel;
+                        let b1_end = skip_balanced_braces(bytes, b1_start);
+                        let after_b1 = cur[b1_end..].trim_start();
+                        if let Some(after_else) = after_b1.strip_prefix("else") {
+                            let after_else_t = after_else.trim_start();
+                            if after_else_t.starts_with('{') {
+                                let b2_start = cur.len() - after_else_t.len();
+                                let b2_end = skip_balanced_braces(bytes, b2_start);
+                                let body1 = &cur[b1_start + 1..b1_end - 1];
+                                let body2 = &cur[b2_start + 1..b2_end - 1];
+                                if let Some((pre1, e1)) = strip_trailing_assign(body1, tmp)
+                                    && let Some((pre2, e2)) = strip_trailing_assign(body2, tmp)
+                                {
+                                    out.push_str(&format!("let {tmp}: {ty} = if {cond} {{{pre1}{e1}\n        }} else {{{pre2}{e2}\n        }};"));
+                                    i = b2_end;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
-        // 1. `if <a> <= <b> { 0 } else { <a> - <b> }` / `if <a> < <b> { 0 } else { <a> - <b> }`
-        //    `if <a> >= <b> { <a> - <b> } else { 0 }` / `if <a> > <b> { <a> - <b> } else { 0 }`
+        // 1. `if <a> <= <b> { 0 } else { <a> - <b> }` -> `<a>.saturating_sub(<b>)`
+        //    `if <a> >= <b> { <a> - <b> } else { <b> - <a> }` -> `<a>.abs_diff(<b>)`
+        //    `if <v> > 0 { <v> -= 1; }` -> `<v> = <v>.saturating_sub(1);`
+        //    `if <v> > 0 { (<expr>) / <v> } else { 0 }` -> `(<expr>).checked_div(<v>).unwrap_or(0)`
         if starts_with_kw(bytes, i, b"if") {
             let rest = &cur[i + 2..];
             if let Some((lhs, r1)) = parse_ident(rest) {
                 let r1t = r1.trim_start();
+                // 1a. `if <v> > 0 { <v> -= 1; }` or `if <v> > 0 { <num> / <v> } else { 0 }`
+                if let Some(after_gt) = r1t.strip_prefix('>')
+                    && !after_gt.starts_with('=')
+                    && let Some(("0", r3)) = parse_uint(after_gt)
+                {
+                    let r3t = r3.trim_start();
+                    if r3t.starts_with('{') {
+                        let b1_start = cur.len() - r3t.len();
+                        let b1_end = skip_balanced_braces(bytes, b1_start);
+                        let body1 = cur[b1_start + 1..b1_end - 1].trim();
+                        let after_b1 = cur[b1_end..].trim_start();
+                        let has_else = after_b1.starts_with("else") && after_b1[4..].starts_with(|c: char| c.is_ascii_whitespace() || c == '{');
+                        if !has_else && body1 == format!("{lhs} -= 1;") {
+                            out.push_str(&format!("{lhs} = {lhs}.saturating_sub(1);"));
+                            i = b1_end;
+                            continue;
+                        }
+                        if has_else && let Some(num_expr) = body1.strip_suffix(&format!("/ {lhs}")) {
+                            let after_else_t = after_b1[4..].trim_start();
+                            if after_else_t.starts_with('{') {
+                                let b2_start = cur.len() - after_else_t.len();
+                                let b2_end = skip_balanced_braces(bytes, b2_start);
+                                if cur[b2_start + 1..b2_end - 1].trim() == "0" {
+                                    out.push_str(&format!("{}.checked_div({lhs}).unwrap_or(0)", num_expr.trim()));
+                                    i = b2_end;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
                 let (op, r2) = if let Some(r) = r1t.strip_prefix("<=") {
                     ("<=", r)
                 } else if let Some(r) = r1t.strip_prefix(">=") {
@@ -469,6 +994,7 @@ fn normalize_rattle_for_clippy(src: &str) -> String {
                                 let sub_expr_rev = format!("{rhs} - {lhs}");
                                 let is_sat_sub = ((op == "<=" || op == "<") && body1 == "0" && body2 == sub_expr) || ((op == ">=" || op == ">") && body1 == sub_expr && body2 == "0");
                                 let is_sat_sub_rev = ((op == ">=" || op == ">") && body1 == "0" && body2 == sub_expr_rev) || ((op == "<=" || op == "<") && body1 == sub_expr_rev && body2 == "0");
+                                let is_abs_diff = ((op == ">=" || op == ">") && body1 == sub_expr && body2 == sub_expr_rev) || ((op == "<=" || op == "<") && body1 == sub_expr_rev && body2 == sub_expr);
                                 if is_sat_sub {
                                     out.push_str(&format!("{lhs}.saturating_sub({rhs})"));
                                     i = b2_end;
@@ -476,6 +1002,11 @@ fn normalize_rattle_for_clippy(src: &str) -> String {
                                 }
                                 if is_sat_sub_rev {
                                     out.push_str(&format!("{rhs}.saturating_sub({lhs})"));
+                                    i = b2_end;
+                                    continue;
+                                }
+                                if is_abs_diff {
+                                    out.push_str(&format!("{lhs}.abs_diff({rhs})"));
                                     i = b2_end;
                                     continue;
                                 }
@@ -532,7 +1063,59 @@ fn normalize_rattle_for_clippy(src: &str) -> String {
         }
 
         // 2. `(x % N) == 0` / `(x % N) != 0` / `(x % N == 0)` / `(x % N != 0)`
+        //    and `((<expr>) % N) == 0` / `(<expr>) % N == 0`
         if bytes[i] == b'(' {
+            let p_end = skip_balanced_parens(bytes, i);
+            if p_end > i + 2 {
+                // Case 2a: `(<expr>) % N == 0` / `!= 0`
+                let after_p = cur[p_end..].trim_start();
+                if let Some(r2) = after_p.strip_prefix('%')
+                    && let Some((num, r3)) = parse_uint(r2)
+                {
+                    let r3t = r3.trim_start();
+                    if let Some(r4) = r3t.strip_prefix("==")
+                        && let Some(("0", r5)) = parse_uint(r4)
+                    {
+                        out.push_str(&format!("{}.is_multiple_of({num})", &cur[i..p_end]));
+                        i = cur.len() - r5.len();
+                        continue;
+                    }
+                    if let Some(r4) = r3t.strip_prefix("!=")
+                        && let Some(("0", r5)) = parse_uint(r4)
+                    {
+                        out.push_str(&format!("!{}.is_multiple_of({num})", &cur[i..p_end]));
+                        i = cur.len() - r5.len();
+                        continue;
+                    }
+                }
+                // Case 2b: `((<expr>) % N) == 0` / `!= 0`
+                if cur[i + 1..].trim_start().starts_with('(') {
+                    let inner_start = i + 1 + (cur[i + 1..].len() - cur[i + 1..].trim_start().len());
+                    let inner_end = skip_balanced_parens(bytes, inner_start);
+                    if inner_end < p_end {
+                        let between = cur[inner_end..p_end - 1].trim();
+                        if let Some(r2) = between.strip_prefix('%')
+                            && let Some((num, r3)) = parse_uint(r2)
+                            && r3.trim().is_empty()
+                        {
+                            if let Some(r4) = after_p.strip_prefix("==")
+                                && let Some(("0", r5)) = parse_uint(r4)
+                            {
+                                out.push_str(&format!("{}.is_multiple_of({num})", &cur[inner_start..inner_end]));
+                                i = cur.len() - r5.len();
+                                continue;
+                            }
+                            if let Some(r4) = after_p.strip_prefix("!=")
+                                && let Some(("0", r5)) = parse_uint(r4)
+                            {
+                                out.push_str(&format!("!{}.is_multiple_of({num})", &cur[inner_start..inner_end]));
+                                i = cur.len() - r5.len();
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
             let rest = &cur[i + 1..];
             if let Some((var, r1)) = parse_ident(rest)
                 && let Some(r2) = r1.trim_start().strip_prefix('%')
@@ -575,11 +1158,25 @@ fn normalize_rattle_for_clippy(src: &str) -> String {
             }
         }
 
-        // 3. `x % N != 0` or range comparisons starting at an identifier.
+        // 3. `x % N != 0`, `x = x << N;`, or range comparisons starting at an identifier.
         if (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') && (i == 0 || !is_ident_char(bytes[i - 1])) {
             let rest = &cur[i..];
             if let Some((var, r1)) = parse_ident(rest) {
                 let r1t = r1.trim_start();
+                // 3a. `x = x << N;` -> `x <<= N;`
+                if let Some(r2) = r1t.strip_prefix('=')
+                    && !r2.starts_with('=')
+                    && let Some((var2, r3)) = parse_ident(r2)
+                    && var2 == var
+                    && let Some(r4) = r3.trim_start().strip_prefix("<<")
+                    && !r4.starts_with('=')
+                    && let Some((rhs, r5)) = parse_uint(r4)
+                    && let Some(r6) = r5.trim_start().strip_prefix(';')
+                {
+                    out.push_str(&format!("{var} <<= {rhs};"));
+                    i = cur.len() - r6.len();
+                    continue;
+                }
                 if let Some(r2) = r1t.strip_prefix('%')
                     && let Some((num, r3)) = parse_uint(r2)
                     && let Some(r4) = r3.trim_start().strip_prefix("!=")
@@ -651,7 +1248,8 @@ fn normalize_rattle_for_clippy(src: &str) -> String {
         out.push(ch);
         i += ch.len_utf8();
     }
-    cur = out;
+    cur = normalize_if_chains(&out);
+    cur = clean_mut_and_dead_assigns(&cur);
     cur
 }
 

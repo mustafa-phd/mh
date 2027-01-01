@@ -171,7 +171,7 @@ def_err_enum!(
     }
 );
 macro_rules! def_methods {
-    ($($v:ident => $s:literal),* $(,)?) => {
+    ($($v:ident => ($s:literal, $b:literal)),* $(,)?) => {
         #[doc = "Standard RFC 9110 / RFC 5789 HTTP request method."]
         #[non_exhaustive]
         #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -179,6 +179,14 @@ macro_rules! def_methods {
             $(#[doc = $s] $v,)*
         }
         impl Method {
+            #[doc = "Parses a standard HTTP method token (case-sensitive per RFC 9110 §9.1)."]
+            #[inline]
+            pub const fn from_bytes(b: &[u8]) -> Option<Self> {
+                match b {
+                    $($b => Some(Self::$v),)*
+                    _ => None,
+                }
+            }
             #[doc = "Returns the canonical uppercase method name as `&'static str`."]
             #[inline]
             pub const fn as_str(self) -> &'static str {
@@ -208,33 +216,17 @@ macro_rules! def_methods {
     };
 }
 def_methods!(
-    Get => "GET",
-    Head => "HEAD",
-    Post => "POST",
-    Put => "PUT",
-    Delete => "DELETE",
-    Connect => "CONNECT",
-    Options => "OPTIONS",
-    Trace => "TRACE",
-    Patch => "PATCH",
+    Get => ("GET", b"GET"),
+    Head => ("HEAD", b"HEAD"),
+    Post => ("POST", b"POST"),
+    Put => ("PUT", b"PUT"),
+    Delete => ("DELETE", b"DELETE"),
+    Connect => ("CONNECT", b"CONNECT"),
+    Options => ("OPTIONS", b"OPTIONS"),
+    Trace => ("TRACE", b"TRACE"),
+    Patch => ("PATCH", b"PATCH"),
 );
 impl Method {
-    /// Parses a standard HTTP method token (case-sensitive per RFC 9110 §9.1).
-    #[inline]
-    pub const fn from_bytes(b: &[u8]) -> Option<Self> {
-        match b {
-            b"GET" => Some(Self::Get),
-            b"PUT" => Some(Self::Put),
-            b"HEAD" => Some(Self::Head),
-            b"POST" => Some(Self::Post),
-            b"TRACE" => Some(Self::Trace),
-            b"PATCH" => Some(Self::Patch),
-            b"DELETE" => Some(Self::Delete),
-            b"CONNECT" => Some(Self::Connect),
-            b"OPTIONS" => Some(Self::Options),
-            _ => None,
-        }
-    }
     /// Returns the canonical uppercase method name as `&'static [u8]`.
     #[inline]
     pub const fn as_bytes(self) -> &'static [u8] {
@@ -681,20 +673,20 @@ for_each_compat_leniency_flag!(def_parser_config);
 #[forbid(unsafe_code)]
 impl ParserConfig {
     /// Parses an HTTP/1.x request using this configuration.
-    pub fn parse_request<'b>(&self, req: &mut Request<'_, 'b>, buf: &'b [u8]) -> Result<usize> {
-        req.parse_cfg(buf, &span::SpanConfig::from(self))
+    pub fn parse_request<'b>(&self, m: &mut Request<'_, 'b>, buf: &'b [u8]) -> Result<usize> {
+        m.parse_cfg(buf, &span::SpanConfig::from(self))
     }
     /// Parses an HTTP/1.x request into uninitialized header storage using this configuration.
-    pub fn parse_request_with_uninit_headers<'h, 'b>(&self, req: &mut Request<'h, 'b>, buf: &'b [u8], h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> {
-        req.parse_uninit_cfg(buf, &span::SpanConfig::from(self), h)
+    pub fn parse_request_with_uninit_headers<'h, 'b>(&self, m: &mut Request<'h, 'b>, buf: &'b [u8], h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> {
+        m.parse_uninit_cfg(buf, &span::SpanConfig::from(self), h)
     }
     /// Parses an HTTP/1.x response using this configuration.
-    pub fn parse_response<'b>(&self, resp: &mut Response<'_, 'b>, buf: &'b [u8]) -> Result<usize> {
-        resp.parse_cfg(buf, &span::SpanConfig::from(self))
+    pub fn parse_response<'b>(&self, m: &mut Response<'_, 'b>, buf: &'b [u8]) -> Result<usize> {
+        m.parse_cfg(buf, &span::SpanConfig::from(self))
     }
     /// Parses an HTTP/1.x response into uninitialized header storage using this configuration.
-    pub fn parse_response_with_uninit_headers<'h, 'b>(&self, resp: &mut Response<'h, 'b>, buf: &'b [u8], h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> {
-        resp.parse_uninit_cfg(buf, &span::SpanConfig::from(self), h)
+    pub fn parse_response_with_uninit_headers<'h, 'b>(&self, m: &mut Response<'h, 'b>, buf: &'b [u8], h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> {
+        m.parse_uninit_cfg(buf, &span::SpanConfig::from(self), h)
     }
 }
 macro_rules! def_strict_msg {
@@ -998,18 +990,16 @@ pub mod uri {
         if len == 0 {
             return Err(SecureError::MalformedRequestTarget);
         }
+        if len < 16 {
+            return marbhttp_header_secure::uri::_parse_target_fast_direct(ps, span.off, allow_browser_target);
+        }
         if ps[0] == b'/' {
-            if len < 16 {
-                return marbhttp_header_secure::uri::_parse_target_fast_direct(ps, span.off, allow_browser_target);
-            }
             if ps[1] == b'/' {
                 return Err(SecureError::MalformedRequestTarget);
             }
             if let Some(pq) = crate::simd::scan_uri_pq_fast(ps, span.off) {
                 return Ok(ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(pq) });
             }
-        } else if len < 16 {
-            return marbhttp_header_secure::uri::_parse_target_fast_direct(ps, span.off, allow_browser_target);
         } else if let Some(parsed) = crate::simd::scan_abs_http_uri_fast(ps, span.off) {
             return Ok(parsed);
         }

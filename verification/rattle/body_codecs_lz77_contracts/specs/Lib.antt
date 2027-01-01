@@ -1,6 +1,6 @@
 from Prim.Native.Nat use suc
 from RattleGenerated.Prelude use
-    Bool, List, [], bit_and, bit_xor, cond, drop, eqb, leb, ltb, not, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌/◌, ◌∷◌
+    Bool, List, [], bit_and, bit_xor, cond, drop, eqb, leb, ltb, not, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌||◌, ◌∷◌
 
 abbrev pub find_dash_dash_go : ℕ → List ℕ → ℕ
 find_dash_dash_go idx [] = idx
@@ -106,4 +106,114 @@ brotli_command_code_valid_spec cmd = ltb cmd 704
 
 abbrev pub brotli_metablock_len_valid_spec : ℕ → ℕ → Bool
 brotli_metablock_len_valid_spec mlen max_out = leb mlen 16777216 && leb mlen max_out
+
+abbrev pub zstd_huffman_max_weight_spec : ℕ → Bool
+zstd_huffman_max_weight_spec w = leb w 11
+
+abbrev pub zstd_huffman_weight_slot_spec : ℕ → ℕ
+zstd_huffman_weight_slot_spec w = cond (eqb w 0) 0 (2 ^ (w - 1))
+
+abbrev pub zstd_huffman_kraft_valid_spec : ℕ → ℕ → Bool
+zstd_huffman_kraft_valid_spec kraft max_bits =
+  leb 1 max_bits && leb max_bits 11 && eqb kraft (2 ^ max_bits)
+
+abbrev pub zstd_large_window_log_valid_spec : ℕ → Bool
+zstd_large_window_log_valid_spec wlog = leb 10 wlog && leb wlog 31
+
+abbrev pub zstd_block_size_bounded_spec : ℕ → ℕ → Bool
+zstd_block_size_bounded_spec bsize win_bytes =
+  leb bsize 131072 && leb bsize win_bytes
+
+abbrev pub brotli_kraft_target_spec : ℕ → Bool
+brotli_kraft_target_spec kraft = eqb kraft 32768
+
+abbrev pub brotli_large_window_bits_valid_spec : ℕ → Bool
+brotli_large_window_bits_valid_spec wbits = leb 10 wbits && leb wbits 30
+
+abbrev pub brotli_dist_cache_idx_valid_spec : ℕ → Bool
+brotli_dist_cache_idx_valid_spec idx = ltb idx 16
+
+abbrev pub deflate_kraft_target_spec : ℕ → Bool
+deflate_kraft_target_spec kraft = eqb kraft 32768
+
+abbrev pub deflate_code_len_valid_spec : ℕ → Bool
+deflate_code_len_valid_spec clen = leb clen 15
+
+
+-- Wave 124-F4: Zstd RFC 8878, Brotli RFC 7932, Deflate RFC 1951 bitstream & block specs
+abbrev pub codec_zstd_magic_valid_spec : ℕ → Bool
+codec_zstd_magic_valid_spec magic = eqb magic 4247762216
+
+abbrev pub codec_zstd_block_type_valid_spec : ℕ → Bool
+codec_zstd_block_type_valid_spec btype = ltb btype 3
+
+abbrev pub codec_zstd_block_size_bounded_spec : ℕ → Bool
+codec_zstd_block_size_bounded_spec bsize = leb bsize 131072
+
+abbrev pub codec_zstd_window_log_valid_spec : ℕ → Bool
+codec_zstd_window_log_valid_spec wlog = leb 10 wlog && leb wlog 31
+
+abbrev pub codec_brotli_wbits_valid_spec : ℕ → Bool
+codec_brotli_wbits_valid_spec wbits = leb 10 wbits && leb wbits 24
+
+abbrev pub codec_brotli_metablock_bounded_spec : ℕ → ℕ → Bool
+codec_brotli_metablock_bounded_spec mlen max_out = leb mlen max_out
+
+abbrev pub codec_deflate_btype_valid_spec : ℕ → Bool
+codec_deflate_btype_valid_spec btype = ltb btype 3
+
+abbrev pub codec_deflate_huffman_kraft_spec : ℕ → ℕ → Bool
+codec_deflate_huffman_kraft_spec sum max_codes = leb sum max_codes
+
+abbrev pub codec_lz77_dist_in_window_spec : ℕ → ℕ → Bool
+codec_lz77_dist_in_window_spec dist produced = leb 1 dist && leb dist produced
+
+abbrev pub codec_stream_consumed_bounded_spec : ℕ → ℕ → Bool
+codec_stream_consumed_bounded_spec consumed total = leb consumed total
+
+abbrev pub lz77_ring_output_bounded_spec : ℕ → ℕ → Bool
+lz77_ring_output_bounded_spec out_len cap = leb out_len cap
+
+-- Wave 124-F5: RFC 7932 Brotli wbits, RFC 8878 Zstd window_log/Window_Descriptor & FSE accuracy log specs
+abbrev pub brotli_enc_wbits_clamped_spec : ℕ → Bool
+brotli_enc_wbits_clamped_spec wbits = leb 10 wbits && leb wbits 24
+
+abbrev pub brotli_wbits_bitlen_valid_spec : ℕ → Bool
+brotli_wbits_bitlen_valid_spec bits = eqb bits 1 || eqb bits 4 || eqb bits 7
+
+abbrev pub brotli_window_ring_bounded_spec : ℕ → ℕ → Bool
+brotli_window_ring_bounded_spec win_bytes max_win = leb win_bytes max_win
+
+abbrev pub zstd_enc_wlog_clamped_spec : ℕ → Bool
+zstd_enc_wlog_clamped_spec wlog = leb 10 wlog && leb wlog 23
+
+abbrev pub zstd_window_desc_byte_valid_spec : ℕ → Bool
+zstd_window_desc_byte_valid_spec desc = leb desc 255
+
+abbrev pub zstd_fse_ll_log_valid_spec : ℕ → Bool
+zstd_fse_ll_log_valid_spec alog = leb alog 9
+
+abbrev pub zstd_fse_ml_log_valid_spec : ℕ → Bool
+zstd_fse_ml_log_valid_spec alog = leb alog 9
+
+abbrev pub zstd_fse_of_log_valid_spec : ℕ → Bool
+zstd_fse_of_log_valid_spec alog = leb alog 8
+
+abbrev pub zstd_fse_norm_sum_exact_spec : ℕ → ℕ → Bool
+zstd_fse_norm_sum_exact_spec sum target = eqb sum target
+
+abbrev pub brotli_dist_ring_valid_spec : ℕ → ℕ → Bool
+brotli_dist_ring_valid_spec dist max_win = leb 1 dist && leb dist max_win
+
+abbrev pub zstd_repcode_nonzero_spec : ℕ → Bool
+zstd_repcode_nonzero_spec rep = leb 1 rep
+
+abbrev pub lz77_hash_chain_depth_bounded_spec : ℕ → ℕ → Bool
+lz77_hash_chain_depth_bounded_spec depth max_depth = leb depth max_depth
+
+abbrev pub brotli_oneshot_payload_bounded_spec : ℕ → ℕ → Bool
+brotli_oneshot_payload_bounded_spec produced cap = leb produced cap
+
+abbrev pub zstd_seq_block_output_bounded_spec : ℕ → ℕ → Bool
+zstd_seq_block_output_bounded_spec out_len cap = leb out_len cap
 

@@ -130,12 +130,6 @@ fn encode_http2_settings_dyn(settings: &[Setting], out: &mut dyn ByteSink) -> Re
         s.validate()?;
     }
     let (el, start) = (settings.len() * 8, out.len());
-    if let Some(dst) = out.try_claim_slice(el) {
-        for (i, &s) in settings.iter().enumerate() {
-            let _ = base64::encode_url_nopad_into(&setting_to_raw6(s), &mut dst[i * 8..i * 8 + 8]);
-        }
-        return Ok(el);
-    }
     out.reserve(el);
     let mut enc = [0u8; 8];
     for &s in settings {
@@ -212,81 +206,28 @@ struct CaseInsensitiveNameSet<'a> {
     bloom: u64,
     seed: u64,
     names: Vec<&'a [u8]>,
-    slots: Vec<(u32, u32)>,
 }
 impl<'a> CaseInsensitiveNameSet<'a> {
     #[cold]
     #[inline(never)]
     fn new(hash_seed: u64) -> Self {
-        Self { bloom: 0, seed: if hash_seed != 0 { hash_seed } else { next_intmap_seed() }, names: Vec::new(), slots: Vec::new() }
-    }
-    #[inline]
-    fn insert_slot(&mut self, h: u64, idx: usize) {
-        let mask = self.slots.len() - 1;
-        let fp = ((h >> 32) as u32) | 1;
-        let mut i = (h as usize) & mask;
-        while self.slots[i].0 != 0 {
-            i = (i + 1) & mask;
-        }
-        self.slots[i] = ((idx + 1) as u32, fp);
-    }
-    #[cold]
-    #[inline(never)]
-    fn rehash(&mut self) {
-        let cap = (self.names.len().saturating_mul(2)).next_power_of_two().max(32);
-        self.slots.clear();
-        self.slots.resize(cap, (0, 0));
-        for idx in 0..self.names.len() {
-            let h = _swar::hash_bytes_wy::<true>(self.names[idx], self.seed);
-            self.insert_slot(h, idx);
-        }
+        Self { bloom: 0, seed: if hash_seed != 0 { hash_seed } else { next_intmap_seed() }, names: Vec::new() }
     }
     #[cold]
     #[inline(never)]
     pub(crate) fn insert(&mut self, token: &'a [u8]) {
-        let h = _swar::hash_bytes_wy::<true>(token, self.seed);
-        let m = bloom_mask(h);
-        if (self.bloom & m) == m && self.contains_hashed(token, h) {
+        let m = bloom_mask(_swar::hash_bytes_wy::<true>(token, self.seed));
+        if (self.bloom & m) == m && self.names.iter().any(|t| t.eq_ignore_ascii_case(token)) {
             return;
         }
         self.bloom |= m;
-        let idx = self.names.len();
         self.names.push(token);
-        if !self.slots.is_empty() {
-            if self.names.len() * 2 >= self.slots.len() {
-                self.rehash();
-            } else {
-                self.insert_slot(h, idx);
-            }
-        } else if self.names.len() > 8 {
-            self.rehash();
-        }
-    }
-    #[inline]
-    fn contains_hashed(&self, name: &[u8], h: u64) -> bool {
-        if self.slots.is_empty() {
-            return self.names.iter().any(|t| t.eq_ignore_ascii_case(name));
-        }
-        let mask = self.slots.len() - 1;
-        let fp = ((h >> 32) as u32) | 1;
-        let mut i = (h as usize) & mask;
-        loop {
-            let (tag, sfp) = self.slots[i];
-            if tag == 0 {
-                return false;
-            }
-            if sfp == fp && self.names[(tag - 1) as usize].eq_ignore_ascii_case(name) {
-                return true;
-            }
-            i = (i + 1) & mask;
-        }
     }
     #[cold]
     #[inline(never)]
     pub(crate) fn contains(&self, name: &[u8]) -> bool {
-        let h = _swar::hash_bytes_wy::<true>(name, self.seed);
-        let m = bloom_mask(h);
-        (self.bloom & m) == m && self.contains_hashed(name, h)
+        let m = bloom_mask(_swar::hash_bytes_wy::<true>(name, self.seed));
+        (self.bloom & m) == m && self.names.iter().any(|t| t.eq_ignore_ascii_case(name))
     }
 }
 #[cold]
@@ -793,24 +734,31 @@ pub fn validate_h2c_upgrade_response(raw: &[u8], cfg: &SecureConfig) -> Result<u
     let (mut pos, mut count, mut has_conn_upgrade, mut has_upgrade_h2c) = (line_end + 2, 0usize, false, false);
     while let Some(cur) = scan_h1_header_line_start(buf, pos, truncated, &mut count, cfg.max_headers)? {
         let name = &buf[pos..cur];
-        let Some(has_us) = _swar::validate_token_name(name) else {
-            return Err(malformed_h2c_name_err(buf, pos, cur));
-        };
-        if has_us && (cfg.strict_no_underscores || matches_obfuscated_header(name, OBF_FRAMING)) {
-            return Err(H2Error::HeaderSecurity(SecureError::UnderscoreInHeaderName));
+        let hdr_kind = classify_h2c_hdr(name);
+        if matches!(hdr_kind, H2cHdr::Keep) {
+            let Some(has_us) = _swar::validate_token_name(name) else {
+                return Err(malformed_h2c_name_err(buf, pos, cur));
+            };
+            if has_us && (cfg.strict_no_underscores || matches_obfuscated_header(name, OBF_FRAMING)) {
+                return Err(H2Error::HeaderSecurity(SecureError::UnderscoreInHeaderName));
+            }
         }
         let (vs, ve, eol, ctrl_free) = scan_h1_header_value_swar(buf, cur)?.ok_or(eof_err(truncated))?;
         let value = &buf[vs..ve];
         ensure!(name.len() <= cfg.max_name && value.len() <= cfg.max_value, H2Error::HeaderSecurity(SecureError::TooLarge));
         ensure!(ctrl_free, H2Error::HeaderSecurity(SecureError::MalformedHeaderValue));
-        match classify_h2c_hdr(name) {
+        match hdr_kind {
             H2cHdr::Upgrade => {
-                ensure!(!has_upgrade_h2c && trim_ows(value) == b"h2c", H2Error::InvalidH2cUpgrade);
+                ensure!(!has_upgrade_h2c && value == b"h2c", H2Error::InvalidH2cUpgrade);
                 has_upgrade_h2c = true;
             }
             H2cHdr::Conn => {
-                let mut unused_s = false;
-                parse_connection_slow(value, &mut has_conn_upgrade, &mut unused_s, 0, None)?;
+                if value.eq_ignore_ascii_case(b"upgrade") {
+                    has_conn_upgrade = true;
+                } else {
+                    let mut unused_s = false;
+                    parse_connection_slow(value, &mut has_conn_upgrade, &mut unused_s, 0, None)?;
+                }
             }
             H2cHdr::ContentLength | H2cHdr::TransferEncoding | H2cHdr::Settings => return Err(H2Error::InvalidH2cUpgrade),
             _ => {}

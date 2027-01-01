@@ -262,56 +262,16 @@ define_tier_pair! {
 }
 
 #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), any(feature = "simd-tier-override", not(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")))))]
-def_tier_batch_fn!(
+def_tier_batch_quad!(
     #[cfg_attr(not(target_feature = "sse4.2"), target_feature(enable = "sse4.2"))]
     parse_requests_batch_sse42,
-    RequestN,
-    RequestHead,
-    parse_request_sse42,
-    reset_request,
-    |o, h| (o.method, o.path, o.version, o.count) = (h.method, h.path, h.version, h.count)
-);
-#[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), any(feature = "simd-tier-override", not(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")))))]
-def_tier_batch_fn!(
-    #[cfg_attr(not(target_feature = "sse4.2"), target_feature(enable = "sse4.2"))]
     parse_responses_batch_sse42,
-    ResponseN,
-    ResponseHead,
-    parse_response_sse42,
-    reset_response,
-    |o, h| (o.version, o.code, o.reason, o.count) = (h.version, h.code, h.reason, h.count)
-);
-#[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), any(feature = "simd-tier-override", not(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")))))]
-def_tier_secure_batch_fn!(
-    #[cfg_attr(not(target_feature = "sse4.2"), target_feature(enable = "sse4.2"))]
     parse_requests_secure_batch_sse42,
-    RequestN,
-    SecureOutcome,
-    SecureStatus,
-    parse_req_secure_with_fused,
-    parse_request_sse42_fused,
-    crate::span::reset_request_head,
-    |x, hd| {
-        let (m, p, ver, pos, meta) = crate::span::parse_request_line_meta(x, 0)?;
-        (hd.method, hd.path, hd.version) = (m, p, ver);
-        Ok((pos, meta))
-    }
-);
-#[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), any(feature = "simd-tier-override", not(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")))))]
-def_tier_secure_batch_fn!(
-    #[cfg_attr(not(target_feature = "sse4.2"), target_feature(enable = "sse4.2"))]
     parse_responses_secure_batch_sse42,
-    ResponseN,
-    SecureResponseOutcome,
-    SecureResponseStatus,
-    parse_resp_secure_with_fused,
-    parse_response_sse42_fused,
-    crate::span::reset_response_head,
-    |x, hd| {
-        let (ver, code, r, pos, meta, _) = crate::span::parse_response_line_meta_scalar(x, 0)?;
-        (hd.version, hd.code, hd.reason) = (ver, code, r);
-        Ok((pos, meta))
-    }
+    parse_request_sse42,
+    parse_response_sse42,
+    parse_request_sse42_fused,
+    parse_response_sse42_fused
 );
 /// # Safety
 /// CPU must support SSE4.2.

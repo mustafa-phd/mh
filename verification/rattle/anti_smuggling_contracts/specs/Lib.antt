@@ -42,3 +42,110 @@ abbrev pub chunked_must_be_final_te_spec : Bool → Bool → Bool
 chunked_must_be_final_te_spec saw_chunked is_last =
   cond saw_chunked is_last true
 
+abbrev pub te_chunked_position_valid_spec : Bool → ℕ → ℕ → Bool
+te_chunked_position_valid_spec saw_chunked chunked_idx total_codings =
+  cond saw_chunked (eqb (suc chunked_idx) total_codings) true
+
+abbrev pub cl_duplicate_consistent_spec : Bool → ℕ → ℕ → Bool
+cl_duplicate_consistent_spec has_prev prev_cl new_cl =
+  cond has_prev (eqb prev_cl new_cl) true
+
+abbrev pub h1_host_header_mandatory_spec : ℕ → ℕ → Bool
+h1_host_header_mandatory_spec minor host_count =
+  cond (eqb minor 1) (eqb host_count 1) (leb host_count 1)
+
+abbrev pub h1_obs_fold_rejected_spec : ℕ → Bool
+h1_obs_fold_rejected_spec first_byte = not (eqb first_byte 32 || eqb first_byte 9)
+
+abbrev pub h1_bare_cr_lf_rejected_spec : ℕ → ℕ → Bool
+h1_bare_cr_lf_rejected_spec cur next =
+  cond (eqb cur 13) (eqb next 10) (not (eqb cur 10))
+
+abbrev pub h2_pseudo_header_order_valid_spec : Bool → Bool → Bool
+h2_pseudo_header_order_valid_spec saw_regular is_pseudo =
+  not (saw_regular && is_pseudo)
+
+abbrev pub h2_connection_header_forbidden_spec : Bool → Bool
+h2_connection_header_forbidden_spec is_conn_specific = not is_conn_specific
+
+abbrev pub h1_te_header_allowed_spec : ℕ → Bool → Bool → Bool
+h1_te_header_allowed_spec minor has_te has_cl =
+  not (eqb minor 0 && has_te) && not (has_te && has_cl)
+
+abbrev pub h1_authority_matches_host_spec : Bool → Bool → Bool
+h1_authority_matches_host_spec has_authority eq_host =
+  cond has_authority eq_host true
+
+abbrev pub request_smuggling_guard_all_spec : ℕ → Bool → Bool → ℕ → Bool
+request_smuggling_guard_all_spec minor has_te has_cl host_count =
+  h1_te_header_allowed_spec minor has_te has_cl && h1_host_header_mandatory_spec minor host_count
+
+
+
+-- Wave 124-F4: Request smuggling (CL.TE, TE.CL, authority mismatch, whitespace before colon) specs
+abbrev pub asm_cl_te_conflict_free_spec : Bool → Bool → Bool
+asm_cl_te_conflict_free_spec has_cl has_te = not (has_cl && has_te)
+
+abbrev pub asm_host_count_exactly_one_spec : ℕ → Bool
+asm_host_count_exactly_one_spec host_cnt = eqb host_cnt 1
+
+abbrev pub asm_authority_match_spec : ℕ → ℕ → Bool
+asm_authority_match_spec uri_alen host_len = eqb uri_alen host_len
+
+abbrev pub asm_no_ws_before_colon_spec : Bool → Bool
+asm_no_ws_before_colon_spec saw_ws = not saw_ws
+
+abbrev pub asm_ctl_bytes_absent_spec : ℕ → Bool
+asm_ctl_bytes_absent_spec ctl_cnt = eqb ctl_cnt 0
+
+abbrev pub asm_cl_dup_identical_spec : ℕ → ℕ → Bool
+asm_cl_dup_identical_spec first_cl next_cl = eqb first_cl next_cl
+
+abbrev pub asm_te_obfuscation_free_spec : Bool → Bool
+asm_te_obfuscation_free_spec has_obf = not has_obf
+
+abbrev pub asm_http11_requires_host_spec : Bool → ℕ → Bool
+asm_http11_requires_host_spec is_11 host_cnt = cond is_11 (eqb host_cnt 1) (leb host_cnt 1)
+
+abbrev pub asm_h2_connect_no_scheme_path_spec : Bool → Bool → Bool
+asm_h2_connect_no_scheme_path_spec has_scheme has_path = not (has_scheme || has_path)
+
+abbrev pub asm_audit_headers_bounded_spec : ℕ → ℕ → Bool
+asm_audit_headers_bounded_spec cnt max_cnt = leb cnt max_cnt
+
+abbrev pub smug_te_tokens_bounded_spec : ℕ → ℕ → Bool
+smug_te_tokens_bounded_spec toks cap = leb toks cap
+
+abbrev pub smug_allowlist_entries_bounded_spec : ℕ → ℕ → Bool
+smug_allowlist_entries_bounded_spec cnt max_cnt = leb cnt max_cnt
+
+abbrev pub smug_cl_te_conflict_free_spec : ℕ → Bool
+smug_cl_te_conflict_free_spec conflicts = eqb conflicts 0
+
+abbrev pub smug_header_count_within_cap_spec : ℕ → ℕ → Bool
+smug_header_count_within_cap_spec cnt cap = leb cnt cap
+
+abbrev pub smug_obs_fold_rejected_spec : ℕ → Bool
+smug_obs_fold_rejected_spec folds = eqb folds 0
+
+abbrev pub smug_bare_cr_lf_absent_spec : ℕ → Bool
+smug_bare_cr_lf_absent_spec bad = eqb bad 0
+
+abbrev pub smug_hop_by_hop_stripped_bounded_spec : ℕ → ℕ → Bool
+smug_hop_by_hop_stripped_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub smug_authority_host_reconciled_spec : ℕ → Bool
+smug_authority_host_reconciled_spec mismatches = eqb mismatches 0
+
+abbrev pub smug_h2_conn_hdr_rejected_spec : ℕ → Bool
+smug_h2_conn_hdr_rejected_spec bad = eqb bad 0
+
+abbrev pub smug_request_line_len_bounded_spec : ℕ → ℕ → Bool
+smug_request_line_len_bounded_spec len cap = leb len cap
+
+abbrev pub smug_chunk_ext_count_bounded_spec : ℕ → ℕ → Bool
+smug_chunk_ext_count_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub smug_fused_scan_bytes_bounded_spec : ℕ → ℕ → Bool
+smug_fused_scan_bytes_bounded_spec bytes cap = leb bytes cap
+

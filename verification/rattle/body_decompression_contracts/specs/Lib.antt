@@ -1,6 +1,6 @@
 from Prim.Native.Nat use suc
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, true, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
 
 abbrev pub sum_chunks_go : List ℕ → ℕ → ℕ → Option ℕ
 sum_chunks_go [] total _ = Some total
@@ -86,4 +86,101 @@ abbrev pub dict_window_bounds_spec : ℕ → ℕ → ℕ → Bool
 dict_window_bounds_spec dict_len win_bytes max_win =
   ltb 0 dict_len && leb dict_len win_bytes && leb win_bytes max_win
 
+abbrev pub deflate_hlit_hdist_bounds_spec : ℕ → ℕ → Bool
+deflate_hlit_hdist_bounds_spec hlit hdist =
+  leb 257 hlit && leb hlit 286 && leb 1 hdist && leb hdist 32
+
+abbrev pub deflate_kraft_exact_spec : ℕ → Bool
+deflate_kraft_exact_spec kraft = eqb kraft 32768
+
+abbrev pub deflate_symbol_bits_bounded_spec : ℕ → Bool
+deflate_symbol_bits_bounded_spec bits = leb bits 15
+
+abbrev pub zstd_block_type_ok_spec : ℕ → Bool
+zstd_block_type_ok_spec btype = ltb btype 3
+
+abbrev pub zstd_block_max_size_ok_spec : ℕ → ℕ → Bool
+zstd_block_max_size_ok_spec bsize win_bytes =
+  leb bsize 131072 && leb bsize win_bytes
+
+abbrev pub zstd_frame_blocks_bounded_spec : ℕ → ℕ → Bool
+zstd_frame_blocks_bounded_spec blocks max_blocks = ltb 0 blocks && leb blocks max_blocks
+
+abbrev pub zstd_rle_block_out_ok_spec : ℕ → ℕ → ℕ → Bool
+zstd_rle_block_out_ok_spec out_so_far rle_len max_out =
+  leb out_so_far max_out && leb rle_len (max_out - out_so_far)
+
+abbrev pub zstd_raw_block_in_bounds_spec : ℕ → ℕ → ℕ → Bool
+zstd_raw_block_in_bounds_spec pos bsize total_len =
+  leb pos total_len && leb bsize (total_len - pos)
+
+
+
+-- Wave 124-F4: Decompression bomb guard, gzip/zlib header+trailer, dictionary binding specs
+abbrev pub dec_expansion_ratio_safe_spec : ℕ → ℕ → ℕ → Bool
+dec_expansion_ratio_safe_spec out_bytes in_bytes max_ratio = leb out_bytes (in_bytes * max_ratio)
+
+abbrev pub dec_output_cap_respected_spec : ℕ → ℕ → Bool
+dec_output_cap_respected_spec out_bytes max_out = leb out_bytes max_out
+
+abbrev pub dec_gzip_magic_cm_spec : ℕ → ℕ → ℕ → Bool
+dec_gzip_magic_cm_spec id1 id2 cm = eqb id1 31 && eqb id2 139 && eqb cm 8
+
+abbrev pub dec_zlib_cmf_flg_mod31_spec : ℕ → ℕ → Bool
+dec_zlib_cmf_flg_mod31_spec cmf flg = eqb ((cmf * 256 + flg) % 31) 0
+
+abbrev pub dec_zlib_cm_deflate_spec : ℕ → Bool
+dec_zlib_cm_deflate_spec cmf = eqb (cmf % 16) 8
+
+abbrev pub dec_members_count_bounded_spec : ℕ → ℕ → Bool
+dec_members_count_bounded_spec members max_m = leb 1 members && leb members max_m
+
+abbrev pub dec_dict_id_nonzero_spec : ℕ → Bool
+dec_dict_id_nonzero_spec did = leb 1 did
+
+abbrev pub dec_dict_match_required_spec : ℕ → ℕ → Bool
+dec_dict_match_required_spec expected actual = eqb expected actual
+
+abbrev pub dec_trailer_len_gzip_spec : ℕ → Bool
+dec_trailer_len_gzip_spec rem = leb 8 rem
+
+abbrev pub dec_consumed_within_input_spec : ℕ → ℕ → Bool
+dec_consumed_within_input_spec consumed total = leb consumed total
+
+abbrev pub decomp_output_within_cap_spec : ℕ → ℕ → Bool
+decomp_output_within_cap_spec out_bytes cap = leb out_bytes cap
+
+abbrev pub decomp_window_within_cap_spec : ℕ → ℕ → Bool
+decomp_window_within_cap_spec win max_win = leb win max_win
+
+-- Wave 124-F5: DCB/DCZ shared-dictionary, BoundedDecoder, transcode, GzipHeader & Zstd dict specs
+abbrev pub decomp_dcb_hdr_len_exact_spec : ℕ → Bool
+decomp_dcb_hdr_len_exact_spec hlen = eqb hlen 36
+
+abbrev pub decomp_dcz_hdr_len_exact_spec : ℕ → Bool
+decomp_dcz_hdr_len_exact_spec hlen = eqb hlen 40
+
+abbrev pub decomp_encoding_depth_bounded_spec : ℕ → ℕ → Bool
+decomp_encoding_depth_bounded_spec depth max_depth = leb depth max_depth
+
+abbrev pub decomp_ratio_guard_ok_spec : ℕ → ℕ → ℕ → Bool
+decomp_ratio_guard_ok_spec out_bytes in_bytes max_ratio = leb out_bytes (in_bytes * max_ratio)
+
+abbrev pub decomp_transcode_min_bytes_spec : ℕ → ℕ → Bool
+decomp_transcode_min_bytes_spec body_len min_bytes = leb min_bytes body_len
+
+abbrev pub decomp_transcode_qval_valid_spec : ℕ → Bool
+decomp_transcode_qval_valid_spec qval = leb qval 1000
+
+abbrev pub decomp_gzip_hdr_bytes_bounded_spec : ℕ → ℕ → Bool
+decomp_gzip_hdr_bytes_bounded_spec hdr_bytes max_hdr = leb hdr_bytes max_hdr
+
+abbrev pub decomp_zstd_dict_bytes_bounded_spec : ℕ → ℕ → Bool
+decomp_zstd_dict_bytes_bounded_spec dict_bytes max_dict = leb dict_bytes max_dict
+
+abbrev pub decomp_brotli_dict_bytes_bounded_spec : ℕ → ℕ → Bool
+decomp_brotli_dict_bytes_bounded_spec dict_bytes max_dict = leb dict_bytes max_dict
+
+abbrev pub decomp_fse_state_bounded_spec : ℕ → ℕ → Bool
+decomp_fse_state_bounded_spec state table_sz = ltb state table_sz
 

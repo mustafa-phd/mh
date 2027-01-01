@@ -18,38 +18,28 @@ doc_err_enum! { /// Errors returned when parsing an RFC 6797 `Strict-Transport-S
     InvalidSyntax => "invalid Strict-Transport-Security syntax"; MissingMaxAge => "missing required max-age directive";
     DuplicateDirective => "duplicate Strict-Transport-Security directive"; InvalidMaxAge => "invalid Strict-Transport-Security max-age value";
 } }
-#[doc = "Parsed RFC 6797 `Strict-Transport-Security` header value."]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct StrictTransportSecurity {
-    #[doc = "Required `max-age` delta-seconds directive."]
-    pub max_age: u64,
-    #[doc = "Whether the `includeSubDomains` flag directive is present."]
-    pub include_sub_domains: bool,
-    #[doc = "Whether the `preload` flag directive is present."]
-    pub preload: bool,
+crate::doc_struct! {
+    #[doc = "Parsed RFC 6797 `Strict-Transport-Security` header value."]
+    #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+    pub struct StrictTransportSecurity {
+        max_age: u64 => "Required `max-age` delta-seconds directive.";
+        include_sub_domains: bool => "Whether the `includeSubDomains` flag directive is present.";
+        preload: bool => "Whether the `preload` flag directive is present.";
+    }
 }
 impl StrictTransportSecurity {
-    #[doc = "Creates a new `StrictTransportSecurity` value with `max_age` seconds and both flags disabled."]
-    #[inline]
-    pub const fn new(max_age: u64) -> Self {
-        Self { max_age, include_sub_domains: false, preload: false }
+    crate::pub_getters! {
+    "Creates a new `StrictTransportSecurity` value with `max_age` seconds and both flags disabled." => const fn new(max_age: u64) -> Self = Self { max_age, include_sub_domains: false, preload: false };
+    "Parses an RFC 6797 `Strict-Transport-Security` header value." => fn parse(input: &[u8]) -> Result<Self, HstsError> = parse_hsts(input);
     }
-    #[doc = "Consuming builder setter for `includeSubDomains`."]
+    #[doc = "Formats this HSTS header value into `dst` without allocation, returning `None` if `dst` is too small."]
     #[inline]
-    pub const fn with_include_sub_domains(mut self, value: bool) -> Self {
-        self.include_sub_domains = value;
-        self
+    pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> {
+        self.write_into_slice(dst)
     }
-    #[doc = "Consuming builder setter for `preload`."]
-    #[inline]
-    pub const fn with_preload(mut self, value: bool) -> Self {
-        self.preload = value;
-        self
-    }
-    #[doc = "Parses an RFC 6797 `Strict-Transport-Security` header value."]
-    #[inline]
-    pub fn parse(input: &[u8]) -> Result<Self, HstsError> {
-        parse_hsts(input)
+    crate::const_setters! {
+        #[doc = "Consuming builder setter for `includeSubDomains`."] with_include_sub_domains(value: bool) => include_sub_domains = value,
+        #[doc = "Consuming builder setter for `preload`."] with_preload(value: bool) => preload = value,
     }
     #[inline(always)]
     fn encoded_len(&self) -> usize {
@@ -70,21 +60,10 @@ impl StrictTransportSecurity {
         }
         Some(pos)
     }
-    #[doc = "Formats this HSTS header value into `dst` without allocation, returning `None` if `dst` is too small."]
-    #[inline]
-    pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> {
-        self.write_into_slice(dst)
-    }
     #[doc = "Encodes this HSTS header value into `out` atomically (truncating `out` on overflow)."]
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
-        if let Some(dst) = out.try_claim_slice(self.encoded_len()) {
-            return self.write_into_slice(dst).ok_or(SinkOverflow);
-        }
-        let mut buf = [0u8; 64];
-        let written = self.write_into_slice(&mut buf).ok_or(SinkOverflow)?;
-        out.try_extend_from_slice(&buf[..written])?;
-        Ok(written)
+        crate::sink::write_exact_buf::<64>(&mut crate::sink::DynSinkRef(out), self.encoded_len(), |dst| self.write_into_slice(dst))
     }
 }
 impl fmt::Display for StrictTransportSecurity {
@@ -124,9 +103,7 @@ fn parse_unquoted_max_age(input: &[u8], i: &mut usize, dup: bool) -> Result<u64,
     let (len, vs, mut v) = (input.len(), *i, 0u64);
     while *i < len {
         let d = input[*i].wrapping_sub(b'0');
-        if d > 9 {
-            break;
-        }
+        crate::brk_if!(d > 9);
         if *i - vs < 19 {
             v = v * 10 + d as u64;
         }
@@ -172,9 +149,7 @@ pub fn parse_hsts(input: &[u8]) -> Result<StrictTransportSecurity, HstsError> {
     let (len, mut i, mut max_age, mut include_sub_domains, mut preload) = (input.len(), 0usize, None::<u64>, false, false);
     while i < len {
         i = skip_ows(input, i);
-        if i >= len {
-            break;
-        }
+        crate::brk_if!(i >= len);
         if input[i] == b';' {
             i += 1;
             continue;

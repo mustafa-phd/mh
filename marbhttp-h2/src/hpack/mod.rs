@@ -21,8 +21,8 @@ pub use marbhttp_header_secure::binary_http::IndexingMode;
 use crate::error::H2Error;
 use alloc::vec::Vec;
 use marbhttp_header_secure::{
-    _swar::{hash_bytes_wy, splitmix64_mix},
-    binary_http::{eq_bytes_eqlen, eq_bytes_swar, next_intmap_seed, DYNAMIC_ENTRY_OVERHEAD, FIELD_BLOCK_INLINE_PAD, PROV_NON_FORBIDDEN, PROV_VALID_NAME, PROV_VALID_PCHAR, PROV_VALID_VALUE},
+    _swar::splitmix64_mix,
+    binary_http::{eq_bytes_swar, DYNAMIC_ENTRY_OVERHEAD, FIELD_BLOCK_INLINE_PAD, PROV_NON_FORBIDDEN, PROV_VALID_NAME, PROV_VALID_PCHAR, PROV_VALID_VALUE},
     prefixed_int::{self, PrefixedIntError},
     ByteSink, Header as SpanHeader, SinkOverflow, Span,
 };
@@ -51,22 +51,18 @@ pub(super) const STATIC_ARENA_LEN: usize = {
     }
     s
 };
-const fn build_static_packed_buf() -> [u8; STATIC_ARENA_LEN + FIELD_BLOCK_INLINE_PAD] {
+const STATIC_PACKED_CONST: [u8; STATIC_ARENA_LEN + FIELD_BLOCK_INLINE_PAD] = {
     let (mut buf, mut off, mut i) = ([0u8; STATIC_ARENA_LEN + FIELD_BLOCK_INLINE_PAD], 0usize, 0usize);
     while i < STATIC_RAW.len() {
-        let ((k, v), mut j, mut m) = (STATIC_RAW[i], 0usize, 0usize);
-        while j < k.len() {
-            (buf[off + j], j) = (k[j], j + 1);
-        }
-        while m < v.len() {
-            (buf[off + k.len() + m], m) = (v[m], m + 1);
+        let ((k, v), mut j) = (STATIC_RAW[i], 0usize);
+        while j < k.len() + v.len() {
+            (buf[off + j], j) = (if j < k.len() { k[j] } else { v[j - k.len()] }, j + 1);
         }
         (off, i) = (off + k.len() + v.len(), i + 1);
     }
     buf
-}
+};
 pub(super) use marbhttp_header_secure::Aligned64;
-const STATIC_PACKED_CONST: [u8; STATIC_ARENA_LEN + FIELD_BLOCK_INLINE_PAD] = build_static_packed_buf();
 pub(super) static STATIC_PACKED_BUF: Aligned64<[u8; STATIC_ARENA_LEN + FIELD_BLOCK_INLINE_PAD]> = Aligned64(STATIC_PACKED_CONST);
 pub(super) static STATIC_META_U32: Aligned64<[u32; 64]> = Aligned64({
     let (mut m, mut off, mut i) = ([0u32; 64], 0usize, 1usize);
@@ -74,15 +70,8 @@ pub(super) static STATIC_META_U32: Aligned64<[u32; 64]> = Aligned64({
         let (k, v) = STATIC_RAW[i - 1];
         let (nl, t) = (k.len(), k.len() + v.len());
         let pf = PROV_VALID_VALUE | if i >= 15 && i != 57 { PROV_VALID_NAME | PROV_NON_FORBIDDEN } else { 0 } | if i == 4 || i == 5 { PROV_VALID_PCHAR } else { 0 };
-        let rk = match i {
-            1 => RK_AUTH,
-            2 | 3 => RK_METHOD,
-            4 | 5 => RK_PATH,
-            6 | 7 => RK_SCHEME,
-            28 => RK_CL,
-            8..=14 | 38 | 57 => RK_OTHER,
-            _ => RK_REG,
-        };
+        const RK_LUT: &[u8; 62] = b"\0\x03\x01\x01\x04\x04\x02\x02\x06\x06\x06\x06\x06\x06\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\x05\0\0\0\0\0\0\0\0\0\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x06\0\0\0\0";
+        let rk = RK_LUT[i];
         (m[i], off, i) = ((off as u32) | ((nl as u32) << 12) | ((t as u32) << 18) | ((pf as u32) << 24) | ((rk as u32) << 28), off + t, i + 1);
     }
     m
@@ -91,8 +80,7 @@ pub(super) static STATIC_META_U32: Aligned64<[u32; 64]> = Aligned64({
 pub const STATIC_TABLE: [(&[u8], &[u8]); 61] = {
     let (mut t, mut off, mut i) = ([(&[] as &[u8], &[] as &[u8]); 61], 0usize, 0usize);
     while i < 61 {
-        let (k, v) = STATIC_RAW[i];
-        let (nl, vl) = (k.len(), v.len());
+        let (nl, vl) = (STATIC_RAW[i].0.len(), STATIC_RAW[i].1.len());
         (t[i], off, i) = ((STATIC_PACKED_CONST.split_at(off).1.split_at(nl).0, STATIC_PACKED_CONST.split_at(off + nl).1.split_at(vl).0), off + nl + vl, i + 1);
     }
     t
@@ -111,18 +99,9 @@ pub(super) const RK_AUTH: u8 = 3;
 pub(super) const RK_PATH: u8 = 4;
 pub(super) const RK_CL: u8 = 5;
 pub(super) const RK_OTHER: u8 = 6;
-#[cold]
-#[inline(never)]
-pub(super) fn next_seed64() -> u64 {
-    next_intmap_seed() | 1
-}
 #[inline(always)]
 pub(super) fn static_name_hash(seed: u64, static_idx: usize) -> u64 {
     splitmix64_mix(seed ^ (static_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
-}
-#[inline(always)]
-pub(super) fn mix_val_hash(hn: u64, v: &[u8]) -> u64 {
-    hash_bytes_wy::<false>(v, hn)
 }
 pub(super) use marbhttp_header_secure::proto_shared::{check_or_insert_recent, eq_bounded, eq_bounded_diff, fast_tail_hash, TailCacheEntry};
 #[inline(always)]
@@ -131,8 +110,7 @@ pub(super) const fn pack_exact_fp(h: u64, nl: usize, vl: usize) -> u32 {
 }
 #[inline(always)]
 pub(super) fn decode_int_fast<const PB: u8>(buf: &[u8], pos: usize) -> Result<(usize, usize), H2Error> {
-    let mask = ((1u16 << PB) - 1) as u8;
-    let low = buf[pos] & mask;
+    let (mask, low) = (((1u16 << PB) - 1) as u8, buf[pos] & (((1u16 << PB) - 1) as u8));
     if low < mask {
         Ok((low as usize, 1))
     } else if buf.get(pos + 1).is_some_and(|&b1| b1 < 0x80) {
@@ -167,31 +145,13 @@ static STATIC_NAME_HASH: Aligned64<[u8; 128]> = Aligned64({
 #[inline]
 fn find_static_pseudo(name: &[u8], value: &[u8]) -> Option<(usize, bool)> {
     Some(match name {
-        b":path" => match value {
-            b"/" => (4, true),
-            b"/index.html" => (5, true),
-            _ => (4, false),
-        },
-        b":method" => match value {
-            b"GET" => (2, true),
-            b"POST" => (3, true),
-            _ => (2, false),
-        },
-        b":scheme" => match value {
-            b"http" => (6, true),
-            b"https" => (7, true),
-            _ => (6, false),
-        },
-        b":status" => match value {
-            b"200" => (8, true),
-            b"204" => (9, true),
-            b"206" => (10, true),
-            b"304" => (11, true),
-            b"400" => (12, true),
-            b"404" => (13, true),
-            b"500" => (14, true),
-            _ => (8, false),
-        },
+        b":path" => (if value == b"/index.html" { 5 } else { 4 }, value == b"/" || value == b"/index.html"),
+        b":method" => (if value == b"POST" { 3 } else { 2 }, value == b"GET" || value == b"POST"),
+        b":scheme" => (if value == b"https" { 7 } else { 6 }, value == b"http" || value == b"https"),
+        b":status" => {
+            const CODES: [&[u8]; 7] = [b"200", b"204", b"206", b"304", b"400", b"404", b"500"];
+            CODES.iter().position(|&c| c == value).map_or((8, false), |i| (8 + i, true))
+        }
         b":authority" => (1, value.is_empty()),
         _ => return None,
     })
@@ -206,7 +166,8 @@ pub(super) fn static_name_at(idx: usize) -> &'static [u8] {
 pub(super) fn find_static(name: &[u8], value: &[u8]) -> Option<(usize, bool)> {
     if name.len() < 3 {
         return None;
-    } else if name[0] == b':' {
+    }
+    if name[0] == b':' {
         return find_static_pseudo(name, value);
     }
     let idx = STATIC_NAME_HASH[static_name_slot(name)] as usize;
@@ -222,45 +183,9 @@ pub(super) const fn static_span_header(m: u32) -> SpanHeader {
     let (o, nl, t) = (m & 0xFFF, (m >> 12) & 0x3F, (m >> 18) & 0x3F);
     SpanHeader { name: Span { off: o, len: nl }, value: Span { off: o + nl, len: t - nl } }
 }
-
-macro_rules! impl_lru4_arena_slot {
-    ($ty:ty, is_live: |$s_live:ident| $live:expr, invalidate: |$s_inv:ident| $inv:expr, aux_len: $aux_len:ident) => {
-        impl marbhttp_header_secure::binary_http::Lru4ArenaSlot for $ty {
-            const EMPTY: Self = Self::EMPTY;
-            #[inline(always)]
-            fn is_live(&self) -> bool {
-                let $s_live = self;
-                $live
-            }
-            #[inline(always)]
-            fn invalidate(&mut self) {
-                let $s_inv = self;
-                $inv
-            }
-            #[inline(always)]
-            fn buf_span(&self) -> (usize, usize) {
-                (self.buf_off as usize, self.buf_len as usize)
-            }
-            #[inline(always)]
-            fn aux_span(&self) -> (usize, usize) {
-                (self.aux_off as usize, self.$aux_len as usize)
-            }
-            #[inline(always)]
-            fn set_buf_off(&mut self, new_off: usize) {
-                self.buf_off = new_off as u32;
-            }
-            #[inline(always)]
-            fn set_aux_off(&mut self, new_off: usize) {
-                self.aux_off = new_off as u16;
-            }
-        }
-    };
-}
-pub(super) use impl_lru4_arena_slot;
 pub(super) const BLOCK_HDR_MAX: usize = 64;
 pub(super) const CACHE_SETS: usize = 8;
-pub(super) const CACHE_WAYS: usize = 4;
-pub(super) const CACHE_SLOTS: usize = CACHE_SETS * CACHE_WAYS;
+pub(super) const CACHE_SLOTS: usize = CACHE_SETS * 4;
 pub(super) const CACHE_RECENT_LEN: usize = 64;
 /// Decodes an RFC 7541 §5.1 variable-length integer with `prefix_bits` in `1..=8`, returning `(value, bytes_consumed)`.
 #[inline]
@@ -269,12 +194,10 @@ pub fn decode_int(buf: &[u8], prefix_bits: u8) -> Result<(usize, usize), H2Error
     Ok((usize::try_from(v).map_err(|_| H2Error::IntegerOverflow)?, n))
 }
 /// Encodes an RFC 7541 §5.1 variable-length integer with `prefix_bits` in `1..=8` and high-bit `prefix_mask` into any [`ByteSink`].
-#[inline]
 pub fn encode_int_into<S: ByteSink + ?Sized>(value: usize, prefix_bits: u8, prefix_mask: u8, out: &mut S) -> Result<(), SinkOverflow> {
     prefixed_int::encode_into(value as u64, prefix_bits, prefix_mask, out)
 }
 /// Encodes an RFC 7541 §5.1 variable-length integer with `prefix_bits` in `1..=8` and high-bit `prefix_mask`.
-#[inline]
 pub fn encode_int(value: usize, prefix_bits: u8, prefix_mask: u8, out: &mut Vec<u8>) {
     let _ = encode_int_into(value, prefix_bits, prefix_mask, out);
 }

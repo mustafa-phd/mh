@@ -25,7 +25,7 @@ from pathlib import Path
 
 import psutil
 
-from bench import LINUX, LOAD_CPUS, SERVER_CPUS, cpu_seconds, footprint_mb, pinned, proof_marker_paths, resolve_mh_bin, resolve_variant_env, tree
+from bench import LINUX, LOAD_CPUS, SERVER_CPUS, cpu_seconds, footprint_mb, oha_supports_latency_correction, pinned, proof_marker_paths, resolve_mh_bin, resolve_variant_env, tree
 
 ROOT = Path(__file__).resolve().parent.parent
 REPO_ROOT = ROOT.parent.parent
@@ -78,8 +78,12 @@ def body(size_kb=64):
 def oha(path_body, duration, rate):
     cmd = ["oha", "--no-tui", "--output-format", "json", "-z", f"{duration}s", "-m", "POST",
            "-H", "Host: httpbin.test", "-T", "application/json", "-D", path_body,
-           "-q", str(rate), "-c", "64", f"http://127.0.0.1:{PORT}/post"]
-    done = subprocess.run(pinned(LOAD_CPUS, cmd), capture_output=True, text=True)
+           "-q", str(rate), "-c", "64"]
+    if oha_supports_latency_correction():
+        cmd.append("--latency-correction")
+    cmd.append(f"http://127.0.0.1:{PORT}/post")
+    run_timeout = max(30, int(duration) + 60)
+    done = subprocess.run(pinned(LOAD_CPUS, cmd), capture_output=True, text=True, timeout=run_timeout)
     if done.returncode != 0:
         raise RuntimeError(f"oha failed (exit {done.returncode}): {done.stderr.strip()}")
     r = json.loads(done.stdout)
@@ -113,8 +117,11 @@ def run(variant, path_body, duration, rate):
     try:
         proc = psutil.Process(p.pid)
         for _ in range(100):
-            if subprocess.run(["curl", "-sf", "-o", "/dev/null", f"http://127.0.0.1:{PORT}/get"]).returncode == 0:
-                break
+            try:
+                if subprocess.run(["curl", "-sf", "-o", "/dev/null", f"http://127.0.0.1:{PORT}/get"], timeout=5).returncode == 0:
+                    break
+            except subprocess.TimeoutExpired:
+                pass
             time.sleep(0.1)
         else:
             raise RuntimeError(f"{variant} did not start")

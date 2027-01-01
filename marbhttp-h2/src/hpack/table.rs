@@ -27,7 +27,7 @@ pub(super) fn probe_insert(slots: &mut [(u32, u32)], used: &mut usize, hash: usi
         i = (i + 1) & mask;
     }
     slots[oldest_i] = val;
-    *used * 4 >= slots.len() * 3 || (count as usize) * 4 >= slots.len() * 3
+    (*used).max(count as usize) * 4 >= slots.len() * 3
 }
 #[inline]
 pub(super) fn probe_find(slots: &[(u32, u32)], hash: usize, want_fp: u32, mut on_match: impl FnMut(u32) -> Option<usize>) -> Option<usize> {
@@ -55,11 +55,9 @@ pub(super) struct DynIndex {
 }
 
 impl DynIndex {
-    #[inline]
     pub(super) const fn new() -> Self {
         Self { slots: Vec::new(), used: 0 }
     }
-    #[inline]
     pub(super) fn clear(&mut self) {
         if self.used > 0 {
             (self.used, _) = (0, self.slots.fill((0, 0)));
@@ -71,7 +69,6 @@ impl DynIndex {
         (self.used, _) = (0, self.slots.clear());
         self.slots.resize((count * 4).max(HASH_INIT_CAP).next_power_of_two(), (0, 0));
     }
-    #[inline(always)]
     pub(super) fn insert(&mut self, hash: usize, val: (u32, u32), dropped: u32, count: u32) -> bool {
         if self.slots.is_empty() {
             self.reset(0);
@@ -93,26 +90,18 @@ impl DynamicTable {
         #[inline] const is_empty(&self) -> bool => self.arena.is_empty(), "Returns `true` if the dynamic table contains no entries.";
     }
     /// Creates an empty dynamic table with `max_size` bytes.
-    #[inline]
     pub const fn new(max_size: usize) -> Self {
         Self { arena: DynamicArena::new(max_size) }
     }
     /// Updates `max_size` and evicts oldest entries until `size <= max_size`.
-    #[inline]
     pub fn set_max_size(&mut self, new_max: usize) {
         self.arena.set_capacity(new_max);
     }
     /// Inserts `(name, value)` at the front of the dynamic table per RFC 7541 §4.4.
-    #[inline]
     pub fn insert(&mut self, name: &[u8], value: &[u8]) {
         self.arena.insert(name, value, 0, true);
     }
-    #[inline]
-    pub(super) fn insert_with_meta(&mut self, name: &[u8], value: &[u8], meta: u8) -> Option<u64> {
-        self.arena.insert(name, value, meta, true)
-    }
     /// Looks up a 0-based dynamic entry (`0` is most recently inserted).
-    #[inline]
     pub fn get(&self, dyn_index: usize) -> Option<(&[u8], &[u8])> {
         self.arena.get_newest(dyn_index)
     }
@@ -147,17 +136,12 @@ impl HeaderBlockScratch {
         #[inline(always)] is_empty(&self) -> bool => self.block.is_empty(), "Returns `true` when no headers are stored.";
     }
     /// Creates an empty scratch buffer backed purely by inline storage.
-    #[inline]
     pub const fn new() -> Self {
         Self { block: FieldBlock::new(), block_stamp: 0, static_key: 0, fast_req: EMPTY_FAST_REQ, never_indexed_mask: 0, priority_val: SPAN_NONE, priority_multi: false, fast_req_valid: false, slow_dirty: false }
     }
     #[inline(always)]
     pub(super) fn record_priority_span(&mut self, sp: Span) {
-        if self.priority_val.off == u32::MAX {
-            self.priority_val = sp;
-        } else {
-            self.priority_multi = true;
-        }
+        (self.priority_val, self.priority_multi) = if self.priority_val.off == u32::MAX { (sp, self.priority_multi) } else { (self.priority_val, true) };
     }
     /// Clears decoded headers while preserving allocated capacity.
     #[inline(always)]
@@ -179,25 +163,21 @@ impl HeaderBlockScratch {
         }
     }
     /// Returns `(name, value)` byte slices for header index `idx`.
-    #[inline]
     pub fn get(&self, idx: usize) -> Option<(&[u8], &[u8])> {
         let (h, buf) = (self.headers().get(idx)?, self.buffer());
         Some((h.name.as_slice(buf), h.value.as_slice(buf)))
     }
     /// Iterates over decoded `(name, value)` byte slices.
-    #[inline]
     pub fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
         let buf = self.buffer();
         self.headers().iter().map(move |h| (h.name.as_slice(buf), h.value.as_slice(buf)))
     }
     /// Iterates over decoded `(name, value, never_indexed)` tuples.
-    #[inline]
     pub fn iter_with_never_indexed(&self) -> impl Iterator<Item = (&[u8], &[u8], bool)> {
         let buf = self.buffer();
         self.headers().iter().enumerate().map(move |(i, h)| (h.name.as_slice(buf), h.value.as_slice(buf), self.is_never_indexed(i)))
     }
     /// Returns `true` if the decoded header at `idx` was encoded as HPACK Never Indexed (`0001xxxx`).
-    #[inline]
     pub fn is_never_indexed(&self, idx: usize) -> bool {
         self.static_key == 0 && if idx < BLOCK_HDR_MAX { ((self.never_indexed_mask >> idx) & 1) != 0 } else { self.block.is_never_indexed(idx) }
     }
@@ -218,19 +198,16 @@ impl HeaderBlockScratch {
         ValidationProvenance { valid_name: p & 0xFFFF, valid_value: (p >> 16) & 0xFFFF, non_forbidden: (p >> 32) & 0xFFFF, valid_pchar: p >> 48 }
     }
     /// Populates a [`marbhttp_header_secure::HeaderMap`] with all non-pseudo regular headers in this scratch buffer, preserving HPACK Never-Indexed flags as sensitive entries.
-    #[inline]
     pub fn populate_header_map(&self, map: &mut marbhttp_header_secure::HeaderMap) -> Result<(), H2Error> {
         let prov = self.validation_provenance();
         map._populate_from_decoded_spans(self.buffer(), self.headers(), prov.valid_name & prov.valid_value, |idx| self.is_never_indexed(idx)).map_err(H2Error::from)
     }
     /// Converts all non-pseudo regular headers in this scratch buffer into a new [`marbhttp_header_secure::HeaderMap`].
-    #[inline]
     pub fn to_header_map(&self) -> Result<marbhttp_header_secure::HeaderMap, H2Error> {
         let mut m = marbhttp_header_secure::HeaderMap::new();
         self.populate_header_map(&mut m).map(|()| m)
     }
     /// Converts all non-pseudo regular headers in this scratch buffer into a new [`marbhttp_header_secure::HeaderMap`] seeded with `seed`.
-    #[inline]
     pub fn to_header_map_with_seed(&self, seed: u64) -> Result<marbhttp_header_secure::HeaderMap, H2Error> {
         let mut m = marbhttp_header_secure::HeaderMap::with_seed(seed);
         self.populate_header_map(&mut m).map(|()| m)
@@ -239,14 +216,11 @@ impl HeaderBlockScratch {
     pub fn write_recombined_cookie(&self, out: &mut (impl ByteSink + ?Sized)) -> Result<Option<usize>, H2Error> {
         let mut found = false;
         let w = write_atomic(out, |out| -> Result<(), H2Error> {
-            for (name, value) in self.iter() {
-                if name == b"cookie" {
-                    if found {
-                        out.try_extend_from_slice(b"; ")?;
-                    }
-                    out.try_extend_from_slice(value)?;
-                    found = true;
+            for (_, value) in self.iter().filter(|(n, _)| *n == b"cookie") {
+                if core::mem::replace(&mut found, true) {
+                    out.try_extend_from_slice(b"; ")?;
                 }
+                out.try_extend_from_slice(value)?;
             }
             Ok(())
         })?;
@@ -255,53 +229,40 @@ impl HeaderBlockScratch {
     #[cold]
     #[inline(never)]
     fn recombine_cookies_inner(&mut self, max_headers: Option<usize>, validator: Option<fn(&[u8]) -> bool>) -> Result<bool, H2Error> {
-        let (mut cookie_count, mut cookie_ni, mut first_cookie, mut combined) = (0usize, false, None::<&[u8]>, Vec::new());
-        for (i, (name, value)) in self.iter().enumerate() {
-            if name == b"cookie" {
-                (cookie_count, cookie_ni) = (cookie_count + 1, cookie_ni | self.is_never_indexed(i));
-                if cookie_count == 1 {
-                    first_cookie = Some(value);
-                } else {
-                    if cookie_count == 2 {
-                        ensure!(max_headers.is_none_or(|m| self.len() <= m), H2Error::HeaderSecurity(marbhttp_header_secure::SecureError::TooLarge));
-                        if let Some(first) = first_cookie {
-                            ensure!(validator.is_none_or(|check| check(first)), H2Error::InvalidHeaderValue);
-                            combined.extend_from_slice(first);
-                        }
-                    }
-                    ensure!(validator.is_none_or(|check| check(value)), H2Error::InvalidHeaderValue);
-                    (_, _) = (combined.extend_from_slice(b"; "), combined.extend_from_slice(value));
+        let (mut count, mut cookie_ni, mut combined) = (0usize, false, Vec::new());
+        for (i, (_, value)) in self.iter().enumerate().filter(|(_, (n, _))| *n == b"cookie") {
+            (count, cookie_ni) = (count + 1, cookie_ni | self.is_never_indexed(i));
+            if count >= 2 {
+                if count == 2 {
+                    ensure!(max_headers.is_none_or(|m| self.len() <= m), H2Error::HeaderSecurity(marbhttp_header_secure::SecureError::TooLarge));
+                    ensure!(validator.is_none_or(|check| check(&combined)), H2Error::InvalidHeaderValue);
                 }
+                ensure!(validator.is_none_or(|check| check(value)), H2Error::InvalidHeaderValue);
+                combined.extend_from_slice(b"; ");
             }
+            combined.extend_from_slice(value);
         }
-        if cookie_count < 2 {
+        if count < 2 {
             return Ok(false);
         }
         if self.static_key != 0 {
             self.materialize_static();
         }
-        let (mut new_block, mut new_ni_mask, mut new_prio, mut new_prio_multi, mut out_idx, mut emitted_cookie) = (FieldBlock::new(), 0u64, SPAN_NONE, false, 0usize, false);
+        let (mut new_block, mut new_ni_mask, mut new_prio, mut new_prio_multi, mut out_idx, mut emitted) = (FieldBlock::new(), 0u64, SPAN_NONE, false, 0usize, false);
         for (i, (name, val)) in self.iter().enumerate() {
             let (val, ni) = if name == b"cookie" {
-                if emitted_cookie {
+                if core::mem::replace(&mut emitted, true) {
                     continue;
                 }
-                emitted_cookie = true;
                 (combined.as_slice(), cookie_ni)
             } else {
                 (val, self.is_never_indexed(i))
             };
             let (ns, vs) = (new_block.append_bytes(name), new_block.append_bytes(val));
             new_block.push_span_header(SpanHeader { name: ns, value: vs }, false, false, ni);
-            if ni && out_idx < BLOCK_HDR_MAX {
-                new_ni_mask |= 1u64 << out_idx;
-            }
+            new_ni_mask |= u64::from(ni && out_idx < BLOCK_HDR_MAX) << (out_idx & 63);
             if name == b"priority" {
-                if new_prio.off == u32::MAX {
-                    new_prio = vs;
-                } else {
-                    new_prio_multi = true;
-                }
+                (new_prio, new_prio_multi) = if new_prio.off == u32::MAX { (vs, new_prio_multi) } else { (new_prio, true) };
             }
             out_idx += 1;
         }
@@ -309,14 +270,10 @@ impl HeaderBlockScratch {
             (new_block, 0, 0, new_ni_mask, new_prio, new_prio_multi, false, true);
         Ok(true)
     }
-    #[cold]
-    #[inline(never)]
     pub(crate) fn recombine_cookies_validated(&mut self, max_headers: usize, is_valid_val: fn(&[u8]) -> bool) -> Result<bool, H2Error> {
         self.recombine_cookies_inner(Some(max_headers), Some(is_valid_val))
     }
     /// Recombines multiple RFC 9113 §8.2.3 `cookie` field lines in-place into a single `"; "`-delimited `cookie` header at the first `cookie` position, returning `true` if recombination occurred.
-    #[cold]
-    #[inline(never)]
     pub fn recombine_cookies(&mut self) -> bool {
         self.recombine_cookies_inner(None, None).unwrap_or(false)
     }
@@ -357,18 +314,16 @@ impl HeaderBlockScratch {
     }
     #[inline]
     pub(crate) fn resolve_priority(&self) -> Option<crate::StreamPriority> {
-        self.has_priority().then(|| if !self.priority_multi { crate::StreamPriority::parse_or_default(self.priority_val.as_slice(self.buffer())) } else { self.resolve_priority_multi() })
-    }
-    #[cold]
-    #[inline(never)]
-    fn resolve_priority_multi(&self) -> crate::StreamPriority {
-        let mut out = crate::outbound::OutboundPriority::EMPTY;
-        for (name, value) in self.iter() {
-            if name == b"priority" {
+        self.has_priority().then(|| {
+            if !self.priority_multi {
+                return crate::StreamPriority::parse_or_default(self.priority_val.as_slice(self.buffer()));
+            }
+            let mut out = crate::outbound::OutboundPriority::EMPTY;
+            for (_, value) in self.iter().filter(|(n, _)| *n == b"priority") {
                 out.merge_field(value);
             }
-        }
-        out.apply(crate::StreamPriority::DEFAULT)
+            out.apply(crate::StreamPriority::DEFAULT)
+        })
     }
     #[inline]
     pub(crate) fn push_raw_prefixed(&mut self, name: &[u8], val_prefix: &[u8], value: &[u8]) -> Result<SpanHeader, H2Error> {

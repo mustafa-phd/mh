@@ -1,6 +1,6 @@
 from Prim.Native.Nat use suc
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, leb, length, ltb, min, not, true, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌∷◌
+    Bool, List, None, Option, Some, [], cond, leb, length, ltb, min, not, true, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
 
 abbrev pub parse_port_go : List ℕ → ℕ → Option ℕ
 parse_port_go [] acc = Some acc
@@ -65,3 +65,75 @@ advance_range_cursor_spec pos step len =
 abbrev pub ipv4_octet_valid_spec : ℕ → Bool
 ipv4_octet_valid_spec val = leb val 255
 
+abbrev pub uri_scheme_char_spec : ℕ → Bool
+uri_scheme_char_spec b =
+  (leb 97 b && leb b 122) || (leb 65 b && leb b 90) || (leb 48 b && leb b 57)
+
+abbrev pub uri_hex_digit_spec : ℕ → Bool
+uri_hex_digit_spec b =
+  (leb 48 b && leb b 57) || (leb 65 b && leb b 70) || (leb 97 b && leb b 102)
+
+abbrev pub uri_ipv6_groups_valid_spec : ℕ → Bool → Bool
+uri_ipv6_groups_valid_spec groups has_compress =
+  cond has_compress (ltb groups 8) (leb 8 groups && leb groups 8)
+
+abbrev pub uri_host_label_len_valid_spec : ℕ → Bool
+uri_host_label_len_valid_spec len = leb 1 len && leb len 63
+
+abbrev pub range_spec_pair_ordered_spec : ℕ → ℕ → ℕ → Bool
+range_spec_pair_ordered_spec start end_pos entity_len =
+  leb start end_pos && ltb end_pos entity_len
+
+abbrev pub range_total_len_valid_spec : ℕ → ℕ → Bool
+range_total_len_valid_spec total max_total = leb total max_total
+
+abbrev pub uri_percent_decode_len_spec : ℕ → ℕ → Bool
+uri_percent_decode_len_spec decoded raw_len = leb decoded raw_len
+
+abbrev pub uri_redirect_hops_valid_spec : ℕ → ℕ → Bool
+uri_redirect_hops_valid_spec hops max_hops = leb hops max_hops
+
+abbrev pub uri_port_bounds_spec : ℕ → Bool
+uri_port_bounds_spec port = leb port 65535
+
+abbrev pub range_count_within_cap_spec : ℕ → ℕ → Bool
+range_count_within_cap_spec count max_ranges = leb count max_ranges
+
+
+
+-- Wave 124-F4: RFC 3986 URI authority/dot-segment, RFC 9110 Range, RFC 8288 Link, Origin/Redirect specs
+abbrev pub uri_scheme_len_valid_spec : ℕ → Bool
+uri_scheme_len_valid_spec slen = leb 1 slen && leb slen 64
+
+abbrev pub uri_ipv6_groups_bounded_spec : ℕ → Bool
+uri_ipv6_groups_bounded_spec grps = leb grps 8
+
+abbrev pub uri_dot_segment_depth_spec : ℕ → ℕ → Bool
+uri_dot_segment_depth_spec depth max_depth = leb depth max_depth
+
+abbrev pub uri_pct_encoded_count_spec : ℕ → ℕ → Bool
+uri_pct_encoded_count_spec pcts total = leb (pcts * 3) total
+
+abbrev pub uri_range_count_bounded_spec : ℕ → ℕ → Bool
+uri_range_count_bounded_spec cnt max_cnt = leb 1 cnt && leb cnt max_cnt
+
+abbrev pub uri_range_satisfiable_spec : ℕ → ℕ → ℕ → Bool
+uri_range_satisfiable_spec start end_pos repr_len = leb start end_pos && ltb end_pos repr_len
+
+abbrev pub uri_link_entries_bounded_spec : ℕ → ℕ → Bool
+uri_link_entries_bounded_spec cnt max_cnt = leb 1 cnt && leb cnt max_cnt
+
+abbrev pub uri_origin_port_valid_spec : ℕ → Bool
+uri_origin_port_valid_spec port = leb 1 port && leb port 65535
+
+abbrev pub uri_redirect_hops_bounded_spec : ℕ → ℕ → Bool
+uri_redirect_hops_bounded_spec hops max_hops = leb hops max_hops
+
+abbrev pub uri_consumed_within_len_spec : ℕ → ℕ → Bool
+uri_consumed_within_len_spec consumed total = leb consumed total
+
+abbrev pub uri_forwarded_hops_bounded_spec : ℕ → ℕ → Bool
+uri_forwarded_hops_bounded_spec hops cap = leb hops cap
+
+abbrev pub uri_redirect_chain_hops_bounded_spec : ℕ → ℕ → Bool
+uri_redirect_chain_hops_bounded_spec hops cap = leb hops cap

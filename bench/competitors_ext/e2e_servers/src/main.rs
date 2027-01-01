@@ -2,7 +2,7 @@
 mod e2e_common;
 mod h2c;
 
-use e2e_common::{announce_ready, connect_tcp_stream, paced_start, percentile_us, read_http1_response, read_proc_pss_kib, read_proc_rss_kib, run_concurrent_workers_raw, ChildGuard, PeakProcMemSampler};
+use e2e_common::{announce_ready, connect_tcp_stream, paced_start, percentile_us, read_http1_response, run_concurrent_workers_sampled, ChildGuard, PeakMemSample};
 use h2c::{drive_h2c_load, serve_static_h2c_listener};
 use std::fmt::Write as _;
 use std::io::{Read, Write};
@@ -60,11 +60,11 @@ struct DriveOpts {
     use_h2c: bool,
 }
 
-fn drive_load(addr: SocketAddr, opts: DriveOpts) -> Result<(Vec<u64>, Duration), String> {
+fn drive_load(addr: SocketAddr, opts: DriveOpts, server_pid: Option<u32>) -> Result<(Vec<u64>, Duration, PeakMemSample), String> {
     if opts.use_h2c {
-        return drive_h2c_load(addr, opts.iters, opts.warmup, opts.concurrency, opts.h2_in_flight, opts.target_rps);
+        return drive_h2c_load(addr, opts.iters, opts.warmup, opts.concurrency, opts.h2_in_flight, opts.target_rps, server_pid);
     }
-    let (mut all, wall) = run_concurrent_workers_raw(opts.concurrency, opts.iters, "e2e", move |worker_idx, gate| {
+    let (mut all, wall, peak_mem) = run_concurrent_workers_sampled(opts.concurrency, opts.iters, "e2e", server_pid, move |worker_idx, gate| {
         let mut st = connect_tcp_stream(addr, "e2e")?;
         let req = b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n";
         let mut rbuf = Vec::with_capacity(512);
@@ -86,7 +86,7 @@ fn drive_load(addr: SocketAddr, opts: DriveOpts) -> Result<(Vec<u64>, Duration),
         Ok(samples)
     })?;
     all.sort_unstable();
-    Ok((all, wall))
+    Ok((all, wall, peak_mem))
 }
 
 fn serve_static_h1_listener(listener: TcpListener, resp: Arc<[u8]>) {
@@ -141,13 +141,26 @@ fn serve_axum(server_threads: usize) -> Result<(), String> {
 }
 
 #[cfg(feature = "xitca-web")]
-fn serve_xitca(server_threads: usize) -> Result<(), String> {
+fn serve_xitca(server_threads: usize, use_h2c: bool) -> Result<(), String> {
     use xitca_web::{handler::handler_service, route::get, App};
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
-    println!("READY {addr}");
-    let _ = std::io::stdout().flush();
-    App::new().at("/health", get(handler_service(|| async { "ok" }))).serve().worker_threads(server_threads.max(1)).listen(listener).map_err(|e| e.to_string())?.run().wait().map_err(|e| e.to_string())
+    announce_ready(addr);
+    let app = App::new().at("/health", get(handler_service(|| async { "ok" })));
+    if use_h2c {
+        use xitca_web::http::{Request, RequestExt};
+        use xitca_web::service::{Service, ServiceExt};
+        async fn h2_to_web_req<S>(svc: &S, req: Request<RequestExt<xitca_http::h2::RequestBody>>) -> Result<S::Response, S::Error>
+        where
+            S: Service<Request<RequestExt<xitca_http::body::RequestBody>>>,
+        {
+            svc.call(req.map(|ext| ext.map_body(xitca_http::body::RequestBody::H2))).await
+        }
+        let svc = app.finish().enclosed_fn(h2_to_web_req).enclosed(xitca_http::HttpServiceBuilder::h2());
+        xitca_server::Builder::new().worker_threads(server_threads.max(1)).listen("xitca-web-h2c", listener, svc).build().wait().map_err(|e| e.to_string())
+    } else {
+        app.serve().worker_threads(server_threads.max(1)).listen(listener).map_err(|e| e.to_string())?.run().wait().map_err(|e| e.to_string())
+    }
 }
 
 #[cfg(feature = "pingora")]
@@ -270,11 +283,10 @@ fn wait_tcp_ready(addr: SocketAddr) -> Result<(), String> {
 
 fn bench_external_addr(stack: String, addr: SocketAddr, server_pid: Option<u32>, isolation: &'static str, opts: DriveOpts) -> Result<BenchResult, String> {
     wait_tcp_ready(addr)?;
-    let mem_sampler = server_pid.map(|p| PeakProcMemSampler::start(Some(p)));
-    let (all, wall) = drive_load(addr, opts)?;
-    let (server_rss_kib, server_pss_kib) = mem_sampler.map_or((0, 0), PeakProcMemSampler::finish);
-    let client_rss_kib = read_proc_rss_kib(None);
-    let client_pss_kib = read_proc_pss_kib(None);
+    let (all, wall, peak_mem) = drive_load(addr, opts, server_pid)?;
+    let (server_rss_kib, server_pss_kib) = if server_pid.is_some() { (peak_mem.server_rss_kib, peak_mem.server_pss_kib) } else { (0, 0) };
+    let client_rss_kib = peak_mem.client_rss_kib;
+    let client_pss_kib = peak_mem.client_pss_kib;
     let elapsed_s = wall.as_secs_f64().max(1e-9);
     Ok(BenchResult {
         stack,
@@ -299,12 +311,34 @@ fn bench_external_addr(stack: String, addr: SocketAddr, server_pid: Option<u32>,
 fn bench_isolated_stack(stack: &'static str, opts: DriveOpts) -> Result<BenchResult, String> {
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let mut cmd = Command::new(exe);
-    let serve_name = if stack == "std-tcp-baseline" && opts.use_h2c { "std-tcp-baseline-h2c" } else { stack };
+    let serve_name = match (stack, opts.use_h2c) {
+        ("std-tcp-baseline", true) => "std-tcp-baseline-h2c",
+        ("xitca-web", true) => "xitca-web-h2c",
+        _ => stack,
+    };
     cmd.args(["--serve", serve_name, "--server-threads"]).arg(opts.server_threads.max(1).to_string());
     let (child, addr) = ChildGuard::spawn_ready(&mut cmd, serve_name)?;
     let _child_guard = child;
     let label = if opts.use_h2c { format!("{stack}-h2c") } else { stack.to_string() };
     bench_external_addr(label, addr, Some(_child_guard.pid()), "subprocess", opts)
+}
+
+fn json_escape(s: &str) -> String {
+    let mut escaped = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(escaped, "\\u{:04x}", c as u32);
+            }
+            c => escaped.push(c),
+        }
+    }
+    escaped
 }
 
 fn format_json(results: &[BenchResult]) -> String {
@@ -323,10 +357,10 @@ fn format_json(results: &[BenchResult]) -> String {
                 "\"rss_kib\":{},\"pss_kib\":{},\"server_rss_kib\":{},\"server_pss_kib\":{},",
                 "\"client_rss_kib\":{},\"client_pss_kib\":{}}}"
             ),
-            r.stack,
-            r.protocol,
-            r.load_mode,
-            r.isolation,
+            json_escape(&r.stack),
+            json_escape(r.protocol),
+            json_escape(r.load_mode),
+            json_escape(r.isolation),
             r.requests,
             r.elapsed_ms,
             r.rps,
@@ -354,7 +388,9 @@ fn run_serve_mode(stack: &str, server_threads: usize) -> ExitCode {
         #[cfg(feature = "axum")]
         "axum" => serve_axum(server_threads),
         #[cfg(feature = "xitca-web")]
-        "xitca-web" => serve_xitca(server_threads),
+        "xitca-web" => serve_xitca(server_threads, false),
+        #[cfg(feature = "xitca-web")]
+        "xitca-web-h2c" => serve_xitca(server_threads, true),
         #[cfg(feature = "pingora")]
         "pingora" => serve_pingora(server_threads),
         #[cfg(feature = "pingora")]
@@ -548,9 +584,11 @@ fn main() -> ExitCode {
         }
     };
     if cli.help {
-        println!(
-            "Usage: e2e-servers-ext [--iters N] [--warmup N] [--concurrency N] [--h2-in-flight N] [--server-threads N] [--target-rps N] [--protocol h1|h2c|all] [--json] [--serve <stack>] [--bench-addr <host:port> --stack-name <name> [--server-pid <pid>]]"
-        );
+        println!(concat!(
+            "Usage: e2e-servers-ext [--iters N] [--warmup N] [--concurrency N] [--h2-in-flight N] ",
+            "[--server-threads N] [--target-rps N] [--protocol h1|h2c|all] [--json] [--serve <stack>] ",
+            "[--bench-addr <host:port> --stack-name <name> [--server-pid <pid>]]"
+        ));
         return ExitCode::SUCCESS;
     }
     if let Some(stack) = cli.serve_stack {
@@ -702,5 +740,13 @@ mod tests {
         assert_eq!(ok_names, vec!["std-tcp-baseline", "xitca-web", "pingora-proxy"]);
         assert_eq!(failed, vec!["axum", "pingora"]);
         assert_eq!(exit_code_for_failures(&failed), ExitCode::FAILURE);
+    }
+
+    #[test]
+    fn format_json_escapes_stack_names() {
+        let mut r = sample_result("custom\"stack\\v1\n\t\x07");
+        r.protocol = "http/1.1";
+        let out = format_json(&[r]);
+        assert!(out.contains("\"stack\":\"custom\\\"stack\\\\v1\\n\\t\\u0007\""), "unexpected json: {out}");
     }
 }
