@@ -12,8 +12,8 @@
 
 #[cfg(target_arch = "x86_64")]
 use super::{
-    avx2_align32_advance, avx2_ctl_tail_plan, hdr_tail_window, merge_range_pair, range_dec_shift32, range_dec_shift64, range_ows_span_clean, range_pair_shift, range_tail_shift, shift_range_tail, Avx2CtlTailPlan,
-    MAX_TOTAL,
+    avx2_align32_advance, avx2_ctl_tail_plan, hdr_tail_window, hdr_tail_window_32, merge_range_pair, range_dec_shift32, range_dec_shift64, range_ows_span_clean, range_pair_shift, range_tail_shift, shift_range_tail,
+    Avx2CtlTailPlan, MAX_TOTAL,
 };
 #[cfg(all(target_arch = "x86_64", any(feature = "simd-tier-override", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl")))))]
 use super::{pack_secure_req_native, pack_secure_resp_native, MAX_SECURE_NATIVE_TOTAL};
@@ -156,10 +156,9 @@ fn kani_range_ows_span_and_chunk_shifts_in_bounds() {
 }
 
 /// Proves the native AVX2 CTL-first header loop main-window pointer invariants:
-/// under `32 <= total <= MAX_TOTAL`, `chunk_base + 64 <= total.saturating_sub(20)`, `bit < 64`,
-/// and `line_start <= chunk_base + bit`, every unaligned/SIMD read in the main loop (both the
-/// 16-byte `alnum_dash_mask_16` fast path and the guarded `line_start + 36 <= total` second stage)
-/// stays strictly within `0..total`.
+/// under `32 <= total <= MAX_TOTAL`, `chunk_base + 64 <= total.saturating_sub(31)`, `bit < 64`,
+/// and `line_start <= chunk_base + bit`, every unaligned/SIMD read in the main loop (the single
+/// branchless 32-byte `alnum_dash_mask_256` name scan and `u32` `: ` check) stays strictly within `0..total`.
 #[cfg(target_arch = "x86_64")]
 #[kani::proof]
 fn kani_avx2_ctl_main_loop_pointer_bounds() {
@@ -169,7 +168,7 @@ fn kani_avx2_ctl_main_loop_pointer_bounds() {
     let line_start: usize = kani::any();
     let nlen: usize = kani::any();
     kani::assume((32..=MAX_TOTAL).contains(&total));
-    let safe_end = total.saturating_sub(20);
+    let safe_end = total.saturating_sub(31);
     kani::assume(chunk_base + 64 <= safe_end);
     kani::assume(bit < 64);
     let at = chunk_base + bit;
@@ -177,21 +176,13 @@ fn kani_avx2_ctl_main_loop_pointer_bounds() {
 
     // Both 32B loads at chunk_base and chunk_base + 32 stay within 0..total.
     assert!(chunk_base + 64 <= total);
-    // `at + 21 <= total` guarantees 2-byte CRLF read at `at` and 16-byte name load at `line_start`.
-    assert!(at + 21 <= total);
+    // `at + 32 <= total` guarantees 2-byte CRLF read at `at` and 32-byte name load at `line_start`.
+    assert!(at + 32 <= total);
     assert!(at + 2 <= total);
-    assert!(line_start + 16 <= total);
+    assert!(line_start + 32 <= total);
 
-    // Stage 1: `1 <= nlen <= 15` -> 4-byte `: ` check at `line_start + nlen` is in bounds.
-    if (1..=15).contains(&nlen) {
-        let cp = line_start + nlen;
-        if cp <= at && at > line_start {
-            assert!(cp + 4 <= total);
-            assert!(at - 1 >= line_start && at - 1 < total);
-        }
-    } else if (16..=31).contains(&nlen) && line_start + 36 <= total {
-        // Stage 2: guarded by `line_start + 36 <= total` -> 16B load at `line_start + 16` and `u32` at `cp` are in bounds.
-        assert!(line_start + 32 <= total);
+    // Single-stage 32B scan: `1 <= nlen <= 31` with `cp = line_start + nlen <= at` -> 4-byte `: ` check at `cp` is in bounds.
+    if (1..=31).contains(&nlen) {
         let cp = line_start + nlen;
         if cp <= at && at > line_start {
             assert!(cp + 4 <= total);
@@ -245,6 +236,22 @@ fn kani_hdr_tail_window_pointer_and_shift_bounds() {
     assert!(shift < 16);
     assert!(off <= pos && pos - off == shift as usize);
     assert!(off + 16 <= total);
+}
+
+/// Proves that `hdr_tail_window_32` produces a 32-byte load offset strictly within `0..total`
+/// and a shift count strictly `< 32` for every valid `(total, pos)` with `total >= 32` and `pos < total`.
+#[cfg(target_arch = "x86_64")]
+#[kani::proof]
+fn kani_hdr_tail_window_32_pointer_and_shift_bounds() {
+    let total: usize = kani::any();
+    let pos: usize = kani::any();
+    kani::assume((32..=MAX_TOTAL).contains(&total));
+    kani::assume(pos < total);
+
+    let (off, shift) = hdr_tail_window_32(total, pos);
+    assert!(shift < 32);
+    assert!(off <= pos && pos - off == shift as usize);
+    assert!(off + 32 <= total);
 }
 
 /// Proves pointer and shift bounds for the native AVX2 short (`rem <= 64`) and medium (`68..=96`)
