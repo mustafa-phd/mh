@@ -8,7 +8,12 @@ mod perf_guards {
         QpackDecoderInstruction, QpackDynamicTable, QpackScratch, QuicPacketHeader, RequestMethod, SliceSink, TransportEvent, MAX_VARINT, QPACK_STATIC_TABLE, QUIC_VERSION_1, QUIC_VERSION_2,
     };
     use marbhttp_header_secure::SecureConfig;
-    const FORBIDDEN_TRAILERS_41: &str = "te age via date host vary range cookie expect pragma expires trailer upgrade warning if-match if-range location forwarded connection keep-alive set-cookie retry-after content-type max-forwards authorization cache-control content-range if-none-match content-length http2-settings content-encoding content-location proxy-connection www-authenticate if-modified-since transfer-encoding proxy-authenticate authentication-info if-unmodified-since proxy-authorization proxy-authentication-info";
+    const FORBIDDEN_TRAILERS_41: &str = "\
+te age via date host vary range cookie expect pragma expires trailer upgrade warning if-match if-range location \
+forwarded connection keep-alive set-cookie retry-after content-type max-forwards authorization cache-control \
+content-range if-none-match content-length http2-settings content-encoding content-location proxy-connection \
+www-authenticate if-modified-since transfer-encoding proxy-authenticate authentication-info if-unmodified-since \
+proxy-authorization proxy-authentication-info";
     fn encode_forced_huffman_authority_section(authority: &[u8]) -> Vec<u8> {
         let mut huff = Vec::new();
         huffman_encode(authority, &mut huff);

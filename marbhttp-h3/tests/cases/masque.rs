@@ -820,3 +820,64 @@ fn connect_ip_session_applies_capsules_and_validates_packets() {
     assert!(sess.is_assigned(V4(10, 0, 0, 2)) && !sess.is_assigned(V4(10, 0, 0, 3)));
     assert!(sess.is_route_permitted(V4(192, 0, 2, 42), 17) && !sess.is_route_permitted(V4(198, 51, 100, 1), 17));
 }
+
+#[test]
+fn connect_ip_malformed_capsules_and_ipv6_session_edge_cases() {
+    use core::net::Ipv6Addr;
+
+    // 1. decode_ip_capsule_raw rejects malformed payloads for all three RFC 9484 types and unknown types.
+    let bad_assign_cases: &[&[u8]] = &[
+        &[0x01, 0x04, 10, 0, 0],               // truncated IPv4
+        &[0x01, 0x04, 10, 0, 0, 1, 0],         // prefix_len == 0 forbidden in ADDRESS_ASSIGN
+        &[0x01, 0x04, 10, 0, 0, 1, 24],        // non-zero host bits for /24
+        &[0x01, 0x05, 10, 0, 0, 1, 32],        // invalid IP version 5
+        &[0x01, 0x06, 0x20, 0x01, 0x0d, 0xb8], // truncated IPv6
+    ];
+    for bad in bad_assign_cases {
+        assert_eq!(decode_ip_capsule_raw(CAPSULE_TYPE_ADDRESS_ASSIGN, bad), Err(H3Error::CapsuleError));
+    }
+    // ADDRESS_REQUEST forbids request_id == 0 and non-zero host bits.
+    assert_eq!(decode_ip_capsule_raw(CAPSULE_TYPE_ADDRESS_REQUEST, &[0x00, 0x04, 10, 0, 0, 1, 32]), Err(H3Error::CapsuleError));
+    assert_eq!(decode_ip_capsule_raw(CAPSULE_TYPE_ADDRESS_REQUEST, &[0x01, 0x04, 10, 0, 0, 1, 24]), Err(H3Error::CapsuleError));
+    // ROUTE_ADVERTISEMENT forbids start > end and truncated ranges.
+    assert_eq!(decode_ip_capsule_raw(CAPSULE_TYPE_ROUTE_ADVERTISEMENT, &[0x04, 10, 0, 0, 2, 10, 0, 0, 1, 0]), Err(H3Error::CapsuleError));
+    assert_eq!(decode_ip_capsule_raw(CAPSULE_TYPE_ROUTE_ADVERTISEMENT, &[0x04, 10, 0, 0, 1, 10, 0, 0, 2]), Err(H3Error::CapsuleError));
+    // Unknown capsule type returns CapsuleError from decode_ip_capsule_raw.
+    assert_eq!(decode_ip_capsule_raw(0x99, b"any"), Err(H3Error::CapsuleError));
+
+    // 2. IPv6 prefix containment and protocol-specific vs wildcard route matching on ConnectIpSession.
+    let mut sess = ConnectIpSession::with_max_entries(2);
+    let v6_net = IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0x0001, 0, 0, 0, 0, 0));
+    let v6_in = IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0x0001, 0, 0, 0, 0, 0x42));
+    let v6_out = IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0x0002, 0, 0, 0, 0, 0x42));
+    let mut assign_wire = Vec::new();
+    encode_address_assign(&[AssignedAddress { request_id: 1, addr: v6_net, prefix_len: 48 }], &mut assign_wire).unwrap();
+    let (cap, _) = decode_capsule(&assign_wire, 1024).unwrap();
+    sess.apply_capsule(&decode_ip_capsule(cap).unwrap()).unwrap();
+    assert!(sess.is_assigned(v6_in));
+    assert!(!sess.is_assigned(v6_out));
+    assert!(!sess.is_assigned(V4(10, 0, 0, 1)));
+
+    let mut route_wire = Vec::new();
+    let r_start = IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1));
+    let r_end = IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0x00ff));
+    encode_route_advertisement(&[IpAddressRange { start: r_start, end: r_end, ip_protocol: 6 }], &mut route_wire).unwrap();
+    let (rcap, _) = decode_capsule(&route_wire, 1024).unwrap();
+    sess.apply_capsule(&decode_ip_capsule(rcap).unwrap()).unwrap();
+    assert!(sess.is_route_permitted(IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0x10)), 6));
+    assert!(!sess.is_route_permitted(IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0x10)), 17));
+
+    // 3. max_entries cap rejects oversized ADDRESS_ASSIGN capsules.
+    let mut too_many = Vec::new();
+    encode_address_assign(
+        &[
+            AssignedAddress { request_id: 1, addr: V4(10, 0, 0, 1), prefix_len: 32 },
+            AssignedAddress { request_id: 2, addr: V4(10, 0, 0, 2), prefix_len: 32 },
+            AssignedAddress { request_id: 3, addr: V4(10, 0, 0, 3), prefix_len: 32 },
+        ],
+        &mut too_many,
+    )
+    .unwrap();
+    let (over_cap, _) = decode_capsule(&too_many, 1024).unwrap();
+    assert_eq!(sess.apply_capsule(&decode_ip_capsule(over_cap).unwrap()), Err(H3Error::CapsuleError));
+}
