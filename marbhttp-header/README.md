@@ -205,7 +205,8 @@ tests are consolidated via `tests/integration.rs` across `tests/cases/suite.rs`,
 `tests/cases/hot_path_opt_tests.rs`, `tests/cases/parsers_uri_resume.rs`,
 `tests/cases/perf_security_opt.rs`, `tests/cases/safety_simd_perf_regression.rs`,
 `tests/cases/simd_cliffs_regression.rs`, and `tests/cases/simd_parity.rs` (plus
-27 bounded Kani harnesses in `src/kani_proofs.rs`; run
+34 bounded Kani harnesses in `src/kani_proofs.rs`, covering modular `src/simd.rs`
++ `src/simd/*` tiers and `InitBuf`; run
 `cargo test --release -p marbhttp-header` and
 `cargo test --doc -p marbhttp-header`). Span API correctness is covered by
 differential tests (tight == scalar on method/path/headers,

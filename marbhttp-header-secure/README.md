@@ -238,6 +238,16 @@ its spans to it.)
   multiplexed H2/H3 pooling with bounded RFC 8336/9412 `ORIGIN`-frame
   connection coalescing (`max_coalesced_origins_per_conn`,
   `max_total_coalesced_origins`) without async runtime dependencies.
+- **`proxy_status`**: Zero-copy, allocation-free RFC 9209 `Proxy-Status`
+  Structured Field Values parser, error-type classifier, and `ByteSink` encoder.
+- **`masque_ip`**: Zero-copy, allocation-free RFC 9484 CONNECT-IP capsule
+  codecs, IPv4/IPv6 validation, TTL/Hop-Limit helpers, and ICMPv4/ICMPv6 error
+  builders shared with `marbhttp-h3::masque`.
+- **`ohttp`**: Zero-copy, allocation-free RFC 9458 Oblivious HTTP (`message/ohttp-req`
+  / `message/ohttp-res`) encapsulation header, HPKE parameter, and key-config codecs.
+- **`proto_shared`**: Shared pure-safe HTTP/2 & HTTP/3 protocol helpers
+  (connection-header validation, origin/authority checks, and shared framing utilities)
+  eliminating cross-crate duplication between `marbhttp-h2` and `marbhttp-h3`.
 - **`webtransport`**: Shared WebTransport over HTTP/2 & HTTP/3 Extended CONNECT
   header builders, subprotocol negotiation (`encode_wt_available_protocols`,
   `parse_wt_available_protocols`, `negotiate_wt_protocol`), capsule type
@@ -285,7 +295,8 @@ its spans to it.)
   `Entry::and_modify`, `OccupiedEntry`, `VacantEntry`, `HeaderMapIter`,
   `HeaderMapIntoIter`, `HeaderMapDrain`, `HeaderMapKeys`, `HeaderMapValues`,
   `HeaderMapAllValues`, `HeaderMapStrValues`, `HeaderMapFlagsIter`,
-  `HeaderMapIndexingIter`).
+  `HeaderMapIndexingIter`, plus `_is_h2_h3_connection_clean` for O(1) H2/H3
+  connection-specific header rejection).
   Under `std`, custom-header hashing is seeded from `RandomState`; on `no_std`
   targets without ASLR handling untrusted input, construct with
   `HeaderMap::with_seed` using a CSPRNG-derived seed to prevent hash-flooding DoS.

@@ -6,8 +6,8 @@ with `marbhttp-header-secure`.
 
 ## Architecture
 
-- `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]` (Cargo features: `default = ["std"]`, `alloc`, `std`; `alloc` is also always enabled in `--no-default-features` mode)
-- Zero third-party runtime dependencies (depends only on `marbhttp-header-secure`), MSRV 1.89
+- `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]` (Cargo features: `default = ["std"]`, `alloc`, `std`, and opt-in `tokio-async`; `alloc` is also always enabled in `--no-default-features` mode)
+- Zero third-party runtime dependencies by default (depends only on `marbhttp-header-secure`; optional `tokio` behind `tokio-async`), MSRV 1.89
 - **`frame`**: Zero-copy RFC 9113 frame parser/encoder (`parse_frame`,
   `encode_frame`, `encode_settings`, `SettingsIter`, `CLIENT_PREFACE`), plus
   `FrameSegments` vectored `IoSlice` framing and batch frame encode/decode APIs.
@@ -92,6 +92,7 @@ with `marbhttp-header-secure`.
     and leak-free rejected-stream handling.
 - **`webtransport`**: `draft-ietf-webtrans-http2` WebTransport over HTTP/2 session,
   stream (with closed/reset sub-stream reclamation), capsule, and flow-control state machine.
+- **`tokio_async` (opt-in `feature = "tokio-async"`)**: Async `tokio::io::{AsyncRead, AsyncWrite}` HTTP/2 transport driver (`TokioH2Driver`) and pooled client connection manager (`TokioH2ClientPool`).
 - **`h2c`**: Cleartext `h2c` prior-knowledge detection (`detect_cleartext_protocol`),
   `ByteSink`-generic `encode_base64url_no_pad_into` / `decode_base64url_no_pad` /
   `decode_base64url_no_pad_into` / `encode_http2_settings` /
@@ -174,6 +175,7 @@ Integration suites live in `tests/suite/api_gaps.rs`, `tests/suite/capsule.rs`,
 `tests/suite/parity.rs`, `tests/suite/sched.rs`, `tests/suite/server_push.rs`,
 `tests/suite/webtransport.rs`, and `tests/suite/main.rs` (run
 `cargo test -p marbhttp-h2`,
+`cargo test -p marbhttp-h2 --features tokio-async`,
 `cargo test --no-default-features --features alloc -p marbhttp-h2`, and
 `cargo test --no-default-features -p marbhttp-h2`).
 
