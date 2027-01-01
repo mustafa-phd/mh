@@ -15,14 +15,13 @@ const MAX_LL_LOG: u8 = 9;
 const MAX_OF_LOG: u8 = 8;
 const MAX_ML_LOG: u8 = 9;
 const MAX_WEIGHT_FSE_LOG: u8 = 6;
-static LL_BASE: super::Aligned64<[u32; 36]> = super::Aligned64([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536]);
-static LL_BITS: super::Aligned64<[u8; 36]> = super::Aligned64([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
-static ML_BASE: super::Aligned64<[u32; 53]> = super::Aligned64([
+static LL_BASE: Aligned64<[u32; 36]> = Aligned64([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536]);
+static LL_BITS: Aligned64<[u8; 36]> = Aligned64([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+static ML_BASE: Aligned64<[u32; 53]> = Aligned64([
     3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 131, 259, 515, 1027, 2051, 4099, 8195, 16387,
     32771, 65539,
 ]);
-static ML_BITS: super::Aligned64<[u8; 53]> =
-    super::Aligned64([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+static ML_BITS: Aligned64<[u8; 53]> = Aligned64([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
 const PREDEF_LL_DIST: [i16; 36] = [4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1];
 const PREDEF_ML_DIST: [i16; 53] = [1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1];
 const PREDEF_OF_DIST: [i16; 29] = [1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1];
@@ -2300,9 +2299,9 @@ const fn build_fse_enc<const SYMS: usize, const SIZE: usize>(accuracy_log: u8, d
     }
     FseEncTable { states, syms }
 }
-static PREDEF_LL_ENC: FseEncTable<36, 64> = build_fse_enc::<36, 64>(6, &PREDEF_LL_TABLE);
-static PREDEF_OF_ENC: FseEncTable<29, 32> = build_fse_enc::<29, 32>(5, &PREDEF_OF_TABLE);
-static PREDEF_ML_ENC: FseEncTable<53, 64> = build_fse_enc::<53, 64>(6, &PREDEF_ML_TABLE);
+static PREDEF_LL_ENC: Aligned64<FseEncTable<36, 64>> = Aligned64(build_fse_enc::<36, 64>(6, &PREDEF_LL_TABLE));
+static PREDEF_OF_ENC: Aligned64<FseEncTable<29, 32>> = Aligned64(build_fse_enc::<29, 32>(5, &PREDEF_OF_TABLE));
+static PREDEF_ML_ENC: Aligned64<FseEncTable<53, 64>> = Aligned64(build_fse_enc::<53, 64>(6, &PREDEF_ML_TABLE));
 #[inline(always)]
 fn fse_init_state<const SYMS: usize, const SIZE: usize>(enc: &FseEncTable<SYMS, SIZE>, sym: u8) -> usize {
     usize::from(enc.states[usize::from(enc.syms[usize::from(sym)].base_offset)])
@@ -3377,8 +3376,8 @@ impl ZstdEncInner {
             seqs,
             out,
             |s| (encode_ll(s.ll as usize), encode_ml(s.ml as usize), encode_of(s.offset_val)),
-            |ll_c, ml_c, of_c| ((fse_init_state(&PREDEF_LL_ENC, ll_c), 6), (fse_init_state(&PREDEF_ML_ENC, ml_c), 6), (fse_init_state(&PREDEF_OF_ENC, of_c), 5)),
-            |(ll_c, ml_c, of_c), (ll_st, ml_st, of_st)| (fse_prev_state(&PREDEF_LL_ENC, ll_c, ll_st), fse_prev_state(&PREDEF_ML_ENC, ml_c, ml_st), fse_prev_state(&PREDEF_OF_ENC, of_c, of_st)),
+            |ll_c, ml_c, of_c| ((fse_init_state(&PREDEF_LL_ENC.0, ll_c), 6), (fse_init_state(&PREDEF_ML_ENC.0, ml_c), 6), (fse_init_state(&PREDEF_OF_ENC.0, of_c), 5)),
+            |(ll_c, ml_c, of_c), (ll_st, ml_st, of_st)| (fse_prev_state(&PREDEF_LL_ENC.0, ll_c, ll_st), fse_prev_state(&PREDEF_ML_ENC.0, ml_c, ml_st), fse_prev_state(&PREDEF_OF_ENC.0, of_c, of_st)),
         );
     }
     #[inline(always)]
@@ -3396,6 +3395,18 @@ impl ZstdEncInner {
     #[inline]
     fn emit_compressed_block_fast<W: super::BitOut>(literals: &[u8], seqs: &[ZstdSeq], out: &mut W) {
         Self::emit_raw_or_rle_literals(literals, out);
+        Self::emit_sequences_predefined(seqs, out);
+    }
+    #[inline]
+    fn emit_compressed_block_predef<W: super::BitOut>(literals: &[u8], seqs: &[ZstdSeq], level: super::CompressionLevel, huff_tmp: &mut Vec<u8>, out: &mut W) {
+        if literals.len() >= level.zstd_huff_min_literals()
+            && Self::is_all_same(literals).is_none()
+            && let Some(hdr_start) = try_build_huff_literals(literals, huff_tmp)
+        {
+            out.push_slice(&huff_tmp[hdr_start..]);
+        } else {
+            Self::emit_raw_or_rle_literals(literals, out);
+        }
         Self::emit_sequences_predefined(seqs, out);
     }
     #[inline(never)]
@@ -3454,9 +3465,9 @@ impl ZstdEncInner {
             Some(e) => (e.ll.as_ref(), e.of.as_ref(), e.ml.as_ref()),
             None => (None, None, None),
         };
-        let ll_mode = select_seq_fse_mode(&ll_freqs, n_seq, &PREDEF_LL_ENC, 6, try_adaptive, prev_ll, huff_tmp);
-        let of_mode = select_seq_fse_mode(&of_freqs, n_seq, &PREDEF_OF_ENC, 5, try_adaptive, prev_of, huff_tmp);
-        let ml_mode = select_seq_fse_mode(&ml_freqs, n_seq, &PREDEF_ML_ENC, 6, try_adaptive, prev_ml, huff_tmp);
+        let ll_mode = select_seq_fse_mode(&ll_freqs, n_seq, &PREDEF_LL_ENC.0, 6, try_adaptive, prev_ll, huff_tmp);
+        let of_mode = select_seq_fse_mode(&of_freqs, n_seq, &PREDEF_OF_ENC.0, 5, try_adaptive, prev_of, huff_tmp);
+        let ml_mode = select_seq_fse_mode(&ml_freqs, n_seq, &PREDEF_ML_ENC.0, 6, try_adaptive, prev_ml, huff_tmp);
         let modes_byte = (ll_mode.mode_bits() << 6) | (of_mode.mode_bits() << 4) | (ml_mode.mode_bits() << 2);
         out.push(modes_byte);
         out.extend_from_slice(huff_tmp);
@@ -3726,15 +3737,7 @@ impl ZstdEncoder {
             let max_comp = literals.len() + seqs.len() * 10 + 16;
             if output.len() - (p + 3) >= max_comp + checksum_len {
                 let mut direct = super::SliceOut::<false>::new(&mut output[p + 3..]);
-                if literals.len() >= level.zstd_huff_min_literals()
-                    && ZstdEncInner::is_all_same(literals).is_none()
-                    && let Some(hdr_start) = try_build_huff_literals(literals, &mut inner.huff_tmp)
-                {
-                    super::BitOut::push_slice(&mut direct, &inner.huff_tmp[hdr_start..]);
-                    ZstdEncInner::emit_sequences_predefined(seqs, &mut direct);
-                } else {
-                    ZstdEncInner::emit_compressed_block_fast(literals, seqs, &mut direct);
-                }
+                ZstdEncInner::emit_compressed_block_predef(literals, seqs, level, &mut inner.huff_tmp, &mut direct);
                 let comp_len = direct.pos;
                 if comp_len < input.len() {
                     output[p..p + 3].copy_from_slice(&block_hdr(1, 2, comp_len)[..3]);
