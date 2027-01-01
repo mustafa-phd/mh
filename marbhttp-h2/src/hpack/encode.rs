@@ -30,7 +30,10 @@ type PendingDynInsert = (Option<usize>, Option<usize>, u8);
 type MissFp = (bool, u32);
 type EncodeCoreOut = (bool, Option<PendingDynInsert>, Option<MissFp>, usize, u8);
 
-def_methods! { @raw #[inline(always)] fn push_slot_wire_fast(ec: &EncCache, sec: &EncSecSlot, len: usize, out: &mut Vec<u8>) => { out.extend_from_slice(&ec.slot_wire(sec)[..len]); } }
+#[inline(always)]
+fn push_slot_wire_fast(ec: &EncCache, sec: &EncSecSlot, len: usize, out: &mut Vec<u8>) {
+    out.extend_from_slice(&ec.slot_wire(sec)[..len]);
+}
 
 #[inline(never)]
 fn encode_str_hpack_vec_fast(input: &[u8], use_huffman: bool, out: &mut Vec<u8>) {
@@ -52,10 +55,17 @@ fn encode_str_hpack_vec_fast(input: &[u8], use_huffman: bool, out: &mut Vec<u8>)
     }
 }
 
-def_methods! {
-    @raw #[inline(always)] const fn tail_val_bloom(he: u64) -> u64 => { (1u64 << ((he >> 58) as u32)) | (1u64 << (((he >> 52) & 63) as u32)) }
-    @raw #[inline(always)] fn tx_name_bit(seed: u64, name: &[u8]) -> u64 => { 1u64 << ((hash_bytes_wy::<false>(name, seed) >> 58) as u32) }
-    @raw #[inline(always)] fn mix_kv_sig(h: u64, k: &[u8], v: &[u8]) -> u64 => { hash_bytes_wy::<false>(v, hash_bytes_wy::<false>(k, h ^ ((k.len() as u64) << 32) ^ (v.len() as u64))) }
+#[inline(always)]
+const fn tail_val_bloom(he: u64) -> u64 {
+    (1u64 << ((he >> 58) as u32)) | (1u64 << (((he >> 52) & 63) as u32))
+}
+#[inline(always)]
+fn tx_name_bit(seed: u64, name: &[u8]) -> u64 {
+    1u64 << ((hash_bytes_wy::<false>(name, seed) >> 58) as u32)
+}
+#[inline(always)]
+fn mix_kv_sig(h: u64, k: &[u8], v: &[u8]) -> u64 {
+    hash_bytes_wy::<false>(v, hash_bytes_wy::<false>(k, h ^ ((k.len() as u64) << 32) ^ (v.len() as u64)))
 }
 
 #[inline]
@@ -74,7 +84,10 @@ fn pairs_sigs(headers: &[(&[u8], &[u8])], flags: u8, seed: u64) -> (u64, u64) {
     (exact, if n >= 2 { admit } else { exact })
 }
 
-def_methods! { @raw #[inline(always)] fn first_custom_upper(name: &[u8], known: Option<KnownHeader>, all_lower: bool) -> Option<usize> => { (known.is_none() && !all_lower && has_ascii_upper(name)).then(|| name.iter().position(u8::is_ascii_uppercase)).flatten() } }
+#[inline(always)]
+fn first_custom_upper(name: &[u8], known: Option<KnownHeader>, all_lower: bool) -> Option<usize> {
+    (known.is_none() && !all_lower && has_ascii_upper(name)).then(|| name.iter().position(u8::is_ascii_uppercase)).flatten()
+}
 
 #[inline(always)]
 fn for_each_outbound_header<'a, E>(headers: OutboundHeaders<'a>, mut f: impl FnMut(&'a [u8], &'a [u8], IndexingMode, Option<usize>) -> Result<(), E>) -> Result<(), E> {
@@ -174,10 +187,17 @@ struct EncCache {
 }
 
 impl EncCache {
-    def_methods! {
-        @raw fn new() -> Self => { Self { mru_slot: 0, arena: Lru4SectionArena::new(), recent_exact: [0; CACHE_RECENT_LEN] } }
-        @raw #[inline(always)] fn slot_buf(&self, sec: &EncSecSlot) -> &[u8] => { &self.arena.buf[sec.buf_off as usize..sec.buf_off as usize + sec.buf_len as usize] }
-        @raw #[inline(always)] fn slot_wire(&self, sec: &EncSecSlot) -> &[u8] => { let off = sec.buf_off as usize + sec.wire_off as usize; &self.arena.buf[off..off + sec.wire_len as usize] }
+    fn new() -> Self {
+        Self { mru_slot: 0, arena: Lru4SectionArena::new(), recent_exact: [0; CACHE_RECENT_LEN] }
+    }
+    #[inline(always)]
+    fn slot_buf(&self, sec: &EncSecSlot) -> &[u8] {
+        &self.arena.buf[sec.buf_off as usize..sec.buf_off as usize + sec.buf_len as usize]
+    }
+    #[inline(always)]
+    fn slot_wire(&self, sec: &EncSecSlot) -> &[u8] {
+        let off = sec.buf_off as usize + sec.wire_off as usize;
+        &self.arena.buf[off..off + sec.wire_len as usize]
     }
 
     #[inline]
@@ -198,7 +218,14 @@ impl EncCache {
         None
     }
 
-    def_methods! { fn clear(&mut self, reset_meta: bool) => { self.arena.clear_all(reset_meta); if reset_meta { self.mru_slot = 0; self.recent_exact.fill(0); } } }
+    #[inline]
+    fn clear(&mut self, reset_meta: bool) {
+        self.arena.clear_all(reset_meta);
+        if reset_meta {
+            self.mru_slot = 0;
+            self.recent_exact.fill(0);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -222,7 +249,14 @@ struct TxPending<'a> {
 }
 
 impl<'a> TxPending<'a> {
-    def_methods! { @raw #[inline(always)] fn name_bytes<'b>(&'b self, owned: &'b [u8]) -> &'b [u8] => { if self.owned_off == u32::MAX { self.name } else { &owned[self.owned_off as usize..(self.owned_off + self.owned_len) as usize] } } }
+    #[inline(always)]
+    fn name_bytes<'b>(&'b self, owned: &'b [u8]) -> &'b [u8] {
+        if self.owned_off == u32::MAX {
+            self.name
+        } else {
+            &owned[self.owned_off as usize..(self.owned_off + self.owned_len) as usize]
+        }
+    }
 }
 
 pub(crate) struct TxPendingLog<'a> {
@@ -238,7 +272,10 @@ pub(crate) struct TxPendingLog<'a> {
 }
 
 impl<'a> TxPendingLog<'a> {
-    def_methods! { fn new(dyn_size: usize, hash_seed: u64) -> Self => { Self { entries: Vec::new(), owned_names: Vec::new(), live_start: 0, virt_size: dyn_size, virt_dropped: 0, name_bloom: 0, hash_seed, cleared_real: false, pending_miss_fp: [None; 2] } } }
+    #[inline]
+    fn new(dyn_size: usize, hash_seed: u64) -> Self {
+        Self { entries: Vec::new(), owned_names: Vec::new(), live_start: 0, virt_size: dyn_size, virt_dropped: 0, name_bloom: 0, hash_seed, cleared_real: false, pending_miss_fp: [None; 2] }
+    }
 
     #[inline]
     fn find_entry(&self, name: &[u8], value: Option<&[u8]>) -> Option<usize> {
@@ -348,7 +385,13 @@ impl HpackEncoder {
         }
     }
 
-    def_methods! { "Creates a new HPACK encoder with an explicit `no_std` CSPRNG hash seed for HashDoS resistance parity with [`marbhttp_header_secure::HeaderMap::with_seed`]." => pub const fn with_seed(max_table_size: usize, seed: u64) -> Self => { let mut s = Self::new(max_table_size); s.hash_seed = seed | 1; s } }
+    /// Creates a new HPACK encoder with an explicit `no_std` CSPRNG hash seed for HashDoS resistance parity with [`marbhttp_header_secure::HeaderMap::with_seed`].
+    #[inline]
+    pub const fn with_seed(max_table_size: usize, seed: u64) -> Self {
+        let mut s = Self::new(max_table_size);
+        s.hash_seed = seed | 1;
+        s
+    }
 
     #[inline]
     fn sync_fast_flags(&mut self) {
@@ -363,7 +406,13 @@ impl HpackEncoder {
         };
     }
 
-    def_methods! { @raw #[inline(always)] fn seed(&mut self) -> u64 => { if self.hash_seed == 0 { self.hash_seed = next_seed64(); } self.hash_seed } }
+    #[inline(always)]
+    fn seed(&mut self) -> u64 {
+        if self.hash_seed == 0 {
+            self.hash_seed = next_seed64();
+        }
+        self.hash_seed
+    }
 
     /// Enables or disables automatic Huffman encoding of string literals.
     #[inline]
@@ -379,7 +428,12 @@ impl HpackEncoder {
         }
     }
 
-    def_methods! { @raw "Updates the encoder's dynamic table maximum size and queues RFC 7541 §4.2 size update(s) for the next block." => pub fn set_max_table_size(&mut self, new_max: usize) => { if new_max != self.dynamic.max_size() || new_max < self.announced_size || self.pending_min_size.is_some() { self.queue_size_update(new_max); } } }
+    /// Updates the encoder's dynamic table maximum size and queues RFC 7541 §4.2 size update(s) for the next block.
+    pub fn set_max_table_size(&mut self, new_max: usize) {
+        if new_max != self.dynamic.max_size() || new_max < self.announced_size || self.pending_min_size.is_some() {
+            self.queue_size_update(new_max);
+        }
+    }
 
     #[cold]
     #[inline(never)]
@@ -407,7 +461,13 @@ impl HpackEncoder {
         (self.pending_min_size, self.pending_final_size, self.fast_flags) = (Some(self.pending_min_size.map_or(new_max, |m| m.min(new_max))), Some(new_max), 3);
     }
 
-    def_methods! { pub(crate) fn commit_pending_size_updates(&mut self) => { if let Some(m) = self.pending_min_size.take() { self.announced_size = self.pending_final_size.take().unwrap_or(m); self.sync_fast_flags(); } } }
+    #[inline]
+    pub(crate) fn commit_pending_size_updates(&mut self) {
+        if let Some(m) = self.pending_min_size.take() {
+            self.announced_size = self.pending_final_size.take().unwrap_or(m);
+            self.sync_fast_flags();
+        }
+    }
 
     #[inline(always)]
     fn enc_sec_check_tail<const NMIN: usize, const NMAX: usize, const VMAX: usize>(sec: &EncSecSlot, rest: &[u8], (lk, lv): (&[u8], &[u8]), (nl, vl, n): (usize, usize, usize)) -> EncHit {
@@ -1079,10 +1139,20 @@ impl HpackEncoder {
         Some(written)
     }
 
-    def_methods! {
-        "Encodes a single `(name, value)` header into `out` using an explicit [`IndexingMode`]." => pub fn encode_header_with_mode(&mut self, name: &[u8], value: &[u8], mode: IndexingMode, out: &mut Vec<u8>) => { self.encode_headers_with_modes(&[(name, value, mode)], out); }
-        "Encodes a slice of `(name, value, IndexingMode)` headers into `out`." => pub fn encode_headers_with_modes(&mut self, headers: &[(&[u8], &[u8], IndexingMode)], out: &mut Vec<u8>) => { let _ = self.encode_outbound_into_sink(OutboundHeaders::Modes(headers), out); }
-        "Encodes a single sensitive header as Never-Indexed (RFC 7541 §6.2.3), flushing any pending RFC 7541 §4.2 dynamic table size updates first." => pub fn encode_never_indexed(&mut self, name: &[u8], value: &[u8], out: &mut Vec<u8>) => { let _ = self.encode_outbound_into_sink(OutboundHeaders::Modes(&[(name, value, IndexingMode::NeverIndexed)]), out); }
+    /// Encodes a single `(name, value)` header into `out` using an explicit [`IndexingMode`].
+    #[inline]
+    pub fn encode_header_with_mode(&mut self, name: &[u8], value: &[u8], mode: IndexingMode, out: &mut Vec<u8>) {
+        self.encode_headers_with_modes(&[(name, value, mode)], out);
+    }
+    /// Encodes a slice of `(name, value, IndexingMode)` headers into `out`.
+    #[inline]
+    pub fn encode_headers_with_modes(&mut self, headers: &[(&[u8], &[u8], IndexingMode)], out: &mut Vec<u8>) {
+        let _ = self.encode_outbound_into_sink(OutboundHeaders::Modes(headers), out);
+    }
+    /// Encodes a single sensitive header as Never-Indexed (RFC 7541 §6.2.3), flushing any pending RFC 7541 §4.2 dynamic table size updates first.
+    #[inline]
+    pub fn encode_never_indexed(&mut self, name: &[u8], value: &[u8], out: &mut Vec<u8>) {
+        let _ = self.encode_outbound_into_sink(OutboundHeaders::Modes(&[(name, value, IndexingMode::NeverIndexed)]), out);
     }
 
     #[inline]
@@ -1128,7 +1198,16 @@ impl HpackEncoder {
         self.encode_into_sink_dyn(headers, &mut as_dyn_sink(out))
     }
 
-    def_methods! { @raw #[inline(never)] fn encode_into_sink_dyn(&mut self, headers: &[(&[u8], &[u8])], out: &mut dyn ByteSink) -> Result<usize, SinkOverflow> => { if self.pending_min_size.is_none() && let Some(wire) = self.find_cached_exact(headers) { out.try_extend_from_slice(wire)?; return Ok(wire.len()); } self.encode_outbound_into_sink(OutboundHeaders::Pairs(headers), out).map(|(n, _)| n) } }
+    #[inline(never)]
+    fn encode_into_sink_dyn(&mut self, headers: &[(&[u8], &[u8])], out: &mut dyn ByteSink) -> Result<usize, SinkOverflow> {
+        if self.pending_min_size.is_none()
+            && let Some(wire) = self.find_cached_exact(headers)
+        {
+            out.try_extend_from_slice(wire)?;
+            return Ok(wire.len());
+        }
+        self.encode_outbound_into_sink(OutboundHeaders::Pairs(headers), out).map(|(n, _)| n)
+    }
 
     /// Transactionally encodes a single `(name, value)` header into any [`ByteSink`] using an explicit [`IndexingMode`], returning bytes written.
     #[inline(always)]

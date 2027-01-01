@@ -14,7 +14,14 @@ pub use marbhttp_header_secure::webtransport::{
     ORIGIN_HEADER, PROTOCOL_WEBTRANSPORT, WT_AVAILABLE_PROTOCOLS_HEADER, WT_PROTOCOL_HEADER,
 };
 
-def_methods! { const fn map_wt_err(err: WtProtocolError) -> H3Error => { match err { WtProtocolError::BufferTooSmall => H3Error::BufferTooSmall, WtProtocolError::OriginRejected => H3Error::RequestRejected, _ => H3Error::InvalidHeaderValue, } } }
+#[inline]
+const fn map_wt_err(err: WtProtocolError) -> H3Error {
+    match err {
+        WtProtocolError::BufferTooSmall => H3Error::BufferTooSmall,
+        WtProtocolError::OriginRejected => H3Error::RequestRejected,
+        _ => H3Error::InvalidHeaderValue,
+    }
+}
 
 #[doc = "Transactionally encodes a non-empty list of WebTransport subprotocols as an RFC 9651 Structured Field List of Strings for the `WT-Available-Protocols` header."]
 #[inline]
@@ -34,7 +41,11 @@ pub fn parse_wt_available_protocols(header_value: &[u8]) -> Result<Vec<Vec<u8>>,
     wt::parse_wt_available_protocols(header_value).map_err(map_wt_err)
 }
 
-def_methods! { "Decodes a `WT-Protocol` RFC 9651 Structured Field String item, unescaping `\\\"` and `\\\\` and ignoring unknown item parameters.\n\nRejects non-string items and malformed SFV syntax with [`H3Error::InvalidHeaderValue`]." => pub fn decode_wt_protocol(header_value: &[u8]) -> Result<Vec<u8>, H3Error> => { wt::decode_wt_protocol(header_value).map_err(map_wt_err) } }
+#[doc = "Decodes a `WT-Protocol` RFC 9651 Structured Field String item, unescaping `\\\"` and `\\\\` and ignoring unknown item parameters.\n\nRejects non-string items and malformed SFV syntax with [`H3Error::InvalidHeaderValue`]."]
+#[inline]
+pub fn decode_wt_protocol(header_value: &[u8]) -> Result<Vec<u8>, H3Error> {
+    wt::decode_wt_protocol(header_value).map_err(map_wt_err)
+}
 
 #[doc = "Selects the first client-offered subprotocol in `offered_header` (`WT-Available-Protocols`) that appears in `supported`, preserving client preference order.\n\nValidates all members in `offered_header`, ignores unknown SFV item parameters, and returns `Ok(None)` when no offered subprotocol matches `supported`."]
 #[inline]

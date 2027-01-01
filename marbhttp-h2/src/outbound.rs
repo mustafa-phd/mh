@@ -22,9 +22,15 @@ pub(crate) struct OutboundPriority(u8);
 impl OutboundPriority {
     pub(crate) const EMPTY: Self = Self(0);
 
-    def_methods! {
-        @raw #[inline(always)] pub(crate) const fn is_empty(self) -> bool => { self.0 == 0 }
-        @raw #[inline(always)] pub(crate) const fn apply(self, base: StreamPriority) -> StreamPriority => { let urgency = if (self.0 & PRIO_HAS_URGENCY) != 0 { self.0 & 0x07 } else { base.urgency }; let incremental = if (self.0 & PRIO_HAS_INCREMENTAL) != 0 { (self.0 & PRIO_INCREMENTAL) != 0 } else { base.incremental }; StreamPriority::new(urgency, incremental) }
+    #[inline(always)]
+    pub(crate) const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+    #[inline(always)]
+    pub(crate) const fn apply(self, base: StreamPriority) -> StreamPriority {
+        let urgency = if (self.0 & PRIO_HAS_URGENCY) != 0 { self.0 & 0x07 } else { base.urgency };
+        let incremental = if (self.0 & PRIO_HAS_INCREMENTAL) != 0 { (self.0 & PRIO_INCREMENTAL) != 0 } else { base.incremental };
+        StreamPriority::new(urgency, incremental)
     }
 
     #[cold]
@@ -151,7 +157,11 @@ fn write_header_block_frames(stream_id: u32, block: &[u8], max_frame_size: u32, 
     })
 }
 
-def_methods! {
-    pub(crate) fn write_header_frames(stream_id: u32, end_stream: bool, block: &[u8], max_frame_size: u32, pad_len: u8, out: &mut dyn ByteSink) -> Result<usize, H2Error> => { write_header_block_frames(stream_id, block, max_frame_size, pad_len, 0, out, |header_block, end_headers| Frame::Headers { stream_id, end_stream, end_headers, priority: None, header_block, pad_len }) }
-    pub(crate) fn write_push_promise_frames(stream_id: u32, promised_stream_id: u32, block: &[u8], max_frame_size: u32, pad_len: u8, out: &mut dyn ByteSink) -> Result<usize, H2Error> => { write_header_block_frames(stream_id, block, max_frame_size, pad_len, 4, out, |header_block, end_headers| Frame::PushPromise { stream_id, end_headers, promised_stream_id, header_block, pad_len }) }
+#[inline]
+pub(crate) fn write_header_frames(stream_id: u32, end_stream: bool, block: &[u8], max_frame_size: u32, pad_len: u8, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
+    write_header_block_frames(stream_id, block, max_frame_size, pad_len, 0, out, |header_block, end_headers| Frame::Headers { stream_id, end_stream, end_headers, priority: None, header_block, pad_len })
+}
+#[inline]
+pub(crate) fn write_push_promise_frames(stream_id: u32, promised_stream_id: u32, block: &[u8], max_frame_size: u32, pad_len: u8, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
+    write_header_block_frames(stream_id, block, max_frame_size, pad_len, 4, out, |header_block, end_headers| Frame::PushPromise { stream_id, end_headers, promised_stream_id, header_block, pad_len })
 }

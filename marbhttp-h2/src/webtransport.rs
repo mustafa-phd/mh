@@ -46,9 +46,21 @@ pub use marbhttp_header_secure::webtransport::{
     CAPSULE_TYPE_WT_STREAM_DATA_BLOCKED, CAPSULE_TYPE_WT_STREAM_FIN, ORIGIN_HEADER, PROTOCOL_WEBTRANSPORT, WT_AVAILABLE_PROTOCOLS_HEADER, WT_CLOSE_MESSAGE_MAX_LEN, WT_MAX_STREAMS_LIMIT, WT_PROTOCOL_HEADER,
 };
 
-def_methods! {
-    const fn map_wt_err(err: WtProtocolError) -> H2Error => { match err { WtProtocolError::BufferTooSmall => H2Error::BufferTooSmall, WtProtocolError::OriginRejected => H2Error::StreamProtocolError, _ => H2Error::InvalidHeaderValue, } }
-    const fn map_varint_err(err: VarIntError) -> H2Error => { if matches!(err, VarIntError::BufferTooSmall) { H2Error::BufferTooSmall } else { H2Error::CapsuleError } }
+#[inline]
+const fn map_wt_err(err: WtProtocolError) -> H2Error {
+    match err {
+        WtProtocolError::BufferTooSmall => H2Error::BufferTooSmall,
+        WtProtocolError::OriginRejected => H2Error::StreamProtocolError,
+        _ => H2Error::InvalidHeaderValue,
+    }
+}
+#[inline]
+const fn map_varint_err(err: VarIntError) -> H2Error {
+    if matches!(err, VarIntError::BufferTooSmall) {
+        H2Error::BufferTooSmall
+    } else {
+        H2Error::CapsuleError
+    }
 }
 
 /// Transactionally encodes a non-empty list of WebTransport subprotocols as an RFC 9651 Structured Field List of Strings for `WT-Available-Protocols`.
@@ -63,10 +75,20 @@ pub fn encode_wt_protocol<S: ByteSink + ?Sized>(protocol: &[u8], out: &mut S) ->
     wt::encode_wt_protocol(protocol, out).map_err(map_wt_err)
 }
 
-def_methods! {
-    "Parses a `WT-Available-Protocols` RFC 9651 Structured Field List of Strings, unescaping `\\\"` and `\\\\` and ignoring unknown item parameters." => pub fn parse_wt_available_protocols(header_value: &[u8]) -> Result<Vec<Vec<u8>>, H2Error> => { wt::parse_wt_available_protocols(header_value).map_err(map_wt_err) }
-    "Decodes a `WT-Protocol` RFC 9651 Structured Field String item, unescaping `\\\"` and `\\\\` and ignoring unknown item parameters." => pub fn decode_wt_protocol(header_value: &[u8]) -> Result<Vec<u8>, H2Error> => { wt::decode_wt_protocol(header_value).map_err(map_wt_err) }
-    "Selects the first client-offered subprotocol in `offered_header` (`WT-Available-Protocols`) that appears in `supported`, preserving client preference order." => pub fn negotiate_wt_protocol<'a>(offered_header: &[u8], supported: &[&'a [u8]]) -> Result<Option<&'a [u8]>, H2Error> => { wt::negotiate_wt_protocol(offered_header, supported).map_err(map_wt_err) }
+#[doc = "Parses a `WT-Available-Protocols` RFC 9651 Structured Field List of Strings, unescaping `\\\"` and `\\\\` and ignoring unknown item parameters."]
+#[inline]
+pub fn parse_wt_available_protocols(header_value: &[u8]) -> Result<Vec<Vec<u8>>, H2Error> {
+    wt::parse_wt_available_protocols(header_value).map_err(map_wt_err)
+}
+#[doc = "Decodes a `WT-Protocol` RFC 9651 Structured Field String item, unescaping `\\\"` and `\\\\` and ignoring unknown item parameters."]
+#[inline]
+pub fn decode_wt_protocol(header_value: &[u8]) -> Result<Vec<u8>, H2Error> {
+    wt::decode_wt_protocol(header_value).map_err(map_wt_err)
+}
+/// Selects the first client-offered subprotocol in `offered_header` (`WT-Available-Protocols`) that appears in `supported`, preserving client preference order.
+#[inline]
+pub fn negotiate_wt_protocol<'a>(offered_header: &[u8], supported: &[&'a [u8]]) -> Result<Option<&'a [u8]>, H2Error> {
+    wt::negotiate_wt_protocol(offered_header, supported).map_err(map_wt_err)
 }
 
 #[inline]
@@ -157,12 +179,33 @@ impl WtCapsule<'_> {
     }
 }
 
-def_methods! {
-    fn decode_single_varint_exact(buf: &[u8]) -> Result<u64, H2Error> => { let (v, n) = decode_varint(buf).map_err(map_varint_err)?; ensure!(n == buf.len(), H2Error::CapsuleError); Ok(v) }
-    fn decode_pair_varint_exact(buf: &[u8]) -> Result<(u64, u64), H2Error> => { let (v0, n0) = decode_varint(buf).map_err(map_varint_err)?; let (v1, n1) = decode_varint(&buf[n0..]).map_err(map_varint_err)?; ensure!(n0 + n1 == buf.len(), H2Error::CapsuleError); Ok((v0, v1)) }
-    fn decode_stream_limit_exact(buf: &[u8]) -> Result<u64, H2Error> => { let max_streams = decode_single_varint_exact(buf)?; ensure!(max_streams <= WT_MAX_STREAMS_LIMIT, H2Error::CapsuleError); Ok(max_streams) }
-    fn validate_close_message(message: &[u8]) -> Result<(), H2Error> => { ensure!(message.len() <= WT_CLOSE_MESSAGE_MAX_LEN && core::str::from_utf8(message).is_ok(), H2Error::CapsuleError); Ok(()) }
-    @raw "Decodes a typed [`WtCapsule`] from a generic RFC 9297 [`Capsule`]." => pub fn decode_wt_capsule<'a>(capsule: &Capsule<'a>) -> Result<WtCapsule<'a>, H2Error> => { decode_wt_capsule_parts(capsule.capsule_type(), capsule.payload()) }
+#[inline]
+fn decode_single_varint_exact(buf: &[u8]) -> Result<u64, H2Error> {
+    let (v, n) = decode_varint(buf).map_err(map_varint_err)?;
+    ensure!(n == buf.len(), H2Error::CapsuleError);
+    Ok(v)
+}
+#[inline]
+fn decode_pair_varint_exact(buf: &[u8]) -> Result<(u64, u64), H2Error> {
+    let (v0, n0) = decode_varint(buf).map_err(map_varint_err)?;
+    let (v1, n1) = decode_varint(&buf[n0..]).map_err(map_varint_err)?;
+    ensure!(n0 + n1 == buf.len(), H2Error::CapsuleError);
+    Ok((v0, v1))
+}
+#[inline]
+fn decode_stream_limit_exact(buf: &[u8]) -> Result<u64, H2Error> {
+    let max_streams = decode_single_varint_exact(buf)?;
+    ensure!(max_streams <= WT_MAX_STREAMS_LIMIT, H2Error::CapsuleError);
+    Ok(max_streams)
+}
+#[inline]
+fn validate_close_message(message: &[u8]) -> Result<(), H2Error> {
+    ensure!(message.len() <= WT_CLOSE_MESSAGE_MAX_LEN && core::str::from_utf8(message).is_ok(), H2Error::CapsuleError);
+    Ok(())
+}
+/// Decodes a typed [`WtCapsule`] from a generic RFC 9297 [`Capsule`].
+pub fn decode_wt_capsule<'a>(capsule: &Capsule<'a>) -> Result<WtCapsule<'a>, H2Error> {
+    decode_wt_capsule_parts(capsule.capsule_type(), capsule.payload())
 }
 
 #[inline]
@@ -221,9 +264,18 @@ fn write_capsule_with_prefix(capsule_type: u64, prefix: &[u8], body: &[u8], out:
     })
 }
 
-def_methods! {
-    fn write_varint1(ty: u64, v0: u64, body: &[u8], out: &mut dyn ByteSink) -> Result<usize, H2Error> => { let mut pre = [0u8; 8]; let n = encode_varint(v0, &mut pre).map_err(map_varint_err)?; write_capsule_with_prefix(ty, &pre[..n], body, out) }
-    fn write_varint2(ty: u64, v0: u64, v1: u64, out: &mut dyn ByteSink) -> Result<usize, H2Error> => { let mut pre = [0u8; 16]; let n0 = encode_varint(v0, &mut pre).map_err(map_varint_err)?; let n1 = encode_varint(v1, &mut pre[n0..]).map_err(map_varint_err)?; write_capsule_with_prefix(ty, &pre[..n0 + n1], &[], out) }
+#[inline]
+fn write_varint1(ty: u64, v0: u64, body: &[u8], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
+    let mut pre = [0u8; 8];
+    let n = encode_varint(v0, &mut pre).map_err(map_varint_err)?;
+    write_capsule_with_prefix(ty, &pre[..n], body, out)
+}
+#[inline]
+fn write_varint2(ty: u64, v0: u64, v1: u64, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
+    let mut pre = [0u8; 16];
+    let n0 = encode_varint(v0, &mut pre).map_err(map_varint_err)?;
+    let n1 = encode_varint(v1, &mut pre[n0..]).map_err(map_varint_err)?;
+    write_capsule_with_prefix(ty, &pre[..n0 + n1], &[], out)
 }
 
 #[inline(never)]
@@ -276,10 +328,24 @@ doc_enum! {
     }
 }
 
-def_methods! {
-    @raw #[inline(always)] "Returns `true` if `stream_id` is client-initiated (`(stream_id & 1) == 0`)." => pub const fn wt_stream_is_client(stream_id: u64) -> bool => { (stream_id & 1) == 0 }
-    @raw #[inline(always)] "Returns `true` if `stream_id` is bidirectional (`(stream_id & 2) == 0`)." => pub const fn wt_stream_is_bidi(stream_id: u64) -> bool => { (stream_id & 2) == 0 }
-    @raw #[inline(always)] "Returns the [`WebTransportStreamDir`] of `stream_id`." => pub const fn wt_stream_dir(stream_id: u64) -> WebTransportStreamDir => { if wt_stream_is_bidi(stream_id) { WebTransportStreamDir::Bidi } else { WebTransportStreamDir::Uni } }
+/// Returns `true` if `stream_id` is client-initiated (`(stream_id & 1) == 0`).
+#[inline(always)]
+pub const fn wt_stream_is_client(stream_id: u64) -> bool {
+    (stream_id & 1) == 0
+}
+/// Returns `true` if `stream_id` is bidirectional (`(stream_id & 2) == 0`).
+#[inline(always)]
+pub const fn wt_stream_is_bidi(stream_id: u64) -> bool {
+    (stream_id & 2) == 0
+}
+/// Returns the [`WebTransportStreamDir`] of `stream_id`.
+#[inline(always)]
+pub const fn wt_stream_dir(stream_id: u64) -> WebTransportStreamDir {
+    if wt_stream_is_bidi(stream_id) {
+        WebTransportStreamDir::Bidi
+    } else {
+        WebTransportStreamDir::Uni
+    }
 }
 
 macro_rules! define_wt_config {
@@ -330,13 +396,25 @@ struct WtStreamEntry {
 }
 
 impl WtStreamEntry {
-    def_methods! { @raw #[inline(always)] const fn is_closed(self) -> bool => { (self.recv_fin || self.recv_reset.is_some()) && (self.send_fin || self.send_stopped.is_some()) } }
+    #[inline(always)]
+    const fn is_closed(self) -> bool {
+        (self.recv_fin || self.recv_reset.is_some()) && (self.send_fin || self.send_stopped.is_some())
+    }
 }
 
-def_methods! {
-    @raw #[inline(always)] const fn dir_idx(dir: WebTransportStreamDir) -> usize => { matches!(dir, WebTransportStreamDir::Uni) as usize }
-    @raw #[inline(always)] const fn sid_dir_idx(stream_id: u64) -> usize => { ((stream_id >> 1) & 1) as usize }
-    @raw #[inline(always)] fn advance_flow_counter(cur: u64, add: u64, limit: u64, err: H2Error) -> Result<u64, H2Error> => { let next = cur.checked_add(add).ok_or(err)?; ensure!(next <= limit, err); Ok(next) }
+#[inline(always)]
+const fn dir_idx(dir: WebTransportStreamDir) -> usize {
+    matches!(dir, WebTransportStreamDir::Uni) as usize
+}
+#[inline(always)]
+const fn sid_dir_idx(stream_id: u64) -> usize {
+    ((stream_id >> 1) & 1) as usize
+}
+#[inline(always)]
+fn advance_flow_counter(cur: u64, add: u64, limit: u64, err: H2Error) -> Result<u64, H2Error> {
+    let next = cur.checked_add(add).ok_or(err)?;
+    ensure!(next <= limit, err);
+    Ok(next)
 }
 
 /// Bounded, `#![no_std]` + `alloc` WebTransport-over-HTTP/2 session state machine with stream multiplexing,
@@ -360,7 +438,10 @@ pub struct WebTransportSession {
 }
 
 impl WebTransportSession {
-    def_methods! { @raw "Creates a new WebTransport-over-HTTP/2 session for `role` with `config`." => pub fn new(role: H2Role, config: WebTransportConfig) -> Self => { Self::with_seed(role, config, 0) } }
+    /// Creates a new WebTransport-over-HTTP/2 session for `role` with `config`.
+    pub fn new(role: H2Role, config: WebTransportConfig) -> Self {
+        Self::with_seed(role, config, 0)
+    }
 
     /// Creates a new WebTransport-over-HTTP/2 session with an explicit hash seed for deterministic testing.
     pub fn with_seed(role: H2Role, config: WebTransportConfig, seed: u64) -> Self {
@@ -399,10 +480,17 @@ impl WebTransportSession {
         #[inline] stream_send_window(&self, stream_id: u64) -> Option<(u64, u64)> => self.streams.get(stream_id).map(|e| (e.send_bytes, e.send_max_data)), "Returns `(sent_bytes, send_max_data)` for `stream_id`, if tracked.";
     }
 
-    def_methods! {
-        @raw #[inline(always)] const fn is_local_stream(&self, stream_id: u64) -> bool => { wt_stream_is_client(stream_id) == matches!(self.role, H2Role::Client) }
-        @raw #[inline(always)] const fn can_receive_on(&self, stream_id: u64) -> bool => { wt_stream_is_bidi(stream_id) || !self.is_local_stream(stream_id) }
-        @raw #[inline(always)] const fn can_send_on(&self, stream_id: u64) -> bool => { wt_stream_is_bidi(stream_id) || self.is_local_stream(stream_id) }
+    #[inline(always)]
+    const fn is_local_stream(&self, stream_id: u64) -> bool {
+        wt_stream_is_client(stream_id) == matches!(self.role, H2Role::Client)
+    }
+    #[inline(always)]
+    const fn can_receive_on(&self, stream_id: u64) -> bool {
+        wt_stream_is_bidi(stream_id) || !self.is_local_stream(stream_id)
+    }
+    #[inline(always)]
+    const fn can_send_on(&self, stream_id: u64) -> bool {
+        wt_stream_is_bidi(stream_id) || self.is_local_stream(stream_id)
     }
 
     #[inline]
@@ -422,9 +510,15 @@ impl WebTransportSession {
         }
     }
 
-    def_methods! {
-        @raw #[inline(always)] const fn ensure_open(&self) -> Result<(), H2Error> => { ensure!(!matches!(self.state, WebTransportSessionState::Closed), H2Error::CapsuleError); Ok(()) }
-        @raw #[inline(always)] const fn ensure_stream_dir(&self, stream_id: u64, allowed: bool) -> Result<(), H2Error> => { ensure!(stream_id <= MAX_VARINT && allowed, H2Error::StreamProtocolError); Ok(()) }
+    #[inline(always)]
+    const fn ensure_open(&self) -> Result<(), H2Error> {
+        ensure!(!matches!(self.state, WebTransportSessionState::Closed), H2Error::CapsuleError);
+        Ok(())
+    }
+    #[inline(always)]
+    const fn ensure_stream_dir(&self, stream_id: u64, allowed: bool) -> Result<(), H2Error> {
+        ensure!(stream_id <= MAX_VARINT && allowed, H2Error::StreamProtocolError);
+        Ok(())
     }
 
     #[inline]
@@ -439,7 +533,14 @@ impl WebTransportSession {
         Ok(())
     }
 
-    def_methods! { fn is_peer_stream_closed(&self, stream_id: u64) -> bool => { if self.is_local_stream(stream_id) { return false; } let (seq, di) = (stream_id >> 2, sid_dir_idx(stream_id)); seq < self.closed_peer_watermark[di] || self.closed_peer[di].get(seq).is_some() } }
+    #[inline]
+    fn is_peer_stream_closed(&self, stream_id: u64) -> bool {
+        if self.is_local_stream(stream_id) {
+            return false;
+        }
+        let (seq, di) = (stream_id >> 2, sid_dir_idx(stream_id));
+        seq < self.closed_peer_watermark[di] || self.closed_peer[di].get(seq).is_some()
+    }
 
     #[inline]
     fn mark_peer_stream_closed(&mut self, stream_id: u64) -> Result<(), H2Error> {
@@ -464,10 +565,32 @@ impl WebTransportSession {
         Ok(())
     }
 
-    def_methods! {
-        fn reclaim_if_closed(&mut self, stream_id: u64) -> Result<(), H2Error> => { if self.streams.get(stream_id).is_some_and(|e| e.is_closed()) { self.streams.remove(stream_id); self.mark_peer_stream_closed(stream_id)?; } Ok(()) }
-        fn close_session_state(&mut self, error_code: u32) => { self.state = WebTransportSessionState::Closed; self.close_error_code = Some(error_code); self.streams.clear(); self.closed_peer[0].clear(); self.closed_peer[1].clear(); }
-        fn update_tracked_stream(&mut self, stream_id: u64, reclaim: bool, f: impl FnOnce(&mut WtStreamEntry)) -> Result<(), H2Error> => { self.check_stream_id_bounds(stream_id)?; if let Some(entry) = self.streams.get_mut(stream_id) { f(entry); if reclaim { self.reclaim_if_closed(stream_id)?; } } Ok(()) }
+    #[inline]
+    fn reclaim_if_closed(&mut self, stream_id: u64) -> Result<(), H2Error> {
+        if self.streams.get(stream_id).is_some_and(|e| e.is_closed()) {
+            self.streams.remove(stream_id);
+            self.mark_peer_stream_closed(stream_id)?;
+        }
+        Ok(())
+    }
+    #[inline]
+    fn close_session_state(&mut self, error_code: u32) {
+        self.state = WebTransportSessionState::Closed;
+        self.close_error_code = Some(error_code);
+        self.streams.clear();
+        self.closed_peer[0].clear();
+        self.closed_peer[1].clear();
+    }
+    #[inline]
+    fn update_tracked_stream(&mut self, stream_id: u64, reclaim: bool, f: impl FnOnce(&mut WtStreamEntry)) -> Result<(), H2Error> {
+        self.check_stream_id_bounds(stream_id)?;
+        if let Some(entry) = self.streams.get_mut(stream_id) {
+            f(entry);
+            if reclaim {
+                self.reclaim_if_closed(stream_id)?;
+            }
+        }
+        Ok(())
     }
 
     /// Allocates and tracks a new locally-initiated WebTransport stream ID with the appropriate role parity.
