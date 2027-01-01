@@ -1498,6 +1498,127 @@ fn run_modern_rfc_conformance_suites(r: &mut ConformanceReport) {
             ("rfc9110_header_map_over_64b_mixed_case", long_hdr_ok, ">64B mixed-case header name case-insensitive lookup"),
         ],
     );
+
+    // 10e. Wave 124-G6 Deepened WPT/RFC negative & value checks.
+    let wpt_csd_neg_val = {
+        use marbhttp_header_secure::browser_sec::ClearSiteData;
+        let mut buf = [0u8; 32];
+        let mut sink = SliceSink::new(&mut buf);
+        ClearSiteData::parse(b"\"unknown,x\", \"cache\"") == Ok(ClearSiteData::CACHE)
+            && ClearSiteData::parse(b"\"*\", \"cache\"").is_ok_and(|c| c.contains(ClearSiteData::ALL) && c.encode(&mut sink).is_ok() && sink.as_slice() == b"\"*\"")
+            && ClearSiteData::parse(b"cache").is_err()
+            && ClearSiteData::parse(b"\"cache\",").is_err()
+            && ClearSiteData::parse(b"\"unterminated").is_err()
+    };
+    let wpt_fetch_meta_neg_val = {
+        use marbhttp_header_secure::browser_sec::{evaluate_fetch_metadata, FetchMetadataDecision, SecFetchDest, SecFetchMode, SecFetchSite, SecFetchUser};
+        SecFetchSite::parse(b"cross-site") == Ok(SecFetchSite::CrossSite)
+            && SecFetchSite::parse(b"invalid-site").is_err()
+            && SecFetchMode::parse(b"navigate") == Ok(SecFetchMode::Navigate)
+            && SecFetchMode::parse(b"bogus-mode").is_err()
+            && SecFetchDest::parse(b"document") == Ok(SecFetchDest::Document)
+            && SecFetchDest::parse(b"not a token").is_err()
+            && SecFetchUser::parse(b"?1").is_ok()
+            && SecFetchUser::parse(b"?0").is_err()
+            && evaluate_fetch_metadata(Some(SecFetchSite::CrossSite), Some(SecFetchMode::Navigate), Some(SecFetchDest::Document), true) == FetchMetadataDecision::Allow
+            && evaluate_fetch_metadata(Some(SecFetchSite::CrossSite), Some(SecFetchMode::Navigate), Some(SecFetchDest::Document), false) == FetchMetadataDecision::Reject
+            && evaluate_fetch_metadata(Some(SecFetchSite::CrossSite), Some(SecFetchMode::Cors), Some(SecFetchDest::Empty), true) == FetchMetadataDecision::Reject
+    };
+    let wpt_browser_sec_neg = {
+        use marbhttp_header_secure::browser_sec::{CrossOriginEmbedderPolicy, CrossOriginOpenerPolicy, CrossOriginResourcePolicy, OriginAgentCluster, PermissionsPolicy};
+        CrossOriginOpenerPolicy::parse(b"unsafe-invalid").is_err()
+            && CrossOriginEmbedderPolicy::parse(b"unsafe-none; BAD=1").is_err()
+            && CrossOriginResourcePolicy::parse(b"same-domain").is_err()
+            && OriginAgentCluster::parse(b"?2").is_err()
+            && OriginAgentCluster::parse(b"true").is_err()
+            && PermissionsPolicy::parse(b"camera=(").is_err()
+    };
+    let w3c_trace_neg_val = {
+        use marbhttp_header_secure::trace_context::{Traceparent, Tracestate};
+        let valid_tp = b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let mut tbuf = [0u8; 64];
+        let mut tsink = SliceSink::new(&mut tbuf);
+        Traceparent::parse(valid_tp).is_ok_and(|tp| tp.version == 0 && tp.is_sampled() && tp.encode(&mut tsink).is_ok() && tsink.as_slice() == valid_tp)
+            && Traceparent::parse(b"00-00000000000000000000000000000000-00f067aa0ba902b7-01").is_err()
+            && Traceparent::parse(b"00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01").is_err()
+            && Traceparent::parse(b"ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").is_err()
+            && Traceparent::parse(b"00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01").is_err()
+            && Tracestate::parse(b"rojo=00f067aa0ba902b7,congo=t61rcWkgMzE").is_ok()
+            && Tracestate::parse(b"=badval").is_err()
+    };
+    let w3c_server_timing_neg_val = {
+        use marbhttp_header_secure::server_timing::{parse_duration_micros, ServerTiming};
+        ServerTiming::parse(b"db;dur=53.2;desc=\"SQL\", cache;desc=\"Hit\"")
+            .is_ok_and(|st| st.get(b"db").is_some_and(|m| m.dur == Some(b"53.2".as_slice()) && m.desc == Some(b"SQL".as_slice())) && st.get(b"cache").is_some_and(|m| m.dur.is_none() && m.desc == Some(b"Hit".as_slice())))
+            && parse_duration_micros(b"53.2") == Some(53_200)
+            && parse_duration_micros(b"abc").is_none()
+            && ServerTiming::parse(b"").is_err()
+            && ServerTiming::parse(b"db;dur=not_a_num").is_err()
+    };
+    let wpt_csp_neg_val = {
+        use marbhttp_header_secure::csp::{ContentSecurityPolicy, CspDirective};
+        ContentSecurityPolicy::parse(b"default-src 'self'; script-src 'self' https://cdn.example.com; object-src 'none'")
+            .is_ok_and(|csp| csp.get(CspDirective::DefaultSrc).is_some() && csp.get(CspDirective::ScriptSrc).is_some() && csp.get(CspDirective::ObjectSrc).is_some())
+            && ContentSecurityPolicy::parse(b"default-src 'self'\r\nX-Injected: 1").is_err()
+            && ContentSecurityPolicy::parse(b"").is_err()
+    };
+    let rfc9842_dict_neg_val = {
+        use marbhttp_header_secure::compression_dict::{AvailableDictionary, DictionaryMatchPolicy, UseAsDictionary};
+        let mut hbuf = [0u8; 64];
+        let mut hsink = SliceSink::new(&mut hbuf);
+        let hash = [0x42u8; 32];
+        let uad_ok = UseAsDictionary::parse(b"match=\"/app/*.js\", match-dest=(\"script\"), id=\"v1\", type=raw").is_ok_and(|uad| {
+            let pol = DictionaryMatchPolicy::new();
+            pol.matches_request(&uad, b"https://example.com/dict", b"https://example.com/app/main.js", Some(b"script"))
+                && !pol.matches_request(&uad, b"https://example.com/dict", b"https://other.example/app/main.js", Some(b"script"))
+                && !pol.matches_request(&uad, b"https://example.com/dict", b"https://example.com/app/main.js", Some(b"style"))
+        });
+        let avail_ok = AvailableDictionary::encode_hash(&hash, &mut hsink).is_ok() && AvailableDictionary::parse(hsink.as_slice()).is_ok_and(|ad| ad.decode_hash() == Ok(hash));
+        uad_ok && avail_ok && UseAsDictionary::parse(b"id=\"missing-match\"").is_err() && AvailableDictionary::parse(b":AQID:").is_err()
+    };
+    let rfc9440_cert_chain_neg_val = {
+        use marbhttp_header_secure::client_cert::{encode_client_cert_chain, ClientCertChain};
+        let mut cbuf = [0u8; 128];
+        let mut csink = SliceSink::new(&mut cbuf);
+        let ders: [&[u8]; 2] = [b"\x30\x03\x01\x01\xff", b"\x30\x03\x02\x01\x00"];
+        encode_client_cert_chain(&ders, &mut csink).is_ok()
+            && ClientCertChain::parse(csink.as_slice()).is_ok_and(|ch| ch.iter().filter_map(Result::ok).count() == 2)
+            && ClientCertChain::parse(b"").is_err()
+            && ClientCertChain::parse(b"not-a-byte-seq").is_err()
+            && ClientCertChain::parse(b":invalid*b64:").is_err()
+    };
+    let rfc9421_sig_neg_val = {
+        use marbhttp_header_secure::http_sig::{parse_signature, SignatureInput};
+        SignatureInput::parse(b"sig1=(\"@method\" \"@path\");created=1700000000;alg=\"ed25519\"").is_ok()
+            && SignatureInput::parse(b"sig1=()").is_ok()
+            && SignatureInput::parse(b"BAD_UPPER=(\"@method\")").is_err()
+            && parse_signature(b"sig1=:AQIDBA==:").collect::<Result<Vec<_>, _>>().is_ok_and(|v| v.len() == 1)
+            && parse_signature(b"sig1=\"not-byteseq\"").collect::<Result<Vec<_>, _>>().is_err()
+    };
+    let wpt_cors_neg_val = {
+        use marbhttp_header_secure::cors::{parse_allow_credentials, parse_allow_origin, parse_origin, AccessControlAllowOrigin};
+        parse_origin(b"https://app.example.com:8443").is_ok()
+            && parse_origin(b"https://app.example.com/path").is_err()
+            && parse_origin(b"https://app.example.com?q=1").is_err()
+            && parse_allow_credentials(b"true") == Ok(true)
+            && parse_allow_credentials(b"false").is_err()
+            && parse_allow_origin(b"*") == Ok(AccessControlAllowOrigin::Any)
+    };
+    r.check_all(
+        "w3c_observability_browser_sec",
+        &[
+            ("wpt_clear_site_data_negative_and_value", wpt_csd_neg_val, "WPT Clear-Site-Data quoted-comma, wildcard & negative checks"),
+            ("wpt_fetch_metadata_negative_and_value", wpt_fetch_meta_neg_val, "WPT Fetch-Metadata invalid token, ?0 reject & policy checks"),
+            ("wpt_browser_sec_headers_negative", wpt_browser_sec_neg, "WPT COOP/COEP/CORP/OAC/Permissions-Policy negative checks"),
+            ("w3c_trace_context_negative_and_value", w3c_trace_neg_val, "W3C Trace-Context all-zero/0xff/uppercase reject & roundtrip"),
+            ("w3c_server_timing_negative_and_value", w3c_server_timing_neg_val, "W3C Server-Timing dur/desc value & invalid reject"),
+            ("wpt_csp_negative_and_value", wpt_csp_neg_val, "WPT CSP directive lookup & CRLF/empty reject"),
+            ("rfc9842_compression_dict_negative_and_value", rfc9842_dict_neg_val, "RFC 9842 Use-As-Dictionary/Available-Dictionary policy & negative checks"),
+            ("rfc9440_client_cert_chain_negative_and_value", rfc9440_cert_chain_neg_val, "RFC 9440 Client-Cert-Chain DER roundtrip & malformed reject"),
+            ("rfc9421_http_sig_negative_and_value", rfc9421_sig_neg_val, "RFC 9421 Signature-Input/Signature value & malformed reject"),
+            ("wpt_cors_negative_and_value", wpt_cors_neg_val, "WPT CORS Origin/ACAC/ACAO value & negative checks"),
+        ],
+    );
 }
 
 fn run_loopback_tcp_conformance(r: &mut ConformanceReport) {

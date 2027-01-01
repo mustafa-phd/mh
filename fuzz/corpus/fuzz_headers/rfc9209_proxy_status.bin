@@ -1,0 +1,1 @@
+revproxy1.example.net; next-hop="192.0.2.1", ExampleCDN; error=connection_timeout; received-status=504; details="upstream timed out"

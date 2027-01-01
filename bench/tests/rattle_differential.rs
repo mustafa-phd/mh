@@ -5902,3 +5902,334 @@ fn diff_wave124_g6_web_sec_altsvc_pool_cors_and_redirect_chain() {
     assert!(rt_wsc::wsc_redirect_chain_method_rewrite_and_cred_strip_fsm_loop(&[303, 200], &[1, 0], &[2, 0], 5).is_some());
     assert_eq!(rt_wsc::wsc_redirect_chain_method_rewrite_and_cred_strip_fsm_loop(&[302, 302, 302], &[0, 0, 0], &[0, 0, 0], 2), None, "max_hops enforced");
 }
+
+#[test]
+fn diff_wave124_g6_auth_http_sig_clear_site_data_fetch_meta_client_cert_chain() {
+    use marbhttp_header_secure::auth::{parse_authorization, Credentials};
+    use marbhttp_header_secure::browser_sec::{evaluate_fetch_metadata, ClearSiteData, FetchMetadataDecision, SecFetchDest, SecFetchMode, SecFetchSite};
+    use marbhttp_header_secure::client_cert::{encode_client_cert_chain, ClientCertChain};
+    use marbhttp_header_secure::http_sig::{parse_signature, SignatureInput};
+    use marbhttp_header_secure::SliceSink;
+    use rattle::header_secure_auth_sig_contracts as rt_auth;
+
+    // 1. Auth (Basic / Bearer / Digest) multi-scheme FSM vs live parse_authorization.
+    let basic_hdr = b"Basic dXNlcjpwYXNz";
+    let bearer_hdr = b"Bearer tok_abc.123-xyz";
+    let digest_hdr = b"Digest username=\"alice\", realm=\"api\", nonce=\"abc\", uri=\"/v1\", response=\"deadbeef\"";
+    assert_eq!(rt_auth::auth_multi_scheme_challenge_fsm_loop(basic_hdr, 8), Some((1, 1, basic_hdr.len())));
+    assert_eq!(rt_auth::auth_multi_scheme_challenge_fsm_loop(bearer_hdr, 8), Some((2, 1, bearer_hdr.len())));
+    assert_eq!(rt_auth::auth_multi_scheme_challenge_fsm_loop(digest_hdr, 8), Some((3, 5, digest_hdr.len())));
+    assert_eq!(rt_auth::auth_bearer_and_basic_scheme_fsm_loop(bearer_hdr), Some((1, 15)));
+    assert_eq!(rt_auth::auth_bearer_and_basic_scheme_fsm_loop(basic_hdr), Some((2, 12)));
+    assert_eq!(rt_auth::auth_multi_scheme_challenge_fsm_loop(b"Unknown foo", 8), None);
+    assert_eq!(rt_auth::auth_multi_scheme_challenge_fsm_loop(b"Digest realm=\"unterminated", 8), None);
+    assert!(matches!(parse_authorization(basic_hdr), Ok(Credentials::Basic(b"dXNlcjpwYXNz"))));
+    assert!(matches!(parse_authorization(bearer_hdr), Ok(Credentials::Bearer(b"tok_abc.123-xyz"))));
+    assert!(matches!(parse_authorization(digest_hdr), Ok(Credentials::Digest(_))));
+    assert!(parse_authorization(b"Digest realm=\"unterminated").is_err());
+
+    // 2. HTTP-Sig (RFC 9421 Signature-Input & Signature byte-seq) vs live SignatureInput / parse_signature.
+    let sig_input = b"sig1=(\"@method\" \"@authority\" \"content-digest\");created=1618884473;keyid=\"k1\";alg=\"ed25519\"";
+    let sig_val = b"sig1=:AQIDBAUGBwg=:";
+    assert_eq!(rt_auth::auth_rfc9421_sig_input_dict_fsm_loop(sig_input, 64), Some((1, 3, sig_input.len())));
+    assert_eq!(rt_auth::auth_rfc9421_sig_input_dict_fsm_loop(sig_input, 2), None, "max_components cap enforced");
+    assert_eq!(rt_auth::auth_rfc9421_signature_byteseq_fsm_loop(sig_val, 8), Some((1, 12, sig_val.len())));
+    assert_eq!(rt_auth::auth_rfc9421_signature_byteseq_fsm_loop(b"sig1=:ABC:", 8), None, "unaligned base64 rejected");
+    let parsed_si = SignatureInput::parse(sig_input).expect("valid Signature-Input");
+    assert_eq!(parsed_si.iter().filter_map(Result::ok).count(), 1);
+    let parsed_sigs: Vec<_> = parse_signature(sig_val).collect::<Result<Vec<_>, _>>().expect("valid Signature");
+    assert_eq!(parsed_sigs.len(), 1);
+    assert_eq!(parsed_sigs[0].label, b"sig1");
+
+    // 3. W3C Clear-Site-Data quoted-comma / wildcard FSM vs live ClearSiteData::parse & encode.
+    let csd_multi = b"\"cache\", \"cookies\", \"storage\"";
+    let csd_wild = b"\"*\"";
+    let csd_qcomma = b"\"unknown,token\", \"cache\"";
+    assert_eq!(rt_auth::auth_clear_site_data_quoted_comma_escape_fsm_loop(csd_multi), Some((1 | 2 | 4, 29, 3)));
+    assert_eq!(rt_auth::auth_clear_site_data_quoted_comma_escape_fsm_loop(csd_wild), Some((32, 3, 1)));
+    assert_eq!(rt_auth::auth_clear_site_data_quoted_comma_escape_fsm_loop(csd_qcomma), Some((1, 7, 2)));
+    assert_eq!(rt_auth::auth_clear_site_data_quoted_comma_escape_fsm_loop(b"cache"), None, "unquoted directive rejected");
+    let live_csd = ClearSiteData::parse(csd_multi).expect("live ClearSiteData multi");
+    let mut csd_buf = [0u8; 64];
+    let mut csd_sink = SliceSink::new(&mut csd_buf);
+    let csd_n = live_csd.encode(&mut csd_sink).expect("encode ClearSiteData");
+    assert_eq!(csd_n, 29);
+    assert_eq!(ClearSiteData::parse(csd_wild).expect("live ClearSiteData wildcard"), ClearSiteData::ALL);
+    assert_eq!(ClearSiteData::parse(csd_qcomma).expect("live ClearSiteData quoted-comma"), ClearSiteData::CACHE);
+    assert!(ClearSiteData::parse(b"cache").is_err());
+
+    // 4. W3C Fetch-Metadata batch evaluation parity vs live evaluate_fetch_metadata.
+    let sites = [0u8, 1, 2, 2, 3]; // SameOrigin, SameSite, CrossSite, CrossSite, None
+    let modes = [0u8, 2, 1, 0, 4]; // Cors, NoCors, Navigate, Cors, Websocket
+    let dests = [3u8, 3, 0, 3, 3]; // Empty, Empty, Document, Empty, Empty
+    let safes = [0u8, 0, 1, 0, 0]; // unsafe, unsafe, safe(GET), unsafe(POST), unsafe
+    assert_eq!(rt_auth::sec_fetch_metadata_batch_eval_loop(&sites, &modes, &dests, &safes), Some((4, 1)));
+    let live_tuples = [
+        (SecFetchSite::SameOrigin, SecFetchMode::Cors, SecFetchDest::Empty, false),
+        (SecFetchSite::SameSite, SecFetchMode::NoCors, SecFetchDest::Empty, false),
+        (SecFetchSite::CrossSite, SecFetchMode::Navigate, SecFetchDest::Document, true),
+        (SecFetchSite::CrossSite, SecFetchMode::Cors, SecFetchDest::Empty, false),
+        (SecFetchSite::None, SecFetchMode::Websocket, SecFetchDest::Empty, false),
+    ];
+    let live_allowed = live_tuples.iter().filter(|&&(s, m, d, safe)| evaluate_fetch_metadata(Some(s), Some(m), Some(d), safe) == FetchMetadataDecision::Allow).count();
+    assert_eq!((live_allowed, live_tuples.len() - live_allowed), (4, 1));
+
+    // 5. RFC 9440 Client-Cert-Chain SFV list FSM vs live ClientCertChain::parse & encode_client_cert_chain.
+    let mut cert_buf = [0u8; 128];
+    let mut cert_sink = SliceSink::new(&mut cert_buf);
+    let der_chain: [&[u8]; 2] = [b"\x30\x82\x01\x0a\x01\x02", b"\x30\x82\x01\x0b\x03\x04"];
+    encode_client_cert_chain(&der_chain, &mut cert_sink).expect("encode Client-Cert-Chain");
+    let wire_chain = cert_sink.as_slice();
+    assert_eq!(rt_auth::auth_client_cert_chain_sfv_fsm_loop(wire_chain, 8), Some((2, 16)));
+    assert_eq!(rt_auth::auth_client_cert_chain_sfv_fsm_loop(wire_chain, 1), None, "max_certs cap enforced");
+    assert_eq!(rt_auth::auth_client_cert_chain_sfv_fsm_loop(b":bad!:", 8), None, "invalid base64 rejected");
+    let parsed_chain = ClientCertChain::parse(wire_chain).expect("live ClientCertChain parse");
+    let decoded_ders: Vec<Vec<u8>> = parsed_chain.iter().map(|c| c.expect("cert item").decode_der().expect("der")).collect();
+    assert_eq!(decoded_ders.len(), 2);
+    assert_eq!(decoded_ders[0].as_slice(), der_chain[0]);
+    assert_eq!(decoded_ders[1].as_slice(), der_chain[1]);
+    assert!(ClientCertChain::parse(b":bad!:").is_err());
+}
+
+#[test]
+fn diff_wave124_f6_header_h1_simd_smug_uri_wsc() {
+    use rattle::anti_smuggling_contracts as rt_smug;
+    use rattle::header_contracts as rt_hdr;
+    use rattle::http1_framing_contracts as rt_h1;
+    use rattle::simd_header_contracts as rt_simd;
+    use rattle::uri_range_contracts as rt_uri;
+    use rattle::web_security_cache_contracts as rt_wsc;
+
+    // 1. anti_smuggling_contracts (4 F6 kernels)
+    assert!(rt_smug::smug_f6_prevalidated_cl_te_conflict_fsm_loop(&[1, 1], &[128, 128], &[0, 0], 8).is_some());
+    assert_eq!(rt_smug::smug_f6_prevalidated_cl_te_conflict_fsm_loop(&[1, 2], &[128, 0], &[0, 1], 8), None, "CL+TE conflict rejected");
+    assert!(rt_smug::smug_f6_forwarded_and_proxy_status_hop_fsm_loop(&[1, 2, 3, 4], &[16, 12, 8, 4], &[0, 0, 0, 0], 8).is_some());
+    assert_eq!(rt_smug::smug_f6_forwarded_and_proxy_status_hop_fsm_loop(&[1], &[0], &[0], 8), None, "empty forwarded param rejected");
+    assert!(rt_smug::smug_f6_h2c_upgrade_and_hop_by_hop_strip_fsm_loop(&[1, 4, 5], &[0, 1, 1], true).is_some());
+    assert_eq!(rt_smug::smug_f6_h2c_upgrade_and_hop_by_hop_strip_fsm_loop(&[4], &[9], true), None, "unknown upgrade kind rejected");
+    assert!(rt_smug::smug_f6_host_authority_abs_uri_port_fsm_loop(&[1, 2], &[42, 42], &[443, 443], 8).is_some());
+    assert_eq!(rt_smug::smug_f6_host_authority_abs_uri_port_fsm_loop(&[1, 2], &[42, 99], &[443, 443], 8), None, "host/authority mismatch rejected");
+
+    // 2. header_contracts (5 F6 kernels)
+    assert!(rt_hdr::hdr_native_req_resp_tier_dispatch_fsm_loop(&[32, 80], &[0, 1], &[0, 200]).is_some());
+    assert!(rt_hdr::hdr_compat_restore_on_err_rollback_fsm_loop(&[0, 1, 2], &[2, 1, 0], 8).is_some());
+    assert_eq!(rt_hdr::hdr_compat_restore_on_err_rollback_fsm_loop(&[0], &[10], 8), None, "max_headers cap enforced");
+    assert!(rt_hdr::hdr_for_each_checked_header_slot_fsm_loop(&[4, 10], &[12, 24], 8, 256).is_some());
+    assert_eq!(rt_hdr::hdr_for_each_checked_header_slot_fsm_loop(&[0], &[4], 8, 256), None, "empty header name rejected");
+    assert!(rt_hdr::hdr_host_v0_and_resp_line_native_fsm_loop(&[200, 204], &[11, 11], &[1, 1]).is_some());
+    assert_eq!(rt_hdr::hdr_host_v0_and_resp_line_native_fsm_loop(&[200], &[0], &[1]), None, "empty host rejected");
+    assert!(rt_hdr::hdr_fast_1hdr_2hdr_fallback_fsm_loop(&[1, 2, 3], &[16, 48, 96]).is_some());
+
+    // 3. http1_framing_contracts (5 F6 kernels)
+    assert!(rt_h1::h1_neon_request_resume_partial_read_fsm_loop(&[32, 32], &[1, 2], 64, 8).is_some());
+    assert_eq!(rt_h1::h1_neon_request_resume_partial_read_fsm_loop(&[128], &[1], 64, 8), None, "chunk exceeding total_bytes rejected");
+    assert!(rt_h1::h1_encode_request_head_crlf_guard_fsm_loop(b"Host: example.com;Accept: */*", 128).is_some());
+    assert_eq!(rt_h1::h1_encode_request_head_crlf_guard_fsm_loop(b"Host: evil\r\nX-Bad: 1", 128), None, "CRLF injection rejected");
+    assert!(rt_h1::h1_response_1xx_204_304_bodyless_framing_fsm_loop(&[100, 204, 304, 200], &[0, 0, 0, 0], &[0, 0, 0, 64]).is_some());
+    assert_eq!(rt_h1::h1_response_1xx_204_304_bodyless_framing_fsm_loop(&[204], &[0], &[1]), None, "204 with body rejected");
+    assert!(rt_h1::h1_single_hdr_tail_avx2_ows_boundary_fsm_loop(b"Host: a\r\n\r\n", 4).is_some());
+    assert!(rt_h1::h1_encode_response_map_wire_budget_fsm_loop(&[4, 12], &[10, 16], 8, 256).is_some());
+    assert_eq!(rt_h1::h1_encode_response_map_wire_budget_fsm_loop(&[0], &[10], 8, 256), None, "empty response header name rejected");
+
+    // 4. simd_header_contracts (5 F6 kernels)
+    assert!(rt_simd::simd_five_tier_bailout_resumption_fsm_loop(&[0, 1, 2, 3], &[16, 16, 16, 16], &[0, 0, 0, 0], 64, 16).is_some());
+    assert!(rt_simd::simd_three_hdr_med_65_96_bounds_fsm_loop(&[72, 88], &[16, 20]).is_some());
+    assert!(rt_simd::simd_span_block_window_equiv_fsm_loop(b"Host: example.com\r\n", 16).is_some());
+    assert_eq!(rt_simd::simd_span_block_window_equiv_fsm_loop(b"Bad\x7f: x", 16), None, "DEL byte rejected");
+    assert!(rt_simd::simd_avx2_sse2_range_mask_tail_fsm_loop(b"0-99, 200-299", 8).is_some());
+    assert_eq!(rt_simd::simd_avx2_sse2_range_mask_tail_fsm_loop(b"0--99", 8), None, "duplicate dash rejected");
+    assert!(rt_simd::simd_neon_lazy_batch_checked_lookup_fsm_loop(&[0, 1, 2], &[32, 0, 0], 8, 256).is_some());
+    assert_eq!(rt_simd::simd_neon_lazy_batch_checked_lookup_fsm_loop(&[1], &[0], 8, 256), None, "lookup before head rejected");
+
+    // 5. uri_range_contracts (4 F6 kernels)
+    assert!(rt_uri::uri_f6_rfc3986_dotseg_normalize_and_resolve_fsm_loop(&[1, 2, 3], &[4, 6, 0], &[0, 1, 0], 16, 256).is_some());
+    assert_eq!(rt_uri::uri_f6_rfc3986_dotseg_normalize_and_resolve_fsm_loop(&[1], &[0], &[0], 16, 256), None, "empty segment rejected");
+    assert!(rt_uri::uri_f6_byte_range_coalesce_overlap_guard_fsm_loop(&[1, 1], &[0, 100], &[49, 149], 1000, 8, 4).is_some());
+    assert_eq!(rt_uri::uri_f6_byte_range_coalesce_overlap_guard_fsm_loop(&[1], &[50], &[10], 1000, 8, 4), None, "inverted byte range rejected");
+    assert!(rt_uri::uri_f6_query_builder_pct_encode_sink_fsm_loop(&[1, 2], &[3, 4], &[5, 6], 8, 256).is_some());
+    assert!(rt_uri::uri_f6_authority_host_port_and_if_range_fsm_loop(&[1, 1, 1], &[443, 80, 8080], &[0, 1, 2], 8).is_some());
+    assert_eq!(rt_uri::uri_f6_authority_host_port_and_if_range_fsm_loop(&[1], &[70000], &[0], 8), None, "port > 65535 rejected");
+
+    // 6. web_security_cache_contracts (4 F6 kernels)
+    assert!(rt_wsc::wsc_f6_proxy_status_param_len_1024_fsm_loop(&[1, 3], &[16, 24], &[0, 1], 8).is_some());
+    assert_eq!(rt_wsc::wsc_f6_proxy_status_param_len_1024_fsm_loop(&[1], &[0], &[0], 8), None, "empty proxy-status token rejected");
+    assert!(rt_wsc::wsc_f6_redirect_sanitize_and_cred_strip_fsm_loop(&[1, 1], &[301, 303], &[0, 1], 5).is_some());
+    assert_eq!(rt_wsc::wsc_f6_redirect_sanitize_and_cred_strip_fsm_loop(&[1], &[200], &[0], 5), None, "non-redirect status rejected");
+    assert!(rt_wsc::wsc_f6_cache_freshness_vary_reval_fsm_loop(&[1, 5, 6], &[10, 0, 0], &[60, 0, 120], 8, 3600).is_some());
+    assert_eq!(rt_wsc::wsc_f6_cache_freshness_vary_reval_fsm_loop(&[1], &[10], &[9999], 8, 3600), None, "ttl > max_age_cap rejected");
+    assert!(rt_wsc::wsc_f6_altsvc_cors_csp_policy_merge_fsm_loop(&[1, 4], &[3600, 0], &[443, 0], 8, 86400, 8, 8).is_some());
+    assert_eq!(rt_wsc::wsc_f6_altsvc_cors_csp_policy_merge_fsm_loop(&[1], &[3600], &[0], 8, 86400, 8, 8), None, "port 0 rejected");
+}
+
+#[test]
+fn diff_wave124_f6_auth_cookie_bhttp_arena_digest_chunked_multipart() {
+    use rattle::chunked_body_contracts as rt_chk;
+    use rattle::cookie_binary_http_arena_contracts as rt_cba;
+    use rattle::digest_timeout_streaming_contracts as rt_dts;
+    use rattle::header_secure_auth_sig_contracts as rt_auth;
+    use rattle::multipart_contracts as rt_mp;
+
+    // 1. header_secure_auth_sig_contracts (4 F6 kernels)
+    assert!(rt_auth::auth_f6_hardened_response_headers_preset_fsm_loop(&[1, 2, 3, 4], &[0, 64, 31536000, 0], &[0, 0, 0, 1], 16).is_some());
+    assert_eq!(rt_auth::auth_f6_hardened_response_headers_preset_fsm_loop(&[1], &[0], &[0], 4), None, "preset exceeds max_headers");
+    assert!(rt_auth::auth_f6_clear_site_data_wildcard_escape_fsm_loop(&[1, 2, 3, 5], &[34, 92, 34, 34], 8).is_some());
+    assert_eq!(rt_auth::auth_f6_clear_site_data_wildcard_escape_fsm_loop(&[1], &[65], 8), None, "non-quote open rejected");
+    assert!(rt_auth::auth_f6_ed25519_sign_verify_seed_lifecycle_fsm_loop(&[1, 2, 3], &[0, 128, 128], &[32, 64, 64], 8).is_some());
+    assert_eq!(rt_auth::auth_f6_ed25519_sign_verify_seed_lifecycle_fsm_loop(&[1], &[0], &[16], 8), None, "bad seed len rejected");
+    assert!(rt_auth::auth_f6_hmac_sha_streaming_and_ct_eq_fsm_loop(&[1, 2], &[32, 128], &[0, 0], 16).is_some());
+    assert_eq!(rt_auth::auth_f6_hmac_sha_streaming_and_ct_eq_fsm_loop(&[1], &[32], &[9], 16), None, "invalid hmac alg rejected");
+
+    // 2. cookie_binary_http_arena_contracts (4 F6 kernels)
+    assert!(rt_cba::cba_f6_header_map_prevalidated_spans_fsm_loop(&[1, 2, 3], &[4, 8, 12], &[16, 24, 32], 16, 1024).is_some());
+    assert_eq!(rt_cba::cba_f6_header_map_prevalidated_spans_fsm_loop(&[1], &[0], &[16], 16, 1024), None, "empty name rejected");
+    assert!(rt_cba::cba_f6_bhttp_rfc9292_framed_message_fsm_loop(&[1, 3, 4], &[0, 16, 64], &[0, 103, 200], 8, 1024).is_some());
+    assert_eq!(rt_cba::cba_f6_bhttp_rfc9292_framed_message_fsm_loop(&[3], &[16], &[103], 8, 1024), None, "info section before framing rejected");
+    assert!(rt_cba::cba_f6_arena_slab_alignment_watermark_fsm_loop(&[1, 1, 2], &[24, 32, 16], &[8, 16, 1], 1024).is_some());
+    assert_eq!(rt_cba::cba_f6_arena_slab_alignment_watermark_fsm_loop(&[1], &[16], &[3], 1024), None, "non-power-of-two align rejected");
+    // flags: bit0=secure, bit1=has_domain, bit2=path_is_root
+    assert!(rt_cba::cba_f6_cookie_prefix_host_secure_400d_fsm_loop(&[1, 2, 3], &[0b101, 0b001, 0], &[3600, 3600, 3600], 8).is_some());
+    assert_eq!(rt_cba::cba_f6_cookie_prefix_host_secure_400d_fsm_loop(&[1], &[0], &[3600], 8), None, "__Host- without Secure/Path=/ rejected");
+
+    // 3. digest_timeout_streaming_contracts (4 F6 kernels)
+    assert!(rt_dts::dts_f6_body_digest_hasher_multi_alg_fsm_loop(&[1, 2, 5], &[0, 128, 0], &[1, 0, 0], 4096).is_some());
+    assert_eq!(rt_dts::dts_f6_body_digest_hasher_multi_alg_fsm_loop(&[1], &[0], &[0], 4096), None, "zero alg mask rejected");
+    assert!(rt_dts::dts_f6_sfv_digest_trailer_and_verify_fsm_loop(&[1, 1], &[0, 1], &[44, 88], 512, 8).is_some());
+    assert_eq!(rt_dts::dts_f6_sfv_digest_trailer_and_verify_fsm_loop(&[1], &[0], &[10], 512, 8), None, "bad sha-256 b64 len rejected");
+    assert!(rt_dts::dts_f6_digest_reader_writer_streaming_fsm_loop(&[1, 2, 3], &[64, 64, 64], 8, 1024).is_some());
+    assert_eq!(rt_dts::dts_f6_digest_reader_writer_streaming_fsm_loop(&[2], &[0], 8, 1024), None, "zero-byte write rejected");
+    assert!(rt_dts::dts_f6_slowloris_deadline_and_min_rate_fsm_loop(&[1, 2, 3], &[100, 50, 0], &[2048, 0, 0], 5000, 1000, 100).is_some());
+    assert_eq!(rt_dts::dts_f6_slowloris_deadline_and_min_rate_fsm_loop(&[2], &[2000], &[0], 5000, 1000, 100), None, "idle timeout rejected");
+
+    // 4. chunked_body_contracts (4 F6 kernels)
+    assert!(rt_chk::chk_f6_sse_event_decoder_step_into_fsm_loop(&[1, 2, 3], &[0, 12, 8], &[0, 0, 0], 16, 4096, 1024, 256).is_some());
+    assert_eq!(rt_chk::chk_f6_sse_event_decoder_step_into_fsm_loop(&[1, 1], &[0, 0], &[0, 0], 16, 4096, 1024, 256), None, "duplicate BOM rejected");
+    assert!(rt_chk::chk_f6_sse_encoder_writer_keepalive_fsm_loop(&[1, 2, 3], &[32, 8, 16], &[1, 1, 0], 16, 4096, 64).is_some());
+    assert_eq!(rt_chk::chk_f6_sse_encoder_writer_keepalive_fsm_loop(&[1], &[32], &[0], 16, 4096, 64), None, "zero line count rejected");
+    assert!(rt_chk::chk_f6_chunked_hex_ext_trailer_streaming_fsm_loop(&[1, 2], &[64, 64], &[0, 0], 8, 4096, 64, 8).is_some());
+    assert_eq!(rt_chk::chk_f6_chunked_hex_ext_trailer_streaming_fsm_loop(&[2], &[64], &[0], 8, 4096, 64, 8), None, "data before chunk size rejected");
+    assert!(rt_chk::chk_f6_ndjson_record_and_bom_streaming_fsm_loop(&[1, 2, 3], &[0, 24, 0], 16, 4096, 1024).is_some());
+    assert_eq!(rt_chk::chk_f6_ndjson_record_and_bom_streaming_fsm_loop(&[2], &[0], 16, 4096, 1024), None, "empty record chunk rejected");
+
+    // 5. multipart_contracts (4 F6 kernels)
+    assert!(rt_mp::mp_f6_rule_session_and_field_constraints_fsm_loop(&[1, 2, 3], &[16, 0, 32], &[0, 0, 64], 8, 4096, 512, false).is_some());
+    assert_eq!(rt_mp::mp_f6_rule_session_and_field_constraints_fsm_loop(&[3], &[32], &[64], 8, 4096, 512, false), None, "header before part boundary rejected");
+    assert!(rt_mp::mp_f6_constraints_table_allowlist_and_seed_fsm_loop(&[1, 2], &[8, 8], &[1024, 2048], 16, 512, 42).is_some());
+    assert_eq!(rt_mp::mp_f6_constraints_table_allowlist_and_seed_fsm_loop(&[2], &[8], &[1024], 16, 512, 42), None, "update on empty table rejected");
+    assert!(rt_mp::mp_f6_form_decoder_encoder_vectored_fsm_loop(&[1, 2], &[5, 6], &[10, 12], 16, 4096, 64).is_some());
+    assert!(rt_mp::mp_f6_byteranges_and_form_data_wire_len_fsm_loop(&[1, 2], &[0, 8], &[99, 32], 16, 1000, 8, 4096).is_some());
+    assert_eq!(rt_mp::mp_f6_byteranges_and_form_data_wire_len_fsm_loop(&[1], &[50], &[10], 16, 1000, 8, 4096), None, "inverted byterange rejected");
+}
+
+#[test]
+fn diff_wave124_f6_body_codecs_and_decompression() {
+    use rattle::body_codecs_lz77_contracts as rt_codec;
+    use rattle::body_decompression_contracts as rt_decomp;
+
+    // 1. body_codecs_lz77_contracts (8 F6 kernels)
+    assert!(rt_codec::codec_rfc9842_dcb_dcz_stacked_transcode_fsm_loop(&[0, 1, 2], &[1, 32, 128], 4096, 1024).is_some());
+    assert_eq!(rt_codec::codec_rfc9842_dcb_dcz_stacked_transcode_fsm_loop(&[0], &[9], 4096, 1024), None, "invalid rfc9842 codec id rejected");
+    // 0x789c: cmf=0x78 (deflate, cinfo=7), flg=0x9c -> (0x78*256 + 0x9c) % 31 == 0
+    assert!(rt_codec::codec_rfc1950_zlib_fdict_full_flush_sync_fsm_loop(&[0, 2], &[0x789c, 0], &[0, 64], 4096).is_some());
+    assert_eq!(rt_codec::codec_rfc1950_zlib_fdict_full_flush_sync_fsm_loop(&[0], &[0x7800], &[0], 4096), None, "bad zlib mod31 rejected");
+    assert!(rt_codec::codec_writer_feature_aware_fail_early_fsm_loop(&[0, 1, 2, 3, 4], &[16, 32, 32, 64, 64], 0x7f, 4096).is_some());
+    assert_eq!(rt_codec::codec_writer_feature_aware_fail_early_fsm_loop(&[9], &[16], 0x7f, 4096), None, "unknown encoding id rejected");
+    assert!(rt_codec::codec_transcode_policy_expansion_budget_fsm_loop(&[0, 1, 2], &[1, 64, 32], &[0, 256, 0], 4, 4096, 10).is_some());
+    assert_eq!(rt_codec::codec_transcode_policy_expansion_budget_fsm_loop(&[0, 1], &[0, 10], &[0, 200], 4, 4096, 10), None, "ratio > max_ratio rejected");
+    assert!(rt_codec::codec_f6_lz77_hash_chain_match_finder_fsm_loop(&[1, 2], &[0, 4], &[16, 6], 32768, 64).is_some());
+    assert_eq!(rt_codec::codec_f6_lz77_hash_chain_match_finder_fsm_loop(&[2], &[4], &[6], 32768, 64), None, "match beyond cur_pos rejected");
+    assert!(rt_codec::codec_f6_fse_ans_table_state_transition_fsm_loop(&[1, 2, 4], &[0, 16, 4], &[6, 0, 2], 64).is_some());
+    assert_eq!(rt_codec::codec_f6_fse_ans_table_state_transition_fsm_loop(&[1], &[0], &[3], 64), None, "table_log < 5 rejected");
+    assert!(rt_codec::codec_f6_brotli_metablock_ctx_map_cmd_fsm_loop(&[1, 4], &[64, 64], &[0, 1], 8).is_some());
+    assert_eq!(rt_codec::codec_f6_brotli_metablock_ctx_map_cmd_fsm_loop(&[4], &[16], &[0], 8), None, "cmd before metablock rejected");
+    assert!(rt_codec::codec_f6_deflate_dynamic_huff_kraft_rle_fsm_loop(&[1, 2, 3], &[4, 0, 0], &[0, 3, 4], 288).is_some());
+    assert_eq!(rt_codec::codec_f6_deflate_dynamic_huff_kraft_rle_fsm_loop(&[1], &[16], &[0], 288), None, "bit_len > 15 rejected");
+
+    // 2. body_decompression_contracts (8 F6 kernels)
+    assert!(rt_decomp::decomp_stacked_content_encoding_unsupported_fsm_loop(&[0, 1, 3], 0x7f, 4).is_some());
+    assert_eq!(rt_decomp::decomp_stacked_content_encoding_unsupported_fsm_loop(&[4], 0x03, 4), None, "disallowed encoding rejected");
+    assert!(rt_decomp::decomp_zlib_fdict_mod31_and_full_flush_fsm_loop(&[0x78], &[0x9c], &[128], 4096).is_some());
+    assert_eq!(rt_decomp::decomp_zlib_fdict_mod31_and_full_flush_fsm_loop(&[0x78], &[0x00], &[128], 4096), None, "bad zlib header rejected");
+    assert!(rt_decomp::decomp_rfc9842_dcb_dcz_magic_sha256_verify_fsm_loop(&[0xff44_4342, 0x5e2a_4d18], &[1, 1]).is_some());
+    assert_eq!(rt_decomp::decomp_rfc9842_dcb_dcz_magic_sha256_verify_fsm_loop(&[0xff44_4342], &[0]), None, "sha256 mismatch rejected");
+    assert!(rt_decomp::decomp_codec_reader_streaming_refill_eof_fsm_loop(&[0, 1, 2, 3], &[128, 64, 8, 0], 4096).is_some());
+    assert_eq!(rt_decomp::decomp_codec_reader_streaming_refill_eof_fsm_loop(&[0, 1, 3], &[128, 64, 0], 4096), None, "eof with unconsumed trailer rejected");
+    assert!(rt_decomp::decomp_f6_streaming_bomb_ratio_and_cap_fsm_loop(&[1, 3], &[64, 16], &[256, 0], 4096, 10, 64).is_some());
+    assert_eq!(rt_decomp::decomp_f6_streaming_bomb_ratio_and_cap_fsm_loop(&[1], &[10], &[500], 4096, 10, 0), None, "bomb ratio rejected");
+    assert!(rt_decomp::decomp_f6_gzip_zlib_trailer_crc_verify_fsm_loop(&[1, 3, 4], &[0, 128, 128], &[0, 0, 1], 8).is_some());
+    assert_eq!(rt_decomp::decomp_f6_gzip_zlib_trailer_crc_verify_fsm_loop(&[1], &[0], &[0xe0], 8), None, "reserved gzip flags rejected");
+    assert!(rt_decomp::decomp_f6_multilayer_codec_chain_pipeline_fsm_loop(&[1, 1], &[1, 3], &[0, 0], 4, 4096).is_some());
+    assert_eq!(rt_decomp::decomp_f6_multilayer_codec_chain_pipeline_fsm_loop(&[1], &[9], &[0], 4, 4096), None, "unknown layer encoding rejected");
+    assert!(rt_decomp::decomp_f6_output_ring_backpressure_flush_fsm_loop(&[1, 2], &[128, 64], 1024, 4096).is_some());
+    assert_eq!(rt_decomp::decomp_f6_output_ring_backpressure_flush_fsm_loop(&[2], &[64], 1024, 4096), None, "drain from empty ring rejected");
+}
+
+#[test]
+fn diff_wave124_f6_hpack_qpack_h2_h3_quic_transport_wave92() {
+    use rattle::h3_transport_quic_contracts as rt_h3t;
+    use rattle::header_compression_contracts as rt_hc;
+    use rattle::http2_contracts as rt_h2;
+    use rattle::http2_h3_wave92_contracts as rt_w92;
+    use rattle::http3_quic_contracts as rt_h3q;
+
+    // 1. header_compression_contracts (14 F6 kernels)
+    assert!(rt_hc::hc_hpack_miss_val_fp_livelock_guard_fsm_loop(&[1, 2, 2], &[1, 0, 1], 8).is_some());
+    assert!(rt_hc::hc_hpack_h2c_inline_to_heap_promote_fsm_loop(&[16, 48, 64], 32, 1024, 8).is_some());
+    assert!(rt_hc::hc_qpack_dyn_tpl_var_cache_ric_delta_fsm_loop(&[0, 1, 2], &[4, 2, 2], 16, 8).is_some());
+    assert!(rt_hc::hc_hpack_split_str_huffman_bounds_fsm_loop(&[3, b'a', b'b', b'c']).is_some());
+    assert!(rt_hc::hc_hpack_upgrade_reset_and_size_updates_fsm_loop(&[0, 1, 2], &[2048, 0, 0], 4096, 8).is_some());
+    assert!(rt_hc::hc_f6_hpack_huffman_eos_padding_fsm_loop(&[1, 2], &[5, 0], &[0, 1], 16).is_some());
+    assert!(rt_hc::hc_f6_qpack_blocked_stream_ric_evict_fsm_loop(&[1, 1, 2, 3], &[64, 64, 0, 1], &[0, 0, 1, 0], 8, 4096).is_some());
+    assert!(rt_hc::hc_f6_hpack_qpack_static_dyn_dispatch_fsm_loop(&[1, 2, 6], &[2, 17, 17], &[0, 1, 1], 16).is_some());
+    assert!(rt_hc::hc_f6_prefix_varint_continuation_fsm_loop(&[1, 3], &[5, 0], &[0, 0], 16).is_some());
+    assert!(rt_hc::hc_f6_hpack_dynamic_ring_and_encoder_cache_fsm_loop(&[0, 1, 4], &[8, 2048, 6], &[16, 0, 12], 4096, 64).is_some());
+    assert!(rt_hc::hc_f6_qpack_encoder_decoder_stream_sync_fsm_loop(&[0, 1], &[1024, 64], 4096).is_some());
+    assert!(rt_hc::hc_f6_huffman_canonical_tree_and_prefixed_int_fsm_loop(&[0, 2], &[b'a', 5], 64).is_some());
+    assert!(rt_hc::hc_f6_hpack_rfc7541_static_dyn_huff_block_fsm_loop(&[0, 1, 1], &[4096, 2, 4], &[0, 8, 8], 16, 4096).is_some());
+    assert!(rt_hc::hc_f6_qpack_ric_delta_base_blocked_queue_fsm_loop(&[0, 1, 3], &[4, 2, 17], &[0, 64, 0], 8, 4096).is_some());
+
+    // 2. http2_contracts (10 F6 kernels)
+    assert!(rt_h2::h2_tokio_driver_split_flow_backpressure_fsm_loop(&[0, 2], &[0, 1024], 16, 32, 65535).is_some());
+    assert!(rt_h2::h2_rfc8336_san_sni_origin_coalescing_fsm_loop(&[0, 1], &[1, 2], &[1, 1], 8).is_some());
+    assert!(rt_h2::h2_singleflight_max_active_per_origin_one_fsm_loop(&[0, 1], 8).is_some());
+    assert!(rt_h2::h2_pending_iws_peak_overflow_guard_fsm_loop(&[0, 1, 2], &[65535, 1024, 0], 65535).is_some());
+    assert!(rt_h2::h2_single_pass_h2c_101_upgrade_settings_fsm_loop(&[0, 1, 1, 2], &[0, 1, 2, 3], &[101, 0, 0, 100], 8).is_some());
+    assert!(rt_h2::h2_pending_reply_enqueue_drain_queue_fsm_loop(&[0, 1], &[0, 0], 16).is_some());
+    assert!(rt_h2::h2_f6_rfc9113_stream_lifecycle_fsm_loop(&[1, 2, 3], &[1, 1, 1], &[4, 1, 1], 16).is_some());
+    assert!(rt_h2::h2_f6_rfc9218_extensible_priority_sched_fsm_loop(&[1, 1], &[0, 3], &[0, 1], 16).is_some());
+    assert!(rt_h2::h2_f6_settings_ack_and_max_frame_size_fsm_loop(&[1, 1], &[3, 5], &[100, 32768], 8).is_some());
+    assert!(rt_h2::h2_f6_continuation_atomicity_goaway_fsm_loop(&[1, 2, 3, 4], &[1, 1, 1, 0], &[64, 64, 32, 0], 8, 4096).is_some());
+
+    // 3. http2_h3_wave92_contracts (5 F6 kernels)
+    assert!(rt_w92::w92_rfc7838_altsvc_validation_and_ma_clamp_fsm_loop(&[0, 1], &[443, 8443], &[3600, 7200], 8, 86400).is_some());
+    assert!(rt_w92::w92_h2c_upgrade_reset_and_stream1_transition_fsm_loop(&[0, 1, 2], &[4096, 0, 0], 8192).is_some());
+    assert!(rt_w92::w92_prune_pending_priorities_and_urgency_fsm_loop(&[0, 1], &[1, 3], &[3, 0], 16).is_some());
+    assert!(rt_w92::w92_pending_maxima_settings_convergence_fsm_loop(&[0, 1], &[32768, 0], &[8192, 0], 65536).is_some());
+    assert!(rt_w92::w92_cross_proto_target_select_fallback_fsm_loop(&[2, 2, 1], &[1, 0, 0], &[1, 1, 1]).is_some());
+
+    // 4. http3_quic_contracts (10 F6 kernels)
+    assert!(rt_h3q::h3q_qpack_ric_buckets_dyn_tpl_delta_fsm_loop(&[0, 1, 2], &[4, 2, 2], 16, 8).is_some());
+    assert!(rt_h3q::h3q_zero_rtt_settings_cache_remove_fsm_loop(&[0, 1], &[42, 42], 8).is_some());
+    assert!(rt_h3q::h3q_rfc9368_version_info_grease_reject_fsm_loop(&[0x0000_0001, 0x6b33_43cf], 0x0000_0001).is_some());
+    assert!(rt_h3q::h3q_masque_connect_ip_capsule_reconcile_fsm_loop(&[0, 2], &[24, 64], &[0, 1], 8, 8).is_some());
+    assert!(rt_h3q::h3q_ohttp_rfc9458_encap_decap_bounds_fsm_loop(&[0, 1], &[1, 2], &[64, 64], 4096).is_some());
+    assert!(rt_h3q::h3q_webtransport_final_data_fin_clamp_fsm_loop(&[0, 1], &[0, 64], &[0, 1], 4096, 8).is_some());
+    assert!(rt_h3q::h3q_f6_quic_loss_pto_ack_coalesce_fsm_loop(&[1, 2, 3], &[1, 1, 0], &[0, 25, 0], 16, 8).is_some());
+    assert!(rt_h3q::h3q_f6_quic_path_migration_anti_amp_fsm_loop(&[1, 2, 3, 4], &[1200, 0, 0, 0], &[0, 1200, 0, 0], 8).is_some());
+    assert!(rt_h3q::h3q_f6_h3_goaway_monotonic_uni_ctrl_fsm_loop(&[1, 2, 3, 4, 5], &[2, 6, 10, 2, 4], 8).is_some());
+    assert!(rt_h3q::h3q_f6_quic_cc_cwnd_key_update_fsm_loop(&[1, 2, 6], &[1200, 1200, 0], 65536, 8).is_some());
+
+    // 5. h3_transport_quic_contracts (12 F6 kernels)
+    assert!(rt_h3t::h3t_quinn_write_drain_pending_capsule_fsm_loop(&[0, 1], &[64, 64], 4096).is_some());
+    assert!(rt_h3t::h3t_quinn_recv_capsules_eof_truncation_fsm_loop(&[0, 1, 2], &[64, 64, 0], 8).is_some());
+    assert!(rt_h3t::h3t_wt_fc_capsule_monotonic_limits_fsm_loop(&[0, 1, 2], &[4096, 16, 2048], 64).is_some());
+    assert!(rt_h3t::h3t_capsule_wire_prefix_and_negotiate_fsm_loop(&[0, 1], &[0, 64], 4096, 8).is_some());
+    assert!(rt_h3t::h3t_masque_addr_capsule_send_validate_fsm_loop(&[24, 64], &[0, 1], 4096).is_some());
+    assert!(rt_h3t::h3t_capsule_reader_and_wt_stream_bind_fsm_loop(&[0, 2, 1], 8, 8).is_some());
+    assert!(rt_h3t::h3t_f6_quic_loss_detection_pto_ack_eliciting_fsm_loop(&[0, 1], &[1200, 1200], &[0, 0], 8, 65536).is_some());
+    assert!(rt_h3t::h3t_f6_h3_webtransport_capsule_stream_mux_fsm_loop(&[0, 1, 2], &[65536, 0, 0], &[1, 0, 0], 8, 16).is_some());
+    assert_eq!(rt_h3t::h3t_f6_h3_webtransport_capsule_stream_mux_fsm_loop(&[1], &[0], &[0], 8, 16), None, "wt session before settings rejected");
+    assert!(rt_h3t::h3t_f6_masque_connect_udp_ip_capsule_routing_fsm_loop(&[0, 1, 2], &[1, 24, 64], &[0, 16, 32], 8, 4096).is_some());
+    assert!(rt_h3t::h3t_f6_quic_gso_gro_coalescing_ecn_pacing_fsm_loop(&[0, 2], &[1200, 2400], &[2, 2], 16, 65536).is_some());
+    assert!(rt_h3t::h3t_f6_quic_cid_rotation_stateless_reset_migration_fsm_loop(&[0, 3], &[1, 0], &[0, 2], 8, 8).is_some());
+    assert!(rt_h3t::h3t_f6_h3_control_stream_settings_goaway_fsm_loop(&[0, 1], &[0, 8], 16, 16).is_some());
+}
