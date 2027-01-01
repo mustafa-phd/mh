@@ -267,15 +267,20 @@ fn secure_multipart_body_builder_reexport_works() {
 
 #[cfg(feature = "std")]
 mod std_secure_tests {
-    use std::io::{Cursor, ErrorKind, Read};
+    #[cfg(feature = "deflate")]
+    use std::io::Read;
+    use std::io::{Cursor, ErrorKind};
 
     use marbhttp_body_secure::form::{FormError, FormWriteError, SecureFormConfig, SecureFormEncoder};
     use marbhttp_body_secure::multipart::{MultipartError, SecureMultipartConfig, SecureMultipartEncoder};
     use marbhttp_body_secure::ndjson::{NdjsonError, NdjsonWriteError};
     use marbhttp_body_secure::sse::{SecureSseConfig, SecureSseEncoder, SseError, SseWriteError};
     use marbhttp_body_secure::timeout::BodyTimeoutConfig;
-    use marbhttp_body_secure::{Body, BodyFrame, Full, SecureBodyConfig, SecureDecompressionConfig, SecureNdjsonConfig};
+    #[cfg(feature = "deflate")]
+    use marbhttp_body_secure::SecureDecompressionConfig;
+    use marbhttp_body_secure::{Body, BodyFrame, Full, SecureBodyConfig, SecureNdjsonConfig};
 
+    #[cfg(feature = "deflate")]
     use crate::common::codec::{BOMB, G1};
 
     #[test]
@@ -296,9 +301,12 @@ mod std_secure_tests {
         let mut r = seq_cfg.reader(Cursor::new(w.into_inner()));
         assert_eq!((r.next_record().unwrap(), r.next_record().unwrap()), (Some(b"{\"a\":1}".to_vec()), None));
 
-        let dcfg = SecureDecompressionConfig::new();
-        assert_eq!(read_ok(dcfg.gzip_reader(Cursor::new(G1))), b"Hello, marbhttp streaming codec! ".repeat(20));
-        crate::common::io::assert_io_err(&dcfg.gzip_reader(Cursor::new(BOMB)).read_to_end(&mut Vec::new()).unwrap_err(), ErrorKind::InvalidData, &marbhttp_body_secure::codec::CodecError::ExpansionRatioExceeded);
+        #[cfg(feature = "deflate")]
+        {
+            let dcfg = SecureDecompressionConfig::new();
+            assert_eq!(read_ok(dcfg.gzip_reader(Cursor::new(G1))), b"Hello, marbhttp streaming codec! ".repeat(20));
+            crate::common::io::assert_io_err(&dcfg.gzip_reader(Cursor::new(BOMB)).read_to_end(&mut Vec::new()).unwrap_err(), ErrorKind::InvalidData, &marbhttp_body_secure::codec::CodecError::ExpansionRatioExceeded);
+        }
 
         let ncfg = SecureNdjsonConfig::new().with_max_record_bytes(8).with_max_records(2).with_max_stream_bytes(14).with_require_utf8(true).with_allow_trailing_without_lf(false).with_skip_empty_lines(true);
         let mut nw = ncfg.writer(Vec::new());
@@ -309,9 +317,12 @@ mod std_secure_tests {
         assert_eq!(nw.write_record(b"{}").unwrap(), 3);
         assert!(matches!(nw.write_record(b"{}"), Err(NdjsonWriteError::Ndjson(NdjsonError::TooManyRecords))));
 
-        let dcfg2 = SecureDecompressionConfig::new().with_max_output_bytes(128).with_max_expansion_ratio(20).with_ratio_grace_bytes(64);
-        assert_eq!((dcfg2.inner.max_output_bytes, dcfg2.inner.max_expansion_ratio, dcfg2.inner.ratio_grace_bytes), (128, 20, 64));
-        check_codec_err(dcfg2.gzip_reader(Cursor::new(G1)), marbhttp_body_secure::codec::CodecError::DecompressedTooLarge);
+        #[cfg(feature = "deflate")]
+        {
+            let dcfg2 = SecureDecompressionConfig::new().with_max_output_bytes(128).with_max_expansion_ratio(20).with_ratio_grace_bytes(64);
+            assert_eq!((dcfg2.inner.max_output_bytes, dcfg2.inner.max_expansion_ratio, dcfg2.inner.ratio_grace_bytes), (128, 20, 64));
+            check_codec_err(dcfg2.gzip_reader(Cursor::new(G1)), marbhttp_body_secure::codec::CodecError::DecompressedTooLarge);
+        }
 
         let short_cfg = SecureMultipartConfig::new().with_max_boundary_len(32);
         assert_eq!(
@@ -324,12 +335,16 @@ mod std_secure_tests {
         assert!(matches!(tbody.next_frame().unwrap(), Some(BodyFrame::Data(b"fast-body"))));
         assert_eq!((tbody.next_frame().unwrap(), tbody.guard().bytes_received()), (None, 9));
 
-        // Decompression bomb via SecureDecompressionConfig::gzip_reader stays strictly latched on repeated reads
-        let mut bomb_reader = dcfg.gzip_reader(Cursor::new(BOMB));
-        let mut tmp = [0u8; 64];
-        crate::common::io::assert_io_err(&bomb_reader.read_to_end(&mut Vec::new()).unwrap_err(), ErrorKind::InvalidData, &marbhttp_body_secure::codec::CodecError::ExpansionRatioExceeded);
-        for _ in 0..3 {
-            crate::common::io::assert_io_err(&bomb_reader.read(&mut tmp).unwrap_err(), ErrorKind::InvalidData, &marbhttp_body_secure::codec::CodecError::ExpansionRatioExceeded);
+        #[cfg(feature = "deflate")]
+        {
+            // Decompression bomb via SecureDecompressionConfig::gzip_reader stays strictly latched on repeated reads
+            let dcfg = SecureDecompressionConfig::new();
+            let mut bomb_reader = dcfg.gzip_reader(Cursor::new(BOMB));
+            let mut tmp = [0u8; 64];
+            crate::common::io::assert_io_err(&bomb_reader.read_to_end(&mut Vec::new()).unwrap_err(), ErrorKind::InvalidData, &marbhttp_body_secure::codec::CodecError::ExpansionRatioExceeded);
+            for _ in 0..3 {
+                crate::common::io::assert_io_err(&bomb_reader.read(&mut tmp).unwrap_err(), ErrorKind::InvalidData, &marbhttp_body_secure::codec::CodecError::ExpansionRatioExceeded);
+            }
         }
 
         // TimeoutBody checks clock BEFORE polling inner body so stalled WouldBlock sockets always time out
@@ -353,12 +368,15 @@ mod std_secure_tests {
         }
     }
 
+    #[cfg(feature = "deflate")]
     use crate::common::io::read_to_vec as read_ok;
 
+    #[cfg(feature = "deflate")]
     fn check_codec_err(mut r: impl Read, exp: marbhttp_body_secure::codec::CodecError) {
         crate::common::io::assert_io_err(&r.read_to_end(&mut Vec::new()).unwrap_err(), ErrorKind::InvalidData, &exp);
     }
 
+    #[cfg(all(feature = "deflate", feature = "brotli", feature = "zstd"))]
     #[test]
     fn secure_decompression_zstd_and_brotli_window_bounds_reader_body_and_bombs() {
         use marbhttp_body_secure::codec::{BrotliEncoder, CodecError, CompressionLevel, GzipEncoder, StreamCodec, DEFAULT_MAX_BROTLI_WINDOW_BYTES, DEFAULT_MAX_ZSTD_WINDOW_BYTES};

@@ -1447,35 +1447,35 @@ macro_rules! delegate_sse_writer {
 }
 #[cfg(feature = "std")]
 impl<W: std::io::Write, E: SseStreamEncoder> SseWriter<W, E> {
+    #[inline(always)]
+    fn write_vectored(&mut self, f: impl FnOnce(&mut E, &mut W, &mut alloc::vec::Vec<u8>) -> Result<usize, SseWriteError>) -> Result<usize, SseWriteError> {
+        let (w, scratch) = self.io.parts_mut();
+        f(&mut self.encoder, w, scratch)
+    }
     #[doc = "Writes a `data:` payload (splitting multi-line input) to the underlying writer using zero-copy vectored [`std::io::IoSlice`] I/O."]
     #[inline]
     pub fn data(&mut self, data: &[u8]) -> Result<usize, SseWriteError> {
-        let (w, scratch) = self.io.parts_mut();
-        self.encoder.write_data_vectored(data, w, scratch)
+        self.write_vectored(|e, w, s| e.write_data_vectored(data, w, s))
     }
     #[doc = "Writes an `event: <type>\\n` line to the underlying writer using zero-copy vectored [`std::io::IoSlice`] I/O."]
     #[inline]
     pub fn event(&mut self, event_type: &[u8]) -> Result<usize, SseWriteError> {
-        let (w, scratch) = self.io.parts_mut();
-        self.encoder.write_event_vectored(event_type, w, scratch)
+        self.write_vectored(|e, w, s| e.write_event_vectored(event_type, w, s))
     }
     #[doc = "Writes an `id: <id>\\n` line to the underlying writer using zero-copy vectored [`std::io::IoSlice`] I/O."]
     #[inline]
     pub fn id(&mut self, id: &[u8]) -> Result<usize, SseWriteError> {
-        let (w, scratch) = self.io.parts_mut();
-        self.encoder.write_id_vectored(id, w, scratch)
+        self.write_vectored(|e, w, s| e.write_id_vectored(id, w, s))
     }
     #[doc = "Writes a `: <text>\\n` comment line to the underlying writer using zero-copy vectored [`std::io::IoSlice`] I/O."]
     #[inline]
     pub fn comment(&mut self, text: &[u8]) -> Result<usize, SseWriteError> {
-        let (w, scratch) = self.io.parts_mut();
-        self.encoder.write_comment_vectored(text, w, scratch)
+        self.write_vectored(|e, w, s| e.write_comment_vectored(text, w, s))
     }
     #[doc = "Atomically encodes and writes a complete structured [`SseEvent`] to the underlying writer using zero-copy vectored [`std::io::IoSlice`] I/O."]
     #[inline]
     pub fn encode_event(&mut self, ev: &SseEvent<'_>) -> Result<usize, SseWriteError> {
-        let (w, scratch) = self.io.parts_mut();
-        self.encoder.write_encode_event_vectored(ev, w, scratch)
+        self.write_vectored(|e, w, s| e.write_encode_event_vectored(ev, w, s))
     }
     delegate_sse_writer!(
         retry(millis: u64) : "Writes a `retry: <millis>\\n` line to the underlying writer.";

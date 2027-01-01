@@ -175,7 +175,7 @@ fn verify_digest_body_inner_error_latches_stream_aborted_no_std() {
     }
 }
 
-#[cfg(feature = "std")]
+#[cfg(all(feature = "std", feature = "deflate"))]
 #[test]
 fn verify_digest_body_end_to_end_with_digest_body_and_codec_body() {
     extern crate alloc;

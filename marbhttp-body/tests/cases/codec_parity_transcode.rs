@@ -220,20 +220,34 @@ fn accept_encoding_parsing_and_negotiate_transcoding() {
     assert!(!pt.headers.remove_content_length);
     assert!(!pt.headers.weaken_etag);
 
-    // Origin gzip, client only accepts zstd -> Transcode
-    let tc = negotiate_transcoding(ContentEncoding::Gzip, Some(b"zstd, identity;q=0.1"), Some(b"application/json"), Some(8192), &policy).unwrap();
-    assert_eq!(tc.action, TranscodeAction::Transcode { from: ContentEncoding::Gzip, to: ContentEncoding::Zstd });
-    assert_eq!(tc.headers.content_encoding, Some("zstd"));
-    assert!(tc.headers.add_vary_accept_encoding);
-    assert!(tc.headers.remove_content_length);
-    assert!(tc.headers.weaken_etag);
+    // Origin gzip, client only accepts zstd -> Transcode when both codecs compiled in, Decode when only deflate is compiled in, else UnsupportedEncoding
+    let tc_res = negotiate_transcoding(ContentEncoding::Gzip, Some(b"zstd, identity;q=0.1"), Some(b"application/json"), Some(8192), &policy);
+    if cfg!(all(feature = "deflate", feature = "zstd")) {
+        let tc = tc_res.unwrap();
+        assert_eq!(tc.action, TranscodeAction::Transcode { from: ContentEncoding::Gzip, to: ContentEncoding::Zstd });
+        assert_eq!(tc.headers.content_encoding, Some("zstd"));
+        assert!(tc.headers.add_vary_accept_encoding);
+        assert!(tc.headers.remove_content_length);
+        assert!(tc.headers.weaken_etag);
+    } else if cfg!(feature = "deflate") {
+        let tc = tc_res.unwrap();
+        assert_eq!(tc.action, TranscodeAction::Decode(ContentEncoding::Gzip));
+        assert_eq!(tc.headers.content_encoding, None);
+    } else {
+        assert_eq!(tc_res, Err(CodecError::UnsupportedEncoding));
+    }
 
-    // Origin br, client has no Accept-Encoding -> Decode to identity
-    let dec = negotiate_transcoding(ContentEncoding::Br, None, Some(b"text/html"), Some(8192), &policy).unwrap();
-    assert_eq!(dec.action, TranscodeAction::Decode(ContentEncoding::Br));
-    assert_eq!(dec.headers.content_encoding, None);
-    assert!(dec.headers.remove_content_length);
-    assert!(dec.headers.weaken_etag);
+    // Origin br, client has no Accept-Encoding -> Decode to identity when brotli is compiled in, else UnsupportedEncoding
+    let dec_res = negotiate_transcoding(ContentEncoding::Br, None, Some(b"text/html"), Some(8192), &policy);
+    if cfg!(feature = "brotli") {
+        let dec = dec_res.unwrap();
+        assert_eq!(dec.action, TranscodeAction::Decode(ContentEncoding::Br));
+        assert_eq!(dec.headers.content_encoding, None);
+        assert!(dec.headers.remove_content_length);
+        assert!(dec.headers.weaken_etag);
+    } else {
+        assert_eq!(dec_res, Err(CodecError::UnsupportedEncoding));
+    }
 }
 
 #[cfg(all(feature = "deflate", feature = "brotli", feature = "zstd"))]
@@ -460,7 +474,7 @@ fn transcode_dict_negotiation_restricted_allowed_client_and_passthrough_origin_a
     req.content_type = Some(b"text/html");
     req.content_length = Some(2048);
     let decision = negotiate_transcoding_request(&req, &gzip_only_client).unwrap();
-    assert_eq!(decision.plan.action, TranscodeAction::Encode(ContentEncoding::Gzip));
+    assert_eq!(decision.plan.action, if cfg!(feature = "deflate") { TranscodeAction::Encode(ContentEncoding::Gzip) } else { TranscodeAction::PassThrough(ContentEncoding::Identity) });
 
     // Also via negotiate_transcoding_headers with Available-Dictionary and restricted allowed_client.
     let mut req_hdrs = HeaderMap::new();
@@ -471,7 +485,7 @@ fn transcode_dict_negotiation_restricted_allowed_client_and_passthrough_origin_a
     resp_hdrs.insert(KnownHeader::ContentLength, b"2048").unwrap();
     let br_only_client = TranscodePolicy::new().with_allow_dictionary_transcode(true).with_allowed_client(AllowedEncodings::none().with_br(true).with_identity(true));
     let decision_hdr = negotiate_transcoding_headers(Some(200), Some(&req_hdrs), &resp_hdrs, &br_only_client).unwrap();
-    assert_eq!(decision_hdr.plan.action, TranscodeAction::Encode(ContentEncoding::Br));
+    assert_eq!(decision_hdr.plan.action, if cfg!(feature = "brotli") { TranscodeAction::Encode(ContentEncoding::Br) } else { TranscodeAction::PassThrough(ContentEncoding::Identity) });
 
     // 2. PassThrough paths must enforce policy.allowed_origin across all three negotiation entry points.
     let no_gzip_origin = TranscodePolicy::new().with_allowed_origin(AllowedEncodings::all().with_gzip(false));
@@ -495,7 +509,12 @@ fn transcode_dict_negotiation_restricted_allowed_client_and_passthrough_origin_a
     let no_id_origin = TranscodePolicy::new().with_allowed_origin(AllowedEncodings::all().with_identity(false));
     assert_eq!(negotiate_transcoding(ContentEncoding::Identity, Some(b"identity"), Some(b"text/plain"), Some(2048), &no_id_origin), Err(CodecError::UnsupportedEncoding));
     let no_gz_client = TranscodePolicy::new().with_allowed_client(AllowedEncodings::all().with_gzip(false));
-    assert_eq!(negotiate_transcoding(ContentEncoding::Gzip, Some(b"gzip"), Some(b"image/png"), Some(2048), &no_gz_client).unwrap().action, TranscodeAction::Decode(ContentEncoding::Gzip));
+    let no_gz_res = negotiate_transcoding(ContentEncoding::Gzip, Some(b"gzip"), Some(b"image/png"), Some(2048), &no_gz_client);
+    if cfg!(feature = "deflate") {
+        assert_eq!(no_gz_res.unwrap().action, TranscodeAction::Decode(ContentEncoding::Gzip));
+    } else {
+        assert_eq!(no_gz_res, Err(CodecError::UnsupportedEncoding));
+    }
     let no_gz_or_id_client = TranscodePolicy::new().with_allowed_client(AllowedEncodings::all().with_gzip(false).with_identity(false));
     assert_eq!(negotiate_transcoding(ContentEncoding::Gzip, Some(b"gzip"), Some(b"image/png"), Some(2048), &no_gz_or_id_client), Err(CodecError::UnsupportedEncoding));
 
@@ -530,8 +549,12 @@ fn single_codec_feature_gating_encoder_decoder_coverage() {
             let dp = dec.process(&wire, &mut out, true).unwrap();
             assert!(dp.finished && &out[..dp.produced] == payload.as_slice());
         } else {
+            assert_eq!(ContentEncodingEncoder::try_new(enc_kind).unwrap_err(), CodecError::UnsupportedEncoding);
+            assert_eq!(ContentEncodingEncoder::from_token(hdr).unwrap_err(), CodecError::UnsupportedEncoding);
+            assert_eq!(ContentEncodingDecoder::try_from_encoding(enc_kind).unwrap_err(), CodecError::UnsupportedEncoding);
+            assert_eq!(ContentEncodingDecoder::from_header(hdr).unwrap_err(), CodecError::UnsupportedEncoding);
             assert_eq!(enc.process(&payload, &mut wire, true), Err(CodecError::UnsupportedEncoding));
-            let mut dec = ContentEncodingDecoder::from_header(hdr).unwrap();
+            let mut dec = ContentEncodingDecoder::from_encoding(enc_kind);
             let mut out = alloc::vec![0u8; 64];
             assert_eq!(dec.process(&payload, &mut out, true), Err(CodecError::UnsupportedEncoding));
         }
@@ -618,4 +641,100 @@ fn rfc9842_dictionary_and_stacked_transcode_negotiation_and_pipelines() {
     zdec.reset();
     let fdp = zdec.process(&zstd_out, &mut out, true).unwrap();
     assert!(fdp.finished && &out[..fdp.produced] == payload.as_slice());
+}
+
+#[test]
+fn disabled_codec_negotiation_and_early_constructor_rejection() {
+    use marbhttp_body::codec::{
+        negotiate_transcoding, negotiate_transcoding_headers, negotiate_transcoding_request, AllowedEncodings, CodecError, CompressionLevel, ContentEncoding, ContentEncodingDecoder, ContentEncodingEncoder,
+        ContentTranscoder, DecompressionGuardConfig, TranscodeAction, TranscodePolicy, TranscodeRequest,
+    };
+    use marbhttp_header_secure::{HeaderMap, KnownHeader};
+
+    // 1. ContentEncoding::is_supported and AllowedEncodings::supported / intersect match feature flags.
+    assert!(ContentEncoding::Identity.is_supported());
+    assert_eq!(ContentEncoding::Gzip.is_supported(), cfg!(feature = "deflate"));
+    assert_eq!(ContentEncoding::Deflate.is_supported(), cfg!(feature = "deflate"));
+    assert_eq!(ContentEncoding::Br.is_supported(), cfg!(feature = "brotli"));
+    assert_eq!(ContentEncoding::Zstd.is_supported(), cfg!(feature = "zstd"));
+
+    let supported = AllowedEncodings::supported();
+    assert!(supported.allows(ContentEncoding::Identity));
+    assert_eq!(supported.allows(ContentEncoding::Gzip), cfg!(feature = "deflate"));
+    assert_eq!(supported.allows(ContentEncoding::Br), cfg!(feature = "brotli"));
+    assert_eq!(supported.allows(ContentEncoding::Zstd), cfg!(feature = "zstd"));
+    assert_eq!(AllowedEncodings::all().intersect(supported), supported);
+
+    // 2. Negotiation never selects a disabled codec for Encode, Decode, or Transcode.
+    let policy = TranscodePolicy::new().with_min_compress_bytes(0);
+    let plan = negotiate_transcoding(ContentEncoding::Identity, Some(b"zstd, br, gzip, deflate, identity"), Some(b"application/json"), Some(2048), &policy).unwrap();
+    assert!(plan.target.is_supported());
+    if let TranscodeAction::Encode(enc) = plan.action {
+        assert!(enc.is_supported());
+    }
+
+    let mut req_hdrs = HeaderMap::new();
+    req_hdrs.insert(KnownHeader::AcceptEncoding, b"zstd, br, gzip, identity").unwrap();
+    let mut resp_hdrs = HeaderMap::new();
+    resp_hdrs.insert(KnownHeader::ContentType, b"application/json").unwrap();
+    resp_hdrs.insert(KnownHeader::ContentLength, b"2048").unwrap();
+    let hdr_dec = negotiate_transcoding_headers(Some(200), Some(&req_hdrs), &resp_hdrs, &policy).unwrap();
+    assert!(hdr_dec.plan.target.is_supported());
+
+    // Stacked transcode override rejects disabled origin layers early.
+    let stacked_req = TranscodeRequest::new().with_content_encoding(b"gzip, br").with_accept_encoding(b"zstd, identity").with_content_type(b"text/plain").with_content_length(2048);
+    let stacked_res = negotiate_transcoding_request(&stacked_req, &TranscodePolicy::new().with_allow_stacked_transcode(true));
+    if cfg!(all(feature = "deflate", feature = "brotli")) {
+        let dec = stacked_res.unwrap();
+        assert!(dec.plan.target.is_supported());
+    } else {
+        assert_eq!(stacked_res, Err(CodecError::UnsupportedEncoding));
+    }
+
+    // 3. Fallible constructors fail early with UnsupportedEncoding for every disabled codec, and succeed for identity.
+    assert!(ContentEncodingDecoder::try_from_encoding(ContentEncoding::Identity).is_ok());
+    assert!(ContentEncodingDecoder::try_from_encodings(&[ContentEncoding::Identity]).is_ok());
+    assert!(ContentEncodingEncoder::try_new(ContentEncoding::Identity).is_ok());
+    assert!(ContentEncodingEncoder::try_with_level(ContentEncoding::Identity, CompressionLevel::Fast).is_ok());
+
+    for (enc, tok) in [(ContentEncoding::Gzip, b"gzip".as_slice()), (ContentEncoding::Deflate, b"deflate"), (ContentEncoding::Br, b"br"), (ContentEncoding::Zstd, b"zstd")] {
+        if !enc.is_supported() {
+            assert_eq!(ContentEncodingDecoder::try_from_encoding(enc).unwrap_err(), CodecError::UnsupportedEncoding);
+            assert_eq!(ContentEncodingDecoder::try_from_encodings(&[enc]).unwrap_err(), CodecError::UnsupportedEncoding);
+            assert_eq!(ContentEncodingDecoder::from_header(tok).unwrap_err(), CodecError::UnsupportedEncoding);
+            assert_eq!(ContentEncodingEncoder::try_new(enc).unwrap_err(), CodecError::UnsupportedEncoding);
+            assert_eq!(ContentEncodingEncoder::try_with_level(enc, CompressionLevel::Fast).unwrap_err(), CodecError::UnsupportedEncoding);
+            assert_eq!(ContentEncodingEncoder::from_token(tok).unwrap_err(), CodecError::UnsupportedEncoding);
+            assert_eq!(ContentEncodingEncoder::from_token_with_level(tok, CompressionLevel::Fast).unwrap_err(), CodecError::UnsupportedEncoding);
+            assert_eq!(ContentTranscoder::from_encodings(ContentEncoding::Identity, enc, CompressionLevel::Fast).unwrap_err(), CodecError::UnsupportedEncoding);
+            assert_eq!(ContentTranscoder::from_encodings(enc, ContentEncoding::Identity, CompressionLevel::Fast).unwrap_err(), CodecError::UnsupportedEncoding);
+            assert_eq!(ContentTranscoder::from_header_with_guard(tok, ContentEncoding::Identity, CompressionLevel::Fast, DecompressionGuardConfig::new()).unwrap_err(), CodecError::UnsupportedEncoding);
+            assert_eq!(ContentTranscoder::from_header_with_guard(b"identity", enc, CompressionLevel::Fast, DecompressionGuardConfig::new()).unwrap_err(), CodecError::UnsupportedEncoding);
+            // If client does not accept identity and only asks for a disabled codec, negotiation fails cleanly.
+            assert_eq!(negotiate_transcoding(ContentEncoding::Identity, Some(tok), Some(b"text/plain"), Some(2048), &policy).unwrap().action, TranscodeAction::PassThrough(ContentEncoding::Identity));
+            let no_id_policy = policy.with_allowed_client(AllowedEncodings::all().with_identity(false));
+            assert_eq!(negotiate_transcoding(ContentEncoding::Identity, Some(tok), Some(b"text/plain"), Some(2048), &no_id_policy), Err(CodecError::UnsupportedEncoding));
+        }
+    }
+
+    #[cfg(feature = "std")]
+    {
+        use marbhttp_body::codec::{CodecReader, CodecWriter};
+        use std::io::{Cursor, Read, Write};
+
+        let mut w = CodecWriter::from_token(Vec::new(), b"identity").unwrap();
+        w.write_all(b"std-without-codecs-ok").unwrap();
+        let wire = w.finish().unwrap();
+        let mut out = Vec::new();
+        CodecReader::from_content_encoding(Cursor::new(wire), b"identity").unwrap().read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"std-without-codecs-ok");
+
+        for (enc, tok) in [(ContentEncoding::Gzip, b"gzip".as_slice()), (ContentEncoding::Br, b"br"), (ContentEncoding::Zstd, b"zstd")] {
+            if !enc.is_supported() {
+                assert_eq!(CodecWriter::from_token(Vec::<u8>::new(), tok).unwrap_err(), CodecError::UnsupportedEncoding);
+                assert_eq!(CodecReader::from_content_encoding(Cursor::new(b"".as_slice()), tok).unwrap_err(), CodecError::UnsupportedEncoding);
+                assert_eq!(CodecReader::encode_from_token(Cursor::new(b"".as_slice()), tok).unwrap_err(), CodecError::UnsupportedEncoding);
+            }
+        }
+    }
 }

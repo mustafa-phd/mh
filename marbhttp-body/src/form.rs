@@ -748,9 +748,10 @@ impl<P: FormEncodePolicy> FormEncoder<P> {
         }
         FE::SinkOverflow
     }
-    #[inline]
-    fn field_inner<const CHECK: bool, S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], cfg: Option<&FormConfig>, out: &mut S) -> Result<usize, FE> {
-        let (need_amp, base) = (self.fields_written > 0, usize::from(self.fields_written > 0) + 1);
+    #[inline(always)]
+    fn check_field_limits<const CHECK: bool>(&self, name: &[u8], value: &[u8], cfg: Option<&FormConfig>) -> Result<(bool, usize, u64), FE> {
+        let need_amp = self.fields_written > 0;
+        let base = usize::from(need_amp) + 1;
         let rem_budget = if CHECK && let Some(cfg) = cfg {
             bail_if!(self.fields_written >= cfg.max_fields, FE::TooManyFields);
             bail_if!(name.len() > cfg.max_name_bytes, FE::NameTooLong);
@@ -759,6 +760,28 @@ impl<P: FormEncodePolicy> FormEncoder<P> {
         } else {
             u64::MAX
         };
+        Ok((need_amp, base, rem_budget))
+    }
+    #[inline(always)]
+    fn copy_raw_field(dst: &mut [u8], need_amp: bool, name: &[u8], value: &[u8]) {
+        let mut p = usize::from(need_amp);
+        if need_amp {
+            dst[0] = b'&';
+        }
+        dst[p..p + name.len()].copy_from_slice(name);
+        p += name.len();
+        dst[p] = b'=';
+        dst[p + 1..p + 1 + value.len()].copy_from_slice(value);
+    }
+    #[inline(always)]
+    fn commit_field(&mut self, written: usize) -> usize {
+        self.fields_written += 1;
+        self.wire_written = self.wire_written.saturating_add(written as u64);
+        written
+    }
+    #[inline]
+    fn field_inner<const CHECK: bool, S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], cfg: Option<&FormConfig>, out: &mut S) -> Result<usize, FE> {
+        let (need_amp, base, rem_budget) = self.check_field_limits::<CHECK>(name, value, cfg)?;
         #[inline]
         fn write_raw_field<S2: ByteSink + ?Sized>(need_amp: bool, name: &[u8], value: &[u8], total: usize, out: &mut S2) -> Result<(), FE> {
             out.reserve(total);
@@ -776,22 +799,13 @@ impl<P: FormEncodePolicy> FormEncoder<P> {
             bail_if!(CHECK && (total as u64) > rem_budget, FE::TotalBytesTooLarge);
             if out.is_unbounded() {
                 write_raw_field(need_amp, name, value, total, out)?;
-                (self.fields_written, self.wire_written) = (self.fields_written + 1, self.wire_written.saturating_add(total as u64));
-                return Ok(total);
+                return Ok(self.commit_field(total));
             }
             if !out.claim_is_zero_fill()
                 && let Some(dst) = out.try_claim_slice(total)
             {
-                let mut p = usize::from(need_amp);
-                if need_amp {
-                    dst[0] = b'&';
-                }
-                dst[p..p + name.len()].copy_from_slice(name);
-                p += name.len();
-                dst[p] = b'=';
-                dst[p + 1..total].copy_from_slice(value);
-                (self.fields_written, self.wire_written) = (self.fields_written + 1, self.wire_written.saturating_add(total as u64));
-                return Ok(total);
+                Self::copy_raw_field(dst, need_amp, name, value);
+                return Ok(self.commit_field(total));
             }
         }
         let n = write_atomic(out, |out| -> Result<(), FE> {
@@ -819,8 +833,7 @@ impl<P: FormEncodePolicy> FormEncoder<P> {
                 e
             }
         })?;
-        (self.fields_written, self.wire_written) = (self.fields_written + 1, self.wire_written.saturating_add(n as u64));
-        Ok(n)
+        Ok(self.commit_field(n))
     }
     #[doc = "Encodes one `(name, value)` pair atomically into `out` per WHATWG URL Standard §5.2, enforcing any configured policy and returning wire bytes written."]
     #[inline]
@@ -842,29 +855,14 @@ impl<P: FormEncodePolicy> FormEncoder<P> {
     #[cfg(feature = "std")]
     #[inline]
     fn write_field_vectored_inner<const CHECK: bool, W: std::io::Write>(&mut self, name: &[u8], value: &[u8], cfg: Option<&FormConfig>, writer: &mut W) -> Result<usize, FormWriteError> {
-        let (need_amp, base) = (self.fields_written > 0, usize::from(self.fields_written > 0) + 1);
-        let rem_budget = if CHECK && let Some(cfg) = cfg {
-            bail_if!(self.fields_written >= cfg.max_fields, FormWriteError::Form(FE::TooManyFields));
-            bail_if!(name.len() > cfg.max_name_bytes, FormWriteError::Form(FE::NameTooLong));
-            bail_if!(value.len() > cfg.max_value_bytes, FormWriteError::Form(FE::ValueTooLong));
-            cfg.max_total_bytes.saturating_sub(self.wire_written)
-        } else {
-            u64::MAX
-        };
+        let (need_amp, base, rem_budget) = self.check_field_limits::<CHECK>(name, value, cfg).map_err(FormWriteError::Form)?;
         let (nf, vf) = (find_form_unsafe(name), find_form_unsafe(value));
         if nf == name.len() && vf == value.len() {
             let total = base.checked_add(name.len()).and_then(|n| n.checked_add(value.len())).ok_or(FormWriteError::Form(FE::SinkOverflow))?;
             bail_if!(CHECK && (total as u64) > rem_budget, FormWriteError::Form(FE::TotalBytesTooLarge));
             if total <= 256 {
                 let mut stack = [0u8; 256];
-                let mut p = usize::from(need_amp);
-                if need_amp {
-                    stack[0] = b'&';
-                }
-                stack[p..p + name.len()].copy_from_slice(name);
-                p += name.len();
-                stack[p] = b'=';
-                stack[p + 1..total].copy_from_slice(value);
+                Self::copy_raw_field(&mut stack[..total], need_amp, name, value);
                 writer.write_all(&stack[..total])?;
             } else if need_amp {
                 let iov = [std::io::IoSlice::new(b"&"), std::io::IoSlice::new(name), std::io::IoSlice::new(b"="), std::io::IoSlice::new(value)];
@@ -873,8 +871,7 @@ impl<P: FormEncodePolicy> FormEncoder<P> {
                 let iov = [std::io::IoSlice::new(name), std::io::IoSlice::new(b"="), std::io::IoSlice::new(value)];
                 crate::io::write_all_io_slices(writer, &iov)?;
             }
-            (self.fields_written, self.wire_written) = (self.fields_written + 1, self.wire_written.saturating_add(total as u64));
-            return Ok(total);
+            return Ok(self.commit_field(total));
         }
         let mut stack = [0u8; 512];
         let mut sink = crate::SliceSink::new(&mut stack);

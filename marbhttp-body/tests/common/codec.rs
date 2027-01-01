@@ -193,7 +193,7 @@ fn common_codec_helpers_smoke() {
     assert_eq!(run_codec_chunked(&mut marbhttp_body::codec::IdentityCodec::new(), b"hi", 1, 1).unwrap(), b"hi");
     assert!(drain_codec(&mut marbhttp_body::codec::IdentityCodec::new(), &id_wire, &mut id_pos, &mut id_out, true, 16));
     assert_eq!(id_out, b"hi");
-    #[cfg(feature = "std")]
+    #[cfg(all(feature = "std", feature = "deflate"))]
     {
         let (mut enc, mut wire, mut out, mut pos) = (marbhttp_body::codec::DeflateEncoder::new(), Vec::new(), Vec::new(), 0);
         feed_and_sync_flush(&mut enc, b"hi", &mut wire, 64);

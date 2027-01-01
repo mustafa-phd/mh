@@ -642,7 +642,7 @@ mod alloc_tests {
     }
 }
 
-#[cfg(feature = "std")]
+#[cfg(all(feature = "std", feature = "deflate", feature = "brotli", feature = "zstd"))]
 mod std_codec_io_tests {
     use marbhttp_body::codec::{BrotliDecoder, BrotliEncoder, CodecError, CodecReader, CodecWriter, ContentEncodingDecoder, GzipDecoder, GzipEncoder, StreamCodec, ZstdDecoder, ZstdEncoder};
     use std::io::{self, Read, Write};

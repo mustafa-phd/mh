@@ -55,6 +55,26 @@ impl AllowedEncodings {
     pub const fn all() -> Self {
         Self(Self::ALL_BITS)
     }
+    /// Allows all `Content-Encoding` algorithms compiled into the current crate build.
+    #[inline(always)]
+    pub const fn supported() -> Self {
+        let mut bits = Self::IDENTITY_BIT;
+        if cfg!(feature = "deflate") {
+            bits |= Self::GZIP_BIT | Self::DEFLATE_BIT;
+        }
+        if cfg!(feature = "zstd") {
+            bits |= Self::ZSTD_BIT;
+        }
+        if cfg!(feature = "brotli") {
+            bits |= Self::BR_BIT;
+        }
+        Self(bits)
+    }
+    /// Returns the intersection of two [`AllowedEncodings`] masks.
+    #[inline(always)]
+    pub const fn intersect(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
     /// Disallows all `Content-Encoding` algorithms.
     #[inline(always)]
     pub const fn none() -> Self {
@@ -157,6 +177,16 @@ impl ContentEncoding {
             None
         } else {
             Some(self.as_str())
+        }
+    }
+    /// Returns `true` if this encoding is compiled into the current crate build (`identity` is always supported).
+    #[inline(always)]
+    pub const fn is_supported(self) -> bool {
+        match self {
+            Self::Identity => true,
+            Self::Gzip | Self::Deflate => cfg!(feature = "deflate"),
+            Self::Zstd => cfg!(feature = "zstd"),
+            Self::Br => cfg!(feature = "brotli"),
         }
     }
 }
@@ -4488,24 +4518,32 @@ mod inflate {
         pub fn from_encoding(encoding: ContentEncoding) -> Self {
             Self::build(&[encoding], &DecoderPolicy::with_max_depth(DEFAULT_MAX_ENCODING_DEPTH))
         }
+        /// Builds a streaming decoder directly from a single typed [`ContentEncoding`], returning
+        /// `Err(CodecError::UnsupportedEncoding)` if the encoding's crate feature is disabled.
+        #[inline]
+        pub fn try_from_encoding(encoding: ContentEncoding) -> Result<Self, CE> {
+            bail_if!(!encoding.is_supported(), CE::UnsupportedEncoding);
+            Ok(Self::from_encoding(encoding))
+        }
         #[doc(hidden)]
         #[inline]
         pub fn from_encoding_outer_guarded_with_policy(
             encoding: ContentEncoding, max_depth: usize, guard: DecompressionGuardConfig, allowed: AllowedEncodings, max_gzip_header_bytes: usize, max_zstd_window_bytes: usize, max_brotli_window_bytes: usize,
         ) -> Result<Self, CE> {
-            bail_if!(!allowed.allows(encoding), CE::UnsupportedEncoding);
+            bail_if!(!allowed.allows(encoding) || !encoding.is_supported(), CE::UnsupportedEncoding);
             bail_if!(encoding != ContentEncoding::Identity && max_depth == 0, CE::EncodingDepthExceeded);
             Ok(Self::build(&[encoding], &DecoderPolicy { max_depth, guard_cfg: Some(guard), allowed, max_gzip_header_bytes, max_zstd_window_bytes, max_brotli_window_bytes, outer_guarded: true }))
         }
         fn from_header_inner(content_encoding: &[u8], policy: DecoderPolicy) -> Result<Self, CE> {
+            let allowed = policy.allowed.intersect(AllowedEncodings::supported());
             if policy.max_depth <= 4 {
                 let (mut inline, mut count) = ([ContentEncoding::Identity; 4], 0usize);
-                parse_content_encoding_with(content_encoding, policy.max_depth, policy.allowed, |enc| (inline[count], count) = (enc, count + 1))?;
+                parse_content_encoding_with(content_encoding, policy.max_depth, allowed, |enc| (inline[count], count) = (enc, count + 1))?;
                 inline[..count].reverse();
                 return Ok(Self::build(&inline[..count], &policy));
             }
             let mut encodings = Vec::new();
-            parse_content_encoding_with(content_encoding, policy.max_depth, policy.allowed, |enc| encodings.push(enc))?;
+            parse_content_encoding_with(content_encoding, policy.max_depth, allowed, |enc| encodings.push(enc))?;
             encodings.reverse();
             Ok(Self::build(&encodings, &policy))
         }
@@ -4514,6 +4552,15 @@ mod inflate {
         #[inline]
         pub fn from_encodings(encodings: &[ContentEncoding]) -> Self {
             Self::build(encodings, &DecoderPolicy::with_max_depth(DEFAULT_MAX_ENCODING_DEPTH))
+        }
+        /// Builds a streaming decoder from an explicit slice of [`ContentEncoding`] values in decode order,
+        /// returning `Err(CodecError::UnsupportedEncoding)` if any layer's crate feature is disabled.
+        #[inline]
+        pub fn try_from_encodings(encodings: &[ContentEncoding]) -> Result<Self, CE> {
+            for &enc in encodings {
+                bail_if!(!enc.is_supported(), CE::UnsupportedEncoding);
+            }
+            Ok(Self::from_encodings(encodings))
         }
         fn build(encodings: &[ContentEncoding], p: &DecoderPolicy) -> Self {
             let non_id = encodings.iter().filter(|&&e| e != ContentEncoding::Identity).count();
@@ -6137,6 +6184,21 @@ mod deflate {
         pub fn new(encoding: ContentEncoding) -> Self {
             Self::with_level(encoding, CompressionLevel::Default)
         }
+        /// Creates a new outbound encoder for `encoding` using [`CompressionLevel::Default`], returning
+        /// `Err(CodecError::UnsupportedEncoding)` if the encoding's crate feature is disabled.
+        #[inline]
+        pub fn try_new(encoding: ContentEncoding) -> Result<Self, CE> {
+            Self::try_with_level(encoding, CompressionLevel::Default)
+        }
+        /// Creates a new outbound encoder for `encoding` with the given [`CompressionLevel`], returning
+        /// `Err(CodecError::UnsupportedEncoding)` if the encoding's crate feature is disabled.
+        #[inline]
+        pub fn try_with_level(encoding: ContentEncoding, level: CompressionLevel) -> Result<Self, CE> {
+            if !encoding.is_supported() {
+                return Err(CE::UnsupportedEncoding);
+            }
+            Ok(Self::with_level(encoding, level))
+        }
         /// Creates a new outbound encoder for `encoding` with the given [`CompressionLevel`].
         #[inline]
         pub fn with_level(encoding: ContentEncoding, _level: CompressionLevel) -> Self {
@@ -6165,7 +6227,7 @@ mod deflate {
         /// with the given [`CompressionLevel`].
         #[inline]
         pub fn from_token_with_level(token: &[u8], level: CompressionLevel) -> Result<Self, CE> {
-            Ok(Self::with_level(ContentEncoding::from_token(token)?, level))
+            Self::try_with_level(ContentEncoding::from_token(token)?, level)
         }
         /// Returns the active [`ContentEncoding`] selected for this encoder.
         #[inline(always)]
@@ -6265,7 +6327,7 @@ mod std_io {
             }
         };
     }
-    /// Streaming [`std::io::Write`] adapter applying any [`StreamCodec`] (such as [`crate::codec::GzipEncoder`]) to an underlying writer.
+    /// Streaming [`std::io::Write`] adapter applying any [`StreamCodec`] (such as `GzipEncoder`) to an underlying writer.
     #[derive(Debug)]
     pub struct CodecWriter<W, C, const BUF: usize = 8192> {
         writer: W,
@@ -6294,29 +6356,22 @@ mod std_io {
                 self.out.resize(cap, 0);
             }
         }
-        fn drain_loop(&mut self, stall_kind: ErrorKind, mut step: impl FnMut(&mut C, &mut [u8]) -> Result<CodecProgress, CodecError>) -> io::Result<()> {
+        #[inline(always)]
+        fn with_out_buf<T>(&mut self, f: impl FnOnce(&mut W, &mut C, &mut [u8]) -> io::Result<T>) -> io::Result<T> {
             if BUF <= 8192 && self.out.is_empty() {
                 let cap = BUF.clamp(64, 8192);
                 let mut stack_out = [0u8; 8192];
-                let out_slice = &mut stack_out[..cap];
-                loop {
-                    let p = step(&mut self.codec, out_slice).map_err(invalid_data)?;
-                    if p.produced > 0 {
-                        self.writer.write_all(&out_slice[..p.produced])?;
-                    }
-                    if p.finished {
-                        return Ok(());
-                    }
-                    if p.produced == 0 {
-                        return Err(io::Error::new(stall_kind, CodecError::UnexpectedEof));
-                    }
-                }
+                f(&mut self.writer, &mut self.codec, &mut stack_out[..cap])
+            } else {
+                self.ensure_out();
+                f(&mut self.writer, &mut self.codec, &mut self.out)
             }
-            self.ensure_out();
-            loop {
-                let p = step(&mut self.codec, &mut self.out).map_err(invalid_data)?;
+        }
+        fn drain_loop(&mut self, stall_kind: ErrorKind, mut step: impl FnMut(&mut C, &mut [u8]) -> Result<CodecProgress, CodecError>) -> io::Result<()> {
+            self.with_out_buf(|writer, codec, out_slice| loop {
+                let p = step(codec, out_slice).map_err(invalid_data)?;
                 if p.produced > 0 {
-                    self.writer.write_all(&self.out[..p.produced])?;
+                    writer.write_all(&out_slice[..p.produced])?;
                 }
                 if p.finished {
                     return Ok(());
@@ -6324,7 +6379,7 @@ mod std_io {
                 if p.produced == 0 {
                     return Err(io::Error::new(stall_kind, CodecError::UnexpectedEof));
                 }
-            }
+            })
         }
         /// Finalizes the codec stream (flushing all pending compressed/decoded bytes and trailers), flushes the underlying writer, and returns `W`.
         pub fn finish(mut self) -> io::Result<W> {
@@ -6338,28 +6393,10 @@ mod std_io {
             if buf.is_empty() {
                 return Ok(0);
             }
-            if BUF <= 8192 && self.out.is_empty() {
-                let cap = BUF.clamp(64, 8192);
-                let mut stack_out = [0u8; 8192];
-                let out_slice = &mut stack_out[..cap];
-                loop {
-                    let p = self.codec.process(buf, out_slice, false).map_err(invalid_data)?;
-                    if p.produced > 0 {
-                        self.writer.write_all(&out_slice[..p.produced])?;
-                    }
-                    if p.consumed > 0 {
-                        return Ok(p.consumed);
-                    }
-                    if p.produced == 0 {
-                        return Err(io::Error::new(ErrorKind::WriteZero, CodecError::AlreadyFinished));
-                    }
-                }
-            }
-            self.ensure_out();
-            loop {
-                let p = self.codec.process(buf, &mut self.out, false).map_err(invalid_data)?;
+            self.with_out_buf(|writer, codec, out_slice| loop {
+                let p = codec.process(buf, out_slice, false).map_err(invalid_data)?;
                 if p.produced > 0 {
-                    self.writer.write_all(&self.out[..p.produced])?;
+                    writer.write_all(&out_slice[..p.produced])?;
                 }
                 if p.consumed > 0 {
                     return Ok(p.consumed);
@@ -6367,7 +6404,7 @@ mod std_io {
                 if p.produced == 0 {
                     return Err(io::Error::new(ErrorKind::WriteZero, CodecError::AlreadyFinished));
                 }
-            }
+            })
         }
         fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
             let mut total = 0usize;
