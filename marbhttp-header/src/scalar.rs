@@ -734,9 +734,29 @@ pub(crate) fn parse_abs_port_inline(ps: &[u8], i: usize) -> Option<(Option<u16>,
     }
     Some((Some(p as u16), k))
 }
+#[inline(always)]
+pub(crate) fn parse_abs_port_after_host(ps: &[u8], end: usize) -> Option<(Option<u16>, usize)> {
+    match ps.get(end).copied() {
+        None | Some(b'/' | b'?') => Some((None, end)),
+        Some(b':') => parse_abs_port_inline(ps, end + 1),
+        _ => None,
+    }
+}
+#[inline(always)]
+pub(crate) fn build_abs_target(
+    base_off: u32, scheme_len: usize, auth_start: usize, host_len: usize, port: Option<u16>, kind: marbhttp_header_secure::uri::HostKind, pq: Option<marbhttp_header_secure::uri::PathAndQuery>,
+) -> marbhttp_header_secure::uri::ParsedTarget {
+    use marbhttp_header_secure::uri::{Authority, ParsedTarget, TargetForm};
+    ParsedTarget {
+        form: TargetForm::Absolute,
+        scheme: Some(Span { off: base_off, len: scheme_len as u32 }),
+        authority: Some(Authority { host: Span { off: base_off + auth_start as u32, len: host_len as u32 }, port, kind }),
+        path_and_query: pq,
+    }
+}
 #[inline(never)]
 pub(crate) fn scan_abs_http_short(ps: &[u8], base_off: u32) -> Option<marbhttp_header_secure::uri::ParsedTarget> {
-    use marbhttp_header_secure::uri::{Authority, HostKind, ParsedTarget, TargetForm};
+    use marbhttp_header_secure::uri::HostKind;
     let len = ps.len();
     let scheme_len = parse_http_scheme_len(read_le_u64(ps, 0))?;
     let auth_start = scheme_len + 3;
@@ -790,21 +810,11 @@ pub(crate) fn scan_abs_http_short(ps: &[u8], base_off: u32) -> Option<marbhttp_h
         }
         (hlen, HostKind::RegName)
     };
-    let end = auth_start + host_len;
-    let (port, a_end) = match ps.get(end).copied() {
-        None | Some(b'/' | b'?') => (None, end),
-        Some(b':') => parse_abs_port_inline(ps, end + 1)?,
-        _ => return None,
-    };
+    let (port, a_end) = parse_abs_port_after_host(ps, auth_start + host_len)?;
     let pq = match ps.get(a_end).copied() {
         None => None,
         Some(b'/' | b'?') => Some(crate::simd::scan_uri_pq_fast(&ps[a_end..], base_off + a_end as u32)?),
         _ => return None,
     };
-    Some(ParsedTarget {
-        form: TargetForm::Absolute,
-        scheme: Some(Span { off: base_off, len: scheme_len as u32 }),
-        authority: Some(Authority { host: Span { off: base_off + auth_start as u32, len: host_len as u32 }, port, kind }),
-        path_and_query: pq,
-    })
+    Some(build_abs_target(base_off, scheme_len, auth_start, host_len, port, kind, pq))
 }

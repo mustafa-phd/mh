@@ -15,8 +15,9 @@
 use super::MAX_TOTAL;
 #[cfg(target_arch = "x86_64")]
 use super::{
-    avx2_align32_advance, avx2_ctl_tail_plan, hdr_tail_window, hdr_tail_window_32, merge_range_pair, pack_secure_req_native, pack_secure_resp_native, range_dec_shift32, range_dec_shift64, range_ows_span_clean,
-    range_pair_shift, range_tail_shift, shift_range_tail, Avx2CtlTailPlan, MAX_SECURE_NATIVE_TOTAL,
+    avx2_align32_advance, avx2_ctl_fast_skip_in_bounds, avx2_ctl_fast_skip_offsets, avx2_ctl_main_hdr_offsets, avx2_ctl_main_in_bounds, avx2_ctl_main_window_offsets, avx2_ctl_safe_end, avx2_ctl_tail_plan,
+    avx2_native_req_plan, hdr_tail_window, hdr_tail_window_32, merge_range_pair, pack_secure_req_native, pack_secure_resp_native, range_dec_shift32, range_dec_shift64, range_ows_span_clean, range_pair_shift,
+    range_tail_shift, shift_range_tail, Avx2CtlTailPlan, Avx2NativeReqPlan, MAX_SECURE_NATIVE_TOTAL, SEC_NATIVE_HOST0_VALID_BIT,
 };
 #[cfg(target_arch = "x86_64")]
 use crate::span::Span;
@@ -156,10 +157,11 @@ fn kani_range_ows_span_and_chunk_shifts_in_bounds() {
     assert_eq!(clean, expected);
 }
 
-/// Proves the native AVX2 CTL-first header loop main-window pointer invariants:
-/// under `32 <= total <= MAX_TOTAL`, `chunk_base + 64 <= total.saturating_sub(31)`, `bit < 64`,
-/// and `line_start <= chunk_base + bit`, every unaligned/SIMD read in the main loop (the single
-/// branchless 32-byte `alnum_dash_mask_256` name scan and `u32` `: ` check) stays strictly within `0..total`.
+/// Proves the native AVX2 CTL-first header loop main-window pointer invariants by exercising the
+/// production `avx2_ctl_main_window_plan`, `avx2_ctl_fast_skip_window`, and `avx2_ctl_main_hdr_offsets`
+/// helpers: under `32 <= total <= MAX_TOTAL`, `bit < 64`, and `line_start <= at`, every 32-byte SIMD
+/// load (main 64B window, 128B `vpminsb` fast-skip, 32B `alnum_dash_mask_256` name scan) and `u16`/`u32`
+/// unaligned read stays strictly within `0..total`.
 #[cfg(target_arch = "x86_64")]
 #[kani::proof]
 fn kani_avx2_ctl_main_loop_pointer_bounds() {
@@ -169,26 +171,37 @@ fn kani_avx2_ctl_main_loop_pointer_bounds() {
     let line_start: usize = kani::any();
     let nlen: usize = kani::any();
     kani::assume((32..=MAX_TOTAL).contains(&total));
-    let safe_end = total.saturating_sub(31);
-    kani::assume(chunk_base + 64 <= safe_end);
+    kani::assume(chunk_base <= total);
     kani::assume(bit < 64);
-    let at = chunk_base + bit;
-    kani::assume(line_start <= at);
+    kani::assume((1..=31).contains(&nlen));
 
-    // Both 32B loads at chunk_base and chunk_base + 32 stay within 0..total.
-    assert!(chunk_base + 64 <= total);
-    // `at + 32 <= total` guarantees 2-byte CRLF read at `at` and 32-byte name load at `line_start`.
-    assert!(at + 32 <= total);
-    assert!(at + 2 <= total);
-    assert!(line_start + 32 <= total);
+    let safe_end = avx2_ctl_safe_end(total);
+    if avx2_ctl_main_in_bounds(safe_end, chunk_base) {
+        let (lo, hi) = avx2_ctl_main_window_offsets(chunk_base);
+        assert_eq!(lo, chunk_base);
+        assert_eq!(hi, chunk_base + 32);
+        assert!(lo + 32 <= total && hi + 32 <= total);
 
-    // Single-stage 32B scan: `1 <= nlen <= 31` with `cp = line_start + nlen <= at` -> 4-byte `: ` check at `cp` is in bounds.
-    if (1..=31).contains(&nlen) {
-        let cp = line_start + nlen;
+        let (at, cp) = avx2_ctl_main_hdr_offsets(chunk_base, bit, line_start, nlen);
+        kani::assume(line_start <= at);
+        // `at + 32 <= total` guarantees 2-byte CRLF read at `at` and 32-byte name load at `line_start`.
+        assert!(at + 32 <= total);
+        assert!(at + 2 <= total);
+        assert!(line_start + 32 <= total);
+
         if cp <= at && at > line_start {
             assert!(cp + 4 <= total);
             assert!(at - 1 >= line_start && at - 1 < total);
         }
+    }
+
+    if avx2_ctl_fast_skip_in_bounds(safe_end, chunk_base) {
+        let [o0, o1, o2, o3] = avx2_ctl_fast_skip_offsets(chunk_base);
+        assert_eq!(o0, chunk_base);
+        assert_eq!(o1, chunk_base + 32);
+        assert_eq!(o2, chunk_base + 64);
+        assert_eq!(o3, chunk_base + 96);
+        assert!(o3 + 32 <= total);
     }
 }
 
@@ -256,7 +269,7 @@ fn kani_hdr_tail_window_32_pointer_and_shift_bounds() {
 }
 
 /// Proves pointer and shift bounds for the native AVX2 short (`rem <= 64`) and medium (`68..=96`)
-/// request fast paths in `parse_request_native_avx2` and `parse_request_native_med`.
+/// request fast paths by exercising the production `avx2_native_req_plan` and `hdr_tail_window_32` helpers.
 #[cfg(target_arch = "x86_64")]
 #[kani::proof]
 fn kani_avx2_native_short_and_med_bounds() {
@@ -269,34 +282,47 @@ fn kani_avx2_native_short_and_med_bounds() {
     // 16-byte `GET / HTTP/1.x\r\n` fast-path loads at offsets 0 and 8 stay strictly within `0..total`.
     assert!(total >= 16);
 
-    if (11..=32).contains(&rem) {
-        assert!(32 - rem < 32);
-        assert!(rem - 4 < 32);
-        assert!(hs + 8 <= total);
-        assert!(total >= 5);
-    } else if (33..=64).contains(&rem) {
-        assert!(rem - 32 >= 1 && rem - 32 <= 32);
-        assert!(rem - 4 < 64);
-        assert!(hs + 32 <= total);
-        let b0: usize = kani::any();
-        kani::assume(b0 >= 7 && b0 + 18 <= rem);
-        let eol0 = hs + b0;
-        // 4-byte `e0w` read at `eol0 - 1` covers `[eol0 - 1..eol0 + 3)`.
-        assert!(eol0 >= hs + 7 && eol0 + 3 <= total);
-        let ls1 = eol0 + 2;
-        assert!(ls1 + 16 <= total);
-    } else if (68..=96).contains(&rem) {
-        let tail_rem = rem - 64;
-        assert!((4..=32).contains(&tail_rem));
-        assert!(32 - tail_rem <= 28);
-        assert!(tail_rem - 4 <= 28);
-        assert!(hs + 64 < total);
-        let b0: usize = kani::any();
-        let b1: usize = kani::any();
-        kani::assume((7..62).contains(&b0) && b1 > b0 + 4 && b1 < 62 && b1 + 18 <= rem);
-        let ls1 = hs + b0 + 2;
-        let ls2 = hs + b1 + 2;
-        assert!(ls1 + 16 < ls2 + 16 && ls2 + 16 <= total);
+    match avx2_native_req_plan(total, hs) {
+        Avx2NativeReqPlan::OneHdrSmall { load_off, rshift } => {
+            assert!((11..=26).contains(&rem));
+            assert!(load_off + 16 <= total);
+            assert!(rshift < 16);
+            assert!(hs + 8 <= total);
+        }
+        Avx2NativeReqPlan::OneHdrWide { load_off, ctl_rshift, host_rshift, tail_shift } => {
+            assert!((27..=32).contains(&rem));
+            assert!(load_off + 32 <= total);
+            assert!(ctl_rshift < 32 && host_rshift < 32 && tail_shift < 32);
+            assert!(hs + 8 <= total);
+        }
+        Avx2NativeReqPlan::TwoHdr { lo_off, hi_off, hi_lshift, tail_shift } => {
+            assert!((33..=64).contains(&rem));
+            assert!(lo_off + 32 <= total && hi_off + 32 <= total);
+            assert!((1..=32).contains(&hi_lshift) && tail_shift < 64);
+            let b0: usize = kani::any();
+            kani::assume(b0 >= 7 && b0 + 18 <= rem);
+            let eol0 = hs + b0;
+            assert!(eol0 >= hs + 7 && eol0 + 3 <= total);
+            let ls1 = eol0 + 2;
+            let (off1, sh1) = hdr_tail_window_32(total, ls1);
+            assert!(off1 + 32 <= total && sh1 < 32);
+        }
+        Avx2NativeReqPlan::ThreeHdrMed { lo_off, mid_off, hi_off, tail_rshift, tail_shift } => {
+            assert!((68..=96).contains(&rem));
+            assert!(lo_off + 32 <= total && mid_off + 32 < total && hi_off + 32 <= total);
+            assert!((4..=32).contains(&(rem - 64)) && tail_rshift <= 28 && tail_shift <= 28);
+            let b0: usize = kani::any();
+            let b1: usize = kani::any();
+            kani::assume((7..62).contains(&b0) && b1 > b0 + 4 && b1 < 62 && b1 + 18 <= rem);
+            let (ls1, ls2) = (hs + b0 + 2, hs + b1 + 2);
+            let (off1, sh1) = hdr_tail_window_32(total, ls1);
+            let (off2, sh2) = hdr_tail_window_32(total, ls2);
+            assert!(off1 + 32 <= total && sh1 < 32);
+            assert!(off2 + 32 <= total && sh2 < 32);
+        }
+        Avx2NativeReqPlan::Long => {
+            assert!(rem < 11 || (65..=67).contains(&rem) || rem > 96);
+        }
     }
 }
 
@@ -343,6 +369,7 @@ fn kani_pack_secure_req_native_roundtrip() {
     assert_eq!(((packed >> 25) & 7) as usize, mlen);
     assert_eq!(((packed >> 28) & 0xffff) as usize, pe);
     assert_eq!(((packed >> 44) & 1) as u8, ver);
+    assert_eq!((packed & SEC_NATIVE_HOST0_VALID_BIT) != 0, host0_valid);
     assert_eq!(((packed >> 45) & 1) != 0, host0_valid);
     assert!(pe >= mlen + 1);
 }

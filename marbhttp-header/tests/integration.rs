@@ -32,3 +32,5 @@ mod simd_cliffs_regression;
 mod simd_parity;
 #[path = "cases/suite.rs"]
 mod suite;
+#[path = "cases/wave_111_113_simd_boundaries.rs"]
+mod wave_111_113_simd_boundaries;
