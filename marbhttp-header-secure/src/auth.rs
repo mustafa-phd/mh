@@ -45,15 +45,14 @@ pub enum AuthScheme<'a> {
     #[doc = "Validated custom RFC 9110 `tchar` scheme token."]
     Other(&'a [u8]),
 }
-#[doc = "Single parsed RFC 9110 §11.2 `auth-param` (`name=value` or `name=\"value\"`)."]
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct AuthParam<'a> {
-    #[doc = "Parameter name (validated `tchar` token)."]
-    pub name: &'a [u8],
-    #[doc = "Parameter value slice (enclosing quotes stripped when `quoted` is `true`)."]
-    pub value: &'a [u8],
-    #[doc = "Whether the wire value was a quoted-string."]
-    pub quoted: bool,
+crate::doc_struct! {
+    #[doc = "Single parsed RFC 9110 §11.2 `auth-param` (`name=value` or `name=\"value\"`)."]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub struct AuthParam<'a> {
+        name: &'a [u8] => "Parameter name (validated `tchar` token).";
+        value: &'a [u8] => "Parameter value slice (enclosing quotes stripped when `quoted` is `true`).";
+        quoted: bool => "Whether the wire value was a quoted-string.";
+    }
 }
 #[doc = "Zero-copy fused iterator over comma-separated RFC 9110 `auth-param` pairs."]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -66,15 +65,14 @@ const _: () = {
     assert!(core::mem::size_of::<Credentials<'_>>() <= 48);
     assert!(core::mem::size_of::<Challenge<'_>>() <= 48);
 };
-#[doc = "Payload accompanying an authentication scheme in credentials or challenges."]
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum AuthPayload<'a> {
-    #[doc = "Scheme only, with no parameters or `token68`."]
-    Empty,
-    #[doc = "Single RFC 9110 `token68` value."]
-    Token68(&'a [u8]),
-    #[doc = "Comma-separated RFC 9110 `auth-param` list."]
-    Params(AuthParamIter<'a>),
+crate::doc_enum! {
+    #[doc = "Payload accompanying an authentication scheme in credentials or challenges."]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum AuthPayload<'a> {
+        "Scheme only, with no parameters or `token68`." => Empty;
+        "Single RFC 9110 `token68` value." => Token68(&'a [u8]);
+        "Comma-separated RFC 9110 `auth-param` list." => Params(AuthParamIter<'a>);
+    }
 }
 #[doc = "Parsed `Authorization` or `Proxy-Authorization` credentials (redacted in [`fmt::Debug`])."]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -182,13 +180,9 @@ pub fn is_valid_token68(s: &[u8]) -> bool {
     while n > 0 && s[n - 1] == b'=' {
         n -= 1;
     }
-    if n == 0 {
-        return false;
-    }
+    crate::ret_if!(n == 0, false);
     let body = &s[..n];
-    if n >= 16 {
-        return scan_all_16(body, bad_token68_body);
-    }
+    crate::ret_if!(n >= 16, scan_all_16(body, bad_token68_body));
     body.iter().all(|&b| (CHAR_FLAGS[b as usize] & CF_AUTH_T68) != 0)
 }
 #[inline(always)]
@@ -216,14 +210,10 @@ fn scan_quoted_trusted(s: &[u8], start: usize) -> (&[u8], usize) {
 }
 #[inline(always)]
 fn scan_alnum_until16(s: &[u8], i: usize, delim: u8) -> Option<usize> {
-    if i + 16 > s.len() {
-        return None;
-    }
+    crate::ret_if!(i + 16 > s.len(), None);
     let c = chunk16(s, i);
     let m = byte_mask_16(c, delim);
-    if m == 0 {
-        return None;
-    }
+    crate::ret_if!(m == 0, None);
     let l = m.trailing_zeros() as usize;
     (l > 0 && !is_nonzero16(bad_alnum_mask16(c, &LEN_MASK[l]))).then_some(i + l)
 }
@@ -328,9 +318,7 @@ fn validate_params_each<'a>(s: &'a [u8], mut visit: impl FnMut(AuthParam<'a>)) -
     let (mut i, len, mut count) = (0usize, s.len(), 0usize);
     loop {
         i = skip_oc_opt(s, i);
-        if i == len {
-            break;
-        }
+        crate::brk_if!(i == len);
         let (param, next) = scan_auth_param::<true>(s, i)?;
         visit(param);
         count += 1;
@@ -341,18 +329,11 @@ fn validate_params_each<'a>(s: &'a [u8], mut visit: impl FnMut(AuthParam<'a>)) -
 }
 /// Validates comma-separated RFC 9110 §11.2 `auth-param` pairs and invokes `visit` for each [`AuthParam`] in a single pass, returning the number of parameters visited.
 ///
-/// Because validation and visitation happen in one pass, `visit` may be invoked for earlier valid
-/// parameters before an error is returned on a later malformed parameter.
+/// Because validation and visitation happen in one pass, `visit` may be invoked for earlier valid parameters before an error is returned on a later malformed parameter.
 ///
 /// ```
-/// use marbhttp_header_secure::auth::parse_auth_params_each;
-/// let mut realm = None;
-/// let count = parse_auth_params_each(b"realm=\"api\", qop=auth", |p| {
-///     if p.name == b"realm" {
-///         realm = Some(p.value);
-///     }
-/// }).unwrap();
-/// assert_eq!((count, realm), (2, Some(b"api".as_slice())));
+/// use marbhttp_header_secure::auth::parse_auth_params_each; let mut realm = None; let count = parse_auth_params_each(b"realm=\"api\", qop=auth", |p| { if p.name == b"realm" { realm = Some(p.value); }
+/// }).unwrap(); assert_eq!((count, realm), (2, Some(b"api".as_slice())));
 /// ```
 #[inline]
 pub fn parse_auth_params_each<'a>(input: &'a [u8], visit: impl FnMut(AuthParam<'a>)) -> Result<usize, AuthError> {
@@ -406,9 +387,7 @@ impl<'a> Iterator for AuthParamIter<'a> {
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         let (s, len) = (self.rest, self.rest.len());
-        if len == 0 {
-            return None;
-        }
+        crate::ret_if!(len == 0, None);
         let i = skip_oc_opt(s, usize::from(s[0] == b' '));
         if i == len {
             self.rest = b"";
@@ -489,18 +468,14 @@ pub fn parse_authorization(input: &[u8]) -> Result<Credentials<'_>, AuthError> {
             AuthScheme::Bearer => return parse_token68_fast(s, skip_sp(s, 7), Credentials::Bearer),
             AuthScheme::Digest => {
                 let rest = skip_sp(s, 7);
-                if rest.is_empty() {
-                    return Err(ctl_or(s, AuthError::InvalidParam));
-                }
+                crate::bail_if!(rest.is_empty(), ctl_or(s, AuthError::InvalidParam));
                 let iter = validate_params_fast(rest).map_err(|e| if e == AuthError::InvalidControlByte { e } else { ctl_or(s, e) })?;
                 return Ok(Credentials::Digest(iter));
             }
             _ => {}
         }
     }
-    if n >= 6 && s[5] == b' ' && matches!(classify_scheme_tchar(&s[..5]), AuthScheme::Basic) {
-        return parse_token68_fast(s, skip_sp(s, 6), Credentials::Basic);
-    }
+    crate::ret_if!(n >= 6 && s[5] == b' ' && matches!(classify_scheme_tchar(&s[..5]), AuthScheme::Basic), parse_token68_fast(s, skip_sp(s, 6), Credentials::Basic));
     parse_authorization_other(s)
 }
 #[inline(always)]
@@ -513,9 +488,7 @@ fn ct_track_basic(b: u8, pos: usize, ctl: &mut u8, colon_idx: &mut usize, found_
 }
 #[inline(always)]
 fn has_basic_ctl(s: &[u8]) -> bool {
-    if s.len() >= 16 {
-        return !scan_all_16(s, |c| crate::map_bytes(c, |b| u8::from(b < 0x20 || b == 0x7F)));
-    }
+    crate::ret_if!(s.len() >= 16, !scan_all_16(s, |c| crate::map_bytes(c, |b| u8::from(b < 0x20 || b == 0x7F))));
     s.iter().any(|&b| b < 0x20 || b == 0x7F)
 }
 /// Constant-time RFC 7617 `Basic` base64 decoder writing into caller buffer `out` and splitting on the first `:`.
@@ -571,9 +544,7 @@ impl<'a> ChallengeIter<'a> {
             return if first { Err(AuthError::Empty) } else { Ok(None) };
         }
         let se = scan_token(s, ss);
-        if se == ss {
-            return Err(if is_ctl_byte(s[ss]) { AuthError::InvalidControlByte } else { AuthError::InvalidScheme });
-        }
+        crate::bail_if!(se == ss, if is_ctl_byte(s[ss]) { AuthError::InvalidControlByte } else { AuthError::InvalidScheme });
         let scheme = classify_scheme_tchar(&s[ss..se]);
         let mut sp = se;
         while sp < len && s[sp] == b' ' {
@@ -588,9 +559,7 @@ impl<'a> ChallengeIter<'a> {
             self.rest = &s[after_ows + 1..];
             return Ok(Some(Challenge { scheme, payload: AuthPayload::Empty }));
         }
-        if sp == se || after_ows != sp {
-            return Err(if is_ctl_byte(s[after_ows]) { AuthError::InvalidControlByte } else { AuthError::InvalidSyntax });
-        }
+        crate::bail_if!(sp == se || after_ows != sp, if is_ctl_byte(s[after_ows]) { AuthError::InvalidControlByte } else { AuthError::InvalidSyntax });
         let probe_param = |pos: usize| -> Option<usize> {
             let eq = scan_param_name_eq(s, pos).ok()?;
             let vs = skip_ows(s, eq + 1);
@@ -600,9 +569,7 @@ impl<'a> ChallengeIter<'a> {
         let (mut tchar_ok, mut t68_ok) = (true, true);
         while i < len {
             let f = CHAR_FLAGS[s[i] as usize];
-            if (f & (CF_AUTH_TCHAR | CF_AUTH_T68)) == 0 {
-                break;
-            }
+            crate::brk_if!((f & (CF_AUTH_TCHAR | CF_AUTH_T68)) == 0);
             tchar_ok &= (f & CF_AUTH_TCHAR) != 0;
             t68_ok &= (f & CF_AUTH_T68) != 0;
             i += 1;
@@ -625,9 +592,7 @@ impl<'a> ChallengeIter<'a> {
                 let nt = if after_p == len {
                     len
                 } else {
-                    if s[after_p] != b',' {
-                        return Err(if is_ctl_byte(s[after_p]) { AuthError::InvalidControlByte } else { AuthError::InvalidSyntax });
-                    }
+                    crate::bail_if!(s[after_p] != b',', if is_ctl_byte(s[after_p]) { AuthError::InvalidControlByte } else { AuthError::InvalidSyntax });
                     skip_oc_opt(s, after_p + 1 + usize::from(after_p + 1 < len && s[after_p + 1] == b' '))
                 };
                 if nt < len
@@ -665,9 +630,7 @@ impl<'a> ChallengeIter<'a> {
 impl<'a> Iterator for ChallengeIter<'a> {
     type Item = Result<Challenge<'a>, AuthError>;
     fn next(&mut self) -> Option<Self::Item> {
-        if self.done {
-            return None;
-        }
+        crate::ret_if!(self.done, None);
         match self.next_inner() {
             Ok(v) => v.map(Ok),
             Err(e) => {
@@ -803,10 +766,9 @@ fn encode_basic_dyn(user_id: &[u8], password: &[u8], out: &mut dyn ByteSink) -> 
 pub fn encode_basic<S: ByteSink + ?Sized>(user_id: &[u8], password: &[u8], out: &mut S) -> Result<usize, AuthError> {
     encode_basic_dyn(user_id, password, &mut crate::sink::DynSinkRef(out))
 }
-#[doc = "Transactionally encodes a `Bearer` `Authorization` header value (`Bearer <token>`)."]
-#[inline(always)]
-pub fn encode_bearer<S: ByteSink + ?Sized>(token: &[u8], out: &mut S) -> Result<usize, AuthError> {
-    encode_challenge_token68_dyn(AuthScheme::Bearer, token, &mut crate::sink::DynSinkRef(out))
+crate::pub_getters! {
+    #[inline(always)] fn encode_bearer[S: ByteSink + ?Sized](token: &[u8], out: &mut S) -> Result<usize, AuthError> =>
+        encode_challenge_token68_dyn(AuthScheme::Bearer, token, &mut crate::sink::DynSinkRef(out)), "Transactionally encodes a `Bearer` `Authorization` header value (`Bearer <token>`).";
 }
 #[inline]
 fn write_challenge(scheme: AuthScheme<'_>, out: &mut dyn ByteSink, body: impl FnOnce(&mut dyn ByteSink) -> Result<(), AuthError>) -> Result<usize, AuthError> {
@@ -845,17 +807,14 @@ fn encode_challenge_token68_dyn(scheme: AuthScheme<'_>, token68: &[u8], out: &mu
     if let AuthScheme::Other(raw) = scheme {
         ensure!(is_tchar(raw), AuthError::InvalidScheme);
     }
-    if !is_valid_token68(token68) {
-        return Err(ctl_or(token68, AuthError::InvalidToken68));
-    }
+    crate::bail_if!(!is_valid_token68(token68), ctl_or(token68, AuthError::InvalidToken68));
     let sb = scheme.as_bytes();
     let _ = sb.len().checked_add(1).and_then(|n| n.checked_add(token68.len())).ok_or(AuthError::BufferTooSmall)?;
     write_atomic(out, |s| Ok(crate::sink::write_slices::<128>(s, &[sb, b" ", token68])?))
 }
-#[doc = "Transactionally encodes an RFC 9110 challenge carrying a `token68` payload."]
-#[inline(always)]
-pub fn encode_challenge_token68<S: ByteSink + ?Sized>(scheme: AuthScheme<'_>, token68: &[u8], out: &mut S) -> Result<usize, AuthError> {
-    encode_challenge_token68_dyn(scheme, token68, &mut crate::sink::DynSinkRef(out))
+crate::pub_getters! {
+    #[inline(always)] fn encode_challenge_token68[S: ByteSink + ?Sized](scheme: AuthScheme<'_>, token68: &[u8], out: &mut S) -> Result<usize, AuthError> =>
+        encode_challenge_token68_dyn(scheme, token68, &mut crate::sink::DynSinkRef(out)), "Transactionally encodes an RFC 9110 challenge carrying a `token68` payload.";
 }
 #[inline]
 fn write_auth_param<const VALIDATE: bool>(p: AuthParam<'_>, first: bool, out: &mut dyn ByteSink) -> Result<(), AuthError> {
@@ -884,10 +843,9 @@ fn write_auth_param<const VALIDATE: bool>(p: AuthParam<'_>, first: bool, out: &m
 fn unescape_quoted_dyn(raw: &[u8], out: &mut dyn ByteSink) -> Result<usize, AuthError> {
     unescape_quoted_to_sink(raw, is_ctl_byte, AuthError::InvalidControlByte, AuthError::InvalidParam, out)
 }
-#[doc = "Unescapes a parsed RFC 9110 quoted-string inner slice (`quoted-pair`) into `out` without heap allocation."]
-#[inline(always)]
-pub fn unescape_quoted<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S) -> Result<usize, AuthError> {
-    unescape_quoted_dyn(raw, &mut crate::sink::DynSinkRef(out))
+crate::pub_getters! {
+    #[inline(always)] fn unescape_quoted[S: ByteSink + ?Sized](raw: &[u8], out: &mut S) -> Result<usize, AuthError> =>
+        unescape_quoted_dyn(raw, &mut crate::sink::DynSinkRef(out)), "Unescapes a parsed RFC 9110 quoted-string inner slice (`quoted-pair`) into `out` without heap allocation.";
 }
 impl AuthParam<'_> {
     #[doc = "Writes this parameter's logical value into `out`, unescaping RFC 9110 `quoted-pair` sequences when `self.quoted` is `true`."]
@@ -915,10 +873,9 @@ fn encode_challenge_params_dyn(scheme: AuthScheme<'_>, params: &[AuthParam<'_>],
         Ok(())
     })
 }
-#[doc = "Transactionally encodes an RFC 9110 challenge from parsed [`AuthParam`] entries without double-escaping quoted values."]
-#[inline(always)]
-pub fn encode_challenge_params<S: ByteSink + ?Sized>(scheme: AuthScheme<'_>, params: &[AuthParam<'_>], out: &mut S) -> Result<usize, AuthError> {
-    encode_challenge_params_dyn(scheme, params, &mut crate::sink::DynSinkRef(out))
+crate::pub_getters! {
+    #[inline(always)] fn encode_challenge_params[S: ByteSink + ?Sized](scheme: AuthScheme<'_>, params: &[AuthParam<'_>], out: &mut S) -> Result<usize, AuthError> =>
+        encode_challenge_params_dyn(scheme, params, &mut crate::sink::DynSinkRef(out)), "Transactionally encodes an RFC 9110 challenge from parsed [`AuthParam`] entries without double-escaping quoted values.";
 }
 impl Credentials<'_> {
     #[doc = "Transactionally serializes these parsed [`Credentials`] into `out`."]
@@ -952,9 +909,8 @@ impl Challenge<'_> {
             }
         }
     }
-    #[doc = "Transactionally serializes this parsed [`Challenge`] into `out` without double-escaping quoted parameter values."]
-    #[inline(always)]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, AuthError> {
-        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
+    crate::pub_getters! {
+        #[inline(always)] fn encode[S: ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, AuthError> =>
+            self.encode_dyn(&mut crate::sink::DynSinkRef(out)), "Transactionally serializes this parsed [`Challenge`] into `out` without double-escaping quoted parameter values.";
     }
 }

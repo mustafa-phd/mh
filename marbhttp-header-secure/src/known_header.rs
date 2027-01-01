@@ -71,7 +71,6 @@ define_known_headers! {
     SecWebSocketVersion => "sec-websocket-version", SecWebSocketProtocol => "sec-websocket-protocol",
     SecWebSocketExtensions => "sec-websocket-extensions",
 }
-
 const INDEX_EMPTY: u8 = 0xFF;
 const INDEX_OVERFLOW: u8 = 0xFE;
 #[derive(Clone, Copy)]
@@ -163,14 +162,10 @@ fn eq_known_lower_row(a: &[u8], row: &[u8], len: usize) -> bool {
 #[inline(always)]
 pub fn classify_known_header(name: &[u8]) -> Option<KnownHeader> {
     let len = name.len();
-    if !(2..=32).contains(&len) {
-        return None;
-    }
+    crate::ret_if!(!(2..=32).contains(&len), None);
     let tail2 = u16::from_le_bytes([name[len - 2], name[len - 1]]) | 0x2020;
     let slot = KNOWN_TABLE_STATIC.phf[(((len as u32) | (((name[0] | 0x20) as u32) << 8) | ((tail2 as u32) << 16)).wrapping_mul(PHF_MUL) >> 24) as usize];
-    if slot.len as usize != len {
-        return None;
-    }
+    crate::ret_if!(slot.len as usize != len, None);
     let off = slot.off as usize;
     let row = KNOWN_TABLE_STATIC.buf.get(off..off + len)?;
     if eq_known_lower_row(name, row, len) {
@@ -182,9 +177,7 @@ pub fn classify_known_header(name: &[u8]) -> Option<KnownHeader> {
 #[inline]
 pub(crate) const fn classify_known_header_const(name: &[u8]) -> Option<KnownHeader> {
     let len = name.len();
-    if len < 2 || len > 32 {
-        return None;
-    }
+    crate::ret_if!(len < 2 || len > 32, None);
     let mut id = 0usize;
     while id < KnownHeader::COUNT {
         let row = known_name_bytes(id);
@@ -199,9 +192,7 @@ pub(crate) const fn classify_known_header_const(name: &[u8]) -> Option<KnownHead
                 }
                 i += 1;
             }
-            if matched {
-                return Some(KnownHeader::ALL[id]);
-            }
+            crate::ret_if!(matched, Some(KnownHeader::ALL[id]));
         }
         id += 1;
     }
@@ -250,10 +241,8 @@ fn header_matches_target<'a>(h: &Header, buf: &'a [u8], target: &[u8]) -> Option
     (h.name.len as usize == target.len() && h.name.get(buf).is_some_and(|n| eq_ascii_ci_fast(n, target))).then(|| h.value.get(buf)).flatten()
 }
 impl HeaderIndex {
-    #[doc = "Creates an empty [`HeaderIndex`] with no headers recorded."]
-    #[inline]
-    pub const fn empty() -> Self {
-        Self { multi_lo: 0, slots: [INDEX_EMPTY; KnownHeader::COUNT], multi_hi: 0 }
+    crate::pub_getters! {
+        "Creates an empty [`HeaderIndex`] with no headers recorded." => const fn empty() -> Self = Self { multi_lo: 0, slots: [INDEX_EMPTY; KnownHeader::COUNT], multi_hi: 0 };
     }
     #[inline(always)]
     fn record_slot_u8(&mut self, header: KnownHeader, slot_u8: u8) {
@@ -280,13 +269,9 @@ impl HeaderIndex {
         let split = headers.len().min(INDEX_OVERFLOW as usize);
         for (i, h) in headers[..split].iter().enumerate() {
             let nl = h.name.len as usize;
-            if !(2..=32).contains(&nl) {
-                continue;
-            }
+            crate::cont_if!(!(2..=32).contains(&nl));
             let (no, vo, vl) = (h.name.off as u64, h.value.off as u64, h.value.len as u64);
-            if ((no + nl as u64) > blen) | ((vo + vl) > blen) {
-                continue;
-            }
+            crate::cont_if!(((no + nl as u64) > blen) | ((vo + vl) > blen));
             let start = no as usize;
             if let Some(kh) = classify_known_header(&buf[start..start + nl]) {
                 idx.record_slot_u8(kh, i as u8);
@@ -294,13 +279,9 @@ impl HeaderIndex {
         }
         for h in &headers[split..] {
             let nl = h.name.len as usize;
-            if !(2..=32).contains(&nl) {
-                continue;
-            }
+            crate::cont_if!(!(2..=32).contains(&nl));
             let (no, vo, vl) = (h.name.off as u64, h.value.off as u64, h.value.len as u64);
-            if ((no + nl as u64) > blen) | ((vo + vl) > blen) {
-                continue;
-            }
+            crate::cont_if!(((no + nl as u64) > blen) | ((vo + vl) > blen));
             let start = no as usize;
             if let Some(kh) = classify_known_header(&buf[start..start + nl]) {
                 idx.record_slot_u8(kh, INDEX_OVERFLOW);
@@ -308,10 +289,8 @@ impl HeaderIndex {
         }
         idx
     }
-    #[doc = "Returns `true` in O(1) if `header` was observed at least once."]
-    #[inline(always)]
-    pub const fn contains(&self, header: KnownHeader) -> bool {
-        self.slots[header as usize] != INDEX_EMPTY
+    crate::pub_getters! {
+        #[inline(always)] const contains(&self, header: KnownHeader) -> bool => self.slots[header as usize] != INDEX_EMPTY, "Returns `true` in O(1) if `header` was observed at least once.";
     }
     #[doc = "Returns `true` in O(1) if `header` was observed two or more times."]
     #[inline(always)]
@@ -407,9 +386,7 @@ impl<'a> Iterator for IndexedHeaderValuesIter<'a> {
             self.first_direct = false;
             let val = self.headers.get(self.pos).and_then(|h| h.value.get(self.buf));
             self.pos = if self.scan_rest { self.pos + 1 } else { self.headers.len() };
-            if val.is_some() {
-                return val;
-            }
+            crate::ret_if!(val.is_some(), val);
         }
         while self.pos < self.headers.len() {
             let h = &self.headers[self.pos];

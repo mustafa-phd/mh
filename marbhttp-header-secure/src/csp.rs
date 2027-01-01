@@ -17,7 +17,7 @@
 //! assert_eq!(parsed.get(CspDirective::DefaultSrc).unwrap().value, b"'self'");
 //! ```
 
-use crate::{_swar, base64, doc_err_enum, ensure, eq_ascii_ci_fast, impl_from_sink_overflow, read_le_u64, sink::write_atomic, swar_bad_alnum8, swar_bad_vchar8, trim_ows, ByteSink, SinkOverflow, TypedHeaderName};
+use crate::{_swar, base64, doc_err_enum, ensure, eq_ascii_ci_fast, impl_from_sink_overflow, read_le_u64, swar_bad_alnum8, swar_bad_vchar8, trim_ows, ByteSink, SinkOverflow, TypedHeaderName};
 use core::fmt;
 doc_err_enum! {
     /// Error returned when parsing or building a W3C CSP Level 3 header value.
@@ -170,28 +170,21 @@ impl fmt::Display for CspDirective {
         f.write_str(self.as_str())
     }
 }
-/// Standard quoted W3C CSP Level 3 source keywords.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum CspKeyword {
-    /// `'self'`
-    Self_,
-    /// `'none'`
-    None,
-    /// `'unsafe-inline'`
-    UnsafeInline,
-    /// `'unsafe-eval'`
-    UnsafeEval,
-    /// `'strict-dynamic'`
-    StrictDynamic,
-    /// `'unsafe-hashes'`
-    UnsafeHashes,
-    /// `'report-sample'`
-    ReportSample,
-    /// `'wasm-unsafe-eval'`
-    WasmUnsafeEval,
-    /// `'unsafe-allow-redirects'`
-    UnsafeAllowRedirects,
+crate::doc_enum! {
+    /// Standard quoted W3C CSP Level 3 source keywords.
+    #[non_exhaustive]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum CspKeyword {
+        Self_ => "`'self'`";
+        None => "`'none'`";
+        UnsafeInline => "`'unsafe-inline'`";
+        UnsafeEval => "`'unsafe-eval'`";
+        StrictDynamic => "`'strict-dynamic'`";
+        UnsafeHashes => "`'unsafe-hashes'`";
+        ReportSample => "`'report-sample'`";
+        WasmUnsafeEval => "`'wasm-unsafe-eval'`";
+        UnsafeAllowRedirects => "`'unsafe-allow-redirects'`";
+    }
 }
 impl CspKeyword {
     /// Returns the quoted wire representation of this keyword.
@@ -210,15 +203,14 @@ impl CspKeyword {
         }
     }
 }
-/// Cryptographic hash algorithm prefix for W3C CSP Level 3 hash-source expressions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum CspHashAlgorithm {
-    /// `'sha256-...'`
-    Sha256,
-    /// `'sha384-...'`
-    Sha384,
-    /// `'sha512-...'`
-    Sha512,
+crate::doc_enum! {
+    /// Cryptographic hash algorithm prefix for W3C CSP Level 3 hash-source expressions.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum CspHashAlgorithm {
+        Sha256 => "`'sha256-...'`";
+        Sha384 => "`'sha384-...'`";
+        Sha512 => "`'sha512-...'`";
+    }
 }
 impl CspHashAlgorithm {
     /// Returns the wire prefix before the base64 digest bytes.
@@ -231,17 +223,15 @@ impl CspHashAlgorithm {
         }
     }
 }
-/// Typed source expression accepted by [`CspBuilder`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum CspSource<'a> {
-    /// Standard CSP keyword (e.g. `'self'`, `'none'`, `'strict-dynamic'`).
-    Keyword(CspKeyword),
-    /// Base64/base64url nonce value emitted as `'nonce-<value>'`.
-    Nonce(&'a [u8]),
-    /// Base64/base64url cryptographic hash emitted as `'<alg>-<value>'`.
-    Hash(CspHashAlgorithm, &'a [u8]),
-    /// Validated host, scheme, or raw source token (e.g. `b"https:"`, `b"https://cdn.example.com"`).
-    Raw(&'a [u8]),
+crate::doc_enum! {
+    /// Typed source expression accepted by [`CspBuilder`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum CspSource<'a> {
+        "Standard CSP keyword (e.g. `'self'`, `'none'`, `'strict-dynamic'`)." => Keyword(CspKeyword);
+        "Base64/base64url nonce value emitted as `'nonce-<value>'`." => Nonce(&'a [u8]);
+        "Base64/base64url cryptographic hash emitted as `'<alg>-<value>'`." => Hash(CspHashAlgorithm, &'a [u8]);
+        "Validated host, scheme, or raw source token (e.g. `b\"https:\"`, `b\"https://cdn.example.com\"`)." => Raw(&'a [u8]);
+    }
 }
 impl From<CspKeyword> for CspSource<'_> {
     #[inline(always)]
@@ -263,9 +253,7 @@ const fn is_csp_allowed_wire_byte(b: u8) -> bool {
 }
 #[inline(always)]
 fn split_next_byte<'a>(rest: &mut &'a [u8], delim: u8) -> Option<&'a [u8]> {
-    if rest.is_empty() {
-        return None;
-    }
+    crate::ret_if!(rest.is_empty(), None);
     let (seg, tail) = match _swar::find_byte_swar(rest, delim) {
         Some(idx) => (&rest[..idx], &rest[idx + 1..]),
         None => (*rest, b"".as_slice()),
@@ -277,9 +265,7 @@ fn split_next_byte<'a>(rest: &mut &'a [u8], delim: u8) -> Option<&'a [u8]> {
 #[inline(never)]
 fn b64_err_or_ctl(tail: &[u8]) -> CspError {
     for &b in tail {
-        if !is_csp_allowed_wire_byte(b) {
-            return CspError::InvalidControlByte;
-        }
+        crate::ret_if!(!is_csp_allowed_wire_byte(b), CspError::InvalidControlByte);
     }
     CspError::InvalidSource
 }
@@ -287,9 +273,7 @@ fn b64_err_or_ctl(tail: &[u8]) -> CspError {
 fn skip_alnum_swar(bytes: &[u8], mut i: usize) -> usize {
     while i + 8 <= bytes.len() {
         let m = swar_bad_alnum8(read_le_u64(bytes, i));
-        if m != 0 {
-            return i + (m.trailing_zeros() >> 3) as usize;
-        }
+        crate::ret_if!(m != 0, i + (m.trailing_zeros() >> 3) as usize);
         i += 8;
     }
     i
@@ -321,9 +305,7 @@ fn validate_raw_source(src: &[u8]) -> Result<(), CspError> {
     }
     while i < src.len() {
         let b = src[i];
-        if !is_csp_allowed_wire_byte(b) {
-            return Err(CspError::InvalidControlByte);
-        }
+        crate::bail_if!(!is_csp_allowed_wire_byte(b), CspError::InvalidControlByte);
         ensure!(b > 0x20 && b != b';' && b != b',', CspError::InvalidSource);
         i += 1;
     }
@@ -331,9 +313,7 @@ fn validate_raw_source(src: &[u8]) -> Result<(), CspError> {
 }
 #[inline]
 fn validate_b64_token(val: &[u8]) -> Result<(), CspError> {
-    if base64::is_valid_csp_token(val) {
-        return Ok(());
-    }
+    crate::ret_if!(base64::is_valid_csp_token(val), Ok(()));
     Err(b64_err_or_ctl(val))
 }
 /// Validates a W3C CSP Level 3 serialized policy list in a single SIMD/SWAR-accelerated pass.
@@ -347,9 +327,7 @@ fn validate_csp_wire(input: &[u8]) -> Result<(), CspError> {
             while i < len && is_csp_ws(input[i]) {
                 i += 1;
             }
-            if i >= len || input[i] == b',' {
-                break;
-            }
+            crate::brk_if!(i >= len || input[i] == b',');
             if input[i] == b';' {
                 i += 1;
                 continue;
@@ -358,9 +336,7 @@ fn validate_csp_wire(input: &[u8]) -> Result<(), CspError> {
             i = skip_alnum_swar(input, i);
             while i < len {
                 let b = input[i];
-                if b == b';' || b == b',' || is_csp_ws(b) {
-                    break;
-                }
+                crate::brk_if!(b == b';' || b == b',' || is_csp_ws(b));
                 ensure!(is_csp_allowed_wire_byte(b), CspError::InvalidControlByte);
                 ensure!(is_csp_name_byte(b), CspError::InvalidDirectiveName);
                 i += 1;
@@ -378,12 +354,8 @@ fn validate_csp_wire(input: &[u8]) -> Result<(), CspError> {
             }
             while i < len {
                 let b = input[i];
-                if b == b';' || b == b',' {
-                    break;
-                }
-                if b.wrapping_sub(0x20) > 0x5e && b != b'\t' {
-                    return Err(CspError::InvalidControlByte);
-                }
+                crate::brk_if!(b == b';' || b == b',');
+                crate::bail_if!(b.wrapping_sub(0x20) > 0x5e && b != b'\t', CspError::InvalidControlByte);
                 i += 1;
             }
             if i < len && input[i] == b';' {
@@ -391,28 +363,23 @@ fn validate_csp_wire(input: &[u8]) -> Result<(), CspError> {
             }
         }
         ensure!(policy_directives > 0, CspError::Empty);
-        if i >= len {
-            return Ok(());
-        }
+        crate::ret_if!(i >= len, Ok(()));
         // Advance past ',' to the next serialized policy.
         i += 1;
     }
 }
-/// Single parsed CSP directive (`name` and trimmed `value`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CspDirectiveEntry<'a> {
-    /// Raw directive name bytes from the wire header.
-    pub name: &'a [u8],
-    /// Classified standard [`CspDirective`], or `None` for extension/unknown directives.
-    pub kind: Option<CspDirective>,
-    /// Trimmed raw directive value bytes (empty for valueless directives such as `upgrade-insecure-requests`).
-    pub value: &'a [u8],
+crate::doc_struct! {
+    /// Single parsed CSP directive (`name` and trimmed `value`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct CspDirectiveEntry<'a> {
+        name: &'a [u8] => "Raw directive name bytes from the wire header.";
+        kind: Option<CspDirective> => "Classified standard [`CspDirective`], or `None` for extension/unknown directives.";
+        value: &'a [u8] => "Trimmed raw directive value bytes (empty for valueless directives such as `upgrade-insecure-requests`).";
+    }
 }
 impl<'a> CspDirectiveEntry<'a> {
-    /// Returns a zero-copy fused iterator over ASCII-whitespace-delimited source tokens in `self.value`.
-    #[inline]
-    pub const fn sources(&self) -> CspSourceIter<'a> {
-        CspSourceIter { rest: self.value }
+    crate::pub_getters! {
+        "Returns a zero-copy fused iterator over ASCII-whitespace-delimited source tokens in `self.value`." => const sources(&self) -> CspSourceIter<'a> = CspSourceIter { rest: self.value };
     }
 }
 /// Zero-copy fused iterator over whitespace-delimited source expressions in a CSP directive value.
@@ -426,9 +393,7 @@ fn find_csp_ws(s: &[u8]) -> usize {
     while i + 8 <= s.len() {
         let w = read_le_u64(s, i);
         let m = _swar::word_has_mask(w, b' ') | _swar::word_has_mask(w, b'\t');
-        if m != 0 {
-            return i + (m.trailing_zeros() >> 3) as usize;
-        }
+        crate::ret_if!(m != 0, i + (m.trailing_zeros() >> 3) as usize);
         i += 8;
     }
     while i < s.len() && !is_csp_ws(s[i]) {
@@ -442,9 +407,7 @@ impl<'a> Iterator for CspSourceIter<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         let mut s = self.rest;
         while let Some((&b, r)) = s.split_first() {
-            if !is_csp_ws(b) {
-                break;
-            }
+            crate::brk_if!(!is_csp_ws(b));
             s = r;
         }
         if s.is_empty() {
@@ -465,9 +428,7 @@ pub struct CspDirectiveIter<'a> {
 #[inline(always)]
 fn split_directive_seg(seg: &[u8]) -> Option<(&[u8], &[u8])> {
     let trimmed = trim_ows(seg);
-    if trimmed.is_empty() {
-        return None;
-    }
+    crate::ret_if!(trimmed.is_empty(), None);
     let name_end = find_csp_ws(trimmed);
     Some((&trimmed[..name_end], trim_ows(&trimmed[name_end..])))
 }
@@ -490,33 +451,23 @@ pub struct CspPolicy<'a> {
     raw: &'a [u8],
 }
 impl<'a> CspPolicy<'a> {
-    /// Returns the validated raw wire bytes of this policy.
-    #[inline(always)]
-    pub const fn as_bytes(&self) -> &'a [u8] {
-        self.raw
-    }
-    /// Returns a zero-copy fused iterator over directives in this policy.
-    #[inline(always)]
-    pub const fn directives(&self) -> CspDirectiveIter<'a> {
-        CspDirectiveIter { rest: self.raw }
+    crate::pub_getters! {
+        #[inline(always)] const as_bytes(&self) -> &'a [u8] => self.raw, "Returns the validated raw wire bytes of this policy.";
+        #[inline(always)] const directives(&self) -> CspDirectiveIter<'a> => CspDirectiveIter { rest: self.raw }, "Returns a zero-copy fused iterator over directives in this policy.";
     }
     #[inline]
     fn find_directive(&self, target: &[u8]) -> Option<(&'a [u8], &'a [u8])> {
         let bytes = self.raw;
         let len = bytes.len();
         let target_len = target.len();
-        if target_len == 0 {
-            return None;
-        }
+        crate::ret_if!(target_len == 0, None);
         let t0 = target[0] | 0x20;
         let mut i = 0usize;
         while i < len {
             while i < len && is_csp_ws(bytes[i]) {
                 i += 1;
             }
-            if i >= len {
-                break;
-            }
+            crate::brk_if!(i >= len);
             if bytes[i] == b';' {
                 i += 1;
                 continue;
@@ -573,26 +524,16 @@ macro_rules! def_csp_header {
                 validate_csp_wire(input)?;
                 Ok(Self { raw: trim_ows(input) })
             }
-            /// Returns the validated raw wire bytes of this CSP header value.
-            #[inline(always)]
-            pub const fn as_bytes(&self) -> &'a [u8] {
-                self.raw
-            }
-            /// Returns a zero-copy fused iterator over comma-separated serialized policies.
-            #[inline(always)]
-            pub const fn policies(&self) -> CspPolicyIter<'a> {
-                CspPolicyIter { rest: self.raw }
+            crate::pub_getters! {
+                #[inline(always)] const as_bytes(&self) -> &'a [u8] => self.raw, "Returns the validated raw wire bytes of this CSP header value.";
+                #[inline(always)] const policies(&self) -> CspPolicyIter<'a> => CspPolicyIter { rest: self.raw }, "Returns a zero-copy fused iterator over comma-separated serialized policies.";
+                "Returns a zero-copy fused iterator over directives in the first serialized policy." => directives(&self) -> CspDirectiveIter<'a> = self.first_policy().directives();
             }
             /// Returns the first serialized policy in this header value.
             #[inline]
             pub fn first_policy(&self) -> CspPolicy<'a> {
                 let end = _swar::find_byte_swar(self.raw, b',').unwrap_or(self.raw.len());
                 CspPolicy { raw: trim_ows(&self.raw[..end]) }
-            }
-            /// Returns a zero-copy fused iterator over directives in the first serialized policy.
-            #[inline]
-            pub fn directives(&self) -> CspDirectiveIter<'a> {
-                self.first_policy().directives()
             }
             /// Looks up a standard directive in the first policy (W3C CSP Level 3 first-directive-wins).
             #[inline]
@@ -671,16 +612,14 @@ fn write_directive_dyn(out: &mut dyn ByteSink, need_semi: bool, name: &[u8], sou
     for src in sources.iter().copied().chain(extra) {
         total_len += 1 + validate_csp_source(src)?;
     }
-    if !out.claim_is_zero_fill()
-        && let Some(dst) = out.try_claim_slice(total_len)
-    {
-        let _ = write_directive_parts(&mut crate::SliceSink::new(dst), need_semi, name, sources, extra);
-        return Ok(());
-    }
-    if out.is_unbounded() {
-        out.reserve(total_len);
-    }
-    write_atomic(out, |s| write_directive_parts(s, need_semi, name, sources, extra))?;
+    crate::sink::write_claimed_or_atomic(
+        out,
+        total_len,
+        |dst| {
+            let _ = write_directive_parts(&mut crate::SliceSink::new(dst), need_semi, name, sources, extra);
+        },
+        |s| write_directive_parts(s, need_semi, name, sources, extra),
+    )?;
     Ok(())
 }
 /// Injection-safe streaming W3C CSP Level 3 header builder writing atomically into any [`ByteSink`].
@@ -702,10 +641,12 @@ impl<'s, S: ByteSink + ?Sized> CspBuilder<'s, S> {
         let start_len = out.len();
         Self { out, start_len, has_directive_in_policy: false, has_policy: false }
     }
-    /// Returns the number of bytes written by this builder so far.
-    #[inline]
-    pub fn bytes_written(&self) -> usize {
-        self.out.len().saturating_sub(self.start_len)
+    crate::pub_getters! {
+        "Returns the number of bytes written by this builder so far." => bytes_written(&self) -> usize = self.out.len().saturating_sub(self.start_len);
+        "Appends a standard directive with one or more validated [`CspSource`] expressions." =>
+            fn directive(&mut self, directive: CspDirective, sources: &[CspSource<'_>]) -> Result<&mut Self, CspError> = self.write_directive(directive.as_bytes(), sources, None);
+        "Appends a valueless standard directive (e.g. [`CspDirective::UpgradeInsecureRequests`])." =>
+            fn flag(&mut self, directive: CspDirective) -> Result<&mut Self, CspError> = self.write_directive(directive.as_bytes(), &[], None);
     }
     #[inline(always)]
     fn write_directive(&mut self, name: &[u8], sources: &[CspSource<'_>], extra: Option<CspSource<'_>>) -> Result<&mut Self, CspError> {
@@ -714,21 +655,11 @@ impl<'s, S: ByteSink + ?Sized> CspBuilder<'s, S> {
         self.has_policy = true;
         Ok(self)
     }
-    /// Appends a standard directive with one or more validated [`CspSource`] expressions.
-    #[inline]
-    pub fn directive(&mut self, directive: CspDirective, sources: &[CspSource<'_>]) -> Result<&mut Self, CspError> {
-        self.write_directive(directive.as_bytes(), sources, None)
-    }
     /// Appends a directive with a validated custom name and zero or more validated [`CspSource`] expressions.
     #[inline]
     pub fn directive_name(&mut self, name: &[u8], sources: &[CspSource<'_>]) -> Result<&mut Self, CspError> {
         validate_directive_name(name)?;
         self.write_directive(name, sources, None)
-    }
-    /// Appends a valueless standard directive (e.g. [`CspDirective::UpgradeInsecureRequests`]).
-    #[inline]
-    pub fn flag(&mut self, directive: CspDirective) -> Result<&mut Self, CspError> {
-        self.write_directive(directive.as_bytes(), &[], None)
     }
     /// Appends a standard directive with `sources` followed by a validated `'nonce-<nonce>'` source.
     #[inline]
@@ -765,8 +696,7 @@ pub const DEFAULT_STRICT_POLICY: &[u8] = concat!(
     "script-src-attr 'none'; style-src 'self' https:; upgrade-insecure-requests"
 )
 .as_bytes();
-/// Transactionally writes the `helmet`-compatible strict default CSP baseline policy into `out`.
-#[inline]
-pub fn encode_default_policy<S: ByteSink + ?Sized>(out: &mut S) -> Result<usize, CspError> {
-    crate::sink::write_atomic_slice(out, DEFAULT_STRICT_POLICY)
+crate::pub_getters! {
+    "Transactionally writes the `helmet`-compatible strict default CSP baseline policy into `out`." =>
+        fn encode_default_policy[S: ByteSink + ?Sized](out: &mut S) -> Result<usize, CspError> = crate::sink::write_atomic_slice(out, DEFAULT_STRICT_POLICY);
 }

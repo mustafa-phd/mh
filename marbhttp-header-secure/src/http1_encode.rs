@@ -39,12 +39,7 @@ impl core::error::Error for Http1EncodeError {
         }
     }
 }
-impl From<SecureError> for Http1EncodeError {
-    #[inline(always)]
-    fn from(e: SecureError) -> Self {
-        Self::Security(e)
-    }
-}
+crate::impl_from!(SecureError => Http1EncodeError: |e| Self::Security(e));
 crate::impl_from_sink_overflow!(Http1EncodeError => BufferTooSmall);
 #[cold]
 #[inline(never)]
@@ -175,9 +170,10 @@ fn write_hdr_direct<S: ByteSink + ?Sized>(out: &mut S, n: &[u8], v: &[u8]) -> Re
 }
 #[inline(always)]
 pub(crate) const fn hdr_wire_step(name_len: usize, val_len: usize) -> Option<usize> {
-    match name_len.checked_add(val_len) {
-        Some(n) => n.checked_add(4),
-        None => None,
+    if let Some(n) = name_len.checked_add(val_len) {
+        n.checked_add(4)
+    } else {
+        None
     }
 }
 #[inline(always)]
@@ -280,21 +276,15 @@ type MapSecFast<'a> = (Option<u64>, bool, Option<&'a [u8]>);
 #[cfg(feature = "alloc")]
 #[inline]
 fn validate_map_sec_fast<'a>(headers: &'a crate::HeaderMap, cfg: &SecureConfig, is_req: bool, version: u8, status: Option<u16>) -> Option<MapSecFast<'a>> {
-    if headers.may_have_underscore() || headers.max_name_len() > cfg.max_name || headers.max_val_len() > cfg.max_value {
-        return None;
-    }
+    crate::ret_if!(headers.may_have_underscore() || headers.max_name_len() > cfg.max_name || headers.max_val_len() > cfg.max_value, None);
     let sm = headers.sec_mask();
-    if is_req && version == 1 && (sm & 1) == 0 {
-        return None;
-    }
+    crate::ret_if!(is_req && version == 1 && (sm & 1) == 0, None);
     let (mut fr, mut host_val) = (if is_req { FramingState::new(cfg) } else { FramingState::new_response(cfg) }, None);
     if is_req
         && (sm & 1) != 0
         && !headers.for_each_known_entry(crate::KnownHeader::Host, |_, v| {
             let vb = trim_slice(v, 0).0;
-            if host_val.is_some() || !host_valid(vb) {
-                return false;
-            }
+            crate::ret_if!(host_val.is_some() || !host_valid(vb), false);
             (fr.flags, host_val) = (fr.flags | FS_HOST, Some(vb));
             true
         })
@@ -451,23 +441,20 @@ pub fn encode_http1_response_head_map_version<S: ByteSink + ?Sized>(version: u8,
 pub fn encode_http1_response_head_map<S: ByteSink + ?Sized>(status: u16, headers: &crate::HeaderMap, cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> {
     encode_http1_response_head_map_version(1, status, headers, cfg, out)
 }
-
 #[cfg(feature = "std")]
 mod vectored {
     use super::{encode_http1_request_head_map_version, encode_http1_request_head_version, encode_http1_response_head_map_version, encode_http1_response_head_version, Http1EncodeError};
     use crate::{BoundedVecSink, HeaderMap, SecureConfig, SecureError, SliceSink};
     use std::io::{ErrorKind, IoSlice, Write};
-
-    /// Error returned by vectored HTTP/1.1 head+body write helpers.
-    #[non_exhaustive]
-    #[derive(Debug)]
-    pub enum Http1WriteError {
-        /// Outbound head validation or encoding failed before any bytes were written to the I/O sink.
-        Encode(Http1EncodeError),
-        /// Underlying [`std::io::Write::write_vectored`] call returned an I/O error.
-        Io(std::io::Error),
+    crate::doc_enum! {
+        /// Error returned by vectored HTTP/1.1 head+body write helpers.
+        #[non_exhaustive]
+        #[derive(Debug)]
+        pub enum Http1WriteError {
+            Encode(Http1EncodeError) => "Outbound head validation or encoding failed before any bytes were written to the I/O sink.";
+            Io(std::io::Error) => "Underlying [`std::io::Write::write_vectored`] call returned an I/O error.";
+        }
     }
-
     impl core::fmt::Display for Http1WriteError {
         fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
             match self {
@@ -476,7 +463,6 @@ mod vectored {
             }
         }
     }
-
     impl core::error::Error for Http1WriteError {
         fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
             match self {
@@ -485,31 +471,11 @@ mod vectored {
             }
         }
     }
-
-    impl From<Http1EncodeError> for Http1WriteError {
-        #[inline]
-        fn from(e: Http1EncodeError) -> Self {
-            Self::Encode(e)
-        }
-    }
-
-    impl From<SecureError> for Http1WriteError {
-        #[inline]
-        fn from(e: SecureError) -> Self {
-            Self::Encode(Http1EncodeError::Security(e))
-        }
-    }
-
-    impl From<std::io::Error> for Http1WriteError {
-        #[inline]
-        fn from(e: std::io::Error) -> Self {
-            Self::Io(e)
-        }
-    }
-
+    crate::impl_from!(Http1EncodeError => Http1WriteError: |e| Self::Encode(e));
+    crate::impl_from!(SecureError => Http1WriteError: |e| Self::Encode(Http1EncodeError::Security(e)));
+    crate::impl_from!(std::io::Error => Http1WriteError: |e| Self::Io(e));
     const STACK_HEAD_CAP: usize = 1024;
     const STACK_IOVECS: usize = 64;
-
     #[inline]
     fn advance_vectored(head: &[u8], body: &[IoSlice<'_>], head_off: &mut usize, body_idx: &mut usize, body_off: &mut usize, mut rem: usize) {
         if *head_off < head.len() {
@@ -533,7 +499,6 @@ mod vectored {
             *body_idx += 1;
         }
     }
-
     #[inline(never)]
     fn write_vectored_buf<const N: usize, W: Write + ?Sized>(writer: &mut W, head: &[u8], body: &[IoSlice<'_>], mut head_off: usize, mut body_idx: usize) -> std::io::Result<usize> {
         let mut body_off = 0usize;
@@ -560,44 +525,33 @@ mod vectored {
                 bi += 1;
                 bo = 0;
             }
-            if count == 0 {
-                return Ok(total_written);
-            }
+            crate::ret_if!(count == 0, Ok(total_written));
             match writer.write_vectored(&iovs[..count]) {
                 Ok(0) => return Err(std::io::Error::new(ErrorKind::WriteZero, "failed to write whole vectored HTTP/1.1 frame")),
                 Ok(n) => {
                     let step = n.min(offered);
                     total_written = total_written.saturating_add(step);
                     advance_vectored(head, body, &mut head_off, &mut body_idx, &mut body_off, step);
-                    if head_off >= head.len() && body_idx >= body.len() {
-                        return Ok(total_written);
-                    }
+                    crate::ret_if!(head_off >= head.len() && body_idx >= body.len(), Ok(total_written));
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
             }
         }
     }
-
-    /// Writes a pre-serialized HTTP/1.1 `head` paired with zero-copy `body` [`IoSlice`]s to `writer`
-    /// using [`Write::write_vectored`], avoiding body copies and heap allocations.
+    /// Writes a pre-serialized HTTP/1.1 `head` paired with zero-copy `body` [`IoSlice`]s to `writer` using [`Write::write_vectored`], avoiding body copies and heap allocations.
     ///
-    /// Automatically skips empty slices, retries on [`ErrorKind::Interrupted`], handles arbitrary
-    /// partial writes across head and body boundaries, and returns [`ErrorKind::WriteZero`] if
+    /// Automatically skips empty slices, retries on [`ErrorKind::Interrupted`], handles arbitrary partial writes across head and body boundaries, and returns [`ErrorKind::WriteZero`] if
     /// `writer.write_vectored` returns `Ok(0)` before all bytes are written.
     pub fn write_vectored_head_and_body<W: Write + ?Sized>(writer: &mut W, head: &[u8], body: &[IoSlice<'_>]) -> std::io::Result<usize> {
         let mut head_off = 0usize;
         let mut body_idx = 0usize;
         let mut body_off = 0usize;
         let mut total_written = 0usize;
-
         while body_idx < body.len() && body[body_idx].is_empty() {
             body_idx += 1;
         }
-        if head_off >= head.len() && body_idx >= body.len() {
-            return Ok(0);
-        }
-
+        crate::ret_if!(head_off >= head.len() && body_idx >= body.len(), Ok(0));
         let max_slices = usize::from(!head.is_empty()) + (body.len() - body_idx);
         if max_slices > 2 {
             return if max_slices <= 8 {
@@ -608,7 +562,6 @@ mod vectored {
                 write_vectored_buf::<STACK_IOVECS, W>(writer, head, body, head_off, body_idx)
             };
         }
-
         loop {
             let (res, offered) = if head_off < head.len() {
                 let rem_head = &head[head_off..];
@@ -639,16 +592,13 @@ mod vectored {
                     let step = n.min(offered);
                     total_written = total_written.saturating_add(step);
                     advance_vectored(head, body, &mut head_off, &mut body_idx, &mut body_off, step);
-                    if head_off >= head.len() && body_idx >= body.len() {
-                        return Ok(total_written);
-                    }
+                    crate::ret_if!(head_off >= head.len() && body_idx >= body.len(), Ok(total_written));
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
             }
         }
     }
-
     #[cold]
     #[inline(never)]
     fn write_encoded_head_and_body_vec<W: Write + ?Sized>(
@@ -659,14 +609,11 @@ mod vectored {
         let n = encode(&mut crate::sink::DynSinkRef(&mut vec_sink))?;
         Ok(write_vectored_head_and_body(writer, &vec_buf[..n], body)?)
     }
-
     #[inline]
     fn write_encoded_head_and_body<W: Write + ?Sized>(
         writer: &mut W, body: &[IoSlice<'_>], max_head: usize, known_len: usize, mut encode: impl FnMut(&mut dyn crate::ByteSink) -> Result<usize, Http1EncodeError>,
     ) -> Result<usize, Http1WriteError> {
-        if known_len > STACK_HEAD_CAP {
-            return write_encoded_head_and_body_vec(writer, body, max_head, known_len, encode);
-        }
+        crate::ret_if!(known_len > STACK_HEAD_CAP, write_encoded_head_and_body_vec(writer, body, max_head, known_len, encode));
         let mut stack_buf = [0u8; STACK_HEAD_CAP];
         let mut slice_sink = SliceSink::new(&mut stack_buf);
         match encode(&mut crate::sink::DynSinkRef(&mut slice_sink)) {
@@ -675,17 +622,13 @@ mod vectored {
             Err(e) => Err(Http1WriteError::Encode(e)),
         }
     }
-
     #[inline]
     fn slice_headers_wire_len(base: usize, headers: &[(&[u8], &[u8])]) -> usize {
         headers.iter().fold(base, |acc, &(n, v)| acc.saturating_add(n.len()).saturating_add(v.len()).saturating_add(4))
     }
-
-    /// Validates and encodes an outbound HTTP/1.0 (`version = 0`) or HTTP/1.1 (`version = 1`) request head
-    /// and writes it together with zero-copy `body` [`IoSlice`]s using [`Write::write_vectored`].
+    /// Validates and encodes an outbound HTTP/1.0 (`version = 0`) or HTTP/1.1 (`version = 1`) request head and writes it together with zero-copy `body` [`IoSlice`]s using [`Write::write_vectored`].
     ///
-    /// Returns total bytes written (head + body). Performs zero heap allocations when the encoded head
-    /// fits within 1024 bytes.
+    /// Returns total bytes written (head + body). Performs zero heap allocations when the encoded head fits within 1024 bytes.
     pub fn write_http1_request_vectored_version<W: Write + ?Sized>(
         writer: &mut W, method: &[u8], target: &[u8], version: u8, headers: &[(&[u8], &[u8])], body: &[IoSlice<'_>], cfg: &SecureConfig,
     ) -> Result<usize, Http1WriteError> {
@@ -693,29 +636,22 @@ mod vectored {
         let known_len = slice_headers_wire_len(base, headers);
         write_encoded_head_and_body(writer, body, cfg.max_head, known_len, |s| encode_http1_request_head_version(method, target, version, headers, cfg, s))
     }
-
-    /// Validates and encodes an outbound HTTP/1.1 request head and writes it together with zero-copy
-    /// `body` [`IoSlice`]s using [`Write::write_vectored`], returning total bytes written.
+    /// Validates and encodes an outbound HTTP/1.1 request head and writes it together with zero-copy `body` [`IoSlice`]s using [`Write::write_vectored`], returning total bytes written.
     #[inline]
     pub fn write_http1_request_vectored<W: Write + ?Sized>(writer: &mut W, method: &[u8], target: &[u8], headers: &[(&[u8], &[u8])], body: &[IoSlice<'_>], cfg: &SecureConfig) -> Result<usize, Http1WriteError> {
         write_http1_request_vectored_version(writer, method, target, 1, headers, body, cfg)
     }
-
-    /// Validates and encodes an outbound HTTP/1.0 (`version = 0`) or HTTP/1.1 (`version = 1`) response head
-    /// and writes it together with zero-copy `body` [`IoSlice`]s using [`Write::write_vectored`].
+    /// Validates and encodes an outbound HTTP/1.0 (`version = 0`) or HTTP/1.1 (`version = 1`) response head and writes it together with zero-copy `body` [`IoSlice`]s using [`Write::write_vectored`].
     pub fn write_http1_response_vectored_version<W: Write + ?Sized>(writer: &mut W, version: u8, status: u16, headers: &[(&[u8], &[u8])], body: &[IoSlice<'_>], cfg: &SecureConfig) -> Result<usize, Http1WriteError> {
         let base = 17usize.saturating_add(super::canonical_reason(status).len());
         let known_len = slice_headers_wire_len(base, headers);
         write_encoded_head_and_body(writer, body, cfg.max_head, known_len, |s| encode_http1_response_head_version(version, status, headers, cfg, s))
     }
-
-    /// Validates and encodes an outbound HTTP/1.1 response head and writes it together with zero-copy
-    /// `body` [`IoSlice`]s using [`Write::write_vectored`], returning total bytes written.
+    /// Validates and encodes an outbound HTTP/1.1 response head and writes it together with zero-copy `body` [`IoSlice`]s using [`Write::write_vectored`], returning total bytes written.
     #[inline]
     pub fn write_http1_response_vectored<W: Write + ?Sized>(writer: &mut W, status: u16, headers: &[(&[u8], &[u8])], body: &[IoSlice<'_>], cfg: &SecureConfig) -> Result<usize, Http1WriteError> {
         write_http1_response_vectored_version(writer, 1, status, headers, body, cfg)
     }
-
     /// Validates and encodes an outbound HTTP/1.0 (`version = 0`) or HTTP/1.1 (`version = 1`) request head
     /// from a [`HeaderMap`] and writes it together with zero-copy `body` [`IoSlice`]s using [`Write::write_vectored`].
     pub fn write_http1_request_map_vectored_version<W: Write + ?Sized>(
@@ -724,29 +660,23 @@ mod vectored {
         let known_len = method.len().saturating_add(target.len()).saturating_add(14).saturating_add(headers.wire_bytes());
         write_encoded_head_and_body(writer, body, cfg.max_head, known_len, |s| encode_http1_request_head_map_version(method, target, version, headers, cfg, s))
     }
-
-    /// Validates and encodes an outbound HTTP/1.1 request head from a [`HeaderMap`] and writes it
-    /// together with zero-copy `body` [`IoSlice`]s using [`Write::write_vectored`].
+    /// Validates and encodes an outbound HTTP/1.1 request head from a [`HeaderMap`] and writes it together with zero-copy `body` [`IoSlice`]s using [`Write::write_vectored`].
     #[inline]
     pub fn write_http1_request_map_vectored<W: Write + ?Sized>(writer: &mut W, method: &[u8], target: &[u8], headers: &HeaderMap, body: &[IoSlice<'_>], cfg: &SecureConfig) -> Result<usize, Http1WriteError> {
         write_http1_request_map_vectored_version(writer, method, target, 1, headers, body, cfg)
     }
-
     /// Validates and encodes an outbound HTTP/1.0 (`version = 0`) or HTTP/1.1 (`version = 1`) response head
     /// from a [`HeaderMap`] and writes it together with zero-copy `body` [`IoSlice`]s using [`Write::write_vectored`].
     pub fn write_http1_response_map_vectored_version<W: Write + ?Sized>(writer: &mut W, version: u8, status: u16, headers: &HeaderMap, body: &[IoSlice<'_>], cfg: &SecureConfig) -> Result<usize, Http1WriteError> {
         let known_len = 17usize.saturating_add(super::canonical_reason(status).len()).saturating_add(headers.wire_bytes());
         write_encoded_head_and_body(writer, body, cfg.max_head, known_len, |s| encode_http1_response_head_map_version(version, status, headers, cfg, s))
     }
-
-    /// Validates and encodes an outbound HTTP/1.1 response head from a [`HeaderMap`] and writes it
-    /// together with zero-copy `body` [`IoSlice`]s using [`Write::write_vectored`].
+    /// Validates and encodes an outbound HTTP/1.1 response head from a [`HeaderMap`] and writes it together with zero-copy `body` [`IoSlice`]s using [`Write::write_vectored`].
     #[inline]
     pub fn write_http1_response_map_vectored<W: Write + ?Sized>(writer: &mut W, status: u16, headers: &HeaderMap, body: &[IoSlice<'_>], cfg: &SecureConfig) -> Result<usize, Http1WriteError> {
         write_http1_response_map_vectored_version(writer, 1, status, headers, body, cfg)
     }
 }
-
 #[cfg(feature = "std")]
 pub use vectored::{
     write_http1_request_map_vectored, write_http1_request_map_vectored_version, write_http1_request_vectored, write_http1_request_vectored_version, write_http1_response_map_vectored,

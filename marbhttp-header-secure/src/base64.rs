@@ -42,9 +42,7 @@ pub fn ct_enc(v: u8) -> u8 {
 #[inline(always)]
 pub fn pad_len(b: &[u8]) -> Option<usize> {
     let len = b.len();
-    if len == 0 || !len.is_multiple_of(4) {
-        return None;
-    }
+    crate::ret_if!(len == 0 || !len.is_multiple_of(4), None);
     let pad = usize::from(b[len - 1] == b'=') + usize::from(b[len - 2] == b'=');
     (!(pad == 1 && b[len - 2] == b'=')).then_some(pad)
 }
@@ -142,9 +140,7 @@ pub fn decode_standard_ct(encoded: &[u8], out: &mut [u8]) -> Option<(usize, u8)>
     let pad = pad_len(encoded)?;
     let len = encoded.len();
     let (out_len, full_quads) = ((len / 4) * 3 - pad, len / 4 - usize::from(pad > 0));
-    if out.len() < out_len {
-        return None;
-    }
+    crate::ret_if!(out.len() < out_len, None);
     let ((in16, in_rem), (out12, out_rem), mut err_acc, mut bad, mut pos) = (encoded[..full_quads * 4].as_chunks::<16>(), out[..full_quads * 3].as_chunks_mut::<12>(), [0u8; 16], 0u8, 0usize);
     for (ic, oc) in in16.iter().zip(out12.iter_mut()) {
         decode_16(ic, oc, &mut err_acc);
@@ -186,15 +182,11 @@ fn fast_b64_val(b: u8) -> Option<u8> {
 #[cfg(all(feature = "alloc", feature = "proto-h2-h3"))]
 #[inline]
 pub(crate) fn decode_standard_fast(encoded: &[u8], out: &mut [u8]) -> Option<usize> {
-    if encoded.is_empty() {
-        return Some(0);
-    }
+    crate::ret_if!(encoded.is_empty(), Some(0));
     let pad = pad_len(encoded)?;
     let len = encoded.len();
     let (out_len, full_quads) = ((len / 4) * 3 - pad, len / 4 - usize::from(pad > 0));
-    if out.len() < out_len {
-        return None;
-    }
+    crate::ret_if!(out.len() < out_len, None);
     let mut pos = 0usize;
     for chunk in encoded[..full_quads * 4].as_chunks::<4>().0 {
         let (v0, v1, v2, v3) = (fast_b64_val(chunk[0])?, fast_b64_val(chunk[1])?, fast_b64_val(chunk[2])?, fast_b64_val(chunk[3])?);
@@ -206,14 +198,10 @@ pub(crate) fn decode_standard_fast(encoded: &[u8], out: &mut [u8]) -> Option<usi
         let (v0, v1) = (fast_b64_val(tail[0])?, fast_b64_val(tail[1])?);
         out[pos] = (v0 << 2) | (v1 >> 4);
         if pad == 2 {
-            if (v1 & 0x0F) != 0 {
-                return None;
-            }
+            crate::ret_if!((v1 & 0x0F) != 0, None);
         } else {
             let v2 = fast_b64_val(tail[2])?;
-            if (v2 & 0x03) != 0 {
-                return None;
-            }
+            crate::ret_if!((v2 & 0x03) != 0, None);
             out[pos + 1] = (v1 << 4) | (v2 >> 2);
         }
     }
@@ -235,9 +223,7 @@ pub fn is_valid_standard_body(body: &[u8]) -> bool {
 /// Validates a canonical standard Base64 slice (with optional `allow_empty` for RFC 9651 Byte Sequences).
 #[inline]
 pub fn is_valid_standard(b: &[u8], allow_empty: bool) -> bool {
-    if b.is_empty() {
-        return allow_empty;
-    }
+    crate::ret_if!(b.is_empty(), allow_empty);
     let Some(pad) = pad_len(b) else { return false };
     is_valid_standard_body(&b[..b.len() - pad]) && trailing_bits_ok(b, pad)
 }
@@ -271,14 +257,10 @@ fn bad_csp_b64_16(c: &[u8; 16]) -> ([u8; 16], [u8; 16]) {
 #[inline]
 pub fn is_valid_csp_token(val: &[u8]) -> bool {
     let len = val.len();
-    if len == 0 {
-        return false;
-    }
+    crate::ret_if!(len == 0, false);
     let pad = if val[len - 1] == b'=' {
         if len >= 2 && val[len - 2] == b'=' {
-            if len >= 3 && val[len - 3] == b'=' {
-                return false;
-            }
+            crate::ret_if!(len >= 3 && val[len - 3] == b'=', false);
             2
         } else {
             1
@@ -287,9 +269,7 @@ pub fn is_valid_csp_token(val: &[u8]) -> bool {
         0
     };
     let body = &val[..len - pad];
-    if body.is_empty() || (pad > 0 && !len.is_multiple_of(4)) {
-        return false;
-    }
+    crate::ret_if!(body.is_empty() || (pad > 0 && !len.is_multiple_of(4)), false);
     let need_url = pad > 0 && !trailing_bits_ok(val, pad);
     if !need_url {
         if body.len() >= 16 {
@@ -301,9 +281,7 @@ pub fn is_valid_csp_token(val: &[u8]) -> bool {
         if body.len() <= 32 {
             let (b0, u0) = bad_csp_b64_16(chunk16(body, 0));
             let (b1, u1) = bad_csp_b64_16(chunk16(body, body.len() - 16));
-            if is_nonzero16(or16(b0, b1)) {
-                return false;
-            }
+            crate::ret_if!(is_nonzero16(or16(b0, b1)), false);
             is_nonzero16(or16(u0, u1))
         } else {
             let (mut bad_acc, mut url_acc) = ([0u8; 16], [0u8; 16]);
@@ -314,9 +292,7 @@ pub fn is_valid_csp_token(val: &[u8]) -> bool {
                 url_acc = or16(url_acc, u);
             }
             let (bt, ut) = bad_csp_b64_16(chunk16(body, body.len() - 16));
-            if is_nonzero16(or16(bad_acc, bt)) {
-                return false;
-            }
+            crate::ret_if!(is_nonzero16(or16(bad_acc, bt)), false);
             is_nonzero16(or16(url_acc, ut))
         }
     } else {
@@ -346,15 +322,9 @@ static B64URL_DEC: crate::Aligned64<[u8; 256]> = crate::Aligned64({
     (t[b'-' as usize], t[b'_' as usize]) = (62, 63);
     t
 });
-/// Decodes a single Base64URL character (`A-Za-z0-9-_`) to `0..=63`, or `0xFF` if invalid.
-#[inline(always)]
-pub fn url_dec(b: u8) -> u8 {
-    B64URL_DEC[b as usize]
-}
-/// Encodes a 6-bit value (`0..=63`) as a Base64URL character.
-#[inline(always)]
-pub fn url_enc(v: u8) -> u8 {
-    B64URL_ENC[(v & 0x3F) as usize]
+crate::pub_getters! {
+    #[inline(always)] fn url_dec(b: u8) -> u8 => B64URL_DEC[b as usize], "Decodes a single Base64URL character (`A-Za-z0-9-_`) to `0..=63`, or `0xFF` if invalid.";
+    #[inline(always)] fn url_enc(v: u8) -> u8 => B64URL_ENC[(v & 0x3F) as usize], "Encodes a 6-bit value (`0..=63`) as a Base64URL character.";
 }
 /// Returns the unpadded Base64URL encoded length for `n` raw bytes.
 #[inline(always)]
@@ -378,9 +348,7 @@ pub const fn url_nopad_decoded_len(n: usize) -> Option<usize> {
 }
 #[inline(never)]
 fn decode_url_nopad_into_sink_dyn<E: From<crate::SinkOverflow>>(input: &[u8], out: &mut dyn crate::ByteSink, invalid_err: E) -> Result<usize, E> {
-    let Some(dl) = url_nopad_decoded_len(input.len()) else {
-        return Err(invalid_err);
-    };
+    let Some(dl) = url_nopad_decoded_len(input.len()) else { return Err(invalid_err) };
     let start = out.len();
     if let Some(dst) = out.try_claim_slice(dl) {
         return decode_url_nopad_into(input, dst).ok_or(invalid_err).inspect_err(|_| out.truncate(start));
@@ -420,10 +388,9 @@ fn encode_url_nopad_into_sink_dyn(input: &[u8], out: &mut dyn crate::ByteSink) -
     }
     Ok(el)
 }
-/// Encodes `input` as unpadded Base64URL into `out`, rolling back `out` on sink overflow.
-#[inline]
-pub fn encode_url_nopad_into_sink<S: crate::ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Result<usize, crate::SinkOverflow> {
-    encode_url_nopad_into_sink_dyn(input, &mut crate::sink::DynSinkRef(out))
+crate::pub_getters! {
+    "Encodes `input` as unpadded Base64URL into `out`, rolling back `out` on sink overflow." =>
+        fn encode_url_nopad_into_sink[S: crate::ByteSink + ?Sized](input: &[u8], out: &mut S) -> Result<usize, crate::SinkOverflow> = encode_url_nopad_into_sink_dyn(input, &mut crate::sink::DynSinkRef(out));
 }
 /// Encodes `src` as unpadded Base64URL into `dst`, returning the number of bytes written or `None` if `dst` is too small.
 #[inline]
@@ -431,9 +398,7 @@ pub fn encode_url_nopad_into(src: &[u8], dst: &mut [u8]) -> Option<usize> {
     let full = src.len() / 3;
     let rem_len = src.len() % 3;
     let out_len = full * 4 + if rem_len == 0 { 0 } else { rem_len + 1 };
-    if dst.len() < out_len {
-        return None;
-    }
+    crate::ret_if!(dst.len() < out_len, None);
     let (in3, rem) = src.as_chunks::<3>();
     let (out4, out_tail) = dst[..out_len].as_chunks_mut::<4>();
     for (ic, oc) in in3.iter().zip(out4.iter_mut()) {
@@ -453,14 +418,10 @@ pub fn encode_url_nopad_into(src: &[u8], dst: &mut [u8]) -> Option<usize> {
 #[inline]
 pub fn decode_url_nopad_into(src: &[u8], dst: &mut [u8]) -> Option<usize> {
     let rem_len = src.len() & 3;
-    if rem_len == 1 {
-        return None;
-    }
+    crate::ret_if!(rem_len == 1, None);
     let full = src.len() / 4;
     let out_len = full * 3 + rem_len.saturating_sub(1);
-    if dst.len() < out_len {
-        return None;
-    }
+    crate::ret_if!(dst.len() < out_len, None);
     let (in4, tail) = src.as_chunks::<4>();
     let (out3, out_tail) = dst[..out_len].as_chunks_mut::<3>();
     let mut err = 0u8;
@@ -469,23 +430,17 @@ pub fn decode_url_nopad_into(src: &[u8], dst: &mut [u8]) -> Option<usize> {
         err |= a | b | c | d;
         decode_quad([a, b, c, d], oc);
     }
-    if (err & 0x80) != 0 {
-        return None;
-    }
+    crate::ret_if!((err & 0x80) != 0, None);
     match tail {
         [] => {}
         [c0, c1] => {
             let (a, b) = (url_dec(*c0), url_dec(*c1));
-            if (a | b) == 0xFF || (b & 0x0F) != 0 {
-                return None;
-            }
+            crate::ret_if!((a | b) == 0xFF || (b & 0x0F) != 0, None);
             out_tail[0] = (a << 2) | (b >> 4);
         }
         [c0, c1, c2] => {
             let (a, b, c) = (url_dec(*c0), url_dec(*c1), url_dec(*c2));
-            if (a | b | c) == 0xFF || (c & 0x03) != 0 {
-                return None;
-            }
+            crate::ret_if!((a | b | c) == 0xFF || (c & 0x03) != 0, None);
             (out_tail[0], out_tail[1]) = ((a << 2) | (b >> 4), (b << 4) | (c >> 2));
         }
         _ => return None,
