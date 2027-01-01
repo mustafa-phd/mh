@@ -254,6 +254,16 @@ doc_struct! {
 }
 
 doc_struct! {
+    /// Error outcome of [`H2Connection::feed_frames_batch_progress`], preserving frames emitted and wire bytes consumed before the error.
+    #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct BatchFeedError {
+        error: H2Error => "Triggering [`H2Error`].";
+        frames_consumed: usize => "Number of complete frames processed and emitted before the error.";
+        bytes_consumed: usize => "Total input wire bytes consumed from `buf` (including any frame whose state was committed or skipped on a stream error).";
+    }
+}
+
+doc_struct! {
     /// Point-in-time O(1) observability snapshot of an [`H2Connection`]'s stream counts, DoS guard counters, and HPACK dynamic table sizes.
     ///
     /// ```

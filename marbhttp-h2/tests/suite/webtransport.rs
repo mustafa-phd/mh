@@ -564,3 +564,104 @@ fn webtransport_stop_sending_reclaims_streams_without_leaks_and_validates_scheme
         assert_eq!(res.is_ok(), expect_ok, "scheme {:?}", core::str::from_utf8(scheme));
     }
 }
+
+#[test]
+fn webtransport_initial_stream_flow_control_failure_does_not_leak_slot() {
+    let cfg = WebTransportConfig::new()
+        .with_initial_max_data(32)
+        .with_initial_max_stream_data_bidi(4)
+        .with_initial_max_stream_data_uni(4)
+        .with_initial_max_streams_bidi(8)
+        .with_initial_max_streams_uni(8)
+        .with_max_tracked_streams(2);
+    let mut srv = WebTransportSession::new(H2Role::Server, cfg);
+
+    // Oversized first capsule on new peer bidi stream (0) and uni stream (2) must fail WITHOUT inserting slots.
+    assert_eq!(srv.on_capsule(&WtCapsule::Stream { stream_id: 0, data: b"12345", fin: false }), Err(H2Error::StreamFlowControlError));
+    assert_eq!(srv.tracked_stream_count(), 0);
+    assert_eq!(srv.stream_recv_window(0), None);
+    assert_eq!(srv.session_recv_bytes(), 0);
+
+    assert_eq!(srv.on_capsule(&WtCapsule::Stream { stream_id: 2, data: b"12345", fin: false }), Err(H2Error::StreamFlowControlError));
+    assert_eq!(srv.tracked_stream_count(), 0);
+    assert_eq!(srv.stream_recv_window(2), None);
+    assert_eq!(srv.session_recv_bytes(), 0);
+
+    // Session flow-control violation on a new stream must also leave zero tracked entries.
+    let big = [b'x'; 40];
+    assert_eq!(srv.on_capsule(&WtCapsule::Stream { stream_id: 4, data: &big, fin: false }), Err(H2Error::FlowControlError));
+    assert_eq!(srv.tracked_stream_count(), 0);
+    assert_eq!(srv.stream_recv_window(4), None);
+
+    // Subsequent valid first capsule on stream 0 succeeds cleanly.
+    srv.on_capsule(&WtCapsule::Stream { stream_id: 0, data: b"ok", fin: false }).unwrap();
+    assert_eq!(srv.tracked_stream_count(), 1);
+    assert_eq!(srv.stream_recv_window(0), Some((2, 4)));
+    assert_eq!(srv.session_recv_bytes(), 2);
+}
+
+#[test]
+fn webtransport_reclamation_under_out_of_order_closed_set_pressure_never_leaks_slots() {
+    // max_out_of_order = max_tracked_streams.saturating_mul(2).max(64) == 64 when max_tracked_streams == 16.
+    let cfg = WebTransportConfig::new().with_initial_max_streams_bidi(128).with_initial_max_streams_uni(128).with_max_tracked_streams(16);
+    let mut srv = WebTransportSession::new(H2Role::Server, cfg);
+    let mut out = Vec::new();
+
+    // Keep bidi seq 0 (sid 0) and uni seq 0 (sid 2) open so closed_peer_watermark stays at 0.
+    srv.on_capsule(&WtCapsule::Stream { stream_id: 0, data: b"a", fin: false }).unwrap();
+    srv.on_capsule(&WtCapsule::Stream { stream_id: 2, data: b"a", fin: false }).unwrap();
+    assert_eq!(srv.tracked_stream_count(), 2);
+
+    // Fill both bidi and uni out-of-order closed_peer sets to capacity (64 entries: seq 1..=64).
+    for seq in 1u64..=64 {
+        let bidi_sid = seq << 2;
+        srv.on_capsule(&WtCapsule::Stream { stream_id: bidi_sid, data: b"", fin: true }).unwrap();
+        out.clear();
+        srv.send_stream_capsule(bidi_sid, b"", true, &mut out).unwrap();
+
+        let uni_sid = (seq << 2) | 2;
+        srv.on_capsule(&WtCapsule::Stream { stream_id: uni_sid, data: b"", fin: true }).unwrap();
+    }
+    assert_eq!(srv.tracked_stream_count(), 2);
+
+    // 1. send_stream_capsule reclamation under full out-of-order set: propagates error AND removes closed slot.
+    let sid_65 = 65u64 << 2;
+    srv.on_capsule(&WtCapsule::Stream { stream_id: sid_65, data: b"r", fin: true }).unwrap();
+    assert_eq!(srv.tracked_stream_count(), 3);
+    out.clear();
+    assert_eq!(srv.send_stream_capsule(sid_65, b"w", true, &mut out), Err(H2Error::MaxConcurrentStreamsExceeded));
+    assert_eq!(srv.tracked_stream_count(), 2);
+    assert_eq!(srv.stream_send_window(sid_65), None);
+
+    // 2. send_reset_stream_capsule reclamation under full out-of-order set: propagates error AND removes closed slot.
+    let sid_66 = 66u64 << 2;
+    srv.on_capsule(&WtCapsule::Stream { stream_id: sid_66, data: b"r", fin: true }).unwrap();
+    assert_eq!(srv.tracked_stream_count(), 3);
+    out.clear();
+    assert_eq!(srv.send_reset_stream_capsule(sid_66, 0x10, &mut out), Err(H2Error::MaxConcurrentStreamsExceeded));
+    assert_eq!(srv.tracked_stream_count(), 2);
+    assert_eq!(srv.stream_recv_window(sid_66), None);
+
+    // 3. send_stop_sending_capsule reclamation (tracked bidi) under full out-of-order set: propagates error AND removes closed slot.
+    let sid_67 = 67u64 << 2;
+    srv.on_capsule(&WtCapsule::Stream { stream_id: sid_67, data: b"r", fin: false }).unwrap();
+    srv.on_capsule(&WtCapsule::StopSending { stream_id: sid_67, error_code: 1 }).unwrap();
+    assert_eq!(srv.tracked_stream_count(), 3);
+    out.clear();
+    assert_eq!(srv.send_stop_sending_capsule(sid_67, 2, &mut out), Err(H2Error::MaxConcurrentStreamsExceeded));
+    assert_eq!(srv.tracked_stream_count(), 2);
+    assert_eq!(srv.stream_recv_window(sid_67), None);
+
+    // 4. send_stop_sending_capsule reclamation (tracked uni + untracked uni) under full out-of-order set.
+    let uni_65 = (65u64 << 2) | 2;
+    srv.on_capsule(&WtCapsule::Stream { stream_id: uni_65, data: b"u", fin: false }).unwrap();
+    assert_eq!(srv.tracked_stream_count(), 3);
+    out.clear();
+    assert_eq!(srv.send_stop_sending_capsule(uni_65, 3, &mut out), Err(H2Error::MaxConcurrentStreamsExceeded));
+    assert_eq!(srv.tracked_stream_count(), 2);
+
+    let uni_66 = (66u64 << 2) | 2;
+    out.clear();
+    assert_eq!(srv.send_stop_sending_capsule(uni_66, 4, &mut out), Err(H2Error::MaxConcurrentStreamsExceeded));
+    assert_eq!(srv.tracked_stream_count(), 2);
+}

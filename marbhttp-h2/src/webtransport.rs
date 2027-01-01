@@ -779,8 +779,8 @@ impl WebTransportSession {
     #[inline]
     fn reclaim_if_closed(&mut self, stream_id: u64) -> Result<(), H2Error> {
         if self.streams.get(stream_id).is_some_and(|e| e.is_closed()) {
-            self.mark_peer_stream_closed(stream_id)?;
             self.streams.remove(stream_id);
+            self.mark_peer_stream_closed(stream_id)?;
         }
         Ok(())
     }
@@ -804,19 +804,6 @@ impl WebTransportSession {
             }
         }
         Ok(())
-    }
-
-    fn ensure_recv_stream_entry(&mut self, stream_id: u64) -> Result<&mut WtStreamEntry, H2Error> {
-        self.check_stream_id_bounds(stream_id)?;
-        if self.streams.get(stream_id).is_none() {
-            // Locally-initiated streams are inserted by `open_stream`; if absent after passing
-            // `seq < next_local_seq[di]`, the stream was already closed and reclaimed.
-            ensure!(!self.is_local_stream(stream_id) && !self.is_peer_stream_closed(stream_id), H2Error::StreamClosed);
-            ensure!(self.streams.len() < self.config.max_tracked_streams, H2Error::MaxConcurrentStreamsExceeded);
-            let entry = self.default_entry(stream_id);
-            self.streams.insert(stream_id, entry);
-        }
-        self.streams.get_mut(stream_id).ok_or(H2Error::StreamClosed)
     }
 
     /// Allocates and tracks a new locally-initiated WebTransport stream ID with the appropriate role parity.
@@ -847,13 +834,29 @@ impl WebTransportSession {
                 self.ensure_stream_dir(stream_id, self.can_receive_on(stream_id))?;
                 let data_len = data.len() as u64;
                 let next_session_recv = advance_flow_counter(self.session_recv_bytes, data_len, self.local_max_data, H2Error::FlowControlError)?;
-                let entry = self.ensure_recv_stream_entry(stream_id)?;
-                ensure!(!entry.recv_fin && entry.recv_reset.is_none(), H2Error::StreamClosed);
-                entry.recv_bytes = advance_flow_counter(entry.recv_bytes, data_len, entry.recv_max_data, H2Error::StreamFlowControlError)?;
-                entry.recv_fin |= fin;
-                self.session_recv_bytes = next_session_recv;
-                if fin {
-                    self.reclaim_if_closed(stream_id)?;
+                self.check_stream_id_bounds(stream_id)?;
+                if let Some(entry) = self.streams.get_mut(stream_id) {
+                    ensure!(!entry.recv_fin && entry.recv_reset.is_none(), H2Error::StreamClosed);
+                    entry.recv_bytes = advance_flow_counter(entry.recv_bytes, data_len, entry.recv_max_data, H2Error::StreamFlowControlError)?;
+                    entry.recv_fin |= fin;
+                    self.session_recv_bytes = next_session_recv;
+                    if fin {
+                        self.reclaim_if_closed(stream_id)?;
+                    }
+                } else {
+                    // Locally-initiated streams are inserted by `open_stream`; if absent after passing
+                    // `seq < next_local_seq[di]`, the stream was already closed and reclaimed.
+                    ensure!(!self.is_local_stream(stream_id) && !self.is_peer_stream_closed(stream_id), H2Error::StreamClosed);
+                    ensure!(self.streams.len() < self.config.max_tracked_streams, H2Error::MaxConcurrentStreamsExceeded);
+                    let mut entry = self.default_entry(stream_id);
+                    entry.recv_bytes = advance_flow_counter(0, data_len, entry.recv_max_data, H2Error::StreamFlowControlError)?;
+                    entry.recv_fin |= fin;
+                    if entry.is_closed() {
+                        self.mark_peer_stream_closed(stream_id)?;
+                    } else {
+                        self.streams.insert(stream_id, entry);
+                    }
+                    self.session_recv_bytes = next_session_recv;
                 }
                 Ok(())
             }
@@ -956,7 +959,7 @@ impl WebTransportSession {
         }
         self.session_send_bytes = next_session_send;
         if fin {
-            let _ = self.reclaim_if_closed(stream_id);
+            self.reclaim_if_closed(stream_id)?;
         }
         Ok(w)
     }
@@ -968,7 +971,7 @@ impl WebTransportSession {
         let w = encode_wt_capsule(&WtCapsule::ResetStream { stream_id, error_code }, out)?;
         if let Some(e) = self.streams.get_mut(stream_id) {
             e.send_fin = true;
-            let _ = self.reclaim_if_closed(stream_id);
+            self.reclaim_if_closed(stream_id)?;
         }
         Ok(w)
     }
@@ -983,9 +986,9 @@ impl WebTransportSession {
             if e.recv_reset.is_none() {
                 (e.recv_reset, e.recv_fin) = (Some(error_code), true);
             }
-            let _ = self.reclaim_if_closed(stream_id);
+            self.reclaim_if_closed(stream_id)?;
         } else if !self.is_local_stream(stream_id) && !self.is_peer_stream_closed(stream_id) && !wt_stream_is_bidi(stream_id) {
-            let _ = self.mark_peer_stream_closed(stream_id);
+            self.mark_peer_stream_closed(stream_id)?;
         }
         Ok(w)
     }

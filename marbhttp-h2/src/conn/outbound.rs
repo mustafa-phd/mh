@@ -943,14 +943,21 @@ impl H2Connection {
     }
 
     /// Encodes up to one zero-copy vectored `DATA` frame as [`FrameSegments`] within the peer's `max_frame_size` and available send windows, returning `(segments, payload_bytes_sent)`.
+    ///
+    /// When `data` is non-empty and the available send window is zero, returns `Ok((FrameSegments::empty(), 0))` (matching [`Self::send_data_partial`]) so callers can handle zero-window backpressure without erroring.
     pub fn send_data_segments_partial<'a>(&mut self, stream_id: u32, data: &'a [u8], end_stream: bool) -> Result<(FrameSegments<'a>, usize), H2Error> {
         let slot = self.writable_stream_slot(stream_id, true)?;
         let max_f = self.effective_max_send_frame_size() as usize;
         let avail_win = self.conn_send_window.min(self.streams.get_slot(slot).send_window).max(0) as usize;
+        self.check_stream_out_body(slot, stream_id, data.len(), end_stream)?;
+        if data.is_empty() {
+            return Ok((self.finish_data_segments(stream_id, slot, &[], end_stream, max_f, avail_win)?, 0));
+        }
+        if avail_win == 0 {
+            return Ok((FrameSegments::empty(), 0));
+        }
         let send_len = data.len().min(max_f).min(avail_win);
         let actual_end = end_stream && send_len == data.len();
-        self.check_stream_out_body(slot, stream_id, send_len, actual_end)?;
-        ensure!(send_len > 0 || actual_end, H2Error::FlowControlError);
         Ok((self.finish_data_segments(stream_id, slot, &data[..send_len], actual_end, max_f, avail_win)?, send_len))
     }
 
