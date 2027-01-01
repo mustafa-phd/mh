@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Bounded Kani formal verification proofs for SIMD shift and pointer-bounds invariants
 //! in `marbhttp-header/src/simd.rs`.
 //!

@@ -233,7 +233,15 @@ impl<const N: usize> RequestN<N> {
         Some(uri::parse_authority(buf, h.value))
     }
 }
-def_msg_types!(ResponseHead, ResponseN, Response, reset_response, reset_response_head, ("Span of the HTTP response reason phrase.", reason: Span = Span::default(), "Three-digit HTTP status code.", code: u16 = 0, "HTTP/1.x minor version (`0` or `1`).", version: u8 = 0), (reason_slice: reason));
+def_msg_types!(
+    ResponseHead,
+    ResponseN,
+    Response,
+    reset_response,
+    reset_response_head,
+    ("Span of the HTTP response reason phrase.", reason: Span = Span::default(), "Three-digit HTTP status code.", code: u16 = 0, "HTTP/1.x minor version (`0` or `1`).", version: u8 = 0),
+    (reason_slice: reason)
+);
 impl ResponseHead {
     #[doc = "Returns the validated [`StatusCode`](crate::StatusCode) if `self.code` is in `100..=599`."]
     #[inline]
@@ -270,7 +278,9 @@ pub fn is_connection_option(mut connection_header: &[u8], name: &[u8]) -> bool {
         }
     }
 }
-#[doc = "Returns `true` if `name` is a proxy forwarding header (`Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, or `X-Forwarded-Proto`) that must be protected from client `Connection` header stripping (ASCII case-insensitive)."]
+/// Returns `true` if `name` is a proxy forwarding header (`Forwarded`, `X-Forwarded-For`,
+/// `X-Forwarded-Host`, or `X-Forwarded-Proto`) that must be protected from client `Connection`
+/// header stripping (ASCII case-insensitive).
 #[inline]
 pub fn is_protected_forwarding_header(name: &[u8]) -> bool {
     marbhttp_header_secure::is_protected_forwarding_header(name)
@@ -594,9 +604,17 @@ pub mod diagnostic {
                     pub(crate) fn into_compat<T>(res: Result<T, Self>) -> crate::Result<T> { static MAP: [crate::Error; 10] = [$(crate::Error::$c,)*];
                         match res { Ok(v) => Ok(crate::Status::Complete(v)), Err(Self::Incomplete) => Ok(crate::Status::Partial), Err(Self::Invalid(d)) => Err(MAP[d.kind as usize]) } } } }; }
     def_syntax_errors!(
-            Method => ("invalid HTTP method", Token), Path => ("invalid HTTP request path", Token), Version => ("invalid HTTP version", Version),
-            Status => ("invalid HTTP status code", Status), Reason => ("invalid HTTP reason phrase", Status), HeaderName => ("invalid HTTP header name", HeaderName),
-            HeaderValue => ("invalid HTTP header value", HeaderValue), NewLine => ("invalid HTTP line ending", NewLine), TooManyHeaders => ("too many HTTP headers", TooManyHeaders), HeadTooLarge => ("HTTP head too large", HeaderName), );
+        Method => ("invalid HTTP method", Token),
+        Path => ("invalid HTTP request path", Token),
+        Version => ("invalid HTTP version", Version),
+        Status => ("invalid HTTP status code", Status),
+        Reason => ("invalid HTTP reason phrase", Status),
+        HeaderName => ("invalid HTTP header name", HeaderName),
+        HeaderValue => ("invalid HTTP header value", HeaderValue),
+        NewLine => ("invalid HTTP line ending", NewLine),
+        TooManyHeaders => ("too many HTTP headers", TooManyHeaders),
+        HeadTooLarge => ("HTTP head too large", HeaderName),
+    );
     #[doc = "Detailed syntax error with classification and 0-based byte offset."]
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct SyntaxDiagnostic {
@@ -868,11 +886,35 @@ pub mod diagnostic {
             Err(DiagOutcome::Invalid(d)) => Some(d),
         }
     }
-    macro_rules! def_diag_api { ($($base:ident, $cap:ident, $cfg:ident, $m:literal);* $(;)?) => { $(
-                #[doc = "Diagnoses an HTTP/1.x input with default header capacity, returning `None` if valid or incomplete."] #[cold] #[inline(never)] pub fn $base(b: &[u8]) -> Option<SyntaxDiagnostic> { $cap(b, super::MAX_HEADERS) }
-                #[doc = "Diagnoses an HTTP/1.x input with custom header capacity `c`."] #[cold] #[inline(never)] pub fn $cap(b: &[u8], c: usize) -> Option<SyntaxDiagnostic> { diagnose_run(b, c, &SpanConfig::new(), $m) }
-                #[doc = "Diagnoses an HTTP/1.x input with custom header capacity `c` and `SpanConfig` leniency `g`."] #[cold] #[inline(never)] pub fn $cfg(b: &[u8], c: usize, g: &SpanConfig) -> Option<SyntaxDiagnostic> { diagnose_run(b, c, g, $m) } )* }; }
-    def_diag_api!(diagnose_request, diagnose_request_with_cap, diagnose_request_with_config, 0; diagnose_response, diagnose_response_with_cap, diagnose_response_with_config, 1; diagnose_headers, diagnose_headers_with_cap, diagnose_headers_with_config, 2);
+    macro_rules! def_diag_api {
+        ($($base:ident, $cap:ident, $cfg:ident, $m:literal);* $(;)?) => {
+            $(
+                #[doc = "Diagnoses an HTTP/1.x input with default header capacity, returning `None` if valid or incomplete."]
+                #[cold]
+                #[inline(never)]
+                pub fn $base(b: &[u8]) -> Option<SyntaxDiagnostic> {
+                    $cap(b, super::MAX_HEADERS)
+                }
+                #[doc = "Diagnoses an HTTP/1.x input with custom header capacity `c`."]
+                #[cold]
+                #[inline(never)]
+                pub fn $cap(b: &[u8], c: usize) -> Option<SyntaxDiagnostic> {
+                    diagnose_run(b, c, &SpanConfig::new(), $m)
+                }
+                #[doc = "Diagnoses an HTTP/1.x input with custom header capacity `c` and `SpanConfig` leniency `g`."]
+                #[cold]
+                #[inline(never)]
+                pub fn $cfg(b: &[u8], c: usize, g: &SpanConfig) -> Option<SyntaxDiagnostic> {
+                    diagnose_run(b, c, g, $m)
+                }
+            )*
+        };
+    }
+    def_diag_api!(
+        diagnose_request, diagnose_request_with_cap, diagnose_request_with_config, 0;
+        diagnose_response, diagnose_response_with_cap, diagnose_response_with_config, 1;
+        diagnose_headers, diagnose_headers_with_cap, diagnose_headers_with_config, 2
+    );
 }
 
 #[inline(always)]
@@ -2152,7 +2194,9 @@ fn parse_resp_secure_one<const N: usize>(slice: &[u8], out: &mut ResponseN<N>, c
 pub fn parse_requests_secure_batch<const N: usize>(buf: &[u8], out: &mut [RequestN<N>], outcomes: &mut [Option<SecureOutcome>], cfg: &SecureConfig) -> Result<(usize, usize), SecureError> {
     parse_secure_batch_core(buf, out, outcomes, None, |s, o| parse_req_secure_one(s, o, cfg))
 }
-#[doc = "Parses and security-validates a contiguous buffer of pipelined HTTP/1.x request heads into `out` and `outcomes`, recording each message's starting byte offset in `offsets` and returning `(parsed_count, bytes_consumed)`."]
+/// Parses and security-validates a contiguous buffer of pipelined HTTP/1.x request heads into
+/// `out` and `outcomes`, recording each message's starting byte offset in `offsets` and returning
+/// `(parsed_count, bytes_consumed)`.
 #[inline]
 pub fn parse_requests_secure_batch_with_offsets<const N: usize>(
     buf: &[u8], out: &mut [RequestN<N>], outcomes: &mut [Option<SecureOutcome>], offsets: &mut [usize], cfg: &SecureConfig,
@@ -2164,7 +2208,9 @@ pub fn parse_requests_secure_batch_with_offsets<const N: usize>(
 pub fn parse_responses_secure_batch<const N: usize>(buf: &[u8], out: &mut [ResponseN<N>], outcomes: &mut [Option<SecureResponseOutcome>], cfg: &SecureConfig) -> Result<(usize, usize), SecureError> {
     parse_secure_batch_core(buf, out, outcomes, None, |s, o| parse_resp_secure_one(s, o, cfg))
 }
-#[doc = "Parses and security-validates a contiguous buffer of pipelined HTTP/1.x response heads into `out` and `outcomes`, recording each message's starting byte offset in `offsets` and returning `(parsed_count, bytes_consumed)`."]
+/// Parses and security-validates a contiguous buffer of pipelined HTTP/1.x response heads into
+/// `out` and `outcomes`, recording each message's starting byte offset in `offsets` and returning
+/// `(parsed_count, bytes_consumed)`.
 #[inline]
 pub fn parse_responses_secure_batch_with_offsets<const N: usize>(
     buf: &[u8], out: &mut [ResponseN<N>], outcomes: &mut [Option<SecureResponseOutcome>], offsets: &mut [usize], cfg: &SecureConfig,
