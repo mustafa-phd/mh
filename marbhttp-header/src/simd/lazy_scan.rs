@@ -91,66 +91,39 @@ macro_rules! checked_lookup_simd_body {
         Ok(found)
     }};
 }
-/// # Safety
-/// CPU must support AVX2+BMI1+BMI2 and `sl.len() >= 32` with `hs <= sl.len()`.
-#[cfg(target_arch = "x86_64")]
-#[cfg_attr(not(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")), target_feature(enable = "avx2", enable = "bmi1", enable = "bmi2"))]
-#[inline(never)]
-pub(crate) unsafe fn checked_lookup_avx2(sl: &[u8], hs: usize, name: &[u8]) -> Result<Option<Span>, Error> {
+def_avx2_fn!(noinline_x64 fn checked_lookup_avx2(sl: &[u8], hs: usize, name: &[u8]) -> Result<Option<Span>, Error> {
     // SAFETY: Caller verified AVX2+BMI1+BMI2 and `sl.len() >= 32`; `TCHAR_A`/`TCHAR_B` are 16-byte static LUTs and `bp + 32 <= he`.
     unsafe {
-        let (v1, v33, m0f, z, lo_t, hi_t) = (
-            _mm256_set1_epi8(1),
-            _mm256_set1_epi8(33),
-            _mm256_set1_epi8(0x0f),
-            _mm256_setzero_si256(),
-            _mm256_broadcastsi128_si256(_mm_loadu_si128(TCHAR_A.as_ptr().cast())),
-            _mm256_broadcastsi128_si256(_mm_loadu_si128(TCHAR_B.as_ptr().cast())),
-        );
-        checked_lookup_simd_body!(32, u32, sl, hs, name, z, |p| _mm256_loadu_si256(p.cast()), |d| _mm256_movemask_epi8(nibble_lut_bad_256(lo_t, hi_t, m0f, z, d)) as u32, |d| _mm256_movemask_epi8(_mm256_cmpgt_epi8(
-            v33,
-            _mm256_add_epi8(d, v1)
-        )) as u32)
+        let ((v1, v33), (lo_t, hi_t, m0f, z)) = ((_mm256_set1_epi8(1), _mm256_set1_epi8(33)), nibble_lut_init!(256 TCHAR_A));
+        checked_lookup_simd_body!(
+            32, u32, sl, hs, name, z,
+            |p| _mm256_loadu_si256(p.cast()),
+            |d| _mm256_movemask_epi8(nibble_lut_bad_256(lo_t, hi_t, m0f, z, d)) as u32,
+            |d| _mm256_movemask_epi8(_mm256_cmpgt_epi8(v33, _mm256_add_epi8(d, v1))) as u32
+        )
     }
-}
-/// # Safety
-/// CPU must support AVX-512F/BW/VL and `sl.len() >= 64` with `hs <= sl.len()`.
-#[cfg(target_arch = "x86_64")]
-#[cfg_attr(not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl")), target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vl"))]
-#[inline(never)]
-pub(crate) unsafe fn checked_lookup_avx512(sl: &[u8], hs: usize, name: &[u8]) -> Result<Option<Span>, Error> {
+});
+def_avx512_uri_fn!(base #[inline(never)] ; pub(crate) unsafe fn checked_lookup_avx512(sl: &[u8], hs: usize, name: &[u8]) -> Result<Option<Span>, Error> {
     // SAFETY: Caller verified AVX-512F/BW/VL and `sl.len() >= 64`; `TCHAR_A`/`TCHAR_B` are 16-byte static LUTs and `bp + 64 <= he`.
     unsafe {
-        let (v1, v33, m0f, z, lo_t, hi_t) = (
-            _mm512_set1_epi8(1),
-            _mm512_set1_epi8(33),
-            _mm512_set1_epi8(0x0f),
-            _mm512_setzero_si512(),
-            _mm512_broadcast_i32x4(_mm_loadu_si128(TCHAR_A.as_ptr().cast())),
-            _mm512_broadcast_i32x4(_mm_loadu_si128(TCHAR_B.as_ptr().cast())),
-        );
-        checked_lookup_simd_body!(64, u64, sl, hs, name, z, |p| _mm512_loadu_si512(p.cast()), |d| nibble_lut_bad_512_mask(lo_t, hi_t, m0f, z, d), |d| _mm512_cmpgt_epi8_mask(v33, _mm512_add_epi8(d, v1)))
+        let ((v1, v33), (lo_t, hi_t, m0f, z)) = ((_mm512_set1_epi8(1), _mm512_set1_epi8(33)), nibble_lut_init!(512 TCHAR_A));
+        checked_lookup_simd_body!(
+            64, u64, sl, hs, name, z,
+            |p| _mm512_loadu_si512(p.cast()),
+            |d| nibble_lut_bad_512_mask(lo_t, hi_t, m0f, z, d),
+            |d| _mm512_cmpgt_epi8_mask(v33, _mm512_add_epi8(d, v1))
+        )
     }
-}
+});
 pub(crate) fn checked_lookup(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Result<Option<Span>, Error> {
     let sl = &buf[..he];
-    #[cfg(target_arch = "x86_64")]
-    if he >= 64 {
-        dispatch_avx512!(return checked_lookup_avx512(sl, hs, name));
-    }
-    #[cfg(target_arch = "x86_64")]
-    if he >= 32 {
-        dispatch_avx2!(return checked_lookup_avx2(sl, hs, name));
-    }
-    #[cfg(target_arch = "x86_64")]
-    if he >= 16 {
-        dispatch_sse42!(return checked_lookup_sse42(sl, hs, name));
-    }
-    #[cfg(target_arch = "aarch64")]
-    if he >= 16 && he.saturating_sub(hs) >= 16 && allow_neon_fast() {
-        // SAFETY: NEON verified by `allow_neon_fast()` and `he >= 16`.
-        return unsafe { checked_lookup_neon(sl, hs, name) };
-    }
+    dispatch_simd!(
+        he,
+        avx512: return checked_lookup_avx512(sl, hs, name),
+        avx2: return checked_lookup_avx2(sl, hs, name),
+        sse42: return checked_lookup_sse42(sl, hs, name),
+        neon: if he.saturating_sub(hs) >= 16 { return checked_lookup_neon(sl, hs, name); }
+    );
     checked_lookup_swar(sl, hs, name)
 }
 
@@ -190,57 +163,34 @@ macro_rules! impl_simd_block {
         }
     };
 }
-impl_simd_block!(s, SwarBlock, 8, u64, , |p| u64::from_le(core::ptr::read_unaligned(p.cast())), |b| b as u64, |v, t| pack_swar_bits(word_has_mask(v, t as u8)), |v, f, t| pack_swar_bits(word_has_mask(
-    v | (f * 0x0101_0101_0101_0101),
-    t as u8
-)));
-cfg_tier!(sse42
-    impl_simd_block!(
-        s, Sse2Block, 16, __m128i, #[target_feature(enable = "sse2")],
-        |p| _mm_loadu_si128(p.cast()),
-        |b| _mm_set1_epi8(b as i8),
-        |v, t| (_mm_movemask_epi8(_mm_cmpeq_epi8(v, t)) as u32 & 0xFFFF) as u64,
-        |v, f, t| (_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_or_si128(v, f), t)) as u32 & 0xFFFF) as u64
-    );
+impl_simd_block!(
+    s, SwarBlock, 8, u64, ,
+    |p| u64::from_le(core::ptr::read_unaligned(p.cast())), |b| b as u64,
+    |v, t| pack_swar_bits(word_has_mask(v, t as u8)), |v, f, t| pack_swar_bits(word_has_mask(v | (f * 0x0101_0101_0101_0101), t as u8))
 );
-cfg_tier!(avx2
-    impl_simd_block!(
-        s, Avx2Block, 32, __m256i, #[target_feature(enable = "avx2")],
-        |p| _mm256_loadu_si256(p.cast()),
-        |b| _mm256_set1_epi8(b as i8),
-        |v, t| (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, t)) as u32) as u64,
-        |v, f, t| (_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_or_si256(v, f), t)) as u32) as u64
-    );
-);
-cfg_tier!(avx512
-    impl_simd_block!(
-        s, Avx512Block, 64, __m512i, #[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vl")],
-        |p| _mm512_loadu_si512(p.cast()),
-        |b| _mm512_set1_epi8(b as i8),
-        |v, t| _mm512_cmpeq_epu8_mask(v, t),
-        |v, f, t| _mm512_cmpeq_epu8_mask(_mm512_or_si512(v, f), t)
-    );
-);
-cfg_tier!(
-    neon
-    impl_simd_block!(
-        s,
-        NeonBlock,
-        16,
-        uint8x16_t,
-        #[target_feature(enable = "neon")],
-        |p| vld1q_u8(p),
-        |b| vdupq_n_u8(b),
-        |v, t| {
-            // SAFETY: NEON is enabled on this function.
-            unsafe { neon_mask_nonzero(vceqq_u8(v, t)) }
-        },
-        |v, f, t| {
-            // SAFETY: NEON is enabled on this function.
-            unsafe { neon_mask_nonzero(vceqq_u8(vorrq_u8(v, f), t)) }
-        }
-    );
-);
+cfg_tier!(sse42 impl_simd_block!(
+    s, Sse2Block, 16, __m128i, #[target_feature(enable = "sse2")],
+    |p| _mm_loadu_si128(p.cast()), |b| _mm_set1_epi8(b as i8),
+    |v, t| (_mm_movemask_epi8(_mm_cmpeq_epi8(v, t)) as u32 & 0xFFFF) as u64,
+    |v, f, t| (_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_or_si128(v, f), t)) as u32 & 0xFFFF) as u64
+););
+cfg_tier!(avx2 impl_simd_block!(
+    s, Avx2Block, 32, __m256i, #[target_feature(enable = "avx2")],
+    |p| _mm256_loadu_si256(p.cast()), |b| _mm256_set1_epi8(b as i8),
+    |v, t| (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, t)) as u32) as u64,
+    |v, f, t| (_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_or_si256(v, f), t)) as u32) as u64
+););
+cfg_tier!(avx512 impl_simd_block!(
+    s, Avx512Block, 64, __m512i, #[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vl")],
+    |p| _mm512_loadu_si512(p.cast()), |b| _mm512_set1_epi8(b as i8),
+    |v, t| _mm512_cmpeq_epu8_mask(v, t), |v, f, t| _mm512_cmpeq_epu8_mask(_mm512_or_si512(v, f), t)
+););
+cfg_tier!(neon impl_simd_block!(
+    s, NeonBlock, 16, uint8x16_t, #[target_feature(enable = "neon")],
+    |p| vld1q_u8(p), |b| vdupq_n_u8(b),
+    |v, t| { /* SAFETY: NEON enabled. */ unsafe { neon_mask_nonzero(vceqq_u8(v, t)) } },
+    |v, f, t| { /* SAFETY: NEON enabled. */ unsafe { neon_mask_nonzero(vceqq_u8(vorrq_u8(v, f), t)) } }
+););
 /// # Safety
 /// caller must uphold the target CPU feature and buffer/pointer bounds invariants.
 #[inline]
@@ -286,35 +236,45 @@ fn tier_tail_window(bp: usize, hs: usize, he: usize, tot: usize, lanes: usize, f
 }
 /// # Safety
 /// caller must uphold the target CPU feature and buffer/pointer bounds invariants.
+#[inline(always)]
+unsafe fn header_cand_mask<B: SimdBlock>(buf: &[u8], ptr: *const u8, at: usize, hs: usize, (lf, fv, tv): (B::Vec, B::Vec, B::Vec), vm: u64, full_mask: u64) -> u64 {
+    // SAFETY: caller guarantees `at + B::LANES <= buf.len()` and CPU feature support for `B`.
+    unsafe {
+        let d = B::load(ptr.add(at));
+        let fm = B::folded_eq_mask(d, fv, tv) & vm;
+        if fm == 0 {
+            return 0;
+        }
+        let pe = if at > hs { u64::from(buf[at - 1] == b'\n') } else { 0 };
+        (((B::eq_mask(d, lf) << 1) | pe) & full_mask) & fm
+    }
+}
+/// # Safety
+/// caller must uphold the target CPU feature and buffer/pointer bounds invariants.
 #[inline]
 pub(crate) unsafe fn get_header_tier<B: SimdBlock>(buf: &[u8], hs: usize, he: usize, name: &[u8], (fm0, t0, lf0, lt0): (u8, u8, u8, u8)) -> Option<(Span, usize)> {
     // SAFETY: caller verified `buf.len() >= B::LANES`, `he <= buf.len()`, and CPU feature support for `B`.
     unsafe {
-        let (tot, ptr, lf, fv, tv, mut bp) = (buf.len(), buf.as_ptr(), B::splat(10), B::splat(fm0), B::splat(t0), hs);
+        let (tot, ptr, vecs, mut bp) = (buf.len(), buf.as_ptr(), (B::splat(10), B::splat(fm0), B::splat(t0)), hs);
         let full_mask = if B::LANES == 64 { u64::MAX } else { (1u64 << B::LANES) - 1 };
         let v0 = 'hit: {
-            macro_rules! check_block {
-                ($at:expr, $vm:expr) => {{
-                    let d = B::load(ptr.add($at));
-                    let fm = B::folded_eq_mask(d, fv, tv) & $vm;
-                    if fm != 0 {
-                        let pe = if $at > hs { u64::from(buf[$at - 1] == b'\n') } else { 0 };
-                        let cand = (((B::eq_mask(d, lf) << 1) | pe) & full_mask) & fm;
-                        if cand != 0
-                            && let Some(v) = check_candidates(buf, $at, cand, he, name, lf0, lt0)
-                        {
-                            break 'hit v;
-                        }
-                    }
-                }};
-            }
             while bp + B::LANES <= he {
-                check_block!(bp, full_mask);
+                let cand = header_cand_mask::<B>(buf, ptr, bp, hs, vecs, full_mask, full_mask);
+                if cand != 0
+                    && let Some(v) = check_candidates(buf, bp, cand, he, name, lf0, lt0)
+                {
+                    break 'hit v;
+                }
                 bp += B::LANES;
             }
             if bp < he {
                 let (abp, vm) = tier_tail_window(bp, hs, he, tot, B::LANES, full_mask)?;
-                check_block!(abp, vm);
+                let cand = header_cand_mask::<B>(buf, ptr, abp, hs, vecs, vm, full_mask);
+                if cand != 0
+                    && let Some(v) = check_candidates(buf, abp, cand, he, name, lf0, lt0)
+                {
+                    break 'hit v;
+                }
             }
             return None;
         };
@@ -322,62 +282,36 @@ pub(crate) unsafe fn get_header_tier<B: SimdBlock>(buf: &[u8], hs: usize, he: us
     }
 }
 macro_rules! def_tier_wrappers {
-    (@mid $tier:ident, $(#[$attr:meta])* $blk:ty, $bhi:ident, $hf:ident) => {
+    (@fn $tier:ident, $(#[$attr:meta])*, $name:ident ($($arg:ident : $ty:ty),*) -> $ret:ty => $target:ident::<$blk:ty>) => {
         cfg_tier!($tier
             /// # Safety
             /// Caller must ensure the required SIMD target features are enabled and buffer length invariants hold.
-            $(#[$attr])* #[inline(never)] pub(crate) unsafe fn $bhi(buf: &[u8], hs: usize, he: usize, idx: &mut marbhttp_header_secure::HeaderIndex) {
+            $(#[$attr])* pub(crate) unsafe fn $name($($arg: $ty),*) -> $ret {
                 // SAFETY: target feature enabled by attribute; caller upholds length invariants.
-                unsafe { build_header_index_tier::<$blk>(buf, hs, he, idx) };
-            }
-            /// # Safety
-            /// Caller must ensure the required SIMD target features are enabled and buffer length invariants hold.
-            $(#[$attr])* #[inline] pub(crate) unsafe fn $hf(buf: &[u8], hs: usize, he: usize) -> bool {
-                // SAFETY: target feature enabled by attribute; caller upholds length invariants.
-                unsafe { has_folded_line_tier::<$blk>(buf, hs, he) }
+                unsafe { $target::<$blk>($($arg),*) }
             }
         );
     };
-    (@tail $tier:ident, $(#[$attr:meta])* $blk:ty, $bhi:ident, $hf:ident, $feol:ident, $nhmb:ident) => {
-        def_tier_wrappers!(@mid $tier, $(#[$attr])* $blk, $bhi, $hf);
-        cfg_tier!($tier
-            /// # Safety
-            /// Caller must ensure the required SIMD target features are enabled and buffer length invariants hold.
-            $(#[$attr])* #[inline] pub(crate) unsafe fn $feol(buf: &[u8], p: usize, he: usize) -> usize {
-                // SAFETY: target feature enabled by attribute; caller upholds length invariants.
-                unsafe { find_eol_tier::<$blk>(buf, p, he) }
-            }
-            /// # Safety
-            /// Caller must ensure the required SIMD target features are enabled and buffer length invariants hold.
-            $(#[$attr])* #[inline(never)] pub(crate) unsafe fn $nhmb(buf: &[u8], hs: usize, he: usize, name: &[u8], pre: (u8, u8, u8, u8), out: &mut [Span]) -> (usize, usize) {
-                // SAFETY: target feature enabled by attribute; caller upholds length invariants.
-                unsafe { next_header_matches_batch_tier::<$blk>(buf, hs, he, name, pre, out) }
-            }
-        );
+    (@mid $t:ident, $(#[$a:meta])* $b:ty, $bhi:ident, $hf:ident) => {
+        def_tier_wrappers!(@fn $t, $(#[$a])* #[inline(never)], $bhi(buf: &[u8], hs: usize, he: usize, idx: &mut marbhttp_header_secure::HeaderIndex) -> () => build_header_index_tier::<$b>);
+        def_tier_wrappers!(@fn $t, $(#[$a])* #[inline], $hf(buf: &[u8], hs: usize, he: usize) -> bool => has_folded_line_tier::<$b>);
     };
-    ($tier:ident, $(#[$attr:meta])* $blk:ty, $bs:ident, $gh:ident, $bhi:ident, $hf:ident, $feol:ident, $nhmb:ident) => {
-        def_tier_wrappers!(@head $tier, $(#[$attr])* $blk, $bs, $gh);
-        def_tier_wrappers!(@tail $tier, $(#[$attr])* $blk, $bhi, $hf, $feol, $nhmb);
+    (@tail $t:ident, $(#[$a:meta])* $b:ty, $bhi:ident, $hf:ident, $feol:ident, $nhmb:ident) => {
+        def_tier_wrappers!(@mid $t, $(#[$a])* $b, $bhi, $hf);
+        def_tier_wrappers!(@fn $t, $(#[$a])* #[inline], $feol(buf: &[u8], p: usize, he: usize) -> usize => find_eol_tier::<$b>);
+        def_tier_wrappers!(@fn $t, $(#[$a])* #[inline(never)], $nhmb(buf: &[u8], hs: usize, he: usize, name: &[u8], pre: (u8, u8, u8, u8), out: &mut [Span]) -> (usize, usize) => next_header_matches_batch_tier::<$b>);
     };
-    ($tier:ident, $(#[$attr:meta])* $blk:ty, $bs:ident, $gh:ident, $bhi:ident, $hf:ident) => {
-        def_tier_wrappers!(@head $tier, $(#[$attr])* $blk, $bs, $gh);
-        def_tier_wrappers!(@mid $tier, $(#[$attr])* $blk, $bhi, $hf);
+    (@head $t:ident, $(#[$a:meta])* $b:ty, $bs:ident, $gh:ident) => {
+        def_tier_wrappers!(@fn $t, $(#[$a])* #[inline], $bs(buf: &[u8], hs: usize, tot: usize) -> Option<usize> => blank_search_tier::<$b>);
+        def_tier_wrappers!(@fn $t, $(#[$a])* #[inline], $gh(buf: &[u8], hs: usize, he: usize, name: &[u8], pre: (u8, u8, u8, u8)) -> Option<(Span, usize)> => get_header_tier::<$b>);
     };
-    (@head $tier:ident, $(#[$attr:meta])* $blk:ty, $bs:ident, $gh:ident) => {
-        cfg_tier!($tier
-            /// # Safety
-            /// Caller must ensure the required SIMD target features are enabled and buffer length invariants hold.
-            $(#[$attr])* #[inline] pub(crate) unsafe fn $bs(buf: &[u8], hs: usize, tot: usize) -> Option<usize> {
-                // SAFETY: target feature enabled by attribute; caller upholds length invariants.
-                unsafe { blank_search_tier::<$blk>(buf, hs, tot) }
-            }
-            /// # Safety
-            /// Caller must ensure the required SIMD target features are enabled and buffer length invariants hold.
-            $(#[$attr])* #[inline] pub(crate) unsafe fn $gh(buf: &[u8], hs: usize, he: usize, name: &[u8], pre: (u8, u8, u8, u8)) -> Option<(Span, usize)> {
-                // SAFETY: target feature enabled by attribute; caller upholds length invariants.
-                unsafe { get_header_tier::<$blk>(buf, hs, he, name, pre) }
-            }
-        );
+    ($t:ident, $(#[$a:meta])* $b:ty, $bs:ident, $gh:ident, $bhi:ident, $hf:ident, $feol:ident, $nhmb:ident) => {
+        def_tier_wrappers!(@head $t, $(#[$a])* $b, $bs, $gh);
+        def_tier_wrappers!(@tail $t, $(#[$a])* $b, $bhi, $hf, $feol, $nhmb);
+    };
+    ($t:ident, $(#[$a:meta])* $b:ty, $bs:ident, $gh:ident, $bhi:ident, $hf:ident) => {
+        def_tier_wrappers!(@head $t, $(#[$a])* $b, $bs, $gh);
+        def_tier_wrappers!(@mid $t, $(#[$a])* $b, $bhi, $hf);
     };
 }
 #[cfg(target_arch = "x86_64")]
@@ -396,8 +330,7 @@ def_tier_wrappers!(
     next_header_matches_batch_avx512
 );
 def_tier_wrappers!(
-    @tail avx2,
-    #[cfg_attr(not(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")), target_feature(enable = "avx2", enable = "bmi1", enable = "bmi2"))]
+    @tail avx2, #[cfg_attr(not(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")), target_feature(enable = "avx2", enable = "bmi1", enable = "bmi2"))]
     Avx2Block, build_header_index_avx2_32, has_folded_line_avx2, find_eol_avx2, next_header_matches_batch_avx2
 );
 def_tier_wrappers!(
@@ -433,23 +366,9 @@ cfg_tier!(avx2 macro_rules! avx2_scan_blank_mask {
 cfg_tier!(avx2 macro_rules! blank_search_avx2_body {
     ($buf:expr, $hs:expr, $tot:expr) => {{
         let (lf, v14, v23, ptr, mut found) = (_mm256_set1_epi8(10), _mm256_set1_epi8(14), _mm256_set1_epi8(23), $buf.as_ptr(), None);
-        macro_rules! pair_score {
-            ($o:expr) => {{
-                let a = _mm256_loadu_si256(ptr.add($o - 1).cast());
-                _mm256_adds_epu8(a, _mm256_avg_epu8(a, _mm256_loadu_si256(ptr.add($o).cast())))
-            }};
-        }
-        macro_rules! min4 {
-            ($o:expr) => {
-                _mm256_min_epu8(_mm256_min_epu8(pair_score!($o), pair_score!($o + 32)), _mm256_min_epu8(pair_score!($o + 64), pair_score!($o + 96)))
-            };
-        }
-        macro_rules! no_hit {
-            ($v:expr) => {{
-                let h = _mm256_subs_epu8(v23, $v);
-                _mm256_testz_si256(h, h) != 0
-            }};
-        }
+        macro_rules! pair_score { ($o:expr) => {{ let a = _mm256_loadu_si256(ptr.add($o - 1).cast()); _mm256_adds_epu8(a, _mm256_avg_epu8(a, _mm256_loadu_si256(ptr.add($o).cast()))) }}; }
+        macro_rules! min4 { ($o:expr) => { _mm256_min_epu8(_mm256_min_epu8(pair_score!($o), pair_score!($o + 32)), _mm256_min_epu8(pair_score!($o + 64), pair_score!($o + 96))) }; }
+        macro_rules! no_hit { ($v:expr) => {{ let h = _mm256_subs_epu8(v23, $v); _mm256_testz_si256(h, h) != 0 }}; }
         let mut bp = $hs;
         if bp + 2560 <= $tot && no_hit!(pair_score!(bp)) {
             bp += avx2_align32_advance(ptr.addr(), bp);
@@ -464,14 +383,7 @@ cfg_tier!(avx2 macro_rules! blank_search_avx2_body {
             bp += 64;
         }
         'bs: {
-            macro_rules! scan_m {
-                ($base:expr, $mask:expr) => {
-                    avx2_scan_blank_mask!(ptr, $tot, $base, $mask, |e, c| {
-                        found = Some((e, c));
-                        break 'bs;
-                    })
-                };
-            }
+            macro_rules! scan_m { ($base:expr, $mask:expr) => { avx2_scan_blank_mask!(ptr, $tot, $base, $mask, |e, c| { found = Some((e, c)); break 'bs; }) }; }
             while bp + 64 <= $tot {
                 let (h0, h1) = (avx2_blank_hit32!(ptr, lf, v14, bp), avx2_blank_hit32!(ptr, lf, v14, bp + 32));
                 let any = _mm256_or_si256(h0, h1);
@@ -497,10 +409,7 @@ cfg_tier!(avx2 macro_rules! blank_search_avx2_body {
                 } else {
                     while bp < $tot {
                         if *ptr.add(bp - 1) == b'\n' {
-                            avx2_blank_check!(ptr, $tot, bp, |e, c| {
-                                found = Some((e, c));
-                                break 'bs;
-                            });
+                            avx2_blank_check!(ptr, $tot, bp, |e, c| { found = Some((e, c)); break 'bs; });
                         }
                         bp += 1;
                     }
@@ -579,30 +488,23 @@ cfg_not_static_avx512! {
             };
         }
         let (lf, v14) = (_mm256_set1_epi8(10), _mm256_set1_epi8(14));
-        if tot - hs <= 96 {
-            if tot - hs <= 64 {
-                let m: u64 = if tot - hs <= 32 {
-                    ((_mm256_movemask_epi8(avx2_blank_hit32!(ptr, lf, v14, tot - 32)) as u32) >> (hs - (tot - 32))) as u64
-                } else {
-                    (_mm256_movemask_epi8(avx2_blank_hit32!(ptr, lf, v14, hs)) as u32 as u64) | ((_mm256_movemask_epi8(avx2_blank_hit32!(ptr, lf, v14, tot - 32)) as u32 as u64) << (tot - 32 - hs))
-                };
-                scan_blank_mask!(hs, m);
+        if tot - hs <= 64 {
+            let m: u64 = if tot - hs <= 32 {
+                ((_mm256_movemask_epi8(avx2_blank_hit32!(ptr, lf, v14, tot - 32)) as u32) >> (hs - (tot - 32))) as u64
             } else {
-                let (h0, h1, h2) = (avx2_blank_hit32!(ptr, lf, v14, hs), avx2_blank_hit32!(ptr, lf, v14, hs + 32), avx2_blank_hit32!(ptr, lf, v14, tot - 32));
-                let any01 = _mm256_or_si256(h0, h1);
-                if _mm256_testz_si256(any01, any01) == 0 {
-                    scan_blank_mask!(hs, (_mm256_movemask_epi8(h0) as u32 as u64) | ((_mm256_movemask_epi8(h1) as u32 as u64) << 32));
-                }
-                scan_blank_mask!(tot - 32, _mm256_movemask_epi8(h2) as u32 as u64);
-            }
+                (_mm256_movemask_epi8(avx2_blank_hit32!(ptr, lf, v14, hs)) as u32 as u64) | ((_mm256_movemask_epi8(avx2_blank_hit32!(ptr, lf, v14, tot - 32)) as u32 as u64) << (tot - 32 - hs))
+            };
+            scan_blank_mask!(hs, m);
             return Err(Error::Incomplete);
         }
-        {
-            let (h0, h1) = (avx2_blank_hit32!(ptr, lf, v14, hs), avx2_blank_hit32!(ptr, lf, v14, hs + 32));
-            let any01 = _mm256_or_si256(h0, h1);
-            if _mm256_testz_si256(any01, any01) == 0 {
-                scan_blank_mask!(hs, (_mm256_movemask_epi8(h0) as u32 as u64) | ((_mm256_movemask_epi8(h1) as u32 as u64) << 32));
-            }
+        let (h0, h1) = (avx2_blank_hit32!(ptr, lf, v14, hs), avx2_blank_hit32!(ptr, lf, v14, hs + 32));
+        let any01 = _mm256_or_si256(h0, h1);
+        if _mm256_testz_si256(any01, any01) == 0 {
+            scan_blank_mask!(hs, (_mm256_movemask_epi8(h0) as u32 as u64) | ((_mm256_movemask_epi8(h1) as u32 as u64) << 32));
+        }
+        if tot - hs <= 96 {
+            scan_blank_mask!(tot - 32, _mm256_movemask_epi8(avx2_blank_hit32!(ptr, lf, v14, tot - 32)) as u32 as u64);
+            return Err(Error::Incomplete);
         }
         let Some((e, c)) = blank_search_avx2_body!(head, hs + 64, tot) else {
             return Err(Error::Incomplete);
@@ -662,17 +564,6 @@ pub(crate) unsafe fn build_header_index_tier<B: SimdBlock>(buf: &[u8], hs: usize
             }};
         }
         let (mut bs, mut cm, mut em) = refill!(pos);
-        macro_rules! adv_le {
-            ($le:expr) => {
-                if $le >= he {
-                    he
-                } else if $le + 1 < he && core::ptr::read_unaligned(ptr.add($le) as *const u16).to_le() == u16::from_le_bytes(*b"\r\n") {
-                    $le + 2
-                } else {
-                    $le + 1
-                }
-            };
-        }
         while pos < he {
             let mut sp = pos;
             let (nlen, eol_start) = loop {
@@ -690,12 +581,12 @@ pub(crate) unsafe fn build_header_index_tier<B: SimdBlock>(buf: &[u8], hs: usize
                         if em_s != 0 {
                             record_known_header_slot(idx, core::slice::from_raw_parts(ptr.add(pos), sp - pos + ctz), slot);
                             slot += 1;
-                            pos = adv_le!(sp + etz);
+                            pos = advance_eol_idx(buf, sp + etz, he);
                             break (usize::MAX, 0);
                         }
                         break (sp - pos + ctz, bs + B::LANES);
                     }
-                    pos = adv_le!(sp + etz);
+                    pos = advance_eol_idx(buf, sp + etz, he);
                     break (usize::MAX, 0);
                 }
                 sp = bs + B::LANES;
@@ -719,7 +610,7 @@ pub(crate) unsafe fn build_header_index_tier<B: SimdBlock>(buf: &[u8], hs: usize
                 }
                 ep = bs + B::LANES;
             };
-            pos = adv_le!(le);
+            pos = advance_eol_idx(buf, le, he);
         }
     }
 }
@@ -898,12 +789,20 @@ unsafe fn extract_value_span_tier<B: SimdBlock>(buf: &[u8], v0: usize, he: usize
     let tot = buf.len();
     if tot >= B::LANES && he <= tot && v0 < he {
         let ptr = buf.as_ptr();
-        let (at, sh) = if v0 + B::LANES <= tot { (v0, 0) } else { (tot - B::LANES, v0 - (tot - B::LANES)) };
-        // SAFETY: Caller verified CPU features for `B` and `at + B::LANES <= tot`.
+        // SAFETY: Caller verified CPU features for `B` and `tot >= B::LANES`, `v0 < he <= tot`.
         unsafe {
+            let (cr, lf) = (B::splat(13), B::splat(10));
+            let (at, sh) = if v0 + B::LANES <= tot { (v0, 0) } else { (tot - B::LANES, v0 - (tot - B::LANES)) };
             let d = B::load(ptr.add(at));
-            if let Some(found) = finish_extract_value_mask(ptr, v0, he, (B::eq_mask(d, B::splat(13)) | B::eq_mask(d, B::splat(10))) >> sh) {
+            let m0 = (B::eq_mask(d, cr) | B::eq_mask(d, lf)) >> sh;
+            if let Some(found) = finish_extract_value_mask(ptr, v0, he, m0) {
                 return found;
+            }
+            if B::LANES == 16 && m0 == 0 && v0 + 32 <= tot {
+                let d1 = B::load(ptr.add(v0 + 16));
+                if let Some(found) = finish_extract_value_mask(ptr, v0, he, (B::eq_mask(d1, cr) | B::eq_mask(d1, lf)) << 16) {
+                    return found;
+                }
             }
         }
     }
@@ -919,16 +818,15 @@ pub(crate) fn extract_value_span(buf: &[u8], v0: usize, he: usize) -> (Span, usi
             // SAFETY: SSE2 is baseline on x86_64 and `tot >= 16`, `v0 < he <= tot`.
             unsafe {
                 let (cr, lf) = (_mm_set1_epi8(13), _mm_set1_epi8(10));
+                let m = |off| _mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(_mm_loadu_si128(ptr.add(off).cast()), cr), _mm_cmpeq_epi8(_mm_loadu_si128(ptr.add(off).cast()), lf))) as u32;
                 if v0 + 16 <= tot {
-                    let d0 = _mm_loadu_si128(ptr.add(v0).cast());
-                    let m0 = _mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(d0, cr), _mm_cmpeq_epi8(d0, lf))) as u32;
+                    let m0 = m(v0);
                     if m0 != 0 {
                         if let Some(found) = finish_extract_value_mask(ptr, v0, he, u64::from(m0)) {
                             return found;
                         }
                     } else if v0 + 32 <= tot {
-                        let d1 = _mm_loadu_si128(ptr.add(v0 + 16).cast());
-                        let m1 = _mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(d1, cr), _mm_cmpeq_epi8(d1, lf))) as u32;
+                        let m1 = m(v0 + 16);
                         if m1 != 0
                             && let Some(found) = finish_extract_value_mask(ptr, v0, he, u64::from(m1) << 16)
                         {
@@ -936,9 +834,7 @@ pub(crate) fn extract_value_span(buf: &[u8], v0: usize, he: usize) -> (Span, usi
                         }
                     }
                 } else {
-                    let (at, sh) = (tot - 16, v0 - (tot - 16));
-                    let d0 = _mm_loadu_si128(ptr.add(at).cast());
-                    let m0 = (_mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(d0, cr), _mm_cmpeq_epi8(d0, lf))) as u32) >> sh;
+                    let m0 = m(tot - 16) >> (v0 - (tot - 16));
                     if m0 != 0
                         && let Some(found) = finish_extract_value_mask(ptr, v0, he, u64::from(m0))
                     {
@@ -1117,36 +1013,31 @@ pub(crate) unsafe fn next_header_matches_batch_tier<B: SimdBlock>(buf: &[u8], hs
     }
     // SAFETY: Caller verified `buf.len() >= B::LANES`, `he <= buf.len()`, and CPU feature support for `B`.
     unsafe {
-        let (tot, ptr, lf, fv, tv, mut bp) = (buf.len(), buf.as_ptr(), B::splat(10), B::splat(fm0), B::splat(t0), hs);
+        let (tot, ptr, vecs, mut bp) = (buf.len(), buf.as_ptr(), (B::splat(10), B::splat(fm0), B::splat(t0)), hs);
         let full_mask = if B::LANES == 64 { u64::MAX } else { (1u64 << B::LANES) - 1 };
         macro_rules! scan_blk {
             ($at:expr, $vm:expr) => {{
-                let d = B::load(ptr.add($at));
-                let fm = B::folded_eq_mask(d, fv, tv) & $vm;
-                if fm != 0 {
-                    let pe = if $at > hs { u64::from(buf[$at - 1] == b'\n') } else { 0 };
-                    let mut cand = (((B::eq_mask(d, lf) << 1) | pe) & full_mask) & fm;
-                    while cand != 0 {
-                        let pos = $at + cand.trailing_zeros() as usize;
-                        cand &= cand - 1;
-                        if pos + nlen < he && (buf[pos + nlen - 1] | lf0) == lt0 && buf[pos + nlen] == b':' && name_eq_ci_unchecked(&buf[pos..pos + nlen], name) {
-                            let (sp, le) = extract_value_span_tier::<B>(buf, pos + nlen + 1, he);
-                            out[cnt] = sp;
-                            cnt += 1;
-                            let nxt = advance_eol_idx(buf, le, he);
-                            if cnt >= cap {
-                                return (cnt, nxt);
-                            }
-                            if nxt > bp {
-                                bp = nxt;
-                                break;
-                            }
-                            let rel = nxt.saturating_sub($at);
-                            if rel < B::LANES {
-                                cand &= !((1u64 << rel) - 1);
-                            } else {
-                                break;
-                            }
+                let mut cand = header_cand_mask::<B>(buf, ptr, $at, hs, vecs, $vm, full_mask);
+                while cand != 0 {
+                    let pos = $at + cand.trailing_zeros() as usize;
+                    cand &= cand - 1;
+                    if pos + nlen < he && (buf[pos + nlen - 1] | lf0) == lt0 && buf[pos + nlen] == b':' && name_eq_ci_unchecked(&buf[pos..pos + nlen], name) {
+                        let (sp, le) = extract_value_span_tier::<B>(buf, pos + nlen + 1, he);
+                        out[cnt] = sp;
+                        cnt += 1;
+                        let nxt = advance_eol_idx(buf, le, he);
+                        if cnt >= cap {
+                            return (cnt, nxt);
+                        }
+                        if nxt > bp {
+                            bp = nxt;
+                            break;
+                        }
+                        let rel = nxt.saturating_sub($at);
+                        if rel < B::LANES {
+                            cand &= !((1u64 << rel) - 1);
+                        } else {
+                            break;
                         }
                     }
                 }
@@ -1157,10 +1048,9 @@ pub(crate) unsafe fn next_header_matches_batch_tier<B: SimdBlock>(buf: &[u8], hs
             bp += B::LANES;
             scan_blk!(at, full_mask);
         }
-        if bp < he {
-            let Some((abp, vm)) = tier_tail_window(bp, hs, he, tot, B::LANES, full_mask) else {
-                return (cnt, he);
-            };
+        if bp < he
+            && let Some((abp, vm)) = tier_tail_window(bp, hs, he, tot, B::LANES, full_mask)
+        {
             bp = he;
             scan_blk!(abp, vm);
             let _ = bp;
