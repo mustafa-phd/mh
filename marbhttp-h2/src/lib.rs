@@ -37,7 +37,7 @@ macro_rules! wire_enum {
                 }
                 match self {
                     $(Self::$var => $val,)*
-                    Self::Unknown(v) => v,
+                    Self::Unknown(_) => 0,
                 }
             }
         }

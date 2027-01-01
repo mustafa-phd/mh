@@ -164,6 +164,14 @@ fn setting_ok_12(p: &[u8; 12]) -> bool {
     ((u32::from_le_bytes(a).wrapping_sub(0x0000_0300) | u32::from_le_bytes(b).wrapping_sub(0x0000_0300)) & 0x0080_FEFF) == 0
 }
 #[inline(always)]
+fn write_raw_header(dst: &mut [u8], length: u32, frame_type: u8, flags: u8, stream_id: u32) {
+    let w = ((length << 8) | (frame_type as u32)).to_be_bytes();
+    let s = stream_id.to_be_bytes();
+    dst[..4].copy_from_slice(&w);
+    dst[4] = flags;
+    dst[5..9].copy_from_slice(&s);
+}
+#[inline(always)]
 fn be_u32(b: &[u8]) -> u32 {
     let mut a = [0u8; 4];
     a.copy_from_slice(&b[..4]);
@@ -208,9 +216,7 @@ impl FrameHeader {
         if ((self.length & !MAX_MAX_FRAME_SIZE) | (self.stream_id & !STREAM_ID_MASK)) != 0 {
             return Err(encode_header_err(self.length));
         }
-        let w = ((self.length << 8) | (self.frame_type.as_u8() as u32)).to_be_bytes();
-        let s = self.stream_id.to_be_bytes();
-        *dst = [w[0], w[1], w[2], w[3], self.flags, s[0], s[1], s[2], s[3]];
+        write_raw_header(dst, self.length, self.frame_type.as_u8(), self.flags, self.stream_id);
         Ok(())
     }
     /// Appends the encoded 9-byte frame header to any [`ByteSink`].
@@ -352,7 +358,7 @@ fn parse_frame_buf<const VALIDATE_SETTINGS: bool>(buf: &[u8], max_frame_size: u3
                     }
                     return Ok((Frame::Data { stream_id: raw.sid, end_stream: (raw.flags & FrameFlags::END_STREAM) != 0, data: payload, pad_len: 0 }, end));
                 }
-            } else if raw.w0 == 0x0000_0c04 && (((raw.flags & FrameFlags::ACK) as u32) | raw.sid) == 0 && (!VALIDATE_SETTINGS || payload.first_chunk::<12>().is_some_and(setting_ok_12)) {
+            } else if raw.w0 == 0x0000_0c04 && (raw.flags & FrameFlags::ACK) == 0 && raw.sid == 0 && (!VALIDATE_SETTINGS || payload.first_chunk::<12>().is_some_and(setting_ok_12)) {
                 return Ok((Frame::Settings { ack: false, payload }, FRAME_HEADER_LEN + 12));
             } else if raw.w0 == 0x0000_0408
                 && let Some(&b) = payload.first_chunk::<4>()
@@ -533,24 +539,60 @@ fn build_padded_header(frame_type: FrameType, flags: u8, sid: u32, prefix: &[u8]
 }
 #[inline]
 pub(crate) fn encode_frame_inner(frame: &Frame<'_>, out: &mut dyn ByteSink) -> Result<(), H2Error> {
-    if let Frame::AltSvc { stream_id, origin, field_value } = *frame
-        && origin.len() > 7
-    {
-        ensure!(stream_id <= STREAM_ID_MASK, H2Error::InvalidStreamId);
-        let olen = u16::try_from(origin.len()).map_err(|_| H2Error::FrameSizeError)?;
-        let plen = 2usize.checked_add(origin.len()).and_then(|n| n.checked_add(field_value.len())).ok_or(H2Error::FrameSizeError)?;
-        ensure!(plen <= MAX_MAX_FRAME_SIZE as usize, H2Error::FrameSizeError);
-        let mut hdr = [0u8; FRAME_HEADER_LEN];
-        FrameHeader { length: plen as u32, frame_type: FrameType::AltSvc, flags: 0, stream_id }.encode(&mut hdr)?;
-        out.reserve(FRAME_HEADER_LEN + plen);
-        out.try_extend_from_slice(&hdr)?;
-        out.try_extend_from_slice(&olen.to_be_bytes())?;
-        out.try_extend_from_slice(origin)?;
-        out.try_extend_from_slice(field_value)?;
-        return Ok(());
-    }
     FrameSegments::encode_frame(frame)?.write_unchecked(out)
 }
+#[inline(always)]
+fn try_encode_frame_fast<S: ByteSink + ?Sized>(frame: &Frame<'_>, out: &mut S) -> Option<usize> {
+    match *frame {
+        Frame::Data { stream_id, end_stream, data, pad_len: 0 } if stream_id != 0 && stream_id <= STREAM_ID_MASK && data.len() <= MAX_MAX_FRAME_SIZE as usize => {
+            let total = FRAME_HEADER_LEN + data.len();
+            let dst = out.try_claim_slice(total)?;
+            write_raw_header(dst, data.len() as u32, FrameType::Data.as_u8(), flag_if!(end_stream, FrameFlags::END_STREAM), stream_id);
+            dst[FRAME_HEADER_LEN..].copy_from_slice(data);
+            Some(total)
+        }
+        Frame::Headers { stream_id, end_stream, end_headers, priority: None, header_block, pad_len: 0 } if stream_id != 0 && stream_id <= STREAM_ID_MASK && header_block.len() <= MAX_MAX_FRAME_SIZE as usize => {
+            let total = FRAME_HEADER_LEN + header_block.len();
+            let dst = out.try_claim_slice(total)?;
+            let flags = flag_if!(end_stream, FrameFlags::END_STREAM) | flag_if!(end_headers, FrameFlags::END_HEADERS);
+            write_raw_header(dst, header_block.len() as u32, FrameType::Headers.as_u8(), flags, stream_id);
+            dst[FRAME_HEADER_LEN..].copy_from_slice(header_block);
+            Some(total)
+        }
+        Frame::WindowUpdate { stream_id, increment } if stream_id <= STREAM_ID_MASK && increment != 0 && increment <= MAX_WINDOW_SIZE => {
+            let dst = out.try_claim_slice(13)?;
+            write_raw_header(dst, 4, FrameType::WindowUpdate.as_u8(), 0, stream_id);
+            dst[FRAME_HEADER_LEN..13].copy_from_slice(&increment.to_be_bytes());
+            Some(13)
+        }
+        Frame::Ping { ack, opaque_data } => {
+            let dst = out.try_claim_slice(17)?;
+            write_raw_header(dst, 8, FrameType::Ping.as_u8(), flag_if!(ack, FrameFlags::ACK), 0);
+            dst[FRAME_HEADER_LEN..17].copy_from_slice(&opaque_data);
+            Some(17)
+        }
+        Frame::RstStream { stream_id, error_code } if stream_id != 0 && stream_id <= STREAM_ID_MASK => {
+            let dst = out.try_claim_slice(13)?;
+            write_raw_header(dst, 4, FrameType::RstStream.as_u8(), 0, stream_id);
+            dst[FRAME_HEADER_LEN..13].copy_from_slice(&error_code.as_u32().to_be_bytes());
+            Some(13)
+        }
+        Frame::Settings { ack: true, payload: [] } => {
+            let dst = out.try_claim_slice(FRAME_HEADER_LEN)?;
+            write_raw_header(dst, 0, FrameType::Settings.as_u8(), FrameFlags::ACK, 0);
+            Some(FRAME_HEADER_LEN)
+        }
+        Frame::Continuation { stream_id, end_headers, header_block } if stream_id != 0 && stream_id <= STREAM_ID_MASK && header_block.len() <= MAX_MAX_FRAME_SIZE as usize => {
+            let total = FRAME_HEADER_LEN + header_block.len();
+            let dst = out.try_claim_slice(total)?;
+            write_raw_header(dst, header_block.len() as u32, FrameType::Continuation.as_u8(), flag_if!(end_headers, FrameFlags::END_HEADERS), stream_id);
+            dst[FRAME_HEADER_LEN..].copy_from_slice(header_block);
+            Some(total)
+        }
+        _ => None,
+    }
+}
+#[cold]
 #[inline(never)]
 fn encode_frame_dyn(frame: &Frame<'_>, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
     write_atomic(out, |out| encode_frame_inner(frame, out))
@@ -558,10 +600,14 @@ fn encode_frame_dyn(frame: &Frame<'_>, out: &mut dyn ByteSink) -> Result<usize, 
 /// Encodes a [`Frame`] onto any [`ByteSink`], returning the number of bytes written.
 #[inline(always)]
 pub fn encode_frame(frame: &Frame<'_>, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+    if let Some(n) = try_encode_frame_fast(frame, out) {
+        return Ok(n);
+    }
     encode_frame_dyn(frame, &mut as_dyn_sink(out))
 }
-#[inline(never)]
-fn encode_frames_batch_dyn(frames: &[Frame<'_>], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
+/// Transactionally encodes a batch of [`Frame`]s into any [`ByteSink`] with a single upfront capacity reservation, returning total bytes written.
+#[inline]
+pub fn encode_frames_batch(frames: &[Frame<'_>], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
     if frames.is_empty() {
         return Ok(0);
     }
@@ -583,17 +629,16 @@ fn encode_frames_batch_dyn(frames: &[Frame<'_>], out: &mut dyn ByteSink) -> Resu
         est = est.saturating_add(FRAME_HEADER_LEN).saturating_add(plen);
     }
     out.reserve(est);
-    write_atomic(out, |out| {
-        for f in frames {
-            encode_frame_inner(f, out)?;
+    let start = out.len();
+    for f in frames {
+        if try_encode_frame_fast(f, out).is_none()
+            && let Err(e) = encode_frame_inner(f, &mut as_dyn_sink(out))
+        {
+            out.truncate(start);
+            return Err(e);
         }
-        Ok(())
-    })
-}
-/// Transactionally encodes a batch of [`Frame`]s into any [`ByteSink`] with a single upfront capacity reservation, returning total bytes written.
-#[inline(always)]
-pub fn encode_frames_batch(frames: &[Frame<'_>], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-    encode_frames_batch_dyn(frames, &mut as_dyn_sink(out))
+    }
+    Ok(out.len() - start)
 }
 /// Decodes all complete HTTP/2 frames from `buf` in a single tight pass, invoking `on_frame` for each decoded [`Frame`] and returning `(frames_decoded, bytes_consumed)`.
 ///
@@ -636,6 +681,7 @@ static ZERO_PAD: marbhttp_header_secure::Aligned64<[u8; 255]> = marbhttp_header_
 pub struct FrameSegments<'a> {
     header_and_prefix: [u8; 18],
     header_len: u8,
+    mid_payload: &'a [u8],
     payload: &'a [u8],
     pad_len: u8,
 }
@@ -644,7 +690,7 @@ impl<'a> FrameSegments<'a> {
     /// Returns an empty [`FrameSegments`] carrying zero wire bytes (used for zero-window backpressure in [`crate::H2Connection::send_data_segments_partial`]).
     #[inline(always)]
     pub const fn empty() -> Self {
-        Self { header_and_prefix: [0u8; 18], header_len: 0, payload: &[], pad_len: 0 }
+        Self { header_and_prefix: [0u8; 18], header_len: 0, mid_payload: &[], payload: &[], pad_len: 0 }
     }
     /// Returns `true` if this [`FrameSegments`] contains no wire bytes (e.g. from [`Self::empty`]).
     #[inline(always)]
@@ -654,7 +700,7 @@ impl<'a> FrameSegments<'a> {
     #[inline]
     fn build(frame_type: FrameType, flags: u8, stream_id: u32, prefix: &[u8], payload: &'a [u8], pad_len: u8) -> Result<Self, H2Error> {
         let (header_and_prefix, header_len) = build_padded_header(frame_type, flags, stream_id, prefix, payload.len(), pad_len)?;
-        Ok(Self { header_and_prefix, header_len: header_len as u8, payload, pad_len })
+        Ok(Self { header_and_prefix, header_len: header_len as u8, mid_payload: &[], payload, pad_len })
     }
     /// Encodes a `DATA` frame header and borrows `data` without copying payload bytes.
     #[inline]
@@ -679,8 +725,9 @@ impl<'a> FrameSegments<'a> {
     /// Encodes a `WINDOW_UPDATE` control frame inline on the stack as zero-copy [`FrameSegments`].
     #[inline]
     pub fn encode_window_update(stream_id: u32, increment: u32) -> Result<Self, H2Error> {
-        ensure!(stream_id <= 0x7FFF_FFFF && increment != 0 && increment <= MAX_WINDOW_SIZE, H2Error::ProtocolError);
-        Self::build(FrameType::WindowUpdate, 0, stream_id, &(increment & 0x7FFF_FFFF).to_be_bytes(), &[], 0)
+        ensure!(stream_id <= STREAM_ID_MASK, H2Error::InvalidStreamId);
+        ensure!(increment != 0 && increment <= MAX_WINDOW_SIZE, H2Error::WindowOverflow);
+        Self::build(FrameType::WindowUpdate, 0, stream_id, &increment.to_be_bytes(), &[], 0)
     }
     /// Encodes a `PING` control frame (or `PING ACK`) inline on the stack as zero-copy [`FrameSegments`].
     #[inline]
@@ -690,7 +737,7 @@ impl<'a> FrameSegments<'a> {
         header_and_prefix[3] = FrameType::Ping.as_u8();
         header_and_prefix[4] = flag_if!(ack, FrameFlags::ACK);
         header_and_prefix[9..17].copy_from_slice(&opaque_data);
-        Self { header_and_prefix, header_len: 17, payload: &[], pad_len: 0 }
+        Self { header_and_prefix, header_len: 17, mid_payload: &[], payload: &[], pad_len: 0 }
     }
     /// Encodes an `RST_STREAM` control frame inline on the stack as zero-copy [`FrameSegments`].
     #[inline]
@@ -704,7 +751,7 @@ impl<'a> FrameSegments<'a> {
         let mut header_and_prefix = [0u8; 18];
         header_and_prefix[3] = FrameType::Settings.as_u8();
         header_and_prefix[4] = FrameFlags::ACK;
-        Self { header_and_prefix, header_len: 9, payload: &[], pad_len: 0 }
+        Self { header_and_prefix, header_len: 9, mid_payload: &[], payload: &[], pad_len: 0 }
     }
     /// Encodes a `PRIORITY` control frame inline on the stack as zero-copy [`FrameSegments`].
     #[inline]
@@ -751,20 +798,14 @@ impl<'a> FrameSegments<'a> {
             Frame::PushPromise { stream_id, end_headers, promised_stream_id, header_block, pad_len } => Self::encode_push_promise(stream_id, end_headers, promised_stream_id, header_block, pad_len),
             Frame::Ping { ack, opaque_data } => Ok(Self::encode_ping(opaque_data, ack)),
             Frame::GoAway { last_stream_id, error_code, debug_data } => Self::encode_goaway(last_stream_id, error_code, debug_data),
-            Frame::WindowUpdate { stream_id, increment } => {
-                ensure!(stream_id <= STREAM_ID_MASK, H2Error::InvalidStreamId);
-                ensure!(increment != 0 && increment <= MAX_WINDOW_SIZE, H2Error::WindowOverflow);
-                Self::build(FrameType::WindowUpdate, 0, stream_id, &increment.to_be_bytes(), &[], 0)
-            }
+            Frame::WindowUpdate { stream_id, increment } => Self::encode_window_update(stream_id, increment),
             Frame::Continuation { stream_id, end_headers, header_block } => Self::encode_continuation(stream_id, end_headers, header_block),
             Frame::AltSvc { stream_id, origin, field_value } => {
                 ensure!(stream_id <= STREAM_ID_MASK, H2Error::InvalidStreamId);
                 let olen = u16::try_from(origin.len()).map_err(|_| H2Error::FrameSizeError)?;
-                ensure!(origin.len() <= 7, H2Error::FrameSizeError);
-                let mut pfx = [0u8; 9];
-                pfx[..2].copy_from_slice(&olen.to_be_bytes());
-                pfx[2..2 + origin.len()].copy_from_slice(origin);
-                Self::build(FrameType::AltSvc, 0, stream_id, &pfx[..2 + origin.len()], field_value, 0)
+                let body_len = origin.len().checked_add(field_value.len()).ok_or(H2Error::FrameSizeError)?;
+                let (header_and_prefix, header_len) = build_padded_header(FrameType::AltSvc, 0, stream_id, &olen.to_be_bytes(), body_len, 0)?;
+                Ok(Self { header_and_prefix, header_len: header_len as u8, mid_payload: origin, payload: field_value, pad_len: 0 })
             }
             Frame::Origin { payload } => {
                 OriginIter::new(payload).try_for_each(|e| e.map(|_| ()))?;
@@ -779,7 +820,7 @@ impl<'a> FrameSegments<'a> {
         }
     }
     pub_getters! {
-        #[inline(always)] const wire_len(&self) -> usize => self.header_len as usize + self.payload.len() + self.pad_len as usize, "Returns the total encoded wire length in bytes across all segments.";
+        #[inline(always)] const wire_len(&self) -> usize => self.header_len as usize + self.mid_payload.len() + self.payload.len() + self.pad_len as usize, "Returns the total encoded wire length in bytes across all segments.";
         #[inline(always)] header_segment(&self) -> &[u8] => &self.header_and_prefix[..self.header_len as usize], "Returns the encoded 9-byte HTTP/2 frame header plus any pad-length/priority prefix bytes.";
         #[inline(always)] const payload_segment(&self) -> &'a [u8] => self.payload, "Returns the borrowed payload slice (`DATA` payload or HPACK header block fragment).";
         #[inline(always)] padding_segment(&self) -> &'static [u8] => &ZERO_PAD[..self.pad_len as usize], "Returns the trailing zero-padding slice (empty when `pad_len == 0`).";
@@ -788,8 +829,8 @@ impl<'a> FrameSegments<'a> {
     #[inline]
     pub fn as_slices(&self) -> ([&[u8]; 3], usize) {
         let (mut out, mut count) = ([&[][..]; 3], 0usize);
-        for s in [self.header_segment(), self.payload, self.padding_segment()] {
-            if !s.is_empty() {
+        for s in [self.header_segment(), self.mid_payload, self.payload, self.padding_segment()] {
+            if !s.is_empty() && count < 3 {
                 out[count] = s;
                 count += 1;
             }
@@ -804,24 +845,36 @@ impl<'a> FrameSegments<'a> {
             f(s);
         }
     }
+    #[inline(always)]
+    fn copy_into_slice(&self, dst: &mut [u8]) {
+        let hdr = self.header_segment();
+        dst[..hdr.len()].copy_from_slice(hdr);
+        let mut off = hdr.len();
+        if !self.mid_payload.is_empty() {
+            dst[off..off + self.mid_payload.len()].copy_from_slice(self.mid_payload);
+            off += self.mid_payload.len();
+        }
+        if !self.payload.is_empty() {
+            dst[off..off + self.payload.len()].copy_from_slice(self.payload);
+            off += self.payload.len();
+        }
+        if self.pad_len > 0 {
+            dst[off..off + self.pad_len as usize].fill(0);
+        }
+    }
     #[inline]
     pub(crate) fn write_unchecked(&self, out: &mut dyn ByteSink) -> Result<(), H2Error> {
         let total = self.wire_len();
-        let hdr = self.header_segment();
         if let Some(dst) = out.try_claim_slice(total) {
-            dst[..hdr.len()].copy_from_slice(hdr);
-            let mut off = hdr.len();
-            if !self.payload.is_empty() {
-                dst[off..off + self.payload.len()].copy_from_slice(self.payload);
-                off += self.payload.len();
-            }
-            if self.pad_len > 0 {
-                dst[off..off + self.pad_len as usize].fill(0);
-            }
+            self.copy_into_slice(dst);
             return Ok(());
         }
+        let hdr = self.header_segment();
         if !hdr.is_empty() {
             out.try_extend_from_slice(hdr)?;
+        }
+        if !self.mid_payload.is_empty() {
+            out.try_extend_from_slice(self.mid_payload)?;
         }
         if !self.payload.is_empty() {
             out.try_extend_from_slice(self.payload)?;
@@ -834,6 +887,11 @@ impl<'a> FrameSegments<'a> {
     /// Appends all segments transactionally into any [`ByteSink`], returning total bytes written.
     #[inline]
     pub fn write_to_sink<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, H2Error> {
+        let total = self.wire_len();
+        if let Some(dst) = out.try_claim_slice(total) {
+            self.copy_into_slice(dst);
+            return Ok(total);
+        }
         write_atomic(&mut as_dyn_sink(out), |sink| self.write_unchecked(sink))
     }
     /// Returns up to 3 [`std::io::IoSlice`] entries and the active count (`0..=3`) for scatter-gather writes.

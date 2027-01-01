@@ -791,3 +791,42 @@ fn write_batch_vectored_all_coalesces_120_streams() {
     assert_eq!(written, 120 * (FRAME_HEADER_LEN + payload.len()));
     assert_eq!(out.len(), written);
 }
+
+#[test]
+fn frame_segments_altsvc_long_origin_and_window_update_error_parity() {
+    use marbhttp_h2::{encode_frame, parse_frame, Frame, FrameSegments, H2Error, MAX_WINDOW_SIZE, MIN_MAX_FRAME_SIZE};
+
+    // 1. ALTSVC with origin > 7 bytes must be accepted by FrameSegments and match encode_frame byte-for-byte.
+    let origin = b"https://long-origin.example.com:8443";
+    let field_value = b"h3=\":443\"; ma=3600";
+    let frame = Frame::AltSvc { stream_id: 0, origin, field_value };
+    let segs = FrameSegments::encode_frame(&frame).unwrap();
+    let mut flat = Vec::new();
+    encode_frame(&frame, &mut flat).unwrap();
+    let mut gathered = Vec::new();
+    segs.for_each_slice(|s| gathered.extend_from_slice(s));
+    assert_eq!(gathered, flat);
+    assert_eq!(segs.wire_len(), flat.len());
+    let mut via_sink = Vec::new();
+    assert_eq!(segs.write_to_sink(&mut via_sink).unwrap(), flat.len());
+    assert_eq!(via_sink, flat);
+    #[cfg(feature = "std")]
+    {
+        let mut via_vec = Vec::new();
+        assert_eq!(segs.write_vectored_all(&mut via_vec).unwrap(), flat.len());
+        assert_eq!(via_vec, flat);
+    }
+    let (decoded, consumed) = parse_frame(&gathered, MIN_MAX_FRAME_SIZE).unwrap();
+    assert_eq!((decoded, consumed), (frame, flat.len()));
+
+    // 2. WINDOW_UPDATE error code parity between FrameSegments::encode_window_update,
+    //    FrameSegments::encode_frame, and encode_frame.
+    let cases = [(0x8000_0001u32, 1u32, H2Error::InvalidStreamId), (0u32, 0u32, H2Error::WindowOverflow), (1u32, 0u32, H2Error::WindowOverflow), (1u32, MAX_WINDOW_SIZE + 1, H2Error::WindowOverflow)];
+    for (stream_id, increment, expected) in cases {
+        let mut buf = Vec::new();
+        assert_eq!(FrameSegments::encode_window_update(stream_id, increment), Err(expected));
+        assert_eq!(FrameSegments::encode_frame(&Frame::WindowUpdate { stream_id, increment }), Err(expected));
+        assert_eq!(encode_frame(&Frame::WindowUpdate { stream_id, increment }, &mut buf), Err(expected));
+        assert!(buf.is_empty());
+    }
+}

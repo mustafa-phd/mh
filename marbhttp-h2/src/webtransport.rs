@@ -371,7 +371,7 @@ struct WtStreamEntry {
 impl WtStreamEntry {
     #[inline(always)]
     const fn is_closed(self) -> bool {
-        (self.recv_fin || self.recv_reset.is_some()) && (self.send_fin || self.send_stopped.is_some())
+        (self.recv_fin || self.recv_reset.is_some()) && self.send_fin
     }
 }
 #[inline(always)]
@@ -579,18 +579,15 @@ impl WebTransportSession {
         self.closed_peer.iter_mut().for_each(Vec::clear);
     }
     #[inline]
-    fn update_tracked_stream(&mut self, stream_id: u64, reclaim: bool, f: impl FnOnce(&mut WtStreamEntry)) -> Result<(), H2Error> {
+    fn update_tracked_stream(&mut self, stream_id: u64, f: impl FnOnce(&mut WtStreamEntry)) -> Result<(), H2Error> {
         self.check_stream_id_bounds(stream_id)?;
-        if let Some(&orig) = self.streams.get(stream_id) {
-            let mut next = orig;
-            f(&mut next);
-            ensure!(!(reclaim && next.is_closed()) || self.can_mark_peer_stream_closed(stream_id), H2Error::MaxConcurrentStreamsExceeded);
-            if let Some(entry) = self.streams.get_mut(stream_id) {
-                *entry = next;
-            }
-            if reclaim && next.is_closed() {
-                self.reclaim_if_closed(stream_id)?;
-            }
+        if let Some(entry) = self.streams.get_mut(stream_id) {
+            f(entry);
+        } else if !self.is_local_stream(stream_id) && !self.is_peer_stream_closed(stream_id) {
+            ensure!(self.streams.len() < self.config.max_tracked_streams, H2Error::MaxConcurrentStreamsExceeded);
+            let mut entry = self.default_entry(stream_id);
+            f(&mut entry);
+            self.streams.insert(stream_id, entry);
         }
         Ok(())
     }
@@ -622,7 +619,7 @@ impl WebTransportSession {
                 if let Some(&entry) = self.streams.get(stream_id) {
                     ensure!(!entry.recv_fin && entry.recv_reset.is_none(), H2Error::StreamClosed);
                     let next_recv = advance_flow_counter(entry.recv_bytes, data_len, entry.recv_max_data, H2Error::StreamFlowControlError)?;
-                    ensure!(!(fin && (entry.send_fin || entry.send_stopped.is_some())) || self.can_mark_peer_stream_closed(stream_id), H2Error::MaxConcurrentStreamsExceeded);
+                    ensure!(!(fin && entry.send_fin) || self.can_mark_peer_stream_closed(stream_id), H2Error::MaxConcurrentStreamsExceeded);
                     if let Some(e) = self.streams.get_mut(stream_id) {
                         (e.recv_bytes, e.recv_fin) = (next_recv, e.recv_fin | fin);
                     }
@@ -648,7 +645,7 @@ impl WebTransportSession {
                 self.ensure_stream_dir(stream_id, self.can_receive_on(stream_id))?;
                 self.check_stream_id_bounds(stream_id)?;
                 if let Some(&entry) = self.streams.get(stream_id) {
-                    ensure!(!(entry.send_fin || entry.send_stopped.is_some()) || self.can_mark_peer_stream_closed(stream_id), H2Error::MaxConcurrentStreamsExceeded);
+                    ensure!(!entry.send_fin || self.can_mark_peer_stream_closed(stream_id), H2Error::MaxConcurrentStreamsExceeded);
                     if let Some(e) = self.streams.get_mut(stream_id)
                         && e.recv_reset.is_none()
                     {
@@ -668,7 +665,7 @@ impl WebTransportSession {
             }
             WtCapsule::StopSending { stream_id, error_code } => {
                 self.ensure_stream_dir(stream_id, self.can_send_on(stream_id))?;
-                self.update_tracked_stream(stream_id, true, |e| {
+                self.update_tracked_stream(stream_id, |e| {
                     e.send_stopped.get_or_insert(error_code);
                 })?;
             }
@@ -678,7 +675,7 @@ impl WebTransportSession {
             }
             WtCapsule::MaxStreamData { stream_id, max_stream_data } => {
                 self.ensure_stream_dir(stream_id, max_stream_data <= MAX_VARINT && self.can_send_on(stream_id))?;
-                self.update_tracked_stream(stream_id, false, |e| e.send_max_data = e.send_max_data.max(max_stream_data))?;
+                self.update_tracked_stream(stream_id, |e| e.send_max_data = e.send_max_data.max(max_stream_data))?;
             }
             WtCapsule::MaxStreams { bidi, max_streams } => {
                 ensure!(max_streams <= WT_MAX_STREAMS_LIMIT, H2Error::CapsuleError);
@@ -763,6 +760,11 @@ impl WebTransportSession {
         self.ensure_open()?;
         self.ensure_stream_dir(stream_id, self.can_receive_on(stream_id))?;
         self.check_stream_id_bounds(stream_id)?;
+        if let Some(e) = self.streams.get(stream_id) {
+            ensure!(!e.recv_fin && e.recv_reset.is_none(), H2Error::StreamClosed);
+        } else {
+            ensure!(!self.is_local_stream(stream_id) && !self.is_peer_stream_closed(stream_id), H2Error::StreamClosed);
+        }
         encode_wt_capsule(&WtCapsule::StopSending { stream_id, error_code }, out)
     }
     /// Advances the local session-level receive data limit and encodes a `WT_MAX_DATA` capsule into `out`.

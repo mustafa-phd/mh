@@ -229,6 +229,9 @@ impl H2Connection {
     pub fn feed_wt_capsule_data<F: FnMut(crate::webtransport::WtCapsule<'_>)>(
         &mut self, stream_id: u32, session: &mut crate::webtransport::WebTransportSession, data: &[u8], end_stream: bool, mut on_capsule: F,
     ) -> Result<(), H2Error> {
+        let is_wt_active = self.is_wt_session_stream(stream_id);
+        let is_wt_pending_eof = !is_wt_active && self.cold.as_deref().and_then(|c| c.capsules.as_deref()).is_some_and(|cap| cap.is_pending_wt_eof(stream_id));
+        ensure!(is_wt_active || is_wt_pending_eof, H2Error::CapsuleError);
         let mut wt_err = None;
         let feed_res = self.feed_capsule_data(stream_id, data, end_stream, |ev, _| {
             if wt_err.is_none()
@@ -811,7 +814,7 @@ impl H2Connection {
         let head = validate_req_cold(&self.scratch, &self.config.header_security)?;
         let (method, is_ext_connect) = (head.request_method(&self.scratch), head.protocol.is_some());
         let is_wt_session = is_ext_connect && head.protocol(&self.scratch).is_some_and(|p| p.eq_ignore_ascii_case(b"webtransport"));
-        if is_wt_session && self.config.role == H2Role::Server && self.config.wt_max_sessions > 0 {
+        if is_wt_session && self.config.role == H2Role::Server {
             ensure!(self.active_wt_sessions() < self.config.wt_max_sessions, H2Error::MaxConcurrentStreamsExceeded);
         }
         let max_body = if method == RequestMethod::Connect { u64::MAX } else { self.config.max_body };
