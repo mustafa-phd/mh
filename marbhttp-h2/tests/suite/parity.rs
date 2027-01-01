@@ -524,3 +524,230 @@ fn rfc9113_cookie_crumbling_and_recombination_e2e_and_helpers() {
     let comb_hm_cookies: Vec<(&[u8], bool)> = srv_comb.header_scratch().iter_with_never_indexed().filter(|(n, _, _)| *n == b"cookie").map(|(_, v, ni)| (v, ni)).collect();
     assert_eq!(comb_hm_cookies, vec![(b"sid=xyz; theme=dark".as_slice(), true)]);
 }
+
+#[test]
+fn send_data_vectored_segments_zero_copy_multiframe_and_partial() {
+    let mut cli = H2Connection::new_client(H2Config::new().with_max_send_frame_size(64));
+    let mut srv = H2Connection::new(H2Config::new().with_initial_window_size(100));
+    let mut s_wire = Vec::new();
+    srv.send_local_settings(&mut s_wire).unwrap();
+    cli.feed_frame(&s_wire).unwrap();
+
+    // 1. Full zero-copy vectored emission across disjoint chunks + empty chunks + multi-frame split.
+    let sid = send_req_sid(&mut cli, &mut srv, &post4(b"zc.test", b"/vec"), false);
+    let c0 = b"first-chunk-0123456789";
+    let c1 = [b'B'; 70]; // exceeds max_send_frame_size (64) -> splits into 64 + 6
+    let c2 = b"tail";
+    let chunks: [&[u8]; 4] = [c0.as_slice(), b"", &c1, c2.as_slice()];
+
+    let mut segs = Vec::new();
+    let wire_len = cli.send_data_vectored_segments(sid, &chunks, true, &mut segs).unwrap();
+    assert_eq!(segs.len(), 4);
+    assert_eq!(segs.iter().map(|s| s.wire_len()).sum::<usize>(), wire_len);
+    // Verify true zero-copy: payload segments point directly into caller slices.
+    assert_eq!(segs[0].payload_segment().as_ptr(), c0.as_ptr());
+    assert_eq!(segs[1].payload_segment().as_ptr(), c1.as_ptr());
+    assert_eq!(segs[2].payload_segment().as_ptr(), c1[64..].as_ptr());
+    assert_eq!(segs[3].payload_segment().as_ptr(), c2.as_ptr());
+    assert_eq!(cli.stream_state(sid), StreamState::HalfClosedLocal);
+
+    let mut wire = Vec::new();
+    marbhttp_h2::FrameSegments::for_each_batch_slice(&segs, |s| wire.extend_from_slice(s));
+    assert_eq!(wire.len(), wire_len);
+    let mut reassembled = Vec::new();
+    let mut saw_end = false;
+    feed_all(&mut srv, &wire, |ev| {
+        if let H2Event::Data { stream_id, data, end_stream } = ev {
+            assert_eq!(stream_id, sid);
+            reassembled.extend_from_slice(data);
+            saw_end |= end_stream;
+        }
+    });
+    assert!(saw_end);
+    let mut expected = Vec::new();
+    expected.extend_from_slice(c0);
+    expected.extend_from_slice(&c1);
+    expected.extend_from_slice(c2);
+    assert_eq!(reassembled, expected);
+
+    // 2. Partial zero-copy vectored emission truncates cleanly at send window and defers END_STREAM.
+    let mut cli2 = H2Connection::new_client(H2Config::new());
+    let mut srv2 = H2Connection::new(H2Config::new().with_initial_window_size(10));
+    s_wire.clear();
+    srv2.send_local_settings(&mut s_wire).unwrap();
+    cli2.feed_frame(&s_wire).unwrap();
+    let sid2 = send_req_sid(&mut cli2, &mut srv2, &post4(b"zc.test", b"/part"), false);
+    let p0 = b"abcd";
+    let p1 = b"efgh";
+    let p2 = b"ijkl";
+    segs.clear();
+    let (sent, wlen) = cli2.send_data_vectored_segments_partial(sid2, &[p0, p1, p2], true, &mut segs).unwrap();
+    assert_eq!((sent, cli2.stream_state(sid2)), (10, StreamState::Open));
+    assert_eq!(segs.len(), 3);
+    assert_eq!(segs[0].payload_segment(), b"abcd");
+    assert_eq!(segs[1].payload_segment(), b"efgh");
+    assert_eq!(segs[2].payload_segment(), b"ij");
+    assert_eq!(segs[2].payload_segment().as_ptr(), p2.as_ptr());
+    assert_eq!(wlen, 3 * 9 + 10);
+
+    // Window exhausted -> (0, 0) without pushing segments.
+    segs.clear();
+    assert_eq!(cli2.send_data_vectored_segments_partial(sid2, &[b"kl"], true, &mut segs), Ok((0, 0)));
+    assert!(segs.is_empty());
+
+    // Replenish window -> final 2 bytes sent with END_STREAM.
+    cli2.feed_frame(&wu_f(sid2, 10)).unwrap();
+    let (sent2, wlen2) = cli2.send_data_vectored_segments_partial(sid2, &[b"", &p2[2..]], true, &mut segs).unwrap();
+    assert_eq!((sent2, wlen2, cli2.stream_state(sid2)), (2, 11, StreamState::HalfClosedLocal));
+    assert_eq!(segs.len(), 1);
+    assert_eq!(segs[0].payload_segment().as_ptr(), p2[2..].as_ptr());
+}
+
+#[test]
+fn feed_frames_batch_progress_preserves_consumed_offset_on_mid_batch_error() {
+    let mut cli = H2Connection::new_client(H2Config::new());
+    let mut srv = H2Connection::new(H2Config::new().with_require_preface(false));
+    let req = get4(b"batch.test", b"/ok");
+
+    // Build 3 consecutive complete HEADERS frames in one buffer.
+    let mut wire = Vec::new();
+    let s1 = cli.send_request(&req, true, &mut wire).unwrap();
+    let len1 = wire.len();
+    let s2 = cli.send_request(&req, true, &mut wire).unwrap();
+    let len12 = wire.len();
+    let s3 = cli.send_request(&req, true, &mut wire).unwrap();
+    let len123 = wire.len();
+
+    // 1. on_event returns an error on frame #2 after feed_frame already committed frame #2.
+    let mut seen = Vec::new();
+    let err = srv
+        .feed_frames_batch_progress(&wire, |ev, _| {
+            if let H2Event::RequestHeaders { stream_id, .. } = ev {
+                seen.push(stream_id);
+                if stream_id == s2 {
+                    return Err(H2Error::RefusedStream);
+                }
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!((err.error, err.frames_consumed, err.bytes_consumed), (H2Error::RefusedStream, 2, len12));
+    assert_eq!(seen, vec![s1, s2]);
+
+    // Caller advances buffer by err.bytes_consumed and resumes safely on frame #3.
+    let (rem_frames, rem_bytes) = srv
+        .feed_frames_batch_progress(&wire[err.bytes_consumed..], |ev, _| {
+            if let H2Event::RequestHeaders { stream_id, .. } = ev {
+                seen.push(stream_id);
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!((rem_frames, rem_bytes), (1, len123 - len12));
+    assert_eq!(seen, vec![s1, s2, s3]);
+    assert_eq!(srv.active_stream_count(), 3);
+
+    // 2. feed_frame returns a stream-scoped error mid-batch (DATA on half-closed-remote s1) followed by a valid PING frame.
+    let mut wire2 = Vec::new();
+    let ping1 = ping_f(false, *b"11111111");
+    let bad_data = data_f(s1, false, b"late");
+    let ping2 = ping_f(false, *b"22222222");
+    wire2.extend_from_slice(&ping1);
+    wire2.extend_from_slice(&bad_data);
+    wire2.extend_from_slice(&ping2);
+
+    let mut pings = Vec::new();
+    let err2 = srv
+        .feed_frames_batch_progress(&wire2, |ev, _| {
+            if let H2Event::Ping { opaque_data, .. } = ev {
+                pings.push(opaque_data);
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!((err2.error, err2.frames_consumed, err2.bytes_consumed), (H2Error::StreamClosed, 1, ping1.len() + bad_data.len()));
+    assert_eq!(pings, vec![*b"11111111"]);
+
+    // Advance past consumed bytes (including the skipped bad DATA frame) and process trailing PING cleanly.
+    let (rem_frames2, rem_bytes2) = srv
+        .feed_frames_batch_progress(&wire2[err2.bytes_consumed..], |ev, _| {
+            if let H2Event::Ping { opaque_data, .. } = ev {
+                pings.push(opaque_data);
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!((rem_frames2, rem_bytes2), (1, ping2.len()));
+    assert_eq!(pings, vec![*b"11111111", *b"22222222"]);
+
+    // 3. Connection-level frame size error mid-batch reports exact bytes consumed prior to the rejected header.
+    let mut wire3 = Vec::new();
+    wire3.extend_from_slice(&ping1);
+    let mut bad_hdr = [0u8; 9];
+    // 24-bit length 0x005000 (20_480 > 16_384 max_frame_size) for DATA frame on stream 3.
+    bad_hdr[0..3].copy_from_slice(&[0x00, 0x50, 0x00]);
+    bad_hdr[8] = 3;
+    wire3.extend_from_slice(&bad_hdr);
+    let err3 = srv.feed_frames_batch_progress(&wire3, |_, _| Ok(())).unwrap_err();
+    assert_eq!((err3.error, err3.frames_consumed, err3.bytes_consumed), (H2Error::FrameSizeError, 1, ping1.len()));
+    assert!(len1 > 0);
+}
+
+#[test]
+fn send_data_segments_partial_zero_window_backpressure_parity() {
+    // 1. Zero peer stream window -> Ok((FrameSegments::empty(), 0)) and Ok((0, 0)) without FlowControlError.
+    let mut cli = H2Connection::new_client(H2Config::new());
+    let mut srv = H2Connection::new(H2Config::new().with_initial_window_size(0));
+    let mut s_wire = Vec::new();
+    srv.send_local_settings(&mut s_wire).unwrap();
+    cli.feed_frame(&s_wire).unwrap();
+
+    let sid = send_req_sid(&mut cli, &mut srv, &post4(b"zwin.test", b"/up"), false);
+    let (empty_seg, sent0) = cli.send_data_segments_partial(sid, b"hello", true).unwrap();
+    assert_eq!((empty_seg, sent0), (marbhttp_h2::FrameSegments::empty(), 0));
+    assert!(empty_seg.is_empty());
+    assert_eq!(empty_seg.wire_len(), 0);
+    assert_eq!(empty_seg.as_slices().1, 0);
+    let mut sink = Vec::new();
+    assert_eq!(empty_seg.write_to_sink(&mut sink).unwrap(), 0);
+    assert!(sink.is_empty());
+    assert_eq!(cli.stream_state(sid), StreamState::Open);
+
+    let mut vec_segs = Vec::new();
+    assert_eq!(cli.send_data_vectored_segments_partial(sid, &[b"he", b"llo"], true, &mut vec_segs), Ok((0, 0)));
+    assert!(vec_segs.is_empty());
+    assert_eq!(cli.stream_state(sid), StreamState::Open);
+
+    // Empty payload (0 bytes) with end_stream=false emits a 0-length DATA frame (matching send_data_partial).
+    let (zero_frame, zero_sent) = cli.send_data_segments_partial(sid, b"", false).unwrap();
+    assert_eq!((zero_sent, zero_frame.wire_len(), zero_frame.is_empty()), (0, 9, false));
+    assert_eq!(cli.stream_state(sid), StreamState::Open);
+
+    // Grant 3 bytes of stream window -> partial send of 3 bytes, then zero-window backpressure again, then finish.
+    cli.feed_frame(&wu_f(sid, 3)).unwrap();
+    let (seg1, sent1) = cli.send_data_segments_partial(sid, b"hello", true).unwrap();
+    assert_eq!((sent1, seg1.payload_segment(), cli.stream_state(sid)), (3, b"hel".as_slice(), StreamState::Open));
+    let (seg_bp, sent_bp) = cli.send_data_segments_partial(sid, b"lo", true).unwrap();
+    assert_eq!((seg_bp, sent_bp, cli.stream_state(sid)), (marbhttp_h2::FrameSegments::empty(), 0, StreamState::Open));
+
+    cli.feed_frame(&wu_f(sid, 2)).unwrap();
+    let (seg2, sent2) = cli.send_data_segments_partial(sid, b"lo", true).unwrap();
+    assert_eq!((sent2, seg2.payload_segment(), cli.stream_state(sid)), (2, b"lo".as_slice(), StreamState::HalfClosedLocal));
+
+    // 2. Zero connection send window (stream window > 0) -> zero progress on both partial segment encoders.
+    let mut cli_c = H2Connection::new_client(H2Config::new());
+    let mut srv_c = H2Connection::new(H2Config::new());
+    let sid_a = send_req_sid(&mut cli_c, &mut srv_c, &post4(b"cwin.test", b"/a"), false);
+    let sid_b = send_req_sid(&mut cli_c, &mut srv_c, &post4(b"cwin.test", b"/b"), false);
+    let drain = vec![b'x'; 65_535];
+    let mut scratch = Vec::new();
+    cli_c.send_data(sid_a, &drain, true, &mut scratch).unwrap();
+    assert_eq!(cli_c.conn_send_window(), 0);
+
+    let (c_empty, c_sent) = cli_c.send_data_segments_partial(sid_b, b"blocked", true).unwrap();
+    assert_eq!((c_empty, c_sent, cli_c.stream_state(sid_b)), (marbhttp_h2::FrameSegments::empty(), 0, StreamState::Open));
+    vec_segs.clear();
+    assert_eq!(cli_c.send_data_vectored_segments_partial(sid_b, &[b"blo", b"cked"], true, &mut vec_segs), Ok((0, 0)));
+    assert!(vec_segs.is_empty());
+    assert_eq!(cli_c.stream_state(sid_b), StreamState::Open);
+}

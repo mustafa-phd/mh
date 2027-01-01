@@ -1936,18 +1936,18 @@ mod security_dos_and_uni_isolation {
         cli_no_ext.feed_control_frame(&mk_settings(&[setting(H3SettingId::EnableWebTransport, 1), setting(H3SettingId::WebTransportMaxSessions, 4)])).unwrap();
         assert_eq!(cli_no_ext.encode_headers(0, &webtransport_request_headers(b"wt.example", b"/s"), &mut Vec::new(), None), Err(H3Error::InvalidPseudoHeader));
 
-        // 2. RFC 9297 H3 Datagram requires negotiated SETTINGS and an active client-initiated bidi stream.
+        // 2. RFC 9297 H3 Datagram requires negotiated SETTINGS; datagrams for inactive/closed streams are silently dropped per RFC 9297 §2.1.
         let mut srv_dg = srv_cfg(H3Config::new().with_enable_h3_datagram(true));
         let mut dg0 = Vec::new();
         encode_h3_datagram(0, b"hello", &mut dg0).unwrap();
         assert_eq!(srv_dg.feed_datagram(&dg0), Err(H3Error::SettingsError));
         srv_dg.feed_control_frame(&mk_settings(&[setting(H3SettingId::H3Datagram, 1)])).unwrap();
-        assert_eq!(srv_dg.feed_datagram(&dg0), Err(H3Error::RequestRejected));
+        assert_eq!(srv_dg.feed_datagram(&dg0), Ok(H3Event::DatagramDropped { stream_id: 0 }));
         srv_dg.feed_request_frame(0, &mk_hdrs(&req4(b"GET", b"dg.example", b"/")), false).unwrap();
         assert_eq!(srv_dg.feed_datagram(&dg0).unwrap(), H3Event::Datagram { stream_id: 0, payload: b"hello" });
         srv_dg.encode_headers(0, &[(b":status", b"200")], &mut Vec::new(), None).unwrap();
         srv_dg.reset_request_stream(0);
-        assert_eq!(srv_dg.feed_datagram(&dg0), Err(H3Error::RequestRejected));
+        assert_eq!(srv_dg.feed_datagram(&dg0), Ok(H3Event::DatagramDropped { stream_id: 0 }));
 
         // 3. WebTransport draft-15 zero initial limits strictly enforce 0 (never default to unlimited).
         let zero_fc_cfg = wt_cfg(4).with_wt_enabled(true).with_wt_initial_max_data(0).with_wt_initial_max_streams_uni(0).with_wt_initial_max_streams_bidi(0);

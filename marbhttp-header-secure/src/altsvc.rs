@@ -298,9 +298,10 @@ pub fn encode_entries<S: ByteSink + ?Sized>(entries: &[AltSvcEntry<'_>], out: &m
 #[cfg(feature = "alloc")]
 mod cache {
     use super::{AltSvc, AltSvcError};
-    use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
+    use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec::Vec};
     use core::borrow::Borrow;
     use core::cmp::Ordering;
+    use core::hash::{Hash, Hasher};
     #[inline]
     fn cmp_ascii_lower(a: &[u8], b: &[u8]) -> Ordering {
         for (&x, &y) in a.iter().zip(b.iter()) {
@@ -342,6 +343,144 @@ mod cache {
         #[inline(always)]
         pub const fn port(&self) -> u16 {
             self.port
+        }
+        /// Returns a zero-allocation borrowed [`OriginKeyRef`] view of this origin.
+        #[inline(always)]
+        pub fn as_ref_key(&self) -> OriginKeyRef<'_> {
+            OriginKeyRef { scheme: &self.scheme, host: &self.host, port: self.port }
+        }
+    }
+    /// Zero-allocation borrowed lookup key for HTTP origins `(scheme, host, port)`.
+    ///
+    /// Comparisons are ASCII case-insensitive for `scheme` and `host`, matching [`OriginKey`]'s
+    /// canonical ordering without heap allocation.
+    #[derive(Clone, Copy, Debug)]
+    pub struct OriginKeyRef<'a> {
+        scheme: &'a [u8],
+        host: &'a [u8],
+        port: u16,
+    }
+    impl<'a> OriginKeyRef<'a> {
+        /// Constructs a borrowed [`OriginKeyRef`] from `(scheme, host, port)` without allocating.
+        #[inline(always)]
+        pub const fn new(scheme: &'a [u8], host: &'a [u8], port: u16) -> Self {
+            Self { scheme, host, port }
+        }
+        /// Returns the scheme bytes.
+        #[inline(always)]
+        pub const fn scheme(&self) -> &'a [u8] {
+            self.scheme
+        }
+        /// Returns the host bytes.
+        #[inline(always)]
+        pub const fn host(&self) -> &'a [u8] {
+            self.host
+        }
+        /// Returns the port number.
+        #[inline(always)]
+        pub const fn port(&self) -> u16 {
+            self.port
+        }
+        /// Converts this borrowed key into an owned canonical [`OriginKey`].
+        #[inline]
+        pub fn to_owned_key(&self) -> OriginKey {
+            OriginKey::new(self.scheme, self.host, self.port)
+        }
+    }
+    impl PartialEq for OriginKeyRef<'_> {
+        #[inline]
+        fn eq(&self, other: &Self) -> bool {
+            self.port == other.port && crate::eq_ascii_ci_fast(self.scheme, other.scheme) && crate::eq_ascii_ci_fast(self.host, other.host)
+        }
+    }
+    impl Eq for OriginKeyRef<'_> {}
+    impl PartialOrd for OriginKeyRef<'_> {
+        #[inline]
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for OriginKeyRef<'_> {
+        #[inline]
+        fn cmp(&self, other: &Self) -> Ordering {
+            cmp_ascii_lower(self.scheme, other.scheme).then_with(|| cmp_ascii_lower(self.host, other.host)).then_with(|| self.port.cmp(&other.port))
+        }
+    }
+    impl Hash for OriginKeyRef<'_> {
+        #[inline]
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            for &b in self.scheme {
+                b.to_ascii_lowercase().hash(state);
+            }
+            0xffu8.hash(state);
+            for &b in self.host {
+                b.to_ascii_lowercase().hash(state);
+            }
+            self.port.hash(state);
+        }
+    }
+    trait OriginKeyLike {
+        fn origin_parts(&self) -> (&[u8], &[u8], u16);
+    }
+    impl OriginKeyLike for OriginKey {
+        #[inline(always)]
+        fn origin_parts(&self) -> (&[u8], &[u8], u16) {
+            (&self.scheme, &self.host, self.port)
+        }
+    }
+    impl OriginKeyLike for OriginKeyRef<'_> {
+        #[inline(always)]
+        fn origin_parts(&self) -> (&[u8], &[u8], u16) {
+            (self.scheme, self.host, self.port)
+        }
+    }
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    struct SharedOriginKey(Arc<OriginKey>);
+    impl OriginKeyLike for SharedOriginKey {
+        #[inline(always)]
+        fn origin_parts(&self) -> (&[u8], &[u8], u16) {
+            self.0.origin_parts()
+        }
+    }
+    impl<'a> Borrow<dyn OriginKeyLike + 'a> for OriginKey {
+        #[inline(always)]
+        fn borrow(&self) -> &(dyn OriginKeyLike + 'a) {
+            self
+        }
+    }
+    impl<'a> Borrow<dyn OriginKeyLike + 'a> for SharedOriginKey {
+        #[inline(always)]
+        fn borrow(&self) -> &(dyn OriginKeyLike + 'a) {
+            self
+        }
+    }
+    impl Borrow<OriginKey> for SharedOriginKey {
+        #[inline(always)]
+        fn borrow(&self) -> &OriginKey {
+            &self.0
+        }
+    }
+    impl PartialEq for dyn OriginKeyLike + '_ {
+        #[inline]
+        fn eq(&self, other: &Self) -> bool {
+            let (s1, h1, p1) = self.origin_parts();
+            let (s2, h2, p2) = other.origin_parts();
+            p1 == p2 && crate::eq_ascii_ci_fast(s1, s2) && crate::eq_ascii_ci_fast(h1, h2)
+        }
+    }
+    impl Eq for dyn OriginKeyLike + '_ {}
+    impl PartialOrd for dyn OriginKeyLike + '_ {
+        #[inline]
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for dyn OriginKeyLike + '_ {
+        #[inline]
+        fn cmp(&self, other: &Self) -> Ordering {
+            let (s1, h1, p1) = self.origin_parts();
+            let (s2, h2, p2) = other.origin_parts();
+            cmp_ascii_lower(s1, s2).then_with(|| cmp_ascii_lower(h1, h2)).then_with(|| p1.cmp(&p2))
         }
     }
     /// Configuration for [`AltSvcCache`].
@@ -421,23 +560,23 @@ mod cache {
         port: u16,
     }
     trait BrokenKeyLike {
-        fn parts(&self) -> (&OriginKey, &[u8], &[u8], u16);
+        fn parts(&self) -> (OriginKeyRef<'_>, &[u8], &[u8], u16);
     }
     impl BrokenKeyLike for BrokenKey {
         #[inline(always)]
-        fn parts(&self) -> (&OriginKey, &[u8], &[u8], u16) {
-            (&self.origin, &self.protocol_id, &self.host, self.port)
+        fn parts(&self) -> (OriginKeyRef<'_>, &[u8], &[u8], u16) {
+            (self.origin.as_ref_key(), &self.protocol_id, &self.host, self.port)
         }
     }
     struct BrokenKeyRef<'a> {
-        origin: &'a OriginKey,
+        origin: OriginKeyRef<'a>,
         protocol_id: &'a [u8],
         host: &'a [u8],
         port: u16,
     }
     impl BrokenKeyLike for BrokenKeyRef<'_> {
         #[inline(always)]
-        fn parts(&self) -> (&OriginKey, &[u8], &[u8], u16) {
+        fn parts(&self) -> (OriginKeyRef<'_>, &[u8], &[u8], u16) {
             (self.origin, self.protocol_id, self.host, self.port)
         }
     }
@@ -467,7 +606,7 @@ mod cache {
         fn cmp(&self, other: &Self) -> Ordering {
             let (o1, p1, h1, pt1) = self.parts();
             let (o2, p2, h2, pt2) = other.parts();
-            o1.cmp(o2).then_with(|| p1.cmp(p2)).then_with(|| cmp_ascii_lower(h1, h2)).then_with(|| pt1.cmp(&pt2))
+            o1.cmp(&o2).then_with(|| p1.cmp(p2)).then_with(|| cmp_ascii_lower(h1, h2)).then_with(|| pt1.cmp(&pt2))
         }
     }
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -476,26 +615,32 @@ mod cache {
         broken_until: u64,
     }
     #[derive(Clone, Debug)]
-    struct OriginEntry {
+    struct OriginNode {
+        key: SharedOriginKey,
         alternatives: Vec<CachedAltSvc>,
-        updated_seq: u64,
+        prev: Option<usize>,
+        next: Option<usize>,
     }
     /// Sans-IO RFC 7838 `Alt-Svc` cache with monotonic TTLs, `clear`/`persist` handling,
-    /// and broken-alternative / broken-H3 exponential backoff cooldown tracking.
+    /// O(1) intrusive FIFO/LRU origin eviction, and broken-alternative / broken-H3 exponential
+    /// backoff cooldown tracking.
     #[derive(Clone, Debug)]
     pub struct AltSvcCache {
         config: AltSvcCacheConfig,
-        origins: BTreeMap<OriginKey, OriginEntry>,
+        origins: BTreeMap<SharedOriginKey, usize>,
+        nodes: Vec<Option<OriginNode>>,
+        free_slots: Vec<usize>,
+        head: Option<usize>,
+        tail: Option<usize>,
         broken_alts: BTreeMap<BrokenKey, BrokenState>,
         broken_h3_origins: BTreeMap<OriginKey, BrokenState>,
-        next_seq: u64,
     }
     crate::impl_default!(AltSvcCache => Self::new(AltSvcCacheConfig::new()));
     impl AltSvcCache {
         /// Creates a new [`AltSvcCache`] with the given [`AltSvcCacheConfig`].
         #[inline]
         pub fn new(config: AltSvcCacheConfig) -> Self {
-            Self { config, origins: BTreeMap::new(), broken_alts: BTreeMap::new(), broken_h3_origins: BTreeMap::new(), next_seq: 0 }
+            Self { config, origins: BTreeMap::new(), nodes: Vec::new(), free_slots: Vec::new(), head: None, tail: None, broken_alts: BTreeMap::new(), broken_h3_origins: BTreeMap::new() }
         }
         /// Returns the active [`AltSvcCacheConfig`].
         #[inline(always)]
@@ -513,7 +658,7 @@ mod cache {
             cfg.initial_broken_backoff_secs.saturating_mul(1u64 << shift).min(cfg.max_broken_backoff_secs)
         }
         #[inline]
-        fn is_broken_key(&self, origin: &OriginKey, protocol_id: &[u8], host: &[u8], port: u16, now_secs: u64) -> bool {
+        fn is_broken_key_ref(&self, origin: OriginKeyRef<'_>, protocol_id: &[u8], host: &[u8], port: u16, now_secs: u64) -> bool {
             if self.broken_alts.is_empty() {
                 return false;
             }
@@ -521,16 +666,76 @@ mod cache {
             self.broken_alts.get(&key as &dyn BrokenKeyLike).is_some_and(|st| now_secs < st.broken_until)
         }
         #[inline]
-        fn is_alt_broken_at(&self, origin: &OriginKey, alt: &CachedAltSvc, now_secs: u64) -> bool {
-            (alt.is_h3() && self.is_h3_broken(origin, now_secs)) || self.is_broken_key(origin, &alt.protocol_id, alt.effective_host(origin.host()), alt.port, now_secs)
-        }
-        fn evict_one_origin(&mut self, now_secs: u64) {
-            let _ = self.prune_expired(now_secs);
-            if self.origins.len() < self.config.max_origins {
-                return;
+        fn is_h3_broken_ref(&self, origin: OriginKeyRef<'_>, now_secs: u64) -> bool {
+            if self.broken_h3_origins.is_empty() {
+                return false;
             }
-            if let Some(oldest_key) = self.origins.iter().min_by_key(|(_, e)| e.updated_seq).map(|(k, _)| k.clone()) {
-                self.origins.remove(&oldest_key);
+            self.broken_h3_origins.get(&origin as &dyn OriginKeyLike).is_some_and(|st| now_secs < st.broken_until)
+        }
+        #[inline]
+        fn is_alt_broken_at_ref(&self, origin: OriginKeyRef<'_>, alt: &CachedAltSvc, now_secs: u64) -> bool {
+            (alt.is_h3() && self.is_h3_broken_ref(origin, now_secs)) || self.is_broken_key_ref(origin, &alt.protocol_id, alt.effective_host(origin.host()), alt.port, now_secs)
+        }
+        fn unlink_slot(&mut self, slot: usize) {
+            let (prev, next) = match self.nodes.get_mut(slot).and_then(Option::as_mut) {
+                Some(node) => {
+                    let p = node.prev.take();
+                    let n = node.next.take();
+                    (p, n)
+                }
+                None => return,
+            };
+            match prev {
+                Some(p) => {
+                    if let Some(Some(pnode)) = self.nodes.get_mut(p) {
+                        pnode.next = next;
+                    }
+                }
+                None => self.head = next,
+            }
+            match next {
+                Some(n) => {
+                    if let Some(Some(nnode)) = self.nodes.get_mut(n) {
+                        nnode.prev = prev;
+                    }
+                }
+                None => self.tail = prev,
+            }
+        }
+        fn link_tail(&mut self, slot: usize) {
+            let old_tail = self.tail;
+            if let Some(Some(node)) = self.nodes.get_mut(slot) {
+                node.prev = old_tail;
+                node.next = None;
+            }
+            match old_tail {
+                Some(t) => {
+                    if let Some(Some(tnode)) = self.nodes.get_mut(t) {
+                        tnode.next = Some(slot);
+                    }
+                }
+                None => self.head = Some(slot),
+            }
+            self.tail = Some(slot);
+        }
+        fn remove_slot(&mut self, slot: usize) -> Option<SharedOriginKey> {
+            self.unlink_slot(slot);
+            let node = self.nodes.get_mut(slot)?.take()?;
+            self.free_slots.push(slot);
+            Some(node.key)
+        }
+        fn remove_origin_slot(&mut self, origin: &OriginKey) {
+            if let Some(slot) = self.origins.remove(origin) {
+                let _ = self.remove_slot(slot);
+            }
+        }
+        /// Evicts the least-recently-updated origin in O(1) list time with zero key clones.
+        fn evict_one_origin(&mut self) {
+            let Some(oldest_slot) = self.head else {
+                return;
+            };
+            if let Some(key) = self.remove_slot(oldest_slot) {
+                self.origins.remove(&key);
             }
         }
         /// Parses a raw `Alt-Svc` header value and ingests it for `origin` at monotonic timestamp `now_secs`.
@@ -545,7 +750,7 @@ mod cache {
         /// Otherwise replaces the origin's alternatives per RFC 7838 §3.1.
         pub fn ingest(&mut self, origin: &OriginKey, alt_svc: AltSvc<'_>, now_secs: u64) {
             if alt_svc.is_clear() || self.config.max_origins == 0 || self.config.max_alternatives_per_origin == 0 {
-                self.origins.remove(origin);
+                self.remove_origin_slot(origin);
                 return;
             }
             let mut entries = Vec::new();
@@ -560,34 +765,65 @@ mod cache {
                 entries.push(CachedAltSvc { protocol_id: Box::from(item.protocol_id), host: item.host.map(to_ascii_lower_box), port: item.port, expires_at: now_secs.saturating_add(ma), persist: item.persist });
             }
             if entries.is_empty() {
-                self.origins.remove(origin);
+                self.remove_origin_slot(origin);
                 return;
             }
-            if !self.origins.contains_key(origin) && self.origins.len() >= self.config.max_origins {
-                self.evict_one_origin(now_secs);
+            if let Some(&slot) = self.origins.get(origin) {
+                if let Some(Some(node)) = self.nodes.get_mut(slot) {
+                    node.alternatives = entries;
+                }
+                self.unlink_slot(slot);
+                self.link_tail(slot);
+                return;
             }
-            let seq = self.next_seq;
-            self.next_seq = self.next_seq.wrapping_add(1);
-            self.origins.insert(origin.clone(), OriginEntry { alternatives: entries, updated_seq: seq });
+            if self.origins.len() >= self.config.max_origins {
+                self.evict_one_origin();
+            }
+            let shared_key = SharedOriginKey(Arc::new(origin.clone()));
+            let node = OriginNode { key: shared_key.clone(), alternatives: entries, prev: None, next: None };
+            let slot = if let Some(free) = self.free_slots.pop() {
+                if let Some(cell) = self.nodes.get_mut(free) {
+                    *cell = Some(node);
+                }
+                free
+            } else {
+                let idx = self.nodes.len();
+                self.nodes.push(Some(node));
+                idx
+            };
+            self.link_tail(slot);
+            self.origins.insert(shared_key, slot);
         }
         /// Returns all non-expired, non-broken cached alternatives for `origin` at `now_secs`.
         pub fn lookup(&self, origin: &OriginKey, now_secs: u64) -> Vec<&CachedAltSvc> {
-            let Some(entry) = self.origins.get(origin) else {
+            self.lookup_ref(origin.as_ref_key(), now_secs)
+        }
+        /// Zero-allocation-key variant of [`Self::lookup`] accepting a borrowed [`OriginKeyRef`].
+        pub fn lookup_ref(&self, origin: OriginKeyRef<'_>, now_secs: u64) -> Vec<&CachedAltSvc> {
+            let Some(&slot) = self.origins.get(&origin as &dyn OriginKeyLike) else {
                 return Vec::new();
             };
-            entry.alternatives.iter().filter(|alt| !alt.is_expired(now_secs) && !self.is_alt_broken_at(origin, alt, now_secs)).collect()
+            let Some(node) = self.nodes.get(slot).and_then(Option::as_ref) else {
+                return Vec::new();
+            };
+            node.alternatives.iter().filter(|alt| !alt.is_expired(now_secs) && !self.is_alt_broken_at_ref(origin, alt, now_secs)).collect()
         }
         /// Selects the best non-expired, non-broken alternative for `origin` at `now_secs`.
         ///
         /// If `preferred_protocols` is non-empty, returns the first matching alternative in
         /// `preferred_protocols` preference order; otherwise returns the first healthy alternative.
         pub fn best_alternative(&self, origin: &OriginKey, preferred_protocols: &[&[u8]], now_secs: u64) -> Option<&CachedAltSvc> {
-            let entry = self.origins.get(origin)?;
+            self.best_alternative_ref(origin.as_ref_key(), preferred_protocols, now_secs)
+        }
+        /// Zero-allocation-key variant of [`Self::best_alternative`] accepting a borrowed [`OriginKeyRef`].
+        pub fn best_alternative_ref(&self, origin: OriginKeyRef<'_>, preferred_protocols: &[&[u8]], now_secs: u64) -> Option<&CachedAltSvc> {
+            let &slot = self.origins.get(&origin as &dyn OriginKeyLike)?;
+            let node = self.nodes.get(slot)?.as_ref()?;
             if preferred_protocols.is_empty() {
-                return entry.alternatives.iter().find(|alt| !alt.is_expired(now_secs) && !self.is_alt_broken_at(origin, alt, now_secs));
+                return node.alternatives.iter().find(|alt| !alt.is_expired(now_secs) && !self.is_alt_broken_at_ref(origin, alt, now_secs));
             }
             for &proto in preferred_protocols {
-                if let Some(found) = entry.alternatives.iter().find(|alt| alt.protocol_id.as_ref() == proto && !alt.is_expired(now_secs) && !self.is_alt_broken_at(origin, alt, now_secs)) {
+                if let Some(found) = node.alternatives.iter().find(|alt| alt.protocol_id.as_ref() == proto && !alt.is_expired(now_secs) && !self.is_alt_broken_at_ref(origin, alt, now_secs)) {
                     return Some(found);
                 }
             }
@@ -607,7 +843,7 @@ mod cache {
         /// applying exponential backoff cooldown. Returns the monotonic timestamp until which it is cooled down.
         pub fn mark_broken(&mut self, origin: &OriginKey, protocol_id: &[u8], host: Option<&[u8]>, port: u16, now_secs: u64) -> u64 {
             let eff_host = host.unwrap_or(origin.host());
-            let key_ref = BrokenKeyRef { origin, protocol_id, host: eff_host, port };
+            let key_ref = BrokenKeyRef { origin: origin.as_ref_key(), protocol_id, host: eff_host, port };
             Self::bump_broken(
                 &mut self.broken_alts,
                 &key_ref as &dyn BrokenKeyLike,
@@ -619,13 +855,13 @@ mod cache {
         /// Marks a specific alternative for `origin` as healthy, clearing any broken backoff state.
         pub fn mark_healthy(&mut self, origin: &OriginKey, protocol_id: &[u8], host: Option<&[u8]>, port: u16) {
             if !self.broken_alts.is_empty() {
-                let key = BrokenKeyRef { origin, protocol_id, host: host.unwrap_or(origin.host()), port };
+                let key = BrokenKeyRef { origin: origin.as_ref_key(), protocol_id, host: host.unwrap_or(origin.host()), port };
                 self.broken_alts.remove(&key as &dyn BrokenKeyLike);
             }
         }
         /// Returns `true` if the specific alternative `(protocol_id, host, port)` is currently in broken cooldown.
         pub fn is_broken(&self, origin: &OriginKey, protocol_id: &[u8], host: Option<&[u8]>, port: u16, now_secs: u64) -> bool {
-            self.is_broken_key(origin, protocol_id, host.unwrap_or(origin.host()), port, now_secs)
+            self.is_broken_key_ref(origin.as_ref_key(), protocol_id, host.unwrap_or(origin.host()), port, now_secs)
         }
         /// Marks HTTP/3 as broken for `origin` at `now_secs` with exponential backoff cooldown,
         /// causing all `h3` / `h3-*` alternatives for `origin` to be skipped until cooldown expires.
@@ -638,15 +874,25 @@ mod cache {
         }
         /// Returns `true` if HTTP/3 is currently in broken cooldown for `origin` at `now_secs`.
         pub fn is_h3_broken(&self, origin: &OriginKey, now_secs: u64) -> bool {
-            self.broken_h3_origins.get(origin).is_some_and(|st| now_secs < st.broken_until)
+            self.is_h3_broken_ref(origin.as_ref_key(), now_secs)
         }
         /// Handles a client network change per RFC 7838 §3.1: removes all cached alternatives where
         /// `persist == false`, retaining only `persist=1` entries, and clears transient broken cooldowns.
         pub fn on_network_change(&mut self) {
-            self.origins.retain(|_, entry| {
-                entry.alternatives.retain(|alt| alt.persist);
-                !entry.alternatives.is_empty()
-            });
+            let mut cur = self.head;
+            while let Some(slot) = cur {
+                let (next, empty) = match self.nodes.get_mut(slot).and_then(Option::as_mut) {
+                    Some(node) => {
+                        node.alternatives.retain(|alt| alt.persist);
+                        (node.next, node.alternatives.is_empty())
+                    }
+                    None => (None, false),
+                };
+                if empty && let Some(key) = self.remove_slot(slot) {
+                    self.origins.remove(&key);
+                }
+                cur = next;
+            }
             self.broken_alts.clear();
             self.broken_h3_origins.clear();
         }
@@ -655,29 +901,43 @@ mod cache {
         /// Returns the number of expired alternative entries removed.
         pub fn prune_expired(&mut self, now_secs: u64) -> usize {
             let mut removed = 0usize;
-            self.origins.retain(|_, entry| {
-                let before = entry.alternatives.len();
-                entry.alternatives.retain(|alt| !alt.is_expired(now_secs));
-                removed += before - entry.alternatives.len();
-                !entry.alternatives.is_empty()
-            });
+            let mut cur = self.head;
+            while let Some(slot) = cur {
+                let (next, empty) = match self.nodes.get_mut(slot).and_then(Option::as_mut) {
+                    Some(node) => {
+                        let before = node.alternatives.len();
+                        node.alternatives.retain(|alt| !alt.is_expired(now_secs));
+                        removed += before - node.alternatives.len();
+                        (node.next, node.alternatives.is_empty())
+                    }
+                    None => (None, false),
+                };
+                if empty && let Some(key) = self.remove_slot(slot) {
+                    self.origins.remove(&key);
+                }
+                cur = next;
+            }
             self.broken_alts.retain(|_, st| now_secs < st.broken_until);
             self.broken_h3_origins.retain(|_, st| now_secs < st.broken_until);
             removed
         }
         /// Clears all cached alternatives and broken state for `origin`.
         pub fn clear_origin(&mut self, origin: &OriginKey) {
-            self.origins.remove(origin);
+            self.remove_origin_slot(origin);
             self.broken_h3_origins.remove(origin);
             self.broken_alts.retain(|k, _| &k.origin != origin);
         }
         /// Clears all cached alternatives and broken state across all origins.
         pub fn clear(&mut self) {
             self.origins.clear();
+            self.nodes.clear();
+            self.free_slots.clear();
+            self.head = None;
+            self.tail = None;
             self.broken_alts.clear();
             self.broken_h3_origins.clear();
         }
     }
 }
 #[cfg(feature = "alloc")]
-pub use cache::{AltSvcCache, AltSvcCacheConfig, CachedAltSvc, OriginKey};
+pub use cache::{AltSvcCache, AltSvcCacheConfig, CachedAltSvc, OriginKey, OriginKeyRef};

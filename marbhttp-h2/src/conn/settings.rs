@@ -122,6 +122,9 @@ pub(crate) fn collect_local_settings(config: &super::H2Config, out: &mut [Settin
             push(id, 1);
         }
     }
+    if config.wt_max_sessions > 0 {
+        push(SettingId::WtMaxSessions, config.wt_max_sessions);
+    }
     n
 }
 
@@ -207,7 +210,23 @@ impl H2Connection {
             return Ok(w);
         }
         let mut local = [Setting { id: SettingId::HeaderTableSize, value: 0 }; MAX_LOCAL_SETTINGS_COUNT];
-        let n = collect_local_settings(&self.config, &mut local);
+        let mut n = collect_local_settings(&self.config, &mut local);
+        if self.config.wt_max_sessions > 0
+            && let Some(loc) = self.cold.as_deref().and_then(|c| c.local_wt_settings)
+        {
+            for (id, val) in [
+                (SettingId::WtInitialMaxData, loc.initial_max_data),
+                (SettingId::WtInitialMaxStreamDataUni, loc.initial_max_stream_data_uni),
+                (SettingId::WtInitialMaxStreamDataBidi, loc.initial_max_stream_data_bidi),
+                (SettingId::WtInitialMaxStreamsUni, loc.initial_max_streams_uni),
+                (SettingId::WtInitialMaxStreamsBidi, loc.initial_max_streams_bidi),
+            ] {
+                if let Some(v) = val {
+                    local[n] = Setting { id, value: v };
+                    n += 1;
+                }
+            }
+        }
         let total = n.checked_add(extensions.len()).ok_or(H2Error::ControlFrameLimitExceeded)?;
         ensure!(total <= max_entries, H2Error::ControlFrameLimitExceeded);
         ensure!(total.checked_mul(6).is_some_and(|l| l <= self.effective_max_send_frame_size() as usize), H2Error::FrameSizeError);
@@ -397,6 +416,7 @@ impl H2Connection {
             ..RemoteSettingsState::default_initial()
         };
         let mut ext = SmallBuf::<(u16, u32), DEFAULT_MAX_SETTINGS_ENTRIES>::new((0, 0));
+        let mut wt_buf = SmallBuf::<(SettingId, u32), 8>::new((SettingId::WtMaxSessions, 0));
         for c in payload.as_chunks::<6>().0 {
             let s = Setting::from_bytes(c);
             if let Err(e) = s.validate() {
@@ -405,6 +425,18 @@ impl H2Connection {
             }
             if let SettingId::Unknown(id) = s.id {
                 ext.push((id, s.value));
+                continue;
+            }
+            if matches!(
+                s.id,
+                SettingId::WtMaxSessions
+                    | SettingId::WtInitialMaxData
+                    | SettingId::WtInitialMaxStreamDataUni
+                    | SettingId::WtInitialMaxStreamDataBidi
+                    | SettingId::WtInitialMaxStreamsUni
+                    | SettingId::WtInitialMaxStreamsBidi
+            ) {
+                wt_buf.push((s.id, s.value));
                 continue;
             }
             st.apply_setting(s, eff_enc_hts, is_client)?;
@@ -420,6 +452,10 @@ impl H2Connection {
         if !ext.is_empty() {
             let c = self.cold_mut();
             ext.for_each(|(id, val)| c.record_remote_ext_setting(id, val));
+        }
+        if !wt_buf.is_empty() {
+            let c = self.cold_mut();
+            wt_buf.for_each(|(id, val)| c.record_remote_wt_setting(id, val));
         }
         if seen_iws && final_delta != 0 && !self.streams.is_empty() {
             let (cap, seed) = (self.streams.len().saturating_mul(2).max(256), self.stream_hash_seed());

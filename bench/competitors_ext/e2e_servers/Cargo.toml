@@ -9,11 +9,11 @@ edition = "2024"
 default = []
 axum = ["dep:axum", "dep:tokio"]
 xitca-web = ["dep:xitca-web"]
-pingora = ["dep:pingora-core", "dep:http", "dep:async-trait"]
+pingora = ["dep:pingora-core", "dep:http", "dep:async-trait", "dep:tokio"]
 
 [dependencies]
 axum = { version = "0.8", optional = true }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync"], optional = true }
 xitca-web = { version = "0.7", optional = true }
 pingora-core = { version = "0.9", optional = true }
 http = { version = "1", optional = true }

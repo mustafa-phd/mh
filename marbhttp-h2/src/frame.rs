@@ -62,12 +62,18 @@ doc_struct! {
 pub type StreamPriority = ExtensiblePriority;
 
 wire_enum! {
-    /// HTTP/2 `SETTINGS` parameter identifiers (RFC 9113 §6.5.2, RFC 8441 §3, RFC 9218 §5).
+    /// HTTP/2 `SETTINGS` parameter identifiers (RFC 9113 §6.5.2, RFC 8441 §3, RFC 9218 §5, draft-ietf-webtrans-http2).
     pub enum SettingId(u16, from_u16, as_u16, "Unknown extension setting identifier (ignored per RFC 9113 §6.5.2).") {
         HeaderTableSize = 0x1, "`0x1`: `SETTINGS_HEADER_TABLE_SIZE`."; EnablePush = 0x2, "`0x2`: `SETTINGS_ENABLE_PUSH`.";
         MaxConcurrentStreams = 0x3, "`0x3`: `SETTINGS_MAX_CONCURRENT_STREAMS`."; InitialWindowSize = 0x4, "`0x4`: `SETTINGS_INITIAL_WINDOW_SIZE`.";
         MaxFrameSize = 0x5, "`0x5`: `SETTINGS_MAX_FRAME_SIZE`."; MaxHeaderListSize = 0x6, "`0x6`: `SETTINGS_MAX_HEADER_LIST_SIZE`.";
         EnableConnectProtocol = 0x8, "`0x8`: `SETTINGS_ENABLE_CONNECT_PROTOCOL` (RFC 8441)."; NoRfc7540Priorities = 0x9, "`0x9`: `SETTINGS_NO_RFC7540_PRIORITIES` (RFC 9218).";
+        WtMaxSessions = 0x2b60, "`0x2b60`: `SETTINGS_WT_MAX_SESSIONS` (draft-ietf-webtrans-http2).";
+        WtInitialMaxData = 0x2b61, "`0x2b61`: `SETTINGS_WT_INITIAL_MAX_DATA` (draft-ietf-webtrans-http2).";
+        WtInitialMaxStreamDataUni = 0x2b62, "`0x2b62`: `SETTINGS_WT_INITIAL_MAX_STREAM_DATA_UNI` (draft-ietf-webtrans-http2).";
+        WtInitialMaxStreamDataBidi = 0x2b63, "`0x2b63`: `SETTINGS_WT_INITIAL_MAX_STREAM_DATA_BIDI` (draft-ietf-webtrans-http2).";
+        WtInitialMaxStreamsUni = 0x2b64, "`0x2b64`: `SETTINGS_WT_INITIAL_MAX_STREAMS_UNI` (draft-ietf-webtrans-http2).";
+        WtInitialMaxStreamsBidi = 0x2b65, "`0x2b65`: `SETTINGS_WT_INITIAL_MAX_STREAMS_BIDI` (draft-ietf-webtrans-http2).";
     }
 }
 doc_struct! {
@@ -747,6 +753,18 @@ pub struct FrameSegments<'a> {
 }
 
 impl<'a> FrameSegments<'a> {
+    /// Returns an empty [`FrameSegments`] carrying zero wire bytes (used for zero-window backpressure in [`crate::H2Connection::send_data_segments_partial`]).
+    #[inline(always)]
+    pub const fn empty() -> Self {
+        Self { header_and_prefix: [0u8; 18], header_len: 0, payload: &[], pad_len: 0 }
+    }
+
+    /// Returns `true` if this [`FrameSegments`] contains no wire bytes (e.g. from [`Self::empty`]).
+    #[inline(always)]
+    pub const fn is_empty(&self) -> bool {
+        self.wire_len() == 0
+    }
+
     #[inline]
     fn build(frame_type: FrameType, flags: u8, stream_id: u32, prefix: &[u8], payload: &'a [u8], pad_len: u8) -> Result<Self, H2Error> {
         let (header_and_prefix, header_len) = build_padded_header(frame_type, flags, stream_id, prefix, payload.len(), pad_len)?;
@@ -783,12 +801,15 @@ impl<'a> FrameSegments<'a> {
         #[inline(always)] padding_segment(&self) -> &'static [u8] => &ZERO_PAD[..self.pad_len as usize], "Returns the trailing zero-padding slice (empty when `pad_len == 0`).";
     }
 
-    /// Returns up to 3 non-empty wire segments and the active segment count (`1..=3`) for `#![no_std]` vectored output.
+    /// Returns up to 3 non-empty wire segments and the active segment count (`0..=3`) for `#![no_std]` vectored output.
     #[inline]
     pub fn as_slices(&self) -> ([&[u8]; 3], usize) {
         let mut out: [&[u8]; 3] = [&[]; 3];
-        out[0] = self.header_segment();
-        let mut count = 1usize;
+        let mut count = 0usize;
+        if self.header_len > 0 {
+            out[count] = self.header_segment();
+            count += 1;
+        }
         if !self.payload.is_empty() {
             out[count] = self.payload;
             count += 1;
@@ -821,7 +842,7 @@ impl<'a> FrameSegments<'a> {
         })
     }
 
-    /// Returns up to 3 [`std::io::IoSlice`] entries and the active count (`1..=3`) for scatter-gather writes.
+    /// Returns up to 3 [`std::io::IoSlice`] entries and the active count (`0..=3`) for scatter-gather writes.
     #[cfg(feature = "std")]
     #[inline]
     pub fn as_io_slices(&self) -> ([std::io::IoSlice<'_>; 3], usize) {

@@ -245,7 +245,7 @@ pub mod validate {
         policy.evaluate(&req)
     }
 }
-pub use conn::{ActiveStreams, FeedError, FeedOutcome, H2Config, H2Connection, H2ConnectionStats, H2Event, H2PaddingPolicy, H2Role, PriorityScheduler, RemoteExtensionSettings, StreamState};
+pub use conn::{ActiveStreams, BatchFeedError, FeedError, FeedOutcome, H2Config, H2Connection, H2ConnectionStats, H2Event, H2PaddingPolicy, H2Role, PriorityScheduler, RemoteExtensionSettings, StreamState};
 pub use error::{ErrorCode, ErrorScope, H2Error, StreamErrorContext};
 pub use frame::{
     decode_capsule, decode_frames_batch, encode_capsule, encode_data_segments, encode_frame, encode_frames_batch, encode_headers_segments, encode_settings, parse_frame, verify_preface, write_client_preface, Capsule,

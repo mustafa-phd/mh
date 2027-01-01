@@ -779,6 +779,8 @@ impl H2Connection {
         let (max_f, padded) = (self.effective_max_send_frame_size() as usize, self.config.outbound_padding != H2PaddingPolicy::Disabled);
         let avail_win = if padded { self.conn_send_window.min(self.streams.get_slot(slot).send_window).max(0) as usize } else { 0 };
         let saved_rng = if padded { self.cold.as_deref().map(|c| c.padding_rng_state) } else { None };
+        let est = total.max(1).div_ceil(max_f).saturating_mul(FRAME_HEADER_LEN).saturating_add(total);
+        out.reserve(est);
         let mut total_flow_len = 0usize;
         let write_res = write_atomic(out, |out| -> Result<(), H2Error> {
             let (mut ci, mut off, mut rem_payload, mut rem_win) = (0usize, 0usize, total, avail_win);
@@ -845,6 +847,81 @@ impl H2Connection {
         self.send_data_slices_partial_dyn(stream_id, chunks, total, end_stream, &mut as_dyn_sink(out))
     }
 
+    fn push_vectored_data_segments<'a>(&mut self, stream_id: u32, slot: u32, chunks: &[&'a [u8]], to_send: usize, end_stream: bool, out: &mut Vec<FrameSegments<'a>>) -> Result<usize, H2Error> {
+        let (max_f, padded) = (self.effective_max_send_frame_size() as usize, self.config.outbound_padding != H2PaddingPolicy::Disabled);
+        let avail_win = self.conn_send_window.min(self.streams.get_slot(slot).send_window).max(0) as usize;
+        let (start_len, saved_rng, mut item_flow, mut item_wire) = (out.len(), if padded { self.cold.as_deref().map(|c| c.padding_rng_state) } else { None }, 0usize, 0usize);
+        let res: Result<(), H2Error> = (|| {
+            if to_send == 0 {
+                let pad_len = if padded { self.select_pad_len(0, max_f.min(avail_win)) } else { 0 };
+                let seg = encode_data_segments(stream_id, end_stream, &[], pad_len)?;
+                item_flow = if pad_len > 0 { 1 + pad_len as usize } else { 0 };
+                item_wire = seg.wire_len();
+                out.push(seg);
+                return Ok(());
+            }
+            out.reserve(chunks.len().max(to_send.div_ceil(max_f)));
+            let (mut rem_payload, mut rem_win) = (to_send, avail_win);
+            for &chunk in chunks {
+                if rem_payload == 0 {
+                    break;
+                }
+                if chunk.is_empty() {
+                    continue;
+                }
+                let mut slice = &chunk[..chunk.len().min(rem_payload)];
+                while !slice.is_empty() {
+                    let (part, rest) = slice.split_at(slice.len().min(max_f));
+                    let is_last = part.len() == rem_payload;
+                    let pad_len = if padded { self.select_pad_len(part.len(), (max_f - part.len()).min(rem_win.saturating_sub(rem_payload))) } else { 0 };
+                    let seg = encode_data_segments(stream_id, end_stream && is_last, part, pad_len)?;
+                    let flow = part.len() + if pad_len > 0 { 1 + pad_len as usize } else { 0 };
+                    item_flow += flow;
+                    item_wire += seg.wire_len();
+                    rem_payload -= part.len();
+                    rem_win = rem_win.saturating_sub(flow);
+                    out.push(seg);
+                    slice = rest;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = res {
+            out.truncate(start_len);
+            self.restore_padding_rng(saved_rng);
+            return Err(e);
+        }
+        self.finish_data_write(slot, item_flow, to_send, end_stream);
+        Ok(item_wire)
+    }
+
+    /// Zero-copy vectored `DATA` encoder for a disjoint slice chain `chunks`: appends [`FrameSegments`] borrowing each payload slice directly without copying payload bytes, respecting `max_frame_size`, send windows, and padding policy.
+    ///
+    /// Returns total wire bytes queued in `out`; on error, `out` is rolled back cleanly.
+    pub fn send_data_vectored_segments<'a>(&mut self, stream_id: u32, chunks: &[&'a [u8]], end_stream: bool, out: &mut Vec<FrameSegments<'a>>) -> Result<usize, H2Error> {
+        let total = Self::checked_chunks_len(chunks)?;
+        let slot = self.check_send_data_slot(stream_id, total, end_stream)?;
+        self.push_vectored_data_segments(stream_id, slot, chunks, total, end_stream, out)
+    }
+
+    /// Zero-copy partial vectored `DATA` encoder for a disjoint slice chain `chunks`: appends [`FrameSegments`] for as many payload bytes as fit in available send windows without copying payload bytes, setting `END_STREAM` only when all payload bytes are sent and returning `(payload_bytes_sent, wire_bytes_queued)`.
+    pub fn send_data_vectored_segments_partial<'a>(&mut self, stream_id: u32, chunks: &[&'a [u8]], end_stream: bool, out: &mut Vec<FrameSegments<'a>>) -> Result<(usize, usize), H2Error> {
+        let total = Self::checked_chunks_len(chunks)?;
+        let slot = self.writable_stream_slot(stream_id, true)?;
+        let send_win = self.streams.get_slot(slot).send_window;
+        self.check_stream_out_body(slot, stream_id, total, end_stream)?;
+        if total == 0 {
+            return self.push_vectored_data_segments(stream_id, slot, &[], 0, end_stream, out).map(|w| (0, w));
+        }
+        let avail = self.conn_send_window.min(send_win).max(0) as usize;
+        if avail == 0 {
+            return Ok((0, 0));
+        }
+        let send_len = total.min(avail);
+        let wire = self.push_vectored_data_segments(stream_id, slot, chunks, send_len, end_stream && send_len == total, out)?;
+        Ok((send_len, wire))
+    }
+
     #[inline]
     fn finish_data_segments<'a>(&mut self, stream_id: u32, slot: u32, data: &'a [u8], end_stream: bool, max_f: usize, avail_win: usize) -> Result<FrameSegments<'a>, H2Error> {
         let pad_len = if self.config.outbound_padding != H2PaddingPolicy::Disabled { self.select_pad_len(data.len(), (max_f - data.len()).min(avail_win.saturating_sub(data.len()))) } else { 0 };
@@ -866,14 +943,21 @@ impl H2Connection {
     }
 
     /// Encodes up to one zero-copy vectored `DATA` frame as [`FrameSegments`] within the peer's `max_frame_size` and available send windows, returning `(segments, payload_bytes_sent)`.
+    ///
+    /// When `data` is non-empty and the available send window is zero, returns `Ok((FrameSegments::empty(), 0))` (matching [`Self::send_data_partial`]) so callers can handle zero-window backpressure without erroring.
     pub fn send_data_segments_partial<'a>(&mut self, stream_id: u32, data: &'a [u8], end_stream: bool) -> Result<(FrameSegments<'a>, usize), H2Error> {
         let slot = self.writable_stream_slot(stream_id, true)?;
         let max_f = self.effective_max_send_frame_size() as usize;
         let avail_win = self.conn_send_window.min(self.streams.get_slot(slot).send_window).max(0) as usize;
+        self.check_stream_out_body(slot, stream_id, data.len(), end_stream)?;
+        if data.is_empty() {
+            return Ok((self.finish_data_segments(stream_id, slot, &[], end_stream, max_f, avail_win)?, 0));
+        }
+        if avail_win == 0 {
+            return Ok((FrameSegments::empty(), 0));
+        }
         let send_len = data.len().min(max_f).min(avail_win);
         let actual_end = end_stream && send_len == data.len();
-        self.check_stream_out_body(slot, stream_id, send_len, actual_end)?;
-        ensure!(send_len > 0 || actual_end, H2Error::FlowControlError);
         Ok((self.finish_data_segments(stream_id, slot, &data[..send_len], actual_end, max_f, avail_win)?, send_len))
     }
 
@@ -934,5 +1018,55 @@ impl H2Connection {
         let total = hdr_len.checked_add(payload.len()).ok_or(H2Error::CapsuleError)?;
         let slot = self.check_send_data_slot(stream_id, total, end_stream)?;
         self.write_data_parts(stream_id, slot, &hdr[..hdr_len], payload, end_stream, out)
+    }
+
+    /// Encodes a client WebTransport-over-HTTP/2 Extended `CONNECT` request (`:protocol = webtransport`, `:scheme` in `https`/`http`) into `out`, returning the allocated stream ID.
+    ///
+    /// Requires client role and negotiated WebTransport settings ([`Self::webtransport_negotiated`]).
+    #[inline(always)]
+    pub fn send_webtransport_request(&mut self, scheme: &[u8], authority: &[u8], path: &[u8], extra_headers: &[(&[u8], &[u8])], out: &mut (impl ByteSink + ?Sized)) -> Result<u32, H2Error> {
+        self.send_webtransport_request_dyn(scheme, authority, path, extra_headers, &mut as_dyn_sink(out))
+    }
+    #[inline(never)]
+    fn send_webtransport_request_dyn(&mut self, scheme: &[u8], authority: &[u8], path: &[u8], extra_headers: &[(&[u8], &[u8])], out: &mut dyn ByteSink) -> Result<u32, H2Error> {
+        ensure!(self.config.role == H2Role::Client && self.webtransport_negotiated(), H2Error::ProtocolError);
+        ensure!(matches!(scheme, b"https" | b"http"), H2Error::InvalidPseudoHeader);
+        let mut hdrs = Vec::with_capacity(5 + extra_headers.len());
+        hdrs.extend_from_slice(&[(b":method".as_slice(), b"CONNECT".as_slice()), (b":protocol", crate::webtransport::PROTOCOL_WEBTRANSPORT), (b":scheme", scheme), (b":authority", authority), (b":path", path)]);
+        hdrs.extend_from_slice(extra_headers);
+        self.send_request_inner(false, out, OutboundHeaders::Pairs(&hdrs))
+    }
+
+    /// Encodes a server `200` response accepting a WebTransport-over-HTTP/2 Extended `CONNECT` request on `stream_id` into `out`.
+    ///
+    /// Requires server role, negotiated WebTransport settings ([`Self::webtransport_negotiated`]), and an active Extended CONNECT `stream_id`.
+    #[inline(always)]
+    pub fn accept_webtransport_request(&mut self, stream_id: u32, extra_headers: &[(&[u8], &[u8])], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+        self.accept_webtransport_request_dyn(stream_id, extra_headers, &mut as_dyn_sink(out))
+    }
+    #[inline(never)]
+    fn accept_webtransport_request_dyn(&mut self, stream_id: u32, extra_headers: &[(&[u8], &[u8])], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
+        ensure!(self.config.role == H2Role::Server && self.webtransport_negotiated() && self.is_extended_connect_stream(stream_id), H2Error::ProtocolError);
+        if extra_headers.is_empty() {
+            return self.send_response_inner(stream_id, false, out, OutboundHeaders::Pairs(&[(b":status", b"200")]));
+        }
+        let mut hdrs = Vec::with_capacity(1 + extra_headers.len());
+        hdrs.push((b":status".as_slice(), b"200".as_slice()));
+        hdrs.extend_from_slice(extra_headers);
+        self.send_response_inner(stream_id, false, out, OutboundHeaders::Pairs(&hdrs))
+    }
+
+    /// Encodes a WebTransport-over-HTTP/2 [`crate::webtransport::WtCapsule`] as `DATA` frame(s) on an active Extended CONNECT `stream_id`.
+    #[inline(always)]
+    pub fn send_wt_capsule(&mut self, stream_id: u32, capsule: &crate::webtransport::WtCapsule<'_>, end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+        self.send_wt_capsule_dyn(stream_id, capsule, end_stream, &mut as_dyn_sink(out))
+    }
+    #[inline(never)]
+    fn send_wt_capsule_dyn(&mut self, stream_id: u32, capsule: &crate::webtransport::WtCapsule<'_>, end_stream: bool, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
+        ensure!(self.is_extended_connect_stream(stream_id), H2Error::CapsuleError);
+        let mut buf = Vec::new();
+        crate::webtransport::encode_wt_capsule(capsule, &mut buf)?;
+        let slot = self.check_send_data_slot(stream_id, buf.len(), end_stream)?;
+        self.write_data_parts(stream_id, slot, &buf, &[], end_stream, out)
     }
 }

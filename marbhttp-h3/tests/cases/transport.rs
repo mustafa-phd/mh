@@ -3130,3 +3130,180 @@ fn p1_gso_lifecycle_and_coalesced_hardening() {
     assert!(it.next().unwrap().is_ok());
     assert!(it.next().unwrap().is_err());
 }
+
+#[test]
+fn wave112b_vectored_zero_copy_sends_large_datagram_and_masque_driver() {
+    use marbhttp_h3::masque::{AssignedAddress, IpAddressRange, IpCapsule, RequestedAddress};
+    use std::net::{IpAddr, Ipv4Addr};
+
+    struct VectoredMock {
+        inner: MockTransport,
+        vectored_calls: usize,
+        vectored_slice_counts: Vec<usize>,
+        max_chunk: Option<usize>,
+    }
+    impl VectoredMock {
+        fn new() -> Self {
+            Self { inner: MockTransport::default(), vectored_calls: 0, vectored_slice_counts: Vec::new(), max_chunk: None }
+        }
+    }
+    impl QuicTransport for VectoredMock {
+        type Error = MockErr;
+        fn send_bidi_stream(&mut self, stream_id: u64, data: &[u8], fin: bool) -> Result<usize, Self::Error> {
+            self.inner.send_bidi_stream(stream_id, data, fin)
+        }
+        fn send_stream_vectored(&mut self, stream_id: u64, is_uni: bool, slices: &[&[u8]], fin: bool) -> Result<usize, Self::Error> {
+            self.vectored_calls += 1;
+            self.vectored_slice_counts.push(slices.iter().filter(|s| !s.is_empty()).count());
+            let total: usize = slices.iter().map(|s| s.len()).sum();
+            let limit = self.max_chunk.map_or(total, |m| m.min(total));
+            let mut flat = Vec::with_capacity(limit);
+            let mut rem = limit;
+            for s in slices {
+                if rem == 0 {
+                    break;
+                }
+                let take = s.len().min(rem);
+                flat.extend_from_slice(&s[..take]);
+                rem -= take;
+            }
+            let send_fin = fin && limit == total;
+            if is_uni {
+                self.inner.send_uni_stream_fin(stream_id, &flat, send_fin)
+            } else {
+                self.inner.send_bidi_stream(stream_id, &flat, send_fin)
+            }
+        }
+        fn send_uni_stream(&mut self, stream_id: u64, data: &[u8]) -> Result<usize, Self::Error> {
+            self.inner.send_uni_stream(stream_id, data)
+        }
+        fn reset_stream(&mut self, stream_id: u64, error_code: H3ErrorCode) -> Result<(), Self::Error> {
+            self.inner.reset_stream(stream_id, error_code)
+        }
+        fn stop_sending(&mut self, stream_id: u64, error_code: H3ErrorCode) -> Result<(), Self::Error> {
+            self.inner.stop_sending(stream_id, error_code)
+        }
+        fn close_connection(&mut self, error_code: H3ErrorCode, reason: &[u8]) -> Result<(), Self::Error> {
+            self.inner.close_connection(error_code, reason)
+        }
+        fn max_datagram_size(&self) -> Option<usize> {
+            Some(1200)
+        }
+        fn send_datagram(&mut self, data: &[u8]) -> Result<usize, Self::Error> {
+            self.inner.send_datagram(data)
+        }
+        fn is_stream_error(&self, err: &Self::Error) -> bool {
+            self.inner.is_stream_error(err)
+        }
+    }
+
+    // 1. Cached headers + body uses send_stream_vectored with 3 non-empty slices (cached headers + DATA frame hdr + body) without copying body.
+    let cfg = H3Config::new().with_max_frame_payload_size(64).with_enable_connect_protocol(true).with_enable_h3_datagram(true);
+    let mut sdrv = H3TransportDriver::new(H3Connection::new_established(cfg));
+    let mut vm = VectoredMock::new();
+    let resp_hdrs: &[(&[u8], &[u8])] = &[(b":status", b"200"), (b"content-type", b"text/plain")];
+    sdrv.send_response(&mut vm, 0, resp_hdrs, Some(b"first-body"), true).unwrap();
+    vm.vectored_calls = 0;
+    vm.vectored_slice_counts.clear();
+    // Second identical response hits inline tx_hdr_cache -> vectored send!
+    sdrv.send_response(&mut vm, 4, resp_hdrs, Some(b"cached-body"), true).unwrap();
+    assert!(vm.vectored_calls >= 1);
+    assert!(vm.vectored_slice_counts.contains(&3), "expected 3 vectored slices (hdrs + DATA hdr + body), got {:?}", vm.vectored_slice_counts);
+
+    // 2. Multi-frame body (> max_frame_payload_size = 64) streams via send_stream_vectored with partial write recovery.
+    sdrv.send_response(&mut vm, 8, resp_hdrs, None, false).unwrap();
+    vm.vectored_calls = 0;
+    vm.max_chunk = Some(19);
+    let big_body = vec![0x5Au8; 160]; // 3 DATA frames: 64 + 64 + 32
+    sdrv.send_data(&mut vm, 8, &big_body, true).unwrap();
+    assert!(vm.vectored_calls >= 1);
+    vm.max_chunk = None;
+    flush_all(&mut sdrv, &mut vm.inner);
+    let (wire8, fin8) = bidi_stream(&vm.inner.bidi, 8);
+    assert!(fin8);
+    let (hdr0, hlen0) = H3FrameHeader::decode(&wire8).unwrap();
+    assert_eq!(hdr0.frame_type, H3FrameType::Headers);
+    let mut decoded_body = Vec::new();
+    let mut pos = hlen0 + hdr0.length as usize;
+    while pos < wire8.len() {
+        let (hdr, hlen) = H3FrameHeader::decode(&wire8[pos..]).unwrap();
+        assert_eq!(hdr.frame_type, H3FrameType::Data);
+        pos += hlen;
+        let end = pos + hdr.length as usize;
+        decoded_body.extend_from_slice(&wire8[pos..end]);
+        pos = end;
+    }
+    assert_eq!(decoded_body, big_body);
+
+    // 3. Large datagram (> 512 bytes) reuses scratch buffer and round-trips cleanly; RFC 9297 §2.1 unknown stream datagram silently drops.
+    let dg_cfg = H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true);
+    let mut p = DriverPair::new(dg_cfg);
+    let mut unknown_dg = Vec::new();
+    encode_h3_datagram(80, b"unknown-stream-dgram", &mut unknown_dg).unwrap();
+    let mut saw_dropped = false;
+    p.s.process_event(&mut p.st, TransportEvent::Datagram { data: &unknown_dg }, |ev, _| {
+        saw_dropped |= matches!(ev, H3Event::DatagramDropped { stream_id: 80 });
+    })
+    .unwrap();
+    assert!(saw_dropped, "RFC 9297 §2.1 datagram for unknown stream must emit DatagramDropped and not error");
+
+    // 4. MASQUE connect-udp & connect-ip helpers on H3TransportDriver.
+    p.c.open_connect_udp(&mut p.ct, 0, b"proxy.example", b"/.well-known/masque/udp/192.0.2.1/443/").unwrap();
+    let (udp_wire, _) = bidi_stream(&p.ct.bidi, 0);
+    let mut saw_udp = false;
+    p.s.process_event(&mut p.st, TransportEvent::BidiStreamData { stream_id: 0, data: &udp_wire, fin: false }, |ev, conn| {
+        if let H3Event::RequestHeaders { head, .. } = ev {
+            saw_udp = head.protocol(conn.header_scratch()) == Some(b"connect-udp".as_slice());
+        }
+    })
+    .unwrap();
+    assert!(saw_udp);
+    p.s.accept_masque_stream(&mut p.st, 0).unwrap();
+
+    // Large MASQUE datagram (> 512 bytes) exercises tx_dgram_buf scratch reuse.
+    let large_udp = vec![0x77u8; 700];
+    p.ct.max_dgram = Some(1200);
+    assert!(p.c.max_masque_datagram_payload_size(&p.ct, 0, 0).unwrap() >= 700);
+    p.c.send_masque_datagram(&mut p.ct, 0, 0, &large_udp).unwrap();
+    let sent_dg = p.ct.datagrams.pop().unwrap();
+    let mut got_masque = Vec::new();
+    p.s.process_event(&mut p.st, TransportEvent::Datagram { data: &sent_dg }, |ev, _| {
+        if let H3Event::Datagram { stream_id: 0, payload } = ev {
+            let (ctx, body) = marbhttp_h3::masque::decode_masque_datagram(payload).unwrap();
+            assert_eq!(ctx, 0);
+            got_masque.extend_from_slice(body);
+        }
+    })
+    .unwrap();
+    assert_eq!(got_masque, large_udp);
+
+    // MASQUE connect-ip capsules.
+    p.c.open_connect_ip(&mut p.ct, 4, b"proxy.example", b"/.well-known/masque/ip/*/*/").unwrap();
+    let (ip_wire, _) = bidi_stream(&p.ct.bidi, 4);
+    p.s.process_event(&mut p.st, TransportEvent::BidiStreamData { stream_id: 4, data: &ip_wire, fin: false }, |_, _| {}).unwrap();
+    p.s.accept_masque_stream(&mut p.st, 4).unwrap();
+    let (resp4_wire, _) = bidi_stream(&p.st.bidi, 4);
+    p.st.bidi.clear();
+    p.c.process_event(&mut p.ct, TransportEvent::BidiStreamData { stream_id: 4, data: &resp4_wire, fin: false }, |_, _| {}).unwrap();
+    p.c.send_masque_address_request(&mut p.ct, 4, &[RequestedAddress { request_id: 1, addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED), prefix_len: 0 }], false).unwrap();
+    p.s.send_masque_address_assign(&mut p.st, 4, &[AssignedAddress { request_id: 1, addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), prefix_len: 32 }], false).unwrap();
+    p.s.send_masque_route_advertisement(&mut p.st, 4, &[IpAddressRange { start: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), end: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 255)), ip_protocol: 0 }], true).unwrap();
+
+    let (srv_ip_wire, srv_fin) = bidi_stream(&p.st.bidi, 4);
+    assert!(srv_fin);
+    let mut cap_reader = CapsuleReader::new(4096);
+    let (mut got_assign, mut got_route) = (false, false);
+    p.c.process_event(&mut p.ct, TransportEvent::BidiStreamData { stream_id: 4, data: &srv_ip_wire, fin: true }, |ev, _| {
+        if let H3Event::Data { data, .. } = ev {
+            cap_reader
+                .feed(data, |cap| match marbhttp_h3::masque::decode_ip_capsule(cap).unwrap() {
+                    IpCapsule::AddressAssign(_) => got_assign = true,
+                    IpCapsule::RouteAdvertisement(_) => got_route = true,
+                    _ => {}
+                })
+                .unwrap();
+        }
+    })
+    .unwrap();
+    assert!(got_assign && got_route);
+}

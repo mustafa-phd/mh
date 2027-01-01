@@ -1,7 +1,7 @@
 //! Zero-DOM Python-compatible JSON writer (`indent=2, sort_keys=True` + trailing `\n`)
 //! and pooled flat-arena JSON parser/pretty-printer for `/post`, `/put`, `/patch`, `/delete`, `/anything`.
 
-use std::sync::Mutex;
+use std::cell::RefCell;
 
 /// Lookup table: `0` = safe printable ASCII that needs no JSON escaping (`0x20..=0x7f` excluding `"` and `\`),
 /// `1` = requires escaping (`< 0x20`, `"`, `\`, or non-ASCII `>= 0x80`).
@@ -65,13 +65,12 @@ fn find_next_escape(bytes: &[u8]) -> usize {
     len
 }
 
-/// Appends a JSON-escaped string (with surrounding `"..."`) directly to `out`.
+/// Appends JSON-escaped string contents (without surrounding quotes) directly to `out`.
 /// Uses SWAR 8-byte scanning + bulk `extend_from_slice` for safe ASCII runs.
 #[inline]
-pub fn write_json_str(out: &mut Vec<u8>, s: &str) {
+pub fn write_json_str_inner(out: &mut Vec<u8>, s: &str) {
     let bytes = s.as_bytes();
-    out.reserve(bytes.len() + 2);
-    out.push(b'"');
+    out.reserve(bytes.len());
     let mut start = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
@@ -139,6 +138,59 @@ pub fn write_json_str(out: &mut Vec<u8>, s: &str) {
     if start < bytes.len() {
         out.extend_from_slice(&bytes[start..]);
     }
+}
+
+/// Appends a JSON-escaped string (with surrounding `"..."`) directly to `out`.
+/// Uses SWAR 8-byte scanning + bulk `extend_from_slice` for safe ASCII runs.
+#[inline]
+pub fn write_json_str(out: &mut Vec<u8>, s: &str) {
+    out.reserve(s.len() + 2);
+    out.push(b'"');
+    write_json_str_inner(out, s);
+    out.push(b'"');
+}
+
+/// Appends JSON-escaped Latin-1 bytes (without surrounding quotes) directly to `out`,
+/// matching `write_json_str` on `decode_latin1(bytes)` with zero heap allocations.
+#[inline]
+pub fn write_json_latin1_inner(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.reserve(bytes.len());
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rel = find_next_escape(&bytes[i..]);
+        i += rel;
+        if i >= bytes.len() {
+            break;
+        }
+        if i > start {
+            out.extend_from_slice(&bytes[start..i]);
+        }
+        let b = bytes[i];
+        match b {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            0x08 => out.extend_from_slice(b"\\b"),
+            0x0c => out.extend_from_slice(b"\\f"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            _ => write_u4_escape(out, u16::from(b)),
+        }
+        i += 1;
+        start = i;
+    }
+    if start < bytes.len() {
+        out.extend_from_slice(&bytes[start..]);
+    }
+}
+
+/// Appends JSON-escaped Latin-1 bytes (with surrounding `"..."`) directly to `out`.
+#[inline]
+pub fn write_json_latin1_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.reserve(bytes.len() + 2);
+    out.push(b'"');
+    write_json_latin1_inner(out, bytes);
     out.push(b'"');
 }
 
@@ -175,7 +227,7 @@ fn write_comma_nl_indent(out: &mut Vec<u8>, depth: usize) {
 
 /// Appends `\n` followed by `2 * depth` ASCII spaces in a single slice copy for common depths.
 #[inline]
-fn write_nl_indent(out: &mut Vec<u8>, depth: usize) {
+pub(crate) fn write_nl_indent(out: &mut Vec<u8>, depth: usize) {
     let spaces = depth * 2;
     if spaces <= 32 {
         out.extend_from_slice(&NL_SPACES[..1 + spaces]);
@@ -187,7 +239,7 @@ fn write_nl_indent(out: &mut Vec<u8>, depth: usize) {
 
 /// Writes a JSON separator for either pretty (`Some(depth)`) or compact (`None`) formatting.
 #[inline]
-fn write_entry_sep(out: &mut Vec<u8>, idx: usize, depth: Option<usize>) {
+pub(crate) fn write_entry_sep(out: &mut Vec<u8>, idx: usize, depth: Option<usize>) {
     match depth {
         Some(d) if idx > 0 => write_comma_nl_indent(out, d),
         Some(d) => write_nl_indent(out, d),
@@ -364,16 +416,21 @@ impl JsonArena {
 
 const MAX_POOLED_ARENAS: usize = 4;
 const MAX_POOLED_ARENA_BYTES: usize = 512 * 1024;
-static JSON_ARENA_POOL: Mutex<Vec<JsonArena>> = Mutex::new(Vec::new());
+
+thread_local! {
+    static JSON_ARENA_POOL: RefCell<Vec<JsonArena>> = const { RefCell::new(Vec::new()) };
+}
 
 fn take_arena() -> JsonArena {
-    if let Ok(mut pool) = JSON_ARENA_POOL.lock()
-        && let Some(mut arena) = pool.pop()
-    {
-        arena.clear();
-        return arena;
-    }
-    JsonArena::new()
+    JSON_ARENA_POOL.with(|pool| {
+        if let Ok(mut pool) = pool.try_borrow_mut()
+            && let Some(mut arena) = pool.pop()
+        {
+            arena.clear();
+            return arena;
+        }
+        JsonArena::new()
+    })
 }
 
 fn return_arena(mut arena: JsonArena) {
@@ -381,16 +438,16 @@ fn return_arena(mut arena: JsonArena) {
     if arena.approx_bytes() > MAX_POOLED_ARENA_BYTES {
         return;
     }
-    let dropped = if let Ok(mut pool) = JSON_ARENA_POOL.lock() {
-        if pool.len() < MAX_POOLED_ARENAS {
+    let dropped = JSON_ARENA_POOL.with(|pool| {
+        if let Ok(mut pool) = pool.try_borrow_mut()
+            && pool.len() < MAX_POOLED_ARENAS
+        {
             pool.push(arena);
             None
         } else {
             Some(arena)
         }
-    } else {
-        Some(arena)
-    };
+    });
     drop(dropped);
 }
 
