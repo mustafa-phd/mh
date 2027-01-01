@@ -987,8 +987,7 @@ impl MultipartRuleMatcher for IndexedFieldRules<'_, '_> {
     }
     #[inline]
     fn match_escaped_long(&self, raw_name: &[u8], min_len: usize) -> Option<Option<u64>> {
-        let unescaped = unescape_param_vec(raw_name).ok()?;
-        (unescaped.len() > min_len).then(|| self.lookup_verified(&unescaped)).flatten()
+        match_escaped_long_slice(self.rules, raw_name, min_len, |u| self.lookup_verified(u))
     }
 }
 #[cfg(feature = "alloc")]
@@ -1248,18 +1247,19 @@ impl<P: MultipartPolicy> MultipartDecoder<P> {
         }
         self.step_inner::<MultipartFieldRules<'_>>(buf, None).map_err(|e| self.latch(e))
     }
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn take_or_build_rule_index(&mut self, rules: &[FieldRule<'_>], is_static_stored: bool, by_slice: bool) -> alloc::boxed::Box<RuleIndex> {
+        match self.rule_index.take() {
+            Some(idx) if if by_slice { !idx.is_static_stored && idx.matches_slice(rules) } else { idx.matches_ptr_len(rules, is_static_stored) } => idx,
+            _ => alloc::boxed::Box::new(RuleIndex::build(rules, is_static_stored)),
+        }
+    }
     #[doc = "Starts a lifetime-bound streaming rule session borrowing `rules` immutably, building or reusing an O(1) index once on entry (under `alloc`)."]
     #[inline]
     pub fn rule_session<'r>(&mut self, rules: &'r MultipartFieldRules<'r>) -> MultipartRuleSession<'_, 'r, P> {
         #[cfg(feature = "alloc")]
-        let index = if !rules.indexed && rules.rules.len() > RULE_INDEX_THRESHOLD {
-            Some(match self.rule_index.take() {
-                Some(idx) if !idx.is_static_stored && idx.matches_slice(rules.rules) => idx,
-                _ => alloc::boxed::Box::new(RuleIndex::build(rules.rules, false)),
-            })
-        } else {
-            None
-        };
+        let index = (!rules.indexed && rules.rules.len() > RULE_INDEX_THRESHOLD).then(|| self.take_or_build_rule_index(rules.rules, false, true));
         MultipartRuleSession {
             decoder: self,
             rules,
@@ -1281,10 +1281,7 @@ impl<P: MultipartPolicy> MultipartDecoder<P> {
     #[cfg(feature = "alloc")]
     #[inline]
     fn step_indexed_rules<'a>(&mut self, buf: &'a [u8], rules: &[FieldRule<'_>], allowlist_only: bool, is_static_stored: bool) -> Result<MS<'a>, ME> {
-        let idx_box = match self.rule_index.take() {
-            Some(idx) if idx.matches_ptr_len(rules, is_static_stored) => idx,
-            _ => alloc::boxed::Box::new(RuleIndex::build(rules, is_static_stored)),
-        };
+        let idx_box = self.take_or_build_rule_index(rules, is_static_stored, false);
         let stale = core::cell::Cell::new(false);
         let res = {
             let matcher = IndexedFieldRules { rules, allowlist_only, index: &idx_box, stale: (!is_static_stored).then_some(&stale) };
@@ -1478,8 +1475,7 @@ impl<P: MultipartPolicy> MultipartDecoder<P> {
     #[cold]
     #[inline(never)]
     fn apply_field_rules<M: MultipartRuleMatcher + ?Sized>(&mut self, val: &[u8], rules: &M) -> Result<(), ME> {
-        let (disposition_type, name, filename, filename_quoted, filename_ext) = _parse_disposition_raw_strict(val).map_err(|_| ME::InvalidContentDisposition)?;
-        let cd = ContentDisposition { disposition_type, name, filename, filename_ext };
+        let (cd, filename_quoted) = parse_cd_with_fn_quoted(val)?;
         self.last_cd = CdCache::store(val, cd);
         self.flags &= !(MP_FLG_CD_NAME_NO_ESC | MP_FLG_CD_FN_NO_ESC);
         if !filename_quoted {
@@ -1889,10 +1885,14 @@ impl<'a> TryFrom<marbhttp_header_secure::content_disposition::ContentDisposition
         Ok(Self { disposition_type: cd.kind.as_bytes(), name: cd.name, filename: cd.filename, filename_ext: None })
     }
 }
+#[inline(always)]
+fn parse_cd_with_fn_quoted(value: &[u8]) -> Result<(ContentDisposition<'_>, bool), ME> {
+    let (disposition_type, name, filename, filename_quoted, filename_ext) = _parse_disposition_raw_strict(value).map_err(|_| ME::InvalidContentDisposition)?;
+    Ok((ContentDisposition { disposition_type, name, filename, filename_ext }, filename_quoted))
+}
 #[doc = "Parses a `Content-Disposition` header value with zero heap allocations and strict validation."]
 pub fn parse_content_disposition(value: &[u8]) -> Result<ContentDisposition<'_>, ME> {
-    let (disposition_type, name, filename, _, filename_ext) = _parse_disposition_raw_strict(value).map_err(|_| ME::InvalidContentDisposition)?;
-    Ok(ContentDisposition { disposition_type, name, filename, filename_ext })
+    Ok(parse_cd_with_fn_quoted(value)?.0)
 }
 #[inline(always)]
 fn is_safe_quoted_param(s: &[u8]) -> bool {
@@ -2940,8 +2940,8 @@ fn capture_part_header(
         let (cd, flg) = match cached_cd {
             Some(c) => c,
             None => {
-                let (disposition_type, name, filename, filename_quoted, filename_ext) = _parse_disposition_raw_strict(hv).map_err(|_| ME::InvalidContentDisposition)?;
-                (ContentDisposition { disposition_type, name, filename, filename_ext }, if filename_quoted { 0 } else { MP_FLG_CD_FN_NO_ESC })
+                let (cd, filename_quoted) = parse_cd_with_fn_quoted(hv)?;
+                (cd, if filename_quoted { 0 } else { MP_FLG_CD_FN_NO_ESC })
             }
         };
         (*part_name, *part_filename) = resolve_cd_from_parsed(cd, flg)?;

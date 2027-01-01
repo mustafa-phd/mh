@@ -1117,3 +1117,37 @@ fn trailer_allowlist_probe_wrap_regression() {
         }
     }
 }
+
+#[test]
+fn secure_body_decoder_batch_slices_forbidden_trailers_and_latching() {
+    let cfg = C::new().with_max_body(1024);
+    let wire = b"4\r\nTEST\r\n4\r\nBODY\r\n0\r\nX-Checksum: ok\r\n\r\n";
+    let mut dec = sbd(F::Chunked, cfg);
+    let mut out = [&[][..]; 4];
+    let step = dec.decode_batch_slices(wire, &mut out).unwrap();
+    assert_eq!((step.slices, step.consumed, step.finished, step.trailers), (2, wire.len(), true, b"X-Checksum: ok\r\n".as_slice()));
+    assert_eq!((out[0], out[1]), (b"TEST".as_slice(), b"BODY".as_slice()));
+
+    // Forbidden framing header in trailer rejects and latches TrailerFramingHeader.
+    let bad = b"4\r\nTEST\r\n0\r\nContent-Length: 4\r\n\r\n";
+    let mut bad_dec = sbd(F::Chunked, cfg);
+    assert_eq!(bad_dec.decode_batch_slices(bad, &mut out), Err(E::TrailerFramingHeader));
+    assert_eq!(bad_dec.decode_batch_slices(b"0\r\n\r\n", &mut out), Err(E::TrailerFramingHeader));
+
+    // CloseDelimited max_body enforcement & latching.
+    let mut cd = sbd(F::CloseDelimited, C::new().with_max_body(4));
+    assert_eq!(cd.decode_batch_slices(b"ab", &mut out).unwrap().slices, 1);
+    assert_eq!(cd.decode_batch_slices(b"cde", &mut out), Err(E::BodyTooLarge));
+    assert_eq!(cd.decode_batch_slices(b"x", &mut out), Err(E::BodyTooLarge));
+
+    #[cfg(feature = "std")]
+    {
+        let mut iov = [std::io::IoSlice::new(&[]); 4];
+        let mut sdec = sbd(F::Chunked, cfg);
+        let is = sdec.decode_batch_io_slices(wire, &mut iov).unwrap();
+        assert_eq!((is.slices, is.consumed, is.finished), (2, wire.len(), true));
+        let mut buf = Vec::new();
+        assert_eq!(buf.write_vectored(&iov[..is.slices]).unwrap(), 8);
+        assert_eq!(buf, b"TESTBODY");
+    }
+}
