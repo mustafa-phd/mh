@@ -300,7 +300,36 @@ assert len(doc["runs"]) == 2, doc
 assert doc["runs"][0]["benchmarks"][0]["name"] == "h1_keepalive_get", doc
 assert doc["runs"][1]["stacks"][0]["stack"] == "pingora", doc
 ' || fail "run_e2e.sh --json --features merged JSON content mismatch: ${merged_json_out}"
-pass "run_e2e.sh live uWebSockets/quiche E2E runners, merged single-JSON output, and offline [SKIP] diagnostics verified"
+
+single_json_out="$(PATH="${TMP_WORK}/bin_json:${PATH}" bash "${SCRIPT_DIR}/run_e2e.sh" --self-test --json)"
+echo "${single_json_out}" | python3 -B -c '
+import json, sys
+doc = json.load(sys.stdin)
+assert doc["schema_version"] == 1, doc
+assert "runs" in doc and len(doc["runs"]) == 1, f"single-runner --json must use consistent runs[] schema: {doc}"
+assert doc["runs"][0]["benchmarks"][0]["name"] == "h1_keepalive_get", doc
+' || fail "run_e2e.sh single-runner --json schema mismatch: ${single_json_out}"
+
+# 5d. Verify timed-out uWebSockets server process is killed and reaped (zero leaked processes)
+cat > "${TMP_WORK}/bin/hung_uws_server" <<EOF
+#!/usr/bin/env bash
+echo "\$\$" > "${TMP_WORK}/hung_uws.pid"
+sleep 30
+EOF
+chmod +x "${TMP_WORK}/bin/hung_uws_server"
+timeout_err="$(STUB_CARGO_LOG="${uws_skip_log}" PATH="${TMP_WORK}/bin:${PATH}" \
+    UWS_E2E_BIN="${TMP_WORK}/bin/hung_uws_server" \
+    UWS_READY_TIMEOUT_MS=200 \
+    bash "${SCRIPT_DIR}/run_e2e.sh" --self-test --uwebsockets 2>&1 >/dev/null)"
+echo "${timeout_err}" | grep -q 'timed out waiting for READY line' || fail "missing timeout diagnostic for hung uWebSockets server: ${timeout_err}"
+if [[ -f "${TMP_WORK}/hung_uws.pid" ]]; then
+    hung_pid="$(cat "${TMP_WORK}/hung_uws.pid")"
+    if kill -0 "${hung_pid}" 2>/dev/null; then
+        kill -KILL "${hung_pid}" 2>/dev/null || true
+        fail "timed-out uWebSockets server process ${hung_pid} leaked"
+    fi
+fi
+pass "run_e2e.sh live uWebSockets/quiche E2E runners, consistent JSON schema, timed-out server cleanup, and offline [SKIP] diagnostics verified"
 
 # 6. Optional online/cached feature compile check (--check-features)
 if [[ "${CHECK_FEATURES}" -eq 1 ]]; then

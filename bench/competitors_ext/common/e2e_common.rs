@@ -1,7 +1,8 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -45,13 +46,26 @@ impl ChildGuard {
     pub fn spawn_ready(cmd: &mut Command, label: &str) -> Result<(Self, SocketAddr), String> {
         let mut child = Self(cmd.stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().map_err(|e| format!("spawn {label}: {e}"))?);
         let stdout = child.0.stdout.take().ok_or_else(|| format!("missing stdout for {label}"))?;
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        let addr = match reader.read_line(&mut line) {
-            Ok(0) => return Err(format!("{label} exited before READY")),
-            Ok(_) => line.trim().strip_prefix("READY ").and_then(|s| s.parse::<SocketAddr>().ok()).ok_or_else(|| format!("{label} invalid READY line: '{}'", line.trim()))?,
-            Err(e) => return Err(format!("{label} read READY failed: {e}")),
+        let (tx, rx) = mpsc::channel::<Result<String, String>>();
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            let res = match reader.read_line(&mut line) {
+                Ok(0) => Err("exited before READY".to_string()),
+                Ok(_) => Ok(line),
+                Err(e) => Err(format!("read READY failed: {e}")),
+            };
+            let _ = tx.send(res);
+        });
+        let line = match rx.recv_timeout(Duration::from_secs(15)) {
+            Ok(Ok(l)) => l,
+            Ok(Err(e)) => return Err(format!("{label} {e}")),
+            Err(_) => {
+                // ChildGuard::drop kills and reaps the timed-out child process so no server leaks.
+                return Err(format!("{label} timed out waiting for READY"));
+            }
         };
+        let addr = line.trim().strip_prefix("READY ").and_then(|s| s.parse::<SocketAddr>().ok()).ok_or_else(|| format!("{label} invalid READY line: '{}'", line.trim()))?;
         Ok((child, addr))
     }
 
@@ -132,6 +146,60 @@ pub fn read_proc_pss_kib(pid: Option<u32>) -> u64 {
     {
         let _ = pid;
         0
+    }
+}
+
+/// Periodically samples a target process's RSS and PSS *during* active benchmark load
+/// so peak memory under load is captured rather than only post-load idle memory.
+pub struct PeakProcMemSampler {
+    pid: Option<u32>,
+    stop: Arc<AtomicBool>,
+    peak_rss: Arc<AtomicU64>,
+    peak_pss: Arc<AtomicU64>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl PeakProcMemSampler {
+    pub fn start(pid: Option<u32>) -> Self {
+        let init_rss = read_proc_rss_kib(pid);
+        let init_pss = read_proc_pss_kib(pid);
+        let stop = Arc::new(AtomicBool::new(false));
+        let peak_rss = Arc::new(AtomicU64::new(init_rss));
+        let peak_pss = Arc::new(AtomicU64::new(init_pss));
+        let s = Arc::clone(&stop);
+        let r = Arc::clone(&peak_rss);
+        let p = Arc::clone(&peak_pss);
+        let handle = thread::spawn(move || {
+            while !s.load(Ordering::Acquire) {
+                let rss = read_proc_rss_kib(pid);
+                let pss = read_proc_pss_kib(pid);
+                r.fetch_max(rss, Ordering::Relaxed);
+                p.fetch_max(pss, Ordering::Relaxed);
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+        Self { pid, stop, peak_rss, peak_pss, handle: Some(handle) }
+    }
+
+    pub fn finish(mut self) -> (u64, u64) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        let end_rss = read_proc_rss_kib(self.pid);
+        let end_pss = read_proc_pss_kib(self.pid);
+        let rss = self.peak_rss.load(Ordering::Relaxed).max(end_rss);
+        let pss = self.peak_pss.load(Ordering::Relaxed).max(end_pss);
+        (rss, pss)
+    }
+}
+
+impl Drop for PeakProcMemSampler {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
     }
 }
 
@@ -282,7 +350,7 @@ pub fn scheduled_instant(worker_start: Instant, worker_idx: usize, iter_idx: usi
     if target_rps == 0 {
         return Instant::now();
     }
-    let worker_rps = ((target_rps as f64) / (concurrency.max(1) as f64)).max(1.0);
+    let worker_rps = ((target_rps as f64) / (concurrency.max(1) as f64)).max(1e-6);
     let interval = Duration::from_secs_f64(1.0 / worker_rps);
     let stagger = interval.mul_f64((worker_idx as f64) / (concurrency.max(1) as f64));
     worker_start + stagger + interval.saturating_mul(iter_idx as u32)
