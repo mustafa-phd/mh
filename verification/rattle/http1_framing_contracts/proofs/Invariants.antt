@@ -4,7 +4,9 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 from Rattle.http1_framing_contracts.crate.given use
     all_content_lengths_equal-given,
     h1_header_block_lines_scan_slice-given,
-    h1_request_line_scan_slice-given
+    h1_request_line_scan_slice-given,
+    h1_obs_fold_and_ctl_reject_scan-given,
+    h1_status_line_scan_slice-given
 from Rattle.http1_framing_contracts.specs use all_eq_to, all_equal_spec
 from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
 from native.List use get_elem?
@@ -36,5 +38,25 @@ h1_header_block_lines_scan_slice = record {
     × (now.start ≤ now.pos)
     × (now.pos ≤ now.n)
     × (now.count ≤ now.max_headers);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+
+abbrev pub h1_status_line_scan_slice {𝓁} : h1_status_line_scan_slice-given {𝓁, _}
+h1_status_line_scan_slice = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (13 ≤ now.i)
+    × (now.i ≤ now.n);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub h1_obs_fold_and_ctl_reject_scan {𝓁} : h1_obs_fold_and_ctl_reject_scan-given {𝓁, _}
+h1_obs_fold_and_ctl_reject_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.start ≤ now.pos)
+    × (now.pos ≤ now.n)
+    × (now.lines ≤ now.max_lines);
   loop-pos-measure = λ now. length now.buf - now.pos;
 }

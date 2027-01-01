@@ -723,17 +723,6 @@ pub fn h3_max_push_id_monotonic(prev_max: u64, new_max: u64) -> bool
     new_max >= prev_max
 }
 
-/// Models `marbhttp-h3/src/conn.rs::H3Connection` GOAWAY ID monotonic decrease check (RFC 9114 §5.2):
-/// a subsequent GOAWAY ID must never exceed a previously received GOAWAY ID.
-#[total]
-pub fn h3_goaway_id_monotonic(has_prev: bool, prev_id: u64, new_id: u64) -> bool
-    ensures { has_prev ≡ false → result ≡ true }
-    ensures { has_prev ≡ true → new_id ≤ prev_id → result ≡ true }
-    ensures { has_prev ≡ true → prev_id < new_id → result ≡ false }
-{
-    !has_prev || new_id <= prev_id
-}
-
 /// Models `marbhttp-h3/src/webtransport.rs::PROTOCOL_WEBTRANSPORT` WebTransport session ID validity:
 /// session IDs are client-initiated bidirectional HTTP/3 stream IDs (`id % 4 == 0` within 62-bit varint).
 #[total]

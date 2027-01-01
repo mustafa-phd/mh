@@ -74,6 +74,7 @@ pub fn rfc9111_corrected_age(
     requires { response_time ≤ 4611686018427387903 }
     requires { age_value ≤ 4611686018427387903 }
     requires { resident_time ≤ 4611686018427387903 }
+    ensures { result ≡ max (response_time - date_value) age_value + resident_time }
     ensures { age_value ≤ result }
     ensures { resident_time ≤ result }
 {
@@ -275,6 +276,7 @@ pub fn altsvc_effective_max_age(has_ma: bool, ma_secs: u64) -> u64
 #[total]
 pub fn altsvc_broken_backoff_secs(base_secs: u64, failures: u8, max_backoff_secs: u64) -> u64
     requires { base_secs ≤ 86400 }
+    ensures { result ≡ min (base_secs * (2 ^ (min failures 6))) max_backoff_secs }
     ensures { result ≤ max_backoff_secs }
 {
     let shift: u32 = if failures > 6 { 6 } else { failures as u32 };

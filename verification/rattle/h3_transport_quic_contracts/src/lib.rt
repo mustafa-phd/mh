@@ -939,6 +939,10 @@ pub fn decode_quic_transport_param_tlv(buf: &[u8]) -> Option<(u64, usize, usize)
 /// matching `marbhttp-h3/src/quic.rs::parse_quic_packet_header`.
 #[total]
 pub fn quic_varint_width_from_first_byte(first: u8) -> usize
+    ensures { first / 64 ≡ 0 → result ≡ 1 }
+    ensures { first / 64 ≡ 1 → result ≡ 2 }
+    ensures { first / 64 ≡ 2 → result ≡ 4 }
+    ensures { first / 64 ≡ 3 → result ≡ 8 }
     ensures { (1 ≤ result) × (result ≤ 8) }
 {
     let tag = first >> 6;

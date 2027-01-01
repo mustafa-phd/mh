@@ -7,9 +7,10 @@ from Rattle.anti_smuggling_contracts.crate.needs use
     scan_header_value_no_crlf_nul-returns-clause-exact-goal,
     scan_header_value_no_crlf_nul-returns-clause-found-goal
 from Rattle.anti_smuggling_contracts.specs use is_crlf_or_nul, scan_crlf_nul_go
-from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists, with_powers
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next, has_some
 from RattleGenerated.Prelude use List, None, Some, drop, false, length, true, ℕ, ◌<◌, ◌≡◌, ◌≤◌
+from native.Bits use bit_laws, digit_laws
 from native.List use elements, get_elem?, lengths
 
 pub scan_crlf_nul_step_hit :
@@ -37,7 +38,7 @@ pub scan_crlf_nul_done :
 scan_crlf_nul_done xs i hge = grind (lengths, hge)
 
 pub ruleset default_tactic = (
-    auto, with_elements, with_lists, elements, lengths, at_bound, drop_next, has_some,
+    auto, with_elements, with_lists, with_powers, bit_laws, digit_laws, elements, lengths, at_bound, drop_next, has_some,
     scan_crlf_nul_step_hit, scan_crlf_nul_step_skip, scan_crlf_nul_done
 )
 

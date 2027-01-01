@@ -33,7 +33,19 @@ from Rattle.header_compression_contracts.crate.given use
     qpack_static_index_batch_validate-given,
     qpack_unblock_streams_count-given,
     qpack_validate_abs_refs_window-given,
-    scan_hpack_field_block_count-given
+    scan_hpack_field_block_count-given,
+    hpack_dynamic_table_eviction_trace-given,
+    hpack_literal_header_repr_scan-given,
+    hpack_static_index_bounds_scan-given,
+    hpack_string_literal_slice_scan-given,
+    huffman_bit_length_accumulate_loop-given,
+    huffman_decode_byte_budget_loop-given,
+    qpack_dynamic_table_evict_insert_trace-given,
+    qpack_encoder_stream_wire_inst_walk-given,
+    qpack_hpack_prefixed_int_stream_scan-given,
+    qpack_post_base_index_validate_loop-given,
+    qpack_ric_encode_decode_batch_verify-given,
+    qpack_stream_ack_and_cancel_trace-given
 from Rattle.header_compression_contracts.specs use
     all_hpack_idx_valid,
     all_in_qpack_window,
@@ -357,4 +369,127 @@ qpack_static_index_batch_validate = record {
     × (now.i ≤ now.n)
     × (now.s_cnt + now.d_cnt ≡ now.i);
   loop-i-measure = λ now. length now.is_static - now.i;
+}
+
+
+abbrev pub qpack_encoder_stream_wire_inst_walk {𝓁} : qpack_encoder_stream_wire_inst_walk-given {𝓁, _}
+qpack_encoder_stream_wire_inst_walk = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.insts ≤ now.max_insts)
+    × (now.inserts + now.cap_updates ≤ now.insts);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub qpack_ric_encode_decode_batch_verify {𝓁} : qpack_ric_encode_decode_batch_verify-given {𝓁, _}
+qpack_ric_encode_decode_batch_verify = record {
+  loop-i = λ now.
+    (now.n ≡ length now.rics.now)
+    × (now.n ≡ length now.total_inserted.now)
+    × (now.i ≤ now.n)
+    × (now.nonzero ≤ now.i);
+  loop-i-measure = λ now. length now.rics - now.i;
+}
+
+abbrev pub qpack_dynamic_table_evict_insert_trace {𝓁} : qpack_dynamic_table_evict_insert_trace-given {𝓁, _}
+qpack_dynamic_table_evict_insert_trace = record {
+  loop-i = λ now.
+    (now.n ≡ length now.name_lens.now)
+    × (now.n ≡ length now.val_lens.now)
+    × (now.i ≤ now.n)
+    × (now.live_bytes ≤ now.capacity);
+  loop-i-measure = λ now. length now.name_lens - now.i;
+}
+
+abbrev pub qpack_post_base_index_validate_loop {𝓁} : qpack_post_base_index_validate_loop-given {𝓁, _}
+qpack_post_base_index_validate_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.post_base_indices.now)
+    × (now.i ≤ now.n)
+    × (now.max_abs ≤ now.ric);
+  loop-i-measure = λ now. length now.post_base_indices - now.i;
+}
+
+abbrev pub qpack_stream_ack_and_cancel_trace {𝓁} : qpack_stream_ack_and_cancel_trace-given {𝓁, _}
+qpack_stream_ack_and_cancel_trace = record {
+  loop-i = λ now.
+    (now.n ≡ length now.ops.now)
+    × (now.n ≡ length now.vals.now)
+    × (now.i ≤ now.n)
+    × (now.krc ≤ now.total_inserted)
+    × (now.acks ≤ now.i);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hpack_literal_header_repr_scan {𝓁} : hpack_literal_header_repr_scan-given {𝓁, _}
+hpack_literal_header_repr_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.fields ≤ now.max_fields)
+    × (now.size_updates ≤ 2);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub hpack_dynamic_table_eviction_trace {𝓁} : hpack_dynamic_table_eviction_trace-given {𝓁, _}
+hpack_dynamic_table_eviction_trace = record {
+  loop-i = λ now.
+    (now.n ≡ length now.ops.now)
+    × (now.n ≡ length now.sizes.now)
+    × (now.i ≤ now.n)
+    × (now.live_bytes ≤ now.cur_cap)
+    × (now.cur_cap ≤ now.max_cap);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hpack_string_literal_slice_scan {𝓁} : hpack_string_literal_slice_scan-given {𝓁, _}
+hpack_string_literal_slice_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.count ≤ now.pos)
+    × (now.total_payload ≤ now.pos);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub hpack_static_index_bounds_scan {𝓁} : hpack_static_index_bounds_scan-given {𝓁, _}
+hpack_static_index_bounds_scan = record {
+  loop-i = λ now.
+    (now.n ≡ length now.indices.now)
+    × (now.i ≤ now.n)
+    × (now.static_hits + now.dyn_hits ≡ now.i);
+  loop-i-measure = λ now. length now.indices - now.i;
+}
+
+abbrev pub huffman_bit_length_accumulate_loop {𝓁} : huffman_bit_length_accumulate_loop-given {𝓁, _}
+huffman_bit_length_accumulate_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.data.now)
+    × (now.i ≤ now.n)
+    × (now.total_bits ≤ now.i * 30);
+  loop-i-measure = λ now. length now.data - now.i;
+}
+
+abbrev pub huffman_decode_byte_budget_loop {𝓁} : huffman_decode_byte_budget_loop-given {𝓁, _}
+huffman_decode_byte_budget_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.chunk_in_bytes.now)
+    × (now.i ≤ now.n)
+    × (now.max_possible ≤ now.max_out);
+  loop-i-measure = λ now. length now.chunk_in_bytes - now.i;
+}
+
+abbrev pub qpack_hpack_prefixed_int_stream_scan {𝓁} : qpack_hpack_prefixed_int_stream_scan-given {𝓁, _}
+qpack_hpack_prefixed_int_stream_scan = record {
+  loop-idx = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.m ≡ length now.prefix_bits.now)
+    × (now.idx ≤ now.m)
+    × (now.pos ≤ now.n);
+  loop-idx-measure = λ now. length now.prefix_bits - now.idx;
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n);
+  loop-pos-measure = λ now. length now.buf - now.pos;
 }

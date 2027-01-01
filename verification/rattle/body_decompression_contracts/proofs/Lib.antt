@@ -8,6 +8,7 @@ from Rattle.body_decompression_contracts.specs use sum_chunks_go
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next, has_some
 from RattleGenerated.Prelude use List, None, Some, drop, length, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌>◌, ◌≡◌, ◌≤◌
+from native.Bits use bit_laws, digit_laws
 from native.List use elements, get_elem?, lengths
 
 pub sum_chunks_step_ok :
@@ -35,7 +36,7 @@ pub sum_chunks_done :
 sum_chunks_done xs i total cap hge = grind (lengths, hge)
 
 pub ruleset default_tactic = (
-    auto, with_elements, with_lists, elements, lengths, at_bound, drop_next, has_some,
+    auto, with_elements, with_lists, bit_laws, digit_laws, elements, lengths, at_bound, drop_next, has_some,
     sum_chunks_step_ok, sum_chunks_step_overflow, sum_chunks_done
 )
 

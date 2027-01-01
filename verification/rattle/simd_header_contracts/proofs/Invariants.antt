@@ -4,7 +4,9 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 from Rattle.simd_header_contracts.crate.given use
     find_colon_or_eol-given,
     simd_find_colon_or_eol_scan-given,
-    simd_validate_token_list_slice-given
+    simd_validate_token_list_slice-given,
+    simd_crlf_line_offsets_scan_loop-given,
+    simd_header_name_lowercase_match_scan-given
 from Rattle.simd_header_contracts.specs use find_colon_or_eol_go, find_colon_or_eol_spec
 from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
 from native.List use get_elem?
@@ -38,4 +40,22 @@ simd_validate_token_list_slice = record {
     × (now.i ≤ now.n)
     × (now.tokens ≤ now.i);
   loop-i-measure = λ now. length now.buf - now.i;
+}
+
+
+abbrev pub simd_header_name_lowercase_match_scan {𝓁} : simd_header_name_lowercase_match_scan-given {𝓁, _}
+simd_header_name_lowercase_match_scan = record {
+  loop-i = λ now.
+    (now.n ≡ length now.name.now)
+    × (now.i ≤ now.n);
+  loop-i-measure = λ now. length now.name - now.i;
+}
+
+abbrev pub simd_crlf_line_offsets_scan_loop {𝓁} : simd_crlf_line_offsets_scan_loop-given {𝓁, _}
+simd_crlf_line_offsets_scan_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.lines ≤ now.max_lines);
+  loop-pos-measure = λ now. length now.buf - now.pos;
 }

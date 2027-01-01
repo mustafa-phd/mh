@@ -532,3 +532,141 @@ pub fn crc32_chunked_fold_length_loop(buf: &[u8]) -> (usize, usize, usize)
 
 
 
+
+
+/// Stateful decompression-bomb ratio & output-cap stream guard modeling
+/// `marbhttp-body/src/codec.rs::DecompressionGuard`.
+/// Walks parallel `(in_steps, out_steps)` slices verifying `total_out <= max_out` and
+/// `total_out <= total_in * max_ratio + slack` at every step, returning `Some((total_in, total_out))`.
+#[total]
+pub fn decompression_bomb_ratio_stream_guard(
+    in_steps: &[usize],
+    out_steps: &[usize],
+    max_out: usize,
+    max_ratio: usize,
+    slack: usize,
+) -> Option<(usize, usize)>
+    requires { max_out ≤ 1_073_741_824 }
+    requires { max_ratio ≤ 1024 }
+    requires { slack ≤ 1_048_576 }
+    ensures { length in_steps.now ≢ length out_steps.now → result ≡ None }
+    ensures { (ti : ℕ) → (to : ℕ) → result ≡ Some (ti, to) → to ≤ max_out }
+{
+    let n = in_steps.len();
+    if n != out_steps.len() {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut total_in: usize = 0;
+    let mut total_out: usize = 0;
+    while i < n {
+        let di = in_steps[i];
+        let dout = out_steps[i];
+        if di > 1_073_741_824 - total_in {
+            return None;
+        }
+        total_in += di;
+        if dout > max_out - total_out {
+            return None;
+        }
+        total_out += dout;
+        if total_out > total_in * max_ratio + slack {
+            return None;
+        }
+        i += 1;
+    }
+    Some((total_in, total_out))
+}
+
+/// Stateful `AllowedEncodings` bitmask filter loop modeling
+/// `marbhttp-body/src/codec.rs::AllowedEncodings`.
+/// Walks a slice of content-encoding IDs (`0=identity, 1=gzip, 2=deflate, 3=br, 4=zstd`),
+/// rejecting unknown IDs, disallowed bits, or layer counts `> max_layers`, returning `Some(seen_mask)`.
+#[total]
+pub fn content_encoding_allowed_mask_filter_loop(
+    enc_ids: &[u8],
+    allowed_mask: u8,
+    max_layers: usize,
+) -> Option<u8>
+    ensures { length enc_ids.now > max_layers → result ≡ None }
+    ensures { (m : ℕ) → result ≡ Some m → m ≤ 31 }
+{
+    let n = enc_ids.len();
+    if n > max_layers {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut seen: u8 = 0;
+    while i < n {
+        let id = enc_ids[i];
+        if id > 4 {
+            return None;
+        }
+        let bit: u8 = 1u8 << id;
+        if (allowed_mask & bit) == 0 {
+            return None;
+        }
+        seen |= bit;
+        i += 1;
+    }
+    Some(seen)
+}
+
+/// Stateful LZ77 streaming sliding-window history tracker modeling
+/// `marbhttp-body/src/codec.rs::DeflateEncoder`.
+/// Walks produced chunk sizes against a fixed `win_size` history window, clamping fill to
+/// `win_size` and counting window slides when `fill + chunk > win_size`, returning
+/// `Some((final_fill, slide_count))`.
+#[total]
+pub fn streaming_window_slide_history_loop(
+    chunk_lens: &[usize],
+    win_size: usize,
+) -> Option<(usize, usize)>
+    ensures { win_size ≡ 0 → result ≡ None }
+    ensures { (fill : ℕ) → (slides : ℕ) → result ≡ Some (fill, slides) → (fill ≤ win_size) × (slides ≤ length chunk_lens.now) }
+{
+    if win_size == 0 || win_size > 1_048_576 {
+        return None;
+    }
+    let n = chunk_lens.len();
+    let mut i: usize = 0;
+    let mut fill: usize = 0;
+    let mut slides: usize = 0;
+    while i < n {
+        let c = chunk_lens[i];
+        if c > 1_048_576 {
+            return None;
+        }
+        if c >= win_size {
+            fill = win_size;
+            slides += 1;
+        } else if fill + c > win_size {
+            fill = win_size;
+            slides += 1;
+        } else {
+            fill += c;
+        }
+        i += 1;
+    }
+    Some((fill, slides))
+}
+
+/// Stateful RFC 1950 §8.2 Adler-32 chunked-block fold modeling
+/// `marbhttp-body/src/codec.rs::ZlibEncoder`.
+/// Computes exact `(s1, s2)` modulo `65521` across all bytes of `data`, returning `(s2 << 16) | s1`.
+#[total]
+pub fn adler32_chunked_block_fold_loop(data: &[u8]) -> u32
+    ensures { length data.now ≡ 0 → result ≡ 1 }
+    ensures { result % 65536 < 65521 }
+{
+    let n = data.len();
+    let mut s1: u32 = 1;
+    let mut s2: u32 = 0;
+    let mut i: usize = 0;
+    while i < n {
+        s1 = (s1 + (data[i] as u32)) % 65_521;
+        s2 = (s2 + s1) % 65_521;
+        i += 1;
+    }
+    (s2 << 16) | s1
+}

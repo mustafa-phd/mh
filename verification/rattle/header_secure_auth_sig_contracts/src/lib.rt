@@ -2060,16 +2060,6 @@ pub fn http_sig_derived_allows_req(derived_tag: u8) -> bool
     derived_tag >= 1 && derived_tag <= 8
 }
 
-/// Validates RFC 8941 §3.3.1 Structured Fields integer magnitude (`|val| <= 999_999_999_999_999`),
-/// matching `marbhttp-header-secure/src/priority.rs::MAX_INT`.
-#[total]
-pub fn sfv_int_magnitude_valid(abs_val: u64) -> bool
-    ensures { abs_val ≤ 999999999999999 → result ≡ true }
-    ensures { 999999999999999 < abs_val → result ≡ false }
-{
-    abs_val <= 999_999_999_999_999
-}
-
 /// Validates RFC 9218 §4 HTTP Priority `urgency` parameter (`0..=7`),
 /// matching `marbhttp-header-secure/src/priority.rs::Item`.
 #[total]

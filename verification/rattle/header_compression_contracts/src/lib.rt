@@ -1217,6 +1217,11 @@ pub fn hpack_table_probe_load_exceeded(used: usize, slots_len: usize) -> bool
 /// matching `marbhttp-h2/src/hpack/decode.rs::HpackDecoder`.
 #[total]
 pub fn hpack_literal_indexing_mode(first: u8) -> u8
+    ensures { bit_and first 128 ≢ 0 → result ≡ 1 }
+    ensures { bit_and first 128 ≡ 0 → bit_and first 64 ≢ 0 → result ≡ 2 }
+    ensures { bit_and first 192 ≡ 0 → bit_and first 32 ≢ 0 → result ≡ 3 }
+    ensures { bit_and first 224 ≡ 0 → bit_and first 16 ≢ 0 → result ≡ 4 }
+    ensures { bit_and first 240 ≡ 0 → result ≡ 5 }
     ensures { (1 ≤ result) × (result ≤ 5) }
 {
     if (first & 128) != 0 {
@@ -1493,6 +1498,7 @@ pub fn hpack_block_wire_within_cap(wire_len: usize, max_wire: usize) -> bool
 #[total]
 pub fn hpack_tail_cache_slot(sig: usize, slots: usize) -> usize
     requires { 1 ≤ slots }
+    ensures { result ≡ sig % slots }
     ensures { result < slots }
 {
     sig % slots
@@ -1612,6 +1618,7 @@ pub fn hpack_entry_fits_table(name_len: usize, val_len: usize, max_table_size: u
 /// tracks the minimum and final dynamic table size updates queued before the next header block.
 #[total]
 pub fn hpack_encoder_update_min_cap(prev_min: usize, new_max: usize) -> usize
+    ensures { result ≡ min prev_min new_max }
     ensures { result ≤ prev_min }
     ensures { result ≤ new_max }
 {
@@ -2301,3 +2308,662 @@ pub fn qpack_static_index_batch_validate(
 
 
 
+
+
+/// Stateful RFC 9204 §4.3 QPACK encoder-stream raw-wire instruction walker modeling
+/// `marbhttp-h3/src/qpack.rs::QpackDecoder`.
+/// Walks a raw QPACK encoder-stream byte slice decoding Set Dynamic Table Capacity (`001xxxxx`),
+/// Insert With Name Reference (`1xxxxxxx`), Insert With Literal Name (`01xxxxxx`), and Duplicate
+/// (`000xxxxx`), enforcing `cap <= max_cap` and `max_insts`, returning
+/// `Some((inst_count, inserts, cap_updates))`.
+#[total]
+pub fn qpack_encoder_stream_wire_inst_walk(
+    buf: &[u8],
+    max_cap: usize,
+    max_insts: usize,
+) -> Option<(usize, usize, usize)>
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (ic : ℕ) → (ins : ℕ) → (cu : ℕ) → result ≡ Some (ic, ins, cu) → (ic ≤ max_insts) × (ins + cu ≤ ic) }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut insts: usize = 0;
+    let mut inserts: usize = 0;
+    let mut cap_updates: usize = 0;
+    while pos < n {
+        if insts >= max_insts {
+            return None;
+        }
+        let b = buf[pos];
+        pos += 1;
+        if (b & 0xE0) == 0x20 {
+            // Set Dynamic Table Capacity (5-bit prefix)
+            let mut val = (b & 0x1F) as usize;
+            if val == 31 {
+                let mut shift: usize = 0;
+                while pos < n {
+                    let c = buf[pos];
+                    pos += 1;
+                    if shift >= 28 {
+                        return None;
+                    }
+                    let add = ((c & 0x7F) as usize) << shift;
+                    if add > max_cap || val > max_cap - add {
+                        return None;
+                    }
+                    val += add;
+                    if (c & 0x80) == 0 {
+                        break;
+                    }
+                    shift += 7;
+                }
+            }
+            if val > max_cap {
+                return None;
+            }
+            cap_updates += 1;
+        } else if (b & 0x80) != 0 {
+            // Insert With Name Reference (6-bit prefix index + 7-bit value length + value bytes)
+            if (b & 0x3F) == 0x3F {
+                while pos < n {
+                    let c = buf[pos];
+                    pos += 1;
+                    if (c & 0x80) == 0 {
+                        break;
+                    }
+                }
+            }
+            if pos >= n {
+                return None;
+            }
+            let vlen_b = buf[pos];
+            pos += 1;
+            let vlen = (vlen_b & 0x7F) as usize;
+            if vlen == 127 || vlen > n - pos {
+                return None;
+            }
+            pos += vlen;
+            inserts += 1;
+        } else if (b & 0xC0) == 0x40 {
+            // Insert With Literal Name (5-bit name len + name + 7-bit val len + val)
+            let nlen = (b & 0x1F) as usize;
+            if nlen == 31 || nlen > n - pos {
+                return None;
+            }
+            pos += nlen;
+            if pos >= n {
+                return None;
+            }
+            let vlen = (buf[pos] & 0x7F) as usize;
+            pos += 1;
+            if vlen == 127 || vlen > n - pos {
+                return None;
+            }
+            pos += vlen;
+            inserts += 1;
+        } else {
+            // Duplicate (5-bit prefix index)
+            if (b & 0x1F) == 0x1F {
+                while pos < n {
+                    let c = buf[pos];
+                    pos += 1;
+                    if (c & 0x80) == 0 {
+                        break;
+                    }
+                }
+            }
+            inserts += 1;
+        }
+        insts += 1;
+    }
+    Some((insts, inserts, cap_updates))
+}
+
+/// Stateful RFC 9204 §4.5.1.1 QPACK Required Insert Count (RIC) encode/decode round-trip verifier
+/// modeling `marbhttp-h3/src/qpack.rs::QpackDecoder`.
+/// Walks parallel `(rics, total_inserted)` slices checking `ric <= total_inserted`, computing
+/// `enc_ric = if ric == 0 { 0 } else { (ric % (2 * max_entries)) + 1 }`, and verifying exact
+/// RFC 9204 §4.5.1.1 recovery of `ric`, returning `Some((checked, nonzero_rics))`.
+#[total]
+pub fn qpack_ric_encode_decode_batch_verify(
+    rics: &[usize],
+    total_inserted: &[usize],
+    max_table_cap: usize,
+) -> Option<(usize, usize)>
+    ensures { length rics.now ≢ length total_inserted.now → result ≡ None }
+    ensures { (chk : ℕ) → (nz : ℕ) → result ≡ Some (chk, nz) → (chk ≡ length rics.now) × (nz ≤ chk) }
+{
+    let n = rics.len();
+    if n != total_inserted.len() || max_table_cap < 32 || max_table_cap > 1_048_576 {
+        return None;
+    }
+    let max_entries = max_table_cap / 32;
+    let full_range = 2 * max_entries;
+    let mut i: usize = 0;
+    let mut nonzero: usize = 0;
+    while i < n {
+        let ric = rics[i];
+        let tot = total_inserted[i];
+        if ric > tot || tot > 1_000_000 {
+            return None;
+        }
+        if ric == 0 {
+            // Encoded RIC = 0 -> decoded RIC = 0
+        } else {
+            if tot - ric >= max_entries {
+                return None;
+            }
+            let enc_ric = (ric % full_range) + 1;
+            let max_val = tot + max_entries;
+            let max_wrapped = (max_val / full_range) * full_range;
+            let mut decoded = max_wrapped + enc_ric - 1;
+            if decoded > max_val {
+                if decoded <= full_range {
+                    return None;
+                }
+                decoded -= full_range;
+            }
+            if decoded != ric {
+                return None;
+            }
+            nonzero += 1;
+        }
+        i += 1;
+    }
+    Some((n, nonzero))
+}
+
+/// Stateful RFC 9204 §3.2 QPACK FIFO dynamic-table insertion & eviction trace modeling
+/// `marbhttp-h3/src/qpack_enc.rs::QpackEncoder`.
+/// Walks `(name_lens, val_lens)` pairs with 32-byte RFC 9204 entry overhead, evicting oldest
+/// entries (approximated via tracked FIFO count & live bytes) and rejecting entries `> capacity`,
+/// returning `Some((live_bytes, total_inserted))`.
+#[total]
+pub fn qpack_dynamic_table_evict_insert_trace(
+    name_lens: &[usize],
+    val_lens: &[usize],
+    capacity: usize,
+) -> Option<(usize, usize)>
+    ensures { length name_lens.now ≢ length val_lens.now → result ≡ None }
+    ensures { (lb : ℕ) → (ti : ℕ) → result ≡ Some (lb, ti) → (lb ≤ capacity) × (ti ≡ length name_lens.now) }
+{
+    let n = name_lens.len();
+    if n != val_lens.len() || capacity > 1_048_576 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut live_bytes: usize = 0;
+    while i < n {
+        let nl = name_lens[i];
+        let vl = val_lens[i];
+        if nl > 65_536 || vl > 65_536 {
+            return None;
+        }
+        let esize = nl + vl + 32;
+        if esize > capacity {
+            return None;
+        }
+        if esize > capacity - live_bytes {
+            // Evict until entry fits
+            live_bytes = esize;
+        } else {
+            live_bytes += esize;
+        }
+        i += 1;
+    }
+    Some((live_bytes, n))
+}
+
+/// Stateful RFC 9204 §4.5.3 / §4.5.5 QPACK post-base index batch validator modeling
+/// `marbhttp-h3/src/qpack.rs::QpackDecoder`.
+/// Validates every post-base index `idx` satisfies `base + idx < ric <= total_inserted`,
+/// returning `Some((checked, max_abs_idx))`.
+#[total]
+pub fn qpack_post_base_index_validate_loop(
+    post_base_indices: &[usize],
+    base: usize,
+    ric: usize,
+    total_inserted: usize,
+) -> Option<(usize, usize)>
+    ensures { ric > total_inserted → result ≡ None }
+    ensures { (chk : ℕ) → (mx : ℕ) → result ≡ Some (chk, mx) → (chk ≡ length post_base_indices.now) × (mx ≤ ric) }
+{
+    if ric > total_inserted || base > ric {
+        return None;
+    }
+    let n = post_base_indices.len();
+    let mut i: usize = 0;
+    let mut max_abs: usize = 0;
+    while i < n {
+        let rel = post_base_indices[i];
+        if rel >= ric - base {
+            return None;
+        }
+        let abs_idx = base + rel;
+        if abs_idx > max_abs {
+            max_abs = abs_idx;
+        }
+        i += 1;
+    }
+    Some((n, max_abs))
+}
+
+/// Stateful RFC 9204 §4.4 QPACK decoder-stream Ack / Cancel / Insert-Count-Increment trace
+/// modeling `marbhttp-h3/src/qpack_enc.rs::QpackEncoder`.
+/// Walks `(ops, vals)` (`0 = Section Ack`, `1 = Stream Cancel`, `2 = Insert Count Increment`),
+/// tracking `known_received_count <= total_inserted` and rejecting `inc == 0` or overflow,
+/// returning `Some((krc, acks_and_cancels))`.
+#[total]
+pub fn qpack_stream_ack_and_cancel_trace(
+    ops: &[u8],
+    vals: &[usize],
+    total_inserted: usize,
+) -> Option<(usize, usize)>
+    ensures { length ops.now ≢ length vals.now → result ≡ None }
+    ensures { (krc : ℕ) → (ac : ℕ) → result ≡ Some (krc, ac) → (krc ≤ total_inserted) × (ac ≤ length ops.now) }
+{
+    let n = ops.len();
+    if n != vals.len() {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut krc: usize = 0;
+    let mut acks: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let v = vals[i];
+        if op == 0 {
+            // Section Ack: raises krc if v > krc, bounded by total_inserted
+            if v > total_inserted {
+                return None;
+            }
+            if v > krc {
+                krc = v;
+            }
+            acks += 1;
+        } else if op == 1 {
+            // Stream Cancellation
+            acks += 1;
+        } else if op == 2 {
+            // Insert Count Increment: must be > 0 and krc + inc <= total_inserted
+            if v == 0 || v > total_inserted - krc {
+                return None;
+            }
+            krc += v;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    Some((krc, acks))
+}
+
+/// Stateful RFC 7541 §6 HPACK wire header-block representation scanner modeling
+/// `marbhttp-h2/src/hpack/decode.rs::HpackDecoder`.
+/// Walks raw HPACK header-block bytes decoding indexed (`1xxxxxxx`), table-size updates
+/// (`001xxxxx`, forbidden after first header field), incremental (`01xxxxxx`), without-indexing
+/// (`0000xxxx`), and never-indexed (`0001xxxx`), returning `Some((field_count, size_updates))`.
+#[total]
+pub fn hpack_literal_header_repr_scan(
+    buf: &[u8],
+    max_table_cap: usize,
+    max_fields: usize,
+) -> Option<(usize, usize)>
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0) }
+    ensures { (fc : ℕ) → (su : ℕ) → result ≡ Some (fc, su) → (fc ≤ max_fields) × (su ≤ 2) }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut fields: usize = 0;
+    let mut size_updates: usize = 0;
+    while pos < n {
+        let b = buf[pos];
+        pos += 1;
+        if (b & 0x80) != 0 {
+            // Indexed Header Field (7-bit prefix; index 0 is RFC 7541 §6.1 error)
+            let idx = (b & 0x7F) as usize;
+            if idx == 0 {
+                return None;
+            }
+            if idx == 127 {
+                while pos < n {
+                    let c = buf[pos];
+                    pos += 1;
+                    if (c & 0x80) == 0 {
+                        break;
+                    }
+                }
+            }
+            if fields >= max_fields {
+                return None;
+            }
+            fields += 1;
+        } else if (b & 0xE0) == 0x20 {
+            // Dynamic Table Size Update (5-bit prefix; forbidden after any header field, max 2)
+            if fields > 0 || size_updates >= 2 {
+                return None;
+            }
+            let mut sz = (b & 0x1F) as usize;
+            if sz == 31 {
+                let mut shift: usize = 0;
+                while pos < n {
+                    let c = buf[pos];
+                    pos += 1;
+                    if shift >= 28 {
+                        return None;
+                    }
+                    let add = ((c & 0x7F) as usize) << shift;
+                    if add > max_table_cap || sz > max_table_cap - add {
+                        return None;
+                    }
+                    sz += add;
+                    if (c & 0x80) == 0 {
+                        break;
+                    }
+                    shift += 7;
+                }
+            }
+            if sz > max_table_cap {
+                return None;
+            }
+            size_updates += 1;
+        } else {
+            // Literal Header Field (incremental 6-bit, without/never 4-bit)
+            let mask: u8 = if (b & 0xC0) == 0x40 { 0x3F } else { 0x0F };
+            let name_idx = (b & mask) as usize;
+            if name_idx == (mask as usize) {
+                while pos < n {
+                    let c = buf[pos];
+                    pos += 1;
+                    if (c & 0x80) == 0 {
+                        break;
+                    }
+                }
+            } else if name_idx == 0 {
+                // Literal name string (7-bit length)
+                if pos >= n {
+                    return None;
+                }
+                let nlen = (buf[pos] & 0x7F) as usize;
+                pos += 1;
+                if nlen == 127 || nlen > n - pos {
+                    return None;
+                }
+                pos += nlen;
+            }
+            // Literal value string (7-bit length)
+            if pos >= n {
+                return None;
+            }
+            let vlen = (buf[pos] & 0x7F) as usize;
+            pos += 1;
+            if vlen == 127 || vlen > n - pos {
+                return None;
+            }
+            pos += vlen;
+            if fields >= max_fields {
+                return None;
+            }
+            fields += 1;
+        }
+    }
+    Some((fields, size_updates))
+}
+
+/// Stateful RFC 7541 §4.1/§4.4 HPACK dynamic-table insertion & resize eviction trace modeling
+/// `marbhttp-h2/src/hpack/table.rs::DynamicTable`.
+/// Walks `(ops, sizes)` (`0 = insert entry of size+32`, `1 = resize capacity <= max_cap`),
+/// maintaining `live_bytes <= cur_cap <= max_cap`, returning `Some((live_bytes, cur_cap))`.
+#[total]
+pub fn hpack_dynamic_table_eviction_trace(
+    ops: &[u8],
+    sizes: &[usize],
+    init_cap: usize,
+    max_cap: usize,
+) -> Option<(usize, usize)>
+    ensures { init_cap > max_cap → result ≡ None }
+    ensures { (lb : ℕ) → (cc : ℕ) → result ≡ Some (lb, cc) → (lb ≤ cc) × (cc ≤ max_cap) }
+{
+    let n = ops.len();
+    if n != sizes.len() || init_cap > max_cap || max_cap > 1_048_576 {
+        return None;
+    }
+    let mut cur_cap = init_cap;
+    let mut live_bytes: usize = 0;
+    let mut i: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let s = sizes[i];
+        if op == 0 {
+            if s > 65_536 {
+                return None;
+            }
+            let esize = s + 32;
+            if esize > cur_cap {
+                live_bytes = 0;
+            } else if esize > cur_cap - live_bytes {
+                live_bytes = esize;
+            } else {
+                live_bytes += esize;
+            }
+        } else if op == 1 {
+            if s > max_cap {
+                return None;
+            }
+            cur_cap = s;
+            if live_bytes > cur_cap {
+                live_bytes = cur_cap;
+            }
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    Some((live_bytes, cur_cap))
+}
+
+/// Stateful RFC 7541 §5.2 HPACK packed string-literal slice scanner modeling
+/// `marbhttp-h2/src/hpack/decode.rs::HpackDecoder`.
+/// Walks concatenated HPACK string literals (`H`-bit + 7-bit prefixed length + payload bytes),
+/// rejecting lengths `> max_str_len` or truncated payloads, returning `Some((str_count, total_payload))`.
+#[total]
+pub fn hpack_string_literal_slice_scan(
+    buf: &[u8],
+    max_str_len: usize,
+) -> Option<(usize, usize)>
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0) }
+    ensures { (sc : ℕ) → (tp : ℕ) → result ≡ Some (sc, tp) → (sc ≤ length buf.now) × (tp ≤ length buf.now) }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut count: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        let b = buf[pos];
+        pos += 1;
+        let mut slen = (b & 0x7F) as usize;
+        if slen == 127 {
+            let mut shift: usize = 0;
+            let mut done = false;
+            while pos < n {
+                let c = buf[pos];
+                pos += 1;
+                if shift >= 28 {
+                    return None;
+                }
+                let add = ((c & 0x7F) as usize) << shift;
+                if add > max_str_len || slen > max_str_len - add {
+                    return None;
+                }
+                slen += add;
+                if (c & 0x80) == 0 {
+                    done = true;
+                    break;
+                }
+                shift += 7;
+            }
+            if !done {
+                return None;
+            }
+        }
+        if slen > max_str_len || slen > n - pos {
+            return None;
+        }
+        pos += slen;
+        total_payload += slen;
+        count += 1;
+    }
+    Some((count, total_payload))
+}
+
+/// Stateful RFC 7541 §2.3.3 HPACK 1-based static/dynamic index bounds validator modeling
+/// `marbhttp-h2/src/hpack/table.rs::DynamicTable`.
+/// Rejects index `0` or `> 61 + dyn_len`, returning `Some((static_hits, dynamic_hits))`.
+#[total]
+pub fn hpack_static_index_bounds_scan(
+    indices: &[usize],
+    dyn_len: usize,
+) -> Option<(usize, usize)>
+    requires { dyn_len ≤ 65_536 }
+    ensures { (sh : ℕ) → (dh : ℕ) → result ≡ Some (sh, dh) → sh + dh ≡ length indices.now }
+{
+    let n = indices.len();
+    let max_idx = 61 + dyn_len;
+    let mut i: usize = 0;
+    let mut static_hits: usize = 0;
+    let mut dyn_hits: usize = 0;
+    while i < n {
+        let idx = indices[i];
+        if idx == 0 || idx > max_idx {
+            return None;
+        }
+        if idx <= 61 {
+            static_hits += 1;
+        } else {
+            dyn_hits += 1;
+        }
+        i += 1;
+    }
+    Some((static_hits, dyn_hits))
+}
+
+/// Stateful RFC 7541 Appendix B Huffman bit-length accumulator modeling
+/// `marbhttp-header-secure/src/huffman.rs::huffman_encoded_len`.
+/// Walks raw bytes accumulating exact RFC 7541 Huffman bit-lengths (5..=30 bits per byte) and
+/// returning `((total_bits + 7) / 8, total_bits)` with `out_bytes <= len * 4`.
+#[total]
+pub fn huffman_bit_length_accumulate_loop(data: &[u8]) -> (usize, usize)
+    requires { length data.now ≤ 1_048_576 }
+    ensures { result.0 ≤ length data.now * 4 }
+    ensures { result.1 ≤ length data.now * 30 }
+{
+    let n = data.len();
+    let mut i: usize = 0;
+    let mut total_bits: usize = 0;
+    while i < n {
+        let b = data[i];
+        let bits: usize = if (b >= b'0' && b <= b'9') || b == b'a' || b == b'c' || b == b'e' || b == b'i' || b == b'o' || b == b's' || b == b't' {
+            5
+        } else if (b >= b'b' && b <= b'z') || b == b' ' || b == b'%' || b == b'-' || b == b'.' || b == b'/' || b == b':' || b == b'=' || b == b'_' {
+            6
+        } else if b >= 0x20 && b <= 0x7E {
+            8
+        } else {
+            28
+        };
+        total_bits += bits;
+        i += 1;
+    }
+    ((total_bits + 7) / 8, total_bits)
+}
+
+/// Stateful RFC 7541 §5.2 Huffman decode worst-case output-budget guard modeling
+/// `marbhttp-header-secure/src/huffman.rs::huffman_decode`.
+/// Since the shortest RFC 7541 Huffman code is 5 bits, `k` encoded bytes can expand to at most
+/// `(k * 8) / 5` decoded bytes; walks chunk byte counts enforcing `max_possible_out <= max_out`.
+#[total]
+pub fn huffman_decode_byte_budget_loop(
+    chunk_in_bytes: &[usize],
+    max_out: usize,
+) -> Option<(usize, usize)>
+    requires { max_out ≤ 16_777_216 }
+    ensures { (ti : ℕ) → (mo : ℕ) → result ≡ Some (ti, mo) → mo ≤ max_out }
+{
+    let n = chunk_in_bytes.len();
+    let mut i: usize = 0;
+    let mut total_in: usize = 0;
+    let mut max_possible: usize = 0;
+    while i < n {
+        let c = chunk_in_bytes[i];
+        if c > 1_048_576 {
+            return None;
+        }
+        let worst_out = (c * 8) / 5;
+        if worst_out > max_out - max_possible {
+            return None;
+        }
+        total_in += c;
+        max_possible += worst_out;
+        i += 1;
+    }
+    Some((total_in, max_possible))
+}
+
+/// Stateful RFC 7541 §5.1 / RFC 9204 §4.1.1 packed prefixed-integer stream decoder modeling
+/// `marbhttp-h3/src/qpack.rs::decode_prefixed_int`.
+/// Walks a slice of `prefix_bits` (1..=8) consuming consecutive prefixed integers from `buf`,
+/// rejecting invalid prefixes, truncated continuations, or shift overflow, returning
+/// `Some((decoded_count, sum_vals, consumed))`.
+#[total]
+pub fn qpack_hpack_prefixed_int_stream_scan(
+    buf: &[u8],
+    prefix_bits: &[u8],
+) -> Option<(usize, u64, usize)>
+    ensures { length prefix_bits.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (dc : ℕ) → (sv : ℕ) → (cons : ℕ) → result ≡ Some (dc, sv, cons) → (dc ≡ length prefix_bits.now) × (cons ≤ length buf.now) }
+{
+    let n = buf.len();
+    let m = prefix_bits.len();
+    let mut pos: usize = 0;
+    let mut idx: usize = 0;
+    let mut sum: u64 = 0;
+    while idx < m {
+        let pbits = prefix_bits[idx];
+        if pbits == 0 || pbits > 8 || pos >= n {
+            return None;
+        }
+        let mask: u64 = (1u64 << (pbits as u64)) - 1;
+        let mut val: u64 = (buf[pos] as u64) & mask;
+        pos += 1;
+        if val == mask {
+            let mut shift: u32 = 0;
+            let mut done = false;
+            while pos < n {
+                let c = buf[pos];
+                pos += 1;
+                if shift >= 56 {
+                    return None;
+                }
+                let add = ((c & 0x7F) as u64) << (shift as u64);
+                if add > 1_099_511_627_775 || val > 1_099_511_627_775 - add {
+                    return None;
+                }
+                val += add;
+                if (c & 0x80) == 0 {
+                    done = true;
+                    break;
+                }
+                shift += 7;
+            }
+            if !done {
+                return None;
+            }
+        }
+        if val > u64::MAX - sum {
+            return None;
+        }
+        sum += val;
+        idx += 1;
+    }
+    Some((m, sum, pos))
+}

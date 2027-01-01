@@ -2,7 +2,7 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use suc
-from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists, with_powers
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next, has_some
 from Rattle.header_contracts.crate.needs use
     scan_path_end_scalar-returns-clause-exact-goal,
@@ -10,6 +10,7 @@ from Rattle.header_contracts.crate.needs use
     scan_path_end_scalar-returns-clause-valid_prefix-goal
 from Rattle.header_contracts.specs use is_path_stop_spec, scan_path_end_go
 from RattleGenerated.Prelude use List, Some, drop, false, length, true, ℕ, ◌<◌, ◌≡◌, ◌≤◌
+from native.Bits use bit_laws, digit_laws
 from native.List use elements, get_elem?, lengths
 
 pub scan_path_end_step_stop :
@@ -37,7 +38,7 @@ pub scan_path_end_done :
 scan_path_end_done xs i hge = grind (lengths, hge)
 
 pub ruleset default_tactic = (
-    auto, with_elements, with_lists, elements, lengths, at_bound, drop_next, has_some,
+    auto, with_elements, with_lists, with_powers, bit_laws, digit_laws, elements, lengths, at_bound, drop_next, has_some,
     scan_path_end_step_stop, scan_path_end_step_cont, scan_path_end_done
 )
 
