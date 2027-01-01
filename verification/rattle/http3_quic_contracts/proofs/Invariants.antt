@@ -14,7 +14,18 @@ from Rattle.http3_quic_contracts.crate.given use
     validate_goaway_sequence-given,
     webtransport_protocols_sfv_scan-given,
     wt_flow_control_drain_credits-given,
-    wt_stream_cap_batch_admit-given
+    wt_stream_cap_batch_admit-given,
+    h3_datagram_quarter_stream_walk-given,
+    h3_masque_context_zero_payload-given,
+    h3_ip_capsule_raw_frame_walk-given,
+    h3_encryption_level_transition-given,
+    h3_quic_packet_hdr_batch_scan-given,
+    h3_settings_grease_skip_walk-given,
+    h3_goaway_monotonic_id_trace-given,
+    h3_frame_type_stream_rules_scan-given,
+    h3_uni_stream_type_dispatch_scan-given,
+    masque_route_entry_decode_walk-given,
+    masque_ip_octets_write_bounds-given
 from Rattle.http3_quic_contracts.specs use is_monotone_noninc_from, is_monotone_noninc_spec
 from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
 from native.List use get_elem?
@@ -173,4 +184,181 @@ webtransport_protocols_sfv_scan = record {
     × (now.i ≤ now.n)
     × (now.count ≤ now.max_protos);
   loop-i-measure = λ now. length now.buf - now.i;
+  loop-i_lws = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i_lws ≤ now.n);
+  loop-i_lws-measure = λ now. length now.buf - now.i_lws;
+  loop-i_str = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i_str ≤ now.n);
+  loop-i_str-measure = λ now. length now.buf - now.i_str;
+  loop-i_tws = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i_tws ≤ now.n);
+  loop-i_tws-measure = λ now. length now.buf - now.i_tws;
+}
+
+abbrev pub h3_datagram_quarter_stream_walk {𝓁} : h3_datagram_quarter_stream_walk-given {𝓁, _}
+h3_datagram_quarter_stream_walk = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub h3_masque_context_zero_payload {𝓁} : h3_masque_context_zero_payload-given {𝓁, _}
+h3_masque_context_zero_payload = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub h3_ip_capsule_raw_frame_walk {𝓁} : h3_ip_capsule_raw_frame_walk-given {𝓁, _}
+h3_ip_capsule_raw_frame_walk = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub h3_encryption_level_transition {𝓁} : h3_encryption_level_transition-given {𝓁, _}
+h3_encryption_level_transition = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub h3_quic_packet_hdr_batch_scan {𝓁} : h3_quic_packet_hdr_batch_scan-given {𝓁, _}
+h3_quic_packet_hdr_batch_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub h3_settings_grease_skip_walk {𝓁} : h3_settings_grease_skip_walk-given {𝓁, _}
+h3_settings_grease_skip_walk = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub h3_goaway_monotonic_id_trace {𝓁} : h3_goaway_monotonic_id_trace-given {𝓁, _}
+h3_goaway_monotonic_id_trace = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub h3_frame_type_stream_rules_scan {𝓁} : h3_frame_type_stream_rules_scan-given {𝓁, _}
+h3_frame_type_stream_rules_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub h3_uni_stream_type_dispatch_scan {𝓁} : h3_uni_stream_type_dispatch_scan-given {𝓁, _}
+h3_uni_stream_type_dispatch_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub masque_route_entry_decode_walk {𝓁} : masque_route_entry_decode_walk-given {𝓁, _}
+masque_route_entry_decode_walk = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub masque_ip_octets_write_bounds {𝓁} : masque_ip_octets_write_bounds-given {𝓁, _}
+masque_ip_octets_write_bounds = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
 }

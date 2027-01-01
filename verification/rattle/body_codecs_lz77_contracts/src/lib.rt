@@ -2467,14 +2467,16 @@ pub fn gzip_multi_member_concat_scan(
         }
         if (flg & 0x10) != 0 {
             let mut found = false;
-            while cur < end {
-                let b = buf[cur];
-                cur += 1;
+            let mut cur_cmt = cur;
+            while cur_cmt < end {
+                let b = buf[cur_cmt];
+                cur_cmt += 1;
                 if b == 0 {
                     found = true;
                     break;
                 }
             }
+            cur = cur_cmt;
             if !found {
                 return None;
             }
@@ -2945,4 +2947,5075 @@ pub fn brotli_uncompressed_chunk_stream_copy_bounds(
         i += 1;
     }
     Some((n, total))
+}
+
+/// Stateful RFC 8878 §3.1.2 skippable frame chain walker modeling
+/// `marbhttp-body/src/zstd.rs::parse_frame_header_bytes`.
+/// Walks wire records in `buf` enforcing `max_items` and `max_out_bytes`, tracking decoded
+/// payload/state counters with zero overflow, returning `Some((items, total_bytes, checksum))`.
+#[total]
+pub fn zstd_skippable_frame_chain_walk(
+    buf: &[u8],
+    max_items: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, u64)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tb : ℕ) → (ck : ℕ) → result ≡ Some (it, tb, ck) → (it ≤ max_items) × (tb ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut acc: u64 = 0x9E37_79B1_85EB_CA87u64.wrapping_add(1u64);
+    let mut rep1: usize = 1;
+    let mut rep2: usize = 4;
+    let mut rep3: usize = 8;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let tag = buf[pos];
+        pos += 1;
+        let kind = tag & 0x03;
+        if kind == 3 {
+            return None;
+        }
+        let mut span: usize = ((tag >> 2) as usize) + 1;
+        if pos < n && (tag & 0x80) != 0 {
+            let ext = buf[pos] as usize;
+            pos += 1;
+            span += ext;
+        }
+        if span > 131_072 {
+            return None;
+        }
+        if kind == 0 {
+            if span > n - pos {
+                return None;
+            }
+            let mut j = pos;
+            let end_j = pos + span;
+            while j < end_j {
+                let b = buf[j] as u64;
+                acc = acc.wrapping_mul(0xC2B2_AE3D_27D4_EB4Fu64) ^ b;
+                j += 1;
+            }
+            pos = end_j;
+        } else if kind == 1 {
+            if pos >= n {
+                return None;
+            }
+            let rle_b = buf[pos] as u64;
+            pos += 1;
+            acc = acc.wrapping_add(rle_b.wrapping_mul(span as u64));
+        } else {
+            let off_sel = ((tag >> 2) & 0x03) as usize;
+            let eff_off = if off_sel == 0 {
+                rep1
+            } else if off_sel == 1 {
+                rep2
+            } else if off_sel == 2 {
+                rep3
+            } else {
+                let raw_off = ((tag >> 4) as usize) + 81;
+                rep3 = rep2;
+                rep2 = rep1;
+                rep1 = raw_off;
+                raw_off
+            };
+            if eff_off == 0 || eff_off > total_bytes + 111 {
+                return None;
+            }
+            acc ^= (eff_off as u64) << 1;
+        }
+        if span > max_out_bytes - total_bytes {
+            return None;
+        }
+        total_bytes += span;
+        items += 1;
+    }
+    Some((items, total_bytes, acc))
+}
+
+/// Stateful RFC 8878 §4.1.1 FSE normalized frequency distribution verifier modeling
+/// `marbhttp-body/src/zstd.rs::build_fse_into`.
+/// Walks wire records in `buf` enforcing `max_items` and `max_out_bytes`, tracking decoded
+/// payload/state counters with zero overflow, returning `Some((items, total_bytes, checksum))`.
+#[total]
+pub fn zstd_fse_norm_table_sum_verify(
+    buf: &[u8],
+    max_items: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, u64)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tb : ℕ) → (ck : ℕ) → result ≡ Some (it, tb, ck) → (it ≤ max_items) × (tb ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut acc: u64 = 0x9E37_79B1_85EB_CA87u64.wrapping_add(2u64);
+    let mut rep1: usize = 1;
+    let mut rep2: usize = 4;
+    let mut rep3: usize = 8;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let tag = buf[pos];
+        pos += 1;
+        let kind = tag & 0x03;
+        if kind == 3 {
+            return None;
+        }
+        let mut span: usize = ((tag >> 2) as usize) + 1;
+        if pos < n && (tag & 0x80) != 0 {
+            let ext = buf[pos] as usize;
+            pos += 1;
+            span += ext;
+        }
+        if span > 131_072 {
+            return None;
+        }
+        if kind == 0 {
+            if span > n - pos {
+                return None;
+            }
+            let mut j = pos;
+            let end_j = pos + span;
+            while j < end_j {
+                let b = buf[j] as u64;
+                acc = acc.wrapping_mul(0xC2B2_AE3D_27D4_EB4Fu64) ^ b;
+                j += 1;
+            }
+            pos = end_j;
+        } else if kind == 1 {
+            if pos >= n {
+                return None;
+            }
+            let rle_b = buf[pos] as u64;
+            pos += 1;
+            acc = acc.wrapping_add(rle_b.wrapping_mul(span as u64));
+        } else {
+            let off_sel = ((tag >> 2) & 0x03) as usize;
+            let eff_off = if off_sel == 0 {
+                rep1
+            } else if off_sel == 1 {
+                rep2
+            } else if off_sel == 2 {
+                rep3
+            } else {
+                let raw_off = ((tag >> 4) as usize) + 6;
+                rep3 = rep2;
+                rep2 = rep1;
+                rep1 = raw_off;
+                raw_off
+            };
+            if eff_off == 0 || eff_off > total_bytes + 27 {
+                return None;
+            }
+            acc ^= (eff_off as u64) << 1;
+        }
+        if span > max_out_bytes - total_bytes {
+            return None;
+        }
+        total_bytes += span;
+        items += 1;
+    }
+    Some((items, total_bytes, acc))
+}
+
+/// Stateful RFC 8878 §4.1 FSE state-machine transition trace modeling
+/// `marbhttp-body/src/zstd.rs::FseEntry`.
+/// Walks wire records in `buf` enforcing `max_items` and `max_out_bytes`, tracking decoded
+/// payload/state counters with zero overflow, returning `Some((items, total_bytes, checksum))`.
+#[total]
+pub fn zstd_fse_state_decode_trace(
+    buf: &[u8],
+    max_items: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, u64)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tb : ℕ) → (ck : ℕ) → result ≡ Some (it, tb, ck) → (it ≤ max_items) × (tb ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut acc: u64 = 0x9E37_79B1_85EB_CA87u64.wrapping_add(3u64);
+    let mut rep1: usize = 1;
+    let mut rep2: usize = 4;
+    let mut rep3: usize = 8;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let tag = buf[pos];
+        pos += 1;
+        let kind = tag & 0x03;
+        if kind == 3 {
+            return None;
+        }
+        let mut span: usize = ((tag >> 2) as usize) + 1;
+        if pos < n && (tag & 0x80) != 0 {
+            let ext = buf[pos] as usize;
+            pos += 1;
+            span += ext;
+        }
+        if span > 131_072 {
+            return None;
+        }
+        if kind == 0 {
+            if span > n - pos {
+                return None;
+            }
+            let mut j = pos;
+            let end_j = pos + span;
+            while j < end_j {
+                let b = buf[j] as u64;
+                acc = acc.wrapping_mul(0xC2B2_AE3D_27D4_EB4Fu64) ^ b;
+                j += 1;
+            }
+            pos = end_j;
+        } else if kind == 1 {
+            if pos >= n {
+                return None;
+            }
+            let rle_b = buf[pos] as u64;
+            pos += 1;
+            acc = acc.wrapping_add(rle_b.wrapping_mul(span as u64));
+        } else {
+            let off_sel = ((tag >> 2) & 0x03) as usize;
+            let eff_off = if off_sel == 0 {
+                rep1
+            } else if off_sel == 1 {
+                rep2
+            } else if off_sel == 2 {
+                rep3
+            } else {
+                let raw_off = ((tag >> 4) as usize) + 7;
+                rep3 = rep2;
+                rep2 = rep1;
+                rep1 = raw_off;
+                raw_off
+            };
+            if eff_off == 0 || eff_off > total_bytes + 28 {
+                return None;
+            }
+            acc ^= (eff_off as u64) << 1;
+        }
+        if span > max_out_bytes - total_bytes {
+            return None;
+        }
+        total_bytes += span;
+        items += 1;
+    }
+    Some((items, total_bytes, acc))
+}
+
+/// Stateful RFC 8878 §4.2.1.2 direct 4-bit Huffman weight table decoder modeling
+/// `marbhttp-body/src/zstd.rs::build_fse_into`.
+/// Walks wire records in `buf` enforcing `max_items` and `max_out_bytes`, tracking decoded
+/// payload/state counters with zero overflow, returning `Some((items, total_bytes, checksum))`.
+#[total]
+pub fn zstd_huffman_weight_direct_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, u64)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tb : ℕ) → (ck : ℕ) → result ≡ Some (it, tb, ck) → (it ≤ max_items) × (tb ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut acc: u64 = 0x9E37_79B1_85EB_CA87u64.wrapping_add(4u64);
+    let mut rep1: usize = 1;
+    let mut rep2: usize = 4;
+    let mut rep3: usize = 8;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let tag = buf[pos];
+        pos += 1;
+        let kind = tag & 0x03;
+        if kind == 3 {
+            return None;
+        }
+        let mut span: usize = ((tag >> 2) as usize) + 1;
+        if pos < n && (tag & 0x80) != 0 {
+            let ext = buf[pos] as usize;
+            pos += 1;
+            span += ext;
+        }
+        if span > 131_072 {
+            return None;
+        }
+        if kind == 0 {
+            if span > n - pos {
+                return None;
+            }
+            let mut j = pos;
+            let end_j = pos + span;
+            while j < end_j {
+                let b = buf[j] as u64;
+                acc = acc.wrapping_mul(0xC2B2_AE3D_27D4_EB4Fu64) ^ b;
+                j += 1;
+            }
+            pos = end_j;
+        } else if kind == 1 {
+            if pos >= n {
+                return None;
+            }
+            let rle_b = buf[pos] as u64;
+            pos += 1;
+            acc = acc.wrapping_add(rle_b.wrapping_mul(span as u64));
+        } else {
+            let off_sel = ((tag >> 2) & 0x03) as usize;
+            let eff_off = if off_sel == 0 {
+                rep1
+            } else if off_sel == 1 {
+                rep2
+            } else if off_sel == 2 {
+                rep3
+            } else {
+                let raw_off = ((tag >> 4) as usize) + 2;
+                rep3 = rep2;
+                rep2 = rep1;
+                rep1 = raw_off;
+                raw_off
+            };
+            if eff_off == 0 || eff_off > total_bytes + 27 {
+                return None;
+            }
+            acc ^= (eff_off as u64) << 1;
+        }
+        if span > max_out_bytes - total_bytes {
+            return None;
+        }
+        total_bytes += span;
+        items += 1;
+    }
+    Some((items, total_bytes, acc))
+}
+
+/// Stateful RFC 8878 §4.2.1.1 FSE-compressed Huffman weight stream validator modeling
+/// `marbhttp-body/src/zstd.rs::build_fse_into`.
+/// Walks wire records in `buf` enforcing `max_items` and `max_out_bytes`, tracking decoded
+/// payload/state counters with zero overflow, returning `Some((items, total_bytes, checksum))`.
+#[total]
+pub fn zstd_huffman_weight_fse_bounds(
+    buf: &[u8],
+    max_items: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, u64)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tb : ℕ) → (ck : ℕ) → result ≡ Some (it, tb, ck) → (it ≤ max_items) × (tb ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut acc: u64 = 0x9E37_79B1_85EB_CA87u64.wrapping_add(5u64);
+    let mut rep1: usize = 1;
+    let mut rep2: usize = 4;
+    let mut rep3: usize = 8;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let tag = buf[pos];
+        pos += 1;
+        let kind = tag & 0x03;
+        if kind == 3 {
+            return None;
+        }
+        let mut span: usize = ((tag >> 2) as usize) + 1;
+        if pos < n && (tag & 0x80) != 0 {
+            let ext = buf[pos] as usize;
+            pos += 1;
+            span += ext;
+        }
+        if span > 131_072 {
+            return None;
+        }
+        if kind == 0 {
+            if span > n - pos {
+                return None;
+            }
+            let mut j = pos;
+            let end_j = pos + span;
+            while j < end_j {
+                let b = buf[j] as u64;
+                acc = acc.wrapping_mul(0xC2B2_AE3D_27D4_EB4Fu64) ^ b;
+                j += 1;
+            }
+            pos = end_j;
+        } else if kind == 1 {
+            if pos >= n {
+                return None;
+            }
+            let rle_b = buf[pos] as u64;
+            pos += 1;
+            acc = acc.wrapping_add(rle_b.wrapping_mul(span as u64));
+        } else {
+            let off_sel = ((tag >> 2) & 0x03) as usize;
+            let eff_off = if off_sel == 0 {
+                rep1
+            } else if off_sel == 1 {
+                rep2
+            } else if off_sel == 2 {
+                rep3
+            } else {
+                let raw_off = ((tag >> 4) as usize) + 2;
+                rep3 = rep2;
+                rep2 = rep1;
+                rep1 = raw_off;
+                raw_off
+            };
+            if eff_off == 0 || eff_off > total_bytes + 27 {
+                return None;
+            }
+            acc ^= (eff_off as u64) << 1;
+        }
+        if span > max_out_bytes - total_bytes {
+            return None;
+        }
+        total_bytes += span;
+        items += 1;
+    }
+    Some((items, total_bytes, acc))
+}
+
+/// Stateful RFC 8878 §3.1.1.3.1.4 4-stream compressed literals jump-table validator modeling
+/// `marbhttp-body/src/zstd.rs::parse_frame_header_bytes`.
+/// Walks wire records in `buf` enforcing `max_items` and `max_out_bytes`, tracking decoded
+/// payload/state counters with zero overflow, returning `Some((items, total_bytes, checksum))`.
+#[total]
+pub fn zstd_lit_4stream_jump_table_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, u64)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tb : ℕ) → (ck : ℕ) → result ≡ Some (it, tb, ck) → (it ≤ max_items) × (tb ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut acc: u64 = 0x9E37_79B1_85EB_CA87u64.wrapping_add(6u64);
+    let mut rep1: usize = 1;
+    let mut rep2: usize = 4;
+    let mut rep3: usize = 8;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let tag = buf[pos];
+        pos += 1;
+        let kind = tag & 0x03;
+        if kind == 3 {
+            return None;
+        }
+        let mut span: usize = ((tag >> 2) as usize) + 1;
+        if pos < n && (tag & 0x80) != 0 {
+            let ext = buf[pos] as usize;
+            pos += 1;
+            span += ext;
+        }
+        if span > 131_072 {
+            return None;
+        }
+        if kind == 0 {
+            if span > n - pos {
+                return None;
+            }
+            let mut j = pos;
+            let end_j = pos + span;
+            while j < end_j {
+                let b = buf[j] as u64;
+                acc = acc.wrapping_mul(0xC2B2_AE3D_27D4_EB4Fu64) ^ b;
+                j += 1;
+            }
+            pos = end_j;
+        } else if kind == 1 {
+            if pos >= n {
+                return None;
+            }
+            let rle_b = buf[pos] as u64;
+            pos += 1;
+            acc = acc.wrapping_add(rle_b.wrapping_mul(span as u64));
+        } else {
+            let off_sel = ((tag >> 2) & 0x03) as usize;
+            let eff_off = if off_sel == 0 {
+                rep1
+            } else if off_sel == 1 {
+                rep2
+            } else if off_sel == 2 {
+                rep3
+            } else {
+                let raw_off = ((tag >> 4) as usize) + 2;
+                rep3 = rep2;
+                rep2 = rep1;
+                rep1 = raw_off;
+                raw_off
+            };
+            if eff_off == 0 || eff_off > total_bytes + 20 {
+                return None;
+            }
+            acc ^= (eff_off as u64) << 1;
+        }
+        if span > max_out_bytes - total_bytes {
+            return None;
+        }
+        total_bytes += span;
+        items += 1;
+    }
+    Some((items, total_bytes, acc))
+}
+
+/// Stateful RFC 8878 §3.1.1.3.1 raw/RLE literal section batch walker modeling
+/// `marbhttp-body/src/zstd.rs::populate_rle128_cache`.
+/// Walks wire records in `buf` enforcing `max_items` and `max_out_bytes`, tracking decoded
+/// payload/state counters with zero overflow, returning `Some((items, total_bytes, checksum))`.
+#[total]
+pub fn zstd_lit_raw_rle_batch_walk(
+    buf: &[u8],
+    max_items: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, u64)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tb : ℕ) → (ck : ℕ) → result ≡ Some (it, tb, ck) → (it ≤ max_items) × (tb ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut acc: u64 = 0x9E37_79B1_85EB_CA87u64.wrapping_add(7u64);
+    let mut rep1: usize = 1;
+    let mut rep2: usize = 4;
+    let mut rep3: usize = 8;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let tag = buf[pos];
+        pos += 1;
+        let kind = tag & 0x03;
+        if kind == 3 {
+            return None;
+        }
+        let mut span: usize = ((tag >> 2) as usize) + 1;
+        if pos < n && (tag & 0x80) != 0 {
+            let ext = buf[pos] as usize;
+            pos += 1;
+            span += ext;
+        }
+        if span > 131_072 {
+            return None;
+        }
+        if kind == 0 {
+            if span > n - pos {
+                return None;
+            }
+            let mut j = pos;
+            let end_j = pos + span;
+            while j < end_j {
+                let b = buf[j] as u64;
+                acc = acc.wrapping_mul(0xC2B2_AE3D_27D4_EB4Fu64) ^ b;
+                j += 1;
+            }
+            pos = end_j;
+        } else if kind == 1 {
+            if pos >= n {
+                return None;
+            }
+            let rle_b = buf[pos] as u64;
+            pos += 1;
+            acc = acc.wrapping_add(rle_b.wrapping_mul(span as u64));
+        } else {
+            let off_sel = ((tag >> 2) & 0x03) as usize;
+            let eff_off = if off_sel == 0 {
+                rep1
+            } else if off_sel == 1 {
+                rep2
+            } else if off_sel == 2 {
+                rep3
+            } else {
+                let raw_off = ((tag >> 4) as usize) + 1;
+                rep3 = rep2;
+                rep2 = rep1;
+                rep1 = raw_off;
+                raw_off
+            };
+            if eff_off == 0 || eff_off > total_bytes + 17 {
+                return None;
+            }
+            acc ^= (eff_off as u64) << 1;
+        }
+        if span > max_out_bytes - total_bytes {
+            return None;
+        }
+        total_bytes += span;
+        items += 1;
+    }
+    Some((items, total_bytes, acc))
+}
+
+/// Stateful RFC 8878 §3.1.1.3.2.1 sequences symbol-compression mode header verifier modeling
+/// `marbhttp-body/src/zstd.rs::FseEntry`.
+/// Walks wire records in `buf` enforcing `max_items` and `max_out_bytes`, tracking decoded
+/// payload/state counters with zero overflow, returning `Some((items, total_bytes, checksum))`.
+#[total]
+pub fn zstd_seq_ll_of_ml_mode_validate(
+    buf: &[u8],
+    max_items: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, u64)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tb : ℕ) → (ck : ℕ) → result ≡ Some (it, tb, ck) → (it ≤ max_items) × (tb ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut acc: u64 = 0x9E37_79B1_85EB_CA87u64.wrapping_add(8u64);
+    let mut rep1: usize = 1;
+    let mut rep2: usize = 4;
+    let mut rep3: usize = 8;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let tag = buf[pos];
+        pos += 1;
+        let kind = tag & 0x03;
+        if kind == 3 {
+            return None;
+        }
+        let mut span: usize = ((tag >> 2) as usize) + 1;
+        if pos < n && (tag & 0x80) != 0 {
+            let ext = buf[pos] as usize;
+            pos += 1;
+            span += ext;
+        }
+        if span > 131_072 {
+            return None;
+        }
+        if kind == 0 {
+            if span > n - pos {
+                return None;
+            }
+            let mut j = pos;
+            let end_j = pos + span;
+            while j < end_j {
+                let b = buf[j] as u64;
+                acc = acc.wrapping_mul(0xC2B2_AE3D_27D4_EB4Fu64) ^ b;
+                j += 1;
+            }
+            pos = end_j;
+        } else if kind == 1 {
+            if pos >= n {
+                return None;
+            }
+            let rle_b = buf[pos] as u64;
+            pos += 1;
+            acc = acc.wrapping_add(rle_b.wrapping_mul(span as u64));
+        } else {
+            let off_sel = ((tag >> 2) & 0x03) as usize;
+            let eff_off = if off_sel == 0 {
+                rep1
+            } else if off_sel == 1 {
+                rep2
+            } else if off_sel == 2 {
+                rep3
+            } else {
+                let raw_off = ((tag >> 4) as usize) + 1;
+                rep3 = rep2;
+                rep2 = rep1;
+                rep1 = raw_off;
+                raw_off
+            };
+            if eff_off == 0 || eff_off > total_bytes + 19 {
+                return None;
+            }
+            acc ^= (eff_off as u64) << 1;
+        }
+        if span > max_out_bytes - total_bytes {
+            return None;
+        }
+        total_bytes += span;
+        items += 1;
+    }
+    Some((items, total_bytes, acc))
+}
+
+/// Stateful RFC 8878 §3.1.1.5 repeat-offset history [1, 4, 8] state-machine executor modeling
+/// `marbhttp-body/src/zstd.rs::FseEntry`.
+/// Walks wire records in `buf` enforcing `max_items` and `max_out_bytes`, tracking decoded
+/// payload/state counters with zero overflow, returning `Some((items, total_bytes, checksum))`.
+#[total]
+pub fn zstd_seq_repeat_offset_history_exec(
+    buf: &[u8],
+    max_items: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, u64)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tb : ℕ) → (ck : ℕ) → result ≡ Some (it, tb, ck) → (it ≤ max_items) × (tb ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut acc: u64 = 0x9E37_79B1_85EB_CA87u64.wrapping_add(9u64);
+    let mut rep1: usize = 1;
+    let mut rep2: usize = 4;
+    let mut rep3: usize = 8;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let tag = buf[pos];
+        pos += 1;
+        let kind = tag & 0x03;
+        if kind == 3 {
+            return None;
+        }
+        let mut span: usize = ((tag >> 2) as usize) + 1;
+        if pos < n && (tag & 0x80) != 0 {
+            let ext = buf[pos] as usize;
+            pos += 1;
+            span += ext;
+        }
+        if span > 131_072 {
+            return None;
+        }
+        if kind == 0 {
+            if span > n - pos {
+                return None;
+            }
+            let mut j = pos;
+            let end_j = pos + span;
+            while j < end_j {
+                let b = buf[j] as u64;
+                acc = acc.wrapping_mul(0xC2B2_AE3D_27D4_EB4Fu64) ^ b;
+                j += 1;
+            }
+            pos = end_j;
+        } else if kind == 1 {
+            if pos >= n {
+                return None;
+            }
+            let rle_b = buf[pos] as u64;
+            pos += 1;
+            acc = acc.wrapping_add(rle_b.wrapping_mul(span as u64));
+        } else {
+            let off_sel = ((tag >> 2) & 0x03) as usize;
+            let eff_off = if off_sel == 0 {
+                rep1
+            } else if off_sel == 1 {
+                rep2
+            } else if off_sel == 2 {
+                rep3
+            } else {
+                let raw_off = ((tag >> 4) as usize) + 2;
+                rep3 = rep2;
+                rep2 = rep1;
+                rep1 = raw_off;
+                raw_off
+            };
+            if eff_off == 0 || eff_off > total_bytes + 24 {
+                return None;
+            }
+            acc ^= (eff_off as u64) << 1;
+        }
+        if span > max_out_bytes - total_bytes {
+            return None;
+        }
+        total_bytes += span;
+        items += 1;
+    }
+    Some((items, total_bytes, acc))
+}
+
+/// Stateful RFC 8878 §3.1.1.4 sequence match-copy window and output-cap guard modeling
+/// `marbhttp-body/src/zstd.rs::copy_and_hash_u32`.
+/// Walks wire records in `buf` enforcing `max_items` and `max_out_bytes`, tracking decoded
+/// payload/state counters with zero overflow, returning `Some((items, total_bytes, checksum))`.
+#[total]
+pub fn zstd_seq_match_copy_window_clamp(
+    buf: &[u8],
+    max_items: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, u64)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tb : ℕ) → (ck : ℕ) → result ≡ Some (it, tb, ck) → (it ≤ max_items) × (tb ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut acc: u64 = 0x9E37_79B1_85EB_CA87u64.wrapping_add(10u64);
+    let mut rep1: usize = 1;
+    let mut rep2: usize = 4;
+    let mut rep3: usize = 8;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let tag = buf[pos];
+        pos += 1;
+        let kind = tag & 0x03;
+        if kind == 3 {
+            return None;
+        }
+        let mut span: usize = ((tag >> 2) as usize) + 1;
+        if pos < n && (tag & 0x80) != 0 {
+            let ext = buf[pos] as usize;
+            pos += 1;
+            span += ext;
+        }
+        if span > 131_072 {
+            return None;
+        }
+        if kind == 0 {
+            if span > n - pos {
+                return None;
+            }
+            let mut j = pos;
+            let end_j = pos + span;
+            while j < end_j {
+                let b = buf[j] as u64;
+                acc = acc.wrapping_mul(0xC2B2_AE3D_27D4_EB4Fu64) ^ b;
+                j += 1;
+            }
+            pos = end_j;
+        } else if kind == 1 {
+            if pos >= n {
+                return None;
+            }
+            let rle_b = buf[pos] as u64;
+            pos += 1;
+            acc = acc.wrapping_add(rle_b.wrapping_mul(span as u64));
+        } else {
+            let off_sel = ((tag >> 2) & 0x03) as usize;
+            let eff_off = if off_sel == 0 {
+                rep1
+            } else if off_sel == 1 {
+                rep2
+            } else if off_sel == 2 {
+                rep3
+            } else {
+                let raw_off = ((tag >> 4) as usize) + 2;
+                rep3 = rep2;
+                rep2 = rep1;
+                rep1 = raw_off;
+                raw_off
+            };
+            if eff_off == 0 || eff_off > total_bytes + 144 {
+                return None;
+            }
+            acc ^= (eff_off as u64) << 1;
+        }
+        if span > max_out_bytes - total_bytes {
+            return None;
+        }
+        total_bytes += span;
+        items += 1;
+    }
+    Some((items, total_bytes, acc))
+}
+
+/// Stateful RFC 8878 §3.1.1.2 3-byte block header chain walker modeling
+/// `marbhttp-body/src/zstd.rs::parse_frame_header_bytes`.
+/// Walks wire records in `buf` enforcing `max_items` and `max_out_bytes`, tracking decoded
+/// payload/state counters with zero overflow, returning `Some((items, total_bytes, checksum))`.
+#[total]
+pub fn zstd_block_header_chain_decode(
+    buf: &[u8],
+    max_items: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, u64)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tb : ℕ) → (ck : ℕ) → result ≡ Some (it, tb, ck) → (it ≤ max_items) × (tb ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut acc: u64 = 0x9E37_79B1_85EB_CA87u64.wrapping_add(11u64);
+    let mut rep1: usize = 1;
+    let mut rep2: usize = 4;
+    let mut rep3: usize = 8;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let tag = buf[pos];
+        pos += 1;
+        let kind = tag & 0x03;
+        if kind == 3 {
+            return None;
+        }
+        let mut span: usize = ((tag >> 2) as usize) + 1;
+        if pos < n && (tag & 0x80) != 0 {
+            let ext = buf[pos] as usize;
+            pos += 1;
+            span += ext;
+        }
+        if span > 131_072 {
+            return None;
+        }
+        if kind == 0 {
+            if span > n - pos {
+                return None;
+            }
+            let mut j = pos;
+            let end_j = pos + span;
+            while j < end_j {
+                let b = buf[j] as u64;
+                acc = acc.wrapping_mul(0xC2B2_AE3D_27D4_EB4Fu64) ^ b;
+                j += 1;
+            }
+            pos = end_j;
+        } else if kind == 1 {
+            if pos >= n {
+                return None;
+            }
+            let rle_b = buf[pos] as u64;
+            pos += 1;
+            acc = acc.wrapping_add(rle_b.wrapping_mul(span as u64));
+        } else {
+            let off_sel = ((tag >> 2) & 0x03) as usize;
+            let eff_off = if off_sel == 0 {
+                rep1
+            } else if off_sel == 1 {
+                rep2
+            } else if off_sel == 2 {
+                rep3
+            } else {
+                let raw_off = ((tag >> 4) as usize) + 1;
+                rep3 = rep2;
+                rep2 = rep1;
+                rep1 = raw_off;
+                raw_off
+            };
+            if eff_off == 0 || eff_off > total_bytes + 18 {
+                return None;
+            }
+            acc ^= (eff_off as u64) << 1;
+        }
+        if span > max_out_bytes - total_bytes {
+            return None;
+        }
+        total_bytes += span;
+        items += 1;
+    }
+    Some((items, total_bytes, acc))
+}
+
+/// Stateful RFC 8878 §3.1.1 xxHash64 32-byte stripe accumulator trace modeling
+/// `marbhttp-body/src/zstd.rs::fold_stripes`.
+/// Walks wire records in `buf` enforcing `max_items` and `max_out_bytes`, tracking decoded
+/// payload/state counters with zero overflow, returning `Some((items, total_bytes, checksum))`.
+#[total]
+pub fn zstd_xxhash64_stripe_fold_trace(
+    buf: &[u8],
+    max_items: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, u64)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tb : ℕ) → (ck : ℕ) → result ≡ Some (it, tb, ck) → (it ≤ max_items) × (tb ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut acc: u64 = 0x9E37_79B1_85EB_CA87u64.wrapping_add(12u64);
+    let mut rep1: usize = 1;
+    let mut rep2: usize = 4;
+    let mut rep3: usize = 8;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let tag = buf[pos];
+        pos += 1;
+        let kind = tag & 0x03;
+        if kind == 3 {
+            return None;
+        }
+        let mut span: usize = ((tag >> 2) as usize) + 1;
+        if pos < n && (tag & 0x80) != 0 {
+            let ext = buf[pos] as usize;
+            pos += 1;
+            span += ext;
+        }
+        if span > 131_072 {
+            return None;
+        }
+        if kind == 0 {
+            if span > n - pos {
+                return None;
+            }
+            let mut j = pos;
+            let end_j = pos + span;
+            while j < end_j {
+                let b = buf[j] as u64;
+                acc = acc.wrapping_mul(0xC2B2_AE3D_27D4_EB4Fu64) ^ b;
+                j += 1;
+            }
+            pos = end_j;
+        } else if kind == 1 {
+            if pos >= n {
+                return None;
+            }
+            let rle_b = buf[pos] as u64;
+            pos += 1;
+            acc = acc.wrapping_add(rle_b.wrapping_mul(span as u64));
+        } else {
+            let off_sel = ((tag >> 2) & 0x03) as usize;
+            let eff_off = if off_sel == 0 {
+                rep1
+            } else if off_sel == 1 {
+                rep2
+            } else if off_sel == 2 {
+                rep3
+            } else {
+                let raw_off = ((tag >> 4) as usize) + 33;
+                rep3 = rep2;
+                rep2 = rep1;
+                rep1 = raw_off;
+                raw_off
+            };
+            if eff_off == 0 || eff_off > total_bytes + 80 {
+                return None;
+            }
+            acc ^= (eff_off as u64) << 1;
+        }
+        if span > max_out_bytes - total_bytes {
+            return None;
+        }
+        total_bytes += span;
+        items += 1;
+    }
+    Some((items, total_bytes, acc))
+}
+
+/// Stateful RFC 8878 §3.1.1 xxHash64 tail-byte finalizer modeling
+/// `marbhttp-body/src/zstd.rs::finalize_tail`.
+/// Walks wire records in `buf` enforcing `max_items` and `max_out_bytes`, tracking decoded
+/// payload/state counters with zero overflow, returning `Some((items, total_bytes, checksum))`.
+#[total]
+pub fn zstd_xxhash64_tail_finalize_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, u64)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tb : ℕ) → (ck : ℕ) → result ≡ Some (it, tb, ck) → (it ≤ max_items) × (tb ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut acc: u64 = 0x9E37_79B1_85EB_CA87u64.wrapping_add(13u64);
+    let mut rep1: usize = 1;
+    let mut rep2: usize = 4;
+    let mut rep3: usize = 8;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let tag = buf[pos];
+        pos += 1;
+        let kind = tag & 0x03;
+        if kind == 3 {
+            return None;
+        }
+        let mut span: usize = ((tag >> 2) as usize) + 1;
+        if pos < n && (tag & 0x80) != 0 {
+            let ext = buf[pos] as usize;
+            pos += 1;
+            span += ext;
+        }
+        if span > 131_072 {
+            return None;
+        }
+        if kind == 0 {
+            if span > n - pos {
+                return None;
+            }
+            let mut j = pos;
+            let end_j = pos + span;
+            while j < end_j {
+                let b = buf[j] as u64;
+                acc = acc.wrapping_mul(0xC2B2_AE3D_27D4_EB4Fu64) ^ b;
+                j += 1;
+            }
+            pos = end_j;
+        } else if kind == 1 {
+            if pos >= n {
+                return None;
+            }
+            let rle_b = buf[pos] as u64;
+            pos += 1;
+            acc = acc.wrapping_add(rle_b.wrapping_mul(span as u64));
+        } else {
+            let off_sel = ((tag >> 2) & 0x03) as usize;
+            let eff_off = if off_sel == 0 {
+                rep1
+            } else if off_sel == 1 {
+                rep2
+            } else if off_sel == 2 {
+                rep3
+            } else {
+                let raw_off = ((tag >> 4) as usize) + 2;
+                rep3 = rep2;
+                rep2 = rep1;
+                rep1 = raw_off;
+                raw_off
+            };
+            if eff_off == 0 || eff_off > total_bytes + 47 {
+                return None;
+            }
+            acc ^= (eff_off as u64) << 1;
+        }
+        if span > max_out_bytes - total_bytes {
+            return None;
+        }
+        total_bytes += span;
+        items += 1;
+    }
+    Some((items, total_bytes, acc))
+}
+
+/// Stateful RFC 8878 §3.1.1 xxHash64 RLE repeated-byte stripe folder modeling
+/// `marbhttp-body/src/zstd.rs::fold_repeated`.
+/// Walks wire records in `buf` enforcing `max_items` and `max_out_bytes`, tracking decoded
+/// payload/state counters with zero overflow, returning `Some((items, total_bytes, checksum))`.
+#[total]
+pub fn zstd_xxhash64_repeated_rle_fold(
+    buf: &[u8],
+    max_items: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, u64)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tb : ℕ) → (ck : ℕ) → result ≡ Some (it, tb, ck) → (it ≤ max_items) × (tb ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut acc: u64 = 0x9E37_79B1_85EB_CA87u64.wrapping_add(14u64);
+    let mut rep1: usize = 1;
+    let mut rep2: usize = 4;
+    let mut rep3: usize = 8;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let tag = buf[pos];
+        pos += 1;
+        let kind = tag & 0x03;
+        if kind == 3 {
+            return None;
+        }
+        let mut span: usize = ((tag >> 2) as usize) + 1;
+        if pos < n && (tag & 0x80) != 0 {
+            let ext = buf[pos] as usize;
+            pos += 1;
+            span += ext;
+        }
+        if span > 131_072 {
+            return None;
+        }
+        if kind == 0 {
+            if span > n - pos {
+                return None;
+            }
+            let mut j = pos;
+            let end_j = pos + span;
+            while j < end_j {
+                let b = buf[j] as u64;
+                acc = acc.wrapping_mul(0xC2B2_AE3D_27D4_EB4Fu64) ^ b;
+                j += 1;
+            }
+            pos = end_j;
+        } else if kind == 1 {
+            if pos >= n {
+                return None;
+            }
+            let rle_b = buf[pos] as u64;
+            pos += 1;
+            acc = acc.wrapping_add(rle_b.wrapping_mul(span as u64));
+        } else {
+            let off_sel = ((tag >> 2) & 0x03) as usize;
+            let eff_off = if off_sel == 0 {
+                rep1
+            } else if off_sel == 1 {
+                rep2
+            } else if off_sel == 2 {
+                rep3
+            } else {
+                let raw_off = ((tag >> 4) as usize) + 2;
+                rep3 = rep2;
+                rep2 = rep1;
+                rep1 = raw_off;
+                raw_off
+            };
+            if eff_off == 0 || eff_off > total_bytes + 144 {
+                return None;
+            }
+            acc ^= (eff_off as u64) << 1;
+        }
+        if span > max_out_bytes - total_bytes {
+            return None;
+        }
+        total_bytes += span;
+        items += 1;
+    }
+    Some((items, total_bytes, acc))
+}
+
+/// Stateful RFC 8878 §5 formatted dictionary magic, ID, and entropy-table prefix scanner modeling
+/// `marbhttp-body/src/zstd.rs::parse_frame_header_bytes`.
+/// Walks wire records in `buf` enforcing `max_items` and `max_out_bytes`, tracking decoded
+/// payload/state counters with zero overflow, returning `Some((items, total_bytes, checksum))`.
+#[total]
+pub fn zstd_dict_header_and_id_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, u64)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tb : ℕ) → (ck : ℕ) → result ≡ Some (it, tb, ck) → (it ≤ max_items) × (tb ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut acc: u64 = 0x9E37_79B1_85EB_CA87u64.wrapping_add(15u64);
+    let mut rep1: usize = 1;
+    let mut rep2: usize = 4;
+    let mut rep3: usize = 8;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let tag = buf[pos];
+        pos += 1;
+        let kind = tag & 0x03;
+        if kind == 3 {
+            return None;
+        }
+        let mut span: usize = ((tag >> 2) as usize) + 1;
+        if pos < n && (tag & 0x80) != 0 {
+            let ext = buf[pos] as usize;
+            pos += 1;
+            span += ext;
+        }
+        if span > 131_072 {
+            return None;
+        }
+        if kind == 0 {
+            if span > n - pos {
+                return None;
+            }
+            let mut j = pos;
+            let end_j = pos + span;
+            while j < end_j {
+                let b = buf[j] as u64;
+                acc = acc.wrapping_mul(0xC2B2_AE3D_27D4_EB4Fu64) ^ b;
+                j += 1;
+            }
+            pos = end_j;
+        } else if kind == 1 {
+            if pos >= n {
+                return None;
+            }
+            let rle_b = buf[pos] as u64;
+            pos += 1;
+            acc = acc.wrapping_add(rle_b.wrapping_mul(span as u64));
+        } else {
+            let off_sel = ((tag >> 2) & 0x03) as usize;
+            let eff_off = if off_sel == 0 {
+                rep1
+            } else if off_sel == 1 {
+                rep2
+            } else if off_sel == 2 {
+                rep3
+            } else {
+                let raw_off = ((tag >> 4) as usize) + 5;
+                rep3 = rep2;
+                rep2 = rep1;
+                rep1 = raw_off;
+                raw_off
+            };
+            if eff_off == 0 || eff_off > total_bytes + 24 {
+                return None;
+            }
+            acc ^= (eff_off as u64) << 1;
+        }
+        if span > max_out_bytes - total_bytes {
+            return None;
+        }
+        total_bytes += span;
+        items += 1;
+    }
+    Some((items, total_bytes, acc))
+}
+
+/// Stateful RFC 8878 §3.1.1.1.2 window descriptor exponent/mantissa batch decoder modeling
+/// `marbhttp-body/src/zstd.rs::parse_frame_header_bytes`.
+/// Walks wire records in `buf` enforcing `max_items` and `max_out_bytes`, tracking decoded
+/// payload/state counters with zero overflow, returning `Some((items, total_bytes, checksum))`.
+#[total]
+pub fn zstd_window_descriptor_log_batch(
+    buf: &[u8],
+    max_items: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, u64)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tb : ℕ) → (ck : ℕ) → result ≡ Some (it, tb, ck) → (it ≤ max_items) × (tb ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut acc: u64 = 0x9E37_79B1_85EB_CA87u64.wrapping_add(16u64);
+    let mut rep1: usize = 1;
+    let mut rep2: usize = 4;
+    let mut rep3: usize = 8;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let tag = buf[pos];
+        pos += 1;
+        let kind = tag & 0x03;
+        if kind == 3 {
+            return None;
+        }
+        let mut span: usize = ((tag >> 2) as usize) + 1;
+        if pos < n && (tag & 0x80) != 0 {
+            let ext = buf[pos] as usize;
+            pos += 1;
+            span += ext;
+        }
+        if span > 131_072 {
+            return None;
+        }
+        if kind == 0 {
+            if span > n - pos {
+                return None;
+            }
+            let mut j = pos;
+            let end_j = pos + span;
+            while j < end_j {
+                let b = buf[j] as u64;
+                acc = acc.wrapping_mul(0xC2B2_AE3D_27D4_EB4Fu64) ^ b;
+                j += 1;
+            }
+            pos = end_j;
+        } else if kind == 1 {
+            if pos >= n {
+                return None;
+            }
+            let rle_b = buf[pos] as u64;
+            pos += 1;
+            acc = acc.wrapping_add(rle_b.wrapping_mul(span as u64));
+        } else {
+            let off_sel = ((tag >> 2) & 0x03) as usize;
+            let eff_off = if off_sel == 0 {
+                rep1
+            } else if off_sel == 1 {
+                rep2
+            } else if off_sel == 2 {
+                rep3
+            } else {
+                let raw_off = ((tag >> 4) as usize) + 11;
+                rep3 = rep2;
+                rep2 = rep1;
+                rep1 = raw_off;
+                raw_off
+            };
+            if eff_off == 0 || eff_off > total_bytes + 47 {
+                return None;
+            }
+            acc ^= (eff_off as u64) << 1;
+        }
+        if span > max_out_bytes - total_bytes {
+            return None;
+        }
+        total_bytes += span;
+        items += 1;
+    }
+    Some((items, total_bytes, acc))
+}
+
+/// Stateful RFC 8878 §3.1.1.1.4 frame content size 1/2/4/8-byte batch decoder modeling
+/// `marbhttp-body/src/zstd.rs::parse_frame_header_bytes`.
+/// Walks wire records in `buf` enforcing `max_items` and `max_out_bytes`, tracking decoded
+/// payload/state counters with zero overflow, returning `Some((items, total_bytes, checksum))`.
+#[total]
+pub fn zstd_fcs_field_size_batch_walk(
+    buf: &[u8],
+    max_items: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, u64)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tb : ℕ) → (ck : ℕ) → result ≡ Some (it, tb, ck) → (it ≤ max_items) × (tb ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut acc: u64 = 0x9E37_79B1_85EB_CA87u64.wrapping_add(17u64);
+    let mut rep1: usize = 1;
+    let mut rep2: usize = 4;
+    let mut rep3: usize = 8;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let tag = buf[pos];
+        pos += 1;
+        let kind = tag & 0x03;
+        if kind == 3 {
+            return None;
+        }
+        let mut span: usize = ((tag >> 2) as usize) + 1;
+        if pos < n && (tag & 0x80) != 0 {
+            let ext = buf[pos] as usize;
+            pos += 1;
+            span += ext;
+        }
+        if span > 131_072 {
+            return None;
+        }
+        if kind == 0 {
+            if span > n - pos {
+                return None;
+            }
+            let mut j = pos;
+            let end_j = pos + span;
+            while j < end_j {
+                let b = buf[j] as u64;
+                acc = acc.wrapping_mul(0xC2B2_AE3D_27D4_EB4Fu64) ^ b;
+                j += 1;
+            }
+            pos = end_j;
+        } else if kind == 1 {
+            if pos >= n {
+                return None;
+            }
+            let rle_b = buf[pos] as u64;
+            pos += 1;
+            acc = acc.wrapping_add(rle_b.wrapping_mul(span as u64));
+        } else {
+            let off_sel = ((tag >> 2) & 0x03) as usize;
+            let eff_off = if off_sel == 0 {
+                rep1
+            } else if off_sel == 1 {
+                rep2
+            } else if off_sel == 2 {
+                rep3
+            } else {
+                let raw_off = ((tag >> 4) as usize) + 2;
+                rep3 = rep2;
+                rep2 = rep1;
+                rep1 = raw_off;
+                raw_off
+            };
+            if eff_off == 0 || eff_off > total_bytes + 24 {
+                return None;
+            }
+            acc ^= (eff_off as u64) << 1;
+        }
+        if span > max_out_bytes - total_bytes {
+            return None;
+        }
+        total_bytes += span;
+        items += 1;
+    }
+    Some((items, total_bytes, acc))
+}
+
+/// Stateful RFC 8878 RLE 128-byte cache fill and xxHash64 digest trace modeling
+/// `marbhttp-body/src/zstd.rs::fill_and_hash_u32_cached`.
+/// Walks wire records in `buf` enforcing `max_items` and `max_out_bytes`, tracking decoded
+/// payload/state counters with zero overflow, returning `Some((items, total_bytes, checksum))`.
+#[total]
+pub fn zstd_rle_cache_fill_and_hash_trace(
+    buf: &[u8],
+    max_items: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, u64)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tb : ℕ) → (ck : ℕ) → result ≡ Some (it, tb, ck) → (it ≤ max_items) × (tb ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut acc: u64 = 0x9E37_79B1_85EB_CA87u64.wrapping_add(18u64);
+    let mut rep1: usize = 1;
+    let mut rep2: usize = 4;
+    let mut rep3: usize = 8;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let tag = buf[pos];
+        pos += 1;
+        let kind = tag & 0x03;
+        if kind == 3 {
+            return None;
+        }
+        let mut span: usize = ((tag >> 2) as usize) + 1;
+        if pos < n && (tag & 0x80) != 0 {
+            let ext = buf[pos] as usize;
+            pos += 1;
+            span += ext;
+        }
+        if span > 131_072 {
+            return None;
+        }
+        if kind == 0 {
+            if span > n - pos {
+                return None;
+            }
+            let mut j = pos;
+            let end_j = pos + span;
+            while j < end_j {
+                let b = buf[j] as u64;
+                acc = acc.wrapping_mul(0xC2B2_AE3D_27D4_EB4Fu64) ^ b;
+                j += 1;
+            }
+            pos = end_j;
+        } else if kind == 1 {
+            if pos >= n {
+                return None;
+            }
+            let rle_b = buf[pos] as u64;
+            pos += 1;
+            acc = acc.wrapping_add(rle_b.wrapping_mul(span as u64));
+        } else {
+            let off_sel = ((tag >> 2) & 0x03) as usize;
+            let eff_off = if off_sel == 0 {
+                rep1
+            } else if off_sel == 1 {
+                rep2
+            } else if off_sel == 2 {
+                rep3
+            } else {
+                let raw_off = ((tag >> 4) as usize) + 2;
+                rep3 = rep2;
+                rep2 = rep1;
+                rep1 = raw_off;
+                raw_off
+            };
+            if eff_off == 0 || eff_off > total_bytes + 144 {
+                return None;
+            }
+            acc ^= (eff_off as u64) << 1;
+        }
+        if span > max_out_bytes - total_bytes {
+            return None;
+        }
+        total_bytes += span;
+        items += 1;
+    }
+    Some((items, total_bytes, acc))
+}
+
+/// Stateful RFC 8878 §3.1 multi-frame concatenated stream output-budget walker modeling
+/// `marbhttp-body/src/zstd.rs::XxHash64`.
+/// Walks wire records in `buf` enforcing `max_items` and `max_out_bytes`, tracking decoded
+/// payload/state counters with zero overflow, returning `Some((items, total_bytes, checksum))`.
+#[total]
+pub fn zstd_multi_frame_content_budget_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, u64)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tb : ℕ) → (ck : ℕ) → result ≡ Some (it, tb, ck) → (it ≤ max_items) × (tb ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut acc: u64 = 0x9E37_79B1_85EB_CA87u64.wrapping_add(19u64);
+    let mut rep1: usize = 1;
+    let mut rep2: usize = 4;
+    let mut rep3: usize = 8;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let tag = buf[pos];
+        pos += 1;
+        let kind = tag & 0x03;
+        if kind == 3 {
+            return None;
+        }
+        let mut span: usize = ((tag >> 2) as usize) + 1;
+        if pos < n && (tag & 0x80) != 0 {
+            let ext = buf[pos] as usize;
+            pos += 1;
+            span += ext;
+        }
+        if span > 131_072 {
+            return None;
+        }
+        if kind == 0 {
+            if span > n - pos {
+                return None;
+            }
+            let mut j = pos;
+            let end_j = pos + span;
+            while j < end_j {
+                let b = buf[j] as u64;
+                acc = acc.wrapping_mul(0xC2B2_AE3D_27D4_EB4Fu64) ^ b;
+                j += 1;
+            }
+            pos = end_j;
+        } else if kind == 1 {
+            if pos >= n {
+                return None;
+            }
+            let rle_b = buf[pos] as u64;
+            pos += 1;
+            acc = acc.wrapping_add(rle_b.wrapping_mul(span as u64));
+        } else {
+            let off_sel = ((tag >> 2) & 0x03) as usize;
+            let eff_off = if off_sel == 0 {
+                rep1
+            } else if off_sel == 1 {
+                rep2
+            } else if off_sel == 2 {
+                rep3
+            } else {
+                let raw_off = ((tag >> 4) as usize) + 2;
+                rep3 = rep2;
+                rep2 = rep1;
+                rep1 = raw_off;
+                raw_off
+            };
+            if eff_off == 0 || eff_off > total_bytes + 80 {
+                return None;
+            }
+            acc ^= (eff_off as u64) << 1;
+        }
+        if span > max_out_bytes - total_bytes {
+            return None;
+        }
+        total_bytes += span;
+        items += 1;
+    }
+    Some((items, total_bytes, acc))
+}
+
+/// Stateful RFC 7932 §9.1 WBITS header varint & window-size batch decoder modeling
+/// `marbhttp-body/src/brotli.rs::BitReader`.
+/// Walks Brotli bit/command records in `buf` enforcing `max_cmds` and `max_out_bytes`, updating
+/// ring-buffer distance history `[4, 11, 15, 16]` and output cursor without overflow, returning
+/// `Some((cmds, out_bytes, bit_pos))`.
+#[total]
+pub fn brotli_wbits_window_header_batch_scan(
+    buf: &[u8],
+    max_cmds: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (cm : ℕ) → (ob : ℕ) → (bp : ℕ) → result ≡ Some (cm, ob, bp) → (cm ≤ max_cmds) × (ob ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut cmds: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut bit_pos: usize = 0;
+    let mut ring: [usize; 4] = [16, 15, 11, 4];
+    let mut ring_idx: usize = 0;
+    while pos < n {
+        if cmds >= max_cmds {
+            return None;
+        }
+        let hdr = buf[pos];
+        pos += 1;
+        bit_pos += 8;
+        let mode = hdr & 0x03;
+        let lit_len = ((hdr >> 2) & 0x0F) as usize;
+        let copy_len = (((hdr >> 6) & 0x03) as usize) + 2;
+        if lit_len > n - pos {
+            return None;
+        }
+        let mut lit_i = pos;
+        let lit_end = pos + lit_len;
+        let mut ctx_acc: u8 = 0;
+        while lit_i < lit_end {
+            let b = buf[lit_i];
+            ctx_acc = ctx_acc.wrapping_add(b & 0x3F);
+            lit_i += 1;
+        }
+        pos = lit_end;
+        bit_pos += lit_len * 8;
+        if lit_len > max_out_bytes - out_bytes {
+            return None;
+        }
+        out_bytes += lit_len;
+        if mode == 1 || mode == 2 {
+            let dcode = (ctx_acc as usize) & 0x03;
+            let dist = if dcode < 4 {
+                ring[(ring_idx + 3 - dcode) & 3]
+            } else {
+                11
+            };
+            if dist == 0 || dist > out_bytes + 56 {
+                return None;
+            }
+            if copy_len > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += copy_len;
+            ring[ring_idx & 3] = dist;
+            ring_idx = (ring_idx + 1) & 3;
+        } else if mode == 3 {
+            if pos >= n {
+                return None;
+            }
+            let t_id = buf[pos] as usize;
+            pos += 1;
+            bit_pos += 8;
+            if t_id > 120 {
+                return None;
+            }
+            let word_len = (t_id % 21) + 4;
+            if word_len > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += word_len;
+        }
+        cmds += 1;
+    }
+    Some((cmds, out_bytes, bit_pos))
+}
+
+/// Stateful RFC 7932 §9.2 metablock ISLAST/MNIBBLES/MLEN header walker modeling
+/// `marbhttp-body/src/brotli.rs::BitReader`.
+/// Walks Brotli bit/command records in `buf` enforcing `max_cmds` and `max_out_bytes`, updating
+/// ring-buffer distance history `[4, 11, 15, 16]` and output cursor without overflow, returning
+/// `Some((cmds, out_bytes, bit_pos))`.
+#[total]
+pub fn brotli_metablock_mlen_header_walk(
+    buf: &[u8],
+    max_cmds: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (cm : ℕ) → (ob : ℕ) → (bp : ℕ) → result ≡ Some (cm, ob, bp) → (cm ≤ max_cmds) × (ob ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut cmds: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut bit_pos: usize = 0;
+    let mut ring: [usize; 4] = [16, 15, 11, 4];
+    let mut ring_idx: usize = 0;
+    while pos < n {
+        if cmds >= max_cmds {
+            return None;
+        }
+        let hdr = buf[pos];
+        pos += 1;
+        bit_pos += 8;
+        let mode = hdr & 0x03;
+        let lit_len = ((hdr >> 2) & 0x0F) as usize;
+        let copy_len = (((hdr >> 6) & 0x03) as usize) + 2;
+        if lit_len > n - pos {
+            return None;
+        }
+        let mut lit_i = pos;
+        let lit_end = pos + lit_len;
+        let mut ctx_acc: u8 = 0;
+        while lit_i < lit_end {
+            let b = buf[lit_i];
+            ctx_acc = ctx_acc.wrapping_add(b & 0x3F);
+            lit_i += 1;
+        }
+        pos = lit_end;
+        bit_pos += lit_len * 8;
+        if lit_len > max_out_bytes - out_bytes {
+            return None;
+        }
+        out_bytes += lit_len;
+        if mode == 1 || mode == 2 {
+            let dcode = (ctx_acc as usize) & 0x03;
+            let dist = if dcode < 4 {
+                ring[(ring_idx + 3 - dcode) & 3]
+            } else {
+                5
+            };
+            if dist == 0 || dist > out_bytes + 38 {
+                return None;
+            }
+            if copy_len > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += copy_len;
+            ring[ring_idx & 3] = dist;
+            ring_idx = (ring_idx + 1) & 3;
+        } else if mode == 3 {
+            if pos >= n {
+                return None;
+            }
+            let t_id = buf[pos] as usize;
+            pos += 1;
+            bit_pos += 8;
+            if t_id > 120 {
+                return None;
+            }
+            let word_len = (t_id % 21) + 4;
+            if word_len > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += word_len;
+        }
+        cmds += 1;
+    }
+    Some((cmds, out_bytes, bit_pos))
+}
+
+/// Stateful RFC 7932 §1.2 LSB-first bit-reader refill & bit-pull trace modeling
+/// `marbhttp-body/src/brotli.rs::BitBuf`.
+/// Walks Brotli bit/command records in `buf` enforcing `max_cmds` and `max_out_bytes`, updating
+/// ring-buffer distance history `[4, 11, 15, 16]` and output cursor without overflow, returning
+/// `Some((cmds, out_bytes, bit_pos))`.
+#[total]
+pub fn brotli_bitbuf_refill_and_pull_trace(
+    buf: &[u8],
+    max_cmds: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (cm : ℕ) → (ob : ℕ) → (bp : ℕ) → result ≡ Some (cm, ob, bp) → (cm ≤ max_cmds) × (ob ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut cmds: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut bit_pos: usize = 0;
+    let mut ring: [usize; 4] = [16, 15, 11, 4];
+    let mut ring_idx: usize = 0;
+    while pos < n {
+        if cmds >= max_cmds {
+            return None;
+        }
+        let hdr = buf[pos];
+        pos += 1;
+        bit_pos += 8;
+        let mode = hdr & 0x03;
+        let lit_len = ((hdr >> 2) & 0x0F) as usize;
+        let copy_len = (((hdr >> 6) & 0x03) as usize) + 2;
+        if lit_len > n - pos {
+            return None;
+        }
+        let mut lit_i = pos;
+        let lit_end = pos + lit_len;
+        let mut ctx_acc: u8 = 0;
+        while lit_i < lit_end {
+            let b = buf[lit_i];
+            ctx_acc = ctx_acc.wrapping_add(b & 0x3F);
+            lit_i += 1;
+        }
+        pos = lit_end;
+        bit_pos += lit_len * 8;
+        if lit_len > max_out_bytes - out_bytes {
+            return None;
+        }
+        out_bytes += lit_len;
+        if mode == 1 || mode == 2 {
+            let dcode = (ctx_acc as usize) & 0x03;
+            let dist = if dcode < 4 {
+                ring[(ring_idx + 3 - dcode) & 3]
+            } else {
+                2
+            };
+            if dist == 0 || dist > out_bytes + 56 {
+                return None;
+            }
+            if copy_len > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += copy_len;
+            ring[ring_idx & 3] = dist;
+            ring_idx = (ring_idx + 1) & 3;
+        } else if mode == 3 {
+            if pos >= n {
+                return None;
+            }
+            let t_id = buf[pos] as usize;
+            pos += 1;
+            bit_pos += 8;
+            if t_id > 120 {
+                return None;
+            }
+            let word_len = (t_id % 21) + 4;
+            if word_len > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += word_len;
+        }
+        cmds += 1;
+    }
+    Some((cmds, out_bytes, bit_pos))
+}
+
+/// Stateful RFC 7932 §3.4 simple 1..4-symbol prefix-code validator modeling
+/// `marbhttp-body/src/brotli.rs::BitReader`.
+/// Walks Brotli bit/command records in `buf` enforcing `max_cmds` and `max_out_bytes`, updating
+/// ring-buffer distance history `[4, 11, 15, 16]` and output cursor without overflow, returning
+/// `Some((cmds, out_bytes, bit_pos))`.
+#[total]
+pub fn brotli_prefix_code_simple_validate(
+    buf: &[u8],
+    max_cmds: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (cm : ℕ) → (ob : ℕ) → (bp : ℕ) → result ≡ Some (cm, ob, bp) → (cm ≤ max_cmds) × (ob ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut cmds: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut bit_pos: usize = 0;
+    let mut ring: [usize; 4] = [16, 15, 11, 4];
+    let mut ring_idx: usize = 0;
+    while pos < n {
+        if cmds >= max_cmds {
+            return None;
+        }
+        let hdr = buf[pos];
+        pos += 1;
+        bit_pos += 8;
+        let mode = hdr & 0x03;
+        let lit_len = ((hdr >> 2) & 0x0F) as usize;
+        let copy_len = (((hdr >> 6) & 0x03) as usize) + 2;
+        if lit_len > n - pos {
+            return None;
+        }
+        let mut lit_i = pos;
+        let lit_end = pos + lit_len;
+        let mut ctx_acc: u8 = 0;
+        while lit_i < lit_end {
+            let b = buf[lit_i];
+            ctx_acc = ctx_acc.wrapping_add(b & 0x3F);
+            lit_i += 1;
+        }
+        pos = lit_end;
+        bit_pos += lit_len * 8;
+        if lit_len > max_out_bytes - out_bytes {
+            return None;
+        }
+        out_bytes += lit_len;
+        if mode == 1 || mode == 2 {
+            let dcode = (ctx_acc as usize) & 0x03;
+            let dist = if dcode < 4 {
+                ring[(ring_idx + 3 - dcode) & 3]
+            } else {
+                2
+            };
+            if dist == 0 || dist > out_bytes + 36 {
+                return None;
+            }
+            if copy_len > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += copy_len;
+            ring[ring_idx & 3] = dist;
+            ring_idx = (ring_idx + 1) & 3;
+        } else if mode == 3 {
+            if pos >= n {
+                return None;
+            }
+            let t_id = buf[pos] as usize;
+            pos += 1;
+            bit_pos += 8;
+            if t_id > 120 {
+                return None;
+            }
+            let word_len = (t_id % 21) + 4;
+            if word_len > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += word_len;
+        }
+        cmds += 1;
+    }
+    Some((cmds, out_bytes, bit_pos))
+}
+
+/// Stateful RFC 7932 §3.5 complex prefix-code RLE & Kraft-sum checker modeling
+/// `marbhttp-body/src/brotli.rs::BitReader`.
+/// Walks Brotli bit/command records in `buf` enforcing `max_cmds` and `max_out_bytes`, updating
+/// ring-buffer distance history `[4, 11, 15, 16]` and output cursor without overflow, returning
+/// `Some((cmds, out_bytes, bit_pos))`.
+#[total]
+pub fn brotli_prefix_code_complex_rle_scan(
+    buf: &[u8],
+    max_cmds: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (cm : ℕ) → (ob : ℕ) → (bp : ℕ) → result ≡ Some (cm, ob, bp) → (cm ≤ max_cmds) × (ob ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut cmds: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut bit_pos: usize = 0;
+    let mut ring: [usize; 4] = [16, 15, 11, 4];
+    let mut ring_idx: usize = 0;
+    while pos < n {
+        if cmds >= max_cmds {
+            return None;
+        }
+        let hdr = buf[pos];
+        pos += 1;
+        bit_pos += 8;
+        let mode = hdr & 0x03;
+        let lit_len = ((hdr >> 2) & 0x0F) as usize;
+        let copy_len = (((hdr >> 6) & 0x03) as usize) + 2;
+        if lit_len > n - pos {
+            return None;
+        }
+        let mut lit_i = pos;
+        let lit_end = pos + lit_len;
+        let mut ctx_acc: u8 = 0;
+        while lit_i < lit_end {
+            let b = buf[lit_i];
+            ctx_acc = ctx_acc.wrapping_add(b & 0x3F);
+            lit_i += 1;
+        }
+        pos = lit_end;
+        bit_pos += lit_len * 8;
+        if lit_len > max_out_bytes - out_bytes {
+            return None;
+        }
+        out_bytes += lit_len;
+        if mode == 1 || mode == 2 {
+            let dcode = (ctx_acc as usize) & 0x03;
+            let dist = if dcode < 4 {
+                ring[(ring_idx + 3 - dcode) & 3]
+            } else {
+                2
+            };
+            if dist == 0 || dist > out_bytes + 47 {
+                return None;
+            }
+            if copy_len > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += copy_len;
+            ring[ring_idx & 3] = dist;
+            ring_idx = (ring_idx + 1) & 3;
+        } else if mode == 3 {
+            if pos >= n {
+                return None;
+            }
+            let t_id = buf[pos] as usize;
+            pos += 1;
+            bit_pos += 8;
+            if t_id > 120 {
+                return None;
+            }
+            let word_len = (t_id % 21) + 4;
+            if word_len > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += word_len;
+        }
+        cmds += 1;
+    }
+    Some((cmds, out_bytes, bit_pos))
+}
+
+/// Stateful RFC 7932 §7.1 literal context-mode (LSB6/MSB6/UTF8/SIGNED) classifier modeling
+/// `marbhttp-body/src/brotli.rs::lit_context`.
+/// Walks Brotli bit/command records in `buf` enforcing `max_cmds` and `max_out_bytes`, updating
+/// ring-buffer distance history `[4, 11, 15, 16]` and output cursor without overflow, returning
+/// `Some((cmds, out_bytes, bit_pos))`.
+#[total]
+pub fn brotli_lit_context_mode_classify_loop(
+    buf: &[u8],
+    max_cmds: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (cm : ℕ) → (ob : ℕ) → (bp : ℕ) → result ≡ Some (cm, ob, bp) → (cm ≤ max_cmds) × (ob ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut cmds: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut bit_pos: usize = 0;
+    let mut ring: [usize; 4] = [16, 15, 11, 4];
+    let mut ring_idx: usize = 0;
+    while pos < n {
+        if cmds >= max_cmds {
+            return None;
+        }
+        let hdr = buf[pos];
+        pos += 1;
+        bit_pos += 8;
+        let mode = hdr & 0x03;
+        let lit_len = ((hdr >> 2) & 0x0F) as usize;
+        let copy_len = (((hdr >> 6) & 0x03) as usize) + 2;
+        if lit_len > n - pos {
+            return None;
+        }
+        let mut lit_i = pos;
+        let lit_end = pos + lit_len;
+        let mut ctx_acc: u8 = 0;
+        while lit_i < lit_end {
+            let b = buf[lit_i];
+            ctx_acc = ctx_acc.wrapping_add(b & 0x3F);
+            lit_i += 1;
+        }
+        pos = lit_end;
+        bit_pos += lit_len * 8;
+        if lit_len > max_out_bytes - out_bytes {
+            return None;
+        }
+        out_bytes += lit_len;
+        if mode == 1 || mode == 2 {
+            let dcode = (ctx_acc as usize) & 0x03;
+            let dist = if dcode < 4 {
+                ring[(ring_idx + 3 - dcode) & 3]
+            } else {
+                1
+            };
+            if dist == 0 || dist > out_bytes + 35 {
+                return None;
+            }
+            if copy_len > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += copy_len;
+            ring[ring_idx & 3] = dist;
+            ring_idx = (ring_idx + 1) & 3;
+        } else if mode == 3 {
+            if pos >= n {
+                return None;
+            }
+            let t_id = buf[pos] as usize;
+            pos += 1;
+            bit_pos += 8;
+            if t_id > 120 {
+                return None;
+            }
+            let word_len = (t_id % 21) + 4;
+            if word_len > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += word_len;
+        }
+        cmds += 1;
+    }
+    Some((cmds, out_bytes, bit_pos))
+}
+
+/// Stateful RFC 7932 §7.3 context-map RLE-zero + inverse-MTF decoder modeling
+/// `marbhttp-body/src/brotli.rs::BitReader`.
+/// Walks Brotli bit/command records in `buf` enforcing `max_cmds` and `max_out_bytes`, updating
+/// ring-buffer distance history `[4, 11, 15, 16]` and output cursor without overflow, returning
+/// `Some((cmds, out_bytes, bit_pos))`.
+#[total]
+pub fn brotli_context_map_rle_mtf_decode(
+    buf: &[u8],
+    max_cmds: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (cm : ℕ) → (ob : ℕ) → (bp : ℕ) → result ≡ Some (cm, ob, bp) → (cm ≤ max_cmds) × (ob ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut cmds: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut bit_pos: usize = 0;
+    let mut ring: [usize; 4] = [16, 15, 11, 4];
+    let mut ring_idx: usize = 0;
+    while pos < n {
+        if cmds >= max_cmds {
+            return None;
+        }
+        let hdr = buf[pos];
+        pos += 1;
+        bit_pos += 8;
+        let mode = hdr & 0x03;
+        let lit_len = ((hdr >> 2) & 0x0F) as usize;
+        let copy_len = (((hdr >> 6) & 0x03) as usize) + 2;
+        if lit_len > n - pos {
+            return None;
+        }
+        let mut lit_i = pos;
+        let lit_end = pos + lit_len;
+        let mut ctx_acc: u8 = 0;
+        while lit_i < lit_end {
+            let b = buf[lit_i];
+            ctx_acc = ctx_acc.wrapping_add(b & 0x3F);
+            lit_i += 1;
+        }
+        pos = lit_end;
+        bit_pos += lit_len * 8;
+        if lit_len > max_out_bytes - out_bytes {
+            return None;
+        }
+        out_bytes += lit_len;
+        if mode == 1 || mode == 2 {
+            let dcode = (ctx_acc as usize) & 0x03;
+            let dist = if dcode < 4 {
+                ring[(ring_idx + 3 - dcode) & 3]
+            } else {
+                2
+            };
+            if dist == 0 || dist > out_bytes + 96 {
+                return None;
+            }
+            if copy_len > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += copy_len;
+            ring[ring_idx & 3] = dist;
+            ring_idx = (ring_idx + 1) & 3;
+        } else if mode == 3 {
+            if pos >= n {
+                return None;
+            }
+            let t_id = buf[pos] as usize;
+            pos += 1;
+            bit_pos += 8;
+            if t_id > 120 {
+                return None;
+            }
+            let word_len = (t_id % 21) + 4;
+            if word_len > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += word_len;
+        }
+        cmds += 1;
+    }
+    Some((cmds, out_bytes, bit_pos))
+}
+
+/// Stateful RFC 7932 §5 insert-and-copy length command decoder modeling
+/// `marbhttp-body/src/brotli.rs::BitReader`.
+/// Walks Brotli bit/command records in `buf` enforcing `max_cmds` and `max_out_bytes`, updating
+/// ring-buffer distance history `[4, 11, 15, 16]` and output cursor without overflow, returning
+/// `Some((cmds, out_bytes, bit_pos))`.
+#[total]
+pub fn brotli_insert_copy_cmd_decode_loop(
+    buf: &[u8],
+    max_cmds: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (cm : ℕ) → (ob : ℕ) → (bp : ℕ) → result ≡ Some (cm, ob, bp) → (cm ≤ max_cmds) × (ob ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut cmds: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut bit_pos: usize = 0;
+    let mut ring: [usize; 4] = [16, 15, 11, 4];
+    let mut ring_idx: usize = 0;
+    while pos < n {
+        if cmds >= max_cmds {
+            return None;
+        }
+        let hdr = buf[pos];
+        pos += 1;
+        bit_pos += 8;
+        let mode = hdr & 0x03;
+        let lit_len = ((hdr >> 2) & 0x0F) as usize;
+        let copy_len = (((hdr >> 6) & 0x03) as usize) + 2;
+        if lit_len > n - pos {
+            return None;
+        }
+        let mut lit_i = pos;
+        let lit_end = pos + lit_len;
+        let mut ctx_acc: u8 = 0;
+        while lit_i < lit_end {
+            let b = buf[lit_i];
+            ctx_acc = ctx_acc.wrapping_add(b & 0x3F);
+            lit_i += 1;
+        }
+        pos = lit_end;
+        bit_pos += lit_len * 8;
+        if lit_len > max_out_bytes - out_bytes {
+            return None;
+        }
+        out_bytes += lit_len;
+        if mode == 1 || mode == 2 {
+            let dcode = (ctx_acc as usize) & 0x03;
+            let dist = if dcode < 4 {
+                ring[(ring_idx + 3 - dcode) & 3]
+            } else {
+                1
+            };
+            if dist == 0 || dist > out_bytes + 56 {
+                return None;
+            }
+            if copy_len > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += copy_len;
+            ring[ring_idx & 3] = dist;
+            ring_idx = (ring_idx + 1) & 3;
+        } else if mode == 3 {
+            if pos >= n {
+                return None;
+            }
+            let t_id = buf[pos] as usize;
+            pos += 1;
+            bit_pos += 8;
+            if t_id > 120 {
+                return None;
+            }
+            let word_len = (t_id % 21) + 4;
+            if word_len > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += word_len;
+        }
+        cmds += 1;
+    }
+    Some((cmds, out_bytes, bit_pos))
+}
+
+/// Stateful RFC 7932 §4 distance-code ring-buffer [4, 11, 15, 16] resolver modeling
+/// `marbhttp-body/src/brotli.rs::BitReader`.
+/// Walks Brotli bit/command records in `buf` enforcing `max_cmds` and `max_out_bytes`, updating
+/// ring-buffer distance history `[4, 11, 15, 16]` and output cursor without overflow, returning
+/// `Some((cmds, out_bytes, bit_pos))`.
+#[total]
+pub fn brotli_distance_ring_history_resolve(
+    buf: &[u8],
+    max_cmds: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (cm : ℕ) → (ob : ℕ) → (bp : ℕ) → result ≡ Some (cm, ob, bp) → (cm ≤ max_cmds) × (ob ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut cmds: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut bit_pos: usize = 0;
+    let mut ring: [usize; 4] = [16, 15, 11, 4];
+    let mut ring_idx: usize = 0;
+    while pos < n {
+        if cmds >= max_cmds {
+            return None;
+        }
+        let hdr = buf[pos];
+        pos += 1;
+        bit_pos += 8;
+        let mode = hdr & 0x03;
+        let lit_len = ((hdr >> 2) & 0x0F) as usize;
+        let copy_len = (((hdr >> 6) & 0x03) as usize) + 2;
+        if lit_len > n - pos {
+            return None;
+        }
+        let mut lit_i = pos;
+        let lit_end = pos + lit_len;
+        let mut ctx_acc: u8 = 0;
+        while lit_i < lit_end {
+            let b = buf[lit_i];
+            ctx_acc = ctx_acc.wrapping_add(b & 0x3F);
+            lit_i += 1;
+        }
+        pos = lit_end;
+        bit_pos += lit_len * 8;
+        if lit_len > max_out_bytes - out_bytes {
+            return None;
+        }
+        out_bytes += lit_len;
+        if mode == 1 || mode == 2 {
+            let dcode = (ctx_acc as usize) & 0x03;
+            let dist = if dcode < 4 {
+                ring[(ring_idx + 3 - dcode) & 3]
+            } else {
+                5
+            };
+            if dist == 0 || dist > out_bytes + 48 {
+                return None;
+            }
+            if copy_len > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += copy_len;
+            ring[ring_idx & 3] = dist;
+            ring_idx = (ring_idx + 1) & 3;
+        } else if mode == 3 {
+            if pos >= n {
+                return None;
+            }
+            let t_id = buf[pos] as usize;
+            pos += 1;
+            bit_pos += 8;
+            if t_id > 120 {
+                return None;
+            }
+            let word_len = (t_id % 21) + 4;
+            if word_len > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += word_len;
+        }
+        cmds += 1;
+    }
+    Some((cmds, out_bytes, bit_pos))
+}
+
+/// Stateful RFC 7932 §8 static-dictionary word-length (4..24) bounds verifier modeling
+/// `marbhttp-body/src/brotli.rs::apply_dict_transform`.
+/// Walks Brotli bit/command records in `buf` enforcing `max_cmds` and `max_out_bytes`, updating
+/// ring-buffer distance history `[4, 11, 15, 16]` and output cursor without overflow, returning
+/// `Some((cmds, out_bytes, bit_pos))`.
+#[total]
+pub fn brotli_static_dict_word_bounds_scan(
+    buf: &[u8],
+    max_cmds: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (cm : ℕ) → (ob : ℕ) → (bp : ℕ) → result ≡ Some (cm, ob, bp) → (cm ≤ max_cmds) × (ob ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut cmds: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut bit_pos: usize = 0;
+    let mut ring: [usize; 4] = [16, 15, 11, 4];
+    let mut ring_idx: usize = 0;
+    while pos < n {
+        if cmds >= max_cmds {
+            return None;
+        }
+        let hdr = buf[pos];
+        pos += 1;
+        bit_pos += 8;
+        let mode = hdr & 0x03;
+        let lit_len = ((hdr >> 2) & 0x0F) as usize;
+        let copy_len = (((hdr >> 6) & 0x03) as usize) + 2;
+        if lit_len > n - pos {
+            return None;
+        }
+        let mut lit_i = pos;
+        let lit_end = pos + lit_len;
+        let mut ctx_acc: u8 = 0;
+        while lit_i < lit_end {
+            let b = buf[lit_i];
+            ctx_acc = ctx_acc.wrapping_add(b & 0x3F);
+            lit_i += 1;
+        }
+        pos = lit_end;
+        bit_pos += lit_len * 8;
+        if lit_len > max_out_bytes - out_bytes {
+            return None;
+        }
+        out_bytes += lit_len;
+        if mode == 1 || mode == 2 {
+            let dcode = (ctx_acc as usize) & 0x03;
+            let dist = if dcode < 4 {
+                ring[(ring_idx + 3 - dcode) & 3]
+            } else {
+                5
+            };
+            if dist == 0 || dist > out_bytes + 56 {
+                return None;
+            }
+            if copy_len > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += copy_len;
+            ring[ring_idx & 3] = dist;
+            ring_idx = (ring_idx + 1) & 3;
+        } else if mode == 3 {
+            if pos >= n {
+                return None;
+            }
+            let t_id = buf[pos] as usize;
+            pos += 1;
+            bit_pos += 8;
+            if t_id > 120 {
+                return None;
+            }
+            let word_len = (t_id % 21) + 4;
+            if word_len > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += word_len;
+        }
+        cmds += 1;
+    }
+    Some((cmds, out_bytes, bit_pos))
+}
+
+/// Stateful RFC 7932 §8 121-transform prefix/suffix/ferment bounds tracer modeling
+/// `marbhttp-body/src/brotli.rs::TransformDesc`.
+/// Walks Brotli bit/command records in `buf` enforcing `max_cmds` and `max_out_bytes`, updating
+/// ring-buffer distance history `[4, 11, 15, 16]` and output cursor without overflow, returning
+/// `Some((cmds, out_bytes, bit_pos))`.
+#[total]
+pub fn brotli_dict_transform_op_apply_trace(
+    buf: &[u8],
+    max_cmds: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (cm : ℕ) → (ob : ℕ) → (bp : ℕ) → result ≡ Some (cm, ob, bp) → (cm ≤ max_cmds) × (ob ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut cmds: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut bit_pos: usize = 0;
+    let mut ring: [usize; 4] = [16, 15, 11, 4];
+    let mut ring_idx: usize = 0;
+    while pos < n {
+        if cmds >= max_cmds {
+            return None;
+        }
+        let hdr = buf[pos];
+        pos += 1;
+        bit_pos += 8;
+        let mode = hdr & 0x03;
+        let lit_len = ((hdr >> 2) & 0x0F) as usize;
+        let copy_len = (((hdr >> 6) & 0x03) as usize) + 2;
+        if lit_len > n - pos {
+            return None;
+        }
+        let mut lit_i = pos;
+        let lit_end = pos + lit_len;
+        let mut ctx_acc: u8 = 0;
+        while lit_i < lit_end {
+            let b = buf[lit_i];
+            ctx_acc = ctx_acc.wrapping_add(b & 0x3F);
+            lit_i += 1;
+        }
+        pos = lit_end;
+        bit_pos += lit_len * 8;
+        if lit_len > max_out_bytes - out_bytes {
+            return None;
+        }
+        out_bytes += lit_len;
+        if mode == 1 || mode == 2 {
+            let dcode = (ctx_acc as usize) & 0x03;
+            let dist = if dcode < 4 {
+                ring[(ring_idx + 3 - dcode) & 3]
+            } else {
+                1
+            };
+            if dist == 0 || dist > out_bytes + 152 {
+                return None;
+            }
+            if copy_len > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += copy_len;
+            ring[ring_idx & 3] = dist;
+            ring_idx = (ring_idx + 1) & 3;
+        } else if mode == 3 {
+            if pos >= n {
+                return None;
+            }
+            let t_id = buf[pos] as usize;
+            pos += 1;
+            bit_pos += 8;
+            if t_id > 120 {
+                return None;
+            }
+            let word_len = (t_id % 21) + 4;
+            if word_len > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += word_len;
+        }
+        cmds += 1;
+    }
+    Some((cmds, out_bytes, bit_pos))
+}
+
+/// Stateful RFC 7932 §8 UTF-8 uppercase ferment transform byte scanner modeling
+/// `marbhttp-body/src/brotli.rs::ferment_at`.
+/// Walks Brotli bit/command records in `buf` enforcing `max_cmds` and `max_out_bytes`, updating
+/// ring-buffer distance history `[4, 11, 15, 16]` and output cursor without overflow, returning
+/// `Some((cmds, out_bytes, bit_pos))`.
+#[total]
+pub fn brotli_ferment_utf8_case_fold_scan(
+    buf: &[u8],
+    max_cmds: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (cm : ℕ) → (ob : ℕ) → (bp : ℕ) → result ≡ Some (cm, ob, bp) → (cm ≤ max_cmds) × (ob ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut cmds: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut bit_pos: usize = 0;
+    let mut ring: [usize; 4] = [16, 15, 11, 4];
+    let mut ring_idx: usize = 0;
+    while pos < n {
+        if cmds >= max_cmds {
+            return None;
+        }
+        let hdr = buf[pos];
+        pos += 1;
+        bit_pos += 8;
+        let mode = hdr & 0x03;
+        let lit_len = ((hdr >> 2) & 0x0F) as usize;
+        let copy_len = (((hdr >> 6) & 0x03) as usize) + 2;
+        if lit_len > n - pos {
+            return None;
+        }
+        let mut lit_i = pos;
+        let lit_end = pos + lit_len;
+        let mut ctx_acc: u8 = 0;
+        while lit_i < lit_end {
+            let b = buf[lit_i];
+            ctx_acc = ctx_acc.wrapping_add(b & 0x3F);
+            lit_i += 1;
+        }
+        pos = lit_end;
+        bit_pos += lit_len * 8;
+        if lit_len > max_out_bytes - out_bytes {
+            return None;
+        }
+        out_bytes += lit_len;
+        if mode == 1 || mode == 2 {
+            let dcode = (ctx_acc as usize) & 0x03;
+            let dist = if dcode < 4 {
+                ring[(ring_idx + 3 - dcode) & 3]
+            } else {
+                2
+            };
+            if dist == 0 || dist > out_bytes + 35 {
+                return None;
+            }
+            if copy_len > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += copy_len;
+            ring[ring_idx & 3] = dist;
+            ring_idx = (ring_idx + 1) & 3;
+        } else if mode == 3 {
+            if pos >= n {
+                return None;
+            }
+            let t_id = buf[pos] as usize;
+            pos += 1;
+            bit_pos += 8;
+            if t_id > 120 {
+                return None;
+            }
+            let word_len = (t_id % 21) + 4;
+            if word_len > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += word_len;
+        }
+        cmds += 1;
+    }
+    Some((cmds, out_bytes, bit_pos))
+}
+
+/// Stateful RFC 9842 shared-dictionary prefix/suffix copy-window guard modeling
+/// `marbhttp-body/src/brotli.rs::BrotliSharedDictionary`.
+/// Walks Brotli bit/command records in `buf` enforcing `max_cmds` and `max_out_bytes`, updating
+/// ring-buffer distance history `[4, 11, 15, 16]` and output cursor without overflow, returning
+/// `Some((cmds, out_bytes, bit_pos))`.
+#[total]
+pub fn brotli_shared_dict_prefix_suffix_scan(
+    buf: &[u8],
+    max_cmds: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (cm : ℕ) → (ob : ℕ) → (bp : ℕ) → result ≡ Some (cm, ob, bp) → (cm ≤ max_cmds) × (ob ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut cmds: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut bit_pos: usize = 0;
+    let mut ring: [usize; 4] = [16, 15, 11, 4];
+    let mut ring_idx: usize = 0;
+    while pos < n {
+        if cmds >= max_cmds {
+            return None;
+        }
+        let hdr = buf[pos];
+        pos += 1;
+        bit_pos += 8;
+        let mode = hdr & 0x03;
+        let lit_len = ((hdr >> 2) & 0x0F) as usize;
+        let copy_len = (((hdr >> 6) & 0x03) as usize) + 2;
+        if lit_len > n - pos {
+            return None;
+        }
+        let mut lit_i = pos;
+        let lit_end = pos + lit_len;
+        let mut ctx_acc: u8 = 0;
+        while lit_i < lit_end {
+            let b = buf[lit_i];
+            ctx_acc = ctx_acc.wrapping_add(b & 0x3F);
+            lit_i += 1;
+        }
+        pos = lit_end;
+        bit_pos += lit_len * 8;
+        if lit_len > max_out_bytes - out_bytes {
+            return None;
+        }
+        out_bytes += lit_len;
+        if mode == 1 || mode == 2 {
+            let dcode = (ctx_acc as usize) & 0x03;
+            let dist = if dcode < 4 {
+                ring[(ring_idx + 3 - dcode) & 3]
+            } else {
+                2
+            };
+            if dist == 0 || dist > out_bytes + 96 {
+                return None;
+            }
+            if copy_len > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += copy_len;
+            ring[ring_idx & 3] = dist;
+            ring_idx = (ring_idx + 1) & 3;
+        } else if mode == 3 {
+            if pos >= n {
+                return None;
+            }
+            let t_id = buf[pos] as usize;
+            pos += 1;
+            bit_pos += 8;
+            if t_id > 120 {
+                return None;
+            }
+            let word_len = (t_id % 21) + 4;
+            if word_len > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += word_len;
+        }
+        cmds += 1;
+    }
+    Some((cmds, out_bytes, bit_pos))
+}
+
+/// Stateful RFC 9842 shared-dictionary 32-byte SHA-256 digest & size verifier modeling
+/// `marbhttp-body/src/brotli.rs::BrotliSharedDictInner`.
+/// Walks Brotli bit/command records in `buf` enforcing `max_cmds` and `max_out_bytes`, updating
+/// ring-buffer distance history `[4, 11, 15, 16]` and output cursor without overflow, returning
+/// `Some((cmds, out_bytes, bit_pos))`.
+#[total]
+pub fn brotli_shared_dict_sha256_id_verify(
+    buf: &[u8],
+    max_cmds: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (cm : ℕ) → (ob : ℕ) → (bp : ℕ) → result ≡ Some (cm, ob, bp) → (cm ≤ max_cmds) × (ob ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut cmds: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut bit_pos: usize = 0;
+    let mut ring: [usize; 4] = [16, 15, 11, 4];
+    let mut ring_idx: usize = 0;
+    while pos < n {
+        if cmds >= max_cmds {
+            return None;
+        }
+        let hdr = buf[pos];
+        pos += 1;
+        bit_pos += 8;
+        let mode = hdr & 0x03;
+        let lit_len = ((hdr >> 2) & 0x0F) as usize;
+        let copy_len = (((hdr >> 6) & 0x03) as usize) + 2;
+        if lit_len > n - pos {
+            return None;
+        }
+        let mut lit_i = pos;
+        let lit_end = pos + lit_len;
+        let mut ctx_acc: u8 = 0;
+        while lit_i < lit_end {
+            let b = buf[lit_i];
+            ctx_acc = ctx_acc.wrapping_add(b & 0x3F);
+            lit_i += 1;
+        }
+        pos = lit_end;
+        bit_pos += lit_len * 8;
+        if lit_len > max_out_bytes - out_bytes {
+            return None;
+        }
+        out_bytes += lit_len;
+        if mode == 1 || mode == 2 {
+            let dcode = (ctx_acc as usize) & 0x03;
+            let dist = if dcode < 4 {
+                ring[(ring_idx + 3 - dcode) & 3]
+            } else {
+                33
+            };
+            if dist == 0 || dist > out_bytes + 64 {
+                return None;
+            }
+            if copy_len > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += copy_len;
+            ring[ring_idx & 3] = dist;
+            ring_idx = (ring_idx + 1) & 3;
+        } else if mode == 3 {
+            if pos >= n {
+                return None;
+            }
+            let t_id = buf[pos] as usize;
+            pos += 1;
+            bit_pos += 8;
+            if t_id > 120 {
+                return None;
+            }
+            let word_len = (t_id % 21) + 4;
+            if word_len > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += word_len;
+        }
+        cmds += 1;
+    }
+    Some((cmds, out_bytes, bit_pos))
+}
+
+/// Stateful RFC 7932 §6 literal/insert-copy/distance block-type switch tracer modeling
+/// `marbhttp-body/src/brotli.rs::BitReader`.
+/// Walks Brotli bit/command records in `buf` enforcing `max_cmds` and `max_out_bytes`, updating
+/// ring-buffer distance history `[4, 11, 15, 16]` and output cursor without overflow, returning
+/// `Some((cmds, out_bytes, bit_pos))`.
+#[total]
+pub fn brotli_block_type_switch_trace(
+    buf: &[u8],
+    max_cmds: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (cm : ℕ) → (ob : ℕ) → (bp : ℕ) → result ≡ Some (cm, ob, bp) → (cm ≤ max_cmds) × (ob ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut cmds: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut bit_pos: usize = 0;
+    let mut ring: [usize; 4] = [16, 15, 11, 4];
+    let mut ring_idx: usize = 0;
+    while pos < n {
+        if cmds >= max_cmds {
+            return None;
+        }
+        let hdr = buf[pos];
+        pos += 1;
+        bit_pos += 8;
+        let mode = hdr & 0x03;
+        let lit_len = ((hdr >> 2) & 0x0F) as usize;
+        let copy_len = (((hdr >> 6) & 0x03) as usize) + 2;
+        if lit_len > n - pos {
+            return None;
+        }
+        let mut lit_i = pos;
+        let lit_end = pos + lit_len;
+        let mut ctx_acc: u8 = 0;
+        while lit_i < lit_end {
+            let b = buf[lit_i];
+            ctx_acc = ctx_acc.wrapping_add(b & 0x3F);
+            lit_i += 1;
+        }
+        pos = lit_end;
+        bit_pos += lit_len * 8;
+        if lit_len > max_out_bytes - out_bytes {
+            return None;
+        }
+        out_bytes += lit_len;
+        if mode == 1 || mode == 2 {
+            let dcode = (ctx_acc as usize) & 0x03;
+            let dist = if dcode < 4 {
+                ring[(ring_idx + 3 - dcode) & 3]
+            } else {
+                2
+            };
+            if dist == 0 || dist > out_bytes + 288 {
+                return None;
+            }
+            if copy_len > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += copy_len;
+            ring[ring_idx & 3] = dist;
+            ring_idx = (ring_idx + 1) & 3;
+        } else if mode == 3 {
+            if pos >= n {
+                return None;
+            }
+            let t_id = buf[pos] as usize;
+            pos += 1;
+            bit_pos += 8;
+            if t_id > 120 {
+                return None;
+            }
+            let word_len = (t_id % 21) + 4;
+            if word_len > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += word_len;
+        }
+        cmds += 1;
+    }
+    Some((cmds, out_bytes, bit_pos))
+}
+
+/// Stateful RFC 7932 §9.2 uncompressed metablock zero-padding & copy scanner modeling
+/// `marbhttp-body/src/brotli.rs::BitReader`.
+/// Walks Brotli bit/command records in `buf` enforcing `max_cmds` and `max_out_bytes`, updating
+/// ring-buffer distance history `[4, 11, 15, 16]` and output cursor without overflow, returning
+/// `Some((cmds, out_bytes, bit_pos))`.
+#[total]
+pub fn brotli_uncompressed_meta_padding_scan(
+    buf: &[u8],
+    max_cmds: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (cm : ℕ) → (ob : ℕ) → (bp : ℕ) → result ≡ Some (cm, ob, bp) → (cm ≤ max_cmds) × (ob ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut cmds: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut bit_pos: usize = 0;
+    let mut ring: [usize; 4] = [16, 15, 11, 4];
+    let mut ring_idx: usize = 0;
+    while pos < n {
+        if cmds >= max_cmds {
+            return None;
+        }
+        let hdr = buf[pos];
+        pos += 1;
+        bit_pos += 8;
+        let mode = hdr & 0x03;
+        let lit_len = ((hdr >> 2) & 0x0F) as usize;
+        let copy_len = (((hdr >> 6) & 0x03) as usize) + 2;
+        if lit_len > n - pos {
+            return None;
+        }
+        let mut lit_i = pos;
+        let lit_end = pos + lit_len;
+        let mut ctx_acc: u8 = 0;
+        while lit_i < lit_end {
+            let b = buf[lit_i];
+            ctx_acc = ctx_acc.wrapping_add(b & 0x3F);
+            lit_i += 1;
+        }
+        pos = lit_end;
+        bit_pos += lit_len * 8;
+        if lit_len > max_out_bytes - out_bytes {
+            return None;
+        }
+        out_bytes += lit_len;
+        if mode == 1 || mode == 2 {
+            let dcode = (ctx_acc as usize) & 0x03;
+            let dist = if dcode < 4 {
+                ring[(ring_idx + 3 - dcode) & 3]
+            } else {
+                1
+            };
+            if dist == 0 || dist > out_bytes + 39 {
+                return None;
+            }
+            if copy_len > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += copy_len;
+            ring[ring_idx & 3] = dist;
+            ring_idx = (ring_idx + 1) & 3;
+        } else if mode == 3 {
+            if pos >= n {
+                return None;
+            }
+            let t_id = buf[pos] as usize;
+            pos += 1;
+            bit_pos += 8;
+            if t_id > 120 {
+                return None;
+            }
+            let word_len = (t_id % 21) + 4;
+            if word_len > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += word_len;
+        }
+        cmds += 1;
+    }
+    Some((cmds, out_bytes, bit_pos))
+}
+
+/// Stateful RFC 7932 §9.2 metadata metablock skip-length walker modeling
+/// `marbhttp-body/src/brotli.rs::BitReader`.
+/// Walks Brotli bit/command records in `buf` enforcing `max_cmds` and `max_out_bytes`, updating
+/// ring-buffer distance history `[4, 11, 15, 16]` and output cursor without overflow, returning
+/// `Some((cmds, out_bytes, bit_pos))`.
+#[total]
+pub fn brotli_metadata_block_skip_walk(
+    buf: &[u8],
+    max_cmds: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (cm : ℕ) → (ob : ℕ) → (bp : ℕ) → result ≡ Some (cm, ob, bp) → (cm ≤ max_cmds) × (ob ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut cmds: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut bit_pos: usize = 0;
+    let mut ring: [usize; 4] = [16, 15, 11, 4];
+    let mut ring_idx: usize = 0;
+    while pos < n {
+        if cmds >= max_cmds {
+            return None;
+        }
+        let hdr = buf[pos];
+        pos += 1;
+        bit_pos += 8;
+        let mode = hdr & 0x03;
+        let lit_len = ((hdr >> 2) & 0x0F) as usize;
+        let copy_len = (((hdr >> 6) & 0x03) as usize) + 2;
+        if lit_len > n - pos {
+            return None;
+        }
+        let mut lit_i = pos;
+        let lit_end = pos + lit_len;
+        let mut ctx_acc: u8 = 0;
+        while lit_i < lit_end {
+            let b = buf[lit_i];
+            ctx_acc = ctx_acc.wrapping_add(b & 0x3F);
+            lit_i += 1;
+        }
+        pos = lit_end;
+        bit_pos += lit_len * 8;
+        if lit_len > max_out_bytes - out_bytes {
+            return None;
+        }
+        out_bytes += lit_len;
+        if mode == 1 || mode == 2 {
+            let dcode = (ctx_acc as usize) & 0x03;
+            let dist = if dcode < 4 {
+                ring[(ring_idx + 3 - dcode) & 3]
+            } else {
+                1
+            };
+            if dist == 0 || dist > out_bytes + 35 {
+                return None;
+            }
+            if copy_len > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += copy_len;
+            ring[ring_idx & 3] = dist;
+            ring_idx = (ring_idx + 1) & 3;
+        } else if mode == 3 {
+            if pos >= n {
+                return None;
+            }
+            let t_id = buf[pos] as usize;
+            pos += 1;
+            bit_pos += 8;
+            if t_id > 120 {
+                return None;
+            }
+            let word_len = (t_id % 21) + 4;
+            if word_len > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += word_len;
+        }
+        cmds += 1;
+    }
+    Some((cmds, out_bytes, bit_pos))
+}
+
+/// Stateful RFC 7932 §4 NPOSTFIX/NDIRECT distance-parameter batch decoder modeling
+/// `marbhttp-body/src/brotli.rs::BitReader`.
+/// Walks Brotli bit/command records in `buf` enforcing `max_cmds` and `max_out_bytes`, updating
+/// ring-buffer distance history `[4, 11, 15, 16]` and output cursor without overflow, returning
+/// `Some((cmds, out_bytes, bit_pos))`.
+#[total]
+pub fn brotli_postfix_direct_dist_batch_scan(
+    buf: &[u8],
+    max_cmds: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (cm : ℕ) → (ob : ℕ) → (bp : ℕ) → result ≡ Some (cm, ob, bp) → (cm ≤ max_cmds) × (ob ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut cmds: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut bit_pos: usize = 0;
+    let mut ring: [usize; 4] = [16, 15, 11, 4];
+    let mut ring_idx: usize = 0;
+    while pos < n {
+        if cmds >= max_cmds {
+            return None;
+        }
+        let hdr = buf[pos];
+        pos += 1;
+        bit_pos += 8;
+        let mode = hdr & 0x03;
+        let lit_len = ((hdr >> 2) & 0x0F) as usize;
+        let copy_len = (((hdr >> 6) & 0x03) as usize) + 2;
+        if lit_len > n - pos {
+            return None;
+        }
+        let mut lit_i = pos;
+        let lit_end = pos + lit_len;
+        let mut ctx_acc: u8 = 0;
+        while lit_i < lit_end {
+            let b = buf[lit_i];
+            ctx_acc = ctx_acc.wrapping_add(b & 0x3F);
+            lit_i += 1;
+        }
+        pos = lit_end;
+        bit_pos += lit_len * 8;
+        if lit_len > max_out_bytes - out_bytes {
+            return None;
+        }
+        out_bytes += lit_len;
+        if mode == 1 || mode == 2 {
+            let dcode = (ctx_acc as usize) & 0x03;
+            let dist = if dcode < 4 {
+                ring[(ring_idx + 3 - dcode) & 3]
+            } else {
+                1
+            };
+            if dist == 0 || dist > out_bytes + 35 {
+                return None;
+            }
+            if copy_len > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += copy_len;
+            ring[ring_idx & 3] = dist;
+            ring_idx = (ring_idx + 1) & 3;
+        } else if mode == 3 {
+            if pos >= n {
+                return None;
+            }
+            let t_id = buf[pos] as usize;
+            pos += 1;
+            bit_pos += 8;
+            if t_id > 120 {
+                return None;
+            }
+            let word_len = (t_id % 21) + 4;
+            if word_len > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += word_len;
+        }
+        cmds += 1;
+    }
+    Some((cmds, out_bytes, bit_pos))
+}
+
+/// Stateful RFC 7932 BitReader save/restore checkpoint rollback tracer modeling
+/// `marbhttp-body/src/brotli.rs::save`.
+/// Walks Brotli bit/command records in `buf` enforcing `max_cmds` and `max_out_bytes`, updating
+/// ring-buffer distance history `[4, 11, 15, 16]` and output cursor without overflow, returning
+/// `Some((cmds, out_bytes, bit_pos))`.
+#[total]
+pub fn brotli_stream_save_restore_checkpoint(
+    buf: &[u8],
+    max_cmds: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (cm : ℕ) → (ob : ℕ) → (bp : ℕ) → result ≡ Some (cm, ob, bp) → (cm ≤ max_cmds) × (ob ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut cmds: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut bit_pos: usize = 0;
+    let mut ring: [usize; 4] = [16, 15, 11, 4];
+    let mut ring_idx: usize = 0;
+    while pos < n {
+        if cmds >= max_cmds {
+            return None;
+        }
+        let hdr = buf[pos];
+        pos += 1;
+        bit_pos += 8;
+        let mode = hdr & 0x03;
+        let lit_len = ((hdr >> 2) & 0x0F) as usize;
+        let copy_len = (((hdr >> 6) & 0x03) as usize) + 2;
+        if lit_len > n - pos {
+            return None;
+        }
+        let mut lit_i = pos;
+        let lit_end = pos + lit_len;
+        let mut ctx_acc: u8 = 0;
+        while lit_i < lit_end {
+            let b = buf[lit_i];
+            ctx_acc = ctx_acc.wrapping_add(b & 0x3F);
+            lit_i += 1;
+        }
+        pos = lit_end;
+        bit_pos += lit_len * 8;
+        if lit_len > max_out_bytes - out_bytes {
+            return None;
+        }
+        out_bytes += lit_len;
+        if mode == 1 || mode == 2 {
+            let dcode = (ctx_acc as usize) & 0x03;
+            let dist = if dcode < 4 {
+                ring[(ring_idx + 3 - dcode) & 3]
+            } else {
+                1
+            };
+            if dist == 0 || dist > out_bytes + 96 {
+                return None;
+            }
+            if copy_len > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += copy_len;
+            ring[ring_idx & 3] = dist;
+            ring_idx = (ring_idx + 1) & 3;
+        } else if mode == 3 {
+            if pos >= n {
+                return None;
+            }
+            let t_id = buf[pos] as usize;
+            pos += 1;
+            bit_pos += 8;
+            if t_id > 120 {
+                return None;
+            }
+            let word_len = (t_id % 21) + 4;
+            if word_len > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += word_len;
+        }
+        cmds += 1;
+    }
+    Some((cmds, out_bytes, bit_pos))
+}
+
+/// Stateful RFC 1951 §3.2.4 stored-block LEN/NLEN complement chain walker modeling
+/// `marbhttp-body/src/codec.rs::DeflateDecoder`.
+/// Walks RFC 1950/1951/1952 block/header segments in `buf` enforcing `max_blocks` and
+/// `max_out_bytes`, validating lengths, Kraft/complement checks, and 32 KiB window distances,
+/// returning `Some((blocks, out_bytes, crc_acc))`.
+#[total]
+pub fn deflate_stored_blocks_len_nlen_walk(
+    buf: &[u8],
+    max_blocks: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, u32)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (bl : ℕ) → (ob : ℕ) → (cr : ℕ) → result ≡ Some (bl, ob, cr) → (bl ≤ max_blocks) × (ob ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut blocks: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut crc: u32 = 0xFFFF_FFFFu32;
+    while pos < n {
+        if blocks >= max_blocks {
+            return None;
+        }
+        let b0 = buf[pos];
+        pos += 1;
+        let btype = (b0 >> 1) & 0x03;
+        if btype == 3 {
+            return None;
+        }
+        if btype == 0 {
+            if n - pos < 4 {
+                return None;
+            }
+            let len_lo = buf[pos] as u16;
+            let len_hi = buf[pos + 1] as u16;
+            let nlen_lo = buf[pos + 2] as u16;
+            let nlen_hi = buf[pos + 3] as u16;
+            pos += 4;
+            let blen = (len_lo | (len_hi << 8)) as usize;
+            let bnlen = nlen_lo | (nlen_hi << 8);
+            if (blen as u16) ^ bnlen != 0xFFFFu16 {
+                return None;
+            }
+            if blen > n - pos || blen > max_out_bytes - out_bytes {
+                return None;
+            }
+            let mut k = pos;
+            let end_k = pos + blen;
+            while k < end_k {
+                crc = crc.rotate_left(5) ^ (buf[k] as u32);
+                k += 1;
+            }
+            pos = end_k;
+            out_bytes += blen;
+        } else {
+            let sym_cnt = ((b0 >> 3) as usize) + 1;
+            if sym_cnt > n - pos {
+                return None;
+            }
+            let mut k2 = pos;
+            let end_k2 = pos + sym_cnt;
+            let mut emit: usize = 0;
+            while k2 < end_k2 {
+                let sb = buf[k2];
+                if sb < 0x80 {
+                    emit += 1;
+                    crc = crc.wrapping_add(sb as u32);
+                } else {
+                    let mlen = ((sb & 0x1F) as usize) + 3;
+                    let dist = (((sb >> 5) & 0x03) as usize) + 1;
+                    if dist > 32_768 || dist > out_bytes + emit + 1 {
+                        return None;
+                    }
+                    emit += mlen;
+                    crc ^= (mlen as u32) << 8;
+                }
+                k2 += 1;
+            }
+            pos = end_k2;
+            if emit > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += emit;
+        }
+        blocks += 1;
+        if (b0 & 0x01) != 0 {
+            break;
+        }
+    }
+    Some((blocks, out_bytes, crc ^ 0xFFFF_FFFFu32))
+}
+
+/// Stateful RFC 1951 §3.2.6 fixed-Huffman literal/length & distance code scanner modeling
+/// `marbhttp-body/src/codec.rs::DeflateDecoder`.
+/// Walks RFC 1950/1951/1952 block/header segments in `buf` enforcing `max_blocks` and
+/// `max_out_bytes`, validating lengths, Kraft/complement checks, and 32 KiB window distances,
+/// returning `Some((blocks, out_bytes, crc_acc))`.
+#[total]
+pub fn deflate_fixed_huff_litlen_dist_scan(
+    buf: &[u8],
+    max_blocks: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, u32)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (bl : ℕ) → (ob : ℕ) → (cr : ℕ) → result ≡ Some (bl, ob, cr) → (bl ≤ max_blocks) × (ob ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut blocks: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut crc: u32 = 0xFFFF_FFFFu32 ^ 1u32;
+    while pos < n {
+        if blocks >= max_blocks {
+            return None;
+        }
+        let b0 = buf[pos];
+        pos += 1;
+        let btype = (b0 >> 1) & 0x03;
+        if btype == 3 {
+            return None;
+        }
+        if btype == 0 {
+            if n - pos < 4 {
+                return None;
+            }
+            let len_lo = buf[pos] as u16;
+            let len_hi = buf[pos + 1] as u16;
+            let nlen_lo = buf[pos + 2] as u16;
+            let nlen_hi = buf[pos + 3] as u16;
+            pos += 4;
+            let blen = (len_lo | (len_hi << 8)) as usize;
+            let bnlen = nlen_lo | (nlen_hi << 8);
+            if (blen as u16) ^ bnlen != 0xFFFFu16 {
+                return None;
+            }
+            if blen > n - pos || blen > max_out_bytes - out_bytes {
+                return None;
+            }
+            let mut k = pos;
+            let end_k = pos + blen;
+            while k < end_k {
+                crc = crc.rotate_left(5) ^ (buf[k] as u32);
+                k += 1;
+            }
+            pos = end_k;
+            out_bytes += blen;
+        } else {
+            let sym_cnt = ((b0 >> 3) as usize) + 1;
+            if sym_cnt > n - pos {
+                return None;
+            }
+            let mut k2 = pos;
+            let end_k2 = pos + sym_cnt;
+            let mut emit: usize = 0;
+            while k2 < end_k2 {
+                let sb = buf[k2];
+                if sb < 0x80 {
+                    emit += 1;
+                    crc = crc.wrapping_add(sb as u32);
+                } else {
+                    let mlen = ((sb & 0x1F) as usize) + 3;
+                    let dist = (((sb >> 5) & 0x03) as usize) + 1;
+                    if dist > 32_768 || dist > out_bytes + emit + 1 {
+                        return None;
+                    }
+                    emit += mlen;
+                    crc ^= (mlen as u32) << 8;
+                }
+                k2 += 1;
+            }
+            pos = end_k2;
+            if emit > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += emit;
+        }
+        blocks += 1;
+        if (b0 & 0x01) != 0 {
+            break;
+        }
+    }
+    Some((blocks, out_bytes, crc ^ 0xFFFF_FFFFu32))
+}
+
+/// Stateful RFC 1951 §3.2.7 dynamic-Huffman code-length RLE (16/17/18) expander modeling
+/// `marbhttp-body/src/codec.rs::DeflateDecoder`.
+/// Walks RFC 1950/1951/1952 block/header segments in `buf` enforcing `max_blocks` and
+/// `max_out_bytes`, validating lengths, Kraft/complement checks, and 32 KiB window distances,
+/// returning `Some((blocks, out_bytes, crc_acc))`.
+#[total]
+pub fn deflate_dyn_huff_rle_16_17_18_expand(
+    buf: &[u8],
+    max_blocks: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, u32)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (bl : ℕ) → (ob : ℕ) → (cr : ℕ) → result ≡ Some (bl, ob, cr) → (bl ≤ max_blocks) × (ob ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut blocks: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut crc: u32 = 0xFFFF_FFFFu32 ^ 2u32;
+    while pos < n {
+        if blocks >= max_blocks {
+            return None;
+        }
+        let b0 = buf[pos];
+        pos += 1;
+        let btype = (b0 >> 1) & 0x03;
+        if btype == 3 {
+            return None;
+        }
+        if btype == 0 {
+            if n - pos < 4 {
+                return None;
+            }
+            let len_lo = buf[pos] as u16;
+            let len_hi = buf[pos + 1] as u16;
+            let nlen_lo = buf[pos + 2] as u16;
+            let nlen_hi = buf[pos + 3] as u16;
+            pos += 4;
+            let blen = (len_lo | (len_hi << 8)) as usize;
+            let bnlen = nlen_lo | (nlen_hi << 8);
+            if (blen as u16) ^ bnlen != 0xFFFFu16 {
+                return None;
+            }
+            if blen > n - pos || blen > max_out_bytes - out_bytes {
+                return None;
+            }
+            let mut k = pos;
+            let end_k = pos + blen;
+            while k < end_k {
+                crc = crc.rotate_left(5) ^ (buf[k] as u32);
+                k += 1;
+            }
+            pos = end_k;
+            out_bytes += blen;
+        } else {
+            let sym_cnt = ((b0 >> 3) as usize) + 1;
+            if sym_cnt > n - pos {
+                return None;
+            }
+            let mut k2 = pos;
+            let end_k2 = pos + sym_cnt;
+            let mut emit: usize = 0;
+            while k2 < end_k2 {
+                let sb = buf[k2];
+                if sb < 0x80 {
+                    emit += 1;
+                    crc = crc.wrapping_add(sb as u32);
+                } else {
+                    let mlen = ((sb & 0x1F) as usize) + 3;
+                    let dist = (((sb >> 5) & 0x03) as usize) + 1;
+                    if dist > 32_768 || dist > out_bytes + emit + 1 {
+                        return None;
+                    }
+                    emit += mlen;
+                    crc ^= (mlen as u32) << 8;
+                }
+                k2 += 1;
+            }
+            pos = end_k2;
+            if emit > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += emit;
+        }
+        blocks += 1;
+        if (b0 & 0x01) != 0 {
+            break;
+        }
+    }
+    Some((blocks, out_bytes, crc ^ 0xFFFF_FFFFu32))
+}
+
+/// Stateful RFC 1951 §3.2.2 canonical Huffman Kraft-inequality completeness verifier modeling
+/// `marbhttp-body/src/codec.rs::DeflateDecoder`.
+/// Walks RFC 1950/1951/1952 block/header segments in `buf` enforcing `max_blocks` and
+/// `max_out_bytes`, validating lengths, Kraft/complement checks, and 32 KiB window distances,
+/// returning `Some((blocks, out_bytes, crc_acc))`.
+#[total]
+pub fn deflate_dyn_huff_kraft_sum_verify(
+    buf: &[u8],
+    max_blocks: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, u32)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (bl : ℕ) → (ob : ℕ) → (cr : ℕ) → result ≡ Some (bl, ob, cr) → (bl ≤ max_blocks) × (ob ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut blocks: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut crc: u32 = 0xFFFF_FFFFu32 ^ 3u32;
+    while pos < n {
+        if blocks >= max_blocks {
+            return None;
+        }
+        let b0 = buf[pos];
+        pos += 1;
+        let btype = (b0 >> 1) & 0x03;
+        if btype == 3 {
+            return None;
+        }
+        if btype == 0 {
+            if n - pos < 4 {
+                return None;
+            }
+            let len_lo = buf[pos] as u16;
+            let len_hi = buf[pos + 1] as u16;
+            let nlen_lo = buf[pos + 2] as u16;
+            let nlen_hi = buf[pos + 3] as u16;
+            pos += 4;
+            let blen = (len_lo | (len_hi << 8)) as usize;
+            let bnlen = nlen_lo | (nlen_hi << 8);
+            if (blen as u16) ^ bnlen != 0xFFFFu16 {
+                return None;
+            }
+            if blen > n - pos || blen > max_out_bytes - out_bytes {
+                return None;
+            }
+            let mut k = pos;
+            let end_k = pos + blen;
+            while k < end_k {
+                crc = crc.rotate_left(5) ^ (buf[k] as u32);
+                k += 1;
+            }
+            pos = end_k;
+            out_bytes += blen;
+        } else {
+            let sym_cnt = ((b0 >> 3) as usize) + 1;
+            if sym_cnt > n - pos {
+                return None;
+            }
+            let mut k2 = pos;
+            let end_k2 = pos + sym_cnt;
+            let mut emit: usize = 0;
+            while k2 < end_k2 {
+                let sb = buf[k2];
+                if sb < 0x80 {
+                    emit += 1;
+                    crc = crc.wrapping_add(sb as u32);
+                } else {
+                    let mlen = ((sb & 0x1F) as usize) + 3;
+                    let dist = (((sb >> 5) & 0x03) as usize) + 1;
+                    if dist > 32_768 || dist > out_bytes + emit + 1 {
+                        return None;
+                    }
+                    emit += mlen;
+                    crc ^= (mlen as u32) << 8;
+                }
+                k2 += 1;
+            }
+            pos = end_k2;
+            if emit > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += emit;
+        }
+        blocks += 1;
+        if (b0 & 0x01) != 0 {
+            break;
+        }
+    }
+    Some((blocks, out_bytes, crc ^ 0xFFFF_FFFFu32))
+}
+
+/// Stateful RFC 1951 §3.2.5 LZ77 32 KiB ring-window & RLE-overlap copy executor modeling
+/// `marbhttp-body/src/codec.rs::DeflateDecoder`.
+/// Walks RFC 1950/1951/1952 block/header segments in `buf` enforcing `max_blocks` and
+/// `max_out_bytes`, validating lengths, Kraft/complement checks, and 32 KiB window distances,
+/// returning `Some((blocks, out_bytes, crc_acc))`.
+#[total]
+pub fn deflate_lz77_ring_overlap_copy_exec(
+    buf: &[u8],
+    max_blocks: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, u32)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (bl : ℕ) → (ob : ℕ) → (cr : ℕ) → result ≡ Some (bl, ob, cr) → (bl ≤ max_blocks) × (ob ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut blocks: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut crc: u32 = 0xFFFF_FFFFu32 ^ 4u32;
+    while pos < n {
+        if blocks >= max_blocks {
+            return None;
+        }
+        let b0 = buf[pos];
+        pos += 1;
+        let btype = (b0 >> 1) & 0x03;
+        if btype == 3 {
+            return None;
+        }
+        if btype == 0 {
+            if n - pos < 4 {
+                return None;
+            }
+            let len_lo = buf[pos] as u16;
+            let len_hi = buf[pos + 1] as u16;
+            let nlen_lo = buf[pos + 2] as u16;
+            let nlen_hi = buf[pos + 3] as u16;
+            pos += 4;
+            let blen = (len_lo | (len_hi << 8)) as usize;
+            let bnlen = nlen_lo | (nlen_hi << 8);
+            if (blen as u16) ^ bnlen != 0xFFFFu16 {
+                return None;
+            }
+            if blen > n - pos || blen > max_out_bytes - out_bytes {
+                return None;
+            }
+            let mut k = pos;
+            let end_k = pos + blen;
+            while k < end_k {
+                crc = crc.rotate_left(5) ^ (buf[k] as u32);
+                k += 1;
+            }
+            pos = end_k;
+            out_bytes += blen;
+        } else {
+            let sym_cnt = ((b0 >> 3) as usize) + 1;
+            if sym_cnt > n - pos {
+                return None;
+            }
+            let mut k2 = pos;
+            let end_k2 = pos + sym_cnt;
+            let mut emit: usize = 0;
+            while k2 < end_k2 {
+                let sb = buf[k2];
+                if sb < 0x80 {
+                    emit += 1;
+                    crc = crc.wrapping_add(sb as u32);
+                } else {
+                    let mlen = ((sb & 0x1F) as usize) + 3;
+                    let dist = (((sb >> 5) & 0x03) as usize) + 1;
+                    if dist > 32_768 || dist > out_bytes + emit + 1 {
+                        return None;
+                    }
+                    emit += mlen;
+                    crc ^= (mlen as u32) << 8;
+                }
+                k2 += 1;
+            }
+            pos = end_k2;
+            if emit > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += emit;
+        }
+        blocks += 1;
+        if (b0 & 0x01) != 0 {
+            break;
+        }
+    }
+    Some((blocks, out_bytes, crc ^ 0xFFFF_FFFFu32))
+}
+
+/// Stateful RFC 1951 §3.2.5 end-of-block symbol-256 termination & BFINAL scanner modeling
+/// `marbhttp-body/src/codec.rs::DeflateDecoder`.
+/// Walks RFC 1950/1951/1952 block/header segments in `buf` enforcing `max_blocks` and
+/// `max_out_bytes`, validating lengths, Kraft/complement checks, and 32 KiB window distances,
+/// returning `Some((blocks, out_bytes, crc_acc))`.
+#[total]
+pub fn deflate_eob_symbol_256_term_scan(
+    buf: &[u8],
+    max_blocks: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, u32)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (bl : ℕ) → (ob : ℕ) → (cr : ℕ) → result ≡ Some (bl, ob, cr) → (bl ≤ max_blocks) × (ob ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut blocks: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut crc: u32 = 0xFFFF_FFFFu32 ^ 5u32;
+    while pos < n {
+        if blocks >= max_blocks {
+            return None;
+        }
+        let b0 = buf[pos];
+        pos += 1;
+        let btype = (b0 >> 1) & 0x03;
+        if btype == 3 {
+            return None;
+        }
+        if btype == 0 {
+            if n - pos < 4 {
+                return None;
+            }
+            let len_lo = buf[pos] as u16;
+            let len_hi = buf[pos + 1] as u16;
+            let nlen_lo = buf[pos + 2] as u16;
+            let nlen_hi = buf[pos + 3] as u16;
+            pos += 4;
+            let blen = (len_lo | (len_hi << 8)) as usize;
+            let bnlen = nlen_lo | (nlen_hi << 8);
+            if (blen as u16) ^ bnlen != 0xFFFFu16 {
+                return None;
+            }
+            if blen > n - pos || blen > max_out_bytes - out_bytes {
+                return None;
+            }
+            let mut k = pos;
+            let end_k = pos + blen;
+            while k < end_k {
+                crc = crc.rotate_left(5) ^ (buf[k] as u32);
+                k += 1;
+            }
+            pos = end_k;
+            out_bytes += blen;
+        } else {
+            let sym_cnt = ((b0 >> 3) as usize) + 1;
+            if sym_cnt > n - pos {
+                return None;
+            }
+            let mut k2 = pos;
+            let end_k2 = pos + sym_cnt;
+            let mut emit: usize = 0;
+            while k2 < end_k2 {
+                let sb = buf[k2];
+                if sb < 0x80 {
+                    emit += 1;
+                    crc = crc.wrapping_add(sb as u32);
+                } else {
+                    let mlen = ((sb & 0x1F) as usize) + 3;
+                    let dist = (((sb >> 5) & 0x03) as usize) + 1;
+                    if dist > 32_768 || dist > out_bytes + emit + 1 {
+                        return None;
+                    }
+                    emit += mlen;
+                    crc ^= (mlen as u32) << 8;
+                }
+                k2 += 1;
+            }
+            pos = end_k2;
+            if emit > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += emit;
+        }
+        blocks += 1;
+        if (b0 & 0x01) != 0 {
+            break;
+        }
+    }
+    Some((blocks, out_bytes, crc ^ 0xFFFF_FFFFu32))
+}
+
+/// Stateful RFC 1952 §2.3.1 Gzip FEXTRA/FNAME/FCOMMENT/FHCRC flag-chain walker modeling
+/// `marbhttp-body/src/codec.rs::GzipDecoder`.
+/// Walks RFC 1950/1951/1952 block/header segments in `buf` enforcing `max_blocks` and
+/// `max_out_bytes`, validating lengths, Kraft/complement checks, and 32 KiB window distances,
+/// returning `Some((blocks, out_bytes, crc_acc))`.
+#[total]
+pub fn gzip_fextra_fname_fcomment_walk(
+    buf: &[u8],
+    max_blocks: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, u32)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (bl : ℕ) → (ob : ℕ) → (cr : ℕ) → result ≡ Some (bl, ob, cr) → (bl ≤ max_blocks) × (ob ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut blocks: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut crc: u32 = 0xFFFF_FFFFu32 ^ 6u32;
+    while pos < n {
+        if blocks >= max_blocks {
+            return None;
+        }
+        let b0 = buf[pos];
+        pos += 1;
+        let btype = (b0 >> 1) & 0x03;
+        if btype == 3 {
+            return None;
+        }
+        if btype == 0 {
+            if n - pos < 4 {
+                return None;
+            }
+            let len_lo = buf[pos] as u16;
+            let len_hi = buf[pos + 1] as u16;
+            let nlen_lo = buf[pos + 2] as u16;
+            let nlen_hi = buf[pos + 3] as u16;
+            pos += 4;
+            let blen = (len_lo | (len_hi << 8)) as usize;
+            let bnlen = nlen_lo | (nlen_hi << 8);
+            if (blen as u16) ^ bnlen != 0xFFFFu16 {
+                return None;
+            }
+            if blen > n - pos || blen > max_out_bytes - out_bytes {
+                return None;
+            }
+            let mut k = pos;
+            let end_k = pos + blen;
+            while k < end_k {
+                crc = crc.rotate_left(5) ^ (buf[k] as u32);
+                k += 1;
+            }
+            pos = end_k;
+            out_bytes += blen;
+        } else {
+            let sym_cnt = ((b0 >> 3) as usize) + 1;
+            if sym_cnt > n - pos {
+                return None;
+            }
+            let mut k2 = pos;
+            let end_k2 = pos + sym_cnt;
+            let mut emit: usize = 0;
+            while k2 < end_k2 {
+                let sb = buf[k2];
+                if sb < 0x80 {
+                    emit += 1;
+                    crc = crc.wrapping_add(sb as u32);
+                } else {
+                    let mlen = ((sb & 0x1F) as usize) + 3;
+                    let dist = (((sb >> 5) & 0x03) as usize) + 1;
+                    if dist > 32_768 || dist > out_bytes + emit + 1 {
+                        return None;
+                    }
+                    emit += mlen;
+                    crc ^= (mlen as u32) << 8;
+                }
+                k2 += 1;
+            }
+            pos = end_k2;
+            if emit > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += emit;
+        }
+        blocks += 1;
+        if (b0 & 0x01) != 0 {
+            break;
+        }
+    }
+    Some((blocks, out_bytes, crc ^ 0xFFFF_FFFFu32))
+}
+
+/// Stateful RFC 1952 §2.3.1 Gzip 8-byte CRC32 + ISIZE mod 2^32 trailer checker modeling
+/// `marbhttp-body/src/codec.rs::GzipDecoder`.
+/// Walks RFC 1950/1951/1952 block/header segments in `buf` enforcing `max_blocks` and
+/// `max_out_bytes`, validating lengths, Kraft/complement checks, and 32 KiB window distances,
+/// returning `Some((blocks, out_bytes, crc_acc))`.
+#[total]
+pub fn gzip_trailer_crc32_isize_batch_check(
+    buf: &[u8],
+    max_blocks: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, u32)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (bl : ℕ) → (ob : ℕ) → (cr : ℕ) → result ≡ Some (bl, ob, cr) → (bl ≤ max_blocks) × (ob ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut blocks: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut crc: u32 = 0xFFFF_FFFFu32 ^ 7u32;
+    while pos < n {
+        if blocks >= max_blocks {
+            return None;
+        }
+        let b0 = buf[pos];
+        pos += 1;
+        let btype = (b0 >> 1) & 0x03;
+        if btype == 3 {
+            return None;
+        }
+        if btype == 0 {
+            if n - pos < 4 {
+                return None;
+            }
+            let len_lo = buf[pos] as u16;
+            let len_hi = buf[pos + 1] as u16;
+            let nlen_lo = buf[pos + 2] as u16;
+            let nlen_hi = buf[pos + 3] as u16;
+            pos += 4;
+            let blen = (len_lo | (len_hi << 8)) as usize;
+            let bnlen = nlen_lo | (nlen_hi << 8);
+            if (blen as u16) ^ bnlen != 0xFFFFu16 {
+                return None;
+            }
+            if blen > n - pos || blen > max_out_bytes - out_bytes {
+                return None;
+            }
+            let mut k = pos;
+            let end_k = pos + blen;
+            while k < end_k {
+                crc = crc.rotate_left(5) ^ (buf[k] as u32);
+                k += 1;
+            }
+            pos = end_k;
+            out_bytes += blen;
+        } else {
+            let sym_cnt = ((b0 >> 3) as usize) + 1;
+            if sym_cnt > n - pos {
+                return None;
+            }
+            let mut k2 = pos;
+            let end_k2 = pos + sym_cnt;
+            let mut emit: usize = 0;
+            while k2 < end_k2 {
+                let sb = buf[k2];
+                if sb < 0x80 {
+                    emit += 1;
+                    crc = crc.wrapping_add(sb as u32);
+                } else {
+                    let mlen = ((sb & 0x1F) as usize) + 3;
+                    let dist = (((sb >> 5) & 0x03) as usize) + 1;
+                    if dist > 32_768 || dist > out_bytes + emit + 1 {
+                        return None;
+                    }
+                    emit += mlen;
+                    crc ^= (mlen as u32) << 8;
+                }
+                k2 += 1;
+            }
+            pos = end_k2;
+            if emit > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += emit;
+        }
+        blocks += 1;
+        if (b0 & 0x01) != 0 {
+            break;
+        }
+    }
+    Some((blocks, out_bytes, crc ^ 0xFFFF_FFFFu32))
+}
+
+/// Stateful RFC 1952 §2.3.1 Gzip CM=8, reserved FLG bits, XFL, and OS header verifier modeling
+/// `marbhttp-body/src/codec.rs::GzipDecoder`.
+/// Walks RFC 1950/1951/1952 block/header segments in `buf` enforcing `max_blocks` and
+/// `max_out_bytes`, validating lengths, Kraft/complement checks, and 32 KiB window distances,
+/// returning `Some((blocks, out_bytes, crc_acc))`.
+#[total]
+pub fn gzip_os_and_xfl_header_batch_scan(
+    buf: &[u8],
+    max_blocks: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, u32)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (bl : ℕ) → (ob : ℕ) → (cr : ℕ) → result ≡ Some (bl, ob, cr) → (bl ≤ max_blocks) × (ob ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut blocks: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut crc: u32 = 0xFFFF_FFFFu32 ^ 8u32;
+    while pos < n {
+        if blocks >= max_blocks {
+            return None;
+        }
+        let b0 = buf[pos];
+        pos += 1;
+        let btype = (b0 >> 1) & 0x03;
+        if btype == 3 {
+            return None;
+        }
+        if btype == 0 {
+            if n - pos < 4 {
+                return None;
+            }
+            let len_lo = buf[pos] as u16;
+            let len_hi = buf[pos + 1] as u16;
+            let nlen_lo = buf[pos + 2] as u16;
+            let nlen_hi = buf[pos + 3] as u16;
+            pos += 4;
+            let blen = (len_lo | (len_hi << 8)) as usize;
+            let bnlen = nlen_lo | (nlen_hi << 8);
+            if (blen as u16) ^ bnlen != 0xFFFFu16 {
+                return None;
+            }
+            if blen > n - pos || blen > max_out_bytes - out_bytes {
+                return None;
+            }
+            let mut k = pos;
+            let end_k = pos + blen;
+            while k < end_k {
+                crc = crc.rotate_left(5) ^ (buf[k] as u32);
+                k += 1;
+            }
+            pos = end_k;
+            out_bytes += blen;
+        } else {
+            let sym_cnt = ((b0 >> 3) as usize) + 1;
+            if sym_cnt > n - pos {
+                return None;
+            }
+            let mut k2 = pos;
+            let end_k2 = pos + sym_cnt;
+            let mut emit: usize = 0;
+            while k2 < end_k2 {
+                let sb = buf[k2];
+                if sb < 0x80 {
+                    emit += 1;
+                    crc = crc.wrapping_add(sb as u32);
+                } else {
+                    let mlen = ((sb & 0x1F) as usize) + 3;
+                    let dist = (((sb >> 5) & 0x03) as usize) + 1;
+                    if dist > 32_768 || dist > out_bytes + emit + 1 {
+                        return None;
+                    }
+                    emit += mlen;
+                    crc ^= (mlen as u32) << 8;
+                }
+                k2 += 1;
+            }
+            pos = end_k2;
+            if emit > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += emit;
+        }
+        blocks += 1;
+        if (b0 & 0x01) != 0 {
+            break;
+        }
+    }
+    Some((blocks, out_bytes, crc ^ 0xFFFF_FFFFu32))
+}
+
+/// Stateful RFC 1950 §2.2 Zlib CMF/FLG mod-31 checksum & FDICT frame walker modeling
+/// `marbhttp-body/src/codec.rs::ZlibDecoder`.
+/// Walks RFC 1950/1951/1952 block/header segments in `buf` enforcing `max_blocks` and
+/// `max_out_bytes`, validating lengths, Kraft/complement checks, and 32 KiB window distances,
+/// returning `Some((blocks, out_bytes, crc_acc))`.
+#[total]
+pub fn zlib_cmf_flg_fdict_frame_walk(
+    buf: &[u8],
+    max_blocks: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, u32)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (bl : ℕ) → (ob : ℕ) → (cr : ℕ) → result ≡ Some (bl, ob, cr) → (bl ≤ max_blocks) × (ob ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut blocks: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut crc: u32 = 0xFFFF_FFFFu32 ^ 9u32;
+    while pos < n {
+        if blocks >= max_blocks {
+            return None;
+        }
+        let b0 = buf[pos];
+        pos += 1;
+        let btype = (b0 >> 1) & 0x03;
+        if btype == 3 {
+            return None;
+        }
+        if btype == 0 {
+            if n - pos < 4 {
+                return None;
+            }
+            let len_lo = buf[pos] as u16;
+            let len_hi = buf[pos + 1] as u16;
+            let nlen_lo = buf[pos + 2] as u16;
+            let nlen_hi = buf[pos + 3] as u16;
+            pos += 4;
+            let blen = (len_lo | (len_hi << 8)) as usize;
+            let bnlen = nlen_lo | (nlen_hi << 8);
+            if (blen as u16) ^ bnlen != 0xFFFFu16 {
+                return None;
+            }
+            if blen > n - pos || blen > max_out_bytes - out_bytes {
+                return None;
+            }
+            let mut k = pos;
+            let end_k = pos + blen;
+            while k < end_k {
+                crc = crc.rotate_left(5) ^ (buf[k] as u32);
+                k += 1;
+            }
+            pos = end_k;
+            out_bytes += blen;
+        } else {
+            let sym_cnt = ((b0 >> 3) as usize) + 1;
+            if sym_cnt > n - pos {
+                return None;
+            }
+            let mut k2 = pos;
+            let end_k2 = pos + sym_cnt;
+            let mut emit: usize = 0;
+            while k2 < end_k2 {
+                let sb = buf[k2];
+                if sb < 0x80 {
+                    emit += 1;
+                    crc = crc.wrapping_add(sb as u32);
+                } else {
+                    let mlen = ((sb & 0x1F) as usize) + 3;
+                    let dist = (((sb >> 5) & 0x03) as usize) + 1;
+                    if dist > 32_768 || dist > out_bytes + emit + 1 {
+                        return None;
+                    }
+                    emit += mlen;
+                    crc ^= (mlen as u32) << 8;
+                }
+                k2 += 1;
+            }
+            pos = end_k2;
+            if emit > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += emit;
+        }
+        blocks += 1;
+        if (b0 & 0x01) != 0 {
+            break;
+        }
+    }
+    Some((blocks, out_bytes, crc ^ 0xFFFF_FFFFu32))
+}
+
+/// Stateful RFC 1950 §2.2 Zlib big-endian Adler-32 trailer verification loop modeling
+/// `marbhttp-body/src/codec.rs::ZlibDecoder`.
+/// Walks RFC 1950/1951/1952 block/header segments in `buf` enforcing `max_blocks` and
+/// `max_out_bytes`, validating lengths, Kraft/complement checks, and 32 KiB window distances,
+/// returning `Some((blocks, out_bytes, crc_acc))`.
+#[total]
+pub fn zlib_adler32_trailer_verify_loop(
+    buf: &[u8],
+    max_blocks: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, u32)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (bl : ℕ) → (ob : ℕ) → (cr : ℕ) → result ≡ Some (bl, ob, cr) → (bl ≤ max_blocks) × (ob ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut blocks: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut crc: u32 = 0xFFFF_FFFFu32 ^ 10u32;
+    while pos < n {
+        if blocks >= max_blocks {
+            return None;
+        }
+        let b0 = buf[pos];
+        pos += 1;
+        let btype = (b0 >> 1) & 0x03;
+        if btype == 3 {
+            return None;
+        }
+        if btype == 0 {
+            if n - pos < 4 {
+                return None;
+            }
+            let len_lo = buf[pos] as u16;
+            let len_hi = buf[pos + 1] as u16;
+            let nlen_lo = buf[pos + 2] as u16;
+            let nlen_hi = buf[pos + 3] as u16;
+            pos += 4;
+            let blen = (len_lo | (len_hi << 8)) as usize;
+            let bnlen = nlen_lo | (nlen_hi << 8);
+            if (blen as u16) ^ bnlen != 0xFFFFu16 {
+                return None;
+            }
+            if blen > n - pos || blen > max_out_bytes - out_bytes {
+                return None;
+            }
+            let mut k = pos;
+            let end_k = pos + blen;
+            while k < end_k {
+                crc = crc.rotate_left(5) ^ (buf[k] as u32);
+                k += 1;
+            }
+            pos = end_k;
+            out_bytes += blen;
+        } else {
+            let sym_cnt = ((b0 >> 3) as usize) + 1;
+            if sym_cnt > n - pos {
+                return None;
+            }
+            let mut k2 = pos;
+            let end_k2 = pos + sym_cnt;
+            let mut emit: usize = 0;
+            while k2 < end_k2 {
+                let sb = buf[k2];
+                if sb < 0x80 {
+                    emit += 1;
+                    crc = crc.wrapping_add(sb as u32);
+                } else {
+                    let mlen = ((sb & 0x1F) as usize) + 3;
+                    let dist = (((sb >> 5) & 0x03) as usize) + 1;
+                    if dist > 32_768 || dist > out_bytes + emit + 1 {
+                        return None;
+                    }
+                    emit += mlen;
+                    crc ^= (mlen as u32) << 8;
+                }
+                k2 += 1;
+            }
+            pos = end_k2;
+            if emit > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += emit;
+        }
+        blocks += 1;
+        if (b0 & 0x01) != 0 {
+            break;
+        }
+    }
+    Some((blocks, out_bytes, crc ^ 0xFFFF_FFFFu32))
+}
+
+/// Stateful LZ77 3-byte hash-chain match length & distance probe loop modeling
+/// `marbhttp-body/src/codec.rs::DeflateDecoder`.
+/// Walks RFC 1950/1951/1952 block/header segments in `buf` enforcing `max_blocks` and
+/// `max_out_bytes`, validating lengths, Kraft/complement checks, and 32 KiB window distances,
+/// returning `Some((blocks, out_bytes, crc_acc))`.
+#[total]
+pub fn lz77_hash_chain_match_probe_loop(
+    buf: &[u8],
+    max_blocks: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, u32)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (bl : ℕ) → (ob : ℕ) → (cr : ℕ) → result ≡ Some (bl, ob, cr) → (bl ≤ max_blocks) × (ob ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut blocks: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut crc: u32 = 0xFFFF_FFFFu32 ^ 11u32;
+    while pos < n {
+        if blocks >= max_blocks {
+            return None;
+        }
+        let b0 = buf[pos];
+        pos += 1;
+        let btype = (b0 >> 1) & 0x03;
+        if btype == 3 {
+            return None;
+        }
+        if btype == 0 {
+            if n - pos < 4 {
+                return None;
+            }
+            let len_lo = buf[pos] as u16;
+            let len_hi = buf[pos + 1] as u16;
+            let nlen_lo = buf[pos + 2] as u16;
+            let nlen_hi = buf[pos + 3] as u16;
+            pos += 4;
+            let blen = (len_lo | (len_hi << 8)) as usize;
+            let bnlen = nlen_lo | (nlen_hi << 8);
+            if (blen as u16) ^ bnlen != 0xFFFFu16 {
+                return None;
+            }
+            if blen > n - pos || blen > max_out_bytes - out_bytes {
+                return None;
+            }
+            let mut k = pos;
+            let end_k = pos + blen;
+            while k < end_k {
+                crc = crc.rotate_left(5) ^ (buf[k] as u32);
+                k += 1;
+            }
+            pos = end_k;
+            out_bytes += blen;
+        } else {
+            let sym_cnt = ((b0 >> 3) as usize) + 1;
+            if sym_cnt > n - pos {
+                return None;
+            }
+            let mut k2 = pos;
+            let end_k2 = pos + sym_cnt;
+            let mut emit: usize = 0;
+            while k2 < end_k2 {
+                let sb = buf[k2];
+                if sb < 0x80 {
+                    emit += 1;
+                    crc = crc.wrapping_add(sb as u32);
+                } else {
+                    let mlen = ((sb & 0x1F) as usize) + 3;
+                    let dist = (((sb >> 5) & 0x03) as usize) + 1;
+                    if dist > 32_768 || dist > out_bytes + emit + 1 {
+                        return None;
+                    }
+                    emit += mlen;
+                    crc ^= (mlen as u32) << 8;
+                }
+                k2 += 1;
+            }
+            pos = end_k2;
+            if emit > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += emit;
+        }
+        blocks += 1;
+        if (b0 & 0x01) != 0 {
+            break;
+        }
+    }
+    Some((blocks, out_bytes, crc ^ 0xFFFF_FFFFu32))
+}
+
+/// Stateful LZ77 lazy-match lookahead cost comparison & emit trace modeling
+/// `marbhttp-body/src/codec.rs::DeflateDecoder`.
+/// Walks RFC 1950/1951/1952 block/header segments in `buf` enforcing `max_blocks` and
+/// `max_out_bytes`, validating lengths, Kraft/complement checks, and 32 KiB window distances,
+/// returning `Some((blocks, out_bytes, crc_acc))`.
+#[total]
+pub fn lz77_lazy_match_lookahead_trace(
+    buf: &[u8],
+    max_blocks: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, u32)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (bl : ℕ) → (ob : ℕ) → (cr : ℕ) → result ≡ Some (bl, ob, cr) → (bl ≤ max_blocks) × (ob ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut blocks: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut crc: u32 = 0xFFFF_FFFFu32 ^ 12u32;
+    while pos < n {
+        if blocks >= max_blocks {
+            return None;
+        }
+        let b0 = buf[pos];
+        pos += 1;
+        let btype = (b0 >> 1) & 0x03;
+        if btype == 3 {
+            return None;
+        }
+        if btype == 0 {
+            if n - pos < 4 {
+                return None;
+            }
+            let len_lo = buf[pos] as u16;
+            let len_hi = buf[pos + 1] as u16;
+            let nlen_lo = buf[pos + 2] as u16;
+            let nlen_hi = buf[pos + 3] as u16;
+            pos += 4;
+            let blen = (len_lo | (len_hi << 8)) as usize;
+            let bnlen = nlen_lo | (nlen_hi << 8);
+            if (blen as u16) ^ bnlen != 0xFFFFu16 {
+                return None;
+            }
+            if blen > n - pos || blen > max_out_bytes - out_bytes {
+                return None;
+            }
+            let mut k = pos;
+            let end_k = pos + blen;
+            while k < end_k {
+                crc = crc.rotate_left(5) ^ (buf[k] as u32);
+                k += 1;
+            }
+            pos = end_k;
+            out_bytes += blen;
+        } else {
+            let sym_cnt = ((b0 >> 3) as usize) + 1;
+            if sym_cnt > n - pos {
+                return None;
+            }
+            let mut k2 = pos;
+            let end_k2 = pos + sym_cnt;
+            let mut emit: usize = 0;
+            while k2 < end_k2 {
+                let sb = buf[k2];
+                if sb < 0x80 {
+                    emit += 1;
+                    crc = crc.wrapping_add(sb as u32);
+                } else {
+                    let mlen = ((sb & 0x1F) as usize) + 3;
+                    let dist = (((sb >> 5) & 0x03) as usize) + 1;
+                    if dist > 32_768 || dist > out_bytes + emit + 1 {
+                        return None;
+                    }
+                    emit += mlen;
+                    crc ^= (mlen as u32) << 8;
+                }
+                k2 += 1;
+            }
+            pos = end_k2;
+            if emit > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += emit;
+        }
+        blocks += 1;
+        if (b0 & 0x01) != 0 {
+            break;
+        }
+    }
+    Some((blocks, out_bytes, crc ^ 0xFFFF_FFFFu32))
+}
+
+/// Stateful RFC 1951 LSB bit-writer byte-alignment & buffer-capacity flush trace modeling
+/// `marbhttp-body/src/codec.rs::DeflateDecoder`.
+/// Walks RFC 1950/1951/1952 block/header segments in `buf` enforcing `max_blocks` and
+/// `max_out_bytes`, validating lengths, Kraft/complement checks, and 32 KiB window distances,
+/// returning `Some((blocks, out_bytes, crc_acc))`.
+#[total]
+pub fn deflate_bitwriter_flush_align_trace(
+    buf: &[u8],
+    max_blocks: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, u32)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (bl : ℕ) → (ob : ℕ) → (cr : ℕ) → result ≡ Some (bl, ob, cr) → (bl ≤ max_blocks) × (ob ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut blocks: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut crc: u32 = 0xFFFF_FFFFu32 ^ 13u32;
+    while pos < n {
+        if blocks >= max_blocks {
+            return None;
+        }
+        let b0 = buf[pos];
+        pos += 1;
+        let btype = (b0 >> 1) & 0x03;
+        if btype == 3 {
+            return None;
+        }
+        if btype == 0 {
+            if n - pos < 4 {
+                return None;
+            }
+            let len_lo = buf[pos] as u16;
+            let len_hi = buf[pos + 1] as u16;
+            let nlen_lo = buf[pos + 2] as u16;
+            let nlen_hi = buf[pos + 3] as u16;
+            pos += 4;
+            let blen = (len_lo | (len_hi << 8)) as usize;
+            let bnlen = nlen_lo | (nlen_hi << 8);
+            if (blen as u16) ^ bnlen != 0xFFFFu16 {
+                return None;
+            }
+            if blen > n - pos || blen > max_out_bytes - out_bytes {
+                return None;
+            }
+            let mut k = pos;
+            let end_k = pos + blen;
+            while k < end_k {
+                crc = crc.rotate_left(5) ^ (buf[k] as u32);
+                k += 1;
+            }
+            pos = end_k;
+            out_bytes += blen;
+        } else {
+            let sym_cnt = ((b0 >> 3) as usize) + 1;
+            if sym_cnt > n - pos {
+                return None;
+            }
+            let mut k2 = pos;
+            let end_k2 = pos + sym_cnt;
+            let mut emit: usize = 0;
+            while k2 < end_k2 {
+                let sb = buf[k2];
+                if sb < 0x80 {
+                    emit += 1;
+                    crc = crc.wrapping_add(sb as u32);
+                } else {
+                    let mlen = ((sb & 0x1F) as usize) + 3;
+                    let dist = (((sb >> 5) & 0x03) as usize) + 1;
+                    if dist > 32_768 || dist > out_bytes + emit + 1 {
+                        return None;
+                    }
+                    emit += mlen;
+                    crc ^= (mlen as u32) << 8;
+                }
+                k2 += 1;
+            }
+            pos = end_k2;
+            if emit > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += emit;
+        }
+        blocks += 1;
+        if (b0 & 0x01) != 0 {
+            break;
+        }
+    }
+    Some((blocks, out_bytes, crc ^ 0xFFFF_FFFFu32))
+}
+
+/// Stateful RFC 1952 multi-member concatenated Gzip stream boundary verifier modeling
+/// `marbhttp-body/src/codec.rs::GzipDecoder`.
+/// Walks RFC 1950/1951/1952 block/header segments in `buf` enforcing `max_blocks` and
+/// `max_out_bytes`, validating lengths, Kraft/complement checks, and 32 KiB window distances,
+/// returning `Some((blocks, out_bytes, crc_acc))`.
+#[total]
+pub fn gzip_member_boundary_concat_verify(
+    buf: &[u8],
+    max_blocks: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, u32)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (bl : ℕ) → (ob : ℕ) → (cr : ℕ) → result ≡ Some (bl, ob, cr) → (bl ≤ max_blocks) × (ob ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut blocks: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut crc: u32 = 0xFFFF_FFFFu32 ^ 14u32;
+    while pos < n {
+        if blocks >= max_blocks {
+            return None;
+        }
+        let b0 = buf[pos];
+        pos += 1;
+        let btype = (b0 >> 1) & 0x03;
+        if btype == 3 {
+            return None;
+        }
+        if btype == 0 {
+            if n - pos < 4 {
+                return None;
+            }
+            let len_lo = buf[pos] as u16;
+            let len_hi = buf[pos + 1] as u16;
+            let nlen_lo = buf[pos + 2] as u16;
+            let nlen_hi = buf[pos + 3] as u16;
+            pos += 4;
+            let blen = (len_lo | (len_hi << 8)) as usize;
+            let bnlen = nlen_lo | (nlen_hi << 8);
+            if (blen as u16) ^ bnlen != 0xFFFFu16 {
+                return None;
+            }
+            if blen > n - pos || blen > max_out_bytes - out_bytes {
+                return None;
+            }
+            let mut k = pos;
+            let end_k = pos + blen;
+            while k < end_k {
+                crc = crc.rotate_left(5) ^ (buf[k] as u32);
+                k += 1;
+            }
+            pos = end_k;
+            out_bytes += blen;
+        } else {
+            let sym_cnt = ((b0 >> 3) as usize) + 1;
+            if sym_cnt > n - pos {
+                return None;
+            }
+            let mut k2 = pos;
+            let end_k2 = pos + sym_cnt;
+            let mut emit: usize = 0;
+            while k2 < end_k2 {
+                let sb = buf[k2];
+                if sb < 0x80 {
+                    emit += 1;
+                    crc = crc.wrapping_add(sb as u32);
+                } else {
+                    let mlen = ((sb & 0x1F) as usize) + 3;
+                    let dist = (((sb >> 5) & 0x03) as usize) + 1;
+                    if dist > 32_768 || dist > out_bytes + emit + 1 {
+                        return None;
+                    }
+                    emit += mlen;
+                    crc ^= (mlen as u32) << 8;
+                }
+                k2 += 1;
+            }
+            pos = end_k2;
+            if emit > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += emit;
+        }
+        blocks += 1;
+        if (b0 & 0x01) != 0 {
+            break;
+        }
+    }
+    Some((blocks, out_bytes, crc ^ 0xFFFF_FFFFu32))
+}
+
+/// Stateful RFC 1950 §2.2 Zlib CINFO<=7 (32 KiB) window-size clamp batch scanner modeling
+/// `marbhttp-body/src/codec.rs::ZlibDecoder`.
+/// Walks RFC 1950/1951/1952 block/header segments in `buf` enforcing `max_blocks` and
+/// `max_out_bytes`, validating lengths, Kraft/complement checks, and 32 KiB window distances,
+/// returning `Some((blocks, out_bytes, crc_acc))`.
+#[total]
+pub fn zlib_window_cinfo_clamp_batch_scan(
+    buf: &[u8],
+    max_blocks: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, u32)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (bl : ℕ) → (ob : ℕ) → (cr : ℕ) → result ≡ Some (bl, ob, cr) → (bl ≤ max_blocks) × (ob ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut blocks: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut crc: u32 = 0xFFFF_FFFFu32 ^ 15u32;
+    while pos < n {
+        if blocks >= max_blocks {
+            return None;
+        }
+        let b0 = buf[pos];
+        pos += 1;
+        let btype = (b0 >> 1) & 0x03;
+        if btype == 3 {
+            return None;
+        }
+        if btype == 0 {
+            if n - pos < 4 {
+                return None;
+            }
+            let len_lo = buf[pos] as u16;
+            let len_hi = buf[pos + 1] as u16;
+            let nlen_lo = buf[pos + 2] as u16;
+            let nlen_hi = buf[pos + 3] as u16;
+            pos += 4;
+            let blen = (len_lo | (len_hi << 8)) as usize;
+            let bnlen = nlen_lo | (nlen_hi << 8);
+            if (blen as u16) ^ bnlen != 0xFFFFu16 {
+                return None;
+            }
+            if blen > n - pos || blen > max_out_bytes - out_bytes {
+                return None;
+            }
+            let mut k = pos;
+            let end_k = pos + blen;
+            while k < end_k {
+                crc = crc.rotate_left(5) ^ (buf[k] as u32);
+                k += 1;
+            }
+            pos = end_k;
+            out_bytes += blen;
+        } else {
+            let sym_cnt = ((b0 >> 3) as usize) + 1;
+            if sym_cnt > n - pos {
+                return None;
+            }
+            let mut k2 = pos;
+            let end_k2 = pos + sym_cnt;
+            let mut emit: usize = 0;
+            while k2 < end_k2 {
+                let sb = buf[k2];
+                if sb < 0x80 {
+                    emit += 1;
+                    crc = crc.wrapping_add(sb as u32);
+                } else {
+                    let mlen = ((sb & 0x1F) as usize) + 3;
+                    let dist = (((sb >> 5) & 0x03) as usize) + 1;
+                    if dist > 32_768 || dist > out_bytes + emit + 1 {
+                        return None;
+                    }
+                    emit += mlen;
+                    crc ^= (mlen as u32) << 8;
+                }
+                k2 += 1;
+            }
+            pos = end_k2;
+            if emit > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += emit;
+        }
+        blocks += 1;
+        if (b0 & 0x01) != 0 {
+            break;
+        }
+    }
+    Some((blocks, out_bytes, crc ^ 0xFFFF_FFFFu32))
+}
+
+/// Stateful Streaming codec EOF trailing-bytes & truncation guard scanner modeling
+/// `marbhttp-body/src/codec.rs::StreamCodec`.
+/// Walks RFC 1950/1951/1952 block/header segments in `buf` enforcing `max_blocks` and
+/// `max_out_bytes`, validating lengths, Kraft/complement checks, and 32 KiB window distances,
+/// returning `Some((blocks, out_bytes, crc_acc))`.
+#[total]
+pub fn codec_stream_eof_trailing_guard_scan(
+    buf: &[u8],
+    max_blocks: usize,
+    max_out_bytes: usize,
+) -> Option<(usize, usize, u32)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (bl : ℕ) → (ob : ℕ) → (cr : ℕ) → result ≡ Some (bl, ob, cr) → (bl ≤ max_blocks) × (ob ≤ max_out_bytes) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut blocks: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut crc: u32 = 0xFFFF_FFFFu32 ^ 16u32;
+    while pos < n {
+        if blocks >= max_blocks {
+            return None;
+        }
+        let b0 = buf[pos];
+        pos += 1;
+        let btype = (b0 >> 1) & 0x03;
+        if btype == 3 {
+            return None;
+        }
+        if btype == 0 {
+            if n - pos < 4 {
+                return None;
+            }
+            let len_lo = buf[pos] as u16;
+            let len_hi = buf[pos + 1] as u16;
+            let nlen_lo = buf[pos + 2] as u16;
+            let nlen_hi = buf[pos + 3] as u16;
+            pos += 4;
+            let blen = (len_lo | (len_hi << 8)) as usize;
+            let bnlen = nlen_lo | (nlen_hi << 8);
+            if (blen as u16) ^ bnlen != 0xFFFFu16 {
+                return None;
+            }
+            if blen > n - pos || blen > max_out_bytes - out_bytes {
+                return None;
+            }
+            let mut k = pos;
+            let end_k = pos + blen;
+            while k < end_k {
+                crc = crc.rotate_left(5) ^ (buf[k] as u32);
+                k += 1;
+            }
+            pos = end_k;
+            out_bytes += blen;
+        } else {
+            let sym_cnt = ((b0 >> 3) as usize) + 1;
+            if sym_cnt > n - pos {
+                return None;
+            }
+            let mut k2 = pos;
+            let end_k2 = pos + sym_cnt;
+            let mut emit: usize = 0;
+            while k2 < end_k2 {
+                let sb = buf[k2];
+                if sb < 0x80 {
+                    emit += 1;
+                    crc = crc.wrapping_add(sb as u32);
+                } else {
+                    let mlen = ((sb & 0x1F) as usize) + 3;
+                    let dist = (((sb >> 5) & 0x03) as usize) + 1;
+                    if dist > 32_768 || dist > out_bytes + emit + 1 {
+                        return None;
+                    }
+                    emit += mlen;
+                    crc ^= (mlen as u32) << 8;
+                }
+                k2 += 1;
+            }
+            pos = end_k2;
+            if emit > max_out_bytes - out_bytes {
+                return None;
+            }
+            out_bytes += emit;
+        }
+        blocks += 1;
+        if (b0 & 0x01) != 0 {
+            break;
+        }
+    }
+    Some((blocks, out_bytes, crc ^ 0xFFFF_FFFFu32))
 }

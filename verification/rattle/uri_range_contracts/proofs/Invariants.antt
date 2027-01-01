@@ -26,7 +26,23 @@ from Rattle.uri_range_contracts.crate.given use
     uri_path_segments_depth_scan-given,
     uri_query_pairs_scan_loop-given,
     uri_scheme_validate_and_split_slice-given,
-    uri_userinfo_rejection_and_host_scan-given
+    uri_userinfo_rejection_and_host_scan-given,
+    uri_swar_host_regname_scan_loop-given,
+    uri_swar_path_pchar_scan_loop-given,
+    uri_ipv6_struct_hextet_scan-given,
+    uri_hex2_non_ctl_percent_scan-given,
+    uri_canonical_ipv4_prefix_scan-given,
+    uri_port_tail_decimal_scan-given,
+    range_resolved_span_format_scan-given,
+    range_content_range_format_scan-given,
+    range_unsatisfied_format_scan-given,
+    range_digits_swar_parse_scan-given,
+    range_multipart_byteranges_scan-given,
+    uri_origin_scheme_host_port_eq-given,
+    uri_redirect_location_resolve-given,
+    uri_link_rel_anchor_param_scan-given,
+    uri_unreserved_byte_fast_scan-given,
+    range_put_u64_decimal_len_scan-given
 from Rattle.uri_range_contracts.specs use parse_port_go, parse_port_spec
 from RattleGenerated.Prelude use drop, length, ◌*◌, ◌+◌, ◌-◌, ◌≡◌, ◌<◌, ◌≤◌
 
@@ -151,6 +167,26 @@ byte_range_list_parse_loop = record {
     × (now.i ≤ now.n)
     × (now.count ≤ now.max_ranges);
   loop-i-measure = λ now. length now.buf - now.i;
+  loop-i_lws = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.i_lws)
+    × (now.i_lws ≤ now.n);
+  loop-i_lws-measure = λ now. length now.buf - now.i_lws;
+  loop-i_sd = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.i_sd)
+    × (now.i_sd ≤ now.n);
+  loop-i_sd-measure = λ now. length now.buf - now.i_sd;
+  loop-i_ed = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.i_ed)
+    × (now.i_ed ≤ now.n);
+  loop-i_ed-measure = λ now. length now.buf - now.i_ed;
+  loop-i_tws = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.i_tws)
+    × (now.i_tws ≤ now.n);
+  loop-i_tws-measure = λ now. length now.buf - now.i_tws;
 }
 
 abbrev pub byte_range_coalesce_overlap_loop {𝓁} : byte_range_coalesce_overlap_loop-given {𝓁, _}
@@ -172,11 +208,21 @@ link_header_entries_scan_loop = record {
     × (now.i ≤ now.n)
     × (now.count ≤ now.max_entries);
   loop-i-measure = λ now. length now.buf - now.i;
-  loop-i = λ now.
+  loop-i_ws = λ now.
     (now.n ≡ length now.buf.now)
-    × (now.i ≤ now.n)
-    × (now.count ≤ now.max_entries);
-  loop-i-measure = λ now. length now.buf - now.i;
+    × (now.i ≤ now.i_ws)
+    × (now.i_ws ≤ now.n);
+  loop-i_ws-measure = λ now. length now.buf - now.i_ws;
+  loop-i_uri = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.i_uri)
+    × (now.i_uri ≤ now.n);
+  loop-i_uri-measure = λ now. length now.buf - now.i_uri;
+  loop-i_par = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.i_par)
+    × (now.i_par ≤ now.n);
+  loop-i_par-measure = λ now. length now.buf - now.i_par;
 }
 
 abbrev pub redirect_header_strip_filter_loop {𝓁} : redirect_header_strip_filter_loop-given {𝓁, _}
@@ -240,6 +286,12 @@ uri_ipv6_zone_and_brackets_scan = record {
     × (1 ≤ now.i)
     × (now.i ≤ now.n);
   loop-i-measure = λ now. length now.buf - now.i;
+  loop-p_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.p_i)
+    × (now.p_i ≤ now.n)
+    × (now.port ≤ 65535);
+  loop-p_i-measure = λ now. length now.buf - now.p_i;
 }
 
 abbrev pub uri_path_segments_depth_scan {𝓁} : uri_path_segments_depth_scan-given {𝓁, _}
@@ -251,6 +303,11 @@ uri_path_segments_depth_scan = record {
     × (now.depth ≤ now.segs)
     × (now.segs ≤ now.i);
   loop-i-measure = λ now. length now.buf - now.i;
+  loop-i_seg = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.i_seg)
+    × (now.i_seg ≤ now.n);
+  loop-i_seg-measure = λ now. length now.buf - now.i_seg;
 }
 
 abbrev pub range_coalesce_overlap_count_loop {𝓁} : range_coalesce_overlap_count_loop-given {𝓁, _}
@@ -270,10 +327,26 @@ range_coalesce_overlap_count_loop = record {
 
 abbrev pub content_range_unsatisfied_and_span_scan {𝓁} : content_range_unsatisfied_and_span_scan-given {𝓁, _}
 content_range_unsatisfied_and_span_scan = record {
-  loop-i = λ now.
+  loop-i_unsat = λ now.
     (now.n ≡ length now.buf.now)
-    × (now.i ≤ now.n);
-  loop-i-measure = λ now. length now.buf - now.i;
+    × (now.i ≤ now.i_unsat)
+    × (now.i_unsat ≤ now.n);
+  loop-i_unsat-measure = λ now. length now.buf - now.i_unsat;
+  loop-i_first = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.f_start ≤ now.i_first)
+    × (now.i_first ≤ now.n);
+  loop-i_first-measure = λ now. length now.buf - now.i_first;
+  loop-i_last = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.l_start ≤ now.i_last)
+    × (now.i_last ≤ now.n);
+  loop-i_last-measure = λ now. length now.buf - now.i_last;
+  loop-i_comp = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.i_comp)
+    × (now.i_comp ≤ now.n);
+  loop-i_comp-measure = λ now. length now.buf - now.i_comp;
 }
 
 abbrev pub origin_list_compare_scan_loop {𝓁} : origin_list_compare_scan_loop-given {𝓁, _}
@@ -283,6 +356,11 @@ origin_list_compare_scan_loop = record {
     × (now.i ≤ now.n)
     × (now.count ≤ now.max_origins);
   loop-i-measure = λ now. length now.buf - now.i;
+  loop-i_orig = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.start ≤ now.i_orig)
+    × (now.i_orig ≤ now.n);
+  loop-i_orig-measure = λ now. length now.buf - now.i_orig;
 }
 
 abbrev pub redirect_hop_chain_policy_loop {𝓁} : redirect_hop_chain_policy_loop-given {𝓁, _}
@@ -303,6 +381,31 @@ link_param_pairs_validate_loop = record {
     × (now.i ≤ now.n)
     × (now.count ≤ now.max_params);
   loop-i-measure = λ now. length now.buf - now.i;
+  loop-i_lws = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.i_lws)
+    × (now.i_lws ≤ now.n);
+  loop-i_lws-measure = λ now. length now.buf - now.i_lws;
+  loop-i_mws = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.i_mws)
+    × (now.i_mws ≤ now.n);
+  loop-i_mws-measure = λ now. length now.buf - now.i_mws;
+  loop-i_key = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.i_key)
+    × (now.i_key ≤ now.n);
+  loop-i_key-measure = λ now. length now.buf - now.i_key;
+  loop-i_qval = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.i_qval)
+    × (now.i_qval ≤ now.n);
+  loop-i_qval-measure = λ now. length now.buf - now.i_qval;
+  loop-i_tval = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.i_tval)
+    × (now.i_tval ≤ now.n);
+  loop-i_tval-measure = λ now. length now.buf - now.i_tval;
 }
 
 abbrev pub uri_userinfo_rejection_and_host_scan {𝓁} : uri_userinfo_rejection_and_host_scan-given {𝓁, _}
@@ -311,4 +414,250 @@ uri_userinfo_rejection_and_host_scan = record {
     (now.n ≡ length now.buf.now)
     × (now.i ≤ now.n);
   loop-i-measure = λ now. length now.buf - now.i;
+  loop-p_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.p_i)
+    × (now.p_i ≤ now.n)
+    × (now.port ≤ 65535);
+  loop-p_i-measure = λ now. length now.buf - now.p_i;
+}
+
+abbrev pub uri_swar_host_regname_scan_loop {𝓁} : uri_swar_host_regname_scan_loop-given {𝓁, _}
+uri_swar_host_regname_scan_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub uri_swar_path_pchar_scan_loop {𝓁} : uri_swar_path_pchar_scan_loop-given {𝓁, _}
+uri_swar_path_pchar_scan_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub uri_ipv6_struct_hextet_scan {𝓁} : uri_ipv6_struct_hextet_scan-given {𝓁, _}
+uri_ipv6_struct_hextet_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub uri_hex2_non_ctl_percent_scan {𝓁} : uri_hex2_non_ctl_percent_scan-given {𝓁, _}
+uri_hex2_non_ctl_percent_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub uri_canonical_ipv4_prefix_scan {𝓁} : uri_canonical_ipv4_prefix_scan-given {𝓁, _}
+uri_canonical_ipv4_prefix_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub uri_port_tail_decimal_scan {𝓁} : uri_port_tail_decimal_scan-given {𝓁, _}
+uri_port_tail_decimal_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub range_resolved_span_format_scan {𝓁} : range_resolved_span_format_scan-given {𝓁, _}
+range_resolved_span_format_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub range_content_range_format_scan {𝓁} : range_content_range_format_scan-given {𝓁, _}
+range_content_range_format_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub range_unsatisfied_format_scan {𝓁} : range_unsatisfied_format_scan-given {𝓁, _}
+range_unsatisfied_format_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub range_digits_swar_parse_scan {𝓁} : range_digits_swar_parse_scan-given {𝓁, _}
+range_digits_swar_parse_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub range_multipart_byteranges_scan {𝓁} : range_multipart_byteranges_scan-given {𝓁, _}
+range_multipart_byteranges_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub uri_origin_scheme_host_port_eq {𝓁} : uri_origin_scheme_host_port_eq-given {𝓁, _}
+uri_origin_scheme_host_port_eq = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub uri_redirect_location_resolve {𝓁} : uri_redirect_location_resolve-given {𝓁, _}
+uri_redirect_location_resolve = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub uri_link_rel_anchor_param_scan {𝓁} : uri_link_rel_anchor_param_scan-given {𝓁, _}
+uri_link_rel_anchor_param_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub uri_unreserved_byte_fast_scan {𝓁} : uri_unreserved_byte_fast_scan-given {𝓁, _}
+uri_unreserved_byte_fast_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub range_put_u64_decimal_len_scan {𝓁} : range_put_u64_decimal_len_scan-given {𝓁, _}
+range_put_u64_decimal_len_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
 }

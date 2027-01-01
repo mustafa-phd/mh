@@ -13,7 +13,18 @@ from Rattle.h3_transport_quic_contracts.crate.given use
     quic_gro_drain_segments-given,
     quic_gso_batch_queue_loop-given,
     quic_varint_stream_decode_loop-given,
-    slice_coalesced_quic_packets_count-given
+    slice_coalesced_quic_packets_count-given,
+    quic_long_hdr_version_list_scan-given,
+    quic_long_pkt_type_dispatch_scan-given,
+    quic_short_hdr_first_byte_scan-given,
+    quic_hdr_encode_slice_fast_scan-given,
+    quic_conn_close_frame_reason_scan-given,
+    quic_zero_rtt_policy_replay_scan-given,
+    masque_ip_prefix_validate_loop-given,
+    masque_addr_capsule_entries_walk-given,
+    masque_route_range_overlap_scan-given,
+    quic_long_hdr_write_prefix_scan-given,
+    masque_addr_entry_decode_walk-given
 from Rattle.h3_transport_quic_contracts.specs use decode_quic_varint_spec, decode_varint_bytes_go
 from RattleGenerated.Prelude use Some, drop, length, ◌+◌, ◌-◌, ◌^◌, ◌*◌, ◌<◌, ◌≡◌, ◌≤◌
 
@@ -145,4 +156,169 @@ h3_settings_frame_pairs_scan_loop = record {
     × (now.k0 ≤ now.l0)
     × (now.l0 ≤ 8);
   loop-k0-measure = λ now. now.l0 - now.k0;
+}
+
+abbrev pub quic_long_hdr_version_list_scan {𝓁} : quic_long_hdr_version_list_scan-given {𝓁, _}
+quic_long_hdr_version_list_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub quic_long_pkt_type_dispatch_scan {𝓁} : quic_long_pkt_type_dispatch_scan-given {𝓁, _}
+quic_long_pkt_type_dispatch_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub quic_short_hdr_first_byte_scan {𝓁} : quic_short_hdr_first_byte_scan-given {𝓁, _}
+quic_short_hdr_first_byte_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub quic_hdr_encode_slice_fast_scan {𝓁} : quic_hdr_encode_slice_fast_scan-given {𝓁, _}
+quic_hdr_encode_slice_fast_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub quic_conn_close_frame_reason_scan {𝓁} : quic_conn_close_frame_reason_scan-given {𝓁, _}
+quic_conn_close_frame_reason_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub quic_zero_rtt_policy_replay_scan {𝓁} : quic_zero_rtt_policy_replay_scan-given {𝓁, _}
+quic_zero_rtt_policy_replay_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub masque_ip_prefix_validate_loop {𝓁} : masque_ip_prefix_validate_loop-given {𝓁, _}
+masque_ip_prefix_validate_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub masque_addr_capsule_entries_walk {𝓁} : masque_addr_capsule_entries_walk-given {𝓁, _}
+masque_addr_capsule_entries_walk = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub masque_route_range_overlap_scan {𝓁} : masque_route_range_overlap_scan-given {𝓁, _}
+masque_route_range_overlap_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub quic_long_hdr_write_prefix_scan {𝓁} : quic_long_hdr_write_prefix_scan-given {𝓁, _}
+quic_long_hdr_write_prefix_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub masque_addr_entry_decode_walk {𝓁} : masque_addr_entry_decode_walk-given {𝓁, _}
+masque_addr_entry_decode_walk = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
 }

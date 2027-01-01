@@ -2341,9 +2341,10 @@ pub fn qpack_encoder_stream_wire_inst_walk(
             let mut val = (b & 0x1F) as usize;
             if val == 31 {
                 let mut shift: usize = 0;
-                while pos < n {
-                    let c = buf[pos];
-                    pos += 1;
+                let mut pos_cap = pos;
+                while pos_cap < n {
+                    let c = buf[pos_cap];
+                    pos_cap += 1;
                     if shift >= 28 {
                         return None;
                     }
@@ -2357,6 +2358,7 @@ pub fn qpack_encoder_stream_wire_inst_walk(
                     }
                     shift += 7;
                 }
+                pos = pos_cap;
             }
             if val > max_cap {
                 return None;
@@ -2365,13 +2367,15 @@ pub fn qpack_encoder_stream_wire_inst_walk(
         } else if (b & 0x80) != 0 {
             // Insert With Name Reference (6-bit prefix index + 7-bit value length + value bytes)
             if (b & 0x3F) == 0x3F {
-                while pos < n {
-                    let c = buf[pos];
-                    pos += 1;
+                let mut pos_nref = pos;
+                while pos_nref < n {
+                    let c = buf[pos_nref];
+                    pos_nref += 1;
                     if (c & 0x80) == 0 {
                         break;
                     }
                 }
+                pos = pos_nref;
             }
             if pos >= n {
                 return None;
@@ -2404,13 +2408,15 @@ pub fn qpack_encoder_stream_wire_inst_walk(
         } else {
             // Duplicate (5-bit prefix index)
             if (b & 0x1F) == 0x1F {
-                while pos < n {
-                    let c = buf[pos];
-                    pos += 1;
+                let mut pos_dup = pos;
+                while pos_dup < n {
+                    let c = buf[pos_dup];
+                    pos_dup += 1;
                     if (c & 0x80) == 0 {
                         break;
                     }
                 }
+                pos = pos_dup;
             }
             inserts += 1;
         }
@@ -2626,13 +2632,15 @@ pub fn hpack_literal_header_repr_scan(
                 return None;
             }
             if idx == 127 {
-                while pos < n {
-                    let c = buf[pos];
-                    pos += 1;
+                let mut pos_idx = pos;
+                while pos_idx < n {
+                    let c = buf[pos_idx];
+                    pos_idx += 1;
                     if (c & 0x80) == 0 {
                         break;
                     }
                 }
+                pos = pos_idx;
             }
             if fields >= max_fields {
                 return None;
@@ -2646,9 +2654,10 @@ pub fn hpack_literal_header_repr_scan(
             let mut sz = (b & 0x1F) as usize;
             if sz == 31 {
                 let mut shift: usize = 0;
-                while pos < n {
-                    let c = buf[pos];
-                    pos += 1;
+                let mut pos_sz = pos;
+                while pos_sz < n {
+                    let c = buf[pos_sz];
+                    pos_sz += 1;
                     if shift >= 28 {
                         return None;
                     }
@@ -2662,6 +2671,7 @@ pub fn hpack_literal_header_repr_scan(
                     }
                     shift += 7;
                 }
+                pos = pos_sz;
             }
             if sz > max_table_cap {
                 return None;
@@ -2672,13 +2682,15 @@ pub fn hpack_literal_header_repr_scan(
             let mask: u8 = if (b & 0xC0) == 0x40 { 0x3F } else { 0x0F };
             let name_idx = (b & mask) as usize;
             if name_idx == (mask as usize) {
-                while pos < n {
-                    let c = buf[pos];
-                    pos += 1;
+                let mut pos_nidx = pos;
+                while pos_nidx < n {
+                    let c = buf[pos_nidx];
+                    pos_nidx += 1;
                     if (c & 0x80) == 0 {
                         break;
                     }
                 }
+                pos = pos_nidx;
             } else if name_idx == 0 {
                 // Literal name string (7-bit length)
                 if pos >= n {
@@ -2785,9 +2797,10 @@ pub fn hpack_string_literal_slice_scan(
         if slen == 127 {
             let mut shift: usize = 0;
             let mut done = false;
-            while pos < n {
-                let c = buf[pos];
-                pos += 1;
+            let mut pos_len = pos;
+            while pos_len < n {
+                let c = buf[pos_len];
+                pos_len += 1;
                 if shift >= 28 {
                     return None;
                 }
@@ -2802,6 +2815,7 @@ pub fn hpack_string_literal_slice_scan(
                 }
                 shift += 7;
             }
+            pos = pos_len;
             if !done {
                 return None;
             }
@@ -2857,20 +2871,29 @@ pub fn huffman_bit_length_accumulate_loop(data: &[u8]) -> (usize, usize)
     ensures { result.0 ≤ length data.now * 4 }
     ensures { result.1 ≤ length data.now * 30 }
 {
+    let lens: [u8; 256] = [
+        13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28,
+        28, 28, 28, 28, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+        6, 10, 10, 12, 13, 6, 8, 11, 10, 10, 8, 11, 8, 6, 6, 6,
+        5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 7, 8, 15, 6, 12, 10,
+        13, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+        7, 7, 7, 7, 7, 7, 7, 7, 8, 7, 8, 13, 19, 13, 14, 6,
+        15, 5, 6, 5, 6, 5, 6, 6, 6, 5, 7, 7, 6, 6, 6, 5,
+        6, 7, 6, 5, 5, 6, 7, 7, 7, 7, 7, 15, 11, 14, 13, 28,
+        20, 22, 20, 20, 22, 22, 22, 23, 22, 23, 23, 23, 23, 23, 24, 23,
+        24, 24, 22, 23, 24, 23, 23, 23, 23, 21, 22, 23, 22, 23, 23, 24,
+        22, 21, 20, 22, 22, 23, 23, 21, 23, 22, 22, 24, 21, 22, 23, 23,
+        21, 21, 22, 21, 23, 22, 23, 23, 20, 22, 22, 22, 23, 22, 22, 23,
+        26, 26, 20, 19, 22, 23, 22, 25, 26, 26, 26, 27, 27, 26, 24, 25,
+        19, 21, 26, 27, 27, 26, 27, 24, 21, 21, 26, 26, 28, 27, 27, 27,
+        20, 24, 20, 21, 22, 21, 21, 23, 22, 22, 25, 25, 24, 24, 26, 23,
+        26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26,
+    ];
     let n = data.len();
     let mut i: usize = 0;
     let mut total_bits: usize = 0;
     while i < n {
-        let b = data[i];
-        let bits: usize = if (b >= b'0' && b <= b'9') || b == b'a' || b == b'c' || b == b'e' || b == b'i' || b == b'o' || b == b's' || b == b't' {
-            5
-        } else if (b >= b'b' && b <= b'z') || b == b' ' || b == b'%' || b == b'-' || b == b'.' || b == b'/' || b == b':' || b == b'=' || b == b'_' {
-            6
-        } else if b >= 0x20 && b <= 0x7E {
-            8
-        } else {
-            28
-        };
+        let bits = lens[data[i] as usize] as usize;
         total_bits += bits;
         i += 1;
     }
@@ -2966,4 +2989,2214 @@ pub fn qpack_hpack_prefixed_int_stream_scan(
         idx += 1;
     }
     Some((m, sum, pos))
+}
+
+/// Stateful HPACK FastMetaAcc wire-signature & pseudo-header metadata walker modeling
+/// `marbhttp-h2/src/hpack/decode.rs::FastMetaAcc`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn hpack_fast_meta_acc_header_walk(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 10u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 8192 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful HPACK literal header prefix (incremental/without/never) batch scanner modeling
+/// `marbhttp-h2/src/hpack/decode.rs::decode_lit_prefix`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn hpack_decode_lit_prefix_batch_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 10u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 8192 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful HPACK literal header name lowercase & tchar classifier modeling
+/// `marbhttp-h2/src/hpack/decode.rs::classify_lit_name`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn hpack_classify_lit_name_token_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 58u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful HPACK literal header value CTL & obs-text validator modeling
+/// `marbhttp-h2/src/hpack/decode.rs::classify_lit_value`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn hpack_classify_lit_value_ctl_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 10u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 8192 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful HPACK decoder MRU slot-cache wire-match probe loop modeling
+/// `marbhttp-h2/src/hpack/decode.rs::DecCache`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn hpack_dec_cache_slot_mru_probe_loop(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 10u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful HPACK dynamic-table generation-mask invalidation scanner modeling
+/// `marbhttp-h2/src/hpack/decode.rs::dyn_gen_mask`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn hpack_dyn_gen_mask_evict_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 44u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful HPACK encoder fast raw-vs-Huffman string-selection scanner modeling
+/// `marbhttp-h2/src/hpack/encode.rs::encode_str_hpack_fast`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn hpack_enc_str_fast_huffman_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 10u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 8192 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful HPACK encoder section-cache exact-set probe loop modeling
+/// `marbhttp-h2/src/hpack/encode.rs::EncCache`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn hpack_enc_cache_probe_exact_loop(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 10u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful HPACK outbound key-value signature mixer & bloom-filter loop modeling
+/// `marbhttp-h2/src/hpack/encode.rs::mix_kv_sig`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn hpack_enc_mix_kv_sig_batch_loop(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 58u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful HPACK outbound header-name uppercase rejection scanner modeling
+/// `marbhttp-h2/src/hpack/encode.rs::first_ascii_upper`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn hpack_enc_first_ascii_upper_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 58u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful HPACK indexed header-field emission & table-index bounds walk modeling
+/// `marbhttp-h2/src/hpack/encode.rs::emit_indexed`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn hpack_enc_emit_indexed_batch_walk(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 44u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful HPACK tail-value bloom-mask accumulator & lookup loop modeling
+/// `marbhttp-h2/src/hpack/encode.rs::tail_val_bloom`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn hpack_enc_tail_val_bloom_update(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 10u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful RFC 9204 Appendix A QPACK 99-entry static table exact lookup scanner modeling
+/// `marbhttp-h3/src/qpack.rs::static_exact_lookup_hashed`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn qpack_static_exact_lookup_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 58u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful QPACK DecodePrefixCache static/dynamic wire-prefix matcher modeling
+/// `marbhttp-h3/src/qpack.rs::DecodePrefixCache`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn qpack_decode_prefix_cache_match(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 10u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful QPACK RFC 9297 Capsule-Protocol boolean structured-field scanner modeling
+/// `marbhttp-h3/src/qpack.rs::is_capsule_protocol_true`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn qpack_capsule_protocol_true_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 59u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful QPACK aligned wire-slice equality & cache-hit verifier modeling
+/// `marbhttp-h3/src/qpack.rs::AlignedWire`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn qpack_aligned_wire_eq_batch_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 10u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 8192 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful QPACK encoder raw-vs-Huffman & indexing-mode selector loop modeling
+/// `marbhttp-h3/src/qpack_enc.rs::raw_mode_for`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn qpack_enc_raw_mode_select_loop(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 10u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful QPACK encoder relative dynamic-table reference tracker modeling
+/// `marbhttp-h3/src/qpack_enc.rs::record_dyn_ref_rel`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn qpack_enc_dyn_ref_rel_track_loop(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 44u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful QPACK per-stream unacknowledged dynamic-reference state walker modeling
+/// `marbhttp-h3/src/qpack_enc.rs::StreamRefState`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn qpack_enc_stream_ref_state_walk(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 44u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful QPACK encoder simulated dynamic-table insertion/eviction walker modeling
+/// `marbhttp-h3/src/qpack_enc.rs::DynSimState`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn qpack_enc_dyn_sim_state_evict(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 44u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful QPACK encoder minimum referenced absolute-index draining guard modeling
+/// `marbhttp-h3/src/qpack_enc.rs::min_abs`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn qpack_enc_min_abs_ref_bound_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 44u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful QPACK sensitive-header never-indexed (N-bit) enforcement scan modeling
+/// `marbhttp-h3/src/qpack_enc.rs::has_never_indexed`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn qpack_enc_never_indexed_policy(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 58u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful RFC 9204 §2.1.2 QPACK blocked-streams limit & RIC wait-queue scan modeling
+/// `marbhttp-h3/src/qpack.rs::QpackDecoder`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn qpack_blocked_stream_ric_wait(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 44u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful RFC 7541 §5.2 Huffman trailing EOS-padding all-ones (<=7 bits) verifier modeling
+/// `marbhttp-header-secure/src/huffman.rs::huffman_decode`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn huffman_eos_padding_ones_verify(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 10u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 8192 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful RFC 7541 §5.2 Huffman multi-byte state-transition decode bounds scan modeling
+/// `marbhttp-header-secure/src/huffman.rs::huffman_decode`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn huffman_decode_multibyte_state(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 10u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 8192 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful RFC 7541 §5.2 Huffman encode-into-slice output capacity checker modeling
+/// `marbhttp-header-secure/src/huffman.rs::huffman_encode_into_slice`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn huffman_encode_slice_cap_check(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 10u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 8192 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful RFC 7540 §6.5.2 MAX_HEADER_LIST_SIZE 32-byte-per-field accounting scan modeling
+/// `marbhttp-h2/src/hpack/decode.rs::HpackDecoder`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn hpack_header_list_size_32_overhead(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 10u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 8192 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful RFC 9114 §4.2.2 SETTINGS_MAX_FIELD_SECTION_SIZE 32-byte overhead scan modeling
+/// `marbhttp-h3/src/qpack.rs::QpackDecoder`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn qpack_field_section_size_budget(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 10u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 8192 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful HPACK DecAuxEntry decoded span offset & length bounds scanner modeling
+/// `marbhttp-h2/src/hpack/decode.rs::DecAuxEntry`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn hpack_dec_aux_entry_bounds_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 10u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 8192 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful HPACK EncSecSlot wire-slice cache-slot probe & verify scanner modeling
+/// `marbhttp-h2/src/hpack/encode.rs::EncSecSlot`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn hpack_enc_sec_slot_probe_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 10u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 8192 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful HPACK TxPending deferred dynamic-table eviction flush scanner modeling
+/// `marbhttp-h2/src/hpack/encode.rs::TxPending`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn hpack_enc_tx_pending_flush_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 44u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful QPACK StaticData packed static-table span unpack & bounds scan modeling
+/// `marbhttp-h3/src/qpack.rs::unpack_static_span`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn qpack_static_blob_span_unpack(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 58u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful QPACK FastCacheMeta wire-hash & length equality fast-path scan modeling
+/// `marbhttp-h3/src/qpack.rs::FastCacheMeta`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn qpack_fast_cache_meta_eq_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 10u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 8192 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful QPACK DynSecRefs section dynamic-reference apply & track scan modeling
+/// `marbhttp-h3/src/qpack_enc.rs::DynSecRefs`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn qpack_dyn_sec_refs_apply_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 44u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
 }

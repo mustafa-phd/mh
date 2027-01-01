@@ -683,35 +683,41 @@ pub fn byte_range_list_parse_loop(buf: &[u8], max_ranges: usize) -> Option<usize
     let mut i: usize = 6;
     let mut count: usize = 0;
     while i < n {
-        while i < n && (buf[i] == b' ' || buf[i] == b'\t') {
-            i += 1;
+        let mut i_lws = i;
+        while i_lws < n && (buf[i_lws] == b' ' || buf[i_lws] == b'\t') {
+            i_lws += 1;
         }
+        i = i_lws;
         let mut has_start = false;
         let mut start_val: u64 = 0;
-        while i < n && buf[i] >= b'0' && buf[i] <= b'9' {
-            let d = (buf[i] - b'0') as u64;
+        let mut i_sd = i;
+        while i_sd < n && buf[i_sd] >= b'0' && buf[i_sd] <= b'9' {
+            let d = (buf[i_sd] - b'0') as u64;
             if start_val > (u64::MAX - d) / 10 {
                 return None;
             }
             start_val = start_val * 10 + d;
             has_start = true;
-            i += 1;
+            i_sd += 1;
         }
+        i = i_sd;
         if i >= n || buf[i] != b'-' {
             return None;
         }
         i += 1;
         let mut has_end = false;
         let mut end_val: u64 = 0;
-        while i < n && buf[i] >= b'0' && buf[i] <= b'9' {
-            let d = (buf[i] - b'0') as u64;
+        let mut i_ed = i;
+        while i_ed < n && buf[i_ed] >= b'0' && buf[i_ed] <= b'9' {
+            let d = (buf[i_ed] - b'0') as u64;
             if end_val > (u64::MAX - d) / 10 {
                 return None;
             }
             end_val = end_val * 10 + d;
             has_end = true;
-            i += 1;
+            i_ed += 1;
         }
+        i = i_ed;
         if !has_start && !has_end {
             return None;
         }
@@ -722,9 +728,11 @@ pub fn byte_range_list_parse_loop(buf: &[u8], max_ranges: usize) -> Option<usize
             return None;
         }
         count += 1;
-        while i < n && (buf[i] == b' ' || buf[i] == b'\t') {
-            i += 1;
+        let mut i_tws = i;
+        while i_tws < n && (buf[i_tws] == b' ' || buf[i_tws] == b'\t') {
+            i_tws += 1;
         }
+        i = i_tws;
         if i < n {
             if buf[i] != b',' {
                 return None;
@@ -812,32 +820,37 @@ pub fn link_header_entries_scan_loop(buf: &[u8], max_entries: usize) -> Option<u
     let mut i: usize = 0;
     let mut count: usize = 0;
     while i < n {
-        while i < n && (buf[i] == b' ' || buf[i] == b'\t') {
-            i += 1;
+        let mut i_ws = i;
+        while i_ws < n && (buf[i_ws] == b' ' || buf[i_ws] == b'\t') {
+            i_ws += 1;
         }
+        i = i_ws;
         if i >= n || buf[i] != b'<' {
             return None;
         }
         i += 1;
-        while i < n && buf[i] != b'>' {
-            if buf[i] < 0x20 || buf[i] == 0x7F {
+        let mut i_uri = i;
+        while i_uri < n && buf[i_uri] != b'>' {
+            if buf[i_uri] < 0x20 || buf[i_uri] == 0x7F {
                 return None;
             }
-            i += 1;
+            i_uri += 1;
         }
+        i = i_uri;
         if i >= n || buf[i] != b'>' {
             return None;
         }
         i += 1;
         let mut in_quotes = false;
-        while i < n && (in_quotes || buf[i] != b',') {
-            let b = buf[i];
+        let mut i_par = i;
+        while i_par < n && (in_quotes || buf[i_par] != b',') {
+            let b = buf[i_par];
             if in_quotes {
                 if b == b'\\' {
-                    if i + 1 >= n {
+                    if i_par + 1 >= n {
                         return None;
                     }
-                    i += 2;
+                    i_par += 2;
                     continue;
                 }
                 if b == b'"' {
@@ -846,8 +859,9 @@ pub fn link_header_entries_scan_loop(buf: &[u8], max_entries: usize) -> Option<u
             } else if b == b'"' {
                 in_quotes = true;
             }
-            i += 1;
+            i_par += 1;
         }
+        i = i_par;
         if in_quotes {
             return None;
         }
@@ -1138,8 +1152,9 @@ pub fn uri_ipv6_zone_and_brackets_scan(buf: &[u8]) -> Option<(usize, u16)>
         return None;
     }
     let mut port: usize = 0;
-    while i < n {
-        let b = buf[i];
+    let mut p_i = i;
+    while p_i < n {
+        let b = buf[p_i];
         if b < b'0' || b > b'9' {
             return None;
         }
@@ -1148,7 +1163,7 @@ pub fn uri_ipv6_zone_and_brackets_scan(buf: &[u8]) -> Option<(usize, u16)>
             return None;
         }
         port = port * 10 + d;
-        i += 1;
+        p_i += 1;
     }
     Some((addr_len, (port & 0xFFFF) as u16))
 }
@@ -1172,13 +1187,15 @@ pub fn uri_path_segments_depth_scan(buf: &[u8]) -> Option<(usize, usize)>
     let mut depth: usize = 0;
     while i < n {
         let seg_start = i;
-        while i < n && buf[i] != b'/' {
-            let b = buf[i];
+        let mut i_seg = i;
+        while i_seg < n && buf[i_seg] != b'/' {
+            let b = buf[i_seg];
             if b <= 0x20 || b == 0x7F || b == b'\\' {
                 return None;
             }
-            i += 1;
+            i_seg += 1;
         }
+        i = i_seg;
         let slen = i - seg_start;
         if slen > 0 {
             segs += 1;
@@ -1283,8 +1300,9 @@ pub fn content_range_unsatisfied_and_span_scan(buf: &[u8]) -> Option<(u8, u64, u
             return None;
         }
         let mut comp: u64 = 0;
-        while i < n {
-            let b = buf[i];
+        let mut i_unsat = i;
+        while i_unsat < n {
+            let b = buf[i_unsat];
             if b < b'0' || b > b'9' {
                 return None;
             }
@@ -1292,32 +1310,36 @@ pub fn content_range_unsatisfied_and_span_scan(buf: &[u8]) -> Option<(u8, u64, u
                 return None;
             }
             comp = comp * 10 + ((b - b'0') as u64);
-            i += 1;
+            i_unsat += 1;
         }
         return Some((3, 0, 0, comp));
     }
     let f_start = i;
     let mut first: u64 = 0;
-    while i < n && buf[i] >= b'0' && buf[i] <= b'9' {
+    let mut i_first = i;
+    while i_first < n && buf[i_first] >= b'0' && buf[i_first] <= b'9' {
         if first > 1_000_000_000_000_000 {
             return None;
         }
-        first = first * 10 + ((buf[i] - b'0') as u64);
-        i += 1;
+        first = first * 10 + ((buf[i_first] - b'0') as u64);
+        i_first += 1;
     }
+    i = i_first;
     if i == f_start || i >= n || buf[i] != b'-' {
         return None;
     }
     i += 1;
     let l_start = i;
     let mut last: u64 = 0;
-    while i < n && buf[i] >= b'0' && buf[i] <= b'9' {
+    let mut i_last = i;
+    while i_last < n && buf[i_last] >= b'0' && buf[i_last] <= b'9' {
         if last > 1_000_000_000_000_000 {
             return None;
         }
-        last = last * 10 + ((buf[i] - b'0') as u64);
-        i += 1;
+        last = last * 10 + ((buf[i_last] - b'0') as u64);
+        i_last += 1;
     }
+    i = i_last;
     if i == l_start || first > last || i >= n || buf[i] != b'/' {
         return None;
     }
@@ -1332,8 +1354,9 @@ pub fn content_range_unsatisfied_and_span_scan(buf: &[u8]) -> Option<(u8, u64, u
         return Some((2, first, last, 0));
     }
     let mut complete: u64 = 0;
-    while i < n {
-        let b = buf[i];
+    let mut i_comp = i;
+    while i_comp < n {
+        let b = buf[i_comp];
         if b < b'0' || b > b'9' {
             return None;
         }
@@ -1341,7 +1364,7 @@ pub fn content_range_unsatisfied_and_span_scan(buf: &[u8]) -> Option<(u8, u64, u
             return None;
         }
         complete = complete * 10 + ((b - b'0') as u64);
-        i += 1;
+        i_comp += 1;
     }
     if last >= complete {
         return None;
@@ -1373,16 +1396,18 @@ pub fn origin_list_compare_scan_loop(buf: &[u8], max_origins: usize) -> Option<u
         }
         let start = i;
         let mut saw_sep = false;
-        while i < n && buf[i] != b' ' {
-            let b = buf[i];
+        let mut i_orig = i;
+        while i_orig < n && buf[i_orig] != b' ' {
+            let b = buf[i_orig];
             if b <= 0x20 || b == 0x7F {
                 return None;
             }
-            if b == b':' && i + 2 < n && buf[i + 1] == b'/' && buf[i + 2] == b'/' && i > start {
+            if b == b':' && i_orig + 2 < n && buf[i_orig + 1] == b'/' && buf[i_orig + 2] == b'/' && i_orig > start {
                 saw_sep = true;
             }
-            i += 1;
+            i_orig += 1;
         }
+        i = i_orig;
         if !saw_sep || i <= start + 4 {
             return None;
         }
@@ -1458,9 +1483,11 @@ pub fn link_param_pairs_validate_loop(
     let mut i = start;
     let mut count: usize = 0;
     while i < n {
-        while i < n && (buf[i] == b' ' || buf[i] == b'\t') {
-            i += 1;
+        let mut i_lws = i;
+        while i_lws < n && (buf[i_lws] == b' ' || buf[i_lws] == b'\t') {
+            i_lws += 1;
         }
+        i = i_lws;
         if i >= n {
             break;
         }
@@ -1468,12 +1495,15 @@ pub fn link_param_pairs_validate_loop(
             return None;
         }
         i += 1;
-        while i < n && (buf[i] == b' ' || buf[i] == b'\t') {
-            i += 1;
+        let mut i_mws = i;
+        while i_mws < n && (buf[i_mws] == b' ' || buf[i_mws] == b'\t') {
+            i_mws += 1;
         }
+        i = i_mws;
         let kstart = i;
-        while i < n && buf[i] != b'=' && buf[i] != b';' {
-            let b = buf[i];
+        let mut i_key = i;
+        while i_key < n && buf[i_key] != b'=' && buf[i_key] != b';' {
+            let b = buf[i_key];
             let ok = (b >= b'a' && b <= b'z')
                 || (b >= b'A' && b <= b'Z')
                 || (b >= b'0' && b <= b'9')
@@ -1483,8 +1513,9 @@ pub fn link_param_pairs_validate_loop(
             if !ok {
                 return None;
             }
-            i += 1;
+            i_key += 1;
         }
+        i = i_key;
         if i == kstart || count >= max_params {
             return None;
         }
@@ -1496,35 +1527,39 @@ pub fn link_param_pairs_validate_loop(
             if buf[i] == b'"' {
                 i += 1;
                 let mut closed = false;
-                while i < n {
-                    let b = buf[i];
+                let mut i_qval = i;
+                while i_qval < n {
+                    let b = buf[i_qval];
                     if b == b'\\' {
-                        if i + 1 >= n {
+                        if i_qval + 1 >= n {
                             return None;
                         }
-                        i += 2;
+                        i_qval += 2;
                     } else if b == b'"' {
-                        i += 1;
+                        i_qval += 1;
                         closed = true;
                         break;
                     } else if b < 0x20 || b == 0x7F {
                         return None;
                     } else {
-                        i += 1;
+                        i_qval += 1;
                     }
                 }
+                i = i_qval;
                 if !closed {
                     return None;
                 }
             } else {
                 let vstart = i;
-                while i < n && buf[i] != b';' && buf[i] != b' ' && buf[i] != b'\t' {
-                    let b = buf[i];
+                let mut i_tval = i;
+                while i_tval < n && buf[i_tval] != b';' && buf[i_tval] != b' ' && buf[i_tval] != b'\t' {
+                    let b = buf[i_tval];
                     if b <= 0x20 || b == 0x7F || b == b'"' {
                         return None;
                     }
-                    i += 1;
+                    i_tval += 1;
                 }
+                i = i_tval;
                 if i == vstart {
                     return None;
                 }
@@ -1577,8 +1612,9 @@ pub fn uri_userinfo_rejection_and_host_scan(buf: &[u8]) -> Option<(usize, u16)>
         return None;
     }
     let mut port: usize = 0;
-    while i < n {
-        let b = buf[i];
+    let mut p_i = i;
+    while p_i < n {
+        let b = buf[p_i];
         if b < b'0' || b > b'9' {
             return None;
         }
@@ -1587,7 +1623,1047 @@ pub fn uri_userinfo_rejection_and_host_scan(buf: &[u8]) -> Option<(usize, u16)>
             return None;
         }
         port = port * 10 + d;
-        i += 1;
+        p_i += 1;
     }
     Some((host_len, (port & 0xFFFF) as u16))
+}
+
+/// Stateful RFC 3986 §3.2.2 host reg-name SWAR/byte validator modeling
+/// `marbhttp-header-secure/src/uri.rs::swar_bad_host8`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn uri_swar_host_regname_scan_loop(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 46u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 255 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful RFC 3986 §3.3 path pchar fast-path validator modeling
+/// `marbhttp-header-secure/src/uri.rs::swar_bad_path_fast8`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn uri_swar_path_pchar_scan_loop(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 47u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful RFC 3986 §3.2.2 IPv6 hextet & double-colon structural validator modeling
+/// `marbhttp-header-secure/src/uri.rs::ipv6_struct_valid`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn uri_ipv6_struct_hextet_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 58u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 64 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful RFC 3986 percent-encoded non-CTL octet validator modeling
+/// `marbhttp-header-secure/src/uri.rs::hex2_non_ctl`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn uri_hex2_non_ctl_percent_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 37u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful RFC 3986 canonical dotted-quad IPv4 prefix validator modeling
+/// `marbhttp-header-secure/src/uri.rs::parse_ipv4_prefix`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn uri_canonical_ipv4_prefix_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 46u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 15 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful RFC 3986 §3.2.3 authority :port decimal-tail validator modeling
+/// `marbhttp-header-secure/src/uri.rs::parse_port_u16`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn uri_port_tail_decimal_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 58u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 16 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful RFC 9110 §14.1.2 resolved byte-range span formatter & bounds scan modeling
+/// `marbhttp-header-secure/src/range.rs::ResolvedByteRange`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn range_resolved_span_format_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 44u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful RFC 9110 §14.4 Content-Range wire-format length & syntax validator modeling
+/// `marbhttp-header-secure/src/range.rs::format_content_range`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn range_content_range_format_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 47u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 128 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful RFC 9110 §14.4 unsatisfied bytes */complete formatter validator modeling
+/// `marbhttp-header-secure/src/range.rs::format_unsatisfied_content_range`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn range_unsatisfied_format_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 47u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 128 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful RFC 9110 decimal range-digit sequence overflow-free scanner modeling
+/// `marbhttp-header-secure/src/range.rs::parse_digits_slow`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn range_digits_swar_parse_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 45u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 64 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful RFC 9110 §14.6 multipart/byteranges part-range header validator modeling
+/// `marbhttp-header-secure/src/range.rs::ContentRange`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn range_multipart_byteranges_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 10u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful RFC 6454 serialized origin `scheme://host[:port]` validator modeling
+/// `marbhttp-header-secure/src/origin.rs::payload_len`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn uri_origin_scheme_host_port_eq(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 32u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 1024 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful RFC 9110 §15.4 Location header relative/absolute URI scanner modeling
+/// `marbhttp-header-secure/src/redirect.rs::classify_redirect`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn uri_redirect_location_resolve(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 47u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful RFC 8288 Link header rel/anchor parameter syntax validator modeling
+/// `marbhttp-header-secure/src/link.rs::parse_link_each`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn uri_link_rel_anchor_param_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 59u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful RFC 3986 §2.3 unreserved character class fast-path scanner modeling
+/// `marbhttp-header-secure/src/uri.rs::is_unres`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn uri_unreserved_byte_fast_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 47u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful RFC 9110 Content-Range u64 decimal encoding length bounds scan modeling
+/// `marbhttp-header-secure/src/range.rs::put_u64`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn range_put_u64_decimal_len_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 47u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 128 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
 }

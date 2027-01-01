@@ -22,7 +22,34 @@ from Rattle.multipart_contracts.crate.given use
     skip_multipart_transport_padding-given,
     validate_boundary_slice-given,
     validate_rfc8187_ext_value_slice-given,
-    validate_rfc8187_lang_tag_slice-given
+    validate_rfc8187_lang_tag_slice-given,
+    multipart_preamble_boundary_search_loop-given,
+    multipart_epilogue_skip_bounds_scan-given,
+    multipart_delim_suffix_crlf_verify-given,
+    multipart_field_rule_hash_probe_loop-given,
+    multipart_inline_rule_index_build-given,
+    multipart_allowlist_only_filter_loop-given,
+    multipart_field_max_body_budget_scan-given,
+    multipart_bchar_boundary_strict_scan-given,
+    multipart_attr_char_rfc5987_scan-given,
+    multipart_safe_quoted_param_scan-given,
+    multipart_strict_ctl_header_reject-given,
+    multipart_boundary_needs_quotes_scan-given,
+    multipart_content_type_param_walk-given,
+    multipart_part_count_and_header_cap-given,
+    multipart_filename_ext_utf8_scan-given,
+    multipart_disposition_type_token_scan-given,
+    multipart_secure_nested_depth_guard-given,
+    multipart_streaming_split_delim_match-given,
+    multipart_part_body_crlf_trim_scan-given,
+    multipart_fingerprint_rule_digest_loop-given,
+    multipart_content_transfer_enc_scan-given,
+    multipart_duplicate_field_name_guard-given,
+    multipart_field_rule_const_eq_scan-given,
+    multipart_inline_slot_tag_lookup-given,
+    multipart_rule_seed_rehash_scan-given,
+    multipart_header_name_len_cap-given,
+    multipart_part_boundary_tail_hold-given
 from Rattle.multipart_contracts.specs use all_bchars, is_bchar_spec, is_valid_boundary_spec
 from RattleGenerated.Prelude use Some, drop, length, true, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
 from native.List use get_elem?
@@ -226,6 +253,15 @@ multipart_part_headers_scan_slice = record {
     × (now.pos ≤ now.n)
     × (now.count ≤ now.max_headers);
   loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-pos_name = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.name_start ≤ now.pos_name)
+    × (now.pos_name ≤ now.n);
+  loop-pos_name-measure = λ now. length now.buf - now.pos_name;
+  loop-pos_val = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos_val ≤ now.n);
+  loop-pos_val-measure = λ now. length now.buf - now.pos_val;
 }
 
 abbrev pub multipart_field_rules_budget_loop {𝓁} : multipart_field_rules_budget_loop-given {𝓁, _}
@@ -247,4 +283,409 @@ multipart_quoted_string_unescape_len = record {
     × (now.i ≤ now.n)
     × (now.ulen ≤ now.i - now.start - 1);
   loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub multipart_preamble_boundary_search_loop {𝓁} : multipart_preamble_boundary_search_loop-given {𝓁, _}
+multipart_preamble_boundary_search_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub multipart_epilogue_skip_bounds_scan {𝓁} : multipart_epilogue_skip_bounds_scan-given {𝓁, _}
+multipart_epilogue_skip_bounds_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub multipart_delim_suffix_crlf_verify {𝓁} : multipart_delim_suffix_crlf_verify-given {𝓁, _}
+multipart_delim_suffix_crlf_verify = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub multipart_field_rule_hash_probe_loop {𝓁} : multipart_field_rule_hash_probe_loop-given {𝓁, _}
+multipart_field_rule_hash_probe_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub multipart_inline_rule_index_build {𝓁} : multipart_inline_rule_index_build-given {𝓁, _}
+multipart_inline_rule_index_build = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub multipart_allowlist_only_filter_loop {𝓁} : multipart_allowlist_only_filter_loop-given {𝓁, _}
+multipart_allowlist_only_filter_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub multipart_field_max_body_budget_scan {𝓁} : multipart_field_max_body_budget_scan-given {𝓁, _}
+multipart_field_max_body_budget_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub multipart_bchar_boundary_strict_scan {𝓁} : multipart_bchar_boundary_strict_scan-given {𝓁, _}
+multipart_bchar_boundary_strict_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub multipart_attr_char_rfc5987_scan {𝓁} : multipart_attr_char_rfc5987_scan-given {𝓁, _}
+multipart_attr_char_rfc5987_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub multipart_safe_quoted_param_scan {𝓁} : multipart_safe_quoted_param_scan-given {𝓁, _}
+multipart_safe_quoted_param_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub multipart_strict_ctl_header_reject {𝓁} : multipart_strict_ctl_header_reject-given {𝓁, _}
+multipart_strict_ctl_header_reject = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub multipart_boundary_needs_quotes_scan {𝓁} : multipart_boundary_needs_quotes_scan-given {𝓁, _}
+multipart_boundary_needs_quotes_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub multipart_content_type_param_walk {𝓁} : multipart_content_type_param_walk-given {𝓁, _}
+multipart_content_type_param_walk = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub multipart_part_count_and_header_cap {𝓁} : multipart_part_count_and_header_cap-given {𝓁, _}
+multipart_part_count_and_header_cap = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub multipart_filename_ext_utf8_scan {𝓁} : multipart_filename_ext_utf8_scan-given {𝓁, _}
+multipart_filename_ext_utf8_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub multipart_disposition_type_token_scan {𝓁} : multipart_disposition_type_token_scan-given {𝓁, _}
+multipart_disposition_type_token_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub multipart_secure_nested_depth_guard {𝓁} : multipart_secure_nested_depth_guard-given {𝓁, _}
+multipart_secure_nested_depth_guard = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub multipart_streaming_split_delim_match {𝓁} : multipart_streaming_split_delim_match-given {𝓁, _}
+multipart_streaming_split_delim_match = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub multipart_part_body_crlf_trim_scan {𝓁} : multipart_part_body_crlf_trim_scan-given {𝓁, _}
+multipart_part_body_crlf_trim_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub multipart_fingerprint_rule_digest_loop {𝓁} : multipart_fingerprint_rule_digest_loop-given {𝓁, _}
+multipart_fingerprint_rule_digest_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub multipart_content_transfer_enc_scan {𝓁} : multipart_content_transfer_enc_scan-given {𝓁, _}
+multipart_content_transfer_enc_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub multipart_duplicate_field_name_guard {𝓁} : multipart_duplicate_field_name_guard-given {𝓁, _}
+multipart_duplicate_field_name_guard = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub multipart_field_rule_const_eq_scan {𝓁} : multipart_field_rule_const_eq_scan-given {𝓁, _}
+multipart_field_rule_const_eq_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub multipart_inline_slot_tag_lookup {𝓁} : multipart_inline_slot_tag_lookup-given {𝓁, _}
+multipart_inline_slot_tag_lookup = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub multipart_rule_seed_rehash_scan {𝓁} : multipart_rule_seed_rehash_scan-given {𝓁, _}
+multipart_rule_seed_rehash_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub multipart_header_name_len_cap {𝓁} : multipart_header_name_len_cap-given {𝓁, _}
+multipart_header_name_len_cap = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub multipart_part_boundary_tail_hold {𝓁} : multipart_part_boundary_tail_hold-given {𝓁, _}
+multipart_part_boundary_tail_hold = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
 }

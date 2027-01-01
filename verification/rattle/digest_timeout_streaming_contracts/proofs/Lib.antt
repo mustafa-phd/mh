@@ -2,7 +2,7 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use suc
-from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists, with_powers
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next, has_some
 from Rattle.digest_timeout_streaming_contracts.crate.needs use
     constant_time_eq_slice-returns-clause-eq_all-goal,
@@ -51,7 +51,7 @@ bytes_eq_step_ne xs ys i x y hlt1 hlt2 hg1 hg2 hne =
   grind (drop_next xs i x hg1, drop_next ys i y hg2, hne)
 
 pub ruleset default_tactic = (
-    auto, with_elements, with_lists, bit_laws, digit_laws, elements, lengths, at_bound, drop_next, has_some,
+    auto, with_elements, with_lists, with_powers, bit_laws, digit_laws, elements, lengths, at_bound, drop_next, has_some,
     find_lf_step_hit, find_lf_step_miss, bytes_eq_step_eq, bytes_eq_step_ne
 )
 

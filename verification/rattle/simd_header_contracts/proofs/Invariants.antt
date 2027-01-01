@@ -6,7 +6,10 @@ from Rattle.simd_header_contracts.crate.given use
     simd_find_colon_or_eol_scan-given,
     simd_validate_token_list_slice-given,
     simd_crlf_line_offsets_scan_loop-given,
-    simd_header_name_lowercase_match_scan-given
+    simd_header_name_lowercase_match_scan-given,
+    simd_ndjson_swar_delim_scan-given,
+    simd_sse_has_crlf_nul_scan-given,
+    simd_form_unquoted_run_scan-given
 from Rattle.simd_header_contracts.specs use find_colon_or_eol_go, find_colon_or_eol_spec
 from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
 from native.List use get_elem?
@@ -40,6 +43,19 @@ simd_validate_token_list_slice = record {
     × (now.i ≤ now.n)
     × (now.tokens ≤ now.i);
   loop-i-measure = λ now. length now.buf - now.i;
+  loop-i_lws = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i_lws ≤ now.n);
+  loop-i_lws-measure = λ now. length now.buf - now.i_lws;
+  loop-i_tok = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.start ≤ now.i_tok)
+    × (now.i_tok ≤ now.n);
+  loop-i_tok-measure = λ now. length now.buf - now.i_tok;
+  loop-i_tws = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i_tws ≤ now.n);
+  loop-i_tws-measure = λ now. length now.buf - now.i_tws;
 }
 
 
@@ -58,4 +74,53 @@ simd_crlf_line_offsets_scan_loop = record {
     × (now.pos ≤ now.n)
     × (now.lines ≤ now.max_lines);
   loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-pos_line = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos_line ≤ now.n);
+  loop-pos_line-measure = λ now. length now.buf - now.pos_line;
+}
+
+abbrev pub simd_ndjson_swar_delim_scan {𝓁} : simd_ndjson_swar_delim_scan-given {𝓁, _}
+simd_ndjson_swar_delim_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub simd_sse_has_crlf_nul_scan {𝓁} : simd_sse_has_crlf_nul_scan-given {𝓁, _}
+simd_sse_has_crlf_nul_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub simd_form_unquoted_run_scan {𝓁} : simd_form_unquoted_run_scan-given {𝓁, _}
+simd_form_unquoted_run_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
 }
