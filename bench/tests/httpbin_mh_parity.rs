@@ -777,9 +777,18 @@ fn verify_corpus_row(rel: &str, row: &CorpusRow, body_bytes: &[u8], resp: &HttpR
             assert!(matches!(jval_field(&j, "cookies"), Some(JVal::Obj(_))), "{ctx}: missing cookies object");
         }
         "cookies-set" | "cookies-delete" => {
-            assert!(matches!(resp.status, 302 | 400), "{ctx}: unexpected status {}", resp.status);
-            if resp.status == 302 {
+            let path_only = row.path.split('?').next().unwrap_or(&row.path);
+            let query = row.path.split_once('?').map_or("", |(_, q)| q);
+            let has_path_cookie = path_only.strip_prefix("/cookies/set/").is_some_and(|rest| rest.contains('/'));
+            let query_pairs = decode_query_pairs(query);
+            let has_bad_name = query_pairs.iter().any(|(k, v)| k.is_empty() || !oracle_valid_token(k) || v.bytes().any(|b| b < 0x20 || b == 0x7f));
+            let expected_status = if has_bad_name || (!has_path_cookie && query_pairs.is_empty() && row.family == "cookies-set" && path_only != "/cookies/set") { 400 } else { 302 };
+            assert_eq!(resp.status, expected_status, "{ctx}: expected exact cookies-set/delete status {expected_status}, got {}", resp.status);
+            if expected_status == 302 {
                 assert_eq!(resp.hdr("location"), Some("/cookies"), "{ctx}: expected redirect to /cookies");
+                if has_path_cookie || !query_pairs.is_empty() {
+                    assert!(resp.hdr("set-cookie").is_some(), "{ctx}: expected Set-Cookie header on 302");
+                }
             }
         }
         "gzip" | "deflate" | "brotli" | "zstd" => {
@@ -817,11 +826,48 @@ fn verify_corpus_row(rel: &str, row: &CorpusRow, body_bytes: &[u8], resp: &HttpR
             }
         }
         "range" => {
-            assert!(matches!(resp.status, 200 | 206 | 404 | 416), "{ctx}: unexpected range status {}", resp.status);
-            if matches!(resp.status, 206 | 416) {
-                assert!(resp.hdr("content-range").is_some(), "{ctx}: missing Content-Range");
-            }
-            if resp.status == 200 {
+            let path_only = row.path.split('?').next().unwrap_or(&row.path);
+            let n_opt = path_only.strip_prefix("/range/").and_then(|s| s.parse::<usize>().ok());
+            let range_hdr = row.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("range")).map(|(_, v)| v.as_str());
+            let Some(n) = n_opt.filter(|&v| v > 0 && v <= 100_000) else {
+                assert_eq!(resp.status, 404, "{ctx}: out-of-range or invalid /range/<n> should 404");
+                return;
+            };
+            if let Some(rh) = range_hdr {
+                let mut specs = [marbhttp_header::range::ByteRangeSpec::From(0); 8];
+                if let Ok(cnt) = marbhttp_header::range::parse_byte_ranges_into(rh.as_bytes(), &mut specs)
+                    && cnt == 1
+                {
+                    let mut resolved = [marbhttp_header::range::ResolvedByteRange { start: 0, end: 0 }; 8];
+                    let out_of_bounds_end = matches!(specs[0], marbhttp_header::range::ByteRangeSpec::FromTo(_, e) if e >= n as u64);
+                    match marbhttp_header::range::resolve_byte_ranges(&specs[..cnt], n as u64, &mut resolved) {
+                        Ok(rc) if rc >= 1 && !out_of_bounds_end => {
+                            let r0 = resolved[0];
+                            let start = r0.start as usize;
+                            let end = r0.end as usize;
+                            let expected_status = if start == 0 && end + 1 == n { 200 } else { 206 };
+                            assert_eq!(resp.status, expected_status, "{ctx}: expected {expected_status} for satisfiable range {rh}");
+                            assert_eq!(resp.hdr("content-range"), Some(format!("bytes {start}-{end}/{n}").as_str()), "{ctx}: Content-Range mismatch");
+                            assert_eq!(resp.body.len(), end - start + 1, "{ctx}: 206 body len mismatch");
+                            for (i, &b) in resp.body.iter().enumerate() {
+                                assert_eq!(b, b'a' + ((start + i) % 26) as u8, "{ctx}: 206 byte mismatch at {i}");
+                            }
+                        }
+                        _ => {
+                            assert_eq!(resp.status, 416, "{ctx}: expected 416 for unsatisfiable range {rh}");
+                            assert_eq!(resp.hdr("content-range"), Some(format!("bytes */{n}").as_str()), "{ctx}: 416 Content-Range mismatch");
+                        }
+                    }
+                } else if rh.len() >= 6 && rh[..6].eq_ignore_ascii_case("bytes=") && rh[6..].contains('-') && !rh[6..].contains(',') {
+                    assert_eq!(resp.status, 416, "{ctx}: unsatisfiable/inverted Range header {rh} should 416");
+                    assert_eq!(resp.hdr("content-range"), Some(format!("bytes */{n}").as_str()), "{ctx}: 416 Content-Range mismatch");
+                } else {
+                    assert_eq!(resp.status, 200, "{ctx}: invalid/ignored Range header should 200");
+                    assert_eq!(resp.body.len(), n, "{ctx}: 200 range len mismatch");
+                }
+            } else {
+                assert_eq!(resp.status, 200, "{ctx}: missing Range header should 200");
+                assert_eq!(resp.body.len(), n, "{ctx}: 200 range len mismatch");
                 for (i, &b) in resp.body.iter().enumerate() {
                     assert_eq!(b, b'a' + (i % 26) as u8, "{ctx}: range byte mismatch at {i}");
                 }
@@ -892,10 +938,13 @@ fn verify_corpus_row(rel: &str, row: &CorpusRow, body_bytes: &[u8], resp: &HttpR
             }
         }
         "links" => {
-            assert!(matches!(resp.status, 200 | 302), "{ctx}: unexpected links status {}", resp.status);
-            if resp.status == 302 {
-                assert!(resp.hdr("location").is_some(), "{ctx}: missing Location");
+            let path_only = row.path.split('?').next().unwrap_or(&row.path);
+            let segs: Vec<&str> = path_only.trim_start_matches('/').split('/').collect();
+            if segs.len() == 2 {
+                assert_eq!(resp.status, 302, "{ctx}: /links/<n> should redirect 302");
+                assert_eq!(resp.hdr("location"), Some(format!("/links/{}/0", segs[1]).as_str()), "{ctx}: unexpected /links Location");
             } else {
+                assert_eq!(resp.status, 200, "{ctx}: /links/<n>/<offset> should 200");
                 assert!(resp.text().contains("<html>"), "{ctx}: expected HTML links page");
             }
         }
@@ -941,22 +990,97 @@ fn verify_corpus_row(rel: &str, row: &CorpusRow, body_bytes: &[u8], resp: &HttpR
                 assert!(resp.hdr("location").is_some(), "{ctx}: missing Location");
             }
         }
-        "basic-auth" | "bearer" | "digest-auth" => {
-            assert!(matches!(resp.status, 200 | 401 | 404), "{ctx}: unexpected auth status {}", resp.status);
-            if resp.status == 401 {
-                assert!(resp.hdr("www-authenticate").is_some(), "{ctx}: missing WWW-Authenticate");
-            } else if resp.status == 200 {
+        "basic-auth" => {
+            let path_only = row.path.split('?').next().unwrap_or(&row.path);
+            let segs: Vec<&str> = path_only.trim_start_matches('/').split('/').collect();
+            let user_dec = segs.get(1).map(|s| pct_decode_path_segment(s)).unwrap_or_default();
+            let pass_dec = segs.get(2).map(|s| pct_decode_path_segment(s)).unwrap_or_default();
+            let auth_hdr = row.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("authorization")).map(|(_, v)| v.as_str());
+            let mut authed = false;
+            if segs.len() == 3
+                && let Some(ah) = auth_hdr
+                && let Ok(marbhttp_header_secure::auth::Credentials::Basic(b64)) = marbhttp_header_secure::auth::parse_authorization(ah.as_bytes())
+            {
+                let mut dec = vec![0u8; b64.len() + 4];
+                if let Ok(bc) = marbhttp_header_secure::auth::decode_basic_into(b64, &mut dec) {
+                    authed = bc.user_id == user_dec.as_bytes() && bc.password == pass_dec.as_bytes();
+                }
+            }
+            let expected_status = if segs.len() != 3 {
+                404
+            } else if authed {
+                200
+            } else {
+                401
+            };
+            assert_eq!(resp.status, expected_status, "{ctx}: expected exact basic-auth status {expected_status}, got {}", resp.status);
+            if expected_status == 401 {
+                assert!(resp.hdr("www-authenticate").is_some_and(|v| v.starts_with("Basic ")), "{ctx}: missing Basic WWW-Authenticate");
+            } else if expected_status == 200 {
+                let j = parse_json_value(&resp.text()).unwrap_or_else(|e| panic!("{ctx}: invalid auth JSON: {e}"));
+                assert!(matches!(jval_field(&j, "authenticated"), Some(JVal::Bool(true))), "{ctx}: expected authenticated=true");
+                assert_eq!(jval_field(&j, "user").and_then(JVal::as_str), Some(user_dec.as_str()), "{ctx}: basic-auth user mismatch");
+            }
+        }
+        "bearer" => {
+            let auth_hdr = row.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("authorization")).map(|(_, v)| v.as_str());
+            let token = auth_hdr.and_then(|ah| ah.strip_prefix("Bearer ")).filter(|t| !t.is_empty());
+            let expected_status = if token.is_some() { 200 } else { 401 };
+            assert_eq!(resp.status, expected_status, "{ctx}: expected exact bearer status {expected_status}, got {}", resp.status);
+            if expected_status == 401 {
+                assert_eq!(resp.hdr("www-authenticate"), Some("Bearer"), "{ctx}: missing Bearer WWW-Authenticate");
+            } else {
+                let j = parse_json_value(&resp.text()).unwrap_or_else(|e| panic!("{ctx}: invalid bearer JSON: {e}"));
+                assert!(matches!(jval_field(&j, "authenticated"), Some(JVal::Bool(true))), "{ctx}: expected authenticated=true");
+                let expected_tok: String = token.unwrap().bytes().map(char::from).collect();
+                assert_eq!(jval_field(&j, "token").and_then(JVal::as_str), Some(expected_tok.as_str()), "{ctx}: bearer token mismatch");
+            }
+        }
+        "digest-auth" => {
+            let auth_hdr = row.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("authorization")).map(|(_, v)| v.as_str());
+            if auth_hdr.is_none() {
+                assert_eq!(resp.status, 401, "{ctx}: digest-auth without Authorization must 401");
+                assert!(resp.hdr("www-authenticate").is_some_and(|v| v.starts_with("Digest ")), "{ctx}: missing Digest WWW-Authenticate");
+            } else if resp.status == 401 {
+                assert!(resp.hdr("www-authenticate").is_some_and(|v| v.starts_with("Digest ")), "{ctx}: missing Digest WWW-Authenticate");
+            } else {
+                assert_eq!(resp.status, 200, "{ctx}: unexpected digest-auth status {}", resp.status);
                 let j = parse_json_value(&resp.text()).unwrap_or_else(|e| panic!("{ctx}: invalid auth JSON: {e}"));
                 assert!(matches!(jval_field(&j, "authenticated"), Some(JVal::Bool(true))), "{ctx}: expected authenticated=true");
             }
         }
         "hidden-basic-auth" => {
-            assert!(matches!(resp.status, 200 | 404), "{ctx}: unexpected hidden-basic-auth status {}", resp.status);
+            let path_only = row.path.split('?').next().unwrap_or(&row.path);
+            let segs: Vec<&str> = path_only.trim_start_matches('/').split('/').collect();
+            let user_dec = segs.get(1).map(|s| pct_decode_path_segment(s)).unwrap_or_default();
+            let pass_dec = segs.get(2).map(|s| pct_decode_path_segment(s)).unwrap_or_default();
+            let auth_hdr = row.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("authorization")).map(|(_, v)| v.as_str());
+            let mut authed = false;
+            if segs.len() == 3
+                && let Some(ah) = auth_hdr
+                && let Ok(marbhttp_header_secure::auth::Credentials::Basic(b64)) = marbhttp_header_secure::auth::parse_authorization(ah.as_bytes())
+            {
+                let mut dec = vec![0u8; b64.len() + 4];
+                if let Ok(bc) = marbhttp_header_secure::auth::decode_basic_into(b64, &mut dec) {
+                    authed = bc.user_id == user_dec.as_bytes() && bc.password == pass_dec.as_bytes();
+                }
+            }
+            let expected_status = if authed { 200 } else { 404 };
+            assert_eq!(resp.status, expected_status, "{ctx}: expected exact hidden-basic-auth status {expected_status}, got {}", resp.status);
+            if expected_status == 200 {
+                let j = parse_json_value(&resp.text()).unwrap_or_else(|e| panic!("{ctx}: invalid hidden-basic-auth JSON: {e}"));
+                assert!(matches!(jval_field(&j, "authenticated"), Some(JVal::Bool(true))), "{ctx}: expected authenticated=true");
+                assert_eq!(jval_field(&j, "user").and_then(JVal::as_str), Some(user_dec.as_str()), "{ctx}: hidden-basic-auth user mismatch");
+            }
         }
         "cache" => {
-            assert!(matches!(resp.status, 200 | 304), "{ctx}: unexpected cache status {}", resp.status);
-            if resp.status == 200 {
+            let has_cond = row.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("if-modified-since") || k.eq_ignore_ascii_case("if-none-match"));
+            let expected_status = if has_cond { 304 } else { 200 };
+            assert_eq!(resp.status, expected_status, "{ctx}: expected exact cache status {expected_status}, got {}", resp.status);
+            if expected_status == 200 {
                 assert!(resp.hdr("etag").is_some() && resp.hdr("last-modified").is_some(), "{ctx}: missing cache validators");
+            } else {
+                assert!(resp.body.is_empty(), "{ctx}: 304 response must have empty body");
             }
         }
         "cache-n" => {
@@ -969,7 +1093,33 @@ fn verify_corpus_row(rel: &str, row: &CorpusRow, body_bytes: &[u8], resp: &HttpR
             }
         }
         "etag" => {
-            assert!(matches!(resp.status, 200 | 304 | 412), "{ctx}: unexpected etag status {}", resp.status);
+            let path_only = row.path.split('?').next().unwrap_or(&row.path);
+            let raw_tag = path_only.strip_prefix("/etag/").unwrap_or("");
+            let tag = pct_decode_path_segment(raw_tag);
+            let inm = row.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("if-none-match")).map(|(_, v)| v.as_str());
+            let im = row.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("if-match")).map(|(_, v)| v.as_str());
+            let matches_tag = |hdr: &str| {
+                hdr.trim() == "*"
+                    || hdr.split(',').any(|p| {
+                        let t = p.trim().strip_prefix("W/").unwrap_or(p.trim()).trim_matches('"');
+                        t == tag.as_str() || t == raw_tag
+                    })
+            };
+            let expected_status = if inm.is_some_and(matches_tag) {
+                304
+            } else if im.is_some_and(|h| !matches_tag(h)) {
+                412
+            } else {
+                200
+            };
+            assert_eq!(resp.status, expected_status, "{ctx}: expected exact etag status {expected_status}, got {}", resp.status);
+            if expected_status != 412 {
+                if raw_tag.contains('%') {
+                    assert!(resp.hdr("etag").is_some_and(|v| !v.is_empty()), "{ctx}: expected non-empty ETag header for percent-encoded tag {raw_tag:?}");
+                } else {
+                    assert_eq!(resp.hdr("etag"), Some(tag.as_str()), "{ctx}: ETag header mismatch");
+                }
+            }
         }
         "response-headers" => {
             if !matches!(row.method.as_str(), "GET" | "POST" | "HEAD" | "OPTIONS") {
@@ -1249,6 +1399,26 @@ fn verify_corpus_file(srv: &TestServer, rel: &str, expected_count: usize) {
 
     assert_eq!(families.len(), 46, "{rel} expected all 46 endpoint families, got {}", families.len());
     assert!(decoded_nonempty_bodies > 50, "{rel} expected decoded non-empty corpus bodies, got {decoded_nonempty_bodies}");
+}
+
+fn pct_decode_path_segment(s: &str) -> String {
+    let rb = s.as_bytes();
+    let mut out = Vec::with_capacity(rb.len());
+    let mut i = 0usize;
+    while i < rb.len() {
+        if rb[i] == b'%'
+            && i + 2 < rb.len()
+            && let Some(hi) = (rb[i + 1] as char).to_digit(16)
+            && let Some(lo) = (rb[i + 2] as char).to_digit(16)
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(rb[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn decode_query_component(s: &str) -> String {

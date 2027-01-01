@@ -150,6 +150,7 @@ while [ "$#" -gt 0 ]; do
         --require-formal)
             REQUIRE_ANTT=1
             REQUIRE_RATTLE=1
+            REQUIRE_KANI=1
             shift
             ;;
         --require-aarch64)
@@ -1393,10 +1394,10 @@ else
     record_check "rattle_differential" "skip" "skipped via --skip-rattle-diff"
 fi
 
-# 6d. Local Kani formal verification (mandatory when --verify-kani or STRICT_KANI=1 is set)
-if [ "$REQUIRE_KANI" -eq 1 ]; then
+# 6d. Local Kani formal verification (mandatory when --verify-kani, --require-formal, or STRICT_KANI=1 is set; auto-runs when cargo-kani is installed)
+if [ "$REQUIRE_KANI" -eq 1 ] || cargo kani --version >/dev/null 2>&1; then
     if ! cargo kani --version >/dev/null 2>&1; then
-        printf '[guardrails] ERROR: --verify-kani requested but `cargo-kani` is not installed (run: cargo install --locked kani-verifier && cargo kani setup)\n' >&2
+        printf '[guardrails] ERROR: --verify-kani/--require-formal requested but `cargo-kani` is not installed (run: cargo install --locked kani-verifier && cargo kani setup)\n' >&2
         record_check "kani_formal" "fail" "cargo-kani not installed"
         exit 1
     fi
@@ -1406,7 +1407,7 @@ if [ "$REQUIRE_KANI" -eq 1 ]; then
     log_msg "[guardrails] OK: Kani verification passed for bench and marbhttp-header."
     record_check "kani_formal" "pass" "cargo kani -p bench and cargo kani -p marbhttp-header passed"
 else
-    record_check "kani_formal" "skip" "optional formal Kani run not requested"
+    record_check "kani_formal" "skip" "cargo-kani not installed (pass --verify-kani or --require-formal to require)"
 fi
 
 # 6e. Offline self-tests: Kani smoke test, perf/PGO gate scripts, and rfc_conformance unit tests
@@ -1556,10 +1557,14 @@ if [ "$RUN_PRE_COMMIT" -eq 1 ]; then
 fi
 
 if [ "$RUN_FEATURE_MATRIX" -eq 1 ]; then
-    log_msg "[guardrails] Running feature matrix (--no-default-features, --alloc, --all-features)..."
+    log_msg "[guardrails] Running feature matrix (--no-default-features, --alloc, --all-features, single-codec isolation, simd-tier-override)..."
     run_cmd_logged bash scripts/test_debug_fast.sh --no-default-features
     run_cmd_logged bash scripts/test_debug_fast.sh --alloc
     run_cmd_logged bash scripts/test_debug_fast.sh --all-features
+    for codec_feat in deflate brotli zstd; do
+        run_cmd_logged cargo test --no-default-features --features "$codec_feat" -p marbhttp-body --lib --tests
+    done
+    run_cmd_logged cargo test --no-default-features --features simd-tier-override -p marbhttp-header --tests
     case "$(uname -m)" in
         x86_64|amd64)
             log_msg "[guardrails] Running x86_64 +avx2,+bmi1,+bmi2 check..."
@@ -1569,5 +1574,5 @@ if [ "$RUN_FEATURE_MATRIX" -eq 1 ]; then
             ;;
     esac
     log_msg "[guardrails] OK: full feature matrix passed."
-    record_check "feature_matrix" "pass" "no_std, alloc, all-features debug tests and x86_64 avx2+bmi check passed"
+    record_check "feature_matrix" "pass" "no_std, alloc, all-features, single-codec, simd-tier-override, and x86_64 avx2+bmi checks passed"
 fi

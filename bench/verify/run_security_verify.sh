@@ -676,9 +676,23 @@ run_qpack_diff_oracle() {
 :path	/
 :authority	example.com
 user-agent	marbhttp-qpack-oracle/1.0
+accept-encoding	gzip, deflate, br, zstd
+x-custom-token	alpha-beta-gamma-0123456789
+
+:method	POST
+:scheme	https
+:path	/api/v1/items?filter=active&sort=desc
+:authority	example.com
+user-agent	marbhttp-qpack-oracle/1.0
+content-type	application/json; charset=utf-8
+x-custom-token	alpha-beta-gamma-0123456789
+cookie	session=abc123; theme=dark
 
 :status	200
 content-type	application/json
+cache-control	public, max-age=3600, stale-while-revalidate=60
+vary	accept-encoding, origin
+x-request-id	req-9f8e7d6c5b4a3210
 EOF
 
     "$proto_bin" --qpack-encode-qifs < "$qif_in" > "$qifs_bin"
@@ -1216,7 +1230,58 @@ PY
         return 1
     fi
 
-    echo "[verify] --self-test PASSED (strict rfc_conformance & wire-oracle gating + truthful compliance JSON + ISO 29119 + --json stdout purity + h3i/QIR/QPACK oracles + httpbin/judge non-skip + pre-push run_step + 10 libFuzzer targets + 2 Kani packages)"
+    # Verify early-exit tool-specific attribution is preserved when a tool records FAIL before exiting.
+    local st_tool_fail_json="$st_tmp/tool_fail.json"
+    local st_tool_fail_rc=0
+    (
+        bash -c '
+            set -eu
+            RESULTS_JSONL="$(mktemp "${TMPDIR:-/tmp}/mh_tool_fail_test.XXXXXX")"
+            REPORT_JSON_PATH="$1"
+            EMIT_JSON=0
+            SELF_TEST=0
+            STRICT_MODE=1
+            PASS_COUNT=0
+            DETECTED_COUNT=0
+            SKIP_COUNT=0
+            FAIL_COUNT=0
+            SUMMARY_ROWS=""
+            JSON_FD_READY=0
+            JSON_REPORT_EMITTED=0
+            CURRENT_STEP="3/5 RFC & conformance suites"
+            LAST_ERR_LINE=""
+            LAST_ERR_CMD=""
+            H1_SRV_PID=""; H2_SRV_PID=""; H3_QUIC_SRV_PID=""; HTTPBIN_SRV_PID=""; HTTPBIN_REF_PID=""; ORACLE_TMP_DIR=""
+            eval "$(sed -n "/^on_err()/,/^trap cleanup EXIT/p" bench/verify/run_security_verify.sh)"
+            eval "$(sed -n "/^record_result()/,/^}/p" bench/verify/run_security_verify.sh)"
+            eval "$(sed -n "/^emit_json_report()/,/^# end emit_json_report/p" bench/verify/run_security_verify.sh)"
+            record_result "RFC/Conformance" "h2spec" "FAIL" "h2spec exited with 1"
+            exit 1
+        ' _ "$st_tool_fail_json"
+    ) >/dev/null 2>&1 || st_tool_fail_rc=$?
+    if [ "$st_tool_fail_rc" -eq 0 ] || [ ! -s "$st_tool_fail_json" ]; then
+        echo "error: self-test failed: tool-specific early exit did not write failure JSON summary" >&2
+        return 1
+    fi
+    python3 -B - "$st_tool_fail_json" <<'PY' || return 1
+import json, sys
+
+doc = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+assert doc["status"] == "fail", doc
+assert doc["totals"]["failed"] == 1, doc["totals"]
+assert len(doc["results"]) == 1, doc["results"]
+assert doc["results"][0]["category"] == "RFC/Conformance", doc["results"][0]
+assert doc["results"][0]["tool"] == "h2spec", doc["results"][0]
+assert doc["results"][0]["status"] == "FAIL", doc["results"][0]
+PY
+
+    # Verify missing python3 fails closed under default strict httpbin mode (STRICT_HTTPBIN_DIFF=1).
+    if (unset STRICT_HTTPBIN_DIFF; PATH="$st_tmp/empty_bin:/bin"; . scripts/_compliance_common.sh && mh_run_httpbin_python_and_judge_tests self-test) >/dev/null 2>&1; then
+        echo "error: self-test failed: scripts/_compliance_common.sh did not fail closed when python3 is missing under default STRICT_HTTPBIN_DIFF=1" >&2
+        return 1
+    fi
+
+    echo "[verify] --self-test PASSED (strict rfc_conformance & wire-oracle gating + truthful compliance JSON + tool-specific early-exit attribution + ISO 29119 + --json stdout purity + h3i/QIR/QPACK oracles + httpbin/judge fail-closed + pre-push run_step + 10 libFuzzer targets + 2 Kani packages)"
 }
 
 if [ "$SELF_TEST" -eq 1 ]; then
@@ -1306,9 +1371,9 @@ record_result "Core" "all-features tests" "PASS" "HTTP/1.x+H2 --all-features and
 printf '  [run] simd-tier-override & single-codec feature isolation checks (deflate, brotli, zstd)\n'
 cargo test --no-default-features --features simd-tier-override -p marbhttp-header --tests
 for codec_feat in deflate brotli zstd; do
-    cargo check --no-default-features --features "$codec_feat" -p marbhttp-body --lib
+    cargo test --no-default-features --features "$codec_feat" -p marbhttp-body --lib --tests
 done
-record_result "Core" "simd-tier-override & single-codec" "PASS" "marbhttp-header simd-tier-override + marbhttp-body deflate/brotli/zstd isolation passed"
+record_result "Core" "simd-tier-override & single-codec" "PASS" "marbhttp-header simd-tier-override + marbhttp-body deflate/brotli/zstd isolation tests passed"
 
 case "$(uname -m)" in
     x86_64|amd64)
@@ -1351,26 +1416,27 @@ if [ "$FETCH_CORPORA" -eq 1 ]; then
 fi
 
 if [ "$EXPLICIT_CORPORA_DIR" -eq 1 ] && [ ! -d "$CORPORA_DIR" ]; then
+    record_result "RFC/Conformance" "official corpora (16 suites)" "FAIL" "configured corpora directory not found: ${CORPORA_DIR}"
     echo "error: configured corpora directory not found: $CORPORA_DIR (refusing false pass)" >&2
     exit 1
 fi
 
 if [ -n "$CORPORA_DIR" ] && [ -d "$CORPORA_DIR" ]; then
     if should_use_strict_rfc_conformance; then
-        printf '  [run] rfc_conformance --corpora-dir %s --strict (RFC 9110/9111/9112 (h1spec)/9113/9114/9651/3986 + 13 official corpora)\n' "$CORPORA_DIR"
+        printf '  [run] rfc_conformance --corpora-dir %s --strict (RFC 9110/9111/9112 (h1spec)/9113/9114/9651/3986 + 16 official corpora)\n' "$CORPORA_DIR"
         cargo run --release -p bench --bin rfc_conformance -- --corpora-dir "$CORPORA_DIR" --strict
-        record_result "RFC/Conformance" "rfc_conformance" "PASS" "strict built-in RFC/h1spec suite + 13 official corpora (${CORPORA_DIR})"
+        record_result "RFC/Conformance" "rfc_conformance" "PASS" "strict built-in RFC/h1spec suite + 16 official corpora (${CORPORA_DIR})"
     else
-        printf '  [run] rfc_conformance --corpora-dir %s (RFC 9110/9111/9112 (h1spec)/9113/9114/9651/3986 + 13 official corpora; non-strict without h2spec)\n' "$CORPORA_DIR"
+        printf '  [run] rfc_conformance --corpora-dir %s (RFC 9110/9111/9112 (h1spec)/9113/9114/9651/3986 + 16 official corpora; non-strict without h2spec)\n' "$CORPORA_DIR"
         cargo run --release -p bench --bin rfc_conformance -- --corpora-dir "$CORPORA_DIR"
-        record_result "RFC/Conformance" "rfc_conformance" "PASS" "built-in RFC/h1spec suite + 13 official corpora (${CORPORA_DIR}; h2spec optional)"
+        record_result "RFC/Conformance" "rfc_conformance" "PASS" "built-in RFC/h1spec suite + 16 official corpora (${CORPORA_DIR}; h2spec optional)"
     fi
 else
     printf '  [run] rfc_conformance (RFC 9110/9111/9112 (h1spec)/9113/9114/9651/3986)\n'
     cargo run --release -p bench --bin rfc_conformance
     record_result "RFC/Conformance" "rfc_conformance" "PASS" "built-in RFC 9110/9111/9112 (h1spec)/9113/9114/9651/3986 suite"
-    echo "  [SKIP: pass --fetch-corpora or --corpora-dir <dir>] Official 13 upstream corpora not cached."
-    record_result "RFC/Conformance" "official corpora (13 suites)" "SKIP" "pass --fetch-corpora or --corpora-dir <dir>"
+    echo "  [SKIP: pass --fetch-corpora or --corpora-dir <dir>] Official 16 upstream corpora not cached."
+    record_result "RFC/Conformance" "official corpora (16 suites)" "SKIP" "pass --fetch-corpora or --corpora-dir <dir>"
 fi
 
 printf '  [run] sec_diff (HTTP smuggling & desync differential corpus)\n'
@@ -1390,6 +1456,7 @@ cargo run --release -p bench --bin proto_harness -- --self-test
 record_result "Core" "proto_harness" "PASS" "stdin/TCP(H1+h2c+httpbin_mh)/UDP-H3/grammar-seeds/qlog self-test passed"
 
 if [ ! -s bench/verify/http_grammar.abnf ]; then
+    record_result "Core" "http_grammar.abnf" "FAIL" "missing bench/verify/http_grammar.abnf"
     echo "error: missing bench/verify/http_grammar.abnf" >&2
     exit 1
 fi
@@ -1580,6 +1647,7 @@ kill "$HTTPBIN_SRV_PID" 2>/dev/null || true
 wait "$HTTPBIN_SRV_PID" 2>/dev/null || true
 HTTPBIN_SRV_PID=""
 if [ "$httpbin_rc" -ne 0 ]; then
+    record_result "RFC/Conformance" "httpbin_mh (live H1 oracle)" "FAIL" "live httpbin_mh HTTP/1.1 oracle failed (exit ${httpbin_rc})"
     echo "error: live httpbin_mh HTTP/1.1 oracle failed (exit $httpbin_rc)" >&2
     exit "$httpbin_rc"
 fi
@@ -1590,26 +1658,26 @@ elif [ "$httpbin_py_status" = "FAIL" ]; then
     record_result "RFC/Conformance" "test_httpbin.py" "FAIL" "upstream test_httpbin.py suite failed against live httpbin_mh (exit ${httpbin_py_rc})"
     echo "error: test_httpbin.py failed against live httpbin_mh (exit $httpbin_py_rc)" >&2
     exit "$httpbin_py_rc"
-elif command -v python3 >/dev/null 2>&1 && [ "$REQUIRE_HTTPBIN_PYTHON" -eq 1 ]; then
-    record_result "RFC/Conformance" "test_httpbin.py" "FAIL" "refusing to skip test_httpbin.py when python3 is available (install requests + werkzeug or uv; pass --allow-httpbin-skip to opt out)"
-    echo "error: refusing to skip test_httpbin.py when python3 is available (install requests + werkzeug or uv, or pass --allow-httpbin-skip)" >&2
+elif [ "$REQUIRE_HTTPBIN_PYTHON" -eq 1 ]; then
+    record_result "RFC/Conformance" "test_httpbin.py" "FAIL" "refusing to skip test_httpbin.py (install python3 + requests + werkzeug or uv; pass --allow-httpbin-skip to opt out)"
+    echo "error: refusing to skip test_httpbin.py (install python3 + requests + werkzeug or uv, or pass --allow-httpbin-skip)" >&2
     exit 1
 else
-    echo "  [SKIP: pip install requests werkzeug or install uv] test_httpbin.py skipped (explicitly opted out or python3 unavailable)."
+    echo "  [SKIP: pip install requests werkzeug or install uv] test_httpbin.py skipped (explicitly opted out via --allow-httpbin-skip)."
     record_result "RFC/Conformance" "test_httpbin.py" "SKIP" "install: pip install requests werkzeug or uv (built-in 4/4 live probes passed)"
 fi
 if [ "$httpbin_judge_status" = "PASS" ]; then
-    record_result "RFC/Conformance" "judge.py (httpbin diff)" "PASS" "differential judge.py corpus parity passed against live httpbin_mh (port ${HTTPBIN_PORT})"
+    record_result "RFC/Conformance" "judge.py (httpbin diff)" "PASS" "differential judge.py corpus + holdout parity passed against live httpbin_mh (port ${HTTPBIN_PORT})"
 elif [ "$httpbin_judge_status" = "FAIL" ]; then
     record_result "RFC/Conformance" "judge.py (httpbin diff)" "FAIL" "differential judge.py corpus parity failed against live httpbin_mh (exit ${httpbin_judge_rc})"
     echo "error: judge.py failed against live httpbin_mh (exit $httpbin_judge_rc)" >&2
     exit "$httpbin_judge_rc"
-elif command -v python3 >/dev/null 2>&1 && [ "$REQUIRE_HTTPBIN_PYTHON" -eq 1 ]; then
-    record_result "RFC/Conformance" "judge.py (httpbin diff)" "FAIL" "refusing to skip judge.py when python3 is available (set HTTPBIN_REF_URL, install httpbin-py/.venv, or install uv; pass --allow-httpbin-skip to opt out)"
-    echo "error: refusing to skip judge.py when python3 is available (set HTTPBIN_REF_URL, install bench/rattle-benchmark/httpbin-py/.venv, or install uv; pass --allow-httpbin-skip to opt out)" >&2
+elif [ "$REQUIRE_HTTPBIN_PYTHON" -eq 1 ]; then
+    record_result "RFC/Conformance" "judge.py (httpbin diff)" "FAIL" "refusing to skip judge.py (install python3 and set HTTPBIN_REF_URL, install httpbin-py/.venv, or install uv; pass --allow-httpbin-skip to opt out)"
+    echo "error: refusing to skip judge.py (install python3 and set HTTPBIN_REF_URL, install bench/rattle-benchmark/httpbin-py/.venv, or install uv; pass --allow-httpbin-skip to opt out)" >&2
     exit 1
 else
-    echo "  [SKIP: set HTTPBIN_REF_URL or install uv] judge.py skipped (explicitly opted out or python3 unavailable)."
+    echo "  [SKIP: set HTTPBIN_REF_URL or install uv] judge.py skipped (explicitly opted out via --allow-httpbin-skip)."
     record_result "RFC/Conformance" "judge.py (httpbin diff)" "SKIP" "set HTTPBIN_REF_URL, install bench/rattle-benchmark/httpbin-py/.venv, or install uv"
 fi
 
@@ -1620,18 +1688,20 @@ if [ -n "$H2SPEC_BIN" ]; then
     "${TARGET_DIR}/release/proto_harness" --h2-tcp-server "127.0.0.1:${H2_PORT}" >/dev/null 2>&1 &
     H2_SRV_PID=$!
     sleep 0.3
-    printf '  [run] h2spec against proto_harness --h2-tcp-server 127.0.0.1:%s\n' "$H2_PORT"
+    printf '  [run] h2spec --strict against proto_harness --h2-tcp-server 127.0.0.1:%s\n' "$H2_PORT"
     h2_rc=0
-    "$H2SPEC_BIN" -h 127.0.0.1 -p "$H2_PORT" -o 2 || h2_rc=$?
+    "$H2SPEC_BIN" --strict -h 127.0.0.1 -p "$H2_PORT" -o 2 || h2_rc=$?
     kill "$H2_SRV_PID" 2>/dev/null || true
     wait "$H2_SRV_PID" 2>/dev/null || true
     H2_SRV_PID=""
     if [ "$h2_rc" -ne 0 ]; then
+        record_result "RFC/Conformance" "h2spec" "FAIL" "h2spec --strict failed against proto_harness --h2-tcp-server (exit ${h2_rc})"
         echo "error: h2spec failed (exit $h2_rc)" >&2
         exit "$h2_rc"
     fi
-    record_result "RFC/Conformance" "h2spec" "PASS" "executed against proto_harness --h2-tcp-server (port ${H2_PORT})"
+    record_result "RFC/Conformance" "h2spec" "PASS" "executed --strict against proto_harness --h2-tcp-server (port ${H2_PORT})"
 elif [ "$REQUIRE_H2SPEC" -eq 1 ]; then
+    record_result "RFC/Conformance" "h2spec" "FAIL" "h2spec required (--strict / --require-h2spec) but not found in PATH or \$H2SPEC_DIR"
     echo "error: h2spec is required (--strict / --require-h2spec) but not found in PATH or \$H2SPEC_DIR (install: go install github.com/summerwind/h2spec/cmd/h2spec@latest)" >&2
     exit 1
 else
@@ -1669,6 +1739,7 @@ if [ -n "$H3SPEC_BIN" ] || [ -n "$H3I_BIN" ]; then
             kill "$H3_QUIC_SRV_PID" 2>/dev/null || true
             wait "$H3_QUIC_SRV_PID" 2>/dev/null || true
             H3_QUIC_SRV_PID=""
+            record_result "RFC/Conformance" "h3spec (live QUIC+TLS)" "FAIL" "h3spec failed against proto_harness --h3-quic-server (exit ${h3spec_rc})"
             echo "error: h3spec failed (exit $h3spec_rc)" >&2
             exit "$h3spec_rc"
         fi
@@ -1687,6 +1758,7 @@ if [ -n "$H3SPEC_BIN" ] || [ -n "$H3I_BIN" ]; then
             kill "$H3_QUIC_SRV_PID" 2>/dev/null || true
             wait "$H3_QUIC_SRV_PID" 2>/dev/null || true
             H3_QUIC_SRV_PID=""
+            record_result "RFC/Conformance" "h3i (live QUIC+TLS)" "FAIL" "h3i failed to complete GET / -> 200 against proto_harness (exit ${h3i_rc})"
             echo "error: h3i failed to complete GET / -> 200 against proto_harness (exit $h3i_rc)" >&2
             exit "$h3i_rc"
         fi
@@ -1718,6 +1790,7 @@ if [ -n "$QUIC_INTEROP_BIN" ]; then
     "$QUIC_INTEROP_BIN" -j "$qir_impls_json" -t handshake,http3 -s marbhttp -c marbhttp || qir_rc=$?
     rm -rf "$qir_adapter_dir"
     if [ "$qir_rc" -ne 0 ]; then
+        record_result "RFC/Conformance" "quic-interop-runner" "FAIL" "quic-interop-runner failed (exit ${qir_rc})"
         echo "error: quic-interop-runner failed (exit $qir_rc)" >&2
         exit "$qir_rc"
     fi
@@ -1746,6 +1819,7 @@ if [ -n "$H1SPEC_BIN" ]; then
     wait "$H1_SRV_PID" 2>/dev/null || true
     H1_SRV_PID=""
     if [ "$h1_rc" -ne 0 ]; then
+        record_result "RFC/Conformance" "h1spec (H1 wire diff)" "FAIL" "h1spec failed against proto_harness --tcp-server (exit ${h1_rc})"
         echo "error: h1spec failed (exit $h1_rc)" >&2
         exit "$h1_rc"
     fi
@@ -1762,6 +1836,7 @@ if [ -n "$LS_QPACK_ORACLE_BIN" ]; then
     run_qpack_diff_oracle "$LS_QPACK_ORACLE_BIN" "${TARGET_DIR}/release/proto_harness" "$qpack_work_dir" || qpack_rc=$?
     rm -rf "$qpack_work_dir"
     if [ "$qpack_rc" -ne 0 ]; then
+        record_result "RFC/Conformance" "ls-qpack (QPACK wire diff)" "FAIL" "QPACK wire differential oracle failed (exit ${qpack_rc})"
         echo "error: QPACK wire differential oracle failed (exit $qpack_rc)" >&2
         exit "$qpack_rc"
     fi
@@ -1816,6 +1891,7 @@ if has_nightly && cargo +nightly miri --version >/dev/null 2>&1; then
     printf '%s\n' "$miri_out"
     miri_passed="$(printf '%s\n' "$miri_out" | sed -nE 's/^\[miri\] OK: ([0-9]+) test\(s\) passed.*/\1/p' | tail -n 1)"
     if [ "${miri_passed:-0}" -le 0 ]; then
+        record_result "Rust/Formal" "Miri (cargo +nightly miri)" "FAIL" "scripts/miri_verify.sh --full executed 0 tests"
         echo "error: scripts/miri_verify.sh --full executed 0 tests; refusing hollow PASS" >&2
         exit 1
     fi
@@ -1826,6 +1902,7 @@ else
     printf '%s\n' "$miri_out"
     miri_matched="$(printf '%s\n' "$miri_out" | sed -nE 's/^\[miri\] OK: ([0-9]+) test\(s\) matched.*/\1/p' | tail -n 1)"
     if [ "${miri_matched:-0}" -le 0 ]; then
+        record_result "Rust/Formal" "Miri (cargo +nightly miri)" "FAIL" "scripts/miri_verify.sh --check-targets matched 0 tests"
         echo "error: scripts/miri_verify.sh --check-targets matched 0 tests; refusing hollow target check" >&2
         exit 1
     fi
@@ -1845,6 +1922,7 @@ if cargo kani --version >/dev/null 2>&1; then
             kani_verified="$(printf '%s\n' "$kani_out" | grep -c 'VERIFICATION:- SUCCESSFUL' || true)"
         fi
         if [ "${kani_verified:-0}" -lt 1 ]; then
+            record_result "Rust/Formal" "Kani (cargo kani)" "FAIL" "Kani verified 0 proof harnesses in ${kani_pkg}"
             echo "error: Kani verified 0 proof harnesses in ${kani_pkg}; refusing hollow PASS" >&2
             exit 1
         fi

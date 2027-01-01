@@ -1049,6 +1049,110 @@ mod linux_transport {
     pub fn serve_h2c_epoll_loop(listener: TcpListener, server_threads: usize, stop: Option<Arc<AtomicBool>>, get_body: &'static [u8], err_msg: &'static [u8]) {
         serve_epoll_multithreaded(listener, server_threads, stop, move |st| H2cEpollConn::new(st, get_body, err_msg));
     }
+
+    struct H1ProxyEpollConn {
+        stream: TcpStream,
+        rbuf: Vec<u8>,
+        wbuf: Vec<u8>,
+        woff: usize,
+        req: SpanReq,
+        up_addr: std::net::SocketAddr,
+        pool: Arc<std::sync::Mutex<Vec<TcpStream>>>,
+        up_rbuf: Vec<u8>,
+        up_body: Vec<u8>,
+        fwd_req: Vec<u8>,
+    }
+
+    impl H1ProxyEpollConn {
+        fn new(stream: TcpStream, up_addr: std::net::SocketAddr, pool: Arc<std::sync::Mutex<Vec<TcpStream>>>) -> Self {
+            Self {
+                stream,
+                rbuf: Vec::with_capacity(4096),
+                wbuf: Vec::with_capacity(4096),
+                woff: 0,
+                req: SpanReq::default(),
+                up_addr,
+                pool,
+                up_rbuf: Vec::with_capacity(1024),
+                up_body: Vec::with_capacity(256),
+                fwd_req: Vec::with_capacity(256),
+            }
+        }
+    }
+
+    impl EpollConn for H1ProxyEpollConn {
+        fn raw_fd(&self) -> RawFd {
+            self.stream.as_raw_fd()
+        }
+
+        fn wants_write(&self) -> bool {
+            self.woff < self.wbuf.len()
+        }
+
+        fn on_readable(&mut self) -> bool {
+            let mut tmp = [0u8; 4096];
+            let mut peer_closed = false;
+            loop {
+                match self.stream.read(&mut tmp) {
+                    Ok(0) => {
+                        peer_closed = true;
+                        break;
+                    }
+                    Ok(n) => self.rbuf.extend_from_slice(&tmp[..n]),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => return false,
+                }
+            }
+            loop {
+                match parse_request_secure_default(&self.rbuf, &mut self.req) {
+                    Ok(SecureStatus::Complete(out)) => {
+                        let path = std::str::from_utf8(self.req.path_slice(&self.rbuf)).unwrap_or("/health");
+                        self.fwd_req.clear();
+                        let _ = write!(self.fwd_req, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-By: marbhttp-proxy\r\nConnection: keep-alive\r\n\r\n");
+                        self.rbuf.drain(..out.consumed);
+
+                        let mut up_stream = match self.pool.lock().ok().and_then(|mut g| g.pop()) {
+                            Some(s) => s,
+                            None => match super::connect_tcp_stream(self.up_addr, "h1-proxy-up") {
+                                Ok(s) => s,
+                                Err(_) => return false,
+                            },
+                        };
+                        let exchange_ok = up_stream.write_all(&self.fwd_req).is_ok() && super::read_http1_response_from(&mut up_stream, &mut self.up_rbuf, false, true, Some(&mut self.up_body)).is_ok();
+                        if !exchange_ok {
+                            let Ok(mut fresh) = super::connect_tcp_stream(self.up_addr, "h1-proxy-up") else { return false };
+                            if fresh.write_all(&self.fwd_req).is_err() || super::read_http1_response_from(&mut fresh, &mut self.up_rbuf, false, true, Some(&mut self.up_body)).is_err() {
+                                return false;
+                            }
+                            up_stream = fresh;
+                        }
+                        if let Ok(mut g) = self.pool.lock()
+                            && g.len() < 32
+                        {
+                            g.push(up_stream);
+                        }
+                        let _ = write!(self.wbuf, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n", self.up_body.len());
+                        self.wbuf.extend_from_slice(&self.up_body);
+                    }
+                    Ok(SecureStatus::Partial) => break,
+                    Err(_) => return false,
+                }
+            }
+            if !flush_nonblocking(&mut self.stream, &mut self.wbuf, &mut self.woff) {
+                return false;
+            }
+            !peer_closed || self.wants_write()
+        }
+
+        fn on_writable(&mut self) -> bool {
+            flush_nonblocking(&mut self.stream, &mut self.wbuf, &mut self.woff)
+        }
+    }
+
+    pub fn serve_h1_proxy_epoll_loop(listener: TcpListener, server_threads: usize, stop: Option<Arc<AtomicBool>>, up_addr: std::net::SocketAddr, pool: Arc<std::sync::Mutex<Vec<TcpStream>>>) {
+        serve_epoll_multithreaded(listener, server_threads, stop, move |st| H1ProxyEpollConn::new(st, up_addr, Arc::clone(&pool)));
+    }
 }
 
 fn serve_h1_loop(listener: TcpListener, server_threads: usize, transport: TcpTransport, stop: Option<Arc<AtomicBool>>) {
@@ -1063,7 +1167,7 @@ fn serve_h1_loop(listener: TcpListener, server_threads: usize, transport: TcpTra
     serve_tcp_multithreaded(listener, server_threads, stop, |st| serve_h1_static_conn(st, RESP));
 }
 
-fn serve_h1_proxy_loop(listener: TcpListener, server_threads: usize, _transport: TcpTransport, stop: Option<Arc<AtomicBool>>) {
+fn serve_h1_proxy_loop(listener: TcpListener, server_threads: usize, transport: TcpTransport, stop: Option<Arc<AtomicBool>>) {
     let Ok(up_listener) = TcpListener::bind("127.0.0.1:0") else { return };
     let Ok(up_addr) = up_listener.local_addr() else { return };
     let up_stop = stop.as_ref().map(Arc::clone);
@@ -1076,62 +1180,80 @@ fn serve_h1_proxy_loop(listener: TcpListener, server_threads: usize, _transport:
     });
 
     let pool: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::with_capacity(32)));
-    serve_tcp_multithreaded(listener, server_threads, stop.clone(), move |mut cli| {
-        let _ = cli.set_read_timeout(Some(Duration::from_secs(5)));
-        let mut rbuf = Vec::with_capacity(4096);
-        let mut tmp = [0u8; 4096];
-        let mut req = SpanReq::default();
-        let mut up_rbuf = Vec::with_capacity(1024);
-        let mut up_body = Vec::with_capacity(256);
-        let mut fwd_req = Vec::with_capacity(256);
-        let mut resp_out = Vec::with_capacity(512);
-        loop {
-            match cli.read(&mut tmp) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => rbuf.extend_from_slice(&tmp[..n]),
-            }
+    let pool_blocking = Arc::clone(&pool);
+    let run_blocking = |listener: TcpListener| {
+        let pool = pool_blocking;
+        serve_tcp_multithreaded(listener, server_threads, stop.clone(), move |mut cli| {
+            let _ = cli.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut rbuf = Vec::with_capacity(4096);
+            let mut tmp = [0u8; 4096];
+            let mut req = SpanReq::default();
+            let mut up_rbuf = Vec::with_capacity(1024);
+            let mut up_body = Vec::with_capacity(256);
+            let mut fwd_req = Vec::with_capacity(256);
+            let mut resp_out = Vec::with_capacity(512);
             loop {
-                match parse_request_secure_default(&rbuf, &mut req) {
-                    Ok(SecureStatus::Complete(out)) => {
-                        let path = std::str::from_utf8(req.path_slice(&rbuf)).unwrap_or("/health");
-                        fwd_req.clear();
-                        let _ = write!(fwd_req, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-By: marbhttp-proxy\r\nConnection: keep-alive\r\n\r\n");
-                        rbuf.drain(..out.consumed);
+                match cli.read(&mut tmp) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => rbuf.extend_from_slice(&tmp[..n]),
+                }
+                loop {
+                    match parse_request_secure_default(&rbuf, &mut req) {
+                        Ok(SecureStatus::Complete(out)) => {
+                            let path = std::str::from_utf8(req.path_slice(&rbuf)).unwrap_or("/health");
+                            fwd_req.clear();
+                            let _ = write!(fwd_req, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-By: marbhttp-proxy\r\nConnection: keep-alive\r\n\r\n");
+                            rbuf.drain(..out.consumed);
 
-                        let mut up_stream = match pool.lock().ok().and_then(|mut g| g.pop()) {
-                            Some(s) => s,
-                            None => match connect_tcp_stream(up_addr, "h1-proxy-up") {
-                                Ok(s) => s,
-                                Err(_) => return,
-                            },
-                        };
-                        let exchange_ok = up_stream.write_all(&fwd_req).is_ok() && read_http1_response_from(&mut up_stream, &mut up_rbuf, false, true, Some(&mut up_body)).is_ok();
-                        if !exchange_ok {
-                            let Ok(mut fresh) = connect_tcp_stream(up_addr, "h1-proxy-up") else { return };
-                            if fresh.write_all(&fwd_req).is_err() || read_http1_response_from(&mut fresh, &mut up_rbuf, false, true, Some(&mut up_body)).is_err() {
+                            let mut up_stream = match pool.lock().ok().and_then(|mut g| g.pop()) {
+                                Some(s) => s,
+                                None => match connect_tcp_stream(up_addr, "h1-proxy-up") {
+                                    Ok(s) => s,
+                                    Err(_) => return,
+                                },
+                            };
+                            let exchange_ok = up_stream.write_all(&fwd_req).is_ok() && read_http1_response_from(&mut up_stream, &mut up_rbuf, false, true, Some(&mut up_body)).is_ok();
+                            if !exchange_ok {
+                                let Ok(mut fresh) = connect_tcp_stream(up_addr, "h1-proxy-up") else { return };
+                                if fresh.write_all(&fwd_req).is_err() || read_http1_response_from(&mut fresh, &mut up_rbuf, false, true, Some(&mut up_body)).is_err() {
+                                    return;
+                                }
+                                up_stream = fresh;
+                            }
+                            if let Ok(mut g) = pool.lock()
+                                && g.len() < 32
+                            {
+                                g.push(up_stream);
+                            }
+                            resp_out.clear();
+                            let _ = write!(resp_out, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n", up_body.len());
+                            resp_out.extend_from_slice(&up_body);
+                            if cli.write_all(&resp_out).is_err() {
                                 return;
                             }
-                            up_stream = fresh;
                         }
-                        if let Ok(mut g) = pool.lock()
-                            && g.len() < 32
-                        {
-                            g.push(up_stream);
-                        }
-                        resp_out.clear();
-                        let _ = write!(resp_out, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n", up_body.len());
-                        resp_out.extend_from_slice(&up_body);
-                        if cli.write_all(&resp_out).is_err() {
-                            return;
-                        }
+                        Ok(SecureStatus::Partial) => break,
+                        Err(_) => return,
                     }
-                    Ok(SecureStatus::Partial) => break,
-                    Err(_) => return,
                 }
             }
-        }
-    });
+        });
+    };
+    #[cfg(target_os = "linux")]
+    if transport.use_epoll() {
+        linux_transport::serve_h1_proxy_epoll_loop(listener, server_threads, stop.clone(), up_addr, Arc::clone(&pool));
+    } else {
+        run_blocking(listener);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = transport;
+        run_blocking(listener);
+    }
 
+    if let Ok(mut g) = pool.lock() {
+        g.clear();
+    }
     if let Some(s) = stop {
         s.store(true, Ordering::Release);
     }
@@ -1526,35 +1648,16 @@ struct H3UdpClientState {
     hdr_buf: Vec<u8>,
     req_h3: Vec<u8>,
     req_pkt: Vec<u8>,
-    rbuf: [u8; 4096],
 }
 
 #[cfg(not(feature = "h3-quic"))]
 impl H3UdpClientState {
     fn new() -> Self {
-        Self {
-            qenc: QpackEncoder::new(0, false),
-            qdec: QpackDecoder::new(0, 0),
-            qsc: QpackScratch::new(),
-            hdr_buf: Vec::with_capacity(128),
-            req_h3: Vec::with_capacity(160),
-            req_pkt: Vec::with_capacity(192),
-            rbuf: [0u8; 4096],
-        }
+        Self { qenc: QpackEncoder::new(0, false), qdec: QpackDecoder::new(0, 0), qsc: QpackScratch::new(), hdr_buf: Vec::with_capacity(128), req_h3: Vec::with_capacity(160), req_pkt: Vec::with_capacity(192) }
     }
 
-    fn roundtrip(&mut self, sock: &UdpSocket, pn: u8, sid: u64) -> Result<(), String> {
-        self.hdr_buf.clear();
-        self.qenc.encode_field_section(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"127.0.0.1"), (b":path", b"/")], &mut self.hdr_buf, None);
-        self.req_h3.clear();
-        encode_h3_frame(&H3Frame::Headers { encoded_field_section: &self.hdr_buf }, &mut self.req_h3).map_err(|e| format!("h3 enc: {e:?}"))?;
-        encode_quic_h3_datagram(pn, sid, &self.req_h3, &mut self.req_pkt)?;
-        sock.send(&self.req_pkt).map_err(|e| e.to_string())?;
-        let n = sock.recv(&mut self.rbuf).map_err(|e| e.to_string())?;
-        let (resp_pn, _resp_sid, h3_resp) = decode_quic_h3_datagram(&self.rbuf[..n])?;
-        if resp_pn != pn {
-            return Err(format!("quic pn mismatch: expected {pn}, got {resp_pn}"));
-        }
+    fn verify_h3_response(&mut self, pkt: &[u8]) -> Result<u8, String> {
+        let (resp_pn, _resp_sid, h3_resp) = decode_quic_h3_datagram(pkt)?;
         let (frame, used) = marbhttp_h3::parse_h3_frame(h3_resp, 65_536).map_err(|e| format!("h3 dec hdr: {e:?}"))?;
         let H3Frame::Headers { encoded_field_section } = frame else {
             return Err("expected H3 HEADERS frame".into());
@@ -1568,7 +1671,72 @@ impl H3UdpClientState {
         if !matches!(data_frame, H3Frame::Data { .. }) {
             return Err("expected H3 DATA frame".into());
         }
+        Ok(resp_pn)
+    }
+
+    fn build_request_pkt(&mut self, pn: u8, sid: u64) -> Result<(), String> {
+        self.hdr_buf.clear();
+        self.qenc.encode_field_section(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"127.0.0.1"), (b":path", b"/")], &mut self.hdr_buf, None);
+        self.req_h3.clear();
+        encode_h3_frame(&H3Frame::Headers { encoded_field_section: &self.hdr_buf }, &mut self.req_h3).map_err(|e| format!("h3 enc: {e:?}"))?;
+        encode_quic_h3_datagram(pn, sid, &self.req_h3, &mut self.req_pkt)
+    }
+
+    fn roundtrip(&mut self, sock: &UdpSocket, pn: u8, sid: u64) -> Result<(), String> {
+        self.build_request_pkt(pn, sid)?;
+        sock.send(&self.req_pkt).map_err(|e| e.to_string())?;
+        let mut rbuf = [0u8; 4096];
+        let n = sock.recv(&mut rbuf).map_err(|e| e.to_string())?;
+        let resp_pn = self.verify_h3_response(&rbuf[..n])?;
+        if resp_pn != pn {
+            return Err(format!("quic pn mismatch: expected {pn}, got {resp_pn}"));
+        }
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn roundtrip_gso_batch(&mut self, offload: &mut linux_transport::UdpOffloadSocket, start_idx: usize, count: usize) -> Result<usize, String> {
+        let mut batch_buf = Vec::with_capacity(count * 64);
+        let mut seg_len: Option<usize> = None;
+        let mut sent_count = 0usize;
+        let mut expected_pns = [0u8; 16];
+        let limit = count.min(expected_pns.len());
+        for offset in 0..limit {
+            let seq = start_idx + offset;
+            let pn = (seq & 0xff) as u8;
+            let sid = (seq as u64) * 4;
+            self.build_request_pkt(pn, sid)?;
+            if let Some(sl) = seg_len {
+                if self.req_pkt.len() != sl {
+                    break;
+                }
+            } else {
+                seg_len = Some(self.req_pkt.len());
+            }
+            batch_buf.extend_from_slice(&self.req_pkt);
+            expected_pns[sent_count] = pn;
+            sent_count += 1;
+        }
+        let seg = seg_len.unwrap_or(0);
+        let seg_u16 = u16::try_from(seg).map_err(|_| "h3 GSO segment size overflow".to_string())?;
+        offload.send_gso_batch(&batch_buf, seg_u16, None).map_err(|e| format!("h3 gso send: {e}"))?;
+        let mut rx_buf = [0u8; 16_384];
+        let mut got = 0usize;
+        while got < sent_count {
+            let (n, _peer, gro_seg) = offload.recv_gro(&mut rx_buf).map_err(|e| format!("h3 gro recv: {e}"))?;
+            let chunk_len = gro_seg.map(usize::from).filter(|&sz| sz > 0).unwrap_or(n.max(1));
+            for dgram in rx_buf[..n].chunks(chunk_len) {
+                let resp_pn = self.verify_h3_response(dgram)?;
+                if !expected_pns[..sent_count].contains(&resp_pn) {
+                    return Err(format!("quic batch unexpected pn {resp_pn}"));
+                }
+                got += 1;
+                if got >= sent_count {
+                    break;
+                }
+            }
+        }
+        Ok(sent_count)
     }
 }
 
@@ -1582,6 +1750,33 @@ fn run_h3_bench(cfg: RunCfg) -> Result<BenchMetric, String> {
         sock.connect(addr).map_err(|e| e.to_string())?;
         let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
         let mut state = H3UdpClientState::new();
+        #[cfg(target_os = "linux")]
+        let use_gso_batch = cfg.udp_offload && cfg.target_rps == 0 && cfg.h2_in_flight > 1;
+        #[cfg(target_os = "linux")]
+        if use_gso_batch {
+            let mut offload = linux_transport::UdpOffloadSocket::new(sock, true);
+            let batch_max = cfg.h2_in_flight.clamp(2, 16);
+            let mut w = 0usize;
+            while w < cfg.warmup {
+                let n = state.roundtrip_gso_batch(&mut offload, w, (cfg.warmup - w).min(batch_max))?;
+                w += n;
+            }
+            if !gate.arrive() {
+                return Err("h3 warmup aborted by sibling worker".into());
+            }
+            let mut samples = Vec::with_capacity(cfg.iters);
+            let mut done = 0usize;
+            while done < cfg.iters {
+                let t0 = Instant::now();
+                let n = state.roundtrip_gso_batch(&mut offload, cfg.warmup + done, (cfg.iters - done).min(batch_max))?;
+                let per_req_ns = (t0.elapsed().as_nanos() as u64) / (n.max(1) as u64);
+                for _ in 0..n {
+                    samples.push(per_req_ns);
+                }
+                done += n;
+            }
+            return Ok(samples);
+        }
         for w in 0..cfg.warmup {
             state.roundtrip(&sock, (w & 0xff) as u8, (w as u64) * 4)?;
         }
@@ -2328,6 +2523,8 @@ mod tests {
         let cfg = RunCfg { iters: 8, warmup: 2, concurrency: 4, h2_in_flight: 4, server_threads: 2, target_rps: 0, transport: TcpTransport::Epoll, udp_offload: true, isolate: false };
         let h1 = run_h1_keepalive_bench(cfg).expect("epoll h1 bench");
         assert_eq!(h1.requests, 32);
+        let h1_proxy = run_h1_reverse_proxy_bench(cfg).expect("epoll h1 proxy bench");
+        assert_eq!(h1_proxy.requests, 32);
         let h2 = run_h2c_bench(cfg).expect("epoll h2c bench");
         assert_eq!(h2.requests, 32);
 
@@ -2370,5 +2567,9 @@ mod tests {
         assert!(!tx_plain.gso_enabled() && !tx_plain.gro_enabled());
         let sent_plain = tx_plain.send_gso_batch(&payload[..64], 32, Some(rx_addr)).expect("plain segmented send");
         assert_eq!(sent_plain, 64);
+
+        let h3_cfg = RunCfg { iters: 12, warmup: 4, concurrency: 2, h2_in_flight: 4, server_threads: 2, target_rps: 0, transport: TcpTransport::Epoll, udp_offload: true, isolate: false };
+        let h3 = run_h3_bench(h3_cfg).expect("h3 udp gso batched bench");
+        assert_eq!(h3.requests, 24);
     }
 }

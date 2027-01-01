@@ -1,7 +1,7 @@
 use bench::{
     diff_oracle::{
-        all_oracle_seeds, record_capped, run_http_message_oracle_raw, verify_chunked_parity_verdict, verify_static_protocol_invariants, verify_uri_invariants_verdict, HttpMessageOracle, HttpOracleFailure, RequestOracle,
-        ResponseOracle, MODE_BODY, MODE_COND, MODE_H2, MODE_H3, MODE_HMAP, MODE_RANGE, ORACLE_MODES,
+        all_oracle_seeds, record_capped, run_http_message_oracle_raw, verify_chunked_parity_verdict, verify_combinator_request_if_applicable, verify_static_protocol_invariants, verify_uri_invariants_verdict,
+        HttpMessageOracle, HttpOracleFailure, RequestOracle, ResponseOracle, MODE_BODY, MODE_COND, MODE_H2, MODE_H3, MODE_HMAP, MODE_RANGE, ORACLE_MODES,
     },
     run_help_only_bin, DiffReport, SHARED_REJECT_CHUNKED, SHARED_REJECT_H1_REQUESTS,
 };
@@ -79,6 +79,14 @@ fn sweep_msg<M: HttpMessageOracle>(sample: &[u8], hand: &[(&[u8], bool)], valid:
         }
         if !sec_ok {
             record_capped(&mut r.fails[6], usize::MAX, || format!("SECURE-{}-VALID-REJECT {i}", M::TAG));
+        }
+        if !M::IS_RESPONSE {
+            let mut mreq = marbhttp_header::span::Request::default();
+            if marbhttp_header::span::parse_request(buf, &mut mreq).is_ok()
+                && let Err(e) = verify_combinator_request_if_applicable(buf, Some(&mreq))
+            {
+                record_capped(&mut r.fails[5], usize::MAX, || format!("COMBINATOR-DIFF VALID {i}: {e}"));
+            }
         }
     }
     (trunc_n, tm, hand.len(), cm)

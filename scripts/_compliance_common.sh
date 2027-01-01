@@ -129,9 +129,9 @@ mh_run_httpbin_test_suite() {
     fi
     if command -v uv >/dev/null 2>&1; then
         if [ -f "$_run_tests_py" ]; then
-            uv run --with requests --with werkzeug python3 -B "$_run_tests_py" --target "$_target_url" --label httpbin_mh --no-log --verbose
+            uv run --with requests --with werkzeug --with backports.zstd --with brotli python3 -B "$_run_tests_py" --target "$_target_url" --label httpbin_mh --no-log --verbose
         else
-            HTTPBIN_TEST_TARGET_URL="$_target_url" uv run --with requests --with werkzeug python3 -B "$_test_py"
+            HTTPBIN_TEST_TARGET_URL="$_target_url" uv run --with requests --with werkzeug --with backports.zstd --with brotli python3 -B "$_test_py"
         fi
         return $?
     fi
@@ -142,6 +142,7 @@ mh_run_httpbin_judge_suite() {
     _target_url="$1"
     _label="${2:-httpbin_mh}"
     _judge_py="bench/rattle-benchmark/tools/judge.py"
+    _holdout_corpus="bench/rattle-benchmark/corpus-holdout.jsonl"
     _venv_gunicorn="bench/rattle-benchmark/httpbin-py/.venv/bin/gunicorn"
     [ -f "$_judge_py" ] || return 2
     command -v python3 >/dev/null 2>&1 || return 2
@@ -187,11 +188,32 @@ mh_run_httpbin_judge_suite() {
             fi
         fi
 
+        _run_judge_once() {
+            _corpus_arg="$1"
+            _lbl="$2"
+            if command -v uv >/dev/null 2>&1 && ! python3 -B -c 'import brotli
+try:
+    from compression import zstd
+except ImportError:
+    from backports import zstd' >/dev/null 2>&1; then
+                if [ -n "$_corpus_arg" ]; then
+                    uv run --with brotli --with backports.zstd python3 -B "$_judge_py" --a "$_ref_url" --b "$_target_url" --label "$_lbl" --corpus "$_corpus_arg" --no-log
+                else
+                    uv run --with brotli --with backports.zstd python3 -B "$_judge_py" --a "$_ref_url" --b "$_target_url" --label "$_lbl" --no-log
+                fi
+            else
+                if [ -n "$_corpus_arg" ]; then
+                    python3 -B "$_judge_py" --a "$_ref_url" --b "$_target_url" --label "$_lbl" --corpus "$_corpus_arg" --no-log
+                else
+                    python3 -B "$_judge_py" --a "$_ref_url" --b "$_target_url" --label "$_lbl" --no-log
+                fi
+            fi
+        }
+
         _jrc=0
-        if command -v uv >/dev/null 2>&1 && ! python3 -B -c 'import brotli' >/dev/null 2>&1; then
-            uv run --with brotli --with backports.zstd python3 -B "$_judge_py" --a "$_ref_url" --b "$_target_url" --label "$_label" --no-log || _jrc=$?
-        else
-            python3 -B "$_judge_py" --a "$_ref_url" --b "$_target_url" --label "$_label" --no-log || _jrc=$?
+        _run_judge_once "" "$_label" || _jrc=$?
+        if [ "$_jrc" -eq 0 ] && [ -f "$_holdout_corpus" ]; then
+            _run_judge_once "$_holdout_corpus" "${_label}-holdout" || _jrc=$?
         fi
         exit "$_jrc"
     )
@@ -206,7 +228,7 @@ mh_run_httpbin_python_and_judge_tests() {
     _judge_py="bench/rattle-benchmark/tools/judge.py"
 
     if ! command -v python3 >/dev/null 2>&1; then
-        if [ "${STRICT_HTTPBIN_DIFF:-0}" = "1" ]; then
+        if [ "$_strict" = "1" ]; then
             printf '[%s] FAILED: STRICT_HTTPBIN_DIFF=1 requires python3 for test_httpbin.py / judge.py\n' "$_tag" >&2
             return 1
         fi
