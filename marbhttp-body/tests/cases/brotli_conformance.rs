@@ -391,4 +391,64 @@ mod alloc_brotli_tests {
             assert_eq!(got_1b.as_slice(), payload, "{label} 1-byte streaming");
         }
     }
+
+    #[test]
+    fn brotli_small_multichunk_streaming_oneshot_and_codec_writer() {
+        let pattern = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{\"service\":\"marbhttp\",\"items\":[1,2,3,4,5,6,7,8]}\r\n";
+        let mut payload = Vec::with_capacity(8192);
+        while payload.len() < 8192 {
+            let take = (8192 - payload.len()).min(pattern.len());
+            payload.extend_from_slice(&pattern[..take]);
+        }
+        for &(len, level) in &[(0usize, CompressionLevel::Default), (16, CompressionLevel::Default), (4096, CompressionLevel::Fast), (4096, CompressionLevel::Default), (8192, CompressionLevel::Default)] {
+            let data = &payload[..len];
+            let mid = len / 2;
+            let mut enc = BrotliEncoder::with_level(level);
+            let mut scratch = [0u8; 8192 + 64];
+            let mut wire = Vec::new();
+            let p1 = enc.process(&data[..mid], &mut scratch, false).unwrap();
+            assert_eq!(p1.consumed, mid);
+            wire.extend_from_slice(&scratch[..p1.produced]);
+            let p2 = enc.process(&data[mid..], &mut scratch, false).unwrap();
+            assert_eq!(p2.consumed, len - mid);
+            wire.extend_from_slice(&scratch[..p2.produced]);
+            loop {
+                let pf = enc.process(&[], &mut scratch, true).unwrap();
+                wire.extend_from_slice(&scratch[..pf.produced]);
+                if pf.finished {
+                    break;
+                }
+            }
+            let decoded = crate::common::codec::run_codec_chunked(&mut BrotliDecoder::new(), &wire, wire.len(), 8192).unwrap();
+            assert_eq!(decoded.as_slice(), data);
+
+            // Small output buffer (64B) during multi-chunk oneshot finalization.
+            let mut enc_tiny = BrotliEncoder::with_level(level);
+            let mut tiny = [0u8; 64];
+            let mut wire_tiny = Vec::new();
+            let _ = enc_tiny.process(&data[..mid], &mut tiny, false).unwrap();
+            let _ = enc_tiny.process(&data[mid..], &mut tiny, false).unwrap();
+            loop {
+                let pf = enc_tiny.process(&[], &mut tiny, true).unwrap();
+                wire_tiny.extend_from_slice(&tiny[..pf.produced]);
+                if pf.finished {
+                    break;
+                }
+            }
+            let decoded_tiny = crate::common::codec::run_codec_chunked(&mut BrotliDecoder::new(), &wire_tiny, wire_tiny.len(), 8192).unwrap();
+            assert_eq!(decoded_tiny.as_slice(), data);
+        }
+
+        #[cfg(feature = "std")]
+        {
+            use marbhttp_body::codec::CodecWriter;
+            use std::io::Write;
+            let mut cw = CodecWriter::<_, _, 8192>::new(Vec::new(), BrotliEncoder::new());
+            cw.write_all(&payload[..2048]).unwrap();
+            cw.write_all(&payload[2048..4096]).unwrap();
+            let wire = cw.finish().unwrap();
+            let decoded = crate::common::codec::run_codec_chunked(&mut BrotliDecoder::new(), &wire, wire.len(), 8192).unwrap();
+            assert_eq!(decoded.as_slice(), &payload[..4096]);
+        }
+    }
 }

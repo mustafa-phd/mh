@@ -1501,27 +1501,16 @@ impl<'a> SliceOrVecOut<'a> {
     fn new(dst: &'a mut [u8], overflow: &'a mut alloc::vec::Vec<u8>) -> Self {
         Self { dst, pos: 0, overflow }
     }
-}
-#[cfg(feature = "deflate")]
-impl BitOut for SliceOrVecOut<'_> {
-    #[inline(always)]
-    fn push_byte(&mut self, b: u8) {
-        if self.overflow.is_empty() && self.pos < self.dst.len() {
-            self.dst[self.pos] = b;
-            self.pos += 1;
-        } else {
-            self.overflow.push(b);
-        }
+    #[cold]
+    #[inline(never)]
+    fn push_byte_overflow(&mut self, b: u8) {
+        self.overflow.push(b);
     }
-    #[inline(always)]
-    fn push_slice(&mut self, s: &[u8]) {
+    #[cold]
+    #[inline(never)]
+    fn push_slice_overflow(&mut self, s: &[u8]) {
         if self.overflow.is_empty() {
             let avail = self.dst.len() - self.pos;
-            if s.len() <= avail {
-                self.dst[self.pos..self.pos + s.len()].copy_from_slice(s);
-                self.pos += s.len();
-                return;
-            }
             if avail > 0 {
                 self.dst[self.pos..self.pos + avail].copy_from_slice(&s[..avail]);
                 self.pos += avail;
@@ -1531,10 +1520,36 @@ impl BitOut for SliceOrVecOut<'_> {
         }
         self.overflow.extend_from_slice(s);
     }
+    #[cold]
+    #[inline(never)]
+    fn reserve_extra_overflow(&mut self, extra: usize) {
+        self.overflow.reserve(extra.saturating_sub(self.dst.len() - self.pos));
+    }
+}
+#[cfg(feature = "deflate")]
+impl BitOut for SliceOrVecOut<'_> {
+    #[inline(always)]
+    fn push_byte(&mut self, b: u8) {
+        if self.overflow.is_empty() && self.pos < self.dst.len() {
+            self.dst[self.pos] = b;
+            self.pos += 1;
+        } else {
+            self.push_byte_overflow(b);
+        }
+    }
+    #[inline(always)]
+    fn push_slice(&mut self, s: &[u8]) {
+        if self.overflow.is_empty() && s.len() <= self.dst.len() - self.pos {
+            self.dst[self.pos..self.pos + s.len()].copy_from_slice(s);
+            self.pos += s.len();
+        } else {
+            self.push_slice_overflow(s);
+        }
+    }
     #[inline(always)]
     fn reserve_extra(&mut self, extra: usize) {
         if !self.overflow.is_empty() || extra > self.dst.len() - self.pos {
-            self.overflow.reserve(extra.saturating_sub(self.dst.len() - self.pos));
+            self.reserve_extra_overflow(extra);
         }
     }
 }
@@ -6132,8 +6147,8 @@ mod std_io {
         }
         fn drain_loop(&mut self, stall_kind: ErrorKind, mut step: impl FnMut(&mut C, &mut [u8]) -> Result<CodecProgress, CodecError>) -> io::Result<()> {
             if BUF <= 8192 && self.out.is_empty() {
-                let cap = BUF.clamp(64, 4096);
-                let mut stack_out = [0u8; 4096];
+                let cap = BUF.clamp(64, 8192);
+                let mut stack_out = [0u8; 8192];
                 let out_slice = &mut stack_out[..cap];
                 loop {
                     let p = step(&mut self.codec, out_slice).map_err(invalid_data)?;
@@ -6175,8 +6190,8 @@ mod std_io {
                 return Ok(0);
             }
             if BUF <= 8192 && self.out.is_empty() {
-                let cap = BUF.clamp(64, 4096);
-                let mut stack_out = [0u8; 4096];
+                let cap = BUF.clamp(64, 8192);
+                let mut stack_out = [0u8; 8192];
                 let out_slice = &mut stack_out[..cap];
                 loop {
                     let p = self.codec.process(buf, out_slice, false).map_err(invalid_data)?;

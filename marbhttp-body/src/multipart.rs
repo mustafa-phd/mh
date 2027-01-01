@@ -4029,9 +4029,9 @@ impl<W, E: MultipartStreamEncoder> MultipartWriter<W, E> {
 #[cfg(feature = "std")]
 impl<W: std::io::Write, E: MultipartStreamEncoder> MultipartWriter<W, E> {
     #[inline]
-    fn flush_part(&mut self, f: impl FnOnce(&mut E, &mut crate::io::VecFlushSink<'_, W>) -> Result<usize, ME>) -> Result<MultipartPartWriter<'_, W, E>, MultipartWriteError> {
+    fn flush_part(&mut self, f: impl FnOnce(&mut E, &mut crate::io::StackOrVecSink<'_, 256>) -> Result<usize, ME>) -> Result<MultipartPartWriter<'_, W, E>, MultipartWriteError> {
         self.ensure_valid_boundary()?;
-        self.io.run_sink::<MultipartWriteError, _, _>(|s| f(&mut self.encoder, s))?;
+        self.io.run_stack_sink::<256, MultipartWriteError, _, _>(|s| f(&mut self.encoder, s))?;
         Ok(MultipartPartWriter { writer: self })
     }
     #[doc = "Starts a generic multipart part and returns a borrowed [`MultipartPartWriter`] implementing [`std::io::Write`]."]
@@ -4069,37 +4069,50 @@ impl<W: std::io::Write, E: MultipartStreamEncoder> MultipartWriter<W, E> {
         }
         res.map_err(MultipartWriteError::Multipart)
     }
-    #[doc = "Convenience helper writing a complete `multipart/form-data` field (`name` and `value`) using zero-copy vectored [`std::io::IoSlice`] I/O for large payloads."]
+    #[doc = "Convenience helper writing a complete `multipart/form-data` field (`name` and `value`) using stack-staged headers and zero-copy vectored [`std::io::IoSlice`] I/O for large payloads."]
     pub fn write_form_field(&mut self, name: &[u8], value: &[u8]) -> Result<(), MultipartWriteError> {
         self.ensure_valid_boundary()?;
         let (w, scratch) = self.io.parts_mut();
-        scratch.clear();
-        let res = self.encoder.start_form_part(name, None, None, [], scratch);
-        if let Err(e) = res {
-            scratch.clear();
+        let mut sink = crate::io::StackOrVecSink::<512>::new(scratch);
+        if let Err(e) = self.encoder.start_form_part(name, None, None, [], &mut sink) {
+            sink.finish_cleanup();
             return Err(MultipartWriteError::Multipart(e));
         }
         let write_res = if value.len() <= 256 {
             if !value.is_empty()
-                && let Err(e) = self.encoder.write_body(value, scratch)
+                && let Err(e) = self.encoder.write_body(value, &mut sink)
             {
-                scratch.clear();
+                sink.finish_cleanup();
                 return Err(MultipartWriteError::Multipart(e));
             }
-            w.write_all(scratch).map_err(MultipartWriteError::Io)
+            w.write_all(sink.as_slice()).map_err(MultipartWriteError::Io)
         } else {
-            self.encoder.write_body_with_prefix_vectored(scratch, value, w).map(|_| ())
+            self.encoder.write_body_with_prefix_vectored(sink.as_slice(), value, w).map(|_| ())
         };
-        scratch.clear();
-        if scratch.capacity() > 64 * 1024 {
-            scratch.shrink_to(4096);
-        }
+        sink.finish_cleanup();
         write_res
     }
-    #[doc = "Writes the closing `--boundary--\\r\\n` delimiter and returns the underlying writer `W`."]
-    pub fn finish(mut self) -> Result<W, MultipartWriteError> {
-        self.ensure_valid_boundary()?;
+    #[cold]
+    #[inline(never)]
+    fn finish_slow(&mut self) -> Result<(), MultipartWriteError> {
         self.io.run_sink::<MultipartWriteError, _, _>(|s| self.encoder.finish(s))?;
+        Ok(())
+    }
+    #[inline(never)]
+    fn finish_closing(&mut self) -> Result<(), MultipartWriteError> {
+        self.ensure_valid_boundary()?;
+        let mut stack = [0u8; 96];
+        let mut sink = SliceSink::new(&mut stack);
+        match self.encoder.finish(&mut sink) {
+            Ok(_) => self.io.get_mut().write_all(sink.as_slice()).map_err(MultipartWriteError::Io),
+            Err(ME::SinkOverflow) => self.finish_slow(),
+            Err(e) => Err(MultipartWriteError::Multipart(e)),
+        }
+    }
+    #[doc = "Writes the closing `--boundary--\\r\\n` delimiter and returns the underlying writer `W`."]
+    #[inline]
+    pub fn finish(mut self) -> Result<W, MultipartWriteError> {
+        self.finish_closing()?;
         Ok(self.io.into_inner())
     }
 }

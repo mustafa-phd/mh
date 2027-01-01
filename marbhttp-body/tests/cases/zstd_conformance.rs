@@ -717,3 +717,134 @@ fn zstd_oneshot_256k_ratio_and_multiblock_decode() {
     assert_eq!(dp.consumed, compressed.len());
     assert_eq!(&decoded[..dp.produced], raw.as_slice());
 }
+
+#[cfg(feature = "zstd")]
+#[test]
+fn zstd_oneshot_no_fcs_decode_and_small_multichunk_streaming_encode() {
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use marbhttp_body::codec::{CodecError, CompressionLevel, StreamCodec, ZstdDecoder, ZstdEncoder};
+
+    let pattern = b"{\"service\":\"marbhttp\",\"status\":\"ok\",\"path\":\"/v1/items\",\"items\":[1,2,3,4,5,6,7,8]}\n";
+    let mut payload = Vec::with_capacity(8192);
+    while payload.len() < 8192 {
+        let take = (8192 - payload.len()).min(pattern.len());
+        payload.extend_from_slice(&pattern[..take]);
+    }
+
+    // 1. Streaming-encoded frame WITHOUT Frame_Content_Size (8 KiB > 4 KiB default oneshot threshold -> streaming header without FCS).
+    let mut enc_stream = ZstdEncoder::new().with_checksum(true);
+    let mut wire_no_fcs = Vec::new();
+    let mut out_tmp = [0u8; 4096];
+    let p1 = enc_stream.process(&payload[..4096], &mut out_tmp, false).unwrap();
+    assert_eq!(p1.consumed, 4096);
+    wire_no_fcs.extend_from_slice(&out_tmp[..p1.produced]);
+    let p2 = enc_stream.process(&payload[4096..], &mut out_tmp, false).unwrap();
+    assert_eq!(p2.consumed, 4096);
+    wire_no_fcs.extend_from_slice(&out_tmp[..p2.produced]);
+    loop {
+        let pf = enc_stream.process(&[], &mut out_tmp, true).unwrap();
+        wire_no_fcs.extend_from_slice(&out_tmp[..pf.produced]);
+        if pf.finished {
+            break;
+        }
+    }
+    // Verify the frame header indeed omits Frame_Content_Size (single_segment=0, fcs_flag=0).
+    assert_eq!(wire_no_fcs[4] & 0xE0, 0x00, "expected streaming frame without Frame_Content_Size");
+
+    // Decode on oneshot path (contiguous buffer with enough output room).
+    let mut dec = ZstdDecoder::new();
+    let mut out = vec![0u8; payload.len() + 64];
+    let dp = dec.process(&wire_no_fcs, &mut out, true).unwrap();
+    assert!(dp.finished && dp.consumed == wire_no_fcs.len());
+    assert_eq!(&out[..dp.produced], payload.as_slice());
+
+    // Small output buffer must fall back cleanly to streaming without error.
+    let small_out = crate::common::codec::run_codec_chunked(&mut ZstdDecoder::new(), &wire_no_fcs, wire_no_fcs.len(), 256).unwrap();
+    assert_eq!(small_out, payload);
+
+    // Corrupted checksum on no-FCS oneshot frame must still return ChecksumMismatch.
+    let mut bad_ck = wire_no_fcs.clone();
+    *bad_ck.last_mut().unwrap() ^= 0xFF;
+    assert_eq!(ZstdDecoder::new().process(&bad_ck, &mut out, true), Err(CodecError::ChecksumMismatch));
+
+    // Truncated no-FCS frame must return UnexpectedEof.
+    assert_eq!(crate::common::codec::run_codec_chunked(&mut ZstdDecoder::new(), &wire_no_fcs[..wire_no_fcs.len() - 2], wire_no_fcs.len(), out.len()), Err(CodecError::UnexpectedEof));
+
+    // 2. Small multi-chunk streaming ZstdEncoder (2x2KiB) routes through inline oneshot path.
+    let small_payload = &payload[..4096];
+    for &(level, checksum) in &[(CompressionLevel::Fast, false), (CompressionLevel::Default, true), (CompressionLevel::None, true)] {
+        let mut enc = ZstdEncoder::with_level(level).with_checksum(checksum);
+        let mut wire = Vec::new();
+        let mut scratch = [0u8; 8192];
+        let c1 = enc.process(&small_payload[..2048], &mut scratch, false).unwrap();
+        assert_eq!(c1.consumed, 2048);
+        wire.extend_from_slice(&scratch[..c1.produced]);
+        let c2 = enc.process(&small_payload[2048..], &mut scratch, false).unwrap();
+        assert_eq!(c2.consumed, 2048);
+        wire.extend_from_slice(&scratch[..c2.produced]);
+        loop {
+            let cf = enc.process(&[], &mut scratch, true).unwrap();
+            wire.extend_from_slice(&scratch[..cf.produced]);
+            if cf.finished {
+                break;
+            }
+        }
+        let dec_out = crate::common::codec::run_codec_chunked(&mut ZstdDecoder::new(), &wire, wire.len(), 8192).unwrap();
+        assert_eq!(dec_out.as_slice(), small_payload);
+
+        // Also verify small output buffer (64B) during multi-chunk oneshot finalization.
+        let mut enc_small_out = ZstdEncoder::with_level(level).with_checksum(checksum);
+        let mut tiny = [0u8; 64];
+        let mut wire_tiny = Vec::new();
+        let _ = enc_small_out.process(&small_payload[..2048], &mut tiny, false).unwrap();
+        let _ = enc_small_out.process(&small_payload[2048..], &mut tiny, false).unwrap();
+        loop {
+            let cf = enc_small_out.process(&[], &mut tiny, true).unwrap();
+            wire_tiny.extend_from_slice(&tiny[..cf.produced]);
+            if cf.finished {
+                break;
+            }
+        }
+        assert_eq!(crate::common::codec::run_codec_chunked(&mut ZstdDecoder::new(), &wire_tiny, wire_tiny.len(), 8192).unwrap().as_slice(), small_payload);
+    }
+
+    // Content-size mismatch on deferred multi-chunk stream returns LengthMismatch.
+    let mut enc_len = ZstdEncoder::new().with_content_size(100);
+    let mut buf = [0u8; 256];
+    let _ = enc_len.process(&small_payload[..64], &mut buf, false).unwrap();
+    assert_eq!(enc_len.process(&[], &mut buf, true), Err(CodecError::LengthMismatch));
+
+    // sync_flush mid-stream while deferred flushes cleanly and round-trips.
+    let mut enc_sf = ZstdEncoder::new().with_checksum(true);
+    let mut sf_wire = Vec::new();
+    let _ = enc_sf.process(&small_payload[..1024], &mut out_tmp, false).unwrap();
+    loop {
+        let p = enc_sf.sync_flush(&mut out_tmp).unwrap();
+        sf_wire.extend_from_slice(&out_tmp[..p.produced]);
+        if p.finished {
+            break;
+        }
+    }
+    let _ = enc_sf.process(&small_payload[1024..2048], &mut out_tmp, false).unwrap();
+    loop {
+        let p = enc_sf.process(&[], &mut out_tmp, true).unwrap();
+        sf_wire.extend_from_slice(&out_tmp[..p.produced]);
+        if p.finished {
+            break;
+        }
+    }
+    assert_eq!(crate::common::codec::run_codec_chunked(&mut ZstdDecoder::new(), &sf_wire, sf_wire.len(), 4096).unwrap().as_slice(), &small_payload[..2048]);
+
+    #[cfg(feature = "std")]
+    {
+        use marbhttp_body::codec::CodecWriter;
+        use std::io::Write;
+        let mut cw = CodecWriter::<_, _, 8192>::new(Vec::new(), ZstdEncoder::new().with_checksum(true));
+        cw.write_all(&small_payload[..2048]).unwrap();
+        cw.write_all(&small_payload[2048..]).unwrap();
+        let wire = cw.finish().unwrap();
+        let dec_out = crate::common::codec::run_codec_chunked(&mut ZstdDecoder::new(), &wire, wire.len(), 8192).unwrap();
+        assert_eq!(dec_out.as_slice(), small_payload);
+    }
+}

@@ -1877,8 +1877,12 @@ impl ZstdDecoder {
             return Some(Ok(CodecProgress { consumed: total_in, produced: block_size, finished: is_eof }));
         }
         // Single- or multi-block compressed oneshot decode directly into `output` (single-pass header parsing, zero ring-buffer copies).
-        let expected = fcs?;
-        if expected > output.len() as u64 {
+        // Supports both frames with `Frame_Content_Size` and streaming frames that omit `Frame_Content_Size` (falling back to streaming if `output` is too small).
+        if let Some(expected) = fcs {
+            if expected > output.len() as u64 {
+                return None;
+            }
+        } else if output.is_empty() && block_size > 0 {
             return None;
         }
         let checksum_len = usize::from(has_checksum) * 4;
@@ -1899,14 +1903,18 @@ impl ZstdDecoder {
                 match bt {
                     0 => {
                         bail_if!(cur + bsz > input.len(), CE::UnexpectedEof);
-                        bail_if!(out_pos + bsz > output.len(), CE::InvalidData);
+                        if out_pos + bsz > output.len() {
+                            return if fcs.is_some() { Err(CE::InvalidData) } else { Ok(false) };
+                        }
                         output[out_pos..out_pos + bsz].copy_from_slice(&input[cur..cur + bsz]);
                         cur += bsz;
                         out_pos += bsz;
                     }
                     1 => {
                         bail_if!(cur + 1 > input.len(), CE::UnexpectedEof);
-                        bail_if!(out_pos + bsz > output.len(), CE::InvalidData);
+                        if out_pos + bsz > output.len() {
+                            return if fcs.is_some() { Err(CE::InvalidData) } else { Ok(false) };
+                        }
                         output[out_pos..out_pos + bsz].fill(input[cur]);
                         cur += 1;
                         out_pos += bsz;
@@ -1917,9 +1925,14 @@ impl ZstdDecoder {
                         cur += bsz;
                         if let Some(direct_written) = inner.prepare_compressed_block_from(block_data, Some(&mut output[out_pos..]))? {
                             out_pos += direct_written;
+                            if let Some(expected) = fcs {
+                                bail_if!(out_pos as u64 > expected, CE::InvalidData);
+                            }
                         } else {
                             let done = inner.step_compressed_exec_from::<false>(block_data, output, &mut out_pos, 0)?;
-                            bail_if!(!done, CE::InvalidData);
+                            if !done {
+                                return if fcs.is_some() { Err(CE::InvalidData) } else { Ok(false) };
+                            }
                         }
                     }
                 }
@@ -1940,7 +1953,9 @@ impl ZstdDecoder {
             if end_in < input.len() {
                 return Ok(false);
             }
-            bail_if!(out_pos as u64 != expected, CE::InvalidData);
+            if let Some(expected) = fcs {
+                bail_if!(out_pos as u64 != expected, CE::InvalidData);
+            }
             if has_checksum {
                 bail_if!(le_u32(input, cur) != XxHash64::hash_u32(&output[..out_pos]), CE::ChecksumMismatch);
             }
@@ -3525,6 +3540,136 @@ impl ZstdEncInner {
         }
         self.hc.slide_window_tracked(&mut self.window, &mut self.block_start, &mut self.win_base, &mut self.dict_slid);
     }
+    #[inline(never)]
+    fn encode_oneshot_from_window(&mut self, level: super::CompressionLevel, checksum: bool, content_size: Option<u64>, output: &mut [u8], out_pos: &mut usize) -> bool {
+        let win = &self.window[..];
+        let (fcs_val, checksum_len) = (content_size.unwrap_or(win.len() as u64), usize::from(checksum) * 4);
+        let hdr_len = if fcs_val <= 255 {
+            6
+        } else if fcs_val <= 65_791 {
+            7
+        } else {
+            10
+        };
+        let is_rle = !win.is_empty() && (win.len() == 1 || (win[0] == win[1] && win.iter().all(|&b| b == win[0])));
+        let is_raw = win.is_empty() || level.is_none() || win.len() < 16;
+        let dst = &mut output[*out_pos..];
+        if is_rle || is_raw {
+            let payload_len = if is_rle { 1 } else { win.len() };
+            if dst.len() >= hdr_len + 3 + payload_len + checksum_len {
+                let mut p = ZstdEncoder::write_oneshot_frame_header(dst, fcs_val, checksum);
+                dst[p..p + 3].copy_from_slice(&encode_block_header(true, u32::from(is_rle), win.len()));
+                p += 3;
+                if is_rle {
+                    (dst[p], p) = (win[0], p + 1);
+                } else {
+                    dst[p..p + win.len()].copy_from_slice(win);
+                    p += win.len();
+                }
+                if checksum {
+                    dst[p..p + 4].copy_from_slice(&XxHash64::hash_u32(win).to_le_bytes());
+                    p += 4;
+                }
+                *out_pos += p;
+                return true;
+            }
+            write_zstd_frame_header(&mut self.out_buf, checksum, None, false, Some(fcs_val));
+            Self::push_block_header(&mut self.out_buf, true, u32::from(is_rle), win.len());
+            if is_rle {
+                self.out_buf.push(win[0]);
+            } else {
+                self.out_buf.extend_from_slice(win);
+            }
+            if checksum {
+                self.out_buf.extend_from_slice(&XxHash64::hash_u32(win).to_le_bytes());
+            }
+            return false;
+        }
+        self.literals.clear();
+        self.seqs.clear();
+        let mut rep = [1usize, 4, 8];
+        let (literals, seqs, htab, huff_tmp) = (&mut self.literals, &mut self.seqs, &mut self.oneshot_htab, &mut self.huff_tmp);
+        let (anchor, matched_bytes) = htab.scan::<31, true>(win, 0, |anchor, pos, best_len, best_dist| {
+            push_zstd_seq(win, (anchor, pos), (best_len, best_dist), &mut rep, literals, seqs);
+            rep[0]
+        });
+        if dst.len() >= hdr_len + 3 + win.len() + checksum_len {
+            let p = ZstdEncoder::write_oneshot_frame_header(dst, fcs_val, checksum);
+            let mut end_pos = 0usize;
+            if !seqs.is_empty() && matched_bytes > seqs.len() * 2 + 8 {
+                if anchor < win.len() {
+                    literals.extend_from_slice(&win[anchor..]);
+                }
+                let max_comp = literals.len() + seqs.len() * 10 + 16;
+                if dst.len() - (p + 3) >= max_comp + checksum_len {
+                    let mut direct = super::SliceOut::<false>::new(&mut dst[p + 3..]);
+                    Self::emit_compressed_block_predef(literals, seqs, level, huff_tmp, &mut direct);
+                    let comp_len = direct.pos;
+                    if comp_len < win.len() {
+                        dst[p..p + 3].copy_from_slice(&encode_block_header(true, 2, comp_len));
+                        end_pos = p + 3 + comp_len;
+                    }
+                }
+            } else if win.len() >= level.zstd_huff_min_literals()
+                && let Some(hdr_start) = try_build_huff_literals(win, huff_tmp)
+                && (huff_tmp.len() - hdr_start) + 1 < win.len()
+            {
+                let hslice = &huff_tmp[hdr_start..];
+                let hlen = hslice.len();
+                dst[p..p + 3].copy_from_slice(&encode_block_header(true, 2, hlen + 1));
+                dst[p + 3..p + 3 + hlen].copy_from_slice(hslice);
+                dst[p + 3 + hlen] = 0;
+                end_pos = p + 3 + hlen + 1;
+            }
+            if end_pos == 0 {
+                dst[p..p + 3].copy_from_slice(&encode_block_header(true, 0, win.len()));
+                dst[p + 3..p + 3 + win.len()].copy_from_slice(win);
+                end_pos = p + 3 + win.len();
+            }
+            if checksum {
+                dst[end_pos..end_pos + 4].copy_from_slice(&XxHash64::hash_u32(win).to_le_bytes());
+                end_pos += 4;
+            }
+            *out_pos += end_pos;
+            return true;
+        }
+        write_zstd_frame_header(&mut self.out_buf, checksum, None, false, Some(fcs_val));
+        let blk_hdr_pos = self.out_buf.len();
+        self.out_buf.extend_from_slice(&[0u8; 3]);
+        let mut wrote_comp = false;
+        if !seqs.is_empty() && matched_bytes > seqs.len() * 2 + 8 {
+            if anchor < win.len() {
+                literals.extend_from_slice(&win[anchor..]);
+            }
+            let body_start = self.out_buf.len();
+            Self::emit_compressed_block_predef(literals, seqs, level, huff_tmp, &mut self.out_buf);
+            let comp_len = self.out_buf.len() - body_start;
+            if comp_len < win.len() {
+                self.out_buf[blk_hdr_pos..blk_hdr_pos + 3].copy_from_slice(&encode_block_header(true, 2, comp_len));
+                wrote_comp = true;
+            } else {
+                self.out_buf.truncate(body_start);
+            }
+        } else if win.len() >= level.zstd_huff_min_literals()
+            && let Some(hdr_start) = try_build_huff_literals(win, huff_tmp)
+            && (huff_tmp.len() - hdr_start) + 1 < win.len()
+        {
+            let hslice = &huff_tmp[hdr_start..];
+            let hlen = hslice.len();
+            self.out_buf[blk_hdr_pos..blk_hdr_pos + 3].copy_from_slice(&encode_block_header(true, 2, hlen + 1));
+            self.out_buf.extend_from_slice(hslice);
+            self.out_buf.push(0);
+            wrote_comp = true;
+        }
+        if !wrote_comp {
+            self.out_buf[blk_hdr_pos..blk_hdr_pos + 3].copy_from_slice(&encode_block_header(true, 0, win.len()));
+            self.out_buf.extend_from_slice(win);
+        }
+        if checksum {
+            self.out_buf.extend_from_slice(&XxHash64::hash_u32(win).to_le_bytes());
+        }
+        false
+    }
     #[inline]
     fn drain_out(&mut self, output: &mut [u8], out_pos: &mut usize) {
         drain_vec_out(&mut self.out_buf, &mut self.out_pos, output, out_pos);
@@ -3631,6 +3776,10 @@ impl ZstdEncoder {
     #[inline(always)]
     pub const fn checksum(&self) -> bool {
         self.checksum
+    }
+    #[inline(always)]
+    fn can_defer_oneshot(level: super::CompressionLevel, total_len: usize) -> bool {
+        total_len <= MAX_BLOCK_SIZE && (total_len < 16 || level.is_none() || (level.as_level() < 7 && !(level.as_level() >= 4 && total_len > 4096) && total_len <= super::ONESHOT_LZ77_MAX_U16_LEN))
     }
     #[inline(always)]
     fn write_oneshot_frame_header(dst: &mut [u8], fcs_val: u64, checksum: bool) -> usize {
@@ -3750,7 +3899,7 @@ impl StreamCodec for ZstdEncoder {
         }
         if matches!(self.state, ZstdEncState::Header)
             && is_eof
-            && self.inner.as_deref().is_none_or(|i| i.dict.is_none())
+            && self.inner.as_deref().is_none_or(|i| i.dict.is_none() && i.window.is_empty() && i.out_buf.is_empty())
             && let Some(res) = self.try_encode_oneshot(input, output)
         {
             if let Err(e) = res {
@@ -3768,8 +3917,37 @@ impl StreamCodec for ZstdEncoder {
             }
             match state {
                 ZstdEncState::Header => {
+                    let rem_in = input.len() - in_pos;
+                    if inner.dict.is_none() && Self::can_defer_oneshot(level, inner.window.len().saturating_add(rem_in)) {
+                        if rem_in > 0 {
+                            let chunk = &input[in_pos..];
+                            inner.window.extend_from_slice(chunk);
+                            inner.total_in = inner.total_in.saturating_add(rem_in as u64);
+                            in_pos = input.len();
+                        }
+                        if !is_eof {
+                            return Ok(false);
+                        }
+                        if let Some(expected) = content_size
+                            && inner.total_in != expected
+                        {
+                            return Err(CE::LengthMismatch);
+                        }
+                        if inner.encode_oneshot_from_window(level, checksum, content_size, output, &mut out_pos) {
+                            state = ZstdEncState::Done;
+                            return Ok(true);
+                        }
+                        state = ZstdEncState::Finishing;
+                        continue;
+                    }
                     inner.emit_frame_header(checksum, content_size);
+                    if checksum && !inner.window.is_empty() {
+                        inner.hasher.update(&inner.window);
+                    }
                     state = ZstdEncState::Streaming;
+                    if inner.window.len() - inner.block_start == MAX_BLOCK_SIZE && (in_pos < input.len() || !is_eof) {
+                        inner.flush_block(level, false);
+                    }
                 }
                 ZstdEncState::Streaming => {
                     if in_pos < input.len() {
@@ -3834,6 +4012,9 @@ impl StreamCodec for ZstdEncoder {
         let mut out_pos = 0usize;
         if matches!(state, ZstdEncState::Header) {
             inner.emit_frame_header(checksum, content_size);
+            if checksum && !inner.window.is_empty() {
+                inner.hasher.update(&inner.window);
+            }
             state = ZstdEncState::Streaming;
         }
         if matches!(state, ZstdEncState::Streaming) && inner.window.len() > inner.block_start {
