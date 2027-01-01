@@ -126,7 +126,15 @@ pub enum CorsHeaderList<'a> {
 pub struct CorsHeaderIter<'a> {
     rest: &'a [u8],
 }
-impl_error_display!(CorsError { Empty => "empty CORS header value", InvalidOrigin => "invalid Origin header value", InvalidMethod => "invalid CORS method token", InvalidHeaderName => "invalid CORS header name", InvalidCredentials => "invalid Access-Control-Allow-Credentials value", InvalidMaxAge => "invalid Access-Control-Max-Age value", Overflow => "CORS numeric or buffer overflow" });
+impl_error_display!(CorsError {
+    Empty => "empty CORS header value",
+    InvalidOrigin => "invalid Origin header value",
+    InvalidMethod => "invalid CORS method token",
+    InvalidHeaderName => "invalid CORS header name",
+    InvalidCredentials => "invalid Access-Control-Allow-Credentials value",
+    InvalidMaxAge => "invalid Access-Control-Max-Age value",
+    Overflow => "CORS numeric or buffer overflow"
+});
 crate::impl_from_sink_overflow!(CorsError => Overflow);
 #[inline(always)]
 fn next_comma_tok<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
@@ -1243,7 +1251,11 @@ impl core::fmt::Debug for CompiledCorsPolicy<'_> {
 }
 
 impl<'a> CorsPolicy<'a> {
-    #[doc = "Creates a restrictive CORS policy for `allowed_origins` permitting `GET`, `HEAD`, and `POST` without credentials.\n\nInternal origin and custom-header Bloom/hash seeds are automatically randomized per instance (using `std::collections::hash_map::RandomState` when `std` is enabled). For deterministic seeding or `const` construction, use [`Self::new_with_seed`] or [`Self::with_seed`]."]
+    /// Creates a restrictive CORS policy for `allowed_origins` permitting `GET`, `HEAD`, and `POST` without credentials.
+    ///
+    /// Internal origin and custom-header Bloom/hash seeds are automatically randomized per instance
+    /// (using `std::collections::hash_map::RandomState` when `std` is enabled). For deterministic seeding
+    /// or `const` construction, use [`Self::new_with_seed`] or [`Self::with_seed`].
     #[inline]
     pub fn new(allowed_origins: CorsAllowedOrigins<'a>) -> Self {
         Self::new_with_seed(allowed_origins, crate::_swar::next_intmap_seed())
@@ -1349,7 +1361,11 @@ impl<'a> CorsPolicy<'a> {
         };
         CompiledCorsPolicy { policy: *self, origin_index, header_index }
     }
-    #[doc = "Compiles this policy into a [`CompiledCorsPolicy`] with O(1) origin and custom-header hash tables.\n\nUses fixed-size inline tables for up to 192 origins and 95 custom headers, and dynamically sized power-of-two open-addressing tables when the `alloc` feature is enabled and allowlists exceed the inline limits."]
+    /// Compiles this policy into a [`CompiledCorsPolicy`] with O(1) origin and custom-header hash tables.
+    ///
+    /// Uses fixed-size inline tables for up to 192 origins and 95 custom headers, and dynamically sized
+    /// power-of-two open-addressing tables when the `alloc` feature is enabled and allowlists exceed
+    /// the inline limits.
     #[inline]
     pub fn compile(&self) -> CompiledCorsPolicy<'a> {
         #[cfg(feature = "alloc")]

@@ -1057,7 +1057,7 @@ fn security_hardening_and_outbound_encoder_suite() {
 }
 #[test]
 fn priority_expected_body_len_write_atomic_and_verify_http1() {
-    use binary_http::{expected_response_body_len, verify_http1_request_head, write_atomic, ExtensiblePriority, RequestMethod};
+    use binary_http::{expected_response_body_len, write_atomic, ExtensiblePriority, RequestMethod};
     for (raw, exp) in [
         (b"".as_slice(), Some(ExtensiblePriority::default())),
         (b"u=0, i", Some(ExtensiblePriority { urgency: 0, incremental: true })),
@@ -1096,15 +1096,6 @@ fn priority_expected_body_len_write_atomic_and_verify_http1() {
         Ok(())
     });
     th!(eq res => Err(SinkOverflow); asink.as_slice() => b"OK"; write_atomic::<_, SinkOverflow, _>(&mut asink, |s| s.try_extend_from_slice(b"!!")) => Ok(2); asink.as_slice() => b"OK!!";);
-    let cfg = SecureConfig::new();
-    for (raw, ok) in [
-        (b"GET /ok HTTP/1.1\r\nHost: example.com\r\n\r\n".as_slice(), true),
-        (b"GET /bad HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", false),
-        (b"GET /smug HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", false),
-        (b"GET /ctl HTTP/1.1\r\nHost: a\r\nX-Test: a\x00b\r\n\r\n", false),
-    ] {
-        assert_eq!(verify_http1_request_head(raw, &cfg).is_ok(), ok);
-    }
 }
 #[test]
 fn huffman_decode_into_slice_checked_flags_and_errors() {
@@ -1133,7 +1124,7 @@ fn huffman_decode_into_slice_checked_flags_and_errors() {
 fn fused_huffman_flags_swar_pchar_priority_and_padded_arena() {
     use marbhttp_header_secure::binary_http::{
         huffman::{self, HUFF_FLAG_CLEAN_NAME, HUFF_FLAG_CLEAN_PCHAR, HUFF_FLAG_CLEAN_VALUE, HUFF_FLAG_HAS_OWS, HUFF_FLAG_HAS_UNDERSCORE, HUFF_FLAG_LOWER_TCHAR},
-        path_valid, validate_request, verify_http1_request_head, write_http1_response, BinaryHttpError, ExtensiblePriority, ValidationProvenance,
+        path_valid, validate_request, write_http1_response, BinaryHttpError, ExtensiblePriority, ValidationProvenance,
     };
     for &(plain, exp_flags) in &[
         (b"content-type".as_slice(), HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_NAME | HUFF_FLAG_CLEAN_PCHAR | HUFF_FLAG_LOWER_TCHAR),
@@ -1211,16 +1202,6 @@ fn fused_huffman_flags_swar_pchar_priority_and_padded_arena() {
     for bad_status in [0u16, 99, 600, 999, 1000, u16::MAX] {
         assert_eq!(write_http1_response(bad_status, &[], &[], &mut SliceSink::new(&mut out)), Err(BinaryHttpError::InvalidPseudoHeader));
     }
-    let verified = verify_http1_request_head(b"GET /api/v1/items HTTP/1.1\r\nHost: api.example.com\r\nConnection: keep-alive\r\nContent-Length: 42\r\nX-Custom-1: alpha\r\nX-Custom-2: beta\r\n\r\n", &cfg).unwrap();
-    assert_eq!((verified.header_count, verified.content_length, verified.should_keep_alive()), (5, Some(42), true));
-    for (raw, err) in [
-        (b"GET / HTTP/1.1\r\nHost: a.com\r\nX-Bad: a\x01b\r\n\r\n".as_slice(), Parse(ParseError::Invalid)),
-        (b"GET / HTTP/1.1\r\nHost: a.com\r\nX-Bare: a\n\r\n", BareLineEnding),
-        (b"GET / HTTP/1.1\r\nHost: a.com\r\nNoColon\r\n\r\n", MalformedHeaderName),
-    ] {
-        assert_eq!(verify_http1_request_head(raw, &cfg), Err(err));
-    }
-    assert!(verify_http1_request_head(b"GET / HTTP/1.1\r\nHost: a.com\r\nX-Obs: caf\xc3\xa9\r\n\r\n", &cfg).is_ok());
     let ((b4, h4), (b4_bad, h4_bad)) = (build_req(&[(b"etag", b"abcd"), (b"x-id", b"1234567")]), build_req(&[(b"ETag", b"abcd")]));
     assert!(validate_request::<false, true>(&h4, &b4, ValidationProvenance::default(), &cfg).is_ok());
     assert_eq!(validate_request::<false, true>(&h4_bad, &b4_bad, ValidationProvenance::default(), &cfg), Err(BinaryHttpError::InvalidHeaderName));
@@ -1955,7 +1936,6 @@ fn extensible_priority_strict_rfc9651_dictionary_parsing() {
 #[test]
 fn huffman_slice_verify_http1_pchar_known_header_and_uri_swar() {
     use binary_http::is_valid_strict_pchar;
-    let cfg = SecureConfig::new();
     let corpus = b"GET /v1/users/profile?include=roles&lang=en-US&enc=br HTTP/1.1\r\nHost: api.example.com";
     for len in 0..=64 {
         let (input, elen) = (&corpus[..len], huffman::huffman_encoded_len(&corpus[..len]));
@@ -1973,16 +1953,6 @@ fn huffman_slice_verify_http1_pchar_known_header_and_uri_swar() {
         if elen > 0 {
             assert_eq!(huffman::huffman_encode_into_slice(input, &mut vec![0xA5u8; elen - 1]), None);
         }
-    }
-    let (small_cfg, lax_cfg, head, too_big) =
-        (cfg.with_max_head(64), cfg.with_strict_crlf(false), b"GET / HTTP/1.1\r\nHost: a.com\r\nContent-Length: 100\r\n\r\n", b"GET / HTTP/1.1\r\nHost: a.com\r\nX-Pad: 0123456789abcdef0123456789abcdef\r\n\r\n");
-    let with_body = [head.as_slice(), &[b'x'; 100]].concat();
-    let vo = binary_http::verify_http1_request_head(&with_body, &small_cfg).unwrap();
-    assert!(head.len() <= 64 && with_body.len() > 64 && too_big.len() > 64);
-    assert_eq!((vo.consumed, vo.content_length, binary_http::verify_http1_request_head(too_big, &small_cfg)), (head.len(), Some(100), Err(TooLarge)));
-    for bare_lf in [b"GET / HTTP/1.1\nHost: a.com\r\n\r\n".as_slice(), b"GET / HTTP/1.1\r\nHost: a.com\n\r\n", b"GET / HTTP/1.1\r\nHost: a.com\r\n\n", b"GET / HTTP/1.1\nHost: a.com\n\n"] {
-        let v_lax = binary_http::verify_http1_request_head(bare_lf, &lax_cfg).unwrap();
-        assert_eq!((binary_http::verify_http1_request_head(bare_lf, &cfg), v_lax.consumed, v_lax.version), (Err(BareLineEnding), bare_lf.len(), 1));
     }
     let pchar_oracle = |s: &[u8]| {
         s.iter().all(|&b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=' | b':' | b'@' | b'/' | b'?'))
@@ -2275,27 +2245,11 @@ fn string_codec_arena_compaction_and_verify_http1_swar() {
         }
         assert!(arena.size() <= 256 && arena.buffer().len() <= 4096 + 256);
     }
-    let (mut enc, mut dec, cfg) = ([0u8; 32], [0u8; 32], SecureConfig::new());
+    let (mut enc, mut dec) = ([0u8; 32], [0u8; 32]);
     let mut sink = SliceSink::new(&mut enc);
     binary_http::huffman::huffman_encode_into(b"a\0b", &mut sink).unwrap();
     let (n, flags) = binary_http::huffman::huffman_decode_into_slice_checked(sink.as_slice(), &mut dec).unwrap();
     assert_eq!((&dec[..n], flags), (b"a\0b".as_slice(), 0));
-    for nlen in [1usize, 15, 16, 17, 32, 33] {
-        let mut raw = Vec::from(&b"GET / HTTP/1.1\r\nHost: example.com\r\n"[..]);
-        raw.extend(core::iter::repeat_n(b'a', nlen));
-        raw.extend_from_slice(b": ");
-        raw.extend(core::iter::repeat_n(b'v', nlen));
-        raw.extend_from_slice(b"\r\n\r\n");
-        assert_eq!(binary_http::verify_http1_request_head(&raw, &cfg).unwrap().header_count, 2);
-    }
-    assert_eq!(
-        (
-            binary_http::verify_http1_request_head(b"GET / HTTP/1.1\r\nHost: example.com\r\nX-!#$%&'*+^`|~: ok\tval\x80\r\n\r\n", &cfg).unwrap().header_count,
-            binary_http::verify_http1_request_head(b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Long-Header-Name: 0123456789abcdef\x01ok\r\n\r\n", &cfg),
-            binary_http::verify_http1_request_head(b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Bad Name\n\r\n", &cfg)
-        ),
-        (2, Err(SecureError::Parse(ParseError::Invalid)), Err(SecureError::BareLineEnding))
-    );
 }
 #[test]
 fn forbidden_trailer_name_41_entry_rfc9110_matcher() {

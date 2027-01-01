@@ -22,7 +22,7 @@
 //! assert_eq!(sink.as_slice(), b"W/\"abc123\"");
 //! ```
 
-use crate::{doc_err_enum, ensure, eq_ascii_ci_fast, sink::write_atomic, trim_ows, ByteSink};
+use crate::{doc_err_enum, eq_ascii_ci_fast, trim_ows, ByteSink};
 
 doc_err_enum! {
     /// Error returned by RFC transcode guard and header mutation helpers.
@@ -51,57 +51,9 @@ pub enum TranscodeMode {
 
 /// Returns `true` if `cache_control` contains the RFC 9111 `no-transform` directive (ASCII case-insensitive),
 /// properly skipping quoted-string parameter values.
+#[inline]
 pub fn has_no_transform(cache_control: &[u8]) -> bool {
-    let len = cache_control.len();
-    if len < 12 {
-        return false;
-    }
-    let mut i = 0usize;
-    while i < len {
-        while i < len && matches!(cache_control[i], b' ' | b'\t' | b',') {
-            i += 1;
-        }
-        if len - i < 12 {
-            return false;
-        }
-        let start = i;
-        while i + 8 <= len {
-            let w = crate::read_le_u64(cache_control, i);
-            let m = crate::_swar::word_has_mask(w, b',') | crate::_swar::word_has_mask(w, b'=') | crate::_swar::word_has_mask(w, b' ') | crate::_swar::word_has_mask(w, b'\t');
-            if m != 0 {
-                i += (m.trailing_zeros() >> 3) as usize;
-                break;
-            }
-            i += 8;
-        }
-        while i < len && !matches!(cache_control[i], b',' | b'=' | b' ' | b'\t') {
-            i += 1;
-        }
-        let name = &cache_control[start..i];
-        while i < len && matches!(cache_control[i], b' ' | b'\t') {
-            i += 1;
-        }
-        if i < len && cache_control[i] == b'=' {
-            i += 1;
-            while i < len && matches!(cache_control[i], b' ' | b'\t') {
-                i += 1;
-            }
-            if i < len && cache_control[i] == b'"' {
-                i = crate::_swar::scan_quoted_end(cache_control, i + 1).map_or(len, |end| end + 1);
-            }
-        } else if name.len() == 12 && eq_ascii_ci_fast(name, b"no-transform") {
-            return true;
-        }
-        if i < len && cache_control[i] == b',' {
-            i += 1;
-            continue;
-        }
-        i = match crate::_swar::find_byte_from_swar(cache_control, i, b',') {
-            Some(c) => c + 1,
-            None => len,
-        };
-    }
-    false
+    crate::cond::parse_cache_control(cache_control).is_ok_and(|cc| cc.no_transform())
 }
 
 /// Returns `true` if neither `req_cache_control` nor `resp_cache_control` contains `no-transform`
@@ -117,53 +69,19 @@ pub fn is_weak_etag(etag: &[u8]) -> bool {
     trim_ows(etag).starts_with(b"W/")
 }
 
-#[inline(always)]
-fn swar_bad_etagc8(w: u64) -> u64 {
-    ((!w & w.wrapping_sub(0x2121_2121_2121_2121)) & 0x8080_8080_8080_8080) | crate::_swar::word_has_mask(w, b'"') | crate::_swar::word_has_mask(w, 0x7F)
-}
-
-#[inline]
-fn is_valid_etag_trimmed(s: &[u8]) -> bool {
-    let body = s.strip_prefix(b"W/").unwrap_or(s);
-    if body.len() < 2 || body[0] != b'"' || body[body.len() - 1] != b'"' {
-        return false;
-    }
-    let inner = &body[1..body.len() - 1];
-    let (chunks, rem) = inner.as_chunks::<8>();
-    let mut bad = 0u64;
-    for ch in chunks {
-        bad |= swar_bad_etagc8(u64::from_le_bytes(*ch));
-    }
-    if bad != 0 {
-        return false;
-    }
-    if !rem.is_empty()
-        && let Some(tail) = inner.last_chunk::<8>()
-    {
-        return swar_bad_etagc8(u64::from_le_bytes(*tail)) == 0;
-    }
-    rem.iter().all(|&b| b == 0x21 || (0x23..=0x7E).contains(&b) || b >= 0x80)
-}
-
 /// Validates an RFC 9110 §8.8.3 `entity-tag` (`[ "W/" ] DQUOTE *etagc DQUOTE`).
 ///
 /// `etagc = %x21 / %x23-7E / obs-text` (excludes CTLs, SP, DQUOTE, and DEL).
 #[inline]
 pub fn is_valid_etag(etag: &[u8]) -> bool {
-    is_valid_etag_trimmed(trim_ows(etag))
+    crate::cond::parse_etag(etag).is_ok()
 }
 
 #[inline(never)]
 fn weaken_etag_dyn(etag: &[u8], out: &mut dyn ByteSink) -> Result<usize, TranscodeError> {
-    let s = trim_ows(etag);
-    ensure!(is_valid_etag_trimmed(s), TranscodeError::InvalidETag);
-    write_atomic(out, |dst| {
-        if !s.starts_with(b"W/") {
-            dst.try_extend_from_slice(b"W/")?;
-        }
-        dst.try_extend_from_slice(s)?;
-        Ok(())
-    })
+    let mut parsed = crate::cond::parse_etag(etag).map_err(|_| TranscodeError::InvalidETag)?;
+    parsed.weak = true;
+    parsed.encode(out).map_err(Into::into)
 }
 
 /// Transactionally weakens a strong RFC 9110 §8.8.3 `ETag` (`"abc"` -> `W/"abc"`),
@@ -252,14 +170,13 @@ pub fn apply_response_transcode(
     }
     let weakened_etag = match resp_headers.get(crate::KnownHeader::ETag) {
         Some(raw) => {
-            let s = trim_ows(raw);
-            ensure!(is_valid_etag_trimmed(s), TranscodeError::InvalidETag);
-            if s.starts_with(b"W/") {
+            let mut parsed = crate::cond::parse_etag(raw).map_err(|_| TranscodeError::InvalidETag)?;
+            if parsed.weak {
                 None
             } else {
+                parsed.weak = true;
                 let mut buf = crate::sink::StackSpillBuf::<128>::new();
-                let _ = buf.try_extend_from_slice(b"W/");
-                let _ = buf.try_extend_from_slice(s);
+                let _ = parsed.encode(&mut buf);
                 Some(buf)
             }
         }
@@ -317,15 +234,17 @@ impl TranscodeEncoding {
     #[inline]
     pub fn parse_token(token: &[u8]) -> Option<Self> {
         let s = trim_ows(token);
-        match s.len() {
-            2 if eq_ascii_ci_fast(s, b"br") => Some(Self::Brotli),
-            3 if eq_ascii_ci_fast(s, b"dcb") => Some(Self::Dcb),
-            3 if eq_ascii_ci_fast(s, b"dcz") => Some(Self::Dcz),
-            4 if eq_ascii_ci_fast(s, b"gzip") => Some(Self::Gzip),
-            4 if eq_ascii_ci_fast(s, b"zstd") => Some(Self::Zstd),
-            6 if eq_ascii_ci_fast(s, b"x-gzip") => Some(Self::Gzip),
-            7 if eq_ascii_ci_fast(s, b"deflate") => Some(Self::Deflate),
-            8 if eq_ascii_ci_fast(s, b"identity") => Some(Self::Identity),
+        match crate::media::classify_coding(s) {
+            0 => Some(Self::Gzip),
+            1 => Some(Self::Brotli),
+            2 => Some(Self::Zstd),
+            3 => Some(Self::Deflate),
+            4 => Some(Self::Identity),
+            _ if s.len() == 3 && (s[0] | 0x20) == b'd' && (s[1] | 0x20) == b'c' => match s[2] | 0x20 {
+                b'b' => Some(Self::Dcb),
+                b'z' => Some(Self::Dcz),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -604,21 +523,15 @@ fn parse_origin_content_encoding(raw: Option<&[u8]>) -> ParsedOriginEncoding {
     let Some(bytes) = raw else {
         return ParsedOriginEncoding::Single(TranscodeEncoding::Identity);
     };
-    let mut found: Option<TranscodeEncoding> = None;
-    let mut count = 0usize;
-    let mut has_dictionary = false;
-    let mut has_unknown = false;
-    for part in bytes.split(|&b| b == b',') {
-        let tok = trim_ows(part);
-        if tok.is_empty() {
-            continue;
-        }
+    let Ok(ce) = crate::media::parse_content_encoding(bytes) else {
+        return if bytes.iter().all(|&b| matches!(b, b' ' | b'\t' | b',')) { ParsedOriginEncoding::Single(TranscodeEncoding::Identity) } else { ParsedOriginEncoding::Unknown };
+    };
+    let (mut found, mut count, mut has_dictionary, mut has_unknown) = (None, 0usize, false, false);
+    for tok in ce.iter() {
         match TranscodeEncoding::parse_token(tok) {
             Some(TranscodeEncoding::Identity) => {}
             Some(enc) => {
-                if enc.is_dictionary_compressed() {
-                    has_dictionary = true;
-                }
+                has_dictionary |= enc.is_dictionary_compressed();
                 count += 1;
                 if found.is_none() {
                     found = Some(enc);
@@ -630,16 +543,12 @@ fn parse_origin_content_encoding(raw: Option<&[u8]>) -> ParsedOriginEncoding {
             }
         }
     }
-    if count == 0 {
-        ParsedOriginEncoding::Single(TranscodeEncoding::Identity)
-    } else if count > 1 {
-        ParsedOriginEncoding::Stacked { has_dictionary }
-    } else if has_unknown {
-        ParsedOriginEncoding::Unknown
-    } else if let Some(enc) = found {
-        ParsedOriginEncoding::Single(enc)
-    } else {
-        ParsedOriginEncoding::Single(TranscodeEncoding::Identity)
+    match (count, has_unknown, found) {
+        (0, _, _) => ParsedOriginEncoding::Single(TranscodeEncoding::Identity),
+        (2.., _, _) => ParsedOriginEncoding::Stacked { has_dictionary },
+        (_, true, _) => ParsedOriginEncoding::Unknown,
+        (_, false, Some(enc)) => ParsedOriginEncoding::Single(enc),
+        _ => ParsedOriginEncoding::Single(TranscodeEncoding::Identity),
     }
 }
 
@@ -655,43 +564,9 @@ fn parse_origin_content_encoding(raw: Option<&[u8]>) -> ParsedOriginEncoding {
 /// assert_eq!(parse_qvalue(b"0"), Some(0));
 /// assert_eq!(parse_qvalue(b"1.5"), None);
 /// ```
+#[inline]
 pub fn parse_qvalue(raw: &[u8]) -> Option<u16> {
-    let s = trim_ows(raw);
-    if s.is_empty() {
-        return None;
-    }
-    if s[0] == b'1' {
-        if s.len() == 1 {
-            return Some(1000);
-        }
-        if s[1] != b'.' || s.len() > 5 {
-            return None;
-        }
-        if s[2..].iter().all(|&b| b == b'0') {
-            return Some(1000);
-        }
-        return None;
-    }
-    if s[0] == b'0' {
-        if s.len() == 1 {
-            return Some(0);
-        }
-        if s[1] != b'.' || s.len() > 5 {
-            return None;
-        }
-        let frac = &s[2..];
-        let mut val = 0u16;
-        let mut scale = 100u16;
-        for &b in frac {
-            if !b.is_ascii_digit() {
-                return None;
-            }
-            val += u16::from(b - b'0') * scale;
-            scale /= 10;
-        }
-        return Some(val);
-    }
-    None
+    crate::media::parse_qvalue(raw)
 }
 
 /// Parsed RFC 9110 §12.5.3 `Accept-Encoding` preference table with fixed-point q-values (`0..=1000`).
@@ -728,50 +603,8 @@ impl AcceptEncoding {
 
     /// Parses an RFC 9110 §12.5.3 `Accept-Encoding` header value with zero heap allocations.
     pub fn parse(raw: &[u8]) -> Result<Self, TranscodeError> {
-        let trimmed = trim_ows(raw);
-        if trimmed.is_empty() {
-            return Ok(Self::identity_only());
-        }
-        let mut out = Self { explicit: [None; 7], wildcard: None };
-        let mut any_item = false;
-        for item in trimmed.split(|&b| b == b',') {
-            let item = trim_ows(item);
-            if item.is_empty() {
-                continue;
-            }
-            any_item = true;
-            let mut parts = item.split(|&b| b == b';');
-            let coding = trim_ows(parts.next().unwrap_or(b""));
-            ensure!(!coding.is_empty(), TranscodeError::InvalidAcceptEncoding);
-            let mut q = 1000u16;
-            let mut saw_q = false;
-            for param in parts {
-                let p = trim_ows(param);
-                if p.is_empty() {
-                    continue;
-                }
-                let eq = p.iter().position(|&b| b == b'=').ok_or(TranscodeError::InvalidAcceptEncoding)?;
-                let pname = trim_ows(&p[..eq]);
-                let pval = trim_ows(&p[eq + 1..]);
-                if pname.len() == 1 && (pname[0] == b'q' || pname[0] == b'Q') {
-                    ensure!(!saw_q, TranscodeError::InvalidAcceptEncoding);
-                    q = parse_qvalue(pval).ok_or(TranscodeError::InvalidAcceptEncoding)?;
-                    saw_q = true;
-                }
-            }
-            if coding == b"*" {
-                out.wildcard = Some(q);
-            } else if let Some(enc) = TranscodeEncoding::parse_token(coding) {
-                let slot = &mut out.explicit[enc.index()];
-                if slot.is_none_or(|prev| q > prev) {
-                    *slot = Some(q);
-                }
-            }
-        }
-        if !any_item {
-            return Ok(Self::identity_only());
-        }
-        Ok(out)
+        let parsed = crate::media::parse_accept_encoding_transcode(raw).map_err(|_| TranscodeError::InvalidAcceptEncoding)?;
+        Ok(if parsed.any { Self { explicit: parsed.explicit, wildcard: parsed.wildcard } } else { Self::identity_only() })
     }
 
     /// Returns the explicit q-value (`0..=1000`) declared for `enc`, if any.
@@ -842,16 +675,15 @@ impl AcceptEncoding {
 /// Returns `true` if `content_type` is generally compressible (skipping already-compressed image,
 /// audio, video, font, archive, and opaque binary media types).
 pub fn is_compressible_content_type(content_type: &[u8]) -> bool {
-    let media = content_type.split(|&b| b == b';').next().unwrap_or(content_type);
-    let media = trim_ows(media);
-    if media.is_empty() {
-        return true;
-    }
-    let Some(slash) = media.iter().position(|&b| b == b'/') else {
-        return true;
+    let (ty, sub) = if let Ok(mt) = crate::media::parse_media_type(content_type) {
+        (mt.ty, mt.subtype)
+    } else {
+        let media = trim_ows(content_type.split(|&b| b == b';').next().unwrap_or(content_type));
+        let Some(slash) = media.iter().position(|&b| b == b'/') else {
+            return true;
+        };
+        (trim_ows(&media[..slash]), trim_ows(&media[slash + 1..]))
     };
-    let ty = trim_ows(&media[..slash]);
-    let sub = trim_ows(&media[slash + 1..]);
     if eq_ascii_ci_fast(ty, b"audio") || eq_ascii_ci_fast(ty, b"video") {
         return false;
     }
@@ -952,11 +784,7 @@ pub fn negotiate_transcoding(req: &TranscodeRequest<'_>, policy: &TranscodePolic
 
     // Validate ETag syntax up front if supplied.
     let has_strong_etag = match req.etag {
-        Some(raw) => {
-            let s = trim_ows(raw);
-            ensure!(is_valid_etag_trimmed(s), TranscodeError::InvalidETag);
-            !s.starts_with(b"W/")
-        }
+        Some(raw) => !crate::cond::parse_etag(raw).map_err(|_| TranscodeError::InvalidETag)?.weak,
         None => false,
     };
 

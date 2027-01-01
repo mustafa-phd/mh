@@ -469,6 +469,203 @@ pub fn h2_lifecycle_clamp_bdp_window(raw_target: u32, min_window: u32, max_windo
     }
 }
 
+/// Stateful RFC 9113 §4.1 HTTP/2 9-byte frame stream parser modeling
+/// `marbhttp-h2/src/frame.rs::FrameHeader`.
+/// Walks contiguous HTTP/2 frames enforcing `payload_len <= max_frame_size`, stream-0 rules
+/// for SETTINGS (`0x4`), PING (`0x6`), and GOAWAY (`0x7`), and `CONTINUATION` (`0x9`) adjacency,
+/// returning `Some((frame_count, total_payload_bytes))`.
+#[total]
+pub fn h2_frame_stream_parse_loop(buf: &[u8], max_frame_size: usize) -> Option<(usize, usize)>
+    requires { 16384 ≤ max_frame_size }
+    requires { max_frame_size ≤ 16777215 }
+    ensures { (cnt : ℕ) → (pay : ℕ) → result ≡ Some (cnt, pay) → (cnt * 9 + pay ≡ length buf.now) }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut count: usize = 0;
+    let mut payload_total: usize = 0;
+    let mut expecting_cont = false;
+    let mut cont_stream: u32 = 0;
+    while pos < n {
+        if n - pos < 9 {
+            return None;
+        }
+        let flen = ((buf[pos] as usize) << 16) | ((buf[pos + 1] as usize) << 8) | (buf[pos + 2] as usize);
+        let ftype = buf[pos + 3];
+        let flags = buf[pos + 4];
+        let sid = (((buf[pos + 5] & 0x7F) as u32) << 24)
+            | ((buf[pos + 6] as u32) << 16)
+            | ((buf[pos + 7] as u32) << 8)
+            | (buf[pos + 8] as u32);
+        if flen > max_frame_size || flen > n - pos - 9 {
+            return None;
+        }
+        if expecting_cont {
+            if ftype != 0x09 || sid != cont_stream {
+                return None;
+            }
+            if (flags & 0x04) != 0 {
+                expecting_cont = false;
+            }
+        } else {
+            if ftype == 0x09 {
+                return None;
+            }
+            if (ftype == 0x04 || ftype == 0x06 || ftype == 0x07) && sid != 0 {
+                return None;
+            }
+            if (ftype == 0x01 || ftype == 0x05) && (flags & 0x04) == 0 {
+                if sid == 0 {
+                    return None;
+                }
+                expecting_cont = true;
+                cont_stream = sid;
+            }
+        }
+        pos += 9 + flen;
+        payload_total += flen;
+        count += 1;
+    }
+    if expecting_cont {
+        None
+    } else {
+        Some((count, payload_total))
+    }
+}
+
+/// Stateful RFC 9113 §6.5 HTTP/2 SETTINGS payload validator modeling
+/// `marbhttp-h2/src/frame.rs::FrameHeader`.
+/// Walks 6-byte `(id: u16, value: u32)` entries, rejecting non-multiple-of-6 lengths, invalid
+/// `ENABLE_PUSH` (`> 1`), `INITIAL_WINDOW_SIZE > 0x7FFF_FFFF`, and `MAX_FRAME_SIZE` outside
+/// `[16384, 16777215]`, returning `Some(entry_count)`.
+#[total]
+pub fn h2_settings_payload_validate_loop(payload: &[u8]) -> Option<usize>
+    ensures { (cnt : ℕ) → result ≡ Some cnt → cnt * 6 ≡ length payload.now }
+{
+    let n = payload.len();
+    if n % 6 != 0 {
+        return None;
+    }
+    let mut pos: usize = 0;
+    let mut count: usize = 0;
+    while pos < n {
+        let id = ((payload[pos] as u16) << 8) | (payload[pos + 1] as u16);
+        let val = ((payload[pos + 2] as u32) << 24)
+            | ((payload[pos + 3] as u32) << 16)
+            | ((payload[pos + 4] as u32) << 8)
+            | (payload[pos + 5] as u32);
+        if id == 2 && val > 1 {
+            return None;
+        }
+        if id == 4 && val > 2_147_483_647 {
+            return None;
+        }
+        if id == 5 && (val < 16_384 || val > 16_777_215) {
+            return None;
+        }
+        pos += 6;
+        count += 1;
+    }
+    Some(count)
+}
+
+/// Stateful RFC 9113 §6.9 HTTP/2 flow-control window trace simulator modeling
+/// `marbhttp-h2/src/conn/inbound.rs::feed_frame`.
+/// Processes paired `(ops, deltas)` (`op == 0` consumes DATA bytes, `op == 1` credits WINDOW_UPDATE
+/// with `delta >= 1`), rejecting underflow below 0 or overflow above `0x7FFF_FFFF`.
+#[total]
+pub fn h2_flow_control_window_trace(
+    ops: &[u8],
+    deltas: &[u32],
+    initial_window: u32,
+) -> Option<u32>
+    requires { length ops.now ≡ length deltas.now }
+    requires { initial_window ≤ 2147483647 }
+    ensures { (w : ℕ) → result ≡ Some w → w ≤ 2147483647 }
+{
+    let n = ops.len();
+    if n != deltas.len() || initial_window > 2_147_483_647 {
+        return None;
+    }
+    let mut win = initial_window;
+    let mut i: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let d = deltas[i];
+        if op == 0 {
+            if d > win {
+                return None;
+            }
+            win -= d;
+        } else if op == 1 {
+            if d == 0 || d > 2_147_483_647 - win {
+                return None;
+            }
+            win += d;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    Some(win)
+}
+
+/// Stateful RFC 9113 §6.2 + §6.10 HTTP/2 HEADERS/CONTINUATION fragment reassembly verifier modeling
+/// `marbhttp-h2/src/conn/inbound.rs::feed_frames_batch`.
+/// Accumulates fragment lengths (stripping optional padding on the initial HEADERS frame) until
+/// `END_HEADERS` (`end_flags[i] == 1`) is observed, enforcing `total <= max_block_size`.
+#[total]
+pub fn h2_header_block_fragment_reassembly(
+    frag_lens: &[usize],
+    pad_lens: &[usize],
+    end_flags: &[u8],
+    max_block_size: usize,
+) -> Option<(usize, usize)>
+    requires { length frag_lens.now ≡ length pad_lens.now }
+    requires { length frag_lens.now ≡ length end_flags.now }
+    ensures { (frags : ℕ) → (tot : ℕ) → result ≡ Some (frags, tot) → (1 ≤ frags) × (frags ≤ length frag_lens.now) × (tot ≤ max_block_size) }
+{
+    let n = frag_lens.len();
+    if n == 0 || n != pad_lens.len() || n != end_flags.len() {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut total: usize = 0;
+    let mut ended = false;
+    while i < n {
+        if ended {
+            return None;
+        }
+        let fl = frag_lens[i];
+        let pl = pad_lens[i];
+        if i > 0 && pl > 0 {
+            return None;
+        }
+        if pl > fl {
+            return None;
+        }
+        let effective = fl - pl;
+        if effective > max_block_size - total {
+            return None;
+        }
+        total += effective;
+        let ef = end_flags[i];
+        if ef > 1 {
+            return None;
+        }
+        if ef == 1 {
+            ended = true;
+        }
+        i += 1;
+    }
+    if !ended {
+        None
+    } else {
+        Some((i, total))
+    }
+}
+
+
 
 
 

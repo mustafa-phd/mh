@@ -486,7 +486,11 @@ struct ConstraintEntry {
 #[cfg(feature = "alloc")]
 const _: () = assert!(core::mem::size_of::<ConstraintEntry>() <= 32);
 #[cfg(feature = "alloc")]
-#[doc = "Owned O(1) runtime per-field multipart constraints indexed by a keyed open-addressed hash table.\n\nUnder `std`, the table seed is drawn automatically from `std::collections::hash_map::RandomState`. In `no_std` + `alloc` deployments without ASLR handling untrusted input, pass a CSPRNG-derived seed via [`MultipartConstraints::with_seed`] or [`MultipartConstraints::allowlist_with_seed`]."]
+/// Owned O(1) runtime per-field multipart constraints indexed by a keyed open-addressed hash table.
+///
+/// Under `std`, the table seed is drawn automatically from `std::collections::hash_map::RandomState`.
+/// In `no_std` + `alloc` deployments without ASLR handling untrusted input, pass a CSPRNG-derived seed via
+/// [`MultipartConstraints::with_seed`] or [`MultipartConstraints::allowlist_with_seed`].
 #[derive(Clone, Debug)]
 pub struct MultipartConstraints {
     names: alloc::vec::Vec<u8>,
@@ -3398,7 +3402,10 @@ macro_rules! impl_multipart_field_meta {
     };
 }
 #[cfg(feature = "alloc")]
-#[doc = "Ergonomic `no_std + alloc` streaming multipart field reader over any [`crate::Body`] and [`MultipartStreamDecoder`].\n\nYields one [`BodyMultipartField`] per part via [`Self::next_field`]. If a field is dropped before its body is completely consumed, the next [`Self::next_field`] call automatically drains the remainder of the previous part while still enforcing all decoder size and framing limits."]
+/// Ergonomic `no_std + alloc` streaming multipart field reader over any [`crate::Body`] and [`MultipartStreamDecoder`].
+///
+/// Yields one [`BodyMultipartField`] per part via [`Self::next_field`]. If a field is dropped before its body is completely consumed,
+/// the next [`Self::next_field`] call automatically drains the remainder of the previous part while still enforcing all decoder size and framing limits.
 #[derive(Debug)]
 pub struct BodyMultipart<B: crate::Body, D = MultipartDecoder, const BUF: usize = 8192> {
     pull: crate::body::BodyPullBuf<B>,
@@ -3463,7 +3470,10 @@ where
     B::Data: AsRef<[u8]>,
     D: MultipartStreamDecoder,
 {
-    #[doc = "Advances to the next part in the multipart stream, returning `Ok(None)` at the closing boundary.\n\nAutomatically drains any unread body bytes from the previous part before reading the next. Stops immediately at the closing `--boundary--` delimiter without draining trailing epilogue bytes, preserving any trailing or pipelined bytes in [`Self::remaining_buffered`]."]
+    /// Advances to the next part in the multipart stream, returning `Ok(None)` at the closing boundary.
+    ///
+    /// Automatically drains any unread body bytes from the previous part before reading the next. Stops immediately at the closing `--boundary--`
+    /// delimiter without draining trailing epilogue bytes, preserving any trailing or pipelined bytes in [`Self::remaining_buffered`].
     pub fn next_field(&mut self) -> Result<Option<BodyMultipartField<'_, B, D, BUF>>, BodyMultipartError<B::Error>> {
         let Some(meta) = mp_next_field_meta(&mut self.pull, &mut self.decoder, self.constraints.as_ref(), &mut self.in_part, &mut self.done, BUF, BodyMultipartError::Body)? else {
             return Ok(None);
@@ -3520,7 +3530,10 @@ impl<P: MultipartPolicy> MultipartDecoder<P> {
 }
 define_io_codec_error!(#[doc = "Error returned by [`MultipartReader`] and [`MultipartField`]."] MultipartReadError, Multipart(ME) => "Multipart framing, limit, or security policy error from the decoder.");
 #[cfg(feature = "std")]
-#[doc = "Ergonomic streaming multipart field reader over any [`std::io::Read`] and [`MultipartStreamDecoder`].\n\nYields one [`MultipartField`] per part via [`Self::next_field`]. If a field is dropped before its body is completely consumed, the next [`Self::next_field`] call automatically drains the remainder of the previous part while still enforcing all decoder size and framing limits."]
+/// Ergonomic streaming multipart field reader over any [`std::io::Read`] and [`MultipartStreamDecoder`].
+///
+/// Yields one [`MultipartField`] per part via [`Self::next_field`]. If a field is dropped before its body is completely consumed,
+/// the next [`Self::next_field`] call automatically drains the remainder of the previous part while still enforcing all decoder size and framing limits.
 #[derive(Debug)]
 pub struct MultipartReader<R, D = MultipartDecoder, const BUF: usize = 4096> {
     io: crate::io::BufferedReaderCore<R, BUF>,
@@ -3545,7 +3558,10 @@ impl<R, D, const BUF: usize> MultipartReader<R, D, BUF> {
 }
 #[cfg(feature = "std")]
 impl<R: std::io::Read, D: MultipartStreamDecoder, const BUF: usize> MultipartReader<R, D, BUF> {
-    #[doc = "Advances to the next part in the multipart stream, returning `Ok(None)` at the closing boundary.\n\nAutomatically drains any unread body bytes from the previous part before reading the next. Stops immediately at the closing `--boundary--` delimiter without draining trailing epilogue bytes, preserving any trailing or pipelined bytes in [`Self::remaining_buffered`]."]
+    /// Advances to the next part in the multipart stream, returning `Ok(None)` at the closing boundary.
+    ///
+    /// Automatically drains any unread body bytes from the previous part before reading the next. Stops immediately at the closing `--boundary--`
+    /// delimiter without draining trailing epilogue bytes, preserving any trailing or pipelined bytes in [`Self::remaining_buffered`].
     pub fn next_field(&mut self) -> Result<Option<MultipartField<'_, R, D, BUF>>, MultipartReadError> {
         let Some(meta) = mp_next_field_meta(&mut self.io, &mut self.decoder, self.constraints.as_ref(), &mut self.in_part, &mut self.done, 0, MultipartReadError::Io)? else {
             return Ok(None);
@@ -3665,11 +3681,41 @@ macro_rules! impl_multipart_stream_encoder {
             #[inline(always)]
             fn start_part<'a, S: $crate::ByteSink + ?Sized>(&mut self, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S) -> Result<usize, $crate::multipart::MultipartError> { let $s = self; $target.start_part(headers, out) }
             #[inline(always)]
-            fn start_form_part<'a, S: $crate::ByteSink + ?Sized>(&mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S) -> Result<usize, $crate::multipart::MultipartError> { let $s = self; $target.start_form_part(name, filename, content_type, extra_headers, out) }
+            fn start_form_part<'a, S: $crate::ByteSink + ?Sized>(
+                &mut self,
+                name: &[u8],
+                filename: Option<&[u8]>,
+                content_type: Option<&[u8]>,
+                extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
+                out: &mut S,
+            ) -> Result<usize, $crate::multipart::MultipartError> {
+                let $s = self;
+                $target.start_form_part(name, filename, content_type, extra_headers, out)
+            }
             #[inline(always)]
-            fn start_form_part_escaped<'a, S: $crate::ByteSink + ?Sized>(&mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S) -> Result<usize, $crate::multipart::MultipartError> { let $s = self; $target.start_form_part_escaped(name, filename, content_type, extra_headers, out) }
+            fn start_form_part_escaped<'a, S: $crate::ByteSink + ?Sized>(
+                &mut self,
+                name: &[u8],
+                filename: Option<&[u8]>,
+                content_type: Option<&[u8]>,
+                extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
+                out: &mut S,
+            ) -> Result<usize, $crate::multipart::MultipartError> {
+                let $s = self;
+                $target.start_form_part_escaped(name, filename, content_type, extra_headers, out)
+            }
             #[inline(always)]
-            fn start_form_part_utf8<'a, S: $crate::ByteSink + ?Sized>(&mut self, name: &[u8], filename_utf8: Option<&str>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S) -> Result<usize, $crate::multipart::MultipartError> { let $s = self; $target.start_form_part_utf8(name, filename_utf8, content_type, extra_headers, out) }
+            fn start_form_part_utf8<'a, S: $crate::ByteSink + ?Sized>(
+                &mut self,
+                name: &[u8],
+                filename_utf8: Option<&str>,
+                content_type: Option<&[u8]>,
+                extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
+                out: &mut S,
+            ) -> Result<usize, $crate::multipart::MultipartError> {
+                let $s = self;
+                $target.start_form_part_utf8(name, filename_utf8, content_type, extra_headers, out)
+            }
             #[inline(always)]
             fn start_byterange_part<S: $crate::ByteSink + ?Sized>(&mut self, content_type: &[u8], start: u64, end: u64, total: u64, out: &mut S) -> Result<usize, $crate::multipart::MultipartError> { let $s = self; $target.start_byterange_part(content_type, start, end, total, out) }
             #[inline(always)]

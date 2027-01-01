@@ -596,7 +596,6 @@ run_httpbin_judge_suite() {
     fi
     return "$jrc"
 }
-
 list_libfuzzer_targets() {
     cat <<'EOF'
 marbhttp-header/fuzz fuzz_all

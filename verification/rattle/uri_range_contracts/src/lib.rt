@@ -504,5 +504,491 @@ pub fn parse_content_range_digits_slice(buf: &[u8], start: usize) -> Option<(u64
     }
 }
 
+/// Stateful `application/x-www-form-urlencoded` decoded-length scanner modeling
+/// `marbhttp-header-secure/src/uri.rs::form_decode_cow`.
+/// Walks `buf`, validating `%XX` hex escapes (consuming 3 input bytes per 1 decoded byte) and
+/// `+` / plain bytes (1:1), returning `Some(decoded_len)` with `decoded_len <= buf.len()`.
+#[total]
+pub fn uri_form_decode_output_len_scan(buf: &[u8]) -> Option<usize>
+    ensures { (out_len : ℕ) → result ≡ Some out_len → out_len ≤ length buf.now }
+{
+    let n = buf.len();
+    let mut i: usize = 0;
+    let mut out_len: usize = 0;
+    while i < n {
+        let b = buf[i];
+        if b == b'%' {
+            if i + 2 >= n {
+                return None;
+            }
+            let h1 = buf[i + 1];
+            let h2 = buf[i + 2];
+            let ok1 = (h1 >= b'0' && h1 <= b'9')
+                || (h1 >= b'a' && h1 <= b'f')
+                || (h1 >= b'A' && h1 <= b'F');
+            let ok2 = (h2 >= b'0' && h2 <= b'9')
+                || (h2 >= b'a' && h2 <= b'f')
+                || (h2 >= b'A' && h2 <= b'F');
+            if !ok1 || !ok2 {
+                return None;
+            }
+            i += 3;
+            out_len += 1;
+        } else {
+            i += 1;
+            out_len += 1;
+        }
+    }
+    Some(out_len)
+}
+
+/// Stateful RFC 3986 §3.2 reg-name / host[:port] authority scanner modeling
+/// `marbhttp-header-secure/src/uri.rs::parse_authority_bytes`.
+/// Validates host characters (rejecting CTLs, spaces, `/`, `?`, `#`, `@`), parses optional
+/// `:port` in `0..=65535`, and returns `Some((host_end, port, has_port))`.
+#[total]
+pub fn uri_authority_host_port_scan(buf: &[u8]) -> Option<(usize, usize, bool)>
+    ensures { length buf.now ≡ 0 → result ≡ None }
+    ensures { (he : ℕ) → (p : ℕ) → (hp : Bool) → result ≡ Some (he, p, hp) → (1 ≤ he) × (he ≤ length buf.now) × (p ≤ 65535) }
+{
+    let n = buf.len();
+    if n == 0 || buf[0] == b':' || buf[0] == b'[' {
+        return None;
+    }
+    let mut i: usize = 0;
+    while i < n && buf[i] != b':' {
+        let b = buf[i];
+        let ok = (b >= b'a' && b <= b'z')
+            || (b >= b'A' && b <= b'Z')
+            || (b >= b'0' && b <= b'9')
+            || b == b'-'
+            || b == b'.'
+            || b == b'_'
+            || b == b'~';
+        if !ok {
+            return None;
+        }
+        i += 1;
+    }
+    if i == 0 {
+        return None;
+    }
+    let host_end = i;
+    if i == n {
+        return Some((host_end, 0, false));
+    }
+    let mut p_i = i + 1;
+    if p_i >= n {
+        return Some((host_end, 0, false));
+    }
+    let mut port: usize = 0;
+    while p_i < n {
+        let d = buf[p_i];
+        if d < b'0' || d > b'9' {
+            return None;
+        }
+        port = port * 10 + ((d - b'0') as usize);
+        if port > 65_535 {
+            return None;
+        }
+        p_i += 1;
+    }
+    Some((host_end, port, true))
+}
+
+/// Stateful RFC 6454 `scheme://host[:port]` origin serialization validator modeling
+/// `marbhttp-header-secure/src/origin.rs::payload_len`.
+/// Validates RFC 3986 scheme syntax (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`), `://`
+/// delimiter, non-empty host, and optional port `<= 65535`, returning `Some((scheme_len, port))`.
+#[total]
+pub fn uri_scheme_and_origin_scan(buf: &[u8]) -> Option<(usize, usize)>
+    ensures { length buf.now < 5 → result ≡ None }
+    ensures { (sl : ℕ) → (p : ℕ) → result ≡ Some (sl, p) → (1 ≤ sl) × (sl + 3 < length buf.now) × (p ≤ 65535) }
+{
+    let n = buf.len();
+    if n < 5 {
+        return None;
+    }
+    let first = buf[0];
+    let first_alpha = (first >= b'a' && first <= b'z') || (first >= b'A' && first <= b'Z');
+    if !first_alpha {
+        return None;
+    }
+    let mut s_i: usize = 1;
+    while s_i < n && buf[s_i] != b':' {
+        let b = buf[s_i];
+        let ok = (b >= b'a' && b <= b'z')
+            || (b >= b'A' && b <= b'Z')
+            || (b >= b'0' && b <= b'9')
+            || b == b'+'
+            || b == b'-'
+            || b == b'.';
+        if !ok {
+            return None;
+        }
+        s_i += 1;
+    }
+    if s_i + 3 >= n || buf[s_i] != b':' || buf[s_i + 1] != b'/' || buf[s_i + 2] != b'/' {
+        return None;
+    }
+    let host_start = s_i + 3;
+    let mut h_i = host_start;
+    while h_i < n && buf[h_i] != b':' {
+        let b = buf[h_i];
+        if b <= 0x20 || b == b'/' || b == b'?' || b == b'#' || b >= 0x7F {
+            return None;
+        }
+        h_i += 1;
+    }
+    if h_i == host_start {
+        return None;
+    }
+    let mut port: usize = 0;
+    if h_i < n {
+        let mut p_i = h_i + 1;
+        if p_i >= n {
+            return None;
+        }
+        while p_i < n {
+            let d = buf[p_i];
+            if d < b'0' || d > b'9' {
+                return None;
+            }
+            port = port * 10 + ((d - b'0') as usize);
+            if port > 65_535 {
+                return None;
+            }
+            p_i += 1;
+        }
+    }
+    Some((s_i, port))
+}
+
+/// Stateful RFC 9110 §14.1.2 `Range: bytes=...` multi-range list parser modeling
+/// `marbhttp-header-secure/src/range.rs::ResolvedByteRange`.
+/// Scans comma-separated `start-end`, `start-`, or `-suffix` specs after `bytes=`, rejecting
+/// inverted ranges (`start > end`), empty specs, or counts exceeding `max_ranges`.
+#[total]
+pub fn byte_range_list_parse_loop(buf: &[u8], max_ranges: usize) -> Option<usize>
+    ensures { length buf.now < 7 → result ≡ None }
+    ensures { (cnt : ℕ) → result ≡ Some cnt → (1 ≤ cnt) × (cnt ≤ max_ranges) }
+{
+    let n = buf.len();
+    if n < 7 || max_ranges == 0 {
+        return None;
+    }
+    if buf[0] != b'b' || buf[1] != b'y' || buf[2] != b't' || buf[3] != b'e' || buf[4] != b's' || buf[5] != b'=' {
+        return None;
+    }
+    let mut i: usize = 6;
+    let mut count: usize = 0;
+    while i < n {
+        while i < n && (buf[i] == b' ' || buf[i] == b'\t') {
+            i += 1;
+        }
+        let mut has_start = false;
+        let mut start_val: u64 = 0;
+        while i < n && buf[i] >= b'0' && buf[i] <= b'9' {
+            let d = (buf[i] - b'0') as u64;
+            if start_val > (u64::MAX - d) / 10 {
+                return None;
+            }
+            start_val = start_val * 10 + d;
+            has_start = true;
+            i += 1;
+        }
+        if i >= n || buf[i] != b'-' {
+            return None;
+        }
+        i += 1;
+        let mut has_end = false;
+        let mut end_val: u64 = 0;
+        while i < n && buf[i] >= b'0' && buf[i] <= b'9' {
+            let d = (buf[i] - b'0') as u64;
+            if end_val > (u64::MAX - d) / 10 {
+                return None;
+            }
+            end_val = end_val * 10 + d;
+            has_end = true;
+            i += 1;
+        }
+        if !has_start && !has_end {
+            return None;
+        }
+        if has_start && has_end && start_val > end_val {
+            return None;
+        }
+        if count >= max_ranges {
+            return None;
+        }
+        count += 1;
+        while i < n && (buf[i] == b' ' || buf[i] == b'\t') {
+            i += 1;
+        }
+        if i < n {
+            if buf[i] != b',' {
+                return None;
+            }
+            i += 1;
+            if i == n {
+                return None;
+            }
+        }
+    }
+    if count == 0 {
+        None
+    } else {
+        Some(count)
+    }
+}
+
+/// Stateful sorted byte-range interval coalescer modeling
+/// `marbhttp-header-secure/src/range.rs::ResolvedByteRange`.
+/// Merges adjacent/overlapping inclusive `[starts[i], ends[i]]` intervals (with `starts[i] <= ends[i]`
+/// and sorted `starts`), returning `Some((merged_count, total_covered_bytes))`.
+#[total]
+pub fn byte_range_coalesce_overlap_loop(starts: &[u64], ends: &[u64]) -> Option<(usize, u64)>
+    requires { length starts.now ≡ length ends.now }
+    ensures { (mc : ℕ) → (tot : ℕ) → result ≡ Some (mc, tot) → mc ≤ length starts.now }
+{
+    let n = starts.len();
+    if n != ends.len() {
+        return None;
+    }
+    if n == 0 {
+        return Some((0, 0));
+    }
+    if starts[0] > ends[0] {
+        return None;
+    }
+    let mut cur_s = starts[0];
+    let mut cur_e = ends[0];
+    let mut merged: usize = 1;
+    let mut covered: u64 = 0;
+    let mut i: usize = 1;
+    while i < n {
+        let s = starts[i];
+        let e = ends[i];
+        if s > e || s < cur_s {
+            return None;
+        }
+        if cur_e == u64::MAX || s <= cur_e + 1 {
+            if e > cur_e {
+                cur_e = e;
+            }
+        } else {
+            let span = cur_e - cur_s;
+            if span == u64::MAX || span + 1 > u64::MAX - covered {
+                return None;
+            }
+            covered += span + 1;
+            cur_s = s;
+            cur_e = e;
+            merged += 1;
+        }
+        i += 1;
+    }
+    let last_span = cur_e - cur_s;
+    if last_span == u64::MAX || last_span + 1 > u64::MAX - covered {
+        return None;
+    }
+    covered += last_span + 1;
+    Some((merged, covered))
+}
+
+/// Stateful RFC 8288 §3 `Link` header entry scanner modeling
+/// `marbhttp-header-secure/src/link.rs::parse_link_each`.
+/// Walks `<target-uri>; param=val, ...` entries handling quoted-string parameters and backslash
+/// escapes, returning `Some(entry_count)` bounded by `max_entries`.
+#[total]
+pub fn link_header_entries_scan_loop(buf: &[u8], max_entries: usize) -> Option<usize>
+    ensures { length buf.now ≡ 0 → result ≡ None }
+    ensures { (cnt : ℕ) → result ≡ Some cnt → (1 ≤ cnt) × (cnt ≤ max_entries) }
+{
+    let n = buf.len();
+    if n == 0 || max_entries == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut count: usize = 0;
+    while i < n {
+        while i < n && (buf[i] == b' ' || buf[i] == b'\t') {
+            i += 1;
+        }
+        if i >= n || buf[i] != b'<' {
+            return None;
+        }
+        i += 1;
+        while i < n && buf[i] != b'>' {
+            if buf[i] < 0x20 || buf[i] == 0x7F {
+                return None;
+            }
+            i += 1;
+        }
+        if i >= n || buf[i] != b'>' {
+            return None;
+        }
+        i += 1;
+        let mut in_quotes = false;
+        while i < n && (in_quotes || buf[i] != b',') {
+            let b = buf[i];
+            if in_quotes {
+                if b == b'\\' {
+                    if i + 1 >= n {
+                        return None;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    in_quotes = false;
+                }
+            } else if b == b'"' {
+                in_quotes = true;
+            }
+            i += 1;
+        }
+        if in_quotes {
+            return None;
+        }
+        if count >= max_entries {
+            return None;
+        }
+        count += 1;
+        if i < n {
+            i += 1;
+            if i == n {
+                return None;
+            }
+        }
+    }
+    if count == 0 {
+        None
+    } else {
+        Some(count)
+    }
+}
+
+/// Stateful redirect header sanitization filter modeling
+/// `marbhttp-header-secure/src/redirect.rs::sanitize_redirect_headers`.
+/// Classifies header sensitivity tags (`0=public`, `1=credential/auth`, `2=cookie`) under
+/// `relation` (`0=SameOrigin`, `1=SameSite`, `2=CrossSite`), returning `(kept, stripped)` with
+/// `kept + stripped == tags.len()`.
+#[total]
+pub fn redirect_header_strip_filter_loop(tags: &[u8], relation: u8) -> (usize, usize)
+    ensures { result.0 + result.1 ≡ length tags.now }
+{
+    let n = tags.len();
+    let mut i: usize = 0;
+    let mut kept: usize = 0;
+    let mut stripped: usize = 0;
+    while i < n {
+        let t = tags[i];
+        let should_strip = if relation == 0 {
+            false
+        } else if relation == 1 {
+            t == 1
+        } else {
+            t == 1 || t == 2
+        };
+        if should_strip {
+            stripped += 1;
+        } else {
+            kept += 1;
+        }
+        i += 1;
+    }
+    (kept, stripped)
+}
+
+/// Stateful strict RFC 3986 IPv4 dotted-quad parser modeling
+/// `marbhttp-header-secure/src/forwarded.rs::parse_ipv4_addr`.
+/// Parses exactly 4 decimal octets (`0..=255`) separated by `.` with no leading zeros (`01`),
+/// returning the big-endian packed `u32` address.
+#[total]
+pub fn uri_ipv4_dotted_quad_scan(buf: &[u8]) -> Option<u32>
+    ensures { length buf.now < 7 → result ≡ None }
+    ensures { 15 < length buf.now → result ≡ None }
+{
+    let n = buf.len();
+    if n < 7 || n > 15 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut octets: usize = 0;
+    let mut packed: u32 = 0;
+    while octets < 4 {
+        if i >= n {
+            return None;
+        }
+        let d_start = i;
+        let mut val: u32 = 0;
+        let mut digits: usize = 0;
+        while i < n && buf[i] >= b'0' && buf[i] <= b'9' {
+            if digits == 1 && buf[d_start] == b'0' {
+                return None;
+            }
+            if digits >= 3 {
+                return None;
+            }
+            val = val * 10 + ((buf[i] - b'0') as u32);
+            digits += 1;
+            i += 1;
+        }
+        if digits == 0 || val > 255 {
+            return None;
+        }
+        packed = (packed << 8) | val;
+        octets += 1;
+        if octets < 4 {
+            if i >= n || buf[i] != b'.' {
+                return None;
+            }
+            i += 1;
+        }
+    }
+    if i != n {
+        None
+    } else {
+        Some(packed)
+    }
+}
+
+/// Stateful RFC 3986 URI percent-encoding output length calculator modeling
+/// `marbhttp-header-secure/src/uri.rs::normalize_path_cow`.
+/// Scans raw path bytes, counting unreserved/path-safe bytes (1 byte output) vs bytes requiring
+/// `%XX` escaping (3 bytes output), returning `Some((encoded_len, escaped_count))`.
+#[total]
+pub fn uri_percent_encode_needed_scan(buf: &[u8], max_out: usize) -> Option<(usize, usize)>
+    ensures { (elen : ℕ) → (ecnt : ℕ) → result ≡ Some (elen, ecnt) → (elen ≤ max_out) × (ecnt ≤ length buf.now) × (elen ≡ length buf.now + ecnt * 2) }
+{
+    let n = buf.len();
+    let mut i: usize = 0;
+    let mut out_len: usize = 0;
+    let mut escaped: usize = 0;
+    while i < n {
+        let b = buf[i];
+        let safe = (b >= b'a' && b <= b'z')
+            || (b >= b'A' && b <= b'Z')
+            || (b >= b'0' && b <= b'9')
+            || b == b'-'
+            || b == b'.'
+            || b == b'_'
+            || b == b'~'
+            || b == b'/';
+        let step: usize = if safe { 1 } else { 3 };
+        if step > max_out - out_len {
+            return None;
+        }
+        out_len += step;
+        if !safe {
+            escaped += 1;
+        }
+        i += 1;
+    }
+    Some((out_len, escaped))
+}
+
+
 
 

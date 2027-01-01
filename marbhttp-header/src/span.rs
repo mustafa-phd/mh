@@ -2441,3 +2441,34 @@ define_msg_pipeline! {
     secure_resp_resume_inner, parse_response_secure_default_resume, try_lenient_resp
 }
 pub use marbhttp_header_secure::{validate_preparsed_response_headers, validate_response_headers};
+
+/// Parses and validates a complete serialized HTTP/1.1 request head against `cfg`.
+///
+/// Thin wrapper over [`parse_request_secure`] that treats an incomplete head as
+/// [`SecureError::Parse`] (`ParseError::Invalid`).
+#[inline]
+pub fn verify_http1_request_head(raw: &[u8], cfg: &SecureConfig) -> Result<SecureOutcome, SecureError> {
+    let status = if cfg.max_headers <= 64 {
+        let mut req = RequestN::<64>::default();
+        parse_request_secure(raw, &mut req, cfg)?
+    } else if cfg.max_headers <= 128 {
+        let mut req = RequestN::<128>::default();
+        parse_request_secure(raw, &mut req, cfg)?
+    } else {
+        #[cfg(feature = "alloc")]
+        {
+            let mut head = RequestHead::default();
+            let mut hdrs = alloc::vec![Header::default(); cfg.max_headers.min(raw.len() / 4 + 1)];
+            parse_request_secure_with_headers(raw, &mut head, &mut hdrs, cfg)?
+        }
+        #[cfg(not(feature = "alloc"))]
+        {
+            let mut req = RequestN::<128>::default();
+            parse_request_secure(raw, &mut req, cfg)?
+        }
+    };
+    match status {
+        SecureStatus::Complete(outcome) => Ok(outcome),
+        SecureStatus::Partial => Err(SecureError::Parse(marbhttp_header_secure::ParseError::Invalid)),
+    }
+}

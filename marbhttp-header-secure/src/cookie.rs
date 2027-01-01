@@ -62,7 +62,10 @@ pub struct Cookie<'a> {
     raw: &'a [u8],
 }
 #[cfg(feature = "alloc")]
-#[doc = "Validated, combinable multi-header RFC 6265 `Cookie` collection supporting HTTP/2 and HTTP/3 split `Cookie` headers.\n\nImplements [`crate::TypedHeader`] and [`crate::CombinableTypedHeader`] so `HeaderMap::typed_get_combined::<Cookies>()` decodes all `Cookie` headers without silently losing pairs."]
+/// Validated, combinable multi-header RFC 6265 `Cookie` collection supporting HTTP/2 and HTTP/3 split `Cookie` headers.
+///
+/// Implements [`crate::TypedHeader`] and [`crate::CombinableTypedHeader`] so
+/// `HeaderMap::typed_get_combined::<Cookies>()` decodes all `Cookie` headers without silently losing pairs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cookies<'a> {
     parts: Vec<Cookie<'a>>,
@@ -422,7 +425,11 @@ impl<'a> SetCookie<'a> {
     pub fn encode<S: ByteSink + ?Sized>(&self, sink: &mut S) -> Result<usize, CookieError> {
         self.write_to(sink)
     }
-    #[doc = "Parses a single RFC 6265 §4.1.1 `Set-Cookie` header value with O(1) attribute dispatch. Performs syntax validation only; call [`Self::validate_security`] or [`Self::parse_strict`] to also enforce RFC 6265bis `__Secure-`, `__Host-`, and `SameSite=None` invariants (which [`Self::write_to`] always enforces)."]
+    /// Parses a single RFC 6265 §4.1.1 `Set-Cookie` header value with O(1) attribute dispatch.
+    ///
+    /// Performs syntax validation only; call [`Self::validate_security`] or [`Self::parse_strict`]
+    /// to also enforce RFC 6265bis `__Secure-`, `__Host-`, and `SameSite=None` invariants
+    /// (which [`Self::write_to`] always enforces).
     pub fn parse(header: &'a [u8]) -> Result<Self, CookieError> {
         let (pair_raw, mut rest) = split_byte_swar(trim_ows(header), b';');
         let (name, value) = parse_cookie_pair(trim_ows(pair_raw))?;
@@ -942,7 +949,11 @@ impl SetCookie<'_> {
     pub fn matches_domain(&self, request_host: &[u8]) -> bool {
         self.domain.is_some_and(|d| domain_matches(request_host, d))
     }
-    #[doc = "Returns `true` if this cookie should be sent to `request_host` given that it was set by `origin_host` per RFC 6265 §5.1.3 / §5.3.\n\nHost-only cookies (`self.domain.is_none()`) match only `request_host.eq_ignore_ascii_case(origin_host)`. Domain cookies match iff both `origin_host` and `request_host` domain-match `self.domain`."]
+    /// Returns `true` if this cookie should be sent to `request_host` given that it was set by
+    /// `origin_host` per RFC 6265 §5.1.3 / §5.3.
+    ///
+    /// Host-only cookies (`self.domain.is_none()`) match only `request_host.eq_ignore_ascii_case(origin_host)`.
+    /// Domain cookies match iff both `origin_host` and `request_host` domain-match `self.domain`.
     #[inline]
     pub fn matches_request_host(&self, request_host: &[u8], origin_host: &[u8]) -> bool {
         if request_host.is_empty() || origin_host.is_empty() {

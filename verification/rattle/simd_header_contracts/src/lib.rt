@@ -706,5 +706,100 @@ pub fn extensions_type_id_hash_identity(id_lo: u64) -> u64
     id_lo
 }
 
+/// Stateful bounded SWAR delimiter scanner modeling
+/// `marbhttp-header/src/simd.rs::find_colon_or_eol_swar_slice`.
+/// Scans `buf[start..end]` for the earliest `:` (`0x3A`), `\r` (`0x0D`), or `\n` (`0x0A`),
+/// returning `(pos, is_colon)` where `start <= pos <= end` and `is_colon` is true iff `buf[pos] == b':'`.
+#[total]
+pub fn simd_find_colon_or_eol_scan(buf: &[u8], start: usize, end: usize) -> (usize, bool)
+    requires { start ≤ end }
+    requires { end ≤ length buf.now }
+    ensures { start ≤ result.0 }
+    ensures { result.0 ≤ end }
+{
+    let mut i = start;
+    while i < end {
+        let b = buf[i];
+        if b == b':' {
+            return (i, true);
+        }
+        if b == b'\r' || b == b'\n' {
+            return (i, false);
+        }
+        i += 1;
+    }
+    (end, false)
+}
+
+/// Stateful RFC 9110 comma-separated token-list validator modeling
+/// `marbhttp-header/src/lib.rs::validate_token_list`.
+/// Trims OWS around tokens, verifies every token consists of RFC 9110 tchar bytes, rejects empty
+/// tokens or trailing commas, and returns `Some(token_count)`.
+#[total]
+pub fn simd_validate_token_list_slice(buf: &[u8]) -> Option<usize>
+    ensures { length buf.now ≡ 0 → result ≡ None }
+    ensures { (cnt : ℕ) → result ≡ Some cnt → (1 ≤ cnt) × (cnt ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut tokens: usize = 0;
+    while i < n {
+        while i < n && (buf[i] == b' ' || buf[i] == b'\t') {
+            i += 1;
+        }
+        let start = i;
+        while i < n && buf[i] != b',' && buf[i] != b' ' && buf[i] != b'\t' {
+            let b = buf[i];
+            let tchar = (b >= b'a' && b <= b'z')
+                || (b >= b'A' && b <= b'Z')
+                || (b >= b'0' && b <= b'9')
+                || b == b'-'
+                || b == b'_'
+                || b == b'.'
+                || b == b'!'
+                || b == b'#'
+                || b == b'$'
+                || b == b'%'
+                || b == b'&'
+                || b == b'\''
+                || b == b'*'
+                || b == b'+'
+                || b == b'^'
+                || b == b'`'
+                || b == b'|'
+                || b == b'~';
+            if !tchar {
+                return None;
+            }
+            i += 1;
+        }
+        if i == start {
+            return None;
+        }
+        tokens += 1;
+        while i < n && (buf[i] == b' ' || buf[i] == b'\t') {
+            i += 1;
+        }
+        if i < n {
+            if buf[i] != b',' {
+                return None;
+            }
+            i += 1;
+            if i == n {
+                return None;
+            }
+        }
+    }
+    if tokens == 0 {
+        None
+    } else {
+        Some(tokens)
+    }
+}
+
+
 
 

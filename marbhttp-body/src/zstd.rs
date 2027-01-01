@@ -448,6 +448,13 @@ const PREDEF_ML_TABLE: [FseEntry; 64] = build_predef_fse::<64>(6, &PREDEF_ML_DIS
 static PREDEF_LL_SEQ_TABLE: Aligned64<[SeqFseEntry; 64]> = bake_seq_fse::<64>(&PREDEF_LL_TABLE, SeqKind::Ll);
 static PREDEF_OF_SEQ_TABLE: Aligned64<[SeqFseEntry; 32]> = bake_seq_fse::<32>(&PREDEF_OF_TABLE, SeqKind::Of);
 static PREDEF_ML_SEQ_TABLE: Aligned64<[SeqFseEntry; 64]> = bake_seq_fse::<64>(&PREDEF_ML_TABLE, SeqKind::Ml);
+#[inline(always)]
+fn advance_fse_threshold(remaining: i32, threshold: &mut i32, nb_bits: &mut u8) {
+    while remaining < *threshold {
+        *nb_bits -= 1;
+        *threshold >>= 1;
+    }
+}
 fn read_fse_header(data: &[u8], max_symbol: usize, max_log: u8, probs: &mut [i16; 64]) -> Result<(u8, usize, usize), CE> {
     bail_if!(data.is_empty() || max_symbol >= 64, CE::InvalidData);
     let total_bits = data.len() * 8;
@@ -513,10 +520,7 @@ fn read_fse_header(data: &[u8], max_symbol: usize, max_log: u8, probs: &mut [i16
         probs[symbol] = prob as i16;
         symbol += 1;
         prev_zero = prob == 0;
-        while remaining < threshold {
-            nb_bits -= 1;
-            threshold >>= 1;
-        }
+        advance_fse_threshold(remaining, &mut threshold, &mut nb_bits);
     }
     bail_if!(remaining != 1, CE::InvalidData);
     let bytes_read = bit_pos.div_ceil(8);
@@ -2411,10 +2415,7 @@ fn write_fse_header(out: &mut Vec<u8>, acc_log: u8, probs: &[i16]) {
         remaining -= if prob < 0 { 1 } else { prob };
         symbol += 1;
         prev_zero = prob == 0;
-        while remaining < threshold {
-            nb_bits -= 1;
-            threshold >>= 1;
-        }
+        advance_fse_threshold(remaining, &mut threshold, &mut nb_bits);
     }
     bw.align_zero();
 }
@@ -2842,7 +2843,7 @@ impl ZstdEncInner {
     }
     fn emit_frame_header(&mut self, checksum: bool, content_size: Option<u64>) {
         self.out_buf.extend_from_slice(&ZSTD_MAGIC.to_le_bytes());
-        let cksum_bit = if checksum { 0x04u8 } else { 0u8 };
+        let cksum_bit = u8::from(checksum) << 2;
         let dict_id = self.dict.as_ref().and_then(ZstdEncoderDictionary::dict_id);
         let did_flag: u8 = match dict_id {
             None => 0,
@@ -2850,41 +2851,30 @@ impl ZstdEncInner {
             Some(id) if id <= 0xFFFF => 2,
             Some(_) => 3,
         };
-        let write_did = |out: &mut Vec<u8>| match dict_id {
-            None => {}
-            Some(id) if id <= 0xFF => out.push(id as u8),
-            Some(id) if id <= 0xFFFF => out.extend_from_slice(&(id as u16).to_le_bytes()),
-            Some(id) => out.extend_from_slice(&id.to_le_bytes()),
-        };
         let has_dict = self.dict.is_some();
+        let (fhd_hi, need_win) = match content_size {
+            None => (0x00u8, true),
+            Some(sz) if !has_dict && sz <= 255 => (0x20, false),
+            Some(sz) if !has_dict && sz <= 65_791 => (0x60, false),
+            Some(sz) if sz <= u64::from(u32::MAX) => (0x80, true),
+            Some(_) => (0xC0, true),
+        };
+        self.out_buf.push(fhd_hi | cksum_bit | did_flag);
+        if need_win {
+            self.out_buf.push(ENC_WINDOW_DESCRIPTOR);
+        }
+        match dict_id {
+            None => {}
+            Some(id) if id <= 0xFF => self.out_buf.push(id as u8),
+            Some(id) if id <= 0xFFFF => self.out_buf.extend_from_slice(&(id as u16).to_le_bytes()),
+            Some(id) => self.out_buf.extend_from_slice(&id.to_le_bytes()),
+        }
         match content_size {
-            None => {
-                self.out_buf.push(cksum_bit | did_flag);
-                self.out_buf.push(ENC_WINDOW_DESCRIPTOR);
-                write_did(&mut self.out_buf);
-            }
-            Some(sz) if !has_dict && sz <= 255 => {
-                self.out_buf.push(0x20 | cksum_bit | did_flag);
-                write_did(&mut self.out_buf);
-                self.out_buf.push(sz as u8);
-            }
-            Some(sz) if !has_dict && sz <= 65_791 => {
-                self.out_buf.push(0x40 | 0x20 | cksum_bit | did_flag);
-                write_did(&mut self.out_buf);
-                self.out_buf.extend_from_slice(&((sz - 256) as u16).to_le_bytes());
-            }
-            Some(sz) if sz <= u64::from(u32::MAX) => {
-                self.out_buf.push(0x80 | cksum_bit | did_flag);
-                self.out_buf.push(ENC_WINDOW_DESCRIPTOR);
-                write_did(&mut self.out_buf);
-                self.out_buf.extend_from_slice(&(sz as u32).to_le_bytes());
-            }
-            Some(sz) => {
-                self.out_buf.push(0xC0 | cksum_bit | did_flag);
-                self.out_buf.push(ENC_WINDOW_DESCRIPTOR);
-                write_did(&mut self.out_buf);
-                self.out_buf.extend_from_slice(&sz.to_le_bytes());
-            }
+            None => {}
+            Some(sz) if !has_dict && sz <= 255 => self.out_buf.push(sz as u8),
+            Some(sz) if !has_dict && sz <= 65_791 => self.out_buf.extend_from_slice(&((sz - 256) as u16).to_le_bytes()),
+            Some(sz) if sz <= u64::from(u32::MAX) => self.out_buf.extend_from_slice(&(sz as u32).to_le_bytes()),
+            Some(sz) => self.out_buf.extend_from_slice(&sz.to_le_bytes()),
         }
     }
     #[inline(always)]
@@ -2959,16 +2949,7 @@ impl ZstdEncInner {
                     }
                 }
             }
-            if best.0 < 32 {
-                best = self.hc.probe(win, pos, win_base, cand, max_chain, best);
-                if best.0 < 32
-                    && let Some(d) = dict_inner
-                    && pos + dict_slid < ENC_WINDOW_SIZE
-                {
-                    best = d.hc.probe_dict(&d.prefix, win, pos, d.prefix.len() + pos + dict_slid, max_chain, best);
-                }
-            }
-            let (mut best_len, mut best_dist) = best;
+            let (mut best_len, mut best_dist) = self.hc.probe_with_dict(win, (pos, win_base, cand), max_chain, best, dict_inner.map(|d| (&d.hc, d.prefix.as_slice(), dict_slid)), false);
             // 1-byte lazy matching at High/Best levels for stronger compression ratio.
             if level.as_level() >= 7
                 && best_len >= 4
@@ -3063,6 +3044,28 @@ impl ZstdEncInner {
         bw.put_bits_fast(of_ex, of_nb);
     }
     #[inline(always)]
+    fn emit_fse_seq_loop<W: super::BitOut, S: Copy>(
+        seqs: &[S], out: &mut W, mut decode_seq: impl FnMut(S) -> ((u8, u32, u8), (u8, u32, u8), (u8, u32, u8)), init_states: impl FnOnce(u8, u8, u8) -> ((usize, u8), (usize, u8), (usize, u8)),
+        mut step_states: impl FnMut((u8, u8, u8), (usize, usize, usize)) -> ((usize, u32, u8), (usize, u32, u8), (usize, u32, u8)),
+    ) {
+        let mut bw = LsbBitWriter::new(out);
+        let mut idx = seqs.len() - 1;
+        let ((ll_c, ll_ex, ll_nb), (ml_c, ml_ex, ml_nb), (of_c, of_ex, of_nb)) = decode_seq(seqs[idx]);
+        let ((mut ll_st, ll_log), (mut ml_st, ml_log), (mut of_st, of_log)) = init_states(ll_c, ml_c, of_c);
+        Self::put_seq_extras(&mut bw, (ll_ex, ll_nb), (ml_ex, ml_nb), (of_ex, of_nb));
+        while idx > 0 {
+            idx -= 1;
+            let ((ll_c, ll_ex, ll_nb), (ml_c, ml_ex, ml_nb), (of_c, of_ex, of_nb)) = decode_seq(seqs[idx]);
+            let ((next_ll, ll_bits, ll_b), (next_ml, ml_bits, ml_b), (next_of, of_bits, of_b)) = step_states((ll_c, ml_c, of_c), (ll_st, ml_st, of_st));
+            (ll_st, ml_st, of_st) = (next_ll, next_ml, next_of);
+            let fse_bits = of_bits | (ml_bits << of_b) | (ll_bits << (of_b + ml_b));
+            bw.put_bits_fast(fse_bits, of_b + ml_b + ll_b);
+            Self::put_seq_extras(&mut bw, (ll_ex, ll_nb), (ml_ex, ml_nb), (of_ex, of_nb));
+        }
+        bw.put_bits_fast((ml_st as u32) | ((of_st as u32) << ml_log) | ((ll_st as u32) << (ml_log + of_log)), ml_log + of_log + ll_log);
+        bw.finish_with_sentinel();
+    }
+    #[inline(always)]
     fn emit_sequences_predefined<W: super::BitOut>(seqs: &[ZstdSeq], out: &mut W) {
         let n_seq = seqs.len();
         if n_seq == 0 {
@@ -3073,32 +3076,13 @@ impl ZstdEncInner {
         // Predefined FSE tables for LL (0), OF (0), ML (0).
         out.push_byte(0x00);
         // Sequences bitstream (written forward in reverse sequence order for RevBitReader)
-        let mut bw = LsbBitWriter::new(out);
-        let last = seqs[n_seq - 1];
-        let (ll_c, ll_ex, ll_nb) = encode_ll(last.ll as usize);
-        let (ml_c, ml_ex, ml_nb) = encode_ml(last.ml as usize);
-        let (of_c, of_ex, of_nb) = encode_of(last.offset_val);
-        let mut ll_st = fse_init_state(&PREDEF_LL_ENC, ll_c);
-        let mut ml_st = fse_init_state(&PREDEF_ML_ENC, ml_c);
-        let mut of_st = fse_init_state(&PREDEF_OF_ENC, of_c);
-        Self::put_seq_extras(&mut bw, (ll_ex, ll_nb), (ml_ex, ml_nb), (of_ex, of_nb));
-        let mut idx = n_seq - 1;
-        while idx > 0 {
-            idx -= 1;
-            let seq = seqs[idx];
-            let (ll_c, ll_ex, ll_nb) = encode_ll(seq.ll as usize);
-            let (ml_c, ml_ex, ml_nb) = encode_ml(seq.ml as usize);
-            let (of_c, of_ex, of_nb) = encode_of(seq.offset_val);
-            let (next_ll, ll_bits, ll_b) = fse_prev_state(&PREDEF_LL_ENC, ll_c, ll_st);
-            let (next_ml, ml_bits, ml_b) = fse_prev_state(&PREDEF_ML_ENC, ml_c, ml_st);
-            let (next_of, of_bits, of_b) = fse_prev_state(&PREDEF_OF_ENC, of_c, of_st);
-            (ll_st, ml_st, of_st) = (next_ll, next_ml, next_of);
-            let fse_bits = of_bits | (ml_bits << of_b) | (ll_bits << (of_b + ml_b));
-            bw.put_bits_fast(fse_bits, of_b + ml_b + ll_b);
-            Self::put_seq_extras(&mut bw, (ll_ex, ll_nb), (ml_ex, ml_nb), (of_ex, of_nb));
-        }
-        bw.put_bits_fast((ml_st as u32) | ((of_st as u32) << 6) | ((ll_st as u32) << 11), 17);
-        bw.finish_with_sentinel();
+        Self::emit_fse_seq_loop(
+            seqs,
+            out,
+            |s| (encode_ll(s.ll as usize), encode_ml(s.ml as usize), encode_of(s.offset_val)),
+            |ll_c, ml_c, of_c| ((fse_init_state(&PREDEF_LL_ENC, ll_c), 6), (fse_init_state(&PREDEF_ML_ENC, ml_c), 6), (fse_init_state(&PREDEF_OF_ENC, of_c), 5)),
+            |(ll_c, ml_c, of_c), (ll_st, ml_st, of_st)| (fse_prev_state(&PREDEF_LL_ENC, ll_c, ll_st), fse_prev_state(&PREDEF_ML_ENC, ml_c, ml_st), fse_prev_state(&PREDEF_OF_ENC, of_c, of_st)),
+        );
     }
     #[inline(always)]
     fn emit_raw_or_rle_literals<W: super::BitOut>(literals: &[u8], out: &mut W) {
@@ -3166,28 +3150,13 @@ impl ZstdEncInner {
         let modes_byte = (ll_mode.mode_bits() << 6) | (of_mode.mode_bits() << 4) | (ml_mode.mode_bits() << 2);
         out.push_byte(modes_byte);
         out.push_slice(huff_tmp);
-        let mut bw = LsbBitWriter::new(out);
-        let last = enc_seqs[n_seq - 1];
-        let (mut ll_st, ll_log) = ll_mode.init_state(last.ll_c);
-        let (mut ml_st, ml_log) = ml_mode.init_state(last.ml_c);
-        let (mut of_st, of_log) = of_mode.init_state(last.of_c);
-        Self::put_seq_extras(&mut bw, (u32::from(last.ll_ex), last.ll_nb), (u32::from(last.ml_ex), last.ml_nb), (last.of_ex, last.of_nb));
-        let mut idx = n_seq - 1;
-        while idx > 0 {
-            idx -= 1;
-            let seq = enc_seqs[idx];
-            let (next_ll, ll_bits, ll_b) = ll_mode.prev_state(seq.ll_c, ll_st);
-            let (next_ml, ml_bits, ml_b) = ml_mode.prev_state(seq.ml_c, ml_st);
-            let (next_of, of_bits, of_b) = of_mode.prev_state(seq.of_c, of_st);
-            (ll_st, ml_st, of_st) = (next_ll, next_ml, next_of);
-            let fse_bits = of_bits | (ml_bits << of_b) | (ll_bits << (of_b + ml_b));
-            bw.put_bits_fast(fse_bits, of_b + ml_b + ll_b);
-            Self::put_seq_extras(&mut bw, (u32::from(seq.ll_ex), seq.ll_nb), (u32::from(seq.ml_ex), seq.ml_nb), (seq.of_ex, seq.of_nb));
-        }
-        bw.put_bits_fast(ml_st as u32, ml_log);
-        bw.put_bits_fast(of_st as u32, of_log);
-        bw.put_bits_fast(ll_st as u32, ll_log);
-        bw.finish_with_sentinel();
+        Self::emit_fse_seq_loop(
+            enc_seqs,
+            out,
+            |s| ((s.ll_c, u32::from(s.ll_ex), s.ll_nb), (s.ml_c, u32::from(s.ml_ex), s.ml_nb), (s.of_c, s.of_ex, s.of_nb)),
+            |ll_c, ml_c, of_c| (ll_mode.init_state(ll_c), ml_mode.init_state(ml_c), of_mode.init_state(of_c)),
+            |(ll_c, ml_c, of_c), (ll_st, ml_st, of_st)| (ll_mode.prev_state(ll_c, ll_st), ml_mode.prev_state(ml_c, ml_st), of_mode.prev_state(of_c, of_st)),
+        );
     }
     fn flush_block(&mut self, level: super::CompressionLevel, last: bool) {
         let raw_len = self.window.len() - self.block_start;

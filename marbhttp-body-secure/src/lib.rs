@@ -94,7 +94,27 @@ macro_rules! impl_newtype_deref {
     };
 }
 pub(crate) use impl_newtype_deref;
-marbhttp_body::define_body_error!(#[doc = "Errors returned by secure HTTP body decoders and trailer validators."] SecureBodyError { Incomplete => "incomplete HTTP body", BodyTooLarge => "body exceeds configured maximum size", MalformedChunkSize => "malformed chunk size", ChunkSizeOverflow => "chunk size overflow", MalformedChunkExtension => "malformed chunk extension", MissingChunkTerminator => "missing chunk terminator", MalformedTrailer => "malformed trailer", TrailerFramingHeader => "forbidden framing header in trailer", TrailerUnderscore => "underscore not allowed in trailer name", TrailerMalformedName => "malformed trailer header name", TrailerMalformedValue => "malformed trailer header value", TrailerNotAllowed => "trailer header not permitted by allowlist", FramingConflict => "conflicting HTTP body framing headers", MalformedContentLength => "malformed Content-Length header", OverheadTooLarge => "chunked framing overhead exceeds limit", ExpectationFailed => "unsupported HTTP Expect header (417 Expectation Failed)" });
+marbhttp_body::define_body_error!(
+    #[doc = "Errors returned by secure HTTP body decoders and trailer validators."]
+    SecureBodyError {
+        Incomplete => "incomplete HTTP body",
+        BodyTooLarge => "body exceeds configured maximum size",
+        MalformedChunkSize => "malformed chunk size",
+        ChunkSizeOverflow => "chunk size overflow",
+        MalformedChunkExtension => "malformed chunk extension",
+        MissingChunkTerminator => "missing chunk terminator",
+        MalformedTrailer => "malformed trailer",
+        TrailerFramingHeader => "forbidden framing header in trailer",
+        TrailerUnderscore => "underscore not allowed in trailer name",
+        TrailerMalformedName => "malformed trailer header name",
+        TrailerMalformedValue => "malformed trailer header value",
+        TrailerNotAllowed => "trailer header not permitted by allowlist",
+        FramingConflict => "conflicting HTTP body framing headers",
+        MalformedContentLength => "malformed Content-Length header",
+        OverheadTooLarge => "chunked framing overhead exceeds limit",
+        ExpectationFailed => "unsupported HTTP Expect header (417 Expectation Failed)"
+    }
+);
 marbhttp_body::define_config_builders!(#[doc = "Secure-by-default body decoding limits."] SecureBodyConfig {
     max_body: u64 = 16 * 1024 * 1024 => with_max_body : "Maximum decoded body size in bytes (default: 16 MiB).",
     max_extension: usize = 1024 => with_max_extension : "Maximum chunk-extension byte length per chunk (default: 1024).",
@@ -562,7 +582,21 @@ impl<'a> SecureAllowlistConfig<'a> {
         decode_chunked_in_place_policy(buf, self)
     }
 }
-marbhttp_body::impl_body_policy!(SecureAllowlistConfig<'_>, SE, |s| &s.config, |s, b, p, nc| scan_trl_opt(b, p, nc, &s.config, s.allowlist), |s, b, p, eol, nc| validate_secure_trailer_with_eol(b, p, eol, nc, &s.config, s.allowlist), |s, n| match s.allowlist { Some(a) => secure_trailer_name_fast_with_allow(n, a), None => secure_trailer_name_fast_no_allow(n) }, |s, h, v| s.config.framing_keep_alive_and_expect_from_request_headers(h, v), |s, h, v, c, m| s.config.framing_and_keep_alive_from_response_headers(h, v, c, m), max_name: |s| s.config.max_trailer_name, ctl: true);
+marbhttp_body::impl_body_policy!(
+    SecureAllowlistConfig<'_>,
+    SE,
+    |s| &s.config,
+    |s, b, p, nc| scan_trl_opt(b, p, nc, &s.config, s.allowlist),
+    |s, b, p, eol, nc| validate_secure_trailer_with_eol(b, p, eol, nc, &s.config, s.allowlist),
+    |s, n| match s.allowlist {
+        Some(a) => secure_trailer_name_fast_with_allow(n, a),
+        None => secure_trailer_name_fast_no_allow(n),
+    },
+    |s, h, v| s.config.framing_keep_alive_and_expect_from_request_headers(h, v),
+    |s, h, v, c, m| s.config.framing_and_keep_alive_from_response_headers(h, v, c, m),
+    max_name: |s| s.config.max_trailer_name,
+    ctl: true
+);
 const OUTBOUND_MAX_TRAILERS_MASK: u32 = 0x3FFF_FFFF;
 const OUTBOUND_FLAG_STRICT_US: u32 = 1 << 31;
 const OUTBOUND_FLAG_HAS_ALLOWLIST: u32 = 1 << 30;
@@ -686,7 +720,9 @@ const _: () = assert!(core::mem::size_of::<ResumableTrailerEncoder<'_, SecureAll
 const _: () = assert!(core::mem::size_of::<marbhttp_body::ChunkedEncoder<SC>>() <= 96);
 const _: () = assert!(core::mem::size_of::<marbhttp_body::BodyEncoder<SC>>() <= 96);
 const _: () = assert!(core::mem::size_of::<ResumableTrailerEncoder<'_, SC>>() <= 192);
-#[doc = "Owned-allowlist compatibility outbound trailer security policy enforcing RFC 9110 §6.5.1 forbidden checks and an optional owned O(1) [`TrailerAllowlist`] (up to [`MAX_CUSTOM_ALLOWLIST`] custom names). For minimal stack footprint on hot paths, prefer [`SecureBodyConfig`] or [`SecureAllowlistEncodePolicy`] constructors."]
+/// Owned-allowlist compatibility outbound trailer security policy enforcing RFC 9110 §6.5.1 forbidden checks and an optional owned O(1) [`TrailerAllowlist`] (up to [`MAX_CUSTOM_ALLOWLIST`] custom names).
+///
+/// For minimal stack footprint on hot paths, prefer [`SecureBodyConfig`] or [`SecureAllowlistEncodePolicy`] constructors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SecureEncodePolicy {
     limits: OutboundTrailerLimits,
@@ -1229,7 +1265,8 @@ impl SecureDecompressionConfig {
         bcodec::CodecReader::new(reader, self.wrap(codec))
     }
     #[cfg(feature = "alloc")]
-    #[doc = "Parses `content_encoding` and builds a decompression-bomb-guarded [`marbhttp_body::codec::ContentEncodingDecoder`] enforcing `self.allowed_encodings`, `self.max_encoding_depth`, `self.max_gzip_header_bytes`, `self.max_zstd_window_bytes`, `self.max_brotli_window_bytes`, and `self.inner` across both individual layers and the full stacked chain."]
+    /// Parses `content_encoding` and builds a decompression-bomb-guarded [`marbhttp_body::codec::ContentEncodingDecoder`] enforcing `self.allowed_encodings`,
+    /// `self.max_encoding_depth`, `self.max_gzip_header_bytes`, `self.max_zstd_window_bytes`, `self.max_brotli_window_bytes`, and `self.inner` across both individual layers and the full stacked chain.
     #[inline]
     pub fn decoder_for_encoding(self, content_encoding: &[u8]) -> Result<bcodec::BoundedDecoder<bcodec::ContentEncodingDecoder>, bcodec::CodecError> {
         Ok(self.wrap(bcodec::ContentEncodingDecoder::from_header_outer_guarded_with_policy(
