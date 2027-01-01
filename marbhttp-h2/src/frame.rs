@@ -86,11 +86,24 @@ doc_struct_enum! {
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub enum Frame<'a> {
         Data => "`DATA` frame (`0x0`)." { stream_id: u32 => "Non-zero stream ID.", end_stream: bool => "`END_STREAM` flag.", data: &'a [u8] => "Application payload (unpadded).", pad_len: u8 => "Padding length (0 when unpadded).", }
-        Headers => "`HEADERS` frame (`0x1`)." { stream_id: u32 => "Non-zero stream ID.", end_stream: bool => "`END_STREAM` flag.", end_headers: bool => "`END_HEADERS` flag.", priority: Option<PrioritySpec> => "Optional priority spec.", header_block: &'a [u8] => "HPACK field block fragment.", pad_len: u8 => "Padding length (0 when unpadded).", }
+        Headers => "`HEADERS` frame (`0x1`)." {
+            stream_id: u32 => "Non-zero stream ID.",
+            end_stream: bool => "`END_STREAM` flag.",
+            end_headers: bool => "`END_HEADERS` flag.",
+            priority: Option<PrioritySpec> => "Optional priority spec.",
+            header_block: &'a [u8] => "HPACK field block fragment.",
+            pad_len: u8 => "Padding length (0 when unpadded).",
+        }
         Priority => "`PRIORITY` frame (`0x2`)." { stream_id: u32 => "Non-zero stream ID.", priority: PrioritySpec => "Priority spec.", }
         RstStream => "`RST_STREAM` frame (`0x3`)." { stream_id: u32 => "Non-zero stream ID.", error_code: ErrorCode => "Termination error code.", }
         Settings => "`SETTINGS` frame (`0x4`)." { ack: bool => "`ACK` flag.", payload: &'a [u8] => "Raw payload bytes.", }
-        PushPromise => "`PUSH_PROMISE` frame (`0x5`)." { stream_id: u32 => "Non-zero associated stream ID.", end_headers: bool => "`END_HEADERS` flag.", promised_stream_id: u32 => "Non-zero even promised stream ID.", header_block: &'a [u8] => "HPACK field block fragment.", pad_len: u8 => "Padding length (0 when unpadded).", }
+        PushPromise => "`PUSH_PROMISE` frame (`0x5`)." {
+            stream_id: u32 => "Non-zero associated stream ID.",
+            end_headers: bool => "`END_HEADERS` flag.",
+            promised_stream_id: u32 => "Non-zero even promised stream ID.",
+            header_block: &'a [u8] => "HPACK field block fragment.",
+            pad_len: u8 => "Padding length (0 when unpadded).",
+        }
         Ping => "`PING` frame (`0x6`)." { ack: bool => "`ACK` flag.", opaque_data: [u8; 8] => "8-byte opaque payload.", }
         GoAway => "`GOAWAY` frame (`0x7`)." { last_stream_id: u32 => "Highest stream ID sender might have processed.", error_code: ErrorCode => "Shutdown error code.", debug_data: &'a [u8] => "Optional opaque debug data.", }
         WindowUpdate => "`WINDOW_UPDATE` frame (`0x8`)." { increment: u32 => "Non-zero 31-bit increment (`1..=2^31 - 1`).", stream_id: u32 => "Stream ID (`0` for connection).", }

@@ -189,7 +189,8 @@ impl H2Connection {
         #[inline] is_drained(&self) -> bool => { let ga = self.effective_local_goaway_encoded(); ga != GOAWAY_NONE && (ga - 1) < STREAM_ID_MASK && self.active_stream_count() == 0 }, "Returns `true` when a final `GOAWAY` has been sent and all active streams have drained.";
         #[inline] last_rtt_us(&self) -> Option<u64> => self.timers().and_then(|t| t.bdp.last_rtt_us), "Returns the most recent PING-RTT sample in microseconds recorded by [`Self::on_bdp_ping_ack`].";
         #[inline] smoothed_rtt_us(&self) -> Option<u64> => self.timers().and_then(|t| t.bdp.srtt_us), "Returns the EWMA smoothed PING-RTT in microseconds (α = 1/8) recorded by [`Self::on_bdp_ping_ack`].";
-        #[inline] stream_recv_window_target(&self, stream_id: u32) -> Option<u32> => { self.streams.get(stream_id)?; Some(self.cold.as_deref().and_then(|c| c.stream_recv_windows.get(stream_id as u64).map(|w| w.target)).unwrap_or_else(|| self.active_initial_window_size())) }, "Returns the active receive-window target for `stream_id` (per-stream override if set, otherwise active `SETTINGS_INITIAL_WINDOW_SIZE`), or `None` if not active.";
+        #[inline] stream_recv_window_target(&self, stream_id: u32) -> Option<u32> => { self.streams.get(stream_id)?; Some(self.cold.as_deref().and_then(|c| c.stream_recv_windows.get(stream_id as u64).map(|w| w.target)).unwrap_or_else(|| self.active_initial_window_size())) },
+            "Returns the active receive-window target for `stream_id` (per-stream override if set, otherwise active `SETTINGS_INITIAL_WINDOW_SIZE`), or `None` if not active.";
     }
     #[inline(always)]
     fn keep_alive_probing_enabled(&self) -> bool {

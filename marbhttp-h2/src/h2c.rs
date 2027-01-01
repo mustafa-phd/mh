@@ -39,7 +39,12 @@ pub const H2C_UPGRADE_RESPONSE: &[u8; 71] = b"HTTP/1.1 101 Switching Protocols\r
 doc_enum! {
     /// Result of inspecting the leading bytes of a cleartext TCP connection.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum CleartextProtocol { H2cPriorKnowledge => "Complete 24-byte HTTP/2 client connection preface (`h2c` prior knowledge)."; Http1 => "Leading bytes represent an HTTP/1.x request."; Incomplete => "Input is too short to distinguish `h2c` prior knowledge from HTTP/1.x."; Invalid => "Input is neither a valid HTTP/2 preface nor a valid HTTP/1.x request start."; }
+    pub enum CleartextProtocol {
+        H2cPriorKnowledge => "Complete 24-byte HTTP/2 client connection preface (`h2c` prior knowledge).";
+        Http1 => "Leading bytes represent an HTTP/1.x request.";
+        Incomplete => "Input is too short to distinguish `h2c` prior knowledge from HTTP/1.x.";
+        Invalid => "Input is neither a valid HTTP/2 preface nor a valid HTTP/1.x request start.";
+    }
 }
 
 const MAX_DETECT_METHOD_LEN: usize = 32;
