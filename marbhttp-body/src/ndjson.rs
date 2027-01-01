@@ -38,7 +38,6 @@ define_config_builders!(#[doc = "Limits and framing options for streaming NDJSON
 });
 impl NdjsonConfig {
     #[doc = "Creates a default configuration for RFC 7464 JSON Text Sequences (`application/json-seq`)."]
-    #[inline(always)]
     pub const fn json_seq() -> Self {
         Self::new().with_format(NdjsonFormat::JsonSeq)
     }
@@ -58,12 +57,10 @@ const LINE_SAW_RS: u8 = 2;
 const LINE_SAW_BOM: u8 = 4;
 const SWAR_HI: u64 = 0x8080_8080_8080_8080;
 
-#[inline(always)]
 fn word_delim_mask<const CHECK_CR: bool, const CHECK_RS: bool>(w: u64) -> u64 {
     word_has_mask(w, b'\n') | if CHECK_CR { word_has_mask(w, b'\r') } else { 0 } | if CHECK_RS { word_has_mask(w, RS) } else { 0 }
 }
 
-#[inline(always)]
 fn swar_hit_pos<const TRACK_ASCII: bool>(base: usize, w: u64, m: u64, hi_acc: u64) -> (Option<usize>, bool) {
     let rel = (m.trailing_zeros() >> 3) as usize;
     let non_ascii = if TRACK_ASCII {
@@ -75,7 +72,6 @@ fn swar_hit_pos<const TRACK_ASCII: bool>(base: usize, w: u64, m: u64, hi_acc: u6
     (Some(base + rel), non_ascii)
 }
 
-#[inline]
 fn scan_delim_chunks<'a, const N: usize, const TRACK_ASCII: bool>(
     bytes: &'a [u8], mut delim_mask: impl FnMut(&[u8; N]) -> u32, mut hi_mask: impl FnMut(&[u8; N]) -> u32, i: &mut usize, hi_acc: &mut u64,
 ) -> Result<(usize, bool), &'a [u8]> {
@@ -101,7 +97,6 @@ fn scan_delim_chunks<'a, const N: usize, const TRACK_ASCII: bool>(
     Err(rem)
 }
 
-#[inline]
 fn scan_delim_fused<const CHECK_CR: bool, const CHECK_RS: bool, const TRACK_ASCII: bool>(bytes: &[u8]) -> (Option<usize>, bool) {
     let (mut i, mut hi_acc) = (0usize, 0u64);
     let rem = match if CHECK_CR && CHECK_RS {
@@ -138,7 +133,6 @@ fn scan_delim_fused<const CHECK_CR: bool, const CHECK_RS: bool, const TRACK_ASCI
     (None, TRACK_ASCII && (((hi_acc & SWAR_HI) != 0) || ((hi_tail & 0x80) != 0)))
 }
 
-#[inline]
 fn scan_line_fused<const CHECK_RS: bool, const TRACK_ASCII: bool>(bytes: &[u8]) -> (Option<usize>, bool, bool) {
     let (hit, mut non_ascii) = scan_delim_fused::<false, CHECK_RS, TRACK_ASCII>(bytes);
     let Some(pos) = hit else {
@@ -152,14 +146,12 @@ fn scan_line_fused<const CHECK_RS: bool, const TRACK_ASCII: bool>(bytes: &[u8]) 
     (lf_rel.map(|rel| pos + 1 + rel), non_ascii, true)
 }
 
-#[inline]
 fn scan_outbound_fused<const CHECK_RS: bool, const TRACK_ASCII: bool>(bytes: &[u8]) -> (bool, bool) {
     let (hit, non_ascii) = scan_delim_fused::<true, CHECK_RS, TRACK_ASCII>(bytes);
     (hit.is_some(), non_ascii)
 }
 
 impl From<SinkOverflow> for NE {
-    #[inline(always)]
     fn from(_: SinkOverflow) -> Self {
         Self::SinkOverflow
     }
@@ -184,27 +176,22 @@ pub struct NdjsonDecoder {
 }
 impl NdjsonDecoder {
     #[doc = "Creates a new streaming NDJSON / JSON-seq decoder enforcing `config`."]
-    #[inline(always)]
     pub const fn new(config: NdjsonConfig) -> Self {
         Self { state: NdState::Start, latched_err: 0, line_flags: 0, scanned: 0, record_count: 0, total_bytes: 0, config }
     }
     #[doc = "Resets the decoder for reuse while preserving configuration."]
-    #[inline]
     pub fn reset(&mut self) {
         *self = Self::new(self.config);
     }
     #[doc = "Returns a copy of the decoder's configuration."]
-    #[inline(always)]
     pub const fn config(&self) -> NdjsonConfig {
         self.config
     }
     #[doc = "Returns the number of records emitted so far."]
-    #[inline(always)]
     pub const fn record_count(&self) -> usize {
         self.record_count
     }
     #[doc = "Returns cumulative wire bytes consumed so far."]
-    #[inline(always)]
     pub const fn total_bytes(&self) -> u64 {
         self.total_bytes
     }
@@ -219,7 +206,6 @@ impl NdjsonDecoder {
     fn latched(&self) -> NE {
         NE::_from_u8(self.latched_err).unwrap_or(NE::InvalidRecord)
     }
-    #[inline]
     fn check_record_valid(&self, data: &[u8], non_ascii: bool) -> Result<(), NE> {
         if data.len() > self.config.max_record_bytes {
             return Err(NE::RecordTooLarge);
@@ -230,7 +216,6 @@ impl NdjsonDecoder {
         }
         Ok(())
     }
-    #[inline(always)]
     fn add_stream_bytes(&mut self, cur: u64, delta: u64) -> Result<u64, NE> {
         let next = cur.saturating_add(delta);
         if next > self.config.max_stream_bytes {
@@ -239,11 +224,8 @@ impl NdjsonDecoder {
             Ok(next)
         }
     }
-    #[inline]
     fn step_with_sink<'a>(&mut self, buf: &'a [u8], on_record: impl FnMut(&'a [u8]) -> Result<(), SinkOverflow>) -> Result<NS<'a>, NE> {
-        if matches!(self.state, NdState::Errored) {
-            return Err(self.latched());
-        }
+        bail_if!(matches!(self.state, NdState::Errored), self.latched());
         let (mut pos, mut pending_total, mut cur_state, mut cur_flags, mut cur_scanned) = (0usize, self.total_bytes, self.state, self.line_flags, self.scanned);
         if matches!(cur_state, NdState::Start) {
             match crate::check_utf8_bom(buf) {
@@ -265,9 +247,7 @@ impl NdjsonDecoder {
             if cur_scanned > rem.len() {
                 (cur_scanned, cur_flags) = (0, 0);
             }
-            if is_seq && rem[0] != RS {
-                return Err(self.fail(NE::MissingRecordSeparator));
-            }
+            bail_if!(is_seq && rem[0] != RS, self.fail(NE::MissingRecordSeparator));
             let scan_start = if is_seq { cur_scanned.max(1) } else { cur_scanned };
             let scan_end = rem.len().min(max_raw.saturating_add(1));
             let (lf_opt, chunk_non_ascii, chunk_saw_rs) = if scan_start < scan_end {
@@ -284,9 +264,7 @@ impl NdjsonDecoder {
             let saw_rs = (cur_flags & LINE_SAW_RS) != 0 || chunk_saw_rs;
             let had_bom = (cur_flags & LINE_SAW_BOM) != 0;
             let Some(rel) = lf_opt else {
-                if rem.len() > max_raw {
-                    return Err(self.fail(NE::RecordTooLarge));
-                }
+                bail_if!(rem.len() > max_raw, self.fail(NE::RecordTooLarge));
                 self.add_stream_bytes(pending_total, rem.len() as u64)?;
                 (self.state, self.total_bytes, self.scanned) = (cur_state, pending_total, rem.len());
                 self.line_flags = (u8::from(non_ascii) * LINE_NON_ASCII) | (u8::from(saw_rs) * LINE_SAW_RS) | (u8::from(had_bom) * LINE_SAW_BOM);
@@ -297,9 +275,7 @@ impl NdjsonDecoder {
             pending_total = self.add_stream_bytes(pending_total, (lf + 1) as u64)?;
             pos += lf + 1;
             let payload = if is_seq {
-                if saw_rs {
-                    return Err(self.fail(NE::InvalidRecord));
-                }
+                bail_if!(saw_rs, self.fail(NE::InvalidRecord));
                 &rem[1..lf]
             } else {
                 let line = if lf > 0 && rem[lf - 1] == b'\r' { &rem[..lf - 1] } else { &rem[..lf] };
@@ -312,14 +288,11 @@ impl NdjsonDecoder {
             return Ok(NS::Record { data: payload, consumed: pos });
         }
     }
-    #[inline]
     fn commit_record<'a>(&mut self, cur_state: NdState, next_total: u64, payload: &'a [u8], non_ascii: bool, on_record: impl FnOnce(&'a [u8]) -> Result<(), SinkOverflow>) -> Result<(), NE> {
         if let Err(e) = self.check_record_valid(payload, non_ascii) {
             return Err(self.fail(e));
         }
-        if on_record(payload).is_err() {
-            return Err(NE::SinkOverflow);
-        }
+        bail_if!(on_record(payload).is_err(), NE::SinkOverflow);
         (self.state, self.total_bytes, self.line_flags, self.scanned) = (cur_state, next_total, 0, 0);
         self.record_count += 1;
         Ok(())
@@ -328,11 +301,8 @@ impl NdjsonDecoder {
     pub fn step<'a>(&mut self, buf: &'a [u8]) -> Result<NS<'a>, NE> {
         self.step_with_sink(buf, |_| Ok(()))
     }
-    #[inline]
     fn finish_eof_with_sink<'a>(&mut self, mut rem: &'a [u8], on_record: impl FnOnce(&'a [u8]) -> Result<(), SinkOverflow>) -> Result<Option<&'a [u8]>, NE> {
-        if matches!(self.state, NdState::Errored) {
-            return Err(self.latched());
-        }
+        bail_if!(matches!(self.state, NdState::Errored), self.latched());
         let (mut pending_total, mut had_bom, mut cur_state) = (self.total_bytes, (self.line_flags & LINE_SAW_BOM) != 0, self.state);
         if matches!(cur_state, NdState::Start) {
             if rem.is_empty() {
@@ -352,9 +322,7 @@ impl NdjsonDecoder {
         }
         let next_total = self.add_stream_bytes(pending_total, rem.len() as u64)?;
         let (has_lf, non_ascii) = if self.config.require_utf8 { scan_delim_fused::<false, false, true>(rem) } else { scan_delim_fused::<false, false, false>(rem) };
-        if has_lf.is_some() {
-            return Err(self.fail(NE::InvalidRecord));
-        }
+        bail_if!(has_lf.is_some(), self.fail(NE::InvalidRecord));
         let line = rem.strip_suffix(b"\r").unwrap_or(rem);
         if line.is_empty() && self.config.skip_empty_lines && !had_bom {
             (self.state, self.total_bytes, self.line_flags, self.scanned) = (cur_state, next_total, 0, 0);
@@ -380,13 +348,11 @@ pub trait NdjsonStreamEncoder {
     fn write_record<S: ByteSink + ?Sized>(&mut self, record: &[u8], out: &mut S) -> Result<usize, NE>;
     #[cfg(feature = "std")]
     #[doc = "Atomically validates and writes one framed record directly to `writer` using vectored [`std::io::IoSlice`] I/O when supported."]
-    #[inline]
     fn write_record_vectored<W: std::io::Write>(&mut self, record: &[u8], writer: &mut W, scratch: &mut std::vec::Vec<u8>) -> Result<usize, NdjsonWriteError> {
         crate::io::run_vec_flush_sink(writer, scratch, |s| self.write_record(record, s))
     }
     #[cfg(feature = "std")]
     #[doc = "Validates and writes a slice of framed records directly to `writer`, coalescing [`std::io::IoSlice`] batches when supported."]
-    #[inline]
     fn write_records_vectored<W: std::io::Write>(&mut self, records: &[&[u8]], writer: &mut W, scratch: &mut std::vec::Vec<u8>) -> Result<usize, NdjsonWriteError> {
         let mut total = 0usize;
         for &rec in records {
@@ -400,23 +366,19 @@ pub trait NdjsonEncodePolicy: Copy {
     #[doc = "Returns the encoder's wire format."]
     fn format(&self) -> NdjsonFormat;
     #[doc = "Returns optional DoS/UTF-8 enforcement limits (`None` for unchecked framing)."]
-    #[inline(always)]
     fn limits(&self) -> Option<NdjsonConfig> {
         None
     }
 }
 impl NdjsonEncodePolicy for NdjsonFormat {
-    #[inline(always)]
     fn format(&self) -> NdjsonFormat {
         *self
     }
 }
 impl NdjsonEncodePolicy for NdjsonConfig {
-    #[inline(always)]
     fn format(&self) -> NdjsonFormat {
         self.format
     }
-    #[inline(always)]
     fn limits(&self) -> Option<NdjsonConfig> {
         Some(*self)
     }
@@ -431,61 +393,50 @@ pub struct NdjsonEncoder<P = NdjsonFormat> {
 marbhttp_header_secure::impl_default!(NdjsonEncoder<NdjsonFormat> => Self::ndjson());
 impl NdjsonEncoder<NdjsonFormat> {
     #[doc = "Creates a new NDJSON (`application/x-ndjson`) encoder."]
-    #[inline(always)]
     pub const fn ndjson() -> Self {
         Self::new(NdjsonFormat::Ndjson)
     }
     #[doc = "Creates a new RFC 7464 JSON Text Sequences (`application/json-seq`) encoder."]
-    #[inline(always)]
     pub const fn json_seq() -> Self {
         Self::new(NdjsonFormat::JsonSeq)
     }
 }
 impl<P> NdjsonEncoder<P> {
     #[doc = "Creates a new encoder from `policy` (an [`NdjsonFormat`] or policy config such as `SecureNdjsonConfig`)."]
-    #[inline(always)]
     pub const fn new(policy: P) -> Self {
         Self { policy, records_written: 0, wire_written: 0 }
     }
     #[doc = "Resets counters while preserving format and policy."]
-    #[inline(always)]
     pub fn reset(&mut self) {
         (self.records_written, self.wire_written) = (0, 0);
     }
     #[doc = "Returns the number of records written so far."]
-    #[inline(always)]
     pub const fn records_written(&self) -> usize {
         self.records_written
     }
     #[doc = "Returns total wire bytes written so far."]
-    #[inline(always)]
     pub const fn wire_written(&self) -> u64 {
         self.wire_written
     }
     #[cfg(feature = "std")]
     #[doc = "Wraps this encoder around `writer` as a streaming [`NdjsonWriter`]."]
-    #[inline(always)]
     pub const fn into_writer<W>(self, writer: W) -> NdjsonWriter<W, Self> {
         NdjsonWriter::new(writer, self)
     }
 }
 impl<P: NdjsonEncodePolicy> NdjsonEncoder<P> {
     #[doc = "Returns the encoder's wire format."]
-    #[inline(always)]
     pub fn format(&self) -> NdjsonFormat {
         self.policy.format()
     }
     #[doc = "Returns a copy of the encoder's policy."]
-    #[inline(always)]
     pub const fn policy(&self) -> P {
         self.policy
     }
     #[doc = "Returns a copy of the effective underlying [`NdjsonConfig`] limits."]
-    #[inline(always)]
     pub fn config(&self) -> NdjsonConfig {
         self.policy.limits().unwrap_or_else(|| NdjsonConfig::new().with_format(self.policy.format()))
     }
-    #[inline]
     fn write_framed_record<S: ByteSink + ?Sized>(record: &[u8], is_seq: bool, total: usize, out: &mut S) -> Result<(), NE> {
         out.reserve(total);
         if is_seq {
@@ -500,7 +451,6 @@ impl<P: NdjsonEncodePolicy> NdjsonEncoder<P> {
     fn write_record_fallback<S: ByteSink + ?Sized>(record: &[u8], is_seq: bool, total: usize, out: &mut S) -> Result<usize, NE> {
         write_atomic(out, |out| Self::write_framed_record(record, is_seq, total, out))
     }
-    #[inline]
     fn write_record_raw<S: ByteSink + ?Sized>(&mut self, record: &[u8], is_seq: bool, total: usize, out: &mut S) -> Result<usize, NE> {
         let n = if out.is_unbounded() {
             Self::write_framed_record(record, is_seq, total, out)?;
@@ -521,13 +471,11 @@ impl<P: NdjsonEncodePolicy> NdjsonEncoder<P> {
         (self.records_written, self.wire_written) = (self.records_written + 1, self.wire_written.saturating_add(n as u64));
         Ok(n)
     }
-    #[inline]
     fn validate_outbound_unchecked(record: &[u8], is_seq: bool) -> Result<usize, NE> {
         let (bad, _) = if is_seq { scan_outbound_fused::<true, false>(record) } else { scan_outbound_fused::<false, false>(record) };
         bail_if!(bad, NE::InvalidRecord);
         record.len().checked_add(1 + usize::from(is_seq)).ok_or(NE::SinkOverflow)
     }
-    #[inline]
     fn validate_outbound_checked_at(record: &[u8], cfg: &NdjsonConfig, records_written: usize, wire_written: u64) -> Result<(bool, usize), NE> {
         let is_seq = matches!(cfg.format, NdjsonFormat::JsonSeq);
         bail_if!(record.len() > cfg.max_record_bytes, NE::RecordTooLarge);
@@ -544,12 +492,10 @@ impl<P: NdjsonEncodePolicy> NdjsonEncoder<P> {
         bail_if!(cfg.require_utf8 && non_ascii && core::str::from_utf8(record).is_err(), NE::InvalidUtf8);
         Ok((is_seq, total))
     }
-    #[inline]
     fn validate_outbound_checked(&self, record: &[u8], cfg: &NdjsonConfig) -> Result<(bool, usize), NE> {
         Self::validate_outbound_checked_at(record, cfg, self.records_written, self.wire_written)
     }
     #[doc = "Atomically writes one framed record into `out`, enforcing any configured policy limits and rejecting embedded CR, LF, or (for JSON-seq) RS (`0x1E`) bytes."]
-    #[inline]
     pub fn write_record<S: ByteSink + ?Sized>(&mut self, record: &[u8], out: &mut S) -> Result<usize, NE> {
         match self.policy.limits() {
             Some(cfg) => self.write_record_checked(record, &cfg, out),
@@ -561,31 +507,25 @@ impl<P: NdjsonEncodePolicy> NdjsonEncoder<P> {
         }
     }
     #[doc = "Atomically writes one framed record into `out` while enforcing `cfg`'s DoS limits (`max_record_bytes`, `max_records`, `max_stream_bytes`) and optional UTF-8 validation in a single pass."]
-    #[inline]
     pub fn write_record_checked<S: ByteSink + ?Sized>(&mut self, record: &[u8], cfg: &NdjsonConfig, out: &mut S) -> Result<usize, NE> {
         let (is_seq, total) = self.validate_outbound_checked(record, cfg)?;
         self.write_record_raw(record, is_seq, total, out)
     }
 }
 impl<P: NdjsonEncodePolicy> NdjsonStreamEncoder for NdjsonEncoder<P> {
-    #[inline(always)]
     fn format(&self) -> NdjsonFormat {
         NdjsonEncoder::format(self)
     }
-    #[inline(always)]
     fn records_written(&self) -> usize {
         NdjsonEncoder::records_written(self)
     }
-    #[inline(always)]
     fn wire_written(&self) -> u64 {
         NdjsonEncoder::wire_written(self)
     }
-    #[inline]
     fn write_record<S: ByteSink + ?Sized>(&mut self, record: &[u8], out: &mut S) -> Result<usize, NE> {
         NdjsonEncoder::write_record(self, record, out)
     }
     #[cfg(feature = "std")]
-    #[inline]
     fn write_record_vectored<W: std::io::Write>(&mut self, record: &[u8], writer: &mut W, _scratch: &mut std::vec::Vec<u8>) -> Result<usize, NdjsonWriteError> {
         let (is_seq, total) = match self.policy.limits() {
             Some(cfg) => self.validate_outbound_checked(record, &cfg)?,
@@ -606,7 +546,6 @@ impl<P: NdjsonEncodePolicy> NdjsonStreamEncoder for NdjsonEncoder<P> {
         Ok(total)
     }
     #[cfg(feature = "std")]
-    #[inline]
     fn write_records_vectored<W: std::io::Write>(&mut self, records: &[&[u8]], writer: &mut W, _scratch: &mut std::vec::Vec<u8>) -> Result<usize, NdjsonWriteError> {
         const RS_BYTE: [u8; 1] = [RS];
         let limits = self.policy.limits();
@@ -674,17 +613,14 @@ impl<R, const BUF: usize> NdjsonReader<R, BUF> {
 }
 #[cfg(feature = "std")]
 impl<R: std::io::Read, const BUF: usize> NdjsonReader<R, BUF> {
-    #[inline]
     fn refill(&mut self) -> Result<bool, NdjsonReadError> {
         let cap = self.decoder.config().max_record_bytes.saturating_add(5);
         self.io.refill(cap, NdjsonReadError::Io, || NdjsonReadError::Ndjson(NE::RecordTooLarge))
     }
-    #[inline]
     fn latch(slot: &mut Option<NE>, e: NE) -> NdjsonReadError {
         *slot = Some(e);
         NdjsonReadError::Ndjson(e)
     }
-    #[inline]
     fn copy_into_sink<S: ByteSink + ?Sized>(out: &mut S, data: &[u8]) -> Result<(), SinkOverflow> {
         out.truncate(0);
         if out.try_extend_from_slice(data).is_err() {
@@ -696,7 +632,6 @@ impl<R: std::io::Read, const BUF: usize> NdjsonReader<R, BUF> {
     /// Reads the next record into any [`ByteSink`] `out` (clearing and reusing it), returning `Ok(true)` if a record was read or `Ok(false)` at EOF.
     ///
     /// If `out` overflows, returns `Err(NdjsonReadError::Ndjson(NdjsonError::SinkOverflow))` without advancing the stream or corrupting reader state, allowing retry with a larger sink.
-    #[inline]
     pub fn next_record_into_sink<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<bool, NdjsonReadError> {
         if let Some(e) = self.latched_err {
             return Err(NdjsonReadError::Ndjson(e));
@@ -739,7 +674,6 @@ impl<R: std::io::Read, const BUF: usize> NdjsonReader<R, BUF> {
         }
     }
     #[doc = "Reads the next record into `out` (clearing and reusing its buffer), returning `Ok(true)` if a record was read or `Ok(false)` at EOF."]
-    #[inline]
     pub fn next_record_into(&mut self, out: &mut alloc::vec::Vec<u8>) -> Result<bool, NdjsonReadError> {
         self.next_record_into_sink(out)
     }
@@ -752,7 +686,6 @@ impl<R: std::io::Read, const BUF: usize> NdjsonReader<R, BUF> {
 #[cfg(feature = "std")]
 impl<R: std::io::Read, const BUF: usize> core::iter::Iterator for NdjsonReader<R, BUF> {
     type Item = Result<alloc::vec::Vec<u8>, NdjsonReadError>;
-    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         self.next_record().transpose()
     }
@@ -771,29 +704,24 @@ impl<W, E> NdjsonWriter<W, E> {
 #[cfg(feature = "std")]
 impl<W: std::io::Write, E: NdjsonStreamEncoder> NdjsonWriter<W, E> {
     #[doc = "Encodes and writes one framed record to the underlying writer using zero-copy vectored [`std::io::IoSlice`] I/O, returning wire bytes written."]
-    #[inline]
     pub fn write_record(&mut self, record: &[u8]) -> Result<usize, NdjsonWriteError> {
         let (w, scratch) = self.io.parts_mut();
         self.encoder.write_record_vectored(record, w, scratch)
     }
     #[doc = "Encodes and writes a slice of framed records to the underlying writer using coalesced zero-copy vectored [`std::io::IoSlice`] I/O, returning total wire bytes written."]
-    #[inline]
     pub fn write_records_vectored(&mut self, records: &[&[u8]]) -> Result<usize, NdjsonWriteError> {
         let (w, scratch) = self.io.parts_mut();
         self.encoder.write_records_vectored(records, w, scratch)
     }
     #[doc = "Flushes the underlying writer."]
-    #[inline]
     pub fn flush(&mut self) -> Result<(), NdjsonWriteError> {
         self.io.flush()
     }
     #[doc = "Returns the number of records written so far."]
-    #[inline(always)]
     pub fn records_written(&self) -> usize {
         self.encoder.records_written()
     }
     #[doc = "Returns total wire bytes written so far."]
-    #[inline(always)]
     pub fn wire_written(&self) -> u64 {
         self.encoder.wire_written()
     }
