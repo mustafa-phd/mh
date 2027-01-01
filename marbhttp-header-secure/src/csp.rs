@@ -759,8 +759,12 @@ impl<'s, S: ByteSink + ?Sized> CspBuilder<'s, S> {
     }
 }
 /// Canonical `helmet`-compatible strict default CSP policy wire value.
-pub const DEFAULT_STRICT_POLICY: &[u8] =
-    b"default-src 'self'; base-uri 'self'; font-src 'self' https: data:; form-action 'self'; frame-ancestors 'self'; img-src 'self' data:; object-src 'none'; script-src 'self'; script-src-attr 'none'; style-src 'self' https:; upgrade-insecure-requests";
+pub const DEFAULT_STRICT_POLICY: &[u8] = concat!(
+    "default-src 'self'; base-uri 'self'; font-src 'self' https: data:; form-action 'self'; ",
+    "frame-ancestors 'self'; img-src 'self' data:; object-src 'none'; script-src 'self'; ",
+    "script-src-attr 'none'; style-src 'self' https:; upgrade-insecure-requests"
+)
+.as_bytes();
 /// Transactionally writes the `helmet`-compatible strict default CSP baseline policy into `out`.
 #[inline]
 pub fn encode_default_policy<S: ByteSink + ?Sized>(out: &mut S) -> Result<usize, CspError> {

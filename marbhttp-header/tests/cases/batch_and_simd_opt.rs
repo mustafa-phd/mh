@@ -233,7 +233,7 @@ fn uri_origin_and_abs_http_boundaries_and_ports() {
 }
 
 #[test]
-fn wave112_pipelined_batch_with_offsets_plain_and_secure() {
+fn pipelined_batch_with_offsets_plain_and_secure() {
     use crate::tiers::with_all_tiers;
     use marbhttp_header::span::{self, Request, Response, SecureConfig};
 
@@ -254,6 +254,12 @@ fn wave112_pipelined_batch_with_offsets_plain_and_secure() {
     resp_wire.extend_from_slice(resp_part);
 
     let cfg = SecureConfig::default();
+    for raw in [req0.as_slice(), req1.as_slice(), req_part.as_slice()] {
+        let _ = crate::tiers::assert_req_simd_vs_scalar::<64>("batch_req_scalar", raw);
+    }
+    for raw in [resp0.as_slice(), resp1.as_slice(), resp_part.as_slice()] {
+        let _ = crate::tiers::assert_resp_simd_vs_scalar::<64>("batch_resp_scalar", raw);
+    }
     with_all_tiers("pipelined_batch_with_offsets", || {
         let mut reqs = [Request::default(), Request::default(), Request::default()];
         let mut roffs = [0usize; 3];
@@ -284,7 +290,7 @@ fn wave112_pipelined_batch_with_offsets_plain_and_secure() {
 }
 
 #[test]
-fn wave112_lazy_batch_41b_boundary_and_offsets() {
+fn lazy_batch_41b_boundary_and_offsets() {
     use crate::tiers::with_all_tiers;
     use marbhttp_header::lazy::{self, LazyHead};
 
@@ -305,6 +311,9 @@ fn wave112_lazy_batch_41b_boundary_and_offsets() {
     let complete_len = wire.len();
     wire.extend_from_slice(f_partial);
 
+    for raw in [f_under36.as_slice(), f_36.as_slice(), f_41.as_slice(), f_over64.as_slice(), f_partial.as_slice()] {
+        let _ = crate::tiers::assert_req_simd_vs_scalar::<64>("lazy_batch_item_scalar", raw);
+    }
     with_all_tiers("lazy_batch_41b_boundary", || {
         let mut heads = [LazyHead::default(); 6];
         let mut offs = [0usize; 6];
@@ -316,7 +325,7 @@ fn wave112_lazy_batch_41b_boundary_and_offsets() {
 }
 
 #[test]
-fn wave113_accept_negotiate_64_slot_and_overflow_fallback() {
+fn accept_negotiate_64_slot_and_overflow_fallback() {
     use marbhttp_header::media::Accept;
 
     let offered64: Vec<String> = (0..64).map(|i| format!("application/vnd.t{i:02}+json; v=\"{i}\"")).collect();

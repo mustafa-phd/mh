@@ -2,7 +2,7 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use suc
-from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists, with_powers
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next, has_some
 from Rattle.http3_quic_contracts.crate.needs use
     validate_goaway_sequence-returns-clause-exact-goal,
@@ -10,6 +10,7 @@ from Rattle.http3_quic_contracts.crate.needs use
     validate_goaway_sequence-returns-clause-rejected_witness-goal
 from Rattle.http3_quic_contracts.specs use is_monotone_noninc_from
 from RattleGenerated.Prelude use List, Some, drop, false, length, true, ℕ, ◌<◌, ◌>◌, ◌≡◌, ◌≤◌
+from native.Bits use bit_laws, digit_laws
 from native.List use elements, get_elem?, lengths
 
 pub monotone_step_ok :
@@ -37,7 +38,7 @@ pub monotone_done :
 monotone_done xs i prev hge = grind (lengths, hge)
 
 pub ruleset default_tactic = (
-    auto, with_elements, with_lists, elements, lengths, at_bound, drop_next, has_some,
+    auto, with_elements, with_lists, with_powers, bit_laws, digit_laws, elements, lengths, at_bound, drop_next, has_some,
     monotone_step_ok, monotone_step_fail, monotone_done
 )
 

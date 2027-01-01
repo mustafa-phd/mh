@@ -9,6 +9,7 @@ from Rattle.http1_framing_contracts.crate.needs use
     all_content_lengths_equal-returns-clause-exact-goal
 from Rattle.http1_framing_contracts.specs use all_eq_to
 from RattleGenerated.Prelude use List, Some, drop, false, length, ℕ, ◌<◌, ◌≡◌, ◌≢◌
+from native.Bits use bit_laws, digit_laws
 from native.List use elements, get_elem?, lengths
 
 pub all_eq_step_ok :
@@ -27,7 +28,7 @@ pub all_eq_step_bad :
 all_eq_step_bad xs i v x hlt hget hne = grind (drop_next xs i x hget, hne)
 
 pub ruleset default_tactic = (
-    auto, with_elements, with_lists, elements, lengths, at_bound, drop_next, has_some,
+    auto, with_elements, with_lists, bit_laws, digit_laws, elements, lengths, at_bound, drop_next, has_some,
     all_eq_step_ok, all_eq_step_bad
 )
 

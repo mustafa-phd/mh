@@ -217,6 +217,47 @@ fn no_std_form_sse_ndjson_multipart_and_transcode_accessors() {
     }
 }
 
+#[test]
+fn no_std_unencoded_digest_framing_and_trailer_policy_apis() {
+    use marbhttp_body::digest::{negotiate_want_unencoded_digest, negotiate_want_unencoded_digests, DigestAlgorithm, DigestHeaderKind};
+    use marbhttp_body::{decide_framing, decide_response_framing, BodyError, EncodeError};
+    use marbhttp_header_secure::digest::WantUnencodedDigest;
+
+    assert_eq!(DigestHeaderKind::UnencodedDigest.header_name(), b"Unencoded-Digest");
+    assert_eq!(DigestHeaderKind::UnencodedDigest.lowercase_name(), b"unencoded-digest");
+    let want = WantUnencodedDigest::parse(b"sha-256=3, sha-512=9").unwrap();
+    assert_eq!(negotiate_want_unencoded_digest(&want), Some(DigestAlgorithm::Sha512));
+    assert_eq!(negotiate_want_unencoded_digests(&want), DigestAlgorithms::both());
+    let want_zero = WantUnencodedDigest::parse(b"sha-256=0").unwrap();
+    assert_eq!(negotiate_want_unencoded_digest(&want_zero), None);
+    assert!(negotiate_want_unencoded_digests(&want_zero).is_empty());
+
+    // decide_framing & decide_response_framing
+    assert_eq!(decide_framing::<BodyError>(Some(10), false, Framing::NoBody), Ok(Framing::ContentLength(10)));
+    assert_eq!(decide_framing::<BodyError>(None, true, Framing::NoBody), Ok(Framing::Chunked));
+    assert_eq!(decide_framing::<BodyError>(Some(10), true, Framing::NoBody), Err(BodyError::FramingConflict));
+    assert_eq!(decide_response_framing::<BodyError>(None, false, 204, RequestMethod::Other), Ok(Framing::NoBody));
+    assert_eq!(decide_response_framing::<BodyError>(Some(10), false, 204, RequestMethod::Other), Err(BodyError::FramingConflict));
+    assert_eq!(decide_response_framing::<BodyError>(Some(10), false, 200, RequestMethod::Head), Ok(Framing::NoBody));
+    assert_eq!(decide_response_framing::<BodyError>(None, false, 200, RequestMethod::Other), Ok(Framing::CloseDelimited));
+
+    // ChunkedEncoder::finish_with_trailers_with_policy + BodyEncoder::finish_with_trailers_with_policy
+    let mut ce = ChunkedEncoder::with_policy(());
+    let mut buf2 = [0u8; 64];
+    let mut sink2 = marbhttp_header_secure::SliceSink::new(&mut buf2);
+    let n2 =
+        ce.finish_with_trailers_with_policy([(b"x-ok".as_slice(), b"2".as_slice())], &mut sink2, |_pol, _cnt, _tot, name, _val, _end| if name == b"x-ok" { Ok(()) } else { Err(EncodeError::InvalidTrailerName) }).unwrap();
+    assert_eq!(&buf2[..n2], b"0\r\nx-ok: 2\r\n\r\n");
+
+    let mut be = BodyEncoder::with_policy(Framing::Chunked, ());
+    let mut buf3 = [0u8; 64];
+    let mut sink3 = marbhttp_header_secure::SliceSink::new(&mut buf3);
+    let err = be
+        .finish_with_trailers_with_policy([(b"x-denied".as_slice(), b"3".as_slice())], &mut sink3, |_pol, _cnt, _tot, name, _val, _end| if name == b"x-ok" { Ok(()) } else { Err(EncodeError::InvalidTrailerName) })
+        .unwrap_err();
+    assert_eq!(err, EncodeError::InvalidTrailerName);
+}
+
 #[cfg(feature = "alloc")]
 mod alloc_coverage {
     extern crate alloc;
@@ -232,8 +273,8 @@ mod alloc_coverage {
     use marbhttp_body::digest::{BodyDigestHasher, DigestAlgorithms, DigestHeaderKind};
     use marbhttp_body::multipart::{BodyMultipart, MultipartBodyBuilder, MultipartConfig, MultipartDecoder};
 
-    use crate::body_drain::drain_body_data;
-    use crate::codec_driver::{codec_all, run_codec_chunked};
+    use crate::common::codec::drain_body_data;
+    use crate::common::codec::{codec_all, run_codec_chunked};
 
     /// Exercises `oneshot_lz77_scan_chunked` thoroughly across:
     /// 1. Exact u16 window boundary lengths (65_533..=65_538),
@@ -465,6 +506,107 @@ mod alloc_coverage {
             }
         }
         assert_eq!(codec_all(ZstdDecoder::new(), &tb_bytes).unwrap(), plain);
+    }
+
+    #[test]
+    fn alloc_fallible_codec_and_transcode_bodies_unencoded_digest_and_outer_guarded() {
+        use marbhttp_body::codec::{AllowedEncodings, CodecBodyError, FallibleCodecBody, FallibleTranscodeBody};
+        use marbhttp_body::digest::DigestBody;
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct CustomErr(u8);
+        impl core::fmt::Display for CustomErr {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                write!(f, "custom-err-{}", self.0)
+            }
+        }
+        impl core::error::Error for CustomErr {}
+
+        struct FailBody {
+            data: Option<&'static [u8]>,
+            err: Option<CustomErr>,
+        }
+        impl Body for FailBody {
+            type Data = &'static [u8];
+            type Trailers = ();
+            type Error = CustomErr;
+            fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
+                if let Some(d) = self.data.take() {
+                    return Ok(Some(BodyFrame::Data(d)));
+                }
+                if let Some(e) = self.err.take() {
+                    return Err(e);
+                }
+                Ok(None)
+            }
+            fn is_end_stream(&self) -> bool {
+                self.data.is_none() && self.err.is_none()
+            }
+        }
+
+        // 1. CodecBodyError accessors + Display + Error::source.
+        let inner_e: CodecBodyError<CustomErr> = CodecBodyError::Inner(CustomErr(7));
+        assert!(inner_e.is_inner() && !inner_e.is_codec());
+        assert_eq!(inner_e.inner_err(), Some(&CustomErr(7)));
+        assert_eq!(inner_e.codec_err(), None);
+        assert_eq!(inner_e.into_inner_err(), Some(CustomErr(7)));
+        assert_eq!(inner_e.into_codec_err(), None);
+        assert!(core::error::Error::source(&inner_e).is_some());
+
+        let codec_e: CodecBodyError<CustomErr> = CodecBodyError::Codec(CodecError::InvalidData);
+        assert!(codec_e.is_codec() && !codec_e.is_inner());
+        assert_eq!(codec_e.inner_err(), None);
+        assert_eq!(codec_e.codec_err(), Some(CodecError::InvalidData));
+        assert_eq!(codec_e.into_inner_err(), None);
+        assert_eq!(codec_e.into_codec_err(), Some(CodecError::InvalidData));
+        assert!(core::error::Error::source(&codec_e).is_some());
+
+        // 2. CodecBody::{into_fallible, next_frame_fallible, next_frame_into_fallible}
+        let mut fcb: FallibleCodecBody<_, _, 64> = CodecBody::new(FailBody { data: Some(b"ok"), err: Some(CustomErr(3)) }, marbhttp_body::codec::IdentityCodec::new()).into_fallible();
+        assert!(!fcb.is_end_stream());
+        assert!(matches!(fcb.next_frame().unwrap(), Some(BodyFrame::Data(v)) if v == b"ok"));
+        assert_eq!(fcb.next_frame(), Err(CodecBodyError::Inner(CustomErr(3))));
+
+        let mut cb_into: CodecBody<_, _, 64> = CodecBody::new(FailBody { data: Some(b"not-a-gzip-hdr"), err: None }, GzipDecoder::new());
+        let mut scratch = Vec::new();
+        assert_eq!(cb_into.next_frame_into_fallible(&mut scratch), Err(CodecBodyError::Codec(CodecError::InvalidData)));
+
+        // 3. TranscodeBody::{into_fallible, next_frame_fallible} in PassThrough and Coded modes.
+        let mut ftb_pt: FallibleTranscodeBody<_, marbhttp_body::codec::IdentityCodec, 64> = TranscodeBody::pass_through(FailBody { data: Some(b"pt"), err: Some(CustomErr(9)) }).into_fallible();
+        assert!(matches!(ftb_pt.next_frame().unwrap(), Some(BodyFrame::Data(d)) if d.as_ref() == b"pt"));
+        assert_eq!(ftb_pt.next_frame(), Err(CodecBodyError::Inner(CustomErr(9))));
+
+        let mut tb_coded: TranscodeBody<_, _, 64> = TranscodeBody::with_codec(FailBody { data: Some(b"not-a-gzip-hdr"), err: None }, GzipDecoder::new());
+        assert_eq!(tb_coded.next_frame_fallible(), Err(CodecBodyError::Codec(CodecError::InvalidData)));
+
+        // 4. DigestBody::{unencoded_digest, sha256_unencoded_digest, sha512_unencoded_digest}
+        for mut db in [
+            DigestBody::unencoded_digest(Full::new(b"unenc".as_slice()), DigestAlgorithms::both()),
+            DigestBody::sha256_unencoded_digest(Full::new(b"unenc".as_slice())),
+            DigestBody::sha512_unencoded_digest(Full::new(b"unenc".as_slice())),
+        ] {
+            assert!(matches!(db.next_frame().unwrap(), Some(BodyFrame::Data(b)) if b == b"unenc"));
+            assert!(matches!(db.next_frame().unwrap(), Some(BodyFrame::Trailers(_))));
+            assert!(db.next_frame().unwrap().is_none());
+        }
+
+        // 5. ContentEncodingDecoder::{from_encoding_outer_guarded_with_policy, from_header_outer_guarded_with_policy}
+        let plain = b"outer-guarded-decoder-payload-0123456789".repeat(8);
+        let gz = codec_all(GzipEncoder::with_level(CompressionLevel::Fast), &plain).unwrap();
+        let guard = DecompressionGuardConfig::new().with_max_output_bytes(4096);
+        let mut d1 = ContentEncodingDecoder::from_encoding_outer_guarded_with_policy(ContentEncoding::Gzip, 2, guard, AllowedEncodings::all(), 4096, 1 << 20, 1 << 20).unwrap();
+        assert_eq!(run_codec_chunked(&mut d1, &gz, 19, 31).unwrap(), plain);
+        assert_eq!(
+            ContentEncodingDecoder::from_encoding_outer_guarded_with_policy(ContentEncoding::Gzip, 2, guard, AllowedEncodings::all().with_gzip(false), 4096, 1 << 20, 1 << 20).unwrap_err(),
+            CodecError::UnsupportedEncoding
+        );
+        assert_eq!(ContentEncodingDecoder::from_encoding_outer_guarded_with_policy(ContentEncoding::Gzip, 0, guard, AllowedEncodings::all(), 4096, 1 << 20, 1 << 20).unwrap_err(), CodecError::EncodingDepthExceeded);
+        let mut d2 = ContentEncodingDecoder::from_header_outer_guarded_with_policy(b"gzip", 2, guard, AllowedEncodings::all(), 4096, 1 << 20, 1 << 20).unwrap();
+        assert_eq!(run_codec_chunked(&mut d2, &gz, 17, 29).unwrap(), plain);
+        let gz2 = codec_all(GzipEncoder::with_level(CompressionLevel::Fast), &gz).unwrap();
+        let tiny_guard = DecompressionGuardConfig::new().with_max_output_bytes(16);
+        let mut d3 = ContentEncodingDecoder::from_header_outer_guarded_with_policy(b"gzip, gzip", 2, tiny_guard, AllowedEncodings::all(), 4096, 1 << 20, 1 << 20).unwrap();
+        assert_eq!(run_codec_chunked(&mut d3, &gz2, 17, 29).unwrap_err(), CodecError::DecompressedTooLarge);
     }
 }
 

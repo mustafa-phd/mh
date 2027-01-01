@@ -230,6 +230,52 @@ fn scan_metric<'a>(s: &'a [u8], mut i: usize) -> Result<(ServerTimingMetric<'a>,
     }
     Ok((ServerTimingMetric { name, dur, desc, desc_quoted }, i))
 }
+#[inline]
+fn scan_validated_metric_params<'a>(s: &'a [u8], name: &'a [u8], mut i: usize) -> ServerTimingMetric<'a> {
+    let len = s.len();
+    let (mut dur, mut desc, mut desc_quoted) = (None, None, false);
+    loop {
+        i = skip_ows(s, i);
+        if i >= len || s[i] == b',' {
+            break;
+        }
+        i = skip_ows(s, i + 1);
+        let pk_start = i;
+        while i < len && !matches!(s[i], b'=' | b' ' | b'\t') {
+            i += 1;
+        }
+        let pk = &s[pk_start..i];
+        i = skip_ows(s, i);
+        if i >= len {
+            break;
+        }
+        i = skip_ows(s, i + 1);
+        if i >= len {
+            break;
+        }
+        let (pv, quoted) = if s[i] == b'"' {
+            let start = i + 1;
+            let end = crate::_swar::scan_quoted_end(s, start).unwrap_or(len);
+            i = (end + 1).min(len);
+            (&s[start..end], true)
+        } else {
+            let pv_start = i;
+            while i < len && !matches!(s[i], b';' | b',' | b' ' | b'\t') {
+                i += 1;
+            }
+            (&s[pv_start..i], false)
+        };
+        if eq_ascii_ci_fast(pk, b"dur") {
+            if dur.is_none() {
+                dur = Some(pv);
+            }
+        } else if eq_ascii_ci_fast(pk, b"desc") && desc.is_none() {
+            desc = Some(pv);
+            desc_quoted = quoted;
+        }
+    }
+    ServerTimingMetric { name, dur, desc, desc_quoted }
+}
 /// Zero-copy streaming iterator over W3C `Server-Timing` metrics.
 #[derive(Clone, Debug)]
 pub struct ServerTimingIter<'a> {
@@ -340,7 +386,27 @@ impl<'a> ServerTiming<'a> {
     /// Looks up the first metric matching `name` (exact case-sensitive match per W3C Server Timing).
     #[inline]
     pub fn get(&self, name: &[u8]) -> Option<ServerTimingMetric<'a>> {
-        self.iter().flatten().find(|m| m.name == name)
+        let s = self.raw;
+        let len = s.len();
+        let nlen = name.len();
+        let mut i = 0usize;
+        while i < len {
+            while i < len && matches!(s[i], b' ' | b'\t' | b',') {
+                i += 1;
+            }
+            if i >= len {
+                return None;
+            }
+            let end = i + nlen;
+            if end <= len && &s[i..end] == name && (end == len || matches!(s[end], b';' | b',' | b' ' | b'\t')) {
+                return Some(scan_validated_metric_params(s, &s[i..end], end));
+            }
+            match crate::_swar::scan_comma_outside_quotes(s, i) {
+                Some(c) if c < len => i = c + 1,
+                _ => return None,
+            }
+        }
+        None
     }
     /// Transactionally encodes this validated `Server-Timing` header into `out`.
     #[inline]

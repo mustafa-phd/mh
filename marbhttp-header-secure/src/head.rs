@@ -391,7 +391,8 @@ impl RequestHead {
         self.target = resolved;
         Ok(())
     }
-    #[doc = "Strips sensitive headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `Cookie2`, sensitive-flagged entries, and `Referer` on HTTPS/WSS downgrade) when redirecting cross-origin or downgrading scheme from `from_uri` to `to_uri`."]
+    /// Strips sensitive headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `Cookie2`, sensitive-flagged entries, and `Referer` on HTTPS/WSS downgrade)
+    /// when redirecting cross-origin or downgrading scheme from `from_uri` to `to_uri`.
     #[inline]
     pub fn sanitize_redirect(&mut self, from_uri: &[u8], to_uri: &[u8]) -> Result<crate::redirect::RedirectRelation, crate::redirect::RedirectError> {
         crate::redirect::sanitize_redirect_headers(&mut self.headers, from_uri, to_uri)
@@ -434,15 +435,35 @@ impl RequestHead {
     }
 }
 #[inline]
-fn is_connection_nominated(headers: &HeaderMap, name: &[u8]) -> bool {
+fn scan_connection_nominations(headers: &HeaderMap) -> (u128, bool) {
     if (headers.known_mask()[0] & CONN_BIT) == 0 {
-        return false;
+        return (0, false);
     }
-    if let Some(kh) = classify_known_header(name)
-        && is_protected_connection_target_known(kh)
-    {
-        return false;
+    let (mut nominated_known, mut has_custom) = (0u128, false);
+    for val in headers.get_all(KnownHeader::Connection) {
+        let t = trim_ows(val);
+        if eq_ascii_ci_fast(t, b"keep-alive") || eq_ascii_ci_fast(t, b"close") {
+            continue;
+        }
+        for raw in val.split(|&b| b == b',') {
+            let tok = trim_ows(raw);
+            if tok.is_empty() {
+                continue;
+            }
+            if let Some(kh) = classify_known_header(tok) {
+                if !is_hop_by_hop_known(kh) && !is_protected_connection_target_known(kh) {
+                    nominated_known |= 1u128 << kh.index();
+                }
+            } else if !eq_ascii_ci_fast(tok, b"close") && !eq_ascii_ci_fast(tok, b"keep-alive") && !eq_ascii_ci_fast(tok, b"proxy-connection") {
+                has_custom = true;
+            }
+        }
     }
+    (nominated_known, has_custom)
+}
+#[cold]
+#[inline(never)]
+fn is_custom_connection_nominated(headers: &HeaderMap, name: &[u8]) -> bool {
     for val in headers.get_all(KnownHeader::Connection) {
         for raw in val.split(|&b| b == b',') {
             let tok = trim_ows(raw);
@@ -467,9 +488,10 @@ fn emit_lowercased<E>(name: &[u8], value: &[u8], sensitive: bool, emit: &mut imp
     emit(&lower, value, sensitive)
 }
 fn visit_h2_h3_regular_headers<E>(headers: &HeaderMap, skip_host: bool, keep_te_trailers: bool, mut emit: impl FnMut(&[u8], &[u8], bool) -> Result<(), E>) -> Result<(), E> {
+    let (nominated_known, has_nominated_custom) = scan_connection_nominations(headers);
     let mut emitted_te = false;
-    for (name, value, sensitive) in headers.iter_with_flags() {
-        if let Some(kh) = classify_known_header(name) {
+    for (name, value, known, sensitive) in headers._iter_outbound() {
+        if let Some(kh) = known {
             if skip_host && kh == KnownHeader::Host {
                 continue;
             }
@@ -480,12 +502,12 @@ fn visit_h2_h3_regular_headers<E>(headers: &HeaderMap, skip_host: bool, keep_te_
                 }
                 continue;
             }
-            if is_hop_by_hop_known(kh) || is_connection_nominated(headers, name) {
+            if is_hop_by_hop_known(kh) || (nominated_known != 0 && (nominated_known & (1u128 << kh.index())) != 0) {
                 continue;
             }
-            emit(kh.as_bytes(), value, sensitive)?;
+            emit(name, value, sensitive)?;
         } else {
-            if eq_ascii_ci_fast(name, b"keep-alive") || eq_ascii_ci_fast(name, b"proxy-connection") || is_connection_nominated(headers, name) {
+            if eq_ascii_ci_fast(name, b"keep-alive") || eq_ascii_ci_fast(name, b"proxy-connection") || (has_nominated_custom && is_custom_connection_nominated(headers, name)) {
                 continue;
             }
             emit_lowercased(name, value, sensitive, &mut emit)?;

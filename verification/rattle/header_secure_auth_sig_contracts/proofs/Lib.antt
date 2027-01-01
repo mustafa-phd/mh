@@ -2,7 +2,7 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use suc
-from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists, with_powers
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next, has_some
 from Rattle.header_secure_auth_sig_contracts.crate.needs use
     constant_time_eq_prefix_diff-returns-clause-exact-goal,
@@ -80,7 +80,9 @@ pub percent_step_hex_ok :
     → is_hex_byte h2 ≡ true
     → valid_percent_encoding_spec (drop i xs) ≡ valid_percent_encoding_spec (drop (i + 3) xs)
 percent_step_hex_ok xs i h1 h2 hlt h0 h1g h2g hh1 hh2 =
-  grind (drop_next xs i 37 h0, drop_next xs (suc i) h1 h1g, drop_next xs (suc (suc i)) h2 h2g, hh1, hh2)
+  let h1s : get_elem? xs (suc i) ≡ Some h1 = grind (h1g) in
+  let h2s : get_elem? xs (suc (suc i)) ≡ Some h2 = grind (h2g) in
+  grind (drop_next xs i 37 h0, drop_next xs (suc i) h1 h1s, drop_next xs (suc (suc i)) h2 h2s, hh1, hh2)
 
 pub elem_not_in_step_ne :
     (xs : List ℕ) (j cur v : ℕ)
@@ -270,7 +272,7 @@ pub no_crlf_step_bad :
 no_crlf_step_bad xs i b hlt hget hbad = grind (drop_next xs i b hget, hbad)
 
 pub ruleset default_tactic = (
-    auto, with_elements, with_lists, bit_laws, digit_laws, elements, lengths, at_bound, drop_next, has_some,
+    auto, with_elements, with_lists, with_powers, bit_laws, digit_laws, elements, lengths, at_bound, drop_next, has_some,
     percent_step_plain, percent_step_hex_ok, elem_not_in_step_ne, elem_not_in_step_eq,
     non_ctl_step_ok, non_ctl_step_bad, scan_tchar_step_ok, scan_tchar_step_stop,
     skip_ows_step_ok, skip_ows_comma_step_ok, find_colon_step_ne, find_colon_step_eq,

@@ -421,5 +421,243 @@ pub fn http1_status_allows_body(status: u16) -> bool
     status >= 200 && status != 204 && status != 304
 }
 
+/// Stateful RFC 9112 §3 HTTP/1.x request-line scanner modeling `marbhttp-header/src/lib.rs::Method`.
+/// Parses `METHOD SP request-target SP HTTP/1.x CRLF` validating RFC 9110 tchar method bytes,
+/// non-empty VCHAR target, and `HTTP/1.0` or `HTTP/1.1` version, returning
+/// `Some((method_len, target_len, minor_ver, line_end))`.
+#[total]
+pub fn h1_request_line_scan_slice(buf: &[u8]) -> Option<(usize, usize, u8, usize)>
+    ensures { length buf.now < 14 → result ≡ None }
+    ensures { (ml : ℕ) → (tl : ℕ) → (mv : ℕ) → (end : ℕ) → result ≡ Some (ml, tl, mv, end) → (1 ≤ ml) × (1 ≤ tl) × (mv ≤ 1) × (end ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n < 14 {
+        return None;
+    }
+    let mut i: usize = 0;
+    while i < n && buf[i] != b' ' {
+        let b = buf[i];
+        let tchar = (b >= b'A' && b <= b'Z')
+            || (b >= b'a' && b <= b'z')
+            || (b >= b'0' && b <= b'9')
+            || b == b'-'
+            || b == b'_'
+            || b == b'.'
+            || b == b'!'
+            || b == b'#'
+            || b == b'$'
+            || b == b'%'
+            || b == b'&'
+            || b == b'\''
+            || b == b'*'
+            || b == b'+'
+            || b == b'^'
+            || b == b'`'
+            || b == b'|'
+            || b == b'~';
+        if !tchar {
+            return None;
+        }
+        i += 1;
+    }
+    let method_len = i;
+    if method_len == 0 || i >= n || buf[i] != b' ' {
+        return None;
+    }
+    i += 1;
+    let target_start = i;
+    while i < n && buf[i] != b' ' {
+        let b = buf[i];
+        if b <= 0x20 || b >= 0x7F {
+            return None;
+        }
+        i += 1;
+    }
+    let target_len = i - target_start;
+    if target_len == 0 || i + 10 > n {
+        return None;
+    }
+    if buf[i] != b' '
+        || buf[i + 1] != b'H'
+        || buf[i + 2] != b'T'
+        || buf[i + 3] != b'T'
+        || buf[i + 4] != b'P'
+        || buf[i + 5] != b'/'
+        || buf[i + 6] != b'1'
+        || buf[i + 7] != b'.'
+    {
+        return None;
+    }
+    let mv_byte = buf[i + 8];
+    if mv_byte != b'0' && mv_byte != b'1' {
+        return None;
+    }
+    if i + 10 >= n || buf[i + 9] != b'\r' || buf[i + 10] != b'\n' {
+        return None;
+    }
+    Some((method_len, target_len, mv_byte - b'0', i + 11))
+}
+
+/// Stateful RFC 9112 §5 HTTP/1.x header-block scanner modeling
+/// `marbhttp-header/src/span.rs::verify_http1_request_head`.
+/// Walks header lines starting at `start` up to the terminating `\r\n`, validating RFC 9110 tchar
+/// field names, zero whitespace before `:`, no bare CR/LF/NUL in values, and `count <= max_headers`,
+/// returning `Some((header_count, head_end))`.
+#[total]
+pub fn h1_header_block_lines_scan_slice(
+    buf: &[u8],
+    start: usize,
+    max_headers: usize,
+) -> Option<(usize, usize)>
+    requires { start ≤ length buf.now }
+    ensures { (cnt : ℕ) → (end : ℕ) → result ≡ Some (cnt, end) → (cnt ≤ max_headers) × (start < end) × (end ≤ length buf.now) }
+{
+    let n = buf.len();
+    let mut pos = start;
+    let mut count: usize = 0;
+    while pos + 1 < n {
+        if buf[pos] == b'\r' && buf[pos + 1] == b'\n' {
+            return Some((count, pos + 2));
+        }
+        if count >= max_headers {
+            return None;
+        }
+        let name_start = pos;
+        while pos < n && buf[pos] != b':' {
+            let b = buf[pos];
+            let tchar = (b >= b'a' && b <= b'z')
+                || (b >= b'A' && b <= b'Z')
+                || (b >= b'0' && b <= b'9')
+                || b == b'-'
+                || b == b'_'
+                || b == b'.';
+            if !tchar {
+                return None;
+            }
+            pos += 1;
+        }
+        if pos == name_start || pos >= n || buf[pos] != b':' {
+            return None;
+        }
+        pos += 1;
+        while pos < n && buf[pos] != b'\r' {
+            let b = buf[pos];
+            if b == 0 || b == b'\n' || (b < 0x20 && b != b'\t') || b == 0x7F {
+                return None;
+            }
+            pos += 1;
+        }
+        if pos + 1 >= n || buf[pos] != b'\r' || buf[pos + 1] != b'\n' {
+            return None;
+        }
+        pos += 2;
+        count += 1;
+    }
+    None
+}
 
 
+
+
+
+
+/// Stateful RFC 9112 §4 HTTP/1.x response status-line scanner modeling
+/// `marbhttp-header/src/lib.rs::parse_response`.
+/// Parses `HTTP/1.x SP 3DIGIT [SP reason-phrase] CRLF`, validating minor version `0|1`, status
+/// `100..=599`, and VCHAR/SP/HTAB reason-phrase bytes, returning `Some((minor, status, line_end))`.
+#[total]
+pub fn h1_status_line_scan_slice(buf: &[u8]) -> Option<(u8, u16, usize)>
+    ensures { length buf.now < 14 → result ≡ None }
+    ensures { (mv : ℕ) → (st : ℕ) → (end : ℕ) → result ≡ Some (mv, st, end) → (mv ≤ 1) × (100 ≤ st) × (st ≤ 599) × (14 ≤ end) × (end ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n < 14 {
+        return None;
+    }
+    if buf[0] != b'H'
+        || buf[1] != b'T'
+        || buf[2] != b'T'
+        || buf[3] != b'P'
+        || buf[4] != b'/'
+        || buf[5] != b'1'
+        || buf[6] != b'.'
+    {
+        return None;
+    }
+    let mv_b = buf[7];
+    if mv_b != b'0' && mv_b != b'1' {
+        return None;
+    }
+    if buf[8] != b' ' {
+        return None;
+    }
+    let d0 = buf[9];
+    let d1 = buf[10];
+    let d2 = buf[11];
+    if d0 < b'1' || d0 > b'5' || d1 < b'0' || d1 > b'9' || d2 < b'0' || d2 > b'9' {
+        return None;
+    }
+    let status: u16 = ((d0 - b'0') as u16) * 100 + ((d1 - b'0') as u16) * 10 + ((d2 - b'0') as u16);
+    if buf[12] != b' ' {
+        return None;
+    }
+    let mut i: usize = 13;
+    while i < n && buf[i] != b'\r' {
+        let b = buf[i];
+        if (b < 0x20 && b != b'\t') || b == 0x7F {
+            return None;
+        }
+        i += 1;
+    }
+    if i + 1 >= n || buf[i] != b'\r' || buf[i + 1] != b'\n' {
+        return None;
+    }
+    Some((mv_b - b'0', status, i + 2))
+}
+
+/// Stateful RFC 9112 §5.2 obs-fold & bare-CR/LF/CTL rejection scanner modeling
+/// `marbhttp-header/src/span.rs::verify_http1_request_head`.
+/// Scans header lines from `start` to `\r\n`, rejecting obs-fold (`\r\n ` / `\r\n\t`), bare CR,
+/// bare LF, and CTL bytes outside HTAB, returning `Some((line_count, head_end))`.
+#[total]
+pub fn h1_obs_fold_and_ctl_reject_scan(
+    buf: &[u8],
+    start: usize,
+    max_lines: usize,
+) -> Option<(usize, usize)>
+    requires { start ≤ length buf.now }
+    ensures { (lc : ℕ) → (end : ℕ) → result ≡ Some (lc, end) → (lc ≤ max_lines) × (start + 2 ≤ end) × (end ≤ length buf.now) }
+{
+    let n = buf.len();
+    let mut pos = start;
+    let mut lines: usize = 0;
+    while pos + 1 < n {
+        if buf[pos] == b'\r' && buf[pos + 1] == b'\n' {
+            return Some((lines, pos + 2));
+        }
+        // Reject obs-fold (leading SP or HTAB on a header line)
+        if buf[pos] == b' ' || buf[pos] == b'\t' {
+            return None;
+        }
+        if lines >= max_lines {
+            return None;
+        }
+        let mut saw_colon = false;
+        while pos < n && buf[pos] != b'\r' {
+            let b = buf[pos];
+            if b == b'\n' || b == 0 || (b < 0x20 && b != b'\t') || b == 0x7F {
+                return None;
+            }
+            if b == b':' {
+                saw_colon = true;
+            }
+            pos += 1;
+        }
+        if !saw_colon || pos + 1 >= n || buf[pos] != b'\r' || buf[pos + 1] != b'\n' {
+            return None;
+        }
+        pos += 2;
+        lines += 1;
+    }
+    None
+}

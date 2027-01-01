@@ -286,6 +286,82 @@ class TestRattleBenchmarkTools(unittest.TestCase):
         self.assertIn(".verified-proofs", src)
         self.assertIn("failed_rounds", src)
 
+    def test_judge_never_matches_identical_transport_errors(self):
+        item = {"id": 1, "family": "get", "method": "GET", "path": "/get"}
+        err_resp = {"status": -1, "headers": [], "body": b"ConnectionRefusedError()", "error": "ConnectionRefusedError"}
+        diffs = judge.compare(item, err_resp, dict(err_resp))
+        self.assertEqual(len(diffs), 1)
+        self.assertEqual(diffs[0]["part"], "transport")
+        self.assertIn("both-error", diffs[0]["kind"])
+
+        with tempfile.TemporaryDirectory() as td:
+            corpus = Path(td) / "corpus.jsonl"
+            corpus.write_text(json.dumps(item) + "\n")
+            with mock.patch.object(sys, "argv", ["judge.py", "--a", "http://a", "--b", "http://b", "--corpus", str(corpus), "--no-log"]), \
+                 mock.patch.object(judge, "send", side_effect=[err_resp, dict(err_resp)]):
+                with self.assertRaises(SystemExit) as ctx:
+                    judge.main()
+                self.assertNotEqual(ctx.exception.code, 0)
+
+    def test_builds_exits_nonzero_on_missing_or_unknown_variant(self):
+        for bad_args in (["--variants", "nonexistent"], ["--variants"], ["--variants", "rattle"]):
+            with mock.patch.object(sys, "argv", ["builds.py", *bad_args]):
+                with self.assertRaises(SystemExit) as ctx:
+                    builds.main()
+                self.assertNotEqual(ctx.exception.code, 0)
+
+    def test_run_tests_exits_nonzero_on_zero_tests_or_nonzero_rc(self):
+        import run_tests  # noqa: E402
+        for stderr_txt, rc in (
+            ("Ran 0 tests in 0.000s\n\nOK\n", 0),
+            ("Ran 3 tests in 0.001s\n\nOK (skipped=3)\n", 0),
+            ("Ran 2 tests in 0.001s\n\nFAILED (failures=1)\n", 1),
+        ):
+            fake = subprocess.CompletedProcess(args=["python"], returncode=rc, stdout="", stderr=stderr_txt)
+            with mock.patch.object(sys, "argv", ["run_tests.py", "--target", "http://127.0.0.1:1", "--no-log"]), \
+                 mock.patch.object(run_tests.subprocess, "run", return_value=fake):
+                with self.assertRaises(SystemExit) as ctx:
+                    run_tests.main()
+                self.assertNotEqual(ctx.exception.code, 0)
+
+    def test_bench_and_tail_cargo_target_dir_missing_variants_and_http_failures(self):
+        with mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": "/tmp/custom-target"}, clear=False):
+            self.assertEqual(bench.resolve_mh_bin(), Path("/tmp/custom-target/release/httpbin_mh"))
+            self.assertEqual(bench.variant_cmd("httpbin_mh"), ["/tmp/custom-target/release/httpbin_mh"])
+            self.assertEqual(tail.resolve_bin("httpbin_mh")[0], Path("/tmp/custom-target/release/httpbin_mh"))
+
+        for mod in (bench, tail):
+            for bad in ([], ["unknown-variant"]):
+                with self.assertRaises(SystemExit) as ctx:
+                    mod.validate_variants(bad)
+                self.assertNotEqual(ctx.exception.code, 0)
+
+        bad_oha = json.dumps({
+            "summary": {"requestsPerSec": 10.0, "successRate": 0.5, "slowest": 0.1},
+            "statusCodeDistribution": {"200": 5, "500": 5},
+            "errorDistribution": {"Connection reset": 2},
+            "latencyPercentiles": {"p50": 0.01, "p95": 0.02, "p99": 0.03},
+        })
+        ok_proc = subprocess.CompletedProcess(args=["oha"], returncode=0, stdout=bad_oha, stderr="")
+        with mock.patch.object(bench.subprocess, "run", return_value=ok_proc):
+            with self.assertRaises(RuntimeError):
+                bench.oha("GET", "/get", [], 1, concurrency=1)
+        with mock.patch.object(tail.subprocess, "run", return_value=ok_proc):
+            with self.assertRaises(RuntimeError):
+                tail.oha("/tmp/body.json", 1, 10)
+
+    def test_bench_start_cleans_up_subprocess_on_timeout(self):
+        fake_proc = mock.MagicMock()
+        fake_proc.pid = 515151
+        with mock.patch.object(bench.subprocess, "Popen", return_value=fake_proc), \
+             mock.patch.object(bench.psutil, "Process", return_value=mock.MagicMock()), \
+             mock.patch.object(bench.subprocess, "run", side_effect=subprocess.CalledProcessError(7, "curl")), \
+             mock.patch.object(bench.time, "sleep", return_value=None), \
+             mock.patch.object(bench, "stop") as mock_stop:
+            with self.assertRaises(RuntimeError):
+                bench.start("httpbin_mh")
+            mock_stop.assert_called_once_with(fake_proc)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -471,15 +471,20 @@ fn handle_anything(state: &mut ConnState, ctx: &ReqCtx<'_>) -> DispatchAction {
 }
 
 fn write_body_echo_json(state: &mut ConnState, ctx: &ReqCtx<'_>, include_json: bool, include_method: bool) {
-    let body_len = state.request_body().len();
     let raw_ct = state.req.get_header(&state.read_buf[..ctx.head_len], b"Content-Type").unwrap_or(b"");
     let is_form_urlencoded = starts_with_ignore_ascii_case(raw_ct, b"application/x-www-form-urlencoded");
     let is_multipart = !is_form_urlencoded && starts_with_ignore_ascii_case(raw_ct, b"multipart/form-data");
-    let is_raw_utf8 = !is_form_urlencoded && !is_multipart && body_len > 0 && std::str::from_utf8(state.request_body()).is_ok();
+
+    let body_bytes = match state.inline_body {
+        Some((start, end)) => &state.read_buf[start..end],
+        None => &state.body_buf,
+    };
+    let body_len = body_bytes.len();
+    let body_utf8 = if !is_form_urlencoded && !is_multipart && body_len > 0 { std::str::from_utf8(body_bytes).ok() } else { None };
 
     // Pre-size `json_buf` once for large bodies (borrowing a warm buffer from the per-worker pool)
     // to eliminate intermediate reallocations during escaping and pretty-printing.
-    let est_cap = if is_raw_utf8 && include_json { body_len.saturating_mul(4).saturating_add(1024) } else { body_len.saturating_add(1024) };
+    let est_cap = if body_utf8.is_some() && include_json { body_len.saturating_mul(4).saturating_add(1024) } else { body_len.saturating_add(1024) };
     if est_cap > state.json_buf.capacity() {
         if est_cap > MAX_IDLE_BUF_CAP {
             let old = std::mem::replace(&mut state.json_buf, take_large_buf(est_cap));
@@ -490,17 +495,12 @@ fn write_body_echo_json(state: &mut ConnState, ctx: &ReqCtx<'_>, include_json: b
     }
 
     let raw = &state.read_buf[..ctx.head_len];
-    let body_bytes = match state.inline_body {
-        Some((start, end)) => &state.read_buf[start..end],
-        None => &state.body_buf,
-    };
     let ct_bytes = state.req.get_header(raw, b"Content-Type").unwrap_or(b"");
 
     let mut form: Vec<(String, Vec<String>)> = Vec::new();
     let mut files: Vec<(String, Vec<String>)> = Vec::new();
     let mut data_str: Option<String> = None;
     let mut parse_as_json = false;
-    let mut body_utf8: Option<&str> = None;
 
     if is_form_urlencoded {
         if let Ok(s) = std::str::from_utf8(body_bytes) {
@@ -513,16 +513,12 @@ fn write_body_echo_json(state: &mut ConnState, ctx: &ReqCtx<'_>, include_json: b
         }
         data_str = Some(String::new());
     } else if !body_bytes.is_empty() {
-        match std::str::from_utf8(body_bytes) {
-            Ok(s) => {
-                body_utf8 = Some(s);
-                parse_as_json = true;
-            }
-            Err(_) => {
-                let mut uri = String::from("data:application/octet-stream;base64,");
-                encode_base64_into(body_bytes, &mut uri);
-                data_str = Some(uri);
-            }
+        if body_utf8.is_some() {
+            parse_as_json = true;
+        } else {
+            let mut uri = String::from("data:application/octet-stream;base64,");
+            encode_base64_into(body_bytes, &mut uri);
+            data_str = Some(uri);
         }
     } else {
         data_str = Some(String::new());
@@ -2308,7 +2304,7 @@ fn percent_decode_cow(input: &str, plus_as_space: bool) -> Cow<'_, str> {
                 i += 1;
             }
             b'%' if i + 2 < bytes.len() => {
-                if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                if let (Some(hi), Some(lo)) = (crate::hex_nibble(bytes[i + 1]), crate::hex_nibble(bytes[i + 2])) {
                     out.push((hi << 4) | lo);
                     i += 3;
                 } else {
@@ -2327,16 +2323,6 @@ fn percent_decode_cow(input: &str, plus_as_space: bool) -> Cow<'_, str> {
 
 fn percent_decode(input: &str, plus_as_space: bool) -> String {
     percent_decode_cow(input, plus_as_space).into_owned()
-}
-
-#[inline]
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn parse_multipart_body(body: &[u8], boundary: &[u8], form: &mut Vec<(String, Vec<String>)>, files: &mut Vec<(String, Vec<String>)>) {

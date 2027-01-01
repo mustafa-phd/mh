@@ -191,6 +191,12 @@ impl LoopbackH3 {
     pub fn s_tr(&mut self) -> marbhttp_h3::TokioQuicheTransport<'_> {
         marbhttp_h3::TokioQuicheTransport::new(&mut self.pair.server)
     }
+    pub fn c_with<R>(&mut self, f: impl FnOnce(&mut marbhttp_h3::H3TransportDriver, &mut marbhttp_h3::TokioQuicheTransport<'_>) -> R) -> R {
+        f(&mut self.c, &mut marbhttp_h3::TokioQuicheTransport::new(&mut self.pair.client))
+    }
+    pub fn s_with<R>(&mut self, f: impl FnOnce(&mut marbhttp_h3::H3TransportDriver, &mut marbhttp_h3::TokioQuicheTransport<'_>) -> R) -> R {
+        f(&mut self.s, &mut marbhttp_h3::TokioQuicheTransport::new(&mut self.pair.server))
+    }
     pub fn c_req(&mut self, sid: u64, hdrs: &[(&[u8], &[u8])], body: Option<&[u8]>, fin: bool) -> Result<usize, marbhttp_h3::H3Error> {
         self.c.send_request(&mut marbhttp_h3::TokioQuicheTransport::new(&mut self.pair.client), sid, hdrs, body, fin)
     }

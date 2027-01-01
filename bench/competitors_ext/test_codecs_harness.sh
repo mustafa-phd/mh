@@ -299,4 +299,38 @@ json_out="$(PATH="${TMP_WORK}/json_bin:${PATH}" CARGO_TARGET_DIR="${TMP_WORK}/st
     bash "${SCRIPT_DIR}/run_codecs.sh" --iters 2 --json --c-brotli 2>/dev/null)"
 echo "${json_out}" | python3 -B -c 'import json, sys; d = json.load(sys.stdin); assert d["schema_version"] == 1' || fail "run_codecs.sh --json --c-brotli polluted stdout: ${json_out}"
 
-pass "codecs offline build & 20-row JSON/TSV + web/mixed/streaming corpus + regression/zero-overlap/JSON-isolation gates verified"
+# 7. Verify pretty-printed JSON baseline parsing, --flag=value CLI, zero-iter rejection, and C Brotli baseline inclusion
+PRETTY_BASE="${TMP_WORK}/codecs_pretty_baseline.json"
+python3 -B - "${BASE_JSON}" "${PRETTY_BASE}" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+with open(sys.argv[2], "w", encoding="utf-8") as fh:
+    json.dump(doc, fh, indent=2)
+PY
+"${TMP_BIN}" --self-test --corpus=web --mode=streaming --compare-baseline="${PRETTY_BASE}" --max-regression-pct=500.0 --min-delta-ns=1000000.0 --json >/dev/null || fail "codecs pretty-printed baseline or --flag=value failed"
+
+zero_iters_rc=0
+"${TMP_BIN}" --iters 0 --json >/dev/null 2>&1 || zero_iters_rc=$?
+[[ "${zero_iters_rc}" -eq 2 ]] || fail "codecs --iters 0 expected exit 2, got ${zero_iters_rc}"
+
+zero_iters_eq_rc=0
+"${TMP_BIN}" --iters=0 --json >/dev/null 2>&1 || zero_iters_eq_rc=$?
+[[ "${zero_iters_eq_rc}" -eq 2 ]] || fail "codecs --iters=0 expected exit 2, got ${zero_iters_eq_rc}"
+
+CB_ROWS_LOG="${TMP_WORK}/cb_rows.log"
+cat > "${CB_ROWS_LOG}" <<'EOF'
+[c-brotli] in-process libbrotli 1.1.0 (reused arena/state)
+[c-brotli] brotli c-libbrotli streaming encode size=4096 comp=1024 ratio=0.2500 ns/iter=1500.0 MiB/s=2604.17
+[c-brotli] brotli c-libbrotli streaming decode size=4096 comp=1024 ratio=0.2500 ns/iter=900.0 MiB/s=4340.28
+EOF
+CB_BASE="${TMP_WORK}/codecs_cb_baseline.json"
+"${TMP_BIN}" --self-test --corpus=web --mode=streaming --sizes=4096 --c-brotli-file="${CB_ROWS_LOG}" --save-baseline="${CB_BASE}" --json | python3 -B -c '
+import json, sys
+doc = json.load(sys.stdin)
+cb = [r for r in doc["results"] if r["engine"] == "c-libbrotli"]
+assert len(cb) == 2, f"expected 2 c-libbrotli rows, got {len(cb)}"
+assert {r["direction"] for r in cb} == {"encode", "decode"}
+' || fail "codecs --c-brotli-file rows missing from JSON output"
+"${TMP_BIN}" --self-test --corpus=web --mode=streaming --sizes=4096 --c-brotli-file="${CB_ROWS_LOG}" --compare-baseline="${CB_BASE}" --max-regression-pct=500.0 --min-delta-ns=1000000.0 --json >/dev/null || fail "codecs --c-brotli-file baseline compare failed"
+
+pass "codecs offline build & 20-row JSON/TSV + web/mixed/streaming corpus + pretty-JSON/flag=val/zero-iter/c-brotli/regression gates verified"

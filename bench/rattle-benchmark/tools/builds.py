@@ -103,6 +103,23 @@ def main():
     ap.add_argument("--no-native-cpu", action="store_true", help="disable adding -C target-cpu=native to httpbin_mh release builds")
     ap.add_argument("--out", default=str(ROOT / "results" / "builds.json"))
     args = ap.parse_args()
+    known_variants = {"httpbin_mh", "rattle", "rust-axum", "go"}
+    if not args.variants:
+        raise SystemExit("error: --variants must specify at least one variant")
+    unknown = [v for v in args.variants if v not in known_variants]
+    if unknown:
+        raise SystemExit(f"error: unknown variant(s): {', '.join(unknown)} (known: {', '.join(sorted(known_variants))})")
+    if args.rounds <= 0 or args.slow_rounds <= 0:
+        raise SystemExit("error: --rounds and --slow-rounds must be >= 1")
+    required_dirs = {
+        "rattle": [ROOT / "httpbin-rattle", ROOT / "httpbin-rattle-rustc"],
+        "rust-axum": [ROOT / "httpbin-rs-axum"],
+        "go": [ROOT / "httpbin-go"],
+    }
+    for v in args.variants:
+        for req_dir in required_dirs.get(v, []):
+            if not req_dir.exists():
+                raise SystemExit(f"error: requested variant '{v}' is missing required directory: {req_dir}")
     results = {}
     sizes = {}
     rattle_dir = resolve_rattle_dir(args.rattle_dir)

@@ -525,26 +525,12 @@ pub fn chunked_terminal_frame_min_len(has_trailers: bool) -> usize
     }
 }
 
-/// Models `marbhttp-header-secure/src/trailer_allowlist.rs::MAX_CUSTOM_ALLOWLIST`
-/// custom trailer allowlist capacity admission (`count < max_custom`).
-#[total]
-pub fn trailer_allowlist_custom_admit(count: usize, max_custom: usize) -> Option<usize>
-    requires { count ≤ max_custom }
-    ensures { count ≡ max_custom → result ≡ None }
-    ensures { count < max_custom → result ≡ Some (count + 1) }
-{
-    if count >= max_custom {
-        None
-    } else {
-        Some(count + 1)
-    }
-}
-
 /// Models `marbhttp-header-secure/src/trailer_allowlist.rs::allowlist_slot_and_tag`:
 /// maps a hash into a power-of-two table slot (`hash & (slots - 1)`) strictly `< slots`.
 #[total]
 pub fn trailer_allowlist_slot_index(hash: usize, slots: usize) -> usize
     requires { 1 ≤ slots }
+    ensures { result ≡ hash % slots }
     ensures { result < slots }
 {
     hash % slots
@@ -648,5 +634,347 @@ pub fn body_io_clamp_retained_cap(cap: usize) -> usize
     }
 }
 
+/// Stateful RFC 9112 §7.1 complete chunked transfer-coding stream walker modeling
+/// `marbhttp-body/src/lib.rs::InPlaceStep`.
+/// Walks `<hex>[;ext]\r\n<data>\r\n...0[;ext]\r\n[trailers]\r\n`, enforcing `max_chunk_size` and
+/// `max_body_bytes`, returning `Some((chunk_count, total_body_bytes, bytes_consumed))`.
+#[total]
+pub fn chunked_stream_frame_walk_slice(
+    buf: &[u8],
+    max_chunk_size: usize,
+    max_body_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    ensures { length buf.now < 5 → result ≡ None }
+    ensures { (cc : ℕ) → (tb : ℕ) → (cons : ℕ) → result ≡ Some (cc, tb, cons) → (tb ≤ max_body_bytes) × (5 ≤ cons) × (cons ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n < 5 {
+        return None;
+    }
+    let mut pos: usize = 0;
+    let mut chunks: usize = 0;
+    let mut body_total: usize = 0;
+    while pos < n {
+        let mut sz: usize = 0;
+        let mut digits: usize = 0;
+        while pos < n {
+            let b = buf[pos];
+            let d_opt: usize = if b >= b'0' && b <= b'9' {
+                (b - b'0') as usize
+            } else if b >= b'a' && b <= b'f' {
+                (b - b'a' + 10) as usize
+            } else if b >= b'A' && b <= b'F' {
+                (b - b'A' + 10) as usize
+            } else {
+                16
+            };
+            if d_opt == 16 {
+                break;
+            }
+            if digits >= 16 || sz > (max_chunk_size - d_opt) / 16 {
+                return None;
+            }
+            sz = sz * 16 + d_opt;
+            digits += 1;
+            pos += 1;
+        }
+        if digits == 0 {
+            return None;
+        }
+        if pos < n && buf[pos] == b';' {
+            while pos < n && buf[pos] != b'\r' {
+                if buf[pos] == 0 || buf[pos] == b'\n' {
+                    return None;
+                }
+                pos += 1;
+            }
+        }
+        if pos + 1 >= n || buf[pos] != b'\r' || buf[pos + 1] != b'\n' {
+            return None;
+        }
+        pos += 2;
+        if sz == 0 {
+            if pos + 1 >= n || buf[pos] != b'\r' || buf[pos + 1] != b'\n' {
+                return None;
+            }
+            return Some((chunks, body_total, pos + 2));
+        }
+        if sz > max_body_bytes - body_total || sz > n - pos {
+            return None;
+        }
+        pos += sz;
+        if pos + 1 >= n || buf[pos] != b'\r' || buf[pos + 1] != b'\n' {
+            return None;
+        }
+        pos += 2;
+        body_total += sz;
+        chunks += 1;
+    }
+    None
+}
+
+/// Stateful RFC 9112 §7.1.2 chunked trailer section validator modeling
+/// `marbhttp-body-secure/src/lib.rs::SecureChunkedDecoder`.
+/// Walks trailer lines starting at `start` up to terminating `\r\n`, validating RFC 9110 tchar
+/// field names, zero CTL bytes in values, and `trailer_count <= max_trailers`, returning
+/// `Some((trailer_count, section_end))`.
+#[total]
+pub fn chunked_trailer_lines_validate_slice(
+    buf: &[u8],
+    start: usize,
+    max_trailers: usize,
+) -> Option<(usize, usize)>
+    requires { start ≤ length buf.now }
+    ensures { (cnt : ℕ) → (end : ℕ) → result ≡ Some (cnt, end) → (cnt ≤ max_trailers) × (start < end) × (end ≤ length buf.now) }
+{
+    let n = buf.len();
+    let mut pos = start;
+    let mut count: usize = 0;
+    while pos + 1 < n {
+        if buf[pos] == b'\r' && buf[pos + 1] == b'\n' {
+            return Some((count, pos + 2));
+        }
+        if count >= max_trailers {
+            return None;
+        }
+        let name_start = pos;
+        while pos < n && buf[pos] != b':' {
+            let b = buf[pos];
+            let ok = (b >= b'a' && b <= b'z')
+                || (b >= b'A' && b <= b'Z')
+                || (b >= b'0' && b <= b'9')
+                || b == b'-'
+                || b == b'_'
+                || b == b'.';
+            if !ok {
+                return None;
+            }
+            pos += 1;
+        }
+        if pos == name_start || pos >= n || buf[pos] != b':' {
+            return None;
+        }
+        pos += 1;
+        while pos < n && buf[pos] != b'\r' {
+            let b = buf[pos];
+            if b == 0 || b == b'\n' || (b < 0x20 && b != b'\t') || b == 0x7F {
+                return None;
+            }
+            pos += 1;
+        }
+        if pos + 1 >= n || buf[pos] != b'\r' || buf[pos + 1] != b'\n' {
+            return None;
+        }
+        pos += 2;
+        count += 1;
+    }
+    None
+}
 
 
+
+
+
+
+/// Stateful RFC 9112 §7.1.1 chunk-extension parameter list validator modeling
+/// `marbhttp-body/src/lib.rs::InPlaceStep`.
+/// Walks `; name[=token|"quoted"]` extensions starting at `start` up to `\r\n`, rejecting bare
+/// CR/LF, invalid tchar names, or unterminated quoted strings, returning `Some((ext_count, line_end))`.
+#[total]
+pub fn chunked_ext_params_validate_slice(
+    buf: &[u8],
+    start: usize,
+    max_exts: usize,
+) -> Option<(usize, usize)>
+    requires { start ≤ length buf.now }
+    ensures { (ec : ℕ) → (end : ℕ) → result ≡ Some (ec, end) → (ec ≤ max_exts) × (start + 2 ≤ end) × (end ≤ length buf.now) }
+{
+    let n = buf.len();
+    let mut pos = start;
+    let mut count: usize = 0;
+    while pos < n {
+        while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') {
+            pos += 1;
+        }
+        if pos + 1 < n && buf[pos] == b'\r' && buf[pos + 1] == b'\n' {
+            return Some((count, pos + 2));
+        }
+        if pos >= n || buf[pos] != b';' {
+            return None;
+        }
+        pos += 1;
+        while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') {
+            pos += 1;
+        }
+        let kstart = pos;
+        while pos < n && buf[pos] != b'=' && buf[pos] != b';' && buf[pos] != b'\r' && buf[pos] != b' ' && buf[pos] != b'\t' {
+            let b = buf[pos];
+            let ok = (b >= b'a' && b <= b'z')
+                || (b >= b'A' && b <= b'Z')
+                || (b >= b'0' && b <= b'9')
+                || b == b'-'
+                || b == b'_'
+                || b == b'.';
+            if !ok {
+                return None;
+            }
+            pos += 1;
+        }
+        if pos == kstart || count >= max_exts {
+            return None;
+        }
+        if pos < n && buf[pos] == b'=' {
+            pos += 1;
+            if pos >= n {
+                return None;
+            }
+            if buf[pos] == b'"' {
+                pos += 1;
+                let mut closed = false;
+                while pos < n {
+                    let b = buf[pos];
+                    if b == b'\\' {
+                        if pos + 1 >= n {
+                            return None;
+                        }
+                        pos += 2;
+                    } else if b == b'"' {
+                        pos += 1;
+                        closed = true;
+                        break;
+                    } else if b < 0x20 || b == 0x7F {
+                        return None;
+                    } else {
+                        pos += 1;
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+            } else {
+                let vstart = pos;
+                while pos < n && buf[pos] != b';' && buf[pos] != b'\r' && buf[pos] != b' ' && buf[pos] != b'\t' {
+                    let b = buf[pos];
+                    if b <= 0x20 || b == 0x7F || b == b'"' {
+                        return None;
+                    }
+                    pos += 1;
+                }
+                if pos == vstart {
+                    return None;
+                }
+            }
+        }
+        count += 1;
+    }
+    None
+}
+
+/// Stateful NDJSON newline-delimited frame scanner modeling
+/// `marbhttp-body/src/ndjson.rs::NdjsonDecoder`.
+/// Walks `\n`-delimited records enforcing `max_line_len` and `max_records`, rejecting embedded
+/// NUL bytes, returning `Some((record_count, total_consumed))`.
+#[total]
+pub fn ndjson_lines_frame_scan_slice(
+    buf: &[u8],
+    max_line_len: usize,
+    max_records: usize,
+) -> Option<(usize, usize)>
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0) }
+    ensures { (rc : ℕ) → (cons : ℕ) → result ≡ Some (rc, cons) → (rc ≤ max_records) × (cons ≤ length buf.now) }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut records: usize = 0;
+    let mut consumed: usize = 0;
+    while pos < n {
+        let line_start = pos;
+        let mut found_nl = false;
+        while pos < n {
+            let b = buf[pos];
+            if b == 0 {
+                return None;
+            }
+            if b == b'\n' {
+                found_nl = true;
+                break;
+            }
+            if pos - line_start >= max_line_len {
+                return None;
+            }
+            pos += 1;
+        }
+        if !found_nl {
+            break;
+        }
+        let line_len = pos - line_start;
+        pos += 1;
+        consumed = pos;
+        if line_len > 0 {
+            if records >= max_records {
+                return None;
+            }
+            records += 1;
+        }
+    }
+    Some((records, consumed))
+}
+
+/// Stateful Server-Sent Events (`text/event-stream`) line & event-dispatch scanner modeling
+/// `marbhttp-body/src/sse.rs::SseDecoder`.
+/// Walks `\n` / `\r\n`-terminated SSE lines counting `data:` fields and blank-line event
+/// dispatches up to `max_events`, returning `Some((event_count, data_lines))`.
+#[total]
+pub fn sse_event_lines_dispatch_scan(
+    buf: &[u8],
+    max_events: usize,
+) -> Option<(usize, usize)>
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0) }
+    ensures { (ec : ℕ) → (dl : ℕ) → result ≡ Some (ec, dl) → (ec ≤ max_events) × (dl ≤ length buf.now) }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut events: usize = 0;
+    let mut data_lines: usize = 0;
+    let mut has_data = false;
+    while pos < n {
+        let start = pos;
+        while pos < n && buf[pos] != b'\n' && buf[pos] != b'\r' {
+            if buf[pos] == 0 {
+                return None;
+            }
+            pos += 1;
+        }
+        let end = pos;
+        if pos < n {
+            if buf[pos] == b'\r' {
+                pos += 1;
+                if pos < n && buf[pos] == b'\n' {
+                    pos += 1;
+                }
+            } else {
+                pos += 1;
+            }
+        }
+        let llen = end - start;
+        if llen == 0 {
+            if has_data {
+                if events >= max_events {
+                    return None;
+                }
+                events += 1;
+                has_data = false;
+            }
+        } else if llen >= 5
+            && buf[start] == b'd'
+            && buf[start + 1] == b'a'
+            && buf[start + 2] == b't'
+            && buf[start + 3] == b'a'
+            && buf[start + 4] == b':'
+        {
+            data_lines += 1;
+            has_data = true;
+        }
+    }
+    Some((events, data_lines))
+}

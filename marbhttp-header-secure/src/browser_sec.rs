@@ -80,7 +80,13 @@ macro_rules! def_browser_sec_header {
                     let s = trim_ows(input); ensure!(!s.is_empty(), BrowserSecError::Empty);
                     def_browser_sec_header!(@parse s, $ci, $($var => $wire),+) }
                 #[doc = "Returns the canonical lowercase wire byte representation."] #[inline(always)] pub const fn as_bytes(self) -> &'static [u8] { match self { $(Self::$var => $wire,)+ } }
-                #[doc = "Encodes this header value into `out`."] #[inline] pub fn encode<S: ByteSink + ?Sized>(self, out: &mut S) -> Result<usize, SinkOverflow> { let b = self.as_bytes(); out.try_extend_from_slice(b)?; Ok(b.len()) }
+                #[doc = "Encodes this header value into `out`."]
+                #[inline]
+                pub fn encode<S: ByteSink + ?Sized>(self, out: &mut S) -> Result<usize, SinkOverflow> {
+                    let b = self.as_bytes();
+                    out.try_extend_from_slice(b)?;
+                    Ok(b.len())
+                }
             }
             impl core::fmt::Display for $ty { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.write_str(core::str::from_utf8(self.as_bytes()).unwrap_or("")) } }
             impl<'a> TypedHeader<'a> for $ty {
@@ -89,31 +95,67 @@ macro_rules! def_browser_sec_header {
                 #[inline] fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> { Self::encode(*self, out) }
             } }; }
 def_browser_sec_header! { /// W3C Fetch Metadata `Sec-Fetch-Site` request header value.
-pub enum SecFetchSite (b"sec-fetch-site", false) { CrossSite => (b"cross-site", "`cross-site`"), SameOrigin => (b"same-origin", "`same-origin`"), SameSite => (b"same-site", "`same-site`"), None => (b"none", "`none` (user-initiated navigation)") } }
+pub enum SecFetchSite (b"sec-fetch-site", false) {
+    CrossSite => (b"cross-site", "`cross-site`"),
+    SameOrigin => (b"same-origin", "`same-origin`"),
+    SameSite => (b"same-site", "`same-site`"),
+    None => (b"none", "`none` (user-initiated navigation)")
+} }
 def_browser_sec_header! { /// W3C Fetch Metadata `Sec-Fetch-Mode` request header value.
-pub enum SecFetchMode (b"sec-fetch-mode", false) { Cors => (b"cors", "`cors`"), Navigate => (b"navigate", "`navigate`"), NoCors => (b"no-cors", "`no-cors`"), SameOrigin => (b"same-origin", "`same-origin`"), Websocket => (b"websocket", "`websocket`") } }
+pub enum SecFetchMode (b"sec-fetch-mode", false) {
+    Cors => (b"cors", "`cors`"),
+    Navigate => (b"navigate", "`navigate`"),
+    NoCors => (b"no-cors", "`no-cors`"),
+    SameOrigin => (b"same-origin", "`same-origin`"),
+    Websocket => (b"websocket", "`websocket`")
+} }
 def_browser_sec_header! { /// W3C Fetch Metadata `Sec-Fetch-Dest` request header value.
 pub enum SecFetchDest (b"sec-fetch-dest", fetch_dest) {
-    Audio => (b"audio", "`audio`"), Audioworklet => (b"audioworklet", "`audioworklet`"), Document => (b"document", "`document`"), Embed => (b"embed", "`embed`"), Empty => (b"empty", "`empty`"), Font => (b"font", "`font`"), Frame => (b"frame", "`frame`"),
-    Iframe => (b"iframe", "`iframe`"), Image => (b"image", "`image`"), Manifest => (b"manifest", "`manifest`"), Object => (b"object", "`object`"), Paintworklet => (b"paintworklet", "`paintworklet`"), Report => (b"report", "`report`"), Script => (b"script", "`script`"),
-    Serviceworker => (b"serviceworker", "`serviceworker`"), Sharedworker => (b"sharedworker", "`sharedworker`"), Style => (b"style", "`style`"), Track => (b"track", "`track`"), Video => (b"video", "`video`"), Worker => (b"worker", "`worker`"), Xslt => (b"xslt", "`xslt`"),
+    Audio => (b"audio", "`audio`"), Audioworklet => (b"audioworklet", "`audioworklet`"),
+    Document => (b"document", "`document`"), Embed => (b"embed", "`embed`"),
+    Empty => (b"empty", "`empty`"), Font => (b"font", "`font`"), Frame => (b"frame", "`frame`"),
+    Iframe => (b"iframe", "`iframe`"), Image => (b"image", "`image`"),
+    Manifest => (b"manifest", "`manifest`"), Object => (b"object", "`object`"),
+    Paintworklet => (b"paintworklet", "`paintworklet`"), Report => (b"report", "`report`"),
+    Script => (b"script", "`script`"), Serviceworker => (b"serviceworker", "`serviceworker`"),
+    Sharedworker => (b"sharedworker", "`sharedworker`"), Style => (b"style", "`style`"),
+    Track => (b"track", "`track`"), Video => (b"video", "`video`"),
+    Worker => (b"worker", "`worker`"), Xslt => (b"xslt", "`xslt`"),
 } }
 def_browser_sec_header! { /// W3C Fetch Metadata `Sec-Fetch-User` request header value (`?1`).
 pub enum SecFetchUser (b"sec-fetch-user", false) { UserActivated => (b"?1", "`?1` (request triggered by user activation)") } }
 def_browser_sec_header! { /// HTML `Cross-Origin-Opener-Policy` response header value.
-pub enum CrossOriginOpenerPolicy (b"cross-origin-opener-policy", false) { UnsafeNone => (b"unsafe-none", "`unsafe-none`"), SameOriginAllowPopups => (b"same-origin-allow-popups", "`same-origin-allow-popups`"), SameOrigin => (b"same-origin", "`same-origin`") } }
+pub enum CrossOriginOpenerPolicy (b"cross-origin-opener-policy", false) {
+    UnsafeNone => (b"unsafe-none", "`unsafe-none`"),
+    SameOriginAllowPopups => (b"same-origin-allow-popups", "`same-origin-allow-popups`"),
+    SameOrigin => (b"same-origin", "`same-origin`")
+} }
 def_browser_sec_header! { /// HTML `Cross-Origin-Embedder-Policy` response header value.
-pub enum CrossOriginEmbedderPolicy (b"cross-origin-embedder-policy", false) { UnsafeNone => (b"unsafe-none", "`unsafe-none`"), RequireCorp => (b"require-corp", "`require-corp`"), Credentialless => (b"credentialless", "`credentialless`") } }
+pub enum CrossOriginEmbedderPolicy (b"cross-origin-embedder-policy", false) {
+    UnsafeNone => (b"unsafe-none", "`unsafe-none`"),
+    RequireCorp => (b"require-corp", "`require-corp`"),
+    Credentialless => (b"credentialless", "`credentialless`")
+} }
 def_browser_sec_header! { /// Fetch `Cross-Origin-Resource-Policy` response header value.
-pub enum CrossOriginResourcePolicy (b"cross-origin-resource-policy", false) { SameSite => (b"same-site", "`same-site`"), SameOrigin => (b"same-origin", "`same-origin`"), CrossOrigin => (b"cross-origin", "`cross-origin`") } }
+pub enum CrossOriginResourcePolicy (b"cross-origin-resource-policy", false) {
+    SameSite => (b"same-site", "`same-site`"),
+    SameOrigin => (b"same-origin", "`same-origin`"),
+    CrossOrigin => (b"cross-origin", "`cross-origin`")
+} }
 def_browser_sec_header! { /// Fetch `X-Content-Type-Options` response header value (`nosniff`).
 pub enum XContentTypeOptions (b"x-content-type-options", true) { NoSniff => (b"nosniff", "`nosniff`") } }
 def_browser_sec_header! { /// RFC 7034 / HTML `X-Frame-Options` response header value.
 pub enum XFrameOptions (b"x-frame-options", true) { Deny => (b"deny", "`deny`"), SameOrigin => (b"sameorigin", "`sameorigin`") } }
 def_browser_sec_header! { /// W3C Referrer Policy `Referrer-Policy` response header value.
 pub enum ReferrerPolicy (b"referrer-policy", referrer) {
-    NoReferrer => (b"no-referrer", "`no-referrer`"), NoReferrerWhenDowngrade => (b"no-referrer-when-downgrade", "`no-referrer-when-downgrade`"), Origin => (b"origin", "`origin`"), OriginWhenCrossOrigin => (b"origin-when-cross-origin", "`origin-when-cross-origin`"),
-    SameOrigin => (b"same-origin", "`same-origin`"), StrictOrigin => (b"strict-origin", "`strict-origin`"), StrictOriginWhenCrossOrigin => (b"strict-origin-when-cross-origin", "`strict-origin-when-cross-origin`"), UnsafeUrl => (b"unsafe-url", "`unsafe-url`"),
+    NoReferrer => (b"no-referrer", "`no-referrer`"),
+    NoReferrerWhenDowngrade => (b"no-referrer-when-downgrade", "`no-referrer-when-downgrade`"),
+    Origin => (b"origin", "`origin`"),
+    OriginWhenCrossOrigin => (b"origin-when-cross-origin", "`origin-when-cross-origin`"),
+    SameOrigin => (b"same-origin", "`same-origin`"),
+    StrictOrigin => (b"strict-origin", "`strict-origin`"),
+    StrictOriginWhenCrossOrigin => (b"strict-origin-when-cross-origin", "`strict-origin-when-cross-origin`"),
+    UnsafeUrl => (b"unsafe-url", "`unsafe-url`"),
 } }
 def_browser_sec_header! { /// HTML `Origin-Agent-Cluster` response header value (`?1` or `?0`).
 pub enum OriginAgentCluster (b"origin-agent-cluster", false) {
@@ -618,9 +660,8 @@ impl<'a> HardenedResponseHeaders<'a> {
             Ok(())
         });
     }
-    /// Transactionally writes all configured headers as HTTP/1.x `name: value\r\n` lines into `out` without heap allocation.
-    #[inline]
-    pub fn write_http1_headers<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
+    #[inline(never)]
+    fn write_http1_headers_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, SinkOverflow> {
         let mut csd_buf = [0u8; 80];
         let csd_len = self.format_csd(&mut csd_buf);
         let csd = &csd_buf[..csd_len];
@@ -645,7 +686,12 @@ impl<'a> HardenedResponseHeaders<'a> {
             return Ok(total);
         }
         out.reserve(total);
-        crate::sink::stage_atomic::<512, SinkOverflow>(&mut crate::sink::DynSinkRef(out), 0, |st| self.visit_headers_with_csd(csd, |name, val| st.push_hdr(name, val, name.len() + val.len() + 4)))
+        crate::sink::stage_atomic::<512, SinkOverflow>(out, 0, |st| self.visit_headers_with_csd(csd, |name, val| st.push_hdr(name, val, name.len() + val.len() + 4)))
+    }
+    /// Transactionally writes all configured headers as HTTP/1.x `name: value\r\n` lines into `out` without heap allocation.
+    #[inline]
+    pub fn write_http1_headers<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
+        self.write_http1_headers_dyn(&mut crate::sink::DynSinkRef(out))
     }
     /// Inserts or replaces all configured security headers into `headers` using [`crate::HeaderMap::insert`].
     #[cfg(feature = "alloc")]

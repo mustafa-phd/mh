@@ -5,6 +5,10 @@ name = "faf-bench"
 version = "0.1.0"
 edition = "2021"
 
+[lib]
+name = "timing"
+path = "src/timing.rs"
+
 [profile.release]
 opt-level = 3
 lto = "thin"

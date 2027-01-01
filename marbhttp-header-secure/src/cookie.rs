@@ -5,7 +5,10 @@
 //! let mut iter = parse_cookies(b"sid=abc123; theme=\"dark\"");
 //! assert_eq!((iter.next(), iter.next(), iter.next()), (Some(Ok((b"sid".as_slice(), b"abc123".as_slice()))), Some(Ok((b"theme".as_slice(), b"\"dark\"".as_slice()))), None));
 //! let sc = parse_set_cookie(b"sid=abc123; Path=/; Max-Age=3600; Secure; HttpOnly; SameSite=Strict; Partitioned").unwrap();
-//! assert_eq!((sc.name, sc.value, sc.path, sc.max_age, sc.secure, sc.http_only, sc.same_site, sc.partitioned), (b"sid".as_slice(), b"abc123".as_slice(), Some(b"/".as_slice()), Some(3600), true, true, Some(SameSite::Strict), true));
+//! assert_eq!(
+//!     (sc.name, sc.value, sc.path, sc.max_age, sc.secure, sc.http_only, sc.same_site, sc.partitioned),
+//!     (b"sid".as_slice(), b"abc123".as_slice(), Some(b"/".as_slice()), Some(3600), true, true, Some(SameSite::Strict), true),
+//! );
 //! ```
 
 use crate::{
@@ -14,7 +17,7 @@ use crate::{
 };
 #[cfg(feature = "alloc")]
 use crate::{
-    arena::{find_empty_slot, KeyValTable, INTMAP_EMPTY},
+    arena::{find_empty_slot, IntrusiveLink, IntrusiveList, KeyValTable, INTMAP_EMPTY},
     Span,
 };
 #[cfg(feature = "alloc")]
@@ -26,7 +29,9 @@ doc_enum! { /// Error returned when parsing, validating, or encoding a `Cookie` 
     EmptyName => "Cookie name was empty."; InvalidName => "Cookie name contained a byte outside RFC 9110 `tchar` (including CTLs, whitespace, `=`, `;`).";
     InvalidValue => "Cookie value violated RFC 6265 §4.1.1 `cookie-value` syntax or contained control bytes."; MissingEquals => "Cookie pair was missing the required `=` separator.";
     InvalidAttribute => "A `Set-Cookie` attribute was malformed, empty, or contained control bytes."; InsecurePrefix => "`Set-Cookie` `__Secure-` or `__Host-` prefix violated RFC 6265bis security invariants.";
-    SameSiteNoneWithoutSecure => "`Set-Cookie` `SameSite=None` requires the `Secure` attribute per RFC 6265bis."; PartitionedWithoutSecure => "`Set-Cookie` `Partitioned` requires the `Secure` attribute per CHIPS."; Overflow => "Destination [`ByteSink`] overflowed.";
+    SameSiteNoneWithoutSecure => "`Set-Cookie` `SameSite=None` requires the `Secure` attribute per RFC 6265bis.";
+    PartitionedWithoutSecure => "`Set-Cookie` `Partitioned` requires the `Secure` attribute per CHIPS.";
+    Overflow => "Destination [`ByteSink`] overflowed.";
 } }
 doc_enum! { /// Parsed `SameSite` attribute value from a `Set-Cookie` response header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum SameSite { Strict => "`SameSite=Strict`."; Lax => "`SameSite=Lax`."; None => "`SameSite=None`."; } }
@@ -104,7 +109,10 @@ pub struct SetCookie<'a> {
 impl_error_display!(CookieError {
     EmptyName => "empty cookie name", InvalidName => "invalid cookie name", InvalidValue => "invalid cookie value",
     MissingEquals => "missing '=' in cookie pair", InvalidAttribute => "invalid Set-Cookie attribute",
-    InsecurePrefix => "cookie prefix violates RFC 6265bis security invariants", SameSiteNoneWithoutSecure => "SameSite=None requires Secure attribute", PartitionedWithoutSecure => "Partitioned requires Secure attribute", Overflow => "cookie sink overflow",
+    InsecurePrefix => "cookie prefix violates RFC 6265bis security invariants",
+    SameSiteNoneWithoutSecure => "SameSite=None requires Secure attribute",
+    PartitionedWithoutSecure => "Partitioned requires Secure attribute",
+    Overflow => "cookie sink overflow",
 });
 crate::impl_from_sink_overflow!(CookieError => Overflow);
 #[inline(always)]
@@ -224,12 +232,9 @@ impl<'a> Cookie<'a> {
         })
     }
 }
-#[inline]
-fn write_cookie_pairs_to_sink<'a, S: ByteSink + ?Sized, I>(total: usize, pairs: I, out: &mut S) -> Result<usize, SinkOverflow>
-where
-    I: Iterator<Item = (&'a [u8], &'a [u8])>,
-{
-    let write_all = |s: &mut dyn ByteSink| -> Result<(), SinkOverflow> {
+#[inline(never)]
+fn write_cookie_pairs_dyn<'a>(total: usize, pairs: &mut dyn Iterator<Item = (&'a [u8], &'a [u8])>, out: &mut dyn ByteSink) -> Result<usize, SinkOverflow> {
+    fn emit_pairs<'a>(pairs: &mut dyn Iterator<Item = (&'a [u8], &'a [u8])>, s: &mut dyn ByteSink) -> Result<(), SinkOverflow> {
         for (idx, (name, value)) in pairs.enumerate() {
             if idx > 0 {
                 s.try_extend_from_slice(b"; ")?;
@@ -239,17 +244,24 @@ where
             s.try_extend_from_slice(value)?;
         }
         Ok(())
-    };
+    }
     if !out.claim_is_zero_fill()
         && let Some(dst) = out.try_claim_slice(total)
     {
-        let _ = write_all(&mut crate::SliceSink::new(dst));
+        let _ = emit_pairs(pairs, &mut crate::SliceSink::new(dst));
         return Ok(total);
     }
     if out.is_unbounded() {
         out.reserve(total);
     }
-    write_atomic(out, |s| write_all(&mut crate::sink::DynSinkRef(s)))
+    write_atomic(out, |s| emit_pairs(pairs, s))
+}
+#[inline]
+fn write_cookie_pairs_to_sink<'a, S: ByteSink + ?Sized, I>(total: usize, mut pairs: I, out: &mut S) -> Result<usize, SinkOverflow>
+where
+    I: Iterator<Item = (&'a [u8], &'a [u8])>,
+{
+    write_cookie_pairs_dyn(total, &mut pairs, &mut crate::sink::DynSinkRef(out))
 }
 #[inline(never)]
 fn validate_cookie_pairs_len(pairs: &[(&[u8], &[u8])]) -> Result<usize, CookieError> {
@@ -897,7 +909,9 @@ fn domain_matches_non_ip(request_host: &[u8], cd: &[u8]) -> bool {
     let split = request_host.len() - cd.len();
     request_host[split - 1] == b'.' && crate::eq_ascii_ci_fast(&request_host[split..], cd)
 }
-#[doc = "Returns `true` if `request_host` domain-matches `cookie_domain` per RFC 6265 §5.1.3.\n\nStrips a single leading `.` from `cookie_domain` (per RFC 6265 §5.2.3), performs ASCII case-insensitive comparison, and forbids suffix-matching against IPv4 or IPv6 literals."]
+/// Returns `true` if `request_host` domain-matches `cookie_domain` per RFC 6265 §5.1.3.
+///
+/// Strips a single leading `.` from `cookie_domain` (per RFC 6265 §5.2.3), performs ASCII case-insensitive comparison, and forbids suffix-matching against IPv4 or IPv6 literals.
 pub fn domain_matches(request_host: &[u8], cookie_domain: &[u8]) -> bool {
     let cd = cookie_domain.strip_prefix(b".").unwrap_or(cookie_domain);
     if request_host.is_empty() || cd.is_empty() || cd.starts_with(b".") || cd.ends_with(b".") {
@@ -944,7 +958,9 @@ impl SetCookie<'_> {
     pub fn is_expired_at(&self, now: HttpDate) -> Option<bool> {
         self.expires_date()?.ok().map(|exp| exp <= now)
     }
-    #[doc = "Returns `true` if this cookie has a `Domain` attribute that domain-matches `request_host` per RFC 6265 §5.1.3.\n\nReturns `false` for host-only cookies (`self.domain.is_none()`); use [`Self::matches_request_host`] when you also have the origin host."]
+    /// Returns `true` if this cookie has a `Domain` attribute that domain-matches `request_host` per RFC 6265 §5.1.3.
+    ///
+    /// Returns `false` for host-only cookies (`self.domain.is_none()`); use [`Self::matches_request_host`] when you also have the origin host.
     #[inline]
     pub fn matches_domain(&self, request_host: &[u8]) -> bool {
         self.domain.is_some_and(|d| domain_matches(request_host, d))
@@ -1471,10 +1487,8 @@ mod jar {
         path: Span,
         expires_at: i64,
         creation_seq: u64,
-        prev_in_domain: u32,
-        next_in_domain: u32,
-        prev_order: u32,
-        next_order: u32,
+        domain_link: IntrusiveLink<u32>,
+        order_link: IntrusiveLink<u32>,
         flags: u8,
         same_site: u8,
         partition_id: u16,
@@ -1522,15 +1536,13 @@ mod jar {
     }
     #[derive(Clone, Copy, Debug)]
     struct DomainChain {
-        head: u32,
-        tail: u32,
+        slots: IntrusiveList<u32>,
         count: u32,
         secure_count: u32,
-        prev_secure: u32,
-        next_secure: u32,
+        secure_link: IntrusiveLink<u32>,
     }
     impl DomainChain {
-        const EMPTY: Self = Self { head: COOKIE_SLOT_NONE, tail: COOKIE_SLOT_NONE, count: 0, secure_count: 0, prev_secure: COOKIE_SLOT_NONE, next_secure: COOKIE_SLOT_NONE };
+        const EMPTY: Self = Self { slots: IntrusiveList::EMPTY, count: 0, secure_count: 0, secure_link: IntrusiveLink::EMPTY };
     }
     struct SecureConflictQuery<'a> {
         request_host: &'a [u8],
@@ -1558,12 +1570,11 @@ mod jar {
             || DomainChain::EMPTY,
             |old_c, new_i, next_chains| {
                 let mut c = *old_c;
-                c.prev_secure = COOKIE_SLOT_NONE;
-                c.next_secure = COOKIE_SLOT_NONE;
+                c.secure_link = IntrusiveLink::EMPTY;
                 if c.secure_count > 0 {
-                    c.next_secure = new_sec_head;
+                    c.secure_link.next = new_sec_head;
                     if new_sec_head != COOKIE_SLOT_NONE {
-                        next_chains[new_sec_head as usize].prev_secure = new_i as u32;
+                        next_chains[new_sec_head as usize].secure_link.prev = new_i as u32;
                     }
                     new_sec_head = new_i as u32;
                 }
@@ -1601,8 +1612,7 @@ mod jar {
         buf: Vec<u8>,
         slots: Vec<CookieSlot>,
         free_head: u32,
-        order_head: u32,
-        order_tail: u32,
+        order: IntrusiveList<u32>,
         secure_count: u32,
         secure_bucket_head: u32,
         domains: KeyValTable<DomainChain>,
@@ -1624,8 +1634,7 @@ mod jar {
                 buf: Vec::new(),
                 slots: Vec::new(),
                 free_head: COOKIE_SLOT_NONE,
-                order_head: COOKIE_SLOT_NONE,
-                order_tail: COOKIE_SLOT_NONE,
+                order: IntrusiveList::EMPTY,
                 secure_count: 0,
                 secure_bucket_head: COOKIE_SLOT_NONE,
                 domains,
@@ -1689,25 +1698,20 @@ mod jar {
                 return None;
             }
             let h = hash_domain_ci(domain, self.domains.seed());
-            self.domains.find_by(h, |chain| {
-                let head = chain.head;
-                head != COOKIE_SLOT_NONE && crate::eq_ascii_ci_fast(self.slots[head as usize].domain.as_slice(&self.buf), domain)
-            })
+            self.domains.find_by(h, |chain| chain.slots.head().is_some_and(|head| crate::eq_ascii_ci_fast(self.slots[head as usize].domain.as_slice(&self.buf), domain)))
         }
         #[inline]
         fn get_or_insert_domain_bucket(&mut self, domain: &[u8]) -> usize {
             let seed = self.domains.ensure_seed();
             let h = hash_domain_ci(domain, seed);
-            let (bucket, existed) = match self.domains.table.probe_insert_by(h, |b| {
-                let head = self.domains.vals[b].head;
-                head != COOKIE_SLOT_NONE && crate::eq_ascii_ci_fast(self.slots[head as usize].domain.as_slice(&self.buf), domain)
-            }) {
-                Some(found) => found,
-                None => {
-                    grow_domain_table(&mut self.domains, &mut self.secure_bucket_head);
-                    (find_empty_slot::<false>(&self.domains.table.keys, self.domains.seed(), h), false)
-                }
-            };
+            let (bucket, existed) =
+                match self.domains.table.probe_insert_by(h, |b| self.domains.vals[b].slots.head().is_some_and(|head| crate::eq_ascii_ci_fast(self.slots[head as usize].domain.as_slice(&self.buf), domain))) {
+                    Some(found) => found,
+                    None => {
+                        grow_domain_table(&mut self.domains, &mut self.secure_bucket_head);
+                        (find_empty_slot::<false>(&self.domains.table.keys, self.domains.seed(), h), false)
+                    }
+                };
             if !existed {
                 self.domains.table.keys[bucket] = h;
                 self.domains.table.len += 1;
@@ -1717,20 +1721,7 @@ mod jar {
         }
         #[inline]
         fn unlink_order(&mut self, idx: u32) {
-            let prev = self.slots[idx as usize].prev_order;
-            let next = self.slots[idx as usize].next_order;
-            if prev == COOKIE_SLOT_NONE {
-                self.order_head = next;
-            } else {
-                self.slots[prev as usize].next_order = next;
-            }
-            if next == COOKIE_SLOT_NONE {
-                self.order_tail = prev;
-            } else {
-                self.slots[next as usize].prev_order = prev;
-            }
-            self.slots[idx as usize].prev_order = COOKIE_SLOT_NONE;
-            self.slots[idx as usize].next_order = COOKIE_SLOT_NONE;
+            self.order.unlink(idx, &mut self.slots, |slots, i| slots.get_mut(i as usize).map(|s| &mut s.order_link));
         }
         #[inline]
         fn free_slot(&mut self, idx: u32) {
@@ -1740,8 +1731,8 @@ mod jar {
             let pid = slot.partition_id;
             slot.flags = 0;
             slot.partition_id = PARTITION_NONE;
-            slot.prev_in_domain = COOKIE_SLOT_NONE;
-            slot.next_in_domain = self.free_head;
+            slot.domain_link.prev = COOKIE_SLOT_NONE;
+            slot.domain_link.next = self.free_head;
             self.free_head = idx;
             if pid != PARTITION_NONE
                 && let Some(aux) = self.aux.as_deref_mut()
@@ -1767,15 +1758,15 @@ mod jar {
             let mut cur_bucket = self.secure_bucket_head;
             while cur_bucket != COOKIE_SLOT_NONE {
                 let chain = self.domains.vals[cur_bucket as usize];
-                let mut cur = chain.head;
+                let mut cur = chain.slots.head().unwrap_or(COOKIE_SLOT_NONE);
                 while cur != COOKIE_SLOT_NONE {
                     let slot = self.slots[cur as usize];
                     if slot.has_flag(CF_SECURE) {
                         aux.secure_index.add_cookie(slot.partition_id, slot.domain.as_slice(&self.buf), slot.name.as_slice(&self.buf));
                     }
-                    cur = slot.next_in_domain;
+                    cur = slot.domain_link.next;
                 }
-                cur_bucket = chain.next_secure;
+                cur_bucket = chain.secure_link.next;
             }
         }
         #[cold]
@@ -1791,12 +1782,12 @@ mod jar {
             }
             let ki_seed = aux.key_index.kv.seed();
             aux.key_index.active = true;
-            let mut cur = self.order_head;
+            let mut cur = self.order.head().unwrap_or(COOKIE_SLOT_NONE);
             while cur != COOKIE_SLOT_NONE {
                 let slot = self.slots[cur as usize];
                 let h = hash_cookie_key(slot.partition_id, slot.domain.as_slice(&self.buf), slot.name.as_slice(&self.buf), slot.path.as_slice(&self.buf), ki_seed);
                 aux.key_index.insert_slot(h, cur);
-                cur = slot.next_order;
+                cur = slot.order_link.next;
             }
         }
         #[inline]
@@ -1825,13 +1816,13 @@ mod jar {
                 })?;
                 return Some(ki.kv.vals[b]);
             }
-            let mut cur = self.domains.vals[bucket].head;
+            let mut cur = self.domains.vals[bucket].slots.head().unwrap_or(COOKIE_SLOT_NONE);
             while cur != COOKIE_SLOT_NONE {
                 let slot = self.slots[cur as usize];
                 if slot.partition_id == partition_id && slot.name.as_slice(&self.buf) == name && slot.path.as_slice(&self.buf) == path {
                     return Some(cur);
                 }
-                cur = slot.next_in_domain;
+                cur = slot.domain_link.next;
             }
             None
         }
@@ -1842,10 +1833,9 @@ mod jar {
             self.secure_count += 1;
             if was_zero {
                 let old_head = self.secure_bucket_head;
-                self.domains.vals[bucket].prev_secure = COOKIE_SLOT_NONE;
-                self.domains.vals[bucket].next_secure = old_head;
+                self.domains.vals[bucket].secure_link = IntrusiveLink { prev: COOKIE_SLOT_NONE, next: old_head };
                 if old_head != COOKIE_SLOT_NONE {
-                    self.domains.vals[old_head as usize].prev_secure = bucket as u32;
+                    self.domains.vals[old_head as usize].secure_link.prev = bucket as u32;
                 }
                 self.secure_bucket_head = bucket as u32;
             }
@@ -1856,20 +1846,18 @@ mod jar {
             self.domains.vals[bucket].secure_count = next_cnt;
             self.secure_count = self.secure_count.saturating_sub(1);
             if next_cnt == 0 {
-                let prev = self.domains.vals[bucket].prev_secure;
-                let next = self.domains.vals[bucket].next_secure;
-                if prev == COOKIE_SLOT_NONE {
+                let link = self.domains.vals[bucket].secure_link;
+                if link.prev == COOKIE_SLOT_NONE {
                     if self.secure_bucket_head == bucket as u32 {
-                        self.secure_bucket_head = next;
+                        self.secure_bucket_head = link.next;
                     }
                 } else {
-                    self.domains.vals[prev as usize].next_secure = next;
+                    self.domains.vals[link.prev as usize].secure_link.next = link.next;
                 }
-                if next != COOKIE_SLOT_NONE {
-                    self.domains.vals[next as usize].prev_secure = prev;
+                if link.next != COOKIE_SLOT_NONE {
+                    self.domains.vals[link.next as usize].secure_link.prev = link.prev;
                 }
-                self.domains.vals[bucket].prev_secure = COOKIE_SLOT_NONE;
-                self.domains.vals[bucket].next_secure = COOKIE_SLOT_NONE;
+                self.domains.vals[bucket].secure_link = IntrusiveLink::EMPTY;
             }
         }
         #[inline]
@@ -1881,13 +1869,13 @@ mod jar {
                     let c = chains[src];
                     chains[dst] = c;
                     if c.secure_count > 0 {
-                        if c.prev_secure == COOKIE_SLOT_NONE {
+                        if c.secure_link.prev == COOKIE_SLOT_NONE {
                             *sec_head = dst as u32;
                         } else {
-                            chains[c.prev_secure as usize].next_secure = dst as u32;
+                            chains[c.secure_link.prev as usize].secure_link.next = dst as u32;
                         }
-                        if c.next_secure != COOKIE_SLOT_NONE {
-                            chains[c.next_secure as usize].prev_secure = dst as u32;
+                        if c.secure_link.next != COOKIE_SLOT_NONE {
+                            chains[c.secure_link.next as usize].secure_link.prev = dst as u32;
                         }
                     }
                 });
@@ -1919,17 +1907,7 @@ mod jar {
         #[inline]
         fn unlink_slot_direct(&mut self, bucket: usize, cur: u32) {
             let slot = self.slots[cur as usize];
-            if slot.prev_in_domain == COOKIE_SLOT_NONE {
-                self.domains.vals[bucket].head = slot.next_in_domain;
-            } else {
-                self.slots[slot.prev_in_domain as usize].next_in_domain = slot.next_in_domain;
-            }
-            if slot.next_in_domain == COOKIE_SLOT_NONE {
-                self.domains.vals[bucket].tail = slot.prev_in_domain;
-            } else {
-                self.slots[slot.next_in_domain as usize].prev_in_domain = slot.prev_in_domain;
-            }
-            self.slots[cur as usize].prev_in_domain = COOKIE_SLOT_NONE;
+            self.domains.vals[bucket].slots.unlink(cur, &mut self.slots, |slots, i| slots.get_mut(i as usize).map(|s| &mut s.domain_link));
             self.domains.vals[bucket].count = self.domains.vals[bucket].count.saturating_sub(1);
             if slot.has_flag(CF_SECURE) {
                 if let Some(aux) = self.aux.as_deref_mut()
@@ -1944,10 +1922,10 @@ mod jar {
         }
         fn retain_in_bucket(&mut self, bucket: usize, mut keep: impl FnMut(u32, CookieSlot) -> bool) -> usize {
             let mut removed = 0usize;
-            let mut cur = self.domains.vals[bucket].head;
+            let mut cur = self.domains.vals[bucket].slots.head().unwrap_or(COOKIE_SLOT_NONE);
             while cur != COOKIE_SLOT_NONE {
                 let slot = self.slots[cur as usize];
-                let next = slot.next_in_domain;
+                let next = slot.domain_link.next;
                 if !keep(cur, slot) {
                     self.unlink_slot_direct(bucket, cur);
                     removed += 1;
@@ -2002,7 +1980,7 @@ mod jar {
             if self.domains.vals[bucket].secure_count == 0 {
                 return false;
             }
-            let mut cur = self.domains.vals[bucket].head;
+            let mut cur = self.domains.vals[bucket].slots.head().unwrap_or(COOKIE_SLOT_NONE);
             while cur != COOKIE_SLOT_NONE {
                 let slot = self.slots[cur as usize];
                 if slot.partition_id == q.partition_id && slot.has_flag(CF_SECURE) && !slot.is_expired_at(q.now_secs) && (allow_host_only || !slot.has_flag(CF_HOST_ONLY)) && slot.name.as_slice(&self.buf) == q.name {
@@ -2011,7 +1989,7 @@ mod jar {
                         return true;
                     }
                 }
-                cur = slot.next_in_domain;
+                cur = slot.domain_link.next;
             }
             false
         }
@@ -2059,11 +2037,10 @@ mod jar {
                 while cur_bucket != COOKIE_SLOT_NONE {
                     let bucket = cur_bucket as usize;
                     let chain = self.domains.vals[bucket];
-                    cur_bucket = chain.next_secure;
-                    let head = chain.head;
-                    if head == COOKIE_SLOT_NONE {
+                    cur_bucket = chain.secure_link.next;
+                    let Some(head) = chain.slots.head() else {
                         continue;
-                    }
+                    };
                     let bucket_dom = self.slots[head as usize].domain.as_slice(&self.buf);
                     if bucket_dom.len() >= q.cookie_domain.len() && domain_matches_non_ip(bucket_dom, q.cookie_domain) && self.bucket_has_conflicting_secure(bucket, true, q) {
                         return true;
@@ -2074,17 +2051,16 @@ mod jar {
         }
         #[inline]
         fn evict_oldest_in_bucket(&mut self, bucket: usize) -> bool {
-            let oldest = self.domains.vals[bucket].tail;
-            if oldest == COOKIE_SLOT_NONE {
+            let Some(oldest) = self.domains.vals[bucket].slots.tail() else {
                 return false;
-            }
+            };
             self.unlink_and_prune_bucket(bucket, oldest);
             true
         }
         fn evict_oldest_global(&mut self, exclude_slot: Option<u32>) -> bool {
-            let mut oldest = self.order_head;
+            let mut oldest = self.order.head().unwrap_or(COOKIE_SLOT_NONE);
             if oldest != COOKIE_SLOT_NONE && Some(oldest) == exclude_slot {
-                oldest = self.slots[oldest as usize].next_order;
+                oldest = self.slots[oldest as usize].order_link.next;
             }
             if oldest == COOKIE_SLOT_NONE {
                 return false;
@@ -2100,8 +2076,7 @@ mod jar {
             self.buf.clear();
             self.slots.clear();
             self.free_head = COOKIE_SLOT_NONE;
-            self.order_head = COOKIE_SLOT_NONE;
-            self.order_tail = COOKIE_SLOT_NONE;
+            self.order = IntrusiveList::EMPTY;
             self.live_bytes = 0;
             self.dead_bytes = 0;
             self.min_expires_at = i64::MAX;
@@ -2388,8 +2363,6 @@ mod jar {
             let creation_seq = self.next_seq;
             self.next_seq = self.next_seq.wrapping_add(1);
             let bucket = self.get_or_insert_domain_bucket(cookie_domain.as_slice());
-            let old_head = self.domains.vals[bucket].head;
-            let old_tail = self.order_tail;
             let new_slot = CookieSlot {
                 name: name_span,
                 value: val_span,
@@ -2397,17 +2370,15 @@ mod jar {
                 path: path_span,
                 expires_at,
                 creation_seq,
-                prev_in_domain: COOKIE_SLOT_NONE,
-                next_in_domain: old_head,
-                prev_order: old_tail,
-                next_order: COOKIE_SLOT_NONE,
+                domain_link: IntrusiveLink::EMPTY,
+                order_link: IntrusiveLink::EMPTY,
                 flags,
                 same_site,
                 partition_id,
             };
             let slot_idx = if self.free_head != COOKIE_SLOT_NONE {
                 let idx = self.free_head;
-                self.free_head = self.slots[idx as usize].next_in_domain;
+                self.free_head = self.slots[idx as usize].domain_link.next;
                 self.slots[idx as usize] = new_slot;
                 idx
             } else {
@@ -2415,18 +2386,8 @@ mod jar {
                 self.slots.push(new_slot);
                 idx
             };
-            if old_head == COOKIE_SLOT_NONE {
-                self.domains.vals[bucket].tail = slot_idx;
-            } else {
-                self.slots[old_head as usize].prev_in_domain = slot_idx;
-            }
-            if old_tail == COOKIE_SLOT_NONE {
-                self.order_head = slot_idx;
-            } else {
-                self.slots[old_tail as usize].next_order = slot_idx;
-            }
-            self.order_tail = slot_idx;
-            self.domains.vals[bucket].head = slot_idx;
+            self.domains.vals[bucket].slots.push_front(slot_idx, &mut self.slots, |slots, i| slots.get_mut(i as usize).map(|s| &mut s.domain_link));
+            self.order.push_back(slot_idx, &mut self.slots, |slots, i| slots.get_mut(i as usize).map(|s| &mut s.order_link));
             self.domains.vals[bucket].count += 1;
             if (flags & CF_SECURE) != 0 {
                 self.inc_bucket_secure(bucket);
@@ -2521,7 +2482,7 @@ mod jar {
             let req_path = if q.request_path.is_empty() { b"/".as_slice() } else { q.request_path };
             let target_pid = q.ctx.and_then(|c| c.partition_key).and_then(|pk| self.find_partition_id(pk));
             self.visit_domain_suffix_buckets(q.request_host, is_ip_literal(q.request_host), |bucket, exact, _| {
-                let mut cur = self.domains.vals[bucket].head;
+                let mut cur = self.domains.vals[bucket].slots.head().unwrap_or(COOKIE_SLOT_NONE);
                 while cur != COOKIE_SLOT_NONE {
                     let slot = self.slots[cur as usize];
                     let ctx_ok = match q.ctx {
@@ -2540,7 +2501,7 @@ mod jar {
                     {
                         out.push(cur);
                     }
-                    cur = slot.next_in_domain;
+                    cur = slot.domain_link.next;
                 }
                 false
             });

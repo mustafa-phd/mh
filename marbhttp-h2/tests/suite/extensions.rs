@@ -1,5 +1,5 @@
 use super::common::{cli, enc_frame, enc_headers, enc_raw_settings, get4, hdr_f, pf, srv};
-use marbhttp_h2::{Frame, FrameHeader, FrameType, H2Config, H2Connection, H2Error, H2Event, Setting, SettingId, SettingsIter, MIN_MAX_FRAME_SIZE};
+use marbhttp_h2::{Frame, FrameHeader, FrameType, H2Connection, H2Error, H2Event, Setting, SettingId, SettingsIter, MIN_MAX_FRAME_SIZE};
 
 #[test]
 fn extension_settings_handshake_and_unknown_rejection() {
@@ -35,7 +35,7 @@ fn remote_extension_settings_last_value_wins_cap_32_and_transactional_rollback()
 #[test]
 fn h2c_upgrade_records_peer_extension_settings() {
     let req = b"GET /ext HTTP/1.1\r\nHost: ext.example\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: TUQAAAAB\r\n\r\n";
-    let (conn, _, _) = H2Connection::from_h2c_upgrade(H2Config::new(), req).unwrap();
+    let (conn, _, _) = H2Connection::from_h2c_upgrade(super::common::h2_cfg(), req).unwrap();
     assert_eq!((conn.remote_extension_setting(0x4d44), conn.remote_extension_settings().collect::<Vec<_>>()), (Some(1), vec![(0x4d44, 1)]));
 }
 
@@ -65,7 +65,7 @@ fn extension_frame_register_unregister_dispatch_and_send_validation() {
 
 #[test]
 fn extension_frame_enforces_continuation_interleaving_and_flood_limits() {
-    let mut s1 = H2Connection::new(H2Config::new().with_max_control_frames(2));
+    let mut s1 = super::common::srv_cfg(super::common::h2_cfg().with_max_control_frames(2));
     s1.register_extension_frame_type(0x4d).unwrap();
     let ext = enc_frame(&Frame::Unknown { header: FrameHeader { length: 2, frame_type: FrameType::Unknown(0x4d), flags: 0, stream_id: 0 }, payload: b"ok" });
     assert_eq!(s1.feed_frame(&ext).unwrap().0.stream_id(), None);

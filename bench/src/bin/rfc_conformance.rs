@@ -1,7 +1,7 @@
 use bench::items;
 
 items! {
-    use bench::{die_arg, diff_oracle::{check_monotonic_secure, drive_sse, trim_ows, RequestOracle, ResponseOracle}, httpbin_mh, loopback::{h1_exchange, h2_connect_and_handshake, h2c_client_roundtrip, read_h2_frame, run_h3_wt_udp_loopback, serve_h2_conn, spawn_h1_loopback, spawn_h2_loopback, HttpbinLoopback, H1_LOOPBACK_CASES}, parse_flags, parse_json_bytes, push_json_str, take_flag_val, DiffReport, JVal};
+    use bench::{decode_hex, die_arg, diff_oracle::{check_monotonic_secure, drive_sse, trim_ows, RequestOracle, ResponseOracle}, hex_nibble, httpbin_mh, loopback::{h1_exchange, h2_connect_and_handshake, h2c_client_roundtrip, read_h2_frame, run_h3_wt_udp_loopback, serve_h2_conn, spawn_h1_loopback, spawn_h2_loopback, HttpbinLoopback, H1_LOOPBACK_CASES}, parse_flags, parse_json_bytes, push_json_str, take_flag_val, write_json_str_array, DiffReport, JVal};
     use marbhttp_body::{decode_chunked_with_trailers, BodyConfig};
     use marbhttp_body_secure::{decode_secure_chunked_with_trailers, SecureBodyConfig};
     use marbhttp_h2::{encode_frame, huffman_decode, huffman_encode, parse_frame, validate_h2_request, validate_h2_response, validate_h2_trailers, ErrorCode, Frame, FrameHeader, FrameType, H2Config, H2Connection, H2Event, HeaderBlockScratch, HpackDecoder, HpackEncoder, StreamPriority, CLIENT_PREFACE, MIN_MAX_FRAME_SIZE};
@@ -31,6 +31,17 @@ items! {
         }
     }
     #[derive(Debug, Clone, PartialEq, Eq)] struct SuiteStats { name: String, passed: usize, failed: usize, skipped: usize }
+    impl SuiteStats {
+        const fn status_str(&self) -> &'static str {
+            if self.failed > 0 {
+                "failed"
+            } else if self.passed > 0 {
+                "verified"
+            } else {
+                "skipped"
+            }
+        }
+    }
     #[derive(Debug, Default, Clone, PartialEq, Eq)]
     struct OracleReport {
         status: H2SpecStatus,
@@ -46,212 +57,65 @@ items! {
         nist_800_53: &'static [&'static str],
         nist_ssdf: &'static [&'static str],
     }
-    fn suite_standards(name: &str) -> &'static [&'static str] {
+    #[derive(Debug, Clone, Copy)]
+    struct SuiteMeta {
+        standards: &'static [&'static str],
+        compliance: ComplianceMapping,
+    }
+    const ASVS_CORE: &[&str] = &["V2.2.1", "V4.2.1", "V15.3.1"];
+    const ASVS_PARSE_DOS: &[&str] = &["V2.2.1", "V15.3.1"];
+    const ASVS_SMUGGLE: &[&str] = &["V1.2.6", "V2.2.1", "V4.2.1"];
+    const NIST_SI10: &[&str] = &["SI-10"];
+    const NIST_SI10_SC5: &[&str] = &["SI-10", "SC-5"];
+    const SSDF_PW6_PW8: &[&str] = &["PW.6", "PW.8"];
+    const SSDF_PW8: &[&str] = &["PW.8"];
+    const SSDF_PW8_RV1: &[&str] = &["PW.8", "RV.1"];
+    const fn meta(standards: &'static [&'static str], rfcs: &'static [&'static str], cwes: &'static [&'static str], owasp_asvs_5: &'static [&'static str], nist_800_53: &'static [&'static str], nist_ssdf: &'static [&'static str]) -> SuiteMeta {
+        SuiteMeta { standards, compliance: ComplianceMapping { rfcs, cwes, owasp_asvs_5, nist_800_53, nist_ssdf } }
+    }
+    fn suite_meta(name: &str) -> SuiteMeta {
         match name {
-            "rfc9110_9111_9112" => &["RFC 9110", "RFC 9111", "RFC 9112"],
-            "rfc9113_h2spec_hpack" => &["RFC 9113", "RFC 7541"],
-            "rfc9114_h3spec_qpack" => &["RFC 9114", "RFC 9204", "RFC 9297"],
-            "rfc3986_uri" | "corpora_wpt_url" => &["RFC 3986", "WHATWG URL"],
-            "rfc9651_structured_fields" | "corpora_structured_fields" => &["RFC 9651"],
-            "rfc9111_cache" | "corpora_cache_tests" => &["RFC 9111"],
-            "wpt_cookie_cors" => &["RFC 6265bis", "Fetch CORS", "CHIPS"],
-            "corpora_wpt_cookies_cors" => &["RFC 6265bis", "Fetch CORS"],
-            "corpora_wpt_fetch_headers" => &["RFC 9110", "WHATWG Fetch"],
-            "rfc9421_http_sig" => &["RFC 9421"],
-            "rfc9530_digest" => &["RFC 9530"],
-            "loopback_tcp_h1_h2c" => &["RFC 9112", "RFC 9113"],
-            "loopback_udp_h3_wt" => &["RFC 9114", "RFC 9204", "RFC 9297", "WebTransport"],
-            "live_oracle_httpbin" => &["RFC 9110", "RFC 9112", "httpbin"],
-            "live_oracle_wire_diff" => &["RFC 9112", "RFC 9204", "Differential"],
-            "corpora_hpack_test_case" => &["RFC 7541"],
-            "corpora_qifs" => &["RFC 9204"],
-            "corpora_http_garden" | "corpora_llhttp" => &["RFC 9112"],
-            "corpora_wpt_eventsource" => &["WHATWG SSE"],
-            "corpora_h3spec" => &["RFC 9114", "RFC 9204"],
-            "external_corpora" => &["External Corpora"],
-            "external_tools" => &["RFC 9113", "h2spec"],
-            _ => &[],
+            "rfc9110_9111_9112" => meta(&["RFC 9110", "RFC 9111", "RFC 9112"], &["RFC 9110 §5.5", "RFC 9110 §13.1", "RFC 9111 §5.2", "RFC 9112 §3", "RFC 9112 §6.3", "RFC 9112 §7.1"], &["CWE-444", "CWE-113", "CWE-20", "CWE-400"], ASVS_CORE, NIST_SI10_SC5, SSDF_PW6_PW8),
+            "rfc9113_h2spec_hpack" => meta(&["RFC 9113", "RFC 7541"], &["RFC 9113 §4.1", "RFC 9113 §6.5", "RFC 9113 §8.2", "RFC 7541 §4.2", "RFC 7541 §5.2"], &["CWE-444", "CWE-113", "CWE-400", "CWE-770"], ASVS_CORE, NIST_SI10_SC5, SSDF_PW6_PW8),
+            "rfc9114_h3spec_qpack" => meta(&["RFC 9114", "RFC 9204", "RFC 9297"], &["RFC 9114 §4.1", "RFC 9114 §4.2", "RFC 9114 §7.2", "RFC 9204 §4.5", "RFC 9297 §3.2"], &["CWE-444", "CWE-113", "CWE-400", "CWE-770"], ASVS_CORE, NIST_SI10_SC5, SSDF_PW6_PW8),
+            "rfc3986_uri" | "corpora_wpt_url" => meta(&["RFC 3986", "WHATWG URL"], &["RFC 3986 §3.2", "RFC 3986 §3.3", "RFC 3986 §5.2", "RFC 9110 §4.2"], &["CWE-20", "CWE-444", "CWE-918"], &["V2.2.1", "V13.4.1"], &["SI-10", "SC-7"], SSDF_PW6_PW8),
+            "rfc9651_structured_fields" | "corpora_structured_fields" => meta(&["RFC 9651"], &["RFC 9651 §3.3", "RFC 9651 §4.2", "RFC 9218 §4"], &["CWE-20", "CWE-113"], &["V2.2.1", "V4.2.2"], NIST_SI10, SSDF_PW6_PW8),
+            "rfc9111_cache" | "corpora_cache_tests" => meta(&["RFC 9111"], &["RFC 9111 §3", "RFC 9111 §4.1", "RFC 9111 §4.2", "RFC 9111 §5.2", "RFC 9211 §2", "RFC 9213 §2"], &["CWE-444", "CWE-524", "CWE-20"], &["V4.2.2", "V14.2.2"], &["SI-10", "SC-28"], SSDF_PW6_PW8),
+            "wpt_cookie_cors" => meta(&["RFC 6265bis", "Fetch CORS", "CHIPS"], &["RFC 6265bis §5.4", "RFC 6265bis §5.8", "Fetch CORS §4.9"], &["CWE-113", "CWE-346", "CWE-614", "CWE-1004", "CWE-1275"], &["V3.3.1", "V3.3.2", "V3.4.2"], &["SI-10", "SC-23", "AC-3"], SSDF_PW6_PW8),
+            "corpora_wpt_cookies_cors" => meta(&["RFC 6265bis", "Fetch CORS"], &["RFC 6265bis §5.4", "RFC 6265bis §5.8", "Fetch CORS §4.9"], &["CWE-113", "CWE-346", "CWE-614", "CWE-1004", "CWE-1275"], &["V3.3.1", "V3.3.2", "V3.4.2"], &["SI-10", "SC-23", "AC-3"], SSDF_PW6_PW8),
+            "corpora_wpt_fetch_headers" => meta(&["RFC 9110", "WHATWG Fetch"], &["RFC 9110 §5.1", "RFC 9110 §5.5", "Fetch §2.2.2"], &["CWE-113", "CWE-20", "CWE-444"], &["V1.2.6", "V2.2.1", "V4.2.2"], NIST_SI10, SSDF_PW6_PW8),
+            "corpora_wpt_mimesniff" => meta(&["RFC 9110", "WHATWG MIME Sniffing"], &["RFC 9110 §8.3.1", "WHATWG MIME Sniffing §4.4"], &["CWE-20", "CWE-430", "CWE-436"], &["V2.2.1", "V3.4.1", "V4.1.1"], NIST_SI10, SSDF_PW6_PW8),
+            "rfc9421_http_sig" => meta(&["RFC 9421"], &["RFC 9421 §2.5", "RFC 9421 §3.1", "RFC 9421 §4.1"], &["CWE-345", "CWE-347", "CWE-208"], &["V4.2.2", "V11.5.1"], &["SC-13", "SI-7", "SI-10"], &["PW.4", "PW.8"]),
+            "rfc9530_digest" => meta(&["RFC 9530"], &["RFC 9530 §2", "RFC 9530 §3", "RFC 9530 §4"], &["CWE-354", "CWE-208", "CWE-20"], &["V4.2.2", "V11.4.1"], &["SI-7", "SC-13", "SI-10"], &["PW.4", "PW.8"]),
+            "loopback_tcp_h1_h2c" => meta(&["RFC 9112", "RFC 9113"], &["RFC 9112 §6.3", "RFC 9112 §9.3", "RFC 9113 §3.4", "RFC 9113 §5.4"], &["CWE-444", "CWE-400", "CWE-20"], ASVS_CORE, NIST_SI10_SC5, SSDF_PW8),
+            "loopback_udp_h3_wt" => meta(&["RFC 9114", "RFC 9204", "RFC 9297", "WebTransport"], &["RFC 9114 §6.2", "RFC 9114 §7.2", "RFC 9204 §4.5", "RFC 9297 §3.2"], &["CWE-400", "CWE-770", "CWE-20"], &["V4.2.1", "V15.3.1"], NIST_SI10_SC5, SSDF_PW8),
+            "live_oracle_httpbin" => meta(&["RFC 9110", "RFC 9112", "httpbin"], &["RFC 9110 §9.3", "RFC 9112 §6.3", "RFC 6265bis §5.4"], &["CWE-444", "CWE-113", "CWE-918", "CWE-20"], &["V2.2.1", "V4.1.1", "V13.4.1"], &["SI-10", "SC-7"], SSDF_PW8),
+            "live_oracle_wire_diff" => meta(&["RFC 9112", "RFC 9204", "Differential"], &["RFC 9112 §3", "RFC 9112 §6.3", "RFC 9204 §2.2"], &["CWE-444", "CWE-20", "CWE-400"], ASVS_SMUGGLE, NIST_SI10_SC5, SSDF_PW8),
+            "corpora_hpack_test_case" => meta(&["RFC 7541"], &["RFC 7541 §4.2", "RFC 7541 §5.1", "RFC 7541 §6"], &["CWE-20", "CWE-400", "CWE-770"], ASVS_PARSE_DOS, NIST_SI10_SC5, SSDF_PW8),
+            "corpora_qifs" => meta(&["RFC 9204"], &["RFC 9204 §2.2", "RFC 9204 §4.3", "RFC 9204 §4.5"], &["CWE-20", "CWE-400", "CWE-770"], ASVS_PARSE_DOS, NIST_SI10_SC5, SSDF_PW8),
+            "corpora_http_garden" | "corpora_llhttp" => meta(&["RFC 9112"], &["RFC 9112 §3", "RFC 9112 §5.1", "RFC 9112 §6.3"], &["CWE-444", "CWE-113", "CWE-20"], ASVS_SMUGGLE, NIST_SI10, SSDF_PW8_RV1),
+            "corpora_wpt_eventsource" => meta(&["WHATWG SSE"], &["WHATWG SSE §9.2.6", "RFC 9110 §8.3"], &["CWE-20", "CWE-400"], ASVS_PARSE_DOS, NIST_SI10_SC5, SSDF_PW8),
+            "corpora_h3spec" => meta(&["RFC 9114", "RFC 9204"], &["RFC 9114 §4.1", "RFC 9114 §4.2", "RFC 9114 §7.2", "RFC 9204 §4.3"], &["CWE-444", "CWE-400", "CWE-770"], ASVS_CORE, NIST_SI10_SC5, SSDF_PW8),
+            "external_corpora" => meta(&["External Corpora"], &["RFC 9110", "RFC 9111", "RFC 9112", "RFC 9113", "RFC 9114", "RFC 9651"], &["CWE-444", "CWE-113", "CWE-20"], &["V2.2.1", "V4.2.1"], &["SI-10", "CA-2"], SSDF_PW8_RV1),
+            "external_tools" => meta(&["RFC 9113", "h2spec"], &["RFC 9113 §4", "RFC 9113 §5", "RFC 9113 §6", "RFC 9113 §8"], &["CWE-444", "CWE-400", "CWE-770"], ASVS_CORE, &["SI-10", "SC-5", "CA-2"], SSDF_PW8_RV1),
+            _ => meta(&[], &["RFC 9110"], &["CWE-20"], &["V2.2.1"], NIST_SI10, SSDF_PW8),
         }
     }
-    fn suite_compliance(name: &str) -> ComplianceMapping {
-        match name {
-            "rfc9110_9111_9112" => ComplianceMapping {
-                rfcs: &["RFC 9110 §5.5", "RFC 9110 §13.1", "RFC 9111 §5.2", "RFC 9112 §3", "RFC 9112 §6.3", "RFC 9112 §7.1"],
-                cwes: &["CWE-444", "CWE-113", "CWE-20", "CWE-400"],
-                owasp_asvs_5: &["V5.1.1", "V14.5.1", "V11.1.4"],
-                nist_800_53: &["SI-10", "SC-5"],
-                nist_ssdf: &["PW.6", "PW.8"],
-            },
-            "rfc9113_h2spec_hpack" => ComplianceMapping {
-                rfcs: &["RFC 9113 §4.1", "RFC 9113 §6.5", "RFC 9113 §8.2", "RFC 7541 §4.2", "RFC 7541 §5.2"],
-                cwes: &["CWE-444", "CWE-113", "CWE-400", "CWE-770"],
-                owasp_asvs_5: &["V5.1.1", "V11.1.4", "V14.5.1"],
-                nist_800_53: &["SI-10", "SC-5"],
-                nist_ssdf: &["PW.6", "PW.8"],
-            },
-            "rfc9114_h3spec_qpack" => ComplianceMapping {
-                rfcs: &["RFC 9114 §4.1", "RFC 9114 §4.2", "RFC 9114 §7.2", "RFC 9204 §4.5", "RFC 9297 §3.2"],
-                cwes: &["CWE-444", "CWE-113", "CWE-400", "CWE-770"],
-                owasp_asvs_5: &["V5.1.1", "V11.1.4", "V14.5.1"],
-                nist_800_53: &["SI-10", "SC-5"],
-                nist_ssdf: &["PW.6", "PW.8"],
-            },
-            "rfc3986_uri" | "corpora_wpt_url" => ComplianceMapping {
-                rfcs: &["RFC 3986 §3.2", "RFC 3986 §3.3", "RFC 3986 §5.2", "RFC 9110 §4.2"],
-                cwes: &["CWE-20", "CWE-444", "CWE-918"],
-                owasp_asvs_5: &["V5.1.3", "V12.6.1"],
-                nist_800_53: &["SI-10", "SC-7"],
-                nist_ssdf: &["PW.6", "PW.8"],
-            },
-            "rfc9651_structured_fields" | "corpora_structured_fields" => ComplianceMapping {
-                rfcs: &["RFC 9651 §3.3", "RFC 9651 §4.2", "RFC 9218 §4"],
-                cwes: &["CWE-20", "CWE-113"],
-                owasp_asvs_5: &["V5.1.1", "V14.4.1"],
-                nist_800_53: &["SI-10"],
-                nist_ssdf: &["PW.6", "PW.8"],
-            },
-            "rfc9111_cache" | "corpora_cache_tests" => ComplianceMapping {
-                rfcs: &["RFC 9111 §3", "RFC 9111 §4.1", "RFC 9111 §4.2", "RFC 9111 §5.2", "RFC 9211 §2", "RFC 9213 §2"],
-                cwes: &["CWE-444", "CWE-524", "CWE-20"],
-                owasp_asvs_5: &["V8.2.1", "V14.4.1"],
-                nist_800_53: &["SI-10", "SC-28"],
-                nist_ssdf: &["PW.6", "PW.8"],
-            },
-            "wpt_cookie_cors" | "corpora_wpt_cookies_cors" => ComplianceMapping {
-                rfcs: &["RFC 6265bis §5.4", "RFC 6265bis §5.8", "Fetch CORS §4.9"],
-                cwes: &["CWE-113", "CWE-346", "CWE-614", "CWE-1004", "CWE-1275"],
-                owasp_asvs_5: &["V3.4.1", "V3.4.2", "V3.4.3", "V14.4.5", "V14.5.3"],
-                nist_800_53: &["SI-10", "SC-23", "AC-3"],
-                nist_ssdf: &["PW.6", "PW.8"],
-            },
-            "corpora_wpt_fetch_headers" => ComplianceMapping {
-                rfcs: &["RFC 9110 §5.1", "RFC 9110 §5.5", "Fetch §2.2.2"],
-                cwes: &["CWE-113", "CWE-20", "CWE-444"],
-                owasp_asvs_5: &["V5.1.1", "V14.4.1", "V14.5.1"],
-                nist_800_53: &["SI-10"],
-                nist_ssdf: &["PW.6", "PW.8"],
-            },
-            "rfc9421_http_sig" => ComplianceMapping {
-                rfcs: &["RFC 9421 §2.5", "RFC 9421 §3.1", "RFC 9421 §4.1"],
-                cwes: &["CWE-345", "CWE-347", "CWE-208"],
-                owasp_asvs_5: &["V13.2.1", "V6.2.1"],
-                nist_800_53: &["SC-13", "SI-7", "SI-10"],
-                nist_ssdf: &["PW.4", "PW.8"],
-            },
-            "rfc9530_digest" => ComplianceMapping {
-                rfcs: &["RFC 9530 §2", "RFC 9530 §3", "RFC 9530 §4"],
-                cwes: &["CWE-354", "CWE-208", "CWE-20"],
-                owasp_asvs_5: &["V13.2.1", "V6.2.2"],
-                nist_800_53: &["SI-7", "SC-13", "SI-10"],
-                nist_ssdf: &["PW.4", "PW.8"],
-            },
-            "loopback_tcp_h1_h2c" => ComplianceMapping {
-                rfcs: &["RFC 9112 §6.3", "RFC 9112 §9.3", "RFC 9113 §3.4", "RFC 9113 §5.4"],
-                cwes: &["CWE-444", "CWE-400", "CWE-20"],
-                owasp_asvs_5: &["V5.1.1", "V11.1.4", "V14.5.1"],
-                nist_800_53: &["SI-10", "SC-5"],
-                nist_ssdf: &["PW.8"],
-            },
-            "loopback_udp_h3_wt" => ComplianceMapping {
-                rfcs: &["RFC 9114 §6.2", "RFC 9114 §7.2", "RFC 9204 §4.5", "RFC 9297 §3.2"],
-                cwes: &["CWE-400", "CWE-770", "CWE-20"],
-                owasp_asvs_5: &["V11.1.4", "V14.5.1"],
-                nist_800_53: &["SI-10", "SC-5"],
-                nist_ssdf: &["PW.8"],
-            },
-            "live_oracle_httpbin" => ComplianceMapping {
-                rfcs: &["RFC 9110 §9.3", "RFC 9112 §6.3", "RFC 6265bis §5.4"],
-                cwes: &["CWE-444", "CWE-113", "CWE-918", "CWE-20"],
-                owasp_asvs_5: &["V5.1.1", "V12.6.1", "V14.4.1"],
-                nist_800_53: &["SI-10", "SC-7"],
-                nist_ssdf: &["PW.8"],
-            },
-            "live_oracle_wire_diff" => ComplianceMapping {
-                rfcs: &["RFC 9112 §3", "RFC 9112 §6.3", "RFC 9204 §2.2"],
-                cwes: &["CWE-444", "CWE-20", "CWE-400"],
-                owasp_asvs_5: &["V5.1.1", "V14.5.1"],
-                nist_800_53: &["SI-10", "SC-5"],
-                nist_ssdf: &["PW.8"],
-            },
-            "corpora_hpack_test_case" => ComplianceMapping {
-                rfcs: &["RFC 7541 §4.2", "RFC 7541 §5.1", "RFC 7541 §6"],
-                cwes: &["CWE-20", "CWE-400", "CWE-770"],
-                owasp_asvs_5: &["V5.1.1", "V11.1.4"],
-                nist_800_53: &["SI-10", "SC-5"],
-                nist_ssdf: &["PW.8"],
-            },
-            "corpora_qifs" => ComplianceMapping {
-                rfcs: &["RFC 9204 §2.2", "RFC 9204 §4.3", "RFC 9204 §4.5"],
-                cwes: &["CWE-20", "CWE-400", "CWE-770"],
-                owasp_asvs_5: &["V5.1.1", "V11.1.4"],
-                nist_800_53: &["SI-10", "SC-5"],
-                nist_ssdf: &["PW.8"],
-            },
-            "corpora_http_garden" | "corpora_llhttp" => ComplianceMapping {
-                rfcs: &["RFC 9112 §3", "RFC 9112 §5.1", "RFC 9112 §6.3"],
-                cwes: &["CWE-444", "CWE-113", "CWE-20"],
-                owasp_asvs_5: &["V5.1.1", "V14.5.1"],
-                nist_800_53: &["SI-10"],
-                nist_ssdf: &["PW.8", "RV.1"],
-            },
-            "corpora_wpt_eventsource" => ComplianceMapping {
-                rfcs: &["WHATWG SSE §9.2.6", "RFC 9110 §8.3"],
-                cwes: &["CWE-20", "CWE-400"],
-                owasp_asvs_5: &["V5.1.1", "V11.1.4"],
-                nist_800_53: &["SI-10", "SC-5"],
-                nist_ssdf: &["PW.8"],
-            },
-            "corpora_h3spec" => ComplianceMapping {
-                rfcs: &["RFC 9114 §4.1", "RFC 9114 §4.2", "RFC 9114 §7.2", "RFC 9204 §4.3"],
-                cwes: &["CWE-444", "CWE-400", "CWE-770"],
-                owasp_asvs_5: &["V5.1.1", "V11.1.4", "V14.5.1"],
-                nist_800_53: &["SI-10", "SC-5"],
-                nist_ssdf: &["PW.8"],
-            },
-            "external_corpora" => ComplianceMapping {
-                rfcs: &["RFC 9110", "RFC 9111", "RFC 9112", "RFC 9113", "RFC 9114", "RFC 9651"],
-                cwes: &["CWE-444", "CWE-113", "CWE-20"],
-                owasp_asvs_5: &["V5.1.1", "V14.5.1"],
-                nist_800_53: &["SI-10", "CA-2"],
-                nist_ssdf: &["PW.8", "RV.1"],
-            },
-            "external_tools" => ComplianceMapping {
-                rfcs: &["RFC 9113 §4", "RFC 9113 §5", "RFC 9113 §6", "RFC 9113 §8"],
-                cwes: &["CWE-444", "CWE-400", "CWE-770"],
-                owasp_asvs_5: &["V5.1.1", "V11.1.4", "V14.5.1"],
-                nist_800_53: &["SI-10", "SC-5", "CA-2"],
-                nist_ssdf: &["PW.8", "RV.1"],
-            },
-            _ => ComplianceMapping {
-                rfcs: &["RFC 9110"],
-                cwes: &["CWE-20"],
-                owasp_asvs_5: &["V5.1.1"],
-                nist_800_53: &["SI-10"],
-                nist_ssdf: &["PW.8"],
-            },
-        }
-    }
-    fn write_json_str_array(out: &mut String, items: &[&str]) {
-        out.push('[');
-        for (i, item) in items.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            push_json_str(out, item);
-        }
-        out.push(']');
+    fn write_compliance_fields(out: &mut String, rfcs: &[&str], cwes: &[&str], asvs: &[&str], nist: &[&str], ssdf: &[&str]) {
+        out.push_str("\"rfcs\":");
+        write_json_str_array(out, rfcs);
+        out.push_str(",\"cwes\":");
+        write_json_str_array(out, cwes);
+        out.push_str(",\"owasp_asvs_5\":");
+        write_json_str_array(out, asvs);
+        out.push_str(",\"nist_800_53\":");
+        write_json_str_array(out, nist);
+        out.push_str(",\"nist_ssdf\":");
+        write_json_str_array(out, ssdf);
     }
     fn write_compliance_json(out: &mut String, c: ComplianceMapping) {
-        out.push_str("{\"rfcs\":");
-        write_json_str_array(out, c.rfcs);
-        out.push_str(",\"cwes\":");
-        write_json_str_array(out, c.cwes);
-        out.push_str(",\"owasp_asvs_5\":");
-        write_json_str_array(out, c.owasp_asvs_5);
-        out.push_str(",\"nist_800_53\":");
-        write_json_str_array(out, c.nist_800_53);
-        out.push_str(",\"nist_ssdf\":");
-        write_json_str_array(out, c.nist_ssdf);
+        out.push('{');
+        write_compliance_fields(out, c.rfcs, c.cwes, c.owasp_asvs_5, c.nist_800_53, c.nist_ssdf);
         out.push('}');
     }
     fn write_oracle_json(out: &mut String, name: &str, status: H2SpecStatus, required: bool, detail: &str) {
@@ -285,41 +149,67 @@ items! {
             write_oracle_json(&mut out, "httpbin_py", self.httpbin_py_oracle.status, self.httpbin_py_oracle.required, &self.httpbin_py_oracle.detail);
             out.push(',');
             write_oracle_json(&mut out, "wire_diff_h1_qpack", self.wire_diff_oracle.status, self.wire_diff_oracle.required, &self.wire_diff_oracle.detail);
-            let (mut agg_rfcs, mut agg_cwes, mut agg_asvs, mut agg_nist, mut agg_ssdf) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-            let push_unique = |dst: &mut Vec<&'static str>, src: &'static [&'static str]| {
-                for &item in src {
-                    if !dst.contains(&item) {
-                        dst.push(item);
+            #[derive(Default)]
+            struct ComplianceBucket {
+                rfcs: Vec<&'static str>,
+                cwes: Vec<&'static str>,
+                asvs: Vec<&'static str>,
+                nist: Vec<&'static str>,
+                ssdf: Vec<&'static str>,
+            }
+            impl ComplianceBucket {
+                fn push_unique(dst: &mut Vec<&'static str>, src: &'static [&'static str]) {
+                    for &item in src {
+                        if !dst.contains(&item) {
+                            dst.push(item);
+                        }
                     }
                 }
-            };
-            for st in &self.suites {
-                let c = suite_compliance(&st.name);
-                push_unique(&mut agg_rfcs, c.rfcs);
-                push_unique(&mut agg_cwes, c.cwes);
-                push_unique(&mut agg_asvs, c.owasp_asvs_5);
-                push_unique(&mut agg_nist, c.nist_800_53);
-                push_unique(&mut agg_ssdf, c.nist_ssdf);
+                fn add(&mut self, c: ComplianceMapping) {
+                    Self::push_unique(&mut self.rfcs, c.rfcs);
+                    Self::push_unique(&mut self.cwes, c.cwes);
+                    Self::push_unique(&mut self.asvs, c.owasp_asvs_5);
+                    Self::push_unique(&mut self.nist, c.nist_800_53);
+                    Self::push_unique(&mut self.ssdf, c.nist_ssdf);
+                }
+                fn write_fields(&self, out: &mut String) {
+                    write_compliance_fields(out, &self.rfcs, &self.cwes, &self.asvs, &self.nist, &self.ssdf);
+                }
+                fn write_obj(&self, out: &mut String) {
+                    out.push('{');
+                    self.write_fields(out);
+                    out.push('}');
+                }
             }
-            out.push_str("},\"compliance_summary\":{\"rfcs\":");
-            write_json_str_array(&mut out, &agg_rfcs);
-            out.push_str(",\"cwes\":");
-            write_json_str_array(&mut out, &agg_cwes);
-            out.push_str(",\"owasp_asvs_5\":");
-            write_json_str_array(&mut out, &agg_asvs);
-            out.push_str(",\"nist_800_53\":");
-            write_json_str_array(&mut out, &agg_nist);
-            out.push_str(",\"nist_ssdf\":");
-            write_json_str_array(&mut out, &agg_ssdf);
-            out.push_str("},\"suites\":[");
+            let (mut verified_b, mut skipped_b, mut failed_b) = (ComplianceBucket::default(), ComplianceBucket::default(), ComplianceBucket::default());
+            for st in &self.suites {
+                let c = suite_meta(&st.name).compliance;
+                match st.status_str() {
+                    "verified" => verified_b.add(c),
+                    "failed" => failed_b.add(c),
+                    _ => skipped_b.add(c),
+                }
+            }
+            out.push_str("},\"compliance_summary\":{");
+            verified_b.write_fields(&mut out);
+            out.push_str(",\"by_status\":{\"verified\":");
+            verified_b.write_obj(&mut out);
+            out.push_str(",\"skipped\":");
+            skipped_b.write_obj(&mut out);
+            out.push_str(",\"failed\":");
+            failed_b.write_obj(&mut out);
+            out.push_str("}},\"suites\":[");
             for (i, st) in self.suites.iter().enumerate() {
                 if i > 0 { out.push(','); }
+                let m = suite_meta(&st.name);
                 out.push_str("{\"name\":");
                 push_json_str(&mut out, &st.name);
+                out.push_str(",\"status\":");
+                push_json_str(&mut out, st.status_str());
                 let _ = std::fmt::Write::write_fmt(&mut out, format_args!(",\"passed\":{},\"failed\":{},\"skipped\":{},\"standards\":", st.passed, st.failed, st.skipped));
-                write_json_str_array(&mut out, suite_standards(&st.name));
+                write_json_str_array(&mut out, m.standards);
                 out.push_str(",\"compliance\":");
-                write_compliance_json(&mut out, suite_compliance(&st.name));
+                write_compliance_json(&mut out, m.compliance);
                 out.push('}');
             }
             out.push_str("]}");
@@ -874,11 +764,6 @@ items! {
     #[derive(Debug, Clone, Default, PartialEq, Eq)] struct ConformanceCli { help: bool, strict: bool, require_external: bool, json: bool, corpora_dir: Option<PathBuf> }
     fn parse_cli<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<ConformanceCli, String> { let mut cli = ConformanceCli::default(); parse_flags(args, |a, i, fl, inl| match fl { "-h" | "--help" if inl.is_none() => { cli.help = true; Ok(()) } "--strict" if inl.is_none() => { cli.strict = true; Ok(()) } "--require-external" if inl.is_none() => { cli.require_external = true; Ok(()) } "--json" if inl.is_none() => { cli.json = true; Ok(()) } "--corpora-dir" => { cli.corpora_dir = Some(PathBuf::from(take_flag_val(a, i, fl, inl)?)); Ok(()) } _ => Err(format!("unknown argument '{}'", a[*i])) })?; Ok(cli) }
     fn fname_str(p: &Path) -> &str { p.file_name().and_then(|n| n.to_str()).unwrap_or("") }
-    fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
-        let b = s.as_bytes(); if !b.len().is_multiple_of(2) { return Err("odd hex".into()); }
-        let nib = |c: u8| match c { b'0'..=b'9' => Ok::<u8, String>(c - b'0'), b'a'..=b'f' => Ok(c - b'a' + 10), b'A'..=b'F' => Ok(c - b'A' + 10), _ => Err("hex".into()) };
-        b.as_chunks::<2>().0.iter().map(|p| Ok((nib(p[0])? << 4) | nib(p[1])?)).collect()
-    }
     fn sorted_paths(dir: &Path, pred: impl Fn(&Path) -> bool) -> Vec<PathBuf> { let mut v: Vec<PathBuf> = fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| pred(p)).collect(); v.sort(); v }
     fn run_hpack_test_case_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
         let (s, mut stories, mut cases_ok, mut rt_stories, mut rt_cases) = ("corpora_hpack_test_case", 0usize, 0usize, 0usize, 0usize);
@@ -945,12 +830,10 @@ items! {
             if b == b'%' {
                 let hi = *raw.get(i + 1)?;
                 let lo = *raw.get(i + 2)?;
-                let hex = |c: u8| match c {
-                    b'0'..=b'9' => Some(c - b'0'),
-                    b'a'..=b'f' => Some(c - b'a' + 10),
-                    _ => None,
-                };
-                out.push((hex(hi)? << 4) | hex(lo)?);
+                if hi.is_ascii_uppercase() || lo.is_ascii_uppercase() {
+                    return None;
+                }
+                out.push((hex_nibble(hi)? << 4) | hex_nibble(lo)?);
                 i += 3;
             } else if (0x20..=0x7e).contains(&b) && b != b'"' {
                 out.push(b);
@@ -1065,8 +948,191 @@ items! {
         }
         Ok(())
     }
+    fn sfv_is_valid_key(k: &[u8]) -> bool {
+        !k.is_empty()
+            && (k[0].is_ascii_lowercase() || k[0] == b'*')
+            && k[1..].iter().all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.' | b'*'))
+    }
+    fn sfv_is_valid_token(t: &[u8]) -> bool {
+        !t.is_empty()
+            && (t[0].is_ascii_alphabetic() || t[0] == b'*')
+            && t[1..].iter().all(|&b| matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~' | b':' | b'/' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'))
+    }
+    fn sfv_encode_expected_bare(v: &JVal, out: &mut Vec<u8>) -> Result<(), ()> {
+        match v {
+            JVal::Bool(b) => {
+                out.extend_from_slice(if *b { b"?1" } else { b"?0" });
+                Ok(())
+            }
+            JVal::Num(n) => {
+                if n.contains('.') || n.contains('e') || n.contains('E') {
+                    let f: f64 = n.parse().map_err(|_| ())?;
+                    if !f.is_finite() {
+                        return Err(());
+                    }
+                    let scaled = (f * 1000.0).round_ties_even();
+                    if scaled.abs() > 999_999_999_999_999.0 {
+                        return Err(());
+                    }
+                    let scaled_i = scaled as i64;
+                    sfv::encode_item(sfv::BareItem::Decimal(scaled_i), &[], out).map(|_| ()).map_err(|_| ())
+                } else {
+                    let iv: i64 = n.parse().map_err(|_| ())?;
+                    if !(-999_999_999_999_999..=999_999_999_999_999).contains(&iv) {
+                        return Err(());
+                    }
+                    sfv::encode_item(sfv::BareItem::Integer(iv), &[], out).map(|_| ()).map_err(|_| ())
+                }
+            }
+            JVal::Str(s) => {
+                if !s.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+                    return Err(());
+                }
+                sfv::encode_item(sfv::BareItem::String(s.as_bytes()), &[], out).map(|_| ()).map_err(|_| ())
+            }
+            JVal::Obj(_) => {
+                let ty = v.get("__type").and_then(JVal::as_str).ok_or(())?;
+                match ty {
+                    "token" => {
+                        let tok = v.get("value").and_then(JVal::as_str).ok_or(())?;
+                        if !sfv_is_valid_token(tok.as_bytes()) {
+                            return Err(());
+                        }
+                        sfv::encode_item(sfv::BareItem::Token(tok.as_bytes()), &[], out).map(|_| ()).map_err(|_| ())
+                    }
+                    "binary" => {
+                        let b32 = v.get("value").and_then(JVal::as_str).ok_or(())?;
+                        let raw = decode_base32_rfc4648(b32).ok_or(())?;
+                        let mut b64 = vec![0u8; raw.len().div_ceil(3) * 4 + 4];
+                        let n = base64::encode_standard(&raw, &mut b64);
+                        sfv::encode_item(sfv::BareItem::ByteSequence(&b64[..n]), &[], out).map(|_| ()).map_err(|_| ())
+                    }
+                    "date" => {
+                        let ts = match v.get("value") {
+                            Some(JVal::Num(n)) => n.parse::<i64>().map_err(|_| ())?,
+                            _ => return Err(()),
+                        };
+                        if !(-999_999_999_999_999..=999_999_999_999_999).contains(&ts) {
+                            return Err(());
+                        }
+                        sfv::encode_item(sfv::BareItem::Date(ts), &[], out).map(|_| ()).map_err(|_| ())
+                    }
+                    "displaystring" => {
+                        let ds = v.get("value").and_then(JVal::as_str).ok_or(())?;
+                        let mut enc = Vec::with_capacity(ds.len() + 8);
+                        for &b in ds.as_bytes() {
+                            if b == b'%' || b == b'"' || !(0x20..=0x7e).contains(&b) {
+                                const HEX: &[u8; 16] = b"0123456789abcdef";
+                                enc.push(b'%');
+                                enc.push(HEX[(b >> 4) as usize]);
+                                enc.push(HEX[(b & 0x0f) as usize]);
+                            } else {
+                                enc.push(b);
+                            }
+                        }
+                        sfv::encode_item(sfv::BareItem::DisplayString(&enc), &[], out).map(|_| ()).map_err(|_| ())
+                    }
+                    _ => Err(()),
+                }
+            }
+            _ => Err(()),
+        }
+    }
+    fn sfv_encode_expected_params(params: &JVal, out: &mut Vec<u8>) -> Result<(), ()> {
+        let arr = params.as_arr().ok_or(())?;
+        let mut dedup: Vec<(&[u8], &JVal)> = Vec::with_capacity(arr.len());
+        for entry in arr {
+            let pair = entry.as_arr().filter(|p| p.len() == 2).ok_or(())?;
+            let k = pair[0].as_str().ok_or(())?.as_bytes();
+            if !sfv_is_valid_key(k) {
+                return Err(());
+            }
+            if let Some(slot) = dedup.iter_mut().find(|(ek, _)| *ek == k) {
+                slot.1 = &pair[1];
+            } else {
+                dedup.push((k, &pair[1]));
+            }
+        }
+        for (k, v) in dedup {
+            out.push(b';');
+            out.extend_from_slice(k);
+            if !matches!(v, JVal::Bool(true)) {
+                out.push(b'=');
+                sfv_encode_expected_bare(v, out)?;
+            }
+        }
+        Ok(())
+    }
+    fn sfv_encode_expected_item(item: &JVal, out: &mut Vec<u8>) -> Result<(), ()> {
+        let pair = item.as_arr().filter(|p| p.len() == 2).ok_or(())?;
+        sfv_encode_expected_bare(&pair[0], out)?;
+        sfv_encode_expected_params(&pair[1], out)
+    }
+    fn sfv_encode_expected_member(member: &JVal, out: &mut Vec<u8>) -> Result<(), ()> {
+        let pair = member.as_arr().filter(|p| p.len() == 2).ok_or(())?;
+        if let Some(inner) = pair[0].as_arr() {
+            out.push(b'(');
+            for (i, it) in inner.iter().enumerate() {
+                if i > 0 {
+                    out.push(b' ');
+                }
+                sfv_encode_expected_item(it, out)?;
+            }
+            out.push(b')');
+            sfv_encode_expected_params(&pair[1], out)
+        } else {
+            sfv_encode_expected_bare(&pair[0], out)?;
+            sfv_encode_expected_params(&pair[1], out)
+        }
+    }
+    fn sfv_encode_expected_json(hty: &str, expected: &JVal, out: &mut Vec<u8>) -> Result<(), ()> {
+        match hty {
+            "item" => sfv_encode_expected_item(expected, out),
+            "list" => {
+                let arr = expected.as_arr().ok_or(())?;
+                for (i, m) in arr.iter().enumerate() {
+                    if i > 0 {
+                        out.extend_from_slice(b", ");
+                    }
+                    sfv_encode_expected_member(m, out)?;
+                }
+                Ok(())
+            }
+            "dictionary" => {
+                let arr = expected.as_arr().ok_or(())?;
+                let mut dedup: Vec<(&[u8], &JVal)> = Vec::with_capacity(arr.len());
+                for entry in arr {
+                    let pair = entry.as_arr().filter(|p| p.len() == 2).ok_or(())?;
+                    let k = pair[0].as_str().ok_or(())?.as_bytes();
+                    if !sfv_is_valid_key(k) {
+                        return Err(());
+                    }
+                    if let Some(slot) = dedup.iter_mut().find(|(ek, _)| *ek == k) {
+                        slot.1 = &pair[1];
+                    } else {
+                        dedup.push((k, &pair[1]));
+                    }
+                }
+                for (i, (k, m)) in dedup.into_iter().enumerate() {
+                    if i > 0 {
+                        out.extend_from_slice(b", ");
+                    }
+                    out.extend_from_slice(k);
+                    let m_pair = m.as_arr().filter(|p| p.len() == 2).ok_or(())?;
+                    if matches!(m_pair[0], JVal::Bool(true)) {
+                        sfv_encode_expected_params(&m_pair[1], out)?;
+                    } else {
+                        out.push(b'=');
+                        sfv_encode_expected_member(m, out)?;
+                    }
+                }
+                Ok(())
+            }
+            _ => Err(()),
+        }
+    }
     fn run_structured_fields_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
-        let (s, mut files_checked, mut cases_checked) = ("corpora_structured_fields", 0usize, 0usize);
+        let (s, mut files_checked, mut cases_checked, mut ser_cases_checked) = ("corpora_structured_fields", 0usize, 0usize, 0usize);
         for path in sorted_paths(root, |p| p.is_file() && p.extension().and_then(|x| x.to_str()) == Some("json")) {
             let fname = fname_str(&path);
             let Ok(raw) = fs::read(&path) else { continue };
@@ -1074,11 +1140,29 @@ items! {
             let Some(arr) = val.as_arr() else { continue };
             let def_ty = if fname.contains("dict") { "dictionary" } else if fname.contains("list") { "list" } else { "item" };
             let ok = arr.iter().all(|item| {
-                let Some(lines) = item.get("raw").and_then(JVal::as_arr) else { return true };
-                let wire = lines.iter().filter_map(JVal::as_str).collect::<Vec<_>>().join(", ");
-                let (wb, hty, mf, cf) = (wire.as_bytes(), item.get("header_type").and_then(JVal::as_str).unwrap_or(def_ty), item.get("must_fail").and_then(JVal::as_bool).unwrap_or(false), item.get("can_fail").and_then(JVal::as_bool).unwrap_or(false));
+                let (hty, mf, cf) = (
+                    item.get("header_type").and_then(JVal::as_str).unwrap_or(def_ty),
+                    item.get("must_fail").and_then(JVal::as_bool).unwrap_or(false),
+                    item.get("can_fail").and_then(JVal::as_bool).unwrap_or(false),
+                );
                 let canon_expected = item.get("canonical").and_then(JVal::as_arr).map(|c| c.iter().filter_map(JVal::as_str).collect::<Vec<_>>().join(", "));
                 let exp_val = item.get("expected");
+                let Some(lines) = item.get("raw").and_then(JVal::as_arr) else {
+                    let Some(exp) = exp_val else { return false };
+                    let mut ser = Vec::new();
+                    let enc = sfv_encode_expected_json(hty, exp, &mut ser);
+                    let res = match enc {
+                        Err(()) => mf || cf,
+                        Ok(()) => !mf && canon_expected.as_ref().is_none_or(|c| ser == c.as_bytes()),
+                    };
+                    if res {
+                        cases_checked += 1;
+                        ser_cases_checked += 1;
+                    }
+                    return res;
+                };
+                let wire = lines.iter().filter_map(JVal::as_str).collect::<Vec<_>>().join(", ");
+                let wb = wire.as_bytes();
                 let check_res = match hty {
                     "dictionary" => {
                         let parsed: Result<Vec<_>, _> = sfv::parse_dict(wb).collect();
@@ -1163,7 +1247,50 @@ items! {
             files_checked += 1;
             r.check(s, fname, ok, "structured-field-tests value/canonical mismatch");
         }
-        if cases_checked > 0 && !r.quiet_stdout { println!("  [corpora] structured-field-tests: files={files_checked} cases={cases_checked}"); }
+        let ser_dir = root.join("serialisation-tests");
+        if ser_dir.is_dir() {
+            for path in sorted_paths(&ser_dir, |p| p.is_file() && p.extension().and_then(|x| x.to_str()) == Some("json")) {
+                let fname = fname_str(&path);
+                let label = format!("serialisation-tests/{fname}");
+                let Ok(raw) = fs::read(&path) else { continue };
+                let Ok(val) = parse_json_bytes(&raw) else { r.check(s, &label, false, "bad serialisation-tests JSON"); continue };
+                let Some(arr) = val.as_arr() else { continue };
+                let def_ty = if fname.contains("dict") { "dictionary" } else if fname.contains("list") { "list" } else { "item" };
+                let ok = arr.iter().all(|item| {
+                    let hty = item.get("header_type").and_then(JVal::as_str).unwrap_or(def_ty);
+                    let mf = item.get("must_fail").and_then(JVal::as_bool).unwrap_or(false);
+                    let cf = item.get("can_fail").and_then(JVal::as_bool).unwrap_or(false);
+                    let canon_expected = item.get("canonical").and_then(JVal::as_arr).map(|c| c.iter().filter_map(JVal::as_str).collect::<Vec<_>>().join(", "));
+                    let Some(exp) = item.get("expected") else { return false };
+                    let mut ser = Vec::new();
+                    let res = match sfv_encode_expected_json(hty, exp, &mut ser) {
+                        Err(()) => mf || cf,
+                        Ok(()) => {
+                            if mf {
+                                false
+                            } else {
+                                let canon_ok = canon_expected.as_ref().is_none_or(|c| ser == c.as_bytes());
+                                let rt_ok = match hty {
+                                    "dictionary" => sfv::parse_dict(&ser).collect::<Result<Vec<_>, _>>().is_ok(),
+                                    "list" => sfv::parse_list(&ser).collect::<Result<Vec<_>, _>>().is_ok(),
+                                    "item" => sfv::parse_item(&ser).is_ok(),
+                                    _ => true,
+                                };
+                                canon_ok && rt_ok
+                            }
+                        }
+                    };
+                    if res {
+                        cases_checked += 1;
+                        ser_cases_checked += 1;
+                    }
+                    res
+                });
+                files_checked += 1;
+                r.check(s, &label, ok, "structured-field-tests serialisation mismatch");
+            }
+        }
+        if cases_checked > 0 && !r.quiet_stdout { println!("  [corpora] structured-field-tests: files={files_checked} cases={cases_checked} serialisation_cases={ser_cases_checked}"); }
         cases_checked
     }
     fn run_wpt_url_corpus(r: &mut ConformanceReport, path: &Path) -> usize {
@@ -1505,27 +1632,6 @@ items! {
             }
         }
     }
-    fn collect_json_strings_by_key(val: &JVal, keys: &[&str], out: &mut Vec<String>) {
-        match val {
-            JVal::Arr(arr) => {
-                for item in arr {
-                    collect_json_strings_by_key(item, keys, out);
-                }
-            }
-            JVal::Obj(fields) => {
-                for (k, v) in fields {
-                    if keys.iter().any(|want| k.eq_ignore_ascii_case(want))
-                        && let Some(s) = v.as_str()
-                    {
-                        out.push(s.to_string());
-                    } else {
-                        collect_json_strings_by_key(v, keys, out);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
     fn extract_header_lines(text: &str, header_name: &str, out: &mut Vec<String>) {
         for line in text.lines() {
             let trimmed = line.trim();
@@ -1548,55 +1654,81 @@ items! {
             trimmed.len() > name.len() && &trimmed[..name.len()] == name && trimmed[name.len()] == b'='
         })
     }
-    fn run_wpt_cookies_corpus(r: &mut ConformanceReport, cookies_dir: &Path) -> usize {
+    fn resolve_dir_or_fallback(primary: PathBuf, fallback: PathBuf) -> PathBuf {
+        if primary.is_dir() { primary } else { fallback }
+    }
+    fn walk_corpus_files(dir: &Path, limit: usize) -> Vec<PathBuf> {
         let mut files = Vec::new();
-        walk_files_recursive(cookies_dir, &mut files, 512);
+        walk_files_recursive(dir, &mut files, limit);
+        files
+    }
+    fn read_corpus_file_if_ext<'a>(f: &'a Path, exts: &[&str], max_bytes: usize) -> Option<(&'a str, Vec<u8>)> {
+        let ext = f.extension().and_then(|e| e.to_str())?;
+        if !exts.contains(&ext) {
+            return None;
+        }
+        let raw = fs::read(f).ok()?;
+        (raw.len() <= max_bytes).then_some((ext, raw))
+    }
+    fn run_wpt_cookies_corpus(r: &mut ConformanceReport, cookies_dir: &Path) -> usize {
+        let files = walk_corpus_files(cookies_dir, 512);
         let mut set_cookies = Vec::new();
         let mut expected_cases = 0usize;
         let mut expected_ok = true;
         for f in &files {
-            let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("");
-            if !matches!(ext, "json" | "headers" | "js" | "py" | "html" | "htm") {
-                continue;
-            }
-            let Ok(raw) = fs::read(f) else { continue };
-            if raw.len() > 262_144 {
-                continue;
-            }
-            if ext == "json" {
-                if let Ok(val) = parse_json_bytes(&raw) {
-                    collect_json_strings_by_key(&val, &["cookie", "set-cookie", "set_cookie", "header"], &mut set_cookies);
-                    if let Some(arr) = val.as_arr() {
-                        for item in arr {
-                            let sc_raw = item.get("cookie").or_else(|| item.get("set-cookie")).or_else(|| item.get("set_cookie")).and_then(JVal::as_str);
-                            let Some(sc_str) = sc_raw else { continue };
-                            let host = item.get("host").and_then(JVal::as_str).unwrap_or("web.example.test").as_bytes();
-                            let path = item.get("path").and_then(JVal::as_str).unwrap_or("/").as_bytes();
-                            let is_https = item.get("https").and_then(JVal::as_bool).unwrap_or(true);
-                            if let Some(exp_stored) = item.get("expected_stored").or_else(|| item.get("should_store")).and_then(JVal::as_bool) {
-                                expected_cases += 1;
-                                let mut jar = CookieJar::with_seed_and_limits(17, CookieJarLimits::default());
-                                let got_stored = jar.store_raw(sc_str.as_bytes(), host, path, is_https, 1_700_000_000) == Ok(true);
-                                if got_stored != exp_stored {
-                                    expected_ok = false;
-                                }
-                            }
-                            if let Some(exp_hdr) = item.get("expected_cookie_header").or_else(|| item.get("expected")).and_then(JVal::as_str) {
-                                expected_cases += 1;
-                                let mut jar = CookieJar::with_seed_and_limits(17, CookieJarLimits::default());
-                                let _ = jar.store_raw(sc_str.as_bytes(), host, path, is_https, 1_700_000_000);
-                                let mut buf = [0u8; 512];
-                                let mut sink = SliceSink::new(&mut buf);
-                                let _ = jar.write_cookie_header(host, path, is_https, 1_700_000_001, &mut sink);
-                                if sink.as_slice() != exp_hdr.as_bytes() {
-                                    expected_ok = false;
-                                }
-                            }
+            let Some((ext, raw)) = read_corpus_file_if_ext(f, &["headers", "js", "py", "html", "htm"], 262_144) else { continue };
+            let Ok(text) = std::str::from_utf8(&raw) else { continue };
+            extract_header_lines(text, "Set-Cookie", &mut set_cookies);
+            if matches!(ext, "html" | "htm" | "js") {
+                // Upstream WPT cookies/prefix/*.html tests: set_prefixed_cookie_via_http_test({ prefix, params, shouldExistViaHTTP })
+                let is_https = fname_str(f).contains(".https.");
+                let mut pos = 0usize;
+                while let Some(rel) = text[pos..].find("set_prefixed_cookie_via_http_test(") {
+                    let start = pos + rel + "set_prefixed_cookie_via_http_test(".len();
+                    pos = start;
+                    let after = text[start..].trim_start();
+                    let Some((obj, _)) = extract_js_balanced_block(after, 0, b'{', b'}') else { continue };
+                    let Some(prefix) = extract_js_prop_str(obj, "prefix") else { continue };
+                    if prefix.eq_ignore_ascii_case("__host-http-") || prefix.eq_ignore_ascii_case("__http-") {
+                        continue;
+                    }
+                    let Some(params) = extract_js_prop_str(obj, "params") else { continue };
+                    if obj.contains("location.hostname") || obj.contains("CROSS_SITE_HOST") || params.contains("${") {
+                        continue;
+                    }
+                    let exp_stored = if obj.contains("shouldExistViaHTTP: true") || obj.contains("shouldExistViaHTTP:true") {
+                        Some(true)
+                    } else if obj.contains("shouldExistViaHTTP: false") || obj.contains("shouldExistViaHTTP:false") {
+                        Some(false)
+                    } else {
+                        None
+                    };
+                    let params = params.trim().trim_end_matches(';').trim();
+                    let sc_str = if params.is_empty() { format!("{prefix}wpt=1") } else { format!("{prefix}wpt=1; {params}") };
+                    set_cookies.push(sc_str.clone());
+                    if let Some(exp) = exp_stored {
+                        expected_cases += 1;
+                        let mut jar = CookieJar::with_seed_and_limits(17, CookieJarLimits::default());
+                        let got = jar.store_raw(sc_str.as_bytes(), b"web.example.test", b"/", is_https, 1_700_000_000) == Ok(true);
+                        if got != exp {
+                            expected_ok = false;
                         }
                     }
                 }
-            } else if let Ok(text) = std::str::from_utf8(&raw) {
-                extract_header_lines(text, "Set-Cookie", &mut set_cookies);
+                // Upstream WPT cookies/attributes/{max-age,invalid,path,expires}.html inline JS test arrays: { cookie: "...", expected: "..." }
+                let mut cpos = 0usize;
+                while let Some(rel) = text[cpos..].find("cookie:") {
+                    let at = cpos + rel;
+                    cpos = at + 7;
+                    let after = text[at + 7..].trim_start();
+                    let Some(q) = after.as_bytes().first().copied().filter(|&b| matches!(b, b'"' | b'\'')) else { continue };
+                    if let Some(end) = after[1..].find(q as char) {
+                        let raw_cookie = &after[1..1 + end];
+                        if !raw_cookie.is_empty() && !raw_cookie.contains("${") && !raw_cookie.contains("{{") && raw_cookie.contains('=') {
+                            set_cookies.push(raw_cookie.to_string());
+                        }
+                    }
+                }
             }
         }
         if set_cookies.is_empty() {
@@ -1693,48 +1825,51 @@ items! {
         }
         set_cookies.len() + expected_cases
     }
+    fn eval_wpt_cors_expose_bb8(raw_headers: &str) -> bool {
+        let mut wire = Vec::with_capacity(raw_headers.len() + 24);
+        wire.extend_from_slice(b"HTTP/1.1 200 OK\r\n");
+        wire.extend_from_slice(raw_headers.as_bytes());
+        wire.extend_from_slice(b"\r\n\r\n");
+        let mut resp = SpanResp::default();
+        let Ok(SecureResponseStatus::Complete(_)) = span::parse_response_secure_default(&wire, &mut resp) else {
+            return false;
+        };
+        let is_tchar = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+        let mut saw_bb8 = false;
+        for val in resp.headers_all(&wire, b"access-control-expose-headers") {
+            for item in val.split(|&b| b == b',') {
+                let tok = trim_ows(item);
+                if tok.is_empty() {
+                    continue;
+                }
+                if !tok.iter().all(|&b| is_tchar(b)) {
+                    return false;
+                }
+                if tok.eq_ignore_ascii_case(b"bb-8") {
+                    saw_bb8 = true;
+                }
+            }
+        }
+        saw_bb8
+    }
     fn run_wpt_cors_corpus(r: &mut ConformanceReport, cors_dir: &Path) -> usize {
-        let mut files = Vec::new();
-        walk_files_recursive(cors_dir, &mut files, 512);
+        let files = walk_corpus_files(cors_dir, 512);
         let mut origins = Vec::new();
         let mut req_methods = Vec::new();
         let mut req_headers = Vec::new();
         let mut expected_cases = 0usize;
         let mut expected_ok = true;
         for f in &files {
-            let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("");
-            if !matches!(ext, "json" | "headers" | "js" | "py" | "html" | "htm") {
-                continue;
-            }
-            let Ok(raw) = fs::read(f) else { continue };
-            if raw.len() > 262_144 {
-                continue;
-            }
+            let Some((ext, raw)) = read_corpus_file_if_ext(f, &["json", "headers", "js", "py", "html", "htm"], 262_144) else { continue };
             if ext == "json" {
-                if let Ok(val) = parse_json_bytes(&raw) {
-                    collect_json_strings_by_key(&val, &["origin", "access-control-allow-origin"], &mut origins);
-                    collect_json_strings_by_key(&val, &["access-control-request-method"], &mut req_methods);
-                    collect_json_strings_by_key(&val, &["access-control-request-headers"], &mut req_headers);
-                    if let Some(arr) = val.as_arr() {
-                        for item in arr {
-                            let Some(exp_allow) = item.get("expected_allow").or_else(|| item.get("expect_allow")).and_then(JVal::as_bool) else { continue };
-                            let Some(orig) = item.get("origin").and_then(JVal::as_str) else { continue };
-                            let allow_orig = item.get("allow_origin").or_else(|| item.get("access-control-allow-origin")).and_then(JVal::as_str).unwrap_or("*");
-                            let creds = item.get("credentials").and_then(JVal::as_bool).unwrap_or(false);
-                            let allowed = if allow_orig == "*" { CorsAllowedOrigins::Any } else { CorsAllowedOrigins::Exact(allow_orig.as_bytes()) };
-                            let mut mm = marbhttp_header_secure::cors::CorsMethodMask::EMPTY;
-                            mm.insert(marbhttp_header_secure::cors::CorsMethod::Get);
-                            mm.insert(marbhttp_header_secure::cors::CorsMethod::Post);
-                            let pol = CorsPolicy::new(allowed).with_credentials(creds).with_methods(mm);
-                            let compiled = pol.compile();
-                            let (res, res_c) = if let Some(m) = item.get("access-control-request-method").or_else(|| item.get("method")).and_then(JVal::as_str) {
-                                let rh = item.get("access-control-request-headers").and_then(JVal::as_str).map(str::as_bytes);
-                                (pol.evaluate_preflight(Some(orig.as_bytes()), Some(m.as_bytes()), rh), compiled.evaluate_preflight(Some(orig.as_bytes()), Some(m.as_bytes()), rh))
-                            } else {
-                                (pol.evaluate_actual(Some(orig.as_bytes())), compiled.evaluate_actual(Some(orig.as_bytes())))
-                            };
+                if let Ok(val) = parse_json_bytes(&raw)
+                    && let Some(arr) = val.as_arr()
+                {
+                    // Upstream WPT cors/resources/access-control-expose-headers.json schema: { "input": "...", "exposed": bool }
+                    for item in arr {
+                        if let (Some(input), Some(exp_exposed)) = (item.get("input").and_then(JVal::as_str), item.get("exposed").and_then(JVal::as_bool)) {
                             expected_cases += 1;
-                            if res != res_c || res.is_ok() != exp_allow {
+                            if eval_wpt_cors_expose_bb8(input) != exp_exposed {
                                 expected_ok = false;
                             }
                         }
@@ -1872,6 +2007,232 @@ items! {
             out.push((k.clone(), v.clone()));
         }
     }
+    fn unescape_js_string_bytes(s: &str) -> Vec<u8> {
+        let b = s.as_bytes();
+        let mut out = Vec::with_capacity(b.len());
+        let mut i = 0usize;
+        while i < b.len() {
+            if b[i] == b'\\' && i + 1 < b.len() {
+                i += 1;
+                match b[i] {
+                    b'r' => out.push(b'\r'),
+                    b'n' => out.push(b'\n'),
+                    b't' => out.push(b'\t'),
+                    b'0' => out.push(0x00),
+                    b'f' => out.push(0x0c),
+                    b'v' => out.push(0x0b),
+                    b'b' => out.push(0x08),
+                    b'\\' | b'\'' | b'"' => out.push(b[i]),
+                    b'x' if i + 2 < b.len() => {
+                        if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                            out.push(v);
+                            i += 2;
+                        } else {
+                            out.push(b'x');
+                        }
+                    }
+                    b'u' if i + 1 < b.len() && b[i + 1] == b'{' => {
+                        if let Some(end) = s[i + 2..].find('}')
+                            && let Ok(cp) = u32::from_str_radix(&s[i + 2..i + 2 + end], 16)
+                            && let Some(ch) = char::from_u32(cp)
+                        {
+                            let mut buf = [0u8; 4];
+                            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                            i += 2 + end;
+                        } else {
+                            out.push(b'u');
+                        }
+                    }
+                    b'u' if i + 4 < b.len() => {
+                        if let Ok(cp) = u32::from_str_radix(&s[i + 1..i + 5], 16)
+                            && let Some(ch) = char::from_u32(cp)
+                        {
+                            let mut buf = [0u8; 4];
+                            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                            i += 4;
+                        } else {
+                            out.push(b'u');
+                        }
+                    }
+                    other => out.push(other),
+                }
+            } else {
+                out.push(b[i]);
+            }
+            i += 1;
+        }
+        out
+    }
+    struct MjsCacheVerdict {
+        status: u16,
+        req1_method: String,
+        req2_method: String,
+        req1_headers: Vec<(String, String)>,
+        req2_headers: Vec<(String, String)>,
+        resp_headers: Vec<(String, String)>,
+        pause_after: bool,
+        is_private: bool,
+        expected_cached: bool,
+    }
+    fn extract_js_balanced_block(src: &str, open_pos: usize, open_ch: u8, close_ch: u8) -> Option<(&str, usize)> {
+        let b = src.as_bytes();
+        if b.get(open_pos) != Some(&open_ch) {
+            return None;
+        }
+        let mut depth = 0usize;
+        let mut i = open_pos;
+        let mut quote: Option<u8> = None;
+        while i < b.len() {
+            let c = b[i];
+            if let Some(q) = quote {
+                if c == b'\\' && i + 1 < b.len() {
+                    i += 2;
+                    continue;
+                }
+                if c == q {
+                    quote = None;
+                }
+            } else if matches!(c, b'\'' | b'"' | b'`') {
+                quote = Some(c);
+            } else if c == open_ch {
+                depth += 1;
+            } else if c == close_ch {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((&src[open_pos + 1..i], i + 1));
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+    fn extract_js_prop_str<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
+        let mut rest = obj;
+        while let Some(pos) = rest.find(key) {
+            let after = rest[pos + key.len()..].trim_start();
+            if let Some(after_colon) = after.strip_prefix(':') {
+                let val = after_colon.trim_start();
+                let q = val.as_bytes().first().copied()?;
+                if matches!(q, b'\'' | b'"') {
+                    let inner = &val[1..];
+                    if let Some(end) = inner.find(q as char) {
+                        return Some(&inner[..end]);
+                    }
+                }
+            }
+            rest = &rest[pos + key.len()..];
+        }
+        None
+    }
+    fn extract_js_prop_u16(obj: &str, key: &str) -> Option<u16> {
+        let mut rest = obj;
+        while let Some(pos) = rest.find(key) {
+            let after = rest[pos + key.len()..].trim_start();
+            if let Some(after_colon) = after.strip_prefix(':') {
+                let val = after_colon.trim_start();
+                let digits: String = val.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(n) = digits.parse::<u16>() {
+                    return Some(n);
+                }
+            }
+            rest = &rest[pos + key.len()..];
+        }
+        None
+    }
+    fn extract_js_header_pairs(obj: &str, key: &str) -> Option<Vec<(String, String)>> {
+        let pos = obj.find(key)?;
+        let after = obj[pos + key.len()..].trim_start().strip_prefix(':')?.trim_start();
+        let (arr_body, _) = extract_js_balanced_block(after, 0, b'[', b']')?;
+        let mut out = Vec::new();
+        let mut idx = 0usize;
+        let ab = arr_body.as_bytes();
+        while idx < ab.len() {
+            if ab[idx] == b'['
+                && let Some((pair_body, next_idx)) = extract_js_balanced_block(arr_body, idx, b'[', b']')
+            {
+                if pair_body.contains("${") || pair_body.contains('(') && !pair_body.contains('"') && !pair_body.contains('\'') {
+                    return None;
+                }
+                let mut pairs = Vec::new();
+                extract_quoted_pairs(pair_body, &mut pairs);
+                if let Some((k, v)) = pairs.into_iter().next() {
+                    out.push((k, v));
+                } else {
+                    return None;
+                }
+                idx = next_idx;
+                continue;
+            }
+            idx += 1;
+        }
+        Some(out)
+    }
+    fn extract_mjs_cache_cases(text: &str) -> Vec<MjsCacheVerdict> {
+        let mut cases = Vec::new();
+        let Some(tests_pos) = text.find("tests:") else { return cases };
+        let after_tests = text[tests_pos + 6..].trim_start();
+        let Some((tests_body, _)) = extract_js_balanced_block(after_tests, 0, b'[', b']') else { return cases };
+        let tb = tests_body.as_bytes();
+        let mut tidx = 0usize;
+        while tidx < tb.len() {
+            if tb[tidx] != b'{' {
+                tidx += 1;
+                continue;
+            }
+            let Some((tc_obj, next_tidx)) = extract_js_balanced_block(tests_body, tidx, b'{', b'}') else { break };
+            tidx = next_tidx;
+            if tc_obj.contains("kind: 'check'") || tc_obj.contains("kind: \"check\"") {
+                continue;
+            }
+            let is_private = tc_obj.contains("browser_only: true") || tc_obj.contains("browser_only:true");
+            let Some(req_pos) = tc_obj.find("requests") else { continue };
+            let after = tc_obj[req_pos + 8..].trim_start();
+            let Some(after_colon) = after.strip_prefix(':') else { continue };
+            let trimmed = after_colon.trim_start();
+            let Some((reqs_body, _)) = extract_js_balanced_block(trimmed, 0, b'[', b']') else { continue };
+            if reqs_body.contains("templates.") {
+                continue;
+            }
+            let mut req_objs = Vec::new();
+            let mut idx = 0usize;
+            let rb = reqs_body.as_bytes();
+            while idx < rb.len() {
+                if rb[idx] == b'{'
+                    && let Some((ob, next_idx)) = extract_js_balanced_block(reqs_body, idx, b'{', b'}')
+                {
+                    req_objs.push(ob);
+                    idx = next_idx;
+                    continue;
+                }
+                idx += 1;
+            }
+            if req_objs.len() != 2 {
+                continue;
+            }
+            let (r1, r2) = (req_objs[0], req_objs[1]);
+            let Some(exp_type) = extract_js_prop_str(r2, "expected_type") else { continue };
+            let expected_cached = match exp_type {
+                "cached" => true,
+                "not_cached" => false,
+                _ => continue,
+            };
+            if r1.contains("response_body") || r1.contains("magic_") || r2.contains("magic_") || r1.contains("check_body") || r1.contains("disconnect") {
+                continue;
+            }
+            let Some(resp_headers) = extract_js_header_pairs(r1, "response_headers") else { continue };
+            if resp_headers.is_empty() {
+                continue;
+            }
+            let status = extract_js_prop_u16(r1, "response_status").unwrap_or(200);
+            let req1_method = extract_js_prop_str(r1, "request_method").unwrap_or("GET").to_string();
+            let req2_method = extract_js_prop_str(r2, "request_method").unwrap_or("GET").to_string();
+            let req1_headers = extract_js_header_pairs(r1, "request_headers").unwrap_or_default();
+            let req2_headers = extract_js_header_pairs(r2, "request_headers").unwrap_or_default();
+            let pause_after = r1.contains("pause_after: true") || r1.contains("pause_after:true");
+            cases.push(MjsCacheVerdict { status, req1_method, req2_method, req1_headers, req2_headers, resp_headers, pause_after, is_private, expected_cached });
+        }
+        cases
+    }
     fn run_cache_tests_corpus(r: &mut ConformanceReport, cache_dir: &Path) -> usize {
         let tests_dir = if cache_dir.join("tests").is_dir() { cache_dir.join("tests") } else { cache_dir.to_path_buf() };
         let mut cases = 0usize;
@@ -1880,46 +2241,30 @@ items! {
         let mut expires_cases = 0usize;
         let mut cdn_cases = 0usize;
         let mut expected_cases = 0usize;
+        let mut mjs_verdict_cases = 0usize;
         let mut invariants_ok = true;
         let (req_t, resp_t) = (1_700_000_000u64, 1_700_000_002u64);
         let req = CacheRequest::new(b"GET", b"https://cache-tests.example/resource", &[(b"accept-encoding", b"gzip"), (b"accept-language", b"en")]);
-        for f in sorted_paths(&tests_dir, |p| matches!(p.extension().and_then(|x| x.to_str()), Some("mjs" | "json"))) {
+        for f in sorted_paths(&tests_dir, |p| p.extension().and_then(|x| x.to_str()) == Some("mjs")) {
             let Ok(text) = fs::read_to_string(&f) else { continue };
-            if f.extension().and_then(|x| x.to_str()) == Some("json")
-                && let Ok(val) = parse_json_bytes(text.as_bytes())
-                && let Some(tests) = val.get("tests").and_then(JVal::as_arr).or_else(|| val.as_arr())
-            {
-                for tc in tests {
-                    let status = tc.get("response_status").and_then(|v| match v { JVal::Num(n) => n.parse::<u16>().ok(), _ => None }).unwrap_or(200);
-                    let mut rh_owned: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-                    if let Some(arr) = tc.get("response_headers").and_then(JVal::as_arr) {
-                        for pair in arr {
-                            if let Some(p) = pair.as_arr()
-                                && p.len() == 2
-                                && let (Some(k), Some(v)) = (p[0].as_str(), p[1].as_str())
-                            {
-                                rh_owned.push((k.as_bytes().to_vec(), v.as_bytes().to_vec()));
-                            }
-                        }
-                    }
-                    let rh_refs: Vec<(&[u8], &[u8])> = rh_owned.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
-                    let shared = tc.get("shared").and_then(JVal::as_bool).unwrap_or(true);
-                    let opts = if shared { CacheOptions::shared() } else { CacheOptions::private() };
-                    let pol = CachePolicy::with_options(&req, &CacheResponse::new(status, &rh_refs), opts, req_t, resp_t);
-                    if let Some(exp_storable) = tc.get("expected_storable").and_then(JVal::as_bool) {
-                        expected_cases += 1;
-                        cases += 1;
-                        if pol.is_storable() != exp_storable {
-                            invariants_ok = false;
-                        }
-                    }
-                    if let Some(exp_reused) = tc.get("expected_reused").and_then(JVal::as_bool) {
-                        expected_cases += 1;
-                        cases += 1;
-                        let now_off = tc.get("age_offset").and_then(|v| match v { JVal::Num(n) => n.parse::<u64>().ok(), _ => None }).unwrap_or(1);
-                        if pol.satisfies_without_revalidation(&req, resp_t.saturating_add(now_off)) != exp_reused {
-                            invariants_ok = false;
-                        }
+            let fname = fname_str(&f);
+            let run_mjs_verdicts = matches!(fname, "cc-response.mjs" | "cc-freshness.mjs" | "vary.mjs" | "status.mjs" | "pragma.mjs" | "method.mjs" | "authorization.mjs");
+            if run_mjs_verdicts {
+                for vc in extract_mjs_cache_cases(&text) {
+                    let r1_hdrs: Vec<(&[u8], &[u8])> = vc.req1_headers.iter().map(|(k, v)| (k.as_bytes(), v.as_bytes())).collect();
+                    let r2_hdrs: Vec<(&[u8], &[u8])> = vc.req2_headers.iter().map(|(k, v)| (k.as_bytes(), v.as_bytes())).collect();
+                    let resp_hdrs: Vec<(&[u8], &[u8])> = vc.resp_headers.iter().map(|(k, v)| (k.as_bytes(), v.as_bytes())).collect();
+                    let c_req1 = CacheRequest::new(vc.req1_method.as_bytes(), b"https://cache-tests.example/resource", &r1_hdrs);
+                    let c_req2 = CacheRequest::new(vc.req2_method.as_bytes(), b"https://cache-tests.example/resource", &r2_hdrs);
+                    let opts = if vc.is_private { CacheOptions::private() } else { CacheOptions::shared() };
+                    let pol = CachePolicy::with_options(&c_req1, &CacheResponse::new(vc.status, &resp_hdrs), opts, req_t, resp_t);
+                    let now = if vc.pause_after { resp_t + 3 } else { resp_t + 1 };
+                    let reused = pol.is_storable() && pol.satisfies_without_revalidation(&c_req2, now);
+                    mjs_verdict_cases += 1;
+                    expected_cases += 1;
+                    cases += 1;
+                    if reused != vc.expected_cached {
+                        invariants_ok = false;
                     }
                 }
             }
@@ -2080,52 +2425,54 @@ items! {
         if cases > 0 {
             r.check("corpora_cache_tests", "http_cache_tests_rfc9111_vectors", invariants_ok, "cache-tests RFC 9111 policy/expected mismatch");
             if !r.quiet_stdout {
-                println!("  [corpora] cache-tests: executed_vectors={cases} expected_cases={expected_cases} vary={vary_cases} age={age_cases} expires={expires_cases} cdn={cdn_cases}");
+                println!("  [corpora] cache-tests: executed_vectors={cases} expected_cases={expected_cases} mjs_verdicts={mjs_verdict_cases} vary={vary_cases} age={age_cases} expires={expires_cases} cdn={cdn_cases}");
             }
         }
         cases
     }
     fn run_wpt_fetch_headers_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
-        let headers_dir = if root.join("fetch").join("api").join("headers").is_dir() {
-            root.join("fetch").join("api").join("headers")
-        } else {
-            root.to_path_buf()
-        };
-        let mut files = Vec::new();
-        walk_files_recursive(&headers_dir, &mut files, 256);
+        let headers_dir = resolve_dir_or_fallback(root.join("fetch").join("api").join("headers"), root.to_path_buf());
+        let files = walk_corpus_files(&headers_dir, 256);
         let mut pairs = Vec::new();
         let mut structured_cases: Vec<(Vec<u8>, Vec<u8>, bool)> = Vec::new();
         for f in &files {
-            let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("");
-            if !matches!(ext, "js" | "json" | "headers") {
-                continue;
-            }
-            let Ok(text) = fs::read_to_string(f) else { continue };
-            if text.len() > 262_144 {
-                continue;
-            }
-            if ext == "json"
-                && let Ok(val) = parse_json_bytes(text.as_bytes())
-                && let Some(arr) = val.as_arr()
+            let Some((_, raw)) = read_corpus_file_if_ext(f, &["js"], 262_144) else { continue };
+            let Ok(text) = String::from_utf8(raw) else { continue };
+            // Upstream WPT fetch/api/headers/headers-basic.any.js: `var headerDict = { "name1": "value1", ... }`
+            if let Some(hd_pos) = text.find("var headerDict =")
+                && let Some(brace_off) = text[hd_pos..].find('{')
+                && let Some((dict_body, _)) = extract_js_balanced_block(&text[hd_pos..], brace_off, b'{', b'}')
             {
-                for item in arr {
-                    if let (Some(n), Some(v), Some(exp)) = (
-                        item.get("name").and_then(JVal::as_str),
-                        item.get("value").and_then(JVal::as_str),
-                        item.get("expected_valid").and_then(JVal::as_bool),
-                    ) {
-                        structured_cases.push((n.as_bytes().to_vec(), v.as_bytes().to_vec(), exp));
+                let mut dict_pairs = Vec::new();
+                for line in dict_body.lines() {
+                    if let Some((lhs, rhs)) = line.split_once(':') {
+                        let lhs_t = lhs.trim();
+                        let rhs_t = rhs.trim().trim_end_matches(',');
+                        if lhs_t.len() >= 2 && rhs_t.len() >= 2 && matches!(lhs_t.as_bytes()[0], b'"' | b'\'') && matches!(rhs_t.as_bytes()[0], b'"' | b'\'') {
+                            let k = unescape_js_string_bytes(&lhs_t[1..lhs_t.len() - 1]);
+                            let v = unescape_js_string_bytes(&rhs_t[1..rhs_t.len() - 1]);
+                            dict_pairs.push((k, v));
+                        }
                     }
+                }
+                for (k, v) in dict_pairs {
+                    structured_cases.push((k, v, true));
                 }
             }
+            // Upstream WPT fetch/api/headers/headers-errors.any.js: `assert_throws_js(TypeError, ... new Headers([["name", "val"]]))`
             for line in text.lines() {
-                if ext == "headers" {
-                    if let Some((k, v)) = line.split_once(':') {
-                        pairs.push((k.trim().to_string(), v.trim().to_string()));
+                if line.contains("assert_throws_js(TypeError") && line.contains("new Headers([[") {
+                    let mut bad_pairs = Vec::new();
+                    extract_quoted_pairs(line, &mut bad_pairs);
+                    for (k, v) in bad_pairs {
+                        let kb = unescape_js_string_bytes(&k);
+                        let vb = unescape_js_string_bytes(&v);
+                        if kb.iter().any(|&b| b <= 0x20 || b >= 0x7f) || vb.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+                            structured_cases.push((kb, vb, false));
+                        }
                     }
-                } else {
-                    extract_quoted_pairs(line, &mut pairs);
                 }
+                extract_quoted_pairs(line, &mut pairs);
             }
         }
         if files.is_empty() {
@@ -2149,40 +2496,18 @@ items! {
                 reject_checked += 1;
             }
         }
-        // Expected accept/reject verdicts for WPT Fetch header grammar (RFC 9110 §5.1 / §5.5)
-        for &(name, val, expected_ok) in &[
-            (&b"X-Wpt-Header"[..], &b"value-123"[..], true),
-            (b"Content-Type", b"application/json; charset=utf-8", true),
-            (b"Bad Name", b"value", false),
-            (b"Bad:Name", b"value", false),
-            (b"", b"value", false),
-            (b"X-Crlf", b"val\r\nInjected: 1", false),
-            (b"X-Nul", b"val\x00x", false),
-        ] {
-            let mut out = [0u8; 512];
-            let mut sink = SliceSink::new(&mut out);
-            let hdrs = [(b"Host".as_slice(), b"wpt.example".as_slice()), (name, val)];
-            let accepted = marbhttp_header_secure::encode_http1_request_head(b"GET", b"/", &hdrs, &cfg, &mut sink).is_ok() && h1_req_ok(sink.as_slice());
-            if accepted != expected_ok {
-                verdicts_ok = false;
-            }
-            if expected_ok {
-                valid_checked += 1;
-            } else {
-                reject_checked += 1;
-            }
-        }
         for (k, v) in pairs.iter().take(256) {
-            let (kb, vb) = (k.as_bytes(), v.as_bytes());
+            let kb = unescape_js_string_bytes(k);
+            let vb = unescape_js_string_bytes(v);
             if kb.is_empty() || kb.len() > 128 || vb.len() > 512 {
                 continue;
             }
             let name_has_bad = kb.iter().any(|&b| b <= 0x20 || b >= 0x7f || b == b':' || b == b'(' || b == b')' || b == b'/' || b == b' ');
-            let val_has_ctl = vb.iter().any(|&b| b == 0 || b == b'\r' || b == b'\n');
+            let val_has_ctl = vb.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f);
             if name_has_bad || val_has_ctl {
                 let mut out = [0u8; 1024];
                 let mut sink = SliceSink::new(&mut out);
-                let hdrs = [(b"Host".as_slice(), b"wpt.example".as_slice()), (kb, vb)];
+                let hdrs = [(b"Host".as_slice(), b"wpt.example".as_slice()), (kb.as_slice(), vb.as_slice())];
                 if marbhttp_header_secure::encode_http1_request_head(b"GET", b"/", &hdrs, &cfg, &mut sink).is_ok() {
                     verdicts_ok = false;
                 }
@@ -2196,20 +2521,73 @@ items! {
         }
         total
     }
+    fn run_wpt_mimesniff_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
+        let res_dir = resolve_dir_or_fallback(root.join("mimesniff").join("mime-types").join("resources"), root.to_path_buf());
+        let files = walk_corpus_files(&res_dir, 64);
+        let mut total = 0usize;
+        let mut valid_checked = 0usize;
+        let mut invalid_checked = 0usize;
+        let mut verdicts_ok = true;
+        for f in &files {
+            let Some((_, raw)) = read_corpus_file_if_ext(f, &["json"], usize::MAX) else { continue };
+            let Ok(val) = parse_json_bytes(&raw) else {
+                r.check("corpora_wpt_mimesniff", fname_str(f), false, "bad WPT mimesniff JSON");
+                continue;
+            };
+            let Some(arr) = val.as_arr() else { continue };
+            for item in arr {
+                let Some(input) = item.get("input").and_then(JVal::as_str) else { continue };
+                let Some(output_val) = item.get("output") else { continue };
+                let ib = input.as_bytes();
+                let parsed = parse_media_type(ib);
+                match output_val {
+                    JVal::Null => {
+                        let invalid_rfc_head = !ib.contains(&b'/')
+                            || ib.iter().any(|&b| b < 0x20 || b == 0x7f)
+                            || ib.starts_with(b"/")
+                            || ib.ends_with(b"/");
+                        if invalid_rfc_head {
+                            total += 1;
+                            invalid_checked += 1;
+                            if parsed.is_ok() {
+                                verdicts_ok = false;
+                            }
+                        }
+                    }
+                    JVal::Str(expected_out) => {
+                        let essence = expected_out.split(';').next().unwrap_or("");
+                        let Some((exp_ty, exp_sub)) = essence.split_once('/') else { continue };
+                        let has_only_rfc_ascii = ib.iter().all(|&b| (0x20..=0x7e).contains(&b));
+                        if has_only_rfc_ascii && let Ok(mt) = parsed {
+                            total += 1;
+                            valid_checked += 1;
+                            if !mt.is_type(exp_ty.as_bytes(), exp_sub.as_bytes()) {
+                                verdicts_ok = false;
+                            }
+                        } else if has_only_rfc_ascii && !input.contains('"') && !input.contains(';') && !input.starts_with(' ') && !input.ends_with(' ') {
+                            total += 1;
+                            valid_checked += 1;
+                            verdicts_ok = false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if total > 0 {
+            r.check("corpora_wpt_mimesniff", "wpt_mimesniff_media_type_verdicts", verdicts_ok, "WPT mimesniff media-type verdict mismatch");
+            if !r.quiet_stdout {
+                println!("  [corpora] wpt-mimesniff: total={total} valid_checked={valid_checked} invalid_checked={invalid_checked}");
+            }
+        }
+        total
+    }
     fn run_official_corpora(r: &mut ConformanceReport, dir: &Path, strict: bool) {
         if !dir.is_dir() { return r.check("external_corpora", "corpora_dir_exists", false, &format!("not found: {}", dir.display())); }
-        let wpt_cookies_dir = {
-            let sub = dir.join("wpt-cookies-cors").join("cookies");
-            if sub.is_dir() { sub } else { dir.join("wpt-cookies") }
-        };
-        let wpt_cors_dir = {
-            let sub = dir.join("wpt-cookies-cors").join("cors");
-            if sub.is_dir() { sub } else { dir.join("wpt-cors") }
-        };
-        let wpt_fetch_dir = {
-            let primary = dir.join("wpt-fetch-headers");
-            if primary.is_dir() { primary } else { dir.join("wpt-cookies-cors").join("fetch").join("api").join("headers") }
-        };
+        let wpt_cookies_dir = resolve_dir_or_fallback(dir.join("wpt-cookies-cors").join("cookies"), dir.join("wpt-cookies"));
+        let wpt_cors_dir = resolve_dir_or_fallback(dir.join("wpt-cookies-cors").join("cors"), dir.join("wpt-cors"));
+        let wpt_fetch_dir = resolve_dir_or_fallback(dir.join("wpt-fetch-headers"), dir.join("wpt-cookies-cors").join("fetch").join("api").join("headers"));
+        let wpt_mimesniff_dir = resolve_dir_or_fallback(dir.join("wpt-mimesniff"), dir.join("mimesniff").join("mime-types").join("resources"));
         for (name, p, is_file, f) in [
             ("hpack-test-case", dir.join("hpack-test-case"), false, run_hpack_test_case_corpus as fn(&mut ConformanceReport, &Path) -> usize),
             ("structured-field-tests", dir.join("structured-field-tests"), false, run_structured_fields_corpus),
@@ -2223,6 +2601,7 @@ items! {
             ("wpt-cookies", wpt_cookies_dir, false, run_wpt_cookies_corpus),
             ("wpt-cors", wpt_cors_dir, false, run_wpt_cors_corpus),
             ("wpt-fetch-headers", wpt_fetch_dir, false, run_wpt_fetch_headers_corpus),
+            ("wpt-mimesniff", wpt_mimesniff_dir, false, run_wpt_mimesniff_corpus),
         ] {
             if (is_file && !p.is_file()) || (!is_file && !p.is_dir()) {
                 r.skip("external_corpora", name, &format!("missing corpus: {}", p.display()), strict);
@@ -2321,10 +2700,19 @@ mod tests {
             let total_skipped = totals.iter().find(|(n, _)| n == "skipped").and_then(|(_, v)| match v { JVal::Num(n) => n.parse::<usize>().ok(), _ => None }).unwrap();
             assert_eq!((total_passed, total_failed, total_skipped), (r.passed, r.failed, r.skipped));
             let Some(JVal::Obj(comp_sum)) = get_field("compliance_summary") else { panic!("missing compliance_summary") };
+            let legacy_asvs_403 = ["V5.1.1", "V5.1.3", "V6.2.1", "V6.2.2", "V8.2.1", "V11.1.4", "V12.6.1", "V14.4.1", "V14.4.5", "V14.5.1", "V14.5.3"];
             for key in ["rfcs", "cwes", "owasp_asvs_5", "nist_800_53", "nist_ssdf"] {
-                let len = comp_sum.iter().find(|(n, _)| n == key).and_then(|(_, v)| match v { JVal::Arr(a) => Some(a.len()), _ => None }).unwrap();
-                assert!(len >= 1, "compliance_summary.{key} must be non-empty");
+                let arr = comp_sum.iter().find(|(n, _)| n == key).and_then(|(_, v)| v.as_arr()).unwrap();
+                assert!(!arr.is_empty(), "compliance_summary.{key} must be non-empty");
+                if key == "owasp_asvs_5" {
+                    for item in arr {
+                        let s = item.as_str().unwrap();
+                        assert!(!legacy_asvs_403.contains(&s), "legacy ASVS 4.0.3 ID {s} must not appear");
+                    }
+                }
             }
+            let Some(JVal::Obj(by_status)) = comp_sum.iter().find(|(n, _)| n == "by_status").map(|(_, v)| v) else { panic!("missing compliance_summary.by_status") };
+            assert!(by_status.iter().any(|(n, _)| n == "verified") && by_status.iter().any(|(n, _)| n == "skipped") && by_status.iter().any(|(n, _)| n == "failed"));
             let Some(JVal::Arr(suites)) = get_field("suites") else { panic!("missing suites array") };
             assert!(suites.len() >= 11, "expected >= 11 suites, got {}", suites.len());
             assert!(suites.iter().any(|s| s.get("name").and_then(JVal::as_str) == Some("loopback_udp_h3_wt")));
@@ -2332,16 +2720,27 @@ mod tests {
             for item in suites {
                 let JVal::Obj(fields) = item else { panic!("suite item must be object") };
                 let p = fields.iter().find(|(n, _)| n == "passed").and_then(|(_, v)| match v { JVal::Num(n) => n.parse::<usize>().ok(), _ => None }).unwrap();
+                let st_str = fields.iter().find(|(n, _)| n == "status").and_then(|(_, v)| v.as_str()).unwrap();
+                assert!(matches!(st_str, "verified" | "skipped" | "failed"), "invalid suite status: {st_str}");
                 let stds = fields.iter().find(|(n, _)| n == "standards").and_then(|(_, v)| match v { JVal::Arr(a) => Some(a.len()), _ => None }).unwrap();
                 assert!(stds >= 1, "every suite must list at least one standard tag: {fields:?}");
                 let Some(JVal::Obj(comp)) = fields.iter().find(|(n, _)| n == "compliance").map(|(_, v)| v) else { panic!("missing suite compliance: {fields:?}") };
                 for key in ["rfcs", "cwes", "owasp_asvs_5", "nist_800_53", "nist_ssdf"] {
-                    let len = comp.iter().find(|(n, _)| n == key).and_then(|(_, v)| match v { JVal::Arr(a) => Some(a.len()), _ => None }).unwrap();
-                    assert!(len >= 1, "suite compliance.{key} must be non-empty: {fields:?}");
+                    let arr = comp.iter().find(|(n, _)| n == key).and_then(|(_, v)| v.as_arr()).unwrap();
+                    assert!(!arr.is_empty(), "suite compliance.{key} must be non-empty: {fields:?}");
                 }
                 sum_passed += p;
             }
             assert_eq!(sum_passed, r.passed);
+            // Skipped/failed-only report must never populate top-level verified compliance_summary.
+            let mut unverified = ConformanceReport::default();
+            unverified.skip("external_tools", "h2spec", "not installed", false);
+            unverified.check("external_corpora", "missing", false, "failed");
+            let u_val = bench::parse_json_value(&unverified.to_json()).unwrap();
+            let u_cs = u_val.get("compliance_summary").unwrap();
+            for key in ["rfcs", "cwes", "owasp_asvs_5", "nist_800_53", "nist_ssdf"] {
+                assert!(u_cs.get(key).and_then(JVal::as_arr).is_some_and(<[JVal]>::is_empty), "unverified report must have empty verified compliance_summary.{key}");
+            }
         }
         #[test] fn sfv_display_string_verifies_decoded_value() {
             assert_eq!(decode_sfv_display_string(b"foo bar").as_deref(), Some("foo bar"));
@@ -2366,6 +2765,7 @@ mod tests {
                 ("structured-field-tests/binary.json", r#"[{"name":"bin","header_type":"item","raw":[":AQID:"],"expected":[{"__type":"binary","value":"AEBAG==="},[]],"canonical":[":AQID:"]}]"#),
                 ("structured-field-tests/display-string.json", r#"[{"name":"utf8","header_type":"item","raw":["%\"f%c3%bc%c3%bc\""],"expected":[{"__type":"displaystring","value":"füü"},[]],"canonical":["%\"f%c3%bc%c3%bc\""]},{"name":"upper_bad","header_type":"item","raw":["%\"f%C3%BC\""],"must_fail":true}]"#),
                 ("structured-field-tests/list.json", r#"[{"name":"inner","header_type":"list","raw":["(1 2);a=3, \"hi\""],"expected":[[[[1,[]],[2,[]]],[["a",3]]],["hi",[]]],"canonical":["(1 2);a=3, \"hi\""]}]"#),
+                ("structured-field-tests/serialisation-tests/number.json", r#"[{"name":"ser_int","header_type":"item","expected":[42,[]],"canonical":["42"]},{"name":"ser_oob","header_type":"item","expected":[1000000000000000,[]],"must_fail":true}]"#),
                 ("wpt-url/urltestdata.json", r#"["comment",{"input":"https://example.com:8443/v1?a=1","protocol":"https:","hostname":"example.com","host":"example.com:8443","port":"8443","search":"?a=1"},{"input":"http://evil.com\\@good.com/","failure":true},{"input":"file://example:1/","failure":true}]"#),
                 ("qifs/qifs/sample.qif", "# comment\n:method\tGET\n:scheme\thttps\n:path\t/\n\n:method\tPOST\n:path\t/v1\n"),
                 ("http-garden/tools/probe_quirks.py", "V = [b\"GET / HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n\", b'POST / HTTP/1.1\\r\\nHost: a\\r\\nContent-Length: 5\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n']\n"),
@@ -2375,13 +2775,22 @@ mod tests {
                 ("llhttp/test/response/sample.md", "```http\nHTTP/1.1 200 OK\nContent-Length: 0\n\n```\n```log\noff=36 headers complete status=200 v=1/1\n```\n```http\nHTTP/1.1 200 OK\nBad Name: 1\n\n```\n```log\noff=16 error code=15 reason=\"Invalid header token\"\n```\n"),
                 ("wpt-eventsource/eventsource/resources/sample.event_stream", "data: hello\n\n"),
                 ("wpt-cookies-cors/cookies/attributes/sample.headers", "Set-Cookie: sid=abc; Path=/; Secure; HttpOnly; SameSite=Strict\nSet-Cookie: __Host-k=1; Path=/; Secure\nSet-Cookie: __Host-bad=1; Domain=web.example.test; Path=/; Secure\nSet-Cookie: __Host-p=1; Path=/; Secure; SameSite=None; Partitioned\nSet-Cookie: del=0; Max-Age=0\n"),
-                ("wpt-cookies-cors/cookies/attributes/sample.json", r#"[{"cookie":"a=1; SameSite=Lax","expected_stored":true,"expected_cookie_header":"a=1"},{"cookie":"__Host-bad=1; Domain=web.example.test; Path=/; Secure","expected_stored":false,"expected_cookie_header":""},{"cookie":"bad=1\r\nX-Evil: 1","expected_stored":false}]"#),
-                ("wpt-cookies-cors/cors/resources/sample.headers", "Origin: https://app.example.test\nOrigin: null\nAccess-Control-Allow-Origin: *\nAccess-Control-Request-Method: POST\nAccess-Control-Request-Headers: Content-Type, X-Custom\n"),
-                ("wpt-cookies-cors/cors/resources/expected.json", r#"[{"origin":"https://app.example.test","allow_origin":"https://app.example.test","credentials":true,"expected_allow":true},{"origin":"https://app.example.test","allow_origin":"*","credentials":true,"expected_allow":false},{"origin":"https://app.example.test","allow_origin":"https://app.example.test","method":"DELETE","expected_allow":false}]"#),
-                ("wpt-fetch-headers/fetch/api/headers/headers-errors.any.js", "const bad = ['Bad Name', 'value'];\nconst crlf = ['X-Test', 'a\\r\\nb'];\n"),
-                ("wpt-fetch-headers/fetch/api/headers/expected.json", r#"[{"name":"X-Good","value":"ok-1","expected_valid":true},{"name":"Bad Name","value":"v","expected_valid":false},{"name":"X-Bad","value":"a\r\nb","expected_valid":false}]"#),
-                ("cache-tests/tests/cc-response.mjs", "export default { tests: [{ response_headers: [['Cache-Control', 'no-store'], ['Cache-Control', 'private, max-age=60, must-revalidate'], ['Cache-Control', 'no-cache, max-age=30'], ['Cache-Control', 'public, s-maxage=120'], ['CDN-Cache-Control', 'max-age=300, must-revalidate'], ['Cache-Status', 'OriginCache; hit; ttl=45'], ['No-Vary-Search', 'params=(\"utm_source\")'], ['Vary', '*'], ['Vary', 'Accept-Encoding'], ['Age', '15'], ['Expires', '0'], ['Expires', 'Wed, 21 Oct 2015 07:28:00 GMT'], ['Pragma', 'no-cache']] }] }\n"),
-                ("cache-tests/tests/expected.json", r#"{"tests":[{"response_status":200,"response_headers":[["Cache-Control","no-store"]],"shared":true,"expected_storable":false,"expected_reused":false},{"response_status":200,"response_headers":[["Cache-Control","public, max-age=60"]],"shared":true,"expected_storable":true,"expected_reused":true,"age_offset":10},{"response_status":200,"response_headers":[["Cache-Control","private, max-age=60"]],"shared":true,"expected_storable":false,"expected_reused":false}]}"#),
+                ("wpt-cookies-cors/cookies/prefix/__host.header.https.html", "set_prefixed_cookie_via_http_test({ prefix: \"__Host-\", params: \"Secure; Path=/\", shouldExistViaHTTP: true });\nset_prefixed_cookie_via_http_test({ prefix: \"__Host-\", params: \"Path=/\", shouldExistViaHTTP: false });\n"),
+                ("wpt-cookies-cors/cookies/attributes/invalid.html", "const invalidAttributeTests = [{ cookie: \"test=1; lol; Path=/\", expected: \"test=1\" }];\n"),
+                ("wpt-cookies-cors/cors/resources/access-control-expose-headers.json", r#"[{"input":"access-control-expose-headers: BB-8","exposed":true},{"input":"Access-Control-Expose-Headers: bb-8, no no","exposed":false},{"input":"Access-Control-Expose-Headers: bb-8\r\nAccess-Control-Expose-Headers: no","exposed":true},{"input":"Access-Control-Expose-Headers: bb-8\u000B","exposed":false},{"input":"Access-Control-Expose-Headers: 'bb-8',bb-8","exposed":true},{"input":"Access-Control-Expose-Headers: \"bb-8\",bb-8","exposed":false}]"#),
+                ("wpt-fetch-headers/fetch/api/headers/headers-basic.any.js", "var headerDict = {\"name1\": \"value1\", \"Content-Type\": \"value4\"};\n"),
+                ("wpt-fetch-headers/fetch/api/headers/headers-errors.any.js", "assert_throws_js(TypeError, function() { new Headers([[\"invalidĀ\", \"Value1\"]]); });\nconst bad = ['Bad Name', 'value'];\nconst crlf = ['X-Test', 'a\\r\\nb'];\nconst nul = ['X-Nul', 'a\\x00b'];\n"),
+                ("wpt-mimesniff/mimesniff/mime-types/resources/mime-types.json", r#"["comment",{"input":"text/html; charset=utf-8","output":"text/html;charset=utf-8"},{"input":"application/json","output":"application/json"},{"input":"bogus","output":null},{"input":"text/","output":null}]"#),
+                ("cache-tests/tests/cc-response.mjs", concat!(
+                    "export default { tests: [",
+                    "{ name: 'no-store', requests: [{ response_status: 200, response_headers: [['Cache-Control', 'no-store']] }, { expected_type: 'not_cached' }] }, ",
+                    "{ name: 'private-browser', browser_only: true, requests: [{ response_status: 200, response_headers: [['Cache-Control', 'private, max-age=3600']] }, { expected_type: 'cached' }] }, ",
+                    "{ name: 'public-max-age', requests: [{ response_status: 200, response_headers: [['Cache-Control', 'public, max-age=60']] }, { expected_type: 'cached' }] }, ",
+                    "{ response_headers: [['Cache-Control', 'private, max-age=60, must-revalidate'], ['Cache-Control', 'no-cache, max-age=30'], ['Cache-Control', 'public, s-maxage=120'], ",
+                    "['CDN-Cache-Control', 'max-age=300, must-revalidate'], ['Cache-Status', 'OriginCache; hit; ttl=45'], ['No-Vary-Search', 'params=(\"utm_source\")'], ",
+                    "['Vary', '*'], ['Vary', 'Accept-Encoding'], ['Age', '15'], ['Expires', '0'], ['Expires', 'Wed, 21 Oct 2015 07:28:00 GMT'], ['Pragma', 'no-cache']] }",
+                    "] }\n",
+                )),
                 ("h3spec/HTTP3Error.hs", concat!(
                     "\nillegalHeader0 = \"\\x00\\x00\\xd1\\xd7\\xc1\"\n",
                     "illegalHeader1 = \"\\x00\\x00\\xd1\"\n",
@@ -2409,7 +2818,8 @@ mod tests {
             let (mut r, mut missing, empty_dir, mut pd, mut ps) = (ConformanceReport::default(), ConformanceReport::default(), dir.join("empty_corpora"), ConformanceReport::default(), ConformanceReport::default());
             fs::create_dir_all(&empty_dir).unwrap();
             run_official_corpora(&mut r, &dir, true); run_official_corpora(&mut missing, &dir.join("nonexistent"), false); run_official_corpora(&mut pd, &empty_dir, false); run_official_corpora(&mut ps, &empty_dir, true);
-            assert!(r.passed >= 32 && !r.has_failures() && r.skipped == 0 && missing.has_failures() && !pd.has_failures() && pd.skipped == 12 && ps.has_failures() && ps.failed == 12 && ps.skipped == 0, "r={r:?} pd={pd:?} ps={ps:?}");
+            assert!(r.passed >= 34 && !r.has_failures() && r.skipped == 0 && missing.has_failures() && !pd.has_failures() && pd.skipped == 13 && ps.has_failures() && ps.failed == 13 && ps.skipped == 0, "r={r:?} pd={pd:?} ps={ps:?}");
+            assert_eq!(unescape_js_string_bytes(r"a\r\nb\x00\u000a"), b"a\r\nb\x00\n");
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;

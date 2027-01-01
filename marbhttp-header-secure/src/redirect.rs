@@ -227,13 +227,13 @@ pub fn rewrite_redirect_method(status: u16, method: &[u8]) -> RedirectMethodRewr
 /// Returns `true` if `name` is a request body or representation header that must be stripped when a
 /// redirect rewrites the request method to `GET` and drops the body (`Content-Length`, `Content-Type`,
 /// `Content-Encoding`, `Content-Language`, `Content-Location`, `Content-Digest`, `Repr-Digest`,
-/// `Transfer-Encoding`, or `Content-MD5`).
+/// `Unencoded-Digest`, `Transfer-Encoding`, or `Content-MD5`).
 #[inline]
 pub fn is_redirect_body_header(name: &[u8]) -> bool {
     match crate::classify_known_header(name) {
         Some(KnownHeader::ContentLength | KnownHeader::ContentType | KnownHeader::ContentEncoding | KnownHeader::ContentLanguage | KnownHeader::ContentLocation | KnownHeader::TransferEncoding) => true,
         Some(_) => false,
-        None => eq_ascii_ci_fast(name, b"content-digest") || eq_ascii_ci_fast(name, b"repr-digest") || eq_ascii_ci_fast(name, b"content-md5"),
+        None => eq_ascii_ci_fast(name, b"content-digest") || eq_ascii_ci_fast(name, b"repr-digest") || eq_ascii_ci_fast(name, b"unencoded-digest") || eq_ascii_ci_fast(name, b"content-md5"),
     }
 }
 /// Strips request body and representation headers from `headers` in place when a redirect drops the request body.
@@ -242,9 +242,8 @@ pub fn is_redirect_body_header(name: &[u8]) -> bool {
 pub fn strip_redirect_body_headers(headers: &mut HeaderMap) {
     headers.retain(|name, _| !is_redirect_body_header(name));
 }
-/// Formats the RFC 9110 §7.2 `Host` header value for `to_uri` into `out`, omitting default ports
-/// (`80` for `http`/`ws`, `443` for `https`/`wss`).
-pub fn format_host_for_uri<S: ByteSink + ?Sized>(to_uri: &[u8], out: &mut S) -> Result<usize, RedirectError> {
+#[inline(never)]
+fn format_host_for_uri_dyn(to_uri: &[u8], out: &mut dyn ByteSink) -> Result<usize, RedirectError> {
     let (origin, kind) = parse_uri_origin_with_kind(to_uri)?;
     let explicit_port = origin.port.filter(|&p| Some(p) != kind.default_port());
     if out.is_unbounded() {
@@ -258,6 +257,12 @@ pub fn format_host_for_uri<S: ByteSink + ?Sized>(to_uri: &[u8], out: &mut S) -> 
         }
         Ok(())
     })
+}
+/// Formats the RFC 9110 §7.2 `Host` header value for `to_uri` into `out`, omitting default ports
+/// (`80` for `http`/`ws`, `443` for `https`/`wss`).
+#[inline]
+pub fn format_host_for_uri<S: ByteSink + ?Sized>(to_uri: &[u8], out: &mut S) -> Result<usize, RedirectError> {
+    format_host_for_uri_dyn(to_uri, &mut crate::sink::DynSinkRef(out))
 }
 /// Replaces the `Host` header in `headers` with the authority derived from `to_uri` (omitting default ports).
 #[cfg(feature = "alloc")]

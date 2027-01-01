@@ -19,9 +19,12 @@ doc_enum! { /// Error returned by the shared RFC 7541/9204 Huffman decoder.
     InvalidCode => "Invalid Huffman code, embedded EOS symbol, or invalid/excessive padding bits."; OutputTooLarge => "Decoded output exceeded the caller-supplied maximum length.";
 } }
 pub_consts! {
-    "Returned flag bit 0: decoded bytes are valid HTTP field-value characters with no leading/trailing OWS." => HUFF_FLAG_CLEAN_VALUE: u8 = 1 << 0; "Returned flag bit 1: decoded bytes are a non-empty lowercase RFC 9110 `tchar` header name without underscores." => HUFF_FLAG_CLEAN_NAME: u8 = 1 << 1;
-    "Returned flag bit 2: decoded bytes are all strict RFC 3986 `pchar` bytes (`PCHAR_LUT == 1`)." => HUFF_FLAG_CLEAN_PCHAR: u8 = 1 << 2; "Returned flag bit 3: decoded bytes contain at least one underscore (`_`)." => HUFF_FLAG_HAS_UNDERSCORE: u8 = 1 << 3;
-    "Returned flag bit 4: decoded bytes contain at least one OWS byte (`' '` or `'\t'`)." => HUFF_FLAG_HAS_OWS: u8 = 1 << 4; "Returned flag bit 5: decoded bytes are a non-empty lowercase RFC 9110 `tchar` sequence (underscores allowed)." => HUFF_FLAG_LOWER_TCHAR: u8 = 1 << 5;
+    "Returned flag bit 0: decoded bytes are valid HTTP field-value characters with no leading/trailing OWS." => HUFF_FLAG_CLEAN_VALUE: u8 = 1 << 0;
+    "Returned flag bit 1: decoded bytes are a non-empty lowercase RFC 9110 `tchar` header name without underscores." => HUFF_FLAG_CLEAN_NAME: u8 = 1 << 1;
+    "Returned flag bit 2: decoded bytes are all strict RFC 3986 `pchar` bytes (`PCHAR_LUT == 1`)." => HUFF_FLAG_CLEAN_PCHAR: u8 = 1 << 2;
+    "Returned flag bit 3: decoded bytes contain at least one underscore (`_`)." => HUFF_FLAG_HAS_UNDERSCORE: u8 = 1 << 3;
+    "Returned flag bit 4: decoded bytes contain at least one OWS byte (`' '` or `'\t'`)." => HUFF_FLAG_HAS_OWS: u8 = 1 << 4;
+    "Returned flag bit 5: decoded bytes are a non-empty lowercase RFC 9110 `tchar` sequence (underscores allowed)." => HUFF_FLAG_LOWER_TCHAR: u8 = 1 << 5;
 }
 const HUFFMAN_CODES: [u32; 257] = [
     0x1ff8, 0x7fffd8, 0xfffffe2, 0xfffffe3, 0xfffffe4, 0xfffffe5, 0xfffffe6, 0xfffffe7, 0xfffffe8, 0xffffea, 0x3ffffffc, 0xfffffe9, 0xfffffea, 0x3ffffffd, 0xfffffeb, 0xfffffec, 0xfffffed, 0xfffffee, 0xfffffef,
@@ -109,7 +112,7 @@ const SLOW_SYMS_COUNT: usize = {
     }
     c
 };
-#[repr(align(64))]
+#[repr(C, align(64))]
 struct HuffmanTables {
     fast: [u32; FAST_SIZE],
     first_code: [u32; SLOW_LENS],
@@ -213,9 +216,8 @@ pub fn huffman_encode_into_slice(input: &[u8], dst: &mut [u8]) -> Option<usize> 
     }
     Some(pos)
 }
-#[doc = "Encodes `input` using the RFC 7541/9204 static Huffman code into any [`ByteSink`]."]
-#[inline]
-pub fn huffman_encode_into<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Result<(), SinkOverflow> {
+#[inline(never)]
+fn huffman_encode_into_dyn(input: &[u8], out: &mut dyn ByteSink) -> Result<(), SinkOverflow> {
     out.reserve(input.len());
     let (mut tmp, mut pos) = ([0u8; 64], 0usize);
     let tail_opt = encode_bits_bf64(input, |b8| {
@@ -239,6 +241,11 @@ pub fn huffman_encode_into<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> R
         out.try_extend_from_slice(&tmp[..pos])?;
     }
     Ok(())
+}
+#[doc = "Encodes `input` using the RFC 7541/9204 static Huffman code into any [`ByteSink`]."]
+#[inline]
+pub fn huffman_encode_into<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Result<(), SinkOverflow> {
+    huffman_encode_into_dyn(input, &mut crate::sink::DynSinkRef(out))
 }
 #[doc = "Encodes `input` using the RFC 7541/9204 static Huffman code, appending to `out`."]
 #[cfg(feature = "alloc")]

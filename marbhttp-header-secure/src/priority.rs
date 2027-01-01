@@ -29,7 +29,8 @@ pub mod sfv {
         write_quoted_escaped, ByteSink, Utf8ByteStepper, CF_SFV_B64, CF_SFV_KEY, CF_SFV_TOKEN, CHAR_FLAGS,
     };
 
-    const MAX_INT: i64 = 999_999_999_999_999;
+    pub(crate) const MAX_INT: i64 = 999_999_999_999_999;
+    pub(crate) const MIN_INT: i64 = -MAX_INT;
 
     doc_enum! {
         /// Error returned when parsing or serializing an RFC 9651 Structured Field Value.
@@ -98,6 +99,17 @@ pub mod sfv {
         #[doc = "Parameters attached to the inner list."]
         pub params: Params<'a>,
     }
+    #[cfg(feature = "alloc")]
+    impl<'a> InnerList<'a> {
+        #[inline(always)]
+        pub(crate) const fn raw_inner(&self) -> &'a [u8] {
+            self.inner
+        }
+        #[inline(always)]
+        pub(crate) const fn from_validated_inner(inner: &'a [u8]) -> Self {
+            Self { inner, params: Params { raw: b"" } }
+        }
+    }
     #[doc = "Zero-copy iterator over [`Item`] elements of an [`InnerList`]."]
     #[derive(Clone, Debug)]
     pub struct InnerListIter<'a> {
@@ -142,7 +154,13 @@ pub mod sfv {
     }
     #[doc = "Dictionary `(key, member)` entry supporting both items and inner lists."]
     pub type DictMemberEntry<'a> = (&'a [u8], MemberEntry<'a>);
-    impl_error_display!(SfvError { InvalidSyntax => "invalid RFC 9651 Structured Field syntax", NumberOutOfRange => "RFC 9651 number out of range", InvalidKey => "invalid RFC 9651 key", InvalidValue => "invalid RFC 9651 bare item value", Overflow => "Structured Field sink overflow" });
+    impl_error_display!(SfvError {
+        InvalidSyntax => "invalid RFC 9651 Structured Field syntax",
+        NumberOutOfRange => "RFC 9651 number out of range",
+        InvalidKey => "invalid RFC 9651 key",
+        InvalidValue => "invalid RFC 9651 bare item value",
+        Overflow => "Structured Field sink overflow"
+    });
     crate::impl_from_sink_overflow!(SfvError => Overflow);
     #[inline(always)]
     fn skip_sp(s: &[u8], i: &mut usize) {
@@ -613,13 +631,13 @@ pub mod sfv {
         }
     }
     #[inline(always)]
-    fn write_wrapped<S: ByteSink + ?Sized>(pre: &[u8], body: &[u8], suf: u8, out: &mut S) -> Result<(), SfvError> {
+    fn write_wrapped(pre: &[u8], body: &[u8], suf: u8, out: &mut dyn ByteSink) -> Result<(), SfvError> {
         out.try_extend_from_slice(pre)?;
         out.try_extend_from_slice(body)?;
         Ok(out.try_push(suf)?)
     }
-    #[inline]
-    fn write_bare_item_impl<const TRUSTED: bool, S: ByteSink + ?Sized>(bare: BareItem<'_>, out: &mut S) -> Result<(), SfvError> {
+    #[inline(never)]
+    fn write_bare_item_impl<const TRUSTED: bool>(bare: BareItem<'_>, out: &mut dyn ByteSink) -> Result<(), SfvError> {
         match bare {
             BareItem::Integer(n) => {
                 if !TRUSTED {
@@ -692,16 +710,16 @@ pub mod sfv {
         Ok(())
     }
     #[inline(always)]
-    pub(crate) fn write_bare_item<S: ByteSink + ?Sized>(bare: BareItem<'_>, out: &mut S) -> Result<(), SfvError> {
-        write_bare_item_impl::<false, S>(bare, out)
+    pub(crate) fn write_bare_item(bare: BareItem<'_>, out: &mut dyn ByteSink) -> Result<(), SfvError> {
+        write_bare_item_impl::<false>(bare, out)
     }
     #[inline]
-    fn write_param_kv<const TRUSTED: bool, S: ByteSink + ?Sized>(k: &[u8], v: BareItem<'_>, out: &mut S) -> Result<(), SfvError> {
+    fn write_param_kv<const TRUSTED: bool>(k: &[u8], v: BareItem<'_>, out: &mut dyn ByteSink) -> Result<(), SfvError> {
         out.try_push(b';')?;
         out.try_extend_from_slice(k)?;
         if v != BareItem::Boolean(true) {
             out.try_push(b'=')?;
-            write_bare_item_impl::<TRUSTED, S>(v, out)?;
+            write_bare_item_impl::<TRUSTED>(v, out)?;
         }
         Ok(())
     }
@@ -862,12 +880,12 @@ pub mod sfv {
         try_dedup_small(&[e0, e1], iter, default_v, emit)
     }
     #[inline]
-    fn write_params<S: ByteSink + ?Sized>(params: &[ParamEntry<'_>], out: &mut S) -> Result<(), SfvError> {
+    fn write_params(params: &[ParamEntry<'_>], out: &mut dyn ByteSink) -> Result<(), SfvError> {
         match params {
             [] => Ok(()),
             [p0] => {
                 ensure!(is_valid_key(p0.0), SfvError::InvalidKey);
-                write_param_kv::<false, _>(p0.0, p0.1, out)
+                write_param_kv::<false>(p0.0, p0.1, out)
             }
             _ => try_dedup_small(
                 &[],
@@ -876,19 +894,19 @@ pub mod sfv {
                     Ok((k, i))
                 }),
                 0usize,
-                |_, k, i| write_param_kv::<false, _>(k, params[i].1, out),
+                |_, k, i| write_param_kv::<false>(k, params[i].1, out),
             ),
         }
     }
     #[inline]
-    fn write_parsed_params<S: ByteSink + ?Sized>(params: &Params<'_>, out: &mut S) -> Result<(), SfvError> {
+    fn write_parsed_params(params: &Params<'_>, out: &mut dyn ByteSink) -> Result<(), SfvError> {
         if params.is_empty() {
             return Ok(());
         }
-        write_dedup_iter(params.iter().map(|(k, v)| Ok((k, as_parsed_bare(v)))), BareItem::Boolean(true), |_, k, v| write_param_kv::<true, _>(k, v, out))
+        write_dedup_iter(params.iter().map(|(k, v)| Ok((k, as_parsed_bare(v)))), BareItem::Boolean(true), |_, k, v| write_param_kv::<true>(k, v, out))
     }
     #[inline]
-    fn write_inner_list_entries<S: ByteSink + ?Sized>(items: &[ItemEntry<'_>], params: &[ParamEntry<'_>], out: &mut S) -> Result<(), SfvError> {
+    fn write_inner_list_entries(items: &[ItemEntry<'_>], params: &[ParamEntry<'_>], out: &mut dyn ByteSink) -> Result<(), SfvError> {
         out.try_push(b'(')?;
         for (idx, &(bare, iparams)) in items.iter().enumerate() {
             if idx > 0 {
@@ -906,7 +924,7 @@ pub mod sfv {
         Ok(())
     }
     #[inline]
-    fn write_member_entry<S: ByteSink + ?Sized>(m: MemberEntry<'_>, out: &mut S) -> Result<(), SfvError> {
+    fn write_member_entry(m: MemberEntry<'_>, out: &mut dyn ByteSink) -> Result<(), SfvError> {
         match m {
             MemberEntry::Item(bare, params) => {
                 write_bare_item(bare, out)?;
@@ -1010,7 +1028,7 @@ pub mod sfv {
                     if idx > 0 {
                         s.try_push(b' ')?;
                     }
-                    write_bare_item_impl::<true, _>(as_parsed_bare(it.bare), s)?;
+                    write_bare_item_impl::<true>(as_parsed_bare(it.bare), s)?;
                     if !it.params.is_empty() {
                         write_parsed_params(&it.params, s)?;
                     }
@@ -1117,7 +1135,7 @@ pub mod sfv {
         list.iter().all(|item| matches!(item.bare, BareItem::String(_)))
     }
     #[inline]
-    pub(crate) fn write_parsed_item<S: ByteSink + ?Sized>(item: &Item<'_>, out: &mut S) -> Result<(), SfvError> {
+    pub(crate) fn write_parsed_item(item: &Item<'_>, out: &mut dyn ByteSink) -> Result<(), SfvError> {
         write_bare_item(as_parsed_bare(item.bare), out)?;
         if !item.params.is_empty() {
             write_parsed_params(&item.params, out)?;
@@ -1291,7 +1309,7 @@ pub mod sfv {
         })
     }
     #[inline]
-    fn write_dict_kv<S: ByteSink + ?Sized>(idx: usize, k: &[u8], m: MemberEntry<'_>, s: &mut S) -> Result<(), SfvError> {
+    fn write_dict_kv(idx: usize, k: &[u8], m: MemberEntry<'_>, s: &mut dyn ByteSink) -> Result<(), SfvError> {
         if idx > 0 {
             s.try_extend_from_slice(b", ")?;
         }
@@ -1504,4 +1522,249 @@ impl ExtensiblePriority {
         }
         Ok(sl.len())
     }
+}
+
+/// Zero-copy parsed `Incremental` HTTP streaming hint (`draft-ietf-httpbis-incremental`).
+///
+/// Encoded as an RFC 9651 Structured Field Boolean (`?1` or `?0`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Incremental {
+    /// Whether the HTTP message can be processed or forwarded incrementally (`?1`).
+    pub enabled: bool,
+}
+
+impl Incremental {
+    /// Creates an [`Incremental`] header value.
+    #[inline(always)]
+    pub const fn new(enabled: bool) -> Self {
+        Self { enabled }
+    }
+
+    /// Parses an `Incremental` Structured Field Boolean header value.
+    #[inline]
+    pub fn parse(input: &[u8]) -> Result<Self, sfv::SfvError> {
+        let enabled = parse_sfv_bool_header(input)?;
+        Ok(Self { enabled })
+    }
+
+    /// Encodes this [`Incremental`] header value (`?1` or `?0`) into `out`.
+    #[inline]
+    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
+        encode_sfv_bool_header(self.enabled, out)
+    }
+}
+
+/// Zero-copy parsed `Upload-Complete` header (`draft-ietf-httpbis-resumable-upload`).
+///
+/// Encoded as an RFC 9651 Structured Field Boolean (`?1` or `?0`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct UploadComplete {
+    /// Whether the resumable upload is complete (`?1`) or more data will follow (`?0`).
+    pub complete: bool,
+}
+
+impl UploadComplete {
+    /// Creates an [`UploadComplete`] header value.
+    #[inline(always)]
+    pub const fn new(complete: bool) -> Self {
+        Self { complete }
+    }
+
+    /// Parses an `Upload-Complete` Structured Field Boolean header value.
+    #[inline]
+    pub fn parse(input: &[u8]) -> Result<Self, sfv::SfvError> {
+        let complete = parse_sfv_bool_header(input)?;
+        Ok(Self { complete })
+    }
+
+    /// Encodes this [`UploadComplete`] header value (`?1` or `?0`) into `out`.
+    #[inline]
+    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
+        encode_sfv_bool_header(self.complete, out)
+    }
+}
+
+/// Zero-copy parsed `Upload-Offset` header (`draft-ietf-httpbis-resumable-upload`).
+///
+/// Encoded as a non-negative RFC 9651 Structured Field Integer (`0..=999_999_999_999_999`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct UploadOffset {
+    /// Current byte offset of the resumable upload.
+    pub offset: u64,
+}
+
+impl UploadOffset {
+    /// Creates an [`UploadOffset`] header value.
+    #[inline(always)]
+    pub const fn new(offset: u64) -> Self {
+        Self { offset }
+    }
+
+    /// Parses a non-negative `Upload-Offset` Structured Field Integer header value.
+    #[inline]
+    pub fn parse(input: &[u8]) -> Result<Self, sfv::SfvError> {
+        Ok(Self { offset: parse_sfv_nonneg_int(input)? })
+    }
+
+    /// Encodes this [`UploadOffset`] into `out`.
+    #[inline]
+    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, sfv::SfvError> {
+        encode_sfv_nonneg_int(self.offset, &mut crate::sink::DynSinkRef(out))
+    }
+}
+
+/// Zero-copy parsed `Upload-Length` header (`draft-ietf-httpbis-resumable-upload`).
+///
+/// Encoded as a non-negative RFC 9651 Structured Field Integer (`0..=999_999_999_999_999`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct UploadLength {
+    /// Total expected byte length of the resumable upload.
+    pub length: u64,
+}
+
+impl UploadLength {
+    /// Creates an [`UploadLength`] header value.
+    #[inline(always)]
+    pub const fn new(length: u64) -> Self {
+        Self { length }
+    }
+
+    /// Parses a non-negative `Upload-Length` Structured Field Integer header value.
+    #[inline]
+    pub fn parse(input: &[u8]) -> Result<Self, sfv::SfvError> {
+        Ok(Self { length: parse_sfv_nonneg_int(input)? })
+    }
+
+    /// Encodes this [`UploadLength`] into `out`.
+    #[inline]
+    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, sfv::SfvError> {
+        encode_sfv_nonneg_int(self.length, &mut crate::sink::DynSinkRef(out))
+    }
+}
+
+/// Zero-copy parsed `Upload-Limit` Structured Field Dictionary (`draft-ietf-httpbis-resumable-upload`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct UploadLimit {
+    /// Maximum total upload size in bytes (`max-size`).
+    pub max_size: Option<u64>,
+    /// Minimum total upload size in bytes (`min-size`).
+    pub min_size: Option<u64>,
+    /// Expiration timestamp in seconds (`expires`).
+    pub expires: Option<u64>,
+    /// Maximum single append chunk size in bytes (`max-append-size`).
+    pub max_append_size: Option<u64>,
+    /// Minimum single append chunk size in bytes (`min-append-size`).
+    pub min_append_size: Option<u64>,
+}
+
+impl UploadLimit {
+    /// Creates an empty [`UploadLimit`] with all fields unset.
+    #[inline(always)]
+    pub const fn new() -> Self {
+        Self { max_size: None, min_size: None, expires: None, max_append_size: None, min_append_size: None }
+    }
+
+    crate::const_setters! {
+        /// Sets the `max-size` member.
+        with_max_size(v: u64) => max_size = Some(v),
+        /// Sets the `min-size` member.
+        with_min_size(v: u64) => min_size = Some(v),
+        /// Sets the `expires` member.
+        with_expires(v: u64) => expires = Some(v),
+        /// Sets the `max-append-size` member.
+        with_max_append_size(v: u64) => max_append_size = Some(v),
+        /// Sets the `min-append-size` member.
+        with_min_append_size(v: u64) => min_append_size = Some(v),
+    }
+
+    /// Parses an `Upload-Limit` Structured Field Dictionary header value.
+    pub fn parse(input: &[u8]) -> Result<Self, sfv::SfvError> {
+        let s = crate::trim_ows(input);
+        crate::ensure!(!s.is_empty(), sfv::SfvError::InvalidSyntax);
+        let mut out = Self::new();
+        for entry in sfv::parse_dict(s) {
+            let (key, member) = entry?;
+            let target = match key {
+                b"max-size" => &mut out.max_size,
+                b"min-size" => &mut out.min_size,
+                b"expires" => &mut out.expires,
+                b"max-append-size" => &mut out.max_append_size,
+                b"min-append-size" => &mut out.min_append_size,
+                _ => continue,
+            };
+            let n = member.as_bare().and_then(sfv::BareItem::as_int).ok_or(sfv::SfvError::InvalidValue)?;
+            crate::ensure!(n >= 0, sfv::SfvError::NumberOutOfRange);
+            *target = Some(n as u64);
+        }
+        Ok(out)
+    }
+
+    #[inline(never)]
+    fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, sfv::SfvError> {
+        let fields: [(&[u8], Option<u64>); 5] =
+            [(b"max-size", self.max_size), (b"min-size", self.min_size), (b"expires", self.expires), (b"max-append-size", self.max_append_size), (b"min-append-size", self.min_append_size)];
+        crate::sink::stage_atomic::<128, _>(out, 64, |s| {
+            let mut first = true;
+            for (k, val) in fields {
+                let Some(v) = val else {
+                    continue;
+                };
+                crate::ensure!(v <= sfv::MAX_INT as u64, sfv::SfvError::NumberOutOfRange);
+                if !first {
+                    s.try_extend_from_slice(b", ")?;
+                }
+                first = false;
+                s.try_extend_from_slice(k)?;
+                s.try_push(b'=')?;
+                crate::_swar::write_u64_sink(v, s)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Transactionally encodes this [`UploadLimit`] dictionary into `out`.
+    #[inline]
+    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, sfv::SfvError> {
+        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
+    }
+}
+
+#[inline]
+fn parse_sfv_bool_header(input: &[u8]) -> Result<bool, sfv::SfvError> {
+    let s = crate::trim_ows(input);
+    crate::ensure!(!s.is_empty(), sfv::SfvError::InvalidSyntax);
+    sfv::parse_item(s)?.bare.as_bool().ok_or(sfv::SfvError::InvalidValue)
+}
+
+#[inline]
+fn encode_sfv_bool_header<S: ByteSink + ?Sized>(val: bool, out: &mut S) -> Result<usize, SinkOverflow> {
+    let bytes = if val { b"?1" } else { b"?0" };
+    out.try_extend_from_slice(bytes)?;
+    Ok(2)
+}
+
+#[inline]
+fn parse_sfv_nonneg_int(input: &[u8]) -> Result<u64, sfv::SfvError> {
+    let s = crate::trim_ows(input);
+    crate::ensure!(!s.is_empty(), sfv::SfvError::InvalidSyntax);
+    let n = sfv::parse_item(s)?.bare.as_int().ok_or(sfv::SfvError::InvalidValue)?;
+    crate::ensure!(n >= 0, sfv::SfvError::NumberOutOfRange);
+    Ok(n as u64)
+}
+
+#[inline(never)]
+fn encode_sfv_nonneg_int(val: u64, out: &mut dyn ByteSink) -> Result<usize, sfv::SfvError> {
+    crate::ensure!(val <= sfv::MAX_INT as u64, sfv::SfvError::NumberOutOfRange);
+    let mut buf = [0u8; 20];
+    let n = crate::_swar::write_u64_slice(val, &mut buf).ok_or(sfv::SfvError::Overflow)?;
+    out.try_extend_from_slice(&buf[..n])?;
+    Ok(n)
+}
+
+crate::typed::impl_typed_headers! {
+    Incremental => (crate::TypedHeaderName::Custom(b"incremental"), sfv::SfvError, SinkOverflow, Self::parse, Self::encode);
+    UploadComplete => (crate::TypedHeaderName::Custom(b"upload-complete"), sfv::SfvError, SinkOverflow, Self::parse, Self::encode);
+    UploadOffset => (crate::TypedHeaderName::Custom(b"upload-offset"), sfv::SfvError, sfv::SfvError, Self::parse, Self::encode);
+    UploadLength => (crate::TypedHeaderName::Custom(b"upload-length"), sfv::SfvError, sfv::SfvError, Self::parse, Self::encode);
+    UploadLimit => (crate::TypedHeaderName::Custom(b"upload-limit"), sfv::SfvError, sfv::SfvError, Self::parse, Self::encode);
 }

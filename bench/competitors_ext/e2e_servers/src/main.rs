@@ -1,19 +1,38 @@
 #[path = "../../common/e2e_common.rs"]
 mod e2e_common;
+mod h2c;
 
-use e2e_common::{announce_ready, connect_tcp_stream, paced_start, percentile_us, read_http1_response, read_proc_pss_kib, read_proc_rss_kib, run_concurrent_workers_raw, ChildGuard};
+use e2e_common::{announce_ready, connect_tcp_stream, paced_start, percentile_us, read_http1_response, read_proc_pss_kib, read_proc_rss_kib, run_concurrent_workers_raw, ChildGuard, PeakProcMemSampler};
+use h2c::{drive_h2c_load, serve_static_h2c_listener};
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::process::{Command, ExitCode};
 use std::sync::Arc;
-#[cfg(feature = "pingora")]
-use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BenchProtocol {
+    H1,
+    H2c,
+    All,
+}
+
+impl BenchProtocol {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "h1" | "http1" | "http/1.1" => Ok(Self::H1),
+            "h2" | "h2c" | "http2" | "http/2" => Ok(Self::H2c),
+            "all" | "both" => Ok(Self::All),
+            other => Err(format!("invalid --protocol value '{other}' (expected h1, h2c, or all)")),
+        }
+    }
+}
+
 struct BenchResult {
     stack: String,
+    protocol: &'static str,
     load_mode: &'static str,
     isolation: &'static str,
     requests: usize,
@@ -30,22 +49,36 @@ struct BenchResult {
     client_pss_kib: u64,
 }
 
-fn drive_load(addr: SocketAddr, iters: usize, warmup: usize, concurrency: usize, target_rps: usize) -> Result<(Vec<u64>, Duration), String> {
-    let (mut all, wall) = run_concurrent_workers_raw(concurrency, iters, "e2e", move |worker_idx, gate| {
+#[derive(Clone, Copy)]
+struct DriveOpts {
+    iters: usize,
+    warmup: usize,
+    concurrency: usize,
+    h2_in_flight: usize,
+    server_threads: usize,
+    target_rps: usize,
+    use_h2c: bool,
+}
+
+fn drive_load(addr: SocketAddr, opts: DriveOpts) -> Result<(Vec<u64>, Duration), String> {
+    if opts.use_h2c {
+        return drive_h2c_load(addr, opts.iters, opts.warmup, opts.concurrency, opts.h2_in_flight, opts.target_rps);
+    }
+    let (mut all, wall) = run_concurrent_workers_raw(opts.concurrency, opts.iters, "e2e", move |worker_idx, gate| {
         let mut st = connect_tcp_stream(addr, "e2e")?;
         let req = b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n";
         let mut rbuf = Vec::with_capacity(512);
-        for _ in 0..warmup {
+        for _ in 0..opts.warmup {
             st.write_all(req).map_err(|e| e.to_string())?;
             read_http1_response(&mut st, &mut rbuf)?;
         }
         if !gate.arrive() {
             return Err("warmup aborted by sibling worker".into());
         }
-        let mut samples = Vec::with_capacity(iters);
+        let mut samples = Vec::with_capacity(opts.iters);
         let worker_start = Instant::now();
-        for i in 0..iters {
-            let t0 = paced_start(worker_start, worker_idx, i, concurrency, target_rps);
+        for i in 0..opts.iters {
+            let t0 = paced_start(worker_start, worker_idx, i, opts.concurrency, opts.target_rps);
             st.write_all(req).map_err(|e| e.to_string())?;
             read_http1_response(&mut st, &mut rbuf)?;
             samples.push(t0.elapsed().as_nanos() as u64);
@@ -80,70 +113,53 @@ fn serve_static_h1_listener(listener: TcpListener, resp: Arc<[u8]>) {
     }
 }
 
-fn serve_std_tcp() -> Result<(), String> {
+fn serve_std_tcp(use_h2c: bool) -> Result<(), String> {
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     announce_ready(addr);
-    serve_static_h1_listener(listener, Arc::from(*b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok"));
+    if use_h2c {
+        serve_static_h2c_listener(listener, Arc::from(*b"ok"));
+    } else {
+        serve_static_h1_listener(listener, Arc::from(*b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok"));
+    }
     Ok(())
 }
 
 #[cfg(feature = "axum")]
-fn serve_axum() -> Result<(), String> {
+fn serve_axum(server_threads: usize) -> Result<(), String> {
     use axum::{routing::get, Router};
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(server_threads.max(1)).enable_all().build().map_err(|e| e.to_string())?;
     rt.block_on(async move {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.map_err(|e| e.to_string())?;
         let addr = listener.local_addr().map_err(|e| e.to_string())?;
         println!("READY {addr}");
         let _ = std::io::stdout().flush();
+        // `axum::serve` uses hyper's auto HTTP/1.1 + HTTP/2 (h2c prior-knowledge) connection builder.
         let app = Router::new().route("/health", get(|| async { "ok" }));
         axum::serve(listener, app).await.map_err(|e| e.to_string())
     })
 }
 
 #[cfg(feature = "xitca-web")]
-fn serve_xitca() -> Result<(), String> {
+fn serve_xitca(server_threads: usize) -> Result<(), String> {
     use xitca_web::{handler::handler_service, route::get, App};
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     println!("READY {addr}");
     let _ = std::io::stdout().flush();
-    App::new().at("/health", get(handler_service(|| async { "ok" }))).serve().listen(listener).map_err(|e| e.to_string())?.run().wait().map_err(|e| e.to_string())
+    App::new().at("/health", get(handler_service(|| async { "ok" }))).serve().worker_threads(server_threads.max(1)).listen(listener).map_err(|e| e.to_string())?.run().wait().map_err(|e| e.to_string())
 }
 
 #[cfg(feature = "pingora")]
-fn serve_pingora_app<A>(name: &str, app: A) -> Result<(), String>
-where
-    A: pingora_core::apps::http_app::ServeHttp + Send + Sync + 'static,
-{
-    use pingora_core::server::Server;
-    use pingora_core::services::listening::Service;
-
-    let probe = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
-    let addr = probe.local_addr().map_err(|e| e.to_string())?;
-    drop(probe);
-    let mut server = Server::new(None).map_err(|e| e.to_string())?;
-    server.bootstrap();
-    let mut svc = Service::new(name.to_string(), app);
-    svc.add_tcp(&addr.to_string());
-    server.add_service(svc);
-    // Announce READY only after Pingora's listener actually accepts TCP connections.
-    thread::spawn(move || {
-        if wait_tcp_ready(addr).is_ok() {
-            println!("READY {addr}");
-            let _ = std::io::stdout().flush();
-        }
-    });
-    server.run_forever();
-}
-
-#[cfg(feature = "pingora")]
-fn serve_pingora() -> Result<(), String> {
+fn serve_pingora(server_threads: usize) -> Result<(), String> {
     use async_trait::async_trait;
     use http::{header::CONTENT_LENGTH, Response, StatusCode};
-    use pingora_core::apps::http_app::ServeHttp;
+    use pingora_core::apps::http_app::{HttpServer, ServeHttp};
+    use pingora_core::apps::HttpServerOptions;
     use pingora_core::protocols::http::ServerSession;
+    use pingora_core::server::configuration::ServerConf;
+    use pingora_core::server::Server;
+    use pingora_core::services::listening::Service;
 
     struct HealthApp;
     #[async_trait]
@@ -153,7 +169,27 @@ fn serve_pingora() -> Result<(), String> {
         }
     }
 
-    serve_pingora_app("pingora-e2e", HealthApp)
+    let probe = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let addr = probe.local_addr().map_err(|e| e.to_string())?;
+    drop(probe);
+    let mut conf = ServerConf::default();
+    conf.threads = server_threads.max(1);
+    let mut server = Server::new_with_opt_and_conf(None, conf);
+    server.bootstrap();
+    let mut h2_opts = HttpServerOptions::default();
+    h2_opts.h2c = true;
+    let mut app = HttpServer::new_app(HealthApp);
+    app.server_options = Some(h2_opts);
+    let mut svc = Service::new("pingora-e2e".to_string(), app);
+    svc.add_tcp(&addr.to_string());
+    server.add_service(svc);
+    thread::spawn(move || {
+        if wait_tcp_ready(addr).is_ok() {
+            println!("READY {addr}");
+            let _ = std::io::stdout().flush();
+        }
+    });
+    server.run_forever();
 }
 
 #[cfg(feature = "pingora")]
@@ -170,94 +206,55 @@ fn spawn_upstream_origin() -> Result<SocketAddr, String> {
 }
 
 #[cfg(feature = "pingora")]
-fn serve_pingora_proxy() -> Result<(), String> {
+fn serve_pingora_proxy(server_threads: usize) -> Result<(), String> {
     use async_trait::async_trait;
-    use http::{header::CONTENT_LENGTH, header::CONTENT_TYPE, Response, StatusCode};
-    use pingora_core::apps::http_app::ServeHttp;
-    use pingora_core::protocols::http::ServerSession;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpStream as AsyncTcpStream;
+    use pingora_core::apps::HttpServerOptions;
+    use pingora_core::server::configuration::ServerConf;
+    use pingora_core::server::Server;
+    use pingora_core::upstreams::peer::HttpPeer;
+    use pingora_proxy::{http_proxy_service, ProxyHttp, Session};
 
-    struct ProxyApp {
+    struct ReverseProxy {
         upstream: SocketAddr,
-        // Short-lived std::sync::Mutex never held across .await avoids async lock contention.
-        pool: Mutex<Vec<AsyncTcpStream>>,
-    }
-
-    impl ProxyApp {
-        async fn exchange(&self, stream: &mut AsyncTcpStream, req: &[u8]) -> Result<Vec<u8>, String> {
-            stream.write_all(req).await.map_err(|e| format!("upstream write: {e}"))?;
-            let mut buf = Vec::with_capacity(512);
-            let mut tmp = [0u8; 1024];
-            let head_end = loop {
-                let n = stream.read(&mut tmp).await.map_err(|e| format!("upstream read head: {e}"))?;
-                if n == 0 {
-                    return Err("upstream EOF".into());
-                }
-                buf.extend_from_slice(&tmp[..n]);
-                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break pos + 4;
-                }
-            };
-            let head = std::str::from_utf8(&buf[..head_end]).map_err(|_| "upstream non-utf8")?;
-            let _ = validate_http1_status_2xx(head)?;
-            let mut cl = 0usize;
-            for line in head.lines().skip(1) {
-                if let Some((k, v)) = line.split_once(':')
-                    && k.trim().eq_ignore_ascii_case("content-length")
-                {
-                    cl = v.trim().parse::<usize>().map_err(|_| "upstream bad content-length")?;
-                }
-            }
-            while buf.len() < head_end + cl {
-                let n = stream.read(&mut tmp).await.map_err(|e| format!("upstream read body: {e}"))?;
-                if n == 0 {
-                    return Err("upstream body EOF".into());
-                }
-                buf.extend_from_slice(&tmp[..n]);
-            }
-            Ok(buf[head_end..head_end + cl].to_vec())
-        }
-
-        async fn forward(&self, path: &str) -> Result<Vec<u8>, String> {
-            let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-By: pingora-proxy\r\nConnection: keep-alive\r\n\r\n");
-            let pooled = self.pool.lock().ok().and_then(|mut g| g.pop());
-            if let Some(mut stream) = pooled
-                && let Ok(body) = self.exchange(&mut stream, req.as_bytes()).await
-            {
-                if let Ok(mut g) = self.pool.lock()
-                    && g.len() < 32
-                {
-                    g.push(stream);
-                }
-                return Ok(body);
-            }
-            let mut stream = AsyncTcpStream::connect(self.upstream).await.map_err(|e| format!("upstream connect: {e}"))?;
-            let _ = stream.set_nodelay(true);
-            let body = self.exchange(&mut stream, req.as_bytes()).await?;
-            if let Ok(mut g) = self.pool.lock()
-                && g.len() < 32
-            {
-                g.push(stream);
-            }
-            Ok(body)
-        }
     }
 
     #[async_trait]
-    impl ServeHttp for ProxyApp {
-        async fn response(&self, session: &mut ServerSession) -> Response<Vec<u8>> {
-            let path = session.req_header().uri.path();
-            match self.forward(path).await {
-                Ok(body) => Response::builder().status(StatusCode::OK).header(CONTENT_TYPE, "application/json").header(CONTENT_LENGTH, body.len().to_string()).body(body).expect("pingora proxy response"),
-                Err(_) => Response::builder().status(StatusCode::BAD_GATEWAY).header(CONTENT_LENGTH, "11").body(b"bad gateway".to_vec()).expect("pingora error response"),
-            }
+    impl ProxyHttp for ReverseProxy {
+        type CTX = ();
+
+        fn new_ctx(&self) -> Self::CTX {}
+
+        async fn upstream_peer(&self, _session: &mut Session, _ctx: &mut Self::CTX) -> pingora_core::Result<Box<HttpPeer>> {
+            Ok(Box::new(HttpPeer::new(self.upstream, false, String::new())))
         }
     }
 
     let upstream = spawn_upstream_origin()?;
     wait_tcp_ready(upstream)?;
-    serve_pingora_app("pingora-proxy-e2e", ProxyApp { upstream, pool: Mutex::new(Vec::with_capacity(16)) })
+
+    let probe = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let addr = probe.local_addr().map_err(|e| e.to_string())?;
+    drop(probe);
+
+    let mut conf = ServerConf::default();
+    conf.threads = server_threads.max(1);
+    let mut server = Server::new_with_opt_and_conf(None, conf);
+    server.bootstrap();
+
+    let mut proxy_svc = http_proxy_service(&server.configuration, ReverseProxy { upstream });
+    let mut h2_opts = HttpServerOptions::default();
+    h2_opts.h2c = true;
+    proxy_svc.app_logic_mut().expect("pingora proxy app logic").server_options = Some(h2_opts);
+    proxy_svc.add_tcp(&addr.to_string());
+    server.add_service(proxy_svc);
+
+    thread::spawn(move || {
+        if wait_tcp_ready(addr).is_ok() {
+            println!("READY {addr}");
+            let _ = std::io::stdout().flush();
+        }
+    });
+    server.run_forever();
 }
 
 fn wait_tcp_ready(addr: SocketAddr) -> Result<(), String> {
@@ -271,17 +268,18 @@ fn wait_tcp_ready(addr: SocketAddr) -> Result<(), String> {
     Err(format!("timed out waiting for server on {addr}"))
 }
 
-fn bench_external_addr(stack: String, addr: SocketAddr, server_pid: Option<u32>, isolation: &'static str, iters: usize, warmup: usize, concurrency: usize, target_rps: usize) -> Result<BenchResult, String> {
+fn bench_external_addr(stack: String, addr: SocketAddr, server_pid: Option<u32>, isolation: &'static str, opts: DriveOpts) -> Result<BenchResult, String> {
     wait_tcp_ready(addr)?;
-    let (all, wall) = drive_load(addr, iters, warmup, concurrency, target_rps)?;
-    let server_rss_kib = server_pid.map_or(0, |p| read_proc_rss_kib(Some(p)));
-    let server_pss_kib = server_pid.map_or(0, |p| read_proc_pss_kib(Some(p)));
+    let mem_sampler = server_pid.map(|p| PeakProcMemSampler::start(Some(p)));
+    let (all, wall) = drive_load(addr, opts)?;
+    let (server_rss_kib, server_pss_kib) = mem_sampler.map_or((0, 0), PeakProcMemSampler::finish);
     let client_rss_kib = read_proc_rss_kib(None);
     let client_pss_kib = read_proc_pss_kib(None);
     let elapsed_s = wall.as_secs_f64().max(1e-9);
     Ok(BenchResult {
         stack,
-        load_mode: if target_rps > 0 { "open-loop" } else { "closed-loop" },
+        protocol: if opts.use_h2c { "http/2" } else { "http/1.1" },
+        load_mode: if opts.target_rps > 0 { "open-loop" } else { "closed-loop" },
         isolation,
         requests: all.len(),
         elapsed_ms: elapsed_s * 1_000.0,
@@ -298,13 +296,15 @@ fn bench_external_addr(stack: String, addr: SocketAddr, server_pid: Option<u32>,
     })
 }
 
-fn bench_isolated_stack(stack: &'static str, iters: usize, warmup: usize, concurrency: usize, target_rps: usize) -> Result<BenchResult, String> {
+fn bench_isolated_stack(stack: &'static str, opts: DriveOpts) -> Result<BenchResult, String> {
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let mut cmd = Command::new(exe);
-    cmd.args(["--serve", stack]);
-    let (child, addr) = ChildGuard::spawn_ready(&mut cmd, stack)?;
+    let serve_name = if stack == "std-tcp-baseline" && opts.use_h2c { "std-tcp-baseline-h2c" } else { stack };
+    cmd.args(["--serve", serve_name, "--server-threads"]).arg(opts.server_threads.max(1).to_string());
+    let (child, addr) = ChildGuard::spawn_ready(&mut cmd, serve_name)?;
     let _child_guard = child;
-    bench_external_addr(stack.to_string(), addr, Some(_child_guard.pid()), "subprocess", iters, warmup, concurrency, target_rps)
+    let label = if opts.use_h2c { format!("{stack}-h2c") } else { stack.to_string() };
+    bench_external_addr(label, addr, Some(_child_guard.pid()), "subprocess", opts)
 }
 
 fn format_json(results: &[BenchResult]) -> String {
@@ -316,8 +316,15 @@ fn format_json(results: &[BenchResult]) -> String {
         }
         let _ = write!(
             out,
-            "{{\"stack\":\"{}\",\"load_mode\":\"{}\",\"isolation\":\"{}\",\"requests\":{},\"elapsed_ms\":{:.3},\"rps\":{:.1},\"p50_us\":{:.2},\"p95_us\":{:.2},\"p99_us\":{:.2},\"p999_us\":{:.2},\"max_us\":{:.2},\"rss_kib\":{},\"pss_kib\":{},\"server_rss_kib\":{},\"server_pss_kib\":{},\"client_rss_kib\":{},\"client_pss_kib\":{}}}",
+            concat!(
+                "{{\"stack\":\"{}\",\"protocol\":\"{}\",\"load_mode\":\"{}\",\"isolation\":\"{}\",",
+                "\"requests\":{},\"elapsed_ms\":{:.3},\"rps\":{:.1},\"p50_us\":{:.2},",
+                "\"p95_us\":{:.2},\"p99_us\":{:.2},\"p999_us\":{:.2},\"max_us\":{:.2},",
+                "\"rss_kib\":{},\"pss_kib\":{},\"server_rss_kib\":{},\"server_pss_kib\":{},",
+                "\"client_rss_kib\":{},\"client_pss_kib\":{}}}"
+            ),
             r.stack,
+            r.protocol,
             r.load_mode,
             r.isolation,
             r.requests,
@@ -340,18 +347,22 @@ fn format_json(results: &[BenchResult]) -> String {
     out
 }
 
-fn run_serve_mode(stack: &str) -> ExitCode {
+fn run_serve_mode(stack: &str, server_threads: usize) -> ExitCode {
     let res = match stack {
-        "std-tcp-baseline" => serve_std_tcp(),
+        "std-tcp-baseline" => serve_std_tcp(false),
+        "std-tcp-baseline-h2c" => serve_std_tcp(true),
         #[cfg(feature = "axum")]
-        "axum" => serve_axum(),
+        "axum" => serve_axum(server_threads),
         #[cfg(feature = "xitca-web")]
-        "xitca-web" => serve_xitca(),
+        "xitca-web" => serve_xitca(server_threads),
         #[cfg(feature = "pingora")]
-        "pingora" => serve_pingora(),
+        "pingora" => serve_pingora(server_threads),
         #[cfg(feature = "pingora")]
-        "pingora-proxy" => serve_pingora_proxy(),
-        other => Err(format!("unsupported server stack '{other}'")),
+        "pingora-proxy" => serve_pingora_proxy(server_threads),
+        other => {
+            let _ = server_threads;
+            Err(format!("unsupported server stack '{other}'"))
+        }
     };
     match res {
         Ok(()) => ExitCode::SUCCESS,
@@ -409,7 +420,10 @@ struct CliArgs {
     iters: usize,
     warmup: usize,
     concurrency: usize,
+    h2_in_flight: usize,
+    server_threads: usize,
     target_rps: usize,
+    protocol: BenchProtocol,
     json: bool,
     serve_stack: Option<String>,
     bench_addr: Option<SocketAddr>,
@@ -419,7 +433,21 @@ struct CliArgs {
 
 impl Default for CliArgs {
     fn default() -> Self {
-        Self { help: false, iters: 200, warmup: 16, concurrency: 4, target_rps: 0, json: false, serve_stack: None, bench_addr: None, stack_name: "external".to_string(), server_pid: None }
+        Self {
+            help: false,
+            iters: 200,
+            warmup: 16,
+            concurrency: 4,
+            h2_in_flight: 8,
+            server_threads: 2,
+            target_rps: 0,
+            protocol: BenchProtocol::H1,
+            json: false,
+            serve_stack: None,
+            bench_addr: None,
+            stack_name: "external".to_string(),
+            server_pid: None,
+        }
     }
 }
 
@@ -467,9 +495,21 @@ fn parse_cli<I: IntoIterator<Item = S>, S: AsRef<str>>(iter: I) -> Result<CliArg
                 let v = take_value(flag, inline, &args, &mut idx)?;
                 cli.concurrency = parse_usize_min(flag, v, 1)?;
             }
+            "--h2-in-flight" => {
+                let v = take_value(flag, inline, &args, &mut idx)?;
+                cli.h2_in_flight = parse_usize_min(flag, v, 1)?;
+            }
+            "--server-threads" => {
+                let v = take_value(flag, inline, &args, &mut idx)?;
+                cli.server_threads = parse_usize_min(flag, v, 1)?;
+            }
             "--target-rps" => {
                 let v = take_value(flag, inline, &args, &mut idx)?;
                 cli.target_rps = parse_usize_min(flag, v, 1)?;
+            }
+            "--protocol" => {
+                let v = take_value(flag, inline, &args, &mut idx)?;
+                cli.protocol = BenchProtocol::parse(v)?;
             }
             "--serve" => {
                 let v = take_value(flag, inline, &args, &mut idx)?;
@@ -508,15 +548,27 @@ fn main() -> ExitCode {
         }
     };
     if cli.help {
-        println!("Usage: e2e-servers-ext [--iters N] [--warmup N] [--concurrency N] [--target-rps N] [--json] [--serve <stack>] [--bench-addr <host:port> --stack-name <name> [--server-pid <pid>]]");
+        println!(
+            "Usage: e2e-servers-ext [--iters N] [--warmup N] [--concurrency N] [--h2-in-flight N] [--server-threads N] [--target-rps N] [--protocol h1|h2c|all] [--json] [--serve <stack>] [--bench-addr <host:port> --stack-name <name> [--server-pid <pid>]]"
+        );
         return ExitCode::SUCCESS;
     }
     if let Some(stack) = cli.serve_stack {
-        return run_serve_mode(&stack);
+        return run_serve_mode(&stack, cli.server_threads);
     }
 
+    let base_opts = DriveOpts {
+        iters: cli.iters,
+        warmup: cli.warmup,
+        concurrency: cli.concurrency,
+        h2_in_flight: cli.h2_in_flight,
+        server_threads: cli.server_threads,
+        target_rps: cli.target_rps,
+        use_h2c: cli.protocol == BenchProtocol::H2c,
+    };
+
     let (results, failed) = if let Some(addr) = cli.bench_addr {
-        match bench_external_addr(cli.stack_name, addr, cli.server_pid, "external", cli.iters, cli.warmup, cli.concurrency, cli.target_rps) {
+        match bench_external_addr(cli.stack_name, addr, cli.server_pid, "external", base_opts) {
             Ok(r) => (vec![r], Vec::new()),
             Err(e) => {
                 eprintln!("external server benchmark failed: {e}");
@@ -525,18 +577,31 @@ fn main() -> ExitCode {
         }
     } else {
         let stacks = enabled_stacks();
-        collect_stack_runs(stacks, |stack| bench_isolated_stack(stack, cli.iters, cli.warmup, cli.concurrency, cli.target_rps))
+        match cli.protocol {
+            BenchProtocol::H1 => collect_stack_runs(stacks, |stack| bench_isolated_stack(stack, DriveOpts { use_h2c: false, ..base_opts })),
+            BenchProtocol::H2c => collect_stack_runs(stacks, |stack| bench_isolated_stack(stack, DriveOpts { use_h2c: true, ..base_opts })),
+            BenchProtocol::All => {
+                let (mut r1, mut f1) = collect_stack_runs(stacks, |stack| bench_isolated_stack(stack, DriveOpts { use_h2c: false, ..base_opts }));
+                let (r2, f2) = collect_stack_runs(stacks, |stack| bench_isolated_stack(stack, DriveOpts { use_h2c: true, ..base_opts }));
+                r1.extend(r2);
+                f1.extend(f2);
+                (r1, f1)
+            }
+        }
     };
 
     if !results.is_empty() {
         if cli.json {
             println!("{}", format_json(&results));
         } else {
-            println!("{:<18} {:<11} {:>8} {:>11} {:>9} {:>9} {:>9} {:>9} {:>9} {:>10} {:>10} {:>10}", "stack", "mode", "reqs", "rps", "p50_us", "p95_us", "p99_us", "p999_us", "max_us", "srv_rss", "srv_pss", "cli_rss");
+            println!(
+                "{:<22} {:<9} {:<11} {:>8} {:>11} {:>9} {:>9} {:>9} {:>9} {:>9} {:>10} {:>10} {:>10}",
+                "stack", "proto", "mode", "reqs", "rps", "p50_us", "p95_us", "p99_us", "p999_us", "max_us", "srv_rss", "srv_pss", "cli_rss"
+            );
             for r in &results {
                 println!(
-                    "{:<18} {:<11} {:>8} {:>11.1} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>10} {:>10} {:>10}",
-                    r.stack, r.load_mode, r.requests, r.rps, r.p50_us, r.p95_us, r.p99_us, r.p999_us, r.max_us, r.server_rss_kib, r.server_pss_kib, r.client_rss_kib
+                    "{:<22} {:<9} {:<11} {:>8} {:>11.1} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>10} {:>10} {:>10}",
+                    r.stack, r.protocol, r.load_mode, r.requests, r.rps, r.p50_us, r.p95_us, r.p99_us, r.p999_us, r.max_us, r.server_rss_kib, r.server_pss_kib, r.client_rss_kib
                 );
             }
         }
@@ -551,6 +616,7 @@ mod tests {
     fn sample_result(stack: &'static str) -> BenchResult {
         BenchResult {
             stack: stack.to_string(),
+            protocol: "http/1.1",
             load_mode: "open-loop",
             isolation: "subprocess",
             requests: 8,
@@ -571,12 +637,27 @@ mod tests {
     #[test]
     fn cli_supports_equals_syntax_and_rejects_zero_values() {
         assert_eq!(parse_cli::<[&str; 0], _>([]).unwrap(), CliArgs::default());
-        let parsed =
-            parse_cli(["--iters=64", "--warmup=0", "--concurrency=3", "--target-rps=500", "--json", "--bench-addr=127.0.0.1:8080", "--stack-name=uwebsockets", "--server-pid=1234"]).expect("valid --flag=value args");
+        let parsed = parse_cli([
+            "--iters=64",
+            "--warmup=0",
+            "--concurrency=3",
+            "--h2-in-flight=12",
+            "--server-threads=4",
+            "--target-rps=500",
+            "--protocol=all",
+            "--json",
+            "--bench-addr=127.0.0.1:8080",
+            "--stack-name=uwebsockets",
+            "--server-pid=1234",
+        ])
+        .expect("valid --flag=value args");
         assert_eq!(parsed.iters, 64);
         assert_eq!(parsed.warmup, 0);
         assert_eq!(parsed.concurrency, 3);
+        assert_eq!(parsed.h2_in_flight, 12);
+        assert_eq!(parsed.server_threads, 4);
         assert_eq!(parsed.target_rps, 500);
+        assert_eq!(parsed.protocol, BenchProtocol::All);
         assert!(parsed.json);
         assert_eq!(parsed.bench_addr, Some("127.0.0.1:8080".parse().unwrap()));
         assert_eq!(parsed.stack_name, "uwebsockets");
@@ -587,8 +668,11 @@ mod tests {
             vec!["--iters=0"],
             vec!["--concurrency", "0"],
             vec!["--concurrency=0"],
+            vec!["--h2-in-flight=0"],
+            vec!["--server-threads=0"],
             vec!["--target-rps", "0"],
             vec!["--target-rps=0"],
+            vec!["--protocol=bogus"],
             vec!["--server-pid=0"],
             vec!["--json=true"],
             vec!["--unknown"],

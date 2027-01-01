@@ -2,14 +2,33 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.uri_range_contracts.crate.given use
+    byte_range_coalesce_overlap_loop-given,
+    byte_range_list_parse_loop-given,
+    link_header_entries_scan_loop-given,
     normalize_dot_segments_depth-given,
     parse_content_range_digits_slice-given,
     parse_port_slice-given,
+    redirect_header_strip_filter_loop-given,
     scan_ipv6_authority_slice-given,
     scan_uri_path_percent_slice-given,
-    scan_uri_query_percent_slice-given
+    scan_uri_query_percent_slice-given,
+    uri_authority_host_port_scan-given,
+    uri_form_decode_output_len_scan-given,
+    uri_ipv4_dotted_quad_scan-given,
+    uri_percent_encode_needed_scan-given,
+    uri_scheme_and_origin_scan-given,
+    content_range_unsatisfied_and_span_scan-given,
+    link_param_pairs_validate_loop-given,
+    origin_list_compare_scan_loop-given,
+    range_coalesce_overlap_count_loop-given,
+    redirect_hop_chain_policy_loop-given,
+    uri_ipv6_zone_and_brackets_scan-given,
+    uri_path_segments_depth_scan-given,
+    uri_query_pairs_scan_loop-given,
+    uri_scheme_validate_and_split_slice-given,
+    uri_userinfo_rejection_and_host_scan-given
 from Rattle.uri_range_contracts.specs use parse_port_go, parse_port_spec
-from RattleGenerated.Prelude use drop, length, ◌+◌, ◌-◌, ◌≡◌, ◌≤◌
+from RattleGenerated.Prelude use drop, length, ◌*◌, ◌+◌, ◌-◌, ◌≡◌, ◌<◌, ◌≤◌
 
 abbrev pub parse_port_slice {𝓁} : parse_port_slice-given {𝓁, _}
 parse_port_slice = record {
@@ -78,6 +97,218 @@ parse_content_range_digits_slice = record {
   loop-i = λ now.
     (now.n ≡ length now.buf.now)
     × (now.start ≤ now.i)
+    × (now.i ≤ now.n);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub uri_form_decode_output_len_scan {𝓁} : uri_form_decode_output_len_scan-given {𝓁, _}
+uri_form_decode_output_len_scan = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.n)
+    × (now.out_len ≤ now.i);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub uri_authority_host_port_scan {𝓁} : uri_authority_host_port_scan-given {𝓁, _}
+uri_authority_host_port_scan = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.n);
+  loop-i-measure = λ now. length now.buf - now.i;
+  loop-p_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.host_end + 1 ≤ now.p_i)
+    × (now.p_i ≤ now.n)
+    × (now.port ≤ 65535);
+  loop-p_i-measure = λ now. length now.buf - now.p_i;
+}
+
+abbrev pub uri_scheme_and_origin_scan {𝓁} : uri_scheme_and_origin_scan-given {𝓁, _}
+uri_scheme_and_origin_scan = record {
+  loop-s_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (1 ≤ now.s_i)
+    × (now.s_i ≤ now.n);
+  loop-s_i-measure = λ now. length now.buf - now.s_i;
+  loop-h_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.host_start ≤ now.h_i)
+    × (now.h_i ≤ now.n);
+  loop-h_i-measure = λ now. length now.buf - now.h_i;
+  loop-p_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.p_i ≤ now.n)
+    × (now.port ≤ 65535);
+  loop-p_i-measure = λ now. length now.buf - now.p_i;
+}
+
+abbrev pub byte_range_list_parse_loop {𝓁} : byte_range_list_parse_loop-given {𝓁, _}
+byte_range_list_parse_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (6 ≤ now.i)
+    × (now.i ≤ now.n)
+    × (now.count ≤ now.max_ranges);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub byte_range_coalesce_overlap_loop {𝓁} : byte_range_coalesce_overlap_loop-given {𝓁, _}
+byte_range_coalesce_overlap_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.starts.now)
+    × (now.n ≡ length now.ends.now)
+    × (1 ≤ now.i)
+    × (now.i ≤ now.n)
+    × (now.merged ≤ now.i)
+    × (now.cur_s ≤ now.cur_e);
+  loop-i-measure = λ now. length now.starts - now.i;
+}
+
+abbrev pub link_header_entries_scan_loop {𝓁} : link_header_entries_scan_loop-given {𝓁, _}
+link_header_entries_scan_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.n)
+    × (now.count ≤ now.max_entries);
+  loop-i-measure = λ now. length now.buf - now.i;
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.n)
+    × (now.count ≤ now.max_entries);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub redirect_header_strip_filter_loop {𝓁} : redirect_header_strip_filter_loop-given {𝓁, _}
+redirect_header_strip_filter_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.tags.now)
+    × (now.i ≤ now.n)
+    × (now.kept + now.stripped ≡ now.i);
+  loop-i-measure = λ now. length now.tags - now.i;
+}
+
+abbrev pub uri_ipv4_dotted_quad_scan {𝓁} : uri_ipv4_dotted_quad_scan-given {𝓁, _}
+uri_ipv4_dotted_quad_scan = record {
+  loop-octets = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.n)
+    × (now.octets ≤ 4);
+  loop-octets-measure = λ now. 4 - now.octets;
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.n)
+    × (now.digits ≤ 3);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub uri_percent_encode_needed_scan {𝓁} : uri_percent_encode_needed_scan-given {𝓁, _}
+uri_percent_encode_needed_scan = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.n)
+    × (now.escaped ≤ now.i)
+    × (now.out_len ≤ now.max_out)
+    × (now.out_len ≡ now.i + now.escaped * 2);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+
+abbrev pub uri_scheme_validate_and_split_slice {𝓁} : uri_scheme_validate_and_split_slice-given {𝓁, _}
+uri_scheme_validate_and_split_slice = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (1 ≤ now.i)
+    × (now.i ≤ now.n);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub uri_query_pairs_scan_loop {𝓁} : uri_query_pairs_scan_loop-given {𝓁, _}
+uri_query_pairs_scan_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.n)
+    × (now.pairs ≤ now.max_pairs)
+    × (now.decoded ≤ now.i);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub uri_ipv6_zone_and_brackets_scan {𝓁} : uri_ipv6_zone_and_brackets_scan-given {𝓁, _}
+uri_ipv6_zone_and_brackets_scan = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (1 ≤ now.i)
+    × (now.i ≤ now.n);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub uri_path_segments_depth_scan {𝓁} : uri_path_segments_depth_scan-given {𝓁, _}
+uri_path_segments_depth_scan = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (1 ≤ now.i)
+    × (now.i ≤ now.n)
+    × (now.depth ≤ now.segs)
+    × (now.segs ≤ now.i);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub range_coalesce_overlap_count_loop {𝓁} : range_coalesce_overlap_count_loop-given {𝓁, _}
+range_coalesce_overlap_count_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.starts.now)
+    × (now.n ≡ length now.ends.now)
+    × (1 ≤ now.i)
+    × (now.i ≤ now.n)
+    × (1 ≤ now.merged)
+    × (now.merged ≤ now.i)
+    × (now.covered ≤ now.entity_len)
+    × (now.cur_s ≤ now.cur_e)
+    × (now.cur_e < now.entity_len);
+  loop-i-measure = λ now. length now.starts - now.i;
+}
+
+abbrev pub content_range_unsatisfied_and_span_scan {𝓁} : content_range_unsatisfied_and_span_scan-given {𝓁, _}
+content_range_unsatisfied_and_span_scan = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.n);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub origin_list_compare_scan_loop {𝓁} : origin_list_compare_scan_loop-given {𝓁, _}
+origin_list_compare_scan_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.n)
+    × (now.count ≤ now.max_origins);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub redirect_hop_chain_policy_loop {𝓁} : redirect_hop_chain_policy_loop-given {𝓁, _}
+redirect_hop_chain_policy_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.statuses.now)
+    × (now.n ≡ length now.is_https.now)
+    × (now.n ≡ length now.same_origin.now)
+    × (now.i ≤ now.n)
+    × (now.cross_origin ≤ now.i);
+  loop-i-measure = λ now. length now.statuses - now.i;
+}
+
+abbrev pub link_param_pairs_validate_loop {𝓁} : link_param_pairs_validate_loop-given {𝓁, _}
+link_param_pairs_validate_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.n)
+    × (now.count ≤ now.max_params);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub uri_userinfo_rejection_and_host_scan {𝓁} : uri_userinfo_rejection_and_host_scan-given {𝓁, _}
+uri_userinfo_rejection_and_host_scan = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
     × (now.i ≤ now.n);
   loop-i-measure = λ now. length now.buf - now.i;
 }

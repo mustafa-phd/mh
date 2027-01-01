@@ -634,8 +634,13 @@ fn response_secure_max_content_length_enforced_on_fast_path() {
             (b"HTTP/1.1 200 OK\r\nX-Pad: 0123456789abcdef0123456789abcdef0123456789abcdef\r\nContent-Length: 101\r\n\r\n", false),
         ];
         for &(wire, expect_ok) in cases {
+            let _ = tiers::scalar_parse_response_ref(wire, 64).expect("scalar response parse ok");
             let mut resp = span::Response::default();
             let res = span::parse_response_secure(wire, &mut resp, &cfg);
+            let mut plain = span::Response::default();
+            assert_eq!(span::parse_response(wire, &mut plain), Ok(wire.len()));
+            let scalar_val = marbhttp_header_secure::validate_response_headers(wire, plain.headers_slice(), &cfg, plain.version, Some(plain.code));
+            assert_eq!(res.is_ok(), scalar_val.is_ok(), "fused secure resp diverged from scalar validate_response_headers");
             if expect_ok {
                 assert!(matches!(res, Ok(span::SecureResponseStatus::Complete(_))), "expected Ok for {:?}", core::str::from_utf8(wire));
             } else {
@@ -658,6 +663,8 @@ fn native_avx2_non_get_methods_response_compat_and_resume() {
             // Span normal
             let mut sreq = span::Request::default();
             assert_eq!(span::parse_request(&wire, &mut sreq), Ok(head_len));
+            let scalar_r = tiers::scalar_parse_request_ref(&wire, 64).expect("scalar req ok");
+            assert_eq!((scalar_r.0, scalar_r.1.as_slice(), scalar_r.2.as_slice(), scalar_r.4.len()), (head_len, method, b"/api/v1/resource".as_slice(), 3));
             assert_eq!((sreq.method_slice(&wire), sreq.path_slice(&wire), sreq.count), (method, b"/api/v1/resource".as_slice(), 3));
 
             // Span secure
@@ -694,6 +701,8 @@ fn native_avx2_non_get_methods_response_compat_and_resume() {
         let rhead_len = rwire.len() - 4;
         let mut sresp = span::Response::default();
         assert_eq!(span::parse_response(rwire, &mut sresp), Ok(rhead_len));
+        let scalar_resp = tiers::scalar_parse_response_ref(rwire, 64).expect("scalar resp ok");
+        assert_eq!((scalar_resp.0, scalar_resp.2, scalar_resp.3.as_slice(), scalar_resp.4.len()), (rhead_len, 201, b"Created".as_slice(), 3));
         assert_eq!((sresp.code, sresp.reason_slice(rwire), sresp.count), (201, b"Created".as_slice(), 3));
 
         let mut secresp = span::Response::default();

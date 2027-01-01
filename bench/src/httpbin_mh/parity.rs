@@ -589,12 +589,7 @@ fn parse_hex_seconds(s: &str) -> Option<f64> {
 }
 
 fn hex_val(b: u8) -> u8 {
-    match b {
-        b'0'..=b'9' => b - b'0',
-        b'a'..=b'f' => b - b'a' + 10,
-        b'A'..=b'F' => b - b'A' + 10,
-        _ => 0,
-    }
+    crate::hex_nibble(b).unwrap_or(0)
 }
 
 fn json_quote(s: &str) -> String {

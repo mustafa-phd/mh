@@ -179,12 +179,13 @@ def compare(item, ra, rb):
     diffs = []
     fam = item["family"]
     if ra.get("error") or rb.get("error"):
-        # The original can also break the connection (e.g. /status/100); a
-        # candidate that fails the same way matches it.
-        if ra.get("error") == rb.get("error"):
-            return []
-        return [{"family": fam, "part": "transport", "key": rb.get("error") or "none",
-                 "kind": "error" if rb.get("error") else f"reference-{ra.get('error')}"}]
+        err_a = ra.get("error")
+        err_b = rb.get("error")
+        if err_a and err_b:
+            return [{"family": fam, "part": "transport", "key": err_b,
+                     "kind": f"both-error:{err_a}"}]
+        return [{"family": fam, "part": "transport", "key": err_b or "none",
+                 "kind": "error" if err_b else f"reference-{err_a}"}]
     if ra["status"] != rb["status"]:
         diffs.append({"family": fam, "part": "status", "key": str(ra["status"]), "kind": f"got-{rb['status']}"})
     ha, hb = header_multiset(item, ra["headers"]), header_multiset(item, rb["headers"])
@@ -228,7 +229,9 @@ def main():
     ap.add_argument("--no-log", action="store_true", help="do not write report or append to judge-runs.jsonl")
     args = ap.parse_args()
 
-    corpus = [json.loads(line) for line in Path(args.corpus).read_text().splitlines()]
+    corpus = [json.loads(line) for line in Path(args.corpus).read_text().splitlines() if line.strip()]
+    if not corpus:
+        raise SystemExit(f"error: corpus {args.corpus} contains zero requests")
     t0 = time.time()
 
     def run(item):

@@ -40,7 +40,11 @@ macro_rules! define_known_headers { ($($v:ident => $name:literal),* $(,)?) => {
         #[doc = "Returns the canonical lowercase HTTP header name as a byte slice."] #[inline] pub const fn as_bytes(self) -> &'static [u8] { known_name_bytes(self as usize) }
         #[doc = "Returns the canonical lowercase HTTP header name as a `&'static str`."] #[inline] pub const fn as_str(self) -> &'static str { known_name_str(self as usize) }
         #[doc = "Returns the compact `0..70` table index for this header."] #[inline(always)] pub const fn index(self) -> usize { self as usize }
-        #[doc = "Returns `true` if this header is forbidden in HTTP trailer sections per RFC 9110 §6.5.1."] #[inline(always)] pub const fn is_forbidden_trailer(self) -> bool { crate::validate::is_forbidden_trailer_known(self) } }
+        #[doc = "Returns `true` if this header is forbidden in HTTP trailer sections per RFC 9110 §6.5.1."]
+        #[inline(always)]
+        pub const fn is_forbidden_trailer(self) -> bool {
+            crate::validate::is_forbidden_trailer_known(self)
+        } }
     impl core::fmt::Display for KnownHeader { #[inline] fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.write_str(self.as_str()) } }
     impl AsRef<str> for KnownHeader { #[inline] fn as_ref(&self) -> &str { self.as_str() } }
     impl AsRef<[u8]> for KnownHeader { #[inline] fn as_ref(&self) -> &[u8] { self.as_bytes() } } }; }
@@ -63,7 +67,9 @@ define_known_headers! {
     Range => "range", Referer => "referer", RetryAfter => "retry-after", Server => "server", SetCookie => "set-cookie",
     StrictTransportSecurity => "strict-transport-security", Te => "te", Trailer => "trailer", UserAgent => "user-agent",
     Vary => "vary", Via => "via", WwwAuthenticate => "www-authenticate", XForwardedFor => "x-forwarded-for", XForwardedHost => "x-forwarded-host", XForwardedProto => "x-forwarded-proto",
-    SecWebSocketKey => "sec-websocket-key", SecWebSocketAccept => "sec-websocket-accept", SecWebSocketVersion => "sec-websocket-version", SecWebSocketProtocol => "sec-websocket-protocol", SecWebSocketExtensions => "sec-websocket-extensions",
+    SecWebSocketKey => "sec-websocket-key", SecWebSocketAccept => "sec-websocket-accept",
+    SecWebSocketVersion => "sec-websocket-version", SecWebSocketProtocol => "sec-websocket-protocol",
+    SecWebSocketExtensions => "sec-websocket-extensions",
 }
 
 const INDEX_EMPTY: u8 = 0xFF;
@@ -101,7 +107,7 @@ pub struct IndexedHeaderValuesIter<'a> {
 const fn phf_slot(len: usize, b0: u8, bm2: u8, bm1: u8) -> usize {
     (((len as u32) | (((b0 | 0x20) as u32) << 8) | (((bm2 | 0x20) as u32) << 16) | (((bm1 | 0x20) as u32) << 24)).wrapping_mul(PHF_MUL) >> 24) as usize
 }
-#[repr(align(64))]
+#[repr(C, align(64))]
 struct KnownTable {
     phf: [PhfSlot; 256],
     buf: [u8; KNOWN_PACKED_LEN],
@@ -233,7 +239,8 @@ pub fn is_protected_forwarding_header(name: &[u8]) -> bool {
 pub(crate) const fn is_protected_connection_target_known(header: KnownHeader) -> bool {
     matches!(header, KnownHeader::Host | KnownHeader::ContentLength | KnownHeader::Authorization | KnownHeader::Forwarded | KnownHeader::XForwardedFor | KnownHeader::XForwardedHost | KnownHeader::XForwardedProto)
 }
-#[doc = "Returns `true` if `name` is a protected framing, authentication, or forwarding header (`Host`, `Content-Length`, `Authorization`, `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`) that `Connection` tokens must not strip."]
+/// Returns `true` if `name` is a protected framing, authentication, or forwarding header
+/// (`Host`, `Content-Length`, `Authorization`, `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`) that `Connection` tokens must not strip.
 #[inline]
 pub fn is_protected_connection_target(name: &[u8]) -> bool {
     classify_known_header(name).is_some_and(is_protected_connection_target_known)

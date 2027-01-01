@@ -83,21 +83,33 @@ pub enum GoAwayStreamDisposition {
 }
 
 define_builder_struct! {
-    "Security-hardened configuration for an [`H3Connection`].", "Creates a fail-closed HTTP/3 configuration with RFC 9114/9204 defaults and DoS guards (`header_security` defaults to `require_authority_or_host = true` per RFC 9114 §4.3.1, matching `marbhttp-h2`'s `H2Config::strict()` whereas `H2Config::new()` leaves it `false`).",
+    "Security-hardened configuration for an [`H3Connection`].",
+    "Creates a fail-closed HTTP/3 configuration with RFC 9114/9204 defaults and DoS guards (`header_security` defaults to `require_authority_or_host = true` per RFC 9114 §4.3.1, matching `marbhttp-h2`'s `H2Config::strict()` whereas `H2Config::new()` leaves it `false`).",
     #[derive(Hash)] pub struct H3Config {
-        role: H3Role = H3Role::Server, with_role, "Endpoint role (`H3Role::Server` by default, or `H3Role::Client`)."; max_field_section_size: usize = 65_536, with_max_field_section_size(clamp_varint_usize(max_field_section_size)), "Maximum decoded HTTP/3 field section size (`SETTINGS_MAX_FIELD_SECTION_SIZE`, default `65_536`, clamped to `MAX_VARINT`).";
-        qpack_max_table_capacity: usize = DEFAULT_QPACK_TABLE_CAPACITY, with_qpack_max_table_capacity(clamp_varint_usize(qpack_max_table_capacity)), "Maximum QPACK dynamic table capacity (`SETTINGS_QPACK_MAX_TABLE_CAPACITY`, default `4096`, clamped to `MAX_VARINT`)."; qpack_blocked_streams: u64 = 0, with_qpack_blocked_streams(clamp_varint_u64(qpack_blocked_streams)), "Maximum QPACK blocked streams (`SETTINGS_QPACK_BLOCKED_STREAMS`, default `0` for zero-blocking, clamped to `MAX_VARINT`).";
-        enable_connect_protocol: bool = false, with_enable_connect_protocol, "Whether to advertise RFC 9220 `SETTINGS_ENABLE_CONNECT_PROTOCOL` (`0x08`, default `false`)."; enable_h3_datagram: bool = false, with_enable_h3_datagram, "Whether to advertise RFC 9297 `SETTINGS_H3_DATAGRAM` (`0x33`, default `false`).";
-        enable_webtransport: bool = false, "Whether to advertise `SETTINGS_ENABLE_WEBTRANSPORT` (`0x2b603742`, default `false`)."; webtransport_max_sessions: u64 = 0, with_webtransport_max_sessions(clamp_varint_u64(webtransport_max_sessions)), "Maximum concurrent WebTransport sessions (`SETTINGS_WEBTRANSPORT_MAX_SESSIONS` `0xc671706a`, default `0`, or `64` when enabled via [`Self::with_enable_webtransport`], clamped to `MAX_VARINT`).";
-        wt_enabled: bool = false, "Whether to advertise draft-15 `SETTINGS_WT_ENABLED` (`0x2c7cf000`, default `false`)."; wt_max_sessions: u64 = 0, with_wt_max_sessions(clamp_varint_u64(wt_max_sessions)), "Maximum concurrent draft-15 WebTransport sessions (`SETTINGS_WT_MAX_SESSIONS` `0x14e9cd29`, default `0`, or `64` when enabled via [`Self::with_wt_enabled`], clamped to `MAX_VARINT`).";
-        wt_initial_max_data: u64 = 0, with_wt_initial_max_data(clamp_varint_u64(wt_initial_max_data)), "Draft-15 `SETTINGS_WT_INITIAL_MAX_DATA` (`0x2b61`, default `0`, clamped to `MAX_VARINT`)."; wt_initial_max_streams_uni: u64 = 0, with_wt_initial_max_streams_uni(clamp_varint_u64(wt_initial_max_streams_uni)), "Draft-15 `SETTINGS_WT_INITIAL_MAX_STREAMS_UNI` (`0x2b64`, default `0`, clamped to `MAX_VARINT`).";
+        role: H3Role = H3Role::Server, with_role, "Endpoint role (`H3Role::Server` by default, or `H3Role::Client`).";
+        max_field_section_size: usize = 65_536, with_max_field_section_size(clamp_varint_usize(max_field_section_size)), "Maximum decoded HTTP/3 field section size (`SETTINGS_MAX_FIELD_SECTION_SIZE`, default `65_536`, clamped to `MAX_VARINT`).";
+        qpack_max_table_capacity: usize = DEFAULT_QPACK_TABLE_CAPACITY, with_qpack_max_table_capacity(clamp_varint_usize(qpack_max_table_capacity)), "Maximum QPACK dynamic table capacity (`SETTINGS_QPACK_MAX_TABLE_CAPACITY`, default `4096`, clamped to `MAX_VARINT`).";
+        qpack_blocked_streams: u64 = 0, with_qpack_blocked_streams(clamp_varint_u64(qpack_blocked_streams)), "Maximum QPACK blocked streams (`SETTINGS_QPACK_BLOCKED_STREAMS`, default `0` for zero-blocking, clamped to `MAX_VARINT`).";
+        enable_connect_protocol: bool = false, with_enable_connect_protocol, "Whether to advertise RFC 9220 `SETTINGS_ENABLE_CONNECT_PROTOCOL` (`0x08`, default `false`).";
+        enable_h3_datagram: bool = false, with_enable_h3_datagram, "Whether to advertise RFC 9297 `SETTINGS_H3_DATAGRAM` (`0x33`, default `false`).";
+        enable_webtransport: bool = false, "Whether to advertise `SETTINGS_ENABLE_WEBTRANSPORT` (`0x2b603742`, default `false`).";
+        webtransport_max_sessions: u64 = 0, with_webtransport_max_sessions(clamp_varint_u64(webtransport_max_sessions)),
+            "Maximum concurrent WebTransport sessions (`SETTINGS_WEBTRANSPORT_MAX_SESSIONS` `0xc671706a`, default `0`, or `64` via [`Self::with_enable_webtransport`], clamped to `MAX_VARINT`).";
+        wt_enabled: bool = false, "Whether to advertise draft-15 `SETTINGS_WT_ENABLED` (`0x2c7cf000`, default `false`).";
+        wt_max_sessions: u64 = 0, with_wt_max_sessions(clamp_varint_u64(wt_max_sessions)), "Maximum concurrent draft-15 WebTransport sessions (`SETTINGS_WT_MAX_SESSIONS` `0x14e9cd29`, default `0`, or `64` when enabled via [`Self::with_wt_enabled`], clamped to `MAX_VARINT`).";
+        wt_initial_max_data: u64 = 0, with_wt_initial_max_data(clamp_varint_u64(wt_initial_max_data)), "Draft-15 `SETTINGS_WT_INITIAL_MAX_DATA` (`0x2b61`, default `0`, clamped to `MAX_VARINT`).";
+        wt_initial_max_streams_uni: u64 = 0, with_wt_initial_max_streams_uni(clamp_varint_u64(wt_initial_max_streams_uni)), "Draft-15 `SETTINGS_WT_INITIAL_MAX_STREAMS_UNI` (`0x2b64`, default `0`, clamped to `MAX_VARINT`).";
         wt_initial_max_streams_bidi: u64 = 0, with_wt_initial_max_streams_bidi(clamp_varint_u64(wt_initial_max_streams_bidi)), "Draft-15 `SETTINGS_WT_INITIAL_MAX_STREAMS_BIDI` (`0x2b65`, default `0`, clamped to `MAX_VARINT`).";
         wt_max_buffered_streams: usize = 16, with_wt_max_buffered_streams, "Maximum concurrent early/reordered WebTransport uni/bidi streams buffered awaiting their parent `CONNECT` session (default `16`).";
         wt_max_buffered_streams_per_session: u16 = 4, with_wt_max_buffered_streams_per_session, "Maximum concurrent early/reordered WebTransport uni/bidi streams buffered per target session ID (default `4`, bounded by `wt_max_buffered_streams`).";
-        max_frame_payload_size: usize = 1_048_576, with_max_frame_payload_size(clamp_varint_usize(max_frame_payload_size)), "Maximum accepted single HTTP/3 frame payload length (default `1_048_576`, clamped to `MAX_VARINT`)."; max_concurrent_streams: u32 = 100, with_max_concurrent_streams, "Maximum concurrent active bidirectional request streams (default `100`).";
-        max_uni_streams: usize = 16, with_max_uni_streams, "Maximum concurrent tracked non-critical/pending unidirectional streams (default `16`)."; zero_rtt_policy: ZeroRttPolicy = ZeroRttPolicy::RejectNonIdempotent, with_zero_rtt_policy, "Replay-safety policy for `0-RTT` early-data HTTP/3 requests (default `RejectNonIdempotent`).";
-        header_security: SecureConfig = SecureConfig::new().with_require_authority_or_host(true), with_header_security, "`marbhttp-header-secure` validation policy (defaults to RFC 9114 §4.3.1 `require_authority_or_host = true`)."; max_body: u64 = 16 * 1024 * 1024, with_max_body, "Maximum allowed request/response body size in bytes across `DATA` frames (default `16 MiB`).";
-        max_control_frames: u32 = 1_000, with_max_control_frames, "Maximum consecutive control, unknown/GREASE, empty non-FIN `DATA`, or `1xx` frames before closing with `ControlFrameLimitExceeded` (default `1_000`)."; max_informational_responses: u32 = 8, with_max_informational_responses, "Maximum consecutive `1xx` informational responses permitted per stream before rejecting with `ControlFrameLimitExceeded` (default `8`).";
+        max_frame_payload_size: usize = 1_048_576, with_max_frame_payload_size(clamp_varint_usize(max_frame_payload_size)), "Maximum accepted single HTTP/3 frame payload length (default `1_048_576`, clamped to `MAX_VARINT`).";
+        max_concurrent_streams: u32 = 100, with_max_concurrent_streams, "Maximum concurrent active bidirectional request streams (default `100`).";
+        max_uni_streams: usize = 16, with_max_uni_streams, "Maximum concurrent tracked non-critical/pending unidirectional streams (default `16`).";
+        zero_rtt_policy: ZeroRttPolicy = ZeroRttPolicy::RejectNonIdempotent, with_zero_rtt_policy, "Replay-safety policy for `0-RTT` early-data HTTP/3 requests (default `RejectNonIdempotent`).";
+        header_security: SecureConfig = SecureConfig::new().with_require_authority_or_host(true), with_header_security, "`marbhttp-header-secure` validation policy (defaults to RFC 9114 §4.3.1 `require_authority_or_host = true`).";
+        max_body: u64 = 16 * 1024 * 1024, with_max_body, "Maximum allowed request/response body size in bytes across `DATA` frames (default `16 MiB`).";
+        max_control_frames: u32 = 1_000, with_max_control_frames, "Maximum consecutive control, unknown/GREASE, empty non-FIN `DATA`, or `1xx` frames before closing with `ControlFrameLimitExceeded` (default `1_000`).";
+        max_informational_responses: u32 = 8, with_max_informational_responses, "Maximum consecutive `1xx` informational responses permitted per stream before rejecting with `ControlFrameLimitExceeded` (default `8`).";
         max_total_buffered_bytes: usize = 4 * 1024 * 1024, with_max_total_buffered_bytes, "Maximum aggregate bytes buffered across all inbound and outbound bidirectional streams in `H3TransportDriver` (default `4 MiB`).";
         grease: bool = false, with_grease, "Whether to emit an RFC 9114 §7.2.8 GREASE setting and GREASE frame on the local Control stream (default `false`).";
     }
@@ -142,7 +154,9 @@ define_builder_struct! {
     #[derive(Hash)] pub struct PeerSettings {
         qpack_max_table_capacity: u64 = 0, with_qpack_max_table_capacity, "Peer `SETTINGS_QPACK_MAX_TABLE_CAPACITY` (`0x01`)."; max_field_section_size: Option<u64> = None, with_max_field_section_size, "Peer `SETTINGS_MAX_FIELD_SECTION_SIZE` (`0x06`), if advertised.";
         qpack_blocked_streams: u64 = 0, with_qpack_blocked_streams, "Peer `SETTINGS_QPACK_BLOCKED_STREAMS` (`0x07`)."; enable_connect_protocol: bool = false, with_enable_connect_protocol, "Peer `SETTINGS_ENABLE_CONNECT_PROTOCOL` (`0x08`, RFC 9220).";
-        h3_datagram: bool = false, with_h3_datagram, "Peer `SETTINGS_H3_DATAGRAM` (`0x33`, RFC 9297)."; enable_webtransport: bool = false, with_enable_webtransport, "Peer `SETTINGS_ENABLE_WEBTRANSPORT` (`0x2b603742`)."; webtransport_max_sessions: u64 = 0, with_webtransport_max_sessions, "Peer `SETTINGS_WEBTRANSPORT_MAX_SESSIONS` (`0xc671706a`).";
+        h3_datagram: bool = false, with_h3_datagram, "Peer `SETTINGS_H3_DATAGRAM` (`0x33`, RFC 9297).";
+        enable_webtransport: bool = false, with_enable_webtransport, "Peer `SETTINGS_ENABLE_WEBTRANSPORT` (`0x2b603742`).";
+        webtransport_max_sessions: u64 = 0, with_webtransport_max_sessions, "Peer `SETTINGS_WEBTRANSPORT_MAX_SESSIONS` (`0xc671706a`).";
         wt_enabled: bool = false, with_wt_enabled, "Peer draft-15 `SETTINGS_WT_ENABLED` (`0x2c7cf000`)."; wt_max_sessions: u64 = 0, with_wt_max_sessions, "Peer draft-15 `SETTINGS_WT_MAX_SESSIONS` (`0x14e9cd29`).";
         wt_initial_max_data: u64 = 0, with_wt_initial_max_data, "Peer draft-15 `SETTINGS_WT_INITIAL_MAX_DATA` (`0x2b61`)."; wt_initial_max_streams_uni: u64 = 0, with_wt_initial_max_streams_uni, "Peer draft-15 `SETTINGS_WT_INITIAL_MAX_STREAMS_UNI` (`0x2b64`).";
         wt_initial_max_streams_bidi: u64 = 0, with_wt_initial_max_streams_bidi, "Peer draft-15 `SETTINGS_WT_INITIAL_MAX_STREAMS_BIDI` (`0x2b65`).";
@@ -729,7 +743,9 @@ impl H3Connection {
         "Alias for [`Self::peer_goaway_id`] matching `marbhttp-h2` naming." => pub remote_goaway_id(s) -> Option<u64> = id_opt(s.peer_goaway_id);
         "Returns the last `GOAWAY` ID sent by this endpoint, if any." => pub local_goaway_id(s) -> Option<u64> = id_opt(s.local_goaway_id);
         "Returns `true` if a `GOAWAY` frame has been received from the peer (graceful shutdown / draining in progress)." => pub is_peer_draining(s) -> bool = s.peer_goaway_id != NO_ID;
-        "Returns `true` if RFC 9114 §5.2 guarantees that the peer has not processed `stream_id` (i.e. [`Self::stream_goaway_disposition`] is [`GoAwayStreamDisposition::GuaranteedUnprocessed`])." => pub is_stream_unprocessed_by_peer(s, stream_id: u64) -> bool = matches!(s.stream_goaway_disposition(stream_id), GoAwayStreamDisposition::GuaranteedUnprocessed);
+        "Returns `true` if RFC 9114 §5.2 guarantees that the peer has not processed `stream_id` (i.e. [`Self::stream_goaway_disposition`] is [`GoAwayStreamDisposition::GuaranteedUnprocessed`])."
+            => pub is_stream_unprocessed_by_peer(s, stream_id: u64) -> bool
+            = matches!(s.stream_goaway_disposition(stream_id), GoAwayStreamDisposition::GuaranteedUnprocessed);
         "Returns `true` if the underlying QUIC connection is closed." => pub is_closed(s) -> bool = s.lifecycle.is_closed();
         "Returns the highest client-initiated bidirectional stream ID accepted so far, if any." => pub max_received_stream_id(s) -> Option<u64> = s.max_received_stream_id_plus1.checked_sub(1);
         "Returns the reusable [`QpackScratch`] containing the most recently decoded header block." => pub header_scratch(s) -> &QpackScratch = &s.scratch;
@@ -737,7 +753,12 @@ impl H3Connection {
         "Internal helper." => pub(crate) has_ext(s) -> bool = (s.fast_flags & FAST_HAS_EXT) != 0;
         "Internal helper." => pub(crate) hash_seed(s) -> u64 = s.qpack.dynamic_table().hash_seed();
     }
-    #[doc = "Classifies a client-initiated request stream's RFC 9114 §5.2 processing disposition relative to the peer's last `GOAWAY` frame in O(1).\n\nReturns [`GoAwayStreamDisposition::Active`] when no `GOAWAY` has been received, when this endpoint is a server (where peer `GOAWAY` carries a push ID rather than a request stream ID), or when `stream_id` is not a valid client-initiated bidirectional stream ID."]
+    /// Classifies a client-initiated request stream's RFC 9114 §5.2 processing disposition relative to the peer's last
+    /// `GOAWAY` frame in O(1).
+    ///
+    /// Returns [`GoAwayStreamDisposition::Active`] when no `GOAWAY` has been received, when this endpoint is a server
+    /// (where peer `GOAWAY` carries a push ID rather than a request stream ID), or when `stream_id` is not a valid
+    /// client-initiated bidirectional stream ID.
     #[inline]
     pub const fn stream_goaway_disposition(&self, stream_id: u64) -> GoAwayStreamDisposition {
         if !matches!(self.config.role, H3Role::Client) || self.peer_goaway_id == NO_ID || (stream_id & 0x03) != 0 || stream_id > MAX_VARINT {
@@ -784,10 +805,14 @@ impl H3Connection {
         "Returns the configured custom outbound HTTP/3 `SETTINGS` parameters." => pub custom_settings(s) -> &[H3Setting] = s.ext.as_deref().map_or(&[], |e| &e.custom_settings);
         "Returns unknown/raw `SETTINGS` parameters received from the peer (bounded to 64 entries)." => pub peer_unknown_settings(s) -> &[H3Setting] = s.ext.as_deref().map_or(&[], |e| &e.unknown_peer_settings);
         "Alias for [`Self::peer_unknown_settings`] matching `marbhttp-h2`'s `remote_*` naming." => pub remote_unknown_settings(s) -> &[H3Setting] = s.peer_unknown_settings();
-        "Returns `true` if `stream_id` is currently an active Extended CONNECT stream (including WebTransport sessions)." => pub is_extended_connect_stream(s, stream_id: u64) -> bool = (s.fast_flags & FAST_HAS_EXT_CONNECT) != 0 && (s.is_webtransport_session(stream_id) || s.streams.get(stream_id).is_some_and(|st| st.is_ext_connect()));
+        "Returns `true` if `stream_id` is currently an active Extended CONNECT stream (including WebTransport sessions)."
+            => pub is_extended_connect_stream(s, stream_id: u64) -> bool
+            = (s.fast_flags & FAST_HAS_EXT_CONNECT) != 0 && (s.is_webtransport_session(stream_id) || s.streams.get(stream_id).is_some_and(|st| st.is_ext_connect()));
         "Alias for [`Self::peer_setting`] matching `marbhttp-h2`'s `remote_*` naming." => pub remote_setting(s, id: u64) -> Option<u64> = s.peer_setting(id);
         "Returns `true` if `frame_type` is currently registered for [`H3Event::ExtensionFrame`] delivery." => pub is_extension_frame_type_registered(s, frame_type: u64) -> bool = (s.fast_flags & FAST_HAS_EXT) != 0 && s.ext.as_deref().is_some_and(|e| e.extension_frame_types.contains(frame_type));
-        "Returns `true` if `stream_type` is currently registered as a custom HTTP/3 unidirectional stream type." => pub is_extension_uni_stream_type_registered(s, stream_type: u64) -> bool = (s.fast_flags & FAST_HAS_EXT) != 0 && s.ext.as_deref().is_some_and(|e| e.extension_uni_stream_types.contains(stream_type));
+        "Returns `true` if `stream_type` is currently registered as a custom HTTP/3 unidirectional stream type."
+            => pub is_extension_uni_stream_type_registered(s, stream_type: u64) -> bool
+            = (s.fast_flags & FAST_HAS_EXT) != 0 && s.ext.as_deref().is_some_and(|e| e.extension_uni_stream_types.contains(stream_type));
         "Returns the registered custom unidirectional stream type bound to inbound `stream_id`, if any." => pub extension_uni_stream_type(s, stream_id: u64) -> Option<u64> = s.ext.as_deref().and_then(|e| e.ext_uni_streams.get(stream_id).copied());
         "Internal helper." => pub(crate) transport_bidi(s) -> Option<&crate::conn_state::TransportBidiState> = s.streams.transport();
         "Internal helper." => pub(crate) has_non_default_priorities(s) -> bool = s.streams.has_slow_priorities();
@@ -815,7 +840,9 @@ impl H3Connection {
         "Releases stored RFC 9218 [`H3Priority`] metadata for `stream_id`." => pub clear_stream_priority(s, stream_id: u64) -> () = s.streams.clear_priority(stream_id);
         "Releases stored RFC 9218 [`H3Priority`] metadata for push `push_id`." => pub clear_push_priority(s, push_id: u64) -> () = if let Some(ext) = s.ext.as_deref_mut() { ext.push_priorities.remove(push_id); };
         "Drains the next QPACK-unblocked stream header block (if any), validating it and returning its [`H3Event`]." => pub poll_unblocked(s) -> Option<Result<H3Event<'static>, H3Error>> = s.poll_unblocked_with_stream().map(|(_, res)| res);
-        "Configures the [`crate::webtransport::H3OriginPolicy`] enforced on incoming WebTransport Extended CONNECT requests (defaults to [`crate::webtransport::H3OriginPolicy::SameOrigin`])." => pub set_wt_origin_policy(s, policy: crate::webtransport::H3OriginPolicy) -> () = s.ext_mut().wt_origin_policy = policy;
+        "Configures the [`crate::webtransport::H3OriginPolicy`] enforced on incoming WebTransport Extended CONNECT requests (defaults to [`crate::webtransport::H3OriginPolicy::SameOrigin`])."
+            => pub set_wt_origin_policy(s, policy: crate::webtransport::H3OriginPolicy) -> ()
+            = s.ext_mut().wt_origin_policy = policy;
         "Marks an active WebTransport `session_id` as draining (e.g. upon sending or receiving `DRAIN_WEBTRANSPORT_SESSION`)." => pub drain_webtransport_session(s, session_id: u64) -> () = if s.is_webtransport_session(session_id) { s.ext_mut().wt_set_flag(session_id, WT_ST_DRAINING); };
         "Internal helper." => pub(crate) transport_bidi_mut(s) -> &mut crate::conn_state::TransportBidiState = s.streams.transport_mut();
         "Internal helper." => pub(crate) transport_bidi_opt_mut(s) -> Option<&mut crate::conn_state::TransportBidiState> = s.streams.transport_opt_mut();
@@ -992,7 +1019,12 @@ impl H3Connection {
         bail_if!(!matches!(ft, H3FrameType::Unknown(_)), H3Error::FrameUnexpected);
         Ok(())
     }
-    #[doc = "Registers an HTTP/3 extension frame type to be delivered as [`H3Event::ExtensionFrame`] instead of [`H3Event::Ignored`].\n\nRejects values exceeding `MAX_VARINT`, RFC 9114 reserved HTTP/2 frame types (`0x02`, `0x06`, `0x08`, `0x09`), the WebTransport bidirectional stream signal (`0x41`), and built-in HTTP/3 frame types. Bounded to 64 registered types."]
+    /// Registers an HTTP/3 extension frame type to be delivered as [`H3Event::ExtensionFrame`] instead of
+    /// [`H3Event::Ignored`].
+    ///
+    /// Rejects values exceeding `MAX_VARINT`, RFC 9114 reserved HTTP/2 frame types (`0x02`, `0x06`, `0x08`, `0x09`),
+    /// the WebTransport bidirectional stream signal (`0x41`), and built-in HTTP/3 frame types. Bounded to 64 registered
+    /// types.
     pub fn register_extension_frame_type(&mut self, frame_type: u64) -> Result<(), H3Error> {
         Self::validate_extension_frame_type(frame_type)?;
         let set = &mut self.ext_mut().extension_frame_types;
@@ -1017,7 +1049,11 @@ impl H3Connection {
         bail_if!(stream_type <= 0x03 || stream_type == crate::frame::UNI_STREAM_WEBTRANSPORT || UniStreamType::is_grease(stream_type), H3Error::StreamCreationError);
         Ok(())
     }
-    #[doc = "Registers a custom HTTP/3 unidirectional stream type for [`H3Event::ExtensionUniStreamOpen`] and [`H3Event::ExtensionUniStreamData`] delivery.\n\nRejects values exceeding `MAX_VARINT`, standard HTTP/3 unidirectional stream types (`0x00..=0x03`), WebTransport (`0x54`), and RFC 9114 §6.2.3 GREASE values (`0x1f * N + 0x21`). Bounded to 64 registered types."]
+    /// Registers a custom HTTP/3 unidirectional stream type for [`H3Event::ExtensionUniStreamOpen`] and
+    /// [`H3Event::ExtensionUniStreamData`] delivery.
+    ///
+    /// Rejects values exceeding `MAX_VARINT`, standard HTTP/3 unidirectional stream types (`0x00..=0x03`),
+    /// WebTransport (`0x54`), and RFC 9114 §6.2.3 GREASE values (`0x1f * N + 0x21`). Bounded to 64 registered types.
     pub fn register_extension_uni_stream_type(&mut self, stream_type: u64) -> Result<(), H3Error> {
         Self::validate_extension_uni_stream_type(stream_type)?;
         let set = &mut self.ext_mut().extension_uni_stream_types;
@@ -1480,10 +1516,14 @@ impl H3Connection {
     }
     conn_methods! {
         @sink_ref
-        "Encodes a validated HTTP/3 extension frame into `out`, rejecting RFC 9114 reserved HTTP/2 frame types, built-in HTTP/3 frame types, and payloads exceeding `max_frame_payload_size`." => encode_extension_frame(s, out, frame_type: u64, payload: &[u8]) = s.encode_extension_frame_dyn(frame_type, payload, &mut as_dyn_sink(out));
+        "Encodes a validated HTTP/3 extension frame into `out`, rejecting RFC 9114 reserved HTTP/2 frame types, built-in HTTP/3 frame types, and payloads exceeding `max_frame_payload_size`."
+            => encode_extension_frame(s, out, frame_type: u64, payload: &[u8])
+            = s.encode_extension_frame_dyn(frame_type, payload, &mut as_dyn_sink(out));
         "Alias for [`Self::encode_data`] matching `marbhttp-h2`'s `send_data` naming." => send_data(s, out, payload: &[u8]) = s.encode_data(payload, out);
         "Alias for [`Self::encode_priority_update`] matching `marbhttp-h2`'s `send_priority_update` naming." => send_priority_update(s, out, is_push: bool, element_id: u64, priority_field_value: &[u8]) = s.encode_priority_update(is_push, element_id, priority_field_value, out);
-        "Encodes an RFC 9218 `PRIORITY_UPDATE` frame for a request or push stream into any [`ByteSink`] (client role only)." => encode_priority_update(s, out, is_push: bool, element_id: u64, priority_field_value: &[u8]) = s.encode_priority_update_dyn(is_push, element_id, priority_field_value, &mut as_dyn_sink(out));
+        "Encodes an RFC 9218 `PRIORITY_UPDATE` frame for a request or push stream into any [`ByteSink`] (client role only)."
+            => encode_priority_update(s, out, is_push: bool, element_id: u64, priority_field_value: &[u8])
+            = s.encode_priority_update_dyn(is_push, element_id, priority_field_value, &mut as_dyn_sink(out));
         "Encodes an RFC 9412 `ORIGIN` (`0x0c`) frame advertising `origins` into any [`ByteSink`] (server role only)." => encode_origin(s, out, origins: &[&[u8]]) = s.encode_origin_dyn(origins, &mut as_dyn_sink(out));
         "Alias for [`Self::encode_origin`] matching `marbhttp-h2`'s `H2Connection::send_origin`." => send_origin(s, out, origins: &[&[u8]]) = s.encode_origin(origins, out);
         "Encodes the local HTTP/3 Control unidirectional stream preamble (`0x00`) and initial `SETTINGS` frame into any [`ByteSink`]." => encode_local_control_stream(s, out) = s.encode_local_control_stream_dyn(&mut as_dyn_sink(out));
@@ -1629,12 +1669,16 @@ impl H3Connection {
         let mut enc_wrap = encoder_stream_out.map(as_dyn_sink);
         self.encode_trailers_checked(stream_id, trailers, 0, false, &mut as_dyn_sink(out), enc_wrap.as_mut().map(|s| s as &mut dyn ByteSink)).map(|(w, _, _, _)| w)
     }
-    #[doc = "Encodes a trailing `HEADERS` frame from a typed [`marbhttp_header_secure::HeaderMap`] into `out`, normalizing mixed-case header names to lowercase and preserving sensitive entries as QPACK Never-Indexed (`N = 1`) literals while enforcing RFC 9114 trailer prohibitions (matching `marbhttp-h2`'s `send_trailers_map`)."]
+    /// Encodes a trailing `HEADERS` frame from a typed [`marbhttp_header_secure::HeaderMap`] into `out`, normalizing
+    /// mixed-case header names to lowercase and preserving sensitive entries as QPACK Never-Indexed (`N = 1`) literals
+    /// while enforcing RFC 9114 trailer prohibitions (matching `marbhttp-h2`'s `send_trailers_map`).
     #[inline(always)]
     pub fn send_trailers_map<S: ByteSink + ?Sized>(&mut self, stream_id: u64, trailers: &marbhttp_header_secure::HeaderMap, out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>) -> Result<usize, H3Error> {
         self.send_trailers_map_into_sinks(stream_id, trailers, out, encoder_stream_out)
     }
-    #[doc = "Encodes a trailing `HEADERS` frame from a typed [`marbhttp_header_secure::HeaderMap`] into any [`ByteSink`] pair `out` and `encoder_stream_out`, normalizing names, preserving sensitive entries as QPACK Never-Indexed (`N = 1`), and rolling back both sinks on [`H3Error::BufferTooSmall`]."]
+    /// Encodes a trailing `HEADERS` frame from a typed [`marbhttp_header_secure::HeaderMap`] into any [`ByteSink`]
+    /// pair `out` and `encoder_stream_out`, normalizing names, preserving sensitive entries as QPACK Never-Indexed
+    /// (`N = 1`), and rolling back both sinks on [`H3Error::BufferTooSmall`].
     #[inline(always)]
     pub fn send_trailers_map_into_sinks<S: ByteSink + ?Sized, E: ByteSink + ?Sized>(
         &mut self, stream_id: u64, trailers: &marbhttp_header_secure::HeaderMap, out: &mut S, encoder_stream_out: Option<&mut E>,
@@ -1643,14 +1687,22 @@ impl H3Connection {
         self.encode_header_map_checked(stream_id, &[], trailers, (true, false, false, 0, false), &mut as_dyn_sink(out), enc_wrap.as_mut().map(|s| s as &mut dyn ByteSink)).map(|(w, _, _, _)| w)
     }
     define_encode_hdr_methods! {
-        "Encodes a trailing `HEADERS` frame for `stream_id` into `out`." => encode_trailers / encode_trailers_checked(trailers: &[(&[u8], &[u8])], true, trailers.iter().copied(), encode_framed_headers);
-        "Encodes a trailing `HEADERS` frame for `stream_id` with per-header [`IndexingMode`] controls." => encode_trailers_with_modes / encode_trailers_with_modes_checked(trailers: &[(&[u8], &[u8], IndexingMode)], true, trailers.iter().map(|&(k, v, _)| (k, v)), encode_framed_headers_with_modes);
-        "Encodes a `HEADERS` frame for `stream_id` into `out` (enforcing peer `GOAWAY`, `SETTINGS_MAX_FIELD_SECTION_SIZE`, RFC 9114 validation, and RFC 9220 `:protocol` gating)." => encode_headers / encode_headers_checked(headers: &[(&[u8], &[u8])], false, headers.iter().copied(), encode_framed_headers);
-        "Encodes a `HEADERS` frame for `stream_id` with per-header [`IndexingMode`] controls." => encode_headers_with_modes / encode_headers_with_modes_checked(headers: &[(&[u8], &[u8], IndexingMode)], false, headers.iter().map(|&(k, v, _)| (k, v)), encode_framed_headers_with_modes);
-        "Encodes a push response `HEADERS` frame for server unidirectional push `stream_id` (`stream_id % 4 == 3`, server role only)." => @push push encode_push_headers / encode_push_headers_checked(headers: &[(&[u8], &[u8])], false, headers.iter().copied(), encode_framed_headers);
-        "Encodes a push response `HEADERS` frame for server unidirectional push `stream_id` with per-header [`IndexingMode`] controls (server role only)." => @push push encode_push_headers_with_modes / encode_push_headers_with_modes_checked(headers: &[(&[u8], &[u8], IndexingMode)], false, headers.iter().map(|&(k, v, _)| (k, v)), encode_framed_headers_with_modes);
-        "Encodes a trailing `HEADERS` frame for server unidirectional push `stream_id` (`stream_id % 4 == 3`, server role only)." => @push push encode_push_trailers / encode_push_trailers_checked(trailers: &[(&[u8], &[u8])], true, trailers.iter().copied(), encode_framed_headers);
-        "Encodes a trailing `HEADERS` frame for server unidirectional push `stream_id` with per-header [`IndexingMode`] controls (server role only)." => @push push encode_push_trailers_with_modes / encode_push_trailers_with_modes_checked(trailers: &[(&[u8], &[u8], IndexingMode)], true, trailers.iter().map(|&(k, v, _)| (k, v)), encode_framed_headers_with_modes);
+        "Encodes a trailing `HEADERS` frame for `stream_id` into `out`."
+            => encode_trailers / encode_trailers_checked(trailers: &[(&[u8], &[u8])], true, trailers.iter().copied(), encode_framed_headers);
+        "Encodes a trailing `HEADERS` frame for `stream_id` with per-header [`IndexingMode`] controls."
+            => encode_trailers_with_modes / encode_trailers_with_modes_checked(trailers: &[(&[u8], &[u8], IndexingMode)], true, trailers.iter().map(|&(k, v, _)| (k, v)), encode_framed_headers_with_modes);
+        "Encodes a `HEADERS` frame for `stream_id` into `out` (enforcing peer `GOAWAY`, `SETTINGS_MAX_FIELD_SECTION_SIZE`, RFC 9114 validation, and RFC 9220 `:protocol` gating)."
+            => encode_headers / encode_headers_checked(headers: &[(&[u8], &[u8])], false, headers.iter().copied(), encode_framed_headers);
+        "Encodes a `HEADERS` frame for `stream_id` with per-header [`IndexingMode`] controls."
+            => encode_headers_with_modes / encode_headers_with_modes_checked(headers: &[(&[u8], &[u8], IndexingMode)], false, headers.iter().map(|&(k, v, _)| (k, v)), encode_framed_headers_with_modes);
+        "Encodes a push response `HEADERS` frame for server unidirectional push `stream_id` (`stream_id % 4 == 3`, server role only)."
+            => @push push encode_push_headers / encode_push_headers_checked(headers: &[(&[u8], &[u8])], false, headers.iter().copied(), encode_framed_headers);
+        "Encodes a push response `HEADERS` frame for server unidirectional push `stream_id` with per-header [`IndexingMode`] controls (server role only)."
+            => @push push encode_push_headers_with_modes / encode_push_headers_with_modes_checked(headers: &[(&[u8], &[u8], IndexingMode)], false, headers.iter().map(|&(k, v, _)| (k, v)), encode_framed_headers_with_modes);
+        "Encodes a trailing `HEADERS` frame for server unidirectional push `stream_id` (`stream_id % 4 == 3`, server role only)."
+            => @push push encode_push_trailers / encode_push_trailers_checked(trailers: &[(&[u8], &[u8])], true, trailers.iter().copied(), encode_framed_headers);
+        "Encodes a trailing `HEADERS` frame for server unidirectional push `stream_id` with per-header [`IndexingMode`] controls (server role only)."
+            => @push push encode_push_trailers_with_modes / encode_push_trailers_with_modes_checked(trailers: &[(&[u8], &[u8], IndexingMode)], true, trailers.iter().map(|&(k, v, _)| (k, v)), encode_framed_headers_with_modes);
     }
 
     #[inline]
@@ -3368,23 +3420,6 @@ impl H3Connection {
     fn register_method_cold(&mut self, stream_id: u64, method: RequestMethod) {
         self.register_request_method(stream_id, method);
     }
-    #[inline(never)]
-    fn try_accept_fast_request(&mut self, stream_id: u64, content_length: Option<u64>, fin: bool, hdr_bytes: usize) -> Option<Result<(), H3Error>> {
-        if fin {
-            if !self.streams.is_idle() {
-                return None;
-            }
-            if let Err(e) = RequestStreamState::new(content_length, self.config.max_body, 0, 0).and_then(|s| s.finish_body()) {
-                return Some(Err(e));
-            }
-            self.inc_stat_1(7);
-        } else if let Err(e) = self.streams.try_insert_new_fast(stream_id, self.config.max_concurrent_streams as usize, content_length, self.config.max_body)? {
-            return Some(Err(e));
-        }
-        self.note_accepted_request_fast(stream_id);
-        self.record_fast_rx_stats::<6, 3>(hdr_bytes);
-        Some(Ok(()))
-    }
     #[cold]
     #[inline(never)]
     fn handle_request_headers_general<'a>(&mut self, stream_id: u64, encoded_field_section: &[u8], fin: bool, level: EncryptionLevel) -> Result<H3Event<'a>, H3Error> {
@@ -3422,25 +3457,14 @@ impl H3Connection {
         self.max_received_stream_id_plus1 = self.max_received_stream_id_plus1.max(stream_id + 1);
     }
     #[inline(always)]
-    fn commit_fast_request<'a>(
-        &mut self, stream_id: u64, head: H3RequestHead, (fin, level, hdr_bytes): (bool, EncryptionLevel, usize), (is_idle, prepared, mark_ok): (bool, Option<(usize, usize)>, bool),
-    ) -> Result<H3Event<'a>, H3Error> {
+    fn commit_fast_request<'a>(&mut self, stream_id: u64, head: H3RequestHead, fin: bool, level: EncryptionLevel, hdr_bytes: usize, mark_ok: bool) -> Result<H3Event<'a>, H3Error> {
         if fin {
             RequestStreamState::new(head.content_length, self.config.max_body, 0, 0).and_then(|s| s.finish_body())?;
             self.inc_stat_1(7);
-        } else if let Some(slot) = prepared
-            && head.content_length.is_none_or(|cl| cl <= self.config.max_body)
-        {
-            self.streams.insert_prepared_fast(stream_id, slot, RequestStreamState::from_prechecked(head.content_length, self.config.max_body));
-        } else if is_idle {
-            self.streams.insert_idle_fast(stream_id, head.content_length, self.config.max_body)?;
+        } else if let Some(res) = self.streams.try_insert_new(stream_id, self.config.max_concurrent_streams as usize, head.content_length, self.config.max_body) {
+            res?;
         } else {
-            let st = RequestStreamState::new(head.content_length, self.config.max_body, 0, 0)?;
-            if let Some(slot) = prepared {
-                self.streams.insert_prepared_fast(stream_id, slot, st);
-            } else {
-                self.streams.insert_new(stream_id, st);
-            }
+            self.streams.insert_new(stream_id, RequestStreamState::new(head.content_length, self.config.max_body, 0, 0)?);
         }
         self.note_accepted_request_fast(stream_id);
         self.record_fast_rx_stats::<6, 3>(hdr_bytes);
@@ -3451,37 +3475,26 @@ impl H3Connection {
     }
     #[inline(never)]
     fn handle_request_headers_slow<'a>(&mut self, stream_id: u64, encoded_field_section: &[u8], fin: bool, level: EncryptionLevel, fast_ok: bool) -> Result<H3Event<'a>, H3Error> {
-        if fast_ok && encoded_field_section.len() >= 2 && (encoded_field_section[0] | encoded_field_section[1]) == 0 {
-            let is_idle = self.streams.is_idle();
-            let prepared = self.streams.try_prepare_new_fast(stream_id, self.config.max_concurrent_streams as usize);
-            if prepared.is_some()
-                && match self.qpack.try_decode_static_template_inline(&encoded_field_section[2..], &mut self.scratch, self.config.max_field_section_size) {
-                    Ok(hit) => hit,
-                    Err(e) => {
-                        self.reset_request_stream(stream_id);
-                        return Err(e);
-                    }
-                }
-                && let Some((h, false)) = self.scratch.try_fast_request(&self.config.header_security)
-            {
-                return self.commit_fast_request(stream_id, H3RequestHead::from(h), (fin, level, encoded_field_section.len()), (is_idle, prepared, false));
-            }
-            let can_fast = is_idle
-                || prepared.is_some()
-                || (!self.streams.has_active(stream_id) && !self.streams.has_blocked(stream_id) && self.streams.active_count() + self.streams.blocked_unstarted_count() < self.config.max_concurrent_streams as usize);
-            if can_fast {
-                if let Err(e) = self.qpack.decode_static_body_inline(&encoded_field_section[2..], &mut self.scratch, self.config.max_field_section_size) {
+        if fast_ok && encoded_field_section.len() >= 2 && (encoded_field_section[0] | encoded_field_section[1]) == 0 && self.streams.can_insert_new(stream_id, self.config.max_concurrent_streams as usize) {
+            let body = &encoded_field_section[2..];
+            let tpl_hit = match self.qpack.try_decode_static_template_inline(body, &mut self.scratch, self.config.max_field_section_size) {
+                Ok(hit) => hit,
+                Err(e) => {
                     self.reset_request_stream(stream_id);
                     return Err(e);
                 }
-                if let Some((h, false)) = self.scratch.try_fast_request(&self.config.header_security) {
-                    return self.commit_fast_request(stream_id, H3RequestHead::from(h), (fin, level, encoded_field_section.len()), (is_idle, prepared, true));
-                }
-                let ev = self.finalize_decoded_headers(stream_id, 0, fin, level, false, true)?;
-                self.inc_stat_1(1);
-                self.add_stat_bytes(3, encoded_field_section.len());
-                return Ok(ev);
+            };
+            if !tpl_hit && let Err(e) = self.qpack.decode_static_body_inline(body, &mut self.scratch, self.config.max_field_section_size) {
+                self.reset_request_stream(stream_id);
+                return Err(e);
             }
+            if let Some((h, false)) = self.scratch.try_fast_request(&self.config.header_security) {
+                return self.commit_fast_request(stream_id, H3RequestHead::from(h), fin, level, encoded_field_section.len(), !tpl_hit);
+            }
+            let ev = self.finalize_decoded_headers(stream_id, 0, fin, level, false, true)?;
+            self.inc_stat_1(1);
+            self.add_stat_bytes(3, encoded_field_section.len());
+            return Ok(ev);
         }
         self.handle_request_headers_general(stream_id, encoded_field_section, fin, level)
     }
@@ -3490,14 +3503,14 @@ impl H3Connection {
         let fast_ok = (self.fast_flags & (FAST_CFG_SERVER | FAST_HAS_GOAWAY | FAST_HAS_QLOG | FAST_HAS_STREAK | FAST_H3_DATAGRAM)) == FAST_CFG_SERVER && (KNOWN_ONE_RTT || level == EncryptionLevel::OneRtt);
         if fast_ok && let Some(head) = self.scratch.try_cached_conn_request::<true>(encoded_field_section) {
             if !fin {
-                if self.streams.try_insert_new_prechecked(stream_id, self.config.max_concurrent_streams as usize, head.content_length, self.config.max_body).is_some() {
+                if let Some(res) = self.streams.try_insert_new(stream_id, self.config.max_concurrent_streams as usize, head.content_length, self.config.max_body) {
+                    res?;
                     self.note_accepted_request_fast(stream_id);
                     self.record_fast_rx_stats::<6, 3>(encoded_field_section.len());
                     return Ok(H3Event::RequestHeaders { stream_id, head: H3RequestHead::from(head), fin: false, level });
                 }
-            } else if let Some(res) = self.try_accept_fast_request(stream_id, head.content_length, true, encoded_field_section.len()) {
-                res?;
-                return Ok(H3Event::RequestHeaders { stream_id, head: H3RequestHead::from(head), fin: true, level });
+            } else if self.streams.is_idle() {
+                return self.commit_fast_request(stream_id, H3RequestHead::from(head), true, level, encoded_field_section.len(), false);
             }
         }
         self.handle_request_headers_slow(stream_id, encoded_field_section, fin, level, fast_ok)

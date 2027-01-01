@@ -2,8 +2,10 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.cookie_binary_http_arena_contracts.crate.given use
+    bhttp_known_length_fields_scan_loop-given,
     bhttp_validate_zero_padding-given,
     cookie_domain_match_loop-given,
+    cookie_header_pairs_scan_loop-given,
     cookie_path_match_loop-given,
     validate_cookie_av_slice-given
 from Rattle.cookie_binary_http_arena_contracts.specs use
@@ -54,4 +56,36 @@ cookie_path_match_loop = record {
     × (now.plen ≤ now.rlen)
     × (now.i ≤ now.plen);
   loop-i-measure = λ now. now.plen - now.i;
+}
+
+abbrev pub cookie_header_pairs_scan_loop {𝓁} : cookie_header_pairs_scan_loop-given {𝓁, _}
+cookie_header_pairs_scan_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.n)
+    × (now.count ≤ now.max_cookies);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub bhttp_known_length_fields_scan_loop {𝓁} : bhttp_known_length_fields_scan_loop-given {𝓁, _}
+bhttp_known_length_fields_scan_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.count ≤ now.max_fields);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-k0 = λ now.
+    (1 ≤ now.k0)
+    × (now.k0 ≤ now.l0)
+    × (now.l0 ≤ 8);
+  loop-k0-measure = λ now. now.l0 - now.k0;
+  loop-ni = λ now.
+    (now.nend ≤ now.n)
+    × (now.ni ≤ now.nend);
+  loop-ni-measure = λ now. now.nend - now.ni;
+  loop-k1 = λ now.
+    (1 ≤ now.k1)
+    × (now.k1 ≤ now.l1)
+    × (now.l1 ≤ 8);
+  loop-k1-measure = λ now. now.l1 - now.k1;
 }

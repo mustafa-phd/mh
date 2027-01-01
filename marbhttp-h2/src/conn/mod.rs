@@ -160,7 +160,8 @@ define_h2_config! {
     outbound_padding: H2PaddingPolicy = H2PaddingPolicy::Disabled, with_outbound_padding(v) = v.normalize(), "Declarative RFC 9113 §10.7 outbound padding policy for `DATA`, `HEADERS`, and `PUSH_PROMISE` frames.";
     max_informational_responses: u32 = 8, with_max_informational_responses(v) = v, "Max `1xx` informational responses per stream.";
     initial_window_size: u32 = DEFAULT_INITIAL_WINDOW_SIZE, with_initial_window_size(v) = if v > MAX_WINDOW_SIZE { MAX_WINDOW_SIZE } else { v }, "Initial stream flow-control window size (`0..=2^31 - 1`).";
-    initial_connection_window_size: u32 = DEFAULT_INITIAL_WINDOW_SIZE, with_initial_connection_window_size(v) = match v { ..DEFAULT_INITIAL_WINDOW_SIZE => DEFAULT_INITIAL_WINDOW_SIZE, MAX_WINDOW_SIZE.. => MAX_WINDOW_SIZE, v => v }, "Initial connection receive flow-control window size (`65_535..=2^31 - 1`).";
+    initial_connection_window_size: u32 = DEFAULT_INITIAL_WINDOW_SIZE, with_initial_connection_window_size(v) = match v { ..DEFAULT_INITIAL_WINDOW_SIZE => DEFAULT_INITIAL_WINDOW_SIZE, MAX_WINDOW_SIZE.. => MAX_WINDOW_SIZE, v => v },
+        "Initial connection receive flow-control window size (`65_535..=2^31 - 1`).";
     window_update_threshold: u32 = 0, with_window_update_threshold(v) = if v > MAX_WINDOW_SIZE { MAX_WINDOW_SIZE } else { v }, "Min accumulated released bytes before `release_capacity` emits a coalesced `WINDOW_UPDATE`.";
     header_table_size: usize = DEFAULT_HEADER_TABLE_SIZE, with_header_table_size(v) = v, "HPACK `SETTINGS_HEADER_TABLE_SIZE` upper bound.";
     encoder_header_table_size: Option<usize> = None, with_encoder_header_table_size(v) = v, "Optional separate HPACK encoder dynamic table cap (`None` defaults to `header_table_size`).";
@@ -240,7 +241,11 @@ doc_struct_enum! {
         Data => "Validated `DATA` frame payload." { stream_id: u32 => "Stream ID.", data: &'a [u8] => "Unpadded payload slice.", end_stream: bool => "`END_STREAM` flag.", }
         Capsule => "Decoded RFC 9297 HTTP Capsule received on an Extended CONNECT stream." { stream_id: u32 => "Extended CONNECT stream ID.", capsule: Capsule<'a> => "Decoded capsule.", }
         ContinuationPending => "`HEADERS`/`CONTINUATION` without `END_HEADERS` buffered." { stream_id: u32 => "Stream ID awaiting `CONTINUATION`.", }
-        PushPromise => "Validated RFC 9113 §8.4 `PUSH_PROMISE` request head (spans in [`H2Connection::header_scratch`]); delivered on clients when `enable_push` is enabled." { stream_id: u32 => "Associated client-initiated request stream ID.", promised_stream_id: u32 => "Promised server-initiated even stream ID.", head: H2RequestHead => "Validated promised request head metadata.", }
+        PushPromise => "Validated RFC 9113 §8.4 `PUSH_PROMISE` request head (spans in [`H2Connection::header_scratch`]); delivered on clients when `enable_push` is enabled." {
+            stream_id: u32 => "Associated client-initiated request stream ID.",
+            promised_stream_id: u32 => "Promised server-initiated even stream ID.",
+            head: H2RequestHead => "Validated promised request head metadata.",
+        }
         PushPromiseCancelled => "Pre-ACK `PUSH_PROMISE` decoded to keep HPACK synchronized; caller should emit `RST_STREAM(CANCEL)` for `promised_stream_id`." { stream_id: u32 => "Associated request stream ID.", promised_stream_id: u32 => "Promised server stream ID to cancel.", }
         ExtensionFrame => "Received registered HTTP/2 extension frame." { frame_type: u8 => "Raw extension frame type identifier.", flags: u8 => "Raw 8-bit frame flags.", stream_id: u32 => "Stream ID (`0` for connection-level).", payload: &'a [u8] => "Zero-copy frame payload slice.", }
         Ignored => "Unknown or grace-window frame ignored per RFC 9113." { frame_type: FrameType => "Frame type.", stream_id: u32 => "Stream ID.", }
@@ -1396,7 +1401,8 @@ impl H2Connection {
         #[inline] const last_data_flow_len(&self) -> u32 => self.last_data_flow_len, "Returns the total flow-controlled byte length (including padding) of the most recent `DATA` frame.";
         #[inline] const last_consumed_frame_len(&self) -> usize => self.last_consumed_frame_len as usize, "Returns the wire byte length of the frame processed by the most recent [`Self::feed_frame`] call.";
         #[inline] const rst_stream_count(&self) -> u32 => self.rst_stream_count, "Returns the total number of `RST_STREAM` frames and peer-induced stream errors observed.";
-        #[inline] const last_stream_error(&self) -> Option<StreamErrorContext> => match self.last_stream_error { Some((stream_id, error)) => Some(StreamErrorContext { stream_id, error_code: error.error_code(), error }), None => None }, "Returns the [`StreamErrorContext`] of the most recent stream-level error, if any.";
+        #[inline] const last_stream_error(&self) -> Option<StreamErrorContext> => match self.last_stream_error { Some((stream_id, error)) => Some(StreamErrorContext { stream_id, error_code: error.error_code(), error }), None => None },
+            "Returns the [`StreamErrorContext`] of the most recent stream-level error, if any.";
         #[inline] pending_settings_acks(&self) -> u32 => self.cold.as_ref().map_or(0, |c| c.pending_local_settings.len() as u32), "Returns the number of unacknowledged local `SETTINGS` frames in flight.";
         #[inline] const local_enable_push(&self) -> bool => self.config.enable_push, "Returns whether RFC 9113 §8.4 HTTP/2 Server Push is enabled locally.";
         #[inline] const local_enable_connect_protocol(&self) -> bool => self.config.enable_connect_protocol, "Returns whether RFC 8441 `SETTINGS_ENABLE_CONNECT_PROTOCOL` is enabled locally.";
@@ -1414,12 +1420,16 @@ impl H2Connection {
         #[inline] available_send_window(&self, stream_id: u32) -> Option<usize> => self.streams.get(stream_id).map(|e| (self.conn_send_window as i64).min(self.effective_stream_send_window(e)).max(0) as usize), "Returns the minimum of connection and stream send windows for active `stream_id`.";
         stream_state(&self, stream_id: u32) -> StreamState => self.streams.get(stream_id).map_or_else(|| if self.is_known_closed(stream_id) { StreamState::Closed } else { StreamState::Idle }, |e| e.state), "Returns the current [`StreamState`] of `stream_id`.";
         #[inline] has_stream_overflow(&self) -> bool => self.streams.has_overflow(), "Returns `true` if the internal stream table currently holds a heap-allocated multi-stream overflow buffer.";
-        #[inline] stream_priority(&self, stream_id: u32) -> StreamPriority => self.streams.get(stream_id).map(|e| e.priority()).or_else(|| self.cold.as_ref()?.pending_priorities.get(stream_id as u64).copied()).unwrap_or_default(), "Returns the RFC 9218 [`StreamPriority`] of `stream_id` (active, pending idle, or default).";
+        #[inline] stream_priority(&self, stream_id: u32) -> StreamPriority => self.streams.get(stream_id).map(|e| e.priority()).or_else(|| self.cold.as_ref()?.pending_priorities.get(stream_id as u64).copied()).unwrap_or_default(),
+            "Returns the RFC 9218 [`StreamPriority`] of `stream_id` (active, pending idle, or default).";
         #[inline] is_stream_data_ready(&self, stream_id: u32) -> bool => self.streams.get(stream_id).is_some_and(StreamEntry::is_data_ready), "Returns `true` if `stream_id` is active and marked data-ready.";
         #[inline] active_streams(&self) -> ActiveStreams<'_> => ActiveStreams { streams: &self.streams, cur: self.streams.active_head(), remaining: self.streams.len() }, "Returns a zero-allocation iterator over all currently active `(stream_id, StreamState)` pairs.";
         #[inline] goaway_aborted_streams(&self) -> &[u32] => self.cold.as_deref().map_or(&[], |c| c.goaway_aborted_streams.as_slice()), "Returns local stream IDs aborted by peer `GOAWAY(last_stream_id)` that have not yet been cleared or taken.";
-        #[inline] remote_extension_setting(&self, id: u16) -> Option<u32> => self.cold.as_deref().and_then(|c| c.ext.as_deref()).and_then(|e| e.remote_ext_settings.get(id as u64).copied()), "Returns the most recent value of a peer-advertised extension `SETTINGS` parameter (`SettingId::Unknown(id)`), if stored (capped at 32 distinct IDs).";
-        #[inline] remote_extension_settings(&self) -> RemoteExtensionSettings<'_> => match self.cold.as_deref().and_then(|c| c.ext.as_deref()) { Some(e) => RemoteExtensionSettings { ids: e.remote_ext_setting_ids.iter(), map: Some(&e.remote_ext_settings) }, None => RemoteExtensionSettings { ids: [].iter(), map: None } }, "Returns a zero-allocation iterator over stored peer extension `(id, value)` `SETTINGS` parameters.";
+        #[inline] remote_extension_setting(&self, id: u16) -> Option<u32> => self.cold.as_deref().and_then(|c| c.ext.as_deref()).and_then(|e| e.remote_ext_settings.get(id as u64).copied()),
+            "Returns the most recent value of a peer-advertised extension `SETTINGS` parameter (`SettingId::Unknown(id)`), if stored (capped at 32 distinct IDs).";
+        #[inline] remote_extension_settings(&self) -> RemoteExtensionSettings<'_> =>
+            match self.cold.as_deref().and_then(|c| c.ext.as_deref()) { Some(e) => RemoteExtensionSettings { ids: e.remote_ext_setting_ids.iter(), map: Some(&e.remote_ext_settings) }, None => RemoteExtensionSettings { ids: [].iter(), map: None } },
+            "Returns a zero-allocation iterator over stored peer extension `(id, value)` `SETTINGS` parameters.";
         #[inline] is_extended_connect_stream(&self, stream_id: u32) -> bool => self.streams.get(stream_id).is_some_and(StreamEntry::is_ext_connect), "Returns `true` if `stream_id` is an active RFC 8441 Extended CONNECT stream.";
         #[inline] capsule_buffered_bytes(&self) -> usize => self.cold.as_deref().and_then(|c| c.capsules.as_deref()).map_or(0, |cap| cap.capsule_buffered_bytes), "Returns total partial RFC 9297 capsule bytes currently buffered across all Extended CONNECT streams.";
     }
@@ -1801,7 +1811,9 @@ impl H2Connection {
         let written = conn.finish_client_h2c_upgrade(method, out)?;
         Ok((conn, written))
     }
-    /// Completes a client-side cleartext HTTP/1.1 `Upgrade: h2c` handshake after receiving `101 Switching Protocols` (RFC 7540 §3.2): atomically writes the 24-byte client connection preface and initial local `SETTINGS` into `out`, seeds stream 1 as [`StreamState::HalfClosedLocal`], and advances the next client stream ID to `3`.
+    /// Completes a client-side cleartext HTTP/1.1 `Upgrade: h2c` handshake after receiving `101 Switching Protocols` (RFC
+    /// 7540 §3.2): atomically writes the 24-byte client connection preface and initial local `SETTINGS` into `out`, seeds
+    /// stream 1 as [`StreamState::HalfClosedLocal`], and advances the next client stream ID to `3`.
     #[inline(always)]
     pub fn from_client_h2c_upgrade(config: H2Config, out: &mut (impl ByteSink + ?Sized)) -> Result<(Self, usize), H2Error> {
         Self::from_client_h2c_upgrade_inner(config, RequestMethod::Other, None, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
@@ -1838,7 +1850,9 @@ impl H2Connection {
     pub fn from_client_h2c_upgrade_into(&mut self, config: H2Config, method: RequestMethod, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
         self.reset_client_h2c_upgrade_into(config, method, None, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out)).map(|(_, w)| w)
     }
-    /// Validates a raw HTTP/1.1 `101 Switching Protocols` server response (`Connection: Upgrade`, `Upgrade: h2c`, rejecting `Connection: close`) and completes the client-side cleartext `h2c` upgrade into an existing pooled [`H2Connection`], returning `(response_bytes_consumed, preface_and_settings_bytes_written)`.
+    /// Validates a raw HTTP/1.1 `101 Switching Protocols` server response (`Connection: Upgrade`, `Upgrade: h2c`, rejecting
+    /// `Connection: close`) and completes the client-side cleartext `h2c` upgrade into an existing pooled [`H2Connection`],
+    /// returning `(response_bytes_consumed, preface_and_settings_bytes_written)`.
     #[inline(always)]
     pub fn from_client_h2c_upgrade_response_into(&mut self, config: H2Config, method: RequestMethod, raw_response: &[u8], out: &mut (impl ByteSink + ?Sized)) -> Result<(usize, usize), H2Error> {
         self.reset_client_h2c_upgrade_into(config, method, Some(raw_response), &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))

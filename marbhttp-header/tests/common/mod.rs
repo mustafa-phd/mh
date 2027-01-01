@@ -10,3 +10,10 @@ pub fn enc_ok<const N: usize, E: core::fmt::Debug>(f: impl FnOnce(&mut marbhttp_
     assert_eq!(res.unwrap(), out.len());
     out
 }
+
+pub fn hash_of<T: core::hash::Hash>(v: &T) -> u64 {
+    use core::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    v.hash(&mut h);
+    h.finish()
+}

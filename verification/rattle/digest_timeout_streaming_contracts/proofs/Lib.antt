@@ -11,6 +11,7 @@ from Rattle.digest_timeout_streaming_contracts.crate.needs use
     find_line_feed_slice-returns-clause-stop_or_end-goal
 from Rattle.digest_timeout_streaming_contracts.specs use bytes_eq_spec, find_lf_go
 from RattleGenerated.Prelude use List, Some, drop, false, length, ℕ, ◌<◌, ◌≡◌, ◌≢◌
+from native.Bits use bit_laws, digit_laws
 from native.List use elements, get_elem?, lengths
 
 pub find_lf_step_hit :
@@ -50,7 +51,7 @@ bytes_eq_step_ne xs ys i x y hlt1 hlt2 hg1 hg2 hne =
   grind (drop_next xs i x hg1, drop_next ys i y hg2, hne)
 
 pub ruleset default_tactic = (
-    auto, with_elements, with_lists, elements, lengths, at_bound, drop_next, has_some,
+    auto, with_elements, with_lists, bit_laws, digit_laws, elements, lengths, at_bound, drop_next, has_some,
     find_lf_step_hit, find_lf_step_miss, bytes_eq_step_eq, bytes_eq_step_ne
 )
 

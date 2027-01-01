@@ -769,13 +769,13 @@ impl<const N: usize> ByteSink for StageSink<'_, N> {
     }
 }
 #[inline(never)]
-pub(crate) fn write_percent_encoded_from<const REJECT_CTL: bool, E: From<SinkOverflow>>(input: &[u8], start: usize, out: &mut dyn ByteSink, safe_table: &[u8; 256], safe_mask: u8, ctl_err: E) -> Result<(), E> {
+pub(crate) fn write_percent_encoded_from<const REJECT_CTL: bool, E: From<SinkOverflow>>(input: &[u8], start: usize, out: &mut dyn ByteSink, is_safe: fn(u8) -> bool, ctl_err: E) -> Result<(), E> {
     let (len, mut run, mut i) = (input.len(), 0usize, start);
     let mut enc_buf = [0u8; 48];
     while i < len {
         while i + 8 <= len {
             let w = crate::read_le_u64(input, i);
-            let ok = crate::_swar::word_has_mask(w, b'_') | crate::_swar::word_has_mask(w, b'.');
+            let ok = crate::_swar::word_has_mask(w, b'_') | crate::_swar::word_has_mask(w, b'.') | crate::_swar::word_has_mask(w, b'-') | crate::_swar::word_has_mask(w, b'~');
             if (crate::swar_bad_alnum8(w) & !ok) != 0 {
                 break;
             }
@@ -788,7 +788,7 @@ pub(crate) fn write_percent_encoded_from<const REJECT_CTL: bool, E: From<SinkOve
         if REJECT_CTL && (b < 0x20 || b == 0x7F) {
             return Err(ctl_err);
         }
-        if (safe_table[b as usize] & safe_mask) != 0 {
+        if is_safe(b) {
             i += 1;
             continue;
         }
@@ -813,7 +813,7 @@ pub(crate) fn write_percent_encoded_from<const REJECT_CTL: bool, E: From<SinkOve
             if REJECT_CTL && (next < 0x20 || next == 0x7F) {
                 return Err(ctl_err);
             }
-            if (safe_table[next as usize] & safe_mask) != 0 {
+            if is_safe(next) {
                 break;
             }
             b = next;

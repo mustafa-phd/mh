@@ -1,22 +1,17 @@
 use crate::common;
-use crate::hash_util;
-#[cfg(feature = "std")]
-use crate::io_err;
-#[cfg(feature = "std")]
-use crate::scripted_reader;
 
+use crate::common::assert_hash_eq;
 #[cfg(feature = "std")]
-use crate::io_err::read_to_vec;
+use crate::common::io::assert_io_err;
 #[cfg(feature = "std")]
-use crate::std_helpers::{bw, mk_br};
+use crate::common::io::read_to_vec;
+#[cfg(feature = "std")]
+use crate::common::io::ScriptedReader;
+#[cfg(feature = "std")]
+use crate::common::io::{bw, mk_br};
 use common::*;
-use hash_util::assert_hash_eq;
-#[cfg(feature = "std")]
-use io_err::assert_io_err;
 use marbhttp_body::*;
 use marbhttp_header_secure::{Header as SpanHeader, ResponseFraming as RF, SecureMetadata, SecureOutcome, SecureResponseOutcome, Span};
-#[cfg(feature = "std")]
-use scripted_reader::ScriptedReader;
 #[cfg(feature = "std")]
 use std::io::{self, BufRead, Cursor, ErrorKind, Read, Write};
 use {BodyError as E, EncodeError as EE, Framing as F, RequestMethod as M};
@@ -736,15 +731,12 @@ fn authoritative_keep_alive_and_resumable_trailers() {
     assert!(v_out == b"0\r\nX-Digest: sha256=abc\r\n\r\n" && rt_vec.next_vectored().unwrap().is_none() && rt_vec.is_finished());
     let trls = [(b"X-One".as_slice(), b"1111".as_slice()), (b"X-Two".as_slice(), b"222222".as_slice())];
     for sink_cap in [1usize, 4, 16, 64] {
-        let (mut enc, mut wire, mut chunk_buf) = (ChunkedEncoder::new(), Vec::new(), [0u8; 32]);
-        let mut cs = SliceSink::new(&mut chunk_buf);
-        enc.write_chunk(b"hello", &mut cs).unwrap();
-        wire.extend_from_slice(cs.as_slice());
-        let (mut rt, mut scratch) = (enc.resumable_trailers(&trls).unwrap(), vec![0u8; sink_cap]);
+        let mut enc = ChunkedEncoder::new();
+        let mut wire = enc_with(32, |s| enc.write_chunk(b"hello", s));
+        let mut rt = enc.resumable_trailers(&trls).unwrap();
         while !rt.is_finished() {
-            let mut s = SliceSink::new(&mut scratch);
-            assert!(rt.step(&mut s).unwrap() > 0);
-            wire.extend_from_slice(s.as_slice());
+            let chunk = enc_with(sink_cap, |s| rt.step(s).inspect(|&n| assert!(n > 0)));
+            wire.extend_from_slice(&chunk);
         }
         eq!(wire.as_slice() => b"5\r\nhello\r\n0\r\nX-One: 1111\r\nX-Two: 222222\r\n\r\n".as_slice(); rt.wire_written() => 33; enc.is_finished() => true; drive_ch(&wire, BodyConfig::new(), 5).unwrap().0 => b"hello".to_vec());
     }
@@ -753,9 +745,10 @@ fn authoritative_keep_alive_and_resumable_trailers() {
 
 #[test]
 fn atomic_resumable_split_trailers_inplace_and_expect100() {
-    let (bad_trls, mut buf) = ([(b"X-Ok".as_slice(), b"good".as_slice()), (b"X-Bad\r\n".as_slice(), b"v".as_slice())], [0u8; 64]);
-    let (mut rt1, mut rt2, mut s) = (ResumableTrailerEncoder::new(&bad_trls), ResumableTrailerEncoder::new(&bad_trls), SliceSink::new(&mut buf));
-    eq!(rt1.step(&mut s) => Err(EE::InvalidTrailerName); s.as_slice().len() => 0; rt1.wire_written() => 0; rt2.next_vectored().map(|_| ()) => Err(EE::InvalidTrailerName); rt2.wire_written() => 0);
+    let bad_trls = [(b"X-Ok".as_slice(), b"good".as_slice()), (b"X-Bad\r\n".as_slice(), b"v".as_slice())];
+    let (mut rt1, mut rt2) = (ResumableTrailerEncoder::new(&bad_trls), ResumableTrailerEncoder::new(&bad_trls));
+    assert_enc_err(64, EE::InvalidTrailerName, |s| rt1.step(s));
+    eq!(rt1.wire_written() => 0; rt2.next_vectored().map(|_| ()) => Err(EE::InvalidTrailerName); rt2.wire_written() => 0);
     let (trl_wire, cfg_line, cfg_tot) = (b"0\r\nX-A: 1234567890\r\nX-B: 1234567890\r\n\r\n", BodyConfig::new().with_max_trailer_line(14), BodyConfig::new().with_max_total_trailer_bytes(30));
     for win in [1usize, 3, 7, 15, usize::MAX] {
         eq!(drive_ch(trl_wire, cfg_line, win) => Err(E::MalformedTrailer); drive_ch(trl_wire, cfg_tot, win) => Err(E::MalformedTrailer));
@@ -779,30 +772,21 @@ fn atomic_resumable_split_trailers_inplace_and_expect100() {
 
 #[cfg(feature = "std")]
 #[test]
-fn body_reader_preserves_trailers_and_take_trailers() {
-    let wire = b"5\r\nhello\r\n0\r\nX-Digest: sha256=abc\r\nServer-Timing: db;dur=5\r\n\r\nGET /next HTTP/1.1\r\n";
-    let mut reader = mk_br::<_, 4096>(ScriptedReader::drip(wire, 7), F::Chunked, BodyConfig::new());
-    assert_eq!(read_to_vec(&mut reader), b"hello");
-    assert_eq!(reader.trailers(), &[(b"X-Digest".to_vec(), b"sha256=abc".to_vec()), (b"Server-Timing".to_vec(), b"db;dur=5".to_vec())]);
-    assert!(reader.take_trailers().len() == 2 && reader.trailers().is_empty() && collect_remaining(reader) == b"GET /next HTTP/1.1\r\n");
-}
-
-#[cfg(feature = "std")]
-#[test]
-fn body_reader_spills_valid_8kib_trailer_line_and_16kib_block_with_default_4k_buf() {
+fn body_reader_trailers_spill_limits_and_take_trailers() {
     let (val1, val2) = (vec![b'a'; 8185], vec![b'b'; 8180]);
-    let wire = [b"3\r\nabc\r\n0\r\nX-Big: ".as_slice(), &val1, b"\r\nX-Two: ", &val2, b"\r\n\r\nNEXT"].concat();
-    let mut reader = mk_br::<_, 4096>(Cursor::new(wire), F::Chunked, BodyConfig::new());
-    assert_eq!((read_to_vec(&mut reader).as_slice(), reader.trailers().len()), (b"abc".as_slice(), 2));
-    assert_eq!((&reader.trailers()[0], &reader.trailers()[1]), (&(b"X-Big".to_vec(), val1), &(b"X-Two".to_vec(), val2)));
-    assert_eq!(collect_remaining(reader), b"NEXT");
-}
-
-#[cfg(feature = "std")]
-#[test]
-fn body_reader_rejects_trailer_line_over_policy_limit() {
-    let wire = [b"0\r\nX-Big: ".as_slice(), &vec![b'z'; 8186], b"\r\n\r\n"].concat();
-    let mut reader = mk_br::<_, 4096>(Cursor::new(wire), F::Chunked, BodyConfig::new());
+    let spill_wire = [b"3\r\nabc\r\n0\r\nX-Big: ".as_slice(), &val1, b"\r\nX-Two: ", &val2, b"\r\n\r\nNEXT"].concat();
+    for_cases!(
+        |wire: &[u8], step: usize, exp_body: &[u8], exp_trls: &[(Vec<u8>, Vec<u8>)], exp_rem: &[u8]| {
+            let mut reader = mk_br::<_, 4096>(ScriptedReader::drip(wire, step), F::Chunked, BodyConfig::new());
+            assert_eq!((read_to_vec(&mut reader).as_slice(), reader.trailers()), (exp_body, exp_trls));
+            assert!(reader.take_trailers().len() == exp_trls.len() && reader.trailers().is_empty() && collect_remaining(reader) == exp_rem);
+        };
+        b"5\r\nhello\r\n0\r\nX-Digest: sha256=abc\r\nServer-Timing: db;dur=5\r\n\r\nGET /next HTTP/1.1\r\n", 7, b"hello",
+            &[(b"X-Digest".to_vec(), b"sha256=abc".to_vec()), (b"Server-Timing".to_vec(), b"db;dur=5".to_vec())], b"GET /next HTTP/1.1\r\n";
+        &spill_wire, spill_wire.len(), b"abc", &[(b"X-Big".to_vec(), val1.clone()), (b"X-Two".to_vec(), val2.clone())], b"NEXT";
+    );
+    let over_wire = [b"0\r\nX-Big: ".as_slice(), &vec![b'z'; 8186], b"\r\n\r\n"].concat();
+    let mut reader = mk_br::<_, 4096>(Cursor::new(over_wire), F::Chunked, BodyConfig::new());
     assert_io_err(&reader.read_to_end(&mut Vec::new()).unwrap_err(), ErrorKind::InvalidData, &E::MalformedTrailer);
 }
 
@@ -944,7 +928,7 @@ fn body_reader_chunked_cl_close_delimited_pipelining_and_tiny_reads() {
 #[cfg(feature = "std")]
 #[test]
 fn body_writer_chunked_cl_short_writes_and_trailers() {
-    let mut w = bw(crate::short_writer::ShortWriter::new(3), F::Chunked);
+    let mut w = bw(crate::common::io::ShortWriter::new(3), F::Chunked);
     w.write_all(b"hello").unwrap();
     w.write_all(b" world").unwrap();
     w.flush().unwrap();
@@ -1072,9 +1056,9 @@ mod chunked_long_hex_overhead_and_short_trailer_guards {
 
     #[test]
     fn core_framing_encoding_and_policy_api_coverage() {
-        let (mut end_buf, mut tiny_end) = ([0u8; 8], [0u8; 4]);
-        let mut end_sink = SliceSink::new(&mut end_buf);
-        assert_eq!((encode_chunk_end(&mut end_sink), end_sink.as_slice(), encode_chunk_end(&mut SliceSink::new(&mut tiny_end))), (Ok(5), b"0\r\n\r\n".as_slice(), Err(EE::SinkOverflow)));
+        let (r_end, out_end) = with_sink::<8, _>(|s| encode_chunk_end(s));
+        assert_eq!((r_end, out_end.as_slice()), (Ok(5), b"0\r\n\r\n".as_slice()));
+        assert_enc_err(4, EE::SinkOverflow, |s| encode_chunk_end(s));
         let (mut vf, mut full_vf) = (VectoredChunk::new_final(b"hello"), [0u8; 15]);
         assert!(vf.is_final() && vf.wire_len() == 15 && vf.write_into(&mut full_vf) == Some(15) && &full_vf == b"5\r\nhello\r\n0\r\n\r\n");
         vf.advance(5);
@@ -1082,11 +1066,11 @@ mod chunked_long_hex_overhead_and_short_trailer_guards {
         vf.advance(10);
         assert!(vf.is_empty());
         let trailers = [(b"X-T".as_slice(), b"val".as_slice())];
-        let (mut vt, mut collected, mut part_buf) = (ResumableTrailerEncoder::new(&trailers).next_vectored().unwrap().unwrap(), Vec::new(), [0u8; 4]);
+        let (mut vt, mut collected) = (ResumableTrailerEncoder::new(&trailers).next_vectored().unwrap().unwrap(), Vec::new());
         while !vt.is_empty() {
-            let mut ps = SliceSink::new(&mut part_buf);
-            assert!(vt.write_partial(&mut ps) > 0);
-            collected.extend_from_slice(ps.as_slice());
+            let (n, part) = with_sink::<4, _>(|ps| vt.write_partial(ps));
+            assert!(n > 0);
+            collected.extend_from_slice(&part);
         }
         assert_eq!(collected, b"0\r\nX-T: val\r\n\r\n");
         let mut ip_buf = *b"3\r\nabc\r\n0\r\nX-R: 1\r\n\r\n";
@@ -1103,14 +1087,14 @@ mod chunked_long_hex_overhead_and_short_trailer_guards {
                 (!self.0).then_some(()).ok_or(EE::ForbiddenTrailer)
             }
         }
-        let mut ebuf = [0u8; 64];
         let mut enc_resp = BodyEncoder::for_response_with_policy(1, 200, M::Other, None, DenyAllPolicy(true)).unwrap();
-        assert_eq!((enc_resp.framing(), enc_resp.finish_with_trailers([(b"X-A".as_slice(), b"1".as_slice())], &mut SliceSink::new(&mut ebuf))), (F::Chunked, Err(EE::ForbiddenTrailer)));
+        assert_eq!(enc_resp.framing(), F::Chunked);
+        assert_enc_err(64, EE::ForbiddenTrailer, |s| enc_resp.finish_with_trailers([(b"X-A".as_slice(), b"1".as_slice())], s));
         let mut enc_req = BodyEncoder::for_request_with_policy(1, None, true, DenyAllPolicy(false)).unwrap();
-        assert_eq!((enc_req.framing(), enc_req.finish_with_trailers([(b"X-A".as_slice(), b"1".as_slice())], &mut SliceSink::new(&mut ebuf))), (F::Chunked, Ok(13)));
+        assert_eq!((enc_req.framing(), with_sink::<64, _>(|s| enc_req.finish_with_trailers([(b"X-A".as_slice(), b"1".as_slice())], s)).0), (F::Chunked, Ok(13)));
         let mut ce = ChunkedEncoder::with_policy(DenyAllPolicy(true));
-        assert_eq!(ce.finish_with_trailers([(b"X-A".as_slice(), b"1".as_slice())], &mut SliceSink::new(&mut ebuf)), Err(EE::ForbiddenTrailer));
-        assert_eq!(ce.set_policy(DenyAllPolicy(false)).finish_with_trailers([(b"X-A".as_slice(), b"1".as_slice())], &mut SliceSink::new(&mut ebuf)), Ok(13));
+        assert_enc_err(64, EE::ForbiddenTrailer, |s| ce.finish_with_trailers([(b"X-A".as_slice(), b"1".as_slice())], s));
+        assert_eq!(with_sink::<64, _>(|s| ce.set_policy(DenyAllPolicy(false)).finish_with_trailers([(b"X-A".as_slice(), b"1".as_slice())], s)).0, Ok(13));
         let cfg = BodyConfig::new().with_max_body(16);
         assert_eq!((decode_cl_with_policy(b"hello!", 5, &cfg), decode_cl_with_policy(b"hi", 5, &cfg), decode_cl_with_policy(b"x", 17, &cfg)), (Ok(b"hello".as_slice()), Err(E::Incomplete), Err(E::BodyTooLarge)));
         let (mut body_out, mut trl_out, w) = (Vec::new(), Vec::new(), b"2\r\nhi\r\n0\r\nX-P: ok\r\n\r\n");
@@ -1179,10 +1163,10 @@ fn body_decoder_fixed_eof_drain_and_long_hdr_guard_regressions() {
         assert_eq!(TrailerIter::new(dec.trailers, cfg).collect::<Result<Vec<_>, _>>().unwrap(), vec![Trailer { name: name.as_slice(), value: b"1" }]);
     }
     assert_eq!(decode_chunked_with_trailers(b"0\r\nX-VeryLongNameNoC\r\nA: b\r\n\r\n", &cfg, |_| {}), Err(E::MalformedTrailer));
-    let (mut ce, mut be, mut out) = (ChunkedEncoder::new(), BodyEncoder::new(F::ContentLength(3)), [0u8; 16]);
+    let (mut ce, mut be) = (ChunkedEncoder::new(), BodyEncoder::new(F::ContentLength(3)));
     let (_a, _c): (&(), &()) = (ce.policy_ref(), be.policy_ref());
     let (_b, _d): (&mut (), &mut ()) = (ce.policy_mut(), be.policy_mut());
-    assert_eq!((be.write(b"abc", &mut SliceSink::new(&mut out)), be.finish(&mut SliceSink::new(&mut out))), (Ok(3), Ok(0)));
+    assert_eq!((with_sink::<16, _>(|s| be.write(b"abc", s)).0, with_sink::<16, _>(|s| be.finish(s)).0), (Ok(3), Ok(0)));
     be.reset(F::Chunked);
     assert!(!be.is_finished() && be.framing() == F::Chunked);
 }

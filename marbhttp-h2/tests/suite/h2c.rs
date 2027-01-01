@@ -11,7 +11,7 @@ use marbhttp_h2::{
 use marbhttp_header_secure::{SecureConfig, SecureError};
 
 fn cfg_sec(sec: SecureConfig) -> H2Config {
-    H2Config::new().with_header_security(sec)
+    super::common::h2_cfg().with_header_security(sec)
 }
 
 #[test]
@@ -48,7 +48,7 @@ fn h2c_head_method_and_local_settings_ack_state() {
     srv.send_response(1, &[(b":status", b"200"), (b"content-length", b"4096")], true, &mut out).unwrap();
     assert_eq!((consumed, head.request_method(srv.header_scratch()), srv.stream_state(1)), (head_upg.len(), RequestMethod::Head, StreamState::Closed));
 
-    let (mut sender, mut peer, mut f1, mut f2, mut f3, ack) = (H2Connection::new(H2Config::new().with_initial_window_size(65_535)), cli(), Vec::new(), Vec::new(), Vec::new(), set_ack_f());
+    let (mut sender, mut peer, mut f1, mut f2, mut f3, ack) = (super::common::srv_cfg(super::common::h2_cfg().with_initial_window_size(65_535)), cli(), Vec::new(), Vec::new(), Vec::new(), set_ack_f());
     sender.send_local_settings(&mut f1).unwrap();
     sender.send_settings(&[Setting { id: SettingId::InitialWindowSize, value: 131_072 }], &mut f2).unwrap();
     assert_eq!((sender.send_local_settings(&mut f3).unwrap(), parse_frame(&f3, 16_384).unwrap(), sender.pending_settings_acks()), (9, (Frame::Settings { ack: false, payload: &[] }, 9), 3));
@@ -57,7 +57,7 @@ fn h2c_head_method_and_local_settings_ack_state() {
     }
     assert_eq!((sender.pending_settings_acks(), peer.remote_initial_window_size(), sender.config().initial_window_size), (0, 131_072, 131_072));
 
-    let mut timed = H2Connection::new(H2Config::new().with_settings_ack_timeout_us(5_000));
+    let mut timed = super::common::srv_cfg(super::common::h2_cfg().with_settings_ack_timeout_us(5_000));
     timed.record_activity(2_000);
     assert_eq!(timed.next_timeout_us(), None);
     out.clear();
@@ -69,7 +69,8 @@ fn h2c_head_method_and_local_settings_ack_state() {
     timed.send_settings(&[Setting { id: SettingId::MaxConcurrentStreams, value: 64 }], &mut out).unwrap();
     assert_eq!((timed.next_timeout_us(), timed.poll_timers(7_000, &mut out)), (Some(7_000), Err(H2Error::SettingsTimeout)));
 
-    let mut bdp = H2Connection::new(H2Config::new().with_initial_connection_window_size(1_048_576).with_initial_window_size(65_535).with_bdp_auto_tune_stream_window(true).with_settings_ack_timeout_us(5_000));
+    let mut bdp =
+        super::common::srv_cfg(super::common::h2_cfg().with_initial_connection_window_size(1_048_576).with_initial_window_size(65_535).with_bdp_auto_tune_stream_window(true).with_settings_ack_timeout_us(5_000));
     bdp.feed_frame(&hdr_f(1, false, true, &enc_headers(&post4(b"bdp.example", b"/upload"), 0))).unwrap();
     out.clear();
     bdp.send_bdp_ping(10_000, *b"BDPPROBE", &mut out).unwrap();
@@ -137,8 +138,8 @@ fn h2c_root_target_header_list_size_and_field_limits() {
     let (base_req, del_req, req_one_extra, req_te) =
         (root_req("GET", "a.b", "AAMAAABk", ""), root_req("DELETE", "a.b", "AAMAAABk", ""), root_req("GET", "a.b", "AAMAAABk", "X-One: 1\r\n"), root_req("GET", "a.b", "AAMAAABk", "TE: trailers\r\n"));
     for (req, exact_size) in [(&base_req[..], 168usize), (&del_req[..], 171), (&req_one_extra[..], 206), (&req_te[..], 210)] {
-        assert!(H2Connection::from_h2c_upgrade(H2Config::new().with_max_header_list_size(exact_size), req).is_ok());
-        assert_eq!(upg_err(H2Config::new().with_max_header_list_size(exact_size - 1), req), H2Error::HeaderListTooLarge);
+        assert!(H2Connection::from_h2c_upgrade(super::common::h2_cfg().with_max_header_list_size(exact_size), req).is_ok());
+        assert_eq!(upg_err(super::common::h2_cfg().with_max_header_list_size(exact_size - 1), req), H2Error::HeaderListTooLarge);
     }
 
     for method in ["GET", "DELETE"] {
@@ -203,9 +204,9 @@ fn h2c_root_target_method_preservation_and_role_gating() {
 
     let valid_req = root_req("GET", "api.example.test", "AAMAAABk", "");
     for (cfg, exp) in [
-        (H2Config::new().with_allow_h2c_upgrade(false), H2Error::H2cUpgradeDisabled),
-        (H2Config::new().with_role(H2Role::Client), H2Error::ProtocolError),
-        (H2Config::new().with_max_concurrent_streams(0), H2Error::MaxConcurrentStreamsExceeded),
+        (super::common::h2_cfg().with_allow_h2c_upgrade(false), H2Error::H2cUpgradeDisabled),
+        (super::common::h2_cfg().with_role(H2Role::Client), H2Error::ProtocolError),
+        (super::common::h2_cfg().with_max_concurrent_streams(0), H2Error::MaxConcurrentStreamsExceeded),
     ] {
         assert_eq!(upg_err(cfg, &valid_req), exp);
     }
@@ -262,16 +263,16 @@ fn h2c_cleartext_scheme_spoofing_rejected_and_prevalidation() {
 
 #[test]
 fn h2c_upgrade_into_reuses_connection_cleans_on_error_and_handles_hops_and_spill() {
-    let mut conn = H2Connection::new(H2Config::new());
+    let mut conn = super::common::srv();
     let ext_settings = encode_settings_b64(&[(SettingId::MaxConcurrentStreams.as_u16(), 42), (0xF001, 77)]);
     let req1 = root_req("GET", "one.example", &ext_settings, "Priority: u=1, i\r\nX-First: alpha\r\n");
-    let (h1, n1) = conn.from_h2c_upgrade_into(H2Config::new(), &req1).unwrap();
+    let (h1, n1) = conn.from_h2c_upgrade_into(super::common::h2_cfg(), &req1).unwrap();
     assert_eq!((n1, h1.authority(conn.header_scratch()), h1.path(conn.header_scratch())), (req1.len(), Some(b"one.example".as_slice()), Some(b"/".as_slice())));
     assert_eq!((conn.active_stream_count(), conn.last_remote_stream_id(), conn.next_writable_stream()), (1, 1, Some(1)));
     assert_eq!((conn.remote_max_concurrent_streams(), conn.remote_extension_setting(0xF001), conn.stream_priority(1)), (Some(42), Some(77), StreamPriority::new(1, true)));
 
     let req2 = upg_req("HEAD", "/v2/status", "two.example", "AAMAAABk", "X-Second: beta\r\n");
-    let (h2, n2) = conn.from_h2c_upgrade_into(H2Config::new(), &req2).unwrap();
+    let (h2, n2) = conn.from_h2c_upgrade_into(super::common::h2_cfg(), &req2).unwrap();
     assert_eq!(
         (n2, h2.method(conn.header_scratch()), h2.authority(conn.header_scratch()), h2.path(conn.header_scratch())),
         (req2.len(), b"HEAD".as_slice(), Some(b"two.example".as_slice()), Some(b"/v2/status".as_slice()))
@@ -282,36 +283,36 @@ fn h2c_upgrade_into_reuses_connection_cleans_on_error_and_handles_hops_and_spill
     let spoof = upg_req("GET", "https://spoof.example/", "spoof.example", "AAMAAABk", "");
     let bad_set = root_req("GET", "bad.example", "!!!bad!!!", "X-Leak: should-clear\r\n");
     for (cfg, bad_req, expected) in [
-        (H2Config::new().with_allow_h2c_upgrade(false), req2.as_slice(), H2Error::H2cUpgradeDisabled),
-        (H2Config::new().with_role(H2Role::Client), req2.as_slice(), H2Error::ProtocolError),
-        (H2Config::new().with_max_concurrent_streams(0), req2.as_slice(), H2Error::MaxConcurrentStreamsExceeded),
-        (H2Config::new(), spoof.as_slice(), H2Error::InvalidH2cUpgrade),
-        (H2Config::new(), bad_set.as_slice(), H2Error::InvalidH2cUpgrade),
+        (super::common::h2_cfg().with_allow_h2c_upgrade(false), req2.as_slice(), H2Error::H2cUpgradeDisabled),
+        (super::common::h2_cfg().with_role(H2Role::Client), req2.as_slice(), H2Error::ProtocolError),
+        (super::common::h2_cfg().with_max_concurrent_streams(0), req2.as_slice(), H2Error::MaxConcurrentStreamsExceeded),
+        (super::common::h2_cfg(), spoof.as_slice(), H2Error::InvalidH2cUpgrade),
+        (super::common::h2_cfg(), bad_set.as_slice(), H2Error::InvalidH2cUpgrade),
     ] {
-        assert!(conn.from_h2c_upgrade_into(H2Config::new(), &req1).is_ok());
+        assert!(conn.from_h2c_upgrade_into(super::common::h2_cfg(), &req1).is_ok());
         assert_eq!(conn.from_h2c_upgrade_into(cfg, bad_req).unwrap_err(), expected);
         assert_eq!((conn.active_stream_count(), conn.last_remote_stream_id(), conn.header_scratch().len(), conn.next_writable_stream(), conn.remote_extension_setting(0xF001)), (0, 0, 0, None, None));
     }
 
     let hop_req = b"GET /hop HTTP/1.1\r\nHost: hop.example\r\nConnection: Upgrade, HTTP2-Settings, X-Drop, Priority\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\nX-Drop: secret\r\nPriority: u=0, i\r\nTE: trailers\r\nX-Keep: ok\r\n\r\n";
-    let (h_hop, _) = conn.from_h2c_upgrade_into(H2Config::new(), hop_req).unwrap();
+    let (h_hop, _) = conn.from_h2c_upgrade_into(super::common::h2_cfg(), hop_req).unwrap();
     assert_eq!((h_hop.path(conn.header_scratch()), conn.stream_priority(1)), (Some(b"/hop".as_slice()), StreamPriority::DEFAULT));
     assert!(has_no_hdr(conn.header_scratch(), b"x-drop") && has_no_hdr(conn.header_scratch(), b"priority") && has_hdr(conn.header_scratch(), b"te", b"trailers") && has_hdr(conn.header_scratch(), b"x-keep", b"ok"));
 
     let big_extra: String = (0..26).map(|i| format!("X-Spill-{i:02}: {i:024}\r\n")).collect();
     let spill_req = root_req("GET", "spill.example", "AAMAAABk", &big_extra);
     let (c_new, h_new, n_new) = upg_ok_def(&spill_req);
-    let (h_into, n_into) = conn.from_h2c_upgrade_into(H2Config::new(), &spill_req).unwrap();
+    let (h_into, n_into) = conn.from_h2c_upgrade_into(super::common::h2_cfg(), &spill_req).unwrap();
     assert_eq!((n_new, n_into, h_new.header_count, h_into.header_count), (spill_req.len(), spill_req.len(), 30, 30));
     assert_eq!(c_new.header_scratch().iter().collect::<Vec<_>>(), conn.header_scratch().iter().collect::<Vec<_>>());
 
-    let (h_after, _) = conn.from_h2c_upgrade_into(H2Config::new(), &req2).unwrap();
+    let (h_after, _) = conn.from_h2c_upgrade_into(super::common::h2_cfg(), &req2).unwrap();
     assert_eq!((h_after.header_count, h_after.path(conn.header_scratch())), (5, Some(b"/v2/status".as_slice())));
 }
 
 #[test]
 fn h2c_upgrade_into_preserves_explicit_hash_seed() {
-    let cfg = H2Config::new().with_max_connection_age_us(10_000_000).with_max_connection_age_jitter_pct(25);
+    let cfg = super::common::h2_cfg().with_max_connection_age_us(10_000_000).with_max_connection_age_jitter_pct(25);
     let req = root_req("GET", "seed.example", "AAMAAABk", "");
     let bad_req = upg_req("GET", "https://bad.example/", "bad.example", "AAMAAABk", "");
 
@@ -352,8 +353,8 @@ fn h2c_upgrade_spill_with_many_connection_hop_tokens_and_seeded_filter() {
     assert!(raw.len() > 512);
 
     let (c1, h1, n1) = upg_ok_def(raw.as_bytes());
-    let mut c2 = H2Connection::with_seed(H2Config::new(), 0x5555_AAAA_1111_2222);
-    let (h2, n2) = c2.from_h2c_upgrade_into(H2Config::new(), raw.as_bytes()).unwrap();
+    let mut c2 = H2Connection::with_seed(super::common::h2_cfg(), 0x5555_AAAA_1111_2222);
+    let (h2, n2) = c2.from_h2c_upgrade_into(super::common::h2_cfg(), raw.as_bytes()).unwrap();
     assert_eq!((n1, n2, h1.header_count, h2.header_count), (raw.len(), raw.len(), 26, 26));
     assert_eq!(c1.header_scratch().iter().collect::<Vec<_>>(), c2.header_scratch().iter().collect::<Vec<_>>());
     assert_eq!((c1.stream_priority(1), c2.stream_priority(1)), (StreamPriority::new(2, true), StreamPriority::new(2, true)));
@@ -396,7 +397,7 @@ fn h2c_client_base64url_and_http2_settings_encode_roundtrip_and_rollback() {
 
     assert_sink_too_small(12, |s| encode_http2_settings(&settings[..2], s));
 
-    let cfg = H2Config::new()
+    let cfg = super::common::h2_cfg()
         .with_header_table_size(2048)
         .with_enable_push(false)
         .with_max_concurrent_streams(64)
@@ -417,7 +418,7 @@ fn h2c_client_base64url_and_http2_settings_encode_roundtrip_and_rollback() {
 
 #[test]
 fn h2c_client_upgrade_handshake_stream1_response_and_stream3_followup() {
-    let cli_cfg = H2Config::new().with_header_table_size(2048).with_enable_push(false).with_max_concurrent_streams(64).with_initial_window_size(131_072).with_max_frame_size(32_768);
+    let cli_cfg = super::common::h2_cfg().with_header_table_size(2048).with_enable_push(false).with_max_concurrent_streams(64).with_initial_window_size(131_072).with_max_frame_size(32_768);
     let mut settings_hdr = Vec::new();
     encode_config_http2_settings(&cli_cfg, &mut settings_hdr).unwrap();
 
@@ -471,14 +472,14 @@ fn h2c_client_upgrade_handshake_stream1_response_and_stream3_followup() {
 #[test]
 fn h2c_client_upgrade_errors_and_transactional_sink_rollback() {
     let mut out = Vec::new();
-    for (cfg, exp) in [(H2Config::new().with_allow_h2c_upgrade(false), H2Error::H2cUpgradeDisabled), (H2Config::new().with_max_local_concurrent_streams(0), H2Error::MaxConcurrentStreamsExceeded)] {
+    for (cfg, exp) in [(super::common::h2_cfg().with_allow_h2c_upgrade(false), H2Error::H2cUpgradeDisabled), (super::common::h2_cfg().with_max_local_concurrent_streams(0), H2Error::MaxConcurrentStreamsExceeded)] {
         assert_eq!(H2Connection::from_client_h2c_upgrade(cfg, &mut out).unwrap_err(), exp);
         assert!(out.is_empty());
     }
     for cap in [0usize, 10, CLIENT_PREFACE.len(), CLIENT_PREFACE.len() + 8] {
-        assert_sink_too_small(cap, |s| H2Connection::from_client_h2c_upgrade(H2Config::new(), s).map(|(_, n)| n));
+        assert_sink_too_small(cap, |s| H2Connection::from_client_h2c_upgrade(super::common::h2_cfg(), s).map(|(_, n)| n));
     }
-    let (mut seeded, n) = H2Connection::from_client_h2c_upgrade_with_seed(H2Config::new(), 0x1234_5678_9ABC_DEF0, &mut out).unwrap();
+    let (mut seeded, n) = H2Connection::from_client_h2c_upgrade_with_seed(super::common::h2_cfg(), 0x1234_5678_9ABC_DEF0, &mut out).unwrap();
     assert!(n > CLIENT_PREFACE.len() && seeded.stream_state(1) == StreamState::HalfClosedLocal);
     assert_eq!(seeded.send_request(&[(b":method", b"GET"), (b":scheme", b"http"), (b":authority", b"seed.example"), (b":path", b"/")], true, &mut Vec::new()).unwrap(), 3);
 }
@@ -486,18 +487,18 @@ fn h2c_client_upgrade_errors_and_transactional_sink_rollback() {
 #[test]
 fn h2c_client_upgrade_with_method_supports_head_and_rejects_connect() {
     let mut out = Vec::new();
-    assert_eq!(H2Connection::from_client_h2c_upgrade_with_method(H2Config::new(), RequestMethod::Connect, &mut out).unwrap_err(), H2Error::InvalidH2cUpgrade);
+    assert_eq!(H2Connection::from_client_h2c_upgrade_with_method(super::common::h2_cfg(), RequestMethod::Connect, &mut out).unwrap_err(), H2Error::InvalidH2cUpgrade);
     assert!(out.is_empty());
-    assert_eq!(H2Connection::from_client_h2c_upgrade_with_method_and_seed(H2Config::new(), RequestMethod::Connect, 0xCAFE_BABE, &mut out).unwrap_err(), H2Error::InvalidH2cUpgrade);
+    assert_eq!(H2Connection::from_client_h2c_upgrade_with_method_and_seed(super::common::h2_cfg(), RequestMethod::Connect, 0xCAFE_BABE, &mut out).unwrap_err(), H2Error::InvalidH2cUpgrade);
     assert!(out.is_empty());
 
     let head_upg = upg_req("HEAD", "/meta", "head.example", "AAMAAABk", "");
     for seeded in [false, true] {
         let mut cli_out = Vec::new();
         let (mut cli, _) = if seeded {
-            H2Connection::from_client_h2c_upgrade_with_method_and_seed(H2Config::new(), RequestMethod::Head, 0x1234_5678_9ABC_DEF0, &mut cli_out).unwrap()
+            H2Connection::from_client_h2c_upgrade_with_method_and_seed(super::common::h2_cfg(), RequestMethod::Head, 0x1234_5678_9ABC_DEF0, &mut cli_out).unwrap()
         } else {
-            H2Connection::from_client_h2c_upgrade_with_method(H2Config::new(), RequestMethod::Head, &mut cli_out).unwrap()
+            H2Connection::from_client_h2c_upgrade_with_method(super::common::h2_cfg(), RequestMethod::Head, &mut cli_out).unwrap()
         };
         let (mut srv, _, _) = upg_ok_def(&head_upg);
         let mut s2c = Vec::new();
@@ -590,18 +591,18 @@ fn h2c_inline_and_heap_spill_boundaries() {
 
     let near_val = "a".repeat(490);
     let raw_pseudo_spill = upg_req("GET", "/pseudo-spill", "spill.example", "AAMAAABk", &format!("X-Near: {near_val}\r\n"));
-    let (head2, consumed2) = conn.from_h2c_upgrade_into(H2Config::new(), &raw_pseudo_spill).unwrap();
+    let (head2, consumed2) = conn.from_h2c_upgrade_into(super::common::h2_cfg(), &raw_pseudo_spill).unwrap();
     assert_eq!((consumed2, head2.path(conn.header_scratch())), (raw_pseudo_spill.len(), Some(b"/pseudo-spill".as_slice())));
     assert!(has_hdr(conn.header_scratch(), b"x-near", near_val.as_bytes()));
 
     let many_hdrs: String = (0..25).map(|i| format!("X-H-{i:02}: v{i}\r\n")).collect();
     let raw_many = upg_req("GET", "/many", "many.example", "AAMAAABk", &many_hdrs);
-    let (head3, consumed3) = conn.from_h2c_upgrade_into(H2Config::new(), &raw_many).unwrap();
+    let (head3, consumed3) = conn.from_h2c_upgrade_into(super::common::h2_cfg(), &raw_many).unwrap();
     assert_eq!((consumed3, head3.header_count), (raw_many.len(), 29));
     assert!(has_hdr(conn.header_scratch(), b"x-h-24", b"v24"));
 
     let raw_small = upg_req("GET", "/small", "small.example", "AAMAAABk", "X-S: 1\r\n");
-    let (head4, consumed4) = conn.from_h2c_upgrade_into(H2Config::new(), &raw_small).unwrap();
+    let (head4, consumed4) = conn.from_h2c_upgrade_into(super::common::h2_cfg(), &raw_small).unwrap();
     assert_eq!((consumed4, head4.header_count, head4.path(conn.header_scratch())), (raw_small.len(), 5, Some(b"/small".as_slice())));
     assert!(has_hdr(conn.header_scratch(), b"x-s", b"1"));
 }
@@ -687,12 +688,12 @@ fn h2c_upgrade_rejects_pri_uppercase_h2c_and_malformed_upgrade_connection() {
 
 #[test]
 fn pooled_h2c_upgrade_resets_hpack_state_when_dynamic_table_is_empty() {
-    let cfg_256 = H2Config::new().with_header_table_size(256).with_allow_h2c_upgrade(true);
+    let cfg_256 = super::common::h2_cfg().with_header_table_size(256).with_allow_h2c_upgrade(true);
     let mut out = Vec::new();
 
     // 1. Server pooled upgrade after SETTINGS ACK leaves dynamic table empty with matching max_size=256
     //    but a pending mandatory RFC 7541 §4.2 table-size update requirement.
-    let mut srv_conn = H2Connection::new(cfg_256);
+    let mut srv_conn = super::common::srv_cfg(cfg_256);
     srv_conn.send_local_settings(&mut out).unwrap();
     srv_conn.feed_frame(&set_ack_f()).unwrap();
     assert!(srv_conn.hpack().dynamic_table().is_empty());
@@ -713,7 +714,7 @@ fn pooled_h2c_upgrade_resets_hpack_state_when_dynamic_table_is_empty() {
 
     // 2. Server pooled upgrade after lowering to 256 then raising protocol_max_table_size to 1024
     //    while keeping dynamic table empty (max_size still 256) and populating the decode cache.
-    let mut srv_conn2 = H2Connection::new(H2Config::new().with_header_table_size(4096).with_allow_h2c_upgrade(true));
+    let mut srv_conn2 = super::common::srv_cfg(super::common::h2_cfg().with_header_table_size(4096).with_allow_h2c_upgrade(true));
     srv_conn2.feed_preface(CLIENT_PREFACE).unwrap();
     srv_conn2.feed_frame(&set_f(&[])).unwrap();
     for sid in [1u32, 3] {
@@ -738,7 +739,7 @@ fn pooled_h2c_upgrade_resets_hpack_state_when_dynamic_table_is_empty() {
     assert_eq!(srv_conn2.feed_frame(&hdr_f(3, true, true, &over_cap_block)), Err(H2Error::InvalidDynamicTableSizeUpdate));
 
     // 3. Client pooled upgrade after SETTINGS ACK leaves dynamic table empty with pending size update.
-    let mut cli_conn = H2Connection::new(cfg_256.with_role(H2Role::Client));
+    let mut cli_conn = super::common::srv_cfg(cfg_256.with_role(H2Role::Client));
     out.clear();
     cli_conn.send_local_settings(&mut out).unwrap();
     cli_conn.feed_frame(&set_ack_f()).unwrap();

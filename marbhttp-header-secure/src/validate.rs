@@ -1367,7 +1367,7 @@ const FORBIDDEN_BUF_LEN: usize = {
     }
     len
 };
-#[repr(align(64))]
+#[repr(C, align(64))]
 struct PackedForbiddenTrailers {
     buf: [u8; FORBIDDEN_BUF_LEN],
     offsets: [u16; FORBIDDEN_COUNT + 1],
@@ -1403,21 +1403,6 @@ const FORBIDDEN_PREFILTER: (u32, u32, u32) = {
     }
     (lens, firsts, lasts)
 };
-static OBF_IDX: crate::Aligned64<[u8; 256]> = crate::Aligned64({
-    let (mut idx, mut i) = ([0xFFu8; 256], 0usize);
-    while i < FORBIDDEN_COUNT {
-        let (s, mut h, mut j) = (FORBIDDEN_TRAILERS_DATA[i].0, 0u8, 0usize);
-        while j < s.len() {
-            if s[j] != b'-' {
-                h = (h ^ s[j]).wrapping_mul(131);
-            }
-            j += 1;
-        }
-        assert!(idx[h as usize] == 0xFF, "obfuscated forbidden trailer hash collision");
-        (idx[h as usize], i) = (i as u8, i + 1);
-    }
-    idx
-});
 #[inline(always)]
 const fn trailer_phf_key(s: &[u8]) -> u32 {
     (s.len() as u32) | (((s[0] | 0x20) as u32) << 6) | (((s[1] | 0x20) as u32) << 14) | (((s[s.len() - 1] | 0x20) as u32) << 22)
@@ -1485,20 +1470,24 @@ pub fn is_forbidden_trailer_name(name: &[u8]) -> bool {
 #[cold]
 #[inline(never)]
 pub fn matches_obfuscated_header(name: &[u8], kind: u8) -> bool {
-    let (mut buf, mut len, mut h) = ([0u8; 24], 0usize, 0u8);
+    let (mut buf, mut len) = ([0u8; 24], 0usize);
     for &b in name {
         if b == b'_' || b == b'-' {
             continue;
         } else if len >= buf.len() {
             return false;
         }
-        let lo = b.to_ascii_lowercase();
-        (buf[len], len, h) = (lo, len + 1, (h ^ lo).wrapping_mul(131));
+        (buf[len], len) = (b.to_ascii_lowercase(), len + 1);
     }
-    let idx = OBF_IDX[h as usize] as usize;
-    if len == 0 || idx >= FORBIDDEN_COUNT {
+    if len == 0 {
         return false;
     }
-    let (target, mask) = FORBIDDEN_TRAILERS.entry(idx);
-    (mask & kind) != 0 && target.iter().copied().filter(|&b| b != b'-').eq(buf[..len].iter().copied())
+    let stripped = &buf[..len];
+    for idx in 0..FORBIDDEN_COUNT {
+        let (target, mask) = FORBIDDEN_TRAILERS.entry(idx);
+        if (mask & kind) != 0 && target.iter().copied().filter(|&b| b != b'-').eq(stripped.iter().copied()) {
+            return true;
+        }
+    }
+    false
 }

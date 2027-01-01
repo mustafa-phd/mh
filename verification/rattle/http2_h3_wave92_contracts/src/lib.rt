@@ -183,17 +183,6 @@ pub fn h3_goaway_stream_disposition(has_goaway: bool, goaway_id: u64, stream_id:
     }
 }
 
-/// Models RFC 9113 §6.9.1 `WINDOW_UPDATE` increment validation (`1 <= inc <= 0x7fff_ffff`),
-/// matching `marbhttp-h2/src/lifecycle.rs::validate_window_inc`.
-#[total]
-pub fn h2_window_update_inc_valid(inc: u32) -> bool
-    ensures { inc ≡ 0 → result ≡ false }
-    ensures { 2147483647 < inc → result ≡ false }
-    ensures { 1 ≤ inc → inc ≤ 2147483647 → result ≡ true }
-{
-    inc >= 1 && inc <= 2_147_483_647
-}
-
 /// Models RFC 9113 §6.9.1 flow-control window addition overflow guard (`cur + inc <= 0x7fff_ffff`),
 /// matching `marbhttp-h2/src/lifecycle.rs::StreamRecvWindow`.
 #[total]
@@ -214,6 +203,7 @@ pub fn h2_window_add_checked(cur: u32, inc: u32) -> Option<u32>
 /// returns `min(payload, min(conn_win, stream_win))`.
 #[total]
 pub fn h2_effective_send_budget(payload: u32, conn_win: u32, stream_win: u32) -> u32
+    ensures { result ≡ min payload (min conn_win stream_win) }
     ensures { result ≤ payload }
     ensures { result ≤ conn_win }
     ensures { result ≤ stream_win }
@@ -239,6 +229,7 @@ pub fn h2_clamp_window_target(target: u32, min_win: u32, max_win: u32) -> u32
     ensures { result ≤ max_win }
     ensures { target < min_win → result ≡ min_win }
     ensures { max_win < target → result ≡ max_win }
+    ensures { min_win ≤ target → target ≤ max_win → result ≡ target }
 {
     if target < min_win {
         min_win
@@ -294,6 +285,7 @@ pub fn h2_stream_send_end_stream(state: u8) -> Option<u8>
 /// clears bit 31 so decoded stream ID is always `<= 0x7fff_ffff`.
 #[total]
 pub fn h2_mask_stream_id_rbit(raw_be: u32) -> u32
+    ensures { result ≡ bit_and raw_be 2147483647 }
     ensures { result ≤ 2147483647 }
 {
     raw_be & 2_147_483_647

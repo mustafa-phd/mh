@@ -7,14 +7,8 @@
 extern crate alloc;
 
 #[cfg(feature = "alloc")]
-use crate::body_drain;
-#[cfg(feature = "alloc")]
-use crate::codec_driver;
-
-#[cfg(feature = "alloc")]
 mod alloc_tests {
-    use super::{body_drain, codec_driver};
-    use crate::codec_helpers::{drain_codec, feed_and_sync_flush, push_lcg};
+    use crate::common::codec::{decode_hex, drain_codec, feed_and_sync_flush, push_lcg};
     use alloc::vec;
     use alloc::vec::Vec;
     use marbhttp_body::codec::{
@@ -22,18 +16,6 @@ mod alloc_tests {
         ZstdDecoder, ZstdEncoder, DEFAULT_MAX_BROTLI_WINDOW_BYTES,
     };
     use marbhttp_body::Full;
-
-    fn decode_hex(s: &str) -> Vec<u8> {
-        let b = s.as_bytes();
-        assert_eq!(b.len() % 2, 0);
-        let mut out = Vec::with_capacity(b.len() / 2);
-        for chunk in b.as_chunks::<2>().0 {
-            let hi = (chunk[0] as char).to_digit(16).unwrap() as u8;
-            let lo = (chunk[1] as char).to_digit(16).unwrap() as u8;
-            out.push((hi << 4) | lo);
-        }
-        out
-    }
 
     // -----------------------------------------------------------------------
     // 1. Gzip RFC 1952 header metadata
@@ -45,7 +27,7 @@ mod alloc_tests {
 
         let payload = b"Gzip metadata round-trip payload! ".repeat(32);
         let mut enc = GzipEncoder::try_with_header(CompressionLevel::Default, &hdr).unwrap();
-        let wire = codec_driver::run_codec_chunked(&mut enc, &payload, 7, 11).unwrap();
+        let wire = crate::common::codec::run_codec_chunked(&mut enc, &payload, 7, 11).unwrap();
         // Verify RFC 1952 FLG bits: FEXTRA(0x04) | FNAME(0x08) | FCOMMENT(0x10) | FHCRC(0x02) = 0x1E
         assert_eq!(wire[0..3], [0x1F, 0x8B, 0x08]);
         assert_eq!(wire[3], 0x1E);
@@ -56,7 +38,7 @@ mod alloc_tests {
         // Decode with 1-byte chunks and verify parsed header matches.
         let mut dec = GzipDecoder::new();
         assert!(dec.header().is_none());
-        let decoded = codec_driver::run_codec_chunked(&mut dec, &wire, 1, 1).unwrap();
+        let decoded = crate::common::codec::run_codec_chunked(&mut dec, &wire, 1, 1).unwrap();
         assert_eq!(decoded, payload);
         let parsed = dec.header().expect("header should be populated");
         assert_eq!(
@@ -67,7 +49,7 @@ mod alloc_tests {
         // Reset clears header and allows reuse.
         dec.reset();
         assert!(dec.header().is_none());
-        let decoded2 = codec_driver::run_codec_chunked(&mut dec, &wire, 64, 64).unwrap();
+        let decoded2 = crate::common::codec::run_codec_chunked(&mut dec, &wire, 64, 64).unwrap();
         assert_eq!(decoded2, payload);
         assert_eq!(dec.header().unwrap().filename.as_deref(), Some(b"report-2026.json".as_slice()));
     }
@@ -76,19 +58,19 @@ mod alloc_tests {
     fn gzip_header_default_fast_path_and_fhcrc_corruption_and_limits() {
         // Default 10-byte header has no optional fields and fhcrc=false.
         let payload = b"fast-path gzip payload".repeat(8);
-        let wire = codec_driver::codec_all(GzipEncoder::new(), &payload).unwrap();
+        let wire = crate::common::codec::codec_all(GzipEncoder::new(), &payload).unwrap();
         assert_eq!(wire[3], 0x00);
         let mut dec = GzipDecoder::new();
-        assert_eq!(codec_driver::run_codec_chunked(&mut dec, &wire, 64, 64).unwrap(), payload);
+        assert_eq!(crate::common::codec::run_codec_chunked(&mut dec, &wire, 64, 64).unwrap(), payload);
         let h = dec.header().unwrap();
         assert_eq!((h.mtime, h.os, h.fhcrc, &h.extra, &h.filename, &h.comment), (0, 255, false, &None, &None, &None));
 
         // Corrupt FHCRC must be rejected with ChecksumMismatch.
         let hdr = GzipHeaderBuilder::new().filename(b"a.txt").fhcrc(true).build();
-        let mut wire_hcrc = codec_driver::codec_all(GzipEncoder::with_header(CompressionLevel::Fast, hdr), b"hello").unwrap();
+        let mut wire_hcrc = crate::common::codec::codec_all(GzipEncoder::with_header(CompressionLevel::Fast, hdr), b"hello").unwrap();
         // Header length: 10 + (5+1) + 2 = 18; FHCRC is at bytes 16..18.
         wire_hcrc[16] ^= 0x01;
-        assert_eq!(codec_driver::codec_all(GzipDecoder::new(), &wire_hcrc), Err(CodecError::ChecksumMismatch));
+        assert_eq!(crate::common::codec::codec_all(GzipDecoder::new(), &wire_hcrc), Err(CodecError::ChecksumMismatch));
 
         // Invalid header fields rejected by try_with_header.
         let mut manual = GzipHeader::new();
@@ -99,17 +81,17 @@ mod alloc_tests {
 
         // max_header_bytes enforced on oversized FEXTRA XLEN before allocation.
         let hdr_extra = GzipHeaderBuilder::new().extra(vec![0xAA; 100]).build();
-        let wire_extra = codec_driver::codec_all(GzipEncoder::with_header(CompressionLevel::Fast, hdr_extra), b"x").unwrap();
+        let wire_extra = crate::common::codec::codec_all(GzipEncoder::with_header(CompressionLevel::Fast, hdr_extra), b"x").unwrap();
         let dec_small = GzipDecoder::new().with_max_header_bytes(32);
-        assert_eq!(codec_driver::codec_all(dec_small, &wire_extra), Err(CodecError::InvalidData));
+        assert_eq!(crate::common::codec::codec_all(dec_small, &wire_extra), Err(CodecError::InvalidData));
 
         // Multi-member gzip updates header() to latest member.
         let h1 = GzipHeaderBuilder::new().filename(b"part1.txt").build();
         let h2 = GzipHeaderBuilder::new().filename(b"part2.txt").mtime(42).build();
-        let mut combined = codec_driver::codec_all(GzipEncoder::with_header(CompressionLevel::Fast, h1), b"one-").unwrap();
-        combined.extend_from_slice(&codec_driver::codec_all(GzipEncoder::with_header(CompressionLevel::Fast, h2), b"two").unwrap());
+        let mut combined = crate::common::codec::codec_all(GzipEncoder::with_header(CompressionLevel::Fast, h1), b"one-").unwrap();
+        combined.extend_from_slice(&crate::common::codec::codec_all(GzipEncoder::with_header(CompressionLevel::Fast, h2), b"two").unwrap());
         let mut dec_m = GzipDecoder::new();
-        assert_eq!(codec_driver::run_codec_chunked(&mut dec_m, &combined, 64, 64).unwrap(), b"one-two");
+        assert_eq!(crate::common::codec::run_codec_chunked(&mut dec_m, &combined, 64, 64).unwrap(), b"one-two");
         assert_eq!(dec_m.header().unwrap().filename.as_deref(), Some(b"part2.txt".as_slice()));
         assert_eq!(dec_m.header().unwrap().mtime, 42);
     }
@@ -135,10 +117,10 @@ mod alloc_tests {
             for (idx, &payload) in payloads.iter().enumerate() {
                 for checksum in [false, true] {
                     let mut enc = ZstdEncoder::with_level(level).with_checksum(checksum);
-                    let wire = codec_driver::run_codec_chunked(&mut enc, payload, 137, 193).unwrap();
+                    let wire = crate::common::codec::run_codec_chunked(&mut enc, payload, 137, 193).unwrap();
                     assert!(enc.is_finished());
                     let mut dec = ZstdDecoder::new();
-                    let decoded = codec_driver::run_codec_chunked(&mut dec, &wire, 73, 113).unwrap();
+                    let decoded = crate::common::codec::run_codec_chunked(&mut dec, &wire, 73, 113).unwrap();
                     assert_eq!(decoded, payload, "zstd mismatch level={level:?} idx={idx} checksum={checksum}");
                     // Verify compression shrinks compressible & RLE payloads when level != None
                     if level != CompressionLevel::None && (idx == 2 || idx == 3 || idx == 5) {
@@ -154,14 +136,14 @@ mod alloc_tests {
         let payload = b"Zstd content size and sync flush check! ".repeat(24);
         // Exact content_size succeeds.
         let enc_exact = ZstdEncoder::new().with_checksum(true).with_content_size(payload.len() as u64);
-        let wire = codec_driver::codec_all(enc_exact, &payload).unwrap();
-        assert_eq!(codec_driver::codec_all(ZstdDecoder::new(), &wire).unwrap(), payload);
+        let wire = crate::common::codec::codec_all(enc_exact, &payload).unwrap();
+        assert_eq!(crate::common::codec::codec_all(ZstdDecoder::new(), &wire).unwrap(), payload);
 
         // Wrong content_size fails with LengthMismatch.
         let enc_short = ZstdEncoder::new().with_content_size(10);
-        assert_eq!(codec_driver::codec_all(enc_short, &payload), Err(CodecError::LengthMismatch));
+        assert_eq!(crate::common::codec::codec_all(enc_short, &payload), Err(CodecError::LengthMismatch));
         let enc_long = ZstdEncoder::new().with_content_size((payload.len() + 5) as u64);
-        assert_eq!(codec_driver::codec_all(enc_long, &payload), Err(CodecError::LengthMismatch));
+        assert_eq!(crate::common::codec::codec_all(enc_long, &payload), Err(CodecError::LengthMismatch));
 
         // sync_flush produces independently decodable blocks mid-stream.
         let mut enc = ZstdEncoder::with_level(CompressionLevel::Default).with_checksum(true);
@@ -173,19 +155,19 @@ mod alloc_tests {
         feed_and_sync_flush(&mut enc, &p2, &mut wire_all, 64);
         drain_codec(&mut enc, &[], &mut 0, &mut wire_all, true, 64);
         let expected = [p1.as_slice(), &p2].concat();
-        assert_eq!(codec_driver::run_codec_chunked(&mut dec, &wire_all, 1, 1).unwrap(), expected);
+        assert_eq!(crate::common::codec::run_codec_chunked(&mut dec, &wire_all, 1, 1).unwrap(), expected);
 
         // Reset & reuse.
         enc.reset();
         assert!(!enc.is_finished());
-        let wire2 = codec_driver::codec_all(enc, b"after reset zstd").unwrap();
-        assert_eq!(codec_driver::codec_all(ZstdDecoder::new(), &wire2).unwrap(), b"after reset zstd");
+        let wire2 = crate::common::codec::codec_all(enc, b"after reset zstd").unwrap();
+        assert_eq!(crate::common::codec::codec_all(ZstdDecoder::new(), &wire2).unwrap(), b"after reset zstd");
 
         // Stacked zstd, gzip via ContentEncodingEncoder + CodecBody.
-        let inner = codec_driver::codec_all(ContentEncodingEncoder::new(ContentEncoding::Zstd), &payload).unwrap();
-        let outer = codec_driver::codec_all(ContentEncodingEncoder::new(ContentEncoding::Gzip), &inner).unwrap();
+        let inner = crate::common::codec::codec_all(ContentEncodingEncoder::new(ContentEncoding::Zstd), &payload).unwrap();
+        let outer = crate::common::codec::codec_all(ContentEncodingEncoder::new(ContentEncoding::Gzip), &inner).unwrap();
         let body = CodecBody::from_content_encoding(Full::new(outer), b"zstd, gzip").unwrap();
-        assert_eq!(body_drain::drain_body_data(body).unwrap(), payload);
+        assert_eq!(crate::common::codec::drain_body_data(body).unwrap(), payload);
     }
 
     // -----------------------------------------------------------------------
@@ -229,7 +211,7 @@ mod alloc_tests {
         let mut dec = BrotliDecoder::new();
         for (name, expected, hex) in vectors {
             let wire = decode_hex(hex);
-            let out = codec_driver::run_codec_chunked(&mut dec, &wire, 1, 1).unwrap_or_else(|e| panic!("vector {name} failed: {e:?}"));
+            let out = crate::common::codec::run_codec_chunked(&mut dec, &wire, 1, 1).unwrap_or_else(|e| panic!("vector {name} failed: {e:?}"));
             assert_eq!(out, expected, "vector {name} mismatch");
             assert!(dec.is_finished());
             dec.reset();
@@ -244,10 +226,10 @@ mod alloc_tests {
         for level in [CompressionLevel::None, CompressionLevel::Fast, CompressionLevel::Default] {
             for (idx, &payload) in payloads.iter().enumerate() {
                 let mut enc = BrotliEncoder::with_level(level);
-                let wire = codec_driver::run_codec_chunked(&mut enc, payload, 29, 37).unwrap();
+                let wire = crate::common::codec::run_codec_chunked(&mut enc, payload, 29, 37).unwrap();
                 assert!(enc.is_finished());
                 let mut dec = BrotliDecoder::new();
-                let decoded = codec_driver::run_codec_chunked(&mut dec, &wire, 19, 23).unwrap();
+                let decoded = crate::common::codec::run_codec_chunked(&mut dec, &wire, 19, 23).unwrap();
                 assert_eq!(decoded, payload, "brotli mismatch level={level:?} idx={idx}");
                 if level != CompressionLevel::None && idx >= 2 {
                     assert!(wire.len() < payload.len(), "expected brotli shrinkage idx={idx} level={level:?}");
@@ -257,26 +239,26 @@ mod alloc_tests {
 
         // Window size limit enforcement (WBITS=22 => 4 MiB window > 64 KiB cap).
         let prose_q11 = decode_hex("1be300002c07ec26fc9bb8141d556b6a8e51b0261a9c7b3c82d44b4f5468324661ef6d5b57dd19bfde0bd191d2d051a508ce56eab87425485d1f6cc0014d3c7210a76e4bf521d5ff8783511141dbc4a01892c95055b7797978097e732a1525a5fe7148d745681778940494d3f90f24ebcf58b8ec7a43567c81e93e038674ec7f9a45589572fd9387de88eb344fa99d82ae114b67b81335514fe26cd35475b2f2b3d665b930228444aff8");
-        assert_eq!(codec_driver::codec_all(BrotliDecoder::with_max_window_bytes(64 * 1024), &prose_q11), Err(CodecError::DecompressedTooLarge));
+        assert_eq!(crate::common::codec::codec_all(BrotliDecoder::with_max_window_bytes(64 * 1024), &prose_q11), Err(CodecError::DecompressedTooLarge));
 
         // Trailing garbage rejected.
         let mut with_trailing = vec![0x06, 0x00];
-        assert_eq!(codec_driver::codec_all(BrotliDecoder::new(), &with_trailing), Err(CodecError::InvalidData));
+        assert_eq!(crate::common::codec::codec_all(BrotliDecoder::new(), &with_trailing), Err(CodecError::InvalidData));
         with_trailing.clear();
 
         // Stacked br, gzip via ContentEncodingDecoder + CodecBody.
         let plain = b"Stacked br then gzip HTTP body! ".repeat(40);
-        let br_wire = codec_driver::codec_all(ContentEncodingEncoder::new(ContentEncoding::Br), &plain).unwrap();
-        let gz_wire = codec_driver::codec_all(ContentEncodingEncoder::new(ContentEncoding::Gzip), &br_wire).unwrap();
+        let br_wire = crate::common::codec::codec_all(ContentEncodingEncoder::new(ContentEncoding::Br), &plain).unwrap();
+        let gz_wire = crate::common::codec::codec_all(ContentEncodingEncoder::new(ContentEncoding::Gzip), &br_wire).unwrap();
         let body = CodecBody::from_content_encoding(Full::new(gz_wire), b"br, gzip").unwrap();
-        assert_eq!(body_drain::drain_body_data(body).unwrap(), plain);
+        assert_eq!(crate::common::codec::drain_body_data(body).unwrap(), plain);
 
         // ContentEncodingDecoder::from_header(b"br")
         let ce_dec = ContentEncodingDecoder::from_header(b"br").unwrap();
-        assert_eq!(codec_driver::codec_all(ce_dec, &br_wire).unwrap(), plain);
+        assert_eq!(crate::common::codec::codec_all(ce_dec, &br_wire).unwrap(), plain);
     }
 
-    use crate::bit_writer::LsbBitWriter as TestBitWriter;
+    use crate::common::codec::LsbBitWriter as TestBitWriter;
 
     fn build_large_brotli_header_stream(num_lit_bt: usize, use_rlemax: bool, use_imtf: bool) -> Vec<u8> {
         let mut bw = TestBitWriter::new();
@@ -356,7 +338,7 @@ mod alloc_tests {
 
         let t0 = std::time::Instant::now();
         let mut dec = BrotliDecoder::new();
-        let out_1b = codec_driver::run_codec_chunked(&mut dec, &wire_16k, 1, 1).unwrap();
+        let out_1b = crate::common::codec::run_codec_chunked(&mut dec, &wire_16k, 1, 1).unwrap();
         let elapsed_1b = t0.elapsed();
         assert_eq!(out_1b, b"A");
         assert!(dec.is_finished());
@@ -366,20 +348,20 @@ mod alloc_tests {
 
         // Small-chunk (13-byte) drip also decodes identically.
         dec.reset();
-        let out_13b = codec_driver::run_codec_chunked(&mut dec, &wire_16k, 13, 7).unwrap();
+        let out_13b = crate::common::codec::run_codec_chunked(&mut dec, &wire_16k, 13, 7).unwrap();
         assert_eq!(out_13b, b"A");
         assert!(dec.is_finished());
 
         // Incremental RLEMAX + IMTF context map dripped 1 byte at a time.
         let wire_rle_imtf = build_large_brotli_header_stream(64, true, true);
         dec.reset();
-        let out_rle = codec_driver::run_codec_chunked(&mut dec, &wire_rle_imtf, 1, 1).unwrap();
+        let out_rle = crate::common::codec::run_codec_chunked(&mut dec, &wire_rle_imtf, 1, 1).unwrap();
         assert_eq!(out_rle, b"A");
         assert!(dec.is_finished());
 
         // Truncated compressed meta-block header returns UnexpectedEof.
         dec.reset();
-        assert_eq!(codec_driver::run_codec_chunked(&mut dec, &wire_16k[..wire_16k.len() / 2], 17, 16), Err(CodecError::UnexpectedEof));
+        assert_eq!(crate::common::codec::run_codec_chunked(&mut dec, &wire_16k[..wire_16k.len() / 2], 17, 16), Err(CodecError::UnexpectedEof));
     }
 
     #[test]
@@ -397,15 +379,15 @@ mod alloc_tests {
 
         for level in [CompressionLevel::None, CompressionLevel::Fast, CompressionLevel::Default] {
             let mut zenc = ZstdEncoder::with_level(level);
-            let zwire = codec_driver::run_codec_chunked(&mut zenc, &payload, 4093, 2039).unwrap();
+            let zwire = crate::common::codec::run_codec_chunked(&mut zenc, &payload, 4093, 2039).unwrap();
             let mut zdec = ZstdDecoder::new();
-            let zout = codec_driver::run_codec_chunked(&mut zdec, &zwire, 1021, 1031).unwrap();
+            let zout = crate::common::codec::run_codec_chunked(&mut zdec, &zwire, 1021, 1031).unwrap();
             assert_eq!(zout, payload, "zstd roundtrip mismatch at level={level:?}");
 
             let mut benc = BrotliEncoder::with_level(level);
-            let bwire = codec_driver::run_codec_chunked(&mut benc, &payload, 4093, 2039).unwrap();
+            let bwire = crate::common::codec::run_codec_chunked(&mut benc, &payload, 4093, 2039).unwrap();
             let mut bdec = BrotliDecoder::new();
-            let bout = codec_driver::run_codec_chunked(&mut bdec, &bwire, 1021, 1031).unwrap();
+            let bout = crate::common::codec::run_codec_chunked(&mut bdec, &bwire, 1021, 1031).unwrap();
             assert_eq!(bout, payload, "brotli roundtrip mismatch at level={level:?}");
         }
     }
@@ -441,13 +423,13 @@ mod alloc_tests {
             let wire = build_stream(payload, meta);
             let mut dec = BrotliDecoder::new();
             for (in_step, out_step) in [(wire.len().max(1), 64), (1, 1)] {
-                assert_eq!(codec_driver::run_codec_chunked(&mut dec, &wire, in_step, out_step).unwrap(), payload);
+                assert_eq!(crate::common::codec::run_codec_chunked(&mut dec, &wire, in_step, out_step).unwrap(), payload);
                 assert!(dec.is_finished());
                 dec.reset();
             }
             let mut with_trailing = wire.clone();
             with_trailing.push(0xAB);
-            assert_eq!(codec_driver::run_codec_chunked(&mut dec, &with_trailing, with_trailing.len(), 64), Err(CodecError::InvalidData));
+            assert_eq!(crate::common::codec::run_codec_chunked(&mut dec, &with_trailing, with_trailing.len(), 64), Err(CodecError::InvalidData));
         }
     }
 
@@ -487,9 +469,9 @@ mod alloc_tests {
                 let p = codec.process(&[], &mut out, true).expect("empty follow-up after AlreadyFinished must still succeed");
                 assert!(p.finished && p.consumed == 0 && p.produced == 0 && codec.is_finished());
             }
-            let wire = codec_driver::run_codec_chunked(&mut enc, payload, 64, 64).unwrap();
+            let wire = crate::common::codec::run_codec_chunked(&mut enc, payload, 64, 64).unwrap();
             assert_done_no_latch(&mut enc);
-            assert_eq!(codec_driver::run_codec_chunked(&mut dec, &wire, 64, 64).unwrap(), payload);
+            assert_eq!(crate::common::codec::run_codec_chunked(&mut dec, &wire, 64, 64).unwrap(), payload);
             assert_done_no_latch(&mut dec);
         }
 
@@ -519,8 +501,8 @@ mod alloc_tests {
         comp_payload.truncate(300 * 1024);
 
         fn check_rt<E: StreamCodec, D: StreamCodec>(mut enc: E, mut dec: D, data: &[u8], expect_shrink: bool, check_raw_cap: bool, label: &str) {
-            let wire = codec_driver::run_codec_chunked(&mut enc, data, 16_384, 16_384).unwrap();
-            assert_eq!(codec_driver::run_codec_chunked(&mut dec, &wire, 16_384, 16_384).unwrap(), data, "{label}");
+            let wire = crate::common::codec::run_codec_chunked(&mut enc, data, 16_384, 16_384).unwrap();
+            assert_eq!(crate::common::codec::run_codec_chunked(&mut dec, &wire, 16_384, 16_384).unwrap(), data, "{label}");
             if expect_shrink {
                 assert!(wire.len() < data.len() / 2, "{label}");
             } else if check_raw_cap {
@@ -612,28 +594,28 @@ mod alloc_tests {
                 assert!(p.produced < payload.len(), "expected shrinkage for len={}", payload.len());
             }
             dec.reset();
-            assert_eq!(codec_driver::run_codec_chunked(&mut dec, &wire[..p.produced], 64, 64).unwrap(), payload);
+            assert_eq!(crate::common::codec::run_codec_chunked(&mut dec, &wire[..p.produced], 64, 64).unwrap(), payload);
             enc.reset();
             assert!(!enc.is_finished());
         }
 
         // 2. Transitions: large streaming encode (> 16 KiB) -> reset -> small one-shot (4 KiB & 16 KiB) -> reset -> large streaming.
-        let streamed1 = codec_driver::run_codec_chunked(&mut enc, &large_32k, 4096, 4096).unwrap();
+        let streamed1 = crate::common::codec::run_codec_chunked(&mut enc, &large_32k, 4096, 4096).unwrap();
         dec.reset();
-        assert_eq!(codec_driver::run_codec_chunked(&mut dec, &streamed1, 4096, 4096).unwrap(), large_32k);
+        assert_eq!(crate::common::codec::run_codec_chunked(&mut dec, &streamed1, 4096, 4096).unwrap(), large_32k);
 
         for payload in [&small_4k, &small_16k] {
             enc.reset();
             let p = enc.process(payload, &mut wire, true).unwrap();
             assert!(p.finished && p.consumed == payload.len() && p.produced < payload.len());
             dec.reset();
-            assert_eq!(codec_driver::run_codec_chunked(&mut dec, &wire[..p.produced], 128, 128).unwrap(), payload.as_slice());
+            assert_eq!(crate::common::codec::run_codec_chunked(&mut dec, &wire[..p.produced], 128, 128).unwrap(), payload.as_slice());
         }
 
         enc.reset();
-        let streamed2 = codec_driver::run_codec_chunked(&mut enc, &large_32k, 2048, 2048).unwrap();
+        let streamed2 = crate::common::codec::run_codec_chunked(&mut enc, &large_32k, 2048, 2048).unwrap();
         dec.reset();
-        assert_eq!(codec_driver::run_codec_chunked(&mut dec, &streamed2, 4096, 4096).unwrap(), large_32k);
+        assert_eq!(crate::common::codec::run_codec_chunked(&mut dec, &streamed2, 4096, 4096).unwrap(), large_32k);
 
         // 3. Fallback to streaming when output buffer is smaller than total_out (both fresh and after reset).
         for fresh in [true, false] {
@@ -655,7 +637,7 @@ mod alloc_tests {
             }
             assert_eq!(pos, small_4k.len());
             dec.reset();
-            assert_eq!(codec_driver::run_codec_chunked(&mut dec, &out, 64, 64).unwrap(), small_4k);
+            assert_eq!(crate::common::codec::run_codec_chunked(&mut dec, &out, 64, 64).unwrap(), small_4k);
         }
     }
 }

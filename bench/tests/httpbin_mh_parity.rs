@@ -10,10 +10,7 @@ use std::time::{Duration, Instant};
 
 use bench::httpbin_mh::handlers::{self, DispatchAction};
 use bench::httpbin_mh::mt19937::Mt19937;
-use bench::httpbin_mh::parity::{
-    accepts_any_type, caller_may_not_set, contains_header_ctl, content_type_refusal, is_valid_cookie_name, is_valid_header_name, is_valid_uri_scheme, parse_integer, parse_seconds, request_cookie_host, servable_status,
-    set_cookie_error, unsafe_redirect_target,
-};
+use bench::httpbin_mh::parity::{contains_header_ctl, is_valid_cookie_name, is_valid_header_name, is_valid_uri_scheme, set_cookie_error};
 use bench::httpbin_mh::{ConnState, ConnStatePool};
 use bench::loopback::{decompress_all, read_http_response, HttpResp, HttpbinTestServer as TestServer};
 use bench::{parse_json_value, JVal};
@@ -108,6 +105,8 @@ fn httpbin_mh_122_scenarios_full_endpoint_parity() {
         ("/json?status=204", 400),
         ("/json?status=302", 400),
         ("/json?status=999", 400),
+        ("/json?status=%ZZ", 400),
+        ("/json?status=500%", 400),
         ("/response-headers?Content-Type=text/plain", 200),
         ("/response-headers?Content-Type=text/html", 400),
         ("/response-headers?Content-Type=image/svg%2Bxml", 400),
@@ -117,10 +116,18 @@ fn httpbin_mh_122_scenarios_full_endpoint_parity() {
         ("/response-headers?Content-Type=not-a-media-type", 400),
         ("/response-headers?status=404&X-A=1", 404),
         ("/response-headers?status=204", 400),
+        ("/response-headers?status=%ZZ", 400),
         ("/response-headers?status=302&Location=/get", 400),
     ] {
-        assert_eq!(srv.get(path).status, exp, "path={path}");
+        let r = srv.get(path);
+        assert_eq!(r.status, exp, "path={path}");
+        if exp == 400 && (path.starts_with("/json?status=") || path.starts_with("/response-headers?status=")) {
+            assert_eq!(r.hdr("content-type"), Some("text/plain; charset=utf-8"), "refusal Content-Type mismatch for {path}");
+            assert_eq!(r.hdr("x-content-type-options"), Some("nosniff"), "refusal nosniff missing for {path}");
+        }
     }
+    assert_eq!(srv.get("/json?status=%ZZ").body, srv.get("/json?status=204").body, "invalid percent refusal body must match fixed refusal");
+    assert_eq!(srv.get("/json?status=500%").body, srv.get("/json?status=204").body, "trailing percent refusal body must match fixed refusal");
 
     // /response-headers: repeated values, escaping, reserved drop, Set-Cookie domain, POST
     let r = srv.get("/response-headers?X-Test=one&X-Test=two");
@@ -510,6 +517,146 @@ fn is_uuid_v4_str(s: &str) -> bool {
         && b.iter().enumerate().all(|(i, &c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
 }
 
+fn oracle_servable_status(raw: &str) -> Option<u16> {
+    if raw.len() != 3 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let code: u16 = raw.parse().ok()?;
+    if matches!(code, 200..=203 | 206..=299 | 400..=599) {
+        Some(code)
+    } else {
+        None
+    }
+}
+
+fn oracle_parse_nonneg_seconds(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let v: f64 = s.parse().ok()?;
+    if v.is_nan() || v < 0.0 {
+        None
+    } else {
+        Some(v)
+    }
+}
+
+fn oracle_is_unsafe_redirect(url: &str) -> bool {
+    let u = url.trim();
+    if u.is_empty() || u.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return true;
+    }
+    let rest = if let Some(after_slashes) = u.strip_prefix("//") {
+        if after_slashes.starts_with('/') || after_slashes.starts_with('\\') {
+            return true;
+        }
+        after_slashes
+    } else if u.starts_with('/') {
+        return u.starts_with("/\\");
+    } else {
+        let Some((scheme, after_scheme)) = u.split_once("://") else {
+            return true;
+        };
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return true;
+        }
+        after_scheme
+    };
+    let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = auth.rsplit('@').next().unwrap_or("");
+    let host = if let Some(h) = host_port.strip_prefix('[') { h.split(']').next().unwrap_or("") } else { host_port.split(':').next().unwrap_or("") }.to_ascii_lowercase();
+    if host.is_empty()
+        || !host.is_ascii()
+        || host.contains('%')
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host == "::1"
+        || host == "::"
+        || host.starts_with("127.")
+        || host.starts_with("10.")
+        || host.starts_with("169.254.")
+        || host.starts_with("0.")
+        || host == "0"
+        || host.starts_with("0x")
+        || host.starts_with("192.168.")
+        || host.starts_with("fe80:")
+        || host.starts_with("fc")
+        || host.starts_with("fd")
+    {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified() || v4.is_multicast(),
+            std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified() || v6.is_multicast(),
+        };
+    }
+    host.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn oracle_reserved_response_header(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(lower.as_str(), "content-length" | "transfer-encoding" | "connection" | "keep-alive" | "upgrade" | "te" | "trailer" | "refresh" | "x-content-type-options") || lower.starts_with("proxy-")
+}
+
+fn oracle_valid_token(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'))
+}
+
+fn oracle_refuses_content_type(ct_vals: &[String]) -> bool {
+    if ct_vals.is_empty() {
+        return false;
+    }
+    if ct_vals.len() > 1 {
+        return true;
+    }
+    let raw = ct_vals[0].trim();
+    if raw.is_empty() || raw.contains(',') || raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return true;
+    }
+    let essence = raw.split(';').next().unwrap_or("").trim();
+    let Some((ty, sub)) = essence.split_once('/') else {
+        return true;
+    };
+    if !oracle_valid_token(ty) || !oracle_valid_token(sub) {
+        return true;
+    }
+    let lower = essence.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "text/html" | "application/xhtml+xml" | "image/svg+xml" | "text/xml" | "application/xml" | "text/javascript" | "application/javascript" | "application/ecmascript" | "text/ecmascript" | "text/cache-manifest"
+    ) || lower.ends_with("+xml")
+        || lower.ends_with("+html")
+}
+
+fn oracle_refuses_set_cookie(val: &str, host_hdr: &str) -> bool {
+    if val.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return true;
+    }
+    let req_host = host_hdr.split(':').next().unwrap_or("localhost").trim().trim_end_matches('.').to_ascii_lowercase();
+    for attr in val.split(';').skip(1) {
+        if let Some((ak, av)) = attr.split_once('=')
+            && ak.trim().eq_ignore_ascii_case("domain")
+        {
+            let dom = av.trim().trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase();
+            if dom != req_host {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn oracle_expected_head_status(row: &CorpusRow) -> u16 {
+    let path_only = row.path.split('?').next().unwrap_or(&row.path);
+    match path_only {
+        "/post" | "/put" | "/patch" | "/delete" => 405,
+        p if p.starts_with("/status/") => p.strip_prefix("/status/").and_then(|s| s.parse::<u16>().ok()).unwrap_or(400),
+        _ => 200,
+    }
+}
+
 fn verify_corpus_row(rel: &str, row: &CorpusRow, body_bytes: &[u8], resp: &HttpResp) {
     let ctx = format!("{rel} row {} [{}] ({} {})", row.id, row.family, row.method, row.path);
 
@@ -522,8 +669,31 @@ fn verify_corpus_row(rel: &str, row: &CorpusRow, body_bytes: &[u8], resp: &HttpR
         assert_eq!(resp.hdr("x-content-type-options"), Some("nosniff"), "{ctx}: missing nosniff");
     }
     if row.method == "HEAD" {
+        let expected_status = oracle_expected_head_status(row);
         assert!(resp.body.is_empty(), "{ctx}: HEAD response must have empty body");
-        assert!((200..=599).contains(&resp.status), "{ctx}: invalid HEAD status {}", resp.status);
+        assert_eq!(resp.status, expected_status, "{ctx}: expected exact HEAD status {expected_status}, got {}", resp.status);
+        let path_only = row.path.split('?').next().unwrap_or(&row.path);
+        match expected_status {
+            405 => {
+                assert!(resp.hdr("allow").is_some(), "{ctx}: HEAD 405 missing Allow header");
+            }
+            200 => {
+                let ct = resp.hdr("content-type").unwrap_or_else(|| panic!("{ctx}: HEAD 200 missing Content-Type header"));
+                let cl: usize = resp.hdr("content-length").unwrap_or_else(|| panic!("{ctx}: HEAD 200 missing Content-Length header")).parse().unwrap_or_else(|e| panic!("{ctx}: HEAD 200 invalid Content-Length: {e}"));
+                assert!(cl > 0, "{ctx}: HEAD 200 expected positive Content-Length, got 0");
+                if path_only == "/" {
+                    assert!(ct.starts_with("text/html"), "{ctx}: HEAD / expected text/html Content-Type, got {ct}");
+                } else if path_only.starts_with("/bytes/") {
+                    assert_eq!(ct, "application/octet-stream", "{ctx}: HEAD /bytes expected application/octet-stream");
+                    if let Some(n) = path_only.strip_prefix("/bytes/").and_then(|s| s.parse::<usize>().ok()) {
+                        assert_eq!(cl, n, "{ctx}: HEAD /bytes Content-Length mismatch");
+                    }
+                } else {
+                    assert_eq!(ct, "application/json", "{ctx}: HEAD {path_only} expected application/json Content-Type");
+                }
+            }
+            _ => {}
+        }
         return;
     }
     if row.method == "OPTIONS" && row.family != "status" && row.family != "not-found" && row.family != "dump" {
@@ -688,10 +858,7 @@ fn verify_corpus_row(rel: &str, row: &CorpusRow, body_bytes: &[u8], resp: &HttpR
         "delay" => {
             let path_only = row.path.split('?').next().unwrap_or(&row.path);
             let raw_seg = path_only.strip_prefix("/delay/").unwrap_or("");
-            let expected_status = match parse_seconds(raw_seg) {
-                Ok(v) if v >= 0.0 => 200,
-                _ => 400,
-            };
+            let expected_status = if oracle_parse_nonneg_seconds(raw_seg).is_some() { 200 } else { 400 };
             assert_eq!(resp.status, expected_status, "{ctx}: expected exact delay status {expected_status}, got {}", resp.status);
             if expected_status == 200 {
                 assert!(resp.hdr("server-timing").is_some(), "{ctx}: missing Server-Timing");
@@ -758,12 +925,12 @@ fn verify_corpus_row(rel: &str, row: &CorpusRow, body_bytes: &[u8], resp: &HttpR
             let status_arg = pairs.iter().find(|(k, _)| k == "status_code").map(|(_, v)| v.as_str()).unwrap_or("");
             let expected_status = if url.is_empty() {
                 400
-            } else if unsafe_redirect_target(url).is_some() {
+            } else if oracle_is_unsafe_redirect(url) {
                 403
             } else if status_arg.is_empty() {
                 302
             } else {
-                match parse_integer(status_arg) {
+                match status_arg.trim().parse::<i64>() {
                     Ok(code) if (300..400).contains(&code) => code as u16,
                     Ok(_) => 302,
                     Err(_) => 400,
@@ -824,7 +991,7 @@ fn verify_corpus_row(rel: &str, row: &CorpusRow, body_bytes: &[u8], resp: &HttpR
                 if status_vals.len() != 1 || status_vals[0].is_empty() || !status_vals[0].bytes().all(|b| b.is_ascii_digit()) {
                     expected_status = 400;
                     rejected = true;
-                } else if let Some(st) = servable_status(status_vals[0]) {
+                } else if let Some(st) = oracle_servable_status(status_vals[0]) {
                     if raw_pairs.iter().any(|(k, _)| k.eq_ignore_ascii_case("location") || k.eq_ignore_ascii_case("refresh")) {
                         expected_status = 400;
                         rejected = true;
@@ -841,16 +1008,15 @@ fn verify_corpus_row(rel: &str, row: &CorpusRow, body_bytes: &[u8], resp: &HttpR
             let mut expected_ct: Option<String> = None;
             if !rejected {
                 let ct_vals: Vec<String> = pairs.iter().filter(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.clone()).collect();
-                if content_type_refusal(&ct_vals).is_some() {
+                if oracle_refuses_content_type(&ct_vals) {
                     expected_status = 400;
                     rejected = true;
                 }
             }
             if !rejected {
                 let host_hdr = row.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("host")).map_or("localhost", |(_, v)| v.as_str());
-                let cookie_host = request_cookie_host(host_hdr);
                 for (k, v) in &pairs {
-                    if k.eq_ignore_ascii_case("set-cookie") && set_cookie_error(v, &cookie_host).is_some() {
+                    if k.eq_ignore_ascii_case("set-cookie") && oracle_refuses_set_cookie(v, host_hdr) {
                         expected_status = 400;
                         rejected = true;
                         break;
@@ -859,10 +1025,10 @@ fn verify_corpus_row(rel: &str, row: &CorpusRow, body_bytes: &[u8], resp: &HttpR
             }
             if !rejected {
                 for (k, v) in &pairs {
-                    if caller_may_not_set(k) {
+                    if oracle_reserved_response_header(k) {
                         continue;
                     }
-                    if !is_valid_header_name(k) || contains_header_ctl(v) {
+                    if !oracle_valid_token(k) || v.bytes().any(|b| b < 0x20 && b != b'\t' || b == 0x7f) {
                         expected_status = 400;
                         rejected = true;
                         break;
@@ -934,7 +1100,7 @@ fn verify_corpus_row(rel: &str, row: &CorpusRow, body_bytes: &[u8], resp: &HttpR
             let (expected_status, want_ct) = if uses_fixed_status {
                 let pairs = decode_query_pairs(query);
                 match pairs.iter().find(|(k, _)| k == "status").map(|(_, v)| v.as_str()) {
-                    Some(val) => match servable_status(val) {
+                    Some(val) => match oracle_servable_status(val) {
                         Some(s) => (s, expected_ct),
                         None => (400, "text/plain; charset=utf-8"),
                     },
@@ -973,7 +1139,7 @@ fn verify_corpus_row(rel: &str, row: &CorpusRow, body_bytes: &[u8], resp: &HttpR
             let query = row.path.split_once('?').map_or("", |(_, q)| q);
             let pairs = decode_query_pairs(query);
             let status_override = match pairs.iter().find(|(k, _)| k == "status").map(|(_, v)| v.as_str()) {
-                Some(val) => match servable_status(val) {
+                Some(val) => match oracle_servable_status(val) {
                     Some(s) => Ok(s),
                     None => Err(400u16),
                 },
@@ -986,12 +1152,13 @@ fn verify_corpus_row(rel: &str, row: &CorpusRow, body_bytes: &[u8], resp: &HttpR
                 }
                 Ok(ok_status) => {
                     let accept = row.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("accept")).map(|(_, v)| v.to_ascii_lowercase());
+                    let accepts_wildcard = |a: &str| a.split(',').any(|p| p.split(';').next().unwrap_or("").trim() == "*/*");
                     let expected_ct = match accept.as_deref() {
                         None => Some("image/png"),
                         Some(a) if a.contains("image/webp") => Some("image/webp"),
                         Some(a) if a.contains("image/svg+xml") => Some("image/svg+xml"),
                         Some(a) if a.contains("image/jpeg") => Some("image/jpeg"),
-                        Some(a) if a.contains("image/png") || a.contains("image/*") || accepts_any_type(a) => Some("image/png"),
+                        Some(a) if a.contains("image/png") || a.contains("image/*") || accepts_wildcard(a) => Some("image/png"),
                         Some(_) => None,
                     };
                     match expected_ct {
@@ -1144,21 +1311,85 @@ fn httpbin_mh_505_corpus_and_505_holdout_differential_parity() {
 
 #[test]
 fn httpbin_mh_judge_py_differential_when_available() {
-    use std::process::{Command, Stdio};
-    let judge_py = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rattle-benchmark/tools/judge.py");
-    assert!(judge_py.is_file(), "expected judge.py at {}", judge_py.display());
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command, Stdio};
+
+    struct ChildGuard(Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let judge_py = manifest_dir.join("rattle-benchmark/tools/judge.py");
+    let run_tests_py = manifest_dir.join("rattle-benchmark/tools/run_tests.py");
+    let test_httpbin_py = manifest_dir.join("rattle-benchmark/test_httpbin.py");
+    let corpus_main = manifest_dir.join("rattle-benchmark/corpus.jsonl");
+    let corpus_holdout = manifest_dir.join("rattle-benchmark/corpus-holdout.jsonl");
+    for p in [&judge_py, &run_tests_py, &test_httpbin_py, &corpus_main, &corpus_holdout] {
+        assert!(p.is_file(), "expected rattle-benchmark artifact at {}", p.display());
+    }
+
+    // Always verify judge.py and run_tests.py CLI contracts even when optional Python deps are absent.
+    let judge_help = Command::new("python3").args(["-B", judge_py.to_str().expect("utf8 judge path"), "--help"]).output().expect("execute judge.py --help");
+    assert!(judge_help.status.success(), "judge.py --help failed: {}", String::from_utf8_lossy(&judge_help.stderr));
+    let judge_help_out = String::from_utf8_lossy(&judge_help.stdout);
+    for flag in ["--a", "--b", "--corpus", "--no-log"] {
+        assert!(judge_help_out.contains(flag), "judge.py --help missing {flag}: {judge_help_out}");
+    }
+    let tests_help = Command::new("python3").args(["-B", run_tests_py.to_str().expect("utf8 run_tests path"), "--help"]).output().expect("execute run_tests.py --help");
+    assert!(tests_help.status.success(), "run_tests.py --help failed: {}", String::from_utf8_lossy(&tests_help.stderr));
+    assert!(String::from_utf8_lossy(&tests_help.stdout).contains("--target"), "run_tests.py --help missing --target");
+
     let require_judge = std::env::var_os("MH_REQUIRE_JUDGE_PY").is_some_and(|v| v == "1");
-    let has_py_httpbin = Command::new("python3").args(["-B", "-c", "import httpbin, werkzeug, requests"]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|st| st.success());
-    if !has_py_httpbin {
+    let has_py_test_deps = Command::new("python3").args(["-B", "-c", "import werkzeug, requests"]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|st| st.success());
+    let has_py_httpbin = Command::new("python3").args(["-B", "-c", "import httpbin, werkzeug"]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|st| st.success());
+    if !has_py_test_deps && !has_py_httpbin {
         assert!(!require_judge, "MH_REQUIRE_JUDGE_PY=1 set but python3 httpbin/werkzeug/requests are not installed");
         return;
     }
+
     let srv = TestServer::start();
-    let target = format!("http://{}", srv.addr);
-    let out = Command::new("python3")
-        .args(["-B", judge_py.to_str().expect("utf8 judge path"), "--target", &target, "--corpus", "rattle-benchmark/corpus.jsonl"])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .output()
-        .expect("execute judge.py");
-    assert!(out.status.success(), "judge.py differential failed:\nstdout:\n{}\nstderr:\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let candidate = format!("http://{}", srv.addr);
+
+    // 1. Run the 122-test upstream test_httpbin.py suite over HTTP against httpbin_mh.
+    if has_py_test_deps {
+        let out = Command::new("python3")
+            .args(["-B", run_tests_py.to_str().expect("utf8 run_tests path"), "--target", &candidate, "--label", "httpbin_mh", "--no-log", "--verbose"])
+            .current_dir(&manifest_dir)
+            .output()
+            .expect("execute run_tests.py");
+        assert!(out.status.success(), "run_tests.py 122-test HTTP parity failed:\nstdout:\n{}\nstderr:\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    } else {
+        assert!(!require_judge, "MH_REQUIRE_JUDGE_PY=1 set but python3 werkzeug/requests are not installed");
+    }
+
+    // 2. Spawn the reference Python httpbin WSGI server and run judge.py on both 505-request corpora.
+    if !has_py_httpbin {
+        assert!(!require_judge, "MH_REQUIRE_JUDGE_PY=1 set but python3 httpbin/werkzeug are not installed");
+        return;
+    }
+    let ref_py = concat!(
+        "import httpbin, sys\n",
+        "from werkzeug.serving import make_server\n",
+        "srv = make_server('127.0.0.1', 0, httpbin.app, threaded=True)\n",
+        "print(f'READY http://127.0.0.1:{srv.server_port}', flush=True)\n",
+        "srv.serve_forever()\n"
+    );
+    let mut ref_child = ChildGuard(Command::new("python3").args(["-B", "-c", ref_py]).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().expect("spawn reference python httpbin server"));
+    let ref_stdout = ref_child.0.stdout.take().expect("reference server stdout");
+    let mut ready_line = String::new();
+    BufReader::new(ref_stdout).read_line(&mut ready_line).expect("read reference READY line");
+    let reference = ready_line.trim().strip_prefix("READY ").unwrap_or_else(|| panic!("invalid reference READY line: {ready_line:?}")).to_owned();
+
+    for (label, corpus_rel) in [("httpbin_mh-corpus", "rattle-benchmark/corpus.jsonl"), ("httpbin_mh-holdout", "rattle-benchmark/corpus-holdout.jsonl")] {
+        let out = Command::new("python3")
+            .args(["-B", judge_py.to_str().expect("utf8 judge path"), "--a", &reference, "--b", &candidate, "--label", label, "--corpus", corpus_rel, "--no-log"])
+            .current_dir(&manifest_dir)
+            .output()
+            .expect("execute judge.py");
+        assert!(out.status.success(), "judge.py differential failed for {corpus_rel}:\nstdout:\n{}\nstderr:\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    }
 }

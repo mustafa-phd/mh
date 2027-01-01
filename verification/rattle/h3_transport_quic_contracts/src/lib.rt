@@ -939,6 +939,10 @@ pub fn decode_quic_transport_param_tlv(buf: &[u8]) -> Option<(u64, usize, usize)
 /// matching `marbhttp-h3/src/quic.rs::parse_quic_packet_header`.
 #[total]
 pub fn quic_varint_width_from_first_byte(first: u8) -> usize
+    ensures { first / 64 ≡ 0 → result ≡ 1 }
+    ensures { first / 64 ≡ 1 → result ≡ 2 }
+    ensures { first / 64 ≡ 2 → result ≡ 4 }
+    ensures { first / 64 ≡ 3 → result ≡ 8 }
     ensures { (1 ≤ result) × (result ≤ 8) }
 {
     let tag = first >> 6;
@@ -1404,6 +1408,153 @@ pub fn h3_uni_stream_frame_scan(buf: &[u8]) -> Option<(u64, usize)>
     }
     Some((stream_type, frames))
 }
+
+/// Stateful RFC 9000 §16 contiguous QUIC varint stream decoder modeling
+/// `marbhttp-h3/src/lib.rs::decode_varint`.
+/// Decodes 1-, 2-, 4-, and 8-byte QUIC variable-length integers across `buf`, rejecting truncated
+/// encodings, returning `Some((count, sum_clamped, consumed))`.
+#[total]
+pub fn quic_varint_stream_decode_loop(buf: &[u8]) -> Option<(usize, u64, usize)>
+    ensures { (cnt : ℕ) → (s : ℕ) → (cons : ℕ) → result ≡ Some (cnt, s, cons) → (cnt ≤ length buf.now) × (cons ≡ length buf.now) }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut count: usize = 0;
+    let mut sum: u64 = 0;
+    while pos < n {
+        let first = buf[pos];
+        let tag = first >> 6;
+        let need: usize = if tag == 0 {
+            1
+        } else if tag == 1 {
+            2
+        } else if tag == 2 {
+            4
+        } else {
+            8
+        };
+        if need > n - pos {
+            return None;
+        }
+        let mut val: u64 = (first & 0x3F) as u64;
+        let mut k: usize = 1;
+        while k < need {
+            val = (val << 8) | (buf[pos + k] as u64);
+            k += 1;
+        }
+        sum = if val > u64::MAX - sum { u64::MAX } else { sum + val };
+        pos += need;
+        count += 1;
+    }
+    Some((count, sum, pos))
+}
+
+/// Stateful RFC 9000 §19.3.1 QUIC ACK-range gap validator modeling
+/// `marbhttp-h3/src/quic.rs::parse_quic_packet_header`.
+/// Walks `(gaps, ranges)` downward from `largest_ack - first_ack_range`, proving no packet number
+/// underflows below 0 and returning `Some((lowest_acked, total_acked_packets))`.
+#[total]
+pub fn quic_ack_range_gaps_validate_loop(
+    largest_ack: u64,
+    first_ack_range: u64,
+    gaps: &[u64],
+    ranges: &[u64],
+) -> Option<(u64, u64)>
+    requires { length gaps.now ≡ length ranges.now }
+    ensures { (low : ℕ) → (tot : ℕ) → result ≡ Some (low, tot) → (low ≤ largest_ack) × (1 ≤ tot) }
+{
+    let n = gaps.len();
+    if n != ranges.len() || first_ack_range > largest_ack {
+        return None;
+    }
+    let mut smallest = largest_ack - first_ack_range;
+    if first_ack_range == u64::MAX {
+        return None;
+    }
+    let mut total_acked: u64 = first_ack_range + 1;
+    let mut i: usize = 0;
+    while i < n {
+        let gap = gaps[i];
+        let rlen = ranges[i];
+        if gap > u64::MAX - 2 || gap + 2 > smallest {
+            return None;
+        }
+        let upper = smallest - (gap + 2);
+        if rlen > upper {
+            return None;
+        }
+        smallest = upper - rlen;
+        if rlen == u64::MAX || rlen + 1 > u64::MAX - total_acked {
+            return None;
+        }
+        total_acked += rlen + 1;
+        i += 1;
+    }
+    Some((smallest, total_acked))
+}
+
+/// Stateful RFC 9114 §7.2.4 HTTP/3 SETTINGS `(id, value)` pair scanner modeling
+/// `marbhttp-h3/src/conn.rs::H3Connection`.
+/// Decodes QUIC varint `(id, value)` pairs across `buf`, rejecting forbidden HTTP/2 setting IDs
+/// (`0x02..=0x05`) and duplicate standard H3 setting IDs (`0x01`, `0x06`, `0x07`, `0x08`, `0x33`),
+/// returning `Some(pair_count)`.
+#[total]
+pub fn h3_settings_frame_pairs_scan_loop(buf: &[u8]) -> Option<usize>
+    ensures { (cnt : ℕ) → result ≡ Some cnt → cnt * 2 ≤ length buf.now }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut count: usize = 0;
+    let mut seen_mask: u32 = 0;
+    while pos < n {
+        let b0 = buf[pos];
+        let l0: usize = 1usize << ((b0 >> 6) as u32);
+        if l0 > n - pos {
+            return None;
+        }
+        let mut id: u64 = (b0 & 0x3F) as u64;
+        let mut k0: usize = 1;
+        while k0 < l0 {
+            id = (id << 8) | (buf[pos + k0] as u64);
+            k0 += 1;
+        }
+        pos += l0;
+        if pos >= n {
+            return None;
+        }
+        let b1 = buf[pos];
+        let l1: usize = 1usize << ((b1 >> 6) as u32);
+        if l1 > n - pos {
+            return None;
+        }
+        pos += l1;
+        if id == 0x02 || id == 0x03 || id == 0x04 || id == 0x05 {
+            return None;
+        }
+        let bit: u32 = if id == 0x01 {
+            1
+        } else if id == 0x06 {
+            2
+        } else if id == 0x07 {
+            4
+        } else if id == 0x08 {
+            8
+        } else if id == 0x33 {
+            16
+        } else {
+            0
+        };
+        if bit != 0 {
+            if (seen_mask & bit) != 0 {
+                return None;
+            }
+            seen_mask |= bit;
+        }
+        count += 1;
+    }
+    Some(count)
+}
+
 
 
 

@@ -4,8 +4,10 @@ use marbhttp_header::{
     uri, Request, Response, Status as CompatStatus, EMPTY_HEADER,
 };
 
-use crate::tiers;
-use tiers::with_all_tiers;
+use crate::tiers::{
+    assert_headers_simd_vs_scalar, assert_range_simd_vs_scalar, assert_req_simd_vs_scalar, assert_resp_simd_vs_scalar, assert_uri_simd_vs_scalar, scalar_parse_request_ref, scalar_parse_response_ref, with_all_tiers,
+    with_all_tiers_vs_scalar,
+};
 
 fn push_padded(out: &mut Vec<Vec<u8>>, pre: &[u8], fill: u8, pads: &[usize], suf: &[u8]) {
     for &pad in pads {
@@ -97,6 +99,13 @@ fn eval_req(raw: &[u8], cfg: &SecureConfig) -> ReqSnapshot {
     let compat_hdrs = collect_compat_hdrs(compat_req.headers, compat.is_ok());
     let (mut r1, mut r2, mut r3, mut r4, mut cur4) = (RequestN::<80>::default(), RequestN::<80>::default(), RequestN::<80>::default(), RequestN::<80>::default(), ParseCursor::new());
     let span_fast = span::parse_request(raw, &mut r1);
+    let scalar_req = scalar_parse_request_ref(raw, 80);
+    assert_eq!(span_fast, scalar_req.as_ref().map(|s| s.0).map_err(|&e| e), "active SIMD parse_request diverged from pure scalar oracle");
+    if let Ok((_, ref sm, ref sp, sv, ref sh)) = scalar_req {
+        assert_eq!((r1.method_slice(raw), r1.path_slice(raw), r1.version), (sm.as_slice(), sp.as_slice(), sv));
+        let got_hdrs: Vec<(Vec<u8>, Vec<u8>)> = r1.headers_iter(raw).map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
+        assert_eq!(&got_hdrs, sh);
+    }
     let common = CommonSnapshot {
         compat,
         compat_hdrs,
@@ -121,6 +130,13 @@ fn eval_resp(raw: &[u8], cfg: &SecureConfig) -> RespSnapshot {
     let compat_hdrs = collect_compat_hdrs(compat_resp.headers, compat.is_ok());
     let (mut r1, mut r2, mut r3, mut r4, mut cur4) = (ResponseN::<80>::default(), ResponseN::<80>::default(), ResponseN::<80>::default(), ResponseN::<80>::default(), ParseCursor::new());
     let span_fast = span::parse_response(raw, &mut r1);
+    let scalar_resp = scalar_parse_response_ref(raw, 80);
+    assert_eq!(span_fast, scalar_resp.as_ref().map(|s| s.0).map_err(|&e| e), "active SIMD parse_response diverged from pure scalar oracle");
+    if let Ok((_, sv, sc, ref sr, ref sh)) = scalar_resp {
+        assert_eq!((r1.version, r1.code, r1.reason_slice(raw)), (sv, sc, sr.as_slice()));
+        let got_hdrs: Vec<(Vec<u8>, Vec<u8>)> = r1.headers_iter(raw).map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
+        assert_eq!(&got_hdrs, sh);
+    }
     CommonSnapshot {
         compat,
         compat_hdrs,
@@ -163,9 +179,31 @@ fn simd_tier_parity_uri_and_range_boundaries() {
     }
 
     let ranges = "bytes=0-499|bytes=0-12345678901|bytes=0-123456789012|bytes=0-12345678901234567|bytes=0-12345678901234567890123|bytes=0-123456789012345678901234|bytes=0-9, 10-19, 20-29, 30-39, 40-49|bytes=-500|bytes=100-|bytes=99999999999999999999-100";
-    with_all_tiers("uri/range", || {
-        (targets.iter().map(|t| uri::parse_target_bytes(t)).collect::<Vec<_>>(), ranges.split('|').map(|r| range::parse_range_header(r.as_bytes()).and_then(|it| it.collect::<Result<Vec<_>, _>>())).collect::<Vec<_>>())
-    });
+    with_all_tiers_vs_scalar(
+        "uri/range",
+        || {
+            let uris = targets.iter().map(|t| uri::parse_target_bytes(t)).collect::<Vec<_>>();
+            let rngs = ranges
+                .split('|')
+                .map(|r| {
+                    let mut out = [range::ByteRangeSpec::From(0); 16];
+                    range::parse_byte_ranges_into(r.as_bytes(), &mut out).map(|n| out[..n].to_vec())
+                })
+                .collect::<Vec<_>>();
+            (uris, rngs)
+        },
+        || {
+            let uris = targets.iter().map(|t| marbhttp_header_secure::uri::parse_target_bytes(t)).collect::<Vec<_>>();
+            let rngs = ranges
+                .split('|')
+                .map(|r| {
+                    let mut out = [range::ByteRangeSpec::From(0); 16];
+                    marbhttp_header_secure::range::parse_byte_ranges_into(r.as_bytes(), &mut out).map(|n| out[..n].to_vec())
+                })
+                .collect::<Vec<_>>();
+            (uris, rngs)
+        },
+    );
 }
 
 #[test]
@@ -196,9 +234,14 @@ fn simd_tier_parity_fused_limits_and_lazy_get_all() {
         (ok_res, err_res, dups, checked, folded, cl, res_plain)
     };
 
+    let _ = assert_req_simd_vs_scalar::<32>("extra_req_scalar", req);
     let base = with_all_tiers("extra", eval_extra);
     assert!(matches!(base.0, Ok(SecureStatus::Complete(_))));
     assert_eq!((base.1, &base.2, &base.3, base.4, &base.5, base.6), (Err(span::SecureError::TooLarge), &vec![b"a".to_vec(), b"b".to_vec()], &Ok(Some(b"42".to_vec())), false, &Some(b"42".to_vec()), Ok(req.len())));
+    let mut r_plain = RequestN::<32>::default();
+    assert_eq!(span::parse_request(req, &mut r_plain), Ok(req.len()));
+    assert!(marbhttp_header_secure::validate_request_headers_strict(req, r_plain.headers_slice(), &tight, Some(r_plain.path), r_plain.version, Some(r_plain.method)).is_ok());
+    assert_eq!(marbhttp_header_secure::validate_request_headers_strict(req, r_plain.headers_slice(), &too_tight, Some(r_plain.path), r_plain.version, Some(r_plain.method)), Err(span::SecureError::TooLarge));
 }
 
 #[test]
@@ -278,6 +321,15 @@ Connection: keep-alive\r\n\r\n";
         (parsed_hdrs, short_hdrs, parsed_req, range_into, pct_results, lazy_vals)
     };
 
+    let hdr_block = &long_req[long_req.iter().position(|&b| b == b'\n').unwrap() + 1..];
+    let _ = assert_headers_simd_vs_scalar::<32>("avx2_long_hdr_block", hdr_block);
+    let _ = assert_req_simd_vs_scalar::<32>("avx2_long_req", long_req);
+    for r in range_inputs.split('|') {
+        let _ = assert_range_simd_vs_scalar("avx2_range", r.as_bytes(), 8);
+    }
+    for &u in percent_uris {
+        let _ = assert_uri_simd_vs_scalar("avx2_percent_uri", u, span::Span { off: 0, len: u.len() as u32 }, false);
+    }
     let base = with_all_tiers("avx2/range/percent/lazy", eval_suite);
     assert!(base.0.is_ok() && base.1[0].is_ok() && base.1[1].is_ok() && base.1[2] == Err(span::Error::Invalid) && base.2.is_ok() && base.4[0].1.is_ok());
     assert_eq!(
@@ -338,6 +390,13 @@ fn avx2_fused_secure_request_parity_across_tiers() {
     };
 
     let base = with_all_tiers("fused secure request", eval_all);
+    for (idx, raw) in cases.iter().enumerate() {
+        let _ = assert_req_simd_vs_scalar::<96>(&format!("fused_sec_req_{idx}"), raw);
+        let mut r_plain = RequestN::<96>::default();
+        assert_eq!(span::parse_request(raw, &mut r_plain), Ok(raw.len()));
+        let scalar_sec = marbhttp_header_secure::validate_request_headers_strict(raw, r_plain.headers_slice(), &SecureConfig::default().with_max_headers(96), Some(r_plain.path), r_plain.version, Some(r_plain.method));
+        assert_eq!(base[idx].as_ref().err(), scalar_sec.as_ref().err(), "fused secure vs scalar validate mismatch at idx={idx}");
+    }
     assert!(base[0].is_ok() && base[1].as_ref().unwrap().3 && base[1].as_ref().unwrap().4 && base[6].as_ref().unwrap().2 == Some(42));
     for (idx, err) in [
         (2, span::SecureError::DuplicateHost),
@@ -384,6 +443,9 @@ fn simd_tier_parity_resume_full_header_slice() {
         (out, rr, sr, pr, sp)
     };
 
+    let _ = assert_headers_simd_vs_scalar::<1>("resume_full_hdr_cap1", hdr_raw);
+    let _ = assert_req_simd_vs_scalar::<1>("resume_full_req_cap1", req_raw);
+    let _ = assert_resp_simd_vs_scalar::<1>("resume_full_resp_cap1", resp_raw);
     let base = with_all_tiers("resume full header slice", eval_resume_full);
     for &(r1, r2) in &base.0 {
         assert_eq!((r1, r2), (Err(span::Error::Incomplete), Err(span::Error::TooManyHeaders)));
@@ -432,6 +494,8 @@ fn simd_tier_parity_header_index_and_index_headers_into() {
 
         (bi1, idx1, idx1.get(KnownHeader::ContentLength, &boundary_req, act1).map(|v| v.to_vec()), bi2, err2, s_host, s_cl)
     };
+    let _ = assert_req_simd_vs_scalar::<16>("header_index_boundary_req", &boundary_req);
+    let _ = assert_req_simd_vs_scalar::<16>("header_index_bare_lf_req", bare_lf_req);
     let base = with_all_tiers("header_index and index_headers_into", eval_idx);
     assert_eq!(base.0, base.1);
     assert_eq!(base.2.as_deref(), Some(b"123".as_slice()));
@@ -483,6 +547,15 @@ fn simd_tier_parity_compat_short_error_restoration() {
         }
         results
     };
+    for &raw in req_cases {
+        let _ = assert_req_simd_vs_scalar::<2>("compat_short_req", raw);
+    }
+    for &raw in resp_cases {
+        let _ = assert_resp_simd_vs_scalar::<2>("compat_short_resp", raw);
+    }
+    for &raw in hdr_cases {
+        let _ = assert_headers_simd_vs_scalar::<2>("compat_short_hdr", raw);
+    }
     with_all_tiers("compat short error restoration", eval_compat);
 }
 
@@ -519,7 +592,10 @@ fn simd_tier_parity_lazy_batch_iter_and_folded_tiers() {
         let folds = fold_cases.iter().map(|&raw| lazy::has_folded_line(raw, &lazy::parse_head(raw).unwrap().0)).collect::<Vec<_>>();
         (by_next, folds)
     };
+    let scalar_multi = assert_req_simd_vs_scalar::<32>("lazy_batch_multi", &multi).unwrap();
+    let scalar_items: Vec<Vec<u8>> = scalar_multi.4.iter().filter(|(k, _)| k.eq_ignore_ascii_case(b"x-item")).map(|(_, v)| v.clone()).collect();
     let base = with_all_tiers("lazy batch iter and folded tiers", eval_lazy);
+    assert_eq!(base.0, scalar_items);
     assert_eq!(base.1, vec![false, true, false, true, true]);
 }
 
@@ -550,6 +626,7 @@ fn simd_tier_parity_resume_64b_splits_and_pipelined() {
         assert_eq!(r_full, head_len);
         outs
     };
+    let _ = assert_req_simd_vs_scalar::<32>("resume_64b_pipelined", &raw);
     with_all_tiers("resume 64B splits and pipelined", eval_pipe);
 }
 
@@ -596,6 +673,12 @@ fn simd_tier_parity_short_rest_targets_and_max_target() {
             .collect::<Vec<_>>();
         (results, inv_res)
     };
+    for &(raw, _) in valid_cases {
+        let _ = assert_req_simd_vs_scalar::<64>("short_rest_valid", raw);
+    }
+    for &(raw, _) in invalid_cases {
+        let _ = assert_req_simd_vs_scalar::<64>("short_rest_invalid", raw);
+    }
     with_all_tiers("short REST targets and max_target", eval_short);
 }
 
@@ -623,6 +706,7 @@ fn assert_req_matches_plain(raw: &[u8], cfg: &SecureConfig, plain: &span::Reques
 }
 
 fn check_underscore_req(label: &str, raw: &[u8], lenient_cfg: &SecureConfig, missing_host: bool) {
+    let _ = assert_req_simd_vs_scalar::<64>(label, raw);
     let (plain, count, strict_res, len_res) = with_all_tiers(label, || {
         let (mut req_plain, mut req_strict) = (span::Request::default(), span::Request::default());
         let plain = span::parse_request(raw, &mut req_plain);
@@ -658,6 +742,7 @@ fn underscore_headers_strict_rejected_and_lenient_accepted_all_positions() {
         check_underscore_req(&format!("underscore_req_{idx}"), raw, &lenient_cfg, idx == 0);
     }
     let smuggling = build_padded_req(&[(b"Host", b"api.example.com", b"\r\n"), (b"X-Pad", b"0123456789abcdef0123456789abcdef", b"\r\n"), (b"Content_Length", b"5", b"\r\n")], b"\r\n");
+    let _ = assert_req_simd_vs_scalar::<64>("underscore_smuggling_scalar", &smuggling);
     let res = with_all_tiers("underscore_smuggling_content_length", || span::parse_request_secure(&smuggling, &mut span::Request::default(), &lenient_cfg));
     assert_eq!(res, Err(span::SecureError::UnderscoreInHeaderName));
 }
@@ -679,6 +764,7 @@ fn bare_lf_headers_strict_rejected_and_lenient_accepted_including_with_underscor
     ];
     let (lf_only_cfg, both_cfg) = (SecureConfig::new().with_strict_crlf(false), SecureConfig::new().with_strict_crlf(false).with_strict_no_underscores(false));
     for (idx, raw) in cases.iter().enumerate() {
+        let _ = assert_req_simd_vs_scalar::<64>(&format!("bare_lf_req_scalar_{idx}"), raw);
         let (cnt, strict_res, lf_res, both_res) = with_all_tiers(&format!("bare_lf_req_{idx}"), || {
             let mut req_plain = span::Request::default();
             assert_eq!(span::parse_request(raw, &mut req_plain), Ok(raw.len()));
@@ -721,6 +807,10 @@ fn relaxed_header_values_accepted_with_config_and_rejected_strict() {
     let hdr_block = b"Host: api.example.com\r\nX-Pad: 0123456789abcdef0123456789abcdef\r\nX-Rel: a\x0bb\x7fc\r\nX-End: done\r\n\r\n";
     let resp_raw = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nX-Pad: 0123456789abcdef0123456789abcdef\r\nX-Rel: a\x0bb\x7fc\r\nServer: marb\r\n\r\n";
     let resp_sec_cfg = SecureConfig::new().with_allow_relaxed_header_values(true);
+    let _ = assert_headers_simd_vs_scalar::<16>("relaxed_hdr_strict_scalar", hdr_block);
+    let _ = assert_resp_simd_vs_scalar::<64>("relaxed_resp_strict_scalar", resp_raw);
+    assert_eq!(span::diagnostic::diagnose_headers_with_config(hdr_block, 16, &relaxed_cfg), None);
+    assert_eq!(span::diagnostic::diagnose_response_with_config(resp_raw, 64, &relaxed_cfg), None);
     let (hres, rres, sres) = with_all_tiers("relaxed_headers_and_resp", || {
         let mut hs = [span::Header::default(); 16];
         assert_eq!(span::parse_headers(hdr_block, &mut hs), Err(span::Error::Invalid));
@@ -744,6 +834,8 @@ fn relaxed_header_values_accepted_with_config_and_rejected_strict() {
 fn span_config_non_relaxed_leniencies_interleaved_and_resumed() {
     let resp_raw = b"HTTP/1.1  200   OK\r\nDate: Tue, 29 Dec 2026 12:00:00 GMT\r\nX-Pad-Before: 0123456789abcdef0123456789abcdef\r\nServer : upstream/1.0\r\nX-Fold: part1\r\n part2\r\nX-Pad-After: fedcba9876543210fedcba9876543210\r\nContent-Length: 0\r\n\r\n";
     let resp_cfg = span::SpanConfig::new().with_allow_multiple_spaces_in_response_status_delimiters(true).with_allow_spaces_after_header_name_in_responses(true).with_allow_obsolete_multiline_headers_in_responses(true);
+    assert_eq!(span::diagnostic::diagnose_response_with_config(resp_raw, 64, &resp_cfg), None);
+    let _ = assert_resp_simd_vs_scalar::<64>("span_cfg_resp_strict_scalar", resp_raw);
     with_all_tiers("span_cfg_resp_interleaved", || {
         let mut r = span::Response::default();
         assert_eq!(span::parse_response_with_config(resp_raw, &mut r, &resp_cfg), Ok(resp_raw.len()));
@@ -796,6 +888,8 @@ fn underscore_headers_across_simd_block_boundaries() {
     let multi_us: Vec<u8> = [b"X-".as_slice(), &[b'a'; 20], b"_", &[b'b'; 45], b"_End"].concat();
     let req_multi = build_padded_req(&[(b"Host", b"api.example.com", b"\n"), (&multi_us, b"multi-ok", b"\r\n"), (b"Accept", b"*/*", b"\r\n")], b"\r\n");
     let resp_multi = [b"HTTP/1.1 200 OK\r\nContent-Length: 0\n".as_slice(), &multi_us, b": resp-multi-ok\r\nServer: marb\r\n\r\n"].concat();
+    let _ = assert_req_simd_vs_scalar::<64>("us_boundary_multi_req_scalar", &req_multi);
+    let _ = assert_resp_simd_vs_scalar::<64>("us_boundary_multi_resp_scalar", &resp_multi);
     let (rres, sres) = with_all_tiers("us_boundary_multi_req_and_resp", || {
         let (mut req, mut resp) = (span::Request::default(), span::Response::default());
         let rres = span::parse_request_secure(&req_multi, &mut req, &both_cfg);

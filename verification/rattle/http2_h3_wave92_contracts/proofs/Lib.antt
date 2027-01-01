@@ -2,13 +2,14 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use suc
-from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists, with_powers
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next, has_some
 from Rattle.http2_h3_wave92_contracts.crate.needs use
     effective_goaway_min_id-returns-clause-exact-goal,
     effective_goaway_min_id-returns-clause-le_all-goal
 from Rattle.http2_h3_wave92_contracts.specs use min_list_spec
 from RattleGenerated.Prelude use List, Some, drop, length, min, ℕ, ◌<◌, ◌≡◌
+from native.Bits use bit_laws, digit_laws
 from native.List use elements, get_elem?, lengths
 
 pub min_list_step :
@@ -19,7 +20,7 @@ pub min_list_step :
 min_list_step xs i acc v hlt hget = grind (drop_next xs i v hget)
 
 pub ruleset default_tactic = (
-    auto, with_elements, with_lists, elements, lengths, at_bound, drop_next, has_some,
+    auto, with_elements, with_lists, with_powers, bit_laws, digit_laws, elements, lengths, at_bound, drop_next, has_some,
     min_list_step
 )
 

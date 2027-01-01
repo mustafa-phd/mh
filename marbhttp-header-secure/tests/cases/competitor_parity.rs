@@ -1,4 +1,4 @@
-use crate::common::enc_with;
+use crate::common::{assert_enc_err, enc_with};
 use marbhttp_header_secure::{
     content_disposition::{encode_ext_value, encode_utf8_ext_value, parse_content_disposition, ContentDisposition, DispositionError, DispositionType},
     cookie::{default_path, domain_matches, find_cookie_multi, parse_cookies_multi, parse_set_cookie, path_matches, CookieError, HttpDate, SetCookie},
@@ -162,15 +162,14 @@ fn structured_query_encoding_no_std() {
 
 #[test]
 fn structured_content_disposition_builder_and_rfc8187_no_std() {
-    let mut buf = [0u8; 160];
-    let mut sink = SliceSink::new(&mut buf);
     assert_eq!(enc_with(160, |s| encode_utf8_ext_value(Some(b"en"), "résumé 2026.pdf", s)), b"UTF-8'en'r%C3%A9sum%C3%A9%202026.pdf");
 
     // Reject CR/LF/NUL/CTL in value, charset, language
     for bad in ["bad\r\nname", "bad\nname", "bad\0name", "bad\tname", "bad\x7fname"] {
-        assert_eq!((encode_utf8_ext_value(None, bad, &mut sink), sink.as_slice().is_empty()), (Err(DispositionError::ControlChar), true));
+        assert_enc_err(160, DispositionError::ControlChar, |s| encode_utf8_ext_value(None, bad, s));
     }
-    assert_eq!((encode_ext_value(b"", None, b"a", &mut sink), encode_ext_value(b"UTF-8", Some(b"-en"), b"a", &mut sink)), (Err(DispositionError::InvalidCharset), Err(DispositionError::InvalidExtValue)));
+    assert_enc_err(160, DispositionError::InvalidCharset, |s| encode_ext_value(b"", None, b"a", s));
+    assert_enc_err(160, DispositionError::InvalidExtValue, |s| encode_ext_value(b"UTF-8", Some(b"-en"), b"a", s));
 
     // Fluent builder + encode_with_filename_utf8 + full round-trip
     let cd = ContentDisposition::attachment().with_name(b"upload").with_filename(b"resume.pdf");
@@ -183,7 +182,7 @@ fn structured_content_disposition_builder_and_rfc8187_no_std() {
 
     // Duplicate filename_ext is rejected
     let dup_cd = ContentDisposition::inline().with_filename_ext(parsed.filename_ext.unwrap());
-    assert_eq!(dup_cd.encode_with_filename_utf8(None, "x.txt", &mut SliceSink::new(&mut [0u8; 64])), Err(DispositionError::DuplicateParameter));
+    assert_enc_err(64, DispositionError::DuplicateParameter, |s| dup_cd.encode_with_filename_utf8(None, "x.txt", s));
 }
 
 #[cfg(feature = "alloc")]

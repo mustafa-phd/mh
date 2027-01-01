@@ -121,7 +121,7 @@ pub use pool::{
     AcquireOutcome, AltSvcPoolDecision, ConnectionPool, DialFinishOutcome, DialOutcome, MuxAcquireOutcome, MuxConnId, MuxConnState, MuxPoolStats, MuxReleaseOutcome, PoolConfig, PoolError, PoolKey, PoolKeyRef, PoolStats,
     ReuseOrder,
 };
-pub use priority::{sfv, ExtensiblePriority};
+pub use priority::{sfv, ExtensiblePriority, Incremental, UploadComplete, UploadLength, UploadLimit, UploadOffset};
 pub use range::{format_content_range, format_unsatisfied_content_range, parse_content_range, ContentRange, RangeError, ResolvedByteRange};
 #[cfg(feature = "alloc")]
 pub use redirect::sanitize_redirect_headers;
@@ -146,7 +146,16 @@ pub use validate::{
 pub use validate::{matches_obfuscated_header, OBF_CONN, OBF_FRAMING, OBF_TRAILER};
 #[doc(hidden)]
 #[macro_export]
-macro_rules! impl_error_display { ($ty:ty { $($var:ident => $msg:literal),+ $(,)? }) => { impl core::fmt::Display for $ty { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.write_str(match *self { $(Self::$var => $msg,)+ }) } } impl core::error::Error for $ty {} }; }
+macro_rules! impl_error_display {
+    ($ty:ty { $($var:ident => $msg:literal),+ $(,)? }) => {
+        impl core::fmt::Display for $ty {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str(match *self { $(Self::$var => $msg,)+ })
+            }
+        }
+        impl core::error::Error for $ty {}
+    };
+}
 #[doc(hidden)]
 #[macro_export]
 macro_rules! doc_err_enum {
@@ -227,19 +236,36 @@ macro_rules! doc_enum {
 macro_rules! pub_consts { ($($doc:literal => $name:ident: $ty:ty = $val:expr;)*) => { $(#[doc = $doc] pub const $name: $ty = $val;)* }; }
 #[doc(hidden)]
 #[macro_export]
-macro_rules! impl_default { ($ty:ty => $expr:expr) => { impl Default for $ty { #[inline] fn default() -> Self { $expr } } }; ($($ty:ty => $expr:expr;)+) => { $(impl Default for $ty { #[inline] fn default() -> Self { $expr } })+ }; }
+macro_rules! impl_default {
+    ($ty:ty => $expr:expr) => { impl Default for $ty { #[inline] fn default() -> Self { $expr } } };
+    ($($ty:ty => $expr:expr;)+) => { $(impl Default for $ty { #[inline] fn default() -> Self { $expr } })+ };
+}
 #[doc(hidden)]
 #[macro_export]
-macro_rules! doc_struct_enum { ($(#[$m:meta])* pub enum $name:ident $(<$lt:lifetime>)? { $($var:ident => $vdoc:literal { $($field:ident: $ty:ty => $fdoc:literal,)* })* }) => { $(#[$m])* pub enum $name $(<$lt>)? { $(#[doc = $vdoc] $var { $(#[doc = $fdoc] $field: $ty,)* },)* } }; }
+macro_rules! doc_struct_enum {
+    ($(#[$m:meta])* pub enum $name:ident $(<$lt:lifetime>)? { $($var:ident => $vdoc:literal { $($field:ident: $ty:ty => $fdoc:literal,)* })* }) => {
+        $(#[$m])* pub enum $name $(<$lt>)? { $(#[doc = $vdoc] $var { $(#[doc = $fdoc] $field: $ty,)* },)* }
+    };
+}
 #[doc(hidden)]
 #[macro_export]
 macro_rules! pub_getters {
     () => {};
-    ($(#[$a:meta])* const $name:ident $(<$lt:lifetime>)? (&$self:ident $(, $p:ident: $pt:ty)*) -> $ty:ty => $body:expr, $doc:literal; $($rest:tt)*) => { #[doc = $doc] $(#[$a])* pub const fn $name $(<$lt>)? (&$self $(, $p: $pt)*) -> $ty { $body } $crate::pub_getters!($($rest)*); };
-    ($(#[$a:meta])* $name:ident $(<$lt:lifetime>)? (&$self:ident $(, $p:ident: $pt:ty)*) -> $ty:ty => $body:expr, $doc:literal; $($rest:tt)*) => { #[doc = $doc] $(#[$a])* pub fn $name $(<$lt>)? (&$self $(, $p: $pt)*) -> $ty { $body } $crate::pub_getters!($($rest)*); };
+    ($(#[$a:meta])* const $name:ident $(<$lt:lifetime>)? (&$self:ident $(, $p:ident: $pt:ty)*) -> $ty:ty => $body:expr, $doc:literal; $($rest:tt)*) => {
+        #[doc = $doc] $(#[$a])* pub const fn $name $(<$lt>)? (&$self $(, $p: $pt)*) -> $ty { $body }
+        $crate::pub_getters!($($rest)*);
+    };
+    ($(#[$a:meta])* $name:ident $(<$lt:lifetime>)? (&$self:ident $(, $p:ident: $pt:ty)*) -> $ty:ty => $body:expr, $doc:literal; $($rest:tt)*) => {
+        #[doc = $doc] $(#[$a])* pub fn $name $(<$lt>)? (&$self $(, $p: $pt)*) -> $ty { $body }
+        $crate::pub_getters!($($rest)*);
+    };
     ($($doc:literal => $vis:vis fn $name:ident(&$this:ident $(, $arg:ident: $aty:ty)*) -> $ret:ty { $($body:tt)* };)+) => { $(#[doc = $doc] #[inline] $vis fn $name(&$this $(, $arg: $aty)*) -> $ret { $($body)* })+ };
-    ($($doc:literal => $vis:vis const fn $name:ident(&$this:ident $(, $arg:ident: $aty:ty)*) -> $ret:ty { $($body:tt)* };)+) => { $(#[doc = $doc] #[inline] $vis const fn $name(&$this $(, $arg: $aty)*) -> $ret { $($body)* })+ };
-    ($($doc:literal => $vis:vis fn $name:ident(&mut $this:ident $(, $arg:ident: $aty:ty)*) $(-> $ret:ty)? { $($body:tt)* };)+) => { $(#[doc = $doc] #[inline] $vis fn $name(&mut $this $(, $arg: $aty)*) $(-> $ret)? { $($body)* })+ };
+    ($($doc:literal => $vis:vis const fn $name:ident(&$this:ident $(, $arg:ident: $aty:ty)*) -> $ret:ty { $($body:tt)* };)+) => {
+        $(#[doc = $doc] #[inline] $vis const fn $name(&$this $(, $arg: $aty)*) -> $ret { $($body)* })+
+    };
+    ($($doc:literal => $vis:vis fn $name:ident(&mut $this:ident $(, $arg:ident: $aty:ty)*) $(-> $ret:ty)? { $($body:tt)* };)+) => {
+        $(#[doc = $doc] #[inline] $vis fn $name(&mut $this $(, $arg: $aty)*) $(-> $ret)? { $($body)* })+
+    };
 }
 /// Defines a protocol-specific streaming `CapsuleReader` wrapper around [`crate::capsule::RawCapsuleReader`].
 #[doc(hidden)]
@@ -1106,7 +1132,7 @@ fn eq_ascii_ci_16<const FORBID_DELIM: bool>(a: &[u8; 16], b: &[u8; 16]) -> bool 
     }
     !is_nonzero16(bad)
 }
-#[inline(always)]
+#[inline]
 pub(crate) fn eq_ascii_ci_fast_ex<const FORBID_DELIM: bool>(a: &[u8], b: &[u8]) -> bool {
     let len = a.len();
     if len != b.len() {
@@ -1574,28 +1600,34 @@ pub(crate) fn write_raw_quoted<S: ByteSink + ?Sized, E: Copy + From<SinkOverflow
     walk_quoted_chunks::<false, _>(val, bad, ctl_err, syn_err, |seg| Ok(out.try_extend_from_slice(seg)?))?;
     Ok(out.try_push(b'"')?)
 }
-#[inline]
-pub(crate) fn write_quoted_escaped<S: ByteSink + ?Sized, E: From<SinkOverflow>>(val: &[u8], bad: impl Fn(u8) -> bool, err: E, out: &mut S) -> Result<(), E> {
-    out.try_push(b'"')?;
+#[inline(never)]
+fn write_quoted_escaped_dyn(val: &[u8], bad: fn(u8) -> bool, out: &mut dyn ByteSink) -> Result<(), bool> {
+    out.try_push(b'"').map_err(|_| true)?;
     let mut i = 0usize;
     while i < val.len() {
         let next = scan_clean_quoted(val, i);
         if next > i {
-            out.try_extend_from_slice(&val[i..next])?;
+            out.try_extend_from_slice(&val[i..next]).map_err(|_| true)?;
         }
         if next == val.len() {
             break;
         }
         let b = val[next];
-        bail_if!(bad(b), err);
+        if bad(b) {
+            return Err(false);
+        }
         if b == b'"' || b == b'\\' {
-            out.try_extend_from_slice(&[b'\\', b])?;
+            out.try_extend_from_slice(&[b'\\', b]).map_err(|_| true)?;
         } else {
-            out.try_push(b)?;
+            out.try_push(b).map_err(|_| true)?;
         }
         i = next + 1;
     }
-    Ok(out.try_push(b'"')?)
+    out.try_push(b'"').map_err(|_| true)
+}
+#[inline]
+pub(crate) fn write_quoted_escaped<E: From<SinkOverflow>>(val: &[u8], bad: fn(u8) -> bool, err: E, out: &mut dyn ByteSink) -> Result<(), E> {
+    write_quoted_escaped_dyn(val, bad, out).map_err(|overflow| if overflow { SinkOverflow.into() } else { err })
 }
 #[inline(always)]
 pub(crate) fn find_byte_from(s: &[u8], i: usize, delim: u8) -> usize {

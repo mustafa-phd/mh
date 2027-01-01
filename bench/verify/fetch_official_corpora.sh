@@ -15,8 +15,8 @@ usage() {
 Usage: bench/verify/fetch_official_corpora.sh [OPTIONS]
 
 Idempotently downloads all 12 pinned official upstream HTTP/HPACK/QPACK/Structured-Field/
-URL/Smuggling/Cookie/CORS/Cache/Fetch test corpora into a private user-owned local cache
-directory (default: $MH_CORPORA_DIR or ${XDG_CACHE_HOME:-$HOME/.cache}/mh_corpora)
+URL/Smuggling/Cookie/CORS/Cache/Fetch/MIME-Sniffing test corpora into a private user-owned
+local cache directory (default: $MH_CORPORA_DIR or ${XDG_CACHE_HOME:-$HOME/.cache}/mh_corpora)
 without ever dirtying the git working tree.
 
 Fetched corpora (12 suites, all pinned to verified commit SHAs / SHA-256 digests):
@@ -28,10 +28,10 @@ Fetched corpora (12 suites, all pinned to verified commit SHAs / SHA-256 digests
   6. nodejs/llhttp                 (HTTP/1.1 request & response parser fixtures)
   7. WPT eventsource/resources     (WHATWG Server-Sent Events test fixtures)
   8. kazu-yamamoto/h3spec          (RFC 9114 / RFC 9204 HTTP/3 conformance vectors)
-  9. WPT cookies/                  (WPT RFC 6265bis Cookie fixtures, via wpt-cookies-cors)
- 10. WPT cors/                     (WPT Fetch CORS fixtures, via wpt-cookies-cors)
- 11. http-tests/cache-tests        (RFC 9111 HTTP cache suite; pinned by default, override via --cache-tests-sha)
- 12. WPT fetch/api/headers/        (WPT Fetch HTTP header validation fixtures, via wpt-fetch-headers)
+  9. WPT cookies/ + cors/          (WPT RFC 6265bis Cookie & Fetch CORS fixtures, via wpt-cookies-cors)
+ 10. http-tests/cache-tests        (RFC 9111 HTTP cache suite; pinned by default, override via --cache-tests-sha)
+ 11. WPT fetch/api/headers/        (WPT Fetch HTTP header validation fixtures, via wpt-fetch-headers)
+ 12. WPT mimesniff/mime-types/     (WHATWG MIME Sniffing / RFC 9110 §8.3.1 media-type fixtures, via wpt-mimesniff)
 
 Note: Built-in offline vectors for RFC 9111 Cache, WPT Cookie/CORS, RFC 9421
 HTTP Message Signatures, and RFC 9530 Digest always run inside rfc_conformance
@@ -402,6 +402,10 @@ main() {
         "https://github.com/web-platform-tests/wpt.git" \
         "078ddfbdf50e1444e3de9f3f47de93bee84e28c0" \
         "fetch/api/headers/"
+    fetch_git_repo "wpt-mimesniff" \
+        "https://github.com/web-platform-tests/wpt.git" \
+        "078ddfbdf50e1444e3de9f3f47de93bee84e28c0" \
+        "mimesniff/mime-types/resources/"
 
     printf '[corpora] Summary: dir=%s fetched=%d cached=%d failed=%d\n' "$CORPORA_DIR" "$FETCHED" "$CACHED" "$FAILED"
     printf '[corpora] Run with: cargo run --release -p bench --bin rfc_conformance -- --corpora-dir %s\n' "$CORPORA_DIR"

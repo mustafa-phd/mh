@@ -1,3 +1,4 @@
+use crate::common::{assert_enc_err, enc_with, with_sink};
 use marbhttp_header_secure::{
     _swar,
     binary_http::{
@@ -92,11 +93,9 @@ fn priority_sfv_dedup_stack_tiers_nostd_safe() {
     for (i, entry) in entries.iter_mut().enumerate() {
         entry.0 = &keys_buf[i * 4..i * 4 + 3];
     }
-    let mut out_buf = [0u8; 1024];
-    let mut sink = SliceSink::new(&mut out_buf);
-    let n = sfv::encode_params(&entries, &mut sink).unwrap();
-    assert!(n > 0);
-    let written = core::str::from_utf8(sink.as_slice()).unwrap();
+    let out = enc_with(1024, |s| sfv::encode_params(&entries, s));
+    assert!(!out.is_empty());
+    let written = core::str::from_utf8(&out).unwrap();
     assert!(written.contains(";k00=0") && written.contains(";k39=39"));
 }
 
@@ -130,14 +129,11 @@ fn unified_uri_pchar_and_dot_segment_normalizers() {
     let mut sink = SliceSink::new(&mut buf);
     assert_eq!(normalize_path(b"/clean/path/here", &mut sink).unwrap(), Decoded::Borrowed(b"/clean/path/here"));
 
-    let mut sink = SliceSink::new(&mut buf);
-    let Decoded::Written(n) = normalize_path(b"/a/b/../c/%7euser/./d", &mut sink).unwrap() else {
-        panic!("expected written");
-    };
-    assert_eq!(&sink.as_slice()[..n], b"/a/c/~user/d");
+    let (res, written_bytes) = with_sink::<1024, _>(|s| normalize_path(b"/a/b/../c/%7euser/./d", s));
+    assert_eq!(res, Ok(Decoded::Written(b"/a/c/~user/d".len())));
+    assert_eq!(written_bytes, b"/a/c/~user/d");
 
-    let mut sink = SliceSink::new(&mut buf);
-    assert_eq!(normalize_path(b"/a/../../b", &mut sink), Err(UriNormalizeError::PathTraversal));
+    assert_enc_err(1024, UriNormalizeError::PathTraversal, |s| normalize_path(b"/a/../../b", s));
 
     // Relative resolution with dot segments, empty segments, and deep (>64) path
     let mut deep_rel = [0u8; 300];
@@ -150,10 +146,8 @@ fn unified_uri_pchar_and_dot_segment_normalizers() {
     pos += 3;
     deep_rel[pos] = b'z';
     pos += 1;
-    let mut out = [0u8; 512];
-    let mut out_sink = SliceSink::new(&mut out);
-    let rn = resolve_reference(b"http://example.com/", &deep_rel[..pos], &mut out_sink).unwrap();
-    let resolved = core::str::from_utf8(&out_sink.as_slice()[..rn]).unwrap();
+    let out = enc_with(512, |s| resolve_reference(b"http://example.com/", &deep_rel[..pos], s));
+    let resolved = core::str::from_utf8(&out).unwrap();
     assert!(resolved.starts_with("http://example.com/a/a/") && resolved.ends_with("/z"));
 
     // > MAX_NORMALIZE_DEPTH (256) returns PathTooDeep
@@ -163,9 +157,7 @@ fn unified_uri_pchar_and_dot_segment_normalizers() {
         too_deep[i * 2 + 1] = b'/';
     }
     too_deep[520..522].copy_from_slice(b"./");
-    let mut out2 = [0u8; 1024];
-    let mut out_sink2 = SliceSink::new(&mut out2);
-    assert_eq!(resolve_reference(b"http://example.com/", &too_deep[..522], &mut out_sink2), Err(UriResolveError::PathTooDeep));
+    assert_enc_err(1024, UriResolveError::PathTooDeep, |s| resolve_reference(b"http://example.com/", &too_deep[..522], s));
 }
 
 #[test]

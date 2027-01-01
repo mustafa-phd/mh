@@ -8,7 +8,7 @@ const V4: fn(u8, u8, u8, u8) -> IpAddr = |a, b, c, d| IpAddr::V4(Ipv4Addr::new(a
 const V6: fn(u16, u16, u16, u16, u16, u16, u16, u16) -> IpAddr = |a, b, c, d, e, f, g, h| IpAddr::V6(Ipv6Addr::new(a, b, c, d, e, f, g, h));
 
 fn setup_masque_pair() -> (H3Connection, H3Connection) {
-    let cfg = H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true);
+    let cfg = crate::common::h3_cfg().with_enable_connect_protocol(true).with_enable_h3_datagram(true);
     let (mut cli, mut srv, mut cw, mut sw) = (H3Connection::new_client_established(cfg), H3Connection::new_established(cfg), Vec::new(), Vec::new());
     cli.encode_local_control_stream(&mut cw).unwrap();
     srv.encode_local_control_stream(&mut sw).unwrap();
@@ -758,7 +758,7 @@ fn p1_proxy_status_next_protocol_accepts_token_and_byte_sequence() {
 }
 
 #[test]
-fn wave114_proxy_status_dos_bounds_header_len_params_and_param_len() {
+fn proxy_status_dos_bounds_header_len_params_and_param_len() {
     // 1. MAX_PROXY_STATUS_HEADER_LEN: exact limit passes, +1 byte rejected.
     let mut at_hdr_len = b"p;details=\"".to_vec();
     // Build multiple entries to reach exact MAX_PROXY_STATUS_HEADER_LEN without violating MAX_PROXY_STATUS_PARAM_LEN.

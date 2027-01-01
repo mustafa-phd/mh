@@ -210,6 +210,7 @@ pub fn media_qvalue_milli(whole: u8, frac: u16) -> Option<u16>
 pub fn cache_heuristic_freshness_secs(delta_secs: u64, pct: u64, max_age: u64) -> u64
     requires { pct ≤ 100 }
     requires { delta_secs ≤ 1000000000000 }
+    ensures { result ≡ min ((delta_secs * pct) / 100) max_age }
     ensures { result ≤ max_age }
     ensures { result ≤ delta_secs }
 {
@@ -250,6 +251,7 @@ pub fn header_span_end_checked(off: usize, len: usize, buf_len: usize) -> Option
 pub fn content_coding_mask_has(mask: u8, bit: u8) -> bool
     requires { bit ≤ 31 }
     ensures { bit ≡ 0 → result ≡ false }
+    ensures { result ≡ true ↔ (bit ≢ 0) × (bit_and mask bit ≢ 0) }
 {
     bit != 0 && (mask & bit) != 0
 }
@@ -261,6 +263,10 @@ pub fn content_coding_mask_has(mask: u8, bit: u8) -> bool
 pub fn header_map_pack_next(next: u32, is_head: bool, known_id: u8, sensitive: bool) -> u32
     requires { next ≤ 8388607 }
     requires { known_id ≤ 127 }
+    ensures { bit_and result 8388607 ≡ next }
+    ensures { bit_and (result / 16777216) 127 ≡ known_id }
+    ensures { (bit_and result 2147483648 ≢ 0) ↔ (is_head ≡ true) }
+    ensures { (bit_and result 8388608 ≢ 0) ↔ (sensitive ≡ true) }
 {
     let k = (known_id as u32) << 24;
     let h: u32 = if is_head { 2_147_483_648 } else { 0 };
@@ -272,6 +278,7 @@ pub fn header_map_pack_next(next: u32, is_head: bool, known_id: u8, sensitive: b
 /// extracts the 23-bit `next_same` slot index (`<= SLOT_NONE = 0x007f_ffff`).
 #[total]
 pub fn header_map_unpack_next_same(packed: u32) -> u32
+    ensures { result ≡ bit_and packed 8388607 }
     ensures { result ≤ 8388607 }
 {
     packed & 8_388_607
@@ -281,6 +288,7 @@ pub fn header_map_unpack_next_same(packed: u32) -> u32
 /// extracts the 7-bit `KnownHeader` discriminant (`0..=127`, where `127 = KNOWN_NONE`).
 #[total]
 pub fn header_map_unpack_known_id(packed: u32) -> u8
+    ensures { result ≡ bit_and (packed / 16777216) 127 }
     ensures { result ≤ 127 }
 {
     ((packed >> 24) & 127) as u8
@@ -290,6 +298,8 @@ pub fn header_map_unpack_known_id(packed: u32) -> u8
 /// verifies that `HEAD_BIT` (`1 << 31`) and `SENSITIVE_BIT` (`1 << 23`) are disjoint flag bits.
 #[total]
 pub fn header_map_slot_flags(packed: u32) -> (bool, bool)
+    ensures { (result.0 ≡ true) ↔ (bit_and packed 2147483648 ≢ 0) }
+    ensures { (result.1 ≡ true) ↔ (bit_and packed 8388608 ≢ 0) }
     ensures { packed ≡ 0 → result ≡ (false, false) }
 {
     ((packed & 2_147_483_648) != 0, (packed & 8_388_608) != 0)

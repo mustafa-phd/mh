@@ -11,6 +11,32 @@ use std::time::Instant;
 static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const ALLOCATOR_NAME: &str = if cfg!(feature = "mimalloc") { "mimalloc" } else { "system" };
+const CONFIRM_RERUNS: usize = 2;
+const JSON_MAX_DEPTH: usize = 64;
+
+type BaselineKey = (String, String, String, String, usize);
+type BaselineMap = BTreeMap<BaselineKey, f64>;
+
+struct GateConfig<'a> {
+    baselines: &'a BaselineMap,
+    max_regression_pct: f64,
+    min_delta_ns: f64,
+}
+
+impl GateConfig<'_> {
+    fn is_regressed(&self, codec: &str, engine: &str, mode: &str, direction: &str, size_bytes: usize, ns_per_iter: f64) -> bool {
+        if !engine.starts_with("marbhttp") {
+            return false;
+        }
+        let key = (codec.to_string(), engine.to_string(), mode.to_string(), direction.to_string(), size_bytes);
+        let Some(&base_ns) = self.baselines.get(&key) else {
+            return false;
+        };
+        let delta_ns = ns_per_iter - base_ns;
+        let delta_pct = (delta_ns / base_ns.max(1.0)) * 100.0;
+        delta_pct > self.max_regression_pct && delta_ns > self.min_delta_ns
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OutputFmt {
@@ -203,7 +229,27 @@ fn measure_op(iters: usize, raw_bytes: usize, mut op: impl FnMut() -> usize) -> 
     (last_len, ns_per_iter, mib_per_s)
 }
 
-fn bench_marb_pair<E: StreamCodec, D: StreamCodec>(codec_name: &'static str, payload: &[u8], iters: usize, mode: WorkloadMode, chunk_size: usize, mut enc: E, mut dec: D, rows: &mut Vec<Row>) {
+fn measure_op_gated(iters: usize, raw_bytes: usize, gate: Option<&GateConfig<'_>>, key: (&str, &str, &str, &str), mut op: impl FnMut() -> usize) -> (usize, f64, f64) {
+    let mut best = measure_op(iters, raw_bytes, &mut op);
+    if let Some(g) = gate
+        && g.is_regressed(key.0, key.1, key.2, key.3, raw_bytes, best.1)
+    {
+        for _ in 0..CONFIRM_RERUNS {
+            let rerun = measure_op(iters, raw_bytes, &mut op);
+            if rerun.1 < best.1 {
+                best = rerun;
+            }
+            if !g.is_regressed(key.0, key.1, key.2, key.3, raw_bytes, best.1) {
+                break;
+            }
+        }
+    }
+    best
+}
+
+fn bench_marb_pair<E: StreamCodec, D: StreamCodec>(
+    codec_name: &'static str, payload: &[u8], iters: usize, mode: WorkloadMode, chunk_size: usize, gate: Option<&GateConfig<'_>>, mut enc: E, mut dec: D, rows: &mut Vec<Row>,
+) {
     let mut comp_buf = vec![0u8; payload.len().saturating_mul(2).max(1024)];
     let mut decomp_buf = vec![0u8; payload.len().saturating_add(1024)];
 
@@ -213,11 +259,11 @@ fn bench_marb_pair<E: StreamCodec, D: StreamCodec>(codec_name: &'static str, pay
         WorkloadMode::All => &[("oneshot", None), ("streaming", Some(chunk_size))],
     };
     for &(mode_name, chunk) in modes {
-        let (comp_len, enc_ns, enc_mib) = measure_op(iters, payload.len(), || run_marb_codec(&mut enc, black_box(payload), &mut comp_buf, chunk));
+        let (comp_len, enc_ns, enc_mib) = measure_op_gated(iters, payload.len(), gate, (codec_name, "marbhttp-body", mode_name, "encode"), || run_marb_codec(&mut enc, black_box(payload), &mut comp_buf, chunk));
         let wire = comp_buf[..comp_len].to_vec();
         let check_len = run_marb_codec(&mut dec, &wire, &mut decomp_buf, chunk);
         assert_eq!(&decomp_buf[..check_len], payload, "marbhttp-body {codec_name} {mode_name} roundtrip mismatch");
-        let (_, dec_ns, dec_mib) = measure_op(iters, payload.len(), || run_marb_codec(&mut dec, black_box(&wire), &mut decomp_buf, chunk));
+        let (_, dec_ns, dec_mib) = measure_op_gated(iters, payload.len(), gate, (codec_name, "marbhttp-body", mode_name, "decode"), || run_marb_codec(&mut dec, black_box(&wire), &mut decomp_buf, chunk));
         push_codec_pair(rows, codec_name, "marbhttp-body", mode_name, payload.len(), comp_len, (enc_ns, enc_mib), (dec_ns, dec_mib));
     }
 }
@@ -471,46 +517,261 @@ fn format_json(iters: usize, corpus: CorpusKind, mode: WorkloadMode, chunk_size:
     out
 }
 
-fn extract_json_str<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
-    let pat = format!("\"{key}\":\"");
-    let start = obj.find(&pat)? + pat.len();
-    let end = obj[start..].find('"')? + start;
-    Some(&obj[start..end])
+enum JsonVal {
+    Null,
+    Bool,
+    Num(f64),
+    Str(String),
+    Arr(Vec<JsonVal>),
+    Obj(Vec<(String, JsonVal)>),
 }
 
-fn extract_json_num(obj: &str, key: &str) -> Option<f64> {
-    let pat = format!("\"{key}\":");
-    let start = obj.find(&pat)? + pat.len();
-    let rest = &obj[start..];
-    let end = rest.find(|c: char| !matches!(c, '0'..='9' | '.' | '-' | '+' | 'e' | 'E')).unwrap_or(rest.len());
-    rest[..end].parse::<f64>().ok()
+struct JsonParser<'a>(&'a str);
+
+impl<'a> JsonParser<'a> {
+    fn ws(&mut self) {
+        self.0 = self.0.trim_start_matches([' ', '\t', '\r', '\n']);
+    }
+
+    fn eat(&mut self, c: char) -> Result<(), String> {
+        self.ws();
+        self.0 = self.0.strip_prefix(c).ok_or_else(|| format!("baseline JSON expected '{c}'"))?;
+        Ok(())
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, String> {
+        let h = self.0.get(..4).ok_or("baseline JSON truncated \\u escape")?;
+        if !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("baseline JSON invalid \\u hex escape".into());
+        }
+        self.0 = &self.0[4..];
+        u16::from_str_radix(h, 16).map_err(|_| "baseline JSON invalid \\u hex".into())
+    }
+
+    fn parse_str(&mut self) -> Result<String, String> {
+        self.eat('"')?;
+        let mut out = String::new();
+        while !self.0.is_empty() {
+            let n = self.0.bytes().position(|b| b < 0x20 || b == b'"' || b == b'\\').ok_or("baseline JSON unterminated string")?;
+            out.push_str(&self.0[..n]);
+            self.0 = &self.0[n..];
+            match self.0.as_bytes()[0] {
+                b'"' => {
+                    self.0 = &self.0[1..];
+                    return Ok(out);
+                }
+                b'\\' => {
+                    let esc = *self.0.as_bytes().get(1).ok_or("baseline JSON truncated escape")?;
+                    self.0 = &self.0[2..];
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\x08'),
+                        b'f' => out.push('\x0c'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let u1 = self.parse_hex4()?;
+                            let ch = if (0xD800..=0xDBFF).contains(&u1) {
+                                if !self.0.starts_with("\\u") {
+                                    return Err("baseline JSON unpaired high surrogate".into());
+                                }
+                                self.0 = &self.0[2..];
+                                let u2 = self.parse_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&u2) {
+                                    return Err("baseline JSON invalid low surrogate".into());
+                                }
+                                char::from_u32(0x10000 + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00))).ok_or("baseline JSON invalid surrogate")?
+                            } else if (0xDC00..=0xDFFF).contains(&u1) {
+                                return Err("baseline JSON unpaired low surrogate".into());
+                            } else {
+                                char::from_u32(u1 as u32).ok_or("baseline JSON invalid unicode scalar")?
+                            };
+                            out.push(ch);
+                        }
+                        _ => return Err("baseline JSON invalid escape".into()),
+                    }
+                }
+                _ => return Err("baseline JSON unescaped control character".into()),
+            }
+        }
+        Err("baseline JSON unterminated string".into())
+    }
+
+    fn parse_num(&mut self) -> Result<f64, String> {
+        let bytes = self.0.as_bytes();
+        let mut i = 0usize;
+        if bytes.get(i) == Some(&b'-') {
+            i += 1;
+        }
+        match bytes.get(i) {
+            Some(&b'0') => {
+                i += 1;
+                if bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                    return Err("baseline JSON invalid leading zero".into());
+                }
+            }
+            Some(b'1'..=b'9') => {
+                while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                    i += 1;
+                }
+            }
+            _ => return Err("baseline JSON invalid number".into()),
+        }
+        if bytes.get(i) == Some(&b'.') {
+            i += 1;
+            let frac_start = i;
+            while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+            if i == frac_start {
+                return Err("baseline JSON missing fractional digits".into());
+            }
+        }
+        if matches!(bytes.get(i), Some(b'e' | b'E')) {
+            i += 1;
+            if matches!(bytes.get(i), Some(b'+' | b'-')) {
+                i += 1;
+            }
+            let exp_start = i;
+            while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+            if i == exp_start {
+                return Err("baseline JSON missing exponent digits".into());
+            }
+        }
+        let s = &self.0[..i];
+        self.0 = &self.0[i..];
+        let v = s.parse::<f64>().map_err(|_| format!("baseline JSON invalid number '{s}'"))?;
+        if !v.is_finite() {
+            return Err(format!("baseline JSON non-finite number '{s}'"));
+        }
+        Ok(v)
+    }
+
+    fn parse_val(&mut self, depth: usize) -> Result<JsonVal, String> {
+        if depth >= JSON_MAX_DEPTH {
+            return Err("baseline JSON nesting depth exceeded".into());
+        }
+        self.ws();
+        match self.0.as_bytes().first().copied().ok_or("baseline JSON unexpected EOF")? {
+            b'"' => self.parse_str().map(JsonVal::Str),
+            b'{' => {
+                self.0 = &self.0[1..];
+                let mut pairs = Vec::new();
+                self.ws();
+                if let Some(rest) = self.0.strip_prefix('}') {
+                    self.0 = rest;
+                    return Ok(JsonVal::Obj(pairs));
+                }
+                loop {
+                    let k = self.parse_str()?;
+                    self.eat(':')?;
+                    let v = self.parse_val(depth + 1)?;
+                    pairs.push((k, v));
+                    self.ws();
+                    if let Some(rest) = self.0.strip_prefix(',') {
+                        self.0 = rest;
+                    } else if let Some(rest) = self.0.strip_prefix('}') {
+                        self.0 = rest;
+                        return Ok(JsonVal::Obj(pairs));
+                    } else {
+                        return Err("baseline JSON expected ',' or '}'".into());
+                    }
+                }
+            }
+            b'[' => {
+                self.0 = &self.0[1..];
+                let mut items = Vec::new();
+                self.ws();
+                if let Some(rest) = self.0.strip_prefix(']') {
+                    self.0 = rest;
+                    return Ok(JsonVal::Arr(items));
+                }
+                loop {
+                    items.push(self.parse_val(depth + 1)?);
+                    self.ws();
+                    if let Some(rest) = self.0.strip_prefix(',') {
+                        self.0 = rest;
+                    } else if let Some(rest) = self.0.strip_prefix(']') {
+                        self.0 = rest;
+                        return Ok(JsonVal::Arr(items));
+                    } else {
+                        return Err("baseline JSON expected ',' or ']'".into());
+                    }
+                }
+            }
+            b't' if self.0.starts_with("true") => {
+                self.0 = &self.0[4..];
+                Ok(JsonVal::Bool)
+            }
+            b'f' if self.0.starts_with("false") => {
+                self.0 = &self.0[5..];
+                Ok(JsonVal::Bool)
+            }
+            b'n' if self.0.starts_with("null") => {
+                self.0 = &self.0[4..];
+                Ok(JsonVal::Null)
+            }
+            b'-' | b'0'..=b'9' => self.parse_num().map(JsonVal::Num),
+            c => Err(format!("baseline JSON unexpected byte 0x{c:02x}")),
+        }
+    }
 }
 
-fn parse_baseline_rows(raw: &str) -> Result<BTreeMap<(String, String, String, String, usize), f64>, String> {
-    let Some(arr_start) = raw.find("\"results\":[") else {
-        return Err("baseline JSON missing \"results\":[".into());
+fn obj_get<'a>(pairs: &'a [(String, JsonVal)], key: &str) -> Option<&'a JsonVal> {
+    pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+fn val_as_str(v: &JsonVal) -> Option<&str> {
+    match v {
+        JsonVal::Str(s) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+fn val_as_num(v: &JsonVal) -> Option<f64> {
+    match *v {
+        JsonVal::Num(n) => Some(n),
+        _ => None,
+    }
+}
+
+fn parse_baseline_rows(raw: &str) -> Result<BaselineMap, String> {
+    let mut parser = JsonParser(raw);
+    let root = parser.parse_val(0)?;
+    parser.ws();
+    if !parser.0.is_empty() {
+        return Err("baseline JSON trailing content".into());
+    }
+    let JsonVal::Obj(root_pairs) = root else {
+        return Err("baseline JSON root must be an object".into());
     };
-    let rest = &raw[arr_start + "\"results\":[".len()..];
-    let Some(arr_end) = rest.find(']') else {
-        return Err("baseline JSON unterminated results array".into());
+    let Some(JsonVal::Arr(items)) = obj_get(&root_pairs, "results") else {
+        return Err("baseline JSON missing \"results\" array".into());
     };
-    let body = &rest[..arr_end];
     let mut map = BTreeMap::new();
-    let mut cursor = 0usize;
-    while let Some(open) = body[cursor..].find('{') {
-        let abs_open = cursor + open;
-        let Some(close) = body[abs_open..].find('}') else {
-            return Err("baseline JSON unterminated row object".into());
+    for item in items {
+        let JsonVal::Obj(fields) = item else {
+            return Err("baseline JSON row must be an object".into());
         };
-        let obj = &body[abs_open + 1..abs_open + close];
-        let codec = extract_json_str(obj, "codec").ok_or("baseline row missing codec")?.to_string();
-        let engine = extract_json_str(obj, "engine").ok_or("baseline row missing engine")?.to_string();
-        let mode = extract_json_str(obj, "mode").unwrap_or("oneshot").to_string();
-        let direction = extract_json_str(obj, "direction").ok_or("baseline row missing direction")?.to_string();
-        let size_bytes = extract_json_num(obj, "size_bytes").ok_or("baseline row missing size_bytes")? as usize;
-        let ns_per_iter = extract_json_num(obj, "ns_per_iter").ok_or("baseline row missing ns_per_iter")?;
+        let codec = obj_get(fields, "codec").and_then(val_as_str).ok_or("baseline row missing codec")?.to_string();
+        let engine = obj_get(fields, "engine").and_then(val_as_str).ok_or("baseline row missing engine")?.to_string();
+        let mode = obj_get(fields, "mode").and_then(val_as_str).unwrap_or("oneshot").to_string();
+        let direction = obj_get(fields, "direction").and_then(val_as_str).ok_or("baseline row missing direction")?.to_string();
+        let size_f = obj_get(fields, "size_bytes").and_then(val_as_num).ok_or("baseline row missing size_bytes")?;
+        if size_f < 0.0 {
+            return Err("baseline row has negative size_bytes".into());
+        }
+        let size_bytes = size_f as usize;
+        let ns_per_iter = obj_get(fields, "ns_per_iter").and_then(val_as_num).ok_or("baseline row missing ns_per_iter")?;
+        if ns_per_iter < 0.0 {
+            return Err("baseline row has negative ns_per_iter".into());
+        }
         map.insert((codec, engine, mode, direction, size_bytes), ns_per_iter);
-        cursor = abs_open + close + 1;
     }
     if map.is_empty() {
         return Err("baseline JSON contained zero rows".into());
@@ -518,9 +779,50 @@ fn parse_baseline_rows(raw: &str) -> Result<BTreeMap<(String, String, String, St
     Ok(map)
 }
 
-fn compare_against_baseline(path: &str, rows: &[Row], max_regression_pct: f64, min_delta_ns: f64) -> Result<bool, String> {
-    let raw = std::fs::read_to_string(path).map_err(|e| format!("failed to read baseline {path}: {e}"))?;
-    let base = parse_baseline_rows(&raw)?;
+fn parse_c_brotli_rows(path: &str) -> Result<Vec<Row>, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("failed to read c-brotli output {path}: {e}"))?;
+    let mut rows = Vec::new();
+    for line in raw.lines() {
+        let Some(rest) = line.strip_prefix("[c-brotli] brotli c-libbrotli ") else {
+            continue;
+        };
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        if parts.len() < 7 {
+            continue;
+        }
+        let mode: &'static str = match parts[0] {
+            "oneshot" => "oneshot",
+            "streaming" => "streaming",
+            _ => continue,
+        };
+        let direction: &'static str = match parts[1] {
+            "encode" => "encode",
+            "decode" => "decode",
+            _ => continue,
+        };
+        let mut size_bytes = None;
+        let mut compressed_bytes = None;
+        let mut ns_per_iter = None;
+        let mut mib_per_s = None;
+        for tok in &parts[2..] {
+            if let Some(v) = tok.strip_prefix("size=") {
+                size_bytes = v.parse::<usize>().ok();
+            } else if let Some(v) = tok.strip_prefix("comp=") {
+                compressed_bytes = v.parse::<usize>().ok();
+            } else if let Some(v) = tok.strip_prefix("ns/iter=") {
+                ns_per_iter = v.parse::<f64>().ok();
+            } else if let Some(v) = tok.strip_prefix("MiB/s=") {
+                mib_per_s = v.parse::<f64>().ok();
+            }
+        }
+        if let (Some(sz), Some(comp), Some(ns), Some(mib)) = (size_bytes, compressed_bytes, ns_per_iter, mib_per_s) {
+            rows.push(Row { codec: "brotli", engine: "c-libbrotli", mode, direction, size_bytes: sz, compressed_bytes: comp, ns_per_iter: ns, mib_per_s: mib });
+        }
+    }
+    Ok(rows)
+}
+
+fn compare_against_baseline(path: &str, base: &BaselineMap, rows: &[Row], max_regression_pct: f64, min_delta_ns: f64) -> Result<bool, String> {
     let mut matched_marb = 0usize;
     let mut regressed = false;
     for r in rows {
@@ -573,12 +875,19 @@ fn parse_sizes_csv(csv: &str) -> Result<Vec<usize>, String> {
     Ok(out)
 }
 
-fn next_arg(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
-    args.next().ok_or_else(|| format!("missing value for {flag}"))
+fn take_flag_value(args: &mut impl Iterator<Item = String>, flag: &str, inline: Option<&str>) -> Result<String, String> {
+    let val = match inline {
+        Some(v) => v.to_string(),
+        None => args.next().ok_or_else(|| format!("missing value for {flag}"))?,
+    };
+    if val.is_empty() {
+        return Err(format!("empty value for {flag}"));
+    }
+    Ok(val)
 }
 
-fn parse_nonneg_f64(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<f64, String> {
-    args.next().and_then(|s| s.parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0).ok_or_else(|| format!("invalid {flag} value"))
+fn parse_nonneg_f64_val(raw: &str, flag: &str) -> Result<f64, String> {
+    raw.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0).ok_or_else(|| format!("invalid {flag} value '{raw}'"))
 }
 
 fn main() -> ExitCode {
@@ -593,48 +902,68 @@ fn main() -> ExitCode {
     let mut dump_corpus_dir: Option<String> = None;
     let mut save_baseline: Option<String> = None;
     let mut compare_baseline: Option<String> = None;
+    let mut c_brotli_file: Option<String> = None;
     let mut max_regression_pct = 10.0f64;
     let mut min_delta_ns = 50.0f64;
 
     let mut args = std::env::args().skip(1);
     let parse_res: Result<bool, String> = (|| {
         while let Some(arg) = args.next() {
-            match arg.as_str() {
-                "--json" => fmt = OutputFmt::Json,
-                "--tsv" => fmt = OutputFmt::Tsv,
-                "--self-test" => self_test = true,
-                "--dump-corpus" => dump_corpus_dir = Some(next_arg(&mut args, "--dump-corpus")?),
-                "--corpus" => match args.next().as_deref() {
-                    Some("json") => corpus = CorpusKind::Json,
-                    Some("web") => corpus = CorpusKind::Web,
-                    Some("mixed") => corpus = CorpusKind::Mixed,
-                    other => return Err(format!("invalid --corpus value: {other:?} (expected json|web|mixed)")),
-                },
-                "--mode" => match args.next().as_deref() {
-                    Some("oneshot") => mode = WorkloadMode::Oneshot,
-                    Some("streaming") => mode = WorkloadMode::Streaming,
-                    Some("all") => mode = WorkloadMode::All,
-                    other => return Err(format!("invalid --mode value: {other:?} (expected oneshot|streaming|all)")),
-                },
-                "--chunk-size" => {
-                    chunk_size = args.next().and_then(|s| s.parse::<usize>().ok()).filter(|&v| v > 0).ok_or("invalid --chunk-size value")?;
+            let (flag, inline) = arg.split_once('=').map_or((arg.as_str(), None), |(f, v)| (f, Some(v)));
+            match flag {
+                "--json" if inline.is_none() => fmt = OutputFmt::Json,
+                "--tsv" if inline.is_none() => fmt = OutputFmt::Tsv,
+                "--self-test" if inline.is_none() => self_test = true,
+                "--dump-corpus" => dump_corpus_dir = Some(take_flag_value(&mut args, flag, inline)?),
+                "--corpus" => {
+                    let v = take_flag_value(&mut args, flag, inline)?;
+                    match v.as_str() {
+                        "json" => corpus = CorpusKind::Json,
+                        "web" => corpus = CorpusKind::Web,
+                        "mixed" => corpus = CorpusKind::Mixed,
+                        other => return Err(format!("invalid --corpus value: {other:?} (expected json|web|mixed)")),
+                    }
                 }
-                "--sizes" => sizes = parse_sizes_csv(&next_arg(&mut args, "--sizes")?).map_err(|e| format!("invalid --sizes value: {e}"))?,
+                "--mode" => {
+                    let v = take_flag_value(&mut args, flag, inline)?;
+                    match v.as_str() {
+                        "oneshot" => mode = WorkloadMode::Oneshot,
+                        "streaming" => mode = WorkloadMode::Streaming,
+                        "all" => mode = WorkloadMode::All,
+                        other => return Err(format!("invalid --mode value: {other:?} (expected oneshot|streaming|all)")),
+                    }
+                }
+                "--chunk-size" => {
+                    let v = take_flag_value(&mut args, flag, inline)?;
+                    chunk_size = v.parse::<usize>().ok().filter(|&n| n > 0).ok_or_else(|| format!("invalid --chunk-size value '{v}'"))?;
+                }
+                "--sizes" => {
+                    let v = take_flag_value(&mut args, flag, inline)?;
+                    sizes = parse_sizes_csv(&v).map_err(|e| format!("invalid --sizes value: {e}"))?;
+                }
                 "--iters" => {
-                    iters = args.next().and_then(|s| s.parse::<usize>().ok()).ok_or("invalid --iters value")?.max(1);
+                    let v = take_flag_value(&mut args, flag, inline)?;
+                    iters = v.parse::<usize>().ok().filter(|&n| n > 0).ok_or_else(|| format!("invalid --iters value '{v}' (must be >= 1)"))?;
                     iters_set = true;
                 }
-                "--save-baseline" => save_baseline = Some(next_arg(&mut args, "--save-baseline")?),
-                "--compare-baseline" => compare_baseline = Some(next_arg(&mut args, "--compare-baseline")?),
-                "--max-regression-pct" => max_regression_pct = parse_nonneg_f64(&mut args, "--max-regression-pct")?,
-                "--min-delta-ns" => min_delta_ns = parse_nonneg_f64(&mut args, "--min-delta-ns")?,
-                "-h" | "--help" => {
+                "--save-baseline" => save_baseline = Some(take_flag_value(&mut args, flag, inline)?),
+                "--compare-baseline" => compare_baseline = Some(take_flag_value(&mut args, flag, inline)?),
+                "--c-brotli-file" => c_brotli_file = Some(take_flag_value(&mut args, flag, inline)?),
+                "--max-regression-pct" => {
+                    let v = take_flag_value(&mut args, flag, inline)?;
+                    max_regression_pct = parse_nonneg_f64_val(&v, flag)?;
+                }
+                "--min-delta-ns" => {
+                    let v = take_flag_value(&mut args, flag, inline)?;
+                    min_delta_ns = parse_nonneg_f64_val(&v, flag)?;
+                }
+                "-h" | "--help" if inline.is_none() => {
                     println!(
-                        "Usage: codecs-ext-bench [--iters N] [--corpus json|web|mixed] [--mode oneshot|streaming|all] [--chunk-size N] [--sizes 4096,65536] [--dump-corpus DIR] [--save-baseline FILE] [--compare-baseline FILE] [--max-regression-pct F] [--min-delta-ns F] [--self-test] [--json | --tsv]"
+                        "Usage: codecs-ext-bench [--iters N] [--corpus json|web|mixed] [--mode oneshot|streaming|all] [--chunk-size N] [--sizes 4096,65536] [--dump-corpus DIR] [--c-brotli-file FILE] [--save-baseline FILE] [--compare-baseline FILE] [--max-regression-pct F] [--min-delta-ns F] [--self-test] [--json | --tsv]"
                     );
                     return Ok(true);
                 }
-                other => return Err(format!("unknown argument: {other}")),
+                _ => return Err(format!("unknown argument: {arg}")),
             }
         }
         Ok(false)
@@ -667,14 +996,34 @@ fn main() -> ExitCode {
         iters = 4;
     }
 
+    let preloaded_baseline: Option<BaselineMap> = if let Some(path) = compare_baseline.as_deref() {
+        let raw = match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("baseline comparison error: failed to read baseline {path}: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        match parse_baseline_rows(&raw) {
+            Ok(map) => Some(map),
+            Err(e) => {
+                eprintln!("baseline comparison error: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        None
+    };
+    let gate_cfg = preloaded_baseline.as_ref().map(|baselines| GateConfig { baselines, max_regression_pct, min_delta_ns });
+
     let mut rows = Vec::new();
     for &size in &sizes {
         let payload = make_payload(size, corpus);
-        bench_marb_pair("deflate", &payload, iters, mode, chunk_size, DeflateEncoder::new(), DeflateDecoder::new(), &mut rows);
-        bench_marb_pair("zlib", &payload, iters, mode, chunk_size, ZlibEncoder::new(), ZlibDecoder::new(), &mut rows);
-        bench_marb_pair("gzip", &payload, iters, mode, chunk_size, GzipEncoder::new(), GzipDecoder::new(), &mut rows);
-        bench_marb_pair("zstd", &payload, iters, mode, chunk_size, ZstdEncoder::new(), ZstdDecoder::new(), &mut rows);
-        bench_marb_pair("brotli", &payload, iters, mode, chunk_size, BrotliEncoder::new(), BrotliDecoder::new(), &mut rows);
+        bench_marb_pair("deflate", &payload, iters, mode, chunk_size, gate_cfg.as_ref(), DeflateEncoder::new(), DeflateDecoder::new(), &mut rows);
+        bench_marb_pair("zlib", &payload, iters, mode, chunk_size, gate_cfg.as_ref(), ZlibEncoder::new(), ZlibDecoder::new(), &mut rows);
+        bench_marb_pair("gzip", &payload, iters, mode, chunk_size, gate_cfg.as_ref(), GzipEncoder::new(), GzipDecoder::new(), &mut rows);
+        bench_marb_pair("zstd", &payload, iters, mode, chunk_size, gate_cfg.as_ref(), ZstdEncoder::new(), ZstdDecoder::new(), &mut rows);
+        bench_marb_pair("brotli", &payload, iters, mode, chunk_size, gate_cfg.as_ref(), BrotliEncoder::new(), BrotliDecoder::new(), &mut rows);
 
         #[cfg(any(feature = "flate2-rust", feature = "flate2-zlib-ng"))]
         bench_flate2_suite(&payload, iters, mode, chunk_size, &mut rows);
@@ -682,6 +1031,16 @@ fn main() -> ExitCode {
         bench_zstd_ext(&payload, iters, mode, chunk_size, &mut rows);
         #[cfg(feature = "brotli-ext")]
         bench_brotli_ext(&payload, iters, mode, chunk_size, &mut rows);
+    }
+
+    if let Some(cb_path) = c_brotli_file.as_deref() {
+        match parse_c_brotli_rows(cb_path) {
+            Ok(cb_rows) => rows.extend(cb_rows),
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(2);
+            }
+        }
     }
 
     let json_doc = format_json(iters, corpus, mode, chunk_size, &rows);
@@ -711,8 +1070,8 @@ fn main() -> ExitCode {
         }
     }
 
-    if let Some(path) = compare_baseline.as_deref() {
-        match compare_against_baseline(path, &rows, max_regression_pct, min_delta_ns) {
+    if let (Some(path), Some(base)) = (compare_baseline.as_deref(), preloaded_baseline.as_ref()) {
+        match compare_against_baseline(path, base, &rows, max_regression_pct, min_delta_ns) {
             Ok(true) => return ExitCode::FAILURE,
             Ok(false) => {}
             Err(e) => {

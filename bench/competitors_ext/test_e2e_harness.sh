@@ -48,26 +48,39 @@ for feat in axum xitca-web pingora; do
     grep -q "feature = \"${feat}\"" "${E2E_DIR}/src/main.rs" || fail "e2e_servers/src/main.rs missing cfg for: ${feat}"
 done
 grep -q '^pingora-core = { version = "0\.9"' "${E2E_DIR}/Cargo.toml" || fail "e2e_servers/Cargo.toml must pin http-1 compatible pingora-core 0.9"
+grep -q '^pingora-proxy = { version = "0\.9"' "${E2E_DIR}/Cargo.toml" || fail "e2e_servers/Cargo.toml must include pingora-proxy 0.9"
 if grep -qE '^(pingora-http|bytes)\s*=' "${E2E_DIR}/Cargo.toml"; then
     fail "e2e_servers/Cargo.toml must not declare unused pingora-http or bytes dependencies"
 fi
 grep -q 'Response<Vec<u8>>' "${E2E_DIR}/src/main.rs" || fail "e2e_servers pingora ServeHttp must return http::Response<Vec<u8>>"
 grep -q '"pingora-proxy"' "${E2E_DIR}/src/main.rs" || fail "e2e_servers missing realistic pingora-proxy upstream workload"
 grep -q 'fn serve_pingora_proxy' "${E2E_DIR}/src/main.rs" || fail "e2e_servers missing serve_pingora_proxy implementation"
+grep -q 'impl ProxyHttp for' "${E2E_DIR}/src/main.rs" || fail "e2e_servers pingora-proxy must implement real pingora_proxy::ProxyHttp"
+grep -q 'http_proxy_service' "${E2E_DIR}/src/main.rs" || fail "e2e_servers pingora-proxy must use pingora_proxy::http_proxy_service"
 [[ -f "${SCRIPT_DIR}/uWebSockets/e2e_server.cpp" ]] || fail "missing live uWebSockets/e2e_server.cpp harness"
+grep -q -- '--server-threads' "${SCRIPT_DIR}/uWebSockets/e2e_server.cpp" || fail "uWebSockets/e2e_server.cpp must support --server-threads"
+[[ -f "${SCRIPT_DIR}/quiche_e2e/Cargo.toml" ]] || fail "missing standalone quiche_e2e/Cargo.toml"
+[[ -f "${SCRIPT_DIR}/quiche_e2e/src/main.rs" ]] || fail "missing standalone quiche_e2e/src/main.rs"
+grep -q '^\[workspace\]' "${SCRIPT_DIR}/quiche_e2e/Cargo.toml" || fail "quiche_e2e/Cargo.toml must declare [workspace]"
+grep -q '^quiche = ' "${SCRIPT_DIR}/quiche_e2e/Cargo.toml" || fail "quiche_e2e/Cargo.toml must depend on quiche"
 if grep -q 'fn response_body' "${E2E_DIR}/src/main.rs"; then
     fail "e2e_servers pingora must not implement nonexistent ServeHttp::response_body"
 fi
 if grep -qE 'run_all\.sh.*uWebSockets|run_h2_h3\.sh.*quiche' "${SCRIPT_DIR}/run_e2e.sh"; then
     fail "run_e2e.sh must never substitute parser microbenchmarks for live uWebSockets or quiche E2E servers"
 fi
-pass "e2e_servers standalone crate declares [workspace], axum/xitca-web/pingora/pingora-proxy features, valid Pingora 0.9 ServeHttp, and live uWebSockets harness"
+if grep -q 'git clone.*uWebSockets' "${SCRIPT_DIR}/run_e2e.sh"; then
+    fail "run_e2e.sh must pin uWebSockets to sources.json commit SHA instead of unpinned git clone"
+fi
+grep -q 'load_git_source_spec "uWebSockets"' "${SCRIPT_DIR}/run_e2e.sh" || fail "run_e2e.sh must load uWebSockets pin from sources.json"
+grep -q -- '--features h3-quic' "${SCRIPT_DIR}/run_e2e.sh" || fail "run_e2e.sh must enable --features h3-quic for live encrypted HTTP/3 in e2e_bench"
+pass "e2e_servers standalone crate declares [workspace], axum/xitca-web/pingora/real pingora-proxy, pinned multi-threaded uWebSockets, and quiche_e2e"
 
 # 2. Verify zero forbidden lint/test-suppression attributes
-if grep -rnE '#!?\[(allow|ignore|rustfmt::skip)' "${E2E_DIR}/src"; then
-    fail "forbidden attribute found in ${E2E_DIR}/src"
+if grep -rnE '#!?\[(allow|ignore|rustfmt::skip)' "${E2E_DIR}/src" "${SCRIPT_DIR}/quiche_e2e/src"; then
+    fail "forbidden attribute found in ${E2E_DIR}/src or ${SCRIPT_DIR}/quiche_e2e/src"
 fi
-pass "e2e_servers has zero forbidden attributes"
+pass "e2e_servers and quiche_e2e have zero forbidden attributes"
 
 # 3. Verify run_e2e.sh syntax, --help output, and shared gate_native_rustflags() SIMD contract
 bash -n "${REPO_ROOT}/scripts/_bench_gate_common.sh" "${SCRIPT_DIR}/common.sh" "${SCRIPT_DIR}/run_e2e.sh" || fail "bash -n failed for gate/common/run_e2e.sh"
@@ -195,6 +208,17 @@ assert s["isolation"] == "subprocess"
 assert s["requests"] == 8
 assert s["max_us"] >= s["p999_us"] >= s["p99_us"] >= s["p95_us"]
 ' || fail "e2e_servers open-loop --flag=value smoke run failed"
+"${TMP_BIN}" --iters 4 --concurrency 2 --protocol all --h2-in-flight 4 --json | python3 -B -c '
+import json, sys
+doc = json.load(sys.stdin)
+assert doc["schema_version"] == 1
+assert len(doc["stacks"]) == 2, f"expected h1 + h2c stacks, got {doc}"
+protos = [s["protocol"] for s in doc["stacks"]]
+assert protos == ["http/1.1", "http/2"], f"unexpected protocols: {protos}"
+for s in doc["stacks"]:
+    assert s["requests"] == 8
+    assert s["rps"] > 0
+' || fail "e2e_servers --protocol all HTTP/1.1 + HTTP/2 smoke run failed"
 for bad_args in "--iters 0" "--iters=0" "--concurrency 0" "--concurrency=0" "--target-rps 0" "--target-rps=0"; do
     rc=0
     # shellcheck disable=SC2086
@@ -276,7 +300,36 @@ assert len(doc["runs"]) == 2, doc
 assert doc["runs"][0]["benchmarks"][0]["name"] == "h1_keepalive_get", doc
 assert doc["runs"][1]["stacks"][0]["stack"] == "pingora", doc
 ' || fail "run_e2e.sh --json --features merged JSON content mismatch: ${merged_json_out}"
-pass "run_e2e.sh live uWebSockets/quiche E2E runners, merged single-JSON output, and offline [SKIP] diagnostics verified"
+
+single_json_out="$(PATH="${TMP_WORK}/bin_json:${PATH}" bash "${SCRIPT_DIR}/run_e2e.sh" --self-test --json)"
+echo "${single_json_out}" | python3 -B -c '
+import json, sys
+doc = json.load(sys.stdin)
+assert doc["schema_version"] == 1, doc
+assert "runs" in doc and len(doc["runs"]) == 1, f"single-runner --json must use consistent runs[] schema: {doc}"
+assert doc["runs"][0]["benchmarks"][0]["name"] == "h1_keepalive_get", doc
+' || fail "run_e2e.sh single-runner --json schema mismatch: ${single_json_out}"
+
+# 5d. Verify timed-out uWebSockets server process is killed and reaped (zero leaked processes)
+cat > "${TMP_WORK}/bin/hung_uws_server" <<EOF
+#!/usr/bin/env bash
+echo "\$\$" > "${TMP_WORK}/hung_uws.pid"
+sleep 30
+EOF
+chmod +x "${TMP_WORK}/bin/hung_uws_server"
+timeout_err="$(STUB_CARGO_LOG="${uws_skip_log}" PATH="${TMP_WORK}/bin:${PATH}" \
+    UWS_E2E_BIN="${TMP_WORK}/bin/hung_uws_server" \
+    UWS_READY_TIMEOUT_MS=200 \
+    bash "${SCRIPT_DIR}/run_e2e.sh" --self-test --uwebsockets 2>&1 >/dev/null)"
+echo "${timeout_err}" | grep -q 'timed out waiting for READY line' || fail "missing timeout diagnostic for hung uWebSockets server: ${timeout_err}"
+if [[ -f "${TMP_WORK}/hung_uws.pid" ]]; then
+    hung_pid="$(cat "${TMP_WORK}/hung_uws.pid")"
+    if kill -0 "${hung_pid}" 2>/dev/null; then
+        kill -KILL "${hung_pid}" 2>/dev/null || true
+        fail "timed-out uWebSockets server process ${hung_pid} leaked"
+    fi
+fi
+pass "run_e2e.sh live uWebSockets/quiche E2E runners, consistent JSON schema, timed-out server cleanup, and offline [SKIP] diagnostics verified"
 
 # 6. Optional online/cached feature compile check (--check-features)
 if [[ "${CHECK_FEATURES}" -eq 1 ]]; then
