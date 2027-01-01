@@ -2,36 +2,6 @@
 
 use super::*;
 
-#[inline(always)]
-pub(super) fn finish_tier_eager<const IS_RESP: bool, H>(out: &mut H, reset: fn(&mut H), set_count: fn(&mut H, usize), pok: bool, hdr_res: Result<(usize, usize, bool, usize, u64, bool), Error>) -> u64 {
-    match hdr_res {
-        Ok((end, count, _, _, _, _)) => {
-            set_count(out, count);
-            (end as u64) | if IS_RESP { (pok as u64) << 40 } else { 0 }
-        }
-        Err(e) => {
-            reset(out);
-            pack_fused_err(e)
-        }
-    }
-}
-#[inline]
-pub(super) fn finish_tier_fused<const IS_RESP: bool>(pok: bool, meta: HeadMeta, hdr_res: Result<(usize, usize, bool, usize, u64, bool), Error>) -> (u64, u64) {
-    match hdr_res {
-        Ok((end, count, crlf, us_idx, sec_mask, sec_ok)) => {
-            let head_bits = pack_fused(0, 0, !IS_RESP && pok, meta);
-            if count > 0xffff {
-                return (FUSED_FALLBACK_ERR, 0);
-            }
-            if end == 0 {
-                return (FUSED_FALLBACK_ERR, (1u64 << 63) | ((crlf as u64) << 46) | head_bits | ((count as u64) << 24) | (us_idx as u64));
-            }
-            let p = (end as u64) | ((us_idx as u64) << FUSED_US_SHIFT) | ((count as u64) << 46) | if crlf { head_bits } else { head_bits & !(1u64 << FUSED_CRLF_SHIFT) } | if sec_ok { FUSED_SEC_MASK_BIT } else { 0 };
-            (p, sec_mask)
-        }
-        Err(e) => (pack_fused_err(e), 0),
-    }
-}
 macro_rules! define_tier_pair {
     (
         cfg: $cfg:meta, tf: $tf:meta, assume_avx2: $a2:expr,
@@ -504,22 +474,6 @@ define_dispatch! {
     }
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-#[inline(always)]
-pub(super) fn sec_first_hit<const IS_RESP: bool>(nlen: usize, first: u8) -> bool {
-    // Branchless 32-byte table (1/8th the size of the old 256B table, 0 cross-crate calls) matching
-    // `marbhttp_header_secure::_swar::maybe_security_header_first`:
-    //   Request:  4='h', 6='e', 7='u', 10='c', 14='c'|'h', 17='t'
-    //   Response: 7='u', 10='c', 14='c', 17='t'
-    const SEC_FIRST_32: [u8; 32] = [0, 0, 0, 0, b'h', 0, b'e', b'u', 0, 0, b'c', 0, 0, 0, b'c', 0, 0, b't', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    let f = first | 0x20;
-    let exp = SEC_FIRST_32[nlen & 31];
-    if IS_RESP {
-        (nlen.wrapping_sub(7) < 25) & (f == exp)
-    } else {
-        (nlen < 32) & ((f == exp) | ((nlen == 14) & (f == b'h')))
-    }
-}
 #[cfg(target_arch = "x86_64")]
 pub(crate) const SEC_NATIVE_HOST0_VALID_BIT: u64 = 1u64 << 45;
 #[cfg(target_arch = "x86_64")]
@@ -533,14 +487,6 @@ pub(crate) fn try_parse_request_secure_native<const N: usize>(pre: &[u8], o: &mu
 pub(crate) fn try_parse_response_secure_native<const N: usize>(pre: &[u8], o: &mut crate::span::ResponseN<N>) -> (u64, u64) {
     let _ = (&pre, &o);
     try_x86_64_simd!(parse_response_secure_native_avx512(pre, &mut o.headers, &mut o.count), parse_response_secure_native_avx2(pre, &mut o.headers, &mut o.count), (0, 0))
-}
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-pub(super) fn with_resp_head<const N: usize>(o: &mut crate::span::ResponseN<N>, f: impl FnOnce(&mut ResponseHead, &mut [Header]) -> Result<usize, Error>) -> Result<usize, Error> {
-    let mut h = ResponseHead { count: o.count.min(N), ..ResponseHead::default() };
-    let res = f(&mut h, &mut o.headers);
-    (o.version, o.code, o.reason, o.count) = (h.version, h.code, h.reason, h.count);
-    res
 }
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
@@ -571,32 +517,10 @@ pub(crate) fn try_parse_request_resume_fresh<const N: usize>(b: &[u8], o: &mut c
     let _ = (&b, &o, &c);
     #[cfg(target_arch = "aarch64")]
     if allow_neon_fast() {
-        let mut h = RequestHead { count: o.count.min(N), ..RequestHead::default() };
         // SAFETY: NEON verified by `allow_neon_fast()`.
-        let res = unsafe { parse_request_resume_fresh_neon_inner(b, &mut h, &mut o.headers, c) };
-        if res.is_some() || c.offset != 0 {
-            (o.method, o.path, o.version, o.count) = (h.method, h.path, h.version, h.count);
-        }
-        return res;
+        return with_req_head_resume(o, c, |h, hdrs, cur| unsafe { parse_request_resume_fresh_neon_inner(b, h, hdrs, cur) });
     }
-    try_x86_64_simd!(
-        {
-            let mut h = RequestHead { count: o.count.min(N), ..RequestHead::default() };
-            let res = parse_request_resume_fresh_avx512_inner(b, &mut h, &mut o.headers, c);
-            if res.is_some() || c.offset != 0 {
-                (o.method, o.path, o.version, o.count) = (h.method, h.path, h.version, h.count);
-            }
-            res
-        },
-        {
-            let mut h = RequestHead { count: o.count.min(N), ..RequestHead::default() };
-            let res = parse_request_resume_fresh_avx2_inner(b, &mut h, &mut o.headers, c);
-            if res.is_some() || c.offset != 0 {
-                (o.method, o.path, o.version, o.count) = (h.method, h.path, h.version, h.count);
-            }
-            res
-        }
-    )
+    try_x86_64_simd!(with_req_head_resume(o, c, |h, hdrs, cur| parse_request_resume_fresh_avx512_inner(b, h, hdrs, cur)), with_req_head_resume(o, c, |h, hdrs, cur| parse_request_resume_fresh_avx2_inner(b, h, hdrs, cur)))
 }
 #[inline(always)]
 pub(crate) fn try_parse_headers_resume_ctl(b: &[u8], headers: &mut [Header], c: &mut ParseCursor) -> Option<usize> {
@@ -608,25 +532,60 @@ pub(crate) fn try_parse_headers_resume_ctl(b: &[u8], headers: &mut [Header], c: 
     }
     try_x86_64_simd!(parse_headers_resume_ctl_avx512_inner(b, headers, c), parse_headers_resume_ctl_avx2_inner(b, headers, c))
 }
-#[cfg(any(feature = "simd-tier-override", not(all(any(target_arch = "x86", target_arch = "x86_64"), any(target_feature = "sse4.2", all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"))))))]
-#[inline]
-pub(crate) fn parse_batch_scalar<T>(buf: &[u8], out: &mut [T], mut offsets: Option<&mut [usize]>, mut parse_one: impl FnMut(&[u8], &mut T) -> Result<usize, Error>) -> Result<(usize, usize), Error> {
-    let cap = offsets.as_ref().map_or(out.len(), |o| out.len().min(o.len()));
-    let (mut off, mut count) = (0usize, 0usize);
-    while count < cap && off < buf.len() {
-        match parse_one(&buf[off..], &mut out[count]) {
-            Ok(n) => {
-                if let Some(ref mut offs) = offsets {
-                    offs[count] = off;
-                }
-                off += n;
-                count += 1;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+macro_rules! def_tier_batch_fn {
+    ($(#[$attr:meta])* $name:ident, $Msg:ident, $Head:ident, $parse:ident, $reset:ident, |$o:ident, $h:ident| $assign:expr) => {
+        /// # Safety
+        /// Caller must verify CPU support for this SIMD tier.
+        $(#[$attr])*
+        #[inline(never)]
+        pub(crate) unsafe fn $name<const N: usize>(buf: &[u8], out: &mut [crate::span::$Msg<N>], mut offsets: Option<&mut [usize]>) -> Result<(usize, usize), Error> {
+            // SAFETY: Required SIMD tier is enabled on this function.
+            unsafe {
+                batch_parse_loop!(buf, out, offsets, |_sl, head, $o| {
+                    let prev = $o.count.min(N);
+                    let mut $h = $Head::default();
+                    let (hs, he) = hdr_ptrs(slice_as_uninit_mut(&mut $o.headers));
+                    match unpack_parse_res($parse(head, &mut $h, hs, he)) {
+                        Ok(n) => {
+                            $assign;
+                            if $h.count < prev {
+                                crate::span::clear_headers_tail(&mut $o.headers[$h.count..prev]);
+                            }
+                            Ok(n)
+                        }
+                        Err(e) => {
+                            crate::span::$reset($o);
+                            Err(e)
+                        }
+                    }
+                })
             }
-            Err(Error::Incomplete) => break,
-            Err(e) => return Err(e),
         }
-    }
-    Ok((count, off))
+    };
+}
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+macro_rules! def_tier_secure_batch_fn {
+    ($(#[$attr:meta])* $name:ident, $Msg:ident, $Out:ident, $Status:ident, $parse_with:ident, $parse_fused:ident, $reset:path, |$x:ident, $hd:ident| $parse_line:expr) => {
+        /// # Safety
+        /// Caller must verify CPU support for this SIMD tier.
+        $(#[$attr])*
+        #[inline(never)]
+        pub(crate) unsafe fn $name<const N: usize>(
+            buf: &[u8], out: &mut [crate::span::$Msg<N>], outcomes: &mut [Option<crate::span::$Out>], mut offsets: Option<&mut [usize]>, cfg: &crate::span::SecureConfig,
+        ) -> Result<(usize, usize), crate::span::SecureError> {
+            // SAFETY: Required SIMD tier is enabled on this function; `hdr_ptrs` produces valid header bounds from `hs.buf`.
+            unsafe {
+                batch_secure_loop!($Status, buf, out, outcomes, offsets, |sl, o| {
+                    crate::span::$parse_with(sl, o, cfg, |s, h, hs| {
+                        let (hstart, hend) = hdr_ptrs(hs.buf);
+                        let raw = $parse_fused(s, h, hstart, hend);
+                        finish_fused_dispatch(s, h, hs, raw, |x| &mut x.count, |$x, $hd| $parse_line, $reset)
+                    })
+                })
+            }
+        }
+    };
 }
 #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 macro_rules! batch_parse_loop {
@@ -942,11 +901,6 @@ pub(super) fn dispatch_parse_response_ascii(buf: &[u8], out: &mut ResponseHead, 
     // SAFETY: `hs..he` is derived from uniquely borrowed `headers`.
     unpack_parse_res_ascii(unsafe { dispatch_parse_response_simd_raw(buf, out, hs, he) })
 }
-#[cold]
-#[inline(never)]
-pub(super) fn reason_non_ascii_fallback(sl: &[u8]) -> &str {
-    ascii_or_empty(sl)
-}
 #[inline]
 pub(crate) fn dispatch_parse_response_compat<'b, const RESTORE_ON_ERR: bool>(buf: &'b [u8], out: &mut ResponseHead, headers: &mut InitBuf<'_, crate::Header<'b>>) -> Result<(usize, &'b str), Error> {
     let res = dispatch_compat_core::<_, _, RESTORE_ON_ERR>(
@@ -985,60 +939,6 @@ define_dispatch! {
 define_dispatch! {
     fn dispatch_parse_response_fused_raw(buf: &[u8], out: &mut ResponseHead, hstart: *mut Header, hend: *mut Header) -> (u64, u64) {
         parse_response_tight_fused, parse_response_avx2_fused, parse_response_sse42_fused, parse_response_sve2_fused, parse_response_neon_fused, scalar_parse_response_fused
-    }
-}
-#[inline]
-pub(super) fn finish_fallback_fused(buf: &[u8], pos: usize, meta: HeadMeta, headers: &mut [MaybeUninit<Header>]) -> Result<(usize, u64), u64> {
-    let head_bits = pack_fused(0, 0, false, meta);
-    match swar_parse_headers_into_const(buf, pos, headers) {
-        Ok((end, count, crlf, us_idx, _, _)) => Ok((count, (end as u64) | ((us_idx as u64) << FUSED_US_SHIFT) | if crlf { head_bits } else { head_bits & !(1u64 << FUSED_CRLF_SHIFT) })),
-        Err(e) => Err(pack_fused_err(e)),
-    }
-}
-#[cold]
-#[inline(never)]
-pub(super) fn fallback_parse_fused<H>(
-    buf: &[u8], out: &mut H, headers: &mut [MaybeUninit<Header>], state: u64, parse_line: impl FnOnce(&[u8], &mut H) -> Result<(usize, HeadMeta), Error>, set_count: impl FnOnce(&mut H, usize), reset: impl FnOnce(&mut H),
-) -> (u64, u64) {
-    let res = if state != 0 {
-        continue_parse_fused(buf, headers, state)
-    } else {
-        match parse_line(buf, out) {
-            Ok((pos, meta)) => finish_fallback_fused(buf, pos, meta, headers),
-            Err(e) => Err(pack_fused_err(e)),
-        }
-    };
-    match res {
-        Ok((count, bits)) => {
-            set_count(out, count);
-            (bits, 0)
-        }
-        Err(e) => {
-            reset(out);
-            (e, 0)
-        }
-    }
-}
-#[cold]
-#[inline(never)]
-pub(super) fn continue_parse_fused(buf: &[u8], headers: &mut [MaybeUninit<Header>], state: u64) -> Result<(usize, u64), u64> {
-    let pos = (state & 0xff_ffff) as usize;
-    let count = ((state >> 24) & 0xffff) as usize;
-    let head_bits = state & (0x3fu64 << 40);
-    let all_crlf = ((state >> 46) & 1) != 0;
-    let us_idx = if all_crlf { count } else { usize::MAX };
-    let res = if us_idx != usize::MAX {
-        swar_parse_headers_into_const(buf, pos, &mut headers[count..]).map(|(e, m, c, _, _, _)| (e, m, c, us_idx))
-    } else {
-        swar_parse_headers_into_track_us(buf, pos, &mut headers[count..]).map(|(e, m, c, u)| (e, m, c, count + u))
-    };
-    match res {
-        Ok((end, more, tail_crlf, final_us_idx)) => {
-            let final_count = count + more;
-            let final_crlf = all_crlf & tail_crlf;
-            Ok((final_count, (end as u64) | ((final_us_idx as u64) << FUSED_US_SHIFT) | if final_crlf { head_bits } else { head_bits & !(1u64 << FUSED_CRLF_SHIFT) }))
-        }
-        Err(e) => Err(pack_fused_err(e)),
     }
 }
 #[inline]
@@ -1140,23 +1040,13 @@ pub(crate) fn dispatch_parse_headers_compat<'b>(buf: &'b [u8], dst: &mut [crate:
         try_x86_64_simd!(
             {
                 let hs = headers.as_mut_ptr().cast::<crate::Header<'b>>();
-                return match parse_headers_avx512_compat(buf, 0, hs, hs.add(headers.len())) {
-                    Ok(v) => Ok(v),
-                    Err((e, written)) => {
-                        restore_compat_written(headers, (written as u64) << 16);
-                        Err(e)
-                    }
-                };
+                let res = parse_headers_avx512_compat(buf, 0, hs, hs.add(headers.len()));
+                return finish_compat_headers_err(headers, res);
             },
             if buf.len() >= 32 {
                 let hs = headers.as_mut_ptr().cast::<crate::Header<'b>>();
-                return match parse_headers_avx2_compat(buf, 0, hs, hs.add(headers.len())) {
-                    Ok(v) => Ok(v),
-                    Err((e, written)) => {
-                        restore_compat_written(headers, (written as u64) << 16);
-                        Err(e)
-                    }
-                };
+                let res = parse_headers_avx2_compat(buf, 0, hs, hs.add(headers.len()));
+                return finish_compat_headers_err(headers, res);
             },
             {}
         );
@@ -1186,7 +1076,6 @@ pub(crate) fn dispatch_parse_headers_partial(buf: &[u8], pos: usize, headers: &m
 }
 #[inline]
 pub(crate) fn dispatch_parse_headers_resume<const FUSED: bool>(buf: &[u8], pos: usize, headers: &mut [Header], cur: &mut ParseCursor, cnt: usize, sec_len_mask: u64) -> Result<(usize, usize), Error> {
-    let _ = parse_headers_with::<false, false>;
     swar_parse_headers_resume(buf, pos, slice_as_uninit_mut(headers), cur, cnt, if FUSED { sec_len_mask } else { 0 })
 }
 

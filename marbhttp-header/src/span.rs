@@ -2410,13 +2410,16 @@ macro_rules! define_msg_pipeline {
             run_inline_resume(o, |r| matches!(r, Err(Error::Invalid | Error::TooManyHeaders)), |h, hdrs| $cfgin(b, h, &mut crate::simd::InitBuf::from_slice(hdrs), Some(c), g))
         }
         #[inline(always)]
-        fn $sraw_impl(b: &[u8], h: &mut $H, hs: &mut crate::simd::InitBuf<'_, Header>, g: &SecureConfig) -> Result<$St, SecureError> {
+        fn $sraw_impl(
+            b: &[u8], h: &mut $H, hs: &mut crate::simd::InitBuf<'_, Header>, g: &SecureConfig,
+            fused: impl FnOnce(&[u8], &mut $H, &mut crate::simd::InitBuf<'_, Header>) -> (u64, u64),
+        ) -> Result<$St, SecureError> {
             let (pre, mh, lead, lead_crlf) = prepare_secure_prefix(b, g)?;
             $( if g.has_response_leniency() { return $len(b, pre, h, hs, None, g, mh); } )?
             if lead >= pre.len() {
                 return map_secure_err(Error::Incomplete, b.len(), mh, $St::Partial);
             }
-            let (mut packed, sec_mask) = $df(&pre[lead..], h, hs);
+            let (mut packed, sec_mask) = fused(&pre[lead..], h, hs);
             if (packed & crate::simd::FUSED_ERR_BIT) == 0 {
                 let init = hs.as_init_mut();
                 if lead > 0 {
@@ -2435,33 +2438,16 @@ macro_rules! define_msg_pipeline {
         pub(crate) fn $sraw_fused<const N: usize>(
             b: &[u8], o: &mut $C<N>, g: &SecureConfig, fused: impl FnOnce(&[u8], &mut $H, &mut crate::simd::InitBuf<'_, Header>) -> (u64, u64),
         ) -> Result<$St, SecureError> {
-            run_inline_fresh(o, |h, hdrs| {
-                let hs = &mut crate::simd::InitBuf::from_slice(hdrs);
-                let (pre, mh, lead, lead_crlf) = prepare_secure_prefix(b, g)?;
-                $( if g.has_response_leniency() { return $len(b, pre, h, hs, None, g, mh); } )?
-                if lead >= pre.len() {
-                    return map_secure_err(Error::Incomplete, b.len(), mh, $St::Partial);
-                }
-                let (mut packed, sec_mask) = fused(&pre[lead..], h, hs);
-                if (packed & crate::simd::FUSED_ERR_BIT) == 0 {
-                    let init = hs.as_init_mut();
-                    if lead > 0 {
-                        apply_lead_shift(h, init, &mut packed, lead, lead_crlf);
-                    }
-                    $fin_sec(b, pre, h, init, (packed, sec_mask), mh, g)
-                } else {
-                    map_secure_err(crate::simd::unpack_fused_err(packed), b.len(), mh, $St::Partial)
-                }
-            })
+            run_inline_fresh(o, |h, hdrs| $sraw_impl(b, h, &mut crate::simd::InitBuf::from_slice(hdrs), g, fused))
         }
         #[inline(never)]
         fn $sraw(b: &[u8], h: &mut $H, hs: &mut crate::simd::InitBuf<'_, Header>, g: &SecureConfig) -> Result<$St, SecureError> {
-            $sraw_impl(b, h, hs, g)
+            $sraw_impl(b, h, hs, g, $df)
         }
         #[inline(never)]
         fn $sraw_def<const N: usize>(b: &[u8], o: &mut $C<N>) -> Result<$St, SecureError> {
             let g = &const { SecureConfig::new().with_max_headers(N) };
-            run_inline_fresh(o, |h, hdrs| $sraw_impl(b, h, &mut crate::simd::InitBuf::from_slice(hdrs), g))
+            run_inline_fresh(o, |h, hdrs| $sraw_impl(b, h, &mut crate::simd::InitBuf::from_slice(hdrs), g, $df))
         }
         #[doc = "Parses and security-validates an HTTP/1.x message head into inline storage `o`."]
         #[inline]

@@ -3,15 +3,6 @@
 #[cfg(target_arch = "x86_64")]
 use super::*;
 
-#[cfg(any(target_arch = "x86_64", kani))]
-#[inline(always)]
-pub(crate) const fn avx512_ctl_tail_mask(rem: usize) -> u64 {
-    if rem >= 64 {
-        u64::MAX
-    } else {
-        (1u64 << rem) - 1
-    }
-}
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod avx512_only {
     #[cfg(target_arch = "x86_64")]
@@ -233,17 +224,8 @@ pub(crate) mod avx512_only {
                         }
                     }
                 }
-                match parse_headers_avx512_ctl_core::<Header, true, CTL_HOOK_SEC_REQ>(pre, scan_hs, hstart, hcur, hstart.add(N), init_sec, None) {
-                    Ok((end, cnt, sec_mask)) if cnt <= 64 => (pack_secure_req_native(end, cnt, mlen, pe, ver, host0_valid), sec_mask),
-                    Ok((_, written, _)) => {
-                        o.count = o.count.min(N).max(written);
-                        (0, 0)
-                    }
-                    Err(bail) => match parse_secure_native_bail::<false>(pre, &mut o.headers, &mut o.count, bail) {
-                        Some((end, cnt, sec_mask)) => (pack_secure_req_native(end, cnt, mlen, pe, ver, host0_valid), sec_mask),
-                        None => (0, 0),
-                    },
-                }
+                let res = parse_headers_avx512_ctl_core::<Header, true, CTL_HOOK_SEC_REQ>(pre, scan_hs, hstart, hcur, hstart.add(N), init_sec, None);
+                finish_secure_native_req_ctl(pre, o, mlen, pe, ver, host0_valid, res)
             })
         }
     });
@@ -263,26 +245,34 @@ pub(crate) mod avx512_only {
         // SAFETY: AVX-512F/BW/VL+AVX2+BMI1+BMI2 verified by caller; `parse_resp_secure_native_body!` checks `32 <= total <= MAX_SECURE_NATIVE_TOTAL`.
         unsafe { parse_resp_secure_native_body!(pre, headers, count, true, |hs, hstart, hend| parse_headers_avx512_ctl_core::<Header, true, CTL_HOOK_SEC_RESP>(pre, hs, hstart, hstart, hend, 0, None)) }
     });
+    def_avx512_ctl_fn!(inline_dyn unsafe fn parse_headers_avx512_compat_native<'b, const RESTORE_ON_ERR: bool>(
+        buf: &'b [u8], hs: usize, hstart: *mut crate::Header<'b>, headers: &mut [MaybeUninit<crate::Header<'b>>],
+    ) -> Option<Result<(usize, usize), Error>> {
+        // SAFETY: AVX-512F/BW/VL+AVX2+BMI1+BMI2 verified by caller; `hstart..hstart.add(headers.len())` is valid for writes.
+        unsafe {
+            match parse_headers_avx512_ctl_core::<crate::Header<'b>, true, CTL_HOOK_NONE>(buf, hs, hstart, hstart, hstart.add(headers.len()), 0, None) {
+                Ok((end, cnt, _)) => Some(Ok((end, cnt))),
+                Err((ls, w, _)) if w > 0 && ls < buf.len() => Some(match parse_headers_compat_native_avx2::<RESTORE_ON_ERR>(buf, ls, &mut headers[w..]) {
+                    Ok((end, more)) => Ok((end, w + more)),
+                    Err(e) => {
+                        if RESTORE_ON_ERR {
+                            restore_compat_count(headers, w);
+                        }
+                        Err(e)
+                    }
+                }),
+                Err(_) => None,
+            }
+        }
+    });
     def_avx512_ctl_fn!(never pub(crate) unsafe fn parse_request_compat_native_avx512_inner<'b, const RESTORE_ON_ERR: bool>(buf: &'b [u8], headers: &mut [MaybeUninit<crate::Header<'b>>]) -> Option<CompatReqNative<'b>> {
         // SAFETY: AVX-512F/BW/VL+AVX2+BMI1+BMI2 verified by caller; macro checks `32 <= total <= MAX_TOTAL`.
         unsafe {
             parse_req_compat_native_body!(buf, headers, RESTORE_ON_ERR, |hstart, hs, m, p, ver| {
-                if hs < buf.len() {
-                    match parse_headers_avx512_ctl_core::<crate::Header<'b>, true, CTL_HOOK_NONE>(buf, hs, hstart, hstart, hstart.add(headers.len()), 0, None) {
-                        Ok((end, cnt, _)) => return Some(Ok((m, p, ver, end, cnt))),
-                        Err((ls, w, _)) if w > 0 && ls < buf.len() => {
-                            return Some(match parse_headers_compat_native_avx2::<RESTORE_ON_ERR>(buf, ls, &mut headers[w..]) {
-                                Ok((end, more)) => Ok((m, p, ver, end, w + more)),
-                                Err(e) => {
-                                    if RESTORE_ON_ERR {
-                                        restore_compat_count(headers, w);
-                                    }
-                                    Err(e)
-                                }
-                            });
-                        }
-                        Err(_) => {}
-                    }
+                if hs < buf.len()
+                    && let Some(r) = parse_headers_avx512_compat_native::<RESTORE_ON_ERR>(buf, hs, hstart, headers)
+                {
+                    return Some(r.map(|(end, cnt)| (m, p, ver, end, cnt)));
                 }
             })
         }
@@ -291,20 +281,8 @@ pub(crate) mod avx512_only {
         // SAFETY: AVX-512F/BW/VL+AVX2+BMI1+BMI2 verified by caller; macro checks `32 <= total <= MAX_TOTAL`.
         unsafe {
             parse_resp_compat_native_body!(buf, headers, RESTORE_ON_ERR, |hstart, hs, ver, code, r| {
-                match parse_headers_avx512_ctl_core::<crate::Header<'b>, true, CTL_HOOK_NONE>(buf, hs, hstart, hstart, hstart.add(headers.len()), 0, None) {
-                    Ok((end, cnt, _)) => return Some(Ok((ver, code, r, end, cnt))),
-                    Err((ls, w, _)) if w > 0 && ls < buf.len() => {
-                        return Some(match parse_headers_compat_native_avx2::<RESTORE_ON_ERR>(buf, ls, &mut headers[w..]) {
-                            Ok((end, more)) => Ok((ver, code, r, end, w + more)),
-                            Err(e) => {
-                                if RESTORE_ON_ERR {
-                                    restore_compat_count(headers, w);
-                                }
-                                Err(e)
-                            }
-                        });
-                    }
-                    Err(_) => {}
+                if let Some(res) = parse_headers_avx512_compat_native::<RESTORE_ON_ERR>(buf, hs, hstart, headers) {
+                    return Some(res.map(|(end, cnt)| (ver, code, r, end, cnt)));
                 }
             })
         }
@@ -360,64 +338,52 @@ pub(crate) mod avx512_only {
     def_avx512_ctl_fn!(never pub(crate) unsafe fn parse_request_avx512_compat<'b, const RESTORE_ON_ERR: bool>(
         buf: &'b [u8], out: &mut RequestHead, headers: &mut [MaybeUninit<crate::Header<'b>>],
     ) -> Result<usize, Error> {
-        // SAFETY: AVX-512F/BW/VL+AVX2+BMI1+BMI2 verified by caller; `buf.len() >= 32`.
-        unsafe {
-            let pos = match parse_request_line_avx2_body!('rline, false, buf) {
-                Ok((m, p, ver, pos, _, _)) => {
-                    (out.method, out.path, out.version) = (m, p, ver);
-                    pos
-                }
-                Err(e) => {
-                    crate::span::reset_request_head(out);
-                    return Err(e);
-                }
-            };
-            let hstart = headers.as_mut_ptr().cast::<crate::Header<'b>>();
-            match parse_headers_avx512_compat(buf, pos, hstart, hstart.add(headers.len())) {
-                Ok((end, count)) => {
-                    out.count = count;
-                    Ok(end)
-                }
-                Err((e, written)) => {
-                    if RESTORE_ON_ERR && written > 0 {
-                        restore_compat_count(headers, written);
-                    }
-                    crate::span::reset_request_head(out);
-                    Err(e)
-                }
-            }
-        }
+        parse_compat_with_line::<_, _, RESTORE_ON_ERR>(
+            buf,
+            out,
+            headers,
+            |b, o| {
+                // SAFETY: AVX-512F/BW/VL+AVX2+BMI1+BMI2 enabled on this function; `b.len() >= 32`.
+                unsafe { parse_request_line_avx2_body!('rline, false, b) }.map(|(m, p, ver, pos, _, _)| {
+                    (o.method, o.path, o.version) = (m, p, ver);
+                    (pos, ())
+                })
+            },
+            |b, pos, hdrs| {
+                let hstart = hdrs.as_mut_ptr().cast::<crate::Header<'b>>();
+                // SAFETY: AVX-512F/BW/VL+AVX2+BMI1+BMI2 enabled; `hstart..hstart.add(hdrs.len())` is valid for writes.
+                unsafe { parse_headers_avx512_compat(b, pos, hstart, hstart.add(hdrs.len())) }
+            },
+            |o, c| o.count = c,
+            crate::span::reset_request_head,
+        )
+        .map(|(end, ())| end)
     });
     def_avx512_ctl_fn!(never pub(crate) unsafe fn parse_response_avx512_compat<'b, const RESTORE_ON_ERR: bool>(
         buf: &'b [u8], out: &mut ResponseHead, headers: &mut [MaybeUninit<crate::Header<'b>>],
     ) -> Result<(usize, bool), Error> {
-        // SAFETY: AVX-512F/BW/VL+AVX2+BMI1+BMI2 verified by caller; `buf.len() >= 32`.
-        unsafe {
-            let (pos, ascii) = match crate::span::parse_response_line_meta_with(buf, 0, |b, rs| scan_reason_fast_tier::<true>(b, rs)) {
-                Ok((ver, code, r, pos, _, rasc)) => {
-                    (out.version, out.code, out.reason) = (ver, code, r);
+        parse_compat_with_line::<_, _, RESTORE_ON_ERR>(
+            buf,
+            out,
+            headers,
+            |b, o| {
+                crate::span::parse_response_line_meta_with(b, 0, |s, rs| {
+                    // SAFETY: AVX-512F/BW/VL+AVX2+BMI1+BMI2 enabled on this function.
+                    unsafe { scan_reason_fast_tier::<true>(s, rs) }
+                })
+                .map(|(ver, code, r, pos, _, rasc)| {
+                    (o.version, o.code, o.reason) = (ver, code, r);
                     (pos, rasc)
-                }
-                Err(e) => {
-                    crate::span::reset_response_head(out);
-                    return Err(e);
-                }
-            };
-            let hstart = headers.as_mut_ptr().cast::<crate::Header<'b>>();
-            match parse_headers_avx512_compat(buf, pos, hstart, hstart.add(headers.len())) {
-                Ok((end, count)) => {
-                    out.count = count;
-                    Ok((end, ascii))
-                }
-                Err((e, written)) => {
-                    if RESTORE_ON_ERR && written > 0 {
-                        restore_compat_count(headers, written);
-                    }
-                    crate::span::reset_response_head(out);
-                    Err(e)
-                }
-            }
-        }
+                })
+            },
+            |b, pos, hdrs| {
+                let hstart = hdrs.as_mut_ptr().cast::<crate::Header<'b>>();
+                // SAFETY: AVX-512F/BW/VL+AVX2+BMI1+BMI2 enabled; `hstart..hstart.add(hdrs.len())` is valid for writes.
+                unsafe { parse_headers_avx512_compat(b, pos, hstart, hstart.add(hdrs.len())) }
+            },
+            |o, c| o.count = c,
+            crate::span::reset_response_head,
+        )
     });
     def_avx512_ctl_fn!(inline_dyn pub(crate) unsafe fn parse_request_resume_fresh_avx512_inner(b: &[u8], o: &mut RequestHead, headers: &mut [Header], c: &mut ParseCursor) -> Option<Result<usize, Error>> {
         let (total, cap) = (b.len(), headers.len());
@@ -429,17 +395,9 @@ pub(crate) mod avx512_only {
         unsafe {
             let (mlen, pe, ver) = parse_req_line_native_core::<false>(ptr, total)?;
             let (hs, prev, hstart) = (pe + 11, o.count.min(cap), headers.as_mut_ptr());
-            match parse_headers_avx512_ctl_core::<Header, true, CTL_HOOK_NONE>(b, hs, hstart, hstart, hstart.add(cap), 0, None) {
-                Ok((end, cnt, _)) => {
-                    finish_native_req(o, headers, mlen, pe, ver, prev, cnt);
-                    Some(Ok(end))
-                }
-                Err((line_start, written, _)) => {
-                    finish_native_req(o, headers, mlen, pe, ver, prev, written);
-                    *c = ParseCursor { offset: line_start as u32, count: written as u32, scan: 0, aux: 0, sec_mask: 0, phase: 0, flags: 0 };
-                    None
-                }
-            }
+            let res = parse_headers_avx512_ctl_core::<Header, true, CTL_HOOK_NONE>(b, hs, hstart, hstart, hstart.add(cap), 0, None).map(|(e, n, _)| (e, n)).map_err(|(ls, w, _)| (ls, w));
+            let ps = mlen + 1;
+            finish_request_resume_fresh(o, headers, (Span { off: 0, len: mlen as u32 }, Span { off: ps as u32, len: (pe - ps) as u32 }, ver), prev, c, res)
         }
     });
     def_avx512_ctl_fn!(inline_dyn pub(crate) unsafe fn parse_headers_resume_ctl_avx512_inner(b: &[u8], headers: &mut [Header], c: &mut ParseCursor) -> Option<usize> {
@@ -452,19 +410,8 @@ pub(crate) mod avx512_only {
         unsafe {
             let hstart = headers.as_mut_ptr().add(cnt);
             let hend = headers.as_mut_ptr().add(headers.len());
-            match parse_headers_avx512_ctl_core::<Header, true, CTL_HOOK_NONE>(b, pos, hstart, hstart, hend, 0, None) {
-                Ok((end, more, _)) => {
-                    c.count = (cnt + more) as u32;
-                    Some(end)
-                }
-                Err((line_start, more, _)) => {
-                    if more > 0 {
-                        c.offset = line_start as u32;
-                        c.count = (cnt + more) as u32;
-                    }
-                    None
-                }
-            }
+            let res = parse_headers_avx512_ctl_core::<Header, true, CTL_HOOK_NONE>(b, pos, hstart, hstart, hend, 0, None).map(|(e, n, _)| (e, n)).map_err(|(ls, w, _)| (ls, w));
+            finish_headers_resume_ctl(c, cnt, res)
         }
     });
     macro_rules! def_avx512_batch_fn {

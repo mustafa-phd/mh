@@ -153,18 +153,6 @@ pub(crate) fn checked_lookup(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> R
     }
     checked_lookup_swar(sl, hs, name)
 }
-#[cold]
-#[inline(never)]
-pub(crate) fn checked_lookup_swar(sl: &[u8], hs: usize, name: &[u8]) -> Result<Option<Span>, Error> {
-    let (nlen, mut found) = (name.len(), None);
-    for_each_checked_header_swar(sl, hs, |ns, vs| {
-        if found.is_none() && ns.len as usize == nlen && name_eq_ci_unchecked(ns.as_slice(sl), name) {
-            found = Some(vs);
-        }
-        Ok(())
-    })?;
-    Ok(found)
-}
 
 // --- Consolidated lazy SIMD/SWAR kernels behind zero-cost SimdBlock trait ---
 pub(crate) trait SimdBlock: Copy {
@@ -387,12 +375,6 @@ macro_rules! def_tier_wrappers { ($tier:ident, $(#[$attr:meta])* $blk:ty, $bs:id
 pub type HeaderIndexAvx512 = Avx512Block;
 #[cfg(target_arch = "aarch64")]
 pub type HeaderIndexNeon = NeonBlock;
-#[cfg(target_arch = "x86_64")]
-#[cold]
-#[inline(never)]
-pub fn restore_compat_written<'b>(headers: &mut [MaybeUninit<crate::Header<'b>>], raw: u64) {
-    avx2_only::restore_compat_count(headers, ((raw >> 16) & 0xFFFF_FFFF) as usize);
-}
 def_tier_wrappers!(
     avx512,
     #[cfg_attr(not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl")), target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vl"))]
@@ -489,11 +471,6 @@ cfg_tier!(avx2 macro_rules! avx2_scan_128 {
         }
     }};
 });
-#[cfg(any(target_arch = "x86", target_arch = "x86_64", kani))]
-#[inline(always)]
-pub(crate) const fn avx2_align32_advance(addr: usize, bp: usize) -> usize {
-    32 - (addr.wrapping_add(bp) & 31)
-}
 cfg_tier!(avx2 macro_rules! blank_search_avx2_body {
     ($buf:expr, $hs:expr, $tot:expr) => {{
         let (lf, v14, v23, ptr, mut found) = (_mm256_set1_epi8(10), _mm256_set1_epi8(14), _mm256_set1_epi8(23), $buf.as_ptr(), None);
@@ -693,15 +670,6 @@ cfg_not_static_avx512! {
         }
     }
 }
-#[cold]
-#[inline(never)]
-pub(crate) fn parse_lazy_head_fallback_direct(head: &[u8]) -> Result<(crate::lazy::LazyHead, usize), Error> {
-    let (m, p, v, hs) = crate::span::parse_request_line(head, 0)?;
-    let tot = head.len();
-    let end = if hs < tot && (head[hs] == b'\n' || (hs + 1 < tot && head[hs] == b'\r' && head[hs + 1] == b'\n')) { Some(hs) } else { find_blank_line(head, hs) };
-    let e = end.ok_or(Error::Incomplete)?;
-    Ok((crate::lazy::LazyHead { method: m, path: p, version: v, headers_start: hs as u32, headers_end: e as u32 }, e + 1 + usize::from(e + 1 < tot && head[e] == b'\r')))
-}
 #[inline(always)]
 pub(crate) fn parse_lazy_head(head: &[u8]) -> Result<(crate::lazy::LazyHead, usize), Error> {
     #[cfg(target_arch = "x86_64")]
@@ -734,12 +702,6 @@ pub(crate) fn parse_lazy_heads_batch_simd(buf: &[u8], out: &mut [crate::lazy::La
             Ok(n)
         })
     )
-}
-#[inline(always)]
-pub(crate) const fn simd_block_window(he: usize, p: usize, width: usize) -> (usize, usize) {
-    let lim = he - width;
-    let bs = if p < lim { p } else { lim };
-    (bs, p - bs)
 }
 /// # Safety
 /// caller must uphold the target CPU feature and buffer/pointer bounds invariants.
@@ -919,33 +881,39 @@ pub(crate) fn parse_header_block_into(buf: &[u8], hs: usize, he: usize, out: &mu
     parse_header_block_swar(sl, hs, 0, out, idx)
 }
 
-#[cfg(target_arch = "x86_64")]
-macro_rules! has_folded_line_loop {
-    ($w:literal, $hs:expr, $he:expr, |$o:ident| $hit_mask:expr) => {{
-        let (he, mut p) = ($he, $hs + 1);
-        'hfl: {
-            if he < $w {
-                break 'hfl false;
-            }
-            if p + $w > he {
-                let $o = he - $w;
-                break 'hfl ($hit_mask >> (p - $o)) != 0;
-            }
-            while p + $w <= he {
-                let $o = p;
-                if $hit_mask != 0 {
-                    break 'hfl true;
-                }
-                p += $w;
-            }
-            if p < he {
-                let $o = he - $w;
-                ($hit_mask >> (p - $o)) != 0
-            } else {
-                false
-            }
+/// Generic `SimdBlock`-parameterized `obs-fold` (`\n ` or `\n\t`) detector.
+///
+/// # Safety
+/// Caller must verify CPU features required by `B` and `hs < he <= buf.len()`.
+#[inline(always)]
+pub(crate) unsafe fn has_folded_line_tier<B: SimdBlock>(buf: &[u8], hs: usize, he: usize) -> bool {
+    if he < B::LANES + 1 {
+        return false;
+    }
+    let mut p = hs + 1;
+    // SAFETY: Caller verified CPU features for `B` and `he >= B::LANES + 1`, so `o >= 1` and `o + B::LANES <= he <= buf.len()`.
+    unsafe {
+        let (ptr, lf, sp, tb) = (buf.as_ptr(), B::splat(10), B::splat(b' '), B::splat(b'\t'));
+        if p + B::LANES > he {
+            let o = he - B::LANES;
+            let hit = B::eq_mask(B::load(ptr.add(o - 1)), lf) & (B::eq_mask(B::load(ptr.add(o)), sp) | B::eq_mask(B::load(ptr.add(o)), tb));
+            return (hit >> (p - o)) != 0;
         }
-    }};
+        while p + B::LANES <= he {
+            let hit = B::eq_mask(B::load(ptr.add(p - 1)), lf) & (B::eq_mask(B::load(ptr.add(p)), sp) | B::eq_mask(B::load(ptr.add(p)), tb));
+            if hit != 0 {
+                return true;
+            }
+            p += B::LANES;
+        }
+        if p < he {
+            let o = he - B::LANES;
+            let hit = B::eq_mask(B::load(ptr.add(o - 1)), lf) & (B::eq_mask(B::load(ptr.add(o)), sp) | B::eq_mask(B::load(ptr.add(o)), tb));
+            (hit >> (p - o)) != 0
+        } else {
+            false
+        }
+    }
 }
 /// # Safety
 /// CPU must support AVX-512F/BW/VL and `hs + 1 < he <= buf.len()` with `he - hs >= 65`.
@@ -953,15 +921,8 @@ macro_rules! has_folded_line_loop {
 #[cfg_attr(not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl")), target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vl"))]
 #[inline]
 pub(crate) unsafe fn has_folded_line_avx512(buf: &[u8], hs: usize, he: usize) -> bool {
-    // SAFETY: Caller verified AVX-512F/BW/VL and `he - hs >= 65`, `he <= buf.len()`, so `p >= 1` and all 64-byte loads stay in bounds.
-    unsafe {
-        let (ptr, lf, sp, tb) = (buf.as_ptr(), _mm512_set1_epi8(10), _mm512_set1_epi8(b' ' as i8), _mm512_set1_epi8(b'\t' as i8));
-        has_folded_line_loop!(64, hs, he, |o| {
-            let cur = _mm512_loadu_si512(ptr.add(o).cast());
-            let prev = _mm512_loadu_si512(ptr.add(o - 1).cast());
-            _mm512_cmpeq_epi8_mask(prev, lf) & (_mm512_cmpeq_epi8_mask(cur, sp) | _mm512_cmpeq_epi8_mask(cur, tb))
-        })
-    }
+    // SAFETY: Caller verified AVX-512F/BW/VL and `he - hs >= 65`, `he <= buf.len()`.
+    unsafe { has_folded_line_tier::<Avx512Block>(buf, hs, he) }
 }
 def_avx2_fn!(inline fn has_folded_line_avx2(buf: &[u8], hs: usize, he: usize) -> bool {
     let ptr = buf.as_ptr();
@@ -990,41 +951,11 @@ def_avx2_fn!(inline fn has_folded_line_avx2(buf: &[u8], hs: usize, he: usize) ->
 #[inline]
 pub(crate) unsafe fn has_folded_line_sse2(buf: &[u8], hs: usize, he: usize) -> bool {
     // SAFETY: SSE2 is baseline on x86_64 and caller guarantees `he >= 17` and `hs < he <= buf.len()`.
-    unsafe {
-        let (ptr, lf, sp, tb) = (buf.as_ptr(), _mm_set1_epi8(10), _mm_set1_epi8(b' ' as i8), _mm_set1_epi8(b'\t' as i8));
-        has_folded_line_loop!(16, hs, he, |o| {
-            let cur = _mm_loadu_si128(ptr.add(o).cast());
-            let hit = _mm_and_si128(_mm_cmpeq_epi8(_mm_loadu_si128(ptr.add(o - 1).cast()), lf), _mm_or_si128(_mm_cmpeq_epi8(cur, sp), _mm_cmpeq_epi8(cur, tb)));
-            _mm_movemask_epi8(hit) as u32
-        })
-    }
+    unsafe { has_folded_line_tier::<Sse2Block>(buf, hs, he) }
 }
 def_neon_fn!(inline pub(crate) unsafe fn has_folded_line_neon(buf: &[u8], hs: usize, he: usize) -> bool {
     // SAFETY: NEON is enabled and caller guarantees `he >= 17` and `hs < he <= buf.len()`.
-    unsafe {
-        let (ptr, lf, sp, tb) = (buf.as_ptr(), vdupq_n_u8(10), vdupq_n_u8(b' '), vdupq_n_u8(b'\t'));
-        let mut p = hs + 1;
-        let mut prev_vec = vdupq_n_u8(*ptr.add(hs));
-        while p + 16 <= he {
-            let cur = vld1q_u8(ptr.add(p));
-            let prev = vextq_u8::<15>(prev_vec, cur);
-            if neon_nibble_mask(vandq_u8(vceqq_u8(prev, lf), vorrq_u8(vceqq_u8(cur, sp), vceqq_u8(cur, tb)))) != 0 {
-                return true;
-            }
-            prev_vec = cur;
-            p += 16;
-        }
-        if p < he {
-            let at = he - 16;
-            let cur = vld1q_u8(ptr.add(at));
-            let prev = vld1q_u8(ptr.add(at - 1));
-            let hit = neon_nibble_mask(vandq_u8(vceqq_u8(prev, lf), vorrq_u8(vceqq_u8(cur, sp), vceqq_u8(cur, tb)))) >> ((p - at) << 2);
-            if hit != 0 {
-                return true;
-            }
-        }
-        false
-    }
+    unsafe { has_folded_line_tier::<NeonBlock>(buf, hs, he) }
 });
 pub(crate) fn has_folded_line_simd(buf: &[u8], mut pos: usize, he: usize) -> bool {
     if pos > he || he > buf.len() {
@@ -1063,40 +994,38 @@ pub(crate) fn has_folded_line_simd(buf: &[u8], mut pos: usize, he: usize) -> boo
     }
     (pos..he).any(|p| buf[p] == b'\n' && p + 1 < he && matches!(buf[p + 1], b' ' | b'\t'))
 }
-def_neon_fn!(inline pub(crate) unsafe fn find_eol_neon(buf: &[u8], mut p: usize, he: usize) -> usize {
-    // SAFETY: Caller verified NEON support and `he <= buf.len()`; loop checks `p + 16 <= he`.
+/// Generic `SimdBlock`-parameterized CR/LF EOL scanner.
+///
+/// # Safety
+/// Caller must verify CPU features required by `B` and `p <= he <= buf.len()`.
+#[inline(always)]
+pub(crate) unsafe fn find_eol_tier<B: SimdBlock>(buf: &[u8], mut p: usize, he: usize) -> usize {
+    // SAFETY: Caller verified CPU features for `B` and `he <= buf.len()`; loop checks `p + B::LANES <= he`.
     unsafe {
-        let (ptr, cr, lf) = (buf.as_ptr(), vdupq_n_u8(13), vdupq_n_u8(10));
-        while p + 16 <= he {
-            let d = vld1q_u8(ptr.add(p));
-            let m = neon_nibble_mask(vorrq_u8(vceqq_u8(d, cr), vceqq_u8(d, lf)));
+        let (ptr, cr, lf) = (buf.as_ptr(), B::splat(13), B::splat(10));
+        while p + B::LANES <= he {
+            let d = B::load(ptr.add(p));
+            let m = B::eq_mask(d, cr) | B::eq_mask(d, lf);
             if m != 0 {
-                return p + ((m.trailing_zeros() >> 2) as usize);
+                return p + m.trailing_zeros() as usize;
             }
-            p += 16;
+            p += B::LANES;
         }
     }
     find_eol_swar(buf, p, he)
+}
+def_neon_fn!(inline pub(crate) unsafe fn find_eol_neon(buf: &[u8], p: usize, he: usize) -> usize {
+    // SAFETY: Caller verified NEON support and `p <= he <= buf.len()`.
+    unsafe { find_eol_tier::<NeonBlock>(buf, p, he) }
 });
 /// # Safety
 /// CPU must support AVX-512F/BW/VL and `p <= he <= buf.len()`.
 #[cfg(target_arch = "x86_64")]
 #[cfg_attr(not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl")), target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vl"))]
 #[inline]
-pub(crate) unsafe fn find_eol_avx512(buf: &[u8], mut p: usize, he: usize) -> usize {
-    // SAFETY: Caller verified AVX-512F/BW/VL and `he <= buf.len()`; loop checks `p + 64 <= he`.
-    unsafe {
-        let (ptr, cr, lf) = (buf.as_ptr(), _mm512_set1_epi8(13), _mm512_set1_epi8(10));
-        while p + 64 <= he {
-            let d = _mm512_loadu_si512(ptr.add(p).cast());
-            let m = _mm512_cmpeq_epi8_mask(d, cr) | _mm512_cmpeq_epi8_mask(d, lf);
-            if m != 0 {
-                return p + m.trailing_zeros() as usize;
-            }
-            p += 64;
-        }
-    }
-    find_eol_swar(buf, p, he)
+pub(crate) unsafe fn find_eol_avx512(buf: &[u8], p: usize, he: usize) -> usize {
+    // SAFETY: Caller verified AVX-512F/BW/VL and `p <= he <= buf.len()`.
+    unsafe { find_eol_tier::<Avx512Block>(buf, p, he) }
 }
 #[cold]
 #[inline(never)]
@@ -1113,22 +1042,11 @@ pub(crate) fn extract_value_span_slow(buf: &[u8], v0: usize, he: usize) -> (Span
         }
         #[cfg(target_arch = "x86_64")]
         {
-            let mut p = vs;
-            if allow_sse2_fast() && p + 16 <= he {
-                // SAFETY: SSE2 is baseline on x86_64 and `p + 16 <= he <= buf.len()`.
-                unsafe {
-                    let (cr, lf) = (_mm_set1_epi8(13), _mm_set1_epi8(10));
-                    while p + 16 <= he {
-                        let d = load16_sse2(buf, p);
-                        let m = _mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(d, cr), _mm_cmpeq_epi8(d, lf))) as u32;
-                        if m != 0 {
-                            break 'eol p + m.trailing_zeros() as usize;
-                        }
-                        p += 16;
-                    }
-                }
+            if allow_sse2_fast() && vs + 16 <= he {
+                // SAFETY: SSE2 is baseline on x86_64 and `vs + 16 <= he <= buf.len()`.
+                break 'eol unsafe { find_eol_tier::<Sse2Block>(buf, vs, he) };
             }
-            break 'eol find_eol_swar(buf, p, he);
+            break 'eol find_eol_swar(buf, vs, he);
         }
         #[cfg(not(target_arch = "x86_64"))]
         find_eol_swar(buf, vs, he)
