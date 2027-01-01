@@ -536,7 +536,7 @@ struct FseBank {
     custom_buf: Vec<SeqFseEntry>,
 }
 impl FseBank {
-    #[inline]
+    #[inline(always)]
     const fn new() -> Self {
         Self { slot: FseSlot::Unset, custom_buf: Vec::new() }
     }
@@ -681,7 +681,7 @@ struct HuffTable {
     entries: Vec<HuffEntry>,
 }
 impl HuffTable {
-    #[inline]
+    #[inline(always)]
     const fn new() -> Self {
         Self { max_bits: 0, valid: false, entries: Vec::new() }
     }
@@ -2285,7 +2285,7 @@ fn fse_init_state<const SYMS: usize, const SIZE: usize>(enc: &FseEncTable<SYMS, 
 fn fse_prev_state<const SYMS: usize, const SIZE: usize>(enc: &FseEncTable<SYMS, SIZE>, sym: u8, cur_state: usize) -> (usize, u32, u8) {
     fse_prev_state_sized(enc, SIZE, sym, cur_state)
 }
-static LL_SMALL_CODE: [u8; 64] = {
+static LL_SMALL_CODE: crate::codec::Aligned64<[u8; 64]> = crate::codec::Aligned64({
     let mut lut = [0u8; 64];
     let mut v = 0usize;
     while v < 64 {
@@ -2297,8 +2297,8 @@ static LL_SMALL_CODE: [u8; 64] = {
         v += 1;
     }
     lut
-};
-static ML_SMALL_CODE: [u8; 128] = {
+});
+static ML_SMALL_CODE: crate::codec::Aligned64<[u8; 128]> = crate::codec::Aligned64({
     let mut lut = [0u8; 128];
     let mut v = 0usize;
     while v < 128 {
@@ -2311,7 +2311,7 @@ static ML_SMALL_CODE: [u8; 128] = {
         v += 1;
     }
     lut
-};
+});
 #[inline(always)]
 fn encode_ll(ll: usize) -> (u8, u32, u8) {
     let code = if ll < 64 {

@@ -79,7 +79,7 @@ impl H2Connection {
     }
 
     /// Parses and processes a single HTTP/2 frame from `buf`, returning `(H2Event, bytes_consumed)` and recording [`Self::last_consumed_frame_len`].
-    #[inline(always)]
+    #[inline]
     pub fn feed_frame<'a>(&mut self, buf: &'a [u8]) -> Result<(H2Event<'a>, usize), H2Error> {
         if let Some((hdr_bytes, rest)) = buf.split_first_chunk::<FRAME_HEADER_LEN>() {
             if self.has_flag(F_FAST_READY) {
@@ -91,7 +91,7 @@ impl H2Connection {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     fn feed_frame_raw<'a>(&mut self, hdr_bytes: &[u8; FRAME_HEADER_LEN], raw: RawHeader, rest: &'a [u8]) -> Result<(H2Event<'a>, usize), H2Error> {
         if self.has_flag(F_FAST_READY)
             && let Some((ty, payload, consumed)) = fast_unpadded_stream_payload(raw, rest, self.config.max_frame_size)
@@ -458,7 +458,7 @@ impl H2Connection {
     }
 
     /// Drains queued automatic control replies (`GOAWAY`, `RST_STREAM`, `SETTINGS ACK`, `PING ACK`, or `WINDOW_UPDATE`) in FIFO order into `out`.
-    #[inline(always)]
+    #[inline]
     pub fn drain_pending_into(&mut self, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
         if self.cold.as_deref().is_some_and(|c| !c.pending_replies.is_empty()) {
             match self.flush_pending_reply(&mut as_dyn_sink(out)) {
@@ -855,7 +855,7 @@ impl H2Connection {
         self.finish_request_headers_fast(stream_id, end_stream, cold_none)
     }
 
-    #[inline(always)]
+    #[inline]
     fn finish_request_headers_fast<'a>(&mut self, stream_id: u32, end_stream: bool, cold_none: bool) -> Result<H2Event<'a>, H2Error> {
         let Some((hdr_len, cl)) = self.scratch.fast_request_meta_if_valid(&self.config.header_security) else {
             return self.finish_request_headers_slow(stream_id, end_stream, cold_none);
@@ -876,7 +876,7 @@ impl H2Connection {
         Ok(H2Event::RequestHeaders { stream_id, head: self.scratch.build_fast_request_head(hdr_len).into(), end_stream })
     }
 
-    #[inline(always)]
+    #[inline]
     fn handle_headers_fast<'a>(&mut self, stream_id: u32, end_stream: bool, end_headers: bool, header_block: &[u8], cold_none: bool) -> Result<H2Event<'a>, H2Error> {
         let (ga, max_conc) = if cold_none { (self.local_goaway_last_stream_id, self.config.max_concurrent_streams) } else { (self.effective_local_goaway_encoded(), self.active_max_concurrent_streams()) };
         if (self.flags & (F_SERVER | F_RECOMBINE_COOKIES)) == F_SERVER && end_headers && (stream_id & 1) == 1 && stream_id > self.last_remote_stream_id && ga == GOAWAY_NONE && self.remote_open_streams < max_conc {
@@ -1260,7 +1260,7 @@ impl H2Connection {
         Ok(false)
     }
 
-    #[inline(always)]
+    #[inline]
     fn handle_data_fast<'a>(&mut self, stream_id: u32, end_stream: bool, data: &'a [u8], flow_len: i32, pad_bytes: u32, cold_none: bool) -> Result<H2Event<'a>, H2Error> {
         let conn_win = self.conn_recv_window;
         if let Some((slot, entry)) = self.streams.get_mut_with_slot_nonzero(stream_id) {

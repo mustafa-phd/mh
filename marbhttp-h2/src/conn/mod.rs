@@ -900,7 +900,7 @@ impl H2Connection {
         let (enc_cap, flags) = Self::normalize_config_in_place(&mut config);
         (config, enc_cap, flags)
     }
-    #[inline(always)]
+    #[inline]
     fn reset_for_upgrade(&mut self, config: &H2Config, clear_scratch: bool) {
         self.config = *config;
         let (enc_cap, flags) = Self::normalize_config_in_place(&mut self.config);
@@ -1251,7 +1251,7 @@ impl H2Connection {
             c.out_body_remaining.remove(sid as u64);
         }
     }
-    #[inline(always)]
+    #[inline]
     pub(super) fn check_stream_out_body(&self, slot: u32, sid: u32, len: usize, end_stream: bool) -> Result<(), H2Error> {
         if self.streams.get_slot(slot).has_flag(crate::sched::FLAG_HAS_OUT_CL) {
             let rem = self.cold.as_deref().and_then(|c| c.out_body_remaining.get(sid as u64).copied()).unwrap_or(0);
@@ -1293,7 +1293,7 @@ impl H2Connection {
         }
         self.cold.as_deref().and_then(|c| c.large_in_bodies.get(sid as u64)).map_or(Ok(()), |bt| bt.finish().map_err(|_| H2Error::ContentLengthMismatch))
     }
-    #[inline(always)]
+    #[inline]
     pub(super) fn set_stream_in_body_expected(&mut self, slot: u32, sid: u32, expected: Option<u64>, max_body: u64) -> Result<(), H2Error> {
         let large = self.streams.get_slot_mut(slot).set_body_expected_inline(expected, max_body)?;
         if let Some(bt) = large {

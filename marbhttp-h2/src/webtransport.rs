@@ -30,46 +30,28 @@ use crate::{
     validate::H2RequestHead,
 };
 use alloc::vec::Vec;
-use core::fmt;
 use marbhttp_header_secure::{
     binary_http::{as_dyn_sink, write_atomic, IntMap},
     capsule::{decode_raw_capsule, encode_raw_capsule_header},
-    cors::{parse_origin, Origin},
-    sfv::{self, BareItem, ListMember, SfvError},
     uri::parse_authority_bytes,
     varint::{decode_varint, encode_varint, varint_len, VarIntError, MAX_VARINT},
+    webtransport::{self as wt, WtProtocolError},
     ByteSink,
 };
 
-pub_consts! {
-    "WebTransport Extended CONNECT `:protocol` token (`\"webtransport\"`)." => PROTOCOL_WEBTRANSPORT: &[u8] = b"webtransport";
-    "Lowercase HTTP/2 header name for client-offered WebTransport subprotocols (`\"wt-available-protocols\"`)." => WT_AVAILABLE_PROTOCOLS_HEADER: &[u8] = b"wt-available-protocols";
-    "Lowercase HTTP/2 header name for the server-selected WebTransport subprotocol (`\"wt-protocol\"`)." => WT_PROTOCOL_HEADER: &[u8] = b"wt-protocol";
-    "Lowercase HTTP/2 header name for the RFC 6454 / Fetch `Origin` header (`\"origin\"`)." => ORIGIN_HEADER: &[u8] = b"origin";
-    "Maximum byte length of a `WT_CLOSE_SESSION` UTF-8 application error message (`1024`)." => WT_CLOSE_MESSAGE_MAX_LEN: usize = 1_024;
-    "Maximum allowed WebTransport stream count limit (`2^60`)." => WT_MAX_STREAMS_LIMIT: u64 = 1u64 << 60;
-    "WebTransport-over-HTTP/2 `WT_RESET_STREAM` capsule type (`0x190b_4d39`)." => CAPSULE_TYPE_WT_RESET_STREAM: u64 = 0x190b_4d39;
-    "WebTransport-over-HTTP/2 `WT_STOP_SENDING` capsule type (`0x190b_4d3a`)." => CAPSULE_TYPE_WT_STOP_SENDING: u64 = 0x190b_4d3a;
-    "WebTransport-over-HTTP/2 `WT_STREAM` (without FIN) capsule type (`0x190b_4d3b`)." => CAPSULE_TYPE_WT_STREAM: u64 = 0x190b_4d3b;
-    "WebTransport-over-HTTP/2 `WT_STREAM` (with FIN) capsule type (`0x190b_4d3c`)." => CAPSULE_TYPE_WT_STREAM_FIN: u64 = 0x190b_4d3c;
-    "WebTransport-over-HTTP/2 `WT_MAX_DATA` capsule type (`0x190b_4d3d`)." => CAPSULE_TYPE_WT_MAX_DATA: u64 = 0x190b_4d3d;
-    "WebTransport-over-HTTP/2 `WT_MAX_STREAM_DATA` capsule type (`0x190b_4d3e`)." => CAPSULE_TYPE_WT_MAX_STREAM_DATA: u64 = 0x190b_4d3e;
-    "WebTransport-over-HTTP/2 `WT_MAX_STREAMS` (bidirectional) capsule type (`0x190b_4d3f`)." => CAPSULE_TYPE_WT_MAX_STREAMS_BIDI: u64 = 0x190b_4d3f;
-    "WebTransport-over-HTTP/2 `WT_MAX_STREAMS` (unidirectional) capsule type (`0x190b_4d40`)." => CAPSULE_TYPE_WT_MAX_STREAMS_UNI: u64 = 0x190b_4d40;
-    "WebTransport-over-HTTP/2 `WT_DATA_BLOCKED` capsule type (`0x190b_4d41`)." => CAPSULE_TYPE_WT_DATA_BLOCKED: u64 = 0x190b_4d41;
-    "WebTransport-over-HTTP/2 `WT_STREAM_DATA_BLOCKED` capsule type (`0x190b_4d42`)." => CAPSULE_TYPE_WT_STREAM_DATA_BLOCKED: u64 = 0x190b_4d42;
-    "WebTransport-over-HTTP/2 `WT_STREAMS_BLOCKED` (bidirectional) capsule type (`0x190b_4d43`)." => CAPSULE_TYPE_WT_STREAMS_BLOCKED_BIDI: u64 = 0x190b_4d43;
-    "WebTransport-over-HTTP/2 `WT_STREAMS_BLOCKED` (unidirectional) capsule type (`0x190b_4d44`)." => CAPSULE_TYPE_WT_STREAMS_BLOCKED_UNI: u64 = 0x190b_4d44;
-    "WebTransport `WT_CLOSE_SESSION` capsule type (`0x2843`)." => CAPSULE_TYPE_WT_CLOSE_SESSION: u64 = 0x2843;
-    "WebTransport `WT_DRAIN_SESSION` capsule type (`0x78ae`)." => CAPSULE_TYPE_WT_DRAIN_SESSION: u64 = 0x78ae;
-}
+pub use marbhttp_header_secure::webtransport::{
+    check_same_origin, webtransport_request_headers, webtransport_request_headers_with_protocols, webtransport_response_headers, webtransport_response_headers_with_protocol, OriginPolicy, WebTransportRequest,
+    CAPSULE_TYPE_WT_CLOSE_SESSION, CAPSULE_TYPE_WT_DATA_BLOCKED, CAPSULE_TYPE_WT_DRAIN_SESSION, CAPSULE_TYPE_WT_MAX_DATA, CAPSULE_TYPE_WT_MAX_STREAMS_BIDI, CAPSULE_TYPE_WT_MAX_STREAMS_UNI,
+    CAPSULE_TYPE_WT_MAX_STREAM_DATA, CAPSULE_TYPE_WT_RESET_STREAM, CAPSULE_TYPE_WT_STOP_SENDING, CAPSULE_TYPE_WT_STREAM, CAPSULE_TYPE_WT_STREAMS_BLOCKED_BIDI, CAPSULE_TYPE_WT_STREAMS_BLOCKED_UNI,
+    CAPSULE_TYPE_WT_STREAM_DATA_BLOCKED, CAPSULE_TYPE_WT_STREAM_FIN, ORIGIN_HEADER, PROTOCOL_WEBTRANSPORT, WT_AVAILABLE_PROTOCOLS_HEADER, WT_CLOSE_MESSAGE_MAX_LEN, WT_MAX_STREAMS_LIMIT, WT_PROTOCOL_HEADER,
+};
 
 #[inline]
-const fn map_sfv_err(err: SfvError) -> H2Error {
-    if matches!(err, SfvError::Overflow) {
-        H2Error::BufferTooSmall
-    } else {
-        H2Error::InvalidHeaderValue
+const fn map_wt_err(err: WtProtocolError) -> H2Error {
+    match err {
+        WtProtocolError::BufferTooSmall => H2Error::BufferTooSmall,
+        WtProtocolError::OriginRejected => H2Error::StreamProtocolError,
+        _ => H2Error::InvalidHeaderValue,
     }
 }
 
@@ -82,203 +64,34 @@ const fn map_varint_err(err: VarIntError) -> H2Error {
     }
 }
 
-#[inline(never)]
-fn encode_wt_available_protocols_dyn(protocols: &[&[u8]], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
-    ensure!(!protocols.is_empty(), H2Error::InvalidHeaderValue);
-    write_atomic(out, |sink| {
-        for (idx, &proto) in protocols.iter().enumerate() {
-            if idx > 0 {
-                sink.try_extend_from_slice(b", ")?;
-            }
-            sfv::encode_item(BareItem::String(proto), &[], sink).map_err(map_sfv_err)?;
-        }
-        Ok(())
-    })
-}
-
 /// Transactionally encodes a non-empty list of WebTransport subprotocols as an RFC 9651 Structured Field List of Strings for `WT-Available-Protocols`.
-#[inline(always)]
+#[inline]
 pub fn encode_wt_available_protocols<S: ByteSink + ?Sized>(protocols: &[&[u8]], out: &mut S) -> Result<usize, H2Error> {
-    encode_wt_available_protocols_dyn(protocols, &mut as_dyn_sink(out))
+    wt::encode_wt_available_protocols(protocols, out).map_err(map_wt_err)
 }
 
 /// Transactionally encodes a single selected WebTransport subprotocol as an RFC 9651 Structured Field String for `WT-Protocol`.
-#[inline(always)]
-pub fn encode_wt_protocol<S: ByteSink + ?Sized>(protocol: &[u8], out: &mut S) -> Result<usize, H2Error> {
-    encode_wt_available_protocols_dyn(&[protocol], &mut as_dyn_sink(out))
-}
-
-fn for_each_wt_protocol_raw(header_value: &[u8], mut f: impl FnMut(&[u8]) -> Result<(), H2Error>) -> Result<(), H2Error> {
-    let mut saw_any = false;
-    for member in sfv::parse_list(header_value) {
-        let ListMember::Item(item) = member.map_err(map_sfv_err)? else { return Err(H2Error::InvalidHeaderValue) };
-        let BareItem::String(raw) = item.bare else { return Err(H2Error::InvalidHeaderValue) };
-        saw_any = true;
-        f(raw)?;
-    }
-    ensure!(saw_any, H2Error::InvalidHeaderValue);
-    Ok(())
-}
-
 #[inline]
-fn unescape_sfv_string(raw: &[u8]) -> Result<Vec<u8>, H2Error> {
-    let mut unescaped = Vec::with_capacity(raw.len());
-    sfv::unescape_string(raw, &mut unescaped).map_err(map_sfv_err)?;
-    Ok(unescaped)
+pub fn encode_wt_protocol<S: ByteSink + ?Sized>(protocol: &[u8], out: &mut S) -> Result<usize, H2Error> {
+    wt::encode_wt_protocol(protocol, out).map_err(map_wt_err)
 }
 
 /// Parses a `WT-Available-Protocols` RFC 9651 Structured Field List of Strings, unescaping `\"` and `\\` and ignoring unknown item parameters.
+#[inline]
 pub fn parse_wt_available_protocols(header_value: &[u8]) -> Result<Vec<Vec<u8>>, H2Error> {
-    let mut protocols = Vec::new();
-    for_each_wt_protocol_raw(header_value, |raw| {
-        protocols.push(unescape_sfv_string(raw)?);
-        Ok(())
-    })?;
-    Ok(protocols)
+    wt::parse_wt_available_protocols(header_value).map_err(map_wt_err)
 }
 
 /// Decodes a `WT-Protocol` RFC 9651 Structured Field String item, unescaping `\"` and `\\` and ignoring unknown item parameters.
+#[inline]
 pub fn decode_wt_protocol(header_value: &[u8]) -> Result<Vec<u8>, H2Error> {
-    let item = sfv::parse_item(header_value).map_err(map_sfv_err)?;
-    let BareItem::String(raw) = item.bare else {
-        return Err(H2Error::InvalidHeaderValue);
-    };
-    unescape_sfv_string(raw)
+    wt::decode_wt_protocol(header_value).map_err(map_wt_err)
 }
 
 /// Selects the first client-offered subprotocol in `offered_header` (`WT-Available-Protocols`) that appears in `supported`, preserving client preference order.
+#[inline]
 pub fn negotiate_wt_protocol<'a>(offered_header: &[u8], supported: &[&'a [u8]]) -> Result<Option<&'a [u8]>, H2Error> {
-    let mut selected: Option<&'a [u8]> = None;
-    let mut scratch = Vec::new();
-    for_each_wt_protocol_raw(offered_header, |raw| {
-        let candidate: &[u8] = if raw.contains(&b'\\') {
-            scratch.clear();
-            sfv::unescape_string(raw, &mut scratch).map_err(map_sfv_err)?;
-            scratch.as_slice()
-        } else {
-            raw
-        };
-        if selected.is_none()
-            && let Some(&matched) = supported.iter().find(|&&cand| cand == candidate)
-        {
-            selected = Some(matched);
-        }
-        Ok(())
-    })?;
-    Ok(selected)
-}
-
-/// Builds WebTransport-over-HTTP/2 Extended `CONNECT` request headers (`:method`, `:protocol`, `:scheme`, `:authority`, `:path`).
-#[inline]
-pub const fn webtransport_request_headers<'a>(authority: &'a [u8], path: &'a [u8]) -> [(&'a [u8], &'a [u8]); 5] {
-    [(b":method", b"CONNECT"), (b":protocol", PROTOCOL_WEBTRANSPORT), (b":scheme", b"https"), (b":authority", authority), (b":path", path)]
-}
-
-/// Builds WebTransport-over-HTTP/2 Extended `CONNECT` request headers including a pre-encoded `wt-available-protocols` header value.
-#[inline]
-pub const fn webtransport_request_headers_with_protocols<'a>(authority: &'a [u8], path: &'a [u8], available_protocols: &'a [u8]) -> [(&'a [u8], &'a [u8]); 6] {
-    [(b":method", b"CONNECT"), (b":protocol", PROTOCOL_WEBTRANSPORT), (b":scheme", b"https"), (b":authority", authority), (b":path", path), (WT_AVAILABLE_PROTOCOLS_HEADER, available_protocols)]
-}
-
-/// Builds WebTransport-over-HTTP/2 `200` Extended `CONNECT` response headers.
-#[inline]
-pub const fn webtransport_response_headers() -> [(&'static [u8], &'static [u8]); 1] {
-    [(b":status", b"200")]
-}
-
-/// Builds WebTransport-over-HTTP/2 `200` Extended `CONNECT` response headers including a pre-encoded `wt-protocol` header value.
-#[inline]
-pub const fn webtransport_response_headers_with_protocol(protocol: &[u8]) -> [(&[u8], &[u8]); 2] {
-    [(b":status", b"200"), (WT_PROTOCOL_HEADER, protocol)]
-}
-
-#[inline]
-fn default_port_for_scheme(scheme: &[u8]) -> Option<u16> {
-    if scheme.eq_ignore_ascii_case(b"https") {
-        Some(443)
-    } else if scheme.eq_ignore_ascii_case(b"http") {
-        Some(80)
-    } else {
-        None
-    }
-}
-
-#[inline]
-fn origins_match_tuple(scheme_a: &[u8], host_a: &[u8], port_a: Option<u16>, scheme_b: &[u8], host_b: &[u8], port_b: Option<u16>) -> bool {
-    if !scheme_a.eq_ignore_ascii_case(scheme_b) || !host_a.eq_ignore_ascii_case(host_b) {
-        return false;
-    }
-    port_a.or_else(|| default_port_for_scheme(scheme_a)) == port_b.or_else(|| default_port_for_scheme(scheme_b))
-}
-
-/// Checks whether an RFC 6454 / Fetch `Origin` header value matches the request's `(:scheme, :authority)` tuple (same-origin check).
-pub fn check_same_origin(origin: &[u8], request_scheme: &[u8], request_authority: &[u8]) -> bool {
-    let Ok(Origin::Tuple { scheme: orig_scheme, host: orig_host, port: orig_port, .. }) = parse_origin(origin) else {
-        return false;
-    };
-    let Ok(auth) = parse_authority_bytes(request_authority) else {
-        return false;
-    };
-    origins_match_tuple(orig_scheme, orig_host, orig_port, request_scheme, auth.host_slice(request_authority), auth.port())
-}
-
-/// Policy for validating the HTTP `Origin` header on incoming WebTransport-over-HTTP/2 Extended `CONNECT` requests.
-#[derive(Default)]
-pub enum OriginPolicy<'a> {
-    /// Requires any present `Origin` header to match the request's `(:scheme, :authority)` via [`check_same_origin`] (permits non-browser clients that omit `Origin`).
-    #[default]
-    SameOrigin,
-    /// Requires a present `Origin` header matching one of the allowed serialized origins (e.g. `b"https://app.example.com"`), compared by normalized `(scheme, host, effective_port)`.
-    AllowList(&'a [&'a [u8]]),
-    /// Delegates `Origin` validation to a caller-supplied predicate receiving `Option<&[u8]>` (`None` when `Origin` is absent).
-    Custom(&'a dyn Fn(Option<&[u8]>) -> bool),
-    /// Accepts any request regardless of `Origin` (use only when authentication is enforced out-of-band).
-    AllowAny,
-}
-
-impl Clone for OriginPolicy<'_> {
-    #[inline]
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl Copy for OriginPolicy<'_> {}
-
-impl fmt::Debug for OriginPolicy<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::SameOrigin => f.write_str("OriginPolicy::SameOrigin"),
-            Self::AllowList(list) => f.debug_tuple("OriginPolicy::AllowList").field(list).finish(),
-            Self::Custom(_) => f.write_str("OriginPolicy::Custom(<fn>)"),
-            Self::AllowAny => f.write_str("OriginPolicy::AllowAny"),
-        }
-    }
-}
-
-/// Validated server-side WebTransport-over-HTTP/2 Extended `CONNECT` request metadata.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WebTransportRequest<'a, 'b> {
-    /// Validated `:scheme` pseudo-header value.
-    pub scheme: &'a [u8],
-    /// Validated `:authority` pseudo-header value.
-    pub authority: &'a [u8],
-    /// Validated `:path` pseudo-header value.
-    pub path: &'a [u8],
-    /// Validated `Origin` header value, if present on the request.
-    pub origin: Option<&'a [u8]>,
-    /// First client-offered subprotocol from `WT-Available-Protocols` matching `supported_protocols`, if any.
-    pub negotiated_protocol: Option<&'b [u8]>,
-}
-
-type OriginTuple<'a> = (&'a [u8], &'a [u8], Option<u16>);
-
-#[inline]
-fn parse_origin_tuple(raw: &[u8]) -> Result<OriginTuple<'_>, H2Error> {
-    let Origin::Tuple { scheme, host, port, .. } = parse_origin(raw).map_err(|_| H2Error::InvalidHeaderValue)? else {
-        return Err(H2Error::StreamProtocolError);
-    };
-    Ok((scheme, host, port))
+    wt::negotiate_wt_protocol(offered_header, supported).map_err(map_wt_err)
 }
 
 /// Server-side WebTransport-over-HTTP/2 Extended `CONNECT` request validator.
@@ -309,27 +122,7 @@ pub fn parse_webtransport_request<'a, 'b>(head: &H2RequestHead, scratch: &'a Hea
         }
     }
 
-    match origin_policy {
-        OriginPolicy::SameOrigin => {
-            if let Some(raw) = origin {
-                let (os, oh, op) = parse_origin_tuple(raw)?;
-                ensure!(origins_match_tuple(os, oh, op, scheme, parsed_auth.host_slice(authority), parsed_auth.port()), H2Error::StreamProtocolError);
-            }
-        }
-        OriginPolicy::AllowList(allowed) => {
-            let (os, oh, op) = parse_origin_tuple(origin.ok_or(H2Error::StreamProtocolError)?)?;
-            let matched = allowed.iter().any(|&cand| {
-                matches!(
-                    parse_origin(cand),
-                    Ok(Origin::Tuple { scheme: cs, host: ch, port: cp, .. }) if origins_match_tuple(os, oh, op, cs, ch, cp)
-                )
-            });
-            ensure!(matched, H2Error::StreamProtocolError);
-        }
-        OriginPolicy::Custom(pred) => ensure!(pred(origin), H2Error::StreamProtocolError),
-        OriginPolicy::AllowAny => {}
-    }
-
+    wt::validate_origin_policy(origin, scheme, parsed_auth.host_slice(authority), parsed_auth.port(), origin_policy).map_err(map_wt_err)?;
     Ok(WebTransportRequest { scheme, authority, path, origin, negotiated_protocol })
 }
 

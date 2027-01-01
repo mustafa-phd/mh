@@ -159,7 +159,7 @@ impl<'a> TrailerAllowlist<'a> {
         self.custom_len == ALLOWLIST_OVERFLOW
     }
     /// Allows standard [`KnownHeader`] `h` in O(1) via bitmask.
-    #[inline(always)]
+    #[inline]
     pub const fn with_known(mut self, h: KnownHeader) -> Self {
         if !self.is_overflowed() {
             known_set(&mut self.known_mask, h.index());

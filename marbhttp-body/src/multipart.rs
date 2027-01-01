@@ -799,7 +799,7 @@ impl CdCache {
         Some(ContentDisposition { disposition_type: self.disp.get(base)?, name: self.name.get(base), filename: self.filename.get(base), filename_ext: self.filename_ext.get(base) })
     }
 }
-#[inline(always)]
+#[inline]
 fn scan_param_clean_swar(s: &[u8]) -> usize {
     let mut i = 0usize;
     let (chunks, _) = s.as_chunks::<8>();
@@ -2412,7 +2412,7 @@ impl<P: MultipartEncodePolicy> MultipartEncoder<P> {
             None => (b"", b""),
         }
     }
-    #[inline(always)]
+    #[inline]
     fn charge_synthetic_cd_ct(&self, cd_len: usize, content_type: Option<&[u8]>) -> Result<P::PartBudget, ME> {
         let mut budget = self.policy.begin_part(self.parts_started)?;
         if P::CHARGE_SYNTHETIC_HEADERS {

@@ -72,7 +72,7 @@ fn swar_hit_pos<const TRACK_ASCII: bool>(base: usize, w: u64, m: u64, hi_acc: u6
     (Some(base + rel), non_ascii)
 }
 
-#[inline(always)]
+#[inline]
 fn scan_delim_chunks<'a, const N: usize, const TRACK_ASCII: bool>(
     bytes: &'a [u8], mut delim_mask: impl FnMut(&[u8; N]) -> u32, mut hi_mask: impl FnMut(&[u8; N]) -> u32, i: &mut usize, hi_acc: &mut u64,
 ) -> Result<(usize, bool), &'a [u8]> {
@@ -309,7 +309,7 @@ impl NdjsonDecoder {
             return Ok(NS::Record { data: payload, consumed: pos });
         }
     }
-    #[inline(always)]
+    #[inline]
     fn commit_record<'a>(&mut self, cur_state: NdState, next_total: u64, payload: &'a [u8], non_ascii: bool, on_record: impl FnOnce(&'a [u8]) -> Result<(), SinkOverflow>) -> Result<(), NE> {
         if let Err(e) = self.check_record_valid(payload, non_ascii) {
             return Err(self.fail(e));
@@ -466,7 +466,7 @@ impl<P: NdjsonEncodePolicy> NdjsonEncoder<P> {
     pub fn config(&self) -> NdjsonConfig {
         self.policy.limits().unwrap_or_else(|| NdjsonConfig::new().with_format(self.policy.format()))
     }
-    #[inline(always)]
+    #[inline]
     fn write_framed_record<S: ByteSink + ?Sized>(record: &[u8], is_seq: bool, total: usize, out: &mut S) -> Result<(), NE> {
         out.reserve(total);
         if is_seq {

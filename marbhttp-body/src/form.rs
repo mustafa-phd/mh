@@ -141,7 +141,7 @@ fn next_form_run(raw: &[u8], mut i: usize) -> usize {
         i + find_form_esc(&raw[i..])
     }
 }
-#[inline(always)]
+#[inline]
 fn decode_esc_byte(raw: &[u8], i: &mut usize, strict: bool) -> Result<u8, FE> {
     if raw[*i] == b'+' {
         *i += 1;
@@ -158,7 +158,7 @@ fn decode_esc_byte(raw: &[u8], i: &mut usize, strict: bool) -> Result<u8, FE> {
     *i += 1;
     Ok(b'%')
 }
-#[inline(always)]
+#[inline]
 fn form_decode_into_sink<S: ByteSink + ?Sized>(raw: &[u8], mut i: usize, s: &mut S, strict_percent: bool) -> Result<(), FE> {
     if i > 0 {
         s.try_extend_from_slice(&raw[..i])?;
@@ -431,7 +431,7 @@ impl<P: FormPolicy> FormDecoder<P> {
         self.total_bytes = next;
         Ok(())
     }
-    #[inline(always)]
+    #[inline]
     fn validate_decoded(cfg: &FormConfig, cur_len: &mut usize, utf8_buf: &mut [u8; 4], utf8_len: &mut u8, data: &[u8], (is_name, check_nul, check_utf8): (bool, bool, bool)) -> Result<(), FE> {
         let next = cur_len.saturating_add(data.len());
         if next > if is_name { cfg.max_name_bytes } else { cfg.max_value_bytes } {
@@ -805,7 +805,7 @@ impl<P: FormEncodePolicy> FormEncoder<P> {
         } else {
             u64::MAX
         };
-        #[inline(always)]
+        #[inline]
         fn write_raw_field<S2: ByteSink + ?Sized>(need_amp: bool, name: &[u8], value: &[u8], total: usize, out: &mut S2) -> Result<(), FE> {
             out.reserve(total);
             if need_amp {

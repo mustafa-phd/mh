@@ -837,7 +837,7 @@ impl<R: Read, P: BodyPolicy, const BUF: usize> BodyReader<R, P, BUF>
 where
     P::Error: core::error::Error + Send + Sync + 'static,
 {
-    #[inline(always)]
+    #[inline]
     fn prepare_read_or_direct(&mut self, cap: usize, direct_read: impl FnOnce(&mut R, usize) -> io::Result<usize>) -> io::Result<Option<usize>> {
         if self.data_pos != self.data_end {
             return Ok(None);

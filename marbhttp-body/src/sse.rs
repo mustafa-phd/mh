@@ -379,7 +379,7 @@ fn write_retry_line<S: ByteSink + ?Sized>(millis: u64, n: usize, out: &mut S) ->
     out.try_extend_from_slice(&tmp[..8 + n])?;
     Ok(())
 }
-#[inline(always)]
+#[inline]
 fn write_prefixed_line<S: ByteSink + ?Sized>(prefix: &[u8], val: &[u8], out: &mut S) -> Result<(), SE> {
     let total = prefix.len().checked_add(val.len()).and_then(|n| n.checked_add(1)).ok_or(SE::SinkOverflow)?;
     if !out.is_unbounded()
@@ -477,7 +477,7 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
         };
         Ok(self.record(n))
     }
-    #[inline(always)]
+    #[inline]
     fn check_field_budget_raw(cfg: &SseConfig, ll: usize, extra_wire: usize, base_wire: u64, fields: &mut usize, ev_bytes: &mut usize, wire: &mut usize) -> Result<(), SE> {
         bail_if!(ll > cfg.max_line_bytes, SE::LineTooLong);
         bail_if!(*fields >= cfg.max_fields_per_event, SE::TooManyFields);
@@ -539,7 +539,7 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
         }
         Ok(self.record(n))
     }
-    #[inline(always)]
+    #[inline]
     fn write_event_headers<S: ByteSink + ?Sized>(ev: &SseEvent<'_>, retry_len: usize, out: &mut S) -> Result<(), SE> {
         if let Some(t) = ev.comment {
             if t.is_empty() {

@@ -467,7 +467,7 @@ crate::impl_default!(TranscodePolicy => Self::new());
 
 impl TranscodePolicy {
     /// Constructs a [`TranscodePolicy`] with safe RFC defaults.
-    #[inline(always)]
+    #[inline]
     pub const fn new() -> Self {
         Self {
             allow_weaken_strong_etag: true,
@@ -528,7 +528,7 @@ pub struct TranscodeRequest<'a> {
 
 impl<'a> TranscodeRequest<'a> {
     /// Constructs an empty [`TranscodeRequest`] with all fields unset.
-    #[inline(always)]
+    #[inline]
     pub const fn new() -> Self {
         Self {
             status_code: None,

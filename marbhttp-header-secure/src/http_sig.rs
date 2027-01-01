@@ -626,7 +626,7 @@ pub struct SignatureInputEntry<'a> {
     /// Parsed RFC 9421 §2.3 signature metadata parameters.
     pub params: SignatureParams<'a>,
 }
-#[inline(always)]
+#[inline]
 fn write_parsed_comp_id(item: sfv::Item<'_>, s: &mut dyn ByteSink) -> Result<(), HttpSigError> {
     if item.params.is_empty()
         && let BareItem::String(name) = item.bare
@@ -1160,4 +1160,55 @@ pub fn encode_signature_base<'v, S: ByteSink + ?Sized>(
     components: &[ComponentId<'_>], params: &SignatureParams<'_>, mut resolve: impl FnMut(&ComponentId<'_>) -> Option<&'v [u8]>, out: &mut S,
 ) -> Result<usize, HttpSigError> {
     encode_signature_base_with(components, params, |c, s| write_resolved_slice(resolve(c), s), out)
+}
+define_sig_dict_header! {
+    /// Zero-copy validated RFC 9421 §5.1 `Accept-Signature` header wrapper implementing [`TypedHeader`].
+    AcceptSignature,
+    header_doc: "Accept-Signature",
+    header_name: b"accept-signature",
+    len_doc: "Returns the number of requested signature definitions in this header.",
+    iter: SignatureInputIter,
+    entry: SignatureInputEntry,
+    entry_doc: "SignatureInputEntry",
+    iter_fn: parse_signature_input_validated,
+    from_member: SignatureInputEntry::from_validated_dict_entry,
+}
+impl<'a> AcceptSignature<'a> {
+    /// Validates a complete RFC 9421 §5.1 `Accept-Signature` header value in a single zero-allocation pass.
+    #[inline]
+    pub fn parse(input: &'a [u8]) -> Result<Self, HttpSigError> {
+        let si = SignatureInput::parse(input)?;
+        Ok(Self { raw: si.raw, count: si.count })
+    }
+    /// Validates a complete `Accept-Signature` header and additionally verifies that every entry's
+    /// `;alg` parameter (if present) is an RFC 9421 §6.2 registered algorithm identifier.
+    #[inline]
+    pub fn parse_strict(input: &'a [u8]) -> Result<Self, HttpSigError> {
+        let si = SignatureInput::parse_strict(input)?;
+        Ok(Self { raw: si.raw, count: si.count })
+    }
+}
+/// Validates and transactionally encodes a single RFC 9421 §5.1 `Accept-Signature` dictionary member
+/// (`label=(components);params`) into `out`.
+#[inline]
+pub fn encode_accept_signature<S: ByteSink + ?Sized>(label: &[u8], components: &[ComponentId<'_>], params: &SignatureParams<'_>, out: &mut S) -> Result<usize, HttpSigError> {
+    encode_signature_input_dyn(label, components, params, &mut crate::sink::DynSinkRef(out))
+}
+/// Selects the first requested signature entry in `accept` whose `;alg` parameter is either
+/// omitted or matches one of the caller's `supported` RFC 9421 §6.2 algorithms.
+#[inline]
+pub fn negotiate_accept_signature<'a>(accept: &AcceptSignature<'a>, supported: &[SignatureAlgorithm]) -> Option<SignatureInputEntry<'a>> {
+    for entry in accept.iter().flatten() {
+        match entry.params.alg {
+            None => return Some(entry),
+            Some(alg_bytes) => {
+                if let Some(alg) = SignatureAlgorithm::from_bytes(alg_bytes)
+                    && supported.contains(&alg)
+                {
+                    return Some(entry);
+                }
+            }
+        }
+    }
+    None
 }
