@@ -391,7 +391,8 @@ impl RequestHead {
         self.target = resolved;
         Ok(())
     }
-    #[doc = "Strips sensitive headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `Cookie2`, sensitive-flagged entries, and `Referer` on HTTPS/WSS downgrade) when redirecting cross-origin or downgrading scheme from `from_uri` to `to_uri`."]
+    /// Strips sensitive headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `Cookie2`, sensitive-flagged entries, and `Referer` on HTTPS/WSS downgrade)
+    /// when redirecting cross-origin or downgrading scheme from `from_uri` to `to_uri`.
     #[inline]
     pub fn sanitize_redirect(&mut self, from_uri: &[u8], to_uri: &[u8]) -> Result<crate::redirect::RedirectRelation, crate::redirect::RedirectError> {
         crate::redirect::sanitize_redirect_headers(&mut self.headers, from_uri, to_uri)
