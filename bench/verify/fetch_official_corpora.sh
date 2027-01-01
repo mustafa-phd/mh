@@ -14,12 +14,13 @@ usage() {
     cat <<'EOF'
 Usage: bench/verify/fetch_official_corpora.sh [OPTIONS]
 
-Idempotently downloads all 16 pinned official upstream HTTP/HPACK/QPACK/Structured-Field/
-URL/Smuggling/Cookie/CORS/Cache/Fetch/MIME-Sniffing/Range/CSP/Referrer test corpora into a
-private user-owned local cache directory (default: $MH_CORPORA_DIR or
-${XDG_CACHE_HOME:-$HOME/.cache}/mh_corpora) without ever dirtying the git working tree.
+Idempotently downloads all 23 pinned official upstream HTTP/HPACK/QPACK/Structured-Field/
+URL/Smuggling/Cookie/CORS/Cache/Fetch/MIME-Sniffing/Range/CSP/Referrer/Trace-Context/
+Browser-Security/Server-Timing test corpora into a private user-owned local cache directory
+(default: $MH_CORPORA_DIR or ${XDG_CACHE_HOME:-$HOME/.cache}/mh_corpora) without ever
+dirtying the git working tree.
 
-Fetched corpora (16 suites, all pinned to verified commit SHAs / SHA-256 digests):
+Fetched corpora (23 suites, all pinned to verified commit SHAs / SHA-256 digests):
   1. http2jp/hpack-test-case       (RFC 7541 HPACK wire test vectors)
   2. httpwg/structured-field-tests (RFC 9651 / RFC 9218 Priority structured fields)
   3. WPT urltestdata.json          (WHATWG / RFC 3986 URI/URL edge cases)
@@ -36,6 +37,13 @@ Fetched corpora (16 suites, all pinned to verified commit SHAs / SHA-256 digests
  14. WPT fetch/http-cache/         (RFC 9111 HTTP Cache fixtures, via wpt-cache)
  15. WPT content-security-policy/  (W3C CSP3 directive/policy fixtures, via wpt-csp)
  16. WPT referrer-policy/          (W3C Referrer-Policy fixtures, via wpt-referrer)
+ 17. w3c/trace-context             (W3C Trace Context traceparent/tracestate suite, via w3c-trace-context)
+ 18. WPT clear-site-data/          (W3C Clear-Site-Data header fixtures, via wpt-clear-site-data)
+ 19. WPT html/cross-origin-opener-policy/   (HTML COOP header fixtures, via wpt-coop)
+ 20. WPT html/cross-origin-embedder-policy/ (HTML COEP header fixtures, via wpt-coep)
+ 21. WPT fetch/metadata/           (W3C Fetch Metadata Sec-Fetch-* fixtures, via wpt-fetch-metadata)
+ 22. WPT permissions-policy/       (W3C Permissions-Policy header fixtures, via wpt-permissions-policy)
+ 23. WPT server-timing/            (W3C Server-Timing & Timing-Allow-Origin fixtures, via wpt-server-timing)
 
 Note: Built-in offline vectors for RFC 9111 Cache, WPT Cookie/CORS, RFC 9421
 HTTP Message Signatures, and RFC 9530 Digest always run inside rfc_conformance
@@ -426,6 +434,34 @@ main() {
         "https://github.com/web-platform-tests/wpt.git" \
         "078ddfbdf50e1444e3de9f3f47de93bee84e28c0" \
         "referrer-policy/"
+    fetch_git_repo "w3c-trace-context" \
+        "https://github.com/w3c/trace-context.git" \
+        "acab820be9db7b3433668baa5cdd43f57f4c4be0" \
+        "test/"
+    fetch_git_repo "wpt-clear-site-data" \
+        "https://github.com/web-platform-tests/wpt.git" \
+        "078ddfbdf50e1444e3de9f3f47de93bee84e28c0" \
+        "clear-site-data/"
+    fetch_git_repo "wpt-coop" \
+        "https://github.com/web-platform-tests/wpt.git" \
+        "078ddfbdf50e1444e3de9f3f47de93bee84e28c0" \
+        "html/cross-origin-opener-policy/"
+    fetch_git_repo "wpt-coep" \
+        "https://github.com/web-platform-tests/wpt.git" \
+        "078ddfbdf50e1444e3de9f3f47de93bee84e28c0" \
+        "html/cross-origin-embedder-policy/"
+    fetch_git_repo "wpt-fetch-metadata" \
+        "https://github.com/web-platform-tests/wpt.git" \
+        "078ddfbdf50e1444e3de9f3f47de93bee84e28c0" \
+        "fetch/metadata/"
+    fetch_git_repo "wpt-permissions-policy" \
+        "https://github.com/web-platform-tests/wpt.git" \
+        "078ddfbdf50e1444e3de9f3f47de93bee84e28c0" \
+        "permissions-policy/"
+    fetch_git_repo "wpt-server-timing" \
+        "https://github.com/web-platform-tests/wpt.git" \
+        "078ddfbdf50e1444e3de9f3f47de93bee84e28c0" \
+        "server-timing/"
 
     printf '[corpora] Summary: dir=%s fetched=%d cached=%d failed=%d\n' "$CORPORA_DIR" "$FETCHED" "$CACHED" "$FAILED"
     printf '[corpora] Run with: cargo run --release -p bench --bin rfc_conformance -- --corpora-dir %s\n' "$CORPORA_DIR"

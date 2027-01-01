@@ -87,7 +87,11 @@ impl WarmupGate {
         while guard.0 < self.target && !guard.1 {
             guard = self.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
-        if guard.1 { None } else { guard.2 }
+        if guard.1 {
+            None
+        } else {
+            guard.2
+        }
     }
 
     fn abort(&self) {
@@ -405,9 +409,8 @@ struct InFlightReq {
 }
 
 fn drive_h3_phase(
-    socket: &UdpSocket, local_addr: SocketAddr, conn: &mut quiche::Connection, h3: &mut quiche::h3::Connection, req_headers: &[quiche::h3::Header],
-    count: usize, recorded: bool, h3_in_flight: usize, pacer: Option<&OpenLoopPacer>, stop_flag: &AtomicBool,
-    recv_buf: &mut [u8], send_buf: &mut [u8], body_scratch: &mut [u8], latencies_ns: &mut Vec<u64>,
+    socket: &UdpSocket, local_addr: SocketAddr, conn: &mut quiche::Connection, h3: &mut quiche::h3::Connection, req_headers: &[quiche::h3::Header], count: usize, recorded: bool, h3_in_flight: usize,
+    pacer: Option<&OpenLoopPacer>, stop_flag: &AtomicBool, recv_buf: &mut [u8], send_buf: &mut [u8], body_scratch: &mut [u8], latencies_ns: &mut Vec<u64>,
 ) -> Result<(), String> {
     let mut sent = 0usize;
     let mut completed = 0usize;
@@ -417,7 +420,11 @@ fn drive_h3_phase(
     while completed < count && !stop_flag.load(Ordering::Relaxed) {
         while sent < count && (in_flight.len() + pending_starts.len()) < h3_in_flight {
             let start = if recorded {
-                if let Some(p) = pacer { p.wait_for_slot() } else { Instant::now() }
+                if let Some(p) = pacer {
+                    p.wait_for_slot()
+                } else {
+                    Instant::now()
+                }
             } else {
                 Instant::now()
             };
@@ -497,8 +504,7 @@ fn drive_h3_phase(
 }
 
 fn run_client_worker(
-    worker_id: usize, server_addr: SocketAddr, warmup: usize, iters: usize, h3_in_flight: usize,
-    pacer: Option<Arc<OpenLoopPacer>>, gate: Arc<WarmupGate>, stop_flag: Arc<AtomicBool>, seq_gen: Arc<AtomicU64>,
+    worker_id: usize, server_addr: SocketAddr, warmup: usize, iters: usize, h3_in_flight: usize, pacer: Option<Arc<OpenLoopPacer>>, gate: Arc<WarmupGate>, stop_flag: Arc<AtomicBool>, seq_gen: Arc<AtomicU64>,
 ) -> Result<(Vec<u64>, Instant), String> {
     let res: Result<(Vec<u64>, Instant), String> = (|| {
         let mut quic_cfg = quiche::Config::new(quiche::PROTOCOL_VERSION).map_err(|e| format!("client quiche::Config::new: {e}"))?;

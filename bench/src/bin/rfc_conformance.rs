@@ -14,7 +14,7 @@ items! {
         altsvc::{encode_entries as encode_altsvc_entries, AltSvc, AltSvcEntry},
         baggage::{find_baggage, Baggage, BaggageMember},
         base64,
-        browser_sec::{CrossOriginOpenerPolicy, FetchMetadataDecision, ReferrerPolicy, XContentTypeOptions, XFrameOptions},
+        browser_sec::{ClearSiteData, CrossOriginEmbedderPolicy, CrossOriginOpenerPolicy, FetchMetadataDecision, PermissionsPolicy, ReferrerPolicy, SecFetchDest, SecFetchMode, SecFetchSite, SecFetchUser, XContentTypeOptions, XFrameOptions},
         cdn_cache::{CacheStatus, CdnCacheControl, NoVarySearch},
         client_cert::{encode_client_cert, encode_client_cert_chain, ClientCert, ClientCertChain},
         compression_dict::{AvailableDictionary, DictionaryId, DictionaryMatchPolicy, UseAsDictionary},
@@ -29,7 +29,7 @@ items! {
             verify_hmac_sha512, ComponentId, DerivedComponent, HttpSigError, SignatureAlgorithm, SignatureInput, SignatureParams,
         },
         link::{encode_link_value, parse_link},
-        server_timing::ServerTiming,
+        server_timing::{ServerTiming, TimingAllowOrigin},
         sfv,
         trace_context::{Traceparent, Tracestate},
         SliceSink, Span,
@@ -115,6 +115,13 @@ items! {
             "corpora_wpt_cache" => meta(&["RFC 9111", "WPT HTTP Cache"], &["RFC 9111 §3", "RFC 9111 §4.2", "RFC 9111 §5.2"], &["CWE-444", "CWE-524", "CWE-20"], &["V4.2.2", "V14.2.2"], &["SI-10", "SC-28"], SSDF_PW6_PW8),
             "corpora_wpt_csp" => meta(&["W3C CSP3", "WPT CSP"], &["W3C CSP3 §2.2", "W3C CSP3 §3.1"], &["CWE-79", "CWE-113", "CWE-20"], &["V3.4.3", "V2.2.1"], NIST_SI10, SSDF_PW6_PW8),
             "corpora_wpt_referrer" => meta(&["W3C Referrer Policy", "WPT Referrer"], &["W3C Referrer-Policy §3"], &["CWE-200", "CWE-20"], &["V3.4.4", "V2.2.1"], NIST_SI10, SSDF_PW6_PW8),
+            "corpora_w3c_trace_context" => meta(&["W3C Trace Context"], &["W3C Trace-Context §3.2", "W3C Trace-Context §3.3"], &["CWE-20", "CWE-113"], &["V2.2.1", "V4.2.2"], NIST_SI10, SSDF_PW6_PW8),
+            "corpora_wpt_clear_site_data" => meta(&["W3C Clear-Site-Data", "WPT Clear-Site-Data"], &["W3C Clear-Site-Data §3.1"], &["CWE-20", "CWE-613"], &["V3.4.1", "V2.2.1"], NIST_SI10, SSDF_PW6_PW8),
+            "corpora_wpt_coop" => meta(&["HTML COOP", "WPT COOP"], &["HTML Cross-Origin-Opener-Policy §7.2.4"], &["CWE-346", "CWE-20"], &["V3.4.5", "V2.2.1"], NIST_SI10, SSDF_PW6_PW8),
+            "corpora_wpt_coep" => meta(&["HTML COEP", "WPT COEP"], &["HTML Cross-Origin-Embedder-Policy §7.2.5"], &["CWE-346", "CWE-20"], &["V3.4.5", "V2.2.1"], NIST_SI10, SSDF_PW6_PW8),
+            "corpora_wpt_fetch_metadata" => meta(&["W3C Fetch Metadata", "WPT Fetch Metadata"], &["W3C Fetch-Metadata §2"], &["CWE-352", "CWE-20"], &["V3.5.2", "V2.2.1"], NIST_SI10, SSDF_PW6_PW8),
+            "corpora_wpt_permissions_policy" => meta(&["W3C Permissions-Policy", "WPT Permissions-Policy"], &["W3C Permissions-Policy §3", "RFC 9651 §3.2"], &["CWE-20", "CWE-276"], &["V3.4.6", "V2.2.1"], NIST_SI10, SSDF_PW6_PW8),
+            "corpora_wpt_server_timing" => meta(&["W3C Server-Timing", "WPT Server-Timing"], &["W3C Server-Timing §3", "W3C Resource-Timing §4.6"], &["CWE-20", "CWE-200"], &["V2.2.1", "V4.2.2"], NIST_SI10, SSDF_PW6_PW8),
             "rfc9421_http_sig" => meta(&["RFC 9421"], &["RFC 9421 §2.5", "RFC 9421 §3.1", "RFC 9421 §4.1"], &["CWE-345", "CWE-347", "CWE-208"], &["V4.2.2", "V11.5.1"], &["SC-13", "SI-7", "SI-10"], &["PW.4", "PW.8"]),
             "rfc9530_digest" => meta(&["RFC 9530"], &["RFC 9530 §2", "RFC 9530 §3", "RFC 9530 §4"], &["CWE-354", "CWE-208", "CWE-20"], &["V4.2.2", "V11.4.1"], &["SI-7", "SC-13", "SI-10"], &["PW.4", "PW.8"]),
             "rfc9440_client_cert" => meta(&["RFC 9440"], &["RFC 9440 §2.2", "RFC 9440 §2.3"], &["CWE-295", "CWE-20"], &["V2.2.1", "V12.2.1"], &["IA-3", "SI-10"], SSDF_PW6_PW8),
@@ -3109,6 +3116,249 @@ items! {
         }
         total
     }
+    fn extract_py_header_pairs(text: &str, header_name: &str, out: &mut Vec<String>) {
+        let lower_name = header_name.to_ascii_lowercase();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            for quote in ['\'', '"'] {
+                let needle = format!("{quote}{lower_name}{quote}");
+                let lower_line = trimmed.to_ascii_lowercase();
+                let Some(pos) = lower_line.find(&needle) else { continue };
+                let after = trimmed[pos + needle.len()..].trim_start();
+                let Some(after_sep) = after.strip_prefix(',').or_else(|| after.strip_prefix(':')) else { continue };
+                let rest = after_sep.trim_start();
+                let Some(q2) = rest.chars().next().filter(|&c| c == '\'' || c == '"') else { continue };
+                let inner = &rest[1..];
+                if let Some(end) = inner.find(q2) {
+                    let val = inner[..end].trim();
+                    if !val.is_empty() && !val.contains("${") && !val.starts_with("{{") {
+                        out.push(val.to_string());
+                    }
+                }
+            }
+        }
+    }
+    fn run_w3c_trace_context_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
+        let tc_dir = resolve_dir_or_fallback(root.join("test"), root.to_path_buf());
+        let files = walk_corpus_files(&tc_dir);
+        let (mut traceparents, mut tracestates) = (Vec::new(), Vec::new());
+        for f in &files {
+            let Some((_, raw)) = read_corpus_file_if_ext(f, &["py", "headers", "txt"]) else { continue };
+            let Ok(text) = std::str::from_utf8(&raw) else { continue };
+            extract_header_lines(text, "traceparent", &mut traceparents);
+            extract_header_lines(text, "tracestate", &mut tracestates);
+            extract_py_header_pairs(text, "traceparent", &mut traceparents);
+            extract_py_header_pairs(text, "tracestate", &mut tracestates);
+        }
+        let (mut total, mut tp_ok, mut ts_ok, mut rt_ok) = (0usize, 0usize, 0usize, true);
+        for val in &traceparents {
+            total += 1;
+            if let Ok(tp) = Traceparent::parse(val.as_bytes()) {
+                tp_ok += 1;
+                let mut buf = [0u8; 64];
+                if let Ok(n) = tp.encode(&mut SliceSink::new(&mut buf)) {
+                    if Traceparent::parse(&buf[..n]).ok().as_ref() != Some(&tp) {
+                        rt_ok = false;
+                    }
+                } else {
+                    rt_ok = false;
+                }
+            }
+        }
+        for val in &tracestates {
+            total += 1;
+            if let Ok(ts) = Tracestate::parse(val.as_bytes()) {
+                let _ = ts.as_slice().len();
+                ts_ok += 1;
+            }
+        }
+        if total > 0 {
+            r.check("corpora_w3c_trace_context", "w3c_trace_context_vectors", tp_ok > 0 && ts_ok > 0 && rt_ok, "W3C Trace Context parsed 0 valid vectors or roundtrip failed");
+            if !r.quiet_stdout {
+                println!("  [corpora] w3c-trace-context: files={} total={total} traceparent_ok={tp_ok} tracestate_ok={ts_ok}", files.len());
+            }
+        }
+        total
+    }
+    fn run_wpt_clear_site_data_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
+        let csd_dir = resolve_dir_or_fallback(root.join("clear-site-data"), root.to_path_buf());
+        let files = walk_corpus_files(&csd_dir);
+        let mut vals = Vec::new();
+        for f in &files {
+            let Some((_, raw)) = read_corpus_file_if_ext(f, &["headers", "js", "py", "html", "htm"]) else { continue };
+            let Ok(text) = std::str::from_utf8(&raw) else { continue };
+            extract_header_lines(text, "Clear-Site-Data", &mut vals);
+        }
+        let (mut total, mut parsed_ok) = (0usize, 0usize);
+        for val in &vals {
+            total += 1;
+            if ClearSiteData::parse(val.as_bytes()).is_ok() {
+                parsed_ok += 1;
+            }
+        }
+        if total > 0 {
+            r.check("corpora_wpt_clear_site_data", "wpt_clear_site_data_vectors", parsed_ok > 0, "WPT clear-site-data parsed 0 valid headers");
+            if !r.quiet_stdout {
+                println!("  [corpora] wpt-clear-site-data: files={} total={total} parsed={parsed_ok}", files.len());
+            }
+        }
+        total
+    }
+    fn run_wpt_coop_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
+        let coop_dir = resolve_dir_or_fallback(root.join("html").join("cross-origin-opener-policy"), root.to_path_buf());
+        let files = walk_corpus_files(&coop_dir);
+        let mut vals = Vec::new();
+        for f in &files {
+            let Some((_, raw)) = read_corpus_file_if_ext(f, &["headers", "js", "py", "html", "htm"]) else { continue };
+            let Ok(text) = std::str::from_utf8(&raw) else { continue };
+            extract_header_lines(text, "Cross-Origin-Opener-Policy", &mut vals);
+            extract_header_lines(text, "Cross-Origin-Opener-Policy-Report-Only", &mut vals);
+        }
+        let (mut total, mut parsed_ok) = (0usize, 0usize);
+        for val in &vals {
+            total += 1;
+            if CrossOriginOpenerPolicy::parse(val.as_bytes()).is_ok() {
+                parsed_ok += 1;
+            }
+        }
+        if total > 0 {
+            r.check("corpora_wpt_coop", "wpt_coop_vectors", parsed_ok > 0, "WPT COOP parsed 0 valid policies");
+            if !r.quiet_stdout {
+                println!("  [corpora] wpt-coop: files={} total={total} parsed={parsed_ok}", files.len());
+            }
+        }
+        total
+    }
+    fn run_wpt_coep_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
+        let coep_dir = resolve_dir_or_fallback(root.join("html").join("cross-origin-embedder-policy"), root.to_path_buf());
+        let files = walk_corpus_files(&coep_dir);
+        let mut vals = Vec::new();
+        for f in &files {
+            let Some((_, raw)) = read_corpus_file_if_ext(f, &["headers", "js", "py", "html", "htm"]) else { continue };
+            let Ok(text) = std::str::from_utf8(&raw) else { continue };
+            extract_header_lines(text, "Cross-Origin-Embedder-Policy", &mut vals);
+            extract_header_lines(text, "Cross-Origin-Embedder-Policy-Report-Only", &mut vals);
+        }
+        let (mut total, mut parsed_ok) = (0usize, 0usize);
+        for val in &vals {
+            total += 1;
+            if CrossOriginEmbedderPolicy::parse(val.as_bytes()).is_ok() {
+                parsed_ok += 1;
+            }
+        }
+        if total > 0 {
+            r.check("corpora_wpt_coep", "wpt_coep_vectors", parsed_ok > 0, "WPT COEP parsed 0 valid policies");
+            if !r.quiet_stdout {
+                println!("  [corpora] wpt-coep: files={} total={total} parsed={parsed_ok}", files.len());
+            }
+        }
+        total
+    }
+    fn run_wpt_fetch_metadata_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
+        let fm_dir = resolve_dir_or_fallback(root.join("fetch").join("metadata"), root.to_path_buf());
+        let files = walk_corpus_files(&fm_dir);
+        let (mut sites, mut modes, mut dests, mut users) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for f in &files {
+            let Some((_, raw)) = read_corpus_file_if_ext(f, &["headers", "js", "py", "html", "htm"]) else { continue };
+            let Ok(text) = std::str::from_utf8(&raw) else { continue };
+            extract_header_lines(text, "Sec-Fetch-Site", &mut sites);
+            extract_header_lines(text, "Sec-Fetch-Mode", &mut modes);
+            extract_header_lines(text, "Sec-Fetch-Dest", &mut dests);
+            extract_header_lines(text, "Sec-Fetch-User", &mut users);
+            extract_py_header_pairs(text, "sec-fetch-site", &mut sites);
+            extract_py_header_pairs(text, "sec-fetch-mode", &mut modes);
+            extract_py_header_pairs(text, "sec-fetch-dest", &mut dests);
+            extract_py_header_pairs(text, "sec-fetch-user", &mut users);
+        }
+        let (mut total, mut parsed_ok) = (0usize, 0usize);
+        for val in &sites {
+            total += 1;
+            if SecFetchSite::parse(val.as_bytes()).is_ok() {
+                parsed_ok += 1;
+            }
+        }
+        for val in &modes {
+            total += 1;
+            if SecFetchMode::parse(val.as_bytes()).is_ok() {
+                parsed_ok += 1;
+            }
+        }
+        for val in &dests {
+            total += 1;
+            if SecFetchDest::parse(val.as_bytes()).is_ok() {
+                parsed_ok += 1;
+            }
+        }
+        for val in &users {
+            total += 1;
+            if SecFetchUser::parse(val.as_bytes()).is_ok() {
+                parsed_ok += 1;
+            }
+        }
+        if total > 0 {
+            r.check("corpora_wpt_fetch_metadata", "wpt_fetch_metadata_vectors", parsed_ok > 0, "WPT fetch/metadata parsed 0 valid Sec-Fetch-* headers");
+            if !r.quiet_stdout {
+                println!("  [corpora] wpt-fetch-metadata: files={} total={total} parsed={parsed_ok}", files.len());
+            }
+        }
+        total
+    }
+    fn run_wpt_permissions_policy_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
+        let pp_dir = resolve_dir_or_fallback(root.join("permissions-policy"), root.to_path_buf());
+        let files = walk_corpus_files(&pp_dir);
+        let mut vals = Vec::new();
+        for f in &files {
+            let Some((_, raw)) = read_corpus_file_if_ext(f, &["headers", "js", "py", "html", "htm"]) else { continue };
+            let Ok(text) = std::str::from_utf8(&raw) else { continue };
+            extract_header_lines(text, "Permissions-Policy", &mut vals);
+            extract_header_lines(text, "Permissions-Policy-Report-Only", &mut vals);
+        }
+        let (mut total, mut parsed_ok) = (0usize, 0usize);
+        for val in &vals {
+            total += 1;
+            if PermissionsPolicy::parse(val.as_bytes()).is_ok() {
+                parsed_ok += 1;
+            }
+        }
+        if total > 0 {
+            r.check("corpora_wpt_permissions_policy", "wpt_permissions_policy_vectors", parsed_ok > 0, "WPT permissions-policy parsed 0 valid policies");
+            if !r.quiet_stdout {
+                println!("  [corpora] wpt-permissions-policy: files={} total={total} parsed={parsed_ok}", files.len());
+            }
+        }
+        total
+    }
+    fn run_wpt_server_timing_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
+        let st_dir = resolve_dir_or_fallback(root.join("server-timing"), root.to_path_buf());
+        let files = walk_corpus_files(&st_dir);
+        let (mut timings, mut taos) = (Vec::new(), Vec::new());
+        for f in &files {
+            let Some((_, raw)) = read_corpus_file_if_ext(f, &["headers", "js", "py", "html", "htm"]) else { continue };
+            let Ok(text) = std::str::from_utf8(&raw) else { continue };
+            extract_header_lines(text, "Server-Timing", &mut timings);
+            extract_header_lines(text, "Timing-Allow-Origin", &mut taos);
+        }
+        let (mut total, mut parsed_ok) = (0usize, 0usize);
+        for val in &timings {
+            total += 1;
+            if ServerTiming::parse(val.as_bytes()).is_ok() {
+                parsed_ok += 1;
+            }
+        }
+        for val in &taos {
+            total += 1;
+            if TimingAllowOrigin::parse(val.as_bytes()).is_ok() {
+                parsed_ok += 1;
+            }
+        }
+        if total > 0 {
+            r.check("corpora_wpt_server_timing", "wpt_server_timing_vectors", parsed_ok > 0, "WPT server-timing parsed 0 valid headers");
+            if !r.quiet_stdout {
+                println!("  [corpora] wpt-server-timing: files={} total={total} parsed={parsed_ok}", files.len());
+            }
+        }
+        total
+    }
     fn run_official_corpora(r: &mut ConformanceReport, dir: &Path, strict: bool) {
         if !dir.is_dir() { return r.check("external_corpora", "corpora_dir_exists", false, &format!("not found: {}", dir.display())); }
         let wpt_cookies_dir = resolve_dir_or_fallback(dir.join("wpt-cookies-cors").join("cookies"), dir.join("wpt-cookies"));
@@ -3119,6 +3369,12 @@ items! {
         let wpt_cache_dir = resolve_dir_or_fallback(dir.join("wpt-cache"), dir.join("fetch").join("http-cache"));
         let wpt_csp_dir = resolve_dir_or_fallback(dir.join("wpt-csp"), dir.join("content-security-policy"));
         let wpt_referrer_dir = resolve_dir_or_fallback(dir.join("wpt-referrer"), dir.join("referrer-policy"));
+        let wpt_clear_site_data_dir = resolve_dir_or_fallback(dir.join("wpt-clear-site-data"), dir.join("clear-site-data"));
+        let wpt_coop_dir = resolve_dir_or_fallback(dir.join("wpt-coop"), dir.join("html").join("cross-origin-opener-policy"));
+        let wpt_coep_dir = resolve_dir_or_fallback(dir.join("wpt-coep"), dir.join("html").join("cross-origin-embedder-policy"));
+        let wpt_fetch_metadata_dir = resolve_dir_or_fallback(dir.join("wpt-fetch-metadata"), dir.join("fetch").join("metadata"));
+        let wpt_permissions_policy_dir = resolve_dir_or_fallback(dir.join("wpt-permissions-policy"), dir.join("permissions-policy"));
+        let wpt_server_timing_dir = resolve_dir_or_fallback(dir.join("wpt-server-timing"), dir.join("server-timing"));
         for (name, p, is_file, f) in [
             ("hpack-test-case", dir.join("hpack-test-case"), false, run_hpack_test_case_corpus as fn(&mut ConformanceReport, &Path) -> usize),
             ("structured-field-tests", dir.join("structured-field-tests"), false, run_structured_fields_corpus),
@@ -3137,6 +3393,13 @@ items! {
             ("wpt-cache", wpt_cache_dir, false, run_wpt_cache_corpus),
             ("wpt-csp", wpt_csp_dir, false, run_wpt_csp_corpus),
             ("wpt-referrer", wpt_referrer_dir, false, run_wpt_referrer_corpus),
+            ("w3c-trace-context", dir.join("w3c-trace-context"), false, run_w3c_trace_context_corpus),
+            ("wpt-clear-site-data", wpt_clear_site_data_dir, false, run_wpt_clear_site_data_corpus),
+            ("wpt-coop", wpt_coop_dir, false, run_wpt_coop_corpus),
+            ("wpt-coep", wpt_coep_dir, false, run_wpt_coep_corpus),
+            ("wpt-fetch-metadata", wpt_fetch_metadata_dir, false, run_wpt_fetch_metadata_corpus),
+            ("wpt-permissions-policy", wpt_permissions_policy_dir, false, run_wpt_permissions_policy_corpus),
+            ("wpt-server-timing", wpt_server_timing_dir, false, run_wpt_server_timing_corpus),
         ] {
             if (is_file && !p.is_file()) || (!is_file && !p.is_dir()) {
                 r.skip("external_corpora", name, &format!("missing corpus: {}", p.display()), strict);
@@ -3321,6 +3584,13 @@ mod tests {
                 ("wpt-cache/fetch/http-cache/sample.headers", "Cache-Control: public, max-age=60\nETag: \"abc123\"\n"),
                 ("wpt-csp/content-security-policy/sample.headers", "Content-Security-Policy: default-src 'self'; script-src https://example.com\n"),
                 ("wpt-referrer/referrer-policy/sample.headers", "Referrer-Policy: strict-origin-when-cross-origin\n"),
+                ("w3c-trace-context/test/test.py", "['traceparent', '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01']\n['tracestate', 'rojo=00f067aa0ba902b7,congo=t61rcWkgMzE']\n"),
+                ("wpt-clear-site-data/clear-site-data/sample.headers", "Clear-Site-Data: \"cache\", \"cookies\"\nClear-Site-Data: \"*\"\n"),
+                ("wpt-coop/html/cross-origin-opener-policy/sample.headers", "Cross-Origin-Opener-Policy: same-origin\nCross-Origin-Opener-Policy-Report-Only: same-origin-allow-popups\n"),
+                ("wpt-coep/html/cross-origin-embedder-policy/sample.headers", "Cross-Origin-Embedder-Policy: require-corp\nCross-Origin-Embedder-Policy-Report-Only: credentialless\n"),
+                ("wpt-fetch-metadata/fetch/metadata/sample.headers", "Sec-Fetch-Site: same-origin\nSec-Fetch-Mode: navigate\nSec-Fetch-Dest: document\nSec-Fetch-User: ?1\n"),
+                ("wpt-permissions-policy/permissions-policy/sample.headers", "Permissions-Policy: geolocation=(self), camera=()\nPermissions-Policy-Report-Only: microphone=(self \"https://example.com\")\n"),
+                ("wpt-server-timing/server-timing/sample.headers", "Server-Timing: db;dur=53;desc=\"SQL\", cache;desc=\"Hit\"\nTiming-Allow-Origin: https://example.com\n"),
                 ("cache-tests/tests/cc-response.mjs", concat!(
                     "export default { tests: [",
                     "{ name: 'no-store', requests: [{ response_status: 200, response_headers: [['Cache-Control', 'no-store']] }, { expected_type: 'not_cached' }] }, ",
@@ -3359,7 +3629,7 @@ mod tests {
             fs::create_dir_all(&empty_dir).unwrap();
             run_official_corpora(&mut r, &dir, true); run_official_corpora(&mut missing, &dir.join("nonexistent"), false); run_official_corpora(&mut pd, &empty_dir, false); run_official_corpora(&mut ps, &empty_dir, true);
             assert!(
-                r.passed >= 38 && !r.has_failures() && r.skipped == 0 && missing.has_failures() && !pd.has_failures() && pd.skipped == 17 && ps.has_failures() && ps.failed == 17 && ps.skipped == 0,
+                r.passed >= 45 && !r.has_failures() && r.skipped == 0 && missing.has_failures() && !pd.has_failures() && pd.skipped == 24 && ps.has_failures() && ps.failed == 24 && ps.skipped == 0,
                 "r={r:?} pd={pd:?} ps={ps:?}"
             );
             assert_eq!(unescape_js_string_bytes(r"a\r\nb\x00\u000a"), b"a\r\nb\x00\n");

@@ -41,6 +41,18 @@ check_rustfmt_fuzz() {
     rustfmt --config-path rustfmt.toml --edition 2024 --check fuzz/fuzz_targets/*.rs
 }
 
+check_rustfmt_competitors() {
+    _comp_rc=0
+    for _comp_rs in $(git ls-files --cached --others --exclude-standard 'bench/competitors_ext/*.rs' 'bench/competitors_ext/**/*.rs'); do
+        [ -f "$_comp_rs" ] || continue
+        if ! rustfmt --config-path rustfmt.toml --edition 2024 < "$_comp_rs" | diff -u "$_comp_rs" - >&2; then
+            printf '[pre-push] FAILED: rustfmt drift in %s\n' "$_comp_rs" >&2
+            _comp_rc=1
+        fi
+    done
+    return "$_comp_rc"
+}
+
 check_build_fuzz() {
     cargo check --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --target-dir "${TARGET_DIR}/fuzz" --all-targets || return $?
     cargo check --manifest-path fuzz/Cargo.toml --locked --target-dir "${TARGET_DIR}/root-fuzz" --all-targets
@@ -74,6 +86,12 @@ run_step cargo test --no-default-features --features alloc --lib --tests $H1_PKG
 run_step cargo test --no-default-features --features deflate --lib --tests -p marbhttp-body
 run_step cargo test --no-default-features --features brotli --lib --tests -p marbhttp-body
 run_step cargo test --no-default-features --features zstd --lib --tests -p marbhttp-body
+run_step cargo test --no-default-features --features deflate --lib --tests -p marbhttp-body-secure
+run_step cargo test --no-default-features --features brotli --lib --tests -p marbhttp-body-secure
+run_step cargo test --no-default-features --features zstd --lib --tests -p marbhttp-body-secure
+run_step cargo clippy --no-deps -p marbhttp-h2 --features tokio-async --all-targets -- -D warnings
+run_step cargo test -p marbhttp-h2 --features tokio-async --lib --tests
+run_step cargo clippy --no-deps -p bench --all-features --all-targets -- -D warnings
 run_step cargo clippy --no-deps -p marbhttp-h3 --features "$H3_QUINN_FEATURES" --all-targets -- -D warnings
 run_step cargo test -p marbhttp-h3 --features "$H3_QUINN_FEATURES" --lib --tests
 case "$(uname -m)" in
@@ -170,6 +188,7 @@ if [ "$competitor_test_count" -eq 0 ]; then
     exit 1
 fi
 run_step python3 -B -m unittest bench/competitors_ext/test_merge_report.py
+run_step check_rustfmt_competitors
 run_step check_rustfmt_fuzz
 run_step check_build_fuzz
 run_step check_clippy_fuzz

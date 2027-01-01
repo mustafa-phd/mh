@@ -243,7 +243,7 @@ mh_run_httpbin_python_and_judge_tests() {
     fi
 
     (
-        _port="${HTTPBIN_MH_CI_PORT:-18191}"
+        _port="${HTTPBIN_MH_CI_PORT:-$(python3 -B -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()' 2>/dev/null || echo 18191)}"
         _mh_pid=""
         _cleanup_mh() {
             if [ -n "$_mh_pid" ]; then
