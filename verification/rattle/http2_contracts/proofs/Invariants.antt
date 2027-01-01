@@ -7,7 +7,10 @@ from Rattle.http2_contracts.crate.given use
     h2_frame_stream_parse_loop-given,
     h2_header_block_fragment_reassembly-given,
     h2_settings_payload_validate_loop-given,
-    scan_h2_frames_batch_count-given
+    scan_h2_frames_batch_count-given,
+    h2_goaway_and_rst_stream_trace-given,
+    h2_priority_and_padding_frame_scan-given,
+    h2_stream_id_monotonic_state_loop-given
 from Rattle.http2_contracts.specs use apply_window_updates_spec
 from RattleGenerated.Prelude use drop, length, ◌*◌, ◌+◌, ◌-◌, ◌≡◌, ◌≤◌
 
@@ -68,4 +71,37 @@ h2_header_block_fragment_reassembly = record {
     × (now.i ≤ now.n)
     × (now.total ≤ now.max_block_size);
   loop-i-measure = λ now. length now.frag_lens - now.i;
+}
+
+
+abbrev pub h2_priority_and_padding_frame_scan {𝓁} : h2_priority_and_padding_frame_scan-given {𝓁, _}
+h2_priority_and_padding_frame_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.frames * 9 ≤ now.pos)
+    × (now.data_bytes ≤ now.pos);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub h2_stream_id_monotonic_state_loop {𝓁} : h2_stream_id_monotonic_state_loop-given {𝓁, _}
+h2_stream_id_monotonic_state_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.stream_ids.now)
+    × (now.n ≡ length now.end_streams.now)
+    × (now.i ≤ now.n)
+    × (now.active ≤ now.peak)
+    × (now.peak ≤ now.max_concurrent);
+  loop-i-measure = λ now. length now.stream_ids - now.i;
+}
+
+abbrev pub h2_goaway_and_rst_stream_trace {𝓁} : h2_goaway_and_rst_stream_trace-given {𝓁, _}
+h2_goaway_and_rst_stream_trace = record {
+  loop-i = λ now.
+    (now.n ≡ length now.ops.now)
+    × (now.n ≡ length now.sids.now)
+    × (now.i ≤ now.n)
+    × (now.opened + now.rsts ≤ now.i)
+    × (now.goaway_last ≤ 2147483647);
+  loop-i-measure = λ now. length now.ops - now.i;
 }

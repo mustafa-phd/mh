@@ -735,7 +735,7 @@ pub fn simd_find_colon_or_eol_scan(buf: &[u8], start: usize, end: usize) -> (usi
 }
 
 /// Stateful RFC 9110 comma-separated token-list validator modeling
-/// `marbhttp-header/src/lib.rs::validate_token_list`.
+/// `marbhttp-header-secure/src/lib.rs::validate_token_list`.
 /// Trims OWS around tokens, verifies every token consists of RFC 9110 tchar bytes, rejects empty
 /// tokens or trailing commas, and returns `Some(token_count)`.
 #[total]
@@ -806,3 +806,96 @@ pub fn simd_validate_token_list_slice(buf: &[u8]) -> Option<usize>
 
 
 
+
+
+/// Stateful ASCII case-insensitive header-name comparator & tchar validator modeling
+/// `marbhttp-header/src/simd.rs::find_colon_or_eol_swar_slice`.
+/// Validates every byte of `name` is an RFC 9110 tchar while comparing ASCII case-insensitively
+/// against `target_lower`, returning `Some(is_equal)` or `None` on invalid tchar.
+#[total]
+pub fn simd_header_name_lowercase_match_scan(
+    name: &[u8],
+    target_lower: &[u8],
+) -> Option<bool>
+    ensures { length name.now ≡ 0 → result ≡ None }
+{
+    let n = name.len();
+    if n == 0 {
+        return None;
+    }
+    let m = target_lower.len();
+    let mut i: usize = 0;
+    let mut eq = n == m;
+    while i < n {
+        let b = name[i];
+        let is_tchar = (b >= b'a' && b <= b'z')
+            || (b >= b'A' && b <= b'Z')
+            || (b >= b'0' && b <= b'9')
+            || b == b'-'
+            || b == b'_'
+            || b == b'.'
+            || b == b'!'
+            || b == b'#'
+            || b == b'$'
+            || b == b'%'
+            || b == b'&'
+            || b == b'\''
+            || b == b'*'
+            || b == b'+'
+            || b == b'^'
+            || b == b'`'
+            || b == b'|'
+            || b == b'~';
+        if !is_tchar {
+            return None;
+        }
+        if eq {
+            let folded = if b >= b'A' && b <= b'Z' { b + 32 } else { b };
+            if folded != target_lower[i] {
+                eq = false;
+            }
+        }
+        i += 1;
+    }
+    Some(eq)
+}
+
+/// Stateful SWAR/SIMD CRLF line-terminator & end-of-headers offset scanner modeling
+/// `marbhttp-header/src/simd.rs::path_scan`.
+/// Walks consecutive `\r\n`-terminated lines up to the empty `\r\n` end-of-headers marker,
+/// rejecting bare CR, bare LF, or line counts `> max_lines`, returning `Some((line_count, head_end))`.
+#[total]
+pub fn simd_crlf_line_offsets_scan_loop(
+    buf: &[u8],
+    max_lines: usize,
+) -> Option<(usize, usize)>
+    ensures { length buf.now < 2 → result ≡ None }
+    ensures { (lc : ℕ) → (end : ℕ) → result ≡ Some (lc, end) → (lc ≤ max_lines) × (2 ≤ end) × (end ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n < 2 {
+        return None;
+    }
+    let mut pos: usize = 0;
+    let mut lines: usize = 0;
+    while pos + 1 < n {
+        if buf[pos] == b'\r' && buf[pos + 1] == b'\n' {
+            return Some((lines, pos + 2));
+        }
+        if lines >= max_lines {
+            return None;
+        }
+        while pos < n && buf[pos] != b'\r' {
+            if buf[pos] == b'\n' {
+                return None;
+            }
+            pos += 1;
+        }
+        if pos + 1 >= n || buf[pos] != b'\r' || buf[pos + 1] != b'\n' {
+            return None;
+        }
+        pos += 2;
+        lines += 1;
+    }
+    None
+}

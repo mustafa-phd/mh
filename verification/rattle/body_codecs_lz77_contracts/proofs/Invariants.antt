@@ -23,7 +23,29 @@ from Rattle.body_codecs_lz77_contracts.crate.given use
     zstd_parse_frame_header_slice-given,
     zstd_repeat_offset_sequence_step-given,
     zstd_rle_and_raw_literals_header_scan-given,
-    zstd_sequence_exec_bounds-given
+    zstd_sequence_exec_bounds-given,
+    brotli_canonical_huffman_build_verify-given,
+    brotli_context_mode_and_map_scan-given,
+    brotli_distance_code_ringbuffer_trace-given,
+    deflate_dynamic_code_lengths_rle_expand-given,
+    deflate_fixed_and_dynamic_block_chain_scan-given,
+    gzip_multi_member_concat_scan-given,
+    zlib_preset_dict_and_window_scan-given,
+    zstd_frame_checksum_and_content_size_walk-given,
+    zstd_fse_norm_table_sum_validate-given,
+    zstd_huffman_weights_kraft_validate-given,
+    zstd_sequences_header_and_modes_scan-given,
+    zstd_skippable_frame_chain_scan-given,
+    brotli_uncompressed_chunk_stream_copy_bounds-given,
+    zstd_compressed_block_lit_and_seq_split_scan-given,
+    brotli_lz77_copy_insert_command_trace-given,
+    brotli_metablock_header_nibbles_scan-given,
+    brotli_static_dict_transform_apply_bounds-given,
+    deflate_huffman_code_table_kraft_validate-given,
+    gzip_fextra_subfields_walk_slice-given,
+    zstd_dict_header_and_tables_scan-given,
+    zstd_literal_section_treeless_and_huff_scan-given,
+    zstd_rle_and_compressed_block_output_budget-given
 from Rattle.body_codecs_lz77_contracts.specs use find_dash_dash_go, find_dash_dash_spec
 from RattleGenerated.Prelude use drop, length, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
 
@@ -281,3 +303,250 @@ gzip_member_header_and_crc_bounds = record {
   loop-fc_i-measure = λ now. now.body_end - now.fc_i;
 }
 
+
+
+abbrev pub zstd_skippable_frame_chain_scan {𝓁} : zstd_skippable_frame_chain_scan-given {𝓁, _}
+zstd_skippable_frame_chain_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.frames ≤ now.max_frames);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub zstd_fse_norm_table_sum_validate {𝓁} : zstd_fse_norm_table_sum_validate-given {𝓁, _}
+zstd_fse_norm_table_sum_validate = record {
+  loop-i = λ now.
+    (now.n ≡ length now.probs.now)
+    × (now.i ≤ now.n)
+    × (now.nonzero ≤ now.i)
+    × (now.sum ≤ now.target)
+    × (now.target ≤ 512);
+  loop-i-measure = λ now. length now.probs - now.i;
+}
+
+abbrev pub zstd_huffman_weights_kraft_validate {𝓁} : zstd_huffman_weights_kraft_validate-given {𝓁, _}
+zstd_huffman_weights_kraft_validate = record {
+  loop-i = λ now.
+    (now.n ≡ length now.weights.now)
+    × (now.i ≤ now.n)
+    × (now.sum ≤ 2048);
+  loop-i-measure = λ now. length now.weights - now.i;
+  loop-cap = λ now.
+    (1 ≤ now.max_bits)
+    × (now.max_bits ≤ 11);
+  loop-cap-measure = λ now. 11 - now.max_bits;
+  loop-r = λ now.
+    (1 ≤ now.last_w)
+    × (now.last_w ≤ 11);
+  loop-r-measure = λ now. 11 - now.last_w;
+}
+
+abbrev pub zstd_sequences_header_and_modes_scan {𝓁} : zstd_sequences_header_and_modes_scan-given {𝓁, _}
+zstd_sequences_header_and_modes_scan = record {
+  loop-verify_i = λ now.
+    (now.verify_i ≤ now.pos)
+    × (now.pos ≤ length now.buf.now);
+  loop-verify_i-measure = λ now. now.pos - now.verify_i;
+}
+
+abbrev pub zstd_frame_checksum_and_content_size_walk {𝓁} : zstd_frame_checksum_and_content_size_walk-given {𝓁, _}
+zstd_frame_checksum_and_content_size_walk = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.frames ≤ now.max_frames);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-saw_last = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.frames ≤ now.max_frames);
+  loop-saw_last-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub brotli_distance_code_ringbuffer_trace {𝓁} : brotli_distance_code_ringbuffer_trace-given {𝓁, _}
+brotli_distance_code_ringbuffer_trace = record {
+  loop-i = λ now.
+    (now.n ≡ length now.short_codes.now)
+    × (now.n ≡ length now.explicit_dists.now)
+    × (now.i ≤ now.n)
+    × (now.last ≤ now.max_window)
+    × (now.updates ≤ now.i);
+  loop-i-measure = λ now. length now.short_codes - now.i;
+}
+
+abbrev pub brotli_context_mode_and_map_scan {𝓁} : brotli_context_mode_and_map_scan-given {𝓁, _}
+brotli_context_mode_and_map_scan = record {
+  loop-mi = λ now.
+    (now.nm ≡ length now.modes.now)
+    × (now.mi ≤ now.nm);
+  loop-mi-measure = λ now. length now.modes - now.mi;
+  loop-ci = λ now.
+    (now.nc ≡ length now.cmap.now)
+    × (now.ci ≤ now.nc)
+    × (now.max_tree < now.num_trees);
+  loop-ci-measure = λ now. length now.cmap - now.ci;
+}
+
+abbrev pub brotli_canonical_huffman_build_verify {𝓁} : brotli_canonical_huffman_build_verify-given {𝓁, _}
+brotli_canonical_huffman_build_verify = record {
+  loop-i = λ now.
+    (now.n ≡ length now.code_lens.now)
+    × (now.i ≤ now.n)
+    × (now.active ≤ now.i)
+    × (now.max_len ≤ 15)
+    × (now.kraft ≤ 32768);
+  loop-i-measure = λ now. length now.code_lens - now.i;
+}
+
+abbrev pub deflate_dynamic_code_lengths_rle_expand {𝓁} : deflate_dynamic_code_lengths_rle_expand-given {𝓁, _}
+deflate_dynamic_code_lengths_rle_expand = record {
+  loop-i = λ now.
+    (now.n ≡ length now.syms.now)
+    × (now.n ≡ length now.extras.now)
+    × (now.i ≤ now.n)
+    × (now.emitted ≤ now.target_count)
+    × (now.nonzero ≤ now.emitted);
+  loop-i-measure = λ now. length now.syms - now.i;
+}
+
+abbrev pub deflate_fixed_and_dynamic_block_chain_scan {𝓁} : deflate_fixed_and_dynamic_block_chain_scan-given {𝓁, _}
+deflate_fixed_and_dynamic_block_chain_scan = record {
+  loop-i = λ now.
+    (now.n ≡ length now.bfinals.now)
+    × (now.n ≡ length now.btypes.now)
+    × (now.n ≡ length now.out_bytes.now)
+    × (now.i ≤ now.n)
+    × (now.total ≤ now.max_out);
+  loop-i-measure = λ now. length now.bfinals - now.i;
+}
+
+abbrev pub gzip_multi_member_concat_scan {𝓁} : gzip_multi_member_concat_scan-given {𝓁, _}
+gzip_multi_member_concat_scan = record {
+  loop-idx = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.m ≡ length now.member_lens.now)
+    × (now.idx ≤ now.m)
+    × (now.pos ≤ now.n);
+  loop-idx-measure = λ now. length now.member_lens - now.idx;
+  loop-cur = λ now.
+    (now.cur ≤ now.end)
+    × (now.end ≤ now.n);
+  loop-cur-measure = λ now. now.end - now.cur;
+}
+
+abbrev pub zlib_preset_dict_and_window_scan {𝓁} : zlib_preset_dict_and_window_scan-given {𝓁, _}
+zlib_preset_dict_and_window_scan = record {
+  loop-idx = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.m ≡ length now.frame_lens.now)
+    × (now.idx ≤ now.m)
+    × (now.dicts ≤ now.idx)
+    × (now.pos ≤ now.n);
+  loop-idx-measure = λ now. length now.frame_lens - now.idx;
+}
+
+
+abbrev pub zstd_dict_header_and_tables_scan {𝓁} : zstd_dict_header_and_tables_scan-given {𝓁, _}
+zstd_dict_header_and_tables_scan = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (8 ≤ now.i)
+    × (now.i ≤ now.n);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub zstd_literal_section_treeless_and_huff_scan {𝓁} : zstd_literal_section_treeless_and_huff_scan-given {𝓁, _}
+zstd_literal_section_treeless_and_huff_scan = record {
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.hdr_len ≤ now.scan_i)
+    × (now.scan_i ≤ now.hdr_len + now.comp)
+    × (now.hdr_len + now.comp ≤ now.n);
+  loop-scan_i-measure = λ now. (now.hdr_len + now.comp) - now.scan_i;
+}
+
+abbrev pub zstd_rle_and_compressed_block_output_budget {𝓁} : zstd_rle_and_compressed_block_output_budget-given {𝓁, _}
+zstd_rle_and_compressed_block_output_budget = record {
+  loop-i = λ now.
+    (now.n ≡ length now.btypes.now)
+    × (now.n ≡ length now.regen_lens.now)
+    × (now.n ≡ length now.wire_lens.now)
+    × (now.i ≤ now.n)
+    × (now.total_regen ≤ now.max_out);
+  loop-i-measure = λ now. length now.btypes - now.i;
+}
+
+abbrev pub brotli_metablock_header_nibbles_scan {𝓁} : brotli_metablock_header_nibbles_scan-given {𝓁, _}
+brotli_metablock_header_nibbles_scan = record {
+  loop-i = λ now.
+    (now.n ≡ length now.mnibbles.now)
+    × (now.n ≡ length now.mlens.now)
+    × (now.n ≡ length now.is_last.now)
+    × (now.i ≤ now.n)
+    × (now.total ≤ now.max_out);
+  loop-i-measure = λ now. length now.mnibbles - now.i;
+}
+
+abbrev pub brotli_static_dict_transform_apply_bounds {𝓁} : brotli_static_dict_transform_apply_bounds-given {𝓁, _}
+brotli_static_dict_transform_apply_bounds = record {
+  loop-i = λ now.
+    (now.n ≡ length now.word_lens.now)
+    × (now.n ≡ length now.transform_ids.now)
+    × (now.i ≤ now.n)
+    × (now.emitted ≤ now.max_out);
+  loop-i-measure = λ now. length now.word_lens - now.i;
+}
+
+abbrev pub brotli_lz77_copy_insert_command_trace {𝓁} : brotli_lz77_copy_insert_command_trace-given {𝓁, _}
+brotli_lz77_copy_insert_command_trace = record {
+  loop-i = λ now.
+    (now.n ≡ length now.insert_lens.now)
+    × (now.n ≡ length now.copy_lens.now)
+    × (now.n ≡ length now.dists.now)
+    × (now.i ≤ now.n)
+    × (now.produced ≤ now.max_out);
+  loop-i-measure = λ now. length now.insert_lens - now.i;
+}
+
+abbrev pub deflate_huffman_code_table_kraft_validate {𝓁} : deflate_huffman_code_table_kraft_validate-given {𝓁, _}
+deflate_huffman_code_table_kraft_validate = record {
+  loop-i = λ now.
+    (now.n ≡ length now.code_lens.now)
+    × (now.i ≤ now.n)
+    × (now.active ≤ now.i)
+    × (now.kraft ≤ 32768);
+  loop-i-measure = λ now. length now.code_lens - now.i;
+}
+
+abbrev pub gzip_fextra_subfields_walk_slice {𝓁} : gzip_fextra_subfields_walk_slice-given {𝓁, _}
+gzip_fextra_subfields_walk_slice = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.extra.now)
+    × (now.pos ≤ now.n)
+    × (now.count ≤ now.max_subfields);
+  loop-pos-measure = λ now. length now.extra - now.pos;
+}
+
+
+abbrev pub zstd_compressed_block_lit_and_seq_split_scan {𝓁} : zstd_compressed_block_lit_and_seq_split_scan-given {𝓁, _}
+zstd_compressed_block_lit_and_seq_split_scan = record {
+  loop-i = λ now.
+    (now.n ≡ length now.lit_wire_lens.now)
+    × (now.n ≡ length now.seq_wire_lens.now)
+    × (now.n ≡ length now.num_seqs.now)
+    × (now.i ≤ now.n)
+    × (now.consumed ≤ now.buf_len)
+    × (now.total_seq ≤ now.max_seq);
+  loop-i-measure = λ now. length now.lit_wire_lens - now.i;
+}
+
+abbrev pub brotli_uncompressed_chunk_stream_copy_bounds {𝓁} : brotli_uncompressed_chunk_stream_copy_bounds-given {𝓁, _}
+brotli_uncompressed_chunk_stream_copy_bounds = record {
+  loop-i = λ now.
+    (now.n ≡ length now.chunk_lens.now)
+    × (now.i ≤ now.n)
+    × (now.total ≤ now.in_len)
+    × (now.total ≤ now.max_out);
+  loop-i-measure = λ now. length now.chunk_lens - now.i;
+}

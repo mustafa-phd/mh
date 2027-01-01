@@ -247,6 +247,7 @@ pub fn skip_multipart_transport_padding(buf: &[u8], start: usize) -> Option<usiz
 #[total]
 pub fn classify_multipart_delimiter_tail(buf: &[u8], after_boundary: usize) -> u8
     requires { after_boundary ≤ length buf.now }
+    ensures { after_boundary ≡ length buf.now → result ≡ 0 }
     ensures { result ≤ 2 }
 {
     let n = buf.len();
