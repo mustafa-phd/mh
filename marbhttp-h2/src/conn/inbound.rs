@@ -1217,13 +1217,17 @@ impl H2Connection {
                     Err(e) => return Err(self.reject_data_slot(slot, conn_win, flow_len, e)),
                 }
             };
-            if pad_bytes != 0 {
+            if pad_bytes != 0 && !end_stream {
                 self.record_pad_release_cold(stream_id, pad_bytes);
             }
             self.consume_conn_recv_window(conn_win, flow_len, pad_bytes);
             if remove_slot {
                 self.finish_data_remove(slot);
-            } else if !end_stream && data.len() < super::DATA_FRAME_OVERHEAD_THRESHOLD {
+            } else if end_stream {
+                if !cold_none && let Some(c) = self.cold.as_deref_mut() {
+                    c.stream_pending_release.remove(stream_id as u64);
+                }
+            } else if data.len() < super::DATA_FRAME_OVERHEAD_THRESHOLD {
                 self.record_short_data_frame(data.len())?;
             }
             if !cold_none {

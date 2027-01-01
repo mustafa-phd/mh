@@ -598,3 +598,119 @@ fn rfc8470_h2_send_too_early_425_wire_roundtrip_and_retry() {
     // Sending 425 on an already-closed stream fails with StreamClosed.
     assert_eq!(s.send_too_early(s3, &mut Vec::new()), Err(H2Error::StreamClosed));
 }
+
+#[test]
+fn wave124e_rfc9113_pending_peak_window_overflow_guards() {
+    let (mut c, mut s) = (cli(), srv());
+    let mut wire = Vec::new();
+    let sid = c.send_request(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/upload")], false, &mut wire).unwrap();
+    let (H2Event::RequestHeaders { stream_id, .. }, _) = s.feed_frame(&wire).unwrap() else {
+        panic!("expected RequestHeaders");
+    };
+    assert_eq!(stream_id, sid);
+    wire.clear();
+
+    // Queue a pending local SETTINGS_INITIAL_WINDOW_SIZE increase close to MAX_WINDOW_SIZE (unacked).
+    let near_max = MAX_WINDOW_SIZE - 1024;
+    s.send_settings(&[Setting { id: SettingId::InitialWindowSize, value: near_max }], &mut wire).unwrap();
+    wire.clear();
+
+    // validate_recv_window_inc (via send_window_update / replenish_recv_window) must reject increments that would overflow once SETTINGS is ACKed.
+    assert_eq!(s.send_window_update(sid, 2048, &mut wire), Err(H2Error::WindowOverflow));
+    assert_eq!(s.replenish_recv_window(sid, 2048), Err(H2Error::WindowOverflow));
+    // Increment within remaining headroom (<= 1024) succeeds.
+    assert!(s.send_window_update(sid, 512, &mut wire).is_ok());
+
+    // release_capacity_inner must also enforce pending_peak.
+    wire.clear();
+    let mut s2 = srv();
+    let mut req_w = Vec::new();
+    let mut c2 = cli();
+    let sid2 = c2.send_request(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/up2")], false, &mut req_w).unwrap();
+    s2.feed_frame(&req_w).unwrap();
+    let mut data_w = Vec::new();
+    c2.send_data(sid2, &[b'a'; 2048], false, &mut data_w).unwrap();
+    s2.feed_frame(&data_w).unwrap();
+    s2.send_settings(&[Setting { id: SettingId::InitialWindowSize, value: MAX_WINDOW_SIZE - 1024 }], &mut wire).unwrap();
+    wire.clear();
+    // Stream window is 65535 - 2048, pending_peak is MAX_WINDOW_SIZE - 1024 - 65535, so headroom is 3072 -> releasing 4096 overflows!
+    assert_eq!(s2.release_capacity(sid2, 4096, &mut wire), Err(H2Error::WindowOverflow));
+}
+
+#[test]
+fn wave124e_rfc7838_altsvc_encode_validation_and_padded_closing_data() {
+    assert_eq!(FrameSegments::encode_frame(&Frame::AltSvc { stream_id: 0, origin: b"", field_value: b"h3=\":443\"" }), Err(H2Error::ProtocolError));
+    assert_eq!(FrameSegments::encode_frame(&Frame::AltSvc { stream_id: 1, origin: b"https://a.test", field_value: b"h3=\":443\"" }), Err(H2Error::ProtocolError));
+    assert!(FrameSegments::encode_frame(&Frame::AltSvc { stream_id: 0, origin: b"https://a.test", field_value: b"h3=\":443\"" }).is_ok());
+    assert!(FrameSegments::encode_frame(&Frame::AltSvc { stream_id: 1, origin: b"", field_value: b"h3=\":443\"" }).is_ok());
+
+    // Padded DATA with END_STREAM on closing / half-closed-remote stream cleans up without leaking stream_pending_release.
+    let mut s = srv();
+    let blk = enc_headers(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/pad")], 0);
+    s.feed_frame(&hdr_f(1, false, true, &blk)).unwrap();
+    let mut padded = Vec::new();
+    encode_frame(&Frame::Data { stream_id: 1, end_stream: true, data: b"hello", pad_len: 12 }, &mut padded).unwrap();
+    let (ev, _) = s.feed_frame(&padded).unwrap();
+    assert_eq!(ev, H2Event::Data { stream_id: 1, data: b"hello", end_stream: true });
+    let mut wu = Vec::new();
+    assert!(s.release_capacity(1, 5, &mut wu).is_ok());
+}
+
+#[test]
+fn wave124e_hpack_last_miss_fp_livelock_fix() {
+    let mut enc = HpackEncoder::with_seed(4096, 0x1234_5678_9abc_def1);
+    let mut dec = HpackDecoder::new(4096);
+    let mut scratch = HeaderBlockScratch::new();
+    let mut wire = Vec::new();
+    let base = |rid: &'static [u8]| [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/api"), (b"x-request-id", rid)];
+
+    // Prime dynamic table and encoder MRU cache.
+    for rid in [b"req-init-0001".as_slice(), b"req-init-0001", b"req-init-0002", b"req-init-0002"] {
+        wire.clear();
+        enc.encode_into(&base(rid), &mut wire);
+        dec.decode_into(&wire, &mut scratch, 8192).unwrap();
+    }
+    let dyn_before = enc.dynamic_table().len();
+
+    // Send a new varied value twice in a row via varied-tail fast path; second send must promote (no livelock).
+    wire.clear();
+    enc.encode_into(&base(b"req-repeat-9999"), &mut wire);
+    dec.decode_into(&wire, &mut scratch, 8192).unwrap();
+    assert_eq!(scratch.get(4), Some((b"x-request-id".as_slice(), b"req-repeat-9999".as_slice())));
+
+    wire.clear();
+    enc.encode_into(&base(b"req-repeat-9999"), &mut wire);
+    dec.decode_into(&wire, &mut scratch, 8192).unwrap();
+    assert_eq!(scratch.get(4), Some((b"x-request-id".as_slice(), b"req-repeat-9999".as_slice())));
+    assert!(enc.dynamic_table().len() > dyn_before, "repeated varied value must promote instead of livelocking");
+}
+
+#[test]
+fn wave124e_webtransport_clamping_grant_closed_late_reset_and_oneshot_cap() {
+    // 1. Direct struct mutation beyond varint/stream caps is clamped in WebTransportSession::new.
+    let mut cfg = WebTransportConfig::new();
+    cfg.initial_max_data = u64::MAX;
+    cfg.initial_max_streams_bidi = u64::MAX;
+    cfg.max_tracked_streams = 1;
+    let mut srv_wt = WebTransportSession::new(H2Role::Server, cfg);
+    assert!(srv_wt.local_max_data() < u64::MAX);
+    assert!(srv_wt.local_max_streams(WebTransportStreamDir::Bidi) < u64::MAX);
+
+    // 2. Open 1 tracked remote bidi stream (filling max_tracked_streams = 1).
+    let bidi_sid = 0u64;
+    srv_wt.on_capsule(&WtCapsule::Stream { stream_id: bidi_sid, fin: false, data: b"hi" }).unwrap();
+    assert_eq!(srv_wt.tracked_stream_count(), 1);
+
+    // 3. One-shot remote uni WT_STREAM_FIN succeeds even when tracked_stream_count == max_tracked_streams.
+    let uni_sid = 2u64;
+    srv_wt.on_capsule(&WtCapsule::Stream { stream_id: uni_sid, fin: true, data: b"oneshot" }).unwrap();
+    assert_eq!(srv_wt.tracked_stream_count(), 1);
+
+    // 4. Close receive half of bidi_sid via FIN, then verify late WT_RESET_STREAM is tolerated and grant_max_stream_data returns StreamClosed.
+    srv_wt.on_capsule(&WtCapsule::Stream { stream_id: bidi_sid, fin: true, data: b"" }).unwrap();
+    srv_wt.on_capsule(&WtCapsule::ResetStream { stream_id: bidi_sid, error_code: 42 }).unwrap();
+    let mut out = Vec::new();
+    assert_eq!(srv_wt.grant_max_stream_data(bidi_sid, 1_000_000, &mut out), Err(H2Error::StreamClosed));
+    // Already-closed one-shot uni stream also returns StreamClosed (not InvalidStreamId).
+    assert_eq!(srv_wt.grant_max_stream_data(uni_sid, 1_000_000, &mut out), Err(H2Error::StreamClosed));
+}
