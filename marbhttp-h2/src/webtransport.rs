@@ -91,17 +91,6 @@ pub fn negotiate_wt_protocol<'a>(offered_header: &[u8], supported: &[&'a [u8]]) 
     wt::negotiate_wt_protocol(offered_header, supported).map_err(map_wt_err)
 }
 
-#[inline]
-const fn default_port_for_scheme(scheme: &[u8]) -> Option<u16> {
-    if matches!(scheme, b"http") {
-        Some(80)
-    } else if matches!(scheme, b"https") {
-        Some(443)
-    } else {
-        None
-    }
-}
-
 /// Server-side WebTransport-over-HTTP/2 Extended `CONNECT` request validator.
 ///
 /// Validates `:method = CONNECT`, `:protocol = webtransport`, `:scheme` (`https` or `http`), valid non-empty `:authority`,
@@ -110,7 +99,7 @@ const fn default_port_for_scheme(scheme: &[u8]) -> Option<u16> {
 /// and negotiates an optional subprotocol from `WT-Available-Protocols` via [`negotiate_wt_protocol`].
 pub fn parse_webtransport_request<'a, 'b>(head: &H2RequestHead, scratch: &'a HeaderBlockScratch, origin_policy: OriginPolicy<'_>, supported_protocols: &[&'b [u8]]) -> Result<WebTransportRequest<'a, 'b>, H2Error> {
     ensure!(head.method(scratch) == b"CONNECT" && head.protocol(scratch) == Some(PROTOCOL_WEBTRANSPORT), H2Error::InvalidPseudoHeader);
-    let scheme = head.scheme(scratch).filter(|s| default_port_for_scheme(s).is_some()).ok_or(H2Error::InvalidPseudoHeader)?;
+    let scheme = head.scheme(scratch).filter(|&s| matches!(s, b"http" | b"https")).ok_or(H2Error::InvalidPseudoHeader)?;
     let authority = head.authority(scratch).filter(|a| !a.is_empty()).ok_or(H2Error::InvalidPseudoHeader)?;
     let path = head.path(scratch).filter(|p| !p.is_empty()).ok_or(H2Error::InvalidPseudoHeader)?;
     let parsed_auth = parse_authority_bytes(authority).map_err(|_| H2Error::InvalidPseudoHeader)?;
@@ -919,71 +908,5 @@ impl WebTransportSession {
         let w = encode_wt_capsule(&WtCapsule::CloseSession { error_code, message }, out)?;
         self.close_session_state(error_code);
         Ok(w)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn held_open_early_stream_does_not_brick_closed_peer_set() {
-        let cfg = WebTransportConfig::new().with_initial_max_streams_bidi(256).with_initial_max_streams_uni(256).with_max_tracked_streams(16);
-        let mut srv = WebTransportSession::new(H2Role::Server, cfg);
-        let mut out = Vec::new();
-        // Hold seq 0 open on both bidi and uni.
-        srv.on_capsule(&WtCapsule::Stream { stream_id: 0, data: b"hold", fin: false }).unwrap();
-        srv.on_capsule(&WtCapsule::Stream { stream_id: 2, data: b"hold", fin: false }).unwrap();
-        // Close 200 contiguous higher streams (far beyond 64) — coalesced into 1 interval.
-        for seq in 1u64..=200 {
-            let bsid = seq << 2;
-            srv.on_capsule(&WtCapsule::Stream { stream_id: bsid, data: b"", fin: true }).unwrap();
-            out.clear();
-            srv.send_stream_capsule(bsid, b"", true, &mut out).unwrap();
-            let usid = (seq << 2) | 2;
-            srv.on_capsule(&WtCapsule::Stream { stream_id: usid, data: b"", fin: true }).unwrap();
-        }
-        assert_eq!(srv.tracked_stream_count(), 2);
-        // None of the closed streams can be resurrected.
-        assert_eq!(srv.on_capsule(&WtCapsule::Stream { stream_id: 100 << 2, data: b"x", fin: false }), Err(H2Error::StreamClosed));
-        assert_eq!(srv.on_capsule(&WtCapsule::Stream { stream_id: (100 << 2) | 2, data: b"x", fin: false }), Err(H2Error::StreamClosed));
-    }
-
-    #[test]
-    fn outbound_reclaim_failure_is_transactional_and_prevents_resurrection() {
-        let cfg = WebTransportConfig::new().with_initial_max_streams_bidi(512).with_max_tracked_streams(16);
-        let mut srv = WebTransportSession::new(H2Role::Server, cfg);
-        let mut out = Vec::new();
-        // Create 64 disjoint closed intervals by closing odd sequences 1, 3, 5, ..., 127 (keeping even seqs open/unclosed).
-        for k in 0u64..64 {
-            let sid = (2 * k + 1) << 2;
-            srv.on_capsule(&WtCapsule::Stream { stream_id: sid, data: b"", fin: true }).unwrap();
-            out.clear();
-            srv.send_stream_capsule(sid, b"", true, &mut out).unwrap();
-        }
-        // Now open disjoint stream seq 129 (sid 129 << 2) with recv fin=true.
-        let sid_fail = 129u64 << 2;
-        srv.on_capsule(&WtCapsule::Stream { stream_id: sid_fail, data: b"r", fin: true }).unwrap();
-        assert_eq!(srv.tracked_stream_count(), 1);
-        out.clear();
-        // Outbound send_stream_capsule fails transactionally: no bytes written, stream stays tracked (no resurrection).
-        assert_eq!(srv.send_stream_capsule(sid_fail, b"w", true, &mut out), Err(H2Error::MaxConcurrentStreamsExceeded));
-        assert!(out.is_empty());
-        assert_eq!(srv.tracked_stream_count(), 1);
-        assert_eq!(srv.stream_send_window(sid_fail), Some((0, cfg.peer_initial_max_stream_data_bidi)));
-    }
-
-    #[test]
-    fn send_stop_sending_does_not_close_recv_side_early() {
-        let cfg = WebTransportConfig::new().with_initial_max_streams_uni(16);
-        let mut srv = WebTransportSession::new(H2Role::Server, cfg);
-        let mut out = Vec::new();
-        srv.on_capsule(&WtCapsule::Stream { stream_id: 2, data: b"hi", fin: false }).unwrap();
-        srv.send_stop_sending_capsule(2, 0x42, &mut out).unwrap();
-        // Receive side remains open until peer sends FIN or RESET_STREAM.
-        assert_eq!(srv.tracked_stream_count(), 1);
-        srv.on_capsule(&WtCapsule::Stream { stream_id: 2, data: b"!", fin: true }).unwrap();
-        assert_eq!(srv.tracked_stream_count(), 0);
-        assert_eq!(srv.on_capsule(&WtCapsule::Stream { stream_id: 2, data: b"late", fin: false }), Err(H2Error::StreamClosed));
     }
 }

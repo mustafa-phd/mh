@@ -140,3 +140,67 @@ fn rfc9218_continuation_fragmented_repeated_priority_headers_merge_symmetrically
     assert!(got_req);
     assert_eq!(s.stream_priority(1), StreamPriority::new(1, true));
 }
+
+#[cfg(feature = "tokio-async")]
+#[test]
+fn tokio_h2_driver_request_response_flow_control_and_keepalive() {
+    use core::time::Duration;
+    use marbhttp_h2::tokio_async::{TokioH2Driver, TokioH2Event};
+    use marbhttp_h2::{ErrorCode, H2Config, H2Role};
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    rt.block_on(async {
+        let (client_io, server_io) = tokio::io::duplex(16_384);
+        let mut client = TokioH2Driver::new(client_io, H2Config::new().with_role(H2Role::Client)).with_keepalive(Duration::from_secs(30));
+        let mut server = TokioH2Driver::new(server_io, H2Config::new());
+
+        client.handshake().await.unwrap();
+        server.handshake().await.unwrap();
+
+        let stream = client.open_stream(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/echo")], false).await.unwrap();
+        let ping_opaque = client.send_keepalive_ping().await.unwrap();
+        let sent = stream.send_data(&mut client, b"hello tokio h2", true).await.unwrap();
+        assert_eq!(sent, 14);
+
+        let mut got_req = false;
+        let mut got_data = Vec::new();
+        while !got_req || got_data.len() < 14 {
+            match server.next_event().await.unwrap().unwrap() {
+                TokioH2Event::RequestHeaders { stream_id, headers, end_stream } => {
+                    assert_eq!(stream_id, stream.stream_id());
+                    assert!(!end_stream);
+                    assert!(headers.iter().any(|(k, v)| k == b":path" && v == b"/echo"));
+                    got_req = true;
+                }
+                TokioH2Event::Data { stream_id, data, end_stream } => {
+                    assert_eq!(stream_id, stream.stream_id());
+                    got_data.extend_from_slice(&data);
+                    server.release_capacity(stream_id, data.len() as u32).await.unwrap();
+                    if end_stream {
+                        server.send_response(stream_id, &[(b":status", b"200")], true).await.unwrap();
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(got_data, b"hello tokio h2");
+
+        let mut got_resp = false;
+        let mut got_ping_ack = false;
+        while !got_resp || !got_ping_ack {
+            match client.next_event().await.unwrap().unwrap() {
+                TokioH2Event::ResponseHeaders { stream_id, end_stream, .. } => {
+                    assert_eq!(stream_id, stream.stream_id());
+                    assert!(end_stream);
+                    got_resp = true;
+                }
+                TokioH2Event::PingAck(op) => {
+                    assert_eq!(op, ping_opaque);
+                    got_ping_ack = true;
+                }
+                _ => {}
+            }
+        }
+        client.shutdown_graceful(ErrorCode::NoError, b"done").await.unwrap();
+    });
+}

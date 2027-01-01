@@ -198,3 +198,14 @@ fn auto_bdp_does_not_poison_epoch0_timers_or_wedge_on_bounded_sink() {
     srv.record_activity(10_000_000);
     assert_eq!(srv.next_timeout_us(), Some(30_000_000));
 }
+
+#[test]
+fn custom_window_update_threshold_is_preserved_across_resize() {
+    use marbhttp_h2::{H2Config, H2Connection};
+    let mut conn = H2Connection::new(H2Config::new().with_window_update_threshold(4096));
+    let mut wire = Vec::new();
+    conn.set_conn_recv_window_target(262_144, &mut wire).unwrap();
+    assert_eq!(conn.config().window_update_threshold, 4096);
+    conn.set_conn_recv_window_target(65_535, &mut wire).unwrap();
+    assert_eq!(conn.config().window_update_threshold, 4096);
+}

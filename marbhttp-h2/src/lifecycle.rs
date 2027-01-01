@@ -724,19 +724,3 @@ impl H2Connection {
         Ok(written)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use crate::{H2Config, H2Connection};
-    use alloc::vec::Vec;
-
-    #[test]
-    fn custom_window_update_threshold_is_preserved_across_resize() {
-        let mut conn = H2Connection::new(H2Config::new().with_window_update_threshold(4096));
-        let mut wire = Vec::new();
-        conn.set_conn_recv_window_target(262_144, &mut wire).unwrap();
-        assert_eq!(conn.config().window_update_threshold, 4096);
-        conn.set_conn_recv_window_target(65_535, &mut wire).unwrap();
-        assert_eq!(conn.config().window_update_threshold, 4096);
-    }
-}

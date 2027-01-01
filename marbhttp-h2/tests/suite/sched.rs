@@ -828,3 +828,60 @@ fn stream_queues_rfc9218_non_incremental_before_incremental_and_out_of_order_str
     }
     assert_eq!(conn.active_stream_count(), 0);
 }
+
+#[test]
+fn stream_table_overflow_close_and_gap_insert_never_corrupts_lookup() {
+    use marbhttp_h2::{encode_frame, ErrorCode, Frame, H2Config, H2Connection, HpackEncoder, StreamState};
+    let mut conn = H2Connection::new(H2Config::new().with_require_preface(false));
+    let mut enc = HpackEncoder::default();
+    let mut blk = Vec::new();
+    enc.encode_into(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ex"), (b":path", b"/a")], &mut blk);
+    let mut wire = Vec::new();
+    for i in 0..24u32 {
+        let sid = i * 2 + 1;
+        wire.clear();
+        encode_frame(&Frame::Headers { stream_id: sid, end_stream: false, end_headers: true, priority: None, header_block: &blk, pad_len: 0 }, &mut wire).unwrap();
+        conn.feed_frame(&wire).unwrap();
+    }
+    // Remove a middle overflow stream (leaves a tombstone in contiguous mode) and tail stream.
+    for sid in [25u32, 47u32] {
+        wire.clear();
+        encode_frame(&Frame::RstStream { stream_id: sid, error_code: ErrorCode::Cancel }, &mut wire).unwrap();
+        conn.feed_frame(&wire).unwrap();
+    }
+    // Insert a stream with a gap (sid 55 != max_sid + 2) so contiguous transitions to false.
+    wire.clear();
+    encode_frame(&Frame::Headers { stream_id: 55, end_stream: false, end_headers: true, priority: None, header_block: &blk, pad_len: 0 }, &mut wire).unwrap();
+    conn.feed_frame(&wire).unwrap();
+    for i in 0..24u32 {
+        let sid = i * 2 + 1;
+        let expected = if sid == 25 || sid == 47 { StreamState::Closed } else { StreamState::Open };
+        assert_eq!(conn.stream_state(sid), expected, "sid {sid}");
+    }
+    assert_eq!(conn.stream_state(55), StreamState::Open);
+}
+
+#[test]
+fn priority_scheduler_incremental_flip_never_inverts_non_incremental_order() {
+    use marbhttp_h2::{encode_frame, Frame, H2Config, H2Connection, HpackEncoder, PriorityScheduler, StreamPriority};
+    let mut conn = H2Connection::new(H2Config::new().with_require_preface(false));
+    let mut enc = HpackEncoder::default();
+    let mut blk = Vec::new();
+    enc.encode_into(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ex"), (b":path", b"/a")], &mut blk);
+    let mut f1 = Vec::new();
+    encode_frame(&Frame::Headers { stream_id: 1, end_stream: false, end_headers: true, priority: None, header_block: &blk, pad_len: 0 }, &mut f1).unwrap();
+    let mut f3 = Vec::new();
+    encode_frame(&Frame::Headers { stream_id: 3, end_stream: false, end_headers: true, priority: None, header_block: &blk, pad_len: 0 }, &mut f3).unwrap();
+    conn.feed_frame(&f1).unwrap();
+    conn.feed_frame(&f3).unwrap();
+
+    let mut sched = PriorityScheduler::new();
+    let non_inc = StreamPriority { urgency: 3, incremental: false };
+    sched.push(1, non_inc);
+    sched.push(3, non_inc);
+    // Flip stream 1 to incremental on the connection; stream 3 (still non-incremental at urgency 3) MUST be served first.
+    let mut pu = Vec::new();
+    encode_frame(&Frame::PriorityUpdate { push: false, prioritized_element_id: 1, priority_field_value: b"u=3, i" }, &mut pu).unwrap();
+    conn.feed_frame(&pu).unwrap();
+    assert_eq!(sched.next_stream(&conn, false), Some(3));
+}

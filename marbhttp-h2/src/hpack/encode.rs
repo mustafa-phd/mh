@@ -1,16 +1,18 @@
 //! RFC 7541 HPACK encoder with O(1) seeded dynamic-table indexing, prefix/tail block caching, and single-pass Huffman compression.
 
 use super::{
-    check_or_insert_recent, eq_bounded, eq_bounded_diff, find_static, mix_val_hash, next_seed64, pack_exact_fp, static_name_at, static_name_hash,
+    check_or_insert_recent, eq_bounded, eq_bounded_diff, eq_bytes_eqlen, find_static, mix_val_hash, next_seed64, pack_exact_fp, static_name_at, static_name_hash,
     table::{probe_find, DynIndex, DynamicTable},
-    CACHE_RECENT_LEN, CACHE_SETS, CACHE_SLOTS, CACHE_WAYS, DEFAULT_HEADER_TABLE_SIZE, HPACK_ENTRY_OVERHEAD, STATIC_LEN,
+    TailCacheEntry, CACHE_RECENT_LEN, CACHE_SETS, CACHE_SLOTS, CACHE_WAYS, DEFAULT_HEADER_TABLE_SIZE, HPACK_ENTRY_OVERHEAD, STATIC_LEN,
 };
 use crate::{error::H2Error, outbound::OutboundHeaders};
 use alloc::{boxed::Box, vec::Vec};
 use marbhttp_header_secure::{
-    _swar::{has_ascii_upper, hash_bytes_wy},
-    binary_http::{as_dyn_sink, copy_short_inline, encode_string_prefixed, encode_string_prefixed_vec, eq_bytes_swar, is_sensitive_header, should_skip_head_entry, IndexingMode, Lru4SectionArena, StageBufN},
-    impl_default, prefixed_int, ByteSink, KnownHeader, SinkOverflow, SliceSink,
+    _swar::hash_bytes_wy,
+    binary_http::{
+        as_dyn_sink, copy_lower_ascii_swar, copy_short_inline, encode_string_prefixed, encode_string_prefixed_vec, eq_bytes_swar, is_sensitive_header, should_skip_head_entry, IndexingMode, Lru4SectionArena, StageBufN,
+    },
+    impl_default, prefixed_int, trim_ows, ByteSink, KnownHeader, SinkOverflow, SliceSink,
 };
 
 const ENC_SEC_HDR_MAX: usize = 64;
@@ -38,97 +40,26 @@ fn push_slot_wire_fast(ec: &EncCache, sec: &EncSecSlot, len: usize, out: &mut Ve
 const ENC_TAIL_CACHE_SLOTS: usize = 256;
 const ENC_TAIL_VAL_MAX: usize = 60;
 const ENC_TAIL_WIRE_MAX: usize = 64;
-
-#[derive(Clone, Copy, Debug)]
-#[repr(C, align(64))]
-struct EncTailValEntry {
-    val_len: u8,
-    wire_len: u8,
-    flags: u8,
-    _pad: u8,
-    val: [u8; ENC_TAIL_VAL_MAX],
-    wire: [u8; ENC_TAIL_WIRE_MAX],
-}
-
-impl EncTailValEntry {
-    const EMPTY: Self = Self { val_len: 0, wire_len: 0, flags: 0, _pad: 0, val: [0; ENC_TAIL_VAL_MAX], wire: [0; ENC_TAIL_WIRE_MAX] };
-}
-
-#[inline(always)]
-fn enc_tail_val_lookup<'a>(table: &'a [EncTailValEntry], idx0: usize, want_flags: u8, val: &[u8]) -> Option<&'a [u8]> {
-    let vl = val.len();
-    for p in 0..4 {
-        let e = &table[(idx0 + p) & (ENC_TAIL_CACHE_SLOTS - 1)];
-        if e.flags == want_flags && (e.val_len as usize) == vl && eq_bounded::<0, ENC_TAIL_VAL_MAX>(&e.val[..vl], val) {
-            return Some(&e.wire[..e.wire_len as usize]);
-        }
-    }
-    None
-}
-
-#[cold]
-#[inline(never)]
-fn enc_tail_val_insert(slot: &mut Option<Box<[EncTailValEntry]>>, idx0: usize, flags: u8, val: &[u8], wire: &[u8]) {
-    let table = slot.get_or_insert_with(|| alloc::vec![EncTailValEntry::EMPTY; ENC_TAIL_CACHE_SLOTS].into_boxed_slice());
-    let mut dst = idx0;
-    for p in 0..4 {
-        let i = (idx0 + p) & (ENC_TAIL_CACHE_SLOTS - 1);
-        if table[i].flags == 0 {
-            dst = i;
-            break;
-        }
-    }
-    let e = &mut table[dst];
-    e.val_len = val.len() as u8;
-    e.wire_len = wire.len() as u8;
-    e.flags = flags;
-    e.val[..val.len()].copy_from_slice(val);
-    e.wire[..wire.len()].copy_from_slice(wire);
-}
-
-#[inline(never)]
-fn encode_str_hpack_vec_fast(input: &[u8], use_huffman: bool, out: &mut Vec<u8>) {
-    let len = input.len();
-    if len < 127 {
-        if use_huffman && len > 2 {
-            let start = out.len();
-            out.reserve(1 + len);
-            out.push(0);
-            let base = out.len();
-            out.resize(base + len - 1, 0);
-            if let Some(hlen) = marbhttp_header_secure::huffman::huffman_encode_into_slice(input, &mut out[base..]) {
-                out[start] = 0x80 | (hlen as u8);
-                out.truncate(base + hlen);
-                return;
-            }
-            out.truncate(start);
-        }
-        out.reserve(1 + len);
-        out.push(len as u8);
-        out.extend_from_slice(input);
-    } else {
-        encode_string_prefixed_vec(input, 7, 0x80, 0x00, use_huffman, out);
-    }
-}
+type EncTailValEntry = TailCacheEntry<ENC_TAIL_VAL_MAX, ENC_TAIL_WIRE_MAX>;
 
 #[inline(never)]
 fn encode_str_hpack_vec_cached(tail_vals: &mut Option<Box<[EncTailValEntry]>>, input: &[u8], use_huffman: bool, h64: u64, out: &mut Vec<u8>) {
-    let want_flags = 2 | u8::from(use_huffman);
     let can_cache = input.len() <= ENC_TAIL_VAL_MAX;
+    let tag = ((2 | u8::from(use_huffman)) as u16) | ((input.len() as u16) << 8);
     let h = if h64 != 0 { h64 } else { hash_bytes_wy::<false>(input, 1) };
     let idx0 = ((h >> 32) as usize) & (ENC_TAIL_CACHE_SLOTS - 1);
     if can_cache
         && let Some(tbl) = tail_vals.as_deref()
-        && let Some(wire) = enc_tail_val_lookup(tbl, idx0, want_flags, input)
+        && let Some(wire) = EncTailValEntry::lookup::<ENC_TAIL_CACHE_SLOTS>(tbl, idx0, tag, input)
     {
         out.extend_from_slice(wire);
         return;
     }
     let wstart = out.len();
-    encode_str_hpack_vec_fast(input, use_huffman, out);
+    encode_string_prefixed_vec(input, 7, 0x80, 0x00, use_huffman, out);
     let wlen = out.len() - wstart;
     if can_cache && wlen <= ENC_TAIL_WIRE_MAX {
-        enc_tail_val_insert(tail_vals, idx0, want_flags, input, &out[wstart..]);
+        EncTailValEntry::insert::<ENC_TAIL_CACHE_SLOTS>(tail_vals, idx0, tag, input, &out[wstart..]);
     }
 }
 
@@ -162,8 +93,27 @@ fn pairs_sigs(headers: &[(&[u8], &[u8])], flags: u8, seed: u64) -> (u64, u64) {
 }
 
 #[inline(always)]
+fn first_ascii_upper(s: &[u8]) -> Option<usize> {
+    let (chunks, rem) = s.as_chunks::<8>();
+    for (ci, &c) in chunks.iter().enumerate() {
+        let w = u64::from_le_bytes(c);
+        let lo = w & 0x7f7f_7f7f_7f7f_7f7f;
+        let mask = lo.wrapping_add(0x3f3f_3f3f_3f3f_3f3f) & !lo.wrapping_add(0x2525_2525_2525_2525) & !w & 0x8080_8080_8080_8080;
+        if mask != 0 {
+            return Some((ci << 3) + (mask.trailing_zeros() as usize >> 3));
+        }
+    }
+    let base = chunks.len() << 3;
+    rem.iter().position(u8::is_ascii_uppercase).map(|i| base + i)
+}
+
+#[inline(always)]
 fn first_custom_upper(name: &[u8], known: Option<KnownHeader>, all_lower: bool) -> Option<usize> {
-    (known.is_none() && !all_lower && has_ascii_upper(name)).then(|| name.iter().position(u8::is_ascii_uppercase)).flatten()
+    if known.is_none() && !all_lower {
+        first_ascii_upper(name)
+    } else {
+        None
+    }
 }
 
 #[inline(always)]
@@ -586,7 +536,7 @@ impl HpackEncoder {
             }
             let Some((kv, tail)) = rest.split_at_checked(nl + vl) else { return EncHit::Miss };
             rest = tail;
-            if (eq_bounded_diff::<0, { usize::MAX }>(&kv[..nl], k) | eq_bounded_diff::<0, { usize::MAX }>(&kv[nl..], v)) != 0 {
+            if !eq_bytes_eqlen(&kv[..nl], k) || !eq_bytes_eqlen(&kv[nl..], v) {
                 return EncHit::Miss;
             }
         }
@@ -940,7 +890,7 @@ impl HpackEncoder {
             &mut heap[..name.len()]
         };
         dst[..first_up].copy_from_slice(&name[..first_up]);
-        crate::copy_lower_ascii_outlined(&mut dst[first_up..], &name[first_up..]);
+        copy_lower_ascii_swar(&mut dst[first_up..], &name[first_up..]);
         f(dst)
     }
 
@@ -963,11 +913,10 @@ impl HpackEncoder {
                 ensure!(crate::conn::is_valid_h2_field_value(value), H2Error::InvalidHeaderValue);
                 let mut emitted = false;
                 for part in value.split(|&b| b == b';') {
-                    let s = part.iter().position(|&b| b != b' ' && b != b'\t').unwrap_or(part.len());
-                    let e = part.iter().rposition(|&b| b != b' ' && b != b'\t').map_or(s, |i| i + 1);
-                    if s < e {
+                    let trimmed = trim_ows(part);
+                    if !trimmed.is_empty() {
                         emitted = true;
-                        let _ = self.encode_field_deferred((b"cookie", &part[s..e]), (mode, None, allow_insert), &mut log, &mut heap, out, |n| val.push(n, &part[s..e]))?;
+                        let _ = self.encode_field_deferred((b"cookie", trimmed), (mode, None, allow_insert), &mut log, &mut heap, out, |n| val.push(n, trimmed))?;
                     }
                 }
                 if !emitted {
@@ -1089,7 +1038,7 @@ impl HpackEncoder {
 
     #[inline(never)]
     fn encode_into_varied_tail(&mut self, slot: usize, headers: &[(&[u8], &[u8])], is_val: bool, out: &mut Vec<u8>) {
-        let (flags, (lk, lv)) = (self.fast_flags, headers[headers.len() - 1]);
+        let (lk, lv) = headers[headers.len() - 1];
         let Some((woff, hflags, nh, val_mask)) = self.enc_cache.as_deref().map(|ec| {
             let s = &ec.arena.slots[slot];
             (s.tail_woff as usize, s.tail_hflags, s.tail_name_hash, s.tail_dyn_val_mask)
@@ -1097,9 +1046,8 @@ impl HpackEncoder {
             self.encode_pairs_miss(headers, None, out);
             return;
         };
-        let mut indexed: Option<usize> = None;
-        let mut emit_val_only = is_val && (flags <= 1 || (hflags & EHF_STATIC_NON_INS) != 0);
-        if !emit_val_only && is_val && (hflags & EHF_DYN_NON_INS) != 0 && self.hash_seed != 0 {
+        let (mut indexed, mut emit_val_hash) = (None::<usize>, None::<u64>);
+        if is_val && (hflags & EHF_DYN_NON_INS) != 0 && self.hash_seed != 0 {
             let is_path = (hflags & EHF_PATH_NON_INS) != 0;
             if is_path && (lv == b"/" || eq_bytes_swar(lv, b"/index.html")) {
                 indexed = Some(if lv.len() == 1 { 4 } else { 5 });
@@ -1119,7 +1067,7 @@ impl HpackEncoder {
                     indexed = Some(didx);
                 } else if fp != self.last_miss_fp[usize::from(is_path)] {
                     self.last_miss_fp[usize::from(is_path)] = fp;
-                    emit_val_only = true;
+                    emit_val_hash = Some(he64);
                 }
             }
         }
@@ -1129,9 +1077,9 @@ impl HpackEncoder {
                 let _ = emit_indexed(didx, out);
                 return;
             }
-            if emit_val_only {
+            if let Some(vh) = emit_val_hash {
                 push_slot_wire_fast(ec, &ec.arena.slots[slot], ec.arena.slots[slot].tail_val_start as usize, out);
-                encode_str_hpack_vec_cached(&mut self.tail_vals, lv, self.use_huffman, 0, out);
+                encode_str_hpack_vec_cached(&mut self.tail_vals, lv, self.use_huffman, vh, out);
                 return;
             }
             push_slot_wire_fast(ec, &ec.arena.slots[slot], woff, out);
@@ -1175,15 +1123,12 @@ impl HpackEncoder {
                         }
                         if (sec.tail_hflags & (EHF_DYN_NON_INS | EHF_PATH_NON_INS)) == EHF_DYN_NON_INS && sec.tail_name_hash != 0 {
                             let he64 = mix_val_hash(sec.tail_name_hash, lv);
-                            let b = tail_val_bloom(he64);
-                            if (sec.tail_dyn_val_mask & b) != b {
-                                let fp = pack_exact_fp(he64, lk.len(), lv.len());
-                                if fp != last_miss_fp[0] {
-                                    last_miss_fp[0] = fp;
-                                    push_slot_wire_fast(ec, sec, sec.tail_val_start as usize, out);
-                                    encode_str_hpack_vec_cached(tail_vals, lv, *use_huffman, he64, out);
-                                    return;
-                                }
+                            let (b, fp) = (tail_val_bloom(he64), pack_exact_fp(he64, lk.len(), lv.len()));
+                            if (sec.tail_dyn_val_mask & b) != b && fp != last_miss_fp[0] {
+                                last_miss_fp[0] = fp;
+                                push_slot_wire_fast(ec, sec, sec.tail_val_start as usize, out);
+                                encode_str_hpack_vec_cached(tail_vals, lv, *use_huffman, he64, out);
+                                return;
                             }
                         }
                         self.encode_into_varied_tail(mru_idx, headers, true, out);

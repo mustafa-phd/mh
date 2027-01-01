@@ -773,3 +773,26 @@ fn h2c_upgrade_merges_repeated_priority_headers_with_and_without_extra_hops() {
     let (conn3, _, _) = upg_ok_def(req3);
     assert_eq!(conn3.stream_priority(1), StreamPriority::DEFAULT);
 }
+
+#[test]
+fn validate_101_response_enforces_underscore_security_policy() {
+    use marbhttp_h2::{validate_h2c_upgrade_response, H2Error};
+    use marbhttp_header_secure::{SecureConfig, SecureError};
+    let raw_us = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\nX_Custom: 1\r\n\r\n";
+    let strict = SecureConfig::new().with_strict_no_underscores(true);
+    assert_eq!(validate_h2c_upgrade_response(raw_us, &strict), Err(H2Error::HeaderSecurity(SecureError::UnderscoreInHeaderName)));
+    let raw_obf = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\nContent_Length: 5\r\n\r\n";
+    assert_eq!(validate_h2c_upgrade_response(raw_obf, &SecureConfig::new()), Err(H2Error::HeaderSecurity(SecureError::UnderscoreInHeaderName)));
+}
+
+#[test]
+fn from_h2c_upgrade_into_accepts_config_by_ref() {
+    use marbhttp_h2::{H2Config, H2Connection};
+    let cfg = H2Config::new();
+    let mut conn = H2Connection::new(cfg);
+    let raw = b"GET /hello HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n";
+    let cfg_ref: &H2Config = &cfg;
+    let (head, consumed) = conn.from_h2c_upgrade_into(cfg_ref, raw).unwrap();
+    assert_eq!(consumed, raw.len());
+    assert_eq!(head.path(conn.header_scratch()), Some(b"/hello".as_slice()));
+}

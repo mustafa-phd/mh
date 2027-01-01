@@ -213,7 +213,13 @@ impl HeaderBlockScratch {
     /// Returns `true` if the decoded header at `idx` was encoded as HPACK Never Indexed (`0001xxxx`).
     #[inline]
     pub fn is_never_indexed(&self, idx: usize) -> bool {
-        self.static_key == 0 && ((idx < BLOCK_HDR_MAX && ((self.never_indexed_mask >> idx) & 1) != 0) || self.block.is_never_indexed(idx))
+        if self.static_key != 0 {
+            false
+        } else if idx < BLOCK_HDR_MAX {
+            ((self.never_indexed_mask >> idx) & 1) != 0
+        } else {
+            self.block.is_never_indexed(idx)
+        }
     }
     /// Appends a `(name, value)` pair directly into the scratch buffer.
     #[inline(always)]

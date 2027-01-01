@@ -3,8 +3,8 @@
 use super::{
     decode_int, decode_int_fast, eq_bounded, next_seed64, split_hpack_str_at, static_entry_meta, static_span_header,
     table::{DynamicTable, HeaderBlockScratch, EMPTY_FAST_REQ},
-    BLOCK_HDR_MAX, CACHE_RECENT_LEN, CACHE_WAYS, DEC_CACHE_SETS, DEC_CACHE_SLOTS, DEFAULT_HEADER_TABLE_SIZE, DYN_META_IS_PRIORITY, HPACK_ENTRY_OVERHEAD, NO_REQ_TABLE_SIZE_UPDATE, RK_AUTH, RK_CL, RK_METHOD, RK_OTHER,
-    RK_PATH, RK_REG, RK_SCHEME, SPAN_NONE, STATIC_FAST_CAP, STATIC_LEN, STATIC_META_U32, STATIC_PACKED_BUF,
+    TailCacheEntry, BLOCK_HDR_MAX, CACHE_RECENT_LEN, CACHE_WAYS, DEC_CACHE_SETS, DEC_CACHE_SLOTS, DEFAULT_HEADER_TABLE_SIZE, DYN_META_IS_PRIORITY, HPACK_ENTRY_OVERHEAD, NO_REQ_TABLE_SIZE_UPDATE, RK_AUTH, RK_CL,
+    RK_METHOD, RK_OTHER, RK_PATH, RK_REG, RK_SCHEME, SPAN_NONE, STATIC_FAST_CAP, STATIC_LEN, STATIC_META_U32, STATIC_PACKED_BUF,
 };
 use crate::{error::H2Error, sched::next_seed32};
 use alloc::{boxed::Box, vec::Vec};
@@ -220,51 +220,11 @@ impl MruHdr {
     const EMPTY: Self = Self { stamp: 0, dyn_gen: 0, dyn_gen_mask: 0, ins_replay_mask: 0, list_size: 0, inline_wire_len: u16::MAX, tail_vpos: 0, tail_vstart: 0, max_val_bound: 0, slot_idx: 0, hdr_len: 0, flags: 0 };
 }
 
-#[derive(Clone, Copy, Debug)]
-#[repr(C, align(64))]
-struct TailValEntry {
-    lb: u8,
-    dec_len: u8,
-    raw: [u8; TAIL_RAW_MAX],
-    dec: [u8; TAIL_DEC_MAX],
-}
-
-impl TailValEntry {
-    const EMPTY: Self = Self { lb: 0, dec_len: 0, raw: [0; TAIL_RAW_MAX], dec: [0; TAIL_DEC_MAX] };
-}
+type TailValEntry = TailCacheEntry<TAIL_RAW_MAX, TAIL_DEC_MAX>;
 
 #[inline(always)]
 fn tail_val_idx(raw: &[u8], seed: u32) -> usize {
     ((hash_bytes_wy::<false>(raw, (seed as u64) | 1) >> 32) as usize) & (TAIL_CACHE_SLOTS - 1)
-}
-#[inline(always)]
-fn tail_val_lookup<'a>(table: &'a [TailValEntry], idx0: usize, lb: u8, raw: &[u8]) -> Option<&'a [u8]> {
-    let rl = raw.len();
-    for p in 0..4 {
-        let e = &table[(idx0 + p) & (TAIL_CACHE_SLOTS - 1)];
-        if e.lb == lb && eq_bounded::<0, TAIL_RAW_MAX>(&e.raw[..rl], raw) {
-            return Some(&e.dec[..e.dec_len as usize]);
-        }
-    }
-    None
-}
-
-#[cold]
-#[inline(never)]
-fn tail_val_insert(slot: &mut Option<Box<[TailValEntry]>>, idx0: usize, lb: u8, raw: &[u8], dec: &[u8]) {
-    let table = slot.get_or_insert_with(|| alloc::vec![TailValEntry::EMPTY; TAIL_CACHE_SLOTS].into_boxed_slice());
-    let mut dst = idx0;
-    for p in 0..4 {
-        let i = (idx0 + p) & (TAIL_CACHE_SLOTS - 1);
-        if table[i].lb == 0 {
-            dst = i;
-            break;
-        }
-    }
-    let e = &mut table[dst];
-    (e.lb, e.dec_len) = (lb, dec.len() as u8);
-    e.raw[..raw.len()].copy_from_slice(raw);
-    e.dec[..dec.len()].copy_from_slice(dec);
 }
 
 #[derive(Clone, Debug)]
@@ -878,7 +838,7 @@ impl HpackDecoder {
         let tail_idx = if can_cache_val { tail_val_idx(raw_v, cache.seed) } else { 0 };
         if can_cache_val
             && let Some(tv_table) = cache.tail_vals.as_deref()
-            && let Some(dec) = tail_val_lookup(tv_table, tail_idx, lb, raw_v)
+            && let Some(dec) = TailValEntry::lookup::<TAIL_CACHE_SLOTS>(tv_table, tail_idx, lb as u16, raw_v)
         {
             let Some(parts) = scratch.block.try_inline_parts_mut() else { return Ok(false) };
             let vlen = dec.len();
@@ -911,7 +871,7 @@ impl HpackDecoder {
         let new_bpos = vstart + vlen;
         if new_bpos + hl * HPACK_ENTRY_OVERHEAD <= max_list && ((vf & HUFF_FLAG_CLEAN_VALUE) != 0 || (!v_huff && is_valid_strict_header_value(&parts.buf[vstart..new_bpos]))) {
             if can_cache_val && vlen <= TAIL_DEC_MAX {
-                tail_val_insert(&mut cache.tail_vals, tail_idx, lb, raw_v, &parts.buf[vstart..new_bpos]);
+                TailValEntry::insert::<TAIL_CACHE_SLOTS>(&mut cache.tail_vals, tail_idx, lb as u16, raw_v, &parts.buf[vstart..new_bpos]);
             }
             if let Some(h) = parts.headers.get_mut(hl - 1) {
                 h.value.len = vlen as u32;
