@@ -42,8 +42,8 @@ fn secure_decompression_allowlist_and_gzip_header_cap_alloc() {
     assert_eq!(no_gzip.decoder_for_encoding(b"x-gzip").unwrap_err(), CodecError::UnsupportedEncoding);
     assert_eq!(no_gzip.decoder_for_encoding(b"X-GZIP").unwrap_err(), CodecError::UnsupportedEncoding);
     assert!(no_gzip.decoder_for_encoding(b"deflate").is_ok());
-    assert!(no_gzip.decoder_for_encoding(b"zstd").is_ok());
-    assert!(no_gzip.decoder_for_encoding(b"br").is_ok());
+    assert_eq!(no_gzip.decoder_for_encoding(b"zstd").is_ok(), cfg!(feature = "zstd"));
+    assert_eq!(no_gzip.decoder_for_encoding(b"br").is_ok(), cfg!(feature = "brotli"));
     assert!(no_gzip.decoder_for_encoding(b"identity").is_ok());
 
     let no_identity = SecureDecompressionConfig::new().with_identity(false);
@@ -67,7 +67,7 @@ fn secure_decompression_allowlist_and_gzip_header_cap_alloc() {
     assert_eq!(no_br.body_for_encoding(Full::new(b"".as_slice()), b"gzip, br").unwrap_err(), CodecError::UnsupportedEncoding);
 
     let only_zstd = SecureDecompressionConfig::new().with_allowed_encodings(AllowedEncodings::none().with_zstd(true));
-    assert!(only_zstd.decoder_for_encoding(b"zstd").is_ok());
+    assert_eq!(only_zstd.decoder_for_encoding(b"zstd").is_ok(), cfg!(feature = "zstd"));
     assert_eq!(only_zstd.decoder_for_encoding(b"deflate").unwrap_err(), CodecError::UnsupportedEncoding);
     assert_eq!(only_zstd.decoder_for_encoding(b"gzip").unwrap_err(), CodecError::UnsupportedEncoding);
 
@@ -133,7 +133,7 @@ fn secure_decompression_allowlist_and_gzip_header_cap_alloc() {
     assert_eq!((p20.finished, &out[..p20.produced]), (true, b"m1m1".as_slice()));
 }
 
-#[cfg(feature = "std")]
+#[cfg(all(feature = "std", feature = "deflate"))]
 #[test]
 fn secure_decompression_allowlist_and_gzip_header_cap_std_readers() {
     use marbhttp_body_secure::codec::{CodecError, CompressionLevel, GzipEncoder, GzipHeaderBuilder, StreamCodec};

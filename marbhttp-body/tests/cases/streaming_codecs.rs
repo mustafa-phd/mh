@@ -616,19 +616,23 @@ mod alloc_tests {
 
 #[cfg(feature = "std")]
 mod std_tests {
-    use std::io::{Cursor, ErrorKind, Read, Write};
+    #[cfg(feature = "deflate")]
+    use std::io::Write;
+    use std::io::{Cursor, ErrorKind, Read};
 
+    #[cfg(feature = "deflate")]
     use super::codec_all;
     use crate::common::io::assert_io_err;
     use marbhttp_body::body::{Body, BodyFrame, Empty, Full};
-    use marbhttp_body::codec::{
-        BoundedDecoder, CodecError, CodecProgress, CodecReader, CodecWriter, CompressionLevel, DecompressionGuardConfig, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, StreamCodec, ZlibDecoder, ZlibEncoder,
-    };
+    #[cfg(feature = "deflate")]
+    use marbhttp_body::codec::{BoundedDecoder, CodecProgress, CodecWriter, CompressionLevel, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, StreamCodec, ZlibDecoder, ZlibEncoder};
+    use marbhttp_body::codec::{CodecError, CodecReader, DecompressionGuardConfig};
     use marbhttp_body::form::{FormConfig, FormDecoder, FormEncoder, FormReader, FormWriter};
     use marbhttp_body::ndjson::{NdjsonConfig, NdjsonDecoder, NdjsonEncoder, NdjsonFormat, NdjsonReader, NdjsonWriter};
     use marbhttp_body::sse::{SseConfig, SseEncoder, SseEvent, SseEventDecoder, SseReader};
     use marbhttp_body::{BodyConfig, BodyError, BodyStreamReader, Framing, LimitedError, ReadBody};
 
+    #[cfg(feature = "deflate")]
     fn read_to_err(mut r: impl Read) -> std::io::Error {
         let mut buf = [0u8; 16];
         loop {
@@ -773,6 +777,7 @@ mod std_tests {
         assert_eq!((br.next_record().unwrap(), br.next_record().unwrap(), br.next_record().unwrap()), (Some(b"".to_vec()), Some(b"{\"k\":1}".to_vec()), None));
     }
 
+    #[cfg(feature = "deflate")]
     #[test]
     fn codec_reader_writer_bombs_stalled_cap_multimember_and_trailing_bytes() {
         let mut out = Vec::new();
@@ -841,37 +846,40 @@ mod std_tests {
 
     #[test]
     fn streaming_error_latching_regressions() {
-        use marbhttp_body::codec::CodecBody;
         use marbhttp_body::ndjson::{NdjsonError, NdjsonReadError};
 
-        let gz_full = codec_all(GzipEncoder::new(), b"streaming latching regression payload").unwrap();
-        let gz_trunc = &gz_full[..gz_full.len() - 4];
-        let (gz_trail, mut buf) = ([gz_full.as_slice(), b"EXTRA"].concat(), [0u8; 64]);
-        for (wire, kind, expected) in [(gz_trail.as_slice(), ErrorKind::InvalidData, CodecError::InvalidData), (gz_trunc, ErrorKind::UnexpectedEof, CodecError::UnexpectedEof)] {
-            let mut cr = CodecReader::<_, _, 64>::new(Cursor::new(wire), GzipDecoder::new());
-            while let Ok(n) = cr.read(&mut buf) {
-                assert!(n > 0, "CodecReader returned clean EOF on invalid/truncated stream");
+        #[cfg(feature = "deflate")]
+        {
+            use marbhttp_body::codec::CodecBody;
+            let gz_full = codec_all(GzipEncoder::new(), b"streaming latching regression payload").unwrap();
+            let gz_trunc = &gz_full[..gz_full.len() - 4];
+            let (gz_trail, mut buf) = ([gz_full.as_slice(), b"EXTRA"].concat(), [0u8; 64]);
+            for (wire, kind, expected) in [(gz_trail.as_slice(), ErrorKind::InvalidData, CodecError::InvalidData), (gz_trunc, ErrorKind::UnexpectedEof, CodecError::UnexpectedEof)] {
+                let mut cr = CodecReader::<_, _, 64>::new(Cursor::new(wire), GzipDecoder::new());
+                while let Ok(n) = cr.read(&mut buf) {
+                    assert!(n > 0, "CodecReader returned clean EOF on invalid/truncated stream");
+                }
+                for _ in 0..3 {
+                    assert_io_err(&cr.read(&mut buf).unwrap_err(), kind, &expected);
+                }
             }
+
+            let gz_bomb = codec_all(GzipEncoder::new(), &vec![0u8; 4096]).unwrap();
+            let cfg = DecompressionGuardConfig::new().with_max_output_bytes(512).with_max_expansion_ratio(0);
+            let mut bdec = BoundedDecoder::new(GzipDecoder::new(), cfg);
+            assert!(bdec.process(&gz_bomb, &mut [0u8; 1024], true).unwrap_err() == CodecError::DecompressedTooLarge && !bdec.is_finished());
+            let mut cr_bomb = CodecReader::<_, _, 64>::new(Cursor::new(gz_bomb), BoundedDecoder::new(GzipDecoder::new(), cfg));
+            assert_io_err(&cr_bomb.read_to_end(&mut Vec::new()).unwrap_err(), ErrorKind::InvalidData, &CodecError::DecompressedTooLarge);
             for _ in 0..3 {
-                assert_io_err(&cr.read(&mut buf).unwrap_err(), kind, &expected);
+                assert_io_err(&cr_bomb.read(&mut buf).unwrap_err(), ErrorKind::InvalidData, &CodecError::DecompressedTooLarge);
             }
-        }
 
-        let gz_bomb = codec_all(GzipEncoder::new(), &vec![0u8; 4096]).unwrap();
-        let cfg = DecompressionGuardConfig::new().with_max_output_bytes(512).with_max_expansion_ratio(0);
-        let mut bdec = BoundedDecoder::new(GzipDecoder::new(), cfg);
-        assert!(bdec.process(&gz_bomb, &mut [0u8; 1024], true).unwrap_err() == CodecError::DecompressedTooLarge && !bdec.is_finished());
-        let mut cr_bomb = CodecReader::<_, _, 64>::new(Cursor::new(gz_bomb), BoundedDecoder::new(GzipDecoder::new(), cfg));
-        assert_io_err(&cr_bomb.read_to_end(&mut Vec::new()).unwrap_err(), ErrorKind::InvalidData, &CodecError::DecompressedTooLarge);
-        for _ in 0..3 {
-            assert_io_err(&cr_bomb.read(&mut buf).unwrap_err(), ErrorKind::InvalidData, &CodecError::DecompressedTooLarge);
-        }
-
-        for (wire, expected) in [([gz_full.as_slice(), &[0x99]].concat(), CodecError::InvalidData), (gz_trunc.to_vec(), CodecError::UnexpectedEof)] {
-            let mut cb = CodecBody::<_, _, 64>::new(Full::new(wire), GzipDecoder::new());
-            while let Ok(Some(BodyFrame::Data(_))) = cb.next_frame() {}
-            for _ in 0..3 {
-                assert_eq!(cb.next_frame().unwrap_err(), expected);
+            for (wire, expected) in [([gz_full.as_slice(), &[0x99]].concat(), CodecError::InvalidData), (gz_trunc.to_vec(), CodecError::UnexpectedEof)] {
+                let mut cb = CodecBody::<_, _, 64>::new(Full::new(wire), GzipDecoder::new());
+                while let Ok(Some(BodyFrame::Data(_))) = cb.next_frame() {}
+                for _ in 0..3 {
+                    assert_eq!(cb.next_frame().unwrap_err(), expected);
+                }
             }
         }
 

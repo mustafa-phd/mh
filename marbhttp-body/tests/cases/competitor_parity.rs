@@ -43,15 +43,17 @@ use crate::mp_common::driver as mp_driver;
 use marbhttp_body::codec::ContentEncodingEncoder;
 #[cfg(feature = "deflate")]
 use marbhttp_body::codec::{parse_content_encoding, CodecBody, CompressionLevel, ContentEncodingDecoder, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, StreamCodec, ZlibDecoder, ZlibEncoder};
-#[cfg(feature = "std")]
+#[cfg(all(feature = "std", feature = "deflate"))]
 use marbhttp_body::codec::{CodecReader, CodecWriter};
 #[cfg(feature = "alloc")]
 use marbhttp_body::multipart::{MultipartBody, MultipartBodyBuilder, MultipartConfig, MultipartDecoder};
 #[cfg(feature = "alloc")]
 use marbhttp_body::{Body, Full};
 #[cfg(feature = "std")]
-use std::io::{self, Cursor, Read, Write};
-#[cfg(feature = "std")]
+use std::io;
+#[cfg(all(feature = "std", feature = "deflate"))]
+use std::io::{Cursor, Read, Write};
+#[cfg(all(feature = "std", feature = "deflate"))]
 use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "deflate")]
@@ -184,10 +186,10 @@ fn content_encoding_parse_and_stacked_body_decoding() {
     assert_eq!(CodecBody::from_content_encoding_with_max_depth(Full::new(b"".to_vec()), b"deflate, gzip", 1).unwrap_err(), CodecError::EncodingDepthExceeded);
 }
 
-#[cfg(feature = "std")]
+#[cfg(all(feature = "std", feature = "deflate"))]
 #[derive(Clone, Default)]
 struct SharedBuf(Arc<Mutex<Vec<u8>>>);
-#[cfg(feature = "std")]
+#[cfg(all(feature = "std", feature = "deflate"))]
 impl Write for SharedBuf {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.0.lock().unwrap().extend_from_slice(buf);
@@ -198,7 +200,7 @@ impl Write for SharedBuf {
     }
 }
 
-#[cfg(feature = "std")]
+#[cfg(all(feature = "std", feature = "deflate"))]
 fn verify_codec_writer_flush<E: StreamCodec, D: StreamCodec>(enc: E, mut dec: D) {
     let shared = SharedBuf::default();
     let mut w = CodecWriter::<_, _, 8192>::new(shared.clone(), enc);
@@ -217,7 +219,7 @@ fn verify_codec_writer_flush<E: StreamCodec, D: StreamCodec>(enc: E, mut dec: D)
     assert!(fin3 && out3.is_empty());
 }
 
-#[cfg(feature = "std")]
+#[cfg(all(feature = "std", feature = "deflate"))]
 #[test]
 fn codec_writer_flush_emits_immediately_decompressible_chunks() {
     verify_codec_writer_flush(DeflateEncoder::new(), DeflateDecoder::new());
@@ -233,7 +235,7 @@ fn multipart_body_boxed_sends_across_threads() {
     assert!(wire.windows(12).any(|w| w == b"X-Thread: ok"));
 }
 
-#[cfg(feature = "std")]
+#[cfg(all(feature = "std", feature = "deflate"))]
 #[test]
 fn codec_reader_from_content_encoding_stacked() {
     let plain = b"CodecReader stacked decompression check! ".repeat(50);
@@ -302,7 +304,7 @@ fn content_encoding_encoder_and_codec_body_encode() {
     assert_eq!(CodecBody::encode_from_token_with_level(Full::new(b"".to_vec()), b"lz4", CompressionLevel::Fast).unwrap_err(), CodecError::UnsupportedEncoding);
 }
 
-#[cfg(feature = "std")]
+#[cfg(all(feature = "std", feature = "deflate", feature = "brotli", feature = "zstd"))]
 #[test]
 fn codec_writer_and_reader_dynamic_content_encoding() {
     let plain = b"Dynamic CodecWriter & CodecReader round-trip payload! ".repeat(40);
@@ -342,7 +344,7 @@ fn codec_writer_and_reader_dynamic_content_encoding() {
     assert_eq!(CodecReader::<Cursor<&[u8]>, ContentEncodingEncoder>::encode_from_token(Cursor::new(b"".as_slice()), b"lz4").unwrap_err(), CodecError::UnsupportedEncoding);
 }
 
-#[cfg(feature = "std")]
+#[cfg(all(feature = "std", feature = "deflate"))]
 #[test]
 fn content_encoding_decoder_single_and_stacked_read_to_end_and_reset() {
     let encode_with = |enc: ContentEncoding, data: &[u8]| {

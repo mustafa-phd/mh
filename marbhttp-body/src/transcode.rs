@@ -285,7 +285,7 @@ fn to_hs_policy(policy: &TranscodePolicy, origin: Option<ContentEncoding>) -> ma
     let mut i = 0;
     while i < 5 {
         let enc = policy.preference[i];
-        if policy.allowed_client.allows(enc) {
+        if policy.allowed_client.allows(enc) && enc.is_supported() {
             pref[count] = to_hs_encoding(enc);
             count += 1;
         }
@@ -327,25 +327,25 @@ fn map_hs_plan(origin_override: Option<ContentEncoding>, has_explicit_etag: bool
                 return Err(CE::UnsupportedEncoding);
             }
             let to = from_hs_encoding_with_dict(to, allow_dict).ok_or(CE::UnsupportedEncoding)?;
-            if !policy.allowed_client.allows(to) {
+            if !policy.allowed_client.allows(to) || !to.is_supported() {
                 return Err(CE::UnsupportedEncoding);
             }
             (ContentEncoding::Identity, to, TranscodeAction::Encode(to), None)
         }
         HsAction::Decode(from) => {
             let orig = origin_override.or_else(|| from_hs_encoding_with_dict(from, allow_dict)).ok_or(CE::UnsupportedEncoding)?;
-            if !policy.allowed_origin.allows(orig) || !policy.allowed_client.allows(ContentEncoding::Identity) {
+            if !policy.allowed_origin.allows(orig) || !orig.is_supported() || !policy.allowed_client.allows(ContentEncoding::Identity) {
                 return Err(CE::UnsupportedEncoding);
             }
             (orig, ContentEncoding::Identity, TranscodeAction::Decode(orig), None)
         }
         HsAction::Transcode { from, to } => {
             let orig = origin_override.or_else(|| from_hs_encoding_with_dict(from, allow_dict)).ok_or(CE::UnsupportedEncoding)?;
-            if !policy.allowed_origin.allows(orig) {
+            if !policy.allowed_origin.allows(orig) || !orig.is_supported() {
                 return Err(CE::UnsupportedEncoding);
             }
             let to = from_hs_encoding_with_dict(to, allow_dict).ok_or(CE::UnsupportedEncoding)?;
-            if !policy.allowed_client.allows(to) {
+            if !policy.allowed_client.allows(to) || !to.is_supported() {
                 return Err(CE::UnsupportedEncoding);
             }
             (orig, to, TranscodeAction::Transcode { from: orig, to }, None)
@@ -372,8 +372,8 @@ fn map_hs_plan(origin_override: Option<ContentEncoding>, has_explicit_etag: bool
     })
 }
 
-fn negotiate_stacked_override(raw_ce: Option<&[u8]>, accept_encoding: Option<&[u8]>, etag: Option<&[u8]>, has_integrity_digest: bool, has_avail_dict: bool, policy: &TranscodePolicy) -> Result<TranscodeDecision, CE> {
-    let raw = raw_ce.ok_or(CE::UnsupportedEncoding)?;
+#[inline]
+pub(crate) fn parse_outermost_encoding(raw: &[u8], allowed: AllowedEncodings, require_supported: bool) -> Result<Option<ContentEncoding>, CE> {
     let mut outer = None;
     for part in raw.split(|&b| b == b',') {
         let tok = marbhttp_header_secure::trim_ows(part);
@@ -382,13 +382,34 @@ fn negotiate_stacked_override(raw_ce: Option<&[u8]>, accept_encoding: Option<&[u
         }
         let enc = ContentEncoding::from_token(tok)?;
         if enc != ContentEncoding::Identity {
-            if !policy.allowed_origin.allows(enc) {
+            if !allowed.allows(enc) || (require_supported && !enc.is_supported()) {
                 return Err(CE::UnsupportedEncoding);
             }
             outer = Some(enc);
         }
     }
-    let orig = outer.ok_or(CE::UnsupportedEncoding)?;
+    Ok(outer)
+}
+
+#[inline]
+const fn guarded_pass_through(orig: ContentEncoding, reason: TranscodeGuardReason) -> TranscodeDecision {
+    TranscodeDecision {
+        plan: TranscodePlan {
+            origin: orig,
+            target: orig,
+            action: TranscodeAction::PassThrough(orig),
+            headers: HeaderUpdates { content_encoding: None, add_vary_accept_encoding: false, remove_content_length: false, weaken_etag: false },
+        },
+        guard_reason: Some(reason),
+        strip_integrity_digests: false,
+        remove_accept_ranges: false,
+        add_vary_available_dictionary: false,
+    }
+}
+
+fn negotiate_stacked_override(raw_ce: Option<&[u8]>, accept_encoding: Option<&[u8]>, etag: Option<&[u8]>, has_integrity_digest: bool, has_avail_dict: bool, policy: &TranscodePolicy) -> Result<TranscodeDecision, CE> {
+    let raw = raw_ce.ok_or(CE::UnsupportedEncoding)?;
+    let orig = parse_outermost_encoding(raw, policy.allowed_origin, true)?.ok_or(CE::UnsupportedEncoding)?;
     let has_strong_etag = match etag {
         Some(raw_etag) => !marbhttp_header_secure::cond::parse_etag(raw_etag).map_err(|_| CE::InvalidData)?.weak,
         None => false,
@@ -397,34 +418,12 @@ fn negotiate_stacked_override(raw_ce: Option<&[u8]>, accept_encoding: Option<&[u
         Some(hdr) => AcceptEncoding::parse(hdr)?,
         None => AcceptEncoding::identity_only(),
     };
-    let target = accept.select(&policy.preference, policy.allowed_client).ok_or(CE::UnsupportedEncoding)?;
+    let target = accept.select(&policy.preference, policy.allowed_client.intersect(AllowedEncodings::supported())).ok_or(CE::UnsupportedEncoding)?;
     if has_strong_etag && !policy.allow_weaken_strong_etag {
-        return Ok(TranscodeDecision {
-            plan: TranscodePlan {
-                origin: orig,
-                target: orig,
-                action: TranscodeAction::PassThrough(orig),
-                headers: HeaderUpdates { content_encoding: None, add_vary_accept_encoding: false, remove_content_length: false, weaken_etag: false },
-            },
-            guard_reason: Some(TranscodeGuardReason::StrongETagPreserved),
-            strip_integrity_digests: false,
-            remove_accept_ranges: false,
-            add_vary_available_dictionary: false,
-        });
+        return Ok(guarded_pass_through(orig, TranscodeGuardReason::StrongETagPreserved));
     }
     if has_integrity_digest && !policy.allow_strip_integrity_digests {
-        return Ok(TranscodeDecision {
-            plan: TranscodePlan {
-                origin: orig,
-                target: orig,
-                action: TranscodeAction::PassThrough(orig),
-                headers: HeaderUpdates { content_encoding: None, add_vary_accept_encoding: false, remove_content_length: false, weaken_etag: false },
-            },
-            guard_reason: Some(TranscodeGuardReason::IntegrityDigestProtected),
-            strip_integrity_digests: false,
-            remove_accept_ranges: false,
-            add_vary_available_dictionary: false,
-        });
+        return Ok(guarded_pass_through(orig, TranscodeGuardReason::IntegrityDigestProtected));
     }
     let action = if target == ContentEncoding::Identity { TranscodeAction::Decode(orig) } else { TranscodeAction::Transcode { from: orig, to: target } };
     Ok(TranscodeDecision {
@@ -507,6 +506,8 @@ pub fn negotiate_transcoding_headers(
 /// digests), prefer [`negotiate_transcoding_request`] or `negotiate_transcoding_headers`.
 ///
 /// ```rust
+/// # #[cfg(all(feature = "deflate", feature = "zstd"))]
+/// # {
 /// use marbhttp_body::codec::{ContentEncoding, TranscodeAction, TranscodePolicy, negotiate_transcoding};
 ///
 /// let policy = TranscodePolicy::new();
@@ -517,6 +518,7 @@ pub fn negotiate_transcoding_headers(
 /// assert!(plan.headers.add_vary_accept_encoding);
 /// assert!(plan.headers.remove_content_length);
 /// assert!(plan.headers.weaken_etag);
+/// # }
 /// ```
 pub fn negotiate_transcoding(origin: ContentEncoding, accept_encoding: Option<&[u8]>, content_type: Option<&[u8]>, content_length: Option<u64>, policy: &TranscodePolicy) -> Result<TranscodePlan, CE> {
     if !policy.allowed_origin.allows(origin) {
@@ -676,10 +678,17 @@ mod alloc_transcode {
         pub fn from_plan_with_guard(plan: &TranscodePlan, level: CompressionLevel, guard: DecompressionGuardConfig) -> Result<Self, CE> {
             match plan.action {
                 TranscodeAction::PassThrough(_) => Ok(Self { origin: plan.origin, target: plan.target, mode: TranscoderMode::PassThrough(IdentityCodec::new()) }),
-                TranscodeAction::Encode(to) => Ok(Self { origin: plan.origin, target: plan.target, mode: TranscoderMode::Encode(ContentEncodingEncoder::with_level(to, level)) }),
-                TranscodeAction::Decode(from) | TranscodeAction::Transcode { from, .. } => {
-                    let dec = ContentEncodingDecoder::from_encoding(from);
-                    Ok(Self::from_guarded_decoder(from, BoundedDecoder::new(dec, guard), plan.target, level))
+                TranscodeAction::Encode(to) => Ok(Self { origin: plan.origin, target: plan.target, mode: TranscoderMode::Encode(ContentEncodingEncoder::try_with_level(to, level)?) }),
+                TranscodeAction::Decode(from) => {
+                    let dec = ContentEncodingDecoder::try_from_encoding(from)?;
+                    Ok(Self::from_guarded_decoder(from, BoundedDecoder::new(dec, guard), ContentEncoding::Identity, level))
+                }
+                TranscodeAction::Transcode { from, to } => {
+                    if !to.is_supported() {
+                        return Err(CE::UnsupportedEncoding);
+                    }
+                    let dec = ContentEncodingDecoder::try_from_encoding(from)?;
+                    Ok(Self::from_guarded_decoder(from, BoundedDecoder::new(dec, guard), to, level))
                 }
             }
         }
@@ -723,19 +732,12 @@ mod alloc_transcode {
         /// Builds a [`ContentTranscoder`] decoding a single or stacked `Content-Encoding` header (e.g. `b"gzip, br"`)
         /// into `to` with decompression-bomb protection (`guard`).
         pub fn from_header_with_guard(content_encoding: &[u8], to: ContentEncoding, level: CompressionLevel, guard: DecompressionGuardConfig) -> Result<Self, CE> {
-            let mut outer = ContentEncoding::Identity;
-            for part in content_encoding.split(|&b| b == b',') {
-                let tok = marbhttp_header_secure::trim_ows(part);
-                if !tok.is_empty() {
-                    let enc = ContentEncoding::from_token(tok)?;
-                    if enc != ContentEncoding::Identity {
-                        outer = enc;
-                    }
-                }
+            if !to.is_supported() {
+                return Err(CE::UnsupportedEncoding);
             }
-            if outer == ContentEncoding::Identity {
+            let Some(outer) = parse_outermost_encoding(content_encoding, AllowedEncodings::all(), true)? else {
                 return Self::from_encodings_with_guard(ContentEncoding::Identity, to, level, guard);
-            }
+            };
             let dec = ContentEncodingDecoder::from_header_guarded(content_encoding, crate::codec::DEFAULT_MAX_ENCODING_DEPTH, guard)?;
             Ok(Self::from_guarded_decoder(outer, BoundedDecoder::new(dec, guard), to, level))
         }

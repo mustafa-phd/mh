@@ -75,9 +75,18 @@ fn secure_transcode_config_negotiate_request_and_headers_enforces_allowlist_and_
 
     let cfg = SecureTranscodeConfig::new();
     let req = TranscodeRequest::new().with_status_code(200).with_accept_encoding(b"zstd").with_content_encoding(b"gzip").with_content_type(b"application/json").with_content_length(4096);
-    let dec = cfg.negotiate_request(&req).unwrap();
-    assert_eq!(dec.plan.action, TranscodeAction::Transcode { from: ContentEncoding::Gzip, to: ContentEncoding::Zstd });
-    assert_eq!(dec.guard_reason, None);
+    let dec_res = cfg.negotiate_request(&req);
+    if cfg!(all(feature = "deflate", feature = "zstd")) {
+        let dec = dec_res.unwrap();
+        assert_eq!(dec.plan.action, TranscodeAction::Transcode { from: ContentEncoding::Gzip, to: ContentEncoding::Zstd });
+        assert_eq!(dec.guard_reason, None);
+    } else if cfg!(feature = "deflate") {
+        let dec = dec_res.unwrap();
+        assert_eq!(dec.plan.action, TranscodeAction::Decode(ContentEncoding::Gzip));
+        assert_eq!(dec.guard_reason, None);
+    } else {
+        assert_eq!(dec_res, Err(CodecError::UnsupportedEncoding));
+    }
 
     // Allowlist rejection on negotiate_request
     let no_gz = SecureTranscodeConfig::new().with_decompression(SecureDecompressionConfig::new().with_allowed_encodings(AllowedEncodings::all().with_gzip(false)));
@@ -97,8 +106,14 @@ fn secure_transcode_config_negotiate_request_and_headers_enforces_allowlist_and_
     resp_hdrs.insert(KnownHeader::ContentType, b"application/json").unwrap();
     resp_hdrs.insert(KnownHeader::ContentLength, b"4096").unwrap();
 
-    let hdec = cfg.negotiate_headers(Some(200), Some(&req_hdrs), &resp_hdrs).unwrap();
-    assert_eq!(hdec.plan.action, TranscodeAction::Transcode { from: ContentEncoding::Gzip, to: ContentEncoding::Zstd });
+    let hdec_res = cfg.negotiate_headers(Some(200), Some(&req_hdrs), &resp_hdrs);
+    if cfg!(all(feature = "deflate", feature = "zstd")) {
+        assert_eq!(hdec_res.unwrap().plan.action, TranscodeAction::Transcode { from: ContentEncoding::Gzip, to: ContentEncoding::Zstd });
+    } else if cfg!(feature = "deflate") {
+        assert_eq!(hdec_res.unwrap().plan.action, TranscodeAction::Decode(ContentEncoding::Gzip));
+    } else {
+        assert_eq!(hdec_res, Err(CodecError::UnsupportedEncoding));
+    }
     assert_eq!(no_gz.negotiate_headers(Some(200), Some(&req_hdrs), &resp_hdrs), Err(CodecError::UnsupportedEncoding));
 
     resp_hdrs.insert(KnownHeader::CacheControl, b"no-transform").unwrap();
@@ -228,4 +243,43 @@ fn secure_transcode_rfc9842_dictionary_and_stacked_headers() {
     zdec.reset();
     let sdp = zdec.process(&z_wire[..sn], &mut out, true).unwrap();
     assert!(sdp.finished && &out[..sdp.produced] == payload.as_slice());
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn secure_transcode_disabled_codec_negotiation_and_std_without_codecs() {
+    use marbhttp_body_secure::codec::{CodecError, CompressionLevel, ContentEncoding};
+    use marbhttp_body_secure::{SecureDecompressionConfig, SecureTranscodeConfig, TranscodePolicy, TranscodeRequest};
+
+    let tcfg = SecureTranscodeConfig::new().with_policy(TranscodePolicy::new().with_min_compress_bytes(0));
+    let plan = tcfg.negotiate(ContentEncoding::Identity, Some(b"zstd, br, gzip, identity"), Some(b"application/json"), Some(2048)).unwrap();
+    assert!(plan.target.is_supported());
+    assert!(tcfg.transcoder_for_plan(&plan, CompressionLevel::Fast).is_ok());
+
+    let req = TranscodeRequest::new().with_status_code(200).with_accept_encoding(b"zstd, br, gzip, identity").with_content_type(b"application/json").with_content_length(2048);
+    let dec = tcfg.negotiate_request(&req).unwrap();
+    assert!(dec.plan.target.is_supported());
+
+    let dcfg = SecureDecompressionConfig::new();
+    for (enc, tok) in [(ContentEncoding::Gzip, b"gzip".as_slice()), (ContentEncoding::Deflate, b"deflate"), (ContentEncoding::Br, b"br"), (ContentEncoding::Zstd, b"zstd")] {
+        if !enc.is_supported() {
+            assert_eq!(dcfg.decoder_for_encoding(tok).unwrap_err(), CodecError::UnsupportedEncoding);
+            assert_eq!(dcfg.decoder_for_typed_encoding(enc).unwrap_err(), CodecError::UnsupportedEncoding);
+            assert_eq!(tcfg.transcoder_for_header(tok, ContentEncoding::Identity, CompressionLevel::Fast).unwrap_err(), CodecError::UnsupportedEncoding);
+            assert_eq!(tcfg.transcoder_for_header(b"identity", enc, CompressionLevel::Fast).unwrap_err(), CodecError::UnsupportedEncoding);
+        }
+    }
+
+    #[cfg(feature = "std")]
+    {
+        use std::io::{Cursor, Read};
+        let mut out = Vec::new();
+        dcfg.reader_for_encoding(Cursor::new(b"secure-std-identity".as_slice()), b"identity").unwrap().read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"secure-std-identity");
+        for (enc, tok) in [(ContentEncoding::Gzip, b"gzip".as_slice()), (ContentEncoding::Br, b"br"), (ContentEncoding::Zstd, b"zstd")] {
+            if !enc.is_supported() {
+                assert_eq!(dcfg.reader_for_encoding(Cursor::new(b"".as_slice()), tok).unwrap_err(), CodecError::UnsupportedEncoding);
+            }
+        }
+    }
 }

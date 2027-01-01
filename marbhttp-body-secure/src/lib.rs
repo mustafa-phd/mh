@@ -1265,7 +1265,7 @@ impl SecureDecompressionConfig {
     pub const fn wrap<C>(self, codec: C) -> bcodec::BoundedDecoder<C> {
         bcodec::BoundedDecoder::new(codec, self.inner)
     }
-    #[cfg(feature = "std")]
+    #[cfg(all(feature = "std", any(feature = "deflate", feature = "brotli", feature = "zstd")))]
     #[inline(always)]
     fn wrap_reader<R, C>(self, reader: R, codec: C) -> bcodec::CodecReader<R, bcodec::BoundedDecoder<C>> {
         bcodec::CodecReader::new(reader, self.wrap(codec))
@@ -1391,25 +1391,22 @@ impl SecureTranscodeConfig {
     /// Builds a policy-enforced [`SecureContentTranscoder`] decoding a single or stacked `Content-Encoding` header
     /// (e.g. `b"gzip, br"`) into `to`, enforcing all [`SecureDecompressionConfig`] limits and `self.policy.allowed_client`.
     pub fn transcoder_for_header(&self, content_encoding: &[u8], to: bcodec::ContentEncoding, level: bcodec::CompressionLevel) -> Result<SecureContentTranscoder, bcodec::CodecError> {
-        bail_if!(!self.policy.allowed_client.allows(to), bcodec::CodecError::UnsupportedEncoding);
+        bail_if!(!self.policy.allowed_client.allows(to) || !to.is_supported(), bcodec::CodecError::UnsupportedEncoding);
         let dec = self.decompression.decoder_for_encoding(content_encoding)?;
-        let mut outer = bcodec::ContentEncoding::Identity;
-        for part in content_encoding.split(|&b| b == b',') {
-            let tok = trim_ows(part);
-            if !tok.is_empty() {
-                let enc = bcodec::ContentEncoding::from_token(tok)?;
-                if enc != bcodec::ContentEncoding::Identity {
-                    outer = enc;
-                }
-            }
-        }
+        let outer = content_encoding.split(|&b| b == b',').map(trim_ows).filter(|t| !t.is_empty()).try_fold(bcodec::ContentEncoding::Identity, |acc, tok| {
+            let enc = bcodec::ContentEncoding::from_token(tok)?;
+            Ok::<_, bcodec::CodecError>(if enc != bcodec::ContentEncoding::Identity { enc } else { acc })
+        })?;
         Ok(SecureContentTranscoder { inner: ContentTranscoder::from_guarded_decoder(outer, dec, to, level) })
     }
     #[cfg(all(feature = "alloc", feature = "brotli"))]
     /// Builds a policy-enforced [`SecureContentTranscoder`] decoding an RFC 9842 `dcb` stream with `dict` into `to`,
     /// enforcing `self.policy.allow_dictionary_transcode`, `self.decompression.allowed_encodings`, `max_brotli_window_bytes`, and decompression-bomb limits.
     pub fn transcoder_for_dcb(&self, dict: bcodec::BrotliSharedDictionary, to: bcodec::ContentEncoding, level: bcodec::CompressionLevel) -> Result<SecureContentTranscoder, bcodec::CodecError> {
-        bail_if!(!self.policy.allow_dictionary_transcode || !self.decompression.allowed_encodings.allows(bcodec::ContentEncoding::Br) || !self.policy.allowed_client.allows(to), bcodec::CodecError::UnsupportedEncoding);
+        bail_if!(
+            !self.policy.allow_dictionary_transcode || !self.decompression.allowed_encodings.allows(bcodec::ContentEncoding::Br) || !self.policy.allowed_client.allows(to) || !to.is_supported(),
+            bcodec::CodecError::UnsupportedEncoding
+        );
         let dec = self.decompression.wrap(bcodec::DcbDecoder::with_decoder(dict, bcodec::BrotliDecoder::with_max_window_bytes(self.decompression.max_brotli_window_bytes)));
         Ok(SecureContentTranscoder { inner: ContentTranscoder::from_dcb_decoder(dec, to, level) })
     }
@@ -1417,7 +1414,10 @@ impl SecureTranscodeConfig {
     /// Builds a policy-enforced [`SecureContentTranscoder`] decoding an RFC 9842 `dcz` stream with `dict_bytes` into `to`,
     /// enforcing `self.policy.allow_dictionary_transcode`, `self.decompression.allowed_encodings`, `max_zstd_window_bytes`, and decompression-bomb limits.
     pub fn transcoder_for_dcz(&self, dict_bytes: &[u8], to: bcodec::ContentEncoding, level: bcodec::CompressionLevel) -> Result<SecureContentTranscoder, bcodec::CodecError> {
-        bail_if!(!self.policy.allow_dictionary_transcode || !self.decompression.allowed_encodings.allows(bcodec::ContentEncoding::Zstd) || !self.policy.allowed_client.allows(to), bcodec::CodecError::UnsupportedEncoding);
+        bail_if!(
+            !self.policy.allow_dictionary_transcode || !self.decompression.allowed_encodings.allows(bcodec::ContentEncoding::Zstd) || !self.policy.allowed_client.allows(to) || !to.is_supported(),
+            bcodec::CodecError::UnsupportedEncoding
+        );
         let dict = bcodec::ZstdDecoderDictionary::new(dict_bytes)?;
         let sha = Sha256::digest(dict_bytes);
         let dec = self.decompression.wrap(bcodec::DczDecoder::from_dictionary_and_sha256(dict, sha, self.decompression.max_zstd_window_bytes));
@@ -1461,6 +1461,7 @@ impl SecureContentTranscoder {
                     TranscodeAction::Transcode { to, .. } => to,
                     _ => bcodec::ContentEncoding::Identity,
                 };
+                bail_if!(!to.is_supported(), bcodec::CodecError::UnsupportedEncoding);
                 let dec = config.decompression.decoder_for_typed_encoding(from)?;
                 ContentTranscoder::from_guarded_decoder(from, dec, to, level)
             }

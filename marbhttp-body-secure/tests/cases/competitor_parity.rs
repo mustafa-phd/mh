@@ -8,11 +8,11 @@ extern crate alloc;
 
 #[cfg(feature = "std")]
 use crate::clock;
-#[cfg(feature = "std")]
+#[cfg(all(feature = "std", feature = "deflate"))]
 use marbhttp_body_secure::codec::{CodecError, GzipEncoder, ZlibEncoder};
 #[cfg(feature = "alloc")]
 use marbhttp_body_secure::multipart::{MultipartBody, MultipartBodyBuilder, MultipartError, SecureMultipartBodyBuilder, SecureMultipartConfig};
-#[cfg(feature = "std")]
+#[cfg(all(feature = "std", feature = "deflate"))]
 use marbhttp_body_secure::SecureDecompressionConfig;
 #[cfg(feature = "alloc")]
 use marbhttp_body_secure::{Body, Full};
@@ -29,7 +29,7 @@ use {
 #[cfg(feature = "alloc")]
 use crate::common::codec::assert_send;
 
-#[cfg(feature = "std")]
+#[cfg(all(feature = "std", feature = "deflate"))]
 fn compress_deflate_gzip(data: &[u8]) -> alloc::vec::Vec<u8> {
     crate::common::codec::codec_all(GzipEncoder::new(), &crate::common::codec::codec_all(ZlibEncoder::new(), data).unwrap()).unwrap()
 }
@@ -155,7 +155,7 @@ fn secure_multipart_body_builder_synthesized_header_budgets() {
     }
 }
 
-#[cfg(feature = "std")]
+#[cfg(all(feature = "std", feature = "deflate"))]
 #[test]
 fn secure_decompression_stacked_encoding_and_bomb_rejection() {
     let cfg = SecureDecompressionConfig::new();
@@ -244,7 +244,7 @@ fn timeout_reader_idle_total_throughput_wouldblock_and_disabled() {
     assert_eq!((out6.as_slice(), clock6.reads.get(), r6.guard().bytes_received()), (b"fast".as_slice(), 0, 4));
 }
 
-#[cfg(feature = "std")]
+#[cfg(all(feature = "std", feature = "deflate"))]
 #[test]
 fn secure_decompression_reader_for_encoding_and_stacked_bomb() {
     let plain = b"Secure reader stacked encoding payload! ".repeat(40);

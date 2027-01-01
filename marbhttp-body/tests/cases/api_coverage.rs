@@ -206,7 +206,14 @@ fn no_std_form_sse_ndjson_multipart_and_transcode_accessors() {
         .with_skip_incompressible_types(false)
         .with_preference(pref);
     let plan = negotiate_transcoding(ContentEncoding::Identity, Some(b"zstd, gzip"), Some(b"image/png"), Some(128), &policy).unwrap();
-    assert_eq!(plan.target, ContentEncoding::Zstd);
+    let expected = if cfg!(feature = "zstd") {
+        ContentEncoding::Zstd
+    } else if cfg!(feature = "deflate") {
+        ContentEncoding::Gzip
+    } else {
+        ContentEncoding::Identity
+    };
+    assert_eq!(plan.target, expected);
 
     #[cfg(feature = "alloc")]
     {
@@ -612,26 +619,32 @@ mod alloc_coverage {
 
 #[cfg(feature = "std")]
 mod std_coverage {
-    use std::io::{Cursor, Read, Write};
+    use std::io::Write;
+    #[cfg(feature = "deflate")]
+    use std::io::{Cursor, Read};
 
+    #[cfg(feature = "deflate")]
     use marbhttp_body::codec::{CodecReader, CodecWriter, CompressionLevel, GzipDecoder, GzipEncoder, StreamCodec};
     use marbhttp_body::multipart::{MultipartBodyBuilder, MultipartConfig, MultipartEncoder};
     use marbhttp_body::ndjson::{NdjsonConfig, NdjsonEncoder, NdjsonWriter};
 
     #[test]
     fn std_codec_reader_writer_multipart_random_and_ndjson_writer() {
-        let mut w: CodecWriter<_, _, 1024> = CodecWriter::new(Vec::new(), GzipEncoder::with_level(CompressionLevel::Fast));
-        assert!(!w.codec().is_finished());
-        assert!(!w.codec_mut().is_finished());
-        w.write_all(b"std-codec-reader-writer-roundtrip").unwrap();
-        let compressed = w.finish().unwrap();
+        #[cfg(feature = "deflate")]
+        {
+            let mut w: CodecWriter<_, _, 1024> = CodecWriter::new(Vec::new(), GzipEncoder::with_level(CompressionLevel::Fast));
+            assert!(!w.codec().is_finished());
+            assert!(!w.codec_mut().is_finished());
+            w.write_all(b"std-codec-reader-writer-roundtrip").unwrap();
+            let compressed = w.finish().unwrap();
 
-        let mut r: CodecReader<_, _, 1024> = CodecReader::new(Cursor::new(compressed), GzipDecoder::new());
-        assert!(!r.codec().is_finished());
-        assert!(!r.codec_mut().is_finished());
-        let mut out = Vec::new();
-        r.read_to_end(&mut out).unwrap();
-        assert_eq!(out, b"std-codec-reader-writer-roundtrip");
+            let mut r: CodecReader<_, _, 1024> = CodecReader::new(Cursor::new(compressed), GzipDecoder::new());
+            assert!(!r.codec().is_finished());
+            assert!(!r.codec_mut().is_finished());
+            let mut out = Vec::new();
+            r.read_to_end(&mut out).unwrap();
+            assert_eq!(out, b"std-codec-reader-writer-roundtrip");
+        }
 
         let cfg = MultipartConfig::new().with_max_parts(6);
         let menc = MultipartEncoder::with_random_boundary_and_policy(cfg);
@@ -872,13 +885,18 @@ fn disabled_deflate_codec_guards_return_unsupported_encoding() {
 
     let mut out = [0u8; 32];
     for (hdr, enc) in [(b"gzip".as_slice(), ContentEncoding::Gzip), (b"deflate".as_slice(), ContentEncoding::Deflate)] {
-        let mut dec = ContentEncodingDecoder::from_header(hdr).unwrap();
-        assert!(!dec.is_finished());
-        assert_eq!(dec.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
-        dec.reset();
-        assert_eq!(dec.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
+        assert!(!enc.is_supported());
+        assert_eq!(ContentEncodingDecoder::from_header(hdr).unwrap_err(), CodecError::UnsupportedEncoding);
+        assert_eq!(ContentEncodingDecoder::try_from_encoding(enc).unwrap_err(), CodecError::UnsupportedEncoding);
+        assert_eq!(ContentEncodingEncoder::from_token(hdr).unwrap_err(), CodecError::UnsupportedEncoding);
+        assert_eq!(ContentEncodingEncoder::try_new(enc).unwrap_err(), CodecError::UnsupportedEncoding);
+        assert_eq!(ContentTranscoder::from_encodings(ContentEncoding::Identity, enc, CompressionLevel::Fast).unwrap_err(), CodecError::UnsupportedEncoding);
+        assert_eq!(ContentTranscoder::from_encodings(enc, ContentEncoding::Identity, CompressionLevel::Fast).unwrap_err(), CodecError::UnsupportedEncoding);
 
         let mut dec_t = ContentEncodingDecoder::from_encoding(enc);
+        assert!(!dec_t.is_finished());
+        assert_eq!(dec_t.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
+        dec_t.reset();
         assert_eq!(dec_t.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
 
         let mut enc_c = ContentEncodingEncoder::new(enc);
@@ -886,12 +904,6 @@ fn disabled_deflate_codec_guards_return_unsupported_encoding() {
         assert_eq!(enc_c.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
         enc_c.reset();
         assert_eq!(enc_c.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
-
-        let mut tc_enc = ContentTranscoder::from_encodings(ContentEncoding::Identity, enc, CompressionLevel::Fast).unwrap();
-        assert_eq!(tc_enc.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
-
-        let mut tc_dec = ContentTranscoder::from_encodings(enc, ContentEncoding::Identity, CompressionLevel::Fast).unwrap();
-        assert_eq!(tc_dec.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
     }
 }
 
@@ -901,24 +913,23 @@ fn disabled_brotli_codec_guards_return_unsupported_encoding() {
     use marbhttp_body::codec::{CodecError, CompressionLevel, ContentEncoding, ContentEncodingDecoder, ContentEncodingEncoder, ContentTranscoder, StreamCodec};
 
     let mut out = [0u8; 32];
-    let mut dec = ContentEncodingDecoder::from_header(b"br").unwrap();
-    assert!(!dec.is_finished());
-    assert_eq!(dec.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
-    dec.reset();
-    assert_eq!(dec.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
+    assert!(!ContentEncoding::Br.is_supported());
+    assert_eq!(ContentEncodingDecoder::from_header(b"br").unwrap_err(), CodecError::UnsupportedEncoding);
+    assert_eq!(ContentEncodingDecoder::try_from_encoding(ContentEncoding::Br).unwrap_err(), CodecError::UnsupportedEncoding);
+    assert_eq!(ContentEncodingEncoder::from_token(b"br").unwrap_err(), CodecError::UnsupportedEncoding);
+    assert_eq!(ContentEncodingEncoder::try_new(ContentEncoding::Br).unwrap_err(), CodecError::UnsupportedEncoding);
+    assert_eq!(ContentTranscoder::from_encodings(ContentEncoding::Identity, ContentEncoding::Br, CompressionLevel::Fast).unwrap_err(), CodecError::UnsupportedEncoding);
+    assert_eq!(ContentTranscoder::from_encodings(ContentEncoding::Br, ContentEncoding::Identity, CompressionLevel::Fast).unwrap_err(), CodecError::UnsupportedEncoding);
 
     let mut dec_t = ContentEncodingDecoder::from_encoding(ContentEncoding::Br);
+    assert!(!dec_t.is_finished());
+    assert_eq!(dec_t.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
+    dec_t.reset();
     assert_eq!(dec_t.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
 
     let mut enc_c = ContentEncodingEncoder::new(ContentEncoding::Br);
     assert!(!enc_c.is_finished());
     assert_eq!(enc_c.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
-
-    let mut tc_enc = ContentTranscoder::from_encodings(ContentEncoding::Identity, ContentEncoding::Br, CompressionLevel::Fast).unwrap();
-    assert_eq!(tc_enc.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
-
-    let mut tc_dec = ContentTranscoder::from_encodings(ContentEncoding::Br, ContentEncoding::Identity, CompressionLevel::Fast).unwrap();
-    assert_eq!(tc_dec.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
 }
 
 #[cfg(all(feature = "alloc", not(feature = "zstd")))]
@@ -927,22 +938,21 @@ fn disabled_zstd_codec_guards_return_unsupported_encoding() {
     use marbhttp_body::codec::{CodecError, CompressionLevel, ContentEncoding, ContentEncodingDecoder, ContentEncodingEncoder, ContentTranscoder, StreamCodec};
 
     let mut out = [0u8; 32];
-    let mut dec = ContentEncodingDecoder::from_header(b"zstd").unwrap();
-    assert!(!dec.is_finished());
-    assert_eq!(dec.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
-    dec.reset();
-    assert_eq!(dec.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
+    assert!(!ContentEncoding::Zstd.is_supported());
+    assert_eq!(ContentEncodingDecoder::from_header(b"zstd").unwrap_err(), CodecError::UnsupportedEncoding);
+    assert_eq!(ContentEncodingDecoder::try_from_encoding(ContentEncoding::Zstd).unwrap_err(), CodecError::UnsupportedEncoding);
+    assert_eq!(ContentEncodingEncoder::from_token(b"zstd").unwrap_err(), CodecError::UnsupportedEncoding);
+    assert_eq!(ContentEncodingEncoder::try_new(ContentEncoding::Zstd).unwrap_err(), CodecError::UnsupportedEncoding);
+    assert_eq!(ContentTranscoder::from_encodings(ContentEncoding::Identity, ContentEncoding::Zstd, CompressionLevel::Fast).unwrap_err(), CodecError::UnsupportedEncoding);
+    assert_eq!(ContentTranscoder::from_encodings(ContentEncoding::Zstd, ContentEncoding::Identity, CompressionLevel::Fast).unwrap_err(), CodecError::UnsupportedEncoding);
 
     let mut dec_t = ContentEncodingDecoder::from_encoding(ContentEncoding::Zstd);
+    assert!(!dec_t.is_finished());
+    assert_eq!(dec_t.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
+    dec_t.reset();
     assert_eq!(dec_t.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
 
     let mut enc_c = ContentEncodingEncoder::new(ContentEncoding::Zstd);
     assert!(!enc_c.is_finished());
     assert_eq!(enc_c.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
-
-    let mut tc_enc = ContentTranscoder::from_encodings(ContentEncoding::Identity, ContentEncoding::Zstd, CompressionLevel::Fast).unwrap();
-    assert_eq!(tc_enc.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
-
-    let mut tc_dec = ContentTranscoder::from_encodings(ContentEncoding::Zstd, ContentEncoding::Identity, CompressionLevel::Fast).unwrap();
-    assert_eq!(tc_dec.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
 }
