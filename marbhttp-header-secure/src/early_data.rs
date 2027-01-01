@@ -206,6 +206,7 @@ impl<'a> EarlyDataRequest<'a> {
     }
 }
 /// Configurable RFC 8470 0-RTT replay-protection policy shared across HTTP/1.1, HTTP/2, and HTTP/3.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct EarlyDataPolicy {
     /// Permit RFC 9110 §9.2.1 safe methods (`GET`, `HEAD`, `OPTIONS`, `TRACE`) in early data.

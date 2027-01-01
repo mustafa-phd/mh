@@ -76,7 +76,7 @@ impl Clone for ExtensionsInner {
     fn clone(&self) -> Self {
         match self {
             Self::Small { entries, len, seed } => Self::Small { entries: core::array::from_fn(|i| entries[i].as_ref().map(|(tid, val)| (*tid, val.as_ref().clone_box()))), len: *len, seed: *seed },
-            Self::Map(kv) => Self::Map(KeyValTable { table: kv.table.clone(), vals: kv.vals.iter().map(|s| s.as_ref().map(|(tid, val)| (*tid, val.as_ref().clone_box()))).collect() }),
+            Self::Map(kv) => Self::Map(KeyValTable { keys: kv.keys.clone(), vals: kv.vals.iter().map(|s| s.as_ref().map(|(tid, val)| (*tid, val.as_ref().clone_box()))).collect(), len: kv.len, seed: kv.seed }),
         }
     }
 }
@@ -104,9 +104,9 @@ impl ExtensionsInner {
         for item in taken.iter_mut() {
             if let Some((tid, val)) = item.take() {
                 let h = hash_type_id(tid, actual_seed);
-                let slot = find_empty_slot::<false>(&kv.table.keys, actual_seed, h);
-                kv.table.keys[slot] = h;
-                kv.table.len += 1;
+                let slot = find_empty_slot::<false>(&kv.keys, actual_seed, h);
+                kv.keys[slot] = h;
+                kv.len += 1;
                 kv.vals[slot] = Some((tid, val));
             }
         }
@@ -118,8 +118,8 @@ impl ExtensionsInner {
         if existed {
             kv.vals[slot].replace((tid, val)).map(|(_, prev)| prev)
         } else {
-            kv.table.keys[slot] = h;
-            kv.table.len += 1;
+            kv.keys[slot] = h;
+            kv.len += 1;
             kv.vals[slot] = Some((tid, val));
             None
         }
@@ -225,8 +225,8 @@ impl ExtensionsInner {
                 } else {
                     let val = make();
                     let (_, val) = kv.vals[slot].insert((tid, val));
-                    kv.table.keys[slot] = h;
-                    kv.table.len += 1;
+                    kv.keys[slot] = h;
+                    kv.len += 1;
                     val.as_mut().as_any_mut()
                 }
             }
@@ -274,8 +274,8 @@ impl ExtensionsInner {
             }
             Self::Map(kv) => {
                 if kv.len() > 0 {
-                    kv.table.keys.fill(INTMAP_EMPTY);
-                    kv.table.len = 0;
+                    kv.keys.fill(INTMAP_EMPTY);
+                    kv.len = 0;
                     for slot in kv.vals.iter_mut() {
                         let _ = slot.take();
                     }

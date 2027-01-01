@@ -81,6 +81,7 @@ pub struct UriOrigin<'a> {
     pub port: Option<u16>,
 }
 /// Policy controlling which headers are stripped on cross-origin or scheme-downgrade redirects.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RedirectSanitizeConfig {
     /// Strip `Authorization`, `Proxy-Authorization`, `Cookie`, and `Cookie2` on cross-origin or scheme-downgrade redirects (default: `true`).

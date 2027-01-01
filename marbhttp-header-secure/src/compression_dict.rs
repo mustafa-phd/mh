@@ -309,6 +309,7 @@ pub const DEFAULT_MAX_PATTERN_LEN: usize = 2048;
 ///     Some(b"style"),
 /// ));
 /// ```
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DictionaryMatchPolicy {
     /// Require the dictionary URI and request URI to share the same origin (RFC 9842 §2.1.1).

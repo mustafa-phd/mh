@@ -173,7 +173,7 @@ fn insert_custom_key(custom: &mut KeyValTable<(u32, u32)>, name: &[u8], entries:
     let h = hash_name_ci(name, custom.ensure_seed());
     let (slot, ex) = custom.probe_or_grow_fill(h, (SLOT_NONE, SLOT_NONE), |c| eq_ascii_ci_fast(entries[c.0 as usize].name.as_slice(buf), name));
     if !ex {
-        (custom.table.keys[slot], custom.table.len) = (h, custom.table.len + 1);
+        (custom.keys[slot], custom.len) = (h, custom.len + 1);
     }
     (slot, ex)
 }
@@ -446,8 +446,8 @@ impl HeaderMap {
             k.fill((SLOT_NONE, SLOT_NONE));
         }
         if self.custom.len() > 0 {
-            self.custom.table.keys.fill(INTMAP_EMPTY);
-            self.custom.table.len = 0;
+            self.custom.keys.fill(INTMAP_EMPTY);
+            self.custom.len = 0;
         }
     }
     #[inline(always)]
@@ -835,10 +835,10 @@ impl HeaderMap {
             self.known = None;
         }
         if self.len == 0 || self.custom.len() == 0 {
-            self.custom.table.keys.clear();
+            self.custom.keys.clear();
             self.custom.vals.clear();
         }
-        self.custom.table.keys.shrink_to_fit();
+        self.custom.keys.shrink_to_fit();
         self.custom.vals.shrink_to_fit();
     }
     #[inline(always)]
@@ -1153,8 +1153,8 @@ impl HeaderMap {
             (self.known_mask, self.sec_mask) = (new_mask, new_sec);
         }
         let mut i = 0;
-        while i < self.custom.table.keys.len() && self.custom.len() > 0 {
-            if self.custom.table.keys[i] == INTMAP_EMPTY {
+        while i < self.custom.keys.len() && self.custom.len() > 0 {
+            if self.custom.keys[i] == INTMAP_EMPTY {
                 i += 1;
                 continue;
             }
@@ -1241,11 +1241,11 @@ impl HeaderMap {
         let name = key.as_bytes();
         if self.custom.len() == 0 {
             let h = if self.custom.seed() != 0 { hash_name_ci(name, self.custom.seed()) } else { 0 };
-            let slot = (!self.custom.is_unallocated()).then(|| find_empty_slot::<false>(&self.custom.table.keys, self.custom.seed(), h));
+            let slot = (!self.custom.is_unallocated()).then(|| find_empty_slot::<false>(&self.custom.keys, self.custom.seed(), h));
             return Entry::Vacant(VacantEntry { map: self, key, loc: VacantLoc::Custom(h, slot) });
         }
         let h = hash_name_ci(name, self.custom.seed());
-        match self.custom.table.probe_insert_by(h, |s| eq_ascii_ci_fast(self.entries[self.custom.vals[s].0 as usize].name.as_slice(&self.buf), name)) {
+        match self.custom.probe_insert_slot(h, |s| eq_ascii_ci_fast(self.entries[self.custom.vals[s].0 as usize].name.as_slice(&self.buf), name)) {
             Some((slot, true)) => Entry::Occupied(OccupiedEntry { map: self, loc: EntryLoc::Custom(slot) }),
             Some((slot, false)) => Entry::Vacant(VacantEntry { map: self, key, loc: VacantLoc::Custom(h, Some(slot)) }),
             None => Entry::Vacant(VacantEntry { map: self, key, loc: VacantLoc::Custom(h, None) }),
@@ -1881,18 +1881,18 @@ impl<'a, K: HeaderKey> VacantEntry<'a, K> {
                 (self.map.register_known_self(ki).0, ki as u8)
             }
             VacantLoc::Custom(h, Some(slot)) if !compacted => {
-                (self.map.custom.table.keys[slot], self.map.custom.table.len) = (h, self.map.custom.table.len + 1);
+                (self.map.custom.keys[slot], self.map.custom.len) = (h, self.map.custom.len + 1);
                 (EntryLoc::Custom(slot), KNOWN_NONE)
             }
             VacantLoc::Custom(h, _) => {
                 let h = if self.map.custom.seed() != 0 && h != 0 { h } else { hash_name_ci(raw_name, self.map.custom.ensure_seed()) };
-                let slot = if !compacted && !self.map.custom.is_unallocated() && (self.map.custom.len() + 1) * 4 <= self.map.custom.table.keys.len() * 3 {
-                    find_empty_slot::<false>(&self.map.custom.table.keys, self.map.custom.seed(), h)
+                let slot = if !compacted && !self.map.custom.is_unallocated() && (self.map.custom.len() + 1) * 4 <= self.map.custom.keys.len() * 3 {
+                    find_empty_slot::<false>(&self.map.custom.keys, self.map.custom.seed(), h)
                 } else {
                     self.map.custom.grow_fill((SLOT_NONE, SLOT_NONE));
-                    find_empty_slot::<false>(&self.map.custom.table.keys, self.map.custom.seed(), h)
+                    find_empty_slot::<false>(&self.map.custom.keys, self.map.custom.seed(), h)
                 };
-                (self.map.custom.table.keys[slot], self.map.custom.table.len) = (h, self.map.custom.table.len + 1);
+                (self.map.custom.keys[slot], self.map.custom.len) = (h, self.map.custom.len + 1);
                 (EntryLoc::Custom(slot), KNOWN_NONE)
             }
         };
@@ -2099,7 +2099,7 @@ impl PartialEq for HeaderMap {
         if self.custom.len() != 0 {
             let mut remaining = self.custom.len();
             let same_seed = self.custom.seed() == other.custom.seed();
-            for (&k, &ch) in self.custom.table.keys.iter().zip(self.custom.vals.iter()) {
+            for (&k, &ch) in self.custom.keys.iter().zip(self.custom.vals.iter()) {
                 if k == INTMAP_EMPTY {
                     continue;
                 }

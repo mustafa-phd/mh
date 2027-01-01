@@ -364,7 +364,7 @@ impl<'a> SetCookie<'a> {
         Ok(())
     }
     #[inline]
-    fn write_attrs<S: ByteSink + ?Sized>(&self, ma_slice: &[u8], s: &mut S) -> Result<(), SinkOverflow> {
+    fn write_attrs(&self, ma_slice: &[u8], s: &mut dyn ByteSink) -> Result<(), SinkOverflow> {
         s.try_extend_from_slice(self.name)?;
         s.try_push(b'=')?;
         s.try_extend_from_slice(self.value)?;
@@ -1434,8 +1434,8 @@ mod jar {
             if existed {
                 self.kv.vals[bucket] = self.kv.vals[bucket].saturating_add(1);
             } else {
-                self.kv.table.keys[bucket] = h;
-                self.kv.table.len += 1;
+                self.kv.keys[bucket] = h;
+                self.kv.len += 1;
                 self.kv.vals[bucket] = 1;
             }
         }
@@ -1704,17 +1704,17 @@ mod jar {
         fn get_or_insert_domain_bucket(&mut self, domain: &[u8]) -> usize {
             let seed = self.domains.ensure_seed();
             let h = hash_domain_ci(domain, seed);
-            let (bucket, existed) =
-                match self.domains.table.probe_insert_by(h, |b| self.domains.vals[b].slots.head().is_some_and(|head| crate::eq_ascii_ci_fast(self.slots[head as usize].domain.as_slice(&self.buf), domain))) {
-                    Some(found) => found,
-                    None => {
-                        grow_domain_table(&mut self.domains, &mut self.secure_bucket_head);
-                        (find_empty_slot::<false>(&self.domains.table.keys, self.domains.seed(), h), false)
-                    }
-                };
+            let (bucket, existed) = match self.domains.probe_insert_slot(h, |b| self.domains.vals[b].slots.head().is_some_and(|head| crate::eq_ascii_ci_fast(self.slots[head as usize].domain.as_slice(&self.buf), domain)))
+            {
+                Some(found) => found,
+                None => {
+                    grow_domain_table(&mut self.domains, &mut self.secure_bucket_head);
+                    (find_empty_slot::<false>(&self.domains.keys, self.domains.seed(), h), false)
+                }
+            };
             if !existed {
-                self.domains.table.keys[bucket] = h;
-                self.domains.table.len += 1;
+                self.domains.keys[bucket] = h;
+                self.domains.len += 1;
                 self.domains.vals[bucket] = DomainChain::EMPTY;
             }
             bucket
@@ -1752,7 +1752,7 @@ mod jar {
                 return;
             }
             if aux.secure_index.kv.seed() == 0 {
-                aux.secure_index.kv.table.seed = seed;
+                aux.secure_index.kv.seed = seed;
             }
             aux.secure_index.active = true;
             let mut cur_bucket = self.secure_bucket_head;
@@ -1778,7 +1778,7 @@ mod jar {
                 return;
             }
             if aux.key_index.kv.seed() == 0 {
-                aux.key_index.kv.table.seed = seed;
+                aux.key_index.kv.seed = seed;
             }
             let ki_seed = aux.key_index.kv.seed();
             aux.key_index.active = true;
@@ -1863,9 +1863,8 @@ mod jar {
         #[inline]
         fn delete_empty_domain_bucket(&mut self, bucket: usize) {
             if self.domains.vals[bucket].count == 0 {
-                let chains = &mut self.domains.vals;
                 let sec_head = &mut self.secure_bucket_head;
-                self.domains.table.delete_at(bucket, |dst, src| {
+                self.domains.delete_at_with_vals(bucket, |chains, dst, src| {
                     let c = chains[src];
                     chains[dst] = c;
                     if c.secure_count > 0 {
@@ -1941,8 +1940,8 @@ mod jar {
             }
             let mut removed = 0usize;
             let mut bucket = 0usize;
-            while bucket < self.domains.table.keys.len() {
-                if self.domains.table.keys[bucket] != INTMAP_EMPTY {
+            while bucket < self.domains.keys.len() {
+                if self.domains.keys[bucket] != INTMAP_EMPTY {
                     let before_len = self.domains.len();
                     removed += self.retain_in_bucket(bucket, &mut keep);
                     // If backward-shift deletion removed this bucket, re-check the same index.
@@ -2328,7 +2327,7 @@ mod jar {
                             if !self.evict_oldest_in_bucket(b) || will_delete_bucket {
                                 break;
                             }
-                            if self.domains.table.keys[b] == INTMAP_EMPTY {
+                            if self.domains.keys[b] == INTMAP_EMPTY {
                                 let Some(nb) = self.find_domain_bucket(cookie_domain.as_slice()) else {
                                     break;
                                 };

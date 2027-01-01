@@ -41,7 +41,7 @@ macro_rules! define_known_headers { ($($v:ident => $name:literal),* $(,)?) => {
         #[doc = "Returns the canonical lowercase HTTP header name as a `&'static str`."] #[inline] pub const fn as_str(self) -> &'static str { known_name_str(self as usize) }
         #[doc = "Returns the compact `0..70` table index for this header."] #[inline(always)] pub const fn index(self) -> usize { self as usize }
         #[doc = "Returns `true` if this header is forbidden in HTTP trailer sections per RFC 9110 §6.5.1."]
-        #[inline(always)]
+        #[inline]
         pub const fn is_forbidden_trailer(self) -> bool {
             crate::validate::is_forbidden_trailer_known(self)
         } }

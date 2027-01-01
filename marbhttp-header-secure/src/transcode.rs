@@ -331,6 +331,7 @@ pub enum TranscodeGuardReason {
 }
 
 /// Policy controlling [`negotiate_transcoding`] safety guards and encoding selection.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TranscodePolicy {
     /// When `true` (default), strong `ETag` values may be weakened (`"v1"` -> `W/"v1"`) on representation change;

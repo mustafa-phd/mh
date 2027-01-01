@@ -2046,7 +2046,7 @@ fn write_media_head(ty: &[u8], subtype: &[u8], out: &mut dyn crate::ByteSink) ->
 }
 
 #[inline]
-fn write_media_param_to<S: crate::ByteSink + ?Sized>(name: &[u8], value: &[u8], o: &mut S) -> Result<(), MediaTypeBuildError> {
+fn write_media_param_to(name: &[u8], value: &[u8], o: &mut dyn crate::ByteSink) -> Result<(), MediaTypeBuildError> {
     validate_token_field(name, MediaTypeBuildError::InvalidParamName)?;
     o.try_extend_from_slice(b"; ")?;
     o.try_extend_from_slice(name)?;

@@ -30,14 +30,15 @@
 //! ```
 
 use crate::{
-    altsvc::{hash_origin_ref, AltSvcCache, CachedAltSvc, OriginKey, OriginKeyLike, OriginKeyRef},
+    altsvc::{hash_origin_ref, AltSvcCache, CachedAltSvc, OriginKey, OriginKeyRef},
     arena::{IntMap, IntrusiveLink, IntrusiveList, KeyValTable, INTMAP_EMPTY},
     doc_err_enum, hash_bytes_wy,
     origin::{OriginPayloadError, OriginPayloadIter},
     to_ascii_lower_box,
     uri::parse_origin_tuple,
 };
-use alloc::{boxed::Box, collections::BTreeSet, vec::Vec};
+use alloc::{boxed::Box, vec::Vec};
+use core::task::Waker;
 
 #[inline]
 fn eq_opt_ascii_lower(a: Option<&[u8]>, b: Option<&[u8]>) -> bool {
@@ -528,6 +529,46 @@ impl MuxHeapEntry {
     }
 }
 
+#[derive(Debug, Default)]
+struct OriginSet {
+    index: KeyValTable<u32>,
+    items: Vec<OriginKey>,
+}
+
+impl OriginSet {
+    #[inline(always)]
+    const fn new() -> Self {
+        Self { index: KeyValTable::new(), items: Vec::new() }
+    }
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+    #[inline]
+    fn contains_ref(&self, origin: OriginKeyRef<'_>) -> bool {
+        if self.items.is_empty() {
+            return false;
+        }
+        let h = hash_origin_ref(origin, self.index.seed());
+        let items = &self.items;
+        self.index.find_by(h, |&slot| items[slot as usize].as_ref_key() == origin).is_some()
+    }
+    #[inline]
+    fn insert(&mut self, origin: OriginKey) -> bool {
+        let oref = origin.as_ref_key();
+        let h = hash_origin_ref(oref, self.index.ensure_seed());
+        let items = &self.items;
+        let (bucket, existed) = self.index.probe_or_grow_fill(h, u32::MAX, |&slot| items[slot as usize].as_ref_key() == oref);
+        if existed {
+            return false;
+        }
+        let idx = self.items.len() as u32;
+        self.items.push(origin);
+        (self.index.keys[bucket], self.index.vals[bucket], self.index.len) = (h, idx, self.index.len + 1);
+        true
+    }
+}
+
 #[derive(Debug)]
 struct MuxEntry<T> {
     key: PoolKey,
@@ -541,7 +582,7 @@ struct MuxEntry<T> {
     idle_link: IntrusiveLink<u64>,
     in_idle_list: bool,
     origin_set_initialized: bool,
-    coalesced_origins: BTreeSet<OriginKey>,
+    coalesced_origins: OriginSet,
 }
 
 impl<T> MuxEntry<T> {
@@ -554,10 +595,11 @@ impl<T> MuxEntry<T> {
     /// `ORIGIN` frame suppresses the connection's own default origin).
     #[inline]
     fn is_authoritative_for(&self, origin: &OriginKey) -> bool {
+        let oref = origin.as_ref_key();
         if self.origin_set_initialized {
-            self.coalesced_origins.contains(origin)
+            self.coalesced_origins.contains_ref(oref)
         } else {
-            self.key.origin() == origin || self.coalesced_origins.contains(origin)
+            self.key.origin() == origin || self.coalesced_origins.contains_ref(oref)
         }
     }
     #[inline(always)]
@@ -576,6 +618,7 @@ fn mux_idle_link<T>(mux_conns: &mut IntMap<MuxEntry<T>>, id: u64) -> Option<&mut
 struct CoalesceBucket {
     origin: OriginKey,
     ids: Vec<MuxConnId>,
+    pos: IntMap<u32>,
 }
 
 #[derive(Debug)]
@@ -588,6 +631,7 @@ struct OriginBucket<T> {
     pending_mux_dials: usize,
     dial_in_flight: bool,
     in_flight_dial_waiters: usize,
+    dial_wakers: Vec<Waker>,
     mux_heap: Vec<MuxHeapEntry>,
     _marker: core::marker::PhantomData<T>,
 }
@@ -595,11 +639,29 @@ struct OriginBucket<T> {
 impl<T> OriginBucket<T> {
     #[inline]
     fn new(key: PoolKey) -> Self {
-        Self { key, idle_head: IDLE_NONE, idle_tail: IDLE_NONE, idle_len: 0, active: 0, pending_mux_dials: 0, dial_in_flight: false, in_flight_dial_waiters: 0, mux_heap: Vec::new(), _marker: core::marker::PhantomData }
+        Self {
+            key,
+            idle_head: IDLE_NONE,
+            idle_tail: IDLE_NONE,
+            idle_len: 0,
+            active: 0,
+            pending_mux_dials: 0,
+            dial_in_flight: false,
+            in_flight_dial_waiters: 0,
+            dial_wakers: Vec::new(),
+            mux_heap: Vec::new(),
+            _marker: core::marker::PhantomData,
+        }
+    }
+    #[inline]
+    fn push_dial_waker(&mut self, waker: &Waker) {
+        if !self.dial_wakers.iter().any(|w| w.will_wake(waker)) {
+            self.dial_wakers.push(waker.clone());
+        }
     }
     #[inline]
     fn is_empty(&self) -> bool {
-        self.active == 0 && self.pending_mux_dials == 0 && !self.dial_in_flight && self.in_flight_dial_waiters == 0 && self.idle_len == 0 && self.mux_heap.is_empty()
+        self.active == 0 && self.pending_mux_dials == 0 && !self.dial_in_flight && self.in_flight_dial_waiters == 0 && self.dial_wakers.is_empty() && self.idle_len == 0 && self.mux_heap.is_empty()
     }
     #[inline]
     fn total_active_slots(&self) -> usize {
@@ -955,31 +1017,67 @@ impl<T> ConnectionPool<T> {
     }
 
     /// Zero-allocation-lookup variant of [`Self::acquire_key`] accepting a borrowed [`PoolKeyRef`].
+    #[inline]
     pub fn acquire_key_ref(&mut self, key: PoolKeyRef<'_>, now_secs: u64) -> Result<AcquireOutcome<T>, PoolError> {
+        self.acquire_key_ref_if(key, now_secs, |_| true)
+    }
+
+    /// Acquires an exclusive connection lease for `origin` at `now_secs`, testing candidate idle
+    /// connections with `is_alive` before reuse and discarding any stale/closed sockets.
+    #[inline]
+    pub fn acquire_if(&mut self, origin: &OriginKey, now_secs: u64, is_alive: impl FnMut(&mut T) -> bool) -> Result<AcquireOutcome<T>, PoolError> {
+        self.acquire_key_ref_if(PoolKeyRef::from_origin(origin), now_secs, is_alive)
+    }
+
+    /// Acquires an exclusive connection lease for `key` at `now_secs`, testing candidate idle
+    /// connections with `is_alive` before reuse and discarding any stale/closed sockets.
+    #[inline]
+    pub fn acquire_key_if(&mut self, key: &PoolKey, now_secs: u64, is_alive: impl FnMut(&mut T) -> bool) -> Result<AcquireOutcome<T>, PoolError> {
+        self.acquire_key_ref_if(key.as_ref_key(), now_secs, is_alive)
+    }
+
+    /// Zero-allocation-lookup variant of [`Self::acquire_key_if`] accepting a borrowed [`PoolKeyRef`].
+    ///
+    /// Pops idle connections in [`PoolConfig::reuse_order`] (LIFO/FIFO) and invokes `is_alive(&mut conn)`
+    /// on each candidate; unhealthy connections are dropped immediately until a healthy idle connection
+    /// is found or no idle connections remain (in which case an active slot is reserved and
+    /// [`AcquireOutcome::NeedNew`] is returned).
+    pub fn acquire_key_ref_if(&mut self, key: PoolKeyRef<'_>, now_secs: u64, mut is_alive: impl FnMut(&mut T) -> bool) -> Result<AcquireOutcome<T>, PoolError> {
         if self.draining {
             return Err(PoolError::Draining);
         }
         if let Some((_, slot)) = self.find_bucket_slot(key) {
             self.evict_expired_in_slot(slot, now_secs);
-            let Some(bucket) = self.buckets.get_mut(slot as usize).and_then(Option::as_mut) else {
+            let Some(bucket) = self.buckets.get(slot as usize).and_then(Option::as_ref) else {
                 return Err(PoolError::OriginLimitReached);
             };
             if bucket.total_active_slots() >= self.config.max_active_per_origin {
                 return Err(PoolError::OriginLimitReached);
             }
-            let pop_idx = match self.config.reuse_order {
-                ReuseOrder::Lifo => bucket.idle_tail,
-                ReuseOrder::Fifo => bucket.idle_head,
-            };
-            bucket.active += 1;
+            loop {
+                let pop_idx = self.buckets.get(slot as usize).and_then(Option::as_ref).map_or(IDLE_NONE, |b| match self.config.reuse_order {
+                    ReuseOrder::Lifo => b.idle_tail,
+                    ReuseOrder::Fifo => b.idle_head,
+                });
+                if pop_idx == IDLE_NONE {
+                    break;
+                }
+                let Some((mut conn, _)) = self.unlink_and_take_idle(pop_idx) else {
+                    break;
+                };
+                if is_alive(&mut conn) {
+                    if let Some(bucket) = self.buckets.get_mut(slot as usize).and_then(Option::as_mut) {
+                        bucket.active += 1;
+                    }
+                    self.total_active += 1;
+                    return Ok(AcquireOutcome::Reused(conn));
+                }
+            }
+            if let Some(bucket) = self.buckets.get_mut(slot as usize).and_then(Option::as_mut) {
+                bucket.active += 1;
+            }
             self.total_active += 1;
-            return if pop_idx != IDLE_NONE
-                && let Some((conn, _)) = self.unlink_and_take_idle(pop_idx)
-            {
-                Ok(AcquireOutcome::Reused(conn))
-            } else {
-                Ok(AcquireOutcome::NeedNew)
-            };
+            return Ok(AcquireOutcome::NeedNew);
         }
         if self.config.max_active_per_origin == 0 {
             return Err(PoolError::OriginLimitReached);
@@ -1213,7 +1311,53 @@ impl<T> ConnectionPool<T> {
     }
 
     /// Zero-allocation-lookup variant of [`Self::begin_dial`] accepting a borrowed [`PoolKeyRef`].
+    #[inline]
     pub fn begin_dial_ref(&mut self, key: PoolKeyRef<'_>) -> Result<DialOutcome, PoolError> {
+        self.begin_dial_ref_inner(key, None)
+    }
+
+    /// Async singleflight variant of [`Self::begin_dial`] that registers `waker` when coalescing
+    /// onto an already in-flight dial ([`DialOutcome::JoinInFlight`]).
+    ///
+    /// Registered wakers are deduplicated via [`Waker::will_wake`] and woken automatically when
+    /// the owning dial completes via [`Self::finish_dial`] or fails via [`Self::cancel_dial`].
+    #[inline]
+    pub fn begin_dial_with_waker(&mut self, key: &PoolKey, waker: &Waker) -> Result<DialOutcome, PoolError> {
+        self.begin_dial_ref_inner(key.as_ref_key(), Some(waker))
+    }
+
+    /// Zero-allocation-lookup variant of [`Self::begin_dial_with_waker`] accepting a borrowed [`PoolKeyRef`].
+    #[inline]
+    pub fn begin_dial_ref_with_waker(&mut self, key: PoolKeyRef<'_>, waker: &Waker) -> Result<DialOutcome, PoolError> {
+        self.begin_dial_ref_inner(key, Some(waker))
+    }
+
+    /// Registers an additional async [`Waker`] to be notified when an in-flight dial for `key`
+    /// finishes or is cancelled. Returns `true` if a dial is currently in flight, or `false` if not.
+    #[inline]
+    pub fn register_dial_waker(&mut self, key: &PoolKey, waker: &Waker) -> bool {
+        self.register_dial_waker_ref(key.as_ref_key(), waker)
+    }
+
+    /// Zero-allocation-lookup variant of [`Self::register_dial_waker`] accepting a borrowed [`PoolKeyRef`].
+    pub fn register_dial_waker_ref(&mut self, key: PoolKeyRef<'_>, waker: &Waker) -> bool {
+        if let Some((_, slot)) = self.find_bucket_slot(key)
+            && let Some(bucket) = self.buckets.get_mut(slot as usize).and_then(Option::as_mut)
+            && bucket.dial_in_flight
+        {
+            bucket.push_dial_waker(waker);
+            return true;
+        }
+        false
+    }
+
+    /// Returns the number of deduplicated async [`Waker`]s currently queued behind an in-flight dial for `key`.
+    #[inline]
+    pub fn dial_waker_count(&self, key: &PoolKey) -> usize {
+        self.get_bucket(key.as_ref_key()).map_or(0, |b| b.dial_wakers.len())
+    }
+
+    fn begin_dial_ref_inner(&mut self, key: PoolKeyRef<'_>, waker: Option<&Waker>) -> Result<DialOutcome, PoolError> {
         if self.draining {
             return Err(PoolError::Draining);
         }
@@ -1223,6 +1367,9 @@ impl<T> ConnectionPool<T> {
             if bucket.dial_in_flight {
                 bucket.in_flight_dial_waiters = bucket.in_flight_dial_waiters.saturating_add(1);
                 self.total_dial_waiters = self.total_dial_waiters.saturating_add(1);
+                if let Some(w) = waker {
+                    bucket.push_dial_waker(w);
+                }
                 return Ok(DialOutcome::JoinInFlight { waiters: bucket.in_flight_dial_waiters });
             }
             if self.config.max_active_per_origin == 0 || self.config.max_total_mux == 0 || bucket.total_active_slots() >= self.config.max_active_per_origin {
@@ -1246,24 +1393,33 @@ impl<T> ConnectionPool<T> {
     }
 
     /// Completes an in-flight dial started via [`Self::begin_dial`], registering `conn` as a tracked
-    /// multiplexed connection and returning the number of coalesced waiters plus any O(1)-evicted
-    /// idle multiplexed connection when the global `max_total_mux` cap is reached.
+    /// multiplexed connection, waking all registered singleflight [`Waker`]s, and returning the
+    /// number of coalesced waiters plus any O(1)-evicted idle multiplexed connection when the global
+    /// `max_total_mux` cap is reached.
     ///
     /// Returns `Err(conn)` if the pool is draining or at its global `max_total_mux` cap with no
     /// idle multiplexed connection available to evict.
     pub fn finish_dial(&mut self, key: &PoolKey, conn: T, max_streams: usize, initial_streams: usize, now_secs: u64) -> Result<DialFinishOutcome<T>, T> {
-        let waiters = self.take_in_flight_dial_state(key);
-        match self.register_mux_conn_evicting(key, conn, max_streams, initial_streams, now_secs) {
+        let (waiters, wakers) = self.take_in_flight_dial_state(key);
+        let res = match self.register_mux_conn_evicting(key, conn, max_streams, initial_streams, now_secs) {
             Ok((id, evicted_idle)) => Ok(DialFinishOutcome { id, waiters_notified: waiters, evicted_idle }),
             Err(conn) => Err(conn),
+        };
+        for w in wakers {
+            w.wake();
         }
+        res
     }
 
     /// Cancels an in-flight dial started via [`Self::begin_dial`] (e.g. on TCP/TLS/QUIC failure),
-    /// releasing its pending dial slot and returning the number of coalesced waiters to wake/fail.
+    /// releasing its pending dial slot, waking all registered singleflight [`Waker`]s, and returning
+    /// the number of coalesced waiters to wake/fail.
     pub fn cancel_dial(&mut self, key: &PoolKey) -> usize {
-        let waiters = self.take_in_flight_dial_state(key);
+        let (waiters, wakers) = self.take_in_flight_dial_state(key);
         self.discard_mux_dial(key);
+        for w in wakers {
+            w.wake();
+        }
         waiters
     }
 
@@ -1279,17 +1435,18 @@ impl<T> ConnectionPool<T> {
         self.get_bucket(key.as_ref_key()).map_or(0, |b| b.in_flight_dial_waiters)
     }
 
-    fn take_in_flight_dial_state(&mut self, key: &PoolKey) -> usize {
+    fn take_in_flight_dial_state(&mut self, key: &PoolKey) -> (usize, Vec<Waker>) {
         if let Some((_, slot)) = self.find_bucket_slot(key.as_ref_key())
             && let Some(bucket) = self.buckets.get_mut(slot as usize).and_then(Option::as_mut)
         {
             bucket.dial_in_flight = false;
             let waiters = bucket.in_flight_dial_waiters;
             bucket.in_flight_dial_waiters = 0;
+            let wakers = core::mem::take(&mut bucket.dial_wakers);
             self.total_dial_waiters = self.total_dial_waiters.saturating_sub(waiters);
-            waiters
+            (waiters, wakers)
         } else {
-            0
+            (0, Vec::new())
         }
     }
 
@@ -1307,16 +1464,20 @@ impl<T> ConnectionPool<T> {
     fn insert_coalesce_id(&mut self, origin: OriginKey, id: MuxConnId) {
         if let Some((_, slot)) = self.find_coalesce_slot(origin.as_ref_key()) {
             if let Some(cb) = self.coalesce_buckets.get_mut(slot as usize).and_then(Option::as_mut)
-                && !cb.ids.contains(&id)
+                && !cb.pos.contains_key(id.0)
             {
+                let idx = cb.ids.len() as u32;
                 cb.ids.push(id);
+                cb.pos.insert(id.0, idx);
             }
             return;
         }
         let oref = origin.as_ref_key();
         let seed = self.coalesce_index.ensure_seed();
         let h = hash_origin_ref(oref, seed);
-        let cb = CoalesceBucket { origin, ids: alloc::vec![id] };
+        let mut pos = IntMap::with_seed(seed);
+        pos.insert(id.0, 0);
+        let cb = CoalesceBucket { origin, ids: alloc::vec![id], pos };
         let slot = if let Some(free) = self.free_coalesce.pop() {
             if let Some(cell) = self.coalesce_buckets.get_mut(free as usize) {
                 *cell = Some(cb);
@@ -1336,8 +1497,14 @@ impl<T> ConnectionPool<T> {
         };
         let mut empty = false;
         if let Some(cb) = self.coalesce_buckets.get_mut(slot as usize).and_then(Option::as_mut) {
-            if let Some(pos) = cb.ids.iter().position(|&x| x == id) {
-                cb.ids.swap_remove(pos);
+            if let Some(pos) = cb.pos.remove(id.0) {
+                let idx = pos as usize;
+                if idx < cb.ids.len() {
+                    cb.ids.swap_remove(idx);
+                    if idx < cb.ids.len() {
+                        cb.pos.insert(cb.ids[idx].0, pos);
+                    }
+                }
             }
             empty = cb.ids.is_empty();
         }
@@ -1525,16 +1692,32 @@ impl<T> ConnectionPool<T> {
 
     /// Acquires a concurrent stream slot on an existing non-draining multiplexed connection for `key`,
     /// or reserves a pending dial slot ([`MuxAcquireOutcome::NeedNew`]) if no connection has free capacity.
+    #[inline]
     pub fn acquire_mux_stream(&mut self, key: &PoolKey, now_secs: u64) -> Result<MuxAcquireOutcome, PoolError> {
+        self.acquire_mux_stream_if(key, now_secs, |_| true)
+    }
+
+    /// Acquires a concurrent stream slot on an existing non-draining multiplexed connection for `key`,
+    /// checking liveness via `is_alive(&mut conn)` before checkout and evicting any dead connection.
+    pub fn acquire_mux_stream_if(&mut self, key: &PoolKey, now_secs: u64, mut is_alive: impl FnMut(&mut T) -> bool) -> Result<MuxAcquireOutcome, PoolError> {
         if self.draining {
             return Err(PoolError::Draining);
         }
-        let slot = self.find_bucket_slot(key.as_ref_key()).map(|(_, s)| s);
-        if let Some(s) = slot
-            && let Some(id) = self.select_mux_in_slot(s, key.origin())
-            && let Some((active_streams, max_streams)) = self.checkout_mux_stream_by_id(id, now_secs)
-        {
-            return Ok(MuxAcquireOutcome::Reused { id, active_streams, max_streams });
+        let mut slot = self.find_bucket_slot(key.as_ref_key()).map(|(_, s)| s);
+        while let Some(s) = slot {
+            let Some(id) = self.select_mux_in_slot(s, key.origin()) else {
+                break;
+            };
+            let alive = self.mux_conns.get_mut(id.0).is_some_and(|e| is_alive(&mut e.conn));
+            if !alive {
+                let _ = self.remove_mux_conn(id);
+                slot = self.find_bucket_slot(key.as_ref_key()).map(|(_, s)| s);
+                continue;
+            }
+            if let Some((active_streams, max_streams)) = self.checkout_mux_stream_by_id(id, now_secs) {
+                return Ok(MuxAcquireOutcome::Reused { id, active_streams, max_streams });
+            }
+            break;
         }
         self.reserve_mux_dial_slot(key, slot)?;
         Ok(MuxAcquireOutcome::NeedNew)
@@ -1618,7 +1801,7 @@ impl<T> ConnectionPool<T> {
             idle_link: IntrusiveLink::EMPTY,
             in_idle_list: false,
             origin_set_initialized: false,
-            coalesced_origins: BTreeSet::new(),
+            coalesced_origins: OriginSet::new(),
         };
         self.mux_conns.insert(id.0, entry);
         if heap_pos > 0 {
@@ -1757,7 +1940,7 @@ impl<T> ConnectionPool<T> {
             self.draining_mux_count = self.draining_mux_count.saturating_sub(1);
         }
         self.total_coalesced_entries = self.total_coalesced_entries.saturating_sub(entry.coalesced_origins.len());
-        for origin in &entry.coalesced_origins {
+        for origin in &entry.coalesced_origins.items {
             self.remove_coalesce_id(origin, id);
         }
         if let Some(bucket) = self.buckets.get_mut(entry.bucket_slot as usize).and_then(Option::as_mut) {
@@ -1861,7 +2044,7 @@ impl<T> ConnectionPool<T> {
             let Some(origin_ref) = parse_ascii_origin_ref(raw) else {
                 continue;
             };
-            if entry.coalesced_origins.contains(&origin_ref as &dyn OriginKeyLike) {
+            if entry.coalesced_origins.contains_ref(origin_ref) {
                 continue;
             }
             let owned = origin_ref.to_owned_key();

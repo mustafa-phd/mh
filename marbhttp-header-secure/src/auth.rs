@@ -787,8 +787,8 @@ fn check_basic_user(s: &[u8]) -> Result<(), AuthError> {
     bail_if!(has_ctl, AuthError::InvalidControlByte);
     Ok(())
 }
-/// Transactionally encodes a `Basic` `Authorization` header value (`Basic <base64(user_id:password)>`) in constant time.
-pub fn encode_basic<S: ByteSink + ?Sized>(user_id: &[u8], password: &[u8], out: &mut S) -> Result<usize, AuthError> {
+#[inline(never)]
+fn encode_basic_dyn(user_id: &[u8], password: &[u8], out: &mut dyn ByteSink) -> Result<usize, AuthError> {
     check_basic_user(user_id)?;
     bail_if!(has_basic_ctl(password), AuthError::InvalidControlByte);
     let total = user_id.len().checked_add(1).and_then(|n| n.checked_add(password.len())).ok_or(AuthError::BufferTooSmall)?;
@@ -800,7 +800,12 @@ pub fn encode_basic<S: ByteSink + ?Sized>(user_id: &[u8], password: &[u8], out: 
         encode_basic_into(user_id, password, &mut dst[6..]);
         return Ok(out_len);
     }
-    encode_basic_sink(user_id, password, &mut crate::sink::DynSinkRef(out))
+    encode_basic_sink(user_id, password, out)
+}
+/// Transactionally encodes a `Basic` `Authorization` header value (`Basic <base64(user_id:password)>`) in constant time.
+#[inline]
+pub fn encode_basic<S: ByteSink + ?Sized>(user_id: &[u8], password: &[u8], out: &mut S) -> Result<usize, AuthError> {
+    encode_basic_dyn(user_id, password, &mut crate::sink::DynSinkRef(out))
 }
 #[doc = "Transactionally encodes a `Bearer` `Authorization` header value (`Bearer <token>`)."]
 #[inline(always)]
