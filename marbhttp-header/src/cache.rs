@@ -554,21 +554,13 @@ fn parse_vary_header_masked<'a>(val: &'a [u8], fields: &mut [&'a [u8]], count: &
 }
 
 /// Updates O(1) length and first-byte bitmasks with a non-empty `Vary` field name.
+#[cfg(feature = "alloc")]
 #[inline(always)]
 fn add_vary_mask(field: &[u8], len_mask: &mut u64, first_mask: &mut u32) {
     if !field.is_empty() {
         *len_mask |= 1u64 << field.len().min(63);
         *first_mask |= 1u32 << (field[0] & 31);
     }
-}
-
-#[inline]
-fn parse_vary_header<'a>(val: &'a [u8], fields: &mut [&'a [u8]], count: &mut usize) -> bool {
-    let (mut len_mask, mut first_mask) = (0u64, 0u32);
-    for &field in &fields[..*count] {
-        add_vary_mask(field, &mut len_mask, &mut first_mask);
-    }
-    parse_vary_header_masked(val, fields, count, &mut len_mask, &mut first_mask)
 }
 
 /// Fast single-token check for the common `Vary: Accept-Encoding` / `Vary: *` case.
@@ -665,26 +657,27 @@ fn vary_masks(fields: &[&[u8]]) -> (u64, u32) {
     (len_mask, first_mask)
 }
 
+/// Looks up `name` in the `Vary` field set using O(1) length/first-byte filters and an optional slot map.
+#[inline(always)]
+fn match_vary_field_slot<'a>(name: &[u8], vary_count: usize, len_mask: u64, first_mask: u32, slot_map: Option<&[u8; VARY_SLOT_MAP_LEN]>, mut field_at: impl FnMut(usize) -> &'a [u8]) -> Option<usize> {
+    if name.is_empty() || (len_mask & (1u64 << name.len().min(63))) == 0 || (first_mask & (1u32 << (name[0] & 31))) == 0 {
+        return None;
+    }
+    if let Some(slots) = slot_map {
+        lookup_vary_slot(slots, name, field_at)
+    } else {
+        (0..vary_count).find(|&k| crate::simd::eq_ci(name, field_at(k)))
+    }
+}
+
 /// Indexes `headers` in a single pass against `fields`, recording the first matching header index
 /// (`u32::MAX` if absent) and a bitmask of fields with multiple matches.
 #[inline]
 fn index_vary_headers(fields: &[&[u8]], len_mask: u64, first_mask: u32, slot_map: Option<&[u8; VARY_SLOT_MAP_LEN]>, headers: &[(&[u8], &[u8])], first_idx: &mut [u32; MAX_VARY_FIELDS]) -> u16 {
     let mut multi_mask = 0u16;
     for (hdr_i, &(name, _)) in headers.iter().enumerate() {
-        if name.is_empty() || (len_mask & (1u64 << name.len().min(63))) == 0 || (first_mask & (1u32 << (name[0] & 31))) == 0 {
-            continue;
-        }
-        if let Some(slots) = slot_map {
-            if let Some(k) = lookup_vary_slot(slots, name, |i| fields[i]) {
-                record_vary_hit(first_idx, &mut multi_mask, k, hdr_i);
-            }
-        } else {
-            for (k, &field) in fields.iter().enumerate() {
-                if crate::simd::eq_ci(name, field) {
-                    record_vary_hit(first_idx, &mut multi_mask, k, hdr_i);
-                    break;
-                }
-            }
+        if let Some(k) = match_vary_field_slot(name, fields.len(), len_mask, first_mask, slot_map, |i| fields[i]) {
+            record_vary_hit(first_idx, &mut multi_mask, k, hdr_i);
         }
     }
     multi_mask
@@ -708,9 +701,7 @@ fn find_single_vary_header(field: &[u8], headers: &[(&[u8], &[u8])]) -> (usize, 
 }
 
 #[inline]
-fn vary_match_single(field: &[u8], stored_req_headers: &[(&[u8], &[u8])], incoming_req_headers: &[(&[u8], &[u8])]) -> bool {
-    let (a_first, a_multi) = find_single_vary_header(field, stored_req_headers);
-    let (b_first, b_multi) = find_single_vary_header(field, incoming_req_headers);
+fn vary_pair_eq(field: &[u8], a_headers: &[(&[u8], &[u8])], (a_first, a_multi): (usize, bool), b_headers: &[(&[u8], &[u8])], (b_first, b_multi): (usize, bool)) -> bool {
     if (a_first == usize::MAX) != (b_first == usize::MAX) {
         return false;
     }
@@ -718,9 +709,15 @@ fn vary_match_single(field: &[u8], stored_req_headers: &[(&[u8], &[u8])], incomi
         return true;
     }
     if !a_multi && !b_multi {
-        return eq_normalized_pair(stored_req_headers[a_first].1, incoming_req_headers[b_first].1);
+        eq_normalized_pair(a_headers[a_first].1, b_headers[b_first].1)
+    } else {
+        eq_normalized_multi_pair(field, &a_headers[a_first..], &b_headers[b_first..])
     }
-    eq_normalized_multi_pair(field, &stored_req_headers[a_first..], &incoming_req_headers[b_first..])
+}
+
+#[inline]
+fn vary_match_single(field: &[u8], stored_req_headers: &[(&[u8], &[u8])], incoming_req_headers: &[(&[u8], &[u8])]) -> bool {
+    vary_pair_eq(field, stored_req_headers, find_single_vary_header(field, stored_req_headers), incoming_req_headers, find_single_vary_header(field, incoming_req_headers))
 }
 
 /// Evaluates RFC 9111 §4.1 `Vary` header matching between stored and incoming request headers
@@ -765,20 +762,9 @@ pub fn vary_matches(vary_headers: &[&[u8]], stored_req_headers: &[(&[u8], &[u8])
     let inc_multi = index_vary_headers(fields, len_mask, first_mask, slot_map.as_ref(), incoming_req_headers, &mut inc_first);
 
     for (k, &field) in fields.iter().enumerate() {
-        let a_present = stored_first[k] != u32::MAX;
-        let b_present = inc_first[k] != u32::MAX;
-        if a_present != b_present {
-            return false;
-        }
-        if !a_present {
-            continue;
-        }
         let bit = 1u16 << k;
-        if (stored_multi & bit) == 0 && (inc_multi & bit) == 0 {
-            if !eq_normalized_pair(stored_req_headers[stored_first[k] as usize].1, incoming_req_headers[inc_first[k] as usize].1) {
-                return false;
-            }
-        } else if !eq_normalized_multi_pair(field, &stored_req_headers[stored_first[k] as usize..], &incoming_req_headers[inc_first[k] as usize..]) {
+        let to_idx = |v: u32| if v == u32::MAX { usize::MAX } else { v as usize };
+        if !vary_pair_eq(field, stored_req_headers, (to_idx(stored_first[k]), (stored_multi & bit) != 0), incoming_req_headers, (to_idx(inc_first[k]), (inc_multi & bit) != 0)) {
             return false;
         }
     }
@@ -987,13 +973,13 @@ fn scan_response_headers<'a>(headers: &'a [(&'a [u8], &'a [u8])]) -> ScannedResp
 /// Collects deduplicated `Vary` field names into `fields`, returning `(count, vary_any)`.
 #[inline]
 fn collect_vary_fields<'a>(first_vary: Option<&'a [u8]>, multi_vary: bool, resp_headers: &'a [(&'a [u8], &'a [u8])], fields: &mut [&'a [u8]; MAX_VARY_FIELDS]) -> (usize, bool) {
-    let mut count = 0usize;
+    let (mut count, mut len_mask, mut first_mask) = (0usize, 0u64, 0u32);
     if !multi_vary {
-        let any = first_vary.is_some_and(|val| !parse_vary_header(val, fields, &mut count));
+        let any = first_vary.is_some_and(|val| !parse_vary_header_masked(val, fields, &mut count, &mut len_mask, &mut first_mask));
         return (count, any);
     }
     for &(name, val) in resp_headers {
-        if classify_known_header(name) == Some(KnownHeader::Vary) && !parse_vary_header(val, fields, &mut count) {
+        if classify_known_header(name) == Some(KnownHeader::Vary) && !parse_vary_header_masked(val, fields, &mut count, &mut len_mask, &mut first_mask) {
             return (count, true);
         }
     }
@@ -1022,22 +1008,11 @@ fn eval_vary_any(sresp: &ScannedResponse<'_>, resp_headers: &[(&[u8], &[u8])]) -
 
 #[inline]
 const fn evaluate_storable(method: &[u8], status: u16, req_cc: CacheControl, req_has_auth: bool, resp_cc: CacheControl, saw_expires: bool, options: &CacheOptions) -> bool {
-    if !is_cacheable_method(method) {
+    if !is_cacheable_method(method) || !is_understood_status(status) || req_cc.no_store() || resp_cc.no_store() {
         return false;
     }
-    if !is_understood_status(status) {
+    if options.shared && (resp_cc.private() || (req_has_auth && !(resp_cc.public() || resp_cc.must_revalidate() || resp_cc.s_maxage.is_some()))) {
         return false;
-    }
-    if req_cc.no_store() || resp_cc.no_store() {
-        return false;
-    }
-    if options.shared {
-        if resp_cc.private() {
-            return false;
-        }
-        if req_has_auth && !(resp_cc.public() || resp_cc.must_revalidate() || resp_cc.s_maxage.is_some()) {
-            return false;
-        }
     }
     let has_explicit_cacheability = resp_cc.public() || (!options.shared && resp_cc.private()) || resp_cc.max_age.is_some() || (options.shared && resp_cc.s_maxage.is_some()) || saw_expires;
     has_explicit_cacheability || is_heuristically_cacheable_status(status)
@@ -1098,7 +1073,6 @@ impl CachePolicyMeta {
         Self { options, response_time, initial_age, freshness_lifetime, date: sresp.date, last_modified: sresp.last_modified, expires: sresp.expires, response_cc: eff_cc, status, flags }
     }
 
-    #[cfg(feature = "alloc")]
     #[inline]
     const fn has_flag(&self, bit: u8) -> bool {
         (self.flags & bit) != 0
@@ -1117,7 +1091,7 @@ impl CachePolicyMeta {
     /// Returns `true` if the response is storable according to RFC 9111 §3.
     #[inline]
     pub const fn is_storable(&self) -> bool {
-        (self.flags & META_STORABLE) != 0
+        self.has_flag(META_STORABLE)
     }
 
     /// Returns the [`CacheOptions`] used to evaluate this policy.
@@ -1159,7 +1133,7 @@ impl CachePolicyMeta {
     /// Returns `true` if the response declared `Vary: *` (or exceeded [`MAX_VARY_FIELDS`]).
     #[inline]
     pub const fn vary_any(&self) -> bool {
-        (self.flags & META_VARY_ANY) != 0
+        self.has_flag(META_VARY_ANY)
     }
 
     /// Returns the RFC 9111 §4.2.3 current age in seconds at timestamp `now` (Unix epoch seconds).
@@ -1452,13 +1426,7 @@ fn pack_policy_arena(meta: CachePolicyMeta, method_bytes: &[u8], uri_bytes: &[u8
     let max_total = cap.min(max_u32_str);
     let max_buf_len = vary_meta_bytes + max_total;
 
-    let mut base_total = method_bytes.len().checked_add(uri_bytes.len())?;
-    if let Some(h) = host_bytes {
-        base_total = base_total.checked_add(h.len())?;
-    }
-    if let Some(e) = etag_bytes {
-        base_total = base_total.checked_add(e.len())?;
-    }
+    let base_total = method_bytes.len().checked_add(uri_bytes.len())?.checked_add(host_bytes.map_or(0, <[u8]>::len))?.checked_add(etag_bytes.map_or(0, <[u8]>::len))?;
     if base_total > max_total {
         return None;
     }
@@ -1733,24 +1701,15 @@ impl CachePolicy {
 
         let mut sreq = ScannedRequest::default();
         let vary_count = self.vary_count as usize;
-        if vary_count == 0 {
-            for &(name, val) in req.headers {
-                if !sreq.feed_checked(name, val, parse_cc, reject_no_cache) {
-                    return None;
-                }
-            }
-            if !self.host_matches(sreq.host) {
-                return None;
-            }
-        } else if vary_count == 1 {
-            let entry = read_vary_entry(&self.buf, 0);
-            let vname = entry.name.get(&self.buf);
+        if vary_count <= 1 {
+            let single_entry = (vary_count == 1).then(|| read_vary_entry(&self.buf, 0));
+            let single_name = single_entry.map_or(b"".as_slice(), |e| e.name.get(&self.buf));
             let (mut first_i, mut multi) = (usize::MAX, false);
             for (hdr_i, &(name, val)) in req.headers.iter().enumerate() {
                 if !sreq.feed_checked(name, val, parse_cc, reject_no_cache) {
                     return None;
                 }
-                if crate::simd::eq_ci(name, vname) {
+                if single_entry.is_some() && crate::simd::eq_ci(name, single_name) {
                     if first_i == usize::MAX {
                         first_i = hdr_i;
                     } else {
@@ -1758,31 +1717,23 @@ impl CachePolicy {
                     }
                 }
             }
-            if !self.host_matches(sreq.host) || !self.vary_entry_matches(entry, vname, req.headers, first_i, multi) {
+            if !self.host_matches(sreq.host) || single_entry.is_some_and(|e| !self.vary_entry_matches(e, single_name, req.headers, first_i, multi)) {
                 return None;
             }
         } else {
             let mut first_idx = [u32::MAX; MAX_VARY_FIELDS];
             let mut multi_mask = 0u16;
-            let (len_mask, first_mask) = (self.vary_len_mask, self.vary_first_mask);
-            let slot_map: Option<&[u8; VARY_SLOT_MAP_LEN]> = if vary_count > 4 {
-                let sm_off = vary_count * VARY_ENTRY_BYTES;
-                self.buf.get(sm_off..sm_off + VARY_SLOT_MAP_LEN).and_then(|s| s.try_into().ok())
-            } else {
-                None
-            };
+            let slot_map: Option<&[u8; VARY_SLOT_MAP_LEN]> = (vary_count > 4)
+                .then(|| {
+                    let sm_off = vary_count * VARY_ENTRY_BYTES;
+                    self.buf.get(sm_off..sm_off + VARY_SLOT_MAP_LEN).and_then(|s| s.try_into().ok())
+                })
+                .flatten();
             for (hdr_i, &(name, val)) in req.headers.iter().enumerate() {
                 if !sreq.feed_checked(name, val, parse_cc, reject_no_cache) {
                     return None;
                 }
-                if name.is_empty() || (len_mask & (1u64 << name.len().min(63))) == 0 || (first_mask & (1u32 << (name[0] & 31))) == 0 {
-                    continue;
-                }
-                if let Some(slots) = slot_map {
-                    if let Some(k) = lookup_vary_slot(slots, name, |i| read_vary_entry(&self.buf, i).name.get(&self.buf)) {
-                        record_vary_hit(&mut first_idx, &mut multi_mask, k, hdr_i);
-                    }
-                } else if let Some(k) = (0..vary_count).find(|&k| crate::simd::eq_ci(name, read_vary_entry(&self.buf, k).name.get(&self.buf))) {
+                if let Some(k) = match_vary_field_slot(name, vary_count, self.vary_len_mask, self.vary_first_mask, slot_map, |i| read_vary_entry(&self.buf, i).name.get(&self.buf)) {
                     record_vary_hit(&mut first_idx, &mut multi_mask, k, hdr_i);
                 }
             }
