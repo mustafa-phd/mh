@@ -90,7 +90,7 @@ pub(crate) enum PathScan {
     Invalid,
     Eof,
 }
-#[inline(always)]
+#[inline]
 pub(crate) fn path_scan_swar_tail<const FUSED: bool>(buf: &[u8], mut pos: usize, path_ok: &mut bool) -> PathScan {
     let total = buf.len();
     while pos + 8 <= total {
@@ -535,7 +535,7 @@ fn word32_has_delim(w: u32) -> bool {
     let n = w ^ 0x0a0a_0a0a;
     (((c.wrapping_sub(LO) & !c) | (r.wrapping_sub(LO) & !r) | (n.wrapping_sub(LO) & !n)) & HI) != 0
 }
-#[inline(always)]
+#[inline]
 pub(crate) fn has_header_name_delim(name: &[u8]) -> bool {
     let len = name.len();
     if len == 4 {
@@ -623,7 +623,7 @@ pub(crate) fn name_pre(name: &[u8]) -> (u8, u8, u8, u8) {
     let ((a, b), (c, d)) = (fold_byte(name[0]), fold_byte(name[name.len() - 1]));
     (a, b, c, d)
 }
-#[inline(always)]
+#[inline]
 pub(crate) fn get_header_scalar_tail(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Option<(Span, usize)> {
     let (nlen, mut pos) = (name.len(), hs);
     while pos < he {
@@ -642,7 +642,7 @@ pub(crate) fn get_header_scalar_tail(buf: &[u8], hs: usize, he: usize, name: &[u
 // --- Pure-safe host, IPv4, port & URI grammar helpers ---
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-#[inline(always)]
+#[inline]
 pub(crate) fn port_valid_fast(p: &[u8]) -> bool {
     let n = p.len();
     if n == 0 || n > 5 {
@@ -722,7 +722,7 @@ pub(crate) fn parse_http_scheme_len(w: u64) -> Option<usize> {
         None
     }
 }
-#[inline(always)]
+#[inline]
 pub(crate) fn ipv6_struct_valid(col: u64, n: usize) -> bool {
     let mask = (1u64 << n) - 1;
     let dc = col & (col >> 1);
@@ -745,7 +745,7 @@ pub(crate) fn parse_abs_port_after_host(ps: &[u8], end: usize) -> Option<(Option
         _ => None,
     }
 }
-#[inline(always)]
+#[inline]
 pub(crate) fn build_abs_target(
     base_off: u32, scheme_len: usize, auth_start: usize, host_len: usize, port: Option<u16>, kind: marbhttp_header_secure::uri::HostKind, pq: Option<marbhttp_header_secure::uri::PathAndQuery>,
 ) -> marbhttp_header_secure::uri::ParsedTarget {

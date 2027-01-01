@@ -591,7 +591,7 @@ impl core::error::Error for InvalidChunkSize {}
 #[doc = "Result alias for compatibility HTTP/1.x parsing APIs."]
 pub type Result<T> = result::Result<Status<T>, Error>;
 #[doc = "Parsing completion status indicating either a complete parse or an incomplete input."]
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum Status<T> {
     #[doc = "Parse succeeded with the final value (typically bytes consumed)."]
     Complete(T),
@@ -645,6 +645,7 @@ impl<'b> HeaderSink<'b> for CompatSliceSink<'_, '_, 'b> {
 macro_rules! def_parser_config {
     ($($doc:literal, $s:ident / $w:ident / $g:ident),* $(,)?) => {
         #[doc = "Configuration for opt-in HTTP/1.x leniency in the compatibility parser APIs."]
+        #[non_exhaustive]
         #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
         pub struct ParserConfig {
             $(pub(crate) $s: bool,)*
@@ -1008,7 +1009,7 @@ pub mod uri {
     fn parse_target_slow(ps: &[u8], base_off: u32, allow_browser_target: bool) -> Result<ParsedTarget, SecureError> {
         marbhttp_header_secure::uri::_parse_target_slow(ps, base_off, allow_browser_target)
     }
-    #[inline(always)]
+    #[inline]
     fn parse_target_fast(span: Span, ps: &[u8], allow_browser_target: bool) -> Result<ParsedTarget, SecureError> {
         let len = ps.len();
         if len == 0 {
