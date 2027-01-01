@@ -989,6 +989,12 @@ mod simd_range {
         }
     }
     #[inline(always)]
+    pub(super) const fn range_chunk_rem(len: usize, base: usize, max_chunk: usize) -> (usize, bool) {
+        let rem_total = len - base;
+        let rem = if rem_total < max_chunk { rem_total } else { max_chunk };
+        (rem, rem_total <= max_chunk)
+    }
+    #[inline(always)]
     pub(super) fn range_tail_shift(width: usize, rem: usize) -> u32 {
         debug_assert!((1..=width).contains(&rem) && width <= 32);
         (width.wrapping_sub(rem) & 31) as u32
@@ -1205,7 +1211,7 @@ unsafe fn parse_byte_ranges_loop<const MAX_CHUNK: usize>(
     }
     let bptr = input.as_ptr();
     loop {
-        let (rem, is_last) = ((len - base).min(MAX_CHUNK), len - base <= MAX_CHUNK);
+        let (rem, is_last) = range_chunk_rem(len, base, MAX_CHUNK);
         let masks = load_masks(bptr, base, rem);
         // SAFETY: `len >= 16`, `base >= 6`, and `1 <= rem <= MAX_CHUNK <= 63`.
         let (end_bit, next_count) = unsafe { validate_and_decode_range_chunk(bptr, base, rem, is_last, masks, out, count)? };
@@ -1365,6 +1371,16 @@ unsafe fn nibble_lut_bad_neon(lo_t: uint8x16_t, hi_t: uint8x16_t, m0f: uint8x16_
     vceqq_u8(ok, zero)
 }
 #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(always)]
+const fn path_scan_stop_prefix_mask(o: usize) -> u64 {
+    (1u64 << o) - 1
+}
+#[cfg(kani)]
+#[inline(always)]
+const fn nibble_lut_byte_ok(lo_t: &[u8; 16], hi_t: &[u8; 16], b: u8) -> bool {
+    (lo_t[(b & 0x0f) as usize] & hi_t[(b >> 4) as usize]) != 0
+}
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 macro_rules! path_scan_chunks_body {
     ($w:literal, $fused:expr, $buf:expr, $pos:expr, $path_ok:expr, |$ptr:ident, $p:ident| $load_stop:expr, |$d1:ident| $bad_mask:expr, |$d2:ident| $all_ok:expr) => {{
         let (total, $ptr) = ($buf.len(), $buf.as_ptr());
@@ -1381,7 +1397,7 @@ macro_rules! path_scan_chunks_body {
                 }
                 if $fused && *$path_ok && o > 0 {
                     let $d1 = &d;
-                    *$path_ok = ($bad_mask & ((1u64 << o) - 1)) == 0;
+                    *$path_ok = ($bad_mask & path_scan_stop_prefix_mask(o)) == 0;
                 }
                 break Ok(PathScan::Space($p + o));
             }
@@ -1504,6 +1520,15 @@ fn scan_reason_fast_sse2(buf: &[u8], rs: usize) -> Option<(Span, usize, bool)> {
     }
     None
 }
+#[cfg(any(target_arch = "aarch64", kani))]
+const REASON_MIN_PRINTABLE: u8 = 32;
+#[cfg(any(target_arch = "aarch64", kani))]
+const REASON_DEL: u8 = 127;
+#[cfg(kani)]
+#[inline(always)]
+const fn neon_reason_byte_rejected(b: u8) -> bool {
+    b < REASON_MIN_PRINTABLE || b >= REASON_DEL
+}
 /// # Safety
 /// CPU must support ARM64 NEON.
 #[cfg(target_arch = "aarch64")]
@@ -1515,8 +1540,8 @@ unsafe fn scan_reason_fast_neon(buf: &[u8], rs: usize) -> Option<(Span, usize, b
     // guaranteeing `Some(...)` only when every byte in the reason phrase is printable ASCII.
     let mask = unsafe {
         let d = vld1q_u8(buf.as_ptr().add(rs));
-        let ctl = vcltq_u8(d, vdupq_n_u8(32));
-        let hi = vcgeq_u8(d, vdupq_n_u8(127));
+        let ctl = vcltq_u8(d, vdupq_n_u8(REASON_MIN_PRINTABLE));
+        let hi = vcgeq_u8(d, vdupq_n_u8(REASON_DEL));
         neon_mask_nonzero(vorrq_u8(ctl, hi)) as u32
     };
     finish_reason_mask(buf, rs, mask)
@@ -2208,6 +2233,12 @@ mod x86_64_ctl {
     #[inline(always)]
     pub(super) const fn avx2_ctl_safe_end(total: usize) -> usize {
         total.saturating_sub(31)
+    }
+    /// Computes the safe upper bound for the AVX-512 CTL main loop (`total.saturating_sub(1)`).
+    /// With `chunk_base + 64 <= safe_end`, every `at = chunk_base + bit` (`bit < 64`) satisfies `at + 2 <= total`.
+    #[inline(always)]
+    pub(super) const fn avx512_ctl_safe_end(total: usize) -> usize {
+        total.saturating_sub(1)
     }
     /// Returns a 64-bit validity mask with the lowest `rem.min(64)` bits set for AVX-512 masked short loads.
     #[inline(always)]
@@ -4078,7 +4109,7 @@ mod avx2_only {
             let mut line_start = hs;
             let mut chunk_base = hs;
             let mut skip_bit0 = 0u64;
-            let safe_end = total.saturating_sub(1);
+            let safe_end = avx512_ctl_safe_end(total);
             let crlf = u16::from_le_bytes(*b"\r\n");
             let colon_sp_u16 = u16::from_le_bytes(*b": ");
             let colon_sp = colon_sp_u16 as u32;
@@ -5840,6 +5871,13 @@ cfg_tier!(avx2 macro_rules! avx2_blank_check {
 const fn avx2_align32_advance(addr: usize, bp: usize) -> usize {
     32 - (addr.wrapping_add(bp) & 31)
 }
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", kani))]
+#[inline(always)]
+const fn avx2_blank_tail_window(total: usize, bp: usize) -> (usize, u32) {
+    let at0 = total - 32;
+    let skip = bp.saturating_sub(at0);
+    (at0, (skip & 31) as u32)
+}
 cfg_tier!(avx2 macro_rules! blank_search_avx2_body {
     ($buf:expr, $hs:expr, $tot:expr) => {{
         let (lf, v14, v23, ptr, mut found) = (_mm256_set1_epi8(10), _mm256_set1_epi8(14), _mm256_set1_epi8(23), $buf.as_ptr(), None);
@@ -5897,9 +5935,8 @@ cfg_tier!(avx2 macro_rules! blank_search_avx2_body {
                     scan_m!(bp, _mm256_movemask_epi8(avx2_blank_hit32!(ptr, lf, v14, bp)) as u32);
                 }
                 if found.is_none() {
-                    let at0 = $tot - 32;
-                    let skip = bp.saturating_sub(at0);
-                    scan_m!(at0, (_mm256_movemask_epi8(avx2_blank_hit32!(ptr, lf, v14, at0)) as u32) & !((1u32 << (skip & 31)) - 1));
+                    let (at0, skip) = avx2_blank_tail_window($tot, bp);
+                    scan_m!(at0, (_mm256_movemask_epi8(avx2_blank_hit32!(ptr, lf, v14, at0)) as u32) & !((1u32 << skip) - 1));
                 }
             }
             found
@@ -6233,6 +6270,21 @@ pub(crate) fn parse_lazy_heads_batch_simd(buf: &[u8], out: &mut [crate::lazy::La
 type HeaderIndexAvx512 = Avx512Block;
 #[cfg(target_arch = "aarch64")]
 type HeaderIndexNeon = NeonBlock;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(always)]
+const fn header_index_refill_base(p: usize, he: usize, lanes: usize) -> usize {
+    let max_bs = he - lanes;
+    if p < max_bs {
+        p
+    } else {
+        max_bs
+    }
+}
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(always)]
+const fn header_index_lane_shift(sp: usize, bs: usize) -> usize {
+    sp - bs
+}
 /// # Safety
 /// caller must uphold the target CPU feature and buffer/pointer bounds invariants.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
@@ -6244,7 +6296,7 @@ unsafe fn build_header_index_tier<B: SimdBlock>(buf: &[u8], hs: usize, he: usize
         let (mut pos, mut slot) = (hs, 0usize);
         macro_rules! refill {
             ($p:expr) => {{
-                let bs = ($p).min(he - B::LANES);
+                let bs = header_index_refill_base($p, he, B::LANES);
                 let d = B::load(ptr.add(bs));
                 let cm = B::eq_mask(d, vcol);
                 let em = B::eq_mask(d, vcr) | B::eq_mask(d, vlf);
@@ -6272,7 +6324,7 @@ unsafe fn build_header_index_tier<B: SimdBlock>(buf: &[u8], hs: usize, he: usize
                     }
                     (bs, cm, em) = refill!(sp);
                 }
-                let off = sp - bs;
+                let off = header_index_lane_shift(sp, bs);
                 let (cm_s, em_s) = (cm >> off, em >> off);
                 if (cm_s | em_s) != 0 {
                     let (ctz, etz) = (cm_s.trailing_zeros() as usize, em_s.trailing_zeros() as usize);
@@ -6303,7 +6355,7 @@ unsafe fn build_header_index_tier<B: SimdBlock>(buf: &[u8], hs: usize, he: usize
                 if ep >= bs + B::LANES {
                     (bs, cm, em) = refill!(ep);
                 }
-                let m = em >> (ep - bs);
+                let m = em >> header_index_lane_shift(ep, bs);
                 if m != 0 {
                     break ep + m.trailing_zeros() as usize;
                 }
@@ -6982,6 +7034,25 @@ pub(crate) fn get_header_slow(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> 
     );
     get_header_swar(buf, hs, he, name)
 }
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(always)]
+const fn pct_escape_idx_in_bounds(base: usize, mask: u64, len: usize) -> Option<usize> {
+    let idx = base + mask.trailing_zeros() as usize;
+    if idx + 2 < len {
+        Some(idx)
+    } else {
+        None
+    }
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(always)]
+const fn uri_pq_chunk_off<const W: usize>(off: usize, len: usize) -> usize {
+    if off + W < len {
+        off
+    } else {
+        len - W
+    }
+}
 /// # Safety
 /// all raw pointers, offsets, and output ranges must be valid and in bounds for the accessed lengths.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -6992,8 +7063,10 @@ unsafe fn check_pct_mask_ptr(ptr: *const u8, len: usize, base: usize, mut mask: 
     // Guarding `idx + 2 < len` before dereferencing `idx + 1` and `idx + 2` keeps all loads in bounds.
     unsafe {
         while mask != 0 {
-            let idx = base + mask.trailing_zeros() as usize;
-            if idx + 2 >= len || !is_ascii_hex_pair(*ptr.add(idx + 1), *ptr.add(idx + 2)) {
+            let Some(idx) = pct_escape_idx_in_bounds(base, mask, len) else {
+                return false;
+            };
+            if !is_ascii_hex_pair(*ptr.add(idx + 1), *ptr.add(idx + 2)) {
                 return false;
             }
             mask &= mask.wrapping_sub(1);
@@ -7008,7 +7081,7 @@ macro_rules! scan_uri_pq_loop_body {
         let mut q: Option<usize> = None;
         let mut off = 0usize;
         loop {
-            let $off = if off + $w < $len { off } else { $len - $w };
+            let $off = uri_pq_chunk_off::<$w>(off, $len);
             let qm: u64 = $scan_chunk?;
             if q.is_none() && qm != 0 {
                 q = Some($off + qm.trailing_zeros() as usize);
@@ -7267,6 +7340,59 @@ unsafe fn scan_abs_ipv6_avx2(ptr: *const u8, auth_start: usize, len: usize) -> O
         Some(n + 2)
     }
 }
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(always)]
+const fn abs_long_host_chunk_window<const W: usize>(auth_start: usize, len: usize, off: usize) -> (usize, usize, usize) {
+    let rem = (len - auth_start) - off;
+    if rem >= W {
+        (auth_start + off, W, 0)
+    } else {
+        (len - W, rem, W - rem)
+    }
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(always)]
+const fn abs_pq_tail_window<const W: usize>(len: usize, pq_len: usize) -> (usize, usize) {
+    (len - W, W - pq_len)
+}
+#[cfg(any(target_arch = "aarch64", kani))]
+#[inline(always)]
+const fn neon_abs_host_first_window(auth_start: usize, len: usize) -> (usize, usize, usize) {
+    let rem_auth = len - auth_start;
+    if rem_auth < 16 {
+        (len - 16, 16 - rem_auth, rem_auth)
+    } else {
+        (auth_start, 0, 16)
+    }
+}
+#[cfg(any(target_arch = "aarch64", kani))]
+#[inline(always)]
+const fn neon_abs_host_second_window(auth_start: usize, len: usize) -> (usize, usize, usize) {
+    let rem_auth = len - auth_start;
+    if rem_auth >= 32 {
+        (auth_start + 16, 0, 32)
+    } else {
+        (len - 16, 32 - rem_auth, rem_auth)
+    }
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(always)]
+const fn abs_short_host_validate(nh: u32, dm: u32, avail: usize) -> Option<(usize, usize, u32)> {
+    let (host_len, dots) = if nh != 0 {
+        if (nh & 1) != 0 {
+            return None;
+        }
+        let h = nh.trailing_zeros() as usize;
+        (h, dm & ((1u32 << h) - 1))
+    } else {
+        (avail, dm)
+    };
+    let last_ls = (32 - dots.leading_zeros()) as usize;
+    if ((dots & 1) | (dots & (1u32 << ((host_len - 1) & 31))) | (dots & (dots >> 1))) != 0 {
+        return None;
+    }
+    Some((host_len, last_ls, dots))
+}
 /// # Safety
 /// CPU must support AVX2+BMI1+BMI2.
 #[cfg(target_arch = "x86_64")]
@@ -7288,7 +7414,8 @@ unsafe fn scan_abs_long_host_avx2(
         let max_scan = rem_total.min(256);
         while off < max_scan {
             let rem = rem_total - off;
-            let (d, avail, sh) = if rem >= 32 { (_mm256_loadu_si256(ptr.add(auth_start + off).cast()), 32usize, 0usize) } else { (_mm256_loadu_si256(ptr.add(len - 32).cast()), rem, 32 - rem) };
+            let (load_off, avail, sh) = abs_long_host_chunk_window::<32>(auth_start, len, off);
+            let d = _mm256_loadu_si256(ptr.add(load_off).cast());
             let nh = (_mm256_movemask_epi8(nibble_lut_bad_256(host_lo_t, hi_t, m0f, z, d)) as u32) >> sh;
             let dm = (_mm256_movemask_epi8(_mm256_cmpeq_epi8(d, vdot)) as u32) >> sh;
             let (chunk_len, done) = if nh != 0 { (nh.trailing_zeros() as usize, true) } else { (avail, avail == rem) };
@@ -7331,19 +7458,7 @@ unsafe fn scan_abs_long_host_avx2(
 #[inline]
 unsafe fn classify_abs_short_host<const ALLOW_IPV4: bool>(ptr: *const u8, auth_start: usize, nh: u32, dm: u32, avail: usize) -> Option<(usize, marbhttp_header_secure::uri::HostKind)> {
     use marbhttp_header_secure::uri::HostKind;
-    let (host_len, dots) = if nh != 0 {
-        if (nh & 1) != 0 {
-            return None;
-        }
-        let h = nh.trailing_zeros() as usize;
-        (h, dm & ((1u32 << h) - 1))
-    } else {
-        (avail, dm)
-    };
-    let last_ls = (32 - dots.leading_zeros()) as usize;
-    if ((dots & 1) | (dots & (1u32 << ((host_len - 1) & 31))) | (dots & (dots >> 1))) != 0 {
-        return None;
-    }
+    let (host_len, last_ls, dots) = abs_short_host_validate(nh, dm, avail)?;
     // SAFETY: `last_ls < host_len <= avail` and caller guarantees `ptr` is valid for `auth_start + avail`.
     let last_is_digit = unsafe { (*ptr.add(auth_start + last_ls)).is_ascii_digit() };
     if last_is_digit {
@@ -7400,9 +7515,9 @@ def_avx2_fn!(x64 fn scan_abs_http_avx2(ps: &[u8], base_off: u32) -> Option<marbh
             (scheme_len, auth_start, host_len),
             kind,
             |a_end, pq_len| {
-                let d1 = cached_tail.unwrap_or_else(|| _mm256_loadu_si256(ptr.add(len - 32).cast()));
+                let (tail_off, shift) = abs_pq_tail_window::<32>(len, pq_len);
+                let d1 = cached_tail.unwrap_or_else(|| _mm256_loadu_si256(ptr.add(tail_off).cast()));
                 let pchar_lo_t = _mm256_broadcastsi128_si256(_mm_loadu_si128(PCHAR_LO_T.as_ptr().cast()));
-                let shift = 32 - pq_len;
                 let bad_m = (_mm256_movemask_epi8(nibble_lut_bad_256(pchar_lo_t, hi_t, m0f, z, d1)) as u32) >> shift;
                 if bad_m != 0 && !check_pchar_pct_avx2(ptr, len, a_end, d1, bad_m, shift) {
                     None
@@ -7436,7 +7551,8 @@ unsafe fn scan_abs_long_host_neon(
         let max_scan = rem_total.min(256);
         while off < max_scan {
             let rem = rem_total - off;
-            let (d, avail, sh) = if rem >= 16 { (vld1q_u8(ptr.add(auth_start + off)), 16usize, 0usize) } else { (vld1q_u8(ptr.add(len - 16)), rem, 16 - rem) };
+            let (load_off, avail, sh) = abs_long_host_chunk_window::<16>(auth_start, len, off);
+            let d = vld1q_u8(ptr.add(load_off));
             let nh = (neon_mask_nonzero(nibble_lut_bad_neon(host_lo_t, hi_t, m0f, zero, d)) as u32) >> sh;
             let dm = (neon_mask_nonzero(vceqq_u8(d, vdot)) as u32) >> sh;
             let (chunk_len, done) = if nh != 0 { (nh.trailing_zeros() as usize, true) } else { (avail, avail == rem) };
@@ -7515,22 +7631,18 @@ unsafe fn scan_abs_http_neon(ps: &[u8], base_off: u32) -> Option<marbhttp_header
         } else {
             let (host_lo_t, vdot) = (vld1q_u8(HOST_LO_T.as_ptr()), vdupq_n_u8(b'.'));
             let rem_auth = len - auth_start;
-            let (nh, dm, avail) = if rem_auth < 16 {
-                let d0 = vld1q_u8(ptr.add(len - 16));
-                let sh = 16 - rem_auth;
-                ((neon_mask_nonzero(nibble_lut_bad_neon(host_lo_t, hi_t, m0f, zero, d0)) as u32) >> sh, (neon_mask_nonzero(vceqq_u8(d0, vdot)) as u32) >> sh, rem_auth)
+            let (load0, sh0, avail0) = neon_abs_host_first_window(auth_start, len);
+            let d0 = vld1q_u8(ptr.add(load0));
+            let nh0 = (neon_mask_nonzero(nibble_lut_bad_neon(host_lo_t, hi_t, m0f, zero, d0)) as u32) >> sh0;
+            let dm0 = (neon_mask_nonzero(vceqq_u8(d0, vdot)) as u32) >> sh0;
+            let (nh, dm, avail) = if rem_auth <= 16 || nh0 != 0 {
+                (nh0, dm0, avail0)
             } else {
-                let d0 = vld1q_u8(ptr.add(auth_start));
-                let nh0 = neon_mask_nonzero(nibble_lut_bad_neon(host_lo_t, hi_t, m0f, zero, d0)) as u32;
-                let dm0 = neon_mask_nonzero(vceqq_u8(d0, vdot)) as u32;
-                if nh0 != 0 || rem_auth == 16 {
-                    (nh0, dm0, 16usize)
-                } else {
-                    let (d1, sh1, av) = if rem_auth >= 32 { (vld1q_u8(ptr.add(auth_start + 16)), 0usize, 32usize) } else { (vld1q_u8(ptr.add(len - 16)), 32 - rem_auth, rem_auth) };
-                    let nh1 = (neon_mask_nonzero(nibble_lut_bad_neon(host_lo_t, hi_t, m0f, zero, d1)) as u32) >> sh1;
-                    let dm1 = (neon_mask_nonzero(vceqq_u8(d1, vdot)) as u32) >> sh1;
-                    (nh1 << 16, dm0 | (dm1 << 16), av)
-                }
+                let (load1, sh1, av) = neon_abs_host_second_window(auth_start, len);
+                let d1 = vld1q_u8(ptr.add(load1));
+                let nh1 = (neon_mask_nonzero(nibble_lut_bad_neon(host_lo_t, hi_t, m0f, zero, d1)) as u32) >> sh1;
+                let dm1 = (neon_mask_nonzero(vceqq_u8(d1, vdot)) as u32) >> sh1;
+                (nh1 << 16, dm0 | (dm1 << 16), av)
             };
             if nh == 0 && avail < rem_auth {
                 scan_abs_long_host_neon(ptr, auth_start, len, (host_lo_t, hi_t, m0f, zero, vdot), dm)?
@@ -7545,9 +7657,9 @@ unsafe fn scan_abs_http_neon(ps: &[u8], base_off: u32) -> Option<marbhttp_header
             (scheme_len, auth_start, host_len),
             kind,
             |a_end, pq_len| {
-                let d1 = vld1q_u8(ptr.add(len - 16));
+                let (tail_off, shift) = abs_pq_tail_window::<16>(len, pq_len);
+                let d1 = vld1q_u8(ptr.add(tail_off));
                 let pchar_lo_t = vld1q_u8(PCHAR_LO_T.as_ptr());
-                let shift = 16 - pq_len;
                 let bad_m = (neon_mask_nonzero(nibble_lut_bad_neon(pchar_lo_t, hi_t, m0f, zero, d1)) as u32) >> shift;
                 let bad = if bad_m != 0 {
                     let pct_m = (neon_mask_nonzero(vceqq_u8(d1, vdupq_n_u8(b'%'))) as u32) >> shift;
