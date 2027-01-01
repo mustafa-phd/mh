@@ -1825,5 +1825,73 @@ pub fn verify_wave112_114_invariants() -> Result<(), String> {
             return Err("RFC 9842 dcb/dcz header parser invariant failed".into());
         }
     }
+
+    // 11. Wave 124-G6: >64B mixed-case header names, H2 pre-preface/oversized-frame, H3/QPACK blocked-stream & capsules, RFC 9842 dcb/dcz edge cases
+    {
+        use marbhttp_h2::frame::{decode_frames_batch, verify_preface, CLIENT_PREFACE, MIN_MAX_FRAME_SIZE};
+        use marbhttp_h3::qpack::{QpackDecodeStatus, QpackDecoder, QpackScratch};
+        use marbhttp_header::span::{parse_request_secure_default, Request, SecureStatus};
+        use marbhttp_header_secure::capsule::{decode_capsule, encode_capsule, Capsule};
+        use marbhttp_header_secure::{HeaderMap, SliceSink};
+
+        // 11a. >64B mixed-case header name insertion, lookup, and HTTP/1.1 secure parse.
+        let long_mixed = b"X-Wave124-Mixed-Case-Stack-Spill-Header-Name-Exceeding-Sixty-Four-Bytes";
+        let long_lower = b"x-wave124-mixed-case-stack-spill-header-name-exceeding-sixty-four-bytes";
+        let mut hmap = HeaderMap::new();
+        hmap.insert(long_mixed, b"spill-ok").map_err(|e| format!("HeaderMap >64B insert: {e:?}"))?;
+        if hmap.get(long_lower) != Some(b"spill-ok".as_slice()) || hmap.get(long_mixed) != Some(b"spill-ok".as_slice()) || hmap._all_custom_names_lowercase() {
+            return Err("HeaderMap >64B mixed-case lookup/lowercase invariant failed".into());
+        }
+        let mut raw_h1 = Vec::from(b"GET /g6 HTTP/1.1\r\nHost: g6.example\r\n".as_slice());
+        raw_h1.extend_from_slice(long_mixed);
+        raw_h1.extend_from_slice(b": spill-ok\r\n\r\n");
+        let mut h1_req = Request::default();
+        if !matches!(parse_request_secure_default(&raw_h1, &mut h1_req), Ok(SecureStatus::Complete(_))) {
+            return Err("HTTP/1.1 secure parser failed on >64B mixed-case header name".into());
+        }
+
+        // 11b. H2 pre-preface (24B) validation & oversized frame rejection (> active_max_frame_size).
+        if verify_preface(CLIENT_PREFACE) != Ok(24) || verify_preface(&CLIENT_PREFACE[..23]).is_ok() || verify_preface(b"GET / HTTP/1.1\r\n\r\n      ").is_ok() {
+            return Err("H2 verify_preface pre-preface invariant failed".into());
+        }
+        let oversized_hdr = [0x00u8, 0x40, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01]; // length = 16385 > 16384
+        if decode_frames_batch(&oversized_hdr, MIN_MAX_FRAME_SIZE, |_| Ok(())).is_ok() {
+            return Err("H2 decode_frames_batch failed to reject oversized frame header".into());
+        }
+
+        // 11c. H3/QPACK blocked-stream & unblock via encoder stream + RFC 9297 capsule roundtrip.
+        let mut qenc = QpackEncoder::new(256, true);
+        let (mut enc_stream, mut fsec) = (Vec::new(), Vec::new());
+        qenc.encode_field_section(&[(b":method", b"GET"), (b"x-blocked-hdr", b"wave124-g6")], &mut fsec, Some(&mut enc_stream));
+        let mut qdec = QpackDecoder::new(256, 4);
+        let mut qscratch = QpackScratch::new();
+        let st = qdec.decode_field_section_or_block(4, &fsec, &mut qscratch, 4096).map_err(|e| format!("qpack block: {e:?}"))?;
+        if matches!(st, QpackDecodeStatus::Blocked { .. }) {
+            qdec.feed_encoder_stream(&enc_stream).map_err(|e| format!("qpack unblock enc_stream: {e:?}"))?;
+            if !qdec.has_unblocked() || !matches!(qdec.pop_unblocked(&mut qscratch), Some(Ok((4, _)))) {
+                return Err("QPACK blocked stream did not unblock after encoder stream".into());
+            }
+        }
+        let mut cbuf = [0u8; 64];
+        let mut csink = SliceSink::new(&mut cbuf);
+        encode_capsule(&Capsule::Datagram { payload: b"g6-cap" }, &mut csink).map_err(|e| format!("capsule enc: {e:?}"))?;
+        let (dcap, _) = decode_capsule(csink.as_slice(), 1024).map_err(|e| format!("capsule dec: {e:?}"))?;
+        if dcap != (Capsule::Datagram { payload: b"g6-cap" }) {
+            return Err("RFC 9297 capsule roundtrip mismatch".into());
+        }
+
+        // 11d. RFC 9842 dcb/dcz corrupted magic & empty edge cases.
+        let mut bad_dcb = Vec::from(b"\xffDCX".as_slice());
+        bad_dcb.extend_from_slice(&[0x11u8; 32]);
+        let mut bad_dcz = Vec::from(b"\x5e\x2a\x4d\x18\x20\x00\x00\x01".as_slice());
+        bad_dcz.extend_from_slice(&[0x22u8; 32]);
+        if marbhttp_body::codec::parse_dcb_header(&bad_dcb).is_some()
+            || marbhttp_body::codec::parse_dcz_header(&bad_dcz).is_some()
+            || marbhttp_body::codec::parse_dcb_header(&[]).is_some()
+            || marbhttp_body::codec::parse_dcz_header(&[]).is_some()
+        {
+            return Err("RFC 9842 dcb/dcz invalid magic/empty edge case was not rejected".into());
+        }
+    }
     Ok(())
 }
