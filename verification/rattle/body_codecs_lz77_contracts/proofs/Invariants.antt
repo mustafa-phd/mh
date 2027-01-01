@@ -2,6 +2,14 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.body_codecs_lz77_contracts.crate.given use
+    codec_f6_lz77_hash_chain_match_finder_fsm_loop-given,
+    codec_f6_fse_ans_table_state_transition_fsm_loop-given,
+    codec_f6_brotli_metablock_ctx_map_cmd_fsm_loop-given,
+    codec_f6_deflate_dynamic_huff_kraft_rle_fsm_loop-given,
+    codec_rfc9842_dcb_dcz_stacked_transcode_fsm_loop-given,
+    codec_rfc1950_zlib_fdict_full_flush_sync_fsm_loop-given,
+    codec_writer_feature_aware_fail_early_fsm_loop-given,
+    codec_transcode_policy_expansion_budget_fsm_loop-given,
     codec_brotli_metablock_switch_and_ring_window_fsm_loop-given,
     codec_zstd_frame_block_fse_and_xxh64_fsm_loop-given,
     codec_deflate_gzip_zlib_window_and_crc_fsm_loop-given,
@@ -1862,5 +1870,53 @@ codec_zstd_frame_block_fse_and_xxh64_fsm_loop = record {
 abbrev pub codec_deflate_gzip_zlib_window_and_crc_fsm_loop {𝓁} : codec_deflate_gzip_zlib_window_and_crc_fsm_loop-given {𝓁, _}
 codec_deflate_gzip_zlib_window_and_crc_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.out_bytes ≤ now.max_out);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub codec_rfc9842_dcb_dcz_stacked_transcode_fsm_loop {𝓁} : codec_rfc9842_dcb_dcz_stacked_transcode_fsm_loop-given {𝓁, _}
+codec_rfc9842_dcb_dcz_stacked_transcode_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.out_bytes ≤ now.max_out) × (now.dict_matched ≤ 1) × (10 ≤ now.wbits) × (now.wbits ≤ 24);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub codec_rfc1950_zlib_fdict_full_flush_sync_fsm_loop {𝓁} : codec_rfc1950_zlib_fdict_full_flush_sync_fsm_loop-given {𝓁, _}
+codec_rfc1950_zlib_fdict_full_flush_sync_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.out_bytes ≤ now.max_out) × (now.flush_markers ≤ now.n) × (now.adler_ok ≤ now.n);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub codec_writer_feature_aware_fail_early_fsm_loop {𝓁} : codec_writer_feature_aware_fail_early_fsm_loop-given {𝓁, _}
+codec_writer_feature_aware_fail_early_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.encs.now) × (now.i ≤ now.n) × (now.written ≤ now.max_out) × (now.rejected ≤ now.n);
+  loop-i-measure = λ now. length now.encs - now.i;
+}
+
+abbrev pub codec_transcode_policy_expansion_budget_fsm_loop {𝓁} : codec_transcode_policy_expansion_budget_fsm_loop-given {𝓁, _}
+codec_transcode_policy_expansion_budget_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.layers ≤ now.max_layers) × (now.out_bytes ≤ now.max_out);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub codec_f6_lz77_hash_chain_match_finder_fsm_loop {𝓁} : codec_f6_lz77_hash_chain_match_finder_fsm_loop-given {𝓁, _}
+codec_f6_lz77_hash_chain_match_finder_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.matches ≤ now.max_matches) × (now.max_dist_seen ≤ now.win_size);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub codec_f6_fse_ans_table_state_transition_fsm_loop {𝓁} : codec_f6_fse_ans_table_state_transition_fsm_loop-given {𝓁, _}
+codec_f6_fse_ans_table_state_transition_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.states_ok ≤ now.max_states) × (5 ≤ now.table_log) × (now.table_log ≤ 12);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub codec_f6_brotli_metablock_ctx_map_cmd_fsm_loop {𝓁} : codec_f6_brotli_metablock_ctx_map_cmd_fsm_loop-given {𝓁, _}
+codec_f6_brotli_metablock_ctx_map_cmd_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.metablocks ≤ now.max_mb) × (now.last_ctx ≤ 255);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub codec_f6_deflate_dynamic_huff_kraft_rle_fsm_loop {𝓁} : codec_f6_deflate_dynamic_huff_kraft_rle_fsm_loop-given {𝓁, _}
+codec_f6_deflate_dynamic_huff_kraft_rle_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.syms ≤ now.max_syms) × (now.kraft_bad ≡ 0);
   loop-i-measure = λ now. length now.ops - now.i;
 }

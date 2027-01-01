@@ -2,6 +2,10 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.header_secure_auth_sig_contracts.crate.given use
+    auth_f6_hardened_response_headers_preset_fsm_loop-given,
+    auth_f6_clear_site_data_wildcard_escape_fsm_loop-given,
+    auth_f6_ed25519_sign_verify_seed_lifecycle_fsm_loop-given,
+    auth_f6_hmac_sha_streaming_and_ct_eq_fsm_loop-given,
     auth_clear_site_data_quoted_comma_escape_fsm_loop-given,
     auth_http_sig_covered_components_max64_fsm_loop-given,
     auth_browser_sec_fetch_metadata_and_permissions_fsm_loop-given,
@@ -1035,5 +1039,29 @@ auth_browser_sec_fetch_metadata_and_permissions_fsm_loop = record {
 abbrev pub auth_client_cert_and_hsts_preload_policy_fsm_loop {𝓁} : auth_client_cert_and_hsts_preload_policy_fsm_loop-given {𝓁, _}
 auth_client_cert_and_hsts_preload_policy_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.chain_len ≤ now.max_chain) × (now.der_bytes ≤ now.max_der_bytes) × (now.max_age ≤ now.max_age_cap);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub auth_f6_hardened_response_headers_preset_fsm_loop {𝓁} : auth_f6_hardened_response_headers_preset_fsm_loop-given {𝓁, _}
+auth_f6_hardened_response_headers_preset_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.emitted ≤ now.max_headers) × (now.conflicts ≡ 0) × (now.last_decision ≤ 2);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub auth_f6_clear_site_data_wildcard_escape_fsm_loop {𝓁} : auth_f6_clear_site_data_wildcard_escape_fsm_loop-given {𝓁, _}
+auth_f6_clear_site_data_wildcard_escape_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.tokens ≤ now.max_tokens) × (now.bad_escapes ≡ 0);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub auth_f6_ed25519_sign_verify_seed_lifecycle_fsm_loop {𝓁} : auth_f6_ed25519_sign_verify_seed_lifecycle_fsm_loop-given {𝓁, _}
+auth_f6_ed25519_sign_verify_seed_lifecycle_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.sigs_done ≤ now.max_sigs) × (now.live_seeds ≤ now.max_sigs);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub auth_f6_hmac_sha_streaming_and_ct_eq_fsm_loop {𝓁} : auth_f6_hmac_sha_streaming_and_ct_eq_fsm_loop-given {𝓁, _}
+auth_f6_hmac_sha_streaming_and_ct_eq_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.blocks ≤ now.max_blocks) × (now.mismatches ≤ now.max_blocks);
   loop-i-measure = λ now. length now.ops - now.i;
 }

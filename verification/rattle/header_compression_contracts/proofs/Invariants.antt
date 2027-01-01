@@ -2,6 +2,15 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.header_compression_contracts.crate.given use
+    hc_f6_hpack_huffman_eos_padding_fsm_loop-given,
+    hc_f6_qpack_blocked_stream_ric_evict_fsm_loop-given,
+    hc_f6_hpack_qpack_static_dyn_dispatch_fsm_loop-given,
+    hc_f6_prefix_varint_continuation_fsm_loop-given,
+    hc_hpack_miss_val_fp_livelock_guard_fsm_loop-given,
+    hc_hpack_h2c_inline_to_heap_promote_fsm_loop-given,
+    hc_qpack_dyn_tpl_var_cache_ric_delta_fsm_loop-given,
+    hc_hpack_split_str_huffman_bounds_fsm_loop-given,
+    hc_hpack_upgrade_reset_and_size_updates_fsm_loop-given,
     hc_hpack_full_wire_decoder_and_table_sync_fsm_loop-given,
     hc_qpack_field_section_ric_and_base_decode_fsm_loop-given,
     hc_huffman_bit_accumulator_fast_slow_eos_fsm_loop-given,
@@ -104,7 +113,12 @@ from Rattle.header_compression_contracts.crate.given use
     hpack_enc_tx_pending_flush_scan-given,
     qpack_static_blob_span_unpack-given,
     qpack_fast_cache_meta_eq_scan-given,
-    qpack_dyn_sec_refs_apply_scan-given
+    qpack_dyn_sec_refs_apply_scan-given,
+    hc_f6_hpack_dynamic_ring_and_encoder_cache_fsm_loop-given,
+    hc_f6_qpack_encoder_decoder_stream_sync_fsm_loop-given,
+    hc_f6_huffman_canonical_tree_and_prefixed_int_fsm_loop-given,
+    hc_f6_hpack_rfc7541_static_dyn_huff_block_fsm_loop-given,
+    hc_f6_qpack_ric_delta_base_blocked_queue_fsm_loop-given
 from Rattle.header_compression_contracts.specs use
     all_hpack_idx_valid,
     all_in_qpack_window,
@@ -1306,4 +1320,88 @@ abbrev pub hc_huffman_bit_accumulator_fast_slow_eos_fsm_loop {𝓁} : hc_huffman
 hc_huffman_bit_accumulator_fast_slow_eos_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.bytes.now) × (now.i ≤ now.n) × (now.out_len ≤ now.max_out);
   loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub hc_hpack_miss_val_fp_livelock_guard_fsm_loop {𝓁} : hc_hpack_miss_val_fp_livelock_guard_fsm_loop-given {𝓁, _}
+hc_hpack_miss_val_fp_livelock_guard_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.fps.now) × (now.i ≤ now.n) × (now.probes ≤ now.max_probes) × (now.stalls ≡ 0);
+  loop-i-measure = λ now. length now.fps - now.i;
+}
+
+abbrev pub hc_hpack_h2c_inline_to_heap_promote_fsm_loop {𝓁} : hc_hpack_h2c_inline_to_heap_promote_fsm_loop-given {𝓁, _}
+hc_hpack_h2c_inline_to_heap_promote_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.lens.now) × (now.i ≤ now.n) × (now.total_bytes ≤ now.max_bytes) × (now.hdrs ≤ now.max_hdrs);
+  loop-i-measure = λ now. length now.lens - now.i;
+}
+
+abbrev pub hc_qpack_dyn_tpl_var_cache_ric_delta_fsm_loop {𝓁} : hc_qpack_dyn_tpl_var_cache_ric_delta_fsm_loop-given {𝓁, _}
+hc_qpack_dyn_tpl_var_cache_ric_delta_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.max_delta ≤ now.max_entries) × (now.blocked ≤ now.max_blocked);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hc_hpack_split_str_huffman_bounds_fsm_loop {𝓁} : hc_hpack_split_str_huffman_bounds_fsm_loop-given {𝓁, _}
+hc_hpack_split_str_huffman_bounds_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.buf.now) × (now.i ≤ now.n) × (now.pos ≤ now.n) × (now.decoded ≤ now.n);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub hc_hpack_upgrade_reset_and_size_updates_fsm_loop {𝓁} : hc_hpack_upgrade_reset_and_size_updates_fsm_loop-given {𝓁, _}
+hc_hpack_upgrade_reset_and_size_updates_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.table_sz ≤ now.proto_max) × (now.updates ≤ now.max_updates);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hc_f6_hpack_huffman_eos_padding_fsm_loop {𝓁} : hc_f6_hpack_huffman_eos_padding_fsm_loop-given {𝓁, _}
+hc_f6_hpack_huffman_eos_padding_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.syms ≤ now.max_syms) × (now.eos_faults ≡ 0);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hc_f6_qpack_blocked_stream_ric_evict_fsm_loop {𝓁} : hc_f6_qpack_blocked_stream_ric_evict_fsm_loop-given {𝓁, _}
+hc_f6_qpack_blocked_stream_ric_evict_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.blocked ≤ now.max_blocked) × (now.table_bytes ≤ now.max_table_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hc_f6_hpack_qpack_static_dyn_dispatch_fsm_loop {𝓁} : hc_f6_hpack_qpack_static_dyn_dispatch_fsm_loop-given {𝓁, _}
+hc_f6_hpack_qpack_static_dyn_dispatch_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.last_static ≤ 98) × (now.dyn_cnt ≤ now.max_dyn);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hc_f6_prefix_varint_continuation_fsm_loop {𝓁} : hc_f6_prefix_varint_continuation_fsm_loop-given {𝓁, _}
+hc_f6_prefix_varint_continuation_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.decoded ≤ now.max_decoded) × (now.overflows ≡ 0);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hc_f6_hpack_dynamic_ring_and_encoder_cache_fsm_loop {𝓁} : hc_f6_hpack_dynamic_ring_and_encoder_cache_fsm_loop-given {𝓁, _}
+hc_f6_hpack_dynamic_ring_and_encoder_cache_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used_bytes ≤ now.max_cap) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hc_f6_qpack_encoder_decoder_stream_sync_fsm_loop {𝓁} : hc_f6_qpack_encoder_decoder_stream_sync_fsm_loop-given {𝓁, _}
+hc_f6_qpack_encoder_decoder_stream_sync_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.krc ≤ now.ins_cnt) × (now.dropped ≤ now.krc);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hc_f6_huffman_canonical_tree_and_prefixed_int_fsm_loop {𝓁} : hc_f6_huffman_canonical_tree_and_prefixed_int_fsm_loop-given {𝓁, _}
+hc_f6_huffman_canonical_tree_and_prefixed_int_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.out_bytes ≤ now.max_out) × (now.rem_bits < 8);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hc_f6_hpack_rfc7541_static_dyn_huff_block_fsm_loop {𝓁} : hc_f6_hpack_rfc7541_static_dyn_huff_block_fsm_loop-given {𝓁, _}
+hc_f6_hpack_rfc7541_static_dyn_huff_block_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.hdr_cnt ≤ now.max_hdrs) × (now.list_bytes ≤ now.max_list_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hc_f6_qpack_ric_delta_base_blocked_queue_fsm_loop {𝓁} : hc_f6_qpack_ric_delta_base_blocked_queue_fsm_loop-given {𝓁, _}
+hc_f6_qpack_ric_delta_base_blocked_queue_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.blocked ≤ now.max_blocked) × (now.queued_bytes ≤ now.max_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
 }

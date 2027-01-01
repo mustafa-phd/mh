@@ -158,3 +158,35 @@ wsc_ws_handshake_subprotos_bounded_spec cnt cap = leb cnt cap
 abbrev pub wsc_priority_urgency_valid_spec : ℕ → Bool
 wsc_priority_urgency_valid_spec u = leb u 7
 
+-- Wave 124-F6: Proxy-Status param length (1024B), Redirect sanitization, Cache freshness & Alt-Svc
+abbrev pub wsc_f6_proxy_status_entries_bounded_spec : ℕ → ℕ → Bool
+wsc_f6_proxy_status_entries_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub wsc_f6_proxy_param_len_bounded_spec : ℕ → Bool
+wsc_f6_proxy_param_len_bounded_spec len = leb len 1024
+
+abbrev pub wsc_f6_redirect_hops_bounded_spec : ℕ → ℕ → Bool
+wsc_f6_redirect_hops_bounded_spec hops cap = leb hops cap
+
+abbrev pub wsc_f6_cred_leaks_zero_spec : ℕ → Bool
+wsc_f6_cred_leaks_zero_spec leaks = eqb leaks 0
+
+abbrev pub wsc_f6_cache_entries_bounded_spec : ℕ → ℕ → Bool
+wsc_f6_cache_entries_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub wsc_f6_cache_age_bounded_spec : ℕ → ℕ → Bool
+wsc_f6_cache_age_bounded_spec age cap = leb age cap
+
+abbrev pub wsc_f6_altsvc_entries_bounded_spec : ℕ → ℕ → Bool
+wsc_f6_altsvc_entries_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub wsc_f6_altsvc_ma_bounded_spec : ℕ → ℕ → Bool
+wsc_f6_altsvc_ma_bounded_spec ma cap = leb ma cap
+
+abbrev pub wsc_f6_cors_origins_bounded_spec : ℕ → ℕ → Bool
+wsc_f6_cors_origins_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub wsc_f6_csp_directives_bounded_spec : ℕ → ℕ → Bool
+wsc_f6_csp_directives_bounded_spec cnt cap = leb cnt cap
+
+

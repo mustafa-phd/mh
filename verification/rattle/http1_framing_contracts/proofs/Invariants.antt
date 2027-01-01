@@ -2,6 +2,11 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.http1_framing_contracts.crate.given use
+    h1_neon_request_resume_partial_read_fsm_loop-given,
+    h1_encode_request_head_crlf_guard_fsm_loop-given,
+    h1_response_1xx_204_304_bodyless_framing_fsm_loop-given,
+    h1_single_hdr_tail_avx2_ows_boundary_fsm_loop-given,
+    h1_encode_response_map_wire_budget_fsm_loop-given,
     h1_media_type_params_and_nosniff_policy_fsm_loop-given,
     h1_rfc8288_link_header_preload_and_rel_fsm_loop-given,
     h1_redirect_chain_method_rewrite_and_cred_strip_fsm_loop-given,
@@ -632,5 +637,35 @@ abbrev pub h1_rfc8288_link_header_preload_and_rel_fsm_loop {𝓁} : h1_rfc8288_l
 h1_rfc8288_link_header_preload_and_rel_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.links_cnt ≤ now.max_links) × (now.total_bytes ≤ now.max_bytes);
   loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_neon_request_resume_partial_read_fsm_loop {𝓁} : h1_neon_request_resume_partial_read_fsm_loop-given {𝓁, _}
+h1_neon_request_resume_partial_read_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.chunk_lens.now) × (now.i ≤ now.n) × (now.cursor ≤ now.total_bytes) × (now.hdrs ≤ now.max_headers);
+  loop-i-measure = λ now. length now.chunk_lens - now.i;
+}
+
+abbrev pub h1_encode_request_head_crlf_guard_fsm_loop {𝓁} : h1_encode_request_head_crlf_guard_fsm_loop-given {𝓁, _}
+h1_encode_request_head_crlf_guard_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.buf.now) × (now.i ≤ now.n) × (now.written ≤ now.max_wire) × (now.bad_ctl ≡ 0);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub h1_response_1xx_204_304_bodyless_framing_fsm_loop {𝓁} : h1_response_1xx_204_304_bodyless_framing_fsm_loop-given {𝓁, _}
+h1_response_1xx_204_304_bodyless_framing_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.statuses.now) × (now.i ≤ now.n) × (now.bodyless ≤ now.n) × (now.forbidden_body ≡ 0);
+  loop-i-measure = λ now. length now.statuses - now.i;
+}
+
+abbrev pub h1_single_hdr_tail_avx2_ows_boundary_fsm_loop {𝓁} : h1_single_hdr_tail_avx2_ows_boundary_fsm_loop-given {𝓁, _}
+h1_single_hdr_tail_avx2_ows_boundary_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.buf.now) × (now.i ≤ now.n) × (now.consumed ≤ now.n) × (now.heads ≤ now.max_heads);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub h1_encode_response_map_wire_budget_fsm_loop {𝓁} : h1_encode_response_map_wire_budget_fsm_loop-given {𝓁, _}
+h1_encode_response_map_wire_budget_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.name_lens.now) × (now.i ≤ now.n) × (now.hdrs ≤ now.max_headers) × (now.written ≤ now.max_wire);
+  loop-i-measure = λ now. length now.name_lens - now.i;
 }
 
