@@ -49,14 +49,16 @@ crate::doc_enum! {
 crate::pub_getters! {
     "Returns `true` if `cache_control` contains the RFC 9111 `no-transform` directive (ASCII case-insensitive), properly skipping quoted-string parameter values." =>
         fn has_no_transform(cache_control: &[u8]) -> bool = crate::cond::parse_cache_control(cache_control).is_ok_and(|cc| cc.no_transform());
+    "Returns `true` if `etag` (trimmed of OWS) has the case-sensitive RFC 9110 §8.8.3 weak prefix `W/`." => fn is_weak_etag(etag: &[u8]) -> bool = trim_ows(etag).starts_with(b"W/");
+    #[inline] fn weaken_etag[S: ByteSink + ?Sized](etag: &[u8], out: &mut S) -> Result<usize, TranscodeError> =>
+        weaken_etag_dyn(etag, &mut crate::sink::DynSinkRef(out)), "Transactionally weakens a strong RFC 9110 §8.8.3 `ETag` (`\"abc\"` -> `W/\"abc\"`), preserving already-weak tags (`W/\"abc\"`) unchanged.";
+    #[cfg(feature = "alloc")] fn weaken_etag_header(etag: &[u8]) -> Result<alloc::vec::Vec<u8>, TranscodeError> =>
+        { let mut out = alloc::vec::Vec::with_capacity(etag.len().saturating_add(2)); weaken_etag(etag, &mut out)?; Ok(out) }, "Weakens a strong `ETag` into a newly allocated `Vec<u8>`.";
 }
 /// Returns `true` if neither `req_cache_control` nor `resp_cache_control` contains `no-transform` (RFC 9111 §5.2.1.6 and §5.2.2.6).
 #[inline]
 pub fn allows_transcode(req_cache_control: Option<&[u8]>, resp_cache_control: Option<&[u8]>) -> bool {
     !req_cache_control.is_some_and(has_no_transform) && !resp_cache_control.is_some_and(has_no_transform)
-}
-crate::pub_getters! {
-    "Returns `true` if `etag` (trimmed of OWS) has the case-sensitive RFC 9110 §8.8.3 weak prefix `W/`." => fn is_weak_etag(etag: &[u8]) -> bool = trim_ows(etag).starts_with(b"W/");
 }
 /// Validates an RFC 9110 §8.8.3 `entity-tag` (`[ "W/" ] DQUOTE *etagc DQUOTE`).
 ///
@@ -65,23 +67,9 @@ crate::pub_getters! {
 pub fn is_valid_etag(etag: &[u8]) -> bool {
     crate::cond::parse_etag(etag).is_ok()
 }
-#[inline(never)]
-fn weaken_etag_dyn(etag: &[u8], out: &mut dyn ByteSink) -> Result<usize, TranscodeError> {
-    let mut parsed = crate::cond::parse_etag(etag).map_err(|_| TranscodeError::InvalidETag)?;
-    parsed.weak = true;
-    parsed.encode(out).map_err(Into::into)
-}
-/// Transactionally weakens a strong RFC 9110 §8.8.3 `ETag` (`"abc"` -> `W/"abc"`), preserving already-weak tags (`W/"abc"`) unchanged.
-#[inline]
-pub fn weaken_etag<S: ByteSink + ?Sized>(etag: &[u8], out: &mut S) -> Result<usize, TranscodeError> {
-    weaken_etag_dyn(etag, &mut crate::sink::DynSinkRef(out))
-}
-/// Weakens a strong `ETag` into a newly allocated `Vec<u8>`.
-#[cfg(feature = "alloc")]
-pub fn weaken_etag_header(etag: &[u8]) -> Result<alloc::vec::Vec<u8>, TranscodeError> {
-    let mut out = alloc::vec::Vec::with_capacity(etag.len().saturating_add(2));
-    weaken_etag(etag, &mut out)?;
-    Ok(out)
+crate::priv_fns! {
+    #[inline(never)] fn weaken_etag_dyn(etag: &[u8], out: &mut dyn ByteSink) -> Result<usize, TranscodeError> =>
+        { let mut parsed = crate::cond::parse_etag(etag).map_err(|_| TranscodeError::InvalidETag)?; parsed.weak = true; parsed.encode(out).map_err(Into::into) };
 }
 /// Strips `Range` and `If-Range` request headers before forwarding a request whose response will be transcoded, preventing mismatched byte-range responses (RFC 9110 §14.2 / §13.1.5).
 ///
@@ -424,14 +412,8 @@ pub struct TranscodePlan {
 impl TranscodePlan {
     crate::pub_getters! {
         #[inline(always)] const is_pass_through(&self) -> bool => matches!(self.action, TranscodeAction::PassThrough { .. }), "Returns `true` if the origin representation must be forwarded untouched.";
-    }
-    /// Returns the [`TranscodeGuardReason`] if a safety guard blocked transcoding, or `None`.
-    #[inline(always)]
-    pub const fn guard_reason(&self) -> Option<TranscodeGuardReason> {
-        match self.action {
-            TranscodeAction::PassThrough { guard, .. } => guard,
-            _ => None,
-        }
+        #[inline(always)] const fn guard_reason(&self) -> Option<TranscodeGuardReason> =>
+            match self.action { TranscodeAction::PassThrough { guard, .. } => guard, _ => None, }, "Returns the [`TranscodeGuardReason`] if a safety guard blocked transcoding, or `None`.";
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -501,13 +483,6 @@ pub struct AcceptEncoding {
 }
 crate::impl_default!(AcceptEncoding => Self::identity_only());
 impl AcceptEncoding {
-    /// Returns an [`AcceptEncoding`] accepting only `identity` (`q=1.0`).
-    #[inline(always)]
-    pub const fn identity_only() -> Self {
-        let mut explicit = [None; 7];
-        explicit[TranscodeEncoding::Identity.index()] = Some(1000);
-        Self { explicit, wildcard: None }
-    }
     /// Parses an RFC 9110 §12.5.3 `Accept-Encoding` header value with zero heap allocations.
     pub fn parse(raw: &[u8]) -> Result<Self, TranscodeError> {
         let parsed = crate::media::parse_accept_encoding_transcode(raw).map_err(|_| TranscodeError::InvalidAcceptEncoding)?;
@@ -519,6 +494,8 @@ impl AcceptEncoding {
         #[inline(always)] const accepts(self, enc: TranscodeEncoding) -> bool => self.quality(enc) > 0, "Returns `true` if `enc` is acceptable (`quality(enc) > 0`).";
         "Selects the highest-quality acceptable encoding from `preference`, optionally permitting RFC 9842 dictionary-compressed codings (`dcb`/`dcz`) when `allow_dict` is `true`." =>
             fn select(self, preference: &[TranscodeEncoding], allow_dict: bool) -> Option<TranscodeEncoding> = self.select_filtered(preference, |enc| allow_dict || !enc.is_dictionary_compressed());
+        #[inline(always)] const fn identity_only() -> Self =>
+            { let mut explicit = [None; 7]; explicit[TranscodeEncoding::Identity.index()] = Some(1000); Self { explicit, wildcard: None } }, "Returns an [`AcceptEncoding`] accepting only `identity` (`q=1.0`).";
     }
     /// Returns the effective q-value (`0..=1000`) for `enc`.
     ///

@@ -422,7 +422,8 @@ impl FramingState {
                 }
             }
             14 => {
-                let ns = pre.get(no..no + 14)?;
+                crate::ret_if!(no + 14 > pre.len(), None);
+                let ns = &pre[no..no + 14];
                 if (ns[0] | 0x20) == b'c' {
                     if _swar::is_content_length_14(ns) {
                         crate::ret_if!(scan.has_cl() || (IS_RESP && (code < 200 || code == 204)), None);
@@ -434,8 +435,8 @@ impl FramingState {
                 }
             }
             17 => {
-                let ns = pre.get(no..no + 17)?;
-                if _swar::is_transfer_encoding_17(ns) {
+                crate::ret_if!(no + 17 > pre.len(), None);
+                if _swar::is_transfer_encoding_17(&pre[no..no + 17]) {
                     crate::ret_if!(scan.is_chunked() || ver != 1 || (IS_RESP && (code < 200 || code == 204 || code == 304)), None);
                     if eq_ascii_7(hdr.value.get(pre)?, b"chun", b"nked") {
                         scan.flags |= FusedScan::FL_TE_CHUNKED;

@@ -69,14 +69,9 @@ impl fmt::Display for StrictTransportSecurity {
         f.write_str(core::str::from_utf8(&buf[..n]).map_err(|_| fmt::Error)?)
     }
 }
-#[inline(always)]
-fn skip_delim(input: &[u8], i: &mut usize) -> Result<(), HstsError> {
-    *i = skip_ows(input, *i);
-    if *i < input.len() {
-        ensure!(input[*i] == b';', HstsError::InvalidSyntax);
-        *i += 1;
-    }
-    Ok(())
+crate::priv_fns! {
+    #[inline(always)] fn skip_delim(input: &[u8], i: &mut usize) -> Result<(), HstsError> =>
+        { *i = skip_ows(input, *i); if *i < input.len() { ensure!(input[*i] == b';', HstsError::InvalidSyntax); *i += 1; } Ok(()) };
 }
 #[cold]
 #[inline(never)]

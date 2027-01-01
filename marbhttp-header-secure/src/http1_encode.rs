@@ -145,36 +145,15 @@ fn validate_one_header<'a, const PREVALIDATED: bool>(
     }
     Ok(())
 }
-#[inline(always)]
-pub(crate) const fn http1_status_prefix_version(version: u8, status: u16) -> [u8; 13] {
-    [b'H', b'T', b'T', b'P', b'/', b'1', b'.', b'0' + version, b' ', b'0' + (status / 100) as u8, b'0' + ((status / 10) % 10) as u8, b'0' + (status % 10) as u8, b' ']
-}
-#[inline(always)]
-pub(crate) const fn http1_status_prefix(status: u16) -> [u8; 13] {
-    http1_status_prefix_version(1, status)
-}
-#[inline(always)]
-fn http1_req_version_bytes(version: u8) -> Result<&'static [u8], Http1EncodeError> {
-    match version {
-        0 => Ok(b" HTTP/1.0\r\n"),
-        1 => Ok(b" HTTP/1.1\r\n"),
-        _ => Err(Http1EncodeError::Security(SecureError::Parse(ParseError::Invalid))),
-    }
-}
-#[inline(always)]
-fn write_hdr_direct<S: ByteSink + ?Sized>(out: &mut S, n: &[u8], v: &[u8]) -> Result<(), SinkOverflow> {
-    out.try_extend_from_slice(n)?;
-    out.try_extend_from_slice(b": ")?;
-    out.try_extend_from_slice(v)?;
-    out.try_extend_from_slice(b"\r\n")
-}
-#[inline(always)]
-pub(crate) const fn hdr_wire_step(name_len: usize, val_len: usize) -> Option<usize> {
-    if let Some(n) = name_len.checked_add(val_len) {
-        n.checked_add(4)
-    } else {
-        None
-    }
+crate::priv_fns! {
+    #[inline(always)] pub(crate) const fn http1_status_prefix_version(version: u8, status: u16) -> [u8; 13] =>
+        [b'H', b'T', b'T', b'P', b'/', b'1', b'.', b'0' + version, b' ', b'0' + (status / 100) as u8, b'0' + ((status / 10) % 10) as u8, b'0' + (status % 10) as u8, b' '];
+    #[inline(always)] pub(crate) const fn http1_status_prefix(status: u16) -> [u8; 13] => http1_status_prefix_version(1, status);
+    #[inline(always)] fn http1_req_version_bytes(version: u8) -> Result<&'static [u8], Http1EncodeError> =>
+        match version { 0 => Ok(b" HTTP/1.0\r\n"), 1 => Ok(b" HTTP/1.1\r\n"), _ => Err(Http1EncodeError::Security(SecureError::Parse(ParseError::Invalid))), };
+    #[inline(always)] pub(crate) fn write_hdr_direct[S: ByteSink + ?Sized](out: &mut S, n: &[u8], v: &[u8]) -> Result<(), SinkOverflow> =>
+        { out.try_extend_from_slice(n)?; out.try_extend_from_slice(b": ")?; out.try_extend_from_slice(v)?; out.try_extend_from_slice(b"\r\n") };
+    #[inline(always)] pub(crate) const fn hdr_wire_step(name_len: usize, val_len: usize) -> Option<usize> => if let Some(n) = name_len.checked_add(val_len) { n.checked_add(4) } else { None };
 }
 #[inline(always)]
 pub(crate) fn write_hdr_to(dst: &mut [u8], p: &mut usize, n: &[u8], v: &[u8]) {
@@ -435,11 +414,9 @@ pub fn encode_http1_response_head_map_version<S: ByteSink + ?Sized>(version: u8,
         Ok(())
     })
 }
-#[doc = "Validates and encodes an outbound HTTP/1.1 response head directly from a [`crate::HeaderMap`] into `out`, returning bytes written."]
-#[cfg(feature = "alloc")]
-#[inline]
-pub fn encode_http1_response_head_map<S: ByteSink + ?Sized>(status: u16, headers: &crate::HeaderMap, cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> {
-    encode_http1_response_head_map_version(1, status, headers, cfg, out)
+crate::pub_getters! {
+    #[cfg(feature = "alloc")] #[inline] fn encode_http1_response_head_map[S: ByteSink + ?Sized](status: u16, headers: &crate::HeaderMap, cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> =>
+        encode_http1_response_head_map_version(1, status, headers, cfg, out), "Validates and encodes an outbound HTTP/1.1 response head directly from a [`crate::HeaderMap`] into `out`, returning bytes written.";
 }
 #[cfg(feature = "std")]
 mod vectored {
@@ -544,59 +521,17 @@ mod vectored {
     /// Automatically skips empty slices, retries on [`ErrorKind::Interrupted`], handles arbitrary partial writes across head and body boundaries, and returns [`ErrorKind::WriteZero`] if
     /// `writer.write_vectored` returns `Ok(0)` before all bytes are written.
     pub fn write_vectored_head_and_body<W: Write + ?Sized>(writer: &mut W, head: &[u8], body: &[IoSlice<'_>]) -> std::io::Result<usize> {
-        let mut head_off = 0usize;
         let mut body_idx = 0usize;
-        let mut body_off = 0usize;
-        let mut total_written = 0usize;
         while body_idx < body.len() && body[body_idx].is_empty() {
             body_idx += 1;
         }
-        crate::ret_if!(head_off >= head.len() && body_idx >= body.len(), Ok(0));
+        crate::ret_if!(head.is_empty() && body_idx >= body.len(), Ok(0));
         let max_slices = usize::from(!head.is_empty()) + (body.len() - body_idx);
-        if max_slices > 2 {
-            return if max_slices <= 8 {
-                write_vectored_buf::<8, W>(writer, head, body, head_off, body_idx)
-            } else if max_slices <= 16 {
-                write_vectored_buf::<16, W>(writer, head, body, head_off, body_idx)
-            } else {
-                write_vectored_buf::<STACK_IOVECS, W>(writer, head, body, head_off, body_idx)
-            };
-        }
-        loop {
-            let (res, offered) = if head_off < head.len() {
-                let rem_head = &head[head_off..];
-                if body_idx < body.len() {
-                    let rem_body = &body[body_idx][body_off..];
-                    let iovs = [IoSlice::new(rem_head), IoSlice::new(rem_body)];
-                    (writer.write_vectored(&iovs), rem_head.len().saturating_add(rem_body.len()))
-                } else {
-                    let iovs = [IoSlice::new(rem_head)];
-                    (writer.write_vectored(&iovs), rem_head.len())
-                }
-            } else if body_idx < body.len() {
-                let rem_b0 = &body[body_idx][body_off..];
-                if body_idx + 1 < body.len() && !body[body_idx + 1].is_empty() {
-                    let rem_b1 = &body[body_idx + 1][..];
-                    let iovs = [IoSlice::new(rem_b0), IoSlice::new(rem_b1)];
-                    (writer.write_vectored(&iovs), rem_b0.len().saturating_add(rem_b1.len()))
-                } else {
-                    let iovs = [IoSlice::new(rem_b0)];
-                    (writer.write_vectored(&iovs), rem_b0.len())
-                }
-            } else {
-                return Ok(total_written);
-            };
-            match res {
-                Ok(0) => return Err(std::io::Error::new(ErrorKind::WriteZero, "failed to write whole vectored HTTP/1.1 frame")),
-                Ok(n) => {
-                    let step = n.min(offered);
-                    total_written = total_written.saturating_add(step);
-                    advance_vectored(head, body, &mut head_off, &mut body_idx, &mut body_off, step);
-                    crate::ret_if!(head_off >= head.len() && body_idx >= body.len(), Ok(total_written));
-                }
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
+        match max_slices {
+            0..=2 => write_vectored_buf::<2, W>(writer, head, body, 0, body_idx),
+            3..=8 => write_vectored_buf::<8, W>(writer, head, body, 0, body_idx),
+            9..=16 => write_vectored_buf::<16, W>(writer, head, body, 0, body_idx),
+            _ => write_vectored_buf::<STACK_IOVECS, W>(writer, head, body, 0, body_idx),
         }
     }
     #[cold]

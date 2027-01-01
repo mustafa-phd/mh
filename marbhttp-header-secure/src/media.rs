@@ -96,11 +96,8 @@ impl AcceptEncoding {
         #[inline(always)] const wildcard_weight(self) -> u16 => self.weights[5], "Returns the quality weight (`0..=1000`) for `*` (`0` if rejected or absent).";
         #[inline(always)] const fn coding_weight(self, coding: ContentCoding) -> u16 =>
             self.weights[coding as usize], "Returns the explicit quality weight (`0..=1000`) for `coding` (`0` if rejected or not explicitly listed).";
-    }
-    /// Returns `true` if the coding(s) in `mask` are acceptable (explicitly accepted or covered by `*`, and not rejected with `q=0`).
-    #[inline(always)]
-    pub const fn accepts(self, mask: u8) -> bool {
-        mask != 0 && (self.rejected & mask) == 0 && ((self.accepted & mask) == mask || self.wildcard())
+        #[inline(always)] const fn accepts(self, mask: u8) -> bool => mask != 0 && (self.rejected & mask) == 0 && ((self.accepted & mask) == mask || self.wildcard()),
+            "Returns `true` if the coding(s) in `mask` are acceptable (explicitly accepted or covered by `*`, and not rejected with `q=0`).";
     }
     /// Returns `true` if `identity` (unencoded) is acceptable per RFC 9110 §12.5.3.
     #[inline(always)]
@@ -169,9 +166,43 @@ struct CodingTable {
     offs: [u8; 7],
 }
 static CODING_TABLE: CodingTable = CodingTable { bytes: *b"gzipbrzstddeflateidentity*", offs: [0, 4, 6, 10, 17, 25, 26] };
-#[inline(always)]
-fn coding_name(idx: usize) -> &'static [u8] {
-    &CODING_TABLE.bytes[CODING_TABLE.offs[idx] as usize..CODING_TABLE.offs[idx + 1] as usize]
+crate::priv_fns! {
+    #[inline(always)] fn coding_name(idx: usize) -> &'static [u8] => &CODING_TABLE.bytes[CODING_TABLE.offs[idx] as usize..CODING_TABLE.offs[idx + 1] as usize];
+    #[inline] fn parse_media_cand(input: &[u8]) -> Option<MediaCand<'_>> => parse_media_inner::<false>(input).ok().map(|m| MediaCand { ty: m.ty, subtype: m.subtype, params: m.params });
+    #[inline(always)] fn param_val_eq(a: &[u8], b: &[u8]) -> bool => a == b || param_val_eq_escaped(a, b);
+    #[inline(always)] fn hash_bytes_ci_seeded(b: &[u8], seed: u64) -> usize => crate::_swar::hash_bytes_wy::<true>(b, seed) as usize;
+    #[inline(always)] fn hash_media_ci(ty: &[u8], sub: &[u8], seed: u64) -> usize => { let h = crate::_swar::hash_bytes_wy::<true>(ty, seed); crate::_swar::hash_bytes_wy::<true>(sub, h) as usize };
+    #[inline(always)] fn hash_lang_primary_ci(tag: &[u8], seed: u64) -> usize => { let end = find_byte_swar(tag, b'-').unwrap_or(tag.len()); hash_bytes_ci_seeded(&tag[..end], seed) };
+    #[inline(always)] const fn is_dominated(sc: (u16, u16), rsp: u16, rq: u16) -> bool => sc.0 > rsp || (sc.0 == rsp && (sc.1 == u16::MAX || (rq != 0 && sc.1 >= rq)));
+    #[inline(always)] fn score_lang_range[B: BucketIndex](lr: &LanguageRange<'_>, cands: &[&[u8]], buckets: &B, scores: &mut [(u16, u16)]) => { score_lang_core(lr, buckets, scores, |i| cands[i]); };
+    #[inline(always)] fn lang_matches(rtag: &[u8], t: &[u8]) -> bool => rtag == b"*" || (t.len() >= rtag.len() && (t.len() == rtag.len() || t[rtag.len()] == b'-') && eq_ci(&t[..rtag.len()], rtag));
+    #[inline(always)] fn valid_offered_lang(tag: &[u8]) -> Option<&[u8]> => { let t = trim_ows(tag); (!t.is_empty() && t != b"*" && scan_lang_tag(t, 0) == Some(t.len())).then_some(t) };
+    #[inline] fn coding_bytes(c: &ContentCoding) -> &[u8] => c.as_str().as_bytes();
+    #[inline(always)] const fn is_encode_ctl(b: u8) -> bool => crate::_swar::is_ctl_byte(b) || b == b'\t';
+    #[inline(always)] fn scan_short_token_end(b: &[u8], mut i: usize) -> usize => { let len = b.len(); while i < len && crate::is_tchar_byte(b[i]) { i += 1; } i };
+    #[inline(always)] fn skip_trusted_token(b: &[u8], mut i: usize) -> usize => { let len = b.len(); while i < len && b[i] > b' ' && b[i] != b',' && b[i] != b';' { i += 1; } i };
+    #[inline(always)] fn param_hash_seed(range_len: usize, extra_mix: usize) -> u64 =>
+        crate::_swar::splitmix64(crate::_swar::next_intmap_seed() ^ (range_len as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (extra_mix as u64).rotate_left(19));
+    #[inline(always)] fn probe_param_slot(entries: &[ParamPair<'_>], tab: &[u8; 128], k: &[u8], seed: u64) -> Result<usize, usize> =>
+        crate::codec::probe_index_slice(tab, hash_bytes_ci_seeded(k, seed), |idx| eq_ci(entries[idx].0, k));
+    #[cold] #[inline(never)] fn match_params_hash(overflow: Overflow4<'_>, range_len: usize, cand_params: &[u8]) -> bool =>
+        { let mut matched = false; with_hashed_params(overflow, range_len, cand_params.len(), |matcher| matched = matcher(cand_params)); matched };
+    #[inline] fn negotiate_single_chunk['b, 'r, const CAP: usize, O: NegotiateOps<'b, 'r>, I: Iterator<Item = O::Range>](offered: &[&'b [u8]], ranges_iter: I) -> Option<&'b [u8]> =>
+        { let (mut best, mut bsc) = (None, (0u16, 0u16)); negotiate_chunk_into::<CAP, O, I>(offered, ranges_iter, &mut best, &mut bsc); best };
+    #[inline(always)] fn score_media_range[B: BucketIndex](mr: &MediaRange<'_>, cands: &[MediaCand<'_>], buckets: &B, scores: &mut [(u16, u16)]) =>
+        { score_media_dispatch(mr, buckets, scores, |i| (cands[i].ty, cands[i].subtype, cands[i].params)); };
+    #[inline(never)] fn write_media_head(ty: &[u8], subtype: &[u8], out: &mut dyn crate::ByteSink) -> Result<(), MediaTypeBuildError> =>
+        crate::sink::stage_atomic::<128, MediaTypeBuildError>(out, ty.len().saturating_add(subtype.len()).saturating_add(1), |o| write_media_head_to(ty, subtype, o)).map(|_| ());
+    #[inline(never)] fn write_media_param(name: &[u8], value: &[u8], out: &mut dyn crate::ByteSink) -> Result<(), MediaTypeBuildError> =>
+        crate::sink::stage_atomic::<128, MediaTypeBuildError>(out, name.len().saturating_add(value.len()).saturating_add(5), |o| write_media_param_to(name, value, o)).map(|_| ());
+    #[inline(always)] fn parse_weight_param[const VALIDATE: bool](b: &[u8], i: usize) -> Result<(u16, usize), MediaError> =>
+        { let i = crate::skip_ows(b, i); if VALIDATE { ensure!(i + 2 <= b.len() && (b[i] | 0x20) == b'q' && b[i + 1] == b'=', MediaError::InvalidWeight); } parse_qvalue_at::<VALIDATE>(b, i + 2) };
+    #[inline] fn index_unique_entries(entries: &[ParamPair<'_>], tab: &mut [u8; 128], seed: u64) =>
+        { let mut st = crate::codec::StackIndexTable::<u8, 128>(*tab); for (i, &(ek, _)) in entries.iter().enumerate() { st.insert_unchecked(hash_bytes_ci_seeded(ek, seed), i); } *tab = st.0; };
+    #[inline(always)] fn score_lang_range_offered(lr: &LanguageRange<'_>, offered: &OfferedLanguages<'_>, scores: &mut [(u16, u16)]) =>
+        { let n = offered.len as usize; let (raw, trim) = (&offered.raw[..n], &offered.trim[..n]); score_lang_core(lr, &offered.buckets, scores, |i| OfferedLanguages::trimmed_at(raw[i], trim[i])); };
+    #[inline] fn validate_token_field(s: &[u8], invalid_err: MediaTypeBuildError) -> Result<(), MediaTypeBuildError> =>
+        { crate::ret_if!(!s.is_empty() && crate::_swar::scan_token_end(s, 0) == s.len(), Ok(())); if s.iter().any(|&b| is_encode_ctl(b)) { Err(MediaTypeBuildError::ControlChar) } else { Err(invalid_err) } };
 }
 impl AcceptEncoding {
     #[inline(never)]
@@ -232,14 +263,6 @@ pub(crate) struct TranscodeAcceptEncoding {
     pub(crate) explicit: [Option<u16>; 7],
     pub(crate) wildcard: Option<u16>,
     pub(crate) any: bool,
-}
-#[inline(always)]
-fn scan_short_token_end(b: &[u8], mut i: usize) -> usize {
-    let len = b.len();
-    while i < len && crate::is_tchar_byte(b[i]) {
-        i += 1;
-    }
-    i
 }
 #[inline(always)]
 fn visit_accept_encoding(input: &[u8], mut f: impl FnMut(&[u8], u16)) -> Result<(), MediaError> {
@@ -338,20 +361,18 @@ fn parse_qvalue_at<const VALIDATE: bool>(b: &[u8], mut i: usize) -> Result<(u16,
     }
     Ok((q, i))
 }
-#[doc = "Parses an RFC 9110 §12.4.2 quality value (`0`..=`1.000`) into an exact fixed-point `u16` in `0..=1000`."]
-#[inline]
-pub fn parse_qvalue(input: &[u8]) -> Option<u16> {
-    let b = trim_ows(input);
-    let (q, end) = parse_qvalue_at::<true>(b, 0).ok()?;
-    (end == b.len()).then_some(q)
-}
-#[inline(always)]
-fn parse_weight_param<const VALIDATE: bool>(b: &[u8], i: usize) -> Result<(u16, usize), MediaError> {
-    let i = crate::skip_ows(b, i);
-    if VALIDATE {
-        ensure!(i + 2 <= b.len() && (b[i] | 0x20) == b'q' && b[i + 1] == b'=', MediaError::InvalidWeight);
-    }
-    parse_qvalue_at::<VALIDATE>(b, i + 2)
+crate::pub_getters! {
+    #[inline] fn parse_qvalue(input: &[u8]) -> Option<u16> => { let b = trim_ows(input); let (q, end) = parse_qvalue_at::<true>(b, 0).ok()?; (end == b.len()).then_some(q) },
+        "Parses an RFC 9110 §12.4.2 quality value (`0`..=`1.000`) into an exact fixed-point `u16` in `0..=1000`.";
+    #[inline] fn encode_media_type[S: crate::ByteSink + ?Sized](ty: &[u8], subtype: &[u8], params: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, MediaTypeBuildError> =>
+        encode_media_type_dyn(ty, subtype, params, &mut crate::sink::DynSinkRef(out)), "Encodes a validated RFC 9110 `Content-Type` header (`ty/subtype` + `params`) atomically into `out`.";
+    #[inline] fn format_media_type_into(ty: &[u8], subtype: &[u8], params: &[(&[u8], &[u8])], dst: &mut [u8]) -> Result<usize, MediaTypeBuildError> =>
+        encode_media_type(ty, subtype, params, &mut crate::SliceSink::new(dst)), "Formats a validated RFC 9110 `Content-Type` header (`ty/subtype` + `params`) into `dst` without allocation.";
+    "Parses and validates an RFC 9110 §8.3.1 `Content-Type` media-type header value." => fn parse_media_type(input: &[u8]) -> Result<MediaType<'_>, MediaError> = parse_media_inner::<true>(input);
+    "Encodes a slice of [`ContentCoding`] values as a comma-separated RFC 9110 `Content-Encoding` header into `out` without allocation." =>
+        fn encode_content_encoding[S: crate::ByteSink + ?Sized](codings: &[ContentCoding], out: &mut S) -> Result<usize, crate::SinkOverflow> = crate::encode_mapped_tokens(codings, coding_bytes, out);
+    "Formats a slice of [`ContentCoding`] values as a comma-separated RFC 9110 `Content-Encoding` header into `dst` without allocation." =>
+        fn format_content_encoding_into(codings: &[ContentCoding], dst: &mut [u8]) -> Option<usize> = encode_content_encoding(codings, &mut crate::SliceSink::new(dst)).ok();
 }
 #[doc = "Parses an RFC 9110 §12.5.3 `Accept-Encoding` header value into a compact weighted [`AcceptEncoding`]."]
 pub fn parse_accept_encoding(input: &[u8]) -> Result<AcceptEncoding, MediaError> {
@@ -419,18 +440,17 @@ def_media_consts!(
         APPLICATION_JSON => ("application", "json"), APPLICATION_OCTET_STREAM => ("application", "octet-stream"), APPLICATION_FORM_URLENCODED => ("application", "x-www-form-urlencoded"),
         MULTIPART_FORM_DATA => ("multipart", "form-data"), APPLICATION_JAVASCRIPT => ("application", "javascript"), IMAGE_PNG => ("image", "png"), IMAGE_SVG => ("image", "svg+xml"), );
 impl<'a> MediaType<'a> {
-    #[doc = "Constructs a parameter-free [`MediaType`] from `ty` and `subtype` token slices."]
-    #[inline(always)]
-    pub const fn new(ty: &'a [u8], subtype: &'a [u8]) -> Self {
-        Self { ty, subtype, params: b"", charset_sp: (u32::MAX, 0), boundary_sp: (u32::MAX, 0) }
-    }
     crate::pub_getters! {
+        #[inline(always)] const fn new(ty: &'a [u8], subtype: &'a [u8]) -> Self =>
+            Self { ty, subtype, params: b"", charset_sp: (u32::MAX, 0), boundary_sp: (u32::MAX, 0) }, "Constructs a parameter-free [`MediaType`] from `ty` and `subtype` token slices.";
+        #[inline(always)] const fn params(&self) -> MediaParamsIter<'a> =>
+            MediaParamsIter { rest: self.params }, "Returns a zero-copy iterator over all `(name, value)` parameters in this media-type (surrounding `\"` stripped; raw `quoted-pair` escapes preserved).";
+        #[inline] fn format_into(&self, dst: &mut [u8]) -> Option<usize> =>
+            self.encode(&mut crate::SliceSink::new(dst)).ok(), "Formats this `MediaType` (including parameters) into `dst` without allocation, returning `None` if `dst` is too small.";
         "Parses an RFC 9110 §8.3.1 `Content-Type` header value." => fn parse(input: &'a [u8]) -> Result<Self, MediaError> = parse_media_type(input);
-    }
-    #[doc = "Returns a zero-copy iterator over all `(name, value)` parameters in this media-type (surrounding `\"` stripped; raw `quoted-pair` escapes preserved)."]
-    #[inline(always)]
-    pub const fn params(&self) -> MediaParamsIter<'a> {
-        MediaParamsIter { rest: self.params }
+        #[inline(always)] charset(&self) -> Option<&'a [u8]> => self.cached_param(self.charset_sp), "Returns the raw `charset` parameter value, if present.";
+        #[inline(always)] boundary(&self) -> Option<&'a [u8]> => self.cached_param(self.boundary_sp), "Returns the raw `boundary` parameter value, if present.";
+        "Returns `true` if `self.ty` and `self.subtype` match `(ty, subtype)` (ASCII case-insensitive)." => is_type(&self, ty: &[u8], subtype: &[u8]) -> bool = eq_ci(self.ty, ty) && eq_ci(self.subtype, subtype);
     }
     #[doc = "Looks up the first parameter matching `name` (ASCII case-insensitive), returning the raw slice with surrounding `\"` stripped (use [`Self::param_unescaped`] to unescape RFC 9110 `\\\"` / `\\\\` pairs)."]
     #[inline]
@@ -448,11 +468,6 @@ impl<'a> MediaType<'a> {
     #[inline(always)]
     fn cached_param(&self, (off, len): (u32, u32)) -> Option<&'a [u8]> {
         (off != u32::MAX).then(|| &self.params[off as usize..off as usize + len as usize])
-    }
-    crate::pub_getters! {
-        #[inline(always)] charset(&self) -> Option<&'a [u8]> => self.cached_param(self.charset_sp), "Returns the raw `charset` parameter value, if present.";
-        #[inline(always)] boundary(&self) -> Option<&'a [u8]> => self.cached_param(self.boundary_sp), "Returns the raw `boundary` parameter value, if present.";
-        "Returns `true` if `self.ty` and `self.subtype` match `(ty, subtype)` (ASCII case-insensitive)." => is_type(&self, ty: &[u8], subtype: &[u8]) -> bool = eq_ci(self.ty, ty) && eq_ci(self.subtype, subtype);
     }
     #[inline]
     fn write_params_to<E>(&self, canonical: bool, mut push: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
@@ -506,11 +521,6 @@ impl<'a> MediaType<'a> {
         }
         crate::write_atomic(out, |o| self.write_params_to(canonical, |x| o.try_extend_from_slice(x)))
     }
-    #[doc = "Formats this `MediaType` (including parameters) into `dst` without allocation, returning `None` if `dst` is too small."]
-    #[inline]
-    pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> {
-        self.encode(&mut crate::SliceSink::new(dst)).ok()
-    }
 }
 crate::impl_typed_header!(MediaType<'a>, MediaError, ContentType);
 impl fmt::Display for MediaType<'_> {
@@ -520,14 +530,6 @@ impl fmt::Display for MediaType<'_> {
     }
 }
 use crate::_swar::eq_ascii_ci as eq_ci;
-#[inline(always)]
-fn skip_trusted_token(b: &[u8], mut i: usize) -> usize {
-    let len = b.len();
-    while i < len && b[i] > b' ' && b[i] != b',' && b[i] != b';' {
-        i += 1;
-    }
-    i
-}
 #[inline(always)]
 fn scan_trusted_quoted_end(b: &[u8], mut i: usize) -> usize {
     let len = b.len();
@@ -645,13 +647,6 @@ fn parse_media_inner<const EXTRACT_META: bool>(input: &[u8]) -> Result<MediaType
     }
     Ok(MediaType { ty, subtype, params: &b[params_start..], charset_sp, boundary_sp })
 }
-crate::pub_getters! {
-    "Parses and validates an RFC 9110 §8.3.1 `Content-Type` media-type header value." => fn parse_media_type(input: &[u8]) -> Result<MediaType<'_>, MediaError> = parse_media_inner::<true>(input);
-}
-#[inline]
-fn parse_media_cand(input: &[u8]) -> Option<MediaCand<'_>> {
-    parse_media_inner::<false>(input).ok().map(|m| MediaCand { ty: m.ty, subtype: m.subtype, params: m.params })
-}
 #[inline(always)]
 fn skip_one_param_trusted(b: &[u8], i: usize) -> usize {
     let Some(eq) = find_byte_from_swar(b, i, b'=') else {
@@ -745,10 +740,6 @@ pub struct MediaRange<'a> {
     params: &'a [u8],
     specificity: u16,
 }
-#[inline(always)]
-fn param_val_eq(a: &[u8], b: &[u8]) -> bool {
-    a == b || param_val_eq_escaped(a, b)
-}
 #[cold]
 #[inline(never)]
 fn param_val_eq_escaped(a: &[u8], b: &[u8]) -> bool {
@@ -780,37 +771,7 @@ fn param_val_eq_escaped(a: &[u8], b: &[u8]) -> bool {
         }
     }
 }
-#[inline(always)]
-fn hash_bytes_ci_seeded(b: &[u8], seed: u64) -> usize {
-    crate::_swar::hash_bytes_wy::<true>(b, seed) as usize
-}
-#[inline(always)]
-fn hash_media_ci(ty: &[u8], sub: &[u8], seed: u64) -> usize {
-    let h = crate::_swar::hash_bytes_wy::<true>(ty, seed);
-    crate::_swar::hash_bytes_wy::<true>(sub, h) as usize
-}
-#[inline(always)]
-fn hash_lang_primary_ci(tag: &[u8], seed: u64) -> usize {
-    let end = find_byte_swar(tag, b'-').unwrap_or(tag.len());
-    hash_bytes_ci_seeded(&tag[..end], seed)
-}
 type ParamPair<'a> = (&'a [u8], &'a [u8]);
-#[inline(always)]
-fn param_hash_seed(range_len: usize, extra_mix: usize) -> u64 {
-    crate::_swar::splitmix64(crate::_swar::next_intmap_seed() ^ (range_len as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (extra_mix as u64).rotate_left(19))
-}
-#[inline(always)]
-fn probe_param_slot(entries: &[ParamPair<'_>], tab: &[u8; 128], k: &[u8], seed: u64) -> Result<usize, usize> {
-    crate::codec::probe_index_slice(tab, hash_bytes_ci_seeded(k, seed), |idx| eq_ci(entries[idx].0, k))
-}
-#[inline]
-fn index_unique_entries(entries: &[ParamPair<'_>], tab: &mut [u8; 128], seed: u64) {
-    let mut st = crate::codec::StackIndexTable::<u8, 128>(*tab);
-    for (i, &(ek, _)) in entries.iter().enumerate() {
-        st.insert_unchecked(hash_bytes_ci_seeded(ek, seed), i);
-    }
-    *tab = st.0;
-}
 #[inline]
 fn match_cand_u64(entries: &[ParamPair<'_>], tab: &[u8; 128], cand_params: &[u8], seed: u64) -> bool {
     let mut unmatched = entries.len();
@@ -930,13 +891,6 @@ fn with_hashed_params(overflow: Overflow4<'_>, range_len: usize, extra_mix: usiz
         Some(Err((extra, rest))) => on_matcher(&mut |cand_params| match_params_batched(&entries, &tab, extra, rest, cand_params, seed)),
     }
 }
-#[cold]
-#[inline(never)]
-fn match_params_hash(overflow: Overflow4<'_>, range_len: usize, cand_params: &[u8]) -> bool {
-    let mut matched = false;
-    with_hashed_params(overflow, range_len, cand_params.len(), |matcher| matched = matcher(cand_params));
-    matched
-}
 #[inline(never)]
 fn match_params_slow(range_params: &[u8], cand_params: &[u8]) -> bool {
     match parse_params_small4(range_params) {
@@ -966,10 +920,6 @@ impl<'a> MediaRange<'a> {
     fn matches_cand(&self, mt: &MediaCand<'_>) -> bool {
         (self.ty == b"*" || eq_ci(self.ty, mt.ty)) && (self.subtype == b"*" || eq_ci(self.subtype, mt.subtype)) && self.matches_params(mt.params)
     }
-}
-#[inline(always)]
-const fn is_dominated(sc: (u16, u16), rsp: u16, rq: u16) -> bool {
-    sc.0 > rsp || (sc.0 == rsp && (sc.1 == u16::MAX || (rq != 0 && sc.1 >= rq)))
 }
 #[inline(always)]
 fn parse_chunk<'b, const CAP: usize, P: Copy>(chunk: &[&'b [u8]], parse: &mut impl FnMut(&'b [u8]) -> Option<P>, parsed: &mut [P; CAP], orig: &mut [u8; CAP]) -> usize {
@@ -1100,24 +1050,10 @@ impl MediaCandSpan {
             params_len: u16::try_from(c.params.len()).ok()?,
         })
     }
-    #[inline(always)]
-    fn ty<'a>(&self, raw: &'a [u8]) -> &'a [u8] {
-        let o = self.ty_off as usize;
-        &raw[o..o + self.ty_len as usize]
-    }
-    #[inline(always)]
-    fn subtype<'a>(&self, raw: &'a [u8]) -> &'a [u8] {
-        let o = self.ty_off as usize + self.ty_len as usize + 1;
-        &raw[o..o + self.sub_len as usize]
-    }
-    #[inline(always)]
-    fn params<'a>(&self, raw: &'a [u8]) -> &'a [u8] {
-        if self.params_len == 0 {
-            b""
-        } else {
-            let o = self.params_off as usize;
-            &raw[o..o + self.params_len as usize]
-        }
+    crate::priv_fns! {
+        #[inline(always)] fn ty['a](&self, raw: &'a [u8]) -> &'a [u8] => { let o = self.ty_off as usize; &raw[o..o + self.ty_len as usize] };
+        #[inline(always)] fn subtype['a](&self, raw: &'a [u8]) -> &'a [u8] => { let o = self.ty_off as usize + self.ty_len as usize + 1; &raw[o..o + self.sub_len as usize] };
+        #[inline(always)] fn params['a](&self, raw: &'a [u8]) -> &'a [u8] => if self.params_len == 0 { b"" } else { let o = self.params_off as usize; &raw[o..o + self.params_len as usize] };
     }
 }
 macro_rules! impl_offered_common {
@@ -1284,12 +1220,6 @@ fn negotiate_chunk_into<'b, 'r, const CAP: usize, O: NegotiateOps<'b, 'r>, I: It
     }
     pick_best_from(ss, |i| offered[os[i] as usize], best, bsc);
 }
-#[inline]
-fn negotiate_single_chunk<'b, 'r, const CAP: usize, O: NegotiateOps<'b, 'r>, I: Iterator<Item = O::Range>>(offered: &[&'b [u8]], ranges_iter: I) -> Option<&'b [u8]> {
-    let (mut best, mut bsc) = (None, (0u16, 0u16));
-    negotiate_chunk_into::<CAP, O, I>(offered, ranges_iter, &mut best, &mut bsc);
-    best
-}
 #[cold]
 #[inline(never)]
 fn negotiate_core_large<'b, 'r, O: NegotiateOps<'b, 'r>, I: Iterator<Item = O::Range> + Clone>(offered: &[&'b [u8]], ranges_iter: I) -> Option<&'b [u8]> {
@@ -1415,10 +1345,6 @@ fn negotiate_offered_core<'b, R>(raw: &[&'b [u8]], iter: impl Iterator<Item = R>
     best
 }
 #[inline(always)]
-fn score_media_range<B: BucketIndex>(mr: &MediaRange<'_>, cands: &[MediaCand<'_>], buckets: &B, scores: &mut [(u16, u16)]) {
-    score_media_dispatch(mr, buckets, scores, |i| (cands[i].ty, cands[i].subtype, cands[i].params));
-}
-#[inline(always)]
 fn score_media_range_offered(mr: &MediaRange<'_>, offered: &OfferedMedia<'_>, scores: &mut [(u16, u16)]) {
     let n = offered.len as usize;
     let (raw, spans) = (&offered.raw[..n], &offered.spans[..n]);
@@ -1448,16 +1374,6 @@ fn score_lang_core<'a, B: BucketIndex>(lr: &LanguageRange<'_>, buckets: &B, scor
             },
         );
     }
-}
-#[inline(always)]
-fn score_lang_range<B: BucketIndex>(lr: &LanguageRange<'_>, cands: &[&[u8]], buckets: &B, scores: &mut [(u16, u16)]) {
-    score_lang_core(lr, buckets, scores, |i| cands[i]);
-}
-#[inline(always)]
-fn score_lang_range_offered(lr: &LanguageRange<'_>, offered: &OfferedLanguages<'_>, scores: &mut [(u16, u16)]) {
-    let n = offered.len as usize;
-    let (raw, trim) = (&offered.raw[..n], &offered.trim[..n]);
-    score_lang_core(lr, &offered.buckets, scores, |i| OfferedLanguages::trimmed_at(raw[i], trim[i]));
 }
 #[derive(Copy, Clone, Debug)]
 struct MediaRangeSpan {
@@ -1524,12 +1440,9 @@ impl LangRangeSpan {
         crate::ret_if!(off >= 32_768 || len >= 128 || r.q > 1000, None);
         Some(Self((r.q as u32) | ((len as u32) << 10) | ((off as u32) << 17)))
     }
-    #[inline(always)]
-    fn resolve<'a>(&self, raw: &'a [u8]) -> LanguageRange<'a> {
-        let q = (self.0 & 0x03FF) as u16;
-        let len = ((self.0 >> 10) & 0x7F) as usize;
-        let o = (self.0 >> 17) as usize;
-        LanguageRange { tag: &raw[o..o + len], q }
+    crate::priv_fns! {
+        #[inline(always)] fn resolve['a](&self, raw: &'a [u8]) -> LanguageRange<'a> =>
+            { let q = (self.0 & 0x03FF) as u16; let len = ((self.0 >> 10) & 0x7F) as usize; let o = (self.0 >> 17) as usize; LanguageRange { tag: &raw[o..o + len], q } };
     }
 }
 macro_rules! def_negotiated_header {
@@ -1735,15 +1648,6 @@ fn scan_lang_range<const VALIDATE: bool>(b: &[u8], i: usize) -> Result<(Language
     }
     Ok((LanguageRange { tag, q }, pos))
 }
-#[inline(always)]
-fn lang_matches(rtag: &[u8], t: &[u8]) -> bool {
-    rtag == b"*" || (t.len() >= rtag.len() && (t.len() == rtag.len() || t[rtag.len()] == b'-') && eq_ci(&t[..rtag.len()], rtag))
-}
-#[inline(always)]
-fn valid_offered_lang(tag: &[u8]) -> Option<&[u8]> {
-    let t = trim_ows(tag);
-    (!t.is_empty() && t != b"*" && scan_lang_tag(t, 0) == Some(t.len())).then_some(t)
-}
 #[doc = "Single zero-copy language-range item from an RFC 9110 §12.5.4 `Accept-Language` header."]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct LanguageRange<'a> {
@@ -1805,16 +1709,6 @@ pub fn parse_content_encoding(input: &[u8]) -> Result<ContentEncoding<'_>, Media
     ensure!(count > 0, MediaError::InvalidContentEncoding);
     Ok(ContentEncoding { raw })
 }
-#[inline]
-fn coding_bytes(c: &ContentCoding) -> &[u8] {
-    c.as_str().as_bytes()
-}
-crate::pub_getters! {
-    "Encodes a slice of [`ContentCoding`] values as a comma-separated RFC 9110 `Content-Encoding` header into `out` without allocation." =>
-        fn encode_content_encoding[S: crate::ByteSink + ?Sized](codings: &[ContentCoding], out: &mut S) -> Result<usize, crate::SinkOverflow> = crate::encode_mapped_tokens(codings, coding_bytes, out);
-    "Formats a slice of [`ContentCoding`] values as a comma-separated RFC 9110 `Content-Encoding` header into `dst` without allocation." =>
-        fn format_content_encoding_into(codings: &[ContentCoding], dst: &mut [u8]) -> Option<usize> = encode_content_encoding(codings, &mut crate::SliceSink::new(dst)).ok();
-}
 crate::def_err_enum!(#[doc = "Error returned when building a structured RFC 9110 `Content-Type` media-type."] pub enum MediaTypeBuildError {
     InvalidType => "invalid media type token",
     InvalidSubtype => "invalid media subtype token",
@@ -1829,19 +1723,6 @@ impl From<crate::SinkOverflow> for MediaTypeBuildError {
         Self::BufferTooSmall
     }
 }
-#[inline(always)]
-const fn is_encode_ctl(b: u8) -> bool {
-    crate::_swar::is_ctl_byte(b) || b == b'\t'
-}
-#[inline]
-fn validate_token_field(s: &[u8], invalid_err: MediaTypeBuildError) -> Result<(), MediaTypeBuildError> {
-    crate::ret_if!(!s.is_empty() && crate::_swar::scan_token_end(s, 0) == s.len(), Ok(()));
-    if s.iter().any(|&b| is_encode_ctl(b)) {
-        Err(MediaTypeBuildError::ControlChar)
-    } else {
-        Err(invalid_err)
-    }
-}
 #[inline]
 fn write_media_head_to<S: crate::ByteSink + ?Sized>(ty: &[u8], subtype: &[u8], o: &mut S) -> Result<(), MediaTypeBuildError> {
     validate_token_field(ty, MediaTypeBuildError::InvalidType)?;
@@ -1850,10 +1731,6 @@ fn write_media_head_to<S: crate::ByteSink + ?Sized>(ty: &[u8], subtype: &[u8], o
     o.try_push(b'/')?;
     o.try_extend_from_slice(subtype)?;
     Ok(())
-}
-#[inline(never)]
-fn write_media_head(ty: &[u8], subtype: &[u8], out: &mut dyn crate::ByteSink) -> Result<(), MediaTypeBuildError> {
-    crate::sink::stage_atomic::<128, MediaTypeBuildError>(out, ty.len().saturating_add(subtype.len()).saturating_add(1), |o| write_media_head_to(ty, subtype, o)).map(|_| ())
 }
 #[inline]
 fn write_media_param_to(name: &[u8], value: &[u8], o: &mut dyn crate::ByteSink) -> Result<(), MediaTypeBuildError> {
@@ -1889,10 +1766,6 @@ fn write_media_param_to(name: &[u8], value: &[u8], o: &mut dyn crate::ByteSink) 
     }
     o.try_push(b'"')?;
     Ok(())
-}
-#[inline(never)]
-fn write_media_param(name: &[u8], value: &[u8], out: &mut dyn crate::ByteSink) -> Result<(), MediaTypeBuildError> {
-    crate::sink::stage_atomic::<128, MediaTypeBuildError>(out, name.len().saturating_add(value.len()).saturating_add(5), |o| write_media_param_to(name, value, o)).map(|_| ())
 }
 /// Zero-allocation, injection-safe structured RFC 9110 §8.3.1 `Content-Type` media-type builder.
 ///
@@ -1943,16 +1816,6 @@ fn encode_media_type_dyn(ty: &[u8], subtype: &[u8], params: &[(&[u8], &[u8])], o
         }
         Ok(())
     })
-}
-/// Encodes a validated RFC 9110 `Content-Type` header (`ty/subtype` + `params`) atomically into `out`.
-#[inline]
-pub fn encode_media_type<S: crate::ByteSink + ?Sized>(ty: &[u8], subtype: &[u8], params: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, MediaTypeBuildError> {
-    encode_media_type_dyn(ty, subtype, params, &mut crate::sink::DynSinkRef(out))
-}
-/// Formats a validated RFC 9110 `Content-Type` header (`ty/subtype` + `params`) into `dst` without allocation.
-#[inline]
-pub fn format_media_type_into(ty: &[u8], subtype: &[u8], params: &[(&[u8], &[u8])], dst: &mut [u8]) -> Result<usize, MediaTypeBuildError> {
-    encode_media_type(ty, subtype, params, &mut crate::SliceSink::new(dst))
 }
 /// Encodes a validated RFC 9110 `Content-Type` header (`ty/subtype` + `params`) into a newly allocated `String`.
 #[cfg(feature = "alloc")]
