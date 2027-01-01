@@ -464,3 +464,137 @@ fn settings_iws_rise_unblocks_only_newly_writable_streams() {
     }
     assert!(seen.contains(&s1) && seen.contains(&s3));
 }
+
+#[test]
+fn rfc8470_h2_early_data_policy_evaluation_matrix() {
+    let parse_req = |headers: &[(&[u8], &[u8])]| -> (H2RequestHead, HeaderBlockScratch) {
+        let mut s = srv();
+        let blk = enc_headers(headers, 0);
+        let (H2Event::RequestHeaders { head, .. }, _) = s.feed_frame(&hdr_f(1, true, true, &blk)).unwrap() else {
+            panic!("expected RequestHeaders");
+        };
+        let mut sc = HeaderBlockScratch::new();
+        let mut dec = HpackDecoder::new(DEFAULT_HEADER_TABLE_SIZE);
+        dec.decode_into(&blk, &mut sc, 16384).unwrap();
+        (head, sc)
+    };
+
+    // Re-exported RFC 8470 primitives.
+    assert_eq!(TOO_EARLY_STATUS, 425);
+    assert_eq!(EARLY_DATA_HEADER_NAME, b"early-data");
+    assert_eq!(TOO_EARLY_H2_H3_HEADERS, [(b":status".as_slice(), b"425".as_slice()), (b"content-length".as_slice(), b"0".as_slice())]);
+    assert!(is_safe_method(b"GET") && is_safe_method(b"HEAD") && is_safe_method(b"OPTIONS") && is_safe_method(b"TRACE"));
+    assert!(!is_safe_method(b"PUT") && !is_safe_method(b"POST"));
+    assert!(is_idempotent_method(b"PUT") && is_idempotent_method(b"DELETE") && !is_idempotent_method(b"POST") && !is_idempotent_method(b"PATCH"));
+    assert!(can_retry_after_425(true) && !can_retry_after_425(false));
+    assert_eq!(EarlyData::parse(b" 1 ").unwrap().as_bytes(), b"1");
+    assert_eq!(EarlyData::parse(b""), Err(EarlyDataError::Empty));
+    assert_eq!(EarlyData::parse(b"0"), Err(EarlyDataError::InvalidValue));
+    assert!(has_early_data_header([(b"Early-Data".as_slice(), b"1".as_slice())]));
+    assert!(!has_early_data_header([(b"Early-Data".as_slice(), b"0".as_slice())]));
+
+    // 1. Non-early-data POST with query string and credentials is always allowed.
+    let (head, sc) = parse_req(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/submit?x=1"), (b"authorization", b"Bearer tok"), (b"cookie", b"sid=abc")]);
+    let d = evaluate_h2_early_data(&head, &sc, false, &EarlyDataPolicy::reject_all());
+    assert_eq!(d, EarlyDataDecision::Allow);
+    assert!(d.is_allowed() && !d.is_rejected() && d.status_code().is_none() && !d.should_add_early_data_header());
+
+    // 2. Non-"1" Early-Data header values are ignored per RFC 8470 §5.1.
+    for raw in [b"0".as_slice(), b"2", b"1, 1"] {
+        let (h, s) = parse_req(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/"), (b"early-data", raw)]);
+        assert_eq!(evaluate_h2_early_data(&h, &s, false, &EarlyDataPolicy::new()), EarlyDataDecision::Allow);
+    }
+
+    // 3. Transport 0-RTT without Early-Data header requires forwarding Early-Data: 1 on safe methods.
+    let (get_h, get_s) = parse_req(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/static/app.js")]);
+    let fwd = evaluate_h2_early_data(&get_h, &get_s, true, &EarlyDataPolicy::new());
+    assert_eq!(fwd, EarlyDataDecision::AllowAndForwardHeader);
+    assert!(fwd.is_allowed() && fwd.should_add_early_data_header() && fwd.status_code().is_none());
+
+    // 4. Both transport 0-RTT and Early-Data: 1 present -> Allow without duplicating header.
+    let (get_ed_h, get_ed_s) = parse_req(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/static/app.js"), (b"early-data", b"1")]);
+    assert_eq!(evaluate_h2_early_data(&get_ed_h, &get_ed_s, true, &EarlyDataPolicy::new()), EarlyDataDecision::Allow);
+
+    // 5. Default policy rejects unsafe methods (POST, PUT, DELETE, PATCH) with UnsafeMethod -> 425.
+    for m in [b"POST".as_slice(), b"PUT", b"DELETE", b"PATCH"] {
+        let (h, s) = parse_req(&[(b":method", m), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/res"), (b"early-data", b"1")]);
+        let dec = evaluate_h2_early_data(&h, &s, false, &EarlyDataPolicy::new());
+        assert_eq!(dec, EarlyDataDecision::RejectTooEarly(TooEarlyReason::UnsafeMethod));
+        assert!(dec.is_rejected() && !dec.is_allowed() && dec.status_code() == Some(TOO_EARLY_STATUS));
+    }
+
+    // 6. Policy allowing idempotent methods permits PUT/DELETE but rejects POST/PATCH with NonIdempotentMethod.
+    let idem_policy = EarlyDataPolicy::new().with_allow_idempotent_methods(true);
+    for m in [b"PUT".as_slice(), b"DELETE"] {
+        let (h, s) = parse_req(&[(b":method", m), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/res"), (b"early-data", b"1")]);
+        assert_eq!(evaluate_h2_early_data(&h, &s, false, &idem_policy), EarlyDataDecision::Allow);
+    }
+    for m in [b"POST".as_slice(), b"PATCH"] {
+        let (h, s) = parse_req(&[(b":method", m), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/res"), (b"early-data", b"1")]);
+        assert_eq!(evaluate_h2_early_data(&h, &s, false, &idem_policy), EarlyDataDecision::RejectTooEarly(TooEarlyReason::NonIdempotentMethod));
+    }
+
+    // 7. Strict policy rejects query strings and all 3 credential headers (authorization, proxy-authorization, cookie).
+    assert_eq!(evaluate_h2_early_data(&get_ed_h, &get_ed_s, false, &EarlyDataPolicy::strict()), EarlyDataDecision::Allow);
+    let (q_h, q_s) = parse_req(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/search?q=1"), (b"early-data", b"1")]);
+    assert_eq!(evaluate_h2_early_data(&q_h, &q_s, false, &EarlyDataPolicy::strict()), EarlyDataDecision::RejectTooEarly(TooEarlyReason::QueryStringDisallowed));
+    for (cname, cval) in [(b"authorization".as_slice(), b"Bearer x".as_slice()), (b"proxy-authorization", b"Basic y"), (b"cookie", b"sid=1")] {
+        let (c_h, c_s) = parse_req(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/me"), (b"early-data", b"1"), (cname, cval)]);
+        assert_eq!(evaluate_h2_early_data(&c_h, &c_s, false, &EarlyDataPolicy::strict()), EarlyDataDecision::RejectTooEarly(TooEarlyReason::AuthenticatedDisallowed));
+    }
+
+    // 8. reject_all rejects even unauthenticated safe GET.
+    assert_eq!(evaluate_h2_early_data(&get_ed_h, &get_ed_s, false, &EarlyDataPolicy::reject_all()), EarlyDataDecision::RejectTooEarly(TooEarlyReason::PolicyRejectAll));
+}
+
+#[test]
+fn rfc8470_h2_send_too_early_425_wire_roundtrip_and_retry() {
+    let (mut c, mut s) = (cli(), srv());
+    let mut wire = Vec::new();
+
+    // 1. Client sends POST with Early-Data: 1 on stream 1 (with body pending: end_stream = false).
+    let s1 = c.send_request(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"api.example"), (b":path", b"/orders"), (b"early-data", b"1")], false, &mut wire).unwrap();
+    let (H2Event::RequestHeaders { stream_id, head, end_stream }, _) = s.feed_frame(&wire).unwrap() else {
+        panic!("expected RequestHeaders");
+    };
+    assert_eq!((stream_id, end_stream), (s1, false));
+    assert_eq!(evaluate_h2_early_data(&head, s.header_scratch(), true, &EarlyDataPolicy::new()), EarlyDataDecision::RejectTooEarly(TooEarlyReason::UnsafeMethod));
+
+    // 2. Role & buffer error checks on send_too_early.
+    let mut small = [0u8; 4];
+    let mut tiny_sink = SliceSink::new(&mut small);
+    assert_eq!(c.send_too_early(s1, &mut Vec::new()), Err(H2Error::ProtocolError));
+    assert_eq!(s.send_too_early(99, &mut Vec::new()), Err(H2Error::ProtocolError));
+    assert_eq!(s.send_too_early(s1, &mut tiny_sink), Err(H2Error::BufferTooSmall));
+
+    // 3. Server sends 425 Too Early on stream 1; client decodes status 425 + content-length: 0 + END_STREAM.
+    let mut resp_wire = Vec::new();
+    let written = s.send_too_early(s1, &mut resp_wire).unwrap();
+    assert_eq!(written, resp_wire.len());
+    assert_eq!(s.stream_state(s1), StreamState::HalfClosedLocal);
+
+    let (H2Event::Response { stream_id: rsid, head: rhead, end_stream: rend }, _) = c.feed_frame(&resp_wire).unwrap() else {
+        panic!("expected 425 Response");
+    };
+    assert_eq!((rsid, rhead.status, rend), (s1, TOO_EARLY_STATUS, true));
+    assert_eq!(c.header_scratch().iter().find(|&(k, _)| k == b"content-length").map(|(_, v)| v), Some(b"0".as_slice()));
+
+    // 4. Client retries POST on stream 3 after 1-RTT handshake (no Early-Data header) -> allowed -> 200 OK.
+    assert!(can_retry_after_425(true));
+    let mut retry_wire = Vec::new();
+    let s3 = c.send_request(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"api.example"), (b":path", b"/orders")], true, &mut retry_wire).unwrap();
+    let (H2Event::RequestHeaders { stream_id: r3_id, head: r3_head, .. }, _) = s.feed_frame(&retry_wire).unwrap() else {
+        panic!("expected retried RequestHeaders");
+    };
+    assert_eq!(r3_id, s3);
+    assert_eq!(evaluate_h2_early_data(&r3_head, s.header_scratch(), false, &EarlyDataPolicy::new()), EarlyDataDecision::Allow);
+    let mut ok_wire = Vec::new();
+    s.send_response(s3, &[(b":status", b"200")], true, &mut ok_wire).unwrap();
+    let (H2Event::Response { stream_id: ok_sid, head: ok_head, end_stream: ok_end }, _) = c.feed_frame(&ok_wire).unwrap() else {
+        panic!("expected 200 Response");
+    };
+    assert_eq!((ok_sid, ok_head.status, ok_end), (s3, 200, true));
+
+    // Sending 425 on an already-closed stream fails with StreamClosed.
+    assert_eq!(s.send_too_early(s3, &mut Vec::new()), Err(H2Error::StreamClosed));
+}

@@ -59,6 +59,36 @@ mod alloc_coverage {
         let b2: SecureMultipartBodyBuilder<core::convert::Infallible> = SecureMultipartBodyBuilder::byteranges_with_config(b"sec-br", mcfg).unwrap();
         assert_eq!(b2.boundary(), b"sec-br");
     }
+
+    #[test]
+    fn alloc_decoder_for_typed_encoding_allowlist_and_bomb_guard() {
+        use marbhttp_body::codec::{AllowedEncodings, BrotliEncoder, CodecError, ZlibEncoder, ZstdEncoder};
+        use marbhttp_body_secure::SecureDecompressionConfig;
+
+        let plain = b"typed-encoding-decoder-test-payload-0123456789".repeat(8);
+        let cfg = SecureDecompressionConfig::new().with_max_output_bytes(4096);
+
+        for (enc, wire) in [
+            (ContentEncoding::Identity, plain.clone()),
+            (ContentEncoding::Gzip, codec_all(GzipEncoder::with_level(CompressionLevel::Fast), &plain).unwrap()),
+            (ContentEncoding::Deflate, codec_all(ZlibEncoder::with_level(CompressionLevel::Fast), &plain).unwrap()),
+            (ContentEncoding::Zstd, codec_all(ZstdEncoder::with_level(CompressionLevel::Fast), &plain).unwrap()),
+            (ContentEncoding::Br, codec_all(BrotliEncoder::with_level(CompressionLevel::Fast), &plain).unwrap()),
+        ] {
+            let mut dec = cfg.decoder_for_typed_encoding(enc).unwrap();
+            assert_eq!(run_codec_chunked(&mut dec, &wire, 17, 29).unwrap(), plain);
+        }
+
+        // Allowlist rejection.
+        let no_zstd = SecureDecompressionConfig::new().with_allowed_encodings(AllowedEncodings::all().with_zstd(false));
+        assert_eq!(no_zstd.decoder_for_typed_encoding(ContentEncoding::Zstd).unwrap_err(), CodecError::UnsupportedEncoding);
+
+        // Bomb cap enforcement.
+        let gz = codec_all(GzipEncoder::with_level(CompressionLevel::Fast), &plain).unwrap();
+        let tiny = SecureDecompressionConfig::new().with_max_output_bytes(16);
+        let mut dec = tiny.decoder_for_typed_encoding(ContentEncoding::Gzip).unwrap();
+        assert_eq!(run_codec_chunked(&mut dec, &gz, 17, 29).unwrap_err(), CodecError::DecompressedTooLarge);
+    }
 }
 
 #[cfg(feature = "std")]

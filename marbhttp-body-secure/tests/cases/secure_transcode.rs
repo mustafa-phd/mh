@@ -35,3 +35,57 @@ fn secure_transcode_enforces_allowlist_and_bomb_limits() {
     let err = run_codec_chunked(&mut tc, &bomb_gz, 64, 256).unwrap_err();
     assert!(matches!(err, CodecError::DecompressedTooLarge | CodecError::ExpansionRatioExceeded), "unexpected error: {err:?}");
 }
+
+#[test]
+fn apply_response_transcode_header_mutations_and_integrity_digest_guards() {
+    use marbhttp_header_secure::transcode::{
+        apply_response_transcode, negotiate_transcoding_headers, TranscodeAction as HsAction, TranscodeEncoding as HsEnc, TranscodeError, TranscodeGuardReason, TranscodeMode, TranscodePolicy as HsPolicy,
+    };
+    use marbhttp_header_secure::{HeaderMap, KnownHeader};
+
+    // 1. negotiate_transcoding_headers protects Unencoded-Digest by default and allows when stripping is enabled.
+    let mut req = HeaderMap::new();
+    req.insert(KnownHeader::AcceptEncoding, b"zstd").unwrap();
+    let mut resp = HeaderMap::new();
+    resp.insert(KnownHeader::ContentType, b"application/json").unwrap();
+    resp.insert(KnownHeader::ContentLength, b"4096").unwrap();
+    resp.insert(KnownHeader::ContentEncoding, b"gzip").unwrap();
+    resp.insert(KnownHeader::ETag, b"\"v1\"").unwrap();
+    resp.insert(KnownHeader::AcceptRanges, b"bytes").unwrap();
+    resp.insert(b"content-md5".as_slice(), b"1B2M2Y8AsgTpgAmY7PhCfg==").unwrap();
+    resp.insert(b"content-digest".as_slice(), b"sha-256=:AAAA:").unwrap();
+    resp.insert(b"repr-digest".as_slice(), b"sha-256=:BBBB:").unwrap();
+    resp.insert(b"digest".as_slice(), b"sha-256=CCCC").unwrap();
+    resp.insert(b"unencoded-digest".as_slice(), b"sha-256=:DDDD:").unwrap();
+
+    let guarded_plan = negotiate_transcoding_headers(Some(200), Some(&req), &resp, &HsPolicy::new()).unwrap();
+    assert_eq!(guarded_plan.guard_reason(), Some(TranscodeGuardReason::IntegrityDigestProtected));
+
+    let allow_strip = HsPolicy::new().with_allow_strip_integrity_digests(true);
+    let transcode_plan = negotiate_transcoding_headers(Some(200), Some(&req), &resp, &allow_strip).unwrap();
+    assert_eq!(transcode_plan.action, HsAction::Transcode { from: HsEnc::Gzip, to: HsEnc::Zstd });
+
+    // 2. apply_response_transcode weakens strong ETag, updates Content-Encoding/Length, strips Range & encoded digests.
+    resp.insert(KnownHeader::ContentRange, b"bytes 0-4095/4096").unwrap();
+    apply_response_transcode(&mut resp, None, Some(b"zstd"), Some(512), TranscodeMode::RepresentationChange).unwrap();
+    assert_eq!(resp.get(KnownHeader::ETag), Some(b"W/\"v1\"".as_slice()));
+    assert_eq!(resp.get(KnownHeader::ContentEncoding), Some(b"zstd".as_slice()));
+    assert_eq!(resp.get(KnownHeader::ContentLength), Some(b"512".as_slice()));
+    assert!(resp.get(KnownHeader::AcceptRanges).is_none());
+    assert!(resp.get(KnownHeader::ContentRange).is_none());
+    for hdr in [b"content-md5".as_slice(), b"content-digest", b"repr-digest", b"digest"] {
+        assert!(resp.get(hdr).is_none(), "expected {hdr:?} to be stripped");
+    }
+
+    // 3. Cache-Control: no-transform and invalid ETag fail atomically without mutating headers.
+    let mut no_tx = HeaderMap::new();
+    no_tx.insert(KnownHeader::CacheControl, b"private, no-transform").unwrap();
+    no_tx.insert(KnownHeader::ETag, b"\"v2\"").unwrap();
+    assert_eq!(apply_response_transcode(&mut no_tx, None, Some(b"zstd"), None, TranscodeMode::RepresentationChange), Err(TranscodeError::NoTransformForbidden));
+    assert_eq!(no_tx.get(KnownHeader::ETag), Some(b"\"v2\"".as_slice()));
+
+    let mut bad_etag = HeaderMap::new();
+    bad_etag.insert(KnownHeader::ETag, b"not-a-valid-etag").unwrap();
+    assert_eq!(apply_response_transcode(&mut bad_etag, None, Some(b"br"), None, TranscodeMode::RepresentationChange), Err(TranscodeError::InvalidETag));
+    assert!(bad_etag.get(KnownHeader::ContentEncoding).is_none());
+}

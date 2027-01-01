@@ -1684,3 +1684,113 @@ async fn quinn_async_send_data_bytes_chunked_and_empty_fin() {
     srv_handle.await.unwrap();
     pair.close_and_join().await;
 }
+
+#[tokio::test]
+async fn quinn_async_error_paths_control_uninit_closed_stream_and_critical_uni() {
+    let (_cep, _sep, c_raw, s_raw) = make_quinn_pair(b"h3", false).await;
+    let client = QuinnH3Connection::new_client(c_raw.clone(), crate::common::h3_cfg()).unwrap();
+    let server = QuinnH3Connection::new_server(s_raw, crate::common::h3_cfg()).unwrap();
+
+    // 1. Control stream frames before open_control_streams() return ControlStreamNotInitialized.
+    let err = client.send_goaway(0).await.unwrap_err();
+    assert!(matches!(err, QuinnH3Error::ControlStreamNotInitialized));
+    assert!(!err.to_string().is_empty());
+    assert!(std::error::Error::source(&err).is_none());
+    assert!(matches!(client.send_origin(&[b"https://example.com"]).await, Err(QuinnH3Error::ControlStreamNotInitialized)));
+    assert!(matches!(client.send_priority_update(false, 0, b"u=1").await, Err(QuinnH3Error::ControlStreamNotInitialized)));
+
+    // Verify Error::source() returns Some for tuple variants.
+    let h3_err = QuinnH3Error::H3(H3Error::FrameError);
+    assert!(std::error::Error::source(&h3_err).is_some());
+    assert!(!h3_err.to_string().is_empty());
+
+    // 2. Open control streams, then verify closed-stream send error on a finished request stream.
+    client.open_control_streams().await.unwrap();
+    server.open_control_streams().await.unwrap();
+    let c_uni = spawn_uni(&client);
+    let s_uni = spawn_uni(&server);
+    wait_peer_settings(&[&client, &server]).await;
+
+    let mut req = client.open_request_stream().await.unwrap();
+    req.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"err.example"), (b":path", b"/")], true).await.unwrap();
+    let after_fin = req.send_data(b"late", true).await.unwrap_err();
+    assert!(matches!(after_fin, QuinnH3Error::Write(_) | QuinnH3Error::ClosedStream | QuinnH3Error::H3(_)), "unexpected error after FIN: {after_fin:?}");
+
+    // 3. Duplicate QPACK decoder stream (type 0x03) triggers StreamCreationError and closes connection.
+    let mut dup_dec = c_raw.open_uni().await.unwrap();
+    dup_dec.write_all(&[0x03]).await.unwrap();
+
+    let conn_err = tokio::time::timeout(Duration::from_secs(5), client.closed()).await.unwrap();
+    assert!(
+        matches!(conn_err, quinn::ConnectionError::ApplicationClosed(ref a) if a.error_code.into_inner() == H3ErrorCode::StreamCreationError.as_u64()),
+        "expected StreamCreationError application close, got {conn_err:?}"
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(5), s_uni).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), c_uni).await;
+}
+
+#[tokio::test]
+async fn quinn_async_qpack_decoder_feedback_section_ack_and_invalid_instruction() {
+    // 1. Dynamic QPACK roundtrip: server decodes dynamic headers and automatically flushes
+    //    SectionAcknowledgement feedback over the QPACK decoder unidirectional stream.
+    let cfg = crate::common::h3_cfg().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(16);
+    let pair = QuinnH3Pair::established(cfg, cfg, true).await;
+    let client = pair.client.clone();
+    let server = pair.server.clone();
+
+    let srv_task = tokio::spawn(async move {
+        for expected_val in [b"alpha-value-0001".as_slice(), b"alpha-value-0001".as_slice()] {
+            let mut s = server.accept_request_stream().await.unwrap();
+            let req = match s.recv_frame().await.unwrap().unwrap() {
+                QuinnH3StreamFrame::RequestHeaders(h) => h,
+                other => panic!("expected RequestHeaders, got {other:?}"),
+            };
+            assert!(req.headers.iter().any(|(k, v)| k == b"x-dyn-token" && v == expected_val));
+            s.send_response(&[(b":status", b"200"), (b"x-srv-dyn", b"server-dynamic-entry-value")], true).await.unwrap();
+        }
+    });
+
+    for path in [b"/dyn1".as_slice(), b"/dyn2".as_slice()] {
+        let mut c = client.open_request_stream().await.unwrap();
+        c.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"qpack.example"), (b":path", path), (b"x-dyn-token", b"alpha-value-0001")], true).await.unwrap();
+        let resp = match tokio::time::timeout(Duration::from_secs(5), c.recv_frame()).await.unwrap().unwrap().unwrap() {
+            QuinnH3StreamFrame::ResponseHeaders(h) => h,
+            other => panic!("expected ResponseHeaders, got {other:?}"),
+        };
+        assert_eq!(resp.status, 200);
+        assert!(resp.headers.iter().any(|(k, v)| k == b"x-srv-dyn" && v == b"server-dynamic-entry-value"));
+        assert_eq!(c.recv_frame().await.unwrap(), None);
+    }
+
+    srv_task.await.unwrap();
+    pair.close_and_join().await;
+
+    // 2. Invalid QPACK decoder instruction (InsertCountIncrement(0) == 0x00) on peer's QPACK decoder
+    //    stream triggers H3Error::QpackDecoderStreamError and closes the QUIC connection.
+    let (_cep, _sep, c_raw, s_raw) = make_quinn_pair(b"h3", false).await;
+    let client2 = QuinnH3Connection::new_client(c_raw.clone(), cfg).unwrap();
+    let server2 = QuinnH3Connection::new_server(s_raw, cfg).unwrap();
+    server2.open_control_streams().await.unwrap();
+
+    // Send raw client Control stream (SETTINGS) and raw QPACK Decoder stream with invalid 0x00 instruction.
+    let _c_ctrl = send_client_control_settings(&c_raw).await;
+    let mut bad_dec = c_raw.open_uni().await.unwrap();
+    bad_dec.write_all(&[0x03, 0x00]).await.unwrap();
+
+    let dec_err = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let QuinnH3UniStream::QpackDecoder { stream_id, recv, buffered } = server2.accept_uni().await.unwrap() {
+                return server2.drive_qpack_decoder_stream(stream_id, recv, buffered).await.unwrap_err();
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(dec_err, QuinnH3Error::H3(H3Error::QpackDecoderStreamError)), "expected QpackDecoderStreamError, got {dec_err:?}");
+
+    let c2_closed = tokio::time::timeout(Duration::from_secs(5), client2.closed()).await.unwrap();
+    assert!(
+        matches!(c2_closed, quinn::ConnectionError::ApplicationClosed(ref a) if a.error_code.into_inner() == H3ErrorCode::QpackDecoderStreamError.as_u64()),
+        "expected QpackDecoderStreamError application close, got {c2_closed:?}"
+    );
+}
