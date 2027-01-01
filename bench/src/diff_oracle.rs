@@ -186,7 +186,33 @@ const SEED_HTTP1_REQ: &str = "GET /inde HTTP/1.1\r\nHost: example.com\r\n\r\n|GE
 const SEED_HTTP1_RESP: &str = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n|HTTP/1.1 204 No Content\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\n\r\n|HTTP/1.0 404 Not Found\r\nServer: mh\r\nConnection: close\r\n\r\n|HTTP/1.1 200 \r\nTransfer-Encoding: chunked\r\nX-Trace: 123\r\n\r\n|HTTP/1.1 100 Continue\r\n\r\n|HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n|HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nContent-Length: 10\r\n\r\n";
 const SEED_CHUNKED: &str = "0\r\n\r\n|5\r\nhello\r\n0\r\n\r\n|4;ext=1\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n|a\r\n0123456789\r\n0\r\nX-Checksum: abc123\r\nX-Sig: def456\r\n\r\n|3\r\nabc\r\n0\r\nContent-Length: 3\r\n\r\n|2\r\nhi\r\n0\r\nX_Under: val\r\n\r\n";
 const SEED_RANGE: &str = "bytes=0-499|bytes=500-999, 1000-1499|bytes=-500|bytes=9500-|bytes=0-0, -1|BYTES=10-20, 30-|bytes=99999-100000|bytes=10-5|items=0-5|bytes 0-499/1234|bytes */1234|\"etag-v1\"|bytes=0-0|bytes=-0|bytes=18446744073709551615-|bytes=18446744073709551616-0|bytes=,|items=0-1|bytes=0-1, 2-3, -4|bytes=0-9, 5-15, 10-20";
-const SEED_COND: &str = "Wed, 21 Oct 2015 07:28:00 GMT|Sunday, 06-Nov-94 08:49:37 GMT|Sun Nov  6 08:49:37 1994|Thu, 29 Feb 2024 23:59:60 GMT|Thu, 29 Feb 2023 00:00:00 GMT|\"v1\"|W/\"v1\"|\"a\", W/\"b\", \"c\"|*|public, max-age=3600, stale-while-revalidate=60|no-cache, no-store, max-stale=10, must-revalidate, immutable|private=\"Set-Cookie\", s-maxage=120, min-fresh=5|max-age=\"bad\"|a=1; b=\"2\"|sid=abc; Path=/; HttpOnly; Secure; SameSite=Lax|zstd, br;q=0.9, gzip;q=0|multipart/form-data; boundary=\"--b;1\"; charset=utf-8|https://api.example.com:8443|true|86400|GET, POST, OPTIONS|Authorization, X-Custom|for=192.0.2.60;proto=https|203.0.113.195, 70.41.3.18|1.1 vegur, 2.0 edge|Basic dXNlcjpwYXNz|Bearer tok.123-abc|Digest username=\"Mufasa\", realm=\"test\"|u=1, i|\"abc\";k=1|Basic bad\r\nX: 1|attachment; filename=\"a.txt\"|max-age=31536000; includeSubDomains; preload|Bearer realm=\"api\", error=\"invalid_token\"|en-US, en;q=0.9, fr;q=0.5|gzip, br|120|websocket, h2c|dGhlIHNhbXBsZSBub25jZQ==|s3pPLMBiTxaQ9kYGzzhZRbK+xOo=|13|chat, superchat|permessage-deflate; client_max_window_bits=15|same-origin|cross-site|navigate|document|?1|require-corp|nosniff|DENY|strict-origin-when-cross-origin|</next>; rel=\"next\"; title=\"p2\"|X-Request-Id, X-RateLimit-Remaining|session=abc; theme=dark|off|on|none|master-only|\"cache\", \"cookies\"|\"*\"|camera=(), geolocation=(self \"https://a.example\")|__Host-sid=1; Path=/; Secure|__Host-p=1; Path=/; Secure; SameSite=None; Partitioned|10.0.0.0/8|2001:db8::/32|edge-proxy; error=connection_timeout; next-hop=\"192.0.2.1:443\"|https://example.com:443/a|max-age=600, stale-while-revalidate=30, must-revalidate|OriginCache; hit; ttl=45, \"CDN Edge\"; fwd=miss; fwd-status=200; stored|userId=alice, serverNode=DF%2028;prop1=val1;flag|00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01|rojo=00f067aa0ba902b7, congo=t61rcWkgMzE|sha-256=:X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=:|sha-512=3, sha-256=10";
+const SEED_COND: &str = concat!(
+    "Wed, 21 Oct 2015 07:28:00 GMT|Sunday, 06-Nov-94 08:49:37 GMT|Sun Nov  6 08:49:37 1994|",
+    "Thu, 29 Feb 2024 23:59:60 GMT|Thu, 29 Feb 2023 00:00:00 GMT|\"v1\"|W/\"v1\"|\"a\", W/\"b\", \"c\"|*|",
+    "public, max-age=3600, stale-while-revalidate=60|no-cache, no-store, max-stale=10, must-revalidate, immutable|",
+    "private=\"Set-Cookie\", s-maxage=120, min-fresh=5|max-age=\"bad\"|a=1; b=\"2\"|",
+    "sid=abc; Path=/; HttpOnly; Secure; SameSite=Lax|zstd, br;q=0.9, gzip;q=0|",
+    "multipart/form-data; boundary=\"--b;1\"; charset=utf-8|https://api.example.com:8443|true|86400|",
+    "GET, POST, OPTIONS|Authorization, X-Custom|for=192.0.2.60;proto=https|203.0.113.195, 70.41.3.18|",
+    "1.1 vegur, 2.0 edge|Basic dXNlcjpwYXNz|Bearer tok.123-abc|Digest username=\"Mufasa\", realm=\"test\"|",
+    "u=1, i|\"abc\";k=1|Basic bad\r\nX: 1|attachment; filename=\"a.txt\"|max-age=31536000; includeSubDomains; preload|",
+    "Bearer realm=\"api\", error=\"invalid_token\"|en-US, en;q=0.9, fr;q=0.5|gzip, br|120|websocket, h2c|",
+    "dGhlIHNhbXBsZSBub25jZQ==|s3pPLMBiTxaQ9kYGzzhZRbK+xOo=|13|chat, superchat|",
+    "permessage-deflate; client_max_window_bits=15|same-origin|cross-site|navigate|document|?1|require-corp|",
+    "nosniff|DENY|strict-origin-when-cross-origin|</next>; rel=\"next\"; title=\"p2\"|",
+    "X-Request-Id, X-RateLimit-Remaining|session=abc; theme=dark|off|on|none|master-only|\"cache\", \"cookies\"|",
+    "\"*\"|camera=(), geolocation=(self \"https://a.example\")|__Host-sid=1; Path=/; Secure|",
+    "__Host-p=1; Path=/; Secure; SameSite=None; Partitioned|10.0.0.0/8|2001:db8::/32|",
+    "edge-proxy; error=connection_timeout; next-hop=\"192.0.2.1:443\"|https://example.com:443/a|",
+    "max-age=600, stale-while-revalidate=30, must-revalidate|",
+    "OriginCache; hit; ttl=45, \"CDN Edge\"; fwd=miss; fwd-status=200; stored|",
+    "userId=alice, serverNode=DF%2028;prop1=val1;flag|",
+    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01|rojo=00f067aa0ba902b7, congo=t61rcWkgMzE|",
+    "sha-256=:X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=:|sha-512=3, sha-256=10|",
+    "sig1=(\"@method\" \"@path\");created=1618884473;keyid=\"k1\";alg=\"ed25519\"|sig1=:AAAA:|",
+    "match=\"/app/*.js\", match-dest=(\"script\"), id=\"v1\", type=raw|",
+    ":WlpZWlpZWlpZWlpZWlpZWlpZWlpZWlpZWlpZWlpZWlo=:|:MIIDBA==:, :MIIDBQ==:"
+);
 const SEED_URI: &str = "/v1/items?a=1&b=2&empty=&flag|/a/b/../c/./d|/%2e%2e/etc/passwd|https://api.example.com:8443/path?k=v|http://[::1]:8080/x|http://evil.com\\@good.com/|example.com:443|[2001:db8::1]:443|127.0.0.1:80|*|../g|//cdn.example.com/a/b|?q=a+b%2Bc#frag";
 const SEED_H2: &[&[u8]] = &[
     b"",
@@ -671,14 +697,11 @@ pub(super) fn verify_http_message_oracle<M: HttpMessageOracle>(buf: &[u8]) -> Re
     run_http_message_oracle_raw::<M>(buf, Some(buf.len()), true, |_, msg| err = Some(msg));
     err.map_or(Ok(()), Err)
 }
-pub(super) fn verify_request_oracle_and_validate_headers(buf: &[u8]) -> Result<(), String> {
-    let mut err = None;
-    let (_, req, _) = run_http_message_oracle_raw::<RequestOracle>(buf, Some(buf.len()), true, |_, msg| err = Some(msg));
-    if let Some(e) = err {
-        return Err(e);
-    }
-    if let Some(r) = req.as_ref()
-        && r.version <= 1
+pub fn verify_combinator_request_if_applicable(buf: &[u8], req: Option<&SpanReq>) -> Result<(), String> {
+    let Some(r) = req else {
+        return Ok(());
+    };
+    if r.version <= 1
         && let Ok(n) = span::parse_request(buf, &mut SpanReq::default())
         && n <= buf.len()
     {
@@ -692,9 +715,19 @@ pub(super) fn verify_request_oracle_and_validate_headers(buf: &[u8]) -> Result<(
         let target = r.path_slice(buf);
         if strict_crlf && !target.is_empty() && target.iter().all(|&b| (0x21..=0x7e).contains(&b)) {
             let expected = crate::parser_competitors::ParsedRequest { method: r.method_slice(buf), target, version: r.version, header_count: r.count, consumed: n };
-            crate::parser_competitors::verify_combinator_request_parity(head, expected)?;
+            let expected_headers: Vec<(&[u8], &[u8])> = r.headers_slice().iter().map(|h| (h.name.as_slice(buf), trim_ows(h.value.as_slice(buf)))).collect();
+            crate::parser_competitors::verify_combinator_request_parity(head, expected, &expected_headers)?;
         }
     }
+    Ok(())
+}
+pub(super) fn verify_request_oracle_and_validate_headers(buf: &[u8]) -> Result<(), String> {
+    let mut err = None;
+    let (_, req, _) = run_http_message_oracle_raw::<RequestOracle>(buf, Some(buf.len()), true, |_, msg| err = Some(msg));
+    if let Some(e) = err {
+        return Err(e);
+    }
+    verify_combinator_request_if_applicable(buf, req.as_ref())?;
     verify_validate_headers_secure_with(buf, req.as_ref())
 }
 fn verify_validate_headers_secure_with(data: &[u8], parsed_req: Option<&SpanReq>) -> Result<(), String> {
@@ -1757,6 +1790,51 @@ fn verify_ext_headers_invariants(input: &[u8]) -> Result<(), String> {
     }
     if let Ok(want) = marbhttp_header_secure::digest::WantContentDigest::parse(input) {
         ensure!(want.iter().take(16).all(|p| !p.algorithm.is_empty() && p.weight <= 10), "WantContentDigest invariant");
+    }
+    // RFC 9421 HTTP Message Signatures
+    if let Ok(si) = marbhttp_header_secure::http_sig::SignatureInput::parse(input) {
+        for entry in si.iter().take(8).flatten() {
+            ensure!(!entry.label.is_empty(), "RFC 9421 empty signature label");
+            let _ = entry.validate_alg();
+        }
+    }
+    for sig in marbhttp_header_secure::http_sig::parse_signature(input).take(8).flatten() {
+        ensure!(!sig.label.is_empty(), "RFC 9421 empty Signature label");
+    }
+    // RFC 9440 Client-Cert & Client-Cert-Chain
+    if let Ok(cc) = marbhttp_header_secure::client_cert::ClientCert::parse(input)
+        && let Ok(der) = cc.decode_der()
+    {
+        let mut rt_buf = Vec::new();
+        dbg_ctx("rfc9440 client_cert enc", marbhttp_header_secure::client_cert::encode_client_cert(&der, &mut rt_buf))?;
+        let rt = dbg_ctx("rfc9440 client_cert rt", marbhttp_header_secure::client_cert::ClientCert::parse(&rt_buf))?;
+        ceq("rfc9440 client_cert der rt", &rt.decode_der(), &Ok(der))?;
+    }
+    if let Ok(chain) = marbhttp_header_secure::client_cert::ClientCertChain::parse(input) {
+        let mut count = 0usize;
+        for cert in chain.iter().take(8).flatten() {
+            let _ = cert.decode_der();
+            count += 1;
+        }
+        ensure!(count <= 8, "rfc9440 chain bound");
+    }
+    // RFC 9842 Compression Dictionary Transport
+    if let Ok(ad) = marbhttp_header_secure::compression_dict::AvailableDictionary::parse(input)
+        && let Ok(hash) = ad.decode_hash()
+    {
+        let mut rt_buf = Vec::new();
+        dbg_ctx("rfc9842 avail_dict enc", marbhttp_header_secure::compression_dict::AvailableDictionary::encode_hash(&hash, &mut rt_buf))?;
+        let rt = dbg_ctx("rfc9842 avail_dict rt", marbhttp_header_secure::compression_dict::AvailableDictionary::parse(&rt_buf))?;
+        ceq("rfc9842 avail_dict hash rt", &rt.decode_hash(), &Ok(hash))?;
+    }
+    if let Ok(uad) = marbhttp_header_secure::compression_dict::UseAsDictionary::parse(input) {
+        let pol = marbhttp_header_secure::compression_dict::DictionaryMatchPolicy::default();
+        let _ = pol.is_supported_type(&uad);
+        let _ = pol.matches_request(&uad, b"https://example.com/dict", b"https://example.com/app/main.js", Some(b"script"));
+    }
+    if let Ok(did) = marbhttp_header_secure::compression_dict::DictionaryId::parse(input) {
+        let mut rt_buf = Vec::new();
+        let _ = did.encode(&mut rt_buf);
     }
     if let Ok(orig) = marbhttp_header_secure::redirect::parse_uri_origin(input) {
         ensure!(!orig.scheme.is_empty() && !orig.host.is_empty() && marbhttp_header_secure::redirect::same_origin(input, input) == Ok(true), "redirect origin invariant");

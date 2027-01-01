@@ -262,6 +262,13 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
         parity_codecs::redirect_origin_classification_and_downgrade_no_std \
         parity_codecs::rfc9213_cdn_cache_control_and_rfc9211_cache_status_no_std \
         parity_codecs::w3c_baggage_parse_validate_and_encode_no_std
+    run_miri "marbhttp-header-secure/hardening_perf_rfcs_quick" --no-default-features -p marbhttp-header-secure --test integration -- \
+        hardening_perf_rfcs::http_sig_rfc9421_parse_encode_and_signature_base \
+        hardening_perf_rfcs::http_sig_rejects_crlf_injection_in_resolved_values \
+        hardening_perf_rfcs::rfc9842_compression_dictionary_headers \
+        hardening_perf_rfcs::early_data_header_parse_encode_and_typed_header \
+        hardening_perf_rfcs::early_data_policy_rfc8470_semantics_and_425_helpers \
+        transcode::transcode_csp_redirect_compression_client_cert_base64
     run_miri "marbhttp-header-secure/uri_cookie_sink" --no-default-features --features alloc -p marbhttp-header-secure --test integration -- uri_cookie_sink::uri_percent_decode_fast_and_slow_paths
     run_miri "marbhttp-body/body_trait" --no-default-features -p marbhttp-body --test integration -- body_trait::
     run_miri "marbhttp-body/chunked_quick" --no-default-features -p marbhttp-body --test integration -- chunked::chunked_long_hex_overhead_and_short_trailer_guards::chunked_long_hex_varied_sizes_and_split_reads
@@ -304,7 +311,7 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
         zstd_dict::zstd_dictionary_bounds_and_validation_errors
     run_miri "marbhttp-body/std_body_trait" -p marbhttp-body --test integration -- body_trait::
     run_miri "marbhttp-body-secure/body_trait" --no-default-features -p marbhttp-body-secure --test integration -- body_trait::
-    run_miri "marbhttp-body-secure/decompression_policy_quick" --no-default-features --features alloc,marbhttp-body/deflate,marbhttp-body/brotli,marbhttp-body/zstd -p marbhttp-body-secure --test integration -- \
+    run_miri "marbhttp-body-secure/decompression_policy_quick" -p marbhttp-body-secure --test integration -- \
         decompression_policy::allowed_encodings_bitmask_and_defaults_no_std \
         decompression_policy::secure_decompression_allowlist_and_gzip_header_cap_alloc
     run_miri "marbhttp-body-secure/digest_verify_quick" --no-default-features -p marbhttp-body-secure --test integration -- \
@@ -312,7 +319,7 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
         digest_verify::verify_digest_body_streaming_pass_tamper_and_accessors_no_std \
         digest_verify::verify_digest_body_inner_error_latches_stream_aborted_no_std
     run_miri "marbhttp-body-secure/chunked_quick" --no-default-features -p marbhttp-body-secure --test integration -- chunked::rfc9110_trailer_header_parsing_and_inbound_chunked_allowlisting
-    run_miri "marbhttp-body-secure/competitor_parity_quick" --no-default-features --features alloc,marbhttp-body/deflate,marbhttp-body/brotli,marbhttp-body/zstd -p marbhttp-body-secure --test integration -- \
+    run_miri "marbhttp-body-secure/competitor_parity_quick" -p marbhttp-body-secure --test integration -- \
         competitor_parity::secure_multipart_body_builder_send_and_policy_enforcement \
         competitor_parity::secure_decompression_stacked_encoding_and_bomb_rejection
     run_miri "marbhttp-body-secure/multipart_quick" --no-default-features -p marbhttp-body-secure --test integration -- \

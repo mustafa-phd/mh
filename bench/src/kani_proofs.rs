@@ -952,6 +952,48 @@ fn check_h3_icmp_error_bounds(s: &[u8]) {
     }
 }
 
+fn check_wave954_970_modern_rfcs_bounds(s: &[u8]) {
+    use marbhttp_header_secure::{
+        client_cert::{ClientCert, ClientCertChain},
+        compression_dict::{AvailableDictionary, DictionaryId, DictionaryMatchPolicy, UseAsDictionary},
+        early_data::{EarlyData, EarlyDataDecision, EarlyDataPolicy, EarlyDataRequest},
+        http_sig::{parse_signature, SignatureInput},
+    };
+    if let Ok(si) = SignatureInput::parse(s) {
+        for entry in si.iter().take(4).flatten() {
+            assert!(!entry.label.is_empty());
+            let _ = entry.validate_alg();
+        }
+    }
+    for sig in parse_signature(s).take(4).flatten() {
+        assert!(!sig.label.is_empty());
+    }
+    if let Ok(cc) = ClientCert::parse(s) {
+        let _ = cc.decode_der();
+    }
+    if let Ok(chain) = ClientCertChain::parse(s) {
+        for cert in chain.iter().take(4).flatten() {
+            let _ = cert.decode_der();
+        }
+    }
+    if let Ok(ad) = AvailableDictionary::parse(s) {
+        let _ = ad.decode_hash();
+    }
+    if let Ok(uad) = UseAsDictionary::parse(s) {
+        let pol = DictionaryMatchPolicy::default();
+        let _ = pol.is_supported_type(&uad);
+    }
+    let _ = DictionaryId::parse(s);
+    if let Ok(ed) = EarlyData::parse(s) {
+        with_sink::<8, _>(|sink| {
+            let _ = ed.encode(sink);
+        });
+    }
+    let pol = EarlyDataPolicy::default();
+    let dec = pol.evaluate(&EarlyDataRequest::new(b"POST", s).with_has_early_data_header(true));
+    assert!(matches!(dec, EarlyDataDecision::RejectTooEarly(_)));
+}
+
 pub fn run_smoke_checks() {
     [&b""[..], b"0", b"42", b"abc", b"18446744073709551615", b"18446744073709551616"].into_iter().for_each(check_content_length_bounds);
     (*b"0569a").into_iter().for_each(check_content_length_u64_overflow_boundary);
@@ -1059,6 +1101,19 @@ pub fn run_smoke_checks() {
         marbhttp_h3::masque::build_icmpv4_time_exceeded(Ipv4Addr::new(192, 0, 2, 254), &inv, &mut valid_icmp).expect("valid icmpv4");
     }
     [&b""[..], b"\x45\x00\x00\x1c", b"\x60\x00\x00\x00", valid_icmp.as_slice()].into_iter().for_each(check_h3_icmp_error_bounds);
+    for s in [
+        &b""[..],
+        b"sig1=(\"@method\" \"@path\");created=1618884473;alg=\"ed25519\"",
+        b"sig1=:AAAA:",
+        b":MIIDBA==:",
+        b":WlpZWlpZWlpZWlpZWlpZWlpZWlpZWlpZWlpZWlpZWlo=:",
+        b"match=\"/app/*.js\", type=raw",
+        b"\"dict-v1\"",
+        b"1",
+        b"2",
+    ] {
+        check_wave954_970_modern_rfcs_bounds(s);
+    }
     for (cl, te, ver, status, is_resp) in
         [(&b"5"[..], &b"chunked"[..], 1u8, 200u16, false), (b"5", b"chunked", 0, 200, false), (b"5", b"gzip, chunked", 1, 204, true), (b"5", b"chunked", 1, 304, true), (b"0", b"chunked, gzip", 1, 200, true)]
     {
@@ -2137,10 +2192,10 @@ pub mod kani_harnesses {
     kani_harness!(kani_h3_masque_and_wt_draft15_bounds, unwind = 40, buf = 24, |s| check_h3_masque_and_wt_draft15_bounds(s, kani::any(), kani::any(), kani::any()));
     kani_harness!(kani_websocket_browser_sec_and_cors_policy_bounds, unwind = 36, buf = 32, |s| check_websocket_browser_sec_and_cors_policy_bounds(s, kani::any(), kani::any::<u8>() > 0u8));
     kani_harness!(kani_uri_builder_resolver_and_encoding_bounds, unwind = 16, buf = 12, |s| check_uri_builder_resolver_and_encoding_bounds(s));
-    kani_harness!(kani_streaming_codec_and_ndjson_bounds, unwind = 18, buf = 16, |s| check_streaming_codec_and_ndjson_bounds(s, kani::any()));
+    kani_harness!(kani_streaming_codec_and_ndjson_bounds, unwind = 68, buf = 64, |s| check_streaming_codec_and_ndjson_bounds(s, kani::any()));
     kani_harness!(kani_decompression_guard_bounds, check_decompression_guard_bounds(kani::any(), kani::any(), kani::any(), kani::any(), kani::any(), kani::any(), kani::any()));
-    kani_harness!(kani_stateful_hpack_bounds, unwind = 24, buf = 16, |s| check_stateful_hpack_bounds(s, kani::any()));
-    kani_harness!(kani_stateful_qpack_bounds, unwind = 24, buf = 16, |s| check_stateful_qpack_bounds(s, kani::any()));
+    kani_harness!(kani_stateful_hpack_bounds, unwind = 52, buf = 48, |s| check_stateful_hpack_bounds(s, kani::any()));
+    kani_harness!(kani_stateful_qpack_bounds, unwind = 52, buf = 48, |s| check_stateful_qpack_bounds(s, kani::any()));
     kani_harness!(kani_body_timeout_guard_bounds, check_body_timeout_guard_bounds(kani::any(), kani::any(), kani::any(), kani::any(), kani::any(), kani::any(), kani::any()));
     kani_harness!(kani_header_map_retain_bounds, unwind = 14, buf = 8, |s| check_header_map_retain_bounds(s, kani::any()));
     kani_harness!(kani_content_encoding_decoder_bounds, unwind = 24, buf = 20, |s| check_content_encoding_decoder_bounds(s, kani::any()));
@@ -2150,7 +2205,8 @@ pub mod kani_harnesses {
     kani_harness!(kani_cache_policy_bounds, unwind = 24, buf = 20, |s| check_cache_policy_bounds(s, kani::any(), kani::any(), kani::any()));
     kani_harness!(kani_browser_sec_and_cookie_jar_bounds, unwind = 68, buf = 64, |s| check_browser_sec_and_cookie_jar_bounds(s));
     kani_harness!(kani_brotli_decoder_and_gzip_header_bounds, unwind = 36, buf = 32, |s| check_brotli_decoder_and_gzip_header_bounds(s, kani::any()));
-    kani_harness!(kani_h3_icmp_error_bounds, unwind = 68, buf = 64, |s| check_h3_icmp_error_bounds(s));
+    kani_harness!(kani_h3_icmp_error_bounds, unwind = 132, buf = 128, |s| check_h3_icmp_error_bounds(s));
+    kani_harness!(kani_wave954_970_modern_rfcs_bounds, unwind = 68, buf = 64, |s| check_wave954_970_modern_rfcs_bounds(s));
     kani_harness!(kani_anti_smuggling_framing_state_bounds, unwind = 28, {
         let ((cl_b, cl_l), (te_b, te_l)) = (any_buf::<24>(), any_buf::<24>());
         let (hb, hl) = any_buf::<24>();

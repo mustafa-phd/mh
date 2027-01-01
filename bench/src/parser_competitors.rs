@@ -16,6 +16,8 @@ pub struct ParsedRequest<'a> {
     pub header_count: usize,
     pub consumed: usize,
 }
+type HeaderSlicePair<'a> = (&'a [u8], &'a [u8]);
+type ParsedRequestWithHeaders<'a> = (ParsedRequest<'a>, Vec<HeaderSlicePair<'a>>);
 #[inline]
 const fn is_target(b: u8) -> bool {
     b >= 0x21 && b <= 0x7e
@@ -23,6 +25,17 @@ const fn is_target(b: u8) -> bool {
 #[inline]
 const fn is_ows(b: u8) -> bool {
     b == b' ' || b == b'\t'
+}
+#[inline]
+fn trim_trailing_ows(mut v: &[u8]) -> &[u8] {
+    while let Some(&last) = v.last() {
+        if is_ows(last) {
+            v = &v[..v.len() - 1];
+        } else {
+            break;
+        }
+    }
+    v
 }
 #[inline]
 const fn is_not_crlf(b: u8) -> bool {
@@ -64,7 +77,7 @@ fn parse_u64_opt(d: Option<&[u8]>) -> Option<u64> {
     d.and_then(|b| std::str::from_utf8(b).ok()?.parse::<u64>().ok())
 }
 mod nom_impl {
-    use super::{is_ipv6, is_not_crlf, is_ows, is_path, is_query, is_reg_host, is_scheme, is_target, is_tchar, is_userinfo, parse_u64_opt, score_req, ParsedRequest};
+    use super::{is_ipv6, is_not_crlf, is_ows, is_path, is_query, is_reg_host, is_scheme, is_target, is_tchar, is_userinfo, parse_u64_opt, score_req, trim_trailing_ows, ParsedRequest};
     use nom::{
         branch::alt,
         bytes::complete::{tag, take_while, take_while1},
@@ -96,6 +109,27 @@ mod nom_impl {
             .parse(i)?;
             let (rest, _) = tag(&b"\r\n"[..]).parse(i)?;
             Ok((rest, ParsedRequest { method, target, version, header_count, consumed: input.len() - rest.len() }))
+        })()
+        .ok()
+        .map(|(_, p)| p)
+    }
+
+    pub(super) fn parse_nom_with_headers(input: &[u8]) -> Option<super::ParsedRequestWithHeaders<'_>> {
+        fn hdr(i: &[u8]) -> IResult<&[u8], super::HeaderSlicePair<'_>, E<'_>> {
+            let (i, (n, _, _, v, _)) = (take_while1(is_tchar), tag(&b":"[..]), take_while(is_ows), take_while(is_not_crlf), tag(&b"\r\n"[..])).parse(i)?;
+            Ok((i, (n, trim_trailing_ows(v))))
+        }
+        (|| -> IResult<&[u8], super::ParsedRequestWithHeaders<'_>, E<'_>> {
+            let (i, (method, _, target, _, version, _)) =
+                (take_while1(is_tchar), tag(&b" "[..]), take_while1(is_target), tag(&b" HTTP/1."[..]), alt((value(0u8, tag(&b"0"[..])), value(1u8, tag(&b"1"[..])))), tag(&b"\r\n"[..])).parse(input)?;
+            let (i, headers) = fold_many0(hdr, Vec::new, |mut acc, p| {
+                acc.push(p);
+                acc
+            })
+            .parse(i)?;
+            let (rest, _) = tag(&b"\r\n"[..]).parse(i)?;
+            let header_count = headers.len();
+            Ok((rest, (ParsedRequest { method, target, version, header_count, consumed: input.len() - rest.len() }, headers)))
         })()
         .ok()
         .map(|(_, p)| p)
@@ -165,7 +199,7 @@ mod nom_impl {
 pub use nom_impl::{bench_nom, parse_nom_range, parse_nom_uri};
 
 mod winnow_impl {
-    use super::{is_ipv6, is_not_crlf, is_ows, is_path, is_query, is_reg_host, is_scheme, is_target, is_tchar, is_userinfo, parse_u64_opt, score_req, ParsedRequest};
+    use super::{is_ipv6, is_not_crlf, is_ows, is_path, is_query, is_reg_host, is_scheme, is_target, is_tchar, is_userinfo, parse_u64_opt, score_req, trim_trailing_ows, ParsedRequest};
     use std::hint::black_box;
     use winnow::{
         combinator::{alt, opt, repeat},
@@ -194,6 +228,23 @@ mod winnow_impl {
                 .parse_next(&mut s)?;
             let _ = literal(b"\r\n").parse_next(&mut s)?;
             Ok(ParsedRequest { method, target, version, header_count, consumed: input.len() - s.len() })
+        })()
+        .ok()
+    }
+
+    pub(super) fn parse_winnow_with_headers(input: &[u8]) -> Option<super::ParsedRequestWithHeaders<'_>> {
+        fn hdr<'a>(i: &mut &'a [u8]) -> ModalResult<super::HeaderSlicePair<'a>, EmptyError> {
+            let (n, _, _, v, _) = (take_while(1.., is_tchar), literal(b":"), take_while(0.., is_ows), take_while(0.., is_not_crlf), literal(b"\r\n")).parse_next(i)?;
+            Ok((n, trim_trailing_ows(v)))
+        }
+        let mut s = input;
+        (|| -> ModalResult<super::ParsedRequestWithHeaders<'_>, EmptyError> {
+            let (method, _, target, _, version, _) =
+                (take_while(1.., is_tchar), literal(b" "), take_while(1.., is_target), literal(b" HTTP/1."), alt((literal(b"0").value(0u8), literal(b"1").value(1u8))), literal(b"\r\n")).parse_next(&mut s)?;
+            let headers: Vec<(&[u8], &[u8])> = repeat(0.., hdr).parse_next(&mut s)?;
+            let _ = literal(b"\r\n").parse_next(&mut s)?;
+            let header_count = headers.len();
+            Ok((ParsedRequest { method, target, version, header_count, consumed: input.len() - s.len() }, headers))
         })()
         .ok()
     }
@@ -285,6 +336,38 @@ fn parse_pest(input: &[u8]) -> Option<ParsedRequest<'_>> {
     }
     Some(ParsedRequest { method, target, version, header_count, consumed })
 }
+fn parse_pest_with_headers(input: &[u8]) -> Option<ParsedRequestWithHeaders<'_>> {
+    let req = Http1PestParser::parse(Rule::request, std::str::from_utf8(input).ok()?).ok()?.next()?;
+    let (consumed, mut method, mut target, mut version, mut headers) = (req.as_span().end(), &b""[..], &b""[..], 0u8, Vec::new());
+    for inner in req.into_inner() {
+        match inner.as_rule() {
+            Rule::request_line => {
+                for p in inner.into_inner() {
+                    match p.as_rule() {
+                        Rule::method => method = p.as_str().as_bytes(),
+                        Rule::target => target = p.as_str().as_bytes(),
+                        Rule::version => version = u8::from(p.as_str() == "1"),
+                        _ => {}
+                    }
+                }
+            }
+            Rule::header => {
+                let (mut name, mut val) = (&b""[..], &b""[..]);
+                for p in inner.into_inner() {
+                    match p.as_rule() {
+                        Rule::header_name => name = p.as_str().as_bytes(),
+                        Rule::header_value => val = trim_trailing_ows(p.as_str().as_bytes()),
+                        _ => {}
+                    }
+                }
+                headers.push((name, val));
+            }
+            _ => {}
+        }
+    }
+    let header_count = headers.len();
+    Some((ParsedRequest { method, target, version, header_count, consumed }, headers))
+}
 #[inline]
 pub fn bench_pest(input: &[u8]) -> usize {
     score_req(parse_pest(input))
@@ -332,31 +415,42 @@ fn chumsky_http1_req_parser<'a>() -> impl Parser<'a, &'a [u8], ParsedRequest<'a>
         ParsedRequest { method, target, version, header_count, consumed: span.end }
     })
 }
+fn chumsky_http1_req_headers_parser<'a>() -> impl Parser<'a, &'a [u8], ParsedRequestWithHeaders<'a>, extra::Err<EmptyErr>> {
+    let (method, target, version) = (cf1!(is_tchar), cf1!(is_target), just(b" HTTP/1.").ignore_then(choice((just(b'0').to(0u8), just(b'1').to(1u8)))));
+    let hdr = cf1!(is_tchar).then_ignore(just(b':')).then_ignore(any().filter(|&b: &u8| is_ows(b)).repeated()).then(cf0!(is_not_crlf)).then_ignore(just(b"\r\n")).map(|(n, v)| (n, trim_trailing_ows(v)));
+    method.then_ignore(just(b' ')).then(target).then(version).then_ignore(just(b"\r\n")).then(hdr.repeated().collect::<Vec<_>>()).then_ignore(just(b"\r\n")).map_with(|(((method, target), version), headers), ex| {
+        let span: SimpleSpan = ex.span();
+        let header_count = headers.len();
+        (ParsedRequest { method, target, version, header_count, consumed: span.end }, headers)
+    })
+}
 pub fn chumsky_http1_parser<'a>() -> impl Parser<'a, &'a [u8], usize, extra::Err<EmptyErr>> {
     chumsky_http1_req_parser().map(|r| score_req(Some(r)))
 }
+#[cfg(test)]
 #[inline]
 fn parse_chumsky_with<'a, P: Parser<'a, &'a [u8], ParsedRequest<'a>, extra::Err<EmptyErr>>>(p: &P, input: &'a [u8]) -> Option<ParsedRequest<'a>> {
     p.parse(input).into_output()
 }
-pub fn verify_combinator_request_parity(head: &[u8], expected: ParsedRequest<'_>) -> Result<(), String> {
-    let cp_req = chumsky_http1_req_parser();
-    let nom_res = nom_impl::parse_nom(head);
-    if nom_res != Some(expected) {
-        return Err(format!("nom request parity mismatch: got {nom_res:?}, expected {expected:?}"));
+pub fn verify_combinator_request_parity(head: &[u8], expected: ParsedRequest<'_>, expected_headers: &[(&[u8], &[u8])]) -> Result<(), String> {
+    let cp_req = chumsky_http1_req_headers_parser();
+    let expected_pair = (expected, expected_headers.to_vec());
+    let nom_res = nom_impl::parse_nom_with_headers(head);
+    if nom_res.as_ref() != Some(&expected_pair) {
+        return Err(format!("nom request parity mismatch: got {nom_res:?}, expected {expected_pair:?}"));
     }
-    let winnow_res = winnow_impl::parse_winnow(head);
-    if winnow_res != Some(expected) {
-        return Err(format!("winnow request parity mismatch: got {winnow_res:?}, expected {expected:?}"));
+    let winnow_res = winnow_impl::parse_winnow_with_headers(head);
+    if winnow_res.as_ref() != Some(&expected_pair) {
+        return Err(format!("winnow request parity mismatch: got {winnow_res:?}, expected {expected_pair:?}"));
     }
-    let chumsky_res = parse_chumsky_with(&cp_req, head);
-    if chumsky_res != Some(expected) {
-        return Err(format!("chumsky request parity mismatch: got {chumsky_res:?}, expected {expected:?}"));
+    let chumsky_res = cp_req.parse(head).into_output();
+    if chumsky_res.as_ref() != Some(&expected_pair) {
+        return Err(format!("chumsky request parity mismatch: got {chumsky_res:?}, expected {expected_pair:?}"));
     }
     if std::str::from_utf8(head).is_ok() {
-        let pest_res = parse_pest(head);
-        if pest_res != Some(expected) {
-            return Err(format!("pest request parity mismatch: got {pest_res:?}, expected {expected:?}"));
+        let pest_res = parse_pest_with_headers(head);
+        if pest_res.as_ref() != Some(&expected_pair) {
+            return Err(format!("pest request parity mismatch: got {pest_res:?}, expected {expected_pair:?}"));
         }
     }
     Ok(())
@@ -452,6 +546,8 @@ mod tests {
             let mut r = marbhttp_header::span::Request::default();
             let consumed = marbhttp_header::span::parse_request(buf, &mut r).unwrap_or_else(|e| panic!("marbhttp failed on {label}: {e:?}"));
             let (exp, score) = (ParsedRequest { method: r.method_slice(buf), target: r.path_slice(buf), version: r.version, header_count: r.count, consumed }, consumed + r.count);
+            let exp_hdrs: Vec<(&[u8], &[u8])> = r.headers_slice().iter().map(|h| (h.name.as_slice(buf), trim_trailing_ows(h.value.as_slice(buf)))).collect();
+            verify_combinator_request_parity(&buf[..consumed], exp, &exp_hdrs).unwrap_or_else(|e| panic!("{label}: {e}"));
             assert_eq!((parse_nom(buf), parse_winnow(buf), parse_pest(buf), parse_chumsky_with(&cp_req, buf)), (Some(exp), Some(exp), Some(exp), Some(exp)), "{label}");
             assert_eq!((bench_nom(buf), bench_winnow(buf), bench_pest(buf), parse_chumsky_usize_with(&cp, buf)), (score, score, score, score), "{label}");
         }

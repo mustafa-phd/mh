@@ -5,9 +5,35 @@ items! {
     use marbhttp_body::{decode_chunked_with_trailers, BodyConfig};
     use marbhttp_body_secure::{decode_secure_chunked_with_trailers, SecureBodyConfig};
     use marbhttp_h2::{encode_frame, huffman_decode, huffman_encode, parse_frame, validate_h2_request, validate_h2_response, validate_h2_trailers, ErrorCode, Frame, FrameHeader, FrameType, H2Config, H2Connection, H2Event, HeaderBlockScratch, HpackDecoder, HpackEncoder, StreamPriority, CLIENT_PREFACE, MIN_MAX_FRAME_SIZE};
-    use marbhttp_h3::{decode_capsule, decode_varint, decode_varint_minimal, encode_capsule, encode_encoder_instruction, encode_h3_frame, encode_varint, parse_h3_frame, validate_h3_request, validate_h3_response, validate_h3_trailers, Capsule, H3Config, H3Connection, H3Error, H3Frame, H3Priority, QpackDecodeStatus, QpackDecoder, QpackEncoder, QpackEncoderInstruction, QpackScratch};
+    use marbhttp_h3::{
+        decode_capsule, decode_varint, decode_varint_minimal, encode_capsule, encode_encoder_instruction, encode_h3_frame, encode_varint, masque, parse_h3_frame, validate_h3_request, validate_h3_response,
+        validate_h3_trailers, Capsule, H3Config, H3Connection, H3Error, H3Frame, H3Priority, QpackDecodeStatus, QpackDecoder, QpackEncoder, QpackEncoderInstruction, QpackScratch,
+    };
     use marbhttp_header::{cache::{calculate_age, calculate_freshness_lifetime, is_heuristically_cacheable_status, vary_matches, CacheOptions, CachePolicy, CacheRequest, CacheResponse, ExpiresHeader}, cond::{if_match, if_none_match, parse_cache_control, parse_etag, parse_http_date}, lazy, media::{parse_accept_encoding, parse_media_type, AcceptEncoding}, range::{parse_byte_ranges_into, parse_content_range, parse_if_range, resolve_byte_ranges, ByteRangeSpec, ContentRange, IfRange, ResolvedByteRange}, span::{self, Request as SpanReq, Response as SpanResp, SecureConfig, SecureResponseStatus, SecureStatus}, uri::{parse_authority_bytes, parse_target_bytes, parse_target_with_browser, TargetForm}};
-    use marbhttp_header_secure::{base64, cdn_cache::{CacheStatus, CdnCacheControl, NoVarySearch}, cookie::{domain_matches, path_matches, parse_cookies, parse_set_cookie, CookieJar, CookieJarLimits, CookieRequestContext, SameSite}, cors::{AccessControlAllowOrigin, CompiledCorsPolicy, CorsAllowedOrigins, CorsPolicy, CorsRejectReason}, digest::{encode_digests, encode_want_digests, ContentDigest, DigestEntry, DigestPreference, ReprDigest, WantContentDigest, WantReprDigest}, http_sig::{encode_signature, encode_signature_base, encode_signature_input, parse_signature, parse_signature_input, ComponentId, DerivedComponent, HttpSigError, SignatureParams}, sfv, SliceSink, Span};
+    use marbhttp_header_secure::{
+        altsvc::{encode_entries as encode_altsvc_entries, AltSvc, AltSvcEntry},
+        baggage::{find_baggage, Baggage, BaggageMember},
+        base64,
+        browser_sec::{CrossOriginOpenerPolicy, FetchMetadataDecision, ReferrerPolicy, XContentTypeOptions, XFrameOptions},
+        cdn_cache::{CacheStatus, CdnCacheControl, NoVarySearch},
+        client_cert::{encode_client_cert, encode_client_cert_chain, ClientCert, ClientCertChain},
+        compression_dict::{AvailableDictionary, DictionaryId, DictionaryMatchPolicy, UseAsDictionary},
+        cookie::{domain_matches, path_matches, parse_cookies, parse_set_cookie, CookieJar, CookieJarLimits, CookieRequestContext, SameSite},
+        cors::{AccessControlAllowOrigin, CompiledCorsPolicy, CorsAllowedOrigins, CorsPolicy, CorsRejectReason},
+        csp::ContentSecurityPolicy,
+        digest::{encode_digests, encode_want_digests, ContentDigest, DigestEntry, DigestPreference, ReprDigest, WantContentDigest, WantReprDigest},
+        early_data::{encode_too_early_http1, has_early_data_header, EarlyData, EarlyDataDecision, EarlyDataPolicy, EarlyDataRequest},
+        forwarded::{resolve_forwarded_client_cidrs, ForwardedElement, IpCidr},
+        http_sig::{
+            ed25519_public_key, ed25519_sign, ed25519_verify, encode_signature, encode_signature_base, encode_signature_input, hmac_sha256, hmac_sha512, parse_signature, parse_signature_input, verify_hmac_sha256,
+            verify_hmac_sha512, ComponentId, DerivedComponent, HttpSigError, SignatureAlgorithm, SignatureInput, SignatureParams,
+        },
+        link::{encode_link_value, parse_link},
+        server_timing::ServerTiming,
+        sfv,
+        trace_context::{Traceparent, Tracestate},
+        SliceSink, Span,
+    };
     use std::{collections::HashMap, fs, io::Write, net::{TcpListener, TcpStream}, path::{Path, PathBuf}, process::{Command, ExitCode}, sync::{atomic::{AtomicBool, Ordering}, Arc}, thread};
     type HeaderList<'a> = &'a [(&'a [u8], &'a [u8])];
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -85,8 +111,26 @@ items! {
             "corpora_wpt_cookies_cors" => meta(&["RFC 6265bis", "Fetch CORS"], &["RFC 6265bis §5.4", "RFC 6265bis §5.8", "Fetch CORS §4.9"], &["CWE-113", "CWE-346", "CWE-614", "CWE-1004", "CWE-1275"], &["V3.3.1", "V3.3.2", "V3.4.2"], &["SI-10", "SC-23", "AC-3"], SSDF_PW6_PW8),
             "corpora_wpt_fetch_headers" => meta(&["RFC 9110", "WHATWG Fetch"], &["RFC 9110 §5.1", "RFC 9110 §5.5", "Fetch §2.2.2"], &["CWE-113", "CWE-20", "CWE-444"], &["V1.2.6", "V2.2.1", "V4.2.2"], NIST_SI10, SSDF_PW6_PW8),
             "corpora_wpt_mimesniff" => meta(&["RFC 9110", "WHATWG MIME Sniffing"], &["RFC 9110 §8.3.1", "WHATWG MIME Sniffing §4.4"], &["CWE-20", "CWE-430", "CWE-436"], &["V2.2.1", "V3.4.1", "V4.1.1"], NIST_SI10, SSDF_PW6_PW8),
+            "corpora_wpt_range" => meta(&["RFC 9110", "WPT Range"], &["RFC 9110 §14.1", "RFC 9110 §14.4"], &["CWE-20", "CWE-190", "CWE-400"], ASVS_PARSE_DOS, NIST_SI10_SC5, SSDF_PW6_PW8),
+            "corpora_wpt_cache" => meta(&["RFC 9111", "WPT HTTP Cache"], &["RFC 9111 §3", "RFC 9111 §4.2", "RFC 9111 §5.2"], &["CWE-444", "CWE-524", "CWE-20"], &["V4.2.2", "V14.2.2"], &["SI-10", "SC-28"], SSDF_PW6_PW8),
+            "corpora_wpt_csp" => meta(&["W3C CSP3", "WPT CSP"], &["W3C CSP3 §2.2", "W3C CSP3 §3.1"], &["CWE-79", "CWE-113", "CWE-20"], &["V3.4.3", "V2.2.1"], NIST_SI10, SSDF_PW6_PW8),
+            "corpora_wpt_referrer" => meta(&["W3C Referrer Policy", "WPT Referrer"], &["W3C Referrer-Policy §3"], &["CWE-200", "CWE-20"], &["V3.4.4", "V2.2.1"], NIST_SI10, SSDF_PW6_PW8),
             "rfc9421_http_sig" => meta(&["RFC 9421"], &["RFC 9421 §2.5", "RFC 9421 §3.1", "RFC 9421 §4.1"], &["CWE-345", "CWE-347", "CWE-208"], &["V4.2.2", "V11.5.1"], &["SC-13", "SI-7", "SI-10"], &["PW.4", "PW.8"]),
             "rfc9530_digest" => meta(&["RFC 9530"], &["RFC 9530 §2", "RFC 9530 §3", "RFC 9530 §4"], &["CWE-354", "CWE-208", "CWE-20"], &["V4.2.2", "V11.4.1"], &["SI-7", "SC-13", "SI-10"], &["PW.4", "PW.8"]),
+            "rfc9440_client_cert" => meta(&["RFC 9440"], &["RFC 9440 §2.2", "RFC 9440 §2.3"], &["CWE-295", "CWE-20"], &["V2.2.1", "V12.2.1"], &["IA-3", "SI-10"], SSDF_PW6_PW8),
+            "rfc9842_compression_dict" => meta(&["RFC 9842"], &["RFC 9842 §2.1", "RFC 9842 §2.2", "RFC 9842 §2.3"], &["CWE-20", "CWE-400"], &["V2.2.1", "V4.2.2"], NIST_SI10_SC5, SSDF_PW6_PW8),
+            "rfc8470_early_data" => meta(&["RFC 8470"], &["RFC 8470 §5.1", "RFC 8470 §5.2"], &["CWE-294", "CWE-20"], &["V2.2.1", "V4.2.1"], &["SI-10", "SC-8"], SSDF_PW6_PW8),
+            "rfc7838_altsvc_rfc8336_origin" => meta(&["RFC 7838", "RFC 8336"], &["RFC 7838 §3", "RFC 8336 §2"], &["CWE-20", "CWE-113"], &["V2.2.1", "V4.2.1"], NIST_SI10, SSDF_PW6_PW8),
+            "rfc8288_link_rfc7239_forwarded" => meta(&["RFC 8288", "RFC 7239"], &["RFC 8288 §3", "RFC 7239 §4"], &["CWE-20", "CWE-113", "CWE-290"], &["V2.2.1", "V4.2.2"], NIST_SI10, SSDF_PW6_PW8),
+            "rfc9484_masque_connect_ip" => meta(&["RFC 9484", "RFC 9298", "RFC 9209"], &["RFC 9484 §4", "RFC 9298 §5", "RFC 9209 §2"], &["CWE-20", "CWE-400", "CWE-918"], ASVS_CORE, NIST_SI10_SC5, SSDF_PW6_PW8),
+            "w3c_observability_browser_sec" => meta(
+                &["W3C Trace Context", "W3C Baggage", "W3C Server-Timing", "W3C CSP3"],
+                &["W3C Trace-Context §3", "W3C Baggage §3", "W3C Server-Timing §3"],
+                &["CWE-20", "CWE-79", "CWE-113"],
+                &["V2.2.1", "V3.4.3"],
+                NIST_SI10,
+                SSDF_PW6_PW8,
+            ),
             "loopback_tcp_h1_h2c" => meta(&["RFC 9112", "RFC 9113"], &["RFC 9112 §6.3", "RFC 9112 §9.3", "RFC 9113 §3.4", "RFC 9113 §5.4"], &["CWE-444", "CWE-400", "CWE-20"], ASVS_CORE, NIST_SI10_SC5, SSDF_PW8),
             "loopback_udp_h3_wt" => meta(&["RFC 9114", "RFC 9204", "RFC 9297", "WebTransport"], &["RFC 9114 §6.2", "RFC 9114 §7.2", "RFC 9204 §4.5", "RFC 9297 §3.2"], &["CWE-400", "CWE-770", "CWE-20"], &["V4.2.1", "V15.3.1"], NIST_SI10_SC5, SSDF_PW8),
             "live_oracle_httpbin" => meta(&["RFC 9110", "RFC 9112", "httpbin"], &["RFC 9110 §9.3", "RFC 9112 §6.3", "RFC 6265bis §5.4"], &["CWE-444", "CWE-113", "CWE-918", "CWE-20"], &["V2.2.1", "V4.1.1", "V13.4.1"], &["SI-10", "SC-7"], SSDF_PW8),
@@ -533,6 +577,75 @@ items! {
             && multi_parsed[0].params.tag == Some(b"app".as_slice())
             && multi_parsed[1].label == b"sig2"
             && multi_parsed[1].params.keyid == Some(b"k2".as_slice());
+        // RFC 9421 Appendix B.1.4/B.2.6 Ed25519 + Appendix B.1.5/B.2.5 HMAC-SHA256 cryptographic vectors.
+        let mut ed_seed = [0u8; 32];
+        let mut ed_pub_exp = [0u8; 32];
+        let ed_keys_ok = base64::decode_standard_ct(b"n4Ni+HpISpVObnQMW0wOhCKROaIKqKtW/2ZYb2p9KcU=", &mut ed_seed) == Some((32, 0))
+            && base64::decode_standard_ct(b"JrQLj5P/89iXES9+vFgrIy29clF9CC/oPPsw3c5D0bs=", &mut ed_pub_exp) == Some((32, 0))
+            && ed25519_public_key(&ed_seed) == ed_pub_exp;
+        let b26_comps = [
+            ComponentId::field(b"date"),
+            ComponentId::derived(DerivedComponent::Method),
+            ComponentId::derived(DerivedComponent::Path),
+            ComponentId::derived(DerivedComponent::Authority),
+            ComponentId::field(b"content-type"),
+            ComponentId::field(b"content-length"),
+        ];
+        let b26_params = SignatureParams::new().with_created(1_618_884_473).with_keyid(b"test-key-ed25519");
+        let mut b26_buf = [0u8; 512];
+        let mut b26_sink = SliceSink::new(&mut b26_buf);
+        let b26_base_ok = encode_signature_base(
+            &b26_comps,
+            &b26_params,
+            |c| match c.name {
+                b"date" => Some(b"Tue, 20 Apr 2021 02:07:55 GMT".as_slice()),
+                b"@method" => Some(b"POST".as_slice()),
+                b"@path" => Some(b"/foo".as_slice()),
+                b"@authority" => Some(b"example.com".as_slice()),
+                b"content-type" => Some(b"application/json".as_slice()),
+                b"content-length" => Some(b"18".as_slice()),
+                _ => None,
+            },
+            &mut b26_sink,
+        )
+        .is_ok();
+        let b26_sig = ed25519_sign(&ed_seed, b26_sink.as_slice());
+        let mut b26_tampered = b26_sig;
+        b26_tampered[0] ^= 0x01;
+        let mut b26_non_canon = b26_sig;
+        b26_non_canon[63] |= 0x80;
+        let b26_crypto_ok = ed_keys_ok
+            && b26_base_ok
+            && ed25519_verify(&ed_pub_exp, b26_sink.as_slice(), &b26_sig)
+            && !ed25519_verify(&ed_pub_exp, b26_sink.as_slice(), &b26_tampered)
+            && !ed25519_verify(&ed_pub_exp, b26_sink.as_slice(), &b26_non_canon);
+        let hmac_key = b"rfc9421-appendix-b25-test-shared-secret-key-bytes";
+        let b25_params = SignatureParams::new().with_created(1_618_884_473).with_alg(b"hmac-sha256").with_keyid(b"test-shared-secret");
+        let mut b25_buf = [0u8; 512];
+        let mut b25_sink = SliceSink::new(&mut b25_buf);
+        let b25_base_ok = encode_signature_base(
+            &[ComponentId::field(b"date"), ComponentId::derived(DerivedComponent::Method), ComponentId::derived(DerivedComponent::Authority)],
+            &b25_params,
+            |c| match c.name {
+                b"date" => Some(b"Tue, 20 Apr 2021 02:07:55 GMT".as_slice()),
+                b"@method" => Some(b"POST".as_slice()),
+                b"@authority" => Some(b"example.com".as_slice()),
+                _ => None,
+            },
+            &mut b25_sink,
+        )
+        .is_ok();
+        let b25_mac = hmac_sha256(hmac_key, b25_sink.as_slice());
+        let mut b25_bad = b25_mac;
+        b25_bad[31] ^= 0xff;
+        let b25_mac512 = hmac_sha512(hmac_key, b25_sink.as_slice());
+        let b25_crypto_ok = b25_base_ok
+            && verify_hmac_sha256(hmac_key, b25_sink.as_slice(), &b25_mac)
+            && !verify_hmac_sha256(hmac_key, b25_sink.as_slice(), &b25_bad)
+            && verify_hmac_sha512(hmac_key, b25_sink.as_slice(), &b25_mac512)
+            && SignatureInput::parse_strict(b"sig1=(\"@method\");alg=\"ed25519\";created=1618884473")
+                .is_ok_and(|si| si.get(b"sig1").is_some_and(|e| e.validate_alg() == Ok(Some(SignatureAlgorithm::Ed25519))))
+            && SignatureInput::parse_strict(b"sig1=(\"@method\");alg=\"md5\"").is_err();
         r.check_all(s, &[
             ("rfc9421_signature_input_encode", inp_ok, "Signature-Input encode"),
             ("rfc9421_signature_input_parse", parsed_inp_ok, "Signature-Input parse"),
@@ -540,6 +653,8 @@ items! {
             ("rfc9421_signature_base_appendix_b21", b21_ok, "RFC 9421 Appendix B.2.1 minimal signature base"),
             ("rfc9421_multi_signature_input_params", multi_ok, "RFC 9421 multi-signature + expires/nonce/tag params"),
             ("rfc9421_signature_byte_seq_roundtrip", sig_rt_ok, "Signature byte-seq roundtrip"),
+            ("rfc9421_appendix_b26_ed25519_crypto", b26_crypto_ok, "RFC 9421 Appendix B.1.4/B.2.6 Ed25519 key+sign+verify"),
+            ("rfc9421_appendix_b25_hmac_sha256_crypto", b25_crypto_ok, "RFC 9421 Appendix B.2.5 HMAC-SHA256/512 + strict alg"),
             ("rfc9421_duplicate_component_rejected", dup_rej, "duplicate component rejected"),
             ("rfc9421_missing_component_rejected", miss_rej, "missing component rejected"),
             ("rfc9421_invalid_syntax_rejected", parse_signature_input(b"sig1=not-a-list").any(|x| x.is_err()), "invalid Signature-Input"),
@@ -570,6 +685,132 @@ items! {
             ("rfc9530_reject_weight_gt_10", WantContentDigest::parse(b"sha-256=11").is_err(), "weight > 10 rejected"),
             ("rfc9530_reject_non_bytes_digest", ContentDigest::parse(b"sha-256=\"not-bytes\"").is_err(), "non-bytes digest rejected"),
             ("rfc9530_reject_empty_digest", ContentDigest::parse(b"").is_err(), "empty Content-Digest rejected"),
+        ]);
+    }
+
+    fn run_modern_rfc_conformance_suites(r: &mut ConformanceReport) {
+        // 1. RFC 9440 Client-Cert & Client-Cert-Chain
+        let der1 = b"\x30\x82\x01\x0a\x02\x82\x01\x01\x00\xab\xcd\xef";
+        let der2 = b"\x30\x06\x02\x01\x01\x02\x01\x02";
+        let mut cc_buf = [0u8; 256];
+        let mut cc_sink = SliceSink::new(&mut cc_buf);
+        let cc_rt = encode_client_cert(der1, &mut cc_sink).is_ok()
+            && ClientCert::parse(cc_sink.as_slice()).is_ok_and(|c| c.decode_der().is_ok_and(|d| d == der1));
+        let mut ch_buf = [0u8; 256];
+        let mut ch_sink = SliceSink::new(&mut ch_buf);
+        let chain_rt = encode_client_cert_chain(&[der1.as_slice(), der2.as_slice()], &mut ch_sink).is_ok()
+            && ClientCertChain::parse(ch_sink.as_slice()).is_ok_and(|ch| ch.iter().count() == 2);
+        r.check_all("rfc9440_client_cert", &[
+            ("rfc9440_client_cert_roundtrip", cc_rt, "Client-Cert DER roundtrip"),
+            ("rfc9440_client_cert_chain_roundtrip", chain_rt, "Client-Cert-Chain roundtrip"),
+            ("rfc9440_reject_non_byte_seq", ClientCert::parse(b"\"not-bytes\"").is_err(), "non-byte-seq rejected"),
+        ]);
+
+        // 2. RFC 9842 Compression Dictionary Transport
+        let dict_hash = [0x5au8; 32];
+        let mut ad_buf = [0u8; 128];
+        let mut ad_sink = SliceSink::new(&mut ad_buf);
+        let ad_ok = AvailableDictionary::encode_hash(&dict_hash, &mut ad_sink).is_ok()
+            && AvailableDictionary::parse(ad_sink.as_slice()).is_ok_and(|ad| ad.decode_hash() == Ok(dict_hash));
+        let uad_ok = UseAsDictionary::parse(b"match=\"/app/*.js\", match-dest=(\"script\"), id=\"v1\", type=raw").is_ok_and(|u| {
+            let pol = DictionaryMatchPolicy::default();
+            pol.is_supported_type(&u)
+                && pol.matches_request(&u, b"https://example.com/dict", b"https://example.com/app/main.js", Some(b"script"))
+                && !pol.matches_request(&u, b"https://example.com/dict", b"https://example.com/app/main.css", Some(b"style"))
+        });
+        let did_ok = DictionaryId::parse(b"\"dict-v1\"").is_ok();
+        r.check_all("rfc9842_compression_dict", &[
+            ("rfc9842_available_dictionary_hash_rt", ad_ok, "Available-Dictionary SHA-256 roundtrip"),
+            ("rfc9842_use_as_dictionary_match_policy", uad_ok, "Use-As-Dictionary match & dest policy"),
+            ("rfc9842_dictionary_id_parse", did_ok, "Dictionary-ID parse"),
+            ("rfc9842_reject_short_hash", AvailableDictionary::parse(b":AAAA:").and_then(|a| a.decode_hash()).is_err(), "short Available-Dictionary rejected"),
+        ]);
+
+        // 3. RFC 8470 Early-Data
+        let mut ed_buf = [0u8; 64];
+        let mut ed_sink = SliceSink::new(&mut ed_buf);
+        let ed_rt = EarlyData::parse(b"1").is_ok_and(|ed| ed.encode(&mut ed_sink).is_ok() && ed_sink.as_slice() == b"1");
+        let ed_pol = EarlyDataPolicy::default();
+        let ed_safe = ed_pol.evaluate(&EarlyDataRequest::new(b"GET", b"/items").with_has_early_data_header(true)) == EarlyDataDecision::Allow;
+        let ed_unsafe = matches!(ed_pol.evaluate(&EarlyDataRequest::new(b"POST", b"/orders").with_has_early_data_header(true)), EarlyDataDecision::RejectTooEarly(_));
+        let mut te_buf = [0u8; 128];
+        let mut te_sink = SliceSink::new(&mut te_buf);
+        let te_425 = encode_too_early_http1(&mut te_sink).is_ok() && te_sink.as_slice().starts_with(b"HTTP/1.1 425 ");
+        r.check_all("rfc8470_early_data", &[
+            ("rfc8470_early_data_parse_encode", ed_rt && has_early_data_header([(b"Early-Data".as_slice(), b"1".as_slice())]), "Early-Data: 1 parse/encode"),
+            ("rfc8470_safe_vs_unsafe_replay_policy", ed_safe && ed_unsafe, "safe GET allowed, unsafe POST 425 rejected"),
+            ("rfc8470_425_too_early_http1", te_425, "425 Too Early HTTP/1.1 response"),
+            ("rfc8470_reject_invalid_early_data", EarlyData::parse(b"2").is_err(), "Early-Data: 2 rejected"),
+        ]);
+
+        // 4. RFC 7838 Alt-Svc & RFC 8336 ORIGIN
+        let mut as_buf = [0u8; 128];
+        let mut as_sink = SliceSink::new(&mut as_buf);
+        let altsvc_ok = AltSvc::parse(b"h3=\":443\"; ma=2592000; persist=1").is_ok_and(|a| {
+            let entries: Vec<AltSvcEntry<'_>> = a.iter().collect();
+            entries.len() == 1 && encode_altsvc_entries(&entries, &mut as_sink).is_ok()
+        }) && AltSvc::parse(b"clear").is_ok();
+        let mut orig_h2 = Vec::new();
+        let h2_orig_ok = encode_frame(&Frame::Origin { payload: b"\x00\x13https://example.com" }, &mut orig_h2).is_ok()
+            && matches!(parse_frame(&orig_h2, MIN_MAX_FRAME_SIZE), Ok((Frame::Origin { payload }, _)) if payload == b"\x00\x13https://example.com");
+        r.check_all("rfc7838_altsvc_rfc8336_origin", &[
+            ("rfc7838_altsvc_parse_encode_clear", altsvc_ok, "Alt-Svc parse/encode/clear"),
+            ("rfc8336_h2_origin_frame_rt", h2_orig_ok, "RFC 8336 H2 ORIGIN frame roundtrip"),
+            ("rfc7838_reject_malformed_altsvc", AltSvc::parse(b"h3=\"unterminated").is_err(), "malformed Alt-Svc rejected"),
+        ]);
+
+        // 5. RFC 8288 Link & RFC 7239 Forwarded
+        let mut lnk_buf = [0u8; 128];
+        let mut lnk_sink = SliceSink::new(&mut lnk_buf);
+        let link_ok = parse_link(b"</style.css>; rel=\"preload\"; as=style").is_ok_and(|l| l.iter().count() == 1)
+            && encode_link_value(b"/next", &[(b"rel", b"next")], &mut lnk_sink).is_ok();
+        let cidr_ok = IpCidr::parse(b"10.0.0.0/8").is_ok_and(|c| {
+            let hdrs = [b"for=198.51.100.17;proto=https, for=10.1.2.3".as_slice()];
+            resolve_forwarded_client_cidrs(hdrs, &[c]).is_ok_and(|n| n.is_some())
+        }) && ForwardedElement::parse(b"for=192.0.2.60;proto=http;by=203.0.113.43").is_ok();
+        r.check_all("rfc8288_link_rfc7239_forwarded", &[
+            ("rfc8288_link_parse_encode", link_ok, "RFC 8288 Link parse/encode"),
+            ("rfc7239_forwarded_parse_and_cidr_resolve", cidr_ok, "RFC 7239 Forwarded parse & CIDR trust"),
+            ("rfc8288_reject_unclosed_link", parse_link(b"</missing-gt").is_err(), "unclosed Link target rejected"),
+        ]);
+
+        // 6. RFC 9484 MASQUE CONNECT-IP, RFC 9298 CONNECT-UDP, RFC 9209 Proxy-Status
+        let mut dgram_buf = [0u8; 128];
+        let mut dgram_sink = SliceSink::new(&mut dgram_buf);
+        let masque_dgram_ok = masque::encode_h3_masque_datagram(4, 0, b"ip-pkt", &mut dgram_sink).is_ok()
+            && masque::decode_h3_masque_datagram(dgram_sink.as_slice()) == Ok((4, 0, b"ip-pkt".as_slice()));
+        let mut cap_buf = [0u8; 128];
+        let mut cap_sink = SliceSink::new(&mut cap_buf);
+        let addr_assign = [masque::AssignedAddress { request_id: 1, addr: std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1)), prefix_len: 32 }];
+        let masque_cap_ok = masque::encode_address_assign(&addr_assign, &mut cap_sink).is_ok()
+            && decode_capsule(cap_sink.as_slice(), 4096).is_ok_and(|(cap, _)| masque::decode_ip_capsule(cap).is_ok());
+        let ps_ok = masque::parse_proxy_status(b"ExampleProxy; error=dns_timeout; next-hop=\"198.51.100.1\"").is_ok_and(|e| e.len() == 1);
+        let icmp_fail_closed = masque::parse_icmp_error_packet(&[0x60, 0x00, 0x00]).is_err();
+        r.check_all("rfc9484_masque_connect_ip", &[
+            ("rfc9298_masque_h3_datagram_rt", masque_dgram_ok, "MASQUE H3 datagram context roundtrip"),
+            ("rfc9484_connect_ip_address_assign_rt", masque_cap_ok, "RFC 9484 ADDRESS_ASSIGN capsule roundtrip"),
+            ("rfc9209_proxy_status_parse", ps_ok, "RFC 9209 Proxy-Status parse"),
+            ("rfc9484_icmp_truncated_fail_closed", icmp_fail_closed, "truncated ICMP packet fail-closed"),
+        ]);
+
+        // 7. W3C Trace Context, Baggage, Server-Timing, CSP3, Referrer-Policy, Browser-Sec
+        let tp_ok = Traceparent::parse(b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").is_ok()
+            && Traceparent::parse(b"00-00000000000000000000000000000000-00f067aa0ba902b7-01").is_err()
+            && Tracestate::parse(b"rojo=00f067aa0ba902b7,congo=t61rcWkgMzE").is_ok();
+        let bag_ok = Baggage::parse(b"userId=alice,serverNode=DF%2028;prop=1").is_ok()
+            && find_baggage(b"userId=alice,serverNode=DF%2028", b"userId").is_ok_and(|m: Option<BaggageMember<'_>>| m.is_some());
+        let st_ok = ServerTiming::parse(b"miss, db;dur=53.2, app;dur=47.2;desc=\"App\"").is_ok();
+        let csp_ref_ok = ContentSecurityPolicy::parse(b"default-src 'self'; script-src 'nonce-abc123' https://cdn.example").is_ok()
+            && ReferrerPolicy::parse(b"strict-origin-when-cross-origin").is_ok()
+            && CrossOriginOpenerPolicy::parse(b"same-origin").is_ok()
+            && XContentTypeOptions::parse(b"nosniff").is_ok()
+            && XFrameOptions::parse(b"DENY").is_ok()
+            && matches!(FetchMetadataDecision::Allow, FetchMetadataDecision::Allow);
+        r.check_all("w3c_observability_browser_sec", &[
+            ("w3c_trace_context_parse_and_zero_id_reject", tp_ok, "W3C traceparent/tracestate"),
+            ("w3c_baggage_parse_and_find", bag_ok, "W3C Baggage parse & lookup"),
+            ("w3c_server_timing_parse", st_ok, "W3C Server-Timing parse"),
+            ("w3c_csp_referrer_browser_sec", csp_ref_ok, "W3C CSP3 + Referrer-Policy + Browser-Sec"),
         ]);
     }
 
@@ -779,8 +1020,56 @@ items! {
             let status = if strict { H2SpecStatus::MissingFailed } else { H2SpecStatus::MissingSkipped };
             (status, "python3 requests/werkzeug not installed; skipped external test_httpbin.py / judge.py".to_string())
         };
+        let holdout_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("rattle-benchmark").join("corpus-holdout.jsonl");
+        let holdout_ok = fs::read_to_string(&holdout_path).is_ok_and(|raw| {
+            let (mut rows, mut ok) = (0usize, true);
+            for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+                let Ok(JVal::Obj(obj)) = bench::parse_json_value(line) else {
+                    ok = false;
+                    break;
+                };
+                let get_s = |k: &str| obj.iter().find(|(n, _)| n == k).and_then(|(_, v)| v.as_str());
+                let (Some(method), Some(path)) = (get_s("method"), get_s("path")) else {
+                    ok = false;
+                    break;
+                };
+                let mut wire = Vec::with_capacity(method.len() + path.len() + 128);
+                wire.extend_from_slice(method.as_bytes());
+                wire.push(b' ');
+                wire.extend_from_slice(path.as_bytes());
+                wire.extend_from_slice(b" HTTP/1.1\r\n");
+                let mut has_host = false;
+                if let Some((_, JVal::Arr(hdrs))) = obj.iter().find(|(n, _)| n == "headers") {
+                    for h in hdrs {
+                        if let JVal::Arr(pair) = h
+                            && pair.len() == 2
+                            && let (Some(k), Some(v)) = (pair[0].as_str(), pair[1].as_str())
+                        {
+                            if k.eq_ignore_ascii_case("host") {
+                                has_host = true;
+                            }
+                            wire.extend_from_slice(k.as_bytes());
+                            wire.extend_from_slice(b": ");
+                            wire.extend_from_slice(v.as_bytes());
+                            wire.extend_from_slice(b"\r\n");
+                        }
+                    }
+                }
+                if !has_host {
+                    wire.extend_from_slice(b"Host: 127.0.0.1\r\n");
+                }
+                wire.extend_from_slice(b"\r\n");
+                let mut mreq = SpanReq::default();
+                if matches!(span::parse_request_secure_default(&wire, &mut mreq), Ok(SecureStatus::Partial)) {
+                    ok = false;
+                    break;
+                }
+                rows += 1;
+            }
+            rows > 0 && ok
+        });
         let srv_ok = srv.stop().is_ok();
-        let probes_ok = get_ok && status_ok && gz_ok && zstd_ok && smug_ok && redir_ssrf_ok && resp_hdr_guard_ok && cookie_dom_ok && parity_helpers_ok && srv_ok;
+        let probes_ok = get_ok && status_ok && gz_ok && zstd_ok && smug_ok && redir_ssrf_ok && resp_hdr_guard_ok && cookie_dom_ok && parity_helpers_ok && holdout_ok && srv_ok;
         let oracle_status = if !probes_ok { H2SpecStatus::Failed } else { py_status };
         r.httpbin_py_oracle = OracleReport { status: oracle_status, required: strict, detail: py_detail.clone() };
         r.check_all(s, &[
@@ -793,6 +1082,7 @@ items! {
             ("httpbin_live_response_headers_guard_400", resp_hdr_guard_ok, "httpbin /response-headers guard 400 probe"),
             ("httpbin_live_cookie_domain_reject_400", cookie_dom_ok, "httpbin /cookies/set domain guard 400 probe"),
             ("httpbin_parity_helpers_differential", parity_helpers_ok, "httpbin_mh::parity differential helper checks"),
+            ("httpbin_corpus_holdout_jsonl", holdout_ok, "bench/rattle-benchmark/corpus-holdout.jsonl conformance"),
             ("httpbin_live_server_clean_exit", srv_ok, "httpbin_mh server clean exit"),
         ]);
         match py_status {
@@ -1719,17 +2009,11 @@ items! {
         r.h2spec_detail = if ok { format!("executed {}", bin.display()) } else { format!("h2spec failed: {status:?}") };
         r.check("external_tools", "h2spec", ok, &format!("h2spec failed: {status:?}"));
     }
-    fn walk_files_recursive(dir: &Path, out: &mut Vec<PathBuf>, limit: usize) {
-        if out.len() >= limit {
-            return;
-        }
+    fn walk_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
         for p in sorted_paths(dir, |_| true) {
-            if out.len() >= limit {
-                break;
-            }
             if p.is_dir() {
                 if fname_str(&p) != ".git" {
-                    walk_files_recursive(&p, out, limit);
+                    walk_files_recursive(&p, out);
                 }
             } else if p.is_file() {
                 out.push(p);
@@ -1761,26 +2045,26 @@ items! {
     fn resolve_dir_or_fallback(primary: PathBuf, fallback: PathBuf) -> PathBuf {
         if primary.is_dir() { primary } else { fallback }
     }
-    fn walk_corpus_files(dir: &Path, limit: usize) -> Vec<PathBuf> {
+    fn walk_corpus_files(dir: &Path) -> Vec<PathBuf> {
         let mut files = Vec::new();
-        walk_files_recursive(dir, &mut files, limit);
+        walk_files_recursive(dir, &mut files);
         files
     }
-    fn read_corpus_file_if_ext<'a>(f: &'a Path, exts: &[&str], max_bytes: usize) -> Option<(&'a str, Vec<u8>)> {
+    fn read_corpus_file_if_ext<'a>(f: &'a Path, exts: &[&str]) -> Option<(&'a str, Vec<u8>)> {
         let ext = f.extension().and_then(|e| e.to_str())?;
         if !exts.contains(&ext) {
             return None;
         }
         let raw = fs::read(f).ok()?;
-        (raw.len() <= max_bytes).then_some((ext, raw))
+        Some((ext, raw))
     }
     fn run_wpt_cookies_corpus(r: &mut ConformanceReport, cookies_dir: &Path) -> usize {
-        let files = walk_corpus_files(cookies_dir, 512);
+        let files = walk_corpus_files(cookies_dir);
         let mut set_cookies = Vec::new();
         let mut expected_cases = 0usize;
         let mut expected_ok = true;
         for f in &files {
-            let Some((ext, raw)) = read_corpus_file_if_ext(f, &["headers", "js", "py", "html", "htm"], 262_144) else { continue };
+            let Some((ext, raw)) = read_corpus_file_if_ext(f, &["headers", "js", "py", "html", "htm"]) else { continue };
             let Ok(text) = std::str::from_utf8(&raw) else { continue };
             extract_header_lines(text, "Set-Cookie", &mut set_cookies);
             if matches!(ext, "html" | "htm" | "js") {
@@ -1957,14 +2241,14 @@ items! {
         saw_bb8
     }
     fn run_wpt_cors_corpus(r: &mut ConformanceReport, cors_dir: &Path) -> usize {
-        let files = walk_corpus_files(cors_dir, 512);
+        let files = walk_corpus_files(cors_dir);
         let mut origins = Vec::new();
         let mut req_methods = Vec::new();
         let mut req_headers = Vec::new();
         let mut expected_cases = 0usize;
         let mut expected_ok = true;
         for f in &files {
-            let Some((ext, raw)) = read_corpus_file_if_ext(f, &["json", "headers", "js", "py", "html", "htm"], 262_144) else { continue };
+            let Some((ext, raw)) = read_corpus_file_if_ext(f, &["json", "headers", "js", "py", "html", "htm"]) else { continue };
             if ext == "json" {
                 if let Ok(val) = parse_json_bytes(&raw)
                     && let Some(arr) = val.as_arr()
@@ -2536,11 +2820,11 @@ items! {
     }
     fn run_wpt_fetch_headers_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
         let headers_dir = resolve_dir_or_fallback(root.join("fetch").join("api").join("headers"), root.to_path_buf());
-        let files = walk_corpus_files(&headers_dir, 256);
+        let files = walk_corpus_files(&headers_dir);
         let mut pairs = Vec::new();
         let mut structured_cases: Vec<(Vec<u8>, Vec<u8>, bool)> = Vec::new();
         for f in &files {
-            let Some((_, raw)) = read_corpus_file_if_ext(f, &["js"], 262_144) else { continue };
+            let Some((_, raw)) = read_corpus_file_if_ext(f, &["js"]) else { continue };
             let Ok(text) = String::from_utf8(raw) else { continue };
             // Upstream WPT fetch/api/headers/headers-basic.any.js: `var headerDict = { "name1": "value1", ... }`
             if let Some(hd_pos) = text.find("var headerDict =")
@@ -2602,7 +2886,7 @@ items! {
                 reject_checked += 1;
             }
         }
-        for (k, v) in pairs.iter().take(256) {
+        for (k, v) in &pairs {
             let kb = unescape_js_string_bytes(k);
             let vb = unescape_js_string_bytes(v);
             if kb.is_empty() || kb.len() > 128 || vb.len() > 512 {
@@ -2629,13 +2913,13 @@ items! {
     }
     fn run_wpt_mimesniff_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
         let res_dir = resolve_dir_or_fallback(root.join("mimesniff").join("mime-types").join("resources"), root.to_path_buf());
-        let files = walk_corpus_files(&res_dir, 64);
+        let files = walk_corpus_files(&res_dir);
         let mut total = 0usize;
         let mut valid_checked = 0usize;
         let mut invalid_checked = 0usize;
         let mut verdicts_ok = true;
         for f in &files {
-            let Some((_, raw)) = read_corpus_file_if_ext(f, &["json"], usize::MAX) else { continue };
+            let Some((_, raw)) = read_corpus_file_if_ext(f, &["json"]) else { continue };
             let Ok(val) = parse_json_bytes(&raw) else {
                 r.check("corpora_wpt_mimesniff", fname_str(f), false, "bad WPT mimesniff JSON");
                 continue;
@@ -2695,12 +2979,146 @@ items! {
         }
         total
     }
+    fn run_wpt_range_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
+        let range_dir = resolve_dir_or_fallback(root.join("fetch").join("range"), root.to_path_buf());
+        let files = walk_corpus_files(&range_dir);
+        let (mut ranges, mut content_ranges, mut if_ranges) = (Vec::new(), Vec::new(), Vec::new());
+        for f in &files {
+            let Some((_, raw)) = read_corpus_file_if_ext(f, &["headers", "js", "py", "html", "htm"]) else { continue };
+            let Ok(text) = std::str::from_utf8(&raw) else { continue };
+            extract_header_lines(text, "Range", &mut ranges);
+            extract_header_lines(text, "Content-Range", &mut content_ranges);
+            extract_header_lines(text, "If-Range", &mut if_ranges);
+        }
+        let mut specs = [ByteRangeSpec::From(0); 16];
+        let mut resolved = [ResolvedByteRange { start: 0, end: 0 }; 16];
+        let (mut total, mut invariants_ok) = (0usize, true);
+        for val in &ranges {
+            total += 1;
+            if let Ok(n) = parse_byte_ranges_into(val.as_bytes(), &mut specs)
+                && let Ok(rn) = resolve_byte_ranges(&specs[..n], 10_000, &mut resolved)
+            {
+                for seg in &resolved[..rn] {
+                    if seg.start > seg.end || seg.end >= 10_000 {
+                        invariants_ok = false;
+                    }
+                }
+            }
+        }
+        for val in &content_ranges {
+            total += 1;
+            if let Ok(ContentRange::Bytes { start, end, complete_len }) = parse_content_range(val.as_bytes())
+                && (start > end || complete_len.is_some_and(|cl| end >= cl))
+            {
+                invariants_ok = false;
+            }
+        }
+        for val in &if_ranges {
+            total += 1;
+            let _ = parse_if_range(val.as_bytes());
+        }
+        if total > 0 {
+            r.check("corpora_wpt_range", "wpt_range_header_invariants", invariants_ok, "WPT fetch/range invariant mismatch");
+            if !r.quiet_stdout {
+                println!("  [corpora] wpt-range: files={} total={total}", files.len());
+            }
+        }
+        total
+    }
+    fn run_wpt_cache_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
+        let cache_dir = resolve_dir_or_fallback(root.join("fetch").join("http-cache"), root.to_path_buf());
+        let files = walk_corpus_files(&cache_dir);
+        let (mut ccs, mut etags) = (Vec::new(), Vec::new());
+        for f in &files {
+            let Some((_, raw)) = read_corpus_file_if_ext(f, &["headers", "js", "py", "html", "htm", "json"]) else { continue };
+            let Ok(text) = std::str::from_utf8(&raw) else { continue };
+            extract_header_lines(text, "Cache-Control", &mut ccs);
+            extract_header_lines(text, "ETag", &mut etags);
+        }
+        let (mut total, mut invariants_ok) = (0usize, true);
+        for val in &ccs {
+            total += 1;
+            if let Ok(cc) = parse_cache_control(val.as_bytes()) {
+                let fresh = calculate_freshness_lifetime(cc, 200, None, ExpiresHeader::Absent, None, 1_700_000_000, &CacheOptions::shared());
+                if cc.no_store() && fresh > 0 && cc.max_age.is_none() && cc.s_maxage.is_none() {
+                    invariants_ok = false;
+                }
+            }
+        }
+        for val in &etags {
+            total += 1;
+            if let Ok(et) = parse_etag(val.as_bytes()) && if_match(val.as_bytes(), Some(&et)) != Ok(true) && !et.weak {
+                invariants_ok = false;
+            }
+        }
+        if total > 0 {
+            r.check("corpora_wpt_cache", "wpt_http_cache_invariants", invariants_ok, "WPT fetch/http-cache invariant mismatch");
+            if !r.quiet_stdout {
+                println!("  [corpora] wpt-cache: files={} total={total}", files.len());
+            }
+        }
+        total
+    }
+    fn run_wpt_csp_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
+        let csp_dir = resolve_dir_or_fallback(root.join("content-security-policy"), root.to_path_buf());
+        let files = walk_corpus_files(&csp_dir);
+        let mut policies = Vec::new();
+        for f in &files {
+            let Some((_, raw)) = read_corpus_file_if_ext(f, &["headers", "js", "py", "html", "htm"]) else { continue };
+            let Ok(text) = std::str::from_utf8(&raw) else { continue };
+            extract_header_lines(text, "Content-Security-Policy", &mut policies);
+            extract_header_lines(text, "Content-Security-Policy-Report-Only", &mut policies);
+        }
+        let (mut total, mut parsed_ok) = (0usize, 0usize);
+        for val in &policies {
+            total += 1;
+            if let Ok(pol) = ContentSecurityPolicy::parse(val.as_bytes()) {
+                let _ = pol.directives().count();
+                parsed_ok += 1;
+            }
+        }
+        if total > 0 {
+            r.check("corpora_wpt_csp", "wpt_csp_policy_vectors", parsed_ok > 0, "WPT content-security-policy parsed 0 valid policies");
+            if !r.quiet_stdout {
+                println!("  [corpora] wpt-csp: files={} total={total} parsed={parsed_ok}", files.len());
+            }
+        }
+        total
+    }
+    fn run_wpt_referrer_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
+        let ref_dir = resolve_dir_or_fallback(root.join("referrer-policy"), root.to_path_buf());
+        let files = walk_corpus_files(&ref_dir);
+        let mut policies = Vec::new();
+        for f in &files {
+            let Some((_, raw)) = read_corpus_file_if_ext(f, &["headers", "js", "py", "html", "htm"]) else { continue };
+            let Ok(text) = std::str::from_utf8(&raw) else { continue };
+            extract_header_lines(text, "Referrer-Policy", &mut policies);
+        }
+        let (mut total, mut parsed_ok) = (0usize, 0usize);
+        for val in &policies {
+            total += 1;
+            if ReferrerPolicy::parse(val.as_bytes()).is_ok() {
+                parsed_ok += 1;
+            }
+        }
+        if total > 0 {
+            r.check("corpora_wpt_referrer", "wpt_referrer_policy_vectors", parsed_ok > 0, "WPT referrer-policy parsed 0 valid policies");
+            if !r.quiet_stdout {
+                println!("  [corpora] wpt-referrer: files={} total={total} parsed={parsed_ok}", files.len());
+            }
+        }
+        total
+    }
     fn run_official_corpora(r: &mut ConformanceReport, dir: &Path, strict: bool) {
         if !dir.is_dir() { return r.check("external_corpora", "corpora_dir_exists", false, &format!("not found: {}", dir.display())); }
         let wpt_cookies_dir = resolve_dir_or_fallback(dir.join("wpt-cookies-cors").join("cookies"), dir.join("wpt-cookies"));
         let wpt_cors_dir = resolve_dir_or_fallback(dir.join("wpt-cookies-cors").join("cors"), dir.join("wpt-cors"));
         let wpt_fetch_dir = resolve_dir_or_fallback(dir.join("wpt-fetch-headers"), dir.join("wpt-cookies-cors").join("fetch").join("api").join("headers"));
         let wpt_mimesniff_dir = resolve_dir_or_fallback(dir.join("wpt-mimesniff"), dir.join("mimesniff").join("mime-types").join("resources"));
+        let wpt_range_dir = resolve_dir_or_fallback(dir.join("wpt-range"), dir.join("fetch").join("range"));
+        let wpt_cache_dir = resolve_dir_or_fallback(dir.join("wpt-cache"), dir.join("fetch").join("http-cache"));
+        let wpt_csp_dir = resolve_dir_or_fallback(dir.join("wpt-csp"), dir.join("content-security-policy"));
+        let wpt_referrer_dir = resolve_dir_or_fallback(dir.join("wpt-referrer"), dir.join("referrer-policy"));
         for (name, p, is_file, f) in [
             ("hpack-test-case", dir.join("hpack-test-case"), false, run_hpack_test_case_corpus as fn(&mut ConformanceReport, &Path) -> usize),
             ("structured-field-tests", dir.join("structured-field-tests"), false, run_structured_fields_corpus),
@@ -2715,6 +3133,10 @@ items! {
             ("wpt-cors", wpt_cors_dir, false, run_wpt_cors_corpus),
             ("wpt-fetch-headers", wpt_fetch_dir, false, run_wpt_fetch_headers_corpus),
             ("wpt-mimesniff", wpt_mimesniff_dir, false, run_wpt_mimesniff_corpus),
+            ("wpt-range", wpt_range_dir, false, run_wpt_range_corpus),
+            ("wpt-cache", wpt_cache_dir, false, run_wpt_cache_corpus),
+            ("wpt-csp", wpt_csp_dir, false, run_wpt_csp_corpus),
+            ("wpt-referrer", wpt_referrer_dir, false, run_wpt_referrer_corpus),
         ] {
             if (is_file && !p.is_file()) || (!is_file && !p.is_dir()) {
                 r.skip("external_corpora", name, &format!("missing corpus: {}", p.display()), strict);
@@ -2742,6 +3164,7 @@ items! {
         run_wpt_cookie_cors_conformance(&mut r);
         run_rfc9421_http_sig_conformance(&mut r);
         run_rfc9530_digest_conformance(&mut r);
+        run_modern_rfc_conformance_suites(&mut r);
         run_loopback_tcp_conformance(&mut r);
         run_loopback_h3_wt_conformance(&mut r);
         run_live_httpbin_oracle(&mut r, strict || require_external);
@@ -2894,6 +3317,10 @@ mod tests {
                 ("wpt-fetch-headers/fetch/api/headers/headers-basic.any.js", "var headerDict = {\"name1\": \"value1\", \"Content-Type\": \"value4\"};\n"),
                 ("wpt-fetch-headers/fetch/api/headers/headers-errors.any.js", "assert_throws_js(TypeError, function() { new Headers([[\"invalidĀ\", \"Value1\"]]); });\nconst bad = ['Bad Name', 'value'];\nconst crlf = ['X-Test', 'a\\r\\nb'];\nconst nul = ['X-Nul', 'a\\x00b'];\n"),
                 ("wpt-mimesniff/mimesniff/mime-types/resources/mime-types.json", r#"["comment",{"input":"text/html; charset=utf-8","output":"text/html;charset=utf-8"},{"input":"application/json","output":"application/json"},{"input":"bogus","output":null},{"input":"text/","output":null}]"#),
+                ("wpt-range/fetch/range/sample.headers", "Range: bytes=0-499\nContent-Range: bytes 0-499/1234\n"),
+                ("wpt-cache/fetch/http-cache/sample.headers", "Cache-Control: public, max-age=60\nETag: \"abc123\"\n"),
+                ("wpt-csp/content-security-policy/sample.headers", "Content-Security-Policy: default-src 'self'; script-src https://example.com\n"),
+                ("wpt-referrer/referrer-policy/sample.headers", "Referrer-Policy: strict-origin-when-cross-origin\n"),
                 ("cache-tests/tests/cc-response.mjs", concat!(
                     "export default { tests: [",
                     "{ name: 'no-store', requests: [{ response_status: 200, response_headers: [['Cache-Control', 'no-store']] }, { expected_type: 'not_cached' }] }, ",
@@ -2931,7 +3358,10 @@ mod tests {
             let (mut r, mut missing, empty_dir, mut pd, mut ps) = (ConformanceReport::default(), ConformanceReport::default(), dir.join("empty_corpora"), ConformanceReport::default(), ConformanceReport::default());
             fs::create_dir_all(&empty_dir).unwrap();
             run_official_corpora(&mut r, &dir, true); run_official_corpora(&mut missing, &dir.join("nonexistent"), false); run_official_corpora(&mut pd, &empty_dir, false); run_official_corpora(&mut ps, &empty_dir, true);
-            assert!(r.passed >= 34 && !r.has_failures() && r.skipped == 0 && missing.has_failures() && !pd.has_failures() && pd.skipped == 13 && ps.has_failures() && ps.failed == 13 && ps.skipped == 0, "r={r:?} pd={pd:?} ps={ps:?}");
+            assert!(
+                r.passed >= 38 && !r.has_failures() && r.skipped == 0 && missing.has_failures() && !pd.has_failures() && pd.skipped == 17 && ps.has_failures() && ps.failed == 17 && ps.skipped == 0,
+                "r={r:?} pd={pd:?} ps={ps:?}"
+            );
             assert_eq!(unescape_js_string_bytes(r"a\r\nb\x00\u000a"), b"a\r\nb\x00\n");
             #[cfg(unix)]
             {

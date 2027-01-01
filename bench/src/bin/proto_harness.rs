@@ -8,7 +8,7 @@ items! {
         path::{Path, PathBuf},
         process::ExitCode,
         sync::{
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
             Arc,
         },
         time::Duration,
@@ -60,7 +60,41 @@ items! {
     }
     const H2_GET_BODY: &[u8] = b"ok-marbhttp-h2";
     const H3_GET_BODY: &[u8] = b"ok-marbhttp-h3";
-    fn serve_listener(l: TcpListener, tag: &str, handle: fn(std::net::TcpStream)) -> Result<(), String> { eprintln!("[proto_harness] {tag} listening on {}", l.local_addr().map_err(|e| e.to_string())?); for inc in l.incoming() { let stream = inc.map_err(|e| format!("accept error: {e}"))?; std::thread::spawn(move || handle(stream)); } Ok(()) }
+    const MAX_CONCURRENT_TCP_CONNS: usize = 64;
+    struct ConnSlotGuard(Arc<AtomicUsize>);
+    impl Drop for ConnSlotGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    fn try_acquire_conn_slot(active: &Arc<AtomicUsize>, limit: usize) -> Option<ConnSlotGuard> {
+        let mut cur = active.load(Ordering::Acquire);
+        loop {
+            if cur >= limit {
+                return None;
+            }
+            match active.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(ConnSlotGuard(Arc::clone(active))),
+                Err(next) => cur = next,
+            }
+        }
+    }
+    fn serve_listener(l: TcpListener, tag: &str, handle: fn(std::net::TcpStream)) -> Result<(), String> {
+        eprintln!("[proto_harness] {tag} listening on {}", l.local_addr().map_err(|e| e.to_string())?);
+        let active = Arc::new(AtomicUsize::new(0));
+        for inc in l.incoming() {
+            let stream = inc.map_err(|e| format!("accept error: {e}"))?;
+            let Some(guard) = try_acquire_conn_slot(&active, MAX_CONCURRENT_TCP_CONNS) else {
+                drop(stream);
+                continue;
+            };
+            std::thread::spawn(move || {
+                let _guard = guard;
+                handle(stream);
+            });
+        }
+        Ok(())
+    }
     fn run_server(addr: &str, tag: &str, handle: fn(std::net::TcpStream)) -> Result<(), String> { serve_listener(TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?, tag, handle) }
     fn handle_h3_udp_datagram(pkt: &[u8], out: &mut Vec<u8>) {
         out.clear();
@@ -508,6 +542,10 @@ mod h3_quic {
         fs::read(candidate).ok()
     }
 
+    const MAX_H3_BODY_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_H3_QUIC_CONNS: usize = 64;
+    const MAX_H3_QUIC_STREAMS_PER_CONN: usize = 64;
+
     async fn handle_request_stream(mut stream: QuinnH3BidiStream, docroot: Option<Arc<PathBuf>>) {
         let mut is_head = false;
         let mut saw_headers = false;
@@ -524,7 +562,13 @@ mod h3_quic {
                         req_path = ps.to_string();
                     }
                 }
-                QuinnH3StreamFrame::Data { data, .. } => body.extend_from_slice(&data),
+                QuinnH3StreamFrame::Data { data, .. } => {
+                    if body.len().saturating_add(data.len()) > MAX_H3_BODY_BYTES {
+                        let _ = stream.send_response(&[(b":status", b"413"), (b"content-length", b"0")], true).await;
+                        return;
+                    }
+                    body.extend_from_slice(&data);
+                }
                 _ => {}
             }
         }
@@ -561,8 +605,17 @@ mod h3_quic {
         let uni_task = tokio::spawn(async move {
             let _ = uni_h3.drive_uni_streams().await;
         });
+        let stream_slots = Arc::new(tokio::sync::Semaphore::new(MAX_H3_QUIC_STREAMS_PER_CONN));
         while let Ok(stream) = h3.accept_request_stream().await {
-            tokio::spawn(handle_request_stream(stream, docroot.clone()));
+            let Ok(permit) = Arc::clone(&stream_slots).try_acquire_owned() else {
+                drop(stream);
+                continue;
+            };
+            let dr = docroot.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                handle_request_stream(stream, dr).await;
+            });
         }
         uni_task.abort();
     }
@@ -580,9 +633,15 @@ mod h3_quic {
             let endpoint = Endpoint::server(server_cfg, bind_addr).map_err(|e| format!("bind quic {bind_addr}: {e}"))?;
             let local = endpoint.local_addr().map_err(|e| e.to_string())?;
             eprintln!("[proto_harness] h3-quic (TLS 1.3 + ALPN h3) listening on {local}");
+            let conn_slots = Arc::new(tokio::sync::Semaphore::new(MAX_H3_QUIC_CONNS));
             while let Some(incoming) = endpoint.accept().await {
+                let Ok(permit) = Arc::clone(&conn_slots).try_acquire_owned() else {
+                    drop(incoming);
+                    continue;
+                };
                 let dr = docroot.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     if let Ok(conn) = incoming.await {
                         serve_h3_quic_conn(conn, dr).await;
                     }
@@ -614,7 +673,12 @@ mod h3_quic {
         while let Some(frame) = tokio::time::timeout(Duration::from_secs(10), stream.recv_frame()).await.map_err(|_| "GET recv timeout".to_string())?.map_err(|e| format!("GET recv: {e:?}"))? {
             match frame {
                 QuinnH3StreamFrame::ResponseHeaders(resp) => got_200 = resp.status == 200,
-                QuinnH3StreamFrame::Data { data, .. } => body.extend_from_slice(&data),
+                QuinnH3StreamFrame::Data { data, .. } => {
+                    if body.len().saturating_add(data.len()) > MAX_H3_BODY_BYTES {
+                        return Err(format!("H3 QUIC GET {path} exceeded {MAX_H3_BODY_BYTES}-byte body cap"));
+                    }
+                    body.extend_from_slice(&data);
+                }
                 _ => {}
             }
         }
