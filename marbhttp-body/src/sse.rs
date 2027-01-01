@@ -492,28 +492,32 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
         Ok(())
     }
     #[inline]
-    fn write_data_raw<const CHECK: bool, S: ByteSink + ?Sized>(
-        wire_written: u64, data: &[u8], mut eol: Option<usize>, cfg: Option<&SseConfig>, counters: (&mut usize, &mut usize, &mut usize), out: &mut S,
-    ) -> Result<(), SE> {
-        let ((fields, ev_bytes, wire), mut rem) = (counters, data);
+    fn for_each_sse_line<'a, E>(data: &'a [u8], mut eol: Option<usize>, mut f: impl FnMut(&'a [u8]) -> Result<(), E>) -> Result<(), E> {
+        let mut rem = data;
+        loop {
+            f(eol.map_or(rem, |i| &rem[..i]))?;
+            let Some(i) = eol else { return Ok(()) };
+            rem = &rem[i + 1 + usize::from(rem[i] == b'\r' && rem.get(i + 1) == Some(&b'\n'))..];
+            eol = find_eol_simd(rem);
+        }
+    }
+    #[inline]
+    fn write_data_raw<const CHECK: bool, S: ByteSink + ?Sized>(wire_written: u64, data: &[u8], eol: Option<usize>, cfg: Option<&SseConfig>, counters: (&mut usize, &mut usize, &mut usize), out: &mut S) -> Result<(), SE> {
+        let (fields, ev_bytes, wire) = counters;
         if eol.is_some() {
             out.reserve(data.len().saturating_add(16));
         }
-        loop {
-            let seg = eol.map_or(rem, |i| &rem[..i]);
+        Self::for_each_sse_line(data, eol, |seg| {
             if CHECK && let Some(cfg) = cfg {
                 let ll = if seg.is_empty() { 5 } else { 6usize.saturating_add(seg.len()) };
                 Self::check_field_budget_raw(cfg, ll, 1, wire_written, fields, ev_bytes, wire)?;
             }
             if seg.is_empty() {
-                out.try_extend_from_slice(b"data:\n")?;
+                out.try_extend_from_slice(b"data:\n").map_err(Into::into)
             } else {
-                write_prefixed_line(b"data: ", seg, out)?;
+                write_prefixed_line(b"data: ", seg, out)
             }
-            let Some(i) = eol else { return Ok(()) };
-            rem = &rem[i + 1 + usize::from(rem[i] == b'\r' && rem.get(i + 1) == Some(&b'\n'))..];
-            eol = find_eol_simd(rem);
-        }
+        })
     }
     #[inline]
     fn data_inner<const CHECK: bool, S: ByteSink + ?Sized>(&mut self, data: &[u8], cfg: Option<&SseConfig>, event_fields: &mut usize, event_bytes: &mut usize, out: &mut S) -> Result<usize, SE> {
@@ -712,26 +716,32 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
         self.commit_field_budget(line_len);
         Ok(n)
     }
+    #[inline]
+    fn check_comment_budget(&mut self, text: &[u8]) -> Result<Option<usize>, SE> {
+        let Some(c) = self.policy.limits() else { return Ok(None) };
+        let (line_len, comment_len) = (2usize.saturating_add(text.len()), 1usize.saturating_add(text.len()));
+        let next_c = self.policy.counters_mut().map_or(comment_len, |(_, _, cb)| cb.saturating_add(comment_len));
+        bail_if!(line_len > c.max_line_bytes, SE::LineTooLong);
+        bail_if!(next_c > c.max_comment_bytes, SE::CommentTooLarge);
+        self.check_stream_limit((line_len + 1) as u64)?;
+        Ok(Some(next_c))
+    }
+    #[inline(always)]
+    fn commit_comment_budget(&mut self, next_c: Option<usize>) {
+        if let (Some(nc), Some((_, _, cb))) = (next_c, self.policy.counters_mut()) {
+            *cb = nc;
+        }
+    }
     #[doc = "Writes a `: <text>\\n` comment line, rejecting CR, LF, and NUL injection."]
     #[inline]
     pub fn comment<S: ByteSink + ?Sized>(&mut self, text: &[u8], out: &mut S) -> Result<usize, SE> {
         if text.is_empty() {
             return self.keep_alive(out);
         }
-        if let Some(c) = self.policy.limits() {
-            let line_len = 2usize.saturating_add(text.len());
-            let comment_len = 1usize.saturating_add(text.len());
-            let next_c = self.policy.counters_mut().map_or(comment_len, |(_, _, cb)| cb.saturating_add(comment_len));
-            bail_if!(line_len > c.max_line_bytes, SE::LineTooLong);
-            bail_if!(next_c > c.max_comment_bytes, SE::CommentTooLarge);
-            self.check_stream_limit((line_len + 1) as u64)?;
-            let n = self.write_single(b": ", text, out)?;
-            if let Some((_, _, cb)) = self.policy.counters_mut() {
-                *cb = next_c;
-            }
-            return Ok(n);
-        }
-        self.write_single(b": ", text, out)
+        let next_c = self.check_comment_budget(text)?;
+        let n = self.write_single(b": ", text, out)?;
+        self.commit_comment_budget(next_c);
+        Ok(n)
     }
     #[doc = "Writes a keep-alive ping comment (`:\\n`)."]
     #[inline]
@@ -880,13 +890,50 @@ macro_rules! impl_sse_stream_encoder {
     };
 }
 #[cfg(feature = "std")]
+struct IoSliceBatch<'a, const N: usize> {
+    iov: [std::io::IoSlice<'a>; N],
+    cnt: usize,
+}
+#[cfg(feature = "std")]
+impl<'a, const N: usize> IoSliceBatch<'a, N> {
+    #[inline(always)]
+    fn new() -> Self {
+        Self { iov: [std::io::IoSlice::new(&[]); N], cnt: 0 }
+    }
+    #[inline]
+    fn flush<W: std::io::Write>(&mut self, writer: &mut W) -> Result<(), SseWriteError> {
+        if self.cnt > 0 {
+            crate::io::write_all_io_slices(writer, &self.iov[..self.cnt])?;
+            self.cnt = 0;
+        }
+        Ok(())
+    }
+    #[inline]
+    fn push_one<W: std::io::Write>(&mut self, s: &'a [u8], writer: &mut W) -> Result<(), SseWriteError> {
+        if self.cnt == N {
+            self.flush(writer)?;
+        }
+        self.iov[self.cnt] = std::io::IoSlice::new(s);
+        self.cnt += 1;
+        Ok(())
+    }
+    #[inline]
+    fn push_triple<W: std::io::Write>(&mut self, a: &'a [u8], b: &'a [u8], c: &'a [u8], writer: &mut W) -> Result<(), SseWriteError> {
+        if self.cnt + 3 > N {
+            self.flush(writer)?;
+        }
+        (self.iov[self.cnt], self.iov[self.cnt + 1], self.iov[self.cnt + 2]) = (std::io::IoSlice::new(a), std::io::IoSlice::new(b), std::io::IoSlice::new(c));
+        self.cnt += 3;
+        Ok(())
+    }
+}
+#[cfg(feature = "std")]
 impl<P: SseEncodePolicy> SseEncoder<P> {
     #[inline]
     fn write_single_vectored<W: std::io::Write>(&mut self, prefix: &'static [u8], value: &[u8], writer: &mut W) -> Result<usize, SseWriteError> {
         bail_if!(has_cr_lf_or_nul(value), SseWriteError::Sse(SE::InvalidField));
         let total = prefix.len().checked_add(value.len()).and_then(|n| n.checked_add(1)).ok_or(SseWriteError::Sse(SE::SinkOverflow))?;
-        let iov = [std::io::IoSlice::new(prefix), std::io::IoSlice::new(value), std::io::IoSlice::new(b"\n")];
-        crate::io::write_all_io_slices(writer, &iov)?;
+        crate::io::write_all_io_slices(writer, &[std::io::IoSlice::new(prefix), std::io::IoSlice::new(value), std::io::IoSlice::new(b"\n")])?;
         Ok(self.record(total))
     }
     #[inline]
@@ -899,72 +946,45 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
     }
     #[inline]
     fn emit_data_lines_vectored<W: std::io::Write>(data: &[u8], first_eol: Option<usize>, trailing_nl: bool, writer: &mut W) -> Result<usize, SseWriteError> {
-        let mut iov = [std::io::IoSlice::new(&[]); 32];
-        let mut cnt = 0usize;
-        let mut total = 0usize;
-        let mut rem = data;
-        let mut eol = first_eol;
-        loop {
-            let seg = eol.map_or(rem, |i| &rem[..i]);
-            if cnt + 3 > iov.len() {
-                crate::io::write_all_io_slices(writer, &iov[..cnt])?;
-                cnt = 0;
-            }
-            if seg.is_empty() {
-                iov[cnt] = std::io::IoSlice::new(b"data:\n");
-                cnt += 1;
-                total = total.checked_add(6).ok_or(SseWriteError::Sse(SE::SinkOverflow))?;
+        let (mut batch, mut total) = (IoSliceBatch::<32>::new(), 0usize);
+        Self::for_each_sse_line(data, first_eol, |seg| -> Result<(), SseWriteError> {
+            let add = if seg.is_empty() {
+                batch.push_one(b"data:\n", writer)?;
+                6
             } else {
-                iov[cnt] = std::io::IoSlice::new(b"data: ");
-                iov[cnt + 1] = std::io::IoSlice::new(seg);
-                iov[cnt + 2] = std::io::IoSlice::new(b"\n");
-                cnt += 3;
-                total = total.checked_add(7).and_then(|n| n.checked_add(seg.len())).ok_or(SseWriteError::Sse(SE::SinkOverflow))?;
-            }
-            let Some(i) = eol else { break };
-            rem = &rem[i + 1 + usize::from(rem[i] == b'\r' && rem.get(i + 1) == Some(&b'\n'))..];
-            eol = find_eol_simd(rem);
-        }
+                batch.push_triple(b"data: ", seg, b"\n", writer)?;
+                7usize.checked_add(seg.len()).ok_or(SseWriteError::Sse(SE::SinkOverflow))?
+            };
+            total = total.checked_add(add).ok_or(SseWriteError::Sse(SE::SinkOverflow))?;
+            Ok(())
+        })?;
         if trailing_nl {
-            if cnt == iov.len() {
-                crate::io::write_all_io_slices(writer, &iov[..cnt])?;
-                cnt = 0;
-            }
-            iov[cnt] = std::io::IoSlice::new(b"\n");
-            cnt += 1;
+            batch.push_one(b"\n", writer)?;
             total = total.checked_add(1).ok_or(SseWriteError::Sse(SE::SinkOverflow))?;
         }
-        if cnt > 0 {
-            crate::io::write_all_io_slices(writer, &iov[..cnt])?;
-        }
+        batch.flush(writer)?;
         Ok(total)
     }
     #[inline]
     fn validate_data_lines_budget(base_wire: u64, data: &[u8], first_eol: Option<usize>, cfg: &SseConfig, fields: &mut usize, ev_bytes: &mut usize, wire: &mut usize) -> Result<(), SE> {
-        let (mut rem, mut eol) = (data, first_eol);
-        loop {
-            let seg = eol.map_or(rem, |i| &rem[..i]);
+        Self::for_each_sse_line(data, first_eol, |seg| {
             let ll = if seg.is_empty() { 5 } else { 6usize.saturating_add(seg.len()) };
-            Self::check_field_budget_raw(cfg, ll, 1, base_wire, fields, ev_bytes, wire)?;
-            let Some(i) = eol else { return Ok(()) };
-            rem = &rem[i + 1 + usize::from(rem[i] == b'\r' && rem.get(i + 1) == Some(&b'\n'))..];
-            eol = find_eol_simd(rem);
-        }
+            Self::check_field_budget_raw(cfg, ll, 1, base_wire, fields, ev_bytes, wire)
+        })
     }
     #[inline]
     fn write_data_vectored_impl<W: std::io::Write>(&mut self, data: &[u8], writer: &mut W) -> Result<usize, SseWriteError> {
         let first_eol = find_eol_simd(data);
+        let (mut f, mut b, mut w) = self.policy.counters_mut().map_or((0, 0, 0), |(ef, eb, _)| (*ef, *eb, 0));
         if let Some(cfg) = self.policy.limits() {
-            let (mut f, mut b) = self.policy.counters_mut().map_or((0, 0), |(ef, eb, _)| (*ef, *eb));
-            let mut w = 0usize;
             Self::validate_data_lines_budget(self.wire_written, data, first_eol, &cfg, &mut f, &mut b, &mut w)?;
-            let n = Self::emit_data_lines_vectored(data, first_eol, false, writer)?;
-            if let Some((ef, eb, _)) = self.policy.counters_mut() {
-                (*ef, *eb) = (f, b);
-            }
-            return Ok(self.record(n));
         }
         let n = Self::emit_data_lines_vectored(data, first_eol, false, writer)?;
+        if self.policy.limits().is_some()
+            && let Some((ef, eb, _)) = self.policy.counters_mut()
+        {
+            (*ef, *eb) = (f, b);
+        }
         Ok(self.record(n))
     }
     #[inline]
@@ -978,70 +998,49 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
             self.validate_event_headers::<false>(ev, None, &mut fields, &mut ev_bytes, &mut c_bytes, &mut wire)?
         };
         let mut retry_buf = [0u8; 32];
-        let retry_len = if let Some(ms) = ev.retry {
+        let retry_len = ev.retry.map_or(0, |ms| {
             retry_buf[..7].copy_from_slice(b"retry: ");
             let _ = marbhttp_header_secure::_swar::write_u64_slice(ms, &mut retry_buf[7..7 + rn]);
             retry_buf[7 + rn] = b'\n';
             8 + rn
-        } else {
-            0
-        };
+        });
         let first_eol = find_eol_simd(ev.data);
         if let Some(ref c) = cfg {
             Self::validate_data_lines_budget(base_wire, ev.data, first_eol, c, &mut fields, &mut ev_bytes, &mut wire)?;
             wire = wire.saturating_add(1);
             bail_if!(base_wire.saturating_add(wire as u64) > c.max_stream_bytes, SseWriteError::Sse(SE::StreamTooLarge));
         }
-        let mut iov = [std::io::IoSlice::new(&[]); 16];
-        let mut cnt = 0usize;
+        let mut batch = IoSliceBatch::<16>::new();
         if let Some(text) = ev.comment {
             if text.is_empty() {
-                iov[cnt] = std::io::IoSlice::new(b":\n");
-                cnt += 1;
+                batch.push_one(b":\n", writer)?;
             } else {
-                iov[cnt] = std::io::IoSlice::new(b": ");
-                iov[cnt + 1] = std::io::IoSlice::new(text);
-                iov[cnt + 2] = std::io::IoSlice::new(b"\n");
-                cnt += 3;
+                batch.push_triple(b": ", text, b"\n", writer)?;
             }
         }
-        if let Some(t) = ev.event {
-            iov[cnt] = std::io::IoSlice::new(b"event: ");
-            iov[cnt + 1] = std::io::IoSlice::new(t);
-            iov[cnt + 2] = std::io::IoSlice::new(b"\n");
-            cnt += 3;
-        }
-        if let Some(id) = ev.id {
-            iov[cnt] = std::io::IoSlice::new(b"id: ");
-            iov[cnt + 1] = std::io::IoSlice::new(id);
-            iov[cnt + 2] = std::io::IoSlice::new(b"\n");
-            cnt += 3;
+        for (pre, val) in [(b"event: ".as_slice(), ev.event), (b"id: ".as_slice(), ev.id)] {
+            if let Some(v) = val {
+                batch.push_triple(pre, v, b"\n", writer)?;
+            }
         }
         if retry_len > 0 {
-            iov[cnt] = std::io::IoSlice::new(&retry_buf[..retry_len]);
-            cnt += 1;
+            batch.push_one(&retry_buf[..retry_len], writer)?;
         }
-        let total = if first_eol.is_none() {
-            let dlen = if ev.data.is_empty() {
-                iov[cnt] = std::io::IoSlice::new(b"data:\n\n");
-                cnt += 1;
+        let dlen = if first_eol.is_none() {
+            let d = if ev.data.is_empty() {
+                batch.push_one(b"data:\n\n", writer)?;
                 7
             } else {
-                iov[cnt] = std::io::IoSlice::new(b"data: ");
-                iov[cnt + 1] = std::io::IoSlice::new(ev.data);
-                iov[cnt + 2] = std::io::IoSlice::new(b"\n\n");
-                cnt += 3;
+                batch.push_triple(b"data: ", ev.data, b"\n\n", writer)?;
                 8usize.checked_add(ev.data.len()).ok_or(SseWriteError::Sse(SE::SinkOverflow))?
             };
-            crate::io::write_all_io_slices(writer, &iov[..cnt])?;
-            base_len.checked_add(dlen).ok_or(SseWriteError::Sse(SE::SinkOverflow))?
+            batch.flush(writer)?;
+            d
         } else {
-            if cnt > 0 {
-                crate::io::write_all_io_slices(writer, &iov[..cnt])?;
-            }
-            let dlen = Self::emit_data_lines_vectored(ev.data, first_eol, true, writer)?;
-            base_len.checked_add(dlen).ok_or(SseWriteError::Sse(SE::SinkOverflow))?
+            batch.flush(writer)?;
+            Self::emit_data_lines_vectored(ev.data, first_eol, true, writer)?
         };
+        let total = base_len.checked_add(dlen).ok_or(SseWriteError::Sse(SE::SinkOverflow))?;
         if let Some((ef, eb, cb)) = self.policy.counters_mut() {
             (*ef, *eb, *cb) = (0, 0, 0);
         }
@@ -1110,20 +1109,10 @@ impl<P: SseEncodePolicy> SseStreamEncoder for SseEncoder<P> {
         if text.is_empty() {
             return crate::io::run_vec_flush_sink(writer, scratch, |s| self.keep_alive(s));
         }
-        if let Some(c) = self.policy.limits() {
-            let line_len = 2usize.saturating_add(text.len());
-            let comment_len = 1usize.saturating_add(text.len());
-            let next_c = self.policy.counters_mut().map_or(comment_len, |(_, _, cb)| cb.saturating_add(comment_len));
-            bail_if!(line_len > c.max_line_bytes, SseWriteError::Sse(SE::LineTooLong));
-            bail_if!(next_c > c.max_comment_bytes, SseWriteError::Sse(SE::CommentTooLarge));
-            self.check_stream_limit((line_len + 1) as u64)?;
-            let n = self.write_single_vectored(b": ", text, writer)?;
-            if let Some((_, _, cb)) = self.policy.counters_mut() {
-                *cb = next_c;
-            }
-            return Ok(n);
-        }
-        self.write_single_vectored(b": ", text, writer)
+        let next_c = self.check_comment_budget(text)?;
+        let n = self.write_single_vectored(b": ", text, writer)?;
+        self.commit_comment_budget(next_c);
+        Ok(n)
     }
     #[cfg(feature = "std")]
     #[inline]

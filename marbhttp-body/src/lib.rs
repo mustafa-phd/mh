@@ -2975,7 +2975,7 @@ impl UniformChunkMatcher {
         on_chunk(&a.2[p0..]);
         on_chunk(&a.3[p0..]);
     }
-    #[inline]
+    #[inline(always)]
     fn scan_uniform_run<'a, const TRACK_MAX: bool, const CHECK_LIMIT: bool>(self, mut rem: &'a [u8], sz: usize, rem_max: &mut u64, mut on_chunk: impl FnMut(&'a [u8])) -> &'a [u8] {
         let (ch, cmask, p0, step) = (self.ch, self.cmask, self.p0, self.step);
         if !self.valid_step(sz) {

@@ -638,18 +638,17 @@ fn crc32_fold_lut(vec: u32, lut: &[[u32; 16]; 8]) -> u32 {
         ^ ((lut[4][((vec >> 16) & 0xF) as usize] ^ lut[5][((vec >> 20) & 0xF) as usize]) ^ (lut[6][((vec >> 24) & 0xF) as usize] ^ lut[7][(vec >> 28) as usize]))
 }
 #[inline(always)]
+fn crc32_step8(c: u32, ch: [u8; 8]) -> u32 {
+    let t = &CRC32_TABLES.0;
+    let v = u64::from_le_bytes(ch) ^ u64::from(c);
+    ((t[7][(v & 0xFF) as usize] ^ t[6][((v >> 8) & 0xFF) as usize]) ^ (t[5][((v >> 16) & 0xFF) as usize] ^ t[4][((v >> 24) & 0xFF) as usize]))
+        ^ ((t[3][((v >> 32) & 0xFF) as usize] ^ t[2][((v >> 40) & 0xFF) as usize]) ^ (t[1][((v >> 48) & 0xFF) as usize] ^ t[0][(v >> 56) as usize]))
+}
+#[inline(always)]
 fn crc32_step4(c: u32, ch: [u8; 4]) -> u32 {
     let t = &CRC32_TABLES.0;
     let b = (c ^ u32::from_le_bytes(ch)).to_le_bytes();
-    t[3][usize::from(b[0])] ^ t[2][usize::from(b[1])] ^ t[1][usize::from(b[2])] ^ t[0][usize::from(b[3])]
-}
-#[inline(always)]
-fn crc32_step8(c: u32, ch: [u8; 8]) -> u32 {
-    let t = &CRC32_TABLES.0;
-    let lo = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]) ^ c;
-    let hi = u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]);
-    ((t[7][(lo & 0xFF) as usize] ^ t[6][((lo >> 8) & 0xFF) as usize]) ^ (t[5][((lo >> 16) & 0xFF) as usize] ^ t[4][(lo >> 24) as usize]))
-        ^ ((t[3][(hi & 0xFF) as usize] ^ t[2][((hi >> 8) & 0xFF) as usize]) ^ (t[1][((hi >> 16) & 0xFF) as usize] ^ t[0][(hi >> 24) as usize]))
+    (t[3][usize::from(b[0])] ^ t[2][usize::from(b[1])]) ^ (t[1][usize::from(b[2])] ^ t[0][usize::from(b[3])])
 }
 #[inline(always)]
 fn crc32_4lane_block<'a, const BLK: usize, const LANE: usize>(mut c: u32, data: &'a [u8], lut: &[[u32; 16]; 8]) -> (u32, &'a [u8]) {
@@ -662,27 +661,30 @@ fn crc32_4lane_block<'a, const BLK: usize, const LANE: usize>(mut c: u32, data: 
         let (s2, _) = l2.as_chunks::<8>();
         let (s3, _) = l3.as_chunks::<8>();
         let (mut c0, mut c1, mut c2, mut c3) = (c, 0u32, 0u32, 0u32);
-        for ((&a, &b), (&d, &e)) in s0.iter().zip(s1).zip(s2.iter().zip(s3)) {
-            c0 = crc32_step8(c0, a);
-            c1 = crc32_step8(c1, b);
-            c2 = crc32_step8(c2, d);
-            c3 = crc32_step8(c3, e);
+        for i in 0..(LANE / 8) {
+            c0 = crc32_step8(c0, s0[i]);
+            c1 = crc32_step8(c1, s1[i]);
+            c2 = crc32_step8(c2, s2[i]);
+            c3 = crc32_step8(c3, s3[i]);
         }
         c = crc32_fold_lut(crc32_fold_lut(crc32_fold_lut(c0, lut) ^ c1, lut) ^ c2, lut) ^ c3;
     }
     (c, rem)
 }
-/// Updates a running ISO 3309 / RFC 1952 IEEE CRC-32 checksum (pass `0` initially) using 4-way parallel 8 KiB slicing-by-8 lookup with O(1) GF(2) folding.
+/// Updates a running ISO 3309 / RFC 1952 IEEE CRC-32 checksum (pass `0` initially) using 4-way parallel L1-resident slicing-by-8 lookup with O(1) GF(2) folding.
 #[inline]
 pub fn crc32_update(crc: u32, data: &[u8]) -> u32 {
     let (c, rem) = crc32_4lane_block::<4096, 1024>(!crc, data, &CRC32_COMBINE_1024_NIB.0);
+    if rem.is_empty() {
+        return !c;
+    }
     let (c, rem) = crc32_4lane_block::<1024, 256>(c, rem, &CRC32_COMBINE_256_NIB.0);
     let (mut c, rem) = crc32_4lane_block::<256, 64>(c, rem, &CRC32_COMBINE_64_NIB.0);
-    let (chunks8, rem4) = rem.as_chunks::<8>();
+    let (chunks8, rem) = rem.as_chunks::<8>();
     for &ch in chunks8 {
         c = crc32_step8(c, ch);
     }
-    let (chunks4, tail) = rem4.as_chunks::<4>();
+    let (chunks4, tail) = rem.as_chunks::<4>();
     for &ch in chunks4 {
         c = crc32_step4(c, ch);
     }
@@ -696,13 +698,13 @@ static ADLER_W64: Aligned64<[u8; 64]> = Aligned64([
     64, 63, 62, 61, 60, 59, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49, 48, 47, 46, 45, 44, 43, 42, 41, 40, 39, 38, 37, 36, 35, 34, 33, 32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11,
     10, 9, 8, 7, 6, 5, 4, 3, 2, 1,
 ]);
-/// Updates a running RFC 1950 Adler-32 checksum (pass `1` initially) using auto-vectorized 64-byte column-sum blocks.
+/// Updates a running RFC 1950 Adler-32 checksum (pass `1` initially) using auto-vectorized 5504-byte (86 x 64B <= NMAX) column-sum blocks.
 #[inline]
 pub fn adler32_update(adler: u32, data: &[u8]) -> u32 {
     const MOD: u32 = 65521;
     let (mut s1, mut s2) = (adler & 0xFFFF, (adler >> 16) & 0xFFFF);
-    // 64 * 64 = 4096 <= 5552 (NMAX): col_sum[j] <= 64 * 255 = 16320 (fits u16) and s1/s2 never overflow u32.
-    for chunk in data.chunks(4096) {
+    // 86 * 64 = 5504 <= 5552 (NMAX): col_sum[j] <= 86 * 255 = 21930 (fits u16) and s1/s2 never overflow u32.
+    for chunk in data.chunks(5504) {
         let (sub_chunks, tail) = chunk.as_chunks::<64>();
         if !sub_chunks.is_empty() {
             let mut col_sum = [0u16; 64];
@@ -987,14 +989,13 @@ fn match_len_slices(a: &[u8], a_off: usize, b: &[u8], b_off: usize, initial: usi
             return mlen + (diff.trailing_zeros() >> 3) as usize;
         }
         mlen += 8;
-        for (ca16, cb16) in sa[mlen..].as_chunks::<16>().0.iter().zip(sb[mlen..].as_chunks::<16>().0) {
-            let diff16 = u128::from_le_bytes(*ca16) ^ u128::from_le_bytes(*cb16);
-            if diff16 != 0 {
-                return mlen + (diff16.trailing_zeros() >> 3) as usize;
+        for (ca32, cb32) in sa[mlen..].as_chunks::<32>().0.iter().zip(sb[mlen..].as_chunks::<32>().0) {
+            if ca32 != cb32 {
+                break;
             }
-            mlen += 16;
+            mlen += 32;
         }
-        if let (Some(ca8), Some(cb8)) = (sa[mlen..].first_chunk::<8>(), sb[mlen..].first_chunk::<8>()) {
+        for (ca8, cb8) in sa[mlen..].as_chunks::<8>().0.iter().zip(sb[mlen..].as_chunks::<8>().0) {
             let diff8 = u64::from_le_bytes(*ca8) ^ u64::from_le_bytes(*cb8);
             if diff8 != 0 {
                 return mlen + (diff8.trailing_zeros() >> 3) as usize;
@@ -1261,12 +1262,16 @@ impl<const HASH_BITS: usize, const PREV_SIZE: usize, const MAX_DIST: usize, cons
         self.advance_base(win_base, (used_len as u32).max(1), PREV_SIZE as u32 * 4);
     }
 }
+#[cfg(any(feature = "brotli", feature = "zstd"))]
+#[derive(Clone, Copy)]
+pub(crate) struct ProbeLimits {
+    pub(crate) max_chain: usize,
+    pub(crate) max_dist: usize,
+}
 #[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
 impl<const HASH_BITS: usize, const PREV_SIZE: usize, const MAX_DIST: usize, const MAX_MATCH: usize, Prev: PrevDelta> HashChain<HASH_BITS, PREV_SIZE, MAX_DIST, MAX_MATCH, Prev> {
     #[cfg(any(feature = "brotli", feature = "zstd"))]
     const HASH_SHIFT: u32 = 32 - (HASH_BITS as u32);
-    #[cfg(any(feature = "brotli", feature = "zstd"))]
-    const PREV_MASK: usize = PREV_SIZE - 1;
     #[inline]
     fn ensure_sized(&mut self, hash_size: usize, prev_len: usize) {
         if self.head.len() < hash_size {
@@ -1283,12 +1288,13 @@ impl<const HASH_BITS: usize, const PREV_SIZE: usize, const MAX_DIST: usize, cons
         if !use_prev || *probes >= max_chain {
             return None;
         }
-        let d = self.prev[c & Self::PREV_MASK].to_u32();
+        let d = self.prev[c & (self.prev.len() - 1)].to_u32();
         (d != 0).then(|| cand.saturating_sub(d))
     }
     #[cfg(any(feature = "brotli", feature = "zstd"))]
     #[inline]
-    fn probe_dict(&self, dict: &[u8], win: &[u8], pos: usize, dict_dist_base: usize, max_chain: usize, mut best: (usize, usize)) -> (usize, usize) {
+    fn probe_dict(&self, dict: &[u8], win: &[u8], pos: usize, dict_dist_base: usize, mut best: (usize, usize), limits: ProbeLimits) -> (usize, usize) {
+        let (max_chain, max_dist) = (limits.max_chain, limits.max_dist);
         if self.head.is_empty() || dict.len() < 4 || pos + 4 > win.len() {
             return best;
         }
@@ -1297,7 +1303,7 @@ impl<const HASH_BITS: usize, const PREV_SIZE: usize, const MAX_DIST: usize, cons
         while cand >= 1 && probes < max_chain {
             let c = (cand - 1) as usize;
             let dist = dict_dist_base.wrapping_sub(c);
-            if c + 4 > dict.len() || dist > MAX_DIST {
+            if c + 4 > dict.len() || dist > max_dist {
                 break;
             }
             if le_u32(dict, c) == target {
@@ -1316,26 +1322,29 @@ impl<const HASH_BITS: usize, const PREV_SIZE: usize, const MAX_DIST: usize, cons
         best
     }
     #[cfg(any(feature = "brotli", feature = "zstd"))]
-    fn ensure_tables(&mut self, use_prev: bool) {
-        self.ensure_sized(Self::HASH_SIZE, if use_prev { PREV_SIZE } else { 0 });
+    fn ensure_tables_for(&mut self, use_prev: bool, max_dist: usize) {
+        let prev_len = if use_prev { max_dist.next_power_of_two().clamp(1024, 1 << 20) } else { 0 };
+        self.ensure_sized(Self::HASH_SIZE, prev_len);
     }
     #[cfg(any(feature = "brotli", feature = "zstd"))]
     #[inline(always)]
-    fn insert(&mut self, win: &[u8], pos: usize, win_base: u32, use_prev: bool) -> u32 {
+    fn insert(&mut self, win: &[u8], pos: usize, win_base: u32, use_prev: bool, max_dist: usize) -> u32 {
         let gpos = win_base + (pos as u32);
         let h = hash4(win, pos, Self::HASH_SHIFT);
         let cand = self.head[h];
         self.head[h] = gpos;
         if use_prev {
-            self.prev[pos & Self::PREV_MASK] = Prev::from_u32(if cand >= win_base && cand < gpos && (gpos - cand) <= MAX_DIST as u32 { gpos - cand } else { 0 });
+            let mask = self.prev.len() - 1;
+            self.prev[pos & mask] = Prev::from_u32(if cand >= win_base && cand < gpos && (gpos - cand) <= max_dist as u32 { gpos - cand } else { 0 });
         }
         cand
     }
     #[cfg(any(feature = "brotli", feature = "zstd"))]
     #[inline(always)]
-    fn probe(&self, win: &[u8], pos: usize, win_base: u32, mut cand: u32, max_chain: usize, mut best: (usize, usize)) -> (usize, usize) {
+    fn probe(&self, win: &[u8], pos: usize, win_base: u32, mut cand: u32, mut best: (usize, usize), limits: ProbeLimits) -> (usize, usize) {
+        let (max_chain, max_dist) = (limits.max_chain, limits.max_dist);
         let gpos = win_base + (pos as u32);
-        let (use_prev, min_cand, max_m, mut probes) = (max_chain > 1, gpos.saturating_sub(MAX_DIST as u32).max(win_base), (win.len() - pos).min(MAX_MATCH), 0usize);
+        let (use_prev, min_cand, max_m, mut probes) = (max_chain > 1, gpos.saturating_sub(max_dist as u32).max(win_base), (win.len() - pos).min(MAX_MATCH), 0usize);
         while cand >= min_cand && cand < gpos && probes < max_chain {
             let c = (cand - win_base) as usize;
             if le_u32(win, c) == le_u32(win, pos) {
@@ -1354,28 +1363,28 @@ impl<const HASH_BITS: usize, const PREV_SIZE: usize, const MAX_DIST: usize, cons
     }
     #[cfg(any(feature = "brotli", feature = "zstd"))]
     #[inline(always)]
-    fn probe_with_dict(&self, win: &[u8], (pos, win_base, cand): (usize, u32, u32), max_chain: usize, mut best: (usize, usize), dict: Option<(&Self, &[u8], usize)>, require_gain3: bool) -> (usize, usize) {
+    fn probe_with_dict(&self, win: &[u8], (pos, win_base, cand): (usize, u32, u32), mut best: (usize, usize), dict: Option<(&Self, &[u8], usize)>, require_gain3: bool, limits: ProbeLimits) -> (usize, usize) {
         if best.0 < 32 {
-            let hc_best = self.probe(win, pos, win_base, cand, max_chain, best);
+            let hc_best = self.probe(win, pos, win_base, cand, best, limits);
             if !require_gain3 || best.0 == 0 || hc_best.0 >= best.0 + 3 {
                 best = hc_best;
             }
             if best.0 < 32
                 && let Some((dhc, dprefix, dict_slid)) = dict
-                && pos + dict_slid < MAX_DIST
+                && pos + dict_slid < limits.max_dist
             {
-                best = dhc.probe_dict(dprefix, win, pos, dprefix.len() + pos + dict_slid, max_chain, best);
+                best = dhc.probe_dict(dprefix, win, pos, dprefix.len() + pos + dict_slid, best, limits);
             }
         }
         best
     }
     #[cfg(any(feature = "brotli", feature = "zstd"))]
     #[inline(always)]
-    fn try_lazy_match(&mut self, win: &[u8], span: (usize, usize, u32), use_prev: bool, max_chain: usize, lens: (usize, usize)) -> Option<(usize, usize)> {
+    fn try_lazy_match(&mut self, win: &[u8], span: (usize, usize, u32), use_prev: bool, max_chain: usize, lens: (usize, usize), max_dist: usize) -> Option<(usize, usize)> {
         let ((pos, end, win_base), (best_len, probe_floor)) = (span, lens);
         if best_len < 32 && pos + 5 <= end {
-            let next_cand = self.insert(win, pos + 1, win_base, use_prev);
-            let next_best = self.probe(win, pos + 1, win_base, next_cand, max_chain >> 1, (probe_floor, 0));
+            let next_cand = self.insert(win, pos + 1, win_base, use_prev, max_dist);
+            let next_best = self.probe(win, pos + 1, win_base, next_cand, (probe_floor, 0), ProbeLimits { max_chain: max_chain >> 1, max_dist });
             if next_best.0 >= best_len + 2 {
                 return Some(next_best);
             }
@@ -1384,27 +1393,27 @@ impl<const HASH_BITS: usize, const PREV_SIZE: usize, const MAX_DIST: usize, cons
     }
     #[cfg(any(feature = "brotli", feature = "zstd"))]
     #[inline(always)]
-    fn insert_intermediate(&mut self, win: &[u8], pos: usize, best_len: usize, win_base: u32, use_prev: bool) {
+    fn insert_intermediate(&mut self, win: &[u8], pos: usize, best_len: usize, win_base: u32, use_prev: bool, max_dist: usize) {
         let insert_end = (pos + best_len).min(win.len().saturating_sub(3)).min(pos + 4);
         for ip in (pos + 1)..insert_end {
-            let _ = self.insert(win, ip, win_base, use_prev);
+            let _ = self.insert(win, ip, win_base, use_prev, max_dist);
         }
     }
     #[cfg(any(feature = "brotli", feature = "zstd"))]
-    fn slide_window_tracked(&mut self, window: &mut alloc::vec::Vec<u8>, block_start: &mut usize, win_base: &mut u32, dict_slid: &mut usize) {
+    fn slide_window_tracked(&mut self, window: &mut alloc::vec::Vec<u8>, block_start: &mut usize, win_base: &mut u32, dict_slid: &mut usize, max_dist: usize) {
         let prev_len = window.len();
-        self.slide_window(window, block_start, win_base);
+        self.slide_window(window, block_start, win_base, max_dist);
         *dict_slid = dict_slid.saturating_add(prev_len - window.len());
     }
     #[cfg(any(feature = "brotli", feature = "zstd"))]
-    fn slide_window(&mut self, window: &mut alloc::vec::Vec<u8>, block_start: &mut usize, win_base: &mut u32) {
+    fn slide_window(&mut self, window: &mut alloc::vec::Vec<u8>, block_start: &mut usize, win_base: &mut u32, max_dist: usize) {
         let len = window.len();
-        if len > PREV_SIZE {
-            let drop_len = len - PREV_SIZE;
+        if len > max_dist {
+            let drop_len = len - max_dist;
             window.copy_within(drop_len..len, 0);
-            window.truncate(PREV_SIZE);
+            window.truncate(max_dist);
             *block_start = window.len();
-            self.advance_base(win_base, drop_len as u32, PREV_SIZE as u32 * 2);
+            self.advance_base(win_base, drop_len as u32, (max_dist as u32).saturating_mul(2));
         } else {
             *block_start = len;
         }
@@ -1739,7 +1748,6 @@ impl<'a, W: BitOut> LsbBitWriter<'a, W> {
     fn new(out: &'a mut W) -> Self {
         Self { out, bit_buf: 0, bit_len: 0 }
     }
-    #[cfg(any(feature = "deflate", feature = "brotli"))]
     #[inline(always)]
     fn from_parts(out: &'a mut W, bit_buf: u64, bit_len: u8) -> Self {
         Self { out, bit_buf, bit_len }
@@ -2326,10 +2334,11 @@ mod inflate_deflate {
         sub: [u32; SUB_CAP],
         fast_mask: u64,
         max_bits: u8,
+        direct_complete: bool,
     }
     impl<const MAX_SYMS: usize, const FAST_BITS: usize, const FAST_SIZE: usize, const SUB_CAP: usize, const KIND: u8> HuffTable<MAX_SYMS, FAST_BITS, FAST_SIZE, SUB_CAP, KIND> {
         const fn empty() -> Self {
-            Self { fast: [0u32; FAST_SIZE], sub: [0u32; SUB_CAP], fast_mask: 0, max_bits: 0 }
+            Self { fast: [0u32; FAST_SIZE], sub: [0u32; SUB_CAP], fast_mask: 0, max_bits: 0, direct_complete: false }
         }
         #[cold]
         #[inline(never)]
@@ -2363,9 +2372,13 @@ mod inflate_deflate {
         }
         #[inline(always)]
         fn fill_fast(fast: &mut [u32], sym: usize, l: usize, rev: u16) {
-            let (entry, step) = (pack_entry::<KIND>(sym, l), 1usize << l);
-            let mut idx = usize::from(rev);
-            while idx < fast.len() {
+            let (entry, step, len) = (pack_entry::<KIND>(sym, l), 1usize << l, fast.len());
+            let (mut idx, step4) = (usize::from(rev), step << 2);
+            while idx + step4 <= len {
+                (fast[idx], fast[idx + step], fast[idx + step * 2], fast[idx + step * 3]) = (entry, entry, entry, entry);
+                idx += step4;
+            }
+            while idx < len {
                 fast[idx] = entry;
                 idx += step;
             }
@@ -2421,6 +2434,7 @@ mod inflate_deflate {
             let mut nz = [0u16; MAX_SYMS];
             let (max_bits, nz_cnt, _, mut next_code, incomplete) = super::prepare_canonical_huff(lengths, &mut nz, false, allow_single)?;
             self.max_bits = max_bits;
+            self.direct_complete = max_bits > 0 && !incomplete && usize::from(max_bits) <= FAST_BITS;
             if max_bits == 0 {
                 bail_if!(!allow_single, CE::InvalidData);
                 (self.fast_mask, self.fast[0]) = (0, 0);
@@ -2672,19 +2686,20 @@ mod inflate_deflate {
             true
         }
         #[inline]
-        fn inflate_huff_fast_loop(
-            &mut self, input: &[u8], output: &mut [u8], (out_fast_end, win_filled): (usize, usize), state: (&mut u64, &mut u8, &mut usize, &mut usize),
+        fn inflate_huff_fast_loop<const MIN_BITS: u8>(
+            &mut self, input: &[u8], output: &mut [u8], win_filled: usize, state: (&mut u64, &mut u8, &mut usize, &mut usize),
             (dec_lit, dec_lit2, dec_dist): (impl Fn(u64) -> Result<u32, CE>, impl Fn(u64) -> u32, impl Fn(u64) -> Result<u32, CE>),
         ) -> Result<bool, CE> {
             let (mut bits, mut nbits, mut ip, mut op) = (*state.0, *state.1, *state.2, *state.3);
+            let out_len = output.len();
             if nbits >= 64 && ip > 0 {
                 ip -= 1;
                 nbits -= 8;
                 bits &= (1u64 << nbits) - 1;
             }
             let res: Result<bool, CE> = (|| {
-                while op <= out_fast_end {
-                    if nbits < 48 {
+                while op < out_len {
+                    if nbits < MIN_BITS {
                         if let Some(ch) = input[ip..].first_chunk::<8>() {
                             bits |= u64::from_le_bytes(*ch) << nbits;
                             ip += ((63 - nbits) >> 3) as usize;
@@ -2696,7 +2711,31 @@ mod inflate_deflate {
                                 nbits += 8;
                                 ip += 1;
                             }
-                            if nbits < 48 {
+                            if nbits < MIN_BITS {
+                                // Inline end-of-block tail for the last few bytes when MIN_BITS <= 36 (direct_complete/FIXED).
+                                while nbits > 0 {
+                                    let entry = dec_lit(bits)?;
+                                    let bu = (entry & 0xFF) as u8;
+                                    if nbits < bu {
+                                        break;
+                                    }
+                                    if entry < TAG_EOB {
+                                        if op >= out_len {
+                                            break;
+                                        }
+                                        bits >>= bu;
+                                        nbits -= bu;
+                                        output[op] = (entry >> 16) as u8;
+                                        op += 1;
+                                    } else if (entry & TAG_MASK) == TAG_EOB {
+                                        bits >>= bu;
+                                        nbits -= bu;
+                                        self.state = if self.bfinal { InfState::Done } else { InfState::BlockHeader };
+                                        return Ok(true);
+                                    } else {
+                                        break;
+                                    }
+                                }
                                 break;
                             }
                         }
@@ -2709,7 +2748,7 @@ mod inflate_deflate {
                         output[op] = (entry >> 16) as u8;
                         op += 1;
                         for _ in 0..3 {
-                            if op > out_fast_end || nbits < LIT_FAST_BITS as u8 {
+                            if op >= out_len || nbits < LIT_FAST_BITS as u8 {
                                 break;
                             }
                             let e2 = dec_lit2(bits);
@@ -2739,12 +2778,29 @@ mod inflate_deflate {
                         let dist = ((dentry >> 16) as usize) + ((bits & ((1u64 << de) - 1)) as usize);
                         bits >>= de;
                         nbits -= de;
-                        if dist <= op {
-                            Self::copy_match_in_output(output, op, dist, mlen);
-                            op += mlen;
+                        if op + mlen <= out_len {
+                            if dist <= op {
+                                Self::copy_match_in_output(output, op, dist, mlen);
+                                op += mlen;
+                            } else {
+                                bail_if!(dist > win_filled.saturating_add(op), CE::InvalidData);
+                                self.copy_match(mlen, dist, output, &mut op);
+                            }
                         } else {
-                            bail_if!(dist > win_filled.saturating_add(op), CE::InvalidData);
-                            self.copy_match(mlen, dist, output, &mut op);
+                            let take = out_len - op;
+                            if dist <= op {
+                                if take > 0 {
+                                    Self::copy_match_in_output(output, op, dist, take);
+                                    op += take;
+                                }
+                            } else {
+                                bail_if!(dist > win_filled.saturating_add(op), CE::InvalidData);
+                                if take > 0 {
+                                    self.copy_match(take, dist, output, &mut op);
+                                }
+                            }
+                            self.state = InfState::Copy((mlen - take) as u16, dist as u16);
+                            return Ok(false);
                         }
                     } else {
                         return Err(CE::InvalidData);
@@ -2762,14 +2818,13 @@ mod inflate_deflate {
         fn inflate_huff_loop<const FIXED: bool>(&mut self, input: &[u8], in_pos: &mut usize, output: &mut [u8], out_pos: &mut usize) -> Result<bool, CE> {
             let (mut bits, mut nbits, mut ip, mut op) = (self.bits, self.nbits, *in_pos, *out_pos);
             let (in_len, out_len, win_filled) = (input.len(), output.len(), self.win_filled);
-            let fast_res: Result<bool, CE> = if out_len.saturating_sub(op) >= 258 && in_len >= 8 {
-                let bounds = (out_len - 258, win_filled);
+            let fast_res: Result<bool, CE> = if op < out_len && in_len >= 8 {
                 let state = (&mut bits, &mut nbits, &mut ip, &mut op);
                 if FIXED {
-                    self.inflate_huff_fast_loop(
+                    self.inflate_huff_fast_loop::<32>(
                         input,
                         output,
-                        bounds,
+                        win_filled,
                         state,
                         (
                             |b| Ok(FIXED_LIT_FAST.0[(b & FIXED_LIT_MASK) as usize]),
@@ -2789,21 +2844,40 @@ mod inflate_deflate {
                             let lit_mask = t.lit.fast_mask & (LIT_FAST_SIZE as u64 - 1);
                             let dist_mask = t.dist.fast_mask & (DIST_FAST_SIZE as u64 - 1);
                             let lit_m = (lit_mask as usize) & (LIT_FAST_SIZE - 1);
-                            self.inflate_huff_fast_loop(
-                                input,
-                                output,
-                                bounds,
-                                state,
-                                (
-                                    |b| t.lit.decode_fast_with_mask(b, lit_mask),
-                                    |b| t.lit.fast[(b as usize) & lit_m],
-                                    |b| {
-                                        let d = t.dist.decode_fast_with_mask(b, dist_mask)?;
-                                        bail_if!((d & DIST_INV_FLAG) != 0, CE::InvalidData);
-                                        Ok(d)
-                                    },
-                                ),
-                            )
+                            let dist_m = (dist_mask as usize) & (DIST_FAST_SIZE - 1);
+                            if t.lit.direct_complete && t.dist.direct_complete {
+                                self.inflate_huff_fast_loop::<36>(
+                                    input,
+                                    output,
+                                    win_filled,
+                                    state,
+                                    (
+                                        |b| Ok(t.lit.fast[(b as usize) & lit_m]),
+                                        |b| t.lit.fast[(b as usize) & lit_m],
+                                        |b| {
+                                            let d = t.dist.fast[(b as usize) & dist_m];
+                                            bail_if!((d & DIST_INV_FLAG) != 0, CE::InvalidData);
+                                            Ok(d)
+                                        },
+                                    ),
+                                )
+                            } else {
+                                self.inflate_huff_fast_loop::<48>(
+                                    input,
+                                    output,
+                                    win_filled,
+                                    state,
+                                    (
+                                        |b| t.lit.decode_fast_with_mask(b, lit_mask),
+                                        |b| t.lit.fast[(b as usize) & lit_m],
+                                        |b| {
+                                            let d = t.dist.decode_fast_with_mask(b, dist_mask)?;
+                                            bail_if!((d & DIST_INV_FLAG) != 0, CE::InvalidData);
+                                            Ok(d)
+                                        },
+                                    ),
+                                )
+                            }
                         }
                     };
                     self.dyn_tables = dt_opt;
