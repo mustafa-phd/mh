@@ -97,27 +97,6 @@ struct XxHash64 {
     mem: [u8; 32],
     mem_len: usize,
 }
-/// Compile-time XXH64 accumulator state after 128 stripes (4096 bytes) of each repeated byte value `0..=255`.
-static XXH64_RLE128_LUT: Aligned64<[[u64; 4]; 256]> = {
-    let mut lut = [[0u64; 4]; 256];
-    let mut b = 0usize;
-    while b < 256 {
-        let byte = b as u8;
-        let k_mul = u64::from_le_bytes([byte; 8]).wrapping_mul(PRIME64_2);
-        let mut v = XxHash64::INIT_V;
-        let mut s = 0usize;
-        while s < 128 {
-            v[0] = v[0].wrapping_add(k_mul).rotate_left(31).wrapping_mul(PRIME64_1);
-            v[1] = v[1].wrapping_add(k_mul).rotate_left(31).wrapping_mul(PRIME64_1);
-            v[2] = v[2].wrapping_add(k_mul).rotate_left(31).wrapping_mul(PRIME64_1);
-            v[3] = v[3].wrapping_add(k_mul).rotate_left(31).wrapping_mul(PRIME64_1);
-            s += 1;
-        }
-        lut[b] = v;
-        b += 1;
-    }
-    Aligned64(lut)
-};
 impl XxHash64 {
     const INIT_V: [u64; 4] = [PRIME64_1.wrapping_add(PRIME64_2), PRIME64_2, 0, 0u64.wrapping_sub(PRIME64_1)];
     #[inline(always)]
@@ -294,14 +273,32 @@ impl XxHash64 {
         }
         Self::finalize_tail(h.wrapping_add(src.len() as u64), src_rem)
     }
-    #[inline]
-    fn fill_and_hash_u32(byte: u8, dst: &mut [u8]) -> u32 {
+    #[cold]
+    #[inline(never)]
+    fn populate_rle128_cache(byte: u8, cache_byte: &mut u8, cache_valid: &mut bool, cache_v: &mut [u64; 4]) -> [u64; 4] {
+        let mut cv = Self::INIT_V;
+        Self::fold_repeated(&mut cv, byte, 128);
+        *cache_byte = byte;
+        *cache_valid = true;
+        *cache_v = cv;
+        cv
+    }
+    #[inline(always)]
+    fn fill_and_hash_u32_cached(byte: u8, dst: &mut [u8], cache_byte: &mut u8, cache_valid: &mut bool, cache_v: &mut [u64; 4]) -> u32 {
         let total_len = dst.len();
         dst.fill(byte);
         let n_stripes = total_len >> 5;
         let rem_len = total_len & 31;
         let h = if n_stripes > 0 {
-            let mut v = if n_stripes >= 128 { XXH64_RLE128_LUT.0[usize::from(byte)] } else { Self::INIT_V };
+            let mut v = if n_stripes >= 128 {
+                if *cache_valid && *cache_byte == byte {
+                    *cache_v
+                } else {
+                    Self::populate_rle128_cache(byte, cache_byte, cache_valid, cache_v)
+                }
+            } else {
+                Self::INIT_V
+            };
             let rem_stripes = if n_stripes >= 128 { n_stripes - 128 } else { n_stripes };
             if rem_stripes > 0 {
                 Self::fold_repeated(&mut v, byte, rem_stripes);
@@ -981,6 +978,21 @@ struct ZstdDecoderDictInner {
     tables: Option<DictEntropyTables>,
     content: Vec<u8>,
 }
+fn parse_fse_table_with_raw(dst_buf: &mut Vec<SeqFseEntry>, data: &[u8], max_symbol: usize, max_log: u8, kind: SeqKind) -> Result<(u8, usize, usize, Vec<FseEntry>), CE> {
+    let mut probs = [0i16; 64];
+    let (accuracy_log, sym_count, bytes_read) = read_fse_header(data, max_symbol, max_log, &mut probs)?;
+    let table_size = 1usize << accuracy_log;
+    let mut raw = [EMPTY_FSE_ENTRY; 512];
+    bail_if!(table_size > raw.len(), CE::InvalidData);
+    build_fse_into(&mut raw[..table_size], accuracy_log, &probs[..sym_count])?;
+    if dst_buf.len() < table_size {
+        dst_buf.resize(table_size, EMPTY_SEQ_FSE_ENTRY);
+    }
+    for (dst, &src) in dst_buf[..table_size].iter_mut().zip(&raw[..table_size]) {
+        *dst = kind.bake(src.symbol, src.num_bits, src.baseline);
+    }
+    Ok((accuracy_log, table_size, bytes_read, raw[..table_size].to_vec()))
+}
 fn parse_fse_table_into(dst_buf: &mut Vec<SeqFseEntry>, data: &[u8], max_symbol: usize, max_log: u8, kind: SeqKind) -> Result<(u8, usize, usize), CE> {
     let mut probs = [0i16; 64];
     let (accuracy_log, sym_count, bytes_read) = read_fse_header(data, max_symbol, max_log, &mut probs)?;
@@ -1000,6 +1012,37 @@ fn parse_fse_table_vec(data: &[u8], max_symbol: usize, max_log: u8, kind: SeqKin
     let mut entries = Vec::new();
     let (accuracy_log, _, bytes_read) = parse_fse_table_into(&mut entries, data, max_symbol, max_log, kind)?;
     Ok((entries, accuracy_log, bytes_read))
+}
+type ParsedEncDict<'a> = (u32, DictEncTables, [usize; 3], &'a [u8]);
+fn parse_formatted_dict_for_encoder(bytes: &[u8]) -> Result<ParsedEncDict<'_>, CE> {
+    bail_if!(bytes.len() < 8 || le_u32(bytes, 0) != ZSTD_DICT_MAGIC, CE::InvalidData);
+    let dict_id = le_u32(bytes, 4);
+    bail_if!(dict_id == 0, CE::InvalidData);
+    let mut pos = 8usize;
+    let mut huff = HuffTable::new();
+    pos += huff.build_from_tree_description(&bytes[pos..])?;
+    let mut tmp = Vec::new();
+    let (of_log, _, of_n, of_raw) = parse_fse_table_with_raw(&mut tmp, &bytes[pos..], 31, MAX_OF_LOG, SeqKind::Of)?;
+    pos += of_n;
+    let (ml_log, _, ml_n, ml_raw) = parse_fse_table_with_raw(&mut tmp, &bytes[pos..], ML_BASE.len() - 1, MAX_ML_LOG, SeqKind::Ml)?;
+    pos += ml_n;
+    let (ll_log, _, ll_n, ll_raw) = parse_fse_table_with_raw(&mut tmp, &bytes[pos..], LL_BASE.len() - 1, MAX_LL_LOG, SeqKind::Ll)?;
+    pos += ll_n;
+    bail_if!(pos + 12 > bytes.len(), CE::InvalidData);
+    let r0 = le_u32(bytes, pos) as usize;
+    let r1 = le_u32(bytes, pos + 4) as usize;
+    let r2 = le_u32(bytes, pos + 8) as usize;
+    pos += 12;
+    let content = &bytes[pos..];
+    bail_if!(content.is_empty(), CE::InvalidData);
+    bail_if!(r0 == 0 || r1 == 0 || r2 == 0 || r0 > content.len() || r1 > content.len() || r2 > content.len(), CE::InvalidData);
+    let enc_tables = DictEncTables {
+        huff: EncHuffTable::from_huff_table(&huff),
+        of: PrevSeqTable::<29>::from_dec(of_log, &of_raw),
+        ml: PrevSeqTable::<53>::from_dec(ml_log, &ml_raw),
+        ll: PrevSeqTable::<36>::from_dec(ll_log, &ll_raw),
+    };
+    Ok((dict_id, enc_tables, [r0, r1, r2], content))
 }
 type ParsedFormattedDict<'a> = (u32, DictEntropyTables, [usize; 3], &'a [u8]);
 fn parse_formatted_dict_parts(bytes: &[u8]) -> Result<ParsedFormattedDict<'_>, CE> {
@@ -1623,7 +1666,7 @@ impl ZstdInner {
                         }
                         if ml > 0 {
                             if direct_intra_only {
-                                super::inflate::DeflateDecoder::copy_match_in_output(output, op, actual_offset, ml);
+                                super::copy_match_in_output(output, op, actual_offset, ml);
                             } else {
                                 Self::copy_match_fast(ring, dict_content, frame_out_start, op, actual_offset, ml, output);
                             }
@@ -1717,9 +1760,12 @@ impl ZstdInner {
 #[derive(Clone, Debug)]
 pub struct ZstdDecoder {
     state: ZstdState,
+    rle_cache_byte: u8,
+    rle_cache_valid: bool,
     skip_rem: u32,
     max_window_bytes: usize,
     inner: Option<Box<ZstdInner>>,
+    rle_cache_v: [u64; 4],
 }
 const _: () = assert!(core::mem::size_of::<ZstdDecoder>() <= 64);
 marbhttp_header_secure::impl_default!(ZstdDecoder => Self::new());
@@ -1733,7 +1779,7 @@ impl ZstdDecoder {
     /// bound on frame window allocation.
     #[inline]
     pub fn with_max_window_bytes(max_window_bytes: usize) -> Self {
-        Self { state: ZstdState::FrameMagic, skip_rem: 0, max_window_bytes, inner: None }
+        Self { state: ZstdState::FrameMagic, rle_cache_byte: 0, rle_cache_valid: false, skip_rem: 0, max_window_bytes, inner: None, rle_cache_v: [0; 4] }
     }
     /// Creates a new streaming RFC 8878 Zstandard decoder pre-loaded with `dict` and the default
     /// 8 MiB maximum history window.
@@ -1747,7 +1793,7 @@ impl ZstdDecoder {
     pub fn with_dictionary_and_max_window(dict: ZstdDecoderDictionary, max_window_bytes: usize) -> Self {
         let mut inner = ZstdInner::new();
         inner.dict = Some(dict);
-        Self { state: ZstdState::FrameMagic, skip_rem: 0, max_window_bytes, inner: Some(Box::new(inner)) }
+        Self { state: ZstdState::FrameMagic, rle_cache_byte: 0, rle_cache_valid: false, skip_rem: 0, max_window_bytes, inner: Some(Box::new(inner)), rle_cache_v: [0; 4] }
     }
     /// Returns the configured maximum history window size in bytes.
     #[inline(always)]
@@ -1826,7 +1872,8 @@ impl ZstdDecoder {
             } else {
                 let byte = input[pos];
                 if has_checksum {
-                    if le_u32(input, pos + payload_in) != XxHash64::fill_and_hash_u32(byte, &mut output[..block_size]) {
+                    let got = XxHash64::fill_and_hash_u32_cached(byte, &mut output[..block_size], &mut self.rle_cache_byte, &mut self.rle_cache_valid, &mut self.rle_cache_v);
+                    if le_u32(input, pos + payload_in) != got {
                         return Some(Err(CE::ChecksumMismatch));
                     }
                 } else {
@@ -1836,60 +1883,43 @@ impl ZstdDecoder {
             self.state = if is_eof { ZstdState::Done } else { ZstdState::BetweenFrames };
             return Some(Ok(CodecProgress { consumed: total_in, produced: block_size, finished: is_eof }));
         }
-        // Single- or multi-block compressed oneshot decode directly into `output` (zero ring-buffer copies).
+        // Single- or multi-block compressed oneshot decode directly into `output` (single-pass header parsing, zero ring-buffer copies).
         let expected = fcs?;
         if expected > output.len() as u64 {
             return None;
         }
         let checksum_len = usize::from(has_checksum) * 4;
-        let total_in = if last_block {
-            pos + block_size + checksum_len
-        } else {
-            // Multi-block frame pre-scan to confirm the entire frame is present in `input`.
-            let mut scan = first_pos;
-            loop {
-                let h = input.get(scan..scan + 3)?;
-                let hv = u32::from_le_bytes([h[0], h[1], h[2], 0]);
-                let (lb, bt, bsz) = ((hv & 1) != 0, (hv >> 1) & 3, (hv >> 3) as usize);
-                if bt > 2 || bsz > max_blk {
-                    return None;
-                }
-                scan = scan.checked_add(3 + if bt == 1 { 1 } else { bsz })?;
-                if scan > input.len() {
-                    return None;
-                }
-                if lb {
-                    break;
-                }
+        if last_block {
+            if pos + block_size + checksum_len != input.len() {
+                return None;
             }
-            scan + checksum_len
-        };
-        if total_in != input.len() {
+        } else if !is_eof {
             return None;
         }
         let inner = ensure_boxed(&mut self.inner, ZstdInner::new);
         inner.prepare_oneshot_frame(effective_window, fcs);
         let mut out_pos = 0usize;
-        let mut cur = first_pos;
-        let res: Result<(), CE> = (|| {
+        let mut cur = pos;
+        let (mut lb, mut bt, mut bsz) = (last_block, block_type, block_size);
+        let res: Result<bool, CE> = (|| {
             loop {
-                let hv = u32::from_le_bytes([input[cur], input[cur + 1], input[cur + 2], 0]);
-                cur += 3;
-                let (lb, bt, bsz) = ((hv & 1) != 0, (hv >> 1) & 3, (hv >> 3) as usize);
                 match bt {
                     0 => {
+                        bail_if!(cur + bsz > input.len(), CE::UnexpectedEof);
                         bail_if!(out_pos + bsz > output.len(), CE::InvalidData);
                         output[out_pos..out_pos + bsz].copy_from_slice(&input[cur..cur + bsz]);
                         cur += bsz;
                         out_pos += bsz;
                     }
                     1 => {
+                        bail_if!(cur + 1 > input.len(), CE::UnexpectedEof);
                         bail_if!(out_pos + bsz > output.len(), CE::InvalidData);
                         output[out_pos..out_pos + bsz].fill(input[cur]);
                         cur += 1;
                         out_pos += bsz;
                     }
                     _ => {
+                        bail_if!(cur + bsz > input.len(), CE::UnexpectedEof);
                         let block_data = &input[cur..cur + bsz];
                         cur += bsz;
                         if let Some(direct_written) = inner.prepare_compressed_block_from(block_data, Some(&mut output[out_pos..]))? {
@@ -1903,18 +1933,34 @@ impl ZstdDecoder {
                 if lb {
                     break;
                 }
+                let Some(h) = input.get(cur..cur + 3) else {
+                    return Err(CE::UnexpectedEof);
+                };
+                cur += 3;
+                let hv = u32::from_le_bytes([h[0], h[1], h[2], 0]);
+                (lb, bt, bsz) = ((hv & 1) != 0, (hv >> 1) & 3, (hv >> 3) as usize);
+                bail_if!(bt > 2 || bsz > max_blk, CE::InvalidData);
+            }
+            let end_in = cur + checksum_len;
+            if end_in > input.len() {
+                return Err(CE::UnexpectedEof);
+            }
+            if end_in < input.len() {
+                return Ok(false);
             }
             bail_if!(out_pos as u64 != expected, CE::InvalidData);
             if has_checksum {
                 bail_if!(le_u32(input, cur) != XxHash64::hash_u32(&output[..out_pos]), CE::ChecksumMismatch);
             }
-            Ok(())
+            Ok(true)
         })();
-        if let Err(e) = res {
-            return Some(Err(e));
+        match res {
+            Err(e) => return Some(Err(e)),
+            Ok(false) => return None,
+            Ok(true) => {}
         }
         self.state = if is_eof { ZstdState::Done } else { ZstdState::BetweenFrames };
-        Some(Ok(CodecProgress { consumed: total_in, produced: out_pos, finished: is_eof }))
+        Some(Ok(CodecProgress { consumed: cur + checksum_len, produced: out_pos, finished: is_eof }))
     }
 }
 impl StreamCodec for ZstdDecoder {
@@ -2156,9 +2202,9 @@ impl StreamCodec for ZstdDecoder {
         }
     }
 }
-const ENC_WINDOW_SIZE: usize = MAX_BLOCK_SIZE;
-const ENC_HASH_BITS: usize = 14;
-const ENC_WINDOW_DESCRIPTOR: u8 = 7 << 3; // 1 << (10 + 7) = 128 KiB
+const ENC_WINDOW_SIZE: usize = 256 * 1024;
+const ENC_HASH_BITS: usize = 15;
+const ENC_WINDOW_DESCRIPTOR: u8 = 8 << 3; // 1 << (10 + 8) = 256 KiB
 type ZstdHashChain = HashChain4<ENC_HASH_BITS, ENC_WINDOW_SIZE, ENC_WINDOW_SIZE, 131_074>;
 #[derive(Clone, Copy)]
 struct FseSymEnc {
@@ -2333,11 +2379,132 @@ enum ZstdEncState {
     Errored(CE),
 }
 #[derive(Clone, Debug)]
+struct EncHuffTable {
+    codes: [u16; 256],
+    lens: [u8; 256],
+}
+impl EncHuffTable {
+    fn from_huff_table(huff: &HuffTable) -> Option<Self> {
+        if !huff.valid || huff.max_bits == 0 || huff.max_bits > MAX_HUFF_BITS {
+            return None;
+        }
+        let table_size = 1usize << huff.max_bits;
+        if huff.entries.len() < table_size {
+            return None;
+        }
+        let (mut codes, mut lens) = ([0u16; 256], [0u8; 256]);
+        let mut i = 0usize;
+        while i < table_size {
+            let e = huff.entries[i];
+            if e.num_bits == 0 || e.num_bits > huff.max_bits {
+                return None;
+            }
+            let shift = huff.max_bits - e.num_bits;
+            codes[usize::from(e.symbol)] = (i >> shift) as u16;
+            lens[usize::from(e.symbol)] = e.num_bits;
+            i += 1usize << shift;
+        }
+        Some(Self { codes, lens })
+    }
+}
+#[derive(Clone, Copy, Debug)]
+struct PrevFseSym {
+    base_offset: u16,
+    p: u16,
+    split: u16,
+    nb_lo: u8,
+    nb_hi: u8,
+}
+const EMPTY_PREV_FSE_SYM: PrevFseSym = PrevFseSym { base_offset: 0, p: 0, split: 0, nb_lo: 0, nb_hi: 0 };
+#[derive(Clone, Debug)]
+struct PrevSeqTable<const SYMS: usize> {
+    acc_log: u8,
+    states: Vec<u16>,
+    syms: [PrevFseSym; SYMS],
+}
+impl<const SYMS: usize> PrevSeqTable<SYMS> {
+    fn from_dec(acc_log: u8, dec: &[FseEntry]) -> Option<Self> {
+        let table_size = 1usize << acc_log;
+        if acc_log == 0 || dec.len() < table_size || table_size > 512 {
+            return None;
+        }
+        let mut counts = [0u16; SYMS];
+        for e in &dec[..table_size] {
+            let s = usize::from(e.symbol);
+            if s >= SYMS {
+                return None;
+            }
+            counts[s] += 1;
+        }
+        let mut cursor = [0u16; SYMS];
+        let mut syms = [EMPTY_PREV_FSE_SYM; SYMS];
+        let mut off = 0u16;
+        for s in 0..SYMS {
+            let p = usize::from(counts[s]);
+            if p >= table_size {
+                return None;
+            }
+            cursor[s] = off;
+            if p > 0 {
+                let hb = (usize::BITS - 1 - p.leading_zeros()) as u8;
+                let nb_hi = acc_log - hb;
+                let (nb_lo, split) = if p == (1usize << hb) {
+                    (nb_hi, 0u16)
+                } else {
+                    let lo = nb_hi - 1;
+                    (lo, (((2 * p) - (1usize << (hb + 1))) << lo) as u16)
+                };
+                syms[s] = PrevFseSym { base_offset: off, p: p as u16, split, nb_lo, nb_hi };
+            }
+            off = off.wrapping_add(counts[s]);
+        }
+        let mut states = alloc::vec![0u16; table_size];
+        for (st, e) in dec[..table_size].iter().enumerate() {
+            let sym = usize::from(e.symbol);
+            let idx = usize::from(cursor[sym]);
+            states[idx] = st as u16;
+            cursor[sym] += 1;
+        }
+        Some(Self { acc_log, states, syms })
+    }
+    fn from_enc<const SIZE: usize>(enc: &FseEncTable<SYMS, SIZE>, acc_log: u8) -> Self {
+        let table_size = 1usize << acc_log;
+        let mut syms = [EMPTY_PREV_FSE_SYM; SYMS];
+        for (dst, &src) in syms.iter_mut().zip(enc.syms.iter()) {
+            *dst = PrevFseSym { base_offset: u16::from(src.base_offset), p: u16::from(src.p), split: u16::from(src.split), nb_lo: src.nb_lo, nb_hi: src.nb_hi };
+        }
+        let states = enc.states[..table_size].iter().map(|&s| u16::from(s)).collect();
+        Self { acc_log, states, syms }
+    }
+    #[inline(always)]
+    fn init_state(&self, sym: u8) -> (usize, u8) {
+        (usize::from(self.states[usize::from(self.syms[usize::from(sym)].base_offset)]), self.acc_log)
+    }
+    #[inline(always)]
+    fn prev_state(&self, sym: u8, cur_state: usize) -> (usize, u32, u8) {
+        let table_size = 1usize << self.acc_log;
+        let meta = self.syms[usize::from(sym)];
+        let nb = if cur_state < usize::from(meta.split) { meta.nb_lo } else { meta.nb_hi };
+        let bits = (cur_state as u32) & ((1u32 << nb) - 1);
+        let next_st = (cur_state + table_size) >> nb;
+        let prev = usize::from(self.states[usize::from(meta.base_offset) + (next_st - usize::from(meta.p))]);
+        (prev, bits, nb)
+    }
+}
+#[derive(Clone, Debug)]
+struct DictEncTables {
+    huff: Option<EncHuffTable>,
+    of: Option<PrevSeqTable<29>>,
+    ml: Option<PrevSeqTable<53>>,
+    ll: Option<PrevSeqTable<36>>,
+}
+#[derive(Clone, Debug)]
 struct ZstdEncoderDictInner {
     dict_id: Option<u32>,
     rep_offsets: [usize; 3],
     prefix: Vec<u8>,
     hc: ZstdHashChain,
+    enc_tables: Option<Box<DictEncTables>>,
 }
 /// Reusable, pre-seeded Zstandard dictionary for [`ZstdEncoder`] supporting both raw content-only
 /// dictionaries and RFC 8878 §5 formatted dictionaries.
@@ -2353,15 +2520,15 @@ impl_zstd_dict_ctors!(
     "Builds a reusable encoder dictionary from",
     "Builds a raw content-only encoder dictionary",
     "Builds an encoder dictionary from RFC 8878 §5 formatted dictionary bytes",
-    raw: |bytes| Ok(Self::build(None, [1, 4, 8], bytes)),
+    raw: |bytes| Ok(Self::build(None, [1, 4, 8], bytes, None)),
     fmt: |bytes| {
-        let (dict_id, _, rep_offsets, content) = parse_formatted_dict_parts(bytes)?;
-        Ok(Self::build(Some(dict_id), rep_offsets, content))
+        let (dict_id, enc_tables, rep_offsets, content) = parse_formatted_dict_for_encoder(bytes)?;
+        Ok(Self::build(Some(dict_id), rep_offsets, content, Some(Box::new(enc_tables))))
     }
 );
 impl ZstdEncoderDictionary {
-    fn build(dict_id: Option<u32>, rep_offsets: [usize; 3], content: &[u8]) -> Self {
-        let prefix = if content.len() > ENC_WINDOW_SIZE { content[content.len() - ENC_WINDOW_SIZE..].to_vec() } else { content.to_vec() };
+    fn build(dict_id: Option<u32>, rep_offsets: [usize; 3], content: &[u8], enc_tables: Option<Box<DictEncTables>>) -> Self {
+        let prefix = if content.len() > MAX_BLOCK_SIZE { content[content.len() - MAX_BLOCK_SIZE..].to_vec() } else { content.to_vec() };
         let mut hc = ZstdHashChain::new();
         if prefix.len() >= 4 {
             hc.ensure_tables(true);
@@ -2369,7 +2536,7 @@ impl ZstdEncoderDictionary {
                 let _ = hc.insert(&prefix, pos, 1, true);
             }
         }
-        Self { inner: Arc::new(ZstdEncoderDictInner { dict_id, rep_offsets, prefix, hc }) }
+        Self { inner: Arc::new(ZstdEncoderDictInner { dict_id, rep_offsets, prefix, hc, enc_tables }) }
     }
     /// Returns the bounded dictionary history prefix retained for match seeding.
     #[inline(always)]
@@ -2571,10 +2738,52 @@ fn encode_huff_stream(data: &[u8], codes: &[u16; 256], bits: &[u8; 256], out: &m
     }
     bw.finish_with_sentinel();
 }
-fn try_build_huff_literals(literals: &[u8], huff_buf: &mut Vec<u8>) -> bool {
+fn finish_huff_literals_streams(literals: &[u8], (codes, lens): (&[u16; 256], &[u8; 256]), lit_type: u8, total_bits: usize, body_start: usize, raw_total: usize, huff_buf: &mut Vec<u8>) -> bool {
+    let regen_size = literals.len();
+    let use_four = regen_size >= 256 || (total_bits / 8 + (huff_buf.len() - body_start) + 4) >= 1024;
+    if !use_four {
+        encode_huff_stream(literals, codes, lens, huff_buf);
+    } else {
+        let q = regen_size.div_ceil(4);
+        let jt_pos = huff_buf.len();
+        huff_buf.extend_from_slice(&[0u8; 6]);
+        for i in 0..3 {
+            let s_start = huff_buf.len();
+            encode_huff_stream(&literals[i * q..(i + 1) * q], codes, lens, huff_buf);
+            let s_len = huff_buf.len() - s_start;
+            if s_len > usize::from(u16::MAX) {
+                return false;
+            }
+            huff_buf[jt_pos + i * 2..jt_pos + i * 2 + 2].copy_from_slice(&(s_len as u16).to_le_bytes());
+        }
+        encode_huff_stream(&literals[3 * q..], codes, lens, huff_buf);
+    }
+    let comp_size = huff_buf.len() - body_start;
+    let (hdr_len, size_fmt, comp_shift) = if regen_size < 1024 && comp_size < 1024 {
+        (3usize, u64::from(use_four), 14u32)
+    } else if use_four && regen_size < 16_384 && comp_size < 16_384 {
+        (4usize, 2u64, 18u32)
+    } else if use_four && regen_size < 262_144 && comp_size < 262_144 {
+        (5usize, 3u64, 22u32)
+    } else {
+        return false;
+    };
+    if hdr_len + comp_size >= raw_total {
+        return false;
+    }
+    let hdr_start = 5 - hdr_len;
+    let v = u64::from(lit_type) | (size_fmt << 2) | ((regen_size as u64) << 4) | ((comp_size as u64) << comp_shift);
+    huff_buf[hdr_start..hdr_start + hdr_len].copy_from_slice(&v.to_le_bytes()[..hdr_len]);
+    if hdr_start > 0 {
+        huff_buf.copy_within(hdr_start.., 0);
+        huff_buf.truncate(hdr_len + comp_size);
+    }
+    true
+}
+fn try_build_huff_literals_with_prev(literals: &[u8], prev_huff: Option<&EncHuffTable>, huff_buf: &mut Vec<u8>) -> Option<Option<EncHuffTable>> {
     let regen_size = literals.len();
     if !(32..=MAX_BLOCK_SIZE).contains(&regen_size) {
-        return false;
+        return None;
     }
     let (mut freqs, mut last_sym, mut nz) = ([0u32; 256], 0usize, 0usize);
     for &b in literals {
@@ -2586,8 +2795,29 @@ fn try_build_huff_literals(literals: &[u8], huff_buf: &mut Vec<u8>) -> bool {
         freqs[s] += 1;
     }
     if nz < 2 {
-        return false;
+        return None;
     }
+    let raw_total = (if regen_size < 32 {
+        1
+    } else if regen_size < 4096 {
+        2
+    } else {
+        3
+    }) + regen_size;
+    // Evaluate treeless literals (Literals_Block_Type = 3) reusing `prev_huff` if every symbol is covered.
+    let repeat_bits = prev_huff.and_then(|ph| {
+        let mut bits = 0usize;
+        for (s, &f) in freqs[..=last_sym].iter().enumerate() {
+            if f > 0 {
+                let l = ph.lens[s];
+                if l == 0 {
+                    return None;
+                }
+                bits += (f as usize) * usize::from(l);
+            }
+        }
+        Some(bits)
+    });
     let alpha = last_sym + 1;
     let (mut lens, mut huff_a, mut huff_syms) = ([0u8; 256], [0u32; 256], [0u16; 256]);
     super::build_huff_lengths_with_scratch(&freqs[..alpha], MAX_HUFF_BITS, &mut lens[..alpha], &mut huff_a[..alpha], &mut huff_syms[..alpha]);
@@ -2596,19 +2826,24 @@ fn try_build_huff_literals(literals: &[u8], huff_buf: &mut Vec<u8>) -> bool {
         max_bits = max_bits.max(lens[s]);
         total_bits += (freqs[s] as usize) * usize::from(lens[s]);
     }
+    // Estimate tree header cost in bits to compare treeless (type 3) vs fresh tree (type 2).
+    let est_tree_bits = if last_sym <= 128 { (1 + last_sym.div_ceil(2)) * 8 } else { 48 * 8 };
+    if let (Some(ph), Some(rb)) = (prev_huff, repeat_bits)
+        && rb / 8 + 8 < raw_total
+        && (max_bits == 0 || max_bits > MAX_HUFF_BITS || rb <= total_bits + est_tree_bits)
+    {
+        huff_buf.clear();
+        huff_buf.resize(5, 0);
+        if finish_huff_literals_streams(literals, (&ph.codes, &ph.lens), 3, rb, 5, raw_total, huff_buf) {
+            return Some(None);
+        }
+    }
     if max_bits == 0 || max_bits > MAX_HUFF_BITS {
-        return false;
+        return None;
     }
     // Quick bailout if Huffman payload + tree cannot beat raw literals.
-    let raw_total = (if regen_size < 32 {
-        1
-    } else if regen_size < 4096 {
-        2
-    } else {
-        3
-    }) + regen_size;
     if total_bits / 8 + 16 >= raw_total {
-        return false;
+        return None;
     }
     let mut weights = [0u8; 256];
     let mut rank_count = [0usize; 13];
@@ -2619,9 +2854,7 @@ fn try_build_huff_literals(literals: &[u8], huff_buf: &mut Vec<u8>) -> bool {
             rank_count[usize::from(w)] += 1;
         }
     }
-    let Some(mut rank_idx) = build_huff_rank_idx(&rank_count, max_bits) else {
-        return false;
-    };
+    let mut rank_idx = build_huff_rank_idx(&rank_count, max_bits)?;
     let mut codes = [0u16; 256];
     for s in 0..alpha {
         let w = weights[s];
@@ -2647,61 +2880,31 @@ fn try_build_huff_literals(literals: &[u8], huff_buf: &mut Vec<u8>) -> bool {
             i += 2;
         }
     } else if !encode_huff_weights_fse(&weights[..num_weights], huff_buf) {
-        return false;
+        return None;
     }
-    let use_four = regen_size >= 256 || (total_bits / 8 + (huff_buf.len() - tree_start) + 4) >= 1024;
-    if !use_four {
-        encode_huff_stream(literals, &codes, &lens, huff_buf);
+    if finish_huff_literals_streams(literals, (&codes, &lens), 2, total_bits, tree_start, raw_total, huff_buf) {
+        Some(Some(EncHuffTable { codes, lens }))
     } else {
-        let q = regen_size.div_ceil(4);
-        let jt_pos = huff_buf.len();
-        huff_buf.extend_from_slice(&[0u8; 6]);
-        for i in 0..3 {
-            let s_start = huff_buf.len();
-            encode_huff_stream(&literals[i * q..(i + 1) * q], &codes, &lens, huff_buf);
-            let s_len = huff_buf.len() - s_start;
-            if s_len > usize::from(u16::MAX) {
-                return false;
-            }
-            huff_buf[jt_pos + i * 2..jt_pos + i * 2 + 2].copy_from_slice(&(s_len as u16).to_le_bytes());
-        }
-        encode_huff_stream(&literals[3 * q..], &codes, &lens, huff_buf);
+        None
     }
-    let comp_size = huff_buf.len() - tree_start;
-    let (hdr_len, size_fmt, comp_shift) = if regen_size < 1024 && comp_size < 1024 {
-        (3usize, u64::from(use_four), 14u32)
-    } else if use_four && regen_size < 16_384 && comp_size < 16_384 {
-        (4usize, 2u64, 18u32)
-    } else if use_four && regen_size < 262_144 && comp_size < 262_144 {
-        (5usize, 3u64, 22u32)
-    } else {
-        return false;
-    };
-    if hdr_len + comp_size >= raw_total {
-        return false;
-    }
-    let hdr_start = 5 - hdr_len;
-    let v = 2u64 | (size_fmt << 2) | ((regen_size as u64) << 4) | ((comp_size as u64) << comp_shift);
-    huff_buf[hdr_start..hdr_start + hdr_len].copy_from_slice(&v.to_le_bytes()[..hdr_len]);
-    if hdr_start > 0 {
-        huff_buf.copy_within(hdr_start.., 0);
-        huff_buf.truncate(hdr_len + comp_size);
-    }
-    true
 }
-#[derive(Clone, Copy)]
-enum SeqTableMode<const SYMS: usize, const SIZE: usize> {
+fn try_build_huff_literals(literals: &[u8], huff_buf: &mut Vec<u8>) -> bool {
+    try_build_huff_literals_with_prev(literals, None, huff_buf).is_some()
+}
+enum SeqTableMode<'a, const SYMS: usize, const SIZE: usize> {
     Predef(&'static FseEncTable<SYMS, SIZE>, u8),
     Rle,
     Custom(FseEncTable<SYMS, SIZE>, u8),
+    Repeat(&'a PrevSeqTable<SYMS>),
 }
-impl<const SYMS: usize, const SIZE: usize> SeqTableMode<SYMS, SIZE> {
+impl<const SYMS: usize, const SIZE: usize> SeqTableMode<'_, SYMS, SIZE> {
     #[inline(always)]
     fn mode_bits(&self) -> u8 {
         match self {
             Self::Predef(_, _) => 0,
             Self::Rle => 1,
             Self::Custom(_, _) => 2,
+            Self::Repeat(_) => 3,
         }
     }
     #[inline(always)]
@@ -2710,6 +2913,7 @@ impl<const SYMS: usize, const SIZE: usize> SeqTableMode<SYMS, SIZE> {
             Self::Predef(t, log) => (fse_init_state(t, sym), *log),
             Self::Rle => (0, 0),
             Self::Custom(t, log) => (fse_init_state(t, sym), *log),
+            Self::Repeat(t) => t.init_state(sym),
         }
     }
     #[inline(always)]
@@ -2718,12 +2922,13 @@ impl<const SYMS: usize, const SIZE: usize> SeqTableMode<SYMS, SIZE> {
             Self::Predef(t, _) => fse_prev_state(t, sym, cur_state),
             Self::Rle => (0, 0, 0),
             Self::Custom(t, log) => fse_prev_state_sized(t, 1usize << *log, sym, cur_state),
+            Self::Repeat(t) => t.prev_state(sym, cur_state),
         }
     }
 }
-fn select_seq_fse_mode<const SYMS: usize, const SIZE: usize>(
-    freqs: &[u32; SYMS], n_seq: usize, predef: &'static FseEncTable<SYMS, SIZE>, predef_log: u8, try_adaptive: bool, hdr_out: &mut Vec<u8>,
-) -> SeqTableMode<SYMS, SIZE> {
+fn select_seq_fse_mode<'a, const SYMS: usize, const SIZE: usize>(
+    freqs: &[u32; SYMS], n_seq: usize, predef: &'static FseEncTable<SYMS, SIZE>, predef_log: u8, try_adaptive: bool, prev: Option<&'a PrevSeqTable<SYMS>>, hdr_out: &mut Vec<u8>,
+) -> SeqTableMode<'a, SYMS, SIZE> {
     let mut nz = 0usize;
     let mut single_sym = 0u8;
     let mut max_sym = 0usize;
@@ -2738,37 +2943,53 @@ fn select_seq_fse_mode<const SYMS: usize, const SIZE: usize>(
         hdr_out.push(single_sym);
         return SeqTableMode::Rle;
     }
+    let mut predef_bits = 0u64;
+    for (s, &f) in freqs[..=max_sym].iter().enumerate() {
+        if f > 0 {
+            predef_bits += u64::from(f) * u64::from(predef.syms[s].nb_hi);
+        }
+    }
+    let repeat_bits = prev.and_then(|pt| {
+        let mut bits = 0u64;
+        for (s, &f) in freqs[..=max_sym].iter().enumerate() {
+            if f > 0 {
+                if pt.syms[s].p == 0 {
+                    return None;
+                }
+                bits += u64::from(f) * u64::from(pt.syms[s].nb_hi);
+            }
+        }
+        Some(bits)
+    });
+    let best_free = match (prev, repeat_bits) {
+        (Some(pt), Some(rb)) if rb < predef_bits => (rb, SeqTableMode::Repeat(pt)),
+        _ => (predef_bits, SeqTableMode::Predef(predef, predef_log)),
+    };
     if !try_adaptive || n_seq < 64 {
-        return SeqTableMode::Predef(predef, predef_log);
+        return best_free.1;
     }
     let mut probs = [0i16; SYMS];
     if !normalize_fse_counts(&freqs[..=max_sym], n_seq as u32, predef_log, &mut probs) {
-        return SeqTableMode::Predef(predef, predef_log);
+        return best_free.1;
     }
-    // Estimate bit cost of predefined vs custom FSE table (sum of f * (acc_log - log2(p))).
-    let mut predef_bits = 0u64;
     let mut custom_bits = 0u64;
     let mut custom = FseEncTable { states: [0u8; SIZE], syms: [EMPTY_FSE_SYM_ENC; SYMS] };
     if !build_fse_enc_runtime::<SYMS, SIZE>(predef_log, &probs[..=max_sym], &mut custom) {
-        return SeqTableMode::Predef(predef, predef_log);
+        return best_free.1;
     }
     for (s, &f) in freqs[..=max_sym].iter().enumerate() {
-        if f == 0 {
-            continue;
+        if f > 0 {
+            custom_bits += u64::from(f) * u64::from(custom.syms[s].nb_hi);
         }
-        let p_pre = predef.syms[s].nb_hi;
-        let p_cus = custom.syms[s].nb_hi;
-        predef_bits += u64::from(f) * u64::from(p_pre);
-        custom_bits += u64::from(f) * u64::from(p_cus);
     }
     let start = hdr_out.len();
     write_fse_header(hdr_out, predef_log, &probs[..=max_sym]);
     let hdr_bits = ((hdr_out.len() - start) as u64) * 8;
-    if custom_bits + hdr_bits + 16 < predef_bits {
+    if custom_bits + hdr_bits + 16 < best_free.0 {
         SeqTableMode::Custom(custom, predef_log)
     } else {
         hdr_out.truncate(start);
-        SeqTableMode::Predef(predef, predef_log)
+        best_free.1
     }
 }
 #[derive(Clone, Copy, Debug)]
@@ -2782,6 +3003,26 @@ struct EncSeq {
     ll_ex: u16,
     ml_ex: u16,
     of_ex: u32,
+}
+#[derive(Clone, Debug, Default)]
+struct ZstdEncEntropyState {
+    huff: Option<EncHuffTable>,
+    ll: Option<PrevSeqTable<36>>,
+    of: Option<PrevSeqTable<29>>,
+    ml: Option<PrevSeqTable<53>>,
+}
+impl ZstdEncEntropyState {
+    #[inline]
+    fn clear(&mut self) {
+        self.huff = None;
+        self.ll = None;
+        self.of = None;
+        self.ml = None;
+    }
+    #[inline]
+    fn has_seq_tables(&self) -> bool {
+        self.ll.is_some() || self.of.is_some() || self.ml.is_some()
+    }
 }
 #[derive(Clone, Debug)]
 struct ZstdEncInner {
@@ -2801,6 +3042,7 @@ struct ZstdEncInner {
     total_in: u64,
     dict: Option<ZstdEncoderDictionary>,
     oneshot_htab: super::OneshotHtab,
+    entropy: ZstdEncEntropyState,
 }
 impl ZstdEncInner {
     fn new() -> Self {
@@ -2821,12 +3063,19 @@ impl ZstdEncInner {
             total_in: 0,
             dict: None,
             oneshot_htab: super::OneshotHtab::new(),
+            entropy: ZstdEncEntropyState::default(),
         }
     }
     fn seed_from_dict(&mut self) {
         if let Some(ref dict) = self.dict {
             self.dict_slid = 0;
             self.rep_offsets = dict.inner.rep_offsets;
+            if let Some(ref tables) = dict.inner.enc_tables {
+                self.entropy.huff = tables.huff.clone();
+                self.entropy.ll = tables.ll.clone();
+                self.entropy.of = tables.of.clone();
+                self.entropy.ml = tables.ml.clone();
+            }
         }
     }
     fn reset(&mut self) {
@@ -2837,6 +3086,7 @@ impl ZstdEncInner {
         self.seqs.clear();
         self.huff_tmp.clear();
         (self.block_start, self.dict_slid, self.out_pos, self.rep_offsets, self.total_in) = (0, 0, 0, [1, 4, 8], 0);
+        self.entropy.clear();
         self.hc.reset_advance(&mut self.win_base, used);
         self.hasher.reset();
         self.seed_from_dict();
@@ -2989,7 +3239,7 @@ impl ZstdEncInner {
         } else if anchor < end {
             self.literals.extend_from_slice(&win[anchor..end]);
         }
-        if !Self::try_emit_compressed_into_vec(&mut self.out_buf, &self.literals, &self.seqs, raw_len, u32::from(last), level, (&mut self.huff_tmp, &mut self.enc_seqs)) {
+        if !Self::try_emit_compressed_into_vec(&mut self.out_buf, &self.literals, &self.seqs, raw_len, u32::from(last), level, (&mut self.huff_tmp, &mut self.enc_seqs, &mut self.entropy)) {
             self.rep_offsets = saved_rep;
             return false;
         }
@@ -2997,28 +3247,40 @@ impl ZstdEncInner {
         true
     }
     #[inline(always)]
-    fn emit_compressed_block_dispatch<W: super::BitOut>(literals: &[u8], seqs: &[ZstdSeq], level: super::CompressionLevel, huff_tmp: &mut Vec<u8>, enc_seqs: &mut Vec<EncSeq>, out: &mut W) {
-        if !level.zstd_use_adaptive_fse() && literals.len() < level.zstd_huff_min_literals() {
+    fn emit_compressed_block_dispatch<W: super::BitOut>(
+        literals: &[u8], seqs: &[ZstdSeq], level: super::CompressionLevel, huff_tmp: &mut Vec<u8>, enc_seqs: &mut Vec<EncSeq>, mut entropy: Option<&mut ZstdEncEntropyState>, out: &mut W,
+    ) {
+        let has_repeat_seq = entropy.as_deref().is_some_and(ZstdEncEntropyState::has_seq_tables);
+        if !level.zstd_use_adaptive_fse() && !has_repeat_seq && literals.len() < level.zstd_huff_min_literals() {
             Self::emit_compressed_block_fast(literals, seqs, out);
+            if let Some(ent) = entropy.as_deref_mut()
+                && !seqs.is_empty()
+            {
+                (ent.ll, ent.of, ent.ml) = (None, None, None);
+            }
         } else {
-            Self::emit_compressed_block(literals, seqs, level, huff_tmp, enc_seqs, out);
+            Self::emit_compressed_block(literals, seqs, level, huff_tmp, enc_seqs, entropy, out);
         }
     }
     #[cold]
     #[inline(never)]
-    fn try_emit_compressed_into_vec(dst: &mut Vec<u8>, literals: &[u8], seqs: &[ZstdSeq], raw_len: usize, last_bit: u32, level: super::CompressionLevel, (huff_tmp, enc_seqs): (&mut Vec<u8>, &mut Vec<EncSeq>)) -> bool {
+    fn try_emit_compressed_into_vec(
+        dst: &mut Vec<u8>, literals: &[u8], seqs: &[ZstdSeq], raw_len: usize, last_bit: u32, level: super::CompressionLevel, (huff_tmp, enc_seqs, entropy): (&mut Vec<u8>, &mut Vec<EncSeq>, &mut ZstdEncEntropyState),
+    ) -> bool {
         let hdr_pos = dst.len();
         let need = 3 + literals.len() + seqs.len() * 4 + 16;
         if dst.capacity() - hdr_pos < need {
             dst.reserve(need);
         }
         dst.extend_from_slice(&[0u8; 3]);
-        Self::emit_compressed_block_dispatch(literals, seqs, level, huff_tmp, enc_seqs, dst);
+        let mut next_entropy = entropy.clone();
+        Self::emit_compressed_block_dispatch(literals, seqs, level, huff_tmp, enc_seqs, Some(&mut next_entropy), dst);
         let comp_len = dst.len() - (hdr_pos + 3);
         if comp_len >= raw_len {
             dst.truncate(hdr_pos);
             return false;
         }
+        *entropy = next_entropy;
         let bh = last_bit | (2u32 << 1) | ((comp_len as u32) << 3);
         dst[hdr_pos..hdr_pos + 3].copy_from_slice(&bh.to_le_bytes()[..3]);
         true
@@ -3102,15 +3364,26 @@ impl ZstdEncInner {
         Self::emit_sequences_predefined(seqs, out);
     }
     #[inline(never)]
-    fn emit_compressed_block<W: super::BitOut>(literals: &[u8], seqs: &[ZstdSeq], level: super::CompressionLevel, huff_tmp: &mut Vec<u8>, enc_seqs: &mut Vec<EncSeq>, out: &mut W) {
-        // 1. Literals section (RLE if all identical and >= 4 bytes, Huffman if profitable, else Raw)
-        if literals.len() >= level.zstd_huff_min_literals() && Self::is_all_same(literals).is_none() && try_build_huff_literals(literals, huff_tmp) {
+    fn emit_compressed_block<W: super::BitOut>(
+        literals: &[u8], seqs: &[ZstdSeq], level: super::CompressionLevel, huff_tmp: &mut Vec<u8>, enc_seqs: &mut Vec<EncSeq>, mut entropy: Option<&mut ZstdEncEntropyState>, out: &mut W,
+    ) {
+        // 1. Literals section (RLE if all identical and >= 4 bytes, Treeless/Huffman if profitable, else Raw)
+        let prev_huff = entropy.as_deref().and_then(|e| e.huff.as_ref());
+        if literals.len() >= level.zstd_huff_min_literals()
+            && Self::is_all_same(literals).is_none()
+            && let Some(new_huff) = try_build_huff_literals_with_prev(literals, prev_huff, huff_tmp)
+        {
             out.push_slice(huff_tmp);
+            if let (Some(ent), Some(h)) = (entropy.as_deref_mut(), new_huff) {
+                ent.huff = Some(h);
+            }
         } else {
             Self::emit_raw_or_rle_literals(literals, out);
         }
         // 2. Sequences section
-        if !level.zstd_use_adaptive_fse() {
+        let try_adaptive = level.zstd_use_adaptive_fse();
+        let has_repeat_seq = entropy.as_deref().is_some_and(ZstdEncEntropyState::has_seq_tables);
+        if !try_adaptive && !has_repeat_seq {
             Self::emit_sequences_predefined(seqs, out);
             return;
         }
@@ -3120,13 +3393,13 @@ impl ZstdEncInner {
             return;
         }
         Self::push_seq_count(out, n_seq);
-        Self::emit_sequences_adaptive(seqs, huff_tmp, enc_seqs, out);
+        Self::emit_sequences_adaptive(seqs, try_adaptive, huff_tmp, enc_seqs, entropy, out);
     }
     #[cold]
     #[inline(never)]
-    fn emit_sequences_adaptive<W: super::BitOut>(seqs: &[ZstdSeq], huff_tmp: &mut Vec<u8>, enc_seqs: &mut Vec<EncSeq>, out: &mut W) {
+    fn emit_sequences_adaptive<W: super::BitOut>(seqs: &[ZstdSeq], try_adaptive: bool, huff_tmp: &mut Vec<u8>, enc_seqs: &mut Vec<EncSeq>, entropy: Option<&mut ZstdEncEntropyState>, out: &mut W) {
         let n_seq = seqs.len();
-        // High/Best path: encode sequences once while collecting frequencies, then select Predefined, RLE, or adaptive FSE tables.
+        // High/Best or repeat-table path: encode sequences once while collecting frequencies, then select Predefined, RLE, Repeat, or adaptive FSE tables.
         let mut ll_freqs = [0u32; 36];
         let mut ml_freqs = [0u32; 53];
         let mut of_freqs = [0u32; 29];
@@ -3144,9 +3417,13 @@ impl ZstdEncInner {
             enc_seqs.push(EncSeq { ll_c, ml_c, of_c, ll_nb, ml_nb, of_nb, ll_ex: ll_ex as u16, ml_ex: ml_ex as u16, of_ex });
         }
         huff_tmp.clear();
-        let ll_mode = select_seq_fse_mode(&ll_freqs, n_seq, &PREDEF_LL_ENC, 6, true, huff_tmp);
-        let of_mode = select_seq_fse_mode(&of_freqs, n_seq, &PREDEF_OF_ENC, 5, true, huff_tmp);
-        let ml_mode = select_seq_fse_mode(&ml_freqs, n_seq, &PREDEF_ML_ENC, 6, true, huff_tmp);
+        let (prev_ll, prev_of, prev_ml) = match entropy.as_deref() {
+            Some(e) => (e.ll.as_ref(), e.of.as_ref(), e.ml.as_ref()),
+            None => (None, None, None),
+        };
+        let ll_mode = select_seq_fse_mode(&ll_freqs, n_seq, &PREDEF_LL_ENC, 6, try_adaptive, prev_ll, huff_tmp);
+        let of_mode = select_seq_fse_mode(&of_freqs, n_seq, &PREDEF_OF_ENC, 5, try_adaptive, prev_of, huff_tmp);
+        let ml_mode = select_seq_fse_mode(&ml_freqs, n_seq, &PREDEF_ML_ENC, 6, try_adaptive, prev_ml, huff_tmp);
         let modes_byte = (ll_mode.mode_bits() << 6) | (of_mode.mode_bits() << 4) | (ml_mode.mode_bits() << 2);
         out.push_byte(modes_byte);
         out.push_slice(huff_tmp);
@@ -3157,6 +3434,32 @@ impl ZstdEncInner {
             |ll_c, ml_c, of_c| (ll_mode.init_state(ll_c), ml_mode.init_state(ml_c), of_mode.init_state(of_c)),
             |(ll_c, ml_c, of_c), (ll_st, ml_st, of_st)| (ll_mode.prev_state(ll_c, ll_st), ml_mode.prev_state(ml_c, ml_st), of_mode.prev_state(of_c, of_st)),
         );
+        let new_ll = match &ll_mode {
+            SeqTableMode::Custom(t, log) => Some(Some(PrevSeqTable::from_enc(t, *log))),
+            SeqTableMode::Repeat(_) => None,
+            SeqTableMode::Predef(_, _) | SeqTableMode::Rle => Some(None),
+        };
+        let new_of = match &of_mode {
+            SeqTableMode::Custom(t, log) => Some(Some(PrevSeqTable::from_enc(t, *log))),
+            SeqTableMode::Repeat(_) => None,
+            SeqTableMode::Predef(_, _) | SeqTableMode::Rle => Some(None),
+        };
+        let new_ml = match &ml_mode {
+            SeqTableMode::Custom(t, log) => Some(Some(PrevSeqTable::from_enc(t, *log))),
+            SeqTableMode::Repeat(_) => None,
+            SeqTableMode::Predef(_, _) | SeqTableMode::Rle => Some(None),
+        };
+        if let Some(ent) = entropy {
+            if let Some(v) = new_ll {
+                ent.ll = v;
+            }
+            if let Some(v) = new_of {
+                ent.of = v;
+            }
+            if let Some(v) = new_ml {
+                ent.ml = v;
+            }
+        }
     }
     fn flush_block(&mut self, level: super::CompressionLevel, last: bool) {
         let raw_len = self.window.len() - self.block_start;
@@ -3357,9 +3660,8 @@ impl ZstdEncoder {
                 return Some(Ok(CodecProgress { consumed: input.len(), produced: p, finished: true }));
             }
         }
-        // High/best levels or multi-window payloads (> 65,534 bytes) use continuous ZstdHashChain in the streaming path
-        // to preserve cross-block match history without resetting the hash table every 65,534 bytes.
-        if !single_seg || self.level.as_level() >= 7 || input.len() > super::ONESHOT_LZ77_MAX_U16_LEN {
+        // High/best levels, default payloads > 4 KiB, or multi-window payloads use continuous ZstdHashChain in the streaming path.
+        if !single_seg || self.level.as_level() >= 7 || (self.level.as_level() >= 4 && input.len() > 4096) || input.len() > super::ONESHOT_LZ77_MAX_U16_LEN {
             return None;
         }
         // Lean direct single-block compressed oneshot path directly into `output` when room is guaranteed.
@@ -3391,7 +3693,7 @@ impl ZstdEncoder {
             let max_comp = literals.len() + seqs.len() * 10 + 16;
             if output.len() - (p + 3) >= max_comp + checksum_len {
                 let mut direct = super::SliceOut::<false>::new(&mut output[p + 3..]);
-                ZstdEncInner::emit_compressed_block_dispatch(literals, seqs, level, &mut inner.huff_tmp, &mut inner.enc_seqs, &mut direct);
+                ZstdEncInner::emit_compressed_block_dispatch(literals, seqs, level, &mut inner.huff_tmp, &mut inner.enc_seqs, None, &mut direct);
                 let comp_len = direct.pos;
                 if comp_len < input.len() {
                     output[p..p + 3].copy_from_slice(&block_hdr(1, 2, comp_len)[..3]);

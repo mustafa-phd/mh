@@ -621,7 +621,8 @@ where
         }
         Ok(())
     }
-    #[doc = "Drains unread body bytes within `max_wire_bytes` for HTTP/1.1 keep-alive reuse, returning `Ok(true)` if the body finished cleanly (preserving pipelined bytes in [`Self::buffered`]) or `Ok(false)` on close-delimited, errored, or over-budget bodies."]
+    /// Drains unread body bytes within `max_wire_bytes` for HTTP/1.1 keep-alive reuse, returning `Ok(true)` if the body
+    /// finished cleanly (preserving pipelined bytes in [`Self::buffered`]) or `Ok(false)` on close-delimited, errored, or over-budget bodies.
     pub fn drain(&mut self, max_wire_bytes: usize) -> io::Result<bool> {
         self.clear_window();
         if self.decoder.is_done() {
