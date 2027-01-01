@@ -37,7 +37,7 @@ Every compliance JSON emitter enforces the following non-negotiable invariants:
 
 ## 3. Canonical OWASP ASVS 5.0 Identifier Registry
 
-Legacy OWASP ASVS 4.0.3 identifiers (`V5.1.1`, `V5.1.3`, `V6.2.1`, `V6.2.2`, `V8.2.1`, `V11.1.4`, `V12.6.1`, `V14.2.1`, `V14.4.1`, `V14.4.5`, `V14.5.1`, `V14.5.3`) are **explicitly banned** from `owasp_asvs_5` fields and asserted absent by both `bench/src/bin/rfc_conformance.rs` unit tests and `bench/verify/run_security_verify.sh --self-test`.
+Legacy OWASP ASVS 4.0.3 identifiers (which used pre-5.0 section numbering) are **explicitly banned** from `owasp_asvs_5` fields and asserted absent by both `bench/src/bin/rfc_conformance.rs` unit tests and `bench/verify/run_security_verify.sh --self-test`.
 
 | OWASP ASVS 5.0 ID | Control Domain & Scope in `mustafa-phd/mh` | Primary Code & Gate Traceability |
 |---|---|---|
@@ -60,7 +60,7 @@ Legacy OWASP ASVS 4.0.3 identifiers (`V5.1.1`, `V5.1.3`, `V6.2.1`, `V6.2.2`, `V8
 1. **5-Document Standards Suite Gate**: Verifies all 5 required files under `ref/standards/` exist and are non-empty (`README.md`, `certifications-and-security.md`, `compliance-traceability.md`, `perf-and-simd-tech.md`, `test-suites-and-corpora.md`), mirrored in `scripts/_compliance_common.sh` (`mh_check_standards_docs`).
 2. **Path, Symbol & Test-Target Resolution**: Verifies every backticked source/test/fuzz/bench/script/verification/ref path, brace-expanded path, `::symbol` reference, and `cargo test -p <crate> --test <target>` citation across all `ref/standards/*.md` files resolves on disk.
 3. **Official Corpora Synchronization (`fetch_official_corpora.sh` <-> `rfc_conformance.rs`)**: Extracts all 12 pinned fetches from `bench/verify/fetch_official_corpora.sh` (expanding `wpt-cookies-cors` into `wpt-cookies` + `wpt-cors` -> 13 synchronized suites) and verifies 1:1 parity with `run_official_corpora` in `bench/src/bin/rfc_conformance.rs`.
-4. **Formal Proof & Citation Sweep**: Verifies all 18 Stage 2 Rattle crates, 0 proof shortcuts/holes, valid AnTT contract syntax, 100% live Rust symbol citations across `verification/`, and all 89 Kani harnesses across `bench/src/kani_proofs.rs` and `marbhttp-header/src/kani_proofs.rs`.
+4. **Formal Proof & Citation Sweep**: Verifies all 18 Stage 2 Rattle crates, 0 proof shortcuts/holes, valid AnTT contract syntax, 100% live Rust symbol citations across `verification/`, and all 96 Kani harnesses across `bench/src/kani_proofs.rs` and `marbhttp-header/src/kani_proofs.rs`.
 
 ---
 

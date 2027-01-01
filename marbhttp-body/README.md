@@ -3,22 +3,26 @@
 Body decoder and encoder for `marbhttp-header`. Zero external runtime
 dependencies (depends only on `marbhttp-header-secure`), MSRV 1.89,
 `#![forbid(unsafe_code)]`, and `#![no_std]` compatible (Cargo features:
-`default = ["std"]`, `alloc`, `std`; the core `no_std` decoders, encoders,
+`default = ["std", "deflate", "brotli", "zstd"]`, `alloc`,
+`deflate = ["alloc"]`, `brotli = ["alloc"]`, `zstd = ["alloc"]`,
+`std = ["alloc", "marbhttp-header-secure/std", "deflate", "brotli", "zstd"]`;
+the core `no_std` decoders, encoders,
 and `Body` trait combinators (including `RangeBody` / `RangeChunk` for RFC 9110
 `206 Partial Content` and `parse_dcb_header` / `parse_dcz_header` for RFC 9842)
 are allocation-free; `alloc` enables `BoxBody`,
 `LocalBoxBody`, `SyncBoxBody`, `ReplayBody`, `Collect`, `CollectedBody`, `collect_body_bounded`,
 `collect_multipart_bounded_with_rules`, `MultipartConstraints`, `MultipartBodyBuilder`,
-`MultipartBody`, `BodySse`, `SseBody`, `SseBodyItem`, `BoundedVecSink`, streaming compression codecs (`DeflateDecoder`,
-`ZlibDecoder`, `GzipDecoder`, `ZstdDecoder`, `BrotliDecoder`, `DeflateEncoder`,
-`ZlibEncoder`, `GzipEncoder`, `ZstdEncoder`, `BrotliEncoder`, `GzipHeader`,
-`GzipHeaderBuilder`, `ContentEncoding`, `ContentEncodingDecoder`,
-`ContentEncodingEncoder`, `CompressionLevel`, `CodecBody`), and streaming
-event/form decoders; `std` enables
-`BodyReader`, `BodyWriter`, `BodyStreamReader`, `ReadBody`, `Channel`, `Sender`,
-`CodecReader`, `CodecWriter`, `MultipartReader`, `MultipartWriter`,
-`RandomBoundaryEncoder`, `FormReader`, `FormWriter`, `SseReader`, `SseWriter`,
-`NdjsonReader`, and `NdjsonWriter`).
+`MultipartBody`, `BodySse`, `SseBody`, `SseBodyItem`, `BoundedVecSink`,
+`ContentEncoding`, `ContentEncodingDecoder`, `ContentEncodingEncoder`,
+`CompressionLevel`, `CodecBody`, and streaming event/form decoders; individual
+codec features gate `deflate` (`DeflateDecoder`/`ZlibDecoder`/`GzipDecoder`,
+`DeflateEncoder`/`ZlibEncoder`/`GzipEncoder`, `GzipHeader`/`GzipHeaderBuilder`),
+`brotli` (`BrotliDecoder`/`BrotliEncoder`, RFC 9842 `DcbDecoder`/`DcbEncoder`),
+and `zstd` (`ZstdDecoder`/`ZstdEncoder`, RFC 9842 `DczDecoder`/`DczEncoder`);
+`std` enables `BodyReader`, `BodyWriter`, `BodyStreamReader`, `ReadBody`,
+`Channel`, `Sender`, `CodecReader`, lazy stack-staged `CodecWriter`,
+`MultipartReader`, `MultipartWriter`, `RandomBoundaryEncoder`, `FormReader`,
+`FormWriter`, `SseReader`, `SseWriter`, `NdjsonReader`, and `NdjsonWriter`).
 
 ## Quickstart
 
@@ -159,8 +163,9 @@ yields).
     (`byterange_bytes`, `byterange_stream`) with exact `SizeHint` when part sizes are known.
   - `std`-gated `MultipartReader` (`std::io::Read` streaming part reader),
     `MultipartWriter` / `MultipartPartWriter` (`MultipartWriteError`) for
-    streaming `std::io::Write` multipart encoding, and `RandomBoundaryEncoder`
-    for CSPRNG-generated multipart boundaries.
+    streaming `std::io::Write` multipart encoding with `IoSlice` vectored writes
+    (`write_body_vectored`, `write_body_with_prefix_vectored`), and
+    `RandomBoundaryEncoder` for CSPRNG-generated multipart boundaries.
   - Helpers for boundary validation, `Content-Disposition` parsing, and
     `multipart/byteranges` length calculation: `validate_boundary`,
     `extract_multipart_boundary`, `parse_content_disposition` (`ContentDisposition`),
@@ -172,26 +177,27 @@ yields).
     `BoundedDecoder`, `DEFAULT_MAX_ENCODING_DEPTH` (`4`),
     `DEFAULT_MAX_ZSTD_WINDOW_BYTES` (`8` MiB), `DEFAULT_MAX_BROTLI_WINDOW_BYTES`
     (`16` MiB), `crc32_update`, and `adler32_update`.
-  - `alloc`-gated zero-dependency streaming decoders & encoders:
-    - RFC 1951 / 1950 / 1952: `DeflateDecoder`, `ZlibDecoder`, `GzipDecoder`,
+  - Feature-gated (`deflate`, `brotli`, `zstd`, each implying `alloc`) zero-dependency streaming decoders & encoders:
+    - RFC 1951 / 1950 / 1952 (`feature = "deflate"`): `DeflateDecoder`, `ZlibDecoder`, `GzipDecoder`,
       `DeflateEncoder`, `ZlibEncoder`, `GzipEncoder`, and `CompressionLevel`.
-    - RFC 1952 gzip header metadata: `GzipHeader` & `GzipHeaderBuilder`
+    - RFC 1952 gzip header metadata (`feature = "deflate"`): `GzipHeader` & `GzipHeaderBuilder`
       (`mtime`, `os`, `extra`, `filename`, `comment`, `xfl`, `fhcrc`),
       `GzipDecoder::header()` / `with_max_header_bytes`, and
       `GzipEncoder::with_header` / `try_with_header`.
-    - RFC 8878 Zstandard: `ZstdDecoder` (`with_max_window_bytes`, default
-      `8` MiB) and `ZstdEncoder` (`with_level`, `with_checksum`,
-      `with_content_size`).
-    - RFC 7932 Brotli: `BrotliDecoder` (`with_max_window_bytes`, default
-      `16` MiB) and `BrotliEncoder` (`with_level`).
-    - Stacked `Content-Encoding` dispatch: `parse_content_encoding`,
+    - RFC 8878 Zstandard & RFC 9842 `dcz` (`feature = "zstd"`): `ZstdDecoder` (`with_max_window_bytes`, default
+      `8` MiB), `ZstdEncoder` (`with_level`, `with_checksum`, `with_content_size`),
+      `DczDecoder`, and `DczEncoder`.
+    - RFC 7932 Brotli & RFC 9842 `dcb` (`feature = "brotli"`): `BrotliDecoder` (`with_max_window_bytes`, default
+      `16` MiB), `BrotliEncoder` (`with_level`), `DcbDecoder`, and `DcbEncoder`.
+    - Stacked `Content-Encoding` dispatch (`feature = "alloc"`): `parse_content_encoding`,
       `ContentEncodingDecoder` (enforcing `DEFAULT_MAX_ENCODING_DEPTH`),
       `ContentEncodingEncoder`, and streaming `Body` adapter `CodecBody`
       (`from_content_encoding`, `from_content_encoding_with_max_depth`,
       `encode`, `encode_with_level`).
   - `std`-gated `CodecReader` (`std::io::Read`, with `encode` /
-    `encode_with_level`) and `CodecWriter` (`std::io::Write`, with
-    `from_encoding` / `from_encoding_with_level`).
+    `encode_with_level`) and lazy stack-staged `CodecWriter` (`std::io::Write`,
+    with `from_encoding` / `from_encoding_with_level`, deferring heap staging
+    allocation until first write/finish).
 - **Streaming content transcoding (`transcode` module, `alloc`/`std`)**:
   - `AcceptEncoding`, `TranscodePolicy`, `ContentTranscoder`, and `TranscodeBody`
     for RFC 9110 / RFC 9842 negotiated streaming transcoding across identity,
@@ -204,11 +210,13 @@ yields).
 - **Streaming `sse` (`text/event-stream`) codec** (`sse` module, re-exported at crate root):
   - Zero-copy `no_std` WHATWG HTML §9.2 pull decoder (`SseDecoder`, `SseConfig`,
     `SseStep`, `SseError`), injection-safe encoder (`SseEncoder`),
-    `alloc` `SseStreamDecoder`, and `std` `SseReader` (`SseReadError`) / `SseWriter` (`SseWriteError`).
+    `alloc` `SseStreamDecoder`, and `std` `SseReader` (`SseReadError`) / `SseWriter`
+    (`SseWriteError`, with `write_event_vectored` `IoSlice` writes).
 - **Streaming `ndjson` (`application/x-ndjson` & RFC 7464 `application/json-seq`) codec** (`ndjson` module, re-exported at crate root):
   - Zero-copy, stack-allocated `no_std` pull decoder (`NdjsonDecoder`, `NdjsonConfig`,
     `NdjsonFormat`, `NdjsonStep`, `NdjsonError`), delimiter-safe encoder (`NdjsonEncoder`,
-    `NdjsonStreamEncoder`), and `std` `NdjsonReader` (`NdjsonReadError`) / `NdjsonWriter` (`NdjsonWriteError`).
+    `NdjsonStreamEncoder`), and `std` `NdjsonReader` (`NdjsonReadError`) / `NdjsonWriter`
+    (`NdjsonWriteError`, with `IoSlice` vectored `write_record` and `write_records_vectored`).
 - **`std::io` adapters & bounded `alloc` collection** (`io` module under `feature = "std"`, `CollectedBody` under `feature = "alloc"`):
   - `BodyReader<R, P, BUF>` (`std::io::Read` + `BufRead` with pipelined-byte preservation,
     `drain`, `trailers`/`take_trailers`, and `into_parts`) and `BodyWriter<W, P>`
