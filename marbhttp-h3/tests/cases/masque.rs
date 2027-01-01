@@ -663,6 +663,12 @@ fn masque_proxy_status_codec_and_error_mapping() {
     assert_eq!(encode_proxy_status(&[], &mut Vec::new()), Err(H3Error::InvalidHeaderValue));
     assert_eq!(encode_proxy_status_entry(&ProxyStatusEntry::new("p").with_received_status(99), &mut Vec::new()), Err(H3Error::InvalidHeaderValue));
 
+    // 5a. Enforce MAX_PROXY_STATUS_ENTRIES cap (RFC 9209 hop-count DoS bound).
+    let at_cap = alloc::vec!["p"; MAX_PROXY_STATUS_ENTRIES].join(", ");
+    assert_eq!(parse_proxy_status(at_cap.as_bytes()).unwrap().len(), MAX_PROXY_STATUS_ENTRIES);
+    let over_cap = alloc::vec!["p"; MAX_PROXY_STATUS_ENTRIES + 1].join(", ");
+    assert_eq!(parse_proxy_status(over_cap.as_bytes()), Err(H3Error::InvalidHeaderValue));
+
     // 5b. Empty next-protocol, >48B heap Base64 next-protocol, invalid ProxyId::Token, control bytes, and default 502 when error == None.
     let empty_np = ProxyStatusEntry::new("empty-np").with_next_protocol(b"".as_slice());
     let mut empty_np_buf = Vec::new();

@@ -1681,3 +1681,107 @@ async fn quinn_wt_concurrent_flow_control_driver_wakeup_ordering() {
     let _ = c_cap_pump.await;
     pair.close_and_join().await;
 }
+
+#[tokio::test]
+async fn quinn_async_wt_close_resets_and_stops_active_children_with_session_gone() {
+    use marbhttp_h3::{webtransport_request_headers, webtransport_response_headers, QuinnH3Capsule};
+    let wt_cfg = H3Config::new()
+        .with_enable_connect_protocol(true)
+        .with_enable_h3_datagram(true)
+        .with_enable_webtransport(true)
+        .with_webtransport_max_sessions(4)
+        .with_wt_enabled(true)
+        .with_wt_initial_max_data(4096)
+        .with_wt_initial_max_streams_uni(4)
+        .with_wt_initial_max_streams_bidi(4);
+    let pair = QuinnH3Pair::established(wt_cfg, wt_cfg, true).await;
+    let client = pair.client.clone();
+    let server = pair.server.clone();
+
+    let srv_handle = tokio::spawn(async move {
+        let mut sess = server.accept_request_stream().await.unwrap();
+        assert!(matches!(sess.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::RequestHeaders(_)));
+        sess.send_response(&webtransport_response_headers(), false).await.unwrap();
+
+        let mut s_bidi = tokio::time::timeout(Duration::from_secs(5), server.accept_webtransport_bidi()).await.unwrap().unwrap();
+        let mut s_uni = tokio::time::timeout(Duration::from_secs(5), server.accept_webtransport_uni()).await.unwrap().unwrap().unwrap();
+
+        let mut buf = [0u8; 32];
+        let n = s_bidi.read(&mut buf).await.unwrap().unwrap();
+        assert_eq!(&buf[..n], b"ping");
+        let n2 = s_uni.read(&mut buf).await.unwrap().unwrap();
+        assert_eq!(&buf[..n2], b"uni-ping");
+
+        // Close the WebTransport session from the server side while child streams are still open.
+        sess.close_webtransport_session(0, b"closing").await.unwrap();
+
+        // Keep child handles alive briefly so the client observes WT_SESSION_GONE.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(s_bidi);
+        drop(s_uni);
+    });
+
+    let mut c_sess = client.open_request_stream().await.unwrap();
+    let sid = c_sess.stream_id();
+    c_sess.send_request(&webtransport_request_headers(b"wt.example", b"/teardown"), false).await.unwrap();
+    assert!(matches!(c_sess.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::ResponseHeaders(r) if r.status == 200));
+
+    let mut c_bidi = client.open_webtransport_bidi(sid).await.unwrap();
+    c_bidi.write(b"ping").await.unwrap();
+    let mut c_uni = client.open_webtransport_uni(sid).await.unwrap();
+    c_uni.write(b"uni-ping").await.unwrap();
+
+    // Expect peer reset on c_bidi read with WT_SESSION_GONE (0x170d7b68).
+    let mut buf = [0u8; 32];
+    let bidi_err = tokio::time::timeout(Duration::from_secs(5), c_bidi.read(&mut buf)).await.unwrap().unwrap_err();
+    assert!(matches!(bidi_err, QuinnH3Error::Read(quinn::ReadError::Reset(code)) if code.into_inner() == marbhttp_h3::WT_SESSION_GONE), "expected WT_SESSION_GONE reset on WT bidi child, got {bidi_err:?}");
+    // Reading capsules on the session stream receives CLOSE_WEBTRANSPORT_SESSION and also cleans up local children.
+    let caps = tokio::time::timeout(Duration::from_secs(5), c_sess.recv_capsules()).await.unwrap().unwrap().unwrap();
+    assert!(caps.iter().any(|c| matches!(c, QuinnH3Capsule::CloseWebTransportSession { error_code: 0, .. })));
+
+    srv_handle.await.unwrap();
+    pair.close_and_join().await;
+}
+
+#[tokio::test]
+async fn quinn_async_direct_accept_when_wt_disabled() {
+    let cfg = H3Config::new();
+    assert!(!cfg.enable_webtransport);
+    let pair = QuinnH3Pair::established(cfg, cfg, true).await;
+    let client = pair.client.clone();
+    let server = pair.server.clone();
+
+    let srv_handle = tokio::spawn(async move {
+        for expected in [b"small-body".as_slice(), b"bytes-payload-hello".as_slice()] {
+            let mut stream = server.accept_request_stream().await.unwrap();
+            assert!(matches!(stream.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::RequestHeaders(_)));
+            let mut got = Vec::new();
+            while let Some(frame) = stream.recv_frame().await.unwrap() {
+                if let QuinnH3StreamFrame::Data { data, fin } = frame {
+                    got.extend_from_slice(&data);
+                    if fin {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(got, expected);
+            stream.send_response(&[(b":status", b"200")], false).await.unwrap();
+            stream.send_data_bytes(bytes::Bytes::from_static(b"ok-bytes"), true).await.unwrap();
+        }
+    });
+
+    let mut s1 = client.open_request_stream().await.unwrap();
+    s1.send_request(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"direct.example"), (b":path", b"/1")], false).await.unwrap();
+    s1.send_data(b"small-body", true).await.unwrap();
+    assert!(matches!(s1.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::ResponseHeaders(r) if r.status == 200));
+    assert!(matches!(s1.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::Data { data, .. } if data == b"ok-bytes"));
+
+    let mut s2 = client.open_request_stream().await.unwrap();
+    s2.send_request(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"direct.example"), (b":path", b"/2")], false).await.unwrap();
+    s2.send_data_bytes(bytes::Bytes::from_static(b"bytes-payload-hello"), true).await.unwrap();
+    assert!(matches!(s2.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::ResponseHeaders(r) if r.status == 200));
+    assert!(matches!(s2.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::Data { data, .. } if data == b"ok-bytes"));
+
+    srv_handle.await.unwrap();
+    pair.close_and_join().await;
+}

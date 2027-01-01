@@ -858,6 +858,7 @@ pub enum QuicGsoPushOutcome {
 pub struct QuicGsoBatcher {
     buf: alloc::vec::Vec<u8>,
     segment_size: usize,
+    leading_partial: usize,
     max_segments: usize,
     packet_count: usize,
     has_short_tail: bool,
@@ -880,7 +881,16 @@ impl QuicGsoBatcher {
     #[inline]
     pub fn with_capacity(max_segments: usize, segment_hint: usize) -> Self {
         let max_segments = max_segments.max(1);
-        Self { buf: alloc::vec::Vec::with_capacity(max_segments.saturating_mul(segment_hint)), segment_size: 0, max_segments, packet_count: 0, has_short_tail: false, level: EncryptionLevel::OneRtt, key_phase: false }
+        Self {
+            buf: alloc::vec::Vec::with_capacity(max_segments.saturating_mul(segment_hint)),
+            segment_size: 0,
+            leading_partial: 0,
+            max_segments,
+            packet_count: 0,
+            has_short_tail: false,
+            level: EncryptionLevel::OneRtt,
+            key_phase: false,
+        }
     }
     quic_getters!(@fn
         "Returns `true` if no packets are currently queued." is_empty -> bool = |s| s.packet_count == 0;
@@ -888,7 +898,7 @@ impl QuicGsoBatcher {
     );
     quic_getters!(@const
         "Returns the number of packets currently queued in this batch." packet_count -> usize = |s| s.packet_count;
-        "Returns the active UDP GSO segment size in bytes, or `0` when empty." segment_size -> usize = |s| s.segment_size;
+        "Returns the active UDP GSO segment size in bytes (or the leading partial-segment remainder length after an unaligned partial send), or `0` when empty." segment_size -> usize = |s| if s.leading_partial > 0 { s.leading_partial } else { s.segment_size };
         "Returns the maximum number of segments permitted per batch." max_segments -> usize = |s| s.max_segments;
     );
     #[doc = "Updates the maximum number of segments permitted per batch (clamped to at least 1)."]
@@ -901,14 +911,32 @@ impl QuicGsoBatcher {
     pub fn clear(&mut self) {
         self.buf.clear();
         self.segment_size = 0;
+        self.leading_partial = 0;
         self.packet_count = 0;
         self.has_short_tail = false;
     }
-    #[doc = "Returns the currently queued GSO batch without clearing it."]
+    #[inline]
+    fn recompute_aligned_tail(&mut self) {
+        let rem = self.buf.len();
+        if rem == 0 {
+            self.clear();
+        } else if rem <= self.segment_size {
+            self.segment_size = rem;
+            self.packet_count = 1;
+            self.has_short_tail = false;
+        } else {
+            self.packet_count = rem.div_ceil(self.segment_size);
+            self.has_short_tail = !rem.is_multiple_of(self.segment_size);
+        }
+    }
+    #[doc = "Returns the currently queued GSO batch without clearing it. After an unaligned partial send, returns only the leading partial-segment remainder as a single segment so adjacent packet boundaries are never spliced."]
     #[inline]
     pub fn peek(&self) -> Option<QuicGsoSegment<'_>> {
         if self.packet_count == 0 {
             return None;
+        }
+        if self.leading_partial > 0 {
+            return Some(QuicGsoSegment { data: &self.buf[..self.leading_partial], segment_size: self.leading_partial, packet_count: 1, level: self.level, key_phase: self.key_phase });
         }
         Some(QuicGsoSegment { data: &self.buf, segment_size: self.segment_size, packet_count: self.packet_count, level: self.level, key_phase: self.key_phase })
     }
@@ -931,6 +959,7 @@ impl QuicGsoBatcher {
         }
         if self.packet_count == 0 {
             self.segment_size = packet.len();
+            self.leading_partial = 0;
             self.level = level;
             self.key_phase = kp;
             self.has_short_tail = false;
@@ -939,7 +968,13 @@ impl QuicGsoBatcher {
             return Ok(QuicGsoPushOutcome::Queued);
         }
         let same_epoch = same_gso_epoch(self.level, self.key_phase, level, kp);
-        if self.packet_count >= self.max_segments || self.has_short_tail || !same_epoch || packet.len() > self.segment_size || self.buf.len().saturating_add(packet.len()) > MAX_GSO_PAYLOAD_BYTES {
+        if self.leading_partial > 0
+            || self.packet_count >= self.max_segments
+            || self.has_short_tail
+            || !same_epoch
+            || packet.len() > self.segment_size
+            || self.buf.len().saturating_add(packet.len()) > MAX_GSO_PAYLOAD_BYTES
+        {
             return Ok(QuicGsoPushOutcome::FlushRequired);
         }
         self.buf.extend_from_slice(packet);
@@ -947,7 +982,7 @@ impl QuicGsoBatcher {
         self.has_short_tail = packet.len() < self.segment_size;
         Ok(QuicGsoPushOutcome::Queued)
     }
-    #[doc = "Flushes the queued GSO batch through `send_batch`, charging anti-amplification budget only for bytes actually transmitted and retaining unsent packets on zero or partial sends."]
+    #[doc = "Flushes the queued GSO batch through `send_batch`, charging anti-amplification budget only for bytes actually transmitted and preserving exact packet boundaries on zero, aligned-partial, or unaligned-partial sends.\n\nIf `send_batch` returns `0 < sent < seg.data.len()` where `sent` is not a multiple of `segment_size`, the unsent remainder of that partially transmitted packet is isolated as a standalone leading segment on the next [`Self::peek`] / drain call before resuming the remaining intact packets at their original `segment_size`."]
     pub fn drain_bytes_with<F>(&mut self, lifecycle: Option<&mut QuicLifecycle>, send_batch: F) -> Result<usize, H3Error>
     where
         F: FnOnce(QuicGsoSegment<'_>) -> Result<usize, H3Error>,
@@ -967,23 +1002,38 @@ impl QuicGsoBatcher {
         if let Some(lc) = lifecycle {
             lc.record_gso_batch_sent(sent)?;
         }
-        if sent >= bytes {
+        if self.leading_partial > 0 {
+            self.buf.drain(..sent);
+            self.leading_partial -= sent;
+            if self.leading_partial == 0 {
+                self.recompute_aligned_tail();
+            }
+        } else if sent >= bytes {
             self.clear();
         } else {
+            let offset_in_seg = sent % self.segment_size;
             self.buf.drain(..sent);
-            let rem = self.buf.len();
-            if rem <= self.segment_size {
-                self.segment_size = rem;
-                self.packet_count = 1;
-                self.has_short_tail = false;
+            if offset_in_seg == 0 {
+                self.recompute_aligned_tail();
             } else {
-                self.packet_count = rem.div_ceil(self.segment_size);
-                self.has_short_tail = !rem.is_multiple_of(self.segment_size);
+                let rem = self.buf.len();
+                let lead = (self.segment_size - offset_in_seg).min(rem);
+                if lead == rem {
+                    self.segment_size = rem;
+                    self.leading_partial = 0;
+                    self.packet_count = 1;
+                    self.has_short_tail = false;
+                } else {
+                    self.leading_partial = lead;
+                    let tail = rem - lead;
+                    self.packet_count = 1 + tail.div_ceil(self.segment_size);
+                    self.has_short_tail = !tail.is_multiple_of(self.segment_size);
+                }
             }
         }
         Ok(sent)
     }
-    #[doc = "Flushes the queued GSO batch through `send_batch`, enforcing RFC 9000 §8.1 anti-amplification limits on optional `lifecycle` before invoking `send_batch` and clearing the batch on success."]
+    #[doc = "Flushes the queued GSO batch through `send_batch`, enforcing RFC 9000 §8.1 anti-amplification limits on optional `lifecycle` before invoking `send_batch` and advancing past the transmitted segment(s) on success."]
     pub fn drain_with<R, F>(&mut self, lifecycle: Option<&mut QuicLifecycle>, send_batch: F) -> Result<Option<R>, H3Error>
     where
         F: FnOnce(QuicGsoSegment<'_>) -> Result<R, H3Error>,
@@ -1000,7 +1050,13 @@ impl QuicGsoBatcher {
         if let Some(lc) = lifecycle {
             lc.record_gso_batch_sent(bytes)?;
         }
-        self.clear();
+        if self.leading_partial > 0 {
+            self.buf.drain(..bytes);
+            self.leading_partial = 0;
+            self.recompute_aligned_tail();
+        } else {
+            self.clear();
+        }
         Ok(Some(out))
     }
 }

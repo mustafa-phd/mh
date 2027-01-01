@@ -1258,16 +1258,12 @@ pub struct ProxyStatusEntry<'a> {
     pub rcode: Option<Cow<'a, str>>,
 }
 
+/// Maximum number of `Proxy-Status` hops accepted by [`parse_proxy_status`] (RFC 9209).
+pub const MAX_PROXY_STATUS_ENTRIES: usize = 64;
+
 #[inline]
 fn is_sfv_token_str(s: &str) -> bool {
-    let b = s.as_bytes();
-    let Some(&first) = b.first() else {
-        return false;
-    };
-    if !(first.is_ascii_alphabetic() || first == b'*') {
-        return false;
-    }
-    b[1..].iter().all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~' | b':' | b'/'))
+    matches!(sfv::parse_item(s.as_bytes()), Ok(item) if matches!(item.bare, BareItem::Token(t) if t.len() == s.len()) && item.params.is_empty())
 }
 
 macro_rules! proxy_status_setters {
@@ -1426,6 +1422,7 @@ fn decode_sfv_token_or_string(item: BareItem<'_>) -> Result<(bool, Cow<'_, str>)
 pub fn parse_proxy_status(header_value: &[u8]) -> Result<Vec<ProxyStatusEntry<'_>>, H3Error> {
     let mut entries = Vec::new();
     for member in sfv::parse_list(header_value) {
+        bail_if!(entries.len() >= MAX_PROXY_STATUS_ENTRIES, H3Error::InvalidHeaderValue);
         let member = member.map_err(map_proxy_status_sfv_err)?;
         let ListMember::Item(item) = member else {
             return Err(H3Error::InvalidHeaderValue);
