@@ -553,16 +553,6 @@ fn parse_vary_header_masked<'a>(val: &'a [u8], fields: &mut [&'a [u8]], count: &
     saw_any
 }
 
-/// Updates O(1) length and first-byte bitmasks with a non-empty `Vary` field name.
-#[cfg(feature = "alloc")]
-#[inline(always)]
-fn add_vary_mask(field: &[u8], len_mask: &mut u64, first_mask: &mut u32) {
-    if !field.is_empty() {
-        *len_mask |= 1u64 << field.len().min(63);
-        *first_mask |= 1u32 << (field[0] & 31);
-    }
-}
-
 /// Fast single-token check for the common `Vary: Accept-Encoding` / `Vary: *` case.
 ///
 /// Returns:
@@ -646,17 +636,6 @@ fn lookup_vary_slot<'a>(slots: &[u8; VARY_SLOT_MAP_LEN], name: &[u8], mut field_
     }
 }
 
-/// Computes O(1) length and first-byte bitmasks over Vary field names for fast header rejection.
-#[cfg(feature = "alloc")]
-#[inline(always)]
-fn vary_masks(fields: &[&[u8]]) -> (u64, u32) {
-    let (mut len_mask, mut first_mask) = (0u64, 0u32);
-    for &field in fields {
-        add_vary_mask(field, &mut len_mask, &mut first_mask);
-    }
-    (len_mask, first_mask)
-}
-
 /// Looks up `name` in the `Vary` field set using O(1) length/first-byte filters and an optional slot map.
 #[inline(always)]
 fn match_vary_field_slot<'a>(name: &[u8], vary_count: usize, len_mask: u64, first_mask: u32, slot_map: Option<&[u8; VARY_SLOT_MAP_LEN]>, mut field_at: impl FnMut(usize) -> &'a [u8]) -> Option<usize> {
@@ -671,28 +650,19 @@ fn match_vary_field_slot<'a>(name: &[u8], vary_count: usize, len_mask: u64, firs
 }
 
 /// Indexes `headers` in a single pass against `fields`, recording the first matching header index
-/// (`u32::MAX` if absent) and a bitmask of fields with multiple matches.
-#[inline]
-fn index_vary_headers(fields: &[&[u8]], len_mask: u64, first_mask: u32, slot_map: Option<&[u8; VARY_SLOT_MAP_LEN]>, headers: &[(&[u8], &[u8])], first_idx: &mut [u32; MAX_VARY_FIELDS]) -> u16 {
-    let mut multi_mask = 0u16;
-    for (hdr_i, &(name, _)) in headers.iter().enumerate() {
-        if let Some(k) = match_vary_field_slot(name, fields.len(), len_mask, first_mask, slot_map, |i| fields[i]) {
-            record_vary_hit(first_idx, &mut multi_mask, k, hdr_i);
-        }
-    }
-    multi_mask
-}
-#[cfg(feature = "alloc")]
-#[inline]
-fn index_vary_headers_masked(
-    fields: &[&[u8]], len_mask: u64, first_mask: u32, slot_map: Option<&[u8; VARY_SLOT_MAP_LEN]>, headers: &[(&[u8], &[u8])], first_idx: &mut [u32; MAX_VARY_FIELDS], match_masks: &mut [u64; MAX_VARY_FIELDS],
+/// (`u32::MAX` if absent), optional per-field match bitmasks, and a bitmask of fields with multiple matches.
+#[inline(always)]
+fn index_vary_headers(
+    fields: &[&[u8]], len_mask: u64, first_mask: u32, slot_map: Option<&[u8; VARY_SLOT_MAP_LEN]>, headers: &[(&[u8], &[u8])], first_idx: &mut [u32; MAX_VARY_FIELDS], mut match_masks: Option<&mut [u64; MAX_VARY_FIELDS]>,
 ) -> u16 {
     let mut multi_mask = 0u16;
     for (hdr_i, &(name, _)) in headers.iter().enumerate() {
         if let Some(k) = match_vary_field_slot(name, fields.len(), len_mask, first_mask, slot_map, |i| fields[i]) {
             record_vary_hit(first_idx, &mut multi_mask, k, hdr_i);
-            if hdr_i < 64 {
-                match_masks[k] |= 1u64 << hdr_i;
+            if let Some(masks) = match_masks.as_deref_mut()
+                && hdr_i < 64
+            {
+                masks[k] |= 1u64 << hdr_i;
             }
         }
     }
@@ -773,9 +743,9 @@ pub fn vary_matches(vary_headers: &[&[u8]], stored_req_headers: &[(&[u8], &[u8])
     let fields = &seen[..seen_len];
     let slot_map = (seen_len > 4).then(|| build_vary_slot_map(fields));
     let mut stored_first = [u32::MAX; MAX_VARY_FIELDS];
-    let stored_multi = index_vary_headers(fields, len_mask, first_mask, slot_map.as_ref(), stored_req_headers, &mut stored_first);
+    let stored_multi = index_vary_headers(fields, len_mask, first_mask, slot_map.as_ref(), stored_req_headers, &mut stored_first, None);
     let mut inc_first = [u32::MAX; MAX_VARY_FIELDS];
-    let inc_multi = index_vary_headers(fields, len_mask, first_mask, slot_map.as_ref(), incoming_req_headers, &mut inc_first);
+    let inc_multi = index_vary_headers(fields, len_mask, first_mask, slot_map.as_ref(), incoming_req_headers, &mut inc_first, None);
 
     for (k, &field) in fields.iter().enumerate() {
         let bit = 1u16 << k;
@@ -986,20 +956,20 @@ fn scan_response_headers<'a>(headers: &'a [(&'a [u8], &'a [u8])]) -> ScannedResp
     out
 }
 
-/// Collects deduplicated `Vary` field names into `fields`, returning `(count, vary_any)`.
+/// Collects deduplicated `Vary` field names into `fields`, returning `(count, vary_any, len_mask, first_mask)`.
 #[inline]
-fn collect_vary_fields<'a>(first_vary: Option<&'a [u8]>, multi_vary: bool, resp_headers: &'a [(&'a [u8], &'a [u8])], fields: &mut [&'a [u8]; MAX_VARY_FIELDS]) -> (usize, bool) {
+fn collect_vary_fields<'a>(first_vary: Option<&'a [u8]>, multi_vary: bool, resp_headers: &'a [(&'a [u8], &'a [u8])], fields: &mut [&'a [u8]; MAX_VARY_FIELDS]) -> (usize, bool, u64, u32) {
     let (mut count, mut len_mask, mut first_mask) = (0usize, 0u64, 0u32);
     if !multi_vary {
         let any = first_vary.is_some_and(|val| !parse_vary_header_masked(val, fields, &mut count, &mut len_mask, &mut first_mask));
-        return (count, any);
+        return (count, any, len_mask, first_mask);
     }
     for &(name, val) in resp_headers {
         if classify_known_header(name) == Some(KnownHeader::Vary) && !parse_vary_header_masked(val, fields, &mut count, &mut len_mask, &mut first_mask) {
-            return (count, true);
+            return (count, true, len_mask, first_mask);
         }
     }
-    (count, false)
+    (count, false, len_mask, first_mask)
 }
 
 #[inline(never)]
@@ -1443,17 +1413,17 @@ fn validated_etag_weak_eq(a: &[u8], b: &[u8]) -> bool {
 #[cfg(feature = "alloc")]
 enum VarySource<'a> {
     None,
-    FromHeaders { fields: &'a [&'a [u8]], req_headers: &'a [(&'a [u8], &'a [u8])] },
-    CopyExisting { count: usize, old_buf: &'a [u8] },
+    FromHeaders { fields: &'a [&'a [u8]], req_headers: &'a [(&'a [u8], &'a [u8])], len_mask: u64, first_mask: u32 },
+    CopyExisting { count: usize, old_buf: &'a [u8], len_mask: u64, first_mask: u32 },
 }
 
 #[cfg(feature = "alloc")]
 fn pack_policy_arena(meta: CachePolicyMeta, method_bytes: &[u8], uri_bytes: &[u8], host_bytes: Option<&[u8]>, etag_bytes: Option<&[u8]>, vary_src: VarySource<'_>) -> Option<CachePolicy> {
     let cap = meta.options.max_stored_bytes;
-    let vary_count = match vary_src {
-        VarySource::None => 0,
-        VarySource::FromHeaders { fields, .. } => fields.len(),
-        VarySource::CopyExisting { count, .. } => count,
+    let (vary_count, vary_len_mask, vary_first_mask) = match vary_src {
+        VarySource::None => (0, 0, 0),
+        VarySource::FromHeaders { fields, len_mask, first_mask, .. } => (fields.len(), len_mask, first_mask),
+        VarySource::CopyExisting { count, len_mask, first_mask, .. } => (count, len_mask, first_mask),
     };
     let has_slot_map = vary_count > 4;
     let vary_meta_bytes = vary_count * VARY_ENTRY_BYTES + if has_slot_map { VARY_SLOT_MAP_LEN } else { 0 };
@@ -1473,19 +1443,14 @@ fn pack_policy_arena(meta: CachePolicyMeta, method_bytes: &[u8], uri_bytes: &[u8
     let mut slot_map_buf = [0u8; VARY_SLOT_MAP_LEN];
     let cap_hint = match vary_src {
         VarySource::None => base_total,
-        VarySource::FromHeaders { fields, req_headers } => {
-            let (len_mask, first_mask) = vary_masks(fields);
+        VarySource::FromHeaders { fields, req_headers, .. } => {
             let sm = if has_slot_map {
                 slot_map_buf = build_vary_slot_map(fields);
                 Some(&slot_map_buf)
             } else {
                 None
             };
-            multi_mask = if req_headers.len() <= 64 {
-                index_vary_headers_masked(fields, len_mask, first_mask, sm, req_headers, &mut first_idx, &mut match_masks)
-            } else {
-                index_vary_headers(fields, len_mask, first_mask, sm, req_headers, &mut first_idx)
-            };
+            multi_mask = index_vary_headers(fields, vary_len_mask, vary_first_mask, sm, req_headers, &mut first_idx, (req_headers.len() <= 64).then_some(&mut match_masks));
             let mut est = base_total;
             for (k, &field) in fields.iter().enumerate() {
                 est = est.saturating_add(field.len());
@@ -1497,7 +1462,7 @@ fn pack_policy_arena(meta: CachePolicyMeta, method_bytes: &[u8], uri_bytes: &[u8
             }
             est.min(max_total)
         }
-        VarySource::CopyExisting { count, old_buf } => {
+        VarySource::CopyExisting { count, old_buf, .. } => {
             let mut total = base_total;
             for k in 0..count {
                 let entry = read_vary_entry(old_buf, k);
@@ -1530,15 +1495,13 @@ fn pack_policy_arena(meta: CachePolicyMeta, method_bytes: &[u8], uri_bytes: &[u8
     let host = host_bytes.map_or(RANGE_NONE, |h| push_exact(&mut buf, h));
     let etag = etag_bytes.map_or(RANGE_NONE, |e| push_exact(&mut buf, e));
 
-    let (mut vary_len_mask, mut vary_first_mask) = (0u64, 0u32);
     match vary_src {
         VarySource::None => {}
-        VarySource::FromHeaders { fields, req_headers } => {
+        VarySource::FromHeaders { fields, req_headers, .. } => {
             for (k, &field) in fields.iter().enumerate() {
                 if buf.len().checked_add(field.len())? > max_buf_len {
                     return None;
                 }
-                add_vary_mask(field, &mut vary_len_mask, &mut vary_first_mask);
                 let name = push_exact(&mut buf, field);
                 let value = if first_idx[k] == u32::MAX {
                     RANGE_NONE
@@ -1552,12 +1515,10 @@ fn pack_policy_arena(meta: CachePolicyMeta, method_bytes: &[u8], uri_bytes: &[u8
                 write_vary_entry(&mut buf, k, VaryEntry { name, value });
             }
         }
-        VarySource::CopyExisting { count, old_buf } => {
+        VarySource::CopyExisting { count, old_buf, .. } => {
             for k in 0..count {
                 let entry = read_vary_entry(old_buf, k);
-                let name_bytes = entry.name.get(old_buf);
-                add_vary_mask(name_bytes, &mut vary_len_mask, &mut vary_first_mask);
-                let name = push_exact(&mut buf, name_bytes);
+                let name = push_exact(&mut buf, entry.name.get(old_buf));
                 let value = if entry.is_present() { push_exact(&mut buf, entry.value.get(old_buf)) } else { RANGE_NONE };
                 write_vary_entry(&mut buf, k, VaryEntry { name, value });
             }
@@ -1676,7 +1637,8 @@ impl CachePolicy {
         {
             if let Some(f) = single {
                 let single_arr = [f];
-                return Self::pack_or_non_storable(meta, method, uri, host, etag, VarySource::FromHeaders { fields: &single_arr, req_headers });
+                let (len_mask, first_mask) = (1u64 << f.len().min(63), 1u32 << (f[0] & 31));
+                return Self::pack_or_non_storable(meta, method, uri, host, etag, VarySource::FromHeaders { fields: &single_arr, req_headers, len_mask, first_mask });
             }
             meta.flags |= META_VARY_ANY;
             return Self::pack_or_non_storable(meta, method, uri, host, etag, VarySource::None);
@@ -1687,11 +1649,11 @@ impl CachePolicy {
     #[inline(never)]
     fn pack_with_multi_vary(mut meta: CachePolicyMeta, (method, uri, host, etag): PolicyTarget<'_>, sresp: &ScannedResponse<'_>, req_headers: &[(&[u8], &[u8])], resp_headers: &[(&[u8], &[u8])]) -> Self {
         let mut fields: [&[u8]; MAX_VARY_FIELDS] = [b""; MAX_VARY_FIELDS];
-        let (count, vary_any) = collect_vary_fields(sresp.first_vary, sresp.has(SRESP_MULTI_VARY), resp_headers, &mut fields);
+        let (count, vary_any, len_mask, first_mask) = collect_vary_fields(sresp.first_vary, sresp.has(SRESP_MULTI_VARY), resp_headers, &mut fields);
         if vary_any {
             meta.flags |= META_VARY_ANY;
         }
-        let vary_src = if vary_any || count == 0 { VarySource::None } else { VarySource::FromHeaders { fields: &fields[..count], req_headers } };
+        let vary_src = if vary_any || count == 0 { VarySource::None } else { VarySource::FromHeaders { fields: &fields[..count], req_headers, len_mask, first_mask } };
         Self::pack_or_non_storable(meta, method, uri, host, etag, vary_src)
     }
 
@@ -1960,7 +1922,11 @@ impl CachePolicy {
         let (stored_uri, stored_host, merged_etag) = (self.uri.get(&self.buf), self.host.is_some().then(|| self.host.get(&self.buf)), sresp.etag.or(old_etag));
         let policy = if !sresp.has(SRESP_SAW_VARY) {
             let va = self.meta.vary_any();
-            let vary_src = if va || self.vary_count == 0 { VarySource::None } else { VarySource::CopyExisting { count: self.vary_count as usize, old_buf: &self.buf } };
+            let vary_src = if va || self.vary_count == 0 {
+                VarySource::None
+            } else {
+                VarySource::CopyExisting { count: self.vary_count as usize, old_buf: &self.buf, len_mask: self.vary_len_mask, first_mask: self.vary_first_mask }
+            };
             Self::pack_or_non_storable(make_meta(true, va), stored_method, stored_uri, stored_host, merged_etag, vary_src)
         } else {
             Self::pack_with_response_vary(make_meta(true, false), (stored_method, stored_uri, stored_host, merged_etag), &sresp, req.headers, resp.headers)

@@ -613,8 +613,10 @@ fn span_resume_request_response_and_headers() {
         assert_eq!((trickle(b, |x| done_resp(span::parse_response_secure_resume(x, &mut o, &mut c, &rfc_resp_cfg))), &o, c), (Ok(sst), &r2, z));
         if !b.starts_with(b"\r\n") && b.get(12) == Some(&b' ') {
             assert_eq!((trickle(b, |x| done_resp(span::parse_response_secure_default_resume(x, &mut o, &mut c))), &o, c), (Ok(sst), &r2, z));
+        } else if b.starts_with(b"\r\n") {
+            assert_eq!(trickle(b, |x| done_resp(span::parse_response_secure_default_resume(x, &mut o, &mut c))), Err(SE::TooManyLeadingEmptyLines));
         } else {
-            assert!(trickle(b, |x| done_resp(span::parse_response_secure_default_resume(x, &mut o, &mut c))).is_err());
+            assert_eq!(trickle(b, |x| done_resp(span::parse_response_secure_default_resume(x, &mut o, &mut c))), Err(SE::Parse(span::ParseError::Invalid)));
         }
     }
     for &(e, cases) in RESP_ERR {
@@ -673,7 +675,9 @@ fn span_response_diff_layout_fused_and_iter_lookup() {
     assert_eq!((resp(&b49), span::parse_response(&b49, &mut ResponseN::<64>::default())), (Err(SErr::TooManyHeaders), Ok(b49.len())));
     let (cfg, lcrlf) = (SecureConfig::default(), SecureConfig::new().with_strict_crlf(false));
     for s in RESP_VALID.split('|') {
-        let _ = fused_eq_pre(s.as_bytes(), &cfg, false);
+        let res = fused_eq_pre(s.as_bytes(), &cfg, false);
+        let expected_ok = !s.starts_with("\r\n") && s.as_bytes().get(12) == Some(&b' ');
+        assert_eq!(res.is_ok(), expected_ok, "unexpected default secure result for {s:?}: {res:?}");
     }
     for &(e, cases) in RESP_ERR {
         for s in cases.split('|') {
@@ -843,7 +847,7 @@ fn span_uninit_slice_apis_diagnostics_and_config() {
 fn span_header_slice_rejects_inactive_index() {
     let (mut r, b) = (SRequest::default(), b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     span::parse_request(b, &mut r).unwrap();
-    let _ = r.header_slice(b, 1);
+    assert_ne!(r.header_slice(b, 1), (b"".as_slice(), b"".as_slice()));
 }
 #[test]
 fn public_api_compat_over64_robustness_and_chunked_resume() {
@@ -1467,7 +1471,8 @@ fn fused_secure_headmeta_and_resume_parity() {
             if lead > cfg.max_leading_empty_lines {
                 assert_eq!(sresp_c(buf, cfg), Err(SE::TooManyLeadingEmptyLines));
             } else {
-                let _ = fused_eq_pre(buf, cfg, false);
+                let res = fused_eq_pre(buf, cfg, false);
+                assert!(res.is_ok() || matches!(res, Err(SE::UnderscoreInHeaderName | SE::BareLineEnding)), "unexpected result {res:?}");
             }
         }
     }

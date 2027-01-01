@@ -408,20 +408,20 @@ fn uri_authority_ipv6_zone_id_and_ssrf_ambiguity_matrix() {
             b"evil.com/path",
         ];
         for &raw in invalid_auths {
-            assert!(uri::parse_authority_bytes(raw).is_err(), "expected invalid authority for {:?}", String::from_utf8_lossy(raw));
+            assert_eq!(uri::parse_authority_bytes(raw), Err(SecureError::MalformedHost), "expected MalformedHost for {:?}", String::from_utf8_lossy(raw));
         }
 
         // Oversized reg-name (> 255 bytes) and DNS label (> 63 bytes)
         let label_63 = [b'a'; 63];
         let label_64 = [b'a'; 64];
         assert!(uri::parse_authority_bytes(&label_63).is_ok());
-        assert!(uri::parse_authority_bytes(&label_64).is_err());
+        assert_eq!(uri::parse_authority_bytes(&label_64), Err(SecureError::MalformedHost));
         let ok_253 = [label_63.as_slice(), b".", &label_63, b".", &label_63, b".", &label_63[..61]].concat();
         assert_eq!(ok_253.len(), 253);
         assert!(uri::parse_authority_bytes(&ok_253).is_ok());
         let too_long_256 = [label_63.as_slice(), b".", &label_63, b".", &label_63, b".", &label_63, b".a"].concat();
         assert!(too_long_256.len() > 255);
-        assert!(uri::parse_authority_bytes(&too_long_256).is_err());
+        assert_eq!(uri::parse_authority_bytes(&too_long_256), Err(SecureError::MalformedHost));
 
         // Request-target SSRF / smuggling edge cases & >= 64B absolute-form fast path vs slow path
         let invalid_targets: &[&[u8]] = &[
@@ -603,19 +603,19 @@ fn byte_range_suffix_resolution_and_overlap_coalescing_caps() {
 #[test]
 fn range_simd_multi_dash_and_malformed_parity() {
     with_all_tiers("range_simd_multi_dash_parity", || {
-        let cases: &[&[u8]] = &[
-            b"bytes=500--999, 1000-1499",
-            b"bytes=-200, 1-0-5, -0",
-            b"bytes=500--999, 10001499",
-            b"bytes=1-2-3, 4-5",
-            b"bytes=0-1, 2--3, 4-5, 6-7, 8-9, 10-11, 12-13, 14-15",
-            b"bytes=0-1, 2-3, 4-5, 6-7, 8-9, 10-11, 12-13, 14-15-16",
+        let cases: &[(&[u8], RangeError)] = &[
+            (b"bytes=500--999, 1000-1499", RangeError::InvalidSyntax),
+            (b"bytes=-200, 1-0-5, -0", RangeError::InvalidBounds),
+            (b"bytes=500--999, 10001499", RangeError::InvalidSyntax),
+            (b"bytes=1-2-3, 4-5", RangeError::InvalidSyntax),
+            (b"bytes=0-1, 2--3, 4-5, 6-7, 8-9, 10-11, 12-13, 14-15", RangeError::InvalidSyntax),
+            (b"bytes=0-1, 2-3, 4-5, 6-7, 8-9, 10-11, 12-13, 14-15-16", RangeError::InvalidSyntax),
         ];
-        for &input in cases {
+        for &(input, expected_err) in cases {
             assert_range_simd_scalar_parity(input, 16);
             assert_range_simd_scalar_parity(input, 2);
             let mut out = [ByteRangeSpec::From(0); 16];
-            assert!(range::parse_byte_ranges_into(input, &mut out).is_err(), "expected error for {:?}", core::str::from_utf8(input));
+            assert_eq!(range::parse_byte_ranges_into(input, &mut out), Err(expected_err), "expected {expected_err:?} for {:?}", core::str::from_utf8(input));
         }
     });
 }

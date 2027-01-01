@@ -138,7 +138,7 @@ fn uri_short_and_long_host_absolute_and_ports() {
     lbl64.extend(core::iter::repeat_n(b'a', 64));
     lbl64.extend_from_slice(b".example.com:443/bad");
     assert_uri_parity(&lbl64);
-    assert!(uri::parse_target_bytes(&lbl64).is_err());
+    assert_eq!(uri::parse_target_bytes(&lbl64), Err(span::SecureError::MalformedRequestTarget));
 
     // 255B host (4 labels of 63 + 3 dots = 255B) vs 256B host.
     let mut host255 = b"https://".to_vec();
@@ -166,7 +166,7 @@ fn uri_short_and_long_host_absolute_and_ports() {
     assert_eq!(host256.len() - 8, 256);
     host256.extend_from_slice(b"/bad");
     assert_uri_parity(&host256);
-    assert!(uri::parse_target_bytes(&host256).is_err());
+    assert_eq!(uri::parse_target_bytes(&host256), Err(span::SecureError::MalformedRequestTarget));
 }
 
 fn assert_range_parity(input: &[u8]) {

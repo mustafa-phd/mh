@@ -1,6 +1,6 @@
 use marbhttp_header::lazy::{self, LazyHead};
-use marbhttp_header::range::{parse_byte_ranges_into, ByteRangeSpec};
-use marbhttp_header::span::{self, Error as SpanError, Request, Response, SecureConfig, SecureResponseStatus, SecureStatus, Span};
+use marbhttp_header::range::{parse_byte_ranges_into, ByteRangeSpec, RangeError};
+use marbhttp_header::span::{self, Error as SpanError, Request, Response, SecureConfig, SecureError, SecureResponseStatus, SecureStatus, Span};
 use marbhttp_header::uri::{self, HostKind, TargetForm};
 
 #[test]
@@ -157,14 +157,14 @@ fn secure_three_header_post_fast_path_and_rejections() {
         }
     }
 
-    let invalid_cases: &[&[u8]] = &[
-        b"POST /submit HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 10\r\nContent-Length: 20\r\n\r\n",
-        b"POST /submit HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 12x\r\nConnection: keep-alive\r\n\r\n",
-        b"POST /submit HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 9999999999999999999999\r\nConnection: keep-alive\r\n\r\n",
+    let invalid_cases: &[(&[u8], SecureError)] = &[
+        (b"POST /submit HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 10\r\nContent-Length: 20\r\n\r\n", SecureError::DuplicateContentLength),
+        (b"POST /submit HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 12x\r\nConnection: keep-alive\r\n\r\n", SecureError::MalformedContentLength),
+        (b"POST /submit HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 9999999999999999999999\r\nConnection: keep-alive\r\n\r\n", SecureError::MalformedContentLength),
     ];
-    for &raw in invalid_cases {
+    for &(raw, expected_err) in invalid_cases {
         let mut req = Request::default();
-        assert!(span::parse_request_secure(raw, &mut req, &cfg).is_err(), "expected error for {:?}", core::str::from_utf8(raw));
+        assert_eq!(span::parse_request_secure(raw, &mut req, &cfg), Err(expected_err), "expected {expected_err:?} for {:?}", core::str::from_utf8(raw));
     }
 }
 
@@ -193,8 +193,8 @@ fn byte_range_short_mid_and_wide_boundaries() {
 
     let n0 = parse_byte_ranges_into(b"bytes=-0", &mut out).expect("suffix 0 syntactically valid");
     assert_eq!(&out[..n0], &[ByteRangeSpec::Suffix(0)]);
-    assert!(parse_byte_ranges_into(b"bytes=-", &mut out).is_err());
-    assert!(parse_byte_ranges_into(b"bytes=10-5", &mut out).is_err());
+    assert_eq!(parse_byte_ranges_into(b"bytes=-", &mut out), Err(RangeError::InvalidSyntax));
+    assert_eq!(parse_byte_ranges_into(b"bytes=10-5", &mut out), Err(RangeError::InvalidBounds));
 }
 
 #[test]
@@ -229,5 +229,5 @@ fn uri_origin_and_abs_http_boundaries_and_ports() {
     assert_eq!(pm.authority.expect("auth").port, Some(65535));
 
     let abs_bad_port = b"https://example.com:65536/bad";
-    assert!(uri::parse_target(abs_bad_port, Span { off: 0, len: abs_bad_port.len() as u32 }).is_err());
+    assert_eq!(uri::parse_target(abs_bad_port, Span { off: 0, len: abs_bad_port.len() as u32 }), Err(SecureError::MalformedRequestTarget));
 }

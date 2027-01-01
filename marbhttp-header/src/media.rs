@@ -675,88 +675,55 @@ fn hash_lang_primary_ci(tag: &[u8], seed: u64) -> usize {
     hash_bytes_ci_seeded(&tag[..end], seed)
 }
 type ParamPair<'a> = (&'a [u8], &'a [u8]);
-trait SlotIdx: Copy {
-    fn from_entry(idx: usize) -> Self;
-    fn to_entry(self) -> Option<usize>;
-}
-impl SlotIdx for u8 {
-    #[inline(always)]
-    fn from_entry(idx: usize) -> Self {
-        (idx + 1) as u8
-    }
-    #[inline(always)]
-    fn to_entry(self) -> Option<usize> {
-        (self != 0).then(|| (self - 1) as usize)
-    }
-}
-#[cfg(feature = "alloc")]
-impl SlotIdx for usize {
-    #[inline(always)]
-    fn from_entry(idx: usize) -> Self {
-        idx + 1
-    }
-    #[inline(always)]
-    fn to_entry(self) -> Option<usize> {
-        (self != 0).then(|| self - 1)
-    }
-}
 #[inline(always)]
 fn param_hash_seed(range_len: usize, extra_mix: usize) -> u64 {
     marbhttp_header_secure::_swar::splitmix64(marbhttp_header_secure::_swar::next_intmap_seed() ^ (range_len as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (extra_mix as u64).rotate_left(19))
 }
 #[inline(always)]
-fn probe_param_slot<I: SlotIdx>(entries: &[ParamPair<'_>], tab: &[I], k: &[u8], seed: u64) -> Result<usize, usize> {
-    let mask = tab.len() - 1;
-    let mut s = hash_bytes_ci_seeded(k, seed) & mask;
-    while let Some(idx) = tab[s].to_entry() {
+fn probe_param_slot(entries: &[ParamPair<'_>], tab: &[u8; 128], k: &[u8], seed: u64) -> Result<usize, usize> {
+    let mut s = hash_bytes_ci_seeded(k, seed) & 127;
+    while tab[s] != 0 {
+        let idx = (tab[s] - 1) as usize;
         if eq_ci(entries[idx].0, k) {
             return Ok(idx);
         }
-        s = (s + 1) & mask;
+        s = (s + 1) & 127;
     }
     Err(s)
 }
 #[inline]
-fn index_unique_entries<I: SlotIdx>(entries: &[ParamPair<'_>], tab: &mut [I], seed: u64) {
-    let mask = tab.len() - 1;
+fn index_unique_entries(entries: &[ParamPair<'_>], tab: &mut [u8; 128], seed: u64) {
     for (i, &(ek, _)) in entries.iter().enumerate() {
-        let mut s = hash_bytes_ci_seeded(ek, seed) & mask;
-        while tab[s].to_entry().is_some() {
-            s = (s + 1) & mask;
+        let mut s = hash_bytes_ci_seeded(ek, seed) & 127;
+        while tab[s] != 0 {
+            s = (s + 1) & 127;
         }
-        tab[s] = I::from_entry(i);
+        tab[s] = (i + 1) as u8;
     }
 }
 #[inline]
-fn match_cand_in_table<I: SlotIdx>(entries: &[ParamPair<'_>], tab: &[I], cand_params: &[u8], seed: u64, mut mark_first: impl FnMut(usize) -> bool) -> bool {
+fn match_cand_u64(entries: &[ParamPair<'_>], tab: &[u8; 128], cand_params: &[u8], seed: u64) -> bool {
     let mut unmatched = entries.len();
     if unmatched == 0 {
         return true;
     }
+    let mut matched_mask = 0u64;
     for (ck, cv) in (MediaParamsIter { rest: cand_params }) {
-        if let Ok(idx) = probe_param_slot(entries, tab, ck, seed)
-            && mark_first(idx)
-        {
-            if !param_val_eq(cv, entries[idx].1) {
-                return false;
-            }
-            unmatched -= 1;
-            if unmatched == 0 {
-                return true;
+        if let Ok(idx) = probe_param_slot(entries, tab, ck, seed) {
+            let bit = 1u64 << idx;
+            if (matched_mask & bit) == 0 {
+                if !param_val_eq(cv, entries[idx].1) {
+                    return false;
+                }
+                matched_mask |= bit;
+                unmatched -= 1;
+                if unmatched == 0 {
+                    return true;
+                }
             }
         }
     }
     false
-}
-#[inline]
-fn match_cand_u64(entries: &[ParamPair<'_>], tab: &[u8; 128], cand_params: &[u8], seed: u64) -> bool {
-    let mut matched_mask = 0u64;
-    match_cand_in_table(entries, tab, cand_params, seed, |idx| {
-        let bit = 1u64 << idx;
-        let first = (matched_mask & bit) == 0;
-        matched_mask |= bit;
-        first
-    })
 }
 struct Overflow4<'a> {
     init: [ParamPair<'a>; 4],
@@ -774,23 +741,17 @@ fn parse_params_small4<'a>(range_params: &'a [u8]) -> SmallParams<'a> {
     let mut rn = 0usize;
     let mut iter = MediaParamsIter { rest: range_params };
     while let Some((k, v)) = iter.next() {
-        let mut found = false;
-        for &(ek, ev) in &small[..rn] {
-            if eq_ci(ek, k) {
-                if !param_val_eq(ev, v) {
-                    return SmallParams::Conflict;
-                }
-                found = true;
-                break;
+        if let Some(&(_, ev)) = small[..rn].iter().find(|&&(ek, _)| eq_ci(ek, k)) {
+            if !param_val_eq(ev, v) {
+                return SmallParams::Conflict;
             }
+            continue;
         }
-        if !found {
-            if rn == 4 {
-                return SmallParams::Overflow(Overflow4 { init: small, extra: (k, v), rest: iter.rest });
-            }
-            small[rn] = (k, v);
-            rn += 1;
+        if rn == 4 {
+            return SmallParams::Overflow(Overflow4 { init: small, extra: (k, v), rest: iter.rest });
         }
+        small[rn] = (k, v);
+        rn += 1;
     }
     SmallParams::Inline { entries: small, len: rn }
 }
@@ -800,44 +761,37 @@ fn match_small4(entries: &[ParamPair<'_>], cand_params: &[u8]) -> bool {
     if unmatched == 0 {
         return true;
     }
+    if unmatched == 1 {
+        let (ek, ev) = entries[0];
+        return (MediaParamsIter { rest: cand_params }).find(|&(ck, _)| eq_ci(ek, ck)).is_some_and(|(_, cv)| param_val_eq(cv, ev));
+    }
     let mut matched_mask = 0u8;
     for (ck, cv) in (MediaParamsIter { rest: cand_params }) {
-        for (idx, &(ek, ev)) in entries.iter().enumerate() {
-            if eq_ci(ek, ck) {
-                let bit = 1u8 << idx;
-                if (matched_mask & bit) == 0 {
-                    if !param_val_eq(cv, ev) {
-                        return false;
-                    }
-                    matched_mask |= bit;
-                    unmatched -= 1;
-                    if unmatched == 0 {
-                        return true;
-                    }
+        if let Some((idx, &(_, ev))) = entries.iter().enumerate().find(|&(_, &(ek, _))| eq_ci(ek, ck)) {
+            let bit = 1u8 << idx;
+            if (matched_mask & bit) == 0 {
+                if !param_val_eq(cv, ev) {
+                    return false;
                 }
-                break;
+                matched_mask |= bit;
+                unmatched -= 1;
+                if unmatched == 0 {
+                    return true;
+                }
             }
         }
     }
     false
 }
-enum Fill64<'a> {
-    Conflict,
-    Done(usize),
-    Overflow { extra: ParamPair<'a>, rest: &'a [u8] },
-}
 #[inline]
-fn fill_params_batch<'a>(iter: &mut MediaParamsIter<'a>, entries: &mut [ParamPair<'a>; 64], mut rn: usize, tab: &mut [u8; 128], seed: u64) -> Fill64<'a> {
+fn fill_params_batch<'a>(iter: &mut MediaParamsIter<'a>, entries: &mut [ParamPair<'a>; 64], mut rn: usize, tab: &mut [u8; 128], seed: u64) -> Option<Result<usize, (ParamPair<'a>, &'a [u8])>> {
     while let Some((k, v)) = iter.next() {
         match probe_param_slot(&entries[..rn], tab, k, seed) {
-            Ok(idx) => {
-                if !param_val_eq(entries[idx].1, v) {
-                    return Fill64::Conflict;
-                }
-            }
+            Ok(idx) if !param_val_eq(entries[idx].1, v) => return None,
+            Ok(_) => {}
             Err(slot) => {
                 if rn == 64 {
-                    return Fill64::Overflow { extra: (k, v), rest: iter.rest };
+                    return Some(Err(((k, v), iter.rest)));
                 }
                 entries[rn] = (k, v);
                 tab[slot] = (rn + 1) as u8;
@@ -845,60 +799,11 @@ fn fill_params_batch<'a>(iter: &mut MediaParamsIter<'a>, entries: &mut [ParamPai
             }
         }
     }
-    Fill64::Done(rn)
+    Some(Ok(rn))
 }
-#[cfg(feature = "alloc")]
-struct HeapParamTable<'a> {
-    entries: alloc::vec::Vec<ParamPair<'a>>,
-    tab: alloc::vec::Vec<usize>,
-    seed: u64,
-}
-#[cfg(feature = "alloc")]
-impl<'a> HeapParamTable<'a> {
-    #[cold]
-    #[inline(never)]
-    fn build(init: &[ParamPair<'a>], extra: ParamPair<'a>, rest: &'a [u8], seed: u64) -> Option<Self> {
-        let mut entries = alloc::vec::Vec::with_capacity(init.len() + 32);
-        entries.extend_from_slice(init);
-        entries.push(extra);
-        let mut tab = alloc::vec![0usize; (entries.len() * 2).next_power_of_two().max(128)];
-        index_unique_entries(&entries, &mut tab, seed);
-        for (k, v) in (MediaParamsIter { rest }) {
-            if entries.len() * 2 >= tab.len() {
-                let new_len = tab.len() * 2;
-                tab = alloc::vec![0usize; new_len];
-                index_unique_entries(&entries, &mut tab, seed);
-            }
-            match probe_param_slot(&entries, &tab, k, seed) {
-                Ok(idx) => {
-                    if !param_val_eq(entries[idx].1, v) {
-                        return None;
-                    }
-                }
-                Err(slot) => {
-                    entries.push((k, v));
-                    tab[slot] = entries.len();
-                }
-            }
-        }
-        Some(Self { entries, tab, seed })
-    }
-    #[inline]
-    fn matches(&self, cand_params: &[u8], matched: &mut [u64]) -> bool {
-        matched.fill(0);
-        match_cand_in_table(&self.entries, &self.tab, cand_params, self.seed, |idx| {
-            let w = &mut matched[idx >> 6];
-            let bit = 1u64 << (idx & 63);
-            let first = (*w & bit) == 0;
-            *w |= bit;
-            first
-        })
-    }
-}
-#[cfg(not(feature = "alloc"))]
 #[cold]
 #[inline(never)]
-fn match_params_noalloc_tail<'a>(first_entries: &[ParamPair<'a>], first_tab: &[u8; 128], mut extra: ParamPair<'a>, mut rest: &'a [u8], cand_params: &[u8], seed: u64) -> bool {
+fn match_params_batched<'a>(first_entries: &[ParamPair<'a>], first_tab: &[u8; 128], mut extra: ParamPair<'a>, mut rest: &'a [u8], cand_params: &[u8], seed: u64) -> bool {
     if !match_cand_u64(first_entries, first_tab, cand_params, seed) {
         return false;
     }
@@ -910,19 +815,18 @@ fn match_params_noalloc_tail<'a>(first_entries: &[ParamPair<'a>], first_tab: &[u
         tab[hash_bytes_ci_seeded(extra.0, seed) & 127] = 1;
         let mut iter = MediaParamsIter { rest };
         match fill_params_batch(&mut iter, &mut entries, 1, &mut tab, seed) {
-            Fill64::Conflict => return false,
-            Fill64::Done(rn) => return match_cand_u64(&entries[..rn], &tab, cand_params, seed),
-            Fill64::Overflow { extra: next_extra, rest: next_rest } => {
+            None => return false,
+            Some(Ok(rn)) => return match_cand_u64(&entries[..rn], &tab, cand_params, seed),
+            Some(Err((next_extra, next_rest))) => {
                 if !match_cand_u64(&entries, &tab, cand_params, seed) {
                     return false;
                 }
-                extra = next_extra;
-                rest = next_rest;
+                (extra, rest) = (next_extra, next_rest);
             }
         }
     }
 }
-/// Builds a temporary hash table for media ranges with >4 parameters and invokes `on_matcher`
+/// Builds a stack hash table for media ranges with >4 parameters and invokes `on_matcher`
 /// with a closure testing whether candidate parameters match the full parameter set.
 #[inline]
 fn with_hashed_params(overflow: Overflow4<'_>, range_len: usize, extra_mix: usize, on_matcher: impl FnOnce(&mut dyn FnMut(&[u8]) -> bool)) {
@@ -934,17 +838,9 @@ fn with_hashed_params(overflow: Overflow4<'_>, range_len: usize, extra_mix: usiz
     index_unique_entries(&entries[..5], &mut tab, seed);
     let mut iter = MediaParamsIter { rest: overflow.rest };
     match fill_params_batch(&mut iter, &mut entries, 5, &mut tab, seed) {
-        Fill64::Conflict => {}
-        Fill64::Done(count) => on_matcher(&mut |cand_params| match_cand_u64(&entries[..count], &tab, cand_params, seed)),
-        Fill64::Overflow { extra, rest } => {
-            #[cfg(feature = "alloc")]
-            if let Some(heap) = HeapParamTable::build(&entries, extra, rest, seed) {
-                let mut matched = alloc::vec![0u64; heap.entries.len().div_ceil(64)];
-                on_matcher(&mut |cand_params| heap.matches(cand_params, &mut matched));
-            }
-            #[cfg(not(feature = "alloc"))]
-            on_matcher(&mut |cand_params| match_params_noalloc_tail(&entries, &tab, extra, rest, cand_params, seed));
-        }
+        None => {}
+        Some(Ok(count)) => on_matcher(&mut |cand_params| match_cand_u64(&entries[..count], &tab, cand_params, seed)),
+        Some(Err((extra, rest))) => on_matcher(&mut |cand_params| match_params_batched(&entries, &tab, extra, rest, cand_params, seed)),
     }
 }
 #[cold]
@@ -1397,15 +1293,6 @@ fn score_media_many_params<'a, B: BucketIndex>(mr: &MediaRange<'_>, buckets: &B,
     });
 }
 #[inline(always)]
-fn match_single_param(ek: &[u8], ev: &[u8], cand_params: &[u8]) -> bool {
-    for (ck, cv) in (MediaParamsIter { rest: cand_params }) {
-        if eq_ci(ek, ck) {
-            return param_val_eq(cv, ev);
-        }
-    }
-    false
-}
-#[inline(always)]
 fn score_media_dispatch<'a, B: BucketIndex>(mr: &MediaRange<'_>, buckets: &B, scores: &mut [(u16, u16)], get: impl Fn(usize) -> (&'a [u8], &'a [u8], &'a [u8])) {
     let (rsp, rq) = (mr.specificity + 1, mr.q);
     let ms = MediaScore { rsp, rq, new_q: if rq == 0 { u16::MAX } else { rq } };
@@ -1414,17 +1301,11 @@ fn score_media_dispatch<'a, B: BucketIndex>(mr: &MediaRange<'_>, buckets: &B, sc
     } else {
         match parse_params_small4(mr.params) {
             SmallParams::Conflict => {}
-            SmallParams::Inline { entries, len: 1 } => {
-                let (ek, ev) = entries[0];
-                score_media_core(mr, buckets, scores, ms, get, |cp| !cp.is_empty() && (mr.params == cp || match_single_param(ek, ev, cp)));
-            }
             SmallParams::Inline { entries, len } => {
                 let entries = &entries[..len];
                 score_media_core(mr, buckets, scores, ms, get, |cp| !cp.is_empty() && (mr.params == cp || match_small4(entries, cp)));
             }
-            SmallParams::Overflow(ov) => {
-                score_media_many_params(mr, buckets, scores, ms, get, ov);
-            }
+            SmallParams::Overflow(ov) => score_media_many_params(mr, buckets, scores, ms, get, ov),
         }
     }
 }
