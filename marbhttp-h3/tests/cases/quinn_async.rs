@@ -2131,3 +2131,98 @@ async fn quinn_restore_zero_rtt_settings_error_path_does_not_deadlock() {
     let closed = tokio::time::timeout(Duration::from_secs(5), pair.server.closed()).await.unwrap();
     assert!(matches!(closed, quinn::ConnectionError::ApplicationClosed(ref a) if a.error_code.into_inner() == H3ErrorCode::SettingsError.as_u64()), "expected peer SettingsError close, got {closed:?}");
 }
+
+#[tokio::test]
+async fn quinn_cancel_qpack_decoder_flush_and_capsule_write_under_select() {
+    use core::future::Future;
+    use core::task::{Context, Waker};
+
+    // 1. Repeatedly cancel recv_frame() inside tokio::select! with dynamic QPACK enabled so
+    //    flush_qpack_decoder() is interrupted mid-flight; verify zero dropped/truncated Section Acks.
+    let qpack_cfg = crate::common::h3_cfg().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(16);
+    let pair = QuinnH3Pair::established(qpack_cfg, qpack_cfg, false).await;
+    let client = pair.client.clone();
+    let server = pair.server.clone();
+
+    const ROUNDS: usize = 16;
+    let srv_handle = tokio::spawn(async move {
+        for i in 0..ROUNDS {
+            let mut st = server.accept_request_stream().await.unwrap();
+            let mut saw_hdr = false;
+            loop {
+                let frame = tokio::select! {
+                    biased;
+                    _ = tokio::task::yield_now() => continue,
+                    r = st.recv_frame() => r.unwrap(),
+                };
+                match frame {
+                    Some(QuinnH3StreamFrame::RequestHeaders(h)) => {
+                        saw_hdr = true;
+                        let expected = format!("val-{i:02}");
+                        assert!(h.headers.iter().any(|(k, v)| k == b"x-qpack-cancel" && v == expected.as_bytes()));
+                    }
+                    Some(QuinnH3StreamFrame::Data { .. }) => {}
+                    Some(other) => panic!("unexpected frame {other:?}"),
+                    None => break,
+                }
+            }
+            assert!(saw_hdr);
+            st.send_response(&[(b":status", b"200")], true).await.unwrap();
+        }
+    });
+
+    for i in 0..ROUNDS {
+        let mut s = client.open_request_stream().await.unwrap();
+        let val = format!("val-{i:02}");
+        s.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"qpack-cancel.example"), (b":path", b"/item"), (b"x-qpack-cancel", val.as_bytes())], true).await.unwrap();
+        let resp = tokio::time::timeout(Duration::from_secs(5), s.recv_frame()).await.unwrap().unwrap().unwrap();
+        assert!(matches!(resp, QuinnH3StreamFrame::ResponseHeaders(r) if r.status == 200));
+    }
+    srv_handle.await.unwrap();
+    pair.close_and_join().await;
+
+    // 2. Cancel write_capsule_on_send() mid-write with a large capsule under QUIC backpressure,
+    //    then send a follow-up capsule and verify exact framing with zero duplication or truncation.
+    let wt_cfg = wt_async_cfg(1024, 4, 4).with_max_frame_payload_size(512 * 1024);
+    let wt_pair = QuinnH3Pair::established(wt_cfg, wt_cfg, true).await;
+    let wt_client = wt_pair.client.clone();
+    let wt_server = wt_pair.server.clone();
+
+    let big_payload = vec![0x5Au8; 200_000];
+    let expected_big = big_payload.clone();
+    let wt_srv = tokio::spawn(async move {
+        let (mut sess, _) = accept_wt_session(&wt_server).await;
+        let mut got_big = false;
+        let mut got_small = false;
+        while let Some(caps) = tokio::time::timeout(Duration::from_secs(5), sess.recv_capsules()).await.unwrap().unwrap() {
+            for cap in caps {
+                match cap {
+                    marbhttp_h3::QuinnH3Capsule::Datagram(p) if p == expected_big => {
+                        assert!(!got_big, "large capsule must not be duplicated after cancellation");
+                        got_big = true;
+                    }
+                    marbhttp_h3::QuinnH3Capsule::Datagram(p) if p == b"after-cancel" => got_small = true,
+                    marbhttp_h3::QuinnH3Capsule::CloseWebTransportSession { .. } => {}
+                    other => panic!("unexpected capsule {other:?}"),
+                }
+            }
+        }
+        assert!(got_big, "large capsule must arrive intact after cancellation");
+        assert!(got_small, "follow-up capsule must arrive intact after cancellation");
+    });
+
+    let (mut c_sess, _) = open_wt_session(&wt_client, b"wt.example", b"/cap-cancel").await;
+    let big_cap = marbhttp_h3::Capsule::Datagram { payload: &big_payload };
+    // Poll send_capsule once and immediately drop it (cancelling mid-write under QUIC flow control).
+    {
+        let mut fut = Box::pin(c_sess.send_capsule(&big_cap, false));
+        let mut cx = Context::from_waker(Waker::noop());
+        let _ = fut.as_mut().poll(&mut cx);
+    }
+    // Subsequent capsule write MUST finish draining the partial big_cap first before framing the new capsule!
+    c_sess.send_capsule(&marbhttp_h3::Capsule::Datagram { payload: b"after-cancel" }, false).await.unwrap();
+    c_sess.close_webtransport_session(0, b"done").await.unwrap();
+
+    wt_srv.await.unwrap();
+    wt_pair.close_and_join().await;
+}

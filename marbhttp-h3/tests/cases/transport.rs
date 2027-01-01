@@ -782,7 +782,7 @@ fn audit_pillar5_uni_stream_reset_stopped_and_stop_sending_bidi() {
 #[cfg(feature = "tokio-quiche")]
 #[test]
 fn tokio_quiche_loopback_uni_reset_and_backpressure_isolation() {
-    use marbhttp_h3::{QuicTransport, TokioQuicheTransport};
+    use marbhttp_h3::QuicTransport;
     let mut h = LoopbackH3::new(crate::common::h3_cfg(), false);
     h.c_tr().send_uni_stream(6, &[0x21, 0x01]).unwrap();
     h.c_tr().reset_stream(6, H3ErrorCode::RequestCancelled).unwrap();
@@ -3116,4 +3116,68 @@ fn quic_gso_server_rejects_zero_rtt_and_send_stream_via_gso_enforces_stream_guar
     assert_eq!(drv.send_stream_via_gso(&mut tr, 0, &[0x22; 200], EncryptionLevel::OneRtt, false, QuicEcnCodepoint::None), Err(H3Error::BufferTooSmall));
     // Within capacity succeeds.
     assert!(drv.send_stream_via_gso(&mut tr, 0, &[0x33; 64], EncryptionLevel::OneRtt, false, QuicEcnCodepoint::None).is_ok());
+}
+
+#[test]
+fn send_stream_vectored_empty_leading_slices_preserves_fin() {
+    #[derive(Default)]
+    struct RecordTransport {
+        bidi: Vec<(u64, Vec<u8>, bool)>,
+        uni: Vec<(u64, Vec<u8>, bool)>,
+    }
+    impl QuicTransport for RecordTransport {
+        type Error = ();
+        fn send_uni_stream(&mut self, id: u64, d: &[u8]) -> Result<usize, ()> {
+            self.uni.push((id, d.to_vec(), false));
+            Ok(d.len())
+        }
+        fn send_uni_stream_fin(&mut self, id: u64, d: &[u8], fin: bool) -> Result<usize, ()> {
+            self.uni.push((id, d.to_vec(), fin));
+            Ok(d.len())
+        }
+        fn send_bidi_stream(&mut self, id: u64, d: &[u8], fin: bool) -> Result<usize, ()> {
+            self.bidi.push((id, d.to_vec(), fin));
+            Ok(d.len())
+        }
+        fn reset_stream(&mut self, _: u64, _: H3ErrorCode) -> Result<(), ()> {
+            Ok(())
+        }
+        fn stop_sending(&mut self, _: u64, _: H3ErrorCode) -> Result<(), ()> {
+            Ok(())
+        }
+        fn close_connection(&mut self, _: H3ErrorCode, _: &[u8]) -> Result<(), ()> {
+            Ok(())
+        }
+    }
+
+    let mut tr = RecordTransport::default();
+    let big_a = vec![b'A'; 400];
+    let big_b = vec![b'B'; 400];
+
+    // 1. Large (>512B) multi-slice with leading empty slices on bidi stream: FIN must be delivered on final slice.
+    let n = tr.send_stream_vectored(0, false, &[b"", b"", &big_a, b"", &big_b, b""], true).unwrap();
+    assert_eq!(n, 800);
+    let mut combined = Vec::new();
+    for (idx, &(_, ref chunk, fin)) in tr.bidi.iter().enumerate() {
+        combined.extend_from_slice(chunk);
+        assert_eq!(fin, idx + 1 == tr.bidi.len(), "bidi FIN must be set only on final slice");
+    }
+    assert_eq!(combined.len(), 800);
+    assert!(combined[..400].iter().all(|&b| b == b'A'));
+    assert!(combined[400..].iter().all(|&b| b == b'B'));
+
+    // 2. Large (>512B) multi-slice with leading empty slice on uni stream: FIN must be delivered on final slice.
+    let n_uni = tr.send_stream_vectored(2, true, &[b"", &big_a, &big_b], true).unwrap();
+    assert_eq!(n_uni, 800);
+    assert!(tr.uni.last().is_some_and(|&(_, _, fin)| fin), "uni FIN must be set on final slice");
+
+    // 3. Small coalesced (<=64B) and medium coalesced (<=512B) with leading empty slices also preserve FIN.
+    tr.bidi.clear();
+    assert_eq!(tr.send_stream_vectored(4, false, &[b"", b"hi", b"there"], true).unwrap(), 7);
+    assert_eq!(tr.bidi, vec![(4, b"hithere".to_vec(), true)]);
+    tr.bidi.clear();
+    let med = vec![b'M'; 100];
+    assert_eq!(tr.send_stream_vectored(8, false, &[b"", &med, &med], true).unwrap(), 200);
+    assert_eq!(tr.bidi.len(), 1);
+    assert!(tr.bidi[0].2 && tr.bidi[0].1.len() == 200);
 }
