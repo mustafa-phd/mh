@@ -164,12 +164,18 @@ fn setting_ok_12(p: &[u8; 12]) -> bool {
     ((u32::from_le_bytes(a).wrapping_sub(0x0000_0300) | u32::from_le_bytes(b).wrapping_sub(0x0000_0300)) & 0x0080_FEFF) == 0
 }
 #[inline(always)]
-fn write_raw_header(dst: &mut [u8], length: u32, frame_type: u8, flags: u8, stream_id: u32) {
+fn write_raw_header_9(dst: &mut [u8; FRAME_HEADER_LEN], length: u32, frame_type: u8, flags: u8, stream_id: u32) {
     let w = ((length << 8) | (frame_type as u32)).to_be_bytes();
     let s = stream_id.to_be_bytes();
     dst[..4].copy_from_slice(&w);
     dst[4] = flags;
     dst[5..9].copy_from_slice(&s);
+}
+#[inline(always)]
+fn write_raw_header(dst: &mut [u8], length: u32, frame_type: u8, flags: u8, stream_id: u32) {
+    if let Some(h) = dst.first_chunk_mut::<FRAME_HEADER_LEN>() {
+        write_raw_header_9(h, length, frame_type, flags, stream_id);
+    }
 }
 #[inline(always)]
 fn be_u32(b: &[u8]) -> u32 {
@@ -216,7 +222,7 @@ impl FrameHeader {
         if ((self.length & !MAX_MAX_FRAME_SIZE) | (self.stream_id & !STREAM_ID_MASK)) != 0 {
             return Err(encode_header_err(self.length));
         }
-        write_raw_header(dst, self.length, self.frame_type.as_u8(), self.flags, self.stream_id);
+        write_raw_header_9(dst, self.length, self.frame_type.as_u8(), self.flags, self.stream_id);
         Ok(())
     }
     /// Appends the encoded 9-byte frame header to any [`ByteSink`].
@@ -605,30 +611,13 @@ pub fn encode_frame(frame: &Frame<'_>, out: &mut (impl ByteSink + ?Sized)) -> Re
     }
     encode_frame_dyn(frame, &mut as_dyn_sink(out))
 }
-/// Transactionally encodes a batch of [`Frame`]s into any [`ByteSink`] with a single upfront capacity reservation, returning total bytes written.
+/// Transactionally encodes a batch of [`Frame`]s into any [`ByteSink`] in a single pass, returning total bytes written.
 #[inline]
 pub fn encode_frames_batch(frames: &[Frame<'_>], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
     if frames.is_empty() {
         return Ok(0);
     }
-    let mut est = 0usize;
-    for f in frames {
-        let plen = match *f {
-            Frame::Data { data, pad_len, .. } => data.len() + if pad_len > 0 { 1 + pad_len as usize } else { 0 },
-            Frame::Headers { header_block, priority, pad_len, .. } => header_block.len() + if priority.is_some() { 5 } else { 0 } + if pad_len > 0 { 1 + pad_len as usize } else { 0 },
-            Frame::Priority { .. } => 5,
-            Frame::RstStream { .. } | Frame::WindowUpdate { .. } => 4,
-            Frame::Settings { payload, .. } | Frame::Origin { payload } | Frame::Unknown { payload, .. } => payload.len(),
-            Frame::PushPromise { header_block, pad_len, .. } => 4 + header_block.len() + if pad_len > 0 { 1 + pad_len as usize } else { 0 },
-            Frame::Ping { .. } => 8,
-            Frame::GoAway { debug_data, .. } => 8 + debug_data.len(),
-            Frame::Continuation { header_block, .. } => header_block.len(),
-            Frame::AltSvc { origin, field_value, .. } => 2 + origin.len() + field_value.len(),
-            Frame::PriorityUpdate { priority_field_value, .. } => 4 + priority_field_value.len(),
-        };
-        est = est.saturating_add(FRAME_HEADER_LEN).saturating_add(plen);
-    }
-    out.reserve(est);
+    out.reserve(frames.len().saturating_mul(FRAME_HEADER_LEN));
     let start = out.len();
     for f in frames {
         if try_encode_frame_fast(f, out).is_none()
