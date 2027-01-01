@@ -2323,17 +2323,25 @@ macro_rules! define_msg_pipeline {
         #[doc = "Parses an HTTP/1.x message head into inline storage `o`."]
         #[inline(always)]
         pub fn $parse<const N: usize>(b: &[u8], o: &mut $C<N>) -> Result<usize, Error> {
-            #[cfg(target_arch = "x86_64")]
-            if let Some(r) = $try_nat(b, o) {
-                return r;
+            #[cold]
+            #[inline(never)]
+            fn slow<const N: usize>(b: &[u8], o: &mut $C<N>) -> Result<usize, Error> {
+                let mut h = <$H>::default();
+                let r = $d(capped_head(b), &mut h, &mut crate::simd::InitBuf::from_slice(&mut o.headers)).map_err(|e| {
+                    $rh(&mut h);
+                    cap_inc(e, b.len() > crate::simd::MAX_TOTAL)
+                });
+                o.apply_head_clear(h);
+                r
             }
-            let mut h = <$H>::default();
-            let r = $d(capped_head(b), &mut h, &mut crate::simd::InitBuf::from_slice(&mut o.headers)).map_err(|e| {
-                $rh(&mut h);
-                cap_inc(e, b.len() > crate::simd::MAX_TOTAL)
-            });
-            o.apply_head_clear(h);
-            r
+            #[cfg(target_arch = "x86_64")]
+            {
+                $try_nat(b, o, slow)
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                slow(b, o)
+            }
         }
         #[doc = "Parses an HTTP/1.x message head into `h` and caller-provided header slice `hs`."]
         #[inline]
@@ -2541,7 +2549,7 @@ macro_rules! define_msg_pipeline {
 }
 define_msg_pipeline! {
     RequestHead, RequestN, SecureStatus, reset_request_head, reset_request, dispatch_parse, crate::simd::dispatch_parse_fused,
-    crate::simd::try_parse_request_native, try_secure_req_native, finish_secure_req, crate::simd::try_parse_request_resume_fresh,
+    crate::simd::try_parse_request_native_or, try_secure_req_native, finish_secure_req, crate::simd::try_parse_request_resume_fresh,
     scalar_parse_request_resume, parse_req_cfg_inner, parse_request, parse_request_with_headers, parse_request_with_uninit_headers,
     parse_request_resume, parse_request_resume_with_headers, parse_request_with_config, parse_request_with_headers_config,
     parse_request_with_uninit_headers_config, parse_request_resume_with_config, parse_request_resume_with_headers_config,
@@ -2551,7 +2559,7 @@ define_msg_pipeline! {
 }
 define_msg_pipeline! {
     ResponseHead, ResponseN, SecureResponseStatus, reset_response_head, reset_response, dispatch_parse_response,
-    crate::simd::dispatch_parse_response_fused, crate::simd::try_parse_response_native, try_secure_resp_native, finish_secure_resp, no_resume_fresh,
+    crate::simd::dispatch_parse_response_fused, crate::simd::try_parse_response_native_or, try_secure_resp_native, finish_secure_resp, no_resume_fresh,
     scalar_parse_response_resume, parse_resp_cfg_inner, parse_response,
     parse_response_with_headers, parse_response_with_uninit_headers, parse_response_resume, parse_response_resume_with_headers,
     parse_response_with_config, parse_response_with_headers_config, parse_response_with_uninit_headers_config,

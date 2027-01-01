@@ -24,6 +24,16 @@ define_tier_pair! { cfg: cfg(target_arch = "aarch64"), tf: target_feature(enable
         if t < 16 { swar_parse_headers_into_const(b, p, h) } else { neon_parse_headers_into::<FUSED, IS_RESP>(b, p, h) }
     }
 } }
+define_tier_pair! { cfg: cfg(all(target_arch = "aarch64", feature = "std", not(miri))), tf: target_feature(enable = "sve2"), assume_avx2: false, req: (parse_request_sve2, parse_request_sve2_fused, |b, FUSED| {
+    // SAFETY: SVE2 implies NEON on AArch64.
+    unsafe { parse_request_line_neon::<FUSED>(b) }
+}), resp: (parse_response_sve2, parse_response_sve2_fused), headers: |b, t, p, hs, he, FUSED| {
+    // SAFETY: SVE2 implies NEON on AArch64 and `hs..he` is a valid mutable slice of `Header`.
+    unsafe {
+        let h = uninit_headers_from_raw(hs, he);
+        if t < 16 { swar_parse_headers_into_const(b, p, h) } else { neon_parse_headers_into::<FUSED, IS_RESP>(b, p, h) }
+    }
+} }
 #[cfg(target_arch = "aarch64")]
 #[derive(Clone, Copy)]
 pub(crate) struct NeonHdrConsts {

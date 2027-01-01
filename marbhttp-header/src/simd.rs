@@ -409,7 +409,9 @@ macro_rules! parse_byte_ranges_x86_body {
     (single $avx2:tt, $input:expr, $out:expr) => {{
         let (input, out) = ($input, $out);
         let len = input.len();
-        debug_assert!((16..=38).contains(&len));
+        if !(16..=38).contains(&len) {
+            return Err((6, 0));
+        }
         let rem = len - 6;
         let bptr = input.as_ptr();
         let masks = if $avx2 && len >= 32 {
