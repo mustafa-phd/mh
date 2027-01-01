@@ -229,7 +229,7 @@ static OTHER_HOP: crate::Aligned64<[KnownHeader; 5]> = crate::Aligned64([KnownHe
 /// `Authorization`, `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`).
 pub fn sanitize_hop_by_hop(headers: &mut HeaderMap, keep_te_trailers: bool) {
     let hop_hit = headers.known_mask()[0] & crate::known_header::HOP_BY_HOP_KNOWN_MASK;
-    if hop_hit == 0 && !headers.has_custom() {
+    if hop_hit == 0 && !headers.may_have_custom_hop() {
         return;
     }
     let mut removed = false;
@@ -278,11 +278,12 @@ pub fn sanitize_hop_by_hop(headers: &mut HeaderMap, keep_te_trailers: bool) {
             }
         }
     }
-    if headers.has_custom() {
+    if headers.may_have_custom_hop() {
         removed |= headers.remove_custom_no_compact(b"keep-alive");
         if headers.has_custom() {
             removed |= headers.remove_custom_no_compact(b"proxy-connection");
         }
+        headers.clear_custom_hop_flag();
     }
     if removed {
         headers.maybe_compact();
@@ -489,6 +490,8 @@ fn emit_lowercased<E>(name: &[u8], value: &[u8], sensitive: bool, emit: &mut imp
 }
 fn visit_h2_h3_regular_headers<E>(headers: &HeaderMap, skip_host: bool, keep_te_trailers: bool, mut emit: impl FnMut(&[u8], &[u8], bool) -> Result<(), E>) -> Result<(), E> {
     let (nominated_known, has_nominated_custom) = scan_connection_nominations(headers);
+    let check_custom_hop = headers.may_have_custom_hop();
+    let all_custom_lower = headers._all_custom_names_lowercase();
     let mut emitted_te = false;
     for (name, value, known, sensitive) in headers._iter_outbound() {
         if let Some(kh) = known {
@@ -507,10 +510,14 @@ fn visit_h2_h3_regular_headers<E>(headers: &HeaderMap, skip_host: bool, keep_te_
             }
             emit(name, value, sensitive)?;
         } else {
-            if eq_ascii_ci_fast(name, b"keep-alive") || eq_ascii_ci_fast(name, b"proxy-connection") || (has_nominated_custom && is_custom_connection_nominated(headers, name)) {
+            if (check_custom_hop && (eq_ascii_ci_fast(name, b"keep-alive") || eq_ascii_ci_fast(name, b"proxy-connection"))) || (has_nominated_custom && is_custom_connection_nominated(headers, name)) {
                 continue;
             }
-            emit_lowercased(name, value, sensitive, &mut emit)?;
+            if all_custom_lower {
+                emit(name, value, sensitive)?;
+            } else {
+                emit_lowercased(name, value, sensitive, &mut emit)?;
+            }
         }
     }
     Ok(())

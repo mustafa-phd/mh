@@ -14,9 +14,7 @@
 
 use crate::{
     _swar::{find_byte_from_swar, scan_comma_outside_quotes, scan_quoted_end, word_has_mask},
-    doc_err_enum, ensure, eq_ascii_ci_fast, is_tchar, read_le_u64, scan_quoted_checked, scan_tchar_end,
-    sink::write_atomic,
-    skip_ows, skip_ows_comma as skip_ows_commas, trim_ows, write_quoted_escaped, ByteSink,
+    doc_err_enum, ensure, eq_ascii_ci_fast, is_tchar, read_le_u64, scan_quoted_checked, scan_tchar_end, skip_ows, skip_ows_comma as skip_ows_commas, trim_ows, write_quoted_escaped, ByteSink,
 };
 
 doc_err_enum! { /// Error returned when parsing or encoding an RFC 8288 `Link` header value.
@@ -213,8 +211,8 @@ fn scan_link_value<const VALIDATE: bool>(b: &[u8], mut i: usize) -> Result<(Link
     }
     Ok((LinkValue { target, params: &b[ps..i] }, i))
 }
-#[inline(never)]
-fn write_param(name: &[u8], value: &[u8], out: &mut dyn ByteSink) -> Result<(), LinkError> {
+#[inline]
+fn write_param<S: ByteSink>(name: &[u8], value: &[u8], out: &mut S) -> Result<(), LinkError> {
     ensure!(is_tchar(name), LinkError::InvalidParameter);
     out.try_extend_from_slice(b"; ")?;
     out.try_extend_from_slice(name)?;
@@ -285,10 +283,8 @@ impl<'a> LinkValue<'a> {
         if let Some(n) = try_encode_bare_target(self.target, self.params.is_empty(), out)? {
             return Ok(n);
         }
-        if out.is_unbounded() {
-            out.reserve(self.target.len() + self.params.len() + 2);
-        }
-        write_atomic(out, |s| {
+        let est = self.target.len().saturating_add(self.params.len()).saturating_add(2);
+        crate::sink::stage_atomic::<256, LinkError>(out, est, |s| {
             s.try_push(b'<')?;
             s.try_extend_from_slice(self.target)?;
             s.try_push(b'>')?;
@@ -409,11 +405,8 @@ fn encode_link_value_dyn(target: &[u8], params: &[(&[u8], &[u8])], out: &mut dyn
     if let Some(n) = try_encode_bare_target(target, params.is_empty(), out)? {
         return Ok(n);
     }
-    if out.is_unbounded() {
-        let cap = target.len() + 2 + params.iter().map(|(k, v)| k.len() + v.len() + 5).sum::<usize>();
-        out.reserve(cap);
-    }
-    write_atomic(out, |s| {
+    let est = target.len() + 2 + params.iter().map(|(k, v)| k.len() + v.len() + 5).sum::<usize>();
+    crate::sink::stage_atomic::<256, LinkError>(out, est, |s| {
         s.try_push(b'<')?;
         s.try_extend_from_slice(target)?;
         s.try_push(b'>')?;

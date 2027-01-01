@@ -614,22 +614,35 @@ impl<'a> HardenedResponseHeaders<'a> {
     }
     #[inline]
     fn visit_headers_with_csd<E>(&self, csd: &[u8], mut emit: impl FnMut(&'static [u8], &[u8]) -> Result<(), E>) -> Result<(), E> {
-        let fields: [(&'static [u8], Option<&[u8]>); 10] = [
-            (CrossOriginOpenerPolicy::NAME.as_bytes(), self.coop.map(CrossOriginOpenerPolicy::as_bytes)),
-            (CrossOriginEmbedderPolicy::NAME.as_bytes(), self.coep.map(CrossOriginEmbedderPolicy::as_bytes)),
-            (CrossOriginResourcePolicy::NAME.as_bytes(), self.corp.map(CrossOriginResourcePolicy::as_bytes)),
-            (OriginAgentCluster::NAME.as_bytes(), self.origin_agent_cluster.map(OriginAgentCluster::as_bytes)),
-            (ReferrerPolicy::NAME.as_bytes(), self.referrer_policy.map(ReferrerPolicy::as_bytes)),
-            (XContentTypeOptions::NAME.as_bytes(), self.x_content_type_options.map(XContentTypeOptions::as_bytes)),
-            (XFrameOptions::NAME.as_bytes(), self.x_frame_options.map(XFrameOptions::as_bytes)),
-            (XDnsPrefetchControl::NAME.as_bytes(), self.x_dns_prefetch_control.map(XDnsPrefetchControl::as_bytes)),
-            (XPermittedCrossDomainPolicies::NAME.as_bytes(), self.x_permitted_cross_domain_policies.map(XPermittedCrossDomainPolicies::as_bytes)),
-            (PermissionsPolicy::NAME.as_bytes(), self.permissions_policy.as_ref().map(PermissionsPolicy::as_bytes)),
-        ];
-        for (name, val) in fields {
-            if let Some(v) = val {
-                emit(name, v)?;
-            }
+        if let Some(v) = self.coop {
+            emit(CrossOriginOpenerPolicy::NAME.as_bytes(), v.as_bytes())?;
+        }
+        if let Some(v) = self.coep {
+            emit(CrossOriginEmbedderPolicy::NAME.as_bytes(), v.as_bytes())?;
+        }
+        if let Some(v) = self.corp {
+            emit(CrossOriginResourcePolicy::NAME.as_bytes(), v.as_bytes())?;
+        }
+        if let Some(v) = self.origin_agent_cluster {
+            emit(OriginAgentCluster::NAME.as_bytes(), v.as_bytes())?;
+        }
+        if let Some(v) = self.referrer_policy {
+            emit(ReferrerPolicy::NAME.as_bytes(), v.as_bytes())?;
+        }
+        if let Some(v) = self.x_content_type_options {
+            emit(XContentTypeOptions::NAME.as_bytes(), v.as_bytes())?;
+        }
+        if let Some(v) = self.x_frame_options {
+            emit(XFrameOptions::NAME.as_bytes(), v.as_bytes())?;
+        }
+        if let Some(v) = self.x_dns_prefetch_control {
+            emit(XDnsPrefetchControl::NAME.as_bytes(), v.as_bytes())?;
+        }
+        if let Some(v) = self.x_permitted_cross_domain_policies {
+            emit(XPermittedCrossDomainPolicies::NAME.as_bytes(), v.as_bytes())?;
+        }
+        if let Some(ref v) = self.permissions_policy {
+            emit(PermissionsPolicy::NAME.as_bytes(), v.as_bytes())?;
         }
         if !csd.is_empty() {
             emit(ClearSiteData::NAME.as_bytes(), csd)?;
@@ -648,9 +661,13 @@ impl<'a> HardenedResponseHeaders<'a> {
     }
     /// Invokes `emit(name, value)` for each configured header in deterministic order without heap allocation.
     pub fn visit_headers<E>(&self, emit: impl FnMut(&'static [u8], &[u8]) -> Result<(), E>) -> Result<(), E> {
-        let mut csd_buf = [0u8; 80];
-        let csd_len = self.format_csd(&mut csd_buf);
-        self.visit_headers_with_csd(&csd_buf[..csd_len], emit)
+        if self.clear_site_data.is_some_and(|v| !v.is_empty()) {
+            let mut csd_buf = [0u8; 80];
+            let csd_len = self.format_csd(&mut csd_buf);
+            self.visit_headers_with_csd(&csd_buf[..csd_len], emit)
+        } else {
+            self.visit_headers_with_csd(&[], emit)
+        }
     }
     #[inline]
     fn write_into_slice(&self, dst: &mut [u8], csd: &[u8]) {
@@ -696,7 +713,15 @@ impl<'a> HardenedResponseHeaders<'a> {
     /// Inserts or replaces all configured security headers into `headers` using [`crate::HeaderMap::insert`].
     #[cfg(feature = "alloc")]
     pub fn apply_to_header_map(&self, headers: &mut crate::HeaderMap) -> Result<(), crate::SecureError> {
-        self.visit_headers(|name, val| headers.insert(name, val).map(|_| ()))
+        let mut replaced = false;
+        self.visit_headers(|name, val| {
+            replaced |= headers.insert_custom_lower_prevalidated_no_compact(name, val, true)?;
+            Ok(())
+        })?;
+        if replaced {
+            headers.maybe_compact();
+        }
+        Ok(())
     }
 }
 #[doc = "Result of evaluating W3C Fetch Metadata CSRF / Resource Isolation Policy."]

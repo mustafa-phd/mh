@@ -560,3 +560,203 @@ fn value_control_free_and_relaxed_accumulated_simd_boundaries() {
         }
     }
 }
+
+#[cfg(feature = "alloc")]
+#[test]
+fn header_map_contiguous_vs_linked_iter_fold_and_custom_hop_tracking() {
+    use marbhttp_header_secure::{HeaderMap, KnownHeader, RequestHead};
+
+    let mut map = HeaderMap::new();
+    map.insert(KnownHeader::Host, b"example.com").unwrap();
+    map.insert(b"x-alpha".as_slice(), b"1").unwrap();
+    map.insert(KnownHeader::Accept, b"*/*").unwrap();
+    map.insert(b"x-beta".as_slice(), b"2").unwrap();
+
+    let check_iter_fold_parity = |m: &HeaderMap| {
+        let next_iter: Vec<_> = m.iter().collect();
+        let fold_iter = m.iter().fold(Vec::new(), |mut acc, x| {
+            acc.push(x);
+            acc
+        });
+        assert_eq!(next_iter, fold_iter);
+
+        let next_flags: Vec<_> = m.iter_with_flags().collect();
+        let fold_flags = m.iter_with_flags().fold(Vec::new(), |mut acc, x| {
+            acc.push(x);
+            acc
+        });
+        assert_eq!(next_flags, fold_flags);
+
+        let next_idx: Vec<_> = m.iter_with_indexing_modes().collect();
+        let fold_idx = m.iter_with_indexing_modes().fold(Vec::new(), |mut acc, x| {
+            acc.push(x);
+            acc
+        });
+        assert_eq!(next_idx, fold_idx);
+
+        let next_out: Vec<_> = m._iter_outbound().collect();
+        let fold_out = m._iter_outbound().fold(Vec::new(), |mut acc, x| {
+            acc.push(x);
+            acc
+        });
+        assert_eq!(next_out, fold_out);
+
+        let next_vals: Vec<_> = m.values().collect();
+        let fold_vals = m.values().fold(Vec::new(), |mut acc, x| {
+            acc.push(x);
+            acc
+        });
+        assert_eq!(next_vals, fold_vals);
+    };
+
+    // Contiguous fast path (no removals yet).
+    check_iter_fold_parity(&map);
+
+    // Linked slow path (after middle removal + subsequent append).
+    assert!(map.remove(b"x-alpha".as_slice()));
+    map.insert(b"x-gamma".as_slice(), b"3").unwrap();
+    check_iter_fold_parity(&map);
+
+    // Custom hop-by-hop tracking via insert, entry().or_insert(), sanitize_hop_by_hop, and H2/H3 lowering.
+    let mut hop = HeaderMap::new();
+    hop.insert(KnownHeader::Host, b"example.com").unwrap();
+    hop.entry(b"Keep-Alive".as_slice()).or_insert(b"timeout=5").unwrap();
+    hop.insert(b"Proxy-Connection".as_slice(), b"keep-alive").unwrap();
+    hop.insert(b"X-Custom-Header".as_slice(), b"ok").unwrap();
+
+    let mut req = RequestHead::new(b"GET", b"/test").unwrap();
+    *req.headers_mut() = hop.clone();
+    let mut lowered = Vec::new();
+    req.visit_h2_h3_headers(b"https", Some(b"example.com"), |n, v, _| -> Result<(), ()> {
+        lowered.push((n.to_vec(), v.to_vec()));
+        Ok(())
+    })
+    .unwrap();
+    assert!(!lowered.iter().any(|(n, _)| n == b"keep-alive" || n == b"proxy-connection"));
+    assert!(lowered.iter().any(|(n, v)| n == b"x-custom-header" && v == b"ok"));
+
+    hop.sanitize_hop_by_hop(true);
+    assert!(hop.get(b"keep-alive".as_slice()).is_none());
+    assert!(hop.get(b"proxy-connection".as_slice()).is_none());
+    assert_eq!(hop.get(b"x-custom-header".as_slice()), Some(b"ok".as_slice()));
+
+    // Retain + shrink_to_fit preserves custom hop-by-hop tracking.
+    let mut hop2 = HeaderMap::new();
+    hop2.insert(b"keep-alive".as_slice(), b"timeout=10").unwrap();
+    hop2.insert(b"x-drop".as_slice(), b"1").unwrap();
+    hop2.retain(|n, _| !n.eq_ignore_ascii_case(b"x-drop"));
+    hop2.shrink_to_fit();
+    hop2.sanitize_hop_by_hop(true);
+    assert!(hop2.get(b"keep-alive".as_slice()).is_none());
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn cors_single_token_vary_and_extensions_clear_reuse() {
+    use marbhttp_header_secure::{
+        cors::{AccessControlAllowOrigin, CorsDecision, CorsMethod, CorsMethodMask},
+        Extensions, HeaderMap, KnownHeader,
+    };
+
+    let mut allow_methods = CorsMethodMask::EMPTY;
+    allow_methods.insert(CorsMethod::Get);
+    allow_methods.insert(CorsMethod::Post);
+
+    let decision = CorsDecision {
+        allow_origin: AccessControlAllowOrigin::Any,
+        allow_credentials: false,
+        allow_methods,
+        allow_headers: &[],
+        allow_any_header: false,
+        expose_headers: &[],
+        max_age: Some(600),
+        vary_origin: true,
+        vary_request_method: true,
+        vary_request_headers: false,
+        allow_private_network: false,
+        vary_request_private_network: false,
+    };
+
+    // Single-token Vary fast paths: existing Origin, existing non-CORS token, existing *, and OWS-padded *.
+    for (initial, expected_vary) in
+        [(b"Origin".as_slice(), b"Origin, Access-Control-Request-Method".as_slice()), (b"Accept-Encoding", b"Accept-Encoding, Origin, Access-Control-Request-Method"), (b"*", b"*"), (b" * ", b"*")]
+    {
+        let mut h = HeaderMap::new();
+        h.insert(KnownHeader::Vary, initial).unwrap();
+        decision.apply_to_headers(&mut h).unwrap();
+        assert_eq!(h.get(KnownHeader::Vary), Some(expected_vary));
+        assert_eq!(h.get(KnownHeader::AccessControlAllowMethods), Some(b"GET, POST".as_slice()));
+        assert_eq!(h.get(KnownHeader::AccessControlMaxAge), Some(b"600".as_slice()));
+    }
+
+    // Single-token Origin-only decision with OWS-padded existing Origin.
+    let origin_only = CorsDecision {
+        allow_origin: AccessControlAllowOrigin::Any,
+        allow_credentials: false,
+        allow_methods: CorsMethodMask::EMPTY,
+        allow_headers: &[],
+        allow_any_header: false,
+        expose_headers: &[],
+        max_age: None,
+        vary_origin: true,
+        vary_request_method: false,
+        vary_request_headers: false,
+        allow_private_network: false,
+        vary_request_private_network: false,
+    };
+    let mut h_ows = HeaderMap::new();
+    h_ows.insert(KnownHeader::Vary, b" Origin ").unwrap();
+    origin_only.apply_to_headers(&mut h_ows).unwrap();
+    assert_eq!(h_ows.get(KnownHeader::Vary), Some(b"Origin".as_slice()));
+
+    // Extensions get_or_insert_with hit, promotion, clear, and reuse.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Tag<const N: usize>(u32);
+    let mut ext = Extensions::new();
+    assert_eq!(*ext.get_or_insert_with(|| Tag::<1>(1)), Tag::<1>(1));
+    *ext.get_or_insert_with(|| Tag::<1>(99)) = Tag::<1>(2);
+    assert_eq!(ext.get::<Tag<1>>(), Some(&Tag::<1>(2)));
+    ext.clear();
+    assert!(ext.is_empty());
+    ext.get_or_insert_with(|| Tag::<1>(10));
+    ext.get_or_insert_with(|| Tag::<2>(20));
+    ext.get_or_insert_with(|| Tag::<3>(30));
+    ext.get_or_insert_with(|| Tag::<4>(40));
+    ext.get_or_insert_with(|| Tag::<5>(50));
+    assert_eq!((ext.len(), ext.get::<Tag<5>>()), (5, Some(&Tag::<5>(50))));
+    ext.clear();
+    assert!(ext.is_empty());
+    assert_eq!(*ext.get_or_insert_with(|| Tag::<2>(77)), Tag::<2>(77));
+    assert_eq!(ext.len(), 1);
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn cache_policy_no_vary_search_single_pass_and_revalidation() {
+    use marbhttp_header_secure::cache::{CachePolicy, CacheRequest, CacheResponse};
+
+    let t0 = 1_700_000_000u64;
+    let req_hdrs = [(b"host".as_slice(), b"example.com".as_slice())];
+    let req1 = CacheRequest::new(b"GET", b"/items?a=1&b=2", &req_hdrs);
+    let req_reordered = CacheRequest::new(b"GET", b"/items?b=2&a=1", &req_hdrs);
+    let req_diff_a = CacheRequest::new(b"GET", b"/items?a=9&b=2", &req_hdrs);
+    let req_diff_b = CacheRequest::new(b"GET", b"/items?a=1&b=9", &req_hdrs);
+
+    // 1. params=("a"), key-order
+    let resp_list_hdrs = [(b"cache-control".as_slice(), b"max-age=60".as_slice()), (b"etag", b"\"v1\""), (b"no-vary-search", b"params=(\"a\"), key-order")];
+    let resp_list = CacheResponse::new(200, &resp_list_hdrs);
+    let pol = CachePolicy::new(&req1, &resp_list, t0);
+    assert_eq!(pol.no_vary_search(), Some(b"params=(\"a\"), key-order".as_slice()));
+    assert!(pol.satisfies_without_revalidation(&req_reordered, t0 + 10));
+    assert!(pol.satisfies_without_revalidation(&req_diff_a, t0 + 10));
+    assert!(!pol.satisfies_without_revalidation(&req_diff_b, t0 + 10));
+
+    // 2. 304 revalidation updating No-Vary-Search to params, except=("a")
+    let resp_304_hdrs = [(b"cache-control".as_slice(), b"max-age=120".as_slice()), (b"etag", b"\"v1\""), (b"no-vary-search", b"params, except=(\"a\")")];
+    let resp_304 = CacheResponse::new(304, &resp_304_hdrs);
+    let reval = pol.revalidated_policy_at(&req1, &resp_304, t0 + 70, t0 + 70);
+    assert!(!reval.modified);
+    assert_eq!(reval.policy.no_vary_search(), Some(b"params, except=(\"a\")".as_slice()));
+    assert!(!reval.policy.satisfies_without_revalidation(&req_diff_a, t0 + 80));
+    assert!(reval.policy.satisfies_without_revalidation(&req_diff_b, t0 + 80));
+}

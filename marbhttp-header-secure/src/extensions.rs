@@ -194,26 +194,29 @@ impl ExtensionsInner {
     }
     #[inline]
     fn get_or_insert_slot(&mut self, tid: TypeId, make: impl FnOnce() -> Box<dyn AnyClone>) -> &mut dyn Any {
-        if let Self::Small { entries, len, seed } = self {
+        let small_hit = if let Self::Small { entries, len, seed } = self {
             let n = (*len as usize).min(SMALL_CAP);
-            if n >= SMALL_CAP && !entries[..n].iter().any(|slot| slot.as_ref().is_some_and(|(id, _)| *id == tid)) {
+            let found = entries[..n].iter().position(|slot| slot.as_ref().is_some_and(|(id, _)| *id == tid));
+            if found.is_none() && n >= SMALL_CAP {
                 let s = *seed;
                 *len = 0;
                 let mut taken = core::mem::take(entries);
                 *self = Self::Map(Self::build_promoted_map(&mut taken, s));
             }
-        }
+            found
+        } else {
+            None
+        };
         match self {
             Self::Small { entries, len, .. } => {
-                let n = (*len as usize).min(SMALL_CAP);
-                if let Some(idx) = entries[..n].iter().position(|slot| slot.as_ref().is_some_and(|(id, _)| *id == tid)) {
-                    let (_, val) = entries[idx].get_or_insert_with(|| (tid, make()));
+                if let Some(i) = small_hit {
+                    let (_, val) = entries[i].get_or_insert_with(|| (tid, make()));
                     val.as_mut().as_any_mut()
                 } else {
+                    let n = (*len as usize).min(SMALL_CAP - 1);
                     let val = make();
-                    let slot_idx = n.min(SMALL_CAP - 1);
-                    let (_, val) = entries[slot_idx].insert((tid, val));
-                    *len = (slot_idx + 1) as u8;
+                    let (_, val) = entries[n].insert((tid, val));
+                    *len = (n + 1) as u8;
                     val.as_mut().as_any_mut()
                 }
             }
@@ -266,18 +269,27 @@ impl ExtensionsInner {
     fn clear(&mut self) {
         match self {
             Self::Small { entries, len, .. } => {
-                if *len > 0 {
+                let n = (*len as usize).min(SMALL_CAP);
+                if n > 0 {
                     *len = 0;
-                    let taken = core::mem::take(entries);
-                    drop(taken);
+                    for slot in &mut entries[..n] {
+                        *slot = None;
+                    }
                 }
             }
             Self::Map(kv) => {
                 if kv.len() > 0 {
-                    kv.keys.fill(INTMAP_EMPTY);
+                    let mut rem = kv.len;
                     kv.len = 0;
-                    for slot in kv.vals.iter_mut() {
-                        let _ = slot.take();
+                    kv.keys.fill(INTMAP_EMPTY);
+                    for v in &mut kv.vals {
+                        if v.is_some() {
+                            *v = None;
+                            rem -= 1;
+                            if rem == 0 {
+                                break;
+                            }
+                        }
                     }
                 }
             }

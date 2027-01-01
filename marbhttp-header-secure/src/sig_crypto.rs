@@ -717,6 +717,10 @@ impl CachedPoint {
     const fn from_point(p: Point) -> Self {
         Self { y_minus_x: p.y.sub(p.x), y_plus_x: p.y.add(p.x), z2: p.z.add(p.z), t2d: p.t.mul(Fe::D2) }
     }
+    #[inline(always)]
+    const fn neg(self) -> Self {
+        Self { y_minus_x: self.y_plus_x, y_plus_x: self.y_minus_x, z2: self.z2, t2d: self.t2d.neg() }
+    }
 }
 /// Extended twisted Edwards point `(X : Y : Z : T)` with `x = X/Z`, `y = Y/Z`, `x*y = T/Z`.
 #[derive(Clone, Copy)]
@@ -777,28 +781,7 @@ const fn build_base_table() -> [[NielsPoint; 8]; 16] {
     }
     table
 }
-const fn build_base_window_16() -> [NielsPoint; 16] {
-    let mut pts = [Point::IDENTITY; 15];
-    let base_cached = CachedPoint::from_point(Point::BASE);
-    let mut cur = Point::BASE;
-    pts[0] = cur;
-    let mut i = 1usize;
-    while i < 15 {
-        cur = cur.add_cached(base_cached);
-        pts[i] = cur;
-        i += 1;
-    }
-    let niels = batch_to_niels(&pts);
-    let mut out = [NielsPoint::IDENTITY; 16];
-    let mut j = 0usize;
-    while j < 15 {
-        out[j + 1] = niels[j];
-        j += 1;
-    }
-    out
-}
 static BASE_TABLE: crate::Aligned64<[[NielsPoint; 8]; 16]> = crate::Aligned64(build_base_table());
-static BASE_WINDOW_16: crate::Aligned64<[NielsPoint; 16]> = crate::Aligned64(build_base_window_16());
 impl Point {
     const IDENTITY: Self = Self { x: Fe::ZERO, y: Fe::ONE, z: Fe::ONE, t: Fe::ZERO };
     /// Standard Ed25519 base point `B` (RFC 8032 §5.1).
@@ -809,8 +792,8 @@ impl Point {
         t: Fe([1_841_354_044_333_475, 16_398_895_984_059, 755_974_180_946_558, 900_171_276_175_154, 1_821_297_809_914_039]),
     };
     /// Dedicated doubling for `a = -1` twisted Edwards curves (`dbl-2008-hwcd`).
-    #[inline]
-    const fn double(self) -> Self {
+    #[inline(always)]
+    const fn double_inner<const WITH_T: bool>(self) -> Self {
         let a = self.x.sq();
         let b = self.y.sq();
         let c = self.z.sq();
@@ -819,20 +802,16 @@ impl Point {
         let f = c.sub(g);
         let h = a.add(b);
         let e = self.x.add(self.y).sq().sub(h);
-        Self { x: e.mul(f), y: g.mul(h), z: f.mul(g), t: e.mul(h) }
+        Self { x: e.mul(f), y: g.mul(h), z: f.mul(g), t: if WITH_T { e.mul(h) } else { Fe::ZERO } }
+    }
+    #[inline]
+    const fn double(self) -> Self {
+        self.double_inner::<true>()
     }
     /// Doubling without computing `T` (safe when immediately followed by another doubling).
     #[inline]
     const fn double_no_t(self) -> Self {
-        let a = self.x.sq();
-        let b = self.y.sq();
-        let c = self.z.sq();
-        let c = c.add(c);
-        let g = b.sub2(a);
-        let f = c.sub(g);
-        let h = a.add(b);
-        let e = self.x.add(self.y).sq().sub(h);
-        Self { x: e.mul(f), y: g.mul(h), z: f.mul(g), t: Fe::ZERO }
+        self.double_inner::<false>()
     }
     /// Complete unified addition with a [`CachedPoint`] (`add-2008-hwcd-3`).
     #[inline]
@@ -864,18 +843,38 @@ impl Point {
     const fn neg(self) -> Self {
         Self { x: self.x.neg(), y: self.y, z: self.z, t: self.t.neg() }
     }
-    fn build_window_table(self) -> [CachedPoint; 16] {
-        let mut table = [CachedPoint::IDENTITY; 16];
+    fn build_window_table(self) -> [CachedPoint; 8] {
+        let mut table = [CachedPoint::IDENTITY; 8];
         let p_cached = CachedPoint::from_point(self);
-        table[1] = p_cached;
+        table[0] = p_cached;
         let mut cur = self;
-        let mut i = 2usize;
-        while i < 16 {
+        let mut i = 1usize;
+        while i < 8 {
             cur = cur.add_cached(p_cached);
             table[i] = CachedPoint::from_point(cur);
             i += 1;
         }
         table
+    }
+    #[inline]
+    fn recode_radix16(scalar: &[u8; 32]) -> [i8; 64] {
+        let mut e = [0i8; 64];
+        let mut i = 0usize;
+        while i < 32 {
+            e[2 * i] = (scalar[i] & 0x0f) as i8;
+            e[2 * i + 1] = (scalar[i] >> 4) as i8;
+            i += 1;
+        }
+        let mut carry = 0i8;
+        let mut j = 0usize;
+        while j < 63 {
+            e[j] += carry;
+            carry = (e[j] + 8) >> 4;
+            e[j] -= carry << 4;
+            j += 1;
+        }
+        e[63] += carry;
+        e
     }
     #[inline]
     fn ct_lookup_niels(table: &[NielsPoint; 8], digit: i8) -> NielsPoint {
@@ -893,22 +892,7 @@ impl Point {
     }
     /// Constant-time fixed-base scalar multiplication `scalar * B` for `scalar < 2^255`.
     fn scalar_mul_base(scalar: &[u8; 32]) -> Self {
-        let mut e = [0i8; 64];
-        let mut i = 0usize;
-        while i < 32 {
-            e[2 * i] = (scalar[i] & 0x0f) as i8;
-            e[2 * i + 1] = (scalar[i] >> 4) as i8;
-            i += 1;
-        }
-        let mut carry = 0i8;
-        let mut j = 0usize;
-        while j < 63 {
-            e[j] += carry;
-            carry = (e[j] + 8) >> 4;
-            e[j] -= carry << 4;
-            j += 1;
-        }
-        e[63] += carry;
+        let mut e = Self::recode_radix16(scalar);
         let mut acc = Self::IDENTITY;
         let mut pass = 4usize;
         while pass > 0 {
@@ -925,31 +909,33 @@ impl Point {
         zeroize_slice(&mut e, 0i8);
         acc
     }
-    /// Variable-time 4-bit Shamir's trick `s1 * B + s2 * p2` for public verification inputs.
+    /// Variable-time signed radix-16 Shamir's trick `s1 * B + s2 * p2` for public verification inputs.
     fn double_scalar_mul_base(s1: &[u8; 32], s2: &[u8; 32], p2: Self) -> Self {
+        let e1 = Self::recode_radix16(s1);
+        let e2 = Self::recode_radix16(s2);
         let t2 = p2.build_window_table();
         let mut acc = Self::IDENTITY;
         let mut started = false;
         let mut nibble_idx = 64usize;
         while nibble_idx > 0 {
             nibble_idx -= 1;
-            let byte_idx = nibble_idx >> 1;
-            let shift = (nibble_idx & 1) << 2;
-            let n1 = (s1[byte_idx] >> shift) & 0x0f;
-            let n2 = (s2[byte_idx] >> shift) & 0x0f;
+            let d1 = e1[nibble_idx];
+            let d2 = e2[nibble_idx];
             if !started {
-                if (n1 | n2) == 0 {
+                if (d1 | d2) == 0 {
                     continue;
                 }
                 started = true;
             } else {
                 acc = acc.double_no_t().double_no_t().double_no_t().double();
             }
-            if n1 != 0 {
-                acc = acc.add_niels(BASE_WINDOW_16[n1 as usize]);
+            if d1 != 0 {
+                let pt = BASE_TABLE[0][(d1.unsigned_abs() - 1) as usize];
+                acc = acc.add_niels(if d1 > 0 { pt } else { pt.neg() });
             }
-            if n2 != 0 {
-                acc = acc.add_cached(t2[n2 as usize]);
+            if d2 != 0 {
+                let pt = t2[(d2.unsigned_abs() - 1) as usize];
+                acc = acc.add_cached(if d2 > 0 { pt } else { pt.neg() });
             }
         }
         acc
@@ -1034,30 +1020,19 @@ fn reduce_512_mod_l(x: &[u64; 8]) -> [u8; 32] {
     const M16: [u64; 3] = [0x8126_31a5_cf5d_3ed0, 0x4def_9dea_2f79_cd65, 0x0000_0000_0000_0001];
     const THREE_L: [u64; 4] = [0x0837_294f_16e1_7bc7, 0x3e9c_ed9b_e8e6_d683, 0x0000_0000_0000_0000, 0x3000_0000_0000_0000];
     let mut y = [x[0], x[1], x[2], x[3], 0u64, 0u64];
-    for (i, &xi) in [x[4], x[5]].iter().enumerate() {
-        let mut carry = 0u128;
-        for j in 0..4 {
-            let acc = (y[i + j] as u128) + (xi as u128) * (C256[j] as u128) + carry;
-            (y[i + j], carry) = (acc as u64, acc >> 64);
-        }
-        let mut k = i + 4;
-        while k < 6 {
-            let acc = (y[k] as u128) + carry;
-            (y[k], carry) = (acc as u64, acc >> 64);
-            k += 1;
-        }
-    }
-    for (i, &xi) in [x[6], x[7]].iter().enumerate() {
-        let mut carry = 0u128;
-        for j in 0..4 {
-            let acc = (y[i + j] as u128) + (xi as u128) * (C384[j] as u128) + carry;
-            (y[i + j], carry) = (acc as u64, acc >> 64);
-        }
-        let mut k = i + 4;
-        while k < 6 {
-            let acc = (y[k] as u128) + carry;
-            (y[k], carry) = (acc as u64, acc >> 64);
-            k += 1;
+    for (xs, coeff) in [([x[4], x[5]], C256), ([x[6], x[7]], C384)] {
+        for (i, &xi) in xs.iter().enumerate() {
+            let mut carry = 0u128;
+            for j in 0..4 {
+                let acc = (y[i + j] as u128) + (xi as u128) * (coeff[j] as u128) + carry;
+                (y[i + j], carry) = (acc as u64, acc >> 64);
+            }
+            let mut k = i + 4;
+            while k < 6 {
+                let acc = (y[k] as u128) + carry;
+                (y[k], carry) = (acc as u64, acc >> 64);
+                k += 1;
+            }
         }
     }
     let mut p = [0u64; 4];

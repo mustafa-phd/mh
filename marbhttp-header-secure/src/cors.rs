@@ -794,23 +794,24 @@ mod alloc_helpers {
         Some(tab)
     }
 
-    const VARY_PARTS: [&[u8]; 4] = [b"Origin", b"Access-Control-Request-Method", b"Access-Control-Request-Headers", b"Access-Control-Request-Private-Network"];
-
-    #[inline]
-    fn format_vary_mask(mask: usize, buf: &mut [u8; 112]) -> &[u8] {
-        let mut pos = 0usize;
-        for (bit, &part) in VARY_PARTS.iter().enumerate() {
-            if (mask & (1 << bit)) != 0 {
-                if pos > 0 {
-                    buf[pos..pos + 2].copy_from_slice(b", ");
-                    pos += 2;
-                }
-                buf[pos..pos + part.len()].copy_from_slice(part);
-                pos += part.len();
-            }
-        }
-        &buf[..pos]
-    }
+    const VARY_MASK_TABLE: [&[u8]; 16] = [
+        b"",
+        b"Origin",
+        b"Access-Control-Request-Method",
+        b"Origin, Access-Control-Request-Method",
+        b"Access-Control-Request-Headers",
+        b"Origin, Access-Control-Request-Headers",
+        b"Access-Control-Request-Method, Access-Control-Request-Headers",
+        b"Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
+        b"Access-Control-Request-Private-Network",
+        b"Origin, Access-Control-Request-Private-Network",
+        b"Access-Control-Request-Method, Access-Control-Request-Private-Network",
+        b"Origin, Access-Control-Request-Method, Access-Control-Request-Private-Network",
+        b"Access-Control-Request-Headers, Access-Control-Request-Private-Network",
+        b"Origin, Access-Control-Request-Headers, Access-Control-Request-Private-Network",
+        b"Access-Control-Request-Method, Access-Control-Request-Headers, Access-Control-Request-Private-Network",
+        b"Origin, Access-Control-Request-Method, Access-Control-Request-Headers, Access-Control-Request-Private-Network",
+    ];
 
     #[inline]
     fn vary_cors_bit(tok: &[u8]) -> u8 {
@@ -908,8 +909,7 @@ mod alloc_helpers {
         }
         let missing_cors = (state.vary_mask as u8) & !seen_cors_mask;
         if missing_cors != 0 {
-            let mut vary_buf = [0u8; 112];
-            append_vary_sep(&mut merged, format_vary_mask(missing_cors as usize, &mut vary_buf));
+            append_vary_sep(&mut merged, VARY_MASK_TABLE[missing_cors as usize]);
         }
         VaryHeapOutcome::Merged(merged)
     }
@@ -919,8 +919,51 @@ mod alloc_helpers {
             return Ok(());
         }
         if !headers.contains_key(KnownHeader::Vary) {
-            let mut vary_buf = [0u8; 112];
-            return insert_vary(headers, format_vary_mask(vary_mask, &mut vary_buf));
+            return insert_vary(headers, VARY_MASK_TABLE[vary_mask & 15]);
+        }
+        let mut fast_vary = ([0u8; 256], 0usize);
+        let mut fast_vary_set = false;
+        {
+            let mut iter = headers.get_all(KnownHeader::Vary);
+            if let Some(first) = iter.next()
+                && iter.next().is_none()
+                && !first.contains(&b',')
+            {
+                let tok = trim_ows(first);
+                if tok == b"*" {
+                    if first == b"*" {
+                        return Ok(());
+                    }
+                    fast_vary.0[0] = b'*';
+                    fast_vary.1 = 1;
+                    fast_vary_set = true;
+                } else if !tok.is_empty() {
+                    let missing = (vary_mask as u8) & !vary_cors_bit(tok);
+                    if missing == 0 {
+                        if first.len() == tok.len() {
+                            return Ok(());
+                        }
+                        if tok.len() <= 256 {
+                            fast_vary.0[..tok.len()].copy_from_slice(tok);
+                            fast_vary.1 = tok.len();
+                            fast_vary_set = true;
+                        }
+                    } else {
+                        let extra = VARY_MASK_TABLE[missing as usize];
+                        let total = tok.len() + 2 + extra.len();
+                        if total <= 256 {
+                            fast_vary.0[..tok.len()].copy_from_slice(tok);
+                            fast_vary.0[tok.len()..tok.len() + 2].copy_from_slice(b", ");
+                            fast_vary.0[tok.len() + 2..total].copy_from_slice(extra);
+                            fast_vary.1 = total;
+                            fast_vary_set = true;
+                        }
+                    }
+                }
+            }
+        }
+        if fast_vary_set {
+            return insert_vary(headers, &fast_vary.0[..fast_vary.1]);
         }
         let seed = crate::_swar::next_intmap_seed();
         let (mut stack_buf, mut stack_len) = ([0u8; 256], 0usize);
@@ -997,8 +1040,7 @@ mod alloc_helpers {
             }
             return insert_vary(headers, &stack_buf[..stack_len]);
         }
-        let mut vary_buf = [0u8; 112];
-        let extra = format_vary_mask(missing_cors as usize, &mut vary_buf);
+        let extra = VARY_MASK_TABLE[missing_cors as usize];
         let sep = usize::from(stack_len > 0) * 2;
         let total = stack_len + sep + extra.len();
         if total > stack_buf.len() {
@@ -1128,15 +1170,20 @@ impl CorsDecision<'_> {
             static STD: crate::Aligned64<[CorsMethod<'static>; 9]> =
                 crate::Aligned64([CorsMethod::Get, CorsMethod::Head, CorsMethod::Post, CorsMethod::Put, CorsMethod::Delete, CorsMethod::Connect, CorsMethod::Options, CorsMethod::Trace, CorsMethod::Patch]);
             let mut mstack = [0u8; 64];
-            let mut sink = crate::SliceSink::new(&mut mstack);
-            for m in STD.iter().copied().filter(|&m| self.allow_methods.contains(m)) {
-                if !sink.is_empty() {
-                    let _ = sink.try_extend_from_slice(b", ");
+            let mut pos = 0usize;
+            for m in STD.0 {
+                if self.allow_methods.contains(m) {
+                    let b = m.as_bytes();
+                    if pos != 0 {
+                        mstack[pos..pos + 2].copy_from_slice(b", ");
+                        pos += 2;
+                    }
+                    mstack[pos..pos + b.len()].copy_from_slice(b);
+                    pos += b.len();
                 }
-                let _ = sink.try_extend_from_slice(m.as_bytes());
             }
-            if !sink.is_empty() {
-                headers.insert_known_prevalidated_no_compact(KnownHeader::AccessControlAllowMethods, sink.as_slice(), true)?;
+            if pos != 0 {
+                headers.insert_known_prevalidated_no_compact(KnownHeader::AccessControlAllowMethods, &mstack[..pos], true)?;
             }
         }
         if let Some(val) = allow_hdrs_val {
@@ -1147,10 +1194,8 @@ impl CorsDecision<'_> {
         }
         if let Some(age) = self.max_age {
             let mut astack = [0u8; 24];
-            let age_len = encode_max_age(age, &mut crate::SliceSink::new(&mut astack)).map_err(|_| crate::SecureError::MalformedHeaderValue)?;
-            if age_len != 0 {
-                headers.insert_known_prevalidated_no_compact(KnownHeader::AccessControlMaxAge, &astack[..age_len], true)?;
-            }
+            let start = crate::fmt_u64_back(age, &mut astack);
+            headers.insert_known_prevalidated_no_compact(KnownHeader::AccessControlMaxAge, &astack[start..], true)?;
         }
         if self.allow_private_network {
             headers.insert(b"access-control-allow-private-network", b"true")?;
