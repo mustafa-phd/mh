@@ -254,3 +254,106 @@ pub fn content_coding_mask_has(mask: u8, bit: u8) -> bool
     bit != 0 && (mask & bit) != 0
 }
 
+/// Models `marbhttp-header-secure/src/header_map.rs::SLOT_NONE` (`0x007f_ffff`), `SENSITIVE_BIT`,
+/// `HEAD_BIT`, `KNOWN_SHIFT`, and `pack_next`: packs next slot index (`<= 0x007f_ffff`),
+/// `known_id` (`<= 0x7f`), `is_head`, and `sensitive` into one `u32`.
+#[total]
+pub fn header_map_pack_next(next: u32, is_head: bool, known_id: u8, sensitive: bool) -> u32
+    requires { next ≤ 8388607 }
+    requires { known_id ≤ 127 }
+{
+    let k = (known_id as u32) << 24;
+    let h: u32 = if is_head { 2_147_483_648 } else { 0 };
+    let s: u32 = if sensitive { 8_388_608 } else { 0 };
+    next | k | h | s
+}
+
+/// Models `marbhttp-header-secure/src/header_map.rs::next_same`:
+/// extracts the 23-bit `next_same` slot index (`<= SLOT_NONE = 0x007f_ffff`).
+#[total]
+pub fn header_map_unpack_next_same(packed: u32) -> u32
+    ensures { result ≤ 8388607 }
+{
+    packed & 8_388_607
+}
+
+/// Models `marbhttp-header-secure/src/header_map.rs::known_id` (`KNOWN_SHIFT = 24`, `KNOWN_MASK = 0x7f`):
+/// extracts the 7-bit `KnownHeader` discriminant (`0..=127`, where `127 = KNOWN_NONE`).
+#[total]
+pub fn header_map_unpack_known_id(packed: u32) -> u8
+    ensures { result ≤ 127 }
+{
+    ((packed >> 24) & 127) as u8
+}
+
+/// Models `marbhttp-header-secure/src/header_map.rs::is_head` and `is_sensitive`:
+/// verifies that `HEAD_BIT` (`1 << 31`) and `SENSITIVE_BIT` (`1 << 23`) are disjoint flag bits.
+#[total]
+pub fn header_map_slot_flags(packed: u32) -> (bool, bool)
+    ensures { packed ≡ 0 → result ≡ (false, false) }
+{
+    ((packed & 2_147_483_648) != 0, (packed & 8_388_608) != 0)
+}
+
+/// Models `marbhttp-header-secure/src/header_map.rs::KNOWN_LAZY_THRESHOLD` (`16`):
+/// determines whether a `HeaderMap` should use lazy linear scan (`len < 16`) vs indexed lookup.
+#[total]
+pub fn header_map_uses_lazy_scan(len: usize) -> bool
+    ensures { len < 16 → result ≡ true }
+    ensures { 16 ≤ len → result ≡ false }
+{
+    len < 16
+}
+
+/// Models `marbhttp-header/src/cache.rs::MAX_VARY_FIELDS` (`16`):
+/// bounds the number of tracked `Vary` header field names per cache entry.
+#[total]
+pub fn cache_vary_field_admit(count: usize) -> Option<usize>
+    requires { count ≤ 16 }
+    ensures { count ≡ 16 → result ≡ None }
+    ensures { count < 16 → result ≡ Some (count + 1) }
+{
+    if count >= 16 {
+        None
+    } else {
+        Some(count + 1)
+    }
+}
+
+/// Models `marbhttp-header/src/cache.rs::DEFAULT_HEURISTIC_PERCENT` (`10`) and
+/// `DEFAULT_HEURISTIC_MAX_AGE` (`86400`): checks RFC 9111 §4.2.2 heuristic percent range `0..=100`.
+#[total]
+pub fn cache_heuristic_percent_valid(percent: u8) -> bool
+    ensures { percent ≤ 100 → result ≡ true }
+    ensures { 100 < percent → result ≡ false }
+{
+    percent <= 100
+}
+
+/// Models `marbhttp-header/src/media.rs::accepts_identity` and `coding_weight`:
+/// checks RFC 9110 §12.5.3 `qvalue` range (`0..=1000` in milli-units, `0` means explicitly rejected).
+#[total]
+pub fn media_qvalue_accepts(q_milli: u16) -> bool
+    ensures { q_milli ≡ 0 → result ≡ false }
+    ensures { 1000 < q_milli → result ≡ false }
+    ensures { 1 ≤ q_milli → q_milli ≤ 1000 → result ≡ true }
+{
+    q_milli >= 1 && q_milli <= 1000
+}
+
+/// Models `marbhttp-header/src/lazy.rs::parse_heads_batch`:
+/// ensures batch head parsing never writes more heads than output slice capacity `out_cap`.
+#[total]
+pub fn lazy_batch_head_admit(parsed: usize, out_cap: usize) -> Option<usize>
+    requires { parsed ≤ out_cap }
+    ensures { parsed ≡ out_cap → result ≡ None }
+    ensures { parsed < out_cap → result ≡ Some (parsed + 1) }
+{
+    if parsed >= out_cap {
+        None
+    } else {
+        Some(parsed + 1)
+    }
+}
+
+

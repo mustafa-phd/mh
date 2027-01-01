@@ -356,4 +356,63 @@ pub fn bhttp_is_known_length_indicator(indicator: u64) -> Option<bool>
     }
 }
 
+/// Models `marbhttp-header-secure/src/sink.rs::SliceSink::remaining` and `BoundedVecSink`:
+/// checked write of `add` bytes into a sink with `written <= limit`.
+#[total]
+pub fn sink_write_checked(written: usize, add: usize, limit: usize) -> Option<usize>
+    requires { written ≤ limit }
+    ensures { limit - written < add → result ≡ None }
+    ensures { add ≤ limit - written → result ≡ Some (written + add) }
+{
+    if add > limit - written {
+        None
+    } else {
+        Some(written + add)
+    }
+}
+
+/// Models `marbhttp-header-secure/src/sink.rs::write_atomic`:
+/// on rollback after a failed multi-part write, restores sink length to `mark <= current`.
+#[total]
+pub fn sink_atomic_rollback_len(mark: usize, current: usize, ok: bool) -> usize
+    requires { mark ≤ current }
+    ensures { ok ≡ true → result ≡ current }
+    ensures { ok ≡ false → result ≡ mark }
+    ensures { result ≤ current }
+{
+    if ok {
+        current
+    } else {
+        mark
+    }
+}
+
+/// Models `marbhttp-header-secure/src/transcode.rs::weaken_etag`:
+/// weakening a strong ETag (`"abc"`) prepends `W/` (`+2` bytes); an already-weak ETag stays unchanged.
+#[total]
+pub fn transcode_weakened_etag_len(etag_len: usize, already_weak: bool) -> usize
+    requires { etag_len ≤ 65535 }
+    ensures { already_weak ≡ true → result ≡ etag_len }
+    ensures { already_weak ≡ false → result ≡ etag_len + 2 }
+{
+    if already_weak {
+        etag_len
+    } else {
+        etag_len + 2
+    }
+}
+
+/// Models `marbhttp-header-secure/src/binary_http.rs::regular_headers` (`32`-byte overhead):
+/// computes RFC 9292 / HPACK / QPACK field-entry accounting size `name_len + val_len + 32`.
+#[total]
+pub fn bhttp_field_accounting_size(name_len: usize, val_len: usize) -> usize
+    requires { name_len ≤ 1048576 }
+    requires { val_len ≤ 1048576 }
+    ensures { result ≡ name_len + val_len + 32 }
+    ensures { 32 ≤ result }
+{
+    name_len + val_len + 32
+}
+
+
 

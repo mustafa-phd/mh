@@ -207,3 +207,154 @@ pub fn validate_csp_directive_name_slice(buf: &[u8]) -> bool
     true
 }
 
+/// Models `marbhttp-header-secure/src/pool.rs::ConnectionPool` multiplexed stream admission:
+/// a mux connection admits a new stream iff it is not GOAWAY-draining and `active < max_streams`.
+#[total]
+pub fn pool_mux_stream_admit(draining: bool, active: usize, max_streams: usize) -> Option<usize>
+    requires { active ≤ max_streams }
+    ensures { draining ≡ true → result ≡ None }
+    ensures { active ≡ max_streams → result ≡ None }
+    ensures { draining ≡ false → active < max_streams → result ≡ Some (active + 1) }
+{
+    if draining || active >= max_streams {
+        None
+    } else {
+        Some(active + 1)
+    }
+}
+
+/// Models `marbhttp-header-secure/src/pool.rs::MuxPoolStats` GOAWAY drain completion predicate:
+/// a draining multiplexed connection can be retired once `draining == true && active == 0`.
+#[total]
+pub fn pool_mux_can_retire(draining: bool, active: usize) -> bool
+    ensures { draining ≡ false → result ≡ false }
+    ensures { 0 < active → result ≡ false }
+    ensures { draining ≡ true → active ≡ 0 → result ≡ true }
+{
+    draining && active == 0
+}
+
+/// Models `marbhttp-header-secure/src/pool.rs::PoolConfig` idle timeout expiration check:
+/// an idle connection with last-used timestamp `last_used` is expired at `now` iff `now - last_used >= idle_ttl`.
+#[total]
+pub fn pool_idle_entry_expired(last_used: u64, now: u64, idle_ttl: u64) -> bool
+    requires { last_used ≤ now }
+    ensures { idle_ttl ≤ now - last_used → result ≡ true }
+    ensures { now - last_used < idle_ttl → result ≡ false }
+{
+    now - last_used >= idle_ttl
+}
+
+/// Models `marbhttp-header-secure/src/altsvc.rs::AltSvcCache` freshness expiration check:
+/// a cached Alt-Svc entry is usable at `now_secs` iff `now_secs < expires_at` and not broken.
+#[total]
+pub fn altsvc_entry_is_usable(now_secs: u64, expires_at: u64, broken_until: u64) -> bool
+    ensures { expires_at ≤ now_secs → result ≡ false }
+    ensures { now_secs < broken_until → result ≡ false }
+    ensures { now_secs < expires_at → broken_until ≤ now_secs → result ≡ true }
+{
+    now_secs < expires_at && now_secs >= broken_until
+}
+
+/// Models `marbhttp-header-secure/src/altsvc.rs::AltSvcEntry` RFC 7838 §3.1 default max-age (`86400` s):
+/// resolves explicit `ma` when `has_ma == true`, otherwise falls back to `86400` seconds (24 hours).
+#[total]
+pub fn altsvc_effective_max_age(has_ma: bool, ma_secs: u64) -> u64
+    ensures { has_ma ≡ false → result ≡ 86400 }
+    ensures { has_ma ≡ true → result ≡ ma_secs }
+{
+    if has_ma {
+        ma_secs
+    } else {
+        86_400
+    }
+}
+
+/// Models `marbhttp-header-secure/src/altsvc.rs::AltSvcCacheConfig` exponential backoff cap for broken alternatives:
+/// computes `min(base_secs << min(failures, 6), max_backoff_secs)` without shift overflow.
+#[total]
+pub fn altsvc_broken_backoff_secs(base_secs: u64, failures: u8, max_backoff_secs: u64) -> u64
+    requires { base_secs ≤ 86400 }
+    ensures { result ≤ max_backoff_secs }
+{
+    let shift: u32 = if failures > 6 { 6 } else { failures as u32 };
+    let scaled = base_secs << shift;
+    if scaled > max_backoff_secs {
+        max_backoff_secs
+    } else {
+        scaled
+    }
+}
+
+/// Models `marbhttp-header-secure/src/priority.rs::MAX_INT` (`999_999_999_999_999`) RFC 9218 default urgency (`3`):
+/// clamps or validates urgency `0..=7` and falls back to `3` when unspecified.
+#[total]
+pub fn priority_effective_urgency(has_urgency: bool, urgency: u8) -> u8
+    requires { urgency ≤ 7 }
+    ensures { has_urgency ≡ false → result ≡ 3 }
+    ensures { has_urgency ≡ true → result ≡ urgency }
+    ensures { result ≤ 7 }
+{
+    if has_urgency {
+        urgency
+    } else {
+        3
+    }
+}
+
+/// Models `marbhttp-header-secure/src/transcode.rs::allows_transcode`:
+/// RFC 9111 §5.2.1.6 / §5.2.2.6 forbids representation transcoding whenever either request or
+/// response `Cache-Control` carries `no-transform`.
+#[total]
+pub fn cache_transcode_allowed(req_no_transform: bool, resp_no_transform: bool) -> bool
+    ensures { req_no_transform ≡ true → result ≡ false }
+    ensures { resp_no_transform ≡ true → result ≡ false }
+    ensures { req_no_transform ≡ false → resp_no_transform ≡ false → result ≡ true }
+{
+    !req_no_transform && !resp_no_transform
+}
+
+/// Models `marbhttp-header-secure/src/browser_sec.rs::CrossOriginOpenerPolicy` and
+/// `CrossOriginEmbedderPolicy`: cross-origin isolation (`SharedArrayBuffer` eligibility) holds iff
+/// `COOP == same-origin` (`coop_tag == 2`) and `COEP` is `require-corp` (`1`) or `credentialless` (`2`).
+#[total]
+pub fn browser_sec_cross_origin_isolated(coop_tag: u8, coep_tag: u8) -> bool
+    requires { coop_tag ≤ 2 }
+    requires { coep_tag ≤ 2 }
+    ensures { coop_tag ≢ 2 → result ≡ false }
+    ensures { coep_tag ≡ 0 → result ≡ false }
+    ensures { coop_tag ≡ 2 → 1 ≤ coep_tag → result ≡ true }
+{
+    coop_tag == 2 && coep_tag >= 1
+}
+
+/// Models `marbhttp-header-secure/src/browser_sec.rs::CrossOriginResourcePolicy`:
+/// evaluates CORP (`0 = same-origin`, `1 = same-site`, `2 = cross-origin`) against request site relation
+/// (`0 = same-origin`, `1 = same-site`, `2 = cross-site`).
+#[total]
+pub fn browser_sec_corp_allows(corp_policy: u8, req_relation: u8) -> bool
+    requires { corp_policy ≤ 2 }
+    requires { req_relation ≤ 2 }
+    ensures { corp_policy ≡ 2 → result ≡ true }
+    ensures { req_relation ≡ 0 → result ≡ true }
+    ensures { corp_policy ≡ 0 → 1 ≤ req_relation → result ≡ false }
+{
+    req_relation <= corp_policy
+}
+
+/// Models `marbhttp-header-secure/src/websocket.rs::WS_GUID` (`36` bytes) and `validate_b64_fixed`:
+/// RFC 6455 §4.1 handshake concatenation length is `24` (Sec-WebSocket-Key) + `36` (GUID) = `60` bytes.
+#[total]
+pub fn websocket_handshake_concat_len(key_b64_len: usize) -> Option<usize>
+    ensures { key_b64_len ≡ 24 → result ≡ Some 60 }
+    ensures { key_b64_len ≢ 24 → result ≡ None }
+{
+    if key_b64_len == 24 {
+        Some(60)
+    } else {
+        None
+    }
+}
+
+
+

@@ -1585,5 +1585,102 @@ pub fn qpack_ref_count_acquire(ref_count: u32, max_refs: u32) -> Option<u32>
     }
 }
 
+/// Models `marbhttp-h2/src/hpack/mod.rs::STATIC_RAW` 61-entry RFC 7541 Appendix A static table index bounds:
+/// static indices are 1-based (`1..=61`); indices `>= 62` reference the dynamic table.
+#[total]
+pub fn hpack_is_static_index(index: usize) -> bool
+    ensures { index ≡ 0 → result ≡ false }
+    ensures { 1 ≤ index → index ≤ 61 → result ≡ true }
+    ensures { 61 < index → result ≡ false }
+{
+    index >= 1 && index <= 61
+}
+
+/// Models `marbhttp-h2/src/hpack/mod.rs::STATIC_LEN` (`32`-byte RFC 7541 §4.1 entry overhead):
+/// computes RFC 7541 §4.1 entry size `name_len + val_len + 32` with checked admission against `max_table_size`.
+#[total]
+pub fn hpack_entry_fits_table(name_len: usize, val_len: usize, max_table_size: usize) -> bool
+    requires { name_len ≤ 1048576 }
+    requires { val_len ≤ 1048576 }
+    ensures { name_len + val_len + 32 ≤ max_table_size → result ≡ true }
+    ensures { max_table_size < name_len + val_len + 32 → result ≡ false }
+{
+    name_len + val_len + 32 <= max_table_size
+}
+
+/// Models `marbhttp-h2/src/hpack/encode.rs::queue_size_update`:
+/// tracks the minimum and final dynamic table size updates queued before the next header block.
+#[total]
+pub fn hpack_encoder_update_min_cap(prev_min: usize, new_max: usize) -> usize
+    ensures { result ≤ prev_min }
+    ensures { result ≤ new_max }
+{
+    if new_max < prev_min {
+        new_max
+    } else {
+        prev_min
+    }
+}
+
+/// Models `marbhttp-h2/src/hpack/encode.rs::encode_into_slice` remaining capacity check:
+/// ensures writing `needed` bytes at `cursor` into a `cap`-byte destination never overflows.
+#[total]
+pub fn hpack_encode_slice_fits(cursor: usize, needed: usize, cap: usize) -> Option<usize>
+    requires { cursor ≤ cap }
+    ensures { cap - cursor < needed → result ≡ None }
+    ensures { needed ≤ cap - cursor → result ≡ Some (cursor + needed) }
+{
+    if needed > cap - cursor {
+        None
+    } else {
+        Some(cursor + needed)
+    }
+}
+
+/// Models `marbhttp-h3/src/qpack_enc.rs::INLINE_SECTION_REFS` (`8`) and `INLINE_STREAMS` (`16`):
+/// checks whether QPACK encoder section references stay in inline stack storage (`refs <= 8`).
+#[total]
+pub fn qpack_section_refs_inline_fit(ref_count: usize) -> bool
+    ensures { ref_count ≤ 8 → result ≡ true }
+    ensures { 8 < ref_count → result ≡ false }
+{
+    ref_count <= 8
+}
+
+/// Models `marbhttp-h3/src/qpack_enc.rs::WARM_MAX_HEADERS` (`64`):
+/// checks whether a header block qualifies for the warm QPACK fast-path (`headers <= 64`).
+#[total]
+pub fn qpack_warm_header_count_ok(header_count: usize) -> bool
+    ensures { header_count ≤ 64 → result ≡ true }
+    ensures { 64 < header_count → result ≡ false }
+{
+    header_count <= 64
+}
+
+/// Models `marbhttp-h3/src/qpack_enc.rs::SEC_KV_NAME_MAX` (`24`), `SEC_KV_VAL_MAX` (`192`), and
+/// `LIT_NAME_MAX` (`24`): checks whether a field qualifies for inline scratch key/value storage.
+#[total]
+pub fn qpack_inline_kv_fits(name_len: usize, val_len: usize) -> bool
+    ensures { 24 < name_len → result ≡ false }
+    ensures { 192 < val_len → result ≡ false }
+    ensures { name_len ≤ 24 → val_len ≤ 192 → result ≡ true }
+{
+    name_len <= 24 && val_len <= 192
+}
+
+/// Models `marbhttp-h3/src/qpack_enc.rs::raw_mode_for` sensitive bitmask extraction:
+/// returns `true` iff header index `idx < 32` has its sensitive bit set in `sens_mask`.
+#[total]
+pub fn qpack_sens_mask_is_sensitive(sens_mask: u32, idx: usize) -> bool
+    ensures { 32 ≤ idx → result ≡ false }
+{
+    if idx >= 32 {
+        false
+    } else {
+        ((sens_mask >> (idx as u32)) & 1) != 0
+    }
+}
+
+
 
 

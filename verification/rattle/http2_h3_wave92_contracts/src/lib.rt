@@ -332,7 +332,7 @@ pub fn h2_prio_bucket_index(urgency: u8, incremental: bool) -> u8
     }
 }
 
-/// Models `marbhttp-h2/src/webtransport.rs::default_port_for_scheme`:
+/// Models `marbhttp-header-secure/src/uri.rs::default_port_for_scheme`:
 /// `0 = http (80)`, `1 = https (443)`, other -> `None`.
 #[total]
 pub fn h2_wt_default_port(scheme_tag: u8) -> Option<u16>
@@ -369,5 +369,121 @@ pub fn h2_server_push_stream_id_valid(stream_id: u32) -> bool
 {
     stream_id >= 2 && stream_id <= 2_147_483_647 && (stream_id & 1) == 0
 }
+
+/// Models `marbhttp-header-secure/src/webtransport.rs::WT_CLOSE_MESSAGE_MAX_LEN`:
+/// WebTransport `CLOSE_WEBTRANSPORT_SESSION` reason message must be at most `1024` bytes.
+#[total]
+pub fn wt_close_message_len_valid(msg_len: usize) -> bool
+    ensures { msg_len ≤ 1024 → result ≡ true }
+    ensures { 1024 < msg_len → result ≡ false }
+{
+    msg_len <= 1024
+}
+
+/// Models `marbhttp-header-secure/src/webtransport.rs::WT_MAX_STREAMS_LIMIT`:
+/// WebTransport `WT_MAX_STREAMS` cap must not exceed `2^60`.
+#[total]
+pub fn wt_max_streams_within_limit(limit: u64) -> bool
+    ensures { limit ≤ 1152921504606846976 → result ≡ true }
+    ensures { 1152921504606846976 < limit → result ≡ false }
+{
+    limit <= 1_152_921_504_606_846_976
+}
+
+/// Models `marbhttp-header-secure/src/webtransport.rs::CAPSULE_TYPE_WT_RESET_STREAM`,
+/// `CAPSULE_TYPE_WT_STOP_SENDING`, `CAPSULE_TYPE_WT_CLOSE_SESSION`, and
+/// `CAPSULE_TYPE_WT_DRAIN_SESSION`: classifies known WebTransport session capsule types.
+#[total]
+pub fn wt_capsule_type_classify(capsule_type: u64) -> u8
+    ensures { capsule_type ≡ 420171065 → result ≡ 1 }
+    ensures { capsule_type ≡ 420171066 → result ≡ 2 }
+    ensures { capsule_type ≡ 10307 → result ≡ 3 }
+    ensures { capsule_type ≡ 30894 → result ≡ 4 }
+{
+    if capsule_type == 0x190b_4d39 {
+        1
+    } else if capsule_type == 0x190b_4d3a {
+        2
+    } else if capsule_type == 0x2843 {
+        3
+    } else if capsule_type == 0x78ae {
+        4
+    } else {
+        0
+    }
+}
+
+/// Models `marbhttp-header-secure/src/webtransport.rs::CAPSULE_TYPE_WT_STREAMS_BLOCKED_UNI`:
+/// verifies WebTransport flow-control capsule type range `0x190b_4d3d..=0x190b_4d44`.
+#[total]
+pub fn wt_is_flow_control_capsule(capsule_type: u64) -> bool
+    ensures { capsule_type < 420171069 → result ≡ false }
+    ensures { 420171076 < capsule_type → result ≡ false }
+{
+    capsule_type >= 420_171_069 && capsule_type <= 420_171_076
+}
+
+/// Models `marbhttp-header-secure/src/webtransport.rs::origins_match_tuple` effective port resolution:
+/// returns `explicit_port` if present (`!= 0`), otherwise falls back to `default_port`.
+#[total]
+pub fn wt_effective_origin_port(explicit_port: u16, default_port: u16) -> u16
+    ensures { explicit_port ≡ 0 → result ≡ default_port }
+    ensures { 0 < explicit_port → result ≡ explicit_port }
+{
+    if explicit_port == 0 {
+        default_port
+    } else {
+        explicit_port
+    }
+}
+
+/// Models `marbhttp-header-secure/src/webtransport.rs::webtransport_request_headers` and
+/// `webtransport_response_headers_with_protocol`: header count for WT CONNECT requests (5 or 6)
+/// and responses (1 or 2).
+#[total]
+pub fn wt_handshake_header_count(is_request: bool, has_protocol: bool) -> usize
+    ensures { is_request ≡ true → has_protocol ≡ false → result ≡ 5 }
+    ensures { is_request ≡ true → has_protocol ≡ true → result ≡ 6 }
+    ensures { is_request ≡ false → has_protocol ≡ false → result ≡ 1 }
+    ensures { is_request ≡ false → has_protocol ≡ true → result ≡ 2 }
+{
+    if is_request {
+        if has_protocol { 6 } else { 5 }
+    } else if has_protocol {
+        2
+    } else {
+        1
+    }
+}
+
+/// Models `marbhttp-header-secure/src/origin.rs::OriginPayloadIter` RFC 8336 / RFC 9412
+/// `ORIGIN` frame entry framing: each origin entry consumes `2 + origin_len` bytes when `origin_len <= 65535`.
+#[total]
+pub fn origin_frame_entry_wire_len(origin_len: usize) -> Option<usize>
+    ensures { 65535 < origin_len → result ≡ None }
+    ensures { origin_len ≤ 65535 → result ≡ Some (origin_len + 2) }
+{
+    if origin_len > 65_535 {
+        None
+    } else {
+        Some(origin_len + 2)
+    }
+}
+
+/// Models `marbhttp-header-secure/src/origin.rs::OriginPayloadIter` truncation check:
+/// given `remaining` bytes and a 16-bit declared `entry_len`, advances by `2 + entry_len` or rejects.
+#[total]
+pub fn origin_frame_step_remaining(remaining: usize, entry_len: u16) -> Option<usize>
+    ensures { remaining < 2 + entry_len → result ≡ None }
+    ensures { 2 + entry_len ≤ remaining → result ≡ Some (remaining - (2 + entry_len)) }
+{
+    let need = 2 + (entry_len as usize);
+    if remaining < need {
+        None
+    } else {
+        Some(remaining - need)
+    }
+}
+
 
 

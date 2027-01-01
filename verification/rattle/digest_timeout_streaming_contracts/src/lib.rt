@@ -330,4 +330,88 @@ pub fn is_form_urlencoded_safe_byte(b: u8) -> bool
         || b == 95
 }
 
+/// Models `marbhttp-body/src/digest.rs::DigestAlgorithm::digest_len` and `base64_len`:
+/// SHA-256 (`tag == 0`) produces `32` raw / `44` Base64 bytes; SHA-512 (`tag == 1`) produces `64` / `88` bytes.
+#[total]
+pub fn body_digest_lengths(alg_tag: u8) -> (usize, usize)
+    requires { alg_tag ≤ 1 }
+    ensures { alg_tag ≡ 0 → result ≡ (32, 44) }
+    ensures { alg_tag ≡ 1 → result ≡ (64, 88) }
+{
+    if alg_tag == 0 {
+        (32, 44)
+    } else {
+        (64, 88)
+    }
+}
+
+/// Models `marbhttp-body/src/digest.rs::SHA256_BIT`, `SHA512_BIT`, and `ComputedDigests::MAX_SFV_LEN` (`154`):
+/// computes exact RFC 9530 / Unencoded-Digest SFV wire length (`54` for sha-256, `98` for sha-512, `154` for both).
+#[total]
+pub fn body_digest_sfv_wire_len(has_sha256: bool, has_sha512: bool) -> usize
+    ensures { has_sha256 ≡ false → has_sha512 ≡ false → result ≡ 0 }
+    ensures { has_sha256 ≡ true → has_sha512 ≡ false → result ≡ 54 }
+    ensures { has_sha256 ≡ false → has_sha512 ≡ true → result ≡ 98 }
+    ensures { has_sha256 ≡ true → has_sha512 ≡ true → result ≡ 154 }
+    ensures { result ≤ 154 }
+{
+    if has_sha256 && has_sha512 {
+        154
+    } else if has_sha256 {
+        54
+    } else if has_sha512 {
+        98
+    } else {
+        0
+    }
+}
+
+/// Models `marbhttp-body/src/digest.rs::negotiate_want_unencoded_digest`:
+/// selects SHA-256 (`Some(0)`) or SHA-512 (`Some(1)`) by higher preference weight (`1..=10`),
+/// breaking ties in favor of SHA-256 (`0`), or `None` when both preferences are `0`.
+#[total]
+pub fn body_digest_negotiate_preference(sha256_pref: u8, sha512_pref: u8) -> Option<u8>
+    requires { sha256_pref ≤ 10 }
+    requires { sha512_pref ≤ 10 }
+    ensures { sha256_pref ≡ 0 → sha512_pref ≡ 0 → result ≡ None }
+    ensures { 0 < sha256_pref → sha512_pref ≤ sha256_pref → result ≡ Some 0 }
+    ensures { sha256_pref < sha512_pref → result ≡ Some 1 }
+{
+    if sha256_pref == 0 && sha512_pref == 0 {
+        None
+    } else if sha512_pref > sha256_pref {
+        Some(1)
+    } else {
+        Some(0)
+    }
+}
+
+/// Models `marbhttp-body-secure/src/sse.rs::SecureSseConfig`:
+/// enforces default hardened SSE caps (`8192` B line, `64` fields/event, `65536` B event, `4096` B comments).
+#[total]
+pub fn secure_sse_event_limits_ok(line_len: usize, fields: usize, event_bytes: usize, comment_bytes: usize) -> bool
+    ensures { 8192 < line_len → result ≡ false }
+    ensures { 64 < fields → result ≡ false }
+    ensures { 65536 < event_bytes → result ≡ false }
+    ensures { 4096 < comment_bytes → result ≡ false }
+{
+    line_len <= 8_192 && fields <= 64 && event_bytes <= 65_536 && comment_bytes <= 4_096
+}
+
+/// Models `marbhttp-body-secure/src/sse.rs::SecureSseConfig` total stream cap (`16 MiB = 16_777_216`):
+/// admits `chunk_bytes` into cumulative `stream_bytes` iff `stream_bytes + chunk_bytes <= 16_777_216`.
+#[total]
+pub fn secure_sse_stream_budget_step(stream_bytes: u64, chunk_bytes: u64) -> Option<u64>
+    requires { stream_bytes ≤ 16777216 }
+    ensures { 16777216 - stream_bytes < chunk_bytes → result ≡ None }
+    ensures { chunk_bytes ≤ 16777216 - stream_bytes → result ≡ Some (stream_bytes + chunk_bytes) }
+{
+    if chunk_bytes > 16_777_216 - stream_bytes {
+        None
+    } else {
+        Some(stream_bytes + chunk_bytes)
+    }
+}
+
+
 

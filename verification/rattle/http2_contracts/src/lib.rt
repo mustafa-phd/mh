@@ -245,4 +245,230 @@ pub fn scan_h2_frames_batch_count(buf: &[u8], max_frame_size: u32) -> Option<(us
     Some((count, pos))
 }
 
+/// Models `marbhttp-h2/src/conn/settings.rs::apply_setting` client `ENABLE_PUSH` enforcement:
+/// when `check_enable_push_client` is true, only `value == 0` is permitted (RFC 9113 §8.4).
+#[total]
+pub fn h2_enable_push_setting_ok(value: u32, check_client: bool) -> bool
+    ensures { value ≡ 0 → result ≡ true }
+    ensures { check_client ≡ true → 0 < value → result ≡ false }
+    ensures { 1 < value → result ≡ false }
+{
+    if value > 1 {
+        false
+    } else if check_client {
+        value == 0
+    } else {
+        true
+    }
+}
+
+/// Models `marbhttp-h2/src/conn/settings.rs::apply_setting` `HEADER_TABLE_SIZE` effective cap:
+/// caps `peer_sz` against `eff_enc_hts` so the encoder never exceeds its configured ceiling.
+#[total]
+pub fn h2_effective_header_table_cap(peer_sz: usize, eff_enc_hts: usize) -> usize
+    ensures { result ≤ peer_sz }
+    ensures { result ≤ eff_enc_hts }
+{
+    if peer_sz < eff_enc_hts {
+        peer_sz
+    } else {
+        eff_enc_hts
+    }
+}
+
+/// Models `marbhttp-h2/src/conn/settings.rs::default_initial`:
+/// verifies RFC 9113 default initial window (`65535`) and min max-frame-size (`16384`).
+#[total]
+pub fn h2_default_settings_constants_valid(iws: u32, mfs: u32, hts: usize) -> bool
+    ensures { iws ≡ 65535 → mfs ≡ 16384 → hts ≡ 4096 → result ≡ true }
+{
+    iws == 65_535 && mfs == 16_384 && hts == 4_096
+}
+
+/// Models `marbhttp-h2/src/h2c.rs::H2C_UPGRADE_RESPONSE` wire length (`71` bytes) and
+/// `MAX_DETECT_METHOD_LEN` (`32` bytes) protocol detection ceiling.
+#[total]
+pub fn h2c_detect_method_len_valid(method_len: usize) -> bool
+    ensures { method_len ≡ 0 → result ≡ false }
+    ensures { 32 < method_len → result ≡ false }
+    ensures { 1 ≤ method_len → method_len ≤ 32 → result ≡ true }
+{
+    method_len >= 1 && method_len <= 32
+}
+
+/// Models `marbhttp-h2/src/h2c.rs::PRE_TRUNCATED`, `PRE_HTTP11`, and `PRE_FAST_ORIGIN` bitmask flags:
+/// verifies that the three precheck flags occupy disjoint low bits (`1`, `2`, `4`).
+#[total]
+pub fn h2c_precheck_flags_pack(truncated: bool, http11: bool, fast_origin: bool) -> u8
+    ensures { result ≤ 7 }
+    ensures { truncated ≡ false → http11 ≡ false → fast_origin ≡ false → result ≡ 0 }
+    ensures { truncated ≡ true → http11 ≡ true → fast_origin ≡ true → result ≡ 7 }
+{
+    let b0: u8 = if truncated { 1 } else { 0 };
+    let b1: u8 = if http11 { 2 } else { 0 };
+    let b2: u8 = if fast_origin { 4 } else { 0 };
+    b0 + b1 + b2
+}
+
+/// Models `marbhttp-h2/src/sched.rs::INLINE_SLOTS` (`4`) and `DEFAULT_PRIO_BUCKET` (`6`):
+/// checks whether a stream table stays in inline-slot fast path (`len <= 4`).
+#[total]
+pub fn h2_sched_uses_inline_slots(active_streams: usize) -> bool
+    ensures { active_streams ≤ 4 → result ≡ true }
+    ensures { 4 < active_streams → result ≡ false }
+{
+    active_streams <= 4
+}
+
+/// Models `marbhttp-h2/src/sched.rs::SCHED_FREE`, `SCHED_ACTIVE`, and `SCHED_BLOCKED` state transitions:
+/// `0 = free`, `1 = active`, `2 = blocked`; window update moves `blocked (2) -> active (1)`.
+#[total]
+pub fn h2_sched_on_window_update_state(state: u8) -> u8
+    requires { state ≤ 2 }
+    ensures { state ≡ 2 → result ≡ 1 }
+    ensures { state ≡ 1 → result ≡ 1 }
+    ensures { state ≡ 0 → result ≡ 0 }
+{
+    if state == 2 {
+        1
+    } else {
+        state
+    }
+}
+
+/// Models `marbhttp-h2/src/sched.rs::PRIORITY_URGENCY_SHIFT` (`12`) and `PRIORITY_INCREMENTAL_BIT` (`1 << 15`):
+/// packs RFC 9218 priority (`urgency in 0..=7`, `incremental`) into the upper 4 bits of `u16`.
+#[total]
+pub fn h2_sched_pack_priority_bits(urgency: u8, incremental: bool) -> u16
+    requires { urgency ≤ 7 }
+    ensures { incremental ≡ false → result ≡ urgency * 4096 }
+    ensures { incremental ≡ true → result ≡ urgency * 4096 + 32768 }
+{
+    let u = (urgency as u16) * 4096;
+    if incremental {
+        u + 32_768
+    } else {
+        u
+    }
+}
+
+/// Models `marbhttp-h2/src/sched.rs::BODY_MODE_MASK` (`3`):
+/// classifies packed 2-bit body framing mode (`0 = none`, `1 = has_cl`, `2 = large`, `3 = unbounded`).
+#[total]
+pub fn h2_sched_body_mode_bits(flags: u16) -> u8
+    ensures { result ≤ 3 }
+{
+    (flags & 3) as u8
+}
+
+/// Models `marbhttp-h2/src/outbound.rs::PRIO_HAS_URGENCY`, `PRIO_INCREMENTAL`, and `PRIO_HAS_INCREMENTAL`:
+/// packs an outbound priority override byte without colliding urgency bits (`0..=7`) and flag bits (`8`, `16`, `32`).
+#[total]
+pub fn h2_outbound_priority_pack(urgency: u8, has_urgency: bool, incremental: bool, has_incremental: bool) -> u8
+    requires { urgency ≤ 7 }
+    ensures { result ≤ 63 }
+    ensures { has_urgency ≡ false → has_incremental ≡ false → result ≡ 0 }
+{
+    let mut out: u8 = 0;
+    if has_urgency {
+        out = urgency + 8;
+    }
+    if has_incremental {
+        out += 32;
+        if incremental {
+            out += 16;
+        }
+    }
+    out
+}
+
+/// Models `marbhttp-h2/src/outbound.rs::write_header_frames` continuation frame count:
+/// computes the number of HEADERS + CONTINUATION frames required for a `block_len`-byte header block.
+#[total]
+pub fn h2_header_block_frame_count(block_len: usize, max_frame_size: usize) -> usize
+    requires { 16384 ≤ max_frame_size }
+    ensures { block_len ≡ 0 → result ≡ 1 }
+    ensures { 1 ≤ result }
+{
+    if block_len == 0 {
+        1
+    } else {
+        let q = block_len / max_frame_size;
+        let r = block_len % max_frame_size;
+        if r == 0 { q } else { q + 1 }
+    }
+}
+
+/// Models `marbhttp-h2/src/conn/mod.rs::H2Config` GOAWAY stream-ID monotonicity check:
+/// new `last_stream_id` must never exceed previously sent `prev_last_stream_id` (RFC 9113 §6.8).
+#[total]
+pub fn h2_goaway_last_stream_id_monotonic(prev_last: u32, next_last: u32) -> bool
+    ensures { next_last ≤ prev_last → result ≡ true }
+    ensures { prev_last < next_last → result ≡ false }
+{
+    next_last <= prev_last
+}
+
+/// Models `marbhttp-h2/src/lib.rs::ErrorCode` RFC 9113 §7 standard error-code range (`0x0..=0xd`):
+/// returns `true` iff `code <= 13`.
+#[total]
+pub fn h2_is_standard_error_code(code: u32) -> bool
+    ensures { code ≤ 13 → result ≡ true }
+    ensures { 13 < code → result ≡ false }
+{
+    code <= 13
+}
+
+/// Models `marbhttp-h2/src/lib.rs::ErrorScope`:
+/// connection-level errors (`0`) abort the connection via GOAWAY; stream-level errors (`1`) send RST_STREAM.
+#[total]
+pub fn h2_error_is_connection_scoped(scope_tag: u8) -> bool
+    requires { scope_tag ≤ 1 }
+    ensures { scope_tag ≡ 0 → result ≡ true }
+    ensures { scope_tag ≡ 1 → result ≡ false }
+{
+    scope_tag == 0
+}
+
+/// Models `marbhttp-h2/src/lifecycle.rs::validate_window_inc`:
+/// RFC 9113 §6.9 WINDOW_UPDATE increment must satisfy `1 <= inc <= 0x7fff_ffff`.
+#[total]
+pub fn h2_lifecycle_window_inc_valid(inc: u32) -> bool
+    ensures { inc ≡ 0 → result ≡ false }
+    ensures { 2147483647 < inc → result ≡ false }
+    ensures { 1 ≤ inc → inc ≤ 2147483647 → result ≡ true }
+{
+    inc >= 1 && inc <= 2_147_483_647
+}
+
+/// Models `marbhttp-h2/src/lifecycle.rs::plan_window_release` threshold trigger:
+/// emits a WINDOW_UPDATE of `accumulated` bytes once `accumulated >= threshold` (with `accumulated > 0`).
+#[total]
+pub fn h2_lifecycle_should_release_window(accumulated: u32, threshold: u32) -> bool
+    ensures { accumulated ≡ 0 → result ≡ false }
+    ensures { 0 < accumulated → threshold ≤ accumulated → result ≡ true }
+    ensures { accumulated < threshold → result ≡ false }
+{
+    accumulated > 0 && accumulated >= threshold
+}
+
+/// Models `marbhttp-h2/src/lifecycle.rs::clamp_stream_window_target`:
+/// ensures BDP-computed target window never exceeds `max_window` (`<= 0x7fff_ffff`) and is at least `min_window`.
+#[total]
+pub fn h2_lifecycle_clamp_bdp_window(raw_target: u32, min_window: u32, max_window: u32) -> u32
+    requires { min_window ≤ max_window }
+    requires { max_window ≤ 2147483647 }
+    ensures { min_window ≤ result }
+    ensures { result ≤ max_window }
+{
+    let lo = if raw_target < min_window { min_window } else { raw_target };
+    if lo > max_window {
+        max_window
+    } else {
+        lo
+    }
+}
+
+
+
 

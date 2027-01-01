@@ -744,5 +744,87 @@ pub fn h3_wt_session_id_valid(session_id: u64) -> bool
     session_id <= 4_611_686_018_427_387_903 && (session_id & 3) == 0
 }
 
+/// Models `marbhttp-h3/src/conn_state.rs::WT_FC_DATA` (`1`), `WT_FC_BIDI` (`2`), and `WT_FC_UNI` (`4`):
+/// packs WebTransport flow-control blocked flags into the disjoint low 3 bits (`0..=7`).
+#[total]
+pub fn h3_wt_fc_flags_pack(data_blocked: bool, bidi_blocked: bool, uni_blocked: bool) -> u8
+    ensures { result ≤ 7 }
+    ensures { data_blocked ≡ false → bidi_blocked ≡ false → uni_blocked ≡ false → result ≡ 0 }
+    ensures { data_blocked ≡ true → bidi_blocked ≡ true → uni_blocked ≡ true → result ≡ 7 }
+{
+    let b0: u8 = if data_blocked { 1 } else { 0 };
+    let b1: u8 = if bidi_blocked { 2 } else { 0 };
+    let b2: u8 = if uni_blocked { 4 } else { 0 };
+    b0 + b1 + b2
+}
+
+/// Models `marbhttp-h3/src/conn_state.rs::PUSH_HDRS_RECV` (`128`):
+/// tests whether a push stream state flags byte has recorded receipt of initial response headers.
+#[total]
+pub fn h3_push_stream_headers_received(flags: u8) -> bool
+    ensures { flags < 128 → result ≡ false }
+    ensures { 128 ≤ flags → result ≡ true }
+{
+    (flags & 128) != 0
+}
+
+/// Models `marbhttp-h3/src/masque.rs::CAPSULE_TYPE_ADDRESS_ASSIGN` (`1`),
+/// `CAPSULE_TYPE_ADDRESS_REQUEST` (`2`), and `CAPSULE_TYPE_ROUTE_ADVERTISEMENT` (`3`):
+/// classifies RFC 9484 CONNECT-IP capsule types.
+#[total]
+pub fn masque_ip_capsule_type_valid(capsule_type: u64) -> bool
+    ensures { 1 ≤ capsule_type → capsule_type ≤ 3 → result ≡ true }
+    ensures { capsule_type ≡ 0 → result ≡ false }
+    ensures { 3 < capsule_type → result ≡ false }
+{
+    capsule_type >= 1 && capsule_type <= 3
+}
+
+/// Models `marbhttp-h3/src/masque.rs::MASQUE_CONTEXT_ID_ZERO` (`0`):
+/// RFC 9298 / RFC 9484 HTTP Datagram payload uses context ID `0` for raw UDP/IP packets.
+#[total]
+pub fn masque_is_context_zero(context_id: u64) -> bool
+    ensures { context_id ≡ 0 → result ≡ true }
+    ensures { 0 < context_id → result ≡ false }
+{
+    context_id == 0
+}
+
+/// Models `marbhttp-h3/src/masque.rs::validate_ip_prefix` prefix-length bounds:
+/// IPv4 (`is_v6 == false`) allows `<= 32`, IPv6 (`is_v6 == true`) allows `<= 128`,
+/// and `prefix_len == 0` is permitted iff `allow_zero_prefix` is true.
+#[total]
+pub fn masque_ip_prefix_len_ok(is_v6: bool, prefix_len: u8, allow_zero_prefix: bool) -> bool
+    ensures { prefix_len ≡ 0 → allow_zero_prefix ≡ false → result ≡ false }
+    ensures { is_v6 ≡ false → 32 < prefix_len → result ≡ false }
+    ensures { is_v6 ≡ true → 128 < prefix_len → result ≡ false }
+{
+    if prefix_len == 0 && !allow_zero_prefix {
+        false
+    } else if is_v6 {
+        prefix_len <= 128
+    } else {
+        prefix_len <= 32
+    }
+}
+
+/// Models `marbhttp-h3/src/masque.rs::decode_ip_addr`:
+/// IP version `4` requires `4` address bytes, version `6` requires `16` bytes, others are invalid.
+#[total]
+pub fn masque_ip_addr_wire_len(ip_version: u8) -> Option<usize>
+    ensures { ip_version ≡ 4 → result ≡ Some 4 }
+    ensures { ip_version ≡ 6 → result ≡ Some 16 }
+    ensures { ip_version ≢ 4 → ip_version ≢ 6 → result ≡ None }
+{
+    if ip_version == 4 {
+        Some(4)
+    } else if ip_version == 6 {
+        Some(16)
+    } else {
+        None
+    }
+}
+
+
 
 

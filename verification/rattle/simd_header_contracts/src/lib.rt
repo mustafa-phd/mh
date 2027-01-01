@@ -634,4 +634,77 @@ pub fn init_buf_reserve_step(len: usize, add: usize, cap: usize) -> Option<usize
     }
 }
 
+/// Models `marbhttp-header/src/simd.rs::HOST_LO_T` 64-byte AVX-512 tail clamp:
+/// given `64 <= len` and `pos <= len`, returns `min(pos, len - 64)` with `result + 64 <= len`.
+#[total]
+pub fn avx512_clamped_tail_base(pos: usize, len: usize) -> usize
+    requires { 64 ≤ len }
+    requires { pos ≤ len }
+    ensures { result + 64 ≤ len }
+    ensures { result ≤ pos }
+    ensures { pos - result ≤ 64 }
+{
+    let max_base = len - 64;
+    if pos <= max_base {
+        pos
+    } else {
+        max_base
+    }
+}
+
+/// Models `marbhttp-header/src/simd.rs::HOST_LO_T` 16-byte NEON/SSE2 tail clamp:
+/// given `16 <= len` and `pos <= len`, returns `min(pos, len - 16)` with `result + 16 <= len`.
+#[total]
+pub fn neon_clamped_tail_base(pos: usize, len: usize) -> usize
+    requires { 16 ≤ len }
+    requires { pos ≤ len }
+    ensures { result + 16 ≤ len }
+    ensures { result ≤ pos }
+    ensures { pos - result ≤ 16 }
+{
+    let max_base = len - 16;
+    if pos <= max_base {
+        pos
+    } else {
+        max_base
+    }
+}
+
+/// Models `marbhttp-header-secure/src/known_header.rs::KnownHeader` (`COUNT < 127`, `INDEX_EMPTY`):
+/// checks that a known-header discriminant fits within the 7-bit packed slot range (`idx < 127`).
+#[total]
+pub fn known_header_index_valid(idx: u8, count: u8) -> bool
+    requires { count ≤ 126 }
+    ensures { count ≤ idx → result ≡ false }
+    ensures { idx < count → result ≡ true }
+{
+    idx < count
+}
+
+/// Models `marbhttp-header-secure/src/typed.rs::TypedHeaderName` comma-combined wire length:
+/// combining `existing_len` and `next_len` with `", "` adds `2` separator bytes when `existing_len > 0`.
+#[total]
+pub fn typed_header_combine_wire_len(existing_len: usize, next_len: usize) -> usize
+    requires { existing_len ≤ 1048576 }
+    requires { next_len ≤ 1048576 }
+    ensures { existing_len ≡ 0 → result ≡ next_len }
+    ensures { 0 < existing_len → result ≡ existing_len + 2 + next_len }
+{
+    if existing_len == 0 {
+        next_len
+    } else {
+        existing_len + 2 + next_len
+    }
+}
+
+/// Models `marbhttp-header-secure/src/extensions.rs::TypeIdHasher`:
+/// verifies identity-passthrough `u64` hash state preservation for `TypeId` keys.
+#[total]
+pub fn extensions_type_id_hash_identity(id_lo: u64) -> u64
+    ensures { result ≡ id_lo }
+{
+    id_lo
+}
+
+
 

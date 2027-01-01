@@ -243,3 +243,64 @@ pub fn format_content_range_fits(pos: usize, lit_len: usize, cap: usize) -> Opti
     }
 }
 
+/// Models `marbhttp-header-secure/src/uri.rs::default_port_for_scheme`:
+/// maps `http` (`0`) -> `Some(80)`, `https` (`1`) -> `Some(443)`, unknown -> `None`.
+#[total]
+pub fn uri_default_port_for_scheme(scheme_tag: u8) -> Option<u16>
+    ensures { scheme_tag ≡ 0 → result ≡ Some 80 }
+    ensures { scheme_tag ≡ 1 → result ≡ Some 443 }
+    ensures { 1 < scheme_tag → result ≡ None }
+{
+    if scheme_tag == 0 {
+        Some(80)
+    } else if scheme_tag == 1 {
+        Some(443)
+    } else {
+        None
+    }
+}
+
+/// Models `marbhttp-header-secure/src/uri.rs::fast_http_scheme_len`:
+/// returns prefix length `4` for `http://` (`len >= 7`), `5` for `https://` (`len >= 8`), else `None`.
+#[total]
+pub fn uri_fast_http_scheme_len(buf_len: usize, is_https: bool, is_http: bool) -> Option<usize>
+    ensures { buf_len < 7 → result ≡ None }
+    ensures { is_https ≡ true → 8 ≤ buf_len → result ≡ Some 5 }
+    ensures { is_https ≡ false → is_http ≡ true → 7 ≤ buf_len → result ≡ Some 4 }
+{
+    if is_https && buf_len >= 8 {
+        Some(5)
+    } else if !is_https && is_http && buf_len >= 7 {
+        Some(4)
+    } else {
+        None
+    }
+}
+
+/// Models `marbhttp-header-secure/src/uri.rs::parse_origin_tuple` authority slice start offset:
+/// skips `scheme_len + 3` (`"://"`) bytes safely when `scheme_len + 3 <= total_len`.
+#[total]
+pub fn uri_authority_start_after_scheme(scheme_len: usize, total_len: usize) -> Option<usize>
+    requires { scheme_len ≤ 65535 }
+    ensures { total_len < scheme_len + 3 → result ≡ None }
+    ensures { scheme_len + 3 ≤ total_len → result ≡ Some (scheme_len + 3) }
+{
+    if total_len < scheme_len + 3 {
+        None
+    } else {
+        Some(scheme_len + 3)
+    }
+}
+
+/// Models `marbhttp-header-secure/src/range.rs::ResolvedByteRange` satisfiability check:
+/// a `bytes=first-last` range is satisfiable against `complete_len` iff `first < complete_len`.
+#[total]
+pub fn range_first_byte_satisfiable(first: u64, complete_len: u64) -> bool
+    ensures { complete_len ≡ 0 → result ≡ false }
+    ensures { first < complete_len → result ≡ true }
+    ensures { complete_len ≤ first → result ≡ false }
+{
+    first < complete_len
+}
+
+
