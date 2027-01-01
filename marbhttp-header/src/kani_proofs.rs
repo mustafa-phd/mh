@@ -18,13 +18,16 @@
 //!   `check_pct_mask_ptr`, `finish_extract_value_mask`, `classify_abs_short_host`,
 //!   `dec_range_u64`, `dec_range_spec_inline`, and `uninit_headers_from_raw`)
 
+use super::{
+    assume_init_slice, assume_init_slice_mut, avx512_ctl_tail_mask, dec_range_spec_inline, dec_range_u64, extract_value_span, has_folded_line, merge_range_pair, range_pair_shift, range_tail_shift, shift_range_tail,
+    simd_block_window, slice_as_uninit_mut, trim_ows_fast, uninit_headers_from_raw, write_header_at, MAX_TOTAL,
+};
 #[cfg(target_arch = "x86_64")]
 use super::{
     avx2_align32_advance, avx2_ctl_fast_skip_in_bounds, avx2_ctl_fast_skip_offsets, avx2_ctl_main_hdr_offsets, avx2_ctl_main_in_bounds, avx2_ctl_main_window_offsets, avx2_ctl_safe_end, avx2_ctl_tail_plan,
-    avx2_native_req_plan, finish_extract_value_mask, finish_hdr_fast, hdr_tail_window, hdr_tail_window_32, pack_secure_req_native, pack_secure_resp_native, parse_http1_ver_crlf, range_dec_shift32, range_dec_shift64,
-    range_ows_span_clean, Avx2CtlTailPlan, Avx2NativeReqPlan, MAX_SECURE_NATIVE_TOTAL, SEC_NATIVE_HOST0_VALID_BIT,
+    avx2_native_req_plan, finish_extract_value_mask, finish_hdr_fast, hdr_tail_window, hdr_tail_window_32, host_valid_simple_masks, pack_secure_req_native, pack_secure_resp_native, parse_get_root_line,
+    parse_http1_ver_crlf, parse_req_method_slow, range_dec_shift32, range_dec_shift64, range_ows_span_clean, read_unaligned_ptr, Avx2CtlTailPlan, Avx2NativeReqPlan, MAX_SECURE_NATIVE_TOTAL, SEC_NATIVE_HOST0_VALID_BIT,
 };
-use super::{avx512_ctl_tail_mask, dec_range_spec_inline, dec_range_u64, merge_range_pair, range_pair_shift, range_tail_shift, shift_range_tail, simd_block_window, uninit_headers_from_raw, MAX_TOTAL};
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use super::{check_pct_mask_ptr, classify_abs_short_host};
 use crate::span::Header;
@@ -821,4 +824,123 @@ fn kani_direct_uninit_headers_from_raw_bounds() {
     // SAFETY: `hs..he` is a uniquely borrowed, valid range of `cap` `Header` slots.
     let slice = unsafe { uninit_headers_from_raw(hs, he) };
     assert_eq!(slice.len(), cap);
+}
+
+/// Directly verifies `parse_get_root_line` unaligned reads and exact HTTP/1.x match invariants.
+#[cfg(target_arch = "x86_64")]
+#[kani::proof]
+fn kani_direct_parse_get_root_line_bounds() {
+    let buf: [u8; 16] = kani::any();
+    // SAFETY: `buf` has 16 bytes, satisfying `parse_get_root_line`'s requirement of >= 16 bytes.
+    if let Some(ver) = unsafe { parse_get_root_line(buf.as_ptr()) } {
+        assert!(ver <= 1);
+        assert_eq!(&buf[8..13], b"TP/1.");
+        assert_eq!(buf[13], b'0' + ver);
+        assert_eq!(&buf[14..16], b"\r\n");
+    }
+}
+
+/// Directly verifies `parse_req_method_slow` unaligned reads and returned method-length bounds.
+#[cfg(target_arch = "x86_64")]
+#[kani::proof]
+fn kani_direct_parse_req_method_slow_bounds() {
+    let buf: [u8; 16] = kani::any();
+    // SAFETY: `buf` has 16 bytes, keeping all 4B/8B unaligned reads in bounds.
+    let w0 = unsafe { read_unaligned_ptr::<u32>(buf.as_ptr(), 0).to_le() };
+    // SAFETY: `buf` has >= 16 readable bytes.
+    if let Some(mlen) = unsafe { parse_req_method_slow(buf.as_ptr(), w0) } {
+        assert!((3..=7).contains(&mlen));
+        assert_eq!(buf[mlen], b' ');
+    }
+}
+
+/// Directly verifies `host_valid_simple_masks` pointer bounds and dot/digit invariants.
+#[cfg(target_arch = "x86_64")]
+#[kani::proof]
+fn kani_direct_host_valid_simple_masks_bounds() {
+    let buf: [u8; 32] = kani::any();
+    let off: usize = kani::any();
+    let host_len: usize = kani::any();
+    let bad_mask: u32 = kani::any();
+    let dot_mask: u32 = kani::any();
+    kani::assume(off <= buf.len());
+    kani::assume(host_len <= buf.len() - off);
+    // SAFETY: `off + host_len <= buf.len()`.
+    if unsafe { host_valid_simple_masks(buf.as_ptr(), off, host_len, bad_mask, dot_mask) } {
+        assert!((1..=32).contains(&host_len));
+        assert_eq!(bad_mask, 0);
+        assert_eq!(dot_mask & 1, 0);
+        assert_eq!(dot_mask & (dot_mask >> 1), 0);
+        assert_eq!(dot_mask >> (host_len - 1), 0);
+    }
+}
+
+/// Directly verifies `write_header_at`, `slice_as_uninit_mut`, `assume_init_slice_mut`, and `assume_init_slice`.
+#[kani::proof]
+fn kani_direct_write_header_and_assume_init_bounds() {
+    let mut storage = [core::mem::MaybeUninit::<Header>::uninit(); 4];
+    let n: usize = kani::any();
+    kani::assume((1..=4).contains(&n));
+    let mut i = 0usize;
+    while i < n {
+        // SAFETY: `i < n <= storage.len()`, so `storage.as_mut_ptr().add(i)` is valid for writes.
+        unsafe { write_header_at(storage.as_mut_ptr().add(i).cast::<Header>(), i * 4, i * 4 + 2, i * 4 + 3, i * 4 + 4) };
+        i += 1;
+    }
+    // SAFETY: `storage[..n]` was initialized in the loop above.
+    let init_mut = unsafe { assume_init_slice_mut(&mut storage[..n]) };
+    assert_eq!(init_mut.len(), n);
+    assert_eq!(init_mut[0].name.off, 0);
+    assert_eq!(init_mut[0].name.len, 2);
+    let as_uninit = slice_as_uninit_mut(init_mut);
+    assert_eq!(as_uninit.len(), n);
+    // SAFETY: `as_uninit` aliases initialized `init_mut`.
+    let init_ref = unsafe { assume_init_slice(as_uninit) };
+    assert_eq!(init_ref.len(), n);
+}
+
+/// Directly verifies `trim_ows_fast` pointer bounds and OWS trimming postconditions.
+#[kani::proof]
+fn kani_direct_trim_ows_fast_bounds() {
+    let buf: [u8; 24] = kani::any();
+    let cp: usize = kani::any();
+    let at: usize = kani::any();
+    let tab_ok: bool = kani::any();
+    kani::assume(cp < at && at <= buf.len());
+    // SAFETY: `cp < at <= buf.len()`.
+    let (vs, ve) = if tab_ok { unsafe { trim_ows_fast::<true>(buf.as_ptr(), cp, at) } } else { unsafe { trim_ows_fast::<false>(buf.as_ptr(), cp, at) } };
+    assert!(cp + 1 <= vs && vs <= ve && ve <= at);
+}
+
+/// Directly verifies `has_folded_line` bounds and equivalence to byte-by-byte `\n ` / `\n\t` detection.
+#[kani::proof]
+fn kani_direct_has_folded_line_bounds() {
+    let buf: [u8; 20] = kani::any();
+    let head_end: usize = kani::any();
+    kani::assume(head_end <= buf.len());
+    let got = has_folded_line(&buf, head_end);
+    let mut expected = false;
+    let mut i = 0usize;
+    while i + 1 < head_end {
+        if buf[i] == b'\n' && (buf[i + 1] == b' ' || buf[i + 1] == b'\t') {
+            expected = true;
+            break;
+        }
+        i += 1;
+    }
+    assert_eq!(got, expected);
+}
+
+/// Directly verifies `extract_value_span` bounds and OWS trimming invariants.
+#[kani::proof]
+fn kani_direct_extract_value_span_bounds() {
+    let buf: [u8; 24] = kani::any();
+    let he: usize = kani::any();
+    let v0: usize = kani::any();
+    kani::assume(he <= buf.len());
+    kani::assume(v0 <= he);
+    let (sp, le) = extract_value_span(&buf, v0, he);
+    let vs = sp.off as usize;
+    let ve = (sp.off + sp.len) as usize;
+    assert!(v0 <= vs && vs <= ve && ve <= le && le <= he);
 }

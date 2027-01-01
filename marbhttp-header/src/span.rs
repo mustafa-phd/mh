@@ -2143,7 +2143,7 @@ fn clear_tail_if(h: &mut [Header], from: usize, to: usize) {
     }
 }
 macro_rules! def_batch_pair {
-    ($fn:ident, $off_fn:ident, $msg:ident, $simd:ident, $doc:literal, $off_doc:literal) => {
+    ($fn:ident, $off_fn:ident, $u_fn:ident, $u_off_fn:ident, $msg:ident, $simd:ident, $u_simd:ident, $doc:literal, $off_doc:literal, $u_doc:literal, $u_off_doc:literal) => {
         #[doc = $doc]
         #[inline]
         pub fn $fn<const N: usize>(buf: &[u8], out: &mut [$msg<N>]) -> Result<(usize, usize), Error> {
@@ -2154,25 +2154,45 @@ macro_rules! def_batch_pair {
         pub fn $off_fn<const N: usize>(buf: &[u8], out: &mut [$msg<N>], offsets: &mut [usize]) -> Result<(usize, usize), Error> {
             crate::simd::$simd(buf, out, Some(offsets))
         }
+        #[doc = $u_doc]
+        #[inline]
+        pub fn $u_fn<'a, const N: usize>(buf: &[u8], out: &'a mut [MaybeUninit<$msg<N>>]) -> Result<(&'a mut [$msg<N>], usize), Error> {
+            crate::simd::$u_simd(buf, out, None)
+        }
+        #[doc = $u_off_doc]
+        #[inline]
+        pub fn $u_off_fn<'a, const N: usize>(buf: &[u8], out: &'a mut [MaybeUninit<$msg<N>>], offsets: &mut [usize]) -> Result<(&'a mut [$msg<N>], usize), Error> {
+            crate::simd::$u_simd(buf, out, Some(offsets))
+        }
     };
 }
 def_batch_pair!(
     parse_requests_batch,
     parse_requests_batch_with_offsets,
+    parse_requests_batch_uninit,
+    parse_requests_batch_uninit_with_offsets,
     RequestN,
     parse_requests_batch_simd,
+    parse_requests_batch_uninit_simd,
     "Parses pipelined HTTP/1.x request heads into `out`, returning `(parsed_count, bytes_consumed)` and stopping cleanly on an incomplete trailing head.",
-    "Parses pipelined HTTP/1.x request heads into `out`, recording each message's starting byte offset in `offsets` and returning `(parsed_count, bytes_consumed)`."
+    "Parses pipelined HTTP/1.x request heads into `out`, recording each message's starting byte offset in `offsets` and returning `(parsed_count, bytes_consumed)`.",
+    "Parses pipelined HTTP/1.x request heads into uninitialized `out` storage without upfront zero-initialization, returning `(initialized_slice, bytes_consumed)`.",
+    "Parses pipelined HTTP/1.x request heads into uninitialized `out` storage, recording each message's starting byte offset in `offsets` and returning `(initialized_slice, bytes_consumed)`."
 );
 def_batch_pair!(
     parse_responses_batch,
     parse_responses_batch_with_offsets,
+    parse_responses_batch_uninit,
+    parse_responses_batch_uninit_with_offsets,
     ResponseN,
     parse_responses_batch_simd,
+    parse_responses_batch_uninit_simd,
     "Parses pipelined HTTP/1.x response heads into `out`, returning `(parsed_count, bytes_consumed)` and stopping cleanly on an incomplete trailing head.",
-    "Parses pipelined HTTP/1.x response heads into `out`, recording each message's starting byte offset in `offsets` and returning `(parsed_count, bytes_consumed)`."
+    "Parses pipelined HTTP/1.x response heads into `out`, recording each message's starting byte offset in `offsets` and returning `(parsed_count, bytes_consumed)`.",
+    "Parses pipelined HTTP/1.x response heads into uninitialized `out` storage without upfront zero-initialization, returning `(initialized_slice, bytes_consumed)`.",
+    "Parses pipelined HTTP/1.x response heads into uninitialized `out` storage, recording each message's starting byte offset in `offsets` and returning `(initialized_slice, bytes_consumed)`."
 );
-#[cfg(any(feature = "simd-tier-override", not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"))))]
+#[cfg(any(feature = "simd-tier-override", not(all(any(target_arch = "x86", target_arch = "x86_64"), any(target_feature = "sse4.2", all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"))))))]
 #[inline]
 pub(crate) fn parse_secure_batch_core<T, O>(
     buf: &[u8], out: &mut [T], outcomes: &mut [Option<O>], mut offsets: Option<&mut [usize]>, mut parse_one: impl FnMut(&[u8], &mut T) -> Result<Option<(O, usize)>, SecureError>,
@@ -2198,8 +2218,14 @@ pub(crate) fn parse_secure_batch_core<T, O>(
     Ok((count, off))
 }
 macro_rules! def_secure_batch_pair {
-    ($one:ident, $parse:ident, $st:ident, $fn:ident, $off_fn:ident, $msg:ident, $out_ty:ident, $simd:ident, $doc:literal, $off_doc:literal) => {
-        #[cfg(any(feature = "simd-tier-override", not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"))))]
+    (
+        $one:ident, $parse:ident, $st:ident, $fn:ident, $off_fn:ident, $u_fn:ident, $u_off_fn:ident,
+        $msg:ident, $out_ty:ident, $simd:ident, $u_simd:ident, $doc:literal, $off_doc:literal, $u_doc:literal, $u_off_doc:literal
+    ) => {
+        #[cfg(any(
+            feature = "simd-tier-override",
+            not(all(any(target_arch = "x86", target_arch = "x86_64"), any(target_feature = "sse4.2", all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"))))
+        ))]
         #[inline(always)]
         pub(crate) fn $one<const N: usize>(slice: &[u8], out: &mut $msg<N>, cfg: &SecureConfig) -> Result<Option<($out_ty, usize)>, SecureError> {
             Ok(match $parse(slice, out, cfg)? {
@@ -2217,6 +2243,18 @@ macro_rules! def_secure_batch_pair {
         pub fn $off_fn<const N: usize>(buf: &[u8], out: &mut [$msg<N>], outcomes: &mut [Option<$out_ty>], offsets: &mut [usize], cfg: &SecureConfig) -> Result<(usize, usize), SecureError> {
             crate::simd::$simd(buf, out, outcomes, Some(offsets), cfg)
         }
+        #[doc = $u_doc]
+        #[inline]
+        pub fn $u_fn<'a, const N: usize>(buf: &[u8], out: &'a mut [MaybeUninit<$msg<N>>], outcomes: &mut [Option<$out_ty>], cfg: &SecureConfig) -> Result<(&'a mut [$msg<N>], usize), SecureError> {
+            crate::simd::$u_simd(buf, out, outcomes, None, cfg)
+        }
+        #[doc = $u_off_doc]
+        #[inline]
+        pub fn $u_off_fn<'a, const N: usize>(
+            buf: &[u8], out: &'a mut [MaybeUninit<$msg<N>>], outcomes: &mut [Option<$out_ty>], offsets: &mut [usize], cfg: &SecureConfig,
+        ) -> Result<(&'a mut [$msg<N>], usize), SecureError> {
+            crate::simd::$u_simd(buf, out, outcomes, Some(offsets), cfg)
+        }
     };
 }
 def_secure_batch_pair!(
@@ -2225,11 +2263,16 @@ def_secure_batch_pair!(
     SecureStatus,
     parse_requests_secure_batch,
     parse_requests_secure_batch_with_offsets,
+    parse_requests_secure_batch_uninit,
+    parse_requests_secure_batch_uninit_with_offsets,
     RequestN,
     SecureOutcome,
     parse_requests_secure_batch_simd,
+    parse_requests_secure_batch_uninit_simd,
     "Parses and security-validates pipelined HTTP/1.x request heads into `out` and `outcomes`, returning `(parsed_count, bytes_consumed)`.",
-    "Parses and security-validates pipelined HTTP/1.x request heads into `out` and `outcomes`, recording starting byte offsets in `offsets`."
+    "Parses and security-validates pipelined HTTP/1.x request heads into `out` and `outcomes`, recording starting byte offsets in `offsets`.",
+    "Parses and security-validates pipelined HTTP/1.x request heads into uninitialized `out` storage and `outcomes`, returning `(initialized_slice, bytes_consumed)`.",
+    "Parses and security-validates pipelined HTTP/1.x request heads into uninitialized `out` storage and `outcomes`, recording starting byte offsets in `offsets`."
 );
 def_secure_batch_pair!(
     parse_resp_secure_one,
@@ -2237,11 +2280,16 @@ def_secure_batch_pair!(
     SecureResponseStatus,
     parse_responses_secure_batch,
     parse_responses_secure_batch_with_offsets,
+    parse_responses_secure_batch_uninit,
+    parse_responses_secure_batch_uninit_with_offsets,
     ResponseN,
     SecureResponseOutcome,
     parse_responses_secure_batch_simd,
+    parse_responses_secure_batch_uninit_simd,
     "Parses and security-validates pipelined HTTP/1.x response heads into `out` and `outcomes`, returning `(parsed_count, bytes_consumed)`.",
-    "Parses and security-validates pipelined HTTP/1.x response heads into `out` and `outcomes`, recording starting byte offsets in `offsets`."
+    "Parses and security-validates pipelined HTTP/1.x response heads into `out` and `outcomes`, recording starting byte offsets in `offsets`.",
+    "Parses and security-validates pipelined HTTP/1.x response heads into uninitialized `out` storage and `outcomes`, returning `(initialized_slice, bytes_consumed)`.",
+    "Parses and security-validates pipelined HTTP/1.x response heads into uninitialized `out` storage and `outcomes`, recording starting byte offsets in `offsets`."
 );
 #[inline(always)]
 fn prepare_secure_resume_prefix<'a>(b: &'a [u8], c: &ParseCursor, g: &SecureConfig) -> Result<(&'a [u8], usize), SecureError> {
@@ -2371,7 +2419,10 @@ macro_rules! define_msg_pipeline {
                 map_secure_err(crate::simd::unpack_fused_err(packed), b.len(), mh, $St::Partial)
             }
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(
+            target_arch = "aarch64",
+            all(any(target_arch = "x86", target_arch = "x86_64"), any(feature = "simd-tier-override", not(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"))))
+        ))]
         #[inline(always)]
         pub(crate) fn $sraw_fused<const N: usize>(
             b: &[u8], o: &mut $C<N>, g: &SecureConfig, fused: impl FnOnce(&[u8], &mut $H, &mut crate::simd::InitBuf<'_, Header>) -> (u64, u64),

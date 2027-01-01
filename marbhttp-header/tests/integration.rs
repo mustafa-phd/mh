@@ -30,5 +30,7 @@ mod safety_simd_perf_regression;
 mod simd_cliffs_regression;
 #[path = "cases/simd_parity.rs"]
 mod simd_parity;
+#[path = "cases/simd_perf_parity_new.rs"]
+mod simd_perf_parity_new;
 #[path = "cases/suite.rs"]
 mod suite;
