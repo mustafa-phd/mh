@@ -385,6 +385,9 @@ def_neon_fn!(inline pub(crate) unsafe fn load_range_masks_neon(bptr: *const u8, 
 });
 def_neon_fn!(inline pub(crate) unsafe fn parse_byte_ranges_neon_single(input: &[u8], out: &mut [crate::range::ByteRangeSpec]) -> Result<usize, (usize, usize)> {
     let len = input.len();
+    if !(16..=38).contains(&len) {
+        return Err((6, 0));
+    }
     let rem = len - 6;
     // SAFETY: NEON is enabled; caller verified `16 <= len <= 38`, so `10 <= rem <= 32`.
     unsafe {
@@ -435,29 +438,27 @@ pub(crate) fn parse_byte_ranges_fast_neon(input: &[u8], out: &mut [crate::range:
 /// # Safety
 /// caller must uphold the target CPU feature and buffer/pointer bounds invariants.
 #[cfg(target_arch = "x86_64")]
-#[inline(always)]
+#[target_feature(enable = "ssse3")]
+#[inline]
 pub(crate) unsafe fn nibble_lut_bad_128(lo_t: __m128i, hi_t: __m128i, m0f: __m128i, z: __m128i, d: __m128i) -> __m128i {
-    // SAFETY: Caller guarantees SSSE3/SSE4.2 is enabled.
-    unsafe { _mm_cmpeq_epi8(nibble_and_128!(lo_t, hi_t, m0f, d), z) }
+    _mm_cmpeq_epi8(nibble_and_128!(lo_t, hi_t, m0f, d), z)
 }
 /// # Safety
 /// caller must uphold the target CPU feature and buffer/pointer bounds invariants.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[inline(always)]
+#[target_feature(enable = "avx2")]
+#[inline]
 pub(crate) unsafe fn nibble_lut_bad_256(lo_t: __m256i, hi_t: __m256i, m0f: __m256i, z: __m256i, d: __m256i) -> __m256i {
-    // SAFETY: Caller guarantees AVX2 is enabled.
-    unsafe { _mm256_cmpeq_epi8(nibble_and_256!(lo_t, hi_t, m0f, d), z) }
+    _mm256_cmpeq_epi8(nibble_and_256!(lo_t, hi_t, m0f, d), z)
 }
 /// # Safety
 /// caller must uphold the target CPU feature and buffer/pointer bounds invariants.
 #[cfg(target_arch = "x86_64")]
-#[inline(always)]
+#[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vl")]
+#[inline]
 pub unsafe fn nibble_lut_bad_512_mask(lo_t: __m512i, hi_t: __m512i, m0f: __m512i, z: __m512i, d: __m512i) -> u64 {
-    // SAFETY: Caller guarantees AVX-512F/BW/VL are enabled.
-    unsafe {
-        let ok = _mm512_and_si512(_mm512_shuffle_epi8(lo_t, d), _mm512_shuffle_epi8(hi_t, _mm512_and_si512(_mm512_srli_epi16::<4>(d), m0f)));
-        _mm512_cmpeq_epi8_mask(ok, z)
-    }
+    let ok = _mm512_and_si512(_mm512_shuffle_epi8(lo_t, d), _mm512_shuffle_epi8(hi_t, _mm512_and_si512(_mm512_srli_epi16::<4>(d), m0f)));
+    _mm512_cmpeq_epi8_mask(ok, z)
 }
 def_neon_fn!(inline pub(crate) unsafe fn nibble_lut_bad_neon(lo_t: uint8x16_t, hi_t: uint8x16_t, m0f: uint8x16_t, zero: uint8x16_t, d: uint8x16_t) -> uint8x16_t {
     let ok = vandq_u8(vqtbl1q_u8(lo_t, vandq_u8(d, m0f)), vqtbl1q_u8(hi_t, vshrq_n_u8::<4>(d)));
@@ -592,13 +593,25 @@ def_avx2_fn!(x64 fn scan_reason_fast_avx2(buf: &[u8], rs: usize) -> Option<(Span
     finish_reason_mask(buf, rs, mask)
 });
 /// # Safety
-/// CPU must support AVX-512F/BW/VL and `rs + 64 <= buf.len()`.
+/// CPU must support AVX-512F/BW/VL and `rs < buf.len()`.
 #[cfg(target_arch = "x86_64")]
 #[cfg_attr(not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl")), target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vl"))]
 #[inline]
 pub(crate) unsafe fn scan_reason_fast_avx512(buf: &[u8], rs: usize) -> Option<(Span, usize, bool)> {
-    // SAFETY: caller verified AVX-512F/BW/VL and `rs + 64 <= buf.len()`.
-    let mask = unsafe { _mm512_cmplt_epi8_mask(_mm512_add_epi8(_mm512_loadu_si512(buf.as_ptr().add(rs).cast()), _mm512_set1_epi8(1)), _mm512_set1_epi8(33)) };
+    let rem = buf.len().saturating_sub(rs);
+    if rem == 0 {
+        return None;
+    }
+    // SAFETY: caller verified AVX-512F/BW/VL; masked load keeps `< 64` tail loads strictly in bounds.
+    let mask = unsafe {
+        if rem >= 64 {
+            _mm512_cmplt_epi8_mask(_mm512_add_epi8(_mm512_loadu_si512(buf.as_ptr().add(rs).cast()), _mm512_set1_epi8(1)), _mm512_set1_epi8(33))
+        } else {
+            let k = avx512_ctl_tail_mask(rem);
+            let v = _mm512_maskz_loadu_epi8(k, buf.as_ptr().add(rs).cast());
+            _mm512_mask_cmplt_epi8_mask(k, _mm512_add_epi8(v, _mm512_set1_epi8(1)), _mm512_set1_epi8(33))
+        }
+    };
     if mask != 0 {
         let at = rs + mask.trailing_zeros() as usize;
         if at + 1 < buf.len() && read_le_u16(buf, at) == u16::from_le_bytes(*b"\r\n") {
@@ -619,15 +632,16 @@ pub fn scan_reason_fast_sse2(buf: &[u8], rs: usize) -> Option<(Span, usize, bool
 }
 def_neon_fn!(inline pub(crate) unsafe fn scan_reason_fast_neon(buf: &[u8], rs: usize) -> Option<(Span, usize, bool)> {
     // SAFETY: Caller verified NEON support and `rs + 16 <= buf.len()`.
-    // Any byte `< 32` or `>= 127` (including DEL and all non-ASCII `0x80..=0xFF`) sets a mask bit,
+    // Any byte `< 32` or `>= 127` (including DEL and all non-ASCII `0x80..=0xFF`) sets a nibble,
     // so non-ASCII reason phrases fall back to scalar UTF-8 validation rather than claiming `ascii = true`.
-    let mask = unsafe {
+    let nm = unsafe {
         let d = vld1q_u8(buf.as_ptr().add(rs));
-        let ctl = vcltq_u8(d, vdupq_n_u8(32));
-        let non_ascii = vcgeq_u8(d, vdupq_n_u8(127));
-        neon_mask_nonzero(vorrq_u8(ctl, non_ascii)) as u32
+        neon_nibble_mask(vorrq_u8(vcltq_u8(d, vdupq_n_u8(32)), vcgeq_u8(d, vdupq_n_u8(127))))
     };
-    finish_reason_mask(buf, rs, mask)
+    if nm == 0 {
+        return None;
+    }
+    finish_reason_mask(buf, rs, 1u32 << (nm.trailing_zeros() >> 2))
 });
 #[inline(always)]
 pub(crate) fn scan_reason_fast_baseline(buf: &[u8], rs: usize) -> Option<(Span, usize, bool)> {
@@ -658,7 +672,7 @@ pub(crate) unsafe fn scan_reason_fast_tier<const ASSUME_AVX2: bool>(buf: &[u8], 
 #[inline(always)]
 pub(crate) fn scan_reason_fast(buf: &[u8], rs: usize) -> Option<(Span, usize, bool)> {
     #[cfg(target_arch = "x86_64")]
-    if rs + 64 <= buf.len() {
+    if rs < buf.len() {
         dispatch_avx512!(return scan_reason_fast_avx512(buf, rs));
     }
     #[cfg(target_arch = "x86_64")]
@@ -843,7 +857,10 @@ cfg_not_static_avx512! {
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
     pub(crate) fn host16_sse2(b: &[u8], off: usize) -> (u32, u32) {
-        // SAFETY: SSE2 is baseline on x86_64; caller guarantees `off + 16 <= b.len()`.
+        if off.checked_add(16).is_none_or(|e| e > b.len()) {
+            return (0xffff, 0);
+        }
+        // SAFETY: SSE2 is baseline on x86_64 and `off + 16 <= b.len()` is checked above.
         unsafe { host_char_masks_128(load16_sse2(b, off)) }
     }
 }
@@ -970,7 +987,13 @@ pub(crate) fn host_valid_fast(buf: &[u8], hs: Span) -> bool {
     {
         try_x86_64_simd!(
             host_valid_fast_avx512(buf, hs) || host_valid_cold(buf, hs),
-            (buf.len() >= 32 && host_valid_fast_avx2(buf, hs)) || (allow_sse2_fast() && host_valid_fast_sse2(buf, hs)) || host_valid_cold(buf, hs),
+            (if buf.len() >= 32 {
+                host_valid_fast_avx2(buf, hs)
+            } else if allow_sse2_fast() {
+                host_valid_fast_sse2(buf, hs)
+            } else {
+                false
+            }) || host_valid_cold(buf, hs),
             (allow_sse2_fast() && host_valid_fast_sse2(buf, hs)) || host_valid_cold(buf, hs)
         )
     }
@@ -1127,15 +1150,11 @@ def_neon_fn!(inline pub(crate) unsafe fn scan_uri_pq_neon(s: &[u8], base_off: u3
         scan_uri_pq_loop!(16, s, base_off, |ptr, len, off| {
             let d = vld1q_u8(ptr.add(off));
             let bad_v = nibble_lut_bad_neon(lo_t, hi_t, m0f, zero, d);
-            if vmaxvq_u8(bad_v) != 0 {
-                let m = neon_mask_nonzero(bad_v);
-                if (m & !neon_mask_nonzero(vceqq_u8(d, vpct))) != 0 || !check_pct_mask_ptr(ptr, len, off, m) {
-                    None
-                } else {
-                    Some(neon_mask_nonzero(vceqq_u8(d, vq)))
-                }
+            if vmaxvq_u8(bad_v) != 0 && (vmaxvq_u8(vandq_u8(bad_v, vmvnq_u8(vceqq_u8(d, vpct)))) != 0 || !check_pct_mask_ptr(ptr, len, off, neon_mask_nonzero(bad_v))) {
+                None
             } else {
-                Some(neon_mask_nonzero(vceqq_u8(d, vq)))
+                let qv = vceqq_u8(d, vq);
+                Some(if vmaxvq_u8(qv) == 0 { 0 } else { neon_mask_nonzero(qv) })
             }
         })
     }
@@ -1662,19 +1681,45 @@ pub(crate) unsafe fn scan_abs_http_avx512(ps: &[u8], base_off: u32) -> Option<ma
         )
     }
 }
-def_neon_fn!(cold_never pub(crate) unsafe fn scan_abs_ipv6_neon(ptr: *const u8, auth_start: usize) -> Option<usize> {
-    // SAFETY: Caller verified NEON and `auth_start + 17 <= len`.
+def_neon_fn!(cold_never pub(crate) unsafe fn scan_abs_ipv6_neon(ptr: *const u8, auth_start: usize, len: usize) -> Option<usize> {
+    if auth_start + 4 > len || len < 16 {
+        return None;
+    }
+    // SAFETY: Caller verified NEON and `len >= 16`, `auth_start + 4 <= len`; all 16B loads stay in `0..len`.
     unsafe {
-        let d = vld1q_u8(ptr.add(auth_start + 1));
-        let rb_mask = neon_mask_nonzero(vceqq_u8(d, vdupq_n_u8(b']'))) as u32;
-        if rb_mask == 0 {
-            return None;
-        }
         let hex_lo_t = vld1q_u8(HEX_COL_LO_T.as_ptr());
         let hi_t = vld1q_u8(TCHAR_B.as_ptr());
-        let bad_raw = neon_mask_nonzero(nibble_lut_bad_neon(hex_lo_t, hi_t, vdupq_n_u8(0x0f), vdupq_n_u8(0), d)) as u32;
-        let col = neon_mask_nonzero(vceqq_u8(d, vdupq_n_u8(b':'))) as u32;
-        finish_abs_ipv6_short(rb_mask, bad_raw, col)
+        let (m0f, zero, vrb, vcol) = (vdupq_n_u8(0x0f), vdupq_n_u8(0), vdupq_n_u8(b']'), vdupq_n_u8(b':'));
+        let mut off = 0usize;
+        let mut col_cnt = 0u32;
+        let start = auth_start + 1;
+        while off < 48 && start + off < len {
+            let rem = len - (start + off);
+            let (d, sh, avail) = if rem >= 16 { (vld1q_u8(ptr.add(start + off)), 0usize, 16usize) } else { (vld1q_u8(ptr.add(len - 16)), 16 - rem, rem) };
+            let rb_mask = (neon_mask_nonzero(vceqq_u8(d, vrb)) as u32) >> sh;
+            let bad_raw = (neon_mask_nonzero(nibble_lut_bad_neon(hex_lo_t, hi_t, m0f, zero, d)) as u32) >> sh;
+            let col = (neon_mask_nonzero(vceqq_u8(d, vcol)) as u32) >> sh;
+            if rb_mask != 0 {
+                let n = rb_mask.trailing_zeros() as usize;
+                let total_inner = off + n;
+                if total_inner < 2 || total_inner > 45 {
+                    return None;
+                }
+                let mask = if n == 0 { 0u32 } else { (1u32 << n) - 1 };
+                if (bad_raw & mask) != 0 {
+                    return None;
+                }
+                col_cnt += (col & mask).count_ones();
+                return (col_cnt >= 2).then_some(total_inner + 2);
+            }
+            let avail_mask = if avail == 16 { 0xffffu32 } else { (1u32 << avail) - 1 };
+            if (bad_raw & avail_mask) != 0 {
+                return None;
+            }
+            col_cnt += (col & avail_mask).count_ones();
+            off += avail;
+        }
+        None
     }
 });
 // Scans an absolute-form HTTP reg-name host beyond 32 bytes (up to 255 bytes) in 16-byte NEON chunks.
@@ -1698,10 +1743,7 @@ def_neon_fn!(inline pub unsafe fn scan_abs_http_neon(ps: &[u8], base_off: u32) -
         let auth_start = scheme_len + 3;
         let (hi_t, m0f, zero, vq) = (vld1q_u8(TCHAR_B.as_ptr()), vdupq_n_u8(0x0f), vdupq_n_u8(0), vdupq_n_u8(b'?'));
         let (host_len, kind) = if *ptr.add(auth_start) == b'[' {
-            if auth_start + 17 > len {
-                return None;
-            }
-            (scan_abs_ipv6_neon(ptr, auth_start)?, HostKind::Ipv6)
+            (scan_abs_ipv6_neon(ptr, auth_start, len)?, HostKind::Ipv6)
         } else {
             let (host_lo_t, vdot) = (vld1q_u8(HOST_LO_T.as_ptr()), vdupq_n_u8(b'.'));
             let rem_auth = len - auth_start;

@@ -312,7 +312,7 @@ fn kani_avx2_native_short_and_med_bounds() {
             assert!(lo_off + 32 <= total && hi_off + 32 <= total);
             assert!((1..=32).contains(&hi_lshift) && tail_shift < 64);
             let b0: usize = kani::any();
-            kani::assume(b0 >= 7 && b0 + 18 <= rem);
+            kani::assume(b0 >= 7 && b0 + 6 <= rem);
             let eol0 = hs + b0;
             assert!(eol0 >= hs + 7 && eol0 + 3 <= total);
             let ls1 = eol0 + 2;
@@ -325,7 +325,7 @@ fn kani_avx2_native_short_and_med_bounds() {
             assert!((4..=32).contains(&(rem - 64)) && tail_rshift <= 28 && tail_shift <= 28);
             let b0: usize = kani::any();
             let b1: usize = kani::any();
-            kani::assume((7..62).contains(&b0) && b1 > b0 + 4 && b1 < 62 && b1 + 18 <= rem);
+            kani::assume((7..62).contains(&b0) && b1 > b0 + 4 && b1 < 62 && b1 + 6 <= rem);
             let (ls1, ls2) = (hs + b0 + 2, hs + b1 + 2);
             let (off1, sh1) = hdr_tail_window_32(total, ls1);
             let (off2, sh2) = hdr_tail_window_32(total, ls2);
@@ -948,4 +948,55 @@ fn kani_direct_extract_value_span_bounds() {
     let vs = sp.off as usize;
     let ve = (sp.off + sp.len) as usize;
     assert!(v0 <= vs && vs <= ve && ve <= le && le <= he);
+}
+
+/// Proves that the AVX-512 CTL loop `main_end = total.saturating_sub(2)` and masked tail window
+/// (`rem = (total - chunk_base).min(64)`) keep all 64-byte full loads and masked loads strictly within `0..total`.
+#[kani::proof]
+fn kani_avx512_ctl_main_end_masked_tail_bounds() {
+    let total: usize = kani::any();
+    let chunk_base: usize = kani::any();
+    kani::assume((1..=MAX_TOTAL).contains(&total));
+    kani::assume(chunk_base < total);
+
+    let main_end = total.saturating_sub(2);
+    if chunk_base + 64 <= main_end {
+        assert!(chunk_base + 64 <= total);
+        assert!(chunk_base + 65 < total);
+    } else {
+        let rem = (total - chunk_base).min(64);
+        assert!((1..=64).contains(&rem));
+        assert!(chunk_base + rem <= total);
+        let k = avx512_ctl_tail_mask(rem);
+        assert!(k != 0);
+        if rem < 64 {
+            assert_eq!(k, (1u64 << rem) - 1);
+        } else {
+            assert_eq!(k, u64::MAX);
+        }
+    }
+}
+
+/// Proves that full-stride `blank_search_tier` (`bp += lanes`) and its overlapping tail (`abp = tot - lanes`,
+/// `sk = bp.max(hs) - abp`) keep all SIMD loads within `0..tot` and `1 <= sk < lanes` on every tail execution.
+#[kani::proof]
+fn kani_blank_search_full_stride_bounds() {
+    let tier: u8 = kani::any();
+    let lanes: usize = match tier {
+        0 => 16,
+        1 => 32,
+        _ => 64,
+    };
+    let tot: usize = kani::any();
+    let hs: usize = kani::any();
+    let bp: usize = kani::any();
+    kani::assume((lanes..=MAX_TOTAL).contains(&tot));
+    kani::assume((1..tot).contains(&hs));
+    kani::assume(bp >= hs - 1 && bp < tot);
+    kani::assume(bp + lanes > tot);
+
+    let abp = tot - lanes;
+    let sk = bp.max(hs) - abp;
+    assert!(abp + lanes == tot);
+    assert!(sk >= 1 && sk < lanes);
 }

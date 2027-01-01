@@ -95,7 +95,11 @@ pub(crate) unsafe fn trim_ows_fast<const RELAXED: bool>(ptr: *const u8, colon_po
 #[target_feature(enable = "sse4.2")]
 #[inline]
 pub(crate) unsafe fn sse42_parse_headers_into<const FUSED: bool, const IS_RESP: bool>(buf: &[u8], mut pos: usize, headers: &mut [MaybeUninit<Header>]) -> Result<(usize, usize, bool, usize, u64, bool), Error> {
-    let (total, ptr, tchar_a_ptr) = (buf.len(), buf.as_ptr(), if FUSED { TCHAR_A_NO_US.as_ptr() } else { TCHAR_A.as_ptr() });
+    let total = buf.len();
+    if total < 16 {
+        return swar_parse_headers_into_const(buf, pos, headers);
+    }
+    let (ptr, tchar_a_ptr) = (buf.as_ptr(), if FUSED { TCHAR_A_NO_US.as_ptr() } else { TCHAR_A.as_ptr() });
     // SAFETY: SSE4.2 is enabled on this function; `total >= 16`; static tables are 16 bytes; `headers` is valid.
     unsafe {
         simd_block_scanner!(@init sc, tchar_a_ptr, block_end, bad_name_mask, bad_val_mask, mask_state);
@@ -199,6 +203,9 @@ macro_rules! for_each_header_block_sse42 {
 #[cfg_attr(not(target_feature = "sse4.2"), target_feature(enable = "sse4.2"))]
 #[inline(never)]
 pub(crate) unsafe fn parse_header_block_sse42(sl: &[u8], hs: usize, out: &mut [Header], idx: &mut marbhttp_header_secure::HeaderIndex) -> Result<usize, Error> {
+    if sl.len() < 16 {
+        return crate::scalar::parse_header_block_swar(sl, hs, 0, out, idx);
+    }
     let mut slot = 0usize;
     // SAFETY: caller verified SSE4.2 (implying SSSE3) support and `sl.len() >= 16` with `hs < sl.len()`.
     unsafe {
@@ -220,6 +227,9 @@ pub(crate) unsafe fn parse_header_block_sse42(sl: &[u8], hs: usize, out: &mut [H
 #[cfg_attr(not(target_feature = "sse4.2"), target_feature(enable = "sse4.2"))]
 #[inline(never)]
 pub(crate) unsafe fn checked_lookup_sse42(sl: &[u8], hs: usize, name: &[u8]) -> Result<Option<Span>, Error> {
+    if sl.len() < 16 {
+        return checked_lookup_swar(sl, hs, name);
+    }
     let (nlen, mut found) = (name.len(), None);
     // SAFETY: caller verified SSE4.2 (implying SSSE3) support and `sl.len() >= 16` with `hs <= sl.len()`.
     unsafe {
