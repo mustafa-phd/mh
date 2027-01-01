@@ -1,7 +1,7 @@
 use bench::{
     diff_oracle::{
-        all_oracle_seeds, record_capped, run_http_message_oracle_raw, verify_chunked_parity_verdict, verify_combinator_request_if_applicable, verify_static_protocol_invariants, verify_uri_invariants_verdict,
-        HttpMessageOracle, HttpOracleFailure, RequestOracle, ResponseOracle, MODE_BODY, MODE_COND, MODE_H2, MODE_H3, MODE_HMAP, MODE_RANGE, ORACLE_MODES,
+        all_oracle_seeds, record_capped, run_http_message_oracle_raw, verify_chunked_parity_verdict, verify_combinator_request_if_applicable, verify_combinator_response_if_applicable, verify_static_protocol_invariants,
+        verify_uri_invariants_verdict, HttpMessageOracle, HttpOracleFailure, RequestOracle, ResponseOracle, MODE_BODY, MODE_COND, MODE_H2, MODE_H3, MODE_HMAP, MODE_RANGE, ORACLE_MODES,
     },
     run_help_only_bin, DiffReport, SHARED_REJECT_CHUNKED, SHARED_REJECT_H1_REQUESTS,
 };
@@ -86,6 +86,13 @@ fn sweep_msg<M: HttpMessageOracle>(sample: &[u8], hand: &[(&[u8], bool)], valid:
                 && let Err(e) = verify_combinator_request_if_applicable(buf, Some(&mreq))
             {
                 record_capped(&mut r.fails[5], usize::MAX, || format!("COMBINATOR-DIFF VALID {i}: {e}"));
+            }
+        } else {
+            let mut mresp = marbhttp_header::span::Response::default();
+            if marbhttp_header::span::parse_response(buf, &mut mresp).is_ok()
+                && let Err(e) = verify_combinator_response_if_applicable(buf, Some(&mresp))
+            {
+                record_capped(&mut r.fails[5], usize::MAX, || format!("COMBINATOR-DIFF RESP VALID {i}: {e}"));
             }
         }
     }

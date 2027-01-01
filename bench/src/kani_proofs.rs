@@ -1237,6 +1237,25 @@ pub fn run_smoke_checks() {
         check_wt_session_demux_bounds(s, 0, 4);
         check_wt_session_demux_bounds(s, 1, 5);
     }
+    let big_checksum_buf: Vec<u8> = (0u16..264).map(|i| (i.wrapping_mul(31).wrapping_add(7)) as u8).collect();
+    for s in [&b""[..], &big_checksum_buf[..64], &big_checksum_buf[..128], &big_checksum_buf[..264]] {
+        check_checksum_block_thresholds_bounds(s);
+    }
+    for s in [&b""[..], b"\x60\x00\x00\x00\x00\x10\x11\x40", &big_checksum_buf[..64]] {
+        check_icmpv6_mtu_threshold_bounds(s);
+    }
+    for s in [
+        &b""[..],
+        b"ExampleProxy; error=connection_timeout; details=\"timed out\"",
+        b"gzip;q=0.8, br;q=1.0, zstd;q=0.9",
+        b"\"abc123\"",
+        b"W/\"abc123\"",
+        b"\x00\x00\x00\x01\x6b\x33\x43\xcf",
+        b"/.well-known/masque/udp/192.0.2.1/443/",
+        b"/.well-known/masque/ip/192.0.2.1/17/",
+    ] {
+        check_wave971_982_modern_rfcs_bounds(s);
+    }
 }
 
 fn check_anti_smuggling_framing_state(cl: &[u8], te: &[u8], host: &[u8], ver: u8, status: u16, is_resp: bool) {
@@ -2052,6 +2071,104 @@ fn check_wt_session_demux_bounds(s: &[u8], sess_id_raw: u8, uni_count: u8) {
     }
 }
 
+fn check_checksum_block_thresholds_bounds(s: &[u8]) {
+    let (h1, h2) = s.split_at(s.len() / 2);
+    assert_eq!(crc32_update(crc32_update(0, h1), h2), crc32_update(0, s));
+    assert_eq!(adler32_update(adler32_update(1, h1), h2), adler32_update(1, s));
+    let (q1, rest) = s.split_at(s.len() / 3);
+    assert_eq!(crc32_update(crc32_update(0, q1), rest), crc32_update(0, s));
+    assert_eq!(adler32_update(adler32_update(1, q1), rest), adler32_update(1, s));
+}
+
+fn check_icmpv6_mtu_threshold_bounds(s: &[u8]) {
+    use core::net::Ipv6Addr;
+    use marbhttp_header_secure::masque_ip::{build_icmpv6_error, parse_icmp_error_packet, Icmpv6Error};
+    let mut invoking = [0u8; 1300];
+    let n = s.len().min(64);
+    invoking[..n].copy_from_slice(&s[..n]);
+    invoking[0] = 0x60;
+    let payload_len = (invoking.len() - 40) as u16;
+    invoking[4..6].copy_from_slice(&payload_len.to_be_bytes());
+    invoking[6] = 17;
+    invoking[7] = 64;
+    invoking[8..24].copy_from_slice(&Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1).octets());
+    invoking[24..40].copy_from_slice(&Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 2).octets());
+    let src = Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0xfe);
+    let mut out = [0u8; 1280];
+    let mut sink = SliceSink::new(&mut out);
+    let written = build_icmpv6_error(src, &invoking, Icmpv6Error::TimeExceeded { code: 0 }, &mut sink).expect("oversized IPv6 invoking packet must truncate to <= 1280 bytes");
+    assert!(written <= 1280 && written == sink.as_slice().len());
+    let parsed = parse_icmp_error_packet(sink.as_slice()).expect("built ICMPv6 packet must parse back");
+    assert_eq!(parsed.invoking.src, core::net::IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)));
+}
+
+fn check_wave971_982_modern_rfcs_bounds(s: &[u8]) {
+    use marbhttp_h3::quic::{decode_version_information, encode_version_information, select_compatible_version};
+    use marbhttp_header_secure::{
+        masque_ip::{decrement_ip_ttl, parse_connect_ip_template, parse_connect_udp_template, validate_ip_packet},
+        ohttp::{encode_encapsulated_request, encode_encapsulated_response, encode_key_config, parse_encapsulated_request, parse_encapsulated_response, parse_key_config, HpkeAeadId},
+        proxy_status::{encode_proxy_status_entry, parse_proxy_status_with},
+        transcode::{negotiate_transcoding, parse_qvalue, weaken_etag, AcceptEncoding, TranscodePolicy, TranscodeRequest},
+    };
+    if let Ok((cfg, c)) = parse_key_config(s) {
+        assert!(c <= s.len());
+        with_sink::<128, _>(|sink| {
+            if encode_key_config(&cfg, sink).is_ok() {
+                assert!(parse_key_config(sink.as_slice()).is_ok());
+            }
+        });
+    }
+    if let Ok(req) = parse_encapsulated_request(s) {
+        with_sink::<128, _>(|sink| {
+            if encode_encapsulated_request(&req, sink).is_ok() {
+                assert!(parse_encapsulated_request(sink.as_slice()).is_ok());
+            }
+        });
+    }
+    if let Ok(resp) = parse_encapsulated_response(s, HpkeAeadId::Aes128Gcm) {
+        with_sink::<128, _>(|sink| {
+            if encode_encapsulated_response(&resp, HpkeAeadId::Aes128Gcm, sink).is_ok() {
+                assert!(parse_encapsulated_response(sink.as_slice(), HpkeAeadId::Aes128Gcm).is_ok());
+            }
+        });
+    }
+    let _ = parse_proxy_status_with(s, |entry| {
+        with_sink::<128, _>(|sink| {
+            let _ = encode_proxy_status_entry(&entry, sink);
+        });
+    });
+    if let Some(q) = parse_qvalue(s) {
+        assert!(q <= 1000);
+    }
+    if let Ok(ae) = AcceptEncoding::parse(s) {
+        let mut req = TranscodeRequest::new();
+        req.accept_encoding = Some(s);
+        let _ = negotiate_transcoding(&req, &TranscodePolicy::default());
+        let _ = ae;
+    }
+    with_sink::<128, _>(|sink| {
+        let _ = weaken_etag(s, sink);
+    });
+    let _ = validate_ip_packet(s);
+    let mut pkt = [0u8; 64];
+    let n = s.len().min(64);
+    pkt[..n].copy_from_slice(&s[..n]);
+    let _ = decrement_ip_ttl(&mut pkt[..n]);
+    if let Ok(txt) = core::str::from_utf8(s) {
+        let _ = parse_connect_udp_template("/.well-known/masque/udp/{target_host}/{target_port}/", txt);
+        let _ = parse_connect_ip_template("/.well-known/masque/ip/{target}/{ipproto}/", txt);
+    }
+    if let Ok(vi) = decode_version_information(s) {
+        let others: Vec<u32> = vi.other_versions_iter().take(4).collect();
+        with_sink::<64, _>(|sink| {
+            if encode_version_information(vi.chosen_version, &others, sink).is_ok() {
+                assert!(decode_version_information(sink.as_slice()).is_ok());
+            }
+        });
+        let _ = select_compatible_version(vi.chosen_version, &vi, &[1, 0x6b33_43cf]);
+    }
+}
+
 #[cfg(not(kani))]
 mod kani {
     pub(super) trait Arbitrary {
@@ -2240,6 +2357,9 @@ pub mod kani_harnesses {
     kani_harness!(kani_chunked_pull_core_saved_partial_header_bounds, unwind = 40, buf = 32, |s| check_chunked_pull_core_saved_partial_header_bounds(s, kani::any()));
     kani_harness!(kani_quic_gso_drain_bytes_with_bounds, unwind = 16, check_quic_gso_drain_bytes_with_bounds(kani::any(), kani::any(), kani::any(), kani::any::<u8>() & 1 != 0));
     kani_harness!(kani_wt_session_demux_bounds, unwind = 40, buf = 32, |s| check_wt_session_demux_bounds(s, kani::any(), kani::any()));
+    kani_harness!(kani_checksum_block_thresholds_bounds, unwind = 272, buf = 264, |s| check_checksum_block_thresholds_bounds(s));
+    kani_harness!(kani_icmpv6_mtu_threshold_bounds, unwind = 132, buf = 64, |s| check_icmpv6_mtu_threshold_bounds(s));
+    kani_harness!(kani_wave971_982_modern_rfcs_bounds, unwind = 68, buf = 64, |s| check_wave971_982_modern_rfcs_bounds(s));
 }
 
 #[cfg(test)]

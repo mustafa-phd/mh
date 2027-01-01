@@ -180,17 +180,26 @@ def sha256_file(h, path):
                 break
             h.update(chunk)
 
-def crate_fingerprint(crate_name, src_path, features, marbhttp_libs):
+def crate_fingerprint(crate_name, src_path, features, marbhttp_libs, ext_rlibs):
     h = hashlib.sha256()
     h.update(rustdoc_ver.encode("utf-8"))
     h.update(b"\0")
     h.update(crate_name.encode("utf-8"))
     h.update(b"\0")
+    h.update(os.environ.get("RUSTDOCFLAGS", "").encode("utf-8"))
+    h.update(b"\0")
+    for arg in lld_args:
+        h.update(arg.encode("utf-8"))
+        h.update(b"\0")
     for feat in sorted(features):
         h.update(feat.encode("utf-8"))
         h.update(b"\0")
     src_dir = os.path.dirname(src_path)
     crate_root = os.path.dirname(src_dir)
+    workspace_lock = os.path.join(os.path.dirname(crate_root), "Cargo.lock")
+    if os.path.isfile(workspace_lock):
+        h.update(b"Cargo.lock\0")
+        sha256_file(h, workspace_lock)
     for root, dirs, files in os.walk(src_dir):
         dirs.sort()
         for fn in sorted(files):
@@ -220,6 +229,10 @@ def crate_fingerprint(crate_name, src_path, features, marbhttp_libs):
         _, dep_rlib, _ = marbhttp_libs[dep_name]
         st = os.stat(dep_rlib)
         h.update(f"{dep_name}:{os.path.basename(dep_rlib)}:{st.st_size}:{st.st_mtime_ns}\0".encode("utf-8"))
+    for dep_name, dep_rlib in sorted(ext_rlibs.items()):
+        if dep_name != crate_name and dep_name not in marbhttp_libs and os.path.isfile(dep_rlib):
+            st = os.stat(dep_rlib)
+            h.update(f"ext:{dep_name}:{os.path.basename(dep_rlib)}:{st.st_size}:{st.st_mtime_ns}\0".encode("utf-8"))
     return h.hexdigest()
 
 test_bins = []
@@ -301,16 +314,16 @@ for spec in specs:
             cmd.extend(["-L", f"dependency={d}"])
         for feat in features:
             cmd.extend(["--cfg", f'feature="{feat}"'])
-        doctest_jobs.append((crate_name, cmd, src_path, features, libs, cache_file))
+        doctest_jobs.append((crate_name, cmd, src_path, features, libs, ext_rlibs, cache_file))
 
 passed_re = re.compile(r"^test result: ok\. (\d+) passed;", re.MULTILINE)
 
 # Check which doctests hit cache upfront so uncached doctests get LPT priority.
 def check_doc_cache(item):
-    name, cmd, src_path, features, libs, cache_file = item
+    name, cmd, src_path, features, libs, ext_rlibs, cache_file = item
     if no_cache:
         return (None, None)
-    fp = crate_fingerprint(name, src_path, features, libs)
+    fp = crate_fingerprint(name, src_path, features, libs, ext_rlibs)
     if os.path.isfile(cache_file):
         try:
             with open(cache_file, "r", encoding="utf-8") as cf:
@@ -370,7 +383,7 @@ def run_test_bin(item):
     return ("test", label, exe_tkey, p.returncode, p.stdout, p.stderr, passed, False, dt)
 
 def run_doctest(item):
-    name, cmd, src_path, features, libs, cache_file, fp = item
+    name, cmd, src_path, features, libs, ext_rlibs, cache_file, fp = item
     ts = time.monotonic()
     p = subprocess.run(cmd, capture_output=True, text=True)
     dt = time.monotonic() - ts
@@ -379,7 +392,7 @@ def run_doctest(item):
         for m in passed_re.finditer(p.stdout):
             passed += int(m.group(1))
         if fp is None:
-            fp = crate_fingerprint(name, src_path, features, libs)
+            fp = crate_fingerprint(name, src_path, features, libs, ext_rlibs)
         tmp_cache = f"{cache_file}.{os.getpid()}.tmp"
         with open(tmp_cache, "w", encoding="utf-8") as cf:
             json.dump({"fingerprint": fp, "passed": passed}, cf)
@@ -406,9 +419,9 @@ else:
                 uncached_docs.append((job, fp))
 
 cgu = "1" if len(uncached_docs) >= cpu_count else "4"
-for (name, cmd, src_path, features, libs, cache_file), fp in uncached_docs:
+for (name, cmd, src_path, features, libs, ext_rlibs, cache_file), fp in uncached_docs:
     doc_cmd = cmd + ["-C", f"codegen-units={cgu}"]
-    work.append((est_cost("doc", "", name), run_doctest, (name, doc_cmd, src_path, features, libs, cache_file, fp)))
+    work.append((est_cost("doc", "", name), run_doctest, (name, doc_cmd, src_path, features, libs, ext_rlibs, cache_file, fp)))
 
 for pkg, name, exe in test_bins:
     cost = est_cost("test", pkg, name, exe)

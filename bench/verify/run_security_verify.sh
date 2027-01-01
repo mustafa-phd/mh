@@ -9,6 +9,10 @@ cd "$ROOT_DIR"
 # shellcheck source=../../scripts/_compliance_common.sh
 . "${ROOT_DIR}/scripts/_compliance_common.sh"
 TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+case "$TARGET_DIR" in
+    /*) TARGET_DIR_ABS="${TARGET_DIR%/}" ;;
+    *) TARGET_DIR_ABS="${ROOT_DIR}/${TARGET_DIR%/}" ;;
+esac
 
 ITERS=5000
 FUZZ_SECS=10
@@ -804,16 +808,7 @@ PY
 }
 
 resolve_rattle_module_dir() {
-    local candidate="$1"
-    if [ -x "${candidate}/build/rattle" ] && [ -f "${candidate}/MODULE.bazel" ]; then
-        printf '%s\n' "$candidate"
-        return 0
-    fi
-    if [ -x "${candidate}/rattle/build/rattle" ] && [ -f "${candidate}/rattle/MODULE.bazel" ]; then
-        printf '%s\n' "${candidate}/rattle"
-        return 0
-    fi
-    return 1
+    mh_resolve_rattle_module_dir "$1"
 }
 
 wait_for_tcp_server() {
@@ -912,10 +907,7 @@ EOF
 }
 
 list_kani_packages() {
-    cat <<'EOF'
-bench
-marbhttp-header
-EOF
+    mh_list_kani_packages
 }
 
 run_self_test() {
@@ -1565,12 +1557,16 @@ cargo clippy --no-deps -p marbhttp-h3 --features std,quinn-proto,quinn-proto-rin
 cargo test --features std,quinn-proto,quinn-proto-ring,quinn --lib --tests -p marbhttp-h3
 record_result "Core" "all-features tests" "PASS" "HTTP/1.x+H2 --all-features and H3 --features std,quinn-proto,quinn-proto-ring,quinn clippy + tests passed"
 
-printf '  [run] simd-tier-override & single-codec feature isolation checks (deflate, brotli, zstd)\n'
+printf '  [run] simd-tier-override, tokio-async clippy & single-codec feature isolation checks (deflate, brotli, zstd)\n'
 cargo test --no-default-features --features simd-tier-override -p marbhttp-header --tests
+cargo test --no-default-features --features alloc,simd-tier-override -p marbhttp-header --tests
+cargo clippy --no-deps -p marbhttp-h2 --features tokio-async --all-targets -- -D warnings
 for codec_feat in deflate brotli zstd; do
     cargo test --no-default-features --features "$codec_feat" -p marbhttp-body --lib --tests
+    cargo clippy --no-deps --no-default-features --features "$codec_feat" -p marbhttp-body-secure --lib --tests -- -D warnings
+    cargo test --no-default-features --features "$codec_feat" -p marbhttp-body-secure --lib --tests
 done
-record_result "Core" "simd-tier-override & single-codec" "PASS" "marbhttp-header simd-tier-override + marbhttp-body deflate/brotli/zstd isolation tests passed"
+record_result "Core" "simd-tier-override & single-codec" "PASS" "marbhttp-header simd-tier-override (no_std+alloc), marbhttp-h2 tokio-async clippy, and marbhttp-body/marbhttp-body-secure deflate/brotli/zstd isolation checks passed"
 
 case "$(uname -m)" in
     x86_64|amd64)
@@ -1613,27 +1609,27 @@ if [ "$FETCH_CORPORA" -eq 1 ]; then
 fi
 
 if [ "$EXPLICIT_CORPORA_DIR" -eq 1 ] && [ ! -d "$CORPORA_DIR" ]; then
-    record_result "RFC/Conformance" "official corpora (16 suites)" "FAIL" "configured corpora directory not found: ${CORPORA_DIR}"
+    record_result "RFC/Conformance" "official corpora (27 suites)" "FAIL" "configured corpora directory not found: ${CORPORA_DIR}"
     echo "error: configured corpora directory not found: $CORPORA_DIR (refusing false pass)" >&2
     exit 1
 fi
 
 if [ -n "$CORPORA_DIR" ] && [ -d "$CORPORA_DIR" ]; then
     if should_use_strict_rfc_conformance; then
-        printf '  [run] rfc_conformance --corpora-dir %s --strict (RFC 9110/9111/9112 (h1spec)/9113/9114/9651/3986 + 16 official corpora)\n' "$CORPORA_DIR"
+        printf '  [run] rfc_conformance --corpora-dir %s --strict (RFC 9110/9111/9112 (h1spec)/9113/9114/9651/3986 + 27 official corpora)\n' "$CORPORA_DIR"
         cargo run --release -p bench --bin rfc_conformance -- --corpora-dir "$CORPORA_DIR" --strict
-        record_result "RFC/Conformance" "rfc_conformance" "PASS" "strict built-in RFC/h1spec suite + 16 official corpora (${CORPORA_DIR})"
+        record_result "RFC/Conformance" "rfc_conformance" "PASS" "strict built-in RFC/h1spec suite + 27 official corpora (${CORPORA_DIR})"
     else
-        printf '  [run] rfc_conformance --corpora-dir %s (RFC 9110/9111/9112 (h1spec)/9113/9114/9651/3986 + 16 official corpora; non-strict without h2spec)\n' "$CORPORA_DIR"
+        printf '  [run] rfc_conformance --corpora-dir %s (RFC 9110/9111/9112 (h1spec)/9113/9114/9651/3986 + 27 official corpora; non-strict without h2spec)\n' "$CORPORA_DIR"
         cargo run --release -p bench --bin rfc_conformance -- --corpora-dir "$CORPORA_DIR"
-        record_result "RFC/Conformance" "rfc_conformance" "PASS" "built-in RFC/h1spec suite + 16 official corpora (${CORPORA_DIR}; h2spec optional)"
+        record_result "RFC/Conformance" "rfc_conformance" "PASS" "built-in RFC/h1spec suite + 27 official corpora (${CORPORA_DIR}; h2spec optional)"
     fi
 else
     printf '  [run] rfc_conformance (RFC 9110/9111/9112 (h1spec)/9113/9114/9651/3986)\n'
     cargo run --release -p bench --bin rfc_conformance
     record_result "RFC/Conformance" "rfc_conformance" "PASS" "built-in RFC 9110/9111/9112 (h1spec)/9113/9114/9651/3986 suite"
-    echo "  [SKIP: pass --fetch-corpora or --corpora-dir <dir>] Official 16 upstream corpora not cached."
-    record_result "RFC/Conformance" "official corpora (16 suites)" "SKIP" "pass --fetch-corpora or --corpora-dir <dir>"
+    echo "  [SKIP: pass --fetch-corpora or --corpora-dir <dir>] Official 27 upstream corpora not cached."
+    record_result "RFC/Conformance" "official corpora (27 suites)" "SKIP" "pass --fetch-corpora or --corpora-dir <dir>"
 fi
 
 printf '  [run] sec_diff (HTTP smuggling & desync differential corpus)\n'
@@ -1981,7 +1977,7 @@ elif [ -n "${QUIC_INTEROP_DIR:-}" ] && [ -x "${QUIC_INTEROP_DIR}/run.py" ]; then
 fi
 if [ -n "$QUIC_INTEROP_BIN" ]; then
     qir_adapter_dir="$(mktemp -d "${TMPDIR:-/tmp}/mh_quic_interop.XXXXXX")"
-    qir_impls_json="$(prepare_quic_interop_adapter "$qir_adapter_dir" "${ROOT_DIR}/${TARGET_DIR}/release/proto_harness")"
+    qir_impls_json="$(prepare_quic_interop_adapter "$qir_adapter_dir" "${TARGET_DIR_ABS}/release/proto_harness")"
     printf '  [run] quic-interop-runner (%s) with adapter %s\n' "$QUIC_INTEROP_BIN" "$qir_impls_json"
     qir_rc=0
     run_quic_interop_runner "$QUIC_INTEROP_BIN" "$qir_adapter_dir" "$qir_impls_json" "handshake,http3" || qir_rc=$?
@@ -2114,10 +2110,7 @@ if cargo kani --version >/dev/null 2>&1; then
         echo "  [kani] running cargo kani -p ${kani_pkg}"
         kani_out="$(cargo kani -p "$kani_pkg")"
         printf '%s\n' "$kani_out"
-        kani_verified="$(printf '%s\n' "$kani_out" | sed -nE 's/^Complete - ([0-9]+) successfully verified harnesses,.*/\1/p' | tail -n 1)"
-        if [ -z "$kani_verified" ]; then
-            kani_verified="$(printf '%s\n' "$kani_out" | grep -c 'VERIFICATION:- SUCCESSFUL' || true)"
-        fi
+        kani_verified="$(mh_kani_count_verified "$kani_out")"
         if [ "${kani_verified:-0}" -lt 1 ]; then
             record_result "Rust/Formal" "Kani (cargo kani)" "FAIL" "Kani verified 0 proof harnesses in ${kani_pkg}"
             echo "error: Kani verified 0 proof harnesses in ${kani_pkg}; refusing hollow PASS" >&2
@@ -2146,14 +2139,7 @@ else
     record_result "Rust/Formal" "CBMC" "SKIP" "install: apt install cbmc / https://github.com/diffblue/cbmc"
 fi
 
-ANTT_LOCAL_BIN="${ANTT_BIN:-}"
-if [ -z "$ANTT_LOCAL_BIN" ]; then
-    if command -v antt >/dev/null 2>&1; then
-        ANTT_LOCAL_BIN="$(command -v antt)"
-    elif [ -x "${ANTT_INSTALL_DIR:-${HOME}/.local/bin}/antt" ]; then
-        ANTT_LOCAL_BIN="${ANTT_INSTALL_DIR:-${HOME}/.local/bin}/antt"
-    fi
-fi
+ANTT_LOCAL_BIN="$(mh_resolve_antt_bin sec-verify 2>/dev/null || true)"
 if [ -n "$ANTT_LOCAL_BIN" ] && [ -x "$ANTT_LOCAL_BIN" ]; then
     echo "  [antt] running bash scripts/verify_guardrails.sh --verify-antt"
     ANTT_BIN="$ANTT_LOCAL_BIN" bash scripts/verify_guardrails.sh --verify-antt

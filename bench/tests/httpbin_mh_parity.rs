@@ -657,6 +657,231 @@ fn oracle_expected_head_status(row: &CorpusRow) -> u16 {
     }
 }
 
+fn assert_head_response(row: &CorpusRow, resp: &HttpResp, ctx: &str) {
+    let expected_status = oracle_expected_head_status(row);
+    assert!(resp.body.is_empty(), "{ctx}: HEAD response must have empty body");
+    assert_eq!(resp.status, expected_status, "{ctx}: expected exact HEAD status {expected_status}, got {}", resp.status);
+    let path_only = row.path.split('?').next().unwrap_or(&row.path);
+    match expected_status {
+        405 => {
+            assert!(resp.hdr("allow").is_some(), "{ctx}: HEAD 405 missing Allow header");
+        }
+        200 => {
+            let ct = resp.hdr("content-type").unwrap_or_else(|| panic!("{ctx}: HEAD 200 missing Content-Type header"));
+            let cl: usize = resp.hdr("content-length").unwrap_or_else(|| panic!("{ctx}: HEAD 200 missing Content-Length header")).parse().unwrap_or_else(|e| panic!("{ctx}: HEAD 200 invalid Content-Length: {e}"));
+            assert!(cl > 0, "{ctx}: HEAD 200 expected positive Content-Length, got 0");
+            if path_only == "/" {
+                assert!(ct.starts_with("text/html"), "{ctx}: HEAD / expected text/html Content-Type, got {ct}");
+            } else if path_only.starts_with("/bytes/") {
+                assert_eq!(ct, "application/octet-stream", "{ctx}: HEAD /bytes expected application/octet-stream");
+                if let Some(n) = path_only.strip_prefix("/bytes/").and_then(|s| s.parse::<usize>().ok()) {
+                    assert_eq!(cl, n, "{ctx}: HEAD /bytes Content-Length mismatch");
+                }
+            } else {
+                assert_eq!(ct, "application/json", "{ctx}: HEAD {path_only} expected application/json Content-Type");
+            }
+        }
+        _ => {}
+    }
+}
+
+fn oracle_decode_b64_urlsafe(input: &[u8]) -> Option<Vec<u8>> {
+    let mut vals = Vec::with_capacity(input.len());
+    let mut pad = 0usize;
+    for &b in input {
+        if b == b'=' {
+            pad += 1;
+            continue;
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => continue,
+        };
+        if pad > 0 {
+            return None;
+        }
+        vals.push(v);
+    }
+    if vals.is_empty() && pad == 0 {
+        return Some(Vec::new());
+    }
+    if pad > 2 || !(vals.len() + pad).is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
+    for chunk in vals.chunks(4) {
+        match chunk {
+            [a, b, c, d] => {
+                out.push((a << 2) | (b >> 4));
+                out.push((b << 4) | (c >> 2));
+                out.push((c << 6) | d);
+            }
+            [a, b, c] => {
+                out.push((a << 2) | (b >> 4));
+                out.push((b << 4) | (c >> 2));
+            }
+            [a, b] => out.push((a << 2) | (b >> 4)),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn oracle_md5_hex(input: &[u8]) -> String {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15, 21, 6, 10, 15, 21, 6,
+        10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76a_a478,
+        0xe8c7_b756,
+        0x2420_70db,
+        0xc1bd_ceee,
+        0xf57c_0faf,
+        0x4787_c62a,
+        0xa830_4613,
+        0xfd46_9501,
+        0x6980_98d8,
+        0x8b44_f7af,
+        0xffff_5bb1,
+        0x895c_d7be,
+        0x6b90_1122,
+        0xfd98_7193,
+        0xa679_438e,
+        0x49b4_0821,
+        0xf61e_2562,
+        0xc040_b340,
+        0x265e_5a51,
+        0xe9b6_c7aa,
+        0xd62f_105d,
+        0x0244_1453,
+        0xd8a1_e681,
+        0xe7d3_fbc8,
+        0x21e1_cde6,
+        0xc337_07d6,
+        0xf4d5_0d87,
+        0x455a_14ed,
+        0xa9e3_e905,
+        0xfcef_a3f8,
+        0x676f_02d9,
+        0x8d2a_4c8a,
+        0xfffa_3942,
+        0x8771_f681,
+        0x6d9d_6122,
+        0xfde5_380c,
+        0xa4be_ea44,
+        0x4bde_cfa9,
+        0xf6bb_4b60,
+        0xbebf_bc70,
+        0x289b_7ec6,
+        0xeaa1_27fa,
+        0xd4ef_3085,
+        0x0488_1d05,
+        0xd9d4_d039,
+        0xe6db_99e5,
+        0x1fa2_7cf8,
+        0xc4ac_5665,
+        0xf429_2244,
+        0x432a_ff97,
+        0xab94_23a7,
+        0xfc93_a039,
+        0x655b_59c3,
+        0x8f0c_cc92,
+        0xffef_f47d,
+        0x8584_5dd1,
+        0x6fa8_7e4f,
+        0xfe2c_e6e0,
+        0xa301_4314,
+        0x4e08_11a1,
+        0xf753_7e82,
+        0xbd3a_f235,
+        0x2ad7_d2bb,
+        0xeb86_d391,
+    ];
+    let mut msg = input.to_vec();
+    let bit_len = (msg.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+    let (mut a0, mut b0, mut c0, mut d0) = (0x6745_2301u32, 0xefcd_ab89u32, 0x98ba_dcfe_u32, 0x1032_5476u32);
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut m = [0u32; 16];
+        for (i, &w) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            m[i] = u32::from_le_bytes(w);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | ((!b) & d), i),
+                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | (!d)), (7 * i) % 16),
+            };
+            let tmp = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(m[g]).rotate_left(S[i]));
+            a = tmp;
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut out = String::with_capacity(32);
+    for w in [a0, b0, c0, d0] {
+        for byte in w.to_le_bytes() {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{byte:02x}");
+        }
+    }
+    out
+}
+
+fn oracle_digest_hash(alg: &str, data: &[u8]) -> String {
+    let mut out = String::new();
+    use std::fmt::Write as _;
+    match alg {
+        "SHA-256" => {
+            let mut h = marbhttp_body::digest::BodyDigestHasher::sha256();
+            h.update(data);
+            for b in h.finalize().sha256().expect("sha256 digest") {
+                let _ = write!(&mut out, "{b:02x}");
+            }
+            out
+        }
+        "SHA-512" => {
+            let mut h = marbhttp_body::digest::BodyDigestHasher::sha512();
+            h.update(data);
+            for b in h.finalize().sha512().expect("sha512 digest") {
+                let _ = write!(&mut out, "{b:02x}");
+            }
+            out
+        }
+        _ => oracle_md5_hex(data),
+    }
+}
+
+fn oracle_digest_param(header: &str, key: &str) -> Option<String> {
+    let rest = header.strip_prefix("Digest ")?;
+    for part in rest.split(',') {
+        let trimmed = part.trim();
+        if let Some((k, v)) = trimmed.split_once('=')
+            && k.trim().eq_ignore_ascii_case(key)
+        {
+            let v = v.trim();
+            return Some(v.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(v).to_string());
+        }
+    }
+    None
+}
+
 fn verify_corpus_row(rel: &str, row: &CorpusRow, body_bytes: &[u8], resp: &HttpResp) {
     let ctx = format!("{rel} row {} [{}] ({} {})", row.id, row.family, row.method, row.path);
 
@@ -668,35 +893,11 @@ fn verify_corpus_row(rel: &str, row: &CorpusRow, body_bytes: &[u8], resp: &HttpR
     if resp.status != 400 || resp.hdr("server") == Some("mh-httpbin") {
         assert_eq!(resp.hdr("x-content-type-options"), Some("nosniff"), "{ctx}: missing nosniff");
     }
-    if row.method == "HEAD" {
-        let expected_status = oracle_expected_head_status(row);
-        assert!(resp.body.is_empty(), "{ctx}: HEAD response must have empty body");
-        assert_eq!(resp.status, expected_status, "{ctx}: expected exact HEAD status {expected_status}, got {}", resp.status);
-        let path_only = row.path.split('?').next().unwrap_or(&row.path);
-        match expected_status {
-            405 => {
-                assert!(resp.hdr("allow").is_some(), "{ctx}: HEAD 405 missing Allow header");
-            }
-            200 => {
-                let ct = resp.hdr("content-type").unwrap_or_else(|| panic!("{ctx}: HEAD 200 missing Content-Type header"));
-                let cl: usize = resp.hdr("content-length").unwrap_or_else(|| panic!("{ctx}: HEAD 200 missing Content-Length header")).parse().unwrap_or_else(|e| panic!("{ctx}: HEAD 200 invalid Content-Length: {e}"));
-                assert!(cl > 0, "{ctx}: HEAD 200 expected positive Content-Length, got 0");
-                if path_only == "/" {
-                    assert!(ct.starts_with("text/html"), "{ctx}: HEAD / expected text/html Content-Type, got {ct}");
-                } else if path_only.starts_with("/bytes/") {
-                    assert_eq!(ct, "application/octet-stream", "{ctx}: HEAD /bytes expected application/octet-stream");
-                    if let Some(n) = path_only.strip_prefix("/bytes/").and_then(|s| s.parse::<usize>().ok()) {
-                        assert_eq!(cl, n, "{ctx}: HEAD /bytes Content-Length mismatch");
-                    }
-                } else {
-                    assert_eq!(ct, "application/json", "{ctx}: HEAD {path_only} expected application/json Content-Type");
-                }
-            }
-            _ => {}
-        }
+    if row.method == "HEAD" && row.family != "head" {
+        assert_head_response(row, resp, &ctx);
         return;
     }
-    if row.method == "OPTIONS" && row.family != "status" && row.family != "not-found" && row.family != "dump" {
+    if row.method == "OPTIONS" && !matches!(row.family.as_str(), "status" | "not-found" | "dump" | "options") {
         assert_eq!(resp.status, 200, "{ctx}: OPTIONS should return 200");
         assert!(resp.hdr("allow").is_some(), "{ctx}: OPTIONS missing Allow header");
         return;
@@ -934,7 +1135,12 @@ fn verify_corpus_row(rel: &str, row: &CorpusRow, body_bytes: &[u8], resp: &HttpR
                 assert_eq!(resp.status, 404, "{ctx}: empty /base64/ should 404");
             } else {
                 assert_eq!(resp.status, 200, "{ctx}");
-                assert!(matches!(resp.hdr("content-type"), Some("text/html; charset=utf-8" | "text/plain; charset=utf-8")), "{ctx}: unexpected base64 content-type: {:?}", resp.hdr("content-type"));
+                assert_eq!(resp.hdr("content-type"), Some("text/plain; charset=utf-8"), "{ctx}: unexpected base64 content-type: {:?}", resp.hdr("content-type"));
+                let path_only = row.path.split('?').next().unwrap_or(&row.path);
+                let encoded = path_only.strip_prefix("/base64/").unwrap_or("");
+                let unescaped = pct_decode_path_segment(encoded);
+                let expected_body = oracle_decode_b64_urlsafe(unescaped.as_bytes()).and_then(|b| String::from_utf8(b).ok()).unwrap_or_else(|| "Incorrect Base64 data try: SFRUUEJJTiBpcyBhd2Vzb21l".to_string());
+                assert_eq!(resp.body, expected_body.as_bytes(), "{ctx}: base64 decoded body mismatch");
             }
         }
         "links" => {
@@ -1037,16 +1243,51 @@ fn verify_corpus_row(rel: &str, row: &CorpusRow, body_bytes: &[u8], resp: &HttpR
             }
         }
         "digest-auth" => {
+            let (path_only, query) = row.path.split_once('?').unwrap_or((&row.path, ""));
+            let segs: Vec<&str> = path_only.trim_start_matches('/').split('/').collect();
+            let user_dec = segs.get(2).map(|s| pct_decode_path_segment(s)).unwrap_or_default();
+            let pass_dec = segs.get(3).map(|s| pct_decode_path_segment(s)).unwrap_or_default();
             let auth_hdr = row.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("authorization")).map(|(_, v)| v.as_str());
-            if auth_hdr.is_none() {
-                assert_eq!(resp.status, 401, "{ctx}: digest-auth without Authorization must 401");
-                assert!(resp.hdr("www-authenticate").is_some_and(|v| v.starts_with("Digest ")), "{ctx}: missing Digest WWW-Authenticate");
-            } else if resp.status == 401 {
-                assert!(resp.hdr("www-authenticate").is_some_and(|v| v.starts_with("Digest ")), "{ctx}: missing Digest WWW-Authenticate");
+            let mut expected_authed = false;
+            if let Some(ah) = auth_hdr
+                && let (Some(username), Some(realm), Some(nonce), Some(response_hex)) =
+                    (oracle_digest_param(ah, "username"), oracle_digest_param(ah, "realm"), oracle_digest_param(ah, "nonce"), oracle_digest_param(ah, "response"))
+                && username == user_dec
+            {
+                let alg = oracle_digest_param(ah, "algorithm").unwrap_or_else(|| "MD5".to_string());
+                let qop = oracle_digest_param(ah, "qop");
+                let nc = oracle_digest_param(ah, "nc").unwrap_or_default();
+                let cnonce = oracle_digest_param(ah, "cnonce").unwrap_or_default();
+                let path_dec = pct_decode_path_segment(path_only);
+                let req_uri = if query.is_empty() { path_dec } else { format!("{path_dec}?{query}") };
+                let ha1 = oracle_digest_hash(&alg, format!("{username}:{realm}:{pass_dec}").as_bytes());
+                let ha2 = match qop.as_deref() {
+                    None | Some("auth") => Some(oracle_digest_hash(&alg, format!("{}:{req_uri}", row.method).as_bytes())),
+                    Some("auth-int") => {
+                        let bh = oracle_digest_hash(&alg, body_bytes);
+                        Some(oracle_digest_hash(&alg, format!("{}:{req_uri}:{bh}", row.method).as_bytes()))
+                    }
+                    _ => None,
+                };
+                if let Some(ha2_val) = ha2 {
+                    let expected_resp = match qop.as_deref() {
+                        None => oracle_digest_hash(&alg, format!("{ha1}:{nonce}:{ha2_val}").as_bytes()),
+                        Some(q) => oracle_digest_hash(&alg, format!("{ha1}:{nonce}:{nc}:{cnonce}:{q}:{ha2_val}").as_bytes()),
+                    };
+                    expected_authed = expected_resp.eq_ignore_ascii_case(&response_hex);
+                }
+            }
+            let require_cookie = query.split('&').any(|p| p == "require-cookie=1");
+            let has_stale_cookie = row.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("cookie") && v.contains("stale_after="));
+            let expected_status = if expected_authed && (!require_cookie || has_stale_cookie) { 200 } else { 401 };
+            assert_eq!(resp.status, expected_status, "{ctx}: expected exact digest-auth status {expected_status}, got {}", resp.status);
+            if expected_status == 401 {
+                let wa = resp.hdr("www-authenticate").unwrap_or_else(|| panic!("{ctx}: missing Digest WWW-Authenticate"));
+                assert!(wa.starts_with("Digest ") && wa.contains("realm=") && wa.contains("nonce="), "{ctx}: malformed Digest WWW-Authenticate: {wa}");
             } else {
-                assert_eq!(resp.status, 200, "{ctx}: unexpected digest-auth status {}", resp.status);
                 let j = parse_json_value(&resp.text()).unwrap_or_else(|e| panic!("{ctx}: invalid auth JSON: {e}"));
                 assert!(matches!(jval_field(&j, "authenticated"), Some(JVal::Bool(true))), "{ctx}: expected authenticated=true");
+                assert_eq!(jval_field(&j, "user").and_then(JVal::as_str), Some(user_dec.as_str()), "{ctx}: digest-auth user mismatch");
             }
         }
         "hidden-basic-auth" => {
@@ -1328,18 +1569,18 @@ fn verify_corpus_row(rel: &str, row: &CorpusRow, body_bytes: &[u8], resp: &HttpR
             }
         }
         "head" => {
-            let path_only = row.path.split('?').next().unwrap_or(&row.path);
-            let expected_status = match path_only {
-                "/post" => 405,
-                "/status/404" => 404,
-                _ => 200,
-            };
-            assert_eq!(resp.status, expected_status, "{ctx}: expected exact HEAD status {expected_status}, got {}", resp.status);
-            assert!(resp.body.is_empty(), "{ctx}: HEAD response must have empty body");
+            assert_head_response(row, resp, &ctx);
         }
         "options" => {
             assert_eq!(resp.status, 200, "{ctx}");
             assert!(resp.hdr("allow").is_some(), "{ctx}: OPTIONS missing Allow header");
+            if let Some(origin) = row.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("origin")).map(|(_, v)| v.as_str()) {
+                assert_eq!(resp.hdr("access-control-allow-origin"), Some(origin), "{ctx}: OPTIONS CORS origin mismatch");
+                assert!(resp.hdr("access-control-allow-methods").is_some(), "{ctx}: OPTIONS missing Access-Control-Allow-Methods");
+                if row.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("access-control-request-headers")) {
+                    assert!(resp.hdr("access-control-allow-headers").is_some(), "{ctx}: OPTIONS missing Access-Control-Allow-Headers");
+                }
+            }
         }
         "method" => {
             assert_eq!(resp.status, 405, "{ctx}: expected 405 Method Not Allowed");

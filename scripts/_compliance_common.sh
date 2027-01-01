@@ -162,7 +162,7 @@ mh_run_httpbin_judge_suite() {
         if [ -z "$_ref_url" ]; then
             _ref_port="${HTTPBIN_REF_CI_PORT:-$(python3 -B -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()' 2>/dev/null || echo 18192)}"
             if [ -x "$_venv_gunicorn" ]; then
-                (cd bench/rattle-benchmark/httpbin-py && .venv/bin/gunicorn -b "127.0.0.1:${_ref_port}" --no-control-socket httpbin:app -k gevent >/dev/null 2>&1) &
+                (cd bench/rattle-benchmark/httpbin-py && exec .venv/bin/gunicorn -b "127.0.0.1:${_ref_port}" --no-control-socket httpbin:app -k gevent >/dev/null 2>&1) &
                 _ref_pid=$!
             elif command -v uv >/dev/null 2>&1; then
                 uv run --with httpbin --with gunicorn --with gevent --with packaging --with 'werkzeug<3' --with 'flask<3' \
@@ -315,4 +315,84 @@ mh_run_bytesink_bloat_gate() {
     _tag="${1:-compliance}"
     printf '[%s] ByteSink .text monomorphization bloat gate\n' "$_tag"
     bash bench/verify/check_bytesink_bloat.sh
+}
+
+mh_resolve_antt_bin() {
+    _tag="${1:-compliance}"
+    if [ -n "${ANTT_BIN:-}" ]; then
+        if [ -x "$ANTT_BIN" ]; then
+            printf '%s\n' "$ANTT_BIN"
+            return 0
+        fi
+        printf '[%s] ERROR: ANTT_BIN=%s is not executable\n' "$_tag" "$ANTT_BIN" >&2
+        return 2
+    fi
+    if command -v antt >/dev/null 2>&1; then
+        command -v antt
+        return 0
+    fi
+    _local_antt="${ANTT_INSTALL_DIR:-${HOME}/.local/bin}/antt"
+    if [ -x "$_local_antt" ]; then
+        printf '%s\n' "$_local_antt"
+        return 0
+    fi
+    return 1
+}
+
+mh_resolve_rattle_module_dir() {
+    _cand="$1"
+    if [ -x "${_cand}/build/rattle" ] && [ -f "${_cand}/MODULE.bazel" ]; then
+        printf '%s\n' "$_cand"
+        return 0
+    fi
+    if [ -x "${_cand}/rattle/build/rattle" ] && [ -f "${_cand}/rattle/MODULE.bazel" ]; then
+        printf '%s\n' "${_cand}/rattle"
+        return 0
+    fi
+    return 1
+}
+
+mh_resolve_bazel_bin() {
+    if command -v bazelisk >/dev/null 2>&1; then
+        command -v bazelisk
+        return 0
+    fi
+    if command -v bazel >/dev/null 2>&1; then
+        command -v bazel
+        return 0
+    fi
+    return 1
+}
+
+mh_list_kani_packages() {
+    printf '%s\n' bench marbhttp-header
+}
+
+mh_kani_count_verified() {
+    _kani_out="$1"
+    _cnt="$(printf '%s\n' "$_kani_out" | sed -nE 's/^Complete - ([0-9]+) successfully verified harnesses,.*/\1/p' | tail -n 1)"
+    if [ -z "$_cnt" ]; then
+        _cnt="$(printf '%s\n' "$_kani_out" | grep -c 'VERIFICATION:- SUCCESSFUL' || true)"
+    fi
+    printf '%s\n' "${_cnt:-0}"
+}
+
+mh_has_aarch64_target() {
+    command -v rustup >/dev/null 2>&1 && rustup target list --installed 2>/dev/null | grep -qx 'aarch64-unknown-linux-gnu'
+}
+
+mh_resolve_qemu_aarch64_bin() {
+    if command -v qemu-aarch64 >/dev/null 2>&1; then
+        command -v qemu-aarch64
+        return 0
+    fi
+    if command -v qemu-aarch64-static >/dev/null 2>&1; then
+        command -v qemu-aarch64-static
+        return 0
+    fi
+    return 1
+}
+
+mh_has_aarch64_linker() {
+    command -v aarch64-linux-gnu-gcc >/dev/null 2>&1
 }

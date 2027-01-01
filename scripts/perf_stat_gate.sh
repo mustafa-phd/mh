@@ -396,11 +396,11 @@ PY
 run_self_test() {
     local rf_default rf_override rf_feat
     rf_default="$(gate_native_rustflags "")"
-    [ "$rf_default" = "-C target-cpu=native" ] || { echo "[perf-stat] SELF-TEST FAIL: default RUSTFLAGS='$rf_default'" >&2; exit 1; }
+    [ "$rf_default" = "-C target-cpu=native" ] || { echo "[perf-stat] SELF-TEST FAIL: default RUSTFLAGS='$rf_default'" >&2; return 1; }
     rf_override="$(gate_native_rustflags "-C target-cpu=x86-64-v3")"
-    [ "$rf_override" = "-C target-cpu=x86-64-v3" ] || { echo "[perf-stat] SELF-TEST FAIL: override RUSTFLAGS='$rf_override'" >&2; exit 1; }
+    [ "$rf_override" = "-C target-cpu=x86-64-v3" ] || { echo "[perf-stat] SELF-TEST FAIL: override RUSTFLAGS='$rf_override'" >&2; return 1; }
     rf_feat="$(gate_native_rustflags "-C target-feature=+avx2")"
-    [ "$rf_feat" = "-C target-feature=+avx2" ] || { echo "[perf-stat] SELF-TEST FAIL: target-feature RUSTFLAGS='$rf_feat'" >&2; exit 1; }
+    [ "$rf_feat" = "-C target-feature=+avx2" ] || { echo "[perf-stat] SELF-TEST FAIL: target-feature RUSTFLAGS='$rf_feat'" >&2; return 1; }
 
     local st_dir
     st_dir="$(mktemp -d "${TMPDIR:-/tmp}/mh_perf_stat_selftest.XXXXXX")"
@@ -432,10 +432,11 @@ assert abs(b["ipc"] - 2.0) < 1e-6
 PY
     analyze_perf_results "$st_dir" "allbench" "1000" "" "${st_dir}/base.json" "5.0" "10.0" "5.0" >/dev/null
     # Now inject a 20% cycles/op regression and verify non-zero exit.
-    sed -i 's/^2000000,,cycles:u/2400000,,cycles:u/' "${st_dir}/allbench.csv"
+    sed 's/^2000000,,cycles:u/2400000,,cycles:u/' "${st_dir}/allbench.csv" > "${st_dir}/allbench.csv.tmp"
+    mv "${st_dir}/allbench.csv.tmp" "${st_dir}/allbench.csv"
     if analyze_perf_results "$st_dir" "allbench" "1000" "" "${st_dir}/base.json" "5.0" "10.0" "5.0" >/dev/null 2>&1; then
         echo "[perf-stat] SELF-TEST FAIL: expected regression failure was not triggered" >&2
-        exit 1
+        return 1
     fi
     # Verify zero-overlap baseline fails non-zero instead of silently passing.
     cat > "${st_dir}/disjoint_base.json" <<'EOF'
@@ -443,7 +444,7 @@ PY
 EOF
     if analyze_perf_results "$st_dir" "allbench" "1000" "" "${st_dir}/disjoint_base.json" "5.0" "10.0" "5.0" >/dev/null 2>&1; then
         echo "[perf-stat] SELF-TEST FAIL: expected zero-overlap baseline failure was not triggered" >&2
-        exit 1
+        return 1
     fi
     # Verify hybrid Intel CPU rows (cpu_core + cpu_atom): sum valid counts and never overwrite with <not counted>.
     cat > "${st_dir}/hybrid.csv" <<'EOF'
@@ -480,11 +481,11 @@ PY
             bad_rc=0
             # shellcheck disable=SC2086
             _PERF_GATE_SELFTEST_CHILD=1 bash "$0" $bad_args --self-test >/dev/null 2>&1 || bad_rc=$?
-            [ "$bad_rc" -eq 2 ] || { echo "[perf-stat] SELF-TEST FAIL: expected exit 2 for '$bad_args', got $bad_rc" >&2; exit 1; }
+            [ "$bad_rc" -eq 2 ] || { echo "[perf-stat] SELF-TEST FAIL: expected exit 2 for '$bad_args', got $bad_rc" >&2; return 1; }
         done
         # Verify --json and --bins e2e_bench flags are accepted on CLI.
-        _PERF_GATE_SELFTEST_CHILD=1 bash "$0" --json --self-test >/dev/null 2>&1 || { echo "[perf-stat] SELF-TEST FAIL: --json --self-test failed" >&2; exit 1; }
-        _PERF_GATE_SELFTEST_CHILD=1 bash "$0" --bins e2e_bench --self-test >/dev/null 2>&1 || { echo "[perf-stat] SELF-TEST FAIL: --bins e2e_bench --self-test failed" >&2; exit 1; }
+        _PERF_GATE_SELFTEST_CHILD=1 bash "$0" --json --self-test >/dev/null 2>&1 || { echo "[perf-stat] SELF-TEST FAIL: --json --self-test failed" >&2; return 1; }
+        _PERF_GATE_SELFTEST_CHILD=1 bash "$0" --bins e2e_bench --self-test >/dev/null 2>&1 || { echo "[perf-stat] SELF-TEST FAIL: --bins e2e_bench --self-test failed" >&2; return 1; }
     fi
     # Verify e2e_bench JSON (`benchmarks` array) workload & concurrent request count extraction works cleanly.
     cat > "${st_dir}/e2e_bench.json" <<'EOF'

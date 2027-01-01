@@ -8,12 +8,16 @@ method = @{ tchar+ }
 target = @{ ('\x21'..'\x7E')+ }
 version = @{ "0" | "1" }
 request_line = { method ~ " " ~ target ~ " HTTP/1." ~ version ~ "\r\n" }
+status_code = @{ ASCII_DIGIT{3} }
+reason_phrase = @{ (!("\r" | "\n") ~ ANY)* }
+status_line = { "HTTP/1." ~ version ~ " " ~ status_code ~ (" " ~ reason_phrase)? ~ "\r\n" }
 
 header_name = @{ tchar+ }
 header_value = @{ (!("\r" | "\n") ~ ANY)* }
 header = { header_name ~ ":" ~ (" " | "\t")* ~ header_value ~ "\r\n" }
 
-request = { SOI ~ request_line ~ header* ~ "\r\n" }
+request = { SOI ~ "\r\n"* ~ request_line ~ header* ~ "\r\n" }
+response = { SOI ~ "\r\n"* ~ status_line ~ header* ~ "\r\n" }
 
 ows = _{ (" " | "\t")* }
 

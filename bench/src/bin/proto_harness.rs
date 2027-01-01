@@ -355,9 +355,18 @@ items! {
         }
         Ok(out)
     }
+    const MAX_STDIN_BYTES: usize = 4 * 1024 * 1024;
+    fn read_stdin_bounded() -> Result<Vec<u8>, String> {
+        let mut raw = Vec::new();
+        std::io::stdin().take((MAX_STDIN_BYTES + 1) as u64).read_to_end(&mut raw).map_err(|e| format!("read stdin: {e}"))?;
+        if raw.len() > MAX_STDIN_BYTES {
+            return Err(format!("stdin exceeded {MAX_STDIN_BYTES} bytes"));
+        }
+        Ok(raw)
+    }
     fn run_qpack_encode_qifs() -> Result<(), String> {
-        let mut stdin_buf = String::new();
-        std::io::stdin().read_to_string(&mut stdin_buf).map_err(|e| format!("read stdin: {e}"))?;
+        let raw = read_stdin_bounded()?;
+        let stdin_buf = String::from_utf8(raw).map_err(|e| format!("stdin utf-8: {e}"))?;
         let blocks = if stdin_buf.trim().is_empty() { default_qifs_blocks() } else { parse_qif_text(&stdin_buf) };
         if blocks.is_empty() {
             return Err("no QIF header blocks to encode".into());
@@ -366,8 +375,7 @@ items! {
         std::io::stdout().write_all(&wire).map_err(|e| format!("write stdout: {e}"))
     }
     fn run_qpack_decode_qifs() -> Result<(), String> {
-        let mut raw = Vec::new();
-        std::io::stdin().read_to_end(&mut raw).map_err(|e| format!("read stdin: {e}"))?;
+        let raw = read_stdin_bounded()?;
         let qif = decode_qifs_stream_to_qif(&raw, 4096, 100)?;
         std::io::stdout().write_all(qif.as_bytes()).map_err(|e| format!("write stdout: {e}"))
     }
@@ -485,7 +493,7 @@ items! {
         match cmd {
             ProtoCmd::Help => { println!("{USAGE}"); ExitCode::SUCCESS }
             ProtoCmd::SelfTest => run_res(run_self_test().map_err(|e| format!("FAIL: {e}"))),
-            ProtoCmd::Stdin(m) => { let mut b = Vec::new(); if std::io::stdin().read_to_end(&mut b).is_err() { return ExitCode::FAILURE; } run_stdin_bytes(&m, &b) }
+            ProtoCmd::Stdin(m) => match read_stdin_bounded() { Ok(b) => run_stdin_bytes(&m, &b), Err(e) => { eprintln!("proto_harness: {e}"); ExitCode::FAILURE } }
             ProtoCmd::TcpServer(a) => run_res(run_server(&a, "h1", serve_h1_conn)),
             ProtoCmd::H2TcpServer(a) => run_res(run_server(&a, "h2c", |s| serve_h2_conn(s, H2_GET_BODY, b"proto"))),
             ProtoCmd::H3UdpServer(a) => run_res(run_h3_udp_server(&a)),
@@ -533,12 +541,17 @@ mod h3_quic {
         Ok((addr, sni, path))
     }
 
+    const MAX_DOCROOT_FILE_BYTES: u64 = 16 * 1024 * 1024;
     fn resolve_docroot_file(docroot: &Path, req_path: &str) -> Option<Vec<u8>> {
         let clean = req_path.split('?').next().unwrap_or(req_path).trim_start_matches('/');
         if clean.is_empty() || clean.contains("..") || clean.contains('\\') {
             return None;
         }
         let candidate = docroot.join(clean);
+        let meta = fs::metadata(&candidate).ok()?;
+        if !meta.is_file() || meta.len() > MAX_DOCROOT_FILE_BYTES {
+            return None;
+        }
         fs::read(candidate).ok()
     }
 
