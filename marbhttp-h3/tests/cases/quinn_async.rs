@@ -1794,3 +1794,68 @@ async fn quinn_async_qpack_decoder_feedback_section_ack_and_invalid_instruction(
         "expected QpackDecoderStreamError application close, got {c2_closed:?}"
     );
 }
+
+#[test]
+fn zero_rtt_settings_cache_roundtrip_and_downgrade_validation() {
+    let cache = marbhttp_h3::ZeroRttSettingsCache::new(2);
+    let s1 = marbhttp_h3::PeerSettings::new().with_max_field_section_size(Some(8192)).with_h3_datagram(true).with_enable_connect_protocol(true);
+    cache.insert("origin-a.example:443", s1);
+    cache.insert("origin-b.example:443", marbhttp_h3::PeerSettings::default());
+    assert_eq!(cache.get("origin-a.example:443").and_then(|s| s.max_field_section_size), Some(8192));
+    cache.insert("origin-c.example:443", marbhttp_h3::PeerSettings::default());
+    assert!(cache.get("origin-a.example:443").is_none() && cache.get("origin-b.example:443").is_some() && cache.get("origin-c.example:443").is_some());
+    let mut conn = H3Connection::with_role_established(marbhttp_h3::H3Config::new().with_enable_h3_datagram(true), H3Role::Client);
+    assert!(conn.restore_zero_rtt_settings(s1).is_ok() && conn.h3_datagram_enabled());
+    let mut settings_wire = Vec::new();
+    assert!(H3Connection::with_role_established(marbhttp_h3::H3Config::new().with_max_field_section_size(4096), H3Role::Server).encode_local_control_stream(&mut settings_wire).is_ok());
+    assert!(matches!(conn.feed_control_frame(&settings_wire[1..]), Err(H3Error::SettingsError)));
+}
+
+#[tokio::test]
+async fn p2_quinn_webtransport_session_handle_datagram_demux_and_blocked_flow() {
+    let pair = QuinnH3Pair::established(wt_async_cfg(65536, 8, 8), wt_async_cfg(65536, 8, 8), true).await;
+    let c_dgram = tokio::spawn({
+        let c = pair.client.clone();
+        async move {
+            let _ = c.drive_webtransport_datagrams().await;
+        }
+    });
+    let s_dgram = tokio::spawn({
+        let s = pair.server.clone();
+        async move {
+            let _ = s.drive_webtransport_datagrams().await;
+        }
+    });
+
+    let srv_task = tokio::spawn({
+        let s = pair.server.clone();
+        async move {
+            let mut stream = s.accept_request_stream().await.unwrap();
+            let req = match stream.recv_frame().await.unwrap().unwrap() {
+                QuinnH3StreamFrame::RequestHeaders(h) => h,
+                other => panic!("expected RequestHeaders, got {other:?}"),
+            };
+            assert_eq!(req.protocol.as_deref(), Some(b"webtransport".as_slice()));
+            stream.send_response(&[(b":status", b"200")], false).await.unwrap();
+            let session = s.accept_webtransport_session(stream);
+            let got = tokio::time::timeout(Duration::from_secs(5), session.recv_datagram()).await.unwrap().unwrap();
+            assert_eq!(got.as_deref(), Some(b"hello-wt-dgram".as_slice()));
+            session.send_datagram(b"pong-wt-dgram").unwrap();
+            session
+        }
+    });
+
+    let mut cli_session = pair.client.open_webtransport_session(b"wt.example", b"/session").await.unwrap();
+    let resp = match cli_session.stream_mut().recv_frame().await.unwrap().unwrap() {
+        QuinnH3StreamFrame::ResponseHeaders(h) => h,
+        other => panic!("expected ResponseHeaders, got {other:?}"),
+    };
+    assert_eq!(resp.status, 200);
+    cli_session.send_datagram(b"hello-wt-dgram").unwrap();
+    let echoed = tokio::time::timeout(Duration::from_secs(5), cli_session.recv_datagram()).await.unwrap().unwrap();
+    assert_eq!(echoed.as_deref(), Some(b"pong-wt-dgram".as_slice()));
+    let _srv_session = srv_task.await.unwrap();
+    c_dgram.abort();
+    s_dgram.abort();
+    pair.close_and_join().await;
+}

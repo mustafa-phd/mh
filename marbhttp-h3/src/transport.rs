@@ -23,7 +23,7 @@ use crate::{
     conn_state::{BidiStreamState, CursorBuf, CursorBufExt, OutStreamQueue, OutStreamState, PendingOutEntry, TransportBidiState, WtFcMetric, OUT_PHASE_FINISHED, OUT_PHASE_HEADERS, OUT_PHASE_INFO},
     error::{H3Error, H3ErrorCode},
     frame::{
-        capsule_wire_parts, decode_webtransport_bidi_header, encode_capsule, encode_webtransport_bidi_header, encode_webtransport_uni_header, Capsule, H3FrameHeader, H3FrameType, H3Priority, UniStreamType,
+        decode_webtransport_bidi_header, encode_capsule, encode_capsule_data_prefix, encode_webtransport_bidi_header, encode_webtransport_uni_header, Capsule, H3FrameHeader, H3FrameType, H3Priority, UniStreamType,
         WT_BUFFERED_STREAM_REJECTED, WT_SESSION_GONE,
     },
     qlog::{H3ConnectionStats, H3QlogObserver},
@@ -416,10 +416,25 @@ pub trait QuicTransport {
     fn max_gso_segments(&self) -> usize {
         1
     }
+    /// Returns the maximum total UDP GSO payload size in bytes supported by this transport (capped to `MAX_GSO_PAYLOAD_BYTES`).
+    #[inline]
+    fn max_gso_payload_bytes(&self) -> usize {
+        crate::quic::MAX_GSO_PAYLOAD_BYTES
+    }
+    /// Returns the active path MTU (maximum single QUIC UDP packet size in bytes), if known by the transport.
+    #[inline]
+    fn path_mtu(&self) -> Option<usize> {
+        None
+    }
     /// Transmits a contiguous UDP GSO packet batch with per-segment size `segment_size`, returning bytes accepted (optional, no-op by default).
     #[inline]
     fn send_packet_batch(&mut self, _batch: &[u8], _segment_size: usize) -> Result<usize, Self::Error> {
         Ok(0)
+    }
+    /// Transmits a contiguous UDP GSO packet batch with per-segment size `segment_size` and ECN marking `ecn`, returning bytes accepted.
+    #[inline]
+    fn send_packet_batch_with_ecn(&mut self, batch: &[u8], segment_size: usize, _ecn: crate::quic::QuicEcnCodepoint) -> Result<usize, Self::Error> {
+        self.send_packet_batch(batch, segment_size)
     }
 }
 
@@ -2808,7 +2823,7 @@ impl H3TransportDriver {
         self.tx_wire_buf.extend_from_slice(&hdr_wire[..hlen]);
         self.finished_contiguous |= TX_HDR_CACHE_VALID;
     }
-    #[inline(always)]
+    #[inline]
     fn try_send_headers_cached_fast<T: QuicTransport>(&mut self, transport: &mut T, sid: u64, headers: &[(&[u8], &[u8])], body: Option<&[u8]>, fin: bool) -> Option<Result<usize, H3Error>> {
         if (self.finished_contiguous & TX_HDR_CACHE_VALID) == 0 || self.tx_wire_buf.len() < TX_HDR_CACHE_HDR_LEN || self.conn.has_ext() || !self.bidi_out_empty() {
             return None;
@@ -3152,23 +3167,12 @@ impl H3TransportDriver {
         self.conn.ensure_app_data()?;
         bail_if!(stream_id > MAX_VARINT || (stream_id & 0x03) != 0x00, H3Error::IdError);
         self.conn.validate_outbound_capsule(stream_id, capsule, false)?;
-        let mut varint_buf = [0u8; 8];
-        let (ty, prefix_len, payload) = capsule_wire_parts(capsule, &mut varint_buf)?;
-        let cap_val_len = prefix_len.checked_add(payload.len()).ok_or(H3Error::VarIntOverflow)?;
-        let cap_wire_len =
-            varint_len(ty).ok_or(H3Error::VarIntOverflow)?.checked_add(varint_len(cap_val_len as u64).ok_or(H3Error::VarIntOverflow)?).and_then(|v| v.checked_add(cap_val_len)).ok_or(H3Error::FrameTooLarge)?;
+        let mut hdr = [0u8; 40];
+        let (hdr_len, cap_wire_len, payload) = encode_capsule_data_prefix(capsule, &mut hdr)?;
         let res = if cap_wire_len <= self.conn.config().max_frame_payload_size {
             let (st, _) = self.begin_out_stream::<false>(stream_id)?;
             let next_sent = Self::check_out_data_len(st, cap_wire_len, fin)?;
-            let mut hdr = [0u8; 40];
-            let mut sink = marbhttp_header_secure::SliceSink::new(&mut hdr);
-            H3FrameHeader { frame_type: H3FrameType::Data, length: cap_wire_len as u64 }.encode(&mut sink)?;
-            encode_varint_vec(ty, &mut sink)?;
-            encode_varint_vec(cap_val_len as u64, &mut sink)?;
-            if prefix_len > 0 {
-                marbhttp_header_secure::ByteSink::try_extend_from_slice(&mut sink, &varint_buf[..prefix_len]).map_err(|_| H3Error::BufferTooSmall)?;
-            }
-            let r = self.send_parts_tracked::<DynTransportRef<'_>, false>(transport, stream_id, sink.as_slice(), payload, fin, true);
+            let r = self.send_parts_tracked::<DynTransportRef<'_>, false>(transport, stream_id, &hdr[..hdr_len], payload, fin, true);
             self.commit_sent_body_result::<false>(stream_id, 0, st, next_sent, fin, r)
         } else {
             let mut buf = Vec::new();
@@ -3524,37 +3528,83 @@ impl H3TransportDriver {
         }
         self.stop_sending_bidi_stream_dyn(transport, stream_id, code)
     }
-    #[doc = "Queues an outbound 0-RTT or 1-RTT QUIC packet into the driver's UDP GSO batcher, flushing any prior batch through `transport` while enforcing RFC 9000 §8.1 anti-amplification limits."]
+    #[doc = "Queues an outbound 0-RTT or 1-RTT QUIC packet into the driver's UDP GSO batcher, flushing prior batches while enforcing path MTU, GSO caps, and anti-amplification limits."]
+    #[inline]
     pub fn queue_gso_packet<T: QuicTransport>(&mut self, transport: &mut T, packet: &[u8], level: crate::quic::EncryptionLevel, key_phase: bool) -> Result<usize, H3Error> {
+        self.queue_gso_packet_with_ecn(transport, packet, level, key_phase, crate::quic::QuicEcnCodepoint::None)
+    }
+    #[doc = "Queues an outbound 0-RTT or 1-RTT QUIC packet with explicit ECN codepoint `ecn`, splitting on ECN/epoch boundaries and preserving flushed byte counts across partial writes."]
+    pub fn queue_gso_packet_with_ecn<T: QuicTransport>(&mut self, transport: &mut T, packet: &[u8], level: crate::quic::EncryptionLevel, key_phase: bool, ecn: crate::quic::QuicEcnCodepoint) -> Result<usize, H3Error> {
         self.conn.lifecycle().ensure_open()?;
         if matches!(level, crate::quic::EncryptionLevel::ZeroRtt) {
             bail_if!(self.conn.lifecycle().zero_rtt_policy() == crate::quic::ZeroRttPolicy::Disabled, H3Error::InvalidEncryptionState);
         }
-        let (max_seg, seed) = (transport.max_gso_segments().max(1), self.conn.hash_seed());
+        let max_seg = transport.max_gso_segments().max(1);
+        let max_pay = transport.max_gso_payload_bytes().clamp(1, crate::quic::MAX_GSO_PAYLOAD_BYTES);
+        let mtu = transport.path_mtu().unwrap_or(max_pay).clamp(1, max_pay);
+        let seed = self.conn.hash_seed();
         let mut flushed = 0usize;
         for attempt in 0..2 {
             let gso = &mut Self::ensure_ext(&mut self.ext, seed).gso_batcher;
-            if gso.is_empty() && gso.max_segments() != max_seg {
+            if gso.is_empty() {
                 gso.set_max_segments(max_seg);
+                gso.set_max_payload_bytes(max_pay);
+                gso.set_path_mtu(mtu);
             }
-            if gso.try_push(packet, level, key_phase, Some(self.conn.lifecycle()))? == crate::quic::QuicGsoPushOutcome::Queued {
+            if gso.try_push_with_ecn(packet, level, key_phase, ecn, Some(self.conn.lifecycle()))? == crate::quic::QuicGsoPushOutcome::Queued {
                 return Ok(flushed);
             }
             if attempt == 0 {
-                flushed = self.flush_gso_batch(transport)?;
-                if self.ext.as_deref().is_some_and(|e| !e.gso_batcher.is_empty()) {
-                    return Err(H3Error::BufferTooSmall);
+                loop {
+                    let n = self.flush_gso_batch(transport)?;
+                    flushed = flushed.saturating_add(n);
+                    if self.ext.as_deref().is_none_or(|e| e.gso_batcher.is_empty()) {
+                        break;
+                    }
+                    if n == 0 {
+                        return if flushed > 0 { Ok(flushed) } else { Err(H3Error::BufferTooSmall) };
+                    }
                 }
             }
         }
-        Err(H3Error::AntiAmplificationLimit)
+        if flushed > 0 {
+            Ok(flushed)
+        } else {
+            Err(H3Error::AntiAmplificationLimit)
+        }
     }
-    #[doc = "Flushes any queued UDP GSO packet batch through `transport`, enforcing RFC 9000 §8.1 anti-amplification accounting for actually transmitted bytes."]
+    #[doc = "Segments an outbound HTTP/3 stream payload to the transport's path MTU and queues each segment through [`crate::quic::QuicGsoBatcher`], returning total bytes flushed during queueing."]
+    pub fn send_stream_via_gso<T: QuicTransport>(
+        &mut self, transport: &mut T, stream_id: u64, payload: &[u8], level: crate::quic::EncryptionLevel, key_phase: bool, ecn: crate::quic::QuicEcnCodepoint,
+    ) -> Result<usize, H3Error> {
+        bail_if!(stream_id > MAX_VARINT, H3Error::IdError);
+        let max_pay = transport.max_gso_payload_bytes().clamp(1, crate::quic::MAX_GSO_PAYLOAD_BYTES);
+        let seg_cap = transport.path_mtu().unwrap_or(max_pay).clamp(1, max_pay);
+        let mut flushed = 0usize;
+        for chunk in payload.chunks(seg_cap) {
+            flushed = flushed.saturating_add(self.queue_gso_packet_with_ecn(transport, chunk, level, key_phase, ecn)?);
+        }
+        Ok(flushed)
+    }
+    #[doc = "Flushes any queued UDP GSO packet batch through `transport`, passing its ECN codepoint and enforcing RFC 9000 §8.1 anti-amplification accounting for actually transmitted bytes."]
     pub fn flush_gso_batch<T: QuicTransport>(&mut self, transport: &mut T) -> Result<usize, H3Error> {
         let Some(ext) = self.ext.as_deref_mut().filter(|e| !e.gso_batcher.is_empty()) else {
             return Ok(0);
         };
-        ext.gso_batcher.drain_bytes_with(Some(self.conn.lifecycle_mut()), |seg| transport.send_packet_batch(seg.data, seg.segment_size).map_err(|_| H3Error::ConnectionClosed))
+        ext.gso_batcher.drain_bytes_with(Some(self.conn.lifecycle_mut()), |seg| transport.send_packet_batch_with_ecn(seg.data, seg.segment_size, seg.ecn).map_err(|_| H3Error::ConnectionClosed))
+    }
+    #[doc = "Marks peer address/path validation complete (lifting the RFC 9000 §8.1 anti-amplification limit) and drains any queued GSO batches through `transport`."]
+    pub fn on_path_validated<T: QuicTransport>(&mut self, transport: &mut T) -> Result<usize, H3Error> {
+        self.conn.lifecycle_mut().address_validated();
+        let mut total = 0usize;
+        while self.ext.as_deref().is_some_and(|e| !e.gso_batcher.is_empty()) {
+            let n = self.flush_gso_batch(transport)?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n);
+        }
+        Ok(total)
     }
     #[doc = "Splits a UDP GRO coalesced receive buffer into individual datagrams, crediting RFC 9000 §8.1 anti-amplification bytes before invoking `on_datagram` for each datagram."]
     pub fn process_gro_datagrams<F: FnMut(&[u8], &mut H3Connection) -> Result<(), H3Error>>(&mut self, buf: &[u8], segment_size: usize, mut on_datagram: F) -> Result<usize, H3Error> {
@@ -3704,13 +3754,13 @@ fn flush_adapter_writable<T: QuicTransport>(transport: &mut T, driver: &mut H3Tr
 #[cfg(any(feature = "tokio-quiche", feature = "quinn-proto"))]
 #[derive(Default)]
 struct GsoBatchQueue {
-    batches: Vec<(Vec<u8>, usize)>,
+    batches: Vec<(Vec<u8>, usize, crate::quic::QuicEcnCodepoint)>,
 }
 #[cfg(any(feature = "tokio-quiche", feature = "quinn-proto"))]
 impl GsoBatchQueue {
     const MAX_QUEUED_BATCHES: usize = crate::quic::DEFAULT_GSO_MAX_SEGMENTS;
     #[inline]
-    fn push_batch(&mut self, batch: &[u8], segment_size: usize) -> usize {
+    fn push_batch(&mut self, batch: &[u8], segment_size: usize, ecn: crate::quic::QuicEcnCodepoint) -> usize {
         if batch.is_empty() || self.batches.len() >= Self::MAX_QUEUED_BATCHES {
             return 0;
         }
@@ -3720,11 +3770,15 @@ impl GsoBatchQueue {
         if accepted == 0 {
             return 0;
         }
-        self.batches.push((batch[..accepted].to_vec(), seg));
+        self.batches.push((batch[..accepted].to_vec(), seg, ecn));
         accepted
     }
     #[inline]
     fn take_all(&mut self) -> Vec<(Vec<u8>, usize)> {
+        core::mem::take(&mut self.batches).into_iter().map(|(b, s, _)| (b, s)).collect()
+    }
+    #[inline]
+    fn take_all_with_ecn(&mut self) -> Vec<(Vec<u8>, usize, crate::quic::QuicEcnCodepoint)> {
         core::mem::take(&mut self.batches)
     }
 }
@@ -3749,6 +3803,11 @@ macro_rules! impl_adapter_common {
         #[inline]
         pub fn take_gso_batches(&mut self) -> Vec<(Vec<u8>, usize)> {
             self.gso_out.take_all()
+        }
+        /// Drains all UDP GSO packet batches staged via [`QuicTransport::send_packet_batch_with_ecn`] as `(batch_bytes, segment_size, ecn)` tuples.
+        #[inline]
+        pub fn take_gso_batches_with_ecn(&mut self) -> Vec<(Vec<u8>, usize, crate::quic::QuicEcnCodepoint)> {
+            self.gso_out.take_all_with_ecn()
         }
         /// Splits a UDP GRO receive buffer into individual datagram slices, crediting RFC 9000 §8.1 anti-amplification bytes on optional `lifecycle` before invoking `on_datagram` for each datagram.
         #[inline]
@@ -3793,7 +3852,11 @@ macro_rules! impl_adapter_common {
         }
         #[inline]
         fn send_packet_batch(&mut self, batch: &[u8], segment_size: usize) -> Result<usize, $err_ty> {
-            Ok(self.gso_out.push_batch(batch, segment_size))
+            Ok(self.gso_out.push_batch(batch, segment_size, crate::quic::QuicEcnCodepoint::None))
+        }
+        #[inline]
+        fn send_packet_batch_with_ecn(&mut self, batch: &[u8], segment_size: usize, ecn: crate::quic::QuicEcnCodepoint) -> Result<usize, $err_ty> {
+            Ok(self.gso_out.push_batch(batch, segment_size, ecn))
         }
     };
 }
@@ -4286,6 +4349,10 @@ impl QuicTransport for QuinnProtoTransport<'_> {
     #[inline]
     fn max_datagram_size(&self) -> Option<usize> {
         self.max_dgram_size
+    }
+    #[inline]
+    fn path_mtu(&self) -> Option<usize> {
+        Some(usize::from(self.conn.current_mtu()).max(1))
     }
     impl_adapter_common!(@transport QuinnProtoError);
     #[inline]
