@@ -175,3 +175,92 @@ fn brotli_default_level_static_dict_and_transcoder_pipeline() {
         assert_eq!(&dec[..zp.produced], text.as_slice());
     }
 }
+
+#[test]
+fn body_decoder_batch_slices_edges_and_uniform_run_no_std() {
+    use marbhttp_body::{decode_chunked_in_place, decode_chunked_with, BodyError};
+    let (mut dec, mut nb, mut out) = (BodyDecoder::new(Framing::Chunked, BodyConfig::new()).unwrap(), BodyDecoder::new(Framing::NoBody, BodyConfig::new()).unwrap(), [&[][..]; 2]);
+    let (es, ns) = (dec.decode_batch_slices(b"5\r\nhello\r\n0\r\n\r\n", &mut []).unwrap(), nb.decode_batch_slices(b"ignored", &mut out).unwrap());
+    assert_eq!(((es.slices, es.consumed, es.finished), (ns.slices, ns.consumed, ns.finished)), ((0, 0, false), (0, 0, true)));
+    let mut cd = BodyDecoder::new(Framing::CloseDelimited, BodyConfig::new().with_max_body(5)).unwrap();
+    let s1 = cd.decode_batch_slices(b"abc", &mut out).unwrap();
+    assert_eq!((s1.slices, s1.consumed, s1.finished, out[0]), (1, 3, false, b"abc".as_slice()));
+    assert_eq!((cd.decode_batch_slices(b"def", &mut out), cd.decode_batch_slices(b"a", &mut out)), (Err(BodyError::BodyTooLarge), Err(BodyError::BodyTooLarge)));
+    let mut wire = [0u8; 135];
+    for i in 0..10 {
+        wire[i * 13..i * 13 + 13].copy_from_slice(b"8\r\n01234567\r\n");
+    }
+    wire[130..135].copy_from_slice(b"0\r\n\r\n");
+    let (mut slice_total, mut ip_buf, mut bdec, mut bout) = (0usize, wire, BodyDecoder::new(Framing::Chunked, BodyConfig::new()).unwrap(), [&[][..]; 12]);
+    assert_eq!(decode_chunked_with(&wire, &BodyConfig::new(), |c| slice_total += c.len()), Ok(135));
+    let (ip, bs) = (decode_chunked_in_place(&mut ip_buf, &BodyConfig::new()).unwrap(), bdec.decode_batch_slices(&wire, &mut bout).unwrap());
+    assert_eq!((slice_total, ip.consumed, ip.body(&ip_buf).len(), bs.slices, bs.consumed, bs.finished), (80, 135, 80, 10, 135, true));
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn codec_oneshot_streaming_parity_and_rodata_boundaries() {
+    use alloc::vec;
+    use marbhttp_body::codec::{BrotliDecoder, BrotliEncoder, CompressionLevel, GzipDecoder, GzipEncoder, StreamCodec, ZlibDecoder, ZlibEncoder, ZstdDecoder, ZstdEncoder};
+    fn check_parity<E: StreamCodec, D: StreamCodec>(mut enc: E, mut d1: D, mut d2: D, raw: &[u8]) {
+        let mut wire = vec![0u8; raw.len() + 512];
+        let ep = enc.process(raw, &mut wire, true).unwrap();
+        assert!(ep.finished);
+        wire.truncate(ep.produced);
+        let mut one = vec![0u8; raw.len() + 64];
+        let p1 = d1.process(&wire, &mut one, true).unwrap();
+        assert!(p1.finished && &one[..p1.produced] == raw);
+        let (mut st, mut tmp, mut pos) = (alloc::vec::Vec::new(), [0u8; 7], 0usize);
+        loop {
+            let end = (pos + 1).min(wire.len());
+            let p = d2.process(&wire[pos..end], &mut tmp, end == wire.len()).unwrap();
+            pos += p.consumed;
+            st.extend_from_slice(&tmp[..p.produced]);
+            if p.finished {
+                break;
+            }
+            assert!(p.consumed > 0 || p.produced > 0);
+        }
+        assert_eq!((pos, st.as_slice()), (wire.len(), raw));
+    }
+    for len in [31usize, 64, 130] {
+        let raw: alloc::vec::Vec<u8> = (0..len).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
+        check_parity(ZlibEncoder::new(), ZlibDecoder::new(), ZlibDecoder::new(), &raw);
+        check_parity(GzipEncoder::new(), GzipDecoder::new(), GzipDecoder::new(), &raw);
+    }
+    let br = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html><body>The quick brown fox jumps over the lazy dog. \x80\xfe\xff\x01\x7f</body></html>".repeat(8);
+    check_parity(BrotliEncoder::with_level(CompressionLevel::Default), BrotliDecoder::new(), BrotliDecoder::new(), &br);
+    check_parity(ZstdEncoder::new().with_checksum(true), ZstdDecoder::new(), ZstdDecoder::new(), &vec![b'Z'; 4096]);
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn multipart_rule_session_and_cd_parity() {
+    use alloc::vec::Vec;
+    use marbhttp_body::multipart::{collect_multipart_bounded_with_rules, parse_content_disposition, FieldRule, MultipartConfig, MultipartDecoder, MultipartError, MultipartFieldRules, MultipartStep};
+    let cd = parse_content_disposition(b"form-data; name=\"f\\\"01\"; filename=\"a.txt\"").unwrap();
+    assert_eq!((cd.disposition_type, cd.name, cd.filename), (b"form-data".as_slice(), Some(b"f\\\"01".as_slice()), Some(b"a.txt".as_slice())));
+    let names: Vec<alloc::string::String> = (0..20).map(|i| alloc::format!("field_{i:02}")).collect();
+    let rule_vec: Vec<FieldRule<'_>> = names.iter().map(|n| FieldRule::new(n.as_bytes()).with_max_body(4)).collect();
+    let (rules, wire) = (MultipartFieldRules::allowlist(&rule_vec), b"--b\r\nContent-Disposition: form-data; name=\"field_19\"\r\n\r\n1234\r\n--b--\r\n");
+    let mut dec = MultipartDecoder::new(b"b", MultipartConfig::new()).unwrap();
+    let parts = collect_multipart_bounded_with_rules(&mut dec, wire, 1024, &rules).unwrap();
+    assert_eq!((parts.len(), parts[0].name.as_deref(), parts[0].body.as_slice()), (1, Some(b"field_19".as_slice()), b"1234".as_slice()));
+    dec.reset();
+    let (mut sess, mut pos) = (dec.rule_session(&rules), 0usize);
+    while !sess.is_done() {
+        pos += match sess.step(&wire[pos..]).unwrap() {
+            MultipartStep::PartStart { consumed }
+            | MultipartStep::Header { consumed, .. }
+            | MultipartStep::HeadersEnd { consumed }
+            | MultipartStep::Body { consumed, .. }
+            | MultipartStep::PartEnd { consumed }
+            | MultipartStep::Done { consumed }
+            | MultipartStep::Incomplete { consumed } => consumed,
+        };
+    }
+    assert_eq!(pos, wire.len());
+    drop(sess);
+    dec.reset();
+    assert_eq!(collect_multipart_bounded_with_rules(&mut dec, b"--b\r\nContent-Disposition: form-data; name=\"field_19\"\r\n\r\n12345\r\n--b--\r\n", 1024, &rules), Err(MultipartError::PartBodyTooLarge));
+}

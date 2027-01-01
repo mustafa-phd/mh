@@ -2925,13 +2925,36 @@ impl UniformChunkMatcher {
         (9..=0x10010).contains(&self.step) && self.p0 <= 8 && self.p0 + sz == self.step
     }
     #[inline(always)]
+    fn matches_n<const N: usize>(self, s: &[u8]) -> bool {
+        let (ch, cmask, step) = (self.ch, self.cmask, self.step);
+        let x = match N {
+            8 => {
+                let (lo, hi) = s.split_at(step * 4);
+                Self::xor4_chunks(Self::split4(lo, step), ch) | Self::xor4_chunks(Self::split4(hi, step), ch)
+            }
+            4 => Self::xor4_chunks(Self::split4(s, step), ch),
+            2 => {
+                let (c0, c1) = s.split_at(step);
+                hdr_xor0(c0, ch) | hdr_xor0(c1, ch)
+            }
+            _ => hdr_xor0(s, ch),
+        };
+        (x & cmask) == 0
+    }
+    #[inline(always)]
+    fn emit4<'a>(a: (&'a [u8], &'a [u8], &'a [u8], &'a [u8]), p0: usize, on_chunk: &mut impl FnMut(&'a [u8])) {
+        on_chunk(&a.0[p0..]);
+        on_chunk(&a.1[p0..]);
+        on_chunk(&a.2[p0..]);
+        on_chunk(&a.3[p0..]);
+    }
+    #[inline(always)]
     fn scan_uniform_run<'a, const TRACK_MAX: bool, const CHECK_LIMIT: bool>(self, mut rem: &'a [u8], sz: usize, rem_max: &mut u64, mut on_chunk: impl FnMut(&'a [u8])) -> &'a [u8] {
         let (ch, cmask, p0, step) = (self.ch, self.cmask, self.p0, self.step);
         if !self.valid_step(sz) {
             return rem;
         }
-        let (step2, step4, step8) = (step * 2, step * 4, step * 8);
-        let sz64 = sz as u64;
+        let (step2, step4, step8, sz64) = (step * 2, step * 4, step * 8, sz as u64);
         while rem.len() >= step8 + 2 && (!CHECK_LIMIT || sz64 * 8 <= *rem_max) {
             let (s0, rest) = rem.split_at(step8);
             let (lo, hi) = s0.split_at(step4);
@@ -2942,14 +2965,8 @@ impl UniformChunkMatcher {
             if TRACK_MAX {
                 *rem_max -= sz64 * 8;
             }
-            on_chunk(&a.0[p0..]);
-            on_chunk(&a.1[p0..]);
-            on_chunk(&a.2[p0..]);
-            on_chunk(&a.3[p0..]);
-            on_chunk(&b.0[p0..]);
-            on_chunk(&b.1[p0..]);
-            on_chunk(&b.2[p0..]);
-            on_chunk(&b.3[p0..]);
+            Self::emit4(a, p0, &mut on_chunk);
+            Self::emit4(b, p0, &mut on_chunk);
             rem = rest;
         }
         if rem.len() >= step4 + 2 && (!CHECK_LIMIT || sz64 * 4 <= *rem_max) {
@@ -2959,10 +2976,7 @@ impl UniformChunkMatcher {
                 if TRACK_MAX {
                     *rem_max -= sz64 * 4;
                 }
-                on_chunk(&a.0[p0..]);
-                on_chunk(&a.1[p0..]);
-                on_chunk(&a.2[p0..]);
-                on_chunk(&a.3[p0..]);
+                Self::emit4(a, p0, &mut on_chunk);
                 rem = rest;
             }
         }
@@ -3000,35 +3014,23 @@ impl UniformChunkMatcher {
     }
     #[inline(always)]
     fn scan_uniform_run_in_place<const CHECK_LIMIT: bool>(self, buf: &mut [u8], mut de: usize, mut w: usize, sz: usize, rem_max: &mut u64) -> (usize, usize) {
-        let (ch, cmask, p0, step) = (self.ch, self.cmask, self.p0, self.step);
+        let (p0, step, len, sz64) = (self.p0, self.step, buf.len(), sz as u64);
         if !self.valid_step(sz) {
             return (de, w);
         }
-        let (len, (step2, step4, step8), sz64) = (buf.len(), (step * 2, step * 4, step * 8), sz as u64);
-        while len - de >= step8 + 2 && (!CHECK_LIMIT || sz64 * 8 <= *rem_max) {
-            let (lo, hi) = buf[de..de + step8].split_at(step4);
-            let (a, b) = (Self::split4(lo, step), Self::split4(hi, step));
-            if ((Self::xor4_chunks(a, ch) | Self::xor4_chunks(b, ch)) & cmask) != 0 {
-                break;
-            }
+        while len - de >= step * 8 + 2 && (!CHECK_LIMIT || sz64 * 8 <= *rem_max) && self.matches_n::<8>(&buf[de..de + step * 8]) {
             *rem_max -= sz64 * 8;
             (de, w) = Self::copy_n::<8>(buf, de, w, p0, step, sz);
         }
-        if len - de >= step4 + 2 && (!CHECK_LIMIT || sz64 * 4 <= *rem_max) {
-            let a = Self::split4(&buf[de..de + step4], step);
-            if (Self::xor4_chunks(a, ch) & cmask) == 0 {
-                *rem_max -= sz64 * 4;
-                (de, w) = Self::copy_n::<4>(buf, de, w, p0, step, sz);
-            }
+        if len - de >= step * 4 + 2 && (!CHECK_LIMIT || sz64 * 4 <= *rem_max) && self.matches_n::<4>(&buf[de..de + step * 4]) {
+            *rem_max -= sz64 * 4;
+            (de, w) = Self::copy_n::<4>(buf, de, w, p0, step, sz);
         }
-        if len - de >= step2 + 2 && (!CHECK_LIMIT || sz64 * 2 <= *rem_max) {
-            let (c0, c1) = buf[de..de + step2].split_at(step);
-            if ((hdr_xor0(c0, ch) | hdr_xor0(c1, ch)) & cmask) == 0 {
-                *rem_max -= sz64 * 2;
-                (de, w) = Self::copy_n::<2>(buf, de, w, p0, step, sz);
-            }
+        if len - de >= step * 2 + 2 && (!CHECK_LIMIT || sz64 * 2 <= *rem_max) && self.matches_n::<2>(&buf[de..de + step * 2]) {
+            *rem_max -= sz64 * 2;
+            (de, w) = Self::copy_n::<2>(buf, de, w, p0, step, sz);
         }
-        if len - de >= step + 2 && (!CHECK_LIMIT || sz64 <= *rem_max) && (hdr_xor0(&buf[de..de + step], ch) & cmask) == 0 {
+        if len - de >= step + 2 && (!CHECK_LIMIT || sz64 <= *rem_max) && self.matches_n::<1>(&buf[de..de + step]) {
             *rem_max -= sz64;
             (de, w) = Self::copy_n::<1>(buf, de, w, p0, step, sz);
         }
@@ -3293,7 +3295,7 @@ impl ChunkedPullCore {
         Some(Step::Data { data, consumed })
     }
     #[inline(always)]
-    fn step_with<'a, P: BodyPolicy>(&mut self, buf: &'a [u8], policy: &P) -> Result<Step<'a>, P::Error> {
+    fn step_with_mode<'a, const STREAM: bool, P: BodyPolicy, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], policy: &P, on_trailer: F) -> Result<Step<'a>, P::Error> {
         if self.state == PS::SizeCached
             && let Some((data, consumed)) = self.step_fast_cached(buf, policy.max_body())
         {
@@ -3304,23 +3306,18 @@ impl ChunkedPullCore {
         {
             return Ok(step);
         }
-        self.step_slow_size::<false, P, _>(buf, policy, noop_trailer)
+        if STREAM && self.state == PS::Trailers {
+            return self.pull_trailers_inner::<true, P, F>(policy, buf, 0, on_trailer);
+        }
+        self.step_slow_size::<STREAM, P, F>(buf, policy, on_trailer)
+    }
+    #[inline(always)]
+    fn step_with<'a, P: BodyPolicy>(&mut self, buf: &'a [u8], policy: &P) -> Result<Step<'a>, P::Error> {
+        self.step_with_mode::<false, P, _>(buf, policy, noop_trailer)
     }
     #[inline(always)]
     fn step_with_trailers<'a, P: BodyPolicy, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], policy: &P, mut on_trailer: F) -> Result<Step<'a>, P::Error> {
-        if self.state == PS::SizeCached
-            && let Some((data, consumed)) = self.step_fast_cached(buf, policy.max_body())
-        {
-            Ok(Step::Data { data, consumed })
-        } else if self.state == PS::Data
-            && let Some(step) = self.step_fast_data(buf)
-        {
-            Ok(step)
-        } else if self.state == PS::Trailers {
-            self.pull_trailers_inner::<true, P, _>(policy, buf, 0, &mut on_trailer as &mut dyn FnMut(Trailer<'a>))
-        } else {
-            self.step_slow_size::<true, P, _>(buf, policy, &mut on_trailer as &mut dyn FnMut(Trailer<'a>))
-        }
+        self.step_with_mode::<true, P, _>(buf, policy, &mut on_trailer as &mut dyn FnMut(Trailer<'a>))
     }
     #[inline(always)]
     fn parse_streaming_size<'a>(&mut self, rem: &'a [u8], me: usize, max_ext_total: usize, st: bool) -> R<(u64, &'a [u8])> {
@@ -4391,13 +4388,7 @@ impl<P: BodyPolicy> BodyDecoder<P> {
             return Ok(Step::End { trailers: &[], consumed: 0 });
         }
         match self.kind() {
-            BD_CHUNKED => {
-                if self.core.state == PS::Trailers {
-                    self.core.pull_trailers_inner::<true, P, _>(&self.config, buf, 0, on_trailer)
-                } else {
-                    self.core.step_with_trailers(buf, &self.config, on_trailer)
-                }
-            }
+            BD_CHUNKED => self.core.step_with_trailers(buf, &self.config, on_trailer),
             BD_NO_BODY => Ok(Step::End { trailers: &[], consumed: 0 }),
             _ => self.step_fixed(buf),
         }

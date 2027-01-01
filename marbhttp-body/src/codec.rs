@@ -668,7 +668,7 @@ pub fn crc32_update(crc: u32, data: &[u8]) -> u32 {
     }
     !c
 }
-static ADLER_W64: Aligned64<[u32; 64]> = Aligned64([
+static ADLER_W64: Aligned64<[u8; 64]> = Aligned64([
     64, 63, 62, 61, 60, 59, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49, 48, 47, 46, 45, 44, 43, 42, 41, 40, 39, 38, 37, 36, 35, 34, 33, 32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11,
     10, 9, 8, 7, 6, 5, 4, 3, 2, 1,
 ]);
@@ -696,7 +696,7 @@ pub fn adler32_update(adler: u32, data: &[u8]) -> u32 {
             }
             let mut sum_w = 0u32;
             for (&cs, &w) in col_sum.iter().zip(&ADLER_W64.0) {
-                sum_w = sum_w.wrapping_add(u32::from(cs) * w);
+                sum_w = sum_w.wrapping_add(u32::from(cs) * u32::from(w));
             }
             s2 = s2.wrapping_add(s2_blocks << 6).wrapping_add(sum_w);
         }

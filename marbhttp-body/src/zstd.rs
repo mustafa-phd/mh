@@ -98,7 +98,7 @@ struct XxHash64 {
     mem_len: usize,
 }
 /// Compile-time XXH64 accumulator state after 128 stripes (4096 bytes) of each repeated byte value `0..=255`.
-static XXH64_RLE128_LUT: [[u64; 4]; 256] = {
+static XXH64_RLE128_LUT: Aligned64<[[u64; 4]; 256]> = {
     let mut lut = [[0u64; 4]; 256];
     let mut b = 0usize;
     while b < 256 {
@@ -116,7 +116,7 @@ static XXH64_RLE128_LUT: [[u64; 4]; 256] = {
         lut[b] = v;
         b += 1;
     }
-    lut
+    Aligned64(lut)
 };
 impl XxHash64 {
     const INIT_V: [u64; 4] = [PRIME64_1.wrapping_add(PRIME64_2), PRIME64_2, 0, 0u64.wrapping_sub(PRIME64_1)];
@@ -301,7 +301,7 @@ impl XxHash64 {
         let n_stripes = total_len >> 5;
         let rem_len = total_len & 31;
         let h = if n_stripes > 0 {
-            let mut v = if n_stripes >= 128 { XXH64_RLE128_LUT[usize::from(byte)] } else { Self::INIT_V };
+            let mut v = if n_stripes >= 128 { XXH64_RLE128_LUT.0[usize::from(byte)] } else { Self::INIT_V };
             let rem_stripes = if n_stripes >= 128 { n_stripes - 128 } else { n_stripes };
             if rem_stripes > 0 {
                 Self::fold_repeated(&mut v, byte, rem_stripes);
@@ -1838,53 +1838,28 @@ impl ZstdDecoder {
             return None;
         }
         let checksum_len = usize::from(has_checksum) * 4;
-        if last_block {
-            let total_in = pos + block_size + checksum_len;
-            if total_in != input.len() {
-                return None;
-            }
-            let block_data = &input[pos..pos + block_size];
-            let inner = ensure_boxed(&mut self.inner, ZstdInner::new);
-            inner.prepare_oneshot_frame(effective_window, fcs);
-            let mut out_pos = 0usize;
-            let res: Result<(), CE> = (|| {
-                if let Some(direct_written) = inner.prepare_compressed_block_from(block_data, Some(output))? {
-                    out_pos = direct_written;
-                } else {
-                    let done = inner.step_compressed_exec_from::<false>(block_data, output, &mut out_pos, 0)?;
-                    bail_if!(!done, CE::InvalidData);
+        let total_in = if last_block {
+            pos + block_size + checksum_len
+        } else {
+            // Multi-block frame pre-scan to confirm the entire frame is present in `input`.
+            let mut scan = first_pos;
+            loop {
+                let h = input.get(scan..scan + 3)?;
+                let hv = u32::from_le_bytes([h[0], h[1], h[2], 0]);
+                let (lb, bt, bsz) = ((hv & 1) != 0, (hv >> 1) & 3, (hv >> 3) as usize);
+                if bt > 2 || bsz > max_blk {
+                    return None;
                 }
-                bail_if!(out_pos as u64 != expected, CE::InvalidData);
-                if has_checksum {
-                    bail_if!(le_u32(input, pos + block_size) != XxHash64::hash_u32(&output[..out_pos]), CE::ChecksumMismatch);
+                scan = scan.checked_add(3 + if bt == 1 { 1 } else { bsz })?;
+                if scan > input.len() {
+                    return None;
                 }
-                Ok(())
-            })();
-            if let Err(e) = res {
-                return Some(Err(e));
+                if lb {
+                    break;
+                }
             }
-            self.state = if is_eof { ZstdState::Done } else { ZstdState::BetweenFrames };
-            return Some(Ok(CodecProgress { consumed: total_in, produced: out_pos, finished: is_eof }));
-        }
-        // Multi-block frame pre-scan to confirm the entire frame is present in `input`.
-        let mut scan = first_pos;
-        loop {
-            let h = input.get(scan..scan + 3)?;
-            let hv = u32::from_le_bytes([h[0], h[1], h[2], 0]);
-            let (lb, bt, bsz) = ((hv & 1) != 0, (hv >> 1) & 3, (hv >> 3) as usize);
-            if bt > 2 || bsz > max_blk {
-                return None;
-            }
-            let payload_len = if bt == 1 { 1 } else { bsz };
-            scan = scan.checked_add(3 + payload_len)?;
-            if scan > input.len() {
-                return None;
-            }
-            if lb {
-                break;
-            }
-        }
-        let total_in = scan + checksum_len;
+            scan + checksum_len
+        };
         if total_in != input.len() {
             return None;
         }
