@@ -34,9 +34,9 @@ fn drive_mp(wire: &[u8], mut step_fn: impl FnMut(&[u8]) -> Result<MultipartStep<
     Ok((parts, body_bytes))
 }
 
-#[cfg(feature = "alloc")]
+#[cfg(feature = "deflate")]
 use crate::common::codec::{codec_all, run_codec_chunked};
-#[cfg(feature = "alloc")]
+#[cfg(feature = "deflate")]
 use crate::common::codec::{BOMB, G1};
 
 #[test]
@@ -274,25 +274,34 @@ mod alloc_tests {
     use alloc::vec;
     use alloc::vec::Vec;
 
-    use super::{codec_all, drive_mp, run_codec_chunked as decode_chunked, BOMB, G1};
-    use marbhttp_body::body::{Body, BodyFrame, Collect, Full, IterBody, WithTrailers};
-    use marbhttp_body::codec::{
-        crc32_update, BoundedDecoder, CodecBody, CodecError, CompressionLevel, DecompressionGuardConfig, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, StreamCodec, ZlibDecoder, ZlibEncoder,
-    };
+    use super::drive_mp;
+    #[cfg(feature = "deflate")]
+    use super::{codec_all, run_codec_chunked as decode_chunked, BOMB, G1};
+    #[cfg(feature = "deflate")]
+    use marbhttp_body::body::WithTrailers;
+    use marbhttp_body::body::{Body, BodyFrame, Collect, Full, IterBody};
+    #[cfg(feature = "deflate")]
+    use marbhttp_body::codec::{crc32_update, BoundedDecoder, CodecBody, CompressionLevel, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, ZlibDecoder, ZlibEncoder};
+    use marbhttp_body::codec::{CodecError, DecompressionGuardConfig, StreamCodec};
     use marbhttp_body::multipart::{
         byteranges_wire_len, collect_multipart_bounded, FieldRule, FormPartSpec, MultipartBodyBuilder, MultipartConfig, MultipartConstraints, MultipartDecoder, MultipartEncoder, MultipartError, MultipartFieldRules,
     };
 
+    #[cfg(feature = "deflate")]
     const Z1: &[u8] =
         &[120, 218, 243, 72, 205, 201, 201, 215, 81, 200, 77, 44, 74, 202, 40, 41, 41, 80, 40, 46, 41, 74, 77, 204, 205, 204, 75, 87, 72, 206, 79, 73, 77, 86, 84, 240, 24, 85, 48, 170, 128, 190, 10, 0, 47, 90, 238, 93];
+    #[cfg(feature = "deflate")]
     const RAW2: &[u8] = &[11, 201, 72, 85, 40, 44, 205, 76, 206, 86, 72, 42, 202, 47, 207, 83, 72, 203, 175, 80, 200, 42, 205, 45, 40, 86, 200, 47, 75, 45, 82, 40, 1, 74, 231, 36, 86, 85, 42, 164, 228, 167, 235, 1, 0];
+    #[cfg(feature = "deflate")]
     const DYN_RAW: &[u8] = &[
         237, 205, 75, 14, 194, 32, 24, 4, 224, 189, 167, 248, 157, 53, 38, 214, 183, 156, 195, 157, 49, 6, 133, 210, 106, 203, 143, 64, 125, 180, 241, 238, 114, 10, 87, 221, 205, 100, 50, 249, 6, 212, 26, 178, 16, 112,
         170, 53, 144, 80, 141, 175, 20, 4, 146, 178, 17, 242, 136, 82, 197, 148, 107, 111, 2, 207, 180, 241, 57, 58, 62, 199, 164, 113, 18, 104, 163, 205, 143, 67, 101, 232, 209, 213, 215, 59, 93, 2, 191, 28, 149, 252,
         166, 91, 215, 250, 72, 252, 52, 129, 82, 158, 27, 213, 127, 72, 179, 165, 121, 177, 88, 174, 214, 155, 237, 110, 63, 197, 119, 50, 140, 246, 104, 255, 201, 254, 1,
     ];
+    #[cfg(feature = "deflate")]
     const GZ_EMPTY: &[u8] = &[0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0, 0xFF, 0x03, 0x00, 0, 0, 0, 0, 0, 0, 0, 0];
 
+    #[cfg(feature = "deflate")]
     fn drain_codec_body<B: Body<Data = Vec<u8>, Error = CodecError>>(mut body: B) -> (Vec<u8>, Option<CodecError>) {
         let mut out = Vec::new();
         loop {
@@ -305,6 +314,7 @@ mod alloc_tests {
         }
     }
 
+    #[cfg(feature = "deflate")]
     fn roundtrip<E: StreamCodec, D: StreamCodec>(enc: &mut E, dec: &mut D, payload: &[u8], steps: (usize, usize, usize, usize)) -> Vec<u8> {
         let comp = decode_chunked(enc, payload, steps.0, steps.1).unwrap();
         assert_eq!(decode_chunked(dec, &comp, steps.2, steps.3).unwrap(), payload);
@@ -314,6 +324,7 @@ mod alloc_tests {
         comp
     }
 
+    #[cfg(feature = "deflate")]
     #[test]
     fn deflate_zlib_gzip_reference_vectors_headers_trailing_and_zero_out_slice() {
         let mut d = DeflateDecoder::new();
@@ -385,6 +396,7 @@ mod alloc_tests {
         check_zero_out(GzipDecoder::new(), &codec_all(GzipEncoder::new(), zp).unwrap(), zp);
     }
 
+    #[cfg(feature = "deflate")]
     #[test]
     fn gzip_bombs_header_dos_multimember_and_codec_body_trailers_and_trailing() {
         let mut bounded = BoundedDecoder::new(GzipDecoder::new(), DecompressionGuardConfig::new().with_max_output_bytes(1024 * 1024).with_max_expansion_ratio(100).with_ratio_grace_bytes(4096));
@@ -440,6 +452,7 @@ mod alloc_tests {
         assert_eq!(drain_codec_body(CodecBody::<_, _, 64>::new(two_frame, DeflateDecoder::new())).1, Some(CodecError::InvalidData));
     }
 
+    #[cfg(feature = "deflate")]
     #[test]
     fn streaming_encoders_all_levels_dynamic_huffman_stored_fallback_and_crc32_lengths() {
         let mut json = Vec::new();
@@ -903,7 +916,7 @@ mod std_tests {
     }
 }
 
-#[cfg(feature = "alloc")]
+#[cfg(feature = "deflate")]
 #[test]
 fn deflate_streaming_incremental_freqs_reset_and_huffman_clamping() {
     use marbhttp_body::codec::{CompressionLevel, DeflateDecoder, DeflateEncoder};
@@ -980,7 +993,7 @@ fn crc32_parallel_slice_by_4_matches_reference_across_lengths_and_splits() {
     }
 }
 
-#[cfg(feature = "alloc")]
+#[cfg(feature = "deflate")]
 #[test]
 fn deflate_gzip_zlib_oneshot_reuse_mixed_sizes_and_empty_non_eof() {
     use marbhttp_body::codec::{CompressionLevel, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, ZlibDecoder, ZlibEncoder};
@@ -1016,7 +1029,7 @@ fn deflate_gzip_zlib_oneshot_reuse_mixed_sizes_and_empty_non_eof() {
     check_reuse(&mut ZlibEncoder::with_level(CompressionLevel::Default), &mut ZlibDecoder::new(), mixed, 33);
 }
 
-#[cfg(feature = "alloc")]
+#[cfg(feature = "deflate")]
 #[test]
 fn deflate_deep_huffman_oneshot_64k_streaming_none_and_checksum_boundaries() {
     use marbhttp_body::codec::{CompressionLevel, DeflateDecoder, DeflateEncoder};
@@ -1154,7 +1167,7 @@ fn vec_flush_sink_atomic_rollback_and_failed_flush_no_stale_bytes() {
     assert_eq!(sw.into_inner().out, b": fresh\n");
 }
 
-#[cfg(feature = "alloc")]
+#[cfg(all(feature = "deflate", feature = "brotli", feature = "zstd"))]
 #[test]
 fn codec_body_multi_frame_reuse_and_trailers() {
     use marbhttp_body::{

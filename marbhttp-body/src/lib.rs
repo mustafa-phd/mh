@@ -3604,11 +3604,14 @@ impl ChunkedPullCore {
                 }
             }
         }
-        self.step_slow_size_cold::<STREAM, P, F>(buf, policy, on_trailer)
+        let ((mb, me, _), (max_ext_total, _)) = (policy.limits(), policy.total_budgets());
+        if let Some(st) = self.step_non_cached_fast(buf, mb, me, max_ext_total) {
+            return Ok(st);
+        }
+        self.step_slow_rare::<STREAM, P, F>(buf, policy, on_trailer)
     }
-    #[cold]
     #[inline(never)]
-    fn step_chunk_size_fast<'a>(&mut self, buf: &'a [u8], max_body: u64, max_ext: usize, max_ext_total: usize) -> Option<Step<'a>> {
+    fn step_non_cached_fast<'a>(&mut self, buf: &'a [u8], max_body: u64, max_ext: usize, max_ext_total: usize) -> Option<Step<'a>> {
         self.flush_cached_read();
         let (total, read) = (self.total, self.read);
         if read - total >= 102_390 {
@@ -3645,15 +3648,6 @@ impl ChunkedPullCore {
             return Some(Step::Incomplete { consumed: 0 });
         }
         None
-    }
-    #[cold]
-    #[inline(never)]
-    fn step_slow_size_cold<'a, const STREAM: bool, P: BodyPolicy, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], policy: &P, on_trailer: F) -> Result<Step<'a>, P::Error> {
-        let ((mb, me, _), (max_ext_total, _)) = (policy.limits(), policy.total_budgets());
-        if let Some(st) = self.step_chunk_size_fast(buf, mb, me, max_ext_total) {
-            return Ok(st);
-        }
-        self.step_slow_rare::<STREAM, P, F>(buf, policy, on_trailer)
     }
     #[cold]
     #[inline(never)]
@@ -3772,9 +3766,20 @@ impl ChunkedPullCore {
         self.total = nt;
         Some((data, step))
     }
-    #[inline]
-    fn in_place_size_loop<const CHK: bool, const ONESHOT: bool, P: BodyPolicy>(&mut self, buf: &mut [u8], (sr, sw): (usize, usize), policy: &P) -> Result<InPlaceLoopOut, P::Error> {
+    #[inline(always)]
+    fn in_place_size_loop<const CHK: bool, const ONESHOT: bool, P: BodyPolicy>(&mut self, buf: &mut [u8], rw: (usize, usize), policy: &P) -> Result<InPlaceLoopOut, P::Error> {
         let ((mb, me, st), (max_ext_total, _)) = (policy.limits(), policy.total_budgets());
+        match self.in_place_size_loop_core::<CHK, ONESHOT>(buf, rw, (mb, me, st, max_ext_total)).map_err(P::Error::from)? {
+            InPlaceCoreOut::Step(step) => Ok(InPlaceLoopOut::Step(step)),
+            InPlaceCoreOut::Trailers { w, read, ds } => Ok(InPlaceLoopOut::Trailers { w, read, ds }),
+            InPlaceCoreOut::OneshotTrailers { w, ds, tot } => {
+                let d = trailers_slice_inner::<false, P>(policy, buf, ds, tot, noop_trailer)?;
+                Ok(InPlaceLoopOut::Step(InPlaceStep::End { written: w, consumed: d.consumed, trailers_start: ds, trailers_end: ds + d.trailers.len() }))
+            }
+        }
+    }
+    #[inline(never)]
+    fn in_place_size_loop_core<const CHK: bool, const ONESHOT: bool>(&mut self, buf: &mut [u8], (sr, sw): (usize, usize), (mb, me, st, max_ext_total): (u64, usize, bool, usize)) -> Result<InPlaceCoreOut, BE> {
         let (len, base, mut read, mut w, mut rem_max, mut rem_ext_total) = (
             buf.len(),
             if ONESHOT { 0 } else { self.read - sr as u64 },
@@ -3786,7 +3791,7 @@ impl ChunkedPullCore {
         macro_rules! set { ($($f:ident = $v:expr),*) => { if !ONESHOT { $(self.$f = $v;)* } }; }
         macro_rules! chk_ovh {
             ($r:expr, $d:expr) => {
-                bail_if!(CHK && overhead_exceeded($r, $d), P::Error::from(BE::OverheadTooLarge));
+                bail_if!(CHK && overhead_exceeded($r, $d), BE::OverheadTooLarge);
             };
         }
         loop {
@@ -3806,7 +3811,7 @@ impl ChunkedPullCore {
                 let (ds, end, tot) = (read + 3, read + 5, mb - rem_max);
                 chk_ovh!(base + end as u64, tot);
                 set!(read = base + end as u64, total = tot, budget_bytes = 0, state = PS::Done);
-                return Ok(InPlaceLoopOut::Step(InPlaceStep::End { written: w, consumed: end, trailers_start: ds, trailers_end: ds }));
+                return Ok(InPlaceCoreOut::Step(InPlaceStep::End { written: w, consumed: end, trailers_start: ds, trailers_end: ds }));
             } else {
                 let parsed = if ONESHOT {
                     parse_chunk_size_fallback(rem, me.min(rem_ext_total), st).map(|(sz, a, ext)| {
@@ -3822,15 +3827,15 @@ impl ChunkedPullCore {
                     Ok((sz, after)) => (sz, len - after.len()),
                     Err(e) => {
                         set!(read = base + read as u64, total = mb - rem_max);
-                        bail_if!(e != BE::Incomplete, P::Error::from(e));
+                        bail_if!(e != BE::Incomplete, e);
                         chk_ovh!(base + len as u64, mb - rem_max);
-                        return if ONESHOT { Err(P::Error::from(BE::Incomplete)) } else { Ok(InPlaceLoopOut::Step(InPlaceStep::Incomplete { written: w, consumed: read })) };
+                        return if ONESHOT { Err(BE::Incomplete) } else { Ok(InPlaceCoreOut::Step(InPlaceStep::Incomplete { written: w, consumed: read })) };
                     }
                 }
             };
             if sz > rem_max {
                 set!(read = base + read as u64, total = mb - rem_max);
-                return Err(P::Error::from(BE::BodyTooLarge));
+                return Err(BE::BodyTooLarge);
             }
             if sz == 0 {
                 let tot = mb - rem_max;
@@ -3838,20 +3843,19 @@ impl ChunkedPullCore {
                     let end = ds + 2;
                     chk_ovh!(base + end as u64, tot);
                     set!(read = base + end as u64, total = tot, budget_bytes = 0, state = PS::Done);
-                    return Ok(InPlaceLoopOut::Step(InPlaceStep::End { written: w, consumed: end, trailers_start: ds, trailers_end: ds }));
+                    return Ok(InPlaceCoreOut::Step(InPlaceStep::End { written: w, consumed: end, trailers_start: ds, trailers_end: ds }));
                 }
                 if ONESHOT {
-                    let d = trailers_slice_inner::<false, P>(policy, buf, ds, tot, noop_trailer)?;
-                    return Ok(InPlaceLoopOut::Step(InPlaceStep::End { written: w, consumed: d.consumed, trailers_start: ds, trailers_end: ds + d.trailers.len() }));
+                    return Ok(InPlaceCoreOut::OneshotTrailers { w, ds, tot });
                 }
                 set!(read = base + read as u64, total = tot, trailer_cursor = 0, trailer_count = 0, budget_bytes = 0, remaining = 0, state = PS::Trailers);
-                return Ok(InPlaceLoopOut::Trailers { w, read, ds });
+                return Ok(InPlaceCoreOut::Trailers { w, read, ds });
             }
             let av = len - ds;
             if sz > av as u64 {
-                bail_if!(usize::try_from(sz).is_err(), P::Error::from(BE::ChunkSizeOverflow));
+                bail_if!(usize::try_from(sz).is_err(), BE::ChunkSizeOverflow);
                 if ONESHOT {
-                    return Err(incomplete_err::<CHK, P::Error>(ds as u64, mb - rem_max));
+                    return Err(incomplete_err::<CHK, BE>(ds as u64, mb - rem_max));
                 }
                 if av > 0 && ds != w {
                     buf.copy_within(ds..len, w);
@@ -3859,7 +3863,7 @@ impl ChunkedPullCore {
                 (w, rem_max) = (w + av, rem_max - av as u64);
                 set!(read = base + len as u64, total = mb - rem_max, remaining = sz - av as u64, state = PS::Data);
                 chk_ovh!(self.read, self.total);
-                return Ok(InPlaceLoopOut::Step(InPlaceStep::Incomplete { written: w, consumed: len }));
+                return Ok(InPlaceCoreOut::Step(InPlaceStep::Incomplete { written: w, consumed: len }));
             }
             let (szu, mut de) = (sz as usize, ds + sz as usize);
             if ds != w {
@@ -3868,10 +3872,10 @@ impl ChunkedPullCore {
             (w, rem_max) = (w + szu, rem_max - sz);
             if let Some(m) = fast_u {
                 (de, w) = if ((len - de) as u64) <= rem_max { m.scan_uniform_run_in_place::<false>(buf, de, w, szu, &mut rem_max) } else { m.scan_uniform_run_in_place::<true>(buf, de, w, szu, &mut rem_max) };
-                if UniformChunkMatcher::match_crlf_zero_end::<CHK, P::Error>(&buf[de..], base + de as u64, mb - rem_max)? {
+                if UniformChunkMatcher::match_crlf_zero_end::<CHK, BE>(&buf[de..], base + de as u64, mb - rem_max)? {
                     let (ts, end, tot) = (de + 5, de + 7, mb - rem_max);
                     set!(read = base + end as u64, total = tot, budget_bytes = 0, state = PS::Done);
-                    return Ok(InPlaceLoopOut::Step(InPlaceStep::End { written: w, consumed: end, trailers_start: ts, trailers_end: ts }));
+                    return Ok(InPlaceCoreOut::Step(InPlaceStep::End { written: w, consumed: end, trailers_start: ts, trailers_end: ts }));
                 }
             }
             read = if starts_with_crlf(&buf[de..]) {
@@ -3883,15 +3887,15 @@ impl ChunkedPullCore {
                         let tot = mb - rem_max;
                         set!(remaining = 0, read = base + de as u64, total = tot, state = PS::DataCrlf);
                         chk_ovh!(base + de as u64, tot);
-                        bail_if!(!inc, P::Error::from(BE::MissingChunkTerminator));
+                        bail_if!(!inc, BE::MissingChunkTerminator);
                         chk_ovh!(base + len as u64, tot);
-                        return if ONESHOT { Err(P::Error::from(BE::Incomplete)) } else { Ok(InPlaceLoopOut::Step(InPlaceStep::Incomplete { written: w, consumed: de })) };
+                        return if ONESHOT { Err(BE::Incomplete) } else { Ok(InPlaceCoreOut::Step(InPlaceStep::Incomplete { written: w, consumed: de })) };
                     }
                 }
             };
             if CHK && overhead_exceeded(base + read as u64, mb - rem_max) {
                 set!(read = base + read as u64, total = mb - rem_max);
-                return Err(P::Error::from(BE::OverheadTooLarge));
+                return Err(BE::OverheadTooLarge);
             }
         }
     }
@@ -3900,6 +3904,11 @@ enum SlowErr {
     Errored,
     Trailers(usize),
     Body(BE),
+}
+enum InPlaceCoreOut {
+    Step(InPlaceStep),
+    Trailers { w: usize, read: usize, ds: usize },
+    OneshotTrailers { w: usize, ds: usize, tot: u64 },
 }
 enum InPlaceLoopOut {
     Step(InPlaceStep),

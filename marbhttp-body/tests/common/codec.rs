@@ -183,10 +183,23 @@ fn common_codec_helpers_smoke() {
     bw.push_bytes(b"z");
     assert!(!bw.finish().is_empty());
     assert_eq!((lcg_bytes(1, 4).len(), decode_hex("0aFF")), (4, vec![0x0a, 0xff]));
-    let (mut enc, mut wire, mut out, mut pos) = (marbhttp_body::codec::DeflateEncoder::new(), Vec::new(), Vec::new(), 0);
-    feed_and_sync_flush(&mut enc, b"hi", &mut wire, 64);
-    assert!(drain_codec(&mut enc, &[], &mut pos, &mut wire, true, 64));
-    assert!(drain_codec(&mut marbhttp_body::codec::DeflateDecoder::new(), &wire, &mut pos, &mut out, true, 64));
-    assert_eq!(out, b"hi");
+    let mut id = marbhttp_body::codec::IdentityCodec::new();
+    let mut id_wire = Vec::new();
+    feed_and_sync_flush(&mut id, b"hi", &mut id_wire, 16);
+    let mut id_pos = 0;
+    let mut id_out = Vec::new();
+    assert!(drain_codec(&mut id, &[], &mut id_pos, &mut id_wire, true, 16));
+    assert_eq!(codec_all(marbhttp_body::codec::IdentityCodec::new(), &id_wire).unwrap(), b"hi");
+    assert_eq!(run_codec_chunked(&mut marbhttp_body::codec::IdentityCodec::new(), b"hi", 1, 1).unwrap(), b"hi");
+    assert!(drain_codec(&mut marbhttp_body::codec::IdentityCodec::new(), &id_wire, &mut id_pos, &mut id_out, true, 16));
+    assert_eq!(id_out, b"hi");
+    #[cfg(feature = "std")]
+    {
+        let (mut enc, mut wire, mut out, mut pos) = (marbhttp_body::codec::DeflateEncoder::new(), Vec::new(), Vec::new(), 0);
+        feed_and_sync_flush(&mut enc, b"hi", &mut wire, 64);
+        assert!(drain_codec(&mut enc, &[], &mut pos, &mut wire, true, 64));
+        assert!(drain_codec(&mut marbhttp_body::codec::DeflateDecoder::new(), &wire, &mut pos, &mut out, true, 64));
+        assert_eq!(out, b"hi");
+    }
     assert!(!G1.is_empty() && !BOMB.is_empty());
 }

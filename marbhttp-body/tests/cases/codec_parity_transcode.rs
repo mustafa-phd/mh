@@ -1,12 +1,23 @@
+#[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
 use crate::common::codec::run_codec_chunked;
-use marbhttp_body::body::{Body, BodyFrame, Full, IterBody, WithTrailers};
-use marbhttp_body::codec::{
-    is_compressible_content_type, negotiate_transcoding, AcceptEncoding, AllowedEncodings, BrotliDecoder, BrotliEncoder, CodecBody, CodecError, CompressionLevel, ContentEncoding, ContentEncodingDecoder,
-    ContentEncodingEncoder, ContentTranscoder, DecompressionGuardConfig, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, StreamCodec, TranscodeAction, TranscodeBody, TranscodeData, TranscodePolicy,
-    ZlibDecoder, ZlibEncoder, ZstdDecoder, ZstdEncoder, DEFAULT_ENCODING_PREFERENCE,
-};
+#[cfg(all(feature = "deflate", feature = "brotli", feature = "zstd"))]
+use marbhttp_body::body::{Body, Full};
+#[cfg(feature = "deflate")]
+use marbhttp_body::body::{BodyFrame, IterBody, WithTrailers};
+use marbhttp_body::codec::{is_compressible_content_type, negotiate_transcoding, AcceptEncoding, AllowedEncodings, CodecError, ContentEncoding, TranscodeAction, TranscodePolicy, DEFAULT_ENCODING_PREFERENCE};
+#[cfg(feature = "brotli")]
+use marbhttp_body::codec::{BrotliDecoder, BrotliEncoder};
+#[cfg(feature = "deflate")]
+use marbhttp_body::codec::{CodecBody, GzipDecoder, GzipEncoder};
+#[cfg(any(feature = "brotli", feature = "zstd"))]
+use marbhttp_body::codec::{CompressionLevel, StreamCodec};
+#[cfg(all(feature = "deflate", feature = "brotli", feature = "zstd"))]
+use marbhttp_body::codec::{ContentEncodingDecoder, ContentEncodingEncoder, ContentTranscoder, DecompressionGuardConfig, DeflateDecoder, DeflateEncoder, TranscodeBody, TranscodeData, ZlibDecoder, ZlibEncoder};
+#[cfg(feature = "zstd")]
+use marbhttp_body::codec::{ZstdDecoder, ZstdEncoder};
 use marbhttp_body::{collect_multipart_bounded, MultipartConfig, MultipartDecoder, MultipartEncoder};
 
+#[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
 fn sample_html_payload(repeats: usize) -> Vec<u8> {
     let mut out = Vec::new();
     for i in 0..repeats {
@@ -21,6 +32,7 @@ fn sample_html_payload(repeats: usize) -> Vec<u8> {
     out
 }
 
+#[cfg(all(feature = "deflate", feature = "brotli", feature = "zstd"))]
 fn sample_json_payload(repeats: usize) -> Vec<u8> {
     let mut out = Vec::from(&b"{\"items\":["[..]);
     for i in 0..repeats {
@@ -38,6 +50,7 @@ fn sample_json_payload(repeats: usize) -> Vec<u8> {
     out
 }
 
+#[cfg(any(feature = "brotli", feature = "zstd"))]
 fn sample_low_lz_english_text() -> Vec<u8> {
     // Distinct English sentences with few 4-byte repeats to exercise Huffman literals + Brotli static dict.
     b"Modern hypertext transfer protocols carry structured documents, configuration manifests, telemetry streams, \
@@ -50,6 +63,7 @@ fn sample_low_lz_english_text() -> Vec<u8> {
         .to_vec()
 }
 
+#[cfg(all(feature = "deflate", feature = "brotli", feature = "zstd"))]
 #[test]
 fn compression_level_api_and_roundtrips_across_all_codecs() {
     assert_eq!(CompressionLevel::None.as_level(), 0);
@@ -97,6 +111,7 @@ fn compression_level_api_and_roundtrips_across_all_codecs() {
     }
 }
 
+#[cfg(feature = "zstd")]
 #[test]
 fn zstd_huffman_literals_and_adaptive_fse_improve_ratio_and_roundtrip() {
     let html = sample_html_payload(80);
@@ -127,6 +142,7 @@ fn zstd_huffman_literals_and_adaptive_fse_improve_ratio_and_roundtrip() {
     assert_eq!(w1, w2);
 }
 
+#[cfg(feature = "brotli")]
 #[test]
 fn brotli_repeat_distance_static_dict_and_context_model_improve_ratio_and_roundtrip() {
     let html = sample_html_payload(80);
@@ -220,6 +236,7 @@ fn accept_encoding_parsing_and_negotiate_transcoding() {
     assert!(dec.headers.weaken_etag);
 }
 
+#[cfg(all(feature = "deflate", feature = "brotli", feature = "zstd"))]
 #[test]
 fn content_transcoder_and_transcode_body_streaming_roundtrips() {
     let payload = sample_json_payload(60);
@@ -289,6 +306,7 @@ fn content_transcoder_and_transcode_body_streaming_roundtrips() {
     assert_eq!(err, CodecError::DecompressedTooLarge);
 }
 
+#[cfg(feature = "deflate")]
 #[test]
 fn codec_body_next_frame_into_reuses_caller_buffer_without_reallocation() {
     let payload = sample_html_payload(100);
@@ -344,6 +362,7 @@ fn multipart_utf8_filename_single_pass_with_and_without_extra_headers() {
     assert!(wire.windows(18).any(|w| w == b"filename*=UTF-8''r"));
 }
 
+#[cfg(all(feature = "deflate", feature = "brotli", feature = "zstd"))]
 #[test]
 fn brotli_default_level_static_dict_and_transcoder_pipeline() {
     use alloc::vec;
@@ -391,6 +410,7 @@ fn brotli_default_level_static_dict_and_transcoder_pipeline() {
     }
 }
 
+#[cfg(all(feature = "deflate", feature = "brotli", feature = "zstd"))]
 #[test]
 fn codec_oneshot_streaming_parity_and_rodata_boundaries() {
     use alloc::vec;
@@ -424,4 +444,96 @@ fn codec_oneshot_streaming_parity_and_rodata_boundaries() {
     let br = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html><body>The quick brown fox jumps over the lazy dog. \x80\xfe\xff\x01\x7f</body></html>".repeat(8);
     check_parity(BrotliEncoder::with_level(CompressionLevel::Default), BrotliDecoder::new(), BrotliDecoder::new(), &br);
     check_parity(ZstdEncoder::new().with_checksum(true), ZstdDecoder::new(), ZstdDecoder::new(), &vec![b'Z'; 4096]);
+}
+
+#[test]
+fn transcode_dict_negotiation_restricted_allowed_client_and_passthrough_origin_allowlist() {
+    use marbhttp_body::codec::{negotiate_transcoding_headers, negotiate_transcoding_request, TranscodeRequest};
+    use marbhttp_header_secure::{HeaderMap, KnownHeader};
+
+    // 1. Dictionary negotiation with restricted allowed_client must not spuriously return UnsupportedEncoding
+    //    because HsEnc::Dcb placeholders were left in the preference array.
+    let gzip_only_client = TranscodePolicy::new().with_allow_dictionary_transcode(true).with_allowed_client(AllowedEncodings::none().with_gzip(true).with_identity(true));
+    let mut req = TranscodeRequest::new();
+    req.accept_encoding = Some(b"dcb, gzip");
+    req.available_dictionary = Some(b":AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=:");
+    req.content_type = Some(b"text/html");
+    req.content_length = Some(2048);
+    let decision = negotiate_transcoding_request(&req, &gzip_only_client).unwrap();
+    assert_eq!(decision.plan.action, TranscodeAction::Encode(ContentEncoding::Gzip));
+
+    // Also via negotiate_transcoding_headers with Available-Dictionary and restricted allowed_client.
+    let mut req_hdrs = HeaderMap::new();
+    req_hdrs.insert(KnownHeader::AcceptEncoding, b"dcz, br").unwrap();
+    req_hdrs.insert(b"Available-Dictionary".as_slice(), b":AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=:").unwrap();
+    let mut resp_hdrs = HeaderMap::new();
+    resp_hdrs.insert(KnownHeader::ContentType, b"application/json").unwrap();
+    resp_hdrs.insert(KnownHeader::ContentLength, b"2048").unwrap();
+    let br_only_client = TranscodePolicy::new().with_allow_dictionary_transcode(true).with_allowed_client(AllowedEncodings::none().with_br(true).with_identity(true));
+    let decision_hdr = negotiate_transcoding_headers(Some(200), Some(&req_hdrs), &resp_hdrs, &br_only_client).unwrap();
+    assert_eq!(decision_hdr.plan.action, TranscodeAction::Encode(ContentEncoding::Br));
+
+    // 2. PassThrough paths must enforce policy.allowed_origin across all three negotiation entry points.
+    let no_gzip_origin = TranscodePolicy::new().with_allowed_origin(AllowedEncodings::all().with_gzip(false));
+    assert_eq!(negotiate_transcoding(ContentEncoding::Gzip, Some(b"gzip"), Some(b"text/plain"), Some(2048), &no_gzip_origin), Err(CodecError::UnsupportedEncoding));
+    let mut req_gz_origin = TranscodeRequest::new();
+    req_gz_origin.content_encoding = Some(b"gzip");
+    req_gz_origin.accept_encoding = Some(b"gzip");
+    req_gz_origin.content_type = Some(b"text/plain");
+    req_gz_origin.content_length = Some(2048);
+    assert_eq!(negotiate_transcoding_request(&req_gz_origin, &no_gzip_origin), Err(CodecError::UnsupportedEncoding));
+
+    let mut req_gz = HeaderMap::new();
+    req_gz.insert(KnownHeader::AcceptEncoding, b"gzip").unwrap();
+    let mut resp_gz = HeaderMap::new();
+    resp_gz.insert(KnownHeader::ContentEncoding, b"gzip").unwrap();
+    resp_gz.insert(KnownHeader::ContentType, b"text/plain").unwrap();
+    resp_gz.insert(KnownHeader::ContentLength, b"2048").unwrap();
+    assert_eq!(negotiate_transcoding_headers(Some(200), Some(&req_gz), &resp_gz, &no_gzip_origin), Err(CodecError::UnsupportedEncoding));
+
+    // PassThrough also rejects disallowed identity origin and disallowed client encoding.
+    let no_id_origin = TranscodePolicy::new().with_allowed_origin(AllowedEncodings::all().with_identity(false));
+    assert_eq!(negotiate_transcoding(ContentEncoding::Identity, Some(b"identity"), Some(b"text/plain"), Some(2048), &no_id_origin), Err(CodecError::UnsupportedEncoding));
+    let no_gz_client = TranscodePolicy::new().with_allowed_client(AllowedEncodings::all().with_gzip(false));
+    assert_eq!(negotiate_transcoding(ContentEncoding::Gzip, Some(b"gzip"), Some(b"image/png"), Some(2048), &no_gz_client).unwrap().action, TranscodeAction::Decode(ContentEncoding::Gzip));
+    let no_gz_or_id_client = TranscodePolicy::new().with_allowed_client(AllowedEncodings::all().with_gzip(false).with_identity(false));
+    assert_eq!(negotiate_transcoding(ContentEncoding::Gzip, Some(b"gzip"), Some(b"image/png"), Some(2048), &no_gz_or_id_client), Err(CodecError::UnsupportedEncoding));
+
+    // Allowed PassThrough continues to succeed.
+    let ok_pt = negotiate_transcoding(ContentEncoding::Gzip, Some(b"gzip"), Some(b"text/plain"), Some(2048), &TranscodePolicy::new()).unwrap();
+    assert_eq!(ok_pt.action, TranscodeAction::PassThrough(ContentEncoding::Gzip));
+}
+
+#[test]
+fn single_codec_feature_gating_encoder_decoder_coverage() {
+    use marbhttp_body::codec::{ContentEncodingDecoder, ContentEncodingEncoder, StreamCodec};
+
+    let payload = b"single-codec feature gate roundtrip payload 0123456789".repeat(8);
+    let cases: &[(ContentEncoding, &[u8], bool)] = &[
+        (ContentEncoding::Identity, b"identity", true),
+        (ContentEncoding::Gzip, b"gzip", cfg!(feature = "deflate")),
+        (ContentEncoding::Deflate, b"deflate", cfg!(feature = "deflate")),
+        (ContentEncoding::Br, b"br", cfg!(feature = "brotli")),
+        (ContentEncoding::Zstd, b"zstd", cfg!(feature = "zstd")),
+    ];
+
+    for &(enc_kind, hdr, enabled) in cases {
+        let mut enc = ContentEncodingEncoder::new(enc_kind);
+        assert_eq!(enc.encoding(), enc_kind);
+        let mut wire = alloc::vec![0u8; payload.len() + 512];
+        if enabled {
+            let ep = enc.process(&payload, &mut wire, true).unwrap();
+            assert!(ep.finished);
+            wire.truncate(ep.produced);
+            let mut dec = ContentEncodingDecoder::from_header(hdr).unwrap();
+            let mut out = alloc::vec![0u8; payload.len() + 64];
+            let dp = dec.process(&wire, &mut out, true).unwrap();
+            assert!(dp.finished && &out[..dp.produced] == payload.as_slice());
+        } else {
+            assert_eq!(enc.process(&payload, &mut wire, true), Err(CodecError::UnsupportedEncoding));
+            let mut dec = ContentEncodingDecoder::from_header(hdr).unwrap();
+            let mut out = alloc::vec![0u8; 64];
+            assert_eq!(dec.process(&payload, &mut out, true), Err(CodecError::UnsupportedEncoding));
+        }
+    }
 }

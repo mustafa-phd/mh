@@ -525,8 +525,8 @@ impl<C: StreamCodec> StreamCodec for BoundedDecoder<C> {
     }
 }
 pub(crate) use marbhttp_header_secure::Aligned64;
-static CRC32_TABLES: Aligned64<[[u32; 256]; 16]> = {
-    let mut tables = [[0u32; 256]; 16];
+static CRC32_TABLES: Aligned64<[[u32; 256]; 8]> = {
+    let mut tables = [[0u32; 256]; 8];
     let mut i = 0usize;
     while i < 256 {
         let mut c = i as u32;
@@ -539,7 +539,7 @@ static CRC32_TABLES: Aligned64<[[u32; 256]; 16]> = {
         i += 1;
     }
     let mut t = 1usize;
-    while t < 16 {
+    while t < 8 {
         let mut j = 0usize;
         while j < 256 {
             let prev = tables[t - 1][j];
@@ -622,47 +622,33 @@ fn crc32_step8(c: u32, ch: [u8; 8]) -> u32 {
         ^ ((t[3][(hi & 0xFF) as usize] ^ t[2][((hi >> 8) & 0xFF) as usize]) ^ (t[1][((hi >> 16) & 0xFF) as usize] ^ t[0][(hi >> 24) as usize]))
 }
 #[inline(always)]
-fn crc32_step16(c: u32, ch: &[u8; 16]) -> u32 {
-    let t = &CRC32_TABLES.0;
-    let w0 = (u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]) ^ c).to_le_bytes();
-    let a = (t[15][usize::from(w0[0])] ^ t[14][usize::from(w0[1])]) ^ (t[13][usize::from(w0[2])] ^ t[12][usize::from(w0[3])]);
-    let b = (t[11][usize::from(ch[4])] ^ t[10][usize::from(ch[5])]) ^ (t[9][usize::from(ch[6])] ^ t[8][usize::from(ch[7])]);
-    let d = (t[7][usize::from(ch[8])] ^ t[6][usize::from(ch[9])]) ^ (t[5][usize::from(ch[10])] ^ t[4][usize::from(ch[11])]);
-    let e = (t[3][usize::from(ch[12])] ^ t[2][usize::from(ch[13])]) ^ (t[1][usize::from(ch[14])] ^ t[0][usize::from(ch[15])]);
-    (a ^ b) ^ (d ^ e)
-}
-#[inline(always)]
 fn crc32_4lane_block<'a, const BLK: usize, const LANE: usize>(mut c: u32, data: &'a [u8], lut: &[[u32; 16]; 8]) -> (u32, &'a [u8]) {
     let (blocks, rem) = data.as_chunks::<BLK>();
     for blk in blocks {
         let (lanes, _) = blk.as_chunks::<LANE>();
         let [l0, l1, l2, l3] = lanes else { continue };
-        let (s0, _) = l0.as_chunks::<16>();
-        let (s1, _) = l1.as_chunks::<16>();
-        let (s2, _) = l2.as_chunks::<16>();
-        let (s3, _) = l3.as_chunks::<16>();
+        let (s0, _) = l0.as_chunks::<8>();
+        let (s1, _) = l1.as_chunks::<8>();
+        let (s2, _) = l2.as_chunks::<8>();
+        let (s3, _) = l3.as_chunks::<8>();
         let (mut c0, mut c1, mut c2, mut c3) = (c, 0u32, 0u32, 0u32);
-        for ((a, b), (d, e)) in s0.iter().zip(s1).zip(s2.iter().zip(s3)) {
-            c0 = crc32_step16(c0, a);
-            c1 = crc32_step16(c1, b);
-            c2 = crc32_step16(c2, d);
-            c3 = crc32_step16(c3, e);
+        for ((&a, &b), (&d, &e)) in s0.iter().zip(s1).zip(s2.iter().zip(s3)) {
+            c0 = crc32_step8(c0, a);
+            c1 = crc32_step8(c1, b);
+            c2 = crc32_step8(c2, d);
+            c3 = crc32_step8(c3, e);
         }
         c = crc32_fold_lut(crc32_fold_lut(crc32_fold_lut(c0, lut) ^ c1, lut) ^ c2, lut) ^ c3;
     }
     (c, rem)
 }
-/// Updates a running ISO 3309 / RFC 1952 IEEE CRC-32 checksum (pass `0` initially) using 4-way parallel slicing-by-16 lookup with O(1) GF(2) folding.
+/// Updates a running ISO 3309 / RFC 1952 IEEE CRC-32 checksum (pass `0` initially) using 4-way parallel 8 KiB slicing-by-8 lookup with O(1) GF(2) folding.
 #[inline]
 pub fn crc32_update(crc: u32, data: &[u8]) -> u32 {
     let (c, rem) = crc32_4lane_block::<4096, 1024>(!crc, data, &CRC32_COMBINE_1024_NIB.0);
     let (c, rem) = crc32_4lane_block::<1024, 256>(c, rem, &CRC32_COMBINE_256_NIB.0);
     let (mut c, rem) = crc32_4lane_block::<256, 64>(c, rem, &CRC32_COMBINE_64_NIB.0);
-    let (chunks16, rem8) = rem.as_chunks::<16>();
-    for ch in chunks16 {
-        c = crc32_step16(c, ch);
-    }
-    let (chunks8, rem4) = rem8.as_chunks::<8>();
+    let (chunks8, rem4) = rem.as_chunks::<8>();
     for &ch in chunks8 {
         c = crc32_step8(c, ch);
     }
@@ -884,6 +870,8 @@ impl GzipHeader {
 /// Builder for constructing RFC 1952 [`GzipHeader`] metadata.
 ///
 /// ```rust
+/// # #[cfg(feature = "deflate")]
+/// # {
 /// use marbhttp_body::codec::{CompressionLevel, GzipDecoder, GzipEncoder, GzipHeaderBuilder, StreamCodec};
 ///
 /// let hdr = GzipHeaderBuilder::new().mtime(1_700_000_000).filename(b"report.txt").fhcrc(true).build();
@@ -896,6 +884,7 @@ impl GzipHeader {
 /// let d = dec.process(&wire[..e.produced], &mut out, true).unwrap();
 /// assert_eq!(&out[..d.produced], b"hello gzip");
 /// assert_eq!(dec.header().and_then(|h| h.filename.as_deref()), Some(b"report.txt".as_slice()));
+/// # }
 /// ```
 #[cfg(feature = "alloc")]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1918,33 +1907,9 @@ impl RingWindow {
         }
     }
 }
-/// Scratch-backed Moffat-Katajainen length-limited Huffman code-length (and optional canonical code) builder (`N <= 1024`, `max_bits <= 15`).
 #[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
 #[inline(never)]
-fn build_huff_lengths_opt_codes(freqs: &[u32], max_bits: u8, lens: &mut [u8], codes: Option<&mut [u16]>, a: &mut [u32], sym_ids: &mut [u16]) {
-    let mut limit = freqs.len().min(lens.len()).min(a.len()).min(sym_ids.len());
-    if let Some(ref c) = codes {
-        limit = limit.min(c.len());
-    }
-    lens[..limit].fill(0);
-    let mut n = 0usize;
-    for (s, &f) in freqs[..limit].iter().enumerate() {
-        if f > 0 {
-            a[n] = (f.min((1 << 22) - 1) << 10) | (s as u32);
-            n += 1;
-        }
-    }
-    if n == 0 {
-        return;
-    }
-    if n == 1 {
-        let s = (a[0] & 0x3FF) as usize;
-        lens[s] = 1;
-        if let Some(c) = codes {
-            c[s] = 0;
-        }
-        return;
-    }
+fn build_huff_core(n: usize, max_bits: u8, lens: &mut [u8], a: &mut [u32], sym_ids: &mut [u16]) -> [u16; 16] {
     if n <= 48 {
         for i in 1..n {
             let key = a[i];
@@ -2046,7 +2011,38 @@ fn build_huff_lengths_opt_codes(freqs: &[u32], max_bits: u8, lens: &mut [u8], co
             lens[sym_ids[sym_idx] as usize] = d as u8;
         }
     }
+    bl_count
+}
+/// Scratch-backed Moffat-Katajainen length-limited Huffman code-length (and optional canonical code) builder (`N <= 1024`, `max_bits <= 15`).
+#[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
+#[inline(never)]
+fn build_huff_lengths_opt_codes(freqs: &[u32], max_bits: u8, lens: &mut [u8], codes: Option<&mut [u16]>, a: &mut [u32], sym_ids: &mut [u16]) {
+    let mut limit = freqs.len().min(lens.len()).min(a.len()).min(sym_ids.len());
+    if let Some(ref c) = codes {
+        limit = limit.min(c.len());
+    }
+    lens[..limit].fill(0);
+    let mut n = 0usize;
+    for (s, &f) in freqs[..limit].iter().enumerate() {
+        if f > 0 {
+            a[n] = (f.min((1 << 22) - 1) << 10) | (s as u32);
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        let s = (a[0] & 0x3FF) as usize;
+        lens[s] = 1;
+        if let Some(c) = codes {
+            c[s] = 0;
+        }
+        return;
+    }
+    let bl_count = build_huff_core(n, max_bits, lens, a, sym_ids);
     if let Some(codes) = codes {
+        let mb = usize::from(max_bits);
         let mut next_code = [0u16; 16];
         let mut code = 0u16;
         for b in 1..=mb {
@@ -2060,6 +2056,52 @@ fn build_huff_lengths_opt_codes(freqs: &[u32], max_bits: u8, lens: &mut [u8], co
                 codes[s] = bit_rev_u16(c, l);
             }
         }
+    }
+}
+/// Sparse Moffat-Katajainen Huffman code-length + canonical code builder operating only on pre-collected `active` symbol indices (caller guarantees `lens` is pre-zeroed).
+#[cfg(feature = "brotli")]
+#[inline(never)]
+fn build_huff_lengths_from_active(active: &mut [u16], freqs: &[u32], max_bits: u8, lens: &mut [u8], codes: &mut [u16], a: &mut [u32], sym_ids: &mut [u16]) {
+    let n = active.len();
+    if n <= 1 {
+        if n == 1 {
+            let s = usize::from(active[0]);
+            lens[s] = 1;
+            codes[s] = 0;
+        }
+        return;
+    }
+    if n <= 32 {
+        for i in 1..n {
+            let key = active[i];
+            let mut j = i;
+            while j > 0 && active[j - 1] > key {
+                active[j] = active[j - 1];
+                j -= 1;
+            }
+            active[j] = key;
+        }
+    } else {
+        active.sort_unstable();
+    }
+    for (i, &sym) in active.iter().enumerate() {
+        let s = usize::from(sym);
+        a[i] = (freqs[s].min((1 << 22) - 1) << 10) | u32::from(sym);
+    }
+    let bl_count = build_huff_core(n, max_bits, lens, a, sym_ids);
+    let mb = usize::from(max_bits);
+    let mut next_code = [0u16; 16];
+    let mut code = 0u16;
+    for b in 1..=mb {
+        code = code.wrapping_add(bl_count[b - 1]) << 1;
+        next_code[b] = code;
+    }
+    for &sym in active.iter() {
+        let s = usize::from(sym);
+        let l = lens[s];
+        let c = next_code[usize::from(l)];
+        next_code[usize::from(l)] = c + 1;
+        codes[s] = bit_rev_u16(c, l);
     }
 }
 /// Scratch-backed Moffat-Katajainen length-limited Huffman code-length builder (`N <= 1024`, `max_bits <= 15`).
@@ -4700,7 +4742,6 @@ mod deflate_enc {
         StreamCodec, CL_ORDER, DIST_BASE, DIST_EXTRA, LEN_BASE, LEN_EXTRA,
     };
     use alloc::boxed::Box;
-    use alloc::vec;
     use alloc::vec::Vec;
     const WIN_SIZE: usize = 32768;
     const WIN_MASK: usize = WIN_SIZE - 1;
@@ -4964,6 +5005,7 @@ mod deflate_enc {
         done: bool,
         hash_dirty: bool,
         freqs_dirty: bool,
+        staging: bool,
     }
     impl DeflateEncoder {
         /// Creates a new streaming raw DEFLATE encoder using [`CompressionLevel::Default`].
@@ -4991,12 +5033,13 @@ mod deflate_enc {
         }
         #[inline]
         fn ensure_lz77_tables(&mut self, est_out: usize) {
-            let init = self.win.is_empty();
+            let init = self.win.len() < WIN_BUF_LEN;
             if init {
-                self.win = vec![0u8; WIN_BUF_LEN];
+                self.win.resize(WIN_BUF_LEN, 0);
                 let _ = super::ensure_boxed(&mut self.freqs, BlockFreqsBuf::new);
                 self.out_buf.reserve(est_out.clamp(256, 8192));
             }
+            self.staging = false;
             if self.tokens.len() < TOK_CAP {
                 self.tokens.resize(TOK_CAP, 0);
             }
@@ -5317,11 +5360,17 @@ mod deflate_enc {
                     tables_ready = true;
                 }
                 let tokens = &mut self.tokens[..tok_cap];
-                let freqs = super::ensure_boxed(&mut self.freqs, BlockFreqsBuf::new);
-                if self.freqs_dirty {
-                    freqs.reset();
-                }
-                self.freqs_dirty = true;
+                let mut stack_freqs = if self.freqs.is_none() { Some(BlockFreqsBuf::new()) } else { None };
+                let freqs: &mut BlockFreqsBuf = if let Some(ref mut sf) = stack_freqs {
+                    sf
+                } else {
+                    let f = super::ensure_boxed(&mut self.freqs, BlockFreqsBuf::new);
+                    if self.freqs_dirty {
+                        f.reset();
+                    }
+                    self.freqs_dirty = true;
+                    f
+                };
                 let tok_len;
                 (pos, tok_len) = Self::lz77_scan_dispatch((is_fast, use_hash4), input, (pos, end, 1, raw_limit, scan_base), &mut self.hc, (tokens, 0), freqs, (params, &mut misses));
                 let is_final = pos == end;
@@ -5466,7 +5515,50 @@ mod deflate_enc {
             if self.level.is_none() {
                 return Ok(self.process_stored_only(input, output, out_pos, is_eof));
             }
-            if self.end == 0 && self.pos == 0 && is_eof && input.len() < MIN_MATCH {
+            const SMALL_STAGE_CAP: usize = 16_384;
+            if self.pos == 0 && self.level.as_level() < 6 && self.hc.is_empty() && (self.staging || self.win.is_empty()) {
+                if !is_eof {
+                    if self.end.saturating_add(input.len()) <= SMALL_STAGE_CAP {
+                        self.win.extend_from_slice(input);
+                        self.end = self.win.len();
+                        self.staging = true;
+                        return Ok(CodecProgress { consumed: input.len(), produced: out_pos, finished: false });
+                    }
+                } else if self.staging {
+                    let total_len = self.end.saturating_add(input.len());
+                    if total_len < MIN_MATCH {
+                        put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, 0b011, 3);
+                        for &b in &self.win[..self.end] {
+                            let s = usize::from(b);
+                            put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, u32::from(FIXED_LITLEN.0 .0[s]), FIXED_LITLEN.0 .1[s]);
+                        }
+                        for &b in input {
+                            let s = usize::from(b);
+                            put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, u32::from(FIXED_LITLEN.0 .0[s]), FIXED_LITLEN.0 .1[s]);
+                        }
+                        put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, u32::from(FIXED_LITLEN.0 .0[256]), FIXED_LITLEN.0 .1[256]);
+                        self.flush_bits();
+                        self.win.clear();
+                        (self.end, self.staging, self.finished_encoding) = (0, false, true);
+                        return Ok(self.finish_drain(output, out_pos, input.len()));
+                    }
+                    if total_len <= 65_536 || output.len() >= total_len / 2 {
+                        if !input.is_empty() {
+                            self.win.extend_from_slice(input);
+                        }
+                        let staged = core::mem::take(&mut self.win);
+                        (self.end, self.staging) = (0, false);
+                        let written = self.encode_oneshot(&staged, &mut output[out_pos..]);
+                        out_pos += written;
+                        let finished = self.finished_encoding && self.out_pos == self.out_buf.len();
+                        if finished {
+                            self.done = true;
+                        }
+                        return Ok(CodecProgress { consumed: input.len(), produced: out_pos, finished });
+                    }
+                }
+            }
+            if !self.staging && self.end == 0 && self.pos == 0 && is_eof && input.len() < MIN_MATCH {
                 put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, 0b011, 3);
                 for &b in input {
                     let s = usize::from(b);
@@ -5477,7 +5569,7 @@ mod deflate_enc {
                 self.finished_encoding = true;
                 return Ok(self.finish_drain(output, out_pos, input.len()));
             }
-            if self.level.as_level() < 6 && self.end == 0 && self.pos == 0 && is_eof && input.len() <= (u32::MAX as usize) - 1024 && (input.len() <= 65_536 || output.len() >= input.len() / 2) {
+            if !self.staging && self.level.as_level() < 6 && self.end == 0 && self.pos == 0 && is_eof && input.len() <= (u32::MAX as usize) - 1024 && (input.len() <= 65_536 || output.len() >= input.len() / 2) {
                 let written = self.encode_oneshot(input, &mut output[out_pos..]);
                 out_pos += written;
                 let finished = self.finished_encoding && self.out_pos == self.out_buf.len();
@@ -5515,6 +5607,9 @@ mod deflate_enc {
                     if self.level.is_none() {
                         self.emit_stored_block(false);
                     } else {
+                        if self.staging {
+                            self.ensure_lz77_tables(self.end / 2 + 1024);
+                        }
                         if self.pos < self.end {
                             self.encode_lz77(false, true, usize::MAX);
                         }
@@ -5539,9 +5634,10 @@ mod deflate_enc {
             self.done
         }
         fn reset(&mut self) {
-            if self.level.is_none() {
+            if self.level.is_none() || self.staging {
                 self.win.clear();
                 self.win_base = 1;
+                self.staging = false;
             } else if !self.hc.is_empty() && self.end > 0 {
                 let advance = (self.end as u32).saturating_add(1);
                 if let Some(next) = self.win_base.checked_add(advance)
@@ -6035,6 +6131,23 @@ mod std_io {
             }
         }
         fn drain_loop(&mut self, stall_kind: ErrorKind, mut step: impl FnMut(&mut C, &mut [u8]) -> Result<CodecProgress, CodecError>) -> io::Result<()> {
+            if BUF <= 8192 && self.out.is_empty() {
+                let cap = BUF.clamp(64, 4096);
+                let mut stack_out = [0u8; 4096];
+                let out_slice = &mut stack_out[..cap];
+                loop {
+                    let p = step(&mut self.codec, out_slice).map_err(invalid_data)?;
+                    if p.produced > 0 {
+                        self.writer.write_all(&out_slice[..p.produced])?;
+                    }
+                    if p.finished {
+                        return Ok(());
+                    }
+                    if p.produced == 0 {
+                        return Err(io::Error::new(stall_kind, CodecError::UnexpectedEof));
+                    }
+                }
+            }
             self.ensure_out();
             loop {
                 let p = step(&mut self.codec, &mut self.out).map_err(invalid_data)?;
@@ -6060,6 +6173,23 @@ mod std_io {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             if buf.is_empty() {
                 return Ok(0);
+            }
+            if BUF <= 8192 && self.out.is_empty() {
+                let cap = BUF.clamp(64, 4096);
+                let mut stack_out = [0u8; 4096];
+                let out_slice = &mut stack_out[..cap];
+                loop {
+                    let p = self.codec.process(buf, out_slice, false).map_err(invalid_data)?;
+                    if p.produced > 0 {
+                        self.writer.write_all(&out_slice[..p.produced])?;
+                    }
+                    if p.consumed > 0 {
+                        return Ok(p.consumed);
+                    }
+                    if p.produced == 0 {
+                        return Err(io::Error::new(ErrorKind::WriteZero, CodecError::AlreadyFinished));
+                    }
+                }
             }
             self.ensure_out();
             loop {

@@ -1,8 +1,13 @@
+#[cfg(feature = "std")]
 use crate::common::codec::run_codec_chunked;
+#[cfg(feature = "std")]
 use marbhttp_body_secure::body::{Body, BodyFrame, Full};
+#[cfg(feature = "std")]
 use marbhttp_body_secure::codec::{CodecError, CompressionLevel, ContentEncoding, GzipEncoder, ZstdDecoder};
+#[cfg(feature = "std")]
 use marbhttp_body_secure::{AllowedEncodings, SecureDecompressionConfig, SecureTranscodeConfig, TranscodeAction, TranscodeData};
 
+#[cfg(feature = "std")]
 #[test]
 fn secure_transcode_enforces_allowlist_and_bomb_limits() {
     let plain = b"{\"message\":\"secure transcoding pipeline test\",\"items\":[1,2,3,4,5,6,7,8,9,10]}".repeat(25);

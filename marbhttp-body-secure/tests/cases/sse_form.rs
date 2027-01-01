@@ -205,3 +205,93 @@ fn std_secure_sse_and_form_readers_enforce_policies() {
     assert_eq!(fr.collect_all(1024).unwrap(), vec![(b"a".to_vec(), b"1".to_vec()), (b"b".to_vec(), b"hello world".to_vec())]);
     assert!(matches!(SecureFormReader::<_>::new(Cursor::new(b"a=%FF".as_slice()), SecureFormDecoder::new(SecureFormConfig::new())).collect_all(1024), Err(FormReadError::Form(FormError::InvalidUtf8))));
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn std_secure_vectored_sse_multipart_and_coalesced_ndjson_writers() {
+    use marbhttp_body::ndjson::{NdjsonEncoder, NdjsonError, NdjsonWriteError, NdjsonWriter};
+    use marbhttp_body_secure::multipart::{SecureMultipartConfig, SecureMultipartEncoder, SecureMultipartWriter};
+    use marbhttp_body_secure::sse::SecureSseWriter;
+    use std::io::{self, IoSlice, Write};
+
+    #[derive(Default)]
+    struct CountingVectoredWriter {
+        buf: Vec<u8>,
+        write_calls: usize,
+        vectored_calls: usize,
+        total_slices: usize,
+    }
+    impl Write for CountingVectoredWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.write_calls += 1;
+            self.buf.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+            self.vectored_calls += 1;
+            self.total_slices += bufs.len();
+            let mut n = 0;
+            for b in bufs {
+                self.buf.extend_from_slice(b);
+                n += b.len();
+            }
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // 1. SecureSseWriter uses vectored I/O directly without flattening through write()
+    let mut sse_w = SecureSseWriter::new(CountingVectoredWriter::default(), SecureSseEncoder::new(SecureSseConfig::new()));
+    sse_w.encode_event(&SseEvent::new(b"hello\nworld").with_event(b"msg").with_id(b"7").with_retry(250)).unwrap();
+    sse_w.comment(b"ping").unwrap();
+    sse_w.data(b"line").unwrap();
+    sse_w.retry(500).unwrap();
+    sse_w.keep_alive().unwrap();
+    let inner_sse = sse_w.into_inner();
+    assert!(inner_sse.vectored_calls >= 3, "expected vectored writes for multi-slice SSE frames, got {}", inner_sse.vectored_calls);
+    assert_eq!(inner_sse.write_calls, 2, "only single-slice retry and keep_alive should use write()");
+    assert_eq!(inner_sse.buf, b"event: msg\nid: 7\nretry: 250\ndata: hello\ndata: world\n\n: ping\ndata: line\nretry: 500\n:\n");
+
+    // 2. SecureMultipartWriter forwards write_body_with_prefix_vectored and write_body_vectored
+    let mp_enc = SecureMultipartEncoder::new(b"bnd123", SecureMultipartConfig::new()).unwrap();
+    let mut mp_w = SecureMultipartWriter::from_encoder(CountingVectoredWriter::default(), mp_enc);
+    let large_val = vec![b'x'; 512];
+    mp_w.write_form_field(b"field", &large_val).unwrap();
+    {
+        let mut part = mp_w.start_form_part(b"part2", None, None, []).unwrap();
+        let n = part.write_vectored(&[IoSlice::new(b"hello-"), IoSlice::new(b"vectored")]).unwrap();
+        assert_eq!(n, 14);
+    }
+    let inner_mp = mp_w.finish().unwrap();
+    assert!(inner_mp.vectored_calls >= 2, "SecureMultipartWriter should forward vectored writes, got {}", inner_mp.vectored_calls);
+    assert!(inner_mp.buf.starts_with(b"--bnd123\r\n"));
+    assert!(inner_mp.buf.windows(14).any(|w| w == b"hello-vectored"));
+    assert!(inner_mp.buf.ends_with(b"--bnd123--\r\n"));
+
+    // 3. NdjsonWriter::write_records_vectored coalesces multiple records into a single write_vectored call
+    let recs: Vec<&[u8]> = (0..10).map(|_| b"{\"ok\":true}".as_slice()).collect();
+    let mut nd_w = NdjsonWriter::new(CountingVectoredWriter::default(), NdjsonEncoder::ndjson());
+    let written = nd_w.write_records_vectored(&recs).unwrap();
+    assert_eq!(written, 10 * (b"{\"ok\":true}".len() + 1));
+    let inner_nd = nd_w.into_inner();
+    assert_eq!(inner_nd.vectored_calls, 1, "10 NDJSON records (20 slices) should coalesce into 1 write_vectored call");
+    assert_eq!(inner_nd.write_calls, 0);
+
+    // JsonSeq with 20 records (> 10 records per 32-slice batch: 3 slices/record -> 2 batches)
+    let seq_recs: Vec<&[u8]> = (0..20).map(|_| b"{\"k\":1}".as_slice()).collect();
+    let mut seq_w = NdjsonWriter::new(CountingVectoredWriter::default(), NdjsonEncoder::json_seq());
+    let seq_written = seq_w.write_records_vectored(&seq_recs).unwrap();
+    assert_eq!(seq_written, 20 * (b"{\"k\":1}".len() + 2));
+    let inner_seq = seq_w.into_inner();
+    assert_eq!(inner_seq.vectored_calls, 2, "20 JsonSeq records (60 slices) should coalesce into 2 write_vectored calls");
+    assert_eq!(inner_seq.buf[0], 0x1E);
+
+    // Mid-batch validation error preserves partial progress for valid prefix records
+    let mixed: &[&[u8]] = &[b"{\"a\":1}", b"{\"b\":2}", b"bad\nnewline", b"{\"c\":3}"];
+    let mut err_w = NdjsonWriter::new(CountingVectoredWriter::default(), NdjsonEncoder::ndjson());
+    assert!(matches!(err_w.write_records_vectored(mixed), Err(NdjsonWriteError::Ndjson(NdjsonError::InvalidRecord))));
+    assert_eq!(err_w.records_written(), 2);
+    assert_eq!(err_w.into_inner().buf, b"{\"a\":1}\n{\"b\":2}\n");
+}

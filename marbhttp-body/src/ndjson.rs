@@ -384,6 +384,16 @@ pub trait NdjsonStreamEncoder {
     fn write_record_vectored<W: std::io::Write>(&mut self, record: &[u8], writer: &mut W, scratch: &mut std::vec::Vec<u8>) -> Result<usize, NdjsonWriteError> {
         crate::io::run_vec_flush_sink(writer, scratch, |s| self.write_record(record, s))
     }
+    #[cfg(feature = "std")]
+    #[doc = "Validates and writes a slice of framed records directly to `writer`, coalescing [`std::io::IoSlice`] batches when supported."]
+    #[inline]
+    fn write_records_vectored<W: std::io::Write>(&mut self, records: &[&[u8]], writer: &mut W, scratch: &mut std::vec::Vec<u8>) -> Result<usize, NdjsonWriteError> {
+        let mut total = 0usize;
+        for &rec in records {
+            total += self.write_record_vectored(rec, writer, scratch)?;
+        }
+        Ok(total)
+    }
 }
 #[doc = "Zero-cost outbound policy trait parameterizing [`NdjsonEncoder`]."]
 pub trait NdjsonEncodePolicy: Copy {
@@ -518,12 +528,12 @@ impl<P: NdjsonEncodePolicy> NdjsonEncoder<P> {
         record.len().checked_add(1 + usize::from(is_seq)).ok_or(NE::SinkOverflow)
     }
     #[inline]
-    fn validate_outbound_checked(&self, record: &[u8], cfg: &NdjsonConfig) -> Result<(bool, usize), NE> {
+    fn validate_outbound_checked_at(record: &[u8], cfg: &NdjsonConfig, records_written: usize, wire_written: u64) -> Result<(bool, usize), NE> {
         let is_seq = matches!(cfg.format, NdjsonFormat::JsonSeq);
         bail_if!(record.len() > cfg.max_record_bytes, NE::RecordTooLarge);
-        bail_if!(self.records_written >= cfg.max_records, NE::TooManyRecords);
+        bail_if!(records_written >= cfg.max_records, NE::TooManyRecords);
         let total = record.len().checked_add(1 + usize::from(is_seq)).ok_or(NE::SinkOverflow)?;
-        bail_if!(self.wire_written.saturating_add(total as u64) > cfg.max_stream_bytes, NE::StreamTooLarge);
+        bail_if!(wire_written.saturating_add(total as u64) > cfg.max_stream_bytes, NE::StreamTooLarge);
         let (bad, non_ascii) = match (is_seq, cfg.require_utf8) {
             (true, true) => scan_outbound_fused::<true, true>(record),
             (true, false) => scan_outbound_fused::<true, false>(record),
@@ -533,6 +543,10 @@ impl<P: NdjsonEncodePolicy> NdjsonEncoder<P> {
         bail_if!(bad, NE::InvalidRecord);
         bail_if!(cfg.require_utf8 && non_ascii && core::str::from_utf8(record).is_err(), NE::InvalidUtf8);
         Ok((is_seq, total))
+    }
+    #[inline]
+    fn validate_outbound_checked(&self, record: &[u8], cfg: &NdjsonConfig) -> Result<(bool, usize), NE> {
+        Self::validate_outbound_checked_at(record, cfg, self.records_written, self.wire_written)
     }
     #[doc = "Atomically writes one framed record into `out`, enforcing any configured policy limits and rejecting embedded CR, LF, or (for JSON-seq) RS (`0x1E`) bytes."]
     #[inline]
@@ -590,6 +604,57 @@ impl<P: NdjsonEncodePolicy> NdjsonStreamEncoder for NdjsonEncoder<P> {
         }
         (self.records_written, self.wire_written) = (self.records_written + 1, self.wire_written.saturating_add(total as u64));
         Ok(total)
+    }
+    #[cfg(feature = "std")]
+    #[inline]
+    fn write_records_vectored<W: std::io::Write>(&mut self, records: &[&[u8]], writer: &mut W, _scratch: &mut std::vec::Vec<u8>) -> Result<usize, NdjsonWriteError> {
+        const RS_BYTE: [u8; 1] = [RS];
+        let limits = self.policy.limits();
+        let is_seq = matches!(self.policy.format(), NdjsonFormat::JsonSeq);
+        let slices_per_rec = if is_seq { 3usize } else { 2usize };
+        let (mut total_written, mut idx) = (0usize, 0usize);
+        while idx < records.len() {
+            let mut iov = [std::io::IoSlice::new(&[]); 32];
+            let (mut cnt, mut batch_recs, mut batch_bytes, mut batch_err) = (0usize, 0usize, 0usize, None);
+            while idx < records.len() && cnt + slices_per_rec <= iov.len() {
+                let rec = records[idx];
+                let res = match limits {
+                    Some(cfg) => Self::validate_outbound_checked_at(rec, &cfg, self.records_written + batch_recs, self.wire_written.saturating_add(batch_bytes as u64)).map(|(_, n)| n),
+                    None => Self::validate_outbound_unchecked(rec, is_seq),
+                };
+                match res {
+                    Ok(n) => {
+                        if is_seq {
+                            iov[cnt] = std::io::IoSlice::new(&RS_BYTE);
+                            iov[cnt + 1] = std::io::IoSlice::new(rec);
+                            iov[cnt + 2] = std::io::IoSlice::new(b"\n");
+                            cnt += 3;
+                        } else {
+                            iov[cnt] = std::io::IoSlice::new(rec);
+                            iov[cnt + 1] = std::io::IoSlice::new(b"\n");
+                            cnt += 2;
+                        }
+                        batch_recs += 1;
+                        batch_bytes += n;
+                        idx += 1;
+                    }
+                    Err(e) => {
+                        batch_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            if cnt > 0 {
+                crate::io::write_all_io_slices(writer, &iov[..cnt])?;
+                self.records_written += batch_recs;
+                self.wire_written = self.wire_written.saturating_add(batch_bytes as u64);
+                total_written += batch_bytes;
+            }
+            if let Some(e) = batch_err {
+                return Err(NdjsonWriteError::Ndjson(e));
+            }
+        }
+        Ok(total_written)
     }
 }
 define_io_codec_error!(#[doc = "Error returned by [`NdjsonReader`]."] NdjsonReadError, Ndjson(NE) => "NDJSON/JSON-seq framing or DoS-limit error from the decoder.");
@@ -711,14 +776,11 @@ impl<W: std::io::Write, E: NdjsonStreamEncoder> NdjsonWriter<W, E> {
         let (w, scratch) = self.io.parts_mut();
         self.encoder.write_record_vectored(record, w, scratch)
     }
-    #[doc = "Encodes and writes a slice of framed records to the underlying writer using zero-copy vectored [`std::io::IoSlice`] I/O, returning total wire bytes written."]
+    #[doc = "Encodes and writes a slice of framed records to the underlying writer using coalesced zero-copy vectored [`std::io::IoSlice`] I/O, returning total wire bytes written."]
     #[inline]
     pub fn write_records_vectored(&mut self, records: &[&[u8]]) -> Result<usize, NdjsonWriteError> {
-        let mut total = 0usize;
-        for &rec in records {
-            total += self.write_record(rec)?;
-        }
-        Ok(total)
+        let (w, scratch) = self.io.parts_mut();
+        self.encoder.write_records_vectored(records, w, scratch)
     }
     #[doc = "Flushes the underlying writer."]
     #[inline]

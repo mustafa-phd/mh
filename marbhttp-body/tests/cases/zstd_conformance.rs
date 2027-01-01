@@ -13,14 +13,18 @@ fn zstd_content_encoding_and_defaults_no_std() {
     }
 }
 
-#[cfg(feature = "alloc")]
+#[cfg(feature = "zstd")]
 mod alloc_zstd_tests {
     use alloc::vec;
     use alloc::vec::Vec;
 
+    #[cfg(feature = "deflate")]
     use marbhttp_body::body::Full;
-    use marbhttp_body::codec::{parse_content_encoding, BoundedDecoder, CodecBody, CodecError, ContentEncoding, ContentEncodingDecoder, DecompressionGuardConfig, GzipEncoder, StreamCodec, ZstdDecoder};
+    #[cfg(feature = "deflate")]
+    use marbhttp_body::codec::{parse_content_encoding, BoundedDecoder, CodecBody, ContentEncoding, ContentEncodingDecoder, DecompressionGuardConfig, GzipEncoder};
+    use marbhttp_body::codec::{CodecError, StreamCodec, ZstdDecoder};
 
+    #[cfg(feature = "deflate")]
     use crate::common::codec::drain_body_data;
     use crate::common::codec::{codec_all, run_codec_chunked};
 
@@ -590,6 +594,7 @@ mod alloc_zstd_tests {
         assert_eq!(codec_all(ZstdDecoder::new(), &bad_fcs), Err(CodecError::InvalidData));
     }
 
+    #[cfg(feature = "deflate")]
     #[test]
     fn decompression_bomb_and_stacked_content_encoding_body_and_reader() {
         // 512 KiB RLE bomb in ~35 bytes of zstd!
@@ -684,7 +689,7 @@ mod alloc_zstd_tests {
     }
 }
 
-#[cfg(feature = "alloc")]
+#[cfg(feature = "zstd")]
 #[test]
 fn zstd_oneshot_256k_ratio_and_multiblock_decode() {
     use alloc::vec;
