@@ -1,6 +1,6 @@
 # `marbhttp-body` — Technical Reference
 
-`marbhttp-body` is a pure-safe (`#![forbid(unsafe_code)]`), `#![no_std]`-capable HTTP/1.1 body framing, feature-gated streaming compression, structured payload, vectored I/O, and digest crate with zero external runtime dependencies beyond `marbhttp-header-secure` (`12` source modules + `brotli_dict.bin`, `32,813` LOC at `HEAD` `0bdc985`).
+`marbhttp-body` is a pure-safe (`#![forbid(unsafe_code)]`), `#![no_std]`-capable HTTP/1.1 body framing, feature-gated streaming compression, structured payload, vectored I/O, and digest crate with zero external runtime dependencies beyond `marbhttp-header-secure` (`12` source modules + `brotli_dict.bin`, `32,818` LOC at `HEAD` `72b1327a`).
 
 - **Crate root**: `marbhttp-body/src/lib.rs`
 - **Safety & Attributes**: `#![cfg_attr(not(feature = "std"), no_std)]`, `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`
@@ -17,7 +17,7 @@
 
 ## Part 1: Structure, Module Hierarchy & Cross-Crate Communication
 
-### Directory & File Tree (`12` source modules, `32,813` LOC at `HEAD` `0bdc985`)
+### Directory & File Tree (`12` source modules, `32,818` LOC at `HEAD` `72b1327a`)
 
 ```text
 marbhttp-body/
@@ -27,19 +27,19 @@ marbhttp-body/
 ├── src/
 │   ├── lib.rs          (4,886 lines) # Chunked (pull/buffered/in-place/split), CL, CloseDelimited, BodyDecoder,
 │   │                                 # ChunkedEncoder, BodyEncoder, VectoredChunk, encode mod, CollectedBody
-│   ├── body.rs         (1,540 lines) # Body trait, BodyFrame, Empty, Full, Limited, Either, WithTrailers, IterBody, PullByteSource
+│   ├── body.rs         (1,525 lines) # Body trait, BodyFrame, Empty, Full, Limited, Either, WithTrailers, IterBody, PullByteSource
 │   ├── codec.rs        (6,707 lines) # StreamCodec, DecompressionGuard, BoundedDecoder, CRC32/Adler32, feature-gated
 │   │                                 # Deflate/Zlib/Gzip + RFC 9842 dcb/dcz, CodecReader, lazy stack-staged CodecWriter
 │   ├── brotli.rs       (4,352 lines) # Feature `brotli`: RFC 7932 BrotliDecoder, BrotliEncoder, BrotliSharedDictionary
 │   ├── brotli_dict.bin               # Embedded RFC 7932 static dictionary (122,784 bytes)
 │   ├── zstd.rs         (3,859 lines) # Feature `zstd`: RFC 8878 ZstdDecoder, ZstdEncoder, ZstdDecoderDictionary/EncoderDictionary
-│   ├── multipart.rs    (4,643 lines) # Multipart streaming decoder/encoder (shared PullByteSource + vectored IoSlice writes), builders
+│   ├── multipart.rs    (4,644 lines) # Multipart streaming decoder/encoder (shared PullByteSource + vectored IoSlice writes), builders
 │   ├── form.rs         (1,063 lines) # application/x-www-form-urlencoded decoder/encoder, FormIter, FormWriter
 │   ├── sse.rs          (1,813 lines) # WHATWG Server-Sent Events SseDecoder/SseEncoder/SseEvent, vectored SseWriter, SseBody
 │   ├── ndjson.rs         (800 lines) # NDJSON & RFC 7464 json-seq decoder/encoder/reader, vectored NdjsonWriter
 │   ├── digest.rs         (680 lines) # RFC 9530 Digest negotiation + re-exports Sha256/Sha384/Sha512 from marbhttp-header-secure::sig_crypto
-│   ├── io.rs           (1,596 lines) # std::io BodyReader/BodyWriter (vectored I/O), BufferedReaderCore (PullByteSource)/WriterCore
-│   └── transcode.rs      (874 lines) # Streaming Content-Encoding negotiation, ContentTranscoder, TranscodeBody
+│   ├── io.rs           (1,588 lines) # std::io BodyReader/BodyWriter (vectored I/O), BufferedReaderCore (PullByteSource)/WriterCore
+│   └── transcode.rs      (901 lines) # Streaming Content-Encoding negotiation (zero-cost AcceptEncoding wrapper), ContentTranscoder, TranscodeBody
 └── tests/
     ├── integration.rs                # Consolidated integration test binary
     ├── common/ (4 files)             # mod.rs, codec.rs, drivers.rs, io.rs
@@ -82,9 +82,9 @@ marbhttp-header-secure (ByteSink, Span, KnownHeader, TrailerAllowlist, ResponseF
   - `ChunkedEncoder<P>` & `BodyEncoder<P>`: `ByteSink`-backed streaming encoders (`frame_chunk`, `frame_final_chunk`, `finish_with_trailers`, `chunk_encoded_len`, `outbound_request_framing`, `outbound_response_framing`).
   - `VectoredChunk<'a>` (`lib.rs:557`): Zero-copy scatter-gather framing (`prefix`, `payload`, `suffix`, `slices`, `io_slices`, `advance`, `frame_chunk_vectored`, `frame_final_chunk_vectored`) avoiding payload copies into a staging buffer.
 
-### 2. `src/body.rs` (1,540 lines) — Composable `Body` Trait, Combinators & `PullByteSource`
+### 2. `src/body.rs` (1,525 lines) — Composable `Body` Trait, Combinators & `PullByteSource`
 - **`BodyFrame<D, T>`** (`body.rs:23`) & **`Body` trait** (`body.rs:87`): Pull-based `no_std` body abstraction yielding `NextFrame<D, T, E>` (`BodyFrame::Data(D)` or `BodyFrame::Trailers(T)`).
-- **`PullByteSource` trait** (`body.rs:1312`): Shared pull-source abstraction implemented for both `BodyPullBuf<B>` (`body.rs:1511`) and `io::BufferedReaderCore<R, BUF>` (`io.rs:216`), eliminating duplicate `Body` vs `std::io::Read` refill/drain loops across `multipart.rs` and streaming decoders.
+- **`PullByteSource` trait** (`body.rs:1297`): Shared pull-source abstraction implemented for both `BodyPullBuf<B>` (`body.rs:1496`) and `io::BufferedReaderCore<R, BUF>` (`io.rs:216`), eliminating duplicate `Body` vs `std::io::Read` refill/drain loops across `multipart.rs` and streaming decoders.
 - **Combinators**: `Empty`, `Full`, `Limited<B>`, `Either<L, R>`, `MergeTrailers`, `WithTrailers<B, T>`, `WithDeferredTrailers`, `IterBody<I>`, `RangeBody`.
 
 ### 3. `src/codec.rs` (6,707 lines) — Feature-Gated Streaming/Oneshot Codecs, RFC 9842 `dcb`/`dcz` & Lazy `CodecWriter`
@@ -106,7 +106,7 @@ marbhttp-header-secure (ByteSink, Span, KnownHeader, TrailerAllowlist, ResponseF
 - **Wire Constants & Dictionaries**: `ZSTD_MAGIC` (`zstd.rs:6`), `ZstdDecoderDictionary` (`zstd.rs:1077`), and `ZstdEncoderDictionary` (`zstd.rs:2559`), supporting raw prefix and formatted dictionaries.
 - **Streaming & Oneshot Codec**: `ZstdDecoder` (`zstd.rs:1755`, enforces `max_window_bytes`) and `ZstdEncoder` (`zstd.rs:3550`, configurable `level`, `checksum`, `content_size`, `dictionary`), implementing `StreamCodec`.
 
-### 6. `src/multipart.rs` (4,643 lines) — RFC 7578 / RFC 2046 Multipart & Vectored I/O
+### 6. `src/multipart.rs` (4,644 lines) — RFC 7578 / RFC 2046 Multipart & Vectored I/O
 - **Boundary & Rules**: `MAX_BOUNDARY_LEN` (`multipart.rs:27`, `70`), `validate_boundary`, `FieldRule<'a>`, `MultipartFieldRules<'a>`, `MultipartConstraints` (`alloc`).
 - **Streaming Decoder, Single-Pass Encoder & Vectored `IoSlice` Writers**:
   - `MultipartDecoder<P>` (`multipart.rs:1066`), `MultipartEncoder<P>` (`multipart.rs:2149`), `MultipartBodyBuilder` (`multipart.rs:4228`).
@@ -128,17 +128,18 @@ marbhttp-header-secure (ByteSink, Span, KnownHeader, TrailerAllowlist, ResponseF
 - **Hashers (`digest.rs:26`)**: Re-exports `Sha256`, `Sha384`, and `Sha512` directly from `marbhttp_header_secure::sig_crypto`.
 - **RFC 9530 Helpers**: `DigestAlgorithm` (`digest.rs:35`), `DigestAlgorithms`, `DigestHeaderKind`, `negotiate_want_content_digest` (`digest.rs:213`), `negotiate_want_repr_digest`.
 
-### 11. `src/io.rs` (1,596 lines, `std`) — `std::io` Streaming & Vectored Adapters
+### 11. `src/io.rs` (1,588 lines, `std`) — `std::io` Streaming & Vectored Adapters
 - **Shared Core**: `BufferedReaderCore<R, const BUF: usize>` (`io.rs:167`, implements `PullByteSource` at `io.rs:216`), `BufferedWriterCore<W>`, `VecFlushSink<'a, W>`, `read_no_intr`.
 - **Adapters**: `BodyReader<R, P, const BUF: usize = 4096>` (`io.rs:461`), `BodyWriter<W, P>` (`io.rs:1051`, driven by `write_vectored_frame` at `io.rs:1156`).
 
-### 12. `src/transcode.rs` (874 lines) — Streaming `Content-Encoding` Negotiation & Transcoding
-- **Negotiation & Streaming Pipeline**: `negotiate_transcoding_request` (`transcode.rs:341`), `ContentTranscoder` (`transcode.rs:491`, implements `StreamCodec`, supports guarded decode for `marbhttp-body-secure`), and `TranscodeBody<B, C, OUT>` (`transcode.rs:739`, zero-copy pass-through when `plan.is_pass_through()`).
+### 12. `src/transcode.rs` (901 lines) — Streaming `Content-Encoding` Negotiation & Transcoding
+- **Zero-Cost `AcceptEncoding` Interop (`transcode.rs:41–119`)**: `#[repr(transparent)] pub struct AcceptEncoding(marbhttp_header_secure::transcode::AcceptEncoding)` (`transcode.rs:43`) exposes `from_inner` (`transcode.rs:49`), `as_inner` (`transcode.rs:54`), `into_inner` (`transcode.rs:59`), and bidirectional `From` impls (`transcode.rs:108–119`) so parsed `marbhttp-header-secure::transcode::AcceptEncoding` values flow directly into body transcoding with zero re-parsing.
+- **Negotiation & Streaming Pipeline**: `negotiate_transcoding_request` (`transcode.rs:368`), `ContentTranscoder` (`transcode.rs:518`, implements `StreamCodec`, supports guarded decode for `marbhttp-body-secure`), and `TranscodeBody<B, C, OUT>` (`transcode.rs:766`, zero-copy pass-through when `plan.is_pass_through()`).
 
 ---
 
 ## Bloat, Hotspot & Duplication Audit
 - **Policy parameterization**: Zero parser state-machine duplication between `marbhttp-body` and `marbhttp-body-secure`.
 - **Feature-gated compilation & `.text` reduction (PR `#959`)**: Splitting `deflate`, `brotli`, and `zstd` into independent Cargo features (each implying `alloc`) allows callers to drop unused compression codecs and `.rodata` tables (e.g., the 122 KiB `brotli_dict.bin`) while keeping `default` and `std` battery-included.
-- **Largest modules (`HEAD` `0bdc985`)**: `codec.rs` (`6,707`L), `lib.rs` (`4,886`L), `multipart.rs` (`4,643`L), `brotli.rs` (`4,352`L), and `zstd.rs` (`3,859`L) — all share `StreamCodec`, `DecompressionGuard`, `PullByteSource`, and `ByteSink` with zero external dependencies.
+- **Largest modules (`HEAD` `72b1327a`)**: `codec.rs` (`6,707`L), `lib.rs` (`4,886`L), `multipart.rs` (`4,644`L), `brotli.rs` (`4,352`L), and `zstd.rs` (`3,859`L) — all share `StreamCodec`, `DecompressionGuard`, `PullByteSource`, and `ByteSink` with zero external dependencies.
 - **Test consolidation**: `tests/integration.rs` consolidates all `13` `tests/cases/*.rs` modules with `4` shared helpers in `tests/common/{mod.rs, codec.rs, drivers.rs, io.rs}` and `2` in `tests/mp_common/{mod.rs, driver.rs}`.

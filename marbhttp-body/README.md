@@ -199,7 +199,7 @@ yields).
     with `from_encoding` / `from_encoding_with_level`, deferring heap staging
     allocation until first write/finish).
 - **Streaming content transcoding (`transcode` module, `alloc`/`std`)**:
-  - `AcceptEncoding`, `TranscodePolicy`, `ContentTranscoder`, and `TranscodeBody`
+  - `AcceptEncoding` (`#[repr(transparent)]` wrapper with zero-cost `from_inner` / `as_inner` / `into_inner` and bidirectional `From` conversions for `marbhttp_header_secure::transcode::AcceptEncoding`), `TranscodePolicy`, `ContentTranscoder`, and `TranscodeBody`
     for RFC 9110 / RFC 9842 negotiated streaming transcoding across identity,
     gzip, deflate, brotli, and zstd encodings.
 - **Streaming `form` (`application/x-www-form-urlencoded`) codec** (`form` module, re-exported at crate root):

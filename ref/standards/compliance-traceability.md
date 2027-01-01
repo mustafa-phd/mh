@@ -12,9 +12,9 @@ All three workspace verification/conformance entry points emit structured, schem
 
 | Emitter | Exact Source Path | CLI Flags | Frameworks Emitted | Self-Test / Verification Gate |
 |---|---|---|---|---|
-| **Static & Formal Guardrails** | `scripts/verify_guardrails.sh` (`emit_compliance_report`) | `--json`, `--report-json <path>` | `rfcs`, `cwes`, `owasp_asvs_5`, `nist_800_53`, `nist_ssdf` + `compliance_metadata` (`framework_versions`, `check_totals`) | `bash scripts/verify_guardrails.sh --skip-rattle-diff --skip-offline-tests --json` |
-| **RFC & Corpora Conformance** | `bench/src/bin/rfc_conformance.rs` (`ConformanceReport::to_json`) | `--json`, `--corpora-dir <path>`, `--strict`, `--require-external` | `rfcs`, `cwes`, `owasp_asvs_5`, `nist_800_53`, `nist_ssdf` + `external_oracles` (`h2spec`, `quic_h3`, `httpbin_py`, `wire_diff_h1_qpack`) | `cargo test --release -p bench --bin rfc_conformance` |
-| **End-to-End Security Suite** | `bench/verify/run_security_verify.sh` (`emit_json_report`) | `--json`, `--report-json <path>`, `--strict`, `--self-test` | `rfcs`, `cwes`, `owasp_asvs_5`, `nist_800_53`, `nist_ssdf`, `iso_29119` | `bash bench/verify/run_security_verify.sh --self-test` |
+| **Static & Formal Guardrails** | `scripts/verify_guardrails.sh` (`emit_compliance_report`) | `--json`, `--report-json <path>` | `rfcs`, `cwes`, `owasp_asvs_5`, `nist_800_53`, `nist_ssdf`, `iso_29119` + `compliance_metadata` (`framework_versions`, `check_totals`) + `control_status` | `bash scripts/verify_guardrails.sh --skip-rattle-diff --skip-offline-tests --json` |
+| **RFC & Corpora Conformance** | `bench/src/bin/rfc_conformance.rs` (`ConformanceReport::to_json`) | `--json`, `--corpora-dir <path>`, `--strict`, `--require-external` | `rfcs`, `cwes`, `owasp_asvs_5`, `nist_800_53`, `nist_ssdf`, `iso_29119` + `external_oracles` (`h2spec`, `quic_h3`, `httpbin_py`, `wire_diff_h1_qpack`) | `cargo test --release -p bench --bin rfc_conformance` |
+| **End-to-End Security Suite** | `bench/verify/run_security_verify.sh` (`emit_json_report`) | `--json`, `--report-json <path>`, `--strict`, `--self-test` | `rfcs`, `cwes`, `owasp_asvs_5`, `nist_800_53`, `nist_ssdf`, `iso_29119` + `control_status` | `bash bench/verify/run_security_verify.sh --self-test` |
 
 ---
 
@@ -26,12 +26,14 @@ Every compliance JSON emitter enforces the following non-negotiable invariants:
    - A check/suite contributes to top-level `compliance_summary.{rfcs,cwes,owasp_asvs_5,nist_800_53,nist_ssdf,iso_29119}` **if and only if** its execution status is `pass` / `PASS` / `verified` (with `failed == 0` and `passed > 0` for `rfc_conformance`).
    - Skipped checks (`skip` / `SKIP` / `DETECTED` / `skipped`) and failed checks (`fail` / `FAIL` / `failed`) MUST NEVER populate top-level verified `compliance_summary` arrays.
 2. **Explicit `compliance_summary.by_status` partitioning**:
-   - Every emitter partitions aggregated controls into `by_status.verified`, `by_status.skipped`, and `by_status.failed`.
+   - Every emitter partitions aggregated controls into `by_status.verified`, `by_status.skipped`, and `by_status.failed` (with highest-severity precedence `failed > skipped > verified` recorded in `control_status` so a failed or skipped check sharing a control never gets masked as `verified`).
    - Every individual check/suite object carries its own `compliance_status` (`"verified" | "skipped" | "failed"`) or `status` (`"verified" | "skipped" | "failed"`) alongside its `compliance` mapping so auditors can trace every control directly to the check that executed or was skipped.
-3. **Stdout purity under `--json`**:
+3. **Hollow-run refusal (Kani, Rattle differential, offline self-tests)**:
+   - `scripts/verify_guardrails.sh` refuses 0-harness Kani runs (`cargo kani -p bench` / `-p marbhttp-header`), 0-test `rattle_differential`, 0-test `kani_proof_helpers_smoke_test`, and 0-test `rfc_conformance` offline unit self-tests, marking the check `fail` and exiting non-zero.
+4. **Stdout purity under `--json`**:
    - When `--json` is passed to `scripts/verify_guardrails.sh`, `bench/src/bin/rfc_conformance.rs`, or `bench/verify/run_security_verify.sh`, human-readable diagnostics are routed to `stderr` so `stdout` is strictly valid JSON parseable by `json.load` / `jq`.
-4. **Metadata provenance (`compliance_metadata`)**:
-   - `scripts/verify_guardrails.sh` includes `"compliance_metadata"` recording `"framework_versions"` (`owasp_asvs: "5.0"`, `nist_sp_800_53: "Rev. 5"`, `nist_ssdf: "SP 800-218 v1.1"`) and `"check_totals"` (`verified`, `skipped`, `failed`).
+5. **Metadata provenance (`compliance_metadata`)**:
+   - `scripts/verify_guardrails.sh` includes `"compliance_metadata"` recording `"framework_versions"` (`owasp_asvs: "5.0"`, `nist_sp_800_53: "Rev. 5"`, `nist_ssdf: "SP 800-218 v1.1"`, `iso_29119: "ISO/IEC/IEEE 29119-2 / 29119-4"`) and `"check_totals"` (`verified`, `skipped`, `failed`).
 
 ---
 
@@ -59,8 +61,8 @@ Legacy OWASP ASVS 4.0.3 identifiers (which used pre-5.0 section numbering) are *
 
 1. **5-Document Standards Suite Gate**: Verifies all 5 required files under `ref/standards/` exist and are non-empty (`README.md`, `certifications-and-security.md`, `compliance-traceability.md`, `perf-and-simd-tech.md`, `test-suites-and-corpora.md`), mirrored in `scripts/_compliance_common.sh` (`mh_check_standards_docs`).
 2. **Path, Symbol & Test-Target Resolution**: Verifies every backticked source/test/fuzz/bench/script/verification/ref path, brace-expanded path, `::symbol` reference, and `cargo test -p <crate> --test <target>` citation across all `ref/standards/*.md` files resolves on disk.
-3. **Official Corpora Synchronization (`fetch_official_corpora.sh` <-> `rfc_conformance.rs`)**: Extracts all 12 pinned fetches from `bench/verify/fetch_official_corpora.sh` (expanding `wpt-cookies-cors` into `wpt-cookies` + `wpt-cors` -> 13 synchronized suites) and verifies 1:1 parity with `run_official_corpora` in `bench/src/bin/rfc_conformance.rs`.
-4. **Formal Proof & Citation Sweep**: Verifies all 18 Stage 2 Rattle crates, 0 proof shortcuts/holes, valid AnTT contract syntax, 100% live Rust symbol citations across `verification/`, and all 96 Kani harnesses across `bench/src/kani_proofs.rs` and `marbhttp-header/src/kani_proofs.rs`.
+3. **Official Corpora Synchronization (`fetch_official_corpora.sh` <-> `rfc_conformance.rs`)**: Extracts all 23 pinned fetches from `bench/verify/fetch_official_corpora.sh` (expanding `wpt-cookies-cors` into `wpt-cookies` + `wpt-cors` -> 24 synchronized suites) and verifies 1:1 parity with `run_official_corpora` in `bench/src/bin/rfc_conformance.rs`.
+4. **Formal Proof & Citation Sweep**: Verifies all 18 Stage 2 Rattle crates, 0 proof shortcuts/holes, valid AnTT contract syntax, 100% live Rust symbol citations across `verification/`, and all 104 Kani harnesses (`70` in `bench/src/kani_proofs.rs` + `34` in `marbhttp-header/src/kani_proofs.rs`), plus offline self-tests (`kani_proof_helpers_smoke_test`, `perf_stat_gate.sh --self-test`, `pgo_bolt_gate.sh --self-test`, `run_security_verify.sh --self-test`, `rfc_conformance` unit tests, and `bench/rattle-benchmark/tools` unittests).
 
 ---
 

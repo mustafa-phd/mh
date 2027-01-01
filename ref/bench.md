@@ -1,8 +1,8 @@
 # `bench` — Technical Reference
 
-`bench/` (`publish = false`, **130** tracked files at `origin/main` `4c3ea97`) is the workspace benchmarking, competitor comparison, RFC conformance, differential security fuzzing, loopback harness, `httpbin_mh` parity server, and Kani bounded model-checking crate for `mustafa-phd/mh`.
+`bench/` (`publish = false`, **130** tracked files at `origin/main` `72b1327a`) is the workspace benchmarking, competitor comparison, RFC conformance, differential security fuzzing, loopback harness, `httpbin_mh` parity server, and Kani bounded model-checking crate for `mustafa-phd/mh`.
 
-- **Crate manifest**: `bench/Cargo.toml:1-43` (feature `h3-quic = ["marbhttp-h3/quinn", "dep:quinn", "dep:tokio"]` at `bench/Cargo.toml:18-22` — **zero `rcgen` dependency**; self-signed TLS 1.3 certificates are generated via pure-Rust DER in `bench/src/loopback.rs::quic_tls`).
+- **Crate manifest**: `bench/Cargo.toml:1-49` (feature `h3-quic = ["marbhttp-h3/quinn", "dep:quinn", "dep:tokio"]` — **zero `rcgen` dependency**; self-signed TLS 1.3 certificates are generated via pure-Rust DER in `bench/src/loopback.rs::quic_tls`).
 - **Crate root**: `bench/src/lib.rs:1-1539`.
 - **Dependencies**: All 6 `marbhttp-*` workspace crates plus competitor parsers (`httparse`, `ntex-httparse`, `http-range-header`, `nom`, `winnow`, `pest`, `pest_derive`, `chumsky`) and optional `quinn` (`0.11`, `runtime-tokio`, `rustls-ring`) + `tokio` (`1`) behind `h3-quic`.
 
@@ -14,7 +14,7 @@
 
 | Exact Relative Path | Lines | Purpose & Key Symbols |
 |---|---|---|
-| `bench/Cargo.toml:1-43` | 43 | `publish = false`, `h3-quic` feature (`marbhttp-h3/quinn`, `dep:quinn`, `dep:tokio` — no `rcgen`), `unexpected_cfgs` `check-cfg=['cfg(kani)']` (`L42-43`) |
+| `bench/Cargo.toml:1-49` | 49 | `publish = false`, `h3-quic` feature (`marbhttp-h3/quinn`, `dep:quinn`, `dep:tokio` — no `rcgen`), `unexpected_cfgs` `check-cfg=['cfg(kani)']` |
 | `bench/README.md:1-135` | 135 | Benchmark & conformance runner usage guide |
 | `bench/build.rs:1-707` | 707 | Translates all 18 `verification/rattle/*/src/lib.rt` crates directly into `$OUT_DIR/rattle_models.rs` |
 | `bench/examples/bytesink_1sink.rs:1-7` | 7 | Single-sink `ByteSink` baseline binary-size probe |
@@ -28,14 +28,14 @@
 | Exact Relative Path | Lines | Purpose & Line-Level Breakdown |
 |---|---|---|
 | `bench/src/lib.rs:1-1539` | 1,539 | Shared harness core: `rattle_models` (`L21`), `zstd_fixtures` (`L26`), `run_codec_all`/`encode_codec_vec` (`L173-188`), `TimingSpec`/`BaselineGate`/`TableRunner` (`L278-348`), CLI flag parsers (`L480-600`), shared JSON serializer/parser (`format_json`, `push_json_str`, `JVal`, `write_json_str_array`, `parse_json_value`/`parse_json_bytes`, `L766-1008`), hex & base64 helpers (`L1011-1054`), and `proc_metrics` re-export (`L1071-1079`) |
-| `bench/src/diff_oracle.rs:1-4592` | 4,592 | Differential security oracle across 10 modes (`Request`, `Response`, `Chunked`, `Body`, `URI`, `Range`, `Cond`, `HeaderMap`, `H2`, `H3`) |
+| `bench/src/diff_oracle.rs:1-4670` | 4,670 | Differential security oracle across 10 modes (`Request`, `Response`, `Chunked`, `Body`, `URI`, `Range`, `Cond`, `HeaderMap`, `H2`, `H3`) |
 | `bench/src/loopback.rs:1-1112` | 1,112 | Deterministic loopback HTTP/1.1, h2c, UDP H3/WebTransport, `HttpbinLoopback`/`HttpbinTestServer` (`L50-136`), `MemQuicTransport` (`L269-315`), and pure-Rust DER `quic_tls` (`build_server_config`, `build_pinned_client_config`, `build_interop_client_config`, zero `rcgen`) |
 | `bench/src/timing.rs:1-96` | 96 | Standardized `EXT_WARMUP`, `EXT_ROUND`, `EXT_ROUNDS`, `EXT_BATCH`, `TSV_HEADER`, `print_tsv_row` |
 | `bench/src/parser_competitors.rs:1-486` | 486 | `nom`, `winnow`, `pest` (`http1_request.pest`), `chumsky` HTTP/1.1, URI & Range competitor parsers |
 | `bench/src/http1_request.pest:1-41` | 41 | Pest PEG grammar for HTTP/1.1 competitor benchmark |
 | `bench/src/bytesink_mono.rs:1-143` | 143 | `ByteSink` code-size / monomorphization measurement helpers |
-| `bench/src/kani_proofs.rs:1-2190` | 2,190 | `69` `kani_harness!` bounded model-checking proofs + non-Kani `fuzz_all` replay hooks + `kani_proof_helpers_smoke_test` |
-| `bench/src/stateful_fuzz.rs:1-1498` | 1,498 | Unified stateful H2/H3/QUIC/WebTransport fuzzer (shared with `fuzz/fuzz_targets/fuzz_stateful_*.rs` & `fuzz_all`) |
+| `bench/src/kani_proofs.rs:1-2252` | 2,252 | `70` `kani_harness!` bounded model-checking proofs + non-Kani `fuzz_all` replay hooks + `kani_proof_helpers_smoke_test` |
+| `bench/src/stateful_fuzz.rs:1-1534` | 1,534 | Unified stateful H2/H3/QUIC/WebTransport fuzzer (shared with `fuzz/fuzz_targets/fuzz_stateful_*.rs` & `fuzz_all`) |
 | `bench/src/httpbin_mh/mod.rs:1-2239` | 2,239 | Non-blocking `httpbin_mh` HTTP/1.1 server: O(1) epoll slab, `SO_REUSEPORT`, `ConnState`, date cache, cached `/bytes`, non-spinning `/drip` |
 | `bench/src/httpbin_mh/handlers.rs:1-2456` | 2,456 | Route dispatch (`/get`, `/post`, `/headers`, `/gzip`, `/brotli`, `/zstd`, `/cookies`, `/cache`, etc.) |
 | `bench/src/httpbin_mh/parity.rs:1-1063` | 1,063 | Extended `httpbin` parity routes, auth/redirect/stream/drip/status edge cases |
@@ -57,17 +57,17 @@
 | `bench/src/bin/h3bench.rs:1-248` | 248 | HTTP/3 framing, QPACK encode/decode, QUIC varint/packet header, `H3Connection` & `H3TransportDriver` |
 | `bench/src/bin/e2e_bench.rs:1-1486` | 1,486 | End-to-end loopback HTTP/1.1, HTTP/2, HTTP/3/QUIC & Pingora 0.9 throughput/tail-latency benchmark (supports `--save-baseline`/`--compare-baseline` & PMU gates) |
 | `bench/src/bin/httpbin_mh.rs:1-7` | 7 | Full-parity `httpbin` HTTP/1.1 server binary (`BIND`, default `127.0.0.1:8080`) |
-| `bench/src/bin/rfc_conformance.rs:1-2871` | 2,871 | Built-in RFC 9110/9111/9112/9113/9114/3986/9421/9530/9651 suites + all `13` synchronized official upstream corpora (`L768-2613`) + loopback TCP H1/h2c + live UDP H3/WT + truthful `--json` compliance reporting (`L52-217`) |
+| `bench/src/bin/rfc_conformance.rs:1-3684` | 3,684 | Built-in RFC 9110/9111/9112/9113/9114/3986/9209/9368/9421/9458/9530/9651 suites + all `24` synchronized official upstream corpora + loopback TCP H1/h2c + live UDP H3/WT + truthful `--json` compliance reporting (with `iso_29119` & `control_status` precedence) |
 | `bench/src/bin/sec_diff.rs:1-324` | 324 | Differential security oracle (request/response/body/H2/H3/URI/Range/HeaderMap/cond monotonicity & smuggling) |
 | `bench/src/bin/difffuzz.rs:1-399` | 399 | Seeded PRNG byte-mutation differential fuzzer across all 10 `ORACLE_MODES` |
-| `bench/src/bin/fuzz_all.rs:1-129` | 129 | Delegates token-aware & stateful H2/H3/QUIC/WT fuzzing to `bench::stateful_fuzz` + replays all `69` `bench::kani_proofs` harnesses |
-| `bench/src/bin/proto_harness.rs:1-934` | 934 | `--self-test`, `--stdin`, `--tcp-server`, `--h2-tcp-server` (`h2spec`), `--h3-udp-server`, `--h3-quic-server`/`--h3-quic-client`/`--quic-interop-endpoint` (`L474-798`, behind `--features h3-quic`), `--emit-qlog`, `--emit-h3i-qlog`, `--dump-grammar-seeds` |
+| `bench/src/bin/fuzz_all.rs:1-129` | 129 | Delegates token-aware & stateful H2/H3/QUIC/WT fuzzing to `bench::stateful_fuzz` + replays all `70` `bench::kani_proofs` harnesses |
+| `bench/src/bin/proto_harness.rs:1-998` | 998 | `--self-test`, `--stdin`, `--tcp-server`, `--h2-tcp-server` (`h2spec`), `--h3-udp-server`, `--h3-quic-server`/`--h3-quic-client`/`--quic-interop-endpoint` (behind `--features h3-quic`), `--emit-qlog`, `--emit-h3i-qlog`, `--dump-grammar-seeds` |
 
 ### 1.4 Verification Scripts, Rattle Benchmark & External Competitor Harnesses (81 Files)
 
 - **`bench/verify/` (5 files)**:
-  - `bench/verify/run_security_verify.sh:1-1697` — End-to-end local security, conformance, `h2spec`/`h3spec`/`h3i`/`quic-interop-runner`/`ls-qpack` (`interop-decode`), Miri, Kani, Valgrind, CBMC, AnTT, `--self-test`, and truthful RFC/CWE/OWASP ASVS 5.0/NIST/ISO 29119 `--json` reporting (`L226-349`).
-  - `bench/verify/fetch_official_corpora.sh:1-420` — Downloads and cryptographically verifies all `12` pinned upstream corpora (`13` suites) into user-owned cache (`L368-409`).
+  - `bench/verify/run_security_verify.sh:1-2130` — End-to-end local security, conformance, `h2spec`/`h3spec`/`h3i`/`quic-interop-runner`/`ls-qpack` (`interop-decode`), Miri, Kani, Valgrind, CBMC, AnTT, `--self-test`, and truthful RFC/CWE/OWASP ASVS 5.0/NIST/ISO 29119 `--json` reporting.
+  - `bench/verify/fetch_official_corpora.sh:1-476` — Downloads and cryptographically verifies all `23` pinned upstream corpora (`24` suites) into user-owned cache.
   - `bench/verify/check_bytesink_bloat.sh:1-120` — Verifies `ByteSink` monomorphization `.text` size limits (`bytesink_1sink` vs `bytesink_3sinks`).
   - `bench/verify/c_abi_oracle.c:1-218` — C11 wire-invariant & CBMC oracle (`cbmc_harness_quic_varint`, `cbmc_harness_h1_request_head`).
   - `bench/verify/http_grammar.abnf:1-87` — RFC 9110/9112 ABNF grammar reference.
@@ -97,7 +97,7 @@ Both standalone libFuzzer crates (`fuzz/` with `9` targets and `marbhttp-header/
 
 ## Part 3: Deduplicated Helpers & Remaining Duplication Audit
 
-### Deduplicated Shared Helpers (Verified on `4c3ea97`)
+### Deduplicated Shared Helpers (Verified on `72b1327a`)
 1. **`bench/competitors_ext/common/proc_metrics.rs:1-70`**: Single source of truth for `read_proc_rss_kib`, `read_proc_pss_kib`, and `percentile_us`, included via `#[path = ...]` in `bench/src/lib.rs:1071-1079`, `bench/competitors_ext/common/e2e_common.rs:96-98`, and `bench/competitors_ext/quiche_e2e/src/main.rs:23-25`.
 2. **JSON, Hex & Base64 Helpers (`bench/src/lib.rs:766-1054`)**: `format_json`, `push_json_str`, `JVal`, `write_json_str_array`, `parse_json_value`/`parse_json_bytes`, `HEX_LOWER`/`HEX_UPPER`, `encode_hex_lower`/`decode_hex`, and `decode_base64_standard` are shared across `rfc_conformance`, `e2e_bench`, and baseline gates.
 3. **Zero-`rcgen` QUIC TLS Helper (`bench/src/loopback.rs::quic_tls`)**: Pure-Rust DER self-signed certificate & `rustls`/`quinn` config builder (`build_server_config`, `build_pinned_client_config`, `build_interop_client_config`) used by `proto_harness.rs` and `e2e_bench.rs` without adding `rcgen` to `bench/Cargo.toml`.
