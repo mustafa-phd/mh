@@ -723,7 +723,7 @@ pub(crate) fn make_uri_pq(base_off: u32, len: usize, q: Option<usize>) -> marbht
         None => marbhttp_header_secure::uri::PathAndQuery { path: Span { off: base_off, len: len as u32 }, query: None },
     }
 }
-#[inline(always)]
+#[inline]
 pub(crate) fn scan_uri_pq_short(s: &[u8], base_off: u32) -> Option<marbhttp_header_secure::uri::PathAndQuery> {
     let len = s.len();
     if (8..16).contains(&len) {

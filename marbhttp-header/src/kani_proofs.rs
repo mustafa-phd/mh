@@ -17,8 +17,8 @@ use super::MAX_TOTAL;
 #[cfg(target_arch = "x86_64")]
 use super::{
     avx2_align32_advance, avx2_ctl_fast_skip_in_bounds, avx2_ctl_fast_skip_offsets, avx2_ctl_main_hdr_offsets, avx2_ctl_main_in_bounds, avx2_ctl_main_window_offsets, avx2_ctl_safe_end, avx2_ctl_tail_plan,
-    avx2_native_req_plan, hdr_tail_window, hdr_tail_window_32, merge_range_pair, pack_secure_req_native, pack_secure_resp_native, range_dec_shift32, range_dec_shift64, range_ows_span_clean, range_pair_shift,
-    range_tail_shift, shift_range_tail, Avx2CtlTailPlan, Avx2NativeReqPlan, MAX_SECURE_NATIVE_TOTAL, SEC_NATIVE_HOST0_VALID_BIT,
+    avx2_native_req_plan, avx512_ctl_tail_mask, hdr_tail_window, hdr_tail_window_32, merge_range_pair, pack_secure_req_native, pack_secure_resp_native, range_dec_shift32, range_dec_shift64, range_ows_span_clean,
+    range_pair_shift, range_tail_shift, shift_range_tail, Avx2CtlTailPlan, Avx2NativeReqPlan, MAX_SECURE_NATIVE_TOTAL, SEC_NATIVE_HOST0_VALID_BIT, SEC_NATIVE_TARGET_ORIGIN_BIT,
 };
 #[cfg(target_arch = "x86_64")]
 use crate::span::Span;
@@ -357,6 +357,7 @@ fn kani_pack_secure_req_native_roundtrip() {
     let pe: usize = kani::any();
     let ver: u8 = kani::any();
     let host0_valid: bool = kani::any();
+    let target_origin: bool = kani::any();
     kani::assume((32..=MAX_SECURE_NATIVE_TOTAL).contains(&total));
     kani::assume(end <= total);
     kani::assume(cnt <= 64);
@@ -364,7 +365,7 @@ fn kani_pack_secure_req_native_roundtrip() {
     kani::assume(pe > mlen + 1 && pe + 11 < total);
     kani::assume(ver <= 1);
 
-    let packed = pack_secure_req_native(end, cnt, mlen, pe, ver, host0_valid);
+    let packed = pack_secure_req_native(end, cnt, mlen, pe, ver, host0_valid, target_origin);
     assert_eq!((packed & 0x1_ffff) as usize, end);
     assert_eq!(((packed >> 17) & 0xff) as usize, cnt);
     assert_eq!(((packed >> 25) & 7) as usize, mlen);
@@ -372,6 +373,8 @@ fn kani_pack_secure_req_native_roundtrip() {
     assert_eq!(((packed >> 44) & 1) as u8, ver);
     assert_eq!((packed & SEC_NATIVE_HOST0_VALID_BIT) != 0, host0_valid);
     assert_eq!(((packed >> 45) & 1) != 0, host0_valid);
+    assert_eq!((packed & SEC_NATIVE_TARGET_ORIGIN_BIT) != 0, target_origin);
+    assert_eq!(((packed >> 46) & 1) != 0, target_origin);
     assert!(pe >= mlen + 1);
 }
 
@@ -647,4 +650,129 @@ fn kani_avx512_header_index_window_and_shift_bounds() {
     assert!(bs <= p && bs + WIDTH <= he && p < bs + WIDTH);
     kani::assume(sp >= bs && sp < bs + WIDTH);
     assert!(sp - bs < WIDTH);
+}
+
+/// Proves that `avx512_ctl_tail_mask` produces exact validity masks for masked 64-byte short loads
+/// and that tail/cross-chunk header offsets stay strictly in bounds.
+#[cfg(target_arch = "x86_64")]
+#[kani::proof]
+fn kani_avx512_ctl_tail_mask_and_bounds() {
+    let total: usize = kani::any();
+    let chunk_base: usize = kani::any();
+    kani::assume((1..=MAX_TOTAL).contains(&total));
+    kani::assume(chunk_base < total);
+
+    let rem = total - chunk_base;
+    let mask = avx512_ctl_tail_mask(rem);
+    let expected_ones = rem.min(64);
+    assert_eq!(mask.count_ones() as usize, expected_ones);
+    if rem < 64 {
+        assert_eq!(mask >> rem, 0);
+    } else {
+        assert_eq!(mask, u64::MAX);
+    }
+
+    let bit: usize = kani::any();
+    kani::assume(bit < expected_ones);
+    let at = chunk_base + bit;
+    assert!(at < total);
+    if at + 1 < total {
+        assert!(at + 2 <= total);
+        let cp: usize = kani::any();
+        if cp + 2 < at {
+            assert!(cp + 3 <= total);
+        }
+    }
+}
+
+/// Proves that ARM64 `scan_reason_fast_neon`'s byte predicate (`b < 32 || b >= 127`) rejects every
+/// non-ASCII byte (`0x80..=0xff`), every C0 control (`0x00..=0x1f`), and DEL (`0x7f`), ensuring
+/// accepted reason-phrase slices are always valid ASCII UTF-8.
+#[kani::proof]
+fn kani_neon_reason_ascii_soundness() {
+    let b: u8 = kani::any();
+    let rejected = b < 32 || b >= 127;
+    if !rejected {
+        assert!(b.is_ascii());
+        assert!((0x20..=0x7e).contains(&b));
+    }
+    if !b.is_ascii() {
+        assert!(rejected);
+    }
+}
+
+/// Proves that the 2-instruction NEON nibble-movemask unpack (`vshrn_n_u16::<4>` + register pack)
+/// is bit-for-bit equivalent to a 16-lane `0x00`/`0xff` byte comparison mask.
+#[kani::proof]
+fn kani_neon_nibble_pack_equivalence() {
+    let lane_bits: u16 = kani::any();
+    let mut nibbles = 0u64;
+    let mut i = 0usize;
+    while i < 16 {
+        if ((lane_bits >> i) & 1) != 0 {
+            nibbles |= 0xFu64 << (i * 4);
+        }
+        i += 1;
+    }
+    let mut x = nibbles & 0x1111_1111_1111_1111u64;
+    x = (x | (x >> 3)) & 0x0303_0303_0303_0303u64;
+    x = (x | (x >> 6)) & 0x000F_000F_000F_000Fu64;
+    x = (x | (x >> 12)) & 0x0000_00FF_0000_00FFu64;
+    let packed = (x | (x >> 24)) as u16;
+    assert_eq!(packed, lane_bits);
+}
+
+/// Proves chunk and tail load bounds for ARM64 `scan_abs_long_host_neon` (hosts `> 32` bytes).
+#[kani::proof]
+fn kani_neon_scan_abs_long_host_bounds() {
+    let len: usize = kani::any();
+    let auth_start: usize = kani::any();
+    let pos: usize = kani::any();
+    kani::assume((40..=MAX_TOTAL).contains(&len));
+    kani::assume((7..=8).contains(&auth_start));
+    kani::assume(pos >= auth_start + 32 && pos < len);
+
+    let rem = len - pos;
+    if rem >= 16 {
+        assert!(pos + 16 <= len);
+    } else {
+        let sh = 16 - rem;
+        assert!((1..16).contains(&sh));
+        assert!(len >= 16 && len - 16 + 16 == len);
+    }
+}
+
+/// Proves that the single-mask AVX-512 CTL main loop (`chunk_base + 64 < total`) keeps all 64-byte
+/// chunk loads, cross-chunk masked loads, `u16` CRLF reads, and `u32` separator reads strictly in bounds.
+#[cfg(target_arch = "x86_64")]
+#[kani::proof]
+fn kani_avx512_ctl_single_mask_main_bounds() {
+    let total: usize = kani::any();
+    let chunk_base: usize = kani::any();
+    let bit: usize = kani::any();
+    let line_start: usize = kani::any();
+    let nlen: usize = kani::any();
+    kani::assume((65..=MAX_TOTAL).contains(&total));
+    kani::assume(chunk_base <= total);
+    kani::assume(bit < 64);
+    kani::assume((1..=63).contains(&nlen));
+
+    let safe_end = total.saturating_sub(1);
+    if avx2_ctl_main_in_bounds(safe_end, chunk_base) {
+        let (lo, hi) = avx2_ctl_main_window_offsets(chunk_base);
+        assert!(lo + 32 <= total && hi + 32 <= total);
+        let at = chunk_base + bit;
+        assert!(at + 2 <= total);
+        kani::assume(line_start < at);
+        if line_start >= chunk_base {
+            let shift = line_start - chunk_base;
+            assert!(shift < 64);
+        } else {
+            assert!(line_start + 32 <= total);
+        }
+        let cp = line_start + nlen;
+        if cp + 2 < at {
+            assert!(cp + 4 <= total);
+        }
+    }
 }

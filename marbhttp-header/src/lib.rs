@@ -806,7 +806,10 @@ macro_rules! def_strict_msg {
             }
             #[inline]
             fn parse_uninit_cfg(&mut self, buf: &'b [u8], cfg: &span::SpanConfig, h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> {
-                let mut ib = simd::InitBuf::new(h);
+                self.parse_uninit_cfg_ib(buf, cfg, simd::InitBuf::new(h))
+            }
+            #[inline]
+            fn parse_uninit_cfg_ib(&mut self, buf: &'b [u8], cfg: &span::SpanConfig, mut ib: simd::InitBuf<'h, Header<'b>>) -> Result<usize> {
                 let r = self.parse_core::<false>(buf, cfg, &mut ib);
                 self.finish_uninit(ib, r)
             }
@@ -819,8 +822,7 @@ macro_rules! def_strict_msg {
             }
             #[cold]
             #[inline(never)]
-            fn parse_slow_uninit(&mut self, buf: &'b [u8], h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> {
-                let mut ib = simd::InitBuf::new(h);
+            fn parse_slow_uninit_ib(&mut self, buf: &'b [u8], mut ib: simd::InitBuf<'h, Header<'b>>) -> Result<usize> {
                 let r = self.parse_core_slow(buf, &span::SpanConfig::new(), &mut ib);
                 self.finish_uninit(ib, r)
             }
@@ -864,10 +866,13 @@ macro_rules! def_strict_msg {
                         $($ns.$f = None;)*
                         return Ok(Status::Partial);
                     }
-                    Some(Err(_)) => return $ns.parse_slow_uninit($nb, ib.into_buf()),
+                    Some(Err(_)) => {
+                        ib.clear();
+                        return $ns.parse_slow_uninit_ib($nb, ib);
+                    }
                     None => {}
                 }
-                $ns.parse_uninit_cfg($nb, &span::SpanConfig::new(), ib.into_buf())
+                $ns.parse_uninit_cfg_ib($nb, &span::SpanConfig::new(), ib)
             }
         }
     };
