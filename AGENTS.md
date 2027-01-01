@@ -29,9 +29,11 @@ Run all of the following locally before opening or updating a PR (use `bash scri
 bash scripts/verify_guardrails.sh
 cargo metadata --locked --format-version 1 >/dev/null
 cargo metadata --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --format-version 1 >/dev/null
+cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 >/dev/null
 cargo fmt --all -- --check
 git ls-files --cached --others --exclude-standard '*.rs' | grep -v '^bench/competitors_ext/' | xargs rustfmt --config-path rustfmt.toml --edition 2024 --check
 rustfmt --config-path rustfmt.toml --check marbhttp-header/fuzz/fuzz_targets/*.rs
+rustfmt --config-path rustfmt.toml --edition 2024 --check fuzz/fuzz_targets/*.rs
 bash scripts/test_debug_fast.sh
 cargo test --release --workspace --lib --tests --bins
 cargo run --release -p bench --bin rfc_conformance
@@ -67,7 +69,9 @@ cargo clippy --no-deps --workspace --all-targets -- -D warnings
 cargo clippy --no-deps -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 --all-features --all-targets -- -D warnings
 cargo clippy --no-deps -p marbhttp-h3 --features std --all-targets -- -D warnings
 cargo check --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --target-dir target/fuzz --all-targets
+cargo check --manifest-path fuzz/Cargo.toml --locked --target-dir target/fuzz --all-targets
 cargo clippy --no-deps --locked --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir target/fuzz --all-targets -- -D warnings
+cargo clippy --no-deps --locked --manifest-path fuzz/Cargo.toml --target-dir target/fuzz --all-targets -- -D warnings
 ```
 
 Optional pre-push checks (run automatically by `.githooks/pre-push` when the required tools are installed):
@@ -78,6 +82,11 @@ cargo clippy --no-deps -p marbhttp-h3 --features tokio-quiche --all-targets -- -
 cargo test -p marbhttp-h3 --features tokio-quiche --lib --tests
 # Requires nightly toolchain with miri and rust-src components
 bash scripts/miri_verify.sh --quick
+# Requires cargo-kani (`cargo install --locked kani-verifier && cargo kani setup`, or `STRICT_KANI=1`)
+cargo kani -p bench
+cargo kani -p marbhttp-header
+# Or via guardrails:
+bash scripts/verify_guardrails.sh --verify-kani
 # Requires standalone `antt` binary on PATH (see Formal Verification below)
 antt check --no-cache verification/antt/src
 ```

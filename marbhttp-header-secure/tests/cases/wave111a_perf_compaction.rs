@@ -1,5 +1,7 @@
 use core::net::Ipv6Addr;
-use marbhttp_header_secure::{base64, client_cert, compression_dict, cors, csp, forwarded, http_sig, redirect, transcode, value_control_free, SliceSink};
+#[cfg(feature = "alloc")]
+use marbhttp_header_secure::cors;
+use marbhttp_header_secure::{base64, client_cert, compression_dict, csp, forwarded, http_sig, redirect, transcode, value_control_free, SliceSink};
 
 #[test]
 fn ipv6_direct_parser_matches_stdlib_across_edge_cases() {
@@ -147,12 +149,14 @@ fn transcode_csp_redirect_compression_client_cert_base64_wave111a() {
     assert_eq!(sink.as_slice(), b"match=\"/app/*\", id=\"v1\", type=raw");
 
     let der = [0x30u8; 128];
-    let mut cert_hdr = Vec::new();
-    client_cert::encode_client_cert(&der, &mut cert_hdr).unwrap();
-    let parsed = client_cert::ClientCert::parse(&cert_hdr).unwrap();
-    let mut decoded = Vec::new();
-    parsed.decode_der_into(&mut decoded).unwrap();
-    assert_eq!(decoded, der);
+    let mut cert_buf = [0u8; 256];
+    let mut cert_sink = SliceSink::new(&mut cert_buf);
+    client_cert::encode_client_cert(&der, &mut cert_sink).unwrap();
+    let parsed = client_cert::ClientCert::parse(cert_sink.as_slice()).unwrap();
+    let mut decoded_buf = [0u8; 128];
+    let mut decoded_sink = SliceSink::new(&mut decoded_buf);
+    parsed.decode_der_into(&mut decoded_sink).unwrap();
+    assert_eq!(decoded_sink.as_slice(), &der);
 
     let mut b64_out = [0u8; 64];
     let n = base64::decode_url_nopad_into(b"SGVsbG8td29ybGRfMTIz", &mut b64_out).unwrap();
