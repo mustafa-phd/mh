@@ -58,3 +58,32 @@ abbrev pub content_encoding_layers_bounded_spec : List ℕ → ℕ → Bool
 content_encoding_layers_bounded_spec xs max_layers =
   ltb 0 (length xs) && leb (suc (count_commas_spec xs)) max_layers
 
+abbrev pub dcb_header_min_len_spec : ℕ → Bool
+dcb_header_min_len_spec len = leb 36 len
+
+abbrev pub dcz_header_min_len_spec : ℕ → Bool
+dcz_header_min_len_spec len = leb 40 len
+
+abbrev pub dcb_magic_ok_spec : ℕ → ℕ → ℕ → ℕ → Bool
+dcb_magic_ok_spec b0 b1 b2 b3 =
+  eqb b0 255 && eqb b1 68 && eqb b2 67 && eqb b3 66
+
+abbrev pub dcz_magic_ok_spec : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+dcz_magic_ok_spec b0 b1 b2 b3 b4 b5 b6 b7 =
+  eqb b0 94 && eqb b1 42 && eqb b2 77 && eqb b3 24
+    && eqb b4 32 && eqb b5 0 && eqb b6 0 && eqb b7 0
+
+abbrev pub dict_sha256_len_valid_spec : ℕ → Bool
+dict_sha256_len_valid_spec len = eqb len 32
+
+abbrev pub dict_id_len_valid_spec : ℕ → Bool
+dict_id_len_valid_spec len = leb len 1024
+
+abbrev pub avail_dict_b64_len_valid_spec : ℕ → Bool
+avail_dict_b64_len_valid_spec len = eqb len 44
+
+abbrev pub dict_window_bounds_spec : ℕ → ℕ → ℕ → Bool
+dict_window_bounds_spec dict_len win_bytes max_win =
+  ltb 0 dict_len && leb dict_len win_bytes && leb win_bytes max_win
+
+

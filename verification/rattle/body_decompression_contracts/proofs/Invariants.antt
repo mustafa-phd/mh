@@ -2,6 +2,9 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.body_decompression_contracts.crate.given use
+    rfc9842_dcb_header_verify_loop-given,
+    rfc9842_dcz_header_verify_loop-given,
+    rfc9842_use_as_dictionary_scan_loop-given,
     bounded_decoder_progress_stream_loop-given,
     compression_dict_window_guard_loop-given,
     content_encoding_chain_validate_loop-given,
@@ -590,4 +593,62 @@ content_encoding_header_layers_scan = record {
     × (1 ≤ now.layers)
     × (now.layers ≤ now.max_layers);
   loop-i-measure = λ now. length now.hdr - now.i;
+}
+
+abbrev pub rfc9842_dcb_header_verify_loop {𝓁} : rfc9842_dcb_header_verify_loop-given {𝓁, _}
+rfc9842_dcb_header_verify_loop = record {
+  loop-i = λ now.
+    (36 ≤ length now.wire.now)
+    × (length now.expected_sha256.now ≡ 32)
+    × (now.i ≤ 32);
+  loop-i-measure = λ now. 32 - now.i;
+}
+
+abbrev pub rfc9842_dcz_header_verify_loop {𝓁} : rfc9842_dcz_header_verify_loop-given {𝓁, _}
+rfc9842_dcz_header_verify_loop = record {
+  loop-i = λ now.
+    (40 ≤ length now.wire.now)
+    × (length now.expected_sha256.now ≡ 32)
+    × (now.i ≤ 32);
+  loop-i-measure = λ now. 32 - now.i;
+}
+
+abbrev pub rfc9842_use_as_dictionary_scan_loop {𝓁} : rfc9842_use_as_dictionary_scan_loop-given {𝓁, _}
+rfc9842_use_as_dictionary_scan_loop = record {
+  loop-bi = λ now.
+    (now.na ≡ length now.avail_hdr.now)
+    × (now.na ≡ 46)
+    × (1 ≤ now.bi)
+    × (now.bi ≤ 45);
+  loop-bi-measure = λ now. 45 - now.bi;
+  loop-pos = λ now.
+    (now.n ≡ length now.uad_hdr.now)
+    × (now.pos ≤ now.n)
+    × (now.id_len ≤ 1024);
+  loop-pos-measure = λ now. length now.uad_hdr - now.pos;
+  loop-ws_i = λ now.
+    (now.n ≡ length now.uad_hdr.now)
+    × (now.pos ≤ now.ws_i)
+    × (now.ws_i ≤ now.n);
+  loop-ws_i-measure = λ now. length now.uad_hdr - now.ws_i;
+  loop-ki = λ now.
+    (now.n ≡ length now.uad_hdr.now)
+    × (now.kstart ≤ now.ki)
+    × (now.ki ≤ now.n);
+  loop-ki-measure = λ now. length now.uad_hdr - now.ki;
+  loop-vi = λ now.
+    (now.n ≡ length now.uad_hdr.now)
+    × (now.vstart ≤ now.vi)
+    × (now.vi ≤ now.n);
+  loop-vi-measure = λ now. length now.uad_hdr - now.vi;
+  loop-vi2 = λ now.
+    (now.n ≡ length now.uad_hdr.now)
+    × (now.pos ≤ now.vi2)
+    × (now.vi2 ≤ now.n);
+  loop-vi2-measure = λ now. length now.uad_hdr - now.vi2;
+  loop-tws_i = λ now.
+    (now.n ≡ length now.uad_hdr.now)
+    × (now.pos ≤ now.tws_i)
+    × (now.tws_i ≤ now.n);
+  loop-tws_i-measure = λ now. length now.uad_hdr - now.tws_i;
 }

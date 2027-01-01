@@ -54,3 +54,27 @@ h2_connect_protocol_update_spec already_enabled val =
   cond (eqb val 1) (Some true)
     (cond (eqb val 0) (cond already_enabled None (Some false)) None)
 
+abbrev pub h2_window_delta_safe_spec : ℕ → ℕ → Bool
+h2_window_delta_safe_spec hi_win pos_delta =
+  leb hi_win 2147483647 && leb pos_delta (2147483647 - hi_win)
+
+abbrev pub h2_settings_iws_bounds_spec : ℕ → ℕ → Bool
+h2_settings_iws_bounds_spec old_iws new_iws =
+  leb old_iws 2147483647 && leb new_iws 2147483647
+
+abbrev pub h2_send_window_deduct_spec : ℕ → ℕ → ℕ → Option ℕ
+h2_send_window_deduct_spec conn_win stream_win chunk_len =
+  cond (leb chunk_len conn_win && leb chunk_len stream_win)
+    (Some (stream_win - chunk_len))
+    None
+
+abbrev pub h2_recv_window_clamp_spec : ℕ → ℕ → ℕ
+h2_recv_window_clamp_spec cur add =
+  cond (leb add (2147483647 - cur)) (cur + add) 2147483647
+
+abbrev pub h2_window_update_valid_spec : ℕ → ℕ → Bool
+h2_window_update_valid_spec cur inc =
+  ltb 0 inc && leb inc 2147483647 && leb cur 2147483647 && leb inc (2147483647 - cur)
+
+
+

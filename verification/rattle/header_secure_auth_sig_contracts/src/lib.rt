@@ -3202,3 +3202,568 @@ pub fn http_sig_slice_within_bounds(
     }
     Some((items, total_payload, pos))
 }
+
+/// Stateful W3C `Clear-Site-Data` header parser & directive bitmask scanner modeling
+/// `marbhttp-header-secure/src/browser_sec.rs::ClearSiteData::parse`.
+/// Validates comma-separated quoted strings, rejects unquoted/malformed directives,
+/// trailing/leading commas, and control bytes, ignores valid unknown quoted directives,
+/// and returns `Some((mask, items))` with `1 <= mask <= 63`.
+#[total]
+pub fn clear_site_data_header_scan_loop(buf: &[u8]) -> Option<(u8, usize)>
+    ensures { length buf.now ≡ 0 → result ≡ None }
+    ensures { (m : ℕ) → (it : ℕ) → result ≡ Some (m, it) → (specs.clear_site_data_mask_valid_spec m ≡ true) × (1 ≤ it) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return None;
+    }
+    let mut lead_i: usize = 0;
+    while lead_i < n && (buf[lead_i] == b' ' || buf[lead_i] == b'\t') {
+        lead_i += 1;
+    }
+    if lead_i >= n {
+        return None;
+    }
+    let mut pos: usize = lead_i;
+    let mut mask: u8 = 0;
+    let mut items: usize = 0;
+    let mut expect_item = true;
+    while pos < n {
+        let mut ws_i: usize = pos;
+        while ws_i < n && (buf[ws_i] == b' ' || buf[ws_i] == b'\t') {
+            ws_i += 1;
+        }
+        pos = ws_i;
+        if pos >= n {
+            if expect_item {
+                return None;
+            }
+            break;
+        }
+        if buf[pos] != b'"' {
+            return None;
+        }
+        let inner_start = pos + 1;
+        let mut es_i: usize = inner_start;
+        let mut closed = false;
+        while es_i < n {
+            let b = buf[es_i];
+            if b == b'"' {
+                closed = true;
+                break;
+            }
+            if b == b'\\' {
+                if es_i + 1 >= n {
+                    return None;
+                }
+                let next_b = buf[es_i + 1];
+                if next_b != b'\\' && next_b != b'"' {
+                    return None;
+                }
+                es_i += 2;
+            } else {
+                if b < 0x20 || b > 0x7E {
+                    return None;
+                }
+                es_i += 1;
+            }
+        }
+        if !closed {
+            return None;
+        }
+        let inner_len = es_i - inner_start;
+        if inner_len == 0 {
+            return None;
+        }
+        let bit: u8 = if inner_len == 1 && buf[inner_start] == b'*' {
+            32
+        } else if inner_len == 5
+            && buf[inner_start] == b'c'
+            && buf[inner_start + 1] == b'a'
+            && buf[inner_start + 2] == b'c'
+            && buf[inner_start + 3] == b'h'
+            && buf[inner_start + 4] == b'e'
+        {
+            1
+        } else if inner_len == 7
+            && buf[inner_start] == b'c'
+            && buf[inner_start + 1] == b'o'
+            && buf[inner_start + 2] == b'o'
+            && buf[inner_start + 3] == b'k'
+            && buf[inner_start + 4] == b'i'
+            && buf[inner_start + 5] == b'e'
+            && buf[inner_start + 6] == b's'
+        {
+            2
+        } else if inner_len == 7
+            && buf[inner_start] == b's'
+            && buf[inner_start + 1] == b't'
+            && buf[inner_start + 2] == b'o'
+            && buf[inner_start + 3] == b'r'
+            && buf[inner_start + 4] == b'a'
+            && buf[inner_start + 5] == b'g'
+            && buf[inner_start + 6] == b'e'
+        {
+            4
+        } else if inner_len == 11
+            && buf[inner_start] == b'c'
+            && buf[inner_start + 1] == b'l'
+            && buf[inner_start + 2] == b'i'
+            && buf[inner_start + 3] == b'e'
+            && buf[inner_start + 4] == b'n'
+            && buf[inner_start + 5] == b't'
+            && buf[inner_start + 6] == b'H'
+            && buf[inner_start + 7] == b'i'
+            && buf[inner_start + 8] == b'n'
+            && buf[inner_start + 9] == b't'
+            && buf[inner_start + 10] == b's'
+        {
+            16
+        } else if inner_len == 17
+            && buf[inner_start] == b'e'
+            && buf[inner_start + 1] == b'x'
+            && buf[inner_start + 2] == b'e'
+            && buf[inner_start + 3] == b'c'
+            && buf[inner_start + 4] == b'u'
+            && buf[inner_start + 5] == b't'
+            && buf[inner_start + 6] == b'i'
+            && buf[inner_start + 7] == b'o'
+            && buf[inner_start + 8] == b'n'
+            && buf[inner_start + 9] == b'C'
+            && buf[inner_start + 10] == b'o'
+            && buf[inner_start + 11] == b'n'
+            && buf[inner_start + 12] == b't'
+            && buf[inner_start + 13] == b'e'
+            && buf[inner_start + 14] == b'x'
+            && buf[inner_start + 15] == b't'
+            && buf[inner_start + 16] == b's'
+        {
+            8
+        } else {
+            0
+        };
+        mask |= bit;
+        items += 1;
+        pos = es_i + 1;
+        let mut tws_i: usize = pos;
+        while tws_i < n && (buf[tws_i] == b' ' || buf[tws_i] == b'\t') {
+            tws_i += 1;
+        }
+        pos = tws_i;
+        if pos < n {
+            if buf[pos] != b',' {
+                return None;
+            }
+            pos += 1;
+            expect_item = true;
+        } else {
+            expect_item = false;
+        }
+    }
+    if expect_item || mask == 0 || items == 0 {
+        return None;
+    }
+    Some((mask, items))
+}
+
+/// Stateful RFC 9651 SFV Dictionary scanner for W3C `Permissions-Policy` modeling
+/// `marbhttp-header-secure/src/browser_sec.rs::PermissionsPolicy::parse`.
+/// Validates lowercase SFV feature keys (`key=*` or `key=(self "https://...")`),
+/// enforces `max_directives`, rejects empty/control/malformed inner lists,
+/// and returns `Some((directives, origins))`.
+#[total]
+pub fn permissions_policy_sfv_dict_scan_loop(
+    buf: &[u8],
+    max_directives: usize,
+) -> Option<(usize, usize)>
+    ensures { length buf.now ≡ 0 → result ≡ None }
+    ensures { (d : ℕ) → (o : ℕ) → result ≡ Some (d, o) → (1 ≤ d) × (d ≤ max_directives) }
+{
+    let n = buf.len();
+    if n == 0 || max_directives == 0 {
+        return None;
+    }
+    let mut pos: usize = 0;
+    let mut dirs: usize = 0;
+    let mut origins: usize = 0;
+    let mut expect_dir = true;
+    while pos < n {
+        let mut ws_i: usize = pos;
+        while ws_i < n && (buf[ws_i] == b' ' || buf[ws_i] == b'\t') {
+            ws_i += 1;
+        }
+        pos = ws_i;
+        if pos >= n {
+            if expect_dir {
+                return None;
+            }
+            break;
+        }
+        if dirs >= max_directives {
+            return None;
+        }
+        let first = buf[pos];
+        if !((first >= b'a' && first <= b'z') || first == b'*') {
+            return None;
+        }
+        let mut ki: usize = pos + 1;
+        while ki < n {
+            let b = buf[ki];
+            let ok = (b >= b'a' && b <= b'z')
+                || (b >= b'0' && b <= b'9')
+                || b == b'_'
+                || b == b'-'
+                || b == b'.'
+                || b == b'*';
+            if !ok {
+                break;
+            }
+            ki += 1;
+        }
+        pos = ki;
+        if pos >= n || buf[pos] != b'=' {
+            return None;
+        }
+        pos += 1;
+        if pos >= n {
+            return None;
+        }
+        if buf[pos] == b'*' {
+            pos += 1;
+        } else if buf[pos] == b'(' {
+            pos += 1;
+            let mut il_i: usize = pos;
+            let mut closed = false;
+            while il_i < n {
+                let b = buf[il_i];
+                if b == b')' {
+                    il_i += 1;
+                    closed = true;
+                    break;
+                }
+                if b == b' ' {
+                    il_i += 1;
+                } else if b == b'*' {
+                    il_i += 1;
+                } else if b == b's'
+                    && il_i + 4 <= n
+                    && buf[il_i + 1] == b'e'
+                    && buf[il_i + 2] == b'l'
+                    && buf[il_i + 3] == b'f'
+                {
+                    il_i += 4;
+                } else if b == b'"' {
+                    let qs_start = il_i + 1;
+                    let mut qs_i: usize = qs_start;
+                    let mut q_closed = false;
+                    while qs_i < n {
+                        let qb = buf[qs_i];
+                        if qb == b'"' {
+                            q_closed = true;
+                            break;
+                        }
+                        if qb < 0x20 || qb > 0x7E || qb == b'\\' {
+                            return None;
+                        }
+                        qs_i += 1;
+                    }
+                    if !q_closed || qs_i == qs_start {
+                        return None;
+                    }
+                    if buf[qs_start] == b' ' || buf[qs_start] == b'\t' {
+                        return None;
+                    }
+                    origins += 1;
+                    il_i = qs_i + 1;
+                } else {
+                    return None;
+                }
+            }
+            if !closed {
+                return None;
+            }
+            pos = il_i;
+        } else {
+            return None;
+        }
+        dirs += 1;
+        let mut tws_i: usize = pos;
+        while tws_i < n && (buf[tws_i] == b' ' || buf[tws_i] == b'\t') {
+            tws_i += 1;
+        }
+        pos = tws_i;
+        if pos < n {
+            if buf[pos] != b',' {
+                return None;
+            }
+            pos += 1;
+            expect_dir = true;
+        } else {
+            expect_dir = false;
+        }
+    }
+    if expect_dir || dirs == 0 {
+        return None;
+    }
+    Some((dirs, origins))
+}
+
+/// Stateful RFC 9651 SFV Item scanner for COOP (`kind == 0`), COEP (`kind == 1`),
+/// and CORP (`kind == 2`) modeling `marbhttp-header-secure/src/browser_sec.rs::CrossOriginOpenerPolicy::parse_with_params`,
+/// `CrossOriginEmbedderPolicy::parse_with_params`, and `CrossOriginResourcePolicy::parse`.
+/// Returns `Some((policy_code, param_count))` rejecting unknown tokens, control bytes,
+/// and malformed SFV parameters (or any params on CORP).
+#[total]
+pub fn coop_coep_corp_sfv_item_scan_loop(buf: &[u8], kind: u8) -> Option<(u8, usize)>
+    ensures { length buf.now ≡ 0 → result ≡ None }
+    ensures { (code : ℕ) → (p : ℕ) → result ≡ Some (code, p) → (code ≤ 3) × (p ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 || kind > 2 {
+        return None;
+    }
+    let mut lead_i: usize = 0;
+    while lead_i < n && (buf[lead_i] == b' ' || buf[lead_i] == b'\t') {
+        lead_i += 1;
+    }
+    if lead_i >= n {
+        return None;
+    }
+    let tstart = lead_i;
+    let mut tok_i: usize = tstart;
+    while tok_i < n {
+        let b = buf[tok_i];
+        let ok = (b >= b'a' && b <= b'z') || b == b'-';
+        if !ok {
+            break;
+        }
+        tok_i += 1;
+    }
+    let tlen = tok_i - tstart;
+    let code: u8 = if kind == 0 {
+        if tlen == 11
+            && buf[tstart] == b'u'
+            && buf[tstart + 1] == b'n'
+            && buf[tstart + 2] == b's'
+            && buf[tstart + 3] == b'a'
+            && buf[tstart + 4] == b'f'
+            && buf[tstart + 5] == b'e'
+            && buf[tstart + 6] == b'-'
+            && buf[tstart + 7] == b'n'
+            && buf[tstart + 8] == b'o'
+            && buf[tstart + 9] == b'n'
+            && buf[tstart + 10] == b'e'
+        {
+            0
+        } else if tlen == 11
+            && buf[tstart] == b's'
+            && buf[tstart + 1] == b'a'
+            && buf[tstart + 2] == b'm'
+            && buf[tstart + 3] == b'e'
+            && buf[tstart + 4] == b'-'
+            && buf[tstart + 5] == b'o'
+            && buf[tstart + 6] == b'r'
+            && buf[tstart + 7] == b'i'
+            && buf[tstart + 8] == b'g'
+            && buf[tstart + 9] == b'i'
+            && buf[tstart + 10] == b'n'
+        {
+            2
+        } else if tlen == 24
+            && buf[tstart] == b's'
+            && buf[tstart + 4] == b'-'
+            && buf[tstart + 11] == b'-'
+            && buf[tstart + 17] == b'-'
+            && buf[tstart + 23] == b's'
+        {
+            1
+        } else if tlen == 21
+            && buf[tstart] == b'n'
+            && buf[tstart + 8] == b'-'
+            && buf[tstart + 14] == b'-'
+            && buf[tstart + 20] == b's'
+        {
+            3
+        } else {
+            return None;
+        }
+    } else if kind == 1 {
+        if tlen == 11
+            && buf[tstart] == b'u'
+            && buf[tstart + 5] == b'e'
+            && buf[tstart + 6] == b'-'
+            && buf[tstart + 10] == b'e'
+        {
+            0
+        } else if tlen == 12
+            && buf[tstart] == b'r'
+            && buf[tstart + 7] == b'-'
+            && buf[tstart + 8] == b'c'
+            && buf[tstart + 11] == b'p'
+        {
+            1
+        } else if tlen == 14
+            && buf[tstart] == b'c'
+            && buf[tstart + 1] == b'r'
+            && buf[tstart + 13] == b's'
+        {
+            2
+        } else {
+            return None;
+        }
+    } else {
+        if tlen == 9
+            && buf[tstart] == b's'
+            && buf[tstart + 4] == b'-'
+            && buf[tstart + 5] == b's'
+            && buf[tstart + 8] == b'e'
+        {
+            0
+        } else if tlen == 11
+            && buf[tstart] == b's'
+            && buf[tstart + 4] == b'-'
+            && buf[tstart + 5] == b'o'
+            && buf[tstart + 10] == b'n'
+        {
+            1
+        } else if tlen == 12
+            && buf[tstart] == b'c'
+            && buf[tstart + 5] == b'-'
+            && buf[tstart + 6] == b'o'
+            && buf[tstart + 11] == b'n'
+        {
+            2
+        } else {
+            return None;
+        }
+    };
+    let mut param_i: usize = tok_i;
+    let mut params: usize = 0;
+    while param_i < n {
+        let mut sp_i: usize = param_i;
+        while sp_i < n && (buf[sp_i] == b' ' || buf[sp_i] == b'\t') {
+            sp_i += 1;
+        }
+        param_i = sp_i;
+        if param_i >= n {
+            break;
+        }
+        if kind == 2 || buf[param_i] != b';' {
+            return None;
+        }
+        param_i += 1;
+        if param_i < n && buf[param_i] == b' ' {
+            param_i += 1;
+        }
+        if param_i >= n {
+            return None;
+        }
+        let pk_first = buf[param_i];
+        if !((pk_first >= b'a' && pk_first <= b'z') || pk_first == b'*') {
+            return None;
+        }
+        let pk_start = param_i;
+        let mut pk_i: usize = pk_start + 1;
+        while pk_i < n {
+            let b = buf[pk_i];
+            let ok = (b >= b'a' && b <= b'z')
+                || (b >= b'0' && b <= b'9')
+                || b == b'_'
+                || b == b'-'
+                || b == b'.'
+                || b == b'*';
+            if !ok {
+                break;
+            }
+            pk_i += 1;
+        }
+        param_i = pk_i;
+        if param_i < n && buf[param_i] == b'=' {
+            param_i += 1;
+            if param_i >= n {
+                return None;
+            }
+            if buf[param_i] == b'"' {
+                param_i += 1;
+                let mut pq_i: usize = param_i;
+                let mut q_closed = false;
+                while pq_i < n {
+                    let qb = buf[pq_i];
+                    if qb == b'"' {
+                        q_closed = true;
+                        break;
+                    }
+                    if qb < 0x20 || qb > 0x7E {
+                        return None;
+                    }
+                    pq_i += 1;
+                }
+                if !q_closed {
+                    return None;
+                }
+                param_i = pq_i + 1;
+            } else {
+                let mut pv_i: usize = param_i;
+                while pv_i < n {
+                    let vb = buf[pv_i];
+                    if vb == b';' || vb == b' ' || vb == b'\t' {
+                        break;
+                    }
+                    if vb < 0x21 || vb > 0x7E {
+                        return None;
+                    }
+                    pv_i += 1;
+                }
+                if pv_i == param_i {
+                    return None;
+                }
+                param_i = pv_i;
+            }
+        }
+        params += 1;
+    }
+    Some((code, params))
+}
+
+/// Stateful W3C Fetch Metadata (`Sec-Fetch-Site`/`Mode`/`Dest`) batch CSRF evaluator
+/// modeling `marbhttp-header-secure/src/browser_sec.rs::evaluate_fetch_metadata`.
+/// Validates each request tuple's enum bounds (`site <= 3`, `mode <= 4`, `safe <= 1`)
+/// and partitions the batch into `(allowed, rejected)` with `allowed + rejected == sites.len()`.
+#[total]
+pub fn sec_fetch_metadata_batch_eval_loop(
+    sites: &[u8],
+    modes: &[u8],
+    dests: &[u8],
+    safe_flags: &[u8],
+) -> Option<(usize, usize)>
+    ensures { (a : ℕ) → (r : ℕ) → result ≡ Some (a, r) → a + r ≡ length sites.now }
+{
+    let n = sites.len();
+    if modes.len() != n || dests.len() != n || safe_flags.len() != n {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut allowed: usize = 0;
+    let mut rejected: usize = 0;
+    while i < n {
+        let site = sites[i];
+        let mode = modes[i];
+        let dest = dests[i];
+        let safe = safe_flags[i];
+        if site > 3 || mode > 4 || safe > 1 {
+            return None;
+        }
+        let allow = site == 0
+            || site == 1
+            || site == 3
+            || (mode == 1 && safe == 1 && (dest == 0 || dest == 1 || dest == 2));
+        if allow {
+            allowed += 1;
+        } else {
+            rejected += 1;
+        }
+        i += 1;
+    }
+    Some((allowed, rejected))
+}
+

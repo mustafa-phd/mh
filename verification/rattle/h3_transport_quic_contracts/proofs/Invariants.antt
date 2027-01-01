@@ -2,6 +2,9 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.h3_transport_quic_contracts.crate.given use
+    quic_version_info_decode_walk-given,
+    quic_select_compatible_version_walk-given,
+    quic_validate_server_version_downgrade_walk-given,
     quic_varint_sequence_decode_loop-given,
     decode_quic_packet_number-given,
     decode_quic_varint_slice-given,
@@ -331,4 +334,42 @@ quic_varint_sequence_decode_loop = record {
     × (now.pos ≤ now.n)
     × (now.cnt ≤ now.max_items);
   loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub quic_version_info_decode_walk {𝓁} : quic_version_info_decode_walk-given {𝓁, _}
+quic_version_info_decode_walk = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.grease_cnt ≤ now.other_cnt)
+    × (4 + now.other_cnt * 4 ≡ now.pos);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub quic_select_compatible_version_walk {𝓁} : quic_select_compatible_version_walk-given {𝓁, _}
+quic_select_compatible_version_walk = record {
+  loop-ci = λ now.
+    (now.nc ≡ length now.client_other.now)
+    × (now.ci ≤ now.nc);
+  loop-ci-measure = λ now. length now.client_other - now.ci;
+  loop-si = λ now.
+    (now.ns ≡ length now.server_supported.now)
+    × (now.si ≤ now.ns);
+  loop-si-measure = λ now. length now.server_supported - now.si;
+}
+
+abbrev pub quic_validate_server_version_downgrade_walk {𝓁} : quic_validate_server_version_downgrade_walk-given {𝓁, _}
+quic_validate_server_version_downgrade_walk = record {
+  loop-s_check = λ now.
+    (now.ns ≡ length now.server_other.now)
+    × (now.s_check ≤ now.ns);
+  loop-s_check-measure = λ now. length now.server_other - now.s_check;
+  loop-ci = λ now.
+    (now.nc ≡ length now.client_offered.now)
+    × (now.ci ≤ now.nc);
+  loop-ci-measure = λ now. length now.client_offered - now.ci;
+  loop-sj = λ now.
+    (now.ns ≡ length now.server_other.now)
+    × (now.sj ≤ now.ns);
+  loop-sj-measure = λ now. length now.server_other - now.sj;
 }

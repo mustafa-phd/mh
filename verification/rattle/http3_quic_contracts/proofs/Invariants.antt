@@ -2,6 +2,11 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.http3_quic_contracts.crate.given use
+    ohttp_key_configs_list_walk_slice-given,
+    ohttp_encapsulated_req_frame_walk-given,
+    ohttp_encapsulated_res_frame_walk-given,
+    h3_capsule_data_fin_truncation_walk-given,
+    masque_connect_ip_reconcile_loop-given,
     h3_capsule_stream_walk-given,
     h3_frame_stream_dispatch_walk-given,
     masque_ip_prefix_route_walk-given,
@@ -402,4 +407,66 @@ masque_ip_prefix_route_walk = record {
     × (now.pos ≤ now.n)
     × (now.v4_cnt + now.v6_cnt ≤ now.max_routes);
   loop-pos-measure = λ now. length now.entries - now.pos;
+}
+
+abbrev pub ohttp_key_configs_list_walk_slice {𝓁} : ohttp_key_configs_list_walk_slice-given {𝓁, _}
+ohttp_key_configs_list_walk_slice = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.cfgs ≤ now.max_configs);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-s_pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.entry_end ≤ now.n)
+    × (now.s_pos ≤ now.entry_end);
+  loop-s_pos-measure = λ now. now.entry_end - now.s_pos;
+}
+
+abbrev pub ohttp_encapsulated_req_frame_walk {𝓁} : ohttp_encapsulated_req_frame_walk-given {𝓁, _}
+ohttp_encapsulated_req_frame_walk = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.reqs ≤ now.max_reqs)
+    × (now.ct_bytes ≤ now.pos);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub ohttp_encapsulated_res_frame_walk {𝓁} : ohttp_encapsulated_res_frame_walk-given {𝓁, _}
+ohttp_encapsulated_res_frame_walk = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.resps ≤ now.max_resps)
+    × (now.ct_bytes ≤ now.pos);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub h3_capsule_data_fin_truncation_walk {𝓁} : h3_capsule_data_fin_truncation_walk-given {𝓁, _}
+h3_capsule_data_fin_truncation_walk = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.caps ≤ now.max_capsules);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub masque_connect_ip_reconcile_loop {𝓁} : masque_connect_ip_reconcile_loop-given {𝓁, _}
+masque_connect_ip_reconcile_loop = record {
+  loop-ai = λ now.
+    (now.na ≡ length now.assigned_ids.now)
+    × (now.na ≤ now.max_entries)
+    × (now.ai ≤ now.na);
+  loop-ai-measure = λ now. length now.assigned_ids - now.ai;
+  loop-pi = λ now.
+    (now.np ≡ length now.pending_ids.now)
+    × (now.np ≤ now.max_entries)
+    × (now.pi ≤ now.np)
+    × (now.remaining ≤ now.pi);
+  loop-pi-measure = λ now. length now.pending_ids - now.pi;
+  loop-aj = λ now.
+    (now.na ≡ length now.assigned_ids.now)
+    × (now.aj ≤ now.na);
+  loop-aj-measure = λ now. length now.assigned_ids - now.aj;
 }

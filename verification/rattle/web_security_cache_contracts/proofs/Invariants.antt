@@ -2,6 +2,8 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.web_security_cache_contracts.crate.given use
+    proxy_status_list_scan_loop-given,
+    proxy_status_error_and_status_scan-given,
     validate_csp_directive_name_slice-given,
     validate_csp_wire_slice-given
 from Rattle.web_security_cache_contracts.specs use
@@ -9,7 +11,7 @@ from Rattle.web_security_cache_contracts.specs use
     all_csp_wire_bytes,
     is_csp_name_byte_spec,
     valid_csp_name_spec
-from RattleGenerated.Prelude use Some, drop, length, true, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from RattleGenerated.Prelude use Some, drop, length, true, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
 from native.List use get_elem?
 
 abbrev pub validate_csp_wire_slice {𝓁} : validate_csp_wire_slice-given {𝓁, _}
@@ -33,4 +35,71 @@ validate_csp_directive_name_slice = record {
     × ((j : ℕ) → j < now.i → (b : ℕ) → get_elem? now.buf.now j ≡ Some b
         → is_csp_name_byte_spec b ≡ true);
   loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub proxy_status_list_scan_loop {𝓁} : proxy_status_list_scan_loop-given {𝓁, _}
+proxy_status_list_scan_loop = record {
+  loop-lead_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.lead_i ≤ now.n);
+  loop-lead_i-measure = λ now. length now.buf - now.lead_i;
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.entries ≤ 64)
+    × (now.total_params ≤ now.entries * 16);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-qi = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.qstart ≤ now.qi)
+    × (now.qi ≤ now.n);
+  loop-qi-measure = λ now. length now.buf - now.qi;
+  loop-ti = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.tstart ≤ now.ti)
+    × (now.ti ≤ now.n);
+  loop-ti-measure = λ now. length now.buf - now.ti;
+  loop-ppos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.ppos ≤ now.n)
+    × (now.p_cnt ≤ 16);
+  loop-ppos-measure = λ now. length now.buf - now.ppos;
+  loop-sp_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.ppos ≤ now.sp_i)
+    × (now.sp_i ≤ now.n);
+  loop-sp_i-measure = λ now. length now.buf - now.sp_i;
+  loop-ki = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.ppos ≤ now.ki)
+    × (now.ki ≤ now.n);
+  loop-ki-measure = λ now. length now.buf - now.ki;
+  loop-pqi = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pv_start ≤ now.pqi)
+    × (now.pqi ≤ now.n);
+  loop-pqi-measure = λ now. length now.buf - now.pqi;
+  loop-pvi = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pv_start ≤ now.pvi)
+    × (now.pvi ≤ now.n);
+  loop-pvi-measure = λ now. length now.buf - now.pvi;
+  loop-ows_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.ows_i)
+    × (now.ows_i ≤ now.n);
+  loop-ows_i-measure = λ now. length now.buf - now.ows_i;
+  loop-ows2 = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.ows2)
+    × (now.ows2 ≤ now.n);
+  loop-ows2-measure = λ now. length now.buf - now.ows2;
+}
+
+abbrev pub proxy_status_error_and_status_scan {𝓁} : proxy_status_error_and_status_scan-given {𝓁, _}
+proxy_status_error_and_status_scan = record {
+  loop-ei = λ now.
+    (now.elen ≡ length now.error_token.now)
+    × (now.ei ≤ now.elen);
+  loop-ei-measure = λ now. length now.error_token - now.ei;
 }

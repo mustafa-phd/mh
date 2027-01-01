@@ -366,5 +366,245 @@ pub fn websocket_handshake_concat_len(key_b64_len: usize) -> Option<usize>
     }
 }
 
+/// RFC 9209 `Proxy-Status` Structured Field List scanner modeling
+/// `marbhttp-header-secure/src/proxy_status.rs::parse_proxy_status` and
+/// `marbhttp-header-secure/src/proxy_status.rs::MAX_PROXY_STATUS_ENTRIES`.
+/// Enforces `len <= 8192` (`specs.proxy_status_header_len_valid_spec`), `entries <= 64`
+/// (`specs.proxy_status_entries_bounded_spec`), `params <= 16` (`specs.proxy_status_params_bounded_spec`),
+/// `param_len <= 1024` (`specs.proxy_status_param_len_valid_spec`), SP/HTAB OWS outside tokens
+/// (`specs.proxy_status_is_ows_spec`), and rejects HTAB/CTL inside quoted strings
+/// (`specs.proxy_status_qstr_byte_spec`). Returns `Some((entries, total_params))`.
+#[total]
+pub fn proxy_status_list_scan_loop(buf: &[u8]) -> Option<(usize, usize)>
+    ensures { length buf.now ≡ 0 → result ≡ None }
+    ensures { (entries : ℕ) → (params : ℕ) → result ≡ Some (entries, params) → (1 ≤ entries) × (entries ≤ 64) × (params ≤ entries * 16) }
+{
+    let n = buf.len();
+    if n == 0 || n > 8192 {
+        return None;
+    }
+    let mut lead_i: usize = 0;
+    while lead_i < n && (buf[lead_i] == b' ' || buf[lead_i] == b'\t') {
+        lead_i += 1;
+    }
+    let mut pos: usize = lead_i;
+    if pos >= n {
+        return None;
+    }
+    let mut entries: usize = 0;
+    let mut total_params: usize = 0;
+    while pos < n {
+        if entries >= 64 {
+            return None;
+        }
+        let b0 = buf[pos];
+        if b0 == b'"' {
+            pos += 1;
+            let qstart = pos;
+            let mut qi: usize = pos;
+            while qi < n && buf[qi] != b'"' {
+                let c = buf[qi];
+                if c == b'\\' {
+                    if qi + 1 >= n {
+                        return None;
+                    }
+                    let esc = buf[qi + 1];
+                    if esc != b'"' && esc != b'\\' {
+                        return None;
+                    }
+                    qi += 2;
+                } else if c < 0x20 || c > 0x7E {
+                    return None;
+                } else {
+                    qi += 1;
+                }
+            }
+            if qi >= n || buf[qi] != b'"' || qi - qstart > 1024 {
+                return None;
+            }
+            pos = qi + 1;
+        } else if (b0 >= b'a' && b0 <= b'z') || (b0 >= b'A' && b0 <= b'Z') || b0 == b'*' {
+            let tstart = pos;
+            let mut ti: usize = pos;
+            while ti < n {
+                let c = buf[ti];
+                let ok = (c >= b'a' && c <= b'z')
+                    || (c >= b'A' && c <= b'Z')
+                    || (c >= b'0' && c <= b'9')
+                    || c == b'!'
+                    || c == b'#'
+                    || c == b'$'
+                    || c == b'%'
+                    || c == b'&'
+                    || c == b'\''
+                    || c == b'*'
+                    || c == b'+'
+                    || c == b'-'
+                    || c == b'.'
+                    || c == b'^'
+                    || c == b'_'
+                    || c == b'`'
+                    || c == b'|'
+                    || c == b'~'
+                    || c == b':'
+                    || c == b'/';
+                if !ok {
+                    break;
+                }
+                ti += 1;
+            }
+            if ti - tstart > 1024 {
+                return None;
+            }
+            pos = ti;
+        } else {
+            return None;
+        }
+        let mut p_cnt: usize = 0;
+        let mut ppos: usize = pos;
+        while ppos < n && buf[ppos] == b';' {
+            ppos += 1;
+            let mut sp_i: usize = ppos;
+            while sp_i < n && buf[sp_i] == b' ' {
+                sp_i += 1;
+            }
+            ppos = sp_i;
+            if ppos >= n || p_cnt >= 16 {
+                return None;
+            }
+            let k0 = buf[ppos];
+            if !((k0 >= b'a' && k0 <= b'z') || k0 == b'*') {
+                return None;
+            }
+            let mut ki: usize = ppos;
+            while ki < n {
+                let c = buf[ki];
+                let ok = (c >= b'a' && c <= b'z')
+                    || (c >= b'0' && c <= b'9')
+                    || c == b'_'
+                    || c == b'-'
+                    || c == b'.'
+                    || c == b'*';
+                if !ok {
+                    break;
+                }
+                ki += 1;
+            }
+            ppos = ki;
+            if ppos < n && buf[ppos] == b'=' {
+                ppos += 1;
+                if ppos >= n {
+                    return None;
+                }
+                let v0 = buf[ppos];
+                if v0 == b'"' {
+                    ppos += 1;
+                    let pv_start = ppos;
+                    let mut pqi: usize = ppos;
+                    while pqi < n && buf[pqi] != b'"' {
+                        let c = buf[pqi];
+                        if c == b'\\' {
+                            if pqi + 1 >= n {
+                                return None;
+                            }
+                            let esc = buf[pqi + 1];
+                            if esc != b'"' && esc != b'\\' {
+                                return None;
+                            }
+                            pqi += 2;
+                        } else if c < 0x20 || c > 0x7E {
+                            return None;
+                        } else {
+                            pqi += 1;
+                        }
+                    }
+                    if pqi >= n || buf[pqi] != b'"' || pqi - pv_start > 1024 {
+                        return None;
+                    }
+                    ppos = pqi + 1;
+                } else {
+                    let pv_start = ppos;
+                    let mut pvi: usize = ppos;
+                    while pvi < n && buf[pvi] != b';' && buf[pvi] != b',' && buf[pvi] != b' ' && buf[pvi] != b'\t' {
+                        let c = buf[pvi];
+                        if c <= 0x20 || c > 0x7E {
+                            return None;
+                        }
+                        pvi += 1;
+                    }
+                    if pvi == pv_start || pvi - pv_start > 1024 {
+                        return None;
+                    }
+                    ppos = pvi;
+                }
+            }
+            p_cnt += 1;
+            total_params += 1;
+        }
+        pos = ppos;
+        entries += 1;
+        let mut ows_i: usize = pos;
+        while ows_i < n && (buf[ows_i] == b' ' || buf[ows_i] == b'\t') {
+            ows_i += 1;
+        }
+        pos = ows_i;
+        if pos >= n {
+            break;
+        }
+        if buf[pos] != b',' {
+            return None;
+        }
+        pos += 1;
+        let mut ows2: usize = pos;
+        while ows2 < n && (buf[ows2] == b' ' || buf[ows2] == b'\t') {
+            ows2 += 1;
+        }
+        pos = ows2;
+        if pos >= n {
+            return None;
+        }
+    }
+    Some((entries, total_params))
+}
+
+/// RFC 9209 §2.1.4 & §2.3 `Proxy-Status` `received-status` and `error` token validator modeling
+/// `marbhttp-header-secure/src/proxy_status.rs::ProxyErrorType`.
+/// Validates `status_bytes` as a 3-digit HTTP status `100..=999` (`specs.proxy_status_received_status_valid_spec`)
+/// and validates `error_token` against standard RFC 9209 error-token length `9..=34`
+/// (`specs.proxy_status_error_token_len_spec`) and lowercase ASCII + underscore syntax (rejecting HTAB/CTL).
+#[total]
+pub fn proxy_status_error_and_status_scan(
+    status_bytes: &[u8],
+    error_token: &[u8],
+) -> Option<u16>
+    ensures { (code : ℕ) → result ≡ Some code → (100 ≤ code) × (code ≤ 999) }
+{
+    if status_bytes.len() != 3 {
+        return None;
+    }
+    let d0 = status_bytes[0];
+    let d1 = status_bytes[1];
+    let d2 = status_bytes[2];
+    if d0 < b'1' || d0 > b'9' || d1 < b'0' || d1 > b'9' || d2 < b'0' || d2 > b'9' {
+        return None;
+    }
+    let elen = error_token.len();
+    if elen < 9 || elen > 34 {
+        return None;
+    }
+    let mut ei: usize = 0;
+    while ei < elen {
+        let c = error_token[ei];
+        let ok = (c >= b'a' && c <= b'z') || c == b'_';
+        if !ok {
+            return None;
+        }
+        ei += 1;
+    }
+    let code: u16 = ((d0 - b'0') as u16) * 100 + ((d1 - b'0') as u16) * 10 + ((d2 - b'0') as u16);
+    Some(code)
+}
+
+
 
 

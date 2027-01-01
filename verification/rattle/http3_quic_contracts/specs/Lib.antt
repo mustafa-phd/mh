@@ -67,3 +67,56 @@ wt_uni_stream_type_valid_spec stype = eqb stype 84
 abbrev pub wt_bidi_signal_valid_spec : ℕ → Bool
 wt_bidi_signal_valid_spec sig = eqb sig 65
 
+abbrev pub ohttp_aead_valid_spec : ℕ → Bool
+ohttp_aead_valid_spec aead_id =
+  not (eqb aead_id 65535) && (eqb aead_id 1 || eqb aead_id 2 || eqb aead_id 3)
+
+abbrev pub ohttp_kdf_valid_spec : ℕ → Bool
+ohttp_kdf_valid_spec kdf_id = eqb kdf_id 1 || eqb kdf_id 2 || eqb kdf_id 3
+
+abbrev pub ohttp_kem_enc_len_spec : ℕ → Option ℕ
+ohttp_kem_enc_len_spec kem_id =
+  cond (eqb kem_id 16) (Some 65)
+    (cond (eqb kem_id 17) (Some 97)
+      (cond (eqb kem_id 18) (Some 133)
+        (cond (eqb kem_id 32) (Some 32)
+          (cond (eqb kem_id 33) (Some 56) None))))
+
+abbrev pub ohttp_response_nonce_len_spec : ℕ → Option ℕ
+ohttp_response_nonce_len_spec aead_id =
+  cond (eqb aead_id 1) (Some 16)
+    (cond (eqb aead_id 2 || eqb aead_id 3) (Some 32) None)
+
+abbrev pub ohttp_req_bounds_spec : ℕ → ℕ → ℕ → Bool
+ohttp_req_bounds_spec enc_len tag_len buf_len =
+  leb (7 + enc_len + tag_len) buf_len
+
+abbrev pub ohttp_res_bounds_spec : ℕ → ℕ → ℕ → Bool
+ohttp_res_bounds_spec nonce_len tag_len buf_len =
+  leb (nonce_len + tag_len) buf_len
+
+abbrev pub ohttp_key_config_entry_len_spec : ℕ → ℕ → Bool
+ohttp_key_config_entry_len_spec sym_len rem_len =
+  ltb 0 sym_len && eqb (sym_len % 4) 0 && leb sym_len rem_len
+
+abbrev pub h3_capsule_fin_clean_spec : ℕ → Bool → Bool
+h3_capsule_fin_clean_spec pending_rem is_fin =
+  cond is_fin (eqb pending_rem 0) true
+
+abbrev pub h3_capsule_reader_buf_bounded_spec : ℕ → ℕ → Bool
+h3_capsule_reader_buf_bounded_spec buffered max_cap =
+  leb buffered max_cap
+
+abbrev pub masque_ip_entries_bounded_spec : ℕ → ℕ → Bool
+masque_ip_entries_bounded_spec count max_entries =
+  ltb 0 max_entries && leb count max_entries
+
+abbrev pub masque_ip_range_ordered_spec : ℕ → ℕ → Bool
+masque_ip_range_ordered_spec start_ip end_ip =
+  leb start_ip end_ip
+
+abbrev pub masque_ip_reconcile_cap_spec : ℕ → ℕ → ℕ → Bool
+masque_ip_reconcile_cap_spec assigned pending max_entries =
+  leb assigned max_entries && leb pending max_entries
+
+

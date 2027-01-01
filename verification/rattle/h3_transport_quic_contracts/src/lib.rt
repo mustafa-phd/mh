@@ -2301,3 +2301,136 @@ pub fn quic_varint_sequence_decode_loop(buf: &[u8], max_items: usize) -> Option<
     }
     Some((cnt, pos))
 }
+
+/// RFC 9368 §3 QUIC `version_information` transport-parameter decoder modeling
+/// `marbhttp-h3/src/quic.rs::decode_version_information` and `marbhttp-h3/src/quic.rs::is_grease_quic_version`.
+/// Validates 4-byte alignment (`specs.quic_version_info_len_valid_spec`), non-zero `chosen_version`
+/// and non-zero `other_versions` (`specs.quic_version_nonzero_spec`), and counts GREASE versions
+/// (`specs.quic_is_grease_version_spec`). Returns `Some((chosen_version, other_count, grease_count))`.
+#[total]
+pub fn quic_version_info_decode_walk(buf: &[u8]) -> Option<(u32, usize, usize)>
+    ensures { (cv : ℕ) → (oc : ℕ) → (gc : ℕ) → result ≡ Some (cv, oc, gc) → (0 < cv) × (gc ≤ oc) × (4 + oc * 4 ≡ length buf.now) }
+{
+    let n = buf.len();
+    if n < 4 || (n % 4) != 0 {
+        return None;
+    }
+    let chosen: u32 = ((buf[0] as u32) << 24)
+        | ((buf[1] as u32) << 16)
+        | ((buf[2] as u32) << 8)
+        | (buf[3] as u32);
+    if chosen == 0 {
+        return None;
+    }
+    let mut pos: usize = 4;
+    let mut other_cnt: usize = 0;
+    let mut grease_cnt: usize = 0;
+    while pos < n {
+        let v: u32 = ((buf[pos] as u32) << 24)
+            | ((buf[pos + 1] as u32) << 16)
+            | ((buf[pos + 2] as u32) << 8)
+            | (buf[pos + 3] as u32);
+        if v == 0 {
+            return None;
+        }
+        if (v & 0x0f0f_0f0f) == 0x0a0a_0a0a {
+            grease_cnt += 1;
+        }
+        other_cnt += 1;
+        pos += 4;
+    }
+    Some((chosen, other_cnt, grease_cnt))
+}
+
+/// RFC 9368 §5.2 server-side compatible QUIC version selection loop modeling
+/// `marbhttp-h3/src/quic.rs::select_compatible_version` and `marbhttp-h3/src/quic.rs::is_compatible_quic_version`.
+/// Skips GREASE versions (`specs.quic_is_grease_version_spec`) and selects the first client-offered
+/// version that is compatible with `client_initial` (`specs.quic_is_compatible_version_spec`) and
+/// present in `server_supported`.
+#[total]
+pub fn quic_select_compatible_version_walk(
+    client_initial: u32,
+    client_chosen: u32,
+    client_other: &[u32],
+    server_supported: &[u32],
+) -> Option<u32>
+    ensures { (sel : ℕ) → result ≡ Some sel → 0 < sel }
+{
+    if client_initial == 0 || client_chosen != client_initial {
+        return None;
+    }
+    let nc = client_other.len();
+    let ns = server_supported.len();
+    let mut ci: usize = 0;
+    while ci < nc {
+        let offered = client_other[ci];
+        let is_grease = (offered & 0x0f0f_0f0f) == 0x0a0a_0a0a;
+        let is_compat = offered != 0
+            && (client_initial == offered
+                || (client_initial == 1 && offered == 0x6b33_43cf)
+                || (client_initial == 0x6b33_43cf && offered == 1));
+        if !is_grease && is_compat {
+            let mut si: usize = 0;
+            while si < ns {
+                if server_supported[si] == offered {
+                    return Some(offered);
+                }
+                si += 1;
+            }
+        }
+        ci += 1;
+    }
+    None
+}
+
+/// RFC 9368 §6.2 client-side downgrade-protection verification loop modeling
+/// `marbhttp-h3/src/quic.rs::validate_server_version_information`.
+/// Verifies `server_chosen == negotiated`, `negotiated` is listed in `server_other`, and no
+/// higher-priority non-GREASE version in `client_offered` before `negotiated` was also advertised
+/// by the server (`specs.quic_is_grease_version_spec`, `specs.quic_version_nonzero_spec`).
+#[total]
+pub fn quic_validate_server_version_downgrade_walk(
+    negotiated: u32,
+    server_chosen: u32,
+    client_offered: &[u32],
+    server_other: &[u32],
+) -> bool
+    ensures { negotiated ≡ 0 → result ≡ false }
+{
+    if negotiated == 0 || server_chosen != negotiated {
+        return false;
+    }
+    let ns = server_other.len();
+    let mut s_check: usize = 0;
+    let mut neg_in_server = false;
+    while s_check < ns {
+        if server_other[s_check] == negotiated {
+            neg_in_server = true;
+            break;
+        }
+        s_check += 1;
+    }
+    if !neg_in_server {
+        return false;
+    }
+    let nc = client_offered.len();
+    let mut ci: usize = 0;
+    while ci < nc {
+        let pref = client_offered[ci];
+        if pref == negotiated {
+            return true;
+        }
+        if (pref & 0x0f0f_0f0f) != 0x0a0a_0a0a {
+            let mut sj: usize = 0;
+            while sj < ns {
+                if server_other[sj] == pref {
+                    return false;
+                }
+                sj += 1;
+            }
+        }
+        ci += 1;
+    }
+    false
+}
+

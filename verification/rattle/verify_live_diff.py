@@ -440,8 +440,9 @@ def audit_live_citations(repo_root: Path, rattle_root: Path) -> Tuple[int, List[
 
 LIVE_DIFF_TESTS = r'''
 use marbhttp_body::codec::{
-    ContentEncoding, DecompressionGuard, DecompressionGuardConfig, DeflateDecoder, GzipDecoder,
-    ZlibDecoder, ZstdDecoder,
+    parse_dcb_header, parse_dcz_header, ContentEncoding, DecompressionGuard,
+    DecompressionGuardConfig, DeflateDecoder, GzipDecoder, ZlibDecoder, ZstdDecoder, DCB_MAGIC,
+    DCZ_MAGIC,
 };
 use marbhttp_body::{
     validate_boundary, ChunkedDecoder, MultipartConfig, MultipartDecoder, Step, StreamCodec,
@@ -453,16 +454,29 @@ use marbhttp_h2::h2c::decode_http2_settings_into;
 use marbhttp_h2::{HeaderBlockScratch, HpackDecoder, HpackEncoder};
 use marbhttp_h3::masque::{decode_h3_masque_datagram, encode_h3_masque_datagram};
 use marbhttp_h3::qpack::decode_prefixed_int;
-use marbhttp_h3::quic::parse_quic_packet_header;
+use marbhttp_h3::quic::{
+    decode_version_information, parse_quic_packet_header, select_compatible_version,
+    validate_server_version_information,
+};
 use marbhttp_h3::{decode_varint, encode_varint, H3FrameHeader, QpackDecoder, QpackEncoder, QpackScratch};
 use marbhttp_header::lazy::parse_heads_batch;
 use marbhttp_header::range::{parse_byte_ranges_into, ByteRangeSpec};
 use marbhttp_header_secure::auth::{is_valid_token68, parse_authorization};
+use marbhttp_header_secure::browser_sec::{
+    evaluate_fetch_metadata, ClearSiteData, CrossOriginEmbedderPolicy, CrossOriginOpenerPolicy,
+    CrossOriginResourcePolicy, FetchMetadataDecision, PermissionsPolicy, SecFetchDest,
+    SecFetchMode, SecFetchSite,
+};
+use marbhttp_header_secure::compression_dict::UseAsDictionary;
 use marbhttp_header_secure::content_disposition::parse_content_disposition;
 use marbhttp_header_secure::cookie::parse_set_cookie_strict;
 use marbhttp_header_secure::forwarded::parse_ipv4_addr;
 use marbhttp_header_secure::http_sig::parse_signature_input;
 use marbhttp_header_secure::huffman::huffman_encoded_len;
+use marbhttp_header_secure::ohttp::{
+    parse_encapsulated_request, parse_encapsulated_response, parse_key_config, HpkeAeadId,
+};
+use marbhttp_header_secure::proxy_status::parse_proxy_status;
 use marbhttp_header_secure::range::parse_content_range;
 use marbhttp_header_secure::redirect::{classify_redirect, RedirectRelation};
 use marbhttp_header_secure::uri::{form_decode_cow, normalize_path_cow, parse_authority_bytes};
@@ -609,6 +623,52 @@ fn live_diff_domain1_zstd_brotli_deflate() {
     assert_eq!(
         body_decompression_contracts::content_encoding_header_layers_scan(b"br, gzip, zstd", 4),
         Some(3)
+    );
+
+    // 5. Wave 124-F2: RFC 9842 Compression Dictionaries (dcb/dcz magic+hash & Use-As-Dictionary)
+    let mut dcb_hdr = Vec::new();
+    dcb_hdr.extend_from_slice(&DCB_MAGIC);
+    dcb_hdr.extend_from_slice(&sha);
+    dcb_hdr.extend_from_slice(b"payload");
+    assert_eq!(parse_dcb_header(&dcb_hdr), Some(sha));
+    assert_eq!(
+        body_decompression_contracts::rfc9842_dcb_header_verify_loop(&dcb_hdr, &sha, 4096, 8192, 65536),
+        Some(36)
+    );
+    assert_eq!(
+        body_decompression_contracts::rfc9842_dcb_header_verify_loop(&dcb_hdr, &[0u8; 32], 4096, 8192, 65536),
+        None
+    );
+    assert_eq!(
+        body_decompression_contracts::rfc9842_dcb_header_verify_loop(&dcb_hdr[..10], &sha, 4096, 8192, 65536),
+        None
+    );
+
+    let mut dcz_hdr = Vec::new();
+    dcz_hdr.extend_from_slice(&DCZ_MAGIC);
+    dcz_hdr.extend_from_slice(&sha);
+    dcz_hdr.extend_from_slice(b"zstd");
+    assert_eq!(parse_dcz_header(&dcz_hdr), Some(sha));
+    assert_eq!(
+        body_decompression_contracts::rfc9842_dcz_header_verify_loop(&dcz_hdr, &sha, 4096, 8192, 65536),
+        Some(40)
+    );
+    assert_eq!(
+        body_decompression_contracts::rfc9842_dcz_header_verify_loop(&dcb_hdr, &sha, 4096, 8192, 65536),
+        None
+    );
+
+    let uad_ok = b"match=\"/app/*\", id=\"v1\"";
+    let avail_ok = b":AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=:";
+    assert!(UseAsDictionary::parse(uad_ok).is_ok());
+    assert!(
+        body_decompression_contracts::rfc9842_use_as_dictionary_scan_loop(uad_ok, avail_ok).is_some()
+    );
+    let uad_no_match = b"id=\"v1\"";
+    assert!(UseAsDictionary::parse(uad_no_match).is_err());
+    assert_eq!(
+        body_decompression_contracts::rfc9842_use_as_dictionary_scan_loop(uad_no_match, avail_ok),
+        None
     );
 }
 
@@ -783,6 +843,165 @@ fn live_diff_domain4_quic_h3() {
         http3_quic_contracts::masque_ip_prefix_route_walk(&[4, 33], 8),
         None
     );
+
+    // 6. Wave 124-F2: RFC 9458 OHTTP key config / request / response & 0xFFFF AEAD rejection
+    let mut ohttp_kc = Vec::new();
+    ohttp_kc.push(0x01); // key_id
+    ohttp_kc.extend_from_slice(&0x0020u16.to_be_bytes()); // DHKEM(X25519) -> 32-byte pk
+    ohttp_kc.extend_from_slice(&[0x42u8; 32]);
+    ohttp_kc.extend_from_slice(&4u16.to_be_bytes()); // 1 symmetric alg pair (4 bytes)
+    ohttp_kc.extend_from_slice(&0x0001u16.to_be_bytes()); // HKDF-SHA256
+    ohttp_kc.extend_from_slice(&0x0001u16.to_be_bytes()); // AES-128-GCM
+    assert!(parse_key_config(&ohttp_kc).is_ok());
+    let mut ohttp_kc_list = Vec::new();
+    ohttp_kc_list.extend_from_slice(&(ohttp_kc.len() as u16).to_be_bytes());
+    ohttp_kc_list.extend_from_slice(&ohttp_kc);
+    assert_eq!(
+        http3_quic_contracts::ohttp_key_configs_list_walk_slice(&ohttp_kc_list, 4),
+        Some((1, 1, ohttp_kc_list.len()))
+    );
+    // Reject Export-Only 0xFFFF AEAD in OHTTP key config
+    let mut ohttp_kc_bad = ohttp_kc.clone();
+    let klen = ohttp_kc_bad.len();
+    ohttp_kc_bad[klen - 2] = 0xFF;
+    ohttp_kc_bad[klen - 1] = 0xFF;
+    assert!(parse_key_config(&ohttp_kc_bad).is_err());
+    let mut ohttp_kc_bad_list = Vec::new();
+    ohttp_kc_bad_list.extend_from_slice(&(ohttp_kc_bad.len() as u16).to_be_bytes());
+    ohttp_kc_bad_list.extend_from_slice(&ohttp_kc_bad);
+    assert_eq!(
+        http3_quic_contracts::ohttp_key_configs_list_walk_slice(&ohttp_kc_bad_list, 4),
+        None
+    );
+
+    let mut ohttp_req = Vec::new();
+    ohttp_req.push(0x01); // key_id
+    ohttp_req.extend_from_slice(&0x0020u16.to_be_bytes()); // X25519 (enc_len = 32)
+    ohttp_req.extend_from_slice(&0x0001u16.to_be_bytes()); // HKDF-SHA256
+    ohttp_req.extend_from_slice(&0x0001u16.to_be_bytes()); // AES-128-GCM
+    ohttp_req.extend_from_slice(&[0x11u8; 32]); // enc
+    ohttp_req.extend_from_slice(&[0x22u8; 20]); // ciphertext >= 16-byte tag
+    assert!(parse_encapsulated_request(&ohttp_req).is_ok());
+    let mut ohttp_req_framed = Vec::new();
+    ohttp_req_framed.extend_from_slice(&(ohttp_req.len() as u16).to_be_bytes());
+    ohttp_req_framed.extend_from_slice(&ohttp_req);
+    assert_eq!(
+        http3_quic_contracts::ohttp_encapsulated_req_frame_walk(&ohttp_req_framed, 4),
+        Some((1, 20, ohttp_req_framed.len()))
+    );
+    let mut ohttp_req_bad = ohttp_req.clone();
+    ohttp_req_bad[5] = 0xFF;
+    ohttp_req_bad[6] = 0xFF;
+    assert!(parse_encapsulated_request(&ohttp_req_bad).is_err());
+    let mut ohttp_req_bad_framed = Vec::new();
+    ohttp_req_bad_framed.extend_from_slice(&(ohttp_req_bad.len() as u16).to_be_bytes());
+    ohttp_req_bad_framed.extend_from_slice(&ohttp_req_bad);
+    assert_eq!(
+        http3_quic_contracts::ohttp_encapsulated_req_frame_walk(&ohttp_req_bad_framed, 4),
+        None
+    );
+
+    let ohttp_res = [0x33u8; 40]; // 16-byte nonce + 24-byte ciphertext (>= 16-byte tag)
+    assert!(parse_encapsulated_response(&ohttp_res, HpkeAeadId::Aes128Gcm).is_ok());
+    let mut ohttp_res_framed = Vec::new();
+    ohttp_res_framed.extend_from_slice(&(ohttp_res.len() as u16).to_be_bytes());
+    ohttp_res_framed.extend_from_slice(&ohttp_res);
+    assert_eq!(
+        http3_quic_contracts::ohttp_encapsulated_res_frame_walk(&ohttp_res_framed, 0x0001, 4),
+        Some((1, 24, ohttp_res_framed.len()))
+    );
+    assert_eq!(
+        http3_quic_contracts::ohttp_encapsulated_res_frame_walk(&ohttp_res_framed, 0xFFFF, 4),
+        None
+    );
+
+    // 7. Wave 124-F2: RFC 9297 H3 DATA+FIN capsule truncation & RFC 9484 MASQUE CONNECT-IP reconcile
+    assert_eq!(
+        http3_quic_contracts::h3_capsule_data_fin_truncation_walk(&[0x00, 0x03, b'a', b'b', b'c'], 64, 4, true),
+        Some((1, 0, 5))
+    );
+    // Truncated capsule on FIN must be rejected
+    assert_eq!(
+        http3_quic_contracts::h3_capsule_data_fin_truncation_walk(&[0x00, 0x05, b'a', b'b'], 64, 4, true),
+        None
+    );
+    assert_eq!(
+        http3_quic_contracts::masque_connect_ip_reconcile_loop(&[10, 20], &[24, 64], &[0, 1], &[10, 99], 8),
+        Some((2, 1))
+    );
+    assert_eq!(
+        http3_quic_contracts::masque_connect_ip_reconcile_loop(&[10], &[33], &[0], &[10], 8),
+        None
+    );
+
+    // 8. Wave 124-F2: RFC 9368 QUIC Compatible Version Negotiation & GREASE bounds
+    let mut vi_bytes = Vec::new();
+    vi_bytes.extend_from_slice(&0x0000_0001u32.to_be_bytes()); // chosen = v1
+    vi_bytes.extend_from_slice(&0x6b33_43cfu32.to_be_bytes()); // other = v2
+    vi_bytes.extend_from_slice(&0x0000_0001u32.to_be_bytes()); // other = v1
+    let live_vi = decode_version_information(&vi_bytes).unwrap();
+    assert_eq!(
+        h3_transport_quic_contracts::quic_version_info_decode_walk(&vi_bytes),
+        Some((0x0000_0001, 2, 0))
+    );
+    let vi_zero = 0x0000_0000u32.to_be_bytes(); // version 0 -> invalid in both live & model
+    assert!(decode_version_information(&vi_zero).is_err());
+    assert_eq!(
+        h3_transport_quic_contracts::quic_version_info_decode_walk(&vi_zero),
+        None
+    );
+    let mut vi_with_grease = Vec::new();
+    vi_with_grease.extend_from_slice(&0x0000_0001u32.to_be_bytes());
+    vi_with_grease.extend_from_slice(&0x0a0a_0a0au32.to_be_bytes()); // GREASE in other_versions
+    assert!(decode_version_information(&vi_with_grease).is_ok());
+    assert_eq!(
+        h3_transport_quic_contracts::quic_version_info_decode_walk(&vi_with_grease),
+        Some((0x0000_0001, 1, 1))
+    );
+    assert_eq!(
+        h3_transport_quic_contracts::quic_select_compatible_version_walk(
+            0x0000_0001,
+            0x0a0a_0a0a,
+            &[0x0a0a_0a0a],
+            &[0x0000_0001],
+        ),
+        None
+    );
+
+    let live_sel = select_compatible_version(0x0000_0001, &live_vi, &[0x6b33_43cf, 0x0000_0001]).unwrap();
+    let model_sel = h3_transport_quic_contracts::quic_select_compatible_version_walk(
+        0x0000_0001,
+        0x0000_0001,
+        &[0x6b33_43cf, 0x0000_0001],
+        &[0x6b33_43cf, 0x0000_0001],
+    );
+    assert_eq!(model_sel, Some(live_sel));
+
+    let mut srv_vi_bytes = Vec::new();
+    srv_vi_bytes.extend_from_slice(&0x6b33_43cfu32.to_be_bytes());
+    srv_vi_bytes.extend_from_slice(&0x6b33_43cfu32.to_be_bytes());
+    srv_vi_bytes.extend_from_slice(&0x0000_0001u32.to_be_bytes());
+    let live_srv_vi = decode_version_information(&srv_vi_bytes).unwrap();
+    assert!(validate_server_version_information(0x6b33_43cf, &[0x6b33_43cf, 0x0000_0001], &live_srv_vi).is_ok());
+    assert!(h3_transport_quic_contracts::quic_validate_server_version_downgrade_walk(
+        0x6b33_43cf,
+        0x6b33_43cf,
+        &[0x6b33_43cf, 0x0000_0001],
+        &[0x6b33_43cf, 0x0000_0001],
+    ));
+    // Downgrade attack: server chose v1 even though client offered v2 before v1 and server supports v2
+    let mut srv_dg_bytes = Vec::new();
+    srv_dg_bytes.extend_from_slice(&0x0000_0001u32.to_be_bytes());
+    srv_dg_bytes.extend_from_slice(&0x6b33_43cfu32.to_be_bytes());
+    srv_dg_bytes.extend_from_slice(&0x0000_0001u32.to_be_bytes());
+    let live_srv_dg = decode_version_information(&srv_dg_bytes).unwrap();
+    assert!(validate_server_version_information(0x0000_0001, &[0x6b33_43cf, 0x0000_0001], &live_srv_dg).is_err());
+    assert!(!h3_transport_quic_contracts::quic_validate_server_version_downgrade_walk(
+        0x0000_0001,
+        0x0000_0001,
+        &[0x6b33_43cf, 0x0000_0001],
+        &[0x6b33_43cf, 0x0000_0001],
+    ));
 }
 
 #[test]
@@ -826,6 +1045,100 @@ fn live_diff_domain6_cookie_auth_http_sig() {
     assert_eq!(
         header_secure_auth_sig_contracts::http_sig_input_components_scan_loop(sig_in, 16),
         Some((2, 2))
+    );
+
+    // Wave 124-F2: W3C/WHATWG Browser Security Headers & RFC 9651 SFV
+    for &(hdr, expect_mask) in &[
+        (&b"\"cache\", \"cookies\""[..], Some(3u8)),
+        (&b"\"*\""[..], Some(32u8)),
+        (&b"\"cache\", \"prefetchCache\""[..], Some(1u8)),
+        (&b"cache"[..], None),
+        (&b""[..], None),
+    ] {
+        let live_mask = ClearSiteData::parse(hdr).ok().map(|c| c.bits());
+        let model_mask = header_secure_auth_sig_contracts::clear_site_data_header_scan_loop(hdr).map(|(m, _)| m);
+        assert_eq!(live_mask, expect_mask, "Clear-Site-Data live mismatch on {:?}", std::str::from_utf8(hdr));
+        assert_eq!(model_mask, expect_mask, "Clear-Site-Data model mismatch on {:?}", std::str::from_utf8(hdr));
+    }
+
+    for &(pp, expect_ok) in &[
+        (&b"camera=(), geolocation=(self \"https://example.com\")"[..], true),
+        (&b"fullscreen=*"[..], true),
+        (&b"Camera=()"[..], false),
+        (&b""[..], false),
+    ] {
+        let live_ok = PermissionsPolicy::parse(pp).is_ok();
+        let model_ok = header_secure_auth_sig_contracts::permissions_policy_sfv_dict_scan_loop(pp, 8).is_some();
+        assert_eq!(live_ok, expect_ok);
+        assert_eq!(model_ok, expect_ok);
+    }
+
+    assert!(CrossOriginOpenerPolicy::parse_with_params(b"same-origin; report-to=\"ep\"").is_ok());
+    assert_eq!(
+        header_secure_auth_sig_contracts::coop_coep_corp_sfv_item_scan_loop(b"same-origin; report-to=\"ep\"", 0),
+        Some((2, 1))
+    );
+    assert!(CrossOriginEmbedderPolicy::parse_with_params(b"require-corp").is_ok());
+    assert_eq!(
+        header_secure_auth_sig_contracts::coop_coep_corp_sfv_item_scan_loop(b"require-corp", 1),
+        Some((1, 0))
+    );
+    assert!(CrossOriginResourcePolicy::parse(b"same-origin").is_ok());
+    assert_eq!(
+        header_secure_auth_sig_contracts::coop_coep_corp_sfv_item_scan_loop(b"same-origin", 2),
+        Some((1, 0))
+    );
+    assert!(CrossOriginResourcePolicy::parse(b"same-origin; foo=1").is_err());
+    assert_eq!(
+        header_secure_auth_sig_contracts::coop_coep_corp_sfv_item_scan_loop(b"same-origin; foo=1", 2),
+        None
+    );
+
+    assert_eq!(
+        evaluate_fetch_metadata(Some(SecFetchSite::SameOrigin), Some(SecFetchMode::Cors), Some(SecFetchDest::Empty), false),
+        FetchMetadataDecision::Allow
+    );
+    assert_eq!(
+        evaluate_fetch_metadata(Some(SecFetchSite::CrossSite), Some(SecFetchMode::Cors), Some(SecFetchDest::Empty), false),
+        FetchMetadataDecision::Reject
+    );
+    assert_eq!(
+        evaluate_fetch_metadata(Some(SecFetchSite::CrossSite), Some(SecFetchMode::Navigate), Some(SecFetchDest::Document), true),
+        FetchMetadataDecision::Allow
+    );
+    assert_eq!(
+        header_secure_auth_sig_contracts::sec_fetch_metadata_batch_eval_loop(&[0, 2, 2], &[0, 0, 1], &[3, 3, 0], &[0, 0, 1]),
+        Some((2, 1))
+    );
+    assert_eq!(
+        header_secure_auth_sig_contracts::sec_fetch_metadata_batch_eval_loop(&[4], &[0], &[0], &[0]),
+        None
+    );
+
+    // Wave 124-F2: RFC 9209 Proxy-Status list/param/HTAB/error-code validation
+    let ps_ok = b"cdn; error=dns_timeout; received-status=504";
+    assert_eq!(parse_proxy_status(ps_ok).unwrap().len(), 1);
+    assert_eq!(
+        web_security_cache_contracts::proxy_status_list_scan_loop(ps_ok),
+        Some((1, 2))
+    );
+    let ps_htab = b"cdn;\terror=dns_timeout";
+    assert!(parse_proxy_status(ps_htab).is_err());
+    assert_eq!(
+        web_security_cache_contracts::proxy_status_list_scan_loop(ps_htab),
+        None
+    );
+    assert_eq!(
+        web_security_cache_contracts::proxy_status_error_and_status_scan(b"504", b"dns_timeout"),
+        Some(504)
+    );
+    assert_eq!(
+        web_security_cache_contracts::proxy_status_error_and_status_scan(b"99", b"dns_timeout"),
+        None
+    );
+    assert_eq!(
+        web_security_cache_contracts::proxy_status_error_and_status_scan(b"504", b"bad\ttok"),
+        None
     );
 }
 
@@ -886,6 +1199,36 @@ fn live_diff_domain7_chunked_http1_http2() {
     let h2_bad_settings = [0, 0, 5, 0x04, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5];
     assert_eq!(
         http2_contracts::h2_frame_stream_walk_loop(&h2_bad_settings, 16384, 8),
+        None
+    );
+
+    // 6. Wave 124-F2: RFC 9113 HTTP/2 SETTINGS window overflow guard, DATA deduction & WINDOW_UPDATE sequence
+    assert_eq!(
+        http2_contracts::h2_settings_window_overflow_guard_loop(&[65535, 100_000], 65535, 131070),
+        Some((131070, 165535))
+    );
+    assert_eq!(
+        http2_contracts::h2_settings_window_overflow_guard_loop(&[2_147_483_600], 65535, 65635),
+        None
+    );
+    assert_eq!(
+        http2_contracts::h2_data_window_deduct_trace_loop(&[10_000, 10_000], 15_000, 20_000, 16_384),
+        Some((15_000, 0, 5_000))
+    );
+    assert_eq!(
+        http2_contracts::h2_data_window_deduct_trace_loop(&[20_000], 65_535, 65_535, 16_384),
+        None
+    );
+    assert_eq!(
+        http2_contracts::h2_window_update_sequence_verify_loop(&[0, 1], &[1024, 0x8000_0800], 65535, 65535),
+        Some((66559, 67583, 2))
+    );
+    assert_eq!(
+        http2_contracts::h2_window_update_sequence_verify_loop(&[0], &[0], 65535, 65535),
+        None
+    );
+    assert_eq!(
+        http2_contracts::h2_window_update_sequence_verify_loop(&[0], &[100], 2_147_483_600, 65535),
         None
     );
 }
