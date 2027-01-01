@@ -388,6 +388,32 @@ class TestRattleBenchmarkTools(unittest.TestCase):
         self.assertEqual(resp["body"], b"")
         self.assertIn(("X-Content-Type-Options", "nosniff"), resp["headers"])
 
+    def test_oha_passes_latency_correction_and_timeout_when_supported(self):
+        good_oha = json.dumps({
+            "summary": {"requestsPerSec": 100.0, "successRate": 1.0, "slowest": 0.01},
+            "statusCodeDistribution": {"200": 100},
+            "errorDistribution": {},
+            "latencyPercentiles": {"p50": 0.001, "p90": 0.002, "p95": 0.003, "p99": 0.005, "p99.9": 0.008, "p99.99": 0.009},
+        })
+        seen_cmds = []
+
+        def fake_run(cmd, **kwargs):
+            seen_cmds.append((cmd, kwargs.get("timeout")))
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=good_oha, stderr="")
+
+        with mock.patch.object(bench, "oha_supports_latency_correction", return_value=True), \
+             mock.patch.object(bench.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(tail, "oha_supports_latency_correction", return_value=True), \
+             mock.patch.object(tail.subprocess, "run", side_effect=fake_run):
+            bench.oha("GET", "/get", [], 5, rate=500)
+            tail.oha("/tmp/body.json", 5, 500)
+
+        self.assertEqual(len(seen_cmds), 2)
+        for cmd, timeout in seen_cmds:
+            self.assertIn("--latency-correction", cmd)
+            self.assertIsNotNone(timeout)
+            self.assertGreaterEqual(timeout, 30)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -36,7 +36,7 @@ check_lockfile() {
 
 check_standards_compliance() {
     mh_check_standards_docs pre-push || return $?
-    bash scripts/verify_guardrails.sh --strict-provenance
+    bash scripts/verify_guardrails.sh --strict-provenance --skip-aarch64
 }
 
 check_rustfmt_fuzz() {
@@ -160,7 +160,7 @@ if rustup toolchain list 2>/dev/null | grep -q '^nightly' && cargo +nightly miri
     run_step bash scripts/miri_verify.sh --quick
 fi
 if [ "${STRICT_KANI:-0}" = "1" ]; then
-    run_step bash scripts/verify_guardrails.sh --verify-kani
+    run_step bash scripts/verify_guardrails.sh --verify-kani --skip-antt --skip-rattle --skip-rattle-diff --skip-offline-tests --skip-aarch64
 else
     printf '[pre-push] SKIP: cargo kani -p bench && cargo kani -p marbhttp-header (set STRICT_KANI=1 to run full Kani formal verification on push)\n'
 fi

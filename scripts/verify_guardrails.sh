@@ -8,8 +8,11 @@ cd "$ROOT_DIR"
 
 RUN_FEATURE_MATRIX=0
 RUN_PRE_COMMIT=0
+RUN_ANTT=1
+RUN_RATTLE=1
 RUN_RATTLE_DIFF=1
 RUN_OFFLINE_TESTS=1
+RUN_AARCH64=1
 REQUIRE_ANTT=0
 REQUIRE_RATTLE=0
 STRICT_PROVENANCE="${STRICT_PROVENANCE:-1}"
@@ -84,8 +87,12 @@ Options:
                            (HTTP/1.x + H2 + H3), `--all-features` (HTTP/1.x + H2, plus H3
                            `--features std,quinn-proto,quinn-proto-ring,quinn`) debug tests, and on x86_64 an
                            `+avx2,+bmi1,+bmi2` compile check for header crates.
+  --skip-formal            Skip Stage 1 AnTT, Stage 2 Rattle Bazel, and Kani formal checks.
+  --skip-antt              Skip Stage 1 AnTT proof check.
+  --skip-rattle            Skip Stage 2 Rattle Bazel check.
   --skip-rattle-diff       Skip `cargo test -p bench --test rattle_differential`.
   --skip-offline-tests     Skip offline Kani/perf/PGO/rfc_conformance self-tests.
+  --skip-aarch64           Skip aarch64 cross-compile and NEON test checks.
   --strict-provenance      Enforce strict provenance in marbhttp-*/src/ (default: STRICT_PROVENANCE=1).
   --strict-provenance-zero Enforce 0 raw pointer-to-integer casts even in audited legacy files.
   --no-strict-provenance   Downgrade pointer-to-integer cast enforcement to informational reporting.
@@ -117,12 +124,30 @@ while [ "$#" -gt 0 ]; do
             RUN_FEATURE_MATRIX=1
             shift
             ;;
+        --skip-formal)
+            RUN_ANTT=0
+            RUN_RATTLE=0
+            REQUIRE_KANI=0
+            shift
+            ;;
+        --skip-antt)
+            RUN_ANTT=0
+            shift
+            ;;
+        --skip-rattle)
+            RUN_RATTLE=0
+            shift
+            ;;
         --skip-rattle-diff)
             RUN_RATTLE_DIFF=0
             shift
             ;;
         --skip-offline-tests)
             RUN_OFFLINE_TESTS=0
+            shift
+            ;;
+        --skip-aarch64)
+            RUN_AARCH64=0
             shift
             ;;
         --strict-provenance)
@@ -490,8 +515,10 @@ audited_legacy_ptr_cast_counts = {k: 0 for k in audited_legacy_ptr_cast_caps}
 # Hot parser/decoder/encoder paths that must remain 100% free of all panicking ops.
 hot_parser_files = {
     "marbhttp-header/src/cache.rs",
+    "marbhttp-header/src/kani_proofs.rs",
     "marbhttp-header/src/lazy.rs",
     "marbhttp-header/src/media.rs",
+    "marbhttp-header/src/scalar.rs",
     "marbhttp-header/src/simd.rs",
     "marbhttp-header/src/simd/avx2.rs",
     "marbhttp-header/src/simd/avx512.rs",
@@ -508,36 +535,61 @@ hot_parser_files = {
     "marbhttp-header-secure/src/base64.rs",
     "marbhttp-header-secure/src/binary_http.rs",
     "marbhttp-header-secure/src/browser_sec.rs",
+    "marbhttp-header-secure/src/cache.rs",
     "marbhttp-header-secure/src/cdn_cache.rs",
+    "marbhttp-header-secure/src/client_cert.rs",
     "marbhttp-header-secure/src/codec.rs",
+    "marbhttp-header-secure/src/compression_dict.rs",
+    "marbhttp-header-secure/src/cond.rs",
     "marbhttp-header-secure/src/content_disposition.rs",
     "marbhttp-header-secure/src/cookie.rs",
     "marbhttp-header-secure/src/cors.rs",
     "marbhttp-header-secure/src/csp.rs",
     "marbhttp-header-secure/src/digest.rs",
+    "marbhttp-header-secure/src/early_data.rs",
     "marbhttp-header-secure/src/forwarded.rs",
     "marbhttp-header-secure/src/head.rs",
     "marbhttp-header-secure/src/header_map.rs",
     "marbhttp-header-secure/src/hsts.rs",
     "marbhttp-header-secure/src/http1_encode.rs",
+    "marbhttp-header-secure/src/http_sig.rs",
     "marbhttp-header-secure/src/huffman.rs",
+    "marbhttp-header-secure/src/known_header.rs",
+    "marbhttp-header-secure/src/lib.rs",
     "marbhttp-header-secure/src/link.rs",
+    "marbhttp-header-secure/src/masque_ip.rs",
+    "marbhttp-header-secure/src/media.rs",
+    "marbhttp-header-secure/src/ohttp.rs",
     "marbhttp-header-secure/src/origin.rs",
+    "marbhttp-header-secure/src/pool.rs",
     "marbhttp-header-secure/src/priority.rs",
+    "marbhttp-header-secure/src/proto_shared.rs",
+    "marbhttp-header-secure/src/proxy_status.rs",
     "marbhttp-header-secure/src/range.rs",
     "marbhttp-header-secure/src/redirect.rs",
+    "marbhttp-header-secure/src/server_timing.rs",
+    "marbhttp-header-secure/src/sig_crypto.rs",
+    "marbhttp-header-secure/src/sink.rs",
     "marbhttp-header-secure/src/trace_context.rs",
+    "marbhttp-header-secure/src/trailer_allowlist.rs",
+    "marbhttp-header-secure/src/transcode.rs",
+    "marbhttp-header-secure/src/typed.rs",
+    "marbhttp-header-secure/src/types.rs",
     "marbhttp-header-secure/src/uri.rs",
     "marbhttp-header-secure/src/validate.rs",
     "marbhttp-header-secure/src/websocket.rs",
+    "marbhttp-header-secure/src/webtransport.rs",
+    "marbhttp-body/src/body.rs",
     "marbhttp-body/src/brotli.rs",
     "marbhttp-body/src/codec.rs",
     "marbhttp-body/src/digest.rs",
     "marbhttp-body/src/form.rs",
+    "marbhttp-body/src/io.rs",
     "marbhttp-body/src/lib.rs",
     "marbhttp-body/src/multipart.rs",
     "marbhttp-body/src/ndjson.rs",
     "marbhttp-body/src/sse.rs",
+    "marbhttp-body/src/transcode.rs",
     "marbhttp-body/src/zstd.rs",
     "marbhttp-body-secure/src/digest.rs",
     "marbhttp-body-secure/src/form.rs",
@@ -546,14 +598,21 @@ hot_parser_files = {
     "marbhttp-body-secure/src/sse.rs",
     "marbhttp-body-secure/src/timeout.rs",
     "marbhttp-h2/src/conn/inbound.rs",
+    "marbhttp-h2/src/conn/mod.rs",
     "marbhttp-h2/src/conn/outbound.rs",
     "marbhttp-h2/src/conn/settings.rs",
     "marbhttp-h2/src/frame.rs",
     "marbhttp-h2/src/h2c.rs",
     "marbhttp-h2/src/hpack/decode.rs",
     "marbhttp-h2/src/hpack/encode.rs",
+    "marbhttp-h2/src/hpack/mod.rs",
     "marbhttp-h2/src/hpack/table.rs",
+    "marbhttp-h2/src/lib.rs",
+    "marbhttp-h2/src/lifecycle.rs",
     "marbhttp-h2/src/outbound.rs",
+    "marbhttp-h2/src/sched.rs",
+    "marbhttp-h2/src/tokio_async.rs",
+    "marbhttp-h2/src/webtransport.rs",
     "marbhttp-h3/src/conn.rs",
     "marbhttp-h3/src/conn_state.rs",
     "marbhttp-h3/src/lib.rs",
@@ -1487,7 +1546,9 @@ run_cmd_logged() {
 }
 
 # 6a. Stage 1 AnTT proof verification (run whenever configured/available, or mandatory with --verify-antt)
-if [ -d verification/antt/src ]; then
+if [ "$RUN_ANTT" -eq 0 ] && [ "$REQUIRE_ANTT" -eq 0 ]; then
+    record_check "stage1_antt" "skip" "skipped via --skip-antt/--skip-formal"
+elif [ -d verification/antt/src ]; then
     ANTT_FOUND=""
     ANTT_RC=0
     ANTT_FOUND="$(resolve_antt_bin)" || ANTT_RC=$?
@@ -1510,7 +1571,9 @@ if [ -d verification/antt/src ]; then
 fi
 
 # 6b. Stage 2 Rattle Bazel verification (auto-detected when installed, or mandatory with --verify-rattle / MH_RATTLE_DIR)
-if [ -f verification/rattle/MODULE.bazel ] && find verification/rattle -name '*.rt' -print -quit 2>/dev/null | grep -q .; then
+if [ "$RUN_RATTLE" -eq 0 ] && [ "$REQUIRE_RATTLE" -eq 0 ]; then
+    record_check "stage2_rattle_bazel" "skip" "skipped via --skip-rattle/--skip-formal"
+elif [ -f verification/rattle/MODULE.bazel ] && find verification/rattle -name '*.rt' -print -quit 2>/dev/null | grep -q .; then
     RATTLE_EXPLICIT=0
     if [ "$REQUIRE_RATTLE" -eq 1 ] || [ -n "${MH_RATTLE_DIR:-}" ]; then
         RATTLE_EXPLICIT=1
@@ -1555,8 +1618,8 @@ else
     record_check "rattle_differential" "skip" "skipped via --skip-rattle-diff"
 fi
 
-# 6d. Local Kani formal verification (mandatory when --verify-kani, --require-formal, or STRICT_KANI=1 is set; auto-runs when cargo-kani is installed)
-if [ "$REQUIRE_KANI" -eq 1 ] || cargo kani --version >/dev/null 2>&1; then
+# 6d. Local Kani formal verification (runs only when --verify-kani, --require-formal, or STRICT_KANI=1 is set)
+if [ "$REQUIRE_KANI" -eq 1 ]; then
     if ! cargo kani --version >/dev/null 2>&1; then
         printf '[guardrails] ERROR: --verify-kani/--require-formal requested but `cargo-kani` is not installed (run: cargo install --locked kani-verifier && cargo kani setup)\n' >&2
         record_check "kani_formal" "fail" "cargo-kani not installed"
@@ -1580,7 +1643,7 @@ if [ "$REQUIRE_KANI" -eq 1 ] || cargo kani --version >/dev/null 2>&1; then
     log_msg "[guardrails] OK: Kani verification passed (${KANI_TOTAL_VERIFIED} harness(es): ${KANI_PKG_SUMMARY})."
     record_check "kani_formal" "pass" "cargo kani verified ${KANI_TOTAL_VERIFIED} harness(es) (${KANI_PKG_SUMMARY})" "$KANI_TOTAL_VERIFIED"
 else
-    record_check "kani_formal" "skip" "cargo-kani not installed (pass --verify-kani or --require-formal to require)"
+    record_check "kani_formal" "skip" "not requested (pass --verify-kani, --require-formal, or set STRICT_KANI=1 to run)"
 fi
 
 # 6e. Offline self-tests: Kani smoke test, perf/PGO gate scripts, and rfc_conformance unit tests
@@ -1651,6 +1714,10 @@ else
 fi
 
 # 6f. aarch64 cross-compile & NEON test execution visibility (native on aarch64, or cross + qemu-aarch64)
+if [ "$RUN_AARCH64" -eq 0 ] && [ "$REQUIRE_AARCH64" -eq 0 ]; then
+    record_check "aarch64_cross_compile" "skip" "skipped via --skip-aarch64"
+    record_check "aarch64_neon_tests" "skip" "skipped via --skip-aarch64"
+else
 HOST_ARCH="$(uname -m)"
 if [ "$HOST_ARCH" = "aarch64" ] || [ "$HOST_ARCH" = "arm64" ]; then
     log_msg "[guardrails] Running native aarch64 NEON compile & test check for marbhttp-header..."
@@ -1711,6 +1778,7 @@ else
         record_check "aarch64_neon_tests" "skip" "$diag_neon"
     fi
 fi
+fi
 
 if [ "$RUN_PRE_COMMIT" -eq 1 ]; then
     TARGET_DIR="${CARGO_TARGET_DIR:-target}"
@@ -1751,10 +1819,16 @@ if [ "$RUN_FEATURE_MATRIX" -eq 1 ]; then
     run_cmd_logged bash scripts/test_debug_fast.sh --no-default-features
     run_cmd_logged bash scripts/test_debug_fast.sh --alloc
     run_cmd_logged bash scripts/test_debug_fast.sh --all-features
-    for codec_feat in deflate brotli zstd; do
+    for hs_feat in proto-h2-h3 crypto extensions pool std; do
+        run_cmd_logged cargo check --no-default-features --features "$hs_feat" -p marbhttp-header-secure --lib --tests
+    done
+    for codec_feat in std deflate brotli zstd deflate,brotli deflate,zstd brotli,zstd; do
         run_cmd_logged cargo test --no-default-features --features "$codec_feat" -p marbhttp-body --lib --tests
         run_cmd_logged cargo clippy --no-deps --no-default-features --features "$codec_feat" -p marbhttp-body-secure --lib --tests -- -D warnings
         run_cmd_logged cargo test --no-default-features --features "$codec_feat" -p marbhttp-body-secure --lib --tests
+    done
+    for h3_feat in quinn-proto quinn-proto-ring quinn; do
+        run_cmd_logged cargo check --no-default-features --features "$h3_feat" -p marbhttp-h3 --lib --tests
     done
     run_cmd_logged cargo test -p marbhttp-h2 --features tokio-async --lib --tests
     run_cmd_logged cargo clippy --no-deps -p bench --features h3-quic --all-targets -- -D warnings

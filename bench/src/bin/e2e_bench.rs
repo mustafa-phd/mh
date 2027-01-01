@@ -2163,13 +2163,8 @@ mod h3_quic_tls {
             while sent < iters && join_set.len() < max_in_flight {
                 let t0 = if target_rps > 0 {
                     let due = scheduled_instant(worker_start, worker_idx, sent, cfg.concurrency, target_rps);
-                    let now = Instant::now();
-                    if due > now {
-                        if join_set.is_empty() {
-                            tokio::time::sleep(due - now).await;
-                        } else {
-                            break;
-                        }
+                    if due > Instant::now() {
+                        break;
                     }
                     due
                 } else {
@@ -2178,25 +2173,26 @@ mod h3_quic_tls {
                 join_set.spawn(run_one_h3_stream(client.clone(), t0));
                 sent += 1;
             }
-            if !join_set.is_empty() {
-                let next_due = (target_rps > 0 && sent < iters && join_set.len() < max_in_flight).then(|| scheduled_instant(worker_start, worker_idx, sent, cfg.concurrency, target_rps));
-                let joined = if let Some(dl) = next_due {
-                    let wait = dl.saturating_duration_since(Instant::now());
-                    if wait.is_zero() {
-                        continue;
+            let next_due = (target_rps > 0 && sent < iters && join_set.len() < max_in_flight).then(|| tokio::time::Instant::from_std(scheduled_instant(worker_start, worker_idx, sent, cfg.concurrency, target_rps)));
+            let joined = match (join_set.is_empty(), next_due) {
+                (true, Some(dl)) => {
+                    tokio::time::sleep_until(dl).await;
+                    continue;
+                }
+                (true, None) => break,
+                (false, Some(dl)) => {
+                    tokio::select! {
+                        biased;
+                        res = join_set.join_next() => res,
+                        () = tokio::time::sleep_until(dl) => continue,
                     }
-                    match tokio::time::timeout(wait, join_set.join_next()).await {
-                        Ok(res) => res,
-                        Err(_) => continue,
-                    }
-                } else {
-                    join_set.join_next().await
-                };
-                if let Some(res) = joined {
-                    let ns = res.map_err(|e| format!("h3 stream task join: {e}"))??;
-                    if record_samples {
-                        samples.push(ns);
-                    }
+                }
+                (false, None) => join_set.join_next().await,
+            };
+            if let Some(res) = joined {
+                let ns = res.map_err(|e| format!("h3 stream task join: {e}"))??;
+                if record_samples {
+                    samples.push(ns);
                 }
             }
         }

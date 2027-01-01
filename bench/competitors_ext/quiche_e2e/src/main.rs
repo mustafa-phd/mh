@@ -348,6 +348,7 @@ fn run_server() -> Result<(), String> {
     let mut quic_cfg = quiche::Config::new(quiche::PROTOCOL_VERSION).map_err(|e| format!("quiche::Config::new: {e}"))?;
     quic_cfg.load_cert_chain_from_pem_file(certs.cert_path.to_str().ok_or("non-utf8 cert path")?).map_err(|e| format!("load_cert_chain_from_pem_file: {e}"))?;
     quic_cfg.load_priv_key_from_pem_file(certs.key_path.to_str().ok_or("non-utf8 key path")?).map_err(|e| format!("load_priv_key_from_pem_file: {e}"))?;
+    drop(certs);
     configure_quic_common(&mut quic_cfg)?;
     let h3_cfg = configure_h3_common()?;
 
@@ -638,13 +639,8 @@ fn drive_h3_phase(io: &mut ClientIo, conn: &mut quiche::Connection, h3: &mut qui
         while sent < opts.count && (in_flight.len() + pending_starts.len()) < opts.h3_in_flight {
             let start = if target_rps > 0 {
                 let due = scheduled_instant(opts.measured_start, opts.worker_id, sent, opts.concurrency, target_rps);
-                let now = Instant::now();
-                if due > now {
-                    if in_flight.is_empty() && pending_starts.is_empty() {
-                        thread::sleep(due - now);
-                    } else {
-                        break;
-                    }
+                if due > Instant::now() {
+                    break;
                 }
                 due
             } else {
@@ -828,6 +824,31 @@ fn drive_h3_0rtt_once(io: &mut ClientIo, quic_cfg: &mut quiche::Config, h3_cfg: 
     }
 }
 
+fn wait_until_due_polling(io: &mut ClientIo, conn: &mut quiche::Connection, h3: &mut quiche::h3::Connection, due: Instant, stop_flag: &AtomicBool) -> Result<(), String> {
+    while !stop_flag.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        if now >= due {
+            return Ok(());
+        }
+        io.flush(conn);
+        let got_pkt = io.pump_recv(conn);
+        handle_timeout(conn);
+        while h3.poll(conn).is_ok() {}
+        if conn.is_closed() {
+            return Err("quiche connection closed while pacing next arrival".into());
+        }
+        if !got_pkt {
+            let rem = due.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Ok(());
+            }
+            let wait = conn.timeout().map_or(Some(rem), |t| Some(t.min(rem)));
+            io.wait_readable(wait);
+        }
+    }
+    Ok(())
+}
+
 fn drive_dgram_phase(io: &mut ClientIo, conn: &mut quiche::Connection, h3: &mut quiche::h3::Connection, quarter_stream_id: u64, opts: &PhaseOpts<'_>, latencies_ns: &mut Vec<u64>) -> Result<(), String> {
     let mut frame = Vec::with_capacity(64);
     let mut dgram_in = [0u8; MAX_DATAGRAM_SIZE];
@@ -836,7 +857,16 @@ fn drive_dgram_phase(io: &mut ClientIo, conn: &mut quiche::Connection, h3: &mut 
         if opts.stop_flag.load(Ordering::Relaxed) {
             break;
         }
-        let start = if target_rps > 0 { paced_wait(opts.measured_start, opts.worker_id, seq, opts.concurrency, target_rps) } else { Instant::now() };
+        let start = if target_rps > 0 {
+            let due = scheduled_instant(opts.measured_start, opts.worker_id, seq, opts.concurrency, target_rps);
+            wait_until_due_polling(io, conn, h3, due, opts.stop_flag)?;
+            if opts.stop_flag.load(Ordering::Relaxed) {
+                break;
+            }
+            due
+        } else {
+            Instant::now()
+        };
         frame.clear();
         encode_varint(quarter_stream_id, &mut frame);
         frame.extend_from_slice(&(seq as u64).to_le_bytes());
