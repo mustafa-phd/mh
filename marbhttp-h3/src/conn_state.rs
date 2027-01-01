@@ -1,5 +1,4 @@
 //! Cohesive internal state registries for [`crate::conn::H3Connection`]: [`PriorityTable`] and [`StreamRegistry`].
-
 use crate::{
     conn::{H3Role, PeerSettings},
     error::H3Error,
@@ -12,18 +11,12 @@ use crate::{
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 pub(crate) use marbhttp_header_secure::binary_http::CursorBuf;
 use marbhttp_header_secure::binary_http::{BoundedIdSet, IntMap, IntSet, IntrusiveLink, IntrusiveList, SlabPriorityScheduler};
-
 pub(crate) trait CursorBufExt {
     fn append(&mut self, data: &[u8], max_buf: usize) -> Result<(), H3Error>;
 }
-impl CursorBufExt for CursorBuf {
-    #[inline]
-    fn append(&mut self, data: &[u8], max_buf: usize) -> Result<(), H3Error> {
-        bail_if!(!self.try_append(data, max_buf), H3Error::FrameTooLarge);
-        Ok(())
-    }
+compact_items! {
+    impl CursorBufExt for CursorBuf { impl_fns! { #[inline] fn append(&mut self, data: &[u8], max_buf: usize) -> Result<(), H3Error> { bail_if!(!self.try_append(data, max_buf), H3Error::FrameTooLarge); Ok(()) } } }
 }
-
 pub(crate) const PUSH_TRAILERS_RECV: u8 = ST_TRAILERS_RECV;
 pub(crate) const PUSH_TRAILERS_PEND: u8 = ST_TRAILERS_PEND;
 pub(crate) const PUSH_AWAIT_FINAL: u8 = ST_AWAIT_FINAL;
@@ -46,9 +39,8 @@ macro_rules! fwd_state {
     )*};
 }
 impl PushStreamState {
-    #[inline(always)]
-    pub(crate) const fn new(push_id: u64, max_body: u64, flags: u8) -> Self {
-        Self { push_id, req: RequestStreamState { body_remaining: max_body, informational_count: 0, flags } }
+    impl_fns! {
+        #[inline(always)] pub(crate) const fn new(push_id: u64, max_body: u64, flags: u8) -> Self { Self { push_id, req: RequestStreamState { body_remaining: max_body, informational_count: 0, flags } } }
     }
     fwd_state! {
         @const
@@ -75,32 +67,22 @@ pub(crate) struct BlockedQueue<T> {
     queue: VecDeque<T>,
     trailers_count: u32,
 }
-impl<T> Default for BlockedQueue<T> {
-    fn default() -> Self {
-        Self { queue: VecDeque::new(), trailers_count: 0 }
-    }
+compact_items! {
+    impl<T> Default for BlockedQueue<T> { fn default() -> Self { Self { queue: VecDeque::new(), trailers_count: 0 } } }
 }
 impl<T> BlockedQueue<T> {
-    #[inline]
-    pub(crate) fn push(&mut self, item: T, is_trailers: bool) {
-        self.trailers_count += u32::from(is_trailers);
-        self.queue.push_back(item);
+    impl_fns! {
+        pub(crate) fn push(&mut self, item: T, is_trailers: bool) { self.trailers_count += u32::from(is_trailers); self.queue.push_back(item); }
+        pub(crate) fn pop(&mut self, is_trailers: impl FnOnce(&T) -> bool) -> Option<T> { let item = self.queue.pop_front()?; self.trailers_count -= u32::from(is_trailers(&item)); Some(item) }
     }
-    #[inline]
-    pub(crate) fn pop(&mut self, is_trailers: impl FnOnce(&T) -> bool) -> Option<T> {
-        let item = self.queue.pop_front()?;
-        self.trailers_count -= u32::from(is_trailers(&item));
-        Some(item)
+    fwd_state! {
+        @ref
+        is_empty() -> bool = |s| s.queue.is_empty();
     }
-    #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.queue.is_empty()
+    fwd_state! {
+        @mut
+        back_mut() -> Option<&mut T> = |s| s.queue.back_mut();
     }
-    #[inline]
-    pub(crate) fn back_mut(&mut self) -> Option<&mut T> {
-        self.queue.back_mut()
-    }
-    #[inline]
     pub(crate) fn closed_or_has_trailers(&self, is_fin: impl FnOnce(&T) -> bool) -> bool {
         self.trailers_count > 0 || self.queue.back().is_some_and(is_fin)
     }
@@ -112,62 +94,36 @@ pub(crate) enum WtFcMetric {
     Uni,
 }
 impl WtFcMetric {
-    #[inline(always)]
-    const fn bit(self) -> u8 {
-        match self {
-            Self::Data => WT_FC_DATA,
-            Self::Bidi => WT_FC_BIDI,
-            Self::Uni => WT_FC_UNI,
-        }
-    }
-    #[inline(always)]
-    const fn err(self, is_local: bool) -> H3Error {
-        match (self, is_local) {
-            (Self::Data, _) => H3Error::BodyTooLarge,
-            (Self::Bidi | Self::Uni, true) => H3Error::RequestRejected,
-            (Self::Bidi | Self::Uni, false) => H3Error::MaxConcurrentStreamsExceeded,
-        }
+    impl_fns! {
+        #[inline(always)] const fn bit(self) -> u8 { match self { Self::Data => WT_FC_DATA, Self::Bidi => WT_FC_BIDI, Self::Uni => WT_FC_UNI, } }
+        #[inline(always)] const fn err(self, is_local: bool) -> H3Error { match (self, is_local) { (Self::Data, _) => H3Error::BodyTooLarge, (Self::Bidi | Self::Uni, true) => H3Error::RequestRejected,
+        (Self::Bidi | Self::Uni, false) => H3Error::MaxConcurrentStreamsExceeded, } }
     }
 }
 pub(crate) const WT_FC_DATA: u8 = 1;
 pub(crate) const WT_FC_BIDI: u8 = 2;
 pub(crate) const WT_FC_UNI: u8 = 4;
-
-/// Compact O(1) per-session WebTransport draft-15 flow-control credit state.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct WtFlowControlState {
-    #[doc = "Local advertised maximum cumulative inbound session data bytes."]
-    pub local_max_data: u64,
-    #[doc = "Cumulative inbound session data bytes received so far."]
-    pub local_data_recv: u64,
-    #[doc = "Peer advertised maximum cumulative outbound session data bytes."]
-    pub peer_max_data: u64,
-    #[doc = "Cumulative outbound session data bytes sent so far."]
-    pub peer_data_sent: u64,
-    #[doc = "Local advertised maximum cumulative peer-initiated bidirectional streams."]
-    pub local_max_streams_bidi: u64,
-    #[doc = "Cumulative peer-initiated bidirectional streams opened so far."]
-    pub local_streams_bidi_recv: u64,
-    #[doc = "Peer advertised maximum cumulative locally initiated bidirectional streams."]
-    pub peer_max_streams_bidi: u64,
-    #[doc = "Cumulative locally initiated bidirectional streams opened so far."]
-    pub peer_streams_bidi_sent: u64,
-    #[doc = "Local advertised maximum cumulative peer-initiated unidirectional streams."]
-    pub local_max_streams_uni: u64,
-    #[doc = "Cumulative peer-initiated unidirectional streams opened so far."]
-    pub local_streams_uni_recv: u64,
-    #[doc = "Peer advertised maximum cumulative locally initiated unidirectional streams."]
-    pub peer_max_streams_uni: u64,
-    #[doc = "Cumulative locally initiated unidirectional streams opened so far."]
-    pub peer_streams_uni_sent: u64,
-    #[doc = "Whether any inbound draft-15 session flow-control limit is enforced."]
-    pub enforced_local: bool,
-    #[doc = "Whether any outbound draft-15 session flow-control limit is enforced."]
-    pub enforced_peer: bool,
-    #[doc = "Bitmask of independently enforced inbound limits (data, bidi, uni)."]
-    local_mask: u8,
-    #[doc = "Bitmask of independently enforced outbound limits (data, bidi, uni)."]
-    peer_mask: u8,
+compact_items! {
+    /// Compact O(1) per-session WebTransport draft-15 flow-control credit state.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct WtFlowControlState {
+        #[doc = "Local advertised maximum cumulative inbound session data bytes."] pub local_max_data: u64,
+        #[doc = "Cumulative inbound session data bytes received so far."] pub local_data_recv: u64,
+        #[doc = "Peer advertised maximum cumulative outbound session data bytes."] pub peer_max_data: u64,
+        #[doc = "Cumulative outbound session data bytes sent so far."] pub peer_data_sent: u64,
+        #[doc = "Local advertised maximum cumulative peer-initiated bidirectional streams."] pub local_max_streams_bidi: u64,
+        #[doc = "Cumulative peer-initiated bidirectional streams opened so far."] pub local_streams_bidi_recv: u64,
+        #[doc = "Peer advertised maximum cumulative locally initiated bidirectional streams."] pub peer_max_streams_bidi: u64,
+        #[doc = "Cumulative locally initiated bidirectional streams opened so far."] pub peer_streams_bidi_sent: u64,
+        #[doc = "Local advertised maximum cumulative peer-initiated unidirectional streams."] pub local_max_streams_uni: u64,
+        #[doc = "Cumulative peer-initiated unidirectional streams opened so far."] pub local_streams_uni_recv: u64,
+        #[doc = "Peer advertised maximum cumulative locally initiated unidirectional streams."] pub peer_max_streams_uni: u64,
+        #[doc = "Cumulative locally initiated unidirectional streams opened so far."] pub peer_streams_uni_sent: u64,
+        #[doc = "Whether any inbound draft-15 session flow-control limit is enforced."] pub enforced_local: bool,
+        #[doc = "Whether any outbound draft-15 session flow-control limit is enforced."] pub enforced_peer: bool,
+        #[doc = "Bitmask of independently enforced inbound limits (data, bidi, uni)."] local_mask: u8,
+        #[doc = "Bitmask of independently enforced outbound limits (data, bidi, uni)."] peer_mask: u8,
+    }
 }
 macro_rules! wt_fc_enforced_getters {
     ($($doc:literal => $fn_name:ident($field:ident, $bit:ident);)*) => {
@@ -214,14 +170,9 @@ impl WtFlowControlState {
         "Returns `true` if outbound session `MAX_STREAMS_BIDI` enforcement is active." => is_peer_streams_bidi_enforced(peer_mask, WT_FC_BIDI);
         "Returns `true` if outbound session `MAX_STREAMS_UNI` enforcement is active." => is_peer_streams_uni_enforced(peer_mask, WT_FC_UNI);
     }
-    #[inline(always)]
-    fn check_limit(enforced: bool, cur: u64, add: u64, max: u64, err: H3Error) -> Result<u64, H3Error> {
-        if !enforced {
-            return Ok(cur);
-        }
-        let next = cur.checked_add(add).ok_or(err)?;
-        bail_if!(next > max, err);
-        Ok(next)
+    impl_fns! {
+        #[inline(always)] fn check_limit(enforced: bool, cur: u64, add: u64, max: u64, err: H3Error) -> Result<u64, H3Error> { ret_if!(!enforced, Ok(cur)); let next = cur.checked_add(add).ok_or(err)?;
+        bail_if!(next > max, err); Ok(next) }
     }
     #[inline(always)]
     fn slot_mut(&mut self, is_local: bool, metric: WtFcMetric) -> (&mut u64, &mut u64, &mut u8, &mut bool) {
@@ -236,33 +187,19 @@ impl WtFlowControlState {
         };
         (cur, max, mask, flag)
     }
-    #[inline]
-    pub(crate) fn update_limit(&mut self, is_local: bool, metric: WtFcMetric, val: u64) {
-        let (_, target, mask, flag) = self.slot_mut(is_local, metric);
-        *target = (*target).max(val);
-        *mask |= metric.bit();
-        *flag = true;
+    impl_fns! {
+        #[inline] pub(crate) fn update_limit(&mut self, is_local: bool, metric: WtFcMetric, val: u64) { let (_, target, mask, flag) = self.slot_mut(is_local, metric); *target = (*target).max(val);
+        *mask |= metric.bit(); *flag = true; }
     }
-    #[inline]
-    pub(crate) fn check(&self, is_local: bool, metric: WtFcMetric, add: u64) -> Result<(), H3Error> {
-        let mut copy = *self;
-        copy.check_and_add(is_local, metric, add)
+    impl_fns! {
+        #[inline] pub(crate) fn check(&self, is_local: bool, metric: WtFcMetric, add: u64) -> Result<(), H3Error> { let mut copy = *self; copy.check_and_add(is_local, metric, add) }
+        #[inline] pub(crate) fn check_and_add(&mut self, is_local: bool, metric: WtFcMetric, add: u64) -> Result<(), H3Error> { let (bit, err) = (metric.bit(), metric.err(is_local));
+        let (cur, max, mask, _) = self.slot_mut(is_local, metric); *cur = Self::check_limit((*mask & bit) != 0, *cur, add, *max, err)?; Ok(()) }
     }
-    #[inline]
-    pub(crate) fn check_and_add(&mut self, is_local: bool, metric: WtFcMetric, add: u64) -> Result<(), H3Error> {
-        let (bit, err) = (metric.bit(), metric.err(is_local));
-        let (cur, max, mask, _) = self.slot_mut(is_local, metric);
-        *cur = Self::check_limit((*mask & bit) != 0, *cur, add, *max, err)?;
-        Ok(())
+    impl_fns! {
+        #[cfg(feature = "quinn")] #[inline] pub(crate) fn rollback_peer(&mut self, metric: WtFcMetric, sub: u64) { let (cur, _, _, _) = self.slot_mut(false, metric); *cur = cur.saturating_sub(sub); }
     }
     #[cfg(feature = "quinn")]
-    #[inline]
-    pub(crate) fn rollback_peer(&mut self, metric: WtFcMetric, sub: u64) {
-        let (cur, _, _, _) = self.slot_mut(false, metric);
-        *cur = cur.saturating_sub(sub);
-    }
-    #[cfg(feature = "quinn")]
-    #[inline]
     pub(crate) const fn peer_available(&self, metric: WtFcMetric) -> Option<u64> {
         let (enforced, cur, max) = match metric {
             WtFcMetric::Data => (self.is_peer_data_enforced(), self.peer_data_sent, self.peer_max_data),
@@ -275,71 +212,31 @@ impl WtFlowControlState {
             None
         }
     }
-    #[cfg(feature = "quinn")]
-    #[inline]
-    pub(crate) const fn peer_limit(&self, metric: WtFcMetric) -> Option<u64> {
-        let (enforced, max) = match metric {
-            WtFcMetric::Data => (self.is_peer_data_enforced(), self.peer_max_data),
-            WtFcMetric::Bidi => (self.is_peer_streams_bidi_enforced(), self.peer_max_streams_bidi),
-            WtFcMetric::Uni => (self.is_peer_streams_uni_enforced(), self.peer_max_streams_uni),
-        };
-        if enforced {
-            Some(max)
-        } else {
-            None
-        }
+    impl_fns! {
+        #[cfg(feature = "quinn")] pub(crate) const fn peer_limit(&self, metric: WtFcMetric) -> Option<u64> { let (enforced, max) = match metric {
+        WtFcMetric::Data => (self.is_peer_data_enforced(), self.peer_max_data), WtFcMetric::Bidi => (self.is_peer_streams_bidi_enforced(), self.peer_max_streams_bidi),
+        WtFcMetric::Uni => (self.is_peer_streams_uni_enforced(), self.peer_max_streams_uni), }; if enforced { Some(max) } else { None } }
     }
 }
-
 pub(crate) const WT_ST_ACTIVE: u8 = 1;
 pub(crate) const WT_ST_PENDING_CLIENT: u8 = 2;
 pub(crate) const WT_ST_PENDING_SERVER: u8 = 4;
 pub(crate) const WT_ST_EXT_CONNECT_PENDING: u8 = 8;
 pub(crate) const WT_ST_DRAINING: u8 = 16;
-
-#[derive(Clone, Debug)]
-pub(crate) struct ExtConnState {
-    pub(crate) zero_rtt_peer_settings: Option<PeerSettings>,
-    pub(crate) custom_settings: Vec<H3Setting>,
-    pub(crate) unknown_peer_settings: Vec<H3Setting>,
-    pub(crate) extension_frame_types: IntSet,
-    pub(crate) extension_uni_stream_types: IntSet,
-    pub(crate) ext_uni_streams: IntMap<u64>,
-    pub(crate) cold_stats: ColdStats,
-    pub(crate) qlog: Option<QlogHook>,
-    pub(crate) decoder_stream_out: CursorBuf,
-    hash_seed: u64,
-    pub(crate) push_streams: IntMap<PushStreamState>,
-    pub(crate) push_id_to_stream: IntMap<u64>,
-    pub(crate) blocked_push_meta: IntMap<BlockedQueue<BlockedPushMeta>>,
-    pub(crate) push_priorities: PriorityTable,
-    pub(crate) push_methods: MethodTable,
-    pub(crate) peer_max_push_id: Option<u64>,
-    pub(crate) local_max_push_id: Option<u64>,
-    pub(crate) max_received_push_id_plus1: u64,
-    pub(crate) promised_pushes: BoundedIdSet,
-    pub(crate) cancelled_pushes: BoundedIdSet,
-    pub(crate) opened_push_ids: BoundedIdSet,
-    pub(crate) cancelled_push_stream: Option<u64>,
-    pub(crate) wt_session_states: IntMap<u8>,
-    wt_counts: [u32; 4],
-    pub(crate) wt_closed_sessions: BoundedIdSet,
-    pub(crate) wt_flow_control: IntMap<WtFlowControlState>,
-    pub(crate) capsule_readers: IntMap<CapsuleReader>,
-    pub(crate) capsule_buffered_bytes: usize,
-    pub(crate) wt_uni_streams: IntMap<u64>,
-    pub(crate) wt_out_uni_streams: IntMap<u64>,
-    pub(crate) wt_bidi_streams: IntMap<u64>,
-    pub(crate) wt_session_children: IntMap<IntMap<()>>,
-    pub(crate) wt_aborted_children: Vec<(u64, bool, bool)>,
-    pub(crate) wt_origin_policy: crate::webtransport::H3OriginPolicy,
-    pub(crate) active_datagram_streams: IntSet,
-}
-impl Default for ExtConnState {
-    #[inline]
-    fn default() -> Self {
-        Self::with_seed(crate::default_hash_seed())
+compact_items! {
+    #[derive(Clone, Debug)]
+    pub(crate) struct ExtConnState {
+        pub(crate) zero_rtt_peer_settings: Option<PeerSettings>, pub(crate) custom_settings: Vec<H3Setting>, pub(crate) unknown_peer_settings: Vec<H3Setting>, pub(crate) extension_frame_types: IntSet,
+        pub(crate) extension_uni_stream_types: IntSet, pub(crate) ext_uni_streams: IntMap<u64>, pub(crate) cold_stats: ColdStats, pub(crate) qlog: Option<QlogHook>, pub(crate) decoder_stream_out: CursorBuf,
+        hash_seed: u64, pub(crate) push_streams: IntMap<PushStreamState>, pub(crate) push_id_to_stream: IntMap<u64>, pub(crate) blocked_push_meta: IntMap<BlockedQueue<BlockedPushMeta>>,
+        pub(crate) push_priorities: PriorityTable, pub(crate) push_methods: MethodTable, pub(crate) peer_max_push_id: Option<u64>, pub(crate) local_max_push_id: Option<u64>,
+        pub(crate) max_received_push_id_plus1: u64, pub(crate) promised_pushes: BoundedIdSet, pub(crate) cancelled_pushes: BoundedIdSet, pub(crate) opened_push_ids: BoundedIdSet,
+        pub(crate) cancelled_push_stream: Option<u64>, pub(crate) wt_session_states: IntMap<u8>, wt_counts: [u32; 4], pub(crate) wt_closed_sessions: BoundedIdSet,
+        pub(crate) wt_flow_control: IntMap<WtFlowControlState>, pub(crate) capsule_readers: IntMap<CapsuleReader>, pub(crate) capsule_buffered_bytes: usize, pub(crate) wt_uni_streams: IntMap<u64>,
+        pub(crate) wt_out_uni_streams: IntMap<u64>, pub(crate) wt_bidi_streams: IntMap<u64>, pub(crate) wt_session_children: IntMap<IntMap<()>>, pub(crate) wt_aborted_children: Vec<(u64, bool, bool)>,
+        pub(crate) wt_origin_policy: crate::webtransport::H3OriginPolicy, pub(crate) active_datagram_streams: IntSet,
     }
+    impl Default for ExtConnState { impl_fns! { #[inline] fn default() -> Self { Self::with_seed(crate::default_hash_seed()) } } }
 }
 impl ExtConnState {
     #[cold]
@@ -383,9 +280,8 @@ impl ExtConnState {
             active_datagram_streams: IntSet::with_seed(seed),
         }
     }
-    #[inline(always)]
-    pub(crate) fn alloc_boxed(seed: u64) -> Box<Self> {
-        crate::alloc_boxed_cold(|| Self::with_seed(seed))
+    impl_fns! {
+        #[inline(always)] pub(crate) fn alloc_boxed(seed: u64) -> Box<Self> { crate::alloc_boxed_cold(|| Self::with_seed(seed)) }
     }
     fwd_state! {
         @ref
@@ -395,25 +291,11 @@ impl ExtConnState {
         wt_pending_server_count() -> usize = |s| s.wt_counts[2] as usize;
         ext_connect_pending_count() -> usize = |s| s.wt_counts[3] as usize;
     }
-    #[inline]
-    fn adj_wt_count(&mut self, bits: u8, add: bool) {
-        for (i, c) in self.wt_counts.iter_mut().enumerate() {
-            if (bits & (1u8 << i)) != 0 {
-                *c = if add { c.saturating_add(1) } else { c.saturating_sub(1) };
-            }
-        }
-    }
-    #[inline]
-    pub(crate) fn wt_set_flag(&mut self, id: u64, bit: u8) -> bool {
-        let f = self.wt_session_states.get_or_insert_with(id, || 0);
-        let added = bit & !*f;
-        if added != 0 {
-            *f |= added;
-            self.adj_wt_count(added, true);
-            true
-        } else {
-            false
-        }
+    impl_fns! {
+        #[inline] fn adj_wt_count(&mut self, bits: u8, add: bool) { for (i, c) in self.wt_counts.iter_mut().enumerate() { if (bits & (1u8 << i)) != 0 {
+        *c = if add { c.saturating_add(1) } else { c.saturating_sub(1) }; } } }
+        #[inline] pub(crate) fn wt_set_flag(&mut self, id: u64, bit: u8) -> bool { let f = self.wt_session_states.get_or_insert_with(id, || 0); let added = bit & !*f; if added != 0 { *f |= added;
+        self.adj_wt_count(added, true); true } else { false } }
     }
     #[inline]
     pub(crate) fn wt_clear_mask(&mut self, id: u64, mask: u8) -> u8 {
@@ -431,40 +313,19 @@ impl ExtConnState {
         }
         cleared
     }
-    #[inline]
-    pub(crate) fn wt_clear_flag(&mut self, id: u64, bit: u8) -> bool {
-        self.wt_clear_mask(id, bit) != 0
+    impl_fns! {
+        #[inline] pub(crate) fn wt_clear_flag(&mut self, id: u64, bit: u8) -> bool { self.wt_clear_mask(id, bit) != 0 }
+        #[inline] pub(crate) fn insert_capsule_reader(&mut self, stream_id: u64, reader: CapsuleReader) { self.capsule_buffered_bytes = self.capsule_buffered_bytes.saturating_add(reader.buffered_len());
+        if let Some(prev) = self.capsule_readers.insert(stream_id, reader) { self.capsule_buffered_bytes = self.capsule_buffered_bytes.saturating_sub(prev.buffered_len()); } }
+        #[inline] pub(crate) fn take_capsule_reader(&mut self, stream_id: u64) -> Option<CapsuleReader> { let r = self.capsule_readers.remove(stream_id)?;
+        self.capsule_buffered_bytes = self.capsule_buffered_bytes.saturating_sub(r.buffered_len()); Some(r) }
     }
-    #[inline]
-    pub(crate) fn insert_capsule_reader(&mut self, stream_id: u64, reader: CapsuleReader) {
-        self.capsule_buffered_bytes = self.capsule_buffered_bytes.saturating_add(reader.buffered_len());
-        if let Some(prev) = self.capsule_readers.insert(stream_id, reader) {
-            self.capsule_buffered_bytes = self.capsule_buffered_bytes.saturating_sub(prev.buffered_len());
-        }
-    }
-    #[inline]
-    pub(crate) fn take_capsule_reader(&mut self, stream_id: u64) -> Option<CapsuleReader> {
-        let r = self.capsule_readers.remove(stream_id)?;
-        self.capsule_buffered_bytes = self.capsule_buffered_bytes.saturating_sub(r.buffered_len());
-        Some(r)
-    }
-    #[inline]
-    pub(crate) fn remove_capsule_reader(&mut self, stream_id: u64) {
-        let _ = self.take_capsule_reader(stream_id);
-    }
-    #[inline]
-    pub(crate) fn add_wt_child(&mut self, session_id: u64, child_id: u64) {
-        let seed = self.hash_seed;
-        self.wt_session_children.get_or_insert_with(session_id, || IntMap::with_seed(seed)).insert(child_id, ());
-    }
-    #[inline]
-    pub(crate) fn remove_wt_child(&mut self, session_id: u64, child_id: u64) {
-        if let Some(c) = self.wt_session_children.get_mut(session_id) {
-            c.remove(child_id);
-            if c.is_empty() {
-                self.wt_session_children.remove(session_id);
-            }
-        }
+    impl_fns! {
+        #[inline] pub(crate) fn remove_capsule_reader(&mut self, stream_id: u64) { let _ = self.take_capsule_reader(stream_id); }
+        #[inline] pub(crate) fn add_wt_child(&mut self, session_id: u64, child_id: u64) { let seed = self.hash_seed;
+        self.wt_session_children.get_or_insert_with(session_id, || IntMap::with_seed(seed)).insert(child_id, ()); }
+        #[inline] pub(crate) fn remove_wt_child(&mut self, session_id: u64, child_id: u64) { if let Some(c) = self.wt_session_children.get_mut(session_id) { c.remove(child_id); if c.is_empty() {
+        self.wt_session_children.remove(session_id); } } }
     }
     #[inline]
     pub(crate) fn for_each_wt_child(&mut self, session_id: u64, mut f: impl FnMut(u64)) {
@@ -503,7 +364,6 @@ impl ExtConnState {
         }
     }
 }
-
 pub(crate) const ST_TRAILERS_RECV: u8 = 1;
 pub(crate) const ST_TRAILERS_PEND: u8 = 2;
 pub(crate) const ST_AWAIT_FINAL: u8 = 4;
@@ -519,39 +379,21 @@ pub(crate) struct RequestStreamState {
 }
 const _: () = assert!(core::mem::size_of::<RequestStreamState>() == 16);
 impl RequestStreamState {
-    #[inline(always)]
-    pub(crate) const fn new(expected: Option<u64>, max_body: u64, flags: u8, informational_count: u32) -> Result<Self, H3Error> {
-        match expected {
-            Some(cl) if cl > max_body => Err(H3Error::BodyTooLarge),
-            Some(cl) => Ok(Self { body_remaining: cl, informational_count, flags: flags | ST_HAS_CL }),
-            None => Ok(Self { body_remaining: max_body, informational_count, flags: flags & !ST_HAS_CL }),
-        }
+    impl_fns! {
+        #[inline(always)] pub(crate) const fn new(expected: Option<u64>, max_body: u64, flags: u8, informational_count: u32) -> Result<Self, H3Error> { match expected {
+        Some(cl) if cl > max_body => Err(H3Error::BodyTooLarge), Some(cl) => Ok(Self { body_remaining: cl, informational_count, flags: flags | ST_HAS_CL }),
+        None => Ok(Self { body_remaining: max_body, informational_count, flags: flags & !ST_HAS_CL }), } }
+        #[inline(always)] pub(crate) fn push_body(&mut self, len: usize) -> Result<(), H3Error> { let n = len as u64;
+        bail_if!(n > self.body_remaining, if (self.flags & ST_HAS_CL) != 0 { H3Error::ContentLengthMismatch } else { H3Error::BodyTooLarge }); self.body_remaining -= n; Ok(()) }
     }
-    #[inline(always)]
-    pub(crate) fn push_body(&mut self, len: usize) -> Result<(), H3Error> {
-        let n = len as u64;
-        bail_if!(n > self.body_remaining, if (self.flags & ST_HAS_CL) != 0 { H3Error::ContentLengthMismatch } else { H3Error::BodyTooLarge });
-        self.body_remaining -= n;
-        Ok(())
+    impl_fns! {
+        #[inline(always)] pub(crate) const fn finish_body(&self) -> Result<(), H3Error> { if (self.flags & ST_HAS_CL) != 0 && self.body_remaining != 0 { Err(H3Error::ContentLengthMismatch) } else { Ok(()) } }
     }
-    #[inline(always)]
-    pub(crate) const fn finish_body(&self) -> Result<(), H3Error> {
-        if (self.flags & ST_HAS_CL) != 0 && self.body_remaining != 0 {
-            Err(H3Error::ContentLengthMismatch)
-        } else {
-            Ok(())
-        }
-    }
-    #[inline(always)]
-    pub(crate) const fn is_connect_tunnel(&self) -> bool {
-        (self.flags & ST_CONNECT) != 0
-    }
-    #[inline(always)]
-    pub(crate) const fn is_ext_connect(&self) -> bool {
-        (self.flags & ST_EXT_CONNECT) != 0
+    impl_fns! {
+        #[inline(always)] pub(crate) const fn is_connect_tunnel(&self) -> bool { (self.flags & ST_CONNECT) != 0 }
+        #[inline(always)] pub(crate) const fn is_ext_connect(&self) -> bool { (self.flags & ST_EXT_CONNECT) != 0 }
     }
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BlockedKind {
     Headers,
@@ -569,7 +411,6 @@ struct BlockedMetaQueue {
     q: BlockedQueue<BlockedStreamMeta>,
     counted_unstarted: bool,
 }
-
 #[derive(Clone, Copy, Debug)]
 struct InactiveEntry {
     val: u16,
@@ -582,61 +423,21 @@ pub(crate) struct InactiveLruTable<T: PackedU16> {
     inactive: IntrusiveList<u64>,
     _marker: core::marker::PhantomData<T>,
 }
-impl<T: PackedU16> Default for InactiveLruTable<T> {
-    #[inline]
-    fn default() -> Self {
-        Self::with_seed(crate::default_hash_seed())
-    }
+compact_items! {
+    impl<T: PackedU16> Default for InactiveLruTable<T> { impl_fns! { #[inline] fn default() -> Self { Self::with_seed(crate::default_hash_seed()) } } }
 }
 impl<T: PackedU16> InactiveLruTable<T> {
-    #[inline]
-    pub(crate) const fn with_seed(seed: u64) -> Self {
-        Self { entries: IntMap::with_seed(seed), inactive: IntrusiveList::EMPTY, _marker: core::marker::PhantomData }
-    }
-    #[inline]
-    fn link_mut(m: &mut IntMap<InactiveEntry>, k: u64) -> Option<&mut IntrusiveLink<u64>> {
-        m.get_mut(k).map(|e| &mut e.link)
-    }
-    #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-    #[inline]
-    pub(crate) fn get_or(&self, id: u64, default: T) -> T {
-        self.entries.get(id).map_or(default, |e| T::unpack_u16(e.val))
-    }
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn mark_inactive(&mut self, id: u64) {
-        let old_tail = self.inactive.tail_link();
-        let Some(e) = self.entries.get_mut(id) else { return };
-        if e.in_inactive {
-            return;
-        }
-        (e.in_inactive, e.link) = (true, IntrusiveLink { prev: old_tail, next: None });
-        let _ = self.inactive.link_tail(id, &mut self.entries, Self::link_mut);
-    }
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn mark_active(&mut self, id: u64) {
-        if !self.entries.is_empty()
-            && let Some(e) = self.entries.get_mut(id)
-            && e.in_inactive
-        {
-            e.in_inactive = false;
-            let link = core::mem::replace(&mut e.link, IntrusiveLink::EMPTY);
-            self.inactive.unlink_links(link, &mut self.entries, Self::link_mut);
-        }
-    }
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn remove(&mut self, id: u64) {
-        if !self.entries.is_empty()
-            && let Some(e) = self.entries.remove(id)
-            && e.in_inactive
-        {
-            self.inactive.unlink_links(e.link, &mut self.entries, Self::link_mut);
-        }
+    impl_fns! {
+        #[inline] pub(crate) const fn with_seed(seed: u64) -> Self { Self { entries: IntMap::with_seed(seed), inactive: IntrusiveList::EMPTY, _marker: core::marker::PhantomData } }
+        #[inline] fn link_mut(m: &mut IntMap<InactiveEntry>, k: u64) -> Option<&mut IntrusiveLink<u64>> { m.get_mut(k).map(|e| &mut e.link) }
+        #[inline] pub(crate) fn is_empty(&self) -> bool { self.entries.is_empty() }
+        #[inline] pub(crate) fn get_or(&self, id: u64, default: T) -> T { self.entries.get(id).map_or(default, |e| T::unpack_u16(e.val)) }
+        #[cold] #[inline(never)] pub(crate) fn mark_inactive(&mut self, id: u64) { let old_tail = self.inactive.tail_link(); let Some(e) = self.entries.get_mut(id) else { return }; ret_if!(e.in_inactive);
+        (e.in_inactive, e.link) = (true, IntrusiveLink { prev: old_tail, next: None }); let _ = self.inactive.link_tail(id, &mut self.entries, Self::link_mut); }
+        #[cold] #[inline(never)] pub(crate) fn mark_active(&mut self, id: u64) { if !self.entries.is_empty() && let Some(e) = self.entries.get_mut(id) && e.in_inactive { e.in_inactive = false;
+        let link = core::mem::replace(&mut e.link, IntrusiveLink::EMPTY); self.inactive.unlink_links(link, &mut self.entries, Self::link_mut); } }
+        #[cold] #[inline(never)] pub(crate) fn remove(&mut self, id: u64) { if !self.entries.is_empty() && let Some(e) = self.entries.remove(id) && e.in_inactive {
+        self.inactive.unlink_links(e.link, &mut self.entries, Self::link_mut); } }
     }
     #[cold]
     #[inline(never)]
@@ -658,48 +459,26 @@ impl<T: PackedU16> InactiveLruTable<T> {
         }
     }
 }
-
 pub(crate) trait PackedU16: Copy {
     fn pack_u16(self) -> u16;
     fn unpack_u16(raw: u16) -> Self;
 }
-
 impl PackedU16 for H3Priority {
-    #[inline(always)]
-    fn pack_u16(self) -> u16 {
-        (self.urgency as u16) | ((self.incremental as u16) << 8)
-    }
-    #[inline(always)]
-    fn unpack_u16(raw: u16) -> Self {
-        Self { urgency: (raw & 0xff) as u8, incremental: (raw >> 8) != 0 }
+    impl_fns! {
+        #[inline(always)] fn pack_u16(self) -> u16 { (self.urgency as u16) | ((self.incremental as u16) << 8) }
+        #[inline(always)] fn unpack_u16(raw: u16) -> Self { Self { urgency: (raw & 0xff) as u8, incremental: (raw >> 8) != 0 } }
     }
 }
-
 impl PackedU16 for RequestMethod {
-    #[inline(always)]
-    fn pack_u16(self) -> u16 {
-        match self {
-            Self::Other => 0,
-            Self::Head => 1,
-            Self::Connect => 2,
-        }
-    }
-    #[inline(always)]
-    fn unpack_u16(raw: u16) -> Self {
-        match raw {
-            1 => Self::Head,
-            2 => Self::Connect,
-            _ => Self::Other,
-        }
+    impl_fns! {
+        #[inline(always)] fn pack_u16(self) -> u16 { match self { Self::Other => 0, Self::Head => 1, Self::Connect => 2, } }
+        #[inline(always)] fn unpack_u16(raw: u16) -> Self { match raw { 1 => Self::Head, 2 => Self::Connect, _ => Self::Other, } }
     }
 }
-
 pub(crate) type PriorityTable = InactiveLruTable<H3Priority>;
 pub(crate) type MethodTable = InactiveLruTable<RequestMethod>;
-
 const FAST_STREAMS: usize = 64;
 const PROBE_LEN: usize = 8;
-const DISPLACED_PROBE_MASK: u64 = (1u64 << PROBE_LEN) - 2;
 const NO_SINGLE_ID: u64 = u64::MAX;
 const SLOW_STREAMS: u8 = 1;
 const SLOW_BLOCKED: u8 = 2;
@@ -707,13 +486,11 @@ const SLOW_PRIOS: u8 = 4;
 const SLOW_DISPLACED: u8 = 8;
 const SLOW_METHODS: u8 = 16;
 const EMPTY_REQ_STATE: RequestStreamState = RequestStreamState { body_remaining: 0, informational_count: 0, flags: 0 };
-
 pub(crate) const OUT_PHASE_INFO: u8 = 1;
 pub(crate) const OUT_PHASE_HEADERS: u8 = 2;
 pub(crate) const OUT_PHASE_FINISHED: u8 = 3;
 const OUT_HAS_CL: u8 = 0x80;
 const OUT_PHASE_MASK: u8 = 0x03;
-
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct OutStreamState {
     phase_flags: u8,
@@ -722,28 +499,18 @@ pub(crate) struct OutStreamState {
 }
 impl OutStreamState {
     pub(crate) const FINISHED: Self = Self { phase_flags: OUT_PHASE_FINISHED, expected_body: 0, sent_body: 0 };
-    #[inline(always)]
-    pub(crate) const fn new(phase: u8, expected: Option<u64>, sent_body: u64) -> Self {
-        match expected {
-            Some(v) => Self { phase_flags: phase | OUT_HAS_CL, expected_body: v, sent_body },
-            None => Self { phase_flags: phase, expected_body: 0, sent_body },
-        }
+    impl_fns! {
+        #[inline(always)] pub(crate) const fn new(phase: u8, expected: Option<u64>, sent_body: u64) -> Self { match expected { Some(v) => Self { phase_flags: phase | OUT_HAS_CL, expected_body: v, sent_body },
+        None => Self { phase_flags: phase, expected_body: 0, sent_body }, } }
     }
-    #[inline(always)]
-    pub(crate) const fn phase(self) -> u8 {
-        self.phase_flags & OUT_PHASE_MASK
+    impl_fns! {
+        #[inline(always)] pub(crate) const fn phase(self) -> u8 { self.phase_flags & OUT_PHASE_MASK }
     }
-    #[inline(always)]
-    pub(crate) const fn expected_body(self) -> Option<u64> {
-        if (self.phase_flags & OUT_HAS_CL) != 0 {
-            Some(self.expected_body)
-        } else {
-            None
-        }
+    impl_fns! {
+        #[inline(always)] pub(crate) const fn expected_body(self) -> Option<u64> { if (self.phase_flags & OUT_HAS_CL) != 0 { Some(self.expected_body) } else { None } }
     }
-    #[inline(always)]
-    pub(crate) fn set_finished(&mut self) {
-        self.phase_flags = OUT_PHASE_FINISHED;
+    impl_fns! {
+        #[inline(always)] pub(crate) fn set_finished(&mut self) { self.phase_flags = OUT_PHASE_FINISHED; }
     }
 }
 #[derive(Clone, Copy, Debug, Default)]
@@ -766,11 +533,8 @@ pub(crate) struct PendingOutEntry {
     pub(crate) err_retries: u8,
     pub(crate) stalled_pos: u32,
 }
-impl Default for PendingOutEntry {
-    #[inline(always)]
-    fn default() -> Self {
-        Self { buf: CursorBuf::default(), fin: false, err_retries: 0, stalled_pos: NOT_STALLED }
-    }
+compact_items! {
+    impl Default for PendingOutEntry { impl_fns! { #[inline(always)] fn default() -> Self { Self { buf: CursorBuf::default(), fin: false, err_retries: 0, stalled_pos: NOT_STALLED } } } }
 }
 #[derive(Clone, Debug, Default)]
 struct BidiStreamEntry {
@@ -778,9 +542,8 @@ struct BidiStreamEntry {
     in_state: Option<BidiStreamState>,
 }
 impl BidiStreamEntry {
-    #[inline(always)]
-    fn is_empty(&self) -> bool {
-        self.out_state.is_none() && self.in_state.is_none()
+    impl_fns! {
+        #[inline(always)] fn is_empty(&self) -> bool { self.out_state.is_none() && self.in_state.is_none() }
     }
 }
 #[derive(Clone, Debug, Default)]
@@ -791,9 +554,8 @@ pub(crate) struct OutStreamQueue {
     total_bytes: usize,
 }
 impl OutStreamQueue {
-    #[inline]
-    pub(crate) fn with_seed(seed: u64) -> Self {
-        Self { entries: IntMap::with_seed(seed), sched: H3PriorityScheduler::with_seed(seed), stalled: Vec::new(), total_bytes: 0 }
+    impl_fns! {
+        #[inline] pub(crate) fn with_seed(seed: u64) -> Self { Self { entries: IntMap::with_seed(seed), sched: H3PriorityScheduler::with_seed(seed), stalled: Vec::new(), total_bytes: 0 } }
     }
     fwd_state! { @const total_bytes() -> usize = |s| s.total_bytes; }
     fwd_state! {
@@ -812,112 +574,39 @@ impl OutStreamQueue {
         remove(sid: u64) -> () = |s| { let _ = s.take_entry(sid); };
         reprioritize(sid: u64, prio: H3Priority) -> () = |s| s.sched.reprioritize(sid, prio);
     }
-    #[inline]
-    fn remove_stalled_at(&mut self, pos: u32) {
-        let idx = pos as usize;
-        if idx < self.stalled.len() {
-            self.stalled.swap_remove(idx);
-            if let Some(&moved_sid) = self.stalled.get(idx)
-                && let Some(e) = self.entries.get_mut(moved_sid)
-            {
-                e.stalled_pos = pos;
-            }
-        }
-    }
-    #[inline]
-    pub(crate) fn take_entry(&mut self, sid: u64) -> Option<PendingOutEntry> {
-        let e = self.entries.remove(sid)?;
-        self.total_bytes = self.total_bytes.saturating_sub(e.buf.len());
-        if e.stalled_pos != NOT_STALLED {
-            self.remove_stalled_at(e.stalled_pos);
-        }
-        self.sched.remove(sid);
-        Some(e)
-    }
-    #[inline]
-    pub(crate) fn insert_and_enqueue(&mut self, sid: u64, entry: PendingOutEntry, prio: H3Priority) {
-        self.total_bytes = self.total_bytes.saturating_add(entry.buf.len());
-        if let Some(prev) = self.entries.insert(sid, entry) {
-            self.total_bytes = self.total_bytes.saturating_sub(prev.buf.len());
-            if prev.stalled_pos != NOT_STALLED {
-                self.remove_stalled_at(prev.stalled_pos);
-            }
-        }
-        self.sched.push(sid, prio);
-    }
-    #[inline]
-    pub(crate) fn mark_stalled(&mut self, sid: u64) {
-        self.sched.on_stream_blocked(sid);
-        if let Some(e) = self.entries.get_mut(sid)
-            && e.stalled_pos == NOT_STALLED
-            && let Ok(pos) = u32::try_from(self.stalled.len())
-            && pos < NOT_STALLED
-        {
-            e.stalled_pos = pos;
-            self.stalled.push(sid);
-        }
-    }
-    #[inline]
-    pub(crate) fn mark_writable(&mut self, sid: u64) {
-        if let Some(e) = self.entries.get_mut(sid)
-            && e.stalled_pos != NOT_STALLED
-        {
-            let p = e.stalled_pos;
-            e.stalled_pos = NOT_STALLED;
-            self.remove_stalled_at(p);
-            self.sched.on_stream_writable(sid);
-        }
-    }
-    #[inline]
-    pub(crate) fn requeue_all_stalled(&mut self) {
-        for &sid in &self.stalled {
-            if let Some(e) = self.entries.get_mut(sid)
-                && e.stalled_pos != NOT_STALLED
-            {
-                e.stalled_pos = NOT_STALLED;
-                self.sched.on_stream_writable(sid);
-            }
-        }
-        self.stalled.clear();
+    impl_fns! {
+        #[inline] fn remove_stalled_at(&mut self, pos: u32) { let idx = pos as usize; if idx < self.stalled.len() { self.stalled.swap_remove(idx); if let Some(&moved_sid) = self.stalled.get(idx)
+        && let Some(e) = self.entries.get_mut(moved_sid) { e.stalled_pos = pos; } } }
+        #[inline] pub(crate) fn take_entry(&mut self, sid: u64) -> Option<PendingOutEntry> { let e = self.entries.remove(sid)?; self.total_bytes = self.total_bytes.saturating_sub(e.buf.len());
+        if e.stalled_pos != NOT_STALLED { self.remove_stalled_at(e.stalled_pos); } self.sched.remove(sid); Some(e) }
+        #[inline] pub(crate) fn insert_and_enqueue(&mut self, sid: u64, entry: PendingOutEntry, prio: H3Priority) { self.total_bytes = self.total_bytes.saturating_add(entry.buf.len());
+        if let Some(prev) = self.entries.insert(sid, entry) { self.total_bytes = self.total_bytes.saturating_sub(prev.buf.len()); if prev.stalled_pos != NOT_STALLED { self.remove_stalled_at(prev.stalled_pos); } }
+        self.sched.push(sid, prio); }
+        #[inline] pub(crate) fn mark_stalled(&mut self, sid: u64) { self.sched.on_stream_blocked(sid); if let Some(e) = self.entries.get_mut(sid) && e.stalled_pos == NOT_STALLED
+        && let Ok(pos) = u32::try_from(self.stalled.len()) && pos < NOT_STALLED { e.stalled_pos = pos; self.stalled.push(sid); } }
+        #[inline] pub(crate) fn mark_writable(&mut self, sid: u64) { if let Some(e) = self.entries.get_mut(sid) && e.stalled_pos != NOT_STALLED { let p = e.stalled_pos; e.stalled_pos = NOT_STALLED;
+        self.remove_stalled_at(p); self.sched.on_stream_writable(sid); } }
+        #[inline] pub(crate) fn requeue_all_stalled(&mut self) { for &sid in &self.stalled { if let Some(e) = self.entries.get_mut(sid) && e.stalled_pos != NOT_STALLED { e.stalled_pos = NOT_STALLED;
+        self.sched.on_stream_writable(sid); } } self.stalled.clear(); }
     }
 }
-#[derive(Clone, Debug)]
-pub(crate) struct TransportBidiState {
-    streams: IntMap<BidiStreamEntry>,
-    active_out_order: IntrusiveList<u64>,
-    active_out_count: usize,
-    finished: Option<Box<BoundedIdSet>>,
-    hash_seed: u64,
-    in_count: usize,
-    unstarted_in: usize,
-    in_bytes: usize,
-    out_queue: Option<Box<OutStreamQueue>>,
+compact_items! {
+    #[derive(Clone, Debug)]
+    pub(crate) struct TransportBidiState {
+        streams: IntMap<BidiStreamEntry>, active_out_order: IntrusiveList<u64>, active_out_count: usize, finished: Option<Box<BoundedIdSet>>, hash_seed: u64, in_count: usize, unstarted_in: usize, in_bytes: usize,
+        out_queue: Option<Box<OutStreamQueue>>,
+    }
 }
 impl TransportBidiState {
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn alloc_boxed(seed: u64) -> Box<Self> {
-        Box::new(Self { streams: IntMap::with_seed(seed), active_out_order: IntrusiveList::EMPTY, active_out_count: 0, finished: None, hash_seed: seed, in_count: 0, unstarted_in: 0, in_bytes: 0, out_queue: None })
+    impl_fns! {
+        #[cold] #[inline(never)] pub(crate) fn alloc_boxed(seed: u64) -> Box<Self> {
+        Box::new(Self { streams: IntMap::with_seed(seed), active_out_order: IntrusiveList::EMPTY, active_out_count: 0, finished: None, hash_seed: seed, in_count: 0, unstarted_in: 0, in_bytes: 0, out_queue: None }) }
     }
-    #[cold]
-    #[inline(never)]
-    fn finished_mut(&mut self) -> &mut BoundedIdSet {
-        let seed = self.hash_seed;
-        self.finished.get_or_insert_with(|| Box::new(BoundedIdSet::with_seed(seed)))
-    }
-    #[inline(always)]
-    fn finished_contains(&self, id: u64) -> bool {
-        self.finished.as_deref().is_some_and(|f| f.contains(id))
-    }
-    #[inline(always)]
-    fn finished_remove(&mut self, id: u64) {
-        if let Some(f) = self.finished.as_deref_mut() {
-            f.remove(id);
-        }
-    }
-    #[inline(always)]
-    fn active_link_mut(m: &mut IntMap<BidiStreamEntry>, k: u64) -> Option<&mut IntrusiveLink<u64>> {
-        m.get_mut(k).and_then(|e| e.out_state.as_mut().map(|o| &mut o.link))
+    impl_fns! {
+        #[cold] #[inline(never)] fn finished_mut(&mut self) -> &mut BoundedIdSet { let seed = self.hash_seed; self.finished.get_or_insert_with(|| Box::new(BoundedIdSet::with_seed(seed))) }
+        #[inline(always)] fn finished_contains(&self, id: u64) -> bool { self.finished.as_deref().is_some_and(|f| f.contains(id)) }
+        #[inline(always)] fn finished_remove(&mut self, id: u64) { if let Some(f) = self.finished.as_deref_mut() { f.remove(id); } }
+        #[inline(always)] fn active_link_mut(m: &mut IntMap<BidiStreamEntry>, k: u64) -> Option<&mut IntrusiveLink<u64>> { m.get_mut(k).and_then(|e| e.out_state.as_mut().map(|o| &mut o.link)) }
     }
     fwd_state! {
         @const
@@ -938,72 +627,29 @@ impl TransportBidiState {
         take_out_queue() -> Option<Box<OutStreamQueue>> = |s| s.out_queue.take();
         restore_out_queue(q: Box<OutStreamQueue>) -> () = |s| s.out_queue = Some(q);
     }
-    #[inline(always)]
-    pub(crate) fn get_out_state(&self, sid: u64) -> OutStreamState {
-        if self.active_out_count > 0
-            && let Some(o) = self.streams.get(sid).and_then(|e| e.out_state)
-        {
-            return o.state;
-        } else if (sid & 0x03) == 0x00 && self.finished_contains(sid >> 2) {
-            return OutStreamState::FINISHED;
-        }
-        OutStreamState::default()
+    impl_fns! {
+        #[inline(always)] pub(crate) fn get_out_state(&self, sid: u64) -> OutStreamState { if self.active_out_count > 0 && let Some(o) = self.streams.get(sid).and_then(|e| e.out_state) { return o.state;
+        } else if (sid & 0x03) == 0x00 && self.finished_contains(sid >> 2) { return OutStreamState::FINISHED; } OutStreamState::default() }
+        #[inline(always)] pub(crate) fn contains_out_state(&self, sid: u64) -> bool {
+        (self.active_out_count > 0 && self.streams.get(sid).is_some_and(|e| e.out_state.is_some())) || ((sid & 0x03) == 0x00 && self.finished_contains(sid >> 2)) }
+        #[inline(always)] pub(crate) fn update_sent_body(&mut self, sid: u64, next_sent: u64) -> bool { if self.active_out_count > 0 && let Some(o) = self.streams.get_mut(sid).and_then(|e| e.out_state.as_mut()) {
+        o.state.sent_body = next_sent; true } else { false } }
     }
-    #[inline(always)]
-    pub(crate) fn contains_out_state(&self, sid: u64) -> bool {
-        (self.active_out_count > 0 && self.streams.get(sid).is_some_and(|e| e.out_state.is_some())) || ((sid & 0x03) == 0x00 && self.finished_contains(sid >> 2))
+    impl_fns! {
+        #[inline(always)] fn prune_if_empty(&mut self, sid: u64) { if self.streams.get(sid).is_some_and(BidiStreamEntry::is_empty) { self.streams.remove(sid); } }
+        #[inline] fn unlink_out_state_entry(&mut self, link: IntrusiveLink<u64>) { self.active_out_count = self.active_out_count.saturating_sub(1);
+        self.active_out_order.unlink_links(link, &mut self.streams, Self::active_link_mut); }
+        #[inline] fn take_active_out_state(&mut self, sid: u64) { if self.active_out_count > 0 && let Some(o) = self.streams.get_mut(sid).and_then(|e| e.out_state.take()) { self.unlink_out_state_entry(o.link);
+        self.prune_if_empty(sid); } }
     }
-    #[inline(always)]
-    pub(crate) fn update_sent_body(&mut self, sid: u64, next_sent: u64) -> bool {
-        if self.active_out_count > 0
-            && let Some(o) = self.streams.get_mut(sid).and_then(|e| e.out_state.as_mut())
-        {
-            o.state.sent_body = next_sent;
-            true
-        } else {
-            false
-        }
+    impl_fns! {
+        #[inline] pub(crate) fn remove_out_state(&mut self, sid: u64) { self.take_active_out_state(sid); if (sid & 0x03) == 0x00 { self.finished_remove(sid >> 2); } }
     }
-    #[inline(always)]
-    fn prune_if_empty(&mut self, sid: u64) {
-        if self.streams.get(sid).is_some_and(BidiStreamEntry::is_empty) {
-            self.streams.remove(sid);
-        }
+    impl_fns! {
+        #[inline(always)] pub(crate) fn advance_finished_below(&mut self, below: &mut u64) { if let Some(f) = self.finished.as_deref_mut() { while *below < u64::MAX && f.remove(*below) { *below += 1; } } }
     }
-    #[inline]
-    fn unlink_out_state_entry(&mut self, link: IntrusiveLink<u64>) {
-        self.active_out_count = self.active_out_count.saturating_sub(1);
-        self.active_out_order.unlink_links(link, &mut self.streams, Self::active_link_mut);
-    }
-    #[inline]
-    fn take_active_out_state(&mut self, sid: u64) {
-        if self.active_out_count > 0
-            && let Some(o) = self.streams.get_mut(sid).and_then(|e| e.out_state.take())
-        {
-            self.unlink_out_state_entry(o.link);
-            self.prune_if_empty(sid);
-        }
-    }
-    #[inline]
-    pub(crate) fn remove_out_state(&mut self, sid: u64) {
-        self.take_active_out_state(sid);
-        if (sid & 0x03) == 0x00 {
-            self.finished_remove(sid >> 2);
-        }
-    }
-    #[inline(always)]
-    pub(crate) fn advance_finished_below(&mut self, below: &mut u64) {
-        if let Some(f) = self.finished.as_deref_mut() {
-            while *below < u64::MAX && f.remove(*below) {
-                *below += 1;
-            }
-        }
-    }
-    #[inline(always)]
-    pub(crate) fn record_finished_clean_out(&mut self, sid: u64, cap: usize) {
-        if cap > 0 && (sid & 0x03) == 0x00 {
-            self.finished_mut().insert_monotonic(sid >> 2, cap);
-        }
+    impl_fns! {
+        #[inline(always)] pub(crate) fn record_finished_clean_out(&mut self, sid: u64, cap: usize) { if cap > 0 && (sid & 0x03) == 0x00 { self.finished_mut().insert_monotonic(sid >> 2, cap); } }
     }
     #[inline]
     pub(crate) fn record_out_state(&mut self, sid: u64, st: OutStreamState, cap: usize) {
@@ -1021,9 +667,7 @@ impl TransportBidiState {
         if (sid & 0x03) == 0x00 {
             self.finished_remove(sid >> 2);
         }
-        if cap == 0 {
-            return;
-        }
+        ret_if!(cap == 0);
         if self.active_out_count >= cap
             && let Some(old) = self.active_out_order.head()
         {
@@ -1034,50 +678,20 @@ impl TransportBidiState {
         self.active_out_count += 1;
         let _ = self.active_out_order.link_tail(sid, &mut self.streams, Self::active_link_mut);
     }
-    #[inline]
-    pub(crate) fn insert_in(&mut self, sid: u64, mut st: BidiStreamState, is_active: bool) {
-        st.counted_unstarted = !is_active;
-        self.unstarted_in += usize::from(!is_active);
-        self.in_bytes = self.in_bytes.saturating_add(st.buf.len());
-        let entry = self.streams.get_or_insert_with(sid, BidiStreamEntry::default);
-        if let Some(prev) = entry.in_state.replace(st) {
-            self.unstarted_in = self.unstarted_in.saturating_sub(usize::from(prev.counted_unstarted));
-            self.in_bytes = self.in_bytes.saturating_sub(prev.buf.len());
-        } else {
-            self.in_count += 1;
-        }
+    impl_fns! {
+        #[inline] pub(crate) fn insert_in(&mut self, sid: u64, mut st: BidiStreamState, is_active: bool) { st.counted_unstarted = !is_active; self.unstarted_in += usize::from(!is_active);
+        self.in_bytes = self.in_bytes.saturating_add(st.buf.len()); let entry = self.streams.get_or_insert_with(sid, BidiStreamEntry::default); if let Some(prev) = entry.in_state.replace(st) {
+        self.unstarted_in = self.unstarted_in.saturating_sub(usize::from(prev.counted_unstarted)); self.in_bytes = self.in_bytes.saturating_sub(prev.buf.len()); } else { self.in_count += 1; } }
+        #[inline] fn detach_in_state(&mut self, inc: &BidiStreamState) { self.in_count = self.in_count.saturating_sub(1); self.unstarted_in = self.unstarted_in.saturating_sub(usize::from(inc.counted_unstarted));
+        self.in_bytes = self.in_bytes.saturating_sub(inc.buf.len()); }
+        #[inline] pub(crate) fn remove_in(&mut self, sid: u64) -> Option<BidiStreamState> { ret_if!(self.in_count == 0, None); let prev = self.streams.get_mut(sid)?.in_state.take()?; self.detach_in_state(&prev);
+        self.prune_if_empty(sid); Some(prev) }
+        #[inline] pub(crate) fn insert_and_enqueue_out(&mut self, sid: u64, entry: PendingOutEntry, prio: H3Priority) { let seed = self.hash_seed;
+        self.out_queue.get_or_insert_with(|| Box::new(OutStreamQueue::with_seed(seed))).insert_and_enqueue(sid, entry, prio); }
     }
-    #[inline]
-    fn detach_in_state(&mut self, inc: &BidiStreamState) {
-        self.in_count = self.in_count.saturating_sub(1);
-        self.unstarted_in = self.unstarted_in.saturating_sub(usize::from(inc.counted_unstarted));
-        self.in_bytes = self.in_bytes.saturating_sub(inc.buf.len());
-    }
-    #[inline]
-    pub(crate) fn remove_in(&mut self, sid: u64) -> Option<BidiStreamState> {
-        if self.in_count == 0 {
-            return None;
-        }
-        let prev = self.streams.get_mut(sid)?.in_state.take()?;
-        self.detach_in_state(&prev);
-        self.prune_if_empty(sid);
-        Some(prev)
-    }
-    #[inline]
-    pub(crate) fn insert_and_enqueue_out(&mut self, sid: u64, entry: PendingOutEntry, prio: H3Priority) {
-        let seed = self.hash_seed;
-        self.out_queue.get_or_insert_with(|| Box::new(OutStreamQueue::with_seed(seed))).insert_and_enqueue(sid, entry, prio);
-    }
-    #[inline]
-    pub(crate) fn take_out_queue_entry(&mut self, sid: u64) -> Option<PendingOutEntry> {
-        self.out_queue.as_deref_mut()?.take_entry(sid)
-    }
-    #[inline]
-    pub(crate) fn remove_out(&mut self, sid: u64) {
-        self.remove_out_state(sid);
-        if let Some(q) = self.out_queue.as_deref_mut() {
-            q.remove(sid);
-        }
+    impl_fns! {
+        #[inline] pub(crate) fn take_out_queue_entry(&mut self, sid: u64) -> Option<PendingOutEntry> { self.out_queue.as_deref_mut()?.take_entry(sid) }
+        #[inline] pub(crate) fn remove_out(&mut self, sid: u64) { self.remove_out_state(sid); if let Some(q) = self.out_queue.as_deref_mut() { q.remove(sid); } }
     }
     #[inline]
     pub(crate) fn remove_all(&mut self, sid: u64) {
@@ -1096,68 +710,15 @@ impl TransportBidiState {
             q.remove(sid);
         }
     }
-    #[inline]
-    pub(crate) fn reprioritize(&mut self, sid: u64, prio: H3Priority) {
-        if let Some(q) = self.out_queue.as_deref_mut() {
-            q.reprioritize(sid, prio);
-        }
-    }
-    #[inline]
-    pub(crate) fn mark_writable(&mut self, sid: u64) {
-        if let Some(q) = self.out_queue.as_deref_mut() {
-            q.mark_writable(sid);
-        }
-    }
-    #[cfg(any(feature = "tokio-quiche", feature = "quinn-proto"))]
-    pub(crate) fn clear(&mut self) {
-        self.streams.clear();
-        self.active_out_order = IntrusiveList::EMPTY;
-        self.active_out_count = 0;
-        if let Some(f) = self.finished.as_deref_mut() {
-            f.clear();
-        }
-        (self.in_count, self.unstarted_in, self.in_bytes, self.out_queue) = (0, 0, 0, None);
+    impl_fns! {
+        #[inline] pub(crate) fn reprioritize(&mut self, sid: u64, prio: H3Priority) { if let Some(q) = self.out_queue.as_deref_mut() { q.reprioritize(sid, prio); } }
+        #[inline] pub(crate) fn mark_writable(&mut self, sid: u64) { if let Some(q) = self.out_queue.as_deref_mut() { q.mark_writable(sid); } }
+        #[cfg(any(feature = "tokio-quiche", feature = "quinn-proto"))] pub(crate) fn clear(&mut self) { self.streams.clear(); self.active_out_order = IntrusiveList::EMPTY; self.active_out_count = 0;
+        if let Some(f) = self.finished.as_deref_mut() { f.clear(); } (self.in_count, self.unstarted_in, self.in_bytes, self.out_queue) = (0, 0, 0, None); }
     }
 }
-
-const SLOT_HAS_CL: u64 = 1u64 << 62;
-const SLOT_SLOW_META: u64 = 1u64 << 63;
-
-#[repr(C, align(64))]
 #[derive(Clone, Debug)]
-struct FastStreamSlots {
-    slots: [(u64, u64); FAST_STREAMS],
-    meta: [(u32, u8); FAST_STREAMS],
-}
-impl FastStreamSlots {
-    #[inline(always)]
-    const fn slot_id(&self, i: usize) -> u64 {
-        self.slots[i].0 & crate::varint::MAX_VARINT
-    }
-    #[inline(always)]
-    fn write(&mut self, i: usize, id: u64, st: RequestStreamState) {
-        let slow = (st.flags & !ST_HAS_CL) != 0 || st.informational_count != 0;
-        let packed = id | if (st.flags & ST_HAS_CL) != 0 { SLOT_HAS_CL } else { 0 } | if slow { SLOT_SLOW_META } else { 0 };
-        self.slots[i] = (packed, st.body_remaining);
-        if slow {
-            self.meta[i] = (st.informational_count, st.flags);
-        }
-    }
-    #[inline(always)]
-    fn write_prechecked(&mut self, i: usize, id: u64, expected_body: Option<u64>, max_body: u64) {
-        self.slots[i] = match expected_body {
-            Some(cl) => (id | SLOT_HAS_CL, cl),
-            None => (id, max_body),
-        };
-    }
-    #[inline(always)]
-    const fn read(&self, i: usize) -> RequestStreamState {
-        let (packed, body_remaining) = self.slots[i];
-        let (informational_count, flags) = if (packed & SLOT_SLOW_META) != 0 { self.meta[i] } else { (0, if (packed & SLOT_HAS_CL) != 0 { ST_HAS_CL } else { 0 }) };
-        RequestStreamState { body_remaining, informational_count, flags }
-    }
-}
-
+struct FastStreamSlots([(u64, RequestStreamState); FAST_STREAMS]);
 #[derive(Clone, Debug, Default)]
 struct SlowStreamMaps {
     streams: IntMap<RequestStreamState>,
@@ -1166,36 +727,21 @@ struct SlowStreamMaps {
     request_methods: MethodTable,
 }
 impl SlowStreamMaps {
-    #[cold]
-    #[inline(never)]
-    fn alloc_boxed(seed: u64) -> Box<Self> {
-        Box::new(Self { streams: IntMap::with_seed(seed), blocked_meta: IntMap::with_seed(seed), priorities: PriorityTable::with_seed(seed), request_methods: MethodTable::with_seed(seed) })
+    impl_fns! {
+        #[cold] #[inline(never)] fn alloc_boxed(seed: u64) -> Box<Self> {
+        Box::new(Self { streams: IntMap::with_seed(seed), blocked_meta: IntMap::with_seed(seed), priorities: PriorityTable::with_seed(seed), request_methods: MethodTable::with_seed(seed) }) }
     }
 }
-
-#[repr(C)]
-#[derive(Clone, Debug)]
-pub(crate) struct StreamRegistry {
-    single_id: u64,
-    single_state: RequestStreamState,
-    active_mask: u64,
-    blocked_unstarted: u32,
-    active_count: u8,
-    slow_flags: u8,
-    displaced_count: u8,
-    fast: Option<Box<FastStreamSlots>>,
-    slow: Option<Box<SlowStreamMaps>>,
-    transport: Option<Box<TransportBidiState>>,
-    hash_seed: u64,
-}
-impl Default for StreamRegistry {
-    #[inline]
-    fn default() -> Self {
-        Self::with_seed(crate::default_hash_seed())
+compact_items! {
+    #[repr(C)]
+    #[derive(Clone, Debug)]
+    pub(crate) struct StreamRegistry {
+        single_id: u64, single_state: RequestStreamState, active_mask: u64, blocked_unstarted: u32, active_count: u8, slow_flags: u8, displaced_count: u8, fast: Option<Box<FastStreamSlots>>,
+        slow: Option<Box<SlowStreamMaps>>, transport: Option<Box<TransportBidiState>>, hash_seed: u64,
     }
+    impl Default for StreamRegistry { fn default() -> Self { Self::with_seed(crate::default_hash_seed()) } }
 }
 impl StreamRegistry {
-    #[inline]
     pub(crate) const fn with_seed(seed: u64) -> Self {
         let non_zero_seed = if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed };
         Self {
@@ -1217,8 +763,18 @@ impl StreamRegistry {
         hash_seed() -> u64 = |s| s.hash_seed;
         is_idle() -> bool = |s| s.active_count == 0 && (s.slow_flags & (SLOW_STREAMS | SLOW_BLOCKED)) == 0;
         blocked_unstarted_count() -> usize = |s| s.blocked_unstarted as usize;
+        has_slow_priorities() -> bool = |s| (s.slow_flags & SLOW_PRIOS) != 0;
     }
-    fwd_state! { @ref transport() -> Option<&TransportBidiState> = |s| s.transport.as_deref(); }
+    fwd_state! {
+        @ref
+        transport() -> Option<&TransportBidiState> = |s| s.transport.as_deref();
+        active_count() -> usize = |s| (s.active_count as usize) + if (s.slow_flags & SLOW_STREAMS) == 0 { 0 } else { s.slow.as_deref().map_or(0, |m| m.streams.len()) };
+        has_active(id: u64) -> bool = |s| s.single_id == id || s.find_slot(id).is_some() || ((s.slow_flags & SLOW_STREAMS) != 0 && s.slow.as_deref().is_some_and(|m| m.streams.contains_key(id)));
+        has_blocked(id: u64) -> bool = |s| (s.slow_flags & SLOW_BLOCKED) != 0 && s.slow.as_deref().is_some_and(|m| m.blocked_meta.contains_key(id));
+        request_method(id: u64) -> RequestMethod
+            = |s| if (s.slow_flags & SLOW_METHODS) == 0 { RequestMethod::Other } else { s.slow.as_deref().map_or(RequestMethod::Other, |m| m.request_methods.get_or(id, RequestMethod::Other)) };
+        stream_priority(id: u64) -> H3Priority = |s| if (s.slow_flags & SLOW_PRIOS) == 0 { H3Priority::DEFAULT } else { s.slow.as_deref().map_or(H3Priority::DEFAULT, |m| m.priorities.get_or(id, H3Priority::DEFAULT)) };
+    }
     fwd_state! {
         @mut
         transport_mut() -> &mut TransportBidiState = |s| { let seed = s.hash_seed; s.transport.get_or_insert_with(|| TransportBidiState::alloc_boxed(seed)) };
@@ -1226,138 +782,38 @@ impl StreamRegistry {
         take_transport() -> Option<Box<TransportBidiState>> = |s| s.transport.take();
         restore_transport(tb: Box<TransportBidiState>) -> () = |s| s.transport = Some(tb);
     }
-    #[cold]
-    #[inline(never)]
-    fn alloc_fast() -> Box<FastStreamSlots> {
-        Box::new(FastStreamSlots { slots: [(0, 0); FAST_STREAMS], meta: [(0, 0); FAST_STREAMS] })
-    }
-    #[inline(always)]
-    fn fast_mut(&mut self) -> &mut FastStreamSlots {
-        self.fast.get_or_insert_with(Self::alloc_fast)
-    }
-    #[cold]
-    #[inline(never)]
-    fn alloc_slow(&mut self) -> &mut SlowStreamMaps {
-        let seed = self.hash_seed;
-        self.slow.insert(SlowStreamMaps::alloc_boxed(seed))
-    }
-    #[inline(always)]
-    fn slow_mut(&mut self) -> &mut SlowStreamMaps {
-        match self.slow {
-            Some(ref mut s) => s,
-            None => self.alloc_slow(),
-        }
-    }
-    #[inline(always)]
-    pub(crate) fn active_count(&self) -> usize {
-        let fast = self.active_count as usize;
-        if (self.slow_flags & SLOW_STREAMS) == 0 {
-            fast
-        } else {
-            self.slow.as_deref().map_or(0, |s| s.streams.len()) + fast
-        }
-    }
-    #[inline(always)]
-    const fn slot_idx(id: u64, seed: u64) -> usize {
-        let x = id >> 2;
-        ((x ^ (x >> 6) ^ seed) & (FAST_STREAMS as u64 - 1)) as usize
+    impl_fns! {
+        #[cold] #[inline(never)] fn alloc_slow(&mut self) -> &mut SlowStreamMaps { let seed = self.hash_seed; self.slow.insert(SlowStreamMaps::alloc_boxed(seed)) }
+        #[inline(always)] fn slow_mut(&mut self) -> &mut SlowStreamMaps { match self.slow { Some(ref mut s) => s, None => self.alloc_slow(), } }
+        #[inline(always)] const fn slot_idx(id: u64, seed: u64) -> usize { let x = id >> 2; ((x ^ (x >> 6) ^ seed) & (FAST_STREAMS as u64 - 1)) as usize }
     }
     #[inline(always)]
     fn find_slot(&self, id: u64) -> Option<usize> {
         let mask = self.active_mask;
-        if mask == 0 {
-            return None;
-        }
-        let fast = self.fast.as_deref()?;
+        let fast = self.fast.as_deref().filter(|_| mask != 0)?;
         let base = Self::slot_idx(id, self.hash_seed);
-        if (mask & (1u64 << base)) != 0 && fast.slot_id(base) == id {
-            return Some(base);
-        }
-        if (self.slow_flags & SLOW_DISPLACED) != 0 && (mask & DISPLACED_PROBE_MASK.rotate_left(base as u32)) != 0 {
+        ret_if!((mask & (1u64 << base)) != 0 && fast.0[base].0 == id, Some(base));
+        if (self.slow_flags & SLOW_DISPLACED) != 0 {
             for d in 1..PROBE_LEN {
                 let i = (base + d) & (FAST_STREAMS - 1);
-                if (mask & (1u64 << i)) != 0 && fast.slot_id(i) == id {
-                    return Some(i);
-                }
+                ret_if!((mask & (1u64 << i)) != 0 && fast.0[i].0 == id, Some(i));
             }
         }
         None
     }
-    #[inline(always)]
-    fn find_free_slot(&self, base: usize) -> Option<usize> {
-        let mask = self.active_mask;
-        if (mask & (1u64 << base)) == 0 {
-            return Some(base);
-        }
-        for d in 1..PROBE_LEN {
-            let i = (base + d) & (FAST_STREAMS - 1);
-            if (mask & (1u64 << i)) == 0 {
-                return Some(i);
-            }
-        }
-        None
+    impl_fns! {
+        #[inline(always)] fn clear_fast_slot(&mut self, i: usize, id: u64) { self.active_mask &= !(1u64 << i); self.active_count -= 1;
+        if (self.slow_flags & SLOW_DISPLACED) != 0 && i != Self::slot_idx(id, self.hash_seed) { self.displaced_count = self.displaced_count.saturating_sub(1); if self.displaced_count == 0 {
+        self.slow_flags &= !SLOW_DISPLACED; } } }
     }
-    #[inline]
-    fn insert_overflow(&mut self, id: u64, state: RequestStreamState) {
-        self.slow_mut().streams.insert(id, state);
-        self.slow_flags |= SLOW_STREAMS;
-    }
-    #[cold]
-    #[inline(never)]
-    fn spill_single(&mut self) {
-        let (sid, st, seed) = (self.single_id, self.single_state, self.hash_seed);
-        self.single_id = NO_SINGLE_ID;
-        let base = Self::slot_idx(sid, seed);
-        self.fast_mut().write(base, sid, st);
-        self.active_mask = 1u64 << base;
-    }
-    #[inline(always)]
-    pub(crate) fn get(&self, id: u64) -> Option<RequestStreamState> {
-        if self.single_id == id {
-            Some(self.single_state)
-        } else if let Some(i) = self.find_slot(id) {
-            self.fast.as_deref().map(|f| f.read(i))
-        } else if (self.slow_flags & SLOW_STREAMS) == 0 {
-            None
-        } else {
-            self.slow.as_deref().and_then(|s| s.streams.get(id).copied())
-        }
-    }
-    #[inline]
-    pub(crate) fn update<R>(&mut self, id: u64, f: impl FnOnce(&mut RequestStreamState) -> R) -> Option<R> {
-        if self.single_id == id {
-            Some(f(&mut self.single_state))
-        } else if let Some(i) = self.find_slot(id) {
-            let fast = self.fast.as_deref_mut()?;
-            let mut st = fast.read(i);
-            let res = f(&mut st);
-            fast.write(i, id, st);
-            Some(res)
-        } else if (self.slow_flags & SLOW_STREAMS) == 0 {
-            None
-        } else {
-            self.slow.as_deref_mut().and_then(|s| s.streams.get_mut(id)).map(f)
-        }
-    }
-    fwd_state! {
-        @const
-        has_slow_methods() -> bool = |s| (s.slow_flags & SLOW_METHODS) != 0;
-        has_slow_priorities() -> bool = |s| (s.slow_flags & SLOW_PRIOS) != 0;
-    }
-    fwd_state! {
-        @ref
-        has_active(id: u64) -> bool = |s| s.find_slot(id).is_some() || s.single_id == id || ((s.slow_flags & SLOW_STREAMS) != 0 && s.slow.as_deref().is_some_and(|m| m.streams.contains_key(id)));
-        has_blocked(id: u64) -> bool = |s| (s.slow_flags & SLOW_BLOCKED) != 0 && s.slow.as_deref().is_some_and(|m| m.blocked_meta.contains_key(id));
-        request_method(id: u64) -> RequestMethod = |s| if (s.slow_flags & SLOW_METHODS) == 0 { RequestMethod::Other } else { s.slow.as_deref().map_or(RequestMethod::Other, |m| m.request_methods.get_or(id, RequestMethod::Other)) };
-        stream_priority(id: u64) -> H3Priority = |s| if (s.slow_flags & SLOW_PRIOS) == 0 { H3Priority::DEFAULT } else { s.slow.as_deref().map_or(H3Priority::DEFAULT, |m| m.priorities.get_or(id, H3Priority::DEFAULT)) };
-    }
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn blocked_closed_or_has_trailers(&self, id: u64) -> Option<bool> {
-        if (self.slow_flags & SLOW_BLOCKED) == 0 {
-            return None;
-        }
-        self.slow.as_deref()?.blocked_meta.get(id).map(|b| b.q.closed_or_has_trailers(|m| m.fin))
+    impl_fns! {
+        fn insert_slow(&mut self, id: u64, state: RequestStreamState) { self.slow_mut().streams.insert(id, state); self.slow_flags |= SLOW_STREAMS; }
+        #[inline(always)] pub(crate) fn get(&self, id: u64) -> Option<RequestStreamState> { if self.single_id == id { Some(self.single_state) } else if let Some(i) = self.find_slot(id) {
+        self.fast.as_deref().map(|f| f.0[i].1) } else if (self.slow_flags & SLOW_STREAMS) == 0 { None } else { self.slow.as_deref().and_then(|s| s.streams.get(id).copied()) } }
+        pub(crate) fn update<R>(&mut self, id: u64, f: impl FnOnce(&mut RequestStreamState) -> R) -> Option<R> { if self.single_id == id { Some(f(&mut self.single_state)) } else if let Some(i) = self.find_slot(id) {
+        self.fast.as_deref_mut().map(|fast| f(&mut fast.0[i].1)) } else if (self.slow_flags & SLOW_STREAMS) == 0 { None } else { self.slow.as_deref_mut().and_then(|s| s.streams.get_mut(id)).map(f) } }
+        #[cold] #[inline(never)] pub(crate) fn blocked_closed_or_has_trailers(&self, id: u64) -> Option<bool> { ret_if!((self.slow_flags & SLOW_BLOCKED) == 0, None);
+        self.slow.as_deref()?.blocked_meta.get(id).map(|b| b.q.closed_or_has_trailers(|m| m.fin)) }
     }
     #[cold]
     #[inline(never)]
@@ -1375,129 +831,68 @@ impl StreamRegistry {
             }
         }
     }
-    #[inline(always)]
-    pub(crate) fn clear_priority(&mut self, id: u64) {
-        if (self.slow_flags & SLOW_PRIOS) != 0 {
-            self.clear_slow_table_cold(SLOW_PRIOS, id);
-        }
-        if let Some(tb) = self.transport.as_deref_mut() {
-            tb.reprioritize(id, H3Priority::DEFAULT);
-        }
+    impl_fns! {
+        #[inline(always)] pub(crate) fn clear_priority(&mut self, id: u64) { if (self.slow_flags & SLOW_PRIOS) != 0 { self.clear_slow_table_cold(SLOW_PRIOS, id); }
+        if let Some(tb) = self.transport.as_deref_mut() { tb.reprioritize(id, H3Priority::DEFAULT); } }
+        pub(crate) fn register_request_method(&mut self, id: u64, method: RequestMethod, cap: usize) { ret_if!(method == RequestMethod::Other); let is_active = self.has_active(id); let s = self.slow_mut();
+        s.request_methods.record(id, method, true, is_active, cap); if !s.request_methods.is_empty() { self.slow_flags |= SLOW_METHODS; } }
     }
-    #[inline]
-    pub(crate) fn register_request_method(&mut self, id: u64, method: RequestMethod, cap: usize) {
-        if method == RequestMethod::Other {
-            return;
-        }
-        let is_active = self.has_active(id);
-        let s = self.slow_mut();
-        s.request_methods.record(id, method, true, is_active, cap);
-        if !s.request_methods.is_empty() {
-            self.slow_flags |= SLOW_METHODS;
-        }
+    impl_fns! {
+        #[inline(always)] pub(crate) fn clear_request_method(&mut self, id: u64) { if (self.slow_flags & SLOW_METHODS) != 0 { self.clear_slow_table_cold(SLOW_METHODS, id); } }
+        pub(crate) fn record_priority(&mut self, id: u64, prio: H3Priority, override_existing: bool, cap: usize, qpack_blocked: bool) { let is_active = self.has_active(id) || qpack_blocked; let s = self.slow_mut();
+        s.priorities.record(id, prio, override_existing, is_active, cap); if !s.priorities.is_empty() { self.slow_flags |= SLOW_PRIOS; }
+        let effective = if override_existing { prio } else { self.stream_priority(id) }; if let Some(tb) = self.transport.as_deref_mut() { tb.reprioritize(id, effective); } }
+        #[inline(always)] fn mark_meta_active(&mut self, id: u64) { if (self.slow_flags & (SLOW_PRIOS | SLOW_METHODS)) != 0 && let Some(s) = self.slow.as_deref_mut() { if (self.slow_flags & SLOW_PRIOS) != 0 {
+        s.priorities.mark_active(id); }
+        if (self.slow_flags & SLOW_METHODS) != 0 { s.request_methods.mark_active(id); } } }
     }
-    #[inline(always)]
-    pub(crate) fn clear_request_method(&mut self, id: u64) {
-        if (self.slow_flags & SLOW_METHODS) != 0 {
-            self.clear_slow_table_cold(SLOW_METHODS, id);
-        }
-    }
-    #[inline]
-    pub(crate) fn record_priority(&mut self, id: u64, prio: H3Priority, override_existing: bool, cap: usize, qpack_blocked: bool) {
-        let is_active = self.has_active(id) || qpack_blocked;
-        let s = self.slow_mut();
-        s.priorities.record(id, prio, override_existing, is_active, cap);
-        if !s.priorities.is_empty() {
-            self.slow_flags |= SLOW_PRIOS;
-        }
-        let effective = if override_existing { prio } else { self.stream_priority(id) };
-        if let Some(tb) = self.transport.as_deref_mut() {
-            tb.reprioritize(id, effective);
-        }
-    }
-    #[inline(always)]
-    fn mark_meta_active(&mut self, id: u64) {
-        if (self.slow_flags & (SLOW_PRIOS | SLOW_METHODS)) != 0
-            && let Some(s) = self.slow.as_deref_mut()
-        {
-            if (self.slow_flags & SLOW_PRIOS) != 0 {
-                s.priorities.mark_active(id);
-            }
-            if (self.slow_flags & SLOW_METHODS) != 0 {
-                s.request_methods.mark_active(id);
-            }
-        }
-    }
-    #[inline(always)]
-    fn clear_fast_slot(&mut self, i: usize, id: u64) {
-        self.active_mask &= !(1u64 << i);
-        self.active_count -= 1;
-        if (self.slow_flags & SLOW_DISPLACED) != 0 && i != Self::slot_idx(id, self.hash_seed) {
-            self.displaced_count = self.displaced_count.saturating_sub(1);
-            if self.displaced_count == 0 {
-                self.slow_flags &= !SLOW_DISPLACED;
-            }
-        }
-    }
-    #[inline]
     pub(crate) fn insert_new(&mut self, id: u64, state: RequestStreamState) {
         if self.fast.is_none() && self.active_count == 0 && (self.slow_flags & SLOW_STREAMS) == 0 {
-            self.single_id = id;
-            self.single_state = state;
-            self.active_count = 1;
+            (self.single_id, self.single_state, self.active_count) = (id, state, 1);
             self.mark_meta_active(id);
             return;
         }
         if self.single_id != NO_SINGLE_ID {
-            self.spill_single();
+            let sid = core::mem::replace(&mut self.single_id, NO_SINGLE_ID);
+            let base = Self::slot_idx(sid, self.hash_seed);
+            self.fast.get_or_insert_with(|| crate::alloc_boxed_cold(|| FastStreamSlots([(0, EMPTY_REQ_STATE); FAST_STREAMS]))).0[base] = (sid, self.single_state);
+            self.active_mask = 1u64 << base;
         }
         let base = Self::slot_idx(id, self.hash_seed);
-        if let Some(i) = self.find_free_slot(base) {
+        if let Some(i) = (0..PROBE_LEN).map(|d| (base + d) & (FAST_STREAMS - 1)).find(|&i| (self.active_mask & (1u64 << i)) == 0) {
             self.active_mask |= 1u64 << i;
             self.active_count += 1;
-            self.fast_mut().write(i, id, state);
+            self.fast.get_or_insert_with(|| crate::alloc_boxed_cold(|| FastStreamSlots([(0, EMPTY_REQ_STATE); FAST_STREAMS]))).0[i] = (id, state);
             if i != base {
                 self.displaced_count += 1;
                 self.slow_flags |= SLOW_DISPLACED;
             }
         } else {
-            self.insert_overflow(id, state);
+            self.insert_slow(id, state);
         }
         self.mark_meta_active(id);
     }
-    #[inline(never)]
-    fn try_insert_new_slow(&mut self, id: u64, max_concurrent: usize, expected_body: Option<u64>, max_body: u64) -> Option<Result<(), H3Error>> {
-        if (self.slow_flags & SLOW_BLOCKED) != 0 || self.active_count() >= max_concurrent || self.has_active(id) {
-            return None;
-        }
-        let state = match RequestStreamState::new(expected_body, max_body, 0, 0) {
-            Ok(s) => s,
-            Err(e) => return Some(Err(e)),
-        };
-        self.insert_new(id, state);
-        Some(Ok(()))
+    impl_fns! {
+        #[inline(never)] fn try_insert_new_slow(&mut self, id: u64, max_concurrent: usize, expected_body: Option<u64>, max_body: u64) -> Option<Result<(), H3Error>> {
+        ret_if!((self.slow_flags & SLOW_BLOCKED) != 0 || self.active_count() >= max_concurrent || self.has_active(id), None); let state = match RequestStreamState::new(expected_body, max_body, 0, 0) { Ok(s) => s,
+        Err(e) => return Some(Err(e)), }; self.insert_new(id, state); Some(Ok(())) }
     }
     #[inline(always)]
     pub(crate) fn try_insert_new(&mut self, id: u64, max_concurrent: usize, expected_body: Option<u64>, max_body: u64) -> Option<Result<(), H3Error>> {
         if (self.slow_flags & !SLOW_DISPLACED) == 0 && (self.active_count as usize) < max_concurrent {
+            let state = match RequestStreamState::new(expected_body, max_body, 0, 0) {
+                Ok(s) => s,
+                Err(e) => return Some(Err(e)),
+            };
             if self.active_count == 0 && self.fast.is_none() {
-                let state = match RequestStreamState::new(expected_body, max_body, 0, 0) {
-                    Ok(s) => s,
-                    Err(e) => return Some(Err(e)),
-                };
-                self.single_id = id;
-                self.single_state = state;
-                self.active_count = 1;
+                (self.single_id, self.single_state, self.active_count) = (id, state, 1);
                 return Some(Ok(()));
             }
             if let Some(fast) = self.fast.as_deref_mut() {
                 let base = Self::slot_idx(id, self.hash_seed);
                 let bit = 1u64 << base;
                 if (self.active_mask & bit) == 0 && (self.slow_flags & SLOW_DISPLACED) == 0 {
-                    if expected_body.is_some_and(|cl| cl > max_body) {
-                        return Some(Err(H3Error::BodyTooLarge));
-                    }
-                    fast.write_prechecked(base, id, expected_body, max_body);
+                    fast.0[base] = (id, state);
                     self.active_mask |= bit;
                     self.active_count += 1;
                     return Some(Ok(()));
@@ -1506,14 +901,10 @@ impl StreamRegistry {
         }
         self.try_insert_new_slow(id, max_concurrent, expected_body, max_body)
     }
-    #[inline(always)]
-    pub(crate) fn can_insert_new(&self, id: u64, max_concurrent: usize) -> bool {
-        if self.is_idle() {
-            return max_concurrent > 0;
-        }
-        !self.has_active(id) && !self.has_blocked(id) && self.active_count() + self.blocked_unstarted_count() < max_concurrent
+    impl_fns! {
+        #[inline(always)] pub(crate) fn can_insert_new(&self, id: u64, max_concurrent: usize) -> bool { ret_if!(self.is_idle(), max_concurrent > 0);
+        !self.has_active(id) && !self.has_blocked(id) && self.active_count() + self.blocked_unstarted_count() < max_concurrent }
     }
-    #[inline]
     pub(crate) fn insert(&mut self, id: u64, state: RequestStreamState) {
         if !self.has_active(id)
             && (self.slow_flags & SLOW_BLOCKED) != 0
@@ -1524,23 +915,22 @@ impl StreamRegistry {
             self.blocked_unstarted = self.blocked_unstarted.saturating_sub(1);
         }
         if let Some(i) = self.find_slot(id) {
-            self.fast_mut().write(i, id, state);
+            if let Some(fast) = self.fast.as_deref_mut() {
+                fast.0[i] = (id, state);
+            }
             self.mark_meta_active(id);
         } else if self.single_id == id {
             self.single_state = state;
             self.mark_meta_active(id);
         } else if (self.slow_flags & SLOW_STREAMS) != 0 && self.slow.as_deref().is_some_and(|s| s.streams.contains_key(id)) {
-            self.insert_overflow(id, state);
+            self.insert_slow(id, state);
             self.mark_meta_active(id);
         } else {
             self.insert_new(id, state);
         }
     }
-    #[inline]
     fn finish_or_release_meta(&mut self, id: u64, remove_method: bool, remove_prio: bool, mark_prio_inactive: bool) {
-        if (self.slow_flags & (SLOW_METHODS | SLOW_PRIOS)) == 0 {
-            return;
-        }
+        ret_if!((self.slow_flags & (SLOW_METHODS | SLOW_PRIOS)) == 0);
         let Some(s) = self.slow.as_deref_mut() else { return };
         if (self.slow_flags & SLOW_METHODS) != 0 {
             if remove_method || s.request_methods.get_or(id, RequestMethod::Other) == RequestMethod::Connect {
@@ -1564,72 +954,54 @@ impl StreamRegistry {
         }
     }
     #[inline(always)]
-    const fn check_fin_packed(packed: u64, rem: u64, data_len: usize) -> Result<(), H3Error> {
+    const fn check_fin_body(st: RequestStreamState, data_len: usize) -> Result<(), H3Error> {
         let n = data_len as u64;
-        if (packed & SLOT_HAS_CL) != 0 {
-            if n == rem {
+        if (st.flags & ST_HAS_CL) != 0 {
+            if n == st.body_remaining {
                 Ok(())
             } else {
                 Err(H3Error::ContentLengthMismatch)
             }
-        } else if n <= rem {
+        } else if n <= st.body_remaining {
             Ok(())
         } else {
             Err(H3Error::BodyTooLarge)
         }
     }
-    #[inline(always)]
-    const fn check_fin_body(st: RequestStreamState, data_len: usize) -> Result<(), H3Error> {
-        Self::check_fin_packed(if (st.flags & ST_HAS_CL) != 0 { SLOT_HAS_CL } else { 0 }, st.body_remaining, data_len)
-    }
-    #[inline]
     fn take_stream_if(&mut self, id: u64, pred: impl FnOnce(RequestStreamState) -> bool) -> Option<RequestStreamState> {
         if let Some(i) = self.find_slot(id) {
-            let st = self.fast.as_deref()?.read(i);
-            if !pred(st) {
-                return None;
-            }
+            let st = self.fast.as_deref()?.0[i].1;
+            ret_if!(!pred(st), None);
             self.clear_fast_slot(i, id);
             return Some(st);
         }
         if self.single_id == id {
             let st = self.single_state;
-            if !pred(st) {
-                return None;
-            }
-            self.single_id = NO_SINGLE_ID;
-            self.active_count = 0;
+            ret_if!(!pred(st), None);
+            (self.single_id, self.active_count) = (NO_SINGLE_ID, 0);
             return Some(st);
         }
-        if (self.slow_flags & SLOW_STREAMS) == 0 {
-            return None;
-        }
+        ret_if!((self.slow_flags & SLOW_STREAMS) == 0, None);
         let s = self.slow.as_deref_mut()?;
         let st = *s.streams.get(id)?;
-        if !pred(st) {
-            return None;
-        }
+        ret_if!(!pred(st), None);
         s.streams.remove(id);
         if s.streams.is_empty() {
             self.slow_flags &= !SLOW_STREAMS;
         }
         Some(st)
     }
-    #[inline(never)]
-    fn finish_fast_data_server_slow(&mut self, id: u64, data_len: usize) -> Option<Result<(), H3Error>> {
-        const SLOW_DISALLOW: u8 = ST_TRAILERS_RECV | ST_TRAILERS_PEND | ST_AWAIT_FINAL | ST_CONNECT | ST_WT_CLOSED;
-        let st = self.take_stream_if(id, |st| (st.flags & SLOW_DISALLOW) == 0)?;
-        let res = Self::check_fin_body(st, data_len);
-        self.finish_or_release_meta(id, res.is_err(), false, true);
-        Some(res)
+    impl_fns! {
+        #[inline(never)] fn finish_fast_data_server_slow(&mut self, id: u64, data_len: usize) -> Option<Result<(), H3Error>> {
+        const SLOW_DISALLOW: u8 = ST_TRAILERS_RECV | ST_TRAILERS_PEND | ST_AWAIT_FINAL | ST_CONNECT | ST_WT_CLOSED; let st = self.take_stream_if(id, |st| (st.flags & SLOW_DISALLOW) == 0)?;
+        let res = Self::check_fin_body(st, data_len); self.finish_or_release_meta(id, res.is_err(), false, true); Some(res) }
     }
     #[inline(always)]
     pub(crate) fn finish_fast_data_server(&mut self, id: u64, data_len: usize) -> Option<Result<(), H3Error>> {
         if self.single_id == id {
             let st = self.single_state;
             if ((self.slow_flags & (SLOW_PRIOS | SLOW_METHODS)) | (st.flags & !ST_HAS_CL)) == 0 {
-                self.single_id = NO_SINGLE_ID;
-                self.active_count = 0;
+                (self.single_id, self.active_count) = (NO_SINGLE_ID, 0);
                 return Some(Self::check_fin_body(st, data_len));
             }
             return self.finish_fast_data_server_slow(id, data_len);
@@ -1638,25 +1010,20 @@ impl StreamRegistry {
             if let Some(i) = self.find_slot(id)
                 && let Some(fast) = self.fast.as_deref()
             {
-                let (packed, rem) = fast.slots[i];
-                if ((packed ^ id) & !SLOT_HAS_CL) == 0 {
+                let st = fast.0[i].1;
+                if (st.flags & !ST_HAS_CL) == 0 && st.informational_count == 0 {
                     self.clear_fast_slot(i, id);
-                    return Some(Self::check_fin_packed(packed, rem, data_len));
+                    return Some(Self::check_fin_body(st, data_len));
                 }
                 return None;
             }
-            if self.slow_flags == 0 {
-                return None;
-            }
+            ret_if!(self.slow_flags == 0, None);
         }
         self.finish_fast_data_server_slow(id, data_len)
     }
-    #[inline]
-    pub(crate) fn remove(&mut self, id: u64, role: H3Role, qpack_blocked: bool) -> Option<RequestStreamState> {
-        let removed = self.take_stream_if(id, |_| true);
-        let is_client = role == H3Role::Client;
-        self.finish_or_release_meta(id, is_client, is_client, !qpack_blocked);
-        removed
+    impl_fns! {
+        #[inline] pub(crate) fn remove(&mut self, id: u64, role: H3Role, qpack_blocked: bool) -> Option<RequestStreamState> { let removed = self.take_stream_if(id, |_| true); let is_client = role == H3Role::Client;
+        self.finish_or_release_meta(id, is_client, is_client, !qpack_blocked); removed }
     }
     #[inline]
     pub(crate) fn push_blocked(&mut self, id: u64, meta: BlockedStreamMeta) {
@@ -1698,16 +1065,9 @@ impl StreamRegistry {
             }
         }
     }
-    #[inline]
-    pub(crate) fn pop_blocked(&mut self, id: u64, qpack_blocked: bool) -> Option<BlockedStreamMeta> {
-        let (meta, empty) = {
-            let bm = self.slow.as_deref_mut()?.blocked_meta.get_mut(id)?;
-            (bm.q.pop(|m| m.kind == BlockedKind::Trailers), bm.q.is_empty())
-        };
-        if empty {
-            self.remove_blocked(id, qpack_blocked);
-        }
-        meta
+    impl_fns! {
+        #[inline] pub(crate) fn pop_blocked(&mut self, id: u64, qpack_blocked: bool) -> Option<BlockedStreamMeta> { let (meta, empty) = { let bm = self.slow.as_deref_mut()?.blocked_meta.get_mut(id)?;
+        (bm.q.pop(|m| m.kind == BlockedKind::Trailers), bm.q.is_empty()) }; if empty { self.remove_blocked(id, qpack_blocked); } meta }
     }
     #[inline]
     pub(crate) fn finish_stream(&mut self, id: u64, role: H3Role, qpack_blocked: bool) -> Result<(), H3Error> {
@@ -1723,24 +1083,15 @@ impl StreamRegistry {
         }
         Ok(())
     }
-    #[inline]
-    pub(crate) fn abort_stream(&mut self, id: u64, role: H3Role, qpack: &mut QpackDecoder) -> bool {
-        let cancelled = qpack.cancel_stream(id);
-        self.remove(id, role, false);
-        self.clear_request_method(id);
-        self.clear_priority(id);
-        self.remove_blocked(id, false);
-        if let Some(tb) = self.transport.as_deref_mut() {
-            let _ = tb.remove_in(id);
-        }
-        cancelled || qpack.dynamic_table().capacity() > 0 || qpack.dynamic_table().insert_count() > 0
+    impl_fns! {
+        #[inline] pub(crate) fn abort_stream(&mut self, id: u64, role: H3Role, qpack: &mut QpackDecoder) -> bool { let cancelled = qpack.cancel_stream(id); self.remove(id, role, false);
+        self.clear_request_method(id); self.clear_priority(id); self.remove_blocked(id, false); if let Some(tb) = self.transport.as_deref_mut() { let _ = tb.remove_in(id); }
+        cancelled || qpack.dynamic_table().capacity() > 0 || qpack.dynamic_table().insert_count() > 0 }
     }
 }
-
 /// Sans-IO O(1) RFC 9218 §9 HTTP/3 priority scheduler backed by a reusable slab and intrusive urgency buckets (`0..=7`).
 ///
-/// Non-incremental streams (`incremental == false`) are scheduled FIFO within their urgency bucket, while incremental
-/// streams (`incremental == true`) rotate round-robin on each [`Self::next_stream`] selection.
+/// Non-incremental streams (`incremental == false`) are scheduled FIFO within their urgency bucket, while incremental streams (`incremental == true`) rotate round-robin on each [`Self::next_stream`] selection.
 ///
 /// ```
 /// use marbhttp_h3::{H3Priority, H3PriorityScheduler};
@@ -1756,14 +1107,9 @@ impl StreamRegistry {
 pub struct H3PriorityScheduler {
     inner: SlabPriorityScheduler<u64>,
 }
-
-impl Default for H3PriorityScheduler {
-    #[inline]
-    fn default() -> Self {
-        Self::new()
-    }
+compact_items! {
+    impl Default for H3PriorityScheduler { impl_fns! { #[inline] fn default() -> Self { Self::new() } } }
 }
-
 macro_rules! fwd_sched {
     ($($doc:literal => $fn_name:ident($($arg:ident: $ty:ty),*) -> $ret:ty => |$s:ident| $body:expr;)*) => {
         $(#[doc = $doc] #[inline] pub fn $fn_name(&self $(, $arg: $ty)*) -> $ret { let $s = self; $body })*
@@ -1773,31 +1119,32 @@ macro_rules! fwd_sched {
     };
 }
 impl H3PriorityScheduler {
-    /// Creates an empty [`H3PriorityScheduler`] using the default HashDoS seed.
-    #[inline]
-    pub fn new() -> Self {
-        Self::with_seed(crate::default_hash_seed())
-    }
-    /// Creates an empty [`H3PriorityScheduler`] with a caller-supplied 64-bit hash seed for `no_std` collision resistance.
-    #[inline]
-    pub const fn with_seed(seed: u64) -> Self {
-        Self { inner: SlabPriorityScheduler::with_seed(seed) }
+    impl_fns! {
+        #[doc = "Creates an empty [`H3PriorityScheduler`] using the default HashDoS seed."] #[inline] pub fn new() -> Self { Self::with_seed(crate::default_hash_seed()) }
+        #[doc = "Creates an empty [`H3PriorityScheduler`] with a caller-supplied 64-bit hash seed for `no_std` collision resistance."]
+        #[inline] pub const fn with_seed(seed: u64) -> Self { Self { inner: SlabPriorityScheduler::with_seed(seed) } }
     }
     fwd_sched! {
         "Returns `true` if no streams are currently tracked (active or blocked)." => is_empty() -> bool => |s| s.inner.is_empty();
         "Returns the total number of tracked streams (active plus blocked)." => len() -> usize => |s| s.inner.len();
         "Returns the number of currently active (non-blocked) schedulable streams." => active_len() -> usize => |s| s.inner.active_len();
         "Returns `true` if `stream_id` is currently tracked by this scheduler." => contains(stream_id: u64) -> bool => |s| s.inner.contains(stream_id);
-        "Peeks the highest-urgency active `(stream_id, H3Priority)` without rotating incremental buckets." => peek_next() -> Option<(u64, H3Priority)> => |s| s.inner.peek_next().and_then(|sid| Some((sid, s.inner.priority(sid)?)));
+        "Peeks the highest-urgency active `(stream_id, H3Priority)` without rotating incremental buckets." => peek_next() -> Option<(u64, H3Priority)>
+            => |s| s.inner.peek_next().and_then(|sid| Some((sid, s.inner.priority(sid)?)));
     }
     fwd_sched! { @mut
         "Queues or reprioritizes `stream_id` into its RFC 9218 urgency bucket (`0..=7`) in O(1) with zero stale entries." => push(stream_id: u64, priority: H3Priority) -> () => |s| s.inner.push(stream_id, priority);
-        "Queues or reprioritizes `stream_id` using its current RFC 9218 priority from `conn`." => push_from_connection(stream_id: u64, conn: &crate::conn::H3Connection) -> () => |s| s.inner.push(stream_id, conn.stream_priority(stream_id));
-        "Updates an already-tracked `stream_id`'s bucket when its RFC 9218 [`H3Priority`] changes in O(1); untracked or removed streams are ignored." => reprioritize(stream_id: u64, priority: H3Priority) -> () => |s| { let _ = s.inner.reprioritize(stream_id, priority); };
+        "Queues or reprioritizes `stream_id` using its current RFC 9218 priority from `conn`." => push_from_connection(stream_id: u64, conn: &crate::conn::H3Connection) -> ()
+            => |s| s.inner.push(stream_id, conn.stream_priority(stream_id));
+        "Updates an already-tracked `stream_id`'s bucket when its RFC 9218 [`H3Priority`] changes in O(1); untracked or removed streams are ignored." => reprioritize(stream_id: u64, priority: H3Priority) -> ()
+            => |s| { let _ = s.inner.reprioritize(stream_id, priority); };
         "Removes `stream_id` in O(1) with immediate intrusive unlinking and slab slot reuse, returning `true` if present." => remove(stream_id: u64) -> bool => |s| s.inner.remove(stream_id);
-        "Unlinks flow-control-blocked `stream_id` from active urgency queues in O(1) until [`Self::on_stream_writable`] is called." => on_stream_blocked(stream_id: u64) -> () => |s| { let _ = s.inner.mark_blocked(stream_id); };
-        "Re-links a previously blocked `stream_id` into its urgency queue in O(1) when QUIC stream capacity becomes available." => on_stream_writable(stream_id: u64) -> () => |s| { let _ = s.inner.mark_unblocked(stream_id); };
-        "Selects the next active `(stream_id, H3Priority)` in O(1), rotating incremental streams round-robin and keeping non-incremental streams FIFO." => next_stream() -> Option<(u64, H3Priority)> => |s| s.inner.next_stream().and_then(|sid| Some((sid, s.inner.priority(sid)?)));
+        "Unlinks flow-control-blocked `stream_id` from active urgency queues in O(1) until [`Self::on_stream_writable`] is called." => on_stream_blocked(stream_id: u64) -> ()
+            => |s| { let _ = s.inner.mark_blocked(stream_id); };
+        "Re-links a previously blocked `stream_id` into its urgency queue in O(1) when QUIC stream capacity becomes available." => on_stream_writable(stream_id: u64) -> ()
+            => |s| { let _ = s.inner.mark_unblocked(stream_id); };
+        "Selects the next active `(stream_id, H3Priority)` in O(1), rotating incremental streams round-robin and keeping non-incremental streams FIFO." => next_stream() -> Option<(u64, H3Priority)>
+            => |s| s.inner.next_stream().and_then(|sid| Some((sid, s.inner.priority(sid)?)));
         "Removes all tracked streams while retaining allocated slab capacity." => clear() -> () => |s| s.inner.clear();
     }
 }
