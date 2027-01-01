@@ -601,27 +601,20 @@ fn handle_compressed(state: &mut ConnState, ctx: &ReqCtx<'_>, kind: Compression)
     };
 
     state.json_buf.clear();
-    if flag_after_origin {
-        state.json_buf.extend_from_slice(b"{\n  \"headers\": ");
-        write_collected_headers_json(&mut state.json_buf, &state.req, raw, query, true, Some(1));
-        state.json_buf.extend_from_slice(b",\n  \"method\": ");
-        write_json_str(&mut state.json_buf, ctx.method(raw));
-        state.json_buf.extend_from_slice(b",\n  \"origin\": ");
-        write_json_str(&mut state.json_buf, origin);
-        state.json_buf.extend_from_slice(b",\n  \"");
-        state.json_buf.extend_from_slice(flag_key.as_bytes());
-        state.json_buf.extend_from_slice(b"\": true\n}\n");
-    } else {
-        state.json_buf.extend_from_slice(b"{\n  \"");
-        state.json_buf.extend_from_slice(flag_key.as_bytes());
-        state.json_buf.extend_from_slice(b"\": true,\n  \"headers\": ");
-        write_collected_headers_json(&mut state.json_buf, &state.req, raw, query, true, Some(1));
-        state.json_buf.extend_from_slice(b",\n  \"method\": ");
-        write_json_str(&mut state.json_buf, ctx.method(raw));
-        state.json_buf.extend_from_slice(b",\n  \"origin\": ");
-        write_json_str(&mut state.json_buf, origin);
-        state.json_buf.extend_from_slice(b"\n}\n");
+    state.json_buf.extend_from_slice(b"{\n  ");
+    if !flag_after_origin {
+        let _ = write!(state.json_buf, "\"{flag_key}\": true,\n  ");
     }
+    state.json_buf.extend_from_slice(b"\"headers\": ");
+    write_collected_headers_json(&mut state.json_buf, &state.req, raw, query, true, Some(1));
+    state.json_buf.extend_from_slice(b",\n  \"method\": ");
+    write_json_str(&mut state.json_buf, ctx.method(raw));
+    state.json_buf.extend_from_slice(b",\n  \"origin\": ");
+    write_json_str(&mut state.json_buf, origin);
+    if flag_after_origin {
+        let _ = write!(state.json_buf, ",\n  \"{flag_key}\": true");
+    }
+    state.json_buf.extend_from_slice(b"\n}\n");
 
     let ok = match kind {
         Compression::Gzip => compress_gzip(&state.json_buf, &mut state.comp_buf),
@@ -1605,28 +1598,23 @@ fn md5_digest(input: &[u8]) -> [u8; 16] {
 
 fn parse_request_cookies(state: &ConnState) -> Vec<(String, String)> {
     let mut cookies: Vec<(String, String)> = Vec::new();
+    let mut upsert = |ks: String, vs: String| {
+        if let Some(existing) = cookies.iter_mut().find(|(ek, _)| *ek == ks) {
+            existing.1 = vs;
+        } else {
+            cookies.push((ks, vs));
+        }
+    };
     for val in state.req.get_all(&state.read_buf, b"Cookie") {
         let mut parsed_any = false;
         for (k, v) in parse_cookies(val).flatten() {
             parsed_any = true;
-            let ks = String::from_utf8_lossy(k).into_owned();
-            let vs = String::from_utf8_lossy(v).trim_matches('"').to_owned();
-            if let Some(existing) = cookies.iter_mut().find(|(ek, _)| *ek == ks) {
-                existing.1 = vs;
-            } else {
-                cookies.push((ks, vs));
-            }
+            upsert(String::from_utf8_lossy(k).into_owned(), String::from_utf8_lossy(v).trim_matches('"').to_owned());
         }
         if !parsed_any && let Ok(s) = std::str::from_utf8(val) {
             for part in s.split(';') {
                 if let Some((k, v)) = part.trim().split_once('=') {
-                    let ks = k.trim().to_owned();
-                    let vs = v.trim().trim_matches('"').to_owned();
-                    if let Some(existing) = cookies.iter_mut().find(|(ek, _)| *ek == ks) {
-                        existing.1 = vs;
-                    } else {
-                        cookies.push((ks, vs));
-                    }
+                    upsert(k.trim().to_owned(), v.trim().trim_matches('"').to_owned());
                 }
             }
         }
@@ -1649,7 +1637,7 @@ fn handle_cookies(state: &mut ConnState, ctx: &ReqCtx<'_>) -> DispatchAction {
     send_json_buf(state, ctx, 200, &[])
 }
 
-fn handle_cookies_set_query(state: &mut ConnState, ctx: &ReqCtx<'_>) -> DispatchAction {
+fn handle_cookies_mutate(state: &mut ConnState, ctx: &ReqCtx<'_>, delete: bool) -> DispatchAction {
     let pairs = parse_query_pairs(ctx.query(&state.read_buf));
     if let Some(err) = cookie_input_error(&pairs) {
         return send_error_json(state, ctx, 400, &err);
@@ -1660,18 +1648,19 @@ fn handle_cookies_set_query(state: &mut ConnState, ctx: &ReqCtx<'_>) -> Dispatch
     }
     let attrs = parse_cookie_attributes(&pairs, is_secure_request(state));
     // First value per key (matching Flask `dict(request.args.items())`)
-    let mut seen: Vec<(String, String)> = Vec::new();
+    let mut seen: Vec<(&str, &str)> = Vec::new();
     for (k, v) in &pairs {
-        if cookie_attribute_name(k).is_some() {
-            continue;
-        }
-        if !seen.iter().any(|(ek, _)| ek == k) {
-            seen.push((k.clone(), v.clone()));
+        if cookie_attribute_name(k).is_none() && !seen.iter().any(|(ek, _)| *ek == k.as_str()) {
+            seen.push((k.as_str(), if delete { "" } else { v.as_str() }));
         }
     }
-    let headers: Vec<String> = seen.iter().map(|(k, v)| format_set_cookie(k, v, &attrs, false)).collect();
+    let headers: Vec<String> = seen.iter().map(|(k, v)| format_set_cookie(k, v, &attrs, delete)).collect();
     let extra: Vec<(&str, &str)> = headers.iter().map(|h| ("Set-Cookie", h.as_str())).collect();
     send_redirect_html(state, ctx, 302, "/cookies", &extra)
+}
+
+fn handle_cookies_set_query(state: &mut ConnState, ctx: &ReqCtx<'_>) -> DispatchAction {
+    handle_cookies_mutate(state, ctx, false)
 }
 
 fn handle_cookies_set_path(state: &mut ConnState, ctx: &ReqCtx<'_>, name: &str, val: &str) -> DispatchAction {
@@ -1686,27 +1675,7 @@ fn handle_cookies_set_path(state: &mut ConnState, ctx: &ReqCtx<'_>, name: &str, 
 }
 
 fn handle_cookies_delete(state: &mut ConnState, ctx: &ReqCtx<'_>) -> DispatchAction {
-    let pairs = parse_query_pairs(ctx.query(&state.read_buf));
-    if let Some(err) = cookie_input_error(&pairs) {
-        return send_error_json(state, ctx, 400, &err);
-    }
-    let host = request_cookie_host(ctx.host(&state.read_buf));
-    if let Some(err) = cookie_domain_error(&pairs, &host) {
-        return send_error_json(state, ctx, 400, &err);
-    }
-    let attrs = parse_cookie_attributes(&pairs, is_secure_request(state));
-    let mut seen: Vec<String> = Vec::new();
-    for (k, _) in &pairs {
-        if cookie_attribute_name(k).is_some() {
-            continue;
-        }
-        if !seen.iter().any(|ek| ek == k) {
-            seen.push(k.clone());
-        }
-    }
-    let headers: Vec<String> = seen.iter().map(|k| format_set_cookie(k, "", &attrs, true)).collect();
-    let extra: Vec<(&str, &str)> = headers.iter().map(|h| ("Set-Cookie", h.as_str())).collect();
-    send_redirect_html(state, ctx, 302, "/cookies", &extra)
+    handle_cookies_mutate(state, ctx, true)
 }
 
 // ---------- Redirect Handlers ----------
@@ -2287,28 +2256,16 @@ fn write_query_args_json(out: &mut Vec<u8>, query: &str, depth: Option<usize>) {
     out.push(b'}');
 }
 
+#[inline]
+fn iter_raw_query_pairs(query: &str) -> impl Iterator<Item = (&str, &str)> {
+    query.split('&').filter(|p| !p.is_empty()).map(|p| p.split_once('=').unwrap_or((p, "")))
+}
+
 fn parse_query_pairs(query: &str) -> Vec<(String, String)> {
-    if query.is_empty() {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for pair in query.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let (k_raw, v_raw) = match pair.split_once('=') {
-            Some((k, v)) => (k, v),
-            None => (pair, ""),
-        };
-        out.push((percent_decode(k_raw, true), percent_decode(v_raw, true)));
-    }
-    out
+    iter_raw_query_pairs(query).map(|(k, v)| (percent_decode(k, true), percent_decode(v, true))).collect()
 }
 
 fn parse_query_params(query: &str) -> Vec<(String, Vec<String>)> {
-    if query.is_empty() {
-        return Vec::new();
-    }
     let mut map: Vec<(String, Vec<String>)> = Vec::new();
     for (k, v) in parse_query_pairs(query) {
         if let Some((_, vals)) = map.iter_mut().find(|(ek, _)| *ek == k) {
@@ -2323,59 +2280,17 @@ fn parse_query_params(query: &str) -> Vec<(String, Vec<String>)> {
 
 #[inline]
 fn has_query_key(query: &str, name: &str) -> bool {
-    if query.is_empty() {
-        return false;
-    }
-    for pair in query.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let k_raw = pair.split('=').next().unwrap_or("");
-        if percent_decode_cow(k_raw, true) == name {
-            return true;
-        }
-    }
-    false
+    iter_raw_query_pairs(query).any(|(k, _)| percent_decode_cow(k, true) == name)
 }
 
 #[inline]
 fn query_param_first<'a>(query: &'a str, name: &str) -> Option<Cow<'a, str>> {
-    if query.is_empty() {
-        return None;
-    }
-    for pair in query.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let (k_raw, v_raw) = match pair.split_once('=') {
-            Some((k, v)) => (k, v),
-            None => (pair, ""),
-        };
-        if percent_decode_cow(k_raw, true) == name {
-            return Some(percent_decode_cow(v_raw, true));
-        }
-    }
-    None
+    iter_raw_query_pairs(query).find(|(k, _)| percent_decode_cow(k, true) == name).map(|(_, v)| percent_decode_cow(v, true))
 }
 
 #[inline]
 fn query_param_first_ci<'a>(query: &'a str, name: &str) -> Option<Cow<'a, str>> {
-    if query.is_empty() {
-        return None;
-    }
-    for pair in query.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let (k_raw, v_raw) = match pair.split_once('=') {
-            Some((k, v)) => (k, v),
-            None => (pair, ""),
-        };
-        if percent_decode_cow(k_raw, true).eq_ignore_ascii_case(name) {
-            return Some(percent_decode_cow(v_raw, true));
-        }
-    }
-    None
+    iter_raw_query_pairs(query).find(|(k, _)| percent_decode_cow(k, true).eq_ignore_ascii_case(name)).map(|(_, v)| percent_decode_cow(v, true))
 }
 
 #[inline]

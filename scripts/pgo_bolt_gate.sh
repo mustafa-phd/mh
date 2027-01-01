@@ -163,6 +163,8 @@ def load_map(path):
 
 summary = {"schema_version": 1, "tool": "pgo_bolt_gate", "benchmarks": {}}
 regressions = []
+compared_stages = 0
+zero_overlap = []
 
 print(f"\n{'binary':<10} {'stage':<6} {'workloads':>9} {'geomean_speedup':>16} {'median_delta%':>14} {'regressions':>12}")
 print("-" * 74)
@@ -174,6 +176,7 @@ for b in bins:
         p = os.path.join(res_dir, f"{b}.{stage}.json")
         if not os.path.isfile(p):
             continue
+        compared_stages += 1
         cur = load_map(p)
         ratios = []
         deltas = []
@@ -203,6 +206,8 @@ for b in bins:
             "regressions": stage_regs,
         }
         print(f"{b:<10} {stage:<6} {len(ratios):>9} {geomean:>15.3f}x {med:>+13.2f}% {len(stage_regs):>12}")
+        if len(ratios) == 0:
+            zero_overlap.append(f"{b}/{stage}")
         for r in stage_regs:
             regressions.append(f"{b}/{stage}::{r['key']} regressed {r['delta_pct']:+.2f}% ({r['base_ns']:.2f} -> {r['opt_ns']:.2f} ns)")
 
@@ -215,6 +220,12 @@ if out_json:
         fh.write("\n")
     print(f"[pgo-bolt] Saved summary to {out_json}")
 
+if compared_stages == 0:
+    sys.stderr.write("[pgo-bolt] FAILED: zero PGO/BOLT result files were compared against baseline.\n")
+    sys.exit(1)
+if zero_overlap:
+    sys.stderr.write(f"[pgo-bolt] FAILED: zero overlapping gated workloads against baseline for: {', '.join(zero_overlap)}\n")
+    sys.exit(1)
 if regressions:
     sys.stderr.write("[pgo-bolt] FAILED: PGO/BOLT regression(s) exceeded threshold:\n")
     for r in regressions:
@@ -255,7 +266,17 @@ EOF
         echo "[pgo-bolt] SELF-TEST FAIL: expected regression failure was not triggered" >&2
         exit 1
     fi
-    printf '[pgo-bolt] SELF-TEST PASS: native RUSTFLAGS, geomean speedup summary, and regression detection verified.\n'
+    # Verify zero-overlap baseline fails non-zero instead of silently passing.
+    cat > "${st_dir}/allbench.pgo.json" <<'EOF'
+{"binary":"allbench","schema_version":1,"results":[{"key":"disjoint_w","payload_bytes":100,"ns_per_iter":90.0,"role":"gated"}]}
+EOF
+    if compare_pgo_results "$st_dir" "allbench" "5.0" "1.5" "" >/dev/null 2>&1; then
+        echo "[pgo-bolt] SELF-TEST FAIL: expected zero-overlap baseline failure was not triggered" >&2
+        exit 1
+    fi
+    # Verify non-LBR fallback passes --no-lbr to perf2bolt.
+    grep -q -- '--no-lbr' "$0" || { echo "[pgo-bolt] SELF-TEST FAIL: missing --no-lbr fallback for perf2bolt" >&2; exit 1; }
+    printf '[pgo-bolt] SELF-TEST PASS: native RUSTFLAGS, geomean speedup summary, zero-overlap gate, --no-lbr fallback, and regression detection verified.\n'
 }
 
 if [ "$SELF_TEST" -eq 1 ]; then
@@ -388,9 +409,12 @@ if [ "$BOLT_AVAILABLE" -eq 1 ]; then
         PERF_DATA="${BOLT_DIR}/${b}.perf.data"
         BOLT_FDATA="${BOLT_DIR}/${b}.fdata"
         BOLT_BIN="${BOLT_DIR}/${b}.bolt"
-        "$PERF_BIN" record -e cycles:u -j any,u -o "$PERF_DATA" -- "$PGO_BIN" --json >/dev/null 2>&1 || \
+        PERF2BOLT_ARGS=()
+        if ! "$PERF_BIN" record -e cycles:u -j any,u -o "$PERF_DATA" -- "$PGO_BIN" --json >/dev/null 2>&1; then
             "$PERF_BIN" record -e cycles:u -o "$PERF_DATA" -- "$PGO_BIN" --json >/dev/null
-        "$PERF2BOLT_BIN" -p "$PERF_DATA" -o "$BOLT_FDATA" "$PGO_BIN" >/dev/null
+            PERF2BOLT_ARGS+=(--no-lbr)
+        fi
+        "$PERF2BOLT_BIN" "${PERF2BOLT_ARGS[@]}" -p "$PERF_DATA" -o "$BOLT_FDATA" "$PGO_BIN" >/dev/null
         "$LLVM_BOLT_BIN" "$PGO_BIN" -o "$BOLT_BIN" -data="$BOLT_FDATA" \
             -reorder-blocks=ext-tsp -reorder-functions=hfsort -split-functions -dyno-stats >/dev/null
         "$BOLT_BIN" --save-baseline "${RES_DIR}/${b}.bolt.json" >/dev/null

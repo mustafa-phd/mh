@@ -253,4 +253,50 @@ reg_rc=0
 "${TMP_BIN}" --self-test --corpus web --mode streaming --compare-baseline "${TMP_WORK}/codecs_regressed.json" --max-regression-pct 1.0 --min-delta-ns 1.0 --json >/dev/null 2>&1 || reg_rc=$?
 [[ "${reg_rc}" -eq 1 ]] || fail "codecs --compare-baseline expected exit 1 on regression, got ${reg_rc}"
 
-pass "codecs offline build & 20-row JSON/TSV + web/mixed/streaming corpus + regression gate + --dump-corpus verified"
+# Verify zero-overlap baseline exits non-zero (must not silently pass with exit 0)
+cat > "${TMP_WORK}/codecs_disjoint.json" <<'EOF'
+{"schema_version":1,"results":[{"codec":"gzip","engine":"marbhttp-body","mode":"oneshot","direction":"encode","size_bytes":12345,"ns_per_iter":100.0}]}
+EOF
+zero_rc=0
+"${TMP_BIN}" --self-test --corpus web --mode streaming --compare-baseline "${TMP_WORK}/codecs_disjoint.json" --max-regression-pct 1.0 --min-delta-ns 1.0 --json >/dev/null 2>&1 || zero_rc=$?
+[[ "${zero_rc}" -ne 0 ]] || fail "codecs --compare-baseline expected non-zero exit on zero-overlap baseline, got 0"
+
+# Verify external competitor regression does NOT fail gate while marbhttp rows pass
+python3 -B - "${BASE_JSON}" "${TMP_WORK}/codecs_ext_only_reg.json" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+doc["results"].append({"codec": "zstd", "engine": "zstd-c", "mode": "streaming", "direction": "encode", "size_bytes": 4096, "ns_per_iter": 0.1})
+with open(sys.argv[2], "w", encoding="utf-8") as fh:
+    json.dump(doc, fh, separators=(",", ":"))
+PY
+"${TMP_BIN}" --self-test --corpus web --mode streaming --compare-baseline "${TMP_WORK}/codecs_ext_only_reg.json" --max-regression-pct 500.0 --min-delta-ns 1000000.0 --json >/dev/null || fail "codecs --compare-baseline must not fail on external competitor rows"
+
+# Verify --json + --c-brotli keeps stdout strictly valid JSON (C brotli isolated to stderr)
+cat > "${TMP_WORK}/bin/stub_c_brotli_stdout" <<'EOF'
+#!/usr/bin/env bash
+echo "[c-brotli] stray stdout line must be redirected to stderr"
+echo "[c-brotli] stderr timing line" >&2
+EOF
+chmod +x "${TMP_WORK}/bin/stub_c_brotli_stdout"
+cat > "${TMP_WORK}/bin/cargo_json" <<'EOF'
+#!/usr/bin/env bash
+prev=""
+for arg in "$@"; do
+    if [[ "${prev}" == "--dump-corpus" ]]; then
+        mkdir -p "${arg}"
+        echo "noisy dump stdout"
+        exit 0
+    fi
+    prev="${arg}"
+done
+echo '{"schema_version":1,"results":[]}'
+EOF
+chmod +x "${TMP_WORK}/bin/cargo_json"
+mkdir -p "${TMP_WORK}/json_bin"
+ln -sf "${TMP_WORK}/bin/cargo_json" "${TMP_WORK}/json_bin/cargo"
+json_out="$(PATH="${TMP_WORK}/json_bin:${PATH}" CARGO_TARGET_DIR="${TMP_WORK}/stub_td_json" \
+    C_BROTLI_BIN="${TMP_WORK}/bin/stub_c_brotli_stdout" \
+    bash "${SCRIPT_DIR}/run_codecs.sh" --iters 2 --json --c-brotli 2>/dev/null)"
+echo "${json_out}" | python3 -B -c 'import json, sys; d = json.load(sys.stdin); assert d["schema_version"] == 1' || fail "run_codecs.sh --json --c-brotli polluted stdout: ${json_out}"
+
+pass "codecs offline build & 20-row JSON/TSV + web/mixed/streaming corpus + regression/zero-overlap/JSON-isolation gates verified"

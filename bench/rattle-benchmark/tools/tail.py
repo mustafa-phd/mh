@@ -44,13 +44,8 @@ BINS = {
     "rattle-src-rustc": (ROOT / "httpbin-rattle-rustc/httpbin-rattle-rustc", ROOT / "httpbin-rattle-rustc"),
     "rattle-src-rustc-mi": (ROOT / "httpbin-rattle-rustc/httpbin-rattle-rustc", ROOT / "httpbin-rattle-rustc"),
 }
-MIMALLOC = {"LD_PRELOAD": "/usr/lib/x86_64-linux-gnu/libmimalloc.so.3"}
-VARIANT_ENV = {
-    "httpbin_mh-mi": MIMALLOC,
-    "go-gogc": {"GOGC": "400"},
-    "rust-axum-mi": MIMALLOC,
-    "rattle-src-rustc-mi": MIMALLOC,
-}
+from bench import resolve_variant_env
+
 GCTRACE_RE = re.compile(r"gc (\d+) @[\d.]+s \d+%: ([\d.]+)\+([\d.]+)\+([\d.]+) ms clock")
 
 
@@ -83,7 +78,7 @@ def oha(path_body, duration, rate):
 
 def run(variant, path_body, duration, rate):
     binary, cwd = BINS[variant]
-    env = dict(os.environ, BIND=f"127.0.0.1:{PORT}", **VARIANT_ENV.get(variant, {}))
+    env = dict(os.environ, BIND=f"127.0.0.1:{PORT}", **resolve_variant_env(variant))
     trace = None
     if variant.startswith("go"):
         env["GODEBUG"] = "gctrace=1"

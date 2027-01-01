@@ -164,11 +164,14 @@ fn make_payload(target_len: usize, corpus: CorpusKind) -> Vec<u8> {
     out
 }
 
-fn run_marb_codec<C: StreamCodec>(codec: &mut C, input: &[u8], out: &mut [u8]) -> usize {
+fn run_marb_codec<C: StreamCodec>(codec: &mut C, input: &[u8], out: &mut [u8], chunk_size: Option<usize>) -> usize {
     codec.reset();
+    let step_len = chunk_size.unwrap_or(input.len()).max(1);
     let (mut in_pos, mut out_pos) = (0usize, 0usize);
     loop {
-        let step = codec.process(&input[in_pos..], &mut out[out_pos..], true).expect("marbhttp-body codec error");
+        let end = (in_pos + step_len).min(input.len());
+        let is_last = end == input.len();
+        let step = codec.process(&input[in_pos..end], &mut out[out_pos..], is_last).expect("marbhttp-body codec error");
         in_pos += step.consumed;
         out_pos += step.produced;
         if step.finished {
@@ -179,22 +182,9 @@ fn run_marb_codec<C: StreamCodec>(codec: &mut C, input: &[u8], out: &mut [u8]) -
     }
 }
 
-fn run_marb_codec_streaming<C: StreamCodec>(codec: &mut C, input: &[u8], out: &mut [u8], chunk_size: usize) -> usize {
-    codec.reset();
-    let step_len = chunk_size.max(1);
-    let (mut in_pos, mut out_pos) = (0usize, 0usize);
-    loop {
-        let end = (in_pos + step_len).min(input.len());
-        let is_last = end == input.len();
-        let step = codec.process(&input[in_pos..end], &mut out[out_pos..], is_last).expect("marbhttp-body streaming codec error");
-        in_pos += step.consumed;
-        out_pos += step.produced;
-        if step.finished {
-            assert_eq!(in_pos, input.len());
-            return out_pos;
-        }
-        assert!(step.consumed > 0 || step.produced > 0, "streaming codec stalled");
-    }
+fn push_codec_pair(rows: &mut Vec<Row>, codec: &'static str, engine: &'static str, mode: &'static str, size_bytes: usize, compressed_bytes: usize, enc: (f64, f64), dec: (f64, f64)) {
+    rows.push(Row { codec, engine, mode, direction: "encode", size_bytes, compressed_bytes, ns_per_iter: enc.0, mib_per_s: enc.1 });
+    rows.push(Row { codec, engine, mode, direction: "decode", size_bytes, compressed_bytes, ns_per_iter: dec.0, mib_per_s: dec.1 });
 }
 
 fn measure_op(iters: usize, raw_bytes: usize, mut op: impl FnMut() -> usize) -> (usize, f64, f64) {
@@ -217,24 +207,18 @@ fn bench_marb_pair<E: StreamCodec, D: StreamCodec>(codec_name: &'static str, pay
     let mut comp_buf = vec![0u8; payload.len().saturating_mul(2).max(1024)];
     let mut decomp_buf = vec![0u8; payload.len().saturating_add(1024)];
 
-    if matches!(mode, WorkloadMode::Oneshot | WorkloadMode::All) {
-        let (comp_len, enc_ns, enc_mib) = measure_op(iters, payload.len(), || run_marb_codec(&mut enc, black_box(payload), &mut comp_buf));
+    let modes: &[(&'static str, Option<usize>)] = match mode {
+        WorkloadMode::Oneshot => &[("oneshot", None)],
+        WorkloadMode::Streaming => &[("streaming", Some(chunk_size))],
+        WorkloadMode::All => &[("oneshot", None), ("streaming", Some(chunk_size))],
+    };
+    for &(mode_name, chunk) in modes {
+        let (comp_len, enc_ns, enc_mib) = measure_op(iters, payload.len(), || run_marb_codec(&mut enc, black_box(payload), &mut comp_buf, chunk));
         let wire = comp_buf[..comp_len].to_vec();
-        let check_len = run_marb_codec(&mut dec, &wire, &mut decomp_buf);
-        assert_eq!(&decomp_buf[..check_len], payload, "marbhttp-body {codec_name} oneshot roundtrip mismatch");
-        let (_, dec_ns, dec_mib) = measure_op(iters, payload.len(), || run_marb_codec(&mut dec, black_box(&wire), &mut decomp_buf));
-        rows.push(Row { codec: codec_name, engine: "marbhttp-body", mode: "oneshot", direction: "encode", size_bytes: payload.len(), compressed_bytes: comp_len, ns_per_iter: enc_ns, mib_per_s: enc_mib });
-        rows.push(Row { codec: codec_name, engine: "marbhttp-body", mode: "oneshot", direction: "decode", size_bytes: payload.len(), compressed_bytes: comp_len, ns_per_iter: dec_ns, mib_per_s: dec_mib });
-    }
-
-    if matches!(mode, WorkloadMode::Streaming | WorkloadMode::All) {
-        let (comp_len, enc_ns, enc_mib) = measure_op(iters, payload.len(), || run_marb_codec_streaming(&mut enc, black_box(payload), &mut comp_buf, chunk_size));
-        let wire = comp_buf[..comp_len].to_vec();
-        let check_len = run_marb_codec_streaming(&mut dec, &wire, &mut decomp_buf, chunk_size);
-        assert_eq!(&decomp_buf[..check_len], payload, "marbhttp-body {codec_name} streaming roundtrip mismatch");
-        let (_, dec_ns, dec_mib) = measure_op(iters, payload.len(), || run_marb_codec_streaming(&mut dec, black_box(&wire), &mut decomp_buf, chunk_size));
-        rows.push(Row { codec: codec_name, engine: "marbhttp-body", mode: "streaming", direction: "encode", size_bytes: payload.len(), compressed_bytes: comp_len, ns_per_iter: enc_ns, mib_per_s: enc_mib });
-        rows.push(Row { codec: codec_name, engine: "marbhttp-body", mode: "streaming", direction: "decode", size_bytes: payload.len(), compressed_bytes: comp_len, ns_per_iter: dec_ns, mib_per_s: dec_mib });
+        let check_len = run_marb_codec(&mut dec, &wire, &mut decomp_buf, chunk);
+        assert_eq!(&decomp_buf[..check_len], payload, "marbhttp-body {codec_name} {mode_name} roundtrip mismatch");
+        let (_, dec_ns, dec_mib) = measure_op(iters, payload.len(), || run_marb_codec(&mut dec, black_box(&wire), &mut decomp_buf, chunk));
+        push_codec_pair(rows, codec_name, "marbhttp-body", mode_name, payload.len(), comp_len, (enc_ns, enc_mib), (dec_ns, dec_mib));
     }
 }
 
@@ -299,21 +283,15 @@ fn bench_flate2_mode(payload: &[u8], iters: usize, mode_name: &'static str, chun
 
     let mut raw_comp = Compress::new(Compression::default(), false);
     let mut raw_decomp = Decompress::new(false);
-    let (clen, ens, emib) = measure_op(iters, payload.len(), || run_flate2_compress(&mut raw_comp, black_box(payload), &mut comp_buf, chunk));
-    let wire = comp_buf[..clen].to_vec();
-    let (dlen, dns, dmib) = measure_op(iters, payload.len(), || run_flate2_decompress(&mut raw_decomp, false, black_box(&wire), &mut decomp_buf, chunk));
-    assert_eq!(&decomp_buf[..dlen], payload);
-    rows.push(Row { codec: "deflate", engine, mode: mode_name, direction: "encode", size_bytes: payload.len(), compressed_bytes: clen, ns_per_iter: ens, mib_per_s: emib });
-    rows.push(Row { codec: "deflate", engine, mode: mode_name, direction: "decode", size_bytes: payload.len(), compressed_bytes: clen, ns_per_iter: dns, mib_per_s: dmib });
-
-    let mut zlib_comp = Compress::new(Compression::default(), true);
-    let mut zlib_decomp = Decompress::new(true);
-    let (clen, ens, emib) = measure_op(iters, payload.len(), || run_flate2_compress(&mut zlib_comp, black_box(payload), &mut comp_buf, chunk));
-    let wire = comp_buf[..clen].to_vec();
-    let (dlen, dns, dmib) = measure_op(iters, payload.len(), || run_flate2_decompress(&mut zlib_decomp, true, black_box(&wire), &mut decomp_buf, chunk));
-    assert_eq!(&decomp_buf[..dlen], payload);
-    rows.push(Row { codec: "zlib", engine, mode: mode_name, direction: "encode", size_bytes: payload.len(), compressed_bytes: clen, ns_per_iter: ens, mib_per_s: emib });
-    rows.push(Row { codec: "zlib", engine, mode: mode_name, direction: "decode", size_bytes: payload.len(), compressed_bytes: clen, ns_per_iter: dns, mib_per_s: dmib });
+    for (codec_name, zlib_header) in [("deflate", false), ("zlib", true)] {
+        let mut comp = Compress::new(Compression::default(), zlib_header);
+        let mut decomp = Decompress::new(zlib_header);
+        let (clen, ens, emib) = measure_op(iters, payload.len(), || run_flate2_compress(&mut comp, black_box(payload), &mut comp_buf, chunk));
+        let wire = comp_buf[..clen].to_vec();
+        let (dlen, dns, dmib) = measure_op(iters, payload.len(), || run_flate2_decompress(&mut decomp, zlib_header, black_box(&wire), &mut decomp_buf, chunk));
+        assert_eq!(&decomp_buf[..dlen], payload);
+        push_codec_pair(rows, codec_name, engine, mode_name, payload.len(), clen, (ens, emib), (dns, dmib));
+    }
 
     let mut crc = Crc::new();
     let (clen, ens, emib) = measure_op(iters, payload.len(), || {
@@ -341,8 +319,7 @@ fn bench_flate2_mode(payload: &[u8], iters: usize, mode_name: &'static str, chun
         out_len
     });
     assert_eq!(&decomp_buf[..dlen], payload);
-    rows.push(Row { codec: "gzip", engine, mode: mode_name, direction: "encode", size_bytes: payload.len(), compressed_bytes: clen, ns_per_iter: ens, mib_per_s: emib });
-    rows.push(Row { codec: "gzip", engine, mode: mode_name, direction: "decode", size_bytes: payload.len(), compressed_bytes: clen, ns_per_iter: dns, mib_per_s: dmib });
+    push_codec_pair(rows, "gzip", engine, mode_name, payload.len(), clen, (ens, emib), (dns, dmib));
 }
 
 #[cfg(any(feature = "flate2-rust", feature = "flate2-zlib-ng"))]
@@ -367,35 +344,62 @@ fn bench_zstd_ext(payload: &[u8], iters: usize, mode: WorkloadMode, chunk_size: 
         let wire = comp_buf[..clen].to_vec();
         let (dlen, dns, dmib) = measure_op(iters, payload.len(), || decompressor.decompress_to_buffer(black_box(&wire), &mut decomp_buf).expect("zstd decompress"));
         assert_eq!(&decomp_buf[..dlen], payload);
-        rows.push(Row { codec: "zstd", engine: "zstd-c", mode: "oneshot", direction: "encode", size_bytes: payload.len(), compressed_bytes: clen, ns_per_iter: ens, mib_per_s: emib });
-        rows.push(Row { codec: "zstd", engine: "zstd-c", mode: "oneshot", direction: "decode", size_bytes: payload.len(), compressed_bytes: clen, ns_per_iter: dns, mib_per_s: dmib });
+        push_codec_pair(rows, "zstd", "zstd-c", "oneshot", payload.len(), clen, (ens, emib), (dns, dmib));
     }
 
     if matches!(mode, WorkloadMode::Streaming | WorkloadMode::All) {
-        use std::io::Read as _;
-        let mut comp_vec = Vec::with_capacity(payload.len().saturating_mul(2).max(1024));
-        let mut decomp_vec = Vec::with_capacity(payload.len().saturating_add(1024));
+        use zstd::stream::raw::{Decoder as RawDecoder, Encoder as RawEncoder, InBuffer, Operation as _, OutBuffer};
+
+        let mut raw_enc = RawEncoder::new(3).expect("zstd stream enc");
+        let mut raw_dec = RawDecoder::new().expect("zstd stream dec");
         let step = chunk_size.max(1);
         let (clen, ens, emib) = measure_op(iters, payload.len(), || {
-            comp_vec.clear();
-            let mut enc = zstd::stream::write::Encoder::new(&mut comp_vec, 3).expect("zstd stream enc");
+            raw_enc.reinit().expect("zstd stream enc reinit");
+            let mut out = OutBuffer::around(comp_buf.as_mut_slice());
             for chunk in black_box(payload).chunks(step) {
-                enc.write_all(chunk).expect("zstd stream write");
+                let mut input = InBuffer::around(chunk);
+                while input.pos() < chunk.len() {
+                    raw_enc.run(&mut input, &mut out).expect("zstd stream enc run");
+                }
             }
-            enc.finish().expect("zstd stream finish");
-            comp_vec.len()
+            while raw_enc.finish(&mut out, true).expect("zstd stream enc finish") != 0 {}
+            out.pos()
         });
-        let wire = comp_vec.clone();
+        let wire = comp_buf[..clen].to_vec();
         let (dlen, dns, dmib) = measure_op(iters, payload.len(), || {
-            decomp_vec.clear();
-            let mut dec = zstd::stream::read::Decoder::new(black_box(wire.as_slice())).expect("zstd stream dec");
-            dec.read_to_end(&mut decomp_vec).expect("zstd stream read");
-            decomp_vec.len()
+            raw_dec.reinit().expect("zstd stream dec reinit");
+            let mut out = OutBuffer::around(decomp_buf.as_mut_slice());
+            for chunk in black_box(wire.as_slice()).chunks(step) {
+                let mut input = InBuffer::around(chunk);
+                while input.pos() < chunk.len() {
+                    raw_dec.run(&mut input, &mut out).expect("zstd stream dec run");
+                }
+            }
+            out.pos()
         });
-        assert_eq!(&decomp_vec[..dlen], payload);
-        rows.push(Row { codec: "zstd", engine: "zstd-c", mode: "streaming", direction: "encode", size_bytes: payload.len(), compressed_bytes: clen, ns_per_iter: ens, mib_per_s: emib });
-        rows.push(Row { codec: "zstd", engine: "zstd-c", mode: "streaming", direction: "decode", size_bytes: payload.len(), compressed_bytes: clen, ns_per_iter: dns, mib_per_s: dmib });
+        assert_eq!(&decomp_buf[..dlen], payload);
+        push_codec_pair(rows, "zstd", "zstd-c", "streaming", payload.len(), clen, (ens, emib), (dns, dmib));
     }
+}
+
+#[cfg(feature = "brotli-ext")]
+fn measure_op_with_setup<S>(iters: usize, payload_len: usize, mut setup: impl FnMut() -> S, mut f: impl FnMut(S) -> usize) -> (usize, f64, f64) {
+    let warmup = iters.clamp(2, 8);
+    let mut last_len = 0usize;
+    for _ in 0..warmup {
+        let state = setup();
+        last_len = black_box(f(state));
+    }
+    let mut total_ns = 0.0f64;
+    for _ in 0..iters {
+        let state = setup();
+        let t0 = Instant::now();
+        last_len = black_box(f(state));
+        total_ns += t0.elapsed().as_nanos() as f64;
+    }
+    let ns_per_iter = total_ns / (iters.max(1) as f64);
+    let mib_per_s = if ns_per_iter > 0.0 { (payload_len as f64) / (1024.0 * 1024.0) / (ns_per_iter * 1e-9) } else { 0.0 };
+    (last_len, ns_per_iter, mib_per_s)
 }
 
 #[cfg(feature = "brotli-ext")]
@@ -407,25 +411,38 @@ fn bench_brotli_ext(payload: &[u8], iters: usize, mode: WorkloadMode, chunk_size
     let mut decomp_buf = Vec::with_capacity(payload.len().saturating_add(1024));
 
     let run_mode = |mode_name: &'static str, step: usize, rows: &mut Vec<Row>, comp_buf: &mut Vec<u8>, decomp_buf: &mut Vec<u8>| {
-        let (clen, ens, emib) = measure_op(iters, payload.len(), || {
-            comp_buf.clear();
-            let mut writer = brotli::CompressorWriter::with_params(std::mem::take(comp_buf), 4096, &params);
-            for chunk in black_box(payload).chunks(step) {
-                writer.write_all(chunk).expect("brotli enc write");
-            }
-            *comp_buf = writer.into_inner();
-            comp_buf.len()
-        });
+        // Construct brotli encoder/decoder contexts outside the timed region so
+        // per-iteration context allocation does not bias throughput numbers.
+        let (clen, ens, emib) = measure_op_with_setup(
+            iters,
+            payload.len(),
+            || {
+                comp_buf.clear();
+                brotli::CompressorWriter::with_params(std::mem::take(comp_buf), 4096, &params)
+            },
+            |mut writer| {
+                for chunk in black_box(payload).chunks(step) {
+                    writer.write_all(chunk).expect("brotli enc write");
+                }
+                *comp_buf = writer.into_inner();
+                comp_buf.len()
+            },
+        );
         let wire = comp_buf.clone();
-        let (dlen, dns, dmib) = measure_op(iters, payload.len(), || {
-            decomp_buf.clear();
-            let mut reader = brotli::Decompressor::new(black_box(wire.as_slice()), 4096);
-            reader.read_to_end(decomp_buf).expect("brotli dec read");
-            decomp_buf.len()
-        });
+        let (dlen, dns, dmib) = measure_op_with_setup(
+            iters,
+            payload.len(),
+            || {
+                decomp_buf.clear();
+                brotli::Decompressor::new(black_box(wire.as_slice()), 4096)
+            },
+            |mut reader| {
+                reader.read_to_end(decomp_buf).expect("brotli dec read");
+                decomp_buf.len()
+            },
+        );
         assert_eq!(&decomp_buf[..dlen], payload);
-        rows.push(Row { codec: "brotli", engine: "brotli-rs", mode: mode_name, direction: "encode", size_bytes: payload.len(), compressed_bytes: clen, ns_per_iter: ens, mib_per_s: emib });
-        rows.push(Row { codec: "brotli", engine: "brotli-rs", mode: mode_name, direction: "decode", size_bytes: payload.len(), compressed_bytes: clen, ns_per_iter: dns, mib_per_s: dmib });
+        push_codec_pair(rows, "brotli", "brotli-rs", mode_name, payload.len(), clen, (ens, emib), (dns, dmib));
     };
 
     if matches!(mode, WorkloadMode::Oneshot | WorkloadMode::All) {
@@ -504,20 +521,35 @@ fn parse_baseline_rows(raw: &str) -> Result<BTreeMap<(String, String, String, St
 fn compare_against_baseline(path: &str, rows: &[Row], max_regression_pct: f64, min_delta_ns: f64) -> Result<bool, String> {
     let raw = std::fs::read_to_string(path).map_err(|e| format!("failed to read baseline {path}: {e}"))?;
     let base = parse_baseline_rows(&raw)?;
+    let mut matched_marb = 0usize;
     let mut regressed = false;
     for r in rows {
         let key = (r.codec.to_string(), r.engine.to_string(), r.mode.to_string(), r.direction.to_string(), r.size_bytes);
         if let Some(&base_ns) = base.get(&key) {
             let delta_ns = r.ns_per_iter - base_ns;
             let delta_pct = (delta_ns / base_ns.max(1.0)) * 100.0;
+            let is_marb = r.engine.starts_with("marbhttp");
+            if is_marb {
+                matched_marb += 1;
+            }
             if delta_pct > max_regression_pct && delta_ns > min_delta_ns {
-                regressed = true;
-                eprintln!(
-                    "[REGRESSION] {}/{}/{}/{} size={}: {:.1}ns vs baseline {:.1}ns (+{:.2}%, +{:.1}ns; threshold +{:.1}% & +{:.1}ns)",
-                    r.codec, r.engine, r.mode, r.direction, r.size_bytes, r.ns_per_iter, base_ns, delta_pct, delta_ns, max_regression_pct, min_delta_ns
-                );
+                if is_marb {
+                    regressed = true;
+                    eprintln!(
+                        "[REGRESSION] {}/{}/{}/{} size={}: {:.1}ns vs baseline {:.1}ns (+{:.2}%, +{:.1}ns; threshold +{:.1}% & +{:.1}ns)",
+                        r.codec, r.engine, r.mode, r.direction, r.size_bytes, r.ns_per_iter, base_ns, delta_pct, delta_ns, max_regression_pct, min_delta_ns
+                    );
+                } else {
+                    eprintln!(
+                        "[COMPETITOR-DELTA] {}/{}/{}/{} size={}: {:.1}ns vs baseline {:.1}ns (+{:.2}%, +{:.1}ns; non-gating)",
+                        r.codec, r.engine, r.mode, r.direction, r.size_bytes, r.ns_per_iter, base_ns, delta_pct, delta_ns
+                    );
+                }
             }
         }
+    }
+    if matched_marb == 0 {
+        return Err(format!("baseline {path} had zero overlapping marbhttp rows with current run"));
     }
     Ok(regressed)
 }
@@ -541,6 +573,14 @@ fn parse_sizes_csv(csv: &str) -> Result<Vec<usize>, String> {
     Ok(out)
 }
 
+fn next_arg(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
+    args.next().ok_or_else(|| format!("missing value for {flag}"))
+}
+
+fn parse_nonneg_f64(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<f64, String> {
+    args.next().and_then(|s| s.parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0).ok_or_else(|| format!("invalid {flag} value"))
+}
+
 fn main() -> ExitCode {
     let mut iters = 100usize;
     let mut fmt = OutputFmt::Table;
@@ -557,110 +597,54 @@ fn main() -> ExitCode {
     let mut min_delta_ns = 50.0f64;
 
     let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--json" => fmt = OutputFmt::Json,
-            "--tsv" => fmt = OutputFmt::Tsv,
-            "--self-test" => self_test = true,
-            "--dump-corpus" => {
-                if let Some(dir) = args.next() {
-                    dump_corpus_dir = Some(dir);
-                } else {
-                    eprintln!("missing value for --dump-corpus");
-                    return ExitCode::from(2);
+    let parse_res: Result<bool, String> = (|| {
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--json" => fmt = OutputFmt::Json,
+                "--tsv" => fmt = OutputFmt::Tsv,
+                "--self-test" => self_test = true,
+                "--dump-corpus" => dump_corpus_dir = Some(next_arg(&mut args, "--dump-corpus")?),
+                "--corpus" => match args.next().as_deref() {
+                    Some("json") => corpus = CorpusKind::Json,
+                    Some("web") => corpus = CorpusKind::Web,
+                    Some("mixed") => corpus = CorpusKind::Mixed,
+                    other => return Err(format!("invalid --corpus value: {other:?} (expected json|web|mixed)")),
+                },
+                "--mode" => match args.next().as_deref() {
+                    Some("oneshot") => mode = WorkloadMode::Oneshot,
+                    Some("streaming") => mode = WorkloadMode::Streaming,
+                    Some("all") => mode = WorkloadMode::All,
+                    other => return Err(format!("invalid --mode value: {other:?} (expected oneshot|streaming|all)")),
+                },
+                "--chunk-size" => {
+                    chunk_size = args.next().and_then(|s| s.parse::<usize>().ok()).filter(|&v| v > 0).ok_or("invalid --chunk-size value")?;
                 }
-            }
-            "--corpus" => match args.next().as_deref() {
-                Some("json") => corpus = CorpusKind::Json,
-                Some("web") => corpus = CorpusKind::Web,
-                Some("mixed") => corpus = CorpusKind::Mixed,
-                other => {
-                    eprintln!("invalid --corpus value: {other:?} (expected json|web|mixed)");
-                    return ExitCode::from(2);
-                }
-            },
-            "--mode" => match args.next().as_deref() {
-                Some("oneshot") => mode = WorkloadMode::Oneshot,
-                Some("streaming") => mode = WorkloadMode::Streaming,
-                Some("all") => mode = WorkloadMode::All,
-                other => {
-                    eprintln!("invalid --mode value: {other:?} (expected oneshot|streaming|all)");
-                    return ExitCode::from(2);
-                }
-            },
-            "--chunk-size" => {
-                if let Some(v) = args.next().and_then(|s| s.parse::<usize>().ok()).filter(|&v| v > 0) {
-                    chunk_size = v;
-                } else {
-                    eprintln!("invalid --chunk-size value");
-                    return ExitCode::from(2);
-                }
-            }
-            "--sizes" => {
-                if let Some(csv) = args.next() {
-                    match parse_sizes_csv(&csv) {
-                        Ok(s) => sizes = s,
-                        Err(e) => {
-                            eprintln!("invalid --sizes value: {e}");
-                            return ExitCode::from(2);
-                        }
-                    }
-                } else {
-                    eprintln!("missing value for --sizes");
-                    return ExitCode::from(2);
-                }
-            }
-            "--iters" => {
-                if let Some(v) = args.next().and_then(|s| s.parse::<usize>().ok()) {
-                    iters = v.max(1);
+                "--sizes" => sizes = parse_sizes_csv(&next_arg(&mut args, "--sizes")?).map_err(|e| format!("invalid --sizes value: {e}"))?,
+                "--iters" => {
+                    iters = args.next().and_then(|s| s.parse::<usize>().ok()).ok_or("invalid --iters value")?.max(1);
                     iters_set = true;
-                } else {
-                    eprintln!("invalid --iters value");
-                    return ExitCode::from(2);
                 }
-            }
-            "--save-baseline" => {
-                if let Some(p) = args.next() {
-                    save_baseline = Some(p);
-                } else {
-                    eprintln!("missing value for --save-baseline");
-                    return ExitCode::from(2);
+                "--save-baseline" => save_baseline = Some(next_arg(&mut args, "--save-baseline")?),
+                "--compare-baseline" => compare_baseline = Some(next_arg(&mut args, "--compare-baseline")?),
+                "--max-regression-pct" => max_regression_pct = parse_nonneg_f64(&mut args, "--max-regression-pct")?,
+                "--min-delta-ns" => min_delta_ns = parse_nonneg_f64(&mut args, "--min-delta-ns")?,
+                "-h" | "--help" => {
+                    println!(
+                        "Usage: codecs-ext-bench [--iters N] [--corpus json|web|mixed] [--mode oneshot|streaming|all] [--chunk-size N] [--sizes 4096,65536] [--dump-corpus DIR] [--save-baseline FILE] [--compare-baseline FILE] [--max-regression-pct F] [--min-delta-ns F] [--self-test] [--json | --tsv]"
+                    );
+                    return Ok(true);
                 }
+                other => return Err(format!("unknown argument: {other}")),
             }
-            "--compare-baseline" => {
-                if let Some(p) = args.next() {
-                    compare_baseline = Some(p);
-                } else {
-                    eprintln!("missing value for --compare-baseline");
-                    return ExitCode::from(2);
-                }
-            }
-            "--max-regression-pct" => {
-                if let Some(v) = args.next().and_then(|s| s.parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0) {
-                    max_regression_pct = v;
-                } else {
-                    eprintln!("invalid --max-regression-pct value");
-                    return ExitCode::from(2);
-                }
-            }
-            "--min-delta-ns" => {
-                if let Some(v) = args.next().and_then(|s| s.parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0) {
-                    min_delta_ns = v;
-                } else {
-                    eprintln!("invalid --min-delta-ns value");
-                    return ExitCode::from(2);
-                }
-            }
-            "-h" | "--help" => {
-                println!(
-                    "Usage: codecs-ext-bench [--iters N] [--corpus json|web|mixed] [--mode oneshot|streaming|all] [--chunk-size N] [--sizes 4096,65536] [--dump-corpus DIR] [--save-baseline FILE] [--compare-baseline FILE] [--max-regression-pct F] [--min-delta-ns F] [--self-test] [--json | --tsv]"
-                );
-                return ExitCode::SUCCESS;
-            }
-            other => {
-                eprintln!("unknown argument: {other}");
-                return ExitCode::from(2);
-            }
+        }
+        Ok(false)
+    })();
+    match parse_res {
+        Ok(true) => return ExitCode::SUCCESS,
+        Ok(false) => {}
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
         }
     }
     if let Some(dir) = dump_corpus_dir {

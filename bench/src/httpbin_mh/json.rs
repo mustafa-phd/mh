@@ -65,17 +65,13 @@ fn find_next_escape(bytes: &[u8]) -> usize {
     len
 }
 
-/// Appends JSON-escaped string contents (without surrounding quotes) directly to `out`.
-/// Uses SWAR 8-byte scanning + bulk `extend_from_slice` for safe ASCII runs.
 #[inline]
-pub fn write_json_str_inner(out: &mut Vec<u8>, s: &str) {
-    let bytes = s.as_bytes();
+fn write_json_escaped_loop(out: &mut Vec<u8>, bytes: &[u8], mut on_non_ascii: impl FnMut(&mut Vec<u8>, usize) -> usize) {
     out.reserve(bytes.len());
     let mut start = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
-        let rel = find_next_escape(&bytes[i..]);
-        i += rel;
+        i += find_next_escape(&bytes[i..]);
         if i >= bytes.len() {
             break;
         }
@@ -116,28 +112,33 @@ pub fn write_json_str_inner(out: &mut Vec<u8>, s: &str) {
                 write_u4_escape(out, u16::from(b));
                 i += 1;
             }
-            _ => {
-                // Non-ASCII UTF-8: Python json.dumps default `ensure_ascii=True` escapes non-ASCII
-                // as \uXXXX (or surrogate pair for > U+FFFF).
-                let ch = s[i..].chars().next().unwrap_or('\u{FFFD}');
-                let cp = ch as u32;
-                if cp <= 0xFFFF {
-                    write_u4_escape(out, cp as u16);
-                } else {
-                    let adj = cp - 0x10000;
-                    let hi = 0xD800 + ((adj >> 10) as u16);
-                    let lo = 0xDC00 + ((adj & 0x3FF) as u16);
-                    write_u4_escape(out, hi);
-                    write_u4_escape(out, lo);
-                }
-                i += ch.len_utf8();
-            }
+            _ => i += on_non_ascii(out, i),
         }
         start = i;
     }
     if start < bytes.len() {
         out.extend_from_slice(&bytes[start..]);
     }
+}
+
+/// Appends JSON-escaped string contents (without surrounding quotes) directly to `out`.
+/// Uses SWAR 8-byte scanning + bulk `extend_from_slice` for safe ASCII runs.
+#[inline]
+pub fn write_json_str_inner(out: &mut Vec<u8>, s: &str) {
+    write_json_escaped_loop(out, s.as_bytes(), |out, i| {
+        // Non-ASCII UTF-8: Python json.dumps default `ensure_ascii=True` escapes non-ASCII
+        // as \uXXXX (or surrogate pair for > U+FFFF).
+        let ch = s[i..].chars().next().unwrap_or('\u{FFFD}');
+        let cp = ch as u32;
+        if cp <= 0xFFFF {
+            write_u4_escape(out, cp as u16);
+        } else {
+            let adj = cp - 0x10000;
+            write_u4_escape(out, 0xD800 + ((adj >> 10) as u16));
+            write_u4_escape(out, 0xDC00 + ((adj & 0x3FF) as u16));
+        }
+        ch.len_utf8()
+    });
 }
 
 /// Appends a JSON-escaped string (with surrounding `"..."`) directly to `out`.
@@ -154,35 +155,10 @@ pub fn write_json_str(out: &mut Vec<u8>, s: &str) {
 /// matching `write_json_str` on `decode_latin1(bytes)` with zero heap allocations.
 #[inline]
 pub fn write_json_latin1_inner(out: &mut Vec<u8>, bytes: &[u8]) {
-    out.reserve(bytes.len());
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let rel = find_next_escape(&bytes[i..]);
-        i += rel;
-        if i >= bytes.len() {
-            break;
-        }
-        if i > start {
-            out.extend_from_slice(&bytes[start..i]);
-        }
-        let b = bytes[i];
-        match b {
-            b'"' => out.extend_from_slice(b"\\\""),
-            b'\\' => out.extend_from_slice(b"\\\\"),
-            0x08 => out.extend_from_slice(b"\\b"),
-            0x0c => out.extend_from_slice(b"\\f"),
-            b'\n' => out.extend_from_slice(b"\\n"),
-            b'\r' => out.extend_from_slice(b"\\r"),
-            b'\t' => out.extend_from_slice(b"\\t"),
-            _ => write_u4_escape(out, u16::from(b)),
-        }
-        i += 1;
-        start = i;
-    }
-    if start < bytes.len() {
-        out.extend_from_slice(&bytes[start..]);
-    }
+    write_json_escaped_loop(out, bytes, |out, i| {
+        write_u4_escape(out, u16::from(bytes[i]));
+        1
+    });
 }
 
 /// Appends JSON-escaped Latin-1 bytes (with surrounding `"..."`) directly to `out`.

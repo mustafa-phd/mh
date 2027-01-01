@@ -33,13 +33,16 @@ Writes bench/rattle-benchmark/results/bench.json (every run kept) and bench/ratt
 """
 
 import argparse
+import ctypes.util
 import datetime
+import glob
 import json
 import os
 import platform
 import re
 import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -90,14 +93,76 @@ VARIANTS = {
     "rattle-src-rustc": [str(RATTLE_RUSTC)],
     "rattle-src-rustc-mi": [str(RATTLE_RUSTC)],
 }
-# extra environment per variant (everything else is the same binary/flags)
-MIMALLOC_SO = "/usr/lib/x86_64-linux-gnu/libmimalloc.so.3"
+def detect_mimalloc_lib():
+    """Portably locate libmimalloc across architectures and platforms."""
+    override = os.environ.get("MIMALLOC_SO", "").strip()
+    if override:
+        return override if Path(override).is_file() else None
+    found = ctypes.util.find_library("mimalloc")
+    if found and Path(found).is_file():
+        return found
+    machine = platform.machine().lower()
+    arch_aliases = {
+        "x86_64": ["x86_64-linux-gnu"],
+        "amd64": ["x86_64-linux-gnu"],
+        "aarch64": ["aarch64-linux-gnu"],
+        "arm64": ["aarch64-linux-gnu"],
+    }.get(machine, [f"{machine}-linux-gnu"])
+    search_dirs = [f"/usr/lib/{a}" for a in arch_aliases] + [
+        "/usr/lib64",
+        "/usr/lib",
+        "/usr/local/lib",
+        "/opt/homebrew/lib",
+    ]
+    patterns = (
+        ("libmimalloc*.dylib",) if sys.platform == "darwin"
+        else ("libmimalloc.so.3", "libmimalloc.so.2", "libmimalloc.so.*", "libmimalloc.so")
+    )
+    for d in search_dirs:
+        for pat in patterns:
+            matches = sorted(glob.glob(str(Path(d) / pat)))
+            for m in matches:
+                if Path(m).is_file():
+                    return m
+    return found if found else None
+
+
+def mimalloc_preload_env(lib_path=None):
+    """Build preload env dict for mimalloc variants (LD_PRELOAD on Linux, DYLD_INSERT_LIBRARIES on macOS)."""
+    lib = detect_mimalloc_lib() if lib_path is None else lib_path
+    if not lib:
+        return {}
+    key = "DYLD_INSERT_LIBRARIES" if sys.platform == "darwin" else "LD_PRELOAD"
+    return {key: lib}
+
+
+MIMALLOC_VARIANTS = {"httpbin_mh-mi", "rust-axum-mi", "rattle-src-rustc-mi"}
 VARIANT_ENV = {
-    "httpbin_mh-mi": {"LD_PRELOAD": MIMALLOC_SO},
     "go-gogc": {"GOGC": "400"},
-    "rust-axum-mi": {"LD_PRELOAD": MIMALLOC_SO},
-    "rattle-src-rustc-mi": {"LD_PRELOAD": MIMALLOC_SO},
 }
+
+
+def resolve_variant_env(variant, lib_path=None):
+    env = dict(VARIANT_ENV.get(variant, {}))
+    if variant in MIMALLOC_VARIANTS:
+        preload = mimalloc_preload_env(lib_path)
+        if not preload:
+            raise RuntimeError(
+                f"{variant} requires libmimalloc, but it was not found "
+                "(install libmimalloc or set MIMALLOC_SO=/path/to/libmimalloc.so)"
+            )
+        env.update(preload)
+    return env
+
+
+def proof_marker_paths():
+    override = os.environ.get("PROOF_MARKER", "").strip()
+    paths = []
+    if override:
+        paths.append(Path(override))
+    paths.append(RATTLE.parent / ".verified-proofs")
+    paths.append(REPO_ROOT / "target" / "rattle-verified-proofs")
+    return paths
 
 # (name, method, path, extra oha args) - a mix of what httpbin is used for
 WORKLOADS = [
@@ -180,7 +245,7 @@ def start(variant):
     # gunicorn reads these from the environment: drop them so only the flags above set the workers
     env = {k: v for k, v in os.environ.items() if k not in ("WEB_CONCURRENCY", "GUNICORN_CMD_ARGS")}
     env["BIND"] = f"127.0.0.1:{PORT}"
-    env.update(VARIANT_ENV.get(variant, {}))
+    env.update(resolve_variant_env(variant))
     cwd = (
         REPO_ROOT if variant.startswith("httpbin_mh") else
         PY if variant.startswith("py") else
@@ -332,12 +397,13 @@ def main():
         args.rounds, args.duration, args.rate = 1, 2, 100
 
     if "rattle" in args.variants and not args.allow_unproved:
-        proof_marker = RATTLE.parent / ".verified-proofs"
-        if not proof_marker.is_file():
+        candidates = proof_marker_paths()
+        if not any(p.is_file() for p in candidates):
             raise SystemExit(
                 "error: refusing to benchmark `rattle` variant without verified proof marker "
-                f"({proof_marker}); run verified proofs via `bench/rattle-benchmark/tools/proofs.sh` "
-                "or pass --allow-unproved (or ALLOW_UNPROVED=1) to explicitly opt in."
+                f"(checked: {', '.join(str(p) for p in candidates)}); run verified proofs via "
+                "`bench/rattle-benchmark/tools/proofs.sh` or pass --allow-unproved (or ALLOW_UNPROVED=1) "
+                "to explicitly opt in."
             )
 
     load = os.getloadavg()

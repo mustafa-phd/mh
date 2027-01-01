@@ -102,11 +102,17 @@ mh_run_httpbin_python_and_judge_tests() {
         return 0
     fi
 
+    _built_httpbin=0
+    _ensure_fresh_httpbin() {
+        if [ "$_built_httpbin" -eq 0 ]; then
+            cargo build --release -p bench --bin httpbin_mh
+            _built_httpbin=1
+        fi
+    }
+
     # 1. Run test_httpbin.py against a live httpbin_mh server when werkzeug + requests are available.
     if [ -f "$_test_py" ] && python3 -B -c 'import werkzeug, requests' >/dev/null 2>&1; then
-        if [ ! -x "$_httpbin_bin" ]; then
-            cargo build --release -p bench --bin httpbin_mh
-        fi
+        _ensure_fresh_httpbin
         _port="${HTTPBIN_MH_CI_PORT:-18191}"
         printf '[%s] test_httpbin.py against live httpbin_mh (127.0.0.1:%s)\n' "$_tag" "$_port"
         BIND="127.0.0.1:${_port}" "$_httpbin_bin" >/dev/null 2>&1 &
@@ -163,9 +169,7 @@ mh_run_httpbin_python_and_judge_tests() {
     fi
 
     if [ -n "$_ref_url" ] && [ -f "$_judge_py" ]; then
-        if [ ! -x "$_httpbin_bin" ]; then
-            cargo build --release -p bench --bin httpbin_mh
-        fi
+        _ensure_fresh_httpbin
         _port="${HTTPBIN_MH_CI_PORT:-18191}"
         printf '[%s] judge.py differential parity (%s vs http://127.0.0.1:%s)\n' "$_tag" "$_ref_url" "$_port"
         BIND="127.0.0.1:${_port}" "$_httpbin_bin" >/dev/null 2>&1 &
