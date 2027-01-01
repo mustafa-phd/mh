@@ -930,11 +930,25 @@ fn tokio_quiche_loopback_dynamic_qpack_wt_partial_stop_sending_alpn_0rtt() {
         pair.handshake();
         let mut cdrv = H3TransportDriver::new(H3Connection::new_client(H3Config::new()));
         assert_eq!(TokioQuicheTransport::new(&mut pair.client).sync_lifecycle(&mut cdrv), Err(H3Error::InvalidAlpn));
+        let mut lc = marbhttp_h3::quic::QuicLifecycle::new(marbhttp_h3::quic::ZeroRttPolicy::Disabled);
+        let mut gro = Vec::new();
+        assert_eq!(TokioQuicheTransport::handle_gro_datagrams(b"1111222233", 4, Some(&mut lc), |d| gro.push(d.len())), 3);
+        assert_eq!(gro, vec![4, 4, 2]);
+        assert_eq!(lc.remaining_amplification_budget(), 30);
     }
     {
         let cfg = wt_cfg(4).with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(4);
         let (mut h, p) = LoopbackH3::new_with_pem_paths(cfg, true);
         pem_paths.extend(p);
+        {
+            let mut ctr = TokioQuicheTransport::new(&mut h.pair.client);
+            let pkt = vec![0x77u8; 1200];
+            assert_eq!(h.c.queue_gso_packet(&mut ctr, &pkt, marbhttp_h3::quic::EncryptionLevel::OneRtt, false).unwrap(), 0);
+            assert_eq!(h.c.flush_gso_batch(&mut ctr).unwrap(), 1200);
+            let batches = ctr.take_gso_batches();
+            assert_eq!(batches.len(), 1);
+            assert_eq!(batches[0].1, 1200);
+        }
 
         h.c_req(0, &req5(b"GET", b"dyn.loopback", b"/items", b"x-custom-dyn", b"dynamic-table-value-12345"), None, true).unwrap();
         let mut got_req = false;
@@ -2236,10 +2250,12 @@ mod quinn_proto_integration {
 
     #[test]
     fn wave99_quinn_proto_gso_and_gro_helpers() {
+        let mut lc = marbhttp_h3::quic::QuicLifecycle::new(marbhttp_h3::quic::ZeroRttPolicy::Disabled);
         let mut gro_out = Vec::new();
-        let count = QuinnProtoTransport::handle_gro_datagrams(b"AAAABBBBCC", 4, |d| gro_out.push(d.to_vec()));
+        let count = QuinnProtoTransport::handle_gro_datagrams(b"AAAABBBBCC", 4, Some(&mut lc), |d| gro_out.push(d.to_vec()));
         assert_eq!(count, 3);
         assert_eq!(gro_out, vec![b"AAAA".to_vec(), b"BBBB".to_vec(), b"CC".to_vec()]);
+        assert_eq!(lc.remaining_amplification_budget(), 30);
 
         let (mut pair, mut cdrv, _sdrv) = QuinnPair::established(H3Config::new());
         let mut ctr = pair.c_tr();
@@ -2247,15 +2263,26 @@ mod quinn_proto_integration {
         let big = vec![0x5au8; 8192];
         cdrv.send_request(&mut ctr, sid, &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/gso")], Some(&big), true).unwrap();
         let mut tx_buf = Vec::new();
-        let tx = ctr.poll_transmit_gso(8, &mut tx_buf).expect("transmit expected after 8KB stream write");
-        assert!(tx.size > 0);
+        let tx = ctr.poll_transmit_gso(1024, &mut tx_buf).expect("transmit expected after 8KB stream write");
+        assert!(tx.size > 0 && tx.size <= marbhttp_h3::quic::MAX_GSO_PAYLOAD_BYTES);
         assert_eq!(tx_buf.len(), tx.size);
         if let Some(seg) = tx.segment_size {
             assert!(seg > 0 && seg <= tx.size);
             let mut segs = 0usize;
-            QuinnProtoTransport::handle_gro_datagrams(&tx_buf, seg, |_| segs += 1);
-            assert!(segs >= 1);
+            QuinnProtoTransport::handle_gro_datagrams(&tx_buf, seg, None, |_| segs += 1);
+            assert!((1..=marbhttp_h3::quic::DEFAULT_GSO_MAX_SEGMENTS).contains(&segs));
         }
+
+        // Verify send_packet_batch + flush_gso_batch work seamlessly on QuinnProtoTransport.
+        let pkt = vec![0x33u8; 1200];
+        assert_eq!(cdrv.queue_gso_packet(&mut ctr, &pkt, marbhttp_h3::quic::EncryptionLevel::OneRtt, false).unwrap(), 0);
+        assert_eq!(cdrv.queue_gso_packet(&mut ctr, &pkt, marbhttp_h3::quic::EncryptionLevel::OneRtt, false).unwrap(), 0);
+        let flushed = cdrv.flush_gso_batch(&mut ctr).unwrap();
+        assert_eq!(flushed, 2400);
+        let batches = ctr.take_gso_batches();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].0.len(), 2400);
+        assert_eq!(batches[0].1, 1200);
     }
 }
 
@@ -3105,6 +3132,59 @@ fn p1_gso_lifecycle_and_coalesced_hardening() {
     assert_eq!(b2.drain_bytes_with(Some(&mut lc), |_| Err(H3Error::ConnectionClosed)), Err(H3Error::ConnectionClosed));
     assert_eq!(b2.buffered_bytes(), 500);
     assert_eq!(lc.remaining_amplification_budget(), 2500);
+
+    // 2b. Unaligned partial sends must NEVER splice adjacent packet boundaries.
+    let mut b_unaligned = QuicGsoBatcher::new(8);
+    let pa = vec![0xAAu8; 100];
+    let pb = vec![0xBBu8; 100];
+    let pc = vec![0xCCu8; 60]; // short tail
+    assert_eq!(b_unaligned.try_push(&pa, EncryptionLevel::OneRtt, false, None).unwrap(), QuicGsoPushOutcome::Queued);
+    assert_eq!(b_unaligned.try_push(&pb, EncryptionLevel::OneRtt, false, None).unwrap(), QuicGsoPushOutcome::Queued);
+    assert_eq!(b_unaligned.try_push(&pc, EncryptionLevel::OneRtt, false, None).unwrap(), QuicGsoPushOutcome::Queued);
+    // Unaligned send of 30 bytes from packet A leaves 70B leading remainder + intact 100B B + intact 60B C.
+    assert_eq!(b_unaligned.drain_bytes_with(None, |_| Ok(30)).unwrap(), 30);
+    assert_eq!(b_unaligned.buffered_bytes(), 230);
+    assert_eq!(b_unaligned.segment_size(), 70);
+    assert_eq!(b_unaligned.try_push(&pa, EncryptionLevel::OneRtt, false, None).unwrap(), QuicGsoPushOutcome::FlushRequired);
+    // Next peek/drain sees ONLY the 70B remainder of packet A (never spliced with packet B).
+    assert_eq!(
+        b_unaligned
+            .drain_bytes_with(None, |seg| {
+                assert_eq!(seg.packet_count, 1);
+                assert_eq!(seg.segment_size, 70);
+                assert_eq!(seg.data, &vec![0xAAu8; 70][..]);
+                Ok(20)
+            })
+            .unwrap(),
+        20
+    );
+    assert_eq!(b_unaligned.segment_size(), 50);
+    // Finish the remaining 50B of packet A via drain_with; packets B and C must remain intact.
+    b_unaligned
+        .drain_with(None, |seg| {
+            assert_eq!(seg.packet_count, 1);
+            assert_eq!(seg.segment_size, 50);
+            assert_eq!(seg.data, &vec![0xAAu8; 50][..]);
+            Ok(())
+        })
+        .unwrap();
+    // Now intact packets B (100B) and C (60B) resume with segment_size == 100.
+    assert_eq!(b_unaligned.segment_size(), 100);
+    assert_eq!(b_unaligned.packet_count(), 2);
+    // Unaligned send spanning across packet B into packet C (125B = 100B B + 25B of C) leaves 35B of C.
+    assert_eq!(b_unaligned.drain_bytes_with(None, |_| Ok(125)).unwrap(), 125);
+    assert_eq!(b_unaligned.packet_count(), 1);
+    assert_eq!(b_unaligned.segment_size(), 35);
+    assert_eq!(
+        b_unaligned
+            .drain_bytes_with(None, |seg| {
+                assert_eq!(seg.data, &vec![0xCCu8; 35][..]);
+                Ok(seg.data.len())
+            })
+            .unwrap(),
+        35
+    );
+    assert!(b_unaligned.is_empty());
 
     // 3. QuicLifecycle rejects initial 1-RTT key_phase=true and invalid 0-RTT headers.
     let mut lc_kp = QuicLifecycle::new(ZeroRttPolicy::Disabled);

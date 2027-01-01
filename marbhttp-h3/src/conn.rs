@@ -2287,21 +2287,23 @@ impl H3Connection {
         }
         Ok(H3Event::PushData { stream_id, push_id: st.push_id, data: payload, fin: is_last })
     }
-    #[doc = "Processes a single HTTP/3 frame from a bound incoming Push unidirectional stream, emitting `PushHeaders`, `PushData`, `PushTrailers`, `HeadersBlocked`, or `Ignored`."]
-    pub fn feed_push_frame<'a>(&mut self, stream_id: u64, buf: &'a [u8], fin: bool) -> Result<(H3Event<'a>, usize), H3Error> {
+    pub(crate) fn feed_push_frame_parsed<'a>(&mut self, stream_id: u64, hdr: crate::H3FrameHeader, hdr_len: usize, buf: &'a [u8], fin: bool) -> Result<(H3Event<'a>, usize), H3Error> {
         self.ensure_client_push_stream(stream_id)?;
         let Some(&st) = self.ext.as_deref().and_then(|e| e.push_streams.get(stream_id)) else { return Err(H3Error::IdError) };
-        let (frame, consumed) = parse_h3_frame(buf, self.config.max_frame_payload_size)?;
+        bail_if!(hdr.length > self.config.max_frame_payload_size as u64, H3Error::FrameTooLarge);
+        let consumed = hdr_len.checked_add(hdr.length as usize).ok_or(H3Error::FrameTooLarge)?;
+        bail_if!(buf.len() < consumed, H3Error::Incomplete);
+        let payload = &buf[hdr_len..consumed];
         let is_last = fin && consumed == buf.len();
-        let ev = match frame {
-            H3Frame::Headers { encoded_field_section } => {
+        let ev = match hdr.frame_type {
+            H3FrameType::Headers => {
                 let stream_blocked = self.qpack.is_stream_blocked(stream_id);
                 if (stream_blocked && self.ext.as_deref().and_then(|e| e.blocked_push_meta.get(stream_id)).is_some_and(|q| q.closed_or_has_trailers(|m| m.fin))) || st.trailers_received() || st.trailers_pending() {
                     self.abort_push_stream(stream_id, st.push_id, false);
                     return Err(H3Error::FrameUnexpected);
                 }
                 let is_trailers = st.headers_received() && !st.awaiting_final_response();
-                let ric = match self.decode_section_or_block(stream_id, encoded_field_section, stream_blocked) {
+                let ric = match self.decode_section_or_block(stream_id, payload, stream_blocked) {
                     Ok(QpackDecodeStatus::Decoded(ric)) => ric,
                     Ok(QpackDecodeStatus::Blocked { .. }) => {
                         let ext = self.ext_mut();
@@ -2318,8 +2320,8 @@ impl H3Connection {
                 };
                 self.finalize_push_headers(stream_id, st.push_id, ric, is_last, is_trailers).inspect_err(|_| self.abort_push_stream(stream_id, st.push_id, false))?
             }
-            H3Frame::Data { payload } => self.feed_push_data_chunk(stream_id, payload, is_last)?,
-            H3Frame::Unknown { frame_type, payload } => {
+            H3FrameType::Data => self.feed_push_data_chunk(stream_id, payload, is_last)?,
+            H3FrameType::Unknown(frame_type) => {
                 self.note_control_frame()?;
                 if is_last {
                     self.finish_push_stream(stream_id)?;
@@ -2332,6 +2334,13 @@ impl H3Connection {
             }
         };
         Ok((ev, consumed))
+    }
+    #[doc = "Processes a single HTTP/3 frame from a bound incoming Push unidirectional stream, emitting `PushHeaders`, `PushData`, `PushTrailers`, `HeadersBlocked`, or `Ignored`."]
+    pub fn feed_push_frame<'a>(&mut self, stream_id: u64, buf: &'a [u8], fin: bool) -> Result<(H3Event<'a>, usize), H3Error> {
+        self.ensure_client_push_stream(stream_id)?;
+        bail_if!(self.ext.as_deref().and_then(|e| e.push_streams.get(stream_id)).is_none(), H3Error::IdError);
+        let (hdr, hdr_len) = crate::H3FrameHeader::decode(buf)?;
+        self.feed_push_frame_parsed(stream_id, hdr, hdr_len, buf, fin)
     }
     #[doc = "Signals stream `FIN` on a bound Push unidirectional stream without an accompanying frame payload."]
     pub fn finish_push_stream(&mut self, stream_id: u64) -> Result<(), H3Error> {
@@ -3408,15 +3417,55 @@ impl H3Connection {
         self.emit_qlog_frame(false, stream_id, 0x01, encoded_field_section.len() as u64);
         Ok(ev)
     }
-    #[inline(never)]
-    fn handle_request_headers_slow<'a>(&mut self, stream_id: u64, encoded_field_section: &[u8], fin: bool, level: EncryptionLevel) -> Result<H3Event<'a>, H3Error> {
-        let is_idle = self.streams.is_idle();
-        if (self.fast_flags & (FAST_CFG_SERVER | FAST_HAS_GOAWAY | FAST_HAS_QLOG | FAST_HAS_STREAK | FAST_H3_DATAGRAM)) == FAST_CFG_SERVER
-            && level == EncryptionLevel::OneRtt
-            && encoded_field_section.len() >= 2
-            && (encoded_field_section[0] | encoded_field_section[1]) == 0
+    #[inline(always)]
+    fn note_accepted_request_fast(&mut self, stream_id: u64) {
+        self.max_received_stream_id_plus1 = self.max_received_stream_id_plus1.max(stream_id + 1);
+    }
+    #[inline(always)]
+    fn commit_fast_request<'a>(
+        &mut self, stream_id: u64, head: H3RequestHead, (fin, level, hdr_bytes): (bool, EncryptionLevel, usize), (is_idle, prepared, mark_ok): (bool, Option<(usize, usize)>, bool),
+    ) -> Result<H3Event<'a>, H3Error> {
+        if fin {
+            RequestStreamState::new(head.content_length, self.config.max_body, 0, 0).and_then(|s| s.finish_body())?;
+            self.inc_stat_1(7);
+        } else if let Some(slot) = prepared
+            && head.content_length.is_none_or(|cl| cl <= self.config.max_body)
         {
-            let prepared = if is_idle { None } else { self.streams.try_prepare_new_fast(stream_id, self.config.max_concurrent_streams as usize) };
+            self.streams.insert_prepared_fast(stream_id, slot, RequestStreamState::from_prechecked(head.content_length, self.config.max_body));
+        } else if is_idle {
+            self.streams.insert_idle_fast(stream_id, head.content_length, self.config.max_body)?;
+        } else {
+            let st = RequestStreamState::new(head.content_length, self.config.max_body, 0, 0)?;
+            if let Some(slot) = prepared {
+                self.streams.insert_prepared_fast(stream_id, slot, st);
+            } else {
+                self.streams.insert_new(stream_id, st);
+            }
+        }
+        self.note_accepted_request_fast(stream_id);
+        self.record_fast_rx_stats::<6, 3>(hdr_bytes);
+        if mark_ok {
+            self.scratch.mark_conn_request_ok();
+        }
+        Ok(H3Event::RequestHeaders { stream_id, head, fin, level })
+    }
+    #[inline(never)]
+    fn handle_request_headers_slow<'a>(&mut self, stream_id: u64, encoded_field_section: &[u8], fin: bool, level: EncryptionLevel, fast_ok: bool) -> Result<H3Event<'a>, H3Error> {
+        if fast_ok && encoded_field_section.len() >= 2 && (encoded_field_section[0] | encoded_field_section[1]) == 0 {
+            let is_idle = self.streams.is_idle();
+            let prepared = self.streams.try_prepare_new_fast(stream_id, self.config.max_concurrent_streams as usize);
+            if prepared.is_some()
+                && match self.qpack.try_decode_static_template_inline(&encoded_field_section[2..], &mut self.scratch, self.config.max_field_section_size) {
+                    Ok(hit) => hit,
+                    Err(e) => {
+                        self.reset_request_stream(stream_id);
+                        return Err(e);
+                    }
+                }
+                && let Some((h, false)) = self.scratch.try_fast_request(&self.config.header_security)
+            {
+                return self.commit_fast_request(stream_id, H3RequestHead::from(h), (fin, level, encoded_field_section.len()), (is_idle, prepared, false));
+            }
             let can_fast = is_idle
                 || prepared.is_some()
                 || (!self.streams.has_active(stream_id) && !self.streams.has_blocked(stream_id) && self.streams.active_count() + self.streams.blocked_unstarted_count() < self.config.max_concurrent_streams as usize);
@@ -3426,23 +3475,7 @@ impl H3Connection {
                     return Err(e);
                 }
                 if let Some((h, false)) = self.scratch.try_fast_request(&self.config.header_security) {
-                    if fin {
-                        RequestStreamState::new(h.content_length, self.config.max_body, 0, 0).and_then(|s| s.finish_body())?;
-                        self.inc_stat_1(7);
-                    } else if is_idle {
-                        self.streams.insert_idle_fast(stream_id, h.content_length, self.config.max_body)?;
-                    } else {
-                        let st = RequestStreamState::new(h.content_length, self.config.max_body, 0, 0)?;
-                        if let Some(slot) = prepared {
-                            self.streams.insert_prepared_fast(stream_id, slot, st);
-                        } else {
-                            self.streams.insert_new(stream_id, st);
-                        }
-                    }
-                    self.note_accepted_request_fast(stream_id);
-                    self.record_fast_rx_stats::<6, 3>(encoded_field_section.len());
-                    self.scratch.mark_conn_request_ok();
-                    return Ok(H3Event::RequestHeaders { stream_id, head: H3RequestHead::from(h), fin, level });
+                    return self.commit_fast_request(stream_id, H3RequestHead::from(h), (fin, level, encoded_field_section.len()), (is_idle, prepared, true));
                 }
                 let ev = self.finalize_decoded_headers(stream_id, 0, fin, level, false, true)?;
                 self.inc_stat_1(1);
@@ -3451,42 +3484,6 @@ impl H3Connection {
             }
         }
         self.handle_request_headers_general(stream_id, encoded_field_section, fin, level)
-    }
-    #[inline(always)]
-    fn note_accepted_request_fast(&mut self, stream_id: u64) {
-        self.max_received_stream_id_plus1 = self.max_received_stream_id_plus1.max(stream_id + 1);
-    }
-    #[inline(never)]
-    fn handle_request_headers_template_or_slow<'a>(&mut self, stream_id: u64, encoded_field_section: &[u8], fin: bool, level: EncryptionLevel, fast_ok: bool) -> Result<H3Event<'a>, H3Error> {
-        if fast_ok
-            && encoded_field_section.len() >= 2
-            && (encoded_field_section[0] | encoded_field_section[1]) == 0
-            && let Some(prepared) = self.streams.try_prepare_new_fast(stream_id, self.config.max_concurrent_streams as usize)
-            && match self.qpack.try_decode_static_template_inline(&encoded_field_section[2..], &mut self.scratch, self.config.max_field_section_size) {
-                Ok(hit) => hit,
-                Err(e) => {
-                    self.reset_request_stream(stream_id);
-                    return Err(e);
-                }
-            }
-            && let Some((h, false)) = self.scratch.try_fast_request(&self.config.header_security)
-        {
-            if !fin && h.content_length.is_none_or(|cl| cl <= self.config.max_body) {
-                self.streams.insert_prepared_fast(stream_id, prepared, RequestStreamState::from_prechecked(h.content_length, self.config.max_body));
-            } else {
-                let st = RequestStreamState::new(h.content_length, self.config.max_body, 0, 0)?;
-                if fin {
-                    st.finish_body()?;
-                    self.inc_stat_1(7);
-                } else {
-                    self.streams.insert_prepared_fast(stream_id, prepared, st);
-                }
-            }
-            self.note_accepted_request_fast(stream_id);
-            self.record_fast_rx_stats::<6, 3>(encoded_field_section.len());
-            return Ok(H3Event::RequestHeaders { stream_id, head: H3RequestHead::from(h), fin, level });
-        }
-        self.handle_request_headers_slow(stream_id, encoded_field_section, fin, level)
     }
     #[inline(always)]
     fn handle_request_headers<'a, const KNOWN_ONE_RTT: bool>(&mut self, stream_id: u64, encoded_field_section: &[u8], fin: bool, level: EncryptionLevel) -> Result<H3Event<'a>, H3Error> {
@@ -3503,7 +3500,7 @@ impl H3Connection {
                 return Ok(H3Event::RequestHeaders { stream_id, head: H3RequestHead::from(head), fin: true, level });
             }
         }
-        self.handle_request_headers_template_or_slow(stream_id, encoded_field_section, fin, level, fast_ok)
+        self.handle_request_headers_slow(stream_id, encoded_field_section, fin, level, fast_ok)
     }
     #[cold]
     #[inline(never)]
