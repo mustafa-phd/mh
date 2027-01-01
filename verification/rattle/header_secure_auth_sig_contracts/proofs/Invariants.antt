@@ -2,6 +2,10 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.header_secure_auth_sig_contracts.crate.given use
+    auth_clear_site_data_quoted_comma_escape_fsm_loop-given,
+    auth_http_sig_covered_components_max64_fsm_loop-given,
+    auth_browser_sec_fetch_metadata_and_permissions_fsm_loop-given,
+    auth_client_cert_and_hsts_preload_policy_fsm_loop-given,
     auth_sig_http_message_signature_params_fsm_loop-given,
     auth_digest_and_altsvc_authority_fsm_loop-given,
     auth_rfc9421_sig_base_canonical_audit_loop-given,
@@ -1000,4 +1004,36 @@ abbrev pub auth_digest_and_altsvc_authority_fsm_loop {𝓁} : auth_digest_and_al
 auth_digest_and_altsvc_authority_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.events.now) × (now.i ≤ now.n) × (now.entries ≤ now.max_entries) × (now.h3_entries ≤ now.entries);
   loop-i-measure = λ now. length now.events - now.i;
+}
+
+abbrev pub auth_clear_site_data_quoted_comma_escape_fsm_loop {𝓁} : auth_clear_site_data_quoted_comma_escape_fsm_loop-given {𝓁, _}
+auth_clear_site_data_quoted_comma_escape_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.buf.now) × (now.i ≤ now.n) × (now.mask ≤ 63);
+  loop-i-measure = λ now. length now.buf - now.i;
+  qscan = λ now. (now.n ≡ length now.buf.now) × (now.i ≤ now.n);
+  qscan-measure = λ now. length now.buf - now.i;
+  ows1 = λ now. (now.n ≡ length now.buf.now) × (now.i ≤ now.n);
+  ows1-measure = λ now. length now.buf - now.i;
+  ows2 = λ now. (now.n ≡ length now.buf.now) × (now.i ≤ now.n);
+  ows2-measure = λ now. length now.buf - now.i;
+  ows3 = λ now. (now.n ≡ length now.buf.now) × (now.i ≤ now.n);
+  ows3-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub auth_http_sig_covered_components_max64_fsm_loop {𝓁} : auth_http_sig_covered_components_max64_fsm_loop-given {𝓁, _}
+auth_http_sig_covered_components_max64_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.comp_kinds.now) × (now.i ≤ now.n) × (now.covered ≤ 64) × (now.base_bytes ≤ now.max_base_bytes) × (now.chosen_alg ≤ 6);
+  loop-i-measure = λ now. length now.comp_kinds - now.i;
+}
+
+abbrev pub auth_browser_sec_fetch_metadata_and_permissions_fsm_loop {𝓁} : auth_browser_sec_fetch_metadata_and_permissions_fsm_loop-given {𝓁, _}
+auth_browser_sec_fetch_metadata_and_permissions_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.sites.now) × (now.i ≤ now.n) × (now.last_decision ≤ 2) × (now.features_ok ≤ now.max_features) × (now.origins_ok ≤ now.max_origins);
+  loop-i-measure = λ now. length now.sites - now.i;
+}
+
+abbrev pub auth_client_cert_and_hsts_preload_policy_fsm_loop {𝓁} : auth_client_cert_and_hsts_preload_policy_fsm_loop-given {𝓁, _}
+auth_client_cert_and_hsts_preload_policy_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.chain_len ≤ now.max_chain) × (now.der_bytes ≤ now.max_der_bytes) × (now.max_age ≤ now.max_age_cap);
+  loop-i-measure = λ now. length now.ops - now.i;
 }

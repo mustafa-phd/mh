@@ -283,9 +283,9 @@ def start(variant):
         proc = psutil.Process(p.pid)
         for _ in range(100):
             try:
-                subprocess.run(["curl", "-sf", "-o", "/dev/null", f"http://127.0.0.1:{PORT}/get"], check=True)
+                subprocess.run(["curl", "-sf", "-o", "/dev/null", f"http://127.0.0.1:{PORT}/get"], check=True, timeout=5)
                 break
-            except subprocess.CalledProcessError:
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
                 time.sleep(0.1)
         else:
             raise RuntimeError(f"{variant} did not start")
@@ -312,15 +312,32 @@ def stop(p):
             pass
 
 
+_OHA_LATENCY_CORRECTION = None
+
+
+def oha_supports_latency_correction():
+    global _OHA_LATENCY_CORRECTION
+    if _OHA_LATENCY_CORRECTION is None:
+        try:
+            probe = subprocess.run(["oha", "--help"], capture_output=True, text=True, timeout=5)
+            _OHA_LATENCY_CORRECTION = probe.returncode == 0 and "--latency-correction" in (probe.stdout + probe.stderr)
+        except (OSError, subprocess.TimeoutExpired):
+            _OHA_LATENCY_CORRECTION = False
+    return _OHA_LATENCY_CORRECTION
+
+
 def oha(method, path, extra, duration, concurrency=None, rate=None):
     cmd = ["oha", "--no-tui", "--output-format", "json", "-z", f"{duration}s", "-m", method,
            "-H", "Host: httpbin.test", *extra]
     if rate:
         cmd += ["-q", str(rate), "-c", "64"]
+        if oha_supports_latency_correction():
+            cmd.append("--latency-correction")
     else:
         cmd += ["-c", str(concurrency)]
     cmd.append(f"http://127.0.0.1:{PORT}{path}")
-    done = subprocess.run(pinned(LOAD_CPUS, cmd), capture_output=True, text=True)
+    run_timeout = max(30, int(duration) + 60)
+    done = subprocess.run(pinned(LOAD_CPUS, cmd), capture_output=True, text=True, timeout=run_timeout)
     if done.returncode != 0:
         raise RuntimeError(f"oha failed (exit {done.returncode}): {done.stderr.strip()}")
     r = json.loads(done.stdout)
@@ -360,8 +377,9 @@ def wait_for_quiet(max_load, timeout=600):
 
 def version(cmd):
     try:
-        return subprocess.run(cmd, capture_output=True, text=True).stdout.strip()
-    except OSError:
+        done = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        return done.stdout.strip() if done.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
         return None
 
 

@@ -323,6 +323,24 @@ fn bench_isolated_stack(stack: &'static str, opts: DriveOpts) -> Result<BenchRes
     bench_external_addr(label, addr, Some(_child_guard.pid()), "subprocess", opts)
 }
 
+fn json_escape(s: &str) -> String {
+    let mut escaped = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(escaped, "\\u{:04x}", c as u32);
+            }
+            c => escaped.push(c),
+        }
+    }
+    escaped
+}
+
 fn format_json(results: &[BenchResult]) -> String {
     let mut out = String::with_capacity(768);
     out.push_str("{\"schema_version\":1,\"stacks\":[");
@@ -339,10 +357,10 @@ fn format_json(results: &[BenchResult]) -> String {
                 "\"rss_kib\":{},\"pss_kib\":{},\"server_rss_kib\":{},\"server_pss_kib\":{},",
                 "\"client_rss_kib\":{},\"client_pss_kib\":{}}}"
             ),
-            r.stack,
-            r.protocol,
-            r.load_mode,
-            r.isolation,
+            json_escape(&r.stack),
+            json_escape(r.protocol),
+            json_escape(r.load_mode),
+            json_escape(r.isolation),
             r.requests,
             r.elapsed_ms,
             r.rps,
@@ -722,5 +740,13 @@ mod tests {
         assert_eq!(ok_names, vec!["std-tcp-baseline", "xitca-web", "pingora-proxy"]);
         assert_eq!(failed, vec!["axum", "pingora"]);
         assert_eq!(exit_code_for_failures(&failed), ExitCode::FAILURE);
+    }
+
+    #[test]
+    fn format_json_escapes_stack_names() {
+        let mut r = sample_result("custom\"stack\\v1\n\t\x07");
+        r.protocol = "http/1.1";
+        let out = format_json(&[r]);
+        assert!(out.contains("\"stack\":\"custom\\\"stack\\\\v1\\n\\t\\u0007\""), "unexpected json: {out}");
     }
 }

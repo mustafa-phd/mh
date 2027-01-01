@@ -2,6 +2,12 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.simd_header_contracts.crate.given use
+    simd_avx512_neon_nibble_lut_header_index_fsm_loop-given,
+    simd_avx2_byte_ranges_parse_and_satisfy_fsm_loop-given,
+    simd_swar_trim_ows_and_consume_eol_fsm_loop-given,
+    simd_known_header_typed_ext_and_token_list_fsm_loop-given,
+    simd_host_pchar_tchar_lut_classify_fsm_loop-given,
+    simd_form_unquoted_run_and_ndjson_delim_fsm_loop-given,
     simd_swar_header_crlf_colon_index_fsm_loop-given,
     simd_ndjson_and_sse_framing_scanner_fsm_loop-given,
     simd_form_urlencoded_and_tchar_fsm_loop-given,
@@ -239,3 +245,40 @@ simd_swar_header_crlf_colon_index_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.buf.now) × (now.i ≤ now.n) × (now.hdrs ≤ now.max_headers) × (now.consumed ≤ now.n);
   loop-i-measure = λ now. length now.buf - now.i;
 }
+
+abbrev pub simd_avx512_neon_nibble_lut_header_index_fsm_loop {𝓁} : simd_avx512_neon_nibble_lut_header_index_fsm_loop-given {𝓁, _}
+simd_avx512_neon_nibble_lut_header_index_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.buf.now) × (now.i ≤ now.n) × (now.scanned ≤ now.n) × (now.bad_bytes ≡ 0) × (now.lines ≤ now.max_lines);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub simd_avx2_byte_ranges_parse_and_satisfy_fsm_loop {𝓁} : simd_avx2_byte_ranges_parse_and_satisfy_fsm_loop-given {𝓁, _}
+simd_avx2_byte_ranges_parse_and_satisfy_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.kinds.now) × (now.i ≤ now.n) × (now.cnt ≤ now.max_ranges);
+  loop-i-measure = λ now. length now.kinds - now.i;
+}
+
+abbrev pub simd_swar_trim_ows_and_consume_eol_fsm_loop {𝓁} : simd_swar_trim_ows_and_consume_eol_fsm_loop-given {𝓁, _}
+simd_swar_trim_ows_and_consume_eol_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.buf.now) × (now.i ≤ now.n) × (now.trimmed ≤ now.n) × (now.eols ≤ now.max_eols);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub simd_known_header_typed_ext_and_token_list_fsm_loop {𝓁} : simd_known_header_typed_ext_and_token_list_fsm_loop-given {𝓁, _}
+simd_known_header_typed_ext_and_token_list_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.hits ≤ now.n) × (now.used_buckets ≤ now.max_buckets) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub simd_host_pchar_tchar_lut_classify_fsm_loop {𝓁} : simd_host_pchar_tchar_lut_classify_fsm_loop-given {𝓁, _}
+simd_host_pchar_tchar_lut_classify_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.buf.now) × (now.i ≤ now.n) × (now.valid_len ≤ now.max_len) × (now.bad ≡ 0);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub simd_form_unquoted_run_and_ndjson_delim_fsm_loop {𝓁} : simd_form_unquoted_run_and_ndjson_delim_fsm_loop-given {𝓁, _}
+simd_form_unquoted_run_and_ndjson_delim_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.buf.now) × (now.i ≤ now.n) × (now.runs ≤ now.n) × (now.scanned ≤ now.n);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+

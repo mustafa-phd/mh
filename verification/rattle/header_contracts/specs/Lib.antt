@@ -131,3 +131,34 @@ hdr_lazy_chain_heads_bounded_spec heads total = leb heads total
 
 abbrev pub hdr_hop_by_hop_stripped_bounded_spec : ℕ → ℕ → Bool
 hdr_hop_by_hop_stripped_bounded_spec kept total = leb kept total
+
+abbrev pub hdr_media_qvalue_range_spec : ℕ → Bool
+hdr_media_qvalue_range_spec q = leb q 1000
+
+abbrev pub hdr_accept_codings_bounded_spec : ℕ → ℕ → Bool
+hdr_accept_codings_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub hdr_span_table_count_bounded_spec : ℕ → ℕ → Bool
+hdr_span_table_count_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub hdr_simd_fold_bytes_bounded_spec : ℕ → ℕ → Bool
+hdr_simd_fold_bytes_bounded_spec bytes cap = leb bytes cap
+
+abbrev pub hdr_status_code_valid_range_spec : ℕ → Bool
+hdr_status_code_valid_range_spec code = leb 100 code && leb code 599
+
+abbrev pub hdr_reason_phrase_len_bounded_spec : ℕ → ℕ → Bool
+hdr_reason_phrase_len_bounded_spec len cap = leb len cap
+
+abbrev pub hdr_known_slot_index_valid_spec : ℕ → ℕ → Bool
+hdr_known_slot_index_valid_spec idx cap = leb idx cap
+
+abbrev pub hdr_batch_heads_count_bounded_spec : ℕ → ℕ → Bool
+hdr_batch_heads_count_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub hdr_path_scan_len_bounded_spec : ℕ → ℕ → Bool
+hdr_path_scan_len_bounded_spec len cap = leb len cap
+
+abbrev pub hdr_tchar_valid_count_bounded_spec : ℕ → ℕ → Bool
+hdr_tchar_valid_count_bounded_spec cnt cap = leb cnt cap
+

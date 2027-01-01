@@ -2,6 +2,24 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.http1_framing_contracts.crate.given use
+    h1_media_type_params_and_nosniff_policy_fsm_loop-given,
+    h1_rfc8288_link_header_preload_and_rel_fsm_loop-given,
+    h1_redirect_chain_method_rewrite_and_cred_strip_fsm_loop-given,
+    h1_retry_after_backoff_and_idempotency_budget_fsm_loop-given,
+    h1_range_if_range_and_206_416_eval_fsm_loop-given,
+    h1_full_request_wire_framing_and_host_te_cl_fsm_loop-given,
+    h1_full_response_status_framing_and_cookies_fsm_loop-given,
+    h1_reverse_proxy_hop_strip_and_pool_recycle_fsm_loop-given,
+    h1_keepalive_pipelining_and_head_framing_fsm_loop-given,
+    h1_expect_100_continue_and_1xx_interim_fsm_loop-given,
+    h1_upgrade_101_switching_protocols_fsm_loop-given,
+    h1_content_negotiation_vary_and_etag_precond_fsm_loop-given,
+    h1_cors_preflight_and_fetch_metadata_policy_fsm_loop-given,
+    h1_cache_control_age_stale_revalidation_fsm_loop-given,
+    h1_proxy_status_escaped_wire_len_fsm_loop-given,
+    h1_forwarded_xff_trusted_proxy_peel_fsm_loop-given,
+    h1_w3c_trace_context_and_baggage_fsm_loop-given,
+    h1_server_timing_and_tao_policy_fsm_loop-given,
     h1_te_trailers_predeclaration_fsm_loop-given,
     h1_via_proxy_chain_and_max_forwards_fsm_loop-given,
     h1_partial_content_byteranges_coalesce_fsm_loop-given,
@@ -507,3 +525,112 @@ h1_te_trailers_predeclaration_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.events.now) × (now.i ≤ now.n) × (now.declared_cnt ≤ now.max_declared);
   loop-i-measure = λ now. length now.events - now.i;
 }
+
+abbrev pub h1_proxy_status_escaped_wire_len_fsm_loop {𝓁} : h1_proxy_status_escaped_wire_len_fsm_loop-given {𝓁, _}
+h1_proxy_status_escaped_wire_len_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.param_kinds.now) × (now.i ≤ now.n) × (now.entries ≤ now.max_entries) × (now.peak_wire_len ≤ 1024);
+  loop-i-measure = λ now. length now.param_kinds - now.i;
+}
+
+abbrev pub h1_forwarded_xff_trusted_proxy_peel_fsm_loop {𝓁} : h1_forwarded_xff_trusted_proxy_peel_fsm_loop-given {𝓁, _}
+h1_forwarded_xff_trusted_proxy_peel_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.hops ≤ now.max_hops) × (now.peak_exts ≤ 8);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_w3c_trace_context_and_baggage_fsm_loop {𝓁} : h1_w3c_trace_context_and_baggage_fsm_loop-given {𝓁, _}
+h1_w3c_trace_context_and_baggage_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.ts_members ≤ 32) × (now.bag_members ≤ now.max_baggage);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_server_timing_and_tao_policy_fsm_loop {𝓁} : h1_server_timing_and_tao_policy_fsm_loop-given {𝓁, _}
+h1_server_timing_and_tao_policy_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.metrics ≤ now.max_metrics) × (now.peak_dur ≤ now.max_dur_cap);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_keepalive_pipelining_and_head_framing_fsm_loop {𝓁} : h1_keepalive_pipelining_and_head_framing_fsm_loop-given {𝓁, _}
+h1_keepalive_pipelining_and_head_framing_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.peak_pipe ≤ now.max_pipe) × (now.total_reqs ≤ now.max_reqs);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_expect_100_continue_and_1xx_interim_fsm_loop {𝓁} : h1_expect_100_continue_and_1xx_interim_fsm_loop-given {𝓁, _}
+h1_expect_100_continue_and_1xx_interim_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.interim_1xx_cnt ≤ now.max_1xx) × (now.body_tx ≤ now.max_body);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_upgrade_101_switching_protocols_fsm_loop {𝓁} : h1_upgrade_101_switching_protocols_fsm_loop-given {𝓁, _}
+h1_upgrade_101_switching_protocols_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.offers_cnt ≤ now.max_offers) × (now.tunnel_total ≤ now.max_tunnel_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_content_negotiation_vary_and_etag_precond_fsm_loop {𝓁} : h1_content_negotiation_vary_and_etag_precond_fsm_loop-given {𝓁, _}
+h1_content_negotiation_vary_and_etag_precond_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.vary_cnt ≤ now.max_vary) × (now.etags_checked ≤ now.max_etags);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_cors_preflight_and_fetch_metadata_policy_fsm_loop {𝓁} : h1_cors_preflight_and_fetch_metadata_policy_fsm_loop-given {𝓁, _}
+h1_cors_preflight_and_fetch_metadata_policy_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.allowed_headers_cnt ≤ now.max_hdrs) × (now.max_age ≤ now.max_age_cap);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_cache_control_age_stale_revalidation_fsm_loop {𝓁} : h1_cache_control_age_stale_revalidation_fsm_loop-given {𝓁, _}
+h1_cache_control_age_stale_revalidation_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.peak_entries ≤ now.max_entries) × (now.cur_ttl ≤ now.max_ttl);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_full_request_wire_framing_and_host_te_cl_fsm_loop {𝓁} : h1_full_request_wire_framing_and_host_te_cl_fsm_loop-given {𝓁, _}
+h1_full_request_wire_framing_and_host_te_cl_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.peak_hdr_cnt ≤ now.max_hdrs) × (now.peak_wire_bytes ≤ now.max_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_full_response_status_framing_and_cookies_fsm_loop {𝓁} : h1_full_response_status_framing_and_cookies_fsm_loop-given {𝓁, _}
+h1_full_response_status_framing_and_cookies_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.peak_hdr_cnt ≤ now.max_hdrs) × (now.peak_wire_bytes ≤ now.max_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_reverse_proxy_hop_strip_and_pool_recycle_fsm_loop {𝓁} : h1_reverse_proxy_hop_strip_and_pool_recycle_fsm_loop-given {𝓁, _}
+h1_reverse_proxy_hop_strip_and_pool_recycle_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.hops_seen ≤ now.max_hops) × (now.peak_pool ≤ now.max_pool);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_redirect_chain_method_rewrite_and_cred_strip_fsm_loop {𝓁} : h1_redirect_chain_method_rewrite_and_cred_strip_fsm_loop-given {𝓁, _}
+h1_redirect_chain_method_rewrite_and_cred_strip_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.statuses.now) × (now.i ≤ now.n) × (now.hops ≤ now.max_redirects);
+  loop-i-measure = λ now. length now.statuses - now.i;
+}
+
+abbrev pub h1_retry_after_backoff_and_idempotency_budget_fsm_loop {𝓁} : h1_retry_after_backoff_and_idempotency_budget_fsm_loop-given {𝓁, _}
+h1_retry_after_backoff_and_idempotency_budget_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.statuses.now) × (now.i ≤ now.n) × (now.retries ≤ now.max_retries) × (now.total_wait ≤ now.max_wait_secs);
+  loop-i-measure = λ now. length now.statuses - now.i;
+}
+
+abbrev pub h1_range_if_range_and_206_416_eval_fsm_loop {𝓁} : h1_range_if_range_and_206_416_eval_fsm_loop-given {𝓁, _}
+h1_range_if_range_and_206_416_eval_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.starts.now) × (now.i ≤ now.n) × (now.accepted ≤ now.max_ranges) × (now.total_bytes ≤ now.entity_len);
+  loop-i-measure = λ now. length now.starts - now.i;
+}
+
+abbrev pub h1_media_type_params_and_nosniff_policy_fsm_loop {𝓁} : h1_media_type_params_and_nosniff_policy_fsm_loop-given {𝓁, _}
+h1_media_type_params_and_nosniff_policy_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.params_cnt ≤ now.max_params) × (now.total_bytes ≤ now.max_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_rfc8288_link_header_preload_and_rel_fsm_loop {𝓁} : h1_rfc8288_link_header_preload_and_rel_fsm_loop-given {𝓁, _}
+h1_rfc8288_link_header_preload_and_rel_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.links_cnt ≤ now.max_links) × (now.total_bytes ≤ now.max_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+

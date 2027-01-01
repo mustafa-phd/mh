@@ -118,3 +118,34 @@ smug_te_tokens_bounded_spec toks cap = leb toks cap
 
 abbrev pub smug_allowlist_entries_bounded_spec : ℕ → ℕ → Bool
 smug_allowlist_entries_bounded_spec cnt max_cnt = leb cnt max_cnt
+
+abbrev pub smug_cl_te_conflict_free_spec : ℕ → Bool
+smug_cl_te_conflict_free_spec conflicts = eqb conflicts 0
+
+abbrev pub smug_header_count_within_cap_spec : ℕ → ℕ → Bool
+smug_header_count_within_cap_spec cnt cap = leb cnt cap
+
+abbrev pub smug_obs_fold_rejected_spec : ℕ → Bool
+smug_obs_fold_rejected_spec folds = eqb folds 0
+
+abbrev pub smug_bare_cr_lf_absent_spec : ℕ → Bool
+smug_bare_cr_lf_absent_spec bad = eqb bad 0
+
+abbrev pub smug_hop_by_hop_stripped_bounded_spec : ℕ → ℕ → Bool
+smug_hop_by_hop_stripped_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub smug_authority_host_reconciled_spec : ℕ → Bool
+smug_authority_host_reconciled_spec mismatches = eqb mismatches 0
+
+abbrev pub smug_h2_conn_hdr_rejected_spec : ℕ → Bool
+smug_h2_conn_hdr_rejected_spec bad = eqb bad 0
+
+abbrev pub smug_request_line_len_bounded_spec : ℕ → ℕ → Bool
+smug_request_line_len_bounded_spec len cap = leb len cap
+
+abbrev pub smug_chunk_ext_count_bounded_spec : ℕ → ℕ → Bool
+smug_chunk_ext_count_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub smug_fused_scan_bytes_bounded_spec : ℕ → ℕ → Bool
+smug_fused_scan_bytes_bounded_spec bytes cap = leb bytes cap
+

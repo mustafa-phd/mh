@@ -5153,3 +5153,134 @@ fn diff_wave117_chunked_http1_http2_stateful_vs_marbhttp() {
     assert_eq!(rt_simd::simd_crlf_line_offsets_scan_loop(lines_ok, 16), Some((2, lines_ok.len())));
     assert_eq!(rt_simd::simd_crlf_line_offsets_scan_loop(b"Host: a\n\r\n", 16), None);
 }
+
+#[test]
+fn diff_wave124_h1_h2_h3_quic_body_header_secure_stage2_vs_marbhttp() {
+    use marbhttp_body_secure::{SecureBodyConfig, SecureChunkedDecoder, Step};
+    use marbhttp_h2::frame::{decode_frames_batch, encode_frame, Frame};
+    use marbhttp_h3::conn::H3Config;
+    use marbhttp_h3::decode_varint;
+    use marbhttp_header_secure::client_cert::encode_client_cert_chain;
+    use marbhttp_header_secure::cond::parse_cache_control;
+    use marbhttp_header_secure::link::parse_link_each;
+    use marbhttp_header_secure::server_timing::parse_server_timing;
+    use marbhttp_header_secure::{ExtensiblePriority, SliceSink};
+    use rattle::anti_smuggling_contracts as rt_smug;
+    use rattle::body_decompression_contracts as rt_dec;
+    use rattle::chunked_body_contracts as rt_ch;
+    use rattle::cookie_binary_http_arena_contracts as rt_cba;
+    use rattle::digest_timeout_streaming_contracts as rt_dts;
+    use rattle::h3_transport_quic_contracts as rt_h3t;
+    use rattle::header_contracts as rt_hdr;
+    use rattle::header_secure_auth_sig_contracts as rt_auth;
+    use rattle::http1_framing_contracts as rt_h1;
+    use rattle::http2_contracts as rt_h2;
+    use rattle::http3_quic_contracts as rt_h3q;
+    use rattle::uri_range_contracts as rt_uri;
+    use rattle::web_security_cache_contracts as rt_wsc;
+
+    // 1. Anti-smuggling TE list FSM vs live HTTP/1.1 secure parser.
+    assert!(rt_smug::smug_te_list_and_trailer_allowlist_fsm_loop(b"chunked", 8).is_some());
+    assert!(rt_smug::smug_te_list_and_trailer_allowlist_fsm_loop(b"gzip, chunked", 8).is_some());
+    assert_eq!(rt_smug::smug_te_list_and_trailer_allowlist_fsm_loop(b"chunked, chunked", 8), None);
+    let mut req = Request::default();
+    assert!(parse_request_secure_default(b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n", &mut req).is_ok());
+    assert!(parse_request_secure_default(b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, chunked\r\n\r\n", &mut req).is_err());
+
+    // 2. H1 partial-content byte-range coalescing FSM.
+    assert_eq!(rt_h1::h1_partial_content_byteranges_coalesce_fsm_loop(&[0, 100], &[99, 199], 500, 8), Some((1, 200, 1)));
+    assert_eq!(rt_h1::h1_partial_content_byteranges_coalesce_fsm_loop(&[200], &[100], 500, 8), None);
+
+    // 3. H2 SETTINGS negotiation & header-list-size FSM vs live marbhttp-h2 frame codec.
+    let settings_payload = [0x00, 0x05, 0x00, 0x00, 0x80, 0x00, 0x00, 0x01, 0x00, 0x00, 0x20, 0x00];
+    let mut h2_wire = Vec::new();
+    encode_frame(&Frame::Settings { ack: false, payload: &settings_payload }, &mut h2_wire).expect("encode H2 settings");
+    let mut decoded_cnt = 0usize;
+    assert_eq!(
+        decode_frames_batch(&h2_wire, 16_384, |_| {
+            decoded_cnt += 1;
+            Ok(())
+        }),
+        Ok((1, h2_wire.len()))
+    );
+    assert_eq!(decoded_cnt, 1);
+    assert_eq!(rt_h2::h2_settings_ack_and_frame_size_negotiation_fsm_loop(&[0x05, 0x01], &[32_768, 8192]), Some((32_768, 8192, 2)));
+    assert_eq!(rt_h2::h2_settings_ack_and_frame_size_negotiation_fsm_loop(&[0x05], &[1024]), None);
+    assert!(rt_h2::h2_header_list_size_and_cookie_coalesce_fsm_loop(&[6, 6], &[5, 7], &[1, 1], 1024).is_some());
+    assert_eq!(rt_h2::h2_header_list_size_and_cookie_coalesce_fsm_loop(&[64], &[64], &[0], 64), None);
+
+    // 4. H3/QUIC transport params & stream offset FSM vs live marbhttp-h3.
+    let _h3_cfg = H3Config::default();
+    assert_eq!(decode_varint(&[0x40, 0x25]), Ok((37, 2)));
+    assert!(rt_h3q::h3q_quic_transport_params_negotiation_fsm_loop(&[0x03, 0x04], &[1452, 65_536], 16).is_some());
+    assert_eq!(rt_h3q::h3q_quic_transport_params_negotiation_fsm_loop(&[0x03], &[1000], 16), None);
+    assert_eq!(rt_h3t::h3t_quic_varint_and_stream_offset_fsm_loop(&[0, 10], &[10, 5], &[0, 1], 1024), Some((15, 15, 0)));
+    assert_eq!(rt_h3t::h3t_quic_varint_and_stream_offset_fsm_loop(&[0], &[2048], &[0], 1024), None);
+
+    // 5. Secure chunked streaming FSM & decompression bomb ratio FSM vs live marbhttp-body-secure.
+    let chunked_ok = b"5\r\nhello\r\n0\r\nX-Check: ok\r\n\r\n";
+    let (dec_bytes, chunks, trailers) = rt_ch::chunked_secure_streaming_fsm_loop(chunked_ok, 1024, 64, 8).expect("chunked fsm ok");
+    assert_eq!((dec_bytes, chunks, trailers), (5, 1, 1));
+    assert_eq!(rt_ch::chunked_secure_streaming_fsm_loop(chunked_ok, 4, 64, 8), None);
+    let mut sdec = SecureChunkedDecoder::new(SecureBodyConfig::default());
+    let mut pos = 0usize;
+    let mut got_bytes = 0usize;
+    loop {
+        match sdec.step(&chunked_ok[pos..]).expect("secure chunked step") {
+            Step::Data { data, consumed } => {
+                got_bytes += data.len();
+                pos += consumed;
+            }
+            Step::End { .. } => break,
+            Step::Incomplete { .. } => panic!("unexpected incomplete"),
+        }
+    }
+    assert_eq!(got_bytes, dec_bytes);
+    assert!(rt_dec::decomp_bomb_ratio_and_multi_encoding_chain_fsm_loop(&[100, 100], &[400, 400], 4096, 20).is_some());
+    assert_eq!(rt_dec::decomp_bomb_ratio_and_multi_encoding_chain_fsm_loop(&[10], &[5000], 4096, 20), None);
+
+    // 6. Binary HTTP known-length FSM (RFC 9292 framing indicator 0 + 4 control-data parts + empty fields/content).
+    let bwire: &[u8] = &[0, 3, b'G', b'E', b'T', 5, b'h', b't', b't', b'p', b's', 1, b'a', 1, b'/', 0, 0, 0];
+    assert!(rt_cba::cba_bhttp_known_length_message_fsm_loop(bwire, 16).is_some());
+    assert_eq!(rt_cba::cba_bhttp_known_length_message_fsm_loop(&[9, 0, 0], 16), None);
+
+    // 7. RFC 9218 Priority, Server-Timing, Known-Header classify, CORS, Cache-Control, Link, Client-Cert.
+    let prio_wire = b"u=1, i";
+    let prio = ExtensiblePriority::parse_or_default(prio_wire);
+    assert_eq!(rt_dts::rfc9218_priority_header_dict_fsm_loop(prio_wire), Some((prio.urgency as usize, usize::from(prio.incremental))));
+    assert_eq!(rt_dts::rfc9218_priority_header_dict_fsm_loop(b"u=9"), None);
+
+    let st_wire = b"db;dur=12.5, app;dur=3.2, miss";
+    let st_entries: Vec<_> = parse_server_timing(st_wire).collect::<Result<Vec<_>, _>>().expect("parse_server_timing");
+    let (st_cnt, st_dur) = rt_dts::server_timing_metrics_list_fsm_loop(st_wire, 16).expect("server_timing fsm");
+    assert_eq!(st_cnt, st_entries.len());
+    assert_eq!(st_dur, 2);
+
+    let hdr_block = b"Host: example.com\n\nContent-Length: 5\n\nX-Custom: 1\n\n\n\n";
+    let (hc, known, consumed) = rt_hdr::hdr_rfc9110_known_header_classify_batch_loop(hdr_block, 16).expect("known header batch");
+    assert_eq!((hc, known, consumed), (3, 2, hdr_block.len()));
+
+    let _cors_policy = CorsPolicy::new(CorsAllowedOrigins::Any);
+    assert_eq!(rt_wsc::cors_preflight_request_audit_loop(b"x-token, content-type", true, 16), Some((2, 0)));
+    assert_eq!(rt_wsc::cors_preflight_request_audit_loop(b"*", true, 16), None);
+
+    let cc_wire = b"public, max-age=300";
+    let cc = parse_cache_control(cc_wire).expect("parse_cache_control");
+    assert_eq!(cc.max_age, Some(300));
+    let (cc_dirs, cc_ma, _) = rt_wsc::wsc_cache_control_and_cdn_policy_fsm_loop(cc_wire, 16).expect("cache_control fsm");
+    assert_eq!((cc_dirs, cc_ma), (2, 300));
+
+    let link_wire = b"</next>; rel=\"next\", </prev>; rel=\"prev\"";
+    let mut live_links = 0usize;
+    parse_link_each(link_wire, |_| live_links += 1).expect("parse_link_each");
+    let (rt_links, rt_params, _) = rt_uri::uri_rfc8288_link_header_list_fsm_loop(link_wire, 16).expect("link fsm");
+    assert_eq!(rt_links, live_links);
+    assert_eq!(rt_params, 2);
+
+    let mut cert_buf = [0u8; 64];
+    let mut cert_sink = SliceSink::new(&mut cert_buf);
+    encode_client_cert_chain(&[&[1u8, 2, 3][..], &[4u8, 5, 6][..]], &mut cert_sink).expect("encode_client_cert_chain");
+    let (rt_certs, _) = rt_auth::auth_client_cert_chain_sfv_fsm_loop(cert_sink.as_slice(), 8).expect("client_cert fsm");
+    assert_eq!(rt_certs, 2);
+    assert_eq!(rt_auth::auth_client_cert_chain_sfv_fsm_loop(b"not-a-sfv-byte-seq", 8), None);
+}

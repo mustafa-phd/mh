@@ -35,7 +35,15 @@ int main(int argc, char **argv) {
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
-        if (arg == "--server-threads" && i + 1 < argc) {
+        if (arg == "-h" || arg == "--help") {
+            std::printf(
+                "Usage: e2e_server [--port <PORT>] [--server-threads <N>] [--h2] [-h|--help]\n"
+                "  --port <PORT>            TCP port to bind (default: 0, ephemeral)\n"
+                "  --server-threads <N>     Number of SO_REUSEPORT worker threads (1..=64, default: 1)\n"
+                "  --h2                     Reject plaintext h2c with exit code 3\n"
+                "  -h, --help               Show this help message and exit 0\n");
+            return 0;
+        } else if (arg == "--server-threads" && i + 1 < argc) {
             server_threads = parse_positive_int(argv[++i], "--server-threads");
         } else if (arg.rfind("--server-threads=", 0) == 0) {
             server_threads = parse_positive_int(arg.c_str() + 17, "--server-threads");

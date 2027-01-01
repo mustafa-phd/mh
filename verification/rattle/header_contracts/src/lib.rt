@@ -1170,3 +1170,456 @@ pub fn hdr_hop_by_hop_connection_strip_fsm_loop(
     let _diag = (conn_hdrs, keep_alive_hdrs, proxy_conn_hdrs, te_hdrs, trailer_hdrs, upgrade_hdrs, custom_conn_stripped, end_to_end_hdrs, via_hdrs, forwarded_hdrs);
     Some((kept, stripped, sensitive_kept))
 }
+
+/// Models RFC 9110 `Accept-Encoding` q-value negotiation (`0..=1000`), `ContentCoding` preference ranking
+/// (`zstd`/`br`/`gzip`/`deflate`/`identity`), and wildcard fallback (`marbhttp-header/src/media.rs::ContentCoding`,
+/// `marbhttp-header/src/media.rs::accepts_identity`, `marbhttp-header/src/media.rs::parse_qvalue`).
+#[total]
+pub fn hdr_accept_encoding_qvalue_negotiate_fsm_loop(codings: &[u8], qvals: &[usize], max_codings: usize) -> Option<(usize, usize, usize)>
+    requires { length codings.now ≡ length qvals.now }
+    requires { max_codings ≥ 2 }
+    ensures { (cnt : ℕ) → (best_q : ℕ) → (v2 : ℕ) → result ≡ Some (cnt, best_q, v2) → specs.hdr_accept_codings_bounded_spec cnt max_codings ≡ true }
+    ensures { (cnt : ℕ) → (best_q : ℕ) → (v2 : ℕ) → result ≡ Some (cnt, best_q, v2) → specs.hdr_media_qvalue_range_spec best_q ≡ true }
+{
+    let n = codings.len();
+    let mut i: usize = 0;
+    let mut cnt: usize = 0;
+    let mut q_gzip: usize = 0;
+    let mut q_br: usize = 0;
+    let mut q_zstd: usize = 0;
+    let mut q_deflate: usize = 0;
+    let mut q_identity: usize = 1000;
+    let mut q_star: usize = 0;
+    let mut has_star = false;
+    let mut identity_explicit = false;
+    let mut best_q: usize = 0;
+    let mut best_coding: usize = 0;
+    let mut rejected_zero_q: usize = 0;
+    let mut dup_codings: usize = 0;
+    while i < n {
+        let c = codings[i];
+        let q = qvals[i];
+        if q > 1000 || cnt >= max_codings { return None; }
+        cnt += 1;
+        if q == 0 { rejected_zero_q += 1; }
+        if c == 1 {
+            if q_gzip > 0 { dup_codings += 1; }
+            q_gzip = q;
+            if q > best_q { best_q = q; best_coding = 1; }
+        } else if c == 2 {
+            if q_deflate > 0 { dup_codings += 1; }
+            q_deflate = q;
+            if q > best_q { best_q = q; best_coding = 2; }
+        } else if c == 3 {
+            if q_br > 0 { dup_codings += 1; }
+            q_br = q;
+            if q > best_q { best_q = q; best_coding = 3; }
+        } else if c == 4 {
+            if q_zstd > 0 { dup_codings += 1; }
+            q_zstd = q;
+            if q > best_q { best_q = q; best_coding = 4; }
+        } else if c == 5 {
+            identity_explicit = true;
+            q_identity = q;
+            if q > best_q { best_q = q; best_coding = 5; }
+        } else if c == 6 {
+            has_star = true;
+            q_star = q;
+            if !identity_explicit && q == 0 { q_identity = 0; }
+            if q > best_q { best_q = q; best_coding = 6; }
+        } else { return None; }
+        i += 1;
+    }
+    if best_q == 0 && q_identity > 0 { best_q = q_identity; best_coding = 5; }
+    let _diag = (q_gzip, q_br, q_zstd, q_deflate, q_identity, q_star, has_star, identity_explicit, rejected_zero_q, dup_codings);
+    Some((cnt, best_q, best_coding))
+}
+
+/// Models `HeaderMap` open-addressing known-header slot table (`KNOWN_LAZY_THRESHOLD`, `SLOT_NONE`,
+/// `known_id`, `is_head`, `next_same`) insertion, lookup, overwrite, and removal
+/// (`marbhttp-header-secure/src/header_map.rs::KNOWN_LAZY_THRESHOLD`, `marbhttp-header-secure/src/header_map.rs::SLOT_NONE`,
+/// `marbhttp-header-secure/src/header_map.rs::is_head`, `marbhttp-header-secure/src/header_map.rs::known_id`,
+/// `marbhttp-header-secure/src/header_map.rs::next_same`).
+#[total]
+pub fn hdr_header_map_known_slot_chain_fsm_loop(ops: &[u8], kids: &[usize], lens: &[usize], max_slots: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length kids.now }
+    requires { length ops.now ≡ length lens.now }
+    requires { max_slots ≥ 8 }
+    requires { max_slots ≤ 256 }
+    ensures { (used : ℕ) → (peak_idx : ℕ) → (v2 : ℕ) → result ≡ Some (used, peak_idx, v2) → specs.hdr_map_entries_bounded_spec used max_slots ≡ true }
+    ensures { (used : ℕ) → (peak_idx : ℕ) → (v2 : ℕ) → result ≡ Some (used, peak_idx, v2) → specs.hdr_known_slot_index_valid_spec peak_idx max_slots ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut used: usize = 0;
+    let mut peak_idx: usize = 0;
+    let mut heads: usize = 0;
+    let mut chain_nodes: usize = 0;
+    let mut custom_hdrs: usize = 0;
+    let mut known_hdrs: usize = 0;
+    let mut overwrites: usize = 0;
+    let mut removals: usize = 0;
+    let mut lazy_index_built = false;
+    let mut total_val_bytes: usize = 0;
+    let mut probe_steps: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let kid = kids[i];
+        let vlen = lens[i];
+        if op == 0 {
+            if used >= max_slots || vlen > 8192 { return None; }
+            used += 1;
+            if used > peak_idx { peak_idx = used; }
+            heads += 1;
+            if kid < 64 { known_hdrs += 1; } else { custom_hdrs += 1; }
+            total_val_bytes += vlen;
+            if used >= 12 { lazy_index_built = true; }
+        } else if op == 1 {
+            if used >= max_slots || heads == 0 || vlen > 8192 { return None; }
+            used += 1;
+            if used > peak_idx { peak_idx = used; }
+            chain_nodes += 1;
+            if kid < 64 { known_hdrs += 1; } else { custom_hdrs += 1; }
+            total_val_bytes += vlen;
+            probe_steps += 1;
+        } else if op == 2 {
+            if used == 0 || vlen > 8192 { return None; }
+            overwrites += 1;
+            total_val_bytes += vlen;
+            probe_steps += 1;
+        } else if op == 3 {
+            if used == 0 { return None; }
+            used -= 1;
+            removals += 1;
+            if chain_nodes > 0 { chain_nodes -= 1; }
+            else if heads > 0 { heads -= 1; }
+        } else if op == 4 {
+            if used > 0 { probe_steps += if lazy_index_built { 1 } else { used }; }
+        } else if op == 5 {
+            used = 0;
+            heads = 0;
+            chain_nodes = 0;
+            known_hdrs = 0;
+            custom_hdrs = 0;
+            lazy_index_built = false;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (heads, chain_nodes, custom_hdrs, known_hdrs, overwrites, removals, lazy_index_built, total_val_bytes);
+    Some((used, peak_idx, probe_steps))
+}
+
+/// Models SIMD/scalar HTTP/1.1 header span table & status-line reason-phrase scanner
+/// (`marbhttp-header/src/span.rs::MAX_HEADERS`, `marbhttp-header/src/span.rs::match_header_span`,
+/// `marbhttp-header/src/span.rs::status_code`, `marbhttp-header/src/simd.rs::scan_reason_fast_sse2`).
+#[total]
+pub fn hdr_span_table_and_status_reason_scan_fsm_loop(ops: &[u8], vals: &[usize], max_hdrs: usize, max_reason: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length vals.now }
+    requires { max_hdrs ≥ 1 }
+    requires { max_reason ≥ 16 }
+    ensures { (cnt : ℕ) → (code : ℕ) → (rlen : ℕ) → result ≡ Some (cnt, code, rlen) → specs.hdr_span_table_count_bounded_spec cnt max_hdrs ≡ true }
+    ensures { (cnt : ℕ) → (code : ℕ) → (rlen : ℕ) → result ≡ Some (cnt, code, rlen) → specs.hdr_status_code_valid_range_spec code ≡ true }
+    ensures { (cnt : ℕ) → (code : ℕ) → (rlen : ℕ) → result ≡ Some (cnt, code, rlen) → specs.hdr_reason_phrase_len_bounded_spec rlen max_reason ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut cnt: usize = 0;
+    let mut code: usize = 200;
+    let mut reason_len: usize = 0;
+    let mut peak_reason: usize = 0;
+    let mut ver_minor: usize = 1;
+    let mut host_span_idx: usize = 0;
+    let mut has_host_span = false;
+    let mut cl_span_idx: usize = 0;
+    let mut has_cl_span = false;
+    let mut te_span_idx: usize = 0;
+    let mut has_te_span = false;
+    let mut total_span_bytes: usize = 0;
+    let mut info_1xx_cnt: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let v = vals[i];
+        if op == 0 {
+            if v < 100 || v > 599 { return None; }
+            code = v;
+            if v < 200 { info_1xx_cnt += 1; }
+        } else if op == 1 {
+            if v > max_reason { return None; }
+            reason_len = v;
+            if v > peak_reason { peak_reason = v; }
+        } else if op == 2 {
+            if v > 1 { return None; }
+            ver_minor = v;
+        } else if op == 3 {
+            if cnt >= max_hdrs || v == 0 || v > 8192 { return None; }
+            cnt += 1;
+            total_span_bytes += v;
+        } else if op == 4 {
+            if cnt >= max_hdrs || has_host_span || v == 0 { return None; }
+            has_host_span = true;
+            host_span_idx = cnt;
+            cnt += 1;
+            total_span_bytes += v;
+        } else if op == 5 {
+            if cnt >= max_hdrs || has_te_span { return None; }
+            has_cl_span = true;
+            cl_span_idx = cnt;
+            cnt += 1;
+            total_span_bytes += v;
+        } else if op == 6 {
+            if cnt >= max_hdrs || has_cl_span { return None; }
+            has_te_span = true;
+            te_span_idx = cnt;
+            cnt += 1;
+            total_span_bytes += v;
+        } else if op == 7 {
+            cnt = 0;
+            has_host_span = false;
+            has_cl_span = false;
+            has_te_span = false;
+            reason_len = 0;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (reason_len, ver_minor, host_span_idx, has_host_span, cl_span_idx, has_cl_span, te_span_idx, has_te_span, total_span_bytes, info_1xx_cnt);
+    Some((cnt, code, peak_reason))
+}
+
+/// Models `parse_heads_batch` lazy pipelined HTTP/1.1 head splitter, `path_scan_inner` request-target
+/// scanner, and ASCII lowercase folding (`marbhttp-header/src/lazy.rs::parse_heads_batch`,
+/// `marbhttp-header/src/simd.rs::path_scan_inner`, `marbhttp-header/src/simd.rs::fold_byte`,
+/// `marbhttp-header/src/simd.rs::TCHAR_A`).
+#[total]
+pub fn hdr_lazy_heads_batch_and_simd_path_fold_fsm_loop(ops: &[u8], lens: &[usize], max_heads: usize, max_path: usize, max_fold: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length lens.now }
+    requires { max_heads ≥ 1 }
+    requires { max_path ≥ 16 }
+    requires { max_fold ≥ 64 }
+    ensures { (heads : ℕ) → (peak_path : ℕ) → (folded : ℕ) → result ≡ Some (heads, peak_path, folded) → specs.hdr_batch_heads_count_bounded_spec heads max_heads ≡ true }
+    ensures { (heads : ℕ) → (peak_path : ℕ) → (folded : ℕ) → result ≡ Some (heads, peak_path, folded) → specs.hdr_path_scan_len_bounded_spec peak_path max_path ≡ true }
+    ensures { (heads : ℕ) → (peak_path : ℕ) → (folded : ℕ) → result ≡ Some (heads, peak_path, folded) → specs.hdr_simd_fold_bytes_bounded_spec folded max_fold ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut heads: usize = 0;
+    let mut peak_path: usize = 0;
+    let mut folded_bytes: usize = 0;
+    let mut cur_head_bytes: usize = 0;
+    let mut total_batch_bytes: usize = 0;
+    let mut get_reqs: usize = 0;
+    let mut post_reqs: usize = 0;
+    let mut other_reqs: usize = 0;
+    let mut query_paths: usize = 0;
+    let mut incomplete_tails: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let v = lens[i];
+        if op == 0 {
+            if heads >= max_heads || v == 0 || v > 16 { return None; }
+            if v == 3 { get_reqs += 1; } else if v == 4 { post_reqs += 1; } else { other_reqs += 1; }
+            cur_head_bytes = v + 1;
+        } else if op == 1 {
+            if v == 0 || v > max_path { return None; }
+            if v > peak_path { peak_path = v; }
+            cur_head_bytes += v + 1;
+        } else if op == 2 {
+            if v == 0 || v > max_path { return None; }
+            query_paths += 1;
+            if v > peak_path { peak_path = v; }
+            cur_head_bytes += v;
+        } else if op == 3 {
+            if v == 0 || folded_bytes + v > max_fold { return None; }
+            folded_bytes += v;
+            cur_head_bytes += v + 4;
+        } else if op == 4 {
+            if heads >= max_heads || cur_head_bytes == 0 { return None; }
+            heads += 1;
+            total_batch_bytes += cur_head_bytes + 2;
+            cur_head_bytes = 0;
+        } else if op == 5 {
+            incomplete_tails += 1;
+            cur_head_bytes = 0;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (cur_head_bytes, total_batch_bytes, get_reqs, post_reqs, other_reqs, query_paths, incomplete_tails);
+    Some((heads, peak_path, folded_bytes))
+}
+
+/// Models RFC 9110 tchar / visible-ASCII token validation and fused scalar/SIMD header name-value byte scan
+/// (`marbhttp-header/src/simd.rs::TCHAR_A`, `marbhttp-header/src/scalar.rs::pack_fused`,
+/// `marbhttp-header/src/scalar.rs::MAX_TOTAL`).
+#[total]
+pub fn hdr_tchar_token_and_fused_header_scan_fsm_loop(buf: &[u8], max_tokens: usize, max_bytes: usize) -> Option<(usize, usize, usize)>
+    requires { length buf.now ≥ 1 }
+    requires { max_tokens ≥ 1 }
+    requires { max_bytes ≥ 1 }
+    ensures { (tokens : ℕ) → (scanned : ℕ) → (v2 : ℕ) → result ≡ Some (tokens, scanned, v2) → specs.hdr_tchar_valid_count_bounded_spec tokens max_tokens ≡ true }
+    ensures { (tokens : ℕ) → (scanned : ℕ) → (v2 : ℕ) → result ≡ Some (tokens, scanned, v2) → specs.hdr_simd_fold_bytes_bounded_spec scanned max_bytes ≡ true }
+{
+    let n = buf.len();
+    let mut i: usize = 0;
+    let mut tokens: usize = 0;
+    let mut scanned: usize = 0;
+    let mut in_token = false;
+    let mut cur_tok_len: usize = 0;
+    let mut upper_folded: usize = 0;
+    let mut digits_seen: usize = 0;
+    let mut symbols_seen: usize = 0;
+    let mut separators_seen: usize = 0;
+    let mut peak_tok_len: usize = 0;
+    while i < n {
+        if scanned >= max_bytes { return None; }
+        let b = buf[i];
+        let is_lower = b >= b'a' && b <= b'z';
+        let is_upper = b >= b'A' && b <= b'Z';
+        let is_digit = b >= b'0' && b <= b'9';
+        let is_sym = b == b'-' || b == b'_' || b == b'.' || b == b'!' || b == b'#' || b == b'$' || b == b'%' || b == b'&' || b == b'\'' || b == b'*' || b == b'+' || b == b'^' || b == b'`' || b == b'|' || b == b'~';
+        if is_lower || is_upper || is_digit || is_sym {
+            if !in_token {
+                if tokens >= max_tokens { return None; }
+                tokens += 1;
+                in_token = true;
+                cur_tok_len = 1;
+            } else {
+                cur_tok_len += 1;
+            }
+            if cur_tok_len > peak_tok_len { peak_tok_len = cur_tok_len; }
+            if is_upper { upper_folded += 1; }
+            else if is_digit { digits_seen += 1; }
+            else if is_sym { symbols_seen += 1; }
+        } else if b == b',' || b == b';' || b == b' ' || b == b'\t' {
+            in_token = false;
+            cur_tok_len = 0;
+            separators_seen += 1;
+        } else {
+            return None;
+        }
+        scanned += 1;
+        i += 1;
+    }
+    let _diag = (in_token, cur_tok_len, upper_folded, digits_seen, symbols_seen, separators_seen);
+    Some((tokens, scanned, peak_tok_len))
+}
+
+/// Models RFC 9110 `Accept` / `Accept-Language` / `Content-Type` media-type & parameter list negotiation
+/// (`marbhttp-header/src/media.rs::ContentCoding`, `marbhttp-header/src/media.rs::parse_qvalue`).
+#[total]
+pub fn hdr_accept_media_type_specificity_and_params_fsm_loop(ops: &[u8], qvals: &[usize], param_cnts: &[usize], max_types: usize, max_params: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length qvals.now }
+    requires { length ops.now ≡ length param_cnts.now }
+    requires { max_types ≥ 1 }
+    requires { max_params ≥ 1 }
+    ensures { (types : ℕ) → (peak_q : ℕ) → (params : ℕ) → result ≡ Some (types, peak_q, params) → specs.hdr_accept_codings_bounded_spec types max_types ≡ true }
+    ensures { (types : ℕ) → (peak_q : ℕ) → (params : ℕ) → result ≡ Some (types, peak_q, params) → specs.hdr_media_qvalue_range_spec peak_q ≡ true }
+    ensures { (types : ℕ) → (peak_q : ℕ) → (params : ℕ) → result ≡ Some (types, peak_q, params) → specs.hdr_media_param_count_spec params max_params ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut types: usize = 0;
+    let mut peak_q: usize = 0;
+    let mut total_params: usize = 0;
+    let mut exact_matches: usize = 0;
+    let mut type_wildcards: usize = 0;
+    let mut full_wildcards: usize = 0;
+    let mut best_spec_score: usize = 0;
+    let mut charset_utf8_seen = false;
+    let mut boundary_param_seen = false;
+    while i < n {
+        let op = ops[i];
+        let q = qvals[i];
+        let p = param_cnts[i];
+        if q > 1000 { return None; }
+        if op == 0 {
+            if types >= max_types || total_params + p > max_params { return None; }
+            types += 1;
+            total_params += p;
+            exact_matches += 1;
+            if q > peak_q { peak_q = q; }
+            let sc = 3000 + q + p;
+            if sc > best_spec_score { best_spec_score = sc; }
+        } else if op == 1 {
+            if types >= max_types || total_params + p > max_params { return None; }
+            types += 1;
+            total_params += p;
+            type_wildcards += 1;
+            if q > peak_q { peak_q = q; }
+            let sc = 2000 + q + p;
+            if sc > best_spec_score { best_spec_score = sc; }
+        } else if op == 2 {
+            if types >= max_types || total_params + p > max_params { return None; }
+            types += 1;
+            total_params += p;
+            full_wildcards += 1;
+            if q > peak_q { peak_q = q; }
+            let sc = 1000 + q + p;
+            if sc > best_spec_score { best_spec_score = sc; }
+        } else if op == 3 {
+            if total_params >= max_params { return None; }
+            total_params += 1;
+            if p == 1 { charset_utf8_seen = true; }
+            else if p == 2 { boundary_param_seen = true; }
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (exact_matches, type_wildcards, full_wildcards, best_spec_score, charset_utf8_seen, boundary_param_seen);
+    Some((types, peak_q, total_params))
+}
+
+/// Models RFC 9110 `Link`, `Allow`, `Vary`, and `Cache-Control` comma-separated header list folding
+/// and OWS trimming (`marbhttp-header/src/cache.rs::MAX_VARY_FIELDS`, `marbhttp-header/src/span.rs::MAX_HEADERS`).
+#[total]
+pub fn hdr_comma_list_folding_and_link_rel_fsm_loop(ops: &[u8], lens: &[usize], max_items: usize, max_bytes: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length lens.now }
+    requires { max_items ≥ 1 }
+    requires { max_bytes ≥ 64 }
+    ensures { (items : ℕ) → (total_bytes : ℕ) → (v2 : ℕ) → result ≡ Some (items, total_bytes, v2) → specs.hdr_map_entries_bounded_spec items max_items ≡ true }
+    ensures { (items : ℕ) → (total_bytes : ℕ) → (v2 : ℕ) → result ≡ Some (items, total_bytes, v2) → specs.hdr_simd_fold_bytes_bounded_spec total_bytes max_bytes ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut items: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut link_preload: usize = 0;
+    let mut link_canonical: usize = 0;
+    let mut link_other: usize = 0;
+    let mut empty_elements_skipped: usize = 0;
+    let mut allow_methods: usize = 0;
+    let mut vary_fields: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let l = lens[i];
+        if op == 0 {
+            empty_elements_skipped += 1;
+        } else if op == 1 {
+            if items >= max_items || l == 0 || total_bytes + l > max_bytes { return None; }
+            items += 1;
+            total_bytes += l;
+            link_preload += 1;
+        } else if op == 2 {
+            if items >= max_items || l == 0 || total_bytes + l > max_bytes { return None; }
+            items += 1;
+            total_bytes += l;
+            link_canonical += 1;
+        } else if op == 3 {
+            if items >= max_items || l == 0 || total_bytes + l > max_bytes { return None; }
+            items += 1;
+            total_bytes += l;
+            link_other += 1;
+        } else if op == 4 {
+            if items >= max_items || l == 0 || total_bytes + l > max_bytes { return None; }
+            items += 1;
+            total_bytes += l;
+            allow_methods += 1;
+        } else if op == 5 {
+            if items >= max_items || vary_fields >= 32 || l == 0 || total_bytes + l > max_bytes { return None; }
+            items += 1;
+            vary_fields += 1;
+            total_bytes += l;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (link_preload, link_canonical, link_other, empty_elements_skipped, allow_methods, vary_fields);
+    Some((items, total_bytes, link_preload + link_canonical))
+}
+

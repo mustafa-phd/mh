@@ -124,8 +124,12 @@ run_uwebsockets_e2e() {
             return 0
         fi
         mkdir -p "$(dirname "${uws_bin}")"
+        local arch_flags=()
+        if "${cxx}" -march=native -x c++ -fsyntax-only - </dev/null >/dev/null 2>&1; then
+            arch_flags=(-march=native)
+        fi
         local build_err=""
-        if ! build_err="$("${cxx}" -std=c++20 -O3 -march=native -DUWS_NO_ZLIB \
+        if ! build_err="$("${cxx}" -std=c++20 -O3 "${arch_flags[@]}" -DUWS_NO_ZLIB \
             -I"${uws_src}/src" -I"${uws_src}/uSockets/src" \
             "${SCRIPT_DIR}/uWebSockets/e2e_server.cpp" "${usockets_lib}" -lz -lpthread \
             -o "${uws_bin}" 2>&1)"; then
@@ -134,56 +138,69 @@ run_uwebsockets_e2e() {
         fi
     fi
 
-    local ready_file
-    ready_file="$(mktemp "${TMPDIR:-/tmp}/uws_ready.XXXXXX")"
-    local uws_srv_args=()
-    [[ -n "${server_threads}" ]] && uws_srv_args+=(--server-threads "${server_threads}")
-    "${uws_bin}" "${uws_srv_args[@]}" > "${ready_file}" &
-    local srv_pid=$!
-    local ready_line=""
-    local ready_timeout_ms="${UWS_READY_TIMEOUT_MS:-10000}"
-    local elapsed_ms=0
-    while (( elapsed_ms < ready_timeout_ms )); do
-        if [[ -s "${ready_file}" ]]; then
-            IFS= read -r ready_line < "${ready_file}" || true
-            if [[ -n "${ready_line}" ]]; then
+    (
+        local ready_file=""
+        local srv_pid=""
+        cleanup_uws_subshell() {
+            if [[ -n "${srv_pid}" ]]; then
+                cleanup_server_pid "${srv_pid}"
+                srv_pid=""
+            fi
+            if [[ -n "${ready_file}" ]]; then
+                rm -f "${ready_file}"
+                ready_file=""
+            fi
+        }
+        trap cleanup_uws_subshell EXIT INT TERM
+
+        ready_file="$(mktemp "${TMPDIR:-/tmp}/uws_ready.XXXXXX")"
+        local uws_srv_args=()
+        [[ -n "${server_threads}" ]] && uws_srv_args+=(--server-threads "${server_threads}")
+        "${uws_bin}" "${uws_srv_args[@]}" > "${ready_file}" &
+        srv_pid=$!
+        local ready_line=""
+        local ready_timeout_ms="${UWS_READY_TIMEOUT_MS:-10000}"
+        local elapsed_ms=0
+        while (( elapsed_ms < ready_timeout_ms )); do
+            if [[ -s "${ready_file}" ]]; then
+                IFS= read -r ready_line < "${ready_file}" || true
+                if [[ -n "${ready_line}" ]]; then
+                    break
+                fi
+            fi
+            if ! kill -0 "${srv_pid}" 2>/dev/null; then
                 break
             fi
+            sleep 0.05
+            elapsed_ms=$((elapsed_ms + 50))
+        done
+        rm -f "${ready_file}"
+        ready_file=""
+
+        if [[ -z "${ready_line}" ]]; then
+            echo "[SKIP] uWebSockets live E2E server timed out waiting for READY line" >&2
+            exit 0
         fi
-        if ! kill -0 "${srv_pid}" 2>/dev/null; then
-            break
+
+        local addr="${ready_line#READY }"
+        if [[ "${addr}" == "${ready_line}" || -z "${addr}" ]]; then
+            echo "[SKIP] uWebSockets live E2E server emitted invalid READY line: '${ready_line}'" >&2
+            exit 0
         fi
-        sleep 0.05
-        elapsed_ms=$((elapsed_ms + 50))
-    done
-    rm -f "${ready_file}"
 
-    if [[ -z "${ready_line}" ]]; then
-        cleanup_server_pid "${srv_pid}"
-        echo "[SKIP] uWebSockets live E2E server timed out waiting for READY line" >&2
-        return 0
-    fi
+        local client_args=(--bench-addr "${addr}" --stack-name uwebsockets --server-pid "${srv_pid}" --iters "${iters}" --concurrency "${concurrency}")
+        [[ -n "${warmup}" ]] && client_args+=(--warmup "${warmup}")
+        [[ -n "${target_rps}" ]] && client_args+=(--target-rps "${target_rps}")
+        [[ -n "${json_flag}" ]] && client_args+=("${json_flag}")
 
-    local addr="${ready_line#READY }"
-    if [[ "${addr}" == "${ready_line}" || -z "${addr}" ]]; then
-        cleanup_server_pid "${srv_pid}"
-        echo "[SKIP] uWebSockets live E2E server emitted invalid READY line: '${ready_line}'" >&2
-        return 0
-    fi
-
-    local client_args=(--bench-addr "${addr}" --stack-name uwebsockets --server-pid "${srv_pid}" --iters "${iters}" --concurrency "${concurrency}")
-    [[ -n "${warmup}" ]] && client_args+=(--warmup "${warmup}")
-    [[ -n "${target_rps}" ]] && client_args+=(--target-rps "${target_rps}")
-    [[ -n "${json_flag}" ]] && client_args+=("${json_flag}")
-
-    local rc=0
-    if [[ -n "${E2E_SERVERS_BIN:-}" && -x "${E2E_SERVERS_BIN}" ]]; then
-        "${E2E_SERVERS_BIN}" "${client_args[@]}" || rc=$?
-    else
-        (cd "${E2E_EXT_DIR}" && RUSTFLAGS="${rustflags}" cargo run --release -- "${client_args[@]}") || rc=$?
-    fi
-    cleanup_server_pid "${srv_pid}"
-    return "${rc}"
+        local rc=0
+        if [[ -n "${E2E_SERVERS_BIN:-}" && -x "${E2E_SERVERS_BIN}" ]]; then
+            "${E2E_SERVERS_BIN}" "${client_args[@]}" || rc=$?
+        else
+            (cd "${E2E_EXT_DIR}" && RUSTFLAGS="${rustflags}" cargo run --release -- "${client_args[@]}") || rc=$?
+        fi
+        exit "${rc}"
+    )
 }
 
 run_quiche_e2e() {
@@ -374,57 +391,55 @@ run_e2e_main() {
         return 0
     fi
 
-    local json_tmp_dir
-    json_tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/run_e2e_json.XXXXXX")"
-    local json_parts=()
-    local rc=0
+    (
+        local json_tmp_dir
+        json_tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/run_e2e_json.XXXXXX")"
+        trap 'rm -rf "${json_tmp_dir}"' EXIT INT TERM
+        local json_parts=()
+        local rc=0
 
-    local mh_out="${json_tmp_dir}/01_e2e_bench.json"
-    (cd "${REPO_ROOT}" && RUSTFLAGS="${rustflags}" cargo run --release -p bench --features h3-quic --bin e2e_bench -- "${mh_args[@]}") > "${mh_out}" || rc=$?
-    if [[ "${rc}" -ne 0 ]]; then
-        rm -rf "${json_tmp_dir}"
-        return "${rc}"
-    fi
-    json_parts+=("${mh_out}")
-
-    if [[ -n "${features}" ]]; then
-        local ext_args=(--iters "${ext_iters}" --concurrency "${ext_concurrency}")
-        [[ "${warmup_set}" == "1" ]] && ext_args+=(--warmup "${warmup}")
-        [[ -n "${h2_in_flight}" ]] && ext_args+=(--h2-in-flight "${h2_in_flight}")
-        [[ -n "${server_threads}" ]] && ext_args+=(--server-threads "${server_threads}")
-        [[ -n "${protocol}" ]] && ext_args+=(--protocol "${protocol}")
-        [[ -n "${target_rps}" ]] && ext_args+=(--target-rps "${target_rps}")
-        ext_args+=("${json_flag}")
-        local ext_out="${json_tmp_dir}/02_e2e_servers.json"
-        (cd "${E2E_EXT_DIR}" && RUSTFLAGS="${rustflags}" cargo run --release --features "${features}" -- "${ext_args[@]}") > "${ext_out}" || rc=$?
+        local mh_out="${json_tmp_dir}/01_e2e_bench.json"
+        (cd "${REPO_ROOT}" && RUSTFLAGS="${rustflags}" cargo run --release -p bench --features h3-quic --bin e2e_bench -- "${mh_args[@]}") > "${mh_out}" || rc=$?
         if [[ "${rc}" -ne 0 ]]; then
-            rm -rf "${json_tmp_dir}"
-            return "${rc}"
+            exit "${rc}"
         fi
-        json_parts+=("${ext_out}")
-    fi
+        json_parts+=("${mh_out}")
 
-    if [[ "${run_uws}" -eq 1 ]]; then
-        local uws_out="${json_tmp_dir}/03_uwebsockets.json"
-        run_uwebsockets_e2e "${ext_iters}" "${warmup}" "${ext_concurrency}" "${target_rps}" "${json_flag}" "${offline}" "${rustflags}" "${server_threads}" > "${uws_out}" || rc=$?
-        if [[ "${rc}" -ne 0 ]]; then
-            rm -rf "${json_tmp_dir}"
-            return "${rc}"
+        if [[ -n "${features}" ]]; then
+            local ext_args=(--iters "${ext_iters}" --concurrency "${ext_concurrency}")
+            [[ "${warmup_set}" == "1" ]] && ext_args+=(--warmup "${warmup}")
+            [[ -n "${h2_in_flight}" ]] && ext_args+=(--h2-in-flight "${h2_in_flight}")
+            [[ -n "${server_threads}" ]] && ext_args+=(--server-threads "${server_threads}")
+            [[ -n "${protocol}" ]] && ext_args+=(--protocol "${protocol}")
+            [[ -n "${target_rps}" ]] && ext_args+=(--target-rps "${target_rps}")
+            ext_args+=("${json_flag}")
+            local ext_out="${json_tmp_dir}/02_e2e_servers.json"
+            (cd "${E2E_EXT_DIR}" && RUSTFLAGS="${rustflags}" cargo run --release --features "${features}" -- "${ext_args[@]}") > "${ext_out}" || rc=$?
+            if [[ "${rc}" -ne 0 ]]; then
+                exit "${rc}"
+            fi
+            json_parts+=("${ext_out}")
         fi
-        json_parts+=("${uws_out}")
-    fi
 
-    if [[ "${run_quiche}" -eq 1 ]]; then
-        local quiche_out="${json_tmp_dir}/04_quiche.json"
-        run_quiche_e2e "${ext_iters}" "${warmup}" "${ext_concurrency}" "${target_rps}" "${json_flag}" "${offline}" "${rustflags}" > "${quiche_out}" || rc=$?
-        if [[ "${rc}" -ne 0 ]]; then
-            rm -rf "${json_tmp_dir}"
-            return "${rc}"
+        if [[ "${run_uws}" -eq 1 ]]; then
+            local uws_out="${json_tmp_dir}/03_uwebsockets.json"
+            run_uwebsockets_e2e "${ext_iters}" "${warmup}" "${ext_concurrency}" "${target_rps}" "${json_flag}" "${offline}" "${rustflags}" "${server_threads}" > "${uws_out}" || rc=$?
+            if [[ "${rc}" -ne 0 ]]; then
+                exit "${rc}"
+            fi
+            json_parts+=("${uws_out}")
         fi
-        json_parts+=("${quiche_out}")
-    fi
 
-    python3 -B - "${json_parts[@]}" <<'PY' || rc=$?
+        if [[ "${run_quiche}" -eq 1 ]]; then
+            local quiche_out="${json_tmp_dir}/04_quiche.json"
+            run_quiche_e2e "${ext_iters}" "${warmup}" "${ext_concurrency}" "${target_rps}" "${json_flag}" "${offline}" "${rustflags}" > "${quiche_out}" || rc=$?
+            if [[ "${rc}" -ne 0 ]]; then
+                exit "${rc}"
+            fi
+            json_parts+=("${quiche_out}")
+        fi
+
+        python3 -B - "${json_parts[@]}" <<'PY' || rc=$?
 import json, sys
 
 docs = []
@@ -437,8 +452,8 @@ for path in sys.argv[1:]:
 
 print(json.dumps({"schema_version": 1, "runs": docs}))
 PY
-    rm -rf "${json_tmp_dir}"
-    return "${rc}"
+        exit "${rc}"
+    )
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

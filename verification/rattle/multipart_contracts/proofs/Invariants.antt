@@ -2,6 +2,9 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.multipart_contracts.crate.given use
+    mp_rfc7578_streaming_part_header_and_field_rule_fsm_loop-given,
+    mp_secure_encoder_boundary_escape_and_size_fsm_loop-given,
+    mp_form_urlencoded_pair_stream_and_hex_fsm_loop-given,
     mp_nested_boundary_stack_depth_fsm_loop-given,
     multipart_streaming_boundary_and_part_fsm_loop-given,
     multipart_encoder_policy_and_quoting_fsm_loop-given,
@@ -910,4 +913,22 @@ abbrev pub mp_nested_boundary_stack_depth_fsm_loop {𝓁} : mp_nested_boundary_s
 mp_nested_boundary_stack_depth_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.depth ≤ now.max_depth) × (now.peak_depth ≤ now.max_depth) × (now.total_parts ≤ now.max_total_parts);
   loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub mp_rfc7578_streaming_part_header_and_field_rule_fsm_loop {𝓁} : mp_rfc7578_streaming_part_header_and_field_rule_fsm_loop-given {𝓁, _}
+mp_rfc7578_streaming_part_header_and_field_rule_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.parts_seen ≤ now.max_parts) × (now.total_bytes ≤ now.max_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub mp_secure_encoder_boundary_escape_and_size_fsm_loop {𝓁} : mp_secure_encoder_boundary_escape_and_size_fsm_loop-given {𝓁, _}
+mp_secure_encoder_boundary_escape_and_size_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.parts_written ≤ now.max_parts) × (now.wire_bytes ≤ now.max_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub mp_form_urlencoded_pair_stream_and_hex_fsm_loop {𝓁} : mp_form_urlencoded_pair_stream_and_hex_fsm_loop-given {𝓁, _}
+mp_form_urlencoded_pair_stream_and_hex_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.buf.now) × (now.i ≤ now.n) × (now.pairs ≤ now.max_pairs) × (now.decoded_bytes ≤ now.max_decoded);
+  loop-i-measure = λ now. length now.buf - now.i;
 }

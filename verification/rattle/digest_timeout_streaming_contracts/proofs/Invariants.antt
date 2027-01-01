@@ -2,6 +2,12 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.digest_timeout_streaming_contracts.crate.given use
+    dts_rfc9530_multi_alg_verify_digest_body_fsm_loop-given,
+    dts_want_digest_preference_negotiation_fsm_loop-given,
+    dts_form_urlencoded_encode_decode_budget_fsm_loop-given,
+    dts_monotonic_clock_deadline_and_sub_ts_fsm_loop-given,
+    dts_sse_and_ndjson_dual_framing_pipeline_fsm_loop-given,
+    dts_constant_time_digest_batch_and_dict_fsm_loop-given,
     dts_streaming_digest_and_timeout_budget_fsm_loop-given,
     rfc9530_digest_dict_strict_scan_loop-given,
     rfc9530_want_digest_dict_scan_loop-given,
@@ -167,3 +173,40 @@ dts_streaming_digest_and_timeout_budget_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.events.now) × (now.i ≤ now.n) × (now.hashed_bytes ≤ now.max_body) × (now.elapsed_ms ≤ now.max_total_ms);
   loop-i-measure = λ now. length now.events - now.i;
 }
+
+abbrev pub dts_rfc9530_multi_alg_verify_digest_body_fsm_loop {𝓁} : dts_rfc9530_multi_alg_verify_digest_body_fsm_loop-given {𝓁, _}
+dts_rfc9530_multi_alg_verify_digest_body_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.alg_mask ≤ 63) × (now.hashed ≤ now.max_bytes) × (now.verified ≤ now.max_verified);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dts_want_digest_preference_negotiation_fsm_loop {𝓁} : dts_want_digest_preference_negotiation_fsm_loop-given {𝓁, _}
+dts_want_digest_preference_negotiation_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.algs.now) × (now.i ≤ now.n) × (now.cnt ≤ now.max_entries) × (now.best_pref ≤ 10) × (now.alg_mask ≤ 63);
+  loop-i-measure = λ now. length now.algs - now.i;
+}
+
+abbrev pub dts_form_urlencoded_encode_decode_budget_fsm_loop {𝓁} : dts_form_urlencoded_encode_decode_budget_fsm_loop-given {𝓁, _}
+dts_form_urlencoded_encode_decode_budget_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.fields ≤ now.max_fields) × (now.wire_bytes ≤ now.max_wire);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dts_monotonic_clock_deadline_and_sub_ts_fsm_loop {𝓁} : dts_monotonic_clock_deadline_and_sub_ts_fsm_loop-given {𝓁, _}
+dts_monotonic_clock_deadline_and_sub_ts_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.elapsed ≤ now.max_total_ms) × (now.total_b ≤ now.max_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dts_sse_and_ndjson_dual_framing_pipeline_fsm_loop {𝓁} : dts_sse_and_ndjson_dual_framing_pipeline_fsm_loop-given {𝓁, _}
+dts_sse_and_ndjson_dual_framing_pipeline_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.sse_ev ≤ now.max_sse) × (now.nd_fr ≤ now.max_ndjson);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dts_constant_time_digest_batch_and_dict_fsm_loop {𝓁} : dts_constant_time_digest_batch_and_dict_fsm_loop-given {𝓁, _}
+dts_constant_time_digest_batch_and_dict_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.a_vals.now) × (now.i ≤ now.n) × (now.rounds ≤ now.max_rounds) × (now.hdrs ≤ now.max_hdrs);
+  loop-i-measure = λ now. length now.a_vals - now.i;
+}
+

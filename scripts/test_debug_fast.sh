@@ -76,6 +76,14 @@ CACHE_DIR="${TARGET_DIR}/debug/.doctest-cache"
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/marbhttp_debug_fast.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
+if [ "$(uname -s)" = "Linux" ] && [[ "${RUSTFLAGS:-}" != *"-fuse-ld="* ]]; then
+    if command -v mold >/dev/null 2>&1; then
+        export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-fuse-ld=mold"
+    elif command -v ld.lld >/dev/null 2>&1; then
+        export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-fuse-ld=lld"
+    fi
+fi
+
 # Single non-contending Cargo build step emits JSON artifacts so test binaries
 # and rustdoc --test invocations can execute in parallel with zero .cargo-lock waits.
 case "$FEATURE_MODE" in
@@ -129,6 +137,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -143,6 +152,7 @@ specs = sys.argv[5:]
 
 os.makedirs(cache_dir, exist_ok=True)
 rustdoc_ver = subprocess.check_output(["rustdoc", "--version"], text=True).strip()
+rustdoc_flags = shlex.split(os.environ.get("RUSTDOCFLAGS", ""))
 lld_args = []
 if sys.platform.startswith("linux"):
     if shutil.which("mold"):
@@ -304,6 +314,7 @@ for spec in specs:
             f"{crate_name}={rlib_path}",
         ]
         cmd.extend(lld_args)
+        cmd.extend(rustdoc_flags)
         for dep_name, (_, dep_rlib, _) in sorted(libs.items()):
             if dep_name != crate_name:
                 cmd.extend(["--extern", f"{dep_name}={dep_rlib}"])

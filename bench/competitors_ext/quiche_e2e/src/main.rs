@@ -395,6 +395,7 @@ fn run_server() -> Result<(), String> {
     let mut quic_cfg = quiche::Config::new(quiche::PROTOCOL_VERSION).map_err(|e| format!("quiche::Config::new: {e}"))?;
     quic_cfg.load_cert_chain_from_pem_file(certs.cert_path.to_str().ok_or("non-utf8 cert path")?).map_err(|e| format!("load_cert_chain_from_pem_file: {e}"))?;
     quic_cfg.load_priv_key_from_pem_file(certs.key_path.to_str().ok_or("non-utf8 key path")?).map_err(|e| format!("load_priv_key_from_pem_file: {e}"))?;
+    drop(certs);
     configure_quic_common(&mut quic_cfg)?;
     let h3_cfg = configure_h3_common()?;
 
