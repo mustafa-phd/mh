@@ -20,56 +20,18 @@ use quiche::h3::NameValue;
 const MAX_DATAGRAM_SIZE: usize = 1350;
 const HEALTH_BODY: &[u8] = br#"{"status":"ok"}"#;
 
+#[path = "../../common/proc_metrics.rs"]
+mod proc_metrics;
+use proc_metrics::{percentile_us, read_proc_pss_kib, read_proc_rss_kib};
+
 #[derive(Clone, Copy, Debug, Default)]
 struct ProcessMem {
     rss_kib: u64,
     pss_kib: u64,
 }
 
-#[cfg(target_os = "linux")]
-fn sum_proc_kib(path: &str, prefix: &str, first_only: bool) -> u64 {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return 0;
-    };
-    let mut sum = 0u64;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix(prefix)
-            && let Ok(kib) = rest.split_whitespace().next().unwrap_or("0").parse::<u64>()
-        {
-            if first_only {
-                return kib;
-            }
-            sum = sum.saturating_add(kib);
-        }
-    }
-    sum
-}
-
 fn measure_mem(pid: Option<u32>) -> ProcessMem {
-    #[cfg(target_os = "linux")]
-    {
-        let base = match pid {
-            Some(p) => format!("/proc/{p}"),
-            None => "/proc/self".to_string(),
-        };
-        let rss_kib = sum_proc_kib(&format!("{base}/status"), "VmRSS:", true);
-        let rollup = sum_proc_kib(&format!("{base}/smaps_rollup"), "Pss:", true);
-        let pss_kib = if rollup > 0 { rollup } else { sum_proc_kib(&format!("{base}/smaps"), "Pss:", false) };
-        ProcessMem { rss_kib, pss_kib }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = pid;
-        ProcessMem::default()
-    }
-}
-
-fn percentile_us(sorted_ns: &[u64], pct: f64) -> f64 {
-    if sorted_ns.is_empty() {
-        return 0.0;
-    }
-    let idx = (((sorted_ns.len() - 1) as f64) * pct).round() as usize;
-    sorted_ns[idx.min(sorted_ns.len() - 1)] as f64 / 1_000.0
+    ProcessMem { rss_kib: read_proc_rss_kib(pid), pss_kib: read_proc_pss_kib(pid) }
 }
 
 struct OpenLoopPacer {

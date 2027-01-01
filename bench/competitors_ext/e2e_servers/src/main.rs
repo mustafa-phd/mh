@@ -2,7 +2,7 @@
 mod e2e_common;
 mod h2c;
 
-use e2e_common::{announce_ready, connect_tcp_stream, paced_start, percentile_us, read_http1_response, read_proc_pss_kib, read_proc_rss_kib, run_concurrent_workers_raw, ChildGuard};
+use e2e_common::{announce_ready, connect_tcp_stream, paced_start, percentile_us, read_http1_response, read_proc_pss_kib, read_proc_rss_kib, run_concurrent_workers_raw, ChildGuard, PeakProcMemSampler};
 use h2c::{drive_h2c_load, serve_static_h2c_listener};
 use std::fmt::Write as _;
 use std::io::{Read, Write};
@@ -270,9 +270,9 @@ fn wait_tcp_ready(addr: SocketAddr) -> Result<(), String> {
 
 fn bench_external_addr(stack: String, addr: SocketAddr, server_pid: Option<u32>, isolation: &'static str, opts: DriveOpts) -> Result<BenchResult, String> {
     wait_tcp_ready(addr)?;
+    let mem_sampler = server_pid.map(|p| PeakProcMemSampler::start(Some(p)));
     let (all, wall) = drive_load(addr, opts)?;
-    let server_rss_kib = server_pid.map_or(0, |p| read_proc_rss_kib(Some(p)));
-    let server_pss_kib = server_pid.map_or(0, |p| read_proc_pss_kib(Some(p)));
+    let (server_rss_kib, server_pss_kib) = mem_sampler.map_or((0, 0), PeakProcMemSampler::finish);
     let client_rss_kib = read_proc_rss_kib(None);
     let client_pss_kib = read_proc_pss_kib(None);
     let elapsed_s = wall.as_secs_f64().max(1e-9);

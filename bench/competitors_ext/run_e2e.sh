@@ -46,6 +46,22 @@ source "${REPO_ROOT}/scripts/_bench_gate_common.sh"
 # shellcheck source=bench/competitors_ext/common.sh
 source "${SCRIPT_DIR}/common.sh"
 
+cleanup_server_pid() {
+    local pid="$1"
+    [[ -n "${pid}" ]] || return 0
+    if kill -0 "${pid}" 2>/dev/null; then
+        kill -TERM "${pid}" 2>/dev/null || true
+        for _ in 1 2 3 4 5; do
+            kill -0 "${pid}" 2>/dev/null || break
+            sleep 0.05
+        done
+        if kill -0 "${pid}" 2>/dev/null; then
+            kill -KILL "${pid}" 2>/dev/null || true
+        fi
+    fi
+    wait "${pid}" 2>/dev/null || true
+}
+
 run_uwebsockets_e2e() {
     local iters="$1" warmup="$2" concurrency="$3" target_rps="$4" json_flag="$5" offline="$6" rustflags="$7" server_threads="${8:-}"
     local uws_bin="${UWS_E2E_BIN:-}"
@@ -118,27 +134,39 @@ run_uwebsockets_e2e() {
         fi
     fi
 
-    local ready_fifo
-    ready_fifo="$(mktemp -u "${TMPDIR:-/tmp}/uws_ready.XXXXXX")"
-    mkfifo "${ready_fifo}"
+    local ready_file
+    ready_file="$(mktemp "${TMPDIR:-/tmp}/uws_ready.XXXXXX")"
     local uws_srv_args=()
     [[ -n "${server_threads}" ]] && uws_srv_args+=(--server-threads "${server_threads}")
-    "${uws_bin}" "${uws_srv_args[@]}" > "${ready_fifo}" &
+    "${uws_bin}" "${uws_srv_args[@]}" > "${ready_file}" &
     local srv_pid=$!
     local ready_line=""
-    if ! IFS= read -r -t 10 ready_line < "${ready_fifo}"; then
-        kill "${srv_pid}" 2>/dev/null || true
-        wait "${srv_pid}" 2>/dev/null || true
-        rm -f "${ready_fifo}"
+    local ready_timeout_ms="${UWS_READY_TIMEOUT_MS:-10000}"
+    local elapsed_ms=0
+    while (( elapsed_ms < ready_timeout_ms )); do
+        if [[ -s "${ready_file}" ]]; then
+            IFS= read -r ready_line < "${ready_file}" || true
+            if [[ -n "${ready_line}" ]]; then
+                break
+            fi
+        fi
+        if ! kill -0 "${srv_pid}" 2>/dev/null; then
+            break
+        fi
+        sleep 0.05
+        elapsed_ms=$((elapsed_ms + 50))
+    done
+    rm -f "${ready_file}"
+
+    if [[ -z "${ready_line}" ]]; then
+        cleanup_server_pid "${srv_pid}"
         echo "[SKIP] uWebSockets live E2E server timed out waiting for READY line" >&2
         return 0
     fi
-    rm -f "${ready_fifo}"
 
     local addr="${ready_line#READY }"
     if [[ "${addr}" == "${ready_line}" || -z "${addr}" ]]; then
-        kill "${srv_pid}" 2>/dev/null || true
-        wait "${srv_pid}" 2>/dev/null || true
+        cleanup_server_pid "${srv_pid}"
         echo "[SKIP] uWebSockets live E2E server emitted invalid READY line: '${ready_line}'" >&2
         return 0
     fi
@@ -154,8 +182,7 @@ run_uwebsockets_e2e() {
     else
         (cd "${E2E_EXT_DIR}" && RUSTFLAGS="${rustflags}" cargo run --release -- "${client_args[@]}") || rc=$?
     fi
-    kill "${srv_pid}" 2>/dev/null || true
-    wait "${srv_pid}" 2>/dev/null || true
+    cleanup_server_pid "${srv_pid}"
     return "${rc}"
 }
 
@@ -408,10 +435,7 @@ for path in sys.argv[1:]:
         continue
     docs.append(json.loads(raw))
 
-if len(docs) == 1:
-    print(json.dumps(docs[0]))
-else:
-    print(json.dumps({"schema_version": 1, "runs": docs}))
+print(json.dumps({"schema_version": 1, "runs": docs}))
 PY
     rm -rf "${json_tmp_dir}"
     return "${rc}"

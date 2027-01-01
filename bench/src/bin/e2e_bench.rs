@@ -1,12 +1,12 @@
 #[path = "../../competitors_ext/common/e2e_common.rs"]
 mod e2e_common;
 
-use bench::httpbin_mh::serve_listener;
+use bench::httpbin_mh::serve_multi_ready;
 use bench::loopback::{h2_connect_and_handshake, serve_h2_conn, serve_tcp_loop};
 use bench::{die_arg, parse_flags, parse_json_value, parse_usize_flag, take_flag_val, JVal};
 use e2e_common::{
     announce_ready, connect_tcp_stream, paced_start, percentile_us, read_http1_response, read_http1_response_from, read_proc_pss_kib, read_proc_rss_kib, run_concurrent_workers_raw, scheduled_instant, ChildGuard,
-    SyncGate,
+    PeakProcMemSampler, SyncGate,
 };
 use marbhttp_h2::H2Event;
 #[cfg(not(feature = "h3-quic"))]
@@ -160,15 +160,18 @@ struct MetricContext {
     server_pid: Option<u32>,
 }
 
-fn summarize(ctx: MetricContext, mut samples_ns: Vec<u64>, wall: Duration) -> BenchMetric {
+fn summarize(ctx: MetricContext, mut samples_ns: Vec<u64>, wall: Duration, peak_srv_mem: Option<(u64, u64)>) -> BenchMetric {
     samples_ns.sort_unstable();
     let requests = samples_ns.len();
     let elapsed_s = wall.as_secs_f64().max(1e-9);
     let client_rss_kib = read_proc_rss_kib(None);
     let client_pss_kib = read_proc_pss_kib(None);
-    let (server_rss_kib, server_pss_kib) = match ctx.server_pid {
-        Some(pid) => (read_proc_rss_kib(Some(pid)), read_proc_pss_kib(Some(pid))),
-        None => (client_rss_kib, client_pss_kib),
+    let (server_rss_kib, server_pss_kib) = match peak_srv_mem {
+        Some(pair) => pair,
+        None => match ctx.server_pid {
+            Some(pid) => (read_proc_rss_kib(Some(pid)), read_proc_pss_kib(Some(pid))),
+            None => (client_rss_kib, client_pss_kib),
+        },
     };
     BenchMetric {
         name: ctx.name,
@@ -292,8 +295,10 @@ fn run_concurrent_workers<F>(concurrency: usize, iters: usize, label: &'static s
 where
     F: Fn(usize, &SyncGate) -> Result<Vec<u64>, String> + Send + Sync + 'static,
 {
+    let mem_sampler = PeakProcMemSampler::start(ctx.server_pid);
     let (all_samples, wall) = run_concurrent_workers_raw(concurrency, iters, label, worker_fn)?;
-    Ok(summarize(ctx, all_samples, wall))
+    let peak_srv_mem = mem_sampler.finish();
+    Ok(summarize(ctx, all_samples, wall, Some(peak_srv_mem)))
 }
 
 fn serve_tcp_multithreaded(listener: TcpListener, server_threads: usize, stop: Option<Arc<AtomicBool>>, handler: impl Fn(TcpStream) + Send + Sync + 'static) {
@@ -453,24 +458,28 @@ fn serve_h2c_loop(listener: TcpListener, server_threads: usize, stop: Option<Arc
     serve_tcp_multithreaded(listener, server_threads, stop, |st| serve_h2_conn(st, b"ok-h2", b"e2e"));
 }
 
-fn serve_httpbin_loop(listener: TcpListener, server_threads: usize, stop: Option<Arc<AtomicBool>>) {
-    let threads = server_threads.max(1);
-    if threads == 1 {
-        let _ = serve_listener(listener, stop);
-        return;
+fn start_httpbin_server(cfg: RunCfg) -> Result<ServerHandle, String> {
+    if cfg.isolate {
+        return spawn_isolated_server("httpbin", cfg.server_threads);
     }
-    let mut handles = Vec::with_capacity(threads);
-    for _ in 0..threads {
-        let Ok(cloned) = listener.try_clone() else { continue };
-        let s = stop.as_ref().map(Arc::clone);
-        handles.push(thread::spawn(move || {
-            let _ = serve_listener(cloned, s);
-        }));
-    }
-    drop(listener);
-    for h in handles {
-        let _ = h.join();
-    }
+    let (tx, rx) = std::sync::mpsc::channel::<Result<SocketAddr, String>>();
+    let stop = Arc::new(AtomicBool::new(false));
+    let srv_stop = Arc::clone(&stop);
+    let srv_threads = cfg.server_threads.max(1);
+    let srv = thread::spawn(move || {
+        let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("loopback addr");
+        let mut ready_tx = Some(tx);
+        if let Err(e) = serve_multi_ready(bind_addr, srv_threads, Some(srv_stop), |bound| {
+            if let Some(ch) = ready_tx.take() {
+                let _ = ch.send(Ok(bound));
+            }
+        }) && let Some(ch) = ready_tx.take()
+        {
+            let _ = ch.send(Err(format!("httpbin bind: {e}")));
+        }
+    });
+    let addr = rx.recv().map_err(|_| "httpbin server thread exited before ready".to_string())??;
+    Ok(ServerHandle { addr, isolation: "in-process", kind: ServerGuardKind::InProc { stop, srv: Some(srv), wake_tcp: Some((addr, cfg.server_threads)) } })
 }
 
 #[cfg(not(feature = "h3-quic"))]
@@ -524,17 +533,26 @@ fn serve_h3_quic_udp_loop(srv_sock: UdpSocket, server_threads: usize, stop: Opti
 
 fn run_serve_mode(mode: &str, server_threads: usize) -> ExitCode {
     match mode {
-        "h1" | "h1-proxy" | "h2c" | "httpbin" => {
+        "h1" | "h1-proxy" | "h2c" => {
             let Ok(listener) = TcpListener::bind("127.0.0.1:0") else { return ExitCode::FAILURE };
             let Ok(addr) = listener.local_addr() else { return ExitCode::FAILURE };
             announce_ready(addr);
             match mode {
                 "h1" => serve_h1_loop(listener, server_threads, None),
                 "h1-proxy" => serve_h1_proxy_loop(listener, server_threads, None),
-                "h2c" => serve_h2c_loop(listener, server_threads, None),
-                _ => serve_httpbin_loop(listener, server_threads, None),
+                _ => serve_h2c_loop(listener, server_threads, None),
             }
             ExitCode::SUCCESS
+        }
+        "httpbin" => {
+            let Ok(bind_addr) = "127.0.0.1:0".parse::<SocketAddr>() else { return ExitCode::FAILURE };
+            match serve_multi_ready(bind_addr, server_threads, None, announce_ready) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("httpbin server error: {e}");
+                    ExitCode::FAILURE
+                }
+            }
         }
         #[cfg(feature = "h3-quic")]
         "h3-quic" => match h3_quic_tls::serve_h3_quic_subprocess(server_threads) {
@@ -1211,6 +1229,24 @@ fn is_valid_http_method(method: &str) -> bool {
     !method.is_empty() && method.bytes().all(|b| b.is_ascii_uppercase() || b == b'-')
 }
 
+fn decode_corpus_body_b64(input: &str) -> Vec<u8> {
+    if input.is_empty() {
+        return Vec::new();
+    }
+    let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if cleaned.is_empty() || !cleaned.len().is_multiple_of(4) {
+        return input.as_bytes().to_vec();
+    }
+    let mut out = vec![0u8; (cleaned.len() / 4) * 3];
+    match marbhttp_header_secure::base64::decode_standard_ct(&cleaned, &mut out) {
+        Some((n, 0)) => {
+            out.truncate(n);
+            out
+        }
+        _ => input.as_bytes().to_vec(),
+    }
+}
+
 fn load_rattle_corpus_requests(corpus_path: &Path, limit: usize) -> Vec<CorpusRequest> {
     let Ok(raw) = std::fs::read_to_string(corpus_path) else {
         return Vec::new();
@@ -1229,7 +1265,8 @@ fn load_rattle_corpus_requests(corpus_path: &Path, limit: usize) -> Vec<CorpusRe
         let family = get_str("family").unwrap_or("unknown").to_string();
         let method = get_str("method").unwrap_or("GET");
         let path = get_str("path").unwrap_or("/get");
-        let body = get_str("body").unwrap_or("");
+        let body_b64 = get_str("body").unwrap_or("");
+        let body_bytes = decode_corpus_body_b64(body_b64);
         if !is_valid_http_method(method) || !path.starts_with('/') || path.contains('\r') || path.contains('\n') {
             continue;
         }
@@ -1248,7 +1285,7 @@ fn load_rattle_corpus_requests(corpus_path: &Path, limit: usize) -> Vec<CorpusRe
                 if name.eq_ignore_ascii_case("connection") {
                     continue;
                 }
-                if !body.is_empty() && name.eq_ignore_ascii_case("content-length") {
+                if !body_bytes.is_empty() && name.eq_ignore_ascii_case("content-length") {
                     continue;
                 }
                 if name.eq_ignore_ascii_case("host") {
@@ -1261,12 +1298,13 @@ fn load_rattle_corpus_requests(corpus_path: &Path, limit: usize) -> Vec<CorpusRe
             req.push_str("Host: 127.0.0.1\r\n");
         }
         req.push_str("Connection: keep-alive\r\n");
-        if !body.is_empty() {
-            let _ = write!(req, "Content-Length: {}\r\n", body.len());
+        if !body_bytes.is_empty() {
+            let _ = write!(req, "Content-Length: {}\r\n", body_bytes.len());
         }
         req.push_str("\r\n");
-        req.push_str(body);
-        let item = CorpusRequest { family: family.clone(), raw: req.into_bytes(), is_head: method == "HEAD" };
+        let mut raw_req = req.into_bytes();
+        raw_req.extend_from_slice(&body_bytes);
+        let item = CorpusRequest { family: family.clone(), raw: raw_req, is_head: method == "HEAD" };
         if let Some(&idx) = family_index.get(&family) {
             buckets[idx].push(item);
         } else {
@@ -1343,7 +1381,7 @@ fn run_all(cfg: RunCfg, rattle_corpus: bool) -> Result<Vec<BenchMetric>, String>
     metrics.push(run_h2c_bench(cfg)?);
     metrics.push(run_h3_bench(cfg)?);
 
-    let srv = start_tcp_server(cfg, "httpbin", serve_httpbin_loop)?;
+    let srv = start_httpbin_server(cfg)?;
     let load_opts = LoadOpts { iters: cfg.iters, warmup: cfg.warmup, concurrency: cfg.concurrency, target_rps: cfg.target_rps, server_pid: srv.server_pid(), isolation: srv.isolation };
     metrics.push(run_httpbin_case(srv.addr, "httpbin_mh_get", b"GET /get?bench=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n", load_opts)?);
     metrics.push(run_httpbin_case(
@@ -1556,11 +1594,17 @@ mod tests {
         assert!(first_get.contains("X-Forwarded-For: 203.0.113.9\r\n"), "missing corpus X-Forwarded-For header: {first_get}");
         assert!(first_get.contains("Connection: keep-alive\r\n"), "missing keep-alive header: {first_get}");
 
-        // Verify POST body preserves real Content-Type rather than forcing text/plain
+        // Verify POST body preserves real Content-Type and decodes base64 corpus payload
         let post_req = reqs.iter().find(|r| r.family == "post").expect("post family");
-        let post_str = std::str::from_utf8(&post_req.raw).expect("utf8 post");
-        assert!(post_str.contains("Content-Type: "), "missing corpus Content-Type: {post_str}");
-        assert!(post_str.contains("Content-Length: "), "missing Content-Length: {post_str}");
+        let head_end = post_req.raw.windows(4).position(|w| w == b"\r\n\r\n").expect("post head end") + 4;
+        let post_head = std::str::from_utf8(&post_req.raw[..head_end]).expect("utf8 post head");
+        let post_body = &post_req.raw[head_end..];
+        assert!(post_head.contains("Content-Type: "), "missing corpus Content-Type: {post_head}");
+        assert!(post_head.contains(&format!("Content-Length: {}\r\n", post_body.len())), "Content-Length mismatch for decoded body: {post_head}");
+        if post_head.contains("Content-Type: application/json") {
+            let body_str = std::str::from_utf8(post_body).expect("utf8 json body");
+            assert!(parse_json_value(body_str).is_ok(), "decoded JSON POST body must be valid JSON, not raw base64: {body_str:?}");
+        }
         assert!(reqs.iter().any(|r| r.family == "head" && r.is_head), "HEAD family must set is_head=true");
     }
 
