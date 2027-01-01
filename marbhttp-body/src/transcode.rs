@@ -471,6 +471,40 @@ mod alloc_transcode {
                         return Ok(CodecProgress { consumed: 0, produced: 0, finished: true });
                     }
                     let (mut in_pos, mut out_pos) = (0usize, 0usize);
+                    if mid.is_unallocated() && !*dec_done {
+                        let mut stack_mid = [0u8; 4096];
+                        loop {
+                            let dp = dec.process(&input[in_pos..], &mut stack_mid, is_eof).inspect_err(|&e| *err = Some(e))?;
+                            in_pos += dp.consumed;
+                            if dp.finished {
+                                *dec_done = true;
+                            }
+                            if dp.produced > 0 || *dec_done {
+                                let ep = enc.process(&stack_mid[..dp.produced], &mut output[out_pos..], *dec_done).inspect_err(|&e| *err = Some(e))?;
+                                out_pos += ep.produced;
+                                if ep.consumed < dp.produced {
+                                    mid.push_slice(&stack_mid[ep.consumed..dp.produced]);
+                                    return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: false });
+                                }
+                                if ep.finished {
+                                    if in_pos < input.len() {
+                                        *err = Some(CE::InvalidData);
+                                        return Err(CE::InvalidData);
+                                    }
+                                    return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: true });
+                                }
+                                if out_pos == output.len() || (*dec_done && ep.produced == 0) {
+                                    return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: false });
+                                }
+                                if *dec_done {
+                                    continue;
+                                }
+                            }
+                            if dp.consumed == 0 && dp.produced == 0 {
+                                return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: false });
+                            }
+                        }
+                    }
                     loop {
                         // 1. Drain any decoded bytes from `mid` into `enc` -> `output`.
                         while !mid.is_empty() || *dec_done {

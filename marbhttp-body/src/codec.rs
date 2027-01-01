@@ -603,20 +603,14 @@ static CRC32_COMBINE_512_NIB: Aligned64<[[u32; 16]; 8]> = {
 #[inline(always)]
 fn crc32_fold_512(vec: u32) -> u32 {
     let lut = &CRC32_COMBINE_512_NIB.0;
-    lut[0][(vec & 0xF) as usize]
-        ^ lut[1][((vec >> 4) & 0xF) as usize]
-        ^ lut[2][((vec >> 8) & 0xF) as usize]
-        ^ lut[3][((vec >> 12) & 0xF) as usize]
-        ^ lut[4][((vec >> 16) & 0xF) as usize]
-        ^ lut[5][((vec >> 20) & 0xF) as usize]
-        ^ lut[6][((vec >> 24) & 0xF) as usize]
-        ^ lut[7][(vec >> 28) as usize]
+    ((lut[0][(vec & 0xF) as usize] ^ lut[1][((vec >> 4) & 0xF) as usize]) ^ (lut[2][((vec >> 8) & 0xF) as usize] ^ lut[3][((vec >> 12) & 0xF) as usize]))
+        ^ ((lut[4][((vec >> 16) & 0xF) as usize] ^ lut[5][((vec >> 20) & 0xF) as usize]) ^ (lut[6][((vec >> 24) & 0xF) as usize] ^ lut[7][(vec >> 28) as usize]))
 }
 #[inline(always)]
 fn crc32_step4(c: u32, ch: [u8; 4]) -> u32 {
     let t = &CRC32_TABLES.0;
     let w = c ^ u32::from_le_bytes(ch);
-    t[3][(w & 0xFF) as usize] ^ t[2][((w >> 8) & 0xFF) as usize] ^ t[1][((w >> 16) & 0xFF) as usize] ^ t[0][(w >> 24) as usize]
+    (t[3][(w & 0xFF) as usize] ^ t[2][((w >> 8) & 0xFF) as usize]) ^ (t[1][((w >> 16) & 0xFF) as usize] ^ t[0][(w >> 24) as usize])
 }
 #[inline(always)]
 fn crc32_step8_u32(c: u32, lo_raw: u32, hi: u32) -> u32 {
@@ -692,13 +686,14 @@ pub fn adler32_update(adler: u32, data: &[u8]) -> u32 {
             let mut s2_blocks = 0u32;
             for sub in sub_chunks {
                 s2_blocks = s2_blocks.wrapping_add(s1);
-                let mut sum_b = 0u16;
-                for (cs, &b) in col_sum.iter_mut().zip(sub) {
-                    let bu = u16::from(b);
-                    *cs += bu;
-                    sum_b += bu;
+                let mut sum_b = 0u32;
+                for &b in sub {
+                    sum_b += u32::from(b);
                 }
-                s1 = s1.wrapping_add(u32::from(sum_b));
+                for (cs, &b) in col_sum.iter_mut().zip(sub) {
+                    *cs = cs.wrapping_add(u16::from(b));
+                }
+                s1 = s1.wrapping_add(sum_b);
             }
             let mut sum_w = 0u32;
             for (&cs, &w) in col_sum.iter().zip(&ADLER_W64.0) {
@@ -937,12 +932,26 @@ fn hash4(buf: &[u8], pos: usize, shift: u32) -> usize {
 #[inline(always)]
 fn match_len_slices(a: &[u8], a_off: usize, b: &[u8], b_off: usize, initial: usize, max_len: usize) -> usize {
     let (mut mlen, sa, sb) = (initial, &a[a_off..a_off + max_len], &b[b_off..b_off + max_len]);
-    for (ca, cb) in sa[mlen..].as_chunks::<8>().0.iter().zip(sb[mlen..].as_chunks::<8>().0) {
+    if let (Some(ca), Some(cb)) = (sa[mlen..].first_chunk::<8>(), sb[mlen..].first_chunk::<8>()) {
         let diff = u64::from_le_bytes(*ca) ^ u64::from_le_bytes(*cb);
         if diff != 0 {
             return mlen + (diff.trailing_zeros() >> 3) as usize;
         }
         mlen += 8;
+        for (ca16, cb16) in sa[mlen..].as_chunks::<16>().0.iter().zip(sb[mlen..].as_chunks::<16>().0) {
+            let diff16 = u128::from_le_bytes(*ca16) ^ u128::from_le_bytes(*cb16);
+            if diff16 != 0 {
+                return mlen + (diff16.trailing_zeros() >> 3) as usize;
+            }
+            mlen += 16;
+        }
+        if let (Some(ca8), Some(cb8)) = (sa[mlen..].first_chunk::<8>(), sb[mlen..].first_chunk::<8>()) {
+            let diff8 = u64::from_le_bytes(*ca8) ^ u64::from_le_bytes(*cb8);
+            if diff8 != 0 {
+                return mlen + (diff8.trailing_zeros() >> 3) as usize;
+            }
+            mlen += 8;
+        }
     }
     while mlen < max_len && sa[mlen] == sb[mlen] {
         mlen += 1;
@@ -1051,7 +1060,7 @@ impl OneshotHtab {
             return (0, 0);
         }
         if end > ONESHOT_LZ77_MAX_U16_LEN {
-            let res = oneshot_lz77_scan_chunked::<MAX_MISS_SHIFT, CHECK_REP0>(input, initial_rep0, &mut self.slots, on_match);
+            let res = oneshot_lz77_scan::<MAX_MISS_SHIFT, CHECK_REP0>(input, initial_rep0, on_match);
             self.base = u16::MAX;
             return res;
         }
@@ -1588,11 +1597,14 @@ impl RingWindow {
         }
     }
 }
-/// Scratch-backed Moffat-Katajainen length-limited Huffman code-length builder (`N <= 1024`, `max_bits <= 15`).
+/// Scratch-backed Moffat-Katajainen length-limited Huffman code-length (and optional canonical code) builder (`N <= 1024`, `max_bits <= 15`).
 #[cfg(feature = "alloc")]
 #[inline(never)]
-fn build_huff_lengths_with_scratch(freqs: &[u32], max_bits: u8, lens: &mut [u8], a: &mut [u32], sym_ids: &mut [u16]) {
-    let limit = freqs.len().min(lens.len()).min(a.len()).min(sym_ids.len());
+fn build_huff_lengths_opt_codes(freqs: &[u32], max_bits: u8, lens: &mut [u8], codes: Option<&mut [u16]>, a: &mut [u32], sym_ids: &mut [u16]) {
+    let mut limit = freqs.len().min(lens.len()).min(a.len()).min(sym_ids.len());
+    if let Some(ref c) = codes {
+        limit = limit.min(c.len());
+    }
     lens[..limit].fill(0);
     let mut n = 0usize;
     for (s, &f) in freqs[..limit].iter().enumerate() {
@@ -1605,7 +1617,11 @@ fn build_huff_lengths_with_scratch(freqs: &[u32], max_bits: u8, lens: &mut [u8],
         return;
     }
     if n == 1 {
-        lens[(a[0] & 0x3FF) as usize] = 1;
+        let s = (a[0] & 0x3FF) as usize;
+        lens[s] = 1;
+        if let Some(c) = codes {
+            c[s] = 0;
+        }
         return;
     }
     if n <= 48 {
@@ -1709,6 +1725,33 @@ fn build_huff_lengths_with_scratch(freqs: &[u32], max_bits: u8, lens: &mut [u8],
             lens[sym_ids[sym_idx] as usize] = d as u8;
         }
     }
+    if let Some(codes) = codes {
+        let mut next_code = [0u16; 16];
+        let mut code = 0u16;
+        for b in 1..=mb {
+            code = code.wrapping_add(bl_count[b - 1]) << 1;
+            next_code[b] = code;
+        }
+        for (s, &l) in lens[..limit].iter().enumerate() {
+            if l > 0 {
+                let c = next_code[usize::from(l)];
+                next_code[usize::from(l)] = c + 1;
+                codes[s] = bit_rev_u16(c, l);
+            }
+        }
+    }
+}
+/// Scratch-backed Moffat-Katajainen length-limited Huffman code-length builder (`N <= 1024`, `max_bits <= 15`).
+#[cfg(feature = "alloc")]
+#[inline]
+fn build_huff_lengths_with_scratch(freqs: &[u32], max_bits: u8, lens: &mut [u8], a: &mut [u32], sym_ids: &mut [u16]) {
+    build_huff_lengths_opt_codes(freqs, max_bits, lens, None, a, sym_ids);
+}
+/// Fused Moffat-Katajainen length-limited Huffman code-length + LSB-first canonical code builder (single pass).
+#[cfg(feature = "alloc")]
+#[inline]
+fn build_huff_lengths_and_codes_with_scratch(freqs: &[u32], max_bits: u8, lens: &mut [u8], codes: &mut [u16], a: &mut [u32], sym_ids: &mut [u16]) {
+    build_huff_lengths_opt_codes(freqs, max_bits, lens, Some(codes), a, sym_ids);
 }
 /// Stack-allocated Moffat-Katajainen length-limited Huffman code-length builder (`N <= 1024`, `max_bits <= 15`).
 #[cfg(feature = "alloc")]
@@ -1911,23 +1954,11 @@ mod inflate {
         }
         #[inline(always)]
         fn fill_fast(fast: &mut [u32], sym: usize, l: usize, rev: u16) {
-            let (entry, step, mut p) = (pack_entry::<KIND>(sym, l), 1usize << l, rev as usize);
-            let len = fast.len();
-            if p + step >= len {
-                fast[p] = entry;
-                return;
-            }
-            let step4 = step << 2;
-            while p + step4 <= len {
-                fast[p] = entry;
-                fast[p + step] = entry;
-                fast[p + step * 2] = entry;
-                fast[p + step * 3] = entry;
-                p += step4;
-            }
-            while p < len {
-                fast[p] = entry;
-                p += step;
+            let (entry, step, p) = (pack_entry::<KIND>(sym, l), 1usize << l, rev as usize);
+            if let Some(tail) = fast.get_mut(p..) {
+                for slot in tail.iter_mut().step_by(step) {
+                    *slot = entry;
+                }
             }
         }
         #[cold]
@@ -2189,7 +2220,30 @@ mod inflate {
             let src = start - dist;
             if dist >= take {
                 let (prev, cur) = output.split_at_mut(start);
-                cur[..take].copy_from_slice(&prev[src..src + take]);
+                let s = &prev[src..src + take];
+                let d = &mut cur[..take];
+                if take <= 32 {
+                    if take >= 16 {
+                        let a: [u8; 16] = s[..16].try_into().unwrap_or([0; 16]);
+                        let b: [u8; 16] = s[take - 16..].try_into().unwrap_or([0; 16]);
+                        d[..16].copy_from_slice(&a);
+                        d[take - 16..].copy_from_slice(&b);
+                    } else if take >= 8 {
+                        let a: [u8; 8] = s[..8].try_into().unwrap_or([0; 8]);
+                        let b: [u8; 8] = s[take - 8..].try_into().unwrap_or([0; 8]);
+                        d[..8].copy_from_slice(&a);
+                        d[take - 8..].copy_from_slice(&b);
+                    } else if take >= 4 {
+                        let a: [u8; 4] = s[..4].try_into().unwrap_or([0; 4]);
+                        let b: [u8; 4] = s[take - 4..].try_into().unwrap_or([0; 4]);
+                        d[..4].copy_from_slice(&a);
+                        d[take - 4..].copy_from_slice(&b);
+                    } else {
+                        d[..take].copy_from_slice(&s[..take]);
+                    }
+                    return;
+                }
+                d.copy_from_slice(s);
             } else if dist == 1 {
                 let b = output[src];
                 output[start..start + take].fill(b);
@@ -3854,6 +3908,25 @@ mod inflate {
             self.pos == self.filled
         }
         #[inline(always)]
+        pub(crate) fn is_unallocated(&self) -> bool {
+            self.buf.is_empty()
+        }
+        #[inline]
+        pub(crate) fn push_slice(&mut self, data: &[u8]) {
+            if data.is_empty() {
+                return;
+            }
+            if self.pos == self.filled {
+                (self.pos, self.filled) = (0, 0);
+            }
+            let need = self.filled + data.len();
+            if self.buf.len() < need {
+                self.buf.resize(need.max(BUF.max(1)), 0);
+            }
+            self.buf[self.filled..need].copy_from_slice(data);
+            self.filled = need;
+        }
+        #[inline(always)]
         pub(crate) fn buffered(&self) -> &[u8] {
             &self.buf[self.pos..self.filled]
         }
@@ -4441,12 +4514,26 @@ mod deflate {
         }
         #[inline(always)]
         pub(super) const fn brotli_use_static_dict(self) -> bool {
-            self.as_level() >= 6
+            self.as_level() >= 4
         }
         #[inline(always)]
         pub(super) const fn brotli_use_context_model(self) -> bool {
             self.as_level() >= 7
         }
+    }
+    struct DynamicBlockPlan {
+        lit_lens: [u8; 286],
+        dist_lens: [u8; 30],
+        cl_lens: [u8; 19],
+        lit_codes: [u16; 286],
+        dist_codes: [u16; 30],
+        cl_codes: [u16; 19],
+        rle: [(u8, u8); 320],
+        rle_len: usize,
+        hlit: usize,
+        hdist: usize,
+        hclen: usize,
+        dyn_bits: u64,
     }
     #[derive(Clone, Debug)]
     struct BlockFreqsBuf {
@@ -4765,7 +4852,7 @@ mod deflate {
             bw.put_bits_fast(u32::from(lit_codes[256]), lit_lens[256]);
         }
         #[inline(never)]
-        fn try_write_dynamic_block<W: super::BitOut>(out_buf: &mut W, bit_buf: &mut u64, bit_len: &mut u8, tokens: &[u16], freqs: &BlockFreqsBuf, min_other_bits: u64, is_final: bool) -> bool {
+        fn plan_dynamic_block(freqs: &BlockFreqsBuf, min_other_bits: u64) -> Option<DynamicBlockPlan> {
             let (lit_freq, dist_freq) = (&freqs.lit, &freqs.dist);
             let mut lens = [0u8; 316];
             build_huff_lengths::<286>(lit_freq, 15, &mut lens[..286]);
@@ -4826,33 +4913,41 @@ mod deflate {
                 dyn_bits += u64::from(cl_lens[usize::from(sym)]) + u64::from(cl_extra_bits(sym));
             }
             if dyn_bits >= min_other_bits {
-                return false;
+                return None;
             }
-            out_buf.reserve_extra((dyn_bits as usize / 8) + 16);
+            let mut lit_lens = [0u8; 286];
+            lit_lens.copy_from_slice(&lens[..286]);
             let mut lit_codes = [0u16; 286];
             let mut dist_codes = [0u16; 30];
             let mut cl_codes = [0u16; 19];
-            build_canonical_codes(&lens[..hlit], &mut lit_codes[..hlit]);
+            build_canonical_codes(&lit_lens[..hlit], &mut lit_codes[..hlit]);
             build_canonical_codes(&dist_lens[..hdist], &mut dist_codes[..hdist]);
             build_canonical_codes(&cl_lens, &mut cl_codes);
+            Some(DynamicBlockPlan { lit_lens, dist_lens, cl_lens, lit_codes, dist_codes, cl_codes, rle, rle_len, hlit, hdist, hclen, dyn_bits })
+        }
+        #[inline(never)]
+        fn try_write_dynamic_block<W: super::BitOut>(out_buf: &mut W, bit_buf: &mut u64, bit_len: &mut u8, tokens: &[u16], freqs: &BlockFreqsBuf, min_other_bits: u64, is_final: bool) -> bool {
+            let Some(plan) = Self::plan_dynamic_block(freqs, min_other_bits) else {
+                return false;
+            };
+            out_buf.reserve_extra((plan.dyn_bits as usize / 8) + 16);
             let mut bw = LsbBitWriter::from_parts(out_buf, *bit_buf, *bit_len);
             bw.put_bits_fast(u32::from(is_final) | 0b100, 3);
-            bw.put_bits_fast((hlit - 257) as u32, 5);
-            bw.put_bits_fast((hdist - 1) as u32, 5);
-            bw.put_bits_fast((hclen - 4) as u32, 4);
-            for &ord in &CL_ORDER[..hclen] {
-                bw.put_bits_fast(u32::from(cl_lens[usize::from(ord)]), 3);
+            bw.put_bits_fast((plan.hlit - 257) as u32, 5);
+            bw.put_bits_fast((plan.hdist - 1) as u32, 5);
+            bw.put_bits_fast((plan.hclen - 4) as u32, 4);
+            for &ord in &CL_ORDER[..plan.hclen] {
+                bw.put_bits_fast(u32::from(plan.cl_lens[usize::from(ord)]), 3);
             }
-            for &(sym, extra) in &rle[..rle_len] {
+            for &(sym, extra) in &plan.rle[..plan.rle_len] {
                 let s = usize::from(sym);
-                bw.put_bits_fast(u32::from(cl_codes[s]), cl_lens[s]);
+                bw.put_bits_fast(u32::from(plan.cl_codes[s]), plan.cl_lens[s]);
                 let eb = cl_extra_bits(sym);
                 if eb > 0 {
                     bw.put_bits_fast(u32::from(extra), eb);
                 }
             }
-            let lit_lens_arr: &[u8; 286] = (&lens[..286]).try_into().unwrap_or(&FIXED_LITLEN.1);
-            Self::emit_tokens::<true, _>(&mut bw, tokens, (&lit_codes, lit_lens_arr), (&dist_codes, &dist_lens));
+            Self::emit_tokens::<true, _>(&mut bw, tokens, (&plan.lit_codes, &plan.lit_lens), (&plan.dist_codes, &plan.dist_lens));
             (*bit_buf, *bit_len) = bw.into_parts();
             true
         }
