@@ -42,6 +42,13 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     ct_eq(a, b)
 }
 
+#[inline(always)]
+fn zeroize_slice<T: Copy>(buf: &mut [T], zero: T) {
+    buf.fill(zero);
+    core::hint::black_box(buf);
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
 #[inline]
 fn update_blocks<const B: usize>(block: &mut [u8; B], block_len: &mut usize, mut data: &[u8], mut compress: impl FnMut(&[u8; B])) {
     if *block_len > 0 {
@@ -174,6 +181,15 @@ macro_rules! def_sha2_hmac {
             total_bytes: $lty,
         }
         crate::impl_default!($name => Self::new());
+        impl Drop for $name {
+            #[inline]
+            fn drop(&mut self) {
+                zeroize_slice(&mut self.state, 0);
+                zeroize_slice(&mut self.block, 0);
+                self.block_len = 0;
+                self.total_bytes = 0;
+            }
+        }
         impl $name {
             #[doc = concat!("Output digest size in bytes (`", stringify!($dig), "`).")]
             pub const DIGEST_LEN: usize = $dig;
@@ -305,12 +321,19 @@ macro_rules! def_sha2_hmac {
             pub fn digest(data: &[u8]) -> [u8; $dig] {
                 Self::encode_state(&Self::digest_state_with_iv(Self::INIT, data))
             }
+            #[inline]
+            fn digest_secret(data: &[u8]) -> [u8; $dig] {
+                let mut h = Self::new();
+                h.update(data);
+                h.finalize()
+            }
         }
         #[doc = $hmac_doc]
         pub fn $hmac_fn(key: &[u8], msg: &[u8]) -> [u8; $dig] {
             let mut k_block = crate::auth::ZeroizeBuf([0u8; $blk]);
             if key.len() > $blk {
-                k_block.0[..$dig].copy_from_slice(&$name::digest(key));
+                let hashed_key = crate::auth::ZeroizeBuf($name::digest_secret(key));
+                k_block.0[..$dig].copy_from_slice(&hashed_key.0);
             } else {
                 k_block.0[..key.len()].copy_from_slice(key);
             }
@@ -323,10 +346,10 @@ macro_rules! def_sha2_hmac {
             let mut inner = $name::new();
             inner.update(&ipad.0);
             inner.update(msg);
-            let inner_hash = inner.finalize();
+            let inner_hash = crate::auth::ZeroizeBuf(inner.finalize());
             let mut outer = $name::new();
             outer.update(&opad.0);
-            outer.update(&inner_hash);
+            outer.update(&inner_hash.0);
             outer.finalize()
         }
         #[doc = $ver_doc]
@@ -899,6 +922,7 @@ impl Point {
                 p += 1;
             }
         }
+        zeroize_slice(&mut e, 0i8);
         acc
     }
     /// Variable-time 4-bit Shamir's trick `s1 * B + s2 * p2` for public verification inputs.
@@ -952,12 +976,9 @@ impl Point {
         let uv7 = u.mul(v7);
         let mut x = uv3.mul(uv7.pow22523());
         let vx2 = v.mul(x.sq());
-        let vx2_bytes = vx2.to_bytes();
-        let u_bytes = u.to_bytes();
-        let neg_u_bytes = Fe::ZERO.sub(u).to_bytes();
-        if ct_eq(&vx2_bytes, &u_bytes) {
+        if ct_eq(&vx2.sub(u).to_bytes(), &[0u8; 32]) {
             // x is valid
-        } else if ct_eq(&vx2_bytes, &neg_u_bytes) {
+        } else if ct_eq(&vx2.add(u).to_bytes(), &[0u8; 32]) {
             x = x.mul(Fe::SQRT_M1);
         } else {
             return None;
@@ -1001,22 +1022,94 @@ fn scalar_is_canonical(s: &[u8; 32]) -> bool {
     sub_scalar_l(&bytes32_to_limbs4(s)).1 == 1
 }
 /// Constant-time reduction of a 512-bit little-endian integer modulo `L`.
+///
+/// Uses fixed-width word-wise reduction:
+/// 1. `y = x[0..4] + x[4..6] * (2^256 mod L) + x[6..8] * (2^384 mod L)` (`y < 2^381`)
+/// 2. `p = (y >> 256) * (16 * (L - 2^252))` (`p < 1.5 * L`)
+/// 3. `z = (y & (2^256 - 1)) + 3 * L - p` (`0 < z < 19 * L`)
+/// 4. `r = (z & (2^252 - 1)) - (z >> 252) * (L - 2^252)` with one constant-time conditional `+ L`.
 fn reduce_512_mod_l(x: &[u64; 8]) -> [u8; 32] {
-    let (mut rem, mut bit_idx) = ([0u64; 4], 512usize);
-    while bit_idx > 0 {
-        bit_idx -= 1;
-        let bit = (x[bit_idx >> 6] >> (bit_idx & 63)) & 1;
-        rem = [(rem[0] << 1) | bit, (rem[1] << 1) | (rem[0] >> 63), (rem[2] << 1) | (rem[1] >> 63), (rem[3] << 1) | (rem[2] >> 63)];
-        let (diff, borrow) = sub_scalar_l(&rem);
-        let mask = borrow.wrapping_sub(1);
-        for k in 0..4 {
-            rem[k] = (diff[k] & mask) | (rem[k] & !mask);
+    const C256: [u64; 4] = [0xd6ec_3174_8d98_951d, 0xc6ef_5bf4_737d_cf70, 0xffff_ffff_ffff_fffe, 0x0fff_ffff_ffff_ffff];
+    const C384: [u64; 4] = [0x3982_2129_a02a_6271, 0xb64a_7f43_5e4f_dd95, 0x7ed9_ce5a_30a2_c131, 0x0210_6215_d086_329a];
+    const M16: [u64; 3] = [0x8126_31a5_cf5d_3ed0, 0x4def_9dea_2f79_cd65, 0x0000_0000_0000_0001];
+    const THREE_L: [u64; 4] = [0x0837_294f_16e1_7bc7, 0x3e9c_ed9b_e8e6_d683, 0x0000_0000_0000_0000, 0x3000_0000_0000_0000];
+    let mut y = [x[0], x[1], x[2], x[3], 0u64, 0u64];
+    for (i, &xi) in [x[4], x[5]].iter().enumerate() {
+        let mut carry = 0u128;
+        for j in 0..4 {
+            let acc = (y[i + j] as u128) + (xi as u128) * (C256[j] as u128) + carry;
+            (y[i + j], carry) = (acc as u64, acc >> 64);
         }
+        let mut k = i + 4;
+        while k < 6 {
+            let acc = (y[k] as u128) + carry;
+            (y[k], carry) = (acc as u64, acc >> 64);
+            k += 1;
+        }
+    }
+    for (i, &xi) in [x[6], x[7]].iter().enumerate() {
+        let mut carry = 0u128;
+        for j in 0..4 {
+            let acc = (y[i + j] as u128) + (xi as u128) * (C384[j] as u128) + carry;
+            (y[i + j], carry) = (acc as u64, acc >> 64);
+        }
+        let mut k = i + 4;
+        while k < 6 {
+            let acc = (y[k] as u128) + carry;
+            (y[k], carry) = (acc as u64, acc >> 64);
+            k += 1;
+        }
+    }
+    let mut p = [0u64; 4];
+    for (i, &yi) in [y[4], y[5]].iter().enumerate() {
+        let mut carry = 0u128;
+        for j in 0..3 {
+            let acc = (p[i + j] as u128) + (yi as u128) * (M16[j] as u128) + carry;
+            (p[i + j], carry) = (acc as u64, acc >> 64);
+        }
+        if i + 3 < 4 {
+            p[i + 3] = p[i + 3].wrapping_add(carry as u64);
+        }
+    }
+    let mut z = [0u64; 5];
+    let mut carry = 0u128;
+    for i in 0..4 {
+        let acc = (y[i] as u128) + (THREE_L[i] as u128) + carry;
+        (z[i], carry) = (acc as u64, acc >> 64);
+    }
+    z[4] = carry as u64;
+    let mut borrow = 0u64;
+    for i in 0..4 {
+        let (d0, b0) = z[i].overflowing_sub(p[i]);
+        let (d1, b1) = d0.overflowing_sub(borrow);
+        (z[i], borrow) = (d1, u64::from(b0 || b1));
+    }
+    z[4] = z[4].wrapping_sub(borrow);
+    let q3 = (z[3] >> 60) | (z[4] << 4);
+    let mut r3 = [z[0], z[1], z[2], z[3] & 0x0fff_ffff_ffff_ffff];
+    let t0 = (q3 as u128) * (SCALAR_L[0] as u128);
+    let t1 = (q3 as u128) * (SCALAR_L[1] as u128) + (t0 >> 64);
+    let t = [t0 as u64, t1 as u64, (t1 >> 64) as u64, 0u64];
+    let mut b = 0u64;
+    for i in 0..4 {
+        let (d0, b0) = r3[i].overflowing_sub(t[i]);
+        let (d1, b1) = d0.overflowing_sub(b);
+        (r3[i], b) = (d1, u64::from(b0 || b1));
+    }
+    let mask = 0u64.wrapping_sub(b);
+    let mut c = 0u128;
+    for i in 0..4 {
+        let acc = (r3[i] as u128) + ((SCALAR_L[i] & mask) as u128) + c;
+        (r3[i], c) = (acc as u64, acc >> 64);
     }
     let mut out = [0u8; 32];
     for i in 0..4 {
-        out[i * 8..i * 8 + 8].copy_from_slice(&rem[i].to_le_bytes());
+        out[i * 8..i * 8 + 8].copy_from_slice(&r3[i].to_le_bytes());
     }
+    zeroize_slice(&mut y, 0);
+    zeroize_slice(&mut p, 0);
+    zeroize_slice(&mut z, 0);
+    zeroize_slice(&mut r3, 0);
     out
 }
 fn scalar_from_hash64(hash: &[u8; 64]) -> [u8; 32] {
@@ -1025,11 +1118,13 @@ fn scalar_from_hash64(hash: &[u8; 64]) -> [u8; 32] {
         let o = i * 8;
         *slot = u64::from_le_bytes([hash[o], hash[o + 1], hash[o + 2], hash[o + 3], hash[o + 4], hash[o + 5], hash[o + 6], hash[o + 7]]);
     }
-    reduce_512_mod_l(&x)
+    let out = reduce_512_mod_l(&x);
+    zeroize_slice(&mut x, 0);
+    out
 }
 /// Computes `(a * b + c) mod L` in constant time.
 fn scalar_muladd(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 32] {
-    let (al, bl, cl, mut prod) = (bytes32_to_limbs4(a), bytes32_to_limbs4(b), bytes32_to_limbs4(c), [0u64; 8]);
+    let (mut al, mut bl, mut cl, mut prod) = (bytes32_to_limbs4(a), bytes32_to_limbs4(b), bytes32_to_limbs4(c), [0u64; 8]);
     for i in 0..4 {
         let mut carry = 0u128;
         for j in 0..4 {
@@ -1044,17 +1139,19 @@ fn scalar_muladd(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 32] {
         (prod[i], carry) = (acc as u64, acc >> 64);
     }
     for slot in &mut prod[4..] {
-        if carry == 0 {
-            break;
-        }
         let acc = (*slot as u128) + carry;
         (*slot, carry) = (acc as u64, acc >> 64);
     }
-    reduce_512_mod_l(&prod)
+    let out = reduce_512_mod_l(&prod);
+    zeroize_slice(&mut al, 0);
+    zeroize_slice(&mut bl, 0);
+    zeroize_slice(&mut cl, 0);
+    zeroize_slice(&mut prod, 0);
+    out
 }
 #[inline]
 fn ed25519_expand_seed(seed: &[u8; 32]) -> (crate::auth::ZeroizeBuf<64>, crate::auth::ZeroizeBuf<32>) {
-    let h = crate::auth::ZeroizeBuf(Sha512::digest(seed));
+    let h = crate::auth::ZeroizeBuf(Sha512::digest_secret(seed));
     let mut a = crate::auth::ZeroizeBuf([0u8; 32]);
     a.0.copy_from_slice(&h.0[..32]);
     a.0[0] &= 248;
@@ -1112,5 +1209,5 @@ pub fn ed25519_verify(public_key: &[u8; 32], msg: &[u8], signature: &[u8; 64]) -
     let check = Point::double_scalar_mul_base(&s_bytes, &k, a_point.neg());
     let rx_z = r_point.x.mul(check.z);
     let ry_z = r_point.y.mul(check.z);
-    ct_eq(&check.x.to_bytes(), &rx_z.to_bytes()) & ct_eq(&check.y.to_bytes(), &ry_z.to_bytes())
+    ct_eq(&check.x.sub(rx_z).to_bytes(), &[0u8; 32]) & ct_eq(&check.y.sub(ry_z).to_bytes(), &[0u8; 32])
 }

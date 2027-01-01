@@ -19,7 +19,7 @@ use crate::{
 };
 use crate::{
     _swar::{skip_ows, skip_ows_sep},
-    def_err_enum, ensure, validate_token_list,
+    def_err_enum, ensure, validate_token_list, ByteSink,
 };
 use core::fmt;
 
@@ -203,7 +203,7 @@ impl AcceptEncoding {
         if mask == 0 {
             return Ok(0);
         }
-        crate::write_atomic(out, |o| {
+        crate::sink::stage_atomic::<128, crate::SinkOverflow>(out, 48, |o| {
             let mut wrote = false;
             while mask != 0 {
                 let idx = mask.trailing_zeros() as usize;
@@ -2030,58 +2030,62 @@ fn validate_token_field(s: &[u8], invalid_err: MediaTypeBuildError) -> Result<()
     }
 }
 
-#[inline(never)]
-fn write_media_head(ty: &[u8], subtype: &[u8], out: &mut dyn crate::ByteSink) -> Result<(), MediaTypeBuildError> {
+#[inline]
+fn write_media_head_to<S: crate::ByteSink + ?Sized>(ty: &[u8], subtype: &[u8], o: &mut S) -> Result<(), MediaTypeBuildError> {
     validate_token_field(ty, MediaTypeBuildError::InvalidType)?;
     validate_token_field(subtype, MediaTypeBuildError::InvalidSubtype)?;
-    crate::write_atomic(out, |o| {
-        o.try_extend_from_slice(ty)?;
-        o.try_push(b'/')?;
-        o.try_extend_from_slice(subtype)?;
-        Ok(())
-    })
-    .map(|_| ())
+    o.try_extend_from_slice(ty)?;
+    o.try_push(b'/')?;
+    o.try_extend_from_slice(subtype)?;
+    Ok(())
+}
+
+#[inline(never)]
+fn write_media_head(ty: &[u8], subtype: &[u8], out: &mut dyn crate::ByteSink) -> Result<(), MediaTypeBuildError> {
+    crate::sink::stage_atomic::<128, MediaTypeBuildError>(out, ty.len().saturating_add(subtype.len()).saturating_add(1), |o| write_media_head_to(ty, subtype, o)).map(|_| ())
+}
+
+#[inline]
+fn write_media_param_to<S: crate::ByteSink + ?Sized>(name: &[u8], value: &[u8], o: &mut S) -> Result<(), MediaTypeBuildError> {
+    validate_token_field(name, MediaTypeBuildError::InvalidParamName)?;
+    o.try_extend_from_slice(b"; ")?;
+    o.try_extend_from_slice(name)?;
+    o.try_push(b'=')?;
+    if value.is_empty() {
+        o.try_extend_from_slice(b"\"\"")?;
+        return Ok(());
+    }
+    let tok_end = crate::_swar::scan_token_end(value, 0);
+    if tok_end == value.len() {
+        o.try_extend_from_slice(value)?;
+        return Ok(());
+    }
+    o.try_push(b'"')?;
+    let (mut run, mut i) = (0usize, tok_end);
+    while i < value.len() {
+        let b = value[i];
+        if is_encode_ctl(b) {
+            return Err(MediaTypeBuildError::ControlChar);
+        }
+        if b == b'"' || b == b'\\' {
+            if i > run {
+                o.try_extend_from_slice(&value[run..i])?;
+            }
+            o.try_extend_from_slice(&[b'\\', b])?;
+            run = i + 1;
+        }
+        i += 1;
+    }
+    if run < value.len() {
+        o.try_extend_from_slice(&value[run..])?;
+    }
+    o.try_push(b'"')?;
+    Ok(())
 }
 
 #[inline(never)]
 fn write_media_param(name: &[u8], value: &[u8], out: &mut dyn crate::ByteSink) -> Result<(), MediaTypeBuildError> {
-    validate_token_field(name, MediaTypeBuildError::InvalidParamName)?;
-    crate::write_atomic(out, |o| {
-        o.try_extend_from_slice(b"; ")?;
-        o.try_extend_from_slice(name)?;
-        o.try_push(b'=')?;
-        if value.is_empty() {
-            o.try_extend_from_slice(b"\"\"")?;
-            return Ok(());
-        }
-        let tok_end = crate::_swar::scan_token_end(value, 0);
-        if tok_end == value.len() {
-            o.try_extend_from_slice(value)?;
-            return Ok(());
-        }
-        o.try_push(b'"')?;
-        let (mut run, mut i) = (0usize, tok_end);
-        while i < value.len() {
-            let b = value[i];
-            if is_encode_ctl(b) {
-                return Err(MediaTypeBuildError::ControlChar);
-            }
-            if b == b'"' || b == b'\\' {
-                if i > run {
-                    o.try_extend_from_slice(&value[run..i])?;
-                }
-                o.try_extend_from_slice(&[b'\\', b])?;
-                run = i + 1;
-            }
-            i += 1;
-        }
-        if run < value.len() {
-            o.try_extend_from_slice(&value[run..])?;
-        }
-        o.try_push(b'"')?;
-        Ok(())
-    })
-    .map(|_| ())
+    crate::sink::stage_atomic::<128, MediaTypeBuildError>(out, name.len().saturating_add(value.len()).saturating_add(5), |o| write_media_param_to(name, value, o)).map(|_| ())
 }
 
 /// Zero-allocation, injection-safe structured RFC 9110 §8.3.1 `Content-Type` media-type builder.
@@ -2150,10 +2154,14 @@ impl<'a, S: crate::ByteSink + ?Sized> MediaTypeBuilder<'a, S> {
 
 #[inline(never)]
 fn encode_media_type_dyn(ty: &[u8], subtype: &[u8], params: &[(&[u8], &[u8])], out: &mut dyn crate::ByteSink) -> Result<usize, MediaTypeBuildError> {
-    crate::write_atomic(out, |o| {
-        write_media_head(ty, subtype, o)?;
+    let mut est = ty.len().saturating_add(1).saturating_add(subtype.len());
+    for &(k, v) in params {
+        est = est.saturating_add(k.len()).saturating_add(v.len()).saturating_add(5);
+    }
+    crate::sink::stage_atomic::<256, MediaTypeBuildError>(out, est, |o| {
+        write_media_head_to(ty, subtype, o)?;
         for &(k, v) in params {
-            write_media_param(k, v, o)?;
+            write_media_param_to(k, v, o)?;
         }
         Ok(())
     })

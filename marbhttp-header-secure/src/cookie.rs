@@ -363,8 +363,8 @@ impl<'a> SetCookie<'a> {
         ensure!(!self.partitioned || self.secure, CookieError::PartitionedWithoutSecure);
         Ok(())
     }
-    #[inline(never)]
-    fn write_attrs(&self, ma_slice: &[u8], s: &mut dyn ByteSink) -> Result<(), SinkOverflow> {
+    #[inline]
+    fn write_attrs<S: ByteSink + ?Sized>(&self, ma_slice: &[u8], s: &mut S) -> Result<(), SinkOverflow> {
         s.try_extend_from_slice(self.name)?;
         s.try_push(b'=')?;
         s.try_extend_from_slice(self.value)?;

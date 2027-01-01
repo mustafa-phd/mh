@@ -714,7 +714,19 @@ impl<'a> SignatureInputEntry<'a> {
     /// resolving each covered component's value via `resolve`.
     #[inline]
     pub fn encode_signature_base<'v, S: ByteSink + ?Sized>(&self, mut resolve: impl FnMut(&ComponentId<'_>) -> Option<&'v [u8]>, out: &mut S) -> Result<usize, HttpSigError> {
-        self.encode_signature_base_with(|c, s| write_resolved_slice(resolve(c), s), out)
+        stage_atomic::<512, _>(&mut crate::sink::DynSinkRef(out), self.list.params.as_bytes().len().saturating_add(128), |st| {
+            for item in self.list.iter() {
+                let comp = ComponentId::from_sfv_item_trusted(item)?;
+                write_parsed_comp_id(item, st)?;
+                st.try_extend_from_slice(b": ")?;
+                let val = resolve(&comp).ok_or(HttpSigError::MissingComponent)?;
+                ensure!(!contains_crlf(val), HttpSigError::InvalidComponent);
+                st.try_extend_from_slice(val)?;
+                st.try_push(b'\n')?;
+            }
+            st.try_extend_from_slice(b"\"@signature-params\": ")?;
+            self.encode_signature_params_into(st)
+        })
     }
     fn from_validated_dict_entry(label: &'a [u8], member: ListMember<'a>) -> Result<Self, HttpSigError> {
         let list = member.as_inner_list().ok_or(HttpSigError::InvalidSyntax)?;
@@ -972,12 +984,6 @@ fn write_component_line(
     s.try_push(b'\n')?;
     Ok(())
 }
-#[inline]
-fn write_resolved_slice(val: Option<&[u8]>, s: &mut dyn ByteSink) -> Result<(), HttpSigError> {
-    let val = val.ok_or(HttpSigError::MissingComponent)?;
-    s.try_extend_from_slice(val)?;
-    Ok(())
-}
 fn write_sig_params_value(components: &[ComponentId<'_>], params: &SignatureParams<'_>, s: &mut dyn ByteSink) -> Result<(), HttpSigError> {
     s.try_push(b'(')?;
     write_separated(s, components, b" ", |c, dst| c.encode_into_validated(dst))?;
@@ -1159,7 +1165,19 @@ where
 pub fn encode_signature_base<'v, S: ByteSink + ?Sized>(
     components: &[ComponentId<'_>], params: &SignatureParams<'_>, mut resolve: impl FnMut(&ComponentId<'_>) -> Option<&'v [u8]>, out: &mut S,
 ) -> Result<usize, HttpSigError> {
-    encode_signature_base_with(components, params, |c, s| write_resolved_slice(resolve(c), s), out)
+    validate_components(components)?;
+    stage_atomic::<512, _>(&mut crate::sink::DynSinkRef(out), components.len().saturating_mul(48).saturating_add(96), |st| {
+        for c in components {
+            c.encode_into_validated(st)?;
+            st.try_extend_from_slice(b": ")?;
+            let val = resolve(c).ok_or(HttpSigError::MissingComponent)?;
+            ensure!(!contains_crlf(val), HttpSigError::InvalidComponent);
+            st.try_extend_from_slice(val)?;
+            st.try_push(b'\n')?;
+        }
+        st.try_extend_from_slice(b"\"@signature-params\": ")?;
+        write_sig_params_value(components, params, st)
+    })
 }
 define_sig_dict_header! {
     /// Zero-copy validated RFC 9421 §5.1 `Accept-Signature` header wrapper implementing [`TypedHeader`].

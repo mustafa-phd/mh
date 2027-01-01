@@ -82,7 +82,7 @@ pub struct CdnCacheControl {
     pub stale_if_error: Option<i64>,
 }
 #[inline]
-fn write_comma_sep(first: &mut bool, s: &mut dyn ByteSink) -> Result<(), CdnCacheError> {
+fn write_comma_sep<S: ByteSink + ?Sized>(first: &mut bool, s: &mut S) -> Result<(), CdnCacheError> {
     if !*first {
         s.try_extend_from_slice(b", ")?;
     }
@@ -239,24 +239,27 @@ impl CdnCacheControl {
         ensure!(has_any, CdnCacheError::Empty);
         stage_atomic::<256, _>(out, 64, |st| {
             let mut first = true;
-            let write_ints = |first: &mut bool, st: &mut dyn ByteSink, pairs: &[(&[u8], Option<i64>)]| -> Result<(), CdnCacheError> {
-                for &(k, v) in pairs {
-                    if let Some(secs) = v {
-                        write_comma_sep(first, st)?;
-                        st.try_extend_from_slice(k)?;
-                        write_i64_sink(secs, st)?;
-                    }
+            for &(k, v) in &head_ints {
+                if let Some(secs) = v {
+                    write_comma_sep(&mut first, st)?;
+                    st.try_extend_from_slice(k)?;
+                    write_i64_sink(secs, st)?;
                 }
-                Ok(())
-            };
-            write_ints(&mut first, st, &head_ints)?;
+            }
             for &(k, flag) in &flags {
                 if flag {
                     write_comma_sep(&mut first, st)?;
                     st.try_extend_from_slice(k)?;
                 }
             }
-            write_ints(&mut first, st, &tail_ints)
+            for &(k, v) in &tail_ints {
+                if let Some(secs) = v {
+                    write_comma_sep(&mut first, st)?;
+                    st.try_extend_from_slice(k)?;
+                    write_i64_sink(secs, st)?;
+                }
+            }
+            Ok(())
         })
     }
     /// Transactionally encodes this [`CdnCacheControl`] as an RFC 9651 Structured Field Dictionary into `out`.
@@ -678,36 +681,41 @@ impl<'a> NoVarySearch<'a> {
     /// Returns `true` if `param_name` does not affect cache variance under this `No-Vary-Search` policy.
     #[inline]
     pub fn ignores_param(&self, param_name: &[u8]) -> bool {
+        let key_has_enc = has_encoded_byte::<false, false>(param_name);
         match self.params {
             NoVarySearchParams::None => false,
-            NoVarySearchParams::All => !self.except_iter().any(|p| decoded_eq::<false, false>(param_name, p)),
-            NoVarySearchParams::List(_) => self.params_iter().any(|p| decoded_eq::<false, false>(param_name, p)),
+            NoVarySearchParams::All => !self.except_iter().any(|p| decoded_eq_with_flags::<false, false, false, true>(param_name, key_has_enc, p, has_encoded_byte::<false, true>(p))),
+            NoVarySearchParams::List(_) => self.params_iter().any(|p| decoded_eq_with_flags::<false, false, false, true>(param_name, key_has_enc, p, has_encoded_byte::<false, true>(p))),
         }
     }
     /// Pre-collects SFV `params`/`except` rules into a stack array so matching never re-parses SFV per parameter.
     /// Returns `None` if the rule list exceeds [`MAX_NVS_RULES`] (caller fails closed).
     #[inline]
-    fn collect_rules(&self, out: &mut [&'a [u8]; MAX_NVS_RULES]) -> Option<(bool, usize)> {
+    fn collect_rules(&self, out: &mut [&'a [u8]; MAX_NVS_RULES]) -> Option<(bool, usize, u64)> {
         let (ignore_by_default, it) = match self.params {
-            NoVarySearchParams::None => return Some((false, 0)),
+            NoVarySearchParams::None => return Some((false, 0, 0)),
             NoVarySearchParams::All => (true, self.except_iter()),
             NoVarySearchParams::List(_) => (false, self.params_iter()),
         };
         let mut n = 0usize;
+        let mut rule_enc_mask = 0u64;
         for rule in it {
             if n >= MAX_NVS_RULES {
                 return None;
             }
+            if has_encoded_byte::<false, true>(rule) {
+                rule_enc_mask |= 1u64 << n;
+            }
             out[n] = rule;
             n += 1;
         }
-        Some((ignore_by_default, n))
+        Some((ignore_by_default, n, rule_enc_mask))
     }
     /// Returns `true` if two query strings (with or without leading `?`) are cache-equivalent
     /// under this `No-Vary-Search` policy (`draft-ietf-httpbis-no-vary-search` §5) without heap allocation.
     ///
     /// Applies `application/x-www-form-urlencoded` decoding (`+` -> space, `%XX` -> byte) to query
-    /// parameters and percent-decoding only to `params`/`except` SFV strings, ignores parameters
+    /// parameters and SFV unescaping + percent-decoding to `params`/`except` SFV strings, ignores parameters
     /// matched by `params`/`except`, and respects `key-order` while preserving relative value order
     /// for repeated keys. Fails closed (`false`) if rule or non-ignored query parameter counts
     /// exceed bounded stack limits.
@@ -721,12 +729,32 @@ impl<'a> NoVarySearch<'a> {
             return true;
         }
         let mut rules = [b"".as_slice(); MAX_NVS_RULES];
-        let Some((ignore_by_default, rule_len)) = self.collect_rules(&mut rules) else {
+        let Some((ignore_by_default, rule_len, rule_enc_mask)) = self.collect_rules(&mut rules) else {
             return false;
         };
         let active_rules = &rules[..rule_len];
         let is_ignored = |raw_key: &[u8]| -> bool {
-            let matched = active_rules.iter().any(|&r| decoded_eq::<true, false>(raw_key, r));
+            if active_rules.is_empty() {
+                return ignore_by_default;
+            }
+            let key_has_enc = has_encoded_byte::<true, false>(raw_key);
+            let mut matched = false;
+            if !key_has_enc && rule_enc_mask == 0 {
+                for &r in active_rules {
+                    if raw_key == r {
+                        matched = true;
+                        break;
+                    }
+                }
+            } else {
+                for (idx, &r) in active_rules.iter().enumerate() {
+                    let rule_has_enc = (rule_enc_mask & (1u64 << idx)) != 0;
+                    if decoded_eq_with_flags::<true, false, false, true>(raw_key, key_has_enc, r, rule_has_enc) {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
             if ignore_by_default {
                 !matched
             } else {
@@ -803,7 +831,7 @@ impl<'a> NoVarySearch<'a> {
             let mut first = true;
             let write_str_list = |s: &mut dyn ByteSink, it: NoVarySearchStringIter<'a>| -> Result<(), CdnCacheError> {
                 s.try_push(b'(')?;
-                write_separated(s, it, b" ", |name, out| sfv::write_bare_item(BareItem::String(name), out).map_err(CdnCacheError::from))?;
+                write_separated(s, it, b" ", |name, out| sfv::write_bare_item(BareItem::RawString(name), out).map_err(CdnCacheError::from))?;
                 Ok(s.try_push(b')')?)
             };
             if self.key_order {
@@ -887,48 +915,74 @@ fn collect_kept_params<'a>(query: &'a [u8], is_ignored: impl Fn(&[u8]) -> bool, 
     }
     Some(n)
 }
-struct DecodedIter<'a, const FORM: bool> {
+struct DecodedIter<'a, const FORM: bool, const SFV: bool> {
     s: &'a [u8],
     pos: usize,
 }
-impl<'a, const FORM: bool> Iterator for DecodedIter<'a, FORM> {
-    type Item = u8;
-    #[inline]
-    fn next(&mut self) -> Option<u8> {
+impl<'a, const FORM: bool, const SFV: bool> DecodedIter<'a, FORM, SFV> {
+    #[inline(always)]
+    fn next_raw_byte(&mut self) -> Option<u8> {
         let &b = self.s.get(self.pos)?;
-        if FORM && b == b'+' {
-            self.pos += 1;
-            return Some(b' ');
-        }
-        if b == b'%' && self.pos + 2 < self.s.len() {
-            let hi = HEX_LUT_STATIC[self.s[self.pos + 1] as usize];
-            let lo = HEX_LUT_STATIC[self.s[self.pos + 2] as usize];
-            if (hi | lo) != 0xFF {
-                self.pos += 3;
-                return Some((hi << 4) | lo);
-            }
+        if SFV && b == b'\\' && self.pos + 1 < self.s.len() {
+            let escaped = self.s[self.pos + 1];
+            self.pos += 2;
+            return Some(escaped);
         }
         self.pos += 1;
         Some(b)
     }
+    #[inline(always)]
+    fn peek_raw_byte(&self, offset: usize) -> Option<(u8, usize)> {
+        let idx = self.pos + offset;
+        let &b = self.s.get(idx)?;
+        if SFV && b == b'\\' && idx + 1 < self.s.len() {
+            return Some((self.s[idx + 1], offset + 2));
+        }
+        Some((b, offset + 1))
+    }
+}
+impl<'a, const FORM: bool, const SFV: bool> Iterator for DecodedIter<'a, FORM, SFV> {
+    type Item = u8;
+    #[inline]
+    fn next(&mut self) -> Option<u8> {
+        let b = self.next_raw_byte()?;
+        if FORM && b == b'+' {
+            return Some(b' ');
+        }
+        if b == b'%'
+            && let Some((h1, off1)) = self.peek_raw_byte(0)
+            && let Some((h2, off2)) = self.peek_raw_byte(off1)
+        {
+            let hi = HEX_LUT_STATIC[h1 as usize];
+            let lo = HEX_LUT_STATIC[h2 as usize];
+            if (hi | lo) != 0xFF {
+                self.pos += off2;
+                return Some((hi << 4) | lo);
+            }
+        }
+        Some(b)
+    }
 }
 #[inline(always)]
-fn has_encoded_byte<const FORM: bool>(s: &[u8]) -> bool {
+fn has_encoded_byte<const FORM: bool, const SFV: bool>(s: &[u8]) -> bool {
     if crate::_swar::find_byte_swar(s, b'%').is_some() {
         return true;
     }
-    FORM && crate::_swar::find_byte_swar(s, b'+').is_some()
-}
-#[inline]
-fn decoded_eq<const FORM_A: bool, const FORM_B: bool>(a: &[u8], b: &[u8]) -> bool {
-    if !has_encoded_byte::<FORM_A>(a) && !has_encoded_byte::<FORM_B>(b) {
-        return a == b;
-    }
-    if FORM_A == FORM_B && a == b {
+    if FORM && crate::_swar::find_byte_swar(s, b'+').is_some() {
         return true;
     }
-    let mut ia = DecodedIter::<FORM_A> { s: a, pos: 0 };
-    let mut ib = DecodedIter::<FORM_B> { s: b, pos: 0 };
+    SFV && crate::_swar::find_byte_swar(s, b'\\').is_some()
+}
+#[inline]
+fn decoded_eq_with_flags<const FORM_A: bool, const SFV_A: bool, const FORM_B: bool, const SFV_B: bool>(a: &[u8], a_enc: bool, b: &[u8], b_enc: bool) -> bool {
+    if !a_enc && !b_enc {
+        return a == b;
+    }
+    if FORM_A == FORM_B && SFV_A == SFV_B && a == b {
+        return true;
+    }
+    let mut ia = DecodedIter::<FORM_A, SFV_A> { s: a, pos: 0 };
+    let mut ib = DecodedIter::<FORM_B, SFV_B> { s: b, pos: 0 };
     loop {
         match (ia.next(), ib.next()) {
             (Some(ba), Some(bb)) if ba == bb => {}
@@ -938,15 +992,19 @@ fn decoded_eq<const FORM_A: bool, const FORM_B: bool>(a: &[u8], b: &[u8]) -> boo
     }
 }
 #[inline]
+fn decoded_eq<const FORM_A: bool, const FORM_B: bool>(a: &[u8], b: &[u8]) -> bool {
+    decoded_eq_with_flags::<FORM_A, false, FORM_B, false>(a, has_encoded_byte::<FORM_A, false>(a), b, has_encoded_byte::<FORM_B, false>(b))
+}
+#[inline]
 fn form_decoded_cmp(a: &[u8], b: &[u8]) -> core::cmp::Ordering {
     if a == b {
         return core::cmp::Ordering::Equal;
     }
-    if !has_encoded_byte::<true>(a) && !has_encoded_byte::<true>(b) {
+    if !has_encoded_byte::<true, false>(a) && !has_encoded_byte::<true, false>(b) {
         return a.cmp(b);
     }
-    let mut ia = DecodedIter::<true> { s: a, pos: 0 };
-    let mut ib = DecodedIter::<true> { s: b, pos: 0 };
+    let mut ia = DecodedIter::<true, false> { s: a, pos: 0 };
+    let mut ib = DecodedIter::<true, false> { s: b, pos: 0 };
     loop {
         match (ia.next(), ib.next()) {
             (Some(ba), Some(bb)) => match ba.cmp(&bb) {

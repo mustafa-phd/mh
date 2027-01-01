@@ -1282,6 +1282,15 @@ pub mod sfv {
         write_atomic(out, |s| walk_raw_string(raw, true, SfvError::InvalidSyntax, |seg| Ok(s.try_extend_from_slice(seg)?)))
     }
     #[inline]
+    pub(crate) fn unescaped_string_len(raw: &[u8]) -> Result<usize, SfvError> {
+        let mut len = 0usize;
+        walk_raw_string(raw, true, SfvError::InvalidSyntax, |seg| {
+            len += seg.len();
+            Ok(())
+        })?;
+        Ok(len)
+    }
+    #[inline]
     pub(crate) fn unescaped_string_eq(raw: &[u8], expected: &[u8]) -> Result<bool, SfvError> {
         let (mut rest, mut matched) = (expected, true);
         walk_raw_string(raw, true, SfvError::InvalidSyntax, |seg| {
@@ -1609,7 +1618,7 @@ impl UploadOffset {
     /// Encodes this [`UploadOffset`] into `out`.
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, sfv::SfvError> {
-        encode_sfv_nonneg_int(self.offset, &mut crate::sink::DynSinkRef(out))
+        encode_sfv_nonneg_int(self.offset, out)
     }
 }
 
@@ -1638,7 +1647,7 @@ impl UploadLength {
     /// Encodes this [`UploadLength`] into `out`.
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, sfv::SfvError> {
-        encode_sfv_nonneg_int(self.length, &mut crate::sink::DynSinkRef(out))
+        encode_sfv_nonneg_int(self.length, out)
     }
 }
 
@@ -1732,7 +1741,12 @@ impl UploadLimit {
 #[inline]
 fn parse_sfv_bool_header(input: &[u8]) -> Result<bool, sfv::SfvError> {
     let s = crate::trim_ows(input);
-    crate::ensure!(!s.is_empty(), sfv::SfvError::InvalidSyntax);
+    match s {
+        b"?1" => return Ok(true),
+        b"?0" => return Ok(false),
+        b"" => return Err(sfv::SfvError::InvalidSyntax),
+        _ => {}
+    }
     sfv::parse_item(s)?.bare.as_bool().ok_or(sfv::SfvError::InvalidValue)
 }
 
@@ -1747,13 +1761,28 @@ fn encode_sfv_bool_header<S: ByteSink + ?Sized>(val: bool, out: &mut S) -> Resul
 fn parse_sfv_nonneg_int(input: &[u8]) -> Result<u64, sfv::SfvError> {
     let s = crate::trim_ows(input);
     crate::ensure!(!s.is_empty(), sfv::SfvError::InvalidSyntax);
+    if s.len() <= 15 {
+        let mut val = 0u64;
+        let mut all_digits = true;
+        for &b in s {
+            let d = b.wrapping_sub(b'0');
+            if d > 9 {
+                all_digits = false;
+                break;
+            }
+            val = val * 10 + d as u64;
+        }
+        if all_digits {
+            return Ok(val);
+        }
+    }
     let n = sfv::parse_item(s)?.bare.as_int().ok_or(sfv::SfvError::InvalidValue)?;
     crate::ensure!(n >= 0, sfv::SfvError::NumberOutOfRange);
     Ok(n as u64)
 }
 
-#[inline(never)]
-fn encode_sfv_nonneg_int(val: u64, out: &mut dyn ByteSink) -> Result<usize, sfv::SfvError> {
+#[inline]
+fn encode_sfv_nonneg_int<S: ByteSink + ?Sized>(val: u64, out: &mut S) -> Result<usize, sfv::SfvError> {
     crate::ensure!(val <= sfv::MAX_INT as u64, sfv::SfvError::NumberOutOfRange);
     let mut buf = [0u8; 20];
     let n = crate::_swar::write_u64_slice(val, &mut buf).ok_or(sfv::SfvError::Overflow)?;

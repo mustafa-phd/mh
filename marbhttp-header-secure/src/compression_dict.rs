@@ -129,13 +129,13 @@ impl<'a> UseAsDictionary<'a> {
             match (key.len(), first) {
                 (2, b'i') if key == b"id" => {
                     let v = member.as_bare().and_then(BareItem::as_string).ok_or(bad)?;
-                    ensure!(v.len() <= MAX_DICTIONARY_ID_LEN, CompressionDictError::IdTooLong);
+                    ensure!(sfv::unescaped_string_len(v)? <= MAX_DICTIONARY_ID_LEN, CompressionDictError::IdTooLong);
                     id = Some(v);
                 }
                 (4, b't') if key == b"type" => dict_type = Some(member.as_bare().and_then(BareItem::as_token).ok_or(bad)?),
                 (5, b'm') if key == b"match" => {
                     let v = member.as_bare().and_then(BareItem::as_string).ok_or(bad)?;
-                    ensure!(!v.is_empty(), bad);
+                    ensure!(sfv::unescaped_string_len(v)? > 0, bad);
                     match_pattern = Some(v);
                 }
                 (10, b'm') if key == b"match-dest" => {
@@ -154,12 +154,13 @@ impl<'a> UseAsDictionary<'a> {
     fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, CompressionDictError> {
         ensure!(!self.match_pattern.is_empty(), CompressionDictError::InvalidValue);
         if let Some(id) = self.id {
-            ensure!(id.len() <= MAX_DICTIONARY_ID_LEN, CompressionDictError::IdTooLong);
+            let logical_len = sfv::unescaped_string_len(id).unwrap_or(id.len());
+            ensure!(logical_len <= MAX_DICTIONARY_ID_LEN, CompressionDictError::IdTooLong);
         }
         let est = self.match_pattern.len().saturating_add(self.id.map_or(0, <[u8]>::len)).saturating_add(48);
         stage_atomic::<128, _>(out, est, |s| {
             s.try_extend_from_slice(b"match=")?;
-            sfv::write_bare_item(BareItem::String(self.match_pattern), s)?;
+            write_sfv_string_compat(self.match_pattern, s)?;
             if let Some(list) = self.match_dest {
                 s.try_extend_from_slice(b", match-dest=(")?;
                 for (i, item) in list.iter().enumerate() {
@@ -172,7 +173,7 @@ impl<'a> UseAsDictionary<'a> {
             }
             if let Some(id) = self.id {
                 s.try_extend_from_slice(b", id=")?;
-                sfv::write_bare_item(BareItem::String(id), s)?;
+                write_sfv_string_compat(id, s)?;
             }
             if let Some(t) = self.dict_type {
                 s.try_extend_from_slice(b", type=")?;
@@ -256,15 +257,16 @@ impl<'a> DictionaryId<'a> {
         let s = trim_ows(input);
         ensure!(!s.is_empty(), CompressionDictError::Empty);
         let id = sfv::parse_item(s)?.bare.as_string().ok_or(CompressionDictError::InvalidValue)?;
-        ensure!(id.len() <= MAX_DICTIONARY_ID_LEN, CompressionDictError::IdTooLong);
+        ensure!(sfv::unescaped_string_len(id)? <= MAX_DICTIONARY_ID_LEN, CompressionDictError::IdTooLong);
         Ok(Self { id })
     }
 
     /// Transactionally encodes this [`DictionaryId`] as an RFC 9651 String into `out`.
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CompressionDictError> {
-        ensure!(self.id.len() <= MAX_DICTIONARY_ID_LEN, CompressionDictError::IdTooLong);
-        stage_atomic::<128, _>(&mut crate::sink::DynSinkRef(out), self.id.len().saturating_add(2), |s| Ok(sfv::write_bare_item(BareItem::String(self.id), s)?))
+        let logical_len = sfv::unescaped_string_len(self.id).unwrap_or(self.id.len());
+        ensure!(logical_len <= MAX_DICTIONARY_ID_LEN, CompressionDictError::IdTooLong);
+        stage_atomic::<128, _>(&mut crate::sink::DynSinkRef(out), self.id.len().saturating_add(2), |s| write_sfv_string_compat(self.id, s))
     }
 }
 
@@ -353,19 +355,25 @@ impl DictionaryMatchPolicy {
         let Some(dest) = request_dest else {
             return false;
         };
-        first == dest || iter.any(|d| d == dest)
+        sfv::unescaped_string_eq(first, dest) == Ok(true) || iter.any(|d| sfv::unescaped_string_eq(d, dest) == Ok(true))
     }
 
-    /// Matches `target` against `pattern` supporting `*` wildcards in bounded time and O(1) space.
+    /// Matches `target` against `pattern` supporting `*` wildcards in O(N + M) time and O(1) space.
+    ///
+    /// Rejects patterns containing unescaped custom URLPattern regex groups `(...)` per RFC 9842 §2.1.1.
     #[inline]
     pub fn matches_url_pattern(&self, pattern: &[u8], target: &[u8]) -> bool {
-        if pattern.is_empty() || pattern.len() > self.max_pattern_len {
+        if pattern.is_empty() || pattern.len() > self.max_pattern_len || has_custom_regex_group(pattern) {
             return false;
         }
-        wildcard_match_bounded(pattern, target)
+        wildcard_match_linear(pattern, target)
     }
 
     /// Evaluates whether `dict` (served from `dict_uri`) matches `request_uri` and `request_dest`.
+    ///
+    /// Resolves relative `match` URL patterns against `dict_uri`, enforces RFC 9842 §2.1.1
+    /// same-origin and custom-regex-group rejection, handles optional URLPattern query matching,
+    /// and executes wildcard matching in strictly linear O(N + M) time.
     pub fn matches_request(&self, dict: &UseAsDictionary<'_>, dict_uri: &[u8], request_uri: &[u8], request_dest: Option<&[u8]>) -> bool {
         if !self.is_supported_type(dict) || !self.matches_dest(dict, request_dest) {
             return false;
@@ -373,10 +381,81 @@ impl DictionaryMatchPolicy {
         if self.require_same_origin && crate::redirect::same_origin(dict_uri, request_uri) != Ok(true) {
             return false;
         }
+        let mut unesc_buf = [0u8; DEFAULT_MAX_PATTERN_LEN];
+        let raw_pat = if crate::_swar::find_byte_swar(dict.match_pattern, b'\\').is_some() {
+            let mut sink = crate::SliceSink::new(&mut unesc_buf);
+            match sfv::unescape_string(dict.match_pattern, &mut sink) {
+                Ok(n) => &unesc_buf[..n],
+                Err(_) => dict.match_pattern,
+            }
+        } else {
+            dict.match_pattern
+        };
+        let pat_no_frag = strip_fragment(raw_pat);
+        if pat_no_frag.is_empty() || pat_no_frag.len() > self.max_pattern_len || has_custom_regex_group(pat_no_frag) {
+            return false;
+        }
         let req_no_frag = strip_fragment(request_uri);
-        let target = if has_scheme_prefix(dict.match_pattern) { req_no_frag } else { extract_path_and_query(req_no_frag) };
-        self.matches_url_pattern(dict.match_pattern, target)
+        if has_scheme_prefix(pat_no_frag) {
+            let (pat_base, pat_query) = split_query(pat_no_frag);
+            let (req_base, req_query) = split_query(req_no_frag);
+            return wildcard_match_linear(pat_base, req_base) && pat_query.is_none_or(|pq| wildcard_match_linear(pq, req_query.unwrap_or(b"")));
+        }
+        if let Some(after_slashes) = pat_no_frag.strip_prefix(b"//") {
+            let Some(scheme_end) = scheme_colon_index(dict_uri) else {
+                return false;
+            };
+            let mut full_buf = [0u8; DEFAULT_MAX_PATTERN_LEN];
+            let needed = scheme_end + 1 + 2 + after_slashes.len();
+            if needed > full_buf.len() || needed > self.max_pattern_len {
+                return false;
+            }
+            full_buf[..scheme_end].copy_from_slice(&dict_uri[..scheme_end]);
+            full_buf[scheme_end] = b':';
+            full_buf[scheme_end + 1..scheme_end + 3].copy_from_slice(b"//");
+            full_buf[scheme_end + 3..needed].copy_from_slice(after_slashes);
+            let full_pat = &full_buf[..needed];
+            let (pat_base, pat_query) = split_query(full_pat);
+            let (req_base, req_query) = split_query(req_no_frag);
+            return wildcard_match_linear(pat_base, req_base) && pat_query.is_none_or(|pq| wildcard_match_linear(pq, req_query.unwrap_or(b"")));
+        }
+        let req_pq = extract_path_and_query(req_no_frag);
+        let (req_path, req_query) = split_query(req_pq);
+        let (pat_path_raw, pat_query) = split_query(pat_no_frag);
+        let mut resolved_buf = [0u8; DEFAULT_MAX_PATTERN_LEN];
+        let pat_path: &[u8] = if pat_path_raw.is_empty() && pat_query.is_some() {
+            // Query-only pattern like "?v=*" inherits the dictionary's path.
+            split_query(extract_path_and_query(strip_fragment(dict_uri))).0
+        } else if pat_path_raw.starts_with(b"/") {
+            if has_dot_segment(pat_path_raw) {
+                let Some(n) = resolve_dot_segments(pat_path_raw, &mut resolved_buf) else {
+                    return false;
+                };
+                &resolved_buf[..n]
+            } else {
+                pat_path_raw
+            }
+        } else {
+            let dict_path = split_query(extract_path_and_query(strip_fragment(dict_uri))).0;
+            let dir_end = dict_path.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
+            let dir = if dir_end > 0 { &dict_path[..dir_end] } else { b"/".as_slice() };
+            let Some(n) = resolve_relative_path(dir, pat_path_raw, &mut resolved_buf) else {
+                return false;
+            };
+            if n > self.max_pattern_len {
+                return false;
+            }
+            &resolved_buf[..n]
+        };
+        wildcard_match_linear(pat_path, req_path) && pat_query.is_none_or(|pq| wildcard_match_linear(pq, req_query.unwrap_or(b"")))
     }
+}
+
+#[inline]
+fn write_sfv_string_compat(val: &[u8], s: &mut dyn ByteSink) -> Result<(), CompressionDictError> {
+    let bare = if sfv::unescaped_string_len(val).is_ok() { BareItem::RawString(val) } else { BareItem::String(val) };
+    sfv::write_bare_item(bare, s)?;
+    Ok(())
 }
 
 #[inline]
@@ -385,9 +464,141 @@ fn strip_fragment(uri: &[u8]) -> &[u8] {
 }
 
 #[inline]
-fn has_scheme_prefix(s: &[u8]) -> bool {
+fn split_query(s: &[u8]) -> (&[u8], Option<&[u8]>) {
+    let q = crate::find_byte_from(s, 0, b'?');
+    if q < s.len() {
+        (&s[..q], Some(&s[q + 1..]))
+    } else {
+        (s, None)
+    }
+}
+
+#[inline]
+fn scheme_colon_index(s: &[u8]) -> Option<usize> {
     let colon = crate::find_byte_from(s, 0, b':');
-    colon > 0 && s.get(colon..colon + 3) == Some(b"://")
+    if colon > 0 && s.get(colon..colon + 3) == Some(b"://") {
+        Some(colon)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn has_scheme_prefix(s: &[u8]) -> bool {
+    scheme_colon_index(s).is_some()
+}
+
+/// Returns `true` if `pattern` contains an unescaped URLPattern custom regular expression group `(...)`.
+#[inline]
+fn has_custom_regex_group(pattern: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < pattern.len() {
+        let b = pattern[i];
+        if b == b'\\' {
+            i = i.saturating_add(2);
+            continue;
+        }
+        if b == b'(' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[inline]
+fn has_dot_segment(path: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i + 1 < path.len() {
+        if path[i] == b'/' && path[i + 1] == b'.' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn resolve_relative_path(base_dir: &[u8], rel: &[u8], out: &mut [u8]) -> Option<usize> {
+    let combined_len = base_dir.len().checked_add(rel.len())?;
+    if combined_len > out.len() {
+        return None;
+    }
+    if !has_dot_segment(base_dir) && !rel.starts_with(b".") && !has_dot_segment(rel) {
+        out[..base_dir.len()].copy_from_slice(base_dir);
+        out[base_dir.len()..combined_len].copy_from_slice(rel);
+        return Some(combined_len);
+    }
+    let mut tmp = [0u8; DEFAULT_MAX_PATTERN_LEN];
+    if combined_len > tmp.len() {
+        return None;
+    }
+    tmp[..base_dir.len()].copy_from_slice(base_dir);
+    tmp[base_dir.len()..combined_len].copy_from_slice(rel);
+    resolve_dot_segments(&tmp[..combined_len], out)
+}
+
+/// RFC 3986 §5.2.4 `remove_dot_segments` into a fixed stack buffer.
+fn resolve_dot_segments(input: &[u8], out: &mut [u8]) -> Option<usize> {
+    let mut len = 0usize;
+    let mut i = 0usize;
+    while i < input.len() {
+        let leading_slash = input[i] == b'/';
+        if leading_slash {
+            i += 1;
+        }
+        let seg_start = i;
+        while i < input.len() && input[i] != b'/' {
+            i += 1;
+        }
+        let seg = &input[seg_start..i];
+        if seg == b"." {
+            if i == input.len() && (len == 0 || out[len - 1] != b'/') {
+                if len >= out.len() {
+                    return None;
+                }
+                out[len] = b'/';
+                len += 1;
+            }
+        } else if seg == b".." {
+            if len > 0 && out[len - 1] == b'/' {
+                len -= 1;
+            }
+            while len > 0 && out[len - 1] != b'/' {
+                len -= 1;
+            }
+            if len > 0 && out[len - 1] == b'/' {
+                len -= 1;
+            }
+            if i == input.len() {
+                if len >= out.len() {
+                    return None;
+                }
+                out[len] = b'/';
+                len += 1;
+            }
+        } else {
+            if leading_slash || len == 0 {
+                if len >= out.len() {
+                    return None;
+                }
+                out[len] = b'/';
+                len += 1;
+            }
+            if len.checked_add(seg.len())? > out.len() {
+                return None;
+            }
+            out[len..len + seg.len()].copy_from_slice(seg);
+            len += seg.len();
+        }
+    }
+    if len == 0 {
+        if out.is_empty() {
+            return None;
+        }
+        out[0] = b'/';
+        len = 1;
+    }
+    Some(len)
 }
 
 #[inline]
@@ -408,34 +619,120 @@ fn extract_path_and_query(uri: &[u8]) -> &[u8] {
     }
 }
 
-fn wildcard_match_bounded(pattern: &[u8], text: &[u8]) -> bool {
-    let max_steps = pattern.len().saturating_add(text.len()).saturating_mul(4).max(64);
-    let (mut pi, mut ti, mut steps) = (0usize, 0usize, 0usize);
-    let (mut star_p, mut star_t) = (None::<usize>, 0usize);
-    while ti < text.len() {
-        steps += 1;
-        if steps > max_steps {
-            return false;
+/// Strictly linear-time O(N + M) wildcard matcher (`*` matches any byte sequence) with O(1) space.
+fn wildcard_match_linear(pattern: &[u8], text: &[u8]) -> bool {
+    let Some(first_star) = crate::_swar::find_byte_swar(pattern, b'*') else {
+        return pattern == text;
+    };
+    let prefix = &pattern[..first_star];
+    if !text.starts_with(prefix) {
+        return false;
+    }
+    let mut rem_text = &text[prefix.len()..];
+    let mut last_star = pattern.len();
+    while last_star > first_star {
+        last_star -= 1;
+        if pattern[last_star] == b'*' {
+            break;
         }
-        if pi < pattern.len() && pattern[pi] == b'*' {
-            while pi < pattern.len() && pattern[pi] == b'*' {
-                pi += 1;
+    }
+    let suffix = &pattern[last_star + 1..];
+    if !rem_text.ends_with(suffix) {
+        return false;
+    }
+    rem_text = &rem_text[..rem_text.len() - suffix.len()];
+    if first_star == last_star {
+        return true;
+    }
+    let mut middle = &pattern[first_star + 1..last_star];
+    while !middle.is_empty() {
+        let (seg, next_mid) = match crate::_swar::find_byte_swar(middle, b'*') {
+            Some(i) => (&middle[..i], &middle[i + 1..]),
+            None => (middle, b"".as_slice()),
+        };
+        middle = next_mid;
+        if seg.is_empty() {
+            continue;
+        }
+        let Some(pos) = find_subslice_two_way(rem_text, seg) else {
+            return false;
+        };
+        rem_text = &rem_text[pos + seg.len()..];
+    }
+    true
+}
+
+/// Computes the maximal suffix of `needle` under either normal (`REVERSE == false`) or reversed
+/// (`REVERSE == true`) byte ordering for Crochemore-Perrin Two-Way string matching.
+#[inline]
+fn maximal_suffix<const REVERSE: bool>(needle: &[u8]) -> (usize, usize) {
+    let (mut ms, mut j, mut k, mut p) = (usize::MAX, 0usize, 1usize, 1usize);
+    while j + k < needle.len() {
+        let a = needle[j + k];
+        let b = needle[ms.wrapping_add(k)];
+        let lt = if REVERSE { a > b } else { a < b };
+        if lt {
+            j += k;
+            k = 1;
+            p = j.wrapping_sub(ms);
+        } else if a == b {
+            if k != p {
+                k += 1;
+            } else {
+                j += p;
+                k = 1;
             }
-            star_p = Some(pi);
-            star_t = ti;
-        } else if pi < pattern.len() && pattern[pi] == text[ti] {
-            pi += 1;
-            ti += 1;
-        } else if let Some(sp) = star_p {
-            star_t += 1;
-            ti = star_t;
-            pi = sp;
         } else {
-            return false;
+            ms = j;
+            j = ms.wrapping_add(1);
+            k = 1;
+            p = 1;
         }
     }
-    while pi < pattern.len() && pattern[pi] == b'*' {
-        pi += 1;
+    (ms.wrapping_add(1), p)
+}
+
+/// O(N + M) worst-case, O(1)-space Crochemore-Perrin Two-Way substring search.
+fn find_subslice_two_way(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let n = needle.len();
+    if n == 0 {
+        return Some(0);
     }
-    pi == pattern.len()
+    if n > haystack.len() {
+        return None;
+    }
+    if n == 1 {
+        return crate::_swar::find_byte_swar(haystack, needle[0]);
+    }
+    let (s1, p1) = maximal_suffix::<false>(needle);
+    let (s2, p2) = maximal_suffix::<true>(needle);
+    let (split, mut period) = if s1 >= s2 { (s1, p1) } else { (s2, p2) };
+    let is_periodic = needle[..split] == needle[period..period + split];
+    if !is_periodic {
+        period = split.max(n - split) + 1;
+    }
+    let mut pos = 0usize;
+    let mut memory = 0usize;
+    let limit = haystack.len() - n;
+    while pos <= limit {
+        let mut i = split.max(memory);
+        while i < n && needle[i] == haystack[pos + i] {
+            i += 1;
+        }
+        if i < n {
+            pos += i - split + 1;
+            memory = 0;
+            continue;
+        }
+        let mut j = split;
+        while j > memory && needle[j - 1] == haystack[pos + j - 1] {
+            j -= 1;
+        }
+        if j <= memory {
+            return Some(pos);
+        }
+        pos += period;
+        memory = if is_periodic { n - period } else { 0 };
+    }
+    None
 }

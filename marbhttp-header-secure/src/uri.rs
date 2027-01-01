@@ -2122,7 +2122,7 @@ struct ValidatedUri<'a> {
 }
 impl ValidatedUri<'_> {
     #[inline]
-    fn write_parts(&self, s: &mut dyn ByteSink) -> Result<(), UriBuildError> {
+    fn write_parts<S: ByteSink + ?Sized>(&self, s: &mut S) -> Result<(), UriBuildError> {
         if matches!(self.form, TargetForm::Asterisk) {
             s.try_push(b'*')?;
             return Ok(());
@@ -2157,10 +2157,7 @@ impl ValidatedUri<'_> {
     }
     #[inline(never)]
     fn write_long_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, UriBuildError> {
-        if out.is_unbounded() {
-            out.reserve(self.total_len);
-        }
-        write_atomic(out, |s| self.write_parts(s))
+        crate::sink::stage_atomic::<256, UriBuildError>(out, self.total_len, |s| self.write_parts(s))
     }
 }
 /// Borrowed, zero-allocation builder for validated RFC 9112 §3.2 HTTP request-targets.
@@ -2847,24 +2844,39 @@ pub fn encode_query_pairs<S: ByteSink + ?Sized>(pairs: &[(&[u8], &[u8])], out: &
         }
         total += usize::from(idx > 0) + k.len() + 1 + v.len();
     }
-    if all_safe
-        && !out.claim_is_zero_fill()
-        && let Some(dst) = out.try_claim_slice(total)
-    {
-        let mut pos = 0usize;
-        for (idx, &(k, v)) in pairs.iter().enumerate() {
-            if idx > 0 {
-                dst[pos] = b'&';
+    if all_safe {
+        if !out.claim_is_zero_fill()
+            && let Some(dst) = out.try_claim_slice(total)
+        {
+            let mut pos = 0usize;
+            for (idx, &(k, v)) in pairs.iter().enumerate() {
+                if idx > 0 {
+                    dst[pos] = b'&';
+                    pos += 1;
+                }
+                dst[pos..pos + k.len()].copy_from_slice(k);
+                pos += k.len();
+                dst[pos] = b'=';
                 pos += 1;
+                dst[pos..pos + v.len()].copy_from_slice(v);
+                pos += v.len();
             }
-            dst[pos..pos + k.len()].copy_from_slice(k);
-            pos += k.len();
-            dst[pos] = b'=';
-            pos += 1;
-            dst[pos..pos + v.len()].copy_from_slice(v);
-            pos += v.len();
+            return Ok(total);
         }
-        return Ok(total);
+        if out.is_unbounded() {
+            out.reserve(total);
+        }
+        return write_atomic(out, |s| {
+            for (idx, &(k, v)) in pairs.iter().enumerate() {
+                if idx > 0 {
+                    s.try_push(b'&')?;
+                }
+                s.try_extend_from_slice(k)?;
+                s.try_push(b'=')?;
+                s.try_extend_from_slice(v)?;
+            }
+            Ok::<(), UriBuildError>(())
+        });
     }
     let est: usize = if out.is_unbounded() { pairs.iter().map(|(k, v)| k.len() + v.len() + 2).sum() } else { 0 };
     crate::sink::stage_atomic::<128, _>(&mut crate::sink::DynSinkRef(out), est, |st| {

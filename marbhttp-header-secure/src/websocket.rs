@@ -51,29 +51,44 @@ fn trim_ws_input(input: &[u8]) -> Result<&[u8], WebSocketError> {
     Ok(s)
 }
 #[inline]
-fn parse_ws_list(input: &[u8], err: WebSocketError, mut item_end: impl FnMut(&[u8], usize) -> Result<usize, WebSocketError>) -> Result<&[u8], WebSocketError> {
+fn parse_ws_list(input: &[u8], err: WebSocketError, mut item_end: impl FnMut(&[u8], usize) -> Result<(usize, bool), WebSocketError>) -> Result<(&[u8], bool), WebSocketError> {
     let s = trim_ws_input(input)?;
-    let (mut i, mut count) = (0usize, 0usize);
+    let (mut i, mut count, mut canonical) = (0usize, 0usize, true);
     while i < s.len() {
-        i = skip_ows_comma(s, i);
-        if i >= s.len() {
+        let start = skip_ows_comma(s, i);
+        if start >= s.len() {
+            canonical = false;
             break;
         }
-        let end = match item_end(s, i) {
-            Ok(e) => e,
+        if count == 0 {
+            if start != 0 {
+                canonical = false;
+            }
+        } else if start != i + 1 || s[i] != b' ' {
+            canonical = false;
+        }
+        let (end, item_canon) = match item_end(s, start) {
+            Ok(res) => res,
             Err(e) => return Err(classify_ws_err(s, e)),
         };
+        canonical &= item_canon;
         i = skip_ows(s, end);
+        if i != end {
+            canonical = false;
+        }
         count += 1;
         if i < s.len() {
             if s[i] != b',' {
                 return Err(classify_ws_err(s, err));
             }
             i += 1;
+            if i >= s.len() {
+                canonical = false;
+            }
         }
     }
     ensure!(count > 0, WebSocketError::Empty);
-    Ok(s)
+    Ok((s, canonical))
 }
 #[inline]
 fn validate_b64_fixed<const N: usize>(input: &[u8], expected_pad: usize, invalid_err: WebSocketError) -> Result<[u8; N], WebSocketError> {
@@ -160,27 +175,27 @@ impl core::iter::FusedIterator for UpgradeIter<'_> {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Upgrade<'a> {
     raw: &'a [u8],
+    canonical: bool,
 }
 impl<'a> Upgrade<'a> {
     #[doc = "Returns a canonical `Upgrade: websocket` header value."]
     #[inline(always)]
     pub const fn websocket() -> Upgrade<'static> {
-        Upgrade { raw: b"websocket" }
+        Upgrade { raw: b"websocket", canonical: true }
     }
     #[doc = "Parses and validates an RFC 9110 §7.8 `Upgrade` protocol list."]
     pub fn parse(input: &'a [u8]) -> Result<Self, WebSocketError> {
-        Ok(Self {
-            raw: parse_ws_list(input, WebSocketError::InvalidProtocol, |s, i| {
-                let mut e = scan_tchar_end(s, i);
-                ensure!(e > i, WebSocketError::InvalidProtocol);
-                if e < s.len() && s[e] == b'/' {
-                    let vs = e + 1;
-                    e = scan_tchar_end(s, vs);
-                    ensure!(e > vs, WebSocketError::InvalidProtocol);
-                }
-                Ok(e)
-            })?,
-        })
+        let (raw, canonical) = parse_ws_list(input, WebSocketError::InvalidProtocol, |s, i| {
+            let mut e = scan_tchar_end(s, i);
+            ensure!(e > i, WebSocketError::InvalidProtocol);
+            if e < s.len() && s[e] == b'/' {
+                let vs = e + 1;
+                e = scan_tchar_end(s, vs);
+                ensure!(e > vs, WebSocketError::InvalidProtocol);
+            }
+            Ok((e, true))
+        })?;
+        Ok(Self { raw, canonical })
     }
     #[doc = "Returns the validated raw wire slice."]
     #[inline(always)]
@@ -219,11 +234,18 @@ impl<'a> Upgrade<'a> {
     #[doc = "Transactionally encodes this `Upgrade` header value into `out` in canonical `\", \"` form."]
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
+        if self.canonical {
+            out.try_extend_from_slice(self.raw)?;
+            return Ok(self.raw.len());
+        }
         encode_ws_list(out, self.raw.len(), 8, |s| self.write_to(s))
     }
 }
 impl fmt::Display for Upgrade<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.canonical {
+            return f.write_str(core::str::from_utf8(self.raw).unwrap_or(""));
+        }
         self.write_to(&mut FmtWsWriter(f))
     }
 }
@@ -517,17 +539,17 @@ impl core::iter::FusedIterator for SecWebSocketProtocolIter<'_> {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SecWebSocketProtocol<'a> {
     raw: &'a [u8],
+    canonical: bool,
 }
 impl<'a> SecWebSocketProtocol<'a> {
     #[doc = "Parses and validates a non-empty comma-separated `Sec-WebSocket-Protocol` token list."]
     pub fn parse(input: &'a [u8]) -> Result<Self, WebSocketError> {
-        Ok(Self {
-            raw: parse_ws_list(input, WebSocketError::InvalidSubprotocol, |s, i| {
-                let e = scan_tchar_end(s, i);
-                ensure!(e > i, WebSocketError::InvalidSubprotocol);
-                Ok(e)
-            })?,
-        })
+        let (raw, canonical) = parse_ws_list(input, WebSocketError::InvalidSubprotocol, |s, i| {
+            let e = scan_tchar_end(s, i);
+            ensure!(e > i, WebSocketError::InvalidSubprotocol);
+            Ok((e, true))
+        })?;
+        Ok(Self { raw, canonical })
     }
     #[doc = "Validates a single subprotocol token (e.g. for server `101 Switching Protocols` responses)."]
     #[inline]
@@ -536,7 +558,7 @@ impl<'a> SecWebSocketProtocol<'a> {
         if !is_tchar(token) {
             return Err(classify_ws_err(token, WebSocketError::InvalidSubprotocol));
         }
-        Ok(Self { raw: token })
+        Ok(Self { raw: token, canonical: true })
     }
     #[doc = "Returns the validated raw wire slice."]
     #[inline(always)]
@@ -640,11 +662,18 @@ impl<'a> SecWebSocketProtocol<'a> {
     #[doc = "Transactionally encodes this `Sec-WebSocket-Protocol` value into `out` in canonical `\", \"` form."]
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
+        if self.canonical {
+            out.try_extend_from_slice(self.raw)?;
+            return Ok(self.raw.len());
+        }
         encode_ws_list(out, self.raw.len(), 8, |s| self.write_to(s))
     }
 }
 impl fmt::Display for SecWebSocketProtocol<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.canonical {
+            return f.write_str(core::str::from_utf8(self.raw).unwrap_or(""));
+        }
         self.write_to(&mut FmtWsWriter(f))
     }
 }
@@ -712,31 +741,47 @@ impl<'a> WebSocketExtension<'a> {
     }
 }
 #[inline]
-fn scan_extension_end(s: &[u8], start: usize) -> Result<(usize, usize), WebSocketError> {
+fn scan_extension_end(s: &[u8], start: usize) -> Result<(usize, usize, bool), WebSocketError> {
     let ne = scan_tchar_end(s, start);
     ensure!(ne > start, WebSocketError::InvalidExtension);
+    let mut prev_end = ne;
     let mut i = skip_ows(s, ne);
+    let mut canonical = i == prev_end;
     while i < s.len() && s[i] == b';' {
-        i = skip_ows(s, i + 1);
+        let semi = i;
+        i = skip_ows(s, semi + 1);
+        if i != semi + 2 || s.get(semi + 1) != Some(&b' ') {
+            canonical = false;
+        }
         let pne = scan_tchar_end(s, i);
         ensure!(pne > i, WebSocketError::InvalidExtension);
+        prev_end = pne;
         i = skip_ows(s, pne);
+        if i != prev_end {
+            canonical = false;
+        }
         if i < s.len() && s[i] == b'=' {
-            i = skip_ows(s, i + 1);
+            let eq = i;
+            i = skip_ows(s, eq + 1);
+            if i != eq + 1 {
+                canonical = false;
+            }
             ensure!(i < s.len(), WebSocketError::InvalidExtension);
-            i = skip_ows(
-                s,
-                if s[i] == b'"' {
-                    scan_quoted_checked(s, i + 1, is_ctl_byte, WebSocketError::InvalidControlByte, WebSocketError::InvalidExtension)?.1
-                } else {
-                    let ve = scan_tchar_end(s, i);
-                    ensure!(ve > i, WebSocketError::InvalidExtension);
-                    ve
-                },
-            );
+            let ve = if s[i] == b'"' {
+                scan_quoted_checked(s, i + 1, is_ctl_byte, WebSocketError::InvalidControlByte, WebSocketError::InvalidExtension)?.1
+            } else {
+                let ve = scan_tchar_end(s, i);
+                ensure!(ve > i, WebSocketError::InvalidExtension);
+                ve
+            };
+            prev_end = ve;
+            i = skip_ows(s, ve);
+            if i != prev_end {
+                canonical = false;
+            }
         }
     }
-    Ok((ne, i))
+    Ok((ne, i, canonical))
 }
 #[inline(always)]
 fn scan_extension_end_trusted(s: &[u8], start: usize) -> Option<(usize, usize)> {
@@ -773,11 +818,16 @@ impl core::iter::FusedIterator for SecWebSocketExtensionsIter<'_> {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SecWebSocketExtensions<'a> {
     raw: &'a [u8],
+    canonical: bool,
 }
 impl<'a> SecWebSocketExtensions<'a> {
     #[doc = "Parses and validates an RFC 6455 §9.1 `Sec-WebSocket-Extensions` header value."]
     pub fn parse(input: &'a [u8]) -> Result<Self, WebSocketError> {
-        Ok(Self { raw: parse_ws_list(input, WebSocketError::InvalidExtension, |s, i| Ok(scan_extension_end(s, i)?.1))? })
+        let (raw, canonical) = parse_ws_list(input, WebSocketError::InvalidExtension, |s, i| {
+            let (_, end, ext_canon) = scan_extension_end(s, i)?;
+            Ok((end, ext_canon))
+        })?;
+        Ok(Self { raw, canonical })
     }
     #[doc = "Returns the validated raw wire slice."]
     #[inline(always)]
@@ -821,11 +871,18 @@ impl<'a> SecWebSocketExtensions<'a> {
     #[doc = "Transactionally encodes this `Sec-WebSocket-Extensions` value into `out`."]
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
+        if self.canonical {
+            out.try_extend_from_slice(self.raw)?;
+            return Ok(self.raw.len());
+        }
         encode_ws_list(out, self.raw.len(), 16, |s| self.write_to(s))
     }
 }
 impl fmt::Display for SecWebSocketExtensions<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.canonical {
+            return f.write_str(core::str::from_utf8(self.raw).unwrap_or(""));
+        }
         self.write_to(&mut FmtWsWriter(f))
     }
 }
