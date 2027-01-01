@@ -31,7 +31,7 @@ fn no_std_allowlist_ndjson_decompression_wrap_and_timeout_clock() {
     assert!(tbody.clock().reads.get() > 0);
 }
 
-#[cfg(feature = "alloc")]
+#[cfg(feature = "std")]
 mod alloc_coverage {
     extern crate alloc;
     use alloc::vec::Vec;

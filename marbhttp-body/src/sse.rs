@@ -840,6 +840,36 @@ macro_rules! impl_sse_stream_encoder {
             fn wire_written(&self) -> u64 { let $s = self; $target.wire_written() }
             #[inline(always)]
             fn reset(&mut self) { let $s = self; $target.reset() }
+            #[cfg(feature = "std")]
+            #[inline(always)]
+            fn write_data_vectored<W: std::io::Write>(&mut self, data: &[u8], writer: &mut W, scratch: &mut std::vec::Vec<u8>) -> Result<usize, $crate::sse::SseWriteError> {
+                let $s = self;
+                $crate::sse::SseStreamEncoder::write_data_vectored(&mut $target, data, writer, scratch)
+            }
+            #[cfg(feature = "std")]
+            #[inline(always)]
+            fn write_event_vectored<W: std::io::Write>(&mut self, event_type: &[u8], writer: &mut W, scratch: &mut std::vec::Vec<u8>) -> Result<usize, $crate::sse::SseWriteError> {
+                let $s = self;
+                $crate::sse::SseStreamEncoder::write_event_vectored(&mut $target, event_type, writer, scratch)
+            }
+            #[cfg(feature = "std")]
+            #[inline(always)]
+            fn write_id_vectored<W: std::io::Write>(&mut self, id: &[u8], writer: &mut W, scratch: &mut std::vec::Vec<u8>) -> Result<usize, $crate::sse::SseWriteError> {
+                let $s = self;
+                $crate::sse::SseStreamEncoder::write_id_vectored(&mut $target, id, writer, scratch)
+            }
+            #[cfg(feature = "std")]
+            #[inline(always)]
+            fn write_comment_vectored<W: std::io::Write>(&mut self, text: &[u8], writer: &mut W, scratch: &mut std::vec::Vec<u8>) -> Result<usize, $crate::sse::SseWriteError> {
+                let $s = self;
+                $crate::sse::SseStreamEncoder::write_comment_vectored(&mut $target, text, writer, scratch)
+            }
+            #[cfg(feature = "std")]
+            #[inline(always)]
+            fn write_encode_event_vectored<W: std::io::Write>(&mut self, ev: &$crate::sse::SseEvent<'_>, writer: &mut W, scratch: &mut std::vec::Vec<u8>) -> Result<usize, $crate::sse::SseWriteError> {
+                let $s = self;
+                $crate::sse::SseStreamEncoder::write_encode_event_vectored(&mut $target, ev, writer, scratch)
+            }
         }
     };
 }

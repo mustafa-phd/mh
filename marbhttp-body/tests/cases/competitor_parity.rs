@@ -39,10 +39,10 @@ fn content_encoding_token_parsing_no_std() {
 #[cfg(feature = "alloc")]
 use crate::mp_common::driver as mp_driver;
 
-#[cfg(feature = "alloc")]
-use marbhttp_body::codec::{
-    parse_content_encoding, CodecBody, CompressionLevel, ContentEncodingDecoder, ContentEncodingEncoder, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, StreamCodec, ZlibDecoder, ZlibEncoder,
-};
+#[cfg(all(feature = "deflate", feature = "brotli", feature = "zstd"))]
+use marbhttp_body::codec::ContentEncodingEncoder;
+#[cfg(feature = "deflate")]
+use marbhttp_body::codec::{parse_content_encoding, CodecBody, CompressionLevel, ContentEncodingDecoder, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, StreamCodec, ZlibDecoder, ZlibEncoder};
 #[cfg(feature = "std")]
 use marbhttp_body::codec::{CodecReader, CodecWriter};
 #[cfg(feature = "alloc")]
@@ -54,7 +54,7 @@ use std::io::{self, Cursor, Read, Write};
 #[cfg(feature = "std")]
 use std::sync::{Arc, Mutex};
 
-#[cfg(feature = "alloc")]
+#[cfg(feature = "deflate")]
 fn decode_incremental<D: StreamCodec>(dec: &mut D, input: &[u8], is_eof: bool) -> (alloc::vec::Vec<u8>, bool) {
     let (mut out, mut pos) = (alloc::vec::Vec::new(), 0usize);
     let fin = crate::common::codec::drain_codec(dec, input, &mut pos, &mut out, is_eof, 64);
@@ -65,7 +65,7 @@ fn decode_incremental<D: StreamCodec>(dec: &mut D, input: &[u8], is_eof: bool) -
 #[cfg(feature = "alloc")]
 use crate::common::codec::assert_send;
 
-#[cfg(feature = "alloc")]
+#[cfg(feature = "deflate")]
 fn verify_sync_flush_pair<E: StreamCodec, D: StreamCodec>(mut enc: E, mut dec: D, out_step: usize) {
     for frame in [
         b"event: message\ndata: {\"seq\":1,\"msg\":\"hello streaming world\"}\n\n".as_slice(),
@@ -84,7 +84,7 @@ fn verify_sync_flush_pair<E: StreamCodec, D: StreamCodec>(mut enc: E, mut dec: D
     assert!(fin4 && d4.is_empty());
 }
 
-#[cfg(feature = "alloc")]
+#[cfg(feature = "deflate")]
 #[test]
 fn sync_flush_incremental_decompression_deflate_gzip_zlib_all_levels() {
     for level in [CompressionLevel::None, CompressionLevel::Fast, CompressionLevel::Default] {
@@ -141,7 +141,7 @@ fn multipart_body_is_send_boxed_and_supports_custom_part_headers() {
     }
 }
 
-#[cfg(feature = "alloc")]
+#[cfg(feature = "deflate")]
 #[test]
 fn content_encoding_parse_and_stacked_body_decoding() {
     use alloc::vec;
@@ -243,7 +243,7 @@ fn codec_reader_from_content_encoding_stacked() {
     assert_eq!(out, plain);
 }
 
-#[cfg(feature = "alloc")]
+#[cfg(all(feature = "deflate", feature = "brotli", feature = "zstd"))]
 #[test]
 fn content_encoding_encoder_and_codec_body_encode() {
     crate::common::assert_send_sync::<ContentEncodingEncoder>();
@@ -363,7 +363,7 @@ fn content_encoding_decoder_single_and_stacked_read_to_end_and_reset() {
     }
 }
 
-#[cfg(feature = "alloc")]
+#[cfg(feature = "deflate")]
 #[test]
 fn content_encoding_decoder_reset_single_and_stacked_alloc() {
     use marbhttp_body::codec::{ContentEncodingDecoder, GzipEncoder, StreamCodec, ZlibEncoder};
@@ -451,7 +451,7 @@ fn body_multipart_streaming_early_drop_constraints_and_errors() {
     assert_eq!(mp_err.next_field().unwrap_err(), BodyMultipartError::Body("boom"));
 }
 
-#[cfg(feature = "alloc")]
+#[cfg(all(feature = "deflate", feature = "brotli", feature = "zstd"))]
 #[test]
 fn codec_body_sync_flush_all_encoders() {
     use core::cell::Cell;
@@ -531,7 +531,7 @@ fn codec_body_sync_flush_all_encoders() {
     verify_sync_flush(BrotliEncoder::new(), BrotliDecoder::new());
 }
 
-#[cfg(feature = "alloc")]
+#[cfg(all(feature = "brotli", feature = "zstd"))]
 #[test]
 fn brotli_shared_dictionary_and_rfc9842_dcb_dcz() {
     use marbhttp_body::codec::{

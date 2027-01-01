@@ -608,7 +608,7 @@ fn form_encode_safe_run_tail_after_unsafe_byte_regression() {
     }
 }
 
-#[cfg(feature = "alloc")]
+#[cfg(feature = "deflate")]
 #[test]
 fn sse_body_and_body_sse_compose_with_codec_body_and_digest_body() {
     extern crate alloc;

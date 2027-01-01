@@ -245,14 +245,23 @@ pub struct TranscodeDecision {
 
 fn to_hs_policy(policy: &TranscodePolicy, origin: Option<ContentEncoding>) -> marbhttp_header_secure::transcode::TranscodePolicy {
     use marbhttp_header_secure::transcode::{self as hs, TranscodeEncoding as HsEnc};
-    let mut pref = [HsEnc::Dcb; 5];
+    let mut pref = [HsEnc::Identity; 5];
+    let mut count = 0usize;
     let mut i = 0;
     while i < 5 {
         let enc = policy.preference[i];
         if policy.allowed_client.allows(enc) {
-            pref[i] = to_hs_encoding(enc);
+            pref[count] = to_hs_encoding(enc);
+            count += 1;
         }
         i += 1;
+    }
+    if count > 0 {
+        let fill = pref[0];
+        while count < 5 {
+            pref[count] = fill;
+            count += 1;
+        }
     }
     let prefer_pt = policy.prefer_pass_through && origin.is_none_or(|o| policy.allowed_client.allows(o));
     hs::TranscodePolicy::new()
@@ -266,22 +275,28 @@ fn to_hs_policy(policy: &TranscodePolicy, origin: Option<ContentEncoding>) -> ma
 }
 
 fn map_hs_plan(origin_override: Option<ContentEncoding>, has_explicit_etag: bool, hs_plan: marbhttp_header_secure::transcode::TranscodePlan, policy: &TranscodePolicy) -> Result<TranscodeDecision, CE> {
-    use marbhttp_header_secure::transcode::{TranscodeAction as HsAction, TranscodeGuardReason as HsGuard};
+    use marbhttp_header_secure::transcode::TranscodeAction as HsAction;
     let (origin, target, action, guard_reason) = match hs_plan.action {
         HsAction::PassThrough { encoding, guard } => {
-            if matches!(guard, Some(HsGuard::TooSmall | HsGuard::IncompressibleContentType)) && !policy.allowed_client.allows(ContentEncoding::Identity) {
+            let orig = origin_override.or_else(|| encoding.and_then(from_hs_encoding)).unwrap_or(ContentEncoding::Identity);
+            if !policy.allowed_origin.allows(orig) || !policy.allowed_client.allows(orig) {
                 return Err(CE::UnsupportedEncoding);
             }
-            let orig = origin_override.or_else(|| encoding.and_then(from_hs_encoding)).unwrap_or(ContentEncoding::Identity);
             (orig, orig, TranscodeAction::PassThrough(orig), guard)
         }
         HsAction::Encode(to) => {
+            if !policy.allowed_origin.allows(ContentEncoding::Identity) {
+                return Err(CE::UnsupportedEncoding);
+            }
             let to = from_hs_encoding(to).ok_or(CE::UnsupportedEncoding)?;
+            if !policy.allowed_client.allows(to) {
+                return Err(CE::UnsupportedEncoding);
+            }
             (ContentEncoding::Identity, to, TranscodeAction::Encode(to), None)
         }
         HsAction::Decode(from) => {
             let orig = origin_override.or_else(|| from_hs_encoding(from)).ok_or(CE::UnsupportedEncoding)?;
-            if !policy.allowed_origin.allows(orig) {
+            if !policy.allowed_origin.allows(orig) || !policy.allowed_client.allows(ContentEncoding::Identity) {
                 return Err(CE::UnsupportedEncoding);
             }
             (orig, ContentEncoding::Identity, TranscodeAction::Decode(orig), None)
@@ -292,6 +307,9 @@ fn map_hs_plan(origin_override: Option<ContentEncoding>, has_explicit_etag: bool
                 return Err(CE::UnsupportedEncoding);
             }
             let to = from_hs_encoding(to).ok_or(CE::UnsupportedEncoding)?;
+            if !policy.allowed_client.allows(to) {
+                return Err(CE::UnsupportedEncoding);
+            }
             (orig, to, TranscodeAction::Transcode { from: orig, to }, None)
         }
         _ => return Err(CE::UnsupportedEncoding),

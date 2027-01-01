@@ -8,12 +8,14 @@ extern crate alloc;
 
 #[cfg(feature = "std")]
 use crate::clock;
-#[cfg(feature = "alloc")]
+#[cfg(feature = "std")]
 use marbhttp_body_secure::codec::{CodecError, GzipEncoder, ZlibEncoder};
 #[cfg(feature = "alloc")]
 use marbhttp_body_secure::multipart::{MultipartBody, MultipartBodyBuilder, MultipartError, SecureMultipartBodyBuilder, SecureMultipartConfig};
+#[cfg(feature = "std")]
+use marbhttp_body_secure::SecureDecompressionConfig;
 #[cfg(feature = "alloc")]
-use marbhttp_body_secure::{Body, Full, SecureDecompressionConfig};
+use marbhttp_body_secure::{Body, Full};
 #[cfg(feature = "std")]
 use {
     crate::common::io::assert_io_err,
@@ -27,7 +29,7 @@ use {
 #[cfg(feature = "alloc")]
 use crate::common::codec::assert_send;
 
-#[cfg(feature = "alloc")]
+#[cfg(feature = "std")]
 fn compress_deflate_gzip(data: &[u8]) -> alloc::vec::Vec<u8> {
     crate::common::codec::codec_all(GzipEncoder::new(), &crate::common::codec::codec_all(ZlibEncoder::new(), data).unwrap()).unwrap()
 }
@@ -153,7 +155,7 @@ fn secure_multipart_body_builder_synthesized_header_budgets() {
     }
 }
 
-#[cfg(feature = "alloc")]
+#[cfg(feature = "std")]
 #[test]
 fn secure_decompression_stacked_encoding_and_bomb_rejection() {
     let cfg = SecureDecompressionConfig::new();

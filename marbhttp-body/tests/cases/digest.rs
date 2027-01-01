@@ -231,7 +231,7 @@ fn rfc9530_sfv_formatting_and_want_negotiation_no_std() {
     assert_eq!(empty_computed.format_sfv(&mut empty_buf), Err(DigestError::Empty));
 }
 
-#[cfg(feature = "alloc")]
+#[cfg(feature = "deflate")]
 #[test]
 fn digest_body_single_pass_and_codec_body_composition() {
     extern crate alloc;

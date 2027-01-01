@@ -3773,6 +3773,18 @@ macro_rules! impl_multipart_stream_encoder {
             fn write_body<S: $crate::ByteSink + ?Sized>(&mut self, data: &[u8], out: &mut S) -> Result<usize, $crate::multipart::MultipartError> { let $s = self; $target.write_body(data, out) }
             #[inline(always)]
             fn finish<S: $crate::ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, $crate::multipart::MultipartError> { let $s = self; $target.finish(out) }
+            #[cfg(feature = "std")]
+            #[inline(always)]
+            fn write_body_vectored<W: std::io::Write>(&mut self, bufs: &[std::io::IoSlice<'_>], writer: &mut W) -> Result<usize, $crate::multipart::MultipartWriteError> {
+                let $s = self;
+                $crate::multipart::MultipartStreamEncoder::write_body_vectored(&mut $target, bufs, writer)
+            }
+            #[cfg(feature = "std")]
+            #[inline(always)]
+            fn write_body_with_prefix_vectored<W: std::io::Write>(&mut self, prefix: &[u8], value: &[u8], writer: &mut W) -> Result<usize, $crate::multipart::MultipartWriteError> {
+                let $s = self;
+                $crate::multipart::MultipartStreamEncoder::write_body_with_prefix_vectored(&mut $target, prefix, value, writer)
+            }
         }
     };
 }

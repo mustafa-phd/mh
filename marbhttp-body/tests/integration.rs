@@ -10,6 +10,7 @@ mod mp_common;
 mod api_coverage;
 #[path = "cases/body_trait.rs"]
 mod body_trait;
+#[cfg(feature = "brotli")]
 #[path = "cases/brotli_conformance.rs"]
 mod brotli_conformance;
 #[path = "cases/chunked.rs"]
@@ -31,6 +32,6 @@ mod sse_form;
 mod streaming_codecs;
 #[path = "cases/zstd_conformance.rs"]
 mod zstd_conformance;
-#[cfg(feature = "alloc")]
+#[cfg(feature = "zstd")]
 #[path = "cases/zstd_dict.rs"]
 mod zstd_dict;

@@ -258,7 +258,7 @@ fn no_std_unencoded_digest_framing_and_trailer_policy_apis() {
     assert_eq!(err, EncodeError::InvalidTrailerName);
 }
 
-#[cfg(feature = "alloc")]
+#[cfg(all(feature = "deflate", feature = "brotli", feature = "zstd"))]
 mod alloc_coverage {
     extern crate alloc;
     use alloc::vec;

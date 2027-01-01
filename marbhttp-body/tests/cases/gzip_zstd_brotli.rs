@@ -6,7 +6,7 @@
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
-#[cfg(feature = "alloc")]
+#[cfg(all(feature = "deflate", feature = "brotli", feature = "zstd"))]
 mod alloc_tests {
     use crate::common::codec::{decode_hex, drain_codec, feed_and_sync_flush, push_lcg};
     use alloc::vec;
@@ -697,7 +697,7 @@ fn no_std_rfc9842_header_parsers_work_without_alloc() {
     assert_eq!(parse_dcz_header(&dcz[..39]), None);
 }
 
-#[cfg(feature = "alloc")]
+#[cfg(all(feature = "deflate", feature = "brotli"))]
 #[test]
 fn brotli_small_wbits_large_shared_dict_and_deflate_reset_and_codec_body_flush_regressions() {
     extern crate alloc;
@@ -762,7 +762,7 @@ fn brotli_small_wbits_large_shared_dict_and_deflate_reset_and_codec_body_flush_r
     assert_eq!(&plain[..gp.produced], b"hello sync flush body!");
 }
 
-#[cfg(feature = "alloc")]
+#[cfg(all(feature = "deflate", feature = "brotli", feature = "zstd"))]
 #[test]
 fn oneshot_u16_boundary_roundtrip_all_codecs() {
     extern crate alloc;
@@ -836,7 +836,7 @@ fn oneshot_u16_boundary_roundtrip_all_codecs() {
     }
 }
 
-#[cfg(feature = "alloc")]
+#[cfg(all(feature = "deflate", feature = "brotli", feature = "zstd"))]
 #[test]
 fn oneshot_lz77_chunked_and_generational_reuse_across_u16_boundary() {
     extern crate alloc;
