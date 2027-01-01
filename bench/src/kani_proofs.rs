@@ -1281,6 +1281,38 @@ pub fn run_smoke_checks() {
     for s in [&b""[..], b"\"cache\", \"cookies\"", b"\"*\"", b"same-origin", b"require-corp", b"bad\x00"] {
         check_clear_site_data_and_browser_sec_bounds(s);
     }
+    for (pat, target) in [(&b"/app/*.js"[..], &b"/app/bundle.js"[..]), (b"/app/(.*).js", b"/app/bundle.js"), (b"/a/../b/*", b"/b/file"), (b"?v=*", b"/app/v1?v=42"), (b"", b"/")] {
+        check_url_pattern_and_dict_match_bounds(pat, target);
+    }
+    for s in [&b""[..], b"hello world", &[0xAB; 24][..]] {
+        check_h2_frame_segments_bounds(s, 1, 0, true);
+        check_h2_frame_segments_bounds(s, 3, 4, false);
+    }
+    for s in
+        [&b""[..], b"GET /a HTTP/1.1\r\nHost: x\r\n\r\nGET /b HTTP/1.1\r\nHost: y\r\n\r\n", b"4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n", &[0, 0, 4, 0, 1, 0, 0, 0, 1, b't', b'e', b's', b't', 0, 0, 0, 6, 0, 0, 0, 0, 0][..]]
+    {
+        check_batch_parsers_bounds(s);
+    }
+    // Full-size IPv4 (28B) and IPv6 (48B) packets beyond 24B fixtures.
+    let mut ipv4_pkt = [0u8; 28];
+    ipv4_pkt[0] = 0x45;
+    ipv4_pkt[2..4].copy_from_slice(&28u16.to_be_bytes());
+    ipv4_pkt[8] = 64;
+    ipv4_pkt[9] = 17;
+    ipv4_pkt[12..16].copy_from_slice(&[192, 0, 2, 10]);
+    ipv4_pkt[16..20].copy_from_slice(&[198, 51, 100, 1]);
+    let csum = marbhttp_header_secure::masque_ip::ipv4_checksum(&ipv4_pkt[..20]);
+    ipv4_pkt[10..12].copy_from_slice(&csum.to_be_bytes());
+    let mut ipv6_pkt = [0u8; 48];
+    ipv6_pkt[0] = 0x60;
+    ipv6_pkt[4..6].copy_from_slice(&8u16.to_be_bytes());
+    ipv6_pkt[6] = 17;
+    ipv6_pkt[7] = 64;
+    ipv6_pkt[8..24].copy_from_slice(&core::net::Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1).octets());
+    ipv6_pkt[24..40].copy_from_slice(&core::net::Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 2).octets());
+    for pkt in [&b""[..], &ipv4_pkt[..], &ipv6_pkt[..]] {
+        check_masque_full_ipv4_ipv6_packet_bounds(pkt);
+    }
 }
 
 fn check_anti_smuggling_framing_state(cl: &[u8], te: &[u8], host: &[u8], ver: u8, status: u16, is_resp: bool) {
@@ -2322,6 +2354,145 @@ fn check_clear_site_data_and_browser_sec_bounds(s: &[u8]) {
     }
 }
 
+fn check_url_pattern_and_dict_match_bounds(pattern: &[u8], target: &[u8]) {
+    use marbhttp_header_secure::compression_dict::{DictionaryMatchPolicy, UseAsDictionary};
+    let policy = DictionaryMatchPolicy::new().with_max_pattern_len(64);
+    let matched = policy.matches_url_pattern(pattern, target);
+    if pattern.is_empty() || pattern.len() > 64 {
+        assert!(!matched);
+    }
+    if matched && !pattern.contains(&b'*') {
+        assert_eq!(pattern, target);
+    }
+    if let Ok(uad) = UseAsDictionary::parse(pattern) {
+        let _ = policy.is_supported_type(&uad);
+        let _ = policy.matches_dest(&uad, Some(target));
+        let _ = policy.matches_request(&uad, b"https://example.com/app/dict", target, None);
+    }
+}
+
+fn check_h2_frame_segments_bounds(payload: &[u8], stream_id: u32, pad_len: u8, end_stream: bool) {
+    use marbhttp_h2::frame::{encode_frame, Frame, FrameSegments};
+    let sid = (stream_id & 0x7FFF_FFFF).max(1);
+    let pad = pad_len & 15;
+    if let Ok(segs) = FrameSegments::encode_data(sid, end_stream, payload, pad) {
+        let mut vectored = Vec::new();
+        segs.for_each_slice(|s| vectored.extend_from_slice(s));
+        assert_eq!(vectored.len(), segs.wire_len());
+        let mut contiguous = Vec::new();
+        if encode_frame(&Frame::Data { stream_id: sid, end_stream, data: payload, pad_len: pad }, &mut contiguous).is_ok() {
+            assert_eq!(vectored, contiguous);
+        }
+        let batch = [segs, FrameSegments::encode_ping([1, 2, 3, 4, 5, 6, 7, 8], end_stream)];
+        let mut batch_bytes = Vec::new();
+        FrameSegments::for_each_batch_slice(&batch, |s| batch_bytes.extend_from_slice(s));
+        assert_eq!(batch_bytes.len(), FrameSegments::batch_wire_len(&batch));
+    }
+    if let Ok(hsegs) = FrameSegments::encode_headers(sid, end_stream, true, None, payload, pad) {
+        let mut vectored = Vec::new();
+        hsegs.for_each_slice(|s| vectored.extend_from_slice(s));
+        assert_eq!(vectored.len(), hsegs.wire_len());
+    }
+    if let Ok(csegs) = FrameSegments::encode_continuation(sid, end_stream, payload) {
+        assert_eq!(csegs.wire_len(), 9 + payload.len());
+    }
+    let inc = (stream_id & 0x7FFF_FFFF).max(1);
+    if let Ok(wsegs) = FrameSegments::encode_window_update(sid, inc) {
+        assert_eq!(wsegs.wire_len(), 13);
+    }
+}
+
+fn check_batch_parsers_bounds(s: &[u8]) {
+    use marbhttp_body::{BodyConfig, BodyDecoder, Framing};
+    use marbhttp_h2::frame::{decode_frames_batch, encode_frames_batch};
+    use marbhttp_header::lazy::{parse_heads_batch, parse_heads_batch_with_offsets, LazyHead};
+
+    let mut heads_a = [LazyHead::default(); 4];
+    let mut heads_b = [LazyHead::default(); 4];
+    let mut offsets = [0usize; 4];
+    let res_a = parse_heads_batch(s, &mut heads_a);
+    let res_b = parse_heads_batch_with_offsets(s, &mut heads_b, &mut offsets);
+    assert_eq!(res_a.is_ok(), res_b.is_ok());
+    if let (Ok((ca, ba)), Ok((cb, bb))) = (res_a, res_b) {
+        assert_eq!((ca, ba), (cb, bb));
+        assert!(ca <= heads_a.len() && ba <= s.len());
+        for i in 0..ca {
+            assert!(offsets[i] <= ba);
+            assert_eq!(heads_a[i], heads_b[i]);
+        }
+    }
+
+    let mut decoded_frames = 0usize;
+    if let Ok((fc, consumed)) = decode_frames_batch(s, 16_384, |f| {
+        decoded_frames += 1;
+        let mut out = [0u8; 96];
+        let mut sink = SliceSink::new(&mut out);
+        let _ = encode_frames_batch(&[f], &mut sink);
+        Ok(())
+    }) {
+        assert_eq!(fc, decoded_frames);
+        assert!(consumed <= s.len());
+    }
+
+    if let Ok(mut bdec) = BodyDecoder::new(Framing::Chunked, BodyConfig::default()) {
+        let mut slices: [&[u8]; 4] = [&[]; 4];
+        if let Ok(step) = bdec.decode_batch_slices(s, &mut slices) {
+            assert!(step.slices <= slices.len() && step.consumed <= s.len());
+        }
+    }
+}
+
+fn check_masque_full_ipv4_ipv6_packet_bounds(packet: &[u8]) {
+    use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use marbhttp_h3::masque::{AssignedAddress, ConnectIpSession, IpAddressRange};
+    use marbhttp_header_secure::masque_ip::{build_icmpv4_error, build_icmpv6_error, decrement_ip_ttl, parse_icmp_error_packet, validate_ip_packet, Icmpv4Error, Icmpv6Error};
+
+    if let Ok(info) = validate_ip_packet(packet) {
+        assert!(info.version == 4 || info.version == 6);
+        assert!(info.header_len >= if info.version == 4 { 20 } else { 40 });
+        assert_eq!(info.total_len, packet.len());
+        let mut copy = packet.to_vec();
+        let dec = decrement_ip_ttl(&mut copy);
+        if info.ttl <= 1 {
+            assert!(dec.is_err());
+        } else {
+            assert!(dec.is_ok());
+            assert_eq!(validate_ip_packet(&copy).expect("decremented IP packet remains valid").ttl, info.ttl - 1);
+        }
+        let mut icmp_buf = [0u8; 256];
+        let mut sink = SliceSink::new(&mut icmp_buf);
+        match info.version {
+            4 => {
+                if let Ok(n) = build_icmpv4_error(Ipv4Addr::new(192, 0, 2, 254), packet, Icmpv4Error::TimeExceeded { code: 0 }, &mut sink) {
+                    assert_eq!(n, sink.as_slice().len());
+                    let parsed = parse_icmp_error_packet(sink.as_slice()).expect("built ICMPv4 error parses");
+                    assert_eq!(parsed.outer.version, 4);
+                }
+            }
+            6 => {
+                let gw = Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0xfe);
+                if let Ok(n) = build_icmpv6_error(gw, packet, Icmpv6Error::TimeExceeded { code: 0 }, &mut sink) {
+                    assert_eq!(n, sink.as_slice().len());
+                    let parsed = parse_icmp_error_packet(sink.as_slice()).expect("built ICMPv6 error parses");
+                    assert_eq!(parsed.outer.version, 6);
+                }
+            }
+            _ => {}
+        }
+    }
+    let _ = parse_icmp_error_packet(packet);
+
+    let mut session = ConnectIpSession::new();
+    let _ = session.assign_address(AssignedAddress { request_id: 1, addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), prefix_len: 32 });
+    let _ = session.assign_address(AssignedAddress { request_id: 2, addr: IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)), prefix_len: 128 });
+    let _ = session.set_local_routes(&[
+        IpAddressRange { start: IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), end: IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255)), ip_protocol: 0 },
+        IpAddressRange { start: IpAddr::V6(Ipv6Addr::UNSPECIFIED), end: IpAddr::V6(Ipv6Addr::from(u128::MAX)), ip_protocol: 0 },
+    ]);
+    let _ = session.validate_outbound_packet(packet);
+    let _ = session.validate_inbound_packet(packet);
+}
+
 #[cfg(not(kani))]
 mod kani {
     pub(super) trait Arbitrary {
@@ -2518,6 +2689,13 @@ pub mod kani_harnesses {
     kani_harness!(kani_rfc9209_proxy_status_bounds, unwind = 52, buf = 96, |s| check_rfc9209_proxy_status_bounds(s));
     kani_harness!(kani_rfc9842_dcb_dcz_header_bounds, unwind = 48, buf = 64, |s| check_rfc9842_dcb_dcz_header_bounds(s));
     kani_harness!(kani_clear_site_data_and_browser_sec_bounds, unwind = 68, buf = 64, |s| check_clear_site_data_and_browser_sec_bounds(s));
+    kani_harness!(kani_url_pattern_and_dict_match_bounds, unwind = 36, {
+        let ((pb, pl), (tb, tl)) = (any_buf::<32>(), any_buf::<32>());
+        check_url_pattern_and_dict_match_bounds(&pb[..pl], &tb[..tl]);
+    });
+    kani_harness!(kani_h2_frame_segments_bounds, unwind = 36, buf = 32, |s| check_h2_frame_segments_bounds(s, kani::any(), kani::any(), kani::any::<u8>() & 1 != 0));
+    kani_harness!(kani_batch_parsers_bounds, unwind = 68, buf = 64, |s| check_batch_parsers_bounds(s));
+    kani_harness!(kani_masque_full_ipv4_ipv6_packet_bounds, unwind = 84, buf = 80, |s| check_masque_full_ipv4_ipv6_packet_bounds(s));
 }
 
 #[cfg(test)]

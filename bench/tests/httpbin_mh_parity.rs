@@ -1793,27 +1793,31 @@ fn httpbin_mh_judge_py_differential_when_available() {
         panic!("MH_REQUIRE_JUDGE_PY=1 set but neither python3 (werkzeug, requests) nor uv is available");
     }
 
-    // 2. Resolve reference server: explicit MH_REF_HTTPBIN_URL, explicit MH_REF_HTTPBIN_DIR (hardened
-    //    rattle-benchmark httpbin-py), or an independent httpbin_mh calibration instance (avoiding
-    //    unpatched PyPI httpbin 0.10.2 which lacks nosniff, /zstd, and hardened security semantics).
+    // 2. Resolve external reference server (fail-closed — never trivially self-diff two Rust httpbin_mh
+    //    instances): explicit MH_REF_HTTPBIN_URL, explicit MH_REF_HTTPBIN_DIR, or auto-discovered local
+    //    virtualenv under `bench/rattle-benchmark/httpbin-py/.venv`.
     let mut _ref_child: Option<ChildGuard> = None;
-    let mut _ref_srv: Option<TestServer> = None;
-    let (reference, external_ref) = if let Ok(url) = std::env::var("MH_REF_HTTPBIN_URL")
+    let ref_py = concat!(
+        "import os, sys\n",
+        "d = os.environ.get('MH_REF_HTTPBIN_DIR', '').strip()\n",
+        "if d:\n",
+        "    sys.path.insert(0, d)\n",
+        "import httpbin\n",
+        "from werkzeug.serving import make_server\n",
+        "srv = make_server('127.0.0.1', 0, httpbin.app, threaded=True)\n",
+        "print(f'READY http://127.0.0.1:{srv.server_port}', flush=True)\n",
+        "srv.serve_forever()\n"
+    );
+    let local_py_dir = manifest_dir.join("rattle-benchmark/httpbin-py");
+    let local_venv_python = local_py_dir.join(".venv/bin/python");
+    let local_venv_gunicorn = local_py_dir.join(".venv/bin/gunicorn");
+    let reference: Option<String> = if let Ok(url) = std::env::var("MH_REF_HTTPBIN_URL")
         && !url.trim().is_empty()
     {
-        (url.trim().to_owned(), true)
+        Some(url.trim().to_owned())
     } else if let Ok(dir) = std::env::var("MH_REF_HTTPBIN_DIR")
         && !dir.trim().is_empty()
     {
-        let ref_py = concat!(
-            "import os, sys\n",
-            "sys.path.insert(0, os.environ['MH_REF_HTTPBIN_DIR'])\n",
-            "import httpbin\n",
-            "from werkzeug.serving import make_server\n",
-            "srv = make_server('127.0.0.1', 0, httpbin.app, threaded=True)\n",
-            "print(f'READY http://127.0.0.1:{srv.server_port}', flush=True)\n",
-            "srv.serve_forever()\n"
-        );
         let mut cmd = if has_uv {
             let mut c = Command::new("uv");
             c.args(["run", "--with", "flask", "--with", "werkzeug", "--with", "brotli", "--with", "backports.zstd", "--with", "decorator", "--with", "six", "--with", "greenlet", "python3", "-B", "-c", ref_py]);
@@ -1829,19 +1833,34 @@ fn httpbin_mh_judge_py_differential_when_available() {
         BufReader::new(ref_stdout).read_line(&mut ready_line).expect("read reference READY line");
         let url = ready_line.trim().strip_prefix("READY ").unwrap_or_else(|| panic!("invalid reference READY line: {ready_line:?}")).to_owned();
         _ref_child = Some(child);
-        (url, true)
+        Some(url)
+    } else if local_venv_python.is_file() || local_venv_gunicorn.is_file() {
+        let py_exe = if local_venv_python.is_file() { local_venv_python.clone() } else { local_py_dir.join(".venv/bin/python3") };
+        let mut cmd = Command::new(&py_exe);
+        cmd.args(["-B", "-c", ref_py]).env("MH_REF_HTTPBIN_DIR", &local_py_dir).stdout(Stdio::piped()).stderr(Stdio::inherit());
+        let mut child = ChildGuard(cmd.spawn().expect("spawn auto-discovered local venv httpbin-py"));
+        let ref_stdout = child.0.stdout.take().expect("local venv reference stdout");
+        let mut ready_line = String::new();
+        BufReader::new(ref_stdout).read_line(&mut ready_line).expect("read local venv reference READY line");
+        let url = ready_line.trim().strip_prefix("READY ").unwrap_or_else(|| panic!("invalid local venv reference READY line: {ready_line:?}")).to_owned();
+        _ref_child = Some(child);
+        Some(url)
     } else {
-        let ref_srv = TestServer::start();
-        let url = format!("http://{}", ref_srv.addr);
-        _ref_srv = Some(ref_srv);
-        (url, false)
+        None
     };
 
-    // 3. Execute live judge.py over HTTP on both corpora in parallel (filtering only the 10s /delay/inf
-    //    rows in default fast-test mode so `test_debug_fast.sh` stays <= 3s; full 505+505 runs when
+    let Some(reference) = reference else {
+        if require_full {
+            panic!("MH_REQUIRE_JUDGE_PY=1 set but no external reference httpbin found (set MH_REF_HTTPBIN_URL, MH_REF_HTTPBIN_DIR, or provision bench/rattle-benchmark/httpbin-py/.venv); refusing to self-diff");
+        }
+        return;
+    };
+
+    // 3. Execute live judge.py over HTTP on both corpora in parallel against the external reference
+    //    (filtering only the 10s /delay/inf rows in default fast-test mode; full 505+505 runs when
     //    MH_FULL_JUDGE_CORPUS=1 or MH_REQUIRE_JUDGE_PY=1).
     let has_codec_deps = Command::new("python3").args(["-B", "-c", "import brotli; from backports import zstd"]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|st| st.success());
-    let use_uv_judge = external_ref && !has_codec_deps && has_uv;
+    let use_uv_judge = !has_codec_deps && has_uv;
 
     let mut handles = Vec::new();
     for (idx, (label, corpus_rel)) in [("httpbin_mh-corpus", "rattle-benchmark/corpus.jsonl"), ("httpbin_mh-holdout", "rattle-benchmark/corpus-holdout.jsonl")].into_iter().enumerate() {
