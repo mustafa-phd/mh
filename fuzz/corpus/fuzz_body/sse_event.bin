@@ -1,0 +1,4 @@
+event: ping
+id: 42
+data: hello
+

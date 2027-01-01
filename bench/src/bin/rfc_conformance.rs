@@ -1,7 +1,7 @@
 use bench::items;
 
 items! {
-    use bench::{die_arg, diff_oracle::{check_monotonic_secure, drive_sse, trim_ows, RequestOracle, ResponseOracle}, httpbin_mh, loopback::{h1_exchange, h2_connect_and_handshake, h2c_client_roundtrip, read_h2_frame, run_h3_wt_udp_loopback, serve_h2_conn, spawn_h1_loopback, spawn_h2_loopback, HttpbinLoopback, H1_LOOPBACK_CASES}, parse_flags, parse_json_bytes, push_json_str, take_flag_val, DiffReport, JVal};
+    use bench::{decode_hex, die_arg, diff_oracle::{check_monotonic_secure, drive_sse, trim_ows, RequestOracle, ResponseOracle}, hex_nibble, httpbin_mh, loopback::{h1_exchange, h2_connect_and_handshake, h2c_client_roundtrip, read_h2_frame, run_h3_wt_udp_loopback, serve_h2_conn, spawn_h1_loopback, spawn_h2_loopback, HttpbinLoopback, H1_LOOPBACK_CASES}, parse_flags, parse_json_bytes, push_json_str, take_flag_val, write_json_str_array, DiffReport, JVal};
     use marbhttp_body::{decode_chunked_with_trailers, BodyConfig};
     use marbhttp_body_secure::{decode_secure_chunked_with_trailers, SecureBodyConfig};
     use marbhttp_h2::{encode_frame, huffman_decode, huffman_encode, parse_frame, validate_h2_request, validate_h2_response, validate_h2_trailers, ErrorCode, Frame, FrameHeader, FrameType, H2Config, H2Connection, H2Event, HeaderBlockScratch, HpackDecoder, HpackEncoder, StreamPriority, CLIENT_PREFACE, MIN_MAX_FRAME_SIZE};
@@ -57,220 +57,65 @@ items! {
         nist_800_53: &'static [&'static str],
         nist_ssdf: &'static [&'static str],
     }
-    fn suite_standards(name: &str) -> &'static [&'static str] {
+    #[derive(Debug, Clone, Copy)]
+    struct SuiteMeta {
+        standards: &'static [&'static str],
+        compliance: ComplianceMapping,
+    }
+    const ASVS_CORE: &[&str] = &["V2.2.1", "V4.2.1", "V15.3.1"];
+    const ASVS_PARSE_DOS: &[&str] = &["V2.2.1", "V15.3.1"];
+    const ASVS_SMUGGLE: &[&str] = &["V1.2.6", "V2.2.1", "V4.2.1"];
+    const NIST_SI10: &[&str] = &["SI-10"];
+    const NIST_SI10_SC5: &[&str] = &["SI-10", "SC-5"];
+    const SSDF_PW6_PW8: &[&str] = &["PW.6", "PW.8"];
+    const SSDF_PW8: &[&str] = &["PW.8"];
+    const SSDF_PW8_RV1: &[&str] = &["PW.8", "RV.1"];
+    const fn meta(standards: &'static [&'static str], rfcs: &'static [&'static str], cwes: &'static [&'static str], owasp_asvs_5: &'static [&'static str], nist_800_53: &'static [&'static str], nist_ssdf: &'static [&'static str]) -> SuiteMeta {
+        SuiteMeta { standards, compliance: ComplianceMapping { rfcs, cwes, owasp_asvs_5, nist_800_53, nist_ssdf } }
+    }
+    fn suite_meta(name: &str) -> SuiteMeta {
         match name {
-            "rfc9110_9111_9112" => &["RFC 9110", "RFC 9111", "RFC 9112"],
-            "rfc9113_h2spec_hpack" => &["RFC 9113", "RFC 7541"],
-            "rfc9114_h3spec_qpack" => &["RFC 9114", "RFC 9204", "RFC 9297"],
-            "rfc3986_uri" | "corpora_wpt_url" => &["RFC 3986", "WHATWG URL"],
-            "rfc9651_structured_fields" | "corpora_structured_fields" => &["RFC 9651"],
-            "rfc9111_cache" | "corpora_cache_tests" => &["RFC 9111"],
-            "wpt_cookie_cors" => &["RFC 6265bis", "Fetch CORS", "CHIPS"],
-            "corpora_wpt_cookies_cors" => &["RFC 6265bis", "Fetch CORS"],
-            "corpora_wpt_fetch_headers" => &["RFC 9110", "WHATWG Fetch"],
-            "corpora_wpt_mimesniff" => &["RFC 9110", "WHATWG MIME Sniffing"],
-            "rfc9421_http_sig" => &["RFC 9421"],
-            "rfc9530_digest" => &["RFC 9530"],
-            "loopback_tcp_h1_h2c" => &["RFC 9112", "RFC 9113"],
-            "loopback_udp_h3_wt" => &["RFC 9114", "RFC 9204", "RFC 9297", "WebTransport"],
-            "live_oracle_httpbin" => &["RFC 9110", "RFC 9112", "httpbin"],
-            "live_oracle_wire_diff" => &["RFC 9112", "RFC 9204", "Differential"],
-            "corpora_hpack_test_case" => &["RFC 7541"],
-            "corpora_qifs" => &["RFC 9204"],
-            "corpora_http_garden" | "corpora_llhttp" => &["RFC 9112"],
-            "corpora_wpt_eventsource" => &["WHATWG SSE"],
-            "corpora_h3spec" => &["RFC 9114", "RFC 9204"],
-            "external_corpora" => &["External Corpora"],
-            "external_tools" => &["RFC 9113", "h2spec"],
-            _ => &[],
+            "rfc9110_9111_9112" => meta(&["RFC 9110", "RFC 9111", "RFC 9112"], &["RFC 9110 §5.5", "RFC 9110 §13.1", "RFC 9111 §5.2", "RFC 9112 §3", "RFC 9112 §6.3", "RFC 9112 §7.1"], &["CWE-444", "CWE-113", "CWE-20", "CWE-400"], ASVS_CORE, NIST_SI10_SC5, SSDF_PW6_PW8),
+            "rfc9113_h2spec_hpack" => meta(&["RFC 9113", "RFC 7541"], &["RFC 9113 §4.1", "RFC 9113 §6.5", "RFC 9113 §8.2", "RFC 7541 §4.2", "RFC 7541 §5.2"], &["CWE-444", "CWE-113", "CWE-400", "CWE-770"], ASVS_CORE, NIST_SI10_SC5, SSDF_PW6_PW8),
+            "rfc9114_h3spec_qpack" => meta(&["RFC 9114", "RFC 9204", "RFC 9297"], &["RFC 9114 §4.1", "RFC 9114 §4.2", "RFC 9114 §7.2", "RFC 9204 §4.5", "RFC 9297 §3.2"], &["CWE-444", "CWE-113", "CWE-400", "CWE-770"], ASVS_CORE, NIST_SI10_SC5, SSDF_PW6_PW8),
+            "rfc3986_uri" | "corpora_wpt_url" => meta(&["RFC 3986", "WHATWG URL"], &["RFC 3986 §3.2", "RFC 3986 §3.3", "RFC 3986 §5.2", "RFC 9110 §4.2"], &["CWE-20", "CWE-444", "CWE-918"], &["V2.2.1", "V13.4.1"], &["SI-10", "SC-7"], SSDF_PW6_PW8),
+            "rfc9651_structured_fields" | "corpora_structured_fields" => meta(&["RFC 9651"], &["RFC 9651 §3.3", "RFC 9651 §4.2", "RFC 9218 §4"], &["CWE-20", "CWE-113"], &["V2.2.1", "V4.2.2"], NIST_SI10, SSDF_PW6_PW8),
+            "rfc9111_cache" | "corpora_cache_tests" => meta(&["RFC 9111"], &["RFC 9111 §3", "RFC 9111 §4.1", "RFC 9111 §4.2", "RFC 9111 §5.2", "RFC 9211 §2", "RFC 9213 §2"], &["CWE-444", "CWE-524", "CWE-20"], &["V4.2.2", "V14.2.2"], &["SI-10", "SC-28"], SSDF_PW6_PW8),
+            "wpt_cookie_cors" => meta(&["RFC 6265bis", "Fetch CORS", "CHIPS"], &["RFC 6265bis §5.4", "RFC 6265bis §5.8", "Fetch CORS §4.9"], &["CWE-113", "CWE-346", "CWE-614", "CWE-1004", "CWE-1275"], &["V3.3.1", "V3.3.2", "V3.4.2"], &["SI-10", "SC-23", "AC-3"], SSDF_PW6_PW8),
+            "corpora_wpt_cookies_cors" => meta(&["RFC 6265bis", "Fetch CORS"], &["RFC 6265bis §5.4", "RFC 6265bis §5.8", "Fetch CORS §4.9"], &["CWE-113", "CWE-346", "CWE-614", "CWE-1004", "CWE-1275"], &["V3.3.1", "V3.3.2", "V3.4.2"], &["SI-10", "SC-23", "AC-3"], SSDF_PW6_PW8),
+            "corpora_wpt_fetch_headers" => meta(&["RFC 9110", "WHATWG Fetch"], &["RFC 9110 §5.1", "RFC 9110 §5.5", "Fetch §2.2.2"], &["CWE-113", "CWE-20", "CWE-444"], &["V1.2.6", "V2.2.1", "V4.2.2"], NIST_SI10, SSDF_PW6_PW8),
+            "corpora_wpt_mimesniff" => meta(&["RFC 9110", "WHATWG MIME Sniffing"], &["RFC 9110 §8.3.1", "WHATWG MIME Sniffing §4.4"], &["CWE-20", "CWE-430", "CWE-436"], &["V2.2.1", "V3.4.1", "V4.1.1"], NIST_SI10, SSDF_PW6_PW8),
+            "rfc9421_http_sig" => meta(&["RFC 9421"], &["RFC 9421 §2.5", "RFC 9421 §3.1", "RFC 9421 §4.1"], &["CWE-345", "CWE-347", "CWE-208"], &["V4.2.2", "V11.5.1"], &["SC-13", "SI-7", "SI-10"], &["PW.4", "PW.8"]),
+            "rfc9530_digest" => meta(&["RFC 9530"], &["RFC 9530 §2", "RFC 9530 §3", "RFC 9530 §4"], &["CWE-354", "CWE-208", "CWE-20"], &["V4.2.2", "V11.4.1"], &["SI-7", "SC-13", "SI-10"], &["PW.4", "PW.8"]),
+            "loopback_tcp_h1_h2c" => meta(&["RFC 9112", "RFC 9113"], &["RFC 9112 §6.3", "RFC 9112 §9.3", "RFC 9113 §3.4", "RFC 9113 §5.4"], &["CWE-444", "CWE-400", "CWE-20"], ASVS_CORE, NIST_SI10_SC5, SSDF_PW8),
+            "loopback_udp_h3_wt" => meta(&["RFC 9114", "RFC 9204", "RFC 9297", "WebTransport"], &["RFC 9114 §6.2", "RFC 9114 §7.2", "RFC 9204 §4.5", "RFC 9297 §3.2"], &["CWE-400", "CWE-770", "CWE-20"], &["V4.2.1", "V15.3.1"], NIST_SI10_SC5, SSDF_PW8),
+            "live_oracle_httpbin" => meta(&["RFC 9110", "RFC 9112", "httpbin"], &["RFC 9110 §9.3", "RFC 9112 §6.3", "RFC 6265bis §5.4"], &["CWE-444", "CWE-113", "CWE-918", "CWE-20"], &["V2.2.1", "V4.1.1", "V13.4.1"], &["SI-10", "SC-7"], SSDF_PW8),
+            "live_oracle_wire_diff" => meta(&["RFC 9112", "RFC 9204", "Differential"], &["RFC 9112 §3", "RFC 9112 §6.3", "RFC 9204 §2.2"], &["CWE-444", "CWE-20", "CWE-400"], ASVS_SMUGGLE, NIST_SI10_SC5, SSDF_PW8),
+            "corpora_hpack_test_case" => meta(&["RFC 7541"], &["RFC 7541 §4.2", "RFC 7541 §5.1", "RFC 7541 §6"], &["CWE-20", "CWE-400", "CWE-770"], ASVS_PARSE_DOS, NIST_SI10_SC5, SSDF_PW8),
+            "corpora_qifs" => meta(&["RFC 9204"], &["RFC 9204 §2.2", "RFC 9204 §4.3", "RFC 9204 §4.5"], &["CWE-20", "CWE-400", "CWE-770"], ASVS_PARSE_DOS, NIST_SI10_SC5, SSDF_PW8),
+            "corpora_http_garden" | "corpora_llhttp" => meta(&["RFC 9112"], &["RFC 9112 §3", "RFC 9112 §5.1", "RFC 9112 §6.3"], &["CWE-444", "CWE-113", "CWE-20"], ASVS_SMUGGLE, NIST_SI10, SSDF_PW8_RV1),
+            "corpora_wpt_eventsource" => meta(&["WHATWG SSE"], &["WHATWG SSE §9.2.6", "RFC 9110 §8.3"], &["CWE-20", "CWE-400"], ASVS_PARSE_DOS, NIST_SI10_SC5, SSDF_PW8),
+            "corpora_h3spec" => meta(&["RFC 9114", "RFC 9204"], &["RFC 9114 §4.1", "RFC 9114 §4.2", "RFC 9114 §7.2", "RFC 9204 §4.3"], &["CWE-444", "CWE-400", "CWE-770"], ASVS_CORE, NIST_SI10_SC5, SSDF_PW8),
+            "external_corpora" => meta(&["External Corpora"], &["RFC 9110", "RFC 9111", "RFC 9112", "RFC 9113", "RFC 9114", "RFC 9651"], &["CWE-444", "CWE-113", "CWE-20"], &["V2.2.1", "V4.2.1"], &["SI-10", "CA-2"], SSDF_PW8_RV1),
+            "external_tools" => meta(&["RFC 9113", "h2spec"], &["RFC 9113 §4", "RFC 9113 §5", "RFC 9113 §6", "RFC 9113 §8"], &["CWE-444", "CWE-400", "CWE-770"], ASVS_CORE, &["SI-10", "SC-5", "CA-2"], SSDF_PW8_RV1),
+            _ => meta(&[], &["RFC 9110"], &["CWE-20"], &["V2.2.1"], NIST_SI10, SSDF_PW8),
         }
     }
-    fn suite_compliance(name: &str) -> ComplianceMapping {
-        match name {
-            "rfc9110_9111_9112" => ComplianceMapping {
-                rfcs: &["RFC 9110 §5.5", "RFC 9110 §13.1", "RFC 9111 §5.2", "RFC 9112 §3", "RFC 9112 §6.3", "RFC 9112 §7.1"],
-                cwes: &["CWE-444", "CWE-113", "CWE-20", "CWE-400"],
-                owasp_asvs_5: &["V2.2.1", "V4.2.1", "V15.3.1"],
-                nist_800_53: &["SI-10", "SC-5"],
-                nist_ssdf: &["PW.6", "PW.8"],
-            },
-            "rfc9113_h2spec_hpack" => ComplianceMapping {
-                rfcs: &["RFC 9113 §4.1", "RFC 9113 §6.5", "RFC 9113 §8.2", "RFC 7541 §4.2", "RFC 7541 §5.2"],
-                cwes: &["CWE-444", "CWE-113", "CWE-400", "CWE-770"],
-                owasp_asvs_5: &["V2.2.1", "V4.2.1", "V15.3.1"],
-                nist_800_53: &["SI-10", "SC-5"],
-                nist_ssdf: &["PW.6", "PW.8"],
-            },
-            "rfc9114_h3spec_qpack" => ComplianceMapping {
-                rfcs: &["RFC 9114 §4.1", "RFC 9114 §4.2", "RFC 9114 §7.2", "RFC 9204 §4.5", "RFC 9297 §3.2"],
-                cwes: &["CWE-444", "CWE-113", "CWE-400", "CWE-770"],
-                owasp_asvs_5: &["V2.2.1", "V4.2.1", "V15.3.1"],
-                nist_800_53: &["SI-10", "SC-5"],
-                nist_ssdf: &["PW.6", "PW.8"],
-            },
-            "rfc3986_uri" | "corpora_wpt_url" => ComplianceMapping {
-                rfcs: &["RFC 3986 §3.2", "RFC 3986 §3.3", "RFC 3986 §5.2", "RFC 9110 §4.2"],
-                cwes: &["CWE-20", "CWE-444", "CWE-918"],
-                owasp_asvs_5: &["V2.2.1", "V13.4.1"],
-                nist_800_53: &["SI-10", "SC-7"],
-                nist_ssdf: &["PW.6", "PW.8"],
-            },
-            "rfc9651_structured_fields" | "corpora_structured_fields" => ComplianceMapping {
-                rfcs: &["RFC 9651 §3.3", "RFC 9651 §4.2", "RFC 9218 §4"],
-                cwes: &["CWE-20", "CWE-113"],
-                owasp_asvs_5: &["V2.2.1", "V4.2.2"],
-                nist_800_53: &["SI-10"],
-                nist_ssdf: &["PW.6", "PW.8"],
-            },
-            "rfc9111_cache" | "corpora_cache_tests" => ComplianceMapping {
-                rfcs: &["RFC 9111 §3", "RFC 9111 §4.1", "RFC 9111 §4.2", "RFC 9111 §5.2", "RFC 9211 §2", "RFC 9213 §2"],
-                cwes: &["CWE-444", "CWE-524", "CWE-20"],
-                owasp_asvs_5: &["V4.2.2", "V14.2.2"],
-                nist_800_53: &["SI-10", "SC-28"],
-                nist_ssdf: &["PW.6", "PW.8"],
-            },
-            "wpt_cookie_cors" | "corpora_wpt_cookies_cors" => ComplianceMapping {
-                rfcs: &["RFC 6265bis §5.4", "RFC 6265bis §5.8", "Fetch CORS §4.9"],
-                cwes: &["CWE-113", "CWE-346", "CWE-614", "CWE-1004", "CWE-1275"],
-                owasp_asvs_5: &["V3.3.1", "V3.3.2", "V3.4.2"],
-                nist_800_53: &["SI-10", "SC-23", "AC-3"],
-                nist_ssdf: &["PW.6", "PW.8"],
-            },
-            "corpora_wpt_fetch_headers" => ComplianceMapping {
-                rfcs: &["RFC 9110 §5.1", "RFC 9110 §5.5", "Fetch §2.2.2"],
-                cwes: &["CWE-113", "CWE-20", "CWE-444"],
-                owasp_asvs_5: &["V1.2.6", "V2.2.1", "V4.2.2"],
-                nist_800_53: &["SI-10"],
-                nist_ssdf: &["PW.6", "PW.8"],
-            },
-            "corpora_wpt_mimesniff" => ComplianceMapping {
-                rfcs: &["RFC 9110 §8.3.1", "WHATWG MIME Sniffing §4.4"],
-                cwes: &["CWE-20", "CWE-430", "CWE-436"],
-                owasp_asvs_5: &["V2.2.1", "V3.4.1", "V4.1.1"],
-                nist_800_53: &["SI-10"],
-                nist_ssdf: &["PW.6", "PW.8"],
-            },
-            "rfc9421_http_sig" => ComplianceMapping {
-                rfcs: &["RFC 9421 §2.5", "RFC 9421 §3.1", "RFC 9421 §4.1"],
-                cwes: &["CWE-345", "CWE-347", "CWE-208"],
-                owasp_asvs_5: &["V4.2.2", "V11.5.1"],
-                nist_800_53: &["SC-13", "SI-7", "SI-10"],
-                nist_ssdf: &["PW.4", "PW.8"],
-            },
-            "rfc9530_digest" => ComplianceMapping {
-                rfcs: &["RFC 9530 §2", "RFC 9530 §3", "RFC 9530 §4"],
-                cwes: &["CWE-354", "CWE-208", "CWE-20"],
-                owasp_asvs_5: &["V4.2.2", "V11.4.1"],
-                nist_800_53: &["SI-7", "SC-13", "SI-10"],
-                nist_ssdf: &["PW.4", "PW.8"],
-            },
-            "loopback_tcp_h1_h2c" => ComplianceMapping {
-                rfcs: &["RFC 9112 §6.3", "RFC 9112 §9.3", "RFC 9113 §3.4", "RFC 9113 §5.4"],
-                cwes: &["CWE-444", "CWE-400", "CWE-20"],
-                owasp_asvs_5: &["V2.2.1", "V4.2.1", "V15.3.1"],
-                nist_800_53: &["SI-10", "SC-5"],
-                nist_ssdf: &["PW.8"],
-            },
-            "loopback_udp_h3_wt" => ComplianceMapping {
-                rfcs: &["RFC 9114 §6.2", "RFC 9114 §7.2", "RFC 9204 §4.5", "RFC 9297 §3.2"],
-                cwes: &["CWE-400", "CWE-770", "CWE-20"],
-                owasp_asvs_5: &["V4.2.1", "V15.3.1"],
-                nist_800_53: &["SI-10", "SC-5"],
-                nist_ssdf: &["PW.8"],
-            },
-            "live_oracle_httpbin" => ComplianceMapping {
-                rfcs: &["RFC 9110 §9.3", "RFC 9112 §6.3", "RFC 6265bis §5.4"],
-                cwes: &["CWE-444", "CWE-113", "CWE-918", "CWE-20"],
-                owasp_asvs_5: &["V2.2.1", "V4.1.1", "V13.4.1"],
-                nist_800_53: &["SI-10", "SC-7"],
-                nist_ssdf: &["PW.8"],
-            },
-            "live_oracle_wire_diff" => ComplianceMapping {
-                rfcs: &["RFC 9112 §3", "RFC 9112 §6.3", "RFC 9204 §2.2"],
-                cwes: &["CWE-444", "CWE-20", "CWE-400"],
-                owasp_asvs_5: &["V1.2.6", "V2.2.1", "V4.2.1"],
-                nist_800_53: &["SI-10", "SC-5"],
-                nist_ssdf: &["PW.8"],
-            },
-            "corpora_hpack_test_case" => ComplianceMapping {
-                rfcs: &["RFC 7541 §4.2", "RFC 7541 §5.1", "RFC 7541 §6"],
-                cwes: &["CWE-20", "CWE-400", "CWE-770"],
-                owasp_asvs_5: &["V2.2.1", "V15.3.1"],
-                nist_800_53: &["SI-10", "SC-5"],
-                nist_ssdf: &["PW.8"],
-            },
-            "corpora_qifs" => ComplianceMapping {
-                rfcs: &["RFC 9204 §2.2", "RFC 9204 §4.3", "RFC 9204 §4.5"],
-                cwes: &["CWE-20", "CWE-400", "CWE-770"],
-                owasp_asvs_5: &["V2.2.1", "V15.3.1"],
-                nist_800_53: &["SI-10", "SC-5"],
-                nist_ssdf: &["PW.8"],
-            },
-            "corpora_http_garden" | "corpora_llhttp" => ComplianceMapping {
-                rfcs: &["RFC 9112 §3", "RFC 9112 §5.1", "RFC 9112 §6.3"],
-                cwes: &["CWE-444", "CWE-113", "CWE-20"],
-                owasp_asvs_5: &["V1.2.6", "V2.2.1", "V4.2.1"],
-                nist_800_53: &["SI-10"],
-                nist_ssdf: &["PW.8", "RV.1"],
-            },
-            "corpora_wpt_eventsource" => ComplianceMapping {
-                rfcs: &["WHATWG SSE §9.2.6", "RFC 9110 §8.3"],
-                cwes: &["CWE-20", "CWE-400"],
-                owasp_asvs_5: &["V2.2.1", "V15.3.1"],
-                nist_800_53: &["SI-10", "SC-5"],
-                nist_ssdf: &["PW.8"],
-            },
-            "corpora_h3spec" => ComplianceMapping {
-                rfcs: &["RFC 9114 §4.1", "RFC 9114 §4.2", "RFC 9114 §7.2", "RFC 9204 §4.3"],
-                cwes: &["CWE-444", "CWE-400", "CWE-770"],
-                owasp_asvs_5: &["V2.2.1", "V4.2.1", "V15.3.1"],
-                nist_800_53: &["SI-10", "SC-5"],
-                nist_ssdf: &["PW.8"],
-            },
-            "external_corpora" => ComplianceMapping {
-                rfcs: &["RFC 9110", "RFC 9111", "RFC 9112", "RFC 9113", "RFC 9114", "RFC 9651"],
-                cwes: &["CWE-444", "CWE-113", "CWE-20"],
-                owasp_asvs_5: &["V2.2.1", "V4.2.1"],
-                nist_800_53: &["SI-10", "CA-2"],
-                nist_ssdf: &["PW.8", "RV.1"],
-            },
-            "external_tools" => ComplianceMapping {
-                rfcs: &["RFC 9113 §4", "RFC 9113 §5", "RFC 9113 §6", "RFC 9113 §8"],
-                cwes: &["CWE-444", "CWE-400", "CWE-770"],
-                owasp_asvs_5: &["V2.2.1", "V4.2.1", "V15.3.1"],
-                nist_800_53: &["SI-10", "SC-5", "CA-2"],
-                nist_ssdf: &["PW.8", "RV.1"],
-            },
-            _ => ComplianceMapping {
-                rfcs: &["RFC 9110"],
-                cwes: &["CWE-20"],
-                owasp_asvs_5: &["V2.2.1"],
-                nist_800_53: &["SI-10"],
-                nist_ssdf: &["PW.8"],
-            },
-        }
-    }
-    fn write_json_str_array(out: &mut String, items: &[&str]) {
-        out.push('[');
-        for (i, item) in items.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            push_json_str(out, item);
-        }
-        out.push(']');
+    fn write_compliance_fields(out: &mut String, rfcs: &[&str], cwes: &[&str], asvs: &[&str], nist: &[&str], ssdf: &[&str]) {
+        out.push_str("\"rfcs\":");
+        write_json_str_array(out, rfcs);
+        out.push_str(",\"cwes\":");
+        write_json_str_array(out, cwes);
+        out.push_str(",\"owasp_asvs_5\":");
+        write_json_str_array(out, asvs);
+        out.push_str(",\"nist_800_53\":");
+        write_json_str_array(out, nist);
+        out.push_str(",\"nist_ssdf\":");
+        write_json_str_array(out, ssdf);
     }
     fn write_compliance_json(out: &mut String, c: ComplianceMapping) {
-        out.push_str("{\"rfcs\":");
-        write_json_str_array(out, c.rfcs);
-        out.push_str(",\"cwes\":");
-        write_json_str_array(out, c.cwes);
-        out.push_str(",\"owasp_asvs_5\":");
-        write_json_str_array(out, c.owasp_asvs_5);
-        out.push_str(",\"nist_800_53\":");
-        write_json_str_array(out, c.nist_800_53);
-        out.push_str(",\"nist_ssdf\":");
-        write_json_str_array(out, c.nist_ssdf);
+        out.push('{');
+        write_compliance_fields(out, c.rfcs, c.cwes, c.owasp_asvs_5, c.nist_800_53, c.nist_ssdf);
         out.push('}');
     }
     fn write_oracle_json(out: &mut String, name: &str, status: H2SpecStatus, required: bool, detail: &str) {
@@ -327,39 +172,26 @@ items! {
                     Self::push_unique(&mut self.nist, c.nist_800_53);
                     Self::push_unique(&mut self.ssdf, c.nist_ssdf);
                 }
+                fn write_fields(&self, out: &mut String) {
+                    write_compliance_fields(out, &self.rfcs, &self.cwes, &self.asvs, &self.nist, &self.ssdf);
+                }
                 fn write_obj(&self, out: &mut String) {
-                    out.push_str("{\"rfcs\":");
-                    write_json_str_array(out, &self.rfcs);
-                    out.push_str(",\"cwes\":");
-                    write_json_str_array(out, &self.cwes);
-                    out.push_str(",\"owasp_asvs_5\":");
-                    write_json_str_array(out, &self.asvs);
-                    out.push_str(",\"nist_800_53\":");
-                    write_json_str_array(out, &self.nist);
-                    out.push_str(",\"nist_ssdf\":");
-                    write_json_str_array(out, &self.ssdf);
+                    out.push('{');
+                    self.write_fields(out);
                     out.push('}');
                 }
             }
             let (mut verified_b, mut skipped_b, mut failed_b) = (ComplianceBucket::default(), ComplianceBucket::default(), ComplianceBucket::default());
             for st in &self.suites {
-                let c = suite_compliance(&st.name);
+                let c = suite_meta(&st.name).compliance;
                 match st.status_str() {
                     "verified" => verified_b.add(c),
                     "failed" => failed_b.add(c),
                     _ => skipped_b.add(c),
                 }
             }
-            out.push_str("},\"compliance_summary\":{\"rfcs\":");
-            write_json_str_array(&mut out, &verified_b.rfcs);
-            out.push_str(",\"cwes\":");
-            write_json_str_array(&mut out, &verified_b.cwes);
-            out.push_str(",\"owasp_asvs_5\":");
-            write_json_str_array(&mut out, &verified_b.asvs);
-            out.push_str(",\"nist_800_53\":");
-            write_json_str_array(&mut out, &verified_b.nist);
-            out.push_str(",\"nist_ssdf\":");
-            write_json_str_array(&mut out, &verified_b.ssdf);
+            out.push_str("},\"compliance_summary\":{");
+            verified_b.write_fields(&mut out);
             out.push_str(",\"by_status\":{\"verified\":");
             verified_b.write_obj(&mut out);
             out.push_str(",\"skipped\":");
@@ -369,14 +201,15 @@ items! {
             out.push_str("}},\"suites\":[");
             for (i, st) in self.suites.iter().enumerate() {
                 if i > 0 { out.push(','); }
+                let m = suite_meta(&st.name);
                 out.push_str("{\"name\":");
                 push_json_str(&mut out, &st.name);
                 out.push_str(",\"status\":");
                 push_json_str(&mut out, st.status_str());
                 let _ = std::fmt::Write::write_fmt(&mut out, format_args!(",\"passed\":{},\"failed\":{},\"skipped\":{},\"standards\":", st.passed, st.failed, st.skipped));
-                write_json_str_array(&mut out, suite_standards(&st.name));
+                write_json_str_array(&mut out, m.standards);
                 out.push_str(",\"compliance\":");
-                write_compliance_json(&mut out, suite_compliance(&st.name));
+                write_compliance_json(&mut out, m.compliance);
                 out.push('}');
             }
             out.push_str("]}");
@@ -931,11 +764,6 @@ items! {
     #[derive(Debug, Clone, Default, PartialEq, Eq)] struct ConformanceCli { help: bool, strict: bool, require_external: bool, json: bool, corpora_dir: Option<PathBuf> }
     fn parse_cli<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<ConformanceCli, String> { let mut cli = ConformanceCli::default(); parse_flags(args, |a, i, fl, inl| match fl { "-h" | "--help" if inl.is_none() => { cli.help = true; Ok(()) } "--strict" if inl.is_none() => { cli.strict = true; Ok(()) } "--require-external" if inl.is_none() => { cli.require_external = true; Ok(()) } "--json" if inl.is_none() => { cli.json = true; Ok(()) } "--corpora-dir" => { cli.corpora_dir = Some(PathBuf::from(take_flag_val(a, i, fl, inl)?)); Ok(()) } _ => Err(format!("unknown argument '{}'", a[*i])) })?; Ok(cli) }
     fn fname_str(p: &Path) -> &str { p.file_name().and_then(|n| n.to_str()).unwrap_or("") }
-    fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
-        let b = s.as_bytes(); if !b.len().is_multiple_of(2) { return Err("odd hex".into()); }
-        let nib = |c: u8| match c { b'0'..=b'9' => Ok::<u8, String>(c - b'0'), b'a'..=b'f' => Ok(c - b'a' + 10), b'A'..=b'F' => Ok(c - b'A' + 10), _ => Err("hex".into()) };
-        b.as_chunks::<2>().0.iter().map(|p| Ok((nib(p[0])? << 4) | nib(p[1])?)).collect()
-    }
     fn sorted_paths(dir: &Path, pred: impl Fn(&Path) -> bool) -> Vec<PathBuf> { let mut v: Vec<PathBuf> = fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| pred(p)).collect(); v.sort(); v }
     fn run_hpack_test_case_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
         let (s, mut stories, mut cases_ok, mut rt_stories, mut rt_cases) = ("corpora_hpack_test_case", 0usize, 0usize, 0usize, 0usize);
@@ -1002,12 +830,10 @@ items! {
             if b == b'%' {
                 let hi = *raw.get(i + 1)?;
                 let lo = *raw.get(i + 2)?;
-                let hex = |c: u8| match c {
-                    b'0'..=b'9' => Some(c - b'0'),
-                    b'a'..=b'f' => Some(c - b'a' + 10),
-                    _ => None,
-                };
-                out.push((hex(hi)? << 4) | hex(lo)?);
+                if hi.is_ascii_uppercase() || lo.is_ascii_uppercase() {
+                    return None;
+                }
+                out.push((hex_nibble(hi)? << 4) | hex_nibble(lo)?);
                 i += 3;
             } else if (0x20..=0x7e).contains(&b) && b != b'"' {
                 out.push(b);
@@ -1828,21 +1654,29 @@ items! {
             trimmed.len() > name.len() && &trimmed[..name.len()] == name && trimmed[name.len()] == b'='
         })
     }
-    fn run_wpt_cookies_corpus(r: &mut ConformanceReport, cookies_dir: &Path) -> usize {
+    fn resolve_dir_or_fallback(primary: PathBuf, fallback: PathBuf) -> PathBuf {
+        if primary.is_dir() { primary } else { fallback }
+    }
+    fn walk_corpus_files(dir: &Path, limit: usize) -> Vec<PathBuf> {
         let mut files = Vec::new();
-        walk_files_recursive(cookies_dir, &mut files, 512);
+        walk_files_recursive(dir, &mut files, limit);
+        files
+    }
+    fn read_corpus_file_if_ext<'a>(f: &'a Path, exts: &[&str], max_bytes: usize) -> Option<(&'a str, Vec<u8>)> {
+        let ext = f.extension().and_then(|e| e.to_str())?;
+        if !exts.contains(&ext) {
+            return None;
+        }
+        let raw = fs::read(f).ok()?;
+        (raw.len() <= max_bytes).then_some((ext, raw))
+    }
+    fn run_wpt_cookies_corpus(r: &mut ConformanceReport, cookies_dir: &Path) -> usize {
+        let files = walk_corpus_files(cookies_dir, 512);
         let mut set_cookies = Vec::new();
         let mut expected_cases = 0usize;
         let mut expected_ok = true;
         for f in &files {
-            let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("");
-            if !matches!(ext, "headers" | "js" | "py" | "html" | "htm") {
-                continue;
-            }
-            let Ok(raw) = fs::read(f) else { continue };
-            if raw.len() > 262_144 {
-                continue;
-            }
+            let Some((ext, raw)) = read_corpus_file_if_ext(f, &["headers", "js", "py", "html", "htm"], 262_144) else { continue };
             let Ok(text) = std::str::from_utf8(&raw) else { continue };
             extract_header_lines(text, "Set-Cookie", &mut set_cookies);
             if matches!(ext, "html" | "htm" | "js") {
@@ -2019,22 +1853,14 @@ items! {
         saw_bb8
     }
     fn run_wpt_cors_corpus(r: &mut ConformanceReport, cors_dir: &Path) -> usize {
-        let mut files = Vec::new();
-        walk_files_recursive(cors_dir, &mut files, 512);
+        let files = walk_corpus_files(cors_dir, 512);
         let mut origins = Vec::new();
         let mut req_methods = Vec::new();
         let mut req_headers = Vec::new();
         let mut expected_cases = 0usize;
         let mut expected_ok = true;
         for f in &files {
-            let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("");
-            if !matches!(ext, "json" | "headers" | "js" | "py" | "html" | "htm") {
-                continue;
-            }
-            let Ok(raw) = fs::read(f) else { continue };
-            if raw.len() > 262_144 {
-                continue;
-            }
+            let Some((ext, raw)) = read_corpus_file_if_ext(f, &["json", "headers", "js", "py", "html", "htm"], 262_144) else { continue };
             if ext == "json" {
                 if let Ok(val) = parse_json_bytes(&raw)
                     && let Some(arr) = val.as_arr()
@@ -2605,23 +2431,13 @@ items! {
         cases
     }
     fn run_wpt_fetch_headers_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
-        let headers_dir = if root.join("fetch").join("api").join("headers").is_dir() {
-            root.join("fetch").join("api").join("headers")
-        } else {
-            root.to_path_buf()
-        };
-        let mut files = Vec::new();
-        walk_files_recursive(&headers_dir, &mut files, 256);
+        let headers_dir = resolve_dir_or_fallback(root.join("fetch").join("api").join("headers"), root.to_path_buf());
+        let files = walk_corpus_files(&headers_dir, 256);
         let mut pairs = Vec::new();
         let mut structured_cases: Vec<(Vec<u8>, Vec<u8>, bool)> = Vec::new();
         for f in &files {
-            if f.extension().and_then(|e| e.to_str()) != Some("js") {
-                continue;
-            }
-            let Ok(text) = fs::read_to_string(f) else { continue };
-            if text.len() > 262_144 {
-                continue;
-            }
+            let Some((_, raw)) = read_corpus_file_if_ext(f, &["js"], 262_144) else { continue };
+            let Ok(text) = String::from_utf8(raw) else { continue };
             // Upstream WPT fetch/api/headers/headers-basic.any.js: `var headerDict = { "name1": "value1", ... }`
             if let Some(hd_pos) = text.find("var headerDict =")
                 && let Some(brace_off) = text[hd_pos..].find('{')
@@ -2706,21 +2522,14 @@ items! {
         total
     }
     fn run_wpt_mimesniff_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
-        let res_dir = {
-            let nested = root.join("mimesniff").join("mime-types").join("resources");
-            if nested.is_dir() { nested } else { root.to_path_buf() }
-        };
-        let mut files = Vec::new();
-        walk_files_recursive(&res_dir, &mut files, 64);
+        let res_dir = resolve_dir_or_fallback(root.join("mimesniff").join("mime-types").join("resources"), root.to_path_buf());
+        let files = walk_corpus_files(&res_dir, 64);
         let mut total = 0usize;
         let mut valid_checked = 0usize;
         let mut invalid_checked = 0usize;
         let mut verdicts_ok = true;
         for f in &files {
-            if f.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            let Ok(raw) = fs::read(f) else { continue };
+            let Some((_, raw)) = read_corpus_file_if_ext(f, &["json"], usize::MAX) else { continue };
             let Ok(val) = parse_json_bytes(&raw) else {
                 r.check("corpora_wpt_mimesniff", fname_str(f), false, "bad WPT mimesniff JSON");
                 continue;
@@ -2775,22 +2584,10 @@ items! {
     }
     fn run_official_corpora(r: &mut ConformanceReport, dir: &Path, strict: bool) {
         if !dir.is_dir() { return r.check("external_corpora", "corpora_dir_exists", false, &format!("not found: {}", dir.display())); }
-        let wpt_cookies_dir = {
-            let sub = dir.join("wpt-cookies-cors").join("cookies");
-            if sub.is_dir() { sub } else { dir.join("wpt-cookies") }
-        };
-        let wpt_cors_dir = {
-            let sub = dir.join("wpt-cookies-cors").join("cors");
-            if sub.is_dir() { sub } else { dir.join("wpt-cors") }
-        };
-        let wpt_fetch_dir = {
-            let primary = dir.join("wpt-fetch-headers");
-            if primary.is_dir() { primary } else { dir.join("wpt-cookies-cors").join("fetch").join("api").join("headers") }
-        };
-        let wpt_mimesniff_dir = {
-            let primary = dir.join("wpt-mimesniff");
-            if primary.is_dir() { primary } else { dir.join("mimesniff").join("mime-types").join("resources") }
-        };
+        let wpt_cookies_dir = resolve_dir_or_fallback(dir.join("wpt-cookies-cors").join("cookies"), dir.join("wpt-cookies"));
+        let wpt_cors_dir = resolve_dir_or_fallback(dir.join("wpt-cookies-cors").join("cors"), dir.join("wpt-cors"));
+        let wpt_fetch_dir = resolve_dir_or_fallback(dir.join("wpt-fetch-headers"), dir.join("wpt-cookies-cors").join("fetch").join("api").join("headers"));
+        let wpt_mimesniff_dir = resolve_dir_or_fallback(dir.join("wpt-mimesniff"), dir.join("mimesniff").join("mime-types").join("resources"));
         for (name, p, is_file, f) in [
             ("hpack-test-case", dir.join("hpack-test-case"), false, run_hpack_test_case_corpus as fn(&mut ConformanceReport, &Path) -> usize),
             ("structured-field-tests", dir.join("structured-field-tests"), false, run_structured_fields_corpus),

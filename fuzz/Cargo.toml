@@ -18,12 +18,6 @@ path = "../bench"
 members = ["."]
 
 [[bin]]
-name = "fuzz_all"
-path = "fuzz_targets/fuzz_all.rs"
-test = false
-doc = false
-
-[[bin]]
 name = "fuzz_http1"
 path = "fuzz_targets/fuzz_http1.rs"
 test = false

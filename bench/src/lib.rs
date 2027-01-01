@@ -834,6 +834,31 @@ impl JVal {
     pub fn get(&self, key: &str) -> Option<&JVal> {
         self.as_obj()?.iter().find(|(k, _)| k == key).map(|(_, v)| v)
     }
+    pub fn get_str(&self, key: &str) -> Option<&str> {
+        self.get(key).and_then(Self::as_str)
+    }
+    pub fn get_bool(&self, key: &str) -> Option<bool> {
+        self.get(key).and_then(Self::as_bool)
+    }
+    pub fn get_i64(&self, key: &str) -> Option<i64> {
+        self.get(key).and_then(Self::as_i64)
+    }
+    pub fn get_arr(&self, key: &str) -> Option<&[JVal]> {
+        self.get(key).and_then(Self::as_arr)
+    }
+    pub fn get_obj(&self, key: &str) -> Option<&[(String, JVal)]> {
+        self.get(key).and_then(Self::as_obj)
+    }
+}
+pub fn write_json_str_array(out: &mut String, items: &[&str]) {
+    out.push('[');
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_json_str(out, item);
+    }
+    out.push(']');
 }
 const JSON_MAX_DEPTH: usize = 128;
 
@@ -1002,6 +1027,41 @@ pub fn encode_hex_lower(bytes: &[u8]) -> String {
     let mut out = vec![0u8; bytes.len() * 2];
     encode_hex_lower_into(bytes, &mut out);
     String::from_utf8(out).unwrap_or_default()
+}
+
+#[inline]
+pub const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
+    let b = s.as_bytes();
+    if !b.len().is_multiple_of(2) {
+        return Err("odd hex".into());
+    }
+    b.as_chunks::<2>().0.iter().map(|p| Ok((hex_nibble(p[0]).ok_or("hex")? << 4) | hex_nibble(p[1]).ok_or("hex")?)).collect()
+}
+
+pub fn decode_base64_standard(input: &str) -> Result<Vec<u8>, String> {
+    let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if cleaned.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !cleaned.len().is_multiple_of(4) {
+        return Err("invalid base64 length/padding".into());
+    }
+    let mut out = vec![0u8; (cleaned.len() / 4) * 3];
+    let (n, bad) = marbhttp_header_secure::base64::decode_standard_ct(&cleaned, &mut out).ok_or_else(|| "invalid base64 length/padding".to_string())?;
+    if bad != 0 {
+        return Err("invalid base64 byte".into());
+    }
+    out.truncate(n);
+    Ok(out)
 }
 
 #[path = "../competitors_ext/common/proc_metrics.rs"]
@@ -1427,8 +1487,20 @@ mod tests {
         let mut s = String::new();
         push_json_str(&mut s, "a\"b\\c\n\t\x01");
         assert_eq!(s, "\"a\\\"b\\\\c\\n\\t\\u0001\"");
-        assert!(parse_json_bytes(br#"{"k":1}"#).is_ok());
+        s.clear();
+        write_json_str_array(&mut s, &["a", "b\"c"]);
+        assert_eq!(s, "[\"a\",\"b\\\"c\"]");
+        let v = parse_json_bytes(br#"{"k":1,"s":"hi","b":true,"a":[1]}"#).unwrap();
+        assert_eq!((v.get_i64("k"), v.get_str("s"), v.get_bool("b"), v.get_arr("a").map(<[JVal]>::len)), (Some(1), Some("hi"), Some(true), Some(1)));
         assert!(parse_json_bytes(&[0xff]).is_err());
+        assert_eq!(hex_nibble(b'a'), Some(10));
+        assert_eq!(hex_nibble(b'F'), Some(15));
+        assert_eq!(hex_nibble(b'g'), None);
+        assert_eq!(decode_hex("deadBEEF").unwrap(), vec![0xde, 0xad, 0xbe, 0xef]);
+        assert!(decode_hex("abc").is_err() && decode_hex("zz").is_err());
+        assert_eq!(decode_base64_standard("aGVsbG8=").unwrap(), b"hello");
+        assert_eq!(decode_base64_standard("").unwrap(), b"");
+        assert!(decode_base64_standard("abc").is_err());
         let args = vec!["--iters".to_string(), "12".to_string()];
         let mut idx = 0;
         assert_eq!(parse_usize_flag(&args, &mut idx, "--iters", None, 1), Ok(12));

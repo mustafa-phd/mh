@@ -755,20 +755,12 @@ impl<'a> ArenaParser<'a> {
     }
 }
 
-fn hex_val(b: u8) -> Option<u16> {
-    match b {
-        b'0'..=b'9' => Some(u16::from(b - b'0')),
-        b'a'..=b'f' => Some(u16::from(b - b'a' + 10)),
-        b'A'..=b'F' => Some(u16::from(b - b'A' + 10)),
-        _ => None,
-    }
-}
-
 fn parse_u4(b: &[u8]) -> Option<u16> {
     if b.len() < 4 {
         return None;
     }
-    Some((hex_val(b[0])? << 12) | (hex_val(b[1])? << 8) | (hex_val(b[2])? << 4) | hex_val(b[3])?)
+    let h = |x: u8| crate::hex_nibble(x).map(u16::from);
+    Some((h(b[0])? << 12) | (h(b[1])? << 8) | (h(b[2])? << 4) | h(b[3])?)
 }
 
 #[inline]
