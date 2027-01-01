@@ -27,14 +27,7 @@ pub struct LazyHead {
     #[doc = "Byte offset where the terminating blank line starts."]
     pub headers_end: u32,
 }
-#[cfg(not(all(
-    target_arch = "x86_64",
-    target_feature = "avx2",
-    target_feature = "bmi1",
-    target_feature = "bmi2",
-    not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl")),
-    not(feature = "simd-tier-override")
-)))]
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2", not(feature = "simd-tier-override"))))]
 #[cold]
 #[inline(never)]
 fn parse_head_err_code(status: u64, over: bool) -> Error {
@@ -49,25 +42,11 @@ fn parse_head_err_code(status: u64, over: bool) -> Error {
 #[inline(always)]
 pub fn parse_head(buf: &[u8]) -> Result<(LazyHead, usize), Error> {
     let head = if buf.len() > crate::simd::MAX_TOTAL { &buf[..crate::simd::MAX_TOTAL] } else { buf };
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx2",
-        target_feature = "bmi1",
-        target_feature = "bmi2",
-        not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl")),
-        not(feature = "simd-tier-override")
-    ))]
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2", not(feature = "simd-tier-override")))]
     {
         crate::simd::parse_lazy_head_native(head).map_err(|e| if e == Error::Incomplete && buf.len() > crate::simd::MAX_TOTAL { Error::Invalid } else { e })
     }
-    #[cfg(not(all(
-        target_arch = "x86_64",
-        target_feature = "avx2",
-        target_feature = "bmi1",
-        target_feature = "bmi2",
-        not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl")),
-        not(feature = "simd-tier-override")
-    )))]
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2", not(feature = "simd-tier-override"))))]
     {
         let (w0, w1) = crate::simd::parse_lazy_head(head);
         let status = w1 >> 62;
@@ -89,7 +68,13 @@ pub fn parse_head(buf: &[u8]) -> Result<(LazyHead, usize), Error> {
 #[doc = "Stops cleanly on an incomplete trailing head and hoists runtime SIMD dispatch once across the entire batch."]
 #[inline]
 pub fn parse_heads_batch(buf: &[u8], out: &mut [LazyHead]) -> Result<(usize, usize), Error> {
-    crate::simd::parse_lazy_heads_batch_simd(buf, out)
+    crate::simd::parse_lazy_heads_batch_simd(buf, out, None)
+}
+#[doc = "Parses a contiguous buffer of pipelined HTTP/1.x request heads lazily into `out`, recording each message's starting byte offset in `offsets` and returning `(parsed_count, bytes_consumed)`."]
+#[doc = "Callers can slice message `i` directly via `&buf[offsets[i]..]` without rescanning."]
+#[inline]
+pub fn parse_heads_batch_with_offsets(buf: &[u8], out: &mut [LazyHead], offsets: &mut [usize]) -> Result<(usize, usize), Error> {
+    crate::simd::parse_lazy_heads_batch_simd(buf, out, Some(offsets))
 }
 #[doc = "Returns `true` if the raw header block contains an obsolete folded (`obs-fold`) line or invalid bounds."]
 pub fn has_folded_line(buf: &[u8], head: &LazyHead) -> bool {
