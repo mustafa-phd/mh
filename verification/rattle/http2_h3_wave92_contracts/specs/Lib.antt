@@ -144,3 +144,34 @@ w92_h2_h3_tls_alpn_proto_valid_spec p = leb p 3
 abbrev pub w92_h2_h3_early_data_reqs_bounded_spec : ℕ → ℕ → Bool
 w92_h2_h3_early_data_reqs_bounded_spec reqs cap = leb reqs cap
 
+abbrev pub w92_altsvc_entries_bounded_spec : ℕ → ℕ → Bool
+w92_altsvc_entries_bounded_spec entries cap = leb entries cap
+
+abbrev pub w92_altsvc_max_age_clamped_spec : ℕ → ℕ → Bool
+w92_altsvc_max_age_clamped_spec ma cap = leb ma cap
+
+abbrev pub w92_h2c_upgrade_retained_cap_spec : ℕ → ℕ → Bool
+w92_h2c_upgrade_retained_cap_spec cap limit = leb cap limit
+
+abbrev pub w92_h2c_stream1_state_valid_spec : ℕ → Bool
+w92_h2c_stream1_state_valid_spec st = leb st 3
+
+abbrev pub w92_prune_priorities_bounded_spec : ℕ → ℕ → Bool
+w92_prune_priorities_bounded_spec kept cap = leb kept cap
+
+abbrev pub w92_prune_max_sid_monotonic_spec : ℕ → ℕ → Bool
+w92_prune_max_sid_monotonic_spec prev cur = leb prev cur
+
+abbrev pub w92_pending_maxima_frame_valid_spec : ℕ → Bool
+w92_pending_maxima_frame_valid_spec mfs = leb 16384 mfs && leb mfs 16777215
+
+abbrev pub w92_pending_maxima_header_list_spec : ℕ → ℕ → Bool
+w92_pending_maxima_header_list_spec sz cap = leb sz cap
+
+abbrev pub w92_target_select_decisions_spec : ℕ → ℕ → Bool
+w92_target_select_decisions_spec decs total = leb decs total
+
+abbrev pub w92_target_select_fallbacks_spec : ℕ → ℕ → Bool
+w92_target_select_fallbacks_spec fb total = leb fb total
+
+

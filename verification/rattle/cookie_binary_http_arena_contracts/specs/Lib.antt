@@ -178,3 +178,35 @@ cba_bounded_id_set_len_spec cnt cap = leb cnt cap
 abbrev pub cba_intrusive_list_len_bounded_spec : ℕ → ℕ → Bool
 cba_intrusive_list_len_bounded_spec cnt cap = leb cnt cap
 
+-- Wave 124-F6: HeaderMap prevalidated spans, Binary HTTP RFC 9292, Arena slab & Cookie prefixes
+abbrev pub cba_f6_preval_slots_bounded_spec : ℕ → ℕ → Bool
+cba_f6_preval_slots_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub cba_f6_preval_order_violations_zero_spec : ℕ → Bool
+cba_f6_preval_order_violations_zero_spec bad = eqb bad 0
+
+abbrev pub cba_f6_bhttp_sections_bounded_spec : ℕ → ℕ → Bool
+cba_f6_bhttp_sections_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub cba_f6_bhttp_payload_bounded_spec : ℕ → ℕ → Bool
+cba_f6_bhttp_payload_bounded_spec bytes cap = leb bytes cap
+
+abbrev pub cba_f6_slab_bytes_bounded_spec : ℕ → ℕ → Bool
+cba_f6_slab_bytes_bounded_spec used cap = leb used cap
+
+abbrev pub cba_f6_slab_align_faults_zero_spec : ℕ → Bool
+cba_f6_slab_align_faults_zero_spec bad = eqb bad 0
+
+abbrev pub cba_f6_cookie_jar_bounded_spec : ℕ → ℕ → Bool
+cba_f6_cookie_jar_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub cba_f6_cookie_prefix_violations_zero_spec : ℕ → Bool
+cba_f6_cookie_prefix_violations_zero_spec bad = eqb bad 0
+
+abbrev pub cba_f6_cookie_lifetime_400d_spec : ℕ → Bool
+cba_f6_cookie_lifetime_400d_spec secs = leb secs 34560000
+
+abbrev pub cba_f6_bhttp_status_valid_spec : ℕ → Bool
+cba_f6_bhttp_status_valid_spec st = leb 100 st && leb st 599
+
+

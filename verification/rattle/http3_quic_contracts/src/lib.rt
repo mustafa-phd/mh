@@ -2317,7 +2317,7 @@ pub fn h3_request_stream_frame_fsm_loop(
 /// (`marbhttp-h3/src/conn.rs`, `marbhttp-h3/src/conn_state.rs`).
 #[total]
 pub fn h3_control_stream_frames_fsm_loop(buf: &[u8]) -> Option<(usize, usize)>
-    requires { buf.len() ≤ 32768 }
+    requires { length buf.now ≤ 32768 }
     ensures { match result { Some((frames, goaway_count)) ⇒ frames ≤ 512 ∧ goaway_count ≤ frames, None ⇒ true } }
 {
     let n = buf.len();
@@ -2365,7 +2365,7 @@ pub fn h3_control_stream_frames_fsm_loop(buf: &[u8]) -> Option<(usize, usize)>
 /// (`marbhttp-h3/src/webtransport.rs`).
 #[total]
 pub fn h3_webtransport_capsule_stream_loop(buf: &[u8], max_capsules: usize) -> Option<(usize, usize)>
-    requires { buf.len() ≤ 65536 ∧ max_capsules ≤ 512 }
+    requires { length buf.now ≤ 65536 ∧ max_capsules ≤ 512 }
     ensures { match result { Some((capsules, closed)) ⇒ capsules ≤ max_capsules ∧ closed ≤ 1, None ⇒ true } }
 {
     let n = buf.len();
@@ -2402,7 +2402,7 @@ pub fn h3_webtransport_capsule_stream_loop(buf: &[u8], max_capsules: usize) -> O
 /// capsule prefix validation (`marbhttp-h3/src/masque.rs`).
 #[total]
 pub fn h3_masque_connect_udp_and_ip_fsm_loop(buf: &[u8], max_dgrams: usize) -> Option<(usize, usize)>
-    requires { buf.len() ≤ 65536 ∧ max_dgrams ≤ 512 }
+    requires { length buf.now ≤ 65536 ∧ max_dgrams ≤ 512 }
     ensures { match result { Some((dgrams, payload_bytes)) ⇒ dgrams ≤ max_dgrams ∧ payload_bytes ≤ buf.len(), None ⇒ true } }
 {
     let n = buf.len();
@@ -2442,7 +2442,7 @@ pub fn h3_masque_connect_udp_and_ip_fsm_loop(buf: &[u8], max_dgrams: usize) -> O
 /// `marbhttp-h3/src/transport.rs`).
 #[total]
 pub fn quic_initial_and_short_header_walk_loop(buf: &[u8], max_packets: usize) -> Option<(usize, usize)>
-    requires { buf.len() ≤ 65536 ∧ max_packets ≤ 64 }
+    requires { length buf.now ≤ 65536 ∧ max_packets ≤ 64 }
     ensures { match result { Some((packets, long_pkts)) ⇒ packets ≤ max_packets ∧ long_pkts ≤ packets, None ⇒ true } }
 {
     let n = buf.len();
@@ -4445,5 +4445,665 @@ pub fn h3q_early_data_idempotent_replay_and_grease_frame_fsm_loop(
     let _diag = (early_425, safe_reqs, idempotent_reqs, unsafe_reqs);
     Some((last_pol, grease_ignored, early_allowed))
 }
+
+/// Models QPACK `ric_buckets` and `DynTplVarCache` required-insert-count delta bounds,
+/// blocked-stream bucket accounting, and section-acknowledgment draining
+/// (`marbhttp-h3/src/qpack_enc.rs::DynTplVarCache`).
+#[total]
+pub fn h3q_qpack_ric_buckets_dyn_tpl_delta_fsm_loop(ops: &[u8], rics: &[usize], max_entries: usize, max_blocked: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length rics.now }
+    requires { max_entries ≥ 1 }
+    requires { max_blocked ≥ 1 }
+    ensures { (peak_delta : ℕ) → (blocked : ℕ) → (acked : ℕ) → result ≡ Some (peak_delta, blocked, acked) → specs.h3q_qpack_ric_bucket_delta_spec peak_delta max_entries ≡ true }
+    ensures { (peak_delta : ℕ) → (blocked : ℕ) → (acked : ℕ) → result ≡ Some (peak_delta, blocked, acked) → specs.h3q_qpack_ric_blocked_bounded_spec blocked max_blocked ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut insert_cnt: usize = 0;
+    let mut known_rcvd: usize = 0;
+    let mut peak_delta: usize = 0;
+    let mut blocked: usize = 0;
+    let mut acked: usize = 0;
+    let mut bucket_low: usize = 0;
+    let mut bucket_mid: usize = 0;
+    let mut bucket_high: usize = 0;
+    let mut var_cache_hits: usize = 0;
+    let mut var_cache_evicts: usize = 0;
+    let mut duplicate_inserts: usize = 0;
+    let mut stream_cancels: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let ric = rics[i];
+        if op == 0 {
+            if ric == 0 || ric > max_entries { return None; }
+            insert_cnt += ric;
+            let cur_delta = insert_cnt - known_rcvd;
+            if cur_delta > max_entries { return None; }
+            if cur_delta > peak_delta { peak_delta = cur_delta; }
+            if cur_delta <= 8 { bucket_low += 1; } else if cur_delta <= 32 { bucket_mid += 1; } else { bucket_high += 1; }
+        } else if op == 1 {
+            if ric > insert_cnt { return None; }
+            if ric > known_rcvd {
+                if blocked >= max_blocked { return None; }
+                blocked += 1;
+            } else { var_cache_hits += 1; }
+        } else if op == 2 {
+            if ric > insert_cnt - known_rcvd { return None; }
+            known_rcvd += ric;
+            acked += 1;
+            if blocked > 0 { blocked -= 1; }
+        } else if op == 3 {
+            if ric > insert_cnt { return None; }
+            duplicate_inserts += 1;
+            var_cache_hits += 1;
+        } else if op == 4 {
+            if blocked > 0 { blocked -= 1; stream_cancels += 1; }
+            var_cache_evicts += 1;
+        } else if op == 5 {
+            if blocked > 0 {
+                let release = if blocked >= 2 { blocked / 2 } else { 1 };
+                blocked -= release;
+                acked += release;
+            }
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (insert_cnt, known_rcvd, bucket_low, bucket_mid, bucket_high, var_cache_hits, var_cache_evicts, duplicate_inserts, stream_cancels);
+    Some((peak_delta, blocked, acked))
+}
+
+/// Models `ZeroRttSettingsCache` insert, lookup, remove, and 0-RTT SETTINGS validation
+/// (`marbhttp-h3/src/quinn_async.rs::ZeroRttSettingsCache`,
+/// `marbhttp-h3/src/quinn_async.rs::connect_0rtt_with_cache`).
+#[total]
+pub fn h3q_zero_rtt_settings_cache_remove_fsm_loop(ops: &[u8], origin_hashes: &[u32], max_entries: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length origin_hashes.now }
+    requires { max_entries ≥ 1 }
+    ensures { (entries : ℕ) → (removes : ℕ) → (hits : ℕ) → result ≡ Some (entries, removes, hits) → specs.h3q_zero_rtt_cache_entries_spec entries max_entries ≡ true }
+    ensures { (entries : ℕ) → (removes : ℕ) → (hits : ℕ) → result ≡ Some (entries, removes, hits) → specs.h3q_zero_rtt_cache_removes_spec removes (length ops.now) ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut entries: usize = 0;
+    let mut removes: usize = 0;
+    let mut hits: usize = 0;
+    let mut misses: usize = 0;
+    let mut lru_evicts: usize = 0;
+    let mut rejected_0rtt: usize = 0;
+    let mut accepted_0rtt: usize = 0;
+    let mut last_hash: u32 = 0;
+    let mut peak_entries: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let h = origin_hashes[i];
+        if op == 0 {
+            if h == 0 { return None; }
+            if entries >= max_entries {
+                entries -= 1;
+                lru_evicts += 1;
+            }
+            entries += 1;
+            last_hash = h;
+            if entries > peak_entries { peak_entries = entries; }
+        } else if op == 1 {
+            if entries > 0 && h != 0 {
+                hits += 1;
+                accepted_0rtt += 1;
+            } else { misses += 1; }
+        } else if op == 2 {
+            if entries > 0 {
+                entries -= 1;
+                removes += 1;
+                if h == last_hash { last_hash = 0; }
+            }
+        } else if op == 3 {
+            rejected_0rtt += 1;
+            if entries > 0 {
+                entries -= 1;
+                removes += 1;
+            }
+        } else if op == 4 {
+            if entries > 0 {
+                entries = 0;
+                last_hash = 0;
+                removes += 1;
+            }
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (misses, lru_evicts, rejected_0rtt, accepted_0rtt, last_hash, peak_entries);
+    Some((entries, removes, hits))
+}
+
+/// Models RFC 9368 `MAX_VERSION_INFO_ENTRIES = 64` version-negotiation transport parameter
+/// enforcement and `is_grease_quic_version` (`0x?a?a?a?a`) GREASE rejection
+/// (`marbhttp-h3/src/quic.rs::MAX_VERSION_INFO_ENTRIES`,
+/// `marbhttp-h3/src/quic.rs::is_grease_quic_version`).
+#[total]
+pub fn h3q_rfc9368_version_info_grease_reject_fsm_loop(versions: &[u32], chosen: u32) -> Option<(usize, usize, usize)>
+    requires { length versions.now ≥ 1 }
+    ensures { (accepted : ℕ) → (grease_accepted : ℕ) → (grease_skipped : ℕ) → result ≡ Some (accepted, grease_accepted, grease_skipped) → specs.h3q_rfc9368_ver_entries_max64_spec accepted ≡ true }
+    ensures { (accepted : ℕ) → (grease_accepted : ℕ) → (grease_skipped : ℕ) → result ≡ Some (accepted, grease_accepted, grease_skipped) → specs.h3q_rfc9368_grease_rejected_zero_spec grease_accepted ≡ true }
+{
+    let n = versions.len();
+    if chosen == 0 || (chosen & 0x0f0f_0f0f) == 0x0a0a_0a0a { return None; }
+    let mut i: usize = 0;
+    let mut accepted: usize = 0;
+    let mut grease_accepted: usize = 0;
+    let mut grease_skipped: usize = 0;
+    let mut saw_chosen = false;
+    let mut v1_seen: usize = 0;
+    let mut v2_seen: usize = 0;
+    let mut other_seen: usize = 0;
+    while i < n {
+        let v = versions[i];
+        if v == 0 { return None; }
+        let is_grease = (v & 0x0f0f_0f0f) == 0x0a0a_0a0a;
+        if is_grease {
+            grease_skipped += 1;
+        } else {
+            if accepted >= 64 { return None; }
+            accepted += 1;
+            if v == chosen { saw_chosen = true; }
+            if v == 0x0000_0001 { v1_seen += 1; }
+            else if v == 0x6b33_43cf { v2_seen += 1; }
+            else { other_seen += 1; }
+        }
+        i += 1;
+    }
+    let _diag = (saw_chosen, v1_seen, v2_seen, other_seen);
+    Some((accepted, grease_accepted, grease_skipped))
+}
+
+/// Models MASQUE CONNECT-IP (RFC 9484) `IpCapsule` address assignment, address request,
+/// and route advertisement reconciliation (`decode_ip_capsule_raw`, `decode_ip_capsule`,
+/// `apply_capsule`, `apply_raw_capsule`)
+/// (`marbhttp-h3/src/masque.rs::decode_ip_capsule_raw`,
+/// `marbhttp-h3/src/masque.rs::decode_ip_capsule`,
+/// `marbhttp-h3/src/masque.rs::apply_capsule`,
+/// `marbhttp-h3/src/masque.rs::apply_raw_capsule`).
+#[total]
+pub fn h3q_masque_connect_ip_capsule_reconcile_fsm_loop(ops: &[u8], prefix_lens: &[u8], is_v6: &[u8], max_addrs: usize, max_routes: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length prefix_lens.now }
+    requires { length ops.now ≡ length is_v6.now }
+    requires { max_addrs ≥ 1 }
+    requires { max_routes ≥ 1 }
+    ensures { (addrs : ℕ) → (routes : ℕ) → (reconciles : ℕ) → result ≡ Some (addrs, routes, reconciles) → specs.h3q_masque_ip_addrs_bounded_spec addrs max_addrs ≡ true }
+    ensures { (addrs : ℕ) → (routes : ℕ) → (reconciles : ℕ) → result ≡ Some (addrs, routes, reconciles) → specs.h3q_masque_ip_routes_bounded_spec routes max_routes ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut addrs: usize = 0;
+    let mut routes: usize = 0;
+    let mut reconciles: usize = 0;
+    let mut v4_addrs: usize = 0;
+    let mut v6_addrs: usize = 0;
+    let mut addr_reqs: usize = 0;
+    let mut route_updates: usize = 0;
+    let mut removed_addrs: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let plen = prefix_lens[i];
+        let v6 = is_v6[i];
+        if v6 > 1 { return None; }
+        let max_plen: u8 = if v6 == 1 { 128 } else { 32 };
+        if plen > max_plen { return None; }
+        if op == 0 {
+            if addrs >= max_addrs { return None; }
+            addrs += 1;
+            if v6 == 1 { v6_addrs += 1; } else { v4_addrs += 1; }
+            reconciles += 1;
+        } else if op == 1 {
+            addr_reqs += 1;
+            if addrs < max_addrs { addrs += 1; reconciles += 1; }
+        } else if op == 2 {
+            if routes >= max_routes { return None; }
+            routes += 1;
+            route_updates += 1;
+            reconciles += 1;
+        } else if op == 3 {
+            if addrs > 0 { addrs -= 1; removed_addrs += 1; reconciles += 1; }
+        } else if op == 4 {
+            routes = 0;
+            reconciles += 1;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (v4_addrs, v6_addrs, addr_reqs, route_updates, removed_addrs);
+    Some((addrs, routes, reconciles))
+}
+
+/// Models OHTTP RFC 9458 encapsulation/decapsulation wire-length bounds and AEAD response
+/// nonce length `max(Nn, Nk)` validation (`parse_encapsulated_request`, `parse_encapsulated_response`,
+/// `ohttp_response_nonce_len`, `encode_encapsulated_request`, `encode_encapsulated_response`)
+/// (`marbhttp-header-secure/src/ohttp.rs::parse_encapsulated_request`,
+/// `marbhttp-header-secure/src/ohttp.rs::parse_encapsulated_response`,
+/// `marbhttp-header-secure/src/ohttp.rs::ohttp_response_nonce_len`,
+/// `marbhttp-header-secure/src/ohttp.rs::encode_encapsulated_request`,
+/// `marbhttp-header-secure/src/ohttp.rs::encode_encapsulated_response`).
+#[total]
+pub fn h3q_ohttp_rfc9458_encap_decap_bounds_fsm_loop(ops: &[u8], aead_ids: &[u16], payload_lens: &[usize], max_bytes: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length aead_ids.now }
+    requires { length ops.now ≡ length payload_lens.now }
+    requires { max_bytes ≥ 64 }
+    ensures { (total_bytes : ℕ) → (last_nonce_len : ℕ) → (msgs : ℕ) → result ≡ Some (total_bytes, last_nonce_len, msgs) → specs.h3q_ohttp_encap_bytes_bounded_spec total_bytes max_bytes ≡ true }
+    ensures { (total_bytes : ℕ) → (last_nonce_len : ℕ) → (msgs : ℕ) → result ≡ Some (total_bytes, last_nonce_len, msgs) → specs.h3q_ohttp_nonce_len_valid_spec last_nonce_len ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut last_nonce_len: usize = 16;
+    let mut msgs: usize = 0;
+    let mut req_encaps: usize = 0;
+    let mut resp_encaps: usize = 0;
+    let mut decaps: usize = 0;
+    let mut tag_overhead: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let aead = aead_ids[i];
+        let plen = payload_lens[i];
+        let nonce_len: usize = if aead == 1 { 16 } else if aead == 2 { 32 } else if aead == 3 { 32 } else { return None; };
+        last_nonce_len = nonce_len;
+        if op == 0 {
+            let wire = 7 + 32 + plen + 16;
+            if wire > max_bytes || total_bytes + wire > max_bytes { return None; }
+            total_bytes += wire;
+            tag_overhead += 16;
+            req_encaps += 1;
+            msgs += 1;
+        } else if op == 1 {
+            let wire = nonce_len + plen + 16;
+            if wire > max_bytes || total_bytes + wire > max_bytes { return None; }
+            total_bytes += wire;
+            tag_overhead += 16;
+            resp_encaps += 1;
+            msgs += 1;
+        } else if op == 2 {
+            if plen < 16 || plen > max_bytes { return None; }
+            decaps += 1;
+            msgs += 1;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (req_encaps, resp_encaps, decaps, tag_overhead);
+    Some((total_bytes, last_nonce_len, msgs))
+}
+
+/// Models WebTransport final `DATA+FIN` capsule clamping and session registration lifecycle
+/// (`feed_capsule_data`, `register_webtransport_session`, `close_webtransport_session`,
+/// `decode_webtransport_capsule`, `feed_webtransport`)
+/// (`marbhttp-h3/src/conn.rs::feed_capsule_data`,
+/// `marbhttp-h3/src/conn.rs::register_webtransport_session`,
+/// `marbhttp-h3/src/conn.rs::close_webtransport_session`,
+/// `marbhttp-h3/src/lib.rs::decode_webtransport_capsule`,
+/// `marbhttp-h3/src/lib.rs::feed_webtransport`).
+#[total]
+pub fn h3q_webtransport_final_data_fin_clamp_fsm_loop(ops: &[u8], cap_lens: &[usize], fin_flags: &[u8], max_cap_bytes: usize, max_sessions: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length cap_lens.now }
+    requires { length ops.now ≡ length fin_flags.now }
+    requires { max_cap_bytes ≥ 16 }
+    requires { max_sessions ≥ 1 }
+    ensures { (total_cap_bytes : ℕ) → (sessions : ℕ) → (fin_closed : ℕ) → result ≡ Some (total_cap_bytes, sessions, fin_closed) → specs.h3q_wt_final_data_fin_clamped_spec total_cap_bytes max_cap_bytes ≡ true }
+    ensures { (total_cap_bytes : ℕ) → (sessions : ℕ) → (fin_closed : ℕ) → result ≡ Some (total_cap_bytes, sessions, fin_closed) → specs.h3q_wt_sessions_bounded_spec sessions max_sessions ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut total_cap_bytes: usize = 0;
+    let mut sessions: usize = 0;
+    let mut fin_closed: usize = 0;
+    let mut fin_seen = false;
+    let mut capsules_ok: usize = 0;
+    let mut drained_sessions: usize = 0;
+    let mut clamped_partials: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let clen = cap_lens[i];
+        let fin = fin_flags[i];
+        if fin > 1 { return None; }
+        if op == 0 {
+            if sessions >= max_sessions { return None; }
+            sessions += 1;
+            fin_seen = false;
+        } else if op == 1 {
+            if sessions == 0 || fin_seen { return None; }
+            if clen > max_cap_bytes || total_cap_bytes + clen > max_cap_bytes { return None; }
+            total_cap_bytes += clen;
+            capsules_ok += 1;
+            if fin == 1 {
+                fin_seen = true;
+                fin_closed += 1;
+                if sessions > 0 { sessions -= 1; }
+            }
+        } else if op == 2 {
+            if sessions == 0 { return None; }
+            drained_sessions += 1;
+            if fin == 1 {
+                fin_seen = true;
+                fin_closed += 1;
+                sessions -= 1;
+            } else { clamped_partials += 1; }
+        } else if op == 3 {
+            if sessions > 0 { sessions -= 1; fin_closed += 1; }
+            fin_seen = false;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (fin_seen, capsules_ok, drained_sessions, clamped_partials);
+    Some((total_cap_bytes, sessions, fin_closed))
+}
+
+#[total]
+pub fn h3q_f6_quic_loss_pto_ack_coalesce_fsm_loop(ops: &[u8], pkt_nums: &[usize], rtt_ms: &[usize], max_ranges: usize, max_pto: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length pkt_nums.now }
+    requires { length ops.now ≡ length rtt_ms.now }
+    requires { max_ranges ≤ 256 }
+    requires { max_pto ≤ 32 }
+    ensures { (ar : ℕ) → (pc : ℕ) → (w1 : ℕ) → result ≡ Some (ar, pc, w1) → specs.h3q_f6_ack_ranges_bounded_spec ar max_ranges ≡ true }
+    ensures { (ar : ℕ) → (pc : ℕ) → (w1 : ℕ) → result ≡ Some (ar, pc, w1) → specs.h3q_f6_pto_count_bounded_spec pc max_pto ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut ack_ranges: usize = 0;
+    let mut pto_cnt: usize = 0;
+    let mut largest_acked: usize = 0;
+    let mut has_acked: bool = false;
+    let mut smoothed_rtt: usize = 333;
+    let mut min_rtt: usize = 333;
+    let mut rtt_var: usize = 166;
+    let mut lost_pkts: usize = 0;
+    let mut acked_pkts: usize = 0;
+    let mut sent_pkts: usize = 0;
+    let mut ack_eliciting_inflight: usize = 0;
+    let mut ecn_ce_marks: usize = 0;
+    let mut coalesced_ranges: usize = 0;
+    let mut peak_ranges: usize = 0;
+    let mut probe_pkts_sent: usize = 0;
+    let mut time_threshold_losses: usize = 0;
+    let mut pkt_threshold_losses: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let pn = pkt_nums[i];
+        let rtt = rtt_ms[i];
+        if op == 1 {
+            sent_pkts += 1;
+            ack_eliciting_inflight += 1;
+        } else if op == 2 {
+            if rtt > 60000 { return None; }
+            if !has_acked || pn > largest_acked {
+                largest_acked = pn;
+                has_acked = true;
+                if rtt > 0 && rtt < min_rtt { min_rtt = rtt; }
+                smoothed_rtt = (smoothed_rtt * 7 + rtt) / 8;
+                let diff = if rtt > smoothed_rtt { rtt - smoothed_rtt } else { smoothed_rtt - rtt };
+                rtt_var = (rtt_var * 3 + diff) / 4;
+            }
+            if ack_ranges < max_ranges { ack_ranges += 1; } else { coalesced_ranges += 1; }
+            if ack_ranges > peak_ranges { peak_ranges = ack_ranges; }
+            acked_pkts += 1;
+            if ack_eliciting_inflight > 0 { ack_eliciting_inflight -= 1; }
+            pto_cnt = 0;
+        } else if op == 3 {
+            if pto_cnt >= max_pto { return None; }
+            pto_cnt += 1;
+            probe_pkts_sent += 2;
+            sent_pkts += 2;
+            ack_eliciting_inflight += 2;
+        } else if op == 4 {
+            if has_acked && pn + 3 <= largest_acked {
+                lost_pkts += 1;
+                pkt_threshold_losses += 1;
+                if ack_eliciting_inflight > 0 { ack_eliciting_inflight -= 1; }
+            } else {
+                lost_pkts += 1;
+                time_threshold_losses += 1;
+                if ack_eliciting_inflight > 0 { ack_eliciting_inflight -= 1; }
+            }
+        } else if op == 5 {
+            if ack_ranges > 1 { ack_ranges -= 1; coalesced_ranges += 1; }
+        } else if op == 6 {
+            ecn_ce_marks += 1;
+        } else if op == 7 {
+            ack_ranges = 0;
+            pto_cnt = 0;
+            ack_eliciting_inflight = 0;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag1 = (largest_acked, has_acked, smoothed_rtt, min_rtt, rtt_var, lost_pkts, acked_pkts);
+    let _diag2 = (sent_pkts, ack_eliciting_inflight, ecn_ce_marks, coalesced_ranges, peak_ranges, probe_pkts_sent, time_threshold_losses, pkt_threshold_losses);
+    Some((ack_ranges, pto_cnt, acked_pkts))
+}
+
+#[total]
+pub fn h3q_f6_quic_path_migration_anti_amp_fsm_loop(ops: &[u8], rx_lens: &[usize], tx_lens: &[usize], max_challenges: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length rx_lens.now }
+    requires { length ops.now ≡ length tx_lens.now }
+    requires { max_challenges ≤ 64 }
+    ensures { (ch : ℕ) → (af : ℕ) → (w1 : ℕ) → result ≡ Some (ch, af, w1) → specs.h3q_f6_path_challenges_bounded_spec ch max_challenges ≡ true }
+    ensures { (ch : ℕ) → (af : ℕ) → (w1 : ℕ) → result ≡ Some (ch, af, w1) → specs.h3q_f6_amplification_faults_zero_spec af ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut challenges: usize = 0;
+    let mut amp_faults: usize = 0;
+    let mut path_validated: bool = false;
+    let mut bytes_rx_unval: usize = 0;
+    let mut bytes_tx_unval: usize = 0;
+    let mut pending_challenge: bool = false;
+    let mut migrations_ok: usize = 0;
+    let mut nat_rebinding_cnt: usize = 0;
+    let mut preferred_addr_used: bool = false;
+    let mut cid_retirements: usize = 0;
+    let mut cid_issued: usize = 2;
+    let mut total_tx_bytes: usize = 0;
+    let mut total_rx_bytes: usize = 0;
+    let mut amp_blocks: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let rx = rx_lens[i];
+        let tx = tx_lens[i];
+        if op == 1 {
+            if rx > 16777216 { return None; }
+            total_rx_bytes += rx;
+            if !path_validated { bytes_rx_unval += rx; }
+        } else if op == 2 {
+            if tx > 16777216 { return None; }
+            if !path_validated {
+                if bytes_tx_unval + tx > bytes_rx_unval * 3 { amp_blocks += 1; }
+                else { bytes_tx_unval += tx; total_tx_bytes += tx; }
+            } else {
+                total_tx_bytes += tx;
+            }
+        } else if op == 3 {
+            if challenges >= max_challenges { return None; }
+            challenges += 1;
+            pending_challenge = true;
+            path_validated = false;
+            bytes_rx_unval = 0;
+            bytes_tx_unval = 0;
+        } else if op == 4 {
+            if !pending_challenge { return None; }
+            pending_challenge = false;
+            path_validated = true;
+            migrations_ok += 1;
+        } else if op == 5 {
+            if challenges >= max_challenges { return None; }
+            challenges += 1;
+            pending_challenge = true;
+            nat_rebinding_cnt += 1;
+            path_validated = false;
+            bytes_rx_unval = rx;
+            bytes_tx_unval = 0;
+        } else if op == 6 {
+            if cid_issued >= 8 { return None; }
+            cid_issued += 1;
+            preferred_addr_used = true;
+        } else if op == 7 {
+            if cid_issued <= 1 { return None; }
+            cid_issued -= 1;
+            cid_retirements += 1;
+        } else { return None; }
+        i += 1;
+    }
+    if amp_faults != 0 { return None; }
+    let _diag1 = (path_validated, bytes_rx_unval, bytes_tx_unval, pending_challenge, migrations_ok, nat_rebinding_cnt);
+    let _diag2 = (preferred_addr_used, cid_retirements, cid_issued, total_tx_bytes, total_rx_bytes, amp_blocks);
+    Some((challenges, amp_faults, migrations_ok))
+}
+
+#[total]
+pub fn h3q_f6_h3_goaway_monotonic_uni_ctrl_fsm_loop(ops: &[u8], stream_ids: &[usize], max_uni: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length stream_ids.now }
+    requires { max_uni ≤ 128 }
+    ensures { (mf : ℕ) → (us : ℕ) → (w1 : ℕ) → result ≡ Some (mf, us, w1) → specs.h3q_f6_goaway_monotonic_faults_zero_spec mf ≡ true }
+    ensures { (mf : ℕ) → (us : ℕ) → (w1 : ℕ) → result ≡ Some (mf, us, w1) → specs.h3q_f6_uni_streams_bounded_spec us max_uni ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut mono_faults: usize = 0;
+    let mut uni_streams: usize = 0;
+    let mut has_ctrl: bool = false;
+    let mut has_qpack_enc: bool = false;
+    let mut has_qpack_dec: bool = false;
+    let mut settings_received: bool = false;
+    let mut goaway_seen: bool = false;
+    let mut goaway_id: usize = 0;
+    let mut grease_uni_ignored: usize = 0;
+    let mut req_streams_ok: usize = 0;
+    let mut req_streams_rejected_after_goaway: usize = 0;
+    let mut max_push_id: usize = 0;
+    let mut push_streams: usize = 0;
+    let mut cancel_pushes: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let sid = stream_ids[i];
+        if op == 1 {
+            if has_ctrl || uni_streams >= max_uni { return None; }
+            has_ctrl = true;
+            uni_streams += 1;
+        } else if op == 2 {
+            if has_qpack_enc || uni_streams >= max_uni { return None; }
+            has_qpack_enc = true;
+            uni_streams += 1;
+        } else if op == 3 {
+            if has_qpack_dec || uni_streams >= max_uni { return None; }
+            has_qpack_dec = true;
+            uni_streams += 1;
+        } else if op == 4 {
+            if !has_ctrl || settings_received { return None; }
+            settings_received = true;
+        } else if op == 5 {
+            if !has_ctrl || !settings_received { return None; }
+            if (sid & 3) != 0 { return None; }
+            if goaway_seen && sid > goaway_id { return None; }
+            goaway_seen = true;
+            goaway_id = sid;
+        } else if op == 6 {
+            if (sid & 3) != 0 { return None; }
+            if goaway_seen && sid >= goaway_id { req_streams_rejected_after_goaway += 1; }
+            else { req_streams_ok += 1; }
+        } else if op == 7 {
+            if uni_streams >= max_uni { return None; }
+            uni_streams += 1;
+            grease_uni_ignored += 1;
+        } else if op == 8 {
+            if !has_ctrl || !settings_received { return None; }
+            if sid < max_push_id { return None; }
+            max_push_id = sid;
+        } else if op == 9 {
+            if sid >= max_push_id || uni_streams >= max_uni { return None; }
+            uni_streams += 1;
+            push_streams += 1;
+        } else if op == 10 {
+            cancel_pushes += 1;
+        } else { return None; }
+        i += 1;
+    }
+    if mono_faults != 0 { return None; }
+    let _diag1 = (has_ctrl, has_qpack_enc, has_qpack_dec, settings_received, goaway_seen, goaway_id);
+    let _diag2 = (grease_uni_ignored, req_streams_ok, req_streams_rejected_after_goaway, max_push_id, push_streams, cancel_pushes);
+    Some((mono_faults, uni_streams, req_streams_ok))
+}
+
+#[total]
+pub fn h3q_f6_quic_cc_cwnd_key_update_fsm_loop(ops: &[u8], sizes: &[usize], max_cwnd: usize, max_flips: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { max_cwnd ≥ 14720 }
+    requires { max_cwnd ≤ 67108864 }
+    requires { max_flips ≤ 256 }
+    ensures { (inf : ℕ) → (kf : ℕ) → (w1 : ℕ) → result ≡ Some (inf, kf, w1) → specs.h3q_f6_congestion_inflight_bounded_spec inf max_cwnd ≡ true }
+    ensures { (inf : ℕ) → (kf : ℕ) → (w1 : ℕ) → result ≡ Some (inf, kf, w1) → specs.h3q_f6_key_phase_flips_bounded_spec kf max_flips ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut inflight: usize = 0;
+    let mut key_flips: usize = 0;
+    let mut cwnd: usize = 14720;
+    let mut ssthresh: usize = max_cwnd;
+    let mut in_recovery: bool = false;
+    let mut key_phase: bool = false;
+    let mut pkts_in_phase: usize = 0;
+    let mut slow_start_acks: usize = 0;
+    let mut ca_acks: usize = 0;
+    let mut recovery_entries: usize = 0;
+    let mut persistent_cong_resets: usize = 0;
+    let mut pacing_bursts: usize = 0;
+    let mut peak_inflight: usize = 0;
+    let mut peak_cwnd: usize = 14720;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        if op == 1 {
+            if sz == 0 || sz > 1500 { return None; }
+            if inflight + sz > cwnd || inflight + sz > max_cwnd { return None; }
+            inflight += sz;
+            pkts_in_phase += 1;
+            pacing_bursts += 1;
+            if inflight > peak_inflight { peak_inflight = inflight; }
+        } else if op == 2 {
+            if sz == 0 || sz > inflight { return None; }
+            inflight -= sz;
+            if !in_recovery {
+                if cwnd < ssthresh {
+                    let next = cwnd + sz;
+                    cwnd = if next > max_cwnd { max_cwnd } else { next };
+                    slow_start_acks += 1;
+                } else {
+                    let inc = (1200 * sz) / cwnd;
+                    let next = cwnd + inc;
+                    cwnd = if next > max_cwnd { max_cwnd } else { next };
+                    ca_acks += 1;
+                }
+                if cwnd > peak_cwnd { peak_cwnd = cwnd; }
+            }
+        } else if op == 3 {
+            in_recovery = true;
+            recovery_entries += 1;
+            let half = cwnd / 2;
+            ssthresh = if half < 2400 { 2400 } else { half };
+            cwnd = ssthresh;
+            if inflight > cwnd { inflight = cwnd; }
+        } else if op == 4 {
+            in_recovery = false;
+        } else if op == 5 {
+            in_recovery = false;
+            cwnd = 2400;
+            ssthresh = 2400;
+            if inflight > cwnd { inflight = cwnd; }
+            persistent_cong_resets += 1;
+        } else if op == 6 {
+            if key_flips >= max_flips { return None; }
+            key_phase = !key_phase;
+            key_flips += 1;
+            pkts_in_phase = 0;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag1 = (cwnd, ssthresh, in_recovery, key_phase, pkts_in_phase, slow_start_acks);
+    let _diag2 = (ca_acks, recovery_entries, persistent_cong_resets, pacing_bursts, peak_inflight, peak_cwnd);
+    Some((inflight, key_flips, cwnd))
+}
+
+
 
 

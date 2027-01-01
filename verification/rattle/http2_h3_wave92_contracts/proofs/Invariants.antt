@@ -2,6 +2,11 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.http2_h3_wave92_contracts.crate.given use
+    w92_rfc7838_altsvc_validation_and_ma_clamp_fsm_loop-given,
+    w92_h2c_upgrade_reset_and_stream1_transition_fsm_loop-given,
+    w92_prune_pending_priorities_and_urgency_fsm_loop-given,
+    w92_pending_maxima_settings_convergence_fsm_loop-given,
+    w92_cross_proto_target_select_fallback_fsm_loop-given,
     w92_h2_h3_full_duplex_gateway_bridge_fsm_loop-given,
     w92_rfc9297_capsule_tlv_multiplex_fsm_loop-given,
     w92_rfc9218_priority_scheduler_8buckets_fsm_loop-given,
@@ -127,5 +132,35 @@ abbrev pub w92_h2_h3_push_promise_pool_and_cancel_fsm_loop {𝓁} : w92_h2_h3_pu
 w92_h2_h3_push_promise_pool_and_cancel_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.pool_cnt ≤ now.max_pool) × (now.last_pid ≤ now.max_push_id);
   loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w92_rfc7838_altsvc_validation_and_ma_clamp_fsm_loop {𝓁} : w92_rfc7838_altsvc_validation_and_ma_clamp_fsm_loop-given {𝓁, _}
+w92_rfc7838_altsvc_validation_and_ma_clamp_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.entries ≤ now.max_entries) × (now.peak_ma ≤ now.max_ttl);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w92_h2c_upgrade_reset_and_stream1_transition_fsm_loop {𝓁} : w92_h2c_upgrade_reset_and_stream1_transition_fsm_loop-given {𝓁, _}
+w92_h2c_upgrade_reset_and_stream1_transition_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.retained_cap ≤ now.max_cap) × (now.stream1_state ≤ 3);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w92_prune_pending_priorities_and_urgency_fsm_loop {𝓁} : w92_prune_pending_priorities_and_urgency_fsm_loop-given {𝓁, _}
+w92_prune_pending_priorities_and_urgency_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.kept ≤ now.max_pending) × (now.prev_max_sid ≤ now.cur_max_sid);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w92_pending_maxima_settings_convergence_fsm_loop {𝓁} : w92_pending_maxima_settings_convergence_fsm_loop-given {𝓁, _}
+w92_pending_maxima_settings_convergence_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (16384 ≤ now.eff_mfs) × (now.eff_mfs ≤ 16777215) × (now.eff_hls ≤ now.max_hls);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w92_cross_proto_target_select_fallback_fsm_loop {𝓁} : w92_cross_proto_target_select_fallback_fsm_loop-given {𝓁, _}
+w92_cross_proto_target_select_fallback_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.prefs.now) × (now.i ≤ now.n) × (now.decisions ≤ now.n) × (now.fallbacks ≤ now.n);
+  loop-i-measure = λ now. length now.prefs - now.i;
 }
 

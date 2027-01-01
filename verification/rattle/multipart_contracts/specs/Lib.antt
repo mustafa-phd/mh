@@ -157,3 +157,35 @@ mp_encoded_bytes_within_cap_spec encoded max_bytes = leb encoded max_bytes
 
 abbrev pub mp_nested_depth_bounded_spec : ℕ → ℕ → Bool
 mp_nested_depth_bounded_spec depth max_depth = leb depth max_depth
+
+-- Wave 124-F6: MultipartConstraints, MultipartRuleSession, FormDecoder/FormEncoder/FormReader/FormWriter
+abbrev pub mp_f6_rule_session_parts_bounded_spec : ℕ → ℕ → Bool
+mp_f6_rule_session_parts_bounded_spec parts cap = leb parts cap
+
+abbrev pub mp_f6_rule_session_bytes_bounded_spec : ℕ → ℕ → Bool
+mp_f6_rule_session_bytes_bounded_spec bytes cap = leb bytes cap
+
+abbrev pub mp_f6_constraints_entries_bounded_spec : ℕ → ℕ → Bool
+mp_f6_constraints_entries_bounded_spec entries cap = leb entries cap
+
+abbrev pub mp_f6_constraints_name_bytes_bounded_spec : ℕ → ℕ → Bool
+mp_f6_constraints_name_bytes_bounded_spec bytes cap = leb bytes cap
+
+abbrev pub mp_f6_form_fields_bounded_spec : ℕ → ℕ → Bool
+mp_f6_form_fields_bounded_spec fields cap = leb fields cap
+
+abbrev pub mp_f6_form_wire_bytes_bounded_spec : ℕ → ℕ → Bool
+mp_f6_form_wire_bytes_bounded_spec bytes cap = leb bytes cap
+
+abbrev pub mp_f6_byteranges_count_bounded_spec : ℕ → ℕ → Bool
+mp_f6_byteranges_count_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub mp_f6_byteranges_wire_bounded_spec : ℕ → ℕ → Bool
+mp_f6_byteranges_wire_bounded_spec bytes cap = leb bytes cap
+
+abbrev pub mp_f6_allowlist_rejections_zero_spec : ℕ → Bool
+mp_f6_allowlist_rejections_zero_spec bad = eqb bad 0
+
+abbrev pub mp_f6_vectored_chunks_bounded_spec : ℕ → ℕ → Bool
+mp_f6_vectored_chunks_bounded_spec chunks cap = leb chunks cap
+

@@ -2,6 +2,18 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.h3_transport_quic_contracts.crate.given use
+    h3t_f6_quic_loss_detection_pto_ack_eliciting_fsm_loop-given,
+    h3t_f6_h3_webtransport_capsule_stream_mux_fsm_loop-given,
+    h3t_f6_masque_connect_udp_ip_capsule_routing_fsm_loop-given,
+    h3t_f6_quic_gso_gro_coalescing_ecn_pacing_fsm_loop-given,
+    h3t_f6_quic_cid_rotation_stateless_reset_migration_fsm_loop-given,
+    h3t_f6_h3_control_stream_settings_goaway_fsm_loop-given,
+    h3t_quinn_write_drain_pending_capsule_fsm_loop-given,
+    h3t_quinn_recv_capsules_eof_truncation_fsm_loop-given,
+    h3t_wt_fc_capsule_monotonic_limits_fsm_loop-given,
+    h3t_capsule_wire_prefix_and_negotiate_fsm_loop-given,
+    h3t_masque_addr_capsule_send_validate_fsm_loop-given,
+    h3t_capsule_reader_and_wt_stream_bind_fsm_loop-given,
     h3t_rfc9002_loss_recovery_cwnd_pto_fsm_loop-given,
     h3t_cid_rotation_path_migration_coalesce_fsm_loop-given,
     h3t_qpack_uni_stream_and_pacing_burst_fsm_loop-given,
@@ -592,6 +604,78 @@ h3t_cid_rotation_path_migration_coalesce_fsm_loop = record {
 abbrev pub h3t_qpack_uni_stream_and_pacing_burst_fsm_loop {𝓁} : h3t_qpack_uni_stream_and_pacing_burst_fsm_loop-given {𝓁, _}
 h3t_qpack_uni_stream_and_pacing_burst_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.qpack_pending_bytes ≤ now.max_qpack_pending) × (now.peak_burst ≤ now.max_burst);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_quinn_write_drain_pending_capsule_fsm_loop {𝓁} : h3t_quinn_write_drain_pending_capsule_fsm_loop-given {𝓁, _}
+h3t_quinn_write_drain_pending_capsule_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.off ≤ now.pending_len) × (now.drained ≤ now.n);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_quinn_recv_capsules_eof_truncation_fsm_loop {𝓁} : h3t_quinn_recv_capsules_eof_truncation_fsm_loop-given {𝓁, _}
+h3t_quinn_recv_capsules_eof_truncation_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.ingested ≤ now.max_caps) × (now.truncations ≡ 0);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_wt_fc_capsule_monotonic_limits_fsm_loop {𝓁} : h3t_wt_fc_capsule_monotonic_limits_fsm_loop-given {𝓁, _}
+h3t_wt_fc_capsule_monotonic_limits_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.prev_max_data ≤ now.cur_max_data) × (now.cur_streams ≤ now.max_streams_cap);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_capsule_wire_prefix_and_negotiate_fsm_loop {𝓁} : h3t_capsule_wire_prefix_and_negotiate_fsm_loop-given {𝓁, _}
+h3t_capsule_wire_prefix_and_negotiate_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.wire_bytes ≤ now.max_wire) × (now.active_sessions ≤ now.max_sessions);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_masque_addr_capsule_send_validate_fsm_loop {𝓁} : h3t_masque_addr_capsule_send_validate_fsm_loop-given {𝓁, _}
+h3t_masque_addr_capsule_send_validate_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.plens.now) × (now.i ≤ now.n) × (now.last_plen ≤ 128) × (now.wire_bytes ≤ now.max_wire);
+  loop-i-measure = λ now. length now.plens - now.i;
+}
+
+abbrev pub h3t_capsule_reader_and_wt_stream_bind_fsm_loop {𝓁} : h3t_capsule_reader_and_wt_stream_bind_fsm_loop-given {𝓁, _}
+h3t_capsule_reader_and_wt_stream_bind_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.readers ≤ now.max_readers) × (now.binds ≤ now.max_binds);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f6_quic_loss_detection_pto_ack_eliciting_fsm_loop {𝓁} : h3t_f6_quic_loss_detection_pto_ack_eliciting_fsm_loop-given {𝓁, _}
+h3t_f6_quic_loss_detection_pto_ack_eliciting_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.pto_cnt ≤ now.max_pto) × (now.cwnd ≤ now.max_cwnd);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f6_h3_webtransport_capsule_stream_mux_fsm_loop {𝓁} : h3t_f6_h3_webtransport_capsule_stream_mux_fsm_loop-given {𝓁, _}
+h3t_f6_h3_webtransport_capsule_stream_mux_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.active_sess ≤ now.max_sess) × (now.active_strms ≤ now.max_strms);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f6_masque_connect_udp_ip_capsule_routing_fsm_loop {𝓁} : h3t_f6_masque_connect_udp_ip_capsule_routing_fsm_loop-given {𝓁, _}
+h3t_f6_masque_connect_udp_ip_capsule_routing_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.routes ≤ now.max_routes) × (now.wire_bytes ≤ now.max_wire);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f6_quic_gso_gro_coalescing_ecn_pacing_fsm_loop {𝓁} : h3t_f6_quic_gso_gro_coalescing_ecn_pacing_fsm_loop-given {𝓁, _}
+h3t_f6_quic_gso_gro_coalescing_ecn_pacing_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.cur_segs ≤ now.max_segs) × (now.cur_bytes ≤ now.max_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f6_quic_cid_rotation_stateless_reset_migration_fsm_loop {𝓁} : h3t_f6_quic_cid_rotation_stateless_reset_migration_fsm_loop-given {𝓁, _}
+h3t_f6_quic_cid_rotation_stateless_reset_migration_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.active_cids ≤ now.max_cids) × (now.validated_paths ≤ now.max_paths);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f6_h3_control_stream_settings_goaway_fsm_loop {𝓁} : h3t_f6_h3_control_stream_settings_goaway_fsm_loop-given {𝓁, _}
+h3t_f6_h3_control_stream_settings_goaway_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.frames_ok ≤ now.max_frames) × (now.goaway_id ≤ now.prev_goaway);
   loop-i-measure = λ now. length now.ops - now.i;
 }
 

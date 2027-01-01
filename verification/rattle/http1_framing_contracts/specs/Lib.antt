@@ -170,3 +170,34 @@ h1_server_timing_metrics_bounded_spec cnt cap = leb cnt cap
 abbrev pub h1_server_timing_dur_valid_spec : ℕ → ℕ → Bool
 h1_server_timing_dur_valid_spec dur cap = leb dur cap
 
+abbrev pub h1_resume_cursor_bounded_spec : ℕ → ℕ → Bool
+h1_resume_cursor_bounded_spec pos total = leb pos total
+
+abbrev pub h1_resume_headers_bounded_spec : ℕ → ℕ → Bool
+h1_resume_headers_bounded_spec hdrs cap = leb hdrs cap
+
+abbrev pub h1_encode_wire_bytes_bounded_spec : ℕ → ℕ → Bool
+h1_encode_wire_bytes_bounded_spec written cap = leb written cap
+
+abbrev pub h1_encode_crlf_safe_spec : ℕ → Bool
+h1_encode_crlf_safe_spec bad = eqb bad 0
+
+abbrev pub h1_bodyless_status_count_spec : ℕ → ℕ → Bool
+h1_bodyless_status_count_spec cnt total = leb cnt total
+
+abbrev pub h1_bodyless_body_bytes_zero_spec : ℕ → Bool
+h1_bodyless_body_bytes_zero_spec body_bytes = eqb body_bytes 0
+
+abbrev pub h1_single_hdr_tail_consumed_spec : ℕ → ℕ → Bool
+h1_single_hdr_tail_consumed_spec consumed total = leb consumed total
+
+abbrev pub h1_pipeline_heads_bounded_spec : ℕ → ℕ → Bool
+h1_pipeline_heads_bounded_spec heads cap = leb heads cap
+
+abbrev pub h1_encode_map_headers_spec : ℕ → ℕ → Bool
+h1_encode_map_headers_spec hdrs cap = leb hdrs cap
+
+abbrev pub h1_resume_partial_reads_spec : ℕ → ℕ → Bool
+h1_resume_partial_reads_spec reads total = leb reads total
+
+

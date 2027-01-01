@@ -1658,7 +1658,7 @@ pub fn chunked_hex_size_strict_parse_loop(
 /// read boundaries (`marbhttp-body/src/lib.rs`).
 #[total]
 pub fn chunked_incremental_feed_resume_fsm_loop(buf: &[u8], max_body: usize) -> Option<(usize, usize)>
-    requires { buf.len() ≤ 65536 ∧ max_body ≤ 65536 }
+    requires { length buf.now ≤ 65536 ∧ max_body ≤ 65536 }
     ensures { match result { Some((state, body_bytes)) ⇒ state ≤ 4 ∧ body_bytes ≤ max_body, None ⇒ true } }
 {
     let n = buf.len();
@@ -1732,7 +1732,7 @@ pub fn chunked_incremental_feed_resume_fsm_loop(buf: &[u8], max_body: usize) -> 
 /// `marbhttp-body/src/lib.rs`).
 #[total]
 pub fn chunked_trailer_allowlist_filter_loop(buf: &[u8], max_trailers: usize) -> Option<(usize, usize)>
-    requires { buf.len() ≤ 16384 ∧ max_trailers ≤ 64 }
+    requires { length buf.now ≤ 16384 ∧ max_trailers ≤ 64 }
     ensures { match result { Some((accepted, consumed)) ⇒ accepted ≤ max_trailers ∧ consumed ≤ buf.len(), None ⇒ true } }
 {
     let n = buf.len();
@@ -1774,7 +1774,7 @@ pub fn chunked_trailer_allowlist_filter_loop(buf: &[u8], max_trailers: usize) ->
 /// (`marbhttp-body/src/lib.rs`).
 #[total]
 pub fn chunked_multi_extension_quoted_unescape_loop(buf: &[u8], max_exts: usize) -> Option<(usize, usize)>
-    requires { buf.len() ≤ 4096 ∧ max_exts ≤ 32 }
+    requires { length buf.now ≤ 4096 ∧ max_exts ≤ 32 }
     ensures { match result { Some((exts, unescaped_len)) ⇒ exts ≤ max_exts ∧ unescaped_len ≤ buf.len(), None ⇒ true } }
 {
     let n = buf.len();
@@ -4082,6 +4082,505 @@ pub fn chunked_trailer_section_forbidden_and_cap_fsm_loop(kinds: &[u8], sizes: &
     let _diag = (digest_trailers, timing_trailers, grpc_trailers, custom_trailers, forbidden_seen);
     Some((trailers, total_bytes, allowlisted))
 }
+
+// =========================================================================
+// Wave 124-F6: SseEventDecoder, SseEncoder/SseWriter, Chunked & NDJSON Streaming
+// Live crates:
+//   `marbhttp-body/src/sse.rs::SseDecoder`
+//   `marbhttp-body/src/sse.rs::finish_eof`
+//   `marbhttp-body/src/sse.rs::SseEventDecoder`
+//   `marbhttp-body/src/sse.rs::with_last_event_id`
+//   `marbhttp-body/src/sse.rs::encode_event`
+//   `marbhttp-body/src/sse.rs::keep_alive`
+//   `marbhttp-body/src/sse.rs::SseWriter`
+//   `marbhttp-body/src/lib.rs::ChunkedEncoder`
+//   `marbhttp-body/src/ndjson.rs::NdjsonDecoder`
+// =========================================================================
+
+#[total]
+pub fn chk_f6_sse_event_decoder_step_into_fsm_loop(ops: &[u8], lens: &[usize], retries: &[usize], max_events: usize, max_bytes: usize, max_event_bytes: usize, max_id_len: usize) -> Option<(usize, usize, usize, usize)>
+    requires { length ops.now ≡ length lens.now }
+    requires { length ops.now ≡ length retries.now }
+    requires { max_events ≤ 16384 }
+    requires { max_bytes ≤ 1073741824 }
+    requires { max_event_bytes ≤ 16777216 }
+    requires { max_id_len ≤ 4096 }
+    ensures { (ev : ℕ) → (tb : ℕ) → (idl : ℕ) → (nul : ℕ) → result ≡ Some (ev, tb, idl, nul) → specs.chk_f6_sse_events_bounded_spec ev max_events ≡ true }
+    ensures { (ev : ℕ) → (tb : ℕ) → (idl : ℕ) → (nul : ℕ) → result ≡ Some (ev, tb, idl, nul) → specs.chk_f6_sse_total_bytes_bounded_spec tb max_bytes ≡ true }
+    ensures { (ev : ℕ) → (tb : ℕ) → (idl : ℕ) → (nul : ℕ) → result ≡ Some (ev, tb, idl, nul) → specs.chk_f6_sse_last_id_bounded_spec idl max_id_len ≡ true }
+    ensures { (ev : ℕ) → (tb : ℕ) → (idl : ℕ) → (nul : ℕ) → result ≡ Some (ev, tb, idl, nul) → specs.chk_f6_sse_nul_id_rejected_spec nul ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut events: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut last_id_len: usize = 0;
+    let mut nul_ids: usize = 0;
+    let mut cur_data_bytes: usize = 0;
+    let mut cur_data_lines: usize = 0;
+    let mut cur_event_fields: usize = 0;
+    let mut cur_event_type_len: usize = 0;
+    let mut has_event_type: bool = false;
+    let mut has_data: bool = false;
+    let mut retry_ms: usize = 0;
+    let mut has_retry: bool = false;
+    let mut bom_stripped: bool = false;
+    let mut comments_seen: usize = 0;
+    let mut unknown_fields: usize = 0;
+    let mut empty_dispatches: usize = 0;
+    let mut crlf_lines: usize = 0;
+    let mut lf_lines: usize = 0;
+    let mut peak_event_bytes: usize = 0;
+    let mut peak_data_lines: usize = 0;
+    let mut resets: usize = 0;
+    let mut eof_flushed: bool = false;
+    while i < n {
+        let op = ops[i];
+        let len = lens[i];
+        let r_ms = retries[i];
+        if eof_flushed && op != 12 { return None; }
+        if op == 1 {
+            if i != 0 || bom_stripped { return None; }
+            if total_bytes + 3 > max_bytes { return None; }
+            total_bytes += 3;
+            bom_stripped = true;
+        } else if op == 2 {
+            if len > max_event_bytes || total_bytes + len + 6 > max_bytes { return None; }
+            let sep = if has_data { 1 } else { 0 };
+            if cur_data_bytes + sep + len > max_event_bytes || cur_event_fields >= 4096 { return None; }
+            total_bytes += len + 6;
+            cur_data_bytes += sep + len;
+            cur_data_lines += 1;
+            cur_event_fields += 1;
+            has_data = true;
+            lf_lines += 1;
+            if cur_data_bytes > peak_event_bytes { peak_event_bytes = cur_data_bytes; }
+            if cur_data_lines > peak_data_lines { peak_data_lines = cur_data_lines; }
+        } else if op == 3 {
+            if len > max_event_bytes || total_bytes + len + 7 > max_bytes { return None; }
+            let sep = if has_data { 1 } else { 0 };
+            if cur_data_bytes + sep + len > max_event_bytes || cur_event_fields >= 4096 { return None; }
+            total_bytes += len + 7;
+            cur_data_bytes += sep + len;
+            cur_data_lines += 1;
+            cur_event_fields += 1;
+            has_data = true;
+            crlf_lines += 1;
+            if cur_data_bytes > peak_event_bytes { peak_event_bytes = cur_data_bytes; }
+            if cur_data_lines > peak_data_lines { peak_data_lines = cur_data_lines; }
+        } else if op == 4 {
+            if len == 0 || len > 1024 || total_bytes + len + 7 > max_bytes { return None; }
+            if cur_event_fields >= 4096 { return None; }
+            total_bytes += len + 7;
+            cur_event_type_len = len;
+            has_event_type = true;
+            cur_event_fields += 1;
+            lf_lines += 1;
+        } else if op == 5 {
+            if len > max_id_len || total_bytes + len + 4 > max_bytes { return None; }
+            if r_ms == 1 { return None; }
+            if cur_event_fields >= 4096 { return None; }
+            total_bytes += len + 4;
+            last_id_len = len;
+            cur_event_fields += 1;
+            lf_lines += 1;
+        } else if op == 6 {
+            if len > 20 || total_bytes + len + 7 > max_bytes { return None; }
+            if cur_event_fields >= 4096 { return None; }
+            total_bytes += len + 7;
+            retry_ms = r_ms;
+            has_retry = true;
+            cur_event_fields += 1;
+            lf_lines += 1;
+        } else if op == 7 {
+            if len > max_event_bytes || total_bytes + len + 2 > max_bytes { return None; }
+            total_bytes += len + 2;
+            comments_seen += 1;
+            lf_lines += 1;
+        } else if op == 8 {
+            if len > max_event_bytes || total_bytes + len + 2 > max_bytes { return None; }
+            total_bytes += len + 2;
+            unknown_fields += 1;
+            lf_lines += 1;
+        } else if op == 9 {
+            if total_bytes + 1 > max_bytes { return None; }
+            total_bytes += 1;
+            if has_data { if events >= max_events { return None; } events += 1; }
+            if !has_data { empty_dispatches += 1; }
+            cur_data_bytes = 0;
+            cur_data_lines = 0;
+            cur_event_fields = 0;
+            cur_event_type_len = 0;
+            has_event_type = false;
+            has_data = false;
+            lf_lines += 1;
+        } else if op == 10 {
+            if total_bytes + 2 > max_bytes { return None; }
+            total_bytes += 2;
+            if has_data { if events >= max_events { return None; } events += 1; }
+            if !has_data { empty_dispatches += 1; }
+            cur_data_bytes = 0;
+            cur_data_lines = 0;
+            cur_event_fields = 0;
+            cur_event_type_len = 0;
+            has_event_type = false;
+            has_data = false;
+            crlf_lines += 1;
+        } else if op == 11 {
+            if has_data && cur_data_bytes > 0 { return None; }
+            eof_flushed = true;
+        } else if op == 12 {
+            events = 0;
+            total_bytes = 0;
+            last_id_len = 0;
+            cur_data_bytes = 0;
+            cur_data_lines = 0;
+            cur_event_fields = 0;
+            cur_event_type_len = 0;
+            has_event_type = false;
+            has_data = false;
+            retry_ms = 0;
+            has_retry = false;
+            eof_flushed = false;
+            resets += 1;
+        } else { return None; }
+        i += 1;
+    }
+    if nul_ids != 0 { return None; }
+    let _diag1 = (cur_data_bytes, cur_data_lines, cur_event_fields, cur_event_type_len, has_event_type, has_data);
+    let _diag2 = (retry_ms, has_retry, bom_stripped, comments_seen, unknown_fields, empty_dispatches, crlf_lines);
+    let _diag3 = (lf_lines, peak_event_bytes, peak_data_lines, resets, eof_flushed);
+    Some((events, total_bytes, last_id_len, nul_ids))
+}
+
+#[total]
+pub fn chk_f6_sse_encoder_writer_keepalive_fsm_loop(ops: &[u8], payload_lens: &[usize], line_counts: &[usize], max_events: usize, max_wire: usize, max_fields: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length payload_lens.now }
+    requires { length ops.now ≡ length line_counts.now }
+    requires { max_events ≤ 16384 }
+    requires { max_wire ≤ 1073741824 }
+    requires { max_fields ≤ 4096 }
+    ensures { (ev : ℕ) → (w : ℕ) → (cf : ℕ) → result ≡ Some (ev, w, cf) → specs.chk_f6_sse_events_bounded_spec ev max_events ≡ true }
+    ensures { (ev : ℕ) → (w : ℕ) → (cf : ℕ) → result ≡ Some (ev, w, cf) → specs.chk_f6_sse_wire_written_bounded_spec w max_wire ≡ true }
+    ensures { (ev : ℕ) → (w : ℕ) → (cf : ℕ) → result ≡ Some (ev, w, cf) → specs.chk_f6_sse_event_fields_bounded_spec cf max_fields ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut events_sent: usize = 0;
+    let mut wire_written: usize = 0;
+    let mut cur_fields: usize = 0;
+    let mut cur_event_wire: usize = 0;
+    let mut has_data: bool = false;
+    let mut has_event: bool = false;
+    let mut has_id: bool = false;
+    let mut has_retry: bool = false;
+    let mut keepalives: usize = 0;
+    let mut comments: usize = 0;
+    let mut flushes: usize = 0;
+    let mut multiline_splits: usize = 0;
+    let mut peak_event_wire: usize = 0;
+    let mut peak_fields: usize = 0;
+    let mut resets: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let plen = payload_lens[i];
+        let lcnt = line_counts[i];
+        if op == 1 {
+            if plen > 1048576 || lcnt == 0 || lcnt > 1024 { return None; }
+            if cur_fields + lcnt > max_fields { return None; }
+            let need = plen + lcnt * 7;
+            if wire_written + need > max_wire { return None; }
+            wire_written += need;
+            cur_event_wire += need;
+            cur_fields += lcnt;
+            has_data = true;
+            if lcnt > 1 { multiline_splits += lcnt - 1; }
+            if cur_event_wire > peak_event_wire { peak_event_wire = cur_event_wire; }
+            if cur_fields > peak_fields { peak_fields = cur_fields; }
+        } else if op == 2 {
+            if plen == 0 || plen > 1024 || cur_fields >= max_fields { return None; }
+            let need = plen + 8;
+            if wire_written + need > max_wire { return None; }
+            wire_written += need;
+            cur_event_wire += need;
+            cur_fields += 1;
+            has_event = true;
+            if cur_fields > peak_fields { peak_fields = cur_fields; }
+        } else if op == 3 {
+            if plen > 4096 || lcnt != 0 || cur_fields >= max_fields { return None; }
+            let need = plen + 5;
+            if wire_written + need > max_wire { return None; }
+            wire_written += need;
+            cur_event_wire += need;
+            cur_fields += 1;
+            has_id = true;
+            if cur_fields > peak_fields { peak_fields = cur_fields; }
+        } else if op == 4 {
+            if plen == 0 || plen > 20 || cur_fields >= max_fields { return None; }
+            let need = plen + 8;
+            if wire_written + need > max_wire { return None; }
+            wire_written += need;
+            cur_event_wire += need;
+            cur_fields += 1;
+            has_retry = true;
+            if cur_fields > peak_fields { peak_fields = cur_fields; }
+        } else if op == 5 {
+            if plen > 65536 || wire_written + plen + 3 > max_wire { return None; }
+            wire_written += plen + 3;
+            comments += 1;
+        } else if op == 6 {
+            if wire_written + 2 > max_wire { return None; }
+            wire_written += 2;
+            keepalives += 1;
+        } else if op == 7 {
+            if wire_written + 1 > max_wire { return None; }
+            if events_sent >= max_events { return None; }
+            wire_written += 1;
+            events_sent += 1;
+            cur_fields = 0;
+            cur_event_wire = 0;
+            has_data = false;
+            has_event = false;
+            has_id = false;
+            has_retry = false;
+        } else if op == 8 {
+            if plen > 1048576 || lcnt == 0 || lcnt > 512 { return None; }
+            if events_sent >= max_events { return None; }
+            let need = plen + lcnt * 7 + 1;
+            if wire_written + need > max_wire { return None; }
+            wire_written += need;
+            events_sent += 1;
+            if need > peak_event_wire { peak_event_wire = need; }
+            if lcnt > 1 { multiline_splits += lcnt - 1; }
+            cur_fields = 0;
+            cur_event_wire = 0;
+            has_data = false;
+            has_event = false;
+            has_id = false;
+            has_retry = false;
+        } else if op == 9 {
+            flushes += 1;
+        } else if op == 10 {
+            events_sent = 0;
+            wire_written = 0;
+            cur_fields = 0;
+            cur_event_wire = 0;
+            has_data = false;
+            has_event = false;
+            has_id = false;
+            has_retry = false;
+            resets += 1;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (cur_event_wire, has_data, has_event, has_id, has_retry, keepalives, comments, flushes, multiline_splits, peak_event_wire, peak_fields, resets);
+    Some((events_sent, wire_written, cur_fields))
+}
+
+#[total]
+pub fn chk_f6_chunked_hex_ext_trailer_streaming_fsm_loop(ops: &[u8], sizes: &[usize], exts: &[usize], max_frames: usize, max_payload: usize, max_ext_bytes: usize, max_trailers: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length exts.now }
+    requires { max_frames ≤ 65536 }
+    requires { max_payload ≤ 1073741824 }
+    requires { max_ext_bytes ≤ 16384 }
+    requires { max_trailers ≤ 128 }
+    ensures { (f : ℕ) → (p : ℕ) → (w1 : ℕ) → result ≡ Some (f, p, w1) → specs.chk_f6_chunk_frames_bounded_spec f max_frames ≡ true }
+    ensures { (f : ℕ) → (p : ℕ) → (w1 : ℕ) → result ≡ Some (f, p, w1) → specs.chk_f6_chunk_payload_bounded_spec p max_payload ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut frames: usize = 0;
+    let mut payload_bytes: usize = 0;
+    let mut state: usize = 0;
+    let mut cur_chunk_rem: usize = 0;
+    let mut cur_chunk_orig: usize = 0;
+    let mut cur_ext_bytes: usize = 0;
+    let mut total_ext_bytes: usize = 0;
+    let mut trailer_count: usize = 0;
+    let mut trailer_bytes: usize = 0;
+    let mut zero_chunk_seen: bool = false;
+    let mut eof_clean: bool = false;
+    let mut partial_reads: usize = 0;
+    let mut crlf_verified: usize = 0;
+    let mut hex_digits_total: usize = 0;
+    let mut peak_chunk_size: usize = 0;
+    let mut peak_ext_bytes: usize = 0;
+    let mut resets: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let ex = exts[i];
+        if eof_clean && op != 9 { return None; }
+        if op == 1 {
+            if state != 0 || zero_chunk_seen { return None; }
+            if sz == 0 || sz > max_payload || ex > max_ext_bytes { return None; }
+            if frames >= max_frames || payload_bytes + sz > max_payload { return None; }
+            frames += 1;
+            cur_chunk_orig = sz;
+            cur_chunk_rem = sz;
+            cur_ext_bytes = ex;
+            total_ext_bytes += ex;
+            hex_digits_total += 1;
+            crlf_verified += 1;
+            state = 1;
+            if sz > peak_chunk_size { peak_chunk_size = sz; }
+            if ex > peak_ext_bytes { peak_ext_bytes = ex; }
+        } else if op == 2 {
+            if state != 1 || cur_chunk_rem == 0 { return None; }
+            if sz == 0 || sz > cur_chunk_rem { return None; }
+            if payload_bytes + sz > max_payload { return None; }
+            cur_chunk_rem -= sz;
+            payload_bytes += sz;
+            if cur_chunk_rem > 0 { partial_reads += 1; }
+            if cur_chunk_rem == 0 { state = 2; }
+        } else if op == 3 {
+            if state != 2 || cur_chunk_rem != 0 { return None; }
+            crlf_verified += 1;
+            cur_chunk_orig = 0;
+            cur_ext_bytes = 0;
+            state = 0;
+        } else if op == 4 {
+            if state != 0 || zero_chunk_seen { return None; }
+            if ex > max_ext_bytes { return None; }
+            zero_chunk_seen = true;
+            cur_ext_bytes = ex;
+            total_ext_bytes += ex;
+            hex_digits_total += 1;
+            crlf_verified += 1;
+            state = 3;
+            if ex > peak_ext_bytes { peak_ext_bytes = ex; }
+        } else if op == 5 {
+            if state != 3 || !zero_chunk_seen { return None; }
+            if sz == 0 || sz > 8192 || trailer_count >= max_trailers || trailer_bytes + sz > 65536 { return None; }
+            trailer_count += 1;
+            trailer_bytes += sz;
+            crlf_verified += 1;
+        } else if op == 6 {
+            if state != 3 || !zero_chunk_seen { return None; }
+            crlf_verified += 1;
+            eof_clean = true;
+            state = 4;
+        } else if op == 7 {
+            if state != 1 || cur_chunk_rem == 0 { return None; }
+            if payload_bytes + cur_chunk_rem > max_payload { return None; }
+            payload_bytes += cur_chunk_rem;
+            cur_chunk_rem = 0;
+            crlf_verified += 1;
+            state = 0;
+        } else if op == 8 {
+            if !eof_clean || state != 4 { return None; }
+            if cur_chunk_rem != 0 { return None; }
+        } else if op == 9 {
+            frames = 0;
+            payload_bytes = 0;
+            state = 0;
+            cur_chunk_rem = 0;
+            cur_chunk_orig = 0;
+            cur_ext_bytes = 0;
+            trailer_count = 0;
+            trailer_bytes = 0;
+            zero_chunk_seen = false;
+            eof_clean = false;
+            resets += 1;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag1 = (state, cur_chunk_rem, cur_chunk_orig, cur_ext_bytes, total_ext_bytes, trailer_count, trailer_bytes);
+    let _diag2 = (zero_chunk_seen, eof_clean, partial_reads, crlf_verified, hex_digits_total, peak_chunk_size, peak_ext_bytes, resets);
+    Some((frames, payload_bytes, trailer_count))
+}
+
+#[total]
+pub fn chk_f6_ndjson_record_and_bom_streaming_fsm_loop(ops: &[u8], sizes: &[usize], max_records: usize, max_bytes: usize, max_record_len: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { max_records ≤ 65536 }
+    requires { max_bytes ≤ 1073741824 }
+    requires { max_record_len ≤ 16777216 }
+    ensures { (rec : ℕ) → (tb : ℕ) → (w1 : ℕ) → result ≡ Some (rec, tb, w1) → specs.chk_f6_ndjson_records_bounded_spec rec max_records ≡ true }
+    ensures { (rec : ℕ) → (tb : ℕ) → (w1 : ℕ) → result ≡ Some (rec, tb, w1) → specs.chk_f6_ndjson_bytes_bounded_spec tb max_bytes ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut records: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut cur_len: usize = 0;
+    let mut bom_seen: bool = false;
+    let mut rs_mode: bool = false;
+    let mut empty_lines_skipped: usize = 0;
+    let mut crlf_records: usize = 0;
+    let mut lf_records: usize = 0;
+    let mut rs_records: usize = 0;
+    let mut truncated_skipped: usize = 0;
+    let mut peak_record_len: usize = 0;
+    let mut partial_fragments: usize = 0;
+    let mut eof_closed: bool = false;
+    let mut resets: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        if eof_closed && op != 9 { return None; }
+        if op == 1 {
+            if i != 0 || bom_seen { return None; }
+            if total_bytes + 3 > max_bytes { return None; }
+            total_bytes += 3;
+            bom_seen = true;
+        } else if op == 2 {
+            if sz == 0 || sz > max_record_len { return None; }
+            if cur_len + sz > max_record_len || total_bytes + sz > max_bytes { return None; }
+            cur_len += sz;
+            total_bytes += sz;
+            partial_fragments += 1;
+        } else if op == 3 {
+            if total_bytes + 1 > max_bytes { return None; }
+            total_bytes += 1;
+            if cur_len == 0 { empty_lines_skipped += 1; }
+            if cur_len > 0 { if records >= max_records { return None; } records += 1; lf_records += 1; }
+            if cur_len > peak_record_len { peak_record_len = cur_len; }
+            cur_len = 0;
+        } else if op == 4 {
+            if total_bytes + 2 > max_bytes { return None; }
+            total_bytes += 2;
+            if cur_len == 0 { empty_lines_skipped += 1; }
+            if cur_len > 0 { if records >= max_records { return None; } records += 1; crlf_records += 1; }
+            if cur_len > peak_record_len { peak_record_len = cur_len; }
+            cur_len = 0;
+        } else if op == 5 {
+            if total_bytes + 1 > max_bytes { return None; }
+            total_bytes += 1;
+            rs_mode = true;
+            if cur_len > 0 { truncated_skipped += 1; cur_len = 0; }
+        } else if op == 6 {
+            if !rs_mode || total_bytes + 1 > max_bytes { return None; }
+            total_bytes += 1;
+            if cur_len > 0 { if records >= max_records { return None; } records += 1; rs_records += 1; }
+            if cur_len > peak_record_len { peak_record_len = cur_len; }
+            cur_len = 0;
+        } else if op == 7 {
+            if sz == 0 || sz > max_record_len { return None; }
+            if cur_len != 0 || records >= max_records || total_bytes + sz + 1 > max_bytes { return None; }
+            records += 1;
+            total_bytes += sz + 1;
+            lf_records += 1;
+            if sz > peak_record_len { peak_record_len = sz; }
+        } else if op == 8 {
+            if cur_len > 0 { if records >= max_records { return None; } records += 1; if cur_len > peak_record_len { peak_record_len = cur_len; } cur_len = 0; }
+            eof_closed = true;
+        } else if op == 9 {
+            records = 0;
+            total_bytes = 0;
+            cur_len = 0;
+            bom_seen = false;
+            rs_mode = false;
+            eof_closed = false;
+            resets += 1;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (cur_len, bom_seen, rs_mode, empty_lines_skipped, crlf_records, lf_records, rs_records, truncated_skipped, peak_record_len, partial_fragments, eof_closed, resets);
+    Some((records, total_bytes, peak_record_len))
+}
+
 
 
 

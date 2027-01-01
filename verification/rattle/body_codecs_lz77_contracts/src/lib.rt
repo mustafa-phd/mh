@@ -8715,7 +8715,7 @@ pub fn brotli_large_window_distance_trace_loop(
 /// update trace (`marbhttp-body/src/zstd.rs`).
 #[total]
 pub fn zstd_sequence_section_exec_bounds_loop(buf: &[u8], lit_len: usize, win_sz: usize, max_out: usize) -> Option<(usize, usize)>
-    requires { buf.len() ≤ 32768 ∧ lit_len ≤ 131072 ∧ win_sz ≤ 134217728 ∧ max_out ≤ 134217728 }
+    requires { length buf.now ≤ 32768 ∧ lit_len ≤ 131072 ∧ win_sz ≤ 134217728 ∧ max_out ≤ 134217728 }
     ensures { match result { Some((seqs, out_len)) ⇒ seqs ≤ 4096 ∧ out_len ≤ max_out, None ⇒ true } }
 {
     let n = buf.len();
@@ -8775,7 +8775,7 @@ pub fn zstd_sequence_section_exec_bounds_loop(buf: &[u8], lit_len: usize, win_sz
 /// (`marbhttp-body/src/brotli.rs`).
 #[total]
 pub fn brotli_metablock_header_stream_walk_loop(buf: &[u8], max_out: usize) -> Option<(usize, usize)>
-    requires { buf.len() ≤ 65536 ∧ max_out ≤ 134217728 }
+    requires { length buf.now ≤ 65536 ∧ max_out ≤ 134217728 }
     ensures { match result { Some((mblocks, out_bytes)) ⇒ mblocks ≤ 512 ∧ out_bytes ≤ max_out, None ⇒ true } }
 {
     let n = buf.len();
@@ -9762,5 +9762,595 @@ pub fn codec_deflate_gzip_zlib_window_and_crc_fsm_loop(ops: &[u8], arg_a: &[usiz
     let _diag2 = (matches_copied, lits_emitted, gzip_members, rle_repeat_syms);
     Some((out_bytes, blocks_done, checksums_ok))
 }
+
+/// Models RFC 9842 `dcb` / `dcz` shared-dictionary negotiation and stacked transcode bounds
+/// (`from_dcb_decoder`, `from_dcz_decoder`, `DcbDecoder`, `DczDecoder`, `TranscodeEncoding`)
+/// (`marbhttp-body/src/transcode.rs::from_dcb_decoder`,
+/// `marbhttp-body/src/transcode.rs::from_dcz_decoder`,
+/// `marbhttp-body/src/codec.rs::DcbDecoder`,
+/// `marbhttp-body/src/codec.rs::DczDecoder`,
+/// `marbhttp-header-secure/src/transcode.rs::TranscodeEncoding`).
+#[total]
+pub fn codec_rfc9842_dcb_dcz_stacked_transcode_fsm_loop(ops: &[u8], sizes: &[usize], max_out: usize, dict_bytes: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { max_out ≥ 64 }
+    requires { dict_bytes ≥ 32 }
+    ensures { (out_bytes : ℕ) → (dict_matched : ℕ) → (wbits : ℕ) → result ≡ Some (out_bytes, dict_matched, wbits) → specs.codec_dcb_dcz_transcode_out_spec out_bytes max_out ≡ true }
+    ensures { (out_bytes : ℕ) → (dict_matched : ℕ) → (wbits : ℕ) → result ≡ Some (out_bytes, dict_matched, wbits) → specs.codec_dcb_dcz_dict_id_valid_spec dict_matched ≡ true }
+    ensures { (out_bytes : ℕ) → (dict_matched : ℕ) → (wbits : ℕ) → result ≡ Some (out_bytes, dict_matched, wbits) → specs.codec_dict_window_clamped_spec wbits ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut dict_matched: usize = 0;
+    let mut wbits: usize = 16;
+    let mut is_dcb = false;
+    let mut is_dcz = false;
+    let mut magic_ok = false;
+    let mut sha256_ok = false;
+    let mut in_bytes: usize = 0;
+    let mut dcb_blocks: usize = 0;
+    let mut dcz_frames: usize = 0;
+    let mut recompressed_bytes: usize = 0;
+    let mut dict_refs: usize = 0;
+    let mut literal_runs: usize = 0;
+    let mut flushes: usize = 0;
+    let mut finished = false;
+    let mut target_enc: u8 = 0;
+    let mut ratio_checks: usize = 0;
+    let mut window_clamps: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        if op == 0 {
+            if magic_ok || finished { return None; }
+            if sz == 1 { is_dcb = true; is_dcz = false; magic_ok = true; }
+            else if sz == 2 { is_dcz = true; is_dcb = false; magic_ok = true; }
+            else { return None; }
+            in_bytes += 4;
+        } else if op == 1 {
+            if !magic_ok || sha256_ok || finished { return None; }
+            if sz != 32 { return None; }
+            sha256_ok = true;
+            dict_matched = 1;
+            in_bytes += 32;
+        } else if op == 2 {
+            if !magic_ok || finished { return None; }
+            let clamped = if sz < 10 { window_clamps += 1; 10 } else if sz > 24 { window_clamps += 1; 24 } else { sz };
+            wbits = clamped;
+        } else if op == 3 {
+            if !sha256_ok || finished || sz == 0 { return None; }
+            if sz > max_out || out_bytes + sz > max_out { return None; }
+            out_bytes += sz;
+            in_bytes += if sz >= 4 { sz / 4 } else { 1 };
+            if is_dcb { dcb_blocks += 1; } else { dcz_frames += 1; }
+            if sz <= dict_bytes { dict_refs += 1; } else { literal_runs += 1; }
+            ratio_checks += 1;
+        } else if op == 4 {
+            if !sha256_ok || finished || sz > 4 { return None; }
+            target_enc = sz as u8;
+            let enc_add = if out_bytes > 0 { (out_bytes + 7) / 8 } else { 0 };
+            recompressed_bytes += enc_add;
+        } else if op == 5 {
+            if !sha256_ok || finished { return None; }
+            flushes += 1;
+            if sz > 0 {
+                if sz > max_out || out_bytes + sz > max_out { return None; }
+                out_bytes += sz;
+            }
+        } else if op == 6 {
+            if !sha256_ok || finished { return None; }
+            finished = true;
+            flushes += 1;
+        } else if op == 7 {
+            if !finished { return None; }
+            is_dcb = false;
+            is_dcz = false;
+            magic_ok = false;
+            sha256_ok = false;
+            dict_matched = 0;
+            finished = false;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (is_dcb, is_dcz, magic_ok, sha256_ok, in_bytes, dcb_blocks, dcz_frames, recompressed_bytes, dict_refs, literal_runs, flushes, finished, target_enc, ratio_checks, window_clamps);
+    Some((out_bytes, dict_matched, wbits))
+}
+
+/// Models RFC 1950 zlib `FDICT` preset-dictionary `DICTID` Adler-32 validation and
+/// `Z_FULL_FLUSH` (`00 00 FF FF`) sync-marker boundary framing
+/// (`marbhttp-body/src/codec.rs::CodecWriter`, `marbhttp-body/src/codec.rs::CodecReader`,
+/// `marbhttp-body/src/codec.rs::BoundedDecoder`).
+#[total]
+pub fn codec_rfc1950_zlib_fdict_full_flush_sync_fsm_loop(ops: &[u8], cmf_flg: &[u16], chunk_lens: &[usize], max_out: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length cmf_flg.now }
+    requires { length ops.now ≡ length chunk_lens.now }
+    requires { max_out ≥ 16 }
+    ensures { (out_bytes : ℕ) → (flush_markers : ℕ) → (adler_ok : ℕ) → result ≡ Some (out_bytes, flush_markers, adler_ok) → specs.codec_zlib_fdict_flush_out_spec out_bytes max_out ≡ true }
+    ensures { (out_bytes : ℕ) → (flush_markers : ℕ) → (adler_ok : ℕ) → result ≡ Some (out_bytes, flush_markers, adler_ok) → specs.codec_zlib_full_flush_markers_spec flush_markers (length ops.now) ≡ true }
+    ensures { (out_bytes : ℕ) → (flush_markers : ℕ) → (adler_ok : ℕ) → result ≡ Some (out_bytes, flush_markers, adler_ok) → specs.codec_fdict_adler_verified_spec adler_ok (length ops.now) ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut flush_markers: usize = 0;
+    let mut adler_ok: usize = 0;
+    let mut header_parsed = false;
+    let mut fdict_set = false;
+    let mut dict_bound = false;
+    let mut trailer_verified = false;
+    let mut stored_blocks: usize = 0;
+    let mut dynamic_blocks: usize = 0;
+    let mut sync_resets: usize = 0;
+    let mut cinfo: usize = 0;
+    let mut dict_bytes_seeded: usize = 0;
+    let mut window_pos: usize = 0;
+    let mut bit_align_pads: usize = 0;
+    let mut total_in: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let hdr = cmf_flg[i] as usize;
+        let clen = chunk_lens[i];
+        if op == 0 {
+            if header_parsed { return None; }
+            let cmf = hdr >> 8;
+            let flg = hdr & 0xff;
+            if (cmf & 0x0f) != 8 { return None; }
+            let ci = cmf >> 4;
+            if ci > 7 { return None; }
+            if ((cmf * 256 + flg) % 31) != 0 { return None; }
+            cinfo = ci;
+            fdict_set = (flg & 0x20) != 0;
+            header_parsed = true;
+            total_in += 2;
+        } else if op == 1 {
+            if !header_parsed || !fdict_set || dict_bound { return None; }
+            if clen == 0 || clen > 32768 { return None; }
+            dict_bound = true;
+            dict_bytes_seeded = clen;
+            adler_ok += 1;
+            total_in += 4;
+        } else if op == 2 {
+            if !header_parsed || trailer_verified { return None; }
+            if fdict_set && !dict_bound { return None; }
+            if clen == 0 || clen > max_out || out_bytes + clen > max_out { return None; }
+            out_bytes += clen;
+            window_pos = (window_pos + clen) & 32767;
+            dynamic_blocks += 1;
+            total_in += if clen >= 2 { clen / 2 } else { 1 };
+        } else if op == 3 {
+            if !header_parsed || trailer_verified { return None; }
+            if fdict_set && !dict_bound { return None; }
+            if clen > max_out || out_bytes + clen > max_out { return None; }
+            out_bytes += clen;
+            stored_blocks += 1;
+            flush_markers += 1;
+            sync_resets += 1;
+            window_pos = 0;
+            bit_align_pads += 1;
+            total_in += 4;
+        } else if op == 4 {
+            if !header_parsed || trailer_verified { return None; }
+            if fdict_set && !dict_bound { return None; }
+            trailer_verified = true;
+            adler_ok += 1;
+            total_in += 4;
+        } else if op == 5 {
+            if !trailer_verified { return None; }
+            header_parsed = false;
+            fdict_set = false;
+            dict_bound = false;
+            trailer_verified = false;
+            window_pos = 0;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (header_parsed, fdict_set, dict_bound, trailer_verified, stored_blocks, dynamic_blocks, sync_resets, cinfo, dict_bytes_seeded, window_pos, bit_align_pads, total_in);
+    Some((out_bytes, flush_markers, adler_ok))
+}
+
+/// Models `CodecWriter` feature-aware transcode fail-early `UnsupportedEncoding` gate
+/// rejecting disabled codecs before allocating encoder state or emitting bytes
+/// (`marbhttp-body/src/codec.rs::CodecWriter`, `marbhttp-body/src/codec.rs::ContentEncoding`,
+/// `marbhttp-header-secure/src/transcode.rs::UnsupportedEncoding`).
+#[total]
+pub fn codec_writer_feature_aware_fail_early_fsm_loop(encs: &[u8], payload_lens: &[usize], enabled_mask: u8, max_out: usize) -> Option<(usize, usize, usize)>
+    requires { length encs.now ≡ length payload_lens.now }
+    requires { max_out ≥ 16 }
+    ensures { (written : ℕ) → (rejected : ℕ) → (accepted : ℕ) → result ≡ Some (written, rejected, accepted) → specs.codec_writer_written_bounded_spec written max_out ≡ true }
+    ensures { (written : ℕ) → (rejected : ℕ) → (accepted : ℕ) → result ≡ Some (written, rejected, accepted) → specs.codec_writer_fail_early_rejects_spec rejected (length encs.now) ≡ true }
+{
+    let n = encs.len();
+    let mut i: usize = 0;
+    let mut written: usize = 0;
+    let mut rejected: usize = 0;
+    let mut accepted: usize = 0;
+    let mut identity_cnt: usize = 0;
+    let mut gzip_cnt: usize = 0;
+    let mut deflate_cnt: usize = 0;
+    let mut brotli_cnt: usize = 0;
+    let mut zstd_cnt: usize = 0;
+    let mut dcb_cnt: usize = 0;
+    let mut dcz_cnt: usize = 0;
+    let mut active_buf: usize = 0;
+    let mut flushes: usize = 0;
+    while i < n {
+        let enc = encs[i];
+        let plen = payload_lens[i];
+        if enc > 6 { return None; }
+        let bit: u8 = if enc == 0 { 1 } else if enc == 1 { 2 } else if enc == 2 { 4 } else if enc == 3 { 8 } else if enc == 4 { 16 } else if enc == 5 { 32 } else { 64 };
+        if (enabled_mask & bit) == 0 {
+            rejected += 1;
+            i += 1;
+            continue;
+        }
+        if plen > max_out || written + plen > max_out { return None; }
+        written += plen;
+        active_buf += plen;
+        if active_buf >= 8192 {
+            flushes += 1;
+            active_buf = 0;
+        }
+        if enc == 0 { identity_cnt += 1; }
+        else if enc == 1 { gzip_cnt += 1; }
+        else if enc == 2 { deflate_cnt += 1; }
+        else if enc == 3 { brotli_cnt += 1; }
+        else if enc == 4 { zstd_cnt += 1; }
+        else if enc == 5 { dcb_cnt += 1; }
+        else { dcz_cnt += 1; }
+        accepted += 1;
+        i += 1;
+    }
+    let _diag = (identity_cnt, gzip_cnt, deflate_cnt, brotli_cnt, zstd_cnt, dcb_cnt, dcz_cnt, active_buf, flushes);
+    Some((written, rejected, accepted))
+}
+
+/// Models stacked `TranscodeEncoding` preference negotiation and bounded expansion-ratio
+/// anti-zip-bomb policy (`marbhttp-header-secure/src/transcode.rs::TranscodeEncoding`,
+/// `marbhttp-body/src/codec.rs::BoundedDecoder`).
+#[total]
+pub fn codec_transcode_policy_expansion_budget_fsm_loop(ops: &[u8], in_lens: &[usize], out_lens: &[usize], max_layers: usize, max_out: usize, max_ratio: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length in_lens.now }
+    requires { length ops.now ≡ length out_lens.now }
+    requires { max_layers ≥ 1 }
+    requires { max_out ≥ 16 }
+    requires { max_ratio ≥ 1 }
+    ensures { (layers : ℕ) → (out_bytes : ℕ) → (in_bytes : ℕ) → result ≡ Some (layers, out_bytes, in_bytes) → specs.codec_transcode_policy_layers_spec layers max_layers ≡ true }
+    ensures { (layers : ℕ) → (out_bytes : ℕ) → (in_bytes : ℕ) → result ≡ Some (layers, out_bytes, in_bytes) → specs.codec_transcode_ratio_bounded_spec out_bytes max_out ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut layers: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut in_bytes: usize = 0;
+    let mut dict_allowed = false;
+    let mut passthrough_hits: usize = 0;
+    let mut transcode_hits: usize = 0;
+    let mut ratio_checks: usize = 0;
+    let mut peak_layer_out: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let il = in_lens[i];
+        let ol = out_lens[i];
+        if op == 0 {
+            if layers >= max_layers { return None; }
+            layers += 1;
+            if il == 1 { dict_allowed = true; }
+        } else if op == 1 {
+            if layers == 0 || il == 0 || ol > max_out || out_bytes + ol > max_out { return None; }
+            if ol > il * max_ratio { return None; }
+            in_bytes += il;
+            out_bytes += ol;
+            if ol > peak_layer_out { peak_layer_out = ol; }
+            transcode_hits += 1;
+            ratio_checks += 1;
+        } else if op == 2 {
+            if il > max_out || out_bytes + il > max_out { return None; }
+            in_bytes += il;
+            out_bytes += il;
+            passthrough_hits += 1;
+        } else if op == 3 {
+            if layers > 0 { layers -= 1; }
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (dict_allowed, passthrough_hits, transcode_hits, ratio_checks, peak_layer_out);
+    Some((layers, out_bytes, in_bytes))
+}
+
+#[total]
+pub fn codec_f6_lz77_hash_chain_match_finder_fsm_loop(ops: &[u8], dists: &[usize], lens: &[usize], win_size: usize, max_matches: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length dists.now }
+    requires { length ops.now ≡ length lens.now }
+    requires { win_size ≥ 1024 }
+    requires { win_size ≤ 8388608 }
+    requires { max_matches ≤ 65536 }
+    ensures { (m : ℕ) → (md : ℕ) → (w1 : ℕ) → result ≡ Some (m, md, w1) → specs.codec_f6_lz77_matches_bounded_spec m max_matches ≡ true }
+    ensures { (m : ℕ) → (md : ℕ) → (w1 : ℕ) → result ≡ Some (m, md, w1) → specs.codec_f6_lz77_dist_within_win_spec md win_size ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut matches: usize = 0;
+    let mut max_dist_seen: usize = 0;
+    let mut cur_pos: usize = 0;
+    let mut lit_bytes: usize = 0;
+    let mut match_bytes: usize = 0;
+    let mut chain_probes: usize = 0;
+    let mut lazy_deferrals: usize = 0;
+    let mut rle_matches: usize = 0;
+    let mut rep_offset_1: usize = 1;
+    let mut rep_offset_2: usize = 4;
+    let mut rep_offset_3: usize = 8;
+    let mut rep_hits: usize = 0;
+    let mut hash_inserts: usize = 0;
+    let mut window_slides: usize = 0;
+    let mut peak_match_len: usize = 0;
+    let mut resets: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let d = dists[i];
+        let l = lens[i];
+        if op == 1 {
+            if l == 0 || l > 65536 { return None; }
+            cur_pos += l;
+            lit_bytes += l;
+            hash_inserts += l;
+        } else if op == 2 {
+            if l < 3 || l > 258 || d == 0 || d > win_size || d > cur_pos { return None; }
+            if matches >= max_matches { return None; }
+            matches += 1;
+            cur_pos += l;
+            match_bytes += l;
+            chain_probes += 1;
+            if d == 1 { rle_matches += 1; }
+            if d == rep_offset_1 || d == rep_offset_2 || d == rep_offset_3 { rep_hits += 1; }
+            rep_offset_3 = rep_offset_2;
+            rep_offset_2 = rep_offset_1;
+            rep_offset_1 = d;
+            if d > max_dist_seen { max_dist_seen = d; }
+            if l > peak_match_len { peak_match_len = l; }
+        } else if op == 3 {
+            if l < 4 || l > 258 || d == 0 || d > win_size || d > cur_pos { return None; }
+            if matches >= max_matches { return None; }
+            lazy_deferrals += 1;
+            matches += 1;
+            cur_pos += l + 1;
+            lit_bytes += 1;
+            match_bytes += l;
+            chain_probes += 2;
+            if d > max_dist_seen { max_dist_seen = d; }
+            if l > peak_match_len { peak_match_len = l; }
+        } else if op == 4 {
+            if cur_pos > win_size { cur_pos = win_size; window_slides += 1; }
+        } else if op == 5 {
+            if d > 64 { return None; }
+            chain_probes += d;
+        } else if op == 6 {
+            matches = 0;
+            cur_pos = 0;
+            rep_offset_1 = 1;
+            rep_offset_2 = 4;
+            rep_offset_3 = 8;
+            resets += 1;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag1 = (cur_pos, lit_bytes, match_bytes, chain_probes, lazy_deferrals, rle_matches);
+    let _diag2 = (rep_offset_1, rep_offset_2, rep_offset_3, rep_hits, hash_inserts, window_slides, peak_match_len, resets);
+    Some((matches, max_dist_seen, match_bytes))
+}
+
+#[total]
+pub fn codec_f6_fse_ans_table_state_transition_fsm_loop(ops: &[u8], vals: &[usize], nb_bits: &[u8], max_states: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length vals.now }
+    requires { length ops.now ≡ length nb_bits.now }
+    requires { max_states ≤ 65536 }
+    ensures { (st : ℕ) → (tl : ℕ) → (w1 : ℕ) → result ≡ Some (st, tl, w1) → specs.codec_f6_fse_states_bounded_spec st max_states ≡ true }
+    ensures { (st : ℕ) → (tl : ℕ) → (w1 : ℕ) → result ≡ Some (st, tl, w1) → specs.codec_f6_fse_table_log_valid_spec tl ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut states_ok: usize = 0;
+    let mut table_log: usize = 9;
+    let mut table_size: usize = 512;
+    let mut cur_state: usize = 0;
+    let mut bits_consumed: usize = 0;
+    let mut low_prob_syms: usize = 0;
+    let mut norm_sum: usize = 0;
+    let mut spread_pos: usize = 0;
+    let mut rle_tables: usize = 0;
+    let mut predefined_tables: usize = 0;
+    let mut custom_tables: usize = 0;
+    let mut sequences_decoded: usize = 0;
+    let mut peak_state: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let v = vals[i];
+        let nb = nb_bits[i] as usize;
+        if op == 1 {
+            if nb < 5 || nb > 12 { return None; }
+            table_log = nb;
+            table_size = 1 << nb;
+            cur_state = 0;
+            norm_sum = 0;
+            spread_pos = 0;
+            custom_tables += 1;
+        } else if op == 2 {
+            if v == 0 || norm_sum + v > table_size { return None; }
+            norm_sum += v;
+            spread_pos = (spread_pos + (table_size >> 1) + (table_size >> 3) + 3) & (table_size - 1);
+        } else if op == 3 {
+            if norm_sum + 1 > table_size { return None; }
+            norm_sum += 1;
+            low_prob_syms += 1;
+        } else if op == 4 {
+            if nb > table_log || v >= table_size || states_ok >= max_states { return None; }
+            cur_state = v;
+            bits_consumed += nb;
+            states_ok += 1;
+            sequences_decoded += 1;
+            if cur_state > peak_state { peak_state = cur_state; }
+        } else if op == 5 {
+            table_log = 6;
+            table_size = 64;
+            predefined_tables += 1;
+        } else if op == 6 {
+            table_log = 5;
+            table_size = 32;
+            rle_tables += 1;
+        } else if op == 7 {
+            if norm_sum != table_size { return None; }
+        } else { return None; }
+        i += 1;
+    }
+    let _diag1 = (table_size, cur_state, bits_consumed, low_prob_syms, norm_sum, spread_pos);
+    let _diag2 = (rle_tables, predefined_tables, custom_tables, sequences_decoded, peak_state);
+    Some((states_ok, table_log, sequences_decoded))
+}
+
+#[total]
+pub fn codec_f6_brotli_metablock_ctx_map_cmd_fsm_loop(ops: &[u8], sizes: &[usize], ctx_ids: &[usize], max_mb: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length ctx_ids.now }
+    requires { max_mb ≤ 4096 }
+    ensures { (mb : ℕ) → (cid : ℕ) → (w1 : ℕ) → result ≡ Some (mb, cid, w1) → specs.codec_f6_br_metablocks_bounded_spec mb max_mb ≡ true }
+    ensures { (mb : ℕ) → (cid : ℕ) → (w1 : ℕ) → result ≡ Some (mb, cid, w1) → specs.codec_f6_br_ctx_map_valid_spec cid ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut metablocks: usize = 0;
+    let mut last_ctx: usize = 0;
+    let mut is_last: bool = false;
+    let mut cur_mb_rem: usize = 0;
+    let mut uncomp_mbs: usize = 0;
+    let mut empty_mbs: usize = 0;
+    let mut comp_mbs: usize = 0;
+    let mut insert_copy_cmds: usize = 0;
+    let mut lit_trees: usize = 1;
+    let mut dist_trees: usize = 1;
+    let mut mtf_moves: usize = 0;
+    let mut total_out: usize = 0;
+    let mut peak_mb_len: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let cid = ctx_ids[i];
+        if is_last && op != 7 { return None; }
+        if op == 1 {
+            if cur_mb_rem != 0 || sz == 0 || sz > 16777216 || metablocks >= max_mb { return None; }
+            metablocks += 1;
+            comp_mbs += 1;
+            cur_mb_rem = sz;
+            if sz > peak_mb_len { peak_mb_len = sz; }
+        } else if op == 2 {
+            if cur_mb_rem != 0 || sz == 0 || sz > 16777216 || metablocks >= max_mb { return None; }
+            metablocks += 1;
+            uncomp_mbs += 1;
+            total_out += sz;
+            if sz > peak_mb_len { peak_mb_len = sz; }
+        } else if op == 3 {
+            if cur_mb_rem != 0 || metablocks >= max_mb { return None; }
+            metablocks += 1;
+            empty_mbs += 1;
+        } else if op == 4 {
+            if cur_mb_rem == 0 || sz == 0 || sz > cur_mb_rem || cid > 255 { return None; }
+            cur_mb_rem -= sz;
+            total_out += sz;
+            last_ctx = cid;
+            insert_copy_cmds += 1;
+        } else if op == 5 {
+            if cid > 255 { return None; }
+            last_ctx = cid;
+            mtf_moves += 1;
+            if sz >= 1 && sz <= 256 { lit_trees = sz; }
+            if cid >= 1 && cid <= 255 { dist_trees = cid; }
+        } else if op == 6 {
+            if cur_mb_rem != 0 { return None; }
+            is_last = true;
+        } else if op == 7 {
+            metablocks = 0;
+            cur_mb_rem = 0;
+            is_last = false;
+            last_ctx = 0;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag1 = (is_last, cur_mb_rem, uncomp_mbs, empty_mbs, comp_mbs, insert_copy_cmds);
+    let _diag2 = (lit_trees, dist_trees, mtf_moves, total_out, peak_mb_len);
+    Some((metablocks, last_ctx, total_out))
+}
+
+#[total]
+pub fn codec_f6_deflate_dynamic_huff_kraft_rle_fsm_loop(ops: &[u8], bit_lens: &[u8], repeats: &[usize], max_syms: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length bit_lens.now }
+    requires { length ops.now ≡ length repeats.now }
+    requires { max_syms ≤ 4096 }
+    ensures { (sy : ℕ) → (kb : ℕ) → (w1 : ℕ) → result ≡ Some (sy, kb, w1) → specs.codec_f6_deflate_syms_bounded_spec sy max_syms ≡ true }
+    ensures { (sy : ℕ) → (kb : ℕ) → (w1 : ℕ) → result ≡ Some (sy, kb, w1) → specs.codec_f6_deflate_kraft_faults_zero_spec kb ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut syms: usize = 0;
+    let mut kraft_bad: usize = 0;
+    let mut kraft_sum: usize = 0;
+    let mut last_len: usize = 0;
+    let mut rle_16_runs: usize = 0;
+    let mut rle_17_runs: usize = 0;
+    let mut rle_18_runs: usize = 0;
+    let mut litlen_trees: usize = 0;
+    let mut dist_trees: usize = 0;
+    let mut fixed_blocks: usize = 0;
+    let mut stored_blocks: usize = 0;
+    let mut max_bl_seen: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let bl = bit_lens[i] as usize;
+        let rep = repeats[i];
+        if op == 1 {
+            if bl > 15 || syms >= max_syms { return None; }
+            if bl > 0 {
+                let w = 1 << (15 - bl);
+                if kraft_sum + w > 32768 { return None; }
+                kraft_sum += w;
+                if bl > max_bl_seen { max_bl_seen = bl; }
+            }
+            last_len = bl;
+            syms += 1;
+        } else if op == 2 {
+            if last_len == 0 || rep < 3 || rep > 6 || syms + rep > max_syms { return None; }
+            let w = (1 << (15 - last_len)) * rep;
+            if kraft_sum + w > 32768 { return None; }
+            kraft_sum += w;
+            syms += rep;
+            rle_16_runs += 1;
+        } else if op == 3 {
+            if rep < 3 || rep > 10 || syms + rep > max_syms { return None; }
+            last_len = 0;
+            syms += rep;
+            rle_17_runs += 1;
+        } else if op == 4 {
+            if rep < 11 || rep > 138 || syms + rep > max_syms { return None; }
+            last_len = 0;
+            syms += rep;
+            rle_18_runs += 1;
+        } else if op == 5 {
+            if kraft_sum != 32768 { return None; }
+            if bl == 0 { litlen_trees += 1; } else { dist_trees += 1; }
+            kraft_sum = 0;
+            last_len = 0;
+        } else if op == 6 {
+            fixed_blocks += 1;
+        } else if op == 7 {
+            stored_blocks += 1;
+        } else { return None; }
+        i += 1;
+    }
+    if kraft_bad != 0 { return None; }
+    let _diag1 = (kraft_sum, last_len, rle_16_runs, rle_17_runs, rle_18_runs);
+    let _diag2 = (litlen_trees, dist_trees, fixed_blocks, stored_blocks, max_bl_seen);
+    Some((syms, kraft_bad, litlen_trees))
+}
+
+
 
 
