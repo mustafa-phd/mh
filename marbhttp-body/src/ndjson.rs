@@ -598,7 +598,9 @@ impl<R: std::io::Read, const BUF: usize> NdjsonReader<R, BUF> {
         }
         Ok(())
     }
-    #[doc = "Reads the next record into any [`ByteSink`] `out` (clearing and reusing it), returning `Ok(true)` if a record was read or `Ok(false)` at EOF.\n\nIf `out` overflows, returns `Err(NdjsonReadError::Ndjson(NdjsonError::SinkOverflow))` without advancing the stream or corrupting reader state, allowing retry with a larger sink."]
+    /// Reads the next record into any [`ByteSink`] `out` (clearing and reusing it), returning `Ok(true)` if a record was read or `Ok(false)` at EOF.
+    ///
+    /// If `out` overflows, returns `Err(NdjsonReadError::Ndjson(NdjsonError::SinkOverflow))` without advancing the stream or corrupting reader state, allowing retry with a larger sink.
     #[inline]
     pub fn next_record_into_sink<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<bool, NdjsonReadError> {
         if let Some(e) = self.latched_err {

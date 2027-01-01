@@ -585,40 +585,14 @@ impl PrefixTree {
         }
     }
     fn build_from_lengths_into(&mut self, lengths: &[u8]) -> Result<(), CE> {
-        let mut counts = [0u16; 16];
-        let mut max_bits = 0u8;
-        let mut non_zero = 0usize;
-        let mut last_sym = 0u16;
         let mut nz_packed = [0u16; 128];
-        super::for_each_nonzero_len(lengths, |sym, l| {
-            bail_if!(l > 15, CE::InvalidData);
-            counts[usize::from(l)] += 1;
-            max_bits = max_bits.max(l);
-            if non_zero < nz_packed.len() {
-                nz_packed[non_zero] = ((sym as u16) << 4) | u16::from(l);
-            }
-            non_zero += 1;
-            last_sym = sym as u16;
-            Ok(())
-        })?;
+        let (max_bits, non_zero, last_sym, mut next_code, _) = super::prepare_canonical_huff(lengths, &mut nz_packed, true, false)?;
         if non_zero == 0 {
             return Err(CE::InvalidData);
         }
         if non_zero == 1 {
             self.set_single(last_sym);
             return Ok(());
-        }
-        let mut left = 1i32;
-        for &c in &counts[1..=usize::from(max_bits)] {
-            left = (left << 1) - i32::from(c);
-            bail_if!(left < 0, CE::InvalidData);
-        }
-        bail_if!(left != 0, CE::InvalidData);
-        let mut next_code = [0u16; 16];
-        let mut code = 0u16;
-        for b in 1..=usize::from(max_bits) {
-            next_code[b] = code;
-            code = code.wrapping_add(counts[b]) << 1;
         }
         let fast_bits = usize::from(max_bits).min(BR_FAST_BITS);
         let fast_size = 1usize << fast_bits;
@@ -1981,35 +1955,30 @@ impl BrotliDecInner {
                 }
                 d
             };
-            if dist <= max_dist {
+            let written = if dist <= max_dist {
                 if copy_len > meta_rem {
                     return Err(BrReadErr::Codec(CE::InvalidData));
                 }
                 if copy_len > 0 {
                     super::inflate::DeflateDecoder::copy_match_in_output(output, op, dist, copy_len);
-                    if !SINGLE_TREE {
-                        if copy_len >= 2 {
-                            (prev2, prev1) = (output[op + copy_len - 2], output[op + copy_len - 1]);
-                        } else {
-                            (prev2, prev1) = (prev1, output[op]);
-                        }
-                    }
-                    op += copy_len;
-                    meta_rem -= copy_len;
                 }
+                copy_len
             } else {
                 let mut tmp = [0u8; 64];
                 let tlen = Self::resolve_dict_word(dist, max_dist, copy_len, meta_rem, &mut tmp).map_err(BrReadErr::Codec)?;
                 output[op..op + tlen].copy_from_slice(&tmp[..tlen]);
+                tlen
+            };
+            if written > 0 {
                 if !SINGLE_TREE {
-                    if tlen >= 2 {
-                        (prev2, prev1) = (output[op + tlen - 2], output[op + tlen - 1]);
-                    } else if tlen == 1 {
+                    if written >= 2 {
+                        (prev2, prev1) = (output[op + written - 2], output[op + written - 1]);
+                    } else {
                         (prev2, prev1) = (prev1, output[op]);
                     }
                 }
-                op += tlen;
-                meta_rem -= tlen;
+                op += written;
+                meta_rem -= written;
             }
         }
         let start_out = *out_pos;
@@ -3378,20 +3347,7 @@ impl BrotliEncInner {
                     best = (super::match_len_u64(win, rp, pos, 4, max_m), r0);
                 }
             }
-            if best.0 < 32 {
-                let hc_best = self.hc.probe(win, pos, win_base, cand, max_chain, best);
-                if best.0 == 0 || hc_best.0 >= best.0 + 3 {
-                    best = hc_best;
-                }
-            }
-            if best.0 < 32
-                && let Some(d) = dict_inner
-                && pos + dict_slid < BR_ENC_WIN_SIZE
-            {
-                let prefix = d.prefix();
-                best = d.hc.probe_dict(prefix, win, pos, prefix.len() + pos + dict_slid, max_chain, best);
-            }
-            let (best_len, best_dist) = best;
+            let (best_len, best_dist) = self.hc.probe_with_dict(win, (pos, win_base, cand), max_chain, best, dict_inner.map(|d| (&d.hc, d.prefix(), dict_slid)), true);
             // If LZ77 match is short/absent and static dictionary is enabled, probe RFC 7932 static dictionary.
             let mut dict_hit: Option<(usize, usize, usize, usize)> = None;
             if best_len < 6
