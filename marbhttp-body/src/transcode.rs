@@ -80,12 +80,10 @@ impl AcceptEncoding {
     pub const fn quality(self, enc: ContentEncoding) -> u16 {
         let hs = to_hs_encoding(enc);
         if let Some(q) = self.0.explicit_quality(hs) {
-            return q;
-        }
-        if let Some(wq) = self.0.wildcard_quality() {
-            return wq;
-        }
-        if matches!(enc, ContentEncoding::Identity) {
+            q
+        } else if let Some(wq) = self.0.wildcard_quality() {
+            wq
+        } else if matches!(enc, ContentEncoding::Identity) {
             1000
         } else {
             0
@@ -499,48 +497,19 @@ pub fn negotiate_transcoding(origin: ContentEncoding, accept_encoding: Option<&[
 #[cfg(feature = "alloc")]
 mod alloc_transcode {
     use super::*;
-    /// Per-algorithm [`CompressionLevel`] configuration for streaming HTTP transcoding.
-    #[non_exhaustive]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub struct TranscodeLevels {
-        /// Compression level used when encoding `gzip`.
-        pub gzip: CompressionLevel,
-        /// Compression level used when encoding `deflate` (zlib).
-        pub deflate: CompressionLevel,
-        /// Compression level used when encoding `br` (Brotli).
-        pub br: CompressionLevel,
-        /// Compression level used when encoding `zstd` (Zstandard).
-        pub zstd: CompressionLevel,
-    }
-    marbhttp_header_secure::impl_default!(TranscodeLevels => Self::new());
-    impl TranscodeLevels {
-        /// Creates a [`TranscodeLevels`] table defaulting all algorithms to [`CompressionLevel::Default`].
-        pub const fn new() -> Self {
-            Self::uniform(CompressionLevel::Default)
+    define_config_builders!(
+        /// Per-algorithm [`CompressionLevel`] configuration for streaming HTTP transcoding.
+        TranscodeLevels {
+            gzip: CompressionLevel = CompressionLevel::Default => with_gzip : "Compression level used when encoding `gzip`.",
+            deflate: CompressionLevel = CompressionLevel::Default => with_deflate : "Compression level used when encoding `deflate` (zlib).",
+            br: CompressionLevel = CompressionLevel::Default => with_br : "Compression level used when encoding `br` (Brotli).",
+            zstd: CompressionLevel = CompressionLevel::Default => with_zstd : "Compression level used when encoding `zstd` (Zstandard).",
         }
+    );
+    impl TranscodeLevels {
         /// Creates a [`TranscodeLevels`] table applying `level` to every algorithm.
         pub const fn uniform(level: CompressionLevel) -> Self {
             Self { gzip: level, deflate: level, br: level, zstd: level }
-        }
-        /// Sets the compression level for `gzip`.
-        pub const fn with_gzip(mut self, level: CompressionLevel) -> Self {
-            self.gzip = level;
-            self
-        }
-        /// Sets the compression level for `deflate`.
-        pub const fn with_deflate(mut self, level: CompressionLevel) -> Self {
-            self.deflate = level;
-            self
-        }
-        /// Sets the compression level for `br` (Brotli).
-        pub const fn with_br(mut self, level: CompressionLevel) -> Self {
-            self.br = level;
-            self
-        }
-        /// Sets the compression level for `zstd` (Zstandard).
-        pub const fn with_zstd(mut self, level: CompressionLevel) -> Self {
-            self.zstd = level;
-            self
         }
         /// Resolves the configured [`CompressionLevel`] for `enc`.
         pub const fn level_for(self, enc: ContentEncoding) -> CompressionLevel {
@@ -561,33 +530,26 @@ mod alloc_transcode {
         #[cfg(feature = "zstd")]
         Dcz(Box<BoundedDecoder<crate::codec::DczDecoder>>),
     }
+    macro_rules! dispatch_td {
+        ($self:expr, $d:ident => $body:expr) => {
+            match $self {
+                Self::Standard($d) => $body,
+                #[cfg(feature = "brotli")]
+                Self::Dcb($d) => $body,
+                #[cfg(feature = "zstd")]
+                Self::Dcz($d) => $body,
+            }
+        };
+    }
     impl StreamCodec for TranscodeDecoder {
         fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
-            match self {
-                Self::Standard(d) => d.process(input, output, is_eof),
-                #[cfg(feature = "brotli")]
-                Self::Dcb(d) => d.process(input, output, is_eof),
-                #[cfg(feature = "zstd")]
-                Self::Dcz(d) => d.process(input, output, is_eof),
-            }
+            dispatch_td!(self, d => d.process(input, output, is_eof))
         }
         fn is_finished(&self) -> bool {
-            match self {
-                Self::Standard(d) => d.is_finished(),
-                #[cfg(feature = "brotli")]
-                Self::Dcb(d) => d.is_finished(),
-                #[cfg(feature = "zstd")]
-                Self::Dcz(d) => d.is_finished(),
-            }
+            dispatch_td!(self, d => d.is_finished())
         }
         fn reset(&mut self) {
-            match self {
-                Self::Standard(d) => d.reset(),
-                #[cfg(feature = "brotli")]
-                Self::Dcb(d) => d.reset(),
-                #[cfg(feature = "zstd")]
-                Self::Dcz(d) => d.reset(),
-            }
+            dispatch_td!(self, d => d.reset())
         }
     }
     #[derive(Clone, Debug)]
@@ -869,13 +831,7 @@ mod alloc_transcode {
     pub struct TranscodeBody<B: Body, C = ContentTranscoder, const OUT: usize = 8192> {
         inner: TranscodeBodyInner<B, C, OUT>,
     }
-    impl<B, C, const OUT: usize> core::fmt::Debug for TranscodeBody<B, C, OUT>
-    where
-        B: Body + core::fmt::Debug,
-        B::Data: core::fmt::Debug,
-        B::Trailers: core::fmt::Debug,
-        C: core::fmt::Debug,
-    {
+    impl<B: Body<Data: core::fmt::Debug, Trailers: core::fmt::Debug> + core::fmt::Debug, C: core::fmt::Debug, const OUT: usize> core::fmt::Debug for TranscodeBody<B, C, OUT> {
         fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
             match &self.inner {
                 TranscodeBodyInner::PassThrough(b) => f.debug_tuple("TranscodeBody::PassThrough").field(b).finish(),
@@ -905,7 +861,6 @@ mod alloc_transcode {
         /// Pulls the next frame, preserving any fallible inner body error as [`crate::codec::CodecBodyError<B::Error>`].
         pub fn next_frame_fallible(&mut self) -> TranscodeFrameRes<B>
         where
-            B::Data: AsRef<[u8]>,
             C: StreamCodec,
         {
             match &mut self.inner {
@@ -962,13 +917,7 @@ mod alloc_transcode {
             Ok(Self::with_codec(inner, transcoder))
         }
     }
-    impl<B, C, const OUT: usize> Body for TranscodeBody<B, C, OUT>
-    where
-        B: Body,
-        B::Data: AsRef<[u8]>,
-        B::Error: crate::codec::CodecBodyErrorMap,
-        C: StreamCodec,
-    {
+    impl<B: Body<Error: crate::codec::CodecBodyErrorMap>, C: StreamCodec, const OUT: usize> Body for TranscodeBody<B, C, OUT> {
         type Data = TranscodeData<B::Data>;
         type Trailers = B::Trailers;
         type Error = <B::Error as crate::codec::CodecBodyErrorMap>::Error;

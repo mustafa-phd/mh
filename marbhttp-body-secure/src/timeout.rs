@@ -304,19 +304,7 @@ impl<B, C> TimeoutBody<B, C> {
     }
     impl_timeout_accessors!(B, inner, inner_mut, "body");
 }
-#[cfg(feature = "std")]
-impl<B> TimeoutBody<B, StdMonotonicClock> {
-    /// Wraps `inner` with a [`BodyTimeoutGuard`] driven by [`StdMonotonicClock`].
-    pub fn with_std_clock(inner: B, config: BodyTimeoutConfig) -> Self {
-        Self::new(inner, config, StdMonotonicClock::new())
-    }
-}
-impl<B, C> Body for TimeoutBody<B, C>
-where
-    B: Body,
-    B::Data: AsRef<[u8]>,
-    C: BodyClock,
-{
+impl<B: Body<Data: AsRef<[u8]>>, C: BodyClock> Body for TimeoutBody<B, C> {
     type Data = B::Data;
     type Trailers = B::Trailers;
     type Error = TimeoutBodyError<B::Error>;
@@ -338,46 +326,53 @@ where
         self.inner.size_hint()
     }
 }
-/// Streaming [`std::io::Read`] adapter enforcing [`BodyTimeoutConfig`] directly on `Read::read` without per-chunk allocation or [`Body`] round-tripping.
-///
-/// Timeout and throughput violations are mapped to [`std::io::ErrorKind::TimedOut`] carrying the underlying [`BodyTimeoutError`] payload for structured inspection via [`std::io::Error::get_ref`].
 #[cfg(feature = "std")]
-#[derive(Clone, Debug)]
-pub struct TimeoutReader<R, C = StdMonotonicClock> {
-    inner: R,
-    guard: BodyTimeoutGuard,
-    clock: C,
-}
-#[cfg(feature = "std")]
-impl<R> TimeoutReader<R, StdMonotonicClock> {
-    /// Wraps `inner` with a [`BodyTimeoutGuard`] driven by [`StdMonotonicClock`].
-    pub fn new(inner: R, config: BodyTimeoutConfig) -> Self {
-        Self::with_clock(inner, config, StdMonotonicClock::new())
+mod std_timeout {
+    use super::*;
+    impl<B> TimeoutBody<B, StdMonotonicClock> {
+        /// Wraps `inner` with a [`BodyTimeoutGuard`] driven by [`StdMonotonicClock`].
+        pub fn with_std_clock(inner: B, config: BodyTimeoutConfig) -> Self {
+            Self::new(inner, config, StdMonotonicClock::new())
+        }
+    }
+    /// Streaming [`std::io::Read`] adapter enforcing [`BodyTimeoutConfig`] directly on `Read::read` without per-chunk allocation or [`Body`] round-tripping.
+    ///
+    /// Timeout and throughput violations are mapped to [`std::io::ErrorKind::TimedOut`] carrying the underlying [`BodyTimeoutError`] payload for structured inspection via [`std::io::Error::get_ref`].
+    #[derive(Clone, Debug)]
+    pub struct TimeoutReader<R, C = StdMonotonicClock> {
+        inner: R,
+        guard: BodyTimeoutGuard,
+        clock: C,
+    }
+    impl<R> TimeoutReader<R, StdMonotonicClock> {
+        /// Wraps `inner` with a [`BodyTimeoutGuard`] driven by [`StdMonotonicClock`].
+        pub fn new(inner: R, config: BodyTimeoutConfig) -> Self {
+            Self::with_clock(inner, config, StdMonotonicClock::new())
+        }
+    }
+    impl<R, C> TimeoutReader<R, C> {
+        /// Wraps `inner` with a [`BodyTimeoutGuard`] driven by an injectable `clock`.
+        pub const fn with_clock(inner: R, config: BodyTimeoutConfig, clock: C) -> Self {
+            Self { inner, guard: BodyTimeoutGuard::new(config), clock }
+        }
+        impl_timeout_accessors!(R, get_ref, get_mut, "reader");
+    }
+    #[cold]
+    #[inline(never)]
+    fn timeout_to_io(err: BodyTimeoutError) -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::TimedOut, err)
+    }
+    impl<R: std::io::Read, C: BodyClock> std::io::Read for TimeoutReader<R, C> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.guard.run_guarded(&self.clock, || self.inner.read(buf), |&n| n, timeout_to_io)
+        }
+        fn read_vectored(&mut self, bufs: &mut [std::io::IoSliceMut<'_>]) -> std::io::Result<usize> {
+            self.guard.run_guarded(&self.clock, || self.inner.read_vectored(bufs), |&n| n, timeout_to_io)
+        }
     }
 }
 #[cfg(feature = "std")]
-impl<R, C> TimeoutReader<R, C> {
-    /// Wraps `inner` with a [`BodyTimeoutGuard`] driven by an injectable `clock`.
-    pub const fn with_clock(inner: R, config: BodyTimeoutConfig, clock: C) -> Self {
-        Self { inner, guard: BodyTimeoutGuard::new(config), clock }
-    }
-    impl_timeout_accessors!(R, get_ref, get_mut, "reader");
-}
-#[cfg(feature = "std")]
-#[cold]
-#[inline(never)]
-fn timeout_to_io(err: BodyTimeoutError) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::TimedOut, err)
-}
-#[cfg(feature = "std")]
-impl<R: std::io::Read, C: BodyClock> std::io::Read for TimeoutReader<R, C> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.guard.run_guarded(&self.clock, || self.inner.read(buf), |&n| n, timeout_to_io)
-    }
-    fn read_vectored(&mut self, bufs: &mut [std::io::IoSliceMut<'_>]) -> std::io::Result<usize> {
-        self.guard.run_guarded(&self.clock, || self.inner.read_vectored(bufs), |&n| n, timeout_to_io)
-    }
-}
+pub use std_timeout::TimeoutReader;
 /// Combined [`SecureBodyConfig`] and [`BodyTimeoutConfig`] pairing structural body limits with slow-body timeout enforcement.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

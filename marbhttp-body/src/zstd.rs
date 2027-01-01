@@ -124,8 +124,8 @@ impl XxHash64 {
     #[inline(always)]
     fn fold_stripes(v: &mut [u64; 4], stripes: &[[u8; 32]]) {
         let [mut v0, mut v1, mut v2, mut v3] = *v;
-        let (pairs, tail) = stripes.as_chunks::<2>();
-        for [a, b] in pairs {
+        let (quads, rem) = stripes.as_chunks::<4>();
+        for [a, b, c, d] in quads {
             v0 = xxh64_round(v0, le_u64(a, 0));
             v1 = xxh64_round(v1, le_u64(a, 8));
             v2 = xxh64_round(v2, le_u64(a, 16));
@@ -134,8 +134,16 @@ impl XxHash64 {
             v1 = xxh64_round(v1, le_u64(b, 8));
             v2 = xxh64_round(v2, le_u64(b, 16));
             v3 = xxh64_round(v3, le_u64(b, 24));
+            v0 = xxh64_round(v0, le_u64(c, 0));
+            v1 = xxh64_round(v1, le_u64(c, 8));
+            v2 = xxh64_round(v2, le_u64(c, 16));
+            v3 = xxh64_round(v3, le_u64(c, 24));
+            v0 = xxh64_round(v0, le_u64(d, 0));
+            v1 = xxh64_round(v1, le_u64(d, 8));
+            v2 = xxh64_round(v2, le_u64(d, 16));
+            v3 = xxh64_round(v3, le_u64(d, 24));
         }
-        for s in tail {
+        for s in rem {
             v0 = xxh64_round(v0, le_u64(s, 0));
             v1 = xxh64_round(v1, le_u64(s, 8));
             v2 = xxh64_round(v2, le_u64(s, 16));
@@ -791,15 +799,21 @@ impl HuffTable {
         let mut i = 0usize;
         let len = out.len();
         while i + 4 <= len {
-            reader.refill(stream);
             if reader.bits_in_buf < 44 {
-                break;
+                reader.refill(stream);
+                if reader.bits_in_buf < 44 {
+                    break;
+                }
             }
-            for slot in &mut out[i..i + 4] {
-                let e = entries[reader.peek_padded(max_bits)];
-                reader.consume_fast(e.num_bits);
-                *slot = e.symbol;
-            }
+            let e0 = entries[reader.peek_padded(max_bits)];
+            reader.consume_fast(e0.num_bits);
+            let e1 = entries[reader.peek_padded(max_bits)];
+            reader.consume_fast(e1.num_bits);
+            let e2 = entries[reader.peek_padded(max_bits)];
+            reader.consume_fast(e2.num_bits);
+            let e3 = entries[reader.peek_padded(max_bits)];
+            reader.consume_fast(e3.num_bits);
+            out[i..i + 4].copy_from_slice(&[e0.symbol, e1.symbol, e2.symbol, e3.symbol]);
             i += 4;
         }
         while i < len {
@@ -906,7 +920,9 @@ impl HuffTable {
         let outs = [o1, o2, o3, o4];
         for j in 0..4 {
             for slot in &mut outs[j][i..] {
-                readers[j].refill(rem_streams[j]);
+                if readers[j].bits_in_buf < max_bits {
+                    readers[j].refill(rem_streams[j]);
+                }
                 let e = table[readers[j].peek_padded(max_bits) & table_mask];
                 readers[j].consume(e.num_bits)?;
                 *slot = e.symbol;
@@ -971,7 +987,7 @@ struct ZstdDecoderDictInner {
     tables: Option<DictEntropyTables>,
     content: Vec<u8>,
 }
-fn parse_fse_table_with_raw(dst_buf: &mut Vec<SeqFseEntry>, data: &[u8], max_symbol: usize, max_log: u8, kind: SeqKind) -> Result<(u8, usize, usize, Vec<FseEntry>), CE> {
+fn parse_fse_table_core(dst_buf: &mut Vec<SeqFseEntry>, data: &[u8], max_symbol: usize, max_log: u8, kind: SeqKind, raw_out: Option<&mut Vec<FseEntry>>) -> Result<(u8, usize, usize), CE> {
     let mut probs = [0i16; 64];
     let (accuracy_log, sym_count, bytes_read) = read_fse_header(data, max_symbol, max_log, &mut probs)?;
     let table_size = 1usize << accuracy_log;
@@ -984,22 +1000,18 @@ fn parse_fse_table_with_raw(dst_buf: &mut Vec<SeqFseEntry>, data: &[u8], max_sym
     for (dst, &src) in dst_buf[..table_size].iter_mut().zip(&raw[..table_size]) {
         *dst = kind.bake(src.symbol, src.num_bits, src.baseline);
     }
-    Ok((accuracy_log, table_size, bytes_read, raw[..table_size].to_vec()))
-}
-fn parse_fse_table_into(dst_buf: &mut Vec<SeqFseEntry>, data: &[u8], max_symbol: usize, max_log: u8, kind: SeqKind) -> Result<(u8, usize, usize), CE> {
-    let mut probs = [0i16; 64];
-    let (accuracy_log, sym_count, bytes_read) = read_fse_header(data, max_symbol, max_log, &mut probs)?;
-    let table_size = 1usize << accuracy_log;
-    let mut raw = [EMPTY_FSE_ENTRY; 512];
-    bail_if!(table_size > raw.len(), CE::InvalidData);
-    build_fse_into(&mut raw[..table_size], accuracy_log, &probs[..sym_count])?;
-    if dst_buf.len() < table_size {
-        dst_buf.resize(table_size, EMPTY_SEQ_FSE_ENTRY);
-    }
-    for (dst, &src) in dst_buf[..table_size].iter_mut().zip(&raw[..table_size]) {
-        *dst = kind.bake(src.symbol, src.num_bits, src.baseline);
+    if let Some(out) = raw_out {
+        out.extend_from_slice(&raw[..table_size]);
     }
     Ok((accuracy_log, table_size, bytes_read))
+}
+fn parse_fse_table_with_raw(dst_buf: &mut Vec<SeqFseEntry>, data: &[u8], max_symbol: usize, max_log: u8, kind: SeqKind) -> Result<(u8, usize, usize, Vec<FseEntry>), CE> {
+    let mut raw = Vec::new();
+    let (log, sz, n) = parse_fse_table_core(dst_buf, data, max_symbol, max_log, kind, Some(&mut raw))?;
+    Ok((log, sz, n, raw))
+}
+fn parse_fse_table_into(dst_buf: &mut Vec<SeqFseEntry>, data: &[u8], max_symbol: usize, max_log: u8, kind: SeqKind) -> Result<(u8, usize, usize), CE> {
+    parse_fse_table_core(dst_buf, data, max_symbol, max_log, kind, None)
 }
 type ParsedDictCore<'a, T> = (u32, T, [usize; 3], &'a [u8]);
 fn parse_formatted_dict_core<'a, T>(
@@ -1481,9 +1493,10 @@ impl ZstdInner {
         let ring_total_base = self.ring.total_written;
         let mut rep = self.rep_offsets;
         let res = (|| -> Result<bool, CE> {
-            let dict_content: &[u8] = self.dict.as_ref().map_or(&[], ZstdDecoderDictionary::content);
-            let direct_intra_only = ring_total_base == 0 && dict_content.is_empty();
-            let hist_base = ring_total_base.saturating_add(dict_content.len() as u64);
+            let dict_content: &[u8] = if !RECORD_OUTPUT { &[] } else { self.dict.as_ref().map_or(&[], ZstdDecoderDictionary::content) };
+            let direct_intra_only = !RECORD_OUTPUT || (ring_total_base == 0 && dict_content.is_empty());
+            let frame_out_start = if !RECORD_OUTPUT { 0 } else { frame_out_start };
+            let hist_base = if !RECORD_OUTPUT { 0 } else { ring_total_base.saturating_add(dict_content.len() as u64) };
             let (ll_entries, of_entries, ml_entries) = if exec.seq_remaining > 0 {
                 let (ll_t, _) = self.active_ll_table()?;
                 let (of_t, _) = self.active_of_table()?;
@@ -1559,7 +1572,16 @@ impl ZstdInner {
                         reader.refill(seq_data);
                     }
                     let (of_extra, ml_extra, ll_extra) = if reader.bits_in_buf >= total_bits {
-                        (u64::from(reader.read_bits_unchecked_avail(of_code)), reader.read_bits_unchecked_avail(ml_nbits), reader.read_bits_unchecked_avail(ll_nbits))
+                        let extras = (u64::from(reader.read_bits_unchecked_avail(of_code)), reader.read_bits_unchecked_avail(ml_nbits), reader.read_bits_unchecked_avail(ll_nbits));
+                        seq_remaining -= 1;
+                        if seq_remaining > 0 {
+                            ll_state = usize::from(ll_entry.baseline) + reader.read_bits_unchecked_avail(ll_entry.num_bits) as usize;
+                            ml_state = usize::from(ml_entry.baseline) + reader.read_bits_unchecked_avail(ml_entry.num_bits) as usize;
+                            of_state = usize::from(of_entry.baseline) + reader.read_bits_unchecked_avail(of_entry.num_bits) as usize;
+                        } else {
+                            bail_if!(reader.bits_remaining() != 0, CE::InvalidData);
+                        }
+                        extras
                     } else {
                         let of_e = u64::from(reader.read_bits(seq_data, of_code)?);
                         let ml_ll = ml_nbits + ll_nbits;
@@ -1567,20 +1589,21 @@ impl ZstdInner {
                             reader.refill(seq_data);
                             bail_if!(reader.bits_in_buf < ml_ll, CE::InvalidData);
                         }
-                        (of_e, reader.read_bits_unchecked_avail(ml_nbits), reader.read_bits_unchecked_avail(ll_nbits))
-                    };
-                    seq_remaining -= 1;
-                    if seq_remaining > 0 {
-                        if reader.bits_in_buf < state_bits {
-                            reader.refill(seq_data);
-                            bail_if!(reader.bits_in_buf < state_bits, CE::InvalidData);
+                        let extras = (of_e, reader.read_bits_unchecked_avail(ml_nbits), reader.read_bits_unchecked_avail(ll_nbits));
+                        seq_remaining -= 1;
+                        if seq_remaining > 0 {
+                            if reader.bits_in_buf < state_bits {
+                                reader.refill(seq_data);
+                                bail_if!(reader.bits_in_buf < state_bits, CE::InvalidData);
+                            }
+                            ll_state = usize::from(ll_entry.baseline) + reader.read_bits_unchecked_avail(ll_entry.num_bits) as usize;
+                            ml_state = usize::from(ml_entry.baseline) + reader.read_bits_unchecked_avail(ml_entry.num_bits) as usize;
+                            of_state = usize::from(of_entry.baseline) + reader.read_bits_unchecked_avail(of_entry.num_bits) as usize;
+                        } else {
+                            bail_if!(reader.bits_remaining() != 0, CE::InvalidData);
                         }
-                        ll_state = usize::from(ll_entry.baseline) + reader.read_bits_unchecked_avail(ll_entry.num_bits) as usize;
-                        ml_state = usize::from(ml_entry.baseline) + reader.read_bits_unchecked_avail(ml_entry.num_bits) as usize;
-                        of_state = usize::from(of_entry.baseline) + reader.read_bits_unchecked_avail(of_entry.num_bits) as usize;
-                    } else {
-                        bail_if!(reader.bits_remaining() != 0, CE::InvalidData);
-                    }
+                        extras
+                    };
                     let offset_val = u64::from(of_entry.base) + of_extra;
                     let ml = (ml_entry.base + ml_extra) as usize;
                     let ll = (ll_entry.base + ll_extra) as usize;
@@ -1618,11 +1641,31 @@ impl ZstdInner {
                     bail_if!(actual_offset == 0 || (actual_offset as u64) > hist_after_lit, CE::InvalidData);
                     if seq_total <= out_len - op {
                         if ll > 0 {
-                            emit_lits(output, &mut op, &mut lit_pos, ll);
+                            if let Some(src) = lit_slice
+                                && ll <= 16
+                                && op + 16 <= out_len
+                                && lit_pos + 16 <= src.len()
+                            {
+                                if ll <= 8 {
+                                    output[op..op + 8].copy_from_slice(&src[lit_pos..lit_pos + 8]);
+                                } else {
+                                    output[op..op + 16].copy_from_slice(&src[lit_pos..lit_pos + 16]);
+                                }
+                                lit_pos += ll;
+                                op += ll;
+                            } else {
+                                emit_lits(output, &mut op, &mut lit_pos, ll);
+                            }
                         }
                         if ml > 0 {
                             if direct_intra_only {
-                                super::copy_match_in_output(output, op, actual_offset, ml);
+                                if ml <= 8 && actual_offset >= 8 && op + 8 <= out_len {
+                                    output.copy_within(op - actual_offset..op - actual_offset + 8, op);
+                                } else if ml <= 16 && actual_offset >= 16 && op + 16 <= out_len {
+                                    output.copy_within(op - actual_offset..op - actual_offset + 16, op);
+                                } else {
+                                    super::copy_match_in_output(output, op, actual_offset, ml);
+                                }
                             } else {
                                 Self::copy_match_fast(ring, dict_content, frame_out_start, op, actual_offset, ml, output);
                             }

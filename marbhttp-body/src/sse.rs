@@ -980,601 +980,579 @@ impl<P: SseEncodePolicy> SseStreamEncoder for SseEncoder<P> {
     }
 }
 #[cfg(feature = "alloc")]
-#[doc = "Owned WHATWG §9.2 Server-Sent Event assembled by [`SseEventDecoder`]."]
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub struct OwnedSseEvent {
-    #[doc = "Event type bytes (defaults to `b\"message\"` per WHATWG §9.2)."]
-    pub event: alloc::vec::Vec<u8>,
-    #[doc = "Joined `data:` payload bytes (multi-line `data:` fields joined with `\\n`)."]
-    pub data: alloc::vec::Vec<u8>,
-    #[doc = "Persistent `Last-Event-ID` value active at dispatch time."]
-    pub last_event_id: alloc::vec::Vec<u8>,
-    #[doc = "Optional `retry:` reconnection delay (milliseconds) observed on this event."]
-    pub retry: Option<u64>,
-}
-#[cfg(feature = "alloc")]
-impl OwnedSseEvent {
-    #[doc = "Returns the event type as UTF-8."]
-    pub fn event_str(&self) -> Result<&str, core::str::Utf8Error> {
-        core::str::from_utf8(&self.event)
+mod alloc_sse {
+    use super::*;
+    use alloc::vec::Vec;
+    #[doc = "Owned WHATWG §9.2 Server-Sent Event assembled by [`SseEventDecoder`]."]
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+    pub struct OwnedSseEvent {
+        #[doc = "Event type bytes (defaults to `b\"message\"` per WHATWG §9.2)."]
+        pub event: Vec<u8>,
+        #[doc = "Joined `data:` payload bytes (multi-line `data:` fields joined with `\\n`)."]
+        pub data: Vec<u8>,
+        #[doc = "Persistent `Last-Event-ID` value active at dispatch time."]
+        pub last_event_id: Vec<u8>,
+        #[doc = "Optional `retry:` reconnection delay (milliseconds) observed on this event."]
+        pub retry: Option<u64>,
     }
-    #[doc = "Returns the joined event data payload as UTF-8."]
-    pub fn data_str(&self) -> Result<&str, core::str::Utf8Error> {
-        core::str::from_utf8(&self.data)
-    }
-    #[doc = "Returns the persistent `Last-Event-ID` as UTF-8."]
-    pub fn last_event_id_str(&self) -> Result<&str, core::str::Utf8Error> {
-        core::str::from_utf8(&self.last_event_id)
-    }
-    #[doc = "Borrows this owned event as an [`SseEvent`] for re-encoding."]
-    pub fn as_event(&self) -> SseEvent<'_> {
-        let mut ev = SseEvent::new(&self.data);
-        if self.event != b"message" {
-            ev.event = Some(&self.event);
+    impl OwnedSseEvent {
+        #[doc = "Returns the event type as UTF-8."]
+        pub fn event_str(&self) -> Result<&str, core::str::Utf8Error> {
+            core::str::from_utf8(&self.event)
         }
-        if !self.last_event_id.is_empty() {
-            ev.id = Some(&self.last_event_id);
+        #[doc = "Returns the joined event data payload as UTF-8."]
+        pub fn data_str(&self) -> Result<&str, core::str::Utf8Error> {
+            core::str::from_utf8(&self.data)
         }
-        ev.retry = self.retry;
-        ev
-    }
-}
-#[cfg(feature = "alloc")]
-doc_struct_enum!(#[doc = "One pull step from [`SseEventDecoder::step`]."] #[must_use] #[derive(Clone, Debug, PartialEq, Eq, Hash)] pub enum SseEventStep {
-    Event => "A complete WHATWG §9.2 event was dispatched." {
-        event: OwnedSseEvent => "Assembled event with joined data, event type, and persistent `Last-Event-ID`.",
-        consumed: usize => "Number of input wire bytes to advance before the next `step()` call.",
-    }
-    Incomplete => "Need more input bytes; advance caller buffer by `consumed` first." { consumed: usize => "Number of input wire bytes already consumed before stalling.", }
-});
-#[cfg(feature = "alloc")]
-#[doc = "WHATWG §9.2 compliant SSE event assembler and `Last-Event-ID` tracker built on [`SseDecoder`]."]
-#[derive(Clone, Debug)]
-pub struct SseEventDecoder<P = SseConfig> {
-    decoder: SseDecoder<P>,
-    event_type: alloc::vec::Vec<u8>,
-    data: alloc::vec::Vec<u8>,
-    last_event_id: alloc::vec::Vec<u8>,
-    pending_id: alloc::vec::Vec<u8>,
-    retry: Option<u64>,
-    event_retry: Option<u64>,
-    has_data: bool,
-    has_pending_id: bool,
-}
-#[cfg(feature = "alloc")]
-impl<P: SsePolicy> SseEventDecoder<P> {
-    #[doc = "Creates a new WHATWG §9.2 SSE event assembler enforcing `config`."]
-    pub fn new(config: P) -> Self {
-        Self::from_decoder(SseDecoder::new(config))
-    }
-    #[doc = "Wraps an existing [`SseDecoder`] in an event assembler."]
-    pub fn from_decoder(decoder: SseDecoder<P>) -> Self {
-        Self {
-            decoder,
-            event_type: alloc::vec::Vec::new(),
-            data: alloc::vec::Vec::new(),
-            last_event_id: alloc::vec::Vec::new(),
-            pending_id: alloc::vec::Vec::new(),
-            retry: None,
-            event_retry: None,
-            has_data: false,
-            has_pending_id: false,
+        #[doc = "Returns the persistent `Last-Event-ID` as UTF-8."]
+        pub fn last_event_id_str(&self) -> Result<&str, core::str::Utf8Error> {
+            core::str::from_utf8(&self.last_event_id)
         }
-    }
-    #[doc = "Seeds the initial persistent `Last-Event-ID` (rejecting CR, LF, and NUL)."]
-    pub fn with_last_event_id(mut self, id: &[u8]) -> Result<Self, SE> {
-        bail_if!(has_cr_lf_or_nul(id), SE::InvalidField);
-        self.last_event_id.clear();
-        self.last_event_id.extend_from_slice(id);
-        Ok(self)
-    }
-    #[doc = "Resets the underlying decoder and all pending/persistent event state."]
-    pub fn reset(&mut self) {
-        self.decoder.reset();
-        self.event_type.clear();
-        self.data.clear();
-        self.last_event_id.clear();
-        self.pending_id.clear();
-        (self.retry, self.event_retry, self.has_data, self.has_pending_id) = (None, None, false, false);
-    }
-    #[doc = "Returns a copy of the effective [`SseConfig`]."]
-    pub fn config(&self) -> SseConfig {
-        self.decoder.config()
-    }
-    #[doc = "Returns a copy of the decoder's full policy configuration."]
-    pub const fn policy(&self) -> P {
-        self.decoder.policy()
-    }
-    #[doc = "Returns a copy of the decoder's full policy configuration (compatibility alias for [`Self::policy`])."]
-    pub const fn secure_config(&self) -> P {
-        self.decoder.secure_config()
-    }
-    #[doc = "Returns cumulative wire bytes consumed so far."]
-    pub const fn total_bytes(&self) -> u64 {
-        self.decoder.total_bytes()
-    }
-    #[doc = "Returns the current persistent `Last-Event-ID` bytes."]
-    pub fn last_event_id(&self) -> &[u8] {
-        &self.last_event_id
-    }
-    #[doc = "Returns the most recent valid `retry:` reconnection delay in milliseconds, if any."]
-    pub const fn retry(&self) -> Option<u64> {
-        self.retry
-    }
-    #[doc = "Returns a shared reference to the underlying [`SseDecoder`]."]
-    pub const fn decoder(&self) -> &SseDecoder<P> {
-        &self.decoder
-    }
-    #[doc = "Returns a mutable reference to the underlying [`SseDecoder`]."]
-    pub const fn decoder_mut(&mut self) -> &mut SseDecoder<P> {
-        &mut self.decoder
-    }
-    #[doc = "Checks end-of-stream state on EOF (per WHATWG §9.2, any incomplete pending event without a blank line is discarded)."]
-    pub fn finish_eof(&mut self) -> Result<(), SE> {
-        self.event_type.clear();
-        self.data.clear();
-        self.pending_id.clear();
-        (self.event_retry, self.has_data, self.has_pending_id) = (None, false, false);
-        self.decoder.finish_eof()
-    }
-    fn step_until_dispatch(&mut self, buf: &[u8]) -> Result<(bool, usize), SE> {
-        let Some(mut pos) = self.decoder.prepare_start(buf)? else {
-            return Ok((false, 0));
-        };
-        loop {
-            match self.decoder.step_lines(buf, pos)? {
-                SS::Data { data, consumed } => {
-                    if self.has_data {
-                        self.data.reserve(1 + data.len());
-                        self.data.push(b'\n');
-                    }
-                    self.data.extend_from_slice(data);
-                    self.has_data = true;
-                    pos = consumed;
-                }
-                SS::EventType { event, consumed } => {
-                    self.event_type.clear();
-                    self.event_type.extend_from_slice(event);
-                    pos = consumed;
-                }
-                SS::Id { id, consumed } => {
-                    self.pending_id.clear();
-                    self.pending_id.extend_from_slice(id);
-                    self.has_pending_id = true;
-                    pos = consumed;
-                }
-                SS::Retry { millis, consumed } => {
-                    (self.retry, self.event_retry) = (Some(millis), Some(millis));
-                    pos = consumed;
-                }
-                SS::Comment { consumed, .. } => pos = consumed,
-                SS::Dispatch { consumed } => {
-                    pos = consumed;
-                    if self.has_pending_id {
-                        core::mem::swap(&mut self.last_event_id, &mut self.pending_id);
-                        self.pending_id.clear();
-                        self.has_pending_id = false;
-                    }
-                    if !self.has_data {
-                        self.event_type.clear();
-                        self.event_retry = None;
-                        continue;
-                    }
-                    self.has_data = false;
-                    return Ok((true, pos));
-                }
-                SS::Incomplete { consumed } => return Ok((false, consumed)),
+        #[doc = "Borrows this owned event as an [`SseEvent`] for re-encoding."]
+        pub fn as_event(&self) -> SseEvent<'_> {
+            let mut ev = SseEvent::new(&self.data);
+            if self.event != b"message" {
+                ev.event = Some(&self.event);
             }
+            if !self.last_event_id.is_empty() {
+                ev.id = Some(&self.last_event_id);
+            }
+            ev.retry = self.retry;
+            ev
         }
     }
-    /// Advances decoding on `buf`, reusing `out`'s existing buffers on dispatch (avoiding allocations for default `message` types and unchanged `Last-Event-ID`).
-    /// Returns `Ok((true, consumed))` when an event was written into `out`, or `Ok((false, consumed))` when more input is needed.
-    pub fn step_into(&mut self, buf: &[u8], out: &mut OwnedSseEvent) -> Result<(bool, usize), SE> {
-        let (dispatched, consumed) = self.step_until_dispatch(buf)?;
-        if !dispatched {
-            return Ok((false, consumed));
+    doc_struct_enum!(#[doc = "One pull step from [`SseEventDecoder::step`]."] #[must_use] #[derive(Clone, Debug, PartialEq, Eq, Hash)] pub enum SseEventStep {
+        Event => "A complete WHATWG §9.2 event was dispatched." {
+            event: OwnedSseEvent => "Assembled event with joined data, event type, and persistent `Last-Event-ID`.",
+            consumed: usize => "Number of input wire bytes to advance before the next `step()` call.",
         }
-        if self.event_type.is_empty() {
-            if out.event.as_slice() != b"message" {
-                out.event.clear();
-                out.event.extend_from_slice(b"message");
-            }
-        } else {
-            core::mem::swap(&mut out.event, &mut self.event_type);
+        Incomplete => "Need more input bytes; advance caller buffer by `consumed` first." { consumed: usize => "Number of input wire bytes already consumed before stalling.", }
+    });
+    #[doc = "WHATWG §9.2 compliant SSE event assembler and `Last-Event-ID` tracker built on [`SseDecoder`]."]
+    #[derive(Clone, Debug)]
+    pub struct SseEventDecoder<P = SseConfig> {
+        decoder: SseDecoder<P>,
+        event_type: Vec<u8>,
+        data: Vec<u8>,
+        last_event_id: Vec<u8>,
+        pending_id: Vec<u8>,
+        retry: Option<u64>,
+        event_retry: Option<u64>,
+        has_data: bool,
+        has_pending_id: bool,
+    }
+    impl<P: SsePolicy> SseEventDecoder<P> {
+        #[doc = "Creates a new WHATWG §9.2 SSE event assembler enforcing `config`."]
+        pub fn new(config: P) -> Self {
+            Self::from_decoder(SseDecoder::new(config))
+        }
+        #[doc = "Wraps an existing [`SseDecoder`] in an event assembler."]
+        pub fn from_decoder(decoder: SseDecoder<P>) -> Self {
+            Self { decoder, event_type: Vec::new(), data: Vec::new(), last_event_id: Vec::new(), pending_id: Vec::new(), retry: None, event_retry: None, has_data: false, has_pending_id: false }
+        }
+        #[doc = "Seeds the initial persistent `Last-Event-ID` (rejecting CR, LF, and NUL)."]
+        pub fn with_last_event_id(mut self, id: &[u8]) -> Result<Self, SE> {
+            bail_if!(has_cr_lf_or_nul(id), SE::InvalidField);
+            self.last_event_id.clear();
+            self.last_event_id.extend_from_slice(id);
+            Ok(self)
+        }
+        #[doc = "Resets the underlying decoder and all pending/persistent event state."]
+        pub fn reset(&mut self) {
+            self.decoder.reset();
             self.event_type.clear();
+            self.data.clear();
+            self.last_event_id.clear();
+            self.pending_id.clear();
+            (self.retry, self.event_retry, self.has_data, self.has_pending_id) = (None, None, false, false);
         }
-        core::mem::swap(&mut out.data, &mut self.data);
-        self.data.clear();
-        if out.last_event_id != self.last_event_id {
-            out.last_event_id.clear();
-            out.last_event_id.extend_from_slice(&self.last_event_id);
+        #[doc = "Returns a copy of the effective [`SseConfig`]."]
+        pub fn config(&self) -> SseConfig {
+            self.decoder.config()
         }
-        out.retry = self.event_retry.take();
-        Ok((true, consumed))
-    }
-    #[doc = "Advances decoding on `buf`, suppressing keep-alive/comment-only blank lines and returning the next complete [`OwnedSseEvent`] or [`SseEventStep::Incomplete`]."]
-    pub fn step(&mut self, buf: &[u8]) -> Result<SseEventStep, SE> {
-        let (dispatched, consumed) = self.step_until_dispatch(buf)?;
-        if !dispatched {
-            return Ok(SseEventStep::Incomplete { consumed });
+        #[doc = "Returns a copy of the decoder's full policy configuration."]
+        pub const fn policy(&self) -> P {
+            self.decoder.policy()
         }
-        let event = OwnedSseEvent {
-            event: if self.event_type.is_empty() { b"message".to_vec() } else { core::mem::take(&mut self.event_type) },
-            data: core::mem::take(&mut self.data),
-            last_event_id: self.last_event_id.clone(),
-            retry: self.event_retry.take(),
-        };
-        Ok(SseEventStep::Event { event, consumed })
-    }
-}
-#[cfg(feature = "alloc")]
-#[doc = "Streaming SSE event decoder interface shared by [`SseEventDecoder`] and hardened wrappers (such as `SecureSseEventDecoder`)."]
-pub trait SseStreamDecoder {
-    #[doc = "Advances SSE event assembly on `buf`, returning the next complete event or [`SseEventStep::Incomplete`]."]
-    fn step(&mut self, buf: &[u8]) -> Result<SseEventStep, SE>;
-    #[doc = "Advances SSE event assembly on `buf`, writing any dispatched event into `out` while reusing its buffers."]
-    fn step_into(&mut self, buf: &[u8], out: &mut OwnedSseEvent) -> Result<(bool, usize), SE>;
-    #[doc = "Checks end-of-stream state on EOF per WHATWG §9.2."]
-    fn finish_eof(&mut self) -> Result<(), SE>;
-    #[doc = "Returns the current persistent `Last-Event-ID` bytes."]
-    fn last_event_id(&self) -> &[u8];
-    #[doc = "Returns the most recent valid `retry:` reconnection delay in milliseconds, if any."]
-    fn retry(&self) -> Option<u64>;
-    #[doc = "Returns the effective [`SseConfig`] limits."]
-    fn config(&self) -> SseConfig;
-}
-#[cfg(feature = "alloc")]
-impl<P: SsePolicy> SseStreamDecoder for SseEventDecoder<P> {
-    fn step(&mut self, b: &[u8]) -> Result<SseEventStep, SE> {
-        SseEventDecoder::step(self, b)
-    }
-    fn step_into(&mut self, b: &[u8], o: &mut OwnedSseEvent) -> Result<(bool, usize), SE> {
-        SseEventDecoder::step_into(self, b, o)
-    }
-    fn finish_eof(&mut self) -> Result<(), SE> {
-        SseEventDecoder::finish_eof(self)
-    }
-    fn last_event_id(&self) -> &[u8] {
-        SseEventDecoder::last_event_id(self)
-    }
-    fn retry(&self) -> Option<u64> {
-        SseEventDecoder::retry(self)
-    }
-    fn config(&self) -> SseConfig {
-        SseEventDecoder::config(self)
-    }
-}
-define_io_codec_error!(#[doc = "Error returned by [`SseReader`]."] SseReadError, Sse(SE) => "SSE framing or DoS-limit error from the decoder.");
-define_io_codec_error!(#[doc = "Error returned by [`SseWriter`]."] SseWriteError, Sse(SE) => "SSE encoding or policy error from the encoder.");
-#[cfg(feature = "std")]
-#[doc = "Ergonomic streaming Server-Sent Events writer over any [`std::io::Write`] and [`SseStreamEncoder`]."]
-#[derive(Debug)]
-pub struct SseWriter<W, E = SseEncoder> {
-    io: crate::io::BufferedWriterCore<W>,
-    encoder: E,
-}
-#[cfg(feature = "std")]
-impl<W, E> SseWriter<W, E> {
-    crate::io::impl_stream_writer_accessors!("SSE", "SSE encoder");
-}
-#[cfg(feature = "std")]
-macro_rules! delegate_sse_writer {
-    ($($fn:ident ( $($arg:ident : $ty:ty),* ) : $doc:literal;)*) => {
-        $(
-            #[doc = $doc]
-            pub fn $fn(&mut self $(, $arg: $ty)*) -> Result<usize, SseWriteError> {
-                self.io.run_sink(|s| self.encoder.$fn($($arg,)* s))
+        #[doc = "Returns a copy of the decoder's full policy configuration (compatibility alias for [`Self::policy`])."]
+        pub const fn secure_config(&self) -> P {
+            self.decoder.secure_config()
+        }
+        #[doc = "Returns cumulative wire bytes consumed so far."]
+        pub const fn total_bytes(&self) -> u64 {
+            self.decoder.total_bytes()
+        }
+        #[doc = "Returns the current persistent `Last-Event-ID` bytes."]
+        pub fn last_event_id(&self) -> &[u8] {
+            &self.last_event_id
+        }
+        #[doc = "Returns the most recent valid `retry:` reconnection delay in milliseconds, if any."]
+        pub const fn retry(&self) -> Option<u64> {
+            self.retry
+        }
+        #[doc = "Returns a shared reference to the underlying [`SseDecoder`]."]
+        pub const fn decoder(&self) -> &SseDecoder<P> {
+            &self.decoder
+        }
+        #[doc = "Returns a mutable reference to the underlying [`SseDecoder`]."]
+        pub const fn decoder_mut(&mut self) -> &mut SseDecoder<P> {
+            &mut self.decoder
+        }
+        #[doc = "Checks end-of-stream state on EOF (per WHATWG §9.2, any incomplete pending event without a blank line is discarded)."]
+        pub fn finish_eof(&mut self) -> Result<(), SE> {
+            self.event_type.clear();
+            self.data.clear();
+            self.pending_id.clear();
+            (self.event_retry, self.has_data, self.has_pending_id) = (None, false, false);
+            self.decoder.finish_eof()
+        }
+        fn step_until_dispatch(&mut self, buf: &[u8]) -> Result<(bool, usize), SE> {
+            let Some(mut pos) = self.decoder.prepare_start(buf)? else {
+                return Ok((false, 0));
+            };
+            loop {
+                match self.decoder.step_lines(buf, pos)? {
+                    SS::Data { data, consumed } => {
+                        if self.has_data {
+                            self.data.reserve(1 + data.len());
+                            self.data.push(b'\n');
+                        }
+                        self.data.extend_from_slice(data);
+                        self.has_data = true;
+                        pos = consumed;
+                    }
+                    SS::EventType { event, consumed } => {
+                        self.event_type.clear();
+                        self.event_type.extend_from_slice(event);
+                        pos = consumed;
+                    }
+                    SS::Id { id, consumed } => {
+                        self.pending_id.clear();
+                        self.pending_id.extend_from_slice(id);
+                        self.has_pending_id = true;
+                        pos = consumed;
+                    }
+                    SS::Retry { millis, consumed } => {
+                        (self.retry, self.event_retry) = (Some(millis), Some(millis));
+                        pos = consumed;
+                    }
+                    SS::Comment { consumed, .. } => pos = consumed,
+                    SS::Dispatch { consumed } => {
+                        pos = consumed;
+                        if self.has_pending_id {
+                            core::mem::swap(&mut self.last_event_id, &mut self.pending_id);
+                            self.pending_id.clear();
+                            self.has_pending_id = false;
+                        }
+                        if !self.has_data {
+                            self.event_type.clear();
+                            self.event_retry = None;
+                            continue;
+                        }
+                        self.has_data = false;
+                        return Ok((true, pos));
+                    }
+                    SS::Incomplete { consumed } => return Ok((false, consumed)),
+                }
             }
-        )*
-    };
-}
-#[cfg(feature = "std")]
-impl<W: std::io::Write, E: SseStreamEncoder> SseWriter<W, E> {
-    fn write_vectored(&mut self, f: impl FnOnce(&mut E, &mut W, &mut alloc::vec::Vec<u8>) -> Result<usize, SseWriteError>) -> Result<usize, SseWriteError> {
-        let (w, scratch) = self.io.parts_mut();
-        f(&mut self.encoder, w, scratch)
-    }
-    #[doc = "Writes a `data:` payload (splitting multi-line input) to the underlying writer using zero-copy vectored [`std::io::IoSlice`] I/O."]
-    pub fn data(&mut self, data: &[u8]) -> Result<usize, SseWriteError> {
-        self.write_vectored(|e, w, s| e.write_data_vectored(data, w, s))
-    }
-    #[doc = "Writes an `event: <type>\\n` line to the underlying writer using zero-copy vectored [`std::io::IoSlice`] I/O."]
-    pub fn event(&mut self, event_type: &[u8]) -> Result<usize, SseWriteError> {
-        self.write_vectored(|e, w, s| e.write_event_vectored(event_type, w, s))
-    }
-    #[doc = "Writes an `id: <id>\\n` line to the underlying writer using zero-copy vectored [`std::io::IoSlice`] I/O."]
-    pub fn id(&mut self, id: &[u8]) -> Result<usize, SseWriteError> {
-        self.write_vectored(|e, w, s| e.write_id_vectored(id, w, s))
-    }
-    #[doc = "Writes a `: <text>\\n` comment line to the underlying writer using zero-copy vectored [`std::io::IoSlice`] I/O."]
-    pub fn comment(&mut self, text: &[u8]) -> Result<usize, SseWriteError> {
-        self.write_vectored(|e, w, s| e.write_comment_vectored(text, w, s))
-    }
-    #[doc = "Atomically encodes and writes a complete structured [`SseEvent`] to the underlying writer using zero-copy vectored [`std::io::IoSlice`] I/O."]
-    pub fn encode_event(&mut self, ev: &SseEvent<'_>) -> Result<usize, SseWriteError> {
-        self.write_vectored(|e, w, s| e.write_encode_event_vectored(ev, w, s))
-    }
-    delegate_sse_writer!(
-        retry(millis: u64) : "Writes a `retry: <millis>\\n` line to the underlying writer.";
-        keep_alive() : "Writes a keep-alive ping comment (`:\\n`) to the underlying writer.";
-        end_event() : "Writes the blank event-dispatch line (`\\n`) to the underlying writer.";
-    );
-    #[doc = "Flushes the underlying writer."]
-    pub fn flush(&mut self) -> Result<(), SseWriteError> {
-        self.io.flush()
-    }
-    #[doc = "Returns total wire bytes written so far."]
-    pub fn wire_written(&self) -> u64 {
-        self.encoder.wire_written()
-    }
-}
-#[cfg(feature = "std")]
-#[doc = "Ergonomic streaming Server-Sent Events reader over any [`std::io::Read`] and [`SseStreamDecoder`]."]
-#[derive(Debug)]
-pub struct SseReader<R, D = SseEventDecoder, const BUF: usize = 4096> {
-    io: crate::io::BufferedReaderCore<R, BUF>,
-    decoder: D,
-    done: bool,
-}
-#[cfg(feature = "std")]
-impl<R, D, const BUF: usize> SseReader<R, D, BUF> {
-    crate::io::impl_stream_reader_accessors!("SSE", D, "SSE decoder", { done: false });
-}
-#[cfg(feature = "std")]
-impl<R, D: SseStreamDecoder, const BUF: usize> SseReader<R, D, BUF> {
-    #[doc = "Returns the current persistent `Last-Event-ID` bytes."]
-    pub fn last_event_id(&self) -> &[u8] {
-        self.decoder.last_event_id()
-    }
-    #[doc = "Returns the most recent valid `retry:` reconnection delay in milliseconds, if any."]
-    pub fn retry(&self) -> Option<u64> {
-        self.decoder.retry()
-    }
-}
-#[cfg(feature = "alloc")]
-fn sse_next_event_into<S: crate::body::PullByteSource, D: SseStreamDecoder, E: From<SE>>(
-    src: &mut S, decoder: &mut D, done: &mut bool, out: &mut OwnedSseEvent, on_src: impl Copy + Fn(S::SourceError) -> E,
-) -> Result<bool, E> {
-    if *done {
-        return Ok(false);
-    }
-    let cap = decoder.config().max_line_bytes.saturating_add(4);
-    loop {
-        src.maybe_reset();
-        let (dispatched, consumed) = decoder.step_into(src.buffered(), out)?;
-        src.advance(consumed, true);
-        if dispatched {
-            return Ok(true);
         }
-        if !src.refill(cap, 0).map_err(|e| e.map_into(on_src, || SE::LineTooLong.into()))? {
-            decoder.finish_eof()?;
-            *done = true;
+        /// Advances decoding on `buf`, reusing `out`'s existing buffers on dispatch (avoiding allocations for default `message` types and unchanged `Last-Event-ID`).
+        /// Returns `Ok((true, consumed))` when an event was written into `out`, or `Ok((false, consumed))` when more input is needed.
+        pub fn step_into(&mut self, buf: &[u8], out: &mut OwnedSseEvent) -> Result<(bool, usize), SE> {
+            let (dispatched, consumed) = self.step_until_dispatch(buf)?;
+            if !dispatched {
+                return Ok((false, consumed));
+            }
+            if self.event_type.is_empty() {
+                if out.event.as_slice() != b"message" {
+                    out.event.clear();
+                    out.event.extend_from_slice(b"message");
+                }
+            } else {
+                core::mem::swap(&mut out.event, &mut self.event_type);
+                self.event_type.clear();
+            }
+            core::mem::swap(&mut out.data, &mut self.data);
+            self.data.clear();
+            if out.last_event_id != self.last_event_id {
+                out.last_event_id.clear();
+                out.last_event_id.extend_from_slice(&self.last_event_id);
+            }
+            out.retry = self.event_retry.take();
+            Ok((true, consumed))
+        }
+        #[doc = "Advances decoding on `buf`, suppressing keep-alive/comment-only blank lines and returning the next complete [`OwnedSseEvent`] or [`SseEventStep::Incomplete`]."]
+        pub fn step(&mut self, buf: &[u8]) -> Result<SseEventStep, SE> {
+            let (dispatched, consumed) = self.step_until_dispatch(buf)?;
+            if !dispatched {
+                return Ok(SseEventStep::Incomplete { consumed });
+            }
+            let event = OwnedSseEvent {
+                event: if self.event_type.is_empty() { b"message".to_vec() } else { core::mem::take(&mut self.event_type) },
+                data: core::mem::take(&mut self.data),
+                last_event_id: self.last_event_id.clone(),
+                retry: self.event_retry.take(),
+            };
+            Ok(SseEventStep::Event { event, consumed })
+        }
+    }
+    #[doc = "Streaming SSE event decoder interface shared by [`SseEventDecoder`] and hardened wrappers (such as `SecureSseEventDecoder`)."]
+    pub trait SseStreamDecoder {
+        #[doc = "Advances SSE event assembly on `buf`, returning the next complete event or [`SseEventStep::Incomplete`]."]
+        fn step(&mut self, buf: &[u8]) -> Result<SseEventStep, SE>;
+        #[doc = "Advances SSE event assembly on `buf`, writing any dispatched event into `out` while reusing its buffers."]
+        fn step_into(&mut self, buf: &[u8], out: &mut OwnedSseEvent) -> Result<(bool, usize), SE>;
+        #[doc = "Checks end-of-stream state on EOF per WHATWG §9.2."]
+        fn finish_eof(&mut self) -> Result<(), SE>;
+        #[doc = "Returns the current persistent `Last-Event-ID` bytes."]
+        fn last_event_id(&self) -> &[u8];
+        #[doc = "Returns the most recent valid `retry:` reconnection delay in milliseconds, if any."]
+        fn retry(&self) -> Option<u64>;
+        #[doc = "Returns the effective [`SseConfig`] limits."]
+        fn config(&self) -> SseConfig;
+    }
+    impl<P: SsePolicy> SseStreamDecoder for SseEventDecoder<P> {
+        fn step(&mut self, b: &[u8]) -> Result<SseEventStep, SE> {
+            SseEventDecoder::step(self, b)
+        }
+        fn step_into(&mut self, b: &[u8], o: &mut OwnedSseEvent) -> Result<(bool, usize), SE> {
+            SseEventDecoder::step_into(self, b, o)
+        }
+        fn finish_eof(&mut self) -> Result<(), SE> {
+            SseEventDecoder::finish_eof(self)
+        }
+        fn last_event_id(&self) -> &[u8] {
+            SseEventDecoder::last_event_id(self)
+        }
+        fn retry(&self) -> Option<u64> {
+            SseEventDecoder::retry(self)
+        }
+        fn config(&self) -> SseConfig {
+            SseEventDecoder::config(self)
+        }
+    }
+    fn sse_next_event_into<S: crate::body::PullByteSource, D: SseStreamDecoder, E: From<SE>>(
+        src: &mut S, decoder: &mut D, done: &mut bool, out: &mut OwnedSseEvent, on_src: impl Copy + Fn(S::SourceError) -> E,
+    ) -> Result<bool, E> {
+        if *done {
             return Ok(false);
         }
-    }
-}
-#[cfg(feature = "alloc")]
-macro_rules! impl_sse_pull_methods {
-    ($err:ty, $src:ident, $on_src:expr) => {
-        #[doc = "Reads and returns the next complete WHATWG §9.2 [`OwnedSseEvent`], or `Ok(None)` on EOF."]
-        pub fn next_event(&mut self) -> Result<Option<OwnedSseEvent>, $err> {
-            let mut event = OwnedSseEvent::default();
-            Ok(self.next_event_into(&mut event)?.then_some(event))
-        }
-        #[doc = "Reads the next complete WHATWG §9.2 event into `out` (reusing its buffers), returning `Ok(true)` if an event was written or `Ok(false)` on EOF."]
-        pub fn next_event_into(&mut self, out: &mut OwnedSseEvent) -> Result<bool, $err> {
-            sse_next_event_into(&mut self.$src, &mut self.decoder, &mut self.done, out, $on_src)
-        }
-    };
-}
-#[cfg(feature = "std")]
-impl<R: std::io::Read, D: SseStreamDecoder, const BUF: usize> SseReader<R, D, BUF> {
-    impl_sse_pull_methods!(SseReadError, io, SseReadError::Io);
-}
-#[cfg(feature = "std")]
-impl<R: std::io::Read, D: SseStreamDecoder, const BUF: usize> core::iter::Iterator for SseReader<R, D, BUF> {
-    type Item = Result<OwnedSseEvent, SseReadError>;
-    fn next(&mut self) -> Option<Self::Item> {
-        self.next_event().transpose()
-    }
-}
-
-#[cfg(feature = "alloc")]
-/// Error returned by [`BodySse`].
-#[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BodySseError<E> {
-    /// Underlying [`crate::Body`] error.
-    Body(E),
-    /// SSE framing or DoS-limit error from the decoder.
-    Sse(SE),
-}
-#[cfg(feature = "alloc")]
-crate::impl_two_variant_error!(BodySseError, Body, Sse(SE));
-
-#[cfg(feature = "alloc")]
-/// `no_std + alloc` streaming Server-Sent Events decoder over any [`crate::Body`] and [`SseStreamDecoder`].
-///
-/// Composes directly with `CodecBody`, `TimeoutBody`, `VerifyDigestBody`, and `RangeBody`.
-pub struct BodySse<B: crate::Body, D = SseEventDecoder> {
-    pull: crate::body::BodyPullBuf<B>,
-    decoder: D,
-    done: bool,
-}
-#[cfg(feature = "alloc")]
-impl<B: crate::Body + core::fmt::Debug, D: core::fmt::Debug> core::fmt::Debug for BodySse<B, D> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("BodySse").field("body", self.pull.body()).field("decoder", &self.decoder).field("has_current", &self.pull.has_current()).field("buf_len", &self.pull.buf_len()).field("done", &self.done).finish()
-    }
-}
-#[cfg(feature = "alloc")]
-impl<B: crate::Body> BodySse<B, SseEventDecoder> {
-    /// Wraps `body` with a new [`SseEventDecoder`] configured by `config`.
-    pub fn with_config(body: B, config: SseConfig) -> Self {
-        Self::new(body, SseEventDecoder::new(config))
-    }
-}
-#[cfg(feature = "alloc")]
-impl<B: crate::Body, D> BodySse<B, D> {
-    /// Wraps `body` and `decoder` into a streaming `Body`-backed SSE event decoder.
-    pub const fn new(body: B, decoder: D) -> Self {
-        Self { pull: crate::body::BodyPullBuf::new(body), decoder, done: false }
-    }
-    /// Returns a shared reference to the underlying [`crate::Body`].
-    pub const fn inner(&self) -> &B {
-        self.pull.body()
-    }
-    /// Returns a mutable reference to the underlying [`crate::Body`].
-    pub const fn inner_mut(&mut self) -> &mut B {
-        self.pull.body_mut()
-    }
-    /// Consumes the reader and returns the underlying [`crate::Body`].
-    pub fn into_inner(self) -> B {
-        self.pull.into_body()
-    }
-    /// Returns a shared reference to the underlying SSE decoder.
-    pub const fn decoder(&self) -> &D {
-        &self.decoder
-    }
-    /// Returns a mutable reference to the underlying SSE decoder.
-    pub const fn decoder_mut(&mut self) -> &mut D {
-        &mut self.decoder
-    }
-}
-#[cfg(feature = "alloc")]
-impl<B: crate::Body, D: SseStreamDecoder> BodySse<B, D> {
-    /// Returns the current persistent `Last-Event-ID` bytes.
-    pub fn last_event_id(&self) -> &[u8] {
-        self.decoder.last_event_id()
-    }
-    /// Returns the most recent valid `retry:` reconnection delay in milliseconds, if any.
-    pub fn retry(&self) -> Option<u64> {
-        self.decoder.retry()
-    }
-    impl_sse_pull_methods!(BodySseError<B::Error>, pull, BodySseError::Body);
-}
-#[cfg(feature = "alloc")]
-impl<B: crate::Body, D: SseStreamDecoder> core::iter::Iterator for BodySse<B, D> {
-    type Item = Result<OwnedSseEvent, BodySseError<B::Error>>;
-    fn next(&mut self) -> Option<Self::Item> {
-        self.next_event().transpose()
-    }
-}
-
-#[cfg(feature = "alloc")]
-/// Item yielded into [`SseBody`] for streaming SSE wire encoding.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SseBodyItem {
-    /// Complete structured SSE event (encoded via [`SseStreamEncoder::encode_event`]).
-    Event(OwnedSseEvent),
-    /// Keep-alive ping comment (`:\n`).
-    KeepAlive,
-    /// Comment line (`: <text>\n`).
-    Comment(alloc::vec::Vec<u8>),
-}
-#[cfg(feature = "alloc")]
-impl SseBodyItem {
-    /// Creates an [`SseBodyItem::Event`] with the given `data` bytes and default `"message"` event type.
-    pub fn data(data: impl Into<alloc::vec::Vec<u8>>) -> Self {
-        Self::Event(OwnedSseEvent { event: alloc::vec::Vec::new(), data: data.into(), last_event_id: alloc::vec::Vec::new(), retry: None })
-    }
-    /// Creates an [`SseBodyItem::Event`] from an [`OwnedSseEvent`].
-    pub const fn event(ev: OwnedSseEvent) -> Self {
-        Self::Event(ev)
-    }
-    /// Creates a keep-alive ping item (`:\n`).
-    pub const fn keep_alive() -> Self {
-        Self::KeepAlive
-    }
-    /// Creates a comment item (`: <text>\n`).
-    pub fn comment(text: impl Into<alloc::vec::Vec<u8>>) -> Self {
-        Self::Comment(text.into())
-    }
-}
-
-#[cfg(feature = "alloc")]
-/// `no_std + alloc` streaming [`crate::Body`] adapter encoding [`SseBodyItem`] values via any [`SseStreamEncoder`].
-///
-/// Composes directly with `CodecBody`, `DigestBody`, `TimeoutBody`, and `VerifyDigestBody`.
-#[derive(Clone, Debug)]
-pub struct SseBody<I, E = SseEncoder> {
-    items: I,
-    encoder: E,
-    latched_err: Option<SE>,
-    done: bool,
-}
-#[cfg(feature = "alloc")]
-impl<I> SseBody<I, SseEncoder> {
-    /// Creates a new [`SseBody`] with a default [`SseEncoder`] over `items`.
-    pub fn from_items(items: I) -> Self {
-        Self::new(items, SseEncoder::new())
-    }
-}
-#[cfg(feature = "alloc")]
-impl<I, E> SseBody<I, E> {
-    /// Creates a new [`SseBody`] wrapping `items` and `encoder`.
-    pub const fn new(items: I, encoder: E) -> Self {
-        Self { items, encoder, latched_err: None, done: false }
-    }
-    /// Returns a shared reference to the underlying SSE encoder.
-    pub const fn encoder(&self) -> &E {
-        &self.encoder
-    }
-    /// Returns a mutable reference to the underlying SSE encoder.
-    pub const fn encoder_mut(&mut self) -> &mut E {
-        &mut self.encoder
-    }
-    /// Returns total wire bytes emitted so far.
-    pub fn wire_written(&self) -> u64
-    where
-        E: SseStreamEncoder,
-    {
-        self.encoder.wire_written()
-    }
-}
-#[cfg(feature = "alloc")]
-impl<I: core::iter::Iterator<Item = SseBodyItem>, E: SseStreamEncoder> crate::Body for SseBody<I, E> {
-    type Data = alloc::vec::Vec<u8>;
-    type Trailers = ();
-    type Error = SE;
-    fn next_frame(&mut self) -> crate::body::NextFrame<Self::Data, Self::Trailers, Self::Error> {
-        if let Some(e) = self.latched_err {
-            return Err(e);
-        }
-        if self.done {
-            return Ok(None);
-        }
-        let Some(item) = self.items.next() else {
-            self.done = true;
-            return Ok(None);
-        };
-        let mut out = alloc::vec::Vec::new();
-        let res = match item {
-            SseBodyItem::Event(ev) => {
-                let s =
-                    SseEvent { event: (!ev.event.is_empty()).then_some(ev.event.as_slice()), id: (!ev.last_event_id.is_empty()).then_some(ev.last_event_id.as_slice()), retry: ev.retry, comment: None, data: &ev.data };
-                self.encoder.encode_event(&s, &mut out)
+        let cap = decoder.config().max_line_bytes.saturating_add(4);
+        loop {
+            src.maybe_reset();
+            let (dispatched, consumed) = decoder.step_into(src.buffered(), out)?;
+            src.advance(consumed, true);
+            if dispatched {
+                return Ok(true);
             }
-            SseBodyItem::KeepAlive => self.encoder.keep_alive(&mut out),
-            SseBodyItem::Comment(c) => self.encoder.comment(&c, &mut out),
+            if !src.refill(cap, 0).map_err(|e| e.map_into(on_src, || SE::LineTooLong.into()))? {
+                decoder.finish_eof()?;
+                *done = true;
+                return Ok(false);
+            }
+        }
+    }
+    macro_rules! impl_sse_pull_methods {
+        ($err:ty, $src:ident, $on_src:expr) => {
+            #[doc = "Reads and returns the next complete WHATWG §9.2 [`OwnedSseEvent`], or `Ok(None)` on EOF."]
+            pub fn next_event(&mut self) -> Result<Option<OwnedSseEvent>, $err> {
+                let mut event = OwnedSseEvent::default();
+                Ok(self.next_event_into(&mut event)?.then_some(event))
+            }
+            #[doc = "Reads the next complete WHATWG §9.2 event into `out` (reusing its buffers), returning `Ok(true)` if an event was written or `Ok(false)` on EOF."]
+            pub fn next_event_into(&mut self, out: &mut OwnedSseEvent) -> Result<bool, $err> {
+                sse_next_event_into(&mut self.$src, &mut self.decoder, &mut self.done, out, $on_src)
+            }
         };
-        match res {
-            Ok(_) => Ok(Some(crate::BodyFrame::Data(out))),
-            Err(e) => {
-                self.latched_err = Some(e);
+    }
+    #[cfg(feature = "std")]
+    pub(super) mod std_sse {
+        use super::*;
+        define_io_codec_error!(#[doc = "Error returned by [`SseReader`]."] SseReadError, Sse(SE) => "SSE framing or DoS-limit error from the decoder.");
+        define_io_codec_error!(#[doc = "Error returned by [`SseWriter`]."] SseWriteError, Sse(SE) => "SSE encoding or policy error from the encoder.");
+        #[doc = "Ergonomic streaming Server-Sent Events writer over any [`std::io::Write`] and [`SseStreamEncoder`]."]
+        #[derive(Debug)]
+        pub struct SseWriter<W, E = SseEncoder> {
+            io: crate::io::BufferedWriterCore<W>,
+            encoder: E,
+        }
+        impl<W, E> SseWriter<W, E> {
+            crate::io::impl_stream_writer_accessors!("SSE", "SSE encoder");
+        }
+        macro_rules! delegate_sse_writer {
+            ($($fn:ident ( $($arg:ident : $ty:ty),* ) : $doc:literal;)*) => {
+                $(
+                    #[doc = $doc]
+                    pub fn $fn(&mut self $(, $arg: $ty)*) -> Result<usize, SseWriteError> {
+                        self.io.run_sink(|s| self.encoder.$fn($($arg,)* s))
+                    }
+                )*
+            };
+        }
+        impl<W: std::io::Write, E: SseStreamEncoder> SseWriter<W, E> {
+            fn write_vectored(&mut self, f: impl FnOnce(&mut E, &mut W, &mut Vec<u8>) -> Result<usize, SseWriteError>) -> Result<usize, SseWriteError> {
+                let (w, scratch) = self.io.parts_mut();
+                f(&mut self.encoder, w, scratch)
+            }
+            #[doc = "Writes a `data:` payload (splitting multi-line input) to the underlying writer using zero-copy vectored [`std::io::IoSlice`] I/O."]
+            pub fn data(&mut self, data: &[u8]) -> Result<usize, SseWriteError> {
+                self.write_vectored(|e, w, s| e.write_data_vectored(data, w, s))
+            }
+            #[doc = "Writes an `event: <type>\\n` line to the underlying writer using zero-copy vectored [`std::io::IoSlice`] I/O."]
+            pub fn event(&mut self, event_type: &[u8]) -> Result<usize, SseWriteError> {
+                self.write_vectored(|e, w, s| e.write_event_vectored(event_type, w, s))
+            }
+            #[doc = "Writes an `id: <id>\\n` line to the underlying writer using zero-copy vectored [`std::io::IoSlice`] I/O."]
+            pub fn id(&mut self, id: &[u8]) -> Result<usize, SseWriteError> {
+                self.write_vectored(|e, w, s| e.write_id_vectored(id, w, s))
+            }
+            #[doc = "Writes a `: <text>\\n` comment line to the underlying writer using zero-copy vectored [`std::io::IoSlice`] I/O."]
+            pub fn comment(&mut self, text: &[u8]) -> Result<usize, SseWriteError> {
+                self.write_vectored(|e, w, s| e.write_comment_vectored(text, w, s))
+            }
+            #[doc = "Atomically encodes and writes a complete structured [`SseEvent`] to the underlying writer using zero-copy vectored [`std::io::IoSlice`] I/O."]
+            pub fn encode_event(&mut self, ev: &SseEvent<'_>) -> Result<usize, SseWriteError> {
+                self.write_vectored(|e, w, s| e.write_encode_event_vectored(ev, w, s))
+            }
+            delegate_sse_writer!(
+                retry(millis: u64) : "Writes a `retry: <millis>\\n` line to the underlying writer.";
+                keep_alive() : "Writes a keep-alive ping comment (`:\\n`) to the underlying writer.";
+                end_event() : "Writes the blank event-dispatch line (`\\n`) to the underlying writer.";
+            );
+            #[doc = "Flushes the underlying writer."]
+            pub fn flush(&mut self) -> Result<(), SseWriteError> {
+                self.io.flush()
+            }
+            #[doc = "Returns total wire bytes written so far."]
+            pub fn wire_written(&self) -> u64 {
+                self.encoder.wire_written()
+            }
+        }
+        #[doc = "Ergonomic streaming Server-Sent Events reader over any [`std::io::Read`] and [`SseStreamDecoder`]."]
+        #[derive(Debug)]
+        pub struct SseReader<R, D = SseEventDecoder, const BUF: usize = 4096> {
+            io: crate::io::BufferedReaderCore<R, BUF>,
+            decoder: D,
+            done: bool,
+        }
+        impl<R, D, const BUF: usize> SseReader<R, D, BUF> {
+            crate::io::impl_stream_reader_accessors!("SSE", D, "SSE decoder", { done: false });
+        }
+        impl<R, D: SseStreamDecoder, const BUF: usize> SseReader<R, D, BUF> {
+            #[doc = "Returns the current persistent `Last-Event-ID` bytes."]
+            pub fn last_event_id(&self) -> &[u8] {
+                self.decoder.last_event_id()
+            }
+            #[doc = "Returns the most recent valid `retry:` reconnection delay in milliseconds, if any."]
+            pub fn retry(&self) -> Option<u64> {
+                self.decoder.retry()
+            }
+        }
+        impl<R: std::io::Read, D: SseStreamDecoder, const BUF: usize> SseReader<R, D, BUF> {
+            impl_sse_pull_methods!(SseReadError, io, SseReadError::Io);
+        }
+        impl<R: std::io::Read, D: SseStreamDecoder, const BUF: usize> core::iter::Iterator for SseReader<R, D, BUF> {
+            type Item = Result<OwnedSseEvent, SseReadError>;
+            fn next(&mut self) -> Option<Self::Item> {
+                self.next_event().transpose()
+            }
+        }
+    }
+    /// Error returned by [`BodySse`].
+    #[non_exhaustive]
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum BodySseError<E> {
+        /// Underlying [`crate::Body`] error.
+        Body(E),
+        /// SSE framing or DoS-limit error from the decoder.
+        Sse(SE),
+    }
+    crate::impl_two_variant_error!(BodySseError, Body, Sse(SE));
+    /// `no_std + alloc` streaming Server-Sent Events decoder over any [`crate::Body`] and [`SseStreamDecoder`].
+    ///
+    /// Composes directly with `CodecBody`, `TimeoutBody`, `VerifyDigestBody`, and `RangeBody`.
+    pub struct BodySse<B: crate::Body, D = SseEventDecoder> {
+        pull: crate::body::BodyPullBuf<B>,
+        decoder: D,
+        done: bool,
+    }
+    impl<B: crate::Body + core::fmt::Debug, D: core::fmt::Debug> core::fmt::Debug for BodySse<B, D> {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("BodySse")
+                .field("body", self.pull.body())
+                .field("decoder", &self.decoder)
+                .field("has_current", &self.pull.has_current())
+                .field("buf_len", &self.pull.buf_len())
+                .field("done", &self.done)
+                .finish()
+        }
+    }
+    impl<B: crate::Body> BodySse<B, SseEventDecoder> {
+        /// Wraps `body` with a new [`SseEventDecoder`] configured by `config`.
+        pub fn with_config(body: B, config: SseConfig) -> Self {
+            Self::new(body, SseEventDecoder::new(config))
+        }
+    }
+    impl<B: crate::Body, D> BodySse<B, D> {
+        /// Wraps `body` and `decoder` into a streaming `Body`-backed SSE event decoder.
+        pub const fn new(body: B, decoder: D) -> Self {
+            Self { pull: crate::body::BodyPullBuf::new(body), decoder, done: false }
+        }
+        /// Returns a shared reference to the underlying [`crate::Body`].
+        pub const fn inner(&self) -> &B {
+            self.pull.body()
+        }
+        /// Returns a mutable reference to the underlying [`crate::Body`].
+        pub const fn inner_mut(&mut self) -> &mut B {
+            self.pull.body_mut()
+        }
+        /// Consumes the reader and returns the underlying [`crate::Body`].
+        pub fn into_inner(self) -> B {
+            self.pull.into_body()
+        }
+        /// Returns a shared reference to the underlying SSE decoder.
+        pub const fn decoder(&self) -> &D {
+            &self.decoder
+        }
+        /// Returns a mutable reference to the underlying SSE decoder.
+        pub const fn decoder_mut(&mut self) -> &mut D {
+            &mut self.decoder
+        }
+    }
+    impl<B: crate::Body, D: SseStreamDecoder> BodySse<B, D> {
+        /// Returns the current persistent `Last-Event-ID` bytes.
+        pub fn last_event_id(&self) -> &[u8] {
+            self.decoder.last_event_id()
+        }
+        /// Returns the most recent valid `retry:` reconnection delay in milliseconds, if any.
+        pub fn retry(&self) -> Option<u64> {
+            self.decoder.retry()
+        }
+        impl_sse_pull_methods!(BodySseError<B::Error>, pull, BodySseError::Body);
+    }
+    impl<B: crate::Body, D: SseStreamDecoder> core::iter::Iterator for BodySse<B, D> {
+        type Item = Result<OwnedSseEvent, BodySseError<B::Error>>;
+        fn next(&mut self) -> Option<Self::Item> {
+            self.next_event().transpose()
+        }
+    }
+    /// Item yielded into [`SseBody`] for streaming SSE wire encoding.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum SseBodyItem {
+        /// Complete structured SSE event (encoded via [`SseStreamEncoder::encode_event`]).
+        Event(OwnedSseEvent),
+        /// Keep-alive ping comment (`:\n`).
+        KeepAlive,
+        /// Comment line (`: <text>\n`).
+        Comment(Vec<u8>),
+    }
+    impl SseBodyItem {
+        /// Creates an [`SseBodyItem::Event`] with the given `data` bytes and default `"message"` event type.
+        pub fn data(data: impl Into<Vec<u8>>) -> Self {
+            Self::Event(OwnedSseEvent { event: Vec::new(), data: data.into(), last_event_id: Vec::new(), retry: None })
+        }
+        /// Creates an [`SseBodyItem::Event`] from an [`OwnedSseEvent`].
+        pub const fn event(ev: OwnedSseEvent) -> Self {
+            Self::Event(ev)
+        }
+        /// Creates a keep-alive ping item (`:\n`).
+        pub const fn keep_alive() -> Self {
+            Self::KeepAlive
+        }
+        /// Creates a comment item (`: <text>\n`).
+        pub fn comment(text: impl Into<Vec<u8>>) -> Self {
+            Self::Comment(text.into())
+        }
+    }
+    /// `no_std + alloc` streaming [`crate::Body`] adapter encoding [`SseBodyItem`] values via any [`SseStreamEncoder`].
+    ///
+    /// Composes directly with `CodecBody`, `DigestBody`, `TimeoutBody`, and `VerifyDigestBody`.
+    #[derive(Clone, Debug)]
+    pub struct SseBody<I, E = SseEncoder> {
+        items: I,
+        encoder: E,
+        latched_err: Option<SE>,
+        done: bool,
+    }
+    impl<I> SseBody<I, SseEncoder> {
+        /// Creates a new [`SseBody`] with a default [`SseEncoder`] over `items`.
+        pub fn from_items(items: I) -> Self {
+            Self::new(items, SseEncoder::new())
+        }
+    }
+    impl<I, E> SseBody<I, E> {
+        /// Creates a new [`SseBody`] wrapping `items` and `encoder`.
+        pub const fn new(items: I, encoder: E) -> Self {
+            Self { items, encoder, latched_err: None, done: false }
+        }
+        /// Returns a shared reference to the underlying SSE encoder.
+        pub const fn encoder(&self) -> &E {
+            &self.encoder
+        }
+        /// Returns a mutable reference to the underlying SSE encoder.
+        pub const fn encoder_mut(&mut self) -> &mut E {
+            &mut self.encoder
+        }
+        /// Returns total wire bytes emitted so far.
+        pub fn wire_written(&self) -> u64
+        where
+            E: SseStreamEncoder,
+        {
+            self.encoder.wire_written()
+        }
+    }
+    impl<I: core::iter::Iterator<Item = SseBodyItem>, E: SseStreamEncoder> crate::Body for SseBody<I, E> {
+        type Data = Vec<u8>;
+        type Trailers = ();
+        type Error = SE;
+        fn next_frame(&mut self) -> crate::body::NextFrame<Self::Data, Self::Trailers, Self::Error> {
+            if let Some(e) = self.latched_err {
+                return Err(e);
+            }
+            if self.done {
+                return Ok(None);
+            }
+            let Some(item) = self.items.next() else {
                 self.done = true;
-                Err(e)
+                return Ok(None);
+            };
+            let mut out = Vec::new();
+            let res = match item {
+                SseBodyItem::Event(ev) => {
+                    let s = SseEvent {
+                        event: (!ev.event.is_empty()).then_some(ev.event.as_slice()),
+                        id: (!ev.last_event_id.is_empty()).then_some(ev.last_event_id.as_slice()),
+                        retry: ev.retry,
+                        comment: None,
+                        data: &ev.data,
+                    };
+                    self.encoder.encode_event(&s, &mut out)
+                }
+                SseBodyItem::KeepAlive => self.encoder.keep_alive(&mut out),
+                SseBodyItem::Comment(c) => self.encoder.comment(&c, &mut out),
+            };
+            match res {
+                Ok(_) => Ok(Some(crate::BodyFrame::Data(out))),
+                Err(e) => {
+                    self.latched_err = Some(e);
+                    self.done = true;
+                    Err(e)
+                }
+            }
+        }
+        fn is_end_stream(&self) -> bool {
+            self.done && self.latched_err.is_none()
+        }
+        fn size_hint(&self) -> crate::SizeHint {
+            if self.done && self.latched_err.is_none() {
+                crate::SizeHint::with_exact(0)
+            } else {
+                crate::SizeHint::default()
             }
         }
     }
-    fn is_end_stream(&self) -> bool {
-        self.done && self.latched_err.is_none()
-    }
-    fn size_hint(&self) -> crate::SizeHint {
-        if self.done && self.latched_err.is_none() {
-            crate::SizeHint::with_exact(0)
-        } else {
-            crate::SizeHint::default()
-        }
-    }
 }
+#[cfg(feature = "std")]
+pub use alloc_sse::std_sse::{SseReadError, SseReader, SseWriteError, SseWriter};
+#[cfg(feature = "alloc")]
+pub use alloc_sse::{BodySse, BodySseError, OwnedSseEvent, SseBody, SseBodyItem, SseEventDecoder, SseEventStep, SseStreamDecoder};
