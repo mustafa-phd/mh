@@ -1,6 +1,6 @@
 use crate::quinn_loopback::{accept_wt_session, join_driver, make_quinn_pair, open_wt_session, spawn_uni, wait_peer_settings, wt_async_cfg, QuinnH3Pair};
 use marbhttp_h3::{
-    encode_h3_frame, encode_h3_settings, encode_varint, H3Config, H3Connection, H3Error, H3ErrorCode, H3Frame, H3FrameHeader, H3FrameType, H3Priority, H3Role, H3Setting, H3SettingId, QuinnH3Connection, QuinnH3Error,
+    encode_h3_frame, encode_h3_settings, encode_varint, H3Connection, H3Error, H3ErrorCode, H3Frame, H3FrameHeader, H3FrameType, H3Priority, H3Role, H3Setting, H3SettingId, QuinnH3Connection, QuinnH3Error,
     QuinnH3StreamFrame, QuinnH3UniStream, UniStreamType,
 };
 use std::time::Duration;
@@ -9,8 +9,8 @@ use std::time::Duration;
 async fn quinn_loopback_h3_request_response_body_trailers_and_1xx() {
     let (_cep, _sep, c_raw, s_raw) = make_quinn_pair(b"h3", false).await;
 
-    let client = QuinnH3Connection::new_client(c_raw, H3Config::new()).unwrap();
-    let server = QuinnH3Connection::new_server(s_raw, H3Config::new()).unwrap();
+    let client = QuinnH3Connection::new_client(c_raw, crate::common::h3_cfg()).unwrap();
+    let server = QuinnH3Connection::new_server(s_raw, crate::common::h3_cfg()).unwrap();
 
     let c_ctrl = client.open_control_streams().await.unwrap();
     let s_ctrl = server.open_control_streams().await.unwrap();
@@ -100,7 +100,7 @@ async fn quinn_loopback_h3_request_response_body_trailers_and_1xx() {
 #[tokio::test]
 async fn quinn_loopback_h3_datagram_roundtrip() {
     let (_cep, _sep, c_raw, s_raw) = make_quinn_pair(b"h3", true).await;
-    let cfg = H3Config::new().with_enable_h3_datagram(true);
+    let cfg = crate::common::h3_cfg().with_enable_h3_datagram(true);
     let client = QuinnH3Connection::new_client(c_raw, cfg).unwrap();
     let server = QuinnH3Connection::new_server(s_raw, cfg).unwrap();
 
@@ -162,8 +162,8 @@ async fn quinn_loopback_h3_datagram_roundtrip() {
 #[tokio::test]
 async fn quinn_loopback_graceful_shutdown_and_close() {
     let (_cep, _sep, c_raw, s_raw) = make_quinn_pair(b"h3", false).await;
-    let client = QuinnH3Connection::new_client(c_raw, H3Config::new()).unwrap();
-    let server = QuinnH3Connection::new_server(s_raw, H3Config::new()).unwrap();
+    let client = QuinnH3Connection::new_client(c_raw, crate::common::h3_cfg()).unwrap();
+    let server = QuinnH3Connection::new_server(s_raw, crate::common::h3_cfg()).unwrap();
 
     client.open_control_streams().await.unwrap();
     server.open_control_streams().await.unwrap();
@@ -208,8 +208,8 @@ async fn quinn_loopback_graceful_shutdown_and_close() {
 #[tokio::test]
 async fn quinn_loopback_rejects_non_h3_alpn() {
     let (_cep, _sep, c_raw, s_raw) = make_quinn_pair(b"hq-29", false).await;
-    let c_err = QuinnH3Connection::new_client(c_raw, H3Config::new()).unwrap_err();
-    let s_err = QuinnH3Connection::new_server(s_raw, H3Config::new()).unwrap_err();
+    let c_err = QuinnH3Connection::new_client(c_raw, crate::common::h3_cfg()).unwrap_err();
+    let s_err = QuinnH3Connection::new_server(s_raw, crate::common::h3_cfg()).unwrap_err();
     assert!(matches!(c_err, QuinnH3Error::H3(H3Error::InvalidAlpn)));
     assert!(matches!(s_err, QuinnH3Error::H3(H3Error::InvalidAlpn)));
 }
@@ -217,7 +217,7 @@ async fn quinn_loopback_rejects_non_h3_alpn() {
 #[tokio::test]
 async fn quinn_loopback_closed_critical_stream_closes_connection() {
     let (_cep, _sep, c_raw, s_raw) = make_quinn_pair(b"h3", false).await;
-    let server = QuinnH3Connection::new_server(s_raw, H3Config::new()).unwrap();
+    let server = QuinnH3Connection::new_server(s_raw, crate::common::h3_cfg()).unwrap();
 
     // Client opens Control stream, sends SETTINGS, and illegally closes it with FIN.
     let mut ctrl = c_raw.open_uni().await.unwrap();
@@ -255,7 +255,7 @@ async fn send_client_control_settings(c_raw: &quinn::Connection) -> quinn::SendS
 #[tokio::test]
 async fn quinn_uni_stalled_stream_does_not_block_control_stream() {
     let (_cep, _sep, c_raw, s_raw) = make_quinn_pair(b"h3", false).await;
-    let server = QuinnH3Connection::new_server(s_raw, H3Config::new()).unwrap();
+    let server = QuinnH3Connection::new_server(s_raw, crate::common::h3_cfg()).unwrap();
     let s_uni = spawn_uni(&server);
 
     // Unauthenticated peer opens a stalled uni stream with a partial 2-byte varint and never finishes it.
@@ -275,7 +275,7 @@ async fn quinn_uni_stalled_stream_does_not_block_control_stream() {
 #[tokio::test]
 async fn quinn_uni_reset_before_type_does_not_exit_drive_loop() {
     let (_cep, _sep, c_raw, s_raw) = make_quinn_pair(b"h3", false).await;
-    let server = QuinnH3Connection::new_server(s_raw, H3Config::new()).unwrap();
+    let server = QuinnH3Connection::new_server(s_raw, crate::common::h3_cfg()).unwrap();
     let s_uni = spawn_uni(&server);
 
     // Peer opens an unclassified uni stream and immediately resets it with RESET_STREAM.
@@ -295,7 +295,7 @@ async fn quinn_uni_reset_before_type_does_not_exit_drive_loop() {
 #[tokio::test]
 async fn quinn_uni_empty_fin_before_type_does_not_abort_connection() {
     let (_cep, _sep, c_raw, s_raw) = make_quinn_pair(b"h3", false).await;
-    let server = QuinnH3Connection::new_server(s_raw, H3Config::new()).unwrap();
+    let server = QuinnH3Connection::new_server(s_raw, crate::common::h3_cfg()).unwrap();
     let s_uni = spawn_uni(&server);
 
     // Peer opens an unclassified uni stream and immediately closes it with FIN (0 bytes) per RFC 9114 §6.2.
@@ -315,7 +315,7 @@ async fn quinn_uni_empty_fin_before_type_does_not_abort_connection() {
 
 #[tokio::test]
 async fn quinn_loopback_webtransport_uni_bidi_and_capsules() {
-    let cfg = H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true).with_enable_webtransport(true).with_wt_enabled(true);
+    let cfg = crate::common::h3_cfg().with_enable_connect_protocol(true).with_enable_h3_datagram(true).with_enable_webtransport(true).with_wt_enabled(true);
     let pair = QuinnH3Pair::established(cfg, cfg, true).await;
     let (client, server) = (&pair.client, &pair.server);
 
@@ -366,7 +366,7 @@ async fn quinn_loopback_webtransport_uni_bidi_and_capsules() {
 
 #[tokio::test]
 async fn quinn_concurrent_qpack_encoder_inserts_and_goaway_ordering() {
-    let cfg = H3Config::new().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(16);
+    let cfg = crate::common::h3_cfg().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(16);
     let pair = QuinnH3Pair::established(cfg, cfg, false).await;
     let (client, server) = (&pair.client, &pair.server);
 
@@ -445,7 +445,7 @@ async fn quinn_concurrent_qpack_encoder_inserts_and_goaway_ordering() {
 #[tokio::test]
 async fn quinn_pre_init_qpack_encoder_bytes_buffered_and_flushed_on_open() {
     let (_cep, _sep, c_raw, s_raw) = make_quinn_pair(b"h3", false).await;
-    let cfg = H3Config::new().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(8);
+    let cfg = crate::common::h3_cfg().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(8);
     let client = QuinnH3Connection::new_client(c_raw, cfg).unwrap();
     let server = QuinnH3Connection::new_server(s_raw, cfg).unwrap();
 
@@ -487,7 +487,7 @@ async fn quinn_pre_init_qpack_encoder_bytes_buffered_and_flushed_on_open() {
 #[tokio::test]
 async fn quinn_dynamic_qpack_blocked_request_wakes_on_encoder_stream() {
     let (_cep, _sep, c_raw, s_raw) = make_quinn_pair(b"h3", false).await;
-    let cfg = H3Config::new().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(8);
+    let cfg = crate::common::h3_cfg().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(8);
     let server = QuinnH3Connection::new_server(s_raw, cfg).unwrap();
     server.open_control_streams().await.unwrap();
     let s_uni = spawn_uni(&server);
@@ -566,7 +566,7 @@ async fn quinn_dynamic_qpack_blocked_request_wakes_on_encoder_stream() {
 #[tokio::test]
 async fn quinn_125_reset_aborted_and_early_dropped_streams_do_not_exhaust_slots() {
     let (_cep, _sep, c_raw, s_raw) = make_quinn_pair(b"h3", false).await;
-    let cfg = H3Config::new().with_max_concurrent_streams(64);
+    let cfg = crate::common::h3_cfg().with_max_concurrent_streams(64);
     let client = QuinnH3Connection::new_client(c_raw, cfg).unwrap();
     let server = QuinnH3Connection::new_server(s_raw, cfg).unwrap();
 
@@ -661,7 +661,7 @@ async fn quinn_125_reset_aborted_and_early_dropped_streams_do_not_exhaust_slots(
 #[tokio::test]
 async fn quinn_24_unhandled_extension_uni_streams_do_not_exhaust_uni_limit() {
     let (_cep, _sep, c_raw, s_raw) = make_quinn_pair(b"h3", false).await;
-    let mut s_h3 = H3Connection::new(H3Config::new().with_role(H3Role::Server));
+    let mut s_h3 = H3Connection::new(crate::common::h3_cfg().with_role(H3Role::Server));
     s_h3.lifecycle_mut().on_handshake_alpn(b"h3").unwrap();
     s_h3.lifecycle_mut().confirm_handshake().unwrap();
     s_h3.register_extension_uni_stream_type(0x42).unwrap();
@@ -693,7 +693,7 @@ async fn quinn_truncated_uni_stream_and_critical_stream_errors() {
     // 1. Truncated stream type varint + FIN must return FrameError and close with H3_FRAME_ERROR.
     {
         let (_cep, _sep, c_raw, s_raw) = make_quinn_pair(b"h3", false).await;
-        let server = QuinnH3Connection::new_server(s_raw, H3Config::new()).unwrap();
+        let server = QuinnH3Connection::new_server(s_raw, crate::common::h3_cfg()).unwrap();
 
         let mut trunc = c_raw.open_uni().await.unwrap();
         trunc.write_all(&[0x40]).await.unwrap();
@@ -714,7 +714,7 @@ async fn quinn_truncated_uni_stream_and_critical_stream_errors() {
     // 2. Truncated QPACK encoder critical stream + FIN must return ClosedCriticalStream.
     {
         let (_cep, _sep, c_raw, s_raw) = make_quinn_pair(b"h3", false).await;
-        let server = QuinnH3Connection::new_server(s_raw, H3Config::new()).unwrap();
+        let server = QuinnH3Connection::new_server(s_raw, crate::common::h3_cfg()).unwrap();
 
         let mut enc = c_raw.open_uni().await.unwrap();
         let mut wire = Vec::new();
@@ -745,7 +745,7 @@ async fn quinn_truncated_uni_stream_and_critical_stream_errors() {
 async fn quinn_large_data_frame_streams_without_spurious_rejection_and_detects_truncation() {
     let (_cep, _sep, c_raw, s_raw) = make_quinn_pair(b"h3", false).await;
     // Set max_frame_payload_size to 64 KiB to prove single DATA frames >> max_frame_payload_size stream cleanly.
-    let cfg = H3Config::new().with_max_frame_payload_size(64 * 1024);
+    let cfg = crate::common::h3_cfg().with_max_frame_payload_size(64 * 1024);
     let server = QuinnH3Connection::new_server(s_raw, cfg).unwrap();
     server.open_control_streams().await.unwrap();
     let s_uni = spawn_uni(&server);
@@ -840,7 +840,7 @@ async fn quinn_h3_early_data_425_and_vectored_bytes_data() {
     use marbhttp_h3::{EarlyDataDecision, EarlyDataPolicy, TooEarlyReason, TOO_EARLY_STATUS};
 
     let (_c_ep, _s_ep, c_raw, s_raw) = make_quinn_pair(b"h3", false).await;
-    let cfg = H3Config::new().with_max_frame_payload_size(4096);
+    let cfg = crate::common::h3_cfg().with_max_frame_payload_size(4096);
     let server = QuinnH3Connection::new_server(s_raw, cfg).unwrap();
     let client = QuinnH3Connection::new_client(c_raw, cfg).unwrap();
 
@@ -1070,7 +1070,7 @@ async fn quinn_wt_stream_credit_replenishment() {
 }
 
 #[tokio::test]
-async fn wave112b_wt_per_session_demux_isolation_and_split_control_replenishment() {
+async fn wt_per_session_demux_isolation_and_split_control_replenishment() {
     let wt_cfg = wt_async_cfg(4096, 128, 128).with_max_uni_streams(128).with_wt_max_buffered_streams(16);
     let pair = QuinnH3Pair::established(wt_cfg, wt_cfg, true).await;
     let client = pair.client.clone();
@@ -1141,7 +1141,7 @@ async fn wave112b_wt_per_session_demux_isolation_and_split_control_replenishment
 }
 
 #[tokio::test]
-async fn wave112b_wt_async_flow_control_backpressure_and_split_session_control() {
+async fn wt_async_flow_control_backpressure_and_split_session_control() {
     // Tight flow-control windows: 64 bytes data, 1 uni stream, 1 bidi stream.
     let wt_cfg = wt_async_cfg(64, 1, 1);
     let pair = QuinnH3Pair::established(wt_cfg, wt_cfg, true).await;
@@ -1210,11 +1210,11 @@ async fn wave112b_wt_async_flow_control_backpressure_and_split_session_control()
 }
 
 #[tokio::test]
-async fn wave112b_rfc9297_datagram_drop_masque_and_0rtt_safety() {
+async fn rfc9297_datagram_drop_masque_and_0rtt_safety() {
     use marbhttp_h3::masque::{AssignedAddress, IpAddressRange, IpCapsule, RequestedAddress};
     use std::net::Ipv4Addr;
 
-    let cfg = H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true);
+    let cfg = crate::common::h3_cfg().with_enable_connect_protocol(true).with_enable_h3_datagram(true);
     let pair = QuinnH3Pair::established(cfg, cfg, true).await;
     let client = pair.client.clone();
     let server = pair.server.clone();
@@ -1289,7 +1289,7 @@ async fn wave112b_rfc9297_datagram_drop_masque_and_0rtt_safety() {
 
     // 3. Test 0-RTT confirmation race safety & rejection recovery on a fresh 0-RTT-marked connection.
     let (_cep, _sep, c_raw, s_raw) = make_quinn_pair(b"h3", false).await;
-    let z_cfg = H3Config::new().with_zero_rtt_policy(marbhttp_h3::ZeroRttPolicy::AllowAll);
+    let z_cfg = crate::common::h3_cfg().with_zero_rtt_policy(marbhttp_h3::ZeroRttPolicy::AllowAll);
     let c0 = QuinnH3Connection::from_0rtt(c_raw, z_cfg, H3Role::Client, 1).unwrap();
     let s0 = QuinnH3Connection::new_server(s_raw, z_cfg).unwrap();
     let _c0_ctrl = c0.open_control_streams().await.unwrap();
@@ -1320,7 +1320,7 @@ async fn wave112b_rfc9297_datagram_drop_masque_and_0rtt_safety() {
 #[tokio::test]
 async fn quinn_finished_recv_drop_then_send_drop_cleans_up_wt_session_and_datagram_stream() {
     // Allow at most 1 concurrent WebTransport session so any leaked session blocks opening session #2.
-    let cfg = H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true).with_enable_webtransport(true).with_webtransport_max_sessions(1).with_wt_enabled(true);
+    let cfg = crate::common::h3_cfg().with_enable_connect_protocol(true).with_enable_h3_datagram(true).with_enable_webtransport(true).with_webtransport_max_sessions(1).with_wt_enabled(true);
     let pair = QuinnH3Pair::established(cfg, cfg, true).await;
     let client = pair.client.clone();
     let server = pair.server.clone();
@@ -1384,7 +1384,7 @@ async fn quinn_finished_recv_drop_then_send_drop_cleans_up_wt_session_and_datagr
 
 #[tokio::test]
 async fn quinn_recv_frame_cancel_mid_select_does_not_duplicate_frames() {
-    let cfg = H3Config::new().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(16);
+    let cfg = crate::common::h3_cfg().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(16);
     let pair = QuinnH3Pair::established(cfg, cfg, false).await;
     let client = pair.client.clone();
     let server = pair.server.clone();
@@ -1605,7 +1605,7 @@ async fn quinn_async_wt_close_resets_and_stops_active_children_with_session_gone
 
 #[tokio::test]
 async fn quinn_async_direct_accept_when_wt_disabled() {
-    let cfg = H3Config::new();
+    let cfg = crate::common::h3_cfg();
     assert!(!cfg.enable_webtransport);
     let pair = QuinnH3Pair::established(cfg, cfg, true).await;
     let client = pair.client.clone();
@@ -1647,8 +1647,8 @@ async fn quinn_async_direct_accept_when_wt_disabled() {
 }
 
 #[tokio::test]
-async fn wave114_quinn_async_send_data_bytes_chunked_and_empty_fin() {
-    let cfg = H3Config::new().with_max_frame_payload_size(512);
+async fn quinn_async_send_data_bytes_chunked_and_empty_fin() {
+    let cfg = crate::common::h3_cfg().with_max_frame_payload_size(512);
     let pair = QuinnH3Pair::established(cfg, cfg, true).await;
     let client = pair.client.clone();
     let server = pair.server.clone();

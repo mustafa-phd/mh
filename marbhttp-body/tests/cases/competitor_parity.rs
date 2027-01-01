@@ -37,10 +37,6 @@ fn content_encoding_token_parsing_no_std() {
 }
 
 #[cfg(feature = "alloc")]
-use crate::body_drain;
-#[cfg(feature = "alloc")]
-use crate::codec_driver;
-#[cfg(feature = "alloc")]
 use crate::mp_common::driver as mp_driver;
 
 #[cfg(feature = "alloc")]
@@ -61,13 +57,13 @@ use std::sync::{Arc, Mutex};
 #[cfg(feature = "alloc")]
 fn decode_incremental<D: StreamCodec>(dec: &mut D, input: &[u8], is_eof: bool) -> (alloc::vec::Vec<u8>, bool) {
     let (mut out, mut pos) = (alloc::vec::Vec::new(), 0usize);
-    let fin = crate::codec_helpers::drain_codec(dec, input, &mut pos, &mut out, is_eof, 64);
+    let fin = crate::common::codec::drain_codec(dec, input, &mut pos, &mut out, is_eof, 64);
     assert!(fin || pos == input.len());
     (out, fin)
 }
 
 #[cfg(feature = "alloc")]
-use crate::body_drain::assert_send;
+use crate::common::codec::assert_send;
 
 #[cfg(feature = "alloc")]
 fn verify_sync_flush_pair<E: StreamCodec, D: StreamCodec>(mut enc: E, mut dec: D, out_step: usize) {
@@ -77,13 +73,13 @@ fn verify_sync_flush_pair<E: StreamCodec, D: StreamCodec>(mut enc: E, mut dec: D
         b"event: done\ndata: {\"seq\":3,\"ok\":true}\n\n",
     ] {
         let mut wire = alloc::vec::Vec::new();
-        crate::codec_helpers::feed_and_sync_flush(&mut enc, frame, &mut wire, out_step);
+        crate::common::codec::feed_and_sync_flush(&mut enc, frame, &mut wire, out_step);
         assert!(wire.ends_with(&[0x00, 0x00, 0xFF, 0xFF]), "flushed chunk must end with RFC 1951 sync-flush marker");
         let (decoded, fin) = decode_incremental(&mut dec, &wire, false);
         assert!(!fin && decoded == frame);
     }
     let mut tail = alloc::vec::Vec::new();
-    assert!(crate::codec_helpers::drain_codec(&mut enc, &[], &mut 0, &mut tail, true, out_step));
+    assert!(crate::common::codec::drain_codec(&mut enc, &[], &mut 0, &mut tail, true, out_step));
     let (d4, fin4) = decode_incremental(&mut dec, &tail, true);
     assert!(fin4 && d4.is_empty());
 }
@@ -126,7 +122,7 @@ fn multipart_body_is_send_boxed_and_supports_custom_part_headers() {
         .unwrap();
 
     let exact = body.size_hint().exact().unwrap();
-    let wire = body_drain::drain_body_data(body.boxed()).unwrap();
+    let wire = crate::common::codec::drain_body_data(body.boxed()).unwrap();
     assert_eq!(wire.len() as u64, exact);
 
     let mut dec = MultipartDecoder::new(b"parity-bnd", MultipartConfig::new()).unwrap();
@@ -160,10 +156,10 @@ fn content_encoding_parse_and_stacked_body_decoding() {
     assert_eq!(parse_content_encoding(b"gzip, deflate, gzip, deflate, gzip", 4), Err(CodecError::EncodingDepthExceeded));
 
     let plain = b"Stacked Content-Encoding test payload! ".repeat(64);
-    let gz = codec_driver::codec_all(GzipEncoder::new(), &plain).unwrap();
-    let zl = codec_driver::codec_all(ZlibEncoder::new(), &plain).unwrap();
-    let def_then_gz = codec_driver::codec_all(GzipEncoder::new(), &zl).unwrap();
-    let gz_then_def = codec_driver::codec_all(ZlibEncoder::new(), &gz).unwrap();
+    let gz = crate::common::codec::codec_all(GzipEncoder::new(), &plain).unwrap();
+    let zl = crate::common::codec::codec_all(ZlibEncoder::new(), &plain).unwrap();
+    let def_then_gz = crate::common::codec::codec_all(GzipEncoder::new(), &zl).unwrap();
+    let gz_then_def = crate::common::codec::codec_all(ZlibEncoder::new(), &gz).unwrap();
 
     for (hdr, wire) in [
         (b"identity".as_slice(), plain.as_slice()),
@@ -174,13 +170,13 @@ fn content_encoding_parse_and_stacked_body_decoding() {
         (b"gzip, deflate".as_slice(), gz_then_def.as_slice()),
     ] {
         let body = CodecBody::from_content_encoding(Full::new(wire.to_vec()), hdr).unwrap();
-        assert_eq!(body_drain::drain_body_data(body).unwrap(), plain, "header {:?}", core::str::from_utf8(hdr));
+        assert_eq!(crate::common::codec::drain_body_data(body).unwrap(), plain, "header {:?}", core::str::from_utf8(hdr));
     }
 
     let mut dec = ContentEncodingDecoder::from_header(b"deflate, gzip").unwrap();
     assert_eq!(dec.depth(), 2);
     for _ in 0..2 {
-        assert_eq!(codec_driver::run_codec_chunked(&mut dec, &def_then_gz, 5, 17).unwrap(), plain);
+        assert_eq!(crate::common::codec::run_codec_chunked(&mut dec, &def_then_gz, 5, 17).unwrap(), plain);
         dec.reset();
     }
 
@@ -233,7 +229,7 @@ fn codec_writer_flush_emits_immediately_decompressible_chunks() {
 #[test]
 fn multipart_body_boxed_sends_across_threads() {
     let body = MultipartBodyBuilder::<io::Error>::new(b"thr-bnd").unwrap().field_with_headers(b"k", b"v", [(b"X-Thread".as_slice(), b"ok".as_slice())]).unwrap().build().unwrap().boxed();
-    let wire = std::thread::spawn(move || body_drain::drain_body_data(body).unwrap()).join().unwrap();
+    let wire = std::thread::spawn(move || crate::common::codec::drain_body_data(body).unwrap()).join().unwrap();
     assert!(wire.windows(12).any(|w| w == b"X-Thread: ok"));
 }
 
@@ -241,7 +237,7 @@ fn multipart_body_boxed_sends_across_threads() {
 #[test]
 fn codec_reader_from_content_encoding_stacked() {
     let plain = b"CodecReader stacked decompression check! ".repeat(50);
-    let stacked = codec_driver::codec_all(GzipEncoder::new(), &codec_driver::codec_all(ZlibEncoder::new(), &plain).unwrap()).unwrap();
+    let stacked = crate::common::codec::codec_all(GzipEncoder::new(), &crate::common::codec::codec_all(ZlibEncoder::new(), &plain).unwrap()).unwrap();
     let mut out = Vec::new();
     CodecReader::from_content_encoding(Cursor::new(stacked), b"deflate, gzip").unwrap().read_to_end(&mut out).unwrap();
     assert_eq!(out, plain);
@@ -250,10 +246,9 @@ fn codec_reader_from_content_encoding_stacked() {
 #[cfg(feature = "alloc")]
 #[test]
 fn content_encoding_encoder_and_codec_body_encode() {
-    fn assert_send_sync<T: Send + Sync + Clone + Default + core::fmt::Debug>() {}
-    assert_send_sync::<ContentEncodingEncoder>();
-
+    crate::common::assert_send_sync::<ContentEncodingEncoder>();
     let def_enc = ContentEncodingEncoder::default();
+    let _ = (def_enc.clone(), alloc::format!("{def_enc:?}"));
     assert_eq!((def_enc.encoding(), def_enc.content_encoding_header()), (ContentEncoding::Identity, None));
     assert_eq!(ContentEncodingEncoder::from_token(b"lz4").unwrap_err(), CodecError::UnsupportedEncoding);
     assert_eq!(ContentEncodingEncoder::from_token_with_level(b"lz4", CompressionLevel::Fast).unwrap_err(), CodecError::UnsupportedEncoding);
@@ -271,9 +266,9 @@ fn content_encoding_encoder_and_codec_body_encode() {
             assert_eq!((enc.encoding(), enc.content_encoding_header()), (enc_kind, expected_hdr));
             // Encode twice across reset() to verify reuse.
             for _ in 0..2 {
-                let wire = codec_driver::run_codec_chunked(&mut enc, &plain, 19, 23).unwrap();
+                let wire = crate::common::codec::run_codec_chunked(&mut enc, &plain, 19, 23).unwrap();
                 assert!(enc.is_finished());
-                let decoded = codec_driver::codec_all(ContentEncodingDecoder::from_header(enc_kind.as_str().as_bytes()).unwrap(), &wire).unwrap();
+                let decoded = crate::common::codec::codec_all(ContentEncodingDecoder::from_header(enc_kind.as_str().as_bytes()).unwrap(), &wire).unwrap();
                 assert_eq!(decoded, plain);
                 enc.reset();
                 assert!(!enc.is_finished());
@@ -296,8 +291,8 @@ fn content_encoding_encoder_and_codec_body_encode() {
                 CodecBody::encode_from_token(Full::new(plain.clone()), token).unwrap(),
                 CodecBody::encode_from_token_with_level(Full::new(plain.clone()), token, level).unwrap(),
             ] {
-                let wire = body_drain::drain_body_data(encoded_body).unwrap();
-                let decoded = body_drain::drain_body_data(CodecBody::from_content_encoding(Full::new(wire), enc_kind.as_str().as_bytes()).unwrap()).unwrap();
+                let wire = crate::common::codec::drain_body_data(encoded_body).unwrap();
+                let decoded = crate::common::codec::drain_body_data(CodecBody::from_content_encoding(Full::new(wire), enc_kind.as_str().as_bytes()).unwrap()).unwrap();
                 assert_eq!(decoded, plain);
             }
         }
@@ -374,9 +369,9 @@ fn content_encoding_decoder_reset_single_and_stacked_alloc() {
     use marbhttp_body::codec::{ContentEncodingDecoder, GzipEncoder, StreamCodec, ZlibEncoder};
 
     let plain = b"HTTP/1.1 200 OK\r\nContent-Encoding parity payload 0123456789abcdef\r\n".repeat(1024);
-    let gz = codec_driver::codec_all(GzipEncoder::new(), &plain).unwrap();
-    let zl = codec_driver::codec_all(ZlibEncoder::new(), &plain).unwrap();
-    let gz_then_zl = codec_driver::codec_all(ZlibEncoder::new(), &gz).unwrap();
+    let gz = crate::common::codec::codec_all(GzipEncoder::new(), &plain).unwrap();
+    let zl = crate::common::codec::codec_all(ZlibEncoder::new(), &plain).unwrap();
+    let gz_then_zl = crate::common::codec::codec_all(ZlibEncoder::new(), &gz).unwrap();
 
     for (hdr, wire) in [(b"identity".as_slice(), plain.as_slice()), (b"gzip", gz.as_slice()), (b"deflate", zl.as_slice()), (b"gzip, deflate", gz_then_zl.as_slice())] {
         // Verify ContentEncodingDecoder::reset() works cleanly for both Single/Identity and Stack modes.
@@ -413,7 +408,7 @@ fn body_multipart_streaming_early_drop_constraints_and_errors() {
         .unwrap()
         .build()
         .unwrap();
-    let wire = body_drain::drain_body_data(body).unwrap();
+    let wire = crate::common::codec::drain_body_data(body).unwrap();
 
     // 1. 1-byte chunked Body: early drop auto-drain + text/bytes_bounded + InvalidUtf8.
     let one_byte_body = IterBody::new(wire.iter().copied().map(|b| Ok::<_, core::convert::Infallible>(BodyFrame::<_, ()>::Data(alloc::vec![b]))));
@@ -549,10 +544,10 @@ fn brotli_shared_dictionary_and_rfc9842_dcb_dcz() {
     // 1. Raw BrotliSharedDictionary encode/decode + compression ratio improvement + reset reuse.
     let br_dict = BrotliSharedDictionary::new(&dict_bytes).unwrap();
     assert_eq!(br_dict.as_bytes(), dict_bytes.as_slice());
-    let plain_br = codec_driver::codec_all(BrotliEncoder::with_level(CompressionLevel::Default), payload).unwrap();
+    let plain_br = crate::common::codec::codec_all(BrotliEncoder::with_level(CompressionLevel::Default), payload).unwrap();
     let mut br_enc = BrotliEncoder::with_level(CompressionLevel::Default).with_dictionary(br_dict.clone());
     assert!(br_enc.dictionary().is_some());
-    let dict_br = codec_driver::run_codec_chunked(&mut br_enc, payload, payload.len().max(1), 4096).unwrap();
+    let dict_br = crate::common::codec::run_codec_chunked(&mut br_enc, payload, payload.len().max(1), 4096).unwrap();
     assert!(dict_br.len() < plain_br.len(), "shared dictionary should shrink brotli output ({} vs {})", dict_br.len(), plain_br.len());
 
     let mut br_dec = BrotliDecoder::new().with_dictionary(br_dict.clone());
@@ -579,31 +574,31 @@ fn brotli_shared_dictionary_and_rfc9842_dcb_dcz() {
 
     // 2. RFC 9842 dcb (Dictionary-Compressed Brotli).
     let mut dcb_enc = DcbEncoder::new(br_dict.clone());
-    let dcb_wire = codec_driver::run_codec_chunked(&mut dcb_enc, payload, payload.len().max(1), 4096).unwrap();
+    let dcb_wire = crate::common::codec::run_codec_chunked(&mut dcb_enc, payload, payload.len().max(1), 4096).unwrap();
     assert_eq!(&dcb_wire[..4], &DCB_MAGIC);
     let dcb_hash = parse_dcb_header(&dcb_wire).unwrap();
     assert_eq!(dcb_hash, br_dict.sha256());
 
     let mut dcb_dec = DcbDecoder::new(br_dict.clone());
-    assert_eq!(codec_driver::run_codec_chunked(&mut dcb_dec, &dcb_wire, dcb_wire.len().max(1), 4096).unwrap(), payload);
+    assert_eq!(crate::common::codec::run_codec_chunked(&mut dcb_dec, &dcb_wire, dcb_wire.len().max(1), 4096).unwrap(), payload);
     dcb_dec.reset();
-    assert_eq!(codec_driver::run_codec_chunked(&mut dcb_dec, &dcb_wire, dcb_wire.len().max(1), 4096).unwrap(), payload);
+    assert_eq!(crate::common::codec::run_codec_chunked(&mut dcb_dec, &dcb_wire, dcb_wire.len().max(1), 4096).unwrap(), payload);
 
     // Wrong dictionary hash must be rejected.
     let wrong_dict = BrotliSharedDictionary::new(b"different dictionary contents").unwrap();
-    assert_eq!(codec_driver::codec_all(DcbDecoder::new(wrong_dict), &dcb_wire).unwrap_err(), CodecError::InvalidData);
+    assert_eq!(crate::common::codec::codec_all(DcbDecoder::new(wrong_dict), &dcb_wire).unwrap_err(), CodecError::InvalidData);
 
     // 3. RFC 9842 dcz (Dictionary-Compressed Zstandard).
     let mut dcz_enc = DczEncoder::new(&dict_bytes).unwrap();
-    let dcz_wire = codec_driver::run_codec_chunked(&mut dcz_enc, payload, payload.len().max(1), 4096).unwrap();
+    let dcz_wire = crate::common::codec::run_codec_chunked(&mut dcz_enc, payload, payload.len().max(1), 4096).unwrap();
     assert_eq!(&dcz_wire[..8], &DCZ_MAGIC);
     let dcz_hash = parse_dcz_header(&dcz_wire).unwrap();
     assert_eq!(dcz_hash, dcz_enc.dict_sha256());
 
     let mut dcz_dec = DczDecoder::new(&dict_bytes).unwrap();
-    assert_eq!(codec_driver::run_codec_chunked(&mut dcz_dec, &dcz_wire, dcz_wire.len().max(1), 4096).unwrap(), payload);
+    assert_eq!(crate::common::codec::run_codec_chunked(&mut dcz_dec, &dcz_wire, dcz_wire.len().max(1), 4096).unwrap(), payload);
     dcz_dec.reset();
-    assert_eq!(codec_driver::run_codec_chunked(&mut dcz_dec, &dcz_wire, dcz_wire.len().max(1), 4096).unwrap(), payload);
+    assert_eq!(crate::common::codec::run_codec_chunked(&mut dcz_dec, &dcz_wire, dcz_wire.len().max(1), 4096).unwrap(), payload);
 
-    assert_eq!(codec_driver::codec_all(DczDecoder::new(b"wrong zstd dict").unwrap(), &dcz_wire).unwrap_err(), CodecError::InvalidData);
+    assert_eq!(crate::common::codec::codec_all(DczDecoder::new(b"wrong zstd dict").unwrap(), &dcz_wire).unwrap_err(), CodecError::InvalidData);
 }

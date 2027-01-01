@@ -1,15 +1,9 @@
-#[cfg(feature = "std")]
-use crate::fail_reader;
-use crate::form_driver;
-use crate::hash_util;
-use crate::test_sink;
-
-use form_driver::{drive_form_chunked, Fields};
-use hash_util::assert_hash_eq;
+use crate::common::assert_hash_eq;
+use crate::common::TestSink;
+use crate::common::{drive_form_chunked, Fields};
 use marbhttp_body::form::{form_decode_into, form_decode_slice, FormConfig, FormDecoder, FormEncoder, FormError, FormIter, FormStep};
 use marbhttp_body::sse::{SseConfig, SseDecoder, SseEncoder, SseError, SseEvent, SseStep};
 use marbhttp_body::SliceSink;
-use test_sink::TestSink;
 
 fn enc_form(pairs: &[(&[u8], &[u8])]) -> Vec<u8> {
     let (mut enc, mut out) = (FormEncoder::new(), TestSink::default());
@@ -513,12 +507,12 @@ fn std_sse_and_form_readers_and_read_error_sources() {
     let check_io_src = |err: &dyn core::error::Error| assert!(err.source().and_then(|e| e.downcast_ref::<io::Error>()).is_some_and(|e| e.kind() == ErrorKind::ConnectionAborted) && !format!("{err}").is_empty());
     let fe = FormReader::<_, _, 16>::new(Cursor::new(b"a=%ZZ".as_slice()), FormDecoder::new(FormConfig::new())).collect_all(64).unwrap_err();
     assert!(matches!(fe, FormReadError::Form(FormError::InvalidPercentEncoding)) && fe.source().and_then(|e| e.downcast_ref::<FormError>()) == Some(&FormError::InvalidPercentEncoding) && !format!("{fe}").is_empty());
-    let fio = FormReader::<_, _, 16>::new(fail_reader::FailReader::new(ErrorKind::ConnectionAborted, "aborted"), FormDecoder::new(FormConfig::new())).collect_all(64).unwrap_err();
+    let fio = FormReader::<_, _, 16>::new(crate::common::io::FailReader::new(ErrorKind::ConnectionAborted, "aborted"), FormDecoder::new(FormConfig::new())).collect_all(64).unwrap_err();
     assert!(matches!(fio, FormReadError::Io(ref e) if e.kind() == ErrorKind::ConnectionAborted));
     check_io_src(&fio);
     let se = SseReader::<_, _, 16>::new(Cursor::new(b"id: a\x00b\n\n".as_slice()), SseEventDecoder::new(SseConfig::new())).next_event().unwrap_err();
     assert!(matches!(se, SseReadError::Sse(SseError::InvalidField)) && se.source().and_then(|e| e.downcast_ref::<SseError>()) == Some(&SseError::InvalidField) && !format!("{se}").is_empty());
-    let sio = SseReader::<_, _, 16>::new(fail_reader::FailReader::new(ErrorKind::ConnectionAborted, "aborted"), SseEventDecoder::new(SseConfig::new())).next_event().unwrap_err();
+    let sio = SseReader::<_, _, 16>::new(crate::common::io::FailReader::new(ErrorKind::ConnectionAborted, "aborted"), SseEventDecoder::new(SseConfig::new())).next_event().unwrap_err();
     assert!(matches!(sio, SseReadError::Io(ref e) if e.kind() == ErrorKind::ConnectionAborted));
     check_io_src(&sio);
 

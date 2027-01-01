@@ -1,7 +1,7 @@
 //! Consolidated O(1) priority scheduler, stream-table compaction, and urgency-bucket queue tests.
 
 use super::common::{data_f, enc_headers, get4, goaway_f, hdr_f, iws_f, open_stream, post4, post5, rst_f, set1, set_f, srv as default_srv, srv_max_streams as srv, wu_f, STATUS_200};
-use marbhttp_h2::{ErrorCode, H2Config, H2Connection, H2Event, PriorityScheduler, Setting, SettingId, StreamPriority, StreamState};
+use marbhttp_h2::{ErrorCode, H2Connection, H2Event, PriorityScheduler, Setting, SettingId, StreamPriority, StreamState};
 
 fn open_odd(conn: &mut H2Connection, start: u32, count: u32, path: &[u8]) {
     for i in 0..count {
@@ -63,7 +63,7 @@ fn stream_table_swap_remove_compaction_and_lazy_queue_parity() {
     conn.feed_frame(&iws_f(32_768)).unwrap();
     assert_eq!(conn.stream_send_window(51), Some(32_768));
 
-    let mut client = H2Connection::new_client(H2Config::new());
+    let mut client = super::common::cli();
     let client_req = get4(b"api.example.com", b"/");
     for _ in 0..24 {
         out.clear();
@@ -78,7 +78,7 @@ fn stream_table_swap_remove_compaction_and_lazy_queue_parity() {
 
 #[test]
 fn o1_stream_table_sparse_inline_and_overflow_sweeps() {
-    let (mut cli, mut out, mut sids) = (H2Connection::new_client(H2Config::new().with_max_local_concurrent_streams(64)), Vec::new(), Vec::new());
+    let (mut cli, mut out, mut sids) = (super::common::cli_cfg(super::common::h2_cfg().with_max_local_concurrent_streams(64)), Vec::new(), Vec::new());
     let req = post4(b"o1.test", b"/");
     for i in 0..12u32 {
         let sid = cli.send_request(&req, false, &mut out).unwrap();
@@ -105,7 +105,7 @@ fn o1_stream_table_sparse_inline_and_overflow_sweeps() {
 
 #[test]
 fn priority_scheduler_o1_unlinks_blocked_streams_and_wakes_on_window_update() {
-    let mut client = H2Connection::new_client(H2Config::new().with_max_local_concurrent_streams(2048));
+    let mut client = super::common::cli_cfg(super::common::h2_cfg().with_max_local_concurrent_streams(2048));
     client.feed_frame(&set_f(&[Setting { id: SettingId::MaxConcurrentStreams, value: 2048 }, Setting { id: SettingId::InitialWindowSize, value: 1 }])).unwrap();
     let (mut sched, mut out, mut sids) = (PriorityScheduler::new(), Vec::new(), Vec::with_capacity(128));
     let req = post4(b"example.com", b"/stream");
@@ -258,7 +258,7 @@ fn priority_scheduler_direct_block_unblock_and_clamped_urgency_gt7() {
 
 #[test]
 fn o_active_iteration_after_10k_open_close_cycles() {
-    let mut client = H2Connection::new_client(H2Config::new().with_max_local_concurrent_streams(2048));
+    let mut client = super::common::cli_cfg(super::common::h2_cfg().with_max_local_concurrent_streams(2048));
     client.feed_frame(&set1(SettingId::MaxConcurrentStreams, 2048)).unwrap();
     let req = get4(b"o-active.test", b"/");
     let (resp_200, mut out, mut survivors) = (enc_headers(STATUS_200, 0), Vec::new(), Vec::new());
@@ -341,7 +341,7 @@ fn stream_table_direct_mapped_sustained_o1_and_collision_cleanup() {
 
 #[test]
 fn stream_table_seeded_dir_hash_strided_bursts_and_fused_scheduler() {
-    let mut conn = H2Connection::with_seed(H2Config::new().with_max_concurrent_streams(256), 0xA5A5_5A5A_1234_5678);
+    let mut conn = H2Connection::with_seed(super::common::h2_cfg().with_max_concurrent_streams(256), 0xA5A5_5A5A_1234_5678);
     let mut sched = PriorityScheduler::with_seed(0xA5A5_5A5A_1234_5678);
     let sids: Vec<u32> = (0..48u32)
         .map(|i| {
@@ -391,9 +391,9 @@ fn priority_scheduler_incremental_flag_transitions_preserve_ordering() {
 fn stream_table_default_randomized_seed_and_zero_seed_collision_resistance() {
     // Adversarial power-of-two strides that collapse to a single bucket under unseeded `sid % cap`.
     for (conn_idx, mut conn) in [
-        H2Connection::new(H2Config::new().with_max_concurrent_streams(512)),
-        H2Connection::with_seed(H2Config::new().with_max_concurrent_streams(512), 0),
-        H2Connection::with_seed(H2Config::new().with_max_concurrent_streams(512), 0xCAFE_BABE_DEAD_BEEF),
+        super::common::srv_cfg(super::common::h2_cfg().with_max_concurrent_streams(512)),
+        H2Connection::with_seed(super::common::h2_cfg().with_max_concurrent_streams(512), 0),
+        H2Connection::with_seed(super::common::h2_cfg().with_max_concurrent_streams(512), 0xCAFE_BABE_DEAD_BEEF),
     ]
     .into_iter()
     .enumerate()
@@ -445,8 +445,8 @@ fn stream_table_default_randomized_seed_and_zero_seed_collision_resistance() {
 }
 
 #[test]
-fn wave91d_contiguous_o1_stream_closes_fifo_lifo_and_middle() {
-    let mut conn = H2Connection::new(H2Config::new().with_require_preface(false).with_max_concurrent_streams(2048));
+fn contiguous_o1_stream_closes_fifo_lifo_and_middle() {
+    let mut conn = super::common::srv_cfg(super::common::h2_cfg().with_require_preface(false).with_max_concurrent_streams(2048));
     // 1. FIFO closes across 256 contiguous streams.
     for i in 0..256u32 {
         open_stream(&mut conn, 1 + i * 2, b"GET", b"/fifo", true);
@@ -485,7 +485,7 @@ fn wave91d_contiguous_o1_stream_closes_fifo_lifo_and_middle() {
 #[test]
 fn stream_table_pinned_open_stream_with_10k_churn_stays_bounded_and_o_active() {
     // 1. Pinned inline[0] stream (sid 1) + 10,000+ short-lived overflow streams churned in batches.
-    let mut conn = H2Connection::new(H2Config::new().with_require_preface(false).with_max_concurrent_streams(256));
+    let mut conn = super::common::srv_cfg(super::common::h2_cfg().with_require_preface(false).with_max_concurrent_streams(256));
     open_stream(&mut conn, 1, b"POST", b"/pinned", false);
     let mut next_sid = 3u32;
     let batches = if cfg!(debug_assertions) { 32u32 } else { 400u32 };
@@ -507,7 +507,7 @@ fn stream_table_pinned_open_stream_with_10k_churn_stays_bounded_and_o_active() {
     assert_eq!(conn.next_writable_stream(), Some(1));
 
     // 2. Pinned inline[0] stream (sid 1) + pinned overflow stream (sid 35) + 10,000+ middle-churned streams.
-    let mut conn2 = H2Connection::new(H2Config::new().with_require_preface(false).with_max_concurrent_streams(256));
+    let mut conn2 = super::common::srv_cfg(super::common::h2_cfg().with_require_preface(false).with_max_concurrent_streams(256));
     open_stream(&mut conn2, 1, b"POST", b"/pinned-inline", false);
     for i in 0..16u32 {
         open_stream(&mut conn2, 3 + i * 2, b"GET", b"/fill", true);
@@ -538,7 +538,7 @@ fn stream_table_pinned_open_stream_with_10k_churn_stays_bounded_and_o_active() {
 
 #[test]
 fn stream_table_four_concurrent_middle_close_churn_stays_bounded() {
-    let mut conn = H2Connection::new(H2Config::new().with_require_preface(false).with_max_concurrent_streams(16));
+    let mut conn = super::common::srv_cfg(super::common::h2_cfg().with_require_preface(false).with_max_concurrent_streams(16));
     let mut active_sids = [1u32, 3, 5, 7];
     for &sid in &active_sids {
         open_stream(&mut conn, sid, b"GET", b"/mid-churn", true);
@@ -573,7 +573,7 @@ fn stream_table_four_concurrent_middle_close_churn_stays_bounded() {
 
 #[test]
 fn stream_table_four_inline_streams_no_overflow_and_fifth_overflows() {
-    let mut srv = H2Connection::new(H2Config::new().with_require_preface(false));
+    let mut srv = super::common::srv_cfg(super::common::h2_cfg().with_require_preface(false));
     for sid in [1u32, 3, 5, 7] {
         srv.feed_frame(&crate::req_f(sid, b"POST", b"/inline", false)).unwrap();
     }
@@ -597,7 +597,7 @@ fn stream_table_four_inline_streams_no_overflow_and_fifth_overflows() {
 
 #[test]
 fn priority_scheduler_settings_iws_unblocks_over_64_streams_and_respects_reprioritization() {
-    let mut client = H2Connection::new_client(H2Config::new().with_max_local_concurrent_streams(256));
+    let mut client = super::common::cli_cfg(super::common::h2_cfg().with_max_local_concurrent_streams(256));
     client.feed_frame(&set_f(&[Setting { id: SettingId::MaxConcurrentStreams, value: 256 }, Setting { id: SettingId::InitialWindowSize, value: 0 }])).unwrap();
     let (mut sched, mut out, mut sids) = (PriorityScheduler::new(), Vec::new(), Vec::with_capacity(96));
     let req = post4(b"example.com", b"/bulk-unblock");
@@ -649,7 +649,8 @@ fn batch_frame_encode_decode_and_connection_feed_send_128_streams() {
     assert_eq!(decoded[2], frames[2]);
 
     // 2. H2Connection::feed_frames_batch + send_data_batch across 128 concurrent streams.
-    let (mut cli, mut srv) = (H2Connection::new_client(H2Config::new().with_max_local_concurrent_streams(256)), H2Connection::new(H2Config::new().with_max_concurrent_streams(256).with_require_preface(false)));
+    let (mut cli, mut srv) =
+        (super::common::cli_cfg(super::common::h2_cfg().with_max_local_concurrent_streams(256)), super::common::srv_cfg(super::common::h2_cfg().with_max_concurrent_streams(256).with_require_preface(false)));
     cli.feed_frame(&set_f(&[Setting { id: SettingId::MaxConcurrentStreams, value: 256 }])).unwrap();
     let req = post4(b"batch.example", b"/upload");
     let mut req_wire = Vec::new();
@@ -689,7 +690,7 @@ fn batch_frame_encode_decode_and_connection_feed_send_128_streams() {
 
 #[test]
 fn priority_scheduler_next_streams_batch_128_streams_and_bulk_unblock() {
-    let mut client = H2Connection::new_client(H2Config::new().with_max_local_concurrent_streams(256));
+    let mut client = super::common::cli_cfg(super::common::h2_cfg().with_max_local_concurrent_streams(256));
     client.feed_frame(&set_f(&[Setting { id: SettingId::MaxConcurrentStreams, value: 256 }, Setting { id: SettingId::InitialWindowSize, value: 0 }])).unwrap();
     let (mut sched, mut out, mut sids) = (PriorityScheduler::new(), Vec::new(), Vec::with_capacity(128));
     let req = post4(b"batch-sched.example", b"/s");

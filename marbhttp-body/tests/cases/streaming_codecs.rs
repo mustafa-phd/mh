@@ -3,8 +3,6 @@
 
 #[cfg(feature = "alloc")]
 extern crate alloc;
-#[cfg(feature = "std")]
-use crate::fail_writer;
 
 use marbhttp_body::codec::{adler32_update, crc32_update, BoundedDecoder, CodecError, DecompressionGuard, DecompressionGuardConfig, IdentityCodec, StreamCodec};
 use marbhttp_body::multipart::{extract_multipart_boundary, ContentDisposition, FieldRule, MultipartConfig, MultipartDecoder, MultipartError, MultipartFieldRules, MultipartStep};
@@ -37,15 +35,9 @@ fn drive_mp(wire: &[u8], mut step_fn: impl FnMut(&[u8]) -> Result<MultipartStep<
 }
 
 #[cfg(feature = "alloc")]
-use crate::codec_driver;
+use crate::common::codec::{codec_all, run_codec_chunked};
 #[cfg(feature = "alloc")]
-use crate::gzip_fixtures;
-#[cfg(feature = "std")]
-use crate::io_err;
-#[cfg(feature = "alloc")]
-use codec_driver::{codec_all, run_codec_chunked};
-#[cfg(feature = "alloc")]
-use gzip_fixtures::{BOMB, G1};
+use crate::common::codec::{BOMB, G1};
 
 #[test]
 fn crc32_adler32_identity_codec_and_decompression_guard_no_std() {
@@ -614,7 +606,7 @@ mod std_tests {
     use std::io::{Cursor, ErrorKind, Read, Write};
 
     use super::codec_all;
-    use super::io_err::assert_io_err;
+    use crate::common::io::assert_io_err;
     use marbhttp_body::body::{Body, BodyFrame, Empty, Full};
     use marbhttp_body::codec::{
         BoundedDecoder, CodecError, CodecProgress, CodecReader, CodecWriter, CompressionLevel, DecompressionGuardConfig, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, StreamCodec, ZlibDecoder, ZlibEncoder,
@@ -635,7 +627,7 @@ mod std_tests {
         }
     }
 
-    use crate::std_helpers::mk_br_cursor as mk_br;
+    use crate::common::io::mk_br_cursor as mk_br;
 
     #[test]
     fn body_reader_direct_read_to_end_cl_chunked_close_and_limit_sync() {
@@ -1154,7 +1146,7 @@ fn vec_flush_sink_atomic_rollback_and_failed_flush_no_stale_bytes() {
     assert_eq!((parts[0].name_str(), parts[0].body_str().unwrap()), (Some("clean"), "yes"));
 
     // 4. Failed flush (io::Error) must clear staged buffer and never resurrect stale bytes on subsequent writes.
-    let mut sw = SseWriter::new(fail_writer::FailOnceWriter::new(io::ErrorKind::BrokenPipe, "simulated flush failure"), SseEncoder::new());
+    let mut sw = SseWriter::new(crate::common::io::FailOnceWriter::new(io::ErrorKind::BrokenPipe, "simulated flush failure"), SseEncoder::new());
     let stale_payload = vec![b'Z'; 5000];
     let io_err = sw.comment(&stale_payload).unwrap_err();
     assert!(matches!(io_err, SseWriteError::Io(ref e) if e.kind() == io::ErrorKind::BrokenPipe));

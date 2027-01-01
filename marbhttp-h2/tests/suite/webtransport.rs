@@ -33,7 +33,7 @@ fn wt_handshake_subprotocols_and_origin_validation() {
     assert!(!check_same_origin(b"http://wt.example", b"https", b"wt.example"));
     assert!(!check_same_origin(b"null", b"https", b"wt.example"));
 
-    let (mut srv, mut cli) = ext_connect_pair(H2Config::new());
+    let (mut srv, mut cli) = ext_connect_pair(super::common::h2_cfg());
     let mut wire = Vec::new();
     let base = webtransport_request_headers_with_protocols(b"wt.example", b"/wt/chat", &offered);
     let mut req = base.to_vec();
@@ -151,7 +151,7 @@ fn wt_session_multiplexing_flow_control_and_anti_dos_over_h2() {
     assert_eq!(cli_wt.open_stream(WebTransportStreamDir::Uni), Err(H2Error::MaxConcurrentStreamsExceeded));
 
     // Pipe WebTransport capsules through a live H2Connection Extended CONNECT stream!
-    let (mut h2_srv, mut h2_cli) = ext_connect_pair(H2Config::new());
+    let (mut h2_srv, mut h2_cli) = ext_connect_pair(super::common::h2_cfg());
     let h2_sid = open_ext_connect(&mut h2_cli, &mut h2_srv, b"/wt");
 
     let mut cap_wire = Vec::new();
@@ -322,7 +322,7 @@ fn hardened_h2_config_secure_defaults_and_opt_in_regression() {
     assert!(sec.max_connection_idle_us > 0);
 
     // 1. Missing preface and missing initial SETTINGS rejected.
-    let mut srv = H2Connection::new(sec);
+    let mut srv = super::common::srv_cfg(sec);
     let good_req = hdr_f(1, true, true, &enc_headers(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/")], 0));
     assert_eq!(srv.feed_frame(&good_req), Err(H2Error::InvalidPreface));
     srv.feed_preface(CLIENT_PREFACE).unwrap();
@@ -342,11 +342,11 @@ fn hardened_h2_config_secure_defaults_and_opt_in_regression() {
     assert!(H2Connection::from_h2c_upgrade(sec.with_h2c_upgrade(true), &upg).is_ok());
 
     // 4. Explicit lenient preface opt-out works for test/cleartext harnesses.
-    let mut lenient = H2Connection::new(sec.with_lenient_preface());
+    let mut lenient = super::common::srv_cfg(sec.with_lenient_preface());
     assert!(matches!(lenient.feed_frame(&good_req), Ok((H2Event::RequestHeaders { stream_id: 1, .. }, _))));
 
     // 5. Timeout guards fire under poll_timers on H2Config::secure().
-    let mut timed = H2Connection::new(sec);
+    let mut timed = super::common::srv_cfg(sec);
     let mut out = Vec::new();
     timed.send_local_settings(&mut out).unwrap();
     out.clear();
@@ -405,8 +405,8 @@ fn h2c_101_upgrade_response_rejects_forbidden_headers_and_multi_protocol_upgrade
 #[test]
 fn h2_webtransport_settings_negotiation_and_e2e_capsule_routing() {
     // 1. Default H2Config does NOT advertise WebTransport settings.
-    let mut default_srv = H2Connection::new(H2Config::new());
-    let mut default_cli = H2Connection::new_client(H2Config::new());
+    let mut default_srv = super::common::srv();
+    let mut default_cli = super::common::cli();
     let mut wire = Vec::new();
     default_srv.send_local_settings(&mut wire).unwrap();
     default_cli.feed_frame(&wire).unwrap();
@@ -420,8 +420,8 @@ fn h2_webtransport_settings_negotiation_and_e2e_capsule_routing() {
     let cli_wt_cfg =
         WebTransportConfig::new().with_initial_max_data(256_000).with_initial_max_stream_data_uni(32_000).with_initial_max_stream_data_bidi(64_000).with_initial_max_streams_uni(8).with_initial_max_streams_bidi(12);
 
-    let mut srv = H2Connection::new(H2Config::new().with_wt_max_sessions(4));
-    let mut cli = H2Connection::new_client(H2Config::new().with_wt_max_sessions(2));
+    let mut srv = super::common::srv_cfg(super::common::h2_cfg().with_wt_max_sessions(4));
+    let mut cli = super::common::cli_cfg(super::common::h2_cfg().with_wt_max_sessions(2));
     srv.set_local_wt_settings(&srv_wt_cfg);
     cli.set_local_wt_settings(&cli_wt_cfg);
 
@@ -556,7 +556,7 @@ fn webtransport_stop_sending_reclaims_streams_without_leaks_and_validates_scheme
     assert_eq!(srv.send_stop_sending_capsule(oob_uni, 1, &mut out), Err(H2Error::MaxConcurrentStreamsExceeded));
 
     // 6. Scheme validation in parse_webtransport_request accepts https/http and rejects ftp/ws.
-    let mut h2_srv = H2Connection::new(H2Config::new().with_enable_connect_protocol(true));
+    let mut h2_srv = super::common::srv_cfg(super::common::h2_cfg().with_enable_connect_protocol(true));
     for (sid, scheme, expect_ok) in [(1u32, b"https".as_slice(), true), (3, b"http", true), (5, b"ftp", false), (7, b"wss", false)] {
         let blk = enc_headers(&[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", scheme), (b":authority", b"wt.example"), (b":path", b"/wt")], 0);
         let (H2Event::RequestHeaders { head, .. }, _) = h2_srv.feed_frame(&hdr_f(sid, false, true, &blk)).unwrap() else { panic!("expected RequestHeaders") };
@@ -667,7 +667,7 @@ fn webtransport_reclamation_under_out_of_order_closed_set_pressure_never_leaks_s
 }
 
 #[test]
-fn wave114_send_reset_stream_capsule_enforces_stream_id_bounds_transactionally() {
+fn send_reset_stream_capsule_enforces_stream_id_bounds_transactionally() {
     let cfg = WebTransportConfig::new().with_initial_max_streams_bidi(4).with_initial_max_streams_uni(4);
     let mut srv = WebTransportSession::new(H2Role::Server, cfg);
     let mut cli = WebTransportSession::new(H2Role::Client, cfg);
@@ -709,10 +709,10 @@ fn wave114_send_reset_stream_capsule_enforces_stream_id_bounds_transactionally()
 }
 
 #[test]
-fn wave114_send_data_segments_and_batch_segments_parity() {
-    let mut cfg = H2Config::new().with_max_frame_size(16_384);
+fn send_data_segments_and_batch_segments_parity() {
+    let mut cfg = super::common::h2_cfg().with_max_frame_size(16_384);
     cfg.initial_window_size = 65_535;
-    let (mut cli, mut srv, mut hdr_wire) = (H2Connection::new_client(cfg), H2Connection::new(cfg), Vec::new());
+    let (mut cli, mut srv, mut hdr_wire) = (super::common::cli_cfg(cfg), super::common::srv_cfg(cfg), Vec::new());
     let sid = cli.send_request(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"seg.example"), (b":path", b"/upload")], false, &mut hdr_wire).unwrap();
     srv.feed_frame(&hdr_wire).unwrap();
 

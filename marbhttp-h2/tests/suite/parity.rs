@@ -4,13 +4,13 @@ use marbhttp_h2::*;
 
 #[test]
 fn outbound_control_reply_queue_fifo_partial_drain_and_limit() {
-    let cfg = H2Config::new();
+    let cfg = super::common::h2_cfg();
     assert_eq!((cfg.max_outbound_control_frames, cfg.max_peer_reset_streams), (1_000, 64));
 
     let post_cl2 = enc_headers(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"q.test"), (b":path", b"/cl"), (b"content-length", b"2")], 0);
     let bad_hdr = enc_headers(&get5(b"q.test", b"/bad", b"connection", b"keep-alive"), 0);
 
-    let mut srv = H2Connection::new(H2Config::new().with_max_outbound_control_frames(3));
+    let mut srv = super::common::srv_cfg(super::common::h2_cfg().with_max_outbound_control_frames(3));
     let mut out = Vec::new();
     srv.feed_frame_into(&hdr_f(1, false, true, &post_cl2), &mut out).unwrap();
 
@@ -64,7 +64,7 @@ fn outbound_control_reply_queue_fifo_partial_drain_and_limit() {
 
 #[test]
 fn outbound_control_reply_queue_coalesces_conn_window_updates() {
-    let mut srv = H2Connection::new(H2Config::new().with_max_outbound_control_frames(2));
+    let mut srv = super::common::srv_cfg(super::common::h2_cfg().with_max_outbound_control_frames(2));
     let mut out = Vec::new();
     let req_blk = enc_headers(&post4(b"coal.test", b"/up"), 0);
     srv.feed_frame_into(&hdr_f(1, false, true, &req_blk), &mut out).unwrap();
@@ -98,7 +98,7 @@ fn configurable_max_peer_reset_streams_retention_eviction_and_zero() {
     let req_blk = enc_headers(&post4(b"rst.test", b"/s"), 0);
 
     // 1. Retaining > 64 peer-reset streams (128).
-    let mut srv_large = H2Connection::new(H2Config::new().with_max_concurrent_streams(256).with_max_rst_stream_per_conn(256).with_max_control_frames(1_000).with_max_peer_reset_streams(128));
+    let mut srv_large = super::common::srv_cfg(super::common::h2_cfg().with_max_concurrent_streams(256).with_max_rst_stream_per_conn(256).with_max_control_frames(1_000).with_max_peer_reset_streams(128));
     for i in 0u32..128 {
         let sid = 2 * i + 1;
         srv_large.feed_frame(&hdr_f(sid, false, true, &req_blk)).unwrap();
@@ -109,7 +109,7 @@ fn configurable_max_peer_reset_streams_retention_eviction_and_zero() {
     assert_eq!(srv_large.feed_frame(&data_f(255, true, b"late")), Err(H2Error::StreamClosed));
 
     // 2. Small cap (4) evicts oldest peer-reset stream IDs FIFO -> ConnectionStreamClosed.
-    let mut srv_small = H2Connection::new(H2Config::new().with_max_rst_stream_per_conn(32).with_max_control_frames(100).with_max_peer_reset_streams(4));
+    let mut srv_small = super::common::srv_cfg(super::common::h2_cfg().with_max_rst_stream_per_conn(32).with_max_control_frames(100).with_max_peer_reset_streams(4));
     for i in 0u32..6 {
         let sid = 2 * i + 1;
         srv_small.feed_frame(&hdr_f(sid, false, true, &req_blk)).unwrap();
@@ -122,7 +122,7 @@ fn configurable_max_peer_reset_streams_retention_eviction_and_zero() {
     assert_eq!(srv_small.feed_frame(&data_f(11, true, b"x")), Err(H2Error::StreamClosed));
 
     // 3. Zero cap retains none -> ConnectionStreamClosed immediately.
-    let mut srv_zero = H2Connection::new(H2Config::new().with_max_peer_reset_streams(0));
+    let mut srv_zero = super::common::srv_cfg(super::common::h2_cfg().with_max_peer_reset_streams(0));
     srv_zero.feed_frame(&hdr_f(1, false, true, &req_blk)).unwrap();
     srv_zero.feed_frame(&rst_f(1)).unwrap();
     assert_eq!(srv_zero.feed_frame(&data_f(1, true, b"x")), Err(H2Error::ConnectionStreamClosed));
@@ -130,8 +130,8 @@ fn configurable_max_peer_reset_streams_retention_eviction_and_zero() {
 
 #[test]
 fn connection_stats_snapshot_and_hpack_encoder_getter() {
-    let mut srv = H2Connection::new(H2Config::new().with_enable_push(true));
-    let mut cli = H2Connection::new_client(H2Config::new().with_enable_push(true));
+    let mut srv = super::common::srv_cfg(super::common::h2_cfg().with_enable_push(true));
+    let mut cli = super::common::cli_cfg(super::common::h2_cfg().with_enable_push(true));
 
     // Before any ColdQueues or OutboundEncoder allocation: O(1) read-only inspection.
     let s0: H2ConnectionStats = srv.stats();
@@ -192,12 +192,12 @@ fn connection_stats_snapshot_and_hpack_encoder_getter() {
 
 #[test]
 fn config_use_huffman_toggle_controls_outbound_encoder() {
-    assert!(H2Config::new().use_huffman);
-    assert!(!H2Config::new().with_use_huffman(false).use_huffman);
+    assert!(super::common::h2_cfg().use_huffman);
+    assert!(!super::common::h2_cfg().with_use_huffman(false).use_huffman);
 
     let hdrs = [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"huffman.example.com"), (b":path", b"/v1/diagnostic/resource/path"), (b"x-custom-trace", b"aaaaaaaaaaaaaaaaaaaaaaaa")];
 
-    let (mut cli_huff, mut cli_plain) = (H2Connection::new_client(H2Config::new().with_use_huffman(true)), H2Connection::new_client(H2Config::new().with_use_huffman(false)));
+    let (mut cli_huff, mut cli_plain) = (super::common::cli_cfg(super::common::h2_cfg().with_use_huffman(true)), super::common::cli_cfg(super::common::h2_cfg().with_use_huffman(false)));
     let (mut srv_huff, mut srv_plain) = (srv(), srv());
     let (mut w_huff, mut w_plain) = (Vec::new(), Vec::new());
 
@@ -301,7 +301,7 @@ fn send_data_vectored_partial_window_truncation_and_padding_rollback() {
     assert_eq!((pf(&wire).0, cli.stream_state(sid2)), (Frame::Data { stream_id: sid2, end_stream: true, data: b"", pad_len: 0 }, StreamState::HalfClosedLocal));
 
     // 2. Padded vectored DATA with RandomRange + BufferTooSmall restores padding_rng_state deterministically.
-    let pad_cfg = H2Config::new().with_outbound_padding(H2PaddingPolicy::RandomRange { min: 2, max: 14 });
+    let pad_cfg = super::common::h2_cfg().with_outbound_padding(H2PaddingPolicy::RandomRange { min: 2, max: 14 });
     let mut c_a = H2Connection::new_client_with_seed(pad_cfg, 0xCAFE_BABE);
     let mut c_b = H2Connection::new_client_with_seed(pad_cfg, 0xCAFE_BABE);
     let mut dummy = Vec::new();
@@ -321,7 +321,7 @@ fn send_data_vectored_partial_window_truncation_and_padding_rollback() {
     assert!(data == b"hello world" && end_stream && (2..=14).contains(&pad_len));
 
     // BoundedVecSink path works without panics or partial writes.
-    let mut c_c = H2Connection::new_client(H2Config::new().with_outbound_padding(H2PaddingPolicy::Fixed(4)));
+    let mut c_c = super::common::cli_cfg(super::common::h2_cfg().with_outbound_padding(H2PaddingPolicy::Fixed(4)));
     dummy.clear();
     let sc = c_c.send_request(&post4(b"pad.test", b"/bvs"), false, &mut dummy).unwrap();
     let mut bvs_buf = Vec::new();
@@ -352,7 +352,7 @@ fn streaming_continuation_decoding_arbitrary_splits_and_early_guards() {
     );
     assert!(wire_block.len() > 20);
 
-    let mut srv = H2Connection::new(H2Config::new().with_max_continuation_frames(256).with_max_control_frames(1_000));
+    let mut srv = super::common::srv_cfg(super::common::h2_cfg().with_max_continuation_frames(256).with_max_control_frames(1_000));
     // Split every single byte across HEADERS + N CONTINUATION frames, plus an empty CONTINUATION in the middle.
     let mut frags: Vec<&[u8]> = wire_block.chunks(1).collect();
     frags.insert(frags.len() / 2, b"");
@@ -378,7 +378,7 @@ fn streaming_continuation_decoding_arbitrary_splits_and_early_guards() {
     assert_eq!(decoded[6], (b"x-custom-beta".as_slice(), b"beta-value-1234567890".as_slice(), false));
 
     // 2. Early HPACK bomb rejection on the very first HEADERS fragment before END_HEADERS arrives.
-    let mut bomb_srv = H2Connection::new(H2Config::new().with_max_header_list_size(256));
+    let mut bomb_srv = super::common::srv_cfg(super::common::h2_cfg().with_max_header_list_size(256));
     let mut bomb_enc = HpackEncoder::new(4096);
     let mut bomb_frag = Vec::new();
     let big_val = vec![b'a'; 128];
@@ -387,7 +387,7 @@ fn streaming_continuation_decoding_arbitrary_splits_and_early_guards() {
     assert_eq!(bomb_srv.feed_frame(&hdr_f(1, true, false, &bomb_frag)), Err(H2Error::HeaderListTooLarge));
 
     // 3. Truncated HPACK representation at END_HEADERS returns CompressionError.
-    let mut trunc_srv = H2Connection::new(H2Config::new());
+    let mut trunc_srv = super::common::srv();
     let trunc_h = hdr_f(1, true, false, &wire_block[..wire_block.len() - 3]);
     let (ev, _) = trunc_srv.feed_frame(&trunc_h).unwrap();
     assert_eq!(ev, H2Event::ContinuationPending { stream_id: 1 });
@@ -396,7 +396,7 @@ fn streaming_continuation_decoding_arbitrary_splits_and_early_guards() {
     assert_eq!(trunc_srv.feed_frame(&end_cf), Err(H2Error::CompressionError));
 
     // 4. Interleaved non-CONTINUATION frame during streaming CONTINUATION returns ContinuationRequired.
-    let mut ord_srv = H2Connection::new(H2Config::new());
+    let mut ord_srv = super::common::srv();
     ord_srv.feed_frame(&hdr_f(1, true, false, &wire_block[..4])).unwrap();
     assert_eq!(ord_srv.feed_frame(&ping_f(false, *b"12345678")), Err(H2Error::ContinuationRequired));
 }
@@ -404,12 +404,12 @@ fn streaming_continuation_decoding_arbitrary_splits_and_early_guards() {
 #[test]
 fn max_send_frame_size_caps_and_splits_all_outbound_frames() {
     // Clamping checks.
-    assert_eq!(H2Config::new().with_max_send_frame_size(0).max_send_frame_size, 0);
-    assert_eq!(H2Config::new().with_max_send_frame_size(10).max_send_frame_size, 64);
-    assert_eq!(H2Config::new().with_max_send_frame_size(20_000_000).max_send_frame_size, MAX_MAX_FRAME_SIZE);
+    assert_eq!(super::common::h2_cfg().with_max_send_frame_size(0).max_send_frame_size, 0);
+    assert_eq!(super::common::h2_cfg().with_max_send_frame_size(10).max_send_frame_size, 64);
+    assert_eq!(super::common::h2_cfg().with_max_send_frame_size(20_000_000).max_send_frame_size, MAX_MAX_FRAME_SIZE);
 
-    let mut cli = H2Connection::new_client(H2Config::new().with_max_send_frame_size(128));
-    let mut srv = H2Connection::new(H2Config::new().with_max_continuation_frames(32));
+    let mut cli = super::common::cli_cfg(super::common::h2_cfg().with_max_send_frame_size(128));
+    let mut srv = super::common::srv_cfg(super::common::h2_cfg().with_max_continuation_frames(32));
     assert_eq!(cli.effective_max_send_frame_size(), 128);
     // Peer advertises 32 KiB, but local cap of 128 must still win.
     cli.feed_frame(&set1(SettingId::MaxFrameSize, 32_768)).unwrap();
@@ -466,9 +466,9 @@ fn max_send_frame_size_caps_and_splits_all_outbound_frames() {
 #[test]
 fn rfc9113_cookie_crumbling_and_recombination_e2e_and_helpers() {
     // 1. Client with crumble_cookies splits `cookie` on `;` (trimming SP/HTAB, skipping empty crumbs) on the wire.
-    let mut cli = H2Connection::new_client(H2Config::new().with_crumble_cookies(true));
-    let mut srv_raw = H2Connection::new(H2Config::new());
-    let mut srv_comb = H2Connection::new(H2Config::new().with_recombine_cookies(true));
+    let mut cli = super::common::cli_cfg(super::common::h2_cfg().with_crumble_cookies(true));
+    let mut srv_raw = super::common::srv();
+    let mut srv_comb = super::common::srv_cfg(super::common::h2_cfg().with_recombine_cookies(true));
 
     let mut wire = Vec::new();
     cli.send_request_with_modes(
@@ -527,8 +527,8 @@ fn rfc9113_cookie_crumbling_and_recombination_e2e_and_helpers() {
 
 #[test]
 fn send_data_vectored_segments_zero_copy_multiframe_and_partial() {
-    let mut cli = H2Connection::new_client(H2Config::new().with_max_send_frame_size(64));
-    let mut srv = H2Connection::new(H2Config::new().with_initial_window_size(100));
+    let mut cli = super::common::cli_cfg(super::common::h2_cfg().with_max_send_frame_size(64));
+    let mut srv = super::common::srv_cfg(super::common::h2_cfg().with_initial_window_size(100));
     let mut s_wire = Vec::new();
     srv.send_local_settings(&mut s_wire).unwrap();
     cli.feed_frame(&s_wire).unwrap();
@@ -571,8 +571,8 @@ fn send_data_vectored_segments_zero_copy_multiframe_and_partial() {
     assert_eq!(reassembled, expected);
 
     // 2. Partial zero-copy vectored emission truncates cleanly at send window and defers END_STREAM.
-    let mut cli2 = H2Connection::new_client(H2Config::new());
-    let mut srv2 = H2Connection::new(H2Config::new().with_initial_window_size(10));
+    let mut cli2 = super::common::cli();
+    let mut srv2 = super::common::srv_cfg(super::common::h2_cfg().with_initial_window_size(10));
     s_wire.clear();
     srv2.send_local_settings(&mut s_wire).unwrap();
     cli2.feed_frame(&s_wire).unwrap();
@@ -605,8 +605,8 @@ fn send_data_vectored_segments_zero_copy_multiframe_and_partial() {
 
 #[test]
 fn feed_frames_batch_progress_preserves_consumed_offset_on_mid_batch_error() {
-    let mut cli = H2Connection::new_client(H2Config::new());
-    let mut srv = H2Connection::new(H2Config::new().with_require_preface(false));
+    let mut cli = super::common::cli();
+    let mut srv = super::common::srv_cfg(super::common::h2_cfg().with_require_preface(false));
     let req = get4(b"batch.test", b"/ok");
 
     // Build 3 consecutive complete HEADERS frames in one buffer.
@@ -696,8 +696,8 @@ fn feed_frames_batch_progress_preserves_consumed_offset_on_mid_batch_error() {
 #[test]
 fn send_data_segments_partial_zero_window_backpressure_parity() {
     // 1. Zero peer stream window -> Ok((FrameSegments::empty(), 0)) and Ok((0, 0)) without FlowControlError.
-    let mut cli = H2Connection::new_client(H2Config::new());
-    let mut srv = H2Connection::new(H2Config::new().with_initial_window_size(0));
+    let mut cli = super::common::cli();
+    let mut srv = super::common::srv_cfg(super::common::h2_cfg().with_initial_window_size(0));
     let mut s_wire = Vec::new();
     srv.send_local_settings(&mut s_wire).unwrap();
     cli.feed_frame(&s_wire).unwrap();
@@ -735,8 +735,8 @@ fn send_data_segments_partial_zero_window_backpressure_parity() {
     assert_eq!((sent2, seg2.payload_segment(), cli.stream_state(sid)), (2, b"lo".as_slice(), StreamState::HalfClosedLocal));
 
     // 2. Zero connection send window (stream window > 0) -> zero progress on both partial segment encoders.
-    let mut cli_c = H2Connection::new_client(H2Config::new());
-    let mut srv_c = H2Connection::new(H2Config::new());
+    let mut cli_c = super::common::cli();
+    let mut srv_c = super::common::srv();
     let sid_a = send_req_sid(&mut cli_c, &mut srv_c, &post4(b"cwin.test", b"/a"), false);
     let sid_b = send_req_sid(&mut cli_c, &mut srv_c, &post4(b"cwin.test", b"/b"), false);
     let drain = vec![b'x'; 65_535];

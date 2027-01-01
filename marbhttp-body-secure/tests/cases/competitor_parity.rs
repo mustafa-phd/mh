@@ -6,13 +6,6 @@
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
-#[cfg(feature = "alloc")]
-use crate::body_drain;
-#[cfg(feature = "alloc")]
-use crate::codec_driver;
-#[cfg(feature = "std")]
-use crate::io_err;
-
 #[cfg(feature = "std")]
 use crate::clock;
 #[cfg(feature = "alloc")]
@@ -23,20 +16,20 @@ use marbhttp_body_secure::multipart::{MultipartBody, MultipartBodyBuilder, Multi
 use marbhttp_body_secure::{Body, Full, SecureDecompressionConfig};
 #[cfg(feature = "std")]
 use {
+    crate::common::io::assert_io_err,
     clock::CountingClock as TestClock,
     core::time::Duration,
-    io_err::assert_io_err,
     marbhttp_body_secure::timeout::{BodyTimeoutConfig, BodyTimeoutError, TimeoutReader},
     marbhttp_body_secure::SecureBodyConfig,
     std::io::{self, Cursor, ErrorKind, Read},
 };
 
 #[cfg(feature = "alloc")]
-use crate::body_drain::assert_send;
+use crate::common::codec::assert_send;
 
 #[cfg(feature = "alloc")]
 fn compress_deflate_gzip(data: &[u8]) -> alloc::vec::Vec<u8> {
-    codec_driver::codec_all(GzipEncoder::new(), &codec_driver::codec_all(ZlibEncoder::new(), data).unwrap()).unwrap()
+    crate::common::codec::codec_all(GzipEncoder::new(), &crate::common::codec::codec_all(ZlibEncoder::new(), data).unwrap()).unwrap()
 }
 
 #[cfg(feature = "alloc")]
@@ -56,7 +49,7 @@ fn secure_multipart_body_builder_send_and_policy_enforcement() {
         .unwrap()
         .build()
         .unwrap();
-    let wire = body_drain::drain_body_data(body.boxed()).unwrap();
+    let wire = crate::common::codec::drain_body_data(body.boxed()).unwrap();
     assert!(wire.windows(16).any(|w| w == b"X-Digest: sha256"));
 
     let mk_b = |bnd: &[u8], cfg: SecureMultipartConfig| SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(bnd, cfg).unwrap();
@@ -168,16 +161,16 @@ fn secure_decompression_stacked_encoding_and_bomb_rejection() {
 
     let plain = b"Secure stacked Content-Encoding payload ".repeat(32);
     let stacked = compress_deflate_gzip(&plain);
-    assert_eq!(body_drain::drain_body_data(cfg.body_for_encoding(Full::new(stacked.clone()), b"deflate, gzip").unwrap()).unwrap(), plain);
+    assert_eq!(crate::common::codec::drain_body_data(cfg.body_for_encoding(Full::new(stacked.clone()), b"deflate, gzip").unwrap()).unwrap(), plain);
     assert_eq!(cfg.with_max_encoding_depth(1).body_for_encoding(Full::new(stacked), b"deflate, gzip").unwrap_err(), CodecError::EncodingDepthExceeded);
     assert_eq!(cfg.body_for_encoding(Full::new(alloc::vec::Vec::<u8>::new()), b"lz4").unwrap_err(), CodecError::UnsupportedEncoding);
 
     let bomb_stacked = compress_deflate_gzip(&alloc::vec![0u8; 256 * 1024]);
     assert!(bomb_stacked.len() < 1024);
     let ratio_cfg = SecureDecompressionConfig::new().with_max_output_bytes(1024 * 1024).with_max_expansion_ratio(20).with_ratio_grace_bytes(4096);
-    assert_eq!(body_drain::drain_body_data(ratio_cfg.body_for_encoding(Full::new(bomb_stacked.clone()), b"deflate, gzip").unwrap()), Err(CodecError::ExpansionRatioExceeded));
+    assert_eq!(crate::common::codec::drain_body_data(ratio_cfg.body_for_encoding(Full::new(bomb_stacked.clone()), b"deflate, gzip").unwrap()), Err(CodecError::ExpansionRatioExceeded));
     let cap_cfg = SecureDecompressionConfig::new().with_max_output_bytes(16 * 1024).with_max_expansion_ratio(0);
-    assert_eq!(body_drain::drain_body_data(cap_cfg.body_for_encoding(Full::new(bomb_stacked), b"deflate, gzip").unwrap()), Err(CodecError::DecompressedTooLarge));
+    assert_eq!(crate::common::codec::drain_body_data(cap_cfg.body_for_encoding(Full::new(bomb_stacked), b"deflate, gzip").unwrap()), Err(CodecError::DecompressedTooLarge));
 }
 
 #[cfg(feature = "std")]
