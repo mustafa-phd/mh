@@ -784,6 +784,36 @@ pub trait SseStreamEncoder {
     fn wire_written(&self) -> u64;
     #[doc = "Resets the encoder for a new stream."]
     fn reset(&mut self);
+    #[cfg(feature = "std")]
+    #[doc = "Writes a `data:` payload directly to `writer` using vectored [`std::io::IoSlice`] I/O when supported."]
+    #[inline]
+    fn write_data_vectored<W: std::io::Write>(&mut self, data: &[u8], writer: &mut W, scratch: &mut std::vec::Vec<u8>) -> Result<usize, SseWriteError> {
+        crate::io::run_vec_flush_sink(writer, scratch, |s| self.data(data, s))
+    }
+    #[cfg(feature = "std")]
+    #[doc = "Writes an `event: <type>\\n` line directly to `writer` using vectored [`std::io::IoSlice`] I/O when supported."]
+    #[inline]
+    fn write_event_vectored<W: std::io::Write>(&mut self, event_type: &[u8], writer: &mut W, scratch: &mut std::vec::Vec<u8>) -> Result<usize, SseWriteError> {
+        crate::io::run_vec_flush_sink(writer, scratch, |s| self.event(event_type, s))
+    }
+    #[cfg(feature = "std")]
+    #[doc = "Writes an `id: <id>\\n` line directly to `writer` using vectored [`std::io::IoSlice`] I/O when supported."]
+    #[inline]
+    fn write_id_vectored<W: std::io::Write>(&mut self, id: &[u8], writer: &mut W, scratch: &mut std::vec::Vec<u8>) -> Result<usize, SseWriteError> {
+        crate::io::run_vec_flush_sink(writer, scratch, |s| self.id(id, s))
+    }
+    #[cfg(feature = "std")]
+    #[doc = "Writes a `: <text>\\n` comment line directly to `writer` using vectored [`std::io::IoSlice`] I/O when supported."]
+    #[inline]
+    fn write_comment_vectored<W: std::io::Write>(&mut self, text: &[u8], writer: &mut W, scratch: &mut std::vec::Vec<u8>) -> Result<usize, SseWriteError> {
+        crate::io::run_vec_flush_sink(writer, scratch, |s| self.comment(text, s))
+    }
+    #[cfg(feature = "std")]
+    #[doc = "Atomically encodes and writes a complete [`SseEvent`] directly to `writer` using vectored [`std::io::IoSlice`] I/O when supported."]
+    #[inline]
+    fn write_encode_event_vectored<W: std::io::Write>(&mut self, ev: &SseEvent<'_>, writer: &mut W, scratch: &mut std::vec::Vec<u8>) -> Result<usize, SseWriteError> {
+        crate::io::run_vec_flush_sink(writer, scratch, |s| self.encode_event(ev, s))
+    }
 }
 #[doc(hidden)]
 #[macro_export]
@@ -813,7 +843,288 @@ macro_rules! impl_sse_stream_encoder {
         }
     };
 }
-impl_sse_stream_encoder!(impl<P: SseEncodePolicy> for SseEncoder<P> => |s| s);
+#[cfg(feature = "std")]
+impl<P: SseEncodePolicy> SseEncoder<P> {
+    #[inline]
+    fn write_single_vectored<W: std::io::Write>(&mut self, prefix: &'static [u8], value: &[u8], writer: &mut W) -> Result<usize, SseWriteError> {
+        bail_if!(has_cr_lf_or_nul(value), SseWriteError::Sse(SE::InvalidField));
+        let total = prefix.len().checked_add(value.len()).and_then(|n| n.checked_add(1)).ok_or(SseWriteError::Sse(SE::SinkOverflow))?;
+        let iov = [std::io::IoSlice::new(prefix), std::io::IoSlice::new(value), std::io::IoSlice::new(b"\n")];
+        crate::io::write_all_io_slices(writer, &iov)?;
+        Ok(self.record(total))
+    }
+    #[inline]
+    fn write_checked_field_vectored<W: std::io::Write>(&mut self, prefix: &'static [u8], value: &[u8], writer: &mut W) -> Result<usize, SseWriteError> {
+        let line_len = prefix.len().saturating_add(value.len());
+        self.check_field_budget(line_len)?;
+        let n = self.write_single_vectored(prefix, value, writer)?;
+        self.commit_field_budget(line_len);
+        Ok(n)
+    }
+    #[inline]
+    fn emit_data_lines_vectored<W: std::io::Write>(data: &[u8], first_eol: Option<usize>, trailing_nl: bool, writer: &mut W) -> Result<usize, SseWriteError> {
+        let mut iov = [std::io::IoSlice::new(&[]); 32];
+        let mut cnt = 0usize;
+        let mut total = 0usize;
+        let mut rem = data;
+        let mut eol = first_eol;
+        loop {
+            let seg = eol.map_or(rem, |i| &rem[..i]);
+            if cnt + 3 > iov.len() {
+                crate::io::write_all_io_slices(writer, &iov[..cnt])?;
+                cnt = 0;
+            }
+            if seg.is_empty() {
+                iov[cnt] = std::io::IoSlice::new(b"data:\n");
+                cnt += 1;
+                total = total.checked_add(6).ok_or(SseWriteError::Sse(SE::SinkOverflow))?;
+            } else {
+                iov[cnt] = std::io::IoSlice::new(b"data: ");
+                iov[cnt + 1] = std::io::IoSlice::new(seg);
+                iov[cnt + 2] = std::io::IoSlice::new(b"\n");
+                cnt += 3;
+                total = total.checked_add(7).and_then(|n| n.checked_add(seg.len())).ok_or(SseWriteError::Sse(SE::SinkOverflow))?;
+            }
+            let Some(i) = eol else { break };
+            rem = &rem[i + 1 + usize::from(rem[i] == b'\r' && rem.get(i + 1) == Some(&b'\n'))..];
+            eol = find_eol_simd(rem);
+        }
+        if trailing_nl {
+            if cnt == iov.len() {
+                crate::io::write_all_io_slices(writer, &iov[..cnt])?;
+                cnt = 0;
+            }
+            iov[cnt] = std::io::IoSlice::new(b"\n");
+            cnt += 1;
+            total = total.checked_add(1).ok_or(SseWriteError::Sse(SE::SinkOverflow))?;
+        }
+        if cnt > 0 {
+            crate::io::write_all_io_slices(writer, &iov[..cnt])?;
+        }
+        Ok(total)
+    }
+    #[inline]
+    fn validate_data_lines_budget(base_wire: u64, data: &[u8], first_eol: Option<usize>, cfg: &SseConfig, fields: &mut usize, ev_bytes: &mut usize, wire: &mut usize) -> Result<(), SE> {
+        let (mut rem, mut eol) = (data, first_eol);
+        loop {
+            let seg = eol.map_or(rem, |i| &rem[..i]);
+            let ll = if seg.is_empty() { 5 } else { 6usize.saturating_add(seg.len()) };
+            Self::check_field_budget_raw(cfg, ll, 1, base_wire, fields, ev_bytes, wire)?;
+            let Some(i) = eol else { return Ok(()) };
+            rem = &rem[i + 1 + usize::from(rem[i] == b'\r' && rem.get(i + 1) == Some(&b'\n'))..];
+            eol = find_eol_simd(rem);
+        }
+    }
+    #[inline]
+    fn write_data_vectored_impl<W: std::io::Write>(&mut self, data: &[u8], writer: &mut W) -> Result<usize, SseWriteError> {
+        let first_eol = find_eol_simd(data);
+        if let Some(cfg) = self.policy.limits() {
+            let (mut f, mut b) = self.policy.counters_mut().map_or((0, 0), |(ef, eb, _)| (*ef, *eb));
+            let mut w = 0usize;
+            Self::validate_data_lines_budget(self.wire_written, data, first_eol, &cfg, &mut f, &mut b, &mut w)?;
+            let n = Self::emit_data_lines_vectored(data, first_eol, false, writer)?;
+            if let Some((ef, eb, _)) = self.policy.counters_mut() {
+                (*ef, *eb) = (f, b);
+            }
+            return Ok(self.record(n));
+        }
+        let n = Self::emit_data_lines_vectored(data, first_eol, false, writer)?;
+        Ok(self.record(n))
+    }
+    #[inline]
+    fn write_encode_event_vectored_impl<W: std::io::Write>(&mut self, ev: &SseEvent<'_>, writer: &mut W) -> Result<usize, SseWriteError> {
+        let cfg = self.policy.limits();
+        let (mut fields, mut ev_bytes, mut c_bytes) = self.policy.counters_mut().map_or((0, 0, 0), |(ef, eb, cb)| (*ef, *eb, *cb));
+        let (base_wire, mut wire, mut base_len) = (self.wire_written, 0usize, 0usize);
+        if let Some(text) = ev.comment {
+            if text.is_empty() {
+                if let Some(ref c) = cfg {
+                    bail_if!(1 > c.max_line_bytes, SseWriteError::Sse(SE::LineTooLong));
+                    wire = wire.saturating_add(2);
+                    bail_if!(base_wire.saturating_add(wire as u64) > c.max_stream_bytes, SseWriteError::Sse(SE::StreamTooLarge));
+                }
+                base_len = base_len.checked_add(2).ok_or(SseWriteError::Sse(SE::SinkOverflow))?;
+            } else {
+                if let Some(ref c) = cfg {
+                    let (ll, cl) = (2usize.saturating_add(text.len()), 1usize.saturating_add(text.len()));
+                    c_bytes = c_bytes.saturating_add(cl);
+                    bail_if!(ll > c.max_line_bytes, SseWriteError::Sse(SE::LineTooLong));
+                    bail_if!(c_bytes > c.max_comment_bytes, SseWriteError::Sse(SE::CommentTooLarge));
+                    wire = wire.saturating_add(ll + 1);
+                    bail_if!(base_wire.saturating_add(wire as u64) > c.max_stream_bytes, SseWriteError::Sse(SE::StreamTooLarge));
+                }
+                bail_if!(has_cr_lf_or_nul(text), SseWriteError::Sse(SE::InvalidField));
+                base_len = base_len.checked_add(3).and_then(|n| n.checked_add(text.len())).ok_or(SseWriteError::Sse(SE::SinkOverflow))?;
+            }
+        }
+        for (val, pre_len) in [(ev.event, 7usize), (ev.id, 4usize)] {
+            if let Some(v) = val {
+                if let Some(ref c) = cfg {
+                    Self::check_field_budget_raw(c, pre_len.saturating_add(v.len()), 1, base_wire, &mut fields, &mut ev_bytes, &mut wire)?;
+                }
+                bail_if!(has_cr_lf_or_nul(v), SseWriteError::Sse(SE::InvalidField));
+                base_len = base_len.checked_add(pre_len + 1).and_then(|n| n.checked_add(v.len())).ok_or(SseWriteError::Sse(SE::SinkOverflow))?;
+            }
+        }
+        let mut retry_buf = [0u8; 32];
+        let retry_len = if let Some(ms) = ev.retry {
+            let r = u64_dec_len(ms) as usize;
+            if let Some(ref c) = cfg {
+                Self::check_field_budget_raw(c, 7usize + r, 1, base_wire, &mut fields, &mut ev_bytes, &mut wire)?;
+            }
+            base_len = base_len.checked_add(8 + r).ok_or(SseWriteError::Sse(SE::SinkOverflow))?;
+            retry_buf[..7].copy_from_slice(b"retry: ");
+            let _ = marbhttp_header_secure::_swar::write_u64_slice(ms, &mut retry_buf[7..7 + r]);
+            retry_buf[7 + r] = b'\n';
+            8 + r
+        } else {
+            0
+        };
+        let first_eol = find_eol_simd(ev.data);
+        if let Some(ref c) = cfg {
+            Self::validate_data_lines_budget(base_wire, ev.data, first_eol, c, &mut fields, &mut ev_bytes, &mut wire)?;
+            wire = wire.saturating_add(1);
+            bail_if!(base_wire.saturating_add(wire as u64) > c.max_stream_bytes, SseWriteError::Sse(SE::StreamTooLarge));
+        }
+        let mut iov = [std::io::IoSlice::new(&[]); 16];
+        let mut cnt = 0usize;
+        if let Some(text) = ev.comment {
+            if text.is_empty() {
+                iov[cnt] = std::io::IoSlice::new(b":\n");
+                cnt += 1;
+            } else {
+                iov[cnt] = std::io::IoSlice::new(b": ");
+                iov[cnt + 1] = std::io::IoSlice::new(text);
+                iov[cnt + 2] = std::io::IoSlice::new(b"\n");
+                cnt += 3;
+            }
+        }
+        if let Some(t) = ev.event {
+            iov[cnt] = std::io::IoSlice::new(b"event: ");
+            iov[cnt + 1] = std::io::IoSlice::new(t);
+            iov[cnt + 2] = std::io::IoSlice::new(b"\n");
+            cnt += 3;
+        }
+        if let Some(id) = ev.id {
+            iov[cnt] = std::io::IoSlice::new(b"id: ");
+            iov[cnt + 1] = std::io::IoSlice::new(id);
+            iov[cnt + 2] = std::io::IoSlice::new(b"\n");
+            cnt += 3;
+        }
+        if retry_len > 0 {
+            iov[cnt] = std::io::IoSlice::new(&retry_buf[..retry_len]);
+            cnt += 1;
+        }
+        let total = if first_eol.is_none() {
+            let dlen = if ev.data.is_empty() {
+                iov[cnt] = std::io::IoSlice::new(b"data:\n\n");
+                cnt += 1;
+                7
+            } else {
+                iov[cnt] = std::io::IoSlice::new(b"data: ");
+                iov[cnt + 1] = std::io::IoSlice::new(ev.data);
+                iov[cnt + 2] = std::io::IoSlice::new(b"\n\n");
+                cnt += 3;
+                8usize.checked_add(ev.data.len()).ok_or(SseWriteError::Sse(SE::SinkOverflow))?
+            };
+            crate::io::write_all_io_slices(writer, &iov[..cnt])?;
+            base_len.checked_add(dlen).ok_or(SseWriteError::Sse(SE::SinkOverflow))?
+        } else {
+            if cnt > 0 {
+                crate::io::write_all_io_slices(writer, &iov[..cnt])?;
+            }
+            let dlen = Self::emit_data_lines_vectored(ev.data, first_eol, true, writer)?;
+            base_len.checked_add(dlen).ok_or(SseWriteError::Sse(SE::SinkOverflow))?
+        };
+        if let Some((ef, eb, cb)) = self.policy.counters_mut() {
+            (*ef, *eb, *cb) = (0, 0, 0);
+        }
+        Ok(self.record(total))
+    }
+}
+impl<P: SseEncodePolicy> SseStreamEncoder for SseEncoder<P> {
+    #[inline(always)]
+    fn data<S: ByteSink + ?Sized>(&mut self, payload: &[u8], out: &mut S) -> Result<usize, SE> {
+        SseEncoder::data(self, payload, out)
+    }
+    #[inline(always)]
+    fn event<S: ByteSink + ?Sized>(&mut self, name: &[u8], out: &mut S) -> Result<usize, SE> {
+        SseEncoder::event(self, name, out)
+    }
+    #[inline(always)]
+    fn id<S: ByteSink + ?Sized>(&mut self, id: &[u8], out: &mut S) -> Result<usize, SE> {
+        SseEncoder::id(self, id, out)
+    }
+    #[inline(always)]
+    fn retry<S: ByteSink + ?Sized>(&mut self, ms: u64, out: &mut S) -> Result<usize, SE> {
+        SseEncoder::retry(self, ms, out)
+    }
+    #[inline(always)]
+    fn comment<S: ByteSink + ?Sized>(&mut self, text: &[u8], out: &mut S) -> Result<usize, SE> {
+        SseEncoder::comment(self, text, out)
+    }
+    #[inline(always)]
+    fn keep_alive<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SE> {
+        SseEncoder::keep_alive(self, out)
+    }
+    #[inline(always)]
+    fn end_event<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SE> {
+        SseEncoder::end_event(self, out)
+    }
+    #[inline(always)]
+    fn encode_event<S: ByteSink + ?Sized>(&mut self, event: &SseEvent<'_>, out: &mut S) -> Result<usize, SE> {
+        SseEncoder::encode_event(self, event, out)
+    }
+    #[inline(always)]
+    fn wire_written(&self) -> u64 {
+        SseEncoder::wire_written(self)
+    }
+    #[inline(always)]
+    fn reset(&mut self) {
+        SseEncoder::reset(self)
+    }
+    #[cfg(feature = "std")]
+    #[inline]
+    fn write_data_vectored<W: std::io::Write>(&mut self, data: &[u8], writer: &mut W, _scratch: &mut std::vec::Vec<u8>) -> Result<usize, SseWriteError> {
+        self.write_data_vectored_impl(data, writer)
+    }
+    #[cfg(feature = "std")]
+    #[inline]
+    fn write_event_vectored<W: std::io::Write>(&mut self, event_type: &[u8], writer: &mut W, _scratch: &mut std::vec::Vec<u8>) -> Result<usize, SseWriteError> {
+        self.write_checked_field_vectored(b"event: ", event_type, writer)
+    }
+    #[cfg(feature = "std")]
+    #[inline]
+    fn write_id_vectored<W: std::io::Write>(&mut self, id: &[u8], writer: &mut W, _scratch: &mut std::vec::Vec<u8>) -> Result<usize, SseWriteError> {
+        self.write_checked_field_vectored(b"id: ", id, writer)
+    }
+    #[cfg(feature = "std")]
+    #[inline]
+    fn write_comment_vectored<W: std::io::Write>(&mut self, text: &[u8], writer: &mut W, scratch: &mut std::vec::Vec<u8>) -> Result<usize, SseWriteError> {
+        if text.is_empty() {
+            return crate::io::run_vec_flush_sink(writer, scratch, |s| self.keep_alive(s));
+        }
+        if let Some(c) = self.policy.limits() {
+            let line_len = 2usize.saturating_add(text.len());
+            let comment_len = 1usize.saturating_add(text.len());
+            let next_c = self.policy.counters_mut().map_or(comment_len, |(_, _, cb)| cb.saturating_add(comment_len));
+            bail_if!(line_len > c.max_line_bytes, SseWriteError::Sse(SE::LineTooLong));
+            bail_if!(next_c > c.max_comment_bytes, SseWriteError::Sse(SE::CommentTooLarge));
+            self.check_stream_limit((line_len + 1) as u64)?;
+            let n = self.write_single_vectored(b": ", text, writer)?;
+            if let Some((_, _, cb)) = self.policy.counters_mut() {
+                *cb = next_c;
+            }
+            return Ok(n);
+        }
+        self.write_single_vectored(b": ", text, writer)
+    }
+    #[cfg(feature = "std")]
+    #[inline]
+    fn write_encode_event_vectored<W: std::io::Write>(&mut self, ev: &SseEvent<'_>, writer: &mut W, _scratch: &mut std::vec::Vec<u8>) -> Result<usize, SseWriteError> {
+        self.write_encode_event_vectored_impl(ev, writer)
+    }
+}
 #[cfg(feature = "alloc")]
 #[doc = "Owned WHATWG §9.2 Server-Sent Event assembled by [`SseEventDecoder`]."]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -1130,15 +1441,40 @@ macro_rules! delegate_sse_writer {
 }
 #[cfg(feature = "std")]
 impl<W: std::io::Write, E: SseStreamEncoder> SseWriter<W, E> {
+    #[doc = "Writes a `data:` payload (splitting multi-line input) to the underlying writer using zero-copy vectored [`std::io::IoSlice`] I/O."]
+    #[inline]
+    pub fn data(&mut self, data: &[u8]) -> Result<usize, SseWriteError> {
+        let (w, scratch) = self.io.parts_mut();
+        self.encoder.write_data_vectored(data, w, scratch)
+    }
+    #[doc = "Writes an `event: <type>\\n` line to the underlying writer using zero-copy vectored [`std::io::IoSlice`] I/O."]
+    #[inline]
+    pub fn event(&mut self, event_type: &[u8]) -> Result<usize, SseWriteError> {
+        let (w, scratch) = self.io.parts_mut();
+        self.encoder.write_event_vectored(event_type, w, scratch)
+    }
+    #[doc = "Writes an `id: <id>\\n` line to the underlying writer using zero-copy vectored [`std::io::IoSlice`] I/O."]
+    #[inline]
+    pub fn id(&mut self, id: &[u8]) -> Result<usize, SseWriteError> {
+        let (w, scratch) = self.io.parts_mut();
+        self.encoder.write_id_vectored(id, w, scratch)
+    }
+    #[doc = "Writes a `: <text>\\n` comment line to the underlying writer using zero-copy vectored [`std::io::IoSlice`] I/O."]
+    #[inline]
+    pub fn comment(&mut self, text: &[u8]) -> Result<usize, SseWriteError> {
+        let (w, scratch) = self.io.parts_mut();
+        self.encoder.write_comment_vectored(text, w, scratch)
+    }
+    #[doc = "Atomically encodes and writes a complete structured [`SseEvent`] to the underlying writer using zero-copy vectored [`std::io::IoSlice`] I/O."]
+    #[inline]
+    pub fn encode_event(&mut self, ev: &SseEvent<'_>) -> Result<usize, SseWriteError> {
+        let (w, scratch) = self.io.parts_mut();
+        self.encoder.write_encode_event_vectored(ev, w, scratch)
+    }
     delegate_sse_writer!(
-        data(data: &[u8]) : "Writes a `data:` payload (splitting multi-line input) to the underlying writer.";
-        event(event_type: &[u8]) : "Writes an `event: <type>\\n` line to the underlying writer.";
-        id(id: &[u8]) : "Writes an `id: <id>\\n` line to the underlying writer.";
         retry(millis: u64) : "Writes a `retry: <millis>\\n` line to the underlying writer.";
-        comment(text: &[u8]) : "Writes a `: <text>\\n` comment line to the underlying writer.";
         keep_alive() : "Writes a keep-alive ping comment (`:\\n`) to the underlying writer.";
         end_event() : "Writes the blank event-dispatch line (`\\n`) to the underlying writer.";
-        encode_event(ev: &SseEvent<'_>) : "Atomically encodes and writes a complete structured [`SseEvent`] to the underlying writer.";
     );
     #[doc = "Flushes the underlying writer."]
     #[inline]

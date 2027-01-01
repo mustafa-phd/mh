@@ -51,7 +51,7 @@ fn read_vectored_no_intr<R: Read>(r: &mut R, bufs: &mut [IoSliceMut<'_>]) -> io:
     }
 }
 #[inline]
-fn write_all_io_slices<W: Write>(writer: &mut W, iov: &[IoSlice<'_>]) -> io::Result<()> {
+pub(crate) fn write_all_io_slices<W: Write>(writer: &mut W, iov: &[IoSlice<'_>]) -> io::Result<()> {
     let mut cur = 0usize;
     while cur < iov.len() && iov[cur].is_empty() {
         cur += 1;
@@ -79,7 +79,7 @@ fn write_all_io_slices<W: Write>(writer: &mut W, iov: &[IoSlice<'_>]) -> io::Res
     Ok(())
 }
 #[inline]
-fn copy_into_io_slices(mut src: &[u8], bufs: &mut [IoSliceMut<'_>], buf_idx: &mut usize, buf_off: &mut usize) -> usize {
+pub(crate) fn copy_into_io_slices(mut src: &[u8], bufs: &mut [IoSliceMut<'_>], buf_idx: &mut usize, buf_off: &mut usize) -> usize {
     let mut copied = 0usize;
     while !src.is_empty() && *buf_idx < bufs.len() {
         let dst = &mut bufs[*buf_idx][*buf_off..];
@@ -249,6 +249,10 @@ impl<W> BufferedWriterCore<W> {
     #[inline(always)]
     pub(crate) const fn new(writer: W) -> Self {
         Self { writer, scratch: std::vec::Vec::new() }
+    }
+    #[inline(always)]
+    pub(crate) fn parts_mut(&mut self) -> (&mut W, &mut std::vec::Vec<u8>) {
+        (&mut self.writer, &mut self.scratch)
     }
     #[inline(always)]
     pub(crate) const fn get_ref(&self) -> &W {

@@ -2738,7 +2738,7 @@ fn encode_huff_stream(data: &[u8], codes: &[u16; 256], bits: &[u8; 256], out: &m
     }
     bw.finish_with_sentinel();
 }
-fn finish_huff_literals_streams(literals: &[u8], (codes, lens): (&[u16; 256], &[u8; 256]), lit_type: u8, total_bits: usize, body_start: usize, raw_total: usize, huff_buf: &mut Vec<u8>) -> bool {
+fn finish_huff_literals_streams(literals: &[u8], (codes, lens): (&[u16; 256], &[u8; 256]), lit_type: u8, total_bits: usize, body_start: usize, raw_total: usize, huff_buf: &mut Vec<u8>) -> Option<usize> {
     let regen_size = literals.len();
     let use_four = regen_size >= 256 || (total_bits / 8 + (huff_buf.len() - body_start) + 4) >= 1024;
     if !use_four {
@@ -2752,7 +2752,7 @@ fn finish_huff_literals_streams(literals: &[u8], (codes, lens): (&[u16; 256], &[
             encode_huff_stream(&literals[i * q..(i + 1) * q], codes, lens, huff_buf);
             let s_len = huff_buf.len() - s_start;
             if s_len > usize::from(u16::MAX) {
-                return false;
+                return None;
             }
             huff_buf[jt_pos + i * 2..jt_pos + i * 2 + 2].copy_from_slice(&(s_len as u16).to_le_bytes());
         }
@@ -2766,21 +2766,17 @@ fn finish_huff_literals_streams(literals: &[u8], (codes, lens): (&[u16; 256], &[
     } else if use_four && regen_size < 262_144 && comp_size < 262_144 {
         (5usize, 3u64, 22u32)
     } else {
-        return false;
+        return None;
     };
     if hdr_len + comp_size >= raw_total {
-        return false;
+        return None;
     }
     let hdr_start = 5 - hdr_len;
     let v = u64::from(lit_type) | (size_fmt << 2) | ((regen_size as u64) << 4) | ((comp_size as u64) << comp_shift);
     huff_buf[hdr_start..hdr_start + hdr_len].copy_from_slice(&v.to_le_bytes()[..hdr_len]);
-    if hdr_start > 0 {
-        huff_buf.copy_within(hdr_start.., 0);
-        huff_buf.truncate(hdr_len + comp_size);
-    }
-    true
+    Some(hdr_start)
 }
-fn try_build_huff_literals_with_prev(literals: &[u8], prev_huff: Option<&EncHuffTable>, huff_buf: &mut Vec<u8>) -> Option<Option<EncHuffTable>> {
+fn try_build_huff_literals_with_prev(literals: &[u8], prev_huff: Option<&EncHuffTable>, huff_buf: &mut Vec<u8>) -> Option<(usize, Option<EncHuffTable>)> {
     let regen_size = literals.len();
     if !(32..=MAX_BLOCK_SIZE).contains(&regen_size) {
         return None;
@@ -2834,8 +2830,8 @@ fn try_build_huff_literals_with_prev(literals: &[u8], prev_huff: Option<&EncHuff
     {
         huff_buf.clear();
         huff_buf.resize(5, 0);
-        if finish_huff_literals_streams(literals, (&ph.codes, &ph.lens), 3, rb, 5, raw_total, huff_buf) {
-            return Some(None);
+        if let Some(hdr_start) = finish_huff_literals_streams(literals, (&ph.codes, &ph.lens), 3, rb, 5, raw_total, huff_buf) {
+            return Some((hdr_start, None));
         }
     }
     if max_bits == 0 || max_bits > MAX_HUFF_BITS {
@@ -2882,14 +2878,10 @@ fn try_build_huff_literals_with_prev(literals: &[u8], prev_huff: Option<&EncHuff
     } else if !encode_huff_weights_fse(&weights[..num_weights], huff_buf) {
         return None;
     }
-    if finish_huff_literals_streams(literals, (&codes, &lens), 2, total_bits, tree_start, raw_total, huff_buf) {
-        Some(Some(EncHuffTable { codes, lens }))
-    } else {
-        None
-    }
+    finish_huff_literals_streams(literals, (&codes, &lens), 2, total_bits, tree_start, raw_total, huff_buf).map(|hdr_start| (hdr_start, Some(EncHuffTable { codes, lens })))
 }
-fn try_build_huff_literals(literals: &[u8], huff_buf: &mut Vec<u8>) -> bool {
-    try_build_huff_literals_with_prev(literals, None, huff_buf).is_some()
+fn try_build_huff_literals(literals: &[u8], huff_buf: &mut Vec<u8>) -> Option<usize> {
+    try_build_huff_literals_with_prev(literals, None, huff_buf).map(|(hdr_start, _)| hdr_start)
 }
 enum SeqTableMode<'a, const SYMS: usize, const SIZE: usize> {
     Predef(&'static FseEncTable<SYMS, SIZE>, u8),
@@ -3247,8 +3239,8 @@ impl ZstdEncInner {
         true
     }
     #[inline(always)]
-    fn emit_compressed_block_dispatch<W: super::BitOut>(
-        literals: &[u8], seqs: &[ZstdSeq], level: super::CompressionLevel, huff_tmp: &mut Vec<u8>, enc_seqs: &mut Vec<EncSeq>, mut entropy: Option<&mut ZstdEncEntropyState>, out: &mut W,
+    fn emit_compressed_block_dispatch(
+        literals: &[u8], seqs: &[ZstdSeq], level: super::CompressionLevel, huff_tmp: &mut Vec<u8>, enc_seqs: &mut Vec<EncSeq>, mut entropy: Option<&mut ZstdEncEntropyState>, out: &mut Vec<u8>,
     ) {
         let has_repeat_seq = entropy.as_deref().is_some_and(ZstdEncEntropyState::has_seq_tables);
         if !level.zstd_use_adaptive_fse() && !has_repeat_seq && literals.len() < level.zstd_huff_min_literals() {
@@ -3363,17 +3355,27 @@ impl ZstdEncInner {
         Self::emit_raw_or_rle_literals(literals, out);
         Self::emit_sequences_predefined(seqs, out);
     }
+    #[inline]
+    fn emit_compressed_block_predef<W: super::BitOut>(literals: &[u8], seqs: &[ZstdSeq], level: super::CompressionLevel, huff_tmp: &mut Vec<u8>, out: &mut W) {
+        if literals.len() >= level.zstd_huff_min_literals()
+            && Self::is_all_same(literals).is_none()
+            && let Some(hdr_start) = try_build_huff_literals(literals, huff_tmp)
+        {
+            out.push_slice(&huff_tmp[hdr_start..]);
+        } else {
+            Self::emit_raw_or_rle_literals(literals, out);
+        }
+        Self::emit_sequences_predefined(seqs, out);
+    }
     #[inline(never)]
-    fn emit_compressed_block<W: super::BitOut>(
-        literals: &[u8], seqs: &[ZstdSeq], level: super::CompressionLevel, huff_tmp: &mut Vec<u8>, enc_seqs: &mut Vec<EncSeq>, mut entropy: Option<&mut ZstdEncEntropyState>, out: &mut W,
-    ) {
+    fn emit_compressed_block(literals: &[u8], seqs: &[ZstdSeq], level: super::CompressionLevel, huff_tmp: &mut Vec<u8>, enc_seqs: &mut Vec<EncSeq>, mut entropy: Option<&mut ZstdEncEntropyState>, out: &mut Vec<u8>) {
         // 1. Literals section (RLE if all identical and >= 4 bytes, Treeless/Huffman if profitable, else Raw)
         let prev_huff = entropy.as_deref().and_then(|e| e.huff.as_ref());
         if literals.len() >= level.zstd_huff_min_literals()
             && Self::is_all_same(literals).is_none()
-            && let Some(new_huff) = try_build_huff_literals_with_prev(literals, prev_huff, huff_tmp)
+            && let Some((hdr_start, new_huff)) = try_build_huff_literals_with_prev(literals, prev_huff, huff_tmp)
         {
-            out.push_slice(huff_tmp);
+            out.extend_from_slice(&huff_tmp[hdr_start..]);
             if let (Some(ent), Some(h)) = (entropy.as_deref_mut(), new_huff) {
                 ent.huff = Some(h);
             }
@@ -3389,7 +3391,7 @@ impl ZstdEncInner {
         }
         let n_seq = seqs.len();
         if n_seq == 0 {
-            out.push_byte(0);
+            out.push(0);
             return;
         }
         Self::push_seq_count(out, n_seq);
@@ -3397,7 +3399,7 @@ impl ZstdEncInner {
     }
     #[cold]
     #[inline(never)]
-    fn emit_sequences_adaptive<W: super::BitOut>(seqs: &[ZstdSeq], try_adaptive: bool, huff_tmp: &mut Vec<u8>, enc_seqs: &mut Vec<EncSeq>, entropy: Option<&mut ZstdEncEntropyState>, out: &mut W) {
+    fn emit_sequences_adaptive(seqs: &[ZstdSeq], try_adaptive: bool, huff_tmp: &mut Vec<u8>, enc_seqs: &mut Vec<EncSeq>, entropy: Option<&mut ZstdEncEntropyState>, out: &mut Vec<u8>) {
         let n_seq = seqs.len();
         // High/Best or repeat-table path: encode sequences once while collecting frequencies, then select Predefined, RLE, Repeat, or adaptive FSE tables.
         let mut ll_freqs = [0u32; 36];
@@ -3425,8 +3427,8 @@ impl ZstdEncInner {
         let of_mode = select_seq_fse_mode(&of_freqs, n_seq, &PREDEF_OF_ENC.0, 5, try_adaptive, prev_of, huff_tmp);
         let ml_mode = select_seq_fse_mode(&ml_freqs, n_seq, &PREDEF_ML_ENC.0, 6, try_adaptive, prev_ml, huff_tmp);
         let modes_byte = (ll_mode.mode_bits() << 6) | (of_mode.mode_bits() << 4) | (ml_mode.mode_bits() << 2);
-        out.push_byte(modes_byte);
-        out.push_slice(huff_tmp);
+        out.push(modes_byte);
+        out.extend_from_slice(huff_tmp);
         Self::emit_fse_seq_loop(
             enc_seqs,
             out,
@@ -3693,17 +3695,21 @@ impl ZstdEncoder {
             let max_comp = literals.len() + seqs.len() * 10 + 16;
             if output.len() - (p + 3) >= max_comp + checksum_len {
                 let mut direct = super::SliceOut::<false>::new(&mut output[p + 3..]);
-                ZstdEncInner::emit_compressed_block_dispatch(literals, seqs, level, &mut inner.huff_tmp, &mut inner.enc_seqs, None, &mut direct);
+                ZstdEncInner::emit_compressed_block_predef(literals, seqs, level, &mut inner.huff_tmp, &mut direct);
                 let comp_len = direct.pos;
                 if comp_len < input.len() {
                     output[p..p + 3].copy_from_slice(&block_hdr(1, 2, comp_len)[..3]);
                     end_pos = p + 3 + comp_len;
                 }
             }
-        } else if input.len() >= level.zstd_huff_min_literals() && try_build_huff_literals(input, &mut inner.huff_tmp) && inner.huff_tmp.len() + 1 < input.len() {
-            let hlen = inner.huff_tmp.len();
+        } else if input.len() >= level.zstd_huff_min_literals()
+            && let Some(hdr_start) = try_build_huff_literals(input, &mut inner.huff_tmp)
+            && inner.huff_tmp.len() - hdr_start + 1 < input.len()
+        {
+            let hslice = &inner.huff_tmp[hdr_start..];
+            let hlen = hslice.len();
             output[p..p + 3].copy_from_slice(&block_hdr(1, 2, hlen + 1)[..3]);
-            output[p + 3..p + 3 + hlen].copy_from_slice(&inner.huff_tmp);
+            output[p + 3..p + 3 + hlen].copy_from_slice(hslice);
             output[p + 3 + hlen] = 0;
             end_pos = p + 3 + hlen + 1;
         }

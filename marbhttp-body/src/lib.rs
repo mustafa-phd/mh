@@ -1549,7 +1549,7 @@ doc_struct_enum!(#[doc = "One step from the explicit-advance pull API (`step()`)
     }
     Incomplete => "Need more input bytes; advance caller buffer by `consumed` first." { consumed: usize => "Number of input bytes already consumed before stalling.", }
 });
-#[doc = "Outcome of a zero-copy vectored batch decode call on [`BodyDecoder::decode_batch_slices`] or [`BodyDecoder::decode_batch_io_slices`]."]
+#[doc = "Outcome of a zero-copy vectored batch decode call on [`BodyDecoder::decode_batch_slices`] or `BodyDecoder::decode_batch_io_slices`."]
 #[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BatchDecodeStep<'a> {
@@ -3613,41 +3613,50 @@ impl ChunkedPullCore {
     }
     #[cold]
     #[inline(never)]
-    fn step_slow_size_cold<'a, const STREAM: bool, P: BodyPolicy, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], policy: &P, on_trailer: F) -> Result<Step<'a>, P::Error> {
+    fn step_chunk_size_fast<'a>(&mut self, buf: &'a [u8], max_body: u64, max_ext: usize, max_ext_total: usize) -> Option<Step<'a>> {
         self.flush_cached_read();
         let (total, read) = (self.total, self.read);
-        if read - total < 102_390 {
-            if buf.is_empty() && matches!(self.state, PS::Size | PS::DataCrlf) {
-                return Ok(Step::Incomplete { consumed: 0 });
-            }
-            let (base, s) = match self.state {
-                PS::Size => (0usize, buf),
-                PS::DataCrlf => {
-                    if let [b'\r', b'\n', rest @ ..] = buf {
-                        (2, rest)
-                    } else if buf == b"\r" {
-                        return Ok(Step::Incomplete { consumed: 0 });
-                    } else {
-                        return self.step_slow_rare::<STREAM, P, F>(buf, policy, on_trailer);
-                    }
+        if read - total >= 102_390 {
+            return None;
+        }
+        if buf.is_empty() && matches!(self.state, PS::Size | PS::DataCrlf) {
+            return Some(Step::Incomplete { consumed: 0 });
+        }
+        let (base, s) = match self.state {
+            PS::Size => (0usize, buf),
+            PS::DataCrlf => {
+                if let [b'\r', b'\n', rest @ ..] = buf {
+                    (2, rest)
+                } else if buf == b"\r" {
+                    return Some(Step::Incomplete { consumed: 0 });
+                } else {
+                    return None;
                 }
-                _ => return self.step_slow_rare::<STREAM, P, F>(buf, policy, on_trailer),
-            };
-            if is_zero_chunk_end(s) {
-                self.finish_done(read + (base + 5) as u64);
-                return Ok(Step::End { trailers: &[], consumed: base + 5 });
             }
-            let ((mb, me, _), (max_ext_total, _)) = (policy.limits(), policy.total_budgets());
-            if let Some(st) = self.try_fast_chunk(buf, base, s, mb, me, max_ext_total) {
-                return Ok(st);
+            _ => return None,
+        };
+        if is_zero_chunk_end(s) {
+            self.finish_done(read + (base + 5) as u64);
+            return Some(Step::End { trailers: &[], consumed: base + 5 });
+        }
+        if let Some(st) = self.try_fast_chunk(buf, base, s, max_body, max_ext, max_ext_total) {
+            return Some(st);
+        }
+        if Self::is_incomplete_fast_hdr(s) {
+            if base == 2 {
+                (self.read, self.state) = (read + 2, PS::Size);
+                return Some(Step::Incomplete { consumed: 2 });
             }
-            if Self::is_incomplete_fast_hdr(s) {
-                if base == 2 {
-                    (self.read, self.state) = (read + 2, PS::Size);
-                    return Ok(Step::Incomplete { consumed: 2 });
-                }
-                return Ok(Step::Incomplete { consumed: 0 });
-            }
+            return Some(Step::Incomplete { consumed: 0 });
+        }
+        None
+    }
+    #[cold]
+    #[inline(never)]
+    fn step_slow_size_cold<'a, const STREAM: bool, P: BodyPolicy, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], policy: &P, on_trailer: F) -> Result<Step<'a>, P::Error> {
+        let ((mb, me, _), (max_ext_total, _)) = (policy.limits(), policy.total_budgets());
+        if let Some(st) = self.step_chunk_size_fast(buf, mb, me, max_ext_total) {
+            return Ok(st);
         }
         self.step_slow_rare::<STREAM, P, F>(buf, policy, on_trailer)
     }

@@ -229,7 +229,7 @@ const fn from_hs_encoding(enc: marbhttp_header_secure::transcode::TranscodeEncod
     }
 }
 /// Full negotiation decision returned by [`negotiate_transcoding_request`] and
-/// [`negotiate_transcoding_headers`], preserving proxy safety guard metadata alongside [`TranscodePlan`].
+/// `negotiate_transcoding_headers`, preserving proxy safety guard metadata alongside [`TranscodePlan`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TranscodeDecision {
     /// Selected streaming/pass-through plan and core header updates.
@@ -360,7 +360,7 @@ pub fn negotiate_transcoding_headers(
 /// Delegates `Accept-Encoding` parsing, q-value negotiation, and compressibility checks to
 /// [`marbhttp_header_secure::transcode::negotiate_transcoding`]. For full proxy safety guard
 /// enforcement (`Cache-Control: no-transform`, `206`/`Content-Range`, strong `ETag`, integrity
-/// digests), prefer [`negotiate_transcoding_request`] or [`negotiate_transcoding_headers`].
+/// digests), prefer [`negotiate_transcoding_request`] or `negotiate_transcoding_headers`.
 ///
 /// ```rust
 /// use marbhttp_body::codec::{ContentEncoding, TranscodeAction, TranscodePolicy, negotiate_transcoding};
