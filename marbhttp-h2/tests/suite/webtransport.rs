@@ -33,7 +33,7 @@ fn wt_handshake_subprotocols_and_origin_validation() {
     assert!(!check_same_origin(b"http://wt.example", b"https", b"wt.example"));
     assert!(!check_same_origin(b"null", b"https", b"wt.example"));
 
-    let (mut srv, mut cli) = ext_connect_pair(super::common::h2_cfg());
+    let (mut srv, mut cli) = ext_connect_pair(super::common::h2_cfg().with_wt_max_sessions(4));
     let mut wire = Vec::new();
     let base = webtransport_request_headers_with_protocols(b"wt.example", b"/wt/chat", &offered);
     let mut req = base.to_vec();
@@ -531,8 +531,9 @@ fn webtransport_stop_sending_reclaims_streams_without_leaks_and_validates_scheme
     // Reclaimed peer uni stream cannot be resurrected.
     assert_eq!(srv.on_capsule(&WtCapsule::Stream { stream_id: 2, data: b"late", fin: false }), Err(H2Error::StreamClosed));
 
-    // 2. Peer bidi stream (0): receive partial data, peer sends STOP_SENDING (closes local send side),
-    //    server sends STOP_SENDING (does not close local recv side early), then peer RESET_STREAM closes recv side -> reclaimed (0 leaks).
+    // 2. Peer bidi stream (0): receive partial data, peer sends STOP_SENDING (closes local send side only),
+    //    server sends STOP_SENDING (does not close local recv side early), then peer RESET_STREAM closes recv side,
+    //    and server sends RESET_STREAM to finish send side -> reclaimed (0 leaks).
     srv.on_capsule(&WtCapsule::Stream { stream_id: 0, data: b"req", fin: false }).unwrap();
     assert_eq!(srv.tracked_stream_count(), 1);
     srv.on_capsule(&WtCapsule::StopSending { stream_id: 0, error_code: 7 }).unwrap();
@@ -541,6 +542,8 @@ fn webtransport_stop_sending_reclaims_streams_without_leaks_and_validates_scheme
     srv.send_stop_sending_capsule(0, 8, &mut out).unwrap();
     assert_eq!(srv.tracked_stream_count(), 1);
     srv.on_capsule(&WtCapsule::ResetStream { stream_id: 0, error_code: 8 }).unwrap();
+    assert_eq!(srv.tracked_stream_count(), 1);
+    srv.send_reset_stream_capsule(0, 7, &mut out).unwrap();
     assert_eq!(srv.tracked_stream_count(), 0);
     assert_eq!(srv.on_capsule(&WtCapsule::Stream { stream_id: 0, data: b"late", fin: false }), Err(H2Error::StreamClosed));
 
@@ -553,10 +556,14 @@ fn webtransport_stop_sending_reclaims_streams_without_leaks_and_validates_scheme
     assert_eq!(srv.tracked_stream_count(), 0);
     assert_eq!(srv.on_capsule(&WtCapsule::Stream { stream_id: 6, data: b"late", fin: false }), Err(H2Error::StreamClosed));
 
-    // 4. Local uni stream (server-initiated uni = 3): peer sends STOP_SENDING -> immediately reclaimed.
+    // 4. Local uni stream (server-initiated uni = 3): peer sends STOP_SENDING -> send half stopped,
+    //    stream remains tracked until local RESET_STREAM completes termination and reclaims it.
     let local_uni = srv.open_stream(WebTransportStreamDir::Uni).unwrap();
     assert_eq!(srv.tracked_stream_count(), 1);
     srv.on_capsule(&WtCapsule::StopSending { stream_id: local_uni, error_code: 1 }).unwrap();
+    assert_eq!(srv.tracked_stream_count(), 1);
+    assert_eq!(srv.send_stream_capsule(local_uni, b"blocked", false, &mut out), Err(H2Error::StreamClosed));
+    srv.send_reset_stream_capsule(local_uni, 1, &mut out).unwrap();
     assert_eq!(srv.tracked_stream_count(), 0);
 
     // 5. Out-of-bounds stream ID rejected by send_stop_sending_capsule.
@@ -564,7 +571,7 @@ fn webtransport_stop_sending_reclaims_streams_without_leaks_and_validates_scheme
     assert_eq!(srv.send_stop_sending_capsule(oob_uni, 1, &mut out), Err(H2Error::MaxConcurrentStreamsExceeded));
 
     // 6. Scheme validation in parse_webtransport_request accepts https/http and rejects ftp/ws.
-    let mut h2_srv = super::common::srv_cfg(super::common::h2_cfg().with_enable_connect_protocol(true));
+    let mut h2_srv = super::common::srv_cfg(super::common::h2_cfg().with_enable_connect_protocol(true).with_wt_max_sessions(8));
     for (sid, scheme, expect_ok) in [(1u32, b"https".as_slice(), true), (3, b"http", true), (5, b"ftp", false), (7, b"wss", false)] {
         let blk = enc_headers(&[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", scheme), (b":authority", b"wt.example"), (b":path", b"/wt")], 0);
         let (H2Event::RequestHeaders { head, .. }, _) = h2_srv.feed_frame(&hdr_f(sid, false, true, &blk)).unwrap() else { panic!("expected RequestHeaders") };
@@ -950,4 +957,66 @@ fn send_reset_stream_capsule_rejects_untracked_and_closed_streams() {
     cli.on_capsule(&WtCapsule::Stream { stream_id: sid, data: b"", fin: true }).unwrap();
     assert_eq!(cli.send_reset_stream_capsule(sid, 1, &mut out), Err(H2Error::StreamClosed));
     assert!(out.is_empty());
+}
+
+#[test]
+fn wt_stop_sending_closes_only_send_half_and_preserves_unopened_peer_stream_updates() {
+    use marbhttp_h2::webtransport::{WebTransportConfig, WebTransportSession, WtCapsule};
+    let cfg = WebTransportConfig::new().with_initial_max_streams_bidi(16).with_initial_max_stream_data_bidi(1024);
+    let mut srv = WebTransportSession::new(H2Role::Server, cfg);
+    let mut out = Vec::new();
+
+    // 1. Receiving STOP_SENDING on an active peer bidi stream (0) closes ONLY the send half;
+    //    the receive half stays open and stream remains tracked until send RESET_STREAM + peer FIN.
+    srv.on_capsule(&WtCapsule::Stream { stream_id: 0, data: b"part1", fin: false }).unwrap();
+    srv.on_capsule(&WtCapsule::StopSending { stream_id: 0, error_code: 0x11 }).unwrap();
+    assert_eq!(srv.tracked_stream_count(), 1);
+    assert_eq!(srv.send_stream_capsule(0, b"nope", false, &mut out), Err(H2Error::StreamClosed));
+    srv.on_capsule(&WtCapsule::Stream { stream_id: 0, data: b"part2", fin: true }).unwrap();
+    assert_eq!(srv.tracked_stream_count(), 1);
+    // Outbound send_stop_sending_capsule must reject already-finished receive half.
+    assert_eq!(srv.send_stop_sending_capsule(0, 0x22, &mut out), Err(H2Error::StreamClosed));
+    assert!(out.is_empty());
+    srv.send_reset_stream_capsule(0, 0x11, &mut out).unwrap();
+    assert_eq!(srv.tracked_stream_count(), 0);
+    // Already-reclaimed peer stream must also reject send_stop_sending_capsule.
+    out.clear();
+    assert_eq!(srv.send_stop_sending_capsule(0, 0x22, &mut out), Err(H2Error::StreamClosed));
+    assert!(out.is_empty());
+
+    // 2. Unopened peer bidi stream (4): MAX_STREAM_DATA must NOT be dropped.
+    srv.on_capsule(&WtCapsule::MaxStreamData { stream_id: 4, max_stream_data: 524_288 }).unwrap();
+    assert_eq!(srv.tracked_stream_count(), 1);
+    assert_eq!(srv.stream_send_window(4), Some((0, 524_288)));
+
+    // 3. Unopened peer bidi stream (8): STOP_SENDING must NOT be dropped; send side is stopped,
+    //    while receive side still accepts data.
+    srv.on_capsule(&WtCapsule::StopSending { stream_id: 8, error_code: 5 }).unwrap();
+    assert_eq!(srv.tracked_stream_count(), 2);
+    assert_eq!(srv.send_stream_capsule(8, b"blocked", false, &mut out), Err(H2Error::StreamClosed));
+    srv.on_capsule(&WtCapsule::Stream { stream_id: 8, data: b"still-ok", fin: false }).unwrap();
+}
+
+#[test]
+fn wt_server_rejects_when_wt_max_sessions_zero_and_validates_capsule_stream() {
+    use marbhttp_h2::webtransport::{encode_wt_capsule, WebTransportConfig, WebTransportSession, WtCapsule};
+    use marbhttp_h2::{H2Config, H2Connection};
+
+    // 1. Server with wt_max_sessions == 0 (default) must reject Extended CONNECT webtransport.
+    let mut srv_disabled = H2Connection::new(H2Config::new().with_require_preface(false).with_enable_connect_protocol(true));
+    let wt_blk = enc_headers(&[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/wt")], 0);
+    assert_eq!(srv_disabled.feed_frame(&hdr_f(1, false, true, &wt_blk)), Err(H2Error::MaxConcurrentStreamsExceeded));
+    assert_eq!(srv_disabled.active_wt_sessions(), 0);
+    assert!(!srv_disabled.is_wt_session_stream(1));
+
+    // 2. feed_wt_capsule_data must reject non-WT Extended CONNECT streams (e.g. websocket).
+    let mut srv = H2Connection::new(H2Config::new().with_require_preface(false).with_enable_connect_protocol(true).with_wt_max_sessions(2));
+    let ws_blk = enc_headers(&[(b":method", b"CONNECT"), (b":protocol", b"websocket"), (b":scheme", b"https"), (b":authority", b"ws.example"), (b":path", b"/ws")], 0);
+    srv.feed_frame(&hdr_f(1, false, true, &ws_blk)).unwrap();
+    assert!(srv.is_extended_connect_stream(1));
+    assert!(!srv.is_wt_session_stream(1));
+    let mut sess = WebTransportSession::new(H2Role::Server, WebTransportConfig::new());
+    let mut cap = Vec::new();
+    encode_wt_capsule(&WtCapsule::Datagram { payload: b"hi" }, &mut cap).unwrap();
+    assert_eq!(srv.feed_wt_capsule_data(1, &mut sess, &cap, false, |_| {}), Err(H2Error::CapsuleError));
 }

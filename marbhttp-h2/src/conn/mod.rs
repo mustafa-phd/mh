@@ -374,14 +374,28 @@ pub(super) struct CapsuleState {
     pub(super) capsule_buffered_bytes: usize,
     pending_eof_capsule_queue: VecDeque<u32>,
     pub(super) pending_eof_capsules: IntSet,
+    pending_eof_wt_capsules: IntSet,
 }
 impl CapsuleState {
     #[inline]
     fn with_seed(seed: u64) -> Self {
-        Self { capsule_readers: int_map_with_seed(seed), capsule_buffered_bytes: 0, pending_eof_capsule_queue: VecDeque::new(), pending_eof_capsules: if seed != 0 { IntSet::with_seed(seed) } else { IntSet::new() } }
+        Self {
+            capsule_readers: int_map_with_seed(seed),
+            capsule_buffered_bytes: 0,
+            pending_eof_capsule_queue: VecDeque::new(),
+            pending_eof_capsules: if seed != 0 { IntSet::with_seed(seed) } else { IntSet::new() },
+            pending_eof_wt_capsules: if seed != 0 { IntSet::with_seed(seed) } else { IntSet::new() },
+        }
     }
     #[inline]
-    fn record_pending_eof(&mut self, sid: u32) {
+    pub(super) fn is_pending_wt_eof(&self, sid: u32) -> bool {
+        self.pending_eof_wt_capsules.contains(sid as u64)
+    }
+    #[inline]
+    fn record_pending_eof(&mut self, sid: u32, is_wt: bool) {
+        if is_wt {
+            self.pending_eof_wt_capsules.insert(sid as u64);
+        }
         if self.pending_eof_capsules.insert(sid as u64) {
             if self.pending_eof_capsule_queue.len() >= MAX_PENDING_EOF_CAPSULES {
                 self.pending_eof_capsule_queue.retain(|&id| self.pending_eof_capsules.contains(id as u64));
@@ -389,6 +403,7 @@ impl CapsuleState {
                     && let Some(ev) = self.pending_eof_capsule_queue.pop_front()
                 {
                     self.pending_eof_capsules.remove(ev as u64);
+                    self.pending_eof_wt_capsules.remove(ev as u64);
                     if let Some(r) = self.capsule_readers.remove(ev as u64) {
                         self.capsule_buffered_bytes = self.capsule_buffered_bytes.saturating_sub(r.buffered_len());
                     }
@@ -399,6 +414,7 @@ impl CapsuleState {
     }
     #[inline]
     fn take_pending_eof(&mut self, sid: u32) -> bool {
+        self.pending_eof_wt_capsules.remove(sid as u64);
         if !self.pending_eof_capsules.remove(sid as u64) {
             return false;
         }
@@ -1058,9 +1074,13 @@ impl H2Connection {
     pub(super) fn is_known_stream(&self, sid: u32) -> bool {
         self.streams.get(sid).is_some() || self.is_known_closed(sid) || self.is_goaway_refused(sid)
     }
+    #[inline(always)]
+    pub(super) fn clear_stream_cold(&mut self, sid: u32, keep_capsules: bool) {
+        self.clear_stream_cold_inner(sid, keep_capsules, false);
+    }
     #[cold]
     #[inline(never)]
-    pub(super) fn clear_stream_cold(&mut self, sid: u32, keep_capsules: bool) {
+    pub(super) fn clear_stream_cold_inner(&mut self, sid: u32, keep_capsules: bool, is_wt: bool) {
         let c = if keep_capsules {
             self.cold_mut()
         } else {
@@ -1073,7 +1093,7 @@ impl H2Connection {
         c.out_body_remaining.remove(k);
         c.large_in_bodies.remove(k);
         if keep_capsules {
-            c.capsules_mut().record_pending_eof(sid);
+            c.capsules_mut().record_pending_eof(sid, is_wt);
         } else if let Some(cap) = c.capsules.as_deref_mut() {
             if let Some(r) = cap.capsule_readers.remove(k) {
                 cap.capsule_buffered_bytes = cap.capsule_buffered_bytes.saturating_sub(r.buffered_len());
@@ -1175,7 +1195,7 @@ impl H2Connection {
         }
         self.queues.remove_slot(&mut self.streams, slot);
         if keep_capsules || self.cold.is_some() {
-            self.clear_stream_cold(sid, keep_capsules);
+            self.clear_stream_cold_inner(sid, keep_capsules, is_wt);
             if self.streams.is_empty() {
                 self.on_streams_empty_cold();
             }

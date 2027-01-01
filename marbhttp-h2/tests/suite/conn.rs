@@ -1800,7 +1800,7 @@ fn outbound_options_varied_path_never_bypasses_host_validation() {
 
 #[test]
 fn extended_connect_finish_data_remove_cleans_stream_pending_release_no_leak() {
-    let cfg = super::common::h2_cfg().with_require_preface(false).with_enable_connect_protocol(true).with_window_update_threshold(32_768);
+    let cfg = super::common::h2_cfg().with_require_preface(false).with_enable_connect_protocol(true).with_wt_max_sessions(4).with_window_update_threshold(32_768);
     let mut s = super::common::srv_cfg(cfg);
     let mut c = super::common::cli_cfg(cfg);
     let mut wire = Vec::new();

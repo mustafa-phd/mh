@@ -17,6 +17,12 @@ use crate::{ErrorCode, H2Config, H2Connection, H2Error, H2Event, H2Role, Priorit
 use alloc::vec::Vec;
 use core::{fmt, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::time::Instant;
+
+const READ_BUF_INIT_CAP: usize = 8192;
+const WRITE_BUF_INIT_CAP: usize = 4096;
+const MAX_IDLE_READ_CAP: usize = 65_536;
+const MAX_IDLE_WRITE_CAP: usize = 32_768;
 /// Unified error returned by [`TokioH2Driver`] operations.
 #[non_exhaustive]
 #[derive(Debug)]
@@ -245,6 +251,10 @@ pub struct TokioH2Driver<IO> {
     preface_done: bool,
     keepalive_interval: Option<Duration>,
     next_ping_seq: u64,
+    start_instant: Instant,
+    last_activity: Instant,
+    pending_keepalive_ping: Option<([u8; 8], Instant)>,
+    pending_event: Option<TokioH2Event>,
 }
 
 impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
@@ -254,7 +264,22 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
     }
     /// Wraps an existing [`H2Connection`] and async I/O transport.
     pub fn from_conn(io: IO, conn: H2Connection) -> Self {
-        Self { preface_done: conn.role() != H2Role::Server, io, conn, read_buf: Vec::with_capacity(8192), read_pos: 0, write_buf: Vec::with_capacity(4096), write_pos: 0, keepalive_interval: None, next_ping_seq: 1 }
+        let now = Instant::now();
+        Self {
+            preface_done: conn.role() != H2Role::Server,
+            io,
+            conn,
+            read_buf: Vec::with_capacity(READ_BUF_INIT_CAP),
+            read_pos: 0,
+            write_buf: Vec::with_capacity(WRITE_BUF_INIT_CAP),
+            write_pos: 0,
+            keepalive_interval: None,
+            next_ping_seq: 1,
+            start_instant: now,
+            last_activity: now,
+            pending_keepalive_ping: None,
+            pending_event: None,
+        }
     }
     /// Enables periodic keepalive `PING` emission when [`Self::next_event`] is idle for `interval`.
     #[inline]
@@ -275,12 +300,17 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
     pub fn into_inner(self) -> (IO, H2Connection) {
         (self.io, self.conn)
     }
+    #[inline]
+    fn now_us(&self) -> u64 {
+        self.start_instant.elapsed().as_micros().min(u64::MAX as u128) as u64
+    }
     /// Writes the initial client preface (when in [`H2Role::Client`] role) and local `SETTINGS` frame, then flushes.
     pub async fn handshake(&mut self) -> Result<(), TokioH2Error> {
         if self.conn.role() == H2Role::Client {
             self.write_buf.extend_from_slice(CLIENT_PREFACE);
         }
         self.conn.send_local_settings(&mut self.write_buf)?;
+        self.conn.poll_timers(self.now_us(), &mut self.write_buf)?;
         self.flush().await
     }
     /// Flushes all queued outbound HTTP/2 wire bytes to the underlying transport in a cancellation-safe manner.
@@ -294,6 +324,9 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
         }
         if !self.write_buf.is_empty() {
             (self.write_pos, _) = (0, self.write_buf.clear());
+            if self.write_buf.capacity() > MAX_IDLE_WRITE_CAP {
+                self.write_buf.shrink_to(WRITE_BUF_INIT_CAP);
+            }
             self.io.flush().await?;
         }
         Ok(())
@@ -338,6 +371,13 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
     pub async fn send_keepalive_ping(&mut self) -> Result<[u8; 8], TokioH2Error> {
         let opaque = self.next_ping_opaque();
         self.conn.send_ping(opaque, false, &mut self.write_buf)?;
+        if self.pending_keepalive_ping.is_none() {
+            let ka_to_us = self.conn.config().keep_alive_timeout_us;
+            let timeout = if ka_to_us > 0 { Some(Duration::from_micros(ka_to_us)) } else { self.keepalive_interval };
+            if let Some(dur) = timeout {
+                self.pending_keepalive_ping = Some((opaque, Instant::now() + dur));
+            }
+        }
         self.flush().await.map(|()| opaque)
     }
     /// Initiates Phase 1 of RFC 9113 §6.8 2-phase graceful shutdown (`GOAWAY(2^31 - 1, NO_ERROR)` + `PING`) and flushes.
@@ -345,6 +385,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
     /// Phase 2 (`GOAWAY(last_remote_stream_id, NO_ERROR)`) is automatically emitted when the matching `PING ACK` arrives.
     pub async fn begin_graceful_shutdown(&mut self) -> Result<[u8; 8], TokioH2Error> {
         let opaque = self.next_ping_opaque();
+        self.conn.record_activity(self.now_us());
         self.conn.begin_graceful_shutdown(opaque, &mut self.write_buf)?;
         self.flush().await.map(|()| opaque)
     }
@@ -361,21 +402,71 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
         self.conn.send_goaway(self.conn.last_remote_stream_id, error_code, debug_data, &mut self.write_buf)?;
         self.flush().await
     }
+    async fn poll_protocol_timers(&mut self) -> Result<(), TokioH2Error> {
+        let now_us = self.now_us();
+        if let Err(err) = self.conn.poll_timers(now_us, &mut self.write_buf) {
+            if self.write_pos < self.write_buf.len() {
+                let _ = self.flush().await;
+            }
+            return Err(TokioH2Error::H2(err));
+        }
+        if self.write_pos < self.write_buf.len() {
+            self.flush().await?;
+        }
+        let now = Instant::now();
+        if let Some((_, deadline)) = self.pending_keepalive_ping {
+            if now >= deadline {
+                return Err(TokioH2Error::H2(H2Error::KeepAliveTimeout));
+            }
+        } else if self.conn.config().keep_alive_interval_us == 0
+            && let Some(interval) = self.keepalive_interval
+            && now.saturating_duration_since(self.last_activity) >= interval
+        {
+            self.send_keepalive_ping().await?;
+        }
+        Ok(())
+    }
+    fn next_read_timeout(&self) -> Option<Duration> {
+        let now = Instant::now();
+        let now_us = now.saturating_duration_since(self.start_instant).as_micros().min(u64::MAX as u128) as u64;
+        let conn_dur = self.conn.next_timeout_us().map(|dl| Duration::from_micros(dl.saturating_sub(now_us)));
+        let ka_dur = if let Some((_, deadline)) = self.pending_keepalive_ping {
+            Some(deadline.saturating_duration_since(now))
+        } else if self.conn.config().keep_alive_interval_us == 0 {
+            self.keepalive_interval.map(|interval| interval.saturating_sub(now.saturating_duration_since(self.last_activity)))
+        } else {
+            None
+        };
+        match (conn_dur, ka_dur) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
     /// Reads and processes incoming frames until the next high-level [`TokioH2Event`] is ready, or returns `Ok(None)` on clean EOF.
     ///
-    /// Automatically flushes protocol replies (`SETTINGS ACK`, `PING ACK`, Phase-2 `GOAWAY`) and emits keepalive `PING`s when configured.
-    /// Delivers decoded events before awaiting transport flushes so cancellation cannot drop an already-decoded event.
+    /// Automatically polls protocol timers, flushes queued control replies (`SETTINGS ACK`, `PING ACK`, Phase-2 `GOAWAY`, `WINDOW_UPDATE`)
+    /// before returning decoded events in a cancellation-safe manner, and enforces keepalive `PING` ACK timeouts.
     pub async fn next_event(&mut self) -> Result<Option<TokioH2Event>, TokioH2Error> {
         loop {
             if self.write_pos < self.write_buf.len() {
                 self.flush().await?;
             }
+            if let Some(ev) = self.pending_event.take() {
+                return Ok(Some(ev));
+            }
+            self.poll_protocol_timers().await?;
             if !self.preface_done {
                 let avail = &self.read_buf[self.read_pos..];
-                if avail.len() >= CLIENT_PREFACE.len() {
-                    (self.read_pos, self.preface_done) = (self.read_pos + self.conn.feed_preface(avail)?, true);
-                    self.compact_read_buf();
-                    continue;
+                if !avail.is_empty() {
+                    match self.conn.feed_preface(avail) {
+                        Ok(n) => {
+                            (self.read_pos, self.preface_done) = (self.read_pos + n, true);
+                            self.compact_read_buf();
+                            continue;
+                        }
+                        Err(H2Error::Incomplete) => {}
+                        Err(e) => return Err(TokioH2Error::H2(e)),
+                    }
                 }
             } else if self.read_pos < self.read_buf.len() {
                 match self.conn.feed_frame_into(&self.read_buf[self.read_pos..], &mut self.write_buf) {
@@ -384,6 +475,16 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
                         self.read_pos += outcome.consumed;
                         self.compact_read_buf();
                         if let Some(mapped) = out {
+                            if let TokioH2Event::PingAck(opaque) = mapped
+                                && self.pending_keepalive_ping.is_some_and(|(p, _)| p == opaque)
+                            {
+                                self.pending_keepalive_ping = None;
+                            }
+                            if self.write_pos < self.write_buf.len() {
+                                self.pending_event = Some(mapped);
+                                self.flush().await?;
+                                return Ok(self.pending_event.take());
+                            }
                             return Ok(Some(mapped));
                         }
                         continue;
@@ -402,13 +503,10 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
                 }
             }
             let mut tmp = [0u8; 4096];
-            let n = match self.keepalive_interval {
-                Some(interval) => match tokio::time::timeout(interval, self.io.read(&mut tmp)).await {
+            let n = match self.next_read_timeout() {
+                Some(wait) => match tokio::time::timeout(wait, self.io.read(&mut tmp)).await {
                     Ok(res) => res?,
-                    Err(_) => {
-                        self.send_keepalive_ping().await?;
-                        continue;
-                    }
+                    Err(_) => continue,
                 },
                 None => self.io.read(&mut tmp).await?,
             };
@@ -418,14 +516,22 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
                 }
                 return Ok(None);
             }
+            self.last_activity = Instant::now();
+            self.conn.record_activity(self.now_us());
             self.read_buf.extend_from_slice(&tmp[..n]);
         }
     }
     fn compact_read_buf(&mut self) {
         if self.read_pos >= self.read_buf.len() {
             (self.read_pos, _) = (0, self.read_buf.clear());
-        } else if self.read_pos >= 4096 {
-            (self.read_pos, _) = (0, self.read_buf.drain(..self.read_pos));
+            if self.read_buf.capacity() > MAX_IDLE_READ_CAP {
+                self.read_buf.shrink_to(READ_BUF_INIT_CAP);
+            }
+        } else if self.read_pos >= READ_BUF_INIT_CAP && self.read_pos * 2 >= self.read_buf.len() {
+            let rem = self.read_buf.len() - self.read_pos;
+            self.read_buf.copy_within(self.read_pos.., 0);
+            self.read_buf.truncate(rem);
+            self.read_pos = 0;
         }
     }
     fn convert_event(&self, ev: H2Event<'_>) -> Option<TokioH2Event> {
