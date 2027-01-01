@@ -115,7 +115,7 @@ pub(crate) unsafe fn sse42_parse_headers_into<const FUSED: bool, const IS_RESP: 
             let colon_pos = simd_block_scanner!(@scan_name sc, ptr, total, sp, block_end, bad_name_mask, bad_val_mask, mask_state,
                 return Err(if hcur >= hend { Error::TooManyHeaders } else { Error::Incomplete }));
             let b = *ptr.add(colon_pos);
-            if colon_pos == pos {
+            if colon_pos == pos && matches!(b, b'\r' | b'\n') {
                 if b == b'\r' {
                     if pos + 1 >= total {
                         return Err(Error::Incomplete);
@@ -124,32 +124,28 @@ pub(crate) unsafe fn sse42_parse_headers_into<const FUSED: bool, const IS_RESP: 
                         return Err(Error::Invalid);
                     }
                     pos += 2;
-                    break;
-                }
-                if b == b'\n' {
+                } else {
                     if FUSED {
                         mask_state &= !4;
                     }
                     pos += 1;
-                    break;
                 }
-                if FUSED && b == b'_' {
-                    if hcur >= hend {
-                        return Err(Error::TooManyHeaders);
-                    }
-                    (us_idx, sec_ok, sc.4, block_end) = (hcur.offset_from(hstart) as usize, false, _mm_loadu_si128(TCHAR_A.as_ptr() as *const __m128i), 0);
-                    continue;
+                break;
+            }
+            if FUSED && b == b'_' {
+                if hcur >= hend {
+                    return Err(Error::TooManyHeaders);
                 }
+                (us_idx, sec_ok, sc.4, block_end) = (hcur.offset_from(hstart) as usize, false, _mm_loadu_si128(TCHAR_A.as_ptr() as *const __m128i), 0);
+                continue;
+            }
+            if colon_pos == pos {
                 return Err(Error::Invalid);
             }
             if hcur >= hend {
                 return Err(Error::TooManyHeaders);
             }
             if b != b':' {
-                if FUSED && b == b'_' {
-                    (us_idx, sec_ok, sc.4, block_end) = (hcur.offset_from(hstart) as usize, false, _mm_loadu_si128(TCHAR_A.as_ptr() as *const __m128i), 0);
-                    continue;
-                }
                 return Err(Error::Invalid);
             }
             let mut vsp = colon_pos + 1;
@@ -279,10 +275,8 @@ def_tier_batch_quad!(
 #[cfg_attr(not(target_feature = "sse4.2"), target_feature(enable = "sse4.2"))]
 #[inline(never)]
 pub(crate) unsafe fn parse_lazy_heads_batch_sse42(buf: &[u8], out: &mut [crate::lazy::LazyHead], mut offsets: Option<&mut [usize]>) -> Result<(usize, usize), Error> {
-    batch_parse_loop!(buf, out, offsets, |_sl, head, slot| {
-        parse_lazy_head_fallback_direct(head).map(|(h, n)| {
-            *slot = h;
-            n
-        })
-    })
+    batch_parse_loop!(buf, out, offsets, |_sl, head, slot| parse_lazy_head_fallback_direct(head).map(|(h, n)| {
+        *slot = h;
+        n
+    }))
 }

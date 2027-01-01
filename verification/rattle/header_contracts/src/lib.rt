@@ -1292,7 +1292,7 @@ pub fn hdr_header_map_known_slot_chain_fsm_loop(ops: &[u8], kids: &[usize], lens
             used -= 1;
             removals += 1;
             if chain_nodes > 0 { chain_nodes -= 1; }
-            else if heads > 0 { heads -= 1; }
+            else { if heads > 0 { heads -= 1; } }
         } else if op == 4 {
             if used > 0 { probe_steps += if lazy_index_built { 1 } else { used }; }
         } else if op == 5 {
@@ -1622,4 +1622,289 @@ pub fn hdr_comma_list_folding_and_link_rel_fsm_loop(ops: &[u8], lens: &[usize], 
     let _diag = (link_preload, link_canonical, link_other, empty_elements_skipped, allow_methods, vary_fields);
     Some((items, total_bytes, link_preload + link_canonical))
 }
+
+/// Models native request/response SIMD tier dispatch across short, medium (`ThreeHdrMed`),
+/// and long paths (`marbhttp-header/src/simd/avx2.rs::parse_request_native_med`,
+/// `marbhttp-header/src/simd/avx2.rs::parse_request_native_long`,
+/// `marbhttp-header/src/simd/avx2.rs::parse_response_native_avx2`).
+#[total]
+pub fn hdr_native_req_resp_tier_dispatch_fsm_loop(
+    lens: &[usize],
+    is_resp: &[u8],
+    statuses: &[u16],
+) -> Option<(usize, usize, usize)>
+    requires { length lens.now ≡ length is_resp.now }
+    requires { length lens.now ≡ length statuses.now }
+    requires { length lens.now ≥ 1 }
+    ensures { (dispatched : ℕ) → (last_status : ℕ) → (med_paths : ℕ) → result ≡ Some (dispatched, last_status, med_paths) → specs.hdr_native_dispatch_count_spec dispatched (length lens.now) ≡ true }
+    ensures { (dispatched : ℕ) → (last_status : ℕ) → (med_paths : ℕ) → result ≡ Some (dispatched, last_status, med_paths) → specs.hdr_native_resp_status_valid_spec last_status ≡ true }
+{
+    let n = lens.len();
+    let mut i: usize = 0;
+    let mut dispatched: usize = 0;
+    let mut last_status: usize = 200;
+    let mut med_paths: usize = 0;
+    let mut short_paths: usize = 0;
+    let mut long_paths: usize = 0;
+    let mut resp_paths: usize = 0;
+    let mut total_bytes: usize = 0;
+    while i < n {
+        let blen = lens[i];
+        let kind = is_resp[i];
+        let st = statuses[i] as usize;
+        if blen < 16 || blen > 65536 || kind > 1 {
+            return None;
+        }
+        if kind == 0 {
+            if blen <= 64 {
+                short_paths += 1;
+            } else if blen <= 96 {
+                med_paths += 1;
+            } else {
+                long_paths += 1;
+            }
+        } else {
+            if st < 100 || st > 599 {
+                return None;
+            }
+            last_status = st;
+            resp_paths += 1;
+            if blen <= 64 {
+                short_paths += 1;
+            } else {
+                long_paths += 1;
+            }
+        }
+        total_bytes += blen;
+        dispatched += 1;
+        i += 1;
+    }
+    let _diag = (short_paths, long_paths, resp_paths, total_bytes);
+    Some((dispatched, last_status, med_paths))
+}
+
+/// Models compat-native header parsing error rollback (`RESTORE_ON_ERR`) restoring
+/// previously initialized header slots without leaking partial writes
+/// (`marbhttp-header/src/simd.rs::restore_compat_count`,
+/// `marbhttp-header/src/simd.rs::restore_compat_written`,
+/// `marbhttp-header/src/simd/avx2.rs::parse_headers_compat_native_avx2`,
+/// `marbhttp-header/src/simd/avx2.rs::parse_headers_avx2_compat`).
+#[total]
+pub fn hdr_compat_restore_on_err_rollback_fsm_loop(
+    ops: &[u8],
+    counts: &[usize],
+    max_headers: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length counts.now }
+    requires { max_headers ≥ 1 }
+    ensures { (written : ℕ) → (restored : ℕ) → (committed : ℕ) → result ≡ Some (written, restored, committed) → specs.hdr_compat_written_bounded_spec written max_headers ≡ true }
+    ensures { (written : ℕ) → (restored : ℕ) → (committed : ℕ) → result ≡ Some (written, restored, committed) → specs.hdr_compat_restore_count_spec restored (length ops.now) ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut written: usize = 0;
+    let mut restored: usize = 0;
+    let mut committed: usize = 0;
+    let mut pending_batch: usize = 0;
+    let mut errs_seen: usize = 0;
+    let mut peak_written: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let cnt = counts[i];
+        if op == 0 {
+            if cnt == 0 || cnt > max_headers || written + cnt > max_headers {
+                return None;
+            }
+            written += cnt;
+            pending_batch += cnt;
+            if written > peak_written {
+                peak_written = written;
+            }
+        } else if op == 1 {
+            if pending_batch > written {
+                return None;
+            }
+            written -= pending_batch;
+            pending_batch = 0;
+            restored += 1;
+            errs_seen += 1;
+        } else if op == 2 {
+            committed += pending_batch;
+            pending_batch = 0;
+        } else if op == 3 {
+            written = 0;
+            pending_batch = 0;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let _diag = (pending_batch, errs_seen, peak_written);
+    Some((written, restored, committed))
+}
+
+/// Models `for_each_checked_header_neon` and `SpanConfig` slot/byte accounting across
+/// incremental checked header iteration (`marbhttp-header/src/simd/neon.rs::for_each_checked_header_neon`,
+/// `marbhttp-header/src/span.rs::SpanConfig`, `marbhttp-header/src/span.rs::ParseCursor`).
+#[total]
+pub fn hdr_for_each_checked_header_slot_fsm_loop(
+    name_lens: &[usize],
+    val_lens: &[usize],
+    max_slots: usize,
+    max_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length name_lens.now ≡ length val_lens.now }
+    requires { max_slots ≥ 1 }
+    requires { max_bytes ≥ 4 }
+    ensures { (slots : ℕ) → (total_bytes : ℕ) → (ows_stripped : ℕ) → result ≡ Some (slots, total_bytes, ows_stripped) → specs.hdr_checked_slot_count_spec slots max_slots ≡ true }
+    ensures { (slots : ℕ) → (total_bytes : ℕ) → (ows_stripped : ℕ) → result ≡ Some (slots, total_bytes, ows_stripped) → specs.hdr_checked_bytes_bounded_spec total_bytes max_bytes ≡ true }
+{
+    let n = name_lens.len();
+    let mut i: usize = 0;
+    let mut slots: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut ows_stripped: usize = 0;
+    let mut max_name: usize = 0;
+    let mut max_val: usize = 0;
+    let mut crlf_overhead: usize = 0;
+    while i < n {
+        let nl = name_lens[i];
+        let vl = val_lens[i];
+        if nl == 0 || nl > 1024 || vl > max_bytes {
+            return None;
+        }
+        if slots >= max_slots {
+            return None;
+        }
+        let wire_add = nl + vl + 4;
+        if wire_add > max_bytes || total_bytes + wire_add > max_bytes {
+            return None;
+        }
+        total_bytes += wire_add;
+        crlf_overhead += 4;
+        if nl > max_name {
+            max_name = nl;
+        }
+        if vl > max_val {
+            max_val = vl;
+        }
+        if vl > 0 {
+            ows_stripped += 1;
+        }
+        slots += 1;
+        i += 1;
+    }
+    let _diag = (max_name, max_val, crlf_overhead);
+    Some((slots, total_bytes, ows_stripped))
+}
+
+/// Models `host_valid_from_v0` SIMD Host validation paired with `parse_resp_line_native_avx2`
+/// status-code and HTTP/1.x minor-version verification
+/// (`marbhttp-header/src/simd/avx2.rs::host_valid_from_v0`,
+/// `marbhttp-header/src/simd/avx2.rs::host_masks_from_v0`,
+/// `marbhttp-header/src/simd/avx2.rs::parse_resp_line_native_avx2`).
+#[total]
+pub fn hdr_host_v0_and_resp_line_native_fsm_loop(
+    statuses: &[u16],
+    host_lens: &[usize],
+    versions: &[u8],
+) -> Option<(usize, usize, usize)>
+    requires { length statuses.now ≡ length host_lens.now }
+    requires { length statuses.now ≡ length versions.now }
+    requires { length statuses.now ≥ 1 }
+    ensures { (valid_hosts : ℕ) → (last_status : ℕ) → (h11_count : ℕ) → result ≡ Some (valid_hosts, last_status, h11_count) → specs.hdr_host_v0_valid_count_spec valid_hosts (length statuses.now) ≡ true }
+    ensures { (valid_hosts : ℕ) → (last_status : ℕ) → (h11_count : ℕ) → result ≡ Some (valid_hosts, last_status, h11_count) → specs.hdr_native_resp_status_valid_spec last_status ≡ true }
+{
+    let n = statuses.len();
+    let mut i: usize = 0;
+    let mut valid_hosts: usize = 0;
+    let mut last_status: usize = 200;
+    let mut h11_count: usize = 0;
+    let mut h10_count: usize = 0;
+    let mut v0_fast_hosts: usize = 0;
+    let mut long_hosts: usize = 0;
+    let mut info_1xx: usize = 0;
+    while i < n {
+        let st = statuses[i] as usize;
+        let hlen = host_lens[i];
+        let ver = versions[i];
+        if st < 100 || st > 599 || ver > 1 {
+            return None;
+        }
+        if hlen == 0 || hlen > 255 {
+            return None;
+        }
+        if hlen <= 32 {
+            v0_fast_hosts += 1;
+        } else {
+            long_hosts += 1;
+        }
+        if ver == 1 {
+            h11_count += 1;
+        } else {
+            h10_count += 1;
+        }
+        if st < 200 {
+            info_1xx += 1;
+        }
+        last_status = st;
+        valid_hosts += 1;
+        i += 1;
+    }
+    let _diag = (h10_count, v0_fast_hosts, long_hosts, info_1xx);
+    Some((valid_hosts, last_status, h11_count))
+}
+
+/// Models AVX2 1-header / 2-header fast-path attempts (`try_parse_req_1hdr_avx2`,
+/// `try_parse_req_2hdr_avx2`) and `Avx2CtlTailPlan` fallback chunking
+/// (`marbhttp-header/src/simd/avx2.rs::try_parse_req_1hdr_avx2`,
+/// `marbhttp-header/src/simd/avx2.rs::try_parse_req_2hdr_avx2`,
+/// `marbhttp-header/src/simd.rs::Avx2CtlTailPlan`,
+/// `marbhttp-header/src/simd.rs::avx2_ctl_tail_plan`).
+#[total]
+pub fn hdr_fast_1hdr_2hdr_fallback_fsm_loop(
+    hdr_counts: &[u8],
+    rem_bytes: &[usize],
+) -> Option<(usize, usize, usize)>
+    requires { length hdr_counts.now ≡ length rem_bytes.now }
+    requires { length hdr_counts.now ≥ 1 }
+    ensures { (fast_hits : ℕ) → (chunks : ℕ) → (fallbacks : ℕ) → result ≡ Some (fast_hits, chunks, fallbacks) → specs.hdr_fast_1_2_hdr_hits_spec fast_hits (length hdr_counts.now) ≡ true }
+    ensures { (fast_hits : ℕ) → (chunks : ℕ) → (fallbacks : ℕ) → result ≡ Some (fast_hits, chunks, fallbacks) → specs.hdr_ctl_tail_chunks_spec chunks (length hdr_counts.now) ≡ true }
+{
+    let n = hdr_counts.len();
+    let mut i: usize = 0;
+    let mut fast_hits: usize = 0;
+    let mut chunks: usize = 0;
+    let mut fallbacks: usize = 0;
+    let mut one_hdr_hits: usize = 0;
+    let mut two_hdr_hits: usize = 0;
+    let mut overlap_tails: usize = 0;
+    let mut scalar_tails: usize = 0;
+    while i < n {
+        let hc = hdr_counts[i];
+        let rem = rem_bytes[i];
+        if rem < 4 {
+            return None;
+        }
+        if hc == 1 && rem <= 32 {
+            one_hdr_hits += 1;
+            fast_hits += 1;
+        } else if hc == 2 && rem <= 64 {
+            two_hdr_hits += 1;
+            fast_hits += 1;
+        } else {
+            fallbacks += 1;
+            if rem >= 32 {
+                overlap_tails += 1;
+            } else {
+                scalar_tails += 1;
+            }
+        }
+        chunks += 1;
+        i += 1;
+    }
+    let _diag = (one_hdr_hits, two_hdr_hits, overlap_tails, scalar_tails);
+    Some((fast_hits, chunks, fallbacks))
+}
+
 

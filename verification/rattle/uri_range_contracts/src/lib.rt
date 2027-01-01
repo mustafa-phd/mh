@@ -2682,7 +2682,7 @@ pub fn range_put_u64_decimal_len_scan(
 /// Wave 124-F3: Full RFC 3986 URI parser & dot-segment normalizer (`marbhttp-header-secure/src/uri.rs`).
 #[total]
 pub fn uri_full_rfc3986_parse_and_normalize_loop(buf: &[u8]) -> Option<(usize, usize, usize)>
-    requires { buf.len() ≤ 16384 }
+    requires { length buf.now ≤ 16384 }
     ensures { match result { Some((port, depth, path_len)) ⇒ specs.uri_port_bounds_spec(port) ∧ depth ≤ buf.len() ∧ path_len ≤ buf.len(), None ⇒ true } }
 {
     let n = buf.len();
@@ -2776,7 +2776,7 @@ pub fn uri_full_rfc3986_parse_and_normalize_loop(buf: &[u8]) -> Option<(usize, u
 /// embedded IPv4 tail validation (`marbhttp-header-secure/src/uri.rs`).
 #[total]
 pub fn uri_ipv6_address_strict_fsm_loop(buf: &[u8]) -> Option<(usize, usize)>
-    requires { buf.len() ≤ 128 }
+    requires { length buf.now ≤ 128 }
     ensures { match result { Some((groups, compressed)) ⇒ groups ≤ 8 ∧ compressed ≤ 1, None ⇒ true } }
 {
     let n = buf.len();
@@ -2850,7 +2850,7 @@ pub fn uri_ipv6_address_strict_fsm_loop(buf: &[u8]) -> Option<(usize, usize)>
 /// (`marbhttp-header-secure/src/range.rs`).
 #[total]
 pub fn range_header_multi_spec_resolve_loop(buf: &[u8], entity_len: usize, max_ranges: usize) -> Option<(usize, usize, usize)>
-    requires { buf.len() ≤ 8192 ∧ entity_len ≤ 1073741824 ∧ max_ranges ≤ 64 }
+    requires { length buf.now ≤ 8192 ∧ entity_len ≤ 1073741824 ∧ max_ranges ≤ 64 }
     ensures { match result { Some((ranges, overlaps, total_bytes)) ⇒ specs.range_count_within_cap_spec(ranges, max_ranges) ∧ overlaps ≤ max_ranges ∧ total_bytes ≤ 1073741824, None ⇒ true } }
 {
     let n = buf.len();
@@ -2924,7 +2924,7 @@ pub fn range_header_multi_spec_resolve_loop(buf: &[u8], entity_len: usize, max_r
 /// Wave 124-F3: Percent-decoding & traversal-guard scanner (`marbhttp-header-secure/src/uri.rs`).
 #[total]
 pub fn uri_percent_decode_and_canonicalize_loop(buf: &[u8], reject_encoded_slash: bool) -> Option<(usize, usize)>
-    requires { buf.len() ≤ 16384 }
+    requires { length buf.now ≤ 16384 }
     ensures { match result { Some((decoded_len, escapes)) ⇒ specs.uri_percent_decode_len_spec(decoded_len, buf.len()) ∧ escapes ≤ buf.len(), None ⇒ true } }
 {
     let n = buf.len();
@@ -2964,7 +2964,7 @@ pub fn uri_percent_decode_and_canonicalize_loop(buf: &[u8], reject_encoded_slash
 /// (`marbhttp-header-secure/src/redirect.rs`, `marbhttp-header-secure/src/origin.rs`).
 #[total]
 pub fn uri_origin_and_redirect_policy_walk_loop(buf: &[u8], max_hops: usize) -> Option<(usize, usize)>
-    requires { buf.len() ≤ 16384 ∧ max_hops ≤ 32 }
+    requires { length buf.now ≤ 16384 ∧ max_hops ≤ 32 }
     ensures { match result { Some((hops, cross_origin)) ⇒ specs.uri_redirect_hops_valid_spec(hops, max_hops) ∧ cross_origin ≤ hops, None ⇒ true } }
 {
     let n = buf.len();
@@ -3424,3 +3424,419 @@ pub fn uri_redirect_chain_downgrade_and_auth_strip_fsm_loop(
     let _diag = (method_preserved, cross_origin_hops, same_origin_hops, prev_https, has_prev, permanent_hops, temp_hops, cookie_jar_updates, referer_downgrades);
     Some((hops, auth_stripped, method_switched_get))
 }
+
+// =========================================================================
+// Wave 124-F6: RFC 3986 URI Normalization/Resolution, Range Coalesce & QueryBuilder
+// Live crates:
+//   `marbhttp-header-secure/src/uri.rs::parse_target_bytes`
+//   `marbhttp-header-secure/src/uri.rs::parse_authority`
+//   `marbhttp-header-secure/src/uri.rs::normalize_path`
+//   `marbhttp-header-secure/src/uri.rs::normalize_path_norm`
+//   `marbhttp-header-secure/src/uri.rs::resolve_reference`
+//   `marbhttp-header-secure/src/uri.rs::SinkQueryBuilder`
+//   `marbhttp-header-secure/src/uri.rs::encode_query_pairs`
+//   `marbhttp-header-secure/src/range.rs::parse_byte_ranges_into`
+//   `marbhttp-header-secure/src/range.rs::resolve_byte_ranges_coalesced`
+//   `marbhttp-header-secure/src/range.rs::parse_content_range`
+//   `marbhttp-header-secure/src/range.rs::parse_if_range`
+// =========================================================================
+
+#[total]
+pub fn uri_f6_rfc3986_dotseg_normalize_and_resolve_fsm_loop(ops: &[u8], seg_lens: &[usize], pct_counts: &[usize], max_depth: usize, max_bytes: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length seg_lens.now }
+    requires { length ops.now ≡ length pct_counts.now }
+    requires { max_depth ≤ 256 }
+    requires { max_bytes ≤ 65536 }
+    ensures { (d : ℕ) → (ob : ℕ) → (w1 : ℕ) → result ≡ Some (d, ob, w1) → specs.uri_f6_dotseg_depth_bounded_spec d max_depth ≡ true }
+    ensures { (d : ℕ) → (ob : ℕ) → (w1 : ℕ) → result ≡ Some (d, ob, w1) → specs.uri_f6_path_bytes_bounded_spec ob max_bytes ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut depth: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut leading_slash: bool = true;
+    let mut trailing_slash: bool = false;
+    let mut dot_pops: usize = 0;
+    let mut dot_skips: usize = 0;
+    let mut double_slashes: usize = 0;
+    let mut pct_decoded_unreserved: usize = 0;
+    let mut pct_kept_reserved: usize = 0;
+    let mut pct_uppercased: usize = 0;
+    let mut root_clamps: usize = 0;
+    let mut query_bytes: usize = 0;
+    let mut has_query: bool = false;
+    let mut frag_stripped: usize = 0;
+    let mut fast_clean_hits: usize = 0;
+    let mut slow_norm_hits: usize = 0;
+    let mut base_merges: usize = 0;
+    let mut peak_depth: usize = 0;
+    let mut peak_bytes: usize = 0;
+    let mut segs_emitted: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let slen = seg_lens[i];
+        let pct = pct_counts[i];
+        if op == 1 {
+            if slen == 0 || slen > 4096 || depth >= max_depth { return None; }
+            let need = slen + 1;
+            if out_bytes + need > max_bytes { return None; }
+            depth += 1;
+            out_bytes += need;
+            segs_emitted += 1;
+            trailing_slash = false;
+            fast_clean_hits += 1;
+            if depth > peak_depth { peak_depth = depth; }
+            if out_bytes > peak_bytes { peak_bytes = out_bytes; }
+        } else if op == 2 {
+            if slen == 0 || slen > 4096 || pct > slen || depth >= max_depth { return None; }
+            let need = slen + 1;
+            if out_bytes + need > max_bytes { return None; }
+            depth += 1;
+            out_bytes += need;
+            segs_emitted += 1;
+            pct_decoded_unreserved += pct / 2;
+            pct_kept_reserved += pct - (pct / 2);
+            pct_uppercased += pct;
+            slow_norm_hits += 1;
+            trailing_slash = false;
+            if depth > peak_depth { peak_depth = depth; }
+            if out_bytes > peak_bytes { peak_bytes = out_bytes; }
+        } else if op == 3 {
+            dot_skips += 1;
+            slow_norm_hits += 1;
+            trailing_slash = true;
+        } else if op == 4 {
+            if depth > 0 { depth -= 1; dot_pops += 1; }
+            else { root_clamps += 1; }
+            if out_bytes >= slen { out_bytes -= slen; }
+            slow_norm_hits += 1;
+            trailing_slash = true;
+        } else if op == 5 {
+            double_slashes += 1;
+            slow_norm_hits += 1;
+            if out_bytes < max_bytes { out_bytes += 1; }
+        } else if op == 6 {
+            if slen > 8192 || out_bytes + slen + 1 > max_bytes { return None; }
+            has_query = true;
+            query_bytes = slen;
+            out_bytes += slen + 1;
+            if out_bytes > peak_bytes { peak_bytes = out_bytes; }
+        } else if op == 7 {
+            frag_stripped += 1;
+        } else if op == 8 {
+            if depth > 0 { depth -= 1; }
+            base_merges += 1;
+            leading_slash = true;
+            trailing_slash = true;
+        } else if op == 9 {
+            depth = 0;
+            out_bytes = 0;
+            leading_slash = true;
+            trailing_slash = false;
+            has_query = false;
+            query_bytes = 0;
+        } else if op == 10 {
+            if slen > max_bytes || out_bytes + slen > max_bytes { return None; }
+            out_bytes += slen;
+            trailing_slash = true;
+            if out_bytes > peak_bytes { peak_bytes = out_bytes; }
+        } else if op == 11 {
+            if pct == 0 || pct > 16 { return None; }
+            pct_uppercased += pct;
+            slow_norm_hits += 1;
+        } else if op == 12 {
+            if depth > max_depth || out_bytes > max_bytes { return None; }
+            if !leading_slash && depth > 0 { leading_slash = true; }
+        } else { return None; }
+        i += 1;
+    }
+    let _diag1 = (leading_slash, trailing_slash, dot_pops, dot_skips, double_slashes, pct_decoded_unreserved);
+    let _diag2 = (pct_kept_reserved, pct_uppercased, root_clamps, query_bytes, has_query, frag_stripped);
+    let _diag3 = (fast_clean_hits, slow_norm_hits, base_merges, peak_depth, peak_bytes, segs_emitted);
+    Some((depth, out_bytes, segs_emitted))
+}
+
+#[total]
+pub fn uri_f6_byte_range_coalesce_overlap_guard_fsm_loop(ops: &[u8], starts: &[usize], ends: &[usize], entity_len: usize, max_ranges: usize, max_overlaps: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length starts.now }
+    requires { length ops.now ≡ length ends.now }
+    requires { entity_len ≤ 1073741824 }
+    requires { max_ranges ≤ 512 }
+    requires { max_overlaps ≤ 64 }
+    ensures { (rc : ℕ) → (ov : ℕ) → (w1 : ℕ) → result ≡ Some (rc, ov, w1) → specs.uri_f6_ranges_coalesced_bounded_spec rc max_ranges ≡ true }
+    ensures { (rc : ℕ) → (ov : ℕ) → (w1 : ℕ) → result ≡ Some (rc, ov, w1) → specs.uri_f6_overlaps_within_cap_spec ov max_overlaps ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut ranges: usize = 0;
+    let mut overlaps: usize = 0;
+    let mut last_start: usize = 0;
+    let mut last_end: usize = 0;
+    let mut has_last: bool = false;
+    let mut coalesced_merges: usize = 0;
+    let mut suffix_ranges: usize = 0;
+    let mut open_end_ranges: usize = 0;
+    let mut closed_ranges: usize = 0;
+    let mut total_span_bytes: usize = 0;
+    let mut unsatisfiable_cnt: usize = 0;
+    let mut adjacent_merges: usize = 0;
+    let mut out_of_order_seen: usize = 0;
+    let mut swar_fast_parses: usize = 0;
+    let mut slow_parses: usize = 0;
+    let mut peak_span: usize = 0;
+    let mut content_range_valid: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let s = starts[i];
+        let e = ends[i];
+        if op == 1 {
+            if entity_len == 0 || s >= entity_len || s > e { unsatisfiable_cnt += 1; return None; }
+            let ce = if e >= entity_len { entity_len - 1 } else { e };
+            let span = ce - s + 1;
+            if has_last && s <= last_end {
+                if overlaps >= max_overlaps { return None; }
+                overlaps += 1;
+                coalesced_merges += 1;
+                if ce > last_end { total_span_bytes += ce - last_end; last_end = ce; }
+            } else if has_last && s == last_end + 1 {
+                adjacent_merges += 1;
+                coalesced_merges += 1;
+                total_span_bytes += span;
+                last_end = ce;
+            } else {
+                if ranges >= max_ranges { return None; }
+                if has_last && s < last_start { out_of_order_seen += 1; }
+                ranges += 1;
+                last_start = s;
+                last_end = ce;
+                has_last = true;
+                total_span_bytes += span;
+            }
+            closed_ranges += 1;
+            swar_fast_parses += 1;
+            if span > peak_span { peak_span = span; }
+        } else if op == 2 {
+            if entity_len == 0 || s >= entity_len { unsatisfiable_cnt += 1; return None; }
+            let ce = entity_len - 1;
+            let span = ce - s + 1;
+            if has_last && s <= last_end {
+                if overlaps >= max_overlaps { return None; }
+                overlaps += 1;
+                coalesced_merges += 1;
+                if ce > last_end { total_span_bytes += ce - last_end; last_end = ce; }
+            } else {
+                if ranges >= max_ranges { return None; }
+                ranges += 1;
+                last_start = s;
+                last_end = ce;
+                has_last = true;
+                total_span_bytes += span;
+            }
+            open_end_ranges += 1;
+            swar_fast_parses += 1;
+            if span > peak_span { peak_span = span; }
+        } else if op == 3 {
+            if entity_len == 0 || s == 0 { unsatisfiable_cnt += 1; return None; }
+            let st = if s >= entity_len { 0 } else { entity_len - s };
+            let ce = entity_len - 1;
+            let span = ce - st + 1;
+            if has_last && st <= last_end {
+                if overlaps >= max_overlaps { return None; }
+                overlaps += 1;
+                coalesced_merges += 1;
+                if ce > last_end { total_span_bytes += ce - last_end; last_end = ce; }
+            } else {
+                if ranges >= max_ranges { return None; }
+                ranges += 1;
+                last_start = st;
+                last_end = ce;
+                has_last = true;
+                total_span_bytes += span;
+            }
+            suffix_ranges += 1;
+            slow_parses += 1;
+            if span > peak_span { peak_span = span; }
+        } else if op == 4 {
+            if entity_len == 0 || s > e || e >= entity_len { return None; }
+            content_range_valid += 1;
+            swar_fast_parses += 1;
+        } else if op == 5 {
+            ranges = 0;
+            overlaps = 0;
+            last_start = 0;
+            last_end = 0;
+            has_last = false;
+            total_span_bytes = 0;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag1 = (last_start, last_end, has_last, coalesced_merges, suffix_ranges, open_end_ranges);
+    let _diag2 = (closed_ranges, total_span_bytes, unsatisfiable_cnt, adjacent_merges, out_of_order_seen);
+    let _diag3 = (swar_fast_parses, slow_parses, peak_span, content_range_valid);
+    Some((ranges, overlaps, total_span_bytes))
+}
+
+#[total]
+pub fn uri_f6_query_builder_pct_encode_sink_fsm_loop(ops: &[u8], key_lens: &[usize], val_lens: &[usize], max_pairs: usize, max_wire: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length key_lens.now }
+    requires { length ops.now ≡ length val_lens.now }
+    requires { max_pairs ≤ 4096 }
+    requires { max_wire ≤ 1048576 }
+    ensures { (p : ℕ) → (w : ℕ) → (w1 : ℕ) → result ≡ Some (p, w, w1) → specs.uri_f6_query_pairs_bounded_spec p max_pairs ≡ true }
+    ensures { (p : ℕ) → (w : ℕ) → (w1 : ℕ) → result ≡ Some (p, w, w1) → specs.uri_f6_query_wire_bounded_spec w max_wire ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut pairs: usize = 0;
+    let mut wire_bytes: usize = 0;
+    let mut has_qmark: bool = false;
+    let mut flags_only: usize = 0;
+    let mut kv_pairs: usize = 0;
+    let mut pct_expanded: usize = 0;
+    let mut space_as_plus: usize = 0;
+    let mut space_as_pct20: usize = 0;
+    let mut amp_seps: usize = 0;
+    let mut eq_seps: usize = 0;
+    let mut empty_vals: usize = 0;
+    let mut peak_pair_wire: usize = 0;
+    let mut resets: usize = 0;
+    let mut cow_borrowed_hits: usize = 0;
+    let mut cow_owned_hits: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let kl = key_lens[i];
+        let vl = val_lens[i];
+        if op == 1 {
+            if kl > 4096 || vl > 16384 || pairs >= max_pairs { return None; }
+            let sep = if pairs == 0 { if has_qmark { 0 } else { 1 } } else { 1 };
+            let need = sep + kl + 1 + vl;
+            if wire_bytes + need > max_wire { return None; }
+            if pairs == 0 { has_qmark = true; } else { amp_seps += 1; }
+            pairs += 1;
+            kv_pairs += 1;
+            eq_seps += 1;
+            wire_bytes += need;
+            cow_borrowed_hits += 1;
+            if vl == 0 { empty_vals += 1; }
+            if need > peak_pair_wire { peak_pair_wire = need; }
+        } else if op == 2 {
+            if kl > 4096 || vl > 16384 || pairs >= max_pairs { return None; }
+            let sep = if pairs == 0 { if has_qmark { 0 } else { 1 } } else { 1 };
+            let esc = (kl / 4) * 2 + (vl / 4) * 2;
+            let need = sep + kl + vl + esc + 1;
+            if wire_bytes + need > max_wire { return None; }
+            if pairs == 0 { has_qmark = true; } else { amp_seps += 1; }
+            pairs += 1;
+            kv_pairs += 1;
+            eq_seps += 1;
+            pct_expanded += esc;
+            space_as_pct20 += (kl / 8) + (vl / 8);
+            wire_bytes += need;
+            cow_owned_hits += 1;
+            if need > peak_pair_wire { peak_pair_wire = need; }
+        } else if op == 3 {
+            if kl > 4096 || pairs >= max_pairs { return None; }
+            let sep = if pairs == 0 { if has_qmark { 0 } else { 1 } } else { 1 };
+            let need = sep + kl;
+            if wire_bytes + need > max_wire { return None; }
+            if pairs == 0 { has_qmark = true; } else { amp_seps += 1; }
+            pairs += 1;
+            flags_only += 1;
+            wire_bytes += need;
+            cow_borrowed_hits += 1;
+            if need > peak_pair_wire { peak_pair_wire = need; }
+        } else if op == 4 {
+            if kl > 4096 || vl > 16384 || pairs >= max_pairs { return None; }
+            let sep = if pairs == 0 { if has_qmark { 0 } else { 1 } } else { 1 };
+            let need = sep + kl + 1 + vl;
+            if wire_bytes + need > max_wire { return None; }
+            if pairs == 0 { has_qmark = true; } else { amp_seps += 1; }
+            pairs += 1;
+            kv_pairs += 1;
+            eq_seps += 1;
+            space_as_plus += (kl / 6) + (vl / 6);
+            wire_bytes += need;
+            if need > peak_pair_wire { peak_pair_wire = need; }
+        } else if op == 5 {
+            pairs = 0;
+            wire_bytes = 0;
+            has_qmark = false;
+            resets += 1;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag1 = (has_qmark, flags_only, kv_pairs, pct_expanded, space_as_plus, space_as_pct20);
+    let _diag2 = (amp_seps, eq_seps, empty_vals, peak_pair_wire, resets, cow_borrowed_hits, cow_owned_hits);
+    Some((pairs, wire_bytes, kv_pairs))
+}
+
+#[total]
+pub fn uri_f6_authority_host_port_and_if_range_fsm_loop(ops: &[u8], ports: &[usize], kinds: &[u8], max_res: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length ports.now }
+    requires { length ops.now ≡ length kinds.now }
+    requires { max_res ≤ 4096 }
+    ensures { (res : ℕ) → (lp : ℕ) → (w1 : ℕ) → result ≡ Some (res, lp, w1) → specs.uri_f6_ref_resolutions_bounded_spec res max_res ≡ true }
+    ensures { (res : ℕ) → (lp : ℕ) → (w1 : ℕ) → result ≡ Some (res, lp, w1) → specs.uri_f6_auth_port_valid_spec lp ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut resolved: usize = 0;
+    let mut last_port: usize = 443;
+    let mut reg_names: usize = 0;
+    let mut ipv4_hosts: usize = 0;
+    let mut ipv6_hosts: usize = 0;
+    let mut ipvfuture_hosts: usize = 0;
+    let mut default_port_omits: usize = 0;
+    let mut explicit_ports: usize = 0;
+    let mut if_range_etag_strong: usize = 0;
+    let mut if_range_etag_weak_rej: usize = 0;
+    let mut if_range_http_date: usize = 0;
+    let mut scheme_http: usize = 0;
+    let mut scheme_https: usize = 0;
+    let mut scheme_other: usize = 0;
+    let mut browser_targets_ok: usize = 0;
+    let mut strict_targets_ok: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let pt = ports[i];
+        let k = kinds[i];
+        if op == 1 {
+            if pt > 65535 || resolved >= max_res { return None; }
+            resolved += 1;
+            last_port = pt;
+            if k == 0 { reg_names += 1; }
+            else if k == 1 { ipv4_hosts += 1; }
+            else if k == 2 { ipv6_hosts += 1; }
+            else if k == 3 { ipvfuture_hosts += 1; }
+            else { return None; }
+            if pt == 80 || pt == 443 { default_port_omits += 1; }
+            else if pt > 0 { explicit_ports += 1; }
+        } else if op == 2 {
+            if pt > 65535 || resolved >= max_res { return None; }
+            resolved += 1;
+            last_port = pt;
+            if k == 0 { scheme_http += 1; }
+            else if k == 1 { scheme_https += 1; }
+            else { scheme_other += 1; }
+            strict_targets_ok += 1;
+        } else if op == 3 {
+            if pt > 65535 || resolved >= max_res { return None; }
+            resolved += 1;
+            last_port = pt;
+            browser_targets_ok += 1;
+        } else if op == 4 {
+            if k == 0 { if_range_etag_strong += 1; }
+            else if k == 1 { if_range_etag_weak_rej += 1; return None; }
+            else if k == 2 { if_range_http_date += 1; }
+            else { return None; }
+        } else if op == 5 {
+            resolved = 0;
+            last_port = 443;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag1 = (reg_names, ipv4_hosts, ipv6_hosts, ipvfuture_hosts, default_port_omits, explicit_ports);
+    let _diag2 = (if_range_etag_strong, if_range_etag_weak_rej, if_range_http_date, scheme_http, scheme_https, scheme_other, browser_targets_ok, strict_targets_ok);
+    Some((resolved, last_port, reg_names))
+}
+

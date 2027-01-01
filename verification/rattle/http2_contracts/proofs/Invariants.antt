@@ -2,6 +2,16 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.http2_contracts.crate.given use
+    h2_f6_rfc9113_stream_lifecycle_fsm_loop-given,
+    h2_f6_rfc9218_extensible_priority_sched_fsm_loop-given,
+    h2_f6_settings_ack_and_max_frame_size_fsm_loop-given,
+    h2_f6_continuation_atomicity_goaway_fsm_loop-given,
+    h2_tokio_driver_split_flow_backpressure_fsm_loop-given,
+    h2_rfc8336_san_sni_origin_coalescing_fsm_loop-given,
+    h2_singleflight_max_active_per_origin_one_fsm_loop-given,
+    h2_pending_iws_peak_overflow_guard_fsm_loop-given,
+    h2_single_pass_h2c_101_upgrade_settings_fsm_loop-given,
+    h2_pending_reply_enqueue_drain_queue_fsm_loop-given,
     h2_bdp_autotune_recv_window_controller_fsm_loop-given,
     h2_rfc9113_connect_tcp_tunnel_relay_fsm_loop-given,
     h2_header_block_scratch_arena_watermark_fsm_loop-given,
@@ -691,6 +701,66 @@ h2_rfc9113_rst_stream_rate_limiter_fsm_loop = record {
 abbrev pub h2_rfc9113_outbound_priority_coalescing_fsm_loop {𝓁} : h2_rfc9113_outbound_priority_coalescing_fsm_loop-given {𝓁, _}
 h2_rfc9113_outbound_priority_coalescing_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.flushes ≤ now.i) × (now.peak_batch ≤ now.max_batch_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_tokio_driver_split_flow_backpressure_fsm_loop {𝓁} : h2_tokio_driver_split_flow_backpressure_fsm_loop-given {𝓁, _}
+h2_tokio_driver_split_flow_backpressure_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.active_streams ≤ now.max_conc) × (now.pending_opens ≤ now.max_pending);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_rfc8336_san_sni_origin_coalescing_fsm_loop {𝓁} : h2_rfc8336_san_sni_origin_coalescing_fsm_loop-given {𝓁, _}
+h2_rfc8336_san_sni_origin_coalescing_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.origins ≤ now.max_origins) × (now.sni_mismatches ≡ 0);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_singleflight_max_active_per_origin_one_fsm_loop {𝓁} : h2_singleflight_max_active_per_origin_one_fsm_loop-given {𝓁, _}
+h2_singleflight_max_active_per_origin_one_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.active_dials ≤ 1) × (now.waiters ≤ now.max_waiters);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_pending_iws_peak_overflow_guard_fsm_loop {𝓁} : h2_pending_iws_peak_overflow_guard_fsm_loop-given {𝓁, _}
+h2_pending_iws_peak_overflow_guard_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.cur_win ≤ 2147483647) × (now.peak_delta ≤ 2147483647);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_single_pass_h2c_101_upgrade_settings_fsm_loop {𝓁} : h2_single_pass_h2c_101_upgrade_settings_fsm_loop-given {𝓁, _}
+h2_single_pass_h2c_101_upgrade_settings_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.entries ≤ now.max_entries) × (now.stage ≤ 3);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_pending_reply_enqueue_drain_queue_fsm_loop {𝓁} : h2_pending_reply_enqueue_drain_queue_fsm_loop-given {𝓁, _}
+h2_pending_reply_enqueue_drain_queue_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.queued ≤ now.max_queue) × (now.drained ≤ now.n);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_f6_rfc9113_stream_lifecycle_fsm_loop {𝓁} : h2_f6_rfc9113_stream_lifecycle_fsm_loop-given {𝓁, _}
+h2_f6_rfc9113_stream_lifecycle_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.active ≤ now.max_conc) × (now.state_faults ≡ 0);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_f6_rfc9218_extensible_priority_sched_fsm_loop {𝓁} : h2_f6_rfc9218_extensible_priority_sched_fsm_loop-given {𝓁, _}
+h2_f6_rfc9218_extensible_priority_sched_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.last_urgency ≤ 7) × (now.updates ≤ now.max_updates);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_f6_settings_ack_and_max_frame_size_fsm_loop {𝓁} : h2_f6_settings_ack_and_max_frame_size_fsm_loop-given {𝓁, _}
+h2_f6_settings_ack_and_max_frame_size_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.pending_acks ≤ now.max_pending) × (16384 ≤ now.max_frame_sz) × (now.max_frame_sz ≤ 16777215);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_f6_continuation_atomicity_goaway_fsm_loop {𝓁} : h2_f6_continuation_atomicity_goaway_fsm_loop-given {𝓁, _}
+h2_f6_continuation_atomicity_goaway_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.cont_blocks ≤ now.max_blocks) × (now.goaway_faults ≡ 0);
   loop-i-measure = λ now. length now.ops - now.i;
 }
 

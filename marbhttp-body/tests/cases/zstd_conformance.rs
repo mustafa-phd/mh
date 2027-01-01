@@ -849,6 +849,7 @@ fn zstd_oneshot_no_fcs_decode_and_small_multichunk_streaming_encode() {
     }
 }
 
+#[cfg(feature = "zstd")]
 #[test]
 fn zstd_configurable_window_log_and_large_payload_ratio() {
     use marbhttp_body::codec::{CompressionLevel, ZstdDecoder, ZstdEncoder};

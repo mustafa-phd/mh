@@ -2,6 +2,10 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.uri_range_contracts.crate.given use
+    uri_f6_rfc3986_dotseg_normalize_and_resolve_fsm_loop-given,
+    uri_f6_byte_range_coalesce_overlap_guard_fsm_loop-given,
+    uri_f6_query_builder_pct_encode_sink_fsm_loop-given,
+    uri_f6_authority_host_port_and_if_range_fsm_loop-given,
     uri_redirect_chain_downgrade_and_auth_strip_fsm_loop-given,
     uri_forwarded_and_link_origin_fsm_loop-given,
     uri_full_rfc3986_authority_dotseg_fsm_loop-given,
@@ -815,4 +819,28 @@ abbrev pub uri_redirect_chain_downgrade_and_auth_strip_fsm_loop {𝓁} : uri_red
 uri_redirect_chain_downgrade_and_auth_strip_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.statuses.now) × (now.i ≤ now.n) × (now.hops ≤ now.max_hops);
   loop-i-measure = λ now. length now.statuses - now.i;
+}
+
+abbrev pub uri_f6_rfc3986_dotseg_normalize_and_resolve_fsm_loop {𝓁} : uri_f6_rfc3986_dotseg_normalize_and_resolve_fsm_loop-given {𝓁, _}
+uri_f6_rfc3986_dotseg_normalize_and_resolve_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.depth ≤ now.max_depth) × (now.out_bytes ≤ now.max_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub uri_f6_byte_range_coalesce_overlap_guard_fsm_loop {𝓁} : uri_f6_byte_range_coalesce_overlap_guard_fsm_loop-given {𝓁, _}
+uri_f6_byte_range_coalesce_overlap_guard_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.ranges ≤ now.max_ranges) × (now.overlaps ≤ now.max_overlaps);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub uri_f6_query_builder_pct_encode_sink_fsm_loop {𝓁} : uri_f6_query_builder_pct_encode_sink_fsm_loop-given {𝓁, _}
+uri_f6_query_builder_pct_encode_sink_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.pairs ≤ now.max_pairs) × (now.wire_bytes ≤ now.max_wire);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub uri_f6_authority_host_port_and_if_range_fsm_loop {𝓁} : uri_f6_authority_host_port_and_if_range_fsm_loop-given {𝓁, _}
+uri_f6_authority_host_port_and_if_range_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.resolved ≤ now.max_res) × (now.last_port ≤ 65535);
+  loop-i-measure = λ now. length now.ops - now.i;
 }

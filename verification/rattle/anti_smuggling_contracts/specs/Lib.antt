@@ -149,3 +149,35 @@ smug_chunk_ext_count_bounded_spec cnt cap = leb cnt cap
 abbrev pub smug_fused_scan_bytes_bounded_spec : ℕ → ℕ → Bool
 smug_fused_scan_bytes_bounded_spec bytes cap = leb bytes cap
 
+-- Wave 124-F6: Prevalidated CL/TE desync, Proxy-Status/Forwarded hops, h2c Upgrade & Host/Authority
+abbrev pub smug_f6_cl_te_conflicts_zero_spec : ℕ → Bool
+smug_f6_cl_te_conflicts_zero_spec bad = eqb bad 0
+
+abbrev pub smug_f6_preval_headers_bounded_spec : ℕ → ℕ → Bool
+smug_f6_preval_headers_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub smug_f6_forwarded_hops_bounded_spec : ℕ → ℕ → Bool
+smug_f6_forwarded_hops_bounded_spec hops cap = leb hops cap
+
+abbrev pub smug_f6_proxy_param_bounded_spec : ℕ → Bool
+smug_f6_proxy_param_bounded_spec len = leb len 1024
+
+abbrev pub smug_f6_hop_by_hop_leaks_zero_spec : ℕ → Bool
+smug_f6_hop_by_hop_leaks_zero_spec leaks = eqb leaks 0
+
+abbrev pub smug_f6_upgrade_smug_rejected_spec : ℕ → Bool
+smug_f6_upgrade_smug_rejected_spec bad = eqb bad 0
+
+abbrev pub smug_f6_host_authority_mismatches_zero_spec : ℕ → Bool
+smug_f6_host_authority_mismatches_zero_spec bad = eqb bad 0
+
+abbrev pub smug_f6_reqs_audited_bounded_spec : ℕ → ℕ → Bool
+smug_f6_reqs_audited_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub smug_f6_te_trailers_valid_spec : ℕ → Bool
+smug_f6_te_trailers_valid_spec bad = eqb bad 0
+
+abbrev pub smug_f6_abs_uri_port_valid_spec : ℕ → Bool
+smug_f6_abs_uri_port_valid_spec port = leb port 65535
+
+

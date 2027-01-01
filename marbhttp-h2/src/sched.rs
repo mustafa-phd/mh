@@ -855,8 +855,11 @@ impl StreamTable {
             return Some((s, &mut self.inline[s as usize]));
         };
         if ov.fast_append {
-            if let Some(idx) = Self::fast_append_idx(ov, sid) {
-                return ov.entries.get_mut(idx).map(|e| ((INLINE_SLOTS + idx) as u32, e));
+            if let Some(d) = sid.checked_sub(ov.first_sid) {
+                let idx = ov.head_idx + ((d >> 1) as usize);
+                if idx < ov.entries.len() && ov.entries[idx].sid == sid {
+                    return Some(((INLINE_SLOTS + idx) as u32, &mut ov.entries[idx]));
+                }
             }
             return Self::get_mut_fast_append_miss(&mut self.inline, self.inline_mask, ov, sid);
         }
@@ -903,10 +906,20 @@ impl StreamTable {
     pub(crate) fn insert_new_request_slot(&mut self, sid: u32, entry: StreamEntry, seed_hint: u64) -> u32 {
         if self.inline_mask == FULL_INLINE_MASK {
             if let Some(ov) = self.overflow.as_deref_mut() {
-                if ov.fast_append && ov.entries.len() < ov.entries.capacity() && sid > ov.max_sid && (sid == ov.max_sid + 2 || (self.count as usize) == (ov.entries.len() - ov.head_idx) + INLINE_SLOTS) {
-                    let slot = ov.append_monotonic(sid, entry);
-                    self.count += 1;
-                    return slot;
+                if ov.fast_append && ov.entries.len() < ov.entries.capacity() {
+                    let len = ov.entries.len();
+                    if sid == ov.max_sid + 2 && len != ov.head_idx {
+                        let slot = (INLINE_SLOTS + len) as u32;
+                        ov.entries.push(entry);
+                        ov.max_sid = sid;
+                        self.count += 1;
+                        return slot;
+                    }
+                    if sid > ov.max_sid && (sid == ov.max_sid + 2 || (self.count as usize) == (len - ov.head_idx) + INLINE_SLOTS) {
+                        let slot = ov.append_monotonic(sid, entry);
+                        self.count += 1;
+                        return slot;
+                    }
                 }
                 if let Some(slot) = ov.try_insert_dir_fast(sid, entry, self.count) {
                     self.count += 1;
@@ -1100,11 +1113,15 @@ impl StreamTable {
     }
     #[inline(always)]
     pub(crate) fn reset_for_upgrade(&mut self, retain_cap: u32) {
-        let mut mask = self.inline_mask;
-        while mask != 0 {
-            let s = mask.trailing_zeros() as usize;
-            self.inline[s].sid = 0;
-            mask &= mask - 1;
+        if self.inline_mask == 1 {
+            self.inline[0].sid = 0;
+        } else {
+            let mut mask = self.inline_mask;
+            while mask != 0 {
+                let s = mask.trailing_zeros() as usize;
+                self.inline[s].sid = 0;
+                mask &= mask - 1;
+            }
         }
         self.inline_mask = 0;
         self.count = 0;
@@ -1172,7 +1189,9 @@ impl StreamQueues {
     }
     #[inline(always)]
     pub(crate) fn reset(&mut self) {
-        self.inner = None;
+        if self.inner.is_some() {
+            self.inner = None;
+        }
     }
     #[cold]
     #[inline(never)]
@@ -1262,6 +1281,27 @@ impl StreamQueues {
     fn unlink_both_slots(&mut self, table: &mut StreamTable, slot: u32, b: usize) {
         self.unlink_slot::<QUEUE_WRITABLE>(table, slot, b);
         self.unlink_slot::<QUEUE_READY>(table, slot, b);
+    }
+    #[inline(always)]
+    pub(crate) fn insert_request_stream_inline(
+        &mut self, table: &mut StreamTable, sid: u32, (recv_window, send_window): (u32, u32), (max_body, expected): (u32, Option<u32>), (end_stream, method, priority): (bool, RequestMethod, StreamPriority),
+        seed_hint: u64,
+    ) {
+        let (limit, bflags) = match expected {
+            Some(cl) => (cl, BODY_HAS_CL),
+            None => (max_body, 0),
+        };
+        let entry = StreamEntry::from_parts(
+            sid,
+            recv_window,
+            send_window,
+            limit,
+            bflags,
+            StreamInit { state: if end_stream { StreamState::HalfClosedRemote } else { StreamState::Open }, expected: None, out_expected: None, headers_received: true, local_headers_sent: false, method, priority },
+        );
+        let (b, writable) = (prio_bucket_of(priority), send_window > 0);
+        let slot = table.insert_new_request_slot(sid, entry, seed_hint);
+        self.after_insert(table, slot, writable, b);
     }
     #[inline(always)]
     pub(crate) fn insert_request_stream(

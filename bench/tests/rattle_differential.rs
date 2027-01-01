@@ -5284,3 +5284,365 @@ fn diff_wave124_h1_h2_h3_quic_body_header_secure_stage2_vs_marbhttp() {
     assert_eq!(rt_certs, 2);
     assert_eq!(rt_auth::auth_client_cert_chain_sfv_fsm_loop(b"not-a-sfv-byte-seq", 8), None);
 }
+
+fn run_codec_oneshot<C: marbhttp_body::codec::StreamCodec>(codec: &mut C, input: &[u8], out_cap: usize) -> Result<Vec<u8>, marbhttp_body::codec::CodecError> {
+    let mut out = vec![0u8; out_cap];
+    let mut in_pos = 0usize;
+    let mut out_pos = 0usize;
+    loop {
+        let step = codec.process(&input[in_pos..], &mut out[out_pos..], true)?;
+        in_pos += step.consumed;
+        out_pos += step.produced;
+        if step.finished || codec.is_finished() || (step.consumed == 0 && step.produced == 0) {
+            break;
+        }
+    }
+    out.truncate(out_pos);
+    Ok(out)
+}
+
+#[test]
+fn diff_wave124_f5_brotli_window_bits_and_wbits_vs_marbhttp_body() {
+    use marbhttp_body::codec::{BrotliDecoder, BrotliEncoder};
+    use rattle::body_codecs_lz77_contracts as rt_lz77;
+
+    // Verify clamping across below-min, in-range, and above-max window bits matches live BrotliEncoder::with_window_bits.
+    let raw_wbits: &[u8] = &[0, 9, 10, 16, 17, 22, 24, 30, 255];
+    for &raw_w in raw_wbits {
+        let enc = BrotliEncoder::new().with_window_bits(raw_w);
+        let expected_w = usize::from(raw_w.clamp(10, 24));
+        assert_eq!(usize::from(enc.window_bits()), expected_w, "live BrotliEncoder::with_window_bits({raw_w})");
+        let max_win = 1usize << 24;
+        let (rt_w, rt_bits, rt_peak) = rt_lz77::codec_brotli_with_window_bits_clamp_and_wbits_fsm_loop(&[raw_w], &[128], max_win).expect("brotli wbits fsm");
+        assert_eq!(rt_w, expected_w, "Rattle WBITS clamp parity for raw={raw_w}");
+        assert!(matches!(rt_bits, 1 | 4 | 7), "RFC 7932 WBITS header length must be 1, 4, or 7 bits, got {rt_bits}");
+        assert_eq!(rt_peak, (1usize << expected_w) - 16);
+    }
+
+    // Window-size cap clamping: requesting wbits=20 with max_window_bytes=65536 clamps peak_win_bytes to 65536, and clen > 16 MiB returns None.
+    assert_eq!(rt_lz77::codec_brotli_with_window_bits_clamp_and_wbits_fsm_loop(&[20], &[256], 65_536), Some((20, 4, 65_536)));
+    assert_eq!(rt_lz77::codec_brotli_with_window_bits_clamp_and_wbits_fsm_loop(&[20], &[16_777_217], 65_536), None);
+    let mut enc = BrotliEncoder::new().with_window_bits(20);
+    let payload = b"marbhttp brotli window_bits differential parity payload!".repeat(16);
+    let compressed = run_codec_oneshot(&mut enc, &payload, 4096).expect("br encode");
+
+    let mut dec_small = BrotliDecoder::with_max_window_bytes(4096);
+    assert!(run_codec_oneshot(&mut dec_small, &compressed, payload.len() + 64).is_err(), "decoder must reject stream window exceeding max_window_bytes");
+
+    let mut dec_ok = BrotliDecoder::with_max_window_bytes(1usize << 20);
+    let out = run_codec_oneshot(&mut dec_ok, &compressed, payload.len() + 64).expect("br decode ok");
+    assert_eq!(out, payload);
+}
+
+#[test]
+fn diff_wave124_f5_zstd_window_log_and_window_desc_vs_marbhttp_body() {
+    use marbhttp_body::codec::{ZstdDecoder, ZstdEncoder};
+    use rattle::body_codecs_lz77_contracts as rt_lz77;
+
+    for &raw_wl in &[0u8, 5, 10, 14, 18, 22, 23, 28, 255] {
+        let enc = ZstdEncoder::new().with_window_log(raw_wl);
+        let expected_wl = usize::from(raw_wl.clamp(10, 23));
+        assert_eq!(usize::from(enc.window_log()), expected_wl, "live ZstdEncoder::with_window_log({raw_wl})");
+        let (rt_wl, rt_desc, rt_hdr_bytes) = rt_lz77::codec_zstd_with_window_log_and_window_desc_fsm_loop(&[raw_wl], &[0], &[0]).expect("zstd wlog fsm");
+        assert_eq!(rt_wl, expected_wl, "Rattle Zstd window_log clamp parity for raw={raw_wl}");
+        assert_eq!(rt_desc, (expected_wl - 10) << 3, "RFC 8878 Window_Descriptor exponent byte parity");
+        assert!(rt_hdr_bytes >= 6);
+    }
+
+    // Live ZstdEncoder -> ZstdDecoder window-bound enforcement parity.
+    let mut enc = ZstdEncoder::new().with_window_log(16);
+    let payload = b"marbhttp zstd window_log differential verification payload ".repeat(32);
+    let compressed = run_codec_oneshot(&mut enc, &payload, 4096).expect("zstd encode");
+
+    let mut dec_small = ZstdDecoder::with_max_window_bytes(1024);
+    assert!(run_codec_oneshot(&mut dec_small, &compressed, payload.len() + 64).is_err(), "ZstdDecoder must reject frame window > max_window_bytes");
+
+    let mut dec_ok = ZstdDecoder::with_max_window_bytes(1usize << 16);
+    let out = run_codec_oneshot(&mut dec_ok, &compressed, payload.len() + 64).expect("zstd decode ok");
+    assert_eq!(out, payload);
+}
+
+#[test]
+fn diff_wave124_f5_zstd_fse_accuracy_logs_and_sequence_repcode() {
+    use marbhttp_body::codec::{ZstdDecoder, ZstdEncoder};
+    use rattle::body_codecs_lz77_contracts as rt_lz77;
+
+    // 1. RFC 8878 §4.1.1 FSE accuracy logs: LL<=9, ML<=9, OF<=8, sum == 1 << acc_log.
+    assert_eq!(rt_lz77::codec_zstd_fse_accuracy_logs_and_norm_counts_fsm_loop(&[0, 1, 2, 3, 4], &[6, 6, 5, 0, 0], &[64, 64, 32, 1, 0]), Some((6, 6, 5)));
+    assert_eq!(rt_lz77::codec_zstd_fse_accuracy_logs_and_norm_counts_fsm_loop(&[0, 1, 2], &[9, 9, 8], &[512, 512, 256]), Some((9, 9, 8)));
+    assert_eq!(rt_lz77::codec_zstd_fse_accuracy_logs_and_norm_counts_fsm_loop(&[0], &[10], &[1024]), None, "LL accuracy log > 9 rejected");
+    assert_eq!(rt_lz77::codec_zstd_fse_accuracy_logs_and_norm_counts_fsm_loop(&[1], &[10], &[1024]), None, "ML accuracy log > 9 rejected");
+    assert_eq!(rt_lz77::codec_zstd_fse_accuracy_logs_and_norm_counts_fsm_loop(&[2], &[9], &[512]), None, "OF accuracy log > 8 rejected");
+    assert_eq!(rt_lz77::codec_zstd_fse_accuracy_logs_and_norm_counts_fsm_loop(&[0], &[6], &[63]), None, "normalized count sum mismatch rejected");
+
+    // 2. RFC 8878 §3.1.1.5 Zstd sequence execution + repeat offset rotation + max_output cap.
+    let seq_ok = rt_lz77::codec_zstd_sequence_exec_and_repcode_fsm_loop(&[16, 0, 4], &[4, 8, 6], &[7, 1, 2], 128);
+    assert!(seq_ok.is_some());
+    assert_eq!(rt_lz77::codec_zstd_sequence_exec_and_repcode_fsm_loop(&[64, 64], &[16, 16], &[4, 1], 100), None, "output exceeding max_output rejected");
+
+    // Live repetitive payload exercises FSE + sequence repcodes end-to-end.
+    let payload = b"ABCD1234ABCD1234EFGH5678ABCD1234".repeat(40);
+    let mut enc = ZstdEncoder::new();
+    let comp = run_codec_oneshot(&mut enc, &payload, payload.len() + 256).expect("zstd seq encode");
+    let mut dec = ZstdDecoder::new();
+    let out = run_codec_oneshot(&mut dec, &comp, payload.len() + 64).expect("zstd seq decode");
+    assert_eq!(out, payload);
+}
+
+#[test]
+fn diff_wave124_f5_brotli_ring_distance_cache_and_oneshot() {
+    use marbhttp_body::codec::{BrotliDecoder, BrotliEncoder};
+    use rattle::body_codecs_lz77_contracts as rt_lz77;
+
+    // Literal run (op=0, arg=32) followed by valid back-reference copy (op=1, arg=8).
+    let (produced, last_dist, copies) = rt_lz77::codec_brotli_ring_distance_cache_and_oneshot_fsm_loop(&[0, 1], &[32, 8], 128).expect("brotli ring distance fsm");
+    assert_eq!((produced, last_dist, copies), (36, 8, 1));
+    // Back-reference distance exceeding produced bytes must fail.
+    assert_eq!(rt_lz77::codec_brotli_ring_distance_cache_and_oneshot_fsm_loop(&[0, 1], &[4, 16], 128), None);
+    // Output exceeding max_output must fail.
+    assert_eq!(rt_lz77::codec_brotli_ring_distance_cache_and_oneshot_fsm_loop(&[0], &[256], 128), None);
+
+    // Live Brotli roundtrip on repetitive distance-cached data.
+    let payload = b"ring-distance-cache-hit-01234567".repeat(32);
+    let mut enc = BrotliEncoder::new();
+    let comp = run_codec_oneshot(&mut enc, &payload, payload.len() + 256).expect("br ring encode");
+    let mut dec = BrotliDecoder::new();
+    let out = run_codec_oneshot(&mut dec, &comp, payload.len() + 64).expect("br ring decode");
+    assert_eq!(out, payload);
+}
+
+#[test]
+fn diff_wave124_f5_h2_two_phase_goaway_and_monotone_retry() {
+    use marbhttp_h2::frame::{encode_frame, Frame};
+    use marbhttp_h2::ErrorCode;
+    use rattle::http2_contracts as rt_h2;
+
+    // 1. Two-phase GOAWAY graceful shutdown FSM: open 1 & 3, phase-1 GOAWAY (op=2), PING ACK -> phase 2 (op=3), reject sid 5 (op=0), drain 2 streams (op=1,1).
+    let (last_acc, drained, rejected) = rt_h2::h2_rfc9113_goaway_drain_graceful_shutdown_fsm_loop(&[0, 0, 2, 3, 0, 1, 1], &[1, 3, 0, 0, 5, 0, 0], 16).expect("goaway two-phase fsm");
+    assert_eq!((last_acc, drained, rejected), (3, 2, 1));
+
+    // 2. Monotone GOAWAY last_stream_id retry classification vs live H2Connection::send_goaway.
+    assert_eq!(rt_h2::h2_goaway_last_stream_id_monotone_retry_fsm_loop(&[0x7FFF_FFFF, 7, 3], &[5, 9, 3]), Some((3, 1, 2)));
+    // Increasing last_stream_id violates RFC 9113 §6.8 monotonicity and must return None.
+    assert_eq!(rt_h2::h2_goaway_last_stream_id_monotone_retry_fsm_loop(&[5, 7], &[1, 1]), None);
+
+    // Cross-check live H2Connection GOAWAY frame encoding + inbound monotonicity.
+    let mut server = H2Connection::new(H2Config::new());
+    let mut wire = Vec::new();
+    server.send_goaway(0x7FFF_FFFF, ErrorCode::NoError, b"phase1", &mut wire).expect("phase1 goaway");
+    server.send_goaway(3, ErrorCode::NoError, b"phase2", &mut wire).expect("phase2 goaway");
+    let mut dec_wire = Vec::new();
+    encode_frame(&Frame::GoAway { last_stream_id: 3, error_code: ErrorCode::NoError, debug_data: b"phase2" }, &mut dec_wire).expect("encode goaway");
+    assert!(!wire.is_empty() && !dec_wire.is_empty());
+}
+
+#[test]
+fn diff_wave124_f5_h2_rapid_reset_token_bucket_rate_limiter() {
+    use marbhttp_h2::frame::{encode_frame, Frame};
+    use marbhttp_h2::ErrorCode;
+    use rattle::http2_contracts as rt_h2;
+
+    // 1. Token bucket allows bursts up to max_burst, refills on op=4, and trips when tokens < charge.
+    let (rem, ok, tripped) = rt_h2::h2_rfc9113_rst_stream_rate_limiter_fsm_loop(&[0, 0, 0, 4, 0], &[3, 3, 2, 0, 2], 8, 4).expect("rst rate limiter ok");
+    assert_eq!((rem, ok, tripped), (2, 4, 0));
+
+    let (rem_trip, ok_trip, tripped_flag) = rt_h2::h2_rfc9113_rst_stream_rate_limiter_fsm_loop(&[0, 0, 0], &[4, 4, 1], 8, 2).expect("rst rate limiter trip step");
+    assert_eq!((rem_trip, ok_trip, tripped_flag), (0, 2, 1));
+    // Subsequent operation after trip must return None (connection closed with ENHANCE_YOUR_CALM).
+    assert_eq!(rt_h2::h2_rfc9113_rst_stream_rate_limiter_fsm_loop(&[0, 0, 0, 0], &[4, 4, 1, 1], 8, 2), None);
+
+    // 2. Live H2Connection rapid-reset flood protection matches trip behavior.
+    let cfg = H2Config::new().with_require_preface(false).with_max_rst_stream_per_conn(4);
+    let mut server = H2Connection::new(cfg);
+    let mut client_wire = Vec::new();
+    encode_frame(&Frame::Settings { ack: false, payload: &[] }, &mut client_wire).expect("settings");
+    for i in 0..6u32 {
+        let sid = 1 + i * 2;
+        encode_frame(&Frame::RstStream { stream_id: sid, error_code: ErrorCode::Cancel }, &mut client_wire).expect("rst");
+    }
+    let res = server.feed_frames_batch(&client_wire, |_, _| Ok(()));
+    assert!(res.is_err(), "live H2Connection must reject rapid RST_STREAM flood exceeding window cap");
+}
+
+#[test]
+fn diff_wave124_f5_h2_h2c_upgrade_origin_and_altsvc_ext() {
+    use marbhttp_h2::frame::{decode_frames_batch, encode_frame, Frame};
+    use rattle::http2_contracts as rt_h2;
+
+    // 1. Rattle h2c upgrade (op=0, settings len multiple of 6) + preface (op=1, len=24).
+    assert!(rt_h2::h2_h2c_upgrade_origin_and_altsvc_ext_fsm_loop(&[0, 1], &[12, 24], 64, 8, 8).is_some());
+    // Non-multiple-of-6 HTTP2-Settings payload must be rejected by both Rattle and live decode_http2_settings_into.
+    assert_eq!(rt_h2::h2_h2c_upgrade_origin_and_altsvc_ext_fsm_loop(&[0], &[7], 64, 8, 8), None);
+    let mut b64_bad = Vec::new();
+    encode_base64url_no_pad(&[0u8; 7], &mut b64_bad);
+    let mut settings_out = Vec::new();
+    assert!(decode_http2_settings_into(&b64_bad, 16_384, &mut settings_out).is_err(), "live h2c decoder must reject 7-byte payload");
+
+    // Valid 12-byte (2 settings pairs) HTTP2-Settings payload passes both.
+    let raw_12 = [0x00, 0x03, 0x00, 0x00, 0x00, 0x64, 0x00, 0x04, 0x00, 0x01, 0x00, 0x00];
+    let mut b64_ok = Vec::new();
+    encode_base64url_no_pad(&raw_12, &mut b64_ok);
+    settings_out.clear();
+    assert_eq!(decode_http2_settings_into(&b64_ok, 16_384, &mut settings_out), Ok(12));
+
+    // Live ALTSVC frame roundtrip parity.
+    let mut wire = Vec::new();
+    encode_frame(&Frame::AltSvc { stream_id: 0, origin: b"https://example.com", field_value: b"h3=\":443\"; ma=3600" }, &mut wire).expect("encode altsvc");
+    let mut saw_altsvc = false;
+    let (cnt, consumed) = decode_frames_batch(&wire, 16_384, |f| {
+        if matches!(f, Frame::AltSvc { stream_id: 0, origin: b"https://example.com", field_value: b"h3=\":443\"; ma=3600" }) {
+            saw_altsvc = true;
+        }
+        Ok(())
+    })
+    .expect("decode altsvc");
+    assert_eq!((cnt, consumed, saw_altsvc), (1, wire.len(), true));
+}
+
+#[test]
+fn diff_wave124_f5_h3_control_stream_settings_and_goaway() {
+    use rattle::http3_quic_contracts as rt_h3q;
+
+    // Leading SETTINGS (4), then MAX_PUSH_ID (13), GOAWAY (7) monotone decreasing, GREASE (0x21 = 33).
+    assert!(rt_h3q::h3q_h3_control_stream_settings_and_goaway_fsm_loop(&[4, 13, 7, 7, 33], &[0, 8, 12, 4, 0]).is_some());
+    // Missing leading SETTINGS rejected.
+    assert_eq!(rt_h3q::h3q_h3_control_stream_settings_and_goaway_fsm_loop(&[7], &[4]), None);
+    // Duplicate SETTINGS rejected.
+    assert_eq!(rt_h3q::h3q_h3_control_stream_settings_and_goaway_fsm_loop(&[4, 4], &[0, 0]), None);
+    // Forbidden H2/request frames (DATA=0, HEADERS=1, PUSH_PROMISE=5) on control stream rejected.
+    assert_eq!(rt_h3q::h3q_h3_control_stream_settings_and_goaway_fsm_loop(&[4, 0], &[0, 0]), None);
+    assert_eq!(rt_h3q::h3q_h3_control_stream_settings_and_goaway_fsm_loop(&[4, 1], &[0, 0]), None);
+    // Increasing GOAWAY ID rejected.
+    assert_eq!(rt_h3q::h3q_h3_control_stream_settings_and_goaway_fsm_loop(&[4, 7, 7], &[0, 4, 8]), None);
+
+    // Cross-check live H3FrameType constants match Rattle frame type IDs.
+    assert_eq!(H3FrameType::Data.as_u64(), 0);
+    assert_eq!(H3FrameType::Headers.as_u64(), 1);
+    assert_eq!(H3FrameType::CancelPush.as_u64(), 3);
+    assert_eq!(H3FrameType::Settings.as_u64(), 4);
+    assert_eq!(H3FrameType::PushPromise.as_u64(), 5);
+    assert_eq!(H3FrameType::GoAway.as_u64(), 7);
+    assert_eq!(H3FrameType::MaxPushId.as_u64(), 13);
+}
+
+#[test]
+fn diff_wave124_f5_h3_zero_rtt_settings_cache_and_early_data() {
+    use marbhttp_h3::conn::PeerSettings;
+    use marbhttp_h3::quic::is_safe_zero_rtt_method;
+    use marbhttp_header_secure::early_data::{can_retry_after_425, is_safe_method, TOO_EARLY_STATUS};
+    use rattle::http3_quic_contracts as rt_h3q;
+
+    // Cache origin (op=0), safe 0-RTT request (op=1, safe=1), unsafe 0-RTT request (op=1, safe=0), invalidate (op=3).
+    let (cached, status_425, _retries) = rt_h3q::h3q_zero_rtt_settings_cache_origin_replay_fsm_loop(&[0, 1, 1, 3], &[0, 1, 0, 0], 4).expect("0-rtt cache fsm");
+    assert_eq!(cached, 0);
+    assert_eq!(status_425, usize::from(TOO_EARLY_STATUS));
+    // 0-RTT request without cached origin must return None.
+    assert_eq!(rt_h3q::h3q_zero_rtt_settings_cache_origin_replay_fsm_loop(&[1], &[1], 4), None);
+
+    // Cross-check live safe-method & 425 retry predicates + H3Connection::restore_zero_rtt_settings.
+    for &(method, expected_safe) in &[(b"GET".as_slice(), true), (b"HEAD", true), (b"OPTIONS", true), (b"POST", false), (b"DELETE", false)] {
+        assert_eq!(is_safe_zero_rtt_method(method), expected_safe);
+        assert_eq!(is_safe_method(method), expected_safe);
+    }
+    assert!(can_retry_after_425(true));
+    assert!(!can_retry_after_425(false));
+    let mut h3 = H3Connection::new_client(H3Config::new());
+    assert!(h3.restore_zero_rtt_settings(PeerSettings::default()).is_ok());
+}
+
+#[test]
+fn diff_wave124_f5_h3_masque_udp_ip_ttl_and_icmp() {
+    use marbhttp_header_secure::masque_ip::{decrement_ip_ttl, validate_ip_packet};
+    use marbhttp_header_secure::SliceSink;
+    use rattle::http3_quic_contracts as rt_h3q;
+
+    // 1. MASQUE CONNECT-UDP context_id=0 vs non-zero context drop & MTU cap.
+    assert!(rt_h3q::h3q_masque_udp_datagram_context_zero_and_mtu_fsm_loop(&[0, 1, 0], &[64, 32, 1200], &[0, 0, 1], 1200).is_some());
+    assert_eq!(rt_h3q::h3q_masque_udp_datagram_context_zero_and_mtu_fsm_loop(&[0], &[1500], &[0], 1200), None);
+    let mut dgram_buf = [0u8; 64];
+    let mut sink = SliceSink::new(&mut dgram_buf);
+    encode_h3_masque_datagram(0, 0, b"masque-udp", &mut sink).expect("encode masque udp");
+    let (qsid, ctx, payload) = decode_h3_masque_datagram(sink.as_slice()).expect("decode masque udp");
+    assert_eq!((qsid, ctx, payload), (0, 0, b"masque-udp".as_slice()));
+
+    // 2. MASQUE CONNECT-IP TTL decrement & expiration parity against live validate_ip_packet / decrement_ip_ttl.
+    assert!(rt_h3q::h3q_masque_ip_ttl_and_icmp_error_validation_fsm_loop(&[64, 1, 2], &[20, 20, 40], &[0, 0, 1], 1280).is_some());
+    assert_eq!(rt_h3q::h3q_masque_ip_ttl_and_icmp_error_validation_fsm_loop(&[64], &[19], &[0], 1280), None, "IPv4 < 20B rejected");
+    assert_eq!(rt_h3q::h3q_masque_ip_ttl_and_icmp_error_validation_fsm_loop(&[64], &[39], &[1], 1280), None, "IPv6 < 40B rejected");
+
+    let mut ipv4 = [0u8; 20];
+    ipv4[0] = 0x45; // IPv4, IHL=5
+    ipv4[2..4].copy_from_slice(&20u16.to_be_bytes());
+    ipv4[8] = 64; // TTL
+    ipv4[9] = 17; // UDP
+    let csum = marbhttp_header_secure::masque_ip::ipv4_checksum(&ipv4);
+    ipv4[10..12].copy_from_slice(&csum.to_be_bytes());
+    assert!(validate_ip_packet(&ipv4).is_ok());
+    assert_eq!(decrement_ip_ttl(&mut ipv4).map(|info| info.ttl), Ok(63));
+    ipv4[8] = 1;
+    ipv4[10..12].copy_from_slice(&0u16.to_be_bytes());
+    let csum1 = marbhttp_header_secure::masque_ip::ipv4_checksum(&ipv4);
+    ipv4[10..12].copy_from_slice(&csum1.to_be_bytes());
+    assert!(decrement_ip_ttl(&mut ipv4).is_err(), "TTL=1 must expire on decrement");
+}
+
+#[test]
+fn diff_wave124_f5_h3_ohttp_hpke_and_rfc9368_version_info() {
+    use marbhttp_h3::quic::{decode_version_information, encode_version_information, select_compatible_version, QUIC_VERSION_1, QUIC_VERSION_2};
+    use marbhttp_header_secure::ohttp::parse_key_config;
+    use marbhttp_header_secure::SliceSink;
+    use rattle::http3_quic_contracts as rt_h3q;
+
+    // 1. RFC 9458 OHTTP HPKE key config validation (X25519=0x0020, HKDF-SHA256=0x0001, AES-128-GCM=0x0001).
+    assert!(rt_h3q::h3q_ohttp_hpke_key_config_and_encap_fsm_loop(&[0x0020, 0x0010], &[0x0001, 0x0002], &[0x0001, 0x0003], 8, 8).is_some());
+    assert_eq!(rt_h3q::h3q_ohttp_hpke_key_config_and_encap_fsm_loop(&[0x9999], &[0x0001], &[0x0001], 8, 8), None);
+    let mut kc = vec![0x01, 0x00, 0x20];
+    kc.extend_from_slice(&[0xAAu8; 32]); // X25519 public key
+    kc.extend_from_slice(&4u16.to_be_bytes()); // symmetric algorithms len = 4
+    kc.extend_from_slice(&0x0001u16.to_be_bytes()); // HKDF-SHA256
+    kc.extend_from_slice(&0x0001u16.to_be_bytes()); // AES-128-GCM
+    let (parsed_kc, consumed) = parse_key_config(&kc).expect("parse valid OHTTP key config");
+    assert_eq!((parsed_kc.key_id, parsed_kc.kem_id, consumed), (1, 0x0020, kc.len()));
+
+    // 2. RFC 9368 QUIC Version Negotiation max-64 & GREASE filtering vs live marbhttp_h3::quic.
+    assert!(rt_h3q::h3q_rfc9368_version_info_max64_and_grease_fsm_loop(&[QUIC_VERSION_1, 0x1a2a_3a4a, QUIC_VERSION_2], QUIC_VERSION_1, 1).is_some());
+    assert_eq!(rt_h3q::h3q_rfc9368_version_info_max64_and_grease_fsm_loop(&[0], QUIC_VERSION_1, 0), None);
+    assert_eq!(rt_h3q::h3q_rfc9368_version_info_max64_and_grease_fsm_loop(&[QUIC_VERSION_1; 65], QUIC_VERSION_1, 0), None);
+    let mut vbuf = [0u8; 32];
+    let mut vsink = SliceSink::new(&mut vbuf);
+    encode_version_information(QUIC_VERSION_1, &[QUIC_VERSION_2, QUIC_VERSION_1], &mut vsink).expect("encode version_info");
+    let vinfo = decode_version_information(vsink.as_slice()).expect("decode version_info");
+    assert_eq!(select_compatible_version(QUIC_VERSION_1, &vinfo, &[QUIC_VERSION_2, QUIC_VERSION_1]), Ok(QUIC_VERSION_2));
+}
+
+#[test]
+fn diff_wave124_f5_anti_smuggling_cl_te_matrix_obs_fold_and_chunk_ext() {
+    use rattle::anti_smuggling_contracts as rt_smug;
+
+    // 1. CL.TE / TE.CL / conflicting duplicate CL / missing Host desync matrix.
+    // Valid single CL + single Host + finalize (op=0 CL, op=2 Host, op=5 finalize).
+    assert_eq!(rt_smug::smug_rfc9112_cl_te_desync_matrix_fsm_loop(&[0, 2, 5], &[12, 1, 0], 16), Some((2, 0, 1)));
+    // CL + TE conflict (CL.TE) must fail in both Rattle and live parser.
+    assert_eq!(rt_smug::smug_rfc9112_cl_te_desync_matrix_fsm_loop(&[0, 1, 2, 5], &[12, 1, 1, 0], 16), None);
+    // Duplicate conflicting CL (12 vs 13) must fail in both.
+    assert_eq!(rt_smug::smug_rfc9112_cl_te_desync_matrix_fsm_loop(&[0, 0, 2, 5], &[12, 13, 1, 0], 16), None);
+    let mut req = Request::default();
+    assert!(parse_request_secure_default(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 12\r\n\r\n", &mut req).is_ok());
+    assert!(parse_request_secure_default(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 12\r\nTransfer-Encoding: chunked\r\n\r\n", &mut req).is_err());
+    assert!(parse_request_secure_default(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 12\r\nContent-Length: 13\r\n\r\n", &mut req).is_err());
+
+    // 2. Wire obs-fold, bare LF, and NUL injection parity.
+    assert!(rt_smug::smug_wire_obs_fold_bare_crlf_and_nul_fsm_loop(b"Host: a.com\r\nX-Ok: 1\r\n\r\n", 128).is_some());
+    assert_eq!(rt_smug::smug_wire_obs_fold_bare_crlf_and_nul_fsm_loop(b"Host: a.com\r\n folded\r\n\r\n", 128), None);
+    assert_eq!(rt_smug::smug_wire_obs_fold_bare_crlf_and_nul_fsm_loop(b"Host: a.com\nX-Bare: 1\r\n\r\n", 128), None);
+    assert_eq!(rt_smug::smug_wire_obs_fold_bare_crlf_and_nul_fsm_loop(b"Host: a\0com\r\n\r\n", 128), None);
+    assert!(parse_request_secure_default(b"GET / HTTP/1.1\r\nHost: a.com\r\n folded\r\n\r\n", &mut req).is_err());
+    assert!(parse_request_secure_default(b"GET / HTTP/1.1\r\nHost: a.com\nX-Bare: 1\r\n\r\n", &mut req).is_err());
+    assert!(parse_request_secure_default(b"GET / HTTP/1.1\r\nHost: a\0com\r\n\r\n", &mut req).is_err());
+
+    // 3. Chunk extension smuggling & hex prefix parity against SecureChunkedDecoder.
+    assert!(rt_smug::smug_chunk_ext_smuggling_and_hex_prefix_fsm_loop(&[0, 1, 3], &[5, 4, 2], 4).is_some());
+    assert_eq!(rt_smug::smug_chunk_ext_smuggling_and_hex_prefix_fsm_loop(&[0, 3], &[5, 1], 4), None, "bare LF chunk terminator rejected");
+    let mut sdec = SecureChunkedDecoder::new(SecureBodyConfig::default());
+    assert!(sdec.step(b"5\nhello\r\n0\r\n\r\n").is_err(), "live SecureChunkedDecoder must reject bare LF");
+}

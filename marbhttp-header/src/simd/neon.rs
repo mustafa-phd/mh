@@ -92,11 +92,7 @@ def_neon_fn!(inline pub(crate) unsafe fn neon_scan_name_with_consts<const STOP_U
             }
         }
     }
-    if STOP_US {
-        swar_name_scan_track_us(buf, sp)
-    } else {
-        (swar_name_scan(buf, sp), false)
-    }
+    if STOP_US { swar_name_scan_track_us(buf, sp) } else { (swar_name_scan(buf, sp), false) }
 });
 def_neon_fn!(inline pub(crate) unsafe fn neon_scan_value_with_consts(buf: &[u8], mut sp: usize, c: &NeonHdrConsts) -> SwarValueScan {
     let (total, ptr) = (buf.len(), buf.as_ptr());
@@ -224,13 +220,7 @@ def_neon_fn!(plain pub(crate) unsafe fn neon_parse_headers_into<const FUSED: boo
         ensure!(cnt < hcap, Error::TooManyHeaders);
         let ns = pos;
         // SAFETY: NEON is enabled on this function.
-        let (scan, saw_us) = unsafe {
-            if FUSED && us_idx == usize::MAX {
-                neon_scan_name_with_consts::<true>(buf, pos, &c)
-            } else {
-                neon_scan_name_with_consts::<false>(buf, pos, &c)
-            }
-        };
+        let (scan, saw_us) = unsafe { if FUSED && us_idx == usize::MAX { neon_scan_name_with_consts::<true>(buf, pos, &c) } else { neon_scan_name_with_consts::<false>(buf, pos, &c) } };
         let cp = match scan {
             SwarNameScan::Colon(col) if col > ns => {
                 if FUSED && saw_us {
@@ -295,11 +285,10 @@ def_neon_fn!(inline pub(crate) unsafe fn parse_lazy_head_neon_core(head: &[u8]) 
                 let mut nm = $nm_expr;
                 while nm != 0 {
                     let idx = (nm.trailing_zeros() >> 2) as usize;
-                    let at = $base + idx;
-                    if at + 1 < tot && *ptr.add(at) == b'\r' && *ptr.add(at + 1) == b'\n' {
-                        return Ok((crate::lazy::LazyHead { method: ms, path: ps, version: ver, headers_start: hs as u32, headers_end: at as u32 }, at + 2));
-                    } else if *ptr.add(at) == b'\n' {
-                        return Ok((crate::lazy::LazyHead { method: ms, path: ps, version: ver, headers_start: hs as u32, headers_end: at as u32 }, at + 1));
+                    let (b0, at) = (*ptr.add($base + idx), $base + idx);
+                    let adv = if b0 == b'\r' && at + 1 < tot && *ptr.add(at + 1) == b'\n' { 2 } else if b0 == b'\n' { 1 } else { 0 };
+                    if adv != 0 {
+                        return Ok((crate::lazy::LazyHead { method: ms, path: ps, version: ver, headers_start: hs as u32, headers_end: at as u32 }, at + adv));
                     }
                     nm &= !(0xFu64 << (idx << 2));
                 }

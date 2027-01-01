@@ -222,3 +222,77 @@ h3t_qpack_stream_budget_ok_spec pending cap = leb pending cap
 abbrev pub h3t_pacing_burst_budget_ok_spec : ℕ → ℕ → Bool
 h3t_pacing_burst_budget_ok_spec burst max_burst = leb burst max_burst
 
+abbrev pub h3t_pending_capsule_off_bounded_spec : ℕ → ℕ → Bool
+h3t_pending_capsule_off_bounded_spec off total = leb off total
+
+abbrev pub h3t_pending_capsule_drained_spec : ℕ → ℕ → Bool
+h3t_pending_capsule_drained_spec drained total = leb drained total
+
+abbrev pub h3t_recv_eof_truncations_zero_spec : ℕ → Bool
+h3t_recv_eof_truncations_zero_spec trunc = eqb trunc 0
+
+abbrev pub h3t_recv_capsules_bounded_spec : ℕ → ℕ → Bool
+h3t_recv_capsules_bounded_spec caps cap = leb caps cap
+
+abbrev pub h3t_wt_fc_max_data_monotonic_spec : ℕ → ℕ → Bool
+h3t_wt_fc_max_data_monotonic_spec prev cur = leb prev cur
+
+abbrev pub h3t_wt_fc_streams_bounded_spec : ℕ → ℕ → Bool
+h3t_wt_fc_streams_bounded_spec streams cap = leb streams cap
+
+abbrev pub h3t_capsule_wire_prefix_bounded_spec : ℕ → ℕ → Bool
+h3t_capsule_wire_prefix_bounded_spec bytes cap = leb bytes cap
+
+abbrev pub h3t_wt_negotiate_sessions_spec : ℕ → ℕ → Bool
+h3t_wt_negotiate_sessions_spec active cap = leb active cap
+
+abbrev pub h3t_masque_addr_prefix_valid_spec : ℕ → Bool
+h3t_masque_addr_prefix_valid_spec plen = leb plen 128
+
+abbrev pub h3t_capsule_reader_slots_bounded_spec : ℕ → ℕ → Bool
+h3t_capsule_reader_slots_bounded_spec readers cap = leb readers cap
+
+abbrev pub h3t_wt_stream_binds_bounded_spec : ℕ → ℕ → Bool
+h3t_wt_stream_binds_bounded_spec binds cap = leb binds cap
+
+abbrev pub h3t_capsule_ingest_count_spec : ℕ → ℕ → Bool
+h3t_capsule_ingest_count_spec cnt total = leb cnt total
+
+-- Wave 124-F6: RFC 9002 loss detection, WebTransport capsule mux & MASQUE CONNECT-UDP/IP specs
+abbrev pub h3t_f6_pto_backoff_bounded_spec : ℕ → ℕ → Bool
+h3t_f6_pto_backoff_bounded_spec pto max_pto = leb pto max_pto
+
+abbrev pub h3t_f6_cwnd_within_cap_spec : ℕ → ℕ → Bool
+h3t_f6_cwnd_within_cap_spec cwnd max_cwnd = leb cwnd max_cwnd
+
+abbrev pub h3t_f6_wt_sessions_bounded_spec : ℕ → ℕ → Bool
+h3t_f6_wt_sessions_bounded_spec sess max_sess = leb sess max_sess
+
+abbrev pub h3t_f6_wt_streams_bounded_spec : ℕ → ℕ → Bool
+h3t_f6_wt_streams_bounded_spec strms max_strms = leb strms max_strms
+
+abbrev pub h3t_f6_masque_routes_bounded_spec : ℕ → ℕ → Bool
+h3t_f6_masque_routes_bounded_spec routes max_routes = leb routes max_routes
+
+abbrev pub h3t_f6_masque_wire_bounded_spec : ℕ → ℕ → Bool
+h3t_f6_masque_wire_bounded_spec wire max_wire = leb wire max_wire
+
+abbrev pub h3t_f6_gso_segs_bounded_spec : ℕ → ℕ → Bool
+h3t_f6_gso_segs_bounded_spec segs max_segs = leb segs max_segs
+
+abbrev pub h3t_f6_gso_bytes_bounded_spec : ℕ → ℕ → Bool
+h3t_f6_gso_bytes_bounded_spec bytes max_bytes = leb bytes max_bytes
+
+abbrev pub h3t_f6_cid_active_bounded_spec : ℕ → ℕ → Bool
+h3t_f6_cid_active_bounded_spec act cap = leb act cap
+
+abbrev pub h3t_f6_path_validated_bounded_spec : ℕ → ℕ → Bool
+h3t_f6_path_validated_bounded_spec paths cap = leb paths cap
+
+abbrev pub h3t_f6_h3_ctrl_frames_bounded_spec : ℕ → ℕ → Bool
+h3t_f6_h3_ctrl_frames_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub h3t_f6_h3_goaway_monotonic_spec : ℕ → ℕ → Bool
+h3t_f6_h3_goaway_monotonic_spec cur prev = leb cur prev
+
+

@@ -2,6 +2,14 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.body_decompression_contracts.crate.given use
+    decomp_f6_streaming_bomb_ratio_and_cap_fsm_loop-given,
+    decomp_f6_gzip_zlib_trailer_crc_verify_fsm_loop-given,
+    decomp_f6_multilayer_codec_chain_pipeline_fsm_loop-given,
+    decomp_f6_output_ring_backpressure_flush_fsm_loop-given,
+    decomp_stacked_content_encoding_unsupported_fsm_loop-given,
+    decomp_zlib_fdict_mod31_and_full_flush_fsm_loop-given,
+    decomp_rfc9842_dcb_dcz_magic_sha256_verify_fsm_loop-given,
+    decomp_codec_reader_streaming_refill_eof_fsm_loop-given,
     decomp_dcb_dcz_shared_dict_magic_and_window_fsm_loop-given,
     decomp_bounded_decoder_guard_ratio_and_cap_fsm_loop-given,
     decomp_transcode_accept_encoding_negotiate_fsm_loop-given,
@@ -791,4 +799,52 @@ abbrev pub decomp_zstd_dict_id_and_fse_table_decode_fsm_loop {𝓁} : decomp_zst
 decomp_zstd_dict_id_and_fse_table_decode_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.dict_sizes.now) × (now.i ≤ now.n) × (now.peak_dict ≤ now.max_dict_bytes) × (now.cur_state < now.table_size);
   loop-i-measure = λ now. length now.dict_sizes - now.i;
+}
+
+abbrev pub decomp_stacked_content_encoding_unsupported_fsm_loop {𝓁} : decomp_stacked_content_encoding_unsupported_fsm_loop-given {𝓁, _}
+decomp_stacked_content_encoding_unsupported_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.encs.now) × (now.i ≤ now.n) × (now.depth ≤ now.max_depth) × (now.bad_encs ≡ 0);
+  loop-i-measure = λ now. length now.encs - now.i;
+}
+
+abbrev pub decomp_zlib_fdict_mod31_and_full_flush_fsm_loop {𝓁} : decomp_zlib_fdict_mod31_and_full_flush_fsm_loop-given {𝓁, _}
+decomp_zlib_fdict_mod31_and_full_flush_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.cmfs.now) × (now.i ≤ now.n) × (now.ok_hdrs ≤ now.n) × (now.out_bytes ≤ now.max_out);
+  loop-i-measure = λ now. length now.cmfs - now.i;
+}
+
+abbrev pub decomp_rfc9842_dcb_dcz_magic_sha256_verify_fsm_loop {𝓁} : decomp_rfc9842_dcb_dcz_magic_sha256_verify_fsm_loop-given {𝓁, _}
+decomp_rfc9842_dcb_dcz_magic_sha256_verify_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.magics.now) × (now.i ≤ now.n) × (now.verified ≤ now.n) × (now.matched ≤ now.n);
+  loop-i-measure = λ now. length now.magics - now.i;
+}
+
+abbrev pub decomp_codec_reader_streaming_refill_eof_fsm_loop {𝓁} : decomp_codec_reader_streaming_refill_eof_fsm_loop-given {𝓁, _}
+decomp_codec_reader_streaming_refill_eof_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.refills ≤ now.n) × (now.truncations ≡ 0) × (now.out_bytes ≤ now.max_out);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub decomp_f6_streaming_bomb_ratio_and_cap_fsm_loop {𝓁} : decomp_f6_streaming_bomb_ratio_and_cap_fsm_loop-given {𝓁, _}
+decomp_f6_streaming_bomb_ratio_and_cap_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.out_bytes ≤ now.max_out) × (now.ratio_faults ≡ 0);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub decomp_f6_gzip_zlib_trailer_crc_verify_fsm_loop {𝓁} : decomp_f6_gzip_zlib_trailer_crc_verify_fsm_loop-given {𝓁, _}
+decomp_f6_gzip_zlib_trailer_crc_verify_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.frames ≤ now.max_frames) × (now.crc_bad ≡ 0);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub decomp_f6_multilayer_codec_chain_pipeline_fsm_loop {𝓁} : decomp_f6_multilayer_codec_chain_pipeline_fsm_loop-given {𝓁, _}
+decomp_f6_multilayer_codec_chain_pipeline_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.layers ≤ now.max_layers) × (now.out_bytes ≤ now.max_out);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub decomp_f6_output_ring_backpressure_flush_fsm_loop {𝓁} : decomp_f6_output_ring_backpressure_flush_fsm_loop-given {𝓁, _}
+decomp_f6_output_ring_backpressure_flush_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.buffered ≤ now.ring_cap) × (now.out_bytes ≤ now.max_out);
+  loop-i-measure = λ now. length now.ops - now.i;
 }

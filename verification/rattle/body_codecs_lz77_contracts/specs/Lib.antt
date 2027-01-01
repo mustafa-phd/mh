@@ -217,3 +217,60 @@ brotli_oneshot_payload_bounded_spec produced cap = leb produced cap
 abbrev pub zstd_seq_block_output_bounded_spec : ℕ → ℕ → Bool
 zstd_seq_block_output_bounded_spec out_len cap = leb out_len cap
 
+abbrev pub codec_dcb_dcz_transcode_out_spec : ℕ → ℕ → Bool
+codec_dcb_dcz_transcode_out_spec out_bytes cap = leb out_bytes cap
+
+abbrev pub codec_dcb_dcz_dict_id_valid_spec : ℕ → Bool
+codec_dcb_dcz_dict_id_valid_spec matched = leb matched 1
+
+abbrev pub codec_zlib_fdict_flush_out_spec : ℕ → ℕ → Bool
+codec_zlib_fdict_flush_out_spec out_bytes cap = leb out_bytes cap
+
+abbrev pub codec_zlib_full_flush_markers_spec : ℕ → ℕ → Bool
+codec_zlib_full_flush_markers_spec markers total = leb markers total
+
+abbrev pub codec_writer_fail_early_rejects_spec : ℕ → ℕ → Bool
+codec_writer_fail_early_rejects_spec rejects total = leb rejects total
+
+abbrev pub codec_writer_written_bounded_spec : ℕ → ℕ → Bool
+codec_writer_written_bounded_spec written cap = leb written cap
+
+abbrev pub codec_transcode_policy_layers_spec : ℕ → ℕ → Bool
+codec_transcode_policy_layers_spec layers cap = leb layers cap
+
+abbrev pub codec_transcode_ratio_bounded_spec : ℕ → ℕ → Bool
+codec_transcode_ratio_bounded_spec out_bytes cap = leb out_bytes cap
+
+abbrev pub codec_fdict_adler_verified_spec : ℕ → ℕ → Bool
+codec_fdict_adler_verified_spec verified total = leb verified total
+
+abbrev pub codec_dict_window_clamped_spec : ℕ → Bool
+codec_dict_window_clamped_spec wbits = leb 10 wbits && leb wbits 24
+
+-- Wave 124-F6: LZ77 hash-chain, FSE/ANS table, Brotli metablock/context-map, Deflate dynamic Huffman
+abbrev pub codec_f6_lz77_matches_bounded_spec : ℕ → ℕ → Bool
+codec_f6_lz77_matches_bounded_spec m cap = leb m cap
+
+abbrev pub codec_f6_lz77_dist_within_win_spec : ℕ → ℕ → Bool
+codec_f6_lz77_dist_within_win_spec d win = leb d win
+
+abbrev pub codec_f6_fse_states_bounded_spec : ℕ → ℕ → Bool
+codec_f6_fse_states_bounded_spec st cap = leb st cap
+
+abbrev pub codec_f6_fse_table_log_valid_spec : ℕ → Bool
+codec_f6_fse_table_log_valid_spec tl = leb 5 tl && leb tl 12
+
+abbrev pub codec_f6_br_metablocks_bounded_spec : ℕ → ℕ → Bool
+codec_f6_br_metablocks_bounded_spec mb cap = leb mb cap
+
+abbrev pub codec_f6_br_ctx_map_valid_spec : ℕ → Bool
+codec_f6_br_ctx_map_valid_spec cid = leb cid 255
+
+abbrev pub codec_f6_deflate_syms_bounded_spec : ℕ → ℕ → Bool
+codec_f6_deflate_syms_bounded_spec syms cap = leb syms cap
+
+abbrev pub codec_f6_deflate_kraft_faults_zero_spec : ℕ → Bool
+codec_f6_deflate_kraft_faults_zero_spec bad = eqb bad 0
+
+
+

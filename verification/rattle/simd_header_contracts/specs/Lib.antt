@@ -154,3 +154,34 @@ simd_token_list_items_bounded_spec items cap = leb items cap
 abbrev pub simd_form_unquoted_runs_bounded_spec : ℕ → ℕ → Bool
 simd_form_unquoted_runs_bounded_spec runs total = leb runs total
 
+abbrev pub simd_five_tier_bailout_pos_spec : ℕ → ℕ → Bool
+simd_five_tier_bailout_pos_spec pos total = leb pos total
+
+abbrev pub simd_five_tier_resumed_headers_spec : ℕ → ℕ → Bool
+simd_five_tier_resumed_headers_spec hdrs cap = leb hdrs cap
+
+abbrev pub simd_three_hdr_med_bounds_spec : ℕ → Bool
+simd_three_hdr_med_bounds_spec span = leb 65 span && leb span 96
+
+abbrev pub simd_three_hdr_med_windows_spec : ℕ → ℕ → Bool
+simd_three_hdr_med_windows_spec wins cap = leb wins cap
+
+abbrev pub simd_span_block_equiv_matches_spec : ℕ → ℕ → Bool
+simd_span_block_equiv_matches_spec matched total = leb matched total
+
+abbrev pub simd_span_block_mismatches_zero_spec : ℕ → Bool
+simd_span_block_mismatches_zero_spec mismatches = eqb mismatches 0
+
+abbrev pub simd_range_mask_lanes_bounded_spec : ℕ → ℕ → Bool
+simd_range_mask_lanes_bounded_spec lanes total = leb lanes total
+
+abbrev pub simd_range_ows_clean_count_spec : ℕ → ℕ → Bool
+simd_range_ows_clean_count_spec clean cap = leb clean cap
+
+abbrev pub simd_lazy_batch_heads_bounded_spec : ℕ → ℕ → Bool
+simd_lazy_batch_heads_bounded_spec heads cap = leb heads cap
+
+abbrev pub simd_checked_lookup_probes_spec : ℕ → ℕ → Bool
+simd_checked_lookup_probes_spec probes total = leb probes total
+
+

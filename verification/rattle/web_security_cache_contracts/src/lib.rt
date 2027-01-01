@@ -850,7 +850,7 @@ pub fn cache_control_directives_scan_loop(
 /// directives and malformed `max-age` (`marbhttp-header-secure/src/hsts.rs`).
 #[total]
 pub fn hsts_and_security_headers_policy_loop(buf: &[u8]) -> Option<(usize, usize)>
-    requires { buf.len() ≤ 4096 }
+    requires { length buf.now ≤ 4096 }
     ensures { match result { Some((max_age, flags)) ⇒ max_age ≤ 315360000 ∧ flags ≤ 3, None ⇒ true } }
 {
     let n = buf.len();
@@ -904,7 +904,7 @@ pub fn hsts_and_security_headers_policy_loop(buf: &[u8]) -> Option<(usize, usize
 /// (`marbhttp-header-secure/src/forwarded.rs`).
 #[total]
 pub fn forwarded_rfc7239_elements_fsm_loop(buf: &[u8], max_hops: usize) -> Option<(usize, usize)>
-    requires { buf.len() ≤ 16384 ∧ max_hops ≤ 64 }
+    requires { length buf.now ≤ 16384 ∧ max_hops ≤ 64 }
     ensures { match result { Some((hops, params)) ⇒ hops ≤ max_hops ∧ params ≤ 256, None ⇒ true } }
 {
     let n = buf.len();
@@ -961,7 +961,7 @@ pub fn forwarded_rfc7239_elements_fsm_loop(buf: &[u8], max_hops: usize) -> Optio
 /// credential-conflict audit (`marbhttp-header-secure/src/cors.rs`).
 #[total]
 pub fn cors_preflight_request_audit_loop(buf: &[u8], allow_credentials: bool, max_hdrs: usize) -> Option<(usize, usize)>
-    requires { buf.len() ≤ 8192 ∧ max_hdrs ≤ 128 }
+    requires { length buf.now ≤ 8192 ∧ max_hdrs ≤ 128 }
     ensures { match result { Some((hdrs, has_wildcard)) ⇒ hdrs ≤ max_hdrs ∧ has_wildcard ≤ 1, None ⇒ true } }
 {
     let n = buf.len();
@@ -1275,7 +1275,7 @@ pub fn wsc_altsvc_cache_ttl_evict_and_proto_fsm_loop(ops: &[u8], ttls: &[usize],
             if entries >= max_entries {
                 entries -= 1;
                 lru_evicted += 1;
-                if h2_entries > 0 { h2_entries -= 1; } else if h3_entries > 0 { h3_entries -= 1; }
+                if h2_entries > 0 { h2_entries -= 1; } else { if h3_entries > 0 { h3_entries -= 1; } }
             }
             entries += 1;
             total_inserts += 1;
@@ -1685,4 +1685,392 @@ pub fn wsc_websocket_handshake_and_rfc9218_priority_fsm_loop(ops: &[u8], vals: &
     let _diag = (has_upgrade_ws, has_conn_upgrade, has_ws_key, ws_ver_13, extensions, incremental, transcode_allowed);
     Some((subprotos, urgency, handshakes_ok))
 }
+
+// =========================================================================
+// Wave 124-F6: Proxy-Status 1024B Param Cap, Redirect Sanitize, Cache & Alt-Svc
+// Live crates:
+//   `marbhttp-header-secure/src/proxy_status.rs::parse_proxy_status`
+//   `marbhttp-header-secure/src/proxy_status.rs::parse_proxy_status_with`
+//   `marbhttp-header-secure/src/proxy_status.rs::ProxyStatusEntry`
+//   `marbhttp-header-secure/src/proxy_status.rs::ProxyErrorType`
+//   `marbhttp-header-secure/src/head.rs::sanitize_redirect`
+//   `marbhttp-header-secure/src/head.rs::sanitize_redirect_with_config`
+//   `marbhttp-header-secure/src/head.rs::sanitize_hop_by_hop`
+// =========================================================================
+
+#[total]
+pub fn wsc_f6_proxy_status_param_len_1024_fsm_loop(ops: &[u8], raw_lens: &[usize], esc_counts: &[usize], max_entries: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length raw_lens.now }
+    requires { length ops.now ≡ length esc_counts.now }
+    requires { max_entries ≤ 256 }
+    ensures { (ent : ℕ) → (peak : ℕ) → (w1 : ℕ) → result ≡ Some (ent, peak, w1) → specs.wsc_f6_proxy_status_entries_bounded_spec ent max_entries ≡ true }
+    ensures { (ent : ℕ) → (peak : ℕ) → (w1 : ℕ) → result ≡ Some (ent, peak, w1) → specs.wsc_f6_proxy_param_len_bounded_spec peak ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut entries: usize = 0;
+    let mut peak_param_len: usize = 0;
+    let mut cur_entry_open: bool = false;
+    let mut cur_params: usize = 0;
+    let mut has_error_param: bool = false;
+    let mut has_next_hop: bool = false;
+    let mut has_next_proto: bool = false;
+    let mut has_received_status: bool = false;
+    let mut has_details: bool = false;
+    let mut total_wire_bytes: usize = 0;
+    let mut escaped_bytes_total: usize = 0;
+    let mut dns_errors: usize = 0;
+    let mut tls_errors: usize = 0;
+    let mut conn_errors: usize = 0;
+    let mut http_errors: usize = 0;
+    let mut proxy_id_tokens: usize = 0;
+    let mut proxy_id_strings: usize = 0;
+    let mut unknown_params: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let rlen = raw_lens[i];
+        let esc = esc_counts[i];
+        if op == 1 {
+            if rlen == 0 || rlen > 256 || entries >= max_entries { return None; }
+            entries += 1;
+            cur_entry_open = true;
+            cur_params = 0;
+            has_error_param = false;
+            has_next_hop = false;
+            has_next_proto = false;
+            has_received_status = false;
+            has_details = false;
+            proxy_id_tokens += 1;
+            total_wire_bytes += rlen;
+        } else if op == 2 {
+            if rlen == 0 || rlen > 256 || esc > rlen || entries >= max_entries { return None; }
+            let wire = rlen + esc + 2;
+            if wire > 1024 { return None; }
+            entries += 1;
+            cur_entry_open = true;
+            cur_params = 0;
+            has_error_param = false;
+            has_next_hop = false;
+            has_next_proto = false;
+            has_received_status = false;
+            has_details = false;
+            proxy_id_strings += 1;
+            escaped_bytes_total += esc;
+            total_wire_bytes += wire;
+        } else if op == 3 {
+            if !cur_entry_open || has_error_param || cur_params >= 16 { return None; }
+            if rlen == 0 || rlen > 1024 { return None; }
+            has_error_param = true;
+            cur_params += 1;
+            if rlen > peak_param_len { peak_param_len = rlen; }
+            if esc == 1 { dns_errors += 1; }
+            else if esc == 2 { tls_errors += 1; }
+            else if esc == 3 { conn_errors += 1; }
+            else { http_errors += 1; }
+            total_wire_bytes += rlen + 7;
+        } else if op == 4 {
+            if !cur_entry_open || has_next_hop || cur_params >= 16 { return None; }
+            if rlen == 0 || esc > rlen { return None; }
+            let wire = rlen + esc;
+            if wire > 1024 { return None; }
+            has_next_hop = true;
+            cur_params += 1;
+            escaped_bytes_total += esc;
+            if wire > peak_param_len { peak_param_len = wire; }
+            total_wire_bytes += wire + 12;
+        } else if op == 5 {
+            if !cur_entry_open || has_next_proto || cur_params >= 16 { return None; }
+            if rlen == 0 || rlen > 64 { return None; }
+            has_next_proto = true;
+            cur_params += 1;
+            if rlen > peak_param_len { peak_param_len = rlen; }
+            total_wire_bytes += rlen + 16;
+        } else if op == 6 {
+            if !cur_entry_open || has_received_status || cur_params >= 16 { return None; }
+            if rlen < 100 || rlen > 599 { return None; }
+            has_received_status = true;
+            cur_params += 1;
+            if 3 > peak_param_len { peak_param_len = 3; }
+            total_wire_bytes += 20;
+        } else if op == 7 {
+            if !cur_entry_open || has_details || cur_params >= 16 { return None; }
+            if esc > rlen { return None; }
+            let wire = rlen + esc;
+            if wire > 1024 { return None; }
+            has_details = true;
+            cur_params += 1;
+            escaped_bytes_total += esc;
+            if wire > peak_param_len { peak_param_len = wire; }
+            total_wire_bytes += wire + 11;
+        } else if op == 8 {
+            if !cur_entry_open || cur_params >= 16 { return None; }
+            if esc > rlen { return None; }
+            let wire = rlen + esc;
+            if wire > 1024 { return None; }
+            cur_params += 1;
+            unknown_params += 1;
+            escaped_bytes_total += esc;
+            if wire > peak_param_len { peak_param_len = wire; }
+            total_wire_bytes += wire + 8;
+        } else if op == 9 {
+            if !cur_entry_open { return None; }
+            cur_entry_open = false;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag1 = (cur_entry_open, cur_params, has_error_param, has_next_hop, has_next_proto, has_received_status);
+    let _diag2 = (has_details, total_wire_bytes, escaped_bytes_total, dns_errors, tls_errors, conn_errors);
+    let _diag3 = (http_errors, proxy_id_tokens, proxy_id_strings, unknown_params);
+    Some((entries, peak_param_len, total_wire_bytes))
+}
+
+#[total]
+pub fn wsc_f6_redirect_sanitize_and_cred_strip_fsm_loop(ops: &[u8], statuses: &[usize], rels: &[u8], max_hops: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length statuses.now }
+    requires { length ops.now ≡ length rels.now }
+    requires { max_hops ≤ 64 }
+    ensures { (h : ℕ) → (leaks : ℕ) → (w1 : ℕ) → result ≡ Some (h, leaks, w1) → specs.wsc_f6_redirect_hops_bounded_spec h max_hops ≡ true }
+    ensures { (h : ℕ) → (leaks : ℕ) → (w1 : ℕ) → result ≡ Some (h, leaks, w1) → specs.wsc_f6_cred_leaks_zero_spec leaks ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut hops: usize = 0;
+    let mut cred_leaks: usize = 0;
+    let mut has_auth: bool = true;
+    let mut has_cookie: bool = true;
+    let mut has_proxy_auth: bool = true;
+    let mut has_body: bool = true;
+    let mut method_is_get: bool = false;
+    let mut is_https: bool = true;
+    let mut auth_strips: usize = 0;
+    let mut cookie_strips: usize = 0;
+    let mut body_strips: usize = 0;
+    let mut same_origin_hops: usize = 0;
+    let mut cross_origin_hops: usize = 0;
+    let mut downgrade_rejects: usize = 0;
+    let mut hop_by_hop_stripped: usize = 0;
+    let mut te_trailers_kept: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let st = statuses[i];
+        let rel = rels[i];
+        if op == 1 {
+            if hops >= max_hops { return None; }
+            if st != 301 && st != 302 && st != 303 && st != 307 && st != 308 { return None; }
+            if rel == 2 && is_https { downgrade_rejects += 1; return None; }
+            hops += 1;
+            if rel == 0 { same_origin_hops += 1; }
+            else if rel == 1 {
+                cross_origin_hops += 1;
+                if has_auth { has_auth = false; auth_strips += 1; }
+                if has_cookie { has_cookie = false; cookie_strips += 1; }
+                if has_proxy_auth { has_proxy_auth = false; auth_strips += 1; }
+            } else { return None; }
+            if st == 303 || ((st == 301 || st == 302) && !method_is_get) {
+                method_is_get = true;
+                if has_body { has_body = false; body_strips += 1; }
+            }
+        } else if op == 2 {
+            hop_by_hop_stripped += 1;
+            if rel == 1 { te_trailers_kept += 1; }
+        } else if op == 3 {
+            if has_auth { has_auth = false; auth_strips += 1; }
+            if has_cookie { has_cookie = false; cookie_strips += 1; }
+        } else if op == 4 {
+            if rel == 0 { has_auth = true; has_cookie = true; }
+            if rel != 0 { return None; }
+        } else if op == 5 {
+            if cross_origin_hops > 0 && (has_auth || has_cookie || has_proxy_auth) { return None; }
+        } else if op == 6 {
+            is_https = true;
+            method_is_get = false;
+            has_body = true;
+        } else if op == 7 {
+            hops = 0;
+            has_auth = true;
+            has_cookie = true;
+            has_proxy_auth = true;
+            has_body = true;
+            method_is_get = false;
+            is_https = true;
+            cross_origin_hops = 0;
+        } else { return None; }
+        i += 1;
+    }
+    if cred_leaks != 0 { return None; }
+    let _diag1 = (has_auth, has_cookie, has_proxy_auth, has_body, method_is_get, is_https, auth_strips);
+    let _diag2 = (cookie_strips, body_strips, same_origin_hops, cross_origin_hops, downgrade_rejects, hop_by_hop_stripped, te_trailers_kept);
+    Some((hops, cred_leaks, auth_strips))
+}
+
+#[total]
+pub fn wsc_f6_cache_freshness_vary_reval_fsm_loop(ops: &[u8], ages: &[usize], ttls: &[usize], max_entries: usize, max_age_cap: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length ages.now }
+    requires { length ops.now ≡ length ttls.now }
+    requires { max_entries ≤ 4096 }
+    requires { max_age_cap ≤ 315360000 }
+    ensures { (ent : ℕ) → (ma : ℕ) → (w1 : ℕ) → result ≡ Some (ent, ma, w1) → specs.wsc_f6_cache_entries_bounded_spec ent max_entries ≡ true }
+    ensures { (ent : ℕ) → (ma : ℕ) → (w1 : ℕ) → result ≡ Some (ent, ma, w1) → specs.wsc_f6_cache_age_bounded_spec ma max_age_cap ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut entries: usize = 0;
+    let mut max_age_seen: usize = 0;
+    let mut hits_fresh: usize = 0;
+    let mut hits_stale_reval: usize = 0;
+    let mut misses: usize = 0;
+    let mut evictions: usize = 0;
+    let mut no_store_skips: usize = 0;
+    let mut vary_star_skips: usize = 0;
+    let mut not_modified_304: usize = 0;
+    let mut must_reval_hits: usize = 0;
+    let mut swr_serves: usize = 0;
+    let mut sie_serves: usize = 0;
+    let mut private_entries: usize = 0;
+    let mut shared_entries: usize = 0;
+    let mut peak_entries: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let age = ages[i];
+        let ttl = ttls[i];
+        if op == 1 {
+            if ttl > max_age_cap || age > max_age_cap { return None; }
+            if entries >= max_entries { if entries > 0 { entries -= 1; evictions += 1; } }
+            entries += 1;
+            shared_entries += 1;
+            if ttl > max_age_seen { max_age_seen = ttl; }
+            if entries > peak_entries { peak_entries = entries; }
+        } else if op == 2 {
+            if ttl > max_age_cap || age > max_age_cap { return None; }
+            if entries >= max_entries { if entries > 0 { entries -= 1; evictions += 1; } }
+            entries += 1;
+            private_entries += 1;
+            if ttl > max_age_seen { max_age_seen = ttl; }
+            if entries > peak_entries { peak_entries = entries; }
+        } else if op == 3 {
+            no_store_skips += 1;
+        } else if op == 4 {
+            vary_star_skips += 1;
+        } else if op == 5 {
+            if entries == 0 { misses += 1; }
+            else if age < ttl { hits_fresh += 1; }
+            else { hits_stale_reval += 1; must_reval_hits += 1; }
+        } else if op == 6 {
+            if entries == 0 || ttl > max_age_cap { return None; }
+            not_modified_304 += 1;
+            if ttl > max_age_seen { max_age_seen = ttl; }
+        } else if op == 7 {
+            if entries == 0 { misses += 1; }
+            else if age <= ttl + 60 { swr_serves += 1; }
+            else { hits_stale_reval += 1; }
+        } else if op == 8 {
+            if entries == 0 { misses += 1; }
+            else if age <= ttl + 300 { sie_serves += 1; }
+            else { misses += 1; }
+        } else if op == 9 {
+            if entries > 0 { entries -= 1; evictions += 1; }
+        } else if op == 10 {
+            entries = 0;
+            private_entries = 0;
+            shared_entries = 0;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag1 = (hits_fresh, hits_stale_reval, misses, evictions, no_store_skips, vary_star_skips);
+    let _diag2 = (not_modified_304, must_reval_hits, swr_serves, sie_serves, private_entries, shared_entries, peak_entries);
+    Some((entries, max_age_seen, hits_fresh))
+}
+
+#[total]
+pub fn wsc_f6_altsvc_cors_csp_policy_merge_fsm_loop(ops: &[u8], mas: &[usize], ports: &[usize], max_altsvc: usize, max_ma_cap: usize, max_origins: usize, max_dirs: usize) -> Option<(usize, usize, usize, usize)>
+    requires { length ops.now ≡ length mas.now }
+    requires { length ops.now ≡ length ports.now }
+    requires { max_altsvc ≤ 256 }
+    requires { max_ma_cap ≤ 31536000 }
+    requires { max_origins ≤ 256 }
+    requires { max_dirs ≤ 128 }
+    ensures { (ac : ℕ) → (ma : ℕ) → (co : ℕ) → (cd : ℕ) → result ≡ Some (ac, ma, co, cd) → specs.wsc_f6_altsvc_entries_bounded_spec ac max_altsvc ≡ true }
+    ensures { (ac : ℕ) → (ma : ℕ) → (co : ℕ) → (cd : ℕ) → result ≡ Some (ac, ma, co, cd) → specs.wsc_f6_altsvc_ma_bounded_spec ma max_ma_cap ≡ true }
+    ensures { (ac : ℕ) → (ma : ℕ) → (co : ℕ) → (cd : ℕ) → result ≡ Some (ac, ma, co, cd) → specs.wsc_f6_cors_origins_bounded_spec co max_origins ≡ true }
+    ensures { (ac : ℕ) → (ma : ℕ) → (co : ℕ) → (cd : ℕ) → result ≡ Some (ac, ma, co, cd) → specs.wsc_f6_csp_directives_bounded_spec cd max_dirs ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut altsvc_cnt: usize = 0;
+    let mut max_ma: usize = 0;
+    let mut cors_origins: usize = 0;
+    let mut csp_dirs: usize = 0;
+    let mut h3_alts: usize = 0;
+    let mut h2_alts: usize = 0;
+    let mut clear_events: usize = 0;
+    let mut cors_allow_creds: bool = false;
+    let mut cors_wildcard_origin: bool = false;
+    let mut csp_has_default_src: bool = false;
+    let mut csp_has_script_src: bool = false;
+    let mut csp_has_frame_ancestors: bool = false;
+    let mut csp_nonce_count: usize = 0;
+    let mut csp_hash_count: usize = 0;
+    let mut preflight_ok: usize = 0;
+    let mut preflight_deny: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let ma = mas[i];
+        let port = ports[i];
+        if op == 1 {
+            if port == 0 || port > 65535 || altsvc_cnt >= max_altsvc { return None; }
+            let eff_ma = if ma > max_ma_cap { max_ma_cap } else { ma };
+            altsvc_cnt += 1;
+            h3_alts += 1;
+            if eff_ma > max_ma { max_ma = eff_ma; }
+        } else if op == 2 {
+            if port == 0 || port > 65535 || altsvc_cnt >= max_altsvc { return None; }
+            let eff_ma = if ma > max_ma_cap { max_ma_cap } else { ma };
+            altsvc_cnt += 1;
+            h2_alts += 1;
+            if eff_ma > max_ma { max_ma = eff_ma; }
+        } else if op == 3 {
+            altsvc_cnt = 0;
+            h3_alts = 0;
+            h2_alts = 0;
+            clear_events += 1;
+        } else if op == 4 {
+            if cors_origins >= max_origins { return None; }
+            if port == 1 && cors_allow_creds { return None; }
+            if port == 1 { cors_wildcard_origin = true; }
+            cors_origins += 1;
+        } else if op == 5 {
+            if cors_wildcard_origin { return None; }
+            cors_allow_creds = true;
+        } else if op == 6 {
+            if cors_origins > 0 && (!cors_wildcard_origin || !cors_allow_creds) { preflight_ok += 1; }
+            else { preflight_deny += 1; }
+        } else if op == 7 {
+            if csp_dirs >= max_dirs { return None; }
+            csp_dirs += 1;
+            if port == 1 { csp_has_default_src = true; }
+            else if port == 2 { csp_has_script_src = true; }
+            else if port == 3 { csp_has_frame_ancestors = true; }
+            else if port == 4 { csp_nonce_count += 1; }
+            else if port == 5 { csp_hash_count += 1; }
+            else { return None; }
+        } else if op == 8 {
+            if cors_wildcard_origin && cors_allow_creds { return None; }
+            if altsvc_cnt > max_altsvc || csp_dirs > max_dirs { return None; }
+        } else if op == 9 {
+            altsvc_cnt = 0;
+            cors_origins = 0;
+            csp_dirs = 0;
+            cors_allow_creds = false;
+            cors_wildcard_origin = false;
+            csp_has_default_src = false;
+            csp_has_script_src = false;
+            csp_has_frame_ancestors = false;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag1 = (h3_alts, h2_alts, clear_events, cors_allow_creds, cors_wildcard_origin, csp_has_default_src);
+    let _diag2 = (csp_has_script_src, csp_has_frame_ancestors, csp_nonce_count, csp_hash_count, preflight_ok, preflight_deny);
+    Some((altsvc_cnt, max_ma, cors_origins, csp_dirs))
+}
+
 

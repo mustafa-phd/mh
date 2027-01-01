@@ -577,8 +577,27 @@ fn clean_mut_and_dead_assigns(src: &str) -> String {
                 if is_assign && let Some(semi_rel) = r1t.find(';') {
                     let assign_end = src.len() - r1t.len() + semi_rel + 1;
                     if !src[i..assign_end].contains('\n') {
-                        let after_assign = src[assign_end..].trim_start();
-                        if after_assign.starts_with("return None;") || after_assign.starts_with("break;") {
+                        let mut look = src[assign_end..].trim_start();
+                        let mut leads_to_exit = false;
+                        for _ in 0..8 {
+                            if look.starts_with("return None;") || look.starts_with("break;") {
+                                leads_to_exit = true;
+                                break;
+                            }
+                            if let Some((_, next_r)) = parse_ident(look) {
+                                let nrt = next_r.trim_start();
+                                let next_is_assign = (nrt.starts_with('=') && !nrt.starts_with("==")) || nrt.starts_with("+=") || nrt.starts_with("-=");
+                                if next_is_assign && let Some(next_semi) = nrt.find(';') {
+                                    let stmt_slice = &nrt[..next_semi];
+                                    if !stmt_slice.contains('\n') && !stmt_slice.contains('{') && !stmt_slice.contains('}') {
+                                        look = nrt[next_semi + 1..].trim_start();
+                                        continue;
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        if leads_to_exit {
                             out.push_str(&src[i..assign_end]);
                             out.push_str(&format!(" let _ = {var};"));
                             i = assign_end;
@@ -946,7 +965,28 @@ fn normalize_rattle_for_clippy(src: &str) -> String {
                         let after_b1 = cur[b1_end..].trim_start();
                         let has_else = after_b1.starts_with("else") && after_b1[4..].starts_with(|c: char| c.is_ascii_whitespace() || c == '{');
                         if !has_else && body1 == format!("{lhs} -= 1;") {
-                            out.push_str(&format!("{lhs} = {lhs}.saturating_sub(1);"));
+                            let prev_trim = out.trim_end();
+                            let after_else = prev_trim.ends_with("else") && prev_trim.strip_suffix("else").is_none_or(|p| p.is_empty() || !is_ident_char(p.as_bytes()[p.len() - 1]));
+                            if after_else {
+                                out.push_str(&format!("{{ {lhs} = {lhs}.saturating_sub(1); }}"));
+                            } else {
+                                out.push_str(&format!("{lhs} = {lhs}.saturating_sub(1);"));
+                            }
+                            i = b1_end;
+                            continue;
+                        }
+                        // `if <lhs> > 0 { let <v> = <num> / <lhs>; <rest> }` -> `if let Some(<v>) = <num>.checked_div(<lhs>) { <rest> }`
+                        if !has_else
+                            && let Some(after_let) = body1.strip_prefix("let ")
+                            && let Some((v, r_v)) = parse_ident(after_let)
+                            && let Some(r_eq) = r_v.trim_start().strip_prefix('=')
+                            && !r_eq.starts_with('=')
+                            && let Some(semi_pos) = r_eq.find(';')
+                            && let Some(num_expr) = r_eq[..semi_pos].trim().strip_suffix(&format!("/ {lhs}"))
+                        {
+                            let num_t = num_expr.trim();
+                            let rest_body = &r_eq[semi_pos + 1..];
+                            out.push_str(&format!("if let Some({v}) = {num_t}.checked_div({lhs}) {{{rest_body}\n                }}"));
                             i = b1_end;
                             continue;
                         }
@@ -959,6 +999,57 @@ fn normalize_rattle_for_clippy(src: &str) -> String {
                                     out.push_str(&format!("{}.checked_div({lhs}).unwrap_or(0)", num_expr.trim()));
                                     i = b2_end;
                                     continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                // 1a2. `if <v> == 0 { 1 } else if <v> > <hi> { <hi> } else { <v> }`
+                //      or `if <v> < <lo> { <lo> } else if <v> > <hi> { <hi> } else { <v> }` -> `<v>.clamp(<lo_val>, <hi>)`
+                let clamp_lo = if let Some(after_eq) = r1t.strip_prefix("==")
+                    && let Some(("0", r3)) = parse_uint(after_eq)
+                {
+                    Some(("1", r3))
+                } else if let Some(after_lt) = r1t.strip_prefix('<')
+                    && !after_lt.starts_with('=')
+                    && let Some((lo, r3)) = parse_uint(after_lt)
+                {
+                    Some((lo, r3))
+                } else {
+                    None
+                };
+                if let Some((lo_val, r3)) = clamp_lo {
+                    let r3t = r3.trim_start();
+                    if r3t.starts_with('{') {
+                        let b1_start = cur.len() - r3t.len();
+                        let b1_end = skip_balanced_braces(bytes, b1_start);
+                        if cur[b1_start + 1..b1_end - 1].trim() == lo_val
+                            && let Some(after_e1) = cur[b1_end..].trim_start().strip_prefix("else")
+                            && let Some(after_if2) = after_e1.trim_start().strip_prefix("if")
+                            && after_if2.starts_with(|c: char| c.is_ascii_whitespace())
+                            && let Some((lhs2, r4)) = parse_ident(after_if2)
+                            && lhs2 == lhs
+                            && let Some(after_gt2) = r4.trim_start().strip_prefix('>')
+                            && !after_gt2.starts_with('=')
+                            && let Some((hi_val, r5)) = parse_uint(after_gt2)
+                        {
+                            let r5t = r5.trim_start();
+                            if r5t.starts_with('{') {
+                                let b2_start = cur.len() - r5t.len();
+                                let b2_end = skip_balanced_braces(bytes, b2_start);
+                                if cur[b2_start + 1..b2_end - 1].trim() == hi_val
+                                    && let Some(after_e2) = cur[b2_end..].trim_start().strip_prefix("else")
+                                {
+                                    let after_e2t = after_e2.trim_start();
+                                    if after_e2t.starts_with('{') {
+                                        let b3_start = cur.len() - after_e2t.len();
+                                        let b3_end = skip_balanced_braces(bytes, b3_start);
+                                        if cur[b3_start + 1..b3_end - 1].trim() == lhs {
+                                            out.push_str(&format!("{lhs}.clamp({lo_val}, {hi_val})"));
+                                            i = b3_end;
+                                            continue;
+                                        }
+                                    }
                                 }
                             }
                         }
