@@ -43,3 +43,37 @@ abbrev pub keep_alive_from_framing_spec : Bool → Bool → Bool → ℕ → Boo
 keep_alive_from_framing_spec is_101 is_c2xx conn_persists framing =
   cond (is_101 || is_c2xx || eqb framing 3) false conn_persists
 
+abbrev pub h1_keepalive_decision_spec : ℕ → Bool → Bool → Bool
+h1_keepalive_decision_spec minor has_close has_keep_alive =
+  cond has_close false (cond (eqb minor 1) true has_keep_alive)
+
+abbrev pub h1_expect_100_continue_spec : Bool → ℕ → Bool
+h1_expect_100_continue_spec has_expect minor = has_expect && eqb minor 1
+
+abbrev pub h1_upgrade_protocol_valid_spec : Bool → Bool → Bool
+h1_upgrade_protocol_valid_spec has_upgrade has_conn_upgrade =
+  cond has_upgrade has_conn_upgrade true
+
+abbrev pub h1_response_body_mode_spec : Bool → ℕ → Bool → Bool → ℕ
+h1_response_body_mode_spec is_head status te_chunked has_cl =
+  cond (is_head || is_no_body_status_spec status) 0 (cond te_chunked 1 (cond has_cl 2 3))
+
+abbrev pub h1_pipelined_head_offset_spec : ℕ → ℕ → Bool
+h1_pipelined_head_offset_spec consumed total = leb consumed total
+
+abbrev pub h1_trailers_allowed_spec : Bool → Bool → Bool
+h1_trailers_allowed_spec te_chunked has_te_trailers = te_chunked && has_te_trailers
+
+abbrev pub h1_reason_phrase_byte_spec : ℕ → Bool
+h1_reason_phrase_byte_spec b = eqb b 9 || (leb 32 b && leb b 126) || leb 128 b
+
+abbrev pub h1_qvalue_milli_valid_spec : ℕ → Bool
+h1_qvalue_milli_valid_spec q = leb q 1000
+
+abbrev pub h1_etag_match_mode_spec : Bool → Bool → Bool
+h1_etag_match_mode_spec is_weak allow_weak = cond is_weak allow_weak true
+
+abbrev pub h1_pipeline_count_valid_spec : ℕ → ℕ → Bool
+h1_pipeline_count_valid_spec count max_reqs = leb count max_reqs
+
+

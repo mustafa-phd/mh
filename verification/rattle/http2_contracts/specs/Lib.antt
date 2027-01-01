@@ -1,6 +1,6 @@
 from Prim.Native.Nat use suc
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, eqb, false, leb, ltb, true, ℕ, ◌%◌, ◌&&◌, ◌+◌, ◌-◌, ◌∷◌
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, ltb, true, ℕ, ◌%◌, ◌&&◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
 
 abbrev pub apply_window_updates_spec : ℕ → List ℕ → Option ℕ
 apply_window_updates_spec cur [] = Some cur
@@ -75,6 +75,48 @@ h2_recv_window_clamp_spec cur add =
 abbrev pub h2_window_update_valid_spec : ℕ → ℕ → Bool
 h2_window_update_valid_spec cur inc =
   ltb 0 inc && leb inc 2147483647 && leb cur 2147483647 && leb inc (2147483647 - cur)
+
+abbrev pub h2_continuation_stream_match_spec : ℕ → ℕ → Bool
+h2_continuation_stream_match_spec expected_sid frame_sid = eqb expected_sid frame_sid
+
+abbrev pub h2_header_block_admit_spec : ℕ → ℕ → ℕ → Option ℕ
+h2_header_block_admit_spec used add max_block =
+  cond (leb used max_block && leb add (max_block - used)) (Some (used + add)) None
+
+abbrev pub h2_setting_enable_push_valid_spec : ℕ → Bool
+h2_setting_enable_push_valid_spec val = eqb val 0 || eqb val 1
+
+abbrev pub h2_setting_value_valid_spec : ℕ → ℕ → Bool
+h2_setting_value_valid_spec id val =
+  cond (eqb id 2) (eqb val 0 || eqb val 1)
+    (cond (eqb id 4) (leb val 2147483647)
+      (cond (eqb id 5) (leb 16384 val && leb val 16777215)
+        (cond (eqb id 8) (eqb val 0 || eqb val 1) true)))
+
+abbrev pub h2_client_stream_parity_spec : ℕ → Bool
+h2_client_stream_parity_spec sid = ltb 0 sid && eqb (sid % 2) 1
+
+abbrev pub h2_server_stream_parity_spec : ℕ → Bool
+h2_server_stream_parity_spec sid = ltb 0 sid && eqb (sid % 2) 0
+
+abbrev pub h2_stream_monotonic_spec : ℕ → ℕ → Bool
+h2_stream_monotonic_spec last_sid new_sid = ltb last_sid new_sid && leb new_sid 2147483647
+
+abbrev pub h2_goaway_admits_stream_spec : Bool → ℕ → ℕ → Bool
+h2_goaway_admits_stream_spec goaway_sent last_sid sid =
+  cond goaway_sent (leb sid last_sid) true
+
+abbrev pub h2_concurrent_streams_admit_spec : ℕ → ℕ → Bool
+h2_concurrent_streams_admit_spec active max_conc = ltb active max_conc
+
+abbrev pub h2_headers_end_flag_spec : ℕ → Bool
+h2_headers_end_flag_spec flags = eqb ((flags - (flags % 4)) % 8) 4
+
+abbrev pub h2_frame_header_len_spec : ℕ
+h2_frame_header_len_spec = 9
+
+abbrev pub h2_continuation_count_bounded_spec : ℕ → ℕ → Bool
+h2_continuation_count_bounded_spec conts max_conts = leb conts max_conts
 
 
 

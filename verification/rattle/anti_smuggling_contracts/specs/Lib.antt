@@ -42,3 +42,42 @@ abbrev pub chunked_must_be_final_te_spec : Bool → Bool → Bool
 chunked_must_be_final_te_spec saw_chunked is_last =
   cond saw_chunked is_last true
 
+abbrev pub te_chunked_position_valid_spec : Bool → ℕ → ℕ → Bool
+te_chunked_position_valid_spec saw_chunked chunked_idx total_codings =
+  cond saw_chunked (eqb (suc chunked_idx) total_codings) true
+
+abbrev pub cl_duplicate_consistent_spec : Bool → ℕ → ℕ → Bool
+cl_duplicate_consistent_spec has_prev prev_cl new_cl =
+  cond has_prev (eqb prev_cl new_cl) true
+
+abbrev pub h1_host_header_mandatory_spec : ℕ → ℕ → Bool
+h1_host_header_mandatory_spec minor host_count =
+  cond (eqb minor 1) (eqb host_count 1) (leb host_count 1)
+
+abbrev pub h1_obs_fold_rejected_spec : ℕ → Bool
+h1_obs_fold_rejected_spec first_byte = not (eqb first_byte 32 || eqb first_byte 9)
+
+abbrev pub h1_bare_cr_lf_rejected_spec : ℕ → ℕ → Bool
+h1_bare_cr_lf_rejected_spec cur next =
+  cond (eqb cur 13) (eqb next 10) (not (eqb cur 10))
+
+abbrev pub h2_pseudo_header_order_valid_spec : Bool → Bool → Bool
+h2_pseudo_header_order_valid_spec saw_regular is_pseudo =
+  not (saw_regular && is_pseudo)
+
+abbrev pub h2_connection_header_forbidden_spec : Bool → Bool
+h2_connection_header_forbidden_spec is_conn_specific = not is_conn_specific
+
+abbrev pub h1_te_header_allowed_spec : ℕ → Bool → Bool → Bool
+h1_te_header_allowed_spec minor has_te has_cl =
+  not (eqb minor 0 && has_te) && not (has_te && has_cl)
+
+abbrev pub h1_authority_matches_host_spec : Bool → Bool → Bool
+h1_authority_matches_host_spec has_authority eq_host =
+  cond has_authority eq_host true
+
+abbrev pub request_smuggling_guard_all_spec : ℕ → Bool → Bool → ℕ → Bool
+request_smuggling_guard_all_spec minor has_te has_cl host_count =
+  h1_te_header_allowed_spec minor has_te has_cl && h1_host_header_mandatory_spec minor host_count
+
+

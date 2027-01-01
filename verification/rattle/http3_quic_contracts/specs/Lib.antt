@@ -119,4 +119,31 @@ abbrev pub masque_ip_reconcile_cap_spec : ℕ → ℕ → ℕ → Bool
 masque_ip_reconcile_cap_spec assigned pending max_entries =
   leb assigned max_entries && leb pending max_entries
 
+abbrev pub h3_setting_id_forbidden_h2_spec : ℕ → Bool
+h3_setting_id_forbidden_h2_spec id =
+  eqb id 2 || eqb id 3 || eqb id 4 || eqb id 5
+
+abbrev pub h3_setting_qpack_cap_valid_spec : ℕ → ℕ → Bool
+h3_setting_qpack_cap_valid_spec cap max_cap = leb cap max_cap
+
+abbrev pub h3_setting_blocked_streams_valid_spec : ℕ → ℕ → Bool
+h3_setting_blocked_streams_valid_spec blocked max_blocked = leb blocked max_blocked
+
+abbrev pub h3_setting_enable_connect_valid_spec : ℕ → Bool
+h3_setting_enable_connect_valid_spec val = eqb val 0 || eqb val 1
+
+abbrev pub h3_request_frame_allowed_spec : ℕ → Bool
+h3_request_frame_allowed_spec ftype =
+  eqb ftype 0 || eqb ftype 1 || h3_is_grease_frame_type_spec ftype
+
+abbrev pub h3_control_only_frame_spec : ℕ → Bool
+h3_control_only_frame_spec ftype =
+  eqb ftype 3 || eqb ftype 4 || eqb ftype 7 || eqb ftype 13
+
+abbrev pub h3_req_fsm_state_valid_spec : ℕ → Bool
+h3_req_fsm_state_valid_spec st = leb st 3
+
+abbrev pub h3_settings_count_bounded_spec : ℕ → ℕ → Bool
+h3_settings_count_bounded_spec cnt max_cnt = leb cnt max_cnt
+
 

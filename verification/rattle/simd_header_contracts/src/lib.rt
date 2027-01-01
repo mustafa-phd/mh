@@ -1105,3 +1105,201 @@ pub fn simd_form_unquoted_run_scan(
     }
     Some((items, total_payload, pos))
 }
+
+/// Wave 124-F3: SWAR 8-byte batched + scalar tail HTTP header-block indexer (`marbhttp-header/src/simd.rs`,
+/// `marbhttp-header/src/lazy.rs`).
+#[total]
+pub fn simd_swar8_header_block_index_loop(buf: &[u8], max_headers: usize) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 65536 ∧ max_headers ≤ 256 }
+    ensures { match result { Some((headers, consumed)) ⇒ specs.simd_header_block_cap_spec(headers, max_headers) ∧ consumed ≤ buf.len(), None ⇒ true } }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut headers: usize = 0;
+    while pos < n {
+        if pos + 1 < n && buf[pos] == b'\r' && buf[pos + 1] == b'\n' { return Some((headers, pos + 2)); }
+        if buf[pos] == b' ' || buf[pos] == b'\t' { return None; }
+        let ns = pos;
+        'name_w: while pos + 8 <= n {
+            let b0 = buf[pos]; let b1 = buf[pos + 1]; let b2 = buf[pos + 2]; let b3 = buf[pos + 3];
+            let b4 = buf[pos + 4]; let b5 = buf[pos + 5]; let b6 = buf[pos + 6]; let b7 = buf[pos + 7];
+            if b0 == b':' || b1 == b':' || b2 == b':' || b3 == b':' || b4 == b':' || b5 == b':' || b6 == b':' || b7 == b':' { break; }
+            if b0 <= 0x20 || b1 <= 0x20 || b2 <= 0x20 || b3 <= 0x20 || b4 <= 0x20 || b5 <= 0x20 || b6 <= 0x20 || b7 <= 0x20 { return None; }
+            if b0 >= 0x7F || b1 >= 0x7F || b2 >= 0x7F || b3 >= 0x7F || b4 >= 0x7F || b5 >= 0x7F || b6 >= 0x7F || b7 >= 0x7F { return None; }
+            pos += 8;
+        }
+        'name_s: while pos < n && buf[pos] != b':' {
+            let b = buf[pos];
+            if b <= 0x20 || b >= 0x7F { return None; }
+            pos += 1;
+        }
+        if pos == ns || pos >= n || buf[pos] != b':' { return None; }
+        pos += 1;
+        'val_w: while pos + 8 <= n {
+            let b0 = buf[pos]; let b1 = buf[pos + 1]; let b2 = buf[pos + 2]; let b3 = buf[pos + 3];
+            let b4 = buf[pos + 4]; let b5 = buf[pos + 5]; let b6 = buf[pos + 6]; let b7 = buf[pos + 7];
+            if b0 < 0x20 || b1 < 0x20 || b2 < 0x20 || b3 < 0x20 || b4 < 0x20 || b5 < 0x20 || b6 < 0x20 || b7 < 0x20 { break; }
+            if b0 == 0x7F || b1 == 0x7F || b2 == 0x7F || b3 == 0x7F || b4 == 0x7F || b5 == 0x7F || b6 == 0x7F || b7 == 0x7F { return None; }
+            pos += 8;
+        }
+        'val_s: while pos < n && buf[pos] != b'\r' {
+            let b = buf[pos];
+            if b == 0 || b == b'\n' || (b < 0x20 && b != b'\t') || b == 0x7F { return None; }
+            pos += 1;
+        }
+        if pos + 1 >= n || buf[pos] != b'\r' || buf[pos + 1] != b'\n' { return None; }
+        pos += 2;
+        if headers >= max_headers { return None; }
+        headers += 1;
+    }
+    None
+}
+
+/// Wave 124-F3: SWAR 8-byte batched + scalar tail header-name tchar validator & ASCII case-fold counter
+/// (`marbhttp-header/src/simd.rs`, `marbhttp-header/src/scalar.rs`).
+#[total]
+pub fn simd_swar8_tchar_and_lowercase_scan_loop(buf: &[u8]) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 16384 }
+    ensures { match result { Some((len, folded)) ⇒ len ≡ buf.len() ∧ folded ≤ len, None ⇒ true } }
+{
+    let n = buf.len();
+    if n == 0 { return None; }
+    let mut pos: usize = 0;
+    let mut folded: usize = 0;
+    'wide: while pos + 8 <= n {
+        let mut lane: usize = 0;
+        'unroll: while lane < 8 {
+            let b = buf[pos + lane];
+            let is_lo = b >= b'a' && b <= b'z';
+            let is_hi = b >= b'A' && b <= b'Z';
+            let is_dg = b >= b'0' && b <= b'9';
+            let is_sy = b == b'-' || b == b'_' || b == b'.' || b == b'!' || b == b'#' || b == b'$'
+                || b == b'%' || b == b'&' || b == b'\'' || b == b'*' || b == b'+' || b == b'^'
+                || b == b'`' || b == b'|' || b == b'~';
+            if !(is_lo || is_hi || is_dg || is_sy) { return None; }
+            if is_hi { folded += 1; }
+            lane += 1;
+        }
+        pos += 8;
+    }
+    'tail: while pos < n {
+        let b = buf[pos];
+        let is_lo = b >= b'a' && b <= b'z';
+        let is_hi = b >= b'A' && b <= b'Z';
+        let is_dg = b >= b'0' && b <= b'9';
+        let is_sy = b == b'-' || b == b'_' || b == b'.' || b == b'!' || b == b'#' || b == b'$'
+            || b == b'%' || b == b'&' || b == b'\'' || b == b'*' || b == b'+' || b == b'^'
+            || b == b'`' || b == b'|' || b == b'~';
+        if !(is_lo || is_hi || is_dg || is_sy) { return None; }
+        if is_hi { folded += 1; }
+        pos += 1;
+    }
+    Some((pos, folded))
+}
+
+/// Wave 124-F3: SWAR 8-byte batched + scalar tail field-value VCHAR/OWS audit & trim span
+/// (`marbhttp-header/src/simd.rs`, `marbhttp-header/src/span.rs`).
+#[total]
+pub fn simd_swar8_field_value_vchar_audit_loop(buf: &[u8]) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 65536 }
+    ensures { match result { Some((start, end)) ⇒ specs.simd_trim_span_valid_spec(start, end, buf.len()), None ⇒ true } }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut first_v: usize = n;
+    let mut last_v: usize = 0;
+    'wide: while pos + 8 <= n {
+        let mut lane: usize = 0;
+        'lane: while lane < 8 {
+            let idx = pos + lane;
+            let b = buf[idx];
+            if b == b' ' || b == b'\t' {
+                lane += 1;
+                continue;
+            }
+            if b < 0x21 || b == 0x7F { return None; }
+            if first_v == n { first_v = idx; }
+            last_v = idx + 1;
+            lane += 1;
+        }
+        pos += 8;
+    }
+    'tail: while pos < n {
+        let b = buf[pos];
+        if b != b' ' && b != b'\t' {
+            if b < 0x21 || b == 0x7F { return None; }
+            if first_v == n { first_v = pos; }
+            last_v = pos + 1;
+        }
+        pos += 1;
+    }
+    if first_v == n { Some((0, 0)) } else { Some((first_v, last_v)) }
+}
+
+/// Wave 124-F3: SWAR 8-byte batched + scalar tail CRLF line framer & empty-line detector
+/// (`marbhttp-header/src/simd.rs`).
+#[total]
+pub fn simd_swar8_crlf_line_framer_loop(buf: &[u8], max_lines: usize) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 65536 ∧ max_lines ≤ 512 }
+    ensures { match result { Some((lines, consumed)) ⇒ specs.simd_line_count_cap_spec(lines, max_lines) ∧ consumed ≤ buf.len(), None ⇒ true } }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut lines: usize = 0;
+    while pos < n {
+        if pos + 1 < n && buf[pos] == b'\r' && buf[pos + 1] == b'\n' { return Some((lines, pos + 2)); }
+        let ls = pos;
+        'w8: while pos + 8 <= n {
+            let b0 = buf[pos]; let b1 = buf[pos + 1]; let b2 = buf[pos + 2]; let b3 = buf[pos + 3];
+            let b4 = buf[pos + 4]; let b5 = buf[pos + 5]; let b6 = buf[pos + 6]; let b7 = buf[pos + 7];
+            if b0 == 0 || b1 == 0 || b2 == 0 || b3 == 0 || b4 == 0 || b5 == 0 || b6 == 0 || b7 == 0 { return None; }
+            if b0 == b'\r' || b1 == b'\r' || b2 == b'\r' || b3 == b'\r' || b4 == b'\r' || b5 == b'\r' || b6 == b'\r' || b7 == b'\r' { break; }
+            if b0 == b'\n' || b1 == b'\n' || b2 == b'\n' || b3 == b'\n' || b4 == b'\n' || b5 == b'\n' || b6 == b'\n' || b7 == b'\n' { return None; }
+            pos += 8;
+        }
+        'sc: while pos < n && buf[pos] != b'\r' {
+            let b = buf[pos];
+            if b == 0 || b == b'\n' { return None; }
+            pos += 1;
+        }
+        if pos == ls || pos + 1 >= n || buf[pos] != b'\r' || buf[pos + 1] != b'\n' { return None; }
+        pos += 2;
+        if lines >= max_lines { return None; }
+        lines += 1;
+    }
+    None
+}
+
+/// Wave 124-F3: SWAR 8-byte batched + scalar tail URI unreserved-byte & escape counter
+/// (`marbhttp-header/src/simd.rs`, `marbhttp-header-secure/src/uri.rs`).
+#[total]
+pub fn simd_swar8_uri_unreserved_and_escape_loop(buf: &[u8]) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 32768 }
+    ensures { match result { Some((unreserved, need_escape)) ⇒ unreserved + need_escape ≡ buf.len(), None ⇒ true } }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut unreserved: usize = 0;
+    let mut need_escape: usize = 0;
+    'wide: while pos + 8 <= n {
+        let mut lane: usize = 0;
+        'unroll: while lane < 8 {
+            let b = buf[pos + lane];
+            if b == 0 || b == 0x7F { return None; }
+            let unres = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9')
+                || b == b'-' || b == b'.' || b == b'_' || b == b'~';
+            if unres { unreserved += 1; } else { need_escape += 1; }
+            lane += 1;
+        }
+        pos += 8;
+    }
+    'tail: while pos < n {
+        let b = buf[pos];
+        if b == 0 || b == 0x7F { return None; }
+        let unres = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9')
+            || b == b'-' || b == b'.' || b == b'_' || b == b'~';
+        if unres { unreserved += 1; } else { need_escape += 1; }
+        pos += 1;
+    }
+    Some((unreserved, need_escape))
+}

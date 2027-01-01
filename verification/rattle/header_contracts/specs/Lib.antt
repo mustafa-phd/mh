@@ -45,3 +45,43 @@ all_field_val_bytes_spec [] = true
 all_field_val_bytes_spec (b ∷ rest) =
   cond (is_field_vchar_or_ows_spec b) (all_field_val_bytes_spec rest) false
 
+abbrev pub is_tchar_byte_spec : ℕ → Bool
+is_tchar_byte_spec b =
+  (leb 48 b && leb b 57)
+    || (leb 65 b && leb b 90)
+    || (leb 97 b && leb b 122)
+    || eqb b 33 || eqb b 35 || eqb b 36 || eqb b 37 || eqb b 38
+    || eqb b 39 || eqb b 42 || eqb b 43 || eqb b 45 || eqb b 46
+    || eqb b 94 || eqb b 95 || eqb b 96 || eqb b 124 || eqb b 126
+
+abbrev pub is_http_ows_spec : ℕ → Bool
+is_http_ows_spec b = eqb b 32 || eqb b 9
+
+abbrev pub is_field_vchar_spec : ℕ → Bool
+is_field_vchar_spec b = (leb 33 b && leb b 126) || leb 128 b
+
+abbrev pub is_status_digit_spec : ℕ → Bool
+is_status_digit_spec b = leb 48 b && leb b 57
+
+abbrev pub http1_status_code_valid_spec : ℕ → Bool
+http1_status_code_valid_spec code = leb 100 code && leb code 599
+
+abbrev pub header_name_len_valid_spec : ℕ → ℕ → Bool
+header_name_len_valid_spec len max_len = leb 1 len && leb len max_len
+
+abbrev pub header_value_trim_bounds_spec : ℕ → ℕ → ℕ → Bool
+header_value_trim_bounds_spec trim_start trim_end buf_len =
+  leb trim_start trim_end && leb trim_end buf_len
+
+abbrev pub request_target_origin_form_spec : ℕ → Bool
+request_target_origin_form_spec first_byte = eqb first_byte 47
+
+abbrev pub header_line_crlf_step_spec : ℕ → ℕ → Option ℕ
+header_line_crlf_step_spec cr_pos buf_len =
+  cond (ltb (suc cr_pos) buf_len) (Some (suc (suc cr_pos))) None
+
+abbrev pub header_section_complete_spec : ℕ → ℕ → ℕ → Bool
+header_section_complete_spec consumed headers max_headers =
+  leb 2 consumed && leb headers max_headers
+
+

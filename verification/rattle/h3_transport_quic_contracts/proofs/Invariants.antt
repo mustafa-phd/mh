@@ -2,6 +2,11 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.h3_transport_quic_contracts.crate.given use
+    quic_transport_params_decode_loop-given,
+    quic_ack_ranges_monotonic_scan_loop-given,
+    quic_stream_frame_reassembly_fsm_loop-given,
+    quic_flow_control_credit_trace_loop-given,
+    quic_loss_detection_rtt_and_cwnd_loop-given,
     quic_version_info_decode_walk-given,
     quic_select_compatible_version_walk-given,
     quic_validate_server_version_downgrade_walk-given,
@@ -372,4 +377,60 @@ quic_validate_server_version_downgrade_walk = record {
     (now.ns ≡ length now.server_other.now)
     × (now.sj ≤ now.ns);
   loop-sj-measure = λ now. length now.server_other - now.sj;
+}
+
+abbrev pub quic_transport_params_decode_loop {𝓁} : quic_transport_params_decode_loop-given {𝓁, _}
+quic_transport_params_decode_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.cnt ≤ now.max_params)
+    × (1200 ≤ now.max_udp)
+    × (now.max_udp ≤ 65527)
+    × (now.ack_exp ≤ 20);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-k0 = λ now.
+    (1 ≤ now.k0)
+    × (now.k0 ≤ now.l0);
+  loop-k0-measure = λ now. now.l0 - now.k0;
+  loop-k1 = λ now.
+    (1 ≤ now.k1)
+    × (now.k1 ≤ now.l1);
+  loop-k1-measure = λ now. now.l1 - now.k1;
+  loop-di = λ now.
+    (now.di ≤ now.cnt);
+  loop-di-measure = λ now. now.cnt - now.di;
+  loop-kv = λ now.
+    (1 ≤ now.kv)
+    × (now.kv ≤ now.vl);
+  loop-kv-measure = λ now. now.vl - now.kv;
+}
+
+abbrev pub quic_ack_ranges_monotonic_scan_loop {𝓁} : quic_ack_ranges_monotonic_scan_loop-given {𝓁, _}
+quic_ack_ranges_monotonic_scan_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.gaps.now)
+    × (now.n ≡ length now.ranges.now)
+    × (now.i ≤ now.n)
+    × (now.smallest ≤ now.largest_acked)
+    × (1 ≤ now.total_acked);
+  loop-i-measure = λ now. length now.gaps - now.i;
+}
+
+abbrev pub quic_stream_frame_reassembly_fsm_loop {𝓁} : quic_stream_frame_reassembly_fsm_loop-given {𝓁, _}
+quic_stream_frame_reassembly_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.high_water ≤ now.max_stream_data) × (now.fin_seen ≤ 1);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub quic_flow_control_credit_trace_loop {𝓁} : quic_flow_control_credit_trace_loop-given {𝓁, _}
+quic_flow_control_credit_trace_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.sent ≤ now.limit) × (now.limit ≤ 134217728);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub quic_loss_detection_rtt_and_cwnd_loop {𝓁} : quic_loss_detection_rtt_and_cwnd_loop-given {𝓁, _}
+quic_loss_detection_rtt_and_cwnd_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.min_win ≤ now.cwnd) × (now.in_flight ≤ 134217728);
+  loop-pos-measure = λ now. length now.buf - now.pos;
 }

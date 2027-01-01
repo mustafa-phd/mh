@@ -1,7 +1,12 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.anti_smuggling_contracts.crate.given use scan_header_value_no_crlf_nul-given
+from Rattle.anti_smuggling_contracts.crate.given use
+    scan_header_value_no_crlf_nul-given,
+    h1_smuggling_header_block_audit_loop-given,
+    h1_transfer_encoding_chain_validate_loop-given,
+    h1_content_length_list_reconcile_loop-given,
+    h2_pseudo_and_forbidden_headers_audit_loop-given
 from Rattle.anti_smuggling_contracts.specs use scan_crlf_nul_go, scan_crlf_nul_spec
 from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
 from native.List use get_elem?
@@ -16,4 +21,52 @@ scan_header_value_no_crlf_nul = record {
         × (get_elem? now.buf.now j ≢ Some 10)
         × (get_elem? now.buf.now j ≢ Some 13));
   loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub h1_smuggling_header_block_audit_loop {𝓁} : h1_smuggling_header_block_audit_loop-given {𝓁, _}
+h1_smuggling_header_block_audit_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.headers ≤ now.max_headers) × (now.host_count ≤ 1);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  name = λ now. (now.n ≡ length now.buf.now) × (now.name_start ≤ now.pos) × (now.pos ≤ now.n);
+  name-measure = λ now. length now.buf - now.pos;
+  ows = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  ows-measure = λ now. length now.buf - now.pos;
+  val = λ now. (now.n ≡ length now.buf.now) × (now.val_start ≤ now.pos) × (now.pos ≤ now.n);
+  val-measure = λ now. length now.buf - now.pos;
+  cl = λ now. (now.val_end ≤ now.n) × (now.k ≤ now.val_end) × (now.cl_digits ≤ 12);
+  cl-measure = λ now. now.val_end - now.k;
+}
+
+abbrev pub h1_transfer_encoding_chain_validate_loop {𝓁} : h1_transfer_encoding_chain_validate_loop-given {𝓁, _}
+h1_transfer_encoding_chain_validate_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.codings ≤ now.max_codings) × (now.saw_chunked ≤ 1);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  ws = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  ws-measure = λ now. length now.buf - now.pos;
+  tok = λ now. (now.n ≡ length now.buf.now) × (now.start ≤ now.pos) × (now.pos ≤ now.n);
+  tok-measure = λ now. length now.buf - now.pos;
+  tws = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  tws-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub h1_content_length_list_reconcile_loop {𝓁} : h1_content_length_list_reconcile_loop-given {𝓁, _}
+h1_content_length_list_reconcile_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.expected ≤ now.max_body);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  ws = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  ws-measure = λ now. length now.buf - now.pos;
+  dig = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.digits ≤ 10) × (now.val ≤ now.max_body);
+  dig-measure = λ now. length now.buf - now.pos;
+  tws = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  tws-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub h2_pseudo_and_forbidden_headers_audit_loop {𝓁} : h2_pseudo_and_forbidden_headers_audit_loop-given {𝓁, _}
+h2_pseudo_and_forbidden_headers_audit_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  hname = λ now. (now.n ≡ length now.buf.now) × (now.name_start ≤ now.pos) × (now.pos ≤ now.n);
+  hname-measure = λ now. length now.buf - now.pos;
+  hval = λ now. (now.n ≡ length now.buf.now) × (now.val_start ≤ now.pos) × (now.pos ≤ now.n);
+  hval-measure = λ now. length now.buf - now.pos;
 }

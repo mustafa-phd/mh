@@ -1,7 +1,12 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.header_contracts.crate.given use scan_path_end_scalar-given
+from Rattle.header_contracts.crate.given use
+    scan_path_end_scalar-given,
+    h1_request_head_full_parse_loop-given,
+    h1_response_head_full_parse_loop-given,
+    header_field_value_trim_and_validate_loop-given,
+    header_token_list_strict_split_loop-given
 from Rattle.header_contracts.specs use scan_path_end_go, scan_path_end_spec
 from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
 from native.List use get_elem?
@@ -15,4 +20,50 @@ scan_path_end_scalar = record {
     × ((j : ℕ) → now.start ≤ j → j < now.i →
         (b : ℕ) → get_elem? now.buf.now j ≡ Some b → (33 ≤ b) × (b < 127));
   loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub h1_request_head_full_parse_loop {𝓁} : h1_request_head_full_parse_loop-given {𝓁, _}
+h1_request_head_full_parse_loop = record {
+  method = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  method-measure = λ now. length now.buf - now.pos;
+  target = λ now. (now.n ≡ length now.buf.now) × (now.target_start ≤ now.pos) × (now.pos ≤ now.n);
+  target-measure = λ now. length now.buf - now.pos;
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.headers ≤ now.max_headers);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  hname = λ now. (now.n ≡ length now.buf.now) × (now.name_start ≤ now.pos) × (now.pos ≤ now.n);
+  hname-measure = λ now. length now.buf - now.pos;
+  hows = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  hows-measure = λ now. length now.buf - now.pos;
+  hval = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  hval-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub h1_response_head_full_parse_loop {𝓁} : h1_response_head_full_parse_loop-given {𝓁, _}
+h1_response_head_full_parse_loop = record {
+  reason = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  reason-measure = λ now. length now.buf - now.pos;
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.headers ≤ now.max_headers);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  rname = λ now. (now.n ≡ length now.buf.now) × (now.name_start ≤ now.pos) × (now.pos ≤ now.n);
+  rname-measure = λ now. length now.buf - now.pos;
+  rval = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  rval-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub header_field_value_trim_and_validate_loop {𝓁} : header_field_value_trim_and_validate_loop-given {𝓁, _}
+header_field_value_trim_and_validate_loop = record {
+  loop-i = λ now. (now.n ≡ length now.buf.now) × (now.i ≤ now.n) × (now.last_non_ows ≤ now.n);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub header_token_list_strict_split_loop {𝓁} : header_token_list_strict_split_loop-given {𝓁, _}
+header_token_list_strict_split_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.tokens ≤ now.max_tokens) × (now.total_len ≤ now.n);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  skip = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  skip-measure = λ now. length now.buf - now.pos;
+  tok = λ now. (now.n ≡ length now.buf.now) × (now.start ≤ now.pos) × (now.pos ≤ now.n);
+  tok-measure = λ now. length now.buf - now.pos;
+  tws = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  tws-measure = λ now. length now.buf - now.pos;
 }

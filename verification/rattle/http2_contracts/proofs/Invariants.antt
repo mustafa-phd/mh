@@ -2,6 +2,13 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.http2_contracts.crate.given use
+    h2_headers_continuation_reassembly_loop-given,
+    h2_settings_frame_batch_validate_loop-given,
+    h2_stream_rst_goaway_lifecycle_loop-given,
+    h2_stream_priority_and_weight_fsm_loop-given,
+    h2_data_padding_and_end_stream_fsm_loop-given,
+    h2_push_promise_and_reserved_state_loop-given,
+    h2_h2c_upgrade_and_preface_fsm_loop-given,
     h2_window_update_sequence_verify_loop-given,
     h2_settings_window_overflow_guard_loop-given,
     h2_data_window_deduct_trace_loop-given,
@@ -195,4 +202,61 @@ h2_window_update_sequence_verify_loop = record {
     × (now.conn_win ≤ 2147483647)
     × (now.stream_win ≤ 2147483647);
   loop-i-measure = λ now. length now.stream_ids - now.i;
+}
+
+abbrev pub h2_headers_continuation_reassembly_loop {𝓁} : h2_headers_continuation_reassembly_loop-given {𝓁, _}
+h2_headers_continuation_reassembly_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.conts ≤ now.max_conts)
+    × (now.total_frag ≤ now.max_header_block);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub h2_settings_frame_batch_validate_loop {𝓁} : h2_settings_frame_batch_validate_loop-given {𝓁, _}
+h2_settings_frame_batch_validate_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.payload.now)
+    × (now.pos ≤ now.n)
+    × (now.iws ≤ 2147483647)
+    × (16384 ≤ now.max_frame)
+    × (now.max_frame ≤ 16777215);
+  loop-pos-measure = λ now. length now.payload - now.pos;
+}
+
+abbrev pub h2_stream_rst_goaway_lifecycle_loop {𝓁} : h2_stream_rst_goaway_lifecycle_loop-given {𝓁, _}
+h2_stream_rst_goaway_lifecycle_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.events.now)
+    × (now.n ≡ length now.sids.now)
+    × (now.i ≤ now.n)
+    × (now.active ≤ now.max_concurrent)
+    × (now.last_sid ≤ 2147483647)
+    × (now.resets ≤ now.max_resets);
+  loop-i-measure = λ now. length now.events - now.i;
+}
+
+abbrev pub h2_stream_priority_and_weight_fsm_loop {𝓁} : h2_stream_priority_and_weight_fsm_loop-given {𝓁, _}
+h2_stream_priority_and_weight_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.updates ≤ now.max_updates) × (now.highest_urg ≤ 7);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub h2_data_padding_and_end_stream_fsm_loop {𝓁} : h2_data_padding_and_end_stream_fsm_loop-given {𝓁, _}
+h2_data_padding_and_end_stream_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.data_bytes ≤ now.n) × (now.rem_win ≤ now.init_win) × (now.closed ≤ 1);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub h2_push_promise_and_reserved_state_loop {𝓁} : h2_push_promise_and_reserved_state_loop-given {𝓁, _}
+h2_push_promise_and_reserved_state_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.promised ≤ 512) × (now.last_even ≤ 2147483647);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub h2_h2c_upgrade_and_preface_fsm_loop {𝓁} : h2_h2c_upgrade_and_preface_fsm_loop-given {𝓁, _}
+h2_h2c_upgrade_and_preface_fsm_loop = record {
+  loop-pos = λ now. (now.end ≤ now.n) × (now.pos ≤ now.end) × (now.settings_count ≤ 64) × (now.max_frame ≤ 16777215);
+  loop-pos-measure = λ now. now.end - now.pos;
 }

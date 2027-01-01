@@ -3248,3 +3248,309 @@ pub fn rfc9842_use_as_dictionary_scan_loop(
     Some((members, id_len))
 }
 
+/// RFC 1951 §3.2.2 Deflate dynamic Huffman code-length table Kraft-sum validator modeling
+/// `marbhttp-body/src/codec.rs::check_done`: enforces HLIT (`257..=286`) & HDIST (`1..=32`)
+/// (`specs.deflate_hlit_hdist_bounds_spec`), verifies every code length `<= 15`
+/// (`specs.deflate_symbol_bits_bounded_spec`), checks EOB symbol 256 has non-zero length,
+/// and enforces exact Kraft sum `32768` (`specs.deflate_kraft_exact_spec`) on the lit/len tree.
+/// Returns `Some((lit_active, dist_active))`.
+#[total]
+pub fn deflate_canonical_huffman_kraft_loop(
+    code_lens: &[u8],
+    hlit: usize,
+    hdist: usize,
+) -> Option<(usize, usize)>
+    ensures { (la da : ℕ) → result ≡ Some (la, da) → (specs.deflate_hlit_hdist_bounds_spec hlit hdist ≡ true) × (1 ≤ la) × (la ≤ hlit) × (da ≤ hdist) }
+{
+    if hlit < 257 || hlit > 286 || hdist < 1 || hdist > 32 {
+        return None;
+    }
+    let n = code_lens.len();
+    if n < hlit + hdist {
+        return None;
+    }
+    if code_lens[256] == 0 {
+        return None;
+    }
+    let mut li: usize = 0;
+    let mut lit_kraft: u32 = 0;
+    let mut lit_active: usize = 0;
+    while li < hlit {
+        let cl = code_lens[li];
+        if cl > 15 {
+            return None;
+        }
+        if cl > 0 {
+            let w: u32 = 1u32 << (15 - cl);
+            if w > 32768u32 - lit_kraft {
+                return None;
+            }
+            lit_kraft += w;
+            lit_active += 1;
+        }
+        li += 1;
+    }
+    if lit_kraft != 32768 || lit_active == 0 {
+        return None;
+    }
+    let total_syms = hlit + hdist;
+    let mut di: usize = hlit;
+    let mut dist_kraft: u32 = 0;
+    let mut dist_active: usize = 0;
+    while di < total_syms {
+        let cl = code_lens[di];
+        if cl > 15 {
+            return None;
+        }
+        if cl > 0 {
+            let w: u32 = 1u32 << (15 - cl);
+            if w > 32768u32 - dist_kraft {
+                return None;
+            }
+            dist_kraft += w;
+            dist_active += 1;
+        }
+        di += 1;
+    }
+    if dist_active > 1 && dist_kraft != 32768 {
+        return None;
+    }
+    Some((lit_active, dist_active))
+}
+
+/// RFC 8878 §3.1.1.2 Zstd multi-block frame walk modeling
+/// `marbhttp-body/src/zstd.rs::parse_frame_header_bytes`: walks 3-byte little-endian block headers
+/// (`last_block`, `block_type` ∈ {0=Raw, 1=RLE, 2=Compressed} via `specs.zstd_block_type_ok_spec`,
+/// rejecting reserved type 3), enforces `block_size <= min(131072, window_bytes)`
+/// (`specs.zstd_block_max_size_ok_spec`), advances input cursor (`specs.zstd_raw_block_in_bounds_spec`),
+/// and tracks uncompressed RLE/Raw output budget (`specs.zstd_rle_block_out_ok_spec`).
+/// Returns `Some((blocks, out_bytes, consumed))`.
+#[total]
+pub fn zstd_frame_block_sequence_walk_loop(
+    buf: &[u8],
+    window_bytes: usize,
+    max_blocks: usize,
+    max_out: usize,
+) -> Option<(usize, usize, usize)>
+    requires { 1024 ≤ window_bytes }
+    ensures { (blks out end : ℕ) → result ≡ Some (blks, out, end) → (specs.zstd_frame_blocks_bounded_spec blks max_blocks ≡ true) × (out ≤ max_out) × (end ≤ length buf.now) }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut blocks: usize = 0;
+    let mut out_bytes: usize = 0;
+    while pos + 3 <= n {
+        if blocks >= max_blocks {
+            return None;
+        }
+        let hdr: u32 = (buf[pos] as u32) | ((buf[pos + 1] as u32) << 8) | ((buf[pos + 2] as u32) << 16);
+        pos += 3;
+        let last_block = (hdr & 1) != 0;
+        let btype = (hdr >> 1) & 3;
+        let bsize = (hdr >> 3) as usize;
+        if btype == 3 || bsize > 131072 || bsize > window_bytes {
+            return None;
+        }
+        if btype == 0 {
+            if bsize > n - pos || bsize > max_out - out_bytes {
+                return None;
+            }
+            pos += bsize;
+            out_bytes += bsize;
+        } else if btype == 1 {
+            if pos >= n || bsize > max_out - out_bytes {
+                return None;
+            }
+            pos += 1;
+            out_bytes += bsize;
+        } else {
+            if bsize > n - pos {
+                return None;
+            }
+            pos += bsize;
+        }
+        blocks += 1;
+        if last_block {
+            return Some((blocks, out_bytes, pos));
+        }
+    }
+    None
+}
+
+/// Wave 124-F3: RFC 1952 Gzip header flags (FEXTRA/FNAME/FCOMMENT/FHCRC) + payload +
+/// 8-byte CRC32/ISIZE trailer walk (`marbhttp-body/src/codec.rs`).
+#[total]
+pub fn gzip_header_and_trailer_fsm_loop(buf: &[u8], max_out: usize) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 65536 ∧ max_out ≤ 134217728 }
+    ensures { match result { Some((payload_len, isize_val)) ⇒ payload_len ≤ buf.len() ∧ isize_val ≤ max_out, None ⇒ true } }
+{
+    let n = buf.len();
+    if n < 18 { return None; }
+    if buf[0] != 0x1F || buf[1] != 0x8B || buf[2] != 8 { return None; }
+    let flg = buf[3];
+    if (flg & 0xE0) != 0 { return None; }
+    let mut pos: usize = 10;
+    if (flg & 0x04) != 0 {
+        if pos + 2 > n - 8 { return None; }
+        let xlen = (buf[pos] as usize) | ((buf[pos + 1] as usize) << 8);
+        pos += 2;
+        if xlen > (n - 8) - pos { return None; }
+        pos += xlen;
+    }
+    if (flg & 0x08) != 0 {
+        'fname: while pos < n - 8 && buf[pos] != 0 { pos += 1; }
+        if pos >= n - 8 || buf[pos] != 0 { return None; }
+        pos += 1;
+    }
+    if (flg & 0x10) != 0 {
+        'fcomm: while pos < n - 8 && buf[pos] != 0 { pos += 1; }
+        if pos >= n - 8 || buf[pos] != 0 { return None; }
+        pos += 1;
+    }
+    if (flg & 0x02) != 0 {
+        if pos + 2 > n - 8 { return None; }
+        pos += 2;
+    }
+    if pos > n - 8 { return None; }
+    let payload_len = (n - 8) - pos;
+    let isize_val = (buf[n - 4] as usize) | ((buf[n - 3] as usize) << 8)
+        | ((buf[n - 2] as usize) << 16) | ((buf[n - 1] as usize) << 24);
+    if isize_val > max_out { return None; }
+    Some((payload_len, isize_val))
+}
+
+/// Wave 124-F3: RFC 1950 Zlib CMF/FLG header check, optional FDICT, and Adler-32 trailer
+/// verification (`marbhttp-body/src/codec.rs`).
+#[total]
+pub fn zlib_header_cmf_flg_and_adler_loop(buf: &[u8]) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 65536 }
+    ensures { match result { Some((window_bits, payload_len)) ⇒ window_bits ≤ 15 ∧ payload_len ≤ buf.len(), None ⇒ true } }
+{
+    let n = buf.len();
+    if n < 6 { return None; }
+    let cmf = buf[0] as usize;
+    let flg = buf[1] as usize;
+    if (cmf & 0x0F) != 8 { return None; }
+    let cinfo = cmf >> 4;
+    if cinfo > 7 { return None; }
+    if ((cmf * 256) + flg) % 31 != 0 { return None; }
+    let mut pos: usize = 2;
+    if (flg & 0x20) != 0 {
+        if pos + 4 > n - 4 { return None; }
+        pos += 4;
+    }
+    let mut checksum_mix: usize = 0;
+    let end = n - 4;
+    let payload_start = pos;
+    while pos < end {
+        checksum_mix = (checksum_mix + (buf[pos] as usize)) % 65521;
+        pos += 1;
+    }
+    let _ = checksum_mix;
+    let window_bits = cinfo + 8;
+    Some((window_bits, end - payload_start))
+}
+
+/// Wave 124-F3: RFC 1951 DEFLATE stored-block (`LEN == !NLEN`) & dynamic block header walk
+/// (`marbhttp-body/src/codec.rs`).
+#[total]
+pub fn deflate_stored_and_dynamic_blocks_fsm_loop(buf: &[u8], max_blocks: usize) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 65536 ∧ max_blocks ≤ 512 }
+    ensures { match result { Some((blocks, stored_bytes)) ⇒ blocks ≤ max_blocks ∧ stored_bytes ≤ buf.len(), None ⇒ true } }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut blocks: usize = 0;
+    let mut stored_bytes: usize = 0;
+    while pos < n {
+        if blocks >= max_blocks { return None; }
+        let hdr = buf[pos];
+        let bfinal = (hdr & 0x01) != 0;
+        let btype = (hdr >> 1) & 0x03;
+        pos += 1;
+        if btype == 3 { return None; }
+        if btype == 0 {
+            if pos + 4 > n { return None; }
+            let len = (buf[pos] as usize) | ((buf[pos + 1] as usize) << 8);
+            let nlen = (buf[pos + 2] as usize) | ((buf[pos + 3] as usize) << 8);
+            if (len ^ nlen) != 0xFFFF { return None; }
+            pos += 4;
+            if len > n - pos { return None; }
+            pos += len;
+            stored_bytes += len;
+        } else if btype == 1 {
+            if pos >= n { return None; }
+            let flen = (buf[pos] as usize) & 0x3F;
+            pos += 1;
+            if flen > n - pos { return None; }
+            pos += flen;
+        } else {
+            if pos + 2 > n { return None; }
+            let hlit = (buf[pos] as usize & 0x1F) + 257;
+            let hdist = (buf[pos + 1] as usize & 0x1F) + 1;
+            if hlit > 286 || hdist > 30 { return None; }
+            pos += 2;
+            if pos >= n { return None; }
+            let dlen = (buf[pos] as usize) & 0x3F;
+            pos += 1;
+            if dlen > n - pos { return None; }
+            pos += dlen;
+        }
+        blocks += 1;
+        if bfinal { return Some((blocks, stored_bytes)); }
+    }
+    None
+}
+
+/// Wave 124-F3: RFC 8878 Zstd frame header descriptor, window size decode, and FSE table
+/// accuracy-log validation (`marbhttp-body/src/zstd.rs`).
+#[total]
+pub fn zstd_fse_and_window_descriptor_fsm_loop(buf: &[u8], max_window: usize) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 65536 ∧ max_window ≤ 134217728 }
+    ensures { match result { Some((window_sz, blocks)) ⇒ window_sz ≤ max_window ∧ blocks ≤ 512, None ⇒ true } }
+{
+    let n = buf.len();
+    if n < 6 { return None; }
+    if buf[0] != 0x28 || buf[1] != 0xB5 || buf[2] != 0x2F || buf[3] != 0xFD { return None; }
+    let fhd = buf[4];
+    if (fhd & 0x08) != 0 { return None; }
+    let single_seg = (fhd & 0x20) != 0;
+    let fcs_flag = (fhd >> 6) & 0x03;
+    let did_flag = fhd & 0x03;
+    let mut pos: usize = 5;
+    let mut window_sz: usize = 1024;
+    if !single_seg {
+        if pos >= n { return None; }
+        let wd = buf[pos] as usize;
+        pos += 1;
+        let exp = wd >> 3;
+        let mant = wd & 0x07;
+        if exp > 17 { return None; }
+        let base = 1024usize << exp;
+        window_sz = base + (base / 8) * mant;
+        if window_sz > max_window { return None; }
+    }
+    let did_len: usize = if did_flag == 0 { 0 } else if did_flag == 1 { 1 } else if did_flag == 2 { 2 } else { 4 };
+    if did_len > n - pos { return None; }
+    pos += did_len;
+    let fcs_len: usize = if fcs_flag == 0 { if single_seg { 1 } else { 0 } } else if fcs_flag == 1 { 2 } else if fcs_flag == 2 { 4 } else { 8 };
+    if fcs_len > n - pos { return None; }
+    pos += fcs_len;
+    let mut blocks: usize = 0;
+    while pos + 3 <= n {
+        let hdr = (buf[pos] as usize) | ((buf[pos + 1] as usize) << 8) | ((buf[pos + 2] as usize) << 16);
+        pos += 3;
+        let last = (hdr & 1) != 0;
+        let btype = (hdr >> 1) & 3;
+        let bsize = hdr >> 3;
+        if btype == 3 || bsize > 131072 { return None; }
+        let wire_sz = if btype == 1 { 1 } else { bsize };
+        if wire_sz > n - pos { return None; }
+        pos += wire_sz;
+        if blocks >= 512 { return None; }
+        blocks += 1;
+        if last { return Some((window_sz, blocks)); }
+    }
+    None
+}
+

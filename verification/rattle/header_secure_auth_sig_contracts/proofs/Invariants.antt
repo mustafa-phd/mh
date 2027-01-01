@@ -2,6 +2,13 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.header_secure_auth_sig_contracts.crate.given use
+    rfc9421_sig_input_dict_scan_loop-given,
+    rfc9421_sig_bytes_dict_scan_loop-given,
+    rfc9421_sig_base_lines_build_loop-given,
+    rfc9421_sig_params_timestamp_and_alg_fsm_loop-given,
+    auth_bearer_and_basic_scheme_fsm_loop-given,
+    w3c_traceparent_and_tracestate_fsm_loop-given,
+    w3c_baggage_list_members_fsm_loop-given,
     clear_site_data_header_scan_loop-given,
     permissions_policy_sfv_dict_scan_loop-given,
     coop_coep_corp_sfv_item_scan_loop-given,
@@ -761,4 +768,143 @@ sec_fetch_metadata_batch_eval_loop = record {
     × (now.i ≤ now.n)
     × (now.allowed + now.rejected ≡ now.i);
   loop-i-measure = λ now. length now.sites - now.i;
+}
+
+abbrev pub rfc9421_sig_input_dict_scan_loop {𝓁} : rfc9421_sig_input_dict_scan_loop-given {𝓁, _}
+rfc9421_sig_input_dict_scan_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.members ≤ now.max_members)
+    × (now.total_comps ≤ now.max_comps);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-ws0 = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.ws0)
+    × (now.ws0 ≤ now.n);
+  loop-ws0-measure = λ now. length now.buf - now.ws0;
+  loop-ki = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.ki)
+    × (now.ki ≤ now.n);
+  loop-ki-measure = λ now. length now.buf - now.ki;
+  inner_list = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.total_comps ≤ now.max_comps);
+  inner_list-measure = λ now. length now.buf - now.pos;
+  loop-ws1 = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.ws1)
+    × (now.ws1 ≤ now.n);
+  loop-ws1-measure = λ now. length now.buf - now.ws1;
+  loop-ci = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.cstart ≤ now.ci)
+    × (now.ci ≤ now.n);
+  loop-ci-measure = λ now. length now.buf - now.ci;
+  loop-pskip = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.pskip)
+    × (now.pskip ≤ now.n);
+  loop-pskip-measure = λ now. length now.buf - now.pskip;
+  loop-mparam = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.mparam)
+    × (now.mparam ≤ now.n);
+  loop-mparam-measure = λ now. length now.buf - now.mparam;
+}
+
+abbrev pub rfc9421_sig_bytes_dict_scan_loop {𝓁} : rfc9421_sig_bytes_dict_scan_loop-given {𝓁, _}
+rfc9421_sig_bytes_dict_scan_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.cnt ≤ now.max_sigs)
+    × (now.total_b64 ≤ now.pos);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-ws0 = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.ws0)
+    × (now.ws0 ≤ now.n);
+  loop-ws0-measure = λ now. length now.buf - now.ws0;
+  loop-ki = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.ki)
+    × (now.ki ≤ now.n);
+  loop-ki-measure = λ now. length now.buf - now.ki;
+  loop-bi = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.bstart ≤ now.bi)
+    × (now.bi ≤ now.n);
+  loop-bi-measure = λ now. length now.buf - now.bi;
+  loop-ws1 = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.ws1)
+    × (now.ws1 ≤ now.n);
+  loop-ws1-measure = λ now. length now.buf - now.ws1;
+}
+
+abbrev pub rfc9421_sig_base_lines_build_loop {𝓁} : rfc9421_sig_base_lines_build_loop-given {𝓁, _}
+rfc9421_sig_base_lines_build_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-qi = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.qi)
+    × (now.qi ≤ now.n);
+  loop-qi-measure = λ now. length now.buf - now.qi;
+  loop-vi = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.qi ≤ now.vi)
+    × (now.vi ≤ now.n);
+  loop-vi-measure = λ now. length now.buf - now.vi;
+}
+
+abbrev pub rfc9421_sig_params_timestamp_and_alg_fsm_loop {𝓁} : rfc9421_sig_params_timestamp_and_alg_fsm_loop-given {𝓁, _}
+rfc9421_sig_params_timestamp_and_alg_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.params ≤ 32);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  kn = λ now. (now.n ≡ length now.buf.now) × (now.ks ≤ now.pos) × (now.pos ≤ now.n);
+  kn-measure = λ now. length now.buf - now.pos;
+  cd = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.d ≤ 10);
+  cd-measure = λ now. length now.buf - now.pos;
+  ed = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.d ≤ 10);
+  ed-measure = λ now. length now.buf - now.pos;
+  qs = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  qs-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub auth_bearer_and_basic_scheme_fsm_loop {𝓁} : auth_bearer_and_basic_scheme_fsm_loop-given {𝓁, _}
+auth_bearer_and_basic_scheme_fsm_loop = record {
+  sch = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  sch-measure = λ now. length now.buf - now.pos;
+  sp = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  sp-measure = λ now. length now.buf - now.pos;
+  tok68 = λ now. (now.n ≡ length now.buf.now) × (now.cs ≤ now.pos) × (now.pos ≤ now.n);
+  tok68-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub w3c_traceparent_and_tracestate_fsm_loop {𝓁} : w3c_traceparent_and_tracestate_fsm_loop-given {𝓁, _}
+w3c_traceparent_and_tracestate_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ 55) × (now.i ≤ 55);
+  loop-i-measure = λ now. 55 - now.i;
+}
+
+abbrev pub w3c_baggage_list_members_fsm_loop {𝓁} : w3c_baggage_list_members_fsm_loop-given {𝓁, _}
+w3c_baggage_list_members_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.members ≤ now.max_members) × (now.props ≤ now.n);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  ws = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  ws-measure = λ now. length now.buf - now.pos;
+  kn = λ now. (now.n ≡ length now.buf.now) × (now.ks ≤ now.pos) × (now.pos ≤ now.n);
+  kn-measure = λ now. length now.buf - now.pos;
+  val = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  val-measure = λ now. length now.buf - now.pos;
+  pr = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  pr-measure = λ now. length now.buf - now.pos;
+  pt = λ now. (now.n ≡ length now.buf.now) × (now.ps ≤ now.pos) × (now.pos ≤ now.n);
+  pt-measure = λ now. length now.buf - now.pos;
 }

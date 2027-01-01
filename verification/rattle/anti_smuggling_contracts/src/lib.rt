@@ -227,3 +227,278 @@ pub fn validate_header_bytes_step(acc: usize, add: usize, max_bytes: usize) -> O
     }
 }
 
+/// Wave 124-F3: Full HTTP/1.x request-smuggling header-block audit (RFC 9112 §6.1/§6.3):
+/// rejects bare CR/LF, obs-fold, NUL, TE+CL conflict, HTTP/1.0 TE, conflicting duplicate CL,
+/// and missing/duplicate Host in HTTP/1.1 (`marbhttp-header-secure/src/validate.rs`,
+/// `marbhttp-header-secure/src/head.rs`).
+#[total]
+pub fn h1_smuggling_header_block_audit_loop(
+    buf: &[u8],
+    minor: usize,
+    max_headers: usize,
+) -> Option<(usize, usize, usize)>
+    requires { buf.len() ≤ 65536 }
+    requires { minor ≤ 1 }
+    requires { max_headers ≤ 256 }
+    ensures {
+        match result {
+            Some((headers, host_count, framing)) ⇒
+                specs.h1_host_header_mandatory_spec(minor, host_count)
+                ∧ headers ≤ max_headers
+                ∧ framing ≤ 2,
+            None ⇒ true,
+        }
+    }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut headers: usize = 0;
+    let mut has_te = false;
+    let mut has_cl = false;
+    let mut prev_cl: usize = 0;
+    let mut host_count: usize = 0;
+    while pos < n {
+        if pos + 1 < n && buf[pos] == b'\r' && buf[pos + 1] == b'\n' {
+            pos += 2;
+            break;
+        }
+        if buf[pos] == b' ' || buf[pos] == b'\t' { return None; }
+        let name_start = pos;
+        'name: while pos < n && buf[pos] != b':' {
+            let b = buf[pos];
+            if b == b'\r' || b == b'\n' || b == 0 || b == b' ' || b == b'\t' || b < 0x21 || b >= 0x7F { return None; }
+            pos += 1;
+        }
+        let name_len = pos - name_start;
+        if name_len == 0 || pos >= n || buf[pos] != b':' { return None; }
+        pos += 1;
+        'ows: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+        let val_start = pos;
+        'val: while pos < n && buf[pos] != b'\r' {
+            let b = buf[pos];
+            if b == b'\n' || b == 0 || (b < 0x20 && b != b'\t') || b == 0x7F { return None; }
+            pos += 1;
+        }
+        let val_end = pos;
+        if pos + 1 >= n || buf[pos] != b'\r' || buf[pos + 1] != b'\n' { return None; }
+        pos += 2;
+        if name_len == 4
+            && (buf[name_start] | 0x20) == b'h'
+            && (buf[name_start + 1] | 0x20) == b'o'
+            && (buf[name_start + 2] | 0x20) == b's'
+            && (buf[name_start + 3] | 0x20) == b't'
+        {
+            host_count += 1;
+            if host_count > 1 { return None; }
+        } else if name_len == 17
+            && (buf[name_start] | 0x20) == b't'
+            && (buf[name_start + 8] == b'-')
+            && (buf[name_start + 9] | 0x20) == b'e'
+        {
+            if minor == 0 { return None; }
+            has_te = true;
+        } else if name_len == 14
+            && (buf[name_start] | 0x20) == b'c'
+            && (buf[name_start + 7] == b'-')
+            && (buf[name_start + 8] | 0x20) == b'l'
+        {
+            let mut cl_acc: usize = 0;
+            let mut cl_digits: usize = 0;
+            let mut k = val_start;
+            'cl: while k < val_end {
+                let d = buf[k];
+                if d == b' ' || d == b'\t' { break; }
+                if d < b'0' || d > b'9' { return None; }
+                if cl_digits >= 12 { return None; }
+                cl_acc = cl_acc * 10 + ((d - b'0') as usize);
+                cl_digits += 1;
+                k += 1;
+            }
+            if cl_digits == 0 { return None; }
+            if has_cl && prev_cl != cl_acc { return None; }
+            has_cl = true;
+            prev_cl = cl_acc;
+        }
+        if headers >= max_headers { return None; }
+        headers += 1;
+    }
+    if has_te && has_cl { return None; }
+    if minor == 1 && host_count != 1 { return None; }
+    let framing: usize = if has_te { 1 } else if has_cl { 2 } else { 0 };
+    Some((headers, host_count, framing))
+}
+
+/// Wave 124-F3: RFC 9112 §6.1 `Transfer-Encoding` coding list validator: ensures `chunked`
+/// appears at most once and only as the final transfer-coding (`marbhttp-header-secure/src/validate.rs`).
+#[total]
+pub fn h1_transfer_encoding_chain_validate_loop(
+    buf: &[u8],
+    max_codings: usize,
+) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 4096 }
+    requires { max_codings ≤ 16 }
+    ensures {
+        match result {
+            Some((codings, saw_chunked)) ⇒ codings ≤ max_codings ∧ saw_chunked ≤ 1,
+            None ⇒ true,
+        }
+    }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut codings: usize = 0;
+    let mut saw_chunked: usize = 0;
+    while pos < n {
+        'ws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t' || buf[pos] == b',') { pos += 1; }
+        if pos >= n { break; }
+        if saw_chunked == 1 { return None; }
+        let start = pos;
+        'tok: while pos < n && buf[pos] != b',' && buf[pos] != b' ' && buf[pos] != b'\t' {
+            let b = buf[pos];
+            let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'-';
+            if !ok { return None; }
+            pos += 1;
+        }
+        let tlen = pos - start;
+        if tlen == 0 || codings >= max_codings { return None; }
+        if tlen == 7
+            && (buf[start] | 0x20) == b'c' && (buf[start + 1] | 0x20) == b'h'
+            && (buf[start + 2] | 0x20) == b'u' && (buf[start + 3] | 0x20) == b'n'
+            && (buf[start + 4] | 0x20) == b'k' && (buf[start + 5] | 0x20) == b'e'
+            && (buf[start + 6] | 0x20) == b'd'
+        {
+            saw_chunked = 1;
+        } else if tlen == 4 && (buf[start] | 0x20) == b'g' && (buf[start + 3] | 0x20) == b'p' {
+            // gzip
+        } else if tlen == 7 && (buf[start] | 0x20) == b'd' && (buf[start + 6] | 0x20) == b'e' {
+            // deflate
+        } else if tlen == 8 && (buf[start] | 0x20) == b'c' && (buf[start + 7] | 0x20) == b's' {
+            // compress
+        } else {
+            return None;
+        }
+        codings += 1;
+        'tws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+        if pos < n && buf[pos] != b',' { return None; }
+    }
+    if codings == 0 { return None; }
+    Some((codings, saw_chunked))
+}
+
+/// Wave 124-F3: RFC 9110 §8.6 comma-separated `Content-Length` strict reconciliation
+/// (`marbhttp-header-secure/src/validate.rs`).
+#[total]
+pub fn h1_content_length_list_reconcile_loop(
+    buf: &[u8],
+    max_body: usize,
+) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 1024 }
+    requires { max_body ≤ 1073741824 }
+    ensures {
+        match result {
+            Some((cl, count)) ⇒ cl ≤ max_body ∧ count ≥ 1,
+            None ⇒ true,
+        }
+    }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut count: usize = 0;
+    let mut expected: usize = 0;
+    while pos < n {
+        'ws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+        if pos >= n { return None; }
+        let mut val: usize = 0;
+        let mut digits: usize = 0;
+        'dig: while pos < n && buf[pos] >= b'0' && buf[pos] <= b'9' {
+            if digits >= 10 { return None; }
+            val = val * 10 + ((buf[pos] - b'0') as usize);
+            if val > max_body { return None; }
+            digits += 1;
+            pos += 1;
+        }
+        if digits == 0 { return None; }
+        if count > 0 && val != expected { return None; }
+        expected = val;
+        count += 1;
+        'tws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+        if pos < n {
+            if buf[pos] != b',' { return None; }
+            pos += 1;
+            if pos >= n { return None; }
+        }
+    }
+    if count == 0 { return None; }
+    Some((expected, count))
+}
+
+/// Wave 124-F3: RFC 9113 §8.2/§8.3 HTTP/2 pseudo-header ordering, uppercase rejection,
+/// and connection-specific header prohibition (`marbhttp-h2/src/frame.rs`,
+/// `marbhttp-header-secure/src/validate.rs`).
+#[total]
+pub fn h2_pseudo_and_forbidden_headers_audit_loop(
+    buf: &[u8],
+    max_headers: usize,
+) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 65536 }
+    requires { max_headers ≤ 256 }
+    ensures {
+        match result {
+            Some((pseudos, regulars)) ⇒ pseudos + regulars ≤ max_headers,
+            None ⇒ true,
+        }
+    }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut pseudos: usize = 0;
+    let mut regulars: usize = 0;
+    let mut saw_regular = false;
+    while pos < n {
+        let line_start = pos;
+        let is_pseudo = buf[pos] == b':';
+        if is_pseudo {
+            if saw_regular { return None; }
+            pos += 1;
+        } else {
+            saw_regular = true;
+        }
+        let name_start = pos;
+        'hname: while pos < n && buf[pos] != b':' && buf[pos] != b'\n' {
+            let b = buf[pos];
+            if b >= b'A' && b <= b'Z' { return None; }
+            let ok = (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') || b == b'-' || b == b'_' || b == b'.';
+            if !ok { return None; }
+            pos += 1;
+        }
+        let name_len = pos - name_start;
+        if name_len == 0 || pos >= n || buf[pos] != b':' { return None; }
+        pos += 1;
+        let val_start = pos;
+        'hval: while pos < n && buf[pos] != b'\n' {
+            let b = buf[pos];
+            if b == 0 || b == b'\r' || (b < 0x20 && b != b'\t') || b == 0x7F { return None; }
+            pos += 1;
+        }
+        let val_len = pos - val_start;
+        if pos < n && buf[pos] == b'\n' { pos += 1; }
+        if !is_pseudo {
+            if name_len == 10 && buf[name_start] == b'c' && buf[name_start + 9] == b'n' { return None; }
+            if name_len == 10 && buf[name_start] == b'k' && buf[name_start + 4] == b'-' { return None; }
+            if name_len == 17 && buf[name_start] == b't' && buf[name_start + 8] == b'-' { return None; }
+            if name_len == 7 && buf[name_start] == b'u' && buf[name_start + 6] == b'e' { return None; }
+            if name_len == 2 && buf[name_start] == b't' && buf[name_start + 1] == b'e' {
+                if val_len != 8 || buf[val_start] != b't' || buf[val_start + 7] != b's' { return None; }
+            }
+            if pseudos + regulars >= max_headers { return None; }
+            regulars += 1;
+        } else {
+            if pseudos + regulars >= max_headers { return None; }
+            pseudos += 1;
+        }
+        if pos <= line_start { return None; }
+    }
+    Some((pseudos, regulars))
+}
+
+

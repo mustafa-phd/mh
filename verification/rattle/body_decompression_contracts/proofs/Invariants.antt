@@ -2,6 +2,12 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.body_decompression_contracts.crate.given use
+    deflate_canonical_huffman_kraft_loop-given,
+    zstd_frame_block_sequence_walk_loop-given,
+    gzip_header_and_trailer_fsm_loop-given,
+    zlib_header_cmf_flg_and_adler_loop-given,
+    deflate_stored_and_dynamic_blocks_fsm_loop-given,
+    zstd_fse_and_window_descriptor_fsm_loop-given,
     rfc9842_dcb_header_verify_loop-given,
     rfc9842_dcz_header_verify_loop-given,
     rfc9842_use_as_dictionary_scan_loop-given,
@@ -651,4 +657,57 @@ rfc9842_use_as_dictionary_scan_loop = record {
     × (now.pos ≤ now.tws_i)
     × (now.tws_i ≤ now.n);
   loop-tws_i-measure = λ now. length now.uad_hdr - now.tws_i;
+}
+
+abbrev pub deflate_canonical_huffman_kraft_loop {𝓁} : deflate_canonical_huffman_kraft_loop-given {𝓁, _}
+deflate_canonical_huffman_kraft_loop = record {
+  loop-li = λ now.
+    (now.hlit ≤ length now.code_lens.now)
+    × (now.li ≤ now.hlit)
+    × (now.lit_kraft ≤ 32768)
+    × (now.lit_active ≤ now.li);
+  loop-li-measure = λ now. now.hlit - now.li;
+  loop-di = λ now.
+    (now.total_syms ≤ length now.code_lens.now)
+    × (now.hlit ≤ now.di)
+    × (now.di ≤ now.total_syms)
+    × (now.dist_kraft ≤ 32768)
+    × (now.dist_active ≤ now.hdist);
+  loop-di-measure = λ now. now.total_syms - now.di;
+}
+
+abbrev pub zstd_frame_block_sequence_walk_loop {𝓁} : zstd_frame_block_sequence_walk_loop-given {𝓁, _}
+zstd_frame_block_sequence_walk_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.blocks ≤ now.max_blocks)
+    × (now.out_bytes ≤ now.max_out);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub gzip_header_and_trailer_fsm_loop {𝓁} : gzip_header_and_trailer_fsm_loop-given {𝓁, _}
+gzip_header_and_trailer_fsm_loop = record {
+  fname = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  fname-measure = λ now. length now.buf - now.pos;
+  fcomm = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  fcomm-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub zlib_header_cmf_flg_and_adler_loop {𝓁} : zlib_header_cmf_flg_and_adler_loop-given {𝓁, _}
+zlib_header_cmf_flg_and_adler_loop = record {
+  loop-pos = λ now. (now.end ≤ now.n) × (now.pos ≤ now.end);
+  loop-pos-measure = λ now. now.end - now.pos;
+}
+
+abbrev pub deflate_stored_and_dynamic_blocks_fsm_loop {𝓁} : deflate_stored_and_dynamic_blocks_fsm_loop-given {𝓁, _}
+deflate_stored_and_dynamic_blocks_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.blocks ≤ now.max_blocks) × (now.stored_bytes ≤ now.n);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub zstd_fse_and_window_descriptor_fsm_loop {𝓁} : zstd_fse_and_window_descriptor_fsm_loop-given {𝓁, _}
+zstd_fse_and_window_descriptor_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.blocks ≤ 512) × (now.window_sz ≤ now.max_window);
+  loop-pos-measure = λ now. length now.buf - now.pos;
 }

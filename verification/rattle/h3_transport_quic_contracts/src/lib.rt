@@ -2434,3 +2434,221 @@ pub fn quic_validate_server_version_downgrade_walk(
     false
 }
 
+/// RFC 9000 §18.2 QUIC transport parameters TLV varint decoder modeling
+/// `marbhttp-h3/src/quic.rs::parse_quic_long_slow` and `marbhttp-h3/src/transport.rs::flush_all_bidi`:
+/// decodes `(id, len, val)` TLV entries, rejects duplicate parameter IDs, enforces
+/// `max_udp_payload_size >= 1200` (`specs.quic_max_udp_payload_valid_spec`),
+/// `ack_delay_exponent <= 20` (`specs.quic_ack_delay_exponent_valid_spec`),
+/// `max_ack_delay < 16384` (`specs.quic_max_ack_delay_valid_spec`),
+/// `active_connection_id_limit >= 2` (`specs.quic_active_cid_limit_valid_spec`), and
+/// `stateless_reset_token` length == 16 (`specs.quic_tp_stateless_reset_len_spec`).
+/// Returns `Some((param_count, max_udp, ack_exp))`.
+#[total]
+pub fn quic_transport_params_decode_loop(
+    buf: &[u8],
+    max_params: usize,
+) -> Option<(usize, u64, u64)>
+    requires { max_params ≤ 32 }
+    ensures { (cnt udp exp : ℕ) → result ≡ Some (cnt, udp, exp) → (specs.quic_tp_count_bounded_spec cnt max_params ≡ true) × (specs.quic_max_udp_payload_valid_spec udp ≡ true) }
+    ensures { (cnt udp exp : ℕ) → result ≡ Some (cnt, udp, exp) → specs.quic_ack_delay_exponent_valid_spec exp ≡ true }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut cnt: usize = 0;
+    let mut seen: [u64; 32] = [0; 32];
+    let mut max_udp: u64 = 65527;
+    let mut ack_exp: u64 = 3;
+    while pos < n {
+        if cnt >= max_params { return None; }
+        let b0 = buf[pos];
+        let l0: usize = 1usize << ((b0 >> 6) as usize);
+        if l0 > n - pos { return None; }
+        let mut pid: u64 = (b0 & 0x3f) as u64;
+        let mut k0: usize = 1;
+        while k0 < l0 { pid = (pid << 8) | (buf[pos + k0] as u64); k0 += 1; }
+        pos += l0;
+        if pos >= n { return None; }
+        let b1 = buf[pos];
+        let l1: usize = 1usize << ((b1 >> 6) as usize);
+        if l1 > n - pos { return None; }
+        let mut vlen_u64: u64 = (b1 & 0x3f) as u64;
+        let mut k1: usize = 1;
+        while k1 < l1 { vlen_u64 = (vlen_u64 << 8) | (buf[pos + k1] as u64); k1 += 1; }
+        pos += l1;
+        if vlen_u64 > (n - pos) as u64 { return None; }
+        let vlen = vlen_u64 as usize;
+        let mut di: usize = 0;
+        while di < cnt { if seen[di] == pid { return None; } di += 1; }
+        seen[cnt] = pid;
+        if pid == 0x02 {
+            if vlen != 16 { return None; }
+        } else if pid == 0x03 || pid == 0x0a || pid == 0x0b || pid == 0x0e {
+            if vlen == 0 { return None; }
+            let vb = buf[pos];
+            let vl: usize = 1usize << ((vb >> 6) as usize);
+            if vl != vlen { return None; }
+            let mut val: u64 = (vb & 0x3f) as u64;
+            let mut kv: usize = 1;
+            while kv < vl { val = (val << 8) | (buf[pos + kv] as u64); kv += 1; }
+            if pid == 0x03 {
+                if val < 1200 || val > 65527 { return None; }
+                max_udp = val;
+            } else if pid == 0x0a {
+                if val > 20 { return None; }
+                ack_exp = val;
+            } else if pid == 0x0b {
+                if val >= 16384 { return None; }
+            } else if pid == 0x0e {
+                if val < 2 { return None; }
+            }
+        }
+        pos += vlen;
+        cnt += 1;
+    }
+    Some((cnt, max_udp, ack_exp))
+}
+
+/// RFC 9000 §19.3 QUIC ACK frame monotonic range scanner modeling
+/// `marbhttp-h3/src/quic.rs::QuicPacketHeader`: validates `first_ack_range <= largest_acked`
+/// (`specs.quic_ack_first_range_valid_spec`), walks `(gap, ack_range)` pairs verifying non-underflow
+/// (`specs.quic_ack_gap_step_valid_spec`) and strict packet-number monotonicity, and returns
+/// `Some((smallest_acked, total_acked_packets))` with `specs.quic_ack_total_acked_positive_spec`.
+#[total]
+pub fn quic_ack_ranges_monotonic_scan_loop(
+    largest_acked: u64,
+    first_ack_range: u64,
+    gaps: &[u64],
+    ranges: &[u64],
+    max_ranges: usize,
+) -> Option<(u64, u64)>
+    requires { length gaps.now ≡ length ranges.now }
+    ensures { (sm tot : ℕ) → result ≡ Some (sm, tot) → (sm ≤ largest_acked) × (specs.quic_ack_total_acked_positive_spec tot ≡ true) }
+{
+    let n = gaps.len();
+    if n > max_ranges || first_ack_range > largest_acked { return None; }
+    let mut smallest = largest_acked - first_ack_range;
+    let mut total_acked: u64 = first_ack_range + 1;
+    let mut i: usize = 0;
+    while i < n {
+        let gap = gaps[i];
+        let range = ranges[i];
+        if gap > u64::MAX - 2 { return None; }
+        let step = gap + 2;
+        if step > smallest { return None; }
+        let next_largest = smallest - step;
+        if range > next_largest { return None; }
+        smallest = next_largest - range;
+        if range >= u64::MAX - total_acked { return None; }
+        total_acked += range + 1;
+        i += 1;
+    }
+    Some((smallest, total_acked))
+}
+
+/// Wave 124-F3: RFC 9000 §19.8 QUIC STREAM frame reassembly & FIN final-size immutability
+/// audit (`marbhttp-h3/src/transport.rs`, `marbhttp-h3/src/quic.rs`).
+#[total]
+pub fn quic_stream_frame_reassembly_fsm_loop(buf: &[u8], max_stream_data: usize) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 32768 ∧ max_stream_data ≤ 134217728 }
+    ensures { match result { Some((high_water, fin_seen)) ⇒ high_water ≤ max_stream_data ∧ fin_seen ≤ 1, None ⇒ true } }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut high_water: usize = 0;
+    let mut fin_seen: usize = 0;
+    let mut final_size: usize = 0;
+    while pos + 7 <= n {
+        let flags = buf[pos];
+        let off = ((buf[pos + 1] as usize) << 16) | ((buf[pos + 2] as usize) << 8) | (buf[pos + 3] as usize);
+        let len = ((buf[pos + 4] as usize) << 16) | ((buf[pos + 5] as usize) << 8) | (buf[pos + 6] as usize);
+        pos += 7;
+        if off > max_stream_data || len > max_stream_data - off { return None; }
+        let end = off + len;
+        let is_fin = (flags & 0x01) != 0;
+        if fin_seen == 1 {
+            if end > final_size { return None; }
+            if is_fin && end != final_size { return None; }
+        } else if is_fin {
+            if end < high_water { return None; }
+            final_size = end;
+            fin_seen = 1;
+        }
+        if end > high_water { high_water = end; }
+    }
+    if pos != n { return None; }
+    Some((high_water, fin_seen))
+}
+
+/// Wave 124-F3: RFC 9000 §4 QUIC connection/stream MAX_DATA flow-control credit trace
+/// (`marbhttp-h3/src/transport.rs`).
+#[total]
+pub fn quic_flow_control_credit_trace_loop(buf: &[u8], init_limit: usize) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 32768 ∧ init_limit ≤ 134217728 }
+    ensures { match result { Some((sent, limit)) ⇒ sent ≤ limit ∧ limit ≤ 134217728, None ⇒ true } }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut sent: usize = 0;
+    let mut limit = init_limit;
+    while pos + 5 <= n {
+        let op = buf[pos];
+        let val = ((buf[pos + 1] as usize) << 24) | ((buf[pos + 2] as usize) << 16)
+            | ((buf[pos + 3] as usize) << 8) | (buf[pos + 4] as usize);
+        pos += 5;
+        if op == 0 {
+            if val > limit - sent { return None; }
+            sent += val;
+        } else if op == 1 {
+            if val > 134217728 { return None; }
+            if val > limit { limit = val; }
+        } else {
+            return None;
+        }
+    }
+    if pos != n { return None; }
+    Some((sent, limit))
+}
+
+/// Wave 124-F3: RFC 9002 §7 QUIC congestion-window & bytes-in-flight recovery trace
+/// (`marbhttp-h3/src/transport.rs`, `marbhttp-h3/src/qlog.rs`).
+#[total]
+pub fn quic_loss_detection_rtt_and_cwnd_loop(buf: &[u8], max_dgram: usize) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 32768 ∧ 1200 ≤ max_dgram ∧ max_dgram ≤ 1500 }
+    ensures { match result { Some((cwnd, in_flight)) ⇒ cwnd ≥ 2 * max_dgram ∧ in_flight ≤ 134217728, None ⇒ true } }
+{
+    let n = buf.len();
+    let min_win = 2 * max_dgram;
+    let mut cwnd = 10 * max_dgram;
+    let mut ssthresh: usize = 134217728;
+    let mut in_flight: usize = 0;
+    let mut pos: usize = 0;
+    while pos + 3 <= n {
+        let ev = buf[pos];
+        let bytes = ((buf[pos + 1] as usize) << 8) | (buf[pos + 2] as usize);
+        pos += 3;
+        if ev == 0 {
+            // Packet sent
+            if bytes > max_dgram || bytes > 134217728 - in_flight { return None; }
+            if in_flight + bytes > cwnd { return None; }
+            in_flight += bytes;
+        } else if ev == 1 {
+            // ACK received
+            if bytes > in_flight { return None; }
+            in_flight -= bytes;
+            let inc = if cwnd < ssthresh { bytes } else { (max_dgram * bytes) / cwnd };
+            if inc <= 134217728 - cwnd { cwnd += inc; }
+        } else if ev == 2 {
+            // Congestion event: halve cwnd with floor 2 * max_dgram
+            if bytes > in_flight { return None; }
+            in_flight -= bytes;
+            let half = cwnd / 2;
+            cwnd = if half < min_win { min_win } else { half };
+            ssthresh = cwnd;
+        } else {
+            return None;
+        }
+    }
+    if pos != n { return None; }
+    Some((cwnd, in_flight))
+}
+

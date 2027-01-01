@@ -42,7 +42,12 @@ from Rattle.uri_range_contracts.crate.given use
     uri_redirect_location_resolve-given,
     uri_link_rel_anchor_param_scan-given,
     uri_unreserved_byte_fast_scan-given,
-    range_put_u64_decimal_len_scan-given
+    range_put_u64_decimal_len_scan-given,
+    uri_full_rfc3986_parse_and_normalize_loop-given,
+    uri_ipv6_address_strict_fsm_loop-given,
+    range_header_multi_spec_resolve_loop-given,
+    uri_percent_decode_and_canonicalize_loop-given,
+    uri_origin_and_redirect_policy_walk_loop-given
 from Rattle.uri_range_contracts.specs use parse_port_go, parse_port_spec
 from RattleGenerated.Prelude use drop, length, ◌*◌, ◌+◌, ◌-◌, ◌≡◌, ◌<◌, ◌≤◌
 
@@ -660,4 +665,68 @@ range_put_u64_decimal_len_scan = record {
     × (now.seg_start ≤ now.scan_i)
     × (now.scan_i ≤ now.n);
   loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub uri_full_rfc3986_parse_and_normalize_loop {𝓁} : uri_full_rfc3986_parse_and_normalize_loop-given {𝓁, _}
+uri_full_rfc3986_parse_and_normalize_loop = record {
+  scheme = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  scheme-measure = λ now. length now.buf - now.pos;
+  v6 = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  v6-measure = λ now. length now.buf - now.pos;
+  host = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  host-measure = λ now. length now.buf - now.pos;
+  port = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.port ≤ 65535);
+  port-measure = λ now. length now.buf - now.pos;
+  path = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.depth ≤ now.n);
+  path-measure = λ now. length now.buf - now.pos;
+  seg = λ now. (now.n ≡ length now.buf.now) × (now.seg_s ≤ now.pos) × (now.pos ≤ now.n);
+  seg-measure = λ now. length now.buf - now.pos;
+  qf = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  qf-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub uri_ipv6_address_strict_fsm_loop {𝓁} : uri_ipv6_address_strict_fsm_loop-given {𝓁, _}
+uri_ipv6_address_strict_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.groups ≤ 8) × (now.compressed ≤ 1);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  hex = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.hdigits ≤ 4);
+  hex-measure = λ now. length now.buf - now.pos;
+  v4 = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.octets ≤ 4);
+  v4-measure = λ now. length now.buf - now.pos;
+  od = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.dcnt ≤ 3);
+  od-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub range_header_multi_spec_resolve_loop {𝓁} : range_header_multi_spec_resolve_loop-given {𝓁, _}
+range_header_multi_spec_resolve_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.ranges ≤ now.max_ranges) × (now.overlaps ≤ now.max_ranges);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  ws = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  ws-measure = λ now. length now.buf - now.pos;
+  sfx = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.sd ≤ 10);
+  sfx-measure = λ now. length now.buf - now.pos;
+  st = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.sd ≤ 10);
+  st-measure = λ now. length now.buf - now.pos;
+  en = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.ed ≤ 10);
+  en-measure = λ now. length now.buf - now.pos;
+  tws = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  tws-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub uri_percent_decode_and_canonicalize_loop {𝓁} : uri_percent_decode_and_canonicalize_loop-given {𝓁, _}
+uri_percent_decode_and_canonicalize_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.decoded_len ≤ now.pos) × (now.escapes ≤ now.pos);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub uri_origin_and_redirect_policy_walk_loop {𝓁} : uri_origin_and_redirect_policy_walk_loop-given {𝓁, _}
+uri_origin_and_redirect_policy_walk_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.hops ≤ now.max_hops) × (now.cross_origin ≤ now.hops);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  hl = λ now. (now.n ≡ length now.buf.now) × (now.hs ≤ now.pos) × (now.pos ≤ now.n);
+  hl-measure = λ now. length now.buf - now.pos;
+  pl = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  pl-measure = λ now. length now.buf - now.pos;
+  cmp = λ now. (now.k ≤ now.hl);
+  cmp-measure = λ now. now.hl - now.k;
 }

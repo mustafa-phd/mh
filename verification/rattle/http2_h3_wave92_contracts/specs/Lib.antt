@@ -1,5 +1,5 @@
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, eqb, false, leb, ltb, min, true, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌∷◌
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, ltb, min, true, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
 
 abbrev pub min_list_spec : ℕ → List ℕ → ℕ
 min_list_spec acc [] = acc
@@ -38,4 +38,40 @@ h2_immutable_bool_setting_spec has_prev prev val =
 abbrev pub stalled_swap_remove_len_spec : ℕ → ℕ → Option ℕ
 stalled_swap_remove_len_spec idx len =
   cond (ltb idx len) (Some (len - 1)) None
+
+abbrev pub h2_window_update_delta_valid_spec : ℕ → Bool
+h2_window_update_delta_valid_spec delta = ltb 0 delta && leb delta 2147483647
+
+abbrev pub h2_window_credit_overflow_spec : ℕ → ℕ → Option ℕ
+h2_window_credit_overflow_spec win delta =
+  cond (ltb 0 delta && leb win 2147483647 && leb delta (2147483647 - win)) (Some (win + delta)) None
+
+abbrev pub h2_priority_self_dep_forbidden_spec : ℕ → ℕ → Bool
+h2_priority_self_dep_forbidden_spec stream_id dep_id =
+  cond (eqb stream_id dep_id) false true
+
+abbrev pub h2_frame_header_len_valid_spec : ℕ → ℕ → Bool
+h2_frame_header_len_valid_spec payload_len max_frame =
+  leb payload_len max_frame && leb max_frame 16777215
+
+abbrev pub h2_goaway_last_stream_monotonic_spec : ℕ → ℕ → Bool
+h2_goaway_last_stream_monotonic_spec prev_last new_last = leb new_last prev_last
+
+abbrev pub h3_uni_stream_type_valid_spec : ℕ → Bool
+h3_uni_stream_type_valid_spec stype = leb stype 3
+
+abbrev pub h3_qpack_stream_singleton_spec : Bool → Bool
+h3_qpack_stream_singleton_spec already_open = cond already_open false true
+
+abbrev pub h3_frame_type_reserved_h2_spec : ℕ → Bool
+h3_frame_type_reserved_h2_spec ftype =
+  eqb ftype 2 || eqb ftype 6 || eqb ftype 8 || eqb ftype 9
+
+abbrev pub h2_flow_control_send_step_spec : ℕ → ℕ → Option ℕ
+h2_flow_control_send_step_spec win send_len =
+  cond (leb send_len win) (Some (win - send_len)) None
+
+abbrev pub h3_max_push_id_monotonic_spec : ℕ → ℕ → Bool
+h3_max_push_id_monotonic_spec prev_id new_id = leb prev_id new_id
+
 

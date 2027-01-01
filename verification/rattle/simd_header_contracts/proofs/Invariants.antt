@@ -9,7 +9,12 @@ from Rattle.simd_header_contracts.crate.given use
     simd_header_name_lowercase_match_scan-given,
     simd_ndjson_swar_delim_scan-given,
     simd_sse_has_crlf_nul_scan-given,
-    simd_form_unquoted_run_scan-given
+    simd_form_unquoted_run_scan-given,
+    simd_swar8_header_block_index_loop-given,
+    simd_swar8_tchar_and_lowercase_scan_loop-given,
+    simd_swar8_field_value_vchar_audit_loop-given,
+    simd_swar8_crlf_line_framer_loop-given,
+    simd_swar8_uri_unreserved_and_escape_loop-given
 from Rattle.simd_header_contracts.specs use find_colon_or_eol_go, find_colon_or_eol_spec
 from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
 from native.List use get_elem?
@@ -123,4 +128,58 @@ simd_form_unquoted_run_scan = record {
     × (now.seg_start ≤ now.scan_i)
     × (now.scan_i ≤ now.n);
   loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub simd_swar8_header_block_index_loop {𝓁} : simd_swar8_header_block_index_loop-given {𝓁, _}
+simd_swar8_header_block_index_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.headers ≤ now.max_headers);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  name_w = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  name_w-measure = λ now. length now.buf - now.pos;
+  name_s = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  name_s-measure = λ now. length now.buf - now.pos;
+  val_w = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  val_w-measure = λ now. length now.buf - now.pos;
+  val_s = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  val_s-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub simd_swar8_tchar_and_lowercase_scan_loop {𝓁} : simd_swar8_tchar_and_lowercase_scan_loop-given {𝓁, _}
+simd_swar8_tchar_and_lowercase_scan_loop = record {
+  wide = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.folded ≤ now.pos);
+  wide-measure = λ now. length now.buf - now.pos;
+  unroll = λ now. (now.lane ≤ 8);
+  unroll-measure = λ now. 8 - now.lane;
+  tail = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.folded ≤ now.pos);
+  tail-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub simd_swar8_field_value_vchar_audit_loop {𝓁} : simd_swar8_field_value_vchar_audit_loop-given {𝓁, _}
+simd_swar8_field_value_vchar_audit_loop = record {
+  wide = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.last_v ≤ now.n);
+  wide-measure = λ now. length now.buf - now.pos;
+  lane = λ now. (now.lane ≤ 8);
+  lane-measure = λ now. 8 - now.lane;
+  tail = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.last_v ≤ now.n);
+  tail-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub simd_swar8_crlf_line_framer_loop {𝓁} : simd_swar8_crlf_line_framer_loop-given {𝓁, _}
+simd_swar8_crlf_line_framer_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.lines ≤ now.max_lines);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  w8 = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  w8-measure = λ now. length now.buf - now.pos;
+  sc = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  sc-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub simd_swar8_uri_unreserved_and_escape_loop {𝓁} : simd_swar8_uri_unreserved_and_escape_loop-given {𝓁, _}
+simd_swar8_uri_unreserved_and_escape_loop = record {
+  wide = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  wide-measure = λ now. length now.buf - now.pos;
+  unroll = λ now. (now.lane ≤ 8);
+  unroll-measure = λ now. 8 - now.lane;
+  tail = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  tail-measure = λ now. length now.buf - now.pos;
 }

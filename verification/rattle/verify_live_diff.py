@@ -670,6 +670,50 @@ fn live_diff_domain1_zstd_brotli_deflate() {
         body_decompression_contracts::rfc9842_use_as_dictionary_scan_loop(uad_no_match, avail_ok),
         None
     );
+
+    // 6. Wave 124-F3: Zstd/Brotli/Gzip/Zlib/Deflate deepened FSM & table-build kernels
+    assert!(body_codecs_lz77_contracts::zstd_huffman_weights_table_build_loop(&[1, 1]).is_some());
+    assert!(body_codecs_lz77_contracts::zstd_huffman_weights_table_build_loop(&[12]).is_none());
+    assert_eq!(
+        body_codecs_lz77_contracts::brotli_huffman_code_lengths_build_loop(&[1, 2, 2]),
+        Some((2, 3))
+    );
+    assert_eq!(
+        body_codecs_lz77_contracts::brotli_huffman_code_lengths_build_loop(&[1, 1, 1]),
+        None
+    );
+    assert_eq!(
+        body_decompression_contracts::gzip_header_and_trailer_fsm_loop(gzip_min, 1024),
+        Some((2, 0))
+    );
+    assert_eq!(
+        body_decompression_contracts::gzip_header_and_trailer_fsm_loop(b"\x00\x00\x00", 1024),
+        None
+    );
+    assert_eq!(
+        body_decompression_contracts::zlib_header_cmf_flg_and_adler_loop(zlib_sample),
+        Some((15, 5))
+    );
+    assert_eq!(
+        body_decompression_contracts::zlib_header_cmf_flg_and_adler_loop(b"\x78\x00\x00\x00\x00\x00"),
+        None
+    );
+    // Stored DEFLATE block: BFINAL=1, BTYPE=00 (0x01), LEN=3, NLEN=!3 (0xFC, 0xFF), "abc"
+    assert_eq!(
+        body_decompression_contracts::deflate_stored_and_dynamic_blocks_fsm_loop(
+            b"\x01\x03\x00\xfc\xffabc",
+            8
+        ),
+        Some((1, 3))
+    );
+    // Bad NLEN complement must be rejected
+    assert_eq!(
+        body_decompression_contracts::deflate_stored_and_dynamic_blocks_fsm_loop(
+            b"\x01\x03\x00\x00\x00abc",
+            8
+        ),
+        None
+    );
 }
 
 #[test]
@@ -712,6 +756,17 @@ fn live_diff_domain2_uri_range() {
         classify_redirect(b"https://a.example/x", b"https://a.example/y").unwrap(),
         RedirectRelation::SameOrigin
     );
+
+    // 6. Wave 124-F3: Full RFC 3986 URI, strict IPv6, multi-range & percent-decode canonicalizer
+    assert!(uri_range_contracts::uri_full_rfc3986_parse_and_normalize_loop(b"https://example.com:443/a/b?k=v").is_some());
+    assert!(uri_range_contracts::uri_full_rfc3986_parse_and_normalize_loop(b"1bad://example.com/").is_none());
+    assert!(uri_range_contracts::uri_ipv6_address_strict_fsm_loop(b"2001:db8::1").is_some());
+    assert!(uri_range_contracts::uri_ipv6_address_strict_fsm_loop(b"2001::db8::1").is_none());
+    assert!(uri_range_contracts::range_header_multi_spec_resolve_loop(b"bytes=0-9, 20-29", 100, 8).is_some());
+    assert!(uri_range_contracts::range_header_multi_spec_resolve_loop(b"bytes=30-10", 100, 8).is_none());
+    assert!(uri_range_contracts::uri_percent_decode_and_canonicalize_loop(b"/a%20b/c", true).is_some());
+    assert!(uri_range_contracts::uri_percent_decode_and_canonicalize_loop(b"/a%2Fb", true).is_none());
+    assert!(uri_range_contracts::uri_percent_decode_and_canonicalize_loop(b"/a%2", false).is_none());
 }
 
 #[test]
@@ -773,6 +828,16 @@ fn live_diff_domain3_qpack_hpack_huffman() {
         header_compression_contracts::qpack_blocked_streams_accounting_loop(&[0, 2, 5, 7], 3, 4),
         Some((2, 2))
     );
+
+    // 5. Wave 124-F3: HPACK block decode, QPACK encoder/decoder instruction streams & Huffman EOS
+    assert!(header_compression_contracts::hpack_indexed_and_literal_block_decode_loop(&block, 4096, 64).is_some());
+    assert!(header_compression_contracts::hpack_indexed_and_literal_block_decode_loop(&[0x80], 4096, 64).is_none());
+    assert!(header_compression_contracts::qpack_encoder_instructions_stream_loop(&[0x20 | 16], 64).is_some());
+    assert!(header_compression_contracts::qpack_encoder_instructions_stream_loop(&[0x20 | 30], 16).is_none());
+    assert!(header_compression_contracts::qpack_decoder_instructions_stream_loop(&[0x80 | 4, 0x02], 8).is_some());
+    assert!(header_compression_contracts::qpack_decoder_instructions_stream_loop(&[0x00], 8).is_none());
+    assert!(header_compression_contracts::hpack_huffman_eos_and_padding_audit_loop(&[0xFF], &[5]).is_some());
+    assert!(header_compression_contracts::hpack_huffman_eos_and_padding_audit_loop(&[0xFE], &[5]).is_none());
 }
 
 #[test]
@@ -1002,6 +1067,18 @@ fn live_diff_domain4_quic_h3() {
         &[0x6b33_43cf, 0x0000_0001],
         &[0x6b33_43cf, 0x0000_0001],
     ));
+
+    // 9. Wave 124-F3: H3 control/WT/MASQUE & QUIC packet/flow-control FSM kernels
+    // Valid H3 control stream: SETTINGS (type=0x04, len=0x00)
+    assert!(http3_quic_contracts::h3_control_stream_frames_fsm_loop(&[0x04, 0x00]).is_some());
+    // Duplicate SETTINGS on control stream must be rejected
+    assert!(http3_quic_contracts::h3_control_stream_frames_fsm_loop(&[0x04, 0x00, 0x04, 0x00]).is_none());
+    // WebTransport capsule stream valid vs truncated
+    assert!(http3_quic_contracts::h3_webtransport_capsule_stream_loop(&[0x00, 0x03, b'a', b'b', b'c'], 4).is_some());
+    assert!(http3_quic_contracts::h3_webtransport_capsule_stream_loop(&[0x00, 0x05, b'a', b'b'], 4).is_none());
+    // QUIC short header requires fixed bit 0x40 set and >= 9 bytes
+    assert!(http3_quic_contracts::quic_initial_and_short_header_walk_loop(&[0x40, 1, 2, 3, 4, 5, 6, 7, 8], 4).is_some());
+    assert!(http3_quic_contracts::quic_initial_and_short_header_walk_loop(&[0x00, 1, 2, 3, 4, 5, 6, 7, 8], 4).is_none());
 }
 
 #[test]
@@ -1025,6 +1102,14 @@ fn live_diff_domain5_multipart() {
         0,
         8
     ).is_some());
+
+    // Wave 124-F3: RFC 8187 ext-value, filename sanitization & streaming multipart FSM
+    assert!(multipart_contracts::rfc8187_ext_value_decode_validate_loop(b"UTF-8''hello%20world.txt").is_some());
+    assert!(multipart_contracts::rfc8187_ext_value_decode_validate_loop(b"UTF-8''bad%2").is_none());
+    assert!(multipart_contracts::content_disposition_filename_sanitize_loop(b"report_2026.pdf", 64).is_some());
+    assert!(multipart_contracts::content_disposition_filename_sanitize_loop(b"../etc/passwd", 64).is_none());
+    assert!(multipart_contracts::multipart_streaming_part_headers_and_body_loop(body, b"abc", 8).is_some());
+    assert!(multipart_contracts::multipart_streaming_part_headers_and_body_loop(b"--abc\r\nno-end", b"abc", 8).is_none());
 }
 
 #[test]
@@ -1140,6 +1225,39 @@ fn live_diff_domain6_cookie_auth_http_sig() {
         web_security_cache_contracts::proxy_status_error_and_status_scan(b"504", b"bad\ttok"),
         None
     );
+
+    // Wave 124-F3: RFC 9421 sig params, Auth Bearer/Basic, W3C trace/baggage, RFC 9530/9218, HSTS/Forwarded/CORS
+    assert!(header_secure_auth_sig_contracts::rfc9421_sig_params_timestamp_and_alg_fsm_loop(
+        b";created=1618884473;expires=1618888073;alg=\"ed25519\""
+    ).is_some());
+    assert!(header_secure_auth_sig_contracts::rfc9421_sig_params_timestamp_and_alg_fsm_loop(
+        b";created=1618888073;expires=1618884473"
+    ).is_none());
+    assert!(header_secure_auth_sig_contracts::auth_bearer_and_basic_scheme_fsm_loop(b"Bearer abc123").is_some());
+    assert!(header_secure_auth_sig_contracts::auth_bearer_and_basic_scheme_fsm_loop(b"Bearer ").is_none());
+    assert!(header_secure_auth_sig_contracts::w3c_traceparent_and_tracestate_fsm_loop(
+        b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    ).is_some());
+    assert!(header_secure_auth_sig_contracts::w3c_traceparent_and_tracestate_fsm_loop(
+        b"00-00000000000000000000000000000000-00f067aa0ba902b7-01"
+    ).is_none());
+    assert!(header_secure_auth_sig_contracts::w3c_baggage_list_members_fsm_loop(b"k1=v1,k2=v2", 8).is_some());
+    assert!(header_secure_auth_sig_contracts::w3c_baggage_list_members_fsm_loop(b"=bad", 8).is_none());
+    assert!(digest_timeout_streaming_contracts::rfc9530_repr_digest_base64_verify_loop(
+        b"sha-256=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=:",
+        4
+    ).is_some());
+    assert!(digest_timeout_streaming_contracts::rfc9530_repr_digest_base64_verify_loop(b"sha-256=AAAA", 4).is_none());
+    assert!(digest_timeout_streaming_contracts::server_timing_metrics_list_fsm_loop(b"db;dur=53, app;dur=47.2", 8).is_some());
+    assert!(digest_timeout_streaming_contracts::server_timing_metrics_list_fsm_loop(b"", 8).is_none());
+    assert!(digest_timeout_streaming_contracts::rfc9218_priority_header_dict_fsm_loop(b"u=3, i").is_some());
+    assert!(digest_timeout_streaming_contracts::rfc9218_priority_header_dict_fsm_loop(b"u=9").is_none());
+    assert!(web_security_cache_contracts::hsts_and_security_headers_policy_loop(b"max-age=31536000; includeSubDomains").is_some());
+    assert!(web_security_cache_contracts::hsts_and_security_headers_policy_loop(b"includeSubDomains").is_none());
+    assert!(web_security_cache_contracts::forwarded_rfc7239_elements_fsm_loop(b"for=192.0.2.60;proto=https", 8).is_some());
+    assert!(web_security_cache_contracts::forwarded_rfc7239_elements_fsm_loop(b"bad", 8).is_none());
+    assert!(web_security_cache_contracts::cors_preflight_request_audit_loop(b"x-custom, content-type", true, 8).is_some());
+    assert!(web_security_cache_contracts::cors_preflight_request_audit_loop(b"*", true, 8).is_none());
 }
 
 #[test]
@@ -1231,6 +1349,43 @@ fn live_diff_domain7_chunked_http1_http2() {
         http2_contracts::h2_window_update_sequence_verify_loop(&[0], &[100], 2_147_483_600, 65535),
         None
     );
+
+    // 7. Wave 124-F3: Chunked incremental/trailer/ext, HTTP/1 framing/ETag/Accept, HTTP/2 & SWAR kernels
+    assert_eq!(
+        chunked_body_contracts::chunked_incremental_feed_resume_fsm_loop(wire, 4096),
+        Some((4, 5))
+    );
+    assert_eq!(
+        chunked_body_contracts::chunked_incremental_feed_resume_fsm_loop(b"Z\r\n", 4096),
+        None
+    );
+    assert_eq!(
+        chunked_body_contracts::chunked_trailer_allowlist_filter_loop(trailers, 8),
+        Some((2, trailers.len()))
+    );
+    assert_eq!(
+        chunked_body_contracts::chunked_trailer_allowlist_filter_loop(b"Host: evil.com\r\n\r\n", 8),
+        None
+    );
+    assert!(chunked_body_contracts::chunked_multi_extension_quoted_unescape_loop(b";ext=\"a\\\"b\"\r\n", 4).is_some());
+    assert!(chunked_body_contracts::chunked_multi_extension_quoted_unescape_loop(b";ext=\"unterminated\r\n", 4).is_none());
+    assert!(http1_framing_contracts::h1_pipelined_requests_framing_fsm_loop(req, 4).is_some());
+    assert!(http1_framing_contracts::h1_pipelined_requests_framing_fsm_loop(b"BAD\r\n\r\n", 4).is_none());
+    assert!(http1_framing_contracts::h1_content_encoding_and_accept_qvalue_loop(b"gzip;q=0.8, br;q=1.0", 8).is_some());
+    assert!(http1_framing_contracts::h1_content_encoding_and_accept_qvalue_loop(b"gzip;q=1.5", 8).is_none());
+    assert!(http1_framing_contracts::h1_conditional_etag_and_if_match_fsm_loop(b"W/\"abc\"", true, 8).is_some());
+    assert!(http1_framing_contracts::h1_conditional_etag_and_if_match_fsm_loop(b"W/\"abc\"", false, 8).is_none());
+    assert!(http2_contracts::h2_h2c_upgrade_and_preface_fsm_loop(
+        b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00"
+    ).is_some());
+    assert!(http2_contracts::h2_h2c_upgrade_and_preface_fsm_loop(
+        b"PRI * HTTP/1.1\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00"
+    ).is_none());
+    assert!(simd_header_contracts::simd_swar8_header_block_index_loop(b"Host: example.com\r\n\r\n", 8).is_some());
+    assert!(simd_header_contracts::simd_swar8_tchar_and_lowercase_scan_loop(b"content-type").is_some());
+    assert!(simd_header_contracts::simd_swar8_tchar_and_lowercase_scan_loop(b"bad header").is_none());
+    assert!(simd_header_contracts::simd_swar8_field_value_vchar_audit_loop(b"text/html; charset=utf-8").is_some());
+    assert!(simd_header_contracts::simd_swar8_field_value_vchar_audit_loop(b"bad\x00val").is_none());
 }
 '''
 
