@@ -9,6 +9,7 @@ use e2e_common::{
     SyncGate,
 };
 use marbhttp_h2::H2Event;
+#[cfg(not(feature = "h3-quic"))]
 use marbhttp_h3::{
     decode_varint, encode_h3_frame, encode_quic_packet_header, encode_varint_into, parse_quic_packet_header, H3Config, H3Connection, H3Event, H3Frame, QpackDecoder, QpackEncoder, QpackScratch, QuicPacketHeader,
 };
@@ -16,14 +17,17 @@ use marbhttp_header::span::{parse_request_secure_default, Request as SpanReq, Se
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+#[cfg(not(feature = "h3-quic"))]
+use std::net::UdpSocket;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(not(feature = "h3-quic"))]
 const QUIC_BENCH_DCID: &[u8] = b"mh-e2e01";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,6 +192,7 @@ fn summarize(ctx: MetricContext, mut samples_ns: Vec<u64>, wall: Duration) -> Be
     }
 }
 
+#[cfg(not(feature = "h3-quic"))]
 fn encode_quic_h3_datagram(pn: u8, stream_id: u64, h3_payload: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
     out.clear();
     let pkt_hdr = QuicPacketHeader::ShortOneRtt { spin_bit: false, key_phase: false, pn_len: 1, dcid: QUIC_BENCH_DCID };
@@ -198,6 +203,7 @@ fn encode_quic_h3_datagram(pn: u8, stream_id: u64, h3_payload: &[u8], out: &mut 
     Ok(())
 }
 
+#[cfg(not(feature = "h3-quic"))]
 fn decode_quic_h3_datagram(datagram: &[u8]) -> Result<(u8, u64, &[u8]), String> {
     let (pkt_hdr, hdr_len) = parse_quic_packet_header(datagram, QUIC_BENCH_DCID.len()).map_err(|e| format!("quic hdr dec: {e:?}"))?;
     match pkt_hdr {
@@ -268,6 +274,7 @@ fn start_tcp_server(cfg: RunCfg, mode: &'static str, serve_fn: fn(TcpListener, u
     Ok(ServerHandle { addr, isolation: "in-process", kind: ServerGuardKind::InProc { stop, srv: Some(srv), wake_tcp: Some((addr, cfg.server_threads)) } })
 }
 
+#[cfg(not(feature = "h3-quic"))]
 fn start_udp_server(cfg: RunCfg, mode: &'static str, serve_fn: fn(UdpSocket, usize, Option<Arc<AtomicBool>>)) -> Result<ServerHandle, String> {
     if cfg.isolate {
         return spawn_isolated_server(mode, cfg.server_threads);
@@ -343,6 +350,105 @@ fn serve_h1_loop(listener: TcpListener, server_threads: usize, stop: Option<Arc<
     });
 }
 
+fn serve_h1_proxy_loop(listener: TcpListener, server_threads: usize, stop: Option<Arc<AtomicBool>>) {
+    let Ok(up_listener) = TcpListener::bind("127.0.0.1:0") else { return };
+    let Ok(up_addr) = up_listener.local_addr() else { return };
+    let up_stop = stop.as_ref().map(Arc::clone);
+    let up_handle = thread::spawn(move || {
+        const UPSTREAM_BODY: &[u8] = br#"{"status":"ok","service":"upstream-origin","proxy":"marbhttp","items":[1,2,3,4]}"#;
+        let mut resp_bytes = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n", UPSTREAM_BODY.len()).into_bytes();
+        resp_bytes.extend_from_slice(UPSTREAM_BODY);
+        let resp_bytes: Arc<[u8]> = Arc::from(resp_bytes);
+        serve_tcp_loop(up_listener, up_stop, move |mut st| {
+            let _ = st.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut rbuf = Vec::with_capacity(4096);
+            let mut tmp = [0u8; 4096];
+            let mut req = SpanReq::default();
+            loop {
+                match st.read(&mut tmp) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => rbuf.extend_from_slice(&tmp[..n]),
+                }
+                loop {
+                    match parse_request_secure_default(&rbuf, &mut req) {
+                        Ok(SecureStatus::Complete(out)) => {
+                            rbuf.drain(..out.consumed);
+                            if st.write_all(&resp_bytes).is_err() {
+                                return;
+                            }
+                        }
+                        Ok(SecureStatus::Partial) => break,
+                        Err(_) => return,
+                    }
+                }
+            }
+        });
+    });
+
+    let pool: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::with_capacity(32)));
+    serve_tcp_multithreaded(listener, server_threads, stop.clone(), move |mut cli| {
+        let _ = cli.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut rbuf = Vec::with_capacity(4096);
+        let mut tmp = [0u8; 4096];
+        let mut req = SpanReq::default();
+        let mut up_rbuf = Vec::with_capacity(1024);
+        let mut up_body = Vec::with_capacity(256);
+        let mut fwd_req = Vec::with_capacity(256);
+        let mut resp_out = Vec::with_capacity(512);
+        loop {
+            match cli.read(&mut tmp) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => rbuf.extend_from_slice(&tmp[..n]),
+            }
+            loop {
+                match parse_request_secure_default(&rbuf, &mut req) {
+                    Ok(SecureStatus::Complete(out)) => {
+                        let path = std::str::from_utf8(req.path_slice(&rbuf)).unwrap_or("/health");
+                        fwd_req.clear();
+                        let _ = write!(fwd_req, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-By: marbhttp-proxy\r\nConnection: keep-alive\r\n\r\n");
+                        rbuf.drain(..out.consumed);
+
+                        let mut up_stream = match pool.lock().ok().and_then(|mut g| g.pop()) {
+                            Some(s) => s,
+                            None => match connect_tcp_stream(up_addr, "h1-proxy-up") {
+                                Ok(s) => s,
+                                Err(_) => return,
+                            },
+                        };
+                        let exchange_ok = up_stream.write_all(&fwd_req).is_ok() && read_http1_response_from(&mut up_stream, &mut up_rbuf, false, true, Some(&mut up_body)).is_ok();
+                        if !exchange_ok {
+                            let Ok(mut fresh) = connect_tcp_stream(up_addr, "h1-proxy-up") else { return };
+                            if fresh.write_all(&fwd_req).is_err() || read_http1_response_from(&mut fresh, &mut up_rbuf, false, true, Some(&mut up_body)).is_err() {
+                                return;
+                            }
+                            up_stream = fresh;
+                        }
+                        if let Ok(mut g) = pool.lock()
+                            && g.len() < 32
+                        {
+                            g.push(up_stream);
+                        }
+                        resp_out.clear();
+                        let _ = write!(resp_out, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n", up_body.len());
+                        resp_out.extend_from_slice(&up_body);
+                        if cli.write_all(&resp_out).is_err() {
+                            return;
+                        }
+                    }
+                    Ok(SecureStatus::Partial) => break,
+                    Err(_) => return,
+                }
+            }
+        }
+    });
+
+    if let Some(s) = stop {
+        s.store(true, Ordering::Release);
+    }
+    let _ = TcpStream::connect_timeout(&up_addr, Duration::from_millis(50));
+    let _ = up_handle.join();
+}
+
 fn serve_h2c_loop(listener: TcpListener, server_threads: usize, stop: Option<Arc<AtomicBool>>) {
     serve_tcp_multithreaded(listener, server_threads, stop, |st| serve_h2_conn(st, b"ok-h2", b"e2e"));
 }
@@ -367,6 +473,7 @@ fn serve_httpbin_loop(listener: TcpListener, server_threads: usize, stop: Option
     }
 }
 
+#[cfg(not(feature = "h3-quic"))]
 fn serve_h3_quic_udp_worker(srv_sock: UdpSocket, stop: Option<Arc<AtomicBool>>, stream_stride: u64, stream_offset: u64) {
     let _ = srv_sock.set_read_timeout(Some(Duration::from_millis(50)));
     let mut rbuf = [0u8; 4096];
@@ -394,6 +501,7 @@ fn serve_h3_quic_udp_worker(srv_sock: UdpSocket, stop: Option<Arc<AtomicBool>>, 
     }
 }
 
+#[cfg(not(feature = "h3-quic"))]
 fn serve_h3_quic_udp_loop(srv_sock: UdpSocket, server_threads: usize, stop: Option<Arc<AtomicBool>>) {
     let threads = server_threads.max(1);
     if threads == 1 {
@@ -416,17 +524,27 @@ fn serve_h3_quic_udp_loop(srv_sock: UdpSocket, server_threads: usize, stop: Opti
 
 fn run_serve_mode(mode: &str, server_threads: usize) -> ExitCode {
     match mode {
-        "h1" | "h2c" | "httpbin" => {
+        "h1" | "h1-proxy" | "h2c" | "httpbin" => {
             let Ok(listener) = TcpListener::bind("127.0.0.1:0") else { return ExitCode::FAILURE };
             let Ok(addr) = listener.local_addr() else { return ExitCode::FAILURE };
             announce_ready(addr);
             match mode {
                 "h1" => serve_h1_loop(listener, server_threads, None),
+                "h1-proxy" => serve_h1_proxy_loop(listener, server_threads, None),
                 "h2c" => serve_h2c_loop(listener, server_threads, None),
                 _ => serve_httpbin_loop(listener, server_threads, None),
             }
             ExitCode::SUCCESS
         }
+        #[cfg(feature = "h3-quic")]
+        "h3-quic" => match h3_quic_tls::serve_h3_quic_subprocess(server_threads) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("h3-quic server error: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        #[cfg(not(feature = "h3-quic"))]
         "h3-quic-udp" => {
             let Ok(sock) = UdpSocket::bind("127.0.0.1:0") else { return ExitCode::FAILURE };
             let Ok(addr) = sock.local_addr() else { return ExitCode::FAILURE };
@@ -480,6 +598,12 @@ fn run_h1_keepalive_bench(cfg: RunCfg) -> Result<BenchMetric, String> {
     let srv = start_tcp_server(cfg, "h1", serve_h1_loop)?;
     let opts = LoadOpts { iters: cfg.iters, warmup: cfg.warmup, concurrency: cfg.concurrency, target_rps: cfg.target_rps, server_pid: srv.server_pid(), isolation: srv.isolation };
     run_h1_request_case(srv.addr, "h1_keepalive_get", "http/1.1", b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n", opts)
+}
+
+fn run_h1_reverse_proxy_bench(cfg: RunCfg) -> Result<BenchMetric, String> {
+    let srv = start_tcp_server(cfg, "h1-proxy", serve_h1_proxy_loop)?;
+    let opts = LoadOpts { iters: cfg.iters, warmup: cfg.warmup, concurrency: cfg.concurrency, target_rps: cfg.target_rps, server_pid: srv.server_pid(), isolation: srv.isolation };
+    run_h1_request_case(srv.addr, "h1_reverse_proxy_get", "http/1.1-proxy", b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n", opts)
 }
 
 fn h2_process_buffered_frames(cli: &mut marbhttp_h2::H2Connection, raw_rx: &mut Vec<u8>, in_flight: &mut HashMap<u32, (Instant, bool)>, mut samples: Option<&mut Vec<u64>>) -> Result<usize, String> {
@@ -640,6 +764,7 @@ fn run_h2c_bench(cfg: RunCfg) -> Result<BenchMetric, String> {
     })
 }
 
+#[cfg(not(feature = "h3-quic"))]
 struct H3UdpClientState {
     qenc: QpackEncoder,
     qdec: QpackDecoder,
@@ -650,6 +775,7 @@ struct H3UdpClientState {
     rbuf: [u8; 4096],
 }
 
+#[cfg(not(feature = "h3-quic"))]
 impl H3UdpClientState {
     fn new() -> Self {
         Self {
@@ -692,7 +818,8 @@ impl H3UdpClientState {
     }
 }
 
-fn run_h3_quic_udp_bench(cfg: RunCfg) -> Result<BenchMetric, String> {
+#[cfg(not(feature = "h3-quic"))]
+fn run_h3_bench(cfg: RunCfg) -> Result<BenchMetric, String> {
     let srv = start_udp_server(cfg, "h3-quic-udp", serve_h3_quic_udp_loop)?;
     let addr = srv.addr;
     let ctx = MetricContext { name: "h3_udp_frame_roundtrip", protocol: "quic-h3-frame", load_mode: if cfg.target_rps > 0 { "open-loop" } else { "closed-loop" }, isolation: srv.isolation, server_pid: srv.server_pid() };
@@ -716,6 +843,347 @@ fn run_h3_quic_udp_bench(cfg: RunCfg) -> Result<BenchMetric, String> {
         }
         Ok(samples)
     })
+}
+
+#[cfg(feature = "h3-quic")]
+mod h3_quic_tls {
+    use super::{announce_ready, run_concurrent_workers, scheduled_instant, spawn_isolated_server, BenchMetric, MetricContext, RunCfg, ServerGuardKind, ServerHandle};
+    use marbhttp_h3::{H3Config, H3ErrorCode, QuinnH3BidiStream, QuinnH3Connection, QuinnH3StreamFrame};
+    use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+    use quinn::rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use quinn::rustls::crypto::{CryptoProvider, GetRandomFailed, KeyProvider, SecureRandom, WebPkiSupportedAlgorithms};
+    use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+    use quinn::rustls::sign::SigningKey;
+    use quinn::rustls::{DigitallySignedStruct, Error as RustlsError, SignatureScheme};
+    use quinn::{ClientConfig, Endpoint, ServerConfig};
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    const TEST_CERT_B64: &str = concat!(
+        "MIIBgjCCASmgAwIBAgIUYaLh6RLDI4oRGSVIzhW9NM2V8PgwCgYIKoZIzj0EAwIw",
+        "FjEUMBIGA1UEAwwLZXhhbXBsZS5jb20wIBcNMjYxMjI2MDMxOTQyWhgPMjEyNjEy",
+        "MDIwMzE5NDJaMBYxFDASBgNVBAMMC2V4YW1wbGUuY29tMFkwEwYHKoZIzj0CAQYI",
+        "KoZIzj0DAQcDQgAEszb9UyjAvp18Jn005tOBaLXREtJoJ1xV8uJ6YyrEUYhXpXLq",
+        "x3yUYPSHBFTFMwOxDz9ICV/0rprET1/VYxQFtaNTMFEwHQYDVR0OBBYEFEbqGiHQ",
+        "My7dLQXvmmDY8mKKjf9WMB8GA1UdIwQYMBaAFEbqGiHQMy7dLQXvmmDY8mKKjf9W",
+        "MA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDRwAwRAIgQh4UYrRqL0nTW0dZ",
+        "j4kLX3Hgomn1hHsxPJCC4DpFgBkCIDo+ruCeC6ylYJFE8ZoX2KayyL48yWroY/65",
+        "jxx1eK6n"
+    );
+
+    const TEST_KEY_B64: &str =
+        concat!("MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg6r7HVPuKgxlzkTQH", "GBzoBrwFp3QT/y8ldnHhfKPLKMShRANCAASzNv1TKMC+nXwmfTTm04FotdES0mgn", "XFXy4npjKsRRiFelcurHfJRg9IcEVMUzA7EPP0gJX/SumsRPX9VjFAW1");
+
+    fn decode_b64(input: &str) -> Result<Vec<u8>, String> {
+        let cleaned: Vec<u8> = input.bytes().filter(|b| !matches!(b, b'\n' | b'\r' | b' ')).collect();
+        let mut out = vec![0u8; (cleaned.len() / 4) * 3];
+        let (n, bad) = marbhttp_header_secure::base64::decode_standard_ct(&cleaned, &mut out).ok_or_else(|| "invalid base64 length/padding".to_string())?;
+        if bad != 0 {
+            return Err("invalid base64 byte".to_string());
+        }
+        out.truncate(n);
+        Ok(out)
+    }
+
+    #[derive(Debug)]
+    struct BenchRingProvider;
+
+    impl SecureRandom for BenchRingProvider {
+        fn fill(&self, buf: &mut [u8]) -> Result<(), GetRandomFailed> {
+            static COUNTER: AtomicU64 = AtomicU64::new(1);
+            for chunk in buf.chunks_mut(8) {
+                let mut h = RandomState::new().build_hasher();
+                h.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+                let bytes = h.finish().to_ne_bytes();
+                chunk.copy_from_slice(&bytes[..chunk.len()]);
+            }
+            Ok(())
+        }
+    }
+
+    impl KeyProvider for BenchRingProvider {
+        fn load_private_key(&self, key_der: PrivateKeyDer<'static>) -> Result<Arc<dyn SigningKey>, RustlsError> {
+            quinn::rustls::crypto::ring::sign::any_supported_type(&key_der)
+        }
+    }
+
+    fn crypto_provider() -> Arc<CryptoProvider> {
+        Arc::new(CryptoProvider {
+            cipher_suites: quinn::rustls::crypto::ring::DEFAULT_CIPHER_SUITES.to_vec(),
+            kx_groups: quinn::rustls::crypto::ring::DEFAULT_KX_GROUPS.to_vec(),
+            signature_verification_algorithms: WebPkiSupportedAlgorithms { all: &[], mapping: &[] },
+            secure_random: &BenchRingProvider,
+            key_provider: &BenchRingProvider,
+        })
+    }
+
+    #[derive(Debug)]
+    struct PinnedCertVerifier {
+        expected: Vec<u8>,
+    }
+
+    impl ServerCertVerifier for PinnedCertVerifier {
+        fn verify_server_cert(
+            &self, end_entity: &CertificateDer<'_>, _intermediates: &[CertificateDer<'_>], _server_name: &ServerName<'_>, _ocsp_response: &[u8], _now: UnixTime,
+        ) -> Result<ServerCertVerified, RustlsError> {
+            if end_entity.as_ref() == self.expected.as_slice() {
+                Ok(ServerCertVerified::assertion())
+            } else {
+                Err(RustlsError::InvalidCertificate(quinn::rustls::CertificateError::UnknownIssuer))
+            }
+        }
+
+        fn verify_tls12_signature(&self, _message: &[u8], _cert: &CertificateDer<'_>, _dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, RustlsError> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn verify_tls13_signature(&self, _message: &[u8], _cert: &CertificateDer<'_>, _dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, RustlsError> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            vec![SignatureScheme::ECDSA_NISTP256_SHA256, SignatureScheme::ECDSA_NISTP384_SHA384, SignatureScheme::ED25519]
+        }
+    }
+
+    fn build_server_config() -> Result<(ServerConfig, Vec<u8>), String> {
+        let cert_der = decode_b64(TEST_CERT_B64)?;
+        let key_der = decode_b64(TEST_KEY_B64)?;
+        let mut tls_server = quinn::rustls::ServerConfig::builder_with_provider(crypto_provider())
+            .with_protocol_versions(&[&quinn::rustls::version::TLS13])
+            .map_err(|e| format!("tls13 server config: {e}"))?
+            .with_no_client_auth()
+            .with_single_cert(vec![CertificateDer::from(cert_der.clone())], PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der)))
+            .map_err(|e| format!("tls cert/key: {e}"))?;
+        tls_server.alpn_protocols = vec![b"h3".to_vec()];
+        let quic_srv = QuicServerConfig::try_from(tls_server).map_err(|e| format!("quic server config: {e}"))?;
+        Ok((ServerConfig::with_crypto(Arc::new(quic_srv)), cert_der))
+    }
+
+    fn build_client_config(cert_der: Vec<u8>) -> Result<ClientConfig, String> {
+        let mut tls_client = quinn::rustls::ClientConfig::builder_with_provider(crypto_provider())
+            .with_protocol_versions(&[&quinn::rustls::version::TLS13])
+            .map_err(|e| format!("tls13 client config: {e}"))?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(PinnedCertVerifier { expected: cert_der }))
+            .with_no_client_auth();
+        tls_client.alpn_protocols = vec![b"h3".to_vec()];
+        let quic_cli = QuicClientConfig::try_from(tls_client).map_err(|e| format!("quic client config: {e}"))?;
+        Ok(ClientConfig::new(Arc::new(quic_cli)))
+    }
+
+    async fn handle_request_stream(mut stream: QuinnH3BidiStream) {
+        let mut saw_headers = false;
+        while let Ok(Some(frame)) = stream.recv_frame().await {
+            if matches!(frame, QuinnH3StreamFrame::RequestHeaders(_)) {
+                saw_headers = true;
+            }
+        }
+        if !saw_headers {
+            return;
+        }
+        let resp_hdrs: [(&[u8], &[u8]); 3] = [(b":status", b"200"), (b"content-type", b"text/plain"), (b"content-length", b"5")];
+        if stream.send_response(&resp_hdrs, false).await.is_ok() {
+            let _ = stream.send_data(b"ok-h3", true).await;
+        }
+    }
+
+    async fn serve_h3_quic_conn(conn: quinn::Connection) {
+        let Ok(h3) = QuinnH3Connection::new_server(conn, H3Config::new()) else {
+            return;
+        };
+        if h3.open_control_streams().await.is_err() {
+            return;
+        }
+        let uni_h3 = h3.clone();
+        let uni_task = tokio::spawn(async move {
+            let _ = uni_h3.drive_uni_streams().await;
+        });
+        while let Ok(stream) = h3.accept_request_stream().await {
+            tokio::spawn(handle_request_stream(stream));
+        }
+        uni_task.abort();
+    }
+
+    pub fn serve_h3_quic_subprocess(server_threads: usize) -> Result<(), String> {
+        let (server_cfg, _) = build_server_config()?;
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(server_threads.max(1)).enable_all().build().map_err(|e| format!("tokio runtime: {e}"))?;
+        rt.block_on(async move {
+            let bind_addr: SocketAddr = "127.0.0.1:0".parse().map_err(|e| format!("addr: {e}"))?;
+            let endpoint = Endpoint::server(server_cfg, bind_addr).map_err(|e| format!("quic bind: {e}"))?;
+            let local = endpoint.local_addr().map_err(|e| e.to_string())?;
+            announce_ready(local);
+            while let Some(incoming) = endpoint.accept().await {
+                tokio::spawn(async move {
+                    if let Ok(conn) = incoming.await {
+                        serve_h3_quic_conn(conn).await;
+                    }
+                });
+            }
+            Ok(())
+        })
+    }
+
+    fn start_h3_quic_server(cfg: RunCfg) -> Result<ServerHandle, String> {
+        if cfg.isolate {
+            return spawn_isolated_server("h3-quic", cfg.server_threads);
+        }
+        let (server_cfg, _) = build_server_config()?;
+        let (tx, rx) = std::sync::mpsc::channel::<Result<SocketAddr, String>>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let srv_stop = Arc::clone(&stop);
+        let srv_threads = cfg.server_threads.max(1);
+        let srv = thread::spawn(move || {
+            let rt = match tokio::runtime::Builder::new_multi_thread().worker_threads(srv_threads).enable_all().build() {
+                Ok(rt) => rt,
+                Err(e) => {
+                    let _ = tx.send(Err(format!("tokio runtime: {e}")));
+                    return;
+                }
+            };
+            rt.block_on(async move {
+                let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("loopback addr");
+                let endpoint = match Endpoint::server(server_cfg, bind_addr) {
+                    Ok(ep) => ep,
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("quic server bind: {e}")));
+                        return;
+                    }
+                };
+                let local = match endpoint.local_addr() {
+                    Ok(a) => a,
+                    Err(e) => {
+                        let _ = tx.send(Err(e.to_string()));
+                        return;
+                    }
+                };
+                let _ = tx.send(Ok(local));
+                loop {
+                    if srv_stop.load(Ordering::Acquire) {
+                        endpoint.close(0u32.into(), b"done");
+                        break;
+                    }
+                    match tokio::time::timeout(Duration::from_millis(20), endpoint.accept()).await {
+                        Ok(Some(incoming)) => {
+                            tokio::spawn(async move {
+                                if let Ok(conn) = incoming.await {
+                                    serve_h3_quic_conn(conn).await;
+                                }
+                            });
+                        }
+                        Ok(None) => break,
+                        Err(_) => {}
+                    }
+                }
+            });
+        });
+        let addr = rx.recv().map_err(|_| "h3-quic server thread exited before ready".to_string())??;
+        Ok(ServerHandle { addr, isolation: "in-process", kind: ServerGuardKind::InProc { stop, srv: Some(srv), wake_tcp: None } })
+    }
+
+    async fn run_one_h3_stream(client: QuinnH3Connection, t0: Instant) -> Result<u64, String> {
+        let mut s = client.open_request_stream().await.map_err(|e| format!("h3 open stream: {e:?}"))?;
+        s.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/")], true).await.map_err(|e| format!("h3 send req: {e:?}"))?;
+        let mut got_2xx = false;
+        let mut got_body = false;
+        while let Some(frame) = tokio::time::timeout(Duration::from_secs(5), s.recv_frame()).await.map_err(|_| "h3 recv timeout".to_string())?.map_err(|e| format!("h3 recv: {e:?}"))? {
+            match frame {
+                QuinnH3StreamFrame::ResponseHeaders(resp) => got_2xx = (200..300).contains(&resp.status),
+                QuinnH3StreamFrame::Data { data, .. } if !data.is_empty() => got_body = true,
+                _ => {}
+            }
+        }
+        if !got_2xx || !got_body {
+            return Err(format!("h3 invalid response: status_2xx={got_2xx} body={got_body}"));
+        }
+        Ok(t0.elapsed().as_nanos() as u64)
+    }
+
+    async fn run_h3_phase(client: &QuinnH3Connection, worker_idx: usize, cfg: RunCfg, iters: usize, record_samples: bool) -> Result<Vec<u64>, String> {
+        let max_in_flight = cfg.h2_in_flight.clamp(1, 32);
+        let mut join_set: tokio::task::JoinSet<Result<u64, String>> = tokio::task::JoinSet::new();
+        let mut samples = if record_samples { Vec::with_capacity(iters) } else { Vec::new() };
+        let worker_start = Instant::now();
+        let target_rps = if record_samples { cfg.target_rps } else { 0 };
+        let mut sent = 0usize;
+
+        while sent < iters || !join_set.is_empty() {
+            while sent < iters && join_set.len() < max_in_flight {
+                let t0 = if target_rps > 0 {
+                    let due = scheduled_instant(worker_start, worker_idx, sent, cfg.concurrency, target_rps);
+                    let now = Instant::now();
+                    if due > now {
+                        if join_set.is_empty() {
+                            tokio::time::sleep(due - now).await;
+                        } else {
+                            break;
+                        }
+                    }
+                    due
+                } else {
+                    Instant::now()
+                };
+                join_set.spawn(run_one_h3_stream(client.clone(), t0));
+                sent += 1;
+            }
+            if let Some(res) = join_set.join_next().await {
+                let ns = res.map_err(|e| format!("h3 stream task join: {e}"))??;
+                if record_samples {
+                    samples.push(ns);
+                }
+            }
+        }
+        Ok(samples)
+    }
+
+    pub fn run_h3_quic_tls_bench(cfg: RunCfg) -> Result<BenchMetric, String> {
+        let srv = start_h3_quic_server(cfg)?;
+        let addr = srv.addr;
+        let cert_der = decode_b64(TEST_CERT_B64)?;
+        let ctx = MetricContext { name: "h3_quic_tls_get", protocol: "http/3", load_mode: if cfg.target_rps > 0 { "open-loop" } else { "closed-loop" }, isolation: srv.isolation, server_pid: srv.server_pid() };
+        run_concurrent_workers(cfg.concurrency, cfg.iters, "h3-quic", ctx, move |worker_idx, gate| {
+            let client_cfg = build_client_config(cert_der.clone())?;
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| format!("h3 client rt: {e}"))?;
+            rt.block_on(async move {
+                let bind_addr: SocketAddr = "127.0.0.1:0".parse().map_err(|e| format!("addr: {e}"))?;
+                let mut ep = Endpoint::client(bind_addr).map_err(|e| format!("h3 client bind: {e}"))?;
+                ep.set_default_client_config(client_cfg);
+                let conn = tokio::time::timeout(Duration::from_secs(5), ep.connect(addr, "example.com").map_err(|e| format!("h3 connect: {e}"))?)
+                    .await
+                    .map_err(|_| "h3 QUIC+TLS handshake timed out".to_string())?
+                    .map_err(|e| format!("h3 handshake: {e}"))?;
+                let client = QuinnH3Connection::new_client(conn, H3Config::new()).map_err(|e| format!("h3 client init: {e:?}"))?;
+                client.open_control_streams().await.map_err(|e| format!("h3 control streams: {e:?}"))?;
+                let uni_cli = client.clone();
+                let uni_task = tokio::spawn(async move {
+                    let _ = uni_cli.drive_uni_streams().await;
+                });
+
+                if cfg.warmup > 0 {
+                    let _ = run_h3_phase(&client, worker_idx, cfg, cfg.warmup, false).await?;
+                }
+                if !gate.arrive() {
+                    uni_task.abort();
+                    return Err("h3 warmup aborted by sibling worker".into());
+                }
+                let samples = run_h3_phase(&client, worker_idx, cfg, cfg.iters, true).await?;
+                client.close(H3ErrorCode::NoError, b"done");
+                uni_task.abort();
+                ep.wait_idle().await;
+                Ok(samples)
+            })
+        })
+    }
+}
+
+#[cfg(feature = "h3-quic")]
+fn run_h3_bench(cfg: RunCfg) -> Result<BenchMetric, String> {
+    h3_quic_tls::run_h3_quic_tls_bench(cfg)
 }
 
 #[derive(Clone, Copy)]
@@ -869,10 +1337,11 @@ fn run_rattle_corpus_case(addr: SocketAddr, opts: LoadOpts) -> Result<BenchMetri
 }
 
 fn run_all(cfg: RunCfg, rattle_corpus: bool) -> Result<Vec<BenchMetric>, String> {
-    let mut metrics = Vec::with_capacity(8);
+    let mut metrics = Vec::with_capacity(9);
     metrics.push(run_h1_keepalive_bench(cfg)?);
+    metrics.push(run_h1_reverse_proxy_bench(cfg)?);
     metrics.push(run_h2c_bench(cfg)?);
-    metrics.push(run_h3_quic_udp_bench(cfg)?);
+    metrics.push(run_h3_bench(cfg)?);
 
     let srv = start_tcp_server(cfg, "httpbin", serve_httpbin_loop)?;
     let load_opts = LoadOpts { iters: cfg.iters, warmup: cfg.warmup, concurrency: cfg.concurrency, target_rps: cfg.target_rps, server_pid: srv.server_pid(), isolation: srv.isolation };
@@ -911,7 +1380,13 @@ fn format_json(cli: &E2eCli, metrics: &[BenchMetric]) -> String {
         }
         let _ = write!(
             out,
-            "{{\"name\":\"{}\",\"protocol\":\"{}\",\"load_mode\":\"{}\",\"isolation\":\"{}\",\"requests\":{},\"elapsed_ms\":{:.3},\"rps\":{:.1},\"p50_us\":{:.2},\"p95_us\":{:.2},\"p99_us\":{:.2},\"p999_us\":{:.2},\"max_us\":{:.2},\"rss_kib\":{},\"pss_kib\":{},\"server_rss_kib\":{},\"server_pss_kib\":{},\"client_rss_kib\":{},\"client_pss_kib\":{}}}",
+            concat!(
+                "{{\"name\":\"{}\",\"protocol\":\"{}\",\"load_mode\":\"{}\",\"isolation\":\"{}\",",
+                "\"requests\":{},\"elapsed_ms\":{:.3},\"rps\":{:.1},\"p50_us\":{:.2},",
+                "\"p95_us\":{:.2},\"p99_us\":{:.2},\"p999_us\":{:.2},\"max_us\":{:.2},",
+                "\"rss_kib\":{},\"pss_kib\":{},\"server_rss_kib\":{},\"server_pss_kib\":{},",
+                "\"client_rss_kib\":{},\"client_pss_kib\":{}}}"
+            ),
             m.name,
             m.protocol,
             m.load_mode,
@@ -956,9 +1431,20 @@ fn format_table(metrics: &[BenchMetric]) -> String {
 fn main() -> ExitCode {
     let cli = parse_cli(std::env::args().skip(1)).unwrap_or_else(die_arg);
     if cli.help {
-        println!(
-            "Usage: e2e_bench [OPTIONS]\n\nOptions:\n  --iters <N>           Requests per worker (default: 200; 32 with --self-test).\n  --warmup <N>          Unmeasured warmup requests per worker before timing (default: 32; 4 with --self-test).\n  --concurrency <N>     Concurrent client workers (default: 4; 2 with --self-test).\n  --h2-in-flight <N>    Max concurrent multiplexed HTTP/2 streams per worker (default: 8; 4 with --self-test).\n  --server-threads <N>  Multi-threaded server listener/worker threads (default: 2).\n  --target-rps <N>      Enable open-loop pacing at target RPS (measures queueing latency).\n  --rattle-corpus       Also replay bench/rattle-benchmark/corpus.jsonl against httpbin_mh.\n  --self-test           Fast deterministic smoke run verifying all E2E loops.\n  --json                Emit machine-readable JSON report to stdout.\n  --serve <MODE>        Internal isolated server subprocess mode (h1|h2c|h3-quic-udp|httpbin).\n  -h, --help            Print this help message and exit."
-        );
+        println!(concat!(
+            "Usage: e2e_bench [OPTIONS]\n\nOptions:\n",
+            "  --iters <N>           Requests per worker (default: 200; 32 with --self-test).\n",
+            "  --warmup <N>          Unmeasured warmup requests per worker before timing (default: 32; 4 with --self-test).\n",
+            "  --concurrency <N>     Concurrent client workers (default: 4; 2 with --self-test).\n",
+            "  --h2-in-flight <N>    Max concurrent multiplexed HTTP/2 & HTTP/3 streams per worker (default: 8; 4 with --self-test).\n",
+            "  --server-threads <N>  Multi-threaded server listener/worker threads (default: 2).\n",
+            "  --target-rps <N>      Enable open-loop pacing at target RPS (measures queueing latency).\n",
+            "  --rattle-corpus       Also replay bench/rattle-benchmark/corpus.jsonl against httpbin_mh.\n",
+            "  --self-test           Fast deterministic smoke run verifying all E2E loops.\n",
+            "  --json                Emit machine-readable JSON report to stdout.\n",
+            "  --serve <MODE>        Internal isolated server subprocess mode (h1|h1-proxy|h2c|h3-quic|h3-quic-udp|httpbin).\n",
+            "  -h, --help            Print this help message and exit."
+        ));
         return ExitCode::SUCCESS;
     }
     if let Some(mode) = cli.serve.as_deref() {
@@ -1013,10 +1499,13 @@ mod tests {
         assert!(validate_http1_status_2xx("HTTP/1.1 404 Not Found\r\n\r\n").is_err());
         assert!(validate_http1_status_2xx("HTTP/1.1 500 Internal Server Error\r\n\r\n").is_err());
         assert!(validate_http1_status_2xx("GARBAGE 200 OK\r\n\r\n").is_err());
-        let mut pkt = Vec::new();
-        encode_quic_h3_datagram(7, 12, b"\x00\x02ok", &mut pkt).expect("quic pkt enc");
-        let (pn, sid, payload) = decode_quic_h3_datagram(&pkt).expect("quic pkt dec");
-        assert_eq!((pn, sid, payload), (7, 12, b"\x00\x02ok".as_slice()));
+        #[cfg(not(feature = "h3-quic"))]
+        {
+            let mut pkt = Vec::new();
+            encode_quic_h3_datagram(7, 12, b"\x00\x02ok", &mut pkt).expect("quic pkt enc");
+            let (pn, sid, payload) = decode_quic_h3_datagram(&pkt).expect("quic pkt dec");
+            assert_eq!((pn, sid, payload), (7, 12, b"\x00\x02ok".as_slice()));
+        }
     }
 
     #[test]
@@ -1024,9 +1513,15 @@ mod tests {
         let cli = parse_cli(["--self-test", "--json", "--rattle-corpus", "--iters", "8", "--warmup", "4", "--concurrency", "2", "--h2-in-flight", "4", "--server-threads", "2"]).unwrap();
         let cfg = RunCfg { iters: cli.iters, warmup: cli.warmup, concurrency: cli.concurrency, h2_in_flight: cli.h2_in_flight, server_threads: cli.server_threads, target_rps: cli.target_rps, isolate: false };
         let metrics = run_all(cfg, cli.rattle_corpus).expect("e2e self-test should pass");
-        assert_eq!(metrics.len(), 8);
-        assert!(metrics.iter().any(|m| m.name == "h3_udp_frame_roundtrip" && m.protocol == "quic-h3-frame"));
-        assert!(!metrics.iter().any(|m| m.protocol == "http/3"));
+        assert_eq!(metrics.len(), 9);
+        assert!(metrics.iter().any(|m| m.name == "h1_reverse_proxy_get" && m.protocol == "http/1.1-proxy"));
+        #[cfg(feature = "h3-quic")]
+        assert!(metrics.iter().any(|m| m.name == "h3_quic_tls_get" && m.protocol == "http/3"));
+        #[cfg(not(feature = "h3-quic"))]
+        {
+            assert!(metrics.iter().any(|m| m.name == "h3_udp_frame_roundtrip" && m.protocol == "quic-h3-frame"));
+            assert!(!metrics.iter().any(|m| m.protocol == "http/3"));
+        }
         for m in &metrics {
             assert_eq!(m.requests, 16);
             assert!(m.rps > 0.0, "expected positive rps for {}", m.name);
@@ -1040,7 +1535,7 @@ mod tests {
         assert!(root.iter().any(|(k, _)| k == "h2_in_flight"));
         assert!(root.iter().any(|(k, _)| k == "server_threads"));
         let benches = root.iter().find(|(k, _)| k == "benchmarks").map(|(_, v)| v);
-        assert!(matches!(benches, Some(JVal::Arr(arr)) if arr.len() == 8));
+        assert!(matches!(benches, Some(JVal::Arr(arr)) if arr.len() == 9));
         let table = format_table(&metrics);
         assert!(table.contains("srv_pss"), "table output must include srv_pss column: {table}");
     }
