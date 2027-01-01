@@ -1,3 +1,4 @@
+use crate::tiers::{assert_range_simd_vs_scalar, assert_req_simd_vs_scalar, assert_resp_simd_vs_scalar, assert_uri_simd_vs_scalar, with_all_tiers};
 use marbhttp_header::lazy::{self, LazyHead};
 use marbhttp_header::range::{parse_byte_ranges_into, ByteRangeSpec, RangeError};
 use marbhttp_header::span::{self, Error as SpanError, Request, Response, SecureConfig, SecureError, SecureResponseStatus, SecureStatus, Span};
@@ -13,39 +14,46 @@ fn pipelined_requests_batch_complete_partial_capacity_and_error() {
     wire.extend_from_slice(r1);
     wire.extend_from_slice(r2);
 
-    let mut out = [Request::default(), Request::default(), Request::default(), Request::default()];
-    let (n, consumed) = span::parse_requests_batch(&wire, &mut out).expect("batch parse ok");
-    assert_eq!(n, 3);
-    assert_eq!(consumed, wire.len());
-    assert_eq!(out[0].method.as_slice(&wire[..r0.len()]), b"GET");
-    assert_eq!(out[0].count, 1);
-    assert_eq!(out[1].path.as_slice(&wire[r0.len()..r0.len() + r1.len()]), b"/small");
-    assert_eq!(out[1].count, 2);
-    assert_eq!(out[2].method.as_slice(&wire[r0.len() + r1.len()..]), b"POST");
-    assert_eq!(out[2].count, 3);
-
-    let mut small_out = [Request::default(), Request::default()];
-    let (n2, c2) = span::parse_requests_batch(&wire, &mut small_out).expect("cap batch ok");
-    assert_eq!(n2, 2);
-    assert_eq!(c2, r0.len() + r1.len());
-
-    let (n0, c0) = span::parse_requests_batch(&wire, &mut [] as &mut [Request]).expect("empty out ok");
-    assert_eq!((n0, c0), (0, 0));
-
-    let mut with_partial = wire.clone();
-    with_partial.extend_from_slice(b"GET /partial HTTP/1.1\r\nHost: p.test\r\n");
-    let (np, cp) = span::parse_requests_batch(&with_partial, &mut out).expect("partial tail ok");
-    assert_eq!(np, 3);
-    assert_eq!(cp, wire.len());
-
-    let mut single = Request::default();
-    let c_single = span::parse_request(&wire, &mut single).expect("single pipelined ok");
-    assert_eq!(c_single, r0.len());
-    assert_eq!(single.count, 1);
-
     let mut with_bad = r0.to_vec();
     with_bad.extend_from_slice(b"BAD\x00 / HTTP/1.1\r\nHost: x\r\n\r\n");
-    assert_eq!(span::parse_requests_batch(&with_bad, &mut out), Err(SpanError::Invalid));
+
+    for raw in [r0.as_slice(), r1.as_slice(), r2.as_slice(), &with_bad] {
+        let _ = assert_req_simd_vs_scalar::<64>("batch_req_item", raw);
+    }
+    with_all_tiers("pipelined_requests_batch", || {
+        let mut out = [Request::default(), Request::default(), Request::default(), Request::default()];
+        let (n, consumed) = span::parse_requests_batch(&wire, &mut out).expect("batch parse ok");
+        assert_eq!(n, 3);
+        assert_eq!(consumed, wire.len());
+        assert_eq!(out[0].method.as_slice(&wire[..r0.len()]), b"GET");
+        assert_eq!(out[0].count, 1);
+        assert_eq!(out[1].path.as_slice(&wire[r0.len()..r0.len() + r1.len()]), b"/small");
+        assert_eq!(out[1].count, 2);
+        assert_eq!(out[2].method.as_slice(&wire[r0.len() + r1.len()..]), b"POST");
+        assert_eq!(out[2].count, 3);
+
+        let mut small_out = [Request::default(), Request::default()];
+        let (n2, c2) = span::parse_requests_batch(&wire, &mut small_out).expect("cap batch ok");
+        assert_eq!(n2, 2);
+        assert_eq!(c2, r0.len() + r1.len());
+
+        let (n0, c0) = span::parse_requests_batch(&wire, &mut [] as &mut [Request]).expect("empty out ok");
+        assert_eq!((n0, c0), (0, 0));
+
+        let mut with_partial = wire.clone();
+        with_partial.extend_from_slice(b"GET /partial HTTP/1.1\r\nHost: p.test\r\n");
+        let (np, cp) = span::parse_requests_batch(&with_partial, &mut out).expect("partial tail ok");
+        assert_eq!(np, 3);
+        assert_eq!(cp, wire.len());
+
+        let mut single = Request::default();
+        let c_single = span::parse_request(&wire, &mut single).expect("single pipelined ok");
+        assert_eq!(c_single, r0.len());
+        assert_eq!(single.count, 1);
+
+        assert_eq!(span::parse_requests_batch(&with_bad, &mut out), Err(SpanError::Invalid));
+        (n, consumed, np, cp)
+    });
 }
 
 #[test]
@@ -57,22 +65,28 @@ fn pipelined_responses_batch_complete_partial_and_error() {
     wire.extend_from_slice(p1);
     wire.extend_from_slice(b"HTTP/1.1 200 OK\r\nDate: Wed");
 
-    let mut out = [Response::default(), Response::default(), Response::default()];
-    let (n, consumed) = span::parse_responses_batch(&wire, &mut out).expect("resp batch ok");
-    assert_eq!(n, 2);
-    assert_eq!(consumed, p0.len() + p1.len());
-    assert_eq!(out[0].code, 200);
-    assert_eq!(out[0].count, 1);
-    assert_eq!(out[1].code, 204);
-    assert_eq!(out[1].count, 2);
-
-    let mut single = Response::default();
-    assert_eq!(span::parse_response(&wire, &mut single).expect("single resp ok"), p0.len());
-    assert_eq!(single.code, 200);
-
     let mut bad = p0.to_vec();
     bad.extend_from_slice(b"HTXP/1.1 200 OK\r\n\r\n");
-    assert_eq!(span::parse_responses_batch(&bad, &mut out), Err(SpanError::Invalid));
+    for raw in [p0.as_slice(), p1.as_slice(), &bad] {
+        let _ = assert_resp_simd_vs_scalar::<64>("batch_resp_item", raw);
+    }
+    with_all_tiers("pipelined_responses_batch", || {
+        let mut out = [Response::default(), Response::default(), Response::default()];
+        let (n, consumed) = span::parse_responses_batch(&wire, &mut out).expect("resp batch ok");
+        assert_eq!(n, 2);
+        assert_eq!(consumed, p0.len() + p1.len());
+        assert_eq!(out[0].code, 200);
+        assert_eq!(out[0].count, 1);
+        assert_eq!(out[1].code, 204);
+        assert_eq!(out[1].count, 2);
+
+        let mut single = Response::default();
+        assert_eq!(span::parse_response(&wire, &mut single).expect("single resp ok"), p0.len());
+        assert_eq!(single.code, 200);
+
+        assert_eq!(span::parse_responses_batch(&bad, &mut out), Err(SpanError::Invalid));
+        (n, consumed, out[0].code, out[1].code)
+    });
 }
 
 #[test]
@@ -84,19 +98,25 @@ fn pipelined_lazy_heads_batch_complete_partial_and_lookup() {
     wire.extend_from_slice(r1);
     wire.extend_from_slice(b"GET /three HTTP/1.1\r\nHost: inc");
 
-    let mut out = [LazyHead::default(); 4];
-    let (n, consumed) = lazy::parse_heads_batch(&wire, &mut out).expect("lazy batch ok");
-    assert_eq!(n, 2);
-    assert_eq!(consumed, r0.len() + r1.len());
+    for raw in [r0.as_slice(), r1.as_slice()] {
+        let _ = assert_req_simd_vs_scalar::<64>("lazy_batch_item", raw);
+    }
+    with_all_tiers("pipelined_lazy_heads_batch", || {
+        let mut out = [LazyHead::default(); 4];
+        let (n, consumed) = lazy::parse_heads_batch(&wire, &mut out).expect("lazy batch ok");
+        assert_eq!(n, 2);
+        assert_eq!(consumed, r0.len() + r1.len());
 
-    let s0 = &wire[..r0.len()];
-    let s1 = &wire[r0.len()..r0.len() + r1.len()];
-    assert_eq!(out[0].path.as_slice(s0), b"/one");
-    assert_eq!(lazy::get_header(s0, &out[0], b"host").map(|sp| sp.as_slice(s0)), Some(&b"one.example"[..]));
-    assert_eq!(out[1].path.as_slice(s1), b"/two");
-    assert_eq!(lazy::get_header(s1, &out[1], b"x-custom-long-header").map(|sp| sp.as_slice(s1)), Some(&b"val-two"[..]));
+        let s0 = &wire[..r0.len()];
+        let s1 = &wire[r0.len()..r0.len() + r1.len()];
+        assert_eq!(out[0].path.as_slice(s0), b"/one");
+        assert_eq!(lazy::get_header(s0, &out[0], b"host").map(|sp| sp.as_slice(s0)), Some(&b"one.example"[..]));
+        assert_eq!(out[1].path.as_slice(s1), b"/two");
+        assert_eq!(lazy::get_header(s1, &out[1], b"x-custom-long-header").map(|sp| sp.as_slice(s1)), Some(&b"val-two"[..]));
 
-    assert_eq!(lazy::parse_heads_batch(&wire, &mut []).expect("empty lazy batch ok"), (0, 0));
+        assert_eq!(lazy::parse_heads_batch(&wire, &mut []).expect("empty lazy batch ok"), (0, 0));
+        (n, consumed)
+    });
 }
 
 #[test]
@@ -170,66 +190,79 @@ fn secure_three_header_post_fast_path_and_rejections() {
 
 #[test]
 fn byte_range_short_mid_and_wide_boundaries() {
-    let mut out = [ByteRangeSpec::Suffix(0); 8];
+    let _ = assert_range_simd_vs_scalar("range_short_1", b"bytes=0-9", 8);
+    let _ = assert_range_simd_vs_scalar("range_mid_26", b"bytes=0-499, 500-999, -500", 8);
+    let _ = assert_range_simd_vs_scalar("range_mid_34", b"bytes=0-99, 200-299, 400-499, 600-", 8);
+    let _ = assert_range_simd_vs_scalar("range_wide", b"bytes=0-99, 200-299, 400-499, 600-699, -9999", 8);
+    let _ = assert_range_simd_vs_scalar("range_inv_bounds", b"bytes=10-5", 8);
+    with_all_tiers("byte_range_short_mid_wide", || {
+        let mut out = [ByteRangeSpec::Suffix(0); 8];
 
-    let n1 = parse_byte_ranges_into(b"bytes=0-9", &mut out).expect("short range");
-    assert_eq!(&out[..n1], &[ByteRangeSpec::FromTo(0, 9)]);
+        let n1 = parse_byte_ranges_into(b"bytes=0-9", &mut out).expect("short range");
+        assert_eq!(&out[..n1], &[ByteRangeSpec::FromTo(0, 9)]);
 
-    let n2 = parse_byte_ranges_into(b"bytes=-500", &mut out).expect("short suffix");
-    assert_eq!(&out[..n2], &[ByteRangeSpec::Suffix(500)]);
+        let n2 = parse_byte_ranges_into(b"bytes=-500", &mut out).expect("short suffix");
+        assert_eq!(&out[..n2], &[ByteRangeSpec::Suffix(500)]);
 
-    let n3 = parse_byte_ranges_into(b"bytes=1234-", &mut out).expect("4-digit open");
-    assert_eq!(&out[..n3], &[ByteRangeSpec::From(1234)]);
+        let n3 = parse_byte_ranges_into(b"bytes=1234-", &mut out).expect("4-digit open");
+        assert_eq!(&out[..n3], &[ByteRangeSpec::From(1234)]);
 
-    let n4 = parse_byte_ranges_into(b"bytes=0-499, 500-999, -500", &mut out).expect("26B multi-range");
-    assert_eq!(&out[..n4], &[ByteRangeSpec::FromTo(0, 499), ByteRangeSpec::FromTo(500, 999), ByteRangeSpec::Suffix(500)]);
+        let n4 = parse_byte_ranges_into(b"bytes=0-499, 500-999, -500", &mut out).expect("26B multi-range");
+        assert_eq!(&out[..n4], &[ByteRangeSpec::FromTo(0, 499), ByteRangeSpec::FromTo(500, 999), ByteRangeSpec::Suffix(500)]);
 
-    let n5 = parse_byte_ranges_into(b"bytes=0-99, 200-299, 400-499, 600-", &mut out).expect("34B multi-range");
-    assert_eq!(&out[..n5], &[ByteRangeSpec::FromTo(0, 99), ByteRangeSpec::FromTo(200, 299), ByteRangeSpec::FromTo(400, 499), ByteRangeSpec::From(600)]);
+        let n5 = parse_byte_ranges_into(b"bytes=0-99, 200-299, 400-499, 600-", &mut out).expect("34B multi-range");
+        assert_eq!(&out[..n5], &[ByteRangeSpec::FromTo(0, 99), ByteRangeSpec::FromTo(200, 299), ByteRangeSpec::FromTo(400, 499), ByteRangeSpec::From(600)]);
 
-    let n6 = parse_byte_ranges_into(b"bytes=0-99, 200-299, 400-499, 600-699, -9999", &mut out).expect(">38B multi-range");
-    assert_eq!(n6, 5);
-    assert_eq!(out[4], ByteRangeSpec::Suffix(9999));
+        let n6 = parse_byte_ranges_into(b"bytes=0-99, 200-299, 400-499, 600-699, -9999", &mut out).expect(">38B multi-range");
+        assert_eq!(n6, 5);
+        assert_eq!(out[4], ByteRangeSpec::Suffix(9999));
 
-    let n0 = parse_byte_ranges_into(b"bytes=-0", &mut out).expect("suffix 0 syntactically valid");
-    assert_eq!(&out[..n0], &[ByteRangeSpec::Suffix(0)]);
-    assert_eq!(parse_byte_ranges_into(b"bytes=-", &mut out), Err(RangeError::InvalidSyntax));
-    assert_eq!(parse_byte_ranges_into(b"bytes=10-5", &mut out), Err(RangeError::InvalidBounds));
+        let n0 = parse_byte_ranges_into(b"bytes=-0", &mut out).expect("suffix 0 syntactically valid");
+        assert_eq!(&out[..n0], &[ByteRangeSpec::Suffix(0)]);
+        assert_eq!(parse_byte_ranges_into(b"bytes=-", &mut out), Err(RangeError::InvalidSyntax));
+        assert_eq!(parse_byte_ranges_into(b"bytes=10-5", &mut out), Err(RangeError::InvalidBounds));
+        (n1, n2, n3, n4, n5, n6, n0)
+    });
 }
 
 #[test]
 fn uri_origin_and_abs_http_boundaries_and_ports() {
     let origin31 = b"/api/v1/users/42?expand=profile";
-    let p = uri::parse_target(origin31, Span { off: 0, len: origin31.len() as u32 }).expect("origin 31B");
-    assert_eq!(p.form, TargetForm::Origin);
-    let pq = p.path_and_query.expect("pq");
-    assert_eq!(pq.path.as_slice(origin31), b"/api/v1/users/42");
-    assert_eq!(pq.query.expect("query").as_slice(origin31), b"expand=profile");
-
     let origin_pct = b"/api/v1/items/%2Ffoo%20bar?q=1%2B2";
-    let pp = uri::parse_target(origin_pct, Span { off: 0, len: origin_pct.len() as u32 }).expect("origin pct >32B");
-    assert_eq!(pp.form, TargetForm::Origin);
-    assert_eq!(pp.path_and_query.expect("pq").query.expect("q").as_slice(origin_pct), b"q=1%2B2");
-
     let abs_short = b"http://a.io:80/x";
-    let ps = uri::parse_target(abs_short, Span { off: 0, len: abs_short.len() as u32 }).expect("short abs");
-    assert_eq!(ps.form, TargetForm::Absolute);
-    assert_eq!(ps.authority.expect("auth").port, Some(80));
-
     let abs45 = b"http://api.example.com:8080/v1/items?page=2";
-    let pa = uri::parse_target(abs45, Span { off: 0, len: abs45.len() as u32 }).expect("abs 45B");
-    assert_eq!(pa.form, TargetForm::Absolute);
-    let auth = pa.authority.expect("auth");
-    assert_eq!(auth.host.as_slice(abs45), b"api.example.com");
-    assert_eq!(auth.port, Some(8080));
-    assert_eq!(auth.kind, HostKind::RegName);
-
     let abs_max_port = b"https://example.com:65535/ok";
-    let pm = uri::parse_target(abs_max_port, Span { off: 0, len: abs_max_port.len() as u32 }).expect("max port");
-    assert_eq!(pm.authority.expect("auth").port, Some(65535));
-
     let abs_bad_port = b"https://example.com:65536/bad";
-    assert_eq!(uri::parse_target(abs_bad_port, Span { off: 0, len: abs_bad_port.len() as u32 }), Err(SecureError::MalformedRequestTarget));
+    for raw in [origin31.as_slice(), origin_pct.as_slice(), abs_short.as_slice(), abs45.as_slice(), abs_max_port.as_slice(), abs_bad_port.as_slice()] {
+        let _ = assert_uri_simd_vs_scalar("uri_boundaries", raw, Span { off: 0, len: raw.len() as u32 }, false);
+    }
+    with_all_tiers("uri_origin_and_abs_http_boundaries", || {
+        let p = uri::parse_target(origin31, Span { off: 0, len: origin31.len() as u32 }).expect("origin 31B");
+        assert_eq!(p.form, TargetForm::Origin);
+        let pq = p.path_and_query.expect("pq");
+        assert_eq!(pq.path.as_slice(origin31), b"/api/v1/users/42");
+        assert_eq!(pq.query.expect("query").as_slice(origin31), b"expand=profile");
+
+        let pp = uri::parse_target(origin_pct, Span { off: 0, len: origin_pct.len() as u32 }).expect("origin pct >32B");
+        assert_eq!(pp.form, TargetForm::Origin);
+        assert_eq!(pp.path_and_query.expect("pq").query.expect("q").as_slice(origin_pct), b"q=1%2B2");
+
+        let ps = uri::parse_target(abs_short, Span { off: 0, len: abs_short.len() as u32 }).expect("short abs");
+        assert_eq!(ps.form, TargetForm::Absolute);
+        assert_eq!(ps.authority.expect("auth").port, Some(80));
+
+        let pa = uri::parse_target(abs45, Span { off: 0, len: abs45.len() as u32 }).expect("abs 45B");
+        assert_eq!(pa.form, TargetForm::Absolute);
+        let auth = pa.authority.expect("auth");
+        assert_eq!(auth.host.as_slice(abs45), b"api.example.com");
+        assert_eq!(auth.port, Some(8080));
+        assert_eq!(auth.kind, HostKind::RegName);
+
+        let pm = uri::parse_target(abs_max_port, Span { off: 0, len: abs_max_port.len() as u32 }).expect("max port");
+        assert_eq!(pm.authority.expect("auth").port, Some(65535));
+
+        assert_eq!(uri::parse_target(abs_bad_port, Span { off: 0, len: abs_bad_port.len() as u32 }), Err(SecureError::MalformedRequestTarget));
+    });
 }
 
 #[test]
