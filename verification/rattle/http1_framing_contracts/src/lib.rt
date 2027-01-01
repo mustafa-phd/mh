@@ -23,6 +23,7 @@ pub fn is_no_body_status(status: u16) -> bool
     ensures { status ≡ 204 → result ≡ true }
     ensures { status ≡ 304 → result ≡ true }
     ensures { 200 ≤ status → status ≢ 204 → status ≢ 304 → result ≡ false }
+    ensures { result ≡ specs.is_no_body_status_spec status }
 {
     status < 200 || status == 204 || status == 304
 }
@@ -37,6 +38,7 @@ pub fn is_connect_2xx_response(is_connect: bool, status: u16) -> bool
     ensures { status < 200 → result ≡ false }
     ensures { 300 ≤ status → result ≡ false }
     ensures { is_connect ≡ true → 200 ≤ status → status < 300 → result ≡ true }
+    ensures { result ≡ specs.is_connect_2xx_spec is_connect status }
 {
     is_connect && status >= 200 && status < 300
 }
@@ -57,6 +59,7 @@ pub fn select_response_framing(
     ensures { (status < 200) ⊎ ((status ≡ 204) ⊎ (status ≡ 304)) → result ≡ 0 }
     ensures { is_connect ≡ true → 200 ≤ status → status < 300 → result ≡ 0 }
     ensures { result ≤ 3 }
+    ensures { result ≡ specs.select_response_framing_spec is_head is_connect status te_chunked has_cl }
 {
     if is_head || is_no_body_status(status) || is_connect_2xx_response(is_connect, status) {
         0
@@ -87,6 +90,7 @@ pub fn keep_alive_from_framing(
         is_status_101 ≡ false → is_connect_2xx ≡ false → conn_persists ≡ true → framing < 3
         → result ≡ true
     }
+    ensures { result ≡ specs.keep_alive_from_framing_spec is_status_101 is_connect_2xx conn_persists framing }
 {
     !is_status_101 && !is_connect_2xx && conn_persists && framing != 3
 }
@@ -123,6 +127,7 @@ pub fn is_valid_http_status_code(status: u16) -> bool
     ensures { status < 100 → result ≡ false }
     ensures { 600 ≤ status → result ≡ false }
     ensures { 100 ≤ status → status ≤ 599 → result ≡ true }
+    ensures { result ≡ specs.is_valid_http_status_spec status }
 {
     status >= 100 && status <= 599
 }
@@ -133,6 +138,7 @@ pub fn is_informational_status(status: u16) -> bool
     ensures { status < 100 → result ≡ false }
     ensures { 200 ≤ status → result ≡ false }
     ensures { 100 ≤ status → status < 200 → result ≡ true }
+    ensures { result ≡ specs.is_informational_status_spec status }
 {
     status >= 100 && status < 200
 }
@@ -165,6 +171,7 @@ pub fn decide_request_framing(has_cl: bool, te_chunked: bool) -> Option<u8>
     ensures { has_cl ≡ false → te_chunked ≡ true → result ≡ Some 1 }
     ensures { has_cl ≡ true → te_chunked ≡ false → result ≡ Some 2 }
     ensures { has_cl ≡ false → te_chunked ≡ false → result ≡ Some 0 }
+    ensures { result ≡ specs.decide_request_framing_spec has_cl te_chunked }
 {
     if has_cl && te_chunked {
         None
@@ -182,6 +189,7 @@ pub fn decide_request_framing(has_cl: bool, te_chunked: bool) -> Option<u8>
 pub fn content_length_within_limit(cl: u64, max_body: u64) -> bool
     ensures { cl ≤ max_body → result ≡ true }
     ensures { max_body < cl → result ≡ false }
+    ensures { result ≡ specs.content_length_within_limit_spec cl max_body }
 {
     cl <= max_body
 }
@@ -194,6 +202,7 @@ pub fn connection_signals_persists(is_http11: bool, has_close: bool, has_keep_al
     ensures { is_http11 ≡ true → has_close ≡ false → result ≡ true }
     ensures { is_http11 ≡ false → has_close ≡ false → has_keep_alive ≡ true → result ≡ true }
     ensures { is_http11 ≡ false → has_keep_alive ≡ false → result ≡ false }
+    ensures { result ≡ specs.connection_persists_spec is_http11 has_close has_keep_alive }
 {
     if has_close {
         false

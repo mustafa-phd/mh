@@ -16,6 +16,7 @@ pub fn is_valid_boundary_meta(len: usize, max_len: usize, ends_with_space: bool)
     ensures { len > max_len → result ≡ false }
     ensures { ends_with_space ≡ true → result ≡ false }
     ensures { 1 ≤ len → len ≤ 70 → len ≤ max_len → ends_with_space ≡ false → result ≡ true }
+    ensures { result ≡ specs.is_valid_boundary_meta_spec len max_len ends_with_space }
 {
     let cap = if max_len < 70 { max_len } else { 70 };
     len >= 1 && len <= cap && !ends_with_space
@@ -34,6 +35,7 @@ pub fn effective_field_body_limit(
     ensures { allowlist_only ≡ false → rule_matched ≡ false → result ≡ Some config_max_part_body }
     ensures { rule_matched ≡ true → rule_cap ≤ config_max_part_body → result ≡ Some rule_cap }
     ensures { rule_matched ≡ true → config_max_part_body < rule_cap → result ≡ Some config_max_part_body }
+    ensures { result ≡ specs.effective_field_body_limit_spec allowlist_only rule_matched rule_cap config_max_part_body }
 {
     if !rule_matched {
         if allowlist_only {
@@ -62,6 +64,7 @@ pub fn check_multipart_body_chunk(
     ensures { chunk_len > part_cap - part_used → result ≡ false }
     ensures { chunk_len > total_cap - total_used → result ≡ false }
     ensures { chunk_len ≤ part_cap - part_used → chunk_len ≤ total_cap - total_used → result ≡ true }
+    ensures { result ≡ specs.multipart_body_chunk_ok_spec part_used part_cap total_used total_cap chunk_len }
 {
     chunk_len <= part_cap - part_used && chunk_len <= total_cap - total_used
 }
@@ -80,6 +83,7 @@ pub fn check_secure_part_header_policy(
     ensures { has_underscore ≡ true → strict_no_underscores ≡ true → result ≡ false }
     ensures { name_len ≤ max_header_name → ctl_ok ≡ true → strict_no_underscores ≡ false → result ≡ true }
     ensures { name_len ≤ max_header_name → ctl_ok ≡ true → has_underscore ≡ false → result ≡ true }
+    ensures { result ≡ specs.secure_part_header_policy_spec name_len max_header_name ctl_ok has_underscore strict_no_underscores }
 {
     name_len <= max_header_name && ctl_ok && !(has_underscore && strict_no_underscores)
 }
@@ -108,6 +112,7 @@ pub fn multipart_needle_len(boundary_len: usize) -> Option<usize>
     ensures { boundary_len ≡ 0 → result ≡ None }
     ensures { boundary_len > 70 → result ≡ None }
     ensures { 1 ≤ boundary_len → boundary_len ≤ 70 → result ≡ Some (boundary_len + 4) }
+    ensures { result ≡ specs.multipart_needle_len_spec boundary_len }
 {
     if boundary_len == 0 || boundary_len > 70 {
         None
@@ -121,6 +126,7 @@ pub fn multipart_needle_len(boundary_len: usize) -> Option<usize>
 pub fn multipart_transport_pad_valid(pad_len: usize) -> bool
     ensures { pad_len > 64 → result ≡ false }
     ensures { pad_len ≤ 64 → result ≡ true }
+    ensures { result ≡ specs.multipart_transport_pad_valid_spec pad_len }
 {
     pad_len <= 64
 }

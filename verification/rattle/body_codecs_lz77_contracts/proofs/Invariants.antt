@@ -4,25 +4,35 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 from Rattle.body_codecs_lz77_contracts.crate.given use
     brotli_bitreader_refill_bytes-given,
     brotli_block_type_switch_loop-given,
+    brotli_command_length_decode_loop-given,
+    brotli_huffman_code_lengths_loop-given,
     brotli_inverse_mtf_transform_verify-given,
     brotli_metablock_commands_bound-given,
+    brotli_metablock_header_scan-given,
     brotli_metablock_window_advance-given,
     brotli_prefix_code_kraft_check-given,
     brotli_uncompressed_metablock_scan-given,
     deflate_dynamic_code_lengths_valid-given,
+    deflate_dynamic_tree_lengths_loop-given,
+    deflate_lz77_copy_bounds_loop-given,
     deflate_stored_blocks_frame_scan-given,
     find_multipart_dash_dash-given,
+    gzip_crc32_isize_trailer_walk-given,
     gzip_header_skip_bounds-given,
     gzip_member_header_and_crc_bounds-given,
     lz77_match_extend_len-given,
     scan_zstd_blocks_in_window-given,
     validate_lz77_backref_sequence-given,
+    zlib_fdict_adler32_walk-given,
     zlib_header_and_adler32_scan-given,
     zstd_block_header_chain_scan-given,
+    zstd_block_header_stream_walk-given,
+    zstd_fse_table_build_loop-given,
     zstd_fse_weight_sum_valid-given,
     zstd_parse_frame_header_slice-given,
     zstd_repeat_offset_sequence_step-given,
     zstd_rle_and_raw_literals_header_scan-given,
+    zstd_sequence_exec_repeat_offsets_loop-given,
     zstd_sequence_exec_bounds-given,
     brotli_canonical_huffman_build_verify-given,
     brotli_context_mode_and_map_scan-given,
@@ -1590,4 +1600,98 @@ codec_stream_eof_trailing_guard_scan = record {
     × (now.k2 ≤ now.end_k2)
     × (now.end_k2 ≤ now.n);
   loop-k2-measure = λ now. now.end_k2 - now.k2;
+}
+
+abbrev pub zstd_fse_table_build_loop {𝓁} : zstd_fse_table_build_loop-given {𝓁, _}
+zstd_fse_table_build_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.weights.now)
+    × (now.i ≤ now.n)
+    × (now.syms ≤ now.i)
+    × (now.total ≤ now.table_size);
+  loop-i-measure = λ now. length now.weights - now.i;
+}
+
+abbrev pub zstd_sequence_exec_repeat_offsets_loop {𝓁} : zstd_sequence_exec_repeat_offsets_loop-given {𝓁, _}
+zstd_sequence_exec_repeat_offsets_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.seqs.now)
+    × (now.i ≤ now.n)
+    × (now.out_len ≤ now.max_out);
+  loop-i-measure = λ now. length now.seqs - now.i;
+}
+
+abbrev pub zstd_block_header_stream_walk {𝓁} : zstd_block_header_stream_walk-given {𝓁, _}
+zstd_block_header_stream_walk = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub brotli_huffman_code_lengths_loop {𝓁} : brotli_huffman_code_lengths_loop-given {𝓁, _}
+brotli_huffman_code_lengths_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.code_lens.now)
+    × (now.i ≤ now.n)
+    × (now.syms ≤ now.i)
+    × (now.kraft ≤ 32768);
+  loop-i-measure = λ now. length now.code_lens - now.i;
+}
+
+abbrev pub brotli_command_length_decode_loop {𝓁} : brotli_command_length_decode_loop-given {𝓁, _}
+brotli_command_length_decode_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.cmds.now)
+    × (now.i ≤ now.n)
+    × (now.zero_dist ≤ now.i);
+  loop-i-measure = λ now. length now.cmds - now.i;
+}
+
+abbrev pub brotli_metablock_header_scan {𝓁} : brotli_metablock_header_scan-given {𝓁, _}
+brotli_metablock_header_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.total_out ≤ now.max_out);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub deflate_dynamic_tree_lengths_loop {𝓁} : deflate_dynamic_tree_lengths_loop-given {𝓁, _}
+deflate_dynamic_tree_lengths_loop = record {
+  loop-i = λ now.
+    (now.need ≤ length now.clens.now)
+    × (now.i ≤ now.need)
+    × (now.nz ≤ now.i);
+  loop-i-measure = λ now. now.need - now.i;
+}
+
+abbrev pub deflate_lz77_copy_bounds_loop {𝓁} : deflate_lz77_copy_bounds_loop-given {𝓁, _}
+deflate_lz77_copy_bounds_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.tokens.now)
+    × (now.i ≤ now.n)
+    × (now.out_len ≤ now.max_out);
+  loop-i-measure = λ now. length now.tokens - now.i;
+}
+
+abbrev pub zlib_fdict_adler32_walk {𝓁} : zlib_fdict_adler32_walk-given {𝓁, _}
+zlib_fdict_adler32_walk = record {
+  loop-i = λ now.
+    (now.pay_end ≤ length now.buf.now)
+    × (now.hdr_len ≤ now.i)
+    × (now.i ≤ now.pay_end);
+  loop-i-measure = λ now. now.pay_end - now.i;
+}
+
+abbrev pub gzip_crc32_isize_trailer_walk {𝓁} : gzip_crc32_isize_trailer_walk-given {𝓁, _}
+gzip_crc32_isize_trailer_walk = record {
+  loop-fname_pos = λ now.
+    (now.trailer_start ≤ length now.buf.now)
+    × (now.fname_pos ≤ now.trailer_start);
+  loop-fname_pos-measure = λ now. now.trailer_start - now.fname_pos;
+  loop-fcomment_pos = λ now.
+    (now.trailer_start ≤ length now.buf.now)
+    × (now.fcomment_pos ≤ now.trailer_start);
+  loop-fcomment_pos-measure = λ now. now.trailer_start - now.fcomment_pos;
 }

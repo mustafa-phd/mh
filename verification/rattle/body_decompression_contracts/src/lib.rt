@@ -2920,3 +2920,108 @@ pub fn decomp_multi_layer_ratio_compound_guard(
     }
     Some((total_in, total_out, peak_ratio))
 }
+
+/// Stacked multi-encoding decompression pipeline budget walk (`marbhttp-body/src/transcode.rs::TranscodePlan`).
+/// Walks each layer's output byte count against cumulative `max_out` and per-layer `max_ratio`
+/// (`specs.encoding_pipeline_safe_spec`, `specs.encoding_stack_depth_valid_spec`).
+#[total]
+pub fn decompression_stacked_pipeline_budget_loop(
+    layer_outs: &[u64],
+    initial_in: u64,
+    max_depth: usize,
+    max_ratio: u64,
+    max_out: u64,
+) -> Option<(usize, u64)>
+    requires { initial_in > 0 }
+    requires { max_ratio > 0 }
+    ensures { (specs.encoding_stack_depth_valid_spec (length layer_outs.now) max_depth ≡ false) → result ≡ None }
+    ensures { (layers : ℕ) → (final_out : ℕ) → result ≡ Some (layers, final_out) → (layers ≤ max_depth) × (final_out ≤ max_out) }
+{
+    let n = layer_outs.len();
+    if n == 0 || n > max_depth {
+        return None;
+    }
+    let mut i = 0usize;
+    let mut prev_sz = initial_in;
+    while i < n {
+        let out_sz = layer_outs[i];
+        if out_sz > max_out {
+            return None;
+        }
+        if prev_sz > 0 && out_sz / prev_sz > max_ratio {
+            return None;
+        }
+        if prev_sz > 0 && out_sz > prev_sz.saturating_mul(max_ratio) {
+            return None;
+        }
+        prev_sz = if out_sz == 0 { 1 } else { out_sz };
+        i += 1;
+    }
+    Some((n, layer_outs[n - 1]))
+}
+
+/// RFC 9842 compression dictionary window & SHA-256 ID match guard (`marbhttp-header-secure/src/compression_dict.rs::AvailableDictionary`).
+/// Verifies `dict_len <= win_size <= max_win` (`specs.dict_window_cap_valid_spec`) and compares
+/// expected vs actual 32-byte dictionary SHA-256 hashes in constant-length loop.
+#[total]
+pub fn compression_dict_window_guard_loop(
+    expected_sha: &[u8],
+    actual_sha: &[u8],
+    dict_len: usize,
+    win_size: usize,
+    max_win: usize,
+) -> bool
+    ensures { (specs.dict_window_cap_valid_spec dict_len win_size max_win ≡ false) → result ≡ false }
+{
+    if dict_len > win_size || win_size > max_win {
+        return false;
+    }
+    if expected_sha.len() != 32 || actual_sha.len() != 32 {
+        return false;
+    }
+    let mut i = 0usize;
+    let mut diff = 0u8;
+    while i < 32 {
+        diff |= expected_sha[i] ^ actual_sha[i];
+        i += 1;
+    }
+    diff == 0
+}
+
+/// Content-Encoding comma-delimited layer count & token-byte scanner (`marbhttp-body/src/codec.rs::ContentEncoding`).
+/// Counts comma-separated layers (`specs.content_encoding_layers_bounded_spec`) and verifies
+/// every non-OWS/non-comma byte is an ASCII token byte (`specs.is_ce_token_byte_spec`).
+#[total]
+pub fn content_encoding_header_layers_scan(hdr: &[u8], max_layers: usize) -> Option<usize>
+    ensures { (specs.content_encoding_layers_bounded_spec hdr.now max_layers ≡ false) → result ≡ None }
+    ensures { (layers : ℕ) → result ≡ Some layers → (1 ≤ layers) × (layers ≤ max_layers) }
+{
+    let n = hdr.len();
+    if n == 0 || max_layers == 0 {
+        return None;
+    }
+    let mut i = 0usize;
+    let mut layers = 1usize;
+    let mut cur_tok_len = 0usize;
+    while i < n {
+        let b = hdr[i];
+        if b == b',' {
+            if cur_tok_len == 0 || layers >= max_layers {
+                return None;
+            }
+            layers += 1;
+            cur_tok_len = 0;
+        } else if b == b' ' || b == b'\t' {
+            // OWS around token
+        } else if (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'-' {
+            cur_tok_len += 1;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    if cur_tok_len == 0 {
+        return None;
+    }
+    Some(layers)
+}

@@ -1,4 +1,5 @@
-from RattleGenerated.Prelude use Bool, List, [], cond, eqb, false, true, ℕ, ◌∷◌
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, true, ℕ, ◌&&◌, ◌||◌, ◌∷◌
 
 abbrev pub all_eq_to : ℕ → List ℕ → Bool
 all_eq_to _ [] = true
@@ -7,3 +8,38 @@ all_eq_to v (x ∷ rest) = cond (eqb x v) (all_eq_to v rest) false
 abbrev pub all_equal_spec : List ℕ → Bool
 all_equal_spec [] = true
 all_equal_spec (x ∷ rest) = all_eq_to x rest
+
+abbrev pub is_no_body_status_spec : ℕ → Bool
+is_no_body_status_spec status =
+  (leb 100 status && leb status 199) || eqb status 204 || eqb status 304
+
+abbrev pub is_connect_2xx_spec : Bool → ℕ → Bool
+is_connect_2xx_spec is_connect status =
+  is_connect && leb 200 status && leb status 299
+
+abbrev pub is_valid_http_status_spec : ℕ → Bool
+is_valid_http_status_spec status = leb 100 status && leb status 599
+
+abbrev pub is_informational_status_spec : ℕ → Bool
+is_informational_status_spec status = leb 100 status && leb status 199
+
+abbrev pub select_response_framing_spec : Bool → Bool → ℕ → Bool → Bool → ℕ
+select_response_framing_spec is_head is_connect status te_chunked has_cl =
+  cond (is_head || is_connect_2xx_spec is_connect status || is_no_body_status_spec status) 0
+    (cond te_chunked 1 (cond has_cl 2 3))
+
+abbrev pub decide_request_framing_spec : Bool → Bool → Option ℕ
+decide_request_framing_spec has_cl te_chunked =
+  cond (has_cl && te_chunked) None (cond te_chunked (Some 1) (cond has_cl (Some 2) (Some 0)))
+
+abbrev pub content_length_within_limit_spec : ℕ → ℕ → Bool
+content_length_within_limit_spec cl max_body = leb cl max_body
+
+abbrev pub connection_persists_spec : Bool → Bool → Bool → Bool
+connection_persists_spec is_http11 has_close has_keep_alive =
+  cond has_close false (cond is_http11 true has_keep_alive)
+
+abbrev pub keep_alive_from_framing_spec : Bool → Bool → Bool → ℕ → Bool
+keep_alive_from_framing_spec is_101 is_c2xx conn_persists framing =
+  cond (is_101 || is_c2xx || eqb framing 3) false conn_persists
+

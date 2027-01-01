@@ -154,6 +154,7 @@ pub fn encode_quic_varint_len(value: u64) -> Option<usize>
     ensures { 64 ≤ value → value ≤ 16383 → result ≡ Some 2 }
     ensures { 16384 ≤ value → value ≤ 1073741823 → result ≡ Some 4 }
     ensures { 1073741824 ≤ value → value ≤ 4611686018427387903 → result ≡ Some 8 }
+    ensures { result ≡ specs.encode_quic_varint_len_spec value }
 {
     if value <= 63 {
         Some(1)
@@ -2268,4 +2269,35 @@ pub fn masque_addr_entry_decode_walk(
         }
     }
     Some((items, total_payload, pos))
+}
+
+/// QUIC RFC 9000 §16 multi-varint stream sequence decoder (`marbhttp-h3/src/quic.rs::parse_quic_packet_header`).
+/// Decodes consecutive QUIC variable-length integers (`specs.quic_varint_len_from_byte`) up to `max_items`,
+/// returning `(decoded_count, bytes_consumed)`.
+#[total]
+pub fn quic_varint_sequence_decode_loop(buf: &[u8], max_items: usize) -> Option<(usize, usize)>
+    ensures { (cnt : ℕ) → (consumed : ℕ) → result ≡ Some (cnt, consumed) → (cnt ≤ max_items) × (consumed ≤ length buf.now) }
+{
+    let n = buf.len();
+    let mut pos = 0usize;
+    let mut cnt = 0usize;
+    while pos < n && cnt < max_items {
+        let b0 = buf[pos];
+        let tag = b0 >> 6;
+        let need = if tag == 0 {
+            1usize
+        } else if tag == 1 {
+            2usize
+        } else if tag == 2 {
+            4usize
+        } else {
+            8usize
+        };
+        if need > n - pos {
+            return None;
+        }
+        pos += need;
+        cnt += 1;
+    }
+    Some((cnt, pos))
 }

@@ -1,6 +1,6 @@
 from Prim.Native.Nat use suc
 from RattleGenerated.Prelude use
-    Bool, List, [], cond, drop, leb, ℕ, ◌||◌, ◌∷◌
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, ltb, true, ℕ, ◌&&◌, ◌||◌, ◌∷◌
 
 abbrev pub is_path_stop_spec : ℕ → Bool
 is_path_stop_spec b = leb b 32 || leb 127 b
@@ -12,3 +12,36 @@ scan_path_end_go idx (b ∷ rest) =
 
 abbrev pub scan_path_end_spec : List ℕ → ℕ → ℕ
 scan_path_end_spec xs start = scan_path_end_go start (drop start xs)
+
+abbrev pub is_method_char_spec : ℕ → Bool
+is_method_char_spec b =
+  (leb 65 b && leb b 90) || (leb 48 b && leb b 57) || eqb b 45
+
+abbrev pub all_method_chars_spec : List ℕ → Bool
+all_method_chars_spec [] = true
+all_method_chars_spec (b ∷ rest) =
+  cond (is_method_char_spec b) (all_method_chars_spec rest) false
+
+abbrev pub http_version_minor_valid_spec : ℕ → Bool
+http_version_minor_valid_spec minor = eqb minor 0 || eqb minor 1
+
+abbrev pub header_span_valid_spec : ℕ → ℕ → ℕ → Bool
+header_span_valid_spec start end_pos buf_len =
+  leb start end_pos && leb end_pos buf_len
+
+abbrev pub header_count_admit_spec : ℕ → ℕ → Option ℕ
+header_count_admit_spec count max_headers =
+  cond (ltb count max_headers) (Some (suc count)) None
+
+abbrev pub header_block_size_valid_spec : ℕ → ℕ → Bool
+header_block_size_valid_spec total max_total = leb total max_total
+
+abbrev pub is_field_vchar_or_ows_spec : ℕ → Bool
+is_field_vchar_or_ows_spec b =
+  (leb 32 b && leb b 126) || eqb b 9 || leb 128 b
+
+abbrev pub all_field_val_bytes_spec : List ℕ → Bool
+all_field_val_bytes_spec [] = true
+all_field_val_bytes_spec (b ∷ rest) =
+  cond (is_field_vchar_or_ows_spec b) (all_field_val_bytes_spec rest) false
+

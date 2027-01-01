@@ -5200,3 +5200,237 @@ pub fn qpack_dyn_sec_refs_apply_scan(
     }
     Some((items, total_payload, pos))
 }
+
+/// HPACK RFC 7541 §4.4 dynamic table FIFO eviction loop (`marbhttp-h2/src/hpack/table.rs::DynamicTable`).
+/// Evicts oldest entry sizes from `entry_sizes` until `cur_size <= target_size`,
+/// matching `specs.hpack_dynamic_table_evict_spec`.
+#[total]
+pub fn hpack_dynamic_table_evict_loop(entry_sizes: &[usize], cur_size: usize, target_size: usize) -> (usize, usize)
+    ensures { result.0 ≤ length entry_sizes.now }
+    ensures { result.1 ≤ cur_size }
+{
+    let n = entry_sizes.len();
+    let mut i = 0usize;
+    let mut rem = cur_size;
+    while i < n && rem > target_size {
+        let esz = entry_sizes[i];
+        if esz >= rem {
+            rem = 0;
+        } else {
+            rem -= esz;
+        }
+        i += 1;
+    }
+    (i, rem)
+}
+
+/// HPACK ring-buffer dynamic index lookup & size accounting (`marbhttp-h2/src/hpack/table.rs::DynamicTable`).
+/// Resolves each relative dynamic index in `rel_indices` into ring slot `(head + rel) % cap`
+/// (`specs.hpack_ring_slot_spec`) and sums RFC 7541 entry sizes (`specs.hpack_entry_size_spec`).
+#[total]
+pub fn hpack_ring_buffer_lookup_loop(
+    rel_indices: &[usize],
+    slot_sizes: &[usize],
+    head: usize,
+    live_len: usize,
+    max_list_size: usize,
+) -> Option<(usize, usize)>
+    requires { live_len ≤ length slot_sizes.now }
+    ensures { (looked_up : ℕ) → (total_bytes : ℕ) → result ≡ Some (looked_up, total_bytes) → (looked_up ≡ length rel_indices.now) × (total_bytes ≤ max_list_size) }
+{
+    let cap = slot_sizes.len();
+    if cap == 0 || head >= cap {
+        return None;
+    }
+    let n = rel_indices.len();
+    let mut i = 0usize;
+    let mut total_bytes = 0usize;
+    while i < n {
+        let rel = rel_indices[i];
+        if rel >= live_len {
+            return None;
+        }
+        let slot = (head + rel) % cap;
+        let esz = slot_sizes[slot];
+        if esz > max_list_size - total_bytes {
+            return None;
+        }
+        total_bytes += esz;
+        i += 1;
+    }
+    Some((n, total_bytes))
+}
+
+/// HPACK RFC 7541 §5.2 Huffman EOS padding bit-stream verifier (`marbhttp-header-secure/src/huffman.rs::huffman_encoded_len`).
+/// Verifies that `pad_bits <= 7` (`specs.huffman_pad_bits_spec`) and that the trailing `pad_bits`
+/// of the final encoded byte are all `1` bits (prefix of EOS symbol 256).
+#[total]
+pub fn hpack_huffman_eos_padding_scan(encoded: &[u8], pad_bits: u8) -> bool
+    ensures { pad_bits > 7 → result ≡ false }
+    ensures { length encoded.now ≡ 0 → (pad_bits ≡ 0 → result ≡ true) }
+{
+    if pad_bits > 7 {
+        return false;
+    }
+    let n = encoded.len();
+    if n == 0 {
+        return pad_bits == 0;
+    }
+    let last = encoded[n - 1];
+    let mut bit = 0u8;
+    while bit < pad_bits {
+        if ((last >> bit) & 1) == 0 {
+            return false;
+        }
+        bit += 1;
+    }
+    true
+}
+
+/// QPACK RFC 9204 §4.3 encoder instruction stream dispatcher (`marbhttp-h3/src/qpack_enc.rs::QpackEncoder`).
+/// Walks encoder instructions (Set Dynamic Table Capacity, Insert With Name Ref, Insert With Literal Name,
+/// Duplicate) using `specs.qpack_encoder_op_kind_spec` and enforces `max_capacity`.
+#[total]
+pub fn qpack_encoder_stream_walk(stream: &[u8], max_capacity: usize, max_ops: usize) -> Option<(usize, usize)>
+    ensures { (ops : ℕ) → (consumed : ℕ) → result ≡ Some (ops, consumed) → (ops ≤ max_ops) × (consumed ≤ length stream.now) }
+{
+    let n = stream.len();
+    let mut pos = 0usize;
+    let mut ops = 0usize;
+    while pos < n {
+        if ops >= max_ops {
+            return None;
+        }
+        let b0 = stream[pos];
+        pos += 1;
+        if (b0 & 0xE0) == 0x20 {
+            // Set Dynamic Table Capacity (5-bit prefix)
+            let cap_val = (b0 & 0x1F) as usize;
+            if cap_val > max_capacity {
+                return None;
+            }
+        } else if (b0 & 0x80) != 0 {
+            // Insert With Name Reference: require at least 1 byte for value length
+            if pos >= n {
+                return None;
+            }
+            let vlen = (stream[pos] & 0x7F) as usize;
+            pos += 1;
+            if vlen > n - pos {
+                return None;
+            }
+            pos += vlen;
+        } else if (b0 & 0x40) != 0 {
+            // Insert With Literal Name: 5-bit name len + 7-bit val len
+            let nlen = (b0 & 0x1F) as usize;
+            if nlen > n - pos {
+                return None;
+            }
+            pos += nlen;
+            if pos >= n {
+                return None;
+            }
+            let vlen = (stream[pos] & 0x7F) as usize;
+            pos += 1;
+            if vlen > n - pos {
+                return None;
+            }
+            pos += vlen;
+        } else {
+            // Duplicate (5-bit prefix): single byte when < 31
+            if (b0 & 0x1F) == 31 {
+                if pos >= n {
+                    return None;
+                }
+                pos += 1;
+            }
+        }
+        ops += 1;
+    }
+    Some((ops, pos))
+}
+
+/// QPACK RFC 9204 §4.4 decoder instruction stream dispatcher (`marbhttp-h3/src/qpack.rs::decode_prefixed_int`).
+/// Classifies Section Ack, Stream Cancellation, and Insert Count Increment instructions
+/// (`specs.qpack_decoder_op_kind_spec`), rejecting zero-increment violations.
+#[total]
+pub fn qpack_decoder_stream_walk(stream: &[u8], max_ops: usize) -> Option<(usize, usize, usize)>
+    ensures { (acks : ℕ) → (cancels : ℕ) → (inc_sum : ℕ) → result ≡ Some (acks, cancels, inc_sum) → (acks + cancels) ≤ max_ops }
+{
+    let n = stream.len();
+    let mut pos = 0usize;
+    let mut ops = 0usize;
+    let mut acks = 0usize;
+    let mut cancels = 0usize;
+    let mut inc_sum = 0usize;
+    while pos < n {
+        if ops >= max_ops {
+            return None;
+        }
+        let b0 = stream[pos];
+        pos += 1;
+        if (b0 & 0x80) != 0 {
+            // Section Acknowledgment (7-bit prefix)
+            if (b0 & 0x7F) == 0x7F {
+                if pos >= n {
+                    return None;
+                }
+                pos += 1;
+            }
+            acks += 1;
+        } else if (b0 & 0x40) != 0 {
+            // Stream Cancellation (6-bit prefix)
+            if (b0 & 0x3F) == 0x3F {
+                if pos >= n {
+                    return None;
+                }
+                pos += 1;
+            }
+            cancels += 1;
+        } else {
+            // Insert Count Increment (6-bit prefix; 0 is a QPACK_DECODER_STREAM_ERROR)
+            let inc = (b0 & 0x3F) as usize;
+            if inc == 0 {
+                return None;
+            }
+            if inc == 0x3F {
+                if pos >= n {
+                    return None;
+                }
+                pos += 1;
+            }
+            inc_sum += inc;
+        }
+        ops += 1;
+    }
+    Some((acks, cancels, inc_sum))
+}
+
+/// QPACK RFC 9204 §2.1.2 blocked-stream accounting loop (`marbhttp-h3/src/qpack.rs::decode_prefixed_int`).
+/// Partitions stream Required Insert Counts into unblocked (`ric <= krc`) and blocked (`ric > krc`),
+/// enforcing `blocked <= max_blocked_streams` (`specs.count_unblocked_spec`, `specs.count_blocked_spec`).
+#[total]
+pub fn qpack_blocked_streams_accounting_loop(
+    stream_rics: &[u64],
+    known_received_count: u64,
+    max_blocked_streams: usize,
+) -> Option<(usize, usize)>
+    ensures { (unblocked : ℕ) → (blocked : ℕ) → result ≡ Some (unblocked, blocked) → (unblocked + blocked ≡ length stream_rics.now) × (blocked ≤ max_blocked_streams) }
+{
+    let n = stream_rics.len();
+    let mut i = 0usize;
+    let mut unblocked = 0usize;
+    let mut blocked = 0usize;
+    while i < n {
+        if stream_rics[i] <= known_received_count {
+            unblocked += 1;
+        } else {
+            if blocked >= max_blocked_streams {
+                return None;
+            }
+            blocked += 1;
+        }
+        i += 1;
+    }
+    Some((unblocked, blocked))
+}

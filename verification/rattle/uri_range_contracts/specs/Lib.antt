@@ -1,5 +1,6 @@
+from Prim.Native.Nat use suc
 from RattleGenerated.Prelude use
-    List, None, Option, Some, [], cond, leb, length, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌∷◌
+    Bool, List, None, Option, Some, [], cond, leb, length, ltb, min, not, true, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌∷◌
 
 abbrev pub parse_port_go : List ℕ → ℕ → Option ℕ
 parse_port_go [] acc = Some acc
@@ -11,3 +12,56 @@ parse_port_go (b ∷ rest) acc =
 abbrev pub parse_port_spec : List ℕ → Option ℕ
 parse_port_spec xs =
   cond (leb 1 (length xs) && leb (length xs) 5) (parse_port_go xs 0) None
+
+abbrev pub validate_uri_port_spec : ℕ → ℕ → Option ℕ
+validate_uri_port_spec digits value =
+  cond (leb 1 digits && leb digits 5 && leb value 65535) (Some value) None
+
+abbrev pub validate_ipv6_bounds_spec : ℕ → ℕ → Bool → ℕ → Bool
+validate_ipv6_bounds_spec open_pos close_pos has_colon total_len =
+  ltb (suc open_pos) close_pos
+    && ltb close_pos total_len
+    && cond has_colon (ltb (suc close_pos) total_len) true
+
+abbrev pub validate_authority_no_userinfo_spec : Bool → ℕ → ℕ → Bool
+validate_authority_no_userinfo_spec has_at host_len total_len =
+  not has_at && leb 1 host_len && leb host_len total_len
+
+abbrev pub dot_segment_pop_depth_spec : ℕ → ℕ
+dot_segment_pop_depth_spec depth = cond (ltb 0 depth) (depth - 1) 0
+
+abbrev pub dot_segment_output_bound_spec : ℕ → ℕ → ℕ → Option ℕ
+dot_segment_output_bound_spec out_len emit_len input_len =
+  cond (leb out_len input_len && leb emit_len (input_len - out_len)) (Some (out_len + emit_len)) None
+
+abbrev pub resolve_from_to_end_spec : ℕ → ℕ → ℕ → Option ℕ
+resolve_from_to_end_spec start end_pos entity_len =
+  cond (ltb 0 entity_len && leb start end_pos && ltb start entity_len)
+    (Some (min end_pos (entity_len - 1)))
+    None
+
+abbrev pub resolve_suffix_range_start_spec : ℕ → ℕ → Option ℕ
+resolve_suffix_range_start_spec suffix_len entity_len =
+  cond (ltb 0 suffix_len && ltb 0 entity_len)
+    (Some (cond (leb entity_len suffix_len) 0 (entity_len - suffix_len)))
+    None
+
+abbrev pub resolve_open_ended_range_spec : ℕ → ℕ → Option (ℕ × ℕ)
+resolve_open_ended_range_spec start entity_len =
+  cond (ltb start entity_len) (Some (start, entity_len - 1)) None
+
+abbrev pub resolved_range_len_spec : ℕ → ℕ → ℕ
+resolved_range_len_spec start end_pos =
+  cond (leb start end_pos) (suc (end_pos - start)) 0
+
+abbrev pub check_range_overlap_admit_spec : ℕ → ℕ → Option ℕ
+check_range_overlap_admit_spec overlaps max_overlaps =
+  cond (ltb overlaps max_overlaps) (Some (suc overlaps)) None
+
+abbrev pub advance_range_cursor_spec : ℕ → ℕ → ℕ → Option ℕ
+advance_range_cursor_spec pos step len =
+  cond (leb pos len && leb step (len - pos)) (Some (pos + step)) None
+
+abbrev pub ipv4_octet_valid_spec : ℕ → Bool
+ipv4_octet_valid_spec val = leb val 255
+

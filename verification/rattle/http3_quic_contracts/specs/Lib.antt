@@ -1,5 +1,5 @@
 from RattleGenerated.Prelude use
-    Bool, List, [], cond, false, leb, true, ℕ, ◌∷◌
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, ltb, not, true, ℕ, ◌%◌, ◌&&◌, ◌+◌, ◌-◌, ◌/◌, ◌||◌, ◌∷◌
 
 abbrev pub is_monotone_noninc_from : ℕ → List ℕ → Bool
 is_monotone_noninc_from _ [] = true
@@ -9,3 +9,61 @@ is_monotone_noninc_from prev (x ∷ rest) =
 abbrev pub is_monotone_noninc_spec : List ℕ → Bool
 is_monotone_noninc_spec [] = true
 is_monotone_noninc_spec (x ∷ rest) = is_monotone_noninc_from x rest
+
+abbrev pub accept_critical_uni_spec : Bool → Bool
+accept_critical_uni_spec already_open = not already_open
+
+abbrev pub goaway_monotonic_spec : Bool → ℕ → ℕ → Bool
+goaway_monotonic_spec has_prev prev_id new_id =
+  cond has_prev (leb new_id prev_id) true
+
+abbrev pub wt_consume_credit_spec : ℕ → ℕ → ℕ → Option ℕ
+wt_consume_credit_spec used add peer_max =
+  cond (leb used peer_max && leb add (peer_max - used)) (Some (used + add)) None
+
+abbrev pub prefix_reassembly_append_spec : ℕ → ℕ → ℕ → Option ℕ
+prefix_reassembly_append_spec buf_len data_len max_buf =
+  cond (leb buf_len max_buf && leb data_len (max_buf - buf_len)) (Some (buf_len + data_len)) None
+
+abbrev pub masque_quarter_stream_id_spec : ℕ → Option ℕ
+masque_quarter_stream_id_spec stream_id =
+  cond (eqb (stream_id % 4) 0) (Some (stream_id / 4)) None
+
+abbrev pub masque_prefix_len_valid_spec : Bool → ℕ → Bool
+masque_prefix_len_valid_spec is_ipv6 prefix_len =
+  cond is_ipv6 (leb prefix_len 128) (leb prefix_len 32)
+
+abbrev pub h3_stream_cap_admit_spec : ℕ → ℕ → Option ℕ
+h3_stream_cap_admit_spec active max_streams =
+  cond (ltb active max_streams) (Some (active + 1)) None
+
+abbrev pub wt_session_cap_admit_spec : ℕ → ℕ → Option ℕ
+wt_session_cap_admit_spec active max_sessions =
+  cond (ltb active max_sessions) (Some (active + 1)) None
+
+abbrev pub h3_datagram_payload_fits_spec : ℕ → ℕ → ℕ → Bool
+h3_datagram_payload_fits_spec qid_len pay_len max_dgram =
+  leb qid_len max_dgram && leb pay_len (max_dgram - qid_len)
+
+abbrev pub h3_field_section_admit_spec : ℕ → ℕ → ℕ → Option ℕ
+h3_field_section_admit_spec used entry_sz max_sz =
+  cond (leb used max_sz && leb entry_sz (max_sz - used)) (Some (used + entry_sz)) None
+
+abbrev pub h3_is_grease_frame_type_spec : ℕ → Bool
+h3_is_grease_frame_type_spec ftype =
+  leb 33 ftype && eqb ((ftype - 33) % 31) 0
+
+abbrev pub h3_is_reserved_h2_frame_type_spec : ℕ → Bool
+h3_is_reserved_h2_frame_type_spec ftype =
+  eqb ftype 2 || eqb ftype 6 || eqb ftype 8 || eqb ftype 9
+
+abbrev pub h3_capsule_len_valid_spec : ℕ → ℕ → ℕ → Bool
+h3_capsule_len_valid_spec clen rem max_cap =
+  leb clen max_cap && leb clen rem
+
+abbrev pub wt_uni_stream_type_valid_spec : ℕ → Bool
+wt_uni_stream_type_valid_spec stype = eqb stype 84
+
+abbrev pub wt_bidi_signal_valid_spec : ℕ → Bool
+wt_bidi_signal_valid_spec sig = eqb sig 65
+

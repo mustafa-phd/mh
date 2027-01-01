@@ -529,6 +529,87 @@ fn live_diff_domain1_zstd_brotli_deflate() {
     assert!(body_codecs_lz77_contracts::zstd_frame_checksum_and_content_size_walk(zstd_empty, 4).is_some());
 
     let _ = DeflateDecoder::new();
+
+    // 4. Live Zstd/Brotli/Deflate/Zlib/Gzip & pipeline/dictionary deepened kernels
+    assert_eq!(
+        body_codecs_lz77_contracts::zstd_fse_table_build_loop(&[16, 8, 8], 5, 9),
+        Some((3, 32))
+    );
+    assert_eq!(
+        body_codecs_lz77_contracts::zstd_fse_table_build_loop(&[16, 8, 8], 4, 9),
+        None
+    );
+    assert_eq!(
+        body_codecs_lz77_contracts::zstd_sequence_exec_repeat_offsets_loop(&[4, 3, 5, 0, 2, 1], 64),
+        Some((9, 1))
+    );
+    assert_eq!(
+        body_codecs_lz77_contracts::zstd_sequence_exec_repeat_offsets_loop(&[2, 5, 10], 64),
+        None
+    );
+    // Live Zstd empty frame (zstd_empty[6..9] is the 3-byte last raw block header of size 0)
+    assert_eq!(
+        body_codecs_lz77_contracts::zstd_block_header_stream_walk(zstd_empty, 6, 131_072),
+        Some((1, zstd_empty.len()))
+    );
+    assert_eq!(
+        body_codecs_lz77_contracts::brotli_huffman_code_lengths_loop(&[1, 2, 2]),
+        Some((3, 32768))
+    );
+    assert_eq!(
+        body_codecs_lz77_contracts::brotli_huffman_code_lengths_loop(&[1, 1, 1]),
+        None
+    );
+    assert_eq!(
+        body_codecs_lz77_contracts::brotli_command_length_decode_loop(&[0, 127, 128, 703]),
+        Some((4, 2))
+    );
+    assert_eq!(
+        body_codecs_lz77_contracts::brotli_command_length_decode_loop(&[704]),
+        None
+    );
+    assert_eq!(
+        body_codecs_lz77_contracts::brotli_metablock_header_scan(&[16, 0, 0, 0, 8, 0, 0, 1], 64),
+        Some((2, 24))
+    );
+    let mut def_clens = [0u8; 258];
+    def_clens[256] = 1;
+    def_clens[257] = 1;
+    assert_eq!(
+        body_codecs_lz77_contracts::deflate_dynamic_tree_lengths_loop(&def_clens, 257, 1, 4),
+        Some(2)
+    );
+    assert_eq!(
+        body_codecs_lz77_contracts::deflate_lz77_copy_bounds_loop(&[0, b'a' as u16, 0, 0, b'b' as u16, 0, 1, 4, 2], 32),
+        Some(6)
+    );
+    // Live Zlib header + payload + 4-byte Adler-32 trailer
+    let zlib_sample = b"\x78\x9c\x01\x00\x00\xff\xff\x00\x00\x00\x01";
+    let mut zl2 = ZlibDecoder::new();
+    let mut zout2 = [0u8; 16];
+    assert!(zl2.process(zlib_sample, &mut zout2, true).is_ok());
+    assert!(body_codecs_lz77_contracts::zlib_fdict_adler32_walk(zlib_sample).is_some());
+    assert!(body_codecs_lz77_contracts::zlib_fdict_adler32_walk(b"\x78\x00\x00\x00\x00\x00").is_none());
+    // Live Gzip minimal member header + 8-byte trailer
+    let gzip_min = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+    let mut gz2 = GzipDecoder::new();
+    let mut gzout2 = [0u8; 16];
+    assert!(gz2.process(gzip_min, &mut gzout2, true).is_ok());
+    assert_eq!(
+        body_codecs_lz77_contracts::gzip_crc32_isize_trailer_walk(gzip_min),
+        Some((2, 0))
+    );
+    assert_eq!(
+        body_decompression_contracts::decompression_stacked_pipeline_budget_loop(&[50, 200], 10, 4, 10, 1024),
+        Some((2, 200))
+    );
+    let sha = [0xABu8; 32];
+    assert!(body_decompression_contracts::compression_dict_window_guard_loop(&sha, &sha, 4096, 8192, 65536));
+    assert!(!body_decompression_contracts::compression_dict_window_guard_loop(&sha, &[0u8; 32], 4096, 8192, 65536));
+    assert_eq!(
+        body_decompression_contracts::content_encoding_header_layers_scan(b"br, gzip, zstd", 4),
+        Some(3)
+    );
 }
 
 #[test]
@@ -604,6 +685,34 @@ fn live_diff_domain3_qpack_hpack_huffman() {
         let (model_len, _bits) = header_compression_contracts::huffman_bit_length_accumulate_loop(sample);
         assert_eq!(live_len, model_len, "huffman len mismatch on {:?}", sample);
     }
+
+    // 4. Deepened HPACK/QPACK dynamic table, ring-buffer, Huffman EOS & stream walks
+    assert_eq!(
+        header_compression_contracts::hpack_dynamic_table_evict_loop(&[64, 64, 64], 192, 100),
+        (2, 64)
+    );
+    assert_eq!(
+        header_compression_contracts::hpack_ring_buffer_lookup_loop(&[0, 2], &[40, 50, 60, 70], 1, 3, 256),
+        Some((2, 120))
+    );
+    assert!(header_compression_contracts::hpack_huffman_eos_padding_scan(&[0xFF], 5));
+    assert!(!header_compression_contracts::hpack_huffman_eos_padding_scan(&[0xFE], 5));
+    assert_eq!(
+        header_compression_contracts::qpack_encoder_stream_walk(&[0x20 | 16, 0x80 | 1, 2, b'o', b'k'], 64, 8),
+        Some((2, 5))
+    );
+    assert_eq!(
+        header_compression_contracts::qpack_decoder_stream_walk(&[0x80 | 4, 0x40 | 8, 0x02], 8),
+        Some((1, 1, 2))
+    );
+    assert_eq!(
+        header_compression_contracts::qpack_decoder_stream_walk(&[0x00], 8),
+        None
+    );
+    assert_eq!(
+        header_compression_contracts::qpack_blocked_streams_accounting_loop(&[0, 2, 5, 7], 3, 4),
+        Some((2, 2))
+    );
 }
 
 #[test]
@@ -638,6 +747,42 @@ fn live_diff_domain4_quic_h3() {
 
     // 4. Live QUIC packet header parse
     let _ = parse_quic_packet_header(&[0x40, 1, 2, 3, 4], 4);
+
+    // 5. Deepened QUIC varint sequence, H3 frame/capsule/WT/MASQUE IP walks
+    let mut seq_buf = Vec::new();
+    for &v in &[5u64, 300, 70_000] {
+        let n = encode_varint(v, &mut tmp).unwrap();
+        seq_buf.extend_from_slice(&tmp[..n]);
+    }
+    assert_eq!(
+        h3_transport_quic_contracts::quic_varint_sequence_decode_loop(&seq_buf, 8),
+        Some((3, seq_buf.len()))
+    );
+    assert_eq!(
+        http3_quic_contracts::h3_frame_stream_dispatch_walk(&fbuf, 8),
+        Some((1, 0, fbuf.len()))
+    );
+    // Reject reserved H2 frame type 0x02 (PRIORITY)
+    assert_eq!(
+        http3_quic_contracts::h3_frame_stream_dispatch_walk(&[0x02, 0x00], 8),
+        None
+    );
+    assert_eq!(
+        http3_quic_contracts::h3_capsule_stream_walk(&[0x00, 0x03, b'a', b'b', b'c'], 64, 4),
+        Some((1, 5))
+    );
+    assert_eq!(
+        http3_quic_contracts::wt_stream_header_walk(&[0x54, 0x00, 0x41, 0x04], 8),
+        Some((1, 1))
+    );
+    assert_eq!(
+        http3_quic_contracts::masque_ip_prefix_route_walk(&[4, 24, 6, 64], 8),
+        Some((1, 1))
+    );
+    assert_eq!(
+        http3_quic_contracts::masque_ip_prefix_route_walk(&[4, 33], 8),
+        None
+    );
 }
 
 #[test]
@@ -720,6 +865,29 @@ fn live_diff_domain7_chunked_http1_http2() {
     // 4. Live HTTP/2 decode_http2_settings_into
     let mut settings_out = Vec::new();
     let _ = decode_http2_settings_into(b"AAMAAABkAAQAoAAAAAIAAAAA", 16384, &mut settings_out);
+
+    // 5. Deepened Chunked trailer headers scan & HTTP/2 frame stream walk
+    let trailers = b"x-checksum: abc\r\nx-sig: def\r\n\r\n";
+    assert_eq!(
+        chunked_body_contracts::chunked_trailer_headers_scan_loop(trailers, 8),
+        Some((2, trailers.len()))
+    );
+    assert_eq!(
+        chunked_body_contracts::chunked_trailer_headers_scan_loop(b"bad\x00: v\r\n\r\n", 8),
+        None
+    );
+    // 9-byte H2 SETTINGS frame (len=6, type=4, flags=0, sid=0) + 6-byte payload
+    let h2_settings_frame = [0, 0, 6, 0x04, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 100];
+    assert_eq!(
+        http2_contracts::h2_frame_stream_walk_loop(&h2_settings_frame, 16384, 8),
+        Some((1, h2_settings_frame.len()))
+    );
+    // Reject SETTINGS with non-multiple-of-6 payload
+    let h2_bad_settings = [0, 0, 5, 0x04, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5];
+    assert_eq!(
+        http2_contracts::h2_frame_stream_walk_loop(&h2_bad_settings, 16384, 8),
+        None
+    );
 }
 '''
 

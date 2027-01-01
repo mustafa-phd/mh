@@ -1,5 +1,6 @@
+from Prim.Native.Nat use suc
 from RattleGenerated.Prelude use
-    List, None, Option, Some, [], cond, leb, ltb, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌∷◌
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, ltb, true, ℕ, ◌%◌, ◌&&◌, ◌+◌, ◌-◌, ◌∷◌
 
 abbrev pub apply_window_updates_spec : ℕ → List ℕ → Option ℕ
 apply_window_updates_spec cur [] = Some cur
@@ -7,3 +8,49 @@ apply_window_updates_spec cur (inc ∷ rest) =
   cond (ltb 0 inc && leb inc (2147483647 - cur))
     (apply_window_updates_spec (cur + inc) rest)
     None
+
+abbrev pub apply_window_update_spec : ℕ → ℕ → Option ℕ
+apply_window_update_spec cur inc =
+  cond (ltb 0 inc && leb cur 2147483647 && leb inc (2147483647 - cur)) (Some (cur + inc)) None
+
+abbrev pub consume_window_spec : ℕ → ℕ → Option ℕ
+consume_window_spec cur payload_len =
+  cond (leb payload_len cur) (Some (cur - payload_len)) None
+
+abbrev pub record_peer_reset_spec : ℕ → ℕ → Option ℕ
+record_peer_reset_spec resets max_resets =
+  cond (ltb resets max_resets) (Some (suc resets)) None
+
+abbrev pub is_valid_h2_stream_id_spec : ℕ → Bool
+is_valid_h2_stream_id_spec sid = ltb 0 sid && leb sid 2147483647
+
+abbrev pub is_valid_h2_max_frame_size_spec : ℕ → Bool
+is_valid_h2_max_frame_size_spec val = leb 16384 val && leb val 16777215
+
+abbrev pub is_valid_h2_initial_window_spec : ℕ → Bool
+is_valid_h2_initial_window_spec val = leb val 2147483647
+
+abbrev pub h2_stream_cap_admit_spec : ℕ → ℕ → Option ℕ
+h2_stream_cap_admit_spec active max_conc =
+  cond (ltb active max_conc) (Some (suc active)) None
+
+abbrev pub h2_settings_payload_valid_spec : ℕ → Bool
+h2_settings_payload_valid_spec plen = eqb (plen % 6) 0
+
+abbrev pub h2_ping_frame_valid_spec : ℕ → ℕ → Bool
+h2_ping_frame_valid_spec plen sid = eqb plen 8 && eqb sid 0
+
+abbrev pub h2_window_update_frame_valid_spec : ℕ → ℕ → Bool
+h2_window_update_frame_valid_spec plen inc = eqb plen 4 && ltb 0 inc && leb inc 2147483647
+
+abbrev pub h2_rst_stream_frame_valid_spec : ℕ → ℕ → Bool
+h2_rst_stream_frame_valid_spec plen sid = eqb plen 4 && ltb 0 sid
+
+abbrev pub h2_goaway_frame_valid_spec : ℕ → ℕ → Bool
+h2_goaway_frame_valid_spec plen sid = leb 8 plen && eqb sid 0
+
+abbrev pub h2_connect_protocol_update_spec : Bool → ℕ → Option Bool
+h2_connect_protocol_update_spec already_enabled val =
+  cond (eqb val 1) (Some true)
+    (cond (eqb val 0) (cond already_enabled None (Some false)) None)
+

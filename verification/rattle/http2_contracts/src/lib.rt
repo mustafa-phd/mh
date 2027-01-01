@@ -17,6 +17,7 @@ pub fn apply_window_update(cur: u32, inc: u32) -> Option<u32>
     ensures { inc ≡ 0 → result ≡ None }
     ensures { inc > 2147483647 - cur → result ≡ None }
     ensures { 1 ≤ inc → inc ≤ 2147483647 - cur → result ≡ Some (cur + inc) }
+    ensures { result ≡ specs.apply_window_update_spec cur inc }
 {
     if inc == 0 || inc > 2147483647 - cur {
         None
@@ -31,6 +32,7 @@ pub fn consume_window(cur: u32, payload_len: u32) -> Option<u32>
     requires { cur ≤ 2147483647 }
     ensures { payload_len > cur → result ≡ None }
     ensures { payload_len ≤ cur → result ≡ Some (cur - payload_len) }
+    ensures { result ≡ specs.consume_window_spec cur payload_len }
 {
     if payload_len > cur {
         None
@@ -45,6 +47,7 @@ pub fn record_peer_reset_count(resets: u32, max_resets: u32) -> Option<u32>
     requires { resets ≤ max_resets }
     ensures { resets ≡ max_resets → result ≡ None }
     ensures { resets < max_resets → result ≡ Some (resets + 1) }
+    ensures { result ≡ specs.record_peer_reset_spec resets max_resets }
 {
     if resets == max_resets {
         None
@@ -108,6 +111,7 @@ pub fn is_valid_h2_stream_id(stream_id: u32) -> bool
     ensures { stream_id ≡ 0 → result ≡ false }
     ensures { 2147483647 < stream_id → result ≡ false }
     ensures { 1 ≤ stream_id → stream_id ≤ 2147483647 → result ≡ true }
+    ensures { result ≡ specs.is_valid_h2_stream_id_spec stream_id }
 {
     stream_id >= 1 && stream_id <= 2147483647
 }
@@ -118,6 +122,7 @@ pub fn is_valid_h2_max_frame_size(val: u32) -> bool
     ensures { val < 16384 → result ≡ false }
     ensures { 16777215 < val → result ≡ false }
     ensures { 16384 ≤ val → val ≤ 16777215 → result ≡ true }
+    ensures { result ≡ specs.is_valid_h2_max_frame_size_spec val }
 {
     val >= 16384 && val <= 16777215
 }
@@ -127,6 +132,7 @@ pub fn is_valid_h2_max_frame_size(val: u32) -> bool
 pub fn is_valid_h2_initial_window_size(val: u32) -> bool
     ensures { val ≤ 2147483647 → result ≡ true }
     ensures { 2147483647 < val → result ≡ false }
+    ensures { result ≡ specs.is_valid_h2_initial_window_spec val }
 {
     val <= 2147483647
 }
@@ -139,6 +145,7 @@ pub fn update_h2_connect_protocol(already_enabled: bool, val: u32) -> Option<boo
     ensures { already_enabled ≡ true → val ≡ 0 → result ≡ None }
     ensures { val ≡ 1 → result ≡ Some true }
     ensures { already_enabled ≡ false → val ≡ 0 → result ≡ Some false }
+    ensures { result ≡ specs.h2_connect_protocol_update_spec already_enabled val }
 {
     if val > 1 || (val == 0 && already_enabled) {
         None
@@ -153,6 +160,7 @@ pub fn h2_stream_cap_admit(active: u32, max_concurrent: u32) -> Option<u32>
     requires { active ≤ max_concurrent }
     ensures { active ≡ max_concurrent → result ≡ None }
     ensures { active < max_concurrent → result ≡ Some (active + 1) }
+    ensures { result ≡ specs.h2_stream_cap_admit_spec active max_concurrent }
 {
     if active == max_concurrent {
         None
@@ -1038,4 +1046,48 @@ pub fn h2_client_preface_verify_scan(
         }
     }
     Some((items, total_payload, pos))
+}
+
+/// RFC 9113 §4.1 HTTP/2 9-byte frame header stream walker (`marbhttp-h2/src/frame.rs::FrameHeader`).
+/// Walks consecutive HTTP/2 frames, checking `len <= max_frame_size` (`specs.is_valid_h2_max_frame_size_spec`),
+/// SETTINGS multiple-of-6 payload (`specs.h2_settings_payload_valid_spec`), PING 8-byte payload (`specs.h2_ping_frame_valid_spec`),
+/// and WINDOW_UPDATE 4-byte payload.
+#[total]
+pub fn h2_frame_stream_walk_loop(buf: &[u8], max_frame_size: usize, max_frames: usize) -> Option<(usize, usize)>
+    requires { (16384 ≤ max_frame_size) × (max_frame_size ≤ 16777215) }
+    ensures { (frames : ℕ) → (consumed : ℕ) → result ≡ Some (frames, consumed) → (frames ≤ max_frames) × (consumed ≤ length buf.now) }
+{
+    let n = buf.len();
+    let mut pos = 0usize;
+    let mut frames = 0usize;
+    while pos + 9 <= n {
+        if frames >= max_frames {
+            return None;
+        }
+        let plen = ((buf[pos] as usize) << 16) | ((buf[pos + 1] as usize) << 8) | (buf[pos + 2] as usize);
+        let ftype = buf[pos + 3];
+        let sid = (((buf[pos + 5] & 0x7F) as u32) << 24)
+            | ((buf[pos + 6] as u32) << 16)
+            | ((buf[pos + 7] as u32) << 8)
+            | (buf[pos + 8] as u32);
+        if plen > max_frame_size {
+            return None;
+        }
+        if ftype == 0x04 && (sid != 0 || (plen % 6) != 0) {
+            return None;
+        }
+        if ftype == 0x06 && (sid != 0 || plen != 8) {
+            return None;
+        }
+        if ftype == 0x08 && plen != 4 {
+            return None;
+        }
+        pos += 9;
+        if plen > n - pos {
+            return None;
+        }
+        pos += plen;
+        frames += 1;
+    }
+    Some((frames, pos))
 }

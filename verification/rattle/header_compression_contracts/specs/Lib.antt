@@ -1,6 +1,7 @@
 from Prim.Native.Nat use suc
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], bit_and, cond, eqb, false, leb, length, ltb, true, ℕ, ◌&&◌, ◌+◌, ◌∷◌
+    Bool, List, None, Option, Some, [], bit_and, cond, eqb, false, leb, length, ltb, not, true, ℕ, ◌%◌, ◌&&◌, ◌+◌, ◌-◌,
+    ◌/◌, ◌∷◌
 
 abbrev pub count_cont_go : ℕ → ℕ → List ℕ → Option ℕ
 count_cont_go _ _ [] = None
@@ -39,3 +40,62 @@ abbrev pub count_blocked_spec : List ℕ → ℕ → ℕ
 count_blocked_spec [] _ = 0
 count_blocked_spec (ric ∷ rest) krc =
   cond (ltb krc ric) (suc (count_blocked_spec rest krc)) (count_blocked_spec rest krc)
+
+abbrev pub hpack_entry_size_spec : ℕ → ℕ → ℕ
+hpack_entry_size_spec name_len val_len = name_len + val_len + 32
+
+abbrev pub hpack_evict_go : List ℕ → ℕ → ℕ → ℕ
+hpack_evict_go [] cur _ = cur
+hpack_evict_go (sz ∷ rest) cur target =
+  cond (leb cur target) cur (hpack_evict_go rest (cur - sz) target)
+
+abbrev pub hpack_dynamic_table_evict_spec : List ℕ → ℕ → ℕ → ℕ
+hpack_dynamic_table_evict_spec entries cur target = hpack_evict_go entries cur target
+
+abbrev pub hpack_ring_slot_spec : ℕ → ℕ → ℕ → ℕ
+hpack_ring_slot_spec head rel cap = cond (ltb 0 cap) ((head + rel) % cap) 0
+
+abbrev pub hpack_static_index_valid_spec : ℕ → Bool
+hpack_static_index_valid_spec idx = leb 1 idx && leb idx 61
+
+abbrev pub hpack_table_size_update_valid_spec : ℕ → ℕ → Bool
+hpack_table_size_update_valid_spec new_sz max_sz = leb new_sz max_sz
+
+abbrev pub huffman_encoded_bytes_spec : ℕ → ℕ
+huffman_encoded_bytes_spec total_bits = (total_bits + 7) / 8
+
+abbrev pub huffman_eos_padding_byte_valid_spec : ℕ → ℕ → Bool
+huffman_eos_padding_byte_valid_spec last_byte pad_bits =
+  leb pad_bits 7 && eqb (bit_and last_byte (255 / (256 / (cond (eqb pad_bits 0) 1 2)))) (bit_and last_byte 255)
+
+abbrev pub qpack_static_index_valid_spec : ℕ → Bool
+qpack_static_index_valid_spec idx = ltb idx 99
+
+abbrev pub qpack_max_entries_spec : ℕ → ℕ
+qpack_max_entries_spec cap = cap / 32
+
+abbrev pub qpack_ric_valid_spec : ℕ → ℕ → Bool
+qpack_ric_valid_spec ric ins_cnt = leb ric ins_cnt
+
+abbrev pub qpack_relative_to_abs_spec : ℕ → ℕ → Option ℕ
+qpack_relative_to_abs_spec base rel =
+  cond (ltb rel base) (Some (base - 1 - rel)) None
+
+abbrev pub qpack_post_base_to_abs_spec : ℕ → ℕ → ℕ → Option ℕ
+qpack_post_base_to_abs_spec base idx ric =
+  cond (ltb (base + idx) ric) (Some (base + idx)) None
+
+abbrev pub qpack_encoder_op_kind_spec : ℕ → ℕ
+qpack_encoder_op_kind_spec b =
+  cond (not (eqb (bit_and b 128) 0)) 1
+    (cond (not (eqb (bit_and b 64) 0)) 2
+      (cond (not (eqb (bit_and b 32) 0)) 3 4))
+
+abbrev pub qpack_decoder_op_kind_spec : ℕ → ℕ
+qpack_decoder_op_kind_spec b =
+  cond (not (eqb (bit_and b 128) 0)) 1
+    (cond (not (eqb (bit_and b 64) 0)) 2 3)
+
+abbrev pub qpack_blocked_admit_spec : ℕ → ℕ → Bool
+qpack_blocked_admit_spec blocked max_blocked = ltb blocked max_blocked
+

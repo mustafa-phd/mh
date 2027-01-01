@@ -1,6 +1,7 @@
 from Prim.Native.Nat use suc
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], bit_or, bit_xor, cond, drop, eqb, false, leb, length, ltb, not, true, ℕ, ◌&&◌, ◌||◌, ◌∷◌
+    Bool, List, None, Option, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false, leb, length, ltb, not, true,
+    ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌||◌, ◌∷◌
 from std.List use reverse
 
 abbrev pub is_hex_byte : ℕ → Bool
@@ -166,6 +167,30 @@ is_not_crlf_spec b = not (eqb b 13) && not (eqb b 10)
 abbrev pub all_no_crlf_bytes : List ℕ → Bool
 all_no_crlf_bytes [] = true
 all_no_crlf_bytes (b ∷ rest) = cond (is_not_crlf_spec b) (all_no_crlf_bytes rest) false
+
+abbrev pub base64_decoded_len_spec : ℕ → ℕ → Option ℕ
+base64_decoded_len_spec enc_len pad =
+  cond (eqb (enc_len % 4) 0 && leb pad 2 && leb pad enc_len)
+    (Some ((enc_len / 4) * 3 - pad))
+    None
+
+abbrev pub base64_trailing_bits_ok_spec : ℕ → ℕ → Bool
+base64_trailing_bits_ok_spec sextet pad =
+  cond (eqb pad 0) true
+    (cond (eqb pad 1) (eqb (bit_and sextet 3) 0)
+      (cond (eqb pad 2) (eqb (bit_and sextet 15) 0) false))
+
+abbrev pub http_sig_window_valid_spec : ℕ → ℕ → ℕ → Bool
+http_sig_window_valid_spec created expires now_ts =
+  leb created now_ts && ltb now_ts expires
+
+abbrev pub ohttp_header_min_len_spec : ℕ → ℕ → Bool
+ohttp_header_min_len_spec enc_len buf_len =
+  leb (7 + enc_len) buf_len
+
+abbrev pub client_cert_chain_len_valid_spec : ℕ → ℕ → Bool
+client_cert_chain_len_valid_spec depth max_depth =
+  leb 1 depth && leb depth max_depth
 
 
 

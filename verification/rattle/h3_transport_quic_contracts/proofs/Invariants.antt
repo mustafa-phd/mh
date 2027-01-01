@@ -2,6 +2,7 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.h3_transport_quic_contracts.crate.given use
+    quic_varint_sequence_decode_loop-given,
     decode_quic_packet_number-given,
     decode_quic_varint_slice-given,
     decode_quic_varint_stream_count-given,
@@ -321,4 +322,13 @@ masque_addr_entry_decode_walk = record {
     × (now.seg_start ≤ now.scan_i)
     × (now.scan_i ≤ now.n);
   loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub quic_varint_sequence_decode_loop {𝓁} : quic_varint_sequence_decode_loop-given {𝓁, _}
+quic_varint_sequence_decode_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.cnt ≤ now.max_items);
+  loop-pos-measure = λ now. length now.buf - now.pos;
 }

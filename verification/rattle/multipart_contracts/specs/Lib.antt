@@ -1,5 +1,5 @@
 from RattleGenerated.Prelude use
-    Bool, List, Some, [], cond, eqb, false, leb, length, not, true, ℕ, ◌&&◌, ◌-◌, ◌||◌, ◌∷◌
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, min, not, true, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
 from native.List use get_elem?
 
 abbrev pub is_bchar_spec : ℕ → Bool
@@ -29,3 +29,39 @@ last_not_space xs =
 abbrev pub is_valid_boundary_spec : List ℕ → Bool
 is_valid_boundary_spec xs =
   leb 1 (length xs) && leb (length xs) 70 && last_not_space xs && all_bchars xs
+
+abbrev pub is_valid_boundary_meta_spec : ℕ → ℕ → Bool → Bool
+is_valid_boundary_meta_spec len max_len ends_with_space =
+  leb 1 len && leb len max_len && not ends_with_space
+
+abbrev pub multipart_needle_len_spec : ℕ → Option ℕ
+multipart_needle_len_spec bnd_len =
+  cond (leb 1 bnd_len && leb bnd_len 70) (Some (bnd_len + 4)) None
+
+abbrev pub multipart_transport_pad_valid_spec : ℕ → Bool
+multipart_transport_pad_valid_spec pad_len = leb pad_len 128
+
+abbrev pub multipart_body_chunk_ok_spec : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+multipart_body_chunk_ok_spec part_used part_cap total_used total_cap chunk_len =
+  leb part_used part_cap
+    && leb chunk_len (part_cap - part_used)
+    && leb total_used total_cap
+    && leb chunk_len (total_cap - total_used)
+
+abbrev pub effective_field_body_limit_spec : Bool → Bool → ℕ → ℕ → Option ℕ
+effective_field_body_limit_spec allowlist_only rule_matched rule_cap cfg_max =
+  cond rule_matched (Some (min rule_cap cfg_max))
+    (cond allowlist_only None (Some cfg_max))
+
+abbrev pub secure_part_header_policy_spec : ℕ → ℕ → Bool → Bool → Bool → Bool
+secure_part_header_policy_spec name_len max_name ctl_ok has_us strict_no_us =
+  leb 1 name_len && leb name_len max_name && ctl_ok && not (has_us && strict_no_us)
+
+abbrev pub is_transport_pad_byte_spec : ℕ → Bool
+is_transport_pad_byte_spec b = eqb b 32 || eqb b 9
+
+abbrev pub all_transport_pad_bytes_spec : List ℕ → Bool
+all_transport_pad_bytes_spec [] = true
+all_transport_pad_bytes_spec (b ∷ rest) =
+  cond (is_transport_pad_byte_spec b) (all_transport_pad_bytes_spec rest) false
+

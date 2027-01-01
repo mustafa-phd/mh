@@ -1,4 +1,5 @@
-from RattleGenerated.Prelude use Bool, List, [], cond, eqb, false, leb, not, true, ℕ, ◌&&◌, ◌∷◌
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, not, true, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
 
 abbrev pub all_zero_bytes : List ℕ → Bool
 all_zero_bytes [] = true
@@ -14,4 +15,46 @@ all_cookie_av_bytes (b ∷ rest) = cond (is_cookie_av_byte b) (all_cookie_av_byt
 abbrev pub valid_cookie_av_spec : List ℕ → Bool
 valid_cookie_av_spec [] = false
 valid_cookie_av_spec (b ∷ rest) = cond (is_cookie_av_byte b) (all_cookie_av_bytes rest) false
+
+abbrev pub is_cookie_octet_spec : ℕ → Bool
+is_cookie_octet_spec b =
+  eqb b 33
+    || (leb 35 b && leb b 43)
+    || (leb 45 b && leb b 58)
+    || (leb 60 b && leb b 91)
+    || (leb 93 b && leb b 126)
+
+abbrev pub all_cookie_octets_spec : List ℕ → Bool
+all_cookie_octets_spec [] = true
+all_cookie_octets_spec (b ∷ rest) =
+  cond (is_cookie_octet_spec b) (all_cookie_octets_spec rest) false
+
+abbrev pub cookie_host_prefix_valid_spec : Bool → Bool → Bool → Bool
+cookie_host_prefix_valid_spec is_secure has_domain path_is_root =
+  is_secure && not has_domain && path_is_root
+
+abbrev pub cookie_secure_prefix_valid_spec : Bool → Bool
+cookie_secure_prefix_valid_spec is_secure = is_secure
+
+abbrev pub cookie_samesite_none_valid_spec : Bool → Bool → Bool
+cookie_samesite_none_valid_spec is_none is_secure =
+  cond is_none is_secure true
+
+abbrev pub bhttp_framing_indicator_valid_spec : ℕ → Bool
+bhttp_framing_indicator_valid_spec ind = leb ind 3
+
+abbrev pub bhttp_is_request_framing_spec : ℕ → Bool
+bhttp_is_request_framing_spec ind = eqb ind 0 || eqb ind 2
+
+abbrev pub bhttp_is_indeterminate_spec : ℕ → Bool
+bhttp_is_indeterminate_spec ind = eqb ind 2 || eqb ind 3
+
+abbrev pub arena_alloc_admit_spec : ℕ → ℕ → ℕ → Option ℕ
+arena_alloc_admit_spec used len cap =
+  cond (leb used cap && leb len (cap - used)) (Some (used + len)) None
+
+abbrev pub arena_slot_in_bounds_spec : ℕ → ℕ → ℕ → Bool
+arena_slot_in_bounds_spec off len cap =
+  leb off cap && leb len (cap - off)
+
 

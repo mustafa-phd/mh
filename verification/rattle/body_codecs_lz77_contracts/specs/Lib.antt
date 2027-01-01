@@ -1,6 +1,6 @@
 from Prim.Native.Nat use suc
 from RattleGenerated.Prelude use
-    List, [], bit_xor, cond, drop, eqb, leb, ℕ, ◌&&◌, ◌∷◌
+    Bool, List, [], bit_and, bit_xor, cond, drop, eqb, leb, ltb, not, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌/◌, ◌∷◌
 
 abbrev pub find_dash_dash_go : ℕ → List ℕ → ℕ
 find_dash_dash_go idx [] = idx
@@ -19,3 +19,91 @@ deflate_nlen_complement_ok len nlen = cond (eqb (bit_xor len nlen) 65535) 1 0
 
 abbrev pub brotli_transform_id_valid : ℕ → ℕ
 brotli_transform_id_valid tid = cond (leb tid 120) 1 0
+
+abbrev pub zstd_magic_bytes_ok : ℕ → ℕ → ℕ → ℕ → Bool
+zstd_magic_bytes_ok b0 b1 b2 b3 =
+  eqb b0 40 && eqb b1 181 && eqb b2 47 && eqb b3 253
+
+abbrev pub zstd_fhd_single_segment : ℕ → Bool
+zstd_fhd_single_segment fhd = not (eqb (bit_and fhd 32) 0)
+
+abbrev pub zstd_fhd_has_checksum : ℕ → Bool
+zstd_fhd_has_checksum fhd = not (eqb (bit_and fhd 4) 0)
+
+abbrev pub zstd_fhd_dict_id_len : ℕ → ℕ
+zstd_fhd_dict_id_len fhd =
+  let flag = bit_and fhd 3 in
+  cond (eqb flag 0) 0 (cond (eqb flag 1) 1 (cond (eqb flag 2) 2 4))
+
+abbrev pub zstd_fhd_fcs_len : ℕ → ℕ
+zstd_fhd_fcs_len fhd =
+  let flag = bit_and (fhd / 64) 3 in
+  cond (eqb flag 0) (cond (zstd_fhd_single_segment fhd) 1 0)
+    (cond (eqb flag 1) 2 (cond (eqb flag 2) 4 8))
+
+abbrev pub zstd_frame_header_min_len_spec : ℕ → ℕ
+zstd_frame_header_min_len_spec fhd =
+  let wd = cond (zstd_fhd_single_segment fhd) 0 1 in
+  1 + wd + zstd_fhd_dict_id_len fhd + zstd_fhd_fcs_len fhd
+
+abbrev pub zstd_window_log_spec : ℕ → ℕ
+zstd_window_log_spec wd = 10 + (wd / 8)
+
+abbrev pub zstd_block_header_type_spec : ℕ → ℕ
+zstd_block_header_type_spec hdr24 = bit_and (hdr24 / 2) 3
+
+abbrev pub zstd_block_header_last_spec : ℕ → Bool
+zstd_block_header_last_spec hdr24 = eqb (bit_and hdr24 1) 1
+
+abbrev pub zstd_block_header_size_spec : ℕ → ℕ
+zstd_block_header_size_spec hdr24 = hdr24 / 8
+
+abbrev pub zstd_fse_accuracy_log_valid : ℕ → ℕ → Bool
+zstd_fse_accuracy_log_valid log max_log = leb 5 log && leb log max_log
+
+abbrev pub zstd_fse_prob_sum_go : List ℕ → ℕ → ℕ
+zstd_fse_prob_sum_go [] acc = acc
+zstd_fse_prob_sum_go (w ∷ rest) acc = zstd_fse_prob_sum_go rest (acc + w)
+
+abbrev pub zstd_fse_prob_sum_valid : List ℕ → ℕ → Bool
+zstd_fse_prob_sum_valid weights table_size = eqb (zstd_fse_prob_sum_go weights 0) table_size
+
+abbrev pub zstd_repeat_offset_valid : ℕ → ℕ → Bool
+zstd_repeat_offset_valid off out_len = ltb 0 off && leb off out_len
+
+abbrev pub zlib_cmf_flg_valid_spec : ℕ → ℕ → Bool
+zlib_cmf_flg_valid_spec cmf flg =
+  eqb (bit_and cmf 15) 8 && leb (cmf / 16) 7 && eqb ((cmf * 256 + flg) % 31) 0
+
+abbrev pub zlib_has_fdict_spec : ℕ → Bool
+zlib_has_fdict_spec flg = not (eqb (bit_and flg 32) 0)
+
+abbrev pub gzip_magic_cm_valid_spec : ℕ → ℕ → ℕ → Bool
+gzip_magic_cm_valid_spec b0 b1 cm = eqb b0 31 && eqb b1 139 && eqb cm 8
+
+abbrev pub gzip_reserved_flags_zero_spec : ℕ → Bool
+gzip_reserved_flags_zero_spec flg = eqb (bit_and flg 224) 0
+
+abbrev pub deflate_btype_valid_spec : ℕ → Bool
+deflate_btype_valid_spec btype = ltb btype 3
+
+abbrev pub deflate_dynamic_counts_valid_spec : ℕ → ℕ → ℕ → Bool
+deflate_dynamic_counts_valid_spec hlit hdist hclen =
+  leb 257 hlit && leb hlit 286 && leb 1 hdist && leb hdist 32 && leb 4 hclen && leb hclen 19
+
+abbrev pub deflate_lz77_copy_valid_spec : ℕ → ℕ → ℕ → ℕ → Bool
+deflate_lz77_copy_valid_spec out_len dist copy_len max_out =
+  ltb 0 dist && leb dist out_len && leb 3 copy_len && leb copy_len 258 && leb (out_len + copy_len) max_out
+
+abbrev pub brotli_window_bits_valid_spec : ℕ → Bool
+brotli_window_bits_valid_spec wbits = leb 10 wbits && leb wbits 24
+
+abbrev pub brotli_huffman_code_len_valid_spec : ℕ → Bool
+brotli_huffman_code_len_valid_spec clen = leb clen 15
+
+abbrev pub brotli_command_code_valid_spec : ℕ → Bool
+brotli_command_code_valid_spec cmd = ltb cmd 704
+
+abbrev pub brotli_metablock_len_valid_spec : ℕ → ℕ → Bool
+brotli_metablock_len_valid_spec mlen max_out = leb mlen 16777216 && leb mlen max_out
+
