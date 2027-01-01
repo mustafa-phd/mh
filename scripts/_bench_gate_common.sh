@@ -3,6 +3,7 @@
 # (`scripts/perf_stat_gate.sh` and `scripts/pgo_bolt_gate.sh`).
 
 DEFAULT_BINS="allbench,bodybench,h2bench,h3bench,framingbench"
+SUPPORTED_BINS="allbench,bodybench,h2bench,h3bench,framingbench,e2e_bench"
 
 gate_require_val() {
     local tag="$1"
@@ -47,10 +48,10 @@ gate_parse_bins() {
     local b
     for b in "${BINS[@]}"; do
         case "$b" in
-            allbench|bodybench|h2bench|h3bench|framingbench) ;;
+            allbench|bodybench|h2bench|h3bench|framingbench|e2e_bench) ;;
             *)
                 printf '[%s] ERROR: unsupported benchmark binary: %s (expected one of %s)\n' \
-                    "$tag" "$b" "$DEFAULT_BINS" >&2
+                    "$tag" "$b" "$SUPPORTED_BINS" >&2
                 exit 2
                 ;;
         esac
