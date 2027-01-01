@@ -301,7 +301,7 @@ pub use validate::{
 #[cfg(feature = "tokio-async")]
 pub mod tokio_async;
 #[cfg(feature = "tokio-async")]
-pub use tokio_async::{TokioH2Driver, TokioH2Error, TokioH2Event, TokioH2Stream};
+pub use tokio_async::{TokioH2Connection, TokioH2Driver, TokioH2Error, TokioH2Event, TokioH2Handle, TokioH2RecvStream, TokioH2SendStream, TokioH2Stream};
 
 pub use webtransport::{
     check_same_origin, decode_wt_capsule, decode_wt_capsule_wire, decode_wt_protocol, encode_wt_available_protocols, encode_wt_capsule, encode_wt_protocol, negotiate_wt_protocol, parse_webtransport_request,
