@@ -677,6 +677,24 @@ pub(super) fn verify_request_oracle_and_validate_headers(buf: &[u8]) -> Result<(
     if let Some(e) = err {
         return Err(e);
     }
+    if let Some(r) = req.as_ref()
+        && r.version <= 1
+        && let Ok(n) = span::parse_request(buf, &mut SpanReq::default())
+        && n <= buf.len()
+    {
+        let head = &buf[..n];
+        let strict_crlf = head.ends_with(b"\r\n\r\n")
+            && head.iter().enumerate().all(|(i, &b)| match b {
+                b'\r' => head.get(i + 1) == Some(&b'\n'),
+                b'\n' => i > 0 && head[i - 1] == b'\r',
+                _ => true,
+            });
+        let target = r.path_slice(buf);
+        if strict_crlf && !target.is_empty() && target.iter().all(|&b| (0x21..=0x7e).contains(&b)) {
+            let expected = crate::parser_competitors::ParsedRequest { method: r.method_slice(buf), target, version: r.version, header_count: r.count, consumed: n };
+            crate::parser_competitors::verify_combinator_request_parity(head, expected)?;
+        }
+    }
     verify_validate_headers_secure_with(buf, req.as_ref())
 }
 fn verify_validate_headers_secure_with(data: &[u8], parsed_req: Option<&SpanReq>) -> Result<(), String> {
@@ -1088,6 +1106,9 @@ pub(super) fn verify_range_parity(input: &[u8]) -> Result<(), String> {
                     },
                     Err(e) => ensure!(!canon(s, *n), "range parse mismatch: {v:?} vs {e:?}"),
                 }
+                if input.starts_with(b"bytes=") && canon(s, *n) && !s[6..].starts_with([' ', '\t']) && !s.contains(",,") {
+                    crate::parser_competitors::verify_combinator_range_parity(input, *n)?;
+                }
             }
         }
         (Err(RangeError::TooManyRanges), Ok(v)) => ensure!(v.len() > specs.len(), "spurious TooManyRanges"),
@@ -1142,6 +1163,29 @@ pub fn verify_uri_invariants_verdict(input: &[u8]) -> Result<bool, String> {
             ensure!(ok && t.authority().is_none_or(|a| !a.host_unbracketed(input).is_empty()), "bad target form/host");
             if let Some(q) = t.query_slice(input) {
                 ensure!(t.query_pairs(input).all(|(k, v)| k.len() + v.len() <= q.len()), "bad query pair len");
+            }
+            let comb_eligible = input.is_ascii()
+                && !input.contains(&b'#')
+                && !input.contains(&b' ')
+                && !input.contains(&b'\r')
+                && !input.contains(&b'\n')
+                && match t.form() {
+                    TargetForm::Asterisk => input == b"*",
+                    TargetForm::Origin => input.starts_with(b"/"),
+                    TargetForm::Absolute => {
+                        t.scheme_slice(input).is_some_and(|sc| sc.first().is_some_and(u8::is_ascii_alphabetic))
+                            && input.windows(3).any(|w| w == b"://")
+                            && !input.windows(4).any(|w| w == b"://@")
+                            && !input.ends_with(b":")
+                            && !input.windows(2).any(|w| w == b":/" && !input.windows(3).any(|x| x == b"://"))
+                    }
+                    TargetForm::Authority => !input.starts_with(b"@") && !input.ends_with(b":") && !input.windows(2).any(|w| w == b":@"),
+                };
+            if comb_eligible && t.authority().is_none_or(|a| !a.host_slice(input).is_empty() && a.port().is_none_or(|_| !input.ends_with(b":"))) {
+                let empty_port_before_path = t.form() == TargetForm::Absolute && input.windows(2).enumerate().any(|(idx, w)| idx > 0 && (w == b":/" || w == b":?") && input.get(idx..idx + 3) != Some(b"://"));
+                if !empty_port_before_path {
+                    crate::parser_competitors::verify_combinator_uri_parity(input)?;
+                }
             }
         } else if let Ok(bt) = browser {
             ensure!(bt.query_slice(input).is_none_or(|q| bt.query_pairs(input).all(|(k, v)| k.len() + v.len() <= q.len())), "bad browser query pair len");
