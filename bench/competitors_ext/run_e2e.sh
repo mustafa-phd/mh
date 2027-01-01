@@ -4,6 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 E2E_EXT_DIR="${SCRIPT_DIR}/e2e_servers"
+QUICHE_E2E_DIR="${SCRIPT_DIR}/quiche_e2e"
 CACHE_DIR="${COMPETITORS_CACHE_DIR:-${REPO_ROOT}/target/competitors_ext_cache}"
 
 usage() {
@@ -11,36 +12,42 @@ usage() {
 Usage: run_e2e.sh [OPTIONS]
 
 Runs live end-to-end loopback benchmarks:
-  - Always runs marbhttp's live loopback suites via bench::e2e_bench
-    (HTTP/1.1 keep-alive, HTTP/2 h2c multiplexed, QUIC/H3 UDP frame roundtrip,
-    and httpbin_mh).
+  - Always runs marbhttp's live loopback suites via bench::e2e_bench (--features h3-quic)
+    (HTTP/1.1 keep-alive, HTTP/1.1 reverse-proxy, HTTP/2 h2c multiplexed,
+    live encrypted QUIC + TLS 1.3 HTTP/3, and httpbin_mh).
   - Optionally runs live Rust competitor servers via --features
-    (axum, xitca-web, pingora + pingora-proxy upstream forwarding).
+    (axum, xitca-web, pingora + real pingora-proxy ProxyHttp upstream forwarding)
+    across HTTP/1.1 and/or HTTP/2 (--protocol h1|h2c|all).
   - Optionally runs live external C++/BoringSSL servers (--uwebsockets, --quiche)
     when their pre-built binaries or build toolchains are available; otherwise
     emits a [SKIP] diagnostic to stderr without substituting parser microbenchmarks.
 
 Options:
-  --iters <N>         Requests per worker (default: 200; 32 with --self-test unless overridden)
-  --warmup <N>        Unmeasured warmup requests per worker (forwarded when specified)
-  --concurrency <N>   Concurrent workers (default: 4; 2 with --self-test unless overridden)
-  --target-rps <N>    Enable open-loop pacing at positive target RPS (forwarded to e2e_bench & e2e_servers)
-  --features <LIST>   Comma-separated Cargo features for e2e_servers (e.g. axum,xitca-web,pingora)
-  --rattle-benchmark  Also replay bench/rattle-benchmark/corpus.jsonl against httpbin_mh
-  --uwebsockets       Run live C++ uWebSockets HTTP/1.1 E2E server benchmark (skips if unavailable)
-  --quiche            Run live Cloudflare quiche QUIC/HTTP/3 E2E server benchmark (skips if unavailable)
-  --offline           Do not fetch or build missing external C/C++/BoringSSL servers
-  --json              Emit a single valid JSON document to stdout (merges multi-runner outputs into {"schema_version":1,"runs":[...]})
-  --self-test         Run fast deterministic self-test
-  -h, --help          Show this help message
+  --iters <N>          Requests per worker (default: 200; 32 with --self-test unless overridden)
+  --warmup <N>         Unmeasured warmup requests per worker (forwarded when specified)
+  --concurrency <N>    Concurrent workers (default: 4; 2 with --self-test unless overridden)
+  --h2-in-flight <N>   Max concurrent HTTP/2 streams per worker (forwarded to e2e_bench & e2e_servers)
+  --server-threads <N> Server worker threads (forwarded to e2e_bench, e2e_servers & uWebSockets)
+  --protocol <MODE>    Protocol suite for e2e_servers: h1, h2c, or all (default: h1)
+  --target-rps <N>     Enable open-loop pacing at positive target RPS (forwarded to e2e_bench & e2e_servers)
+  --features <LIST>    Comma-separated Cargo features for e2e_servers (e.g. axum,xitca-web,pingora)
+  --rattle-benchmark   Also replay bench/rattle-benchmark/corpus.jsonl against httpbin_mh
+  --uwebsockets        Run live pinned C++ uWebSockets HTTP/1.1 E2E server benchmark (skips if unavailable)
+  --quiche             Run live Cloudflare quiche QUIC + TLS 1.3 HTTP/3 E2E server benchmark (skips if unavailable)
+  --offline            Do not fetch or build missing external C/C++/BoringSSL servers
+  --json               Emit a single valid JSON document to stdout (merges multi-runner outputs into {"schema_version":1,"runs":[...]})
+  --self-test          Run fast deterministic self-test
+  -h, --help           Show this help message
 EOF
 }
 
 # shellcheck source=scripts/_bench_gate_common.sh
 source "${REPO_ROOT}/scripts/_bench_gate_common.sh"
+# shellcheck source=bench/competitors_ext/common.sh
+source "${SCRIPT_DIR}/common.sh"
 
 run_uwebsockets_e2e() {
-    local iters="$1" warmup="$2" concurrency="$3" target_rps="$4" json_flag="$5" offline="$6" rustflags="$7"
+    local iters="$1" warmup="$2" concurrency="$3" target_rps="$4" json_flag="$5" offline="$6" rustflags="$7" server_threads="${8:-}"
     local uws_bin="${UWS_E2E_BIN:-}"
     if [[ -z "${uws_bin}" ]]; then
         for cand in \
@@ -64,19 +71,30 @@ run_uwebsockets_e2e() {
         elif command -v g++ >/dev/null 2>&1; then cxx="g++"
         elif command -v clang++ >/dev/null 2>&1; then cxx="clang++"
         fi
+        local uws_spec="" uws_url="" uws_sha=""
+        if uws_spec="$(load_git_source_spec "uWebSockets" "${SCRIPT_DIR}/sources.json" 2>/dev/null)"; then
+            IFS=$'\t' read -r uws_url uws_sha <<< "${uws_spec}"
+        fi
         local uws_src=""
         for src_cand in \
             "${CACHE_DIR}/src/uWebSockets" \
             "${REPO_ROOT}/target/competitors-cache/src/uWebSockets"; do
-            if [[ -f "${src_cand}/src/App.h" ]]; then
+            if [[ -f "${src_cand}/src/App.h" && -n "${uws_sha}" && -f "${src_cand}/.pinned_ref" && "$(cat "${src_cand}/.pinned_ref")" == "${uws_sha}" ]]; then
                 uws_src="${src_cand}"
                 break
             fi
         done
-        if [[ -z "${uws_src}" && -n "${cxx}" ]] && command -v git >/dev/null 2>&1; then
+        if [[ -z "${uws_src}" && -n "${cxx}" && -n "${uws_url}" && "${uws_sha}" =~ ^[0-9a-f]{40}$ ]] && command -v git >/dev/null 2>&1; then
             uws_src="${CACHE_DIR}/src/uWebSockets"
-            mkdir -p "$(dirname "${uws_src}")"
-            if ! git clone --depth 1 --recurse-submodules https://github.com/uNetworking/uWebSockets.git "${uws_src}" >&2; then
+            rm -rf "${uws_src}"
+            mkdir -p "${uws_src}"
+            if git -C "${uws_src}" init -q \
+                && git -C "${uws_src}" remote add origin "${uws_url}" \
+                && git -C "${uws_src}" fetch --depth 1 -q origin "${uws_sha}" \
+                && git -C "${uws_src}" checkout -q FETCH_HEAD \
+                && git -C "${uws_src}" submodule update --init --depth 1 -q; then
+                echo "${uws_sha}" > "${uws_src}/.pinned_ref"
+            else
                 rm -rf "${uws_src}"
                 uws_src=""
             fi
@@ -86,7 +104,7 @@ run_uwebsockets_e2e() {
             make -C "${uws_src}/uSockets" WITH_LIBUV=0 WITH_OPENSSL=0 >&2 || true
         fi
         if [[ -z "${cxx}" || -z "${uws_src}" || ! -f "${uws_src}/src/App.h" || ! -f "${usockets_lib}" ]]; then
-            echo "[SKIP] uWebSockets live E2E server unavailable (missing C++20 compiler or cached uWebSockets/uSockets build under ${uws_src:-${CACHE_DIR}/src/uWebSockets}); refusing to substitute parser microbench" >&2
+            echo "[SKIP] uWebSockets live E2E server unavailable (missing C++20 compiler or pinned uWebSockets@${uws_sha:0:12} build under ${uws_src:-${CACHE_DIR}/src/uWebSockets}); refusing to substitute parser microbench" >&2
             return 0
         fi
         mkdir -p "$(dirname "${uws_bin}")"
@@ -103,7 +121,9 @@ run_uwebsockets_e2e() {
     local ready_fifo
     ready_fifo="$(mktemp -u "${TMPDIR:-/tmp}/uws_ready.XXXXXX")"
     mkfifo "${ready_fifo}"
-    "${uws_bin}" > "${ready_fifo}" &
+    local uws_srv_args=()
+    [[ -n "${server_threads}" ]] && uws_srv_args+=(--server-threads "${server_threads}")
+    "${uws_bin}" "${uws_srv_args[@]}" > "${ready_fifo}" &
     local srv_pid=$!
     local ready_line=""
     if ! IFS= read -r -t 10 ready_line < "${ready_fifo}"; then
@@ -140,7 +160,7 @@ run_uwebsockets_e2e() {
 }
 
 run_quiche_e2e() {
-    local iters="$1" warmup="$2" concurrency="$3" target_rps="$4" json_flag="$5" offline="$6"
+    local iters="$1" warmup="$2" concurrency="$3" target_rps="$4" json_flag="$5" offline="$6" rustflags="${7:-}"
     local quiche_bin="${QUICHE_E2E_BIN:-}"
     if [[ -z "${quiche_bin}" ]]; then
         for cand in \
@@ -159,14 +179,34 @@ run_quiche_e2e() {
     [[ -z "${quiche_bin}" ]] && quiche_bin="${CACHE_DIR}/bin/quiche_e2e_bench"
 
     if [[ ! -x "${quiche_bin}" ]]; then
-        local reason="binary not built at ${quiche_bin}"
         if [[ "${offline}" -eq 1 ]]; then
-            reason="offline mode and ${quiche_bin} not cached"
-        elif ! command -v cmake >/dev/null 2>&1 || ! command -v go >/dev/null 2>&1; then
-            reason="missing BoringSSL build toolchain (cmake/go required for live quiche QUIC/H3 server)"
+            echo "[SKIP] quiche live HTTP/3 E2E server unavailable (offline mode and ${quiche_bin} not cached; set QUICHE_E2E_BIN to run live QUIC/H3 E2E); refusing to substitute frame/QPACK parser microbench" >&2
+            return 0
         fi
-        echo "[SKIP] quiche live HTTP/3 E2E server unavailable (${reason}; set QUICHE_E2E_BIN to run live QUIC/H3 E2E); refusing to substitute frame/QPACK parser microbench" >&2
-        return 0
+        local missing_deps=()
+        command -v cmake >/dev/null 2>&1 || missing_deps+=("cmake")
+        command -v go >/dev/null 2>&1 || missing_deps+=("go")
+        command -v perl >/dev/null 2>&1 || missing_deps+=("perl")
+        if ! command -v clang >/dev/null 2>&1 && ! command -v cc >/dev/null 2>&1 && ! command -v gcc >/dev/null 2>&1; then
+            missing_deps+=("clang/cc")
+        fi
+        if [[ ${#missing_deps[@]} -gt 0 ]]; then
+            echo "[SKIP] quiche live HTTP/3 E2E server unavailable (missing BoringSSL build toolchain: ${missing_deps[*]}; set QUICHE_E2E_BIN to run live QUIC/H3 E2E); refusing to substitute frame/QPACK parser microbench" >&2
+            return 0
+        fi
+        if [[ ! -f "${QUICHE_E2E_DIR}/Cargo.toml" ]]; then
+            echo "[SKIP] quiche live HTTP/3 E2E server unavailable (missing ${QUICHE_E2E_DIR}/Cargo.toml); refusing to substitute frame/QPACK parser microbench" >&2
+            return 0
+        fi
+        local q_target="${CACHE_DIR}/quiche_e2e_target"
+        mkdir -p "$(dirname "${quiche_bin}")" "${q_target}"
+        local q_build_err=""
+        if ! q_build_err="$(cd "${QUICHE_E2E_DIR}" && RUSTFLAGS="${rustflags}" cargo build --release --target-dir "${q_target}" 2>&1)"; then
+            echo "[SKIP] quiche live HTTP/3 E2E server build failed (${q_build_err%%$'\n'*}); refusing to substitute frame/QPACK parser microbench" >&2
+            return 0
+        fi
+        cp "${q_target}/release/quiche_e2e_bench" "${quiche_bin}"
+        chmod +x "${quiche_bin}"
     fi
 
     local q_args=(--iters "${iters}" --concurrency "${concurrency}")
@@ -183,6 +223,9 @@ run_e2e_main() {
     local warmup_set="0"
     local concurrency="4"
     local concurrency_set="0"
+    local h2_in_flight=""
+    local server_threads=""
+    local protocol=""
     local target_rps=""
     local features=""
     local json_flag=""
@@ -200,6 +243,12 @@ run_e2e_main() {
             --warmup=*) warmup="${1#--warmup=}"; warmup_set="1"; shift ;;
             --concurrency) concurrency="${2:?missing value for --concurrency}"; concurrency_set="1"; shift 2 ;;
             --concurrency=*) concurrency="${1#--concurrency=}"; concurrency_set="1"; shift ;;
+            --h2-in-flight) h2_in_flight="${2:?missing value for --h2-in-flight}"; shift 2 ;;
+            --h2-in-flight=*) h2_in_flight="${1#--h2-in-flight=}"; shift ;;
+            --server-threads) server_threads="${2:?missing value for --server-threads}"; shift 2 ;;
+            --server-threads=*) server_threads="${1#--server-threads=}"; shift ;;
+            --protocol) protocol="${2:?missing value for --protocol}"; shift 2 ;;
+            --protocol=*) protocol="${1#--protocol=}"; shift ;;
             --target-rps)
                 if [[ $# -lt 2 || -z "${2:-}" ]]; then
                     echo "error: --target-rps requires a positive integer" >&2
@@ -233,6 +282,18 @@ run_e2e_main() {
         echo "error: --warmup must be a non-negative integer, got '${warmup}'" >&2
         return 2
     fi
+    if [[ -n "${h2_in_flight}" && ! "${h2_in_flight}" =~ ^[1-9][0-9]*$ ]]; then
+        echo "error: --h2-in-flight must be a positive integer, got '${h2_in_flight}'" >&2
+        return 2
+    fi
+    if [[ -n "${server_threads}" && ! "${server_threads}" =~ ^[1-9][0-9]*$ ]]; then
+        echo "error: --server-threads must be a positive integer, got '${server_threads}'" >&2
+        return 2
+    fi
+    if [[ -n "${protocol}" && "${protocol}" != "h1" && "${protocol}" != "h2c" && "${protocol}" != "all" ]]; then
+        echo "error: --protocol must be one of h1, h2c, all; got '${protocol}'" >&2
+        return 2
+    fi
 
     local mh_args=()
     if [[ -z "${self_test_flag}" || "${iters_set}" == "1" ]]; then
@@ -244,6 +305,8 @@ run_e2e_main() {
     if [[ -z "${self_test_flag}" || "${concurrency_set}" == "1" ]]; then
         mh_args+=(--concurrency "${concurrency}")
     fi
+    [[ -n "${h2_in_flight}" ]] && mh_args+=(--h2-in-flight "${h2_in_flight}")
+    [[ -n "${server_threads}" ]] && mh_args+=(--server-threads "${server_threads}")
     [[ -n "${target_rps}" ]] && mh_args+=(--target-rps "${target_rps}")
     [[ -n "${json_flag}" ]] && mh_args+=("${json_flag}")
     [[ -n "${self_test_flag}" ]] && mh_args+=("${self_test_flag}")
@@ -262,21 +325,24 @@ run_e2e_main() {
     fi
 
     if [[ -z "${json_flag}" ]]; then
-        (cd "${REPO_ROOT}" && RUSTFLAGS="${rustflags}" cargo run --release -p bench --bin e2e_bench -- "${mh_args[@]}")
+        (cd "${REPO_ROOT}" && RUSTFLAGS="${rustflags}" cargo run --release -p bench --features h3-quic --bin e2e_bench -- "${mh_args[@]}")
 
         if [[ -n "${features}" ]]; then
             local ext_args=(--iters "${ext_iters}" --concurrency "${ext_concurrency}")
             [[ "${warmup_set}" == "1" ]] && ext_args+=(--warmup "${warmup}")
+            [[ -n "${h2_in_flight}" ]] && ext_args+=(--h2-in-flight "${h2_in_flight}")
+            [[ -n "${server_threads}" ]] && ext_args+=(--server-threads "${server_threads}")
+            [[ -n "${protocol}" ]] && ext_args+=(--protocol "${protocol}")
             [[ -n "${target_rps}" ]] && ext_args+=(--target-rps "${target_rps}")
             (cd "${E2E_EXT_DIR}" && RUSTFLAGS="${rustflags}" cargo run --release --features "${features}" -- "${ext_args[@]}")
         fi
 
         if [[ "${run_uws}" -eq 1 ]]; then
-            run_uwebsockets_e2e "${ext_iters}" "${warmup}" "${ext_concurrency}" "${target_rps}" "" "${offline}" "${rustflags}"
+            run_uwebsockets_e2e "${ext_iters}" "${warmup}" "${ext_concurrency}" "${target_rps}" "" "${offline}" "${rustflags}" "${server_threads}"
         fi
 
         if [[ "${run_quiche}" -eq 1 ]]; then
-            run_quiche_e2e "${ext_iters}" "${warmup}" "${ext_concurrency}" "${target_rps}" "" "${offline}"
+            run_quiche_e2e "${ext_iters}" "${warmup}" "${ext_concurrency}" "${target_rps}" "" "${offline}" "${rustflags}"
         fi
         return 0
     fi
@@ -287,7 +353,7 @@ run_e2e_main() {
     local rc=0
 
     local mh_out="${json_tmp_dir}/01_e2e_bench.json"
-    (cd "${REPO_ROOT}" && RUSTFLAGS="${rustflags}" cargo run --release -p bench --bin e2e_bench -- "${mh_args[@]}") > "${mh_out}" || rc=$?
+    (cd "${REPO_ROOT}" && RUSTFLAGS="${rustflags}" cargo run --release -p bench --features h3-quic --bin e2e_bench -- "${mh_args[@]}") > "${mh_out}" || rc=$?
     if [[ "${rc}" -ne 0 ]]; then
         rm -rf "${json_tmp_dir}"
         return "${rc}"
@@ -297,6 +363,9 @@ run_e2e_main() {
     if [[ -n "${features}" ]]; then
         local ext_args=(--iters "${ext_iters}" --concurrency "${ext_concurrency}")
         [[ "${warmup_set}" == "1" ]] && ext_args+=(--warmup "${warmup}")
+        [[ -n "${h2_in_flight}" ]] && ext_args+=(--h2-in-flight "${h2_in_flight}")
+        [[ -n "${server_threads}" ]] && ext_args+=(--server-threads "${server_threads}")
+        [[ -n "${protocol}" ]] && ext_args+=(--protocol "${protocol}")
         [[ -n "${target_rps}" ]] && ext_args+=(--target-rps "${target_rps}")
         ext_args+=("${json_flag}")
         local ext_out="${json_tmp_dir}/02_e2e_servers.json"
@@ -310,7 +379,7 @@ run_e2e_main() {
 
     if [[ "${run_uws}" -eq 1 ]]; then
         local uws_out="${json_tmp_dir}/03_uwebsockets.json"
-        run_uwebsockets_e2e "${ext_iters}" "${warmup}" "${ext_concurrency}" "${target_rps}" "${json_flag}" "${offline}" "${rustflags}" > "${uws_out}" || rc=$?
+        run_uwebsockets_e2e "${ext_iters}" "${warmup}" "${ext_concurrency}" "${target_rps}" "${json_flag}" "${offline}" "${rustflags}" "${server_threads}" > "${uws_out}" || rc=$?
         if [[ "${rc}" -ne 0 ]]; then
             rm -rf "${json_tmp_dir}"
             return "${rc}"
@@ -320,7 +389,7 @@ run_e2e_main() {
 
     if [[ "${run_quiche}" -eq 1 ]]; then
         local quiche_out="${json_tmp_dir}/04_quiche.json"
-        run_quiche_e2e "${ext_iters}" "${warmup}" "${ext_concurrency}" "${target_rps}" "${json_flag}" "${offline}" > "${quiche_out}" || rc=$?
+        run_quiche_e2e "${ext_iters}" "${warmup}" "${ext_concurrency}" "${target_rps}" "${json_flag}" "${offline}" "${rustflags}" > "${quiche_out}" || rc=$?
         if [[ "${rc}" -ne 0 ]]; then
             rm -rf "${json_tmp_dir}"
             return "${rc}"
