@@ -734,24 +734,31 @@ pub fn validate_h2c_upgrade_response(raw: &[u8], cfg: &SecureConfig) -> Result<u
     let (mut pos, mut count, mut has_conn_upgrade, mut has_upgrade_h2c) = (line_end + 2, 0usize, false, false);
     while let Some(cur) = scan_h1_header_line_start(buf, pos, truncated, &mut count, cfg.max_headers)? {
         let name = &buf[pos..cur];
-        let Some(has_us) = _swar::validate_token_name(name) else {
-            return Err(malformed_h2c_name_err(buf, pos, cur));
-        };
-        if has_us && (cfg.strict_no_underscores || matches_obfuscated_header(name, OBF_FRAMING)) {
-            return Err(H2Error::HeaderSecurity(SecureError::UnderscoreInHeaderName));
+        let hdr_kind = classify_h2c_hdr(name);
+        if matches!(hdr_kind, H2cHdr::Keep) {
+            let Some(has_us) = _swar::validate_token_name(name) else {
+                return Err(malformed_h2c_name_err(buf, pos, cur));
+            };
+            if has_us && (cfg.strict_no_underscores || matches_obfuscated_header(name, OBF_FRAMING)) {
+                return Err(H2Error::HeaderSecurity(SecureError::UnderscoreInHeaderName));
+            }
         }
         let (vs, ve, eol, ctrl_free) = scan_h1_header_value_swar(buf, cur)?.ok_or(eof_err(truncated))?;
         let value = &buf[vs..ve];
         ensure!(name.len() <= cfg.max_name && value.len() <= cfg.max_value, H2Error::HeaderSecurity(SecureError::TooLarge));
         ensure!(ctrl_free, H2Error::HeaderSecurity(SecureError::MalformedHeaderValue));
-        match classify_h2c_hdr(name) {
+        match hdr_kind {
             H2cHdr::Upgrade => {
-                ensure!(!has_upgrade_h2c && trim_ows(value) == b"h2c", H2Error::InvalidH2cUpgrade);
+                ensure!(!has_upgrade_h2c && value == b"h2c", H2Error::InvalidH2cUpgrade);
                 has_upgrade_h2c = true;
             }
             H2cHdr::Conn => {
-                let mut unused_s = false;
-                parse_connection_slow(value, &mut has_conn_upgrade, &mut unused_s, 0, None)?;
+                if value.eq_ignore_ascii_case(b"upgrade") {
+                    has_conn_upgrade = true;
+                } else {
+                    let mut unused_s = false;
+                    parse_connection_slow(value, &mut has_conn_upgrade, &mut unused_s, 0, None)?;
+                }
             }
             H2cHdr::ContentLength | H2cHdr::TransferEncoding | H2cHdr::Settings => return Err(H2Error::InvalidH2cUpgrade),
             _ => {}

@@ -2399,12 +2399,14 @@ fn rfc7838_altsvc_and_rfc8336_origin_conn_apis_and_flood_guards() {
         (H2Event::Ignored { frame_type: FrameType::AltSvc, stream_id: 0 }, H2Event::Ignored { frame_type: FrameType::Origin, stream_id: 0 }, Err(H2Error::ControlFrameLimitExceeded))
     );
     let mut c_ign = common::cli_cfg(common::h2_cfg().with_max_control_frames(4));
-    for (frame, ty, sid) in [
-        (enc_f(&Frame::AltSvc { stream_id: 0, origin: b"", field_value: b"h3=\":443\"" }), FrameType::AltSvc, 0),
-        (enc_f(&Frame::AltSvc { stream_id: 1, origin: b"https://a.test", field_value: b"h3=\":443\"" }), FrameType::AltSvc, 1),
-        (vec![0, 0, 0, 0x0c, 0, 0, 0, 0, 1], FrameType::Origin, 1),
-        (vec![0, 0, 0, 0x0c, 0x01, 0, 0, 0, 0], FrameType::Origin, 0),
-    ] {
+    let mut raw_as_s0_empty = vec![0, 0, 10, 0x0a, 0, 0, 0, 0, 0, 0, 0];
+    raw_as_s0_empty.extend_from_slice(b"h3=\":443\"");
+    let mut raw_as_s1_orig = vec![0, 0, 24, 0x0a, 0, 0, 0, 0, 1, 0, 14];
+    raw_as_s1_orig.extend_from_slice(b"https://a.test");
+    raw_as_s1_orig.extend_from_slice(b"h3=\":443\"");
+    for (frame, ty, sid) in
+        [(raw_as_s0_empty, FrameType::AltSvc, 0), (raw_as_s1_orig, FrameType::AltSvc, 1), (vec![0, 0, 0, 0x0c, 0, 0, 0, 0, 1], FrameType::Origin, 1), (vec![0, 0, 0, 0x0c, 0x01, 0, 0, 0, 0], FrameType::Origin, 0)]
+    {
         assert_eq!(c_ign.feed_frame(&frame).unwrap().0, H2Event::Ignored { frame_type: ty, stream_id: sid });
     }
     assert_eq!(c_ign.feed_frame(&[0, 0, 0, 0x0c, 0x01, 0, 0, 0, 0]), Err(H2Error::ControlFrameLimitExceeded));

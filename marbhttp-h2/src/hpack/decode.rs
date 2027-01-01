@@ -804,6 +804,9 @@ impl HpackDecoder {
             && (!CHECK_LAST || w.last_chunk::<4>() == block.last_chunk::<4>())
             && eq_bounded::<0, 128>(w, block)
         {
+            if scratch.block_stamp == m.stamp && m.has_ins == 0 {
+                return true;
+            }
             let need_replay = m.has_ins != 0 && ((cache.last_replace_gen ^ self.dyn_gen) | (cache.last_replace_key ^ m.stamp)) != 0;
             if scratch.block_stamp != m.stamp || need_replay {
                 self.finish_slot_hit((m.slot_idx as usize) & (CACHE_SLOTS - 1), scratch, scratch.block_stamp != m.stamp, need_replay);

@@ -111,11 +111,11 @@ fn compute_bdp_target(bytes: u64, cur: u32, cap: u32) -> Option<u32> {
 }
 #[cold]
 #[inline(never)]
-fn clamp_stream_window_target(desired: u32, base_iws: u32, active_iws: u32, table: &StreamTable) -> u32 {
+fn clamp_stream_window_target(desired: u32, base_iws: u32, active_iws: u32, pending_peak: i64, table: &StreamTable) -> u32 {
     let clamped = desired.min(MAX_WINDOW_SIZE);
     let Some((min_raw, max_raw)) = table.window_bounds(true) else { return clamped };
     let pd = (base_iws as i64) - (active_iws as i64);
-    let (min_w, max_w, d) = ((min_raw as i64) + pd, (max_raw as i64) + pd, (clamped as i64) - (base_iws as i64));
+    let (min_w, max_w, d) = ((min_raw as i64) + pd, (max_raw as i64) + pd.max(pending_peak), (clamped as i64) - (base_iws as i64));
     if d > 0 {
         (base_iws as i64 + d.min((MAX_WINDOW_SIZE as i64 - max_w).max(0))) as u32
     } else if d < 0 {
@@ -127,6 +127,11 @@ fn clamp_stream_window_target(desired: u32, base_iws: u32, active_iws: u32, tabl
 #[inline(always)]
 pub(crate) fn validate_window_inc(cur: i32, inc: u32) -> Result<(), H2Error> {
     ensure!(inc != 0 && inc <= MAX_WINDOW_SIZE && (cur as i64) + (inc as i64) <= MAX_WINDOW_SIZE as i64, H2Error::WindowOverflow);
+    Ok(())
+}
+#[inline(always)]
+pub(crate) fn validate_window_inc_with_peak(cur: i32, inc: u32, pending_peak: i64) -> Result<(), H2Error> {
+    ensure!(inc != 0 && inc <= MAX_WINDOW_SIZE && (cur as i64) + (inc as i64) + pending_peak <= MAX_WINDOW_SIZE as i64, H2Error::WindowOverflow);
     Ok(())
 }
 
@@ -440,12 +445,17 @@ impl H2Connection {
     /// Resizes local `SETTINGS_INITIAL_WINDOW_SIZE` safely within RFC 9113 §6.9.2 bounds, emitting a `SETTINGS` frame when changed.
     pub fn set_stream_recv_window_target(&mut self, target: u32, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
         let base = self.effective_stream_initial_window_size();
-        let safe = clamp_stream_window_target(target, base, self.active_initial_window_size(), &self.streams);
+        let safe = clamp_stream_window_target(target, base, self.active_initial_window_size(), self.pending_local_iws_peak_delta(), &self.streams);
         if safe == base {
             Ok(0)
         } else {
             self.send_settings_dyn(&[Setting { id: SettingId::InitialWindowSize, value: safe }], &mut as_dyn_sink(out))
         }
+    }
+    #[inline]
+    pub(crate) fn pending_local_iws_peak_delta(&self) -> i64 {
+        let cur_iws = self.active_initial_window_size() as i64;
+        self.cold.as_deref().and_then(|c| c.pending_local_settings.iter().filter_map(|p| p.initial_window_size.map(|(_, hi, _)| (hi as i64) - cur_iws)).max()).unwrap_or(0).max(0)
     }
     #[doc = "Resizes an individual active stream's receive-window target at runtime (`0..=2^31 - 1`), emitting a stream `WINDOW_UPDATE` on growth or absorbing shrinkage during [`Self::release_capacity`]."]
     #[inline(always)]
@@ -462,7 +472,7 @@ impl H2Connection {
         let clamped = target.min(MAX_WINDOW_SIZE);
         let cur_iws = self.active_initial_window_size();
         let active = self.cold.as_deref().and_then(|c| c.stream_recv_windows.get(stream_id as u64).map(|w| w.active)).unwrap_or(cur_iws);
-        let pending_peak = self.cold.as_deref().and_then(|c| c.pending_local_settings.iter().filter_map(|p| p.initial_window_size.map(|(_, hi, _)| (hi as i64) - (cur_iws as i64))).max()).unwrap_or(0).max(0);
+        let pending_peak = self.pending_local_iws_peak_delta();
         let max_inc = ((MAX_WINDOW_SIZE as i64) - ((recv_window as i64) + pending_peak)).clamp(0, MAX_WINDOW_SIZE as i64) as u32;
         let inc = if can_recv && clamped > active { (clamped - active).min(max_inc) } else { 0 };
         let written = if inc > 0 { encode_frame(&Frame::WindowUpdate { stream_id, increment: inc }, out)? } else { 0 };
@@ -553,7 +563,7 @@ impl H2Connection {
         let stream_iws = (bw_allows_growth && self.config.bdp_auto_tune_stream_window)
             .then(|| {
                 let b = self.effective_stream_initial_window_size();
-                let safe = clamp_stream_window_target(compute_bdp_target(bytes, b, cap)?, b, self.active_initial_window_size(), &self.streams);
+                let safe = clamp_stream_window_target(compute_bdp_target(bytes, b, cap)?, b, self.active_initial_window_size(), self.pending_local_iws_peak_delta(), &self.streams);
                 (safe > b).then_some(safe)
             })
             .flatten();
@@ -653,7 +663,7 @@ impl H2Connection {
         let (s_absorb, rep_s, want_s) = plan_window_release(tot_s, s_act, s_tgt, threshold);
         let emit_s = can_recv && want_s;
         if emit_s {
-            validate_window_inc(s_win, rep_s)?;
+            validate_window_inc_with_peak(s_win, rep_s, self.pending_local_iws_peak_delta())?;
         }
         let written = write_atomic(out, |out| -> Result<(), H2Error> {
             if conn_plan.emit_conn {

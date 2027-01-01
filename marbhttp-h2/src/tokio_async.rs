@@ -267,6 +267,7 @@ pub struct TokioH2Driver<IO> {
     read_len: usize,
     write_buf: Vec<u8>,
     write_pos: usize,
+    needs_io_flush: bool,
     preface_done: bool,
     handshake_sent: bool,
     keepalive_interval: Option<Duration>,
@@ -295,6 +296,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
             read_len: 0,
             write_buf: Vec::with_capacity(WRITE_BUF_INIT_CAP),
             write_pos: 0,
+            needs_io_flush: false,
             keepalive_interval: None,
             next_ping_seq: 1,
             start_instant: now,
@@ -361,6 +363,10 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
         self.queue_handshake()?;
         self.flush().await
     }
+    #[inline]
+    fn has_pending_write(&self) -> bool {
+        self.write_pos < self.write_buf.len() || self.needs_io_flush
+    }
     /// Flushes all queued outbound HTTP/2 wire bytes to the underlying transport in a cancellation-safe manner.
     pub async fn flush(&mut self) -> Result<(), TokioH2Error> {
         while self.write_pos < self.write_buf.len() {
@@ -369,13 +375,17 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
                 return Err(TokioH2Error::Io(std::io::Error::new(std::io::ErrorKind::WriteZero, "write zero bytes to H2 transport")));
             }
             self.write_pos += n;
+            self.needs_io_flush = true;
         }
         if !self.write_buf.is_empty() {
             (self.write_pos, _) = (0, self.write_buf.clear());
             if self.write_buf.capacity() > MAX_IDLE_WRITE_CAP {
                 self.write_buf.shrink_to(WRITE_BUF_INIT_CAP);
             }
+        }
+        if self.needs_io_flush {
             self.io.flush().await?;
+            self.needs_io_flush = false;
         }
         Ok(())
     }
@@ -586,7 +596,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
                 let now = Instant::now();
                 cached_now = Some(now);
                 if let Err(err) = self.poll_timers_sync(now) {
-                    if self.write_pos < self.write_buf.len() {
+                    if self.has_pending_write() {
                         let _ = self.flush().await;
                     }
                     return Err(TokioH2Error::H2(err));
@@ -619,7 +629,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
                         self.read_pos += consumed;
                         self.compact_read_buf();
                         if let Some(val) = mapped {
-                            if self.write_pos < self.write_buf.len() && (self.read_pos >= self.read_len || self.write_buf.len() - self.write_pos >= WRITE_FLUSH_THRESHOLD) {
+                            if self.has_pending_write() && (self.read_pos >= self.read_len || self.write_buf.len().saturating_sub(self.write_pos) >= WRITE_FLUSH_THRESHOLD) {
                                 self.flush().await?;
                             }
                             return Ok(Some(val));
@@ -633,14 +643,14 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
                             self.read_pos += e.consumed;
                             self.compact_read_buf();
                         }
-                        if self.write_pos < self.write_buf.len() {
+                        if self.has_pending_write() {
                             let _ = self.flush().await;
                         }
                         return Err(TokioH2Error::H2(e.error));
                     }
                 }
             }
-            if self.write_pos < self.write_buf.len() {
+            if self.has_pending_write() {
                 self.flush().await?;
             }
             let timeout = if self.has_timers_or_keepalive() {
@@ -659,11 +669,11 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
     /// Automatically polls protocol timers, batches and flushes queued control replies (`SETTINGS ACK`, `PING ACK`, Phase-2 `GOAWAY`, `WINDOW_UPDATE`)
     /// before blocking on I/O or returning decoded events in a cancellation-safe manner, and enforces keepalive `PING` ACK timeouts.
     pub async fn next_event(&mut self) -> Result<Option<TokioH2Event>, TokioH2Error> {
-        if let Some(ev) = self.pending_event.take() {
-            if self.write_pos < self.write_buf.len() {
+        if self.pending_event.is_some() {
+            if self.has_pending_write() {
                 self.flush().await?;
             }
-            return Ok(Some(ev));
+            return Ok(self.pending_event.take());
         }
         loop {
             let mut cached_now = None;
@@ -671,7 +681,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
                 let now = Instant::now();
                 cached_now = Some(now);
                 if let Err(err) = self.poll_timers_sync(now) {
-                    if self.write_pos < self.write_buf.len() {
+                    if self.has_pending_write() {
                         let _ = self.flush().await;
                     }
                     return Err(TokioH2Error::H2(err));
@@ -702,7 +712,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
                             {
                                 self.pending_keepalive_ping = None;
                             }
-                            if self.write_pos < self.write_buf.len() && (self.read_pos >= self.read_len || self.write_buf.len() - self.write_pos >= WRITE_FLUSH_THRESHOLD) {
+                            if self.has_pending_write() && (self.read_pos >= self.read_len || self.write_buf.len().saturating_sub(self.write_pos) >= WRITE_FLUSH_THRESHOLD) {
                                 self.pending_event = Some(mapped);
                                 self.flush().await?;
                                 return Ok(self.pending_event.take());
@@ -718,14 +728,14 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
                             self.read_pos += e.consumed;
                             self.compact_read_buf();
                         }
-                        if self.write_pos < self.write_buf.len() {
+                        if self.has_pending_write() {
                             let _ = self.flush().await;
                         }
                         return Err(TokioH2Error::H2(e.error));
                     }
                 }
             }
-            if self.write_pos < self.write_buf.len() {
+            if self.has_pending_write() {
                 self.flush().await?;
             }
             let timeout = if self.has_timers_or_keepalive() {
@@ -1346,15 +1356,61 @@ impl<E: core::error::Error + 'static> core::error::Error for TokioH2PoolError<E>
         }
     }
 }
+fn parse_https_origin_host_port(raw: &[u8]) -> Option<(&[u8], u16)> {
+    let rest = raw.strip_prefix(b"https://")?;
+    if rest.is_empty() || rest.iter().any(|&b| b == b'/' || b == b'?' || b == b'#' || b == b'@' || b.is_ascii_whitespace()) {
+        return None;
+    }
+    if let Some(after_open) = rest.strip_prefix(b"[") {
+        let close = after_open.iter().position(|&b| b == b']')?;
+        let host = &rest[..=close + 1];
+        let rem = &after_open[close + 1..];
+        if rem.is_empty() {
+            return Some((host, 443));
+        }
+        let port_bytes = rem.strip_prefix(b":")?;
+        let port = core::str::from_utf8(port_bytes).ok()?.parse::<u16>().ok()?;
+        return (port != 0).then_some((host, port));
+    }
+    if let Some(colon) = rest.iter().rposition(|&b| b == b':') {
+        let (host, port_bytes) = (&rest[..colon], &rest[colon + 1..]);
+        if host.is_empty() || port_bytes.is_empty() {
+            return None;
+        }
+        let port = core::str::from_utf8(port_bytes).ok()?.parse::<u16>().ok()?;
+        return (port != 0).then_some((host, port));
+    }
+    Some((rest, 443))
+}
+fn coalesced_sni_compatible(req: &marbhttp_header_secure::pool::PoolKey, cand: &marbhttp_header_secure::pool::PoolKey) -> bool {
+    if let Some(req_sni) = req.sni()
+        && !cand.effective_sni().eq_ignore_ascii_case(req_sni)
+    {
+        return false;
+    }
+    if let Some(cand_sni) = cand.sni()
+        && !cand_sni.eq_ignore_ascii_case(cand.origin().host())
+        && !req.effective_sni().eq_ignore_ascii_case(cand_sni)
+    {
+        return false;
+    }
+    true
+}
 struct TokioH2PoolInner<C> {
     pool: marbhttp_header_secure::pool::ConnectionPool<C>,
     alt_svc: marbhttp_header_secure::altsvc::AltSvcCache,
+    mux_keys: HashMap<marbhttp_header_secure::pool::MuxConnId, marbhttp_header_secure::pool::PoolKey>,
+    idle_timeout_secs: u64,
     epoch: std::time::Instant,
 }
 impl<C> TokioH2PoolInner<C> {
     #[inline]
     fn now_secs(&self) -> u64 {
         self.epoch.elapsed().as_secs()
+    }
+    fn prune_mux_keys(&mut self) {
+        let pool = &self.pool;
+        self.mux_keys.retain(|id, _| pool.mux_conn(*id).is_some());
     }
 }
 struct H2DialGuard<'a, C> {
@@ -1380,13 +1436,22 @@ impl<C> TokioH2ClientPool<C> {
     /// Creates a new [`TokioH2ClientPool`] with the given pool and `Alt-Svc` cache configurations.
     #[inline]
     pub fn new(pool_config: marbhttp_header_secure::pool::PoolConfig, alt_svc_config: marbhttp_header_secure::altsvc::AltSvcCacheConfig) -> Self {
+        let idle_timeout_secs = pool_config.idle_timeout_secs;
         Self {
             inner: std::sync::Mutex::new(TokioH2PoolInner {
                 pool: marbhttp_header_secure::pool::ConnectionPool::new(pool_config),
                 alt_svc: marbhttp_header_secure::altsvc::AltSvcCache::new(alt_svc_config),
+                mux_keys: HashMap::new(),
+                idle_timeout_secs,
                 epoch: std::time::Instant::now(),
             }),
         }
+    }
+    /// Returns the configured idle timeout in seconds for pooled connections.
+    #[inline]
+    pub fn idle_timeout_secs(&self) -> u64 {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.idle_timeout_secs
     }
     /// Ingests an RFC 7838 `Alt-Svc` header value or HTTP/2 `ALTSVC` frame payload for `origin`.
     pub fn record_alt_svc(&self, origin: &marbhttp_header_secure::altsvc::OriginKey, raw_header: &[u8]) -> Result<(), marbhttp_header_secure::altsvc::AltSvcError> {
@@ -1401,6 +1466,45 @@ impl<C> TokioH2ClientPool<C> {
         let TokioH2PoolInner { pool, alt_svc, .. } = &mut *g;
         pool.report_alt_svc_failure(origin, failed_key, alt_svc, now)
     }
+    /// Parses an RFC 8336 `ORIGIN` frame payload and registers only those `https` origins verified by
+    /// `tls_san_matches(host, port)` against the peer's TLS certificate SANs.
+    ///
+    /// Unverified or non-`https` origins are excluded so an `ORIGIN` frame can never break TLS origin isolation.
+    pub fn register_coalesced_origin_frame<F>(
+        &self, id: marbhttp_header_secure::pool::MuxConnId, origin_frame_payload: &[u8], mut tls_san_matches: F,
+    ) -> Result<usize, marbhttp_header_secure::binary_http::OriginPayloadError>
+    where
+        F: FnMut(&[u8], u16) -> bool,
+    {
+        for item in marbhttp_header_secure::binary_http::OriginPayloadIter::new(origin_frame_payload) {
+            let _ = item?;
+        }
+        let mut verified = Vec::with_capacity(origin_frame_payload.len());
+        for item in marbhttp_header_secure::binary_http::OriginPayloadIter::new(origin_frame_payload) {
+            let raw = item?;
+            if let Some((host, port)) = parse_https_origin_host_port(raw)
+                && tls_san_matches(host, port)
+                && let Ok(len) = u16::try_from(raw.len())
+            {
+                verified.extend_from_slice(&len.to_be_bytes());
+                verified.extend_from_slice(raw);
+            }
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.pool.register_coalesced_origin_frame(id, &verified)
+    }
+    /// Finds a non-draining HTTPS multiplexed connection coalesced for `key` via RFC 8336 `ORIGIN`,
+    /// enforcing SNI/origin compatibility so coalescing never crosses mismatched TLS SNI contexts.
+    pub fn find_coalesced_mux(&self, key: &marbhttp_header_secure::pool::PoolKey) -> Option<marbhttp_header_secure::pool::MuxConnId> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let id = g.pool.find_coalesced_mux(key)?;
+        if let Some(cand_key) = g.mux_keys.get(&id)
+            && !coalesced_sni_compatible(key, cand_key)
+        {
+            return None;
+        }
+        Some(id)
+    }
     /// Selects or acquires a multiplexed connection for `base_key`, consulting `Alt-Svc` upgrades and `ORIGIN` coalescing.
     pub fn select_target(&self, base_key: &marbhttp_header_secure::pool::PoolKey, preferred_protocols: &[&[u8]]) -> Result<marbhttp_header_secure::pool::AltSvcPoolDecision, marbhttp_header_secure::pool::PoolError> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1408,22 +1512,65 @@ impl<C> TokioH2ClientPool<C> {
         let TokioH2PoolInner { pool, alt_svc, .. } = &mut *g;
         pool.select_and_acquire_mux(base_key, alt_svc, preferred_protocols, now)
     }
-    /// Releases one active stream slot on multiplexed connection `id`.
+    /// Releases one active stream slot on multiplexed connection `id`, dropping any drained connection outside the pool lock.
     pub fn release_stream(&self, id: marbhttp_header_secure::pool::MuxConnId) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let now = g.now_secs();
-        let _ = g.pool.release_mux_stream(id, now);
+        let evicted = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let now = g.now_secs();
+            match g.pool.release_mux_stream(id, now) {
+                marbhttp_header_secure::pool::MuxReleaseOutcome::Drained(c) => {
+                    g.mux_keys.remove(&id);
+                    Some(c)
+                }
+                _ => None,
+            }
+        };
+        drop(evicted);
     }
     /// Marks connection `id` as draining upon receiving `GOAWAY`, returning it if no streams remain active.
     pub fn mark_goaway(&self, id: marbhttp_header_secure::pool::MuxConnId) -> Option<C> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.pool.mark_mux_goaway(id)
+        let removed = g.pool.mark_mux_goaway(id);
+        if removed.is_some() {
+            g.mux_keys.remove(&id);
+        }
+        removed
     }
-    /// Evicts expired idle connections and returns them for clean closure.
+    /// Removes multiplexed connection `id` from the pool and returns it if present.
+    pub fn remove_mux_conn(&self, id: marbhttp_header_secure::pool::MuxConnId) -> Option<C> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let removed = g.pool.remove_mux_conn(id);
+        if removed.is_some() {
+            g.mux_keys.remove(&id);
+        }
+        removed
+    }
+    /// Updates the advertised maximum concurrent streams limit for pooled multiplexed connection `id`.
+    pub fn update_mux_max_streams(&self, id: marbhttp_header_secure::pool::MuxConnId, max_streams: usize) -> bool {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.pool.update_mux_max_streams(id, max_streams)
+    }
+    /// Transitions the pool into graceful draining mode and returns all immediately idle connections.
+    pub fn start_drain(&self) -> Vec<C> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let drained = g.pool.start_drain();
+        g.prune_mux_keys();
+        drained
+    }
+    /// Returns `true` when the pool is draining and has no remaining active, idle, or in-flight connections.
+    pub fn is_drained(&self) -> bool {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.pool.is_drained()
+    }
+    /// Evicts expired idle connections and returns them for clean closure outside the pool lock.
     pub fn evict_expired(&self) -> Vec<C> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now = g.now_secs();
-        g.pool.evict_expired(now)
+        let evicted = g.pool.evict_expired(now);
+        if !evicted.is_empty() {
+            g.prune_mux_keys();
+        }
+        evicted
     }
     /// Returns a snapshot of multiplexed connection pool statistics.
     pub fn mux_stats(&self) -> marbhttp_header_secure::pool::MuxPoolStats {
@@ -1445,24 +1592,43 @@ impl<C: Clone> TokioH2ClientPool<C> {
             Reused(marbhttp_header_secure::pool::MuxConnId, C),
             Leader,
         }
+        let mut joined = false;
         let step = core::future::poll_fn(|cx| {
-            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let now = g.now_secs();
-            match g.pool.acquire_mux_stream_if(key, now, &mut is_alive) {
-                Ok(marbhttp_header_secure::pool::MuxAcquireOutcome::Reused { id, .. }) => {
-                    if let Some(conn) = g.pool.mux_conn(id).cloned() {
-                        return core::task::Poll::Ready(Ok(Step::Reused(id, conn)));
+            let mut evicted = None;
+            let poll = {
+                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let now = g.now_secs();
+                match g.pool.acquire_mux_stream_if(key, now, &mut is_alive) {
+                    Ok(marbhttp_header_secure::pool::MuxAcquireOutcome::Reused { id, .. }) => {
+                        if let Some(conn) = g.pool.mux_conn(id).cloned() {
+                            return core::task::Poll::Ready(Ok(Step::Reused(id, conn)));
+                        }
+                        if let marbhttp_header_secure::pool::MuxReleaseOutcome::Drained(c) = g.pool.release_mux_stream(id, now) {
+                            g.mux_keys.remove(&id);
+                            evicted = Some(c);
+                        }
                     }
-                    let _ = g.pool.release_mux_stream(id, now);
+                    Ok(marbhttp_header_secure::pool::MuxAcquireOutcome::NeedNew) => g.pool.discard_mux_dial(key),
+                    Err(marbhttp_header_secure::pool::PoolError::OriginLimitReached) => {}
+                    Err(e) => return core::task::Poll::Ready(Err(e)),
                 }
-                Ok(marbhttp_header_secure::pool::MuxAcquireOutcome::NeedNew) => g.pool.discard_mux_dial(key),
-                Err(e) => return core::task::Poll::Ready(Err(e)),
-            }
-            match g.pool.begin_dial_with_waker(key, cx.waker()) {
-                Ok(marbhttp_header_secure::pool::DialOutcome::StartDial) => core::task::Poll::Ready(Ok(Step::Leader)),
-                Ok(marbhttp_header_secure::pool::DialOutcome::JoinInFlight { .. }) => core::task::Poll::Pending,
-                Err(e) => core::task::Poll::Ready(Err(e)),
-            }
+                if joined {
+                    if g.pool.register_dial_waker_ref(key.as_ref_key(), cx.waker()) {
+                        return core::task::Poll::Pending;
+                    }
+                    joined = false;
+                }
+                match g.pool.begin_dial_with_waker(key, cx.waker()) {
+                    Ok(marbhttp_header_secure::pool::DialOutcome::StartDial) => core::task::Poll::Ready(Ok(Step::Leader)),
+                    Ok(marbhttp_header_secure::pool::DialOutcome::JoinInFlight { .. }) => {
+                        joined = true;
+                        core::task::Poll::Pending
+                    }
+                    Err(e) => core::task::Poll::Ready(Err(e)),
+                }
+            };
+            drop(evicted);
+            poll
         })
         .await
         .map_err(TokioH2PoolError::Pool)?;
@@ -1479,13 +1645,23 @@ impl<C: Clone> TokioH2ClientPool<C> {
                     }
                 };
                 guard.armed = false;
-                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                let now = g.now_secs();
-                let conn_clone = conn.clone();
-                match g.pool.finish_dial(key, conn, max_streams.max(1), 1, now) {
-                    Ok(out) => Ok((out.id, conn_clone)),
-                    Err(_) => Err(TokioH2PoolError::Pool(marbhttp_header_secure::pool::PoolError::OriginLimitReached)),
-                }
+                let (res, evicted) = {
+                    let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let now = g.now_secs();
+                    let conn_clone = conn.clone();
+                    match g.pool.finish_dial(key, conn, max_streams.max(1), 1, now) {
+                        Ok(out) => {
+                            g.mux_keys.insert(out.id, key.clone());
+                            if out.evicted_idle.is_some() {
+                                g.prune_mux_keys();
+                            }
+                            (Ok((out.id, conn_clone)), out.evicted_idle)
+                        }
+                        Err(returned) => (Err(TokioH2PoolError::Pool(marbhttp_header_secure::pool::PoolError::OriginLimitReached)), Some(returned)),
+                    }
+                };
+                drop(evicted);
+                res
             }
         }
     }
