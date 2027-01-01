@@ -835,6 +835,8 @@ impl JVal {
         self.as_obj()?.iter().find(|(k, _)| k == key).map(|(_, v)| v)
     }
 }
+const JSON_MAX_DEPTH: usize = 128;
+
 struct Json<'a>(&'a str);
 impl<'a> Json<'a> {
     fn ws(&mut self) {
@@ -847,6 +849,7 @@ impl<'a> Json<'a> {
     }
     fn hex4(&mut self) -> Result<u16, String> {
         let h = self.0.get(..4).ok_or("u")?;
+        ensure!(h.bytes().all(|b| b.is_ascii_hexdigit()), "hex");
         self.0 = &self.0[4..];
         u16::from_str_radix(h, 16).map_err(|_| "hex".into())
     }
@@ -866,14 +869,18 @@ impl<'a> Json<'a> {
                         out.push(b"\"\\/\x08\x0c\n\r\t"[k] as char);
                     } else if e == b'u' {
                         let u1 = self.hex4()?;
-                        let ch = if (0xD800..=0xDBFF).contains(&u1) && self.0.starts_with("\\u") {
+                        let ch = if (0xD800..=0xDBFF).contains(&u1) {
+                            ensure!(self.0.starts_with("\\u"), "unpaired high surrogate");
                             self.0 = &self.0[2..];
                             let u2 = self.hex4()?;
-                            (0xDC00..=0xDFFF).contains(&u2).then(|| char::from_u32(0x10000 + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00)))).flatten()
+                            ensure!((0xDC00..=0xDFFF).contains(&u2), "invalid low surrogate");
+                            char::from_u32(0x10000 + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00))).ok_or("surrogate")?
+                        } else if (0xDC00..=0xDFFF).contains(&u1) {
+                            return Err("unpaired low surrogate".into());
                         } else {
-                            char::from_u32(u1 as u32)
+                            char::from_u32(u1 as u32).ok_or("unicode")?
                         };
-                        out.push(ch.unwrap_or('\u{FFFD}'));
+                        out.push(ch);
                     } else {
                         return Err("esc".into());
                     }
@@ -883,7 +890,49 @@ impl<'a> Json<'a> {
         }
         Err("eof".into())
     }
-    fn val(&mut self) -> Result<JVal, String> {
+    fn num(&mut self) -> Result<String, String> {
+        let bytes = self.0.as_bytes();
+        let mut i = 0usize;
+        if bytes.get(i) == Some(&b'-') {
+            i += 1;
+        }
+        match bytes.get(i) {
+            Some(&b'0') => {
+                i += 1;
+                ensure!(!bytes.get(i).is_some_and(u8::is_ascii_digit), "leading zero");
+            }
+            Some(b'1'..=b'9') => {
+                while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                    i += 1;
+                }
+            }
+            _ => return Err("num".into()),
+        }
+        if bytes.get(i) == Some(&b'.') {
+            i += 1;
+            let frac_start = i;
+            while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+            ensure!(i > frac_start, "num");
+        }
+        if matches!(bytes.get(i), Some(b'e' | b'E')) {
+            i += 1;
+            if matches!(bytes.get(i), Some(b'+' | b'-')) {
+                i += 1;
+            }
+            let exp_start = i;
+            while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+            ensure!(i > exp_start, "num");
+        }
+        let s = self.0[..i].to_string();
+        self.0 = &self.0[i..];
+        Ok(s)
+    }
+    fn val(&mut self, depth: usize) -> Result<JVal, String> {
+        ensure!(depth < JSON_MAX_DEPTH, "max depth exceeded");
         self.ws();
         match self.0.as_bytes().first().copied().ok_or("eof")? {
             b'"' => self.str().map(JVal::Str),
@@ -898,9 +947,9 @@ impl<'a> Json<'a> {
                     if is_obj {
                         let k = self.str()?;
                         self.eat(':')?;
-                        obj.push((k, self.val()?));
+                        obj.push((k, self.val(depth + 1)?));
                     } else {
-                        arr.push(self.val()?);
+                        arr.push(self.val(depth + 1)?);
                     }
                     self.ws();
                     if let Some(r) = self.0.strip_prefix(',') {
@@ -915,19 +964,14 @@ impl<'a> Json<'a> {
             b't' if self.0.starts_with("true") => (self.0 = &self.0[4..], Ok(JVal::Bool(true))).1,
             b'f' if self.0.starts_with("false") => (self.0 = &self.0[5..], Ok(JVal::Bool(false))).1,
             b'n' if self.0.starts_with("null") => (self.0 = &self.0[4..], Ok(JVal::Null)).1,
-            b'-' | b'0'..=b'9' => {
-                let n = self.0.bytes().take_while(|b| b.is_ascii_digit() || b"-+.eE".contains(b)).count();
-                let s = &self.0[..n];
-                ensure!(!s.is_empty() && !s.starts_with(['+', '.']) && !s.ends_with(['.', 'e', 'E', '+', '-']), "num");
-                (self.0 = &self.0[n..], Ok(JVal::Num(s.to_string()))).1
-            }
+            b'-' | b'0'..=b'9' => self.num().map(JVal::Num),
             c => Err(format!("unexpected 0x{c:02x}")),
         }
     }
 }
 pub fn parse_json_value(input: &str) -> Result<JVal, String> {
     let mut p = Json(input);
-    let v = p.val()?;
+    let v = p.val(0)?;
     p.ws();
     ensure!(p.0.is_empty(), "trailing");
     Ok(v)
@@ -960,67 +1004,9 @@ pub fn encode_hex_lower(bytes: &[u8]) -> String {
     String::from_utf8(out).unwrap_or_default()
 }
 
-#[cfg(target_os = "linux")]
-fn parse_proc_kib(path: &str, prefix: &str, sum_all: bool) -> u64 {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return 0;
-    };
-    let mut total = 0u64;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix(prefix)
-            && let Ok(kib) = rest.split_whitespace().next().unwrap_or("0").parse::<u64>()
-        {
-            if !sum_all {
-                return kib;
-            }
-            total = total.saturating_add(kib);
-        }
-    }
-    total
-}
-
-pub fn read_proc_rss_kib(pid: Option<u32>) -> u64 {
-    #[cfg(target_os = "linux")]
-    {
-        match pid {
-            Some(p) => parse_proc_kib(&format!("/proc/{p}/status"), "VmRSS:", false),
-            None => parse_proc_kib("/proc/self/status", "VmRSS:", false),
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = pid;
-        0
-    }
-}
-
-pub fn read_proc_pss_kib(pid: Option<u32>) -> u64 {
-    #[cfg(target_os = "linux")]
-    {
-        let (rollup, smaps) = match pid {
-            Some(p) => (format!("/proc/{p}/smaps_rollup"), format!("/proc/{p}/smaps")),
-            None => ("/proc/self/smaps_rollup".to_owned(), "/proc/self/smaps".to_owned()),
-        };
-        let kib = parse_proc_kib(&rollup, "Pss:", false);
-        if kib > 0 {
-            return kib;
-        }
-        let sum = parse_proc_kib(&smaps, "Pss:", true);
-        if sum > 0 {
-            return sum;
-        }
-        if pid.is_none() {
-            read_proc_rss_kib(None)
-        } else {
-            0
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = pid;
-        0
-    }
-}
+#[path = "../competitors_ext/common/proc_metrics.rs"]
+mod proc_metrics;
+pub use proc_metrics::{percentile_us, read_proc_pss_kib, read_proc_rss_kib};
 
 pub fn read_rss_kib() -> u64 {
     read_proc_rss_kib(None)
@@ -1028,13 +1014,6 @@ pub fn read_rss_kib() -> u64 {
 
 pub fn read_pss_kib() -> u64 {
     read_proc_pss_kib(None)
-}
-pub fn percentile_us(sorted_ns: &[u64], pct: f64) -> f64 {
-    if sorted_ns.is_empty() {
-        return 0.0;
-    }
-    let idx = (((sorted_ns.len() - 1) as f64) * pct.clamp(0.0, 1.0)).round() as usize;
-    sorted_ns[idx.min(sorted_ns.len() - 1)] as f64 / 1_000.0
 }
 fn parse_json(input: &str) -> Result<BenchReport, String> {
     let (root, mut bin, mut ver, mut res) = (parse_json_value(input)?, None, None, None);
@@ -1460,5 +1439,25 @@ mod tests {
         assert_eq!(percentile_us(&[], 0.99), 0.0);
         #[cfg(target_os = "linux")]
         assert!(read_rss_kib() > 0 && read_pss_kib() > 0);
+    }
+    #[test]
+    fn json_parser_enforces_depth_strict_numbers_and_surrogates() {
+        // Valid UTF-16 surrogate pair decodes cleanly
+        assert_eq!(parse_json_value(r#""\uD83D\uDE00""#).unwrap().as_str(), Some("😀"));
+        // Invalid surrogates and malformed \u escapes must fail
+        for bad_str in [r#""\uD800""#, r#""\uDC00""#, r#""\uD800\u0041""#, r#""\uD800\uD800""#, r#""\u+041""#] {
+            assert!(parse_json_value(bad_str).is_err(), "expected error for {bad_str}");
+        }
+        // Valid RFC 8259 numbers
+        for ok_num in ["0", "-0", "42", "-123.456", "0.5", "1e10", "1E-2", "-0.0e+0"] {
+            assert!(parse_json_value(ok_num).is_ok(), "expected ok for {ok_num}");
+        }
+        // Invalid RFC 8259 numbers must fail
+        for bad_num in ["01", "-01", "-.5", "1..2", "1.e2", "1e2e3", "1+2", "1-2", "+1", "1."] {
+            assert!(parse_json_value(bad_num).is_err(), "expected error for {bad_num}");
+        }
+        // Deep nesting beyond JSON_MAX_DEPTH must return Err instead of stack overflow
+        let deep = format!("{}{}", "[".repeat(JSON_MAX_DEPTH + 4), "]".repeat(JSON_MAX_DEPTH + 4));
+        assert!(parse_json_value(&deep).is_err());
     }
 }

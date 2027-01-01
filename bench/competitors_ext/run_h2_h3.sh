@@ -715,7 +715,7 @@ PY
     echo "[build] ${comp} (standalone Rust crate -C target-cpu=native)..." >&2
     local build_log="${BUILD_DIR}/${comp}-build.log" build_rc=0 native_rf
     native_rf="$(native_rustflags "${RUSTFLAGS:-}")"
-    CARGO_TARGET_DIR="${target_dir}" RUSTFLAGS="${native_rf} -A warnings" \
+    CARGO_TARGET_DIR="${target_dir}" RUSTFLAGS="${native_rf}" \
         cargo build --release "${cargo_extra[@]}" --manifest-path "${proj}/Cargo.toml" >"${build_log}" 2>&1 || build_rc=$?
     cat "${build_log}" >&2
     if [[ ${build_rc} -ne 0 ]]; then

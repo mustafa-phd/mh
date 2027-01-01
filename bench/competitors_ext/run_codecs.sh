@@ -117,17 +117,26 @@ run_codecs_main() {
             --iters) iters="${2:?missing value for --iters}"; iters_set="1"; shift 2 ;;
             --iters=*) iters="${1#--iters=}"; iters_set="1"; shift ;;
             --corpus) corpus="${2:?missing value for --corpus}"; shift 2 ;;
+            --corpus=*) corpus="${1#--corpus=}"; shift ;;
             --mode) mode="${2:?missing value for --mode}"; shift 2 ;;
+            --mode=*) mode="${1#--mode=}"; shift ;;
             --chunk-size) chunk_size="${2:?missing value for --chunk-size}"; shift 2 ;;
+            --chunk-size=*) chunk_size="${1#--chunk-size=}"; shift ;;
             --sizes) sizes="${2:?missing value for --sizes}"; shift 2 ;;
+            --sizes=*) sizes="${1#--sizes=}"; shift ;;
             --features) features="${2:?missing value for --features}"; shift 2 ;;
+            --features=*) features="${1#--features=}"; shift ;;
             --c-zlib-ng) c_zlib_ng="1"; shift ;;
             --c-brotli) c_brotli="1"; shift ;;
             --mimalloc) mimalloc="1"; shift ;;
             --save-baseline) save_baseline="${2:?missing value for --save-baseline}"; shift 2 ;;
+            --save-baseline=*) save_baseline="${1#--save-baseline=}"; shift ;;
             --compare-baseline) compare_baseline="${2:?missing value for --compare-baseline}"; shift 2 ;;
+            --compare-baseline=*) compare_baseline="${1#--compare-baseline=}"; shift ;;
             --max-regression-pct) max_regression_pct="${2:?missing value for --max-regression-pct}"; shift 2 ;;
+            --max-regression-pct=*) max_regression_pct="${1#--max-regression-pct=}"; shift ;;
             --min-delta-ns) min_delta_ns="${2:?missing value for --min-delta-ns}"; shift 2 ;;
+            --min-delta-ns=*) min_delta_ns="${1#--min-delta-ns=}"; shift ;;
             --json) out_flag="--json"; shift ;;
             --tsv) out_flag="--tsv"; shift ;;
             --self-test) self_test_flag="--self-test"; shift ;;
@@ -152,6 +161,21 @@ run_codecs_main() {
         fi
     fi
 
+    local rustflags
+    rustflags="$(gate_native_rustflags "${RUSTFLAGS:-}")"
+    local target_dir="${CARGO_TARGET_DIR:-${REPO_ROOT}/target/competitors_ext_codecs}"
+
+    local c_brotli_tmp=""
+    if [[ "${c_brotli}" == "1" ]]; then
+        local c_iters="${iters}"
+        if [[ -n "${self_test_flag}" && "${iters_set}" == "0" ]]; then
+            c_iters="4"
+        fi
+        c_brotli_tmp="$(mktemp "${TMPDIR:-/tmp}/c_brotli_rows.XXXXXX")"
+        run_c_brotli_inproc "${target_dir}" "${rustflags}" "${corpus}" "${c_iters}" "${mode}" "${chunk_size}" "${sizes}" 2>"${c_brotli_tmp}"
+        cat "${c_brotli_tmp}" >&2
+    fi
+
     local cargo_args=(run --release)
     [[ -n "${features}" ]] && cargo_args+=(--features "${features}")
     cargo_args+=(--)
@@ -162,6 +186,7 @@ run_codecs_main() {
     [[ -n "${mode}" ]] && cargo_args+=(--mode "${mode}")
     [[ -n "${chunk_size}" ]] && cargo_args+=(--chunk-size "${chunk_size}")
     [[ -n "${sizes}" ]] && cargo_args+=(--sizes "${sizes}")
+    [[ -n "${c_brotli_tmp}" && -s "${c_brotli_tmp}" ]] && cargo_args+=(--c-brotli-file "${c_brotli_tmp}")
     [[ -n "${save_baseline}" ]] && cargo_args+=(--save-baseline "${save_baseline}")
     [[ -n "${compare_baseline}" ]] && cargo_args+=(--compare-baseline "${compare_baseline}")
     [[ -n "${max_regression_pct}" ]] && cargo_args+=(--max-regression-pct "${max_regression_pct}")
@@ -169,18 +194,10 @@ run_codecs_main() {
     [[ -n "${out_flag}" ]] && cargo_args+=("${out_flag}")
     [[ -n "${self_test_flag}" ]] && cargo_args+=("${self_test_flag}")
 
-    local rustflags
-    rustflags="$(gate_native_rustflags "${RUSTFLAGS:-}")"
-    local target_dir="${CARGO_TARGET_DIR:-${REPO_ROOT}/target/competitors_ext_codecs}"
-    (cd "${CODECS_DIR}" && CARGO_TARGET_DIR="${target_dir}" RUSTFLAGS="${rustflags}" cargo "${cargo_args[@]}")
-
-    if [[ "${c_brotli}" == "1" ]]; then
-        local c_iters="${iters}"
-        if [[ -n "${self_test_flag}" && "${iters_set}" == "0" ]]; then
-            c_iters="4"
-        fi
-        run_c_brotli_inproc "${target_dir}" "${rustflags}" "${corpus}" "${c_iters}" "${mode}" "${chunk_size}" "${sizes}"
-    fi
+    local rc=0
+    (cd "${CODECS_DIR}" && CARGO_TARGET_DIR="${target_dir}" RUSTFLAGS="${rustflags}" cargo "${cargo_args[@]}") || rc=$?
+    [[ -n "${c_brotli_tmp}" ]] && rm -f "${c_brotli_tmp}"
+    return "${rc}"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

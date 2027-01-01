@@ -672,6 +672,28 @@ fn verify_corpus_row(rel: &str, row: &CorpusRow, body_bytes: &[u8], resp: &HttpR
         let expected_status = oracle_expected_head_status(row);
         assert!(resp.body.is_empty(), "{ctx}: HEAD response must have empty body");
         assert_eq!(resp.status, expected_status, "{ctx}: expected exact HEAD status {expected_status}, got {}", resp.status);
+        let path_only = row.path.split('?').next().unwrap_or(&row.path);
+        match expected_status {
+            405 => {
+                assert!(resp.hdr("allow").is_some(), "{ctx}: HEAD 405 missing Allow header");
+            }
+            200 => {
+                let ct = resp.hdr("content-type").unwrap_or_else(|| panic!("{ctx}: HEAD 200 missing Content-Type header"));
+                let cl: usize = resp.hdr("content-length").unwrap_or_else(|| panic!("{ctx}: HEAD 200 missing Content-Length header")).parse().unwrap_or_else(|e| panic!("{ctx}: HEAD 200 invalid Content-Length: {e}"));
+                assert!(cl > 0, "{ctx}: HEAD 200 expected positive Content-Length, got 0");
+                if path_only == "/" {
+                    assert!(ct.starts_with("text/html"), "{ctx}: HEAD / expected text/html Content-Type, got {ct}");
+                } else if path_only.starts_with("/bytes/") {
+                    assert_eq!(ct, "application/octet-stream", "{ctx}: HEAD /bytes expected application/octet-stream");
+                    if let Some(n) = path_only.strip_prefix("/bytes/").and_then(|s| s.parse::<usize>().ok()) {
+                        assert_eq!(cl, n, "{ctx}: HEAD /bytes Content-Length mismatch");
+                    }
+                } else {
+                    assert_eq!(ct, "application/json", "{ctx}: HEAD {path_only} expected application/json Content-Type");
+                }
+            }
+            _ => {}
+        }
         return;
     }
     if row.method == "OPTIONS" && row.family != "status" && row.family != "not-found" && row.family != "dump" {
