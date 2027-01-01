@@ -848,3 +848,45 @@ fn zstd_oneshot_no_fcs_decode_and_small_multichunk_streaming_encode() {
         assert_eq!(dec_out.as_slice(), small_payload);
     }
 }
+
+#[test]
+fn zstd_configurable_window_log_and_large_payload_ratio() {
+    use marbhttp_body::codec::{CompressionLevel, ZstdDecoder, ZstdEncoder};
+    assert_eq!(ZstdEncoder::new().window_log(), 18);
+    assert_eq!(ZstdEncoder::with_level(CompressionLevel::Best).window_log(), 22);
+    assert_eq!(ZstdEncoder::new().with_window_log(4).window_log(), 10);
+    assert_eq!(ZstdEncoder::new().with_window_log(30).window_log(), 23);
+
+    // Roundtrip across RFC 8878 window_log values including min/default/high/max and adaptive FSE logs.
+    let sample = b"{\"event\":\"metric\",\"host\":\"edge-01\",\"latency_ms\":12.5,\"tags\":[\"http\",\"zstd\"]}\n".repeat(120);
+    for wl in [10u8, 12, 16, 18, 20, 22, 23] {
+        let mut enc = ZstdEncoder::with_level(CompressionLevel::Best).with_window_log(wl).with_checksum(true);
+        let wire = crate::common::codec::run_codec_chunked(&mut enc, &sample, 2048, 4096).unwrap();
+        let plain = crate::common::codec::run_codec_chunked(&mut ZstdDecoder::new(), &wire, 1024, 4096).unwrap();
+        assert_eq!(plain, sample, "zstd roundtrip failed for window_log={wl}");
+    }
+
+    // Large payload (> 512 KiB) with long-range repetition separated by > 256 KiB:
+    // window_log=22 must beat window_log=18 significantly and roundtrip identically.
+    let mut big = Vec::with_capacity(600 * 1024);
+    let mut prng = 0xD1B5_4A32_D192_ED03u64;
+    let mut block_a = Vec::with_capacity(128 * 1024);
+    for i in 0..(128 * 1024 / 32) {
+        prng = prng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let tag = format!("zrec-{i:06}-{prng:016x}\n");
+        block_a.extend_from_slice(tag.as_bytes());
+    }
+    big.extend_from_slice(&block_a);
+    for i in 0..(300 * 1024 / 29) {
+        prng = prng.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let tag = format!("zfill-{i:05}-{prng:016x}\n");
+        big.extend_from_slice(tag.as_bytes());
+    }
+    big.extend_from_slice(&block_a);
+
+    let wire_w18 = crate::common::codec::run_codec_chunked(&mut ZstdEncoder::with_level(CompressionLevel::Default).with_window_log(18).with_checksum(true), &big, 65536, 65536).unwrap();
+    let wire_w22 = crate::common::codec::run_codec_chunked(&mut ZstdEncoder::with_level(CompressionLevel::Default).with_window_log(22).with_checksum(true), &big, 65536, 65536).unwrap();
+    assert!(wire_w22.len() + 32_768 < wire_w18.len(), "expected window_log=22 ({}) to beat window_log=18 ({}) by >32 KiB", wire_w22.len(), wire_w18.len());
+    let dec = crate::common::codec::run_codec_chunked(&mut ZstdDecoder::new(), &wire_w22, 65536, 65536).unwrap();
+    assert_eq!(dec, big);
+}

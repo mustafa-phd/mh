@@ -452,3 +452,46 @@ mod alloc_brotli_tests {
         }
     }
 }
+
+#[test]
+fn brotli_configurable_window_bits_and_large_payload_ratio() {
+    use marbhttp_body::codec::{BrotliDecoder, BrotliEncoder, CompressionLevel};
+    assert_eq!(BrotliEncoder::new().window_bits(), 18);
+    assert_eq!(BrotliEncoder::with_level(CompressionLevel::Best).window_bits(), 22);
+    assert_eq!(BrotliEncoder::new().with_window_bits(4).window_bits(), 10);
+    assert_eq!(BrotliEncoder::new().with_window_bits(30).window_bits(), 24);
+
+    // Roundtrip across RFC 7932 window_bits 10..=24 including every encoding form.
+    let sample = b"{\"status\":\"ok\",\"items\":[{\"id\":1,\"name\":\"alpha\"},{\"id\":2,\"name\":\"beta\"}]}".repeat(64);
+    for wb in 10u8..=24u8 {
+        let mut enc = BrotliEncoder::with_level(CompressionLevel::Default).with_window_bits(wb);
+        let wire = crate::common::codec::run_codec_chunked(&mut enc, &sample, 2048, 4096).unwrap();
+        let plain = crate::common::codec::run_codec_chunked(&mut BrotliDecoder::new(), &wire, 1024, 4096).unwrap();
+        assert_eq!(plain, sample, "brotli roundtrip failed for window_bits={wb}");
+    }
+
+    // Large payload (> 512 KiB) with long-range repetition separated by > 256 KiB:
+    // window_bits=22 must beat window_bits=18 significantly and roundtrip identically.
+    let mut big = Vec::with_capacity(600 * 1024);
+    let mut prng = 0x9E37_79B9_7F4A_7C15u64;
+    let mut block_a = Vec::with_capacity(128 * 1024);
+    for i in 0..(128 * 1024 / 32) {
+        prng = prng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let tag = format!("record-{i:05}-{prng:016x}\n");
+        block_a.extend_from_slice(tag.as_bytes());
+    }
+    big.extend_from_slice(&block_a);
+    // Insert 300 KiB of distinct filler (> 256 KiB window_bits=18 ceiling) before repeating block_a.
+    for i in 0..(300 * 1024 / 30) {
+        prng = prng.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let tag = format!("filler-{i:05}-{prng:016x}\n");
+        big.extend_from_slice(tag.as_bytes());
+    }
+    big.extend_from_slice(&block_a);
+
+    let wire_w18 = crate::common::codec::run_codec_chunked(&mut BrotliEncoder::with_level(CompressionLevel::Default).with_window_bits(18), &big, 65536, 65536).unwrap();
+    let wire_w22 = crate::common::codec::run_codec_chunked(&mut BrotliEncoder::with_level(CompressionLevel::Default).with_window_bits(22), &big, 65536, 65536).unwrap();
+    assert!(wire_w22.len() + 32_768 < wire_w18.len(), "expected window_bits=22 ({}) to beat window_bits=18 ({}) by >32 KiB", wire_w22.len(), wire_w18.len());
+    let dec = crate::common::codec::run_codec_chunked(&mut BrotliDecoder::new(), &wire_w22, 65536, 65536).unwrap();
+    assert_eq!(dec, big);
+}
