@@ -15,12 +15,12 @@ const MAX_LL_LOG: u8 = 9;
 const MAX_OF_LOG: u8 = 8;
 const MAX_ML_LOG: u8 = 9;
 const MAX_WEIGHT_FSE_LOG: u8 = 6;
-static LL_BASE: [u32; 36] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536];
+static LL_BASE: Aligned64<[u32; 36]> = Aligned64([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536]);
 static LL_BITS: [u8; 36] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
-static ML_BASE: [u32; 53] = [
+static ML_BASE: Aligned64<[u32; 53]> = Aligned64([
     3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 131, 259, 515, 1027, 2051, 4099, 8195, 16387,
     32771, 65539,
-];
+]);
 static ML_BITS: [u8; 53] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
 const PREDEF_LL_DIST: [i16; 36] = [4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1];
 const PREDEF_ML_DIST: [i16; 53] = [1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1];
@@ -416,16 +416,16 @@ impl SeqKind {
     const fn bake(self, sym: u8, num_bits: u8, baseline: u16) -> SeqFseEntry {
         match self {
             Self::Ll => {
-                let code = if (sym as usize) < LL_BASE.len() { sym as usize } else { LL_BASE.len() - 1 };
-                SeqFseEntry { base: LL_BASE[code], baseline, num_bits, extra_bits: LL_BITS[code] }
+                let code = if (sym as usize) < LL_BASE.0.len() { sym as usize } else { LL_BASE.0.len() - 1 };
+                SeqFseEntry { base: LL_BASE.0[code], baseline, num_bits, extra_bits: LL_BITS[code] }
             }
             Self::Of => {
                 let code = sym & 31;
                 SeqFseEntry { base: 1u32 << code, baseline, num_bits, extra_bits: code }
             }
             Self::Ml => {
-                let code = if (sym as usize) < ML_BASE.len() { sym as usize } else { ML_BASE.len() - 1 };
-                SeqFseEntry { base: ML_BASE[code], baseline, num_bits, extra_bits: ML_BITS[code] }
+                let code = if (sym as usize) < ML_BASE.0.len() { sym as usize } else { ML_BASE.0.len() - 1 };
+                SeqFseEntry { base: ML_BASE.0[code], baseline, num_bits, extra_bits: ML_BITS[code] }
             }
         }
     }
@@ -1024,9 +1024,9 @@ fn parse_formatted_dict_for_encoder(bytes: &[u8]) -> Result<ParsedEncDict<'_>, C
     let mut tmp = Vec::new();
     let (of_log, _, of_n, of_raw) = parse_fse_table_with_raw(&mut tmp, &bytes[pos..], 31, MAX_OF_LOG, SeqKind::Of)?;
     pos += of_n;
-    let (ml_log, _, ml_n, ml_raw) = parse_fse_table_with_raw(&mut tmp, &bytes[pos..], ML_BASE.len() - 1, MAX_ML_LOG, SeqKind::Ml)?;
+    let (ml_log, _, ml_n, ml_raw) = parse_fse_table_with_raw(&mut tmp, &bytes[pos..], ML_BASE.0.len() - 1, MAX_ML_LOG, SeqKind::Ml)?;
     pos += ml_n;
-    let (ll_log, _, ll_n, ll_raw) = parse_fse_table_with_raw(&mut tmp, &bytes[pos..], LL_BASE.len() - 1, MAX_LL_LOG, SeqKind::Ll)?;
+    let (ll_log, _, ll_n, ll_raw) = parse_fse_table_with_raw(&mut tmp, &bytes[pos..], LL_BASE.0.len() - 1, MAX_LL_LOG, SeqKind::Ll)?;
     pos += ll_n;
     bail_if!(pos + 12 > bytes.len(), CE::InvalidData);
     let r0 = le_u32(bytes, pos) as usize;
@@ -1054,9 +1054,9 @@ fn parse_formatted_dict_parts(bytes: &[u8]) -> Result<ParsedFormattedDict<'_>, C
     pos += huff.build_from_tree_description(&bytes[pos..])?;
     let (of_entries, of_log, of_n) = parse_fse_table_vec(&bytes[pos..], 31, MAX_OF_LOG, SeqKind::Of)?;
     pos += of_n;
-    let (ml_entries, ml_log, ml_n) = parse_fse_table_vec(&bytes[pos..], ML_BASE.len() - 1, MAX_ML_LOG, SeqKind::Ml)?;
+    let (ml_entries, ml_log, ml_n) = parse_fse_table_vec(&bytes[pos..], ML_BASE.0.len() - 1, MAX_ML_LOG, SeqKind::Ml)?;
     pos += ml_n;
-    let (ll_entries, ll_log, ll_n) = parse_fse_table_vec(&bytes[pos..], LL_BASE.len() - 1, MAX_LL_LOG, SeqKind::Ll)?;
+    let (ll_entries, ll_log, ll_n) = parse_fse_table_vec(&bytes[pos..], LL_BASE.0.len() - 1, MAX_LL_LOG, SeqKind::Ll)?;
     pos += ll_n;
     bail_if!(pos + 12 > bytes.len(), CE::InvalidData);
     let r0 = le_u32(bytes, pos) as usize;
@@ -1488,9 +1488,9 @@ impl ZstdInner {
                 Ok(())
             }
         };
-        configure_bank(&mut self.ll_bank, 0b0010, ll_mode, (&PREDEF_LL_SEQ_TABLE.0, 6), (LL_BASE.len() - 1, MAX_LL_LOG), SeqKind::Ll)?;
+        configure_bank(&mut self.ll_bank, 0b0010, ll_mode, (&PREDEF_LL_SEQ_TABLE.0, 6), (LL_BASE.0.len() - 1, MAX_LL_LOG), SeqKind::Ll)?;
         configure_bank(&mut self.of_bank, 0b0100, of_mode, (&PREDEF_OF_SEQ_TABLE.0, 5), (31, MAX_OF_LOG), SeqKind::Of)?;
-        configure_bank(&mut self.ml_bank, 0b1000, ml_mode, (&PREDEF_ML_SEQ_TABLE.0, 6), (ML_BASE.len() - 1, MAX_ML_LOG), SeqKind::Ml)?;
+        configure_bank(&mut self.ml_bank, 0b1000, ml_mode, (&PREDEF_ML_SEQ_TABLE.0, 6), (ML_BASE.0.len() - 1, MAX_ML_LOG), SeqKind::Ml)?;
         let seq_data = &data[pos..];
         let mut reader = RevBitReader::init(seq_data)?;
         let (_, ll_log) = self.active_ll_table()?;
@@ -2299,9 +2299,9 @@ const fn build_fse_enc<const SYMS: usize, const SIZE: usize>(accuracy_log: u8, d
     }
     FseEncTable { states, syms }
 }
-static PREDEF_LL_ENC: FseEncTable<36, 64> = build_fse_enc::<36, 64>(6, &PREDEF_LL_TABLE);
-static PREDEF_OF_ENC: FseEncTable<29, 32> = build_fse_enc::<29, 32>(5, &PREDEF_OF_TABLE);
-static PREDEF_ML_ENC: FseEncTable<53, 64> = build_fse_enc::<53, 64>(6, &PREDEF_ML_TABLE);
+static PREDEF_LL_ENC: Aligned64<FseEncTable<36, 64>> = Aligned64(build_fse_enc::<36, 64>(6, &PREDEF_LL_TABLE));
+static PREDEF_OF_ENC: Aligned64<FseEncTable<29, 32>> = Aligned64(build_fse_enc::<29, 32>(5, &PREDEF_OF_TABLE));
+static PREDEF_ML_ENC: Aligned64<FseEncTable<53, 64>> = Aligned64(build_fse_enc::<53, 64>(6, &PREDEF_ML_TABLE));
 #[inline(always)]
 fn fse_init_state<const SYMS: usize, const SIZE: usize>(enc: &FseEncTable<SYMS, SIZE>, sym: u8) -> usize {
     usize::from(enc.states[usize::from(enc.syms[usize::from(sym)].base_offset)])
@@ -2315,7 +2315,7 @@ static LL_SMALL_CODE: crate::codec::Aligned64<[u8; 64]> = crate::codec::Aligned6
     let mut v = 0usize;
     while v < 64 {
         let mut c = 0usize;
-        while c + 1 < 36 && (LL_BASE[c + 1] as usize) <= v {
+        while c + 1 < 36 && (LL_BASE.0[c + 1] as usize) <= v {
             c += 1;
         }
         lut[v] = c as u8;
@@ -2329,7 +2329,7 @@ static ML_SMALL_CODE: crate::codec::Aligned64<[u8; 128]> = crate::codec::Aligned
     while v < 128 {
         let ml = v + 3;
         let mut c = 0usize;
-        while c + 1 < 53 && (ML_BASE[c + 1] as usize) <= ml {
+        while c + 1 < 53 && (ML_BASE.0[c + 1] as usize) <= ml {
             c += 1;
         }
         lut[v] = c as u8;
@@ -2345,7 +2345,7 @@ fn encode_ll(ll: usize) -> (u8, u32, u8) {
         let log2 = (usize::BITS - 1 - ll.leading_zeros()) as usize;
         (19 + log2).min(35)
     };
-    (code as u8, (ll - LL_BASE[code] as usize) as u32, LL_BITS[code])
+    (code as u8, (ll - LL_BASE.0[code] as usize) as u32, LL_BITS[code])
 }
 #[inline(always)]
 fn encode_ml(ml: usize) -> (u8, u32, u8) {
@@ -2356,7 +2356,7 @@ fn encode_ml(ml: usize) -> (u8, u32, u8) {
         let log2 = (usize::BITS - 1 - adj.leading_zeros()) as usize;
         (36 + log2).min(52)
     };
-    (code as u8, (ml - ML_BASE[code] as usize) as u32, ML_BITS[code])
+    (code as u8, (ml - ML_BASE.0[code] as usize) as u32, ML_BITS[code])
 }
 #[inline(always)]
 fn encode_of(offset_val: u32) -> (u8, u32, u8) {
@@ -3342,8 +3342,8 @@ impl ZstdEncInner {
             seqs,
             out,
             |s| (encode_ll(s.ll as usize), encode_ml(s.ml as usize), encode_of(s.offset_val)),
-            |ll_c, ml_c, of_c| ((fse_init_state(&PREDEF_LL_ENC, ll_c), 6), (fse_init_state(&PREDEF_ML_ENC, ml_c), 6), (fse_init_state(&PREDEF_OF_ENC, of_c), 5)),
-            |(ll_c, ml_c, of_c), (ll_st, ml_st, of_st)| (fse_prev_state(&PREDEF_LL_ENC, ll_c, ll_st), fse_prev_state(&PREDEF_ML_ENC, ml_c, ml_st), fse_prev_state(&PREDEF_OF_ENC, of_c, of_st)),
+            |ll_c, ml_c, of_c| ((fse_init_state(&PREDEF_LL_ENC.0, ll_c), 6), (fse_init_state(&PREDEF_ML_ENC.0, ml_c), 6), (fse_init_state(&PREDEF_OF_ENC.0, of_c), 5)),
+            |(ll_c, ml_c, of_c), (ll_st, ml_st, of_st)| (fse_prev_state(&PREDEF_LL_ENC.0, ll_c, ll_st), fse_prev_state(&PREDEF_ML_ENC.0, ml_c, ml_st), fse_prev_state(&PREDEF_OF_ENC.0, of_c, of_st)),
         );
     }
     #[inline(always)]
@@ -3421,9 +3421,9 @@ impl ZstdEncInner {
             Some(e) => (e.ll.as_ref(), e.of.as_ref(), e.ml.as_ref()),
             None => (None, None, None),
         };
-        let ll_mode = select_seq_fse_mode(&ll_freqs, n_seq, &PREDEF_LL_ENC, 6, try_adaptive, prev_ll, huff_tmp);
-        let of_mode = select_seq_fse_mode(&of_freqs, n_seq, &PREDEF_OF_ENC, 5, try_adaptive, prev_of, huff_tmp);
-        let ml_mode = select_seq_fse_mode(&ml_freqs, n_seq, &PREDEF_ML_ENC, 6, try_adaptive, prev_ml, huff_tmp);
+        let ll_mode = select_seq_fse_mode(&ll_freqs, n_seq, &PREDEF_LL_ENC.0, 6, try_adaptive, prev_ll, huff_tmp);
+        let of_mode = select_seq_fse_mode(&of_freqs, n_seq, &PREDEF_OF_ENC.0, 5, try_adaptive, prev_of, huff_tmp);
+        let ml_mode = select_seq_fse_mode(&ml_freqs, n_seq, &PREDEF_ML_ENC.0, 6, try_adaptive, prev_ml, huff_tmp);
         let modes_byte = (ll_mode.mode_bits() << 6) | (of_mode.mode_bits() << 4) | (ml_mode.mode_bits() << 2);
         out.push_byte(modes_byte);
         out.push_slice(huff_tmp);

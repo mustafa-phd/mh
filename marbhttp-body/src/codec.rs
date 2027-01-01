@@ -525,8 +525,8 @@ impl<C: StreamCodec> StreamCodec for BoundedDecoder<C> {
     }
 }
 pub(crate) use marbhttp_header_secure::Aligned64;
-static CRC32_TABLES: Aligned64<[[u32; 256]; 8]> = {
-    let mut tables = [[0u32; 256]; 8];
+static CRC32_TABLES: Aligned64<[[u32; 256]; 16]> = {
+    let mut tables = [[0u32; 256]; 16];
     let mut i = 0usize;
     while i < 256 {
         let mut c = i as u32;
@@ -539,7 +539,7 @@ static CRC32_TABLES: Aligned64<[[u32; 256]; 8]> = {
         i += 1;
     }
     let mut t = 1usize;
-    while t < 8 {
+    while t < 16 {
         let mut j = 0usize;
         while j < 256 {
             let prev = tables[t - 1][j];
@@ -571,7 +571,7 @@ const fn gf2_matrix_square(mat: &[u32; 32]) -> [u32; 32] {
     }
     out
 }
-static CRC32_COMBINE_512_NIB: Aligned64<[[u32; 16]; 8]> = {
+const fn build_crc32_fold_nib(squares: usize) -> [[u32; 16]; 8] {
     let mut m = [0u32; 32];
     m[0] = 0xEDB8_8320;
     let mut row = 1u32;
@@ -581,9 +581,8 @@ static CRC32_COMBINE_512_NIB: Aligned64<[[u32; 16]; 8]> = {
         row <<= 1;
         i += 1;
     }
-    // 3 squares -> 8 bits (1 byte); 9 more squares -> 512 bytes (2^12 bits).
     let mut s = 0usize;
-    while s < 12 {
+    while s < squares {
         m = gf2_matrix_square(&m);
         s += 1;
     }
@@ -597,11 +596,13 @@ static CRC32_COMBINE_512_NIB: Aligned64<[[u32; 16]; 8]> = {
         }
         nib += 1;
     }
-    Aligned64(lut)
-};
+    lut
+}
+// 3 squares -> 8 bits (1 byte); 9 more -> 512 bytes (2^12 bits); 10 more -> 1024 bytes (2^13 bits).
+static CRC32_COMBINE_512_NIB: Aligned64<[[u32; 16]; 8]> = Aligned64(build_crc32_fold_nib(12));
+static CRC32_COMBINE_1024_NIB: Aligned64<[[u32; 16]; 8]> = Aligned64(build_crc32_fold_nib(13));
 #[inline(always)]
-fn crc32_fold_512(vec: u32) -> u32 {
-    let lut = &CRC32_COMBINE_512_NIB.0;
+fn crc32_fold_lut(vec: u32, lut: &[[u32; 16]; 8]) -> u32 {
     ((lut[0][(vec & 0xF) as usize] ^ lut[1][((vec >> 4) & 0xF) as usize]) ^ (lut[2][((vec >> 8) & 0xF) as usize] ^ lut[3][((vec >> 12) & 0xF) as usize]))
         ^ ((lut[4][((vec >> 16) & 0xF) as usize] ^ lut[5][((vec >> 20) & 0xF) as usize]) ^ (lut[6][((vec >> 24) & 0xF) as usize] ^ lut[7][(vec >> 28) as usize]))
 }
@@ -612,49 +613,60 @@ fn crc32_step4(c: u32, ch: [u8; 4]) -> u32 {
     (t[3][(w & 0xFF) as usize] ^ t[2][((w >> 8) & 0xFF) as usize]) ^ (t[1][((w >> 16) & 0xFF) as usize] ^ t[0][(w >> 24) as usize])
 }
 #[inline(always)]
-fn crc32_step8_u32(c: u32, lo_raw: u32, hi: u32) -> u32 {
+fn crc32_step8(c: u32, ch: [u8; 8]) -> u32 {
     let t = &CRC32_TABLES.0;
-    let lo = lo_raw ^ c;
+    let lo = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]) ^ c;
+    let hi = u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]);
     ((t[7][(lo & 0xFF) as usize] ^ t[6][((lo >> 8) & 0xFF) as usize]) ^ (t[5][((lo >> 16) & 0xFF) as usize] ^ t[4][(lo >> 24) as usize]))
         ^ ((t[3][(hi & 0xFF) as usize] ^ t[2][((hi >> 8) & 0xFF) as usize]) ^ (t[1][((hi >> 16) & 0xFF) as usize] ^ t[0][(hi >> 24) as usize]))
 }
 #[inline(always)]
-fn crc32_step8(c: u32, ch: [u8; 8]) -> u32 {
-    crc32_step8_u32(c, u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]), u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]))
+fn crc32_step16(c: u32, ch: &[u8; 16]) -> u32 {
+    let t = &CRC32_TABLES.0;
+    let w0 = (u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]) ^ c).to_le_bytes();
+    let a = (t[15][usize::from(w0[0])] ^ t[14][usize::from(w0[1])]) ^ (t[13][usize::from(w0[2])] ^ t[12][usize::from(w0[3])]);
+    let b = (t[11][usize::from(ch[4])] ^ t[10][usize::from(ch[5])]) ^ (t[9][usize::from(ch[6])] ^ t[8][usize::from(ch[7])]);
+    let d = (t[7][usize::from(ch[8])] ^ t[6][usize::from(ch[9])]) ^ (t[5][usize::from(ch[10])] ^ t[4][usize::from(ch[11])]);
+    let e = (t[3][usize::from(ch[12])] ^ t[2][usize::from(ch[13])]) ^ (t[1][usize::from(ch[14])] ^ t[0][usize::from(ch[15])]);
+    (a ^ b) ^ (d ^ e)
 }
 #[inline(always)]
-fn crc32_4lane_block<const LANE: usize, const STEPS: usize>(c: u32, blk: &[u8]) -> (u32, u32, u32, u32) {
+fn crc32_4lane_block16<const LANE: usize>(c: u32, blk: &[u8]) -> (u32, u32, u32, u32) {
     let (lanes, _) = blk.as_chunks::<LANE>();
-    let (w0, _) = lanes[0].as_chunks::<4>();
-    let (w1, _) = lanes[1].as_chunks::<4>();
-    let (w2, _) = lanes[2].as_chunks::<4>();
-    let (w3, _) = lanes[3].as_chunks::<4>();
+    let (s0, _) = lanes[0].as_chunks::<16>();
+    let (s1, _) = lanes[1].as_chunks::<16>();
+    let (s2, _) = lanes[2].as_chunks::<16>();
+    let (s3, _) = lanes[3].as_chunks::<16>();
     let (mut c0, mut c1, mut c2, mut c3) = (c, 0u32, 0u32, 0u32);
-    for i in 0..STEPS {
-        let j = i * 2;
-        c0 = crc32_step8_u32(c0, u32::from_le_bytes(w0[j]), u32::from_le_bytes(w0[j + 1]));
-        c1 = crc32_step8_u32(c1, u32::from_le_bytes(w1[j]), u32::from_le_bytes(w1[j + 1]));
-        c2 = crc32_step8_u32(c2, u32::from_le_bytes(w2[j]), u32::from_le_bytes(w2[j + 1]));
-        c3 = crc32_step8_u32(c3, u32::from_le_bytes(w3[j]), u32::from_le_bytes(w3[j + 1]));
+    for ((a, b), (d, e)) in s0.iter().zip(s1).zip(s2.iter().zip(s3)) {
+        c0 = crc32_step16(c0, a);
+        c1 = crc32_step16(c1, b);
+        c2 = crc32_step16(c2, d);
+        c3 = crc32_step16(c3, e);
     }
     (c0, c1, c2, c3)
 }
-/// Updates a running ISO 3309 / RFC 1952 IEEE CRC-32 checksum (pass `0` initially) using 4-way parallel slicing-by-8 lookup with O(1) GF(2) folding.
+/// Updates a running ISO 3309 / RFC 1952 IEEE CRC-32 checksum (pass `0` initially) using 4-way parallel slicing-by-16 lookup with O(1) GF(2) folding.
 #[inline]
 pub fn crc32_update(crc: u32, data: &[u8]) -> u32 {
     let mut c = !crc;
     let (blocks4k, rem2k) = data.as_chunks::<4096>();
     for blk in blocks4k {
-        let (c0, c1, c2, c3) = crc32_4lane_block::<1024, 128>(c, blk);
-        let fold1k = |v| crc32_fold_512(crc32_fold_512(v));
-        c = fold1k(fold1k(fold1k(c0) ^ c1) ^ c2) ^ c3;
+        let (c0, c1, c2, c3) = crc32_4lane_block16::<1024>(c, blk);
+        let lut = &CRC32_COMBINE_1024_NIB.0;
+        c = crc32_fold_lut(crc32_fold_lut(crc32_fold_lut(c0, lut) ^ c1, lut) ^ c2, lut) ^ c3;
     }
     let (blocks, rem) = rem2k.as_chunks::<2048>();
     for blk in blocks {
-        let (c0, c1, c2, c3) = crc32_4lane_block::<512, 64>(c, blk);
-        c = crc32_fold_512(crc32_fold_512(crc32_fold_512(c0) ^ c1) ^ c2) ^ c3;
+        let (c0, c1, c2, c3) = crc32_4lane_block16::<512>(c, blk);
+        let lut = &CRC32_COMBINE_512_NIB.0;
+        c = crc32_fold_lut(crc32_fold_lut(crc32_fold_lut(c0, lut) ^ c1, lut) ^ c2, lut) ^ c3;
     }
-    let (chunks8, rem4) = rem.as_chunks::<8>();
+    let (chunks16, rem8) = rem.as_chunks::<16>();
+    for ch in chunks16 {
+        c = crc32_step16(c, ch);
+    }
+    let (chunks8, rem4) = rem8.as_chunks::<8>();
     for &ch in chunks8 {
         c = crc32_step8(c, ch);
     }
@@ -685,14 +697,14 @@ pub fn adler32_update(adler: u32, data: &[u8]) -> u32 {
             let mut s2_blocks = 0u32;
             for sub in sub_chunks {
                 s2_blocks = s2_blocks.wrapping_add(s1);
-                let mut sum_b = 0u32;
+                let mut sum_b = 0u16;
                 for &b in sub {
-                    sum_b += u32::from(b);
+                    sum_b = sum_b.wrapping_add(u16::from(b));
                 }
                 for (cs, &b) in col_sum.iter_mut().zip(sub) {
                     *cs = cs.wrapping_add(u16::from(b));
                 }
-                s1 = s1.wrapping_add(sum_b);
+                s1 = s1.wrapping_add(u32::from(sum_b));
             }
             let mut sum_w = 0u32;
             for (&cs, &w) in col_sum.iter().zip(&ADLER_W64.0) {
@@ -2380,7 +2392,7 @@ mod inflate_deflate {
             }
             *nbits >= 48
         }
-        #[inline(always)]
+        #[inline]
         fn inflate_huff_fast_loop(
             &mut self, input: &[u8], output: &mut [u8], (in_len, in_fast_end, out_fast_end, win_filled): (usize, usize, usize, usize), state: (&mut u64, &mut u8, &mut usize, &mut usize),
             (dec_lit, dec_lit2, dec_dist): (impl Fn(u64) -> Result<u32, CE>, impl Fn(u64) -> u32, impl Fn(u64) -> Result<u32, CE>),
@@ -4526,7 +4538,7 @@ mod deflate_enc {
     const HASH_MASK: usize = HASH_SIZE - 1;
     const TOK_CAP: usize = 16384;
     const MAX_STORED_BLOCK: usize = 65535;
-    static FIXED_LITLEN: ([u16; 286], [u8; 286]) = {
+    static FIXED_LITLEN: super::Aligned64<([u16; 286], [u8; 286])> = {
         let mut codes = [0u16; 286];
         let mut lens = [0u8; 286];
         let mut sym = 0usize;
@@ -4544,9 +4556,9 @@ mod deflate_enc {
             lens[sym] = len;
             sym += 1;
         }
-        (codes, lens)
+        super::Aligned64((codes, lens))
     };
-    static LEN_CODE_TABLE: [u8; 259] = {
+    static LEN_CODE_TABLE: super::Aligned64<[u8; 259]> = {
         let mut t = [0u8; 259];
         let mut idx = 0usize;
         while idx < 29 {
@@ -4559,7 +4571,7 @@ mod deflate_enc {
             }
             idx += 1;
         }
-        t
+        super::Aligned64(t)
     };
     #[inline(always)]
     fn dist_code_index(dist: usize) -> usize {
@@ -4688,7 +4700,7 @@ mod deflate_enc {
         }
         #[inline(always)]
         fn record_match(&mut self, len: usize, dist: usize) {
-            let lidx = usize::from(LEN_CODE_TABLE[len]);
+            let lidx = usize::from(LEN_CODE_TABLE.0[len]);
             self.lit[257 + lidx] += 1;
             self.extra_bits += u64::from(LEN_EXTRA[lidx]);
             let didx = dist_code_index(dist);
@@ -5010,7 +5022,7 @@ mod deflate_enc {
                     let len = usize::from(t - 256) + MIN_MATCH;
                     let dist = usize::from(tokens[i + 1]) + 1;
                     i += 2;
-                    let lidx = usize::from(LEN_CODE_TABLE[len]);
+                    let lidx = usize::from(LEN_CODE_TABLE.0[len]);
                     let lsym = 257 + lidx;
                     let llen = lit_lens[lsym];
                     let lextra = LEN_EXTRA[lidx];
@@ -5134,7 +5146,7 @@ mod deflate_enc {
         fn write_block<W: super::BitOut>(out_buf: &mut W, bit_buf: &mut u64, bit_len: &mut u8, tokens: &[u16], raw: &[u8], freqs: &BlockFreqsBuf, is_final: bool) {
             let (lit_freq, extra_bits, match_count) = (&freqs.lit, freqs.extra_bits, freqs.match_count);
             let raw_len = raw.len();
-            let fixed_bits = 3u64 + extra_bits + weighted_bits(lit_freq, &FIXED_LITLEN.1) + (match_count as u64) * 5;
+            let fixed_bits = 3u64 + extra_bits + weighted_bits(lit_freq, &FIXED_LITLEN.0 .1) + (match_count as u64) * 5;
             let stored_bits = if raw_len <= MAX_STORED_BLOCK {
                 let pad = (8 - ((usize::from(*bit_len) + 3) & 7)) & 7;
                 3u64 + pad as u64 + 32 + (raw_len as u64) * 8
@@ -5153,7 +5165,7 @@ mod deflate_enc {
             } else {
                 let mut bw = LsbBitWriter::from_parts(out_buf, *bit_buf, *bit_len);
                 bw.put_bits_fast(u32::from(is_final) | 0b010, 3);
-                Self::emit_tokens::<false, _>(&mut bw, tokens, (&FIXED_LITLEN.0, &FIXED_LITLEN.1), (&[0u16; 30], &[5u8; 30]));
+                Self::emit_tokens::<false, _>(&mut bw, tokens, (&FIXED_LITLEN.0 .0, &FIXED_LITLEN.0 .1), (&[0u16; 30], &[5u8; 30]));
                 (*bit_buf, *bit_len) = bw.into_parts();
             }
         }
@@ -5248,7 +5260,7 @@ mod deflate_enc {
             while pos < end {
                 let block_start = pos;
                 let raw_limit = (block_start + MAX_STORED_BLOCK).min(end);
-                if Self::is_incompressible_block(&input[block_start..raw_limit]) {
+                if end > 8192 && Self::is_incompressible_block(&input[block_start..raw_limit]) {
                     let is_final = raw_limit == end;
                     super::BitOut::reserve_extra(&mut sink, (raw_limit - block_start) + 8);
                     Self::emit_stored_block_to(&mut sink, &mut self.bit_buf, &mut self.bit_len, &input[block_start..raw_limit], is_final);
@@ -5426,9 +5438,9 @@ mod deflate_enc {
                 put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, 0b011, 3);
                 for &b in input {
                     let s = usize::from(b);
-                    put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, u32::from(FIXED_LITLEN.0[s]), FIXED_LITLEN.1[s]);
+                    put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, u32::from(FIXED_LITLEN.0 .0[s]), FIXED_LITLEN.0 .1[s]);
                 }
-                put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, u32::from(FIXED_LITLEN.0[256]), FIXED_LITLEN.1[256]);
+                put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, u32::from(FIXED_LITLEN.0 .0[256]), FIXED_LITLEN.0 .1[256]);
                 self.flush_bits();
                 self.finished_encoding = true;
                 return Ok(self.finish_drain(output, out_pos, input.len()));
