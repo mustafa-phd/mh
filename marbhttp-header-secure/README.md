@@ -213,7 +213,21 @@ its spans to it.)
   `Signature`, `SignatureEntry`, `ComponentId`, `DerivedComponent`,
   `SignatureParams`, `encode_signature_input`, `encode_signature`,
   `encode_signature_base`, `encode_signature_base_with`, `HttpSigError`), paired
-  with `sig_crypto` pure-Rust RFC 9421 HMAC-SHA256 and Ed25519 signing/verification.
+  with `sig_crypto` pure-Rust SHA-256/512, RFC 9421 HMAC-SHA256/512, and Ed25519
+  signing/verification.
+- **`cache`**: Zero-dependency, `#![no_std]`-compatible RFC 9111 + RFC 9213 HTTP
+  Cache Policy decision engine (`CacheOptions`, `CacheRequest`, `CacheResponse`,
+  `CachePolicyMeta`, `RevalidationHeaders`, `ExpiresHeader`, `calculate_age`,
+  `calculate_freshness_lifetime`, `vary_matches`, plus `alloc`/`std` `CachePolicy`
+  and `RevalidationResult`).
+- **`cond`**: Zero-copy, allocation-free RFC 9110 / RFC 9111 conditional and
+  caching header codecs (`HttpDate`, `parse_http_date`, `EntityTag`, `parse_etag`,
+  `RetryAfter`, `parse_retry_after`, `Preconditions`, `evaluate_preconditions`,
+  `Vary`, `CacheControl`, `parse_cache_control`, `parse_age`).
+- **`media`**: Zero-copy, allocation-free RFC 9110 §8.3 / §8.4 / §12.5 MIME type,
+  `Content-Encoding`, and `Accept` / `Accept-Encoding` / `Accept-Language` content
+  negotiation (`MediaType`, `MediaTypeBuilder`, `encode_media_type`, `Accept`,
+  `AcceptEncoding`, `AcceptLanguage`, `ContentEncoding`, `ContentCoding`).
 - **`compression_dict`**: Zero-copy, allocation-free RFC 9842 Compression Dictionary
   Transport header codecs (`Use-As-Dictionary`, `Available-Dictionary`,
   `Dictionary-ID`) and dictionary match evaluation.
@@ -245,11 +259,16 @@ its spans to it.)
   strongly-typed header codec bridge (`TypedHeader`, `CombinableTypedHeader`,
   `TypedHeaderName`, `TypedInsertError`, `decode_combined`) integrating with
   `HeaderIndex`, `HeaderMap`, `RequestHead`, and `ResponseHead`.
-- **Outbound HTTP/1.1 head encoding (`http1_encode`, re-exported at crate root)**:
+- **Outbound HTTP/1.1 head encoding & vectored I/O (`http1_encode`, re-exported at crate root)**:
   validated HTTP/1.1 request and response head encoders targeting any
   `ByteSink` (`encode_http1_request_head`, `encode_http1_response_head`,
   `canonical_reason`, `Http1EncodeError`, plus `encode_http1_request_head_map`
-  and `encode_http1_response_head_map` under `alloc`/`std`).
+  and `encode_http1_response_head_map` under `alloc`/`std`), paired under `std`
+  with `IoSlice` vectored head+body writers (`write_vectored_head_and_body`,
+  `write_http1_request_vectored`, `write_http1_request_vectored_with`,
+  `write_http1_response_vectored`, `write_http1_response_vectored_with`,
+  `write_http1_request_map_vectored*`, `write_http1_response_map_vectored*`,
+  and `Http1WriteError`).
 - **Owned heads & hop-by-hop sanitization (`head`, `alloc`/`std`, re-exported at crate root)**:
   `RequestHead` and `ResponseHead` (implementing `PartialEq`/`Eq` with typed and
   raw header getters `typed_get`, `typed_try_get`, `typed_get_all`,

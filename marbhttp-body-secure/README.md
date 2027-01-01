@@ -9,11 +9,14 @@ features: `default = ["std"]`, `alloc`, `std`; alloc-free core when both
 `collect_multipart_bounded_with_rules`, `MultipartConstraints`, `MultipartBodyBuilder`,
 `MultipartBody`, `BoundedVecSink`, `SecureSseEventDecoder`, `SecureBodySse`, `SecureSseBody`, `SseBodyItem`, `collect_form_bounded`,
 and `SecureDecompressionConfig::decoder_for_encoding`/`body_for_encoding`;
-`std` enables `SecureBodyReader`, `SecureBodyWriter`, `CompactSecureBodyWriter`,
+`std` (which enables `marbhttp-body/std` including `deflate`, `brotli`, and
+`zstd` codecs) enables `SecureBodyReader`, `SecureBodyWriter`, `CompactSecureBodyWriter`,
 `BodyStreamReader`, `ReadBody`, `Channel`, `Sender`, `StdMonotonicClock`,
 `TimeoutReader`, `SecureMultipartReader`, `SecureMultipartField`,
-`SecureMultipartWriter`, `RandomBoundaryEncoder`, `SecureFormReader`,
-`SecureFormWriter`, `SecureSseReader`, `SecureSseWriter`, `SecureNdjsonWriter`,
+`SecureMultipartWriter` (with `IoSlice` vectored `write_body_vectored` /
+`write_body_with_prefix_vectored`), `RandomBoundaryEncoder`, `SecureFormReader`,
+`SecureFormWriter`, `SecureSseReader`, `SecureSseWriter` (with `write_event_vectored`),
+`SecureNdjsonWriter` (with vectored `write_record` / `write_records_vectored`),
 and `SecureDecompressionConfig::reader_for_encoding`/`gzip_reader`/`zlib_reader`/
 `deflate_reader`/`zstd_reader`/`br_reader`).
 
