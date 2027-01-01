@@ -553,7 +553,7 @@ fn value_control_free_and_relaxed_accumulated_simd_boundaries() {
             for pos in [0, 31, 32, 63, 64, vlen / 2, vlen - 1] {
                 if pos < vlen {
                     resp[prefix.len() + pos] = bad;
-                    assert!(validate_response_headers(&resp[..total], &hdrs, &cfg_relaxed, 1, Some(200)).is_err(), "relaxed bad=0x{bad:02x} vlen={vlen} pos={pos}");
+                    assert_eq!(validate_response_headers(&resp[..total], &hdrs, &cfg_relaxed, 1, Some(200)), Err(SecureError::MalformedHeaderValue), "relaxed bad=0x{bad:02x} vlen={vlen} pos={pos}");
                     resp[prefix.len() + pos] = b'v';
                 }
             }

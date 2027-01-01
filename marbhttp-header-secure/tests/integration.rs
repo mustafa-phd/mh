@@ -33,6 +33,8 @@ mod parity_codecs;
 mod pool;
 #[path = "cases/security_and_unwind_regressions.rs"]
 mod security_and_unwind_regressions;
+#[path = "cases/sfv_zeroize_and_api_coverage.rs"]
+mod sfv_zeroize_and_api_coverage;
 #[path = "cases/shared_primitives.rs"]
 mod shared_primitives;
 #[path = "cases/suite.rs"]

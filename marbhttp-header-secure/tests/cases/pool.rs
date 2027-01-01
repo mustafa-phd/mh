@@ -436,8 +436,8 @@ fn pool_dial_coalescing_and_bounded_max_total_mux_o1_idle_eviction() {
     assert_eq!(pool.register_mux_conn_evicting(&k1, "mux-rejected", 10, 1, 126), Err("mux-rejected"));
 
     // Release both to idle at t=130 and t=140, then verify bounded expired mux eviction
-    let _ = pool.release_mux_stream(id2, 130);
-    let _ = pool.release_mux_stream(id3, 140);
+    assert_eq!(pool.release_mux_stream(id2, 130), MuxReleaseOutcome::StillActive { active_streams: 0 });
+    assert_eq!(pool.release_mux_stream(id3, 140), MuxReleaseOutcome::StillActive { active_streams: 0 });
     assert_eq!(pool.evict_expired_mux_bounded(185, 1), alloc::vec!["mux-2"]);
     assert_eq!(pool.mux_stats().mux_connections, 1);
     assert_eq!(pool.evict_expired_mux_bounded(185, 5), alloc::vec!["mux-3"; 0]);
@@ -473,7 +473,7 @@ fn altsvc_upgrade_from_active_h2_and_rfc8336_origin_suppression() {
     assert_eq!(h3_key.alpn(), Some(b"h3".as_slice()));
 
     // If H3 fails, report_alt_svc_failure marks H3 broken and next selection reuses active H2
-    let _ = pool.report_alt_svc_failure(&origin_a, &h3_key, &mut alt_svc, 1003);
+    assert!(pool.report_alt_svc_failure(&origin_a, &h3_key, &mut alt_svc, 1003) > 1003);
     assert_eq!(pool.select_and_acquire_mux(&h2_a, &alt_svc, &[b"h3", b"h2"], 1004), Ok(AltSvcPoolDecision::OriginReused { id: h2_id, active_streams: 2, max_streams: 100 }));
 
     // Once H3 cools down and succeeds, H3 is reused directly

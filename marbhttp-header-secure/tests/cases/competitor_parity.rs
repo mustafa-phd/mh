@@ -262,8 +262,8 @@ mod alloc_tests {
 
         // Entry::and_modify + OccupiedEntry::remove_value / remove_all
         map.insert(b"X-Tag", b"v1").unwrap();
-        let _ = map.entry(b"x-tag").and_modify(|e| {
-            let _ = e.append(b"v2");
+        let _entry = map.entry(b"x-tag").and_modify(|e| {
+            e.append(b"v2").unwrap();
         });
         assert_eq!(map.get_all(b"X-Tag").collect::<Vec<_>>(), vec![b"v1".as_slice(), b"v2"]);
         let Entry::Occupied(occ) = map.entry(b"x-tag") else { panic!("expected occupied entry") };
@@ -387,7 +387,7 @@ fn macro_typed_headers_round_trip_ows_and_errors_no_std() {
     assert!(matches!(check_rt!(ProxyAuthorization, ProxyAuthorization, b"Bearer tok123", b"Bearer tok123"; err b"" => AuthError::Empty).0, Credentials::Bearer(b"tok123")));
     assert!(check_rt!(AccessControlAllowCredentials, AccessControlAllowCredentials, b" true ", b"true"; err b"false" => CorsError::InvalidCredentials).0);
     assert_eq!(check_rt!(AccessControlMaxAge, AccessControlMaxAge, b" 86400 ", b"86400"; err b"-5" => CorsError::InvalidMaxAge).0, 86_400);
-    let _ = check_rt!(AccessControlExposeHeaders, AccessControlExposeHeaders, b"X-Req-Id, X-Rate", b"X-Req-Id, X-Rate"; err b"" => CorsError::Empty);
+    assert_eq!(check_rt!(AccessControlExposeHeaders, AccessControlExposeHeaders, b"X-Req-Id, X-Rate", b"X-Req-Id, X-Rate"; err b"" => CorsError::Empty).0.iter().count(), 2);
     assert_eq!(check_rt!(AcceptRanges, AcceptRanges, b" bytes ", b"bytes"; err b"bad range" => SecureError::MalformedHeaderValue).as_bytes(), b"bytes");
     assert_eq!(
         check_rt!(Location, Location, b" /next/page?a=1 ", b"/next/page?a=1"; err b"/bad\r\npath" => SecureError::MalformedHeaderValue, b"/bad path" => SecureError::MalformedHeaderValue).as_bytes(),

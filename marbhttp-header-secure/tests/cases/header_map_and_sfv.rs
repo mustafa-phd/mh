@@ -1831,7 +1831,7 @@ mod link_header_map_parity {
         assert!(map._all_custom_names_lowercase() && !map._may_have_underscore());
 
         // 6. VacantEntry tracks uppercase custom names
-        let _ = map.entry("X-Vacant-Upper").or_insert(b"v").unwrap();
+        assert_eq!(map.entry("X-Vacant-Upper").or_insert(b"v").unwrap(), b"v");
         assert!(!map._all_custom_names_lowercase());
 
         // 7. clear() resets all outbound metadata

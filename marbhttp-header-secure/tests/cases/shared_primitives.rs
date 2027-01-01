@@ -259,7 +259,7 @@ fn header_map_with_capacity_and_seed_and_capsule_reader_helpers() {
     assert_eq!(reader.finish_or(|e| e), Ok(()));
 
     // Partial capsule triggers finish_or error
-    let _ = reader.feed_parsed(&wire[..1], |e| e, |ty, p| Ok((ty, p.to_vec())), |_| Ok(())).unwrap();
+    assert_eq!(reader.feed_parsed(&wire[..1], |e| e, |ty, p| Ok((ty, p.to_vec())), |_| Ok(())).unwrap(), 0);
     assert_eq!(reader.finish_or(|e| e), Err(CapsuleCodecError::Incomplete));
 }
 

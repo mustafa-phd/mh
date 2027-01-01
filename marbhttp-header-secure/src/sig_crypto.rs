@@ -207,6 +207,8 @@ macro_rules! def_sha2_hmac {
             }
             #[inline(always)]
             fn reset_with_iv(&mut self, iv: [$word; 8]) {
+                zeroize_slice(&mut self.state, 0);
+                zeroize_slice(&mut self.block, 0);
                 self.state = iv;
                 self.block_len = 0;
                 self.total_bytes = 0;
@@ -274,9 +276,13 @@ macro_rules! def_sha2_hmac {
                     round!(b, c, d, e, f, g, h, a, i + 7);
                     i += 8;
                 }
-                for (dst, add) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+                let mut work = [a, b, c, d, e, f, g, h];
+                for (dst, &add) in state.iter_mut().zip(&work) {
                     *dst = dst.wrapping_add(add);
                 }
+                zeroize_slice(&mut work, 0 as $word);
+                zeroize_slice(&mut wk, 0 as $word);
+                zeroize_slice(&mut w, 0 as $word);
             }
             #[doc = concat!("Feeds `data` into the ", $alg, " hasher.")]
             pub fn update(&mut self, data: &[u8]) {
@@ -302,7 +308,10 @@ macro_rules! def_sha2_hmac {
             }
             #[doc = concat!("Finalizes the ", $alg, " computation, returns the ", stringify!($dig), "-byte digest, and resets the hasher for reuse.")]
             pub fn finalize_reset(&mut self) -> [u8; $dig] {
-                Self::encode_state(&self.finalize_state_reset(Self::INIT))
+                let mut state = self.finalize_state_reset(Self::INIT);
+                let out = Self::encode_state(&state);
+                zeroize_slice(&mut state, 0 as $word);
+                out
             }
             fn digest_state_with_iv(iv: [$word; 8], data: &[u8]) -> [$word; 8] {
                 let mut state = iv;
@@ -314,12 +323,16 @@ macro_rules! def_sha2_hmac {
                 block[..block_len].copy_from_slice(rem);
                 let len_be = (data.len() as $lty).wrapping_mul(8).to_be_bytes();
                 finalize_blocks::<$blk, $pad>(&mut block, &mut block_len, &len_be, |blk| Self::compress(&mut state, blk));
+                zeroize_slice(&mut block, 0u8);
                 state
             }
             #[doc = concat!("Computes the ", $alg, " digest of `data` in one shot.")]
             #[inline]
             pub fn digest(data: &[u8]) -> [u8; $dig] {
-                Self::encode_state(&Self::digest_state_with_iv(Self::INIT, data))
+                let mut state = Self::digest_state_with_iv(Self::INIT, data);
+                let out = Self::encode_state(&state);
+                zeroize_slice(&mut state, 0 as $word);
+                out
             }
             #[inline]
             fn digest_secret(data: &[u8]) -> [u8; $dig] {
@@ -355,8 +368,8 @@ macro_rules! def_sha2_hmac {
         #[doc = $ver_doc]
         #[inline]
         pub fn $ver_fn(key: &[u8], msg: &[u8], mac: &[u8]) -> bool {
-            let expected = $hmac_fn(key, msg);
-            ct_eq(&expected, mac)
+            let expected = crate::auth::ZeroizeBuf($hmac_fn(key, msg));
+            ct_eq(&expected.0, mac)
         }
     };
 }
@@ -512,12 +525,18 @@ impl Sha384 {
     /// Finalizes the SHA-384 computation, returns the 48-byte digest, and resets the hasher for reuse.
     #[inline]
     pub fn finalize_reset(&mut self) -> [u8; 48] {
-        Self::encode_state(&self.inner.finalize_state_reset(Self::INIT))
+        let mut state = self.inner.finalize_state_reset(Self::INIT);
+        let out = Self::encode_state(&state);
+        zeroize_slice(&mut state, 0u64);
+        out
     }
     /// Computes the SHA-384 digest of `data` in one shot.
     #[inline]
     pub fn digest(data: &[u8]) -> [u8; 48] {
-        Self::encode_state(&Sha512::digest_state_with_iv(Self::INIT, data))
+        let mut state = Sha512::digest_state_with_iv(Self::INIT, data);
+        let out = Self::encode_state(&state);
+        zeroize_slice(&mut state, 0u64);
+        out
     }
 }
 
@@ -1151,8 +1170,9 @@ pub fn ed25519_sign(seed: &[u8; 32], msg: &[u8]) -> [u8; 64] {
     k_hash.update(&cap_r);
     k_hash.update(&pk);
     k_hash.update(msg);
-    let k = scalar_from_hash64(&k_hash.finalize());
-    let s = scalar_muladd(&k, &a.0, &r.0);
+    let k_digest = crate::auth::ZeroizeBuf(k_hash.finalize());
+    let k = crate::auth::ZeroizeBuf(scalar_from_hash64(&k_digest.0));
+    let s = scalar_muladd(&k.0, &a.0, &r.0);
     let mut sig = [0u8; 64];
     sig[..32].copy_from_slice(&cap_r);
     sig[32..64].copy_from_slice(&s);

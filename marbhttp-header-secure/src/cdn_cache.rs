@@ -329,7 +329,7 @@ impl CacheStatusForward {
     }
 }
 /// Zero-copy parsed RFC 9211 `Cache-Status` list entry representing one cache hop.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug)]
 pub struct CacheStatusEntry<'a> {
     /// Cache identifier (Token or String).
     pub cache: CacheIdentifier<'a>,
@@ -351,8 +351,45 @@ pub struct CacheStatusEntry<'a> {
     pub detail: Option<&'a [u8]>,
     /// `true` when `detail` should be encoded as a Structured Field Token rather than a String.
     pub detail_is_token: bool,
+    /// Per-field bitmask tracking SFV String slices that came from parsed wire input containing escapes.
+    raw_wire_fields: u8,
+}
+impl PartialEq for CacheStatusEntry<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.cache == other.cache
+            && self.hit == other.hit
+            && self.fwd == other.fwd
+            && self.fwd_status == other.fwd_status
+            && self.ttl == other.ttl
+            && self.stored == other.stored
+            && self.collapsed == other.collapsed
+            && self.key == other.key
+            && self.detail == other.detail
+            && self.detail_is_token == other.detail_is_token
+    }
+}
+impl Eq for CacheStatusEntry<'_> {}
+impl core::hash::Hash for CacheStatusEntry<'_> {
+    #[inline]
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.cache.hash(state);
+        self.hit.hash(state);
+        self.fwd.hash(state);
+        self.fwd_status.hash(state);
+        self.ttl.hash(state);
+        self.stored.hash(state);
+        self.collapsed.hash(state);
+        self.key.hash(state);
+        self.detail.hash(state);
+        self.detail_is_token.hash(state);
+    }
 }
 impl<'a> CacheStatusEntry<'a> {
+    const RAW_CACHE: u8 = 1 << 0;
+    const RAW_KEY: u8 = 1 << 1;
+    const RAW_DETAIL: u8 = 1 << 2;
+
     /// Creates a new [`CacheStatusEntry`] with a Token cache identifier and all parameters unset.
     #[inline]
     pub const fn token(name: &'a [u8]) -> Self {
@@ -366,7 +403,7 @@ impl<'a> CacheStatusEntry<'a> {
     /// Creates a new [`CacheStatusEntry`] for `cache` with all parameters unset.
     #[inline]
     pub const fn new(cache: CacheIdentifier<'a>) -> Self {
-        Self { cache, hit: false, fwd: None, fwd_status: None, ttl: None, stored: None, collapsed: None, key: None, detail: None, detail_is_token: false }
+        Self { cache, hit: false, fwd: None, fwd_status: None, ttl: None, stored: None, collapsed: None, key: None, detail: None, detail_is_token: false, raw_wire_fields: 0 }
     }
     crate::const_setters! {
         /// Sets `;hit`.
@@ -381,14 +418,20 @@ impl<'a> CacheStatusEntry<'a> {
         with_stored(stored: bool) => stored = Some(stored),
         /// Sets `;collapsed=<bool>`.
         with_collapsed(collapsed: bool) => collapsed = Some(collapsed),
-        /// Sets `;key="..."`.
-        with_key(key: &'a [u8]) => key = Some(key),
+    }
+    /// Sets `;key="..."`.
+    #[inline]
+    pub const fn with_key(mut self, key: &'a [u8]) -> Self {
+        self.key = Some(key);
+        self.raw_wire_fields &= !Self::RAW_KEY;
+        self
     }
     /// Sets `;detail="..."` as a Structured Field String.
     #[inline]
     pub const fn with_detail(mut self, detail: &'a [u8]) -> Self {
         self.detail = Some(detail);
         self.detail_is_token = false;
+        self.raw_wire_fields &= !Self::RAW_DETAIL;
         self
     }
     /// Sets `;detail=<token>` as a Structured Field Token.
@@ -396,14 +439,15 @@ impl<'a> CacheStatusEntry<'a> {
     pub const fn with_detail_token(mut self, detail: &'a [u8]) -> Self {
         self.detail = Some(detail);
         self.detail_is_token = true;
+        self.raw_wire_fields &= !Self::RAW_DETAIL;
         self
     }
     fn from_sfv_member(member: ListMember<'a>) -> Result<Self, CdnCacheError> {
         let bad = CdnCacheError::InvalidDirective;
         let item = member.as_item().ok_or(bad)?;
-        let cache = match item.bare {
-            BareItem::Token(t) => CacheIdentifier::Token(t),
-            BareItem::String(s) => CacheIdentifier::String(s),
+        let (cache, mut raw_wire_fields) = match item.bare {
+            BareItem::Token(t) => (CacheIdentifier::Token(t), 0u8),
+            BareItem::String(s) => (CacheIdentifier::String(s), if crate::_swar::find_byte_swar(s, b'\\').is_some() { Self::RAW_CACHE } else { 0 }),
             _ => return Err(bad),
         };
         let mut entry = Self::new(cache);
@@ -415,16 +459,30 @@ impl<'a> CacheStatusEntry<'a> {
                 (3, b'h') if pk == b"hit" => entry.hit = pv.as_bool().ok_or(bad)?,
                 (3, b'f') if pk == b"fwd" => entry.fwd = Some(CacheStatusForward::from_token(pv.as_token().ok_or(bad)?).ok_or(bad)?),
                 (3, b't') if pk == b"ttl" => entry.ttl = Some(pv.as_int().ok_or(bad)?),
-                (3, b'k') if pk == b"key" => entry.key = Some(pv.as_string().ok_or(bad)?),
+                (3, b'k') if pk == b"key" => {
+                    let s = pv.as_string().ok_or(bad)?;
+                    entry.key = Some(s);
+                    if crate::_swar::find_byte_swar(s, b'\\').is_some() {
+                        raw_wire_fields |= Self::RAW_KEY;
+                    } else {
+                        raw_wire_fields &= !Self::RAW_KEY;
+                    }
+                }
                 (6, b's') if pk == b"stored" => entry.stored = Some(pv.as_bool().ok_or(bad)?),
                 (6, b'd') if pk == b"detail" => match pv {
                     BareItem::String(s) => {
                         entry.detail = Some(s);
                         entry.detail_is_token = false;
+                        if crate::_swar::find_byte_swar(s, b'\\').is_some() {
+                            raw_wire_fields |= Self::RAW_DETAIL;
+                        } else {
+                            raw_wire_fields &= !Self::RAW_DETAIL;
+                        }
                     }
                     BareItem::Token(t) => {
                         entry.detail = Some(t);
                         entry.detail_is_token = true;
+                        raw_wire_fields &= !Self::RAW_DETAIL;
                     }
                     _ => return Err(bad),
                 },
@@ -436,6 +494,7 @@ impl<'a> CacheStatusEntry<'a> {
                 _ => {}
             }
         }
+        entry.raw_wire_fields = raw_wire_fields;
         Ok(entry)
     }
     fn write_body(&self, s: &mut dyn ByteSink) -> Result<(), CdnCacheError> {
@@ -447,7 +506,13 @@ impl<'a> CacheStatusEntry<'a> {
         }
         let bare = match self.cache {
             CacheIdentifier::Token(t) => BareItem::Token(t),
-            CacheIdentifier::String(s) => BareItem::String(s),
+            CacheIdentifier::String(val) => {
+                if (self.raw_wire_fields & Self::RAW_CACHE) != 0 {
+                    BareItem::RawString(val)
+                } else {
+                    BareItem::String(val)
+                }
+            }
         };
         sfv::write_bare_item(bare, s)?;
         if self.hit {
@@ -473,11 +538,18 @@ impl<'a> CacheStatusEntry<'a> {
         }
         if let Some(key) = self.key {
             s.try_extend_from_slice(b";key=")?;
-            sfv::write_bare_item(BareItem::String(key), s)?;
+            let item = if (self.raw_wire_fields & Self::RAW_KEY) != 0 { BareItem::RawString(key) } else { BareItem::String(key) };
+            sfv::write_bare_item(item, s)?;
         }
         if let Some(detail) = self.detail {
             s.try_extend_from_slice(b";detail=")?;
-            let item = if self.detail_is_token { BareItem::Token(detail) } else { BareItem::String(detail) };
+            let item = if self.detail_is_token {
+                BareItem::Token(detail)
+            } else if (self.raw_wire_fields & Self::RAW_DETAIL) != 0 {
+                BareItem::RawString(detail)
+            } else {
+                BareItem::String(detail)
+            };
             sfv::write_bare_item(item, s)?;
         }
         Ok(())

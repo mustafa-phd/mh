@@ -205,7 +205,7 @@ fn cookie_jar_expiry_fast_path_hysteresis_secure_suffix_index_and_encoders() {
     let mut tiny = [0u8; 8];
     let mut tsink = SliceSink::new(&mut tiny);
     tsink.try_extend_from_slice(b"PRE").unwrap();
-    assert!(encode_cookies(pairs, &mut tsink).is_err());
+    assert_eq!(encode_cookies(pairs, &mut tsink), Err(marbhttp_header_secure::cookie::CookieError::Overflow));
     assert_eq!(tsink.as_slice(), b"PRE");
 
     let long_host = format!("{}.example.com", "a".repeat(20));
@@ -218,8 +218,8 @@ fn cookie_jar_expiry_fast_path_hysteresis_secure_suffix_index_and_encoders() {
 fn binary_http_strict_no_underscores() {
     let strict_cfg = SecureConfig::new().with_strict_no_underscores(true);
     let mut v = OutboundHeaderValidator::new(OutboundMode::Request);
-    assert!(v.push_regular(b"x_bad", b"1", false, false, &strict_cfg).is_err());
-    assert!(v.push_regular(b"x-good", b"1", false, false, &strict_cfg).is_ok());
+    assert_eq!(v.push_regular(b"x_bad", b"1", false, false, &strict_cfg), Err(marbhttp_header_secure::binary_http::BinaryHttpError::HeaderSecurity(marbhttp_header_secure::SecureError::UnderscoreInHeaderName)));
+    assert_eq!(v.push_regular(b"x-good", b"1", false, false, &strict_cfg), Ok(()));
 }
 
 #[cfg(feature = "alloc")]
@@ -286,10 +286,10 @@ fn vectorized_csp_baggage_and_optimized_encoders_parity() {
 
     let ts_small = Tracestate::parse(b"a=1,b=2,c=3").unwrap();
     assert_eq!(ts_small.len(), 3);
-    assert!(Tracestate::parse(b"a=1,b=2,a=3").is_err());
+    assert_eq!(Tracestate::parse(b"a=1,b=2,a=3"), Err(marbhttp_header_secure::trace_context::TraceContextError::DuplicateKey));
     let ts_large = Tracestate::parse(b"k1=1,k2=2,k3=3,k4=4,k5=5,k6=6").unwrap();
     assert_eq!(ts_large.len(), 6);
-    assert!(Tracestate::parse(b"k1=1,k2=2,k3=3,k4=4,k5=5,k2=9").is_err());
+    assert_eq!(Tracestate::parse(b"k1=1,k2=2,k3=3,k4=4,k5=5,k2=9"), Err(marbhttp_header_secure::trace_context::TraceContextError::DuplicateKey));
     assert_eq!(enc_with(64, |s| ts_large.encode(s)), b"k1=1,k2=2,k3=3,k4=4,k5=5,k6=6");
 
     let origins: &[&[u8]] = &[b"https://a.example", b"https://b.example"];
@@ -408,7 +408,7 @@ fn http_sig_rfc9421_parse_encode_and_signature_base() {
     let dec_len = sig_entry.decode_bytes_into(&mut dec).unwrap();
     assert_eq!(&dec[..dec_len], raw_sig);
     assert_eq!(parse_signature(b"sig1=\"not-bytes\"").next().unwrap(), Err(HttpSigError::InvalidSignature));
-    assert!(parse_signature_input(b"sig1=42").next().unwrap().is_err());
+    assert_eq!(parse_signature_input(b"sig1=42").next().unwrap(), Err(HttpSigError::InvalidSyntax));
 }
 
 #[test]
@@ -906,7 +906,7 @@ fn header_map_lazy_known_table_and_fused_extend_regression() {
     assert_eq!(m_packed.get(b"x-lower"), Some(b"val2".as_slice()));
     let mut strict_cfg = SecureConfig::default();
     strict_cfg.strict_no_underscores = true;
-    assert!(encode_http1_request_head_map(b"GET", b"/", &m_packed, &strict_cfg, &mut Vec::new()).is_err());
+    assert_eq!(encode_http1_request_head_map(b"GET", b"/", &m_packed, &strict_cfg, &mut Vec::new()), Err(marbhttp_header_secure::Http1EncodeError::Security(marbhttp_header_secure::SecureError::UnderscoreInHeaderName)));
 
     let non_contig = b"host: example.com\r\nX-Custom_One: val1\r\nx-lower: val2\r\n";
     let non_contig_hdrs = [
