@@ -1217,6 +1217,11 @@ pub fn hpack_table_probe_load_exceeded(used: usize, slots_len: usize) -> bool
 /// matching `marbhttp-h2/src/hpack/decode.rs::HpackDecoder`.
 #[total]
 pub fn hpack_literal_indexing_mode(first: u8) -> u8
+    ensures { bit_and first 128 ≢ 0 → result ≡ 1 }
+    ensures { bit_and first 128 ≡ 0 → bit_and first 64 ≢ 0 → result ≡ 2 }
+    ensures { bit_and first 192 ≡ 0 → bit_and first 32 ≢ 0 → result ≡ 3 }
+    ensures { bit_and first 224 ≡ 0 → bit_and first 16 ≢ 0 → result ≡ 4 }
+    ensures { bit_and first 240 ≡ 0 → result ≡ 5 }
     ensures { (1 ≤ result) × (result ≤ 5) }
 {
     if (first & 128) != 0 {
@@ -1493,6 +1498,7 @@ pub fn hpack_block_wire_within_cap(wire_len: usize, max_wire: usize) -> bool
 #[total]
 pub fn hpack_tail_cache_slot(sig: usize, slots: usize) -> usize
     requires { 1 ≤ slots }
+    ensures { result ≡ sig % slots }
     ensures { result < slots }
 {
     sig % slots
@@ -1612,6 +1618,7 @@ pub fn hpack_entry_fits_table(name_len: usize, val_len: usize, max_table_size: u
 /// tracks the minimum and final dynamic table size updates queued before the next header block.
 #[total]
 pub fn hpack_encoder_update_min_cap(prev_min: usize, new_max: usize) -> usize
+    ensures { result ≡ min prev_min new_max }
     ensures { result ≤ prev_min }
     ensures { result ≤ new_max }
 {

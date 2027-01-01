@@ -525,26 +525,12 @@ pub fn chunked_terminal_frame_min_len(has_trailers: bool) -> usize
     }
 }
 
-/// Models `marbhttp-header-secure/src/trailer_allowlist.rs::MAX_CUSTOM_ALLOWLIST`
-/// custom trailer allowlist capacity admission (`count < max_custom`).
-#[total]
-pub fn trailer_allowlist_custom_admit(count: usize, max_custom: usize) -> Option<usize>
-    requires { count ≤ max_custom }
-    ensures { count ≡ max_custom → result ≡ None }
-    ensures { count < max_custom → result ≡ Some (count + 1) }
-{
-    if count >= max_custom {
-        None
-    } else {
-        Some(count + 1)
-    }
-}
-
 /// Models `marbhttp-header-secure/src/trailer_allowlist.rs::allowlist_slot_and_tag`:
 /// maps a hash into a power-of-two table slot (`hash & (slots - 1)`) strictly `< slots`.
 #[total]
 pub fn trailer_allowlist_slot_index(hash: usize, slots: usize) -> usize
     requires { 1 ≤ slots }
+    ensures { result ≡ hash % slots }
     ensures { result < slots }
 {
     hash % slots

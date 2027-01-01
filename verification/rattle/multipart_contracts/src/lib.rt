@@ -883,11 +883,13 @@ pub fn multipart_header_bytes_budget_step(
 /// matching `marbhttp-body/src/multipart.rs::inline_rule_slot_and_tag`.
 #[total]
 pub fn multipart_field_rule_slot_and_tag(h: u32) -> (usize, u8)
+    ensures { result.0 ≡ bit_and h 31 }
     ensures { result.0 < 32 }
     ensures { (16 ≤ result.1) × (result.1 ≤ 240) }
+    ensures { result.1 % 16 ≡ 0 }
 {
     let slot = (h as usize) & 31;
-    let raw_tag = ((h >> 24) as u8) & 15;
+    let raw_tag = ((h >> 24) & 15) as u8;
     let tag = if raw_tag == 0 { 1 } else { raw_tag };
     (slot, tag << 4)
 }
@@ -966,21 +968,6 @@ pub fn multipart_effective_max_boundary_len(configured_max: usize) -> usize
         configured_max
     } else {
         70
-    }
-}
-
-/// Models `marbhttp-body/src/multipart.rs::MAX_DELIM_LEN` RFC 2046 delimiter buffer bound:
-/// `\r\n--` (4 bytes) + `boundary_len` (`<= 70`) fits within `74` bytes.
-#[total]
-pub fn multipart_delim_buf_len(boundary_len: usize) -> Option<usize>
-    ensures { boundary_len ≡ 0 → result ≡ None }
-    ensures { 70 < boundary_len → result ≡ None }
-    ensures { 1 ≤ boundary_len → boundary_len ≤ 70 → result ≡ Some (boundary_len + 4) }
-{
-    if boundary_len == 0 || boundary_len > 70 {
-        None
-    } else {
-        Some(boundary_len + 4)
     }
 }
 

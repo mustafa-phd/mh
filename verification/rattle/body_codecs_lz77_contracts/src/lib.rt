@@ -160,6 +160,7 @@ pub fn brotli_window_bits_valid(wbits: u8) -> bool
 pub fn lz77_chunked_window_end(base: usize, end: usize) -> usize
     requires { base ≤ end }
     requires { end ≤ 1073741824 }
+    ensures { result ≡ min (base + 65534) end }
     ensures { base ≤ result }
     ensures { result ≤ end }
     ensures { result - base ≤ 65534 }
@@ -874,6 +875,7 @@ pub fn zstd_did_field_len(did_flag: u8) -> usize
 /// matching `marbhttp-body/src/zstd.rs::parse_frame_header_bytes`.
 #[total]
 pub fn zstd_fcs_two_byte_value(lo: u8, hi: u8) -> u64
+    ensures { result ≡ lo + hi * 256 + 256 }
     ensures { (256 ≤ result) × (result ≤ 65791) }
 {
     let raw = (lo as u64) + ((hi as u64) * 256);
@@ -886,6 +888,8 @@ pub fn zstd_fcs_two_byte_value(lo: u8, hi: u8) -> u64
 #[total]
 pub fn zstd_xxh64_stripe_fill_step(mem_len: usize, input_len: usize) -> (bool, usize, usize)
     requires { mem_len < 32 }
+    ensures { input_len < 32 - mem_len → result ≡ (false, input_len, mem_len + input_len) }
+    ensures { 32 - mem_len ≤ input_len → result ≡ (true, 32 - mem_len, 0) }
     ensures { result.2 < 32 }
     ensures { result.1 ≤ input_len }
 {
@@ -984,7 +988,7 @@ pub fn deflate_symbol_codes_valid(litlen_sym: u16, dist_sym: u8) -> bool
 pub fn gzip_trailer_isize_matches(total_out: u64, trailer_isize: u32) -> bool
     ensures { result ≡ true ↔ (total_out % 4294967296) ≡ trailer_isize }
 {
-    (total_out as u32) == trailer_isize
+    (total_out % 4_294_967_296) == (trailer_isize as u64)
 }
 
 /// Models `marbhttp-body/src/codec.rs::AllowedEncodings` bitmask membership check
@@ -993,6 +997,7 @@ pub fn gzip_trailer_isize_matches(total_out: u64, trailer_isize: u32) -> bool
 pub fn codec_allowed_encodings_contains(mask: u8, bit: u8) -> bool
     requires { bit ≤ 16 }
     ensures { bit ≡ 0 → result ≡ false }
+    ensures { result ≡ true ↔ (bit ≢ 0) × (bit_and mask bit ≢ 0) }
 {
     bit != 0 && (mask & bit) != 0
 }

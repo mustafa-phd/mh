@@ -607,6 +607,7 @@ pub fn simd_nibble_lut_indices(b: u8) -> (u8, u8)
 pub fn avx2_clamped_tail_base(pos: usize, len: usize) -> usize
     requires { 32 ≤ len }
     requires { pos ≤ len }
+    ensures { result ≡ min pos (len - 32) }
     ensures { result + 32 ≤ len }
     ensures { result ≤ pos }
     ensures { pos - result ≤ 32 }
@@ -640,6 +641,7 @@ pub fn init_buf_reserve_step(len: usize, add: usize, cap: usize) -> Option<usize
 pub fn avx512_clamped_tail_base(pos: usize, len: usize) -> usize
     requires { 64 ≤ len }
     requires { pos ≤ len }
+    ensures { result ≡ min pos (len - 64) }
     ensures { result + 64 ≤ len }
     ensures { result ≤ pos }
     ensures { pos - result ≤ 64 }
@@ -658,6 +660,7 @@ pub fn avx512_clamped_tail_base(pos: usize, len: usize) -> usize
 pub fn neon_clamped_tail_base(pos: usize, len: usize) -> usize
     requires { 16 ≤ len }
     requires { pos ≤ len }
+    ensures { result ≡ min pos (len - 16) }
     ensures { result + 16 ≤ len }
     ensures { result ≤ pos }
     ensures { pos - result ≤ 16 }

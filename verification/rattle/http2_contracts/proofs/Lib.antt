@@ -2,11 +2,12 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use suc
-from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists, with_powers
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next, has_some
 from Rattle.http2_contracts.crate.needs use apply_window_updates_batch-returns-clause-exact-goal
 from Rattle.http2_contracts.specs use apply_window_updates_spec
 from RattleGenerated.Prelude use List, None, Some, drop, length, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌>◌, ◌≡◌, ◌≤◌
+from native.Bits use bit_laws, digit_laws
 from native.List use elements, get_elem?, lengths
 
 pub window_updates_step_ok :
@@ -36,7 +37,7 @@ pub window_updates_done :
 window_updates_done xs i cur hge = grind (lengths, hge)
 
 pub ruleset default_tactic = (
-    auto, with_elements, with_lists, elements, lengths, at_bound, drop_next, has_some,
+    auto, with_elements, with_lists, with_powers, bit_laws, digit_laws, elements, lengths, at_bound, drop_next, has_some,
     window_updates_step_ok, window_updates_step_bad, window_updates_done
 )
 

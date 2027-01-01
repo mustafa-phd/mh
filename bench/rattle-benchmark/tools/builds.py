@@ -19,11 +19,43 @@ RUSTC = ["rustc", "--edition", "2024", "--crate-name", "httpbin"]
 
 def resolve_rattle_dir(cli_dir=None):
     if cli_dir:
-        return Path(cli_dir)
+        cand = Path(cli_dir)
+        if not (cand / "build/rattle").is_file() and (cand / "rattle/build/rattle").is_file():
+            return cand / "rattle"
+        return cand
     env_dir = os.environ.get("MH_RATTLE_DIR")
     if env_dir:
-        return Path(env_dir)
+        cand = Path(env_dir)
+        if not (cand / "build/rattle").is_file() and (cand / "rattle/build/rattle").is_file():
+            return cand / "rattle"
+        return cand
+    cache_base = os.environ.get("XDG_CACHE_HOME") or (
+        os.path.join(os.environ["HOME"], ".cache") if os.environ.get("HOME") else ""
+    )
+    candidates = []
+    if cache_base:
+        candidates.append(Path(cache_base) / "mh-rattle")
+    candidates.extend([REPO_ROOT.parent / "rattle", Path("/opt/rattle")])
+    for cand in candidates:
+        if (cand / "build/rattle").is_file():
+            return cand
+        if (cand / "rattle/build/rattle").is_file():
+            return cand / "rattle"
     return REPO_ROOT / "verification" / "rattle"
+
+
+def resolve_rattle_bin(rattle_dir=None, require_exists=False):
+    rdir = resolve_rattle_dir(rattle_dir)
+    binary = rdir / "build/rattle"
+    if not binary.is_file() and (rdir / "rattle/build/rattle").is_file():
+        binary = rdir / "rattle/build/rattle"
+    if require_exists and not (binary.is_file() and os.access(binary, os.X_OK)):
+        raise FileNotFoundError(
+            f"pre-built Rattle compiler binary not found or not executable at {binary}; "
+            "set --rattle-dir / MH_RATTLE_DIR to a bootstrapped Rattle checkout or run "
+            "`bash verification/rattle/setup_rattle.sh`"
+        )
+    return binary
 
 
 def native_rustflags(existing="", disable_native=False):
@@ -33,10 +65,10 @@ def native_rustflags(existing="", disable_native=False):
     return f"{base} -C target-cpu=native".strip()
 
 
-def rattle(out, main, *options, rattle_dir=None, unproved=False):
-    rdir = resolve_rattle_dir(rattle_dir)
+def rattle(out, main, *options, rattle_dir=None, unproved=False, require_exists=False):
+    binary = resolve_rattle_bin(rattle_dir, require_exists=require_exists)
     extra = ["--unproved", *options] if unproved else [*options]
-    return [str(rdir / "build/rattle"), "build", *extra, "--crate-name", "httpbin", "--output", str(out),
+    return [str(binary), "build", *extra, "--crate-name", "httpbin", "--output", str(out),
             "--library-crates", ",".join(CRATES), *[f"{c}=bazel-bin/library/{c}/{c}.rti" for c in CRATES],
             f"httpbin={main},core,std"]
 
@@ -140,6 +172,7 @@ def main():
                     sizes[f"httpbin_mh-{mode}"] = binary.stat().st_size
 
         if "rattle" in args.variants and (ROOT / "httpbin-rattle").exists() and (ROOT / "httpbin-rattle-rustc").exists():
+            resolve_rattle_bin(rattle_dir, require_exists=True)
             for name in ("httpbin-rattle", "httpbin-rattle-rustc"):
                 shutil.rmtree(work / name, ignore_errors=True)
                 shutil.copytree(ROOT / name, work / name, ignore=skip)
