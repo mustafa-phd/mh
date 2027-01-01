@@ -58,103 +58,41 @@ pub enum ZeroRttPolicy {
     /// Reject all `0-RTT` early-data requests.
     Disabled,
 }
-/// Parsed QUIC Long Header or Short Header packet header (RFC 9000 §17).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum QuicPacketHeader<'a> {
-    #[doc = "Long Header `Initial` packet (RFC 9000 §17.2.2)."]
-    Initial {
-        #[doc = "Negotiated QUIC version."]
-        version: u32,
-        #[doc = "Destination CID (`0..=20`B)."]
-        dcid: &'a [u8],
-        #[doc = "Source CID (`0..=20`B)."]
-        scid: &'a [u8],
-        #[doc = "Address validation token."]
-        token: &'a [u8],
-        #[doc = "Payload length."]
-        payload_len: u64,
-        #[doc = "Packet number length (`1..=4`)."]
-        pn_len: u8,
-    },
-    #[doc = "Long Header `0-RTT` early-data packet (RFC 9000 §17.2.3)."]
-    ZeroRtt {
-        #[doc = "Negotiated QUIC version."]
-        version: u32,
-        #[doc = "Destination CID (`0..=20`B)."]
-        dcid: &'a [u8],
-        #[doc = "Source CID (`0..=20`B)."]
-        scid: &'a [u8],
-        #[doc = "Payload length."]
-        payload_len: u64,
-        #[doc = "Packet number length (`1..=4`)."]
-        pn_len: u8,
-    },
-    #[doc = "Long Header `Handshake` packet (RFC 9000 §17.2.4)."]
-    Handshake {
-        #[doc = "Negotiated QUIC version."]
-        version: u32,
-        #[doc = "Destination CID (`0..=20`B)."]
-        dcid: &'a [u8],
-        #[doc = "Source CID (`0..=20`B)."]
-        scid: &'a [u8],
-        #[doc = "Payload length."]
-        payload_len: u64,
-        #[doc = "Packet number length (`1..=4`)."]
-        pn_len: u8,
-    },
-    #[doc = "Long Header `Retry` packet (RFC 9000 §17.2.5)."]
-    Retry {
-        #[doc = "Negotiated QUIC version."]
-        version: u32,
-        #[doc = "Destination CID (`0..=20`B)."]
-        dcid: &'a [u8],
-        #[doc = "Source CID (`0..=20`B)."]
-        scid: &'a [u8],
-        #[doc = "Opaque Retry Token."]
-        retry_token: &'a [u8],
-        #[doc = "16-byte Retry Integrity Tag."]
-        integrity_tag: [u8; RETRY_INTEGRITY_TAG_LEN],
-    },
-    #[doc = "Long Header `VersionNegotiation` packet (`version == 0`, RFC 9000 §17.2.1)."]
-    VersionNegotiation {
-        #[doc = "Destination CID."]
-        dcid: &'a [u8],
-        #[doc = "Source CID."]
-        scid: &'a [u8],
-        #[doc = "Raw big-endian 4-byte supported version list."]
-        versions: &'a [u8],
-    },
-    #[doc = "Short Header `1-RTT` protected packet (RFC 9000 §17.3.1)."]
-    ShortOneRtt {
-        #[doc = "Latency spin bit (`0x20`)."]
-        spin_bit: bool,
-        #[doc = "Key phase bit (`0x04`)."]
-        key_phase: bool,
-        #[doc = "Packet number length (`1..=4`)."]
-        pn_len: u8,
-        #[doc = "Destination CID."]
-        dcid: &'a [u8],
-    },
+define_doc_enum! {
+    /// Parsed QUIC Long Header or Short Header packet header (RFC 9000 §17).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum QuicPacketHeader<'a> {
+        "Long Header `Initial` packet (RFC 9000 §17.2.2)." => Initial {
+            "Negotiated QUIC version." => version: u32, "Destination CID (`0..=20`B)." => dcid: &'a [u8], "Source CID (`0..=20`B)." => scid: &'a [u8],
+            "Address validation token." => token: &'a [u8], "Payload length." => payload_len: u64, "Packet number length (`1..=4`)." => pn_len: u8,
+        };
+        "Long Header `0-RTT` early-data packet (RFC 9000 §17.2.3)." => ZeroRtt {
+            "Negotiated QUIC version." => version: u32, "Destination CID (`0..=20`B)." => dcid: &'a [u8], "Source CID (`0..=20`B)." => scid: &'a [u8],
+            "Payload length." => payload_len: u64, "Packet number length (`1..=4`)." => pn_len: u8,
+        };
+        "Long Header `Handshake` packet (RFC 9000 §17.2.4)." => Handshake {
+            "Negotiated QUIC version." => version: u32, "Destination CID (`0..=20`B)." => dcid: &'a [u8], "Source CID (`0..=20`B)." => scid: &'a [u8],
+            "Payload length." => payload_len: u64, "Packet number length (`1..=4`)." => pn_len: u8,
+        };
+        "Long Header `Retry` packet (RFC 9000 §17.2.5)." => Retry {
+            "Negotiated QUIC version." => version: u32, "Destination CID (`0..=20`B)." => dcid: &'a [u8], "Source CID (`0..=20`B)." => scid: &'a [u8],
+            "Opaque Retry Token." => retry_token: &'a [u8], "16-byte Retry Integrity Tag." => integrity_tag: [u8; RETRY_INTEGRITY_TAG_LEN],
+        };
+        "Long Header `VersionNegotiation` packet (`version == 0`, RFC 9000 §17.2.1)."
+            => VersionNegotiation { "Destination CID." => dcid: &'a [u8], "Source CID." => scid: &'a [u8], "Raw big-endian 4-byte supported version list." => versions: &'a [u8] };
+        "Short Header `1-RTT` protected packet (RFC 9000 §17.3.1)."
+            => ShortOneRtt { "Latency spin bit (`0x20`)." => spin_bit: bool, "Key phase bit (`0x04`)." => key_phase: bool, "Packet number length (`1..=4`)." => pn_len: u8, "Destination CID." => dcid: &'a [u8] };
+    }
 }
-/// RFC 9000 §19.19 `CONNECTION_CLOSE` frame (`0x1c` transport or `0x1d` application).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ConnectionCloseFrame<'a> {
-    #[doc = "Transport-layer `CONNECTION_CLOSE` (`0x1c`)."]
-    Transport {
-        #[doc = "QUIC transport error code."]
-        error_code: u64,
-        #[doc = "Triggering QUIC frame type (`0` if unknown)."]
-        frame_type: u64,
-        #[doc = "UTF-8 diagnostic reason phrase."]
-        reason: &'a [u8],
-    },
-    #[doc = "Application-layer `CONNECTION_CLOSE` (`0x1d`, carrying an HTTP/3 error code)."]
-    Application {
-        #[doc = "Application error code (see [`crate::error::H3ErrorCode`])."]
-        error_code: u64,
-        #[doc = "UTF-8 diagnostic reason phrase."]
-        reason: &'a [u8],
-    },
+define_doc_enum! {
+    /// RFC 9000 §19.19 `CONNECTION_CLOSE` frame (`0x1c` transport or `0x1d` application).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum ConnectionCloseFrame<'a> {
+        "Transport-layer `CONNECTION_CLOSE` (`0x1c`)."
+            => Transport { "QUIC transport error code." => error_code: u64, "Triggering QUIC frame type (`0` if unknown)." => frame_type: u64, "UTF-8 diagnostic reason phrase." => reason: &'a [u8] };
+        "Application-layer `CONNECTION_CLOSE` (`0x1d`, carrying an HTTP/3 error code)."
+            => Application { "Application error code (see [`crate::error::H3ErrorCode`])." => error_code: u64, "UTF-8 diagnostic reason phrase." => reason: &'a [u8] };
+    }
 }
 impl<'a> QuicPacketHeader<'a> {
     #[doc = "Returns the [`EncryptionLevel`] associated with this packet header, or `None` for `Retry` / `VersionNegotiation`."]
@@ -658,6 +596,22 @@ impl QuicLifecycle {
         "Processes an incoming client `Initial` packet datagram, enforcing RFC 9000 §14.1 (`>= 1200` bytes)." on_client_initial(datagram_len: usize, header: &QuicPacketHeader<'_>) -> Result<(), H3Error>
             = |s| s.on_client_initial_with_verified_token(datagram_len, header, false);
         "Accounts for `bytes` flushed in a UDP GSO batch against the RFC 9000 §8.1 anti-amplification budget." record_gso_batch_sent(bytes: usize) -> Result<(), H3Error> = |s| s.record_sent_bytes(bytes);
+        "Processes an authenticated client `Handshake` packet, validating the peer address per RFC 9000 §8.1." on_client_handshake(header: &QuicPacketHeader<'_>) -> Result<(), H3Error> = |s| {
+            s.ensure_open()?;
+            bail_if!(!matches!(header, QuicPacketHeader::Handshake { .. }) || !s.alpn_h3_negotiated || s.level != EncryptionLevel::Handshake, H3Error::InvalidEncryptionState);
+            s.address_validated = true;
+            Ok(())
+        };
+        "Confirms the TLS 1.3 handshake and transitions from [`EncryptionLevel::Handshake`] to [`EncryptionLevel::OneRtt`]." confirm_handshake() -> Result<(), H3Error> = |s| {
+            s.ensure_open()?;
+            bail_if!(!s.alpn_h3_negotiated || s.level != EncryptionLevel::Handshake, H3Error::InvalidEncryptionState);
+            (s.handshake_confirmed, s.address_validated, s.level, s.one_rtt_open) = (true, true, EncryptionLevel::OneRtt, true);
+            Ok(())
+        };
+        "Processes a `1-RTT` Short Header packet in monotonic order, returning `Ok(true)` if the key phase bit flipped." on_short_header(header: &QuicPacketHeader<'_>) -> Result<bool, H3Error> = |s| {
+            let cur_hi = s.highest_pn_by_phase[usize::from(s.key_phase)];
+            s.on_short_header_with_pn(header, if cur_hi == u64::MAX { 0 } else { cur_hi.saturating_add(1) })
+        };
     );
     #[inline(always)]
     pub(crate) const fn is_one_rtt_open(&self) -> bool {
@@ -722,22 +676,6 @@ impl QuicLifecycle {
         (self.alpn_h3_negotiated, self.level) = (true, EncryptionLevel::Handshake);
         Ok(())
     }
-    #[doc = "Processes an authenticated client `Handshake` packet, validating the peer address per RFC 9000 §8.1."]
-    #[inline]
-    pub fn on_client_handshake(&mut self, header: &QuicPacketHeader<'_>) -> Result<(), H3Error> {
-        self.ensure_open()?;
-        bail_if!(!matches!(header, QuicPacketHeader::Handshake { .. }) || !self.alpn_h3_negotiated || self.level != EncryptionLevel::Handshake, H3Error::InvalidEncryptionState);
-        self.address_validated = true;
-        Ok(())
-    }
-    #[doc = "Confirms the TLS 1.3 handshake and transitions from [`EncryptionLevel::Handshake`] to [`EncryptionLevel::OneRtt`]."]
-    #[inline]
-    pub fn confirm_handshake(&mut self) -> Result<(), H3Error> {
-        self.ensure_open()?;
-        bail_if!(!self.alpn_h3_negotiated || self.level != EncryptionLevel::Handshake, H3Error::InvalidEncryptionState);
-        (self.handshake_confirmed, self.address_validated, self.level, self.one_rtt_open) = (true, true, EncryptionLevel::OneRtt, true);
-        Ok(())
-    }
     #[doc = "Completes a pending `PATH_RESPONSE` and increments the connection migration counter."]
     #[inline]
     pub fn on_path_response_migrated(&mut self) -> Result<(), H3Error> {
@@ -789,11 +727,6 @@ impl QuicLifecycle {
             (self.key_phase, self.key_updates) = (key_phase, self.key_updates.saturating_add(1));
         }
         Ok(flipped)
-    }
-    #[doc = "Processes a `1-RTT` Short Header packet in monotonic order, returning `Ok(true)` if the key phase bit flipped."]
-    pub fn on_short_header(&mut self, header: &QuicPacketHeader<'_>) -> Result<bool, H3Error> {
-        let cur_hi = self.highest_pn_by_phase[usize::from(self.key_phase)];
-        self.on_short_header_with_pn(header, if cur_hi == u64::MAX { 0 } else { cur_hi.saturating_add(1) })
     }
 }
 const fn same_gso_epoch(batch_level: EncryptionLevel, batch_key_phase: bool, pkt_level: EncryptionLevel, pkt_key_phase: bool) -> bool {
@@ -1169,6 +1102,8 @@ pub const fn iter_coalesced_quic_packets(datagram: &[u8], short_dcid_len: usize)
 }
 #[doc = "RFC 9368 §3 `version_information` QUIC transport parameter ID (`0x11`)."]
 pub const TP_VERSION_INFORMATION: u64 = 0x11;
+#[doc = "Maximum number of 32-bit version entries accepted in RFC 9368 `version_information` or Version Negotiation packets (`64`)."]
+pub const MAX_VERSION_INFO_ENTRIES: usize = 64;
 #[doc = "Returns `true` if `version` is a QUIC GREASE version (`0x?a?a?a?a`, RFC 9000 §15)."]
 #[inline]
 pub const fn is_grease_quic_version(version: u32) -> bool {
@@ -1177,7 +1112,11 @@ pub const fn is_grease_quic_version(version: u32) -> bool {
 #[doc = "Returns `true` if `original` can be compatibly upgraded to `target` without an extra round trip (RFC 9368 §5 / RFC 9369: QUIC v1 <-> v2)."]
 #[inline]
 pub const fn is_compatible_quic_version(original: u32, target: u32) -> bool {
-    original != 0 && target != 0 && (original == target || matches!((original, target), (QUIC_VERSION_1, QUIC_VERSION_2) | (QUIC_VERSION_2, QUIC_VERSION_1)))
+    original != 0
+        && target != 0
+        && !is_grease_quic_version(original)
+        && !is_grease_quic_version(target)
+        && (original == target || matches!((original, target), (QUIC_VERSION_1, QUIC_VERSION_2) | (QUIC_VERSION_2, QUIC_VERSION_1)))
 }
 /// Zero-copy parsed RFC 9368 §3 `version_information` QUIC transport parameter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1188,32 +1127,24 @@ pub struct VersionInformation<'a> {
     pub other_versions: &'a [u8],
 }
 impl<'a> VersionInformation<'a> {
-    #[doc = "Returns the number of 32-bit version entries in [`Self::other_versions`]."]
-    #[inline]
-    pub const fn other_version_count(&self) -> usize {
-        self.other_versions.len() / 4
-    }
-    #[doc = "Iterates over all big-endian `u32` versions in [`Self::other_versions`]."]
-    #[inline]
-    pub fn other_versions_iter(&self) -> impl Iterator<Item = u32> + 'a {
-        self.other_versions.as_chunks::<4>().0.iter().copied().map(u32::from_be_bytes)
-    }
-    #[doc = "Returns `true` if `version` is listed in [`Self::other_versions`]."]
-    #[inline]
-    pub fn contains_other_version(&self, version: u32) -> bool {
-        self.other_versions_iter().any(|v| v == version)
-    }
+    quic_getters!(@const "Returns the number of 32-bit version entries in [`Self::other_versions`]." other_version_count() -> usize = |s| s.other_versions.len() / 4;);
+    quic_getters!(@fn
+        "Iterates over all big-endian `u32` versions in [`Self::other_versions`]." other_versions_iter() -> impl Iterator<Item = u32> + 'a
+            = |s| s.other_versions.as_chunks::<4>().0.iter().copied().map(u32::from_be_bytes);
+        "Returns `true` if `version` is listed in [`Self::other_versions`]." contains_other_version(version: u32) -> bool = |s| s.other_versions_iter().any(|v| v == version);
+    );
 }
 /// Decodes an RFC 9368 §3 `version_information` transport parameter in zero-copy `O(n)`.
 ///
-/// Rejects payloads shorter than 4 bytes, trailing bytes not a multiple of 4, a zero `chosen_version`, or any zero entry in `other_versions`.
+/// Rejects payloads shorter than 4 bytes, trailing bytes not a multiple of 4, more than [`MAX_VERSION_INFO_ENTRIES`] entries,
+/// a zero or GREASE `chosen_version`, or any zero entry in `other_versions`.
 pub fn decode_version_information(buf: &[u8]) -> Result<VersionInformation<'_>, H3Error> {
     let Some((&chosen_be, other_versions)) = buf.split_first_chunk::<4>() else {
         return Err(H3Error::InvalidQuicPacket);
     };
-    bail_if!(other_versions.len() % 4 != 0, H3Error::InvalidQuicPacket);
+    bail_if!(other_versions.len() % 4 != 0 || other_versions.len() / 4 > MAX_VERSION_INFO_ENTRIES, H3Error::InvalidQuicPacket);
     let chosen_version = u32::from_be_bytes(chosen_be);
-    bail_if!(chosen_version == 0, H3Error::InvalidQuicPacket);
+    bail_if!(chosen_version == 0 || is_grease_quic_version(chosen_version), H3Error::InvalidQuicPacket);
     for &c in other_versions.as_chunks::<4>().0 {
         bail_if!(u32::from_be_bytes(c) == 0, H3Error::InvalidQuicPacket);
     }
@@ -1221,7 +1152,7 @@ pub fn decode_version_information(buf: &[u8]) -> Result<VersionInformation<'_>, 
 }
 /// Transactionally encodes an RFC 9368 §3 `version_information` transport parameter into `out`.
 pub fn encode_version_information<S: ByteSink + ?Sized>(chosen_version: u32, other_versions: &[u32], out: &mut S) -> Result<usize, H3Error> {
-    bail_if!(chosen_version == 0 || other_versions.contains(&0), H3Error::InvalidQuicPacket);
+    bail_if!(chosen_version == 0 || is_grease_quic_version(chosen_version) || other_versions.len() > MAX_VERSION_INFO_ENTRIES || other_versions.contains(&0), H3Error::InvalidQuicPacket);
     crate::write_atomic(out, |out| {
         out.try_extend_from_slice(&chosen_version.to_be_bytes())?;
         for &v in other_versions {
@@ -1235,11 +1166,12 @@ pub fn encode_version_information<S: ByteSink + ?Sized>(chosen_version: u32, oth
 /// Validates `client_info.chosen_version == client_initial_version` and returns the first version in
 /// `client_info.other_versions` that is both present in `server_supported` and compatible with `client_initial_version`.
 pub fn select_compatible_version(client_initial_version: u32, client_info: &VersionInformation<'_>, server_supported: &[u32]) -> Result<u32, H3Error> {
-    bail_if!(client_initial_version == 0 || client_info.chosen_version != client_initial_version, H3Error::InvalidQuicPacket);
+    bail_if!(
+        client_initial_version == 0 || is_grease_quic_version(client_initial_version) || client_info.chosen_version != client_initial_version || client_info.other_version_count() > MAX_VERSION_INFO_ENTRIES,
+        H3Error::InvalidQuicPacket
+    );
     for offered in client_info.other_versions_iter() {
-        if !is_grease_quic_version(offered) && is_compatible_quic_version(client_initial_version, offered) && server_supported.contains(&offered) {
-            return Ok(offered);
-        }
+        ret_if!(is_compatible_quic_version(client_initial_version, offered) && server_supported.contains(&offered), Ok(offered));
     }
     Err(H3Error::InvalidQuicPacket)
 }
@@ -1248,20 +1180,27 @@ pub fn select_compatible_version(client_initial_version: u32, client_info: &Vers
 /// Verifies `server_info.chosen_version == negotiated_version`, that `negotiated_version` appears in `server_info.other_versions`,
 /// and that no higher-priority version offered by the client before `negotiated_version` was also advertised by the server (blocking downgrade attacks).
 pub fn validate_server_version_information(negotiated_version: u32, client_offered: &[u32], server_info: &VersionInformation<'_>) -> Result<(), H3Error> {
-    bail_if!(negotiated_version == 0 || server_info.chosen_version != negotiated_version || !server_info.contains_other_version(negotiated_version), H3Error::InvalidQuicPacket);
+    bail_if!(
+        negotiated_version == 0
+            || is_grease_quic_version(negotiated_version)
+            || server_info.chosen_version != negotiated_version
+            || server_info.other_version_count() > MAX_VERSION_INFO_ENTRIES
+            || client_offered.len() > MAX_VERSION_INFO_ENTRIES
+            || !server_info.contains_other_version(negotiated_version),
+        H3Error::InvalidQuicPacket
+    );
     for &preferred in client_offered {
-        if preferred == negotiated_version {
-            return Ok(());
-        }
-        if !is_grease_quic_version(preferred) && server_info.contains_other_version(preferred) {
-            return Err(H3Error::InvalidQuicPacket);
-        }
+        ret_if!(preferred == negotiated_version, Ok(()));
+        bail_if!(!is_grease_quic_version(preferred) && server_info.contains_other_version(preferred), H3Error::InvalidQuicPacket);
     }
     Err(H3Error::InvalidQuicPacket)
 }
 /// Transactionally encodes an RFC 9000 §17.2.1 / RFC 9368 §4 QUIC Version Negotiation packet into `out`.
 pub fn encode_version_negotiation_packet<S: ByteSink + ?Sized>(dcid: &[u8], scid: &[u8], supported_versions: &[u32], out: &mut S) -> Result<usize, H3Error> {
-    bail_if!(dcid.len() > u8::MAX as usize || scid.len() > u8::MAX as usize || supported_versions.is_empty() || supported_versions.contains(&0), H3Error::InvalidQuicPacket);
+    bail_if!(
+        dcid.len() > u8::MAX as usize || scid.len() > u8::MAX as usize || supported_versions.is_empty() || supported_versions.len() > MAX_VERSION_INFO_ENTRIES || supported_versions.contains(&0),
+        H3Error::InvalidQuicPacket
+    );
     crate::write_atomic(out, |out| {
         for p in [&[0xc0, 0, 0, 0, 0, dcid.len() as u8][..], dcid, &[scid.len() as u8], scid] {
             out.try_extend_from_slice(p)?;

@@ -544,14 +544,14 @@ impl TransportBidiState {
         record_finished_clean_out(sid: u64, cap: usize) -> () = |s| if cap > 0 && (sid & 0x03) == 0 { s.finished_mut().insert_monotonic(sid >> 2, cap); };
         advance_finished_below(below: &mut u64) -> () = |s| if let Some(f) = s.finished.as_deref_mut() { while *below < u64::MAX && f.remove(*below) { *below += 1; } };
         remove_out(sid: u64) -> () = |s| { s.remove_out_state(sid); if let Some(q) = s.out_queue.as_deref_mut() { q.remove(sid); } };
-    }
-    #[inline(always)]
-    fn finished_remove_sid(&mut self, sid: u64) {
-        if (sid & 0x03) == 0
-            && let Some(f) = self.finished.as_deref_mut()
-        {
-            f.remove(sid >> 2);
-        }
+        finished_remove_sid(sid: u64) -> () = |s| if (sid & 0x03) == 0 && let Some(f) = s.finished.as_deref_mut() { f.remove(sid >> 2); };
+        unlink_out_state_entry(link: IntrusiveLink<u64>) -> () = |s| { s.active_out_count = s.active_out_count.saturating_sub(1); s.active_out_order.unlink_links(link, &mut s.streams, Self::active_link_mut); };
+        remove_out_state(sid: u64) -> () = |s| { s.take_active_out_state(sid); s.finished_remove_sid(sid); };
+        detach_in_state(inc: &BidiStreamState) -> () = |s| {
+            s.in_count = s.in_count.saturating_sub(1);
+            s.unstarted_in = s.unstarted_in.saturating_sub(usize::from(inc.counted_unstarted));
+            s.in_bytes = s.in_bytes.saturating_sub(inc.buf.len());
+        };
     }
     #[inline(always)]
     pub(crate) fn get_out_state(&self, sid: u64) -> OutStreamState {
@@ -571,10 +571,6 @@ impl TransportBidiState {
         o.state.sent_body = next_sent;
         true
     }
-    fn unlink_out_state_entry(&mut self, link: IntrusiveLink<u64>) {
-        self.active_out_count = self.active_out_count.saturating_sub(1);
-        self.active_out_order.unlink_links(link, &mut self.streams, Self::active_link_mut);
-    }
     fn take_active_out_state(&mut self, sid: u64) {
         if self.active_out_count > 0
             && let Some(o) = self.streams.get_mut(sid).and_then(|e| e.out_state.take())
@@ -584,10 +580,6 @@ impl TransportBidiState {
                 self.streams.remove(sid);
             }
         }
-    }
-    pub(crate) fn remove_out_state(&mut self, sid: u64) {
-        self.take_active_out_state(sid);
-        self.finished_remove_sid(sid);
     }
     pub(crate) fn record_out_state(&mut self, sid: u64, st: OutStreamState, cap: usize) {
         if st.phase() == OUT_PHASE_FINISHED {
@@ -625,11 +617,6 @@ impl TransportBidiState {
             self.in_count += 1;
         }
     }
-    fn detach_in_state(&mut self, inc: &BidiStreamState) {
-        self.in_count = self.in_count.saturating_sub(1);
-        self.unstarted_in = self.unstarted_in.saturating_sub(usize::from(inc.counted_unstarted));
-        self.in_bytes = self.in_bytes.saturating_sub(inc.buf.len());
-    }
     pub(crate) fn remove_in(&mut self, sid: u64) -> Option<BidiStreamState> {
         ret_if!(self.in_count == 0, None);
         let prev = self.streams.get_mut(sid)?.in_state.take()?;
@@ -665,9 +652,9 @@ impl TransportBidiState {
     }
 }
 #[derive(Clone, Debug)]
-struct FastStreamSlots([(u64, RequestStreamState); FAST_STREAMS]);
+pub(crate) struct FastStreamSlots([(u64, RequestStreamState); FAST_STREAMS]);
 #[derive(Clone, Debug, Default)]
-struct SlowStreamMaps {
+pub(crate) struct SlowStreamMaps {
     streams: IntMap<RequestStreamState>,
     blocked_meta: IntMap<BlockedMetaQueue>,
     priorities: PriorityTable,
@@ -740,15 +727,10 @@ impl StreamRegistry {
         transport_opt_mut() -> Option<&mut TransportBidiState> = |s| s.transport.as_deref_mut();
         take_transport() -> Option<Box<TransportBidiState>> = |s| s.transport.take();
         restore_transport(tb: Box<TransportBidiState>) -> () = |s| s.transport = Some(tb);
-    }
-    #[inline(always)]
-    fn slow_mut(&mut self) -> &mut SlowStreamMaps {
-        let seed = self.hash_seed;
-        self.slow.get_or_insert_with(|| SlowStreamMaps::alloc_boxed(seed))
-    }
-    #[inline(always)]
-    fn fast_mut(&mut self) -> &mut FastStreamSlots {
-        self.fast.get_or_insert_with(|| crate::alloc_boxed_cold(|| FastStreamSlots([(0, EMPTY_REQ_STATE); FAST_STREAMS])))
+        slow_mut() -> &mut SlowStreamMaps = |s| { let seed = s.hash_seed; s.slow.get_or_insert_with(|| SlowStreamMaps::alloc_boxed(seed)) };
+        fast_mut() -> &mut FastStreamSlots = |s| s.fast.get_or_insert_with(|| crate::alloc_boxed_cold(|| FastStreamSlots([(0, EMPTY_REQ_STATE); FAST_STREAMS])));
+        insert_slow(id: u64, state: RequestStreamState) -> () = |s| { s.slow_mut().streams.insert(id, state); s.slow_flags |= SLOW_STREAMS; };
+        clear_request_method(id: u64) -> () = |s| if (s.slow_flags & SLOW_METHODS) != 0 { s.clear_slow_table_cold(SLOW_METHODS, id); };
     }
     #[inline(always)]
     const fn slot_idx(id: u64, seed: u64) -> usize {
@@ -779,10 +761,6 @@ impl StreamRegistry {
                 self.slow_flags &= !SLOW_DISPLACED;
             }
         }
-    }
-    fn insert_slow(&mut self, id: u64, state: RequestStreamState) {
-        self.slow_mut().streams.insert(id, state);
-        self.slow_flags |= SLOW_STREAMS;
     }
     #[inline(always)]
     pub(crate) fn get(&self, id: u64) -> Option<RequestStreamState> {
@@ -845,12 +823,6 @@ impl StreamRegistry {
         s.request_methods.record(id, method, true, is_active, cap);
         if !s.request_methods.is_empty() {
             self.slow_flags |= SLOW_METHODS;
-        }
-    }
-    #[inline(always)]
-    pub(crate) fn clear_request_method(&mut self, id: u64) {
-        if (self.slow_flags & SLOW_METHODS) != 0 {
-            self.clear_slow_table_cold(SLOW_METHODS, id);
         }
     }
     pub(crate) fn record_priority(&mut self, id: u64, prio: H3Priority, override_existing: bool, cap: usize, qpack_blocked: bool) {
