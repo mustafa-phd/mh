@@ -416,9 +416,17 @@ antt_project_axioms_re = re.compile(r'"axioms"\s*:')
 antt_hole_re = re.compile(r'(?<![A-Za-z0-9_])(\?[A-Za-z0-9_]*)(?![A-Za-z0-9_])')
 rt_clause_re = re.compile(r'\b(?:requires|ensures)(?:\s+[A-Za-z0-9_]+)?\s*\{([^}]*)\}')
 rt_bad_clause_op_re = re.compile(r'==>|==|!=|<=|>=')
+ptr_chain = r'(?:\s*\.(?:add|sub|wrapping_add|wrapping_sub|byte_add|byte_sub|offset|wrapping_offset|cast(?:_const|_mut)?(?:::<[^>]*>)?)\s*\([^)]*\))*'
 ptr_to_int_re = re.compile(
-    r'\.as_(?:mut_)?ptr\s*\(\s*\)\s*as\s+(?:usize|isize|u64|u32|u128)\b'
-    r'|\bas\s+\*(?:const|mut)\b[^;]*\bas\s+(?:usize|isize|u64|u32|u128)\b'
+    r'\.as_(?:mut_)?ptr\s*\(\s*\)' + ptr_chain + r'\s*as\s+(?:usize|isize|u64|u32|u128)\b'
+    r'|\b(?:core::)?ptr::from_(?:ref|mut)\s*\([^)]*\)' + ptr_chain + r'\s*as\s+(?:usize|isize|u64|u32|u128)\b'
+    r'|\bas\s+\*(?:const|mut)\s+[A-Za-z0-9_:<>\[\]]+\s*\)?\s*as\s+(?:usize|isize|u64|u32|u128)\b'
+    r'|\b(?:expose_provenance|expose_addr|with_exposed_provenance|with_exposed_provenance_mut|from_exposed_addr|from_exposed_addr_mut)\s*\('
+)
+fn_decl_re = re.compile(r'^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+"[^"]*"\s+)?fn\s+[A-Za-z_][A-Za-z0-9_]*')
+raw_ptr_param_re = re.compile(r'\b([A-Za-z_][A-Za-z0-9_]*)\s*:\s*\*(?:const|mut)\b')
+raw_ptr_let_re = re.compile(
+    r'\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:[A-Za-z0-9_.:]+\.as_(?:mut_)?ptr\s*\(\s*\)|(?:core::)?ptr::from_(?:ref|mut)\s*\([^)]*\))(?!\s*\.(?:addr|offset_from|sub_ptr|is_null|read|read_unaligned)\s*\()'
 )
 kani_assume_false_re = re.compile(r'\bkani::assume\s*\(\s*false\s*\)')
 kani_assert_true_re = re.compile(r'\bkani::assert\s*\(\s*true\b')
@@ -567,44 +575,74 @@ for r in roots:
         lib_src_scanned += 1
         rel = path.replace("\\", "/")
         with open(path, "r", encoding="utf-8") as fh:
-            for lineno, line in enumerate(fh, 1):
-                code = line.split("//", 1)[0]
-                if inline_cfg_test_re.search(code):
-                    inline_cfg_test_count += 1
-                    errors.append(f"inline-cfg-test: {rel}:{lineno}: {line.strip()}")
-                if ptr_to_int_re.search(code):
-                    finding = f"strict-provenance-ptr-cast: {rel}:{lineno}: {line.strip()}"
-                    ptr_cast_findings.append(finding)
-                    if strict_provenance_mode == "zero":
-                        unapproved_ptr_casts.append(finding)
-                    elif rel in audited_legacy_ptr_cast_caps:
-                        audited_legacy_ptr_cast_counts[rel] += 1
-                        audited_legacy_ptr_casts += 1
-                        if audited_legacy_ptr_cast_counts[rel] > audited_legacy_ptr_cast_caps[rel]:
-                            unapproved_ptr_casts.append(
-                                f"strict-provenance-cap-exceeded: {rel}:{lineno}: "
-                                f"found {audited_legacy_ptr_cast_counts[rel]} > cap {audited_legacy_ptr_cast_caps[rel]}: {line.strip()}"
-                            )
-                    else:
-                        unapproved_ptr_casts.append(finding)
-                if always_banned_panic_re.search(code):
+            file_lines = fh.readlines()
+        ptr_vars = set()
+        ptr_var_cast_re = None
+        for lineno, line in enumerate(file_lines, 1):
+            code = line.split("//", 1)[0]
+            if fn_decl_re.match(code):
+                ptr_vars.clear()
+                ptr_var_cast_re = None
+            new_ptrs = False
+            for pm in raw_ptr_param_re.finditer(code):
+                if pm.group(1) not in ptr_vars:
+                    ptr_vars.add(pm.group(1))
+                    new_ptrs = True
+            for lm in raw_ptr_let_re.finditer(code):
+                if lm.group(1) not in ptr_vars:
+                    ptr_vars.add(lm.group(1))
+                    new_ptrs = True
+            if ".as_ptr()" in code or ".as_mut_ptr()" in code or ".cast::<" in code:
+                tm = re.search(r'\blet\s*\(([^)]+)\)\s*=', code)
+                if tm:
+                    for ident in re.findall(r'\b([A-Za-z_][A-Za-z0-9_]*)\b', tm.group(1)):
+                        if (ident == "ptr" or ident.endswith("ptr") or ident in ("hstart", "hcur", "hend")) and ident not in ptr_vars:
+                            ptr_vars.add(ident)
+                            new_ptrs = True
+            if new_ptrs:
+                ptr_var_cast_re = re.compile(
+                    r'(?<![A-Za-z0-9_.\]])\b(?:'
+                    + "|".join(re.escape(v) for v in sorted(ptr_vars))
+                    + r')\b'
+                    + ptr_chain
+                    + r'\s*as\s+(?:usize|isize|u64|u32|u128)\b'
+                )
+            if inline_cfg_test_re.search(code):
+                inline_cfg_test_count += 1
+                errors.append(f"inline-cfg-test: {rel}:{lineno}: {line.strip()}")
+            if ptr_to_int_re.search(code) or (ptr_var_cast_re is not None and ptr_var_cast_re.search(code)):
+                finding = f"strict-provenance-ptr-cast: {rel}:{lineno}: {line.strip()}"
+                ptr_cast_findings.append(finding)
+                if strict_provenance_mode == "zero":
+                    unapproved_ptr_casts.append(finding)
+                elif rel in audited_legacy_ptr_cast_caps:
+                    audited_legacy_ptr_cast_counts[rel] += 1
+                    audited_legacy_ptr_casts += 1
+                    if audited_legacy_ptr_cast_counts[rel] > audited_legacy_ptr_cast_caps[rel]:
+                        unapproved_ptr_casts.append(
+                            f"strict-provenance-cap-exceeded: {rel}:{lineno}: "
+                            f"found {audited_legacy_ptr_cast_counts[rel]} > cap {audited_legacy_ptr_cast_caps[rel]}: {line.strip()}"
+                        )
+                else:
+                    unapproved_ptr_casts.append(finding)
+            if always_banned_panic_re.search(code):
+                panic_violation_count += 1
+                errors.append(f"banned-panic-op: {rel}:{lineno}: {line.strip()}")
+            if cold_only_panic_re.search(code):
+                if rel in hot_parser_files:
                     panic_violation_count += 1
-                    errors.append(f"banned-panic-op: {rel}:{lineno}: {line.strip()}")
-                if cold_only_panic_re.search(code):
-                    if rel in hot_parser_files:
+                    errors.append(f"hot-path-panic-op: {rel}:{lineno}: {line.strip()}")
+                elif rel not in audited_cold_panic_caps:
+                    panic_violation_count += 1
+                    errors.append(f"unaudited-panic-op: {rel}:{lineno}: {line.strip()}")
+                else:
+                    audited_cold_panic_counts[rel] += 1
+                    if audited_cold_panic_counts[rel] > audited_cold_panic_caps[rel]:
                         panic_violation_count += 1
-                        errors.append(f"hot-path-panic-op: {rel}:{lineno}: {line.strip()}")
-                    elif rel not in audited_cold_panic_caps:
-                        panic_violation_count += 1
-                        errors.append(f"unaudited-panic-op: {rel}:{lineno}: {line.strip()}")
-                    else:
-                        audited_cold_panic_counts[rel] += 1
-                        if audited_cold_panic_counts[rel] > audited_cold_panic_caps[rel]:
-                            panic_violation_count += 1
-                            errors.append(
-                                f"audited-panic-cap-exceeded: {rel}:{lineno}: "
-                                f"found {audited_cold_panic_counts[rel]} > cap {audited_cold_panic_caps[rel]}: {line.strip()}"
-                            )
+                        errors.append(
+                            f"audited-panic-cap-exceeded: {rel}:{lineno}: "
+                            f"found {audited_cold_panic_counts[rel]} > cap {audited_cold_panic_caps[rel]}: {line.strip()}"
+                        )
 
 # 4. Formal verification proof-shortcut & hole sweep across .antt, .rt, Bazel files, antt-project.json, and verification/ scripts
 bazel_names = {"BUILD", "BUILD.bazel", "MODULE.bazel"}

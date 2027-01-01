@@ -14,6 +14,26 @@ gate_require_val() {
     fi
 }
 
+gate_require_pos_int() {
+    local tag="$1"
+    local opt="$2"
+    local val="${3:-}"
+    if ! [[ "$val" =~ ^[1-9][0-9]*$ ]]; then
+        printf '[%s] ERROR: %s expects a positive integer >= 1, got: %s\n' "$tag" "$opt" "$val" >&2
+        exit 2
+    fi
+}
+
+gate_require_nonneg_float() {
+    local tag="$1"
+    local opt="$2"
+    local val="${3:-}"
+    if ! [[ "$val" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+        printf '[%s] ERROR: %s expects a non-negative finite number, got: %s\n' "$tag" "$opt" "$val" >&2
+        exit 2
+    fi
+}
+
 # Parses comma-separated benchmark binary names into the caller's `BINS` array
 # and validates every entry against the supported hot-benchmark allowlist.
 gate_parse_bins() {

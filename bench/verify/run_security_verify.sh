@@ -523,6 +523,19 @@ if mh_blocks != ext_blocks:
 PY
 }
 
+resolve_rattle_module_dir() {
+    local candidate="$1"
+    if [ -x "${candidate}/build/rattle" ] && [ -f "${candidate}/MODULE.bazel" ]; then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    if [ -x "${candidate}/rattle/build/rattle" ] && [ -f "${candidate}/rattle/MODULE.bazel" ]; then
+        printf '%s\n' "${candidate}/rattle"
+        return 0
+    fi
+    return 1
+}
+
 run_httpbin_test_suite() {
     local target_url="$1"
     local run_tests_py="bench/rattle-benchmark/tools/run_tests.py"
@@ -894,6 +907,26 @@ EOF
             echo "error: self-test failed: scripts/_compliance_common.sh silently skipped test_httpbin.py / judge.py by default" >&2
             return 1
         fi
+    fi
+
+    # Verify Stage 2 Rattle detection and non-silent failure when Rattle is present without Bazel.
+    mkdir -p "$st_tmp/mock_rattle/build" "$st_tmp/mock_rattle_nested/rattle/build"
+    printf '#!/bin/sh\nexit 0\n' > "$st_tmp/mock_rattle/build/rattle"
+    printf 'module(name = "rattle")\n' > "$st_tmp/mock_rattle/MODULE.bazel"
+    printf '#!/bin/sh\nexit 0\n' > "$st_tmp/mock_rattle_nested/rattle/build/rattle"
+    printf 'module(name = "rattle")\n' > "$st_tmp/mock_rattle_nested/rattle/MODULE.bazel"
+    chmod +x "$st_tmp/mock_rattle/build/rattle" "$st_tmp/mock_rattle_nested/rattle/build/rattle"
+    [ "$(resolve_rattle_module_dir "$st_tmp/mock_rattle")" = "$st_tmp/mock_rattle" ] || {
+        echo "error: self-test failed: resolve_rattle_module_dir failed for direct layout" >&2
+        return 1
+    }
+    [ "$(resolve_rattle_module_dir "$st_tmp/mock_rattle_nested")" = "$st_tmp/mock_rattle_nested/rattle" ] || {
+        echo "error: self-test failed: resolve_rattle_module_dir failed for nested layout" >&2
+        return 1
+    }
+    if (MH_RATTLE_DIR="$st_tmp/mock_rattle" PATH="$st_tmp/py_only_bin:/bin:/usr/bin" bash scripts/verify_guardrails.sh --verify-rattle --skip-rattle-diff --skip-offline-tests >/dev/null 2>&1); then
+        echo "error: self-test failed: Stage 2 Rattle check must fail non-zero when Rattle is present but bazel is missing" >&2
+        return 1
     fi
 
     # Verify --json stdout purity: progress logs and ASCII summary table must route to stderr, leaving pure JSON on stdout.
@@ -1605,6 +1638,23 @@ if [ -n "$ANTT_LOCAL_BIN" ] && [ -x "$ANTT_LOCAL_BIN" ]; then
 else
     echo "  [SKIP: run bash verification/antt/setup_antt.sh] AnTT not installed locally."
     record_result "Rust/Formal" "AnTT (Stage 1 proofs)" "SKIP" "install: bash verification/antt/setup_antt.sh"
+fi
+
+RATTLE_CANDIDATE="${MH_RATTLE_DIR:-${MH_RATTLE_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME}/.cache}/mh-rattle}}"
+RATTLE_LOCAL_DIR="$(resolve_rattle_module_dir "$RATTLE_CANDIDATE" 2>/dev/null || true)"
+if [ -n "$RATTLE_LOCAL_DIR" ] || [ -n "${MH_RATTLE_DIR:-}" ]; then
+    echo "  [rattle] running bash scripts/verify_guardrails.sh --verify-rattle --skip-rattle-diff --skip-offline-tests"
+    rattle_rc=0
+    MH_RATTLE_DIR="${RATTLE_LOCAL_DIR:-${MH_RATTLE_DIR}}" bash scripts/verify_guardrails.sh --verify-rattle --skip-rattle-diff --skip-offline-tests || rattle_rc=$?
+    if [ "$rattle_rc" -ne 0 ]; then
+        record_result "Rust/Formal" "Rattle (Stage 2 proofs)" "FAIL" "scripts/verify_guardrails.sh --verify-rattle failed (exit ${rattle_rc})"
+        echo "error: Stage 2 Rattle verification failed (exit $rattle_rc)" >&2
+        exit "$rattle_rc"
+    fi
+    record_result "Rust/Formal" "Rattle (Stage 2 proofs)" "PASS" "scripts/verify_guardrails.sh --verify-rattle passed (bazel build //...)"
+else
+    echo "  [SKIP: run bash verification/rattle/setup_rattle.sh] Rattle (Stage 2) not installed locally."
+    record_result "Rust/Formal" "Rattle (Stage 2 proofs)" "SKIP" "install: bash verification/rattle/setup_rattle.sh (requires bazelisk/bazel)"
 fi
 
 if [ "$SHOW_INVENTORY" -eq 1 ]; then
