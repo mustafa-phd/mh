@@ -12,6 +12,7 @@ REQUIRE_ANTT=0
 REQUIRE_RATTLE=0
 STRICT_PROVENANCE="${STRICT_PROVENANCE:-1}"
 REQUIRE_KANI="${STRICT_KANI:-0}"
+REQUIRE_AARCH64="${STRICT_AARCH64:-0}"
 EMIT_JSON=0
 REPORT_JSON_PATH=""
 
@@ -78,7 +79,7 @@ Options:
   --pre-commit             Run full pre-commit gates (guardrails + locked metadata + rustfmt +
                            clippy feature matrix + fuzz clippy; used by `.githooks/pre-commit`).
   --feature-matrix         Also run `--no-default-features`, `--no-default-features --features alloc`
-                           (HTTP/1.x + H3), `--all-features` (HTTP/1.x + H2, plus H3
+                           (HTTP/1.x + H2 + H3), `--all-features` (HTTP/1.x + H2, plus H3
                            `--features std,quinn-proto,quinn-proto-ring,quinn`) debug tests, and on x86_64 an
                            `+avx2,+bmi1,+bmi2` compile check for header crates.
   --skip-rattle-diff       Skip `cargo test -p bench --test rattle_differential`.
@@ -93,6 +94,9 @@ Options:
   --verify-rattle          Require Bazel + pre-built Rattle (`MH_RATTLE_DIR`) and fail non-zero if
                            unavailable or if `bazel build //...` fails.
   --require-formal         Implies both `--verify-antt` and `--verify-rattle`.
+  --require-aarch64        Fail non-zero if `aarch64-unknown-linux-gnu` cross-compile or NEON
+                           test execution (`qemu-aarch64` + `aarch64-linux-gnu-gcc`) is unavailable
+                           (or set STRICT_AARCH64=1).
   --json                   Emit structured machine-readable JSON compliance evidence to stdout
                            (progress messages are routed to stderr).
   --report-json <path>     Write structured machine-readable JSON compliance evidence to <path>
@@ -146,6 +150,10 @@ while [ "$#" -gt 0 ]; do
         --require-formal)
             REQUIRE_ANTT=1
             REQUIRE_RATTLE=1
+            shift
+            ;;
+        --require-aarch64)
+            REQUIRE_AARCH64=1
             shift
             ;;
         --json)
@@ -224,6 +232,132 @@ if os.path.isfile(checks_path):
             if line:
                 checks.append(json.loads(line))
 
+CHECK_COMPLIANCE = {
+    "static_guardrails": {
+        "rfcs": ["RFC 9110 §5.5", "RFC 9112 §6.3", "RFC 9113 §4.1", "RFC 9114 §4.1"],
+        "cwes": ["CWE-20", "CWE-119", "CWE-444", "CWE-755"],
+        "owasp_asvs_5": ["V2.2.1", "V4.2.1", "V15.2.3", "V15.3.1"],
+        "nist_800_53": ["SI-10", "SI-16", "SA-11"],
+        "nist_ssdf": ["PW.4", "PW.6", "PW.8"],
+    },
+    "stage1_antt": {
+        "rfcs": ["RFC 9112 §6.3", "RFC 9113 §4.1", "RFC 9114 §4.1"],
+        "cwes": ["CWE-190", "CWE-444"],
+        "owasp_asvs_5": ["V2.2.1", "V15.2.3"],
+        "nist_800_53": ["SA-11", "SI-10"],
+        "nist_ssdf": ["PW.4", "PW.8"],
+    },
+    "stage2_rattle_bazel": {
+        "rfcs": ["RFC 9112 §6.3", "RFC 9113 §4.1", "RFC 9114 §4.1"],
+        "cwes": ["CWE-190", "CWE-444", "CWE-755"],
+        "owasp_asvs_5": ["V2.2.1", "V15.2.3"],
+        "nist_800_53": ["SA-11", "SI-10"],
+        "nist_ssdf": ["PW.4", "PW.8"],
+    },
+    "rattle_differential": {
+        "rfcs": ["RFC 9110 §5.5", "RFC 9112 §6.3", "RFC 9113 §4.1", "RFC 9114 §4.1"],
+        "cwes": ["CWE-20", "CWE-190", "CWE-444"],
+        "owasp_asvs_5": ["V2.2.1", "V4.2.1", "V15.3.1"],
+        "nist_800_53": ["SA-11", "SI-10"],
+        "nist_ssdf": ["PW.8"],
+    },
+    "kani_formal": {
+        "rfcs": ["RFC 9000 §16", "RFC 9112 §6.3", "RFC 9113 §6.5"],
+        "cwes": ["CWE-119", "CWE-190", "CWE-755"],
+        "owasp_asvs_5": ["V15.2.3", "V15.3.1"],
+        "nist_800_53": ["SA-11", "SI-16"],
+        "nist_ssdf": ["PW.4", "PW.8"],
+    },
+    "kani_offline_smoke": {
+        "rfcs": ["RFC 9000 §16", "RFC 9112 §6.3"],
+        "cwes": ["CWE-190", "CWE-755"],
+        "owasp_asvs_5": ["V15.3.1"],
+        "nist_800_53": ["SA-11"],
+        "nist_ssdf": ["PW.8"],
+    },
+    "perf_pgo_gate_self_tests": {
+        "rfcs": ["RFC 9110 §5.5", "RFC 9112 §6.3"],
+        "cwes": ["CWE-400", "CWE-444"],
+        "owasp_asvs_5": ["V4.2.1", "V15.3.1"],
+        "nist_800_53": ["SC-5", "SI-10"],
+        "nist_ssdf": ["PW.6", "PW.8"],
+    },
+    "rfc_conformance_offline_tests": {
+        "rfcs": ["RFC 9110 §5.5", "RFC 9111 §4.2", "RFC 9112 §6.3", "RFC 9113 §8.2", "RFC 9114 §4.2", "RFC 9204 §4.5", "RFC 9651 §3.3"],
+        "cwes": ["CWE-20", "CWE-113", "CWE-444"],
+        "owasp_asvs_5": ["V2.2.1", "V4.2.1", "V14.2.2"],
+        "nist_800_53": ["SI-10", "CA-2"],
+        "nist_ssdf": ["PW.8"],
+    },
+    "rattle_tools_unittest": {
+        "rfcs": ["RFC 9110 §5.5", "RFC 9112 §6.3"],
+        "cwes": ["CWE-20"],
+        "owasp_asvs_5": ["V2.2.1"],
+        "nist_800_53": ["SA-11"],
+        "nist_ssdf": ["PW.8"],
+    },
+    "aarch64_cross_compile": {
+        "rfcs": ["RFC 9112 §3"],
+        "cwes": ["CWE-119", "CWE-755"],
+        "owasp_asvs_5": ["V15.2.3"],
+        "nist_800_53": ["SI-16", "SA-11"],
+        "nist_ssdf": ["PW.6", "PW.8"],
+    },
+    "aarch64_neon_tests": {
+        "rfcs": ["RFC 9112 §3"],
+        "cwes": ["CWE-119", "CWE-755"],
+        "owasp_asvs_5": ["V15.2.3", "V15.3.1"],
+        "nist_800_53": ["SI-16", "SA-11"],
+        "nist_ssdf": ["PW.8"],
+    },
+    "pre_commit_gates": {
+        "rfcs": ["RFC 9110 §5.5", "RFC 9112 §6.3", "RFC 9113 §4.1", "RFC 9114 §4.1"],
+        "cwes": ["CWE-20", "CWE-119", "CWE-444"],
+        "owasp_asvs_5": ["V2.2.1", "V15.2.3", "V15.3.1"],
+        "nist_800_53": ["SA-11", "SI-10"],
+        "nist_ssdf": ["PW.6", "PW.8"],
+    },
+    "feature_matrix": {
+        "rfcs": ["RFC 9110 §5.5", "RFC 9112 §6.3", "RFC 9113 §4.1", "RFC 9114 §4.1"],
+        "cwes": ["CWE-119", "CWE-755"],
+        "owasp_asvs_5": ["V15.2.3", "V15.3.1"],
+        "nist_800_53": ["SA-11", "SI-16"],
+        "nist_ssdf": ["PW.8"],
+    },
+}
+DEFAULT_COMP = {
+    "rfcs": ["RFC 9110"],
+    "cwes": ["CWE-20"],
+    "owasp_asvs_5": ["V2.2.1"],
+    "nist_800_53": ["SI-10"],
+    "nist_ssdf": ["PW.8"],
+}
+COMP_FIELDS = ("rfcs", "cwes", "owasp_asvs_5", "nist_800_53", "nist_ssdf")
+
+def empty_bucket():
+    return {k: [] for k in COMP_FIELDS}
+
+by_status = {
+    "verified": empty_bucket(),
+    "skipped": empty_bucket(),
+    "failed": empty_bucket(),
+}
+check_totals = {"verified": 0, "skipped": 0, "failed": 0}
+for chk in checks:
+    st = chk.get("status", "skip")
+    cstatus = "verified" if st == "pass" else ("failed" if st == "fail" else "skipped")
+    chk["compliance_status"] = cstatus
+    comp = CHECK_COMPLIANCE.get(chk.get("name", ""), DEFAULT_COMP)
+    chk["compliance"] = comp
+    check_totals[cstatus] += 1
+    for k in COMP_FIELDS:
+        for item in comp[k]:
+            if item not in by_status[cstatus][k]:
+                by_status[cstatus][k].append(item)
+
+compliance_summary = {k: list(by_status["verified"][k]) for k in COMP_FIELDS}
+compliance_summary["by_status"] = by_status
+
 report = {
     "schema_version": 1,
     "tool": "scripts/verify_guardrails.sh",
@@ -231,6 +365,15 @@ report = {
     "git_commit": git_commit,
     "status": overall_status,
     "strict_provenance": strict_prov,
+    "compliance_metadata": {
+        "framework_versions": {
+            "owasp_asvs": "5.0",
+            "nist_sp_800_53": "Rev. 5",
+            "nist_ssdf": "SP 800-218 v1.1",
+        },
+        "check_totals": check_totals,
+    },
+    "compliance_summary": compliance_summary,
     "counters": static_data.get("counters", {}),
     "rattle_domain_coverage": static_data.get("rattle_domain_coverage", {}),
     "checks": checks,
@@ -273,9 +416,17 @@ antt_project_axioms_re = re.compile(r'"axioms"\s*:')
 antt_hole_re = re.compile(r'(?<![A-Za-z0-9_])(\?[A-Za-z0-9_]*)(?![A-Za-z0-9_])')
 rt_clause_re = re.compile(r'\b(?:requires|ensures)(?:\s+[A-Za-z0-9_]+)?\s*\{([^}]*)\}')
 rt_bad_clause_op_re = re.compile(r'==>|==|!=|<=|>=')
+ptr_chain = r'(?:\s*\.(?:add|sub|wrapping_add|wrapping_sub|byte_add|byte_sub|offset|wrapping_offset|cast(?:_const|_mut)?(?:::<[^>]*>)?)\s*\([^)]*\))*'
 ptr_to_int_re = re.compile(
-    r'\.as_(?:mut_)?ptr\s*\(\s*\)\s*as\s+(?:usize|isize|u64|u32|u128)\b'
-    r'|\bas\s+\*(?:const|mut)\b[^;]*\bas\s+(?:usize|isize|u64|u32|u128)\b'
+    r'\.as_(?:mut_)?ptr\s*\(\s*\)' + ptr_chain + r'\s*as\s+(?:usize|isize|u64|u32|u128)\b'
+    r'|\b(?:core::)?ptr::from_(?:ref|mut)\s*\([^)]*\)' + ptr_chain + r'\s*as\s+(?:usize|isize|u64|u32|u128)\b'
+    r'|\bas\s+\*(?:const|mut)\s+[A-Za-z0-9_:<>\[\]]+\s*\)?\s*as\s+(?:usize|isize|u64|u32|u128)\b'
+    r'|\b(?:expose_provenance|expose_addr|with_exposed_provenance|with_exposed_provenance_mut|from_exposed_addr|from_exposed_addr_mut)\s*\('
+)
+fn_decl_re = re.compile(r'^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+"[^"]*"\s+)?fn\s+[A-Za-z_][A-Za-z0-9_]*')
+raw_ptr_param_re = re.compile(r'\b([A-Za-z_][A-Za-z0-9_]*)\s*:\s*\*(?:const|mut)\b')
+raw_ptr_let_re = re.compile(
+    r'\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:[A-Za-z0-9_.:]+\.as_(?:mut_)?ptr\s*\(\s*\)|(?:core::)?ptr::from_(?:ref|mut)\s*\([^)]*\))(?!\s*\.(?:addr|offset_from|sub_ptr|is_null|read|read_unaligned)\s*\()'
 )
 kani_assume_false_re = re.compile(r'\bkani::assume\s*\(\s*false\s*\)')
 kani_assert_true_re = re.compile(r'\bkani::assert\s*\(\s*true\b')
@@ -424,44 +575,74 @@ for r in roots:
         lib_src_scanned += 1
         rel = path.replace("\\", "/")
         with open(path, "r", encoding="utf-8") as fh:
-            for lineno, line in enumerate(fh, 1):
-                code = line.split("//", 1)[0]
-                if inline_cfg_test_re.search(code):
-                    inline_cfg_test_count += 1
-                    errors.append(f"inline-cfg-test: {rel}:{lineno}: {line.strip()}")
-                if ptr_to_int_re.search(code):
-                    finding = f"strict-provenance-ptr-cast: {rel}:{lineno}: {line.strip()}"
-                    ptr_cast_findings.append(finding)
-                    if strict_provenance_mode == "zero":
-                        unapproved_ptr_casts.append(finding)
-                    elif rel in audited_legacy_ptr_cast_caps:
-                        audited_legacy_ptr_cast_counts[rel] += 1
-                        audited_legacy_ptr_casts += 1
-                        if audited_legacy_ptr_cast_counts[rel] > audited_legacy_ptr_cast_caps[rel]:
-                            unapproved_ptr_casts.append(
-                                f"strict-provenance-cap-exceeded: {rel}:{lineno}: "
-                                f"found {audited_legacy_ptr_cast_counts[rel]} > cap {audited_legacy_ptr_cast_caps[rel]}: {line.strip()}"
-                            )
-                    else:
-                        unapproved_ptr_casts.append(finding)
-                if always_banned_panic_re.search(code):
+            file_lines = fh.readlines()
+        ptr_vars = set()
+        ptr_var_cast_re = None
+        for lineno, line in enumerate(file_lines, 1):
+            code = line.split("//", 1)[0]
+            if fn_decl_re.match(code):
+                ptr_vars.clear()
+                ptr_var_cast_re = None
+            new_ptrs = False
+            for pm in raw_ptr_param_re.finditer(code):
+                if pm.group(1) not in ptr_vars:
+                    ptr_vars.add(pm.group(1))
+                    new_ptrs = True
+            for lm in raw_ptr_let_re.finditer(code):
+                if lm.group(1) not in ptr_vars:
+                    ptr_vars.add(lm.group(1))
+                    new_ptrs = True
+            if ".as_ptr()" in code or ".as_mut_ptr()" in code or ".cast::<" in code:
+                tm = re.search(r'\blet\s*\(([^)]+)\)\s*=', code)
+                if tm:
+                    for ident in re.findall(r'\b([A-Za-z_][A-Za-z0-9_]*)\b', tm.group(1)):
+                        if (ident == "ptr" or ident.endswith("ptr") or ident in ("hstart", "hcur", "hend")) and ident not in ptr_vars:
+                            ptr_vars.add(ident)
+                            new_ptrs = True
+            if new_ptrs:
+                ptr_var_cast_re = re.compile(
+                    r'(?<![A-Za-z0-9_.\]])\b(?:'
+                    + "|".join(re.escape(v) for v in sorted(ptr_vars))
+                    + r')\b'
+                    + ptr_chain
+                    + r'\s*as\s+(?:usize|isize|u64|u32|u128)\b'
+                )
+            if inline_cfg_test_re.search(code):
+                inline_cfg_test_count += 1
+                errors.append(f"inline-cfg-test: {rel}:{lineno}: {line.strip()}")
+            if ptr_to_int_re.search(code) or (ptr_var_cast_re is not None and ptr_var_cast_re.search(code)):
+                finding = f"strict-provenance-ptr-cast: {rel}:{lineno}: {line.strip()}"
+                ptr_cast_findings.append(finding)
+                if strict_provenance_mode == "zero":
+                    unapproved_ptr_casts.append(finding)
+                elif rel in audited_legacy_ptr_cast_caps:
+                    audited_legacy_ptr_cast_counts[rel] += 1
+                    audited_legacy_ptr_casts += 1
+                    if audited_legacy_ptr_cast_counts[rel] > audited_legacy_ptr_cast_caps[rel]:
+                        unapproved_ptr_casts.append(
+                            f"strict-provenance-cap-exceeded: {rel}:{lineno}: "
+                            f"found {audited_legacy_ptr_cast_counts[rel]} > cap {audited_legacy_ptr_cast_caps[rel]}: {line.strip()}"
+                        )
+                else:
+                    unapproved_ptr_casts.append(finding)
+            if always_banned_panic_re.search(code):
+                panic_violation_count += 1
+                errors.append(f"banned-panic-op: {rel}:{lineno}: {line.strip()}")
+            if cold_only_panic_re.search(code):
+                if rel in hot_parser_files:
                     panic_violation_count += 1
-                    errors.append(f"banned-panic-op: {rel}:{lineno}: {line.strip()}")
-                if cold_only_panic_re.search(code):
-                    if rel in hot_parser_files:
+                    errors.append(f"hot-path-panic-op: {rel}:{lineno}: {line.strip()}")
+                elif rel not in audited_cold_panic_caps:
+                    panic_violation_count += 1
+                    errors.append(f"unaudited-panic-op: {rel}:{lineno}: {line.strip()}")
+                else:
+                    audited_cold_panic_counts[rel] += 1
+                    if audited_cold_panic_counts[rel] > audited_cold_panic_caps[rel]:
                         panic_violation_count += 1
-                        errors.append(f"hot-path-panic-op: {rel}:{lineno}: {line.strip()}")
-                    elif rel not in audited_cold_panic_caps:
-                        panic_violation_count += 1
-                        errors.append(f"unaudited-panic-op: {rel}:{lineno}: {line.strip()}")
-                    else:
-                        audited_cold_panic_counts[rel] += 1
-                        if audited_cold_panic_counts[rel] > audited_cold_panic_caps[rel]:
-                            panic_violation_count += 1
-                            errors.append(
-                                f"audited-panic-cap-exceeded: {rel}:{lineno}: "
-                                f"found {audited_cold_panic_counts[rel]} > cap {audited_cold_panic_caps[rel]}: {line.strip()}"
-                            )
+                        errors.append(
+                            f"audited-panic-cap-exceeded: {rel}:{lineno}: "
+                            f"found {audited_cold_panic_counts[rel]} > cap {audited_cold_panic_caps[rel]}: {line.strip()}"
+                        )
 
 # 4. Formal verification proof-shortcut & hole sweep across .antt, .rt, Bazel files, antt-project.json, and verification/ scripts
 bazel_names = {"BUILD", "BUILD.bazel", "MODULE.bazel"}
@@ -646,6 +827,7 @@ for kani_file, parent_mod_file, uses_macro in kani_targets:
 # `cargo test -p <crate> --test <target>` integration targets exist.
 standards_docs_checked = 0
 standards_refs_verified = 0
+standards_symbols_verified = 0
 standards_test_targets_verified = 0
 standards_dir = "ref/standards"
 if os.path.isdir(standards_dir):
@@ -659,7 +841,7 @@ if os.path.isdir(standards_dir):
         if not os.path.isfile(req_doc) or os.path.getsize(req_doc) == 0:
             errors.append(f"standards-doc-missing: required doc missing or empty: {req_doc}")
     standards_ref_re = re.compile(
-        r'`((?:marbhttp-[a-z0-9-]+/(?:src|tests|fuzz)|bench|scripts|verification|ref)/[A-Za-z0-9_./-]+\.(?:rs|sh|py|c|rt|antt|md|toml|json))(?:::[A-Za-z0-9_:{} ,]+)?`'
+        r'`((?:marbhttp-[a-z0-9-]+/(?:src|tests|fuzz)|bench|scripts|verification|ref)/[A-Za-z0-9_./-]+\.(?:rs|sh|py|c|rt|antt|md|toml|json))(?:::([A-Za-z0-9_:{} ,]+))?`'
     )
     standards_brace_re = re.compile(
         r'`((?:marbhttp-[a-z0-9-]+/(?:src|tests|fuzz)|bench|scripts|verification|ref)/[^`\s]*\{[^`]+\}[^`\s]*)`'
@@ -674,6 +856,26 @@ if os.path.isdir(standards_dir):
     def is_test_path(p):
         return "/tests/" in p or p.endswith("/tests/") or "/fuzz/" in p
 
+    def verify_standards_rust_symbols(doc_path, rs_path, sym_spec):
+        global standards_symbols_verified
+        if not (rs_path.endswith(".rs") and os.path.isfile(rs_path) and sym_spec):
+            return
+        spec = sym_spec.strip()
+        if spec.startswith("{") and spec.endswith("}"):
+            sym_list = [s.strip() for s in spec[1:-1].split(",") if s.strip()]
+        else:
+            sym_list = [spec]
+        for sym in sym_list:
+            leaf = sym.split("::")[-1].strip()
+            if not leaf or not re.match(r'^[A-Za-z_][A-Za-z0-9_]*$', leaf):
+                continue
+            standards_symbols_verified += 1
+            if not rust_file_has_symbol(rs_path, leaf):
+                errors.append(
+                    f"standards-doc-stale-rust-symbol: {doc_path} cites `{rs_path}::{sym}` "
+                    f"(leaf `{leaf}`) not found in `{rs_path}`"
+                )
+
     for fname in sorted(os.listdir(standards_dir)):
         if not fname.endswith(".md"):
             continue
@@ -682,12 +884,14 @@ if os.path.isdir(standards_dir):
         with open(doc_path, "r", encoding="utf-8") as fh:
             doc_text = fh.read()
         for m in standards_ref_re.finditer(doc_text):
-            ref_path = m.group(1)
+            ref_path, sym_spec = m.group(1), m.group(2)
             standards_refs_verified += 1
             if is_test_path(ref_path):
                 standards_test_targets_verified += 1
             if not os.path.exists(ref_path):
                 errors.append(f"standards-doc-dead-ref: {doc_path} references missing path `{ref_path}`")
+            elif sym_spec:
+                verify_standards_rust_symbols(doc_path, ref_path, sym_spec)
         for m in standards_brace_re.finditer(doc_text):
             raw_ref = m.group(1)
             bm = re.match(r'^([^{]*)\{([^}]+)\}(.*)$', raw_ref)
@@ -701,6 +905,8 @@ if os.path.isdir(standards_dir):
                     standards_test_targets_verified += 1
                 if not os.path.exists(file_part):
                     errors.append(f"standards-doc-dead-ref: {doc_path} references missing path `{file_part}`")
+                else:
+                    verify_standards_rust_symbols(doc_path, file_part, "{" + mid + "}")
                 continue
             for item in (part.strip() for part in mid.split(",")):
                 if not item:
@@ -735,6 +941,40 @@ if os.path.isdir(standards_dir):
                         f"standards-doc-dead-test-target: {doc_path} cites `-p {pkg} --test {target_name}` "
                         f"but neither `{target_rs}` nor `{target_main}` exists"
                     )
+
+# 8b. Official corpora synchronization check (fetch_official_corpora.sh vs rfc_conformance.rs)
+corpora_synced_count = 0
+fetch_script_path = "bench/verify/fetch_official_corpora.sh"
+rfc_conf_path = "bench/src/bin/rfc_conformance.rs"
+if os.path.isfile(fetch_script_path) and os.path.isfile(rfc_conf_path):
+    with open(fetch_script_path, "r", encoding="utf-8") as fh:
+        fetch_text = fh.read()
+    with open(rfc_conf_path, "r", encoding="utf-8") as fh:
+        rfc_text = fh.read()
+    fetched_raw = re.findall(r'^\s*fetch_(?:git_repo|file)\s+"([^"]+)"', fetch_text, re.MULTILINE)
+    fetched_suites = set()
+    for name in fetched_raw:
+        if name == "wpt-urltestdata":
+            fetched_suites.add("wpt-url")
+        elif name == "wpt-cookies-cors":
+            fetched_suites.add("wpt-cookies")
+            fetched_suites.add("wpt-cors")
+        else:
+            fetched_suites.add(name)
+    m_official = re.search(r'fn\s+run_official_corpora\b.*?\n    \}', rfc_text, re.DOTALL)
+    consumed_suites = set()
+    if m_official:
+        consumed_suites = set(re.findall(r'\("([a-z0-9-]+)",\s*(?:dir\.join|wpt_)', m_official.group(0)))
+    if not fetched_suites or not consumed_suites:
+        errors.append("corpora-sync-parse-error: unable to extract corpora lists from fetch_official_corpora.sh or rfc_conformance.rs")
+    else:
+        only_fetched = sorted(fetched_suites - consumed_suites)
+        only_consumed = sorted(consumed_suites - fetched_suites)
+        if only_fetched:
+            errors.append(f"corpora-sync-drift: fetched in fetch_official_corpora.sh but unused in rfc_conformance.rs: {only_fetched}")
+        if only_consumed:
+            errors.append(f"corpora-sync-drift: expected in rfc_conformance.rs but missing from fetch_official_corpora.sh: {only_consumed}")
+        corpora_synced_count = len(fetched_suites & consumed_suites)
 
 # 9. aarch64 cfg(target_arch = "aarch64") syntax & safety invariant sweep across marbhttp-header/src/
 aarch64_cfg_blocks_checked = 0
@@ -982,7 +1222,9 @@ static_payload = {
         "kani_harnesses_audited": kani_harnesses_audited,
         "standards_docs_checked": standards_docs_checked,
         "standards_refs_verified": standards_refs_verified,
+        "standards_symbols_verified": standards_symbols_verified,
         "standards_test_targets_verified": standards_test_targets_verified,
+        "corpora_synced_count": corpora_synced_count,
         "aarch64_cfg_blocks_checked": aarch64_cfg_blocks_checked,
         "aarch64_neon_fns_checked": aarch64_neon_fns_checked,
         "forbidden_attributes": forbidden_attr_count,
@@ -1018,7 +1260,8 @@ out_stream.write(
     f"{verification_files_scanned} verification files scanned ({rattle_crates_checked} Rattle crates wired, "
     f"{rattle_total_kernels} kernels / {rattle_total_slice_loop} slice+loop / {rattle_total_fn_loc} fn LOC across {len(rattle_domain_coverage)} domains, "
     f"{citations_checked} Rust symbol citations verified), {kani_harnesses_audited} Kani harnesses audited, "
-    f"{standards_docs_checked} standards docs checked ({standards_refs_verified} path refs, {standards_test_targets_verified} test targets verified), "
+    f"{standards_docs_checked} standards docs checked ({standards_refs_verified} path refs, {standards_symbols_verified} Rust symbols, {standards_test_targets_verified} test targets verified), "
+    f"{corpora_synced_count} official corpora synchronized, "
     f"{aarch64_cfg_blocks_checked} aarch64 cfg blocks & {aarch64_neon_fns_checked} NEON fns verified; "
     f"0 forbidden attributes, 0 inline #[cfg(test)], 0 hot-path/unaudited panic ops, "
     f"0 proof shortcuts/holes, 0 invalid Rattle contracts, "
@@ -1181,13 +1424,16 @@ if [ "$RUN_OFFLINE_TESTS" -eq 1 ]; then
 
     log_msg "[guardrails] Running offline shell syntax & perf/PGO gate self-tests..."
     run_cmd_logged sh -n .githooks/pre-commit .githooks/pre-push scripts/_compliance_common.sh
-    for d in scripts bench/competitors_ext bench/verify verification/antt verification/rattle; do
+    for d in scripts bench/competitors_ext bench/verify bench/rattle-benchmark/tools verification/antt verification/rattle; do
         if [ -d "$d" ]; then
             for s in "$d"/*.sh; do
                 [ -f "$s" ] && run_cmd_logged bash -n "$s"
             done
         fi
     done
+    if [ -f bench/rattle-benchmark/tools/proofs.sh ]; then
+        run_cmd_logged bash -n bench/rattle-benchmark/tools/proofs.sh
+    fi
     run_cmd_logged bash scripts/perf_stat_gate.sh --self-test
     run_cmd_logged bash scripts/pgo_bolt_gate.sh --self-test
     run_cmd_logged bash bench/verify/run_security_verify.sh --self-test
@@ -1217,16 +1463,71 @@ else
     record_check "offline_self_tests" "skip" "skipped via --skip-offline-tests"
 fi
 
-# 6f. aarch64-unknown-linux-gnu cross-compile check for marbhttp-header
-if command -v rustup >/dev/null 2>&1 && rustup target list --installed 2>/dev/null | grep -qx 'aarch64-unknown-linux-gnu'; then
-    log_msg "[guardrails] Running aarch64-unknown-linux-gnu cross-compile check (cargo check -p marbhttp-header --lib --target aarch64-unknown-linux-gnu)..."
-    RUSTFLAGS="-D warnings" run_cmd_logged cargo check -p marbhttp-header --lib --target aarch64-unknown-linux-gnu \
-        --target-dir "${CARGO_TARGET_DIR:-target}/guardrails-aarch64"
-    log_msg "[guardrails] OK: aarch64-unknown-linux-gnu cross-compile check passed for marbhttp-header."
-    record_check "aarch64_cross_compile" "pass" "cargo check -p marbhttp-header --lib --target aarch64-unknown-linux-gnu passed"
+# 6f. aarch64 cross-compile & NEON test execution visibility (native on aarch64, or cross + qemu-aarch64)
+HOST_ARCH="$(uname -m)"
+if [ "$HOST_ARCH" = "aarch64" ] || [ "$HOST_ARCH" = "arm64" ]; then
+    log_msg "[guardrails] Running native aarch64 NEON compile & test check for marbhttp-header..."
+    RUSTFLAGS="-D warnings" run_cmd_logged cargo check -p marbhttp-header --lib
+    record_check "aarch64_cross_compile" "pass" "native aarch64 cargo check -p marbhttp-header --lib passed"
+    RUSTFLAGS="-D warnings" run_cmd_logged cargo test --release -p marbhttp-header --tests
+    log_msg "[guardrails] OK: native aarch64 NEON tests passed for marbhttp-header."
+    record_check "aarch64_neon_tests" "pass" "native aarch64 NEON cargo test --release -p marbhttp-header --tests passed"
 else
-    log_msg "[guardrails] INFO: aarch64-unknown-linux-gnu target not installed locally (skipping cross-compile check; install with: rustup target add aarch64-unknown-linux-gnu)"
-    record_check "aarch64_cross_compile" "skip" "aarch64-unknown-linux-gnu target not installed locally (install with: rustup target add aarch64-unknown-linux-gnu)"
+    HAS_AARCH64_TARGET=0
+    if command -v rustup >/dev/null 2>&1 && rustup target list --installed 2>/dev/null | grep -qx 'aarch64-unknown-linux-gnu'; then
+        HAS_AARCH64_TARGET=1
+    fi
+    if [ "$HAS_AARCH64_TARGET" -eq 1 ]; then
+        log_msg "[guardrails] Running aarch64-unknown-linux-gnu cross-compile check (cargo check -p marbhttp-header --lib --target aarch64-unknown-linux-gnu)..."
+        RUSTFLAGS="-D warnings" run_cmd_logged cargo check -p marbhttp-header --lib --target aarch64-unknown-linux-gnu \
+            --target-dir "${CARGO_TARGET_DIR:-target}/guardrails-aarch64"
+        log_msg "[guardrails] OK: aarch64-unknown-linux-gnu cross-compile check passed for marbhttp-header."
+        record_check "aarch64_cross_compile" "pass" "cargo check -p marbhttp-header --lib --target aarch64-unknown-linux-gnu passed"
+    else
+        diag_cc="aarch64-unknown-linux-gnu target not installed locally (install: rustup target add aarch64-unknown-linux-gnu)"
+        if [ "$REQUIRE_AARCH64" -eq 1 ]; then
+            printf '[guardrails] ERROR: --require-aarch64: %s\n' "$diag_cc" >&2
+            record_check "aarch64_cross_compile" "fail" "$diag_cc"
+            exit 1
+        fi
+        log_msg "[guardrails] SKIP: aarch64_cross_compile — ${diag_cc}"
+        record_check "aarch64_cross_compile" "skip" "$diag_cc"
+    fi
+
+    QEMU_AARCH64_BIN=""
+    if command -v qemu-aarch64 >/dev/null 2>&1; then
+        QEMU_AARCH64_BIN="$(command -v qemu-aarch64)"
+    elif command -v qemu-aarch64-static >/dev/null 2>&1; then
+        QEMU_AARCH64_BIN="$(command -v qemu-aarch64-static)"
+    fi
+    HAS_AARCH64_LINKER=0
+    if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+        HAS_AARCH64_LINKER=1
+    fi
+
+    if [ "$HAS_AARCH64_TARGET" -eq 1 ] && [ "$HAS_AARCH64_LINKER" -eq 1 ] && [ -n "$QEMU_AARCH64_BIN" ]; then
+        log_msg "[guardrails] Running aarch64 NEON test suite via ${QEMU_AARCH64_BIN}..."
+        CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="aarch64-linux-gnu-gcc" \
+        CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="$QEMU_AARCH64_BIN" \
+        RUSTFLAGS="-D warnings" \
+            run_cmd_logged cargo test --release -p marbhttp-header --tests --target aarch64-unknown-linux-gnu \
+            --target-dir "${CARGO_TARGET_DIR:-target}/guardrails-aarch64"
+        log_msg "[guardrails] OK: aarch64 NEON tests passed via ${QEMU_AARCH64_BIN}."
+        record_check "aarch64_neon_tests" "pass" "aarch64 NEON tests executed and passed via ${QEMU_AARCH64_BIN}"
+    else
+        missing_arm=""
+        [ "$HAS_AARCH64_TARGET" -eq 1 ] || missing_arm="${missing_arm:+${missing_arm}, }rustup target aarch64-unknown-linux-gnu"
+        [ "$HAS_AARCH64_LINKER" -eq 1 ] || missing_arm="${missing_arm:+${missing_arm}, }aarch64-linux-gnu-gcc"
+        [ -n "$QEMU_AARCH64_BIN" ] || missing_arm="${missing_arm:+${missing_arm}, }qemu-aarch64/qemu-aarch64-static"
+        diag_neon="missing prerequisites: ${missing_arm} (install: rustup target add aarch64-unknown-linux-gnu && apt install gcc-aarch64-linux-gnu qemu-user)"
+        if [ "$REQUIRE_AARCH64" -eq 1 ]; then
+            printf '[guardrails] ERROR: --require-aarch64: aarch64_neon_tests — %s\n' "$diag_neon" >&2
+            record_check "aarch64_neon_tests" "fail" "$diag_neon"
+            exit 1
+        fi
+        log_msg "[guardrails] SKIP: aarch64_neon_tests — ${diag_neon}"
+        record_check "aarch64_neon_tests" "skip" "$diag_neon"
+    fi
 fi
 
 if [ "$RUN_PRE_COMMIT" -eq 1 ]; then
@@ -1242,7 +1543,7 @@ if [ "$RUN_PRE_COMMIT" -eq 1 ]; then
     run_cmd_logged rustfmt --config-path rustfmt.toml --check marbhttp-header/fuzz/fuzz_targets/*.rs
     run_cmd_logged rustfmt --config-path rustfmt.toml --edition 2024 --check fuzz/fuzz_targets/*.rs
     run_cmd_logged cargo clippy --no-deps --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --lib --tests -- -D warnings
-    run_cmd_logged cargo clippy --no-deps --no-default-features --features alloc -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --lib --tests -- -D warnings
+    run_cmd_logged cargo clippy --no-deps --no-default-features --features alloc -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p marbhttp-h3 --lib --tests -- -D warnings
     run_cmd_logged cargo clippy --no-deps --no-default-features -p marbhttp-h2 -p marbhttp-h3 --lib --tests -- -D warnings
     run_cmd_logged cargo clippy --no-deps --workspace --all-targets -- -D warnings
     run_cmd_logged cargo clippy --no-deps -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 --all-features --all-targets -- -D warnings

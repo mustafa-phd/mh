@@ -1,12 +1,6 @@
-use crate::common;
-use crate::hash_util;
 #[cfg(feature = "std")]
-use crate::io_err;
-
-use common::*;
-use hash_util::assert_hash_eq;
-#[cfg(feature = "std")]
-use io_err::assert_io_err;
+use crate::common::io::assert_io_err;
+use crate::common::*;
 use marbhttp_body_secure::*;
 use marbhttp_header_secure::{classify_known_header, is_forbidden_trailer_name, SecureMetadata as SM, SecureOutcome as SO, SecureResponseOutcome as SRO, Span};
 #[cfg(feature = "std")]
@@ -76,7 +70,8 @@ fn rfc9110_6_5_1_forbidden_trailers_and_checked_outbound_encoders() {
         eq!(validate_trailers(&raw, &strict) => Err(E::TrailerFramingHeader); SecureTrailerIter::new(&raw, strict).next().unwrap() => Err(E::TrailerFramingHeader); validate_trailers(&[lower.as_slice(), b": v\r\n"].concat(), &strict) => Err(E::TrailerFramingHeader); encode_chunk_end_with_trailers([(hdr, b"val".as_slice())], &mut sink) => Err(EE::ForbiddenTrailer); sink.len() => 0; encode_chunk_end_with_trailers_config([(obf.as_slice(), b"val".as_slice())], &lenient, Some(&[obf.as_slice()]), &mut sink) => Err(EE::ForbiddenTrailer); sink.len() => 0);
     }
     for obf in "A_u_t_h_o_r_i_z_a_t_i_o_n C_o_o_k_i_e R_a_n_g_e S_e_t_-_C_o_o_k_i_e T_r_a_i_l_e_r".split_whitespace().map(str::as_bytes) {
-        eq!(validate_trailers(&[obf, b": evil\r\n"].concat(), &lenient) => Err(E::TrailerFramingHeader); encode_chunk_end_with_trailers_config([(obf, b"evil".as_slice())], &lenient, None, &mut SliceSink::new(&mut enc_buf)) => Err(EE::ForbiddenTrailer));
+        assert_eq!(validate_trailers(&[obf, b": evil\r\n"].concat(), &lenient), Err(E::TrailerFramingHeader));
+        assert_enc_err(128, EE::ForbiddenTrailer, |s| encode_chunk_end_with_trailers_config([(obf, b"evil".as_slice())], &lenient, None, s));
     }
     [b"X-Checksum: sha256=abc\r\n".as_slice(), b"Server-Timing: db;dur=5\r\n", b"grpc-status: 0\r\n", b"ETag: \"v1\"\r\n", b"Digest: sha-256=xyz\r\n"]
         .into_iter()
@@ -161,7 +156,13 @@ fn followup_security_hardening_and_edges() {
     let (strict, lenient, mut scratch) = (C::new(), C::new().with_strict_no_underscores(false), [0u8; 512]);
     for name in "Content__Length C_o_n_t_e_n_t_L_e_n_g_t_h __________________Content_Length T_r_a_n_s_f_e_r_-_E_n_c_o_d_i_n_g H_o_s_t".split_whitespace().map(str::as_bytes) {
         let wire = [b"0\r\n".as_slice(), name, b": 5\r\n\r\n"].concat();
-        eq!(framing_from_secure_headers([(name, b"5".as_slice())], 1, F::NoBody, &lenient) => Err(E::FramingConflict); framing_from_secure_request_headers([(b"Host".as_slice(), b"a.com".as_slice()), (name, b"5")], 1, &lenient) => Err(E::FramingConflict); decode_secure_chunked_with(&wire, &lenient, |_| {}) => Err(E::TrailerFramingHeader); validate_trailers(&wire[3..wire.len() - 2], &lenient) => Err(E::TrailerFramingHeader); encode_chunk_end_with_trailers_config([(name, b"5".as_slice())], &lenient, None, &mut SliceSink::new(&mut scratch)) => Err(EE::ForbiddenTrailer));
+        eq!(
+            framing_from_secure_headers([(name, b"5".as_slice())], 1, F::NoBody, &lenient) => Err(E::FramingConflict);
+            framing_from_secure_request_headers([(b"Host".as_slice(), b"a.com".as_slice()), (name, b"5")], 1, &lenient) => Err(E::FramingConflict);
+            decode_secure_chunked_with(&wire, &lenient, |_| {}) => Err(E::TrailerFramingHeader);
+            validate_trailers(&wire[3..wire.len() - 2], &lenient) => Err(E::TrailerFramingHeader)
+        );
+        assert_enc_err(512, EE::ForbiddenTrailer, |s| encode_chunk_end_with_trailers_config([(name, b"5".as_slice())], &lenient, None, s));
     }
     for bad_conn in "content_length transfer_encoding h_o_s_t __________________Content_Length".split_whitespace().map(str::as_bytes) {
         for cfg in [&strict, &lenient] {
@@ -169,7 +170,8 @@ fn followup_security_hardening_and_edges() {
         }
     }
     for obf in "R_e_t_r_y_A_f_t_e_r __________________Location C_o_n_t_e_n_t_L_o_c_a_t_i_o_n".split_whitespace().map(str::as_bytes) {
-        eq!(decode_secure_chunked_with(&[b"0\r\n".as_slice(), obf, b": 1\r\n\r\n"].concat(), &lenient, |_| {}) => Err(E::TrailerFramingHeader); encode_chunk_end_with_trailers_config([(obf, b"1".as_slice())], &lenient, None, &mut SliceSink::new(&mut scratch)) => Err(EE::ForbiddenTrailer));
+        assert_eq!(decode_secure_chunked_with(&[b"0\r\n".as_slice(), obf, b": 1\r\n\r\n"].concat(), &lenient, |_| {}), Err(E::TrailerFramingHeader));
+        assert_enc_err(512, EE::ForbiddenTrailer, |s| encode_chunk_end_with_trailers_config([(obf, b"1".as_slice())], &lenient, None, s));
     }
     let empty_pairs: [(&[u8], &[u8]); 0] = [];
     assert_eq!(framing_from_secure_response_headers(empty_pairs, 1, 200, M::Connect, &strict), Ok(F::NoBody));
@@ -281,7 +283,7 @@ fn unified_request_method_into_header_pair_secure_framing_and_non_chunked_traile
 #[test]
 fn configurable_max_trailer_name_and_exact_max_trailer_line_crlf() {
     assert_eq!(C::new().max_trailer_name, 256);
-    let (small_name, ok8, bad9, mut enc_buf) = (C::new().with_max_trailer_name(8), b"0\r\nX-Name08: 012345678901234567890123\r\n\r\n", b"0\r\nX-Name009: 012345678901234567890123\r\n\r\n", [0u8; 512]);
+    let (small_name, ok8, bad9) = (C::new().with_max_trailer_name(8), b"0\r\nX-Name08: 012345678901234567890123\r\n\r\n", b"0\r\nX-Name009: 012345678901234567890123\r\n\r\n");
     let (big_name, zero_name, n300, n301) = (C::new().with_max_trailer_name(300), C::new().with_max_trailer_name(0), vec![b'X'; 300], vec![b'X'; 301]);
     let (w300, w301) = ([b"0\r\n".as_slice(), &n300, b": v\r\n\r\n"].concat(), [b"0\r\n".as_slice(), &n301, b": v\r\n\r\n"].concat());
     all_err(bad9, small_name, E::TrailerMalformedName);
@@ -295,12 +297,46 @@ fn configurable_max_trailer_name_and_exact_max_trailer_line_crlf() {
         0usize,
         C::new().with_strict_crlf(false).with_max_trailer_line(9),
     );
-    eq!(decode_secure_chunked_with(ok8, &small_name, |_| {}) => Ok(ok8.len()); validate_trailers(&ok8[3..ok8.len() - 2], &small_name) => Ok(()); drive_ch(ok8, small_name, 5).unwrap().1 => ok8.len(); drive_ip(ok8, small_name, 5).unwrap().1 => ok8.len(); validate_trailers(&bad9[3..bad9.len() - 2], &small_name) => Err(E::TrailerMalformedName); SecureTrailerIter::new(&bad9[3..bad9.len() - 2], small_name).next() => Some(Err(E::TrailerMalformedName)); encode_chunk_end_with_trailers_config([(b"X-Name08".as_slice(), b"v".as_slice())], &small_name, None, &mut SliceSink::new(&mut enc_buf)) => Ok(18); encode_chunk_end_with_trailers_config([(b"X-Name009".as_slice(), b"v".as_slice())], &small_name, None, &mut SliceSink::new(&mut enc_buf)) => Err(EE::InvalidTrailerName); ChunkedEncoder::with_config(small_name).finish_with_trailers([(b"X-Name009".as_slice(), b"v".as_slice())], &mut SliceSink::new(&mut enc_buf)) => Err(EE::InvalidTrailerName); framing_from_secure_request_headers([(b"Host".as_slice(), b"a.com".as_slice()), (b"X-Name08", b"1")], 1, &small_name) => Ok(F::NoBody); framing_from_secure_request_headers([(b"Host".as_slice(), b"a.com".as_slice()), (b"X-Name009", b"1")], 1, &small_name) => Err(E::FramingConflict); decode_secure_chunked_with(&w300, &big_name, |_| {}) => Ok(w300.len()); validate_trailers(&w300[3..w300.len() - 2], &big_name) => Ok(()); drive_ch(&w300, big_name, 17).unwrap().1 => w300.len(); encode_chunk_end_with_trailers_config([(n300.as_slice(), b"v".as_slice())], &big_name, None, &mut SliceSink::new(&mut enc_buf)) => Ok(310); encode_chunk_end_with_trailers_config([(n301.as_slice(), b"v".as_slice())], &big_name, None, &mut SliceSink::new(&mut enc_buf)) => Err(EE::InvalidTrailerName); encode_chunk_end_with_trailers_config([(b"X".as_slice(), b"v".as_slice())], &zero_name, None, &mut SliceSink::new(&mut enc_buf)) => Err(EE::InvalidTrailerName); decode_secure_chunked_with(line35_wire, &C::new().with_max_trailer_line(33), |_| {}) => Ok(line35_wire.len()); decode_secure_chunked_with_trailer_cb(line35_wire, &C::new().with_max_trailer_line(33), |_| {}, |_| seen_cb += 1) => Ok(line35_wire.len()); seen_cb => 1; validate_trailers(b"X-A: 1234\n", &lf9) => Ok(()); validate_trailers(b"X-A: 1234\r\n", &lf9) => Ok(()); validate_trailers(b"X-A: 12345\n", &lf9) => Err(E::MalformedTrailer); validate_trailers(b"X-A: 12345\r\n", &lf9) => Err(E::MalformedTrailer));
-    let mut sink = SliceSink::new(&mut enc_buf);
-    eq!(encode_chunk_end_with_trailers_config([(b"X-A".as_slice(), b"123".as_slice())], &lim8, None, &mut sink) => Ok(15); sink.as_slice() => b"0\r\nX-A: 123\r\n\r\n".as_slice(); decode_secure_chunked_with(sink.as_slice(), &lim8, |_| {}) => Ok(15); validate_trailers(b"X-A: 123\r\n", &lim8) => Ok(()); drive_ch(sink.as_slice(), lim8, 1).unwrap().2.as_slice() => b"X-A: 123\r\n".as_slice(); drive_ip(sink.as_slice(), lim8, 1).unwrap().2.as_slice() => b"X-A: 123\r\n".as_slice());
+    eq!(
+        decode_secure_chunked_with(ok8, &small_name, |_| {}) => Ok(ok8.len());
+        validate_trailers(&ok8[3..ok8.len() - 2], &small_name) => Ok(());
+        drive_ch(ok8, small_name, 5).unwrap().1 => ok8.len();
+        drive_ip(ok8, small_name, 5).unwrap().1 => ok8.len();
+        validate_trailers(&bad9[3..bad9.len() - 2], &small_name) => Err(E::TrailerMalformedName);
+        SecureTrailerIter::new(&bad9[3..bad9.len() - 2], small_name).next() => Some(Err(E::TrailerMalformedName));
+        with_sink::<512, _>(|s| encode_chunk_end_with_trailers_config([(b"X-Name08".as_slice(), b"v".as_slice())], &small_name, None, s)).0 => Ok(18);
+        framing_from_secure_request_headers([(b"Host".as_slice(), b"a.com".as_slice()), (b"X-Name08", b"1")], 1, &small_name) => Ok(F::NoBody);
+        framing_from_secure_request_headers([(b"Host".as_slice(), b"a.com".as_slice()), (b"X-Name009", b"1")], 1, &small_name) => Err(E::FramingConflict);
+        decode_secure_chunked_with(&w300, &big_name, |_| {}) => Ok(w300.len());
+        validate_trailers(&w300[3..w300.len() - 2], &big_name) => Ok(());
+        drive_ch(&w300, big_name, 17).unwrap().1 => w300.len();
+        with_sink::<512, _>(|s| encode_chunk_end_with_trailers_config([(n300.as_slice(), b"v".as_slice())], &big_name, None, s)).0 => Ok(310);
+        decode_secure_chunked_with(line35_wire, &C::new().with_max_trailer_line(33), |_| {}) => Ok(line35_wire.len());
+        decode_secure_chunked_with_trailer_cb(line35_wire, &C::new().with_max_trailer_line(33), |_| {}, |_| seen_cb += 1) => Ok(line35_wire.len());
+        seen_cb => 1;
+        validate_trailers(b"X-A: 1234\n", &lf9) => Ok(());
+        validate_trailers(b"X-A: 1234\r\n", &lf9) => Ok(());
+        validate_trailers(b"X-A: 12345\n", &lf9) => Err(E::MalformedTrailer);
+        validate_trailers(b"X-A: 12345\r\n", &lf9) => Err(E::MalformedTrailer)
+    );
+    assert_enc_err(512, EE::InvalidTrailerName, |s| encode_chunk_end_with_trailers_config([(b"X-Name009".as_slice(), b"v".as_slice())], &small_name, None, s));
+    assert_enc_err(512, EE::InvalidTrailerName, |s| ChunkedEncoder::with_config(small_name).finish_with_trailers([(b"X-Name009".as_slice(), b"v".as_slice())], s));
+    assert_enc_err(512, EE::InvalidTrailerName, |s| encode_chunk_end_with_trailers_config([(n301.as_slice(), b"v".as_slice())], &big_name, None, s));
+    assert_enc_err(512, EE::InvalidTrailerName, |s| encode_chunk_end_with_trailers_config([(b"X".as_slice(), b"v".as_slice())], &zero_name, None, s));
+    let (res8, out8) = with_sink::<512, _>(|s| encode_chunk_end_with_trailers_config([(b"X-A".as_slice(), b"123".as_slice())], &lim8, None, s));
+    eq!(
+        res8 => Ok(15);
+        out8.as_slice() => b"0\r\nX-A: 123\r\n\r\n".as_slice();
+        decode_secure_chunked_with(&out8, &lim8, |_| {}) => Ok(15);
+        validate_trailers(b"X-A: 123\r\n", &lim8) => Ok(());
+        drive_ch(&out8, lim8, 1).unwrap().2.as_slice() => b"X-A: 123\r\n".as_slice();
+        drive_ip(&out8, lim8, 1).unwrap().2.as_slice() => b"X-A: 123\r\n".as_slice()
+    );
     for tight in [lim7, lim6] {
         all_err(b"0\r\nX-A: 123\r\n\r\n", tight, E::MalformedTrailer);
-        eq!(encode_chunk_end_with_trailers_config([(b"X-A".as_slice(), b"123".as_slice())], &tight, None, &mut SliceSink::new(&mut enc_buf)) => Err(EE::ForbiddenTrailer); BodyEncoder::with_config(F::Chunked, tight).finish_with_trailers([(b"X-A".as_slice(), b"123".as_slice())], &mut SliceSink::new(&mut enc_buf)) => Err(EE::ForbiddenTrailer); validate_trailers(b"X-A: 123\r\n", &tight) => Err(E::MalformedTrailer));
+        assert_enc_err(512, EE::ForbiddenTrailer, |s| encode_chunk_end_with_trailers_config([(b"X-A".as_slice(), b"123".as_slice())], &tight, None, s));
+        assert_enc_err(512, EE::ForbiddenTrailer, |s| BodyEncoder::with_config(F::Chunked, tight).finish_with_trailers([(b"X-A".as_slice(), b"123".as_slice())], s));
+        assert_eq!(validate_trailers(b"X-A: 123\r\n", &tight), Err(E::MalformedTrailer));
     }
     for tight in [32usize, 31] {
         let cfg = C::new().with_max_trailer_line(tight);
@@ -340,24 +376,34 @@ fn secure_budgets_o1_allowlist_size_hint_keepalive_and_resumable() {
     let allow = TrailerAllowlist::try_from_slice(&[b"ETag".as_slice(), b"X-Digest", b"X-Sig"]).unwrap();
     assert!(allow.contains(b"etag") && allow.contains(b"ETAG") && allow.contains(b"x-digest") && allow.contains(b"X-SIG") && !allow.contains(b"X-Other") && !allow.contains(b"Server"));
     let too_many: Vec<&[u8]> = "X-C01 X-C02 X-C03 X-C04 X-C05 X-C06 X-C07 X-C08 X-C09 X-C10 X-C11 X-C12 X-C13 X-C14 X-C15 X-C16 X-C17".split_whitespace().map(str::as_bytes).collect();
-    let (allow_forb, mut enc_buf) = (TrailerAllowlist::try_from_slice(&[b"Content-Length".as_slice(), b"ETag"]).unwrap(), [0u8; 128]);
+    let allow_forb = TrailerAllowlist::try_from_slice(&[b"Content-Length".as_slice(), b"ETag"]).unwrap();
     let (forb_pair, blocked_pair, over_budget_pairs) = (
         [(b"Content-Length".as_slice(), b"5".as_slice())],
         [(b"X-Blocked".as_slice(), b"1".as_slice())],
         [(b"ETag".as_slice(), b"12".as_slice()), (b"X-Sig".as_slice(), b"ab".as_slice()), (b"X-Digest".as_slice(), b"xyz".as_slice())],
     );
-    eq!(def.max_total_ext_bytes => 16 * 1024; def.max_total_trailer_bytes => 16 * 1024; decode_secure_chunked_with(ext_ok, &cfg_ext, |_| {}) => Ok(ext_ok.len()); decode_secure_chunked_with(trl_ok, &cfg_trl, |_| {}) => Ok(trl_ok.len()); validate_trailers(&trl_ok[3..trl_ok.len() - 2], &cfg_trl) => Ok(()); validate_trailers(&trl_bad[3..trl_bad.len() - 2], &cfg_trl) => Err(E::MalformedTrailer); SecureTrailerIter::new(&trl_bad[3..trl_bad.len() - 2], cfg_trl).collect::<Result<Vec<_>, _>>() => Err(E::MalformedTrailer); TrailerAllowlist::try_from_slice(&too_many) => Err(EE::ForbiddenTrailer); ChunkedEncoder::with_config(def).finish_with_allowed_trailers([(b"Content-Length".as_slice(), b"5".as_slice())], &[b"Content-Length"], &mut SliceSink::new(&mut enc_buf)) => Err(EE::ForbiddenTrailer); ChunkedEncoder::with_config(def).with_compiled_allowlist(allow_forb).resumable_trailers(&forb_pair).unwrap().step(&mut SliceSink::new(&mut enc_buf)) => Err(EE::ForbiddenTrailer); BodyEncoder::with_config(F::Chunked, cfg_trl).with_compiled_allowlist(allow).resumable_trailers(&blocked_pair).unwrap().step(&mut SliceSink::new(&mut enc_buf)) => Err(EE::ForbiddenTrailer); BodyEncoder::with_config(F::Chunked, cfg_trl).with_compiled_allowlist(allow).resumable_trailers(&over_budget_pairs).unwrap().step(&mut SliceSink::new(&mut enc_buf)) => Err(EE::ForbiddenTrailer));
+    eq!(
+        def.max_total_ext_bytes => 16 * 1024;
+        def.max_total_trailer_bytes => 16 * 1024;
+        decode_secure_chunked_with(ext_ok, &cfg_ext, |_| {}) => Ok(ext_ok.len());
+        decode_secure_chunked_with(trl_ok, &cfg_trl, |_| {}) => Ok(trl_ok.len());
+        validate_trailers(&trl_ok[3..trl_ok.len() - 2], &cfg_trl) => Ok(());
+        validate_trailers(&trl_bad[3..trl_bad.len() - 2], &cfg_trl) => Err(E::MalformedTrailer);
+        SecureTrailerIter::new(&trl_bad[3..trl_bad.len() - 2], cfg_trl).collect::<Result<Vec<_>, _>>() => Err(E::MalformedTrailer);
+        TrailerAllowlist::try_from_slice(&too_many) => Err(EE::ForbiddenTrailer)
+    );
+    assert_enc_err(128, EE::ForbiddenTrailer, |s| ChunkedEncoder::with_config(def).finish_with_allowed_trailers([(b"Content-Length".as_slice(), b"5".as_slice())], &[b"Content-Length"], s));
+    assert_enc_err(128, EE::ForbiddenTrailer, |s| ChunkedEncoder::with_config(def).with_compiled_allowlist(allow_forb).resumable_trailers(&forb_pair).unwrap().step(s));
+    assert_enc_err(128, EE::ForbiddenTrailer, |s| BodyEncoder::with_config(F::Chunked, cfg_trl).with_compiled_allowlist(allow).resumable_trailers(&blocked_pair).unwrap().step(s));
+    assert_enc_err(128, EE::ForbiddenTrailer, |s| BodyEncoder::with_config(F::Chunked, cfg_trl).with_compiled_allowlist(allow).resumable_trailers(&over_budget_pairs).unwrap().step(s));
     let ok_pairs = [(b"ETag".as_slice(), b"12".as_slice()), (b"X-Sig".as_slice(), b"ab".as_slice())];
     for sink_cap in [1usize, 4, 16] {
-        let (mut senc, mut wire, mut cb) = (BodyEncoder::with_config(F::Chunked, cfg_trl).with_compiled_allowlist(allow), Vec::new(), [0u8; 32]);
-        let mut cs = SliceSink::new(&mut cb);
-        senc.write(b"hi", &mut cs).unwrap();
-        wire.extend_from_slice(cs.as_slice());
-        let (mut rt, mut scratch) = (senc.resumable_trailers(&ok_pairs).unwrap(), vec![0u8; sink_cap]);
+        let mut senc = BodyEncoder::with_config(F::Chunked, cfg_trl).with_compiled_allowlist(allow);
+        let mut wire = enc_with(32, |s| senc.write(b"hi", s));
+        let mut rt = senc.resumable_trailers(&ok_pairs).unwrap();
         while !rt.is_finished() {
-            let mut s = SliceSink::new(&mut scratch);
-            assert!(rt.step(&mut s).unwrap() > 0);
-            wire.extend_from_slice(s.as_slice());
+            let chunk = enc_with(sink_cap, |s| rt.step(s).inspect(|&n| assert!(n > 0)));
+            wire.extend_from_slice(&chunk);
         }
         let mut got = Vec::new();
         eq!(senc.is_finished() => true; senc.size_hint().exact() => Some(0); wire.as_slice() => b"2\r\nhi\r\n0\r\nETag: 12\r\nX-Sig: ab\r\n\r\n".as_slice(); decode_secure_chunked_with_trailer_cb(&wire, &cfg_trl, |_| {}, |t| got.push((t.name.to_vec(), t.value.to_vec()))) => Ok(wire.len()); got => vec![(b"ETag".to_vec(), b"12".to_vec()), (b"X-Sig".to_vec(), b"ab".to_vec())]);
@@ -373,11 +419,18 @@ fn secure_parity_allowlist_overflow_inplace_and_expect100() {
         eq!(framing_from_secure_request_headers([(bad, b"1".as_slice())], 1, &lenient) => Err(E::FramingConflict); validate_trailers(&[bad, b": 1\r\n"].concat(), &lenient) => Err(E::TrailerFramingHeader));
     }
     const WITH_ETAG: &[&[u8]] = &[b"ETag", b"X-A00", b"X-A01", b"X-A02", b"X-A03", b"X-A04", b"X-A05", b"X-A06", b"X-A07", b"X-A08", b"X-A09", b"X-A10", b"X-A11", b"X-A12", b"X-A13", b"X-A14", b"X-A15", b"X-A16"];
-    let (ov, mut buf, mut buf2) = (TrailerAllowlist::from_slice(WITH_ETAG), [0u8; 64], [0u8; 64]);
-    let (pairs, mut s) = ([(b"ETag".as_slice(), b"ok".as_slice()), (b"X-Forbidden".as_slice(), b"no".as_slice())], SliceSink::new(&mut buf));
+    let ov = TrailerAllowlist::from_slice(WITH_ETAG);
+    let pairs = [(b"ETag".as_slice(), b"ok".as_slice()), (b"X-Forbidden".as_slice(), b"no".as_slice())];
     let mut rt = ChunkedEncoder::with_config(def).with_compiled_allowlist(TrailerAllowlist::try_from_slice(&[b"ETag".as_slice()]).unwrap()).resumable_trailers(&pairs).unwrap();
     assert!(ov.is_overflowed() && !ov.contains(b"ETag") && !ov.contains(b"X-A00"));
-    eq!(SecureEncodePolicy::new(def).try_with_trailer_allowlist(TOO_MANY_17) => Err(EE::ForbiddenTrailer); ChunkedEncoder::with_config(def).try_with_trailer_allowlist(TOO_MANY_17).map(|_| ()) => Err(EE::ForbiddenTrailer); BodyEncoder::with_config(F::Chunked, def).try_with_trailer_allowlist(TOO_MANY_17).map(|_| ()) => Err(EE::ForbiddenTrailer); ChunkedEncoder::with_config(def).with_trailer_allowlist(WITH_ETAG).finish_with_trailers([(b"ETag".as_slice(), b"1".as_slice())], &mut SliceSink::new(&mut buf2)) => Err(EE::ForbiddenTrailer); rt.step(&mut s) => Err(EE::ForbiddenTrailer); s.as_slice().len() => 0; rt.wire_written() => 0);
+    eq!(
+        SecureEncodePolicy::new(def).try_with_trailer_allowlist(TOO_MANY_17) => Err(EE::ForbiddenTrailer);
+        ChunkedEncoder::with_config(def).try_with_trailer_allowlist(TOO_MANY_17).map(|_| ()) => Err(EE::ForbiddenTrailer);
+        BodyEncoder::with_config(F::Chunked, def).try_with_trailer_allowlist(TOO_MANY_17).map(|_| ()) => Err(EE::ForbiddenTrailer)
+    );
+    assert_enc_err(64, EE::ForbiddenTrailer, |s| ChunkedEncoder::with_config(def).with_trailer_allowlist(WITH_ETAG).finish_with_trailers([(b"ETag".as_slice(), b"1".as_slice())], s));
+    assert_enc_err(64, EE::ForbiddenTrailer, |s| rt.step(s));
+    assert_eq!(rt.wire_written(), 0);
     let (trl_wire, ip_wire) = (b"0\r\nX-A: 1234567890\r\nX-B: 1234567890\r\n\r\n", b"5\r\nhello\r\n0\r\nETag: 1111111111\r\nX-Two: 2222222222\r\n\r\n");
     for win in [1usize, 4, 9, usize::MAX] {
         eq!(drive_ch(trl_wire, C::new().with_max_trailer_line(14), win) => Err(E::MalformedTrailer); drive_ch(trl_wire, C::new().with_max_total_trailer_bytes(30), win) => Err(E::MalformedTrailer));
@@ -657,45 +710,34 @@ fn compact_outbound_trailer_policies_size_and_enforcement() {
     assert_eq!(&buf[..n], b"0\r\nX-Digest: ok\r\n\r\n");
     let (opt_some, opt_none) = (cfg.with_optional_encode_allowlist(Some(&allow)), cfg.with_optional_encode_allowlist(None));
     assert!(opt_some == pol && opt_none.allowlist.is_none());
-    let (mut ce_none, mut sink5) = (opt_none.chunked_encoder(), SliceSink::new(&mut buf));
-    assert_eq!((ce_none.finish_with_trailers([(b"X-Any".as_slice(), b"1".as_slice())], &mut sink5), sink5.as_slice()), (Ok(15), b"0\r\nX-Any: 1\r\n\r\n".as_slice()));
+    let (r_none, out_none) = with_sink::<128, _>(|s| opt_none.chunked_encoder().finish_with_trailers([(b"X-Any".as_slice(), b"1".as_slice())], s));
+    assert_eq!((r_none, out_none.as_slice()), (Ok(15), b"0\r\nX-Any: 1\r\n\r\n".as_slice()));
 }
 
 #[test]
 fn finish_with_allowed_trailers_intersects_policy_and_fails_closed_on_overflow() {
     static POLICY_ALLOW: &[&[u8]] = &[b"X-Alpha", b"X-Beta"];
-    let (mut buf, rt, empty) = ([0u8; 128], &[b"X-Beta".as_slice(), b"X-Gamma".as_slice()], [(&b""[..], &b""[..]); 0]);
-    assert_eq!(
-        (
-            SecureChunkedEncoder::new().with_trailer_allowlist(TOO_MANY_17).finish_with_allowed_trailers([(b"ETag".as_slice(), b"1".as_slice())], &[b"ETag"], &mut SliceSink::new(&mut buf)),
-            SecureBodyEncoder::new(F::Chunked).with_trailer_allowlist(TOO_MANY_17).finish_with_allowed_trailers([(b"ETag".as_slice(), b"1".as_slice())], &[b"ETag"], &mut SliceSink::new(&mut buf)),
-        ),
-        (Err(EE::ForbiddenTrailer), Err(EE::ForbiddenTrailer))
-    );
+    let (rt, empty) = (&[b"X-Beta".as_slice(), b"X-Gamma".as_slice()], [(&b""[..], &b""[..]); 0]);
+    assert_enc_err(128, EE::ForbiddenTrailer, |s| SecureChunkedEncoder::new().with_trailer_allowlist(TOO_MANY_17).finish_with_allowed_trailers([(b"ETag".as_slice(), b"1".as_slice())], &[b"ETag"], s));
+    assert_enc_err(128, EE::ForbiddenTrailer, |s| SecureBodyEncoder::new(F::Chunked).with_trailer_allowlist(TOO_MANY_17).finish_with_allowed_trailers([(b"ETag".as_slice(), b"1".as_slice())], &[b"ETag"], s));
     fn check_policy_intersect(mut f: impl FnMut((&[u8], &[u8]), &mut SliceSink<'_>) -> Result<usize, EE>) {
-        let mut buf = [0u8; 128];
         for bad in [b"X-Alpha".as_slice(), b"X-Gamma"] {
-            assert_eq!(f((bad, b"1"), &mut SliceSink::new(&mut buf)), Err(EE::ForbiddenTrailer));
+            assert_enc_err(128, EE::ForbiddenTrailer, |s| f((bad, b"1"), s));
         }
-        let mut sink = SliceSink::new(&mut buf);
-        assert_eq!((f((b"X-Beta", b"ok"), &mut sink), sink.as_slice()), (Ok(17), b"0\r\nX-Beta: ok\r\n\r\n".as_slice()));
+        let (r, out) = with_sink::<128, _>(|s| f((b"X-Beta", b"ok"), s));
+        assert_eq!((r, out.as_slice()), (Ok(17), b"0\r\nX-Beta: ok\r\n\r\n".as_slice()));
     }
     let (mut ce, mut be) = (SecureChunkedEncoder::new().with_trailer_allowlist(POLICY_ALLOW), SecureBodyEncoder::new(F::Chunked).with_trailer_allowlist(POLICY_ALLOW));
     check_policy_intersect(|kv, s| ce.finish_with_allowed_trailers([kv], rt, s));
     check_policy_intersect(|kv, s| be.finish_with_allowed_trailers([kv], rt, s));
 
-    let mut s_empty = SliceSink::new(&mut buf);
-    assert_eq!((encode_chunk_end_with_trailers_config(empty, &C::new(), Some(&[b"X-Ok".as_slice()]), &mut s_empty), s_empty.as_slice()), (Ok(5), b"0\r\n\r\n".as_slice()));
-    assert_eq!(
-        (
-            encode_chunk_end_with_trailers_config(empty, &C::new(), Some(TOO_MANY_17), &mut SliceSink::new(&mut buf)),
-            SecureChunkedEncoder::new().finish_with_allowed_trailers(empty, &[b"X-Ok"], &mut SliceSink::new(&mut buf)),
-            SecureChunkedEncoder::new().finish_with_allowed_trailers(empty, TOO_MANY_17, &mut SliceSink::new(&mut buf)),
-            SecureBodyEncoder::new(F::Chunked).finish_with_allowed_trailers(empty, &[b"X-Ok"], &mut SliceSink::new(&mut buf)),
-            SecureBodyEncoder::new(F::Chunked).finish_with_allowed_trailers(empty, TOO_MANY_17, &mut SliceSink::new(&mut buf)),
-        ),
-        (Err(EE::ForbiddenTrailer), Ok(5), Err(EE::ForbiddenTrailer), Ok(5), Err(EE::ForbiddenTrailer))
-    );
+    let (r_e, out_e) = with_sink::<128, _>(|s| encode_chunk_end_with_trailers_config(empty, &C::new(), Some(&[b"X-Ok".as_slice()]), s));
+    assert_eq!((r_e, out_e.as_slice()), (Ok(5), b"0\r\n\r\n".as_slice()));
+    assert_enc_err(128, EE::ForbiddenTrailer, |s| encode_chunk_end_with_trailers_config(empty, &C::new(), Some(TOO_MANY_17), s));
+    assert_eq!(with_sink::<128, _>(|s| SecureChunkedEncoder::new().finish_with_allowed_trailers(empty, &[b"X-Ok"], s)).0, Ok(5));
+    assert_enc_err(128, EE::ForbiddenTrailer, |s| SecureChunkedEncoder::new().finish_with_allowed_trailers(empty, TOO_MANY_17, s));
+    assert_eq!(with_sink::<128, _>(|s| SecureBodyEncoder::new(F::Chunked).finish_with_allowed_trailers(empty, &[b"X-Ok"], s)).0, Ok(5));
+    assert_enc_err(128, EE::ForbiddenTrailer, |s| SecureBodyEncoder::new(F::Chunked).finish_with_allowed_trailers(empty, TOO_MANY_17, s));
 }
 
 #[test]
@@ -714,14 +756,17 @@ fn extend_from_trailer_header_is_atomic_on_error_and_fails_closed_on_overflow() 
 
 #[test]
 fn secure_encoder_wrappers_cover_all_encode_error_variants() {
-    let (mut tiny, mut buf, mut ce) = ([0u8; 4], [0u8; 64], SecureChunkedEncoder::new());
-    assert_eq!(ce.write_chunk(b"hello", &mut SliceSink::new(&mut tiny)), Err(EE::SinkOverflow));
+    let mut ce = SecureChunkedEncoder::new();
+    assert_enc_err(4, EE::SinkOverflow, |s| ce.write_chunk(b"hello", s));
     for (n, v, e) in [(b"Bad Name".as_slice(), b"v".as_slice(), EE::InvalidTrailerName), (b"X-Ok", b"bad\r\n", EE::InvalidTrailerValue), (b"Host", b"evil", EE::ForbiddenTrailer)] {
-        assert_eq!(ce.finish_with_trailers([(n, v)], &mut SliceSink::new(&mut buf)), Err(e));
+        assert_enc_err(64, e, |s| ce.finish_with_trailers([(n, v)], s));
     }
-    assert_eq!((ce.finish(&mut SliceSink::new(&mut buf)), ce.write_chunk(b"x", &mut SliceSink::new(&mut buf))), (Ok(5), Err(EE::AlreadyFinished)));
+    assert_eq!(with_sink::<64, _>(|s| ce.finish(s)).0, Ok(5));
+    assert_enc_err(64, EE::AlreadyFinished, |s| ce.write_chunk(b"x", s));
     let mut be = SecureBodyEncoder::new(F::ContentLength(4));
-    assert_eq!((be.write(b"12345", &mut SliceSink::new(&mut buf)), be.write(b"12", &mut SliceSink::new(&mut buf)), be.finish(&mut SliceSink::new(&mut buf))), (Err(EE::LengthOverflow), Ok(2), Err(EE::IncompleteBody)));
+    assert_enc_err(64, EE::LengthOverflow, |s| be.write(b"12345", s));
+    assert_eq!(with_sink::<64, _>(|s| be.write(b"12", s)).0, Ok(2));
+    assert_enc_err(64, EE::IncompleteBody, |s| be.finish(s));
     assert_eq!((SecureBodyEncoder::for_response(1, 204, M::Other, Some(5)), SecureBodyEncoder::for_request(0, None, true)), (Err(EE::InvalidFraming), Err(EE::InvalidFraming)));
 }
 
@@ -775,24 +820,20 @@ fn fused_allowlist_classification_precedence_and_non_known_forbidden_parity() {
     for allow in [&allow_empty, &allow_with_forbidden] {
         let acfg = cfg.with_trailer_allowlist(allow);
         for &name in &forbidden_6 {
-            let (line, wire, mut buf) = ([name, b": 1\r\n"].concat(), [b"0\r\n".as_slice(), name, b": 1\r\n\r\n"].concat(), [0u8; 64]);
+            let (line, wire) = ([name, b": 1\r\n"].concat(), [b"0\r\n".as_slice(), name, b": 1\r\n\r\n"].concat());
             assert_eq!(
-                (
-                    validate_trailers_with_allowlist(&line, &cfg, allow),
-                    acfg.decode_chunked_with(&wire, |_| {}),
-                    acfg.trailer_iter(&line).next(),
-                    cfg.with_encode_allowlist(allow).chunked_encoder().finish_with_trailers([(name, b"1".as_slice())], &mut SliceSink::new(&mut buf))
-                ),
-                (Err(E::TrailerFramingHeader), Err(E::TrailerFramingHeader), Some(Err(E::TrailerFramingHeader)), Err(EE::ForbiddenTrailer))
+                (validate_trailers_with_allowlist(&line, &cfg, allow), acfg.decode_chunked_with(&wire, |_| {}), acfg.trailer_iter(&line).next()),
+                (Err(E::TrailerFramingHeader), Err(E::TrailerFramingHeader), Some(Err(E::TrailerFramingHeader)))
             );
+            assert_enc_err(64, EE::ForbiddenTrailer, |s| cfg.with_encode_allowlist(allow).chunked_encoder().finish_with_trailers([(name, b"1".as_slice())], s));
         }
     }
-    let (allow_cl, mut buf) = (TrailerAllowlist::empty().with_known(KnownHeader::ContentLanguage), [0u8; 64]);
+    let allow_cl = TrailerAllowlist::empty().with_known(KnownHeader::ContentLanguage);
     assert_eq!(
         (
             validate_trailers_with_allowlist(b"Content-Language: en\r\n", &cfg, &allow_cl),
             cfg.with_trailer_allowlist(&allow_cl).decode_chunked_with(b"0\r\nContent-Language: en\r\n\r\n", |_| {}),
-            cfg.with_encode_allowlist(&allow_cl).chunked_encoder().finish_with_trailers([(b"Content-Language".as_slice(), b"en".as_slice())], &mut SliceSink::new(&mut buf))
+            with_sink::<64, _>(|s| cfg.with_encode_allowlist(&allow_cl).chunked_encoder().finish_with_trailers([(b"Content-Language".as_slice(), b"en".as_slice())], s)).0
         ),
         (Ok(()), Ok(27), Ok(27))
     );
@@ -804,24 +845,16 @@ fn compact_secure_encoder_constructor_parity_and_sizes() {
     let pol = cfg.with_encode_allowlist(&allow);
     assert!(core::mem::size_of::<CompactSecureChunkedEncoder<'_>>() <= 96 && core::mem::size_of::<CompactSecureBodyEncoder<'_>>() <= 96);
     let mut ce: marbhttp_body::ChunkedEncoder<C> = cfg.chunked_encoder();
-    assert_eq!(ce.finish_with_trailers([(b"X-Any".as_slice(), b"1".as_slice())], &mut SliceSink::new(&mut buf)), Ok(15));
+    assert_eq!(with_sink::<64, _>(|s| ce.finish_with_trailers([(b"X-Any".as_slice(), b"1".as_slice())], s)).0, Ok(15));
     let mut be = cfg.for_response(1, 200, M::Other, None).unwrap();
-    assert_eq!(
-        (be.framing(), be.finish_with_trailers([(b"Host".as_slice(), b"bad".as_slice())], &mut SliceSink::new(&mut buf)), cfg.for_request(1, Some(4), false).unwrap().framing()),
-        (F::Chunked, Err(EE::ForbiddenTrailer), F::ContentLength(4))
-    );
+    assert_eq!((be.framing(), cfg.for_request(1, Some(4), false).unwrap().framing()), (F::Chunked, F::ContentLength(4)));
+    assert_enc_err(64, EE::ForbiddenTrailer, |s| be.finish_with_trailers([(b"Host".as_slice(), b"bad".as_slice())], s));
     let trls = [(b"X-Ok".as_slice(), b"1".as_slice())];
     let mut rt = cfg.resumable_trailers(&trls);
     assert!(rt.write_to(&mut buf).unwrap() > 0 && rt.is_finished());
     let (mut ace, mut abe): (CompactSecureChunkedEncoder<'_>, CompactSecureBodyEncoder<'_>) = (pol.chunked_encoder(), pol.for_response(1, 200, M::Other, None).unwrap());
-    assert_eq!(
-        (
-            ace.finish_with_trailers([(b"X-Other".as_slice(), b"1".as_slice())], &mut SliceSink::new(&mut buf)),
-            abe.finish_with_trailers([(b"X-Sig".as_slice(), b"ok".as_slice())], &mut SliceSink::new(&mut buf)),
-            pol.for_request(1, None, true).unwrap().framing()
-        ),
-        (Err(EE::ForbiddenTrailer), Ok(16), F::Chunked)
-    );
+    assert_enc_err(64, EE::ForbiddenTrailer, |s| ace.finish_with_trailers([(b"X-Other".as_slice(), b"1".as_slice())], s));
+    assert_eq!((with_sink::<64, _>(|s| abe.finish_with_trailers([(b"X-Sig".as_slice(), b"ok".as_slice())], s)).0, pol.for_request(1, None, true).unwrap().framing()), (Ok(16), F::Chunked));
     #[cfg(feature = "std")]
     {
         let (mut w, mut aw): (_, CompactSecureBodyWriter<'_, Vec<u8>>) = (cfg.body_writer(Vec::new(), F::Chunked), pol.body_writer(Vec::new(), F::Chunked));
@@ -871,21 +904,15 @@ fn trailer_allowlist_o1_hash_table_8b_alignment_rollback_and_dual_compact_finish
     assert!(base.contains(b"x-one") && base.contains(b"x-two") && base.contains(b"etag") && !base.contains(b"x-three"));
     let (policy_allow, runtime_allow) =
         (TrailerAllowlist::from_slice(&[b"X-Shared", b"X-Only-Policy"]).with_known(KnownHeader::ETag), TrailerAllowlist::from_slice(&[b"X-Shared", b"X-Only-Runtime"]).with_known(KnownHeader::ETag));
-    let (pol, mut buf) = (SecureAllowlistEncodePolicy::with_allowlist(C::new(), &policy_allow), [0u8; 128]);
+    let pol = SecureAllowlistEncodePolicy::with_allowlist(C::new(), &policy_allow);
     let mut ce = pol.chunked_encoder();
-    assert_eq!(
-        (
-            SecureAllowlistEncodePolicy::finish_chunked_with_allowed_trailers(&mut ce, [(b"X-Only-Policy".as_slice(), b"1".as_slice())], &runtime_allow, &mut SliceSink::new(&mut buf)),
-            SecureAllowlistEncodePolicy::finish_chunked_with_allowed_trailers(&mut ce, [(b"X-Only-Runtime".as_slice(), b"1".as_slice())], &runtime_allow, &mut SliceSink::new(&mut buf))
-        ),
-        (Err(EE::ForbiddenTrailer), Err(EE::ForbiddenTrailer))
-    );
-    let mut sink = SliceSink::new(&mut buf);
-    let n = SecureAllowlistEncodePolicy::finish_chunked_with_allowed_trailers(&mut ce, [(b"X-Shared".as_slice(), b"ok".as_slice()), (b"ETag".as_slice(), b"\"v1\"".as_slice())], &runtime_allow, &mut sink).unwrap();
-    assert_eq!(&sink.as_slice()[..n], b"0\r\nX-Shared: ok\r\nETag: \"v1\"\r\n\r\n");
-    let (mut be, mut sink2) = (pol.body_encoder(F::Chunked), SliceSink::new(&mut buf));
-    let n2 = SecureAllowlistEncodePolicy::finish_body_with_allowed_trailers(&mut be, [(b"X-Shared".as_slice(), b"2".as_slice())], &runtime_allow, &mut sink2).unwrap();
-    assert_eq!(&sink2.as_slice()[..n2], b"0\r\nX-Shared: 2\r\n\r\n");
+    assert_enc_err(128, EE::ForbiddenTrailer, |s| SecureAllowlistEncodePolicy::finish_chunked_with_allowed_trailers(&mut ce, [(b"X-Only-Policy".as_slice(), b"1".as_slice())], &runtime_allow, s));
+    assert_enc_err(128, EE::ForbiddenTrailer, |s| SecureAllowlistEncodePolicy::finish_chunked_with_allowed_trailers(&mut ce, [(b"X-Only-Runtime".as_slice(), b"1".as_slice())], &runtime_allow, s));
+    let out1 = enc_with(128, |s| SecureAllowlistEncodePolicy::finish_chunked_with_allowed_trailers(&mut ce, [(b"X-Shared".as_slice(), b"ok".as_slice()), (b"ETag".as_slice(), b"\"v1\"".as_slice())], &runtime_allow, s));
+    assert_eq!(out1, b"0\r\nX-Shared: ok\r\nETag: \"v1\"\r\n\r\n");
+    let mut be = pol.body_encoder(F::Chunked);
+    let out2 = enc_with(128, |s| SecureAllowlistEncodePolicy::finish_body_with_allowed_trailers(&mut be, [(b"X-Shared".as_slice(), b"2".as_slice())], &runtime_allow, s));
+    assert_eq!(out2, b"0\r\nX-Shared: 2\r\n\r\n");
 }
 
 #[test]
@@ -961,11 +988,10 @@ fn seeded_trailer_allowlist_semantic_eq_hash_and_compact_default_encoders() {
     }
 
     // Default compact encoders transition smoothly to allowlist-carrying policy.
-    let mut buf = [0u8; 64];
     let mut ce = SecureChunkedEncoder::new().with_compiled_allowlist(TrailerAllowlist::from_slice(&[b"X-Digest"]));
-    assert_eq!(ce.finish_with_trailers([(b"X-Other".as_slice(), b"1".as_slice())], &mut SliceSink::new(&mut buf)), Err(EE::ForbiddenTrailer));
-    let mut sink = SliceSink::new(&mut buf);
-    assert_eq!((ce.finish_with_trailers([(b"X-Digest".as_slice(), b"ok".as_slice())], &mut sink), sink.as_slice()), (Ok(19), b"0\r\nX-Digest: ok\r\n\r\n".as_slice()));
+    assert_enc_err(64, EE::ForbiddenTrailer, |s| ce.finish_with_trailers([(b"X-Other".as_slice(), b"1".as_slice())], s));
+    let (r_ok, out_ok) = with_sink::<64, _>(|s| ce.finish_with_trailers([(b"X-Digest".as_slice(), b"ok".as_slice())], s));
+    assert_eq!((r_ok, out_ok.as_slice()), (Ok(19), b"0\r\nX-Digest: ok\r\n\r\n".as_slice()));
 }
 
 #[test]

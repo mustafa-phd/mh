@@ -1,4 +1,4 @@
-use crate::codec_driver::run_codec_chunked;
+use crate::common::codec::run_codec_chunked;
 use marbhttp_body_secure::body::{Body, BodyFrame, Full};
 use marbhttp_body_secure::codec::{CodecError, CompressionLevel, ContentEncoding, GzipEncoder, ZstdDecoder};
 use marbhttp_body_secure::{AllowedEncodings, SecureDecompressionConfig, SecureTranscodeConfig, TranscodeAction, TranscodeData};

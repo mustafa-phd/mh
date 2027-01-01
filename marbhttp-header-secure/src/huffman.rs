@@ -19,9 +19,12 @@ doc_enum! { /// Error returned by the shared RFC 7541/9204 Huffman decoder.
     InvalidCode => "Invalid Huffman code, embedded EOS symbol, or invalid/excessive padding bits."; OutputTooLarge => "Decoded output exceeded the caller-supplied maximum length.";
 } }
 pub_consts! {
-    "Returned flag bit 0: decoded bytes are valid HTTP field-value characters with no leading/trailing OWS." => HUFF_FLAG_CLEAN_VALUE: u8 = 1 << 0; "Returned flag bit 1: decoded bytes are a non-empty lowercase RFC 9110 `tchar` header name without underscores." => HUFF_FLAG_CLEAN_NAME: u8 = 1 << 1;
-    "Returned flag bit 2: decoded bytes are all strict RFC 3986 `pchar` bytes (`PCHAR_LUT == 1`)." => HUFF_FLAG_CLEAN_PCHAR: u8 = 1 << 2; "Returned flag bit 3: decoded bytes contain at least one underscore (`_`)." => HUFF_FLAG_HAS_UNDERSCORE: u8 = 1 << 3;
-    "Returned flag bit 4: decoded bytes contain at least one OWS byte (`' '` or `'\t'`)." => HUFF_FLAG_HAS_OWS: u8 = 1 << 4; "Returned flag bit 5: decoded bytes are a non-empty lowercase RFC 9110 `tchar` sequence (underscores allowed)." => HUFF_FLAG_LOWER_TCHAR: u8 = 1 << 5;
+    "Returned flag bit 0: decoded bytes are valid HTTP field-value characters with no leading/trailing OWS." => HUFF_FLAG_CLEAN_VALUE: u8 = 1 << 0;
+    "Returned flag bit 1: decoded bytes are a non-empty lowercase RFC 9110 `tchar` header name without underscores." => HUFF_FLAG_CLEAN_NAME: u8 = 1 << 1;
+    "Returned flag bit 2: decoded bytes are all strict RFC 3986 `pchar` bytes (`PCHAR_LUT == 1`)." => HUFF_FLAG_CLEAN_PCHAR: u8 = 1 << 2;
+    "Returned flag bit 3: decoded bytes contain at least one underscore (`_`)." => HUFF_FLAG_HAS_UNDERSCORE: u8 = 1 << 3;
+    "Returned flag bit 4: decoded bytes contain at least one OWS byte (`' '` or `'\t'`)." => HUFF_FLAG_HAS_OWS: u8 = 1 << 4;
+    "Returned flag bit 5: decoded bytes are a non-empty lowercase RFC 9110 `tchar` sequence (underscores allowed)." => HUFF_FLAG_LOWER_TCHAR: u8 = 1 << 5;
 }
 const HUFFMAN_CODES: [u32; 257] = [
     0x1ff8, 0x7fffd8, 0xfffffe2, 0xfffffe3, 0xfffffe4, 0xfffffe5, 0xfffffe6, 0xfffffe7, 0xfffffe8, 0xffffea, 0x3ffffffc, 0xfffffe9, 0xfffffea, 0x3ffffffd, 0xfffffeb, 0xfffffec, 0xfffffed, 0xfffffee, 0xfffffef,

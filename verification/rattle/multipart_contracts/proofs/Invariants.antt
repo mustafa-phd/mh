@@ -9,8 +9,12 @@ from Rattle.multipart_contracts.crate.given use
     find_multipart_part_headers_end-given,
     match_boundary_at-given,
     multipart_boundary_needs_quotes-given,
+    multipart_boundary_token_validate_slice-given,
     multipart_content_disposition_param_end-given,
+    multipart_field_rules_budget_loop-given,
     multipart_kmp_boundary_search-given,
+    multipart_part_headers_scan_slice-given,
+    multipart_quoted_string_unescape_len-given,
     multipart_streaming_state_step_loop-given,
     parse_multipart_header_line_bounds-given,
     parse_rfc8187_ext_delimiters-given,
@@ -202,4 +206,45 @@ content_disposition_param_scan_loop = record {
     × (now.pos ≤ now.n)
     × (now.count ≤ now.pos);
   loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub multipart_boundary_token_validate_slice {𝓁} : multipart_boundary_token_validate_slice-given {𝓁, _}
+multipart_boundary_token_validate_slice = record {
+  loop-i = λ now.
+    (now.n ≡ length now.boundary.now)
+    × (1 ≤ now.n)
+    × (now.n ≤ 70)
+    × (now.i ≤ now.n);
+  loop-i-measure = λ now. length now.boundary - now.i;
+}
+
+abbrev pub multipart_part_headers_scan_slice {𝓁} : multipart_part_headers_scan_slice-given {𝓁, _}
+multipart_part_headers_scan_slice = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.start ≤ now.pos)
+    × (now.pos ≤ now.n)
+    × (now.count ≤ now.max_headers);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub multipart_field_rules_budget_loop {𝓁} : multipart_field_rules_budget_loop-given {𝓁, _}
+multipart_field_rules_budget_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.part_sizes.now)
+    × (now.n ≡ length now.field_caps.now)
+    × (now.n ≡ length now.part_allowed.now)
+    × (now.i ≤ now.n)
+    × (now.total ≤ now.max_total_bytes);
+  loop-i-measure = λ now. length now.part_sizes - now.i;
+}
+
+abbrev pub multipart_quoted_string_unescape_len {𝓁} : multipart_quoted_string_unescape_len-given {𝓁, _}
+multipart_quoted_string_unescape_len = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.start + 1 ≤ now.i)
+    × (now.i ≤ now.n)
+    × (now.ulen ≤ now.i - now.start - 1);
+  loop-i-measure = λ now. length now.buf - now.i;
 }

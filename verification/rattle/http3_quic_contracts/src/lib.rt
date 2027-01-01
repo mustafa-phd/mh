@@ -894,6 +894,123 @@ pub fn h3_capsule_dispatch_loop(buf: &[u8], max_capsules: usize) -> Option<usize
     Some(count)
 }
 
+/// Stateful RFC 9484 `ADDRESS_ASSIGN` / `ADDRESS_REQUEST` capsule entry scanner modeling
+/// `marbhttp-h3/src/masque.rs::decode_ip_capsule_raw`.
+/// Walks `(request_id: varint, ip_version: u8, ip_addr: 4|16 bytes, prefix_len: u8)` entries,
+/// enforcing `ip_version in {4, 6}` and `prefix_len <= 32|128` (plus non-zero for assign),
+/// returning `Some(entry_count)`.
+#[total]
+pub fn masque_address_assign_capsule_scan(buf: &[u8], is_request: bool) -> Option<usize>
+    ensures { (cnt : ℕ) → result ≡ Some cnt → cnt * 7 ≤ length buf.now }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut count: usize = 0;
+    while pos < n {
+        let b0 = buf[pos];
+        let vlen: usize = 1usize << ((b0 >> 6) as u32);
+        if vlen > n - pos {
+            return None;
+        }
+        pos += vlen;
+        if pos >= n {
+            return None;
+        }
+        let ver = buf[pos];
+        pos += 1;
+        let addr_len: usize = if ver == 4 {
+            4
+        } else if ver == 6 {
+            16
+        } else {
+            return None;
+        };
+        if addr_len + 1 > n - pos {
+            return None;
+        }
+        let max_pfx: u8 = if ver == 4 { 32 } else { 128 };
+        let pfx = buf[pos + addr_len];
+        if pfx > max_pfx || (!is_request && pfx == 0) {
+            return None;
+        }
+        pos += addr_len + 1;
+        count += 1;
+    }
+    Some(count)
+}
+
+/// Stateful RFC 8941 `WT-Available-Protocols` SFV string-list scanner modeling
+/// `marbhttp-h3/src/webtransport.rs::parse_wt_available_protocols`.
+/// Walks comma-separated quoted SFV strings (`"proto"`) with backslash escape handling and OWS
+/// trimming, rejecting unterminated quotes, CTL bytes, or empty lists, returning `Some(proto_count)`.
+#[total]
+pub fn webtransport_protocols_sfv_scan(buf: &[u8], max_protos: usize) -> Option<usize>
+    ensures { length buf.now ≡ 0 → result ≡ None }
+    ensures { (cnt : ℕ) → result ≡ Some cnt → (1 ≤ cnt) × (cnt ≤ max_protos) }
+{
+    let n = buf.len();
+    if n == 0 || max_protos == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut count: usize = 0;
+    while i < n {
+        while i < n && (buf[i] == b' ' || buf[i] == b'\t') {
+            i += 1;
+        }
+        if i >= n || buf[i] != b'"' {
+            return None;
+        }
+        i += 1;
+        let mut closed = false;
+        while i < n {
+            let b = buf[i];
+            if b == b'\\' {
+                if i + 1 >= n {
+                    return None;
+                }
+                let esc = buf[i + 1];
+                if esc != b'"' && esc != b'\\' {
+                    return None;
+                }
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                i += 1;
+                closed = true;
+                break;
+            }
+            if b < 0x20 || b >= 0x7F {
+                return None;
+            }
+            i += 1;
+        }
+        if !closed || count >= max_protos {
+            return None;
+        }
+        count += 1;
+        while i < n && (buf[i] == b' ' || buf[i] == b'\t') {
+            i += 1;
+        }
+        if i < n {
+            if buf[i] != b',' {
+                return None;
+            }
+            i += 1;
+            if i == n {
+                return None;
+            }
+        }
+    }
+    if count == 0 {
+        None
+    } else {
+        Some(count)
+    }
+}
+
+
 
 
 

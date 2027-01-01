@@ -2,7 +2,7 @@
 # Shared CLI/target validation helpers for benchmark gate scripts
 # (`scripts/perf_stat_gate.sh` and `scripts/pgo_bolt_gate.sh`).
 
-DEFAULT_BINS="allbench,bodybench,h2bench,h3bench"
+DEFAULT_BINS="allbench,bodybench,h2bench,h3bench,framingbench"
 
 gate_require_val() {
     local tag="$1"
@@ -10,6 +10,26 @@ gate_require_val() {
     local val="${3:-}"
     if [ -z "$val" ]; then
         printf '[%s] ERROR: %s requires a non-empty value\n' "$tag" "$opt" >&2
+        exit 2
+    fi
+}
+
+gate_require_pos_int() {
+    local tag="$1"
+    local opt="$2"
+    local val="${3:-}"
+    if ! [[ "$val" =~ ^[1-9][0-9]*$ ]]; then
+        printf '[%s] ERROR: %s expects a positive integer >= 1, got: %s\n' "$tag" "$opt" "$val" >&2
+        exit 2
+    fi
+}
+
+gate_require_nonneg_float() {
+    local tag="$1"
+    local opt="$2"
+    local val="${3:-}"
+    if ! [[ "$val" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+        printf '[%s] ERROR: %s expects a non-negative finite number, got: %s\n' "$tag" "$opt" "$val" >&2
         exit 2
     fi
 }
@@ -27,7 +47,7 @@ gate_parse_bins() {
     local b
     for b in "${BINS[@]}"; do
         case "$b" in
-            allbench|bodybench|h2bench|h3bench) ;;
+            allbench|bodybench|h2bench|h3bench|framingbench) ;;
             *)
                 printf '[%s] ERROR: unsupported benchmark binary: %s (expected one of %s)\n' \
                     "$tag" "$b" "$DEFAULT_BINS" >&2

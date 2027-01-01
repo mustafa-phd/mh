@@ -1,6 +1,3 @@
-#[cfg(feature = "std")]
-use crate::io_err;
-
 use marbhttp_body_secure::codec::{AllowedEncodings, ContentEncoding, DEFAULT_MAX_GZIP_HEADER_BYTES};
 use marbhttp_body_secure::SecureDecompressionConfig;
 
@@ -159,11 +156,11 @@ fn secure_decompression_allowlist_and_gzip_header_cap_std_readers() {
     let mut r_tight = tight.gzip_reader(gz);
     let mut buf = Vec::new();
     let err = r_tight.read_to_end(&mut buf).unwrap_err();
-    io_err::assert_io_err(&err, ErrorKind::InvalidData, &CodecError::InvalidData);
+    crate::common::io::assert_io_err(&err, ErrorKind::InvalidData, &CodecError::InvalidData);
 
     let mut r_enc_tight = tight.reader_for_encoding(gz, b"x-gzip").unwrap();
     let err2 = r_enc_tight.read_to_end(&mut buf).unwrap_err();
-    io_err::assert_io_err(&err2, ErrorKind::InvalidData, &CodecError::InvalidData);
+    crate::common::io::assert_io_err(&err2, ErrorKind::InvalidData, &CodecError::InvalidData);
 
     let roomy = SecureDecompressionConfig::new().with_max_gzip_header_bytes(256);
     let mut r_ok = roomy.gzip_reader(gz);

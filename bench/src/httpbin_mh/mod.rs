@@ -1,9 +1,10 @@
 //! Ultra-fast, full-parity `marbhttp`-backed `httpbin` HTTP/1.x (HTTP/1.0 & HTTP/1.1) server
-//! powered by a non-blocking `epoll` event loop and pooled reusable per-connection buffers.
+//! powered by a non-blocking `epoll` (Linux) / `kqueue` (BSD/macOS) event loop and pooled reusable per-connection buffers.
 
 pub mod assets;
 pub mod handlers;
 pub mod json;
+pub mod kqueue;
 pub mod mt19937;
 pub mod parity;
 
@@ -492,32 +493,38 @@ fn parse_worker_count() -> usize {
             return n.clamp(1, 32);
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
     {
         std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 16)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")))]
     {
         1
     }
 }
 
 /// Serves incoming TCP connections on `addr` across `workers` event-loop threads using
-/// `SO_REUSEPORT` on Linux (falling back to a single listener when `workers <= 1` or on non-Linux).
+/// `SO_REUSEPORT` on Linux (`epoll`) and BSD/macOS (`kqueue`), falling back to a single
+/// listener when `workers <= 1` or on other platforms.
 pub fn serve_multi(addr: SocketAddr, workers: usize, stop: Option<Arc<AtomicBool>>) -> std::io::Result<()> {
     let workers = workers.max(1);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
     {
         if workers == 1 {
             let listener = TcpListener::bind(addr)?;
             return serve_listener(listener, stop);
         }
-        let first = epoll_sys::bind_reuseport_listener(addr)?;
+        #[cfg(target_os = "linux")]
+        let bind_fn = epoll_sys::bind_reuseport_listener;
+        #[cfg(not(target_os = "linux"))]
+        let bind_fn = kqueue::sys::bind_reuseport_listener;
+
+        let first = bind_fn(addr)?;
         let bound_addr = first.local_addr()?;
         let mut listeners = Vec::with_capacity(workers);
         listeners.push(first);
         for _ in 1..workers {
-            listeners.push(epoll_sys::bind_reuseport_listener(bound_addr)?);
+            listeners.push(bind_fn(bound_addr)?);
         }
         let mut handles = Vec::with_capacity(workers - 1);
         for listener in listeners.drain(1..) {
@@ -531,7 +538,7 @@ pub fn serve_multi(addr: SocketAddr, workers: usize, stop: Option<Arc<AtomicBool
         }
         res
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")))]
     {
         let _ = workers;
         let listener = TcpListener::bind(addr)?;
@@ -540,14 +547,19 @@ pub fn serve_multi(addr: SocketAddr, workers: usize, stop: Option<Arc<AtomicBool
 }
 
 /// Serves incoming TCP connections on `listener` using a non-blocking event loop
-/// and pooled reusable connection buffers until `stop` becomes `true` (if provided).
+/// (`epoll` on Linux, `kqueue` on BSD/macOS, `poll` fallback elsewhere) and pooled
+/// reusable connection buffers until `stop` becomes `true` (if provided).
 pub fn serve_listener(listener: TcpListener, stop: Option<Arc<AtomicBool>>) -> std::io::Result<()> {
     listener.set_nonblocking(true)?;
     #[cfg(target_os = "linux")]
     {
         serve_epoll(listener, stop)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
+    {
+        kqueue::sys::serve_kqueue(listener, stop)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")))]
     {
         serve_poll_fallback(listener, stop)
     }
@@ -603,16 +615,16 @@ impl PeerIp {
     }
 }
 
-struct Connection {
-    stream: TcpStream,
+pub(crate) struct Connection {
+    pub(crate) stream: TcpStream,
     peer_ip: PeerIp,
     state: ConnState,
     filled: usize,
     phase: ConnPhase,
     last_activity: Instant,
     phase_started: Instant,
-    #[cfg(target_os = "linux")]
-    interest: u32,
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
+    pub(crate) interest: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -648,18 +660,18 @@ impl Connection {
             phase: ConnPhase::ReadingHead,
             last_activity: now,
             phase_started: now,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
             interest: 0,
         }
     }
 
     #[inline]
-    fn want_read(&self) -> bool {
+    pub(crate) fn want_read(&self) -> bool {
         matches!(self.phase, ConnPhase::ReadingHead | ConnPhase::ReadingFixedBody { .. } | ConnPhase::ReadingBody { .. })
     }
 
     #[inline]
-    fn want_write(&self) -> bool {
+    pub(crate) fn want_write(&self) -> bool {
         match self.phase {
             ConnPhase::SendingContinue { .. } | ConnPhase::Writing { .. } | ConnPhase::ClosingError { .. } => true,
             ConnPhase::Dripping { write_pos, head_flushed, plan, .. } => {
@@ -1473,16 +1485,16 @@ mod epoll_sys {
     }
 }
 
-trait EventReactor {
+pub(crate) trait EventReactor {
     fn on_add(&mut self, conn: &mut Connection, token: u64) -> bool;
     fn on_update(&mut self, conn: &mut Connection, token: u64) -> bool;
     fn on_remove(&mut self, conn: &Connection);
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")))]
 struct NoopReactor;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")))]
 impl EventReactor for NoopReactor {
     #[inline]
     fn on_add(&mut self, _conn: &mut Connection, _token: u64) -> bool {
@@ -1499,7 +1511,7 @@ impl EventReactor for NoopReactor {
 }
 
 #[derive(Clone, Copy)]
-enum DriveReason {
+pub(crate) enum DriveReason {
     #[cfg(unix)]
     Io { err: bool, hup: bool },
     #[cfg(unix)]
@@ -1508,7 +1520,7 @@ enum DriveReason {
     Poll,
 }
 
-struct EventLoopState {
+pub(crate) struct EventLoopState {
     pool: ConnStatePool,
     conns: ConnSlab<Connection>,
     timer_heap: BinaryHeap<Reverse<(Instant, u64)>>,
@@ -1781,7 +1793,7 @@ fn serve_epoll(listener: TcpListener, stop: Option<Arc<AtomicBool>>) -> std::io:
     }
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))))]
 mod poll_sys {
     use std::io;
     use std::os::fd::RawFd;
@@ -1820,7 +1832,7 @@ mod poll_sys {
     }
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))))]
 fn serve_poll_fallback(listener: TcpListener, stop: Option<Arc<AtomicBool>>) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
 
@@ -1876,7 +1888,7 @@ fn serve_poll_fallback(listener: TcpListener, stop: Option<Arc<AtomicBool>>) -> 
     }
 }
 
-#[cfg(all(not(target_os = "linux"), not(unix)))]
+#[cfg(all(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")), not(unix)))]
 fn serve_poll_fallback(listener: TcpListener, stop: Option<Arc<AtomicBool>>) -> std::io::Result<()> {
     let mut reactor = NoopReactor;
     let mut state = EventLoopState::new();

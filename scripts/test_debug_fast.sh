@@ -22,7 +22,7 @@ Runs fast local debug verification without Cargo build-lock contention:
 Options:
   --doc-only             Only run parallel per-crate doctests across the 6 library crates.
   --no-default-features  Build and test with `--no-default-features` (split HTTP/1.x vs H2/H3).
-  --alloc                Build and test HTTP/1.x + H3 crates with `--no-default-features --features alloc`.
+  --alloc                Build and test HTTP/1.x + H2 + H3 crates with `--no-default-features --features alloc`.
   --all-features         Build and test HTTP/1.x + H2 with `--all-features` and H3 with `--features std,quinn-proto,quinn-proto-ring,quinn`.
   --no-cache             Bypass the content-addressed doctest cache and re-run all doctests.
   -h, --help             Show this help message and exit.
@@ -94,11 +94,11 @@ case "$FEATURE_MODE" in
     alloc)
         ALLOC_JSON="${TMP_DIR}/alloc.json"
         if [ "$DOC_ONLY" -eq 1 ]; then
-            cargo build --no-default-features --features alloc --lib -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h3 --message-format=json >"$ALLOC_JSON"
+            cargo build --no-default-features --features alloc --lib -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p marbhttp-h3 --message-format=json >"$ALLOC_JSON"
         else
-            cargo test --no-default-features --features alloc --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h3 --no-run --no-fail-fast --message-format=json >"$ALLOC_JSON"
+            cargo test --no-default-features --features alloc --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p marbhttp-h3 --no-run --no-fail-fast --message-format=json >"$ALLOC_JSON"
         fi
-        JSON_SPECS=("alloc:${ALLOC_JSON}:marbhttp_header,marbhttp_header_secure,marbhttp_body,marbhttp_body_secure,marbhttp_h3")
+        JSON_SPECS=("alloc:${ALLOC_JSON}:marbhttp_header,marbhttp_header_secure,marbhttp_body,marbhttp_body_secure,marbhttp_h2,marbhttp_h3")
         ;;
     all_features)
         AF_JSON="${TMP_DIR}/all_features.json"

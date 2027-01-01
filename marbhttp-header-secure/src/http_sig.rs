@@ -95,8 +95,8 @@ impl SignatureAlgorithm {
         }
     }
 }
-const SFV_INT_MAX: i64 = 999_999_999_999_999;
-const SFV_INT_MIN: i64 = -999_999_999_999_999;
+const SFV_INT_MAX: i64 = sfv::MAX_INT;
+const SFV_INT_MIN: i64 = sfv::MIN_INT;
 /// Maximum number of covered components accepted in a single signature base calculation.
 pub const MAX_COVERED_COMPONENTS: usize = 64;
 doc_err_enum! {

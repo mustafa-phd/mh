@@ -1,8 +1,3 @@
-#[cfg(feature = "std")]
-use crate::fail_reader;
-#[cfg(feature = "std")]
-use crate::io_err;
-
 use core::error::Error as _;
 use marbhttp_body_secure::digest::{constant_time_eq, DigestVerifier, DigestVerifyError, VerifyDigestBody, VerifyDigestBodyError};
 use marbhttp_body_secure::{Body, BodyDigestHasher, BodyFrame, DigestAlgorithms, Full, IterBody, SizeHint};
@@ -293,18 +288,18 @@ fn verify_digest_body_fused_channel_abort_and_reader_std_io() {
     let mut bad_r = VerifyDigestReader::new(&b"hellX"[..], DigestVerifier::from_content_digest(&cd).unwrap());
     let mut out2 = Vec::new();
     let err = bad_r.read_to_end(&mut out2).unwrap_err();
-    io_err::assert_io_err(&err, ErrorKind::InvalidData, &DigestVerifyError::DigestMismatch);
+    crate::common::io::assert_io_err(&err, ErrorKind::InvalidData, &DigestVerifyError::DigestMismatch);
     let err_again = bad_r.read(&mut [0u8; 8]).unwrap_err();
-    io_err::assert_io_err(&err_again, ErrorKind::InvalidData, &DigestVerifyError::DigestMismatch);
+    crate::common::io::assert_io_err(&err_again, ErrorKind::InvalidData, &DigestVerifyError::DigestMismatch);
     let err_empty = bad_r.read(&mut []).unwrap_err();
-    io_err::assert_io_err(&err_empty, ErrorKind::InvalidData, &DigestVerifyError::DigestMismatch);
+    crate::common::io::assert_io_err(&err_empty, ErrorKind::InvalidData, &DigestVerifyError::DigestMismatch);
 
     // VerifyDigestReader latches fatal inner I/O errors so subsequent reads fail with StreamAborted
-    let mut fail_r = VerifyDigestReader::from_content_digest(fail_reader::FailReader::new(ErrorKind::BrokenPipe, "pipe"), &cd).unwrap();
+    let mut fail_r = VerifyDigestReader::from_content_digest(crate::common::io::FailReader::new(ErrorKind::BrokenPipe, "pipe"), &cd).unwrap();
     let io_e = fail_r.read(&mut [0u8; 8]).unwrap_err();
     assert_eq!(io_e.kind(), ErrorKind::BrokenPipe);
     let latched_e = fail_r.read(&mut [0u8; 8]).unwrap_err();
-    io_err::assert_io_err(&latched_e, ErrorKind::InvalidData, &DigestVerifyError::StreamAborted);
+    crate::common::io::assert_io_err(&latched_e, ErrorKind::InvalidData, &DigestVerifyError::StreamAborted);
 }
 
 #[test]

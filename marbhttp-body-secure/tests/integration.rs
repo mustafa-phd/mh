@@ -1,35 +1,11 @@
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
-#[cfg(feature = "alloc")]
-#[path = "../../marbhttp-body/tests/common/body_drain.rs"]
-mod body_drain;
 #[path = "common/clock.rs"]
 mod clock;
-#[cfg(feature = "alloc")]
-#[path = "../../marbhttp-body/tests/common/codec_driver.rs"]
-mod codec_driver;
 #[path = "../../marbhttp-body/tests/common/mod.rs"]
 mod common;
-#[cfg(feature = "std")]
-#[path = "../../marbhttp-body/tests/common/fail_reader.rs"]
-mod fail_reader;
-#[path = "../../marbhttp-body/tests/common/form_driver.rs"]
-mod form_driver;
-#[cfg(feature = "std")]
-#[path = "../../marbhttp-body/tests/common/gzip_fixtures.rs"]
-mod gzip_fixtures;
-#[path = "../../marbhttp-body/tests/common/hash.rs"]
-mod hash_util;
-#[cfg(feature = "std")]
-#[path = "../../marbhttp-body/tests/common/io_err.rs"]
-mod io_err;
 mod mp_common;
-#[cfg(feature = "std")]
-#[path = "../../marbhttp-body/tests/common/scripted_reader.rs"]
-mod scripted_reader;
-#[path = "../../marbhttp-body/tests/common/test_sink.rs"]
-mod test_sink;
 
 #[path = "cases/api_coverage.rs"]
 mod api_coverage;

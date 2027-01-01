@@ -5,11 +5,14 @@ from Rattle.h3_transport_quic_contracts.crate.given use
     decode_quic_packet_number-given,
     decode_quic_varint_slice-given,
     decode_quic_varint_stream_count-given,
+    h3_settings_frame_pairs_scan_loop-given,
     h3_uni_stream_frame_scan-given,
+    quic_ack_range_gaps_validate_loop-given,
     quic_decode_long_header_slice-given,
     quic_decode_short_header_slice-given,
     quic_gro_drain_segments-given,
     quic_gso_batch_queue_loop-given,
+    quic_varint_stream_decode_loop-given,
     slice_coalesced_quic_packets_count-given
 from Rattle.h3_transport_quic_contracts.specs use decode_quic_varint_spec, decode_varint_bytes_go
 from RattleGenerated.Prelude use Some, drop, length, ◌+◌, ◌-◌, ◌^◌, ◌*◌, ◌<◌, ◌≡◌, ◌≤◌
@@ -103,4 +106,43 @@ h3_uni_stream_frame_scan = record {
     × (now.pos ≤ now.n)
     × (now.frames ≤ now.pos);
   loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub quic_varint_stream_decode_loop {𝓁} : quic_varint_stream_decode_loop-given {𝓁, _}
+quic_varint_stream_decode_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.count ≤ now.pos);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-k = λ now.
+    (1 ≤ now.k)
+    × (now.k ≤ now.need)
+    × (now.need ≤ 8);
+  loop-k-measure = λ now. now.need - now.k;
+}
+
+abbrev pub quic_ack_range_gaps_validate_loop {𝓁} : quic_ack_range_gaps_validate_loop-given {𝓁, _}
+quic_ack_range_gaps_validate_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.gaps.now)
+    × (now.n ≡ length now.ranges.now)
+    × (now.i ≤ now.n)
+    × (now.smallest ≤ now.largest_ack)
+    × (1 ≤ now.total_acked);
+  loop-i-measure = λ now. length now.gaps - now.i;
+}
+
+abbrev pub h3_settings_frame_pairs_scan_loop {𝓁} : h3_settings_frame_pairs_scan_loop-given {𝓁, _}
+h3_settings_frame_pairs_scan_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.count * 2 ≤ now.pos);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-k0 = λ now.
+    (1 ≤ now.k0)
+    × (now.k0 ≤ now.l0)
+    × (now.l0 ≤ 8);
+  loop-k0-measure = λ now. now.l0 - now.k0;
 }

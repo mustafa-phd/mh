@@ -114,7 +114,11 @@ pub enum IndexingMode {
     NeverIndexed,
 }
 doc_enum! { /// Error returned by shared HPACK / QPACK prefixed-string codecs.
-#[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum StringCodecError { Incomplete => "Input ended before the length prefix or string payload completed."; IntegerOverflow => "Length prefix overflowed `u64` or `usize`.";
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StringCodecError {
+    Incomplete => "Input ended before the length prefix or string payload completed.";
+    IntegerOverflow => "Length prefix overflowed `u64` or `usize`.";
     TooLarge => "Decoded string exceeded the caller-supplied maximum byte length."; InvalidHuffman => "Huffman payload contained an invalid code, EOS symbol, or invalid padding."; } }
 pub_consts! { "RFC 7541 §4.1 / RFC 9204 §3.2.1 per-entry dynamic table overhead in bytes." => DYNAMIC_ENTRY_OVERHEAD: usize = 32; }
 #[cfg(feature = "alloc")]
@@ -125,7 +129,8 @@ pub_consts! {
 "Provenance flag bit for [`FieldBlock::push_packed_pair_padded`]: value is guaranteed control-free with no leading/trailing OWS." => PROV_VALID_VALUE: u8 = 1 << 1;
 "Provenance flag bit for [`FieldBlock::push_packed_pair_padded`]: name is guaranteed not to be an HTTP/2 or HTTP/3 forbidden header." => PROV_NON_FORBIDDEN: u8 = 1 << 2;
 "Provenance flag bit for [`FieldBlock::push_packed_pair_padded`]: value consists exclusively of strict RFC 3986 `pchar` bytes." => PROV_VALID_PCHAR: u8 = 1 << 3;
-"Provenance flag bit for [`FieldBlock::push_packed_pair_padded`]: header had the never-indexed flag set." => PROV_NEVER_INDEXED: u8 = 1 << 4; "Inline header span capacity for [`FieldBlock`]." => FIELD_BLOCK_INLINE_HDRS: usize = 24; }
+"Provenance flag bit for [`FieldBlock::push_packed_pair_padded`]: header had the never-indexed flag set." => PROV_NEVER_INDEXED: u8 = 1 << 4;
+"Inline header span capacity for [`FieldBlock`]." => FIELD_BLOCK_INLINE_HDRS: usize = 24; }
 impl From<prefixed_int::PrefixedIntError> for StringCodecError {
     #[inline(always)]
     fn from(e: prefixed_int::PrefixedIntError) -> Self {
@@ -144,7 +149,12 @@ impl From<huffman::HuffmanError> for StringCodecError {
         }
     }
 }
-impl_error_display!(StringCodecError { Incomplete => "incomplete prefixed string", IntegerOverflow => "prefixed string integer overflow", TooLarge => "prefixed string exceeds maximum length", InvalidHuffman => "invalid Huffman string encoding" });
+impl_error_display!(StringCodecError {
+    Incomplete => "incomplete prefixed string",
+    IntegerOverflow => "prefixed string integer overflow",
+    TooLarge => "prefixed string exceeds maximum length",
+    InvalidHuffman => "invalid Huffman string encoding"
+});
 #[inline(never)]
 fn try_huff_stack_mid(input: &[u8], prefix_bits: u8, max_1b: usize, prefix_h: u8, out: &mut dyn ByteSink) -> Result<bool, SinkOverflow> {
     let mut buf = [0u8; 256];
@@ -663,11 +673,16 @@ pub const fn unpack_prov16(prov: u64) -> crate::binary_http::ValidationProvenanc
 pub mod varint {
     use crate::{bail_if, doc_err_enum, pub_consts, ByteSink};
 
-    pub_consts! { "Maximum representable QUIC variable-length integer (`2^62 - 1`)." => MAX_VARINT: u64 = (1u64 << 62) - 1; "Maximum value representable in a 1-byte QUIC VarInt (`2^6 - 1 = 63`)." => MAX_VARINT_1B: u64 = 63;
-    "Maximum value representable in a 2-byte QUIC VarInt (`2^14 - 1 = 16_383`)." => MAX_VARINT_2B: u64 = 16_383; "Maximum value representable in a 4-byte QUIC VarInt (`2^30 - 1 = 1_073_741_823`)." => MAX_VARINT_4B: u64 = 1_073_741_823; }
+    pub_consts! {
+        "Maximum representable QUIC variable-length integer (`2^62 - 1`)." => MAX_VARINT: u64 = (1u64 << 62) - 1;
+        "Maximum value representable in a 1-byte QUIC VarInt (`2^6 - 1 = 63`)." => MAX_VARINT_1B: u64 = 63;
+        "Maximum value representable in a 2-byte QUIC VarInt (`2^14 - 1 = 16_383`)." => MAX_VARINT_2B: u64 = 16_383;
+        "Maximum value representable in a 4-byte QUIC VarInt (`2^30 - 1 = 1_073_741_823`)." => MAX_VARINT_4B: u64 = 1_073_741_823;
+    }
     doc_err_enum! { /// Error returned when encoding or decoding a QUIC variable-length integer.
     #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum VarIntError { Incomplete => "Input ended before the variable-length integer completed.", "incomplete QUIC variable-length integer";
-        Overflow => "Integer value exceeded `2^62 - 1`.", "QUIC variable-length integer overflow"; NonMinimal => "Variable-length integer did not use minimal-length encoding.", "non-minimal QUIC variable-length integer encoding";
+        Overflow => "Integer value exceeded `2^62 - 1`.", "QUIC variable-length integer overflow";
+        NonMinimal => "Variable-length integer did not use minimal-length encoding.", "non-minimal QUIC variable-length integer encoding";
         BufferTooSmall => "Destination buffer was too small for the encoded integer.", "destination buffer too small for QUIC variable-length integer"; } }
     crate::impl_from_sink_overflow!(VarIntError => BufferTooSmall);
     #[doc = "Returns the encoded byte length (`1`, `2`, `4`, or `8`) for `v`, or `None` if `v > MAX_VARINT`."]
@@ -807,7 +822,8 @@ pub mod capsule {
     }
     doc_err_enum! { /// Error returned when framing or reassembling an RFC 9297 HTTP Capsule.
     #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum CapsuleCodecError { Incomplete => "Input ended before the capsule header or payload completed.", "incomplete HTTP capsule";
-        TooLarge => "Capsule payload length exceeded the configured maximum or `usize::MAX`.", "HTTP capsule exceeds configured maximum length"; VarIntOverflow => "Capsule type or payload length exceeded `2^62 - 1`.", "HTTP capsule varint overflow";
+        TooLarge => "Capsule payload length exceeded the configured maximum or `usize::MAX`.", "HTTP capsule exceeds configured maximum length";
+        VarIntOverflow => "Capsule type or payload length exceeded `2^62 - 1`.", "HTTP capsule varint overflow";
         BufferTooSmall => "Destination buffer was too small for the encoded capsule.", "destination buffer too small for HTTP capsule"; } }
     impl From<VarIntError> for CapsuleCodecError {
         #[inline(always)]

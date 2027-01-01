@@ -3,6 +3,8 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.chunked_body_contracts.crate.given use
     accumulate_chunk_hex_digits_bounded-given,
+    chunked_stream_frame_walk_slice-given,
+    chunked_trailer_lines_validate_slice-given,
     parse_chunk_size_prefix_with_ext-given,
     parse_chunk_size_slice-given,
     scan_chunk_ext_qchars-given,
@@ -73,4 +75,23 @@ accumulate_chunk_hex_digits_bounded = record {
     × (now.end ≤ length now.buf.now)
     × (now.acc ≤ now.max_chunk_size);
   loop-i-measure = λ now. now.end - now.i;
+}
+
+abbrev pub chunked_stream_frame_walk_slice {𝓁} : chunked_stream_frame_walk_slice-given {𝓁, _}
+chunked_stream_frame_walk_slice = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.body_total ≤ now.max_body_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub chunked_trailer_lines_validate_slice {𝓁} : chunked_trailer_lines_validate_slice-given {𝓁, _}
+chunked_trailer_lines_validate_slice = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.start ≤ now.pos)
+    × (now.pos ≤ now.n)
+    × (now.count ≤ now.max_trailers);
+  loop-pos-measure = λ now. length now.buf - now.pos;
 }
