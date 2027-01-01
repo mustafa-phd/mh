@@ -320,15 +320,15 @@ impl ConnState {
     #[inline]
     pub(crate) fn shrink_for_idle(&mut self, filled: usize) {
         if self.body_buf.capacity() > MAX_IDLE_BUF_CAP {
-            let old = std::mem::take(&mut self.body_buf);
+            let old = std::mem::replace(&mut self.body_buf, Vec::with_capacity(INITIAL_BODY_CAP));
             return_large_buf(old);
         }
         if self.json_buf.capacity() > MAX_IDLE_BUF_CAP {
-            let old = std::mem::take(&mut self.json_buf);
+            let old = std::mem::replace(&mut self.json_buf, Vec::with_capacity(INITIAL_JSON_CAP));
             return_large_buf(old);
         }
         if self.resp_buf.capacity() > MAX_IDLE_BUF_CAP {
-            let old = std::mem::take(&mut self.resp_buf);
+            let old = std::mem::replace(&mut self.resp_buf, Vec::with_capacity(INITIAL_RESP_CAP));
             return_large_buf(old);
         }
         if self.comp_buf.capacity() > MAX_IDLE_BUF_CAP {
@@ -524,7 +524,7 @@ pub fn serve_multi_ready<F: FnOnce(SocketAddr)>(addr: SocketAddr, workers: usize
             return serve_listener(listener, stop);
         }
         #[cfg(target_os = "linux")]
-        let bind_fn = epoll_sys::bind_reuseport_listener;
+        let bind_fn = crate::epoll_util::bind_reuseport_listener;
         #[cfg(not(target_os = "linux"))]
         let bind_fn = kqueue::sys::bind_reuseport_listener;
 
@@ -1405,203 +1405,6 @@ impl<T> ConnSlab<T> {
     }
 }
 
-#[cfg(target_os = "linux")]
-mod epoll_sys {
-    use std::io;
-    use std::net::{SocketAddr, TcpListener};
-    use std::os::fd::{FromRawFd, RawFd};
-
-    pub const EPOLL_CLOEXEC: i32 = 0x80000;
-    pub const EPOLL_CTL_ADD: i32 = 1;
-    pub const EPOLL_CTL_DEL: i32 = 2;
-    pub const EPOLL_CTL_MOD: i32 = 3;
-
-    pub const EPOLLIN: u32 = 0x001;
-    pub const EPOLLOUT: u32 = 0x004;
-    pub const EPOLLERR: u32 = 0x008;
-    pub const EPOLLHUP: u32 = 0x010;
-    pub const EPOLLRDHUP: u32 = 0x2000;
-
-    const AF_INET: i32 = 2;
-    const AF_INET6: i32 = 10;
-    const SOCK_STREAM: i32 = 1;
-    const SOCK_CLOEXEC: i32 = 0x80000;
-    const SOL_SOCKET: i32 = 1;
-    const SO_REUSEADDR: i32 = 2;
-    const SO_REUSEPORT: i32 = 15;
-    const LISTEN_BACKLOG: i32 = 1024;
-
-    #[repr(C)]
-    struct SockAddrIn {
-        sin_family: u16,
-        sin_port: u16,
-        sin_addr: u32,
-        sin_zero: [u8; 8],
-    }
-
-    #[repr(C)]
-    struct SockAddrIn6 {
-        sin6_family: u16,
-        sin6_port: u16,
-        sin6_flowinfo: u32,
-        sin6_addr: [u8; 16],
-        sin6_scope_id: u32,
-    }
-
-    #[cfg_attr(target_arch = "x86_64", repr(C, packed))]
-    #[cfg_attr(not(target_arch = "x86_64"), repr(C))]
-    #[derive(Clone, Copy)]
-    pub struct EpollEvent {
-        pub events: u32,
-        pub data: u64,
-    }
-
-    unsafe extern "C" {
-        fn epoll_create1(flags: i32) -> i32;
-        fn epoll_ctl(epfd: i32, op: i32, fd: i32, event: *mut EpollEvent) -> i32;
-        fn epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeout: i32) -> i32;
-        fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
-        fn setsockopt(fd: i32, level: i32, optname: i32, optval: *const std::ffi::c_void, optlen: u32) -> i32;
-        fn bind(fd: i32, addr: *const std::ffi::c_void, addrlen: u32) -> i32;
-        fn listen(fd: i32, backlog: i32) -> i32;
-        fn close(fd: i32) -> i32;
-    }
-
-    /// Binds a TCP listener with `SO_REUSEADDR` and `SO_REUSEPORT` for multi-worker epoll scaling.
-    pub fn bind_reuseport_listener(addr: SocketAddr) -> io::Result<TcpListener> {
-        let domain = match addr {
-            SocketAddr::V4(_) => AF_INET,
-            SocketAddr::V6(_) => AF_INET6,
-        };
-        // SAFETY: `socket` takes integer constants (`AF_INET`/`AF_INET6`, `SOCK_STREAM | SOCK_CLOEXEC`, 0)
-        // with no pointer arguments; a non-negative return value is a newly created owned socket fd.
-        let fd = unsafe { socket(domain, SOCK_STREAM | SOCK_CLOEXEC, 0) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let one: i32 = 1;
-        for opt in [SO_REUSEADDR, SO_REUSEPORT] {
-            // SAFETY: `fd` is a valid open socket fd; `&one` points to an initialized `i32` of size 4
-            // valid for the duration of the `setsockopt` call.
-            let rc = unsafe { setsockopt(fd, SOL_SOCKET, opt, (&raw const one).cast(), std::mem::size_of::<i32>() as u32) };
-            if rc < 0 {
-                let err = io::Error::last_os_error();
-                // SAFETY: `fd` is uniquely owned here and not yet transferred to `TcpListener`; close once on error.
-                let _ = unsafe { close(fd) };
-                return Err(err);
-            }
-        }
-        let bind_rc = match addr {
-            SocketAddr::V4(v4) => {
-                let sa = SockAddrIn { sin_family: AF_INET as u16, sin_port: v4.port().to_be(), sin_addr: u32::from_ne_bytes(v4.ip().octets()), sin_zero: [0u8; 8] };
-                // SAFETY: `fd` is a valid open IPv4 socket fd; `&sa` is an initialized `sockaddr_in`
-                // with exact byte size `size_of::<SockAddrIn>()` valid for the duration of `bind`.
-                unsafe { bind(fd, (&raw const sa).cast(), std::mem::size_of::<SockAddrIn>() as u32) }
-            }
-            SocketAddr::V6(v6) => {
-                let sa = SockAddrIn6 { sin6_family: AF_INET6 as u16, sin6_port: v6.port().to_be(), sin6_flowinfo: v6.flowinfo().to_be(), sin6_addr: v6.ip().octets(), sin6_scope_id: v6.scope_id() };
-                // SAFETY: `fd` is a valid open IPv6 socket fd; `&sa` is an initialized `sockaddr_in6`
-                // with exact byte size `size_of::<SockAddrIn6>()` valid for the duration of `bind`.
-                unsafe { bind(fd, (&raw const sa).cast(), std::mem::size_of::<SockAddrIn6>() as u32) }
-            }
-        };
-        if bind_rc < 0 {
-            let err = io::Error::last_os_error();
-            // SAFETY: `fd` is uniquely owned here and not yet transferred to `TcpListener`; close once on error.
-            let _ = unsafe { close(fd) };
-            return Err(err);
-        }
-        // SAFETY: `fd` is a valid bound TCP socket fd; `listen` takes only integer arguments.
-        let listen_rc = unsafe { listen(fd, LISTEN_BACKLOG) };
-        if listen_rc < 0 {
-            let err = io::Error::last_os_error();
-            // SAFETY: `fd` is uniquely owned here and not yet transferred to `TcpListener`; close once on error.
-            let _ = unsafe { close(fd) };
-            return Err(err);
-        }
-        // SAFETY: `fd` is a valid, bound, listening TCP socket fd uniquely owned by this function;
-        // ownership is transferred exactly once to `TcpListener`.
-        Ok(unsafe { TcpListener::from_raw_fd(fd) })
-    }
-
-    pub struct Epoll {
-        fd: RawFd,
-    }
-
-    impl Epoll {
-        pub fn new() -> io::Result<Self> {
-            // SAFETY: `epoll_create1(EPOLL_CLOEXEC)` is a Linux syscall taking only an integer
-            // flags bitmask with no pointer arguments; a non-negative return value is a newly
-            // allocated, uniquely owned epoll fd that `Epoll::drop` will close.
-            let fd = unsafe { epoll_create1(EPOLL_CLOEXEC) };
-            if fd < 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(Self { fd })
-            }
-        }
-
-        pub fn add(&self, target: RawFd, events: u32, token: u64) -> io::Result<()> {
-            let mut ev = EpollEvent { events, data: token };
-            // SAFETY: `self.fd` is a valid owned epoll fd; `&mut ev` points to a fully
-            // initialized, ABI-compatible `EpollEvent` (matching Linux `struct epoll_event`)
-            // valid for the duration of `epoll_ctl(EPOLL_CTL_ADD)`, and the kernel validates `target`.
-            let rc = unsafe { epoll_ctl(self.fd, EPOLL_CTL_ADD, target, &mut ev) };
-            if rc < 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(())
-            }
-        }
-
-        pub fn modify(&self, target: RawFd, events: u32, token: u64) -> io::Result<()> {
-            let mut ev = EpollEvent { events, data: token };
-            // SAFETY: `self.fd` is a valid owned epoll fd; `&mut ev` points to a fully
-            // initialized, ABI-compatible `EpollEvent` (matching Linux `struct epoll_event`)
-            // valid for the duration of `epoll_ctl(EPOLL_CTL_MOD)`, and the kernel validates `target`.
-            let rc = unsafe { epoll_ctl(self.fd, EPOLL_CTL_MOD, target, &mut ev) };
-            if rc < 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(())
-            }
-        }
-
-        pub fn del(&self, target: RawFd) {
-            // SAFETY: `self.fd` is a valid owned epoll fd; Linux 2.6.9+ ignores the `event`
-            // pointer for `EPOLL_CTL_DEL`, so passing a null pointer is valid, and the kernel
-            // validates `target`.
-            let _ = unsafe { epoll_ctl(self.fd, EPOLL_CTL_DEL, target, std::ptr::null_mut()) };
-        }
-
-        pub fn wait(&self, events: &mut [EpollEvent], timeout_ms: i32) -> io::Result<usize> {
-            // SAFETY: `self.fd` is a valid owned epoll fd; `events` is a uniquely borrowed,
-            // initialized `&mut [EpollEvent]` slice so `events.as_mut_ptr()` is non-null and
-            // writable for `events.len()` entries (callers pass a bounded 256-element buffer
-            // within `i32::MAX`), and `epoll_wait` writes at most `maxevents` initialized items.
-            let rc = unsafe { epoll_wait(self.fd, events.as_mut_ptr(), events.len() as i32, timeout_ms) };
-            if rc < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    Ok(0)
-                } else {
-                    Err(err)
-                }
-            } else {
-                Ok(rc as usize)
-            }
-        }
-    }
-
-    impl Drop for Epoll {
-        fn drop(&mut self) {
-            // SAFETY: `self.fd` is a valid epoll fd uniquely owned by `self` (created by
-            // `epoll_create1` in `Epoll::new`) and is closed exactly once here during `Drop`.
-            let _ = unsafe { close(self.fd) };
-        }
-    }
-}
-
 pub(crate) trait EventReactor {
     fn on_add(&mut self, conn: &mut Connection, token: u64) -> bool;
     fn on_update(&mut self, conn: &mut Connection, token: u64) -> bool;
@@ -1665,14 +1468,19 @@ impl EventLoopState {
     /// O(1) amortized next-deadline lookup via min-heap (zero scan when no timers are active).
     #[cfg(unix)]
     #[inline]
-    fn next_timeout_ms(&mut self, now: Instant, max_wait_ms: i32) -> i32 {
+    fn next_timeout_ms(&mut self, max_wait_ms: i32) -> i32 {
+        if self.timer_heap.is_empty() {
+            return max_wait_ms;
+        }
         let mut timeout_ms = max_wait_ms;
+        let mut now_opt: Option<Instant> = None;
         while let Some(&Reverse((dl, tok))) = self.timer_heap.peek() {
             let valid = self.conns.get(tok).is_some_and(|c| c.next_deadline() == Some(dl));
             if !valid {
                 self.timer_heap.pop();
                 continue;
             }
+            let now = *now_opt.get_or_insert_with(Instant::now);
             if dl <= now {
                 timeout_ms = 0;
             } else {
@@ -1818,14 +1626,14 @@ impl EventLoopState {
 
 #[cfg(target_os = "linux")]
 struct EpollReactor {
-    epoll: epoll_sys::Epoll,
+    epoll: crate::epoll_util::Epoll,
 }
 
 #[cfg(target_os = "linux")]
 impl EpollReactor {
     #[inline]
     fn compute_interest(conn: &Connection) -> u32 {
-        use epoll_sys::{EPOLLIN, EPOLLOUT, EPOLLRDHUP};
+        use crate::epoll_util::{EPOLLIN, EPOLLOUT, EPOLLRDHUP};
         let mut mask = EPOLLRDHUP;
         if conn.want_read() {
             mask |= EPOLLIN;
@@ -1873,7 +1681,7 @@ impl EventReactor for EpollReactor {
 fn serve_epoll(listener: TcpListener, stop: Option<Arc<AtomicBool>>) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
 
-    use epoll_sys::{Epoll, EpollEvent, EPOLLERR, EPOLLHUP, EPOLLIN};
+    use crate::epoll_util::{Epoll, EpollEvent, EPOLLERR, EPOLLHUP, EPOLLIN};
 
     const LISTENER_TOKEN: u64 = 0;
 
@@ -1890,7 +1698,7 @@ fn serve_epoll(listener: TcpListener, stop: Option<Arc<AtomicBool>>) -> std::io:
         }
 
         let max_wait_ms: i32 = if stop.is_some() { 5 } else { 50 };
-        let timeout_ms = state.next_timeout_ms(Instant::now(), max_wait_ms);
+        let timeout_ms = state.next_timeout_ms(max_wait_ms);
         let n = reactor.epoll.wait(&mut events, timeout_ms)?;
         let now = Instant::now();
         refresh_cached_date_if_due(now);
@@ -1966,7 +1774,7 @@ fn serve_poll_fallback(listener: TcpListener, stop: Option<Arc<AtomicBool>>) -> 
             return Ok(());
         }
         let max_wait_ms: i32 = if stop.is_some() { 5 } else { 50 };
-        let timeout_ms = state.next_timeout_ms(Instant::now(), max_wait_ms);
+        let timeout_ms = state.next_timeout_ms(max_wait_ms);
 
         pollfds.clear();
         tokens.clear();
@@ -2158,7 +1966,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn multi_worker_reuseport_serves_concurrent_requests() {
-        let probe = epoll_sys::bind_reuseport_listener("127.0.0.1:0".parse().expect("addr")).expect("bind reuseport");
+        let probe = crate::epoll_util::bind_reuseport_listener("127.0.0.1:0".parse().expect("addr")).expect("bind reuseport");
         let addr = probe.local_addr().expect("local_addr");
         drop(probe);
 

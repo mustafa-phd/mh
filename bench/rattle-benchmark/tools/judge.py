@@ -70,9 +70,34 @@ HEX_RE = re.compile(r'"?[0-9a-f]{32,128}"?')
 HTTP_DATE_RE = re.compile(r"[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT")
 
 
+class _RawHTTPResponse(http.client.HTTPResponse):
+    """Return single-response 100 Continue replies (e.g. /status/100) directly
+    instead of looping until RemoteDisconnected."""
+
+    def begin(self):
+        if self.headers is not None:
+            return
+        peek = self.fp.peek(16)
+        if peek.startswith((b"HTTP/1.1 100 ", b"HTTP/1.0 100 ")):
+            version, status, reason = self._read_status()
+            self.code = self.status = status
+            self.reason = reason.strip()
+            self.version = 10 if version in ("HTTP/1.0", "HTTP/0.9") else 11
+            self.headers = self.msg = http.client.parse_headers(self.fp)
+            self.chunked = False
+            self.length = 0
+            self.will_close = True
+            return
+        super().begin()
+
+
+class _RawHTTPConnection(http.client.HTTPConnection):
+    response_class = _RawHTTPResponse
+
+
 def send(base, item, timeout=20):
     u = urlparse(base)
-    conn = http.client.HTTPConnection(u.hostname, u.port, timeout=timeout)
+    conn = _RawHTTPConnection(u.hostname, u.port, timeout=timeout)
     body = base64.b64decode(item["body"])
     try:
         conn.putrequest(item["method"], item["path"], skip_host=True, skip_accept_encoding=True)

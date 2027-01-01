@@ -3042,7 +3042,7 @@ fn h2_wt_capsule_pair() -> Result<&'static (marbhttp_h2::H2Connection, marbhttp_
     use marbhttp_h2::{H2Config, H2Connection};
     static PAIR: std::sync::OnceLock<Result<(H2Connection, H2Connection, u32), String>> = std::sync::OnceLock::new();
     PAIR.get_or_init(|| {
-        let (mut cap_srv, mut cap_cli) = h2_establish_pair(H2Config::new().with_enable_connect_protocol(true), H2Config::new().with_enable_connect_protocol(true), true)?;
+        let (mut cap_srv, mut cap_cli) = h2_establish_pair(H2Config::new().with_enable_connect_protocol(true).with_wt_max_sessions(4), H2Config::new().with_enable_connect_protocol(true).with_wt_max_sessions(4), true)?;
         let mut cw = Vec::new();
         let csid =
             dbg_ctx("h2 cap connect", cap_cli.send_request(&[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/wt")], false, &mut cw))?;

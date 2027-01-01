@@ -620,10 +620,14 @@ run_h3i_against_server() {
         echo "error: failed to generate h3i qlog replay file at $qlog_path" >&2
         return 1
     fi
+    if ! grep -q 'qlog_format' "$qlog_path"; then
+        echo "error: generated h3i qlog replay file at $qlog_path missing qlog_format header" >&2
+        return 1
+    fi
     local h3i_out=""
     local h3i_rc=0
     h3i_out="$("$h3i_bin" "example.com:${h3_port}" --connect-to "127.0.0.1:${h3_port}" --verify-peer=false --qlog-input "$qlog_path" 2>&1)" || h3i_rc=$?
-    if [ "$h3i_rc" -ne 0 ] || ! printf '%s\n' "$h3i_out" | grep -qE '(:status|status)[^0-9]*200'; then
+    if [ "$h3i_rc" -ne 0 ] || ! printf '%s\n' "$h3i_out" | grep -qE '(:status|status)[^0-9]*200' || printf '%s\n' "$h3i_out" | grep -qE '(:status|status)[^0-9]*(4[0-9]{2}|5[0-9]{2})'; then
         printf '%s\n' "$h3i_out" >&2
         if [ "$h3i_rc" -ne 0 ]; then
             return "$h3i_rc"
@@ -636,6 +640,7 @@ run_h3i_against_server() {
 prepare_quic_interop_adapter() {
     local adapter_dir="$1"
     local proto_bin="$2"
+    local image_name="${QUIC_INTEROP_IMAGE:-marbhttp-quic-interop:local}"
     mkdir -p "$adapter_dir"
     cat > "$adapter_dir/run_endpoint.sh" <<EOF
 #!/usr/bin/env bash
@@ -643,14 +648,21 @@ set -euo pipefail
 exec "${proto_bin}" --quic-interop-endpoint
 EOF
     chmod +x "$adapter_dir/run_endpoint.sh"
-    python3 -B - "$adapter_dir" <<'PY'
+    cat > "$adapter_dir/Dockerfile" <<'EOF'
+FROM debian:bookworm-slim
+COPY run_endpoint.sh /run_endpoint.sh
+RUN chmod +x /run_endpoint.sh
+ENTRYPOINT ["/run_endpoint.sh"]
+EOF
+    python3 -B - "$adapter_dir" "$image_name" <<'PY'
 import json, os, sys
 adapter_dir = os.path.abspath(sys.argv[1])
+image_name = sys.argv[2]
 impls = {
     "marbhttp": {
-        "role": "both",
+        "image": image_name,
         "url": "https://github.com/mustafa-phd/mh",
-        "endpoint": os.path.join(adapter_dir, "run_endpoint.sh"),
+        "role": "both",
     }
 }
 with open(os.path.join(adapter_dir, "implementations.json"), "w", encoding="utf-8") as fh:
@@ -658,6 +670,20 @@ with open(os.path.join(adapter_dir, "implementations.json"), "w", encoding="utf-
     fh.write("\n")
 PY
     printf '%s\n' "${adapter_dir}/implementations.json"
+}
+
+run_quic_interop_runner() {
+    local qir_bin="$1"
+    local adapter_dir="$2"
+    local impls_json="$3"
+    local tests_csv="${4:-handshake,http3}"
+    local results_json="${adapter_dir}/results.json"
+    local logs_dir="${adapter_dir}/logs"
+    mkdir -p "$logs_dir"
+    # Official quic-interop-runner CLI: `-j <file>` is the JSON results output path (NOT implementations.json),
+    # `-l <dir>` is the log directory, `-t` selects test cases, and `-s`/`-c` select server/client names.
+    QUIC_INTEROP_IMPLEMENTATIONS="$impls_json" \
+        "$qir_bin" -j "$results_json" -l "$logs_dir" -t "$tests_csv" -s marbhttp -c marbhttp
 }
 
 run_qpack_diff_oracle() {
@@ -669,6 +695,7 @@ run_qpack_diff_oracle() {
     local qifs_bin="${work_dir}/encoded.qifs"
     local mh_out="${work_dir}/mh_decoded.qif"
     local ext_out="${work_dir}/ext_decoded.qif"
+    local bad_qifs="${work_dir}/malformed.qifs"
 
     cat > "$qif_in" <<'EOF'
 :method	GET
@@ -678,6 +705,7 @@ run_qpack_diff_oracle() {
 user-agent	marbhttp-qpack-oracle/1.0
 accept-encoding	gzip, deflate, br, zstd
 x-custom-token	alpha-beta-gamma-0123456789
+x-trace-parent	00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
 
 :method	POST
 :scheme	https
@@ -686,13 +714,38 @@ x-custom-token	alpha-beta-gamma-0123456789
 user-agent	marbhttp-qpack-oracle/1.0
 content-type	application/json; charset=utf-8
 x-custom-token	alpha-beta-gamma-0123456789
-cookie	session=abc123; theme=dark
+x-trace-parent	00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
+cookie	session=abc123
+cookie	theme=dark; lang=en-US
+x-empty	
+
+:method	PUT
+:scheme	https
+:path	/api/v1/items/42
+:authority	example.com
+user-agent	marbhttp-qpack-oracle/1.0
+x-custom-token	alpha-beta-gamma-0123456789
+if-match	"etag-9876543210abcdef"
+x-tenant-id	tenant-prod-us-east-1
 
 :status	200
 content-type	application/json
 cache-control	public, max-age=3600, stale-while-revalidate=60
 vary	accept-encoding, origin
 x-request-id	req-9f8e7d6c5b4a3210
+set-cookie	sid=xyz789; Path=/; HttpOnly; Secure; SameSite=Strict
+
+:status	304
+etag	"etag-9876543210abcdef"
+cache-control	public, max-age=3600, stale-while-revalidate=60
+vary	accept-encoding, origin
+x-request-id	req-9f8e7d6c5b4a3210
+
+:status	429
+retry-after	120
+content-type	application/problem+json
+x-ratelimit-remaining	0
+x-tenant-id	tenant-prod-us-east-1
 EOF
 
     "$proto_bin" --qpack-encode-qifs < "$qif_in" > "$qifs_bin"
@@ -708,7 +761,7 @@ EOF
         "$oracle_bin" < "$qifs_bin" > "$ext_out"
     fi
 
-    python3 -B - "$mh_out" "$ext_out" <<'PY'
+    python3 -B - "$mh_out" "$ext_out" <<'PY' || return 1
 import sys
 
 def parse_qif(path: str):
@@ -734,13 +787,20 @@ def parse_qif(path: str):
 
 mh_blocks = parse_qif(sys.argv[1])
 ext_blocks = parse_qif(sys.argv[2])
-if not mh_blocks:
-    raise SystemExit("marbhttp QPACK decoder produced 0 header blocks")
-if not ext_blocks:
-    raise SystemExit("external QPACK oracle produced 0 header blocks")
+if len(mh_blocks) < 6:
+    raise SystemExit(f"marbhttp QPACK decoder produced too few header blocks: {len(mh_blocks)} < 6")
+if len(ext_blocks) < 6:
+    raise SystemExit(f"external QPACK oracle produced too few header blocks: {len(ext_blocks)} < 6")
 if mh_blocks != ext_blocks:
     raise SystemExit(f"QPACK differential mismatch:\n  marbhttp={mh_blocks!r}\n  external={ext_blocks!r}")
 PY
+
+    # Malformed QIFS rejection check (truncated 5-byte frame header; valid QIFS frames require 12-byte header)
+    printf '\x00\x00\x00\x00\x01' > "$bad_qifs"
+    if "$proto_bin" --qpack-decode-qifs < "$bad_qifs" >/dev/null 2>&1; then
+        echo "error: marbhttp QPACK decoder accepted truncated malformed QIFS frame" >&2
+        return 1
+    fi
 }
 
 resolve_rattle_module_dir() {
@@ -1081,7 +1141,12 @@ elif [ "${1:-}" = "--qpack-encode-qifs" ]; then
     cat
     exit 0
 elif [ "${1:-}" = "--qpack-decode-qifs" ]; then
-    cat
+    payload="$(cat)"
+    if [ "${#payload}" -lt 12 ]; then
+        echo "malformed QIFS frame" >&2
+        exit 1
+    fi
+    printf '%s\n' "$payload"
     exit 0
 fi
 exit 1
@@ -1120,15 +1185,47 @@ EOF
         return 1
     fi
 
-    # Verify quic-interop-runner adapter generation
+    # Verify quic-interop-runner adapter generation & CLI flag contract (-j is output results.json)
     local qir_impls
     qir_impls="$(prepare_quic_interop_adapter "$st_tmp/qir_adapter" "$st_tmp/mock_proto")"
-    if [ ! -x "$st_tmp/qir_adapter/run_endpoint.sh" ] || [ ! -s "$qir_impls" ]; then
+    if [ ! -x "$st_tmp/qir_adapter/run_endpoint.sh" ] || [ ! -s "$st_tmp/qir_adapter/Dockerfile" ] || [ ! -s "$qir_impls" ]; then
         echo "error: self-test failed: prepare_quic_interop_adapter did not generate adapter files" >&2
         return 1
     fi
     grep -q -- '--quic-interop-endpoint' "$st_tmp/qir_adapter/run_endpoint.sh" || {
         echo "error: self-test failed: run_endpoint.sh missing --quic-interop-endpoint" >&2
+        return 1
+    }
+    python3 -B - "$qir_impls" <<'PY' || return 1
+import json, sys
+doc = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+m = doc.get("marbhttp", {})
+assert m.get("image"), f"QIR implementations.json missing image: {doc}"
+assert m.get("role") == "both", f"QIR implementations.json bad role: {doc}"
+assert m.get("url"), f"QIR implementations.json missing url: {doc}"
+assert "endpoint" not in m, f"QIR implementations.json must not use invalid endpoint key: {doc}"
+PY
+    cat > "$st_tmp/mock_qir" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+out_json=""
+log_dir=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -j) out_json="$2"; shift 2 ;;
+        -l) log_dir="$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+if [ -z "$out_json" ] || [ "$(basename "$out_json")" = "implementations.json" ] || [ -z "$log_dir" ]; then
+    echo "bad QIR flags: -j=$out_json -l=$log_dir" >&2
+    exit 1
+fi
+printf '{"results":[]}\n' > "$out_json"
+EOF
+    chmod +x "$st_tmp/mock_qir"
+    run_quic_interop_runner "$st_tmp/mock_qir" "$st_tmp/qir_adapter" "$qir_impls" "handshake,http3" || {
+        echo "error: self-test failed: run_quic_interop_runner passed incompatible flags" >&2
         return 1
     }
 
@@ -1887,7 +1984,7 @@ if [ -n "$QUIC_INTEROP_BIN" ]; then
     qir_impls_json="$(prepare_quic_interop_adapter "$qir_adapter_dir" "${ROOT_DIR}/${TARGET_DIR}/release/proto_harness")"
     printf '  [run] quic-interop-runner (%s) with adapter %s\n' "$QUIC_INTEROP_BIN" "$qir_impls_json"
     qir_rc=0
-    "$QUIC_INTEROP_BIN" -j "$qir_impls_json" -t handshake,http3 -s marbhttp -c marbhttp || qir_rc=$?
+    run_quic_interop_runner "$QUIC_INTEROP_BIN" "$qir_adapter_dir" "$qir_impls_json" "handshake,http3" || qir_rc=$?
     rm -rf "$qir_adapter_dir"
     if [ "$qir_rc" -ne 0 ]; then
         record_result "RFC/Conformance" "quic-interop-runner" "FAIL" "quic-interop-runner failed (exit ${qir_rc})"
