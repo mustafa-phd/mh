@@ -360,22 +360,7 @@ pub enum LimitedError<E> {
     #[doc = "Body payload exceeded the configured byte limit."]
     LimitExceeded(LengthLimitError),
 }
-impl<E: fmt::Display> fmt::Display for LimitedError<E> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Inner(e) => fmt::Display::fmt(e, f),
-            Self::LimitExceeded(e) => fmt::Display::fmt(e, f),
-        }
-    }
-}
-impl<E: core::error::Error + 'static> core::error::Error for LimitedError<E> {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        match self {
-            Self::Inner(e) => Some(e),
-            Self::LimitExceeded(e) => Some(e),
-        }
-    }
-}
+crate::impl_two_variant_error!(LimitedError, Inner, LimitExceeded(LengthLimitError));
 const LIM_ACTIVE: u8 = 0;
 const LIM_EOF: u8 = 1;
 const LIM_EXCEEDED: u8 = 2;

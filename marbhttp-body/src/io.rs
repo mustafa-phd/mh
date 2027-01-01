@@ -1153,16 +1153,8 @@ impl<W: Write, P: EncodePolicy> BodyWriter<W, P> {
         Ok(self.inner)
     }
     #[inline]
-    fn write_vectored_frame(&mut self, mut frame: crate::VectoredChunk<'_>) -> io::Result<()> {
-        while !frame.is_empty() {
-            match self.inner.write_vectored(&frame.io_slices()) {
-                Ok(0) => return Err(io::Error::new(ErrorKind::WriteZero, "failed to write framed body chunk")),
-                Ok(n) => frame.advance(n),
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(())
+    fn write_vectored_frame(&mut self, frame: crate::VectoredChunk<'_>) -> io::Result<()> {
+        write_all_io_slices(&mut self.inner, &frame.io_slices())
     }
     #[inline]
     fn write_small_chunk_stack<const N: usize>(&mut self, buf: &[u8], is_final: bool) -> io::Result<()> {

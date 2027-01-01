@@ -5899,7 +5899,7 @@ mod deflate_enc {
                 (take, false)
             }
         }
-        #[inline(always)]
+        #[inline]
         fn run_with_header(&mut self, output: &mut [u8], step: impl FnOnce(&mut WrapperEncCore, &[u8], &mut [u8], &mut GzipTrailer) -> Result<CodecProgress, CE>) -> Result<CodecProgress, CE> {
             if self.invalid_hdr {
                 return Err(CE::InvalidData);

@@ -55,6 +55,7 @@ pub type SecureSseDecoder = SseDecoder<SecureSseConfig>;
 #[doc = "Policy-enforcing WHATWG §9.2 SSE event assembler and `Last-Event-ID` tracker backed by [`SseEventDecoder`]."]
 pub type SecureSseEventDecoder = SseEventDecoder<SecureSseConfig>;
 #[doc = "Stateful outbound SSE encoding policy enforcing [`SecureSseConfig`] limits."]
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SecureSseEncodePolicy {
     config: SecureSseConfig,
