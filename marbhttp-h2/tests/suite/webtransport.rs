@@ -665,3 +665,77 @@ fn webtransport_reclamation_under_out_of_order_closed_set_pressure_never_leaks_s
     assert_eq!(srv.send_stop_sending_capsule(uni_66, 4, &mut out), Err(H2Error::MaxConcurrentStreamsExceeded));
     assert_eq!(srv.tracked_stream_count(), 2);
 }
+
+#[test]
+fn wave114_send_reset_stream_capsule_enforces_stream_id_bounds_transactionally() {
+    let cfg = WebTransportConfig::new().with_initial_max_streams_bidi(4).with_initial_max_streams_uni(4);
+    let mut srv = WebTransportSession::new(H2Role::Server, cfg);
+    let mut cli = WebTransportSession::new(H2Role::Client, cfg);
+    let mut out = b"PRE".to_vec();
+
+    // 1. Unallocated local bidi/uni stream IDs rejected transactionally (0 bytes written).
+    assert_eq!(srv.send_reset_stream_capsule(1, 0x11, &mut out), Err(H2Error::InvalidStreamId));
+    assert_eq!(srv.send_reset_stream_capsule(3, 0x12, &mut out), Err(H2Error::InvalidStreamId));
+    assert_eq!(cli.send_reset_stream_capsule(0, 0x13, &mut out), Err(H2Error::InvalidStreamId));
+    assert_eq!(cli.send_reset_stream_capsule(2, 0x14, &mut out), Err(H2Error::InvalidStreamId));
+    assert_eq!(out, b"PRE");
+    assert_eq!((srv.tracked_stream_count(), cli.tracked_stream_count()), (0, 0));
+
+    // 2. Out-of-bounds peer bidi stream ID rejected transactionally (seq >= local_max_streams = 4),
+    //    and peer uni stream rejected as non-sendable (StreamProtocolError).
+    let oob_peer_bidi = 4u64 << 2;
+    let oob_peer_uni = (4u64 << 2) | 2;
+    assert_eq!(srv.send_reset_stream_capsule(oob_peer_bidi, 0x21, &mut out), Err(H2Error::MaxConcurrentStreamsExceeded));
+    assert_eq!(srv.send_reset_stream_capsule(oob_peer_uni, 0x22, &mut out), Err(H2Error::StreamProtocolError));
+    assert_eq!(out, b"PRE");
+
+    // 3. Valid locally-opened uni stream is reset and immediately reclaimed.
+    let local_uni = srv.open_stream(WebTransportStreamDir::Uni).unwrap();
+    assert_eq!(srv.tracked_stream_count(), 1);
+    out.clear();
+    srv.send_reset_stream_capsule(local_uni, 0x42, &mut out).unwrap();
+    assert_eq!(srv.tracked_stream_count(), 0);
+    let (cap, _) = decode_wt_capsule_wire(&out, 4096).unwrap();
+    assert_eq!(cap, WtCapsule::ResetStream { stream_id: local_uni, error_code: 0x42 });
+
+    // 4. Valid peer bidi stream reset succeeds and encodes cleanly.
+    srv.on_capsule(&WtCapsule::Stream { stream_id: 0, data: b"hi", fin: true }).unwrap();
+    assert_eq!(srv.tracked_stream_count(), 1);
+    out.clear();
+    srv.send_reset_stream_capsule(0, 0x77, &mut out).unwrap();
+    assert_eq!(srv.tracked_stream_count(), 0);
+    let (cap2, _) = decode_wt_capsule_wire(&out, 4096).unwrap();
+    assert_eq!(cap2, WtCapsule::ResetStream { stream_id: 0, error_code: 0x77 });
+}
+
+#[test]
+fn wave114_send_data_segments_and_batch_segments_parity() {
+    let mut cfg = H2Config::new().with_max_frame_size(16_384);
+    cfg.initial_window_size = 65_535;
+    let (mut cli, mut srv, mut hdr_wire) = (H2Connection::new_client(cfg), H2Connection::new(cfg), Vec::new());
+    let sid = cli.send_request(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"seg.example"), (b":path", b"/upload")], false, &mut hdr_wire).unwrap();
+    srv.feed_frame(&hdr_wire).unwrap();
+
+    // Send 3 chunks via send_data_vectored_segments and verify wire equivalence on server.
+    let chunks: [&[u8]; 3] = [b"chunk-one-", b"chunk-two-", b"chunk-three"];
+    let mut segs = Vec::new();
+    let wire_len = cli.send_data_vectored_segments(sid, &chunks, true, &mut segs).unwrap();
+    let mut wire = Vec::new();
+    for s in &segs {
+        s.write_to_sink(&mut wire).unwrap();
+    }
+    assert_eq!(wire.len(), wire_len);
+    let mut got = Vec::new();
+    let mut off = 0;
+    let mut saw_end = false;
+    while off < wire.len() {
+        let (H2Event::Data { stream_id, data, end_stream }, n) = srv.feed_frame(&wire[off..]).unwrap() else {
+            panic!("expected Data");
+        };
+        assert_eq!(stream_id, sid);
+        got.extend_from_slice(data);
+        saw_end |= end_stream;
+        off += n;
+    }
+    assert_eq!((got.as_slice(), saw_end), (b"chunk-one-chunk-two-chunk-three".as_slice(), true));
+}

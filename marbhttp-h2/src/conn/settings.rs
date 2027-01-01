@@ -16,29 +16,10 @@ use marbhttp_header_secure::{
     ByteSink,
 };
 
-#[inline(always)]
-fn track_min_final(min_slot: &mut Option<usize>, final_slot: &mut Option<usize>, val: usize) {
-    *min_slot = Some(min_slot.map_or(val, |m| m.min(val)));
-    *final_slot = Some(val);
-}
-
-#[inline(always)]
-fn update_connect_protocol(flag: &mut bool, val: u32) -> Result<(), H2Error> {
-    ensure!(val <= 1 && (val == 1 || !*flag), H2Error::ProtocolError);
-    *flag |= val == 1;
-    Ok(())
-}
-
-#[inline]
-fn update_immutable_bool_setting(slot: &mut Option<bool>, val: u32) -> Result<(), H2Error> {
-    ensure!(val <= 1, H2Error::ProtocolError);
-    let b = val == 1;
-    if let Some(prev) = *slot {
-        ensure!(prev == b, H2Error::ProtocolError);
-    } else {
-        *slot = Some(b);
-    }
-    Ok(())
+def_methods! {
+    @raw #[inline(always)] fn track_min_final(min_slot: &mut Option<usize>, final_slot: &mut Option<usize>, val: usize) => { *min_slot = Some(min_slot.map_or(val, |m| m.min(val))); *final_slot = Some(val); }
+    @raw #[inline(always)] fn update_connect_protocol(flag: &mut bool, val: u32) -> Result<(), H2Error> => { ensure!(val <= 1 && (val == 1 || !*flag), H2Error::ProtocolError); *flag |= val == 1; Ok(()) }
+    fn update_immutable_bool_setting(slot: &mut Option<bool>, val: u32) -> Result<(), H2Error> => { ensure!(val <= 1, H2Error::ProtocolError); let b = val == 1; if let Some(prev) = *slot { ensure!(prev == b, H2Error::ProtocolError); } else { *slot = Some(b); } Ok(()) }
 }
 
 #[derive(Clone, Copy)]
@@ -129,15 +110,9 @@ pub(crate) fn collect_local_settings(config: &super::H2Config, out: &mut [Settin
 }
 
 impl H2Connection {
-    /// Encodes a `SETTINGS ACK` frame into `out`.
-    pub fn send_settings_ack(&mut self, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-        encode_frame(&Frame::Settings { ack: true, payload: &[] }, out)
-    }
-
-    /// Encodes a `SETTINGS` frame into `out`, validating parameters and queuing changes to take effect on `SETTINGS ACK`.
-    #[inline(always)]
-    pub fn send_settings(&mut self, settings: &[Setting], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-        self.send_settings_dyn(settings, &mut as_dyn_sink(out))
+    def_methods! {
+        @raw "Encodes a `SETTINGS ACK` frame into `out`." => pub fn send_settings_ack(&mut self, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> => { encode_frame(&Frame::Settings { ack: true, payload: &[] }, out) }
+        @raw #[inline(always)] "Encodes a `SETTINGS` frame into `out`, validating parameters and queuing changes to take effect on `SETTINGS ACK`." => pub fn send_settings(&mut self, settings: &[Setting], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> => { self.send_settings_dyn(settings, &mut as_dyn_sink(out)) }
     }
     #[inline(never)]
     pub(crate) fn send_settings_dyn(&mut self, settings: &[Setting], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
@@ -270,11 +245,7 @@ impl H2Connection {
         Ok(written)
     }
 
-    /// Encodes this connection's local [`H2Config`](super::H2Config) parameters as `SETTINGS` (plus connection `WINDOW_UPDATE` if `initial_connection_window_size > 65_535`).
-    #[inline]
-    pub fn send_local_settings(&mut self, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-        self.send_local_settings_with_extensions(&[], out)
-    }
+    def_methods! { "Encodes this connection's local [`H2Config`](super::H2Config) parameters as `SETTINGS` (plus connection `WINDOW_UPDATE` if `initial_connection_window_size > 65_535`)." => pub fn send_local_settings(&mut self, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> => { self.send_local_settings_with_extensions(&[], out) } }
 
     fn apply_recv_window_delta(&mut self, d: i64) {
         let _ = self.streams.try_for_each_mut(|e| {
@@ -300,12 +271,7 @@ impl H2Connection {
         })
     }
 
-    pub(super) fn check_stream_windows(&self, d_lo: i64, d_hi: i64, recv: bool) -> Result<(), H2Error> {
-        if let Some((lo, hi)) = self.streams.window_bounds(recv) {
-            ensure!((hi as i64) + d_hi <= MAX_WINDOW_SIZE as i64 && (lo as i64) + d_lo >= i32::MIN as i64, H2Error::WindowOverflow);
-        }
-        Ok(())
-    }
+    def_methods! { @raw pub(super) fn check_stream_windows(&self, d_lo: i64, d_hi: i64, recv: bool) -> Result<(), H2Error> => { if let Some((lo, hi)) = self.streams.window_bounds(recv) { ensure!((hi as i64) + d_hi <= MAX_WINDOW_SIZE as i64 && (lo as i64) + d_lo >= i32::MIN as i64, H2Error::WindowOverflow); } Ok(()) } }
 
     #[inline]
     pub(super) fn commit_remote_settings(&mut self, st: RemoteSettingsState) {
