@@ -748,6 +748,7 @@ impl<T> Status<T> {
     }
 }
 struct CompatSliceSink<'a, 'h, 'b>(&'a mut simd::InitBuf<'h, Header<'b>>);
+#[forbid(unsafe_code)]
 impl<'b> HeaderSink<'b> for CompatSliceSink<'_, '_, 'b> {
     fn cap(&self) -> usize {
         self.0.cap()
@@ -805,6 +806,7 @@ macro_rules! def_parser_config {
     };
 }
 for_each_compat_leniency_flag!(def_parser_config);
+#[forbid(unsafe_code)]
 impl ParserConfig {
     /// Parses an HTTP/1.x request using this configuration.
     pub fn parse_request<'b>(&self, req: &mut Request<'_, 'b>, buf: &'b [u8]) -> Result<usize> {
@@ -825,7 +827,7 @@ impl ParserConfig {
 }
 macro_rules! def_strict_msg {
         ($doc:literal, $ty:ident, $Head:ty, $($disp:ident)::+, $is_resp:expr, ($($fdoc:literal, $f:ident : $ft:ty),*), |$ns:ident, $nb:ident, $no:ident, $nr:ident| $native:expr, |$fs:ident, $fb:ident, $fc:ident, $fh:ident, $fa:ident| $fast:expr, |$s:ident, $b:ident, $c:ident| $line:expr) => {
-            #[doc = $doc] #[derive(Debug, Eq, PartialEq)] pub struct $ty<'headers, 'buf> { $(#[doc = $fdoc] pub $f: Option<$ft>,)* #[doc = "Slice of parsed headers referencing `buf`."] pub headers: &'headers mut [Header<'buf>] } impl<'h, 'b> $ty<'h, 'b> {
+            #[doc = $doc] #[derive(Debug, Eq, PartialEq)] pub struct $ty<'headers, 'buf> { $(#[doc = $fdoc] pub $f: Option<$ft>,)* #[doc = "Slice of parsed headers referencing `buf`."] pub headers: &'headers mut [Header<'buf>] } #[forbid(unsafe_code)] impl<'h, 'b> $ty<'h, 'b> {
                 #[doc = "Creates a new message backed by `headers`."] #[inline] pub fn new(headers: &'h mut [Header<'b>]) -> Self { Self { $($f: None,)* headers } }
                 #[cold] #[inline(never)] fn parse_core_slow(&mut self, $b: &'b [u8], $c: &span::SpanConfig, dst: &mut simd::InitBuf<'_, Header<'b>>) -> Result<(usize, usize)> { $(self.$f = None;)* dst.clear(); let ($s, mut sink) = (self, CompatSliceSink(dst));
                     DiagOutcome::into_compat($line.and_then(|pos| scalar_headers($b, (pos, 0), &mut sink, $c, $is_resp, None))) }
@@ -844,7 +846,9 @@ macro_rules! def_strict_msg {
                 #[cold] #[inline(never)] fn parse_slow_uninit(&mut self, buf: &'b [u8], h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> { let mut ib = simd::InitBuf::new(h); let r = self.parse_core_slow(buf, &span::SpanConfig::new(), &mut ib); self.finish_uninit(ib, r) }
                 #[doc = "Parses an HTTP/1.x message from `buf` using default strict rules."] #[inline] pub fn parse(&mut self, $nb: &'b [u8]) -> Result<usize> {
                     let orig = core::mem::take(&mut self.headers);
-                    let ($ns, $no) = (self, simd::slice_as_uninit_mut(orig));
+                    let $ns = self;
+                    let mut ib = simd::InitBuf::from_slice(&mut *orig);
+                    let $no = &mut ib;
                     const $nr: bool = true;
                     match $native {
                         Some(Ok((pos, c))) => { $ns.headers = &mut orig[..c]; return Ok(Status::Complete(pos)); }
@@ -855,22 +859,21 @@ macro_rules! def_strict_msg {
                     $ns.headers = orig;
                     $ns.parse_cfg($nb, &span::SpanConfig::new())
                 }
-                #[doc = "Parses an HTTP/1.x message into uninitialized header storage using default strict rules."] #[inline] pub fn parse_with_uninit_headers(&mut self, $nb: &'b [u8], $no: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> {
+                #[doc = "Parses an HTTP/1.x message into uninitialized header storage using default strict rules."] #[inline] pub fn parse_with_uninit_headers(&mut self, $nb: &'b [u8], h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> {
                     let $ns = self;
+                    let mut ib = simd::InitBuf::new(h);
+                    let $no = &mut ib;
                     const $nr: bool = false;
                     match $native {
-                        Some(Ok((pos, c))) => {
-                            let mut ib = simd::InitBuf::new($no);
-                            // SAFETY: Native compat parser initialized `$no[..c]` with `c <= $no.len()`.
-                            unsafe { ib.set_init(c) };
+                        Some(Ok((pos, _))) => {
                             $ns.headers = ib.into_init_mut();
                             return Ok(Status::Complete(pos));
                         }
                         Some(Err(span::Error::Incomplete)) => { $($ns.$f = None;)* return Ok(Status::Partial); }
-                        Some(Err(_)) => return $ns.parse_slow_uninit($nb, $no),
+                        Some(Err(_)) => return $ns.parse_slow_uninit($nb, ib.into_buf()),
                         None => {}
                     }
-                    $ns.parse_uninit_cfg($nb, &span::SpanConfig::new(), $no)
+                    $ns.parse_uninit_cfg($nb, &span::SpanConfig::new(), ib.into_buf())
                 }
             } }; }
 #[inline(always)]
@@ -913,6 +916,7 @@ impl fmt::Debug for Header<'_> {
 }
 #[doc = "Empty sentinel header for initializing fixed-size header arrays."]
 pub const EMPTY_HEADER: Header<'static> = Header { name: "", value: b"" };
+#[forbid(unsafe_code)]
 #[cold]
 #[inline(never)]
 fn parse_headers_slow<'b: 'h, 'h>(src: &'b [u8], dst: &'h mut [Header<'b>]) -> Result<(usize, &'h [Header<'b>])> {
@@ -923,11 +927,12 @@ fn parse_headers_slow<'b: 'h, 'h>(src: &'b [u8], dst: &'h mut [Header<'b>]) -> R
         Status::Partial => Ok(Status::Partial),
     }
 }
+#[forbid(unsafe_code)]
 #[doc = "Parses an HTTP/1.x header block (or chunked trailer block) into `dst` using SIMD acceleration."]
 #[inline]
 pub fn parse_headers<'b: 'h, 'h>(src: &'b [u8], dst: &'h mut [Header<'b>]) -> Result<(usize, &'h [Header<'b>])> {
     if src.len() <= simd::MAX_TOTAL {
-        match simd::dispatch_parse_headers_compat(src, simd::slice_as_uninit_mut(dst)) {
+        match simd::dispatch_parse_headers_compat(src, dst) {
             Ok((pos, count)) => return Ok(Status::Complete((pos, &dst[..count]))),
             Err(span::Error::Incomplete) => return Ok(Status::Partial),
             Err(span::Error::Invalid | span::Error::TooManyHeaders) => {}
