@@ -482,3 +482,106 @@ pub fn chunked_ext_len_within_limit(ext_len: usize, max_ext_len: usize) -> bool
     ext_len <= max_ext_len
 }
 
+/// Models `marbhttp-body/src/lib.rs::BodyConfig` RFC 9112 §7.1 chunk-size hex digit count ceiling
+/// (at most 16 hex digits for a 64-bit unsigned chunk length).
+#[total]
+pub fn chunked_hex_digits_within_u64(digits: usize) -> bool
+    ensures { 1 ≤ digits → digits ≤ 16 → result ≡ true }
+    ensures { digits ≡ 0 → result ≡ false }
+    ensures { 16 < digits → result ≡ false }
+{
+    digits >= 1 && digits <= 16
+}
+
+/// Models `marbhttp-body/src/lib.rs::BodyConfig` per-chunk encoded wire overhead
+/// (`hex_len + 2 + payload_len + 2` for `<hex>\r\n<payload>\r\n`).
+#[total]
+pub fn chunked_encode_frame_wire_len(hex_len: usize, payload_len: usize, cap: usize) -> Option<usize>
+    requires { 1 ≤ hex_len }
+    requires { hex_len ≤ 16 }
+    requires { payload_len ≤ 1073741824 }
+    ensures { hex_len + payload_len + 4 > cap → result ≡ None }
+    ensures { hex_len + payload_len + 4 ≤ cap → result ≡ Some (hex_len + payload_len + 4) }
+{
+    let need = hex_len + payload_len + 4;
+    if need > cap {
+        None
+    } else {
+        Some(need)
+    }
+}
+
+/// Models `marbhttp-body/src/lib.rs::BodyConfig` zero-chunk terminal frame length
+/// (`"0\r\n\r\n"` = 5 bytes with no trailers, or `"0\r\n"` = 3 bytes before trailers).
+#[total]
+pub fn chunked_terminal_frame_min_len(has_trailers: bool) -> usize
+    ensures { has_trailers ≡ true → result ≡ 3 }
+    ensures { has_trailers ≡ false → result ≡ 5 }
+{
+    if has_trailers {
+        3
+    } else {
+        5
+    }
+}
+
+/// Models `marbhttp-header-secure/src/trailer_allowlist.rs::MAX_CUSTOM_ALLOWLIST`
+/// custom trailer allowlist capacity admission (`count < max_custom`).
+#[total]
+pub fn trailer_allowlist_custom_admit(count: usize, max_custom: usize) -> Option<usize>
+    requires { count ≤ max_custom }
+    ensures { count ≡ max_custom → result ≡ None }
+    ensures { count < max_custom → result ≡ Some (count + 1) }
+{
+    if count >= max_custom {
+        None
+    } else {
+        Some(count + 1)
+    }
+}
+
+/// Models `marbhttp-header-secure/src/trailer_allowlist.rs::allowlist_slot_and_tag`:
+/// maps a hash into a power-of-two table slot (`hash & (slots - 1)`) strictly `< slots`.
+#[total]
+pub fn trailer_allowlist_slot_index(hash: usize, slots: usize) -> usize
+    requires { 1 ≤ slots }
+    ensures { result < slots }
+{
+    hash % slots
+}
+
+/// Models `marbhttp-body-secure/src/lib.rs::check_trailer_name_with_allowlist`:
+/// a trailer is accepted iff it is not forbidden and (allowlist is inactive or name is allowlisted).
+#[total]
+pub fn secure_trailer_admit_decision(is_forbidden: bool, allowlist_active: bool, in_allowlist: bool) -> bool
+    ensures { is_forbidden ≡ true → result ≡ false }
+    ensures { is_forbidden ≡ false → allowlist_active ≡ false → result ≡ true }
+    ensures { is_forbidden ≡ false → allowlist_active ≡ true → in_allowlist ≡ true → result ≡ true }
+    ensures { allowlist_active ≡ true → in_allowlist ≡ false → result ≡ false }
+{
+    !is_forbidden && (!allowlist_active || in_allowlist)
+}
+
+/// Models `marbhttp-body/src/lib.rs::BodyConfig` streaming chunk remainder update:
+/// after emitting `take <= remaining`, returns `remaining - take`.
+#[total]
+pub fn chunked_remaining_after_emit(remaining: u64, take: u64) -> u64
+    requires { take ≤ remaining }
+    ensures { result ≡ remaining - take }
+    ensures { result ≤ remaining }
+{
+    remaining - take
+}
+
+/// Models `marbhttp-body-secure/src/lib.rs::validate_token_and_us`:
+/// rejects underscore (`'_' = 95`) when `strict_no_underscores` is enabled.
+#[total]
+pub fn trailer_name_underscore_allowed(b: u8, strict_no_underscores: bool) -> bool
+    ensures { strict_no_underscores ≡ true → b ≡ 95 → result ≡ false }
+    ensures { strict_no_underscores ≡ false → result ≡ true }
+    ensures { b ≢ 95 → result ≡ true }
+{
+    !(strict_no_underscores && b == 95)
+}
+
+

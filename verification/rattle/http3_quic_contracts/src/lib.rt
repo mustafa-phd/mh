@@ -605,4 +605,144 @@ pub fn h3_capsule_protocol_true_trimmed(buf: &[u8]) -> bool
     }
 }
 
+/// Models RFC 9114 §6.2 unidirectional stream type classification:
+/// `0x00 = Control (1)`, `0x01 = Push (2)`, `0x02 = QpackEncoder (3)`, `0x03 = QpackDecoder (4)`,
+/// `0x54 = WebTransportUni (5)`, other = `0` (unknown/GREASE).
+/// Matches `marbhttp-h3/src/quinn_async.rs::CriticalUniKind`.
+#[total]
+pub fn h3_classify_uni_stream_type(stream_type: u64) -> u8
+    ensures { stream_type ≡ 0 → result ≡ 1 }
+    ensures { stream_type ≡ 1 → result ≡ 2 }
+    ensures { stream_type ≡ 2 → result ≡ 3 }
+    ensures { stream_type ≡ 3 → result ≡ 4 }
+    ensures { stream_type ≡ 84 → result ≡ 5 }
+    ensures { result ≤ 5 }
+{
+    if stream_type == 0 {
+        1
+    } else if stream_type == 1 {
+        2
+    } else if stream_type == 2 {
+        3
+    } else if stream_type == 3 {
+        4
+    } else if stream_type == 84 {
+        5
+    } else {
+        0
+    }
+}
+
+/// Models RFC 9114 §7.2.8 / §7.2.4.1 GREASE identifier predicate (`id >= 0x21 && (id - 0x21) % 0x1f == 0`),
+/// matching `marbhttp-h3/src/conn.rs::H3Connection`.
+#[total]
+pub fn h3_is_grease_id(id: u64) -> bool
+    ensures { id < 33 → result ≡ false }
+    ensures { id ≡ 33 → result ≡ true }
+    ensures { id ≡ 64 → result ≡ true }
+{
+    if id < 33 {
+        false
+    } else {
+        let delta = id - 33;
+        (delta % 31) == 0
+    }
+}
+
+/// Models RFC 9114 §6.2 unidirectional stream ID parity (`is_client => id % 4 == 2`, `server => id % 4 == 3`),
+/// matching `marbhttp-h3/src/conn.rs::H3Connection`.
+#[total]
+pub fn h3_uni_stream_id_valid(stream_id: u64, is_client: bool) -> bool
+    ensures { stream_id > 4611686018427387903 → result ≡ false }
+    ensures { stream_id ≤ 4611686018427387903 → is_client ≡ true → result ≡ eqb (stream_id % 4) 2 }
+    ensures { stream_id ≤ 4611686018427387903 → is_client ≡ false → result ≡ eqb (stream_id % 4) 3 }
+{
+    if stream_id > 4_611_686_018_427_387_903 {
+        return false;
+    }
+    let low2 = stream_id & 3;
+    if is_client {
+        low2 == 2
+    } else {
+        low2 == 3
+    }
+}
+
+/// Models `marbhttp-h3/src/lib.rs::wt_error_to_h3` WebTransport-to-HTTP/3 application error mapping
+/// (`WT_ERROR_FIRST = 0x52e4_a40f_a8db`, valid for 32-bit `wt_code`).
+#[total]
+pub fn h3_wt_error_code_in_range(h3_code: u64) -> bool
+    ensures { h3_code < 91141957298395 → result ≡ false }
+    ensures { 91146391192638 < h3_code → result ≡ false }
+{
+    h3_code >= 91_141_957_298_395 && h3_code <= 91_146_391_192_638
+}
+
+/// Models `marbhttp-h3/src/masque.rs::masque_max_datagram_payload_size`:
+/// subtracts `quarter_id_len + context_id_len` overhead from `max_dgram_size`, returning `0` if insufficient.
+#[total]
+pub fn masque_datagram_max_payload(max_dgram: usize, quarter_id_len: usize, context_id_len: usize) -> usize
+    requires { quarter_id_len ≤ 8 }
+    requires { context_id_len ≤ 8 }
+    ensures { max_dgram ≤ quarter_id_len + context_id_len → result ≡ 0 }
+    ensures { quarter_id_len + context_id_len < max_dgram → result ≡ max_dgram - (quarter_id_len + context_id_len) }
+{
+    let overhead = quarter_id_len + context_id_len;
+    if max_dgram <= overhead {
+        0
+    } else {
+        max_dgram - overhead
+    }
+}
+
+/// Models `marbhttp-h3/src/masque.rs::MAX_MASQUE_IP_ENTRIES` RFC 9484 CONNECT-IP capsule entry cap.
+#[total]
+pub fn masque_ip_entry_count_valid(count: usize, max_entries: usize) -> bool
+    ensures { count ≤ max_entries → result ≡ true }
+    ensures { max_entries < count → result ≡ false }
+{
+    count <= max_entries
+}
+
+/// Models `marbhttp-h3/src/conn_state.rs::PushStreamState` RFC 9114 §4.6 push ID admission (`push_id < max_push_id`).
+#[total]
+pub fn h3_push_id_within_max(push_id: u64, has_max_push: bool, max_push_id: u64) -> bool
+    ensures { has_max_push ≡ false → result ≡ false }
+    ensures { has_max_push ≡ true → push_id < max_push_id → result ≡ true }
+    ensures { has_max_push ≡ true → max_push_id ≤ push_id → result ≡ false }
+{
+    has_max_push && push_id < max_push_id
+}
+
+/// Models `marbhttp-h3/src/conn_state.rs::PushStreamState` `MAX_PUSH_ID` monotonic increase check.
+#[total]
+pub fn h3_max_push_id_monotonic(prev_max: u64, new_max: u64) -> bool
+    ensures { prev_max ≤ new_max → result ≡ true }
+    ensures { new_max < prev_max → result ≡ false }
+{
+    new_max >= prev_max
+}
+
+/// Models `marbhttp-h3/src/conn.rs::H3Connection` GOAWAY ID monotonic decrease check (RFC 9114 §5.2):
+/// a subsequent GOAWAY ID must never exceed a previously received GOAWAY ID.
+#[total]
+pub fn h3_goaway_id_monotonic(has_prev: bool, prev_id: u64, new_id: u64) -> bool
+    ensures { has_prev ≡ false → result ≡ true }
+    ensures { has_prev ≡ true → new_id ≤ prev_id → result ≡ true }
+    ensures { has_prev ≡ true → prev_id < new_id → result ≡ false }
+{
+    !has_prev || new_id <= prev_id
+}
+
+/// Models `marbhttp-h3/src/webtransport.rs::PROTOCOL_WEBTRANSPORT` WebTransport session ID validity:
+/// session IDs are client-initiated bidirectional HTTP/3 stream IDs (`id % 4 == 0` within 62-bit varint).
+#[total]
+pub fn h3_wt_session_id_valid(session_id: u64) -> bool
+    ensures { session_id > 4611686018427387903 → result ≡ false }
+    ensures { session_id ≤ 4611686018427387903 → result ≡ eqb (session_id % 4) 0 }
+{
+    session_id <= 4_611_686_018_427_387_903 && (session_id & 3) == 0
+}
+
+
 
