@@ -1454,7 +1454,7 @@ fn version_and_crlf_slow(buf: &[u8], pos: usize) -> Result<(u8, usize, bool), Er
     let (v, (n, c)) = (parse_http_version(buf, pos)?, consume_eol_scalar_meta(buf, pos + 8)?);
     Ok((v, n, c))
 }
-#[inline(always)]
+#[inline]
 pub(crate) fn version_and_crlf_meta(buf: &[u8], pos: usize) -> Result<(u8, usize, bool), Error> {
     if let Some(c) = buf.get(pos..).and_then(<[u8]>::first_chunk::<10>) {
         let ver = parse_http_version_u64(crate::simd::read_le_u64(c, 0))?;
@@ -1478,7 +1478,7 @@ enum ResponseLinePrefix {
     Done(u8, u16, Span, usize, bool),
     Reason(u8, u16, usize),
 }
-#[inline(always)]
+#[inline]
 fn parse_status_prefix_w16(pos: usize, lo: u64, hi: u64) -> Result<ResponseLinePrefix, Error> {
     let ver = parse_http_version_u64(lo)?;
     ensure!((hi as u8) == b' ', Error::Invalid);
@@ -1592,7 +1592,7 @@ fn parse_response_line_meta_slow(buf: &[u8], pos: usize) -> Result<(u8, u16, Spa
     };
     Ok((v, c, r, nx, HeadMeta::new(HeadMeta::METHOD_UNKNOWN, lc & cr, 0), asc))
 }
-#[inline(always)]
+#[inline]
 pub(crate) fn parse_response_line_meta_with(buf: &[u8], pos: usize, scan_reason: impl FnOnce(&[u8], usize) -> Option<(Span, usize, bool)>) -> Result<(u8, u16, Span, usize, HeadMeta, bool), Error> {
     if let Some(r) = try_resp_prefix_17(buf, pos) {
         return match r? {
@@ -1748,7 +1748,7 @@ fn split_two_sec_slots(sec_mask: u64, init: &[Header], primary_len: u32) -> (usi
         (usize::MAX, usize::MAX)
     }
 }
-#[inline(always)]
+#[inline]
 fn fast_connection_signal(pre_n: &[u8], init: &[Header], ci: usize) -> Option<ConnectionSignals> {
     if ci == usize::MAX {
         return Some(ConnectionSignals::default());
@@ -1799,7 +1799,7 @@ fn finish_secure_req_scan_meta(b: &[u8], pre: &[u8], pre_n: &[u8], init: &[Heade
         Some(finish_secure_masked_rem::<false>(b, pre, init, scan.rem_mask(), |f| f._seed_fused(scan, host), ((ver & 0x7f) | (u8::from(strict_crlf) << 7), 0), g))
     }
 }
-#[inline(always)]
+#[inline]
 fn fast_parse_content_length(pre_n: &[u8], init: &[Header], cli: usize, max_cl: u64) -> Option<u64> {
     let hk = init.get(cli)?;
     if hk.name.len != 14 {
@@ -1940,7 +1940,7 @@ fn secure_fused_bounds_ok((n, us_idx, count): (usize, usize, usize), init: &[Hea
         && !(g.strict_crlf && !strict_crlf)
         && init.len() <= 64
 }
-#[inline(always)]
+#[inline]
 fn finish_secure_req(b: &[u8], pre: &[u8], h: &RequestHead, init: &[Header], (packed, sec_mask): (u64, u64), mh: usize, g: &SecureConfig) -> Result<SecureStatus, SecureError> {
     let (n, us_idx, path_ok, meta) = crate::simd::unpack_fused(packed);
     if secure_fused_bounds_ok((n, us_idx, h.count), init, packed, mh, meta.strict_crlf, g)
@@ -1959,7 +1959,7 @@ fn finish_secure_req(b: &[u8], pre: &[u8], h: &RequestHead, init: &[Header], (pa
 fn resp_missing_reason_sp(b: &[u8], reason: Span) -> bool {
     reason.len == 0 && b.get((reason.off as usize).wrapping_sub(1)) != Some(&b' ')
 }
-#[inline(always)]
+#[inline]
 fn finish_secure_resp(b: &[u8], pre: &[u8], h: &ResponseHead, init: &[Header], (packed, sec_mask): (u64, u64), mh: usize, g: &SecureConfig) -> Result<SecureResponseStatus, SecureError> {
     let (n, us_idx, _, meta) = crate::simd::unpack_fused(packed);
     if secure_fused_bounds_ok((n, us_idx, h.count), init, packed, mh, meta.strict_crlf, g)
@@ -2173,7 +2173,7 @@ def_batch_pair!(
     "Parses pipelined HTTP/1.x response heads into `out`, recording each message's starting byte offset in `offsets` and returning `(parsed_count, bytes_consumed)`."
 );
 #[cfg(any(feature = "simd-tier-override", not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"))))]
-#[inline(always)]
+#[inline]
 pub(crate) fn parse_secure_batch_core<T, O>(
     buf: &[u8], out: &mut [T], outcomes: &mut [Option<O>], mut offsets: Option<&mut [usize]>, mut parse_one: impl FnMut(&[u8], &mut T) -> Result<Option<(O, usize)>, SecureError>,
 ) -> Result<(usize, usize), SecureError> {
