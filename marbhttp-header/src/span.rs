@@ -1629,6 +1629,14 @@ fn finish_secure_resp_fast_meta(b: &[u8], pre: &[u8], pre_n: &[u8], init: &[Head
         if let Some(conn) = fast_connection_signal(pre_n, init, s0) {
             return Some(Ok(SecureMetadata::_new(None, false, None, None, false, conn)));
         }
+        if code >= 200 && code != 204 {
+            if let Some(cl) = fast_parse_content_length(pre_n, init, s0, g.max_content_length) {
+                return Some(Ok(SecureMetadata::_new(Some(cl), false, None, None, false, ConnectionSignals::default())));
+            }
+            if code != 304 && fast_parse_transfer_encoding_chunked(pre_n, init, s0, ver) {
+                return Some(Ok(SecureMetadata::_new(None, true, None, None, false, ConnectionSignals::default())));
+            }
+        }
     }
     if code >= 200 && code != 204 {
         let (cli, ci) = split_two_sec_slots(sec_mask, init, 14);
@@ -1855,13 +1863,99 @@ fn clear_tail_if(h: &mut [Header], from: usize, to: usize) {
 #[doc = "Stops cleanly on an incomplete trailing head and hoists runtime SIMD dispatch once across the entire batch."]
 #[inline]
 pub fn parse_requests_batch<const N: usize>(buf: &[u8], out: &mut [RequestN<N>]) -> Result<(usize, usize), Error> {
-    crate::simd::parse_requests_batch_simd(buf, out)
+    crate::simd::parse_requests_batch_simd(buf, out, None)
+}
+#[doc = "Parses a contiguous buffer of pipelined HTTP/1.x request heads into `out`, recording each message's starting byte offset in `offsets` and returning `(parsed_count, bytes_consumed)`."]
+#[doc = "Callers can slice message `i` directly via `&buf[offsets[i]..]` without rescanning."]
+#[inline]
+pub fn parse_requests_batch_with_offsets<const N: usize>(buf: &[u8], out: &mut [RequestN<N>], offsets: &mut [usize]) -> Result<(usize, usize), Error> {
+    crate::simd::parse_requests_batch_simd(buf, out, Some(offsets))
 }
 #[doc = "Parses a contiguous buffer of pipelined HTTP/1.x response heads into `out`, returning `(parsed_count, bytes_consumed)`."]
 #[doc = "Stops cleanly on an incomplete trailing head and hoists runtime SIMD dispatch once across the entire batch."]
 #[inline]
 pub fn parse_responses_batch<const N: usize>(buf: &[u8], out: &mut [ResponseN<N>]) -> Result<(usize, usize), Error> {
-    crate::simd::parse_responses_batch_simd(buf, out)
+    crate::simd::parse_responses_batch_simd(buf, out, None)
+}
+#[doc = "Parses a contiguous buffer of pipelined HTTP/1.x response heads into `out`, recording each message's starting byte offset in `offsets` and returning `(parsed_count, bytes_consumed)`."]
+#[doc = "Callers can slice message `i` directly via `&buf[offsets[i]..]` without rescanning."]
+#[inline]
+pub fn parse_responses_batch_with_offsets<const N: usize>(buf: &[u8], out: &mut [ResponseN<N>], offsets: &mut [usize]) -> Result<(usize, usize), Error> {
+    crate::simd::parse_responses_batch_simd(buf, out, Some(offsets))
+}
+#[doc = "Parses and security-validates a contiguous buffer of pipelined HTTP/1.x request heads into `out` and `outcomes`, returning `(parsed_count, bytes_consumed)`."]
+#[inline]
+pub fn parse_requests_secure_batch<const N: usize>(buf: &[u8], out: &mut [RequestN<N>], outcomes: &mut [Option<SecureOutcome>], cfg: &SecureConfig) -> Result<(usize, usize), SecureError> {
+    let cap = out.len().min(outcomes.len());
+    let (mut off, mut count) = (0usize, 0usize);
+    while count < cap && off < buf.len() {
+        match parse_request_secure(&buf[off..], &mut out[count], cfg)? {
+            SecureStatus::Complete(outcome) => {
+                off += outcome.consumed;
+                outcomes[count] = Some(outcome);
+                count += 1;
+            }
+            SecureStatus::Partial => break,
+        }
+    }
+    Ok((count, off))
+}
+#[doc = "Parses and security-validates a contiguous buffer of pipelined HTTP/1.x request heads into `out` and `outcomes`, recording each message's starting byte offset in `offsets` and returning `(parsed_count, bytes_consumed)`."]
+#[inline]
+pub fn parse_requests_secure_batch_with_offsets<const N: usize>(
+    buf: &[u8], out: &mut [RequestN<N>], outcomes: &mut [Option<SecureOutcome>], offsets: &mut [usize], cfg: &SecureConfig,
+) -> Result<(usize, usize), SecureError> {
+    let cap = out.len().min(outcomes.len()).min(offsets.len());
+    let (mut off, mut count) = (0usize, 0usize);
+    while count < cap && off < buf.len() {
+        match parse_request_secure(&buf[off..], &mut out[count], cfg)? {
+            SecureStatus::Complete(outcome) => {
+                offsets[count] = off;
+                off += outcome.consumed;
+                outcomes[count] = Some(outcome);
+                count += 1;
+            }
+            SecureStatus::Partial => break,
+        }
+    }
+    Ok((count, off))
+}
+#[doc = "Parses and security-validates a contiguous buffer of pipelined HTTP/1.x response heads into `out` and `outcomes`, returning `(parsed_count, bytes_consumed)`."]
+#[inline]
+pub fn parse_responses_secure_batch<const N: usize>(buf: &[u8], out: &mut [ResponseN<N>], outcomes: &mut [Option<SecureResponseOutcome>], cfg: &SecureConfig) -> Result<(usize, usize), SecureError> {
+    let cap = out.len().min(outcomes.len());
+    let (mut off, mut count) = (0usize, 0usize);
+    while count < cap && off < buf.len() {
+        match parse_response_secure(&buf[off..], &mut out[count], cfg)? {
+            SecureResponseStatus::Complete(outcome) => {
+                off += outcome.consumed;
+                outcomes[count] = Some(outcome);
+                count += 1;
+            }
+            SecureResponseStatus::Partial => break,
+        }
+    }
+    Ok((count, off))
+}
+#[doc = "Parses and security-validates a contiguous buffer of pipelined HTTP/1.x response heads into `out` and `outcomes`, recording each message's starting byte offset in `offsets` and returning `(parsed_count, bytes_consumed)`."]
+#[inline]
+pub fn parse_responses_secure_batch_with_offsets<const N: usize>(
+    buf: &[u8], out: &mut [ResponseN<N>], outcomes: &mut [Option<SecureResponseOutcome>], offsets: &mut [usize], cfg: &SecureConfig,
+) -> Result<(usize, usize), SecureError> {
+    let cap = out.len().min(outcomes.len()).min(offsets.len());
+    let (mut off, mut count) = (0usize, 0usize);
+    while count < cap && off < buf.len() {
+        match parse_response_secure(&buf[off..], &mut out[count], cfg)? {
+            SecureResponseStatus::Complete(outcome) => {
+                offsets[count] = off;
+                off += outcome.consumed;
+                outcomes[count] = Some(outcome);
+                count += 1;
+            }
+            SecureResponseStatus::Partial => break,
+        }
+    }
+    Ok((count, off))
 }
 macro_rules! define_msg_pipeline {
         (@native_secure_inline , $b:ident, $o:ident, $g:ident) => {

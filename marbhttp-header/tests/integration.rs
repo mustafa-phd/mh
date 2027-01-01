@@ -24,6 +24,8 @@ mod hot_path_opt_tests;
 mod parsers_uri_resume;
 #[path = "cases/perf_security_opt.rs"]
 mod perf_security_opt;
+#[path = "cases/safety_simd_perf_regression.rs"]
+mod safety_simd_perf_regression;
 #[path = "cases/simd_cliffs_regression.rs"]
 mod simd_cliffs_regression;
 #[path = "cases/simd_parity.rs"]
