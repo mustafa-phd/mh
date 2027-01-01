@@ -6,6 +6,8 @@ fi
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT_DIR"
+# shellcheck source=../../scripts/_compliance_common.sh
+. "${ROOT_DIR}/scripts/_compliance_common.sh"
 TARGET_DIR="${CARGO_TARGET_DIR:-target}"
 
 ITERS=5000
@@ -357,19 +359,7 @@ has_nightly() {
 }
 
 resolve_h2spec_bin() {
-    if [ -n "${H2SPEC_BIN:-}" ] && [ -x "${H2SPEC_BIN}" ]; then
-        printf '%s\n' "${H2SPEC_BIN}"
-        return 0
-    fi
-    if command -v h2spec >/dev/null 2>&1; then
-        command -v h2spec
-        return 0
-    fi
-    if [ -n "${H2SPEC_DIR:-}" ] && [ -x "${H2SPEC_DIR}/h2spec" ]; then
-        printf '%s\n' "${H2SPEC_DIR}/h2spec"
-        return 0
-    fi
-    return 1
+    mh_resolve_h2spec_bin
 }
 
 has_h2spec() {
@@ -537,85 +527,34 @@ resolve_rattle_module_dir() {
 }
 
 run_httpbin_test_suite() {
-    local target_url="$1"
-    local run_tests_py="bench/rattle-benchmark/tools/run_tests.py"
-    local venv_py="bench/rattle-benchmark/httpbin-py/.venv/bin/python"
-    [ -f "$run_tests_py" ] || return 2
-
-    if [ -n "${HTTPBIN_TEST_PYTHON:-}" ] && [ -x "${HTTPBIN_TEST_PYTHON}" ] && "${HTTPBIN_TEST_PYTHON}" -B -c "import requests, werkzeug" >/dev/null 2>&1; then
-        "${HTTPBIN_TEST_PYTHON}" -B "$run_tests_py" --target "$target_url" --label httpbin_mh --no-log --verbose
-        return $?
-    fi
-    if [ -x "$venv_py" ] && "$venv_py" -B -c "import requests, werkzeug" >/dev/null 2>&1; then
-        "$venv_py" -B "$run_tests_py" --target "$target_url" --label httpbin_mh --no-log --verbose
-        return $?
-    fi
-    if command -v python3 >/dev/null 2>&1 && python3 -B -c "import requests, werkzeug" >/dev/null 2>&1; then
-        python3 -B "$run_tests_py" --target "$target_url" --label httpbin_mh --no-log --verbose
-        return $?
-    fi
-    if command -v uv >/dev/null 2>&1; then
-        uv run --with requests --with werkzeug python3 -B "$run_tests_py" --target "$target_url" --label httpbin_mh --no-log --verbose
-        return $?
-    fi
-    return 2
+    mh_run_httpbin_test_suite "$1"
 }
 
 run_httpbin_judge_suite() {
-    local target_url="$1"
-    local judge_py="bench/rattle-benchmark/tools/judge.py"
-    local venv_gunicorn="bench/rattle-benchmark/httpbin-py/.venv/bin/gunicorn"
-    [ -f "$judge_py" ] || return 2
-    command -v python3 >/dev/null 2>&1 || return 2
+    mh_run_httpbin_judge_suite "$1" "httpbin_mh"
+}
 
-    local ref_url="${HTTPBIN_REF_URL:-}"
-    local ref_port=""
-    HTTPBIN_REF_PID=""
-    if [ -z "$ref_url" ]; then
-        ref_port="$(python3 -B -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()' 2>/dev/null || echo 18085)"
-        if [ -x "$venv_gunicorn" ]; then
-            (cd bench/rattle-benchmark/httpbin-py && .venv/bin/gunicorn -b "127.0.0.1:${ref_port}" --no-control-socket httpbin:app -k gevent >/dev/null 2>&1) &
-            HTTPBIN_REF_PID=$!
-        elif command -v uv >/dev/null 2>&1; then
-            uv run --with httpbin --with gunicorn --with gevent --with packaging --with 'werkzeug<3' --with 'flask<3' \
-                gunicorn -b "127.0.0.1:${ref_port}" --no-control-socket httpbin:app -k gevent >/dev/null 2>&1 &
-            HTTPBIN_REF_PID=$!
-        else
-            return 2
-        fi
-        local i=0
-        while [ "$i" -lt 100 ]; do
-            if python3 -B -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:${ref_port}/get', timeout=0.5).read()" >/dev/null 2>&1; then
-                ref_url="http://127.0.0.1:${ref_port}"
-                break
-            fi
-            if ! kill -0 "$HTTPBIN_REF_PID" 2>/dev/null; then
-                break
-            fi
-            sleep 0.1
-            i=$((i + 1))
-        done
-        if [ -z "$ref_url" ]; then
-            kill "$HTTPBIN_REF_PID" 2>/dev/null || true
-            wait "$HTTPBIN_REF_PID" 2>/dev/null || true
-            HTTPBIN_REF_PID=""
-            return 2
-        fi
-    fi
-
-    local jrc=0
-    if command -v uv >/dev/null 2>&1 && ! python3 -B -c "import brotli" >/dev/null 2>&1; then
-        uv run --with brotli --with backports.zstd python3 -B "$judge_py" --a "$ref_url" --b "$target_url" --label httpbin_mh --no-log || jrc=$?
-    else
-        python3 -B "$judge_py" --a "$ref_url" --b "$target_url" --label httpbin_mh --no-log || jrc=$?
-    fi
-
-    if [ -n "$HTTPBIN_REF_PID" ]; then
-        kill "$HTTPBIN_REF_PID" 2>/dev/null || true
-        wait "$HTTPBIN_REF_PID" 2>/dev/null || true
-        HTTPBIN_REF_PID=""
-    fi
-    return "$jrc"
+resolve_libfuzzer_dict() {
+    case "$1" in
+        fuzz_all|fuzz_http1)
+            printf '%s\n' "${ROOT_DIR}/fuzz/dict/http1.dict"
+            ;;
+        fuzz_headers)
+            printf '%s\n' "${ROOT_DIR}/fuzz/dict/headers.dict"
+            ;;
+        fuzz_body)
+            printf '%s\n' "${ROOT_DIR}/fuzz/dict/codecs.dict"
+            ;;
+        fuzz_h2_stateless|fuzz_stateful_h2)
+            printf '%s\n' "${ROOT_DIR}/fuzz/dict/http2.dict"
+            ;;
+        fuzz_h3_stateless|fuzz_stateful_h3|fuzz_stateful_quic|fuzz_stateful_wt)
+            printf '%s\n' "${ROOT_DIR}/fuzz/dict/http3.dict"
+            ;;
+        *)
+            return 1
+            ;;
+    esac
 }
 list_libfuzzer_targets() {
     cat <<'EOF'
@@ -1068,6 +1007,13 @@ cargo clippy --no-deps -p marbhttp-h3 --features std,quinn-proto,quinn-proto-rin
 cargo test --features std,quinn-proto,quinn-proto-ring,quinn --lib --tests -p marbhttp-h3
 record_result "Core" "all-features tests" "PASS" "HTTP/1.x+H2 --all-features and H3 --features std,quinn-proto,quinn-proto-ring,quinn clippy + tests passed"
 
+printf '  [run] simd-tier-override & single-codec feature isolation checks (deflate, brotli, zstd)\n'
+cargo test --no-default-features --features simd-tier-override -p marbhttp-header --tests
+for codec_feat in deflate brotli zstd; do
+    cargo check --no-default-features --features "$codec_feat" -p marbhttp-body --lib
+done
+record_result "Core" "simd-tier-override & single-codec" "PASS" "marbhttp-header simd-tier-override + marbhttp-body deflate/brotli/zstd isolation passed"
+
 case "$(uname -m)" in
     x86_64|amd64)
         printf '  [run] x86_64 SIMD tier tests (scalar, x86-64-v2, x86-64-v3, avx2-nobmi, avx512)\n'
@@ -1189,8 +1135,14 @@ if [ "$RUN_FUZZ" -eq 0 ]; then
     record_result "Fuzz/Sanitizers" "ASan" "SKIP" "skipped via --skip-fuzz"
 elif has_nightly && cargo +nightly fuzz --version >/dev/null 2>&1; then
     while read -r fuzz_dir fuzz_target; do
-        echo "  [run] libFuzzer + ASan on ${fuzz_dir}:${fuzz_target} for ${FUZZ_SECS}s"
-        cargo +nightly fuzz run --fuzz-dir "$fuzz_dir" "$fuzz_target" -- -max_total_time="$FUZZ_SECS"
+        dict_path="$(resolve_libfuzzer_dict "$fuzz_target" || true)"
+        if [ -n "$dict_path" ] && [ -f "$dict_path" ]; then
+            echo "  [run] libFuzzer + ASan on ${fuzz_dir}:${fuzz_target} for ${FUZZ_SECS}s (-dict=${dict_path})"
+            cargo +nightly fuzz run --fuzz-dir "$fuzz_dir" "$fuzz_target" -- -dict="$dict_path" -max_total_time="$FUZZ_SECS"
+        else
+            echo "  [run] libFuzzer + ASan on ${fuzz_dir}:${fuzz_target} for ${FUZZ_SECS}s"
+            cargo +nightly fuzz run --fuzz-dir "$fuzz_dir" "$fuzz_target" -- -max_total_time="$FUZZ_SECS"
+        fi
     done < <(list_libfuzzer_targets)
     record_result "Fuzz/Sanitizers" "libFuzzer (cargo-fuzz)" "PASS" "marbhttp-header/fuzz (fuzz_all) + fuzz (5 focused stateless + 4 stateful targets) ran ${FUZZ_SECS}s each"
     record_result "Fuzz/Sanitizers" "ASan" "PASS" "-Zsanitizer=address via cargo-fuzz (both fuzz crates)"

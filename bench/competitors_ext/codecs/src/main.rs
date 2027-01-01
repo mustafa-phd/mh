@@ -518,17 +518,16 @@ fn format_json(iters: usize, corpus: CorpusKind, mode: WorkloadMode, chunk_size:
 }
 
 enum JsonVal {
-    Null,
-    Bool,
+    Other,
     Num(f64),
     Str(String),
     Arr(Vec<JsonVal>),
     Obj(Vec<(String, JsonVal)>),
 }
 
-struct JsonParser<'a>(&'a str);
+struct JsonCursor<'a>(&'a str);
 
-impl<'a> JsonParser<'a> {
+impl<'a> JsonCursor<'a> {
     fn ws(&mut self) {
         self.0 = self.0.trim_start_matches([' ', '\t', '\r', '\n']);
     }
@@ -537,15 +536,6 @@ impl<'a> JsonParser<'a> {
         self.ws();
         self.0 = self.0.strip_prefix(c).ok_or_else(|| format!("baseline JSON expected '{c}'"))?;
         Ok(())
-    }
-
-    fn parse_hex4(&mut self) -> Result<u16, String> {
-        let h = self.0.get(..4).ok_or("baseline JSON truncated \\u escape")?;
-        if !h.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("baseline JSON invalid \\u hex escape".into());
-        }
-        self.0 = &self.0[4..];
-        u16::from_str_radix(h, 16).map_err(|_| "baseline JSON invalid \\u hex".into())
     }
 
     fn parse_str(&mut self) -> Result<String, String> {
@@ -564,32 +554,17 @@ impl<'a> JsonParser<'a> {
                     let esc = *self.0.as_bytes().get(1).ok_or("baseline JSON truncated escape")?;
                     self.0 = &self.0[2..];
                     match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
+                        b'"' | b'\\' | b'/' => out.push(esc as char),
                         b'b' => out.push('\x08'),
                         b'f' => out.push('\x0c'),
                         b'n' => out.push('\n'),
                         b'r' => out.push('\r'),
                         b't' => out.push('\t'),
                         b'u' => {
-                            let u1 = self.parse_hex4()?;
-                            let ch = if (0xD800..=0xDBFF).contains(&u1) {
-                                if !self.0.starts_with("\\u") {
-                                    return Err("baseline JSON unpaired high surrogate".into());
-                                }
-                                self.0 = &self.0[2..];
-                                let u2 = self.parse_hex4()?;
-                                if !(0xDC00..=0xDFFF).contains(&u2) {
-                                    return Err("baseline JSON invalid low surrogate".into());
-                                }
-                                char::from_u32(0x10000 + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00))).ok_or("baseline JSON invalid surrogate")?
-                            } else if (0xDC00..=0xDFFF).contains(&u1) {
-                                return Err("baseline JSON unpaired low surrogate".into());
-                            } else {
-                                char::from_u32(u1 as u32).ok_or("baseline JSON invalid unicode scalar")?
-                            };
-                            out.push(ch);
+                            let hex = self.0.get(..4).ok_or("baseline JSON truncated \\u escape")?;
+                            self.0 = &self.0[4..];
+                            let code = u32::from_str_radix(hex, 16).map_err(|_| "baseline JSON invalid \\u hex")?;
+                            out.push(char::from_u32(code).ok_or("baseline JSON invalid unicode scalar")?);
                         }
                         _ => return Err("baseline JSON invalid escape".into()),
                     }
@@ -598,58 +573,6 @@ impl<'a> JsonParser<'a> {
             }
         }
         Err("baseline JSON unterminated string".into())
-    }
-
-    fn parse_num(&mut self) -> Result<f64, String> {
-        let bytes = self.0.as_bytes();
-        let mut i = 0usize;
-        if bytes.get(i) == Some(&b'-') {
-            i += 1;
-        }
-        match bytes.get(i) {
-            Some(&b'0') => {
-                i += 1;
-                if bytes.get(i).is_some_and(u8::is_ascii_digit) {
-                    return Err("baseline JSON invalid leading zero".into());
-                }
-            }
-            Some(b'1'..=b'9') => {
-                while bytes.get(i).is_some_and(u8::is_ascii_digit) {
-                    i += 1;
-                }
-            }
-            _ => return Err("baseline JSON invalid number".into()),
-        }
-        if bytes.get(i) == Some(&b'.') {
-            i += 1;
-            let frac_start = i;
-            while bytes.get(i).is_some_and(u8::is_ascii_digit) {
-                i += 1;
-            }
-            if i == frac_start {
-                return Err("baseline JSON missing fractional digits".into());
-            }
-        }
-        if matches!(bytes.get(i), Some(b'e' | b'E')) {
-            i += 1;
-            if matches!(bytes.get(i), Some(b'+' | b'-')) {
-                i += 1;
-            }
-            let exp_start = i;
-            while bytes.get(i).is_some_and(u8::is_ascii_digit) {
-                i += 1;
-            }
-            if i == exp_start {
-                return Err("baseline JSON missing exponent digits".into());
-            }
-        }
-        let s = &self.0[..i];
-        self.0 = &self.0[i..];
-        let v = s.parse::<f64>().map_err(|_| format!("baseline JSON invalid number '{s}'"))?;
-        if !v.is_finite() {
-            return Err(format!("baseline JSON non-finite number '{s}'"));
-        }
-        Ok(v)
     }
 
     fn parse_val(&mut self, depth: usize) -> Result<JsonVal, String> {
@@ -670,8 +593,7 @@ impl<'a> JsonParser<'a> {
                 loop {
                     let k = self.parse_str()?;
                     self.eat(':')?;
-                    let v = self.parse_val(depth + 1)?;
-                    pairs.push((k, v));
+                    pairs.push((k, self.parse_val(depth + 1)?));
                     self.ws();
                     if let Some(rest) = self.0.strip_prefix(',') {
                         self.0 = rest;
@@ -704,19 +626,21 @@ impl<'a> JsonParser<'a> {
                     }
                 }
             }
-            b't' if self.0.starts_with("true") => {
-                self.0 = &self.0[4..];
-                Ok(JsonVal::Bool)
+            b't' | b'f' | b'n' => {
+                let lit = ["true", "false", "null"].into_iter().find(|l| self.0.starts_with(l)).ok_or("baseline JSON invalid literal")?;
+                self.0 = &self.0[lit.len()..];
+                Ok(JsonVal::Other)
             }
-            b'f' if self.0.starts_with("false") => {
-                self.0 = &self.0[5..];
-                Ok(JsonVal::Bool)
+            b'-' | b'0'..=b'9' => {
+                let end = self.0.bytes().position(|b| !matches!(b, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')).unwrap_or(self.0.len());
+                let tok = &self.0[..end];
+                self.0 = &self.0[end..];
+                let v = tok.parse::<f64>().map_err(|_| format!("baseline JSON invalid number '{tok}'"))?;
+                if !v.is_finite() {
+                    return Err(format!("baseline JSON non-finite number '{tok}'"));
+                }
+                Ok(JsonVal::Num(v))
             }
-            b'n' if self.0.starts_with("null") => {
-                self.0 = &self.0[4..];
-                Ok(JsonVal::Null)
-            }
-            b'-' | b'0'..=b'9' => self.parse_num().map(JsonVal::Num),
             c => Err(format!("baseline JSON unexpected byte 0x{c:02x}")),
         }
     }
@@ -741,7 +665,7 @@ fn val_as_num(v: &JsonVal) -> Option<f64> {
 }
 
 fn parse_baseline_rows(raw: &str) -> Result<BaselineMap, String> {
-    let mut parser = JsonParser(raw);
+    let mut parser = JsonCursor(raw);
     let root = parser.parse_val(0)?;
     parser.ws();
     if !parser.0.is_empty() {

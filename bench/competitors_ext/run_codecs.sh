@@ -166,6 +166,10 @@ run_codecs_main() {
     local target_dir="${CARGO_TARGET_DIR:-${REPO_ROOT}/target/competitors_ext_codecs}"
 
     local c_brotli_tmp=""
+    cleanup_c_brotli_tmp() {
+        [[ -n "${c_brotli_tmp:-}" ]] && rm -f "${c_brotli_tmp}"
+    }
+    trap cleanup_c_brotli_tmp EXIT INT TERM
     if [[ "${c_brotli}" == "1" ]]; then
         local c_iters="${iters}"
         if [[ -n "${self_test_flag}" && "${iters_set}" == "0" ]]; then

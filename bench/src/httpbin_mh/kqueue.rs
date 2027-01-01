@@ -283,19 +283,22 @@ pub(crate) mod sys {
             let ts = Timespec { tv_sec: i64::from(timeout_ms / 1000), tv_nsec: ((timeout_ms % 1000) as isize) * 1_000_000 };
             let ts_ptr = if timeout_ms < 0 { std::ptr::null() } else { &raw const ts };
             let ch_ptr = if changes.is_empty() { std::ptr::null() } else { changes.as_ptr() };
-            // SAFETY: `self.fd` is a valid owned kqueue fd; `changes` (when non-empty) and `events` are valid
-            // initialized slices of ABI-compatible `Kevent` structs, and `ts_ptr` is null or points to an
-            // initialized `Timespec` valid for the duration of `kevent(2)`.
-            let rc = unsafe { kevent(self.fd, ch_ptr, changes.len() as i32, events.as_mut_ptr(), events.len() as i32, ts_ptr) };
-            if rc < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    Ok(0)
-                } else {
-                    Err(err)
+            loop {
+                // SAFETY: `self.fd` is a valid owned kqueue fd; `changes` (when non-empty) and `events` are valid
+                // initialized slices of ABI-compatible `Kevent` structs, and `ts_ptr` is null or points to an
+                // initialized `Timespec` valid for the duration of `kevent(2)`.
+                let rc = unsafe { kevent(self.fd, ch_ptr, changes.len() as i32, events.as_mut_ptr(), events.len() as i32, ts_ptr) };
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        if changes.is_empty() {
+                            return Ok(0);
+                        }
+                        continue;
+                    }
+                    return Err(err);
                 }
-            } else {
-                Ok(rc as usize)
+                return Ok(rc as usize);
             }
         }
     }
@@ -350,6 +353,7 @@ pub(crate) mod sys {
             let desired = Self::compute_interest(conn);
             let diff = KqueueInterestDiff::compute(0, desired);
             let fd = conn.stream.as_raw_fd();
+            self.changes.retain(|ev| ev.ident != fd as usize);
             let mut batch = [Kevent::zeroed(); 2];
             let mut n = 0usize;
             if diff.add_read {
@@ -383,6 +387,7 @@ pub(crate) mod sys {
         #[inline]
         fn on_remove(&mut self, conn: &Connection) {
             let fd = conn.stream.as_raw_fd();
+            self.changes.retain(|ev| ev.ident != fd as usize);
             let mut batch = [Kevent::zeroed(); 2];
             let mut n = 0usize;
             if (conn.interest & KQ_INTEREST_READ) != 0 {

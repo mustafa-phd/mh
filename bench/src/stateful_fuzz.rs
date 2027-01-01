@@ -21,7 +21,7 @@ use marbhttp_header_secure::pool::{AcquireOutcome, ConnectionPool, PoolConfig, P
 pub const STATEFUL_MODE_COUNT: usize = 4;
 pub const STATEFUL_MODE_NAMES: [&str; STATEFUL_MODE_COUNT] = ["stateful_h2", "stateful_h3", "stateful_quic", "stateful_wt"];
 
-const MAX_LIBFUZZER_STEPS: usize = 256;
+const MAX_LIBFUZZER_STEPS: usize = 384;
 
 trait FuzzSource {
     fn next_u8(&mut self) -> u8;

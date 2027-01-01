@@ -77,7 +77,19 @@ text_bytes() {
     if command -v size >/dev/null 2>&1; then
         size -A "$bin" | awk '$1 == ".text" { print $2; exit }'
     elif command -v readelf >/dev/null 2>&1; then
-        readelf -SW "$bin" | awk '$2 == ".text" { printf "%d\n", strtonum("0x" $6); exit }'
+        readelf -SW "$bin" | awk '
+function hex2dec(h,    i, c, v, n) {
+    n = 0
+    for (i = 1; i <= length(h); i++) {
+        c = tolower(substr(h, i, 1))
+        v = index("0123456789abcdef", c) - 1
+        if (v < 0) return 0
+        n = n * 16 + v
+    }
+    return n
+}
+$2 == ".text" { printf "%d\n", hex2dec($6); exit }
+'
     else
         echo "error: neither 'size' nor 'readelf' is available" >&2
         exit 1

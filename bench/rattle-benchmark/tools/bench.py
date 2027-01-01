@@ -480,7 +480,7 @@ def main():
         "load_before": [round(x, 2) for x in load],
         "rounds": args.rounds, "duration_s": args.duration, "open_rate_rps": args.rate,
         "closed_concurrency": args.concurrency,
-        "variants": {k: " ".join(v).replace(str(REPO_ROOT) + "/", "") for k, v in VARIANTS.items() if k in args.variants},
+        "variants": {k: " ".join(variant_cmd(k)).replace(str(REPO_ROOT) + "/", "") for k in args.variants},
         "workloads": [w[0] + " " + w[1] + " " + w[2] for w in WORKLOADS],
         "load_generator": version(["oha", "--version"]),
     }

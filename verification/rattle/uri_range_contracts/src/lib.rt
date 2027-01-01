@@ -542,7 +542,7 @@ pub fn uri_form_decode_output_len_scan(buf: &[u8]) -> Option<usize>
     Some(out_len)
 }
 
-/// Stateful RFC 3986 §3.2 reg-name / host[:port] authority scanner modeling
+/// Stateful RFC 3986 §3.2 reg-name / `host[:port]` authority scanner modeling
 /// `marbhttp-header-secure/src/uri.rs::parse_authority_bytes`.
 /// Validates host characters (rejecting CTLs, spaces, `/`, `?`, `#`, `@`), parses optional
 /// `:port` in `0..=65535`, and returns `Some((host_end, port, has_port))`.
