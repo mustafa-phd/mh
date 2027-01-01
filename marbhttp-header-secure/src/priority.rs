@@ -1254,6 +1254,21 @@ pub mod sfv {
         write_atomic(out, |s| walk_raw_string(raw, true, SfvError::InvalidSyntax, |seg| Ok(s.try_extend_from_slice(seg)?)))
     }
     #[inline]
+    pub(crate) fn unescaped_string_eq(raw: &[u8], expected: &[u8]) -> Result<bool, SfvError> {
+        let (mut rest, mut matched) = (expected, true);
+        walk_raw_string(raw, true, SfvError::InvalidSyntax, |seg| {
+            if matched {
+                if let Some(tail) = rest.strip_prefix(seg) {
+                    rest = tail;
+                } else {
+                    matched = false;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(matched && rest.is_empty())
+    }
+    #[inline]
     fn write_comma_items<T>(items: &[T], out: &mut dyn ByteSink, mut f: impl FnMut(&T, &mut crate::sink::StageSink<'_, 128>) -> Result<(), SfvError>) -> Result<usize, SfvError> {
         crate::sink::stage_atomic::<128, _>(out, items.len() * 8, |s| {
             for (idx, item) in items.iter().enumerate() {

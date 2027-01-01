@@ -524,10 +524,10 @@ impl<'a> ForwardedElement<'a> {
     pub fn parse(raw: &'a [u8]) -> Result<Self, ForwardedError> {
         parse_forwarded_step(raw, false).map(|(el, _)| el)
     }
-    #[inline]
-    fn encode_into<S: ByteSink + ?Sized>(&self, s: &mut S) -> Result<(), ForwardedError> {
+    #[inline(never)]
+    fn encode_into(&self, s: &mut dyn ByteSink) -> Result<(), ForwardedError> {
         let mut wrote = false;
-        let mut sep = |s: &mut S| -> Result<(), ForwardedError> {
+        let mut sep = |s: &mut dyn ByteSink| -> Result<(), ForwardedError> {
             if wrote {
                 s.try_push(b';')?;
             }
@@ -584,24 +584,24 @@ impl<'a> ForwardedElement<'a> {
     }
 }
 #[inline]
-fn encode_raw_quoted<S: ByteSink + ?Sized>(val: &[u8], out: &mut S) -> Result<(), ForwardedError> {
+fn encode_raw_quoted(val: &[u8], out: &mut dyn ByteSink) -> Result<(), ForwardedError> {
     write_raw_quoted(val, is_bad_ascii_qbyte, ForwardedError::InvalidSyntax, ForwardedError::InvalidSyntax, out)
 }
 #[doc = "Unescapes a parsed RFC 7239 quoted-string extension value (`quoted-pair`) into `out` without heap allocation."]
 #[inline]
 pub fn unescape_quoted<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S) -> Result<usize, ForwardedError> {
-    unescape_quoted_to_sink(raw, is_bad_ascii_qbyte, ForwardedError::InvalidSyntax, ForwardedError::InvalidSyntax, out)
+    unescape_quoted_to_sink(raw, is_bad_ascii_qbyte, ForwardedError::InvalidSyntax, ForwardedError::InvalidSyntax, &mut crate::sink::DynSinkRef(out))
 }
 #[inline]
-fn encode_param_val<S: ByteSink + ?Sized>(val: &[u8], out: &mut S) -> Result<(), ForwardedError> {
+fn encode_param_val(val: &[u8], out: &mut dyn ByteSink) -> Result<(), ForwardedError> {
     if is_tchar(val) {
         Ok(out.try_extend_from_slice(val)?)
     } else {
         write_quoted_escaped(val, is_bad_ascii_qbyte, ForwardedError::InvalidSyntax, out)
     }
 }
-#[inline]
-fn encode_node<S: ByteSink + ?Sized>(node: Node<'_>, out: &mut S) -> Result<(), ForwardedError> {
+#[inline(never)]
+fn encode_node(node: Node<'_>, out: &mut dyn ByteSink) -> Result<(), ForwardedError> {
     let needs_quote = matches!(node.id, NodeId::Ipv6(_)) || node.port.is_some();
     if needs_quote {
         out.try_push(b'"')?;
@@ -1079,8 +1079,8 @@ impl<'a> ViaHop<'a> {
     pub fn parse(raw: &'a [u8]) -> Result<Self, ForwardedError> {
         parse_via_step(raw, false).map(|(hop, _)| hop)
     }
-    #[inline]
-    fn encode_into<S: ByteSink + ?Sized>(&self, s: &mut S) -> Result<(), ForwardedError> {
+    #[inline(never)]
+    fn encode_into(&self, s: &mut dyn ByteSink) -> Result<(), ForwardedError> {
         if let Some(pn) = self.protocol_name {
             ensure!(is_tchar(pn), ForwardedError::InvalidVia);
             s.try_extend_from_slice(pn)?;

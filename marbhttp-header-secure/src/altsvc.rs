@@ -303,7 +303,7 @@ mod cache {
     use core::cmp::Ordering;
     use core::hash::{Hash, Hasher};
     #[inline]
-    fn cmp_ascii_lower(a: &[u8], b: &[u8]) -> Ordering {
+    pub(crate) fn cmp_ascii_lower(a: &[u8], b: &[u8]) -> Ordering {
         for (&x, &y) in a.iter().zip(b.iter()) {
             let ord = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
             if ord != Ordering::Equal {
@@ -313,7 +313,7 @@ mod cache {
         a.len().cmp(&b.len())
     }
     #[inline]
-    fn to_ascii_lower_box(bytes: &[u8]) -> Box<[u8]> {
+    pub(crate) fn to_ascii_lower_box(bytes: &[u8]) -> Box<[u8]> {
         bytes.iter().map(u8::to_ascii_lowercase).collect()
     }
     /// Canonicalized HTTP origin key `(scheme, host, port)` with ASCII-lowercased `scheme` and `host`.
@@ -954,5 +954,7 @@ mod cache {
         }
     }
 }
+#[cfg(feature = "alloc")]
+pub(crate) use cache::{cmp_ascii_lower, to_ascii_lower_box};
 #[cfg(feature = "alloc")]
 pub use cache::{AltSvcCache, AltSvcCacheConfig, CachedAltSvc, OriginKey, OriginKeyRef};
