@@ -1298,6 +1298,28 @@ pub(crate) enum PullRefillError<E> {
 }
 
 #[cfg(feature = "alloc")]
+impl<E> PullRefillError<E> {
+    #[inline(always)]
+    pub(crate) fn map_into<T>(self, on_src: impl FnOnce(E) -> T, on_full: impl FnOnce() -> T) -> T {
+        match self {
+            Self::Body(e) => on_src(e),
+            Self::BufferFull => on_full(),
+        }
+    }
+}
+
+#[cfg(feature = "alloc")]
+pub(crate) trait PullByteSource {
+    type SourceError;
+    fn base_and_buffered(&self) -> (usize, &[u8]);
+    fn buffered(&self) -> &[u8];
+    fn slice_range(&self, start: usize, end: usize) -> &[u8];
+    fn maybe_reset(&mut self);
+    fn advance(&mut self, n: usize, compact: bool);
+    fn refill(&mut self, max_buf: usize, prealloc_hint: usize) -> Result<bool, PullRefillError<Self::SourceError>>;
+}
+
+#[cfg(feature = "alloc")]
 pub(crate) struct BodyPullBuf<B: Body> {
     body: B,
     current: Option<B::Data>,
@@ -1330,20 +1352,8 @@ impl<B: Body> BodyPullBuf<B> {
         self.current.is_some()
     }
     #[inline(always)]
-    pub(crate) const fn cur_pos(&self) -> usize {
-        self.cur_pos
-    }
-    #[inline(always)]
     pub(crate) fn buf_len(&self) -> usize {
         self.buf.len()
-    }
-    #[inline(always)]
-    pub(crate) const fn pos(&self) -> usize {
-        self.pos
-    }
-    #[inline(always)]
-    pub(crate) const fn is_eof(&self) -> bool {
-        self.eof
     }
     #[inline(always)]
     pub(crate) fn active_slice(&self) -> &[u8] {
@@ -1480,5 +1490,51 @@ impl<B: Body> BodyPullBuf<B> {
                 }
             }
         }
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl<B: Body + core::fmt::Debug> core::fmt::Debug for BodyPullBuf<B> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BodyPullBuf")
+            .field("body", &self.body)
+            .field("has_current", &self.current.is_some())
+            .field("cur_pos", &self.cur_pos)
+            .field("buf_len", &self.buf.len())
+            .field("pos", &self.pos)
+            .field("eof", &self.eof)
+            .finish()
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl<B: Body> PullByteSource for BodyPullBuf<B>
+where
+    B::Data: AsRef<[u8]>,
+{
+    type SourceError = B::Error;
+    #[inline(always)]
+    fn base_and_buffered(&self) -> (usize, &[u8]) {
+        BodyPullBuf::base_and_buffered(self)
+    }
+    #[inline(always)]
+    fn buffered(&self) -> &[u8] {
+        self.active_slice()
+    }
+    #[inline(always)]
+    fn slice_range(&self, start: usize, end: usize) -> &[u8] {
+        BodyPullBuf::slice_range(self, start, end)
+    }
+    #[inline(always)]
+    fn maybe_reset(&mut self) {
+        self.clear_if_empty();
+    }
+    #[inline(always)]
+    fn advance(&mut self, n: usize, compact: bool) {
+        BodyPullBuf::advance(self, n, compact);
+    }
+    #[inline]
+    fn refill(&mut self, max_buf: usize, prealloc_hint: usize) -> Result<bool, PullRefillError<Self::SourceError>> {
+        BodyPullBuf::refill(self, max_buf, prealloc_hint)
     }
 }

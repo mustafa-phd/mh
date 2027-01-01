@@ -1170,15 +1170,9 @@ impl<R, D: SseStreamDecoder, const BUF: usize> SseReader<R, D, BUF> {
     }
 }
 #[cfg(feature = "alloc")]
-trait SsePullSource {
-    type Error: From<SE>;
-    fn maybe_reset(&mut self) {}
-    fn buffered(&self) -> &[u8];
-    fn advance(&mut self, n: usize);
-    fn refill(&mut self, cap: usize) -> Result<bool, Self::Error>;
-}
-#[cfg(feature = "alloc")]
-fn sse_next_event_into<S: SsePullSource, D: SseStreamDecoder>(src: &mut S, decoder: &mut D, done: &mut bool, out: &mut OwnedSseEvent) -> Result<bool, S::Error> {
+fn sse_next_event_into<S: crate::body::PullByteSource, D: SseStreamDecoder, E: From<SE>>(
+    src: &mut S, decoder: &mut D, done: &mut bool, out: &mut OwnedSseEvent, on_src: impl Copy + Fn(S::SourceError) -> E,
+) -> Result<bool, E> {
     if *done {
         return Ok(false);
     }
@@ -1186,59 +1180,20 @@ fn sse_next_event_into<S: SsePullSource, D: SseStreamDecoder>(src: &mut S, decod
     loop {
         src.maybe_reset();
         let (dispatched, consumed) = decoder.step_into(src.buffered(), out)?;
-        src.advance(consumed);
+        src.advance(consumed, true);
         if dispatched {
             return Ok(true);
         }
-        if !src.refill(cap)? {
+        if !src.refill(cap, 0).map_err(|e| e.map_into(on_src, || SE::LineTooLong.into()))? {
             decoder.finish_eof()?;
             *done = true;
             return Ok(false);
         }
     }
 }
-#[cfg(feature = "std")]
-impl<R: std::io::Read, const BUF: usize> SsePullSource for crate::io::BufferedReaderCore<R, BUF> {
-    type Error = SseReadError;
-    #[inline(always)]
-    fn maybe_reset(&mut self) {
-        crate::io::BufferedReaderCore::maybe_reset(self);
-    }
-    #[inline(always)]
-    fn buffered(&self) -> &[u8] {
-        crate::io::BufferedReaderCore::buffered(self)
-    }
-    #[inline(always)]
-    fn advance(&mut self, n: usize) {
-        crate::io::BufferedReaderCore::advance(self, n, true);
-    }
-    #[inline]
-    fn refill(&mut self, cap: usize) -> Result<bool, Self::Error> {
-        crate::io::BufferedReaderCore::refill(self, cap, SseReadError::Io, || SseReadError::Sse(SE::LineTooLong))
-    }
-}
-#[cfg(feature = "alloc")]
-impl<B: crate::Body> SsePullSource for crate::body::BodyPullBuf<B> {
-    type Error = BodySseError<B::Error>;
-    #[inline(always)]
-    fn buffered(&self) -> &[u8] {
-        self.active_slice()
-    }
-    #[inline(always)]
-    fn advance(&mut self, n: usize) {
-        crate::body::BodyPullBuf::advance(self, n, true);
-    }
-    #[inline]
-    fn refill(&mut self, cap: usize) -> Result<bool, Self::Error> {
-        crate::body::BodyPullBuf::refill(self, cap, 0).map_err(|e| match e {
-            crate::body::PullRefillError::Body(e) => BodySseError::Body(e),
-            crate::body::PullRefillError::BufferFull => BodySseError::Sse(SE::LineTooLong),
-        })
-    }
-}
 #[cfg(feature = "alloc")]
 macro_rules! impl_sse_pull_methods {
-    ($err:ty, $src:ident) => {
+    ($err:ty, $src:ident, $on_src:expr) => {
         #[doc = "Reads and returns the next complete WHATWG §9.2 [`OwnedSseEvent`], or `Ok(None)` on EOF."]
         pub fn next_event(&mut self) -> Result<Option<OwnedSseEvent>, $err> {
             let mut event = OwnedSseEvent::default();
@@ -1246,13 +1201,13 @@ macro_rules! impl_sse_pull_methods {
         }
         #[doc = "Reads the next complete WHATWG §9.2 event into `out` (reusing its buffers), returning `Ok(true)` if an event was written or `Ok(false)` on EOF."]
         pub fn next_event_into(&mut self, out: &mut OwnedSseEvent) -> Result<bool, $err> {
-            sse_next_event_into(&mut self.$src, &mut self.decoder, &mut self.done, out)
+            sse_next_event_into(&mut self.$src, &mut self.decoder, &mut self.done, out, $on_src)
         }
     };
 }
 #[cfg(feature = "std")]
 impl<R: std::io::Read, D: SseStreamDecoder, const BUF: usize> SseReader<R, D, BUF> {
-    impl_sse_pull_methods!(SseReadError, io);
+    impl_sse_pull_methods!(SseReadError, io, SseReadError::Io);
 }
 #[cfg(feature = "std")]
 impl<R: std::io::Read, D: SseStreamDecoder, const BUF: usize> core::iter::Iterator for SseReader<R, D, BUF> {
@@ -1344,7 +1299,7 @@ impl<B: crate::Body, D: SseStreamDecoder> BodySse<B, D> {
     pub fn retry(&self) -> Option<u64> {
         self.decoder.retry()
     }
-    impl_sse_pull_methods!(BodySseError<B::Error>, pull);
+    impl_sse_pull_methods!(BodySseError<B::Error>, pull, BodySseError::Body);
 }
 #[cfg(feature = "alloc")]
 impl<B: crate::Body, D: SseStreamDecoder> core::iter::Iterator for BodySse<B, D> {

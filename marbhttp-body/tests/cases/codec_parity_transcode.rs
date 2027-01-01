@@ -178,9 +178,10 @@ fn accept_encoding_parsing_and_negotiate_transcoding() {
     assert!(is_compressible_content_type(b"text/html; charset=utf-8"));
     assert!(is_compressible_content_type(b"application/json"));
     assert!(is_compressible_content_type(b"image/svg+xml"));
+    assert!(is_compressible_content_type(b"image/bmp"));
     assert!(!is_compressible_content_type(b"image/jpeg"));
     assert!(!is_compressible_content_type(b"font/woff2"));
-    assert!(!is_compressible_content_type(b"application/octet-stream"));
+    assert!(!is_compressible_content_type(b"application/zip"));
 
     let policy = TranscodePolicy::new();
 
