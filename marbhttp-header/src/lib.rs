@@ -6,10 +6,11 @@
 //!
 //! ## Safety Boundary
 //! All `unsafe` code in this crate is strictly isolated inside the internal `simd` module
-//! (which requires `unsafe` for target-feature SIMD intrinsics and raw-pointer header buffers)
-//! and guarded by `#![deny(unsafe_op_in_unsafe_fn)]`. Every other module (`cache`, `lazy`,
-//! `media`, `scalar`, `span`, and `kani_proofs`) enforces `#![forbid(unsafe_code)]`, and safe
-//! public items in the crate root carry `#[forbid(unsafe_code)]`.
+//! (which requires `unsafe` for target-feature SIMD intrinsics and raw-pointer header buffers,
+//! plus its `#[cfg(kani)]` `kani_proofs` verification submodule) and guarded by
+//! `#![deny(unsafe_op_in_unsafe_fn)]`. Every non-SIMD production module (`cache`, `lazy`,
+//! `media`, `scalar`, and `span`) enforces `#![forbid(unsafe_code)]`, and safe public items in
+//! the crate root carry `#[forbid(unsafe_code)]`.
 //!
 //! ```
 //! use marbhttp_header::{EMPTY_HEADER, ParserConfig, Request, Status};

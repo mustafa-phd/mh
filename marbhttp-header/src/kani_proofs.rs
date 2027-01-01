@@ -1,6 +1,8 @@
-#![forbid(unsafe_code)]
-//! Bounded Kani formal verification proofs for SIMD shift and pointer-bounds invariants
-//! in `marbhttp-header/src/simd.rs`.
+//! Bounded Kani formal verification proofs for SIMD shift, pointer-bounds, and
+//! direct unsafe SIMD kernel invariants in `marbhttp-header/src/simd.rs`.
+//!
+//! Only this `#[cfg(kani)]` verification submodule invokes unsafe SIMD helpers directly
+//! (with `// SAFETY:` justifications); all non-SIMD production modules remain `#![forbid(unsafe_code)]`.
 //!
 //! Covers:
 //! - Range SIMD tail/pair shift counts and overlapping load window bounds
@@ -12,14 +14,20 @@
 //! - Native AVX2 blank-line search 32-byte alignment advance bounds
 //! - ARM64 NEON range classification, `HeaderIndexNeon`, and `scan_abs_http_neon` window/shift bounds
 //! - x86_64 AVX-512 64-byte `nibble_lut_bad_512_mask`, `path_scan_avx512_64`, `scan_uri_pq_avx512`, and `HeaderIndexAvx512` bounds
+//! - Direct unsafe SIMD kernel pointer-arithmetic proofs (`finish_hdr_fast`, `parse_http1_ver_crlf`,
+//!   `check_pct_mask_ptr`, `finish_extract_value_mask`, `classify_abs_short_host`,
+//!   `dec_range_u64`, `dec_range_spec_inline`, and `uninit_headers_from_raw`)
 
 #[cfg(target_arch = "x86_64")]
 use super::{
     avx2_align32_advance, avx2_ctl_fast_skip_in_bounds, avx2_ctl_fast_skip_offsets, avx2_ctl_main_hdr_offsets, avx2_ctl_main_in_bounds, avx2_ctl_main_window_offsets, avx2_ctl_safe_end, avx2_ctl_tail_plan,
-    avx2_native_req_plan, hdr_tail_window, hdr_tail_window_32, pack_secure_req_native, pack_secure_resp_native, range_dec_shift32, range_dec_shift64, range_ows_span_clean, Avx2CtlTailPlan, Avx2NativeReqPlan,
-    MAX_SECURE_NATIVE_TOTAL, SEC_NATIVE_HOST0_VALID_BIT,
+    avx2_native_req_plan, finish_extract_value_mask, finish_hdr_fast, hdr_tail_window, hdr_tail_window_32, pack_secure_req_native, pack_secure_resp_native, parse_http1_ver_crlf, range_dec_shift32, range_dec_shift64,
+    range_ows_span_clean, Avx2CtlTailPlan, Avx2NativeReqPlan, MAX_SECURE_NATIVE_TOTAL, SEC_NATIVE_HOST0_VALID_BIT,
 };
-use super::{avx512_ctl_tail_mask, merge_range_pair, range_pair_shift, range_tail_shift, shift_range_tail, simd_block_window, MAX_TOTAL};
+use super::{avx512_ctl_tail_mask, dec_range_spec_inline, dec_range_u64, merge_range_pair, range_pair_shift, range_tail_shift, shift_range_tail, simd_block_window, uninit_headers_from_raw, MAX_TOTAL};
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use super::{check_pct_mask_ptr, classify_abs_short_host};
+use crate::span::Header;
 #[cfg(target_arch = "x86_64")]
 use crate::span::Span;
 
@@ -627,11 +635,12 @@ fn kani_avx2_aligned_buffer_cap_bounds() {
     kani::assume(pos < total);
 
     let safe_end = avx2_ctl_safe_end(total);
-    assert!(safe_end + 2 == total);
+    assert_eq!(safe_end + 31, total);
     if avx2_ctl_main_in_bounds(safe_end, pos) {
         let (lo, hi) = avx2_ctl_main_window_offsets(pos);
         assert!(lo + 32 <= total && hi + 32 <= total);
         assert!(pos + 64 <= safe_end);
+        assert!(pos + 64 + 31 <= total);
     }
     let step = avx2_align32_advance(addr, pos);
     assert!((1..=32).contains(&step));
@@ -641,4 +650,175 @@ fn kani_avx2_aligned_buffer_cap_bounds() {
         Avx2CtlTailPlan::Tail32 { off, rshift } => assert!(off + 32 == total && rshift < 32),
         Avx2CtlTailPlan::Overlap64 { lo, hi, lshift } => assert!(lo + 32 < total && hi + 32 == total && (1..32).contains(&lshift)),
     }
+}
+
+/// Directly verifies pointer-arithmetic and write bounds of `x86_64_ctl::finish_hdr_fast`
+/// for both `CHECK_EOL = true` and `CHECK_EOL = false` on a symbolic 48-byte buffer.
+#[cfg(target_arch = "x86_64")]
+#[kani::proof]
+fn kani_direct_finish_hdr_fast_bounds() {
+    let buf: [u8; 48] = kani::any();
+    let total: usize = kani::any();
+    let ls: usize = kani::any();
+    let at: usize = kani::any();
+    let nlen: usize = kani::any();
+    let check_eol: bool = kani::any();
+    kani::assume((8..=buf.len()).contains(&total));
+    kani::assume(ls < at && at + 2 <= total);
+    kani::assume((1..=31).contains(&nlen) && ls + nlen <= at);
+
+    let mut dst = Header::default();
+    let ok = if check_eol {
+        // SAFETY: `buf` has length `>= total`, `ls < at`, `at + 2 <= total`, and `&mut dst` is valid for writing a `Header`.
+        unsafe { finish_hdr_fast::<true>(buf.as_ptr(), ls, at, nlen, &mut dst) }
+    } else {
+        // SAFETY: `buf` has length `>= total`, `ls < at`, `at + 2 <= total`, and `&mut dst` is valid for writing a `Header`.
+        unsafe { finish_hdr_fast::<false>(buf.as_ptr(), ls, at, nlen, &mut dst) }
+    };
+    if ok {
+        assert_eq!(dst.name.off as usize, ls);
+        assert_eq!(dst.name.len as usize, nlen);
+        assert_eq!(dst.value.off as usize, ls + nlen + 2);
+        assert_eq!((dst.value.off + dst.value.len) as usize, at);
+        assert!(dst.value.len > 0);
+        assert_eq!(buf[ls + nlen], b':');
+        assert_eq!(buf[ls + nlen + 1], b' ');
+        if check_eol {
+            assert_eq!(buf[at], b'\r');
+            assert_eq!(buf[at + 1], b'\n');
+        }
+    }
+}
+
+/// Directly verifies unaligned 8-byte and 4-byte read bounds of `parse_http1_ver_crlf`.
+#[cfg(target_arch = "x86_64")]
+#[kani::proof]
+fn kani_direct_parse_http1_ver_crlf_bounds() {
+    let buf: [u8; 32] = kani::any();
+    let total: usize = kani::any();
+    let pe: usize = kani::any();
+    kani::assume(total <= buf.len());
+    kani::assume(pe <= total);
+
+    // SAFETY: `buf` is valid for `total` bytes and `parse_http1_ver_crlf` guards `pe + 11 < total`.
+    let ver = unsafe { parse_http1_ver_crlf(buf.as_ptr(), pe, total) };
+    if let Some(v) = ver {
+        assert!(v <= 1);
+        assert!(pe + 11 < total);
+        assert_eq!(buf[pe], b' ');
+        assert_eq!(buf[pe + 1], b'H');
+        assert_eq!(buf[pe + 8], b'0' + v);
+        assert_eq!(buf[pe + 9], b'\r');
+        assert_eq!(buf[pe + 10], b'\n');
+    }
+}
+
+/// Directly verifies pointer-arithmetic and bounds checks of `check_pct_mask_ptr`.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[kani::proof]
+fn kani_direct_check_pct_mask_ptr_bounds() {
+    let buf: [u8; 24] = kani::any();
+    let len: usize = kani::any();
+    let base: usize = kani::any();
+    let raw_mask: u8 = kani::any();
+    kani::assume(len <= buf.len());
+    kani::assume(base <= len);
+    let rem = len - base;
+    let mask = if rem >= 8 { u64::from(raw_mask) } else { u64::from(raw_mask) & ((1u64 << rem) - 1) };
+
+    // SAFETY: `buf` is valid for `len` bytes and every set bit `k` in `mask` satisfies `base + k < len`.
+    let ok = unsafe { check_pct_mask_ptr(buf.as_ptr(), len, base, mask) };
+    if ok && mask != 0 {
+        let first = base + mask.trailing_zeros() as usize;
+        assert!(first + 2 < len);
+        assert!(buf[first + 1].is_ascii_hexdigit() && buf[first + 2].is_ascii_hexdigit());
+    }
+}
+
+/// Directly verifies pointer-arithmetic and span bounds of `finish_extract_value_mask`.
+#[cfg(target_arch = "x86_64")]
+#[kani::proof]
+fn kani_direct_finish_extract_value_mask_bounds() {
+    let buf: [u8; 32] = kani::any();
+    let he: usize = kani::any();
+    let v0: usize = kani::any();
+    let mask: u16 = kani::any();
+    kani::assume(he <= buf.len());
+    kani::assume(v0 < he);
+
+    // SAFETY: `v0 < he <= buf.len()` and `finish_extract_value_mask` checks `le <= he` and `rel_le > vs_off`.
+    let res = unsafe { finish_extract_value_mask(buf.as_ptr(), v0, he, u32::from(mask)) };
+    if let Some((sp, le)) = res {
+        let vs = sp.off as usize;
+        let ve = (sp.off + sp.len) as usize;
+        assert!(vs >= v0 && vs < ve && ve == le && le <= he);
+        assert!(buf[vs] > b' ' && buf[le - 1] > b' ');
+    }
+}
+
+/// Directly verifies pointer-arithmetic and slice bounds of `classify_abs_short_host`.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[kani::proof]
+fn kani_direct_classify_abs_short_host_bounds() {
+    let buf: [u8; 32] = kani::any();
+    let auth_start: usize = kani::any();
+    let avail: usize = kani::any();
+    let nh: u16 = kani::any();
+    let dm: u16 = kani::any();
+    let allow_ipv4: bool = kani::any();
+    kani::assume((1..=16).contains(&avail));
+    kani::assume(auth_start + avail <= buf.len());
+    let valid_bits = (1u32 << avail) - 1;
+    let nh32 = u32::from(nh) & valid_bits;
+    let dm32 = u32::from(dm) & valid_bits;
+
+    let res = if allow_ipv4 {
+        // SAFETY: `auth_start + avail <= buf.len()` and all set bits in `nh32`/`dm32` are `< avail`.
+        unsafe { classify_abs_short_host::<true>(buf.as_ptr(), auth_start, nh32, dm32, avail) }
+    } else {
+        // SAFETY: `auth_start + avail <= buf.len()` and all set bits in `nh32`/`dm32` are `< avail`.
+        unsafe { classify_abs_short_host::<false>(buf.as_ptr(), auth_start, nh32, dm32, avail) }
+    };
+    if let Some((host_len, _kind)) = res {
+        assert!((1..=avail).contains(&host_len));
+        assert!(auth_start + host_len <= buf.len());
+    }
+}
+
+/// Directly verifies backward SWAR unaligned read bounds of `dec_range_u64` and `dec_range_spec_inline`.
+#[kani::proof]
+fn kani_direct_dec_range_u64_and_spec_bounds() {
+    let mut buf: [u8; 40] = [b'0'; 40];
+    let base: usize = 6;
+    let n1: usize = kani::any();
+    let n2: usize = kani::any();
+    kani::assume(n1 <= 18 && n2 <= 18 && (n1 | n2) != 0);
+    kani::assume(base + n1 + 1 + n2 <= buf.len());
+    let d1 = n1;
+    let after = d1 + 1 + n2;
+    buf[base + d1] = b'-';
+
+    // SAFETY: `base == 6` guarantees backward 4B/8B SWAR loads stay at offset `>= 2` inside `buf`.
+    let spec = unsafe { dec_range_spec_inline(buf.as_ptr().add(base), d1, after, n1, n2) };
+    assert!(spec.is_some());
+
+    if n1 > 0 {
+        // SAFETY: `base + d1 >= 6 + n1` guarantees all backward 4B/8B SWAR loads stay inside `buf`.
+        let v = unsafe { dec_range_u64(buf.as_ptr().add(base + d1), n1) };
+        assert_eq!(v, 0);
+    }
+}
+
+/// Directly verifies `uninit_headers_from_raw` slice reconstruction bounds.
+#[kani::proof]
+fn kani_direct_uninit_headers_from_raw_bounds() {
+    let mut storage = [Header::default(); 4];
+    let cap: usize = kani::any();
+    kani::assume(cap <= storage.len());
+    let hs = storage.as_mut_ptr();
+    // SAFETY: `cap <= storage.len()` so `hs.add(cap)` is within or one-past-the-end of `storage`.
+    let he = unsafe { hs.add(cap) };
+    // SAFETY: `hs..he` is a uniquely borrowed, valid range of `cap` `Header` slots.
+    let slice = unsafe { uninit_headers_from_raw(hs, he) };
+    assert_eq!(slice.len(), cap);
 }

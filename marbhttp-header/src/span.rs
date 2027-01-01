@@ -2136,7 +2136,6 @@ fn ends_with_head_term(b: &[u8]) -> bool {
     let n = b.len();
     n >= 4 && !matches!(b[0], b'\r' | b'\n') && crate::simd::read_le_u32(b, n - 4) == u32::from_le_bytes(*b"\r\n\r\n")
 }
-#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn clear_tail_if(h: &mut [Header], from: usize, to: usize) {
     if to > from {
@@ -2271,7 +2270,7 @@ macro_rules! define_msg_pipeline {
     (
         $H:ty, $C:ident, $St:ident, $rh:ident, $rc:ident, $d:path, $df:path, $try_nat:path, $try_sec_nat:ident, $fin_sec:ident, $res_fresh:path, $scr:ident, $cfgin:ident,
         $parse:ident, $wh:ident, $wu:ident, $res:ident, $rwh:ident, $cf:ident, $cfwh:ident, $cfwu:ident, $cr:ident, $crwh:ident,
-        $sraw_impl:ident, $sraw:ident, $sraw_def:ident, $sec:ident, $swh:ident, $swu:ident, $sdef:ident, $sres:ident, $srwh:ident, $sdres:ident $(, $len:ident)?
+        $sraw_impl:ident, $sraw:ident, $sraw_def:ident, $sraw_fused:ident, $sec:ident, $swh:ident, $swu:ident, $sdef:ident, $sres:ident, $srwh:ident, $sdres:ident $(, $len:ident)?
     ) => {
         #[doc = "Parses an HTTP/1.x message head into inline storage `o`."]
         #[inline(always)]
@@ -2372,6 +2371,30 @@ macro_rules! define_msg_pipeline {
                 map_secure_err(crate::simd::unpack_fused_err(packed), b.len(), mh, $St::Partial)
             }
         }
+        #[cfg(target_arch = "aarch64")]
+        #[inline(always)]
+        pub(crate) fn $sraw_fused<const N: usize>(
+            b: &[u8], o: &mut $C<N>, g: &SecureConfig, fused: impl FnOnce(&[u8], &mut $H, &mut crate::simd::InitBuf<'_, Header>) -> (u64, u64),
+        ) -> Result<$St, SecureError> {
+            run_inline_fresh(o, |h, hdrs| {
+                let hs = &mut crate::simd::InitBuf::from_slice(hdrs);
+                let (pre, mh, lead, lead_crlf) = prepare_secure_prefix(b, g)?;
+                $( if g.has_response_leniency() { return $len(b, pre, h, hs, None, g, mh); } )?
+                if lead >= pre.len() {
+                    return map_secure_err(Error::Incomplete, b.len(), mh, $St::Partial);
+                }
+                let (mut packed, sec_mask) = fused(&pre[lead..], h, hs);
+                if (packed & crate::simd::FUSED_ERR_BIT) == 0 {
+                    let init = hs.as_init_mut();
+                    if lead > 0 {
+                        apply_lead_shift(h, init, &mut packed, lead, lead_crlf);
+                    }
+                    $fin_sec(b, pre, h, init, (packed, sec_mask), mh, g)
+                } else {
+                    map_secure_err(crate::simd::unpack_fused_err(packed), b.len(), mh, $St::Partial)
+                }
+            })
+        }
         #[inline(never)]
         fn $sraw(b: &[u8], h: &mut $H, hs: &mut crate::simd::InitBuf<'_, Header>, g: &SecureConfig) -> Result<$St, SecureError> {
             $sraw_impl(b, h, hs, g)
@@ -2471,7 +2494,7 @@ define_msg_pipeline! {
     scalar_parse_request_resume, parse_req_cfg_inner, parse_request, parse_request_with_headers, parse_request_with_uninit_headers,
     parse_request_resume, parse_request_resume_with_headers, parse_request_with_config, parse_request_with_headers_config,
     parse_request_with_uninit_headers_config, parse_request_resume_with_config, parse_request_resume_with_headers_config,
-    secure_req_raw_impl, secure_req_raw, secure_req_raw_def, parse_request_secure, parse_request_secure_with_headers,
+    secure_req_raw_impl, secure_req_raw, secure_req_raw_def, parse_req_secure_with_fused, parse_request_secure, parse_request_secure_with_headers,
     parse_request_secure_with_uninit_headers, parse_request_secure_default, parse_request_secure_resume,
     parse_request_secure_resume_with_headers, parse_request_secure_default_resume
 }
@@ -2482,7 +2505,7 @@ define_msg_pipeline! {
     parse_response_with_headers, parse_response_with_uninit_headers, parse_response_resume, parse_response_resume_with_headers,
     parse_response_with_config, parse_response_with_headers_config, parse_response_with_uninit_headers_config,
     parse_response_resume_with_config, parse_response_resume_with_headers_config, secure_resp_raw_impl, secure_resp_raw,
-    secure_resp_raw_def, parse_response_secure, parse_response_secure_with_headers, parse_response_secure_with_uninit_headers,
+    secure_resp_raw_def, parse_resp_secure_with_fused, parse_response_secure, parse_response_secure_with_headers, parse_response_secure_with_uninit_headers,
     parse_response_secure_default, parse_response_secure_resume, parse_response_secure_resume_with_headers,
     parse_response_secure_default_resume, try_lenient_resp
 }

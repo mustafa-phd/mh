@@ -903,3 +903,197 @@ fn underscore_headers_across_simd_block_boundaries() {
     });
     assert!(rres.is_ok() && sres.is_ok());
 }
+
+#[test]
+fn secondary_scanners_simd_vs_scalar_parity_all_tiers() {
+    // 1. checked_lookup (get_header_checked) across <16B, 16..32B, 32..64B, >=64B, obs-text, and invalid lines
+    let checked_valid: Vec<Vec<u8>> = [
+        b"GET / HTTP/1.1\r\nA: 1\r\n\r\n".to_vec(),
+        b"GET / HTTP/1.1\r\nHost: ex.com\r\nX-Tag: ok\r\n\r\n".to_vec(),
+        b"GET / HTTP/1.1\r\nHost: api.example.com\r\nX-Obs: \x80\xff\tmid\r\nX-Target: found-val\r\n\r\n".to_vec(),
+        concat!(
+            "GET / HTTP/1.1\r\nHost: api.example.com\r\n",
+            "X-Pad-Sixty-Four-Bytes-Long-Header-Name-0123456789abcdef0123456789abcdef: ",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n",
+            "X-Target:   after-long-value  \r\n\r\n"
+        )
+        .as_bytes()
+        .to_vec(),
+        b"GET / HTTP/1.1\nHost: lf.example\nX-Target: bare-lf-ok\n\n".to_vec(),
+    ]
+    .into_iter()
+    .collect();
+    for (idx, raw) in checked_valid.iter().enumerate() {
+        let scalar = scalar_parse_request_ref(raw, 32).expect("scalar valid");
+        let want = scalar.4.iter().find(|(k, _)| k.eq_ignore_ascii_case(b"x-target")).map(|(_, v)| v.clone());
+        let _ = with_all_tiers_vs_scalar(
+            &format!("checked_lookup_valid_{idx}"),
+            || {
+                let (head, _) = lazy::parse_head(raw).expect("lazy head ok");
+                lazy::get_header_checked(raw, &head, b"X-TARGET").map(|o| o.map(|sp| sp.as_slice(raw).to_vec()))
+            },
+            || Ok(want.clone()),
+        );
+    }
+
+    let checked_invalid: &[&[u8]] = &[
+        b"GET / HTTP/1.1\r\nHost: ex.com\r\n folded: 1\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: ex.com\r\nX-Pad: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\nBad Name: 1\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: ex.com\r\nX-Pad: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\nX-Ctl: a\x01b\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: ex.com\r\nX-Pad: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\nX-Del: a\x7fb\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: ex.com\r\nX-Pad: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\nX-Cr: a\rb\r\n\r\n",
+    ];
+    for (idx, &raw) in checked_invalid.iter().enumerate() {
+        let _ = with_all_tiers_vs_scalar(
+            &format!("checked_lookup_invalid_{idx}"),
+            || {
+                let (head, _) = lazy::parse_head(raw).expect("lazy head ok");
+                lazy::get_header_checked(raw, &head, b"host").map(|o| o.map(|sp| sp.as_slice(raw).to_vec()))
+            },
+            || Err(span::Error::Invalid),
+        );
+    }
+
+    // 2. has_folded_line across 16B/32B/64B/128B boundaries (AVX-512, AVX2, SSE2, NEON, SWAR)
+    for pad in [0usize, 10, 16, 31, 32, 33, 63, 64, 65, 96, 128] {
+        for &(fold_bytes, expected) in &[(b"X-Next: ok\r\n".as_slice(), false), (b" folded-sp\r\n".as_slice(), true), (b"\tfolded-tab\r\n".as_slice(), true)] {
+            let mut raw = b"GET /f HTTP/1.1\r\nHost: ex.com\r\nX-Pad: ".to_vec();
+            raw.extend(core::iter::repeat_n(b'a', pad));
+            raw.extend_from_slice(b"\r\n");
+            raw.extend_from_slice(fold_bytes);
+            raw.extend_from_slice(b"\r\n");
+            let _ = with_all_tiers_vs_scalar(
+                &format!("has_folded_pad_{pad}_{expected}"),
+                || {
+                    let (head, _) = lazy::parse_head(&raw).expect("lazy head");
+                    lazy::has_folded_line(&raw, &head)
+                },
+                || expected,
+            );
+        }
+    }
+
+    // 3. extract_value_span / find_eol_avx512 / get_header on short and long (>64B, >128B) values
+    for vlen in [1usize, 15, 16, 31, 32, 33, 63, 64, 65, 128, 160] {
+        let val = vec![b'v'; vlen];
+        let mut raw = b"GET /v HTTP/1.1\r\nHost: ex.com\r\nX-Val:  ".to_vec();
+        raw.extend_from_slice(&val);
+        raw.extend_from_slice(b" \t\r\nX-Tail: end\r\n\r\n");
+        let _ = with_all_tiers_vs_scalar(
+            &format!("extract_value_span_{vlen}"),
+            || {
+                let (head, _) = lazy::parse_head(&raw).expect("lazy head");
+                lazy::get_header(&raw, &head, b"x-val").map(|sp| sp.as_slice(&raw).to_vec())
+            },
+            || Some(val.clone()),
+        );
+    }
+
+    // 4. host_valid_fast (runtime AVX2 / SSE2 / NEON) across 1..=40B hosts via parse_request_secure
+    let host_cases: &[&[u8]] = &[
+        b"a",
+        b"example.com",
+        b"api.example.com:8443",
+        b"sub.domain.example-host.org:443",
+        b"very-long-hostname-over-32-bytes.example.com:8080",
+        b"127.0.0.1:8080",
+        b"[::1]:8443",
+        b"bad host.com",
+        b"example..com",
+        b"example.com:99999",
+    ];
+    for &host in host_cases {
+        let raw = [b"GET /h HTTP/1.1\r\nHost: ".as_slice(), host, b"\r\nX-Pad: 0123456789abcdef0123456789abcdef\r\n\r\n"].concat();
+        let expected_ok = marbhttp_header_secure::host_valid(host);
+        let _ = with_all_tiers_vs_scalar("host_valid_fast_parity", || span::parse_request_secure_default(&raw, &mut span::Request::default()).is_ok(), || expected_ok);
+    }
+
+    // 5. scan_reason_fast across 0..=80B ASCII and non-ASCII reason phrases
+    for rlen in [0usize, 2, 15, 16, 31, 32, 48, 63, 64, 72] {
+        let mut raw = b"HTTP/1.1 200 ".to_vec();
+        raw.extend(core::iter::repeat_n(b'R', rlen));
+        raw.extend_from_slice(b"\r\nContent-Length: 0\r\n\r\n");
+        let _ = assert_resp_simd_vs_scalar::<16>(&format!("reason_scan_{rlen}"), &raw);
+    }
+
+    // 6. scan_uri_pq_fast (including SSE4.2 16B path on non-AVX2 tiers) across 15..=80B origin URIs
+    for plen in [15usize, 16, 17, 31, 32, 33, 47, 48, 63, 64, 65, 80] {
+        let mut u = vec![b'/'];
+        u.extend(core::iter::repeat_n(b'p', plen - 1));
+        let _ = assert_uri_simd_vs_scalar(&format!("uri_pq_{plen}"), &u, span::Span { off: 0, len: u.len() as u32 }, false);
+    }
+}
+
+#[test]
+fn secure_batch_verify_head_and_error_display_parity_all_tiers() {
+    let cfg = SecureConfig::default();
+    let lenient_resp_cfg = SecureConfig::default().with_allow_spaces_after_header_name_in_responses(true);
+    let req_wire = b"GET /a HTTP/1.1\r\nHost: a.example\r\n\r\nPOST /b HTTP/1.1\r\nHost: b.example\r\nContent-Length: 12\r\n\r\nGET /partial HTTP/1.1\r\n";
+    let resp_wire = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\nHTTP/1.1 201 Created\r\nServer : lenient\r\nContent-Length: 4\r\n\r\nHTTP/1.1 200";
+
+    with_all_tiers("secure_batch_and_verify_head", || {
+        // Secure batch requests: compare against single-message parse_request_secure
+        let mut sreqs = [RequestN::<16>::default(), RequestN::<16>::default(), RequestN::<16>::default()];
+        let mut sout = [None; 3];
+        let mut soffs = [0usize; 3];
+        let (cnt, cons) = span::parse_requests_secure_batch_with_offsets(req_wire, &mut sreqs, &mut sout, &mut soffs, &cfg).expect("req secure batch");
+        assert_eq!(cnt, 2);
+        let mut off = 0usize;
+        for i in 0..cnt {
+            assert_eq!(soffs[i], off);
+            let mut one = RequestN::<16>::default();
+            let SecureStatus::Complete(o) = span::parse_request_secure(&req_wire[off..], &mut one, &cfg).expect("single req") else { panic!("expected complete") };
+            assert_eq!(sout[i], Some(o));
+            off += o.consumed;
+        }
+        assert_eq!(cons, off);
+
+        // Secure batch responses with leniency config enabled (exercises non-native response batch path)
+        let mut sresps = [ResponseN::<16>::default(), ResponseN::<16>::default(), ResponseN::<16>::default()];
+        let mut rout = [None; 3];
+        let mut roffs = [0usize; 3];
+        let (rcnt, rcons) = span::parse_responses_secure_batch_with_offsets(resp_wire, &mut sresps, &mut rout, &mut roffs, &lenient_resp_cfg).expect("resp secure batch lenient");
+        assert_eq!(rcnt, 2);
+        let mut roff = 0usize;
+        for i in 0..rcnt {
+            assert_eq!(roffs[i], roff);
+            let mut one = ResponseN::<16>::default();
+            let SecureResponseStatus::Complete(o) = span::parse_response_secure(&resp_wire[roff..], &mut one, &lenient_resp_cfg).expect("single resp") else { panic!("expected complete") };
+            assert_eq!(rout[i], Some(o));
+            roff += o.consumed;
+        }
+        assert_eq!(rcons, roff);
+
+        // Empty slices return Ok((0, 0))
+        assert_eq!(span::parse_requests_secure_batch(b"", &mut sreqs, &mut sout, &cfg), Ok((0, 0)));
+        assert_eq!(span::parse_responses_secure_batch(resp_wire, &mut sresps, &mut [], &cfg), Ok((0, 0)));
+
+        // verify_http1_request_head across max_headers <= 64, 65..=128, > 128, partial, and error
+        let valid_req = b"GET /verify HTTP/1.1\r\nHost: v.example\r\n\r\n";
+        for max_h in [16usize, 64, 96, 128, 200] {
+            let vcfg = SecureConfig::default().with_max_headers(max_h);
+            let out = span::verify_http1_request_head(valid_req, &vcfg).expect("verify ok");
+            assert_eq!((out.consumed, out.header_count), (valid_req.len(), 1));
+        }
+        assert_eq!(span::verify_http1_request_head(b"GET /inc HTTP/1.1\r\nHost: v\r\n", &cfg), Err(span::SecureError::Parse(span::ParseError::Invalid)));
+        assert_eq!(span::verify_http1_request_head(b"GET / HTTP/1.1\r\nX_Bad: 1\r\n\r\n", &cfg), Err(span::SecureError::UnderscoreInHeaderName));
+
+        // ParseCursor reset & state inspection
+        let mut cur = ParseCursor::new();
+        assert!(cur.is_fresh());
+        let mut r = RequestN::<8>::default();
+        assert_eq!(span::parse_request_resume(&valid_req[..20], &mut r, &mut cur), Err(span::Error::Incomplete));
+        assert!(!cur.is_fresh());
+        cur.reset();
+        assert!(cur.is_fresh());
+        assert_eq!(span::parse_request_resume(valid_req, &mut r, &mut cur), Ok(valid_req.len()));
+
+        // Error Display implementations are non-empty
+        assert!(!format!("{}", marbhttp_header::Error::HeaderName).is_empty());
+        assert!(!format!("{}", span::Error::TooManyHeaders).is_empty());
+        assert!(!format!("{}", span::SecureError::DuplicateHost).is_empty());
+        assert!(!format!("{}", range::RangeError::InvalidBounds).is_empty());
+        assert!(!format!("{}", uri::PathNormError::PathTraversal).is_empty());
+        (cnt, cons, rcnt, rcons)
+    });
+}
