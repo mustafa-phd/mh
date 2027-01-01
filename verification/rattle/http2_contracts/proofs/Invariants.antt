@@ -2,6 +2,26 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.http2_contracts.crate.given use
+    h2_server_push_promise_monotone_budget_fsm_loop-given,
+    h2_header_list_size_and_cookie_coalesce_fsm_loop-given,
+    h2_settings_ack_and_frame_size_negotiation_fsm_loop-given,
+    h2_multiplexed_stream_lifecycle_fsm_loop-given,
+    h2_flow_control_and_priority_update_fsm_loop-given,
+    h2_goaway_graceful_drain_and_ping_rtt_fsm_loop-given,
+    h2_h2c_cleartext_upgrade_full_handshake_loop-given,
+    h2_concurrent_streams_and_fc_accounting_loop-given,
+    h2_rfc9113_full_duplex_engine_fsm_loop-given,
+    h2_stream_rfc9113_lifecycle_transitions_loop-given,
+    h2_push_promise_and_priority_update_fsm_loop-given,
+    h2_hpack_dyn_table_eviction_fsm_loop-given,
+    h2_full_connection_session_e2e_fsm_loop-given,
+    h2_outbound_scheduler_and_window_fsm_loop-given,
+    h2_settings_wire_ack_and_bounds_fsm_loop-given,
+    h2_window_update_wire_frames_fsm_loop-given,
+    h2_continuation_stream_lock_fsm_loop-given,
+    h2_control_ping_rst_goaway_fsm_loop-given,
+    h2_hpack_block_instructions_fsm_loop-given,
+    h2_stream_parity_and_data_unframe_loop-given,
     h2_headers_continuation_reassembly_loop-given,
     h2_settings_frame_batch_validate_loop-given,
     h2_stream_rst_goaway_lifecycle_loop-given,
@@ -259,4 +279,142 @@ abbrev pub h2_h2c_upgrade_and_preface_fsm_loop {𝓁} : h2_h2c_upgrade_and_prefa
 h2_h2c_upgrade_and_preface_fsm_loop = record {
   loop-pos = λ now. (now.end ≤ now.n) × (now.pos ≤ now.end) × (now.settings_count ≤ 64) × (now.max_frame ≤ 16777215);
   loop-pos-measure = λ now. now.end - now.pos;
+}
+
+abbrev pub h2_settings_wire_ack_and_bounds_fsm_loop {𝓁} : h2_settings_wire_ack_and_bounds_fsm_loop-given {𝓁, _}
+h2_settings_wire_ack_and_bounds_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.count ≤ now.max_entries) × (16384 ≤ now.max_frame_size);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub h2_window_update_wire_frames_fsm_loop {𝓁} : h2_window_update_wire_frames_fsm_loop-given {𝓁, _}
+h2_window_update_wire_frames_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.conn_win ≤ 2147483647) × (now.stream_win ≤ 2147483647);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub h2_continuation_stream_lock_fsm_loop {𝓁} : h2_continuation_stream_lock_fsm_loop-given {𝓁, _}
+h2_continuation_stream_lock_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.total_hdr_bytes ≤ now.pos);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub h2_control_ping_rst_goaway_fsm_loop {𝓁} : h2_control_ping_rst_goaway_fsm_loop-given {𝓁, _}
+h2_control_ping_rst_goaway_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.last_sid ≤ now.init_last_sid);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub h2_hpack_block_instructions_fsm_loop {𝓁} : h2_hpack_block_instructions_fsm_loop-given {𝓁, _}
+h2_hpack_block_instructions_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.cur_dyn ≤ now.max_dyn_size);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  iv = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  iv-measure = λ now. length now.buf - now.pos;
+  dv = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  dv-measure = λ now. length now.buf - now.pos;
+  nv = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  nv-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub h2_stream_parity_and_data_unframe_loop {𝓁} : h2_stream_parity_and_data_unframe_loop-given {𝓁, _}
+h2_stream_parity_and_data_unframe_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.total_data ≤ now.pos);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub h2_full_connection_session_e2e_fsm_loop {𝓁} : h2_full_connection_session_e2e_fsm_loop-given {𝓁, _}
+h2_full_connection_session_e2e_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.frames ≤ now.max_frames) × (now.conn_win ≤ 2147483647);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  sp = λ now. (now.end ≤ now.n) × (now.k ≤ now.end);
+  sp-measure = λ now. now.end - now.k;
+}
+
+abbrev pub h2_outbound_scheduler_and_window_fsm_loop {𝓁} : h2_outbound_scheduler_and_window_fsm_loop-given {𝓁, _}
+h2_outbound_scheduler_and_window_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.stream_ids.now) × (now.i ≤ now.n) × (now.conn_win ≤ now.init_conn_win) × (now.total_sent ≤ now.init_conn_win);
+  loop-i-measure = λ now. length now.stream_ids - now.i;
+  chunk = λ now. (now.conn_win ≤ now.init_conn_win) × (now.total_sent ≤ now.init_conn_win);
+  chunk-measure = λ now. now.rem;
+}
+
+abbrev pub h2_stream_rfc9113_lifecycle_transitions_loop {𝓁} : h2_stream_rfc9113_lifecycle_transitions_loop-given {𝓁, _}
+h2_stream_rfc9113_lifecycle_transitions_loop = record {
+  loop-i = λ now. (now.n ≡ length now.events.now) × (now.i ≤ now.n) × (now.state ≤ 5);
+  loop-i-measure = λ now. length now.events - now.i;
+}
+
+abbrev pub h2_push_promise_and_priority_update_fsm_loop {𝓁} : h2_push_promise_and_priority_update_fsm_loop-given {𝓁, _}
+h2_push_promise_and_priority_update_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub h2_hpack_dyn_table_eviction_fsm_loop {𝓁} : h2_hpack_dyn_table_eviction_fsm_loop-given {𝓁, _}
+h2_hpack_dyn_table_eviction_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.name_lens.now) × (now.i ≤ now.n) × (now.head ≤ now.i) × (now.cur_sz ≤ now.max_table_size);
+  loop-i-measure = λ now. length now.name_lens - now.i;
+  evict = λ now. (now.head ≤ now.i) × (now.i ≤ now.n);
+  evict-measure = λ now. now.i - now.head;
+}
+
+abbrev pub h2_rfc9113_full_duplex_engine_fsm_loop {𝓁} : h2_rfc9113_full_duplex_engine_fsm_loop-given {𝓁, _}
+h2_rfc9113_full_duplex_engine_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.frames ≤ now.max_frames) × (now.conn_send_win ≤ 2147483647);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  sp = λ now. (now.pe ≤ now.n) × (now.k ≤ now.pe);
+  sp-measure = λ now. now.pe - now.k;
+}
+
+abbrev pub h2_h2c_cleartext_upgrade_full_handshake_loop {𝓁} : h2_h2c_cleartext_upgrade_full_handshake_loop-given {𝓁, _}
+h2_h2c_cleartext_upgrade_full_handshake_loop = record {
+  b64 = λ now. (now.sn ≡ length now.settings_b64.now) × (now.si ≤ now.sn);
+  b64-measure = λ now. length now.settings_b64 - now.si;
+  loop-pos = λ now. (now.n ≡ length now.wire_frames.now) × (now.pos ≤ now.n);
+  loop-pos-measure = λ now. length now.wire_frames - now.pos;
+  sp = λ now. (now.end ≤ now.n) × (now.k ≤ now.end);
+  sp-measure = λ now. now.end - now.k;
+}
+
+abbrev pub h2_concurrent_streams_and_fc_accounting_loop {𝓁} : h2_concurrent_streams_and_fc_accounting_loop-given {𝓁, _}
+h2_concurrent_streams_and_fc_accounting_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.active ≤ now.max_concurrent) × (now.conn_win ≤ 2147483647);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_multiplexed_stream_lifecycle_fsm_loop {𝓁} : h2_multiplexed_stream_lifecycle_fsm_loop-given {𝓁, _}
+h2_multiplexed_stream_lifecycle_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.frame_types.now) × (now.i ≤ now.n) × (now.active_streams ≤ now.max_concurrent);
+  loop-i-measure = λ now. length now.frame_types - now.i;
+}
+
+abbrev pub h2_flow_control_and_priority_update_fsm_loop {𝓁} : h2_flow_control_and_priority_update_fsm_loop-given {𝓁, _}
+h2_flow_control_and_priority_update_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.conn_win ≤ 2147483647) × (now.stream_win ≤ 2147483647);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_goaway_graceful_drain_and_ping_rtt_fsm_loop {𝓁} : h2_goaway_graceful_drain_and_ping_rtt_fsm_loop-given {𝓁, _}
+h2_goaway_graceful_drain_and_ping_rtt_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.events.now) × (now.i ≤ now.n) × (now.reset_count ≤ now.max_resets);
+  loop-i-measure = λ now. length now.events - now.i;
+}
+
+abbrev pub h2_settings_ack_and_frame_size_negotiation_fsm_loop {𝓁} : h2_settings_ack_and_frame_size_negotiation_fsm_loop-given {𝓁, _}
+h2_settings_ack_and_frame_size_negotiation_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.setting_ids.now) × (now.i ≤ now.n) × (16384 ≤ now.max_frame_size) × (now.max_frame_size ≤ 16777215);
+  loop-i-measure = λ now. length now.setting_ids - now.i;
+}
+
+abbrev pub h2_header_list_size_and_cookie_coalesce_fsm_loop {𝓁} : h2_header_list_size_and_cookie_coalesce_fsm_loop-given {𝓁, _}
+h2_header_list_size_and_cookie_coalesce_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.name_lens.now) × (now.i ≤ now.n) × (now.list_size ≤ now.max_header_list_size);
+  loop-i-measure = λ now. length now.name_lens - now.i;
+}
+
+abbrev pub h2_server_push_promise_monotone_budget_fsm_loop {𝓁} : h2_server_push_promise_monotone_budget_fsm_loop-given {𝓁, _}
+h2_server_push_promise_monotone_budget_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.events.now) × (now.i ≤ now.n) × (now.pushed_total ≤ now.max_pushes) × (now.active_pushes ≤ now.pushed_total);
+  loop-i-measure = λ now. length now.events - now.i;
 }

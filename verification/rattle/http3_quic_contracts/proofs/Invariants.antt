@@ -2,6 +2,24 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.http3_quic_contracts.crate.given use
+    h3q_quic_transport_params_negotiation_fsm_loop-given,
+    h3q_quic_max_streams_credit_accounting_fsm_loop-given,
+    h3q_quic_rtt_ack_range_and_loss_fsm_loop-given,
+    h3q_stream_unidirectional_and_qpack_sync_fsm_loop-given,
+    h3q_webtransport_capsule_and_datagram_fsm_loop-given,
+    h3q_quic_connection_migration_anti_amp_fsm_loop-given,
+    h3q_quic_key_phase_and_pn_monotone_fsm_loop-given,
+    h3q_http3_push_stream_lifecycle_fsm_loop-given,
+    h3q_rfc9000_full_connection_packet_engine_loop-given,
+    h3q_quic_transport_params_tlv_fsm_loop-given,
+    h3q_http3_datagrams_batch_fsm_loop-given,
+    h3q_full_quic_packet_and_frame_e2e_fsm_loop-given,
+    h3q_full_h3_request_stream_e2e_fsm_loop-given,
+    h3q_quic_varint_stream_decode_fsm_loop-given,
+    h3q_quic_long_header_packets_fsm_loop-given,
+    h3q_quic_frames_dispatch_fsm_loop-given,
+    h3q_uni_critical_streams_registry_loop-given,
+    h3q_control_stream_settings_goaway_fsm_loop-given,
     h3_settings_frame_strict_parse_loop-given,
     h3_request_stream_frame_fsm_loop-given,
     h3_control_stream_frames_fsm_loop-given,
@@ -531,4 +549,120 @@ abbrev pub quic_initial_and_short_header_walk_loop {𝓁} : quic_initial_and_sho
 quic_initial_and_short_header_walk_loop = record {
   loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.packets ≤ now.max_packets) × (now.long_pkts ≤ now.packets);
   loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub h3q_quic_varint_stream_decode_fsm_loop {𝓁} : h3q_quic_varint_stream_decode_fsm_loop-given {𝓁, _}
+h3q_quic_varint_stream_decode_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.count ≤ now.max_items);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  vbytes = λ now. (now.n ≡ length now.buf.now) × (now.k ≤ now.vlen);
+  vbytes-measure = λ now. now.vlen - now.k;
+}
+
+abbrev pub h3q_quic_long_header_packets_fsm_loop {𝓁} : h3q_quic_long_header_packets_fsm_loop-given {𝓁, _}
+h3q_quic_long_header_packets_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.pkts ≤ now.max_pkts);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub h3q_quic_frames_dispatch_fsm_loop {𝓁} : h3q_quic_frames_dispatch_fsm_loop-given {𝓁, _}
+h3q_quic_frames_dispatch_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.stream_bytes ≤ now.max_stream_data);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub h3q_uni_critical_streams_registry_loop {𝓁} : h3q_uni_critical_streams_registry_loop-given {𝓁, _}
+h3q_uni_critical_streams_registry_loop = record {
+  loop-i = λ now. (now.n ≡ length now.stream_types.now) × (now.i ≤ now.n) × (now.ctrl ≤ 1) × (now.qenc ≤ 1) × (now.qdec ≤ 1);
+  loop-i-measure = λ now. length now.stream_types - now.i;
+}
+
+abbrev pub h3q_control_stream_settings_goaway_fsm_loop {𝓁} : h3q_control_stream_settings_goaway_fsm_loop-given {𝓁, _}
+h3q_control_stream_settings_goaway_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.goaway_id ≤ now.init_goaway);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  set = λ now. (now.fend ≤ now.n) × (now.pos ≤ now.fend);
+  set-measure = λ now. now.fend - now.pos;
+}
+
+abbrev pub h3q_full_quic_packet_and_frame_e2e_fsm_loop {𝓁} : h3q_full_quic_packet_and_frame_e2e_fsm_loop-given {𝓁, _}
+h3q_full_quic_packet_and_frame_e2e_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.sbytes ≤ now.max_stream_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  frms = λ now. (now.pay_end ≤ now.n) × (now.pos ≤ now.pay_end) × (now.sbytes ≤ now.max_stream_bytes);
+  frms-measure = λ now. now.pay_end - now.pos;
+}
+
+abbrev pub h3q_full_h3_request_stream_e2e_fsm_loop {𝓁} : h3q_full_h3_request_stream_e2e_fsm_loop-given {𝓁, _}
+h3q_full_h3_request_stream_e2e_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.hblocks ≤ 2) × (now.dbytes ≤ now.max_data);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub h3q_quic_transport_params_tlv_fsm_loop {𝓁} : h3q_quic_transport_params_tlv_fsm_loop-given {𝓁, _}
+h3q_quic_transport_params_tlv_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.pcnt ≤ now.max_params) × (1200 ≤ now.max_udp);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub h3q_http3_datagrams_batch_fsm_loop {𝓁} : h3q_http3_datagrams_batch_fsm_loop-given {𝓁, _}
+h3q_http3_datagrams_batch_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.dgrams ≤ now.max_dgrams) × (now.pay_bytes ≤ now.pos);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub h3q_rfc9000_full_connection_packet_engine_loop {𝓁} : h3q_rfc9000_full_connection_packet_engine_loop-given {𝓁, _}
+h3q_rfc9000_full_connection_packet_engine_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.sbytes ≤ now.max_stream_data);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  frms = λ now. (now.pay_end ≤ now.n) × (now.pos ≤ now.pay_end) × (now.sbytes ≤ now.max_stream_data);
+  frms-measure = λ now. now.pay_end - now.pos;
+}
+
+abbrev pub h3q_quic_connection_migration_anti_amp_fsm_loop {𝓁} : h3q_quic_connection_migration_anti_amp_fsm_loop-given {𝓁, _}
+h3q_quic_connection_migration_anti_amp_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.events.now) × (now.i ≤ now.n) × (now.active_cids ≤ now.active_cid_limit);
+  loop-i-measure = λ now. length now.events - now.i;
+}
+
+abbrev pub h3q_quic_key_phase_and_pn_monotone_fsm_loop {𝓁} : h3q_quic_key_phase_and_pn_monotone_fsm_loop-given {𝓁, _}
+h3q_quic_key_phase_and_pn_monotone_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.pkt_nums.now) × (now.i ≤ now.n) × (now.rotations ≤ now.i);
+  loop-i-measure = λ now. length now.pkt_nums - now.i;
+}
+
+abbrev pub h3q_http3_push_stream_lifecycle_fsm_loop {𝓁} : h3q_http3_push_stream_lifecycle_fsm_loop-given {𝓁, _}
+h3q_http3_push_stream_lifecycle_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.init_max_push ≤ now.max_push) × (now.promised ≤ now.i);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3q_stream_unidirectional_and_qpack_sync_fsm_loop {𝓁} : h3q_stream_unidirectional_and_qpack_sync_fsm_loop-given {𝓁, _}
+h3q_stream_unidirectional_and_qpack_sync_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.events.now) × (now.i ≤ now.n) × (now.known_received_count ≤ now.insert_count) × (now.blocked_streams ≤ now.max_blocked_streams);
+  loop-i-measure = λ now. length now.events - now.i;
+}
+
+abbrev pub h3q_webtransport_capsule_and_datagram_fsm_loop {𝓁} : h3q_webtransport_capsule_and_datagram_fsm_loop-given {𝓁, _}
+h3q_webtransport_capsule_and_datagram_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.events.now) × (now.i ≤ now.n) × (now.dgrams_sent ≤ now.max_dgrams);
+  loop-i-measure = λ now. length now.events - now.i;
+}
+
+abbrev pub h3q_quic_rtt_ack_range_and_loss_fsm_loop {𝓁} : h3q_quic_rtt_ack_range_and_loss_fsm_loop-given {𝓁, _}
+h3q_quic_rtt_ack_range_and_loss_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.events.now) × (now.i ≤ now.n) × (now.in_flight_pkts ≤ now.max_in_flight_pkts);
+  loop-i-measure = λ now. length now.events - now.i;
+}
+
+abbrev pub h3q_quic_max_streams_credit_accounting_fsm_loop {𝓁} : h3q_quic_max_streams_credit_accounting_fsm_loop-given {𝓁, _}
+h3q_quic_max_streams_credit_accounting_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.events.now) × (now.i ≤ now.n) × (now.bidi_opened ≤ now.max_bidi) × (now.uni_opened ≤ now.max_uni);
+  loop-i-measure = λ now. length now.events - now.i;
+}
+
+abbrev pub h3q_quic_transport_params_negotiation_fsm_loop {𝓁} : h3q_quic_transport_params_negotiation_fsm_loop-given {𝓁, _}
+h3q_quic_transport_params_negotiation_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.param_ids.now) × (now.i ≤ now.n) × (now.seen_params ≤ now.max_params) × (1200 ≤ now.max_udp_payload);
+  loop-i-measure = λ now. length now.param_ids - now.i;
 }

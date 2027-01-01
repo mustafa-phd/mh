@@ -2,6 +2,9 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.web_security_cache_contracts.crate.given use
+    wsc_cache_control_and_etag_revalidation_fsm_loop-given,
+    wsc_cors_csp_and_security_headers_fsm_loop-given,
+    wsc_cache_control_and_cdn_policy_fsm_loop-given,
     cors_origin_and_allow_list_scan_loop-given,
     csp_policy_directives_full_scan_loop-given,
     cache_control_directives_scan_loop-given,
@@ -259,4 +262,30 @@ cors_preflight_request_audit_loop = record {
   tok-measure = λ now. length now.buf - now.pos;
   tws = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
   tws-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub wsc_cache_control_and_cdn_policy_fsm_loop {𝓁} : wsc_cache_control_and_cdn_policy_fsm_loop-given {𝓁, _}
+wsc_cache_control_and_cdn_policy_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.dirs ≤ now.max_dirs);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  ws = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  ws-measure = λ now. length now.buf - now.pos;
+  kn = λ now. (now.n ≡ length now.buf.now) × (now.ks ≤ now.pos) × (now.pos ≤ now.n);
+  kn-measure = λ now. length now.buf - now.pos;
+  qv = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  qv-measure = λ now. length now.buf - now.pos;
+  tv = λ now. (now.n ≡ length now.buf.now) × (now.vs ≤ now.pos) × (now.pos ≤ now.n);
+  tv-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub wsc_cache_control_and_etag_revalidation_fsm_loop {𝓁} : wsc_cache_control_and_etag_revalidation_fsm_loop-given {𝓁, _}
+wsc_cache_control_and_etag_revalidation_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.directives.now) × (now.i ≤ now.n) × (now.eff_ttl ≤ now.max_ttl);
+  loop-i-measure = λ now. length now.directives - now.i;
+}
+
+abbrev pub wsc_cors_csp_and_security_headers_fsm_loop {𝓁} : wsc_cors_csp_and_security_headers_fsm_loop-given {𝓁, _}
+wsc_cors_csp_and_security_headers_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.headers.now) × (now.i ≤ now.n) × (now.directives ≤ now.max_directives);
+  loop-i-measure = λ now. length now.headers - now.i;
 }

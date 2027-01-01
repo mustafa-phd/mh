@@ -107,3 +107,56 @@ quic_tp_varint_len_valid_spec len =
 abbrev pub quic_ack_total_acked_positive_spec : ℕ → Bool
 quic_ack_total_acked_positive_spec total = ltb 0 total
 
+
+-- Wave 124-F4: QUIC RFC 9002 loss-recovery/ECN, WebTransport, MASQUE, Alt-Svc, OHTTP specs
+abbrev pub h3t_ack_range_valid_spec : ℕ → ℕ → Bool
+h3t_ack_range_valid_spec range_len largest = leb range_len largest
+
+abbrev pub h3t_ecn_monotone_spec : ℕ → ℕ → Bool
+h3t_ecn_monotone_spec prev next = leb prev next
+
+abbrev pub h3t_cwnd_min_floor_spec : ℕ → ℕ → Bool
+h3t_cwnd_min_floor_spec cwnd min_cwnd = leb min_cwnd cwnd
+
+abbrev pub h3t_pto_backoff_bounded_spec : ℕ → Bool
+h3t_pto_backoff_bounded_spec pto_cnt = leb pto_cnt 16
+
+abbrev pub h3t_bytes_in_flight_bounded_spec : ℕ → ℕ → Bool
+h3t_bytes_in_flight_bounded_spec bif cwnd = leb bif cwnd
+
+abbrev pub h3t_wt_session_id_bidi_spec : ℕ → Bool
+h3t_wt_session_id_bidi_spec sid = eqb (sid % 4) 0
+
+abbrev pub h3t_wt_stream_count_bounded_spec : ℕ → ℕ → Bool
+h3t_wt_stream_count_bounded_spec cnt max_cnt = leb cnt max_cnt
+
+abbrev pub h3t_masque_capsule_type_valid_spec : ℕ → Bool
+h3t_masque_capsule_type_valid_spec ctype =
+  eqb ctype 0 || eqb ctype 1 || eqb ctype 2 || eqb ctype 3
+
+abbrev pub h3t_masque_prefix_len_v4_spec : ℕ → Bool
+h3t_masque_prefix_len_v4_spec plen = leb plen 32
+
+abbrev pub h3t_masque_prefix_len_v6_spec : ℕ → Bool
+h3t_masque_prefix_len_v6_spec plen = leb plen 128
+
+abbrev pub h3t_altsvc_port_valid_spec : ℕ → Bool
+h3t_altsvc_port_valid_spec port = leb 1 port && leb port 65535
+
+abbrev pub h3t_ohttp_kem_kdf_aead_spec : ℕ → ℕ → ℕ → Bool
+h3t_ohttp_kem_kdf_aead_spec kem kdf aead = leb 1 kem && leb 1 kdf && leb 1 aead
+
+abbrev pub h3t_early_data_flag_valid_spec : ℕ → Bool
+h3t_early_data_flag_valid_spec val = eqb val 1
+
+abbrev pub h3t_qlog_event_count_bounded_spec : ℕ → ℕ → Bool
+h3t_qlog_event_count_bounded_spec evs max_evs = leb evs max_evs
+
+abbrev pub h3t_stream_offset_within_cap_spec : ℕ → ℕ → Bool
+h3t_stream_offset_within_cap_spec offset max_off = leb offset max_off
+
+abbrev pub h3t_cwnd_above_min_spec : ℕ → ℕ → Bool
+h3t_cwnd_above_min_spec cwnd min_cwnd = leb min_cwnd cwnd
+
+abbrev pub h3t_ecn_ce_monotone_bounded_spec : ℕ → ℕ → Bool
+h3t_ecn_ce_monotone_bounded_spec ce max_ce = leb ce max_ce

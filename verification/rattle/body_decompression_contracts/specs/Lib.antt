@@ -1,6 +1,6 @@
 from Prim.Native.Nat use suc
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, true, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
 
 abbrev pub sum_chunks_go : List ℕ → ℕ → ℕ → Option ℕ
 sum_chunks_go [] total _ = Some total
@@ -115,3 +115,40 @@ zstd_raw_block_in_bounds_spec pos bsize total_len =
   leb pos total_len && leb bsize (total_len - pos)
 
 
+
+-- Wave 124-F4: Decompression bomb guard, gzip/zlib header+trailer, dictionary binding specs
+abbrev pub dec_expansion_ratio_safe_spec : ℕ → ℕ → ℕ → Bool
+dec_expansion_ratio_safe_spec out_bytes in_bytes max_ratio = leb out_bytes (in_bytes * max_ratio)
+
+abbrev pub dec_output_cap_respected_spec : ℕ → ℕ → Bool
+dec_output_cap_respected_spec out_bytes max_out = leb out_bytes max_out
+
+abbrev pub dec_gzip_magic_cm_spec : ℕ → ℕ → ℕ → Bool
+dec_gzip_magic_cm_spec id1 id2 cm = eqb id1 31 && eqb id2 139 && eqb cm 8
+
+abbrev pub dec_zlib_cmf_flg_mod31_spec : ℕ → ℕ → Bool
+dec_zlib_cmf_flg_mod31_spec cmf flg = eqb ((cmf * 256 + flg) % 31) 0
+
+abbrev pub dec_zlib_cm_deflate_spec : ℕ → Bool
+dec_zlib_cm_deflate_spec cmf = eqb (cmf % 16) 8
+
+abbrev pub dec_members_count_bounded_spec : ℕ → ℕ → Bool
+dec_members_count_bounded_spec members max_m = leb 1 members && leb members max_m
+
+abbrev pub dec_dict_id_nonzero_spec : ℕ → Bool
+dec_dict_id_nonzero_spec did = leb 1 did
+
+abbrev pub dec_dict_match_required_spec : ℕ → ℕ → Bool
+dec_dict_match_required_spec expected actual = eqb expected actual
+
+abbrev pub dec_trailer_len_gzip_spec : ℕ → Bool
+dec_trailer_len_gzip_spec rem = leb 8 rem
+
+abbrev pub dec_consumed_within_input_spec : ℕ → ℕ → Bool
+dec_consumed_within_input_spec consumed total = leb consumed total
+
+abbrev pub decomp_output_within_cap_spec : ℕ → ℕ → Bool
+decomp_output_within_cap_spec out_bytes cap = leb out_bytes cap
+
+abbrev pub decomp_window_within_cap_spec : ℕ → ℕ → Bool
+decomp_window_within_cap_spec win max_win = leb win max_win

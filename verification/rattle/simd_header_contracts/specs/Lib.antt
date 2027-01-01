@@ -1,6 +1,6 @@
 from Prim.Native.Nat use suc
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, drop, eqb, leb, ltb, min, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
+    Bool, List, None, Option, Some, [], cond, drop, eqb, leb, ltb, min, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌, not, ◌*◌
 
 abbrev pub is_colon_or_eol_spec : ℕ → Bool
 is_colon_or_eol_spec b = eqb b 58 || eqb b 13 || eqb b 10
@@ -83,3 +83,43 @@ abbrev pub simd_trim_span_valid_spec : ℕ → ℕ → ℕ → Bool
 simd_trim_span_valid_spec start end_pos len = leb start end_pos && leb end_pos len
 
 
+
+-- Wave 124-F4: SWAR 8-byte SIMD header/line/token parallel scan specs
+abbrev pub simd_lane8_blocks_spec : ℕ → ℕ → Bool
+simd_lane8_blocks_spec blocks total = leb (blocks * 8) total
+
+abbrev pub simd_crlf_pos_bounded_spec : ℕ → ℕ → Bool
+simd_crlf_pos_bounded_spec pos total = leb pos total
+
+abbrev pub simd_colon_before_eol_spec : ℕ → ℕ → Bool
+simd_colon_before_eol_spec col eol = ltb col eol
+
+abbrev pub simd_ascii_lower_byte_spec : ℕ → Bool
+simd_ascii_lower_byte_spec b = leb 97 b && leb b 122
+
+abbrev pub simd_vchar_or_ws_spec : ℕ → Bool
+simd_vchar_or_ws_spec b = eqb b 9 || (leb 32 b && leb b 126)
+
+abbrev pub simd_no_nul_cr_lf_spec : ℕ → Bool
+simd_no_nul_cr_lf_spec b = not (eqb b 0 || eqb b 10 || eqb b 13)
+
+abbrev pub simd_lazy_head_count_spec : ℕ → ℕ → Bool
+simd_lazy_head_count_spec heads max_heads = leb heads max_heads
+
+abbrev pub simd_tail_scalar_rem_spec : ℕ → ℕ → Bool
+simd_tail_scalar_rem_spec rem total = ltb rem 8 && leb rem total
+
+abbrev pub simd_token_run_len_spec : ℕ → ℕ → Bool
+simd_token_run_len_spec run total = leb run total
+
+abbrev pub simd_dispatch_tier_valid_spec : ℕ → Bool
+simd_dispatch_tier_valid_spec tier = leb tier 4
+
+abbrev pub simd_ndjson_records_bounded_spec : ℕ → ℕ → Bool
+simd_ndjson_records_bounded_spec recs cap = leb recs cap
+
+abbrev pub simd_form_pairs_bounded_spec : ℕ → ℕ → Bool
+simd_form_pairs_bounded_spec pairs cap = leb pairs cap
+
+abbrev pub simd_header_lines_bounded_spec : ℕ → ℕ → Bool
+simd_header_lines_bounded_spec lines cap = leb lines cap

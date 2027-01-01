@@ -114,3 +114,60 @@ chunk_hex_digits_bounded_spec digits sz =
   ltb 0 digits && leb digits 16 && leb sz 18446744073709551615
 
 
+
+-- Wave 124-F4: Chunked transfer-coding, NDJSON, and SSE streaming state machine specs
+abbrev pub chunked_hex_digit_count_valid_spec : ℕ → Bool
+chunked_hex_digit_count_valid_spec digits = leb 1 digits && leb digits 16
+
+abbrev pub chunked_body_budget_valid_spec : ℕ → ℕ → Bool
+chunked_body_budget_valid_spec body_bytes max_body = leb body_bytes max_body
+
+abbrev pub chunked_ext_count_bounded_spec : ℕ → ℕ → Bool
+chunked_ext_count_bounded_spec exts max_exts = leb exts max_exts
+
+abbrev pub chunked_trailer_count_bounded_spec : ℕ → ℕ → Bool
+chunked_trailer_count_bounded_spec trailers max_tr = leb trailers max_tr
+
+abbrev pub chunked_crlf_pair_spec : ℕ → ℕ → Bool
+chunked_crlf_pair_spec b0 b1 = eqb b0 13 && eqb b1 10
+
+abbrev pub chunked_obs_text_or_qdtext_spec : ℕ → Bool
+chunked_obs_text_or_qdtext_spec b =
+  eqb b 9 || eqb b 32 || eqb b 33 || (leb 35 b && leb b 91) || (leb 93 b && leb b 126) || leb 128 b
+
+abbrev pub ndjson_line_count_bounded_spec : ℕ → ℕ → Bool
+ndjson_line_count_bounded_spec lines max_lines = leb lines max_lines
+
+abbrev pub ndjson_record_len_valid_spec : ℕ → ℕ → Bool
+ndjson_record_len_valid_spec rlen max_len = leb 1 rlen && leb rlen max_len
+
+abbrev pub ndjson_json_object_delims_spec : ℕ → ℕ → Bool
+ndjson_json_object_delims_spec first_b last_b =
+  (eqb first_b 123 && eqb last_b 125) || (eqb first_b 91 && eqb last_b 93)
+
+abbrev pub sse_event_count_bounded_spec : ℕ → ℕ → Bool
+sse_event_count_bounded_spec evs max_evs = leb evs max_evs
+
+abbrev pub sse_retry_millis_valid_spec : ℕ → Bool
+sse_retry_millis_valid_spec ms = leb ms 3600000
+
+abbrev pub sse_field_id_no_nul_spec : ℕ → Bool
+sse_field_id_no_nul_spec b = not (eqb b 0 || eqb b 10 || eqb b 13)
+
+abbrev pub body_fixed_length_remaining_spec : ℕ → ℕ → Bool
+body_fixed_length_remaining_spec consumed expected = leb consumed expected
+
+abbrev pub body_stream_eof_complete_spec : ℕ → ℕ → Bool
+body_stream_eof_complete_spec consumed expected = eqb consumed expected
+
+abbrev pub chunked_stream_body_within_cap_spec : ℕ → ℕ → Bool
+chunked_stream_body_within_cap_spec decoded cap = leb decoded cap
+
+abbrev pub chunked_trailer_count_within_cap_spec : ℕ → ℕ → Bool
+chunked_trailer_count_within_cap_spec trailers max_trailers = leb trailers max_trailers
+
+abbrev pub chunked_ext_params_bounded_spec : ℕ → ℕ → Bool
+chunked_ext_params_bounded_spec params cap = leb params cap
+
+abbrev pub chunked_verified_chunks_bounded_spec : ℕ → ℕ → Bool
+chunked_verified_chunks_bounded_spec chunks cap = leb chunks cap

@@ -1,5 +1,5 @@
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, eqb, false, leb, true, ℕ, ◌&&◌, ◌||◌, ◌∷◌
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, ltb, true, ℕ, ◌&&◌, ◌||◌, ◌∷◌, not
 
 abbrev pub all_eq_to : ℕ → List ℕ → Bool
 all_eq_to _ [] = true
@@ -77,3 +77,71 @@ abbrev pub h1_pipeline_count_valid_spec : ℕ → ℕ → Bool
 h1_pipeline_count_valid_spec count max_reqs = leb count max_reqs
 
 
+
+-- Wave 124-F4: HTTP/1.1 framing, informational responses, TE/CL negotiation, and trailers
+abbrev pub h1_status_code_valid_spec : ℕ → Bool
+h1_status_code_valid_spec code = leb 100 code && leb code 599
+
+abbrev pub h1_is_informational_status_spec : ℕ → Bool
+h1_is_informational_status_spec code = leb 100 code && ltb code 200
+
+abbrev pub h1_is_redirect_status_spec : ℕ → Bool
+h1_is_redirect_status_spec code =
+  eqb code 301 || eqb code 302 || eqb code 303 || eqb code 307 || eqb code 308
+
+abbrev pub h1_method_allows_body_spec : ℕ → Bool
+h1_method_allows_body_spec mkind = not (eqb mkind 0 || eqb mkind 1)
+
+abbrev pub h1_te_chunked_final_spec : ℕ → Bool → Bool
+h1_te_chunked_final_spec codings ends_chunked = leb 1 codings && ends_chunked
+
+abbrev pub h1_cl_vs_te_exclusive_spec : Bool → Bool → Bool
+h1_cl_vs_te_exclusive_spec has_cl has_te = not (has_cl && has_te)
+
+abbrev pub h1_early_hints_chain_valid_spec : ℕ → ℕ → Bool
+h1_early_hints_chain_valid_spec info_cnt final_status =
+  leb info_cnt 16 && leb 200 final_status && leb final_status 599
+
+abbrev pub h1_trailer_header_count_spec : ℕ → ℕ → Bool
+h1_trailer_header_count_spec count max_tr = leb count max_tr
+
+abbrev pub h1_content_range_span_spec : ℕ → ℕ → ℕ → Bool
+h1_content_range_span_spec start end_pos total = leb start end_pos && ltb end_pos total
+
+abbrev pub h1_version_minor_valid_spec : ℕ → Bool
+h1_version_minor_valid_spec minor = eqb minor 0 || eqb minor 1
+
+abbrev pub h1_header_name_tchar_spec : ℕ → Bool
+h1_header_name_tchar_spec b =
+  (leb 48 b && leb b 57) || (leb 65 b && leb b 90) || (leb 97 b && leb b 122)
+    || eqb b 45 || eqb b 95 || eqb b 46
+
+abbrev pub h1_response_framing_bytes_spec : ℕ → ℕ → Bool
+h1_response_framing_bytes_spec consumed total = leb consumed total
+
+abbrev pub h1_upgrade_switch_101_spec : ℕ → Bool → Bool
+h1_upgrade_switch_101_spec status has_upgrade = cond (eqb status 101) has_upgrade true
+
+abbrev pub h1_keepalive_timeout_param_spec : ℕ → ℕ → Bool
+h1_keepalive_timeout_param_spec timeout max_reqs = leb timeout 86400 && leb max_reqs 10000
+
+abbrev pub h1_pipeline_budget_spec : ℕ → ℕ → Bool
+h1_pipeline_budget_spec completed limit = leb completed limit
+
+abbrev pub h1_smuggling_matrix_clean_spec : ℕ → ℕ → Bool
+h1_smuggling_matrix_clean_spec rejected max_events = leb rejected max_events
+
+abbrev pub h1_early_data_retry_bounded_spec : ℕ → ℕ → Bool
+h1_early_data_retry_bounded_spec retries max_retries = leb retries max_retries
+
+abbrev pub h1_websocket_mask_frames_bounded_spec : ℕ → ℕ → Bool
+h1_websocket_mask_frames_bounded_spec frames cap = leb frames cap
+
+abbrev pub h1_range_multipart_parts_bounded_spec : ℕ → ℕ → Bool
+h1_range_multipart_parts_bounded_spec parts cap = leb parts cap
+
+abbrev pub h1_via_proxy_chain_bounded_spec : ℕ → ℕ → Bool
+h1_via_proxy_chain_bounded_spec hops max_hops = leb hops max_hops
+
+abbrev pub h1_te_trailers_allow_bounded_spec : ℕ → ℕ → Bool
+h1_te_trailers_allow_bounded_spec accepted cap = leb accepted cap

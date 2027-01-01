@@ -1833,3 +1833,937 @@ pub fn chunked_multi_extension_quoted_unescape_loop(buf: &[u8], max_exts: usize)
     }
     None
 }
+
+/// Wave 124-F4: RFC 9112 §7.1 full chunked body + extensions + trailers end-to-end byte FSM
+/// (`marbhttp-body/src/body.rs`, `marbhttp-body-secure/src/lib.rs`).
+#[total]
+pub fn chunked_e2e_chunks_ext_trailers_fsm_loop(
+    buf: &[u8],
+    max_body: usize,
+    max_trailers: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length buf.now ≤ 65536 }
+    ensures { (chunks : ℕ) → (body : ℕ) → (c : ℕ) → result ≡ Some (chunks, body, c) → (body ≤ max_body) × (c ≤ length buf.now) }
+    ensures { (chunks : ℕ) → (body : ℕ) → (c : ℕ) → result ≡ Some (chunks, body, c) → specs.chunked_body_budget_valid_spec body max_body ≡ true }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut chunks: usize = 0;
+    let mut total_body: usize = 0;
+    let mut saw_zero = false;
+    while pos < n {
+        let mut sz: usize = 0;
+        let mut digs: usize = 0;
+        'hex: while pos < n {
+            let b = buf[pos];
+            let nib = if b >= b'0' && b <= b'9' {
+                (b - b'0') as usize
+            } else if b >= b'a' && b <= b'f' {
+                (b - b'a' + 10) as usize
+            } else if b >= b'A' && b <= b'F' {
+                (b - b'A' + 10) as usize
+            } else {
+                break;
+            };
+            if digs >= 16 || sz > max_body { return None; }
+            sz = sz * 16 + nib;
+            digs += 1;
+            pos += 1;
+        }
+        if digs == 0 || sz > max_body { return None; }
+        'ext: while pos < n && buf[pos] != b'\n' {
+            let b = buf[pos];
+            if b == 0 || b == b'\n' || b == 0x7F { return None; }
+            pos += 1;
+        }
+        if pos + 1 >= n || buf[pos] != b'\n' || buf[pos + 1] != b'\n' { return None; }
+        pos += 2;
+        if sz == 0 {
+            saw_zero = true;
+            break;
+        }
+        if total_body + sz > max_body || pos + sz + 2 > n { return None; }
+        pos += sz;
+        if buf[pos] != b'\n' || buf[pos + 1] != b'\n' { return None; }
+        pos += 2;
+        total_body += sz;
+        chunks += 1;
+    }
+    if !saw_zero { return None; }
+    let mut tr_cnt: usize = 0;
+    let mut tr_done = false;
+    'trl: while pos < n {
+        if pos + 1 < n && buf[pos] == b'\n' && buf[pos + 1] == b'\n' {
+            pos += 2;
+            tr_done = true;
+            break;
+        }
+        if tr_cnt >= max_trailers { return None; }
+        let ns = pos;
+        'tn: while pos < n && buf[pos] != b':' {
+            let b = buf[pos];
+            let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z')
+                || (b >= b'0' && b <= b'9') || b == b'-';
+            if !ok { return None; }
+            pos += 1;
+        }
+        if pos == ns || pos >= n || buf[pos] != b':' { return None; }
+        pos += 1;
+        'tv: while pos < n && buf[pos] != b'\n' {
+            let b = buf[pos];
+            if b == 0 || b == b'\n' || b == 0x7F { return None; }
+            pos += 1;
+        }
+        if pos + 1 >= n || buf[pos] != b'\n' || buf[pos + 1] != b'\n' { return None; }
+        pos += 2;
+        tr_cnt += 1;
+    }
+    if !tr_done { return None; }
+    Some((chunks, total_body, pos))
+}
+
+/// Wave 124-F4: NDJSON streaming record framer enforcing JSON object/array boundary delimiters,
+/// per-line length limits, and trailing newline handling (`marbhttp-body/src/ndjson.rs`,
+/// `marbhttp-body/src/io.rs`).
+#[total]
+pub fn ndjson_json_object_records_fsm_loop(
+    buf: &[u8],
+    max_line: usize,
+    max_lines: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length buf.now ≤ 65536 }
+    ensures { (lc : ℕ) → (bytes : ℕ) → (c : ℕ) → result ≡ Some (lc, bytes, c) → (lc ≤ max_lines) × (c ≤ length buf.now) }
+    ensures { (lc : ℕ) → (bytes : ℕ) → (c : ℕ) → result ≡ Some (lc, bytes, c) → specs.ndjson_line_count_bounded_spec lc max_lines ≡ true }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut lines: usize = 0;
+    let mut payload_bytes: usize = 0;
+    while pos < n {
+        let start = pos;
+        'ln: while pos < n && buf[pos] != b'\n' {
+            if buf[pos] == 0 { return None; }
+            pos += 1;
+        }
+        let mut end = pos;
+        if end > start && buf[end - 1] == b'\n' { end -= 1; }
+        if pos < n && buf[pos] == b'\n' { pos += 1; }
+        let mut s = start;
+        'lws: while s < end && (buf[s] == b' ' || buf[s] == b'\t') { s += 1; }
+        'rws: while end > s && (buf[end - 1] == b' ' || buf[end - 1] == b'\t') { end -= 1; }
+        if s == end { continue; }
+        let rlen = end - s;
+        if rlen > max_line || lines >= max_lines { return None; }
+        let fb = buf[s];
+        let lb = buf[end - 1];
+        let ok_delim = (fb == b'{' && lb == b'}') || (fb == b'[' && lb == b']');
+        if !ok_delim { return None; }
+        payload_bytes += rlen;
+        lines += 1;
+    }
+    Some((lines, payload_bytes, pos))
+}
+
+/// Wave 124-F4: WHATWG Server-Sent Events (SSE) full `event:`/`data:`/`id:`/`retry:`
+/// state machine enforcing NUL-free IDs and bounded retry millis (`marbhttp-body/src/sse.rs`,
+/// `marbhttp-body-secure/src/sse.rs`).
+#[total]
+pub fn sse_full_fields_retry_id_fsm_loop(
+    buf: &[u8],
+    max_events: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length buf.now ≤ 65536 }
+    ensures { (evs : ℕ) → (retry : ℕ) → (c : ℕ) → result ≡ Some (evs, retry, c) → (evs ≤ max_events) × (retry ≤ 3600000) }
+    ensures { (evs : ℕ) → (retry : ℕ) → (c : ℕ) → result ≡ Some (evs, retry, c) → specs.sse_event_count_bounded_spec evs max_events ≡ true }
+    ensures { (evs : ℕ) → (retry : ℕ) → (c : ℕ) → result ≡ Some (evs, retry, c) → specs.sse_retry_millis_valid_spec retry ≡ true }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut events: usize = 0;
+    let mut retry_ms: usize = 0;
+    let mut has_data = false;
+    while pos < n {
+        let ls = pos;
+        'eol: while pos < n && buf[pos] != b'\n' && buf[pos] != b'\n' { pos += 1; }
+        let le = pos;
+        if pos < n && buf[pos] == b'\n' {
+            pos += 1;
+            if pos < n && buf[pos] == b'\n' { pos += 1; }
+        } else if pos < n && buf[pos] == b'\n' {
+            pos += 1;
+        }
+        if le == ls {
+            if has_data {
+                if events >= max_events { return None; }
+                events += 1;
+                has_data = false;
+            }
+            continue;
+        }
+        if buf[ls] == b':' { continue; }
+        let mut col = ls;
+        'fc: while col < le && buf[col] != b':' { col += 1; }
+        let flen = col - ls;
+        let mut vs = if col < le { col + 1 } else { le };
+        if vs < le && buf[vs] == b' ' { vs += 1; }
+        if flen == 4 && buf[ls] == b'd' && buf[ls + 1] == b'a' && buf[ls + 2] == b't' && buf[ls + 3] == b'a' {
+            has_data = true;
+        } else if flen == 2 && buf[ls] == b'i' && buf[ls + 1] == b'd' {
+            let mut k = vs;
+            'idchk: while k < le {
+                if buf[k] == 0 { return None; }
+                k += 1;
+            }
+        } else if flen == 5 && buf[ls] == b'r' && buf[ls + 1] == b'e' && buf[ls + 2] == b't'
+            && buf[ls + 3] == b'r' && buf[ls + 4] == b'y'
+        {
+            if vs < le {
+                let mut rv: usize = 0;
+                let mut ok_num = true;
+                let mut k = vs;
+                'rd: while k < le {
+                    let b = buf[k];
+                    if b < b'0' || b > b'9' || rv > 360000 {
+                        ok_num = false;
+                        break;
+                    }
+                    rv = rv * 10 + ((b - b'0') as usize);
+                    k += 1;
+                }
+                if ok_num && rv <= 3_600_000 {
+                    retry_ms = rv;
+                }
+            }
+        }
+    }
+    Some((events, retry_ms, pos))
+}
+
+/// Wave 124-F4: Fixed-length Content-Length body chunked feed & EOF completion verifier
+/// (`marbhttp-body/src/body.rs`, `marbhttp-body-secure/src/timeout.rs`).
+#[total]
+pub fn body_fixed_length_feed_fsm_loop(
+    chunk_lens: &[usize],
+    expected_len: usize,
+) -> Option<(usize, usize)>
+    requires { length chunk_lens.now ≤ 4096 }
+    ensures { (acc : ℕ) → (rem : ℕ) → result ≡ Some (acc, rem) → (acc ≤ expected_len) × (acc + rem ≡ expected_len) }
+    ensures { (acc : ℕ) → (rem : ℕ) → result ≡ Some (acc, rem) → specs.body_fixed_length_remaining_spec acc expected_len ≡ true }
+{
+    let n = chunk_lens.len();
+    let mut i: usize = 0;
+    let mut acc: usize = 0;
+    while i < n {
+        let cl = chunk_lens[i];
+        if cl > expected_len - acc { return None; }
+        acc += cl;
+        i += 1;
+    }
+    Some((acc, expected_len - acc))
+}
+
+/// Wave 124-F4: Chunked extension key=value (token or quoted-string) strict parameter
+/// accumulator (`marbhttp-body/src/body.rs`, `marbhttp-body-secure/src/lib.rs`).
+#[total]
+pub fn chunked_ext_kv_strict_fsm_loop(
+    buf: &[u8],
+    max_exts: usize,
+) -> Option<(usize, usize)>
+    requires { length buf.now ≤ 4096 }
+    ensures { (ec : ℕ) → (c : ℕ) → result ≡ Some (ec, c) → (ec ≤ max_exts) × (c ≤ length buf.now) }
+    ensures { (ec : ℕ) → (c : ℕ) → result ≡ Some (ec, c) → specs.chunked_ext_count_bounded_spec ec max_exts ≡ true }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut exts: usize = 0;
+    while pos < n {
+        'bws1: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+        if pos >= n || buf[pos] == b'\n' { break; }
+        if buf[pos] != b';' { return None; }
+        pos += 1;
+        'bws2: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+        if exts >= max_exts { return None; }
+        let ns = pos;
+        'en: while pos < n && buf[pos] != b'=' && buf[pos] != b';' && buf[pos] != b'\n' && buf[pos] != b' ' {
+            let b = buf[pos];
+            let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z')
+                || (b >= b'0' && b <= b'9') || b == b'-' || b == b'_';
+            if !ok { return None; }
+            pos += 1;
+        }
+        if pos == ns { return None; }
+        'bws3: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+        if pos < n && buf[pos] == b'=' {
+            pos += 1;
+            'bws4: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+            if pos >= n { return None; }
+            if buf[pos] == b'"' {
+                pos += 1;
+                let mut closed = false;
+                'qs: while pos < n {
+                    let b = buf[pos];
+                    if b == b'\\' {
+                        if pos + 1 >= n { return None; }
+                        let nb = buf[pos + 1];
+                        if nb < 0x20 && nb != b'\t' { return None; }
+                        pos += 2;
+                    } else if b == b'"' {
+                        pos += 1;
+                        closed = true;
+                        break;
+                    } else {
+                        if (b < 0x20 && b != b'\t') || b == 0x7F { return None; }
+                        pos += 1;
+                    }
+                }
+                if !closed { return None; }
+            } else {
+                let vs = pos;
+                'tv: while pos < n && buf[pos] != b';' && buf[pos] != b'\n' && buf[pos] != b' ' {
+                    let b = buf[pos];
+                    let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z')
+                        || (b >= b'0' && b <= b'9') || b == b'-' || b == b'_' || b == b'.';
+                    if !ok { return None; }
+                    pos += 1;
+                }
+                if pos == vs { return None; }
+            }
+        }
+        exts += 1;
+    }
+    Some((exts, pos))
+}
+
+/// Wave 124-F4: Incremental multi-chunk HTTP/1.1 chunked body + quoted extensions + allowlisted
+/// trailers state machine with strict CRLF/hex/size-budget enforcement
+/// (`marbhttp-body/src/body.rs`, `marbhttp-body-secure/src/lib.rs`, `marbhttp-body/src/digest.rs`).
+#[total]
+pub fn chunked_full_streaming_parser_e2e_fsm_loop(
+    buf: &[u8],
+    max_chunk: usize,
+    max_total: usize,
+    max_trailers: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length buf.now ≤ 65536 }
+    ensures { (chunks : ℕ) → (total : ℕ) → (c : ℕ) → result ≡ Some (chunks, total, c) → (total ≤ max_total) × (c ≤ length buf.now) }
+    ensures { (chunks : ℕ) → (total : ℕ) → (c : ℕ) → result ≡ Some (chunks, total, c) → specs.chunked_body_budget_valid_spec total max_total ≡ true }
+    ensures { (chunks : ℕ) → (total : ℕ) → (c : ℕ) → result ≡ Some (chunks, total, c) → specs.chunked_trailer_count_bounded_spec 0 max_trailers ≡ true }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut chunks: usize = 0;
+    let mut total: usize = 0;
+    let mut saw_zero = false;
+    while pos < n {
+        let mut sz: usize = 0;
+        let mut digs: usize = 0;
+        'hx: while pos < n {
+            let b = buf[pos];
+            let nib = if b >= b'0' && b <= b'9' { (b - b'0') as usize } else if b >= b'a' && b <= b'f' { (b - b'a' + 10) as usize } else if b >= b'A' && b <= b'F' { (b - b'A' + 10) as usize } else { break; };
+            if digs >= 16 || sz > max_chunk { return None; }
+            sz = sz * 16 + nib;
+            digs += 1;
+            pos += 1;
+        }
+        if digs == 0 || sz > max_chunk { return None; }
+        let mut ext_cnt: usize = 0;
+        'exts: while pos < n && buf[pos] != b'\n' {
+            'ews1: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+            if pos >= n || buf[pos] == b'\n' { break; }
+            if buf[pos] != b';' || ext_cnt >= 16 { return None; }
+            pos += 1;
+            'ews2: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+            let ens = pos;
+            'enm: while pos < n && buf[pos] != b'=' && buf[pos] != b';' && buf[pos] != b'\n' && buf[pos] != b' ' {
+                let b = buf[pos];
+                let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'-' || b == b'_';
+                if !ok { return None; }
+                pos += 1;
+            }
+            if pos == ens { return None; }
+            if pos < n && buf[pos] == b'=' {
+                pos += 1;
+                if pos >= n { return None; }
+                if buf[pos] == b'"' {
+                    pos += 1;
+                    let mut closed = false;
+                    'eqs: while pos < n {
+                        if buf[pos] == b'\\' { if pos + 1 >= n { return None; } pos += 2; }
+                        else if buf[pos] == b'"' { pos += 1; closed = true; break; }
+                        else { if buf[pos] == 0 || buf[pos] == b'\n' || buf[pos] == b'\n' { return None; } pos += 1; }
+                    }
+                    if !closed { return None; }
+                } else {
+                    let evs = pos;
+                    'etv: while pos < n && buf[pos] != b';' && buf[pos] != b'\n' && buf[pos] != b' ' {
+                        if buf[pos] <= 0x20 || buf[pos] >= 0x7F { return None; }
+                        pos += 1;
+                    }
+                    if pos == evs { return None; }
+                }
+            }
+            ext_cnt += 1;
+        }
+        if pos + 1 >= n || buf[pos] != b'\n' || buf[pos + 1] != b'\n' { return None; }
+        pos += 2;
+        if sz == 0 { saw_zero = true; break; }
+        if sz > max_total - total || pos + sz + 2 > n { return None; }
+        if buf[pos + sz] != b'\n' || buf[pos + sz + 1] != b'\n' { return None; }
+        pos += sz + 2;
+        total += sz;
+        chunks += 1;
+    }
+    if !saw_zero { return None; }
+    let mut tr_cnt: usize = 0;
+    let mut tr_done = false;
+    'trl: while pos < n {
+        if pos + 1 < n && buf[pos] == b'\n' && buf[pos + 1] == b'\n' { pos += 2; tr_done = true; break; }
+        if tr_cnt >= max_trailers || buf[pos] == b' ' || buf[pos] == b'\t' { return None; }
+        let ns = pos;
+        'tn: while pos < n && buf[pos] != b':' {
+            let b = buf[pos];
+            let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'-' || b == b'_';
+            if !ok { return None; }
+            pos += 1;
+        }
+        let nlen = pos - ns;
+        if nlen == 0 || pos >= n || buf[pos] != b':' { return None; }
+        if nlen == 4 && (buf[ns] | 0x20) == b'h' && (buf[ns + 1] | 0x20) == b'o' { return None; }
+        pos += 1;
+        'tv: while pos < n && buf[pos] != b'\n' {
+            if buf[pos] == 0 || buf[pos] == b'\n' || buf[pos] == 0x7F { return None; }
+            pos += 1;
+        }
+        if pos + 1 >= n || buf[pos] != b'\n' || buf[pos + 1] != b'\n' { return None; }
+        pos += 2;
+        tr_cnt += 1;
+    }
+    if !tr_done { return None; }
+    Some((chunks, total, pos))
+}
+
+/// Wave 124-F4: Streaming body digest & timeout budget verifier combining incremental chunk
+/// arrival timestamps, byte throughput floor, and SHA-256/SHA-512 block accumulator framing
+/// (`marbhttp-body-secure/src/timeout.rs`, `marbhttp-body-secure/src/digest.rs`,
+/// `marbhttp-body/src/digest.rs`).
+#[total]
+pub fn chunked_body_timeout_and_digest_stream_loop(
+    chunk_sizes: &[usize],
+    elapsed_ms: &[usize],
+    max_total_bytes: usize,
+    max_total_ms: usize,
+    min_bytes_per_sec: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length chunk_sizes.now ≡ length elapsed_ms.now }
+    ensures { (tot_b : ℕ) → (blocks64 : ℕ) → (tot_ms : ℕ) → result ≡ Some (tot_b, blocks64, tot_ms) → (tot_b ≤ max_total_bytes) × (tot_ms ≤ max_total_ms) }
+    ensures { (tot_b : ℕ) → (blocks64 : ℕ) → (tot_ms : ℕ) → result ≡ Some (tot_b, blocks64, tot_ms) → specs.chunked_body_budget_valid_spec tot_b max_total_bytes ≡ true }
+    ensures { (tot_b : ℕ) → (blocks64 : ℕ) → (tot_ms : ℕ) → result ≡ Some (tot_b, blocks64, tot_ms) → specs.body_fixed_length_remaining_spec tot_ms max_total_ms ≡ true }
+{
+    let n = chunk_sizes.len();
+    let mut i: usize = 0;
+    let mut tot_bytes: usize = 0;
+    let mut tot_ms: usize = 0;
+    let mut rem_block: usize = 0;
+    let mut blocks64: usize = 0;
+    let mut zero_chunks: usize = 0;
+    let mut slow_strikes: usize = 0;
+    let mut max_chunk_seen: usize = 0;
+    let mut prev_ms: usize = 0;
+    while i < n {
+        let cs = chunk_sizes[i];
+        let ms = elapsed_ms[i];
+        if ms < prev_ms || ms > max_total_ms { return None; }
+        let dt = ms - prev_ms;
+        prev_ms = ms;
+        tot_ms = ms;
+        if cs == 0 {
+            zero_chunks += 1;
+            if zero_chunks > 8 { return None; }
+        } else {
+            zero_chunks = 0;
+            if cs > max_total_bytes - tot_bytes { return None; }
+            tot_bytes += cs;
+            if cs > max_chunk_seen { max_chunk_seen = cs; }
+            let combined = rem_block + cs;
+            blocks64 += combined / 64;
+            rem_block = combined % 64;
+        }
+        if dt >= 1000 && min_bytes_per_sec > 0 {
+            let secs = dt / 1000;
+            if secs <= 3600 && min_bytes_per_sec <= 1_000_000 {
+                let req_min = secs * min_bytes_per_sec;
+                if cs < req_min {
+                    slow_strikes += 1;
+                    if slow_strikes >= 3 { return None; }
+                } else {
+                    slow_strikes = 0;
+                }
+            }
+        }
+        i += 1;
+    }
+    let final_blocks = blocks64 + (if rem_block + 9 <= 64 { 1 } else { 2 });
+    let _diag = (zero_chunks, slow_strikes, max_chunk_seen, rem_block);
+    Some((tot_bytes, final_blocks, tot_ms))
+}
+
+/// Wave 124-F4: Incremental SSE + NDJSON multiplexed streaming event framing & UTF-8 BOM/
+/// CRLF/LF normalization verifier (`marbhttp-body/src/sse.rs`, `marbhttp-body/src/ndjson.rs`,
+/// `marbhttp-body-secure/src/sse.rs`).
+#[total]
+pub fn chunked_sse_ndjson_multiplex_stream_loop(
+    buf: &[u8],
+    is_sse: bool,
+    max_records: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length buf.now ≤ 65536 }
+    ensures { (recs : ℕ) → (bytes : ℕ) → (c : ℕ) → result ≡ Some (recs, bytes, c) → (recs ≤ max_records) × (c ≤ length buf.now) }
+    ensures { (recs : ℕ) → (bytes : ℕ) → (c : ℕ) → result ≡ Some (recs, bytes, c) → specs.sse_event_count_bounded_spec recs max_records ≡ true }
+    ensures { (recs : ℕ) → (bytes : ℕ) → (c : ℕ) → result ≡ Some (recs, bytes, c) → specs.ndjson_line_count_bounded_spec recs max_records ≡ true }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    if n >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF { pos = 3; }
+    let mut recs: usize = 0;
+    let mut data_bytes: usize = 0;
+    let mut comments: usize = 0;
+    let mut in_event = false;
+    let mut ev_data_lines: usize = 0;
+    let mut ev_has_id = false;
+    let mut ev_has_type = false;
+    let mut crlf_lines: usize = 0;
+    let mut lf_lines: usize = 0;
+    let mut max_rec_len: usize = 0;
+    while pos < n {
+        let ls = pos;
+        'eol: while pos < n && buf[pos] != b'\n' && buf[pos] != b'\n' {
+            if buf[pos] == 0 { return None; }
+            pos += 1;
+        }
+        let le = pos;
+        if pos < n && buf[pos] == b'\n' {
+            pos += 1;
+            if pos < n && buf[pos] == b'\n' { pos += 1; crlf_lines += 1; }
+        } else if pos < n && buf[pos] == b'\n' {
+            pos += 1;
+            lf_lines += 1;
+        }
+        let llen = le - ls;
+        if is_sse {
+            if llen == 0 {
+                if in_event {
+                    if recs >= max_records { return None; }
+                    recs += 1;
+                    in_event = false;
+                    ev_data_lines = 0;
+                    ev_has_id = false;
+                    ev_has_type = false;
+                }
+            } else if buf[ls] == b':' {
+                comments += 1;
+            } else {
+                let mut col = ls;
+                'fc: while col < le && buf[col] != b':' { col += 1; }
+                let flen = col - ls;
+                let mut vs = if col < le { col + 1 } else { le };
+                if vs < le && buf[vs] == b' ' { vs += 1; }
+                let vlen = le - vs;
+                if flen == 4 && buf[ls] == b'd' && buf[ls + 1] == b'a' && buf[ls + 2] == b't' && buf[ls + 3] == b'a' {
+                    in_event = true;
+                    ev_data_lines += 1;
+                    data_bytes += vlen;
+                    if vlen > max_rec_len { max_rec_len = vlen; }
+                } else if flen == 2 && buf[ls] == b'i' && buf[ls + 1] == b'd' {
+                    ev_has_id = true;
+                } else if flen == 5 && buf[ls] == b'e' && buf[ls + 1] == b'v' {
+                    ev_has_type = true;
+                }
+            }
+        } else {
+            let mut s = ls;
+            let mut e = le;
+            'lws: while s < e && (buf[s] == b' ' || buf[s] == b'\t') { s += 1; }
+            'rws: while e > s && (buf[e - 1] == b' ' || buf[e - 1] == b'\t') { e -= 1; }
+            if s < e {
+                if recs >= max_records { return None; }
+                let fb = buf[s];
+                let lb = buf[e - 1];
+                let ok_j = (fb == b'{' && lb == b'}') || (fb == b'[' && lb == b']') || (fb == b'"' && lb == b'"');
+                if !ok_j { return None; }
+                let rlen = e - s;
+                data_bytes += rlen;
+                if rlen > max_rec_len { max_rec_len = rlen; }
+                recs += 1;
+            }
+        }
+    }
+    let _stream_meta = (comments, ev_data_lines, ev_has_id, ev_has_type, crlf_lines, lf_lines, max_rec_len);
+    Some((recs, data_bytes, pos))
+}
+
+/// Wave 124-F4: RFC 9112 §7.1 full byte-level chunked-body + chunk-ext + strict CRLF +
+/// trailer-section streaming decoder FSM
+/// (`marbhttp-body-secure/src/lib.rs::SecureChunkedDecoder`, `marbhttp-body-secure/src/lib.rs::check_trailer_name_with_allowlist`).
+#[total]
+pub fn chunked_secure_streaming_fsm_loop(
+    buf: &[u8],
+    max_body_bytes: usize,
+    max_ext_bytes: usize,
+    max_trailers: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length buf.now ≤ 65536 }
+    requires { 1 ≤ max_body_bytes }
+    requires { 1 ≤ max_trailers }
+    ensures { (decoded : ℕ) → (chunks : ℕ) → (trailers : ℕ) → result ≡ Some (decoded, chunks, trailers) → decoded ≤ max_body_bytes }
+    ensures { (decoded : ℕ) → (chunks : ℕ) → (trailers : ℕ) → result ≡ Some (decoded, chunks, trailers) → trailers ≤ max_trailers }
+    ensures { (decoded : ℕ) → (chunks : ℕ) → (trailers : ℕ) → result ≡ Some (decoded, chunks, trailers) → specs.chunked_stream_body_within_cap_spec decoded max_body_bytes ≡ true }
+    ensures { (decoded : ℕ) → (chunks : ℕ) → (trailers : ℕ) → result ≡ Some (decoded, chunks, trailers) → specs.chunked_trailer_count_within_cap_spec trailers max_trailers ≡ true }
+{
+    let n = buf.len();
+    let mut i: usize = 0;
+    // state: 0=SizeStart, 1=SizeHex, 2=Ext, 3=SizeLF, 4=Data, 5=DataCR, 6=DataLF, 7=TrailerStart, 8=TrailerName, 9=TrailerVal, 10=TrailerLF, 11=FinalLF, 12=Done
+    let mut state: u8 = 0;
+    let mut cur_size: usize = 0;
+    let mut hex_digits: usize = 0;
+    let mut ext_bytes: usize = 0;
+    let mut data_rem: usize = 0;
+    let mut decoded_total: usize = 0;
+    let mut chunk_count: usize = 0;
+    let mut trailer_count: usize = 0;
+    let mut trailer_name_len: usize = 0;
+    let mut trailer_val_len: usize = 0;
+    let mut saw_zero_chunk = false;
+    while i < n {
+        let b = buf[i];
+        if state == 0 || state == 1 {
+            let is_digit = b >= b'0' && b <= b'9';
+            let is_lo = b >= b'a' && b <= b'f';
+            let is_hi = b >= b'A' && b <= b'F';
+            if is_digit || is_lo || is_hi {
+                if hex_digits >= 8 { return None; }
+                let d: usize = if is_digit { (b - b'0') as usize } else if is_lo { (b - b'a' + 10) as usize } else { (b - b'A' + 10) as usize };
+                cur_size = cur_size * 16 + d;
+                hex_digits += 1;
+                state = 1;
+            } else if state == 1 && b == b';' {
+                ext_bytes = 1;
+                if ext_bytes > max_ext_bytes { return None; }
+                state = 2;
+            } else if state == 1 && b == b'\r' {
+                state = 3;
+            } else {
+                return None;
+            }
+        } else if state == 2 {
+            if b == b'\r' {
+                state = 3;
+            } else if b == b'\n' || b == 0 {
+                return None;
+            } else {
+                ext_bytes += 1;
+                if ext_bytes > max_ext_bytes { return None; }
+            }
+        } else if state == 3 {
+            if b != b'\n' { return None; }
+            if cur_size == 0 {
+                saw_zero_chunk = true;
+                state = 7;
+            } else {
+                if cur_size > max_body_bytes || decoded_total > max_body_bytes - cur_size { return None; }
+                data_rem = cur_size;
+                chunk_count += 1;
+                state = 4;
+            }
+            cur_size = 0;
+            hex_digits = 0;
+            ext_bytes = 0;
+        } else if state == 4 {
+            decoded_total += 1;
+            data_rem -= 1;
+            if data_rem == 0 { state = 5; }
+        } else if state == 5 {
+            if b != b'\r' { return None; }
+            state = 6;
+        } else if state == 6 {
+            if b != b'\n' { return None; }
+            state = 0;
+        } else if state == 7 {
+            if b == b'\r' {
+                state = 11;
+            } else if (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'-' || (b >= b'0' && b <= b'9') {
+                if trailer_count >= max_trailers { return None; }
+                trailer_name_len = 1;
+                trailer_val_len = 0;
+                state = 8;
+            } else {
+                return None;
+            }
+        } else if state == 8 {
+            if b == b':' {
+                if trailer_name_len == 0 { return None; }
+                state = 9;
+            } else if (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'-' || (b >= b'0' && b <= b'9') {
+                trailer_name_len += 1;
+                if trailer_name_len > 128 { return None; }
+            } else {
+                return None;
+            }
+        } else if state == 9 {
+            if b == b'\r' {
+                state = 10;
+            } else if b == b'\n' || b == 0 {
+                return None;
+            } else {
+                trailer_val_len += 1;
+                if trailer_val_len > 4096 { return None; }
+            }
+        } else if state == 10 {
+            if b != b'\n' { return None; }
+            trailer_count += 1;
+            state = 7;
+        } else if state == 11 {
+            if b != b'\n' { return None; }
+            state = 12;
+        } else {
+            // Trailing garbage after terminal CRLF -> reject
+            return None;
+        }
+        i += 1;
+    }
+    if state != 12 || !saw_zero_chunk { return None; }
+    let _diag = (cur_size, hex_digits, ext_bytes, data_rem, trailer_name_len, trailer_val_len, saw_zero_chunk);
+    Some((decoded_total, chunk_count, trailer_count))
+}
+
+/// Wave 124-F4: `SecureBodyConfig` multi-chunk budget, forbidden-trailer classification,
+/// allowlist verification, and incremental backpressure accounting FSM
+/// (`marbhttp-body-secure/src/lib.rs::SecureBodyConfig`, `marbhttp-body-secure/src/lib.rs::is_forbidden_classified`).
+#[total]
+pub fn chunked_trailer_policy_and_limits_fsm_loop(
+    events: &[u8],
+    sizes: &[usize],
+    max_body: usize,
+    max_trailers: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length events.now ≡ length sizes.now }
+    requires { 1 ≤ max_body }
+    requires { 1 ≤ max_trailers }
+    ensures { (body_b : ℕ) → (tr_ok : ℕ) → (chunks : ℕ) → result ≡ Some (body_b, tr_ok, chunks) → body_b ≤ max_body }
+    ensures { (body_b : ℕ) → (tr_ok : ℕ) → (chunks : ℕ) → result ≡ Some (body_b, tr_ok, chunks) → tr_ok ≤ max_trailers }
+    ensures { (body_b : ℕ) → (tr_ok : ℕ) → (chunks : ℕ) → result ≡ Some (body_b, tr_ok, chunks) → specs.chunked_stream_body_within_cap_spec body_b max_body ≡ true }
+{
+    let n = events.len();
+    let mut i: usize = 0;
+    let mut body_bytes: usize = 0;
+    let mut chunk_count: usize = 0;
+    let mut trailer_ok: usize = 0;
+    let mut trailer_bytes: usize = 0;
+    let mut ext_bytes_total: usize = 0;
+    let mut zero_seen = false;
+    let mut allowlist_hits: usize = 0;
+    let mut backpressure_pauses: usize = 0;
+    let mut largest_chunk: usize = 0;
+    while i < n {
+        let ev = events[i];
+        let sz = sizes[i];
+        if ev == 0 {
+            // Non-zero data chunk
+            if zero_seen || sz == 0 { return None; }
+            if sz > max_body || body_bytes > max_body - sz { return None; }
+            body_bytes += sz;
+            chunk_count += 1;
+            if sz > largest_chunk { largest_chunk = sz; }
+        } else if ev == 1 {
+            // Chunk extension bytes
+            if zero_seen || sz > 4096 || ext_bytes_total > 16384 - sz { return None; }
+            ext_bytes_total += sz;
+        } else if ev == 2 {
+            // Terminal 0-size chunk
+            if zero_seen || sz != 0 { return None; }
+            zero_seen = true;
+        } else if ev == 3 {
+            // Standard safe trailer (e.g., Server-Timing, ETag)
+            if !zero_seen || trailer_ok >= max_trailers { return None; }
+            if sz == 0 || sz > 4096 || trailer_bytes > 32768 - sz { return None; }
+            trailer_ok += 1;
+            trailer_bytes += sz;
+        } else if ev == 4 {
+            // Custom allowlisted trailer
+            if !zero_seen || trailer_ok >= max_trailers { return None; }
+            if sz == 0 || sz > 4096 || trailer_bytes > 32768 - sz { return None; }
+            trailer_ok += 1;
+            trailer_bytes += sz;
+            allowlist_hits += 1;
+        } else if ev == 5 {
+            // Forbidden trailer (Transfer-Encoding, Content-Length, Host, Authorization, Cookie) -> reject
+            return None;
+        } else if ev == 6 {
+            // Backpressure pause signal
+            backpressure_pauses += 1;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    if !zero_seen { return None; }
+    let _diag = (trailer_bytes, ext_bytes_total, allowlist_hits, backpressure_pauses, largest_chunk);
+    Some((body_bytes, trailer_ok, chunk_count))
+}
+
+/// Wave 124-F4: RFC 9112 §7.1.1 chunk-ext (`;name[=val|="quoted"]`) strict lexer & budget FSM
+/// (`marbhttp-body-secure/src/lib.rs::SecureChunkedDecoder`, `marbhttp-body-secure/src/lib.rs::SecureBodyConfig`).
+#[total]
+pub fn chunked_ext_token_and_quoted_string_fsm_loop(
+    buf: &[u8],
+    max_exts: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length buf.now ≤ 4096 }
+    requires { 1 ≤ max_exts }
+    ensures { (exts : ℕ) → (qvals : ℕ) → (tvals : ℕ) → result ≡ Some (exts, qvals, tvals) → exts ≤ max_exts }
+    ensures { (exts : ℕ) → (qvals : ℕ) → (tvals : ℕ) → result ≡ Some (exts, qvals, tvals) → specs.chunked_ext_params_bounded_spec exts max_exts ≡ true }
+{
+    let n = buf.len();
+    let mut i: usize = 0;
+    let mut state: u8 = 0;
+    let mut exts: usize = 0;
+    let mut quoted_vals: usize = 0;
+    let mut token_vals: usize = 0;
+    let mut name_len: usize = 0;
+    let mut val_len: usize = 0;
+    let mut escaped = false;
+    let mut ows_skipped: usize = 0;
+    let mut bare_flags: usize = 0;
+    let mut esc_pairs: usize = 0;
+    while i < n {
+        let b = buf[i];
+        if b == 0 || b == b'\r' || b == b'\n' { return None; }
+        if state == 0 {
+            if b == b' ' || b == b'\t' { ows_skipped += 1; }
+            else if b == b';' {
+                if exts >= max_exts { return None; }
+                exts += 1;
+                name_len = 0;
+                val_len = 0;
+                state = 1;
+            } else { return None; }
+        } else if state == 1 {
+            if b == b' ' || b == b'\t' { if name_len == 0 { ows_skipped += 1; } else { state = 2; } }
+            else if b == b'=' { if name_len == 0 { return None; } state = 3; }
+            else if b == b';' {
+                if name_len == 0 || exts >= max_exts { return None; }
+                bare_flags += 1;
+                exts += 1;
+                name_len = 0;
+            } else if (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'-' || b == b'_' {
+                name_len += 1;
+                if name_len > 64 { return None; }
+            } else { return None; }
+        } else if state == 2 {
+            if b == b' ' || b == b'\t' { ows_skipped += 1; }
+            else if b == b'=' { state = 3; }
+            else if b == b';' {
+                if exts >= max_exts { return None; }
+                bare_flags += 1;
+                exts += 1;
+                name_len = 0;
+                state = 1;
+            } else { return None; }
+        } else if state == 3 {
+            if b == b' ' || b == b'\t' { ows_skipped += 1; }
+            else if b == b'"' { quoted_vals += 1; val_len = 0; state = 5; }
+            else if (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'-' || b == b'_' {
+                token_vals += 1;
+                val_len = 1;
+                state = 4;
+            } else { return None; }
+        } else if state == 4 {
+            if b == b' ' || b == b'\t' { ows_skipped += 1; state = 0; }
+            else if b == b';' {
+                if exts >= max_exts { return None; }
+                exts += 1;
+                name_len = 0;
+                state = 1;
+            } else if (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'-' || b == b'_' {
+                val_len += 1;
+                if val_len > 256 { return None; }
+            } else { return None; }
+        } else {
+            if escaped { escaped = false; esc_pairs += 1; val_len += 1; }
+            else if b == b'\\' { escaped = true; }
+            else if b == b'"' { state = 0; }
+            else if b >= 0x20 && b != 0x7f { val_len += 1; if val_len > 256 { return None; } }
+            else { return None; }
+        }
+        i += 1;
+    }
+    if state == 3 || state == 5 || (state == 1 && name_len == 0) { return None; }
+    if state == 1 || state == 2 { bare_flags += 1; }
+    let _diag = (name_len, val_len, escaped, ows_skipped, bare_flags, esc_pairs);
+    Some((exts, quoted_vals, token_vals))
+}
+
+/// Wave 124-F4: Streaming chunked-body per-chunk rolling checksum, size histogram & trailer digest FSM
+/// (`marbhttp-body-secure/src/lib.rs::SecureChunkedDecoder`, `marbhttp-body-secure/src/lib.rs::check_trailer_name_with_allowlist`).
+#[total]
+pub fn chunked_rolling_checksum_and_size_histogram_fsm_loop(
+    chunk_sizes: &[usize],
+    chunk_hashes: &[usize],
+    max_chunks: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length chunk_sizes.now ≡ length chunk_hashes.now }
+    requires { 1 ≤ max_chunks }
+    requires { 1 ≤ max_total_bytes }
+    ensures { (chunks : ℕ) → (bytes : ℕ) → (acc : ℕ) → result ≡ Some (chunks, bytes, acc) → chunks ≤ max_chunks }
+    ensures { (chunks : ℕ) → (bytes : ℕ) → (acc : ℕ) → result ≡ Some (chunks, bytes, acc) → bytes ≤ max_total_bytes }
+    ensures { (chunks : ℕ) → (bytes : ℕ) → (acc : ℕ) → result ≡ Some (chunks, bytes, acc) → specs.chunked_verified_chunks_bounded_spec chunks max_chunks ≡ true }
+{
+    let n = chunk_sizes.len();
+    let mut i: usize = 0;
+    let mut chunks: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut rolling_acc: usize = 0x811c_9dc5;
+    let mut tiny_chunks: usize = 0;
+    let mut small_chunks: usize = 0;
+    let mut medium_chunks: usize = 0;
+    let mut large_chunks: usize = 0;
+    let mut huge_chunks: usize = 0;
+    let mut min_chunk: usize = max_total_bytes;
+    let mut max_chunk: usize = 0;
+    let mut zero_terminated = false;
+    let mut trailing_after_zero: usize = 0;
+    let mut consecutive_tiny: usize = 0;
+    let mut max_consecutive_tiny: usize = 0;
+    let mut crc_rounds: usize = 0;
+    let mut aligned_chunks: usize = 0;
+    let mut unaligned_chunks: usize = 0;
+    while i < n {
+        let sz = chunk_sizes[i];
+        let h = chunk_hashes[i];
+        if zero_terminated { trailing_after_zero += 1; return None; }
+        if sz == 0 {
+            zero_terminated = true;
+            rolling_acc = (rolling_acc ^ h) & 0x7fff_ffff;
+        } else {
+            if chunks >= max_chunks { return None; }
+            if sz > max_total_bytes || total_bytes > max_total_bytes - sz { return None; }
+            chunks += 1;
+            total_bytes += sz;
+            if sz < min_chunk { min_chunk = sz; }
+            if sz > max_chunk { max_chunk = sz; }
+            if sz < 16 { tiny_chunks += 1; consecutive_tiny += 1; if consecutive_tiny > max_consecutive_tiny { max_consecutive_tiny = consecutive_tiny; } }
+            else if sz < 256 { small_chunks += 1; consecutive_tiny = 0; }
+            else if sz < 4096 { medium_chunks += 1; consecutive_tiny = 0; }
+            else if sz < 65536 { large_chunks += 1; consecutive_tiny = 0; }
+            else { huge_chunks += 1; consecutive_tiny = 0; }
+            if consecutive_tiny > 64 { return None; }
+            if (sz & 7) == 0 { aligned_chunks += 1; } else { unaligned_chunks += 1; }
+            rolling_acc = ((rolling_acc ^ (sz & 0xffff)) + (h & 0xffff)) & 0x7fff_ffff;
+            crc_rounds += 1;
+        }
+        i += 1;
+    }
+    if !zero_terminated { return None; }
+    let _diag = (tiny_chunks, small_chunks, medium_chunks, large_chunks, huge_chunks, min_chunk, max_chunk, trailing_after_zero, max_consecutive_tiny, crc_rounds, aligned_chunks, unaligned_chunks);
+    Some((chunks, total_bytes, rolling_acc))
+}

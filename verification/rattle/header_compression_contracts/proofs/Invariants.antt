@@ -2,6 +2,7 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.header_compression_contracts.crate.given use
+    hc_hpack_dyn_table_and_pseudo_order_fsm_loop-given,
     hpack_dyn_table_evict_insert_loop-given,
     hpack_header_list_size_enforce_loop-given,
     qpack_dyn_table_capacity_and_evict_loop-given,
@@ -1229,4 +1230,10 @@ abbrev pub hpack_huffman_eos_and_padding_audit_loop {𝓁} : hpack_huffman_eos_a
 hpack_huffman_eos_and_padding_audit_loop = record {
   lens = λ now. (now.m ≡ length now.sym_bit_lens.now) × (now.i ≤ now.m) × (now.total_bits ≤ 131072);
   lens-measure = λ now. length now.sym_bit_lens - now.i;
+}
+
+abbrev pub hc_hpack_dyn_table_and_pseudo_order_fsm_loop {𝓁} : hc_hpack_dyn_table_and_pseudo_order_fsm_loop-given {𝓁, _}
+hc_hpack_dyn_table_and_pseudo_order_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.cur_table_size ≤ now.max_table_size);
+  loop-i-measure = λ now. length now.ops - now.i;
 }

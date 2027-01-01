@@ -100,3 +100,40 @@ abbrev pub range_count_within_cap_spec : ℕ → ℕ → Bool
 range_count_within_cap_spec count max_ranges = leb count max_ranges
 
 
+
+-- Wave 124-F4: RFC 3986 URI authority/dot-segment, RFC 9110 Range, RFC 8288 Link, Origin/Redirect specs
+abbrev pub uri_scheme_len_valid_spec : ℕ → Bool
+uri_scheme_len_valid_spec slen = leb 1 slen && leb slen 64
+
+abbrev pub uri_ipv6_groups_bounded_spec : ℕ → Bool
+uri_ipv6_groups_bounded_spec grps = leb grps 8
+
+abbrev pub uri_dot_segment_depth_spec : ℕ → ℕ → Bool
+uri_dot_segment_depth_spec depth max_depth = leb depth max_depth
+
+abbrev pub uri_pct_encoded_count_spec : ℕ → ℕ → Bool
+uri_pct_encoded_count_spec pcts total = leb (pcts * 3) total
+
+abbrev pub uri_range_count_bounded_spec : ℕ → ℕ → Bool
+uri_range_count_bounded_spec cnt max_cnt = leb 1 cnt && leb cnt max_cnt
+
+abbrev pub uri_range_satisfiable_spec : ℕ → ℕ → ℕ → Bool
+uri_range_satisfiable_spec start end_pos repr_len = leb start end_pos && ltb end_pos repr_len
+
+abbrev pub uri_link_entries_bounded_spec : ℕ → ℕ → Bool
+uri_link_entries_bounded_spec cnt max_cnt = leb 1 cnt && leb cnt max_cnt
+
+abbrev pub uri_origin_port_valid_spec : ℕ → Bool
+uri_origin_port_valid_spec port = leb 1 port && leb port 65535
+
+abbrev pub uri_redirect_hops_bounded_spec : ℕ → ℕ → Bool
+uri_redirect_hops_bounded_spec hops max_hops = leb hops max_hops
+
+abbrev pub uri_consumed_within_len_spec : ℕ → ℕ → Bool
+uri_consumed_within_len_spec consumed total = leb consumed total
+
+abbrev pub uri_forwarded_hops_bounded_spec : ℕ → ℕ → Bool
+uri_forwarded_hops_bounded_spec hops cap = leb hops cap
+
+abbrev pub uri_redirect_chain_hops_bounded_spec : ℕ → ℕ → Bool
+uri_redirect_chain_hops_bounded_spec hops cap = leb hops cap

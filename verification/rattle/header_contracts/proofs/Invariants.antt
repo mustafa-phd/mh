@@ -2,6 +2,14 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.header_contracts.crate.given use
+    hdr_hop_by_hop_connection_strip_fsm_loop-given,
+    hdr_map_slot_probe_and_eviction_fsm_loop-given,
+    hdr_lazy_index_and_multi_value_chain_fsm_loop-given,
+    hdr_rfc9110_known_header_classify_batch_loop-given,
+    hdr_strict_block_obs_fold_reject_loop-given,
+    hdr_media_type_and_params_fsm_loop-given,
+    hdr_via_hop_list_fsm_loop-given,
+    hdr_websocket_key_and_version_fsm_loop-given,
     scan_path_end_scalar-given,
     h1_request_head_full_parse_loop-given,
     h1_response_head_full_parse_loop-given,
@@ -66,4 +74,90 @@ header_token_list_strict_split_loop = record {
   tok-measure = λ now. length now.buf - now.pos;
   tws = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
   tws-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub hdr_strict_block_obs_fold_reject_loop {𝓁} : hdr_strict_block_obs_fold_reject_loop-given {𝓁, _}
+hdr_strict_block_obs_fold_reject_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.count ≤ now.max_headers);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  hn = λ now. (now.n ≡ length now.buf.now) × (now.ns ≤ now.pos) × (now.pos ≤ now.n);
+  hn-measure = λ now. length now.buf - now.pos;
+  hv = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  hv-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub hdr_media_type_and_params_fsm_loop {𝓁} : hdr_media_type_and_params_fsm_loop-given {𝓁, _}
+hdr_media_type_and_params_fsm_loop = record {
+  lws = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  lws-measure = λ now. length now.buf - now.pos;
+  tp = λ now. (now.n ≡ length now.buf.now) × (now.ts ≤ now.pos) × (now.pos ≤ now.n);
+  tp-measure = λ now. length now.buf - now.pos;
+  st = λ now. (now.n ≡ length now.buf.now) × (now.ss ≤ now.pos) × (now.pos ≤ now.n);
+  st-measure = λ now. length now.buf - now.pos;
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.params ≤ now.max_params);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  pws1 = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  pws1-measure = λ now. length now.buf - now.pos;
+  pws2 = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  pws2-measure = λ now. length now.buf - now.pos;
+  pk = λ now. (now.n ≡ length now.buf.now) × (now.ks ≤ now.pos) × (now.pos ≤ now.n);
+  pk-measure = λ now. length now.buf - now.pos;
+  pq = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  pq-measure = λ now. length now.buf - now.pos;
+  pv = λ now. (now.n ≡ length now.buf.now) × (now.vs ≤ now.pos) × (now.pos ≤ now.n);
+  pv-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub hdr_via_hop_list_fsm_loop {𝓁} : hdr_via_hop_list_fsm_loop-given {𝓁, _}
+hdr_via_hop_list_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.hops ≤ now.max_hops);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  ws1 = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  ws1-measure = λ now. length now.buf - now.pos;
+  proto = λ now. (now.n ≡ length now.buf.now) × (now.ps ≤ now.pos) × (now.pos ≤ now.n);
+  proto-measure = λ now. length now.buf - now.pos;
+  ws2 = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  ws2-measure = λ now. length now.buf - now.pos;
+  host = λ now. (now.n ≡ length now.buf.now) × (now.hs ≤ now.pos) × (now.pos ≤ now.n);
+  host-measure = λ now. length now.buf - now.pos;
+  tail = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  tail-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub hdr_websocket_key_and_version_fsm_loop {𝓁} : hdr_websocket_key_and_version_fsm_loop-given {𝓁, _}
+hdr_websocket_key_and_version_fsm_loop = record {
+  loop-i = λ now. (now.kn ≡ length now.key.now) × (now.i ≤ 22);
+  loop-i-measure = λ now. 22 - now.i;
+  vd = λ now. (now.vn ≡ length now.version.now) × (now.j ≤ now.vn);
+  vd-measure = λ now. length now.version - now.j;
+}
+
+abbrev pub hdr_rfc9110_known_header_classify_batch_loop {𝓁} : hdr_rfc9110_known_header_classify_batch_loop-given {𝓁, _}
+hdr_rfc9110_known_header_classify_batch_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.hcnt ≤ now.max_headers) × (now.known_cnt ≤ now.hcnt);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  hn = λ now. (now.n ≡ length now.buf.now) × (now.ns ≤ now.pos) × (now.pos ≤ now.n);
+  hn-measure = λ now. length now.buf - now.pos;
+  ows = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  ows-measure = λ now. length now.buf - now.pos;
+  hv = λ now. (now.n ≡ length now.buf.now) × (now.vs ≤ now.pos) × (now.pos ≤ now.n);
+  hv-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub hdr_map_slot_probe_and_eviction_fsm_loop {𝓁} : hdr_map_slot_probe_and_eviction_fsm_loop-given {𝓁, _}
+hdr_map_slot_probe_and_eviction_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hdr_lazy_index_and_multi_value_chain_fsm_loop {𝓁} : hdr_lazy_index_and_multi_value_chain_fsm_loop-given {𝓁, _}
+hdr_lazy_index_and_multi_value_chain_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.actions.now) × (now.i ≤ now.n) × (now.heads ≤ now.total_vals) × (now.total_vals ≤ now.max_total_vals);
+  loop-i-measure = λ now. length now.actions - now.i;
+}
+
+abbrev pub hdr_hop_by_hop_connection_strip_fsm_loop {𝓁} : hdr_hop_by_hop_connection_strip_fsm_loop-given {𝓁, _}
+hdr_hop_by_hop_connection_strip_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.header_kinds.now) × (now.i ≤ now.n) × (now.kept ≤ now.max_kept) × (now.kept ≤ now.i);
+  loop-i-measure = λ now. length now.header_kinds - now.i;
 }

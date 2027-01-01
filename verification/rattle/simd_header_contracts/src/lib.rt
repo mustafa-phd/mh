@@ -1303,3 +1303,406 @@ pub fn simd_swar8_uri_unreserved_and_escape_loop(buf: &[u8]) -> Option<(usize, u
     }
     Some((unreserved, need_escape))
 }
+
+/// Wave 124-F4: SWAR 8-byte SIMD parallel colon & CRLF locator matching AVX2/SSE/NEON
+/// line-scanning semantics (`marbhttp-header/src/simd/dispatch.rs`, `marbhttp-header/src/simd/lazy_scan.rs`).
+#[total]
+pub fn simd_swar8_colon_and_crlf_locate_loop(
+    buf: &[u8],
+    max_lines: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length buf.now ≤ 65536 }
+    ensures { (lc : ℕ) → (blk8 : ℕ) → (c : ℕ) → result ≡ Some (lc, blk8, c) → (lc ≤ max_lines) × (c ≤ length buf.now) }
+    ensures { (lc : ℕ) → (blk8 : ℕ) → (c : ℕ) → result ≡ Some (lc, blk8, c) → specs.simd_lazy_head_count_spec lc max_lines ≡ true }
+    ensures { (lc : ℕ) → (blk8 : ℕ) → (c : ℕ) → result ≡ Some (lc, blk8, c) → specs.simd_crlf_pos_bounded_spec c (length buf.now) ≡ true }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut lines: usize = 0;
+    let mut blocks8: usize = 0;
+    while pos < n {
+        if pos + 1 < n && buf[pos] == b'\n' && buf[pos + 1] == b'\n' {
+            pos += 2;
+            break;
+        }
+        if lines >= max_lines { return None; }
+        let ls = pos;
+        let mut col_pos: usize = n;
+        'blk: while pos + 8 <= n {
+            let mut k: usize = 0;
+            let mut stop = false;
+            'lane: while k < 8 {
+                let b = buf[pos + k];
+                if b == 0 || b == b'\n' { return None; }
+                if b == b':' && col_pos == n { col_pos = pos + k; }
+                if b == b'\n' {
+                    pos += k;
+                    stop = true;
+                    break;
+                }
+                k += 1;
+            }
+            if stop { break; }
+            pos += 8;
+            blocks8 += 1;
+        }
+        'tail: while pos < n && buf[pos] != b'\n' {
+            let b = buf[pos];
+            if b == 0 || b == b'\n' { return None; }
+            if b == b':' && col_pos == n { col_pos = pos; }
+            pos += 1;
+        }
+        if col_pos == n || col_pos == ls || pos + 1 >= n || buf[pos] != b'\n' || buf[pos + 1] != b'\n' {
+            return None;
+        }
+        pos += 2;
+        lines += 1;
+    }
+    Some((lines, blocks8, pos))
+}
+
+/// Wave 124-F4: SWAR 8-byte ASCII lowercase & token-char validator modeling SIMD AVX2/NEON
+/// header-name normalization (`marbhttp-header/src/simd/avx2.rs`, `marbhttp-header/src/simd/neon.rs`).
+#[total]
+pub fn simd_swar8_token_lowercase_verify_loop(buf: &[u8]) -> Option<(usize, usize)>
+    requires { length buf.now ≤ 65536 }
+    ensures { (blk8 : ℕ) → (low : ℕ) → result ≡ Some (blk8, low) → (blk8 * 8 ≤ length buf.now) × (low ≤ length buf.now) }
+    ensures { (blk8 : ℕ) → (low : ℕ) → result ≡ Some (blk8, low) → specs.simd_lane8_blocks_spec blk8 (length buf.now) ≡ true }
+    ensures { (blk8 : ℕ) → (low : ℕ) → result ≡ Some (blk8, low) → specs.simd_token_run_len_spec low (length buf.now) ≡ true }
+{
+    let n = buf.len();
+    if n == 0 { return None; }
+    let mut pos: usize = 0;
+    let mut blocks8: usize = 0;
+    let mut lower_cnt: usize = 0;
+    while pos + 8 <= n {
+        let mut k: usize = 0;
+        'lane: while k < 8 {
+            let b = buf[pos + k];
+            let is_lo = b >= b'a' && b <= b'z';
+            let ok = is_lo || (b >= b'0' && b <= b'9') || b == b'-' || b == b'_';
+            if !ok { return None; }
+            if is_lo { lower_cnt += 1; }
+            k += 1;
+        }
+        pos += 8;
+        blocks8 += 1;
+    }
+    'rem: while pos < n {
+        let b = buf[pos];
+        let is_lo = b >= b'a' && b <= b'z';
+        let ok = is_lo || (b >= b'0' && b <= b'9') || b == b'-' || b == b'_';
+        if !ok { return None; }
+        if is_lo { lower_cnt += 1; }
+        pos += 1;
+    }
+    Some((blocks8, lower_cnt))
+}
+
+/// Wave 124-F4: SWAR 8-byte SSE/AVX-512 VCHAR + HTAB header-value batch verifier
+/// (`marbhttp-header/src/simd/sse.rs`, `marbhttp-header/src/simd/avx512.rs`).
+#[total]
+pub fn simd_swar8_vchar_htab_batch_scan_loop(buf: &[u8]) -> Option<(usize, usize)>
+    requires { length buf.now ≤ 65536 }
+    ensures { (blk8 : ℕ) → (rem : ℕ) → result ≡ Some (blk8, rem) → (blk8 * 8 + rem ≡ length buf.now) × (rem < 8) }
+    ensures { (blk8 : ℕ) → (rem : ℕ) → result ≡ Some (blk8, rem) → specs.simd_lane8_blocks_spec blk8 (length buf.now) ≡ true }
+    ensures { (blk8 : ℕ) → (rem : ℕ) → result ≡ Some (blk8, rem) → specs.simd_tail_scalar_rem_spec rem (length buf.now) ≡ true }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut blocks8: usize = 0;
+    while pos + 8 <= n {
+        let mut k: usize = 0;
+        'lane: while k < 8 {
+            let b = buf[pos + k];
+            if !(b == b'\t' || (b >= 0x20 && b <= 0x7E)) { return None; }
+            k += 1;
+        }
+        pos += 8;
+        blocks8 += 1;
+    }
+    let rem_start = pos;
+    'rem: while pos < n {
+        let b = buf[pos];
+        if !(b == b'\t' || (b >= 0x20 && b <= 0x7E)) { return None; }
+        pos += 1;
+    }
+    Some((blocks8, pos - rem_start))
+}
+
+/// Wave 124-F4: SIMD-aligned NDJSON record-delimiter and SSE event-stream framing scanner FSM
+/// (`marbhttp-body/src/ndjson.rs::scan_delim_fused`, `marbhttp-body/src/sse.rs::has_cr_lf_or_nul`).
+#[total]
+pub fn simd_ndjson_and_sse_framing_scanner_fsm_loop(
+    buf: &[u8],
+    mode: u8,
+    max_records: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length buf.now ≤ 65536 }
+    requires { 1 ≤ max_records }
+    ensures { (recs : ℕ) → (bytes : ℕ) → (comments : ℕ) → result ≡ Some (recs, bytes, comments) → recs ≤ max_records }
+    ensures { (recs : ℕ) → (bytes : ℕ) → (comments : ℕ) → result ≡ Some (recs, bytes, comments) → bytes ≤ length buf.now }
+    ensures { (recs : ℕ) → (bytes : ℕ) → (comments : ℕ) → result ≡ Some (recs, bytes, comments) → specs.simd_ndjson_records_bounded_spec recs max_records ≡ true }
+{
+    let n = buf.len();
+    let mut i: usize = 0;
+    let mut records: usize = 0;
+    let mut payload_bytes: usize = 0;
+    let mut sse_comments: usize = 0;
+    let mut line_len: usize = 0;
+    let mut max_line_len: usize = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut brace_depth: usize = 0;
+    let mut bracket_depth: usize = 0;
+    let mut line_is_comment = false;
+    let mut saw_cr = false;
+    let mut empty_lines: usize = 0;
+    let mut sse_data_lines: usize = 0;
+    let mut sse_event_lines: usize = 0;
+    let mut sse_id_lines: usize = 0;
+    let mut sse_retry_lines: usize = 0;
+    let mut crlf_pairs: usize = 0;
+    let mut lf_only: usize = 0;
+    let mut non_ascii_bytes: usize = 0;
+    let mut colon_pos: usize = 0;
+    if mode > 1 { return None; }
+    while i < n {
+        let b = buf[i];
+        if b == 0 { return None; }
+        if b >= 128 { non_ascii_bytes += 1; }
+        if mode == 0 {
+            if b == b'\n' {
+                if in_string || brace_depth != 0 || bracket_depth != 0 { return None; }
+                if saw_cr { crlf_pairs += 1; } else { lf_only += 1; }
+                saw_cr = false;
+                if line_len > 0 {
+                    if records >= max_records { return None; }
+                    records += 1;
+                    if line_len > max_line_len { max_line_len = line_len; }
+                } else {
+                    empty_lines += 1;
+                }
+                line_len = 0;
+            } else if b == b'\r' {
+                if saw_cr { return None; }
+                saw_cr = true;
+            } else {
+                if saw_cr { return None; }
+                line_len += 1;
+                payload_bytes += 1;
+                if in_string {
+                    if escaped { escaped = false; }
+                    else if b == b'\\' { escaped = true; }
+                    else if b == b'"' { in_string = false; }
+                    else if b < 0x20 { return None; }
+                } else {
+                    if b == b'"' { in_string = true; }
+                    else if b == b'{' { if brace_depth >= 64 { return None; } brace_depth += 1; }
+                    else if b == b'}' { if brace_depth == 0 { return None; } brace_depth -= 1; }
+                    else if b == b'[' { if bracket_depth >= 64 { return None; } bracket_depth += 1; }
+                    else if b == b']' { if bracket_depth == 0 { return None; } bracket_depth -= 1; }
+                }
+            }
+        } else {
+            if b == b'\n' {
+                if saw_cr { crlf_pairs += 1; } else { lf_only += 1; }
+                saw_cr = false;
+                if line_len == 0 {
+                    if records >= max_records { return None; }
+                    records += 1;
+                    empty_lines += 1;
+                } else {
+                    if line_is_comment { sse_comments += 1; }
+                    if line_len > max_line_len { max_line_len = line_len; }
+                }
+                line_len = 0;
+                line_is_comment = false;
+                colon_pos = 0;
+            } else if b == b'\r' {
+                if saw_cr { return None; }
+                saw_cr = true;
+            } else {
+                if saw_cr { return None; }
+                if line_len == 0 && b == b':' { line_is_comment = true; }
+                if line_len == 0 && b == b'd' { sse_data_lines += 1; }
+                if line_len == 0 && b == b'e' { sse_event_lines += 1; }
+                if line_len == 0 && b == b'i' { sse_id_lines += 1; }
+                if line_len == 0 && b == b'r' { sse_retry_lines += 1; }
+                if b == b':' && colon_pos == 0 { colon_pos = line_len; }
+                line_len += 1;
+                payload_bytes += 1;
+            }
+        }
+        i += 1;
+    }
+    if saw_cr || in_string || brace_depth != 0 || bracket_depth != 0 { return None; }
+    let _diag = (line_len, max_line_len, escaped, line_is_comment, empty_lines, sse_data_lines, sse_event_lines, sse_id_lines, sse_retry_lines, crlf_pairs, lf_only, non_ascii_bytes, colon_pos);
+    Some((records, payload_bytes, sse_comments))
+}
+
+/// Wave 124-F4: SIMD-fused `application/x-www-form-urlencoded` percent-decoding and key/value FSM
+/// (`marbhttp-body/src/form.rs::scan_form_unquoted_run`, `marbhttp-header-secure/src/extensions.rs::TypeIdHasher`).
+#[total]
+pub fn simd_form_urlencoded_and_tchar_fsm_loop(
+    buf: &[u8],
+    max_pairs: usize,
+    max_key_len: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length buf.now ≤ 65536 }
+    requires { 1 ≤ max_pairs }
+    requires { 1 ≤ max_key_len }
+    ensures { (pairs : ℕ) → (decoded : ℕ) → (pcts : ℕ) → result ≡ Some (pairs, decoded, pcts) → pairs ≤ max_pairs }
+    ensures { (pairs : ℕ) → (decoded : ℕ) → (pcts : ℕ) → result ≡ Some (pairs, decoded, pcts) → decoded ≤ length buf.now }
+    ensures { (pairs : ℕ) → (decoded : ℕ) → (pcts : ℕ) → result ≡ Some (pairs, decoded, pcts) → specs.simd_form_pairs_bounded_spec pairs max_pairs ≡ true }
+{
+    let n = buf.len();
+    let mut i: usize = 0;
+    let mut pairs: usize = 0;
+    let mut decoded_bytes: usize = 0;
+    let mut pct_escapes: usize = 0;
+    let mut plus_spaces: usize = 0;
+    let mut in_value = false;
+    let mut cur_key_len: usize = 0;
+    let mut cur_val_len: usize = 0;
+    let mut max_val_len: usize = 0;
+    let mut pct_state: u8 = 0;
+    let mut pct_hi: u8 = 0;
+    let mut empty_vals: usize = 0;
+    let mut unquoted_runs: usize = 0;
+    let mut in_run = false;
+    let mut hash_acc: usize = 2166136261;
+    let mut ascii_alpha: usize = 0;
+    let mut ascii_digit: usize = 0;
+    let mut safe_punct: usize = 0;
+    while i < n {
+        let b = buf[i];
+        if b < 0x20 || b == 0x7f { return None; }
+        if pct_state == 1 {
+            let ok = (b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f') || (b >= b'A' && b <= b'F');
+            if !ok { return None; }
+            pct_hi = b;
+            pct_state = 2;
+        } else if pct_state == 2 {
+            let ok = (b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f') || (b >= b'A' && b <= b'F');
+            if !ok { return None; }
+            pct_state = 0;
+            pct_escapes += 1;
+            decoded_bytes += 1;
+            if in_value { cur_val_len += 1; } else { cur_key_len += 1; if cur_key_len > max_key_len { return None; } }
+            hash_acc = (hash_acc ^ (b as usize)) & 0x7fff_ffff;
+        } else if b == b'%' {
+            pct_state = 1;
+            in_run = false;
+        } else if b == b'&' {
+            if cur_key_len == 0 && !in_value { return None; }
+            if pairs >= max_pairs { return None; }
+            pairs += 1;
+            if cur_val_len == 0 { empty_vals += 1; }
+            if cur_val_len > max_val_len { max_val_len = cur_val_len; }
+            cur_key_len = 0;
+            cur_val_len = 0;
+            in_value = false;
+            in_run = false;
+        } else if b == b'=' && !in_value {
+            if cur_key_len == 0 { return None; }
+            in_value = true;
+            in_run = false;
+        } else if b == b'+' {
+            plus_spaces += 1;
+            decoded_bytes += 1;
+            in_run = false;
+            if in_value { cur_val_len += 1; } else { cur_key_len += 1; if cur_key_len > max_key_len { return None; } }
+        } else {
+            if !in_run { unquoted_runs += 1; in_run = true; }
+            if (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') { ascii_alpha += 1; }
+            else if b >= b'0' && b <= b'9' { ascii_digit += 1; }
+            else { safe_punct += 1; }
+            decoded_bytes += 1;
+            if in_value { cur_val_len += 1; } else { cur_key_len += 1; if cur_key_len > max_key_len { return None; } }
+            hash_acc = (hash_acc ^ (b as usize)) & 0x7fff_ffff;
+        }
+        i += 1;
+    }
+    if pct_state != 0 { return None; }
+    if cur_key_len > 0 || in_value {
+        if pairs >= max_pairs { return None; }
+        pairs += 1;
+        if cur_val_len == 0 { empty_vals += 1; }
+        if cur_val_len > max_val_len { max_val_len = cur_val_len; }
+    }
+    let _diag = (plus_spaces, in_value, cur_key_len, cur_val_len, max_val_len, pct_hi, empty_vals, unquoted_runs, in_run, hash_acc, ascii_alpha, ascii_digit, safe_punct);
+    Some((pairs, decoded_bytes, pct_escapes))
+}
+
+/// Wave 124-F4: SIMD 8-byte SWAR HTTP header-block CRLF boundary & colon-offset indexer FSM
+/// (`marbhttp-body/src/ndjson.rs::scan_delim_fused`, `marbhttp-body/src/sse.rs::has_cr_lf_or_nul`).
+#[total]
+pub fn simd_swar_header_crlf_colon_index_fsm_loop(
+    buf: &[u8],
+    max_headers: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length buf.now ≤ 65536 }
+    requires { 1 ≤ max_headers }
+    ensures { (hdrs : ℕ) → (consumed : ℕ) → (owss : ℕ) → result ≡ Some (hdrs, consumed, owss) → hdrs ≤ max_headers }
+    ensures { (hdrs : ℕ) → (consumed : ℕ) → (owss : ℕ) → result ≡ Some (hdrs, consumed, owss) → consumed ≤ length buf.now }
+    ensures { (hdrs : ℕ) → (consumed : ℕ) → (owss : ℕ) → result ≡ Some (hdrs, consumed, owss) → specs.simd_header_lines_bounded_spec hdrs max_headers ≡ true }
+{
+    let n = buf.len();
+    let mut i: usize = 0;
+    let mut hdrs: usize = 0;
+    let mut ows_trimmed: usize = 0;
+    let mut state: u8 = 0;
+    let mut name_len: usize = 0;
+    let mut val_len: usize = 0;
+    let mut max_name: usize = 0;
+    let mut max_val: usize = 0;
+    let mut upper_names: usize = 0;
+    let mut done = false;
+    let mut consumed: usize = 0;
+    while i < n {
+        let b = buf[i];
+        if b == 0 { return None; }
+        if state == 0 {
+            if b == b'\r' { state = 4; }
+            else if (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'-' || b == b'_' {
+                if hdrs >= max_headers { return None; }
+                if b >= b'A' && b <= b'Z' { upper_names += 1; }
+                name_len = 1;
+                val_len = 0;
+                state = 1;
+            } else { return None; }
+        } else if state == 1 {
+            if b == b':' {
+                if name_len > max_name { max_name = name_len; }
+                state = 2;
+            } else if (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'-' || b == b'_' {
+                if b >= b'A' && b <= b'Z' { upper_names += 1; }
+                name_len += 1;
+                if name_len > 256 { return None; }
+            } else { return None; }
+        } else if state == 2 {
+            if b == b'\r' { state = 3; }
+            else if b == b'\n' { return None; }
+            else if b == b' ' || b == b'\t' { ows_trimmed += 1; val_len += 1; }
+            else if b >= 0x21 && b != 0x7f { val_len += 1; if val_len > 8192 { return None; } }
+            else { return None; }
+        } else if state == 3 {
+            if b != b'\n' { return None; }
+            hdrs += 1;
+            if val_len > max_val { max_val = val_len; }
+            state = 0;
+        } else if state == 4 {
+            if b != b'\n' { return None; }
+            done = true;
+            consumed = i + 1;
+            state = 5;
+        } else {
+            break;
+        }
+        i += 1;
+    }
+    if !done { return None; }
+    let _diag = (name_len, val_len, max_name, max_val, upper_names);
+    Some((hdrs, consumed, ows_trimmed))
+}

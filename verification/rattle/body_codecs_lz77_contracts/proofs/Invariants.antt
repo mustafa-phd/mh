@@ -2,6 +2,11 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.body_codecs_lz77_contracts.crate.given use
+    lz77_ring_buffer_repeat_offset_fsm_loop-given,
+    codec_zstd_frame_and_blocks_fsm_loop-given,
+    codec_brotli_wbits_and_metablocks_fsm_loop-given,
+    codec_deflate_huffman_kraft_and_stored_loop-given,
+    codec_lz77_backref_window_verify_loop-given,
     zstd_huffman_weights_table_build_loop-given,
     zstd_large_window_backref_trace_loop-given,
     brotli_huffman_code_lengths_build_loop-given,
@@ -1765,4 +1770,34 @@ abbrev pub brotli_metablock_header_stream_walk_loop {𝓁} : brotli_metablock_he
 brotli_metablock_header_stream_walk_loop = record {
   loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.mblocks ≤ 512) × (now.out_bytes ≤ now.max_out);
   loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub codec_zstd_frame_and_blocks_fsm_loop {𝓁} : codec_zstd_frame_and_blocks_fsm_loop-given {𝓁, _}
+codec_zstd_frame_and_blocks_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.out_est ≤ now.max_output);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub codec_brotli_wbits_and_metablocks_fsm_loop {𝓁} : codec_brotli_wbits_and_metablocks_fsm_loop-given {𝓁, _}
+codec_brotli_wbits_and_metablocks_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.total_mlen ≤ now.max_output);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub codec_deflate_huffman_kraft_and_stored_loop {𝓁} : codec_deflate_huffman_kraft_and_stored_loop-given {𝓁, _}
+codec_deflate_huffman_kraft_and_stored_loop = record {
+  loop-i = λ now. (now.n ≡ length now.code_lens.now) × (now.i ≤ now.n) × (now.max_len ≤ 15);
+  loop-i-measure = λ now. length now.code_lens - now.i;
+}
+
+abbrev pub codec_lz77_backref_window_verify_loop {𝓁} : codec_lz77_backref_window_verify_loop-given {𝓁, _}
+codec_lz77_backref_window_verify_loop = record {
+  loop-i = λ now. (now.n ≡ length now.op_kinds.now) × (now.i ≤ now.n) × (now.produced ≤ now.max_output);
+  loop-i-measure = λ now. length now.op_kinds - now.i;
+}
+
+abbrev pub lz77_ring_buffer_repeat_offset_fsm_loop {𝓁} : lz77_ring_buffer_repeat_offset_fsm_loop-given {𝓁, _}
+lz77_ring_buffer_repeat_offset_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.token_kinds.now) × (now.i ≤ now.n) × (now.out_bytes ≤ now.max_output);
+  loop-i-measure = λ now. length now.token_kinds - now.i;
 }

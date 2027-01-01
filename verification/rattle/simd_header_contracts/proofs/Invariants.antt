@@ -2,6 +2,12 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.simd_header_contracts.crate.given use
+    simd_swar_header_crlf_colon_index_fsm_loop-given,
+    simd_ndjson_and_sse_framing_scanner_fsm_loop-given,
+    simd_form_urlencoded_and_tchar_fsm_loop-given,
+    simd_swar8_colon_and_crlf_locate_loop-given,
+    simd_swar8_token_lowercase_verify_loop-given,
+    simd_swar8_vchar_htab_batch_scan_loop-given,
     find_colon_or_eol-given,
     simd_find_colon_or_eol_scan-given,
     simd_validate_token_list_slice-given,
@@ -182,4 +188,54 @@ simd_swar8_uri_unreserved_and_escape_loop = record {
   unroll-measure = λ now. 8 - now.lane;
   tail = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
   tail-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub simd_swar8_colon_and_crlf_locate_loop {𝓁} : simd_swar8_colon_and_crlf_locate_loop-given {𝓁, _}
+simd_swar8_colon_and_crlf_locate_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.lines ≤ now.max_lines);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  blk = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  blk-measure = λ now. length now.buf - now.pos;
+  lane = λ now. (now.n ≡ length now.buf.now) × (now.k ≤ 8);
+  lane-measure = λ now. 8 - now.k;
+  tail = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  tail-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub simd_swar8_token_lowercase_verify_loop {𝓁} : simd_swar8_token_lowercase_verify_loop-given {𝓁, _}
+simd_swar8_token_lowercase_verify_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.lower_cnt ≤ now.pos);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  lane = λ now. (now.n ≡ length now.buf.now) × (now.k ≤ 8);
+  lane-measure = λ now. 8 - now.k;
+  rem = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.lower_cnt ≤ now.pos);
+  rem-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub simd_swar8_vchar_htab_batch_scan_loop {𝓁} : simd_swar8_vchar_htab_batch_scan_loop-given {𝓁, _}
+simd_swar8_vchar_htab_batch_scan_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  lane = λ now. (now.n ≡ length now.buf.now) × (now.k ≤ 8);
+  lane-measure = λ now. 8 - now.k;
+  rem = λ now. (now.n ≡ length now.buf.now) × (now.rem_start ≤ now.pos) × (now.pos ≤ now.n);
+  rem-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub simd_ndjson_and_sse_framing_scanner_fsm_loop {𝓁} : simd_ndjson_and_sse_framing_scanner_fsm_loop-given {𝓁, _}
+simd_ndjson_and_sse_framing_scanner_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.buf.now) × (now.i ≤ now.n) × (now.records ≤ now.max_records) × (now.payload_bytes ≤ now.i);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub simd_form_urlencoded_and_tchar_fsm_loop {𝓁} : simd_form_urlencoded_and_tchar_fsm_loop-given {𝓁, _}
+simd_form_urlencoded_and_tchar_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.buf.now) × (now.i ≤ now.n) × (now.pairs ≤ now.max_pairs) × (now.decoded_bytes ≤ now.i);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub simd_swar_header_crlf_colon_index_fsm_loop {𝓁} : simd_swar_header_crlf_colon_index_fsm_loop-given {𝓁, _}
+simd_swar_header_crlf_colon_index_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.buf.now) × (now.i ≤ now.n) × (now.hdrs ≤ now.max_headers) × (now.consumed ≤ now.n);
+  loop-i-measure = λ now. length now.buf - now.i;
 }
