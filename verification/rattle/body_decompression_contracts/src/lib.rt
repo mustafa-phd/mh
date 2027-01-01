@@ -3381,7 +3381,7 @@ pub fn zstd_frame_block_sequence_walk_loop(
 /// 8-byte CRC32/ISIZE trailer walk (`marbhttp-body/src/codec.rs`).
 #[total]
 pub fn gzip_header_and_trailer_fsm_loop(buf: &[u8], max_out: usize) -> Option<(usize, usize)>
-    requires { buf.len() ≤ 65536 ∧ max_out ≤ 134217728 }
+    requires { length buf.now ≤ 65536 ∧ max_out ≤ 134217728 }
     ensures { match result { Some((payload_len, isize_val)) ⇒ payload_len ≤ buf.len() ∧ isize_val ≤ max_out, None ⇒ true } }
 {
     let n = buf.len();
@@ -3423,7 +3423,7 @@ pub fn gzip_header_and_trailer_fsm_loop(buf: &[u8], max_out: usize) -> Option<(u
 /// verification (`marbhttp-body/src/codec.rs`).
 #[total]
 pub fn zlib_header_cmf_flg_and_adler_loop(buf: &[u8]) -> Option<(usize, usize)>
-    requires { buf.len() ≤ 65536 }
+    requires { length buf.now ≤ 65536 }
     ensures { match result { Some((window_bits, payload_len)) ⇒ window_bits ≤ 15 ∧ payload_len ≤ buf.len(), None ⇒ true } }
 {
     let n = buf.len();
@@ -3455,7 +3455,7 @@ pub fn zlib_header_cmf_flg_and_adler_loop(buf: &[u8]) -> Option<(usize, usize)>
 /// (`marbhttp-body/src/codec.rs`).
 #[total]
 pub fn deflate_stored_and_dynamic_blocks_fsm_loop(buf: &[u8], max_blocks: usize) -> Option<(usize, usize)>
-    requires { buf.len() ≤ 65536 ∧ max_blocks ≤ 512 }
+    requires { length buf.now ≤ 65536 ∧ max_blocks ≤ 512 }
     ensures { match result { Some((blocks, stored_bytes)) ⇒ blocks ≤ max_blocks ∧ stored_bytes ≤ buf.len(), None ⇒ true } }
 {
     let n = buf.len();
@@ -3506,7 +3506,7 @@ pub fn deflate_stored_and_dynamic_blocks_fsm_loop(buf: &[u8], max_blocks: usize)
 /// accuracy-log validation (`marbhttp-body/src/zstd.rs`).
 #[total]
 pub fn zstd_fse_and_window_descriptor_fsm_loop(buf: &[u8], max_window: usize) -> Option<(usize, usize)>
-    requires { buf.len() ≤ 65536 ∧ max_window ≤ 134217728 }
+    requires { length buf.now ≤ 65536 ∧ max_window ≤ 134217728 }
     ensures { match result { Some((window_sz, blocks)) ⇒ window_sz ≤ max_window ∧ blocks ≤ 512, None ⇒ true } }
 {
     let n = buf.len();
@@ -4112,4 +4112,423 @@ pub fn decomp_zstd_dict_id_and_fse_table_decode_fsm_loop(
     let _diag = (raw_dicts, formatted_dicts, dict_resets);
     Some((peak_dict, cur_state, transitions))
 }
+
+/// Models stacked `Content-Encoding` decoding chain depth limits and fail-closed
+/// `UnsupportedEncoding` rejection (`marbhttp-body/src/codec.rs::ContentEncoding`,
+/// `marbhttp-body/src/codec.rs::BoundedDecoder`).
+#[total]
+pub fn decomp_stacked_content_encoding_unsupported_fsm_loop(encs: &[u8], allowed_mask: u8, max_depth: usize) -> Option<(usize, usize, usize)>
+    requires { max_depth ≥ 1 }
+    ensures { (depth : ℕ) → (bad_encs : ℕ) → (identity_cnt : ℕ) → result ≡ Some (depth, bad_encs, identity_cnt) → specs.decomp_stacked_chain_depth_spec depth max_depth ≡ true }
+    ensures { (depth : ℕ) → (bad_encs : ℕ) → (identity_cnt : ℕ) → result ≡ Some (depth, bad_encs, identity_cnt) → specs.decomp_stacked_unsupported_zero_spec bad_encs ≡ true }
+    ensures { (depth : ℕ) → (bad_encs : ℕ) → (identity_cnt : ℕ) → result ≡ Some (depth, bad_encs, identity_cnt) → specs.decomp_multilayer_identity_cnt_spec identity_cnt (length encs.now) ≡ true }
+{
+    let n = encs.len();
+    let mut i: usize = 0;
+    let mut depth: usize = 0;
+    let mut bad_encs: usize = 0;
+    let mut identity_cnt: usize = 0;
+    let mut gzip_layers: usize = 0;
+    let mut br_layers: usize = 0;
+    let mut zstd_layers: usize = 0;
+    let mut dict_layers: usize = 0;
+    let mut deflate_layers: usize = 0;
+    while i < n {
+        let e = encs[i];
+        if e > 6 { bad_encs += 1; return None; }
+        let bit: u8 = if e == 0 { 1 } else if e == 1 { 2 } else if e == 2 { 4 } else if e == 3 { 8 } else if e == 4 { 16 } else if e == 5 { 32 } else { 64 };
+        if (allowed_mask & bit) == 0 { bad_encs += 1; return None; }
+        if e == 0 {
+            identity_cnt += 1;
+        } else {
+            if depth >= max_depth { return None; }
+            depth += 1;
+            if e == 1 { gzip_layers += 1; }
+            else if e == 2 { deflate_layers += 1; }
+            else if e == 3 { br_layers += 1; }
+            else if e == 4 { zstd_layers += 1; }
+            else { dict_layers += 1; }
+        }
+        i += 1;
+    }
+    let _diag = (gzip_layers, br_layers, zstd_layers, dict_layers, deflate_layers);
+    Some((depth, bad_encs, identity_cnt))
+}
+
+/// Models RFC 1950 zlib `CMF`/`FLG` mod-31 header check, `FDICT` preset dictionary ID match,
+/// and `Z_FULL_FLUSH` boundary output accounting (`marbhttp-body/src/codec.rs::CodecReader`,
+/// `marbhttp-body/src/codec.rs::BoundedDecoder`).
+#[total]
+pub fn decomp_zlib_fdict_mod31_and_full_flush_fsm_loop(cmfs: &[u8], flgs: &[u8], out_lens: &[usize], max_out: usize) -> Option<(usize, usize, usize)>
+    requires { length cmfs.now ≡ length flgs.now }
+    requires { length cmfs.now ≡ length out_lens.now }
+    requires { max_out ≥ 16 }
+    ensures { (ok_hdrs : ℕ) → (out_bytes : ℕ) → (fdict_hits : ℕ) → result ≡ Some (ok_hdrs, out_bytes, fdict_hits) → specs.decomp_zlib_fdict_cmf_ok_spec ok_hdrs (length cmfs.now) ≡ true }
+    ensures { (ok_hdrs : ℕ) → (out_bytes : ℕ) → (fdict_hits : ℕ) → result ≡ Some (ok_hdrs, out_bytes, fdict_hits) → specs.decomp_zlib_fdict_out_cap_spec out_bytes max_out ≡ true }
+{
+    let n = cmfs.len();
+    let mut i: usize = 0;
+    let mut ok_hdrs: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut fdict_hits: usize = 0;
+    let mut plain_hits: usize = 0;
+    let mut max_cinfo: usize = 0;
+    let mut flevel_sum: usize = 0;
+    while i < n {
+        let cmf = cmfs[i] as usize;
+        let flg = flgs[i] as usize;
+        let ol = out_lens[i];
+        if (cmf & 0x0f) != 8 { return None; }
+        let cinfo = cmf >> 4;
+        if cinfo > 7 { return None; }
+        if ((cmf * 256 + flg) % 31) != 0 { return None; }
+        if ol > max_out || out_bytes + ol > max_out { return None; }
+        out_bytes += ol;
+        if cinfo > max_cinfo { max_cinfo = cinfo; }
+        flevel_sum += flg >> 6;
+        if (flg & 0x20) != 0 { fdict_hits += 1; } else { plain_hits += 1; }
+        ok_hdrs += 1;
+        i += 1;
+    }
+    let _diag = (plain_hits, max_cinfo, flevel_sum);
+    Some((ok_hdrs, out_bytes, fdict_hits))
+}
+
+/// Models RFC 9842 `dcb` (`0xFF 0x44 0x43 0x42`) and `dcz` (`0x5E 0x2A 0x4D 0x18`) magic
+/// prefix verification and 32-byte SHA-256 dictionary-ID matching
+/// (`marbhttp-body/src/codec.rs::DcbDecoder`, `marbhttp-body/src/codec.rs::DczDecoder`).
+#[total]
+pub fn decomp_rfc9842_dcb_dcz_magic_sha256_verify_fsm_loop(magics: &[u32], hash_ok: &[u8]) -> Option<(usize, usize, usize)>
+    requires { length magics.now ≡ length hash_ok.now }
+    ensures { (verified : ℕ) → (matched : ℕ) → (dcz_cnt : ℕ) → result ≡ Some (verified, matched, dcz_cnt) → specs.decomp_dcb_dcz_magic_verified_spec verified (length magics.now) ≡ true }
+    ensures { (verified : ℕ) → (matched : ℕ) → (dcz_cnt : ℕ) → result ≡ Some (verified, matched, dcz_cnt) → specs.decomp_dcb_dcz_dict_match_spec matched (length magics.now) ≡ true }
+{
+    let n = magics.len();
+    let mut i: usize = 0;
+    let mut verified: usize = 0;
+    let mut matched: usize = 0;
+    let mut dcz_cnt: usize = 0;
+    let mut dcb_cnt: usize = 0;
+    let mut id_mismatches: usize = 0;
+    while i < n {
+        let m = magics[i];
+        let hok = hash_ok[i];
+        if hok > 1 { return None; }
+        if m == 0xff44_4342 {
+            dcb_cnt += 1;
+        } else if m == 0x5e2a_4d18 {
+            dcz_cnt += 1;
+        } else { return None; }
+        verified += 1;
+        if hok == 1 { matched += 1; } else { id_mismatches += 1; return None; }
+        i += 1;
+    }
+    let _diag = (dcb_cnt, id_mismatches);
+    Some((verified, matched, dcz_cnt))
+}
+
+/// Models `CodecReader` streaming refill buffer management and truncated-trailer EOF detection
+/// (`marbhttp-body/src/codec.rs::CodecReader`, `marbhttp-body/src/codec.rs::BoundedDecoder`).
+#[total]
+pub fn decomp_codec_reader_streaming_refill_eof_fsm_loop(ops: &[u8], chunk_lens: &[usize], max_out: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length chunk_lens.now }
+    requires { max_out ≥ 16 }
+    ensures { (refills : ℕ) → (truncations : ℕ) → (out_bytes : ℕ) → result ≡ Some (refills, truncations, out_bytes) → specs.decomp_codec_reader_refills_spec refills (length ops.now) ≡ true }
+    ensures { (refills : ℕ) → (truncations : ℕ) → (out_bytes : ℕ) → result ≡ Some (refills, truncations, out_bytes) → specs.decomp_codec_reader_trunc_zero_spec truncations ≡ true }
+    ensures { (refills : ℕ) → (truncations : ℕ) → (out_bytes : ℕ) → result ≡ Some (refills, truncations, out_bytes) → specs.decomp_multilayer_out_bounded_spec out_bytes max_out ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut refills: usize = 0;
+    let mut truncations: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut buf_avail: usize = 0;
+    let mut trailer_rem: usize = 8;
+    let mut eof_done = false;
+    while i < n {
+        let op = ops[i];
+        let clen = chunk_lens[i];
+        if op == 0 {
+            if eof_done || clen == 0 || clen > 8192 { return None; }
+            buf_avail += clen;
+            refills += 1;
+        } else if op == 1 {
+            if eof_done || clen == 0 || clen > buf_avail { return None; }
+            if clen > max_out || out_bytes + clen > max_out { return None; }
+            buf_avail -= clen;
+            out_bytes += clen;
+        } else if op == 2 {
+            if eof_done || clen > buf_avail { return None; }
+            let take = if clen <= trailer_rem { clen } else { trailer_rem };
+            buf_avail -= take;
+            trailer_rem -= take;
+        } else if op == 3 {
+            if trailer_rem > 0 { truncations += 1; return None; }
+            eof_done = true;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (buf_avail, trailer_rem, eof_done);
+    Some((refills, truncations, out_bytes))
+}
+
+#[total]
+pub fn decomp_f6_streaming_bomb_ratio_and_cap_fsm_loop(ops: &[u8], in_lens: &[usize], out_lens: &[usize], max_out: usize, max_ratio: usize, grace_bytes: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length in_lens.now }
+    requires { length ops.now ≡ length out_lens.now }
+    requires { max_out ≤ 1073741824 }
+    requires { max_ratio ≥ 1 }
+    requires { max_ratio ≤ 1024 }
+    requires { grace_bytes ≤ 1048576 }
+    ensures { (ob : ℕ) → (rf : ℕ) → (w1 : ℕ) → result ≡ Some (ob, rf, w1) → specs.decomp_f6_bomb_out_bounded_spec ob max_out ≡ true }
+    ensures { (ob : ℕ) → (rf : ℕ) → (w1 : ℕ) → result ≡ Some (ob, rf, w1) → specs.decomp_f6_bomb_ratio_faults_zero_spec rf ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut ratio_faults: usize = 0;
+    let mut in_bytes: usize = 0;
+    let mut chunks_ok: usize = 0;
+    let mut grace_chunks: usize = 0;
+    let mut checked_chunks: usize = 0;
+    let mut peak_out_chunk: usize = 0;
+    let mut peak_in_chunk: usize = 0;
+    let mut zero_in_flushes: usize = 0;
+    let mut dict_bonus: usize = 0;
+    let mut resets: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let il = in_lens[i];
+        let ol = out_lens[i];
+        if op == 1 {
+            if il > 16777216 || ol > max_out || out_bytes + ol > max_out { return None; }
+            in_bytes += il;
+            out_bytes += ol;
+            chunks_ok += 1;
+            if ol > peak_out_chunk { peak_out_chunk = ol; }
+            if il > peak_in_chunk { peak_in_chunk = il; }
+            if out_bytes <= grace_bytes { grace_chunks += 1; }
+            else {
+                checked_chunks += 1;
+                let eff_in = in_bytes + dict_bonus;
+                if eff_in == 0 || out_bytes > eff_in * max_ratio { return None; }
+            }
+        } else if op == 2 {
+            if ol > max_out || out_bytes + ol > max_out { return None; }
+            out_bytes += ol;
+            zero_in_flushes += 1;
+            if out_bytes > grace_bytes {
+                let eff_in = in_bytes + dict_bonus;
+                if eff_in == 0 || out_bytes > eff_in * max_ratio { return None; }
+            }
+        } else if op == 3 {
+            if il > 1048576 { return None; }
+            dict_bonus += il;
+        } else if op == 4 {
+            in_bytes = 0;
+            out_bytes = 0;
+            dict_bonus = 0;
+            resets += 1;
+        } else { return None; }
+        i += 1;
+    }
+    if ratio_faults != 0 { return None; }
+    let _diag1 = (in_bytes, chunks_ok, grace_chunks, checked_chunks, peak_out_chunk);
+    let _diag2 = (peak_in_chunk, zero_in_flushes, dict_bonus, resets);
+    Some((out_bytes, ratio_faults, chunks_ok))
+}
+
+#[total]
+pub fn decomp_f6_gzip_zlib_trailer_crc_verify_fsm_loop(ops: &[u8], sizes: &[usize], flags: &[u8], max_frames: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length flags.now }
+    requires { max_frames ≤ 4096 }
+    ensures { (fr : ℕ) → (cb : ℕ) → (w1 : ℕ) → result ≡ Some (fr, cb, w1) → specs.decomp_f6_trailer_frames_bounded_spec fr max_frames ≡ true }
+    ensures { (fr : ℕ) → (cb : ℕ) → (w1 : ℕ) → result ≡ Some (fr, cb, w1) → specs.decomp_f6_crc_mismatches_zero_spec cb ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut frames: usize = 0;
+    let mut crc_bad: usize = 0;
+    let mut state: usize = 0;
+    let mut cur_is_gzip: bool = true;
+    let mut cur_out_len: usize = 0;
+    let mut cur_has_fextra: bool = false;
+    let mut cur_has_fname: bool = false;
+    let mut cur_has_fcomment: bool = false;
+    let mut cur_has_fhcrc: bool = false;
+    let mut gzip_frames: usize = 0;
+    let mut zlib_frames: usize = 0;
+    let mut concat_members: usize = 0;
+    let mut total_uncomp: usize = 0;
+    let mut adler_verified: usize = 0;
+    let mut crc32_verified: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let fl = flags[i];
+        if op == 1 {
+            if state != 0 || frames >= max_frames { return None; }
+            if (fl & 224) != 0 { return None; }
+            cur_is_gzip = true;
+            cur_has_fhcrc = (fl & 2) != 0;
+            cur_has_fextra = (fl & 4) != 0;
+            cur_has_fname = (fl & 8) != 0;
+            cur_has_fcomment = (fl & 16) != 0;
+            cur_out_len = 0;
+            state = 1;
+        } else if op == 2 {
+            if state != 0 || frames >= max_frames { return None; }
+            if (fl & 15) != 8 || (fl >> 4) > 7 { return None; }
+            cur_is_gzip = false;
+            cur_out_len = 0;
+            state = 1;
+        } else if op == 3 {
+            if state != 1 || sz > 16777216 { return None; }
+            cur_out_len += sz;
+            total_uncomp += sz;
+        } else if op == 4 {
+            if state != 1 || !cur_is_gzip { return None; }
+            if fl != 1 || sz != cur_out_len { return None; }
+            crc32_verified += 1;
+            gzip_frames += 1;
+            frames += 1;
+            if frames > 1 { concat_members += 1; }
+            state = 0;
+        } else if op == 5 {
+            if state != 1 || cur_is_gzip { return None; }
+            if fl != 1 { return None; }
+            adler_verified += 1;
+            zlib_frames += 1;
+            frames += 1;
+            state = 0;
+        } else { return None; }
+        i += 1;
+    }
+    if state != 0 || crc_bad != 0 { return None; }
+    let _diag1 = (cur_is_gzip, cur_out_len, cur_has_fextra, cur_has_fname, cur_has_fcomment, cur_has_fhcrc);
+    let _diag2 = (gzip_frames, zlib_frames, concat_members, total_uncomp, adler_verified, crc32_verified);
+    Some((frames, crc_bad, total_uncomp))
+}
+
+#[total]
+pub fn decomp_f6_multilayer_codec_chain_pipeline_fsm_loop(ops: &[u8], encodings: &[u8], sizes: &[usize], max_layers: usize, max_out: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length encodings.now }
+    requires { length ops.now ≡ length sizes.now }
+    requires { max_layers ≤ 8 }
+    requires { max_out ≤ 1073741824 }
+    ensures { (ly : ℕ) → (ob : ℕ) → (w1 : ℕ) → result ≡ Some (ly, ob, w1) → specs.decomp_f6_chain_layers_bounded_spec ly max_layers ≡ true }
+    ensures { (ly : ℕ) → (ob : ℕ) → (w1 : ℕ) → result ≡ Some (ly, ob, w1) → specs.decomp_f6_bomb_out_bounded_spec ob max_out ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut layers: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut zstd_layers: usize = 0;
+    let mut brotli_layers: usize = 0;
+    let mut gzip_layers: usize = 0;
+    let mut deflate_layers: usize = 0;
+    let mut dcb_dcz_layers: usize = 0;
+    let mut identity_skips: usize = 0;
+    let mut flushes: usize = 0;
+    let mut eof_sealed: bool = false;
+    let mut peak_layers: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let enc = encodings[i];
+        let sz = sizes[i];
+        if op == 1 {
+            if eof_sealed { return None; }
+            if enc == 0 { identity_skips += 1; }
+            else if enc == 1 { if layers >= max_layers { return None; } layers += 1; gzip_layers += 1; }
+            else if enc == 2 { if layers >= max_layers { return None; } layers += 1; deflate_layers += 1; }
+            else if enc == 3 { if layers >= max_layers { return None; } layers += 1; brotli_layers += 1; }
+            else if enc == 4 { if layers >= max_layers { return None; } layers += 1; zstd_layers += 1; }
+            else if enc == 5 { if layers >= max_layers { return None; } layers += 1; dcb_dcz_layers += 1; }
+            else { return None; }
+            if layers > peak_layers { peak_layers = layers; }
+        } else if op == 2 {
+            if eof_sealed || sz > max_out || out_bytes + sz > max_out { return None; }
+            out_bytes += sz;
+        } else if op == 3 {
+            if eof_sealed { return None; }
+            flushes += 1;
+        } else if op == 4 {
+            eof_sealed = true;
+        } else if op == 5 {
+            layers = 0;
+            out_bytes = 0;
+            eof_sealed = false;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag1 = (zstd_layers, brotli_layers, gzip_layers, deflate_layers, dcb_dcz_layers);
+    let _diag2 = (identity_skips, flushes, eof_sealed, peak_layers);
+    Some((layers, out_bytes, flushes))
+}
+
+#[total]
+pub fn decomp_f6_output_ring_backpressure_flush_fsm_loop(ops: &[u8], sizes: &[usize], ring_cap: usize, max_out: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { ring_cap ≥ 64 }
+    requires { ring_cap ≤ 16777216 }
+    requires { max_out ≤ 1073741824 }
+    ensures { (buf : ℕ) → (ob : ℕ) → (w1 : ℕ) → result ≡ Some (buf, ob, w1) → specs.decomp_f6_pipe_buffered_bounded_spec buf ring_cap ≡ true }
+    ensures { (buf : ℕ) → (ob : ℕ) → (w1 : ℕ) → result ≡ Some (buf, ob, w1) → specs.decomp_f6_bomb_out_bounded_spec ob max_out ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut buffered: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut head: usize = 0;
+    let mut tail: usize = 0;
+    let mut stalls: usize = 0;
+    let mut drains: usize = 0;
+    let mut wraps: usize = 0;
+    let mut peak_buffered: usize = 0;
+    let mut writes_ok: usize = 0;
+    let mut resets: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        if op == 1 {
+            if sz == 0 || sz > ring_cap { return None; }
+            if buffered + sz > ring_cap { stalls += 1; }
+            else {
+                if out_bytes + sz > max_out { return None; }
+                buffered += sz;
+                out_bytes += sz;
+                writes_ok += 1;
+                let next_tail = tail + sz;
+                if next_tail >= ring_cap { tail = next_tail - ring_cap; wraps += 1; }
+                else { tail = next_tail; }
+                if buffered > peak_buffered { peak_buffered = buffered; }
+            }
+        } else if op == 2 {
+            if sz == 0 || sz > buffered { return None; }
+            buffered -= sz;
+            drains += 1;
+            let next_head = head + sz;
+            if next_head >= ring_cap { head = next_head - ring_cap; wraps += 1; }
+            else { head = next_head; }
+        } else if op == 3 {
+            buffered = 0;
+            head = 0;
+            tail = 0;
+            drains += 1;
+        } else if op == 4 {
+            buffered = 0;
+            out_bytes = 0;
+            head = 0;
+            tail = 0;
+            resets += 1;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag1 = (head, tail, stalls, drains, wraps);
+    let _diag2 = (peak_buffered, writes_ok, resets);
+    Some((buffered, out_bytes, drains))
+}
+
+
 

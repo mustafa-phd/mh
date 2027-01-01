@@ -51,7 +51,8 @@ crate::doc_enum! {
         UnsupportedKem => "Unrecognized or unsupported RFC 9180 HPKE KEM identifier.";
         UnsupportedKdf => "Unrecognized or unsupported RFC 9180 HPKE KDF identifier.";
         UnsupportedAead => "Unrecognized or unsupported RFC 9180 HPKE AEAD identifier.";
-        InvalidKeyConfig => "Key configuration or fixed-length HPKE field failed validation (e.g. non-4-byte-aligned symmetric-algorithms length, mismatched public key / `enc` / `response_nonce` length).";
+        InvalidKeyConfig => "Key configuration failed validation (e.g. non-4-byte-aligned symmetric-algorithms length or mismatched public key length).";
+        InvalidLength => "Fixed-length HPKE encapsulated field (`enc` or `response_nonce`) did not match the negotiated KEM/AEAD length.";
         EmptySymmetricAlgorithms => "Symmetric algorithms list in an OHTTP key configuration was empty.";
         CiphertextTooShort => "Encapsulated request or response ciphertext was shorter than the AEAD authentication tag length.";
         LengthOverflow => "Encoded field length exceeded the RFC 9458 16-bit wire length limit (`u16::MAX`).";
@@ -67,6 +68,7 @@ impl fmt::Display for OhttpError {
             Self::UnsupportedKdf => "unsupported HPKE KDF identifier",
             Self::UnsupportedAead => "unsupported HPKE AEAD identifier",
             Self::InvalidKeyConfig => "invalid RFC 9458 OHTTP key configuration",
+            Self::InvalidLength => "mismatched RFC 9458 OHTTP fixed field length",
             Self::EmptySymmetricAlgorithms => "empty symmetric algorithms list in OHTTP key configuration",
             Self::CiphertextTooShort => "OHTTP ciphertext shorter than AEAD tag length",
             Self::LengthOverflow => "OHTTP encoded length exceeds u16::MAX",
@@ -423,7 +425,7 @@ fn encode_encapsulated_request_dyn(req: &OhttpEncapsulatedRequest<'_>, out: &mut
     let kem = HpkeKemId::from_u16(req.kem_id).ok_or(OhttpError::UnsupportedKem)?;
     let _kdf = HpkeKdfId::from_u16(req.kdf_id).ok_or(OhttpError::UnsupportedKdf)?;
     let aead = HpkeAeadId::from_u16(req.aead_id).ok_or(OhttpError::UnsupportedAead)?;
-    crate::ensure!(req.enc.len() == kem.enc_len(), OhttpError::InvalidKeyConfig);
+    crate::ensure!(req.enc.len() == kem.enc_len(), OhttpError::InvalidLength);
     crate::ensure!(req.ciphertext.len() >= aead.tag_len(), OhttpError::CiphertextTooShort);
     let total = 7usize.checked_add(req.enc.len()).and_then(|n| n.checked_add(req.ciphertext.len())).ok_or(OhttpError::LengthOverflow)?;
     let mut hdr = [0u8; 7];
@@ -464,7 +466,7 @@ pub fn parse_encapsulated_response(buf: &[u8], aead: HpkeAeadId) -> Result<Ohttp
     Ok(OhttpEncapsulatedResponse { response_nonce, ciphertext })
 }
 fn encode_encapsulated_response_dyn(res: &OhttpEncapsulatedResponse<'_>, aead: HpkeAeadId, out: &mut dyn ByteSink) -> Result<usize, OhttpError> {
-    crate::ensure!(res.response_nonce.len() == aead.response_nonce_len(), OhttpError::InvalidKeyConfig);
+    crate::ensure!(res.response_nonce.len() == aead.response_nonce_len(), OhttpError::InvalidLength);
     crate::ensure!(res.ciphertext.len() >= aead.tag_len(), OhttpError::CiphertextTooShort);
     let total = res.response_nonce.len().checked_add(res.ciphertext.len()).ok_or(OhttpError::LengthOverflow)?;
     write_atomic(out, |sink| crate::sink::write_slices::<128>(sink, &[res.response_nonce, res.ciphertext]).map_err(OhttpError::from))?;

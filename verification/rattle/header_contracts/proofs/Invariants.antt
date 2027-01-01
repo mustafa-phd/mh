@@ -2,6 +2,11 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.header_contracts.crate.given use
+    hdr_native_req_resp_tier_dispatch_fsm_loop-given,
+    hdr_compat_restore_on_err_rollback_fsm_loop-given,
+    hdr_for_each_checked_header_slot_fsm_loop-given,
+    hdr_host_v0_and_resp_line_native_fsm_loop-given,
+    hdr_fast_1hdr_2hdr_fallback_fsm_loop-given,
     hdr_accept_encoding_qvalue_negotiate_fsm_loop-given,
     hdr_header_map_known_slot_chain_fsm_loop-given,
     hdr_span_table_and_status_reason_scan_fsm_loop-given,
@@ -209,5 +214,35 @@ abbrev pub hdr_comma_list_folding_and_link_rel_fsm_loop {𝓁} : hdr_comma_list_
 hdr_comma_list_folding_and_link_rel_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.items ≤ now.max_items) × (now.total_bytes ≤ now.max_bytes);
   loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hdr_native_req_resp_tier_dispatch_fsm_loop {𝓁} : hdr_native_req_resp_tier_dispatch_fsm_loop-given {𝓁, _}
+hdr_native_req_resp_tier_dispatch_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.lens.now) × (now.i ≤ now.n) × (now.dispatched ≤ now.n);
+  loop-i-measure = λ now. length now.lens - now.i;
+}
+
+abbrev pub hdr_compat_restore_on_err_rollback_fsm_loop {𝓁} : hdr_compat_restore_on_err_rollback_fsm_loop-given {𝓁, _}
+hdr_compat_restore_on_err_rollback_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.written ≤ now.max_headers) × (now.restored ≤ now.n);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hdr_for_each_checked_header_slot_fsm_loop {𝓁} : hdr_for_each_checked_header_slot_fsm_loop-given {𝓁, _}
+hdr_for_each_checked_header_slot_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.name_lens.now) × (now.i ≤ now.n) × (now.slots ≤ now.max_slots) × (now.total_bytes ≤ now.max_bytes);
+  loop-i-measure = λ now. length now.name_lens - now.i;
+}
+
+abbrev pub hdr_host_v0_and_resp_line_native_fsm_loop {𝓁} : hdr_host_v0_and_resp_line_native_fsm_loop-given {𝓁, _}
+hdr_host_v0_and_resp_line_native_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.statuses.now) × (now.i ≤ now.n) × (now.valid_hosts ≤ now.n);
+  loop-i-measure = λ now. length now.statuses - now.i;
+}
+
+abbrev pub hdr_fast_1hdr_2hdr_fallback_fsm_loop {𝓁} : hdr_fast_1hdr_2hdr_fallback_fsm_loop-given {𝓁, _}
+hdr_fast_1hdr_2hdr_fallback_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.hdr_counts.now) × (now.i ≤ now.n) × (now.fast_hits ≤ now.n) × (now.chunks ≤ now.n);
+  loop-i-measure = λ now. length now.hdr_counts - now.i;
 }
 

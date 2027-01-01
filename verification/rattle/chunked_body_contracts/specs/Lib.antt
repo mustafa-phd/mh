@@ -202,3 +202,35 @@ chunked_wire_encoder_bytes_bounded_spec bytes cap = leb bytes cap
 abbrev pub sse_reconnection_id_len_bounded_spec : ℕ → ℕ → Bool
 sse_reconnection_id_len_bounded_spec len cap = leb len cap
 
+-- Wave 124-F6: SseDecoder, SseEventDecoder, SseEncoder, SseWriter, chunked streaming
+abbrev pub chk_f6_sse_events_bounded_spec : ℕ → ℕ → Bool
+chk_f6_sse_events_bounded_spec ev cap = leb ev cap
+
+abbrev pub chk_f6_sse_total_bytes_bounded_spec : ℕ → ℕ → Bool
+chk_f6_sse_total_bytes_bounded_spec bytes cap = leb bytes cap
+
+abbrev pub chk_f6_sse_event_fields_bounded_spec : ℕ → ℕ → Bool
+chk_f6_sse_event_fields_bounded_spec fields cap = leb fields cap
+
+abbrev pub chk_f6_sse_last_id_bounded_spec : ℕ → ℕ → Bool
+chk_f6_sse_last_id_bounded_spec len cap = leb len cap
+
+abbrev pub chk_f6_sse_wire_written_bounded_spec : ℕ → ℕ → Bool
+chk_f6_sse_wire_written_bounded_spec bytes cap = leb bytes cap
+
+abbrev pub chk_f6_sse_nul_id_rejected_spec : ℕ → Bool
+chk_f6_sse_nul_id_rejected_spec bad = eqb bad 0
+
+abbrev pub chk_f6_chunk_frames_bounded_spec : ℕ → ℕ → Bool
+chk_f6_chunk_frames_bounded_spec frames cap = leb frames cap
+
+abbrev pub chk_f6_chunk_payload_bounded_spec : ℕ → ℕ → Bool
+chk_f6_chunk_payload_bounded_spec bytes cap = leb bytes cap
+
+abbrev pub chk_f6_ndjson_records_bounded_spec : ℕ → ℕ → Bool
+chk_f6_ndjson_records_bounded_spec recs cap = leb recs cap
+
+abbrev pub chk_f6_ndjson_bytes_bounded_spec : ℕ → ℕ → Bool
+chk_f6_ndjson_bytes_bounded_spec bytes cap = leb bytes cap
+
+

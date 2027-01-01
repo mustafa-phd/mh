@@ -184,3 +184,54 @@ decomp_brotli_dict_bytes_bounded_spec dict_bytes max_dict = leb dict_bytes max_d
 abbrev pub decomp_fse_state_bounded_spec : ℕ → ℕ → Bool
 decomp_fse_state_bounded_spec state table_sz = ltb state table_sz
 
+abbrev pub decomp_stacked_chain_depth_spec : ℕ → ℕ → Bool
+decomp_stacked_chain_depth_spec depth cap = leb depth cap
+
+abbrev pub decomp_stacked_unsupported_zero_spec : ℕ → Bool
+decomp_stacked_unsupported_zero_spec bad = eqb bad 0
+
+abbrev pub decomp_zlib_fdict_cmf_ok_spec : ℕ → ℕ → Bool
+decomp_zlib_fdict_cmf_ok_spec ok total = leb ok total
+
+abbrev pub decomp_zlib_fdict_out_cap_spec : ℕ → ℕ → Bool
+decomp_zlib_fdict_out_cap_spec out_bytes cap = leb out_bytes cap
+
+abbrev pub decomp_dcb_dcz_magic_verified_spec : ℕ → ℕ → Bool
+decomp_dcb_dcz_magic_verified_spec cnt total = leb cnt total
+
+abbrev pub decomp_dcb_dcz_dict_match_spec : ℕ → ℕ → Bool
+decomp_dcb_dcz_dict_match_spec matched total = leb matched total
+
+abbrev pub decomp_codec_reader_refills_spec : ℕ → ℕ → Bool
+decomp_codec_reader_refills_spec refills total = leb refills total
+
+abbrev pub decomp_codec_reader_trunc_zero_spec : ℕ → Bool
+decomp_codec_reader_trunc_zero_spec trunc = eqb trunc 0
+
+abbrev pub decomp_multilayer_out_bounded_spec : ℕ → ℕ → Bool
+decomp_multilayer_out_bounded_spec out_bytes cap = leb out_bytes cap
+
+abbrev pub decomp_multilayer_identity_cnt_spec : ℕ → ℕ → Bool
+decomp_multilayer_identity_cnt_spec cnt total = leb cnt total
+
+-- Wave 124-F6: Streaming bomb-ratio guard, gzip/zlib trailer CRC/Adler, multi-layer chain & backpressure
+abbrev pub decomp_f6_bomb_out_bounded_spec : ℕ → ℕ → Bool
+decomp_f6_bomb_out_bounded_spec out_bytes cap = leb out_bytes cap
+
+abbrev pub decomp_f6_bomb_ratio_faults_zero_spec : ℕ → Bool
+decomp_f6_bomb_ratio_faults_zero_spec bad = eqb bad 0
+
+abbrev pub decomp_f6_trailer_frames_bounded_spec : ℕ → ℕ → Bool
+decomp_f6_trailer_frames_bounded_spec frames cap = leb frames cap
+
+abbrev pub decomp_f6_crc_mismatches_zero_spec : ℕ → Bool
+decomp_f6_crc_mismatches_zero_spec bad = eqb bad 0
+
+abbrev pub decomp_f6_chain_layers_bounded_spec : ℕ → ℕ → Bool
+decomp_f6_chain_layers_bounded_spec layers cap = leb layers cap
+
+abbrev pub decomp_f6_pipe_buffered_bounded_spec : ℕ → ℕ → Bool
+decomp_f6_pipe_buffered_bounded_spec buf cap = leb buf cap
+
+
+

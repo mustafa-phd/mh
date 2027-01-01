@@ -42,12 +42,7 @@ pub(crate) const fn pack_fused(end: usize, us_idx: usize, path_ok: bool, meta: H
 }
 #[inline(always)]
 pub(crate) const fn pack_fused_err(e: Error) -> u64 {
-    FUSED_ERR_BIT
-        | match e {
-            Error::Incomplete => 0,
-            Error::Invalid => 1,
-            Error::TooManyHeaders => 2,
-        }
+    FUSED_ERR_BIT | matches!(e, Error::Invalid) as u64 | ((matches!(e, Error::TooManyHeaders) as u64) << 1)
 }
 #[inline(always)]
 pub(crate) const fn unpack_fused_err(v: u64) -> Error {
@@ -63,20 +58,12 @@ pub(crate) const fn unpack_fused(v: u64) -> (usize, usize, bool, HeadMeta) {
 }
 
 #[inline(always)]
-pub(crate) fn unpack_parse_res(v: u64) -> Result<usize, Error> {
-    if (v & FUSED_ERR_BIT) == 0 {
-        Ok((v & FUSED_END_MASK) as usize)
-    } else {
-        Err(unpack_fused_err(v))
-    }
+pub(crate) fn unpack_parse_res_ascii(v: u64) -> Result<(usize, bool), Error> {
+    ((v & FUSED_ERR_BIT) == 0).then_some(((v & FUSED_END_MASK) as usize, ((v >> 40) & 1) != 0)).ok_or_else(|| unpack_fused_err(v))
 }
 #[inline(always)]
-pub(crate) fn unpack_parse_res_ascii(v: u64) -> Result<(usize, bool), Error> {
-    if (v & FUSED_ERR_BIT) == 0 {
-        Ok(((v & FUSED_END_MASK) as usize, ((v >> 40) & 1) != 0))
-    } else {
-        Err(unpack_fused_err(v))
-    }
+pub(crate) fn unpack_parse_res(v: u64) -> Result<usize, Error> {
+    unpack_parse_res_ascii(v).map(|(n, _)| n)
 }
 
 // --- Pure-safe string, token, ETag, OWS & path helpers ---
@@ -127,11 +114,7 @@ pub(crate) fn path_scan_swar_tail<const FUSED: bool>(buf: &[u8], mut pos: usize,
 }
 #[inline(always)]
 pub(crate) fn ascii_or_empty(sl: &[u8]) -> &str {
-    if sl.is_ascii() {
-        core::str::from_utf8(sl).unwrap_or("")
-    } else {
-        ""
-    }
+    core::str::from_utf8(sl).ok().filter(|s| s.is_ascii()).unwrap_or("")
 }
 #[inline(always)]
 pub(crate) fn eq_ci(a: &[u8], b: &[u8]) -> bool {
@@ -144,10 +127,6 @@ pub(crate) fn fold_byte(b: u8) -> (u8, u8) {
     } else {
         (0, b)
     }
-}
-#[inline(always)]
-pub(crate) fn scan_token_end(input: &[u8], i: usize) -> usize {
-    marbhttp_header_secure::_swar::scan_token_end(input, i)
 }
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[inline(always)]
@@ -185,15 +164,13 @@ pub(crate) enum SwarNameScan {
 }
 #[inline(always)]
 pub(crate) fn swar_name_scan(buf: &[u8], pos: usize) -> SwarNameScan {
-    let e = scan_token_end(buf, pos);
-    if e < buf.len() {
-        if buf[e] == b':' {
-            SwarNameScan::Colon(e)
-        } else {
-            SwarNameScan::Invalid
-        }
-    } else {
+    let e = marbhttp_header_secure::_swar::scan_token_end(buf, pos);
+    if e >= buf.len() {
         SwarNameScan::Eof
+    } else if buf[e] == b':' {
+        SwarNameScan::Colon(e)
+    } else {
+        SwarNameScan::Invalid
     }
 }
 #[inline(always)]
@@ -352,33 +329,21 @@ fn value_stop_mask(c: u64) -> u64 {
 #[inline]
 fn swar_value_scan_inner<const RELAXED: bool>(buf: &[u8], mut pos: usize) -> SwarValueScan {
     let tot = buf.len();
-    macro_rules! chk8 {
-        ($o:expr) => {{
-            let w = read_le_u64(buf, $o);
-            let s = if RELAXED { word_has_mask(w, b'\r') | word_has_mask(w, b'\n') | word_has_mask(w, 0) } else { value_stop_mask(w) };
-            if s != 0 {
-                let at = $o + ((s.trailing_zeros() as usize) >> 3);
-                match buf[at] {
-                    b'\r' => return SwarValueScan::Eol(at, true),
-                    b'\n' => return SwarValueScan::Eol(at, false),
-                    9 if !RELAXED => {
-                        pos = at + 1;
-                        continue;
-                    }
-                    _ => return SwarValueScan::Invalid,
-                }
-            }
-        }};
-    }
-    if !RELAXED {
-        while pos + 16 <= tot {
-            chk8!(pos);
-            chk8!(pos + 8);
-            pos += 16;
-        }
-    }
     while pos + 8 <= tot {
-        chk8!(pos);
+        let w = read_le_u64(buf, pos);
+        let s = if RELAXED { word_has_mask(w, b'\r') | word_has_mask(w, b'\n') | word_has_mask(w, 0) } else { value_stop_mask(w) };
+        if s != 0 {
+            let at = pos + ((s.trailing_zeros() as usize) >> 3);
+            match buf[at] {
+                b'\r' => return SwarValueScan::Eol(at, true),
+                b'\n' => return SwarValueScan::Eol(at, false),
+                9 if !RELAXED => {
+                    pos = at + 1;
+                    continue;
+                }
+                _ => return SwarValueScan::Invalid,
+            }
+        }
         pos += 8;
     }
     while pos < tot {
@@ -406,16 +371,10 @@ pub(crate) enum PartialHeaders {
 #[inline(never)]
 pub(crate) fn swar_parse_headers_partial<const RELAXED: bool>(buf: &[u8], mut pos: usize, headers: &mut [MaybeUninit<Header>], mut cnt: usize) -> PartialHeaders {
     let (tot, hcap) = (buf.len(), headers.len());
-    loop {
-        if pos >= tot {
-            return PartialHeaders::Incomplete(pos, cnt);
-        }
+    let eol_err = |e, p, c| if matches!(e, Error::Incomplete) { PartialHeaders::Incomplete(p, c) } else { PartialHeaders::Stop(p, c) };
+    while pos < tot {
         match buf[pos] {
-            b'\r' => match consume_eol(buf, pos, true) {
-                Ok(n) => return PartialHeaders::Done(n, cnt),
-                Err(Error::Incomplete) => return PartialHeaders::Incomplete(pos, cnt),
-                Err(_) => return PartialHeaders::Stop(pos, cnt),
-            },
+            b'\r' => return consume_eol(buf, pos, true).map_or_else(|e| eol_err(e, pos, cnt), |n| PartialHeaders::Done(n, cnt)),
             b'\n' => return PartialHeaders::Done(pos + 1, cnt),
             b if b <= 32 => return PartialHeaders::Stop(pos, cnt),
             _ => {}
@@ -435,14 +394,14 @@ pub(crate) fn swar_parse_headers_partial<const RELAXED: bool>(buf: &[u8], mut po
         };
         let next_pos = match consume_eol(buf, eol, cr) {
             Ok(n) => n,
-            Err(Error::Incomplete) => return PartialHeaders::Incomplete(pos, cnt),
-            Err(_) => return PartialHeaders::Stop(pos, cnt),
+            Err(e) => return eol_err(e, pos, cnt),
         };
         let (vs, ve) = trim_ows(buf, cp + 1, eol);
         headers[cnt].write(Header { name: Span { off: pos as u32, len: (cp - pos) as u32 }, value: Span { off: vs as u32, len: (ve - vs) as u32 } });
         cnt += 1;
         pos = next_pos;
     }
+    PartialHeaders::Incomplete(pos, cnt)
 }
 pub(crate) fn for_each_checked_header_swar(sl: &[u8], hs: usize, mut on_hdr: impl FnMut(Span, Span) -> Result<(), Error>) -> Result<(), Error> {
     let (he, mut pos) = (sl.len(), hs);
@@ -482,11 +441,7 @@ pub(crate) fn blank_search_scalar_tail(buf: &[u8], mut j: usize) -> Option<usize
 }
 #[inline(always)]
 pub(crate) fn advance_eol_idx(buf: &[u8], le: usize, he: usize) -> usize {
-    if le >= he {
-        he
-    } else {
-        le + 1 + usize::from(buf[le] == b'\r' && le + 1 < he && buf[le + 1] == b'\n')
-    }
+    buf[..he].get(le).map_or(he, |&b| le + 1 + usize::from(b == b'\r' && buf[..he].get(le + 1) == Some(&b'\n')))
 }
 #[inline(always)]
 pub(crate) fn record_known_header_slot(idx: &mut marbhttp_header_secure::HeaderIndex, name: &[u8], slot: usize) {
@@ -499,9 +454,7 @@ pub(crate) fn build_header_index_swar(buf: &[u8], mut pos: usize, he: usize, mut
     while pos < he {
         let (at, is_colon) = crate::simd::find_colon_or_eol_swar_slice(buf, pos, he);
         let le = if is_colon {
-            if let Some(kh) = marbhttp_header_secure::classify_known_header(&buf[pos..at]) {
-                idx.record_slot(kh, slot);
-            }
+            record_known_header_slot(idx, &buf[pos..at], slot);
             slot += 1;
             find_eol_swar(buf, at + 1, he)
         } else {
@@ -528,32 +481,18 @@ pub(crate) fn parse_header_block_swar(sl: &[u8], hs: usize, start_slot: usize, o
 
 #[inline(always)]
 fn word32_has_delim(w: u32) -> bool {
-    const LO: u32 = 0x0101_0101;
-    const HI: u32 = 0x8080_8080;
-    let c = w ^ 0x3a3a_3a3a;
-    let r = w ^ 0x0d0d_0d0d;
-    let n = w ^ 0x0a0a_0a0a;
-    (((c.wrapping_sub(LO) & !c) | (r.wrapping_sub(LO) & !r) | (n.wrapping_sub(LO) & !n)) & HI) != 0
+    let (c, r, n) = (w ^ 0x3a3a_3a3a, w ^ 0x0d0d_0d0d, w ^ 0x0a0a_0a0a);
+    (((c.wrapping_sub(0x0101_0101) & !c) | (r.wrapping_sub(0x0101_0101) & !r) | (n.wrapping_sub(0x0101_0101) & !n)) & 0x8080_8080) != 0
 }
 #[inline]
 pub(crate) fn has_header_name_delim(name: &[u8]) -> bool {
     let len = name.len();
-    if len == 4 {
-        return word32_has_delim(read_le_u32(name, 0));
-    }
     if len >= 8 {
-        let has_delim = |w| (word_has_mask(w, b':') | word_has_mask(w, b'\r') | word_has_mask(w, b'\n')) != 0;
-        let mut p = 0usize;
-        while p + 8 <= len {
-            if has_delim(read_le_u64(name, p)) {
-                return true;
-            }
-            p += 8;
-        }
-        return has_delim(read_le_u64(name, len - 8));
+        let has = |w| (word_has_mask(w, b':') | word_has_mask(w, b'\r') | word_has_mask(w, b'\n')) != 0;
+        return (0..len - 7).step_by(8).any(|p| has(read_le_u64(name, p))) || has(read_le_u64(name, len - 8));
     }
     if len >= 4 {
-        return word32_has_delim(read_le_u32(name, 0)) || word32_has_delim(read_le_u32(name, len - 4));
+        return word32_has_delim(read_le_u32(name, 0)) || (len > 4 && word32_has_delim(read_le_u32(name, len - 4)));
     }
     name.iter().any(|&b| matches!(b, b':' | b'\r' | b'\n'))
 }
@@ -561,23 +500,18 @@ pub(crate) fn has_header_name_delim(name: &[u8]) -> bool {
 pub(crate) fn name_eq_ci_unchecked(hay: &[u8], name: &[u8]) -> bool {
     marbhttp_header_secure::_swar::eq_ascii_ci(hay, name)
 }
-#[cold]
-#[inline(never)]
-fn trim_ows_slice_slow(buf: &[u8], s: usize, e: usize) -> (usize, usize) {
-    trim_ows(buf, s, e)
-}
 #[inline(always)]
 pub(crate) fn trim_leading_ows(buf: &[u8], mut vs: usize, he: usize) -> usize {
     vs += usize::from(vs < he && buf[vs] == b' ');
     if vs < he && matches!(buf[vs], b' ' | b'\t') {
-        vs = trim_ows_slice_slow(buf, vs + 1, he).0;
+        vs = trim_ows(buf, vs + 1, he).0;
     }
     vs
 }
 #[inline(always)]
 pub(crate) fn finish_value_span(buf: &[u8], vs: usize, mut ve: usize) -> Span {
     if ve > vs && matches!(buf[ve - 1], b' ' | b'\t') {
-        ve = trim_ows_slice_slow(buf, vs, ve - 1).1;
+        ve = trim_ows(buf, vs, ve - 1).1;
     }
     Span { off: vs as u32, len: (ve - vs) as u32 }
 }
@@ -644,19 +578,7 @@ pub(crate) fn get_header_scalar_tail(buf: &[u8], hs: usize, he: usize, name: &[u
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline]
 pub(crate) fn port_valid_fast(p: &[u8]) -> bool {
-    let n = p.len();
-    if n == 0 || n > 5 {
-        return false;
-    }
-    let mut v = 0u32;
-    for &c in p {
-        let d = c.wrapping_sub(b'0');
-        if d > 9 {
-            return false;
-        }
-        v = v * 10 + d as u32;
-    }
-    v <= 65_535
+    (1..=5).contains(&p.len()) && p.iter().try_fold(0u32, |v, &c| (c.wrapping_sub(b'0') <= 9).then(|| v * 10 + (c - b'0') as u32)).is_some_and(|v| v <= 65_535)
 }
 #[cold]
 #[inline(never)]
@@ -683,28 +605,15 @@ pub(crate) fn make_uri_pq(base_off: u32, len: usize, q: Option<usize>) -> marbht
 }
 #[inline(always)]
 pub(crate) fn parse_http_scheme_len(w: u64) -> Option<usize> {
-    if (w | 0x0000_0020_2020_2020) == u64::from_le_bytes(*b"https://") {
-        Some(5)
-    } else if ((w & 0x00FF_FFFF_FFFF_FFFF) | 0x0000_0000_2020_2020) == u64::from_le_bytes(*b"http://\0") {
-        Some(4)
-    } else {
-        None
-    }
+    ((w | 0x0000_0020_2020_2020) == u64::from_le_bytes(*b"https://")).then_some(5).or_else(|| (((w & 0x00FF_FFFF_FFFF_FFFF) | 0x0000_0000_2020_2020) == u64::from_le_bytes(*b"http://\0")).then_some(4))
 }
 #[inline]
 pub(crate) fn ipv6_struct_valid(col: u64, n: usize) -> bool {
-    let mask = (1u64 << n) - 1;
-    let dc = col & (col >> 1);
-    let hex = mask & !col;
+    let (mask, dc) = ((1u64 << n) - 1, col & (col >> 1));
+    let (hex, groups) = (mask & !col, (mask & !col & !((mask & !col) >> 1)).count_ones());
     let h2 = hex & (hex >> 1);
-    let groups = (hex & !(hex >> 1)).count_ones();
-    let bad_struct = (dc & (dc >> 1))
-        | (dc & dc.wrapping_sub(1))
-        | (h2 & (h2 >> 2) & (hex >> 4))
-        | ((col & 1) & !(col >> 1))
-        | (((col >> (n - 1)) & 1) & !(col >> (n - 2)))
-        | u64::from(if dc != 0 { groups >= 8 } else { groups != 8 });
-    bad_struct == 0
+    ((dc & (dc >> 1)) | (dc & dc.wrapping_sub(1)) | (h2 & (h2 >> 2) & (hex >> 4)) | ((col & 1) & !(col >> 1)) | (((col >> (n - 1)) & 1) & !(col >> (n - 2))) | u64::from(if dc != 0 { groups >= 8 } else { groups != 8 }))
+        == 0
 }
 #[inline(always)]
 pub(crate) fn parse_abs_port_after_host(ps: &[u8], end: usize) -> Option<(Option<u16>, usize)> {

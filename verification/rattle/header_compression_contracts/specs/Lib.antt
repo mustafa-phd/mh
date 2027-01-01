@@ -201,3 +201,90 @@ hc_qpack_enc_inst_valid_spec kind = leb kind 3
 abbrev pub hc_qpack_ack_sync_bounded_spec : ℕ → ℕ → Bool
 hc_qpack_ack_sync_bounded_spec acked sent = leb acked sent
 
+abbrev pub hc_miss_val_fp_probes_bounded_spec : ℕ → ℕ → Bool
+hc_miss_val_fp_probes_bounded_spec probes cap = leb probes cap
+
+abbrev pub hc_miss_val_fp_livelock_zero_spec : ℕ → Bool
+hc_miss_val_fp_livelock_zero_spec stalls = eqb stalls 0
+
+abbrev pub hc_h2c_inline_promote_bytes_spec : ℕ → ℕ → Bool
+hc_h2c_inline_promote_bytes_spec bytes cap = leb bytes cap
+
+abbrev pub hc_h2c_inline_promote_hdrs_spec : ℕ → ℕ → Bool
+hc_h2c_inline_promote_hdrs_spec hdrs cap = leb hdrs cap
+
+abbrev pub hc_qpack_dyn_tpl_delta_spec : ℕ → ℕ → Bool
+hc_qpack_dyn_tpl_delta_spec delta cap = leb delta cap
+
+abbrev pub hc_qpack_ric_buckets_bounded_spec : ℕ → ℕ → Bool
+hc_qpack_ric_buckets_bounded_spec blocked cap = leb blocked cap
+
+abbrev pub hc_hpack_split_str_pos_spec : ℕ → ℕ → Bool
+hc_hpack_split_str_pos_spec pos total = leb pos total
+
+abbrev pub hc_hpack_split_str_count_spec : ℕ → ℕ → Bool
+hc_hpack_split_str_count_spec cnt total = leb cnt total
+
+abbrev pub hc_hpack_upgrade_table_size_spec : ℕ → ℕ → Bool
+hc_hpack_upgrade_table_size_spec sz cap = leb sz cap
+
+abbrev pub hc_hpack_size_updates_bounded_spec : ℕ → ℕ → Bool
+hc_hpack_size_updates_bounded_spec cnt cap = leb cnt cap
+
+-- Wave 124-F6: HPACK Huffman EOS/padding, QPACK blocked streams, static/dynamic table & varint
+abbrev pub hc_f6_huff_symbols_bounded_spec : ℕ → ℕ → Bool
+hc_f6_huff_symbols_bounded_spec syms cap = leb syms cap
+
+abbrev pub hc_f6_huff_eos_faults_zero_spec : ℕ → Bool
+hc_f6_huff_eos_faults_zero_spec bad = eqb bad 0
+
+abbrev pub hc_f6_qpack_blocked_bounded_spec : ℕ → ℕ → Bool
+hc_f6_qpack_blocked_bounded_spec blk cap = leb blk cap
+
+abbrev pub hc_f6_qpack_table_bytes_bounded_spec : ℕ → ℕ → Bool
+hc_f6_qpack_table_bytes_bounded_spec bytes cap = leb bytes cap
+
+abbrev pub hc_f6_static_idx_valid_spec : ℕ → Bool
+hc_f6_static_idx_valid_spec idx = leb idx 98
+
+abbrev pub hc_f6_dyn_entries_bounded_spec : ℕ → ℕ → Bool
+hc_f6_dyn_entries_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub hc_f6_varint_vals_bounded_spec : ℕ → ℕ → Bool
+hc_f6_varint_vals_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub hc_f6_varint_overflows_zero_spec : ℕ → Bool
+hc_f6_varint_overflows_zero_spec bad = eqb bad 0
+
+abbrev pub hc_f6_ring_bytes_bounded_spec : ℕ → ℕ → Bool
+hc_f6_ring_bytes_bounded_spec used cap = leb used cap
+
+abbrev pub hc_f6_ring_entries_bounded_spec : ℕ → ℕ → Bool
+hc_f6_ring_entries_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub hc_f6_qpack_krc_bounded_spec : ℕ → ℕ → Bool
+hc_f6_qpack_krc_bounded_spec krc ins = leb krc ins
+
+abbrev pub hc_f6_qpack_dropped_le_krc_spec : ℕ → ℕ → Bool
+hc_f6_qpack_dropped_le_krc_spec drp krc = leb drp krc
+
+abbrev pub hc_f6_huff_tree_out_bounded_spec : ℕ → ℕ → Bool
+hc_f6_huff_tree_out_bounded_spec out cap = leb out cap
+
+abbrev pub hc_f6_huff_tree_pad_valid_spec : ℕ → Bool
+hc_f6_huff_tree_pad_valid_spec pad = ltb pad 8
+
+abbrev pub hc_f6_block_hdrs_bounded_spec : ℕ → ℕ → Bool
+hc_f6_block_hdrs_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub hc_f6_block_list_bytes_bounded_spec : ℕ → ℕ → Bool
+hc_f6_block_list_bytes_bounded_spec bytes cap = leb bytes cap
+
+abbrev pub hc_f6_qpack_queue_blocked_bounded_spec : ℕ → ℕ → Bool
+hc_f6_qpack_queue_blocked_bounded_spec blk cap = leb blk cap
+
+abbrev pub hc_f6_qpack_queue_bytes_bounded_spec : ℕ → ℕ → Bool
+hc_f6_qpack_queue_bytes_bounded_spec bytes cap = leb bytes cap
+
+
+

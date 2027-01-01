@@ -288,4 +288,67 @@ h3q_grease_frame_mod31_spec ftype = eqb (ftype % 31) 2
 abbrev pub h3q_early_data_policy_valid_spec : ℕ → Bool
 h3q_early_data_policy_valid_spec pol = leb pol 2
 
+abbrev pub h3q_qpack_ric_bucket_delta_spec : ℕ → ℕ → Bool
+h3q_qpack_ric_bucket_delta_spec delta cap = leb delta cap
+
+abbrev pub h3q_qpack_ric_blocked_bounded_spec : ℕ → ℕ → Bool
+h3q_qpack_ric_blocked_bounded_spec blocked cap = leb blocked cap
+
+abbrev pub h3q_zero_rtt_cache_entries_spec : ℕ → ℕ → Bool
+h3q_zero_rtt_cache_entries_spec entries cap = leb entries cap
+
+abbrev pub h3q_zero_rtt_cache_removes_spec : ℕ → ℕ → Bool
+h3q_zero_rtt_cache_removes_spec removes total = leb removes total
+
+abbrev pub h3q_rfc9368_ver_entries_max64_spec : ℕ → Bool
+h3q_rfc9368_ver_entries_max64_spec cnt = leb cnt 64
+
+abbrev pub h3q_rfc9368_grease_rejected_zero_spec : ℕ → Bool
+h3q_rfc9368_grease_rejected_zero_spec accepted_grease = eqb accepted_grease 0
+
+abbrev pub h3q_masque_ip_addrs_bounded_spec : ℕ → ℕ → Bool
+h3q_masque_ip_addrs_bounded_spec addrs cap = leb addrs cap
+
+abbrev pub h3q_masque_ip_routes_bounded_spec : ℕ → ℕ → Bool
+h3q_masque_ip_routes_bounded_spec routes cap = leb routes cap
+
+abbrev pub h3q_ohttp_encap_bytes_bounded_spec : ℕ → ℕ → Bool
+h3q_ohttp_encap_bytes_bounded_spec bytes cap = leb bytes cap
+
+abbrev pub h3q_ohttp_nonce_len_valid_spec : ℕ → Bool
+h3q_ohttp_nonce_len_valid_spec nlen = leb 16 nlen && leb nlen 32
+
+abbrev pub h3q_wt_final_data_fin_clamped_spec : ℕ → ℕ → Bool
+h3q_wt_final_data_fin_clamped_spec total cap = leb total cap
+
+abbrev pub h3q_wt_sessions_bounded_spec : ℕ → ℕ → Bool
+h3q_wt_sessions_bounded_spec sessions cap = leb sessions cap
+
+-- Wave 124-F6: QUIC loss/PTO/ACK coalescing, path migration, H3 GOAWAY & unidirectional control streams
+abbrev pub h3q_f6_ack_ranges_bounded_spec : ℕ → ℕ → Bool
+h3q_f6_ack_ranges_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub h3q_f6_pto_count_bounded_spec : ℕ → ℕ → Bool
+h3q_f6_pto_count_bounded_spec pto cap = leb pto cap
+
+abbrev pub h3q_f6_path_challenges_bounded_spec : ℕ → ℕ → Bool
+h3q_f6_path_challenges_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub h3q_f6_amplification_faults_zero_spec : ℕ → Bool
+h3q_f6_amplification_faults_zero_spec bad = eqb bad 0
+
+abbrev pub h3q_f6_goaway_monotonic_faults_zero_spec : ℕ → Bool
+h3q_f6_goaway_monotonic_faults_zero_spec bad = eqb bad 0
+
+abbrev pub h3q_f6_uni_streams_bounded_spec : ℕ → ℕ → Bool
+h3q_f6_uni_streams_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub h3q_f6_congestion_inflight_bounded_spec : ℕ → ℕ → Bool
+h3q_f6_congestion_inflight_bounded_spec inf cap = leb inf cap
+
+abbrev pub h3q_f6_key_phase_flips_bounded_spec : ℕ → ℕ → Bool
+h3q_f6_key_phase_flips_bounded_spec flips cap = leb flips cap
+
+
+
 

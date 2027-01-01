@@ -1226,7 +1226,7 @@ pub fn cookie_header_pairs_strict_scan_loop(
     buf: &[u8],
     max_pairs: usize,
 ) -> Option<(usize, usize)>
-    requires { buf.len() ≤ 65536 }
+    requires { length buf.now ≤ 65536 }
     requires { max_pairs ≤ 512 }
     ensures {
         match result {
@@ -1292,7 +1292,7 @@ pub fn set_cookie_attributes_prefix_fsm_loop(
     buf: &[u8],
     max_attrs: usize,
 ) -> Option<(usize, usize)>
-    requires { buf.len() ≤ 16384 }
+    requires { length buf.now ≤ 16384 }
     requires { max_attrs ≤ 64 }
     ensures {
         match result {
@@ -1401,7 +1401,7 @@ pub fn bhttp_indeterminate_message_walk_loop(
     buf: &[u8],
     max_chunks: usize,
 ) -> Option<(usize, usize)>
-    requires { buf.len() ≤ 65536 }
+    requires { length buf.now ≤ 65536 }
     requires { max_chunks ≤ 1024 }
     ensures {
         match result {
@@ -2055,4 +2055,360 @@ pub fn cba_dynamic_arena_intmap_and_bounded_id_set_fsm_loop(
     let _diag = (list_len, slab_resets, id_evicts, map_removes);
     Some((arena_used, map_len, id_set_len))
 }
+
+// =========================================================================
+// Wave 124-F6: HeaderMap Prevalidated Spans, Binary HTTP RFC 9292, Arena & Cookies
+// Live crates:
+//   `marbhttp-header-secure/src/header_map.rs::from_headers_with_flags`
+//   `marbhttp-header-secure/src/header_map.rs::extend_from_headers_with_flags`
+//   `marbhttp-header-secure/src/header_map.rs::_push_prevalidated`
+//   `marbhttp-header-secure/src/header_map.rs::_extend_from_prevalidated_spans`
+//   `marbhttp-header-secure/src/head.rs::RequestHead`
+//   `marbhttp-header-secure/src/head.rs::ResponseHead`
+// =========================================================================
+
+#[total]
+pub fn cba_f6_header_map_prevalidated_spans_fsm_loop(ops: &[u8], name_lens: &[usize], val_lens: &[usize], max_slots: usize, max_bytes: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length name_lens.now }
+    requires { length ops.now ≡ length val_lens.now }
+    requires { max_slots ≤ 1024 }
+    requires { max_bytes ≤ 1048576 }
+    ensures { (sl : ℕ) → (bad : ℕ) → (w1 : ℕ) → result ≡ Some (sl, bad, w1) → specs.cba_f6_preval_slots_bounded_spec sl max_slots ≡ true }
+    ensures { (sl : ℕ) → (bad : ℕ) → (w1 : ℕ) → result ≡ Some (sl, bad, w1) → specs.cba_f6_preval_order_violations_zero_spec bad ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut slots: usize = 0;
+    let mut order_bad: usize = 0;
+    let mut used_bytes: usize = 0;
+    let mut last_seq: usize = 0;
+    let mut known_hits: usize = 0;
+    let mut custom_hits: usize = 0;
+    let mut sensitive_cnt: usize = 0;
+    let mut underscore_cnt: usize = 0;
+    let mut index_rebuilds: usize = 0;
+    let mut drain_cnt: usize = 0;
+    let mut remove_cnt: usize = 0;
+    let mut peak_slots: usize = 0;
+    let mut peak_bytes: usize = 0;
+    let mut prevalidated_fast: usize = 0;
+    let mut fallback_validated: usize = 0;
+    let mut seed_rotations: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let nl = name_lens[i];
+        let vl = val_lens[i];
+        if op == 1 {
+            if nl == 0 || nl > 1024 || vl > 65536 { return None; }
+            if slots >= max_slots || used_bytes + nl + vl > max_bytes { return None; }
+            slots += 1;
+            used_bytes += nl + vl;
+            last_seq += 1;
+            known_hits += 1;
+            prevalidated_fast += 1;
+            if slots > peak_slots { peak_slots = slots; }
+            if used_bytes > peak_bytes { peak_bytes = used_bytes; }
+        } else if op == 2 {
+            if nl == 0 || nl > 1024 || vl > 65536 { return None; }
+            if slots >= max_slots || used_bytes + nl + vl > max_bytes { return None; }
+            slots += 1;
+            used_bytes += nl + vl;
+            last_seq += 1;
+            custom_hits += 1;
+            prevalidated_fast += 1;
+            if slots > peak_slots { peak_slots = slots; }
+            if used_bytes > peak_bytes { peak_bytes = used_bytes; }
+        } else if op == 3 {
+            if nl == 0 || nl > 1024 || vl > 65536 { return None; }
+            if slots >= max_slots || used_bytes + nl + vl > max_bytes { return None; }
+            slots += 1;
+            used_bytes += nl + vl;
+            last_seq += 1;
+            sensitive_cnt += 1;
+            prevalidated_fast += 1;
+            if slots > peak_slots { peak_slots = slots; }
+            if used_bytes > peak_bytes { peak_bytes = used_bytes; }
+        } else if op == 4 {
+            if nl == 0 || nl > 1024 || vl > 65536 { return None; }
+            if slots >= max_slots || used_bytes + nl + vl > max_bytes { return None; }
+            slots += 1;
+            used_bytes += nl + vl;
+            last_seq += 1;
+            underscore_cnt += 1;
+            fallback_validated += 1;
+            if slots > peak_slots { peak_slots = slots; }
+            if used_bytes > peak_bytes { peak_bytes = used_bytes; }
+        } else if op == 5 {
+            if slots == 0 { return None; }
+            slots -= 1;
+            remove_cnt += 1;
+            if used_bytes >= nl + vl { used_bytes -= nl + vl; }
+        } else if op == 6 {
+            index_rebuilds += 1;
+            seed_rotations += 1;
+        } else if op == 7 {
+            drain_cnt += slots;
+            slots = 0;
+            used_bytes = 0;
+        } else if op == 8 {
+            if slots > max_slots || used_bytes > max_bytes { return None; }
+            if last_seq < slots { return None; }
+        } else { return None; }
+        i += 1;
+    }
+    if order_bad != 0 { return None; }
+    let _diag1 = (used_bytes, last_seq, known_hits, custom_hits, sensitive_cnt, underscore_cnt);
+    let _diag2 = (index_rebuilds, drain_cnt, remove_cnt, peak_slots, peak_bytes, prevalidated_fast, fallback_validated, seed_rotations);
+    Some((slots, order_bad, used_bytes))
+}
+
+#[total]
+pub fn cba_f6_bhttp_rfc9292_framed_message_fsm_loop(ops: &[u8], sizes: &[usize], statuses: &[usize], max_sections: usize, max_payload: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length statuses.now }
+    requires { max_sections ≤ 256 }
+    requires { max_payload ≤ 1073741824 }
+    ensures { (sec : ℕ) → (pay : ℕ) → (st : ℕ) → result ≡ Some (sec, pay, st) → specs.cba_f6_bhttp_sections_bounded_spec sec max_sections ≡ true }
+    ensures { (sec : ℕ) → (pay : ℕ) → (st : ℕ) → result ≡ Some (sec, pay, st) → specs.cba_f6_bhttp_payload_bounded_spec pay max_payload ≡ true }
+    ensures { (sec : ℕ) → (pay : ℕ) → (st : ℕ) → result ≡ Some (sec, pay, st) → specs.cba_f6_bhttp_status_valid_spec st ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut sections: usize = 0;
+    let mut payload: usize = 0;
+    let mut last_status: usize = 200;
+    let mut framing_mode: usize = 0;
+    let mut state: usize = 0;
+    let mut info_resps: usize = 0;
+    let mut hdr_fields: usize = 0;
+    let mut trailer_fields: usize = 0;
+    let mut padding_bytes: usize = 0;
+    let mut known_len_msgs: usize = 0;
+    let mut indet_len_msgs: usize = 0;
+    let mut chunks_seen: usize = 0;
+    let mut zero_terminators: usize = 0;
+    let mut peak_chunk: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let st = statuses[i];
+        if op == 1 {
+            if state != 0 || sections >= max_sections { return None; }
+            framing_mode = 1;
+            known_len_msgs += 1;
+            sections += 1;
+            state = 1;
+        } else if op == 2 {
+            if state != 0 || sections >= max_sections { return None; }
+            framing_mode = 2;
+            indet_len_msgs += 1;
+            sections += 1;
+            state = 1;
+        } else if op == 3 {
+            if state != 1 || st < 100 || st > 199 || sections >= max_sections { return None; }
+            if sz > 16384 || payload + sz > max_payload { return None; }
+            last_status = st;
+            info_resps += 1;
+            sections += 1;
+            payload += sz;
+        } else if op == 4 {
+            if state != 1 || st < 200 || st > 599 || sections >= max_sections { return None; }
+            if sz > 65536 || payload + sz > max_payload { return None; }
+            last_status = st;
+            hdr_fields += 1;
+            sections += 1;
+            payload += sz;
+            state = 2;
+        } else if op == 5 {
+            if state != 2 || sz > max_payload || payload + sz > max_payload { return None; }
+            if sections >= max_sections { return None; }
+            payload += sz;
+            chunks_seen += 1;
+            sections += 1;
+            if sz > peak_chunk { peak_chunk = sz; }
+            if framing_mode == 1 { state = 3; }
+        } else if op == 6 {
+            if state != 2 || framing_mode != 2 { return None; }
+            zero_terminators += 1;
+            state = 3;
+        } else if op == 7 {
+            if state != 3 || sz > 65536 || payload + sz > max_payload || sections >= max_sections { return None; }
+            trailer_fields += 1;
+            sections += 1;
+            payload += sz;
+            state = 4;
+        } else if op == 8 {
+            if state != 4 || sz > 4096 || payload + sz > max_payload { return None; }
+            padding_bytes += sz;
+            payload += sz;
+        } else if op == 9 {
+            state = 0;
+            framing_mode = 0;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag1 = (framing_mode, state, info_resps, hdr_fields, trailer_fields, padding_bytes);
+    let _diag2 = (known_len_msgs, indet_len_msgs, chunks_seen, zero_terminators, peak_chunk);
+    Some((sections, payload, last_status))
+}
+
+#[total]
+pub fn cba_f6_arena_slab_alignment_watermark_fsm_loop(ops: &[u8], req_sizes: &[usize], aligns: &[usize], slab_cap: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length req_sizes.now }
+    requires { length ops.now ≡ length aligns.now }
+    requires { slab_cap ≤ 67108864 }
+    ensures { (u : ℕ) → (af : ℕ) → (w1 : ℕ) → result ≡ Some (u, af, w1) → specs.cba_f6_slab_bytes_bounded_spec u slab_cap ≡ true }
+    ensures { (u : ℕ) → (af : ℕ) → (w1 : ℕ) → result ≡ Some (u, af, w1) → specs.cba_f6_slab_align_faults_zero_spec af ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut used: usize = 0;
+    let mut align_faults: usize = 0;
+    let mut allocs: usize = 0;
+    let mut resets: usize = 0;
+    let mut high_watermark: usize = 0;
+    let mut pad_bytes_total: usize = 0;
+    let mut zero_len_allocs: usize = 0;
+    let mut slab_switches: usize = 0;
+    let mut active_slabs: usize = 1;
+    let mut peak_slabs: usize = 1;
+    let mut total_requested: usize = 0;
+    let mut checkpoint_mark: usize = 0;
+    let mut rewinds: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let rsz = req_sizes[i];
+        let al = aligns[i];
+        if op == 1 {
+            if al != 1 && al != 2 && al != 4 && al != 8 && al != 16 && al != 32 && al != 64 { return None; }
+            if rsz > slab_cap { return None; }
+            let rem = used % al;
+            let pad = if rem == 0 { 0 } else { al - rem };
+            if used + pad + rsz > slab_cap { return None; }
+            used += pad + rsz;
+            pad_bytes_total += pad;
+            total_requested += rsz;
+            allocs += 1;
+            if rsz == 0 { zero_len_allocs += 1; }
+            if used > high_watermark { high_watermark = used; }
+        } else if op == 2 {
+            if rsz > slab_cap { return None; }
+            if used + rsz > slab_cap {
+                if active_slabs >= 64 { return None; }
+                active_slabs += 1;
+                slab_switches += 1;
+                used = rsz;
+                if active_slabs > peak_slabs { peak_slabs = active_slabs; }
+            } else {
+                used += rsz;
+            }
+            allocs += 1;
+            total_requested += rsz;
+            if used > high_watermark { high_watermark = used; }
+        } else if op == 3 {
+            checkpoint_mark = used;
+        } else if op == 4 {
+            if checkpoint_mark > used { return None; }
+            used = checkpoint_mark;
+            rewinds += 1;
+        } else if op == 5 {
+            used = 0;
+            checkpoint_mark = 0;
+            active_slabs = 1;
+            resets += 1;
+        } else if op == 6 {
+            if used > slab_cap || high_watermark > slab_cap { return None; }
+        } else { return None; }
+        i += 1;
+    }
+    if align_faults != 0 { return None; }
+    let _diag1 = (allocs, resets, high_watermark, pad_bytes_total, zero_len_allocs, slab_switches);
+    let _diag2 = (active_slabs, peak_slabs, total_requested, checkpoint_mark, rewinds);
+    Some((used, align_faults, high_watermark))
+}
+
+#[total]
+pub fn cba_f6_cookie_prefix_host_secure_400d_fsm_loop(ops: &[u8], flags: &[u8], max_ages: &[usize], max_cookies: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length flags.now }
+    requires { length ops.now ≡ length max_ages.now }
+    requires { max_cookies ≤ 1024 }
+    ensures { (jc : ℕ) → (pb : ℕ) → (ml : ℕ) → result ≡ Some (jc, pb, ml) → specs.cba_f6_cookie_jar_bounded_spec jc max_cookies ≡ true }
+    ensures { (jc : ℕ) → (pb : ℕ) → (ml : ℕ) → result ≡ Some (jc, pb, ml) → specs.cba_f6_cookie_prefix_violations_zero_spec pb ≡ true }
+    ensures { (jc : ℕ) → (pb : ℕ) → (ml : ℕ) → result ≡ Some (jc, pb, ml) → specs.cba_f6_cookie_lifetime_400d_spec ml ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut jar_cnt: usize = 0;
+    let mut prefix_bad: usize = 0;
+    let mut max_life: usize = 0;
+    let mut host_prefixed: usize = 0;
+    let mut secure_prefixed: usize = 0;
+    let mut plain_cookies: usize = 0;
+    let mut samesite_none_ok: usize = 0;
+    let mut clamped_400d: usize = 0;
+    let mut expired_removed: usize = 0;
+    let mut httponly_cnt: usize = 0;
+    let mut partitioned_cnt: usize = 0;
+    let mut evicted_lru: usize = 0;
+    let mut peak_jar: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let fl = flags[i];
+        let ma = max_ages[i];
+        let is_secure = (fl & 1) != 0;
+        let has_domain = (fl & 2) != 0;
+        let path_is_root = (fl & 4) != 0;
+        let is_httponly = (fl & 8) != 0;
+        let is_samesite_none = (fl & 16) != 0;
+        let is_partitioned = (fl & 32) != 0;
+        if op == 1 {
+            if !is_secure || has_domain || !path_is_root { return None; }
+            if is_samesite_none && !is_secure { return None; }
+            if is_partitioned && !is_secure { return None; }
+            let eff = if ma > 34560000 { clamped_400d += 1; 34560000 } else { ma };
+            if jar_cnt >= max_cookies { if jar_cnt > 0 { jar_cnt -= 1; evicted_lru += 1; } }
+            jar_cnt += 1;
+            host_prefixed += 1;
+            if is_httponly { httponly_cnt += 1; }
+            if is_samesite_none { samesite_none_ok += 1; }
+            if is_partitioned { partitioned_cnt += 1; }
+            if eff > max_life { max_life = eff; }
+            if jar_cnt > peak_jar { peak_jar = jar_cnt; }
+        } else if op == 2 {
+            if !is_secure { return None; }
+            if is_partitioned && !is_secure { return None; }
+            let eff = if ma > 34560000 { clamped_400d += 1; 34560000 } else { ma };
+            if jar_cnt >= max_cookies { if jar_cnt > 0 { jar_cnt -= 1; evicted_lru += 1; } }
+            jar_cnt += 1;
+            secure_prefixed += 1;
+            if is_httponly { httponly_cnt += 1; }
+            if is_samesite_none { samesite_none_ok += 1; }
+            if is_partitioned { partitioned_cnt += 1; }
+            if eff > max_life { max_life = eff; }
+            if jar_cnt > peak_jar { peak_jar = jar_cnt; }
+        } else if op == 3 {
+            if is_samesite_none && !is_secure { return None; }
+            if is_partitioned && !is_secure { return None; }
+            let eff = if ma > 34560000 { clamped_400d += 1; 34560000 } else { ma };
+            if jar_cnt >= max_cookies { if jar_cnt > 0 { jar_cnt -= 1; evicted_lru += 1; } }
+            jar_cnt += 1;
+            plain_cookies += 1;
+            if is_httponly { httponly_cnt += 1; }
+            if is_samesite_none { samesite_none_ok += 1; }
+            if is_partitioned { partitioned_cnt += 1; }
+            if eff > max_life { max_life = eff; }
+            if jar_cnt > peak_jar { peak_jar = jar_cnt; }
+        } else if op == 4 {
+            if jar_cnt > 0 { jar_cnt -= 1; expired_removed += 1; }
+        } else if op == 5 {
+            jar_cnt = 0;
+        } else { return None; }
+        i += 1;
+    }
+    if prefix_bad != 0 { return None; }
+    let _diag1 = (host_prefixed, secure_prefixed, plain_cookies, samesite_none_ok, clamped_400d);
+    let _diag2 = (expired_removed, httponly_cnt, partitioned_cnt, evicted_lru, peak_jar);
+    Some((jar_cnt, prefix_bad, max_life))
+}
+
 

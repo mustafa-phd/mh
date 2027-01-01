@@ -291,4 +291,67 @@ h2_push_promise_even_sid_spec sid = leb sid 2147483647
 abbrev pub h2_outbound_queue_depth_bounded_spec : ℕ → ℕ → Bool
 h2_outbound_queue_depth_bounded_spec depth cap = leb depth cap
 
+abbrev pub h2_tokio_split_active_streams_spec : ℕ → ℕ → Bool
+h2_tokio_split_active_streams_spec active max_conc = leb active max_conc
+
+abbrev pub h2_tokio_split_pending_opens_spec : ℕ → ℕ → Bool
+h2_tokio_split_pending_opens_spec pending cap = leb pending cap
+
+abbrev pub h2_rfc8336_coalesced_origins_spec : ℕ → ℕ → Bool
+h2_rfc8336_coalesced_origins_spec origins cap = leb origins cap
+
+abbrev pub h2_rfc8336_sni_mismatches_zero_spec : ℕ → Bool
+h2_rfc8336_sni_mismatches_zero_spec mismatches = eqb mismatches 0
+
+abbrev pub h2_singleflight_active_one_spec : ℕ → ℕ → Bool
+h2_singleflight_active_one_spec active cap = leb active cap
+
+abbrev pub h2_singleflight_wakers_bounded_spec : ℕ → ℕ → Bool
+h2_singleflight_wakers_bounded_spec wakers cap = leb wakers cap
+
+abbrev pub h2_pending_iws_window_valid_spec : ℕ → Bool
+h2_pending_iws_window_valid_spec win = leb win 2147483647
+
+abbrev pub h2_pending_iws_peak_bounded_spec : ℕ → ℕ → Bool
+h2_pending_iws_peak_bounded_spec peak cap = leb peak cap
+
+abbrev pub h2_h2c_101_settings_entries_spec : ℕ → ℕ → Bool
+h2_h2c_101_settings_entries_spec entries cap = leb entries cap
+
+abbrev pub h2_h2c_101_upgrade_stage_spec : ℕ → Bool
+h2_h2c_101_upgrade_stage_spec stage = leb stage 3
+
+abbrev pub h2_pending_reply_queue_bounded_spec : ℕ → ℕ → Bool
+h2_pending_reply_queue_bounded_spec queued cap = leb queued cap
+
+abbrev pub h2_pending_reply_drained_spec : ℕ → ℕ → Bool
+h2_pending_reply_drained_spec drained total = leb drained total
+
+-- Wave 124-F6: RFC 9113 stream FSM, RFC 9218 priorities, SETTINGS/MAX_CONCURRENT_STREAMS & CONTINUATION/GOAWAY
+abbrev pub h2_f6_active_streams_bounded_spec : ℕ → ℕ → Bool
+h2_f6_active_streams_bounded_spec active cap = leb active cap
+
+abbrev pub h2_f6_stream_state_faults_zero_spec : ℕ → Bool
+h2_f6_stream_state_faults_zero_spec bad = eqb bad 0
+
+abbrev pub h2_f6_priority_urgency_valid_spec : ℕ → Bool
+h2_f6_priority_urgency_valid_spec u = leb u 7
+
+abbrev pub h2_f6_priority_updates_bounded_spec : ℕ → ℕ → Bool
+h2_f6_priority_updates_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub h2_f6_settings_ack_pending_bounded_spec : ℕ → ℕ → Bool
+h2_f6_settings_ack_pending_bounded_spec pend cap = leb pend cap
+
+abbrev pub h2_f6_max_frame_size_valid_spec : ℕ → Bool
+h2_f6_max_frame_size_valid_spec sz = leb 16384 sz && leb sz 16777215
+
+abbrev pub h2_f6_cont_blocks_bounded_spec : ℕ → ℕ → Bool
+h2_f6_cont_blocks_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub h2_f6_goaway_faults_zero_spec : ℕ → Bool
+h2_f6_goaway_faults_zero_spec bad = eqb bad 0
+
+
+
 
