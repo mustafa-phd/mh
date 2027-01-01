@@ -18,13 +18,7 @@ use marbhttp_header_secure::{
 };
 
 impl H2Connection {
-    /// Verifies and consumes the 24-byte client connection preface from `buf`.
-    pub fn feed_preface(&mut self, buf: &[u8]) -> Result<usize, H2Error> {
-        let c = crate::frame::verify_preface(buf)?;
-        self.flags |= F_PREFACE_RECV;
-        self.sync_fast_ready();
-        Ok(c)
-    }
+    def_methods! { @raw "Verifies and consumes the 24-byte client connection preface from `buf`." => pub fn feed_preface(&mut self, buf: &[u8]) -> Result<usize, H2Error> => { let c = crate::frame::verify_preface(buf)?; self.flags |= F_PREFACE_RECV; self.sync_fast_ready(); Ok(c) } }
 
     #[cold]
     #[inline(never)]
@@ -60,22 +54,9 @@ impl H2Connection {
         }
     }
 
-    #[cold]
-    #[inline(never)]
-    fn finish_frame_err(&mut self, sid: u32, e: H2Error) -> H2Error {
-        if e.is_stream_error() && self.last_stream_error.is_none() {
-            self.record_stream_error(sid, e)
-        } else {
-            e
-        }
-    }
-
-    #[inline(always)]
-    fn finish_frame<'a>(&mut self, sid: u32, consumed: usize, res: Result<H2Event<'a>, H2Error>) -> Result<(H2Event<'a>, usize), H2Error> {
-        match res {
-            Ok(ev) => Ok((ev, consumed)),
-            Err(e) => Err(self.finish_frame_err(sid, e)),
-        }
+    def_methods! {
+        @raw #[cold] #[inline(never)] fn finish_frame_err(&mut self, sid: u32, e: H2Error) -> H2Error => { if e.is_stream_error() && self.last_stream_error.is_none() { self.record_stream_error(sid, e) } else { e } }
+        @raw #[inline(always)] fn finish_frame<'a>(&mut self, sid: u32, consumed: usize, res: Result<H2Event<'a>, H2Error>) -> Result<(H2Event<'a>, usize), H2Error> => { match res { Ok(ev) => Ok((ev, consumed)), Err(e) => Err(self.finish_frame_err(sid, e)), } }
     }
 
     /// Parses and processes a single HTTP/2 frame from `buf`, returning `(H2Event, bytes_consumed)` and recording [`Self::last_consumed_frame_len`].
@@ -151,11 +132,7 @@ impl H2Connection {
         self.finish_frame(frame_sid, consumed, res)
     }
 
-    /// Parses and processes a single HTTP/2 frame from `buf`, returning `Err((error, consumed))` on failure so callers can advance past stream-scoped errors.
-    #[inline]
-    pub fn feed_frame_with_consumed<'a>(&mut self, buf: &'a [u8]) -> Result<(H2Event<'a>, usize), (H2Error, usize)> {
-        self.feed_frame(buf).map_err(|err| (err, self.last_consumed_frame_len as usize))
-    }
+    def_methods! { "Parses and processes a single HTTP/2 frame from `buf`, returning `Err((error, consumed))` on failure so callers can advance past stream-scoped errors." => pub fn feed_frame_with_consumed<'a>(&mut self, buf: &'a [u8]) -> Result<(H2Event<'a>, usize), (H2Error, usize)> => { self.feed_frame(buf).map_err(|err| (err, self.last_consumed_frame_len as usize)) } }
 
     /// Parses and processes all complete HTTP/2 frames in `buf` in a single tight loop, invoking `on_event` for each event and returning `(events_emitted, bytes_consumed)`.
     ///
@@ -190,13 +167,7 @@ impl H2Connection {
         self.feed_frames_batch_progress(buf, on_event).map_err(|e| e.error)
     }
 
-    #[cold]
-    #[inline(never)]
-    fn fail_capsule_stream(&mut self, stream_id: u32) -> H2Error {
-        let err = self.record_stream_error(stream_id, H2Error::CapsuleError);
-        self.remove_stream(stream_id);
-        err
-    }
+    def_methods! { @raw #[cold] #[inline(never)] fn fail_capsule_stream(&mut self, stream_id: u32) -> H2Error => { let err = self.record_stream_error(stream_id, H2Error::CapsuleError); self.remove_stream(stream_id); err } }
 
     /// Feeds incremental `DATA` bytes from an active (or pending-EOF) Extended CONNECT stream into its bounded RFC 9297 [`CapsuleReader`], emitting [`H2Event::Capsule`] events and isolating framing errors to `stream_id`.
     pub fn feed_capsule_data<F: FnMut(H2Event<'_>, &H2Connection)>(&mut self, stream_id: u32, data: &[u8], end_stream: bool, mut on_event: F) -> Result<(), H2Error> {
@@ -287,11 +258,7 @@ impl H2Connection {
         }
     }
 
-    #[inline]
-    fn effective_local_goaway_last_stream_id(&self) -> Option<u32> {
-        let ga = self.effective_local_goaway_encoded();
-        (ga != GOAWAY_NONE).then(|| ga - 1)
-    }
+    def_methods! { fn effective_local_goaway_last_stream_id(&self) -> Option<u32> => { let ga = self.effective_local_goaway_encoded(); (ga != GOAWAY_NONE).then(|| ga - 1) } }
 
     #[cold]
     #[inline(never)]
@@ -365,10 +332,7 @@ impl H2Connection {
         Ok(total)
     }
 
-    #[inline]
-    fn push_promise_will_cancel(&self, stream_id: u32, promised_stream_id: u32) -> bool {
-        !self.config.enable_push || !self.streams.get(stream_id).is_some_and(|e| matches!(e.state, StreamState::Open | StreamState::HalfClosedLocal)) || self.is_goaway_refused(promised_stream_id)
-    }
+    def_methods! { fn push_promise_will_cancel(&self, stream_id: u32, promised_stream_id: u32) -> bool => { !self.config.enable_push || !self.streams.get(stream_id).is_some_and(|e| matches!(e.state, StreamState::Open | StreamState::HalfClosedLocal)) || self.is_goaway_refused(promised_stream_id) } }
 
     #[inline]
     fn push_promise_needs_cancel_space(&self, raw: RawHeader, payload: &[u8]) -> bool {
@@ -793,29 +757,10 @@ impl H2Connection {
         self.scratch.resolve_priority().unwrap_or(StreamPriority::DEFAULT)
     }
 
-    #[cold]
-    #[inline(never)]
-    fn mark_ext_connect_cold(&mut self, stream_id: u32) {
-        if let Some(e) = self.streams.get_mut(stream_id) {
-            e.set_flag(crate::sched::FLAG_EXT_CONNECT, true);
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn on_request_headers_cold(&mut self, stream_id: u32) -> StreamPriority {
-        if let Some(c) = self.cold.as_deref_mut()
-            && c.control_frame_streak > 0
-        {
-            c.control_frame_streak = c.control_frame_streak.saturating_sub(2);
-        }
-        self.resolve_request_priority(stream_id)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn insert_large_in_body_cold(&mut self, stream_id: u32, bt: marbhttp_header_secure::binary_http::BodyTracker) {
-        self.cold_mut().large_in_bodies.insert(stream_id as u64, bt);
+    def_methods! {
+        @raw #[cold] #[inline(never)] fn mark_ext_connect_cold(&mut self, stream_id: u32) => { if let Some(e) = self.streams.get_mut(stream_id) { e.set_flag(crate::sched::FLAG_EXT_CONNECT, true); } }
+        @raw #[cold] #[inline(never)] fn on_request_headers_cold(&mut self, stream_id: u32) -> StreamPriority => { if let Some(c) = self.cold.as_deref_mut() && c.control_frame_streak > 0 { c.control_frame_streak = c.control_frame_streak.saturating_sub(2); } self.resolve_request_priority(stream_id) }
+        @raw #[cold] #[inline(never)] fn insert_large_in_body_cold(&mut self, stream_id: u32, bt: marbhttp_header_secure::binary_http::BodyTracker) => { self.cold_mut().large_in_bodies.insert(stream_id as u64, bt); }
     }
 
     #[cold]
@@ -849,11 +794,7 @@ impl H2Connection {
         Ok(H2Event::RequestHeaders { stream_id, head, end_stream })
     }
 
-    #[inline(always)]
-    fn finish_request_headers<'a>(&mut self, stream_id: u32, end_stream: bool) -> Result<H2Event<'a>, H2Error> {
-        let cold_none = self.cold.is_none();
-        self.finish_request_headers_fast(stream_id, end_stream, cold_none)
-    }
+    def_methods! { @raw #[inline(always)] fn finish_request_headers<'a>(&mut self, stream_id: u32, end_stream: bool) -> Result<H2Event<'a>, H2Error> => { let cold_none = self.cold.is_none(); self.finish_request_headers_fast(stream_id, end_stream, cold_none) } }
 
     #[inline]
     fn finish_request_headers_fast<'a>(&mut self, stream_id: u32, end_stream: bool, cold_none: bool) -> Result<H2Event<'a>, H2Error> {
@@ -1152,29 +1093,10 @@ impl H2Connection {
         Ok(H2Event::Response { stream_id, head, end_stream })
     }
 
-    #[inline(always)]
-    fn consume_conn_recv_window(&mut self, conn_win: i32, flow_len: i32, release_bytes: u32) {
-        (self.conn_recv_window, self.last_data_flow_len) = (conn_win - flow_len, flow_len as u32);
-        if release_bytes != 0 {
-            let c = self.cold_mut();
-            c.pending_conn_release = c.pending_conn_release.saturating_add(release_bytes);
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn reject_data_slot(&mut self, slot: u32, conn_win: i32, flow_len: i32, err: H2Error) -> H2Error {
-        self.consume_conn_recv_window(conn_win, flow_len, flow_len.max(0) as u32);
-        self.remove_stream_slot(slot);
-        err
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn finish_data_remove(&mut self, slot: u32) {
-        let keep_capsules = self.streams.get_slot(slot).is_ext_connect();
-        self.remove_stream_slot_inner(slot, keep_capsules);
-        self.record_clean_completion();
+    def_methods! {
+        @raw #[inline(always)] fn consume_conn_recv_window(&mut self, conn_win: i32, flow_len: i32, release_bytes: u32) => { (self.conn_recv_window, self.last_data_flow_len) = (conn_win - flow_len, flow_len as u32); if release_bytes != 0 { let c = self.cold_mut(); c.pending_conn_release = c.pending_conn_release.saturating_add(release_bytes); } }
+        @raw #[cold] #[inline(never)] fn reject_data_slot(&mut self, slot: u32, conn_win: i32, flow_len: i32, err: H2Error) -> H2Error => { self.consume_conn_recv_window(conn_win, flow_len, flow_len.max(0) as u32); self.remove_stream_slot(slot); err }
+        @raw #[cold] #[inline(never)] fn finish_data_remove(&mut self, slot: u32) => { let keep_capsules = self.streams.get_slot(slot).is_ext_connect(); self.remove_stream_slot_inner(slot, keep_capsules); self.record_clean_completion(); }
     }
 
     #[cold]
@@ -1233,13 +1155,7 @@ impl H2Connection {
         }
     }
 
-    #[cold]
-    #[inline(never)]
-    fn record_pad_release_cold(&mut self, stream_id: u32, pad_bytes: u32) {
-        let c = self.cold_mut();
-        let next = c.stream_pending_release.get(stream_id as u64).copied().unwrap_or(0).saturating_add(pad_bytes);
-        c.stream_pending_release.insert(stream_id as u64, next);
-    }
+    def_methods! { @raw #[cold] #[inline(never)] fn record_pad_release_cold(&mut self, stream_id: u32, pad_bytes: u32) => { let c = self.cold_mut(); let next = c.stream_pending_release.get(stream_id as u64).copied().unwrap_or(0).saturating_add(pad_bytes); c.stream_pending_release.insert(stream_id as u64, next); } }
 
     #[cold]
     #[inline(never)]

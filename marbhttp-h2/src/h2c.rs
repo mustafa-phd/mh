@@ -88,10 +88,7 @@ pub fn detect_cleartext_protocol(buf: &[u8]) -> CleartextProtocol {
     detect_cleartext_slow(buf)
 }
 
-#[inline(always)]
-fn b64url_decoded_len(n: usize) -> Result<usize, H2Error> {
-    base64::url_nopad_decoded_len(n).ok_or(H2Error::InvalidH2cUpgrade)
-}
+def_methods! { @raw #[inline(always)] fn b64url_decoded_len(n: usize) -> Result<usize, H2Error> => { base64::url_nopad_decoded_len(n).ok_or(H2Error::InvalidH2cUpgrade) } }
 #[doc = "Decodes unpadded base64url bytes (RFC 4648 §5) into any [`ByteSink`], returning the number of bytes written and rolling back `out` on error."]
 #[inline(always)]
 pub fn decode_base64url_no_pad_into<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Result<usize, H2Error> {
@@ -107,16 +104,9 @@ pub fn decode_base64url_no_pad<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) 
 pub fn encode_base64url_no_pad_into<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Result<usize, H2Error> {
     base64::encode_url_nopad_into_sink(input, &mut as_dyn_sink(out)).map_err(H2Error::from)
 }
-#[doc = "Encodes `input` as unpadded base64url bytes (RFC 4648 §5) into `out`, returning the number of bytes written (use [`encode_base64url_no_pad_into`] for fallible [`ByteSink`] encoding)."]
-#[inline]
-pub fn encode_base64url_no_pad(input: &[u8], out: &mut Vec<u8>) -> usize {
-    encode_base64url_no_pad_into(input, out).unwrap_or(0)
-}
-#[inline(always)]
-fn setting_to_raw6(s: Setting) -> [u8; 6] {
-    let id = s.id.as_u16().to_be_bytes();
-    let val = s.value.to_be_bytes();
-    [id[0], id[1], val[0], val[1], val[2], val[3]]
+def_methods! {
+    "Encodes `input` as unpadded base64url bytes (RFC 4648 §5) into `out`, returning the number of bytes written (use [`encode_base64url_no_pad_into`] for fallible [`ByteSink`] encoding)." => pub fn encode_base64url_no_pad(input: &[u8], out: &mut Vec<u8>) -> usize => { encode_base64url_no_pad_into(input, out).unwrap_or(0) }
+    @raw #[inline(always)] fn setting_to_raw6(s: Setting) -> [u8; 6] => { let id = s.id.as_u16().to_be_bytes(); let val = s.value.to_be_bytes(); [id[0], id[1], val[0], val[1], val[2], val[3]] }
 }
 #[doc = "Validates and encodes `settings` as an unpadded base64url `HTTP2-Settings` header value (RFC 7540 §3.2.1 / RFC 9113 §3.2.1) into any [`ByteSink`], returning bytes written and rolling back `out` on error."]
 #[inline(always)]
@@ -174,11 +164,7 @@ fn for_each_b64url_setting(input: &[u8], max_frame_size: u32, max_entries: Optio
     Ok(dl)
 }
 
-#[inline(never)]
-fn decode_http2_settings_into_dyn(input: &[u8], max_frame_size: u32, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
-    let start = out.len();
-    for_each_b64url_setting(input, max_frame_size, None, |raw, _| out.try_extend_from_slice(&raw).map_err(H2Error::from)).inspect_err(|_| out.truncate(start))
-}
+def_methods! { @raw #[inline(never)] fn decode_http2_settings_into_dyn(input: &[u8], max_frame_size: u32, out: &mut dyn ByteSink) -> Result<usize, H2Error> => { let start = out.len(); for_each_b64url_setting(input, max_frame_size, None, |raw, _| out.try_extend_from_slice(&raw).map_err(H2Error::from)).inspect_err(|_| out.truncate(start)) } }
 #[doc = "Decodes and validates an `HTTP2-Settings` header value (RFC 7540 §3.2.1) into any [`ByteSink`], clearing `out` first."]
 #[inline]
 pub fn decode_http2_settings<S: ByteSink + ?Sized>(input: &[u8], max_frame_size: u32, out: &mut S) -> Result<(), H2Error> {
@@ -240,10 +226,7 @@ fn validate_and_lower_token_name(dst: &mut [u8], name: &[u8]) -> Option<bool> {
     Some(has_us)
 }
 
-#[inline(always)]
-fn bloom_mask(h: u64) -> u64 {
-    (1u64 << (h & 63)) | (1u64 << ((h >> 6) & 63))
-}
+def_methods! { @raw #[inline(always)] fn bloom_mask(h: u64) -> u64 => { (1u64 << (h & 63)) | (1u64 << ((h >> 6) & 63)) } }
 struct CaseInsensitiveNameSet<'a> {
     bloom: u64,
     seed: u64,
@@ -251,31 +234,10 @@ struct CaseInsensitiveNameSet<'a> {
     slots: Vec<(u32, u32)>,
 }
 impl<'a> CaseInsensitiveNameSet<'a> {
-    #[cold]
-    #[inline(never)]
-    fn new(hash_seed: u64) -> Self {
-        Self { bloom: 0, seed: if hash_seed != 0 { hash_seed } else { next_intmap_seed() }, names: Vec::new(), slots: Vec::new() }
-    }
-    #[inline]
-    fn insert_slot(&mut self, h: u64, idx: usize) {
-        let mask = self.slots.len() - 1;
-        let fp = ((h >> 32) as u32) | 1;
-        let mut i = (h as usize) & mask;
-        while self.slots[i].0 != 0 {
-            i = (i + 1) & mask;
-        }
-        self.slots[i] = ((idx + 1) as u32, fp);
-    }
-    #[cold]
-    #[inline(never)]
-    fn rehash(&mut self) {
-        let cap = (self.names.len().saturating_mul(2)).next_power_of_two().max(32);
-        self.slots.clear();
-        self.slots.resize(cap, (0, 0));
-        for idx in 0..self.names.len() {
-            let h = _swar::hash_bytes_wy::<true>(self.names[idx], self.seed);
-            self.insert_slot(h, idx);
-        }
+    def_methods! {
+        @raw #[cold] #[inline(never)] fn new(hash_seed: u64) -> Self => { Self { bloom: 0, seed: if hash_seed != 0 { hash_seed } else { next_intmap_seed() }, names: Vec::new(), slots: Vec::new() } }
+        fn insert_slot(&mut self, h: u64, idx: usize) => { let mask = self.slots.len() - 1; let fp = ((h >> 32) as u32) | 1; let mut i = (h as usize) & mask; while self.slots[i].0 != 0 { i = (i + 1) & mask; } self.slots[i] = ((idx + 1) as u32, fp); }
+        @raw #[cold] #[inline(never)] fn rehash(&mut self) => { let cap = (self.names.len().saturating_mul(2)).next_power_of_two().max(32); self.slots.clear(); self.slots.resize(cap, (0, 0)); for idx in 0..self.names.len() { let h = _swar::hash_bytes_wy::<true>(self.names[idx], self.seed); self.insert_slot(h, idx); } }
     }
     #[cold]
     #[inline(never)]
@@ -317,13 +279,7 @@ impl<'a> CaseInsensitiveNameSet<'a> {
             i = (i + 1) & mask;
         }
     }
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn contains(&self, name: &[u8]) -> bool {
-        let h = _swar::hash_bytes_wy::<true>(name, self.seed);
-        let m = bloom_mask(h);
-        (self.bloom & m) == m && self.contains_hashed(name, h)
-    }
+    def_methods! { @raw #[cold] #[inline(never)] pub(crate) fn contains(&self, name: &[u8]) -> bool => { let h = _swar::hash_bytes_wy::<true>(name, self.seed); let m = bloom_mask(h); (self.bloom & m) == m && self.contains_hashed(name, h) } }
 }
 #[cold]
 #[inline(never)]
@@ -338,21 +294,10 @@ fn parse_upgrade_slow(value: &[u8], has_u: &mut bool) -> Result<(), H2Error> {
     }
     Ok(())
 }
-#[inline(always)]
-fn is_te_2(n: &[u8]) -> bool {
-    n.len() == 2 && (u16::from_le_bytes([n[0], n[1]]) | 0x2020) == u16::from_le_bytes(*b"te")
-}
-#[inline(always)]
-fn is_priority_8(n: &[u8]) -> bool {
-    n.len() == 8 && _swar::eq_ascii_8(n, 0, b"priority")
-}
-#[inline(always)]
-const fn eof_err(truncated: bool) -> H2Error {
-    if truncated {
-        H2Error::HeaderSecurity(SecureError::TooLarge)
-    } else {
-        H2Error::Incomplete
-    }
+def_methods! {
+    @raw #[inline(always)] fn is_te_2(n: &[u8]) -> bool => { n.len() == 2 && (u16::from_le_bytes([n[0], n[1]]) | 0x2020) == u16::from_le_bytes(*b"te") }
+    @raw #[inline(always)] fn is_priority_8(n: &[u8]) -> bool => { n.len() == 8 && _swar::eq_ascii_8(n, 0, b"priority") }
+    @raw #[inline(always)] const fn eof_err(truncated: bool) -> H2Error => { if truncated { H2Error::HeaderSecurity(SecureError::TooLarge) } else { H2Error::Incomplete } }
 }
 #[cold]
 #[inline(never)]
@@ -388,36 +333,12 @@ fn validate_h2c_path_slow(pre: &[u8], tail: &[u8], method: &[u8], cfg: &SecureCo
     tmp.extend_from_slice(tail);
     path_valid(&tmp, method, cfg).map_err(map_err)
 }
-#[cold]
-#[inline(never)]
-fn malformed_h2c_name_err(buf: &[u8], pos: usize, end: usize) -> H2Error {
-    for (i, &b) in buf[pos..end].iter().enumerate() {
-        if b == b'\r' || b == b'\n' {
-            return if b == b'\r' && buf.get(pos + i + 1) == Some(&b'\n') { SecureError::MalformedHeaderName } else { SecureError::BareLineEnding }.into();
-        }
-    }
-    SecureError::MalformedHeaderName.into()
-}
-#[cold]
-#[inline(never)]
-fn malformed_h2c_no_colon_err(buf: &[u8], pos: usize, truncated: bool) -> H2Error {
-    match _swar::find_eol_swar(buf, pos) {
-        Some(i) if buf[i] == b'\r' && buf.get(i + 1) == Some(&b'\n') => SecureError::MalformedHeaderName.into(),
-        Some(_) => SecureError::BareLineEnding.into(),
-        None => eof_err(truncated),
-    }
-}
-#[inline(always)]
-fn is_upgrade_at(b: &[u8], off: usize) -> bool {
-    _swar::eq_ascii_4(b, off, b"upgr") && _swar::eq_ascii_4(b, off + 3, b"rade")
-}
-#[inline(always)]
-fn is_http2_settings_at(b: &[u8], off: usize) -> bool {
-    b[off + 4] == b'2' && b[off + 5] == b'-' && _swar::eq_ascii_4(b, off, b"http") && _swar::eq_ascii_8(b, off + 6, b"settings")
-}
-#[inline(always)]
-fn is_conn_upgrade_settings(v: &[u8]) -> bool {
-    v.len() == 23 && ((v[7] == b',' && v[8] == b' ' && is_upgrade_at(v, 0) && is_http2_settings_at(v, 9)) || (v[14] == b',' && v[15] == b' ' && is_http2_settings_at(v, 0) && is_upgrade_at(v, 16)))
+def_methods! {
+    @raw #[cold] #[inline(never)] fn malformed_h2c_name_err(buf: &[u8], pos: usize, end: usize) -> H2Error => { for (i, &b) in buf[pos..end].iter().enumerate() { if b == b'\r' || b == b'\n' { return if b == b'\r' && buf.get(pos + i + 1) == Some(&b'\n') { SecureError::MalformedHeaderName } else { SecureError::BareLineEnding }.into(); } } SecureError::MalformedHeaderName.into() }
+    @raw #[cold] #[inline(never)] fn malformed_h2c_no_colon_err(buf: &[u8], pos: usize, truncated: bool) -> H2Error => { match _swar::find_eol_swar(buf, pos) { Some(i) if buf[i] == b'\r' && buf.get(i + 1) == Some(&b'\n') => SecureError::MalformedHeaderName.into(), Some(_) => SecureError::BareLineEnding.into(), None => eof_err(truncated), } }
+    @raw #[inline(always)] fn is_upgrade_at(b: &[u8], off: usize) -> bool => { _swar::eq_ascii_4(b, off, b"upgr") && _swar::eq_ascii_4(b, off + 3, b"rade") }
+    @raw #[inline(always)] fn is_http2_settings_at(b: &[u8], off: usize) -> bool => { b[off + 4] == b'2' && b[off + 5] == b'-' && _swar::eq_ascii_4(b, off, b"http") && _swar::eq_ascii_8(b, off + 6, b"settings") }
+    @raw #[inline(always)] fn is_conn_upgrade_settings(v: &[u8]) -> bool => { v.len() == 23 && ((v[7] == b',' && v[8] == b' ' && is_upgrade_at(v, 0) && is_http2_settings_at(v, 9)) || (v[14] == b',' && v[15] == b' ' && is_http2_settings_at(v, 0) && is_upgrade_at(v, 16))) }
 }
 #[derive(Clone, Copy)]
 enum H2cHdr {
@@ -446,21 +367,9 @@ fn classify_h2c_hdr(n: &[u8]) -> H2cHdr {
         _ => H2cHdr::Keep,
     }
 }
-#[cold]
-#[inline(never)]
-fn ensure_framing<'a>(f: &'a mut Option<alloc::boxed::Box<FramingState>>, cfg: &SecureConfig, raw: &[u8], host: Option<(Span, Span)>, ver: u8) -> &'a mut FramingState {
-    f.get_or_insert_with(|| {
-        let mut fr = alloc::boxed::Box::new(FramingState::new(cfg));
-        if let Some((ns, vs)) = host {
-            fr.header_no_underscores(raw, ns, vs, ver, true);
-        }
-        fr
-    })
-}
-/// Internal test hook exposing `copy_lower_ascii_swar` for SWAR carry regression tests.
-#[doc(hidden)]
-pub fn _copy_lower_ascii(dst: &mut [u8], src: &[u8]) {
-    copy_lower_ascii_swar(dst, src);
+def_methods! {
+    @raw #[cold] #[inline(never)] fn ensure_framing<'a>(f: &'a mut Option<alloc::boxed::Box<FramingState>>, cfg: &SecureConfig, raw: &[u8], host: Option<(Span, Span)>, ver: u8) -> &'a mut FramingState => { f.get_or_insert_with(|| { let mut fr = alloc::boxed::Box::new(FramingState::new(cfg)); if let Some((ns, vs)) = host { fr.header_no_underscores(raw, ns, vs, ver, true); } fr }) }
+    @raw #[doc(hidden)] "Internal test hook exposing `copy_lower_ascii_swar` for SWAR carry regression tests." => pub fn _copy_lower_ascii(dst: &mut [u8], src: &[u8]) => { copy_lower_ascii_swar(dst, src); }
 }
 #[inline]
 fn resolve_slow_path<'a>(raw_target: &'a [u8], method: &[u8], cfg: &SecureConfig) -> Result<(&'a [u8], &'a [u8]), H2Error> {
@@ -491,10 +400,7 @@ pub(crate) struct H2cPreLine {
     flags: u8,
 }
 impl H2cPreLine {
-    #[inline(always)]
-    const fn version(self) -> u8 {
-        (self.flags >> 1) & 1
-    }
+    def_methods! { @raw #[inline(always)] const fn version(self) -> u8 => { (self.flags >> 1) & 1 } }
 }
 pub(crate) struct H2cParsedMeta<'a> {
     pub(crate) head: H2RequestHead,
@@ -586,11 +492,7 @@ fn write_h2c_pseudos_into_slice(buf: &mut [u8], bp: &mut usize, headers: &mut [S
     H2RequestHead { method: m_sp, scheme: Some(s_sp), authority: Some(a_sp), path: Some(p_sp), protocol: None, host: None, content_length, regular_start: 4, header_count: hi }
 }
 
-#[cold]
-#[inline(never)]
-fn feed_h2c_framing_cold(framing: &mut Option<alloc::boxed::Box<FramingState>>, cfg: &SecureConfig, raw: &[u8], host_pair: Option<(Span, Span)>, version: u8, ns: Span, val_sp: Span) {
-    ensure_framing(framing, cfg, raw, host_pair, version).header_no_underscores(raw, ns, val_sp, version, true);
-}
+def_methods! { @raw #[cold] #[inline(never)] fn feed_h2c_framing_cold(framing: &mut Option<alloc::boxed::Box<FramingState>>, cfg: &SecureConfig, raw: &[u8], host_pair: Option<(Span, Span)>, version: u8, ns: Span, val_sp: Span) => { ensure_framing(framing, cfg, raw, host_pair, version).header_no_underscores(raw, ns, val_sp, version, true); } }
 #[cold]
 #[inline(never)]
 fn handle_h2c_underscore_hdr(

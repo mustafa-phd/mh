@@ -16,10 +16,10 @@ use marbhttp_header_secure::{
     _swar::hash_bytes_wy,
     binary_http::{
         copy_short_padded, decode_string_prefixed as shared_decode_string, encode_string_prefixed, eq_bytes_swar as eq_bytes_fast, fast_hash_pair, fast_hash_slice, is_forbidden_header_name, is_sensitive_header,
-        is_valid_strict_header_name, is_valid_strict_header_value, is_valid_strict_pchar, pack_prov, read_u64_ne, split_prefixed_string, unpack_prov16, DynamicArena, FastReqAcc, FastReqCache, FieldBlock,
-        FieldBlockInlineParts, IntMap, IntrusiveLink, IntrusiveList, StringCodecError, ValidationProvenance, DYNAMIC_ENTRY_OVERHEAD, FIELD_BLOCK_INLINE_BUF, FIELD_BLOCK_INLINE_HDRS, FIELD_BLOCK_INLINE_PAD,
-        PROV_NEVER_INDEXED, PROV_NON_FORBIDDEN, PROV_VALID_NAME, PROV_VALID_PCHAR, PROV_VALID_VALUE, SM_KIND_AUTHORITY, SM_KIND_CL, SM_KIND_MASK, SM_KIND_METHOD, SM_KIND_OTHER_PSEUDO, SM_KIND_PATH, SM_KIND_REG,
-        SM_KIND_SCHEME, SM_PCHAR, SM_REG,
+        is_valid_strict_header_name, is_valid_strict_header_value, is_valid_strict_pchar, pack_prov, split_prefixed_string, unpack_prov16, DynamicArena, FastReqAcc, FastReqCache, FieldBlock, FieldBlockInlineParts,
+        IntMap, IntrusiveLink, IntrusiveList, StringCodecError, ValidationProvenance, DYNAMIC_ENTRY_OVERHEAD, FIELD_BLOCK_INLINE_BUF, FIELD_BLOCK_INLINE_HDRS, FIELD_BLOCK_INLINE_PAD, PROV_NEVER_INDEXED,
+        PROV_NON_FORBIDDEN, PROV_VALID_NAME, PROV_VALID_PCHAR, PROV_VALID_VALUE, SM_KIND_AUTHORITY, SM_KIND_CL, SM_KIND_MASK, SM_KIND_METHOD, SM_KIND_OTHER_PSEUDO, SM_KIND_PATH, SM_KIND_REG, SM_KIND_SCHEME, SM_PCHAR,
+        SM_REG,
     },
     host_valid,
     huffman::{
@@ -50,11 +50,7 @@ const SAFE_META_MASK: u32 = !REF_COUNT_MASK;
 const DYN_CACHE_WIRE_MAX: usize = 512;
 const INLINE_PROV16_MAX_HDRS: usize = 16;
 const INLINE_FAST_MAX_HDRS: usize = FIELD_BLOCK_INLINE_HDRS;
-#[inline(always)]
-pub(crate) fn is_capsule_protocol_true(val: &[u8]) -> bool {
-    let trimmed = val.trim_ascii();
-    trimmed == b"?1" || trimmed.starts_with(b"?1;")
-}
+def_methods! { @raw #[inline(always)] pub(crate) fn is_capsule_protocol_true(val: &[u8]) -> bool => { let trimmed = val.trim_ascii(); trimmed == b"?1" || trimmed.starts_with(b"?1;") } }
 #[inline(always)]
 fn map_str_err(e: StringCodecError, incomplete: H3Error) -> H3Error {
     match e {
@@ -152,14 +148,9 @@ struct StaticData {
     exact_ht: [u8; 256],
     name_ht: [u8; 256],
 }
-#[inline(always)]
-const fn unpack_static_span(p: u32) -> (usize, usize, usize) {
-    ((p & 0xffff) as usize, ((p >> 16) & 0xff) as usize, (p >> 24) as usize)
-}
-#[inline(always)]
-fn static_pair(idx: usize) -> (&'static [u8], &'static [u8]) {
-    let (off, nl, vl) = unpack_static_span(STATIC.spans[idx]);
-    (&STATIC_BLOB.0[off..off + nl], &STATIC_BLOB.0[off + nl..off + nl + vl])
+def_methods! {
+    @raw #[inline(always)] const fn unpack_static_span(p: u32) -> (usize, usize, usize) => { ((p & 0xffff) as usize, ((p >> 16) & 0xff) as usize, (p >> 24) as usize) }
+    @raw #[inline(always)] fn static_pair(idx: usize) -> (&'static [u8], &'static [u8]) => { let (off, nl, vl) = unpack_static_span(STATIC.spans[idx]); (&STATIC_BLOB.0[off..off + nl], &STATIC_BLOB.0[off + nl..off + nl + vl]) }
 }
 #[inline(always)]
 const fn const_eq(a: &[u8], b: &[u8]) -> bool {
@@ -245,11 +236,7 @@ pub(crate) fn static_exact_lookup_hashed(pair_hash: u64, name: &[u8], value: &[u
         h_ex = (h_ex + 1) & 255;
     }
 }
-#[doc = "O(1) lookup of an RFC 9204 static table entry by 0-based index (`0..=98`)."]
-#[inline(always)]
-pub fn static_entry(idx: u64) -> Option<(&'static [u8], &'static [u8])> {
-    (idx < QPACK_STATIC_LEN as u64).then(|| static_pair(idx as usize))
-}
+def_methods! { @raw #[inline(always)] "O(1) lookup of an RFC 9204 static table entry by 0-based index (`0..=98`)." => pub fn static_entry(idx: u64) -> Option<(&'static [u8], &'static [u8])> => { (idx < QPACK_STATIC_LEN as u64).then(|| static_pair(idx as usize)) } }
 #[doc = "Searches the QPACK static table for `(name, value)`, returning `(index, exact_value_match)`."]
 pub fn static_lookup(name: &[u8], value: &[u8]) -> Option<(usize, bool)> {
     if name.len() < 3 {
@@ -331,15 +318,9 @@ impl DecodePrefixCache {
         tail_req_fin: FAST_REQ_EMPTY,
         tail_vals: None,
     };
-    #[inline(always)]
-    fn matches_static_body(&self, body: &[u8]) -> bool {
-        let pwl = self.wire_len as usize;
-        self.valid && !self.is_dyn && body.len() >= pwl && FastCacheMeta::eq_wire_eqlen(&body[..pwl], &self.wire[..pwl])
-    }
-    #[inline(always)]
-    fn matches_dyn_body(&self, body: &[u8], sig: u128, base: u64, ric: u64) -> bool {
-        let pwl = self.wire_len as usize;
-        self.valid && self.is_dyn && self.dyn_sig == sig && self.dyn_base == base && self.dyn_ric == ric && body.len() >= pwl && FastCacheMeta::eq_wire_eqlen(&body[..pwl], &self.wire[..pwl])
+    def_methods! {
+        @raw #[inline(always)] fn matches_static_body(&self, body: &[u8]) -> bool => { let pwl = self.wire_len as usize; self.valid && !self.is_dyn && body.len() >= pwl && FastCacheMeta::eq_wire_eqlen(&body[..pwl], &self.wire[..pwl]) }
+        @raw #[inline(always)] fn matches_dyn_body(&self, body: &[u8], sig: u128, base: u64, ric: u64) -> bool => { let pwl = self.wire_len as usize; self.valid && self.is_dyn && self.dyn_sig == sig && self.dyn_base == base && self.dyn_ric == ric && body.len() >= pwl && FastCacheMeta::eq_wire_eqlen(&body[..pwl], &self.wire[..pwl]) }
     }
     #[inline]
     fn save_tail(
@@ -391,26 +372,11 @@ struct FastCacheMeta {
 }
 const INVALID_WIRE_LEN: u16 = u16::MAX;
 impl FastCacheMeta {
-    #[inline(always)]
-    fn xor32(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
-        core::array::from_fn(|i| a[i] ^ b[i])
-    }
-    #[inline(always)]
-    fn or32(a: [u8; 32], b: [u8; 32]) -> [u8; 32] {
-        core::array::from_fn(|i| a[i] | b[i])
-    }
-    #[inline(always)]
-    fn xor64(a: &[u8; 64], b: &[u8; 64]) -> ([u8; 32], [u8; 32]) {
-        let ((a32, _), (b32, _)) = (a.as_chunks::<32>(), b.as_chunks::<32>());
-        (Self::xor32(&a32[0], &b32[0]), Self::xor32(&a32[1], &b32[1]))
-    }
-    #[inline(always)]
-    fn eq_wire_65_128(a: &[u8], b: &[u8]) -> bool {
-        let (Some(fa), Some(fb), Some(la), Some(lb)) = (a.first_chunk::<64>(), b.first_chunk::<64>(), a.last_chunk::<64>(), b.last_chunk::<64>()) else {
-            return false;
-        };
-        let ((f0, f1), (l0, l1)) = (Self::xor64(fa, fb), Self::xor64(la, lb));
-        Self::or32(Self::or32(f0, l0), Self::or32(f1, l1)) == [0u8; 32]
+    def_methods! {
+        @raw #[inline(always)] fn xor32(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] => { core::array::from_fn(|i| a[i] ^ b[i]) }
+        @raw #[inline(always)] fn or32(a: [u8; 32], b: [u8; 32]) -> [u8; 32] => { core::array::from_fn(|i| a[i] | b[i]) }
+        @raw #[inline(always)] fn xor64(a: &[u8; 64], b: &[u8; 64]) -> ([u8; 32], [u8; 32]) => { let ((a32, _), (b32, _)) = (a.as_chunks::<32>(), b.as_chunks::<32>()); (Self::xor32(&a32[0], &b32[0]), Self::xor32(&a32[1], &b32[1])) }
+        @raw #[inline(always)] fn eq_wire_65_128(a: &[u8], b: &[u8]) -> bool => { let (Some(fa), Some(fb), Some(la), Some(lb)) = (a.first_chunk::<64>(), b.first_chunk::<64>(), a.last_chunk::<64>(), b.last_chunk::<64>()) else { return false; }; let ((f0, f1), (l0, l1)) = (Self::xor64(fa, fb), Self::xor64(la, lb)); Self::or32(Self::or32(f0, l0), Self::or32(f1, l1)) == [0u8; 32] }
     }
     #[inline(always)]
     fn eq_wire_129_192(a: &[u8], b: &[u8]) -> bool {
@@ -449,10 +415,7 @@ impl FastCacheMeta {
         }
         Self::or32(acc0, acc1) == [0u8; 32]
     }
-    #[inline(always)]
-    fn eq_wire_eqlen(a: &[u8], b: &[u8]) -> bool {
-        a.len() == b.len() && if a.len() > 32 { Self::eq_wire_gt32(a, b) } else { eq_bytes_fast(a, b) }
-    }
+    def_methods! { @raw #[inline(always)] fn eq_wire_eqlen(a: &[u8], b: &[u8]) -> bool => { a.len() == b.len() && if a.len() > 32 { Self::eq_wire_gt32(a, b) } else { eq_bytes_fast(a, b) } } }
     #[inline(always)]
     fn last_wire_eq_mode<const INLINE_65_128: bool>(&self, block: &[u8]) -> bool {
         let len = block.len();
@@ -465,25 +428,10 @@ impl FastCacheMeta {
             self.last_wire_overflow.as_deref().is_some_and(|w| w.len() >= len && Self::eq_wire_eqlen(&w[..len], block))
         }
     }
-    #[inline(always)]
-    fn last_wire_dst_mut(&mut self, len: usize) -> &mut [u8] {
-        if len <= LAST_WIRE_INLINE {
-            &mut self.last_wire_inline.0[..len]
-        } else {
-            &mut self.last_wire_overflow.get_or_insert_with(|| alloc::vec![0u8; DEC_SEC_WIRE_MAX + 2].into_boxed_slice())[..len]
-        }
-    }
-    #[inline(always)]
-    fn set_last_static_wire(&mut self, body: &[u8], section_size: usize) {
-        let dst = self.last_wire_dst_mut(2 + body.len());
-        (dst[0], dst[1]) = (0, 0);
-        dst[2..].copy_from_slice(body);
-        (self.last_wire_len, self.last_section_size) = (body.len() as u16, section_size);
-    }
-    #[inline(always)]
-    fn set_last_dyn_wire(&mut self, fw: &[u8], section_size: usize, sig: u128, ric: u64) {
-        self.last_wire_dst_mut(fw.len()).copy_from_slice(fw);
-        (self.last_wire_len, self.last_section_size, self.last_dyn_sig, self.last_dyn_ric) = (fw.len() as u16, section_size, sig, ric);
+    def_methods! {
+        @raw #[inline(always)] fn last_wire_dst_mut(&mut self, len: usize) -> &mut [u8] => { if len <= LAST_WIRE_INLINE { &mut self.last_wire_inline.0[..len] } else { &mut self.last_wire_overflow.get_or_insert_with(|| alloc::vec![0u8; DEC_SEC_WIRE_MAX + 2].into_boxed_slice())[..len] } }
+        @raw #[inline(always)] fn set_last_static_wire(&mut self, body: &[u8], section_size: usize) => { let dst = self.last_wire_dst_mut(2 + body.len()); (dst[0], dst[1]) = (0, 0); dst[2..].copy_from_slice(body); (self.last_wire_len, self.last_section_size) = (body.len() as u16, section_size); }
+        @raw #[inline(always)] fn set_last_dyn_wire(&mut self, fw: &[u8], section_size: usize, sig: u128, ric: u64) => { self.last_wire_dst_mut(fw.len()).copy_from_slice(fw); (self.last_wire_len, self.last_section_size, self.last_dyn_sig, self.last_dyn_ric) = (fw.len() as u16, section_size, sig, ric); }
     }
     #[cold]
     #[inline(never)]
@@ -522,10 +470,7 @@ pub struct QpackScratch {
     inline_ni_mask: u64,
 }
 impl Default for QpackScratch {
-    #[inline]
-    fn default() -> Self {
-        Self::new()
-    }
+    def_methods! { fn default() -> Self => { Self::new() } }
 }
 impl QpackScratch {
     const EMPTY_PROV: ValidationProvenance = ValidationProvenance { valid_name: 0, valid_value: 0, non_forbidden: 0, valid_pchar: 0 };
@@ -552,57 +497,15 @@ impl QpackScratch {
             inline_ni_mask: 0,
         }
     }
-    #[inline(always)]
-    fn block_mut(&mut self) -> &mut FieldBlock {
-        self.block_used = true;
-        self.block.get_or_insert_with(|| crate::alloc_boxed_cold(FieldBlock::new))
-    }
-    #[inline(always)]
-    fn sync_block_prov(&mut self) {
-        if let Some(b) = self.block.as_deref() {
-            self.block_prov = b.validation_provenance();
-        }
-    }
-    #[cold]
-    #[inline(never)]
-    fn clear_block_cold(&mut self) {
-        if let Some(b) = self.block.as_deref_mut() {
-            b.clear();
-        }
-        (self.block_prov, self.block_used) = (Self::EMPTY_PROV, false);
-    }
-    #[inline(always)]
-    fn invalidate_pfx(&mut self) {
-        if let Some(f) = self.fast.as_deref_mut() {
-            f.pfx.valid = false;
-        }
-    }
-    #[inline(always)]
-    fn set_fast_meta(&mut self, swl: u16, dwl: u16, hdr_len: u8, req_valid: bool, has_cap: bool) {
-        (self.fast_static_wire_len, self.fast_dyn_wire_len, self.fast_hdr_len, self.fast_req_valid, self.has_capsule_protocol, self.conn_req_ok) = (swl, dwl, hdr_len, req_valid, has_cap, false);
-    }
-    #[inline(always)]
-    fn reset_fast_meta(&mut self, has_cap: bool) {
-        self.set_fast_meta(0, 0, 0, false, has_cap);
-        self.inline_ni_mask = 0;
-    }
-    #[doc = "Clears stored bytes, headers, and provenance masks while retaining heap capacity."]
-    #[inline(always)]
-    pub fn clear(&mut self) {
-        (self.static_len, self.static_mask, self.static_block8) = (0, 0, 0);
-        self.reset_fast_meta(false);
-        self.invalidate_pfx();
-        if self.block_used {
-            self.clear_block_cold();
-        }
-    }
-    #[cold]
-    #[inline(never)]
-    fn abort_decode(&mut self) {
-        self.clear();
-        if let Some(f) = self.fast.as_deref_mut() {
-            f.last_wire_len = INVALID_WIRE_LEN;
-        }
+    def_methods! {
+        @raw #[inline(always)] fn block_mut(&mut self) -> &mut FieldBlock => { self.block_used = true; self.block.get_or_insert_with(|| crate::alloc_boxed_cold(FieldBlock::new)) }
+        @raw #[inline(always)] fn sync_block_prov(&mut self) => { if let Some(b) = self.block.as_deref() { self.block_prov = b.validation_provenance(); } }
+        @raw #[cold] #[inline(never)] fn clear_block_cold(&mut self) => { if let Some(b) = self.block.as_deref_mut() { b.clear(); } (self.block_prov, self.block_used) = (Self::EMPTY_PROV, false); }
+        @raw #[inline(always)] fn invalidate_pfx(&mut self) => { if let Some(f) = self.fast.as_deref_mut() { f.pfx.valid = false; } }
+        @raw #[inline(always)] fn set_fast_meta(&mut self, swl: u16, dwl: u16, hdr_len: u8, req_valid: bool, has_cap: bool) => { (self.fast_static_wire_len, self.fast_dyn_wire_len, self.fast_hdr_len, self.fast_req_valid, self.has_capsule_protocol, self.conn_req_ok) = (swl, dwl, hdr_len, req_valid, has_cap, false); }
+        @raw #[inline(always)] fn reset_fast_meta(&mut self, has_cap: bool) => { self.set_fast_meta(0, 0, 0, false, has_cap); self.inline_ni_mask = 0; }
+        @raw #[inline(always)] "Clears stored bytes, headers, and provenance masks while retaining heap capacity." => pub fn clear(&mut self) => { (self.static_len, self.static_mask, self.static_block8) = (0, 0, 0); self.reset_fast_meta(false); self.invalidate_pfx(); if self.block_used { self.clear_block_cold(); } }
+        @raw #[cold] #[inline(never)] fn abort_decode(&mut self) => { self.clear(); if let Some(f) = self.fast.as_deref_mut() { f.last_wire_len = INVALID_WIRE_LEN; } }
     }
     #[inline(always)]
     fn fast_and_block_inline_opt(&mut self, clear: bool) -> Option<(&mut FastCacheMeta, FieldBlockInlineParts<'_>)> {
@@ -616,13 +519,9 @@ impl QpackScratch {
         }
         Some((fast, block.inline_parts_mut()?))
     }
-    #[inline(always)]
-    fn fast_mut(&mut self) -> &mut FastCacheMeta {
-        self.fast.get_or_insert_with(FastCacheMeta::alloc_boxed)
-    }
-    #[inline(always)]
-    pub(crate) const fn has_capsule_protocol(&self) -> bool {
-        self.has_capsule_protocol
+    def_methods! {
+        @raw #[inline(always)] fn fast_mut(&mut self) -> &mut FastCacheMeta => { self.fast.get_or_insert_with(FastCacheMeta::alloc_boxed) }
+        @raw #[inline(always)] pub(crate) const fn has_capsule_protocol(&self) -> bool => { self.has_capsule_protocol }
     }
     #[inline(always)]
     fn push_hdr_flags(&mut self, hdr: SpanHeader, flags: u8) {
@@ -636,11 +535,7 @@ impl QpackScratch {
         );
         self.sync_block_prov();
     }
-    #[inline(always)]
-    fn push_packed_pair(&mut self, src: &[u8], off: usize, total: usize, nl: usize, flags: u8) {
-        self.block_mut().push_packed_pair_padded(src, off, total, nl, flags);
-        self.sync_block_prov();
-    }
+    def_methods! { @raw #[inline(always)] fn push_packed_pair(&mut self, src: &[u8], off: usize, total: usize, nl: usize, flags: u8) => { self.block_mut().push_packed_pair_padded(src, off, total, nl, flags); self.sync_block_prov(); } }
     #[inline(always)]
     fn decode_str_general<const PREFIX_BITS: u8, const H_BIT: u8>(&mut self, buf: &[u8], max_add: usize) -> Result<(Span, usize, u8), H3Error> {
         self.block_mut().decode_string_with_flags::<PREFIX_BITS, H_BIT>(buf, max_add).map_err(|e| map_str_err(e, H3Error::QpackDecompressionFailed))
@@ -666,57 +561,13 @@ impl QpackScratch {
         }
         self.sync_block_prov();
     }
-    #[doc = "Returns the contiguous backing byte buffer."]
-    #[inline(always)]
-    pub fn buffer(&self) -> &[u8] {
-        if self.static_len != 0 {
-            &STATIC_BLOB.0[..STATIC_BLOB_LEN]
-        } else {
-            self.block.as_deref().map_or(&[], FieldBlock::buffer)
-        }
-    }
-    #[doc = "Returns the decoded [`SpanHeader`] span slice."]
-    #[inline(always)]
-    pub fn headers(&self) -> &[SpanHeader] {
-        if self.static_len != 0 {
-            &self.static_hdrs[..self.static_len as usize]
-        } else {
-            self.block.as_deref().map_or(&[], FieldBlock::headers)
-        }
-    }
-    #[doc = "Returns the number of decoded headers."]
-    #[inline(always)]
-    pub fn len(&self) -> usize {
-        if self.static_len != 0 {
-            self.static_len as usize
-        } else {
-            self.block.as_deref().map_or(0, FieldBlock::len)
-        }
-    }
-    #[doc = "Returns `true` if no headers are stored."]
-    #[inline(always)]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-    #[doc = "Returns validation provenance bitmasks `(valid_name_mask, valid_val_mask)`."]
-    #[inline(always)]
-    pub const fn static_masks(&self) -> (u64, u64) {
-        if self.static_len != 0 {
-            let m = self.static_mask as u64;
-            (m, m)
-        } else {
-            (self.block_prov.valid_name, self.block_prov.valid_value)
-        }
-    }
-    #[doc = "Returns full per-header validation provenance bitmasks for zero-rescan validation."]
-    #[inline(always)]
-    pub const fn validation_provenance(&self) -> ValidationProvenance {
-        if self.static_len != 0 {
-            let m = self.static_mask as u64;
-            ValidationProvenance { valid_name: m, valid_value: m, non_forbidden: m, valid_pchar: 0 }
-        } else {
-            self.block_prov
-        }
+    def_methods! {
+        @raw #[inline(always)] "Returns the contiguous backing byte buffer." => pub fn buffer(&self) -> &[u8] => { if self.static_len != 0 { &STATIC_BLOB.0[..STATIC_BLOB_LEN] } else { self.block.as_deref().map_or(&[], FieldBlock::buffer) } }
+        @raw #[inline(always)] "Returns the decoded [`SpanHeader`] span slice." => pub fn headers(&self) -> &[SpanHeader] => { if self.static_len != 0 { &self.static_hdrs[..self.static_len as usize] } else { self.block.as_deref().map_or(&[], FieldBlock::headers) } }
+        @raw #[inline(always)] "Returns the number of decoded headers." => pub fn len(&self) -> usize => { if self.static_len != 0 { self.static_len as usize } else { self.block.as_deref().map_or(0, FieldBlock::len) } }
+        @raw #[inline(always)] "Returns `true` if no headers are stored." => pub fn is_empty(&self) -> bool => { self.len() == 0 }
+        @raw #[inline(always)] "Returns validation provenance bitmasks `(valid_name_mask, valid_val_mask)`." => pub const fn static_masks(&self) -> (u64, u64) => { if self.static_len != 0 { let m = self.static_mask as u64; (m, m) } else { (self.block_prov.valid_name, self.block_prov.valid_value) } }
+        @raw #[inline(always)] "Returns full per-header validation provenance bitmasks for zero-rescan validation." => pub const fn validation_provenance(&self) -> ValidationProvenance => { if self.static_len != 0 { let m = self.static_mask as u64; ValidationProvenance { valid_name: m, valid_value: m, non_forbidden: m, valid_pchar: 0 } } else { self.block_prov } }
     }
     #[inline(always)]
     fn fast_req_to_head(r: FastReqCache, content_length: Option<u64>, header_count: usize) -> marbhttp_header_secure::binary_http::BinaryRequestHead {
@@ -756,49 +607,14 @@ impl QpackScratch {
         }
         None
     }
-    #[inline]
-    fn has_any_never_indexed(&self) -> bool {
-        self.inline_ni_mask != 0 || self.block.as_deref().is_some_and(|b| (0..b.len()).any(|i| b.is_never_indexed(i)))
-    }
-    #[inline(always)]
-    pub(crate) fn mark_conn_request_ok(&mut self) {
-        if self.fast_static_wire_len != 0 && self.fast.is_some() {
-            self.conn_req_ok = true;
-        }
-    }
-    #[doc = "Returns `true` if the decoded header at `index` had the never-indexed flag set."]
-    #[inline]
-    pub fn is_never_indexed(&self, index: usize) -> bool {
-        if self.static_len != 0 {
-            return false;
-        }
-        if index < 64 && (self.inline_ni_mask & (1u64 << index)) != 0 {
-            return true;
-        }
-        self.block.as_deref().is_some_and(|b| b.is_never_indexed(index))
-    }
-    #[doc = "Returns `(name, value)` byte slices for header `index`."]
-    #[inline]
-    pub fn get(&self, index: usize) -> Option<(&[u8], &[u8])> {
-        let (h, buf) = (self.headers().get(index)?, self.buffer());
-        Some((h.name.as_slice(buf), h.value.as_slice(buf)))
-    }
-    #[doc = "Iterates over decoded `(name, value)` byte slices."]
-    #[inline]
-    pub fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
-        let buf = self.buffer();
-        self.headers().iter().map(move |h| (h.name.as_slice(buf), h.value.as_slice(buf)))
-    }
-    #[doc = "Iterates over decoded `(name, value, never_indexed)` tuples."]
-    #[inline]
-    pub fn iter_with_flags(&self) -> impl Iterator<Item = (&[u8], &[u8], bool)> {
-        let buf = self.buffer();
-        self.headers().iter().enumerate().map(move |(i, h)| (h.name.as_slice(buf), h.value.as_slice(buf), self.is_never_indexed(i)))
-    }
-    #[doc = "Appends a `(name, value)` header pair directly into the scratch buffer."]
-    #[inline]
-    pub fn push(&mut self, name: &[u8], value: &[u8]) {
-        self.push_with_flags(name, value, false, false, false);
+    def_methods! {
+        fn has_any_never_indexed(&self) -> bool => { self.inline_ni_mask != 0 || self.block.as_deref().is_some_and(|b| (0..b.len()).any(|i| b.is_never_indexed(i))) }
+        @raw #[inline(always)] pub(crate) fn mark_conn_request_ok(&mut self) => { if self.fast_static_wire_len != 0 && self.fast.is_some() { self.conn_req_ok = true; } }
+        "Returns `true` if the decoded header at `index` had the never-indexed flag set." => pub fn is_never_indexed(&self, index: usize) -> bool => { if self.static_len != 0 { false } else if index < 64 && (self.inline_ni_mask & (1u64 << index)) != 0 { true } else { self.block.as_deref().is_some_and(|b| b.is_never_indexed(index)) } }
+        "Returns `(name, value)` byte slices for header `index`." => pub fn get(&self, index: usize) -> Option<(&[u8], &[u8])> => { let (h, buf) = (self.headers().get(index)?, self.buffer()); Some((h.name.as_slice(buf), h.value.as_slice(buf))) }
+        "Iterates over decoded `(name, value)` byte slices." => pub fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> => { let buf = self.buffer(); self.headers().iter().map(move |h| (h.name.as_slice(buf), h.value.as_slice(buf))) }
+        "Iterates over decoded `(name, value, never_indexed)` tuples." => pub fn iter_with_flags(&self) -> impl Iterator<Item = (&[u8], &[u8], bool)> => { let buf = self.buffer(); self.headers().iter().enumerate().map(move |(i, h)| (h.name.as_slice(buf), h.value.as_slice(buf), self.is_never_indexed(i))) }
+        "Appends a `(name, value)` header pair directly into the scratch buffer." => pub fn push(&mut self, name: &[u8], value: &[u8]) => { self.push_with_flags(name, value, false, false, false); }
     }
     #[doc = "Appends a `(name, value)` pair with explicit static and never-indexed provenance flags."]
     #[inline]
@@ -821,15 +637,9 @@ impl QpackScratch {
         map._populate_from_decoded_spans(self.buffer(), self.headers(), prov.valid_name & prov.valid_value, |idx| self.is_never_indexed(idx))?;
         Ok(())
     }
-    #[doc = "Converts all non-pseudo regular headers in this scratch buffer into a new [`marbhttp_header_secure::HeaderMap`]."]
-    pub fn to_header_map(&self) -> Result<marbhttp_header_secure::HeaderMap, H3Error> {
-        self.to_header_map_with_seed(crate::default_hash_seed())
-    }
-    #[doc = "Converts all non-pseudo regular headers in this scratch buffer into a new [`marbhttp_header_secure::HeaderMap`] seeded with `seed`."]
-    pub fn to_header_map_with_seed(&self, seed: u64) -> Result<marbhttp_header_secure::HeaderMap, H3Error> {
-        let mut map = marbhttp_header_secure::HeaderMap::with_seed(seed);
-        self.populate_header_map(&mut map)?;
-        Ok(map)
+    def_methods! {
+        @raw "Converts all non-pseudo regular headers in this scratch buffer into a new [`marbhttp_header_secure::HeaderMap`]." => pub fn to_header_map(&self) -> Result<marbhttp_header_secure::HeaderMap, H3Error> => { self.to_header_map_with_seed(crate::default_hash_seed()) }
+        @raw "Converts all non-pseudo regular headers in this scratch buffer into a new [`marbhttp_header_secure::HeaderMap`] seeded with `seed`." => pub fn to_header_map_with_seed(&self, seed: u64) -> Result<marbhttp_header_secure::HeaderMap, H3Error> => { let mut map = marbhttp_header_secure::HeaderMap::with_seed(seed); self.populate_header_map(&mut map)?; Ok(map) }
     }
 }
 #[doc = "Decodes an RFC 7541 §5.1 / RFC 9204 §4.1.1 prefix integer (`prefix_bits` in `1..=8`)."]
@@ -846,14 +656,9 @@ pub fn decode_prefixed_int(buf: &[u8], prefix_bits: u8) -> Result<(u64, usize), 
 pub fn encode_prefixed_int_into<S: ByteSink + ?Sized>(value: u64, prefix_bits: u8, first_byte_prefix: u8, out: &mut S) -> Result<(), H3Error> {
     prefixed_int::encode_into(value, prefix_bits, first_byte_prefix, out).map_err(H3Error::from)
 }
-#[doc = "Encodes `value` using an RFC 7541 §5.1 / RFC 9204 §4.1.1 prefix integer with `first_byte_prefix`."]
-#[inline(always)]
-pub fn encode_prefixed_int(value: u64, prefix_bits: u8, first_byte_prefix: u8, out: &mut Vec<u8>) {
-    prefixed_int::encode(value, prefix_bits, first_byte_prefix, out);
-}
-#[inline]
-fn decode_string_prefixed(buf: &[u8], prefix_bits: u8, h_bit_mask: u8, out: &mut Vec<u8>, max_out_len: usize) -> Result<usize, H3Error> {
-    shared_decode_string(buf, prefix_bits, h_bit_mask, out, max_out_len).map_err(|e| map_str_err(e, H3Error::Incomplete))
+def_methods! {
+    @raw #[inline(always)] "Encodes `value` using an RFC 7541 §5.1 / RFC 9204 §4.1.1 prefix integer with `first_byte_prefix`." => pub fn encode_prefixed_int(value: u64, prefix_bits: u8, first_byte_prefix: u8, out: &mut Vec<u8>) => { prefixed_int::encode(value, prefix_bits, first_byte_prefix, out); }
+    fn decode_string_prefixed(buf: &[u8], prefix_bits: u8, h_bit_mask: u8, out: &mut Vec<u8>, max_out_len: usize) -> Result<usize, H3Error> => { shared_decode_string(buf, prefix_bits, h_bit_mask, out, max_out_len).map_err(|e| map_str_err(e, H3Error::Incomplete)) }
 }
 const DYN_INDEX_MIN_SETS: usize = 8;
 const DYN_INDEX_INIT_MAX_SETS: usize = 128;
@@ -866,43 +671,17 @@ struct DynIndexPair {
     mask: usize,
 }
 impl DynIndexPair {
-    #[cold]
-    #[inline(never)]
-    fn alloc_sets(sets: usize) -> Box<Self> {
-        let sets = sets.next_power_of_two().clamp(DYN_INDEX_MIN_SETS, DYN_INDEX_ABS_MAX_SETS);
-        Box::new(Self { buckets: alloc::vec![[0u64; 4]; sets * 2].into_boxed_slice(), sets, mask: sets - 1 })
-    }
-    #[inline(always)]
-    fn clear(&mut self) {
-        self.buckets.fill([0u64; 4]);
-    }
-    #[inline(always)]
-    fn insert_pair(&mut self, exact_hash: u64, name_hash: u64, tag: u64) {
-        for idx in [(exact_hash as usize) & self.mask, self.sets + ((name_hash as usize) & self.mask)] {
-            let slot = &mut self.buckets[idx];
-            if slot[0] != tag {
-                *slot = [tag, slot[0], slot[1], slot[2]];
-            }
-        }
-    }
-    #[inline(always)]
-    fn get_exact(&self, hash: u64) -> [u64; 4] {
-        self.buckets[(hash as usize) & self.mask]
-    }
-    #[inline(always)]
-    fn get_name(&self, hash: u64) -> [u64; 4] {
-        self.buckets[self.sets + ((hash as usize) & self.mask)]
+    def_methods! {
+        @raw #[cold] #[inline(never)] fn alloc_sets(sets: usize) -> Box<Self> => { let sets = sets.next_power_of_two().clamp(DYN_INDEX_MIN_SETS, DYN_INDEX_ABS_MAX_SETS); Box::new(Self { buckets: alloc::vec![[0u64; 4]; sets * 2].into_boxed_slice(), sets, mask: sets - 1 }) }
+        @raw #[inline(always)] fn clear(&mut self) => { self.buckets.fill([0u64; 4]); }
+        @raw #[inline(always)] fn insert_pair(&mut self, exact_hash: u64, name_hash: u64, tag: u64) => { for idx in [(exact_hash as usize) & self.mask, self.sets + ((name_hash as usize) & self.mask)] { let slot = &mut self.buckets[idx]; if slot[0] != tag { *slot = [tag, slot[0], slot[1], slot[2]]; } } }
+        @raw #[inline(always)] fn get_exact(&self, hash: u64) -> [u64; 4] => { self.buckets[(hash as usize) & self.mask] }
+        @raw #[inline(always)] fn get_name(&self, hash: u64) -> [u64; 4] => { self.buckets[self.sets + ((hash as usize) & self.mask)] }
     }
 }
-#[inline(always)]
-pub(crate) fn seeded_hash_pair_and_name(seed: u64, name: &[u8], value: &[u8]) -> (u64, u64) {
-    let hn = hash_bytes_wy::<false>(name, seed);
-    let hp = hash_bytes_wy::<false>(value, hn.rotate_left(17) ^ seed.wrapping_mul(0x94d0_49bb_1331_11eb));
-    (hp, hn)
-}
-#[inline(always)]
-pub(crate) fn seeded_hash_pair(seed: u64, name: &[u8], value: &[u8]) -> u64 {
-    seeded_hash_pair_and_name(seed, name, value).0
+def_methods! {
+    @raw #[inline(always)] pub(crate) fn seeded_hash_pair_and_name(seed: u64, name: &[u8], value: &[u8]) -> (u64, u64) => { let hn = hash_bytes_wy::<false>(name, seed); let hp = hash_bytes_wy::<false>(value, hn.rotate_left(17) ^ seed.wrapping_mul(0x94d0_49bb_1331_11eb)); (hp, hn) }
+    @raw #[inline(always)] pub(crate) fn seeded_hash_pair(seed: u64, name: &[u8], value: &[u8]) -> u64 => { seeded_hash_pair_and_name(seed, name, value).0 }
 }
 #[doc = "Flat-arena RFC 9204 §3.2 QPACK FIFO dynamic table backed by [`DynamicArena`] and O(1) 4-way set-associative index tables."]
 #[derive(Clone, Debug)]
@@ -930,30 +709,12 @@ impl QpackDynamicTable {
         "Returns the number of currently resident entries." len -> usize = |s| s.arena.len();
         "Returns `true` if the dynamic table has no entries." is_empty -> bool = |s| s.arena.is_empty();
     }
-    #[doc = "Retrieves an entry by absolute index (`dropped_count <= abs_idx < insert_count`)."]
-    #[inline]
-    pub fn get_absolute(&self, abs_idx: u64) -> Option<(&[u8], &[u8])> {
-        self.arena.get_absolute(abs_idx)
-    }
-    #[doc = "Retrieves an entry by encoder-stream relative index (`abs = insert_count - rel - 1`)."]
-    #[inline]
-    pub fn get_encoder_relative(&self, rel_idx: u64) -> Option<(&[u8], &[u8])> {
-        self.get_absolute(self.insert_count().checked_sub(rel_idx.checked_add(1)?)?)
-    }
-    #[doc = "Retrieves an entry by field-section relative index (`abs = base - rel - 1`)."]
-    #[inline]
-    pub fn get_relative(&self, base: u64, rel_idx: u64) -> Option<(&[u8], &[u8])> {
-        self.get_absolute(base.checked_sub(rel_idx.checked_add(1)?)?)
-    }
-    #[doc = "Retrieves an entry by field-section post-base index (`abs = base + post_idx`, `< ric`)."]
-    #[inline]
-    pub fn get_post_base(&self, base: u64, post_idx: u64, required_insert_count: u64) -> Option<(&[u8], &[u8])> {
-        base.checked_add(post_idx).filter(|&a| a < required_insert_count).and_then(|a| self.get_absolute(a))
-    }
-    #[doc = "Creates a new [`QpackDynamicTable`] with `max_capacity` (zero heap allocations until first insert)."]
-    #[inline]
-    pub const fn new(max_capacity: usize) -> Self {
-        Self { arena: DynamicArena::new(max_capacity), indices: None, max_capacity, total_refs: 0, hash_seed: 0, sig: DYN_SIG_SEED }
+    def_methods! {
+        "Retrieves an entry by absolute index (`dropped_count <= abs_idx < insert_count`)." => pub fn get_absolute(&self, abs_idx: u64) -> Option<(&[u8], &[u8])> => { self.arena.get_absolute(abs_idx) }
+        "Retrieves an entry by encoder-stream relative index (`abs = insert_count - rel - 1`)." => pub fn get_encoder_relative(&self, rel_idx: u64) -> Option<(&[u8], &[u8])> => { self.get_absolute(self.insert_count().checked_sub(rel_idx.checked_add(1)?)?) }
+        "Retrieves an entry by field-section relative index (`abs = base - rel - 1`)." => pub fn get_relative(&self, base: u64, rel_idx: u64) -> Option<(&[u8], &[u8])> => { self.get_absolute(base.checked_sub(rel_idx.checked_add(1)?)?) }
+        "Retrieves an entry by field-section post-base index (`abs = base + post_idx`, `< ric`)." => pub fn get_post_base(&self, base: u64, post_idx: u64, required_insert_count: u64) -> Option<(&[u8], &[u8])> => { base.checked_add(post_idx).filter(|&a| a < required_insert_count).and_then(|a| self.get_absolute(a)) }
+        "Creates a new [`QpackDynamicTable`] with `max_capacity` (zero heap allocations until first insert)." => pub const fn new(max_capacity: usize) -> Self => { Self { arena: DynamicArena::new(max_capacity), indices: None, max_capacity, total_refs: 0, hash_seed: 0, sig: DYN_SIG_SEED } }
     }
     #[doc = "Creates a new [`QpackDynamicTable`] with `max_capacity` and an explicit hash `seed` for HashDoS resistance."]
     #[inline]
@@ -961,26 +722,11 @@ impl QpackDynamicTable {
         let mixed = marbhttp_header_secure::_swar::splitmix64(seed) | 1;
         Self { arena: DynamicArena::new(max_capacity), indices: None, max_capacity, total_refs: 0, hash_seed: mixed, sig: DYN_SIG_SEED ^ (mixed as u128) }
     }
-    #[inline(always)]
-    pub(crate) const fn hash_seed(&self) -> u64 {
-        self.hash_seed
-    }
-    #[inline]
-    fn new_decoder(max_capacity: usize, seed: u64) -> Self {
-        let mut s = Self::with_seed(max_capacity, seed);
-        s.arena.set_capacity(0);
-        s.mix_sig(0, max_capacity as u64);
-        s
-    }
-    #[inline(always)]
-    pub(crate) const fn sig(&self) -> u128 {
-        self.sig
-    }
-    #[inline(always)]
-    fn mix_sig(&mut self, abs: u64, h: u64) {
-        let lo = (self.sig as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ h ^ abs;
-        let hi = ((self.sig >> 64) as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ h.rotate_left(31) ^ abs.wrapping_mul(0x94d0_49bb_1331_11eb);
-        self.sig = (lo as u128) | ((hi as u128) << 64);
+    def_methods! {
+        @raw #[inline(always)] pub(crate) const fn hash_seed(&self) -> u64 => { self.hash_seed }
+        fn new_decoder(max_capacity: usize, seed: u64) -> Self => { let mut s = Self::with_seed(max_capacity, seed); s.arena.set_capacity(0); s.mix_sig(0, max_capacity as u64); s }
+        @raw #[inline(always)] pub(crate) const fn sig(&self) -> u128 => { self.sig }
+        @raw #[inline(always)] fn mix_sig(&mut self, abs: u64, h: u64) => { let lo = (self.sig as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ h ^ abs; let hi = ((self.sig >> 64) as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ h.rotate_left(31) ^ abs.wrapping_mul(0x94d0_49bb_1331_11eb); self.sig = (lo as u128) | ((hi as u128) << 64); }
     }
     #[inline(always)]
     fn matches_exact(&self, abs_idx: u64, name: &[u8], value: &[u8]) -> bool {
@@ -989,18 +735,9 @@ impl QpackDynamicTable {
             (e.name_len as usize) == name.len() && (e.val_len as usize) == value.len() && eq_bytes_fast(&buf[s..s + name.len()], name) && eq_bytes_fast(&buf[s + name.len()..s + name.len() + value.len()], value)
         })
     }
-    #[inline(always)]
-    fn matches_name(&self, abs_idx: u64, name: &[u8]) -> bool {
-        self.arena.get_absolute_meta(abs_idx).is_some_and(|e| (e.name_len as usize) == name.len() && eq_bytes_fast(&self.arena.buffer()[e.off as usize..e.off as usize + name.len()], name))
-    }
-    #[inline(always)]
-    fn get_padded_abs(&self, abs: u64, ric: u64) -> Option<(&[u8], usize, usize, usize, u32)> {
-        if abs >= ric {
-            return None;
-        }
-        let e = self.arena.get_absolute_meta(abs)?;
-        let (s, nl, vl) = (e.off as usize, e.name_len as usize, e.val_len as usize);
-        Some((self.arena.padded_buffer(), s, nl + vl, nl, e.meta))
+    def_methods! {
+        @raw #[inline(always)] fn matches_name(&self, abs_idx: u64, name: &[u8]) -> bool => { self.arena.get_absolute_meta(abs_idx).is_some_and(|e| (e.name_len as usize) == name.len() && eq_bytes_fast(&self.arena.buffer()[e.off as usize..e.off as usize + name.len()], name)) }
+        @raw #[inline(always)] fn get_padded_abs(&self, abs: u64, ric: u64) -> Option<(&[u8], usize, usize, usize, u32)> => { if abs >= ric { return None; } let e = self.arena.get_absolute_meta(abs)?; let (s, nl, vl) = (e.off as usize, e.name_len as usize, e.val_len as usize); Some((self.arena.padded_buffer(), s, nl + vl, nl, e.meta)) }
     }
     #[inline(always)]
     pub(crate) fn adjust_ref(&mut self, abs_idx: u64, add: bool) {
@@ -1015,16 +752,7 @@ impl QpackDynamicTable {
             }
         }
     }
-    #[inline]
-    pub(crate) fn try_set_max_capacity(&mut self, max_capacity: usize) -> bool {
-        let prev = self.max_capacity;
-        self.max_capacity = max_capacity;
-        if self.set_capacity(max_capacity).is_err() {
-            self.max_capacity = prev;
-            return false;
-        }
-        true
-    }
+    def_methods! { pub(crate) fn try_set_max_capacity(&mut self, max_capacity: usize) -> bool => { let prev = self.max_capacity; self.max_capacity = max_capacity; if self.set_capacity(max_capacity).is_err() { self.max_capacity = prev; return false; } true } }
     #[doc = "Updates the active table capacity, evicting oldest entries as needed (RFC 9204 §3.2.2 forbids evicting referenced entries)."]
     pub fn set_capacity(&mut self, new_capacity: usize) -> Result<(), H3Error> {
         bail_if!(new_capacity > self.max_capacity, H3Error::QpackTableCapacityExceeded);
@@ -1044,27 +772,10 @@ impl QpackDynamicTable {
         }
         Ok(())
     }
-    #[cold]
-    #[inline(never)]
-    fn init_default_seed_cold(&mut self) {
-        let seed = marbhttp_header_secure::_swar::splitmix64(crate::default_hash_seed()) | 1;
-        self.hash_seed = seed;
-        self.sig ^= seed as u128;
-    }
-    #[inline(always)]
-    fn ensure_seed(&mut self) -> u64 {
-        if self.hash_seed == 0 {
-            self.init_default_seed_cold();
-        }
-        self.hash_seed
-    }
-    #[inline(always)]
-    fn effective_seed(&self) -> u64 {
-        if self.hash_seed != 0 {
-            self.hash_seed
-        } else {
-            marbhttp_header_secure::_swar::splitmix64(crate::default_hash_seed()) | 1
-        }
+    def_methods! {
+        @raw #[cold] #[inline(never)] fn init_default_seed_cold(&mut self) => { let seed = marbhttp_header_secure::_swar::splitmix64(crate::default_hash_seed()) | 1; self.hash_seed = seed; self.sig ^= seed as u128; }
+        @raw #[inline(always)] fn ensure_seed(&mut self) -> u64 => { if self.hash_seed == 0 { self.init_default_seed_cold(); } self.hash_seed }
+        @raw #[inline(always)] fn effective_seed(&self) -> u64 => { if self.hash_seed != 0 { self.hash_seed } else { marbhttp_header_secure::_swar::splitmix64(crate::default_hash_seed()) | 1 } }
     }
     #[cold]
     #[inline(never)]
@@ -1106,16 +817,7 @@ impl QpackDynamicTable {
         self.index_hashed::<INDEXED>(abs, pair_hash, name_hash);
         Ok(abs)
     }
-    #[inline]
-    fn val_meta(is_path: bool, value: &[u8]) -> u32 {
-        if is_path && is_valid_strict_pchar(value) {
-            SAFE_VAL_BIT | SAFE_PCHAR_BIT
-        } else if is_valid_strict_header_value(value) {
-            SAFE_VAL_BIT
-        } else {
-            0
-        }
-    }
+    def_methods! { fn val_meta(is_path: bool, value: &[u8]) -> u32 => { if is_path && is_valid_strict_pchar(value) { SAFE_VAL_BIT | SAFE_PCHAR_BIT } else if is_valid_strict_header_value(value) { SAFE_VAL_BIT } else { 0 } } }
     #[inline]
     fn dyn_kind_meta(name: &[u8], value: &[u8], prov_meta: u32) -> u32 {
         let extra = if name.first() == Some(&b':') {
@@ -1150,14 +852,9 @@ impl QpackDynamicTable {
         let meta = Self::dyn_kind_meta(name, value, name_bits | Self::val_meta(name == b":path", value));
         self.insert_with_meta::<INDEXED>(name, value, meta, ph, nh)
     }
-    #[doc = "Inserts `(name, value)` into the dynamic table, returning its absolute index."]
-    pub fn insert(&mut self, name: &[u8], value: &[u8]) -> Result<u64, H3Error> {
-        self.insert_validated::<true>(name, value)
-    }
-    #[inline]
-    pub(crate) fn insert_unvalidated_hashed_pair(&mut self, name: &[u8], value: &[u8], pair_hash: u64, name_hash: u64) -> Result<u64, H3Error> {
-        let _ = self.ensure_seed();
-        self.insert_with_meta::<true>(name, value, 0, pair_hash, name_hash)
+    def_methods! {
+        @raw "Inserts `(name, value)` into the dynamic table, returning its absolute index." => pub fn insert(&mut self, name: &[u8], value: &[u8]) -> Result<u64, H3Error> => { self.insert_validated::<true>(name, value) }
+        pub(crate) fn insert_unvalidated_hashed_pair(&mut self, name: &[u8], value: &[u8], pair_hash: u64, name_hash: u64) -> Result<u64, H3Error> => { let _ = self.ensure_seed(); self.insert_with_meta::<true>(name, value, 0, pair_hash, name_hash) }
     }
     pub(crate) fn insert_from_self_inner<const INDEXED: bool>(&mut self, rel_idx: u64, override_val: Option<&[u8]>) -> Result<u64, H3Error> {
         let src_abs = self.insert_count().checked_sub(rel_idx.checked_add(1).ok_or(H3Error::QpackEncoderStreamError)?).ok_or(H3Error::QpackEncoderStreamError)?;
@@ -1217,11 +914,7 @@ impl QpackDynamicTable {
         (*sim_size, *sim_dropped) = (rem + entry_size, drop);
         true
     }
-    #[inline]
-    pub(crate) fn would_evict(&self, entry_size: usize, min_abs: u64) -> bool {
-        let (mut s, mut d) = (self.size(), self.dropped_count());
-        !self.sim_evict(entry_size, &mut s, &mut d, min_abs)
-    }
+    def_methods! { pub(crate) fn would_evict(&self, entry_size: usize, min_abs: u64) -> bool => { let (mut s, mut d) = (self.size(), self.dropped_count()); !self.sim_evict(entry_size, &mut s, &mut d, min_abs) } }
     #[inline]
     pub(crate) fn plan_warm_headers(&self, headers: &[(&[u8], &[u8])], plans: &mut [u64], max_abs: u64, drain_before: u64, sens_mask: u128, hdr_sens_mask: u32) -> (usize, u64, u64) {
         let Some(indices) = self.indices.as_ref() else {
@@ -1295,23 +988,11 @@ impl QpackDynamicTable {
         }
         self.find_in_slot(get(indices, hash), dropped, max_abs_exclusive, matches)
     }
-    #[inline(always)]
-    pub(crate) fn find_exact_fast_hashed(&self, pair_hash: u64, name: &[u8], value: &[u8], max_abs_exclusive: u64) -> Option<u64> {
-        self.find_bucket_abs(pair_hash, max_abs_exclusive, DynIndexPair::get_exact, |s, abs| s.matches_exact(abs, name, value))
-    }
-    #[inline(never)]
-    pub(crate) fn find_name_fast_hashed(&self, name_hash: u64, name: &[u8], max_abs_exclusive: u64) -> Option<u64> {
-        self.find_bucket_abs(name_hash, max_abs_exclusive, DynIndexPair::get_name, |s, abs| s.matches_name(abs, name))
-    }
-    #[inline(always)]
-    pub(crate) fn find_name_fast(&self, name: &[u8], max_abs_exclusive: u64) -> Option<u64> {
-        self.indices.as_ref()?;
-        self.find_name_fast_hashed(hash_bytes_wy::<false>(name, self.effective_seed()), name, max_abs_exclusive)
-    }
-    #[inline(always)]
-    pub(crate) fn is_draining(&self, abs: u64) -> bool {
-        let len = self.len() as u64;
-        len >= 4 && self.size().saturating_mul(4) >= self.capacity().saturating_mul(3) && abs.saturating_sub(self.dropped_count()) < (len >> 2)
+    def_methods! {
+        @raw #[inline(always)] pub(crate) fn find_exact_fast_hashed(&self, pair_hash: u64, name: &[u8], value: &[u8], max_abs_exclusive: u64) -> Option<u64> => { self.find_bucket_abs(pair_hash, max_abs_exclusive, DynIndexPair::get_exact, |s, abs| s.matches_exact(abs, name, value)) }
+        @raw #[inline(never)] pub(crate) fn find_name_fast_hashed(&self, name_hash: u64, name: &[u8], max_abs_exclusive: u64) -> Option<u64> => { self.find_bucket_abs(name_hash, max_abs_exclusive, DynIndexPair::get_name, |s, abs| s.matches_name(abs, name)) }
+        @raw #[inline(always)] pub(crate) fn find_name_fast(&self, name: &[u8], max_abs_exclusive: u64) -> Option<u64> => { self.indices.as_ref()?; self.find_name_fast_hashed(hash_bytes_wy::<false>(name, self.effective_seed()), name, max_abs_exclusive) }
+        @raw #[inline(always)] pub(crate) fn is_draining(&self, abs: u64) -> bool => { let len = self.len() as u64; len >= 4 && self.size().saturating_mul(4) >= self.capacity().saturating_mul(3) && abs.saturating_sub(self.dropped_count()) < (len >> 2) }
     }
     #[cold]
     #[inline(never)]
@@ -1360,50 +1041,32 @@ impl QpackDynamicTable {
     }
 }
 
-/// RFC 9204 §4.3 QPACK encoder stream instructions.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum QpackEncoderInstruction {
-    #[doc = "`001xxxxx`: Set Dynamic Table Capacity."]
-    SetDynamicTableCapacity(u64),
-    #[doc = "`1Txxxxxx`: Insert With Name Reference (static if `is_static`, else dynamic relative)."]
-    InsertWithNameRef {
-        #[doc = "Whether `name_index` references the static table."]
-        is_static: bool,
-        #[doc = "Static or encoder-relative dynamic index."]
-        name_index: u64,
-        #[doc = "Header value bytes."]
-        value: Vec<u8>,
-    },
-    #[doc = "`01Hxxxxx`: Insert With Literal Name."]
-    InsertWithLiteralName {
-        #[doc = "Header name bytes."]
-        name: Vec<u8>,
-        #[doc = "Header value bytes."]
-        value: Vec<u8>,
-    },
-    #[doc = "`000xxxxx`: Duplicate existing dynamic table entry at encoder-relative index."]
-    Duplicate(u64),
+def_enum! {
+    /// RFC 9204 §4.3 QPACK encoder stream instructions.
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    pub enum QpackEncoderInstruction {
+        "`001xxxxx`: Set Dynamic Table Capacity." => SetDynamicTableCapacity(u64),
+        "`1Txxxxxx`: Insert With Name Reference (static if `is_static`, else dynamic relative)." => InsertWithNameRef { "Whether `name_index` references the static table." => is_static: bool, "Static or encoder-relative dynamic index." => name_index: u64, "Header value bytes." => value: Vec<u8> },
+        "`01Hxxxxx`: Insert With Literal Name." => InsertWithLiteralName { "Header name bytes." => name: Vec<u8>, "Header value bytes." => value: Vec<u8> },
+        "`000xxxxx`: Duplicate existing dynamic table entry at encoder-relative index." => Duplicate(u64),
+    }
 }
-/// RFC 9204 §4.4 QPACK decoder stream instructions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum QpackDecoderInstruction {
-    #[doc = "`1xxxxxxx`: Section Acknowledgment for `stream_id`."]
-    SectionAck(u64),
-    #[doc = "`01xxxxxx`: Stream Cancellation for `stream_id`."]
-    StreamCancellation(u64),
-    #[doc = "`00xxxxxx`: Insert Count Increment (`increment > 0`)."]
-    InsertCountIncrement(u64),
+def_enum! {
+    /// RFC 9204 §4.4 QPACK decoder stream instructions.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum QpackDecoderInstruction {
+        "`1xxxxxxx`: Section Acknowledgment for `stream_id`." => SectionAck(u64),
+        "`01xxxxxx`: Stream Cancellation for `stream_id`." => StreamCancellation(u64),
+        "`00xxxxxx`: Insert Count Increment (`increment > 0`)." => InsertCountIncrement(u64),
+    }
 }
-/// Result of stream-aware QPACK decoding when RFC 9204 blocked-stream buffering is enabled.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum QpackDecodeStatus {
-    #[doc = "Field section was decoded immediately with the given `Required Insert Count`."]
-    Decoded(u64),
-    #[doc = "Field section requires dynamic table entries not yet received and was buffered."]
-    Blocked {
-        #[doc = "`Required Insert Count` needed before this stream can unblock."]
-        required_insert_count: u64,
-    },
+def_enum! {
+    /// Result of stream-aware QPACK decoding when RFC 9204 blocked-stream buffering is enabled.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum QpackDecodeStatus {
+        "Field section was decoded immediately with the given `Required Insert Count`." => Decoded(u64),
+        "Field section requires dynamic table entries not yet received and was buffered." => Blocked { "`Required Insert Count` needed before this stream can unblock." => required_insert_count: u64 },
+    }
 }
 #[doc = "Encodes a [`QpackEncoderInstruction`] into any [`ByteSink`], returning bytes written."]
 pub fn encode_encoder_instruction_into<S: ByteSink + ?Sized>(inst: &QpackEncoderInstruction, use_huffman: bool, out: &mut S) -> Result<usize, H3Error> {
@@ -1420,11 +1083,7 @@ pub fn encode_encoder_instruction_into<S: ByteSink + ?Sized>(inst: &QpackEncoder
         QpackEncoderInstruction::Duplicate(rel_idx) => encode_prefixed_int_into(*rel_idx, 5, 0x00, out),
     })
 }
-#[doc = "Encodes a [`QpackEncoderInstruction`] into `out`."]
-#[inline]
-pub fn encode_encoder_instruction(inst: &QpackEncoderInstruction, use_huffman: bool, out: &mut Vec<u8>) {
-    let _ = encode_encoder_instruction_into(inst, use_huffman, out);
-}
+def_methods! { "Encodes a [`QpackEncoderInstruction`] into `out`." => pub fn encode_encoder_instruction(inst: &QpackEncoderInstruction, use_huffman: bool, out: &mut Vec<u8>) => { let _ = encode_encoder_instruction_into(inst, use_huffman, out); } }
 #[doc = "Decodes a single [`QpackEncoderInstruction`] from `buf`, enforcing `max_string_len`."]
 pub fn decode_encoder_instruction(buf: &[u8], max_string_len: usize) -> Result<(QpackEncoderInstruction, usize), H3Error> {
     let &first = buf.first().ok_or(H3Error::Incomplete)?;
@@ -1451,11 +1110,7 @@ pub fn encode_decoder_instruction_into<S: ByteSink + ?Sized>(inst: QpackDecoderI
         QpackDecoderInstruction::InsertCountIncrement(inc) => encode_prefixed_int_into(inc, 6, 0x00, out),
     })
 }
-#[doc = "Encodes a [`QpackDecoderInstruction`] into `out`."]
-#[inline]
-pub fn encode_decoder_instruction(inst: QpackDecoderInstruction, out: &mut Vec<u8>) {
-    let _ = encode_decoder_instruction_into(inst, out);
-}
+def_methods! { "Encodes a [`QpackDecoderInstruction`] into `out`." => pub fn encode_decoder_instruction(inst: QpackDecoderInstruction, out: &mut Vec<u8>) => { let _ = encode_decoder_instruction_into(inst, out); } }
 #[doc = "Decodes a single [`QpackDecoderInstruction`] from `buf`."]
 pub fn decode_decoder_instruction(buf: &[u8]) -> Result<(QpackDecoderInstruction, usize), H3Error> {
     let &first = buf.first().ok_or(H3Error::Incomplete)?;
@@ -1529,25 +1184,13 @@ struct RicTracker {
     max_ref: u64,
 }
 impl RicTracker {
-    #[inline(always)]
-    const fn new(ric: u64) -> Self {
-        Self { ric, max_ref: 0 }
-    }
-    #[inline(always)]
-    fn record(&mut self, abs: u64) {
-        self.max_ref = self.max_ref.max(abs + 1);
-    }
-    #[inline(always)]
-    fn verify(self) -> Result<u64, H3Error> {
-        bail_if!(self.max_ref != self.ric, H3Error::QpackDecompressionFailed);
-        Ok(self.ric)
+    def_methods! {
+        @raw #[inline(always)] const fn new(ric: u64) -> Self => { Self { ric, max_ref: 0 } }
+        @raw #[inline(always)] fn record(&mut self, abs: u64) => { self.max_ref = self.max_ref.max(abs + 1); }
+        @raw #[inline(always)] fn verify(self) -> Result<u64, H3Error> => { bail_if!(self.max_ref != self.ric, H3Error::QpackDecompressionFailed); Ok(self.ric) }
     }
 }
 
-const FIELD_SETS: usize = 64;
-const FIELD_WAYS: usize = 4;
-const FIELD_WIRE_MAX: usize = 48;
-const FIELD_DEC_MAX: usize = 64;
 const SEC_WIRE_MAX: usize = 512;
 const DEC_SEC_WIRE_MAX: usize = 2048;
 const HF_HOST: u16 = 1 << 6;
@@ -1555,7 +1198,6 @@ const HF_PATH_OK: u16 = 1 << 7;
 const HF_SAFE_REG_NAME: u16 = 1 << 8;
 const HF_CAPSULE: u16 = 1 << 9;
 const KIND_SHIFT: u32 = 10;
-const FL_HOT: u16 = 1 << 15;
 const _: () = {
     let b: [u16; 10] = [HF_VAL as u16, HF_NAME as u16, HF_PCHAR as u16, HUFF_FLAG_HAS_UNDERSCORE as u16, HUFF_FLAG_HAS_OWS as u16, HUFF_FLAG_LOWER_TCHAR as u16, HF_HOST, HF_PATH_OK, HF_SAFE_REG_NAME, HF_CAPSULE];
     let (mut m, mut i) = (0u16, 0);
@@ -1568,74 +1210,7 @@ const _: () = {
 };
 const FORBIDDEN_FIRST: u32 = (1 << (b'c' - b'a')) | (1 << (b'k' - b'a')) | (1 << (b'p' - b'a')) | (1 << (b't' - b'a')) | (1 << (b'u' - b'a'));
 type DecodedLit = (SpanHeader, usize, usize, u16, u8, bool);
-#[repr(C, align(64))]
-#[derive(Clone, Debug)]
-struct FieldSlot {
-    first8: u64,
-    last8: u64,
-    mid: [u64; 4],
-    flags: u16,
-    prov_flags: u8,
-    wire_len: u8,
-    name_len: u8,
-    val_len: u8,
-    dec_len: u8,
-    _pad: [u8; 9],
-    dec: [u8; 64],
-}
-#[derive(Clone, Debug)]
-struct FieldCache {
-    seed: u64,
-    tags: [u64; FIELD_SETS],
-    slots: [FieldSlot; FIELD_SETS * FIELD_WAYS],
-}
-impl FieldCache {
-    const EMPTY_SLOT: FieldSlot = FieldSlot { first8: 0, last8: 0, mid: [0; 4], flags: 0, prov_flags: 0, wire_len: 0, name_len: 0, val_len: 0, dec_len: 0, _pad: [0; 9], dec: [0; 64] };
-    #[inline(always)]
-    fn alloc_boxed(seed: u64) -> Box<Self> {
-        crate::alloc_boxed_cold(|| Self { seed, tags: [0; FIELD_SETS], slots: [Self::EMPTY_SLOT; FIELD_SETS * FIELD_WAYS] })
-    }
-}
-#[inline(always)]
-fn field_set_and_tag(seed: u64, f8: u64, l8: u64, wlen: usize) -> (usize, u16) {
-    let h = (f8 ^ l8.rotate_left(19) ^ seed ^ (wlen as u64)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    ((h >> (64 - FIELD_SETS.trailing_zeros())) as usize, ((h >> 16) as u16) | 1)
-}
-#[inline(always)]
-fn literal_wire_len_fast(cur: &[u8]) -> Option<usize> {
-    let b = *cur.first()?;
-    let vpos = if (b & 0xf0) == 0x50 {
-        if (b & 0x0f) < 0x0f {
-            1
-        } else {
-            2
-        }
-    } else if (b & 0xf0) == 0x20 {
-        let n0 = (b & 0x07) as usize;
-        if n0 < 7 {
-            1 + n0
-        } else if cur.len() > 1 && cur[1] < 0x80 {
-            9 + (cur[1] as usize)
-        } else {
-            return None;
-        }
-    } else {
-        return None;
-    };
-    let vb = *cur.get(vpos)?;
-    let vl = (vb & 0x7f) as usize;
-    if vl >= 0x7f {
-        return None;
-    }
-    let wlen = vpos + 1 + vl;
-    ((8..=FIELD_WIRE_MAX).contains(&wlen) && wlen <= cur.len()).then_some(wlen)
-}
-#[inline(always)]
-fn merge_prov16(prov: &mut u64, bits: u64, hdr_i: usize) {
-    if hdr_i < INLINE_PROV16_MAX_HDRS {
-        *prov |= bits << hdr_i;
-    }
-}
+def_methods! { @raw #[inline(always)] fn merge_prov16(prov: &mut u64, bits: u64, hdr_i: usize) => { if hdr_i < INLINE_PROV16_MAX_HDRS { *prov |= bits << hdr_i; } } }
 #[derive(Clone, Debug)]
 struct BlockedSection {
     required_insert_count: u64,
@@ -1746,28 +1321,18 @@ pub struct QpackDecoder {
     blocked_bytes: usize,
     acknowledged_insert_count: u64,
     cold: Option<Box<DecoderBlockedState>>,
-    field_cache: Option<Box<FieldCache>>,
     total_blocked_sections: u32,
     blocked_stream_count: u32,
     ready_count: u32,
 }
 impl Default for QpackDynamicTable {
-    #[inline]
-    fn default() -> Self {
-        Self::new(DEFAULT_QPACK_TABLE_CAPACITY)
-    }
+    def_methods! { fn default() -> Self => { Self::new(DEFAULT_QPACK_TABLE_CAPACITY) } }
 }
 impl Default for QpackDecoder {
-    #[inline]
-    fn default() -> Self {
-        Self::new(DEFAULT_QPACK_TABLE_CAPACITY, 0)
-    }
+    def_methods! { fn default() -> Self => { Self::new(DEFAULT_QPACK_TABLE_CAPACITY, 0) } }
 }
 impl Default for QpackEncoder {
-    #[inline]
-    fn default() -> Self {
-        Self::new(DEFAULT_QPACK_TABLE_CAPACITY, true)
-    }
+    def_methods! { fn default() -> Self => { Self::new(DEFAULT_QPACK_TABLE_CAPACITY, true) } }
 }
 
 impl QpackDecoder {
@@ -1780,14 +1345,9 @@ impl QpackDecoder {
         "Returns `true` if at least one buffered blocked header block can now be decoded." has_unblocked -> bool = |s| s.ready_count > 0;
         "Returns the highest dynamic table `Insert Count` acknowledged to the peer so far." acknowledged_insert_count -> u64 = |s| s.acknowledged_insert_count;
     }
-    #[doc = "Returns `true` if `stream_id` currently has a buffered blocked field section."]
-    #[inline]
-    pub fn is_stream_blocked(&self, stream_id: u64) -> bool {
-        self.blocked_stream_count != 0 && self.cold.as_deref().is_some_and(|c| c.blocked_by_stream.contains_key(stream_id))
-    }
-    #[doc = "Creates a new [`QpackDecoder`] with `max_table_capacity` (initial active capacity `0`) and `max_blocked_streams`."]
-    pub fn new(max_table_capacity: usize, max_blocked_streams: u64) -> Self {
-        Self::with_seed(max_table_capacity, max_blocked_streams, crate::default_hash_seed())
+    def_methods! {
+        "Returns `true` if `stream_id` currently has a buffered blocked field section." => pub fn is_stream_blocked(&self, stream_id: u64) -> bool => { self.blocked_stream_count != 0 && self.cold.as_deref().is_some_and(|c| c.blocked_by_stream.contains_key(stream_id)) }
+        @raw "Creates a new [`QpackDecoder`] with `max_table_capacity` (initial active capacity `0`) and `max_blocked_streams`." => pub fn new(max_table_capacity: usize, max_blocked_streams: u64) -> Self => { Self::with_seed(max_table_capacity, max_blocked_streams, crate::default_hash_seed()) }
     }
     #[doc = "Creates a new [`QpackDecoder`] with an explicit hash `seed` for HashDoS resistance."]
     pub fn with_seed(max_table_capacity: usize, max_blocked_streams: u64, seed: u64) -> Self {
@@ -1802,15 +1362,9 @@ impl QpackDecoder {
             ready_count: 0,
             acknowledged_insert_count: 0,
             cold: None,
-            field_cache: None,
         }
     }
-    #[doc = "Overrides the maximum total buffered bytes permitted across all QPACK-blocked streams."]
-    #[inline]
-    pub const fn with_max_blocked_bytes(mut self, max_blocked_bytes: usize) -> Self {
-        self.max_blocked_bytes = max_blocked_bytes;
-        self
-    }
+    def_methods! { "Overrides the maximum total buffered bytes permitted across all QPACK-blocked streams." => pub const fn with_max_blocked_bytes(mut self, max_blocked_bytes: usize) -> Self => { self.max_blocked_bytes = max_blocked_bytes; self } }
     #[inline(always)]
     fn cold_mut(&mut self) -> &mut DecoderBlockedState {
         let seed = self.dynamic.hash_seed();
@@ -1824,12 +1378,7 @@ impl QpackDecoder {
             })
         })
     }
-    #[inline(always)]
-    pub(crate) fn note_section_acknowledged(&mut self, ric: u64) {
-        if ric > self.acknowledged_insert_count {
-            self.acknowledged_insert_count = ric;
-        }
-    }
+    def_methods! { @raw #[inline(always)] pub(crate) fn note_section_acknowledged(&mut self, ric: u64) => { if ric > self.acknowledged_insert_count { self.acknowledged_insert_count = ric; } } }
     #[doc = "Emits an RFC 9204 §4.4.3 `InsertCountIncrement` instruction into any [`ByteSink`] if unacknowledged inserts exist, returning the increment emitted."]
     #[inline]
     pub fn emit_insert_count_increment_into<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<u64, H3Error> {
@@ -1843,11 +1392,7 @@ impl QpackDecoder {
             Ok(0)
         }
     }
-    #[doc = "Emits an RFC 9204 §4.4.3 `InsertCountIncrement` instruction into `out` if unacknowledged inserts exist."]
-    #[inline]
-    pub fn emit_insert_count_increment(&mut self, out: &mut Vec<u8>) -> u64 {
-        self.emit_insert_count_increment_into(out).unwrap_or(0)
-    }
+    def_methods! { "Emits an RFC 9204 §4.4.3 `InsertCountIncrement` instruction into `out` if unacknowledged inserts exist." => pub fn emit_insert_count_increment(&mut self, out: &mut Vec<u8>) -> u64 => { self.emit_insert_count_increment_into(out).unwrap_or(0) } }
     #[doc = "Removes any buffered blocked header sections for `stream_id` in O(1), returning `true` if any existed."]
     #[inline]
     pub fn cancel_stream(&mut self, stream_id: u64) -> bool {
@@ -1864,10 +1409,7 @@ impl QpackDecoder {
         self.total_blocked_sections = self.total_blocked_sections.saturating_sub(st.sections.len() as u32);
         true
     }
-    #[inline(always)]
-    fn link_mut(m: &mut IntMap<BlockedStreamState>, k: u64) -> Option<&mut IntrusiveLink<u64>> {
-        m.get_mut(k).map(|s| &mut s.link)
-    }
+    def_methods! { @raw #[inline(always)] fn link_mut(m: &mut IntMap<BlockedStreamState>, k: u64) -> Option<&mut IntrusiveLink<u64>> => { m.get_mut(k).map(|s| &mut s.link) } }
     #[inline]
     fn unlink_waiter_in(cold: &mut DecoderBlockedState, ready_count: &mut u32, wait_ric: u64, link: IntrusiveLink<u64>) {
         if wait_ric == 0 {
@@ -1954,12 +1496,7 @@ impl QpackDecoder {
         };
         Some((sid, res.inspect_err(|_| scratch.abort_decode())))
     }
-    #[doc = "Pops and decodes the next unblocked buffered header section into `scratch` in O(1)."]
-    #[inline]
-    pub fn pop_unblocked(&mut self, scratch: &mut QpackScratch) -> Option<Result<(u64, u64), H3Error>> {
-        let (sid, res) = self.pop_unblocked_with_stream(scratch)?;
-        Some(res.map(|ric| (sid, ric)))
-    }
+    def_methods! { "Pops and decodes the next unblocked buffered header section into `scratch` in O(1)." => pub fn pop_unblocked(&mut self, scratch: &mut QpackScratch) -> Option<Result<(u64, u64), H3Error>> => { let (sid, res) = self.pop_unblocked_with_stream(scratch)?; Some(res.map(|ric| (sid, ric))) } }
     #[inline]
     fn decode_enc_str<'a>(buf: &'a [u8], prefix_bits: u8, h_bit: u8, max_str: usize, scratch: &'a mut Vec<u8>) -> Result<(&'a [u8], usize), H3Error> {
         let &first = buf.first().ok_or(H3Error::Incomplete)?;
@@ -2045,14 +1582,7 @@ impl QpackDecoder {
         }
         Ok(pos)
     }
-    #[inline(always)]
-    fn map_int_err(e: H3Error) -> H3Error {
-        if e == H3Error::Incomplete {
-            H3Error::QpackDecompressionFailed
-        } else {
-            e
-        }
-    }
+    def_methods! { @raw #[inline(always)] fn map_int_err(e: H3Error) -> H3Error => { if e == H3Error::Incomplete { H3Error::QpackDecompressionFailed } else { e } } }
     #[cold]
     #[inline(never)]
     fn buffer_blocked_section(&mut self, stream_id: u64, body: &[u8], full_len: usize, (ric, eff_ric, base): (u64, u64, u64), per_stream: usize, max_field_section_size: usize) -> Result<QpackDecodeStatus, H3Error> {
@@ -2155,10 +1685,7 @@ impl QpackDecoder {
         bail_if!(ric > ic, H3Error::QpackBlockedStreamLimit);
         Ok((ric, base, pos))
     }
-    #[inline(always)]
-    const fn meta_to_prov_flags(meta: u32) -> u8 {
-        (meta >> 28) as u8
-    }
+    def_methods! { @raw #[inline(always)] const fn meta_to_prov_flags(meta: u32) -> u8 => { (meta >> 28) as u8 } }
     #[cold]
     #[inline(never)]
     fn decode_post_base_or_dyn_literal(&self, cur: &[u8], base: u64, tracker: &mut RicTracker, scratch: &mut QpackScratch, section_size: &mut usize, max_size: usize) -> Result<usize, H3Error> {
@@ -2235,10 +1762,7 @@ impl QpackDecoder {
         }
         Ok(false)
     }
-    #[inline(always)]
-    pub(crate) fn decode_static_body_inline(&mut self, body: &[u8], scratch: &mut QpackScratch, max_field_section_size: usize) -> Result<u64, H3Error> {
-        self.decode_static_body_inner(body, scratch, max_field_section_size).inspect_err(|_| scratch.abort_decode())
-    }
+    def_methods! { @raw #[inline(always)] pub(crate) fn decode_static_body_inline(&mut self, body: &[u8], scratch: &mut QpackScratch, max_field_section_size: usize) -> Result<u64, H3Error> => { self.decode_static_body_inner(body, scratch, max_field_section_size).inspect_err(|_| scratch.abort_decode()) } }
     #[inline(always)]
     fn decode_static_body_inner(&mut self, body: &[u8], scratch: &mut QpackScratch, max_field_section_size: usize) -> Result<u64, H3Error> {
         if max_field_section_size >= FAST_STATIC_MIN_BUDGET && scratch.fast.as_deref().is_some_and(|f| f.pfx.matches_static_body(body)) {
@@ -2410,15 +1934,6 @@ impl QpackDecoder {
         (flags, pflags)
     }
     #[inline(always)]
-    fn wire_mid_eq(mid: &[u64; 4], raw: &[u8]) -> bool {
-        let n = raw.len();
-        let mut d = (read_u64_ne(&raw[8..]) ^ mid[0]) | (read_u64_ne(&raw[n - 16..]) ^ mid[1]);
-        if n > 32 {
-            d |= (read_u64_ne(&raw[16..]) ^ mid[2]) | (read_u64_ne(&raw[n - 24..]) ^ mid[3]);
-        }
-        d == 0
-    }
-    #[inline(always)]
     fn classify_raw_str_flags<const IS_NAME: bool>(raw: &[u8]) -> u8 {
         if IS_NAME {
             if is_valid_strict_header_name(raw) {
@@ -2462,17 +1977,7 @@ impl QpackDecoder {
         copy_short_padded(dst, buf_len, &STATIC_BLOB.0, off, total);
         Some((SpanHeader { name: Span { off: buf_len as u32, len: nl as u32 }, value: Span { off: (buf_len + nl) as u32, len: vl as u32 } }, total))
     }
-    #[inline(always)]
-    fn decode_static_idx_fast(cur: &[u8]) -> Option<(usize, usize)> {
-        let b = cur[0];
-        if (b & 0x3f) < 0x3f {
-            Some(((b & 0x3f) as usize, 1))
-        } else if cur.len() > 1 && cur[1] < 36 {
-            Some((63 + cur[1] as usize, 2))
-        } else {
-            None
-        }
-    }
+    def_methods! { @raw #[inline(always)] fn decode_static_idx_fast(cur: &[u8]) -> Option<(usize, usize)> => { let b = cur[0]; if (b & 0x3f) < 0x3f { Some(((b & 0x3f) as usize, 1)) } else if cur.len() > 1 && cur[1] < 36 { Some((63 + cur[1] as usize, 2)) } else { None } } }
     #[inline(always)]
     fn classify_lit_name(name: &[u8], nrf: u8) -> (u16, u8, bool) {
         let nlen = name.len();
@@ -2518,9 +2023,9 @@ impl QpackDecoder {
         }
     }
     #[inline(never)]
-    fn decode_literal_miss(cache: Option<&mut FieldCache>, cur: &[u8], dst: &mut [u8; FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_PAD], buf_len: usize) -> Result<Option<DecodedLit>, H3Error> {
+    fn decode_literal_inline(cur: &[u8], dst: &mut [u8; FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_PAD], buf_len: usize) -> Result<Option<DecodedLit>, H3Error> {
         let b = cur[0];
-        let (name_span, vpos, mut flags, kind, dec_start, is_cap_name, never_indexed) = if (b & 0xd0) == 0x50 {
+        let (name_span, vpos, flags, kind, dec_start, is_cap_name, never_indexed) = if (b & 0xd0) == 0x50 {
             let never_idx = (b & 0x20) != 0;
             let (idx, n1) = if (b & 0x0f) < 0x0f {
                 ((b & 0x0f) as usize, 1)
@@ -2566,76 +2071,8 @@ impl QpackDecoder {
         };
         let val_slice = &dst[dec_start..dec_start + vlen];
         let (flags_final, pflags) = Self::finalize_lit_val(val_slice, vrf, kind, flags, is_cap_name);
-        flags = flags_final;
-        let (flags_k, dtotal) = (flags | ((kind as u16) << KIND_SHIFT), (dec_start - buf_len) + vlen);
-        if !never_indexed
-            && let Some(c) = cache
-            && (8..=FIELD_WIRE_MAX).contains(&wlen)
-            && dtotal <= FIELD_DEC_MAX
-            && name_span.len <= 255
-            && vlen <= 255
-        {
-            let wire = &cur[..wlen];
-            let (f8, l8) = (read_u64_ne(wire), read_u64_ne(&wire[wlen - 8..]));
-            let (set_idx, tag) = field_set_and_tag(c.seed, f8, l8, wlen);
-            let sbase = set_idx * FIELD_WAYS;
-            let set = &mut c.slots[sbase..sbase + FIELD_WAYS];
-            let victim = set.iter().position(|s| s.wire_len == 0).or_else(|| set.iter().position(|s| (s.flags & FL_HOT) == 0)).unwrap_or_else(|| {
-                set.iter_mut().for_each(|s| s.flags &= !FL_HOT);
-                0
-            });
-            let s = &mut set[victim];
-            (s.first8, s.last8, s.prov_flags, s.flags, s.wire_len, s.name_len, s.val_len, s.dec_len) = (f8, l8, pflags, flags_k, wlen as u8, name_span.len as u8, vlen as u8, dtotal as u8);
-            if wlen > 16 {
-                (s.mid[0], s.mid[1]) = (read_u64_ne(&wire[8..]), read_u64_ne(&wire[wlen - 16..]));
-                if wlen > 32 {
-                    (s.mid[2], s.mid[3]) = (read_u64_ne(&wire[16..]), read_u64_ne(&wire[wlen - 24..]));
-                }
-            }
-            s.dec[..dtotal].copy_from_slice(&dst[buf_len..buf_len + dtotal]);
-            crate::swar_set_u16x4(&mut c.tags[set_idx], victim, tag);
-        }
+        let (flags_k, dtotal) = (flags_final | ((kind as u16) << KIND_SHIFT), (dec_start - buf_len) + vlen);
         Ok(Some((SpanHeader { name: name_span, value: Span { off: dec_start as u32, len: vlen as u32 } }, wlen, dtotal, flags_k, pflags, never_indexed)))
-    }
-    #[inline(always)]
-    fn probe_field_cache_len(c: &mut FieldCache, cur: &[u8], wlen: usize, dst: &mut [u8; FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_PAD], buf_len: usize) -> Option<DecodedLit> {
-        let (f8, l8) = (read_u64_ne(cur), read_u64_ne(&cur[wlen - 8..]));
-        let (set_idx, tag) = field_set_and_tag(c.seed, f8, l8, wlen);
-        let mut m = crate::swar_match_u16x4(c.tags[set_idx], tag);
-        if m != 0 {
-            let sbase = set_idx * FIELD_WAYS;
-            while m != 0 {
-                let way = (m.trailing_zeros() >> 4) as usize;
-                m &= m - 1;
-                let s = &mut c.slots[sbase + way];
-                if ((s.first8 ^ f8) | (s.last8 ^ l8) | ((s.wire_len as usize ^ wlen) as u64)) == 0 && (wlen <= 16 || Self::wire_mid_eq(&s.mid, &cur[..wlen])) {
-                    if (s.flags & FL_HOT) == 0 {
-                        s.flags |= FL_HOT;
-                    }
-                    let (nl, vl, dlen, fl, pflags) = (s.name_len as u32, s.val_len as u32, s.dec_len as usize, s.flags, s.prov_flags);
-                    if buf_len > FIELD_BLOCK_INLINE_BUF - 64 {
-                        return None;
-                    }
-                    dst[buf_len..buf_len + 32].copy_from_slice(&s.dec[..32]);
-                    if dlen > 32 {
-                        dst[buf_len + 32..buf_len + 64].copy_from_slice(&s.dec[32..64]);
-                    }
-                    let bl = buf_len as u32;
-                    return Some((SpanHeader { name: Span { off: bl, len: nl }, value: Span { off: bl + nl, len: vl } }, wlen, dlen, fl, pflags, false));
-                }
-            }
-        }
-        None
-    }
-    #[inline(always)]
-    fn decode_literal_cached(mut cache: Option<&mut FieldCache>, cur: &[u8], dst: &mut [u8; FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_PAD], buf_len: usize) -> Result<Option<DecodedLit>, H3Error> {
-        if let Some(c) = cache.as_deref_mut()
-            && let Some(wlen) = literal_wire_len_fast(cur)
-            && let Some(hit) = Self::probe_field_cache_len(c, cur, wlen, dst, buf_len)
-        {
-            return Ok(Some(hit));
-        }
-        Self::decode_literal_miss(cache, cur, dst, buf_len)
     }
     #[inline(always)]
     fn try_init_method_scheme(cur: &[u8], parts: &mut FieldBlockInlineParts<'_>, req: &mut FastReqCache, acc: &mut FastReqAcc) -> Option<(usize, usize, usize, u64)> {
@@ -2701,7 +2138,7 @@ impl QpackDecoder {
         (pos, buf_len, hdr_len, prov, acc)
     }
     #[inline(never)]
-    fn decode_static_literal_fast(mut cache: Option<&mut FieldCache>, fast: &mut FastCacheMeta, parts: &mut FieldBlockInlineParts<'_>, body: &[u8]) -> Result<StaticLitFastResult, H3Error> {
+    fn decode_static_literal_fast(fast: &mut FastCacheMeta, parts: &mut FieldBlockInlineParts<'_>, body: &[u8]) -> Result<StaticLitFastResult, H3Error> {
         let (pos, mut buf_len, mut hdr_len, mut prov, mut acc) = Self::init_inline_decode(body, parts, &mut fast.req, &mut fast.pfx.valid);
         let (mut cur, mut has_cap, mut ni_mask) = (&body[pos..], false, 0u64);
         let mut prev = (usize::MAX, 0usize, 0u64, false, FastReqAcc::new(), FAST_REQ_EMPTY);
@@ -2723,7 +2160,7 @@ impl QpackDecoder {
                 cur = &cur[n..];
                 continue;
             }
-            let Some((hdr, wlen, dlen, fl, pflags, never_idx)) = Self::decode_literal_cached(cache.as_deref_mut(), cur, parts.buf, buf_len)? else {
+            let Some((hdr, wlen, dlen, fl, pflags, never_idx)) = Self::decode_literal_inline(cur, parts.buf, buf_len)? else {
                 bail_resume!();
             };
             if never_idx {
@@ -2753,23 +2190,14 @@ impl QpackDecoder {
         scratch.fast_req_valid = false;
         scratch.conn_req_ok = false;
     }
-    #[cold]
-    #[inline(never)]
-    fn decode_static_literal_slow(&mut self, body: &[u8], scratch: &mut QpackScratch, max_size: usize) -> Result<u64, H3Error> {
-        scratch.clear();
-        let (ric, final_sz) = self.decode_general(body, (0, RicTracker::new(0), 0), scratch, max_size)?;
-        self.cache_general_static_section(body, final_sz, scratch);
-        Ok(ric)
-    }
+    def_methods! { @raw #[cold] #[inline(never)] fn decode_static_literal_slow(&mut self, body: &[u8], scratch: &mut QpackScratch, max_size: usize) -> Result<u64, H3Error> => { scratch.clear(); let (ric, final_sz) = self.decode_general(body, (0, RicTracker::new(0), 0), scratch, max_size)?; self.cache_general_static_section(body, final_sz, scratch); Ok(ric) } }
     #[inline(never)]
     fn decode_static_literal_miss(&mut self, body: &[u8], scratch: &mut QpackScratch, max_size: usize) -> Result<u64, H3Error> {
         scratch.reset_fast_meta(false);
-        let seed = self.dynamic.hash_seed();
         let Some((fast, mut parts)) = scratch.fast_and_block_inline_opt(true) else {
             return self.decode_static_literal_slow(body, scratch, max_size);
         };
-        let cache = self.field_cache.get_or_insert_with(|| FieldCache::alloc_boxed(seed));
-        let (bail_consumed, req_valid, has_cap, prov, ni_mask) = Self::decode_static_literal_fast(Some(cache), fast, &mut parts, body)?;
+        let (bail_consumed, req_valid, has_cap, prov, ni_mask) = Self::decode_static_literal_fast(fast, &mut parts, body)?;
         if let Some((consumed, _)) = bail_consumed {
             let (hl, bl) = (*parts.hdr_len, *parts.buf_len);
             if hl == 0 {
@@ -2881,9 +2309,7 @@ impl QpackDecoder {
                 self.decode_dyn_idx_inline(cur, (base, ric), parts, req, acc, (prov, has_cap, hdr_i, buf_len, min_idx))
             }
         } else if (b & 0x50) == 0x50 || (b & 0xe0) == 0x20 {
-            let seed = self.dynamic.hash_seed();
-            let cache = self.field_cache.get_or_insert_with(|| FieldCache::alloc_boxed(seed));
-            let Some((hdr, wlen, dtotal, fl, pflags, never_idx)) = Self::decode_literal_cached(Some(cache), cur, parts.buf, *buf_len)? else {
+            let Some((hdr, wlen, dtotal, fl, pflags, never_idx)) = Self::decode_literal_inline(cur, parts.buf, *buf_len)? else {
                 return Ok(None);
             };
             if never_idx {
@@ -2913,8 +2339,20 @@ impl QpackDecoder {
         Ok((section_size, acc.finish(req, &parts.buf[..buf_len], hdr_i)))
     }
     #[inline(always)]
+    fn commit_tail_val<const IS_DYN: bool>(fast: &mut FastCacheMeta, parts: &mut FieldBlockInlineParts<'_>, (hl, new_bpos, vlen, is_pchar): (usize, usize, usize, bool)) -> (u64, bool, u64) {
+        parts.headers[hl - 1].value.len = vlen as u32;
+        let mut prov = fast.pfx.prov;
+        merge_prov16(&mut prov, pack_prov(fast.pfx.tail_name_pflags | 0x02 | (u8::from(is_pchar) << 3)), hl - 1);
+        (*parts.buf_len, *parts.hdr_len, *parts.prov_packed) = (new_bpos, hl, prov);
+        let mut req = fast.pfx.tail_req_fin;
+        req.max_val_bound = req.max_val_bound.max(vlen as u16);
+        fast.req = req;
+        fast.last_wire_len = INVALID_WIRE_LEN;
+        (prov, fast.pfx.has_cap, if IS_DYN { fast.pfx.dyn_ric } else { 0 })
+    }
+    #[inline(always)]
     fn try_decode_tail_val_fast<const IS_DYN: bool>(&mut self, tail: &[u8], scratch: &mut QpackScratch, max_field_section_size: usize) -> Result<Option<u64>, H3Error> {
-        let Some((fast, parts)) = scratch.fast_and_block_inline_opt(false) else {
+        let Some((fast, mut parts)) = scratch.fast_and_block_inline_opt(false) else {
             return Ok(None);
         };
         let tv = fast.pfx.tail_vpos as usize;
@@ -2926,13 +2364,7 @@ impl QpackDecoder {
         if raw_len >= 127 || tv + 1 + raw_len != tail.len() {
             return Ok(None);
         }
-        let pwl = fast.pfx.wire_len as usize;
-        if tv > pwl && !eq_bytes_fast(&tail[pwl..tv], &fast.pfx.wire[pwl..tv]) {
-            return Ok(None);
-        }
-        let raw_v = &tail[tv + 1..];
-        let hl = fast.pfx.hdr_len as usize + 1;
-        let vstart = fast.pfx.tail_vstart as usize;
+        let (raw_v, hl, vstart) = (&tail[tv + 1..], fast.pfx.hdr_len as usize + 1, fast.pfx.tail_vstart as usize);
         let can_cache = raw_len.wrapping_sub(1) < TAIL_RAW_MAX;
         let tail_idx = if can_cache { tail_val_idx(raw_v) } else { 0 };
         if can_cache
@@ -2942,16 +2374,7 @@ impl QpackDecoder {
             let new_bpos = vstart + vlen;
             if vstart <= FIELD_BLOCK_INLINE_BUF - TAIL_DEC_MAX && new_bpos + hl * QPACK_ENTRY_OVERHEAD <= max_field_section_size {
                 parts.buf[vstart..vstart + TAIL_DEC_MAX].copy_from_slice(&entry.dec);
-                parts.headers[hl - 1].value.len = vlen as u32;
-                let mut prov = fast.pfx.prov;
-                let pflags = fast.pfx.tail_name_pflags | 0x02 | (u8::from(is_pchar) << 3);
-                merge_prov16(&mut prov, pack_prov(pflags), hl - 1);
-                (*parts.buf_len, *parts.hdr_len, *parts.prov_packed) = (new_bpos, hl, prov);
-                let mut req = fast.pfx.tail_req_fin;
-                req.max_val_bound = req.max_val_bound.max(vlen as u16);
-                fast.req = req;
-                fast.last_wire_len = INVALID_WIRE_LEN;
-                let (has_cap, out_ric) = (fast.pfx.has_cap, if IS_DYN { fast.pfx.dyn_ric } else { 0 });
+                let (prov, has_cap, out_ric) = Self::commit_tail_val::<IS_DYN>(fast, &mut parts, (hl, new_bpos, vlen, is_pchar));
                 scratch.block_prov = unpack_prov16(prov);
                 scratch.set_fast_meta(0, 0, hl as u8, true, has_cap);
                 scratch.inline_ni_mask = 0;
@@ -2966,7 +2389,7 @@ impl QpackDecoder {
     fn try_decode_tail_val_miss<const IS_DYN: bool>(
         &mut self, raw_v: &[u8], (lb, can_cache, tail_idx): (u8, bool, usize), (hl, vstart): (usize, usize), scratch: &mut QpackScratch, max_field_section_size: usize,
     ) -> Result<Option<u64>, H3Error> {
-        let Some((fast, parts)) = scratch.fast_and_block_inline_opt(false) else {
+        let Some((fast, mut parts)) = scratch.fast_and_block_inline_opt(false) else {
             return Ok(None);
         };
         let Some((vlen, vrf)) = Self::decode_str_into::<false>(raw_v, (lb & 0x80) != 0, parts.buf, vstart)? else {
@@ -2985,16 +2408,7 @@ impl QpackDecoder {
         if can_cache && vlen <= TAIL_DEC_MAX {
             tail_val_insert(&mut fast.pfx.tail_vals, tail_idx, lb, raw_v, val_slice, is_pchar);
         }
-        parts.headers[hl - 1].value.len = vlen as u32;
-        let mut prov = fast.pfx.prov;
-        let pflags = fast.pfx.tail_name_pflags | 0x02 | (u8::from(is_pchar) << 3);
-        merge_prov16(&mut prov, pack_prov(pflags), hl - 1);
-        (*parts.buf_len, *parts.hdr_len, *parts.prov_packed) = (new_bpos, hl, prov);
-        let mut req = fast.pfx.tail_req_fin;
-        req.max_val_bound = req.max_val_bound.max(vlen as u16);
-        fast.req = req;
-        fast.last_wire_len = INVALID_WIRE_LEN;
-        let (has_cap, out_ric) = (fast.pfx.has_cap, if IS_DYN { fast.pfx.dyn_ric } else { 0 });
+        let (prov, has_cap, out_ric) = Self::commit_tail_val::<IS_DYN>(fast, &mut parts, (hl, new_bpos, vlen, is_pchar));
         scratch.block_prov = unpack_prov16(prov);
         scratch.set_fast_meta(0, 0, hl as u8, true, has_cap);
         scratch.inline_ni_mask = 0;
@@ -3030,54 +2444,6 @@ impl QpackDecoder {
         if let Some(ric_out) = self.try_decode_tail_val_fast::<IS_DYN>(tail, scratch, max_field_section_size)? {
             return Ok(Some(ric_out));
         }
-        if let Some(cache) = self.field_cache.as_deref_mut()
-            && let Some((fast, mut parts)) = scratch.fast_and_block_inline_opt(false)
-        {
-            let pwl = fast.pfx.wire_len as usize;
-            let cur = &tail[pwl..];
-            let mut hdr_i = fast.pfx.hdr_len as usize;
-            if (8..=FIELD_WIRE_MAX).contains(&cur.len())
-                && hdr_i < INLINE_FAST_MAX_HDRS
-                && ((cur[0] & 0xd0) == 0x50 || (cur[0] & 0xe0) == 0x20)
-                && let Some((hdr, _wlen, dtotal, fl, pflags, false)) = Self::probe_field_cache_len(cache, cur, cur.len(), parts.buf, fast.pfx.buf_len as usize)
-            {
-                let (mut buf_len, mut prov, mut has_cap) = (fast.pfx.buf_len as usize, fast.pfx.prov, fast.pfx.has_cap);
-                let fast_reg = fast.pfx.req_fin_valid && ((fl >> KIND_SHIFT) & 0x07) == SM_KIND_REG as u16 && (fl & (HF_VAL as u16 | HF_CAPSULE)) == HF_VAL as u16;
-                let valid = if fast_reg {
-                    parts.headers[hdr_i] = hdr;
-                    buf_len += dtotal;
-                    merge_prov16(&mut prov, pack_prov(pflags), hdr_i);
-                    hdr_i += 1;
-                    if IS_DYN && !fast.pfx.ric_ok {
-                        fast.pfx.valid = false;
-                        return Err(H3Error::QpackDecompressionFailed);
-                    }
-                    if buf_len + hdr_i * QPACK_ENTRY_OVERHEAD > max_field_section_size {
-                        fast.pfx.valid = false;
-                        return Err(H3Error::FieldSectionTooLarge);
-                    }
-                    (*parts.buf_len, *parts.hdr_len, *parts.prov_packed) = (buf_len, hdr_i, prov);
-                    let mut req = fast.pfx.req_fin;
-                    req.max_name_len = req.max_name_len.max(hdr.name.len.min(u16::MAX as u32) as u16);
-                    req.max_val_bound = req.max_val_bound.max(hdr.value.len.min(u16::MAX as u32) as u16);
-                    fast.req = req;
-                    if fast.pfx.tail_vpos == 0 {
-                        Self::arm_tail_val_prefix(fast, tail, hdr, pflags, true);
-                    }
-                    true
-                } else {
-                    let mut acc = fast.pfx.acc;
-                    fast.req = fast.pfx.req;
-                    Self::commit_lit_inline(&mut parts, &mut fast.req, &mut acc, (&mut prov, &mut has_cap, &mut hdr_i, &mut buf_len), (hdr, dtotal, fl, pflags));
-                    Self::finalize_inline_parts::<IS_DYN>((base, ric, fast.pfx.min_idx), (buf_len, hdr_i, prov), &mut parts, &mut fast.req, acc, max_field_section_size).inspect_err(|_| fast.pfx.valid = false)?.1
-                };
-                fast.last_wire_len = INVALID_WIRE_LEN;
-                scratch.block_prov = unpack_prov16(prov);
-                scratch.set_fast_meta(0, 0, hdr_i as u8, valid, has_cap);
-                scratch.inline_ni_mask = 0;
-                return Ok(Some(if IS_DYN { ric } else { 0 }));
-            }
-        }
         self.decode_template_hit_slow::<IS_DYN>(tail, full_wire, (sig, base, ric), scratch, max_field_section_size)
     }
     #[inline(never)]
@@ -3098,9 +2464,7 @@ impl QpackDecoder {
             } else if (cur[0] & 0xc0) == 0xc0 {
                 Self::decode_static_idx_inline(cur, &mut parts, &mut fast.req, &mut acc, (&mut prov, &mut hdr_i, &mut buf_len))
             } else {
-                let seed = self.dynamic.hash_seed();
-                let cache = self.field_cache.get_or_insert_with(|| FieldCache::alloc_boxed(seed));
-                Self::decode_literal_cached(Some(cache), cur, parts.buf, buf_len)?.map(|(hdr, wlen, dlen, fl, pflags, never_idx)| {
+                Self::decode_literal_inline(cur, parts.buf, buf_len)?.map(|(hdr, wlen, dlen, fl, pflags, never_idx)| {
                     if never_idx {
                         ni_mask |= 1u64 << hdr_i;
                     }
@@ -3271,10 +2635,5 @@ impl QpackDecoder {
         scratch.push_hdr_flags(SpanHeader { name: name_span, value: value_span }, flags | if (vflags & HF_VAL) != 0 { PROV_VALID_VALUE } else { 0 } | if (vflags & HF_PCHAR) != 0 { PROV_VALID_PCHAR } else { 0 });
         Ok(n)
     }
-    #[inline(always)]
-    fn account_size(section_size: &mut usize, name_len: usize, value_len: usize, max_size: usize) -> Result<(), H3Error> {
-        *section_size = section_size.saturating_add(name_len.saturating_add(value_len).saturating_add(QPACK_ENTRY_OVERHEAD));
-        bail_if!(*section_size > max_size, H3Error::FieldSectionTooLarge);
-        Ok(())
-    }
+    def_methods! { @raw #[inline(always)] fn account_size(section_size: &mut usize, name_len: usize, value_len: usize, max_size: usize) -> Result<(), H3Error> => { *section_size = section_size.saturating_add(name_len.saturating_add(value_len).saturating_add(QPACK_ENTRY_OVERHEAD)); bail_if!(*section_size > max_size, H3Error::FieldSectionTooLarge); Ok(()) } }
 }

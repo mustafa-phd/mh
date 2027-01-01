@@ -756,3 +756,53 @@ fn p1_proxy_status_next_protocol_accepts_token_and_byte_sequence() {
     assert_eq!(bs_entries.len(), 1);
     assert_eq!(bs_entries[0].next_protocol.as_deref(), Some(b"h3".as_slice()));
 }
+
+#[test]
+fn wave114_proxy_status_dos_bounds_header_len_params_and_param_len() {
+    // 1. MAX_PROXY_STATUS_HEADER_LEN: exact limit passes, +1 byte rejected.
+    let mut at_hdr_len = b"p;details=\"".to_vec();
+    // Build multiple entries to reach exact MAX_PROXY_STATUS_HEADER_LEN without violating MAX_PROXY_STATUS_PARAM_LEN.
+    at_hdr_len.clear();
+    let entry_chunk = format!("p;details=\"{}\"", "a".repeat(200));
+    while at_hdr_len.len() + entry_chunk.len() + 2 <= MAX_PROXY_STATUS_HEADER_LEN {
+        if !at_hdr_len.is_empty() {
+            at_hdr_len.extend_from_slice(b", ");
+        }
+        at_hdr_len.extend_from_slice(entry_chunk.as_bytes());
+    }
+    let rem = MAX_PROXY_STATUS_HEADER_LEN - at_hdr_len.len();
+    if rem > 0 {
+        at_hdr_len.extend(core::iter::repeat_n(b' ', rem));
+    }
+    assert_eq!(at_hdr_len.len(), MAX_PROXY_STATUS_HEADER_LEN);
+    assert!(parse_proxy_status(&at_hdr_len).is_ok());
+
+    let mut over_hdr_len = at_hdr_len.clone();
+    over_hdr_len.push(b' ');
+    assert_eq!(parse_proxy_status(&over_hdr_len), Err(H3Error::InvalidHeaderValue));
+
+    // 2. MAX_PROXY_STATUS_PARAMS: exact limit (16) passes, 17 rejected.
+    let mut at_params = alloc::string::String::from("edge-gw");
+    for i in 0..MAX_PROXY_STATUS_PARAMS {
+        at_params.push_str(&format!(";p{i}={i}"));
+    }
+    assert!(parse_proxy_status(at_params.as_bytes()).is_ok());
+    let over_params = format!("{at_params};p_extra=1");
+    assert_eq!(parse_proxy_status(over_params.as_bytes()), Err(H3Error::InvalidHeaderValue));
+
+    // 3. MAX_PROXY_STATUS_PARAM_LEN: exact limit (1024) passes, 1025 rejected for proxy ID, details, next-hop, and next-protocol.
+    let exact_1024 = "x".repeat(MAX_PROXY_STATUS_PARAM_LEN);
+    let over_1025 = "x".repeat(MAX_PROXY_STATUS_PARAM_LEN + 1);
+
+    assert!(parse_proxy_status(exact_1024.as_bytes()).is_ok());
+    assert_eq!(parse_proxy_status(over_1025.as_bytes()), Err(H3Error::InvalidHeaderValue));
+
+    assert!(parse_proxy_status(format!("edge;details=\"{exact_1024}\"").as_bytes()).is_ok());
+    assert_eq!(parse_proxy_status(format!("edge;details=\"{over_1025}\"").as_bytes()), Err(H3Error::InvalidHeaderValue));
+
+    assert!(parse_proxy_status(format!("edge;next-hop=\"{exact_1024}\"").as_bytes()).is_ok());
+    assert_eq!(parse_proxy_status(format!("edge;next-hop=\"{over_1025}\"").as_bytes()), Err(H3Error::InvalidHeaderValue));
+
+    assert!(parse_proxy_status(format!("edge;next-protocol={exact_1024}").as_bytes()).is_ok());
+    assert_eq!(parse_proxy_status(format!("edge;next-protocol={over_1025}").as_bytes()), Err(H3Error::InvalidHeaderValue));
+}

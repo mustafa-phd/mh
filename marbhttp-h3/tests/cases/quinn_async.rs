@@ -1785,3 +1785,42 @@ async fn quinn_async_direct_accept_when_wt_disabled() {
     srv_handle.await.unwrap();
     pair.close_and_join().await;
 }
+
+#[tokio::test]
+async fn wave114_quinn_async_send_data_bytes_chunked_and_empty_fin() {
+    let cfg = H3Config::new().with_max_frame_payload_size(512);
+    let pair = QuinnH3Pair::established(cfg, cfg, true).await;
+    let client = pair.client.clone();
+    let server = pair.server.clone();
+
+    let payload: Vec<u8> = (0..1_500usize).map(|i| ((i * 13 + 3) & 0xff) as u8).collect();
+    let expected = payload.clone();
+
+    let srv_handle = tokio::spawn(async move {
+        let mut s1 = server.accept_request_stream().await.unwrap();
+        assert!(matches!(s1.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::RequestHeaders(_)));
+        let mut got = Vec::new();
+        while let Some(frame) = s1.recv_frame().await.unwrap() {
+            if let QuinnH3StreamFrame::Data { data, fin } = frame {
+                got.extend_from_slice(&data);
+                if fin {
+                    break;
+                }
+            }
+        }
+        assert_eq!(got, expected);
+        s1.send_response(&[(b":status", b"200")], false).await.unwrap();
+        assert_eq!(s1.send_data_bytes(bytes::Bytes::new(), true).await.unwrap(), 2);
+    });
+
+    let mut c1 = client.open_request_stream().await.unwrap();
+    c1.send_request(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"zc.example"), (b":path", b"/chunked")], false).await.unwrap();
+    let written = c1.send_data_bytes(bytes::Bytes::from(payload), true).await.unwrap();
+    assert!(written > 1_500);
+    assert!(matches!(c1.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::ResponseHeaders(r) if r.status == 200));
+    assert!(matches!(c1.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::Data { data, .. } if data.is_empty()));
+    assert_eq!(c1.recv_frame().await.unwrap(), None);
+
+    srv_handle.await.unwrap();
+    pair.close_and_join().await;
+}

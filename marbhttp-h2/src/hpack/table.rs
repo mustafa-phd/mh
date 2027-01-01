@@ -60,33 +60,11 @@ pub(super) struct DynIndex {
 }
 
 impl DynIndex {
-    #[inline]
-    pub(super) const fn new() -> Self {
-        Self { slots: Vec::new(), used: 0 }
-    }
-
-    #[inline]
-    pub(super) fn clear(&mut self) {
-        if self.used > 0 {
-            self.slots.fill((0, 0));
-            self.used = 0;
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    pub(super) fn reset(&mut self, count: usize) {
-        self.slots.clear();
-        self.slots.resize((count * 4).max(HASH_INIT_CAP).next_power_of_two(), (0, 0));
-        self.used = 0;
-    }
-
-    #[inline(always)]
-    pub(super) fn insert(&mut self, hash: usize, val: (u32, u32), dropped: u32, count: u32) -> bool {
-        if self.slots.is_empty() {
-            self.reset(0);
-        }
-        probe_insert(&mut self.slots, &mut self.used, hash, val, dropped, count)
+    def_methods! {
+        pub(super) const fn new() -> Self => { Self { slots: Vec::new(), used: 0 } }
+        pub(super) fn clear(&mut self) => { if self.used > 0 { self.slots.fill((0, 0)); self.used = 0; } }
+        @raw #[cold] #[inline(never)] pub(super) fn reset(&mut self, count: usize) => { self.slots.clear(); self.slots.resize((count * 4).max(HASH_INIT_CAP).next_power_of_two(), (0, 0)); self.used = 0; }
+        @raw #[inline(always)] pub(super) fn insert(&mut self, hash: usize, val: (u32, u32), dropped: u32, count: u32) -> bool => { if self.slots.is_empty() { self.reset(0); } probe_insert(&mut self.slots, &mut self.used, hash, val, dropped, count) }
     }
 }
 
@@ -104,39 +82,13 @@ impl DynamicTable {
         #[inline] const is_empty(&self) -> bool => self.arena.is_empty(), "Returns `true` if the dynamic table contains no entries.";
     }
 
-    /// Creates an empty dynamic table with `max_size` bytes.
-    #[inline]
-    pub const fn new(max_size: usize) -> Self {
-        Self { arena: DynamicArena::new(max_size) }
-    }
-
-    /// Updates `max_size` and evicts oldest entries until `size <= max_size`.
-    #[inline]
-    pub fn set_max_size(&mut self, new_max: usize) {
-        self.arena.set_capacity(new_max);
-    }
-
-    /// Inserts `(name, value)` at the front of the dynamic table per RFC 7541 §4.4.
-    #[inline]
-    pub fn insert(&mut self, name: &[u8], value: &[u8]) {
-        self.arena.insert(name, value, 0, true);
-    }
-
-    #[inline]
-    pub(super) fn insert_with_meta(&mut self, name: &[u8], value: &[u8], meta: u8) -> Option<u64> {
-        self.arena.insert(name, value, meta, true)
-    }
-
-    /// Looks up a 0-based dynamic entry (`0` is most recently inserted).
-    #[inline]
-    pub fn get(&self, dyn_index: usize) -> Option<(&[u8], &[u8])> {
-        self.arena.get_newest(dyn_index)
-    }
-
-    #[inline(always)]
-    pub(super) fn get_entry_padded(&self, dyn_index: usize) -> Option<(&[u8], usize, usize, usize, u8)> {
-        let e = self.arena.get_newest_meta(dyn_index)?;
-        Some((self.arena.padded_buffer(), e.off as usize, (e.name_len + e.val_len) as usize, e.name_len as usize, e.meta))
+    def_methods! {
+        "Creates an empty dynamic table with `max_size` bytes." => pub const fn new(max_size: usize) -> Self => { Self { arena: DynamicArena::new(max_size) } }
+        "Updates `max_size` and evicts oldest entries until `size <= max_size`." => pub fn set_max_size(&mut self, new_max: usize) => { self.arena.set_capacity(new_max); }
+        "Inserts `(name, value)` at the front of the dynamic table per RFC 7541 §4.4." => pub fn insert(&mut self, name: &[u8], value: &[u8]) => { self.arena.insert(name, value, 0, true); }
+        pub(super) fn insert_with_meta(&mut self, name: &[u8], value: &[u8], meta: u8) -> Option<u64> => { self.arena.insert(name, value, meta, true) }
+        "Looks up a 0-based dynamic entry (`0` is most recently inserted)." => pub fn get(&self, dyn_index: usize) -> Option<(&[u8], &[u8])> => { self.arena.get_newest(dyn_index) }
+        @raw #[inline(always)] pub(super) fn get_entry_padded(&self, dyn_index: usize) -> Option<(&[u8], usize, usize, usize, u8)> => { let e = self.arena.get_newest_meta(dyn_index)?; Some((self.arena.padded_buffer(), e.off as usize, (e.name_len + e.val_len) as usize, e.name_len as usize, e.meta)) }
     }
 }
 
@@ -164,26 +116,10 @@ impl HeaderBlockScratch {
         #[inline(always)] is_empty(&self) -> bool => self.block.is_empty(), "Returns `true` when no headers are stored.";
     }
 
-    /// Creates an empty scratch buffer backed purely by inline storage.
-    #[inline]
-    pub const fn new() -> Self {
-        Self { block: FieldBlock::new(), block_stamp: 0, static_key: 0, fast_req: EMPTY_FAST_REQ, never_indexed_mask: 0, priority_val: SPAN_NONE, priority_multi: false, fast_req_valid: false, slow_dirty: false }
-    }
-
-    #[inline(always)]
-    pub(super) fn record_priority_span(&mut self, sp: Span) {
-        if self.priority_val.off == u32::MAX {
-            self.priority_val = sp;
-        } else {
-            self.priority_multi = true;
-        }
-    }
-
-    /// Clears decoded headers while preserving allocated capacity.
-    #[inline(always)]
-    pub fn clear(&mut self) {
-        (self.block_stamp, self.static_key, self.priority_val, self.priority_multi, self.never_indexed_mask, self.fast_req_valid, self.slow_dirty) = (0, 0, SPAN_NONE, false, 0, false, false);
-        self.block.clear();
+    def_methods! {
+        "Creates an empty scratch buffer backed purely by inline storage." => pub const fn new() -> Self => { Self { block: FieldBlock::new(), block_stamp: 0, static_key: 0, fast_req: EMPTY_FAST_REQ, never_indexed_mask: 0, priority_val: SPAN_NONE, priority_multi: false, fast_req_valid: false, slow_dirty: false } }
+        @raw #[inline(always)] pub(super) fn record_priority_span(&mut self, sp: Span) => { if self.priority_val.off == u32::MAX { self.priority_val = sp; } else { self.priority_multi = true; } }
+        @raw #[inline(always)] "Clears decoded headers while preserving allocated capacity." => pub fn clear(&mut self) => { (self.block_stamp, self.static_key, self.priority_val, self.priority_multi, self.never_indexed_mask, self.fast_req_valid, self.slow_dirty) = (0, 0, SPAN_NONE, false, 0, false, false); self.block.clear(); }
     }
 
     #[cold]
@@ -202,37 +138,12 @@ impl HeaderBlockScratch {
         }
     }
 
-    /// Returns `(name, value)` byte slices for header index `idx`.
-    #[inline]
-    pub fn get(&self, idx: usize) -> Option<(&[u8], &[u8])> {
-        let (h, buf) = (self.headers().get(idx)?, self.buffer());
-        Some((h.name.as_slice(buf), h.value.as_slice(buf)))
-    }
-
-    /// Iterates over decoded `(name, value)` byte slices.
-    #[inline]
-    pub fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
-        let buf = self.buffer();
-        self.headers().iter().map(move |h| (h.name.as_slice(buf), h.value.as_slice(buf)))
-    }
-
-    /// Iterates over decoded `(name, value, never_indexed)` tuples.
-    #[inline]
-    pub fn iter_with_never_indexed(&self) -> impl Iterator<Item = (&[u8], &[u8], bool)> {
-        let buf = self.buffer();
-        self.headers().iter().enumerate().map(move |(i, h)| (h.name.as_slice(buf), h.value.as_slice(buf), self.is_never_indexed(i)))
-    }
-
-    /// Returns `true` if the decoded header at `idx` was encoded as HPACK Never Indexed (`0001xxxx`).
-    #[inline]
-    pub fn is_never_indexed(&self, idx: usize) -> bool {
-        self.static_key == 0 && ((idx < BLOCK_HDR_MAX && ((self.never_indexed_mask >> idx) & 1) != 0) || self.block.is_never_indexed(idx))
-    }
-
-    /// Appends a `(name, value)` pair directly into the scratch buffer.
-    #[inline(always)]
-    pub fn push_raw(&mut self, name: &[u8], value: &[u8]) -> Result<(), H2Error> {
-        self.push_raw_prefixed(name, &[], value).map(|_| ())
+    def_methods! {
+        "Returns `(name, value)` byte slices for header index `idx`." => pub fn get(&self, idx: usize) -> Option<(&[u8], &[u8])> => { let (h, buf) = (self.headers().get(idx)?, self.buffer()); Some((h.name.as_slice(buf), h.value.as_slice(buf))) }
+        "Iterates over decoded `(name, value)` byte slices." => pub fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> => { let buf = self.buffer(); self.headers().iter().map(move |h| (h.name.as_slice(buf), h.value.as_slice(buf))) }
+        "Iterates over decoded `(name, value, never_indexed)` tuples." => pub fn iter_with_never_indexed(&self) -> impl Iterator<Item = (&[u8], &[u8], bool)> => { let buf = self.buffer(); self.headers().iter().enumerate().map(move |(i, h)| (h.name.as_slice(buf), h.value.as_slice(buf), self.is_never_indexed(i))) }
+        "Returns `true` if the decoded header at `idx` was encoded as HPACK Never Indexed (`0001xxxx`)." => pub fn is_never_indexed(&self, idx: usize) -> bool => { self.static_key == 0 && ((idx < BLOCK_HDR_MAX && ((self.never_indexed_mask >> idx) & 1) != 0) || self.block.is_never_indexed(idx)) }
+        @raw #[inline(always)] "Appends a `(name, value)` pair directly into the scratch buffer." => pub fn push_raw(&mut self, name: &[u8], value: &[u8]) -> Result<(), H2Error> => { self.push_raw_prefixed(name, &[], value).map(|_| ()) }
     }
 
     #[inline(always)]
@@ -257,18 +168,9 @@ impl HeaderBlockScratch {
         Ok(())
     }
 
-    /// Converts all non-pseudo regular headers in this scratch buffer into a new [`marbhttp_header_secure::HeaderMap`].
-    #[inline]
-    pub fn to_header_map(&self) -> Result<marbhttp_header_secure::HeaderMap, H2Error> {
-        let mut m = marbhttp_header_secure::HeaderMap::new();
-        self.populate_header_map(&mut m).map(|()| m)
-    }
-
-    /// Converts all non-pseudo regular headers in this scratch buffer into a new [`marbhttp_header_secure::HeaderMap`] seeded with `seed`.
-    #[inline]
-    pub fn to_header_map_with_seed(&self, seed: u64) -> Result<marbhttp_header_secure::HeaderMap, H2Error> {
-        let mut m = marbhttp_header_secure::HeaderMap::with_seed(seed);
-        self.populate_header_map(&mut m).map(|()| m)
+    def_methods! {
+        "Converts all non-pseudo regular headers in this scratch buffer into a new [`marbhttp_header_secure::HeaderMap`]." => pub fn to_header_map(&self) -> Result<marbhttp_header_secure::HeaderMap, H2Error> => { let mut m = marbhttp_header_secure::HeaderMap::new(); self.populate_header_map(&mut m).map(|()| m) }
+        "Converts all non-pseudo regular headers in this scratch buffer into a new [`marbhttp_header_secure::HeaderMap`] seeded with `seed`." => pub fn to_header_map_with_seed(&self, seed: u64) -> Result<marbhttp_header_secure::HeaderMap, H2Error> => { let mut m = marbhttp_header_secure::HeaderMap::with_seed(seed); self.populate_header_map(&mut m).map(|()| m) }
     }
 
     /// Writes all RFC 9113 §8.2.3 `cookie` header values in this scratch buffer joined by `"; "` into `out`, returning `Ok(None)` if no `cookie` header is present.
@@ -350,17 +252,9 @@ impl HeaderBlockScratch {
         Ok(true)
     }
 
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn recombine_cookies_validated(&mut self, max_headers: usize, is_valid_val: fn(&[u8]) -> bool) -> Result<bool, H2Error> {
-        self.recombine_cookies_inner(Some(max_headers), Some(is_valid_val))
-    }
-
-    /// Recombines multiple RFC 9113 §8.2.3 `cookie` field lines in-place into a single `"; "`-delimited `cookie` header at the first `cookie` position, returning `true` if recombination occurred.
-    #[cold]
-    #[inline(never)]
-    pub fn recombine_cookies(&mut self) -> bool {
-        self.recombine_cookies_inner(None, None).unwrap_or(false)
+    def_methods! {
+        @raw #[cold] #[inline(never)] pub(crate) fn recombine_cookies_validated(&mut self, max_headers: usize, is_valid_val: fn(&[u8]) -> bool) -> Result<bool, H2Error> => { self.recombine_cookies_inner(Some(max_headers), Some(is_valid_val)) }
+        @raw #[cold] #[inline(never)] "Recombines multiple RFC 9113 §8.2.3 `cookie` field lines in-place into a single `\"; \"`-delimited `cookie` header at the first `cookie` position, returning `true` if recombination occurred." => pub fn recombine_cookies(&mut self) -> bool => { self.recombine_cookies_inner(None, None).unwrap_or(false) }
     }
 
     #[inline(always)]
@@ -393,37 +287,11 @@ impl HeaderBlockScratch {
         }
     }
 
-    #[inline]
-    pub(crate) fn try_fast_request(&self, cfg: &SecureConfig) -> Option<BinaryRequestHead> {
-        self.fast_request_meta_if_valid(cfg).map(|(hdr_len, _)| self.build_fast_request_head(hdr_len))
-    }
-
-    #[inline(always)]
-    pub(crate) const fn has_priority(&self) -> bool {
-        self.priority_val.off != u32::MAX || self.priority_multi
-    }
-
-    #[inline]
-    pub(crate) fn resolve_priority(&self) -> Option<crate::StreamPriority> {
-        if !self.has_priority() {
-            return None;
-        }
-        if !self.priority_multi {
-            return Some(crate::StreamPriority::parse_or_default(self.priority_val.as_slice(self.buffer())));
-        }
-        Some(self.resolve_priority_multi())
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn resolve_priority_multi(&self) -> crate::StreamPriority {
-        let mut out = crate::outbound::OutboundPriority::EMPTY;
-        for (name, value) in self.iter() {
-            if name == b"priority" {
-                out.merge_field(value);
-            }
-        }
-        out.apply(crate::StreamPriority::DEFAULT)
+    def_methods! {
+        pub(crate) fn try_fast_request(&self, cfg: &SecureConfig) -> Option<BinaryRequestHead> => { self.fast_request_meta_if_valid(cfg).map(|(hdr_len, _)| self.build_fast_request_head(hdr_len)) }
+        @raw #[inline(always)] pub(crate) const fn has_priority(&self) -> bool => { self.priority_val.off != u32::MAX || self.priority_multi }
+        pub(crate) fn resolve_priority(&self) -> Option<crate::StreamPriority> => { if !self.has_priority() { None } else if !self.priority_multi { Some(crate::StreamPriority::parse_or_default(self.priority_val.as_slice(self.buffer()))) } else { Some(self.resolve_priority_multi()) } }
+        @raw #[cold] #[inline(never)] fn resolve_priority_multi(&self) -> crate::StreamPriority => { let mut out = crate::outbound::OutboundPriority::EMPTY; for (name, value) in self.iter() { if name == b"priority" { out.merge_field(value); } } out.apply(crate::StreamPriority::DEFAULT) }
     }
 
     #[inline]
@@ -436,18 +304,9 @@ impl HeaderBlockScratch {
         Ok(self.block.push_prefixed(name, val_prefix, value))
     }
 
-    #[cold]
-    #[inline(never)]
-    pub(super) fn clear_cold(&mut self) {
-        self.clear();
-    }
-
-    #[inline(always)]
-    pub(super) fn prepare_inline(&mut self) -> Option<FieldBlockInlineParts<'_>> {
-        if self.slow_dirty || self.block.len() > FIELD_BLOCK_INLINE_HDRS || self.block.inline_parts_mut().is_none() {
-            self.clear_cold();
-        }
-        self.block.inline_parts_mut()
+    def_methods! {
+        @raw #[cold] #[inline(never)] pub(super) fn clear_cold(&mut self) => { self.clear(); }
+        @raw #[inline(always)] pub(super) fn prepare_inline(&mut self) -> Option<FieldBlockInlineParts<'_>> => { if self.slow_dirty || self.block.len() > FIELD_BLOCK_INLINE_HDRS || self.block.inline_parts_mut().is_none() { self.clear_cold(); } self.block.inline_parts_mut() }
     }
 
     #[inline(always)]
@@ -461,15 +320,8 @@ impl HeaderBlockScratch {
         Some(parts)
     }
 
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn promote_h2c_to_heap(&mut self, buf_len: usize, hdr_len: usize, extra_buf: usize, extra_hdrs: usize) {
-        self.slow_dirty = true;
-        self.block.promote_inline_to_heap(buf_len, hdr_len, extra_buf, extra_hdrs);
-    }
-
-    #[inline(always)]
-    pub(crate) fn h2c_heap_parts_mut(&mut self) -> (&mut alloc::vec::Vec<u8>, &mut alloc::vec::Vec<SpanHeader>) {
-        self.block.heap_parts_mut()
+    def_methods! {
+        @raw #[cold] #[inline(never)] pub(crate) fn promote_h2c_to_heap(&mut self, buf_len: usize, hdr_len: usize, extra_buf: usize, extra_hdrs: usize) => { self.slow_dirty = true; self.block.promote_inline_to_heap(buf_len, hdr_len, extra_buf, extra_hdrs); }
+        @raw #[inline(always)] pub(crate) fn h2c_heap_parts_mut(&mut self) -> (&mut alloc::vec::Vec<u8>, &mut alloc::vec::Vec<SpanHeader>) => { self.block.heap_parts_mut() }
     }
 }
