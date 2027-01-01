@@ -1071,18 +1071,64 @@ pub(crate) fn validate_target_non_origin(buf: &[u8], m: &[u8], ps: &[u8], hs: Op
     }
     Ok(())
 }
-doc_enum! { /// RFC 9112 §3.2 HTTP/1.1 request-target syntax form.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum TargetForm { Origin => "Origin-form request-target (e.g. `/path?query`)."; Absolute => "Absolute-form request-target (e.g. `http://example.com:8080/path?query`)."; Authority => "Authority-form request-target for `CONNECT` (e.g. `example.com:443`)."; Asterisk => "Asterisk-form request-target for `OPTIONS` (`*`)."; } }
-doc_enum! { /// Classification of an RFC 3986 authority host component.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum HostKind { Ipv6 => "Bracketed IPv6 literal (e.g. `[::1]`)."; Ipv4 => "Canonical dotted-quad IPv4 address (e.g. `127.0.0.1`)."; RegName => "Registered domain name or percent-encoded reg-name (e.g. `example.com`)."; } }
-doc_struct! { /// Zero-copy parsed RFC 3986 authority (`host[:port]`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct Authority { host: Span => "Span of the host component (includes `[` and `]` for [`HostKind::Ipv6`])."; port: Option<u16> => "Optional parsed 16-bit TCP port (`None` when absent or empty `host:`)."; kind: HostKind => "Syntax classification of `host`."; } }
-doc_struct! { /// Zero-copy split of a validated path and optional query string (excluding `?`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct PathAndQuery { path: Span => "Span of the path component before `?` (or the entire slice when no `?` is present)."; query: Option<Span> => "Span of the query component after `?`, if `?` was present."; } }
-doc_struct! { /// Zero-copy parsed RFC 9112 §3.2 HTTP/1.1 request-target.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct ParsedTarget { form: TargetForm => "Classified RFC 9112 request-target form."; scheme: Option<Span> => "Scheme span for [`TargetForm::Absolute`] (e.g. `http` or `https`)."; authority: Option<Authority> => "Authority component for [`TargetForm::Absolute`] and [`TargetForm::Authority`]."; path_and_query: Option<PathAndQuery> => "Path and optional query component for [`TargetForm::Origin`] and [`TargetForm::Absolute`]."; } }
-doc_enum! { /// Error returned by [`percent_decode`] and [`normalize_path`] family functions.
-#[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum UriNormalizeError { InvalidPercentEncoding => "A `%` byte was not followed by two valid ASCII hexadecimal digits."; EmbeddedNul => "A literal `0x00` byte or percent-encoded `%00` sequence was encountered."; PathTraversal => "A `..` dot-segment attempted to traverse above the path root."; PathTooDeep => "The path exceeded the maximum supported segment nesting depth (`256`)."; BufferTooSmall => "The destination [`ByteSink`] or output slice lacked sufficient capacity."; } }
+doc_enum! {
+    /// RFC 9112 §3.2 HTTP/1.1 request-target syntax form.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum TargetForm {
+        Origin => "Origin-form request-target (e.g. `/path?query`).";
+        Absolute => "Absolute-form request-target (e.g. `http://example.com:8080/path?query`).";
+        Authority => "Authority-form request-target for `CONNECT` (e.g. `example.com:443`).";
+        Asterisk => "Asterisk-form request-target for `OPTIONS` (`*`).";
+    }
+}
+doc_enum! {
+    /// Classification of an RFC 3986 authority host component.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum HostKind {
+        Ipv6 => "Bracketed IPv6 literal (e.g. `[::1]`).";
+        Ipv4 => "Canonical dotted-quad IPv4 address (e.g. `127.0.0.1`).";
+        RegName => "Registered domain name or percent-encoded reg-name (e.g. `example.com`).";
+    }
+}
+doc_struct! {
+    /// Zero-copy parsed RFC 3986 authority (`host[:port]`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Authority {
+        host: Span => "Span of the host component (includes `[` and `]` for [`HostKind::Ipv6`]).";
+        port: Option<u16> => "Optional parsed 16-bit TCP port (`None` when absent or empty `host:`).";
+        kind: HostKind => "Syntax classification of `host`.";
+    }
+}
+doc_struct! {
+    /// Zero-copy split of a validated path and optional query string (excluding `?`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct PathAndQuery {
+        path: Span => "Span of the path component before `?` (or the entire slice when no `?` is present).";
+        query: Option<Span> => "Span of the query component after `?`, if `?` was present.";
+    }
+}
+doc_struct! {
+    /// Zero-copy parsed RFC 9112 §3.2 HTTP/1.1 request-target.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ParsedTarget {
+        form: TargetForm => "Classified RFC 9112 request-target form.";
+        scheme: Option<Span> => "Scheme span for [`TargetForm::Absolute`] (e.g. `http` or `https`).";
+        authority: Option<Authority> => "Authority component for [`TargetForm::Absolute`] and [`TargetForm::Authority`].";
+        path_and_query: Option<PathAndQuery> => "Path and optional query component for [`TargetForm::Origin`] and [`TargetForm::Absolute`].";
+    }
+}
+doc_enum! {
+    /// Error returned by [`percent_decode`] and [`normalize_path`] family functions.
+    #[non_exhaustive]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum UriNormalizeError {
+        InvalidPercentEncoding => "A `%` byte was not followed by two valid ASCII hexadecimal digits.";
+        EmbeddedNul => "A literal `0x00` byte or percent-encoded `%00` sequence was encountered.";
+        PathTraversal => "A `..` dot-segment attempted to traverse above the path root.";
+        PathTooDeep => "The path exceeded the maximum supported segment nesting depth (`256`).";
+        BufferTooSmall => "The destination [`ByteSink`] or output slice lacked sufficient capacity.";
+    }
+}
 /// Zero-copy result of [`percent_decode`] and [`normalize_path`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decoded<'a> {
@@ -1210,7 +1256,13 @@ pub fn parse_path_and_query(buf: &[u8], span: Span) -> Result<PathAndQuery, Secu
     bail_if!(ps.is_empty(), SecureError::MalformedRequestTarget);
     parse_pq_inner(buf, span.off as usize, ps.len(), span.off, false)
 }
-impl_error_display!(UriNormalizeError { InvalidPercentEncoding => "invalid percent-encoding sequence", EmbeddedNul => "embedded NUL byte in URI", PathTraversal => "URI path traversal past root", PathTooDeep => "URI path segment nesting depth exceeded", BufferTooSmall => "destination buffer too small for normalized URI" });
+impl_error_display!(UriNormalizeError {
+    InvalidPercentEncoding => "invalid percent-encoding sequence",
+    EmbeddedNul => "embedded NUL byte in URI",
+    PathTraversal => "URI path traversal past root",
+    PathTooDeep => "URI path segment nesting depth exceeded",
+    BufferTooSmall => "destination buffer too small for normalized URI"
+});
 crate::impl_from_sink_overflow!(UriNormalizeError => BufferTooSmall);
 impl<'a> Decoded<'a> {
     #[doc = "Returns `true` when the zero-copy fast path was taken."]
@@ -1880,11 +1932,35 @@ pub fn normalize_path_cow(path: &[u8]) -> Result<Cow<'_, [u8]>, UriNormalizeErro
 pub(crate) fn parse_authority_no_empty_port(s: &[u8]) -> Option<Authority> {
     (!s.is_empty() && s.last() != Some(&b':')).then(|| parse_authority_bytes(s).ok()).flatten()
 }
-crate::doc_err_enum! { /// Error returned by [`UriBuilder`] when validating or emitting a URI target.
-#[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum UriBuildError { MissingComponent => "Required URI component was missing for the selected target form.", "missing required URI component"; InvalidScheme => "URI scheme violated RFC 3986 §3.1 syntax.", "invalid URI scheme"; InvalidHost => "URI host violated RFC 3986 §3.2.2 syntax.", "invalid URI host"; InvalidPort => "URI port was invalid or missing where required.", "invalid URI port"; InvalidPath => "URI path violated RFC 3986 / RFC 9112 syntax.", "invalid URI path"; InvalidQuery => "URI query violated RFC 3986 §3.4 syntax.", "invalid URI query"; InvalidAuthority => "URI authority violated RFC 3986 §3.2 syntax.", "invalid URI authority"; InvalidControlByte => "URI component contained a forbidden control byte, NUL, or fragment `#`.", "forbidden control byte or fragment in URI"; BufferTooSmall => "Destination [`ByteSink`] or slice lacked capacity.", "destination buffer too small for URI"; } }
+crate::doc_err_enum! {
+    /// Error returned by [`UriBuilder`] when validating or emitting a URI target.
+    #[non_exhaustive]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum UriBuildError {
+        MissingComponent => "Required URI component was missing for the selected target form.", "missing required URI component";
+        InvalidScheme => "URI scheme violated RFC 3986 §3.1 syntax.", "invalid URI scheme";
+        InvalidHost => "URI host violated RFC 3986 §3.2.2 syntax.", "invalid URI host";
+        InvalidPort => "URI port was invalid or missing where required.", "invalid URI port";
+        InvalidPath => "URI path violated RFC 3986 / RFC 9112 syntax.", "invalid URI path";
+        InvalidQuery => "URI query violated RFC 3986 §3.4 syntax.", "invalid URI query";
+        InvalidAuthority => "URI authority violated RFC 3986 §3.2 syntax.", "invalid URI authority";
+        InvalidControlByte => "URI component contained a forbidden control byte, NUL, or fragment `#`.", "forbidden control byte or fragment in URI";
+        BufferTooSmall => "Destination [`ByteSink`] or slice lacked capacity.", "destination buffer too small for URI";
+    }
+}
 crate::impl_from_sink_overflow!(UriBuildError => BufferTooSmall);
-crate::doc_err_enum! { /// Error returned by [`resolve_reference`] and related RFC 3986 §5.2 resolution functions.
-#[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum UriResolveError { InvalidBaseUri => "Base URI was not a valid absolute URI with scheme and authority.", "invalid base URI for relative resolution"; InvalidReference => "Relative or absolute URI reference contained invalid syntax or control bytes.", "invalid URI reference"; EmbeddedNul => "URI or reference contained an embedded NUL byte.", "embedded NUL byte in URI reference"; PathTooDeep => "Resolved URI path exceeded maximum segment nesting depth (`256`).", "resolved URI path exceeds maximum nesting depth"; BufferTooSmall => "Destination [`ByteSink`] or slice lacked capacity.", "destination buffer too small for resolved URI"; } }
+crate::doc_err_enum! {
+    /// Error returned by [`resolve_reference`] and related RFC 3986 §5.2 resolution functions.
+    #[non_exhaustive]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum UriResolveError {
+        InvalidBaseUri => "Base URI was not a valid absolute URI with scheme and authority.", "invalid base URI for relative resolution";
+        InvalidReference => "Relative or absolute URI reference contained invalid syntax or control bytes.", "invalid URI reference";
+        EmbeddedNul => "URI or reference contained an embedded NUL byte.", "embedded NUL byte in URI reference";
+        PathTooDeep => "Resolved URI path exceeded maximum segment nesting depth (`256`).", "resolved URI path exceeds maximum nesting depth";
+        BufferTooSmall => "Destination [`ByteSink`] or slice lacked capacity.", "destination buffer too small for resolved URI";
+    }
+}
 crate::impl_from_sink_overflow!(UriResolveError => BufferTooSmall);
 #[inline(always)]
 fn has_ctl_or_frag(s: &[u8]) -> bool {
@@ -2613,7 +2689,11 @@ fn write_query_entry_to<S: ByteSink + ?Sized>(sep: Option<u8>, key: &[u8], value
 fn write_query_entry<S: ByteSink + ?Sized>(sep: Option<u8>, key: &[u8], value: Option<&[u8]>, out: &mut S) -> Result<usize, UriBuildError> {
     crate::sink::stage_atomic::<128, _>(&mut crate::sink::DynSinkRef(out), 0, |st| write_query_entry_to(sep, key, value, st))
 }
-#[doc = "Transactionally percent-encodes a single URI query key or value into `out` using RFC 3986 `unreserved` bytes verbatim and uppercase `%XX` for all other non-control bytes.\n\nRejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) with [`UriBuildError::InvalidControlByte`] to prevent request-line or header injection."]
+/// Transactionally percent-encodes a single URI query key or value into `out` using RFC 3986
+/// `unreserved` bytes verbatim and uppercase `%XX` for all other non-control bytes.
+///
+/// Rejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) with
+/// [`UriBuildError::InvalidControlByte`] to prevent request-line or header injection.
 #[inline]
 pub fn encode_query_component<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Result<usize, UriBuildError> {
     match find_first_encode_unsafe(input, EncodeSet::Unreserved) {
@@ -2638,7 +2718,11 @@ pub fn encode_query_pairs<S: ByteSink + ?Sized>(pairs: &[(&[u8], &[u8])], out: &
         Ok(())
     })
 }
-#[doc = "Canonical zero-allocation streaming RFC 3986 query string encoder writing directly into any [`ByteSink`].\n\nRejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) atomically on every appended parameter. Prefer this type for streaming sink encoding; see `QueryStringBuilder` (requires `alloc`) for owned `String` construction."]
+/// Canonical zero-allocation streaming RFC 3986 query string encoder writing directly into any [`ByteSink`].
+///
+/// Rejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) atomically on every appended
+/// parameter. Prefer this type for streaming sink encoding; see `QueryStringBuilder` (requires `alloc`)
+/// for owned `String` construction.
 pub struct QueryEncoder<'a, S: ByteSink + ?Sized> {
     out: &'a mut S,
     has_pair: bool,
@@ -2820,4 +2904,178 @@ impl core::fmt::Display for QueryBuilder {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(&self.buf)
     }
+}
+
+crate::def_err_enum!(
+    #[doc = "Errors returned by [`percent_decode_norm`] and [`normalize_path_norm`]."]
+    pub enum PathNormError {
+        Empty => "empty URI path",
+        InvalidPath => "invalid URI path",
+        InvalidPercentEncoding => "invalid percent-encoding",
+        EmbeddedNul => "embedded NUL byte in URI path",
+        BufferTooSmall => "output buffer too small for normalized path",
+        PathTraversal => "URI path traversal above root",
+        PathTooDeep => "URI path exceeds maximum normalization depth",
+    }
+);
+impl From<UriNormalizeError> for PathNormError {
+    #[inline]
+    fn from(e: UriNormalizeError) -> Self {
+        match e {
+            UriNormalizeError::InvalidPercentEncoding => Self::InvalidPercentEncoding,
+            UriNormalizeError::EmbeddedNul => Self::EmbeddedNul,
+            UriNormalizeError::BufferTooSmall => Self::BufferTooSmall,
+            UriNormalizeError::PathTraversal => Self::PathTraversal,
+            UriNormalizeError::PathTooDeep => Self::PathTooDeep,
+        }
+    }
+}
+#[doc = "Result of zero-copy URI path normalization or percent-decoding."]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum NormalizedPath<'a> {
+    #[doc = "Input was already clean/normalized and is borrowed zero-copy."]
+    Borrowed(&'a [u8]),
+    #[doc = "Input was decoded and/or normalized into the caller-supplied output buffer."]
+    Normalized(&'a [u8]),
+}
+impl<'a> NormalizedPath<'a> {
+    #[doc = "Returns the resulting path byte slice."]
+    #[inline(always)]
+    pub const fn as_bytes(&self) -> &'a [u8] {
+        match *self {
+            Self::Borrowed(b) | Self::Normalized(b) => b,
+        }
+    }
+    #[doc = "Returns `true` if the fast path returned a zero-copy borrow of the original input."]
+    #[inline(always)]
+    pub const fn is_borrowed(&self) -> bool {
+        matches!(*self, Self::Borrowed(_))
+    }
+}
+#[doc = "Fast SWAR check returning `true` iff `path` starts with `'/'` and contains no NUL, `%`, `//`, or `.`/`..` dot-segments."]
+#[inline]
+pub fn is_clean_path(path: &[u8]) -> bool {
+    _is_clean_path(path)
+}
+#[inline(always)]
+fn map_decoded<'a>(res: Result<Decoded<'a>, UriNormalizeError>, out: &'a [u8]) -> Result<NormalizedPath<'a>, PathNormError> {
+    match res.map_err(PathNormError::from)? {
+        Decoded::Borrowed(s) => Ok(NormalizedPath::Borrowed(s)),
+        Decoded::Written(n) => Ok(NormalizedPath::Normalized(&out[..n])),
+    }
+}
+#[doc = "Percent-decodes `input` into `out` with a zero-copy fast path when no `%` is present, failing closed on `\\0`, `%00`, and malformed `%XX`."]
+#[inline]
+pub fn percent_decode_norm<'a>(input: &'a [u8], out: &'a mut [u8]) -> Result<NormalizedPath<'a>, PathNormError> {
+    map_decoded(percent_decode(input, &mut SliceSink::new(out)), out)
+}
+#[doc = "Percent-decodes and normalizes an origin-form URI path (`/`-prefixed) into `out` with a zero-copy fast path."]
+#[inline]
+pub fn normalize_path_norm<'a>(input: &'a [u8], out: &'a mut [u8]) -> Result<NormalizedPath<'a>, PathNormError> {
+    ensure!(!input.is_empty(), PathNormError::Empty);
+    ensure!(input[0] == b'/', PathNormError::InvalidPath);
+    map_decoded(normalize_path(input, &mut SliceSink::new(out)), out)
+}
+
+crate::def_err_enum!(
+    #[doc = "Error returned when building a structured URI query string."]
+    pub enum QueryBuildError {
+        ControlChar => "query parameter contains a forbidden control character (CR/LF/NUL/CTL)",
+        BufferTooSmall => "destination byte sink overflow while encoding query string",
+    }
+);
+impl From<SinkOverflow> for QueryBuildError {
+    #[inline(always)]
+    fn from(_: SinkOverflow) -> Self {
+        Self::BufferTooSmall
+    }
+}
+impl From<UriBuildError> for QueryBuildError {
+    #[inline(always)]
+    fn from(e: UriBuildError) -> Self {
+        match e {
+            UriBuildError::BufferTooSmall => Self::BufferTooSmall,
+            _ => Self::ControlChar,
+        }
+    }
+}
+
+/// Zero-allocation, injection-safe structured URI query string builder writing into a [`ByteSink`].
+///
+/// Percent-encodes every key and value using [`EncodeSet::Unreserved`] so `&`, `=`, `+`, `#`,
+/// `%`, spaces, and non-ASCII bytes cannot smuggle additional parameters, and rejects CR, LF,
+/// NUL, and all ASCII control characters (`< 0x20` or `0x7F`).
+pub struct SinkQueryBuilder<'a, S: ByteSink + ?Sized> {
+    enc: QueryEncoder<'a, S>,
+    count: usize,
+}
+impl<S: ByteSink + ?Sized> core::fmt::Debug for SinkQueryBuilder<'_, S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("QueryBuilder").field("written", &self.len()).field("count", &self.count).finish()
+    }
+}
+impl<'a, S: ByteSink + ?Sized> SinkQueryBuilder<'a, S> {
+    /// Creates a new [`SinkQueryBuilder`] writing bare `k=v&k2=v2` query pairs into `out`.
+    #[inline(always)]
+    pub fn new(out: &'a mut S) -> Self {
+        Self { enc: QueryEncoder::new(out), count: 0 }
+    }
+    /// Creates a new [`SinkQueryBuilder`] that prefixes the first emitted entry with `?`.
+    #[inline(always)]
+    pub fn with_leading_question_mark(out: &'a mut S) -> Self {
+        Self { enc: QueryEncoder::_with_leading_question_mark(out), count: 0 }
+    }
+    /// Appends a percent-encoded `key=value` pair, rejecting CR/LF/NUL/CTL bytes.
+    ///
+    /// On error, `out` is rolled back atomically to its length prior to this call.
+    #[inline(always)]
+    pub fn append_pair(&mut self, key: &[u8], value: &[u8]) -> Result<&mut Self, QueryBuildError> {
+        self.enc.pair(key, value)?;
+        self.count += 1;
+        Ok(self)
+    }
+    /// Appends a percent-encoded bare `key` flag (without `=value`), rejecting CR/LF/NUL/CTL bytes.
+    ///
+    /// On error, `out` is rolled back atomically to its length prior to this call.
+    #[inline(always)]
+    pub fn append_flag(&mut self, key: &[u8]) -> Result<&mut Self, QueryBuildError> {
+        self.enc.flag(key)?;
+        self.count += 1;
+        Ok(self)
+    }
+    /// Returns the number of bytes written by this builder so far.
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.enc.bytes_written()
+    }
+    /// Returns `true` if no query entries have been appended yet.
+    #[inline(always)]
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+    /// Finishes building and returns the total number of bytes written to the sink.
+    #[inline(always)]
+    pub fn finish(self) -> usize {
+        self.enc.bytes_written()
+    }
+}
+
+/// Encodes a slice of `(key, value)` query pairs atomically into `out` without allocation, returning [`QueryBuildError`].
+#[inline]
+pub fn encode_query_pairs_checked<S: ByteSink + ?Sized>(pairs: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, QueryBuildError> {
+    Ok(encode_query_pairs(pairs, out)?)
+}
+/// Encodes a slice of `(key, value)` query pairs into `dst` and returns the ASCII `&str`.
+#[inline]
+pub fn encode_query_pairs_slice<'a>(pairs: &[(&[u8], &[u8])], dst: &'a mut [u8]) -> Result<&'a str, QueryBuildError> {
+    let n = encode_query_pairs_checked(pairs, &mut SliceSink::new(dst))?;
+    Ok(core::str::from_utf8(&dst[..n]).unwrap_or(""))
+}
+/// Encodes a slice of `(key, value)` query pairs into a newly allocated `String`.
+#[cfg(feature = "alloc")]
+#[inline]
+pub fn encode_query_pairs_string(pairs: &[(&[u8], &[u8])]) -> Result<String, QueryBuildError> {
+    let mut buf = Vec::new();
+    encode_query_pairs_checked(pairs, &mut buf)?;
+    Ok(String::from_utf8(buf).unwrap_or_default())
 }

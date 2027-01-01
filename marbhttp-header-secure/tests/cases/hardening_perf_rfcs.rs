@@ -4,7 +4,7 @@ use marbhttp_header_secure::{
     auth::{encode_basic, encode_bearer, encode_challenge_token68, AuthScheme},
     baggage::{encode_baggage, encode_baggage_member_with_properties, is_valid_baggage_value, BaggageMember, BaggageProperty},
     base64,
-    binary_http::{verify_http1_request_head, OutboundHeaderValidator, OutboundMode},
+    binary_http::{OutboundHeaderValidator, OutboundMode},
     capsule,
     cdn_cache::{CacheIdentifier, CacheStatusEntry, CacheStatusForward, CdnCacheControl, CdnCacheError},
     csp::{CspBuilder, CspDirective, CspError, CspHashAlgorithm, CspSource},
@@ -222,9 +222,6 @@ fn binary_http_strict_no_underscores() {
     let mut v = OutboundHeaderValidator::new(OutboundMode::Request);
     assert!(v.push_regular(b"x_bad", b"1", false, false, &strict_cfg).is_err());
     assert!(v.push_regular(b"x-good", b"1", false, false, &strict_cfg).is_ok());
-
-    let raw_req = b"GET / HTTP/1.1\r\nHost: example.com\r\nX_Bad: 1\r\n\r\n";
-    assert!(verify_http1_request_head(raw_req, &strict_cfg).is_err());
 }
 
 #[cfg(feature = "alloc")]
