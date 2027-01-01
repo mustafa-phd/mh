@@ -1,5 +1,5 @@
 use super::{
-    bit_rev_u16, build_canonical_codes, build_huff_lengths, build_huff_lengths_and_codes_with_scratch, drain_vec_out, ensure_boxed, Aligned64, CodecError as CE, CodecProgress, CompressionLevel, HashChain4, LsbBitWriter,
+    bit_rev_u16, build_canonical_codes, build_huff_lengths, build_huff_lengths_and_codes_with_scratch, drain_vec_out, ensure_boxed, Aligned64, CodecError as CE, CodecProgress, CompressionLevel, HashChain, LsbBitWriter,
     RingWindow, StreamCodec, DEFAULT_MAX_BROTLI_WINDOW_BYTES,
 };
 use alloc::boxed::Box;
@@ -2113,6 +2113,17 @@ impl BrotliDecInner {
         br.nbits = nbits;
         p
     }
+    #[inline(always)]
+    fn decode_fast_no_sub(br: &mut BitReader<'_>, tbl: &[u16], mask: usize) -> Result<usize, BrReadErr> {
+        let entry = tbl[(br.bits as usize) & mask];
+        let len = (entry >> 11) as u8;
+        if len == 0 || br.nbits < len {
+            return Err(if len == 0 { BrReadErr::Codec(CE::InvalidData) } else { BrReadErr::NeedMore });
+        }
+        br.bits >>= len;
+        br.nbits -= len;
+        Ok(usize::from(entry & 0x07FF))
+    }
     #[inline]
     fn run_compressed_oneshot<const SINGLE_TREE: bool>(&mut self, br: &mut BitReader<'_>, output: &mut [u8], out_pos: &mut usize) -> Result<(), BrReadErr> {
         let mut op = *out_pos;
@@ -2134,14 +2145,7 @@ impl BrotliDecInner {
                 br.refill();
             }
             let iac = if let Some((tbl, mask)) = i_fast {
-                let entry = tbl[(br.bits as usize) & mask];
-                let len = (entry >> 11) as u8;
-                if len == 0 || br.nbits < len {
-                    return Err(if len == 0 { BrReadErr::Codec(CE::InvalidData) } else { BrReadErr::NeedMore });
-                }
-                br.bits >>= len;
-                br.nbits -= len;
-                usize::from(entry & 0x07FF)
+                Self::decode_fast_no_sub(br, tbl, mask)?
             } else if let Some(s) = i_single {
                 usize::from(s)
             } else {
@@ -2193,14 +2197,7 @@ impl BrotliDecInner {
                 }
                 let dcode = if SINGLE_TREE {
                     if let Some((tbl, mask)) = d_fast {
-                        let entry = tbl[(br.bits as usize) & mask];
-                        let len = (entry >> 11) as u8;
-                        if len == 0 || br.nbits < len {
-                            return Err(if len == 0 { BrReadErr::Codec(CE::InvalidData) } else { BrReadErr::NeedMore });
-                        }
-                        br.bits >>= len;
-                        br.nbits -= len;
-                        usize::from(entry & 0x07FF)
+                        Self::decode_fast_no_sub(br, tbl, mask)?
                     } else if let Some(s) = d_single {
                         usize::from(s)
                     } else {
@@ -2886,7 +2883,7 @@ impl StreamCodec for BrotliDecoder {
 const BR_ENC_WIN_SIZE: usize = (1 << 18) - 16; // WBITS = 18 -> window_size = 262_128 (256 KiB)
 const BR_ENC_BLOCK_MAX: usize = 65_536;
 const BR_ENC_HASH_BITS: usize = 15;
-type BrHashChain = HashChain4<BR_ENC_HASH_BITS, BR_ENC_WIN_SIZE, BR_ENC_WIN_SIZE, 16_384>;
+type BrHashChain = HashChain<BR_ENC_HASH_BITS, BR_ENC_WIN_SIZE, BR_ENC_WIN_SIZE, 16_384>;
 #[inline(always)]
 fn write_cl_fixed<W: super::BitOut>(bw: &mut LsbBitWriter<'_, W>, len: u8) {
     const LUT: [(u8, u8); 6] = [(0b00, 2), (0b0111, 4), (0b011, 3), (0b10, 2), (0b01, 2), (0b1111, 4)];
@@ -3146,6 +3143,17 @@ fn push_br_match_cmd(cmds: &mut Vec<BrCmd>, anchor: usize, pos: usize, copy_len:
     let (ins_c, ins_ex, ins_nb) = find_insert_code(ins_len);
     let (copy_c, copy_ex, copy_nb) = find_copy_code(copy_len);
     let (iac, dcode, dist_ex, dist_nb) = encode_br_distance_with_ring(dist, ins_c, copy_c, last_dist);
+    cmds.push(BrCmd { lit_start: anchor as u32, ins_len: ins_len as u32, iac, ins_ex: ins_ex as u16, copy_ex: copy_ex as u16, dist_ex, dcode, ins_nb, copy_nb, dist_nb });
+}
+#[inline(always)]
+fn push_br_static_dict_cmd(cmds: &mut Vec<BrCmd>, anchor: usize, pos: usize, (clen, widx, tid): (usize, usize, usize), max_dist: usize) {
+    let ins_len = pos - anchor;
+    let (ins_c, ins_ex, ins_nb) = find_insert_code(ins_len);
+    let (copy_c, copy_ex, copy_nb) = find_copy_code(clen);
+    let iac = combine_iac(ins_c, copy_c);
+    let word_id = (tid << usize::from(DICT_SIZE_BITS[clen])) | widx;
+    let (dcode, dist_ex, dist_nb) = encode_br_distance(max_dist + 1 + word_id);
+    // Static dictionary matches (dist > max_dist) do NOT push into `last_dist`.
     cmds.push(BrCmd { lit_start: anchor as u32, ins_len: ins_len as u32, iac, ins_ex: ins_ex as u16, copy_ex: copy_ex as u16, dist_ex, dcode, ins_nb, copy_nb, dist_nb });
 }
 /// Single contiguous heap-allocated scratch buffer for Brotli Huffman tree building and context modeling.
@@ -3902,17 +3910,8 @@ impl BrotliEncInner {
             if let Some((tlen, clen, widx, tid)) = dict_hit {
                 misses = 0;
                 matched_bytes += tlen;
-                let ins_len = pos - anchor;
-                let (ins_c, ins_ex, ins_nb) = find_insert_code(ins_len);
-                let (copy_c, copy_ex, copy_nb) = find_copy_code(clen);
-                let iac = combine_iac(ins_c, copy_c);
-                let total_before_copy = stream_base.saturating_add(pos - start).saturating_add(dict_prefix_len);
-                let max_dist = total_before_copy.min(BR_ENC_WIN_SIZE);
-                let word_id = (tid << usize::from(DICT_SIZE_BITS[clen])) | widx;
-                let sdist = max_dist + 1 + word_id;
-                let (dcode, dist_ex, dist_nb) = encode_br_distance(sdist);
-                // Static dictionary matches (dist > max_dist) do NOT push into `last_dist`.
-                self.cmds.push(BrCmd { lit_start: anchor as u32, ins_len: ins_len as u32, iac, ins_ex: ins_ex as u16, copy_ex: copy_ex as u16, dist_ex, dcode, ins_nb, copy_nb, dist_nb });
+                let max_dist = stream_base.saturating_add(pos - start).saturating_add(dict_prefix_len).min(BR_ENC_WIN_SIZE);
+                push_br_static_dict_cmd(&mut self.cmds, anchor, pos, (clen, widx, tid), max_dist);
                 self.hc.insert_intermediate(win, pos, tlen, win_base, use_prev);
                 pos += tlen;
                 anchor = pos;
@@ -4103,15 +4102,7 @@ impl BrotliEncoder {
                     {
                         misses = 0;
                         matched += tlen;
-                        let ins_len = pos - anchor;
-                        let (ins_c, ins_ex, ins_nb) = find_insert_code(ins_len);
-                        let (copy_c, copy_ex, copy_nb) = find_copy_code(clen);
-                        let iac = combine_iac(ins_c, copy_c);
-                        let max_dist = pos.min(BR_ENC_WIN_SIZE);
-                        let word_id = (tid << usize::from(DICT_SIZE_BITS[clen])) | widx;
-                        let sdist = max_dist + 1 + word_id;
-                        let (dcode, dist_ex, dist_nb) = encode_br_distance(sdist);
-                        cmds.push(BrCmd { lit_start: anchor as u32, ins_len: ins_len as u32, iac, ins_ex: ins_ex as u16, copy_ex: copy_ex as u16, dist_ex, dcode, ins_nb, copy_nb, dist_nb });
+                        push_br_static_dict_cmd(cmds, anchor, pos, (clen, widx, tid), pos.min(BR_ENC_WIN_SIZE));
                         pos += tlen;
                         anchor = pos;
                     } else if best_len >= 4 {
