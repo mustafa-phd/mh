@@ -84,7 +84,12 @@ fn parse_args<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<(usiz
 fn main() -> ExitCode {
     let (iters, seed, help) = parse_args(std::env::args().skip(1)).unwrap_or_else(die_arg);
     if help {
-        println!("Usage: fuzz_all [--iters <N>] [--seed <u64>]\n\nOptions:\n  --iters <N>    Total fuzzing iterations across all modes (default: 500).\n  --seed <u64>   Deterministic PRNG seed.\n  -h, --help     Print this help message and exit.");
+        println!(concat!(
+            "Usage: fuzz_all [--iters <N>] [--seed <u64>]\n\nOptions:\n",
+            "  --iters <N>    Total fuzzing iterations across all modes (default: 500).\n",
+            "  --seed <u64>   Deterministic PRNG seed.\n",
+            "  -h, --help     Print this help message and exit."
+        ));
         return ExitCode::SUCCESS;
     }
     let r = run_fuzz_all(iters, seed);

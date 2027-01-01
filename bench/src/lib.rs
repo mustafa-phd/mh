@@ -215,21 +215,46 @@ use timing::bench_ns_per_iter;
 #[cfg(test)]
 use timing::lower_quartile;
 
-#[macro_export]
-macro_rules! items { ($($i:item)*) => {$($i)*}; }
 macro_rules! ensure { ($c:expr, $($a:tt)+) => { if !($c) { return Err(format!($($a)+)); } }; }
 macro_rules! eager_len { ($($n:ident, $c:ty, $f:ident);*) => {$(#[inline] pub fn $n(w: &[u8], cfg: &$c) -> usize { let mut n = 0; $f(black_box(w), cfg, |s| n += s.len()).unwrap(); n })*}; }
 macro_rules! pub_structs { ($($v:vis $n:ident: $($f:ident: $t:ty),+);* $(;)?) => {$(#[derive(Debug, Clone, PartialEq)] $v struct $n { $($v $f: $t),+ })*}; }
 macro_rules! impl_sd {
-    ($($ty:ty => $a:expr $(, $e:tt)?);* $(;)?) => {$(impl StepDecoder for $ty { const ADVANCE_ON_DATA_BOUNDARY: bool = $a; #[inline] fn step_slice<'a>(&mut self, b: &'a [u8]) -> Step<'a> { self.step(b).unwrap() } $(impl_sd!(@e $e);)? })*};
-    (@e eof) => { #[inline] fn finish_eof_ok(&mut self) { self.finish_eof().unwrap(); } #[inline] fn is_done_ok(&self) -> bool { self.is_done() } };
+    ($($ty:ty => $a:expr $(, $e:tt)?);* $(;)?) => {
+        $(
+            impl StepDecoder for $ty {
+                const ADVANCE_ON_DATA_BOUNDARY: bool = $a;
+                #[inline]
+                fn step_slice<'a>(&mut self, b: &'a [u8]) -> Step<'a> {
+                    self.step(b).unwrap()
+                }
+                $(impl_sd!(@e $e);)?
+            }
+        )*
+    };
+    (@e eof) => {
+        #[inline]
+        fn finish_eof_ok(&mut self) {
+            self.finish_eof().unwrap();
+        }
+        #[inline]
+        fn is_done_ok(&self) -> bool {
+            self.is_done()
+        }
+    };
 }
 
 pub const SCHEMA_VERSION: u32 = 1;
 const DEFAULT_MAX_REGRESSION_PCT: f64 = 5.0;
 const DEFAULT_MIN_DELTA_NS: f64 = 1.5;
 const CONFIRM_RERUNS: usize = 2;
-pub const REQ_B430: &[u8] = b"GET /cookies HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nConnection: keep-alive\r\nCache-Control: max-age=0\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nUser-Agent: Mozilla/5.0 (Windows NT 6.1; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/24.0.1312.56 Safari/537.17\r\nAccept-Encoding: gzip,deflate,sdch\r\nAccept-Language: en-US,en;q=0.8\r\nAccept-Charset: ISO-8859-1,utf-8;q=0.7,*;q=0.3\r\nCookie: name=wookie\r\n\r\n";
+pub const REQ_B430: &[u8] = concat!(
+    "GET /cookies HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nConnection: keep-alive\r\nCache-Control: max-age=0\r\n",
+    "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n",
+    "User-Agent: Mozilla/5.0 (Windows NT 6.1; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/24.0.1312.56 Safari/537.17\r\n",
+    "Accept-Encoding: gzip,deflate,sdch\r\nAccept-Language: en-US,en;q=0.8\r\n",
+    "Accept-Charset: ISO-8859-1,utf-8;q=0.7,*;q=0.3\r\nCookie: name=wookie\r\n\r\n"
+)
+.as_bytes();
 pub trait DiffReport {
     fn has_failures(&self) -> bool;
     fn exit_code(&self) -> ExitCode {
@@ -465,10 +490,51 @@ pub fn build_http_request_payloads(med: &'static str, pico: bool) -> Vec<(&'stat
     (0..38).for_each(|i| _ = write!(hdr40, "X-Header-{i:02}: value-{i:02}-padding-padding-padding-padding\r\n"));
     hdr40.extend_from_slice(b"Cookie: session=abcdefghijklmnopqrstuvwxyz0123456789\r\n\r\n");
     (0..8).for_each(|i| _ = write!(big, "Cookie: c{i}={rep}\r\n"));
-    big.extend_from_slice(b"User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8\r\nAccept-Language: en-US,en;q=0.9,ar;q=0.8\r\n\r\n");
-    let mut out = vec![("tiny", b"GET /inde HTTP/1.1\r\nHost: example.com\r\n\r\n".to_vec()), ("small", b"GET / HTTP/1.0\r\nHost: example.com\r\nCookie: session=60; user_id=1\r\n\r\n".to_vec()), (med, b"GET /wp-content/uploads/2010/03/hello-kitty-darth-vader-pink.jpg HTTP/1.1\r\nHost: www.example.com\r\nUser-Agent: Mozilla/5.0\r\nAccept: text/html\r\n\r\n".to_vec()), ("b430", REQ_B430.to_vec()), ("browser", b"GET /wp-content/uploads/2010/03/hello-kitty-darth-vader-pink.jpg HTTP/1.1\r\nHost: www.example.com\r\nUser-Agent: Mozilla/5.0 (Macintosh; U; Intel Mac OS X 10.6; ja-JP-mac; rv:1.9.2.3) Gecko/20100401 Firefox/3.6.3\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nAccept-Language: ja,en-us;q=0.7,en;q=0.3\r\nAccept-Encoding: gzip,deflate\r\nAccept-Charset: Shift_JIS,utf-8;q=0.7,*;q=0.7\r\nKeep-Alive: 115\r\nConnection: keep-alive\r\nCookie: a=1; b=2\r\nX-Extra-Header: some-padding-value-to-reach-browser-size-0123456789\r\n\r\n".to_vec())];
+    big.extend_from_slice(
+        concat!(
+            "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36\r\n",
+            "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8\r\n",
+            "Accept-Language: en-US,en;q=0.9,ar;q=0.8\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    let mut out = vec![
+        ("tiny", b"GET /inde HTTP/1.1\r\nHost: example.com\r\n\r\n".to_vec()),
+        ("small", b"GET / HTTP/1.0\r\nHost: example.com\r\nCookie: session=60; user_id=1\r\n\r\n".to_vec()),
+        (med, b"GET /wp-content/uploads/2010/03/hello-kitty-darth-vader-pink.jpg HTTP/1.1\r\nHost: www.example.com\r\nUser-Agent: Mozilla/5.0\r\nAccept: text/html\r\n\r\n".to_vec()),
+        ("b430", REQ_B430.to_vec()),
+        (
+            "browser",
+            concat!(
+                "GET /wp-content/uploads/2010/03/hello-kitty-darth-vader-pink.jpg HTTP/1.1\r\n",
+                "Host: www.example.com\r\n",
+                "User-Agent: Mozilla/5.0 (Macintosh; U; Intel Mac OS X 10.6; ja-JP-mac; rv:1.9.2.3) Gecko/20100401 Firefox/3.6.3\r\n",
+                "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n",
+                "Accept-Language: ja,en-us;q=0.7,en;q=0.3\r\nAccept-Encoding: gzip,deflate\r\n",
+                "Accept-Charset: Shift_JIS,utf-8;q=0.7,*;q=0.7\r\nKeep-Alive: 115\r\nConnection: keep-alive\r\n",
+                "Cookie: a=1; b=2\r\nX-Extra-Header: some-padding-value-to-reach-browser-size-0123456789\r\n\r\n"
+            )
+            .as_bytes()
+            .to_vec(),
+        ),
+    ];
     if pico {
-        out.push(("pico", b"GET /wp-content/uploads/2010/03/hello-kitty-darth-vader-pink.jpg HTTP/1.1\r\nHost: www.kittyhell.com\r\nUser-Agent: Mozilla/5.0 (Macintosh; U; Intel Mac OS X 10.6; ja-JP-mac; rv:1.9.2.3) Gecko/20100401 Firefox/3.6.3 Pathtraq/0.9\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nAccept-Language: ja,en-us;q=0.7,en;q=0.3\r\nAccept-Encoding: gzip,deflate\r\nAccept-Charset: Shift_JIS,utf-8;q=0.7,*;q=0.7\r\nKeep-Alive: 115\r\nConnection: keep-alive\r\nCookie: wp_ozh_wsa_visits=2; wp_ozh_wsa_visit_lasttime=xxxxxxxxxx; __utma=xxxxxxxxx.xxxxxxxxxx.xxxxxxxxxx.xxxxxxxxxx.xxxxxxxxxx.x; __utmz=xxxxxxxxx.xxxxxxxxxx.x.x.utmccn=(referral)|utmcsr=reader.livedoor.com|utmcct=/reader/|utmcmd=referral\r\n\r\n".to_vec()));
+        out.push((
+            "pico",
+            concat!(
+                "GET /wp-content/uploads/2010/03/hello-kitty-darth-vader-pink.jpg HTTP/1.1\r\n",
+                "Host: www.kittyhell.com\r\n",
+                "User-Agent: Mozilla/5.0 (Macintosh; U; Intel Mac OS X 10.6; ja-JP-mac; rv:1.9.2.3) Gecko/20100401 Firefox/3.6.3 Pathtraq/0.9\r\n",
+                "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n",
+                "Accept-Language: ja,en-us;q=0.7,en;q=0.3\r\nAccept-Encoding: gzip,deflate\r\n",
+                "Accept-Charset: Shift_JIS,utf-8;q=0.7,*;q=0.7\r\nKeep-Alive: 115\r\nConnection: keep-alive\r\n",
+                "Cookie: wp_ozh_wsa_visits=2; wp_ozh_wsa_visit_lasttime=xxxxxxxxxx; ",
+                "__utma=xxxxxxxxx.xxxxxxxxxx.xxxxxxxxxx.xxxxxxxxxx.xxxxxxxxxx.x; ",
+                "__utmz=xxxxxxxxx.xxxxxxxxxx.x.x.utmccn=(referral)|utmcsr=reader.livedoor.com|utmcct=/reader/|utmcmd=referral\r\n\r\n"
+            )
+            .as_bytes()
+            .to_vec(),
+        ));
     }
     out.extend([("hdr40", hdr40), ("big", big)]);
     out
@@ -525,7 +591,16 @@ impl BaselineCli {
     }
 }
 pub fn baseline_usage_options() -> &'static str {
-    "  --json                        Emit deterministic JSON results to stdout instead of tables.\n  --save-baseline <path>        Write deterministic JSON baseline snapshot to <path>.\n  --compare-baseline <path>     Compare current run against baseline JSON at <path>.\n  --max-regression-pct <f64>    Max allowed % slowdown before failing (default: 5.0).\n  --min-delta-ns <f64>          Min absolute ns slowdown floor before failing (default: 1.5).\n  --gate-all                    Also gate reference rows (competitors/synthetic) against thresholds.\n  --iters <N>                   Run exact N iterations per workload instead of timed rounds.\n  -h, --help                    Print this help message and exit."
+    concat!(
+        "  --json                        Emit deterministic JSON results to stdout instead of tables.\n",
+        "  --save-baseline <path>        Write deterministic JSON baseline snapshot to <path>.\n",
+        "  --compare-baseline <path>     Compare current run against baseline JSON at <path>.\n",
+        "  --max-regression-pct <f64>    Max allowed % slowdown before failing (default: 5.0).\n",
+        "  --min-delta-ns <f64>          Min absolute ns slowdown floor before failing (default: 1.5).\n",
+        "  --gate-all                    Also gate reference rows (competitors/synthetic) against thresholds.\n",
+        "  --iters <N>                   Run exact N iterations per workload instead of timed rounds.\n",
+        "  -h, --help                    Print this help message and exit."
+    )
 }
 fn parse_baseline_args<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<BaselineCli, String> {
     let mut cli = BaselineCli::default();
@@ -588,7 +663,16 @@ pub fn parse_proto_args<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Re
 fn init_proto_cli(binary: &str) -> Option<(ProtoCli, Option<BenchReport>)> {
     let cli = parse_proto_args(std::env::args().skip(1)).unwrap_or_else(die_arg);
     if cli.base.help {
-        return (println!("Usage: {binary} [OPTIONS]\n\nOptions:\n  --tsv                         Emit tab-separated rows (workload\\tns_per_op\\tgibs) to stdout.\n  --export-payloads <dir>       Export binary wire payloads + manifest.tsv to <dir>.\n{}", baseline_usage_options()), None).1;
+        println!(
+            concat!(
+                "Usage: {binary} [OPTIONS]\n\nOptions:\n",
+                "  --tsv                         Emit tab-separated rows (workload\\tns_per_op\\tgibs) to stdout.\n",
+                "  --export-payloads <dir>       Export binary wire payloads + manifest.tsv to <dir>.\n{opts}"
+            ),
+            binary = binary,
+            opts = baseline_usage_options()
+        );
+        return None;
     }
     FIXED_ITERS_OVERRIDE.store(cli.base.iters.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
     Some((cli.clone(), preload_baseline(&cli.base, binary).unwrap_or_else(die_arg)))
@@ -1057,7 +1141,7 @@ pub fn decode_base64_standard(input: &str) -> Result<Vec<u8>, String> {
 
 #[path = "../competitors_ext/common/proc_metrics.rs"]
 mod proc_metrics;
-pub use proc_metrics::{percentile_us, read_proc_pss_kib, read_proc_rss_kib};
+pub use proc_metrics::{percentile_us, read_proc_pss_kib, read_proc_rss_kib, scheduled_instant, PeakMemSample, PeakProcMemSampler};
 fn parse_json(input: &str) -> Result<BenchReport, String> {
     let (root, mut bin, mut ver, mut res) = (parse_json_value(input)?, None, None, None);
     for (f, v) in root.as_obj().ok_or("obj")? {
@@ -1169,7 +1253,16 @@ fn compare_reports_with_gate_all(base: &BenchReport, curr: &BenchReport, max_pct
     Ok(ComparisonReport { binary: curr.binary.clone(), max_regression_pct: max_pct, min_delta_ns: min_ns, gate_all, rows, missing_in_baseline: miss_b, missing_in_current })
 }
 eager_len!(eager_chunked_len, BodyConfig, decode_chunked_with; eager_secure_chunked_len, SecureBodyConfig, decode_secure_chunked_with);
-impl_sd!(ChunkedDecoder => false; SecureChunkedDecoder => false; ClDecoder => true; SecureClDecoder => true; BodyDecoder => true, eof; SecureBodyDecoder => true, eof; CloseDelimitedDecoder => true, eof; SecureCloseDelimitedDecoder => true, eof);
+impl_sd!(
+    ChunkedDecoder => false;
+    SecureChunkedDecoder => false;
+    ClDecoder => true;
+    SecureClDecoder => true;
+    BodyDecoder => true, eof;
+    SecureBodyDecoder => true, eof;
+    CloseDelimitedDecoder => true, eof;
+    SecureCloseDelimitedDecoder => true, eof
+);
 pub_structs! {
     pub BenchEntry: key: String, payload_bytes: usize, ns_per_iter: f64, role: BenchRole;
     pub BenchReport: binary: String, schema_version: u32, results: Vec<BenchEntry>;

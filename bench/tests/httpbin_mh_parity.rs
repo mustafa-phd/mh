@@ -164,7 +164,13 @@ fn httpbin_mh_122_scenarios_full_endpoint_parity() {
     assert!(r_bin.text().contains("data:application/octet-stream;base64,/wD+"));
     let r_form = srv.request("POST", "/post", &[("Content-Type", "application/x-www-form-urlencoded")], b"k1=v1&k2=a+b");
     assert!(r_form.text().contains("\"k1\": \"v1\"") && r_form.text().contains("\"k2\": \"a b\""));
-    let mp_body = b"--BOUND\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nhello\r\n--BOUND\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\nfile1\r\n--BOUND\r\nContent-Disposition: form-data; name=\"f\"; filename=\"b.txt\"\r\n\r\nfile2\r\n--BOUND--\r\n";
+    let mp_body = concat!(
+        "--BOUND\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nhello\r\n",
+        "--BOUND\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\nfile1\r\n",
+        "--BOUND\r\nContent-Disposition: form-data; name=\"f\"; filename=\"b.txt\"\r\n\r\nfile2\r\n",
+        "--BOUND--\r\n"
+    )
+    .as_bytes();
     let r_mp = srv.request("POST", "/post", &[("Content-Type", "multipart/form-data; boundary=BOUND")], mp_body);
     assert_eq!(r_mp.status, 200);
     assert!(r_mp.text().contains("\"field\": \"hello\"") && r_mp.text().contains("\"file1\"") && r_mp.text().contains("\"file2\""));

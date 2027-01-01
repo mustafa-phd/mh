@@ -1,7 +1,7 @@
 //! Minimal zero-dependency RFC 9113 HTTP/2 (`h2c` prior-knowledge) multiplexed client
 //! and baseline server for `e2e_servers` (compiles offline with `rustc --edition 2024`).
 
-use crate::e2e_common::{connect_tcp_stream, run_concurrent_workers_raw, scheduled_instant};
+use crate::e2e_common::{connect_tcp_stream, run_concurrent_workers_sampled, scheduled_instant, PeakMemSample};
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -239,8 +239,8 @@ fn run_h2c_worker_phase(
 }
 
 /// Drives concurrent multiplexed HTTP/2 (`h2c` prior-knowledge) load against `addr`.
-pub fn drive_h2c_load(addr: SocketAddr, iters: usize, warmup: usize, concurrency: usize, h2_in_flight: usize, target_rps: usize) -> Result<(Vec<u64>, Duration), String> {
-    let (mut all, wall) = run_concurrent_workers_raw(concurrency, iters, "h2c", move |worker_idx, gate| {
+pub fn drive_h2c_load(addr: SocketAddr, iters: usize, warmup: usize, concurrency: usize, h2_in_flight: usize, target_rps: usize, server_pid: Option<u32>) -> Result<(Vec<u64>, Duration, PeakMemSample), String> {
+    let (mut all, wall, peak_mem) = run_concurrent_workers_sampled(concurrency, iters, "h2c", server_pid, move |worker_idx, gate| {
         let mut st = connect_tcp_stream(addr, "h2c")?;
         let mut init = Vec::with_capacity(64);
         init.extend_from_slice(H2_PREFACE);
@@ -268,7 +268,7 @@ pub fn drive_h2c_load(addr: SocketAddr, iters: usize, warmup: usize, concurrency
         Ok(samples)
     })?;
     all.sort_unstable();
-    Ok((all, wall))
+    Ok((all, wall, peak_mem))
 }
 
 /// Baseline zero-dependency HTTP/2 (`h2c` prior-knowledge) loopback server returning `200 OK` + `body`.

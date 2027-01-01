@@ -10,7 +10,17 @@ use marbhttp_h3::{parse_h3_frame, validate_h3_request, QpackDecoder, QpackScratc
 use marbhttp_header_secure::SecureConfig;
 use std::process::ExitCode;
 
-const RESP_SAMPLE: &[u8] = b"HTTP/1.1 200 OK\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\nServer: marbhttp/0.1\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 128\r\nConnection: keep-alive\r\nCache-Control: no-store\r\nX-Request-Id: req-0192837465\r\n\r\n";
+const RESP_SAMPLE: &[u8] = concat!(
+    "HTTP/1.1 200 OK\r\n",
+    "Date: Tue, 22 Dec 2026 16:00:00 GMT\r\n",
+    "Server: marbhttp/0.1\r\n",
+    "Content-Type: application/json; charset=utf-8\r\n",
+    "Content-Length: 128\r\n",
+    "Connection: keep-alive\r\n",
+    "Cache-Control: no-store\r\n",
+    "X-Request-Id: req-0192837465\r\n\r\n"
+)
+.as_bytes();
 const CHUNKED_SAMPLE: &[u8] = b"4;ext=1\r\nWiki\r\n5\r\npedia\r\n0\r\nX-Checksum: sha256=abc\r\n\r\n";
 const BODY_SAMPLE: &[u8] = b"0123456789abcdef\r\nhello-world-body";
 const RANGE_SAMPLE: &[u8] = b"bytes=0-499, 500-999, -200, 9000-";

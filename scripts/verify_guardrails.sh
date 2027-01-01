@@ -1007,7 +1007,7 @@ if os.path.isfile(fetch_script_path) and os.path.isfile(rfc_conf_path):
             fetched_suites.add("wpt-cors")
         else:
             fetched_suites.add(name)
-    m_official = re.search(r'fn\s+run_official_corpora\b.*?\n    \}', rfc_text, re.DOTALL)
+    m_official = re.search(r'fn\s+run_official_corpora\b.*?\n\}', rfc_text, re.DOTALL)
     consumed_suites = set()
     if m_official:
         consumed_suites = set(re.findall(r'\("([a-z0-9-]+)",\s*(?:dir\.join|wpt_)', m_official.group(0)))

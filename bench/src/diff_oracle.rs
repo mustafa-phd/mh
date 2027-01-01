@@ -182,10 +182,39 @@ pub fn parse_fuzz_cli<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I, default
     let (iters, seed, help) = parse_fuzz_flags(args, true)?;
     Ok((iters.unwrap_or(default_iters), seed.unwrap_or(default_seed), help))
 }
-const SEED_HTTP1_REQ: &str = "GET /inde HTTP/1.1\r\nHost: example.com\r\n\r\n|GET / HTTP/1.0\r\nHost: example.com\r\nCookie: session=60; user_id=1\r\n\r\n|GET /cookies HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nConnection: keep-alive\r\nCache-Control: max-age=0\r\nAccept: text/html\r\nCookie: name=wookie\r\n\r\n|POST /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 5\r\n\r\nhello|POST /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 7\r\nTransfer-Encoding: chunked\r\n\r\n|POST /x HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: chunked\r\nContent-Length: 7\r\n\r\n|POST /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n|POST /x HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: gzip, chunked\r\n\r\n|GET / HTTP/1.1\r\nHost: a.com\r\nHost: b.com\r\n\r\n|GET / HTTP/1.1\r\nHost: a.com\r\nX_Bad: v\r\n\r\n|GET / HTTP/1.1\r\nHost: a.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQCAAAAAAIAAAAA\r\n\r\n";
-const SEED_HTTP1_RESP: &str = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n|HTTP/1.1 204 No Content\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\n\r\n|HTTP/1.0 404 Not Found\r\nServer: mh\r\nConnection: close\r\n\r\n|HTTP/1.1 200 \r\nTransfer-Encoding: chunked\r\nX-Trace: 123\r\n\r\n|HTTP/1.1 100 Continue\r\n\r\n|HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n|HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nContent-Length: 10\r\n\r\n";
-const SEED_CHUNKED: &str = "0\r\n\r\n|5\r\nhello\r\n0\r\n\r\n|4;ext=1\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n|a\r\n0123456789\r\n0\r\nX-Checksum: abc123\r\nX-Sig: def456\r\n\r\n|3\r\nabc\r\n0\r\nContent-Length: 3\r\n\r\n|2\r\nhi\r\n0\r\nX_Under: val\r\n\r\n";
-const SEED_RANGE: &str = "bytes=0-499|bytes=500-999, 1000-1499|bytes=-500|bytes=9500-|bytes=0-0, -1|BYTES=10-20, 30-|bytes=99999-100000|bytes=10-5|items=0-5|bytes 0-499/1234|bytes */1234|\"etag-v1\"|bytes=0-0|bytes=-0|bytes=18446744073709551615-|bytes=18446744073709551616-0|bytes=,|items=0-1|bytes=0-1, 2-3, -4|bytes=0-9, 5-15, 10-20";
+const SEED_HTTP1_REQ: &str = concat!(
+    "GET /inde HTTP/1.1\r\nHost: example.com\r\n\r\n|",
+    "GET / HTTP/1.0\r\nHost: example.com\r\nCookie: session=60; user_id=1\r\n\r\n|",
+    "GET /cookies HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nConnection: keep-alive\r\nCache-Control: max-age=0\r\nAccept: text/html\r\nCookie: name=wookie\r\n\r\n|",
+    "POST /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 5\r\n\r\nhello|",
+    "POST /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 7\r\nTransfer-Encoding: chunked\r\n\r\n|",
+    "POST /x HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: chunked\r\nContent-Length: 7\r\n\r\n|",
+    "POST /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n|",
+    "POST /x HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: gzip, chunked\r\n\r\n|",
+    "GET / HTTP/1.1\r\nHost: a.com\r\nHost: b.com\r\n\r\n|",
+    "GET / HTTP/1.1\r\nHost: a.com\r\nX_Bad: v\r\n\r\n|",
+    "GET / HTTP/1.1\r\nHost: a.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQCAAAAAAIAAAAA\r\n\r\n"
+);
+const SEED_HTTP1_RESP: &str = concat!(
+    "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n|",
+    "HTTP/1.1 204 No Content\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\n\r\n|",
+    "HTTP/1.0 404 Not Found\r\nServer: mh\r\nConnection: close\r\n\r\n|",
+    "HTTP/1.1 200 \r\nTransfer-Encoding: chunked\r\nX-Trace: 123\r\n\r\n|",
+    "HTTP/1.1 100 Continue\r\n\r\n|",
+    "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n|",
+    "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nContent-Length: 10\r\n\r\n"
+);
+const SEED_CHUNKED: &str = concat!(
+    "0\r\n\r\n|5\r\nhello\r\n0\r\n\r\n|4;ext=1\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n|",
+    "a\r\n0123456789\r\n0\r\nX-Checksum: abc123\r\nX-Sig: def456\r\n\r\n|",
+    "3\r\nabc\r\n0\r\nContent-Length: 3\r\n\r\n|2\r\nhi\r\n0\r\nX_Under: val\r\n\r\n"
+);
+const SEED_RANGE: &str = concat!(
+    "bytes=0-499|bytes=500-999, 1000-1499|bytes=-500|bytes=9500-|bytes=0-0, -1|BYTES=10-20, 30-|",
+    "bytes=99999-100000|bytes=10-5|items=0-5|bytes 0-499/1234|bytes */1234|\"etag-v1\"|bytes=0-0|",
+    "bytes=-0|bytes=18446744073709551615-|bytes=18446744073709551616-0|bytes=,|items=0-1|",
+    "bytes=0-1, 2-3, -4|bytes=0-9, 5-15, 10-20"
+);
 const SEED_COND: &str = concat!(
     "Wed, 21 Oct 2015 07:28:00 GMT|Sunday, 06-Nov-94 08:49:37 GMT|Sun Nov  6 08:49:37 1994|",
     "Thu, 29 Feb 2024 23:59:60 GMT|Thu, 29 Feb 2023 00:00:00 GMT|\"v1\"|W/\"v1\"|\"a\", W/\"b\", \"c\"|*|",
@@ -213,7 +242,11 @@ const SEED_COND: &str = concat!(
     "match=\"/app/*.js\", match-dest=(\"script\"), id=\"v1\", type=raw|",
     ":WlpZWlpZWlpZWlpZWlpZWlpZWlpZWlpZWlpZWlpZWlo=:|:MIIDBA==:, :MIIDBQ==:"
 );
-const SEED_URI: &str = "/v1/items?a=1&b=2&empty=&flag|/a/b/../c/./d|/%2e%2e/etc/passwd|https://api.example.com:8443/path?k=v|http://[::1]:8080/x|http://evil.com\\@good.com/|example.com:443|[2001:db8::1]:443|127.0.0.1:80|*|../g|//cdn.example.com/a/b|?q=a+b%2Bc#frag";
+const SEED_URI: &str = concat!(
+    "/v1/items?a=1&b=2&empty=&flag|/a/b/../c/./d|/%2e%2e/etc/passwd|",
+    "https://api.example.com:8443/path?k=v|http://[::1]:8080/x|http://evil.com\\@good.com/|",
+    "example.com:443|[2001:db8::1]:443|127.0.0.1:80|*|../g|//cdn.example.com/a/b|?q=a+b%2Bc#frag"
+);
 const SEED_H2: &[&[u8]] = &[
     b"",
     b"\x00\x00\x00\x04\x01\x00\x00\x00\x00",
@@ -515,14 +548,30 @@ macro_rules! impl_oracle {
                 fn parse_strict(b: &[u8]) -> ParseVerdict<MsgSnapshot> { hp_call!(marbhttp_header, $ty, b, |$m| $hp_e) }
                 fn parse_httparse(b: &[u8]) -> ParseVerdict<MsgSnapshot> { hp_call!(httparse, $ty, b, |$m| $hp_e) }
                 fn parse_span_raw($b1: &[u8]) -> Result<(MsgSnapshot, $st), SpanError> { let mut $o1 = <$st>::default(); let $c1 = $sp($b1, &mut $o1)?; let snap = $sp_e; Ok((snap, $o1)) }
-                fn parse_ntex($b2: &[u8]) -> ParseVerdict<MsgSnapshot> { let mut $r2 = ntex_httparse::$ty::default(); match ntex_hdrs($b2, $r2.parse($b2)) { Ok(($c2, $h2)) => ParseVerdict::Complete($nx_e), Err(v) => v } }
+                fn parse_ntex($b2: &[u8]) -> ParseVerdict<MsgSnapshot> {
+                    let mut $r2 = ntex_httparse::$ty::default();
+                    match ntex_hdrs($b2, $r2.parse($b2)) {
+                        Ok(($c2, $h2)) => ParseVerdict::Complete($nx_e),
+                        Err(v) => v,
+                    }
+                }
                 fn parse_secure_raw(b: &[u8]) -> ($st, Result<$sst, SecureError>) { let mut o = <$st>::default(); let r = $secd(b, &mut o); (o, r) }
-                fn secure_info(o: &$st, res: &Result<$sst, SecureError>) -> Option<(usize, usize, usize, u16)> { if let Ok($sst::Complete($s3)) = res { Some(($s3.consumed, $s3.header_count, o.count, $code_e)) } else { None } }
+                fn secure_info(o: &$st, res: &Result<$sst, SecureError>) -> Option<(usize, usize, usize, u16)> {
+                    if let Ok($sst::Complete($s3)) = res {
+                        Some(($s3.consumed, $s3.header_count, o.count, $code_e))
+                    } else {
+                        None
+                    }
+                }
                 fn verify_framing_parity_parsed(buf: &[u8], msg: &$st, sec: &($st, Result<$sst, SecureError>)) -> Result<(), String> { $fp(buf, msg, sec) }
                 fn verify_resume(buf: &[u8], seed: usize, sp: &Result<(MsgSnapshot, $st), SpanError>, sec: &($st, Result<$sst, SecureError>)) -> Result<(), String> {
                     let (snap, mut o2, mut c) = (|$b1: &[u8], $o1: &$st, $c1: usize| $sp_e, <$st>::default(), ParseCursor::default());
                     let res = drive_res(buf.len(), seed, Err(SpanError::Incomplete), |k| $sr(&buf[..k], &mut o2, &mut c), |r| *r == Err(SpanError::Incomplete));
-                    match (sp, res) { (Ok((s1, _)), Ok(n2)) => ceq("resume snap", s1, &snap(buf, &o2, n2))?, (Err(e1), Err(e2)) if *e1 == e2 => {} (a, b) => return Err(format!("resume: {:?} vs {b:?}", a.as_ref().map(|(s, _)| s))) }
+                    match (sp, res) {
+                        (Ok((s1, _)), Ok(n2)) => ceq("resume snap", s1, &snap(buf, &o2, n2))?,
+                        (Err(e1), Err(e2)) if *e1 == e2 => {}
+                        (a, b) => return Err(format!("resume: {:?} vs {b:?}", a.as_ref().map(|(s, _)| s))),
+                    }
                     let (cfg, mut s2, mut sc) = (SecureConfig::default(), <$st>::default(), ParseCursor::default());
                     let res_s = drive_res(buf.len(), seed.wrapping_add($off), Ok($sst::Partial), |k| $secr(&buf[..k], &mut s2, &mut sc, &cfg), |r| matches!(r, Ok($sst::Partial)));
                     ceq("secure resume", &sec.1, &res_s)?;
@@ -534,7 +583,9 @@ macro_rules! impl_oracle {
         };
     }
 impl_oracle! {
-    RequestOracle, "REQ", false, Request, SpanReq, 7, span::parse_request, span::parse_request_resume, span::parse_request_secure_resume, span::parse_request_secure_default, SecureStatus, SecureOutcome, verify_request_framing_parity_parsed,
+    RequestOracle, "REQ", false, Request, SpanReq, 7,
+    span::parse_request, span::parse_request_resume, span::parse_request_secure_resume, span::parse_request_secure_default,
+    SecureStatus, SecureOutcome, verify_request_framing_parity_parsed,
     |m| (0, m.method.unwrap_or("").as_bytes(), m.path.unwrap_or("").as_bytes()),
     |b, o, c| MsgSnapshot::new(c, o.version, 0, o.method_slice(b), o.path_slice(b), o.headers_iter(b).map(|(k, v)| (k.to_vec(), v.to_vec())).collect()),
     |b, r, c, h| MsgSnapshot::new(c, r.version, 0, &b[r.method.start..r.method.end], &b[r.path.start..r.path.end], h), |_s| 0;
@@ -586,12 +637,19 @@ impl_oracle! {
             }
         }
         let abs = b"X-Marb-Diff-Oracle-Absent-Header";
-        ensure!(s.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(abs)) || (lazy::get_header(b, &h, abs).is_none() && matches!(lazy::get_header_checked(b, &h, abs), Ok(None)) && lazy::get_all(b, &h, abs).next().is_none()), "lazy absent"); Ok(())
+        let has_abs = s.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(abs));
+        let lazy_abs = lazy::get_header(b, &h, abs).is_none()
+            && matches!(lazy::get_header_checked(b, &h, abs), Ok(None))
+            && lazy::get_all(b, &h, abs).next().is_none();
+        ensure!(has_abs || lazy_abs, "lazy absent");
+        Ok(())
     }
     fn lazy_consumed(b: &[u8]) -> Option<usize> { lazy::parse_head(b).ok().map(|(_, n)| n) }
 }
 impl_oracle! {
-    ResponseOracle, "RESP", true, Response, SpanResp, 11, span::parse_response, span::parse_response_resume, span::parse_response_secure_resume, span::parse_response_secure_default, SecureResponseStatus, SecureResponseOutcome, verify_response_framing_parity_parsed,
+    ResponseOracle, "RESP", true, Response, SpanResp, 11,
+    span::parse_response, span::parse_response_resume, span::parse_response_secure_resume, span::parse_response_secure_default,
+    SecureResponseStatus, SecureResponseOutcome, verify_response_framing_parity_parsed,
     |m| (m.code.unwrap_or(0), &b""[..], m.reason.unwrap_or("").as_bytes()),
     |b, o, c| MsgSnapshot::new(c, o.version, o.code, &[], o.reason_slice(b), o.headers_iter(b).map(|(k, v)| (k.to_vec(), v.to_vec())).collect()),
     |b, r, c, h| MsgSnapshot::new(c, r.version, r.code, &[], &b[r.reason.start..r.reason.end], h), |s| s.code;

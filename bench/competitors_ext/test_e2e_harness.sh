@@ -53,6 +53,8 @@ if grep -qE '^(pingora-http|bytes)\s*=' "${E2E_DIR}/Cargo.toml"; then
     fail "e2e_servers/Cargo.toml must not declare unused pingora-http or bytes dependencies"
 fi
 grep -q 'Response<Vec<u8>>' "${E2E_DIR}/src/main.rs" || fail "e2e_servers pingora ServeHttp must return http::Response<Vec<u8>>"
+grep -q '"xitca-web-h2c"' "${E2E_DIR}/src/main.rs" || fail "e2e_servers missing xitca-web-h2c HTTP/2 prior-knowledge server mode"
+grep -q 'HttpServiceBuilder::h2()' "${E2E_DIR}/src/main.rs" || fail "e2e_servers xitca-web-h2c must configure xitca_http::HttpServiceBuilder::h2()"
 grep -q '"pingora-proxy"' "${E2E_DIR}/src/main.rs" || fail "e2e_servers missing realistic pingora-proxy upstream workload"
 grep -q 'fn serve_pingora_proxy' "${E2E_DIR}/src/main.rs" || fail "e2e_servers missing serve_pingora_proxy implementation"
 grep -q 'impl ProxyHttp for' "${E2E_DIR}/src/main.rs" || fail "e2e_servers pingora-proxy must implement real pingora_proxy::ProxyHttp"
