@@ -712,3 +712,37 @@ fn origin_coalescing_global_cap_cleanup_and_zero_cap() {
     assert_eq!(zero_pool.is_mux_origin_set_initialized(zid), Some(true));
     assert_eq!(zero_pool.mux_stats().coalesced_origins, 0);
 }
+
+#[test]
+fn pool_ref_keys_counts_clear_mux_mut_and_evict_idle_mux() {
+    let origin = OriginKey::new(b"https", b"api.example", 443);
+    let key = PoolKey::new(b"https", b"api.example", 443).with_alpn(b"h2");
+    let key_ref = key.as_ref_key();
+    assert_eq!(key_ref.to_owned_key(), key);
+    let from_orig = PoolKeyRef::from_origin_ref(origin.as_ref_key());
+    assert_eq!(from_orig.to_owned_key(), PoolKey::from_origin(origin));
+
+    let mut pool: ConnectionPool<u32> = ConnectionPool::new(PoolConfig::new());
+    assert_eq!(pool.begin_dial_ref(key_ref), Ok(DialOutcome::StartDial));
+    assert_eq!(pool.cancel_dial(&key), 0);
+
+    // Populate active then idle H1 connection, check key_counts/key_counts_ref, and clear_key
+    assert_eq!(pool.acquire_key(&key, 10), Ok(AcquireOutcome::NeedNew));
+    assert_eq!(pool.key_counts(&key), (0, 1));
+    assert_eq!(pool.key_counts_ref(key_ref), (0, 1));
+    assert_eq!(pool.release_key(&key, 77, 11), None);
+    assert_eq!(pool.key_counts(&key), (1, 0));
+    assert_eq!(pool.key_counts_ref(key_ref), (1, 0));
+    assert_eq!(pool.clear_key(&key), vec![77]);
+    assert_eq!(pool.key_counts(&key), (0, 0));
+
+    // Register two idle mux connections, mutate via mux_conn_mut, check as_u64, and evict_oldest_idle_mux
+    let id1 = pool.register_mux_conn(&key, 100, 10, 0, 1).unwrap();
+    let id2 = pool.register_mux_conn(&key, 200, 10, 0, 2).unwrap();
+    assert_ne!(id1.as_u64(), id2.as_u64());
+    *pool.mux_conn_mut(id1).unwrap() = 101;
+    assert_eq!(pool.evict_oldest_idle_mux(), Some(101));
+    assert_eq!(pool.mux_conn_mut(id1), None);
+    assert_eq!(pool.evict_oldest_idle_mux(), Some(200));
+    assert_eq!(pool.evict_oldest_idle_mux(), None);
+}

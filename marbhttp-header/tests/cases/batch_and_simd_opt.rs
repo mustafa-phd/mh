@@ -254,6 +254,12 @@ fn pipelined_batch_with_offsets_plain_and_secure() {
     resp_wire.extend_from_slice(resp_part);
 
     let cfg = SecureConfig::default();
+    for raw in [req0.as_slice(), req1.as_slice(), req_part.as_slice()] {
+        let _ = crate::tiers::assert_req_simd_vs_scalar::<64>("batch_req_scalar", raw);
+    }
+    for raw in [resp0.as_slice(), resp1.as_slice(), resp_part.as_slice()] {
+        let _ = crate::tiers::assert_resp_simd_vs_scalar::<64>("batch_resp_scalar", raw);
+    }
     with_all_tiers("pipelined_batch_with_offsets", || {
         let mut reqs = [Request::default(), Request::default(), Request::default()];
         let mut roffs = [0usize; 3];
@@ -305,6 +311,9 @@ fn lazy_batch_41b_boundary_and_offsets() {
     let complete_len = wire.len();
     wire.extend_from_slice(f_partial);
 
+    for raw in [f_under36.as_slice(), f_36.as_slice(), f_41.as_slice(), f_over64.as_slice(), f_partial.as_slice()] {
+        let _ = crate::tiers::assert_req_simd_vs_scalar::<64>("lazy_batch_item_scalar", raw);
+    }
     with_all_tiers("lazy_batch_41b_boundary", || {
         let mut heads = [LazyHead::default(); 6];
         let mut offs = [0usize; 6];

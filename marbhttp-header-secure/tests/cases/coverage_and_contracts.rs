@@ -463,3 +463,320 @@ fn pub_api_alloc_coverage_altsvc_cookie_head_map_pool() {
     assert_eq!(evicted, alloc::vec![7, 8]);
     assert_eq!(pool.stats().total_idle, 0);
 }
+
+#[test]
+fn untested_nostd_error_variants_and_public_codecs() {
+    use marbhttp_header_secure::{
+        cdn_cache::{CdnCacheControl, NoVarySearch},
+        client_cert::{encode_client_cert_chain, ClientCert, ClientCertError},
+        compression_dict::{AvailableDictionary, CompressionDictError, UseAsDictionary},
+        cond::{
+            encode_age, evaluate_preconditions, format_age_into, parse_age, parse_cache_control, parse_etag, parse_etag_list, parse_http_date, parse_retry_after, parse_vary, CondError, PreconditionResult, Preconditions,
+        },
+        content_disposition::{encode_rfc8187_utf8, ContentDispositionBuilder},
+        early_data::EarlyDataError,
+        http_sig::{HttpSigError, SignatureInput},
+        media::{
+            encode_content_encoding, encode_media_type, format_content_encoding_into, format_media_type_into, parse_accept_encoding, parse_content_encoding, parse_media_type, Accept, AcceptLanguage, ContentCoding,
+            MediaError, MediaTypeBuildError, MediaTypeBuilder, OfferedMedia,
+        },
+        range::{coalesce_byte_ranges, parse_byte_ranges_into, parse_if_range, parse_range_header, resolve_byte_ranges, resolve_byte_ranges_coalesced, ByteRangeSpec, RangeError},
+        redirect::RedirectError,
+        server_timing::{ServerTiming, ServerTimingError},
+        transcode::{allows_transcode, is_weak_etag, TranscodeEncoding, TranscodeError},
+        unescape_quoted_to_sink,
+        uri::{encode_query_pairs_checked, encode_query_pairs_slice, is_clean_path, normalize_path_norm, percent_decode_norm, PathNormError, QueryBuildError, SinkQueryBuilder},
+        validate_request_headers_strict, walk_quoted_chunks,
+        webtransport::{
+            encode_wt_protocol, for_each_wt_protocol_raw, origins_match_tuple, validate_origin_allowlist, validate_origin_same_origin, webtransport_request_headers, webtransport_request_headers_with_protocols,
+            webtransport_response_headers, webtransport_response_headers_with_protocol, WtProtocolError,
+        },
+        Header, SecureConfig, SecureError, SinkOverflow, SliceSink, Span, TrailerAllowlist, TrailerAllowlistError,
+    };
+
+    // SecureError: MalformedMethod, DuplicateTransferEncoding, TargetTooLarge
+    let cfg = SecureConfig::default();
+    let raw_m = b"B@D / HTTP/1.1\r\nHost: a.com\r\n\r\n";
+    let h_host = [Header { name: Span { off: 16, len: 4 }, value: Span { off: 22, len: 5 } }];
+    assert_eq!(validate_request_headers_strict(raw_m, &h_host, &cfg.with_allow_any_method(true), Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 })), Err(SecureError::MalformedMethod));
+    let raw_te = b"Host: a.com\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n";
+    let h_te = [
+        Header { name: Span { off: 0, len: 4 }, value: Span { off: 6, len: 5 } },
+        Header { name: Span { off: 13, len: 17 }, value: Span { off: 32, len: 7 } },
+        Header { name: Span { off: 41, len: 17 }, value: Span { off: 60, len: 7 } },
+    ];
+    assert_eq!(validate_request_headers_strict(raw_te, &h_te, &cfg, None, 1, None), Err(SecureError::DuplicateTransferEncoding));
+    let raw_t = b"GET /abcdefghij HTTP/1.0\r\n\r\n";
+    assert_eq!(validate_request_headers_strict(raw_t, &[], &SecureConfig::new().with_max_target(4), Some(Span { off: 4, len: 11 }), 0, None), Err(SecureError::TargetTooLarge));
+
+    // TrailerAllowlistError::MalformedName
+    assert_eq!(TrailerAllowlist::from_trailer_header(b"Bad Name"), Err(TrailerAllowlistError::MalformedName));
+
+    // ClientCert: decoded_len, encode_client_cert_chain, and all 4 ClientCertError variants
+    let cert = ClientCert::parse(b":AQID:").unwrap();
+    assert_eq!(cert.decoded_len(), 3);
+    assert_eq!(ClientCert::parse(b""), Err(ClientCertError::Empty));
+    assert_eq!(ClientCert::parse(b"not-byte-seq"), Err(ClientCertError::InvalidSyntax));
+    assert_eq!(ClientCert::parse(b":AB==:"), Err(ClientCertError::InvalidSyntax));
+    assert!(!format!("{}", ClientCertError::InvalidBase64).is_empty());
+    let mut tiny = [0u8; 2];
+    assert_eq!(encode_client_cert_chain(&[b"\x01\x02\x03"], &mut SliceSink::new(&mut tiny)), Err(ClientCertError::Overflow));
+    assert_eq!(enc_with(64, |s| encode_client_cert_chain(&[b"\x01\x02", b"\x03"], s)), b":AQI=:, :Aw==:");
+
+    // CompressionDictError: Empty, InvalidSyntax, InvalidValue, Overflow
+    assert_eq!(AvailableDictionary::parse(b""), Err(CompressionDictError::Empty));
+    assert_eq!(AvailableDictionary::parse(b":unclosed"), Err(CompressionDictError::InvalidSyntax));
+    assert_eq!(AvailableDictionary::parse(b"not-bytes"), Err(CompressionDictError::InvalidValue));
+    let dict = UseAsDictionary::parse(b"match=\"/app/*\"").unwrap();
+    assert_eq!(dict.encode(&mut SliceSink::new(&mut [0u8; 2])), Err(CompressionDictError::Overflow));
+
+    // EarlyDataError::Overflow, HttpSigError::{Empty, InvalidSyntax}, RedirectError::BufferTooSmall, ServerTimingError::InvalidName
+    assert_eq!(EarlyDataError::from(SinkOverflow), EarlyDataError::Overflow);
+    assert!(!format!("{}", EarlyDataError::Overflow).is_empty());
+    assert_eq!(SignatureInput::parse(b""), Err(HttpSigError::Empty));
+    assert_eq!(SignatureInput::parse(b"sig1=not-a-list"), Err(HttpSigError::InvalidSyntax));
+    assert!(!format!("{}", RedirectError::BufferTooSmall).is_empty());
+    assert_eq!(ServerTiming::parse(b";dur=1"), Err(ServerTimingError::InvalidName));
+
+    // CdnCacheControl & NoVarySearch untested methods
+    assert!(CdnCacheControl::is_cacheable_status(200) && !CdnCacheControl::is_cacheable_status(503));
+    let cc = CdnCacheControl::parse(b"max-age=60").unwrap();
+    assert!(cc.allows_storage(true) && !cc.is_only_if_cached_miss(false) && cc.only_if_cached_status(false).is_none());
+    let nvs = NoVarySearch::parse(b"params=(\"utm_source\")").unwrap();
+    assert_eq!(nvs.params_iter().count(), 1);
+    assert!(nvs.ignores_param(b"utm_source") && !nvs.ignores_param(b"id"));
+    let nvs_exc = NoVarySearch::parse(b"params, except=(\"id\")").unwrap();
+    assert_eq!(nvs_exc.except_iter().count(), 1);
+    assert!(nvs_exc.ignores_param(b"other") && !nvs_exc.ignores_param(b"id"));
+
+    // ContentDisposition RFC 8187 helpers
+    assert_eq!(enc_with(64, |s| encode_rfc8187_utf8("caf\u{e9}.txt", Some("fr"), s)), b"UTF-8'fr'caf%C3%A9.txt");
+    let cd1 = ContentDispositionBuilder::attachment().filename_utf8("r\u{e9}sum\u{e9}.pdf");
+    assert!(enc_with(128, |s| cd1.encode(s)).starts_with(b"attachment; filename*=UTF-8''r%C3%A9sum%C3%A9.pdf"));
+    let cd2 = ContentDispositionBuilder::attachment().filename_utf8_with_lang("hi.txt", "en");
+    assert_eq!(enc_with(128, |s| cd2.encode(s)), b"attachment; filename*=UTF-8'en'hi.txt");
+
+    // Transcode no_std helpers & TranscodeError::InvalidHeaderValue / Overflow
+    assert!(allows_transcode(None, Some(b"max-age=60")));
+    assert!(!allows_transcode(Some(b"no-transform"), None));
+    assert!(is_weak_etag(b"W/\"abc\"") && !is_weak_etag(b"\"abc\""));
+    assert_eq!(TranscodeEncoding::parse_token(b"dcb"), Some(TranscodeEncoding::Dcb));
+    assert_eq!(TranscodeEncoding::Dcb.as_header_value(), Some("dcb"));
+    assert!(TranscodeEncoding::Dcb.is_dictionary_compressed() && !TranscodeEncoding::Gzip.is_dictionary_compressed());
+    assert!(!format!("{}", TranscodeError::InvalidHeaderValue).is_empty());
+    assert!(!format!("{}", TranscodeError::Overflow).is_empty());
+
+    // WebTransport no_std APIs & WtProtocolError::{BufferTooSmall, InvalidHeaderValue}
+    let mut wt_seen = 0usize;
+    for_each_wt_protocol_raw(b"\"h3-wt\", \"chat\"", |_| {
+        wt_seen += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(wt_seen, 2);
+    assert_eq!(for_each_wt_protocol_raw(b"bad-token", |_| Ok(())), Err(WtProtocolError::InvalidHeaderValue));
+    assert_eq!(encode_wt_protocol(b"chat", &mut SliceSink::new(&mut [0u8; 2])), Err(WtProtocolError::BufferTooSmall));
+    assert_eq!(webtransport_request_headers(b"ex.com", b"/wt").len(), 5);
+    assert_eq!(webtransport_request_headers_with_protocols(b"ex.com", b"/wt", b"\"p\"").len(), 6);
+    assert_eq!(webtransport_response_headers().len(), 1);
+    assert_eq!(webtransport_response_headers_with_protocol(b"\"p\"").len(), 2);
+    assert!(origins_match_tuple(b"https", b"EX.COM", Some(443), b"https", b"ex.com", None));
+    assert!(validate_origin_same_origin(Some(b"https://ex.com:443"), b"https", b"ex.com", None).is_ok());
+    assert!(validate_origin_allowlist(Some(b"https://ex.com"), [b"https://ex.com".as_slice()].into_iter()).is_ok());
+
+    // Cond codecs & all 6 CondError variants
+    let dt = parse_http_date(b"Sun, 06 Nov 1994 08:49:37 GMT").unwrap();
+    assert_eq!(parse_http_date(b"not-a-date"), Err(CondError::InvalidDate));
+    let et = parse_etag(b"\"v1\"").unwrap();
+    assert!(et.strong_eq(&et) && et.weak_eq(&parse_etag(b"W/\"v1\"").unwrap()));
+    assert_eq!(parse_etag(b"unquoted"), Err(CondError::InvalidETag));
+    assert_eq!(parse_etag_list(b"\"v1\", W/\"v2\"").count(), 2);
+    let cc_cond = parse_cache_control(b"max-age=120").unwrap();
+    assert_eq!(cc_cond.freshness_lifetime(false, None, None), Some(120));
+    assert_eq!(cc_cond.remaining_ttl(false, None, None, 20), Some(100));
+    assert_eq!(parse_cache_control(b"a=\"unclosed"), Err(CondError::InvalidCacheControl));
+    assert!(parse_vary(b"Accept-Encoding").is_ok());
+    assert_eq!(parse_vary(b"Bad Name"), Err(CondError::InvalidVary));
+    assert_eq!(parse_age(b"42"), Ok(42));
+    assert_eq!(parse_age(b"nope"), Err(CondError::InvalidAge));
+    assert_eq!(enc_with(16, |s| encode_age(42, s)), b"42");
+    let mut age_buf = [0u8; 8];
+    assert_eq!(format_age_into(42, &mut age_buf), Some(2));
+    assert!(parse_retry_after(b"120").is_ok());
+    assert_eq!(parse_retry_after(b"bogus"), Err(CondError::InvalidRetryAfter));
+    let pre = Preconditions {
+        if_match: Some(b"\"v1\""),
+        if_none_match: Some(b"\"v2\""),
+        if_modified_since: Some(b"Sun, 06 Nov 1994 08:49:37 GMT"),
+        if_unmodified_since: Some(b"Sun, 06 Nov 1994 08:49:37 GMT"),
+        if_range: Some(b"\"v1\""),
+        has_range: false,
+    };
+    assert_eq!(evaluate_preconditions(b"GET", &pre, Some(&et), Some(dt)), Ok(PreconditionResult::Proceed));
+
+    // Media codecs, MediaError (all 7 variants), and MediaTypeBuildError (all 6 variants)
+    let ae = parse_accept_encoding(b"br;q=1.0, gzip;q=0.5, *;q=0.1").unwrap();
+    assert!(ae.accepts_identity());
+    assert_eq!(ae.coding_weight(ContentCoding::Br), 1000);
+    assert_eq!(ae.wildcard_weight(), 100);
+    let _ = ae.rejected_bits();
+    let ce = parse_content_encoding(b"gzip, br").unwrap();
+    assert!(ce.contains_coding(ContentCoding::Gzip));
+    assert_eq!(enc_with(32, |s| encode_content_encoding(&[ContentCoding::Gzip, ContentCoding::Br], s)), b"gzip, br");
+    assert_eq!(format_content_encoding_into(&[ContentCoding::Br], &mut [0u8; 8]), Some(2));
+    let mt = parse_media_type(b"text/html; charset=\"utf-8\"").unwrap();
+    assert!(mt.is_type(b"text", b"html"));
+    let mut unesc = [0u8; 16];
+    assert_eq!(mt.param_unescaped(b"charset", &mut unesc), Some(b"utf-8".as_slice()));
+    assert_eq!(enc_with(64, |s| encode_media_type(b"text", b"plain", &[(b"charset".as_slice(), b"utf-8".as_slice())], s)), b"text/plain; charset=utf-8");
+    assert_eq!(format_media_type_into(b"text", b"plain", &[], &mut [0u8; 16]), Ok(10));
+    let acc = Accept::parse(b"text/html;q=0.9, */*;q=0.1").unwrap();
+    let offered = OfferedMedia::new(&[b"text/html", b"application/json"]);
+    assert_eq!(acc.negotiate_offered(&offered), Some(b"text/html".as_slice()));
+    let mut acc_it = acc.iter();
+    assert!(acc_it.next().unwrap().specificity() > acc_it.next().unwrap().specificity());
+    assert_eq!(parse_accept_encoding(b"bad/coding"), Err(MediaError::InvalidAcceptEncoding));
+    assert_eq!(parse_accept_encoding(b"gzip;q=2.0"), Err(MediaError::InvalidWeight));
+    assert_eq!(parse_media_type(b"not-a-media-type"), Err(MediaError::InvalidMediaType));
+    assert_eq!(parse_media_type(b"text/plain; badparam"), Err(MediaError::InvalidParameter));
+    assert_eq!(Accept::parse(b"not-a-range"), Err(MediaError::InvalidAccept));
+    assert_eq!(AcceptLanguage::parse(b"bad/lang"), Err(MediaError::InvalidAcceptLanguage));
+    assert_eq!(parse_content_encoding(b"bad/coding"), Err(MediaError::InvalidContentEncoding));
+    let mut mb_buf = [0u8; 64];
+    assert_eq!(MediaTypeBuilder::new(b"bad type", b"html", &mut SliceSink::new(&mut mb_buf)).unwrap_err(), MediaTypeBuildError::InvalidType);
+    assert_eq!(MediaTypeBuilder::new(b"text", b"bad sub", &mut SliceSink::new(&mut mb_buf)).unwrap_err(), MediaTypeBuildError::InvalidSubtype);
+    {
+        let mut msink = SliceSink::new(&mut mb_buf);
+        let mut mb = MediaTypeBuilder::new(b"text", b"html", &mut msink).unwrap();
+        assert_eq!(mb.param(b"bad name", b"v").unwrap_err(), MediaTypeBuildError::InvalidParamName);
+        assert_eq!(mb.param(b"k", b"bad\x01val").unwrap_err(), MediaTypeBuildError::ControlChar);
+    }
+    assert_eq!(MediaTypeBuilder::new(b"text", b"html", &mut SliceSink::new(&mut [0u8; 2])).unwrap_err(), MediaTypeBuildError::BufferTooSmall);
+    assert!(!format!("{}", MediaTypeBuildError::InvalidUtf8).is_empty());
+
+    // Range codecs & RangeError::{InvalidSyntax, Overflow, Empty}
+    let mut rspecs = [ByteRangeSpec::From(0); 4];
+    let rn = parse_byte_ranges_into(b"bytes=0-9, 5-15", &mut rspecs).unwrap();
+    assert_eq!(rn, 2);
+    assert_eq!(parse_range_header(b"bytes=0-9").unwrap().count(), 1);
+    let mut resolved = [marbhttp_header_secure::ResolvedByteRange { start: 0, end: 0 }; 4];
+    let rcnt = resolve_byte_ranges(&rspecs[..rn], 100, &mut resolved).unwrap();
+    assert_eq!(coalesce_byte_ranges(&mut resolved[..rcnt]), 1);
+    assert_eq!(resolve_byte_ranges_coalesced(&rspecs[..rn], 100, 4, &mut resolved).unwrap(), 1);
+    assert!(parse_if_range(b"\"etag\"").is_ok());
+    assert_eq!(parse_byte_ranges_into(b"bytes=", &mut rspecs), Err(RangeError::Empty));
+    assert_eq!(parse_byte_ranges_into(b"bytes=abc", &mut rspecs), Err(RangeError::InvalidSyntax));
+    assert_eq!(parse_byte_ranges_into(b"bytes=99999999999999999999999-", &mut rspecs), Err(RangeError::Overflow));
+
+    // URI helpers, PathNormError (all 7 variants), QueryBuildError (both variants), and quoted-string helpers
+    assert!(is_clean_path(b"/a/b") && !is_clean_path(b"/a/../b"));
+    let mut norm_buf = [0u8; 32];
+    assert!(normalize_path_norm(b"/a/./b", &mut norm_buf).is_ok());
+    assert!(percent_decode_norm(b"a%20b", &mut norm_buf).is_ok());
+    assert_eq!(normalize_path_norm(b"", &mut norm_buf), Err(PathNormError::Empty));
+    assert_eq!(normalize_path_norm(b"no-slash", &mut norm_buf), Err(PathNormError::InvalidPath));
+    assert_eq!(normalize_path_norm(b"/%ZZ", &mut norm_buf), Err(PathNormError::InvalidPercentEncoding));
+    assert_eq!(normalize_path_norm(b"/a%00b", &mut norm_buf), Err(PathNormError::EmbeddedNul));
+    assert_eq!(normalize_path_norm(b"/a/./b/c", &mut [0u8; 2]), Err(PathNormError::BufferTooSmall));
+    assert_eq!(normalize_path_norm(b"/../escape", &mut norm_buf), Err(PathNormError::PathTraversal));
+    let mut deep = [b"/a".as_slice(); 260].concat();
+    deep.extend_from_slice(b"/./b");
+    let mut deep_buf = [0u8; 1024];
+    assert_eq!(normalize_path_norm(&deep, &mut deep_buf), Err(PathNormError::PathTooDeep));
+    let mut qbuf = [0u8; 32];
+    assert_eq!(encode_query_pairs_slice(&[(b"a", b"1")], &mut qbuf).unwrap(), "a=1");
+    assert_eq!(enc_with(32, |s| encode_query_pairs_checked(&[(b"a", b"1")], s)), b"a=1");
+    let mut qsink = SliceSink::new(&mut qbuf);
+    let mut qb = SinkQueryBuilder::with_leading_question_mark(&mut qsink);
+    qb.append_pair(b"k", b"v").unwrap();
+    assert_eq!(qb.finish(), 4);
+    assert_eq!(encode_query_pairs_checked(&[(b"a\x00", b"1")], &mut SliceSink::new(&mut qbuf)), Err(QueryBuildError::ControlChar));
+    assert_eq!(encode_query_pairs_checked(&[(b"abc", b"def")], &mut SliceSink::new(&mut [0u8; 2])), Err(QueryBuildError::BufferTooSmall));
+
+    let mut q_chunks = 0usize;
+    walk_quoted_chunks::<true, u8>(
+        b"a\\\"b",
+        |_| false,
+        1,
+        2,
+        |_| {
+            q_chunks += 1;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(q_chunks >= 2);
+    assert_eq!(enc_with(16, |s| unescape_quoted_to_sink::<_, SinkOverflow>(b"a\\\"b", |_| false, SinkOverflow, SinkOverflow, s)), b"a\"b");
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn untested_alloc_public_apis_and_error_variants() {
+    use marbhttp_header_secure::{
+        cache::{is_cacheable_method, is_heuristically_cacheable_status, is_understood_status, vary_matches, CacheOptions, CachePolicy, CacheRequest, CacheResponse},
+        client_cert::ClientCert,
+        media::encode_media_type_string,
+        transcode::{apply_response_transcode, strip_range_for_transcode, weaken_etag_header, TranscodeEncoding, TranscodeError, TranscodeMode},
+        uri::encode_query_pairs_string,
+        webtransport::{decode_wt_protocol, parse_wt_available_protocols},
+        HeaderMap, OriginKey,
+    };
+
+    // OriginKey::as_ref_key / OriginKeyRef::to_owned_key
+    let ok = OriginKey::new(b"https", b"cdn.example", 443);
+    assert_eq!(ok.as_ref_key().to_owned_key(), ok);
+
+    // ClientCert::decode_der
+    assert_eq!(ClientCert::parse(b":AQID:").unwrap().decode_der(), Ok(vec![1, 2, 3]));
+
+    // WebTransport alloc APIs
+    assert_eq!(parse_wt_available_protocols(b"\"h3\", \"chat\"").unwrap(), vec![b"h3".to_vec(), b"chat".to_vec()]);
+    assert_eq!(decode_wt_protocol(b"\"chat\"").unwrap(), b"chat".to_vec());
+
+    // Media & URI alloc helpers
+    assert_eq!(encode_media_type_string(b"text", b"plain", &[(b"charset".as_slice(), b"utf-8".as_slice())]).unwrap(), "text/plain; charset=utf-8");
+    assert_eq!(encode_query_pairs_string(&[(b"a", b"1"), (b"b", b"2")]).unwrap(), "a=1&b=2");
+
+    // Transcode alloc APIs + TranscodeError::NoTransformForbidden
+    assert_eq!(weaken_etag_header(b"\"abc\"").unwrap(), b"W/\"abc\"".to_vec());
+    let mut req_h = HeaderMap::new();
+    req_h.append(b"range", b"bytes=0-10").unwrap();
+    req_h.append(b"if-range", b"\"abc\"").unwrap();
+    strip_range_for_transcode(&mut req_h);
+    assert!(req_h.get(b"range").is_none() && req_h.get(b"if-range").is_none());
+
+    let mut resp_h = HeaderMap::new();
+    resp_h.append(b"cache-control", b"no-transform").unwrap();
+    assert_eq!(apply_response_transcode(&mut resp_h, None, Some(b"gzip"), None, TranscodeMode::RepresentationChange), Err(TranscodeError::NoTransformForbidden));
+    let mut resp_ok = HeaderMap::new();
+    resp_ok.append(b"etag", b"\"abc\"").unwrap();
+    apply_response_transcode(&mut resp_ok, None, Some(b"gzip"), Some(128), TranscodeMode::RepresentationChange).unwrap();
+    assert_eq!(resp_ok.get(b"etag"), Some(b"W/\"abc\"".as_slice()));
+    assert_eq!(TranscodeEncoding::Gzip.as_header_value(), Some("gzip"));
+
+    // CachePolicy core public methods in marbhttp-header-secure
+    let opts = CacheOptions::default().with_shared(true).with_heuristic_percent(10).with_heuristic_max_age(3600).with_max_stored_bytes(1024);
+    assert!(is_cacheable_method(b"GET") && is_understood_status(200) && is_heuristically_cacheable_status(200));
+    let req_hdrs: [(&[u8], &[u8]); 1] = [(b"accept-encoding", b"gzip")];
+    let resp_hdrs: [(&[u8], &[u8]); 4] =
+        [(b"cache-control", b"public, max-age=60, immutable, stale-if-error=30"), (b"etag", b"\"v1\""), (b"last-modified", b"Sun, 06 Nov 1994 08:49:37 GMT"), (b"vary", b"Accept-Encoding")];
+    let req = CacheRequest::new(b"GET", b"https://ex.com/a", &req_hdrs);
+    let resp = CacheResponse::new(200, &resp_hdrs);
+    let pol = CachePolicy::with_options(&req, &resp, opts, 1_000, 1_000);
+    assert!(pol.is_storable() && pol.is_immutable() && pol.can_revalidate() && !pol.vary_any());
+    assert!(vary_matches(&[b"accept-encoding"], &req_hdrs, &req_hdrs) && pol.matches_request(&req));
+    assert_eq!(pol.freshness_lifetime(), 60);
+    assert_eq!(pol.time_to_live(1_010), 50);
+    assert!(pol.satisfies_without_revalidation(&req, 1_010));
+    assert!(pol.satisfies_on_error(&req, 1_070));
+    assert!(pol.last_modified().is_some());
+    assert_eq!(pol.response_cache_control().max_age, Some(60));
+    let reval_hdrs = pol.revalidation_headers();
+    assert_eq!(reval_hdrs.if_none_match(), Some(b"\"v1\"".as_slice()));
+    assert!(reval_hdrs.if_modified_since().is_some() && reval_hdrs.if_modified_since_str().is_some());
+    let reval_resp = CacheResponse::new(304, &[(b"cache-control", b"public, max-age=120")]);
+    let pol2 = pol.revalidated_policy(&req, &reval_resp, 1_060);
+    assert_eq!(pol2.policy.freshness_lifetime(), 120);
+    let pol3 = pol.revalidated_policy_at(&req, &reval_resp, 1_055, 1_060);
+    assert_eq!(pol3.policy.freshness_lifetime(), 120);
+}

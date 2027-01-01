@@ -67,11 +67,13 @@ fn assert_secure_req_parity<const N: usize>(raw: &[u8], cfg: &SecureConfig, is_d
             for slot in &r_sec.headers[r_sec.count..] {
                 assert_eq!(*slot, Header::default(), "stale tail header in parse_request_secure");
             }
-            // Cross-check against standalone parse_request + validate_request on strict CRLF inputs
+            // Cross-check against standalone parse_request + scalar reference + validate_request on strict CRLF inputs
             let mut r_plain = RequestN::<N>::default();
             if let Ok(n) = span::parse_request(raw, &mut r_plain)
                 && n == out.consumed
             {
+                let s_ref = tiers::scalar_parse_request_ref(raw, N).expect("scalar reference request parser should agree");
+                assert_eq!((s_ref.0, s_ref.1.as_slice(), s_ref.2.as_slice(), s_ref.3, s_ref.4.len()), (n, r_plain.method_slice(raw), r_plain.path_slice(raw), r_plain.version, r_plain.count));
                 let meta = marbhttp_header_secure::validate_request_headers_strict(raw, r_plain.headers_slice(), cfg, Some(r_plain.path), r_plain.version, Some(r_plain.method))
                     .expect("standalone validate_request_headers_strict should agree with fused secure parse");
                 assert_eq!(meta.content_length, out.content_length);
@@ -152,6 +154,8 @@ fn assert_secure_resp_parity<const N: usize>(raw: &[u8], cfg: &SecureConfig, is_
             if let Ok(n) = span::parse_response(raw, &mut r_plain)
                 && n == out.consumed
             {
+                let s_ref = tiers::scalar_parse_response_ref(raw, N).expect("scalar reference response parser should agree");
+                assert_eq!((s_ref.0, s_ref.1, s_ref.2, s_ref.3.as_slice(), s_ref.4.len()), (n, r_plain.version, r_plain.code, r_plain.reason_slice(raw), r_plain.count));
                 let meta = marbhttp_header_secure::validate_response_headers(raw, r_plain.headers_slice(), cfg, r_plain.version, Some(r_plain.code))
                     .expect("standalone validate_response_headers should agree with fused secure parse");
                 assert_eq!(meta.content_length, out.content_length);
