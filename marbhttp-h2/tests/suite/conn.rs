@@ -1896,3 +1896,35 @@ fn send_data_batch_segments_zero_copy_vectored_equivalence_and_partial_io() {
         assert_eq!(tw.out, flat_wire);
     }
 }
+
+#[test]
+fn frame_segments_control_and_header_encoders_match_encode_frame() {
+    use marbhttp_h2::{encode_frame, ErrorCode, Frame, FrameSegments, PrioritySpec};
+    let check = |frame: Frame<'_>, segs: FrameSegments<'_>| {
+        let mut expected = Vec::new();
+        let n = encode_frame(&frame, &mut expected).unwrap();
+        assert_eq!(n, expected.len());
+        assert_eq!(segs.wire_len(), expected.len());
+        let mut got = Vec::new();
+        segs.for_each_slice(|s| got.extend_from_slice(s));
+        assert_eq!(got, expected);
+        let segs_via_frame = FrameSegments::encode_frame(&frame).unwrap();
+        let mut got2 = Vec::new();
+        segs_via_frame.for_each_slice(|s| got2.extend_from_slice(s));
+        assert_eq!(got2, expected);
+    };
+
+    let prio = PrioritySpec { exclusive: true, dependency: 3, weight: 42 };
+    check(Frame::Priority { stream_id: 5, priority: prio }, FrameSegments::encode_priority(5, prio).unwrap());
+    check(Frame::GoAway { last_stream_id: 7, error_code: ErrorCode::NoError, debug_data: b"bye" }, FrameSegments::encode_goaway(7, ErrorCode::NoError, b"bye").unwrap());
+    check(Frame::PushPromise { stream_id: 1, end_headers: true, promised_stream_id: 2, header_block: b"\x82\x86", pad_len: 3 }, FrameSegments::encode_push_promise(1, true, 2, b"\x82\x86", 3).unwrap());
+    check(Frame::Settings { ack: false, payload: &[0, 3, 0, 0, 0, 100] }, FrameSegments::encode_settings(false, &[0, 3, 0, 0, 0, 100]).unwrap());
+    check(Frame::Settings { ack: true, payload: &[] }, FrameSegments::encode_settings(true, &[]).unwrap());
+    check(Frame::PriorityUpdate { push: false, prioritized_element_id: 9, priority_field_value: b"u=1, i" }, FrameSegments::encode_priority_update(false, 9, b"u=1, i").unwrap());
+    check(Frame::PriorityUpdate { push: true, prioritized_element_id: 2, priority_field_value: b"u=4" }, FrameSegments::encode_priority_update(true, 2, b"u=4").unwrap());
+    check(
+        Frame::Headers { stream_id: 1, end_stream: false, end_headers: true, priority: Some(prio), header_block: b"\x82\x84", pad_len: 2 },
+        FrameSegments::encode_headers(1, false, true, Some(prio), b"\x82\x84", 2).unwrap(),
+    );
+    check(Frame::Continuation { stream_id: 1, end_headers: true, header_block: b"\x86" }, FrameSegments::encode_continuation(1, true, b"\x86").unwrap());
+}

@@ -7,7 +7,6 @@ use marbhttp_header_secure::{
     binary_http::{pack_prov, write_atomic, BinaryRequestHead, DynamicArena, FastReqCache, FieldBlock, FieldBlockInlineParts, ValidationProvenance, FIELD_BLOCK_INLINE_HDRS},
     impl_default, ByteSink, Header as SpanHeader, SecureConfig, Span,
 };
-
 #[inline]
 pub(super) fn probe_insert(slots: &mut [(u32, u32)], used: &mut usize, hash: usize, val: (u32, u32), dropped: u32, count: u32) -> bool {
     let (mask, mut i, mut oldest_i, mut oldest_age) = (slots.len() - 1, hash & (slots.len() - 1), 0usize, u32::MAX);
@@ -31,7 +30,6 @@ pub(super) fn probe_insert(slots: &mut [(u32, u32)], used: &mut usize, hash: usi
     slots[oldest_i] = val;
     *used * 4 >= slots.len() * 3 || (count as usize) * 4 >= slots.len() * 3
 }
-
 #[inline]
 pub(super) fn probe_find(slots: &[(u32, u32)], hash: usize, want_fp: u32, mut on_match: impl FnMut(u32) -> Option<usize>) -> Option<usize> {
     let mask = slots.len() - 1;
@@ -50,7 +48,6 @@ pub(super) fn probe_find(slots: &[(u32, u32)], hash: usize, want_fp: u32, mut on
     }
     None
 }
-
 pub(super) const EMPTY_FAST_REQ: FastReqCache = FastReqCache::empty_with_val_bound(0);
 
 #[derive(Clone, Debug)]
@@ -86,7 +83,6 @@ impl DynIndex {
         probe_insert(&mut self.slots, &mut self.used, hash, val, dropped, count)
     }
 }
-
 /// Flat-arena FIFO dynamic table enforcing RFC 7541 §4 size accounting and eviction.
 #[derive(Clone, Debug)]
 pub struct DynamicTable {
@@ -100,7 +96,6 @@ impl DynamicTable {
         #[inline] const len(&self) -> usize => self.arena.len(), "Number of entries currently stored.";
         #[inline] const is_empty(&self) -> bool => self.arena.is_empty(), "Returns `true` if the dynamic table contains no entries.";
     }
-
     /// Creates an empty dynamic table with `max_size` bytes.
     #[inline]
     pub const fn new(max_size: usize) -> Self {
@@ -131,7 +126,6 @@ impl DynamicTable {
         Some((self.arena.padded_buffer(), e.off as usize, (e.name_len + e.val_len) as usize, e.name_len as usize, e.meta))
     }
 }
-
 /// Reusable inline-first scratch buffer holding HPACK-decoded header bytes and [`SpanHeader`] offsets.
 #[derive(Clone, Debug)]
 pub struct HeaderBlockScratch {
@@ -150,12 +144,12 @@ impl_default!(HeaderBlockScratch => Self::new());
 
 impl HeaderBlockScratch {
     pub_getters! {
-        #[inline(always)] buffer(&self) -> &[u8] => if self.static_key != 0 { &STATIC_PACKED_BUF[..STATIC_ARENA_LEN] } else { self.block.buffer() }, "Returns the raw byte arena containing all decoded header names and values.";
+        #[inline(always)] buffer(&self) -> &[u8] => if self.static_key != 0 { &STATIC_PACKED_BUF[..STATIC_ARENA_LEN] } else { self.block.buffer() },
+            "Returns the raw byte arena containing all decoded header names and values.";
         #[inline(always)] headers(&self) -> &[SpanHeader] => self.block.headers(), "Returns the decoded header name/value spans indexing into [`Self::buffer`].";
         #[inline(always)] len(&self) -> usize => self.block.len(), "Returns the number of decoded headers.";
         #[inline(always)] is_empty(&self) -> bool => self.block.is_empty(), "Returns `true` when no headers are stored.";
     }
-
     /// Creates an empty scratch buffer backed purely by inline storage.
     #[inline]
     pub const fn new() -> Self {
@@ -175,7 +169,6 @@ impl HeaderBlockScratch {
         (self.block_stamp, self.static_key, self.priority_val, self.priority_multi, self.never_indexed_mask, self.fast_req_valid, self.slow_dirty) = (0, 0, SPAN_NONE, false, 0, false, false);
         self.block.clear();
     }
-
     #[cold]
     #[inline(never)]
     fn materialize_static(&mut self) {
@@ -191,7 +184,6 @@ impl HeaderBlockScratch {
             self.block.push_packed_pair_padded(&STATIC_PACKED_BUF[..], (m & 0xFFF) as usize, ((m >> 18) & 0x3F) as usize, ((m >> 12) & 0x3F) as usize, ((m >> 24) as u8) & 0x0F);
         }
     }
-
     /// Returns `(name, value)` byte slices for header index `idx`.
     #[inline]
     pub fn get(&self, idx: usize) -> Option<(&[u8], &[u8])> {
@@ -226,7 +218,6 @@ impl HeaderBlockScratch {
     pub fn push_raw(&mut self, name: &[u8], value: &[u8]) -> Result<(), H2Error> {
         self.push_raw_prefixed(name, &[], value).map(|_| ())
     }
-
     #[inline(always)]
     pub(crate) fn validation_provenance(&self) -> ValidationProvenance {
         if self.static_key == 0 {
@@ -240,7 +231,6 @@ impl HeaderBlockScratch {
         }
         ValidationProvenance { valid_name: p & 0xFFFF, valid_value: (p >> 16) & 0xFFFF, non_forbidden: (p >> 32) & 0xFFFF, valid_pchar: p >> 48 }
     }
-
     /// Populates a [`marbhttp_header_secure::HeaderMap`] with all non-pseudo regular headers in this scratch buffer, preserving HPACK Never-Indexed flags as sensitive entries.
     #[inline]
     pub fn populate_header_map(&self, map: &mut marbhttp_header_secure::HeaderMap) -> Result<(), H2Error> {
@@ -248,7 +238,6 @@ impl HeaderBlockScratch {
         map._populate_from_decoded_spans(self.buffer(), self.headers(), prov.valid_name & prov.valid_value, |idx| self.is_never_indexed(idx))?;
         Ok(())
     }
-
     /// Converts all non-pseudo regular headers in this scratch buffer into a new [`marbhttp_header_secure::HeaderMap`].
     #[inline]
     pub fn to_header_map(&self) -> Result<marbhttp_header_secure::HeaderMap, H2Error> {
@@ -261,7 +250,6 @@ impl HeaderBlockScratch {
         let mut m = marbhttp_header_secure::HeaderMap::with_seed(seed);
         self.populate_header_map(&mut m).map(|()| m)
     }
-
     /// Writes all RFC 9113 §8.2.3 `cookie` header values in this scratch buffer joined by `"; "` into `out`, returning `Ok(None)` if no `cookie` header is present.
     pub fn write_recombined_cookie(&self, out: &mut (impl ByteSink + ?Sized)) -> Result<Option<usize>, H2Error> {
         let mut found = false;
@@ -279,7 +267,6 @@ impl HeaderBlockScratch {
         })?;
         Ok(found.then_some(w))
     }
-
     #[cold]
     #[inline(never)]
     fn recombine_cookies_inner(&mut self, max_headers: Option<usize>, validator: Option<fn(&[u8]) -> bool>) -> Result<bool, H2Error> {
@@ -340,7 +327,6 @@ impl HeaderBlockScratch {
         (self.block_stamp, self.static_key, self.never_indexed_mask, self.priority_val, self.priority_multi, self.fast_req_valid, self.slow_dirty) = (0, 0, new_ni_mask, new_prio, new_prio_multi, false, true);
         Ok(true)
     }
-
     #[cold]
     #[inline(never)]
     pub(crate) fn recombine_cookies_validated(&mut self, max_headers: usize, is_valid_val: fn(&[u8]) -> bool) -> Result<bool, H2Error> {
@@ -352,7 +338,6 @@ impl HeaderBlockScratch {
     pub fn recombine_cookies(&mut self) -> bool {
         self.recombine_cookies_inner(None, None).unwrap_or(false)
     }
-
     #[inline(always)]
     pub(crate) fn fast_request_meta_if_valid(&self, cfg: &SecureConfig) -> Option<(usize, Option<u64>)> {
         if !self.fast_req_valid {
@@ -365,7 +350,6 @@ impl HeaderBlockScratch {
         }
         Some((hdr_len, r.has_cl.then_some(r.cl_val)))
     }
-
     #[inline(always)]
     pub(crate) fn build_fast_request_head(&self, hdr_len: usize) -> BinaryRequestHead {
         let r = self.fast_req;
@@ -382,7 +366,6 @@ impl HeaderBlockScratch {
             header_count: hdr_len,
         }
     }
-
     #[inline]
     pub(crate) fn try_fast_request(&self, cfg: &SecureConfig) -> Option<BinaryRequestHead> {
         self.fast_request_meta_if_valid(cfg).map(|(hdr_len, _)| self.build_fast_request_head(hdr_len))
@@ -412,7 +395,6 @@ impl HeaderBlockScratch {
         }
         out.apply(crate::StreamPriority::DEFAULT)
     }
-
     #[inline]
     pub(crate) fn push_raw_prefixed(&mut self, name: &[u8], val_prefix: &[u8], value: &[u8]) -> Result<SpanHeader, H2Error> {
         if self.static_key != 0 {
@@ -422,7 +404,6 @@ impl HeaderBlockScratch {
         ensure!(self.block.buffer().len().saturating_add(name.len()).saturating_add(val_prefix.len()).saturating_add(value.len()) <= u32::MAX as usize, H2Error::HeaderListTooLarge);
         Ok(self.block.push_prefixed(name, val_prefix, value))
     }
-
     #[cold]
     #[inline(never)]
     pub(super) fn clear_cold(&mut self) {
@@ -435,7 +416,6 @@ impl HeaderBlockScratch {
         }
         self.block.inline_parts_mut()
     }
-
     #[inline(always)]
     pub(crate) fn begin_h2c_inline(&mut self) -> Option<FieldBlockInlineParts<'_>> {
         if self.slow_dirty || self.static_key != 0 {
@@ -446,7 +426,6 @@ impl HeaderBlockScratch {
         (self.block_stamp, self.priority_val, self.priority_multi, self.never_indexed_mask, self.fast_req_valid) = (0, SPAN_NONE, false, 0, false);
         Some(parts)
     }
-
     #[cold]
     #[inline(never)]
     pub(crate) fn promote_h2c_to_heap(&mut self, buf_len: usize, hdr_len: usize, extra_buf: usize, extra_hdrs: usize) {

@@ -11,7 +11,6 @@ use marbhttp_header_secure::{
     binary_http::{next_intmap_seed, BodyTracker, IntrusiveKey, IntrusiveLink, IntrusiveList, PendingRecheckAction, RequestMethod, SeededDirectDir, SlabPriorityScheduler},
     impl_default,
 };
-
 pub(crate) const SLOT_NONE: u32 = u32::MAX;
 const INLINE_SLOTS: usize = 4;
 const FULL_INLINE_MASK: u16 = (1u16 << INLINE_SLOTS) - 1;
@@ -64,7 +63,6 @@ impl PrioBuckets16 {
         }
     }
 }
-
 pub(crate) struct SmallBuf<T: Copy, const N: usize> {
     inline: [T; N],
     len: usize,
@@ -98,8 +96,7 @@ impl<T: Copy, const N: usize> SmallBuf<T, N> {
         }
     }
 }
-
-/// Bounded O(1) writable-only RFC 9218 §9 priority scheduler backed by `marbhttp_header_secure::binary_http::SlabPriorityScheduler`, with separated non-incremental/incremental urgency buckets (`0..=7`) and O(1) intrusive blocked-stream unlinking.
+/// Bounded O(1) writable-only RFC 9218 §9 priority scheduler backed by `SlabPriorityScheduler`, with non-incremental/incremental urgency buckets (`0..=7`) and O(1) blocked-stream unlinking.
 ///
 /// ```
 /// use marbhttp_h2::{H2Config, H2Connection, PriorityScheduler, StreamPriority};
@@ -173,17 +170,12 @@ impl PriorityScheduler {
             }
         }) {
             let mut moved = SmallBuf::<(u32, StreamPriority), 8>::new((0, StreamPriority::default()));
-            for (idx, sched) in self.queues.iter_mut().enumerate() {
-                let is_inc = idx != 0;
+            for sched in &mut self.queues {
                 sched.move_blocked_to_pending_recheck();
                 sched.drain_pending_recheck(|sid| match conn.stream_sched_info(sid) {
                     Some((StreamState::Open | StreamState::HalfClosedRemote, prio, send_win)) if send_win > 0 => {
-                        if prio.incremental != is_inc {
-                            moved.push((sid, prio));
-                            PendingRecheckAction::Remove
-                        } else {
-                            PendingRecheckAction::Unblock
-                        }
+                        moved.push((sid, prio));
+                        PendingRecheckAction::Remove
                     }
                     Some((StreamState::Open | StreamState::HalfClosedRemote, _, _)) => PendingRecheckAction::KeepBlocked,
                     _ => PendingRecheckAction::Remove,
@@ -208,10 +200,10 @@ impl PriorityScheduler {
     #[inline]
     pub fn next_stream(&mut self, conn: &H2Connection, requeue_if_incremental: bool) -> Option<u32> {
         let epoch = self.sync_epoch(conn)?;
-        self.pop_next_synced(conn, epoch, requeue_if_incremental)
+        self.pop_next_synced(conn, epoch, requeue_if_incremental).map(|(sid, _)| sid)
     }
     #[inline]
-    fn pop_next_synced(&mut self, conn: &H2Connection, epoch: u64, requeue_if_incremental: bool) -> Option<u32> {
+    fn pop_next_synced(&mut self, conn: &H2Connection, epoch: u64, requeue_if_incremental: bool) -> Option<(u32, bool)> {
         loop {
             let (q_idx, sid, stored_prio) = match (self.queues[0].peek_next().and_then(|s| self.queues[0].priority(s).map(|p| (s, p))), self.queues[1].peek_next().and_then(|s| self.queues[1].priority(s).map(|p| (s, p))))
             {
@@ -236,7 +228,7 @@ impl PriorityScheduler {
                     } else if prio.incremental {
                         let _ = self.queues[1].next_stream();
                     }
-                    return Some(sid);
+                    return Some((sid, prio.incremental));
                 }
                 _ => {
                     let _ = self.queues[q_idx].remove(sid);
@@ -253,16 +245,18 @@ impl PriorityScheduler {
         let Some(epoch) = self.sync_epoch(conn) else { return 0 };
         let mut count = 0usize;
         while count < out.len() {
-            let Some(sid) = self.pop_next_synced(conn, epoch, requeue_if_incremental) else {
+            let Some((sid, is_inc)) = self.pop_next_synced(conn, epoch, requeue_if_incremental) else {
                 break;
             };
             out[count] = sid;
             count += 1;
+            if requeue_if_incremental && !is_inc {
+                break;
+            }
         }
         count
     }
 }
-
 pub(crate) const QUEUE_WRITABLE: usize = 0;
 pub(crate) const QUEUE_READY: usize = 1;
 const BODY_MODE_MASK: u16 = 3;
@@ -271,17 +265,19 @@ const BODY_LARGE: u16 = 2;
 const BODY_UNBOUNDED: u16 = 3;
 pub(crate) const FLAG_HEADERS_RECV: u16 = 1 << 2;
 const FLAG_METHOD_SHIFT: u16 = 3;
+pub(crate) const FLAG_METHOD_MASK: u16 = 3 << FLAG_METHOD_SHIFT;
+const METHOD_EXT_CONNECT: u16 = 3 << FLAG_METHOD_SHIFT;
 pub(crate) const FLAG_LOCAL_HDRS_SENT: u16 = 1 << 5;
 pub(crate) const FLAG_WRITABLE_LINKED: u16 = 1 << 6;
 pub(crate) const FLAG_DATA_READY: u16 = 1 << 7;
 pub(crate) const FLAG_READY_LINKED: u16 = 1 << 8;
 pub(crate) const FLAG_HAS_OUT_CL: u16 = 1 << 9;
-pub(crate) const FLAG_EXT_CONNECT: u16 = 1 << 10;
+pub(crate) const FLAG_WT_SESSION: u16 = 1 << 10;
 pub(crate) const FLAG_PUSHED: u16 = 1 << 11;
-pub(crate) const FLAG_WT_SESSION: u16 = 1 << 12;
 const PRIORITY_URGENCY_SHIFT: u16 = 12;
 const PRIORITY_INCREMENTAL_BIT: u16 = 1 << 15;
 const PRIORITY_MASK: u16 = 0xF000;
+const _: () = assert!((FLAG_WT_SESSION & PRIORITY_MASK) == 0);
 #[inline(always)]
 const fn pack_priority(p: StreamPriority) -> u16 {
     let u = if p.urgency > 7 { 7 } else { p.urgency } as u16;
@@ -307,7 +303,7 @@ const fn pack_method(m: RequestMethod) -> u16 {
 const fn unpack_method(f: u16) -> RequestMethod {
     match (f >> FLAG_METHOD_SHIFT) & 3 {
         1 => RequestMethod::Head,
-        2 => RequestMethod::Connect,
+        2 | 3 => RequestMethod::Connect,
         _ => RequestMethod::Other,
     }
 }
@@ -414,7 +410,19 @@ impl StreamEntry {
     }
     #[inline(always)]
     pub(crate) const fn is_ext_connect(&self) -> bool {
-        self.has_flag(FLAG_EXT_CONNECT)
+        (self.flags & FLAG_METHOD_MASK) == METHOD_EXT_CONNECT
+    }
+    #[inline(always)]
+    pub(crate) fn set_ext_connect(&mut self, v: bool) {
+        if v {
+            self.flags = (self.flags & !FLAG_METHOD_MASK) | METHOD_EXT_CONNECT;
+        } else if self.is_ext_connect() {
+            self.flags &= !FLAG_METHOD_MASK;
+        }
+    }
+    #[inline(always)]
+    pub(crate) const fn is_wt_session(&self) -> bool {
+        self.has_flag(FLAG_WT_SESSION)
     }
     #[inline(always)]
     pub(crate) const fn is_pushed(&self) -> bool {
@@ -1070,8 +1078,11 @@ impl StreamTable {
                 return;
             }
             if ov.contiguous {
-                ov.entries[idx].sid = 0;
-                return;
+                let live_ov = (self.count - self.inline_mask.count_ones()) as usize;
+                if (ov.entries.len() - ov.head_idx) <= (live_ov * 2).max(16) {
+                    ov.entries[idx].sid = 0;
+                    return;
+                }
             }
         }
         let hash_seed = ov.hash_seed;
@@ -1161,9 +1172,7 @@ impl StreamQueues {
     }
     #[inline(always)]
     pub(crate) fn reset(&mut self) {
-        if self.inner.is_some() {
-            self.inner = None;
-        }
+        self.inner = None;
     }
     #[cold]
     #[inline(never)]
@@ -1353,14 +1362,13 @@ impl StreamQueues {
         }
         let inner = self.ensure_inner(table);
         if depleted {
-            self.unlink_both_slots(table, slot, b);
-        } else {
-            if rot_w {
-                inner.buckets[QUEUE_WRITABLE].rotate(b, slot, inner.links.as_mut_slice(), StreamQueuesInner::link_mut::<QUEUE_WRITABLE>);
-            }
-            if rot_r {
-                inner.buckets[QUEUE_READY].rotate(b, slot, inner.links.as_mut_slice(), StreamQueuesInner::link_mut::<QUEUE_READY>);
-            }
+            return self.unlink_both_slots(table, slot, b);
+        }
+        if rot_w {
+            inner.buckets[QUEUE_WRITABLE].rotate(b, slot, inner.links.as_mut_slice(), StreamQueuesInner::link_mut::<QUEUE_WRITABLE>);
+        }
+        if rot_r {
+            inner.buckets[QUEUE_READY].rotate(b, slot, inner.links.as_mut_slice(), StreamQueuesInner::link_mut::<QUEUE_READY>);
         }
     }
     #[cold]

@@ -796,3 +796,19 @@ fn from_h2c_upgrade_into_accepts_config_by_ref() {
     assert_eq!(consumed, raw.len());
     assert_eq!(head.path(conn.header_scratch()), Some(b"/hello".as_slice()));
 }
+
+#[test]
+fn validate_101_response_requires_lowercase_h2c_upgrade_token() {
+    use marbhttp_h2::{validate_h2c_upgrade_response, H2Error};
+    use marbhttp_header_secure::SecureConfig;
+    let cfg = SecureConfig::new();
+    let ok = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n";
+    assert_eq!(validate_h2c_upgrade_response(ok, &cfg), Ok(ok.len()));
+    for bad in [
+        b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: H2C\r\n\r\n".as_slice(),
+        b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: H2c\r\n\r\n".as_slice(),
+        b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2C\r\n\r\n".as_slice(),
+    ] {
+        assert_eq!(validate_h2c_upgrade_response(bad, &cfg), Err(H2Error::InvalidH2cUpgrade));
+    }
+}

@@ -17,13 +17,11 @@
 #![no_std]
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
-
 extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 #[macro_use]
 extern crate marbhttp_header_secure;
-
 pub(crate) use marbhttp_header_secure::binary_http::get_or_alloc_boxed;
 
 macro_rules! wire_enum {
@@ -45,10 +43,13 @@ macro_rules! wire_enum {
         }
         wire_enum!(@disp $name { $($var $(=> $disp)?,)* });
     };
-    (@disp $name:ident { $($var:ident => $disp:literal,)+ }) => { impl core::fmt::Display for $name { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { match *self { $(Self::$var => f.write_str($disp),)+ Self::Unknown(c) => write!(f, "UNKNOWN({c:#x})") } } } };
+    (@disp $name:ident { $($var:ident => $disp:literal,)+ }) => {
+        impl core::fmt::Display for $name {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { match *self { $(Self::$var => f.write_str($disp),)+ Self::Unknown(c) => write!(f, "UNKNOWN({c:#x})") } }
+        }
+    };
     (@disp $name:ident { $($var:ident,)* }) => {};
 }
-
 /// RFC 9113 HTTP/2 error codes, error scoping, and unified `H2Error` type.
 ///
 /// ```
@@ -61,18 +62,20 @@ macro_rules! wire_enum {
 pub mod error {
     use core::fmt;
     use marbhttp_header_secure::{SecureError, SinkOverflow};
-
     doc_enum! {
         /// RFC 9113 §5.4 error scope for an [`H2Error`].
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        pub enum ErrorScope { Connection => "Connection-level error (RFC 9113 §5.4.1): send `GOAWAY` and close."; Stream => "Stream-level error (RFC 9113 §5.4.2): send `RST_STREAM` for the affected stream."; Local => "Local/transient operational error (e.g. `Incomplete` or `BufferTooSmall`)."; }
+        pub enum ErrorScope {
+            Connection => "Connection-level error (RFC 9113 §5.4.1): send `GOAWAY` and close.";
+            Stream => "Stream-level error (RFC 9113 §5.4.2): send `RST_STREAM` for the affected stream.";
+            Local => "Local/transient operational error (e.g. `Incomplete` or `BufferTooSmall`).";
+        }
     }
     doc_struct! {
         /// Context preserved when a stream-level error occurs in [`crate::H2Connection`].
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub struct StreamErrorContext { stream_id: u32 => "Affected stream ID."; error_code: ErrorCode => "Wire error code for `RST_STREAM`."; error: H2Error => "Triggering [`H2Error`]."; }
     }
-
     wire_enum! {
         /// HTTP/2 error codes defined in RFC 9113 §7.
         pub enum ErrorCode(u32, from_u32, as_u32, "Unrecognized 32-bit extension error code.") {
@@ -85,7 +88,6 @@ pub mod error {
             InadequateSecurity = 0xc => "INADEQUATE_SECURITY", "`0xc`: Negotiated TLS parameters unacceptable."; Http11Required = 0xd => "HTTP_1_1_REQUIRED", "`0xd`: Use HTTP/1.1.";
         }
     }
-
     macro_rules! define_h2_errors {
         ($($variant:ident => $code:ident, $scope:ident, $msg:literal, $doc:literal;)*) => {
             /// Errors produced by HTTP/2 framing, HPACK, validation, and connection state machines.
@@ -105,13 +107,14 @@ pub mod error {
                 /// Returns `true` if this error is a local/transient operational error.
                 #[inline] pub const fn is_local_error(&self) -> bool { matches!(self.scope(), ErrorScope::Local) }
             }
-            impl fmt::Display for H2Error { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { match *self { $(Self::$variant => f.write_str($msg),)* Self::HeaderSecurity(e) => write!(f, "HTTP/2 header security error: {e}") } } }
+            impl fmt::Display for H2Error {
+                fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { match *self { $(Self::$variant => f.write_str($msg),)* Self::HeaderSecurity(e) => write!(f, "HTTP/2 header security error: {e}") } }
+            }
             impl From<SecureError> for H2Error { #[inline] fn from(err: SecureError) -> Self { Self::HeaderSecurity(err) } }
             impl From<SinkOverflow> for H2Error { #[inline] fn from(_: SinkOverflow) -> Self { Self::BufferTooSmall } }
             impl core::error::Error for H2Error { fn source(&self) -> Option<&(dyn core::error::Error + 'static)> { match self { Self::HeaderSecurity(e) => Some(e), _ => None } } }
         };
     }
-
     define_h2_errors! {
         Incomplete => ProtocolError, Local, "incomplete HTTP/2 input", "Input buffer does not yet contain a complete preface or frame.";
         InvalidPreface => ProtocolError, Connection, "invalid HTTP/2 client connection preface", "Client connection preface does not match RFC 9113 §3.4.";
@@ -251,7 +254,7 @@ pub mod validate {
         validate_h2_trailers(sc, cfg)?;
         marbhttp_header_secure::binary_http::validate_trailers_allowlist_compiled(sc.headers(), sc.buffer(), allowlist).map_err(map_err)
     }
-    #[doc = "Evaluates a validated HTTP/2 request against an RFC 8470 [`marbhttp_header_secure::early_data::EarlyDataPolicy`], inspecting `Early-Data: 1` and credential headers (`authorization`, `proxy-authorization`, `cookie`)."]
+    #[doc = "Evaluates a validated HTTP/2 request against an RFC 8470 [`marbhttp_header_secure::early_data::EarlyDataPolicy`], inspecting `Early-Data: 1` and credential headers."]
     pub fn evaluate_h2_early_data(
         head: &H2RequestHead, sc: &crate::hpack::HeaderBlockScratch, received_in_early_data: bool, policy: &marbhttp_header_secure::early_data::EarlyDataPolicy,
     ) -> marbhttp_header_secure::early_data::EarlyDataDecision {

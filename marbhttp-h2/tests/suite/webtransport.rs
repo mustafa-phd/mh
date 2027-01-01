@@ -860,13 +860,94 @@ fn feed_wt_capsule_data_cleans_up_stream_and_preserves_wt_error() {
     use marbhttp_h2::{H2Config, H2Connection, StreamState};
     let mut srv = H2Connection::new(H2Config::new().with_require_preface(false).with_wt_max_sessions(4));
     srv.feed_frame(&wt_connect_frame_for_cap(1)).unwrap();
+    srv.feed_frame(&wt_connect_frame_for_cap(3)).unwrap();
     let mut sess = WebTransportSession::new(H2Role::Server, WebTransportConfig::new().with_initial_max_data(4));
     // First capsule violates session flow control (5 > 4), followed by a truncated malformed capsule in the same chunk.
     let mut chunk = Vec::new();
     encode_wt_capsule(&WtCapsule::Stream { stream_id: 0, data: b"12345", fin: false }, &mut chunk).unwrap();
     chunk.extend_from_slice(&[0x40]); // truncated varint at EOF
     let err = srv.feed_wt_capsule_data(1, &mut sess, &chunk, true, |_| {}).unwrap_err();
-    assert_eq!(err, H2Error::FlowControlError);
-    assert_eq!(srv.active_wt_sessions(), 0);
+    assert_eq!(err, H2Error::StreamFlowControlError);
+    assert!(err.is_stream_error());
+    assert_eq!(srv.active_wt_sessions(), 1);
     assert_eq!(srv.stream_state(1), StreamState::Closed);
+    assert_eq!(srv.stream_state(3), StreamState::Open);
+    assert_eq!(srv.local_goaway_last_stream_id(), None);
+}
+
+#[test]
+fn wt_session_on_capsule_reclaim_failure_is_transactional() {
+    use marbhttp_h2::webtransport::{WebTransportConfig, WebTransportSession, WtCapsule};
+    let cfg = WebTransportConfig::new().with_max_tracked_streams(64).with_initial_max_streams_bidi(2048).with_initial_max_streams_uni(2048);
+    let mut srv = WebTransportSession::new(H2Role::Server, cfg);
+    // Fill the 128-entry out-of-order closed_peer[uni] interval table with non-adjacent peer uni streams (seq 2, 4, ..., 256).
+    for i in 1..=128u64 {
+        let uni_sid = ((i * 2) << 2) | 2;
+        srv.on_capsule(&WtCapsule::Stream { stream_id: uni_sid, data: b"", fin: true }).unwrap();
+    }
+    // Open peer uni stream seq 1024 (non-adjacent to any interval); its send side is already closed, so peer fin/reset would reclaim it.
+    let sid = (1024u64 << 2) | 2;
+    srv.on_capsule(&WtCapsule::Stream { stream_id: sid, data: b"x", fin: false }).unwrap();
+    let before_recv = srv.session_recv_bytes();
+    assert_eq!(srv.on_capsule(&WtCapsule::Stream { stream_id: sid, data: b"yz", fin: true }), Err(H2Error::MaxConcurrentStreamsExceeded));
+    assert_eq!(srv.session_recv_bytes(), before_recv);
+    assert_eq!(srv.on_capsule(&WtCapsule::ResetStream { stream_id: sid, error_code: 7 }), Err(H2Error::MaxConcurrentStreamsExceeded));
+    // Stream is still open for recv because the failed reclaim did not commit partial state.
+    srv.on_capsule(&WtCapsule::Stream { stream_id: sid, data: b"ok", fin: false }).unwrap();
+    assert_eq!(srv.session_recv_bytes(), before_recv + 2);
+}
+
+#[test]
+fn wt_outbound_helpers_reject_non_wt_ext_connect_and_track_client_sessions() {
+    use marbhttp_h2::webtransport::WtCapsule;
+    use marbhttp_h2::{H2Config, H2Connection};
+    let mut cli = H2Connection::new_client(H2Config::new().with_enable_connect_protocol(true).with_wt_max_sessions(4));
+    let mut srv = H2Connection::new(H2Config::new().with_enable_connect_protocol(true).with_wt_max_sessions(4));
+    let (mut c2s, mut s2c) = (Vec::new(), Vec::new());
+    cli.write_client_preface(&mut c2s).unwrap();
+    srv.send_local_settings(&mut s2c).unwrap();
+    let pos = srv.feed_preface(&c2s).unwrap();
+    assert_eq!(pos, c2s.len());
+    cli.feed_frame(&s2c).unwrap();
+    c2s.clear();
+    s2c.clear();
+
+    // Non-WT Extended CONNECT (websocket) must not be accepted as WebTransport or send WT capsules.
+    let ws_sid = cli.send_request(&[(b":method", b"CONNECT"), (b":protocol", b"websocket"), (b":scheme", b"https"), (b":authority", b"ex"), (b":path", b"/ws")], false, &mut c2s).unwrap();
+    assert!(cli.is_extended_connect_stream(ws_sid));
+    assert!(!cli.is_wt_session_stream(ws_sid));
+    assert_eq!(cli.active_wt_sessions(), 0);
+    assert_eq!(cli.send_wt_capsule(ws_sid, &WtCapsule::Datagram { payload: b"hi" }, false, &mut c2s), Err(H2Error::CapsuleError));
+    srv.feed_frame(&c2s).unwrap();
+    assert_eq!(srv.accept_webtransport_request(ws_sid, &[], &mut s2c), Err(H2Error::ProtocolError));
+    assert_eq!(srv.send_wt_capsule(ws_sid, &WtCapsule::Datagram { payload: b"hi" }, false, &mut s2c), Err(H2Error::CapsuleError));
+
+    // Real client WT session is tracked in active_wt_sessions and supports send_wt_capsule.
+    c2s.clear();
+    let wt_sid = cli.send_webtransport_request(b"https", b"ex", b"/wt", &[], &mut c2s).unwrap();
+    assert!(cli.is_wt_session_stream(wt_sid));
+    assert_eq!(cli.active_wt_sessions(), 1);
+    cli.send_wt_capsule(wt_sid, &WtCapsule::Datagram { payload: b"ok" }, true, &mut c2s).unwrap();
+    assert_eq!(cli.active_wt_sessions(), 1);
+    cli.send_rst_stream(wt_sid, ErrorCode::Cancel, &mut c2s).unwrap();
+    assert_eq!(cli.active_wt_sessions(), 0);
+}
+
+#[test]
+fn send_reset_stream_capsule_rejects_untracked_and_closed_streams() {
+    use marbhttp_h2::webtransport::{WebTransportConfig, WebTransportSession, WebTransportStreamDir, WtCapsule};
+    let mut cli = WebTransportSession::new(H2Role::Client, WebTransportConfig::new());
+    let mut out = Vec::new();
+    // Unopened peer bidi stream 1 (server-initiated) is untracked -> InvalidStreamId.
+    assert_eq!(cli.send_reset_stream_capsule(1, 0, &mut out), Err(H2Error::InvalidStreamId));
+    assert!(out.is_empty());
+    // Open local stream 0, close both sides, then reset must return StreamClosed.
+    let sid = cli.open_stream(WebTransportStreamDir::Bidi).unwrap();
+    cli.send_stream_capsule(sid, b"hi", true, &mut out).unwrap();
+    out.clear();
+    assert_eq!(cli.send_reset_stream_capsule(sid, 1, &mut out), Err(H2Error::StreamClosed));
+    assert!(out.is_empty());
+    cli.on_capsule(&WtCapsule::Stream { stream_id: sid, data: b"", fin: true }).unwrap();
+    assert_eq!(cli.send_reset_stream_capsule(sid, 1, &mut out), Err(H2Error::StreamClosed));
+    assert!(out.is_empty());
 }

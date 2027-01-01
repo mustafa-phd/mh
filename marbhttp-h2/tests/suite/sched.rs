@@ -885,3 +885,102 @@ fn priority_scheduler_incremental_flip_never_inverts_non_incremental_order() {
     conn.feed_frame(&pu).unwrap();
     assert_eq!(sched.next_stream(&conn, false), Some(3));
 }
+
+#[test]
+fn wt_session_flag_never_collides_with_priority_urgency() {
+    use marbhttp_h2::{encode_frame, ErrorCode, Frame, H2Config, H2Connection, HpackEncoder, StreamPriority};
+    let mut srv = H2Connection::new(H2Config::new().with_require_preface(false).with_enable_connect_protocol(true).with_wt_max_sessions(4));
+    let mut enc = HpackEncoder::default();
+    let mut blk = Vec::new();
+    enc.encode_into(&[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"ex"), (b":path", b"/wt"), (b"priority", b"u=0")], &mut blk);
+    let mut wire = Vec::new();
+    encode_frame(&Frame::Headers { stream_id: 1, end_stream: false, end_headers: true, priority: None, header_block: &blk, pad_len: 0 }, &mut wire).unwrap();
+    srv.feed_frame(&wire).unwrap();
+    assert!(srv.is_wt_session_stream(1));
+    assert!(srv.is_extended_connect_stream(1));
+    assert_eq!(srv.stream_priority(1), StreamPriority::new(0, false));
+    assert_eq!(srv.active_wt_sessions(), 1);
+    for u in [1u8, 2, 5, 7, 0] {
+        let prio = StreamPriority::new(u, u % 2 == 1);
+        srv.set_stream_priority(1, prio);
+        assert_eq!(srv.stream_priority(1), prio);
+        assert!(srv.is_wt_session_stream(1));
+        assert!(srv.is_extended_connect_stream(1));
+    }
+    wire.clear();
+    encode_frame(&Frame::RstStream { stream_id: 1, error_code: ErrorCode::Cancel }, &mut wire).unwrap();
+    srv.feed_frame(&wire).unwrap();
+    assert_eq!(srv.active_wt_sessions(), 0);
+}
+
+#[test]
+fn priority_scheduler_next_streams_batch_never_repeats_non_incremental_stream() {
+    use marbhttp_h2::{encode_frame, Frame, H2Config, H2Connection, HpackEncoder, PriorityScheduler, StreamPriority};
+    let mut conn = H2Connection::new(H2Config::new().with_require_preface(false));
+    let mut enc = HpackEncoder::default();
+    let mut blk = Vec::new();
+    enc.encode_into(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ex"), (b":path", b"/a")], &mut blk);
+    let mut wire = Vec::new();
+    for sid in [1u32, 3] {
+        wire.clear();
+        encode_frame(&Frame::Headers { stream_id: sid, end_stream: false, end_headers: true, priority: None, header_block: &blk, pad_len: 0 }, &mut wire).unwrap();
+        conn.feed_frame(&wire).unwrap();
+    }
+    let mut sched = PriorityScheduler::new();
+    conn.set_stream_priority(1, StreamPriority::new(2, false));
+    sched.push(1, StreamPriority::new(2, false));
+    sched.push(3, StreamPriority::new(3, false));
+    let mut out = [0u32; 4];
+    let n = sched.next_streams_batch(&conn, true, &mut out);
+    assert_eq!(n, 1);
+    assert_eq!(out[0], 1);
+}
+
+#[test]
+fn priority_scheduler_fallback_unblock_preserves_urgency_change() {
+    use marbhttp_h2::{encode_frame, Frame, H2Config, H2Connection, HpackEncoder, PriorityScheduler, SettingId, StreamPriority};
+    let mut conn = H2Connection::new(H2Config::new().with_require_preface(false).with_max_concurrent_streams(256));
+    let mut enc = HpackEncoder::default();
+    let mut blk = Vec::new();
+    enc.encode_into(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ex"), (b":path", b"/b")], &mut blk);
+    let mut wire = Vec::new();
+    // Set remote IWS = 0 so all streams start flow-control-blocked.
+    let mut s0 = Vec::new();
+    marbhttp_h2::encode_settings(&[marbhttp_h2::Setting { id: SettingId::InitialWindowSize, value: 0 }], &mut s0).unwrap();
+    conn.feed_frame(&s0).unwrap();
+
+    let mut sched = PriorityScheduler::new();
+    let target_sid = 1 + 70 * 2;
+    for i in 0..80u32 {
+        let sid = 1 + i * 2;
+        wire.clear();
+        encode_frame(&Frame::Headers { stream_id: sid, end_stream: false, end_headers: true, priority: None, header_block: &blk, pad_len: 0 }, &mut wire).unwrap();
+        conn.feed_frame(&wire).unwrap();
+        conn.set_stream_priority(sid, StreamPriority::new(5, false));
+        sched.push(sid, StreamPriority::new(5, false));
+    }
+    // Drain to mark all 80 streams blocked in the scheduler.
+    assert_eq!(sched.next_stream(&conn, false), None);
+    // Reprioritize target_sid to urgency 0 while blocked (keeping incremental=false).
+    conn.set_stream_priority(target_sid, StreamPriority::new(0, false));
+    // Unblock all 80 streams at once via IWS increase (overflows 64-entry unblocked ring -> fallback sync_unblocked).
+    let mut s1 = Vec::new();
+    marbhttp_h2::encode_settings(&[marbhttp_h2::Setting { id: SettingId::InitialWindowSize, value: 1024 }], &mut s1).unwrap();
+    conn.feed_frame(&s1).unwrap();
+    assert_eq!(sched.next_stream(&conn, false), Some(target_sid));
+}
+
+#[test]
+fn stream_table_contiguous_middle_tombstones_compact_into_hash_mode() {
+    let mut conn = super::common::srv_cfg(super::common::h2_cfg().with_require_preface(false).with_max_concurrent_streams(256));
+    for i in 0..64u32 {
+        open_stream(&mut conn, 1 + i * 2, b"GET", b"/tomb", true);
+    }
+    for i in 1..63u32 {
+        conn.close_local(1 + i * 2);
+    }
+    assert_eq!(conn.active_stream_count(), 2);
+    let mut active: Vec<u32> = conn.active_streams().map(|(id, _)| id).collect();
+    active.sort_unstable();
+    assert_eq!(active, vec![1, 127]);
+}
