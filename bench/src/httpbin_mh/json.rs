@@ -459,7 +459,39 @@ struct ArenaParser<'a> {
 impl<'a> ArenaParser<'a> {
     #[inline]
     fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n') {
+        let len = self.bytes.len();
+        if self.pos >= len || !matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n') {
+            return;
+        }
+        self.pos += 1;
+        while self.pos + 8 <= len {
+            let b = &self.bytes[self.pos..self.pos + 8];
+            let w = u64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+            if w == 0x2020_2020_2020_2020 {
+                self.pos += 8;
+                continue;
+            }
+            let eq = |target: u64| {
+                let x = w ^ target;
+                x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080
+            };
+            let ws_mask = eq(0x2020_2020_2020_2020) | eq(0x0909_0909_0909_0909) | eq(0x0a0a_0a0a_0a0a_0a0a) | eq(0x0d0d_0d0d_0d0d_0d0d);
+            let non_ws = !ws_mask & 0x8080_8080_8080_8080;
+            if non_ws == 0 {
+                self.pos += 8;
+                continue;
+            }
+            #[cfg(target_endian = "little")]
+            {
+                self.pos += non_ws.trailing_zeros() as usize >> 3;
+            }
+            #[cfg(target_endian = "big")]
+            {
+                self.pos += non_ws.leading_zeros() as usize >> 3;
+            }
+            return;
+        }
+        while self.pos < len && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n') {
             self.pos += 1;
         }
     }
@@ -500,6 +532,10 @@ impl<'a> ArenaParser<'a> {
         let mut has_escape = false;
         let mut has_non_ascii = false;
         while self.pos < self.bytes.len() {
+            self.pos += find_next_escape(&self.bytes[self.pos..]);
+            if self.pos >= self.bytes.len() {
+                return None;
+            }
             let b = self.bytes[self.pos];
             if b == b'"' {
                 let end = self.pos;
@@ -524,9 +560,7 @@ impl<'a> ArenaParser<'a> {
             if b < 0x20 {
                 return None;
             }
-            if b >= 0x80 {
-                has_non_ascii = true;
-            }
+            has_non_ascii = true;
             self.pos += 1;
         }
         None
@@ -737,15 +771,45 @@ fn parse_u4(b: &[u8]) -> Option<u16> {
     Some((hex_val(b[0])? << 12) | (hex_val(b[1])? << 8) | (hex_val(b[2])? << 4) | hex_val(b[3])?)
 }
 
+#[inline]
+fn find_next_backslash(bytes: &[u8]) -> usize {
+    let mut i = 0usize;
+    let len = bytes.len();
+    while i + 8 <= len {
+        let w = u64::from_ne_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3], bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]]);
+        let bs = w ^ 0x5c5c_5c5c_5c5c_5c5c;
+        let mask = bs.wrapping_sub(0x0101_0101_0101_0101) & !bs & 0x8080_8080_8080_8080;
+        if mask == 0 {
+            i += 8;
+            continue;
+        }
+        #[cfg(target_endian = "little")]
+        {
+            return i + (mask.trailing_zeros() as usize >> 3);
+        }
+        #[cfg(target_endian = "big")]
+        {
+            return i + (mask.leading_zeros() as usize >> 3);
+        }
+    }
+    while i < len {
+        if bytes[i] == b'\\' {
+            return i;
+        }
+        i += 1;
+    }
+    len
+}
+
 fn unescape_json_str_into(raw: &str, out: &mut String) -> Option<()> {
     let bytes = raw.as_bytes();
     out.reserve(raw.len());
     let mut start = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] != b'\\' {
-            i += 1;
-            continue;
+        i += find_next_backslash(&bytes[i..]);
+        if i >= bytes.len() {
+            break;
         }
         if i > start {
             out.push_str(&raw[start..i]);

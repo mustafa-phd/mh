@@ -6,9 +6,10 @@ from Rattle.body_codecs_lz77_contracts.crate.needs use
     find_multipart_dash_dash-returns-clause-exact-goal,
     find_multipart_dash_dash-returns-clause-stop_or_end-goal
 from Rattle.body_codecs_lz77_contracts.specs use find_dash_dash_go
-from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists, with_powers
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next, has_some
 from RattleGenerated.Prelude use List, Some, drop, length, ℕ, ◌+◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Bits use bit_laws, digit_laws
 from native.List use elements, get_elem?, lengths
 
 pub find_dash_dash_step_hit :
@@ -18,7 +19,8 @@ pub find_dash_dash_step_hit :
     → get_elem? xs (i + 1) ≡ Some 45
     → find_dash_dash_go i (drop i xs) ≡ i
 find_dash_dash_step_hit xs i hlt h0 h1 =
-  grind (drop_next xs i 45 h0, drop_next xs (suc i) 45 h1)
+  let h1s : get_elem? xs (suc i) ≡ Some 45 = grind (h1) in
+  grind (drop_next xs i 45 h0, drop_next xs (suc i) 45 h1s)
 
 pub find_dash_dash_step_miss :
     (xs : List ℕ) (i a b : ℕ)
@@ -28,7 +30,8 @@ pub find_dash_dash_step_miss :
     → ((a ≢ 45) ⊎ (b ≢ 45))
     → find_dash_dash_go i (drop i xs) ≡ find_dash_dash_go (suc i) (drop (suc i) xs)
 find_dash_dash_step_miss xs i a b hlt h0 h1 hmiss =
-  grind (drop_next xs i a h0, drop_next xs (suc i) b h1, hmiss)
+  let h1s : get_elem? xs (suc i) ≡ Some b = grind (h1) in
+  grind (drop_next xs i a h0, drop_next xs (suc i) b h1s, hmiss)
 
 pub find_dash_dash_done :
     (xs : List ℕ) (i : ℕ)
@@ -38,7 +41,7 @@ pub find_dash_dash_done :
 find_dash_dash_done xs i hle hge = grind (lengths, hle, hge)
 
 pub ruleset default_tactic = (
-    auto, with_elements, with_lists, elements, lengths, at_bound, drop_next, has_some,
+    auto, with_elements, with_lists, with_powers, bit_laws, digit_laws, elements, lengths, at_bound, drop_next, has_some,
     find_dash_dash_step_hit, find_dash_dash_step_miss, find_dash_dash_done
 )
 

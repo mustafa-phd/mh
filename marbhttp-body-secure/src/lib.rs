@@ -46,17 +46,17 @@ pub use crate::timeout::{BodyClock, BodyTimeoutConfig, BodyTimeoutError, BodyTim
 #[cfg(feature = "std")]
 pub use crate::timeout::{StdMonotonicClock, TimeoutReader};
 pub use marbhttp_body::{
-    body, chunk_encoded_len, codec, encode_chunk, encode_chunk_end, frame_chunk_vectored, frame_final_chunk_vectored, is_compressible_content_type, ndjson, negotiate_transcoding, outbound_request_framing,
-    outbound_response_framing, AcceptEncoding, AllowedEncodings, BatchDecodeStep, Body, BodyDataIter, BodyDigestHasher, BodyFrame, BodyFrames, BodyPolicy, ByteSink, Chain, ClEncoder, CodecBodyError, CodecBodyErrorMap,
-    ComputedDigests, DecodedChunked, DigestAlgorithm, DigestAlgorithms, DigestHeaderKind, DrainStep, Either, Empty, EncodeError, Framing, Full, Fuse, HeaderUpdates, InPlaceDecoded, InPlaceStep, InspectErr, InspectFrame,
-    IntoHeaderPair, IterBody, LengthLimitError, Limited, LimitedError, MapErr, MapFrame, MergeTrailers, RangeBody, RangeChunk, RequestMethod, ResumableTrailerEncoder, Sha256, Sha512, SinkOverflow, SizeHint, SliceSink,
-    Step, Trailer, TranscodeAction, TranscodePlan, TranscodePolicy, VectoredChunk, VectoredTrailer, WithDeferredTrailers, WithTrailers, DEFAULT_ENCODING_PREFERENCE, DEFAULT_MAX_GZIP_HEADER_BYTES,
-    DEFAULT_MIN_COMPRESS_BYTES,
+    body, chunk_encoded_len, codec, encode_chunk, encode_chunk_end, frame_chunk_vectored, frame_final_chunk_vectored, is_compressible_content_type, ndjson, negotiate_transcoding, negotiate_transcoding_request,
+    outbound_request_framing, outbound_response_framing, AcceptEncoding, AllowedEncodings, BatchDecodeStep, Body, BodyDataIter, BodyDigestHasher, BodyFrame, BodyFrames, BodyPolicy, ByteSink, Chain, ClEncoder,
+    CodecBodyError, CodecBodyErrorMap, ComputedDigests, DecodedChunked, DigestAlgorithm, DigestAlgorithms, DigestHeaderKind, DrainStep, Either, Empty, EncodeError, Framing, Full, Fuse, HeaderUpdates, InPlaceDecoded,
+    InPlaceStep, InspectErr, InspectFrame, IntoHeaderPair, IterBody, LengthLimitError, Limited, LimitedError, MapErr, MapFrame, MergeTrailers, RangeBody, RangeChunk, RequestMethod, ResumableTrailerEncoder, Sha256,
+    Sha512, SinkOverflow, SizeHint, SliceSink, Step, Trailer, TranscodeAction, TranscodeDecision, TranscodeGuardReason, TranscodePlan, TranscodePolicy, TranscodeRequest, VectoredChunk, VectoredTrailer,
+    WithDeferredTrailers, WithTrailers, DEFAULT_ENCODING_PREFERENCE, DEFAULT_MAX_GZIP_HEADER_BYTES, DEFAULT_MIN_COMPRESS_BYTES,
 };
 #[cfg(feature = "alloc")]
 pub use marbhttp_body::{
-    collect_body_bounded, BoundedVecSink, BoxBody, Collect, CollectedBody, ContentTranscoder, DigestBody, FallibleCodecBody, FallibleTranscodeBody, IntoCollectedTrailers, LocalBoxBody, ReplayBody, SyncBoxBody,
-    TranscodeBody, TranscodeData,
+    collect_body_bounded, negotiate_transcoding_headers, BoundedVecSink, BoxBody, Collect, CollectedBody, ContentTranscoder, DigestBody, FallibleCodecBody, FallibleTranscodeBody, IntoCollectedTrailers, LocalBoxBody,
+    ReplayBody, SyncBoxBody, TranscodeBody, TranscodeData, TranscodeLevels,
 };
 use marbhttp_body::{
     decide_framing, decide_response_framing, decode_chunked_in_place_policy, decode_chunked_with_policy, decode_chunked_with_trailer_cb_policy, decode_chunked_with_trailers_policy, find_colon_swar,
@@ -416,7 +416,8 @@ impl<'a> TrailerAllowlist<'a> {
     const fn has_known(&self) -> bool {
         self.0._has_known()
     }
-    #[doc = "Compiles a slice of trailer names into an O(1) [`TrailerAllowlist`] using an explicit hash `seed`, returning `Err(EncodeError::ForbiddenTrailer)` if more than [`MAX_CUSTOM_ALLOWLIST`] (16) custom names are supplied."]
+    /// Compiles a slice of trailer names into an O(1) [`TrailerAllowlist`] using an explicit hash `seed`,
+    /// returning `Err(EncodeError::ForbiddenTrailer)` if more than [`MAX_CUSTOM_ALLOWLIST`] (16) custom names are supplied.
     #[inline]
     pub fn try_from_slice_with_seed(names: &[&'a [u8]], seed: u64) -> Result<Self, EncodeError> {
         CoreTrailerAllowlist::try_from_slice_with_seed(names, seed).map(Self).map_err(|_| EncodeError::ForbiddenTrailer)
@@ -431,17 +432,20 @@ impl<'a> TrailerAllowlist<'a> {
     pub fn from_slice_with_seed(names: &[&'a [u8]], seed: u64) -> Self {
         Self(CoreTrailerAllowlist::from_slice_with_seed(names, seed))
     }
-    #[doc = "Compiles a slice of trailer names into an O(1) [`TrailerAllowlist`]; fails closed (rejecting all trailers, [`Self::is_overflowed`] `== true`) if more than [`MAX_CUSTOM_ALLOWLIST`] (16) custom names are supplied instead of silently truncating."]
+    /// Compiles a slice of trailer names into an O(1) [`TrailerAllowlist`]; fails closed (rejecting all trailers,
+    /// [`Self::is_overflowed`] `== true`) if more than [`MAX_CUSTOM_ALLOWLIST`] (16) custom names are supplied instead of silently truncating.
     #[inline]
     pub fn from_slice(names: &[&'a [u8]]) -> Self {
         Self(CoreTrailerAllowlist::from_slice(names))
     }
-    #[doc = "Parses an RFC 9110 `Trailer` header value (`#field-name`) and merges its declared field names into this allowlist atomically, rejecting malformed tokens, RFC 9110 §6.5.1 forbidden trailer names, and custom-slot overflow."]
+    /// Parses an RFC 9110 `Trailer` header value (`#field-name`) and merges its declared field names into this
+    /// allowlist atomically, rejecting malformed tokens, RFC 9110 §6.5.1 forbidden trailer names, and custom-slot overflow.
     #[inline]
     pub fn extend_from_trailer_header(&mut self, value: &'a [u8]) -> R<()> {
         Ok(self.0.extend_from_trailer_header(value)?)
     }
-    #[doc = "Parses an RFC 9110 `Trailer` header value (`#field-name`) into an O(1) [`TrailerAllowlist`] using an explicit hash `seed`, rejecting malformed tokens, RFC 9110 §6.5.1 forbidden trailer names, and custom-slot overflow."]
+    /// Parses an RFC 9110 `Trailer` header value (`#field-name`) into an O(1) [`TrailerAllowlist`] using an explicit
+    /// hash `seed`, rejecting malformed tokens, RFC 9110 §6.5.1 forbidden trailer names, and custom-slot overflow.
     #[inline]
     pub fn from_trailer_header_with_seed(value: &'a [u8], seed: u64) -> R<Self> {
         Ok(Self(CoreTrailerAllowlist::from_trailer_header_with_seed(value, seed)?))
@@ -686,23 +690,19 @@ impl<'a> SecureAllowlistEncodePolicy<'a> {
     pub const fn with_allowlist(config: SC, allowlist: &'a TrailerAllowlist<'a>) -> Self {
         Self { config, allowlist: Some(allowlist) }
     }
-    #[inline(always)]
-    fn check_with_runtime_allowlist(&self, count: usize, total_bytes: usize, name: &[u8], value: &[u8], has_us: bool, allowlist: &TrailerAllowlist<'_>) -> Result<(), EncodeError> {
-        check_outbound_trailer_dual(count, total_bytes, name, value, has_us, OutboundTrailerLimits::from_config(self.config), [Some(allowlist), self.allowlist])
-    }
     #[doc = "Finishes `enc` with trailer lines checked in a single pass against RFC 9110 §6.5.1, `enc`'s policy allowlist, and runtime `allowlist` (intersection semantics)."]
     #[inline]
     pub fn finish_chunked_with_allowed_trailers<'b, S: ByteSink + ?Sized>(
         enc: &mut CompactSecureChunkedEncoder<'a>, trailers: impl IntoIterator<Item = (&'b [u8], &'b [u8])>, allowlist: &TrailerAllowlist<'_>, out: &mut S,
     ) -> Result<usize, EncodeError> {
-        enc.finish_with_trailers_with_policy(trailers, out, |policy, n, tb, name, val, has_us| policy.check_with_runtime_allowlist(n, tb, name, val, has_us, allowlist))
+        enc.finish_with_trailers_with_policy(trailers, out, |policy, n, tb, name, val, has_us| policy.check_with_compiled_allowlist(n, tb, name, val, has_us, allowlist))
     }
     #[doc = "Finishes `enc` with trailer lines checked in a single pass against RFC 9110 §6.5.1, `enc`'s policy allowlist, and runtime `allowlist` (intersection semantics)."]
     #[inline]
     pub fn finish_body_with_allowed_trailers<'b, S: ByteSink + ?Sized>(
         enc: &mut CompactSecureBodyEncoder<'a>, trailers: impl IntoIterator<Item = (&'b [u8], &'b [u8])>, allowlist: &TrailerAllowlist<'_>, out: &mut S,
     ) -> Result<usize, EncodeError> {
-        enc.finish_with_trailers_with_policy(trailers, out, |policy, n, tb, name, val, has_us| policy.check_with_runtime_allowlist(n, tb, name, val, has_us, allowlist))
+        enc.finish_with_trailers_with_policy(trailers, out, |policy, n, tb, name, val, has_us| policy.check_with_compiled_allowlist(n, tb, name, val, has_us, allowlist))
     }
     impl_compact_encoder_ctors!();
 }
@@ -710,6 +710,12 @@ impl marbhttp_body::EncodePolicy for SecureAllowlistEncodePolicy<'_> {
     #[inline]
     fn check_trailer(&self, count: usize, total_bytes: usize, name: &[u8], value: &[u8], has_us: bool) -> Result<(), EncodeError> {
         check_outbound_trailer(count, total_bytes, name, value, has_us, OutboundTrailerLimits::from_config(self.config), self.allowlist)
+    }
+}
+impl SecureOutboundPolicy for SecureAllowlistEncodePolicy<'_> {
+    #[inline(always)]
+    fn check_with_compiled_allowlist(&self, count: usize, total_bytes: usize, name: &[u8], value: &[u8], has_us: bool, allowlist: &TrailerAllowlist<'_>) -> Result<(), EncodeError> {
+        check_outbound_trailer_dual(count, total_bytes, name, value, has_us, OutboundTrailerLimits::from_config(self.config), [Some(allowlist), self.allowlist])
     }
 }
 const _: () = assert!(core::mem::size_of::<SC>() < 112);
@@ -765,7 +771,8 @@ impl SecureEncodePolicy {
         self.set_try_trailer_allowlist(allowlist)?;
         Ok(self)
     }
-    #[doc = "Restricts emitted trailer names (case-insensitively) to `allowlist` (fails closed if more than [`MAX_CUSTOM_ALLOWLIST`] (16) custom names are supplied; prefer [`Self::try_with_trailer_allowlist`] for eager error reporting)."]
+    /// Restricts emitted trailer names (case-insensitively) to `allowlist` (fails closed if more than
+    /// [`MAX_CUSTOM_ALLOWLIST`] (16) custom names are supplied; prefer [`Self::try_with_trailer_allowlist`] for eager error reporting).
     #[inline(always)]
     pub fn with_trailer_allowlist(mut self, allowlist: &'static [&'static [u8]]) -> Self {
         self.set_trailer_allowlist(allowlist);
@@ -963,7 +970,8 @@ macro_rules! impl_secure_encoder {
                 let pol = SecureEncodePolicy::new(self.0.policy()).try_with_trailer_allowlist(allowlist)?;
                 Ok($name(self.0.swap_policy(pol).0))
             }
-            /// Restricts emitted trailer names (case-insensitively) to `allowlist` (fails closed if more than [`MAX_CUSTOM_ALLOWLIST`] (16) custom names are supplied; prefer [`Self::try_with_trailer_allowlist`] for eager error reporting).
+            /// Restricts emitted trailer names (case-insensitively) to `allowlist` (fails closed if more than
+            /// [`MAX_CUSTOM_ALLOWLIST`] (16) custom names are supplied; prefer [`Self::try_with_trailer_allowlist`] for eager error reporting).
             #[inline(always)]
             pub fn with_trailer_allowlist(self, allowlist: &'static [&'static [u8]]) -> $name<SecureEncodePolicy> {
                 let pol = SecureEncodePolicy::new(self.0.policy()).with_trailer_allowlist(allowlist);
@@ -983,7 +991,8 @@ macro_rules! impl_secure_encoder {
                 self.0.policy_mut().set_try_trailer_allowlist(allowlist)?;
                 Ok(self)
             }
-            /// Restricts emitted trailer names (case-insensitively) to `allowlist` (fails closed if more than [`MAX_CUSTOM_ALLOWLIST`] (16) custom names are supplied; prefer [`Self::try_with_trailer_allowlist`] for eager error reporting).
+            /// Restricts emitted trailer names (case-insensitively) to `allowlist` (fails closed if more than
+            /// [`MAX_CUSTOM_ALLOWLIST`] (16) custom names are supplied; prefer [`Self::try_with_trailer_allowlist`] for eager error reporting).
             #[inline(always)]
             pub fn with_trailer_allowlist(mut self, allowlist: &'static [&'static [u8]]) -> Self {
                 self.0.policy_mut().set_trailer_allowlist(allowlist);
@@ -1233,7 +1242,11 @@ use marbhttp_body::codec as bcodec;
 marbhttp_body::define_config_builders!(
     #[doc = "Hardened streaming decompression-bomb guard configuration with conservative output, expansion-ratio, encoding allowlist, gzip header, zstd/brotli window, and encoding-stack depth caps."]
     SecureDecompressionConfig {
-        inner: bcodec::DecompressionGuardConfig = bcodec::DecompressionGuardConfig::new().with_max_output_bytes(8 * 1024 * 1024).with_max_expansion_ratio(50).with_ratio_grace_bytes(8 * 1024) => with_limits : "Underlying decompression guard limits.",
+        inner: bcodec::DecompressionGuardConfig = bcodec::DecompressionGuardConfig::new()
+            .with_max_output_bytes(8 * 1024 * 1024)
+            .with_max_expansion_ratio(50)
+            .with_ratio_grace_bytes(8 * 1024)
+            => with_limits : "Underlying decompression guard limits.",
         max_encoding_depth: usize = bcodec::DEFAULT_MAX_ENCODING_DEPTH => with_max_encoding_depth : "Maximum number of stacked non-identity `Content-Encoding` layers allowed (default: `4`).",
         allowed_encodings: bcodec::AllowedEncodings = bcodec::AllowedEncodings::all() => with_allowed_encodings : "Bitmask of permitted `Content-Encoding` algorithms (default: all built-in encodings).",
         max_gzip_header_bytes: usize = bcodec::DEFAULT_MAX_GZIP_HEADER_BYTES => with_max_gzip_header_bytes : "Maximum cumulative RFC 1952 gzip header metadata bytes allowed (default: `64` KiB).",
@@ -1352,10 +1365,35 @@ impl SecureTranscodeConfig {
         bail_if!(origin != bcodec::ContentEncoding::Identity && !self.decompression.allowed_encodings.allows(origin), bcodec::CodecError::UnsupportedEncoding);
         negotiate_transcoding(origin, accept_encoding, content_type, content_length, &self.policy)
     }
+    /// Negotiates a [`TranscodeDecision`] from full HTTP request/response metadata with all proxy safety guards
+    /// (`Cache-Control: no-transform`, `206`/`Content-Range`, strong `ETag`, integrity digests, stacked `Content-Encoding`,
+    /// and RFC 9842 dictionary transport) plus `self.decompression.allowed_encodings` enforced.
+    pub fn negotiate_request(&self, req: &TranscodeRequest<'_>) -> Result<TranscodeDecision, bcodec::CodecError> {
+        let decision = negotiate_transcoding_request(req, &self.policy)?;
+        if matches!(decision.plan.action, TranscodeAction::Decode(from) | TranscodeAction::Transcode { from, .. } if !self.decompression.allowed_encodings.allows(from)) {
+            return Err(bcodec::CodecError::UnsupportedEncoding);
+        }
+        Ok(decision)
+    }
+    #[cfg(feature = "alloc")]
+    /// Negotiates a [`TranscodeDecision`] directly from request/response [`marbhttp_header_secure::HeaderMap`]s
+    /// with all proxy safety guards and `self.decompression.allowed_encodings` enforced.
+    pub fn negotiate_headers(&self, status_code: Option<u16>, req_headers: Option<&marbhttp_header_secure::HeaderMap>, resp_headers: &marbhttp_header_secure::HeaderMap) -> Result<TranscodeDecision, bcodec::CodecError> {
+        let decision = negotiate_transcoding_headers(status_code, req_headers, resp_headers, &self.policy)?;
+        if matches!(decision.plan.action, TranscodeAction::Decode(from) | TranscodeAction::Transcode { from, .. } if !self.decompression.allowed_encodings.allows(from)) {
+            return Err(bcodec::CodecError::UnsupportedEncoding);
+        }
+        Ok(decision)
+    }
     #[cfg(feature = "alloc")]
     /// Builds a policy-enforced [`SecureContentTranscoder`] for `plan` at `level`.
     pub fn transcoder_for_plan(&self, plan: &TranscodePlan, level: bcodec::CompressionLevel) -> Result<SecureContentTranscoder, bcodec::CodecError> {
         SecureContentTranscoder::from_plan(plan, level, *self)
+    }
+    #[cfg(feature = "alloc")]
+    /// Builds a policy-enforced [`SecureContentTranscoder`] for `plan` using per-algorithm [`TranscodeLevels`].
+    pub fn transcoder_for_plan_with_levels(&self, plan: &TranscodePlan, levels: TranscodeLevels) -> Result<SecureContentTranscoder, bcodec::CodecError> {
+        SecureContentTranscoder::from_plan_with_levels(plan, levels, *self)
     }
     #[cfg(feature = "alloc")]
     /// Wraps `body` in a [`TranscodeBody`] using zero-copy pass-through or a hardened [`SecureContentTranscoder`].
@@ -1364,6 +1402,14 @@ impl SecureTranscodeConfig {
             return Ok(TranscodeBody::pass_through(body));
         }
         Ok(TranscodeBody::with_codec(body, self.transcoder_for_plan(plan, level)?))
+    }
+    #[cfg(feature = "alloc")]
+    /// Wraps `body` in a [`TranscodeBody`] using zero-copy pass-through or a hardened [`SecureContentTranscoder`] configured with per-algorithm [`TranscodeLevels`].
+    pub fn body_for_plan_with_levels<B: Body>(&self, body: B, plan: &TranscodePlan, levels: TranscodeLevels) -> Result<TranscodeBody<B, SecureContentTranscoder>, bcodec::CodecError> {
+        if plan.is_pass_through() {
+            return Ok(TranscodeBody::pass_through(body));
+        }
+        Ok(TranscodeBody::with_codec(body, self.transcoder_for_plan_with_levels(plan, levels)?))
     }
 }
 #[cfg(feature = "alloc")]
@@ -1375,6 +1421,11 @@ pub struct SecureContentTranscoder {
 }
 #[cfg(feature = "alloc")]
 impl SecureContentTranscoder {
+    /// Builds a [`SecureContentTranscoder`] from a negotiated [`TranscodePlan`] using per-algorithm [`TranscodeLevels`] and [`SecureTranscodeConfig`].
+    #[inline]
+    pub fn from_plan_with_levels(plan: &TranscodePlan, levels: TranscodeLevels, config: SecureTranscodeConfig) -> Result<Self, bcodec::CodecError> {
+        Self::from_plan(plan, levels.level_for(plan.target), config)
+    }
     /// Builds a [`SecureContentTranscoder`] from a negotiated [`TranscodePlan`] and [`SecureTranscodeConfig`].
     pub fn from_plan(plan: &TranscodePlan, level: bcodec::CompressionLevel, config: SecureTranscodeConfig) -> Result<Self, bcodec::CodecError> {
         let inner = match plan.action {

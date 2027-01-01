@@ -216,18 +216,15 @@ fn erased_bytesink_encoders_match_slice_and_vec() {
         total
     }
 
-    let mut raw = [0u8; 512];
-    let mut slice_sink = SliceSink::new(&mut raw);
+    let (n1, slice_bytes) = with_sink::<512, _>(|s| run_all(s));
     let mut vec_sink = Vec::new();
-    let n1 = run_all(&mut slice_sink);
     let n2 = run_all(&mut vec_sink);
     assert_eq!(n1, n2);
-    assert_eq!(slice_sink.as_slice(), vec_sink.as_slice());
+    assert_eq!(slice_bytes.as_slice(), vec_sink.as_slice());
 }
 
 #[test]
 fn query_build_error_from_uri_build_error_and_unified_http_date() {
-    use core::hash::{Hash, Hasher};
     use marbhttp_header::uri::UriBuildError;
 
     assert_eq!(QueryBuildError::from(UriBuildError::BufferTooSmall), QueryBuildError::BufferTooSmall);
@@ -237,13 +234,7 @@ fn query_build_error_from_uri_build_error_and_unified_http_date() {
     let d_cond: marbhttp_header::cond::HttpDate = marbhttp_header::cond::parse_http_date(b"Wed, 21 Oct 2015 07:28:00 GMT").unwrap();
     let d_sec: marbhttp_header_secure::cookie::HttpDate = d_cond;
     assert_eq!(d_cond, d_sec);
-
-    let hash_of = |d: &marbhttp_header::cond::HttpDate| {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        d.hash(&mut h);
-        h.finish()
-    };
-    assert_eq!(hash_of(&d_cond), hash_of(&d_sec));
+    assert_eq!(crate::common::hash_of(&d_cond), crate::common::hash_of(&d_sec));
 
     let mut dbuf = [0u8; 29];
     assert_eq!(d_sec.format_into(&mut dbuf), Some("Wed, 21 Oct 2015 07:28:00 GMT"));

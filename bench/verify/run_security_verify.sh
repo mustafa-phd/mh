@@ -14,6 +14,7 @@ RUN_FUZZ=1
 SHOW_INVENTORY=0
 STRICT_MODE=0
 REQUIRE_H2SPEC=0
+REQUIRE_HTTPBIN_PYTHON="${STRICT_HTTPBIN_DIFF:-1}"
 SELF_TEST=0
 EMIT_JSON=0
 REPORT_JSON_PATH=""
@@ -30,6 +31,7 @@ H1_SRV_PID=""
 H2_SRV_PID=""
 H3_QUIC_SRV_PID=""
 HTTPBIN_SRV_PID=""
+HTTPBIN_REF_PID=""
 
 cleanup() {
     if [ -n "${H1_SRV_PID:-}" ]; then
@@ -43,6 +45,9 @@ cleanup() {
     fi
     if [ -n "${HTTPBIN_SRV_PID:-}" ]; then
         kill "$HTTPBIN_SRV_PID" 2>/dev/null || true
+    fi
+    if [ -n "${HTTPBIN_REF_PID:-}" ]; then
+        kill "$HTTPBIN_REF_PID" 2>/dev/null || true
     fi
     if [ -n "${ORACLE_TMP_DIR:-}" ] && [ -d "$ORACLE_TMP_DIR" ]; then
         rm -rf "$ORACLE_TMP_DIR"
@@ -74,6 +79,7 @@ Options:
   --skip-fuzz          Skip external fuzzing targets even if installed.
   --strict             Fail non-zero if any executable verification gate (e.g. h2spec, corpora, Miri, Kani, Valgrind, CBMC, tokio-quiche) is skipped.
   --require-h2spec     Fail non-zero if h2spec is not installed locally (instead of skipping).
+  --allow-httpbin-skip Allow skipping test_httpbin.py / judge.py when Python deps or reference httpbin are unavailable (ignored under --strict).
   --inventory          Also probe and report unexecuted external tool inventory.
   --json               Emit machine-readable JSON verification & compliance traceability report to stdout.
   --report-json <path> Write machine-readable JSON verification & compliance traceability report to <path>.
@@ -125,10 +131,17 @@ while [ "$#" -gt 0 ]; do
         --strict)
             STRICT_MODE=1
             REQUIRE_H2SPEC=1
+            REQUIRE_HTTPBIN_PYTHON=1
             shift
             ;;
         --require-h2spec)
             REQUIRE_H2SPEC=1
+            shift
+            ;;
+        --allow-httpbin-skip)
+            if [ "$STRICT_MODE" -eq 0 ]; then
+                REQUIRE_HTTPBIN_PYTHON=0
+            fi
             shift
             ;;
         --inventory)
@@ -168,6 +181,7 @@ SUMMARY_ROWS=""
 PASS_COUNT=0
 DETECTED_COUNT=0
 SKIP_COUNT=0
+FAIL_COUNT=0
 RESULTS_JSONL="$(mktemp "${TMPDIR:-/tmp}/mh_sec_verify_results.XXXXXX")"
 
 record_result() {
@@ -189,6 +203,8 @@ ${row}"
         PASS_COUNT=$((PASS_COUNT + 1))
     elif [ "$status" = "DETECTED" ]; then
         DETECTED_COUNT=$((DETECTED_COUNT + 1))
+    elif [ "$status" = "FAIL" ]; then
+        FAIL_COUNT=$((FAIL_COUNT + 1))
     else
         SKIP_COUNT=$((SKIP_COUNT + 1))
     fi
@@ -210,54 +226,68 @@ record_missing_wire_oracle() {
 emit_json_report() {
     out_path="$1"
     emit_stdout="$2"
-    python3 -B - "$RESULTS_JSONL" "$STRICT_MODE" "$PASS_COUNT" "$DETECTED_COUNT" "$SKIP_COUNT" "$out_path" "$emit_stdout" <<'PY'
+    python3 -B - "$RESULTS_JSONL" "$STRICT_MODE" "$PASS_COUNT" "$DETECTED_COUNT" "$SKIP_COUNT" "$FAIL_COUNT" "$out_path" "$emit_stdout" <<'PY'
 import datetime
 import json
 import os
 import sys
 
-results_path, strict_s, pass_s, det_s, skip_s, out_path, emit_stdout = sys.argv[1:8]
+results_path, strict_s, pass_s, det_s, skip_s, fail_s, out_path, emit_stdout = sys.argv[1:9]
 
 CATEGORY_COMPLIANCE = {
     "Core": {
         "rfcs": ["RFC 9110 §5.5", "RFC 9112 §6.3", "RFC 9113 §4.1", "RFC 9114 §4.1"],
         "cwes": ["CWE-20", "CWE-400", "CWE-444", "CWE-755"],
-        "owasp_asvs_5": ["V5.1.1", "V11.1.4", "V14.5.1"],
+        "owasp_asvs_5": ["V2.2.1", "V4.1.1", "V15.3.1"],
         "nist_800_53": ["SI-10", "SC-5", "SI-16"],
         "nist_ssdf": ["PW.4", "PW.6", "PW.8"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-2", "ISO/IEC/IEEE 29119-4 §5.2", "ISO/IEC/IEEE 29119-4 §5.3"],
     },
     "RFC/Conformance": {
         "rfcs": ["RFC 9110 §5.5", "RFC 9111 §4.2", "RFC 9112 §6.3", "RFC 9113 §8.2", "RFC 9114 §4.2", "RFC 9204 §4.5", "RFC 9651 §3.3", "RFC 3986 §3.2", "RFC 6265bis §5.4", "RFC 9421 §2.5", "RFC 9530 §2"],
         "cwes": ["CWE-444", "CWE-113", "CWE-20", "CWE-400", "CWE-770"],
-        "owasp_asvs_5": ["V5.1.1", "V3.4.1", "V14.4.1", "V14.5.1"],
+        "owasp_asvs_5": ["V2.2.1", "V3.3.1", "V3.4.2", "V4.2.1", "V14.2.2"],
         "nist_800_53": ["SI-10", "SC-5", "CA-2"],
         "nist_ssdf": ["PW.6", "PW.8", "RV.1"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-2", "ISO/IEC/IEEE 29119-4 §5.2"],
     },
     "Diff/Smuggling": {
         "rfcs": ["RFC 9112 §6.3", "RFC 9112 §7.1", "RFC 9113 §8.2", "RFC 9114 §4.2"],
         "cwes": ["CWE-444", "CWE-113", "CWE-20"],
-        "owasp_asvs_5": ["V5.1.1", "V14.5.1"],
+        "owasp_asvs_5": ["V1.2.6", "V2.2.1", "V4.2.1"],
         "nist_800_53": ["SI-10", "SI-7"],
         "nist_ssdf": ["PW.8", "RV.1"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-4 §5.2", "ISO/IEC/IEEE 29119-4 §5.4"],
     },
     "Fuzz/Sanitizers": {
         "rfcs": ["RFC 9110 §5.5", "RFC 9112 §3", "RFC 9113 §4.1", "RFC 9114 §7.2"],
         "cwes": ["CWE-20", "CWE-119", "CWE-400", "CWE-755"],
-        "owasp_asvs_5": ["V5.1.1", "V11.1.4"],
+        "owasp_asvs_5": ["V2.2.1", "V15.2.3", "V15.3.1"],
         "nist_800_53": ["SI-10", "SI-16", "SC-5"],
         "nist_ssdf": ["PW.7", "PW.8"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-4 §5.3", "ISO/IEC/IEEE 29119-4 §5.4"],
     },
     "Rust/Formal": {
         "rfcs": ["RFC 9000 §16", "RFC 9112 §6.3", "RFC 9113 §6.5", "RFC 9114 §4.1"],
         "cwes": ["CWE-119", "CWE-190", "CWE-444", "CWE-755"],
-        "owasp_asvs_5": ["V5.1.1", "V14.2.1"],
+        "owasp_asvs_5": ["V2.2.1", "V15.2.3", "V15.3.1"],
         "nist_800_53": ["SI-16", "SI-10", "SA-11"],
         "nist_ssdf": ["PW.4", "PW.6", "PW.8"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-2", "ISO/IEC/IEEE 29119-4 §5.3"],
     },
 }
 
+FIELDS = ("rfcs", "cwes", "owasp_asvs_5", "nist_800_53", "nist_ssdf", "iso_29119")
+
+def empty_compliance():
+    return {k: [] for k in FIELDS}
+
 results = []
-agg = {k: [] for k in ("rfcs", "cwes", "owasp_asvs_5", "nist_800_53", "nist_ssdf")}
+by_status = {
+    "verified": empty_compliance(),
+    "skipped": empty_compliance(),
+    "failed": empty_compliance(),
+}
 if os.path.isfile(results_path):
     with open(results_path, "r", encoding="utf-8") as fh:
         for line in fh:
@@ -269,17 +299,28 @@ if os.path.isfile(results_path):
                 continue
             cat, tool, status, note = parts
             comp = CATEGORY_COMPLIANCE.get(cat, CATEGORY_COMPLIANCE["Core"])
-            for k in agg:
+            if status == "PASS":
+                cstatus = "verified"
+            elif status == "FAIL":
+                cstatus = "failed"
+            else:
+                cstatus = "skipped"
+            target = by_status[cstatus]
+            for k in FIELDS:
                 for item in comp[k]:
-                    if item not in agg[k]:
-                        agg[k].append(item)
+                    if item not in target[k]:
+                        target[k].append(item)
             results.append({
                 "category": cat,
                 "tool": tool,
                 "status": status,
+                "compliance_status": cstatus,
                 "details": note,
                 "compliance": comp,
             })
+
+compliance_summary = {k: list(by_status["verified"][k]) for k in FIELDS}
+compliance_summary["by_status"] = by_status
 
 report = {
     "schema_version": 1,
@@ -290,8 +331,9 @@ report = {
         "passed": int(pass_s),
         "detected": int(det_s),
         "skipped": int(skip_s),
+        "failed": int(fail_s),
     },
-    "compliance_summary": agg,
+    "compliance_summary": compliance_summary,
     "results": results,
 }
 rendered = json.dumps(report, indent=2) + "\n"
@@ -338,6 +380,243 @@ should_use_strict_rfc_conformance() {
     [ "$STRICT_MODE" -eq 1 ] || [ "$REQUIRE_H2SPEC" -eq 1 ] || has_h2spec
 }
 
+resolve_qpack_oracle_bin() {
+    if [ -n "${LS_QPACK_ORACLE:-}" ] && [ -x "${LS_QPACK_ORACLE}" ]; then
+        printf '%s\n' "${LS_QPACK_ORACLE}"
+        return 0
+    fi
+    if command -v interop-decode >/dev/null 2>&1; then
+        command -v interop-decode
+        return 0
+    fi
+    if [ -n "${LS_QPACK_DIR:-}" ] && [ -x "${LS_QPACK_DIR}/interop-decode" ]; then
+        printf '%s\n' "${LS_QPACK_DIR}/interop-decode"
+        return 0
+    fi
+    if command -v qpack-decode >/dev/null 2>&1; then
+        command -v qpack-decode
+        return 0
+    fi
+    if [ -n "${LS_QPACK_DIR:-}" ] && [ -x "${LS_QPACK_DIR}/qpack-decode" ]; then
+        printf '%s\n' "${LS_QPACK_DIR}/qpack-decode"
+        return 0
+    fi
+    return 1
+}
+
+run_h3i_against_server() {
+    local h3i_bin="$1"
+    local proto_bin="$2"
+    local h3_port="$3"
+    local qlog_path="$4"
+    "$proto_bin" --emit-h3i-qlog "$qlog_path"
+    if [ ! -s "$qlog_path" ]; then
+        echo "error: failed to generate h3i qlog replay file at $qlog_path" >&2
+        return 1
+    fi
+    local h3i_out=""
+    local h3i_rc=0
+    h3i_out="$("$h3i_bin" "example.com:${h3_port}" --connect-to "127.0.0.1:${h3_port}" --verify-peer=false --qlog-input "$qlog_path" 2>&1)" || h3i_rc=$?
+    if [ "$h3i_rc" -ne 0 ] || ! printf '%s\n' "$h3i_out" | grep -qE '(:status|status)[^0-9]*200'; then
+        printf '%s\n' "$h3i_out" >&2
+        if [ "$h3i_rc" -ne 0 ]; then
+            return "$h3i_rc"
+        fi
+        return 1
+    fi
+    return 0
+}
+
+prepare_quic_interop_adapter() {
+    local adapter_dir="$1"
+    local proto_bin="$2"
+    mkdir -p "$adapter_dir"
+    cat > "$adapter_dir/run_endpoint.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+exec "${proto_bin}" --quic-interop-endpoint
+EOF
+    chmod +x "$adapter_dir/run_endpoint.sh"
+    python3 -B - "$adapter_dir" <<'PY'
+import json, os, sys
+adapter_dir = os.path.abspath(sys.argv[1])
+impls = {
+    "marbhttp": {
+        "role": "both",
+        "url": "https://github.com/mustafa-phd/mh",
+        "endpoint": os.path.join(adapter_dir, "run_endpoint.sh"),
+    }
+}
+with open(os.path.join(adapter_dir, "implementations.json"), "w", encoding="utf-8") as fh:
+    json.dump(impls, fh, indent=2)
+    fh.write("\n")
+PY
+    printf '%s\n' "${adapter_dir}/implementations.json"
+}
+
+run_qpack_diff_oracle() {
+    local oracle_bin="$1"
+    local proto_bin="$2"
+    local work_dir="$3"
+    mkdir -p "$work_dir"
+    local qif_in="${work_dir}/input.qif"
+    local qifs_bin="${work_dir}/encoded.qifs"
+    local mh_out="${work_dir}/mh_decoded.qif"
+    local ext_out="${work_dir}/ext_decoded.qif"
+
+    cat > "$qif_in" <<'EOF'
+:method	GET
+:scheme	https
+:path	/
+:authority	example.com
+user-agent	marbhttp-qpack-oracle/1.0
+
+:status	200
+content-type	application/json
+EOF
+
+    "$proto_bin" --qpack-encode-qifs < "$qif_in" > "$qifs_bin"
+    "$proto_bin" --qpack-decode-qifs < "$qifs_bin" > "$mh_out"
+
+    local oracle_base
+    oracle_base="$(basename "$oracle_bin")"
+    if [ "$oracle_base" = "interop-decode" ] || [ "$oracle_base" = "qpack-decode" ]; then
+        if ! "$oracle_bin" -i "$qifs_bin" -o "$ext_out" 2>/dev/null; then
+            "$oracle_bin" < "$qifs_bin" > "$ext_out"
+        fi
+    else
+        "$oracle_bin" < "$qifs_bin" > "$ext_out"
+    fi
+
+    python3 -B - "$mh_out" "$ext_out" <<'PY'
+import sys
+
+def parse_qif(path: str):
+    blocks = []
+    cur = []
+    with open(path, "r", encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.rstrip("\r\n")
+            if not line:
+                if cur:
+                    blocks.append(cur)
+                    cur = []
+                continue
+            if line.startswith("#"):
+                continue
+            if "\t" not in line:
+                raise SystemExit(f"malformed QIF line in {path}: {line!r}")
+            name, val = line.split("\t", 1)
+            cur.append((name.lower(), val))
+    if cur:
+        blocks.append(cur)
+    return blocks
+
+mh_blocks = parse_qif(sys.argv[1])
+ext_blocks = parse_qif(sys.argv[2])
+if not mh_blocks:
+    raise SystemExit("marbhttp QPACK decoder produced 0 header blocks")
+if not ext_blocks:
+    raise SystemExit("external QPACK oracle produced 0 header blocks")
+if mh_blocks != ext_blocks:
+    raise SystemExit(f"QPACK differential mismatch:\n  marbhttp={mh_blocks!r}\n  external={ext_blocks!r}")
+PY
+}
+
+resolve_rattle_module_dir() {
+    local candidate="$1"
+    if [ -x "${candidate}/build/rattle" ] && [ -f "${candidate}/MODULE.bazel" ]; then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    if [ -x "${candidate}/rattle/build/rattle" ] && [ -f "${candidate}/rattle/MODULE.bazel" ]; then
+        printf '%s\n' "${candidate}/rattle"
+        return 0
+    fi
+    return 1
+}
+
+run_httpbin_test_suite() {
+    local target_url="$1"
+    local run_tests_py="bench/rattle-benchmark/tools/run_tests.py"
+    local venv_py="bench/rattle-benchmark/httpbin-py/.venv/bin/python"
+    [ -f "$run_tests_py" ] || return 2
+
+    if [ -n "${HTTPBIN_TEST_PYTHON:-}" ] && [ -x "${HTTPBIN_TEST_PYTHON}" ] && "${HTTPBIN_TEST_PYTHON}" -B -c "import requests, werkzeug" >/dev/null 2>&1; then
+        "${HTTPBIN_TEST_PYTHON}" -B "$run_tests_py" --target "$target_url" --label httpbin_mh --no-log --verbose
+        return $?
+    fi
+    if [ -x "$venv_py" ] && "$venv_py" -B -c "import requests, werkzeug" >/dev/null 2>&1; then
+        "$venv_py" -B "$run_tests_py" --target "$target_url" --label httpbin_mh --no-log --verbose
+        return $?
+    fi
+    if command -v python3 >/dev/null 2>&1 && python3 -B -c "import requests, werkzeug" >/dev/null 2>&1; then
+        python3 -B "$run_tests_py" --target "$target_url" --label httpbin_mh --no-log --verbose
+        return $?
+    fi
+    if command -v uv >/dev/null 2>&1; then
+        uv run --with requests --with werkzeug python3 -B "$run_tests_py" --target "$target_url" --label httpbin_mh --no-log --verbose
+        return $?
+    fi
+    return 2
+}
+
+run_httpbin_judge_suite() {
+    local target_url="$1"
+    local judge_py="bench/rattle-benchmark/tools/judge.py"
+    local venv_gunicorn="bench/rattle-benchmark/httpbin-py/.venv/bin/gunicorn"
+    [ -f "$judge_py" ] || return 2
+    command -v python3 >/dev/null 2>&1 || return 2
+
+    local ref_url="${HTTPBIN_REF_URL:-}"
+    local ref_port=""
+    HTTPBIN_REF_PID=""
+    if [ -z "$ref_url" ]; then
+        ref_port="$(python3 -B -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()' 2>/dev/null || echo 18085)"
+        if [ -x "$venv_gunicorn" ]; then
+            (cd bench/rattle-benchmark/httpbin-py && .venv/bin/gunicorn -b "127.0.0.1:${ref_port}" --no-control-socket httpbin:app -k gevent >/dev/null 2>&1) &
+            HTTPBIN_REF_PID=$!
+        elif command -v uv >/dev/null 2>&1; then
+            uv run --with httpbin --with gunicorn --with gevent --with packaging --with 'werkzeug<3' --with 'flask<3' \
+                gunicorn -b "127.0.0.1:${ref_port}" --no-control-socket httpbin:app -k gevent >/dev/null 2>&1 &
+            HTTPBIN_REF_PID=$!
+        else
+            return 2
+        fi
+        local i=0
+        while [ "$i" -lt 100 ]; do
+            if python3 -B -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:${ref_port}/get', timeout=0.5).read()" >/dev/null 2>&1; then
+                ref_url="http://127.0.0.1:${ref_port}"
+                break
+            fi
+            if ! kill -0 "$HTTPBIN_REF_PID" 2>/dev/null; then
+                break
+            fi
+            sleep 0.1
+            i=$((i + 1))
+        done
+        if [ -z "$ref_url" ]; then
+            kill "$HTTPBIN_REF_PID" 2>/dev/null || true
+            wait "$HTTPBIN_REF_PID" 2>/dev/null || true
+            HTTPBIN_REF_PID=""
+            return 2
+        fi
+    fi
+
+    local jrc=0
+    if command -v uv >/dev/null 2>&1 && ! python3 -B -c "import brotli" >/dev/null 2>&1; then
+        uv run --with brotli --with backports.zstd python3 -B "$judge_py" --a "$ref_url" --b "$target_url" --label httpbin_mh --no-log || jrc=$?
+    else
+        python3 -B "$judge_py" --a "$ref_url" --b "$target_url" --label httpbin_mh --no-log || jrc=$?
+    fi
+
+    if [ -n "$HTTPBIN_REF_PID" ]; then
+        kill "$HTTPBIN_REF_PID" 2>/dev/null || true
+        wait "$HTTPBIN_REF_PID" 2>/dev/null || true
+        HTTPBIN_REF_PID=""
+    fi
+    return "$jrc"
+}
 list_libfuzzer_targets() {
     cat <<'EOF'
 marbhttp-header/fuzz fuzz_all
@@ -435,47 +714,285 @@ EOF
     cargo metadata --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --format-version 1 >/dev/null
     cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 >/dev/null
 
-    # Strict mode must never record PASS from built-in fallbacks when external wire oracles are absent
+    # Strict mode must never record PASS from built-in fallbacks when external wire oracles are absent,
+    # and compliance_summary must never report SKIP/FAIL checks as verified.
     local st_jsonl="$st_tmp/results.jsonl"
     local st_json="$st_tmp/report.json"
+    local st_json_mixed="$st_tmp/report_mixed.json"
     (
         STRICT_MODE=1
         PASS_COUNT=0
         DETECTED_COUNT=0
         SKIP_COUNT=0
+        FAIL_COUNT=0
         SUMMARY_ROWS=""
         RESULTS_JSONL="$st_jsonl"
         record_missing_wire_oracle "h1spec (external H1 wire oracle)" "built-in H1 diff in rfc_conformance" "h1spec" 2>/dev/null
-        record_missing_wire_oracle "ls-qpack (external QPACK wire oracle)" "built-in QPACK diff in rfc_conformance" "ls-qpack" 2>/dev/null
-        if [ "$PASS_COUNT" -ne 0 ] || [ "$SKIP_COUNT" -ne 2 ]; then
-            echo "error: self-test failed: strict wire-oracle fallback recorded PASS=$PASS_COUNT SKIP=$SKIP_COUNT (expected 0/2)" >&2
+        record_missing_wire_oracle "ls-qpack (external QPACK wire oracle)" "built-in QPACK diff in rfc_conformance" "interop-decode / LS_QPACK_ORACLE" 2>/dev/null
+        record_result "Diff/Smuggling" "synthetic-fail" "FAIL" "intentional failure check for truthful JSON"
+        if [ "$PASS_COUNT" -ne 0 ] || [ "$SKIP_COUNT" -ne 2 ] || [ "$FAIL_COUNT" -ne 1 ]; then
+            echo "error: self-test failed: expected PASS=0 SKIP=2 FAIL=1, got $PASS_COUNT/$SKIP_COUNT/$FAIL_COUNT" >&2
             exit 1
         fi
         emit_json_report "$st_json" 0
+        record_result "Core" "synthetic-pass" "PASS" "verified core check"
+        emit_json_report "$st_json_mixed" 0
     ) || return 1
 
-    python3 -B - "$st_json" <<'PY' || return 1
+    python3 -B - "$st_json" "$st_json_mixed" <<'PY' || return 1
 import json, sys
+
+legacy_403 = {"V5.1.1", "V5.1.3", "V6.2.1", "V6.2.2", "V8.2.1", "V11.1.4", "V12.6.1", "V14.2.1", "V14.4.1", "V14.4.5", "V14.5.1", "V14.5.3"}
+fields = ("rfcs", "cwes", "owasp_asvs_5", "nist_800_53", "nist_ssdf", "iso_29119")
+
 doc = json.load(open(sys.argv[1], "r", encoding="utf-8"))
 assert doc["schema_version"] == 1
 assert doc["strict_mode"] is True
-assert doc["totals"] == {"passed": 0, "detected": 0, "skipped": 2}
+assert doc["totals"] == {"passed": 0, "detected": 0, "skipped": 2, "failed": 1}
 cs = doc["compliance_summary"]
-for k in ("rfcs", "cwes", "owasp_asvs_5", "nist_800_53", "nist_ssdf"):
-    assert len(cs[k]) >= 1, f"missing compliance_summary.{k}"
-assert len(doc["results"]) == 2
+for k in fields:
+    assert cs[k] == [], f"unverified checks must not populate top-level compliance_summary.{k}: {cs[k]}"
+    assert len(cs["by_status"]["skipped"][k]) >= 1, f"missing skipped compliance_summary.{k}"
+    assert len(cs["by_status"]["failed"][k]) >= 1, f"missing failed compliance_summary.{k}"
 for r in doc["results"]:
-    assert r["status"] == "SKIP", f"expected SKIP for missing external wire oracle, got {r}"
-    for k in ("rfcs", "cwes", "owasp_asvs_5", "nist_800_53", "nist_ssdf"):
-        assert len(r["compliance"][k]) >= 1, f"missing result compliance.{k}"
+    if r["status"] == "SKIP":
+        assert r["compliance_status"] == "skipped"
+    elif r["status"] == "FAIL":
+        assert r["compliance_status"] == "failed"
+    assert not (set(r["compliance"]["owasp_asvs_5"]) & legacy_403), f"legacy ASVS 4.0.3 ID found: {r['compliance']['owasp_asvs_5']}"
+
+mixed = json.load(open(sys.argv[2], "r", encoding="utf-8"))
+assert mixed["totals"] == {"passed": 1, "detected": 0, "skipped": 2, "failed": 1}
+mcs = mixed["compliance_summary"]
+for k in fields:
+    assert len(mcs[k]) >= 1, f"verified check must populate compliance_summary.{k}"
+    assert mcs[k] == mcs["by_status"]["verified"][k]
+assert not (set(mcs["owasp_asvs_5"]) & legacy_403), f"legacy ASVS 4.0.3 ID found in summary: {mcs['owasp_asvs_5']}"
 PY
 
-    echo "[verify] --self-test PASSED (strict rfc_conformance & wire-oracle gating + compliance JSON + 10 libFuzzer targets + 2 Kani packages)"
+    # Verify h3i helper passes --verify-peer=false and --qlog-input <file>
+    cat > "$st_tmp/mock_proto" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "${1:-}" = "--emit-h3i-qlog" ]; then
+    printf '\x1e{"qlog_format":"JSON-SEQ","qlog_version":"0.4","title":"mock"}\n' > "$2"
+    exit 0
+elif [ "${1:-}" = "--qpack-encode-qifs" ]; then
+    cat
+    exit 0
+elif [ "${1:-}" = "--qpack-decode-qifs" ]; then
+    cat
+    exit 0
+fi
+exit 1
+EOF
+    cat > "$st_tmp/mock_h3i" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+has_verify_false=0
+qlog_file=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --verify-peer=false) has_verify_false=1; shift ;;
+        --qlog-input) qlog_file="$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+if [ "$has_verify_false" -ne 1 ] || [ -z "$qlog_file" ] || [ ! -s "$qlog_file" ]; then
+    echo "missing --verify-peer=false or --qlog-input" >&2
+    exit 1
+fi
+echo '{"name":":status","value":"200"}'
+EOF
+    chmod +x "$st_tmp/mock_proto" "$st_tmp/mock_h3i"
+    run_h3i_against_server "$st_tmp/mock_h3i" "$st_tmp/mock_proto" "18443" "$st_tmp/h3i.sqlog" || {
+        echo "error: self-test failed: run_h3i_against_server did not pass --verify-peer=false and --qlog-input" >&2
+        return 1
+    }
+    cat > "$st_tmp/mock_h3i_500" <<'EOF'
+#!/usr/bin/env bash
+echo '{"name":":status","value":"500"}'
+exit 0
+EOF
+    chmod +x "$st_tmp/mock_h3i_500"
+    if run_h3i_against_server "$st_tmp/mock_h3i_500" "$st_tmp/mock_proto" "18443" "$st_tmp/h3i_500.sqlog" 2>/dev/null; then
+        echo "error: self-test failed: run_h3i_against_server must exit non-zero when h3i exits 0 with non-200 status" >&2
+        return 1
+    fi
+
+    # Verify quic-interop-runner adapter generation
+    local qir_impls
+    qir_impls="$(prepare_quic_interop_adapter "$st_tmp/qir_adapter" "$st_tmp/mock_proto")"
+    if [ ! -x "$st_tmp/qir_adapter/run_endpoint.sh" ] || [ ! -s "$qir_impls" ]; then
+        echo "error: self-test failed: prepare_quic_interop_adapter did not generate adapter files" >&2
+        return 1
+    fi
+    grep -q -- '--quic-interop-endpoint' "$st_tmp/qir_adapter/run_endpoint.sh" || {
+        echo "error: self-test failed: run_endpoint.sh missing --quic-interop-endpoint" >&2
+        return 1
+    }
+
+    # Verify QPACK oracle resolver ignores nonexistent ls-qpack/ls-qpack-diff and detects interop-decode
+    mkdir -p "$st_tmp/qpack_legacy" "$st_tmp/qpack_real"
+    printf '#!/usr/bin/env bash\nexit 0\n' > "$st_tmp/qpack_legacy/ls-qpack"
+    printf '#!/usr/bin/env bash\nexit 0\n' > "$st_tmp/qpack_legacy/ls-qpack-diff"
+    chmod +x "$st_tmp/qpack_legacy/ls-qpack" "$st_tmp/qpack_legacy/ls-qpack-diff"
+    if (LS_QPACK_ORACLE=""; LS_QPACK_DIR=""; PATH="$st_tmp/qpack_legacy"; resolve_qpack_oracle_bin >/dev/null 2>&1); then
+        echo "error: self-test failed: resolve_qpack_oracle_bin must not match nonexistent ls-qpack/ls-qpack-diff names" >&2
+        return 1
+    fi
+    cat > "$st_tmp/qpack_real/interop-decode" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+in_f=""; out_f=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -i) in_f="$2"; shift 2 ;;
+        -o) out_f="$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+cp "$in_f" "$out_f"
+EOF
+    cat > "$st_tmp/qpack_real/bad-oracle" <<'EOF'
+#!/usr/bin/env bash
+printf ':status\t500\n'
+EOF
+    chmod +x "$st_tmp/qpack_real/interop-decode" "$st_tmp/qpack_real/bad-oracle"
+    if ! (LS_QPACK_ORACLE=""; LS_QPACK_DIR="$st_tmp/qpack_real"; PATH="$st_tmp/empty_bin"; resolve_qpack_oracle_bin >/dev/null 2>&1); then
+        echo "error: self-test failed: resolve_qpack_oracle_bin failed to locate interop-decode" >&2
+        return 1
+    fi
+    run_qpack_diff_oracle "$st_tmp/qpack_real/interop-decode" "$st_tmp/mock_proto" "$st_tmp/qpack_ok" || {
+        echo "error: self-test failed: run_qpack_diff_oracle failed on matching oracle" >&2
+        return 1
+    }
+    if run_qpack_diff_oracle "$st_tmp/qpack_real/bad-oracle" "$st_tmp/mock_proto" "$st_tmp/qpack_bad" 2>/dev/null; then
+        echo "error: self-test failed: run_qpack_diff_oracle must fail when external oracle output differs" >&2
+        return 1
+    fi
+
+    # Verify test_httpbin.py and judge.py are NOT silently skipped by default when Python is available.
+    if [ "${REQUIRE_HTTPBIN_PYTHON:-0}" -ne 1 ]; then
+        echo "error: self-test failed: REQUIRE_HTTPBIN_PYTHON must default to 1" >&2
+        return 1
+    fi
+    mkdir -p "$st_tmp/py_only_bin"
+    ln -sf "$(command -v python3)" "$st_tmp/py_only_bin/python3"
+    local st_py_rc=0
+    (
+        HTTPBIN_TEST_PYTHON=""
+        PATH="$st_tmp/py_only_bin"
+        if "$st_tmp/py_only_bin/python3" -B -c "import requests, werkzeug" >/dev/null 2>&1; then
+            exit 2
+        fi
+        run_httpbin_test_suite "http://127.0.0.1:1"
+    ) || st_py_rc=$?
+    if [ "$st_py_rc" -ne 2 ]; then
+        echo "error: self-test failed: run_httpbin_test_suite expected rc=2 when deps/uv absent, got $st_py_rc" >&2
+        return 1
+    fi
+    local st_judge_rc=0
+    (
+        HTTPBIN_REF_URL=""
+        PATH="$st_tmp/py_only_bin"
+        run_httpbin_judge_suite "http://127.0.0.1:1"
+    ) || st_judge_rc=$?
+    if [ "$st_judge_rc" -ne 2 ]; then
+        echo "error: self-test failed: run_httpbin_judge_suite expected rc=2 when ref/uv absent, got $st_judge_rc" >&2
+        return 1
+    fi
+    if ! "$st_tmp/py_only_bin/python3" -B -c "import requests, werkzeug" >/dev/null 2>&1; then
+        if (unset STRICT_HTTPBIN_DIFF; HTTPBIN_TEST_PYTHON=""; HTTPBIN_REF_URL=""; PATH="$st_tmp/py_only_bin:/bin:/usr/bin"; . scripts/_compliance_common.sh && mh_run_httpbin_python_and_judge_tests self-test) >/dev/null 2>&1; then
+            echo "error: self-test failed: scripts/_compliance_common.sh silently skipped test_httpbin.py / judge.py by default" >&2
+            return 1
+        fi
+    fi
+
+    # Verify Stage 2 Rattle detection and non-silent failure when Rattle is present without Bazel.
+    mkdir -p "$st_tmp/mock_rattle/build" "$st_tmp/mock_rattle_nested/rattle/build"
+    printf '#!/bin/sh\nexit 0\n' > "$st_tmp/mock_rattle/build/rattle"
+    printf 'module(name = "rattle")\n' > "$st_tmp/mock_rattle/MODULE.bazel"
+    printf '#!/bin/sh\nexit 0\n' > "$st_tmp/mock_rattle_nested/rattle/build/rattle"
+    printf 'module(name = "rattle")\n' > "$st_tmp/mock_rattle_nested/rattle/MODULE.bazel"
+    chmod +x "$st_tmp/mock_rattle/build/rattle" "$st_tmp/mock_rattle_nested/rattle/build/rattle"
+    [ "$(resolve_rattle_module_dir "$st_tmp/mock_rattle")" = "$st_tmp/mock_rattle" ] || {
+        echo "error: self-test failed: resolve_rattle_module_dir failed for direct layout" >&2
+        return 1
+    }
+    [ "$(resolve_rattle_module_dir "$st_tmp/mock_rattle_nested")" = "$st_tmp/mock_rattle_nested/rattle" ] || {
+        echo "error: self-test failed: resolve_rattle_module_dir failed for nested layout" >&2
+        return 1
+    }
+    if (MH_RATTLE_DIR="$st_tmp/mock_rattle" PATH="$st_tmp/py_only_bin:/bin:/usr/bin" bash scripts/verify_guardrails.sh --verify-rattle --skip-rattle-diff --skip-offline-tests >/dev/null 2>&1); then
+        echo "error: self-test failed: Stage 2 Rattle check must fail non-zero when Rattle is present but bazel is missing" >&2
+        return 1
+    fi
+
+    # Verify --json stdout purity: progress logs and ASCII summary table must route to stderr, leaving pure JSON on stdout.
+    local st_json_stdout
+    st_json_stdout="$(
+        (
+            EMIT_JSON=1
+            STRICT_MODE=0
+            PASS_COUNT=0
+            DETECTED_COUNT=0
+            SKIP_COUNT=0
+            FAIL_COUNT=0
+            SUMMARY_ROWS=""
+            RESULTS_JSONL="$st_tmp/json_purity.jsonl"
+            exec 3>&1
+            exec 1>&2
+            step "self-test --json stdout purity"
+            echo "  [run] simulated progress log"
+            record_result "Core" "json-purity-check" "PASS" "stdout must contain only JSON"
+            printf '\n====================================================================================================\n'
+            printf '%s\n' "$SUMMARY_ROWS"
+            emit_json_report "" 1 >&3
+        ) 2>/dev/null
+    )"
+    printf '%s\n' "$st_json_stdout" | python3 -B -c '
+import json, sys
+doc = json.load(sys.stdin)
+assert doc["schema_version"] == 1
+assert doc["totals"]["passed"] == 1
+assert doc["compliance_summary"]["iso_29119"]
+' || {
+        echo "error: self-test failed: --json stdout was corrupted with non-JSON output" >&2
+        return 1
+    }
+
+    # Verify .githooks/pre-push run_step does not swallow early command failures inside multi-command POSIX sh functions.
+    local st_prepush_test="$st_tmp/test_prepush_run_step.sh"
+    python3 -B - ".githooks/pre-push" "$st_prepush_test" <<'PY' || return 1
+import re, sys
+src = open(sys.argv[1], "r", encoding="utf-8").read()
+m = re.search(r"run_step\(\)\s*\{.*?\n\}", src, re.S)
+assert m, "run_step() not found in .githooks/pre-push"
+with open(sys.argv[2], "w", encoding="utf-8") as fh:
+    fh.write("#!/bin/sh\nset -eu\n")
+    fh.write(m.group(0) + "\n")
+    fh.write("multi_cmd_fail_early() {\n    false\n    true\n}\n")
+    fh.write("run_step multi_cmd_fail_early\n")
+PY
+    if /bin/sh "$st_prepush_test" >/dev/null 2>&1; then
+        echo "error: self-test failed: .githooks/pre-push run_step swallowed early failure in multi-command function" >&2
+        return 1
+    fi
+
+    echo "[verify] --self-test PASSED (strict rfc_conformance & wire-oracle gating + truthful compliance JSON + ISO 29119 + --json stdout purity + h3i/QIR/QPACK oracles + httpbin/judge non-skip + pre-push run_step + 10 libFuzzer targets + 2 Kani packages)"
 }
 
 if [ "$SELF_TEST" -eq 1 ]; then
     run_self_test
     exit 0
+fi
+
+JSON_FD_READY=0
+if [ "$EMIT_JSON" -eq 1 ]; then
+    exec 3>&1
+    exec 1>&2
+    JSON_FD_READY=1
 fi
 
 # Detect an external CLI binary (or env-var directory override) when --inventory is enabled.
@@ -541,9 +1058,9 @@ cargo test --no-default-features --lib --tests -p marbhttp-header -p marbhttp-he
 cargo test --no-default-features --lib --tests -p marbhttp-h2 -p marbhttp-h3
 record_result "Core" "pure no_std tests" "PASS" "split --no-default-features HTTP/1.x and H2/H3 tests passed"
 
-printf '  [run] alloc feature tests (marbhttp-header, marbhttp-header-secure, marbhttp-body, marbhttp-body-secure, marbhttp-h3)\n'
-cargo test --no-default-features --features alloc --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h3
-record_result "Core" "alloc feature tests" "PASS" "no_std+alloc suite tests passed (HTTP/1.x + H3)"
+printf '  [run] alloc feature tests (marbhttp-header, marbhttp-header-secure, marbhttp-body, marbhttp-body-secure, marbhttp-h2, marbhttp-h3)\n'
+cargo test --no-default-features --features alloc --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p marbhttp-h3
+record_result "Core" "alloc feature tests" "PASS" "no_std+alloc suite tests passed (HTTP/1.x + H2 + H3)"
 
 printf '  [run] all-features tests (HTTP/1.x + H2 --all-features, H3 --features std,quinn-proto,quinn-proto-ring,quinn clippy + tests)\n'
 cargo test --all-features --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2
@@ -786,11 +1303,30 @@ assert sep and hdr.lower().startswith(b"http/1.1 200 ") and b"content-encoding: 
 r4 = roundtrip(b"POST /anything HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n")
 assert r4.startswith(b"HTTP/1.1 400 "), f"CL+TE smuggling probe not rejected with 400: {r4[:120]!r}"
 PY
-httpbin_py_ran=0
-if [ "$httpbin_rc" -eq 0 ] && [ -f bench/rattle-benchmark/tools/run_tests.py ] && python3 -B -c "import requests, werkzeug" >/dev/null 2>&1; then
+httpbin_py_status="SKIP"
+httpbin_judge_status="SKIP"
+httpbin_py_rc=0
+httpbin_judge_rc=0
+if [ "$httpbin_rc" -eq 0 ]; then
     printf '  [run] test_httpbin.py compatibility suite against httpbin_mh on 127.0.0.1:%s\n' "$HTTPBIN_PORT"
-    python3 -B bench/rattle-benchmark/tools/run_tests.py --target "http://127.0.0.1:${HTTPBIN_PORT}" --label httpbin_mh --no-log || httpbin_rc=$?
-    httpbin_py_ran=1
+    run_httpbin_test_suite "http://127.0.0.1:${HTTPBIN_PORT}" || httpbin_py_rc=$?
+    if [ "$httpbin_py_rc" -eq 0 ]; then
+        httpbin_py_status="PASS"
+    elif [ "$httpbin_py_rc" -eq 2 ]; then
+        httpbin_py_status="UNAVAILABLE"
+    else
+        httpbin_py_status="FAIL"
+    fi
+
+    printf '  [run] judge.py differential parity suite against httpbin_mh on 127.0.0.1:%s\n' "$HTTPBIN_PORT"
+    run_httpbin_judge_suite "http://127.0.0.1:${HTTPBIN_PORT}" || httpbin_judge_rc=$?
+    if [ "$httpbin_judge_rc" -eq 0 ]; then
+        httpbin_judge_status="PASS"
+    elif [ "$httpbin_judge_rc" -eq 2 ]; then
+        httpbin_judge_status="UNAVAILABLE"
+    else
+        httpbin_judge_status="FAIL"
+    fi
 fi
 kill "$HTTPBIN_SRV_PID" 2>/dev/null || true
 wait "$HTTPBIN_SRV_PID" 2>/dev/null || true
@@ -800,11 +1336,33 @@ if [ "$httpbin_rc" -ne 0 ]; then
     exit "$httpbin_rc"
 fi
 record_result "RFC/Conformance" "httpbin_mh (live H1 oracle)" "PASS" "4/4 live HTTP/1.1 probes passed (/get, /status/204, /gzip, CL+TE 400) on port ${HTTPBIN_PORT}"
-if [ "$httpbin_py_ran" -eq 1 ]; then
+if [ "$httpbin_py_status" = "PASS" ]; then
     record_result "RFC/Conformance" "test_httpbin.py" "PASS" "upstream test_httpbin.py suite passed against live httpbin_mh (port ${HTTPBIN_PORT})"
+elif [ "$httpbin_py_status" = "FAIL" ]; then
+    record_result "RFC/Conformance" "test_httpbin.py" "FAIL" "upstream test_httpbin.py suite failed against live httpbin_mh (exit ${httpbin_py_rc})"
+    echo "error: test_httpbin.py failed against live httpbin_mh (exit $httpbin_py_rc)" >&2
+    exit "$httpbin_py_rc"
+elif command -v python3 >/dev/null 2>&1 && [ "$REQUIRE_HTTPBIN_PYTHON" -eq 1 ]; then
+    record_result "RFC/Conformance" "test_httpbin.py" "FAIL" "refusing to skip test_httpbin.py when python3 is available (install requests + werkzeug or uv; pass --allow-httpbin-skip to opt out)"
+    echo "error: refusing to skip test_httpbin.py when python3 is available (install requests + werkzeug or uv, or pass --allow-httpbin-skip)" >&2
+    exit 1
 else
-    echo "  [SKIP: pip install requests werkzeug] test_httpbin.py requires Python requests + werkzeug (4/4 live httpbin_mh probes still passed)."
-    record_result "RFC/Conformance" "test_httpbin.py" "SKIP" "install: pip install requests werkzeug (built-in 4/4 live probes passed)"
+    echo "  [SKIP: pip install requests werkzeug or install uv] test_httpbin.py skipped (explicitly opted out or python3 unavailable)."
+    record_result "RFC/Conformance" "test_httpbin.py" "SKIP" "install: pip install requests werkzeug or uv (built-in 4/4 live probes passed)"
+fi
+if [ "$httpbin_judge_status" = "PASS" ]; then
+    record_result "RFC/Conformance" "judge.py (httpbin diff)" "PASS" "differential judge.py corpus parity passed against live httpbin_mh (port ${HTTPBIN_PORT})"
+elif [ "$httpbin_judge_status" = "FAIL" ]; then
+    record_result "RFC/Conformance" "judge.py (httpbin diff)" "FAIL" "differential judge.py corpus parity failed against live httpbin_mh (exit ${httpbin_judge_rc})"
+    echo "error: judge.py failed against live httpbin_mh (exit $httpbin_judge_rc)" >&2
+    exit "$httpbin_judge_rc"
+elif command -v python3 >/dev/null 2>&1 && [ "$REQUIRE_HTTPBIN_PYTHON" -eq 1 ]; then
+    record_result "RFC/Conformance" "judge.py (httpbin diff)" "FAIL" "refusing to skip judge.py when python3 is available (set HTTPBIN_REF_URL, install httpbin-py/.venv, or install uv; pass --allow-httpbin-skip to opt out)"
+    echo "error: refusing to skip judge.py when python3 is available (set HTTPBIN_REF_URL, install bench/rattle-benchmark/httpbin-py/.venv, or install uv; pass --allow-httpbin-skip to opt out)" >&2
+    exit 1
+else
+    echo "  [SKIP: set HTTPBIN_REF_URL or install uv] judge.py skipped (explicitly opted out or python3 unavailable)."
+    record_result "RFC/Conformance" "judge.py (httpbin diff)" "SKIP" "set HTTPBIN_REF_URL, install bench/rattle-benchmark/httpbin-py/.venv, or install uv"
 fi
 
 H2SPEC_BIN="$(resolve_h2spec_bin || true)"
@@ -873,18 +1431,18 @@ if [ -n "$H3SPEC_BIN" ] || [ -n "$H3I_BIN" ]; then
     fi
     if [ -n "$H3I_BIN" ]; then
         printf '  [run] h3i against proto_harness --h3-quic-server 127.0.0.1:%s\n' "$H3_QUIC_PORT"
+        h3i_qlog_tmp="$(mktemp "${TMPDIR:-/tmp}/mh_h3i_replay.XXXXXX.sqlog")"
         h3i_rc=0
-        h3i_out="$(printf 'headers 0 --method GET --scheme https --authority example.com --path / --fin\nwait 500\nquit\n' \
-            | "$H3I_BIN" "example.com:${H3_QUIC_PORT}" --connect-to "127.0.0.1:${H3_QUIC_PORT}" --omit-sni 2>&1)" || h3i_rc=$?
-        if [ "$h3i_rc" -ne 0 ] || ! printf '%s\n' "$h3i_out" | grep -qE '(:status|status)[^0-9]*200'; then
+        run_h3i_against_server "$H3I_BIN" "${TARGET_DIR}/release/proto_harness" "$H3_QUIC_PORT" "$h3i_qlog_tmp" || h3i_rc=$?
+        rm -f "$h3i_qlog_tmp"
+        if [ "$h3i_rc" -ne 0 ]; then
             kill "$H3_QUIC_SRV_PID" 2>/dev/null || true
             wait "$H3_QUIC_SRV_PID" 2>/dev/null || true
             H3_QUIC_SRV_PID=""
             echo "error: h3i failed to complete GET / -> 200 against proto_harness (exit $h3i_rc)" >&2
-            printf '%s\n' "$h3i_out" >&2
-            exit "${h3i_rc:-1}"
+            exit "$h3i_rc"
         fi
-        record_result "RFC/Conformance" "h3i (live QUIC+TLS)" "PASS" "GET / -> 200 verified against proto_harness --h3-quic-server (port ${H3_QUIC_PORT})"
+        record_result "RFC/Conformance" "h3i (live QUIC+TLS)" "PASS" "GET / -> 200 verified via --verify-peer=false --qlog-input against proto_harness (port ${H3_QUIC_PORT})"
     else
         echo "  [SKIP: cargo install h3i] h3i not installed locally (live quinn QUIC+TLS H3 self-test passed)."
         record_result "RFC/Conformance" "h3i (live QUIC+TLS)" "SKIP" "install: cargo install h3i"
@@ -905,14 +1463,17 @@ elif [ -n "${QUIC_INTEROP_DIR:-}" ] && [ -x "${QUIC_INTEROP_DIR}/run.py" ]; then
     QUIC_INTEROP_BIN="${QUIC_INTEROP_DIR}/run.py"
 fi
 if [ -n "$QUIC_INTEROP_BIN" ]; then
-    printf '  [run] quic-interop-runner (%s)\n' "$QUIC_INTEROP_BIN"
+    qir_adapter_dir="$(mktemp -d "${TMPDIR:-/tmp}/mh_quic_interop.XXXXXX")"
+    qir_impls_json="$(prepare_quic_interop_adapter "$qir_adapter_dir" "${ROOT_DIR}/${TARGET_DIR}/release/proto_harness")"
+    printf '  [run] quic-interop-runner (%s) with adapter %s\n' "$QUIC_INTEROP_BIN" "$qir_impls_json"
     qir_rc=0
-    "$QUIC_INTEROP_BIN" -t handshake,http3 -s marbhttp -c marbhttp || qir_rc=$?
+    "$QUIC_INTEROP_BIN" -j "$qir_impls_json" -t handshake,http3 -s marbhttp -c marbhttp || qir_rc=$?
+    rm -rf "$qir_adapter_dir"
     if [ "$qir_rc" -ne 0 ]; then
         echo "error: quic-interop-runner failed (exit $qir_rc)" >&2
         exit "$qir_rc"
     fi
-    record_result "RFC/Conformance" "quic-interop-runner" "PASS" "executed handshake,http3 interop suite via ${QUIC_INTEROP_BIN}"
+    record_result "RFC/Conformance" "quic-interop-runner" "PASS" "executed handshake,http3 interop suite via ${QUIC_INTEROP_BIN} with proto_harness endpoint adapter"
 else
     echo "  [SKIP: install https://github.com/quic-interop/quic-interop-runner] quic-interop-runner not installed locally (live quinn QUIC+TLS H3 self-test passed)."
     record_result "RFC/Conformance" "quic-interop-runner" "SKIP" "install: https://github.com/quic-interop/quic-interop-runner (live quinn H3 passed)"
@@ -945,25 +1506,20 @@ else
     record_missing_wire_oracle "h1spec (external H1 wire oracle)" "built-in H1 diff vs httparse/ntex-httparse covered by rfc_conformance" "h1spec"
 fi
 
-LS_QPACK_ORACLE_BIN=""
-if [ -n "${LS_QPACK_ORACLE:-}" ] && [ -x "${LS_QPACK_ORACLE}" ]; then
-    LS_QPACK_ORACLE_BIN="${LS_QPACK_ORACLE}"
-elif command -v ls-qpack-diff >/dev/null 2>&1; then
-    LS_QPACK_ORACLE_BIN="$(command -v ls-qpack-diff)"
-elif command -v ls-qpack >/dev/null 2>&1; then
-    LS_QPACK_ORACLE_BIN="$(command -v ls-qpack)"
-fi
+LS_QPACK_ORACLE_BIN="$(resolve_qpack_oracle_bin || true)"
 if [ -n "$LS_QPACK_ORACLE_BIN" ]; then
-    printf '  [run] ls-qpack wire differential check (%s)\n' "$LS_QPACK_ORACLE_BIN"
+    printf '  [run] QPACK wire differential check (%s vs proto_harness --qpack-decode-qifs)\n' "$LS_QPACK_ORACLE_BIN"
+    qpack_work_dir="$(mktemp -d "${TMPDIR:-/tmp}/mh_qpack_diff.XXXXXX")"
     qpack_rc=0
-    printf '\x00\x00\xd1\xd7\xc1' | "$LS_QPACK_ORACLE_BIN" >/dev/null 2>&1 || qpack_rc=$?
+    run_qpack_diff_oracle "$LS_QPACK_ORACLE_BIN" "${TARGET_DIR}/release/proto_harness" "$qpack_work_dir" || qpack_rc=$?
+    rm -rf "$qpack_work_dir"
     if [ "$qpack_rc" -ne 0 ]; then
-        echo "error: ls-qpack QPACK wire differential oracle failed (exit $qpack_rc)" >&2
+        echo "error: QPACK wire differential oracle failed (exit $qpack_rc)" >&2
         exit "$qpack_rc"
     fi
-    record_result "RFC/Conformance" "ls-qpack (QPACK wire diff)" "PASS" "verified QPACK wire-format differential check via ${LS_QPACK_ORACLE_BIN} + rfc_conformance"
+    record_result "RFC/Conformance" "ls-qpack (QPACK wire diff)" "PASS" "verified QPACK QIFS decoded-header parity via ${LS_QPACK_ORACLE_BIN} vs marbhttp-h3"
 else
-    record_missing_wire_oracle "ls-qpack (external QPACK wire oracle)" "built-in QPACK dynamic/blocked diff covered by rfc_conformance" "install ls-qpack wire differential CLI (LS_QPACK_ORACLE / ls-qpack)"
+    record_missing_wire_oracle "ls-qpack (external QPACK wire oracle)" "built-in QPACK dynamic/blocked diff covered by rfc_conformance" "install ls-qpack interop-decode / qpack-decode (or set LS_QPACK_ORACLE)"
 fi
 
 if [ "$SHOW_INVENTORY" -eq 1 ]; then
@@ -1084,6 +1640,23 @@ else
     record_result "Rust/Formal" "AnTT (Stage 1 proofs)" "SKIP" "install: bash verification/antt/setup_antt.sh"
 fi
 
+RATTLE_CANDIDATE="${MH_RATTLE_DIR:-${MH_RATTLE_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME}/.cache}/mh-rattle}}"
+RATTLE_LOCAL_DIR="$(resolve_rattle_module_dir "$RATTLE_CANDIDATE" 2>/dev/null || true)"
+if [ -n "$RATTLE_LOCAL_DIR" ] || [ -n "${MH_RATTLE_DIR:-}" ]; then
+    echo "  [rattle] running bash scripts/verify_guardrails.sh --verify-rattle --skip-rattle-diff --skip-offline-tests"
+    rattle_rc=0
+    MH_RATTLE_DIR="${RATTLE_LOCAL_DIR:-${MH_RATTLE_DIR}}" bash scripts/verify_guardrails.sh --verify-rattle --skip-rattle-diff --skip-offline-tests || rattle_rc=$?
+    if [ "$rattle_rc" -ne 0 ]; then
+        record_result "Rust/Formal" "Rattle (Stage 2 proofs)" "FAIL" "scripts/verify_guardrails.sh --verify-rattle failed (exit ${rattle_rc})"
+        echo "error: Stage 2 Rattle verification failed (exit $rattle_rc)" >&2
+        exit "$rattle_rc"
+    fi
+    record_result "Rust/Formal" "Rattle (Stage 2 proofs)" "PASS" "scripts/verify_guardrails.sh --verify-rattle passed (bazel build //...)"
+else
+    echo "  [SKIP: run bash verification/rattle/setup_rattle.sh] Rattle (Stage 2) not installed locally."
+    record_result "Rust/Formal" "Rattle (Stage 2 proofs)" "SKIP" "install: bash verification/rattle/setup_rattle.sh (requires bazelisk/bazel)"
+fi
+
 if [ "$SHOW_INVENTORY" -eq 1 ]; then
     detect_external_tool "Rust/Formal" "Verus" "verus cargo-verus" "VERUS_DIR" "https://github.com/verus-lang/verus"
     detect_external_tool "Rust/Formal" "Prusti" "cargo-prusti prusti-rustc" "PRUSTI_DIR" "https://github.com/viperproject/prusti-dev"
@@ -1105,9 +1678,13 @@ printf '| %-16s | %-30s | %-10s | %s\n' "Category" "Tool" "Status" "Details"
 printf '|------------------|--------------------------------|------------|----------------------------------------------\n'
 printf '%s\n' "$SUMMARY_ROWS"
 printf '====================================================================================================\n'
-printf 'Compliance Traceability: RFC 9110/9111/9112/9113/9114/9204/9651/3986/6265bis/9421/9530 | CWE-20/113/119/190/400/444/755/770 | OWASP ASVS 5.0 V3.4/V5.1/V11.1/V14.4/V14.5 | NIST SP 800-53 SI-10/SC-5/SI-16/SA-11 | SSDF PW.4/PW.6/PW.7/PW.8/RV.1\n'
+printf 'Compliance Traceability: RFC 9110/9111/9112/9113/9114/9204/9651/3986/6265bis/9421/9530 | CWE-20/113/119/190/400/444/755/770 | OWASP ASVS 5.0 V1.2/V2.2/V3.3/V3.4/V4.1/V4.2/V14.2/V15.2/V15.3 | NIST SP 800-53 SI-10/SC-5/SI-16/SA-11 | SSDF PW.4/PW.6/PW.7/PW.8/RV.1 | ISO/IEC/IEEE 29119-2/29119-4\n'
 if [ "$EMIT_JSON" -eq 1 ] || [ -n "$REPORT_JSON_PATH" ]; then
-    emit_json_report "$REPORT_JSON_PATH" "$EMIT_JSON"
+    if [ "$JSON_FD_READY" -eq 1 ]; then
+        emit_json_report "$REPORT_JSON_PATH" "$EMIT_JSON" >&3
+    else
+        emit_json_report "$REPORT_JSON_PATH" "$EMIT_JSON"
+    fi
 fi
 if [ "$STRICT_MODE" -eq 1 ] && [ "$SKIP_COUNT" -gt 0 ]; then
     printf '[verify] FAILED (strict mode): %d PASSED, %d DETECTED, %d SKIPPED (refusing exit 0 with skipped gates).\n' "$PASS_COUNT" "$DETECTED_COUNT" "$SKIP_COUNT" >&2

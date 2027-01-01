@@ -7,7 +7,6 @@
 
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
-use marbhttp_header_secure::trim_ows;
 
 #[cfg(feature = "alloc")]
 use super::inflate::SpillBuf;
@@ -18,60 +17,17 @@ use super::{BoundedDecoder, CodecBody, CodecProgress, CompressionLevel, ContentE
 use crate::body::{Body, BodyFrame};
 #[cfg(feature = "alloc")]
 use crate::SizeHint;
+pub use marbhttp_header_secure::transcode::{TranscodeGuardReason, TranscodeRequest};
 /// Default server preference order for `Accept-Encoding` tie-breaking:
 /// `zstd`, `br`, `gzip`, `deflate`, `identity`.
 pub const DEFAULT_ENCODING_PREFERENCE: [ContentEncoding; 5] = [ContentEncoding::Zstd, ContentEncoding::Br, ContentEncoding::Gzip, ContentEncoding::Deflate, ContentEncoding::Identity];
 /// Default minimum body size in bytes before compressing an `identity` origin response (`1024` bytes).
 pub const DEFAULT_MIN_COMPRESS_BYTES: u64 = 1024;
-#[inline(always)]
-const fn enc_idx(enc: ContentEncoding) -> usize {
-    match enc {
-        ContentEncoding::Identity => 0,
-        ContentEncoding::Gzip => 1,
-        ContentEncoding::Deflate => 2,
-        ContentEncoding::Zstd => 3,
-        ContentEncoding::Br => 4,
-    }
-}
-#[inline(always)]
-const fn enc_bit(enc: ContentEncoding) -> u8 {
-    1u8 << enc_idx(enc)
-}
-/// Parses an RFC 9110 §12.4.2 qvalue (`0`, `1`, `0.0..0.999`, `1.0..1.000`) into fixed-point thousandths (`0..=1000`).
-fn parse_qvalue(raw: &[u8]) -> Result<u16, CE> {
-    let s = trim_ows(raw);
-    match s {
-        b"0" | b"0." => Ok(0),
-        b"1" | b"1." => Ok(1000),
-        _ => {
-            if s.len() < 3 || s.len() > 5 || s[1] != b'.' {
-                return Err(CE::InvalidData);
-            }
-            let frac = &s[2..];
-            if s[0] == b'1' {
-                if frac.iter().all(|&b| b == b'0') {
-                    return Ok(1000);
-                }
-                return Err(CE::InvalidData);
-            }
-            if s[0] != b'0' {
-                return Err(CE::InvalidData);
-            }
-            let mut val = 0u16;
-            let mut mult = 100u16;
-            for &b in frac {
-                if !b.is_ascii_digit() {
-                    return Err(CE::InvalidData);
-                }
-                val += u16::from(b - b'0') * mult;
-                mult /= 10;
-            }
-            Ok(val)
-        }
-    }
-}
 
 /// Parsed RFC 9110 §12.5.3 `Accept-Encoding` preference table with fixed-point q-values (`0..=1000`).
+///
+/// Delegates parsing, q-value handling, and negotiation directly to
+/// [`marbhttp_header_secure::transcode::AcceptEncoding`].
 ///
 /// ```rust
 /// use marbhttp_body::codec::{AcceptEncoding, AllowedEncodings, ContentEncoding, DEFAULT_ENCODING_PREFERENCE};
@@ -82,89 +38,44 @@ fn parse_qvalue(raw: &[u8]) -> Result<u16, CE> {
 /// assert_eq!(ae.quality(ContentEncoding::Gzip), 800);
 /// assert_eq!(ae.select(&DEFAULT_ENCODING_PREFERENCE, AllowedEncodings::all()), Some(ContentEncoding::Zstd));
 /// ```
+#[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct AcceptEncoding {
-    /// Explicit q-values indexed by [`enc_idx`] (`0..=1000`).
-    q: [u16; 5],
-    /// Bitmask of encodings explicitly mentioned in the header.
-    explicit: u8,
-    /// Optional `*` wildcard q-value (`0..=1000`).
-    wildcard: Option<u16>,
-}
+pub struct AcceptEncoding(marbhttp_header_secure::transcode::AcceptEncoding);
 marbhttp_header_secure::impl_default!(AcceptEncoding => Self::identity_only());
 
 impl AcceptEncoding {
     /// Returns an `AcceptEncoding` accepting only `identity` (`q=1.0`).
     #[inline(always)]
     pub const fn identity_only() -> Self {
-        Self { q: [1000, 0, 0, 0, 0], explicit: 0, wildcard: None }
+        Self(marbhttp_header_secure::transcode::AcceptEncoding::identity_only())
     }
     /// Parses an RFC 9110 §12.5.3 `Accept-Encoding` header value with zero heap allocations.
+    #[inline]
     pub fn parse(header: &[u8]) -> Result<Self, CE> {
-        let mut out = Self { q: [0; 5], explicit: 0, wildcard: None };
-        let trimmed = trim_ows(header);
-        if trimmed.is_empty() {
-            return Ok(Self::identity_only());
-        }
-        for item in trimmed.split(|&b| b == b',') {
-            let item = trim_ows(item);
-            if item.is_empty() {
-                continue;
-            }
-            let (coding_raw, params_raw) = match item.iter().position(|&b| b == b';') {
-                Some(idx) => (&item[..idx], Some(&item[idx + 1..])),
-                None => (item, None),
-            };
-            let coding = trim_ows(coding_raw);
-            if coding.is_empty() {
-                return Err(CE::InvalidData);
-            }
-            let mut q = 1000u16;
-            if let Some(params) = params_raw {
-                let mut saw_q = false;
-                for param in params.split(|&b| b == b';') {
-                    let param = trim_ows(param);
-                    if param.is_empty() {
-                        continue;
-                    }
-                    let Some(eq) = param.iter().position(|&b| b == b'=') else {
-                        return Err(CE::InvalidData);
-                    };
-                    let pname = trim_ows(&param[..eq]);
-                    let pval = trim_ows(&param[eq + 1..]);
-                    if pname.eq_ignore_ascii_case(b"q") {
-                        if saw_q {
-                            return Err(CE::InvalidData);
-                        }
-                        q = parse_qvalue(pval)?;
-                        saw_q = true;
-                    }
-                }
-            }
-            if coding == b"*" {
-                out.wildcard = Some(q);
-            } else if let Ok(enc) = ContentEncoding::from_token(coding) {
-                let idx = enc_idx(enc);
-                let bit = enc_bit(enc);
-                if (out.explicit & bit) == 0 || q > out.q[idx] {
-                    out.q[idx] = q;
-                }
-                out.explicit |= bit;
-            }
-        }
-        Ok(out)
+        marbhttp_header_secure::transcode::AcceptEncoding::parse(header).map(Self).map_err(|_| CE::InvalidData)
+    }
+    /// Returns the explicit q-value (`0..=1000`) declared for `enc`, if any.
+    #[inline(always)]
+    pub const fn explicit_quality(self, enc: ContentEncoding) -> Option<u16> {
+        self.0.explicit_quality(to_hs_encoding(enc))
+    }
+    /// Returns the wildcard (`*`) q-value (`0..=1000`), if present.
+    #[inline(always)]
+    pub const fn wildcard_quality(self) -> Option<u16> {
+        self.0.wildcard_quality()
     }
     /// Returns the effective q-value (`0..=1000`) for `enc`.
     ///
-    /// Per RFC 9110 §12.5.3, `identity` defaults to `1000` unless explicitly excluded (`identity;q=0`)
-    /// or rejected via `*;q=0`.
+    /// Explicit entries take precedence over `*`. When neither `identity` nor `*` is listed,
+    /// `identity` remains acceptable (returning `1000` for compatibility while [`Self::select`]
+    /// breaks ties in favor of explicitly requested encodings per RFC 9110 §12.5.3).
     #[inline(always)]
     pub const fn quality(self, enc: ContentEncoding) -> u16 {
-        let bit = enc_bit(enc);
-        if (self.explicit & bit) != 0 {
-            return self.q[enc_idx(enc)];
+        let hs = to_hs_encoding(enc);
+        if let Some(q) = self.0.explicit_quality(hs) {
+            return q;
         }
-        if let Some(wq) = self.wildcard {
+        if let Some(wq) = self.0.wildcard_quality() {
             return wq;
         }
         if matches!(enc, ContentEncoding::Identity) {
@@ -176,16 +87,24 @@ impl AcceptEncoding {
     /// Returns `true` if `enc` is acceptable (`quality(enc) > 0`).
     #[inline(always)]
     pub const fn accepts(self, enc: ContentEncoding) -> bool {
-        self.quality(enc) > 0
+        self.0.accepts(to_hs_encoding(enc))
     }
+}
+#[inline(always)]
+const fn enc_bit(enc: ContentEncoding) -> u8 {
+    1u8 << (enc as u8)
+}
+impl AcceptEncoding {
     /// Selects the highest-quality acceptable encoding allowed by `allowed`, breaking ties by order in `preference`.
     pub fn select(self, preference: &[ContentEncoding], allowed: AllowedEncodings) -> Option<ContentEncoding> {
-        let mut best: Option<(ContentEncoding, u16)> = None;
+        let (mut best, mut seen): (Option<(ContentEncoding, u16)>, u8) = (None, 0);
         for &enc in preference {
-            if !allowed.allows(enc) {
+            let bit = enc_bit(enc);
+            if (seen & bit) != 0 || !allowed.allows(enc) {
                 continue;
             }
-            let q = self.quality(enc);
+            seen |= bit;
+            let q = self.0.quality(to_hs_encoding(enc));
             if q == 0 {
                 continue;
             }
@@ -225,6 +144,12 @@ define_config_builders!(
         prefer_pass_through: bool = true => with_prefer_pass_through : "When `true` (default), pass through an already-compressed origin body unchanged if the client accepts it.",
         skip_incompressible_types: bool = true => with_skip_incompressible_types : "When `true` (default), skip compressing `identity` bodies whose `Content-Type` is incompressible.",
         preference: [ContentEncoding; 5] = DEFAULT_ENCODING_PREFERENCE => with_preference : "Server preference order used to break q-value ties.",
+        allow_weaken_strong_etag: bool = true => with_allow_weaken_strong_etag : "When `true` (default), strong `ETag` values may be weakened \
+            (`\"v1\"` -> `W/\"v1\"`) on representation change; when `false`, responses with a strong `ETag` pass through untouched.",
+        allow_strip_integrity_digests: bool = false => with_allow_strip_integrity_digests : "When `false` (default, safe-by-default), responses \
+            carrying integrity digests (`Digest`, `Repr-Digest`, `Content-Digest`, `Content-MD5`, `Unencoded-Digest`) pass through untouched.",
+        allow_dictionary_transcode: bool = false => with_allow_dictionary_transcode : "When `false` (default), RFC 9842 Compression Dictionary \
+            Transport (`dcb`, `dcz`, or `Available-Dictionary`) passes through untouched.",
     }
 );
 
@@ -303,11 +228,139 @@ const fn from_hs_encoding(enc: marbhttp_header_secure::transcode::TranscodeEncod
         _ => None,
     }
 }
+/// Full negotiation decision returned by [`negotiate_transcoding_request`] and
+/// [`negotiate_transcoding_headers`], preserving proxy safety guard metadata alongside [`TranscodePlan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TranscodeDecision {
+    /// Selected streaming/pass-through plan and core header updates.
+    pub plan: TranscodePlan,
+    /// Safety guard reason if transcoding was blocked in favor of pass-through, or `None`.
+    pub guard_reason: Option<TranscodeGuardReason>,
+    /// Whether invalidated integrity digest headers (`Digest`, `Repr-Digest`, `Content-Digest`,
+    /// `Content-MD5`, `Unencoded-Digest`) must be stripped.
+    pub strip_integrity_digests: bool,
+    /// Whether `Accept-Ranges` must be removed because representation byte offsets changed.
+    pub remove_accept_ranges: bool,
+}
+
+fn to_hs_policy(policy: &TranscodePolicy, origin: Option<ContentEncoding>) -> marbhttp_header_secure::transcode::TranscodePolicy {
+    use marbhttp_header_secure::transcode::{self as hs, TranscodeEncoding as HsEnc};
+    let mut pref = [HsEnc::Dcb; 5];
+    let mut i = 0;
+    while i < 5 {
+        let enc = policy.preference[i];
+        if policy.allowed_client.allows(enc) {
+            pref[i] = to_hs_encoding(enc);
+        }
+        i += 1;
+    }
+    let prefer_pt = policy.prefer_pass_through && origin.is_none_or(|o| policy.allowed_client.allows(o));
+    hs::TranscodePolicy::new()
+        .with_prefer_pass_through(prefer_pt)
+        .with_min_compress_bytes(policy.min_compress_bytes)
+        .with_skip_incompressible_types(policy.skip_incompressible_types)
+        .with_allow_weaken_strong_etag(policy.allow_weaken_strong_etag)
+        .with_allow_strip_integrity_digests(policy.allow_strip_integrity_digests)
+        .with_allow_dictionary_transcode(policy.allow_dictionary_transcode)
+        .with_preference(pref)
+}
+
+fn map_hs_plan(origin_override: Option<ContentEncoding>, has_explicit_etag: bool, hs_plan: marbhttp_header_secure::transcode::TranscodePlan, policy: &TranscodePolicy) -> Result<TranscodeDecision, CE> {
+    use marbhttp_header_secure::transcode::{TranscodeAction as HsAction, TranscodeGuardReason as HsGuard};
+    let (origin, target, action, guard_reason) = match hs_plan.action {
+        HsAction::PassThrough { encoding, guard } => {
+            if matches!(guard, Some(HsGuard::TooSmall | HsGuard::IncompressibleContentType)) && !policy.allowed_client.allows(ContentEncoding::Identity) {
+                return Err(CE::UnsupportedEncoding);
+            }
+            let orig = origin_override.or_else(|| encoding.and_then(from_hs_encoding)).unwrap_or(ContentEncoding::Identity);
+            (orig, orig, TranscodeAction::PassThrough(orig), guard)
+        }
+        HsAction::Encode(to) => {
+            let to = from_hs_encoding(to).ok_or(CE::UnsupportedEncoding)?;
+            (ContentEncoding::Identity, to, TranscodeAction::Encode(to), None)
+        }
+        HsAction::Decode(from) => {
+            let orig = origin_override.or_else(|| from_hs_encoding(from)).ok_or(CE::UnsupportedEncoding)?;
+            if !policy.allowed_origin.allows(orig) {
+                return Err(CE::UnsupportedEncoding);
+            }
+            (orig, ContentEncoding::Identity, TranscodeAction::Decode(orig), None)
+        }
+        HsAction::Transcode { from, to } => {
+            let orig = origin_override.or_else(|| from_hs_encoding(from)).ok_or(CE::UnsupportedEncoding)?;
+            if !policy.allowed_origin.allows(orig) {
+                return Err(CE::UnsupportedEncoding);
+            }
+            let to = from_hs_encoding(to).ok_or(CE::UnsupportedEncoding)?;
+            (orig, to, TranscodeAction::Transcode { from: orig, to }, None)
+        }
+        _ => return Err(CE::UnsupportedEncoding),
+    };
+    let weaken_etag = if has_explicit_etag { hs_plan.headers.weaken_etag } else { hs_plan.headers.remove_content_length };
+    Ok(TranscodeDecision {
+        plan: TranscodePlan {
+            origin,
+            target,
+            action,
+            headers: HeaderUpdates {
+                content_encoding: hs_plan.headers.content_encoding,
+                add_vary_accept_encoding: hs_plan.headers.add_vary_accept_encoding,
+                remove_content_length: hs_plan.headers.remove_content_length,
+                weaken_etag,
+            },
+        },
+        guard_reason,
+        strip_integrity_digests: hs_plan.headers.strip_integrity_digests,
+        remove_accept_ranges: hs_plan.headers.remove_accept_ranges,
+    })
+}
+
+/// Negotiates a [`TranscodeDecision`] from full HTTP request/response metadata (`TranscodeRequest`)
+/// with all RFC 9110 / RFC 9111 / RFC 9530 / RFC 9842 proxy safety guards enforced:
+/// `Cache-Control: no-transform`, `206` / `Content-Range`, strong `ETag` weakening/preservation,
+/// integrity digests (`Digest`, `Repr-Digest`, `Content-Digest`, `Content-MD5`, `Unencoded-Digest`),
+/// stacked `Content-Encoding`, and RFC 9842 Compression Dictionary Transport.
+pub fn negotiate_transcoding_request(req: &TranscodeRequest<'_>, policy: &TranscodePolicy) -> Result<TranscodeDecision, CE> {
+    use marbhttp_header_secure::transcode::{self as hs, TranscodeError as HsErr};
+    let origin = req.content_encoding.and_then(|raw| ContentEncoding::from_token(raw).ok());
+    if let Some(orig) = origin
+        && !policy.allowed_origin.allows(orig)
+    {
+        return Err(CE::UnsupportedEncoding);
+    }
+    let hs_policy = to_hs_policy(policy, origin);
+    let hs_plan = hs::negotiate_transcoding(req, &hs_policy).map_err(|e| match e {
+        HsErr::InvalidAcceptEncoding | HsErr::InvalidETag => CE::InvalidData,
+        _ => CE::UnsupportedEncoding,
+    })?;
+    map_hs_plan(origin, req.etag.is_some(), hs_plan, policy)
+}
+
+/// Convenience [`marbhttp_header_secure::HeaderMap`] wrapper enforcing all proxy transcoding safety
+/// guards (`Cache-Control: no-transform`, `206`/`Content-Range`, strong `ETag`, integrity digests,
+/// stacked `Content-Encoding`, and `Available-Dictionary`).
+#[cfg(feature = "alloc")]
+pub fn negotiate_transcoding_headers(
+    status_code: Option<u16>, req_headers: Option<&marbhttp_header_secure::HeaderMap>, resp_headers: &marbhttp_header_secure::HeaderMap, policy: &TranscodePolicy,
+) -> Result<TranscodeDecision, CE> {
+    use marbhttp_header_secure::transcode::{self as hs, TranscodeError as HsErr};
+    let origin = resp_headers.get(marbhttp_header_secure::KnownHeader::ContentEncoding).and_then(|raw| ContentEncoding::from_token(raw).ok());
+    let hs_policy = to_hs_policy(policy, origin);
+    let hs_plan = hs::negotiate_transcoding_headers(status_code, req_headers, resp_headers, &hs_policy).map_err(|e| match e {
+        HsErr::InvalidAcceptEncoding | HsErr::InvalidETag => CE::InvalidData,
+        _ => CE::UnsupportedEncoding,
+    })?;
+    let has_etag = resp_headers.get(marbhttp_header_secure::KnownHeader::ETag).is_some();
+    map_hs_plan(None, has_etag, hs_plan, policy)
+}
+
 /// Negotiates a [`TranscodePlan`] from origin `Content-Encoding`, client `Accept-Encoding`,
 /// optional `Content-Type` and `Content-Length`, and [`TranscodePolicy`].
 ///
 /// Delegates `Accept-Encoding` parsing, q-value negotiation, and compressibility checks to
-/// [`marbhttp_header_secure::transcode::negotiate_transcoding`].
+/// [`marbhttp_header_secure::transcode::negotiate_transcoding`]. For full proxy safety guard
+/// enforcement (`Cache-Control: no-transform`, `206`/`Content-Range`, strong `ETag`, integrity
+/// digests), prefer [`negotiate_transcoding_request`] or [`negotiate_transcoding_headers`].
 ///
 /// ```rust
 /// use marbhttp_body::codec::{ContentEncoding, TranscodeAction, TranscodePolicy, negotiate_transcoding};
@@ -322,25 +375,10 @@ const fn from_hs_encoding(enc: marbhttp_header_secure::transcode::TranscodeEncod
 /// assert!(plan.headers.weaken_etag);
 /// ```
 pub fn negotiate_transcoding(origin: ContentEncoding, accept_encoding: Option<&[u8]>, content_type: Option<&[u8]>, content_length: Option<u64>, policy: &TranscodePolicy) -> Result<TranscodePlan, CE> {
-    use marbhttp_header_secure::transcode::{self as hs, TranscodeAction as HsAction, TranscodeEncoding as HsEnc, TranscodeError as HsErr, TranscodeGuardReason as HsGuard};
     if !policy.allowed_origin.allows(origin) {
         return Err(CE::UnsupportedEncoding);
     }
-    let mut pref = [HsEnc::Dcb; 5];
-    let mut i = 0;
-    while i < 5 {
-        let enc = policy.preference[i];
-        if policy.allowed_client.allows(enc) {
-            pref[i] = to_hs_encoding(enc);
-        }
-        i += 1;
-    }
-    let hs_policy = hs::TranscodePolicy::new()
-        .with_prefer_pass_through(policy.prefer_pass_through && policy.allowed_client.allows(origin))
-        .with_min_compress_bytes(policy.min_compress_bytes)
-        .with_skip_incompressible_types(policy.skip_incompressible_types)
-        .with_preference(pref);
-    let mut req = hs::TranscodeRequest::new();
+    let mut req = TranscodeRequest::new();
     if let Some(ae) = accept_encoding {
         req = req.with_accept_encoding(ae);
     }
@@ -353,44 +391,73 @@ pub fn negotiate_transcoding(origin: ContentEncoding, accept_encoding: Option<&[
     if let Some(cl) = content_length {
         req = req.with_content_length(cl);
     }
-    let hs_plan = hs::negotiate_transcoding(&req, &hs_policy).map_err(|e| match e {
-        HsErr::InvalidAcceptEncoding => CE::InvalidData,
-        _ => CE::UnsupportedEncoding,
-    })?;
-    let (target, action) = match hs_plan.action {
-        HsAction::PassThrough { guard, .. } => {
-            if matches!(guard, Some(HsGuard::TooSmall | HsGuard::IncompressibleContentType)) && !policy.allowed_client.allows(ContentEncoding::Identity) {
-                return Err(CE::UnsupportedEncoding);
-            }
-            (origin, TranscodeAction::PassThrough(origin))
-        }
-        HsAction::Encode(to) => {
-            let to = from_hs_encoding(to).ok_or(CE::UnsupportedEncoding)?;
-            (to, TranscodeAction::Encode(to))
-        }
-        HsAction::Decode(_) => (ContentEncoding::Identity, TranscodeAction::Decode(origin)),
-        HsAction::Transcode { to, .. } => {
-            let to = from_hs_encoding(to).ok_or(CE::UnsupportedEncoding)?;
-            (to, TranscodeAction::Transcode { from: origin, to })
-        }
-        _ => return Err(CE::UnsupportedEncoding),
-    };
-    Ok(TranscodePlan {
-        origin,
-        target,
-        action,
-        headers: HeaderUpdates {
-            content_encoding: hs_plan.headers.content_encoding,
-            add_vary_accept_encoding: hs_plan.headers.add_vary_accept_encoding,
-            remove_content_length: hs_plan.headers.remove_content_length,
-            weaken_etag: hs_plan.headers.remove_content_length,
-        },
-    })
+    negotiate_transcoding_request(&req, policy).map(|d| d.plan)
 }
 
 #[cfg(feature = "alloc")]
 mod alloc_transcode {
     use super::*;
+    /// Per-algorithm [`CompressionLevel`] configuration for streaming HTTP transcoding.
+    #[non_exhaustive]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct TranscodeLevels {
+        /// Compression level used when encoding `gzip`.
+        pub gzip: CompressionLevel,
+        /// Compression level used when encoding `deflate` (zlib).
+        pub deflate: CompressionLevel,
+        /// Compression level used when encoding `br` (Brotli).
+        pub br: CompressionLevel,
+        /// Compression level used when encoding `zstd` (Zstandard).
+        pub zstd: CompressionLevel,
+    }
+    marbhttp_header_secure::impl_default!(TranscodeLevels => Self::new());
+    impl TranscodeLevels {
+        /// Creates a [`TranscodeLevels`] table defaulting all algorithms to [`CompressionLevel::Default`].
+        #[inline(always)]
+        pub const fn new() -> Self {
+            Self::uniform(CompressionLevel::Default)
+        }
+        /// Creates a [`TranscodeLevels`] table applying `level` to every algorithm.
+        #[inline(always)]
+        pub const fn uniform(level: CompressionLevel) -> Self {
+            Self { gzip: level, deflate: level, br: level, zstd: level }
+        }
+        /// Sets the compression level for `gzip`.
+        #[inline(always)]
+        pub const fn with_gzip(mut self, level: CompressionLevel) -> Self {
+            self.gzip = level;
+            self
+        }
+        /// Sets the compression level for `deflate`.
+        #[inline(always)]
+        pub const fn with_deflate(mut self, level: CompressionLevel) -> Self {
+            self.deflate = level;
+            self
+        }
+        /// Sets the compression level for `br` (Brotli).
+        #[inline(always)]
+        pub const fn with_br(mut self, level: CompressionLevel) -> Self {
+            self.br = level;
+            self
+        }
+        /// Sets the compression level for `zstd` (Zstandard).
+        #[inline(always)]
+        pub const fn with_zstd(mut self, level: CompressionLevel) -> Self {
+            self.zstd = level;
+            self
+        }
+        /// Resolves the configured [`CompressionLevel`] for `enc`.
+        #[inline(always)]
+        pub const fn level_for(self, enc: ContentEncoding) -> CompressionLevel {
+            match enc {
+                ContentEncoding::Gzip => self.gzip,
+                ContentEncoding::Deflate => self.deflate,
+                ContentEncoding::Br => self.br,
+                ContentEncoding::Zstd => self.zstd,
+                ContentEncoding::Identity => CompressionLevel::None,
+            }
+        }
+    }
     #[derive(Clone, Debug)]
     enum TranscoderMode {
         PassThrough(IdentityCodec),
@@ -413,6 +480,16 @@ mod alloc_transcode {
         #[inline]
         pub fn from_plan(plan: &TranscodePlan, level: CompressionLevel) -> Result<Self, CE> {
             Self::from_plan_with_guard(plan, level, DecompressionGuardConfig::new())
+        }
+        /// Builds a [`ContentTranscoder`] from a negotiated [`TranscodePlan`] using per-algorithm [`TranscodeLevels`].
+        #[inline]
+        pub fn from_plan_with_levels(plan: &TranscodePlan, levels: TranscodeLevels) -> Result<Self, CE> {
+            Self::from_plan_with_levels_and_guard(plan, levels, DecompressionGuardConfig::new())
+        }
+        /// Builds a [`ContentTranscoder`] from a negotiated [`TranscodePlan`] with per-algorithm [`TranscodeLevels`] and explicit [`DecompressionGuardConfig`].
+        #[inline]
+        pub fn from_plan_with_levels_and_guard(plan: &TranscodePlan, levels: TranscodeLevels, guard: DecompressionGuardConfig) -> Result<Self, CE> {
+            Self::from_plan_with_guard(plan, levels.level_for(plan.target), guard)
         }
         /// Builds a [`ContentTranscoder`] from a negotiated [`TranscodePlan`] with explicit [`DecompressionGuardConfig`].
         pub fn from_plan_with_guard(plan: &TranscodePlan, level: CompressionLevel, guard: DecompressionGuardConfig) -> Result<Self, CE> {
@@ -728,6 +805,16 @@ mod alloc_transcode {
         pub fn from_plan(inner: B, plan: &TranscodePlan, level: CompressionLevel) -> Result<Self, CE> {
             Self::from_plan_with_guard(inner, plan, level, DecompressionGuardConfig::new())
         }
+        /// Builds a [`TranscodeBody`] from a negotiated [`TranscodePlan`] using per-algorithm [`TranscodeLevels`].
+        #[inline]
+        pub fn from_plan_with_levels(inner: B, plan: &TranscodePlan, levels: TranscodeLevels) -> Result<Self, CE> {
+            Self::from_plan_with_levels_and_guard(inner, plan, levels, DecompressionGuardConfig::new())
+        }
+        /// Builds a [`TranscodeBody`] from a negotiated [`TranscodePlan`] with per-algorithm [`TranscodeLevels`] and explicit [`DecompressionGuardConfig`].
+        #[inline]
+        pub fn from_plan_with_levels_and_guard(inner: B, plan: &TranscodePlan, levels: TranscodeLevels, guard: DecompressionGuardConfig) -> Result<Self, CE> {
+            Self::from_plan_with_guard(inner, plan, levels.level_for(plan.target), guard)
+        }
         /// Builds a [`TranscodeBody`] from a negotiated [`TranscodePlan`] with explicit [`DecompressionGuardConfig`].
         pub fn from_plan_with_guard(inner: B, plan: &TranscodePlan, level: CompressionLevel, guard: DecompressionGuardConfig) -> Result<Self, CE> {
             if plan.is_pass_through() {
@@ -766,4 +853,4 @@ mod alloc_transcode {
 }
 
 #[cfg(feature = "alloc")]
-pub use alloc_transcode::{ContentTranscoder, FallibleTranscodeBody, TranscodeBody, TranscodeData};
+pub use alloc_transcode::{ContentTranscoder, FallibleTranscodeBody, TranscodeBody, TranscodeData, TranscodeLevels};

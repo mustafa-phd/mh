@@ -4,7 +4,7 @@
 use crate::common;
 
 use common::{bidi_stream, cli, cli_cfg, drv_tr, feed_bidi_ok, feed_uni, feed_uni_ok, mk_req, req4, srv, srv_cfg, MockTransport};
-use marbhttp_h3::{encode_h3_frame, encode_varint_vec, H3Config, H3Error, H3ErrorCode, H3Event, H3Frame, H3FrameHeader, H3QlogEvent, H3QlogObserver, H3QlogOwner, HeaderMap, SliceSink, UniStreamType, MAX_VARINT};
+use marbhttp_h3::{encode_h3_frame, encode_varint_vec, H3Error, H3ErrorCode, H3Event, H3Frame, H3FrameHeader, H3QlogEvent, H3QlogObserver, H3QlogOwner, HeaderMap, SliceSink, UniStreamType, MAX_VARINT};
 use std::sync::{Arc, Mutex};
 
 fn uni_fin_bytes(uni_fin: &[(u64, Vec<u8>, bool)], id: u64) -> (Vec<u8>, bool) {
@@ -140,7 +140,7 @@ fn driver_extension_uni_streams_inbound_outbound_grease_and_unknown_stop_sending
 #[test]
 fn connection_stats_and_qlog_observer_end_to_end() {
     let (cli_qlog, srv_qlog) = (Arc::new(RecordingQlog::default()), Arc::new(RecordingQlog::default()));
-    let cfg = H3Config::new().with_qpack_max_table_capacity(4096);
+    let cfg = crate::common::h3_cfg().with_qpack_max_table_capacity(4096);
     let ((mut cli_d, mut cli_tr), (mut srv_d, mut srv_tr)) = (drv_tr(cli_cfg(cfg)), drv_tr(srv_cfg(cfg)));
     cli_d.set_qlog_observer(Some(cli_qlog.clone()));
     srv_d.set_qlog_observer(Some(srv_qlog.clone()));
@@ -248,7 +248,7 @@ fn connection_stats_and_qlog_observer_end_to_end() {
 fn extension_uni_stream_max_uni_streams_no_leak_no_bypass_and_zero_limit() {
     const EXT_TYPE: u64 = 0x42;
     let qlog = Arc::new(RecordingQlog::default());
-    let mut cfg = H3Config::new();
+    let mut cfg = crate::common::h3_cfg();
     cfg.max_uni_streams = 2;
     let (mut drv, mut tr) = drv_tr(srv_cfg(cfg));
     drv.set_qlog_observer(Some(qlog.clone()));
@@ -273,7 +273,7 @@ fn extension_uni_stream_max_uni_streams_no_leak_no_bypass_and_zero_limit() {
     assert_eq!(feed_uni(&mut drv, &mut tr, 10, b"leaked", false, |ev, _| panic!("leaked stream data delivered: {ev:?}")), Err(H3Error::MaxConcurrentStreamsExceeded));
 
     // max_uni_streams == 0 must reject even the very first inbound/outbound extension/push uni stream.
-    let mut cfg0 = H3Config::new();
+    let mut cfg0 = crate::common::h3_cfg();
     cfg0.max_uni_streams = 0;
     let (mut drv0, mut tr0) = drv_tr(srv_cfg(cfg0));
     drv0.register_extension_uni_stream_type(EXT_TYPE).unwrap();
@@ -285,7 +285,7 @@ fn extension_uni_stream_max_uni_streams_no_leak_no_bypass_and_zero_limit() {
 
 #[test]
 fn outbound_uni_stream_rejects_local_critical_stream_overwrite() {
-    let (mut drv, mut tr) = drv_tr(srv_cfg(H3Config::new().with_enable_connect_protocol(true).with_enable_webtransport(true)));
+    let (mut drv, mut tr) = drv_tr(srv_cfg(crate::common::h3_cfg().with_enable_connect_protocol(true).with_enable_webtransport(true)));
     drv.open_local_control_stream(&mut tr, 3).unwrap();
     drv.set_local_qpack_encoder_stream(7);
     drv.set_local_qpack_decoder_stream(11);
@@ -304,7 +304,7 @@ fn stats_64bit_counters_accumulate_past_4gib_without_wraparound() {
     let expected_bytes = (CHUNK_LEN as u64) * ITERS;
     assert!(expected_bytes > u64::from(u32::MAX));
 
-    let mut cfg = H3Config::new();
+    let mut cfg = crate::common::h3_cfg();
     cfg.max_frame_payload_size = CHUNK_LEN;
     cfg.max_total_buffered_bytes = CHUNK_LEN + 64;
     cfg.max_body = u64::MAX;
@@ -340,7 +340,7 @@ fn stats_64bit_counters_accumulate_past_4gib_without_wraparound() {
 
 #[test]
 fn send_trailers_map_normalizes_preserves_sensitive_and_rejects_forbidden() {
-    let cfg = H3Config::new().with_qpack_max_table_capacity(4096);
+    let cfg = crate::common::h3_cfg().with_qpack_max_table_capacity(4096);
     let (mut cli_c, mut srv_c) = (cli_cfg(cfg), srv_cfg(cfg));
 
     // Send initial POST request on stream 0.
@@ -381,7 +381,7 @@ fn send_trailers_map_normalizes_preserves_sensitive_and_rejects_forbidden() {
 }
 
 #[test]
-fn p2_b8cc8c86_qlog_json_seq_header_events_escaping_and_collector() {
+fn qlog_json_seq_header_events_escaping_and_collector() {
     use marbhttp_h3::{qlog_json_seq_header, write_qlog_json_seq_header};
 
     // 1. Header record with RFC 8259 JSON escaping (quotes, backslashes, newline, control char).
@@ -420,7 +420,7 @@ fn p2_b8cc8c86_qlog_json_seq_header_events_escaping_and_collector() {
     #[cfg(feature = "std")]
     {
         let collector = Arc::new(marbhttp_h3::H3QlogJsonSeqCollector::new("conn-test", "server"));
-        let mut conn = marbhttp_h3::H3Connection::new_established(H3Config::new());
+        let mut conn = marbhttp_h3::H3Connection::new_established(crate::common::h3_cfg());
         conn.set_qlog_observer(Some(collector.clone()));
         let _ = conn.open_uni_stream(2, &[0x00]).unwrap();
         assert!(collector.event_count() >= 1);
@@ -437,7 +437,7 @@ fn p2_b8cc8c86_qlog_json_seq_header_events_escaping_and_collector() {
 
 #[test]
 fn p1_encode_header_map_slow_records_stats_and_qlog() {
-    let mut cli = cli_cfg(H3Config::new());
+    let mut cli = cli_cfg(crate::common::h3_cfg());
     #[cfg(feature = "std")]
     let collector = Arc::new(marbhttp_h3::H3QlogJsonSeqCollector::new("slow-map", "client"));
     #[cfg(feature = "std")]

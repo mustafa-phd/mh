@@ -96,9 +96,16 @@ define_config_builders!(
 );
 doc_struct_enum!(#[doc = "One explicit-advance pull step from [`MultipartDecoder::step`]."] #[must_use] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum MultipartStep<'a> {
     PartStart => "A new part delimiter was consumed; part headers follow." { consumed: usize => "Number of input bytes to advance before the next `step()` call.", }
-    Header => "One validated part header line (`name` and OWS-trimmed `value`)." { name: &'a [u8] => "Header field name bytes.", value: &'a [u8] => "OWS-trimmed header field value bytes.", consumed: usize => "Number of input bytes to advance before the next `step()` call.", }
+    Header => "One validated part header line (`name` and OWS-trimmed `value`)." {
+        name: &'a [u8] => "Header field name bytes.",
+        value: &'a [u8] => "OWS-trimmed header field value bytes.",
+        consumed: usize => "Number of input bytes to advance before the next `step()` call.",
+    }
     HeadersEnd => "End of the current part's header section; part body follows." { consumed: usize => "Number of input bytes to advance before the next `step()` call.", }
-    Body => "Zero-copy slice of the current part's payload bytes." { data: &'a [u8] => "Zero-copy payload slice borrowed from the caller buffer.", consumed: usize => "Number of input bytes to advance before the next `step()` call.", }
+    Body => "Zero-copy slice of the current part's payload bytes." {
+        data: &'a [u8] => "Zero-copy payload slice borrowed from the caller buffer.",
+        consumed: usize => "Number of input bytes to advance before the next `step()` call.",
+    }
     PartEnd => "End of the current part (next boundary or closing delimiter reached)." { consumed: usize => "Number of input bytes to advance before the next `step()` call.", }
     Done => "Closing `--boundary--` delimiter was reached (or trailing epilogue bytes were consumed)." { consumed: usize => "Number of input bytes to advance.", }
     Incomplete => "Need more input bytes; advance caller buffer by `consumed` first." { consumed: usize => "Number of input bytes already consumed before stalling.", }
@@ -206,13 +213,27 @@ const fn bytes_eq_const(a: &[u8], b: &[u8]) -> bool {
 const fn build_inline_rule_index(rules: &[FieldRule<'_>], seed: u64) -> ([u8; INLINE_RULE_SLOTS], u32, bool) {
     let mut slots = [INLINE_RULE_EMPTY; INLINE_RULE_SLOTS];
     let mut len_mask = 0u32;
+    let mut fp = seed ^ ((rules.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let mut i = 0;
     while i < rules.len() {
         let l = rules[i].name.len();
         len_mask |= 1u32 << if l < 31 { l } else { 31 };
+        let nh = hash_field_rule_name(rules[i].name, seed) as u64;
+        let mb = match rules[i].max_body {
+            Some(v) => v ^ 0x9E37_79B9_7F4A_7C15,
+            None => 0x517C_C1B7_2722_0A95,
+        };
+        fp = (fp ^ nh ^ ((l as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)) ^ mb).wrapping_mul(0x94D0_49BB_1331_11EB);
+        fp ^= fp >> 31;
         i += 1;
     }
     if rules.len() > MAX_INLINE_FIELD_RULES {
+        let fp_bytes = fp.to_le_bytes();
+        let mut k = 0;
+        while k < 8 {
+            slots[k] = fp_bytes[k];
+            k += 1;
+        }
         return (slots, len_mask, false);
     }
     let mut j = 0;
@@ -287,6 +308,11 @@ impl<'a> MultipartFieldRules<'a> {
     #[inline(always)]
     pub const fn with_allowlist_only(mut self, allowlist_only: bool) -> Self {
         (self.allowlist_only = allowlist_only, self).1
+    }
+    #[cfg(feature = "alloc")]
+    #[inline(always)]
+    const fn fingerprint(&self) -> u64 {
+        u64::from_le_bytes([self.slots[0], self.slots[1], self.slots[2], self.slots[3], self.slots[4], self.slots[5], self.slots[6], self.slots[7]])
     }
 }
 #[doc = "Shared per-field multipart rule matcher unifying borrowed [`MultipartFieldRules`] and owned `MultipartConstraints`."]
@@ -388,15 +414,6 @@ fn constraint_slot_cap(entry_cap: usize, min_cap: usize) -> usize {
     } else {
         (entry_cap.saturating_mul(4).saturating_add(2) / 3).next_power_of_two().max(min_cap)
     }
-}
-#[cfg(feature = "alloc")]
-#[inline(always)]
-fn mix_rule_hash(acc: u64, name_hash: u64, name_len: usize, max_body: Option<u64>) -> u64 {
-    let mb = match max_body {
-        Some(v) => v ^ 0x9E37_79B9_7F4A_7C15,
-        None => 0x517C_C1B7_2722_0A95,
-    };
-    splitmix64(acc ^ name_hash ^ ((name_len as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)) ^ mb)
 }
 #[cfg(feature = "alloc")]
 const CONSTRAINT_EMPTY_SLOT: u32 = u32::MAX;
@@ -871,14 +888,6 @@ const NEEDLE_LEN_MASK: u8 = 0x7F;
 const NEEDLE_FLG_ALLOWLIST: u8 = 0x80;
 #[cfg(feature = "alloc")]
 const RULE_INDEX_THRESHOLD: usize = 8;
-#[cfg(feature = "alloc")]
-fn rules_fingerprint(rules: &[FieldRule<'_>], seed: u64) -> u64 {
-    let mut h = splitmix64(seed ^ (rules.len() as u64));
-    for r in rules {
-        h = mix_rule_hash(h, hash_bytes_wy::<false>(r.name, seed), r.name.len(), r.max_body);
-    }
-    h
-}
 
 #[cfg(feature = "alloc")]
 #[derive(Clone, Debug)]
@@ -892,15 +901,11 @@ struct RuleIndex {
 }
 #[cfg(feature = "alloc")]
 impl RuleIndex {
-    fn build(rules: &[FieldRule<'_>], is_static_stored: bool) -> Self {
+    fn build(rules: &[FieldRule<'_>], is_static_stored: bool, fingerprint: u64) -> Self {
         let seed = next_intmap_seed() | 1;
-        let mut fingerprint = if is_static_stored { 0 } else { splitmix64(seed ^ (rules.len() as u64)) };
         let mut slots = OpenAddrSlots::with_capacity_for(rules.len(), 16);
         for (i, r) in rules.iter().enumerate() {
             let h = hash_bytes_wy::<false>(r.name, seed);
-            if !is_static_stored {
-                fingerprint = mix_rule_hash(fingerprint, h, r.name.len(), r.max_body);
-            }
             let Ok(idx) = u32::try_from(i) else { continue };
             if idx == CONSTRAINT_EMPTY_SLOT {
                 continue;
@@ -910,12 +915,8 @@ impl RuleIndex {
         Self { rules_ptr: rules.as_ptr().addr(), rules_len: rules.len(), seed, fingerprint, is_static_stored, slots }
     }
     #[inline(always)]
-    fn matches_ptr_len(&self, rules: &[FieldRule<'_>], is_static_stored: bool) -> bool {
-        self.is_static_stored == is_static_stored && self.rules_ptr == rules.as_ptr().addr() && self.rules_len == rules.len()
-    }
-    #[inline]
-    fn matches_slice(&self, rules: &[FieldRule<'_>]) -> bool {
-        !self.is_static_stored && self.rules_len == rules.len() && self.fingerprint == rules_fingerprint(rules, self.seed)
+    fn matches(&self, rules: &[FieldRule<'_>], is_static_stored: bool, fingerprint: u64) -> bool {
+        self.is_static_stored == is_static_stored && self.rules_len == rules.len() && if is_static_stored { self.rules_ptr == rules.as_ptr().addr() } else { self.fingerprint == fingerprint }
     }
     #[inline]
     fn lookup(&self, rules: &[FieldRule<'_>], name: &[u8]) -> Option<Option<u64>> {
@@ -938,60 +939,48 @@ fn match_escaped_long_slice(rules: &[FieldRule<'_>], raw_name: &[u8], min_len: u
         rules.iter().find(|r| r.name.len() > min_len && r.name.len() <= raw_name.len() && unescaped_name_eq(raw_name, r.name).unwrap_or(false)).map(|r| r.max_body)
     }
 }
-struct StoredSliceRules<'a> {
+struct SliceRuleMatcher<'a, 'b> {
     rules: &'a [FieldRule<'a>],
     allowlist_only: bool,
+    #[cfg(feature = "alloc")]
+    index: Option<&'b RuleIndex>,
+    #[cfg(not(feature = "alloc"))]
+    _marker: core::marker::PhantomData<&'b ()>,
 }
-impl MultipartRuleMatcher for StoredSliceRules<'_> {
+impl<'a, 'b> SliceRuleMatcher<'a, 'b> {
+    #[inline(always)]
+    const fn linear(rules: &'a [FieldRule<'a>], allowlist_only: bool) -> Self {
+        Self {
+            rules,
+            allowlist_only,
+            #[cfg(feature = "alloc")]
+            index: None,
+            #[cfg(not(feature = "alloc"))]
+            _marker: core::marker::PhantomData,
+        }
+    }
+    #[cfg(feature = "alloc")]
+    #[inline(always)]
+    const fn indexed(rules: &'a [FieldRule<'a>], allowlist_only: bool, index: &'b RuleIndex) -> Self {
+        Self { rules, allowlist_only, index: Some(index) }
+    }
+}
+impl MultipartRuleMatcher for SliceRuleMatcher<'_, '_> {
     #[inline(always)]
     fn allowlist_only(&self) -> bool {
         self.allowlist_only
     }
     #[inline]
     fn match_field(&self, name: &[u8]) -> Option<Option<u64>> {
+        #[cfg(feature = "alloc")]
+        if let Some(index) = self.index {
+            return index.lookup(self.rules, name);
+        }
         self.rules.iter().find(|r| r.name == name).map(|r| r.max_body)
     }
     #[inline]
     fn match_escaped_long(&self, raw_name: &[u8], min_len: usize) -> Option<Option<u64>> {
         match_escaped_long_slice(self.rules, raw_name, min_len, |u| self.match_field(u))
-    }
-}
-#[cfg(feature = "alloc")]
-struct IndexedFieldRules<'a, 'b> {
-    rules: &'a [FieldRule<'a>],
-    allowlist_only: bool,
-    index: &'b RuleIndex,
-    stale: Option<&'b core::cell::Cell<bool>>,
-}
-#[cfg(feature = "alloc")]
-impl IndexedFieldRules<'_, '_> {
-    #[inline]
-    fn lookup_verified(&self, name: &[u8]) -> Option<Option<u64>> {
-        if let Some(hit) = self.index.lookup(self.rules, name) {
-            return Some(hit);
-        }
-        if let Some(stale) = self.stale
-            && !self.index.matches_slice(self.rules)
-        {
-            stale.set(true);
-            return self.rules.iter().find(|r| r.name == name).map(|r| r.max_body);
-        }
-        None
-    }
-}
-#[cfg(feature = "alloc")]
-impl MultipartRuleMatcher for IndexedFieldRules<'_, '_> {
-    #[inline(always)]
-    fn allowlist_only(&self) -> bool {
-        self.allowlist_only
-    }
-    #[inline]
-    fn match_field(&self, name: &[u8]) -> Option<Option<u64>> {
-        self.lookup_verified(name)
-    }
-    #[inline]
-    fn match_escaped_long(&self, raw_name: &[u8], min_len: usize) -> Option<Option<u64>> {
-        match_escaped_long_slice(self.rules, raw_name, min_len, |u| self.lookup_verified(u))
     }
 }
 #[cfg(feature = "alloc")]
@@ -1030,7 +1019,7 @@ impl<P: MultipartPolicy> MultipartRuleSession<'_, '_, P> {
         }
         #[cfg(feature = "alloc")]
         if let Some(ref idx) = self.index {
-            let matcher = IndexedFieldRules { rules: self.rules.rules, allowlist_only: self.rules.allowlist_only, index: idx, stale: None };
+            let matcher = SliceRuleMatcher::indexed(self.rules.rules, self.rules.allowlist_only, idx);
             return self.decoder.step_inner(buf, Some(&matcher)).map_err(|e| self.decoder.latch(e));
         }
         self.decoder.step_inner(buf, Some(self.rules)).map_err(|e| self.decoder.latch(e))
@@ -1155,8 +1144,8 @@ impl<P: MultipartPolicy> MultipartDecoder<P> {
         }
     }
     #[inline(always)]
-    const fn stored_slice_rules(&self) -> StoredSliceRules<'static> {
-        StoredSliceRules { rules: self.field_rules, allowlist_only: (self.needle_len & NEEDLE_FLG_ALLOWLIST) != 0 }
+    const fn stored_slice_rules(&self) -> SliceRuleMatcher<'static, 'static> {
+        SliceRuleMatcher::linear(self.field_rules, (self.needle_len & NEEDLE_FLG_ALLOWLIST) != 0)
     }
     #[inline(always)]
     const fn needle_len(&self) -> usize {
@@ -1245,7 +1234,7 @@ impl<P: MultipartPolicy> MultipartDecoder<P> {
             let rules = self.stored_slice_rules();
             #[cfg(feature = "alloc")]
             if rules.rules.len() > RULE_INDEX_THRESHOLD && (self.flags & MP_FLG_SEEN_CD) == 0 && is_content_disposition_line(buf) {
-                return self.step_indexed_rules(buf, rules.rules, rules.allowlist_only, true);
+                return self.step_indexed_rules(buf, rules.rules, rules.allowlist_only, true, 0);
             }
             return self.step_inner(buf, Some(&rules)).map_err(|e| self.latch(e));
         }
@@ -1253,17 +1242,17 @@ impl<P: MultipartPolicy> MultipartDecoder<P> {
     }
     #[cfg(feature = "alloc")]
     #[inline]
-    fn take_or_build_rule_index(&mut self, rules: &[FieldRule<'_>], is_static_stored: bool, by_slice: bool) -> alloc::boxed::Box<RuleIndex> {
+    fn take_or_build_rule_index(&mut self, rules: &[FieldRule<'_>], is_static_stored: bool, fingerprint: u64) -> alloc::boxed::Box<RuleIndex> {
         match self.rule_index.take() {
-            Some(idx) if if by_slice { !idx.is_static_stored && idx.matches_slice(rules) } else { idx.matches_ptr_len(rules, is_static_stored) } => idx,
-            _ => alloc::boxed::Box::new(RuleIndex::build(rules, is_static_stored)),
+            Some(idx) if idx.matches(rules, is_static_stored, fingerprint) => idx,
+            _ => alloc::boxed::Box::new(RuleIndex::build(rules, is_static_stored, fingerprint)),
         }
     }
     #[doc = "Starts a lifetime-bound streaming rule session borrowing `rules` immutably, building or reusing an O(1) index once on entry (under `alloc`)."]
     #[inline]
     pub fn rule_session<'r>(&mut self, rules: &'r MultipartFieldRules<'r>) -> MultipartRuleSession<'_, 'r, P> {
         #[cfg(feature = "alloc")]
-        let index = (!rules.indexed && rules.rules.len() > RULE_INDEX_THRESHOLD).then(|| self.take_or_build_rule_index(rules.rules, false, true));
+        let index = (!rules.indexed && rules.rules.len() > RULE_INDEX_THRESHOLD).then(|| self.take_or_build_rule_index(rules.rules, false, rules.fingerprint()));
         MultipartRuleSession {
             decoder: self,
             rules,
@@ -1278,22 +1267,19 @@ impl<P: MultipartPolicy> MultipartDecoder<P> {
         }
         #[cfg(feature = "alloc")]
         if !rules.indexed && rules.rules.len() > RULE_INDEX_THRESHOLD && (self.flags & MP_FLG_SEEN_CD) == 0 && is_content_disposition_line(buf) {
-            return self.step_indexed_rules(buf, rules.rules, rules.allowlist_only, false);
+            return self.step_indexed_rules(buf, rules.rules, rules.allowlist_only, false, rules.fingerprint());
         }
         self.step_inner(buf, Some(rules)).map_err(|e| self.latch(e))
     }
     #[cfg(feature = "alloc")]
     #[inline]
-    fn step_indexed_rules<'a>(&mut self, buf: &'a [u8], rules: &[FieldRule<'_>], allowlist_only: bool, is_static_stored: bool) -> Result<MS<'a>, ME> {
-        let idx_box = self.take_or_build_rule_index(rules, is_static_stored, false);
-        let stale = core::cell::Cell::new(false);
+    fn step_indexed_rules<'a>(&mut self, buf: &'a [u8], rules: &[FieldRule<'_>], allowlist_only: bool, is_static_stored: bool, fingerprint: u64) -> Result<MS<'a>, ME> {
+        let idx_box = self.take_or_build_rule_index(rules, is_static_stored, fingerprint);
         let res = {
-            let matcher = IndexedFieldRules { rules, allowlist_only, index: &idx_box, stale: (!is_static_stored).then_some(&stale) };
+            let matcher = SliceRuleMatcher::indexed(rules, allowlist_only, &idx_box);
             self.step_inner(buf, Some(&matcher))
         };
-        if !stale.get() {
-            self.rule_index = Some(idx_box);
-        }
+        self.rule_index = Some(idx_box);
         res.map_err(|e| self.latch(e))
     }
     #[cfg(feature = "alloc")]
@@ -2213,7 +2199,9 @@ impl MultipartEncoder<()> {
         Self::from_random_bytes_with_policy(bytes, ())
     }
     #[cfg(feature = "std")]
-    #[doc = "Creates a new multipart encoder with a 60-character lowercase hex boundary derived from `std::collections::hash_map::RandomState` (per-thread OS-seeded 128-bit SipHash entropy). For full 240-bit CSPRNG entropy, use [`Self::from_random_bytes`]."]
+    /// Creates a new multipart encoder with a 60-character lowercase hex boundary derived from
+    /// `std::collections::hash_map::RandomState` (per-thread OS-seeded 128-bit SipHash entropy).
+    /// For full 240-bit CSPRNG entropy, use [`Self::from_random_bytes`].
     #[inline]
     pub fn with_random_boundary() -> Self {
         Self::from_random_bytes(random_boundary_bytes())
@@ -3480,13 +3468,18 @@ where
         };
         Ok(Some(BodyMultipartField { reader: self, meta, finished: false }))
     }
-    #[doc = "Collects all remaining parts from the stream into [`CollectedPart`] entries while enforcing `max_total_bytes` on cumulative collected payload bytes and draining trailing epilogue bytes through the decoder (enforcing `max_epilogue_bytes` like [`collect_multipart_bounded`])."]
+    /// Collects all remaining parts from the stream into [`CollectedPart`] entries while enforcing `max_total_bytes` on
+    /// cumulative collected payload bytes and draining trailing epilogue bytes through the decoder
+    /// (enforcing `max_epilogue_bytes` like [`collect_multipart_bounded`]).
     pub fn collect_all(&mut self, max_total_bytes: usize) -> Result<alloc::vec::Vec<CollectedPart>, BodyMultipartError<B::Error>> {
         mp_collect_all(&mut self.pull, &mut self.decoder, self.constraints.as_ref(), (&mut self.in_part, &mut self.done), max_total_bytes, BUF, BodyMultipartError::Body)
     }
 }
 #[cfg(feature = "alloc")]
-#[doc = "Streaming handle to one multipart part yielded by [`BodyMultipart::next_field`].\n\nProvides zero-copy chunk iteration via [`Self::next_chunk`] as well as bounded collection helpers ([`Self::bytes_bounded`], [`Self::bytes`], [`Self::text_bounded`], [`Self::text`])."]
+/// Streaming handle to one multipart part yielded by [`BodyMultipart::next_field`].
+///
+/// Provides zero-copy chunk iteration via [`Self::next_chunk`] as well as bounded collection helpers
+/// ([`Self::bytes_bounded`], [`Self::bytes`], [`Self::text_bounded`], [`Self::text`]).
 #[derive(Debug)]
 pub struct BodyMultipartField<'a, B: crate::Body, D = MultipartDecoder, const BUF: usize = 8192> {
     reader: &'a mut BodyMultipart<B, D, BUF>,
@@ -3568,13 +3561,18 @@ impl<R: std::io::Read, D: MultipartStreamDecoder, const BUF: usize> MultipartRea
         };
         Ok(Some(MultipartField { reader: self, meta, pending_start: 0, pending_end: 0, finished: false }))
     }
-    #[doc = "Collects all remaining parts from the stream into [`CollectedPart`] entries while enforcing `max_total_bytes` on cumulative collected payload bytes and draining trailing epilogue bytes through the decoder (enforcing `max_epilogue_bytes` like [`collect_multipart_bounded`])."]
+    /// Collects all remaining parts from the stream into [`CollectedPart`] entries while enforcing `max_total_bytes` on
+    /// cumulative collected payload bytes and draining trailing epilogue bytes through the decoder
+    /// (enforcing `max_epilogue_bytes` like [`collect_multipart_bounded`]).
     pub fn collect_all(&mut self, max_total_bytes: usize) -> Result<alloc::vec::Vec<CollectedPart>, MultipartReadError> {
         mp_collect_all(&mut self.io, &mut self.decoder, self.constraints.as_ref(), (&mut self.in_part, &mut self.done), max_total_bytes, 0, MultipartReadError::Io)
     }
 }
 #[cfg(feature = "std")]
-#[doc = "Streaming handle to one multipart part yielded by [`MultipartReader::next_field`].\n\nImplements [`std::io::Read`] and provides zero-copy chunk iteration via [`Self::next_chunk`] as well as bounded collection helpers ([`Self::bytes_bounded`], [`Self::bytes`], [`Self::text`])."]
+/// Streaming handle to one multipart part yielded by [`MultipartReader::next_field`].
+///
+/// Implements [`std::io::Read`] and provides zero-copy chunk iteration via [`Self::next_chunk`] as well as bounded
+/// collection helpers ([`Self::bytes_bounded`], [`Self::bytes`], [`Self::text`]).
 #[derive(Debug)]
 pub struct MultipartField<'a, R, D = MultipartDecoder, const BUF: usize = 4096> {
     reader: &'a mut MultipartReader<R, D, BUF>,
@@ -3679,7 +3677,14 @@ macro_rules! impl_multipart_stream_encoder {
             #[inline(always)]
             fn write_content_type<S: $crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, $crate::multipart::MultipartError> { let $s = self; $target.write_content_type(out) }
             #[inline(always)]
-            fn start_part<'a, S: $crate::ByteSink + ?Sized>(&mut self, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S) -> Result<usize, $crate::multipart::MultipartError> { let $s = self; $target.start_part(headers, out) }
+            fn start_part<'a, S: $crate::ByteSink + ?Sized>(
+                &mut self,
+                headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
+                out: &mut S,
+            ) -> Result<usize, $crate::multipart::MultipartError> {
+                let $s = self;
+                $target.start_part(headers, out)
+            }
             #[inline(always)]
             fn start_form_part<'a, S: $crate::ByteSink + ?Sized>(
                 &mut self,
@@ -3717,7 +3722,17 @@ macro_rules! impl_multipart_stream_encoder {
                 $target.start_form_part_utf8(name, filename_utf8, content_type, extra_headers, out)
             }
             #[inline(always)]
-            fn start_byterange_part<S: $crate::ByteSink + ?Sized>(&mut self, content_type: &[u8], start: u64, end: u64, total: u64, out: &mut S) -> Result<usize, $crate::multipart::MultipartError> { let $s = self; $target.start_byterange_part(content_type, start, end, total, out) }
+            fn start_byterange_part<S: $crate::ByteSink + ?Sized>(
+                &mut self,
+                content_type: &[u8],
+                start: u64,
+                end: u64,
+                total: u64,
+                out: &mut S,
+            ) -> Result<usize, $crate::multipart::MultipartError> {
+                let $s = self;
+                $target.start_byterange_part(content_type, start, end, total, out)
+            }
             #[inline(always)]
             fn write_body<S: $crate::ByteSink + ?Sized>(&mut self, data: &[u8], out: &mut S) -> Result<usize, $crate::multipart::MultipartError> { let $s = self; $target.write_body(data, out) }
             #[inline(always)]
@@ -3778,7 +3793,9 @@ impl<W> MultipartWriter<W, MultipartEncoder> {
 }
 #[cfg(feature = "std")]
 impl<W, E: RandomBoundaryEncoder> MultipartWriter<W, E> {
-    #[doc = "Creates a new streaming multipart writer with a 60-character lowercase hex boundary derived from `std::collections::hash_map::RandomState` (per-thread OS-seeded 128-bit SipHash entropy). For full 240-bit CSPRNG entropy, use [`Self::from_random_bytes`]."]
+    /// Creates a new streaming multipart writer with a 60-character lowercase hex boundary derived from
+    /// `std::collections::hash_map::RandomState` (per-thread OS-seeded 128-bit SipHash entropy).
+    /// For full 240-bit CSPRNG entropy, use [`Self::from_random_bytes`].
     #[inline]
     pub fn with_random_boundary(writer: W) -> Self {
         Self { io: crate::io::BufferedWriterCore::new(writer), encoder: E::with_random_boundary_default(), boundary_state: BOUNDARY_UNCHECKED }

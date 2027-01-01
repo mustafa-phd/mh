@@ -1,9 +1,10 @@
 //! Ultra-fast, full-parity `marbhttp`-backed `httpbin` HTTP/1.x (HTTP/1.0 & HTTP/1.1) server
-//! powered by a non-blocking `epoll` event loop and pooled reusable per-connection buffers.
+//! powered by a non-blocking `epoll` (Linux) / `kqueue` (BSD/macOS) event loop and pooled reusable per-connection buffers.
 
 pub mod assets;
 pub mod handlers;
 pub mod json;
+pub mod kqueue;
 pub mod mt19937;
 pub mod parity;
 
@@ -30,11 +31,11 @@ const BODY_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
 const INITIAL_READ_CAP: usize = 4 * 1024;
 const INITIAL_BODY_CAP: usize = 8 * 1024;
-const BODY_READ_CHUNK: usize = 16 * 1024;
+const BODY_READ_CHUNK: usize = 64 * 1024;
 const MAX_CHUNK_META_BYTES: usize = 256 * 1024;
 const INITIAL_RESP_CAP: usize = 2 * 1024;
 const INITIAL_JSON_CAP: usize = 2 * 1024;
-pub(crate) const MAX_IDLE_BUF_CAP: usize = 16 * 1024;
+pub(crate) const MAX_IDLE_BUF_CAP: usize = 64 * 1024;
 const MAX_POOL_BUFS: usize = 8;
 const MAX_POOLED_BUF_CAP: usize = 1024 * 1024;
 const MAX_POOL_SIZE: usize = 128;
@@ -314,7 +315,8 @@ impl ConnState {
     }
 
     /// Returns oversized per-connection buffers to the per-worker pool when idle
-    /// so many concurrent keep-alive connections maintain low RSS.
+    /// so many concurrent keep-alive connections maintain low RSS without per-request
+    /// small-buffer allocation churn.
     #[inline]
     pub(crate) fn shrink_for_idle(&mut self, filled: usize) {
         if self.body_buf.capacity() > MAX_IDLE_BUF_CAP {
@@ -322,11 +324,11 @@ impl ConnState {
             return_large_buf(old);
         }
         if self.json_buf.capacity() > MAX_IDLE_BUF_CAP {
-            let old = std::mem::replace(&mut self.json_buf, Vec::with_capacity(INITIAL_JSON_CAP));
+            let old = std::mem::take(&mut self.json_buf);
             return_large_buf(old);
         }
         if self.resp_buf.capacity() > MAX_IDLE_BUF_CAP {
-            let old = std::mem::replace(&mut self.resp_buf, Vec::with_capacity(INITIAL_RESP_CAP));
+            let old = std::mem::take(&mut self.resp_buf);
             return_large_buf(old);
         }
         if self.comp_buf.capacity() > MAX_IDLE_BUF_CAP {
@@ -492,33 +494,48 @@ fn parse_worker_count() -> usize {
             return n.clamp(1, 32);
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
     {
         std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 16)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")))]
     {
         1
     }
 }
 
 /// Serves incoming TCP connections on `addr` across `workers` event-loop threads using
-/// `SO_REUSEPORT` on Linux (falling back to a single listener when `workers <= 1` or on non-Linux).
+/// `SO_REUSEPORT` on Linux (`epoll`) and BSD/macOS (`kqueue`), falling back to a single
+/// listener when `workers <= 1` or on other platforms.
 pub fn serve_multi(addr: SocketAddr, workers: usize, stop: Option<Arc<AtomicBool>>) -> std::io::Result<()> {
+    serve_multi_ready(addr, workers, stop, |_| {})
+}
+
+/// Like [`serve_multi`], but invokes `on_ready(bound_addr)` once all per-worker listeners
+/// are bound and listening (supporting ephemeral port `0` with `SO_REUSEPORT` scaling).
+pub fn serve_multi_ready<F: FnOnce(SocketAddr)>(addr: SocketAddr, workers: usize, stop: Option<Arc<AtomicBool>>, on_ready: F) -> std::io::Result<()> {
     let workers = workers.max(1);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
     {
         if workers == 1 {
             let listener = TcpListener::bind(addr)?;
+            let bound_addr = listener.local_addr()?;
+            on_ready(bound_addr);
             return serve_listener(listener, stop);
         }
-        let first = epoll_sys::bind_reuseport_listener(addr)?;
+        #[cfg(target_os = "linux")]
+        let bind_fn = epoll_sys::bind_reuseport_listener;
+        #[cfg(not(target_os = "linux"))]
+        let bind_fn = kqueue::sys::bind_reuseport_listener;
+
+        let first = bind_fn(addr)?;
         let bound_addr = first.local_addr()?;
         let mut listeners = Vec::with_capacity(workers);
         listeners.push(first);
         for _ in 1..workers {
-            listeners.push(epoll_sys::bind_reuseport_listener(bound_addr)?);
+            listeners.push(bind_fn(bound_addr)?);
         }
+        on_ready(bound_addr);
         let mut handles = Vec::with_capacity(workers - 1);
         for listener in listeners.drain(1..) {
             let stop_clone = stop.clone();
@@ -531,23 +548,30 @@ pub fn serve_multi(addr: SocketAddr, workers: usize, stop: Option<Arc<AtomicBool
         }
         res
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")))]
     {
         let _ = workers;
         let listener = TcpListener::bind(addr)?;
+        let bound_addr = listener.local_addr()?;
+        on_ready(bound_addr);
         serve_listener(listener, stop)
     }
 }
 
 /// Serves incoming TCP connections on `listener` using a non-blocking event loop
-/// and pooled reusable connection buffers until `stop` becomes `true` (if provided).
+/// (`epoll` on Linux, `kqueue` on BSD/macOS, `poll` fallback elsewhere) and pooled
+/// reusable connection buffers until `stop` becomes `true` (if provided).
 pub fn serve_listener(listener: TcpListener, stop: Option<Arc<AtomicBool>>) -> std::io::Result<()> {
     listener.set_nonblocking(true)?;
     #[cfg(target_os = "linux")]
     {
         serve_epoll(listener, stop)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
+    {
+        kqueue::sys::serve_kqueue(listener, stop)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")))]
     {
         serve_poll_fallback(listener, stop)
     }
@@ -603,16 +627,16 @@ impl PeerIp {
     }
 }
 
-struct Connection {
-    stream: TcpStream,
+pub(crate) struct Connection {
+    pub(crate) stream: TcpStream,
     peer_ip: PeerIp,
     state: ConnState,
     filled: usize,
     phase: ConnPhase,
     last_activity: Instant,
     phase_started: Instant,
-    #[cfg(target_os = "linux")]
-    interest: u32,
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
+    pub(crate) interest: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -648,18 +672,18 @@ impl Connection {
             phase: ConnPhase::ReadingHead,
             last_activity: now,
             phase_started: now,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
             interest: 0,
         }
     }
 
     #[inline]
-    fn want_read(&self) -> bool {
+    pub(crate) fn want_read(&self) -> bool {
         matches!(self.phase, ConnPhase::ReadingHead | ConnPhase::ReadingFixedBody { .. } | ConnPhase::ReadingBody { .. })
     }
 
     #[inline]
-    fn want_write(&self) -> bool {
+    pub(crate) fn want_write(&self) -> bool {
         match self.phase {
             ConnPhase::SendingContinue { .. } | ConnPhase::Writing { .. } | ConnPhase::ClosingError { .. } => true,
             ConnPhase::Dripping { write_pos, head_flushed, plan, .. } => {
@@ -774,7 +798,7 @@ impl Connection {
             match phase {
                 ConnPhase::ReadingHead => {
                     if self.filled > 0 {
-                        match parse_request_secure(&self.state.read_buf[..self.filled], &mut self.state.req, &SECURE_CFG) {
+                        match parse_request_head_httpbin(&self.state.read_buf[..self.filled], &mut self.state.req) {
                             Ok(SecureStatus::Complete(outcome)) => {
                                 let head_len = outcome.consumed;
                                 if outcome.version == 0 && outcome.is_chunked {
@@ -847,27 +871,20 @@ impl Connection {
                         let chunk_cap = if got == 0 { INITIAL_BODY_CAP } else { BODY_READ_CHUNK };
                         let want = (cl - got).min(chunk_cap);
                         grow_body_buf_incremental(&mut self.state.body_buf, want, cl);
-                        self.state.body_buf.resize(got + want, 0);
-                        match self.stream.read(&mut self.state.body_buf[got..got + want]) {
+                        match read_into_vec_spare(&mut self.stream, &mut self.state.body_buf, want) {
                             Ok(0) => {
-                                self.state.body_buf.truncate(got);
                                 closed = true;
                                 break;
                             }
                             Ok(n) => {
                                 got += n;
-                                self.state.body_buf.truncate(got);
                                 self.last_activity = now;
                             }
                             Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
-                                self.state.body_buf.truncate(got);
                                 self.phase = ConnPhase::ReadingFixedBody { outcome, head_len, cl, got, keep_alive };
                                 return DriveStatus::WaitIo;
                             }
-                            Err(ref e) if e.kind() == ErrorKind::Interrupted => {
-                                self.state.body_buf.truncate(got);
-                                continue;
-                            }
+                            Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
                             Err(_) => return DriveStatus::Close,
                         }
                     }
@@ -1123,7 +1140,8 @@ impl Connection {
                 return;
             }
             if avail > 0 {
-                grow_body_buf_incremental(&mut self.state.body_buf, avail, cl);
+                let pre_target = cl.min(BODY_READ_CHUNK).max(avail);
+                grow_body_buf_incremental(&mut self.state.body_buf, pre_target, cl);
                 self.state.body_buf.extend_from_slice(&self.state.read_buf[head_len..self.filled]);
                 self.filled = head_len;
             }
@@ -1145,6 +1163,117 @@ impl Connection {
         self.phase_started = now;
         self.phase = ConnPhase::ReadingBody { decoder, outcome, head_len, pos: head_len, keep_alive };
     }
+}
+
+/// Reads up to `max_bytes` from `stream` directly into `buf`'s uninitialized spare capacity
+/// without zero-filling or double-copying.
+#[cfg(unix)]
+#[inline]
+fn read_into_vec_spare(stream: &mut TcpStream, buf: &mut Vec<u8>, max_bytes: usize) -> std::io::Result<usize> {
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
+    }
+    let spare = buf.spare_capacity_mut();
+    let count = max_bytes.min(spare.len());
+    if count == 0 {
+        return Ok(0);
+    }
+    // SAFETY: `stream.as_raw_fd()` is a valid open socket fd; `spare.as_mut_ptr()` points to
+    // `count <= spare.len()` writable bytes within `buf`'s allocation; `read(2)` writes at most
+    // `n <= count` initialized bytes into `spare[..n]`.
+    let rc = unsafe { read(stream.as_raw_fd(), spare.as_mut_ptr().cast(), count) };
+    if rc < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        let n = rc as usize;
+        // SAFETY: `read(2)` succeeded and initialized `n <= count <= spare.len()` bytes starting at `buf.len()`.
+        unsafe { buf.set_len(buf.len() + n) };
+        Ok(n)
+    }
+}
+
+#[cfg(not(unix))]
+#[inline]
+fn read_into_vec_spare(stream: &mut TcpStream, buf: &mut Vec<u8>, max_bytes: usize) -> std::io::Result<usize> {
+    let old_len = buf.len();
+    let count = max_bytes.min(buf.capacity().saturating_sub(old_len));
+    if count == 0 {
+        return Ok(0);
+    }
+    buf.resize(old_len + count, 0);
+    match stream.read(&mut buf[old_len..old_len + count]) {
+        Ok(n) => {
+            buf.truncate(old_len + n);
+            Ok(n)
+        }
+        Err(e) => {
+            buf.truncate(old_len);
+            Err(e)
+        }
+    }
+}
+
+/// Parses an HTTP/1.x request head with `parse_request_secure`, falling back ONLY when
+/// `SecureError::MalformedRequestTarget` is caused solely by invalid `%`-escapes inside the
+/// query string after `?` (e.g. `?status=%ZZ` or `?status=500%` required by `test_httpbin.py`).
+/// Sanitization replaces each invalid `%` in the query with a single ASCII `_` byte on a
+/// temporary copy so all `parse_request_secure` security checks still run and all `RequestN`
+/// spans retain exact byte offsets into `raw`.
+#[inline]
+fn parse_request_head_httpbin(raw: &[u8], req: &mut RequestN<64>) -> Result<SecureStatus, SecureError> {
+    match parse_request_secure(raw, req, &SECURE_CFG) {
+        Err(SecureError::MalformedRequestTarget) => parse_request_query_percent_fallback(raw, req),
+        other => other,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn parse_request_query_percent_fallback(raw: &[u8], req: &mut RequestN<64>) -> Result<SecureStatus, SecureError> {
+    let Some(line_end) = raw.windows(2).position(|w| w == b"\r\n") else {
+        return Err(SecureError::MalformedRequestTarget);
+    };
+    let line = &raw[..line_end];
+    let Some(sp1) = line.iter().position(|&b| b == b' ') else {
+        return Err(SecureError::MalformedRequestTarget);
+    };
+    let after_sp1 = &line[sp1 + 1..];
+    let Some(sp2_rel) = after_sp1.iter().position(|&b| b == b' ') else {
+        return Err(SecureError::MalformedRequestTarget);
+    };
+    let target_start = sp1 + 1;
+    let target_end = target_start + sp2_rel;
+    let target = &raw[target_start..target_end];
+    let Some(q_rel) = target.iter().position(|&b| b == b'?') else {
+        return Err(SecureError::MalformedRequestTarget);
+    };
+    let query_start = target_start + q_rel + 1;
+    let query = &raw[query_start..target_end];
+    if !query.contains(&b'%') {
+        return Err(SecureError::MalformedRequestTarget);
+    }
+    let Some(head_rel) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Ok(SecureStatus::Partial);
+    };
+    let head_end = head_rel + 4;
+    let mut sanitized = raw[..head_end].to_vec();
+    let mut changed = false;
+    let mut i = query_start;
+    while i < target_end {
+        if sanitized[i] == b'%' {
+            let valid_hex = i + 2 < target_end && sanitized[i + 1].is_ascii_hexdigit() && sanitized[i + 2].is_ascii_hexdigit();
+            if !valid_hex {
+                sanitized[i] = b'_';
+                changed = true;
+            }
+        }
+        i += 1;
+    }
+    if !changed {
+        return Err(SecureError::MalformedRequestTarget);
+    }
+    parse_request_secure(&sanitized, req, &SECURE_CFG)
 }
 
 /// Incrementally grows `body_buf` to hold `additional` newly-arrived bytes without ever
@@ -1473,16 +1602,16 @@ mod epoll_sys {
     }
 }
 
-trait EventReactor {
+pub(crate) trait EventReactor {
     fn on_add(&mut self, conn: &mut Connection, token: u64) -> bool;
     fn on_update(&mut self, conn: &mut Connection, token: u64) -> bool;
     fn on_remove(&mut self, conn: &Connection);
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")))]
 struct NoopReactor;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")))]
 impl EventReactor for NoopReactor {
     #[inline]
     fn on_add(&mut self, _conn: &mut Connection, _token: u64) -> bool {
@@ -1499,7 +1628,7 @@ impl EventReactor for NoopReactor {
 }
 
 #[derive(Clone, Copy)]
-enum DriveReason {
+pub(crate) enum DriveReason {
     #[cfg(unix)]
     Io { err: bool, hup: bool },
     #[cfg(unix)]
@@ -1508,7 +1637,7 @@ enum DriveReason {
     Poll,
 }
 
-struct EventLoopState {
+pub(crate) struct EventLoopState {
     pool: ConnStatePool,
     conns: ConnSlab<Connection>,
     timer_heap: BinaryHeap<Reverse<(Instant, u64)>>,
@@ -1781,7 +1910,7 @@ fn serve_epoll(listener: TcpListener, stop: Option<Arc<AtomicBool>>) -> std::io:
     }
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))))]
 mod poll_sys {
     use std::io;
     use std::os::fd::RawFd;
@@ -1820,7 +1949,7 @@ mod poll_sys {
     }
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))))]
 fn serve_poll_fallback(listener: TcpListener, stop: Option<Arc<AtomicBool>>) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
 
@@ -1876,7 +2005,7 @@ fn serve_poll_fallback(listener: TcpListener, stop: Option<Arc<AtomicBool>>) -> 
     }
 }
 
-#[cfg(all(not(target_os = "linux"), not(unix)))]
+#[cfg(all(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")), not(unix)))]
 fn serve_poll_fallback(listener: TcpListener, stop: Option<Arc<AtomicBool>>) -> std::io::Result<()> {
     let mut reactor = NoopReactor;
     let mut state = EventLoopState::new();

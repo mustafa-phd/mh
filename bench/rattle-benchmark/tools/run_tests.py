@@ -62,9 +62,13 @@ def main():
         with RUNS.open("a") as f:
             f.write(json.dumps(summary) + "\n")
     print(json.dumps({k: v for k, v in summary.items() if k != "failed"}), "| failed:", len(failed_names))
-    if args.verbose and failed_names:
+    if args.verbose and (failed_names or run == 0 or p.returncode != 0):
         sys.stderr.write(out)
-    sys.exit(0 if not failed_names else 1)
+    if run == 0:
+        sys.stderr.write(f"error: zero tests ran (discovered={ran}, skipped={skipped})\n")
+        sys.exit(1)
+    ok = p.returncode == 0 and failures == 0 and errors == 0 and not failed_names
+    sys.exit(0 if ok else (p.returncode or 1))
 
 
 if __name__ == "__main__":

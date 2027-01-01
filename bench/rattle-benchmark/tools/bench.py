@@ -241,6 +241,30 @@ def memory(proc):
     }
 
 
+def resolve_mh_bin():
+    target_dir = os.environ.get("CARGO_TARGET_DIR", "").strip()
+    base = Path(target_dir) if target_dir else (REPO_ROOT / "target")
+    return base / "release" / "httpbin_mh"
+
+
+def variant_cmd(variant):
+    if variant in ("httpbin_mh", "httpbin_mh-mi"):
+        return [str(resolve_mh_bin())]
+    if variant not in VARIANTS:
+        raise SystemExit(f"error: unknown variant '{variant}' (known: {', '.join(sorted(VARIANTS))})")
+    return list(VARIANTS[variant])
+
+
+def validate_variants(variants):
+    if not variants:
+        raise SystemExit("error: --variants must specify at least one variant")
+    for v in variants:
+        cmd = variant_cmd(v)
+        exe = Path(cmd[0])
+        if not exe.is_file():
+            raise SystemExit(f"error: variant '{v}' binary not found: {exe}")
+
+
 def start(variant):
     # gunicorn reads these from the environment: drop them so only the flags above set the workers
     env = {k: v for k, v in os.environ.items() if k not in ("WEB_CONCURRENCY", "GUNICORN_CMD_ARGS")}
@@ -253,18 +277,22 @@ def start(variant):
         GO.parent if variant.startswith("go") else
         RATTLE.parent if variant.startswith("rattle") else None
     )
-    p = subprocess.Popen(pinned(SERVER_CPUS, VARIANTS[variant]), cwd=cwd, env=env,
+    p = subprocess.Popen(pinned(SERVER_CPUS, variant_cmd(variant)), cwd=cwd, env=env,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    proc = psutil.Process(p.pid)
-    for _ in range(100):
-        try:
-            subprocess.run(["curl", "-sf", "-o", "/dev/null", f"http://127.0.0.1:{PORT}/get"], check=True)
-            break
-        except subprocess.CalledProcessError:
-            time.sleep(0.1)
-    else:
-        raise RuntimeError(f"{variant} did not start")
-    return p, proc
+    try:
+        proc = psutil.Process(p.pid)
+        for _ in range(100):
+            try:
+                subprocess.run(["curl", "-sf", "-o", "/dev/null", f"http://127.0.0.1:{PORT}/get"], check=True)
+                break
+            except subprocess.CalledProcessError:
+                time.sleep(0.1)
+        else:
+            raise RuntimeError(f"{variant} did not start")
+        return p, proc
+    except Exception:
+        stop(p)
+        raise
 
 
 def stop(p):
@@ -299,8 +327,17 @@ def oha(method, path, extra, duration, concurrency=None, rate=None):
     s = r["summary"]
     pct = r.get("latencyPercentiles", {})
     codes = r.get("statusCodeDistribution", {})
+    errors = r.get("errorDistribution", {})
+    requests = sum(int(v) for v in codes.values())
+    success_rate = s.get("successRate", 0.0)
+    non_2xx = {k: v for k, v in codes.items() if not (200 <= int(k) < 300)}
+    if requests == 0 or errors or success_rate < 1.0 or non_2xx:
+        raise RuntimeError(
+            f"oha HTTP failures on {method} {path}: requests={requests}, "
+            f"successRate={success_rate}, non_2xx={non_2xx}, errors={errors}"
+        )
     return {
-        "requests": sum(int(v) for v in codes.values()),
+        "requests": requests,
         "status_codes": codes,
         "rps": round(s["requestsPerSec"], 1),
         "p50_ms": round(pct.get("p50", 0) * 1000, 3),
@@ -308,8 +345,8 @@ def oha(method, path, extra, duration, concurrency=None, rate=None):
         "p99_ms": round(pct.get("p99", 0) * 1000, 3),
         "p999_ms": round(pct.get("p99.9", 0) * 1000, 3),
         "max_ms": round(s.get("slowest", 0) * 1000, 3),
-        "success_rate": s["successRate"],
-        "errors": r.get("errorDistribution", {}),
+        "success_rate": success_rate,
+        "errors": errors,
     }
 
 
@@ -395,6 +432,7 @@ def main():
     args = ap.parse_args()
     if args.dry:
         args.rounds, args.duration, args.rate = 1, 2, 100
+    validate_variants(args.variants)
 
     if "rattle" in args.variants and not args.allow_unproved:
         candidates = proof_marker_paths()

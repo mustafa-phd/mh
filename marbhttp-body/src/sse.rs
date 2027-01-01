@@ -38,7 +38,10 @@ define_config_builders!(#[doc = "Limits for streaming Server-Sent Events (`text/
     max_stream_bytes: u64 = u64::MAX => with_max_stream_bytes : "Maximum cumulative wire bytes across the entire SSE stream (default: unlimited).",
 });
 doc_struct_enum!(#[doc = "One explicit-advance pull step from [`SseDecoder::step`]."] #[must_use] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum SseStep<'a> {
-    Data => "One `data` field line." { data: &'a [u8] => "Field value bytes (at most one leading ASCII space stripped after `:`).", consumed: usize => "Number of input wire bytes to advance before the next `step()` call.", }
+    Data => "One `data` field line." {
+        data: &'a [u8] => "Field value bytes (at most one leading ASCII space stripped after `:`).",
+        consumed: usize => "Number of input wire bytes to advance before the next `step()` call.",
+    }
     EventType => "One `event` field line." { event: &'a [u8] => "Event type value bytes.", consumed: usize => "Number of input wire bytes to advance before the next `step()` call.", }
     Id => "One validated `id` field line (NUL-free)." { id: &'a [u8] => "Event ID value bytes.", consumed: usize => "Number of input wire bytes to advance before the next `step()` call.", }
     Retry => "One valid ASCII decimal `retry` field line." { millis: u64 => "Reconnection time in milliseconds.", consumed: usize => "Number of input wire bytes to advance before the next `step()` call.", }
@@ -857,7 +860,10 @@ impl OwnedSseEvent {
 }
 #[cfg(feature = "alloc")]
 doc_struct_enum!(#[doc = "One pull step from [`SseEventDecoder::step`]."] #[must_use] #[derive(Clone, Debug, PartialEq, Eq, Hash)] pub enum SseEventStep {
-    Event => "A complete WHATWG §9.2 event was dispatched." { event: OwnedSseEvent => "Assembled event with joined data, event type, and persistent `Last-Event-ID`.", consumed: usize => "Number of input wire bytes to advance before the next `step()` call.", }
+    Event => "A complete WHATWG §9.2 event was dispatched." {
+        event: OwnedSseEvent => "Assembled event with joined data, event type, and persistent `Last-Event-ID`.",
+        consumed: usize => "Number of input wire bytes to advance before the next `step()` call.",
+    }
     Incomplete => "Need more input bytes; advance caller buffer by `consumed` first." { consumed: usize => "Number of input wire bytes already consumed before stalling.", }
 });
 #[cfg(feature = "alloc")]
@@ -1014,7 +1020,8 @@ impl<P: SsePolicy> SseEventDecoder<P> {
             }
         }
     }
-    #[doc = "Advances decoding on `buf`, reusing `out`'s existing buffers on dispatch (avoiding allocations for default `message` types and unchanged `Last-Event-ID`). Returns `Ok((true, consumed))` when an event was written into `out`, or `Ok((false, consumed))` when more input is needed."]
+    /// Advances decoding on `buf`, reusing `out`'s existing buffers on dispatch (avoiding allocations for default `message` types and unchanged `Last-Event-ID`).
+    /// Returns `Ok((true, consumed))` when an event was written into `out`, or `Ok((false, consumed))` when more input is needed.
     pub fn step_into(&mut self, buf: &[u8], out: &mut OwnedSseEvent) -> Result<(bool, usize), SE> {
         let (dispatched, consumed) = self.step_until_dispatch(buf)?;
         if !dispatched {

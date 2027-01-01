@@ -270,22 +270,45 @@ int main(int argc, char **argv) {
     size_t chunk_size = 1024;
 
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--corpus-dir") == 0 && i + 1 < argc) {
+        const char *arg = argv[i];
+        const char *eq = strchr(arg, '=');
+        if (strcmp(arg, "--corpus-dir") == 0 && i + 1 < argc) {
             corpus_dir = argv[++i];
-        } else if (strcmp(argv[i], "--iters") == 0 && i + 1 < argc) {
-            long v = strtol(argv[++i], NULL, 10);
-            iters = v > 0 ? (size_t)v : 1u;
-        } else if (strcmp(argv[i], "--chunk-size") == 0 && i + 1 < argc) {
-            long v = strtol(argv[++i], NULL, 10);
-            chunk_size = v > 0 ? (size_t)v : 1024u;
-        } else if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
+        } else if (strncmp(arg, "--corpus-dir=", 13) == 0 && arg[13] != '\0') {
+            corpus_dir = arg + 13;
+        } else if ((strcmp(arg, "--iters") == 0 && i + 1 < argc) || strncmp(arg, "--iters=", 8) == 0) {
+            const char *val = eq ? (arg + 8) : argv[++i];
+            char *endp = NULL;
+            long v = strtol(val, &endp, 10);
+            if (!val[0] || !endp || *endp != '\0' || v <= 0) {
+                fprintf(stderr, "invalid --iters value '%s' (must be >= 1)\n", val);
+                return 2;
+            }
+            iters = (size_t)v;
+        } else if ((strcmp(arg, "--chunk-size") == 0 && i + 1 < argc) || strncmp(arg, "--chunk-size=", 13) == 0) {
+            const char *val = eq ? (arg + 13) : argv[++i];
+            char *endp = NULL;
+            long v = strtol(val, &endp, 10);
+            if (!val[0] || !endp || *endp != '\0' || v <= 0) {
+                fprintf(stderr, "invalid --chunk-size value '%s' (must be >= 1)\n", val);
+                return 2;
+            }
+            chunk_size = (size_t)v;
+        } else if (strcmp(arg, "--mode") == 0 && i + 1 < argc) {
             mode = argv[++i];
-        } else if (strcmp(argv[i], "--sizes") == 0 && i + 1 < argc) {
+        } else if (strncmp(arg, "--mode=", 7) == 0 && arg[7] != '\0') {
+            mode = arg + 7;
+        } else if (strcmp(arg, "--sizes") == 0 && i + 1 < argc) {
             sizes_csv = argv[++i];
-        } else if (strcmp(argv[i], "--version") == 0) {
+        } else if (strncmp(arg, "--sizes=", 8) == 0 && arg[8] != '\0') {
+            sizes_csv = arg + 8;
+        } else if (strcmp(arg, "--version") == 0) {
             uint32_t v = BrotliEncoderVersion();
             printf("libbrotli %u.%u.%u (in-process)\n", v >> 24, (v >> 12) & 0xfffu, v & 0xfffu);
             return 0;
+        } else {
+            fprintf(stderr, "unknown or invalid argument: %s\n", arg);
+            return 2;
         }
     }
 

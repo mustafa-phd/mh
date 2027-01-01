@@ -206,9 +206,10 @@ pub fn trailer_allowlist_known_has(lo: u64, hi: u64, idx: usize) -> bool
 /// XOR-folds a 64-bit hash seed into a 32-bit table seed without truncation bias.
 #[total]
 pub fn trailer_allowlist_fold_seed(seed: u64) -> u32
+    ensures { result ≡ bit_xor (bit_and seed 4294967295) (seed / 4294967296) }
     ensures { seed ≡ 0 → result ≡ 0 }
 {
-    (seed ^ (seed >> 32)) as u32
+    ((seed & 0xFFFF_FFFF) ^ (seed >> 32)) as u32
 }
 
 /// Models `marbhttp-header-secure/src/validate.rs::FusedScan` max-header-bytes budget step:

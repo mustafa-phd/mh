@@ -10,6 +10,7 @@ from Rattle.simd_header_contracts.crate.needs use
     find_colon_or_eol-returns-clause-stop_or_end-goal
 from Rattle.simd_header_contracts.specs use find_colon_or_eol_go, is_colon_or_eol_spec
 from RattleGenerated.Prelude use List, Some, drop, false, length, true, ℕ, ◌<◌, ◌≡◌, ◌≤◌
+from native.Bits use bit_laws, digit_laws
 from native.List use elements, get_elem?, lengths
 
 pub find_colon_step_stop :
@@ -37,7 +38,7 @@ pub find_colon_done :
 find_colon_done xs i hge = grind (lengths, hge)
 
 pub ruleset default_tactic = (
-    auto, with_elements, with_lists, with_powers, elements, lengths, at_bound, drop_next, has_some,
+    auto, with_elements, with_lists, with_powers, bit_laws, digit_laws, elements, lengths, at_bound, drop_next, has_some,
     find_colon_step_stop, find_colon_step_cont, find_colon_done
 )
 

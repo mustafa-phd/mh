@@ -247,6 +247,7 @@ pub fn skip_multipart_transport_padding(buf: &[u8], start: usize) -> Option<usiz
 #[total]
 pub fn classify_multipart_delimiter_tail(buf: &[u8], after_boundary: usize) -> u8
     requires { after_boundary ≤ length buf.now }
+    ensures { after_boundary ≡ length buf.now → result ≡ 0 }
     ensures { result ≤ 2 }
 {
     let n = buf.len();
@@ -883,11 +884,13 @@ pub fn multipart_header_bytes_budget_step(
 /// matching `marbhttp-body/src/multipart.rs::inline_rule_slot_and_tag`.
 #[total]
 pub fn multipart_field_rule_slot_and_tag(h: u32) -> (usize, u8)
+    ensures { result.0 ≡ bit_and h 31 }
     ensures { result.0 < 32 }
     ensures { (16 ≤ result.1) × (result.1 ≤ 240) }
+    ensures { result.1 % 16 ≡ 0 }
 {
     let slot = (h as usize) & 31;
-    let raw_tag = ((h >> 24) as u8) & 15;
+    let raw_tag = ((h >> 24) & 15) as u8;
     let tag = if raw_tag == 0 { 1 } else { raw_tag };
     (slot, tag << 4)
 }
@@ -966,21 +969,6 @@ pub fn multipart_effective_max_boundary_len(configured_max: usize) -> usize
         configured_max
     } else {
         70
-    }
-}
-
-/// Models `marbhttp-body/src/multipart.rs::MAX_DELIM_LEN` RFC 2046 delimiter buffer bound:
-/// `\r\n--` (4 bytes) + `boundary_len` (`<= 70`) fits within `74` bytes.
-#[total]
-pub fn multipart_delim_buf_len(boundary_len: usize) -> Option<usize>
-    ensures { boundary_len ≡ 0 → result ≡ None }
-    ensures { 70 < boundary_len → result ≡ None }
-    ensures { 1 ≤ boundary_len → boundary_len ≤ 70 → result ≡ Some (boundary_len + 4) }
-{
-    if boundary_len == 0 || boundary_len > 70 {
-        None
-    } else {
-        Some(boundary_len + 4)
     }
 }
 
@@ -1299,6 +1287,194 @@ pub fn content_disposition_param_scan_loop(buf: &[u8], start: usize) -> Option<u
         None
     }
 }
+
+/// Stateful RFC 2046 §5.1.1 boundary token validator & quoting classifier modeling
+/// `marbhttp-body/src/multipart.rs::boundary_needs_quotes`.
+/// Validates length `1..=70`, bcharsnospace/space alphabet, and non-space final byte, returning
+/// `Some(needs_quotes)` where `needs_quotes` is true iff any byte is not an HTTP token character.
+#[total]
+pub fn multipart_boundary_token_validate_slice(boundary: &[u8]) -> Option<bool>
+    ensures { length boundary.now ≡ 0 → result ≡ None }
+    ensures { 70 < length boundary.now → result ≡ None }
+{
+    let n = boundary.len();
+    if n == 0 || n > 70 {
+        return None;
+    }
+    if boundary[n - 1] == b' ' {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut needs_quotes = false;
+    while i < n {
+        let b = boundary[i];
+        let alnum = (b >= b'0' && b <= b'9')
+            || (b >= b'A' && b <= b'Z')
+            || (b >= b'a' && b <= b'z');
+        let bchar_extra = b == b'\''
+            || b == b'('
+            || b == b')'
+            || b == b'+'
+            || b == b'_'
+            || b == b','
+            || b == b'-'
+            || b == b'.'
+            || b == b'/'
+            || b == b':'
+            || b == b'='
+            || b == b'?'
+            || b == b' ';
+        if !alnum && !bchar_extra {
+            return None;
+        }
+        let is_token = alnum || b == b'\'' || b == b'+' || b == b'-' || b == b'.' || b == b'_';
+        if !is_token {
+            needs_quotes = true;
+        }
+        i += 1;
+    }
+    Some(needs_quotes)
+}
+
+/// Stateful per-part MIME header block scanner modeling
+/// `marbhttp-body/src/multipart.rs::MultipartDecoder`.
+/// Walks part header lines starting at `start` up to `\r\n`, validating RFC 9110 tchar header names
+/// and no-CTL values, enforcing `count <= max_headers`, returning `Some((header_count, body_start))`.
+#[total]
+pub fn multipart_part_headers_scan_slice(
+    buf: &[u8],
+    start: usize,
+    max_headers: usize,
+) -> Option<(usize, usize)>
+    requires { start ≤ length buf.now }
+    ensures { (cnt : ℕ) → (end : ℕ) → result ≡ Some (cnt, end) → (cnt ≤ max_headers) × (start < end) × (end ≤ length buf.now) }
+{
+    let n = buf.len();
+    let mut pos = start;
+    let mut count: usize = 0;
+    while pos + 1 < n {
+        if buf[pos] == b'\r' && buf[pos + 1] == b'\n' {
+            return Some((count, pos + 2));
+        }
+        if count >= max_headers {
+            return None;
+        }
+        let name_start = pos;
+        while pos < n && buf[pos] != b':' {
+            let b = buf[pos];
+            let ok = (b >= b'a' && b <= b'z')
+                || (b >= b'A' && b <= b'Z')
+                || (b >= b'0' && b <= b'9')
+                || b == b'-'
+                || b == b'_'
+                || b == b'.';
+            if !ok {
+                return None;
+            }
+            pos += 1;
+        }
+        if pos == name_start || pos >= n || buf[pos] != b':' {
+            return None;
+        }
+        pos += 1;
+        while pos < n && buf[pos] != b'\r' {
+            let b = buf[pos];
+            if b == 0 || b == b'\n' || (b < 0x20 && b != b'\t') || b == 0x7F {
+                return None;
+            }
+            pos += 1;
+        }
+        if pos + 1 >= n || buf[pos] != b'\r' || buf[pos + 1] != b'\n' {
+            return None;
+        }
+        pos += 2;
+        count += 1;
+    }
+    None
+}
+
+/// Stateful per-field & total-body multipart budget verifier modeling
+/// `marbhttp-body/src/multipart.rs::MultipartConstraints`.
+/// Checks each part's `part_sizes[i] <= field_caps[i]` (when `field_caps[i] > 0`) and
+/// `part_allowed[i] == 1` under allowlist mode, while bounding cumulative body bytes by
+/// `max_total_bytes`.
+#[total]
+pub fn multipart_field_rules_budget_loop(
+    part_sizes: &[u64],
+    field_caps: &[u64],
+    part_allowed: &[u8],
+    allowlist_only: bool,
+    max_total_bytes: u64,
+) -> Option<u64>
+    requires { length part_sizes.now ≡ length field_caps.now }
+    requires { length part_sizes.now ≡ length part_allowed.now }
+    ensures { (tot : ℕ) → result ≡ Some tot → tot ≤ max_total_bytes }
+{
+    let n = part_sizes.len();
+    if n != field_caps.len() || n != part_allowed.len() {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut total: u64 = 0;
+    while i < n {
+        if allowlist_only && part_allowed[i] == 0 {
+            return None;
+        }
+        let sz = part_sizes[i];
+        let cap = field_caps[i];
+        if cap > 0 && sz > cap {
+            return None;
+        }
+        if sz > max_total_bytes - total {
+            return None;
+        }
+        total += sz;
+        i += 1;
+    }
+    Some(total)
+}
+
+/// Stateful RFC 9110 §5.6.4 quoted-string unescape length scanner modeling
+/// `marbhttp-header-secure/src/content_disposition.rs::ContentDisposition`.
+/// Scans a quoted string beginning with `"` at `start`, handling `\` backslash escapes and
+/// rejecting unescaped CTLs or unterminated quotes, returning `Some((unescaped_len, next_pos))`.
+#[total]
+pub fn multipart_quoted_string_unescape_len(buf: &[u8], start: usize) -> Option<(usize, usize)>
+    requires { start ≤ length buf.now }
+    ensures { (ulen : ℕ) → (end : ℕ) → result ≡ Some (ulen, end) → (start + 2 ≤ end) × (end ≤ length buf.now) × (ulen ≤ end - start - 2) }
+{
+    let n = buf.len();
+    if start >= n || buf[start] != b'"' {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut ulen: usize = 0;
+    while i < n {
+        let b = buf[i];
+        if b == b'"' {
+            return Some((ulen, i + 1));
+        }
+        if b == b'\\' {
+            if i + 1 >= n {
+                return None;
+            }
+            let esc = buf[i + 1];
+            if esc < 0x20 && esc != b'\t' {
+                return None;
+            }
+            i += 2;
+            ulen += 1;
+        } else {
+            if (b < 0x20 && b != b'\t') || b == 0x7F {
+                return None;
+            }
+            i += 1;
+            ulen += 1;
+        }
+    }
+    None
+}
+
 
 
 

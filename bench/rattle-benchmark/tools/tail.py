@@ -25,7 +25,7 @@ from pathlib import Path
 
 import psutil
 
-from bench import LINUX, LOAD_CPUS, SERVER_CPUS, footprint_mb, pinned
+from bench import LINUX, LOAD_CPUS, SERVER_CPUS, footprint_mb, pinned, resolve_mh_bin, resolve_variant_env
 
 ROOT = Path(__file__).resolve().parent.parent
 REPO_ROOT = ROOT.parent.parent
@@ -44,7 +44,23 @@ BINS = {
     "rattle-src-rustc": (ROOT / "httpbin-rattle-rustc/httpbin-rattle-rustc", ROOT / "httpbin-rattle-rustc"),
     "rattle-src-rustc-mi": (ROOT / "httpbin-rattle-rustc/httpbin-rattle-rustc", ROOT / "httpbin-rattle-rustc"),
 }
-from bench import resolve_variant_env
+
+
+def resolve_bin(variant):
+    if variant in ("httpbin_mh", "httpbin_mh-mi"):
+        return resolve_mh_bin(), REPO_ROOT
+    if variant not in BINS:
+        raise SystemExit(f"error: unknown variant '{variant}' (known: {', '.join(sorted(BINS))})")
+    return BINS[variant]
+
+
+def validate_variants(variants):
+    if not variants:
+        raise SystemExit("error: --variants must specify at least one variant")
+    for v in variants:
+        binary, _ = resolve_bin(v)
+        if not Path(binary).is_file():
+            raise SystemExit(f"error: variant '{v}' binary not found: {binary}")
 
 GCTRACE_RE = re.compile(r"gc (\d+) @[\d.]+s \d+%: ([\d.]+)\+([\d.]+)\+([\d.]+) ms clock")
 
@@ -69,15 +85,24 @@ def oha(path_body, duration, rate):
     r = json.loads(done.stdout)
     s, pct = r["summary"], r.get("latencyPercentiles", {})
     codes = r.get("statusCodeDistribution", {})
+    errors = r.get("errorDistribution", {})
+    requests = sum(int(v) for v in codes.values())
+    success_rate = s.get("successRate", 1.0)
+    non_2xx = {k: v for k, v in codes.items() if not (200 <= int(k) < 300)}
+    if requests == 0 or errors or success_rate < 1.0 or non_2xx:
+        raise RuntimeError(
+            f"oha HTTP failures on POST /post: requests={requests}, "
+            f"successRate={success_rate}, non_2xx={non_2xx}, errors={errors}"
+        )
     ms = lambda k: round(pct.get(k, 0) * 1000, 3)
-    return {"requests": sum(int(v) for v in codes.values()), "status_codes": codes,
+    return {"requests": requests, "status_codes": codes,
             "rps": round(s["requestsPerSec"], 1), "p50_ms": ms("p50"), "p90_ms": ms("p90"),
             "p95_ms": ms("p95"), "p99_ms": ms("p99"), "p999_ms": ms("p99.9"), "p9999_ms": ms("p99.99"),
-            "max_ms": round(s.get("slowest", 0) * 1000, 3), "errors": r.get("errorDistribution", {})}
+            "max_ms": round(s.get("slowest", 0) * 1000, 3), "errors": errors}
 
 
 def run(variant, path_body, duration, rate):
-    binary, cwd = BINS[variant]
+    binary, cwd = resolve_bin(variant)
     env = dict(os.environ, BIND=f"127.0.0.1:{PORT}", **resolve_variant_env(variant))
     trace = None
     if variant.startswith("go"):
@@ -145,6 +170,7 @@ def main():
     ap.add_argument("--variants", nargs="*", default=["httpbin_mh"])
     ap.add_argument("--out", default=str(OUT))
     args = ap.parse_args()
+    validate_variants(args.variants)
     payload = ROOT / "results" / f"tail-body-{args.size_kb}k.json"
     payload.parent.mkdir(parents=True, exist_ok=True)
     payload.write_text(body(args.size_kb))

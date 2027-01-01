@@ -1,11 +1,10 @@
-mod timing;
 fn main() { runner::run(&timing::init_ext_bench("faf-bench")); }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse4.2"))]
 #[path = "."]
 mod runner {
-    use crate::timing::{self, ExtPayload};
     use std::hint::black_box;
+    use timing::ExtPayload;
     mod faf_parser;
     #[inline]
     fn parse_once(buf: &[u8], len: usize) -> (isize, usize, usize) {
@@ -24,6 +23,6 @@ mod runner {
 
 #[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.2")))]
 mod runner {
-    use crate::timing::{self, ExtPayload};
+    use timing::ExtPayload;
     pub fn run(payloads: &[ExtPayload]) { payloads.iter().filter(|p| p.kind == "head").for_each(|p| timing::print_tsv_skipped("head", &p.name, "faf", p.wire_bytes, "requires_x86_64_sse42")); }
 }

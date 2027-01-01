@@ -56,7 +56,11 @@ pub fn decode_wt_protocol(header_value: &[u8]) -> Result<Vec<u8>, H3Error> {
     wt::decode_wt_protocol(header_value).map_err(map_wt_err)
 }
 
-#[doc = "Selects the first client-offered subprotocol in `offered_header` (`WT-Available-Protocols`) that appears in `supported`, preserving client preference order.\n\nValidates all members in `offered_header`, ignores unknown SFV item parameters, and returns `Ok(None)` when no offered subprotocol matches `supported`."]
+/// Selects the first client-offered subprotocol in `offered_header` (`WT-Available-Protocols`) that appears in
+/// `supported`, preserving client preference order.
+///
+/// Validates all members in `offered_header`, ignores unknown SFV item parameters, and returns `Ok(None)` when no
+/// offered subprotocol matches `supported`.
 #[inline]
 pub fn negotiate_wt_protocol<'a>(offered_header: &[u8], supported: &[&'a [u8]]) -> Result<Option<&'a [u8]>, H3Error> {
     wt::negotiate_wt_protocol(offered_header, supported).map_err(map_wt_err)
@@ -94,7 +98,12 @@ pub(crate) fn validate_wt_origin_header(head: &H3RequestHead, scratch: &QpackScr
     res.map_err(map_wt_err)
 }
 
-#[doc = "Server-side WebTransport over HTTP/3 Extended CONNECT request validator.\n\nValidates `:method = CONNECT`, `:protocol = webtransport`, non-empty `:scheme`, valid non-empty `:authority`, and non-empty `:path`, enforces `origin_policy` against the `Origin` header (rejecting duplicate `Origin` headers with [`H3Error::InvalidHeaderValue`] and disallowed origins with [`H3Error::RequestRejected`]), and negotiates an optional subprotocol from `WT-Available-Protocols` via [`negotiate_wt_protocol`]."]
+/// Server-side WebTransport over HTTP/3 Extended CONNECT request validator.
+///
+/// Validates `:method = CONNECT`, `:protocol = webtransport`, non-empty `:scheme`, valid non-empty `:authority`, and
+/// non-empty `:path`, enforces `origin_policy` against the `Origin` header (rejecting duplicate `Origin` headers with
+/// [`H3Error::InvalidHeaderValue`] and disallowed origins with [`H3Error::RequestRejected`]), and negotiates an
+/// optional subprotocol from `WT-Available-Protocols` via [`negotiate_wt_protocol`].
 pub fn parse_webtransport_request<'a, 'b>(head: &H3RequestHead, scratch: &'a QpackScratch, origin_policy: OriginPolicy<'_>, supported_protocols: &[&'b [u8]]) -> Result<WebTransportRequest<'a, 'b>, H3Error> {
     bail_if!(head.method(scratch) != b"CONNECT" || head.protocol(scratch) != Some(PROTOCOL_WEBTRANSPORT), H3Error::InvalidPseudoHeader);
     let scheme = head.scheme(scratch).filter(|s| *s == b"https").ok_or(H3Error::InvalidPseudoHeader)?;

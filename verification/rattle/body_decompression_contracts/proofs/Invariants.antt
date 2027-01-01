@@ -2,11 +2,19 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.body_decompression_contracts.crate.given use
+    bounded_decoder_progress_stream_loop-given,
+    content_encoding_chain_validate_loop-given,
+    crc32_chunked_fold_length_loop-given,
     decompression_guard_chunk_stream_ok-given,
     deflate_inflate_token_stream_bounds-given,
-    validate_decompressed_chunk_stream-given
+    lz77_window_copy_overlap_bounds-given,
+    validate_decompressed_chunk_stream-given,
+    adler32_chunked_block_fold_loop-given,
+    content_encoding_allowed_mask_filter_loop-given,
+    decompression_bomb_ratio_stream_guard-given,
+    streaming_window_slide_history_loop-given
 from Rattle.body_decompression_contracts.specs use sum_chunks_bounded, sum_chunks_go
-from RattleGenerated.Prelude use drop, length, ◌-◌, ◌≡◌, ◌≤◌
+from RattleGenerated.Prelude use drop, length, ◌*◌, ◌+◌, ◌-◌, ◌≡◌, ◌<◌, ◌≤◌
 
 abbrev pub validate_decompressed_chunk_stream {𝓁} : validate_decompressed_chunk_stream-given {𝓁, _}
 validate_decompressed_chunk_stream = record {
@@ -37,4 +45,86 @@ decompression_guard_chunk_stream_ok = record {
     × (now.i ≤ now.n)
     × (now.total_out ≤ now.max_out);
   loop-i-measure = λ now. length now.in_chunks - now.i;
+}
+
+abbrev pub content_encoding_chain_validate_loop {𝓁} : content_encoding_chain_validate_loop-given {𝓁, _}
+content_encoding_chain_validate_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.header.now)
+    × (now.i ≤ now.n)
+    × (now.layers ≤ now.max_layers);
+  loop-i-measure = λ now. length now.header - now.i;
+}
+
+abbrev pub bounded_decoder_progress_stream_loop {𝓁} : bounded_decoder_progress_stream_loop-given {𝓁, _}
+bounded_decoder_progress_stream_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.in_avail.now)
+    × (now.n ≡ length now.consumed.now)
+    × (now.n ≡ length now.out_cap.now)
+    × (now.n ≡ length now.produced.now)
+    × (now.i ≤ now.n)
+    × (now.total_out ≤ now.max_out);
+  loop-i-measure = λ now. length now.in_avail - now.i;
+}
+
+abbrev pub lz77_window_copy_overlap_bounds {𝓁} : lz77_window_copy_overlap_bounds-given {𝓁, _}
+lz77_window_copy_overlap_bounds = record {
+  loop-i = λ now.
+    (now.n ≡ length now.lit_runs.now)
+    × (now.n ≡ length now.match_lens.now)
+    × (now.n ≡ length now.match_dists.now)
+    × (now.i ≤ now.n)
+    × (now.produced ≤ now.max_out);
+  loop-i-measure = λ now. length now.lit_runs - now.i;
+}
+
+abbrev pub crc32_chunked_fold_length_loop {𝓁} : crc32_chunked_fold_length_loop-given {𝓁, _}
+crc32_chunked_fold_length_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.blocks64 * 64 ≡ now.pos);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+
+
+abbrev pub decompression_bomb_ratio_stream_guard {𝓁} : decompression_bomb_ratio_stream_guard-given {𝓁, _}
+decompression_bomb_ratio_stream_guard = record {
+  loop-i = λ now.
+    (now.n ≡ length now.in_steps.now)
+    × (now.n ≡ length now.out_steps.now)
+    × (now.i ≤ now.n)
+    × (now.total_out ≤ now.max_out);
+  loop-i-measure = λ now. length now.in_steps - now.i;
+}
+
+abbrev pub content_encoding_allowed_mask_filter_loop {𝓁} : content_encoding_allowed_mask_filter_loop-given {𝓁, _}
+content_encoding_allowed_mask_filter_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.enc_ids.now)
+    × (now.i ≤ now.n)
+    × (now.seen ≤ 31);
+  loop-i-measure = λ now. length now.enc_ids - now.i;
+}
+
+abbrev pub streaming_window_slide_history_loop {𝓁} : streaming_window_slide_history_loop-given {𝓁, _}
+streaming_window_slide_history_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.chunk_lens.now)
+    × (now.i ≤ now.n)
+    × (now.fill ≤ now.win_size)
+    × (now.slides ≤ now.i);
+  loop-i-measure = λ now. length now.chunk_lens - now.i;
+}
+
+abbrev pub adler32_chunked_block_fold_loop {𝓁} : adler32_chunked_block_fold_loop-given {𝓁, _}
+adler32_chunked_block_fold_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.data.now)
+    × (now.i ≤ now.n)
+    × (now.s1 < 65521)
+    × (now.s2 < 65521);
+  loop-i-measure = λ now. length now.data - now.i;
 }

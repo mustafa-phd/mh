@@ -11,9 +11,10 @@ from Rattle.cookie_binary_http_arena_contracts.specs use
     all_cookie_av_bytes,
     all_zero_bytes,
     is_cookie_av_byte
-from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists, with_powers
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next, has_some
 from RattleGenerated.Prelude use List, Some, drop, false, length, true, ℕ, ◌<◌, ◌≡◌, ◌≢◌
+from native.Bits use bit_laws, digit_laws
 from native.List use elements, get_elem?, lengths
 
 pub all_zero_step_ok :
@@ -48,7 +49,7 @@ pub cookie_av_step_bad :
 cookie_av_step_bad xs i b hlt hget hbad = grind (drop_next xs i b hget, hbad)
 
 pub ruleset default_tactic = (
-    auto, with_elements, with_lists, elements, lengths, at_bound, drop_next, has_some,
+    auto, with_elements, with_lists, with_powers, bit_laws, digit_laws, elements, lengths, at_bound, drop_next, has_some,
     all_zero_step_ok, all_zero_step_bad, cookie_av_step_ok, cookie_av_step_bad
 )
 

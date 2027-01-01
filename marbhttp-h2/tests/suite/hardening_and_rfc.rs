@@ -34,7 +34,7 @@ fn queued_goaway_enforces_admission_and_draining_before_flush() {
 
 #[test]
 fn fatal_goaway_after_no_error_at_same_last_stream_id_and_fifo_priority() {
-    let mut s = H2Connection::new(H2Config::new().with_max_outbound_control_frames(1));
+    let mut s = super::common::srv_cfg(super::common::h2_cfg().with_max_outbound_control_frames(1));
     s.feed_frame(&req_f(1, b"GET", b"/a", true)).unwrap();
 
     // Emit NO_ERROR GOAWAY(1) first.
@@ -58,8 +58,8 @@ fn fatal_goaway_after_no_error_at_same_last_stream_id_and_fifo_priority() {
 #[test]
 fn cookie_recombination_enforces_max_headers_validates_values_and_preserves_gt64_never_indexed() {
     // 1. max_headers must be enforced BEFORE cookie recombination collapses N crumbs into 1 header.
-    let cfg = H2Config::new().with_header_security(SecureConfig::new().with_max_headers(6));
-    let mut s = H2Connection::new(cfg);
+    let cfg = super::common::h2_cfg().with_header_security(SecureConfig::new().with_max_headers(6));
+    let mut s = super::common::srv_cfg(cfg);
     let mut hdrs: Vec<(&[u8], &[u8])> = vec![(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/"), (b"cookie", b"a=1"), (b"cookie", b"b=2"), (b"cookie", b"c=3")];
     let blk = enc_headers(&hdrs, 0);
     assert_eq!(s.feed_frame(&hdr_f(1, true, true, &blk)), Err(H2Error::HeaderSecurity(SecureError::TooLarge)));
@@ -114,7 +114,7 @@ fn cookie_recombination_enforces_max_headers_validates_values_and_preserves_gt64
 #[test]
 fn streaming_continuation_compressed_wire_budget_and_split_large_literal() {
     // Uncompressed header list <= max_header_list_size (1024), split across tiny 16-byte CONTINUATION chunks.
-    let mut s = H2Connection::new(H2Config::new().with_max_header_list_size(1024).with_max_continuation_frames(64));
+    let mut s = super::common::srv_cfg(super::common::h2_cfg().with_max_header_list_size(1024).with_max_continuation_frames(64));
     let long_val = vec![b'a'; 400];
     let mut enc = HpackEncoder::new(0);
     enc.set_use_huffman(false);
@@ -142,15 +142,15 @@ fn streaming_continuation_compressed_wire_budget_and_split_large_literal() {
 fn h2c_connection_close_method_max_value_and_client_101_validation_and_pooling() {
     let cfg = SecureConfig::new();
     let mut settings_buf = Vec::new();
-    encode_config_http2_settings(&H2Config::new(), &mut settings_buf).unwrap();
+    encode_config_http2_settings(&super::common::h2_cfg(), &mut settings_buf).unwrap();
     let settings = core::str::from_utf8(&settings_buf).unwrap();
 
     // 1. Reject Connection: close in h2c upgrade request.
     let req_close = format!("GET / HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade, HTTP2-Settings, close\r\nUpgrade: h2c\r\nHTTP2-Settings: {settings}\r\n\r\n");
-    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), req_close.as_bytes()).unwrap_err(), H2Error::InvalidH2cUpgrade);
+    assert_eq!(H2Connection::from_h2c_upgrade(super::common::h2_cfg(), req_close.as_bytes()).unwrap_err(), H2Error::InvalidH2cUpgrade);
 
     // 2. Enforce cfg.max_value on GET/POST methods in precheck_h2c_upgrade.
-    let tiny_cfg = H2Config::new().with_header_security(SecureConfig::new().with_max_value(2));
+    let tiny_cfg = super::common::h2_cfg().with_header_security(SecureConfig::new().with_max_value(2));
     let req_get = format!("GET / HTTP/1.1\r\nHost: ex\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: {settings}\r\n\r\n");
     assert_eq!(H2Connection::from_h2c_upgrade(tiny_cfg, req_get.as_bytes()).unwrap_err(), H2Error::HeaderSecurity(SecureError::TooLarge));
 
@@ -167,13 +167,13 @@ fn h2c_connection_close_method_max_value_and_client_101_validation_and_pooling()
     // 4. Pooled client h2c upgrade reuse via from_client_h2c_upgrade_into & from_client_h2c_upgrade_response_into.
     let mut pooled = cli();
     let mut out = Vec::new();
-    let written = pooled.from_client_h2c_upgrade_into(H2Config::new(), RequestMethod::Other, &mut out).unwrap();
+    let written = pooled.from_client_h2c_upgrade_into(super::common::h2_cfg(), RequestMethod::Other, &mut out).unwrap();
     assert_eq!(written, out.len());
     assert!(out.starts_with(CLIENT_PREFACE));
     assert_eq!(pooled.active_stream_count(), 1);
 
     out.clear();
-    let (used, written2) = pooled.from_client_h2c_upgrade_response_into(H2Config::new(), RequestMethod::Head, ok_101, &mut out).unwrap();
+    let (used, written2) = pooled.from_client_h2c_upgrade_response_into(super::common::h2_cfg(), RequestMethod::Head, ok_101, &mut out).unwrap();
     assert_eq!((used, written2), (consumed, out.len()));
     assert_eq!(pooled.active_stream_count(), 1);
 }
@@ -240,8 +240,8 @@ fn rfc9218_response_priority_merge_request_priority_and_push_priority_update() {
     assert_eq!(s.next_writable_stream(), Some(s1));
 
     // 2. Client sends RFC 9218 push priority update (frame 0x11) for a server-pushed stream.
-    let mut push_srv = H2Connection::new(H2Config::new().with_enable_push(true));
-    let mut push_cli = H2Connection::new_client(H2Config::new().with_enable_push(true));
+    let mut push_srv = super::common::srv_cfg(super::common::h2_cfg().with_enable_push(true));
+    let mut push_cli = super::common::cli_cfg(super::common::h2_cfg().with_enable_push(true));
     let mut wire = Vec::new();
     push_cli.send_local_settings(&mut wire).unwrap();
     push_srv.feed_frame(&wire).unwrap();
@@ -357,8 +357,8 @@ fn cached_outbound_enc_sec_slot_preserves_merged_rfc9218_priority() {
     }
 
     // 7. PushPromise records outbound `priority` header on the promised stream.
-    let mut push_srv = H2Connection::new(H2Config::new().with_enable_push(true));
-    let mut push_cli = H2Connection::new_client(H2Config::new().with_enable_push(true));
+    let mut push_srv = super::common::srv_cfg(super::common::h2_cfg().with_enable_push(true));
+    let mut push_cli = super::common::cli_cfg(super::common::h2_cfg().with_enable_push(true));
     let mut wire = Vec::new();
     push_cli.send_local_settings(&mut wire).unwrap();
     push_srv.feed_frame(&wire).unwrap();
@@ -372,7 +372,7 @@ fn cached_outbound_enc_sec_slot_preserves_merged_rfc9218_priority() {
 
 #[test]
 fn rtt_gated_bdp_ewma_srtt_backoff_and_congestion_gating() {
-    let mut s = H2Connection::new(H2Config::new().with_bdp_max_window_size(1_048_576));
+    let mut s = super::common::srv_cfg(super::common::h2_cfg().with_bdp_max_window_size(1_048_576));
     s.record_activity(10_000);
     s.feed_frame(&req_f(1, b"GET", b"/bdp", false)).unwrap();
 
@@ -421,7 +421,7 @@ fn rtt_gated_bdp_ewma_srtt_backoff_and_congestion_gating() {
     assert_eq!(s.smoothed_rtt_us(), Some(11_000));
 
     // Explicit congestion test: high peak BW followed by severe RTT spike suppresses growth.
-    let mut s2 = H2Connection::new(H2Config::new());
+    let mut s2 = super::common::srv();
     let mut w = Vec::new();
     s2.feed_frame(&req_f(1, b"GET", b"/cong", false)).unwrap();
     s2.set_stream_recv_window_size(1, 262_144, &mut w).unwrap();
@@ -463,4 +463,138 @@ fn settings_iws_rise_unblocks_only_newly_writable_streams() {
         c.send_data(sid, b"x", true, &mut wire).unwrap();
     }
     assert!(seen.contains(&s1) && seen.contains(&s3));
+}
+
+#[test]
+fn rfc8470_h2_early_data_policy_evaluation_matrix() {
+    let parse_req = |headers: &[(&[u8], &[u8])]| -> (H2RequestHead, HeaderBlockScratch) {
+        let mut s = srv();
+        let blk = enc_headers(headers, 0);
+        let (H2Event::RequestHeaders { head, .. }, _) = s.feed_frame(&hdr_f(1, true, true, &blk)).unwrap() else {
+            panic!("expected RequestHeaders");
+        };
+        let mut sc = HeaderBlockScratch::new();
+        let mut dec = HpackDecoder::new(DEFAULT_HEADER_TABLE_SIZE);
+        dec.decode_into(&blk, &mut sc, 16384).unwrap();
+        (head, sc)
+    };
+
+    // Re-exported RFC 8470 primitives.
+    assert_eq!(TOO_EARLY_STATUS, 425);
+    assert_eq!(EARLY_DATA_HEADER_NAME, b"early-data");
+    assert_eq!(TOO_EARLY_H2_H3_HEADERS, [(b":status".as_slice(), b"425".as_slice()), (b"content-length".as_slice(), b"0".as_slice())]);
+    assert!(is_safe_method(b"GET") && is_safe_method(b"HEAD") && is_safe_method(b"OPTIONS") && is_safe_method(b"TRACE"));
+    assert!(!is_safe_method(b"PUT") && !is_safe_method(b"POST"));
+    assert!(is_idempotent_method(b"PUT") && is_idempotent_method(b"DELETE") && !is_idempotent_method(b"POST") && !is_idempotent_method(b"PATCH"));
+    assert!(can_retry_after_425(true) && !can_retry_after_425(false));
+    assert_eq!(EarlyData::parse(b" 1 ").unwrap().as_bytes(), b"1");
+    assert_eq!(EarlyData::parse(b""), Err(EarlyDataError::Empty));
+    assert_eq!(EarlyData::parse(b"0"), Err(EarlyDataError::InvalidValue));
+    assert!(has_early_data_header([(b"Early-Data".as_slice(), b"1".as_slice())]));
+    assert!(!has_early_data_header([(b"Early-Data".as_slice(), b"0".as_slice())]));
+
+    // 1. Non-early-data POST with query string and credentials is always allowed.
+    let (head, sc) = parse_req(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/submit?x=1"), (b"authorization", b"Bearer tok"), (b"cookie", b"sid=abc")]);
+    let d = evaluate_h2_early_data(&head, &sc, false, &EarlyDataPolicy::reject_all());
+    assert_eq!(d, EarlyDataDecision::Allow);
+    assert!(d.is_allowed() && !d.is_rejected() && d.status_code().is_none() && !d.should_add_early_data_header());
+
+    // 2. Non-"1" Early-Data header values are ignored per RFC 8470 §5.1.
+    for raw in [b"0".as_slice(), b"2", b"1, 1"] {
+        let (h, s) = parse_req(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/"), (b"early-data", raw)]);
+        assert_eq!(evaluate_h2_early_data(&h, &s, false, &EarlyDataPolicy::new()), EarlyDataDecision::Allow);
+    }
+
+    // 3. Transport 0-RTT without Early-Data header requires forwarding Early-Data: 1 on safe methods.
+    let (get_h, get_s) = parse_req(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/static/app.js")]);
+    let fwd = evaluate_h2_early_data(&get_h, &get_s, true, &EarlyDataPolicy::new());
+    assert_eq!(fwd, EarlyDataDecision::AllowAndForwardHeader);
+    assert!(fwd.is_allowed() && fwd.should_add_early_data_header() && fwd.status_code().is_none());
+
+    // 4. Both transport 0-RTT and Early-Data: 1 present -> Allow without duplicating header.
+    let (get_ed_h, get_ed_s) = parse_req(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/static/app.js"), (b"early-data", b"1")]);
+    assert_eq!(evaluate_h2_early_data(&get_ed_h, &get_ed_s, true, &EarlyDataPolicy::new()), EarlyDataDecision::Allow);
+
+    // 5. Default policy rejects unsafe methods (POST, PUT, DELETE, PATCH) with UnsafeMethod -> 425.
+    for m in [b"POST".as_slice(), b"PUT", b"DELETE", b"PATCH"] {
+        let (h, s) = parse_req(&[(b":method", m), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/res"), (b"early-data", b"1")]);
+        let dec = evaluate_h2_early_data(&h, &s, false, &EarlyDataPolicy::new());
+        assert_eq!(dec, EarlyDataDecision::RejectTooEarly(TooEarlyReason::UnsafeMethod));
+        assert!(dec.is_rejected() && !dec.is_allowed() && dec.status_code() == Some(TOO_EARLY_STATUS));
+    }
+
+    // 6. Policy allowing idempotent methods permits PUT/DELETE but rejects POST/PATCH with NonIdempotentMethod.
+    let idem_policy = EarlyDataPolicy::new().with_allow_idempotent_methods(true);
+    for m in [b"PUT".as_slice(), b"DELETE"] {
+        let (h, s) = parse_req(&[(b":method", m), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/res"), (b"early-data", b"1")]);
+        assert_eq!(evaluate_h2_early_data(&h, &s, false, &idem_policy), EarlyDataDecision::Allow);
+    }
+    for m in [b"POST".as_slice(), b"PATCH"] {
+        let (h, s) = parse_req(&[(b":method", m), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/res"), (b"early-data", b"1")]);
+        assert_eq!(evaluate_h2_early_data(&h, &s, false, &idem_policy), EarlyDataDecision::RejectTooEarly(TooEarlyReason::NonIdempotentMethod));
+    }
+
+    // 7. Strict policy rejects query strings and all 3 credential headers (authorization, proxy-authorization, cookie).
+    assert_eq!(evaluate_h2_early_data(&get_ed_h, &get_ed_s, false, &EarlyDataPolicy::strict()), EarlyDataDecision::Allow);
+    let (q_h, q_s) = parse_req(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/search?q=1"), (b"early-data", b"1")]);
+    assert_eq!(evaluate_h2_early_data(&q_h, &q_s, false, &EarlyDataPolicy::strict()), EarlyDataDecision::RejectTooEarly(TooEarlyReason::QueryStringDisallowed));
+    for (cname, cval) in [(b"authorization".as_slice(), b"Bearer x".as_slice()), (b"proxy-authorization", b"Basic y"), (b"cookie", b"sid=1")] {
+        let (c_h, c_s) = parse_req(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/me"), (b"early-data", b"1"), (cname, cval)]);
+        assert_eq!(evaluate_h2_early_data(&c_h, &c_s, false, &EarlyDataPolicy::strict()), EarlyDataDecision::RejectTooEarly(TooEarlyReason::AuthenticatedDisallowed));
+    }
+
+    // 8. reject_all rejects even unauthenticated safe GET.
+    assert_eq!(evaluate_h2_early_data(&get_ed_h, &get_ed_s, false, &EarlyDataPolicy::reject_all()), EarlyDataDecision::RejectTooEarly(TooEarlyReason::PolicyRejectAll));
+}
+
+#[test]
+fn rfc8470_h2_send_too_early_425_wire_roundtrip_and_retry() {
+    let (mut c, mut s) = (cli(), srv());
+    let mut wire = Vec::new();
+
+    // 1. Client sends POST with Early-Data: 1 on stream 1 (with body pending: end_stream = false).
+    let s1 = c.send_request(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"api.example"), (b":path", b"/orders"), (b"early-data", b"1")], false, &mut wire).unwrap();
+    let (H2Event::RequestHeaders { stream_id, head, end_stream }, _) = s.feed_frame(&wire).unwrap() else {
+        panic!("expected RequestHeaders");
+    };
+    assert_eq!((stream_id, end_stream), (s1, false));
+    assert_eq!(evaluate_h2_early_data(&head, s.header_scratch(), true, &EarlyDataPolicy::new()), EarlyDataDecision::RejectTooEarly(TooEarlyReason::UnsafeMethod));
+
+    // 2. Role & buffer error checks on send_too_early.
+    let mut small = [0u8; 4];
+    let mut tiny_sink = SliceSink::new(&mut small);
+    assert_eq!(c.send_too_early(s1, &mut Vec::new()), Err(H2Error::ProtocolError));
+    assert_eq!(s.send_too_early(99, &mut Vec::new()), Err(H2Error::ProtocolError));
+    assert_eq!(s.send_too_early(s1, &mut tiny_sink), Err(H2Error::BufferTooSmall));
+
+    // 3. Server sends 425 Too Early on stream 1; client decodes status 425 + content-length: 0 + END_STREAM.
+    let mut resp_wire = Vec::new();
+    let written = s.send_too_early(s1, &mut resp_wire).unwrap();
+    assert_eq!(written, resp_wire.len());
+    assert_eq!(s.stream_state(s1), StreamState::HalfClosedLocal);
+
+    let (H2Event::Response { stream_id: rsid, head: rhead, end_stream: rend }, _) = c.feed_frame(&resp_wire).unwrap() else {
+        panic!("expected 425 Response");
+    };
+    assert_eq!((rsid, rhead.status, rend), (s1, TOO_EARLY_STATUS, true));
+    assert_eq!(c.header_scratch().iter().find(|&(k, _)| k == b"content-length").map(|(_, v)| v), Some(b"0".as_slice()));
+
+    // 4. Client retries POST on stream 3 after 1-RTT handshake (no Early-Data header) -> allowed -> 200 OK.
+    assert!(can_retry_after_425(true));
+    let mut retry_wire = Vec::new();
+    let s3 = c.send_request(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"api.example"), (b":path", b"/orders")], true, &mut retry_wire).unwrap();
+    let (H2Event::RequestHeaders { stream_id: r3_id, head: r3_head, .. }, _) = s.feed_frame(&retry_wire).unwrap() else {
+        panic!("expected retried RequestHeaders");
+    };
+    assert_eq!(r3_id, s3);
+    assert_eq!(evaluate_h2_early_data(&r3_head, s.header_scratch(), false, &EarlyDataPolicy::new()), EarlyDataDecision::Allow);
+    let mut ok_wire = Vec::new();
+    s.send_response(s3, &[(b":status", b"200")], true, &mut ok_wire).unwrap();
+    let (H2Event::Response { stream_id: ok_sid, head: ok_head, end_stream: ok_end }, _) = c.feed_frame(&ok_wire).unwrap() else {
+        panic!("expected 200 Response");
+    };
+    assert_eq!((ok_sid, ok_head.status, ok_end), (s3, 200, true));
+
+    // Sending 425 on an already-closed stream fails with StreamClosed.
+    assert_eq!(s.send_too_early(s3, &mut Vec::new()), Err(H2Error::StreamClosed));
 }

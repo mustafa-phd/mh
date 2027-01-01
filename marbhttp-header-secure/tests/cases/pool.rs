@@ -1,10 +1,11 @@
 extern crate alloc;
 
+use crate::common::enc_with;
 use alloc::{format, vec::Vec};
 use marbhttp_header_secure::{
     origin::{encode_payload_into, OriginPayloadError},
     AcquireOutcome, AltSvcCache, AltSvcCacheConfig, AltSvcPoolDecision, ConnectionPool, DialFinishOutcome, DialOutcome, MuxAcquireOutcome, MuxConnState, MuxReleaseOutcome, OriginKey, OriginKeyRef, PoolConfig, PoolError,
-    PoolKey, PoolKeyRef, ReuseOrder, SliceSink,
+    PoolKey, PoolKeyRef, ReuseOrder,
 };
 
 fn append_origin_entry(frame: &mut Vec<u8>, origin: &[u8]) {
@@ -317,10 +318,8 @@ fn altsvc_selection_backoff_and_origin_frame_coalescing() {
 
     // Register the H2 connection and advertise `https://b.example.com` via RFC 8336 ORIGIN frame
     let h2_id = pool.register_mux_conn(&h2_target, "h2-alt", 10, 1, 1005).unwrap();
-    let mut frame_buf = [0u8; 128];
-    let mut sink = SliceSink::new(&mut frame_buf);
-    let flen = encode_payload_into(&[b"https://b.example.com", b"not-a-valid-origin"], &mut sink).unwrap();
-    assert_eq!(pool.register_coalesced_origin_frame(h2_id, &frame_buf[..flen]), Ok(1));
+    let frame = enc_with(128, |s| encode_payload_into(&[b"https://b.example.com", b"not-a-valid-origin"], s));
+    assert_eq!(pool.register_coalesced_origin_frame(h2_id, &frame), Ok(1));
 
     // 4) Request for origin_b in SAME TLS context coalesces onto h2_id!
     let base_b_same_tls = PoolKey::from_origin(origin_b.clone()).with_tls_context_id(7);
@@ -494,10 +493,8 @@ fn altsvc_upgrade_from_active_h2_and_rfc8336_origin_suppression() {
     pool.discard_mux_dial(&h2_a);
 
     // 4. Explicit ORIGIN frame listing only origin_b: origin_a remains suppressed, origin_b coalesces!
-    let mut buf = [0u8; 64];
-    let mut sink = SliceSink::new(&mut buf);
-    let n = encode_payload_into(&[b"https://b.example.com"], &mut sink).unwrap();
-    assert_eq!(pool.register_coalesced_origin_frame(h2_id, &buf[..n]), Ok(1));
+    let frame = enc_with(64, |s| encode_payload_into(&[b"https://b.example.com"], s));
+    assert_eq!(pool.register_coalesced_origin_frame(h2_id, &frame), Ok(1));
     assert!(!pool.is_mux_authoritative_for(h2_id, &origin_a));
     assert!(pool.is_mux_authoritative_for(h2_id, &origin_b));
 
@@ -515,10 +512,8 @@ fn origin_frame_rejects_http_origins_and_cleartext_conns() {
     let http_id = pool.register_mux_conn(&http_a, "h2c-clear", 100, 1, 100).unwrap();
 
     // 1. Mixed ORIGIN frame on HTTPS conn: http:// and ftp:// origins are ignored, https:// is accepted.
-    let mut buf = [0u8; 256];
-    let mut sink = SliceSink::new(&mut buf);
-    let n = encode_payload_into(&[b"http://b.example.com", b"http://c.example.com:8080", b"ftp://d.example.com:21", b"https://b.example.com", b"HTTPS://C.EXAMPLE.COM:8443"], &mut sink).unwrap();
-    assert_eq!(pool.register_coalesced_origin_frame(https_id, &buf[..n]), Ok(2));
+    let frame = enc_with(256, |s| encode_payload_into(&[b"http://b.example.com", b"http://c.example.com:8080", b"ftp://d.example.com:21", b"https://b.example.com", b"HTTPS://C.EXAMPLE.COM:8443"], s));
+    assert_eq!(pool.register_coalesced_origin_frame(https_id, &frame), Ok(2));
     assert_eq!(pool.is_mux_origin_set_initialized(https_id), Some(true));
     assert_eq!(pool.mux_stats().coalesced_origins, 2);
 
@@ -534,10 +529,8 @@ fn origin_frame_rejects_http_origins_and_cleartext_conns() {
     assert!(pool.is_mux_authoritative_for(https_id, &OriginKey::new(b"https", b"d.example.com", 443)));
 
     // 2. Cleartext HTTP multiplexed connection MUST NEVER participate in ORIGIN coalescing.
-    let mut buf2 = [0u8; 128];
-    let mut sink2 = SliceSink::new(&mut buf2);
-    let n2 = encode_payload_into(&[b"https://victim.example.com", b"http://victim.example.com"], &mut sink2).unwrap();
-    assert_eq!(pool.register_coalesced_origin_frame(http_id, &buf2[..n2]), Ok(0));
+    let frame2 = enc_with(128, |s| encode_payload_into(&[b"https://victim.example.com", b"http://victim.example.com"], s));
+    assert_eq!(pool.register_coalesced_origin_frame(http_id, &frame2), Ok(0));
     assert_eq!(pool.is_mux_origin_set_initialized(http_id), Some(false));
     assert!(!pool.register_coalesced_origins(http_id, &[OriginKey::new(b"https", b"victim.example.com", 443)]));
     assert_eq!(pool.find_coalesced_mux(&PoolKey::new(b"https", b"victim.example.com", 443)), None);
@@ -555,10 +548,8 @@ fn find_coalesced_mux_prevents_cross_scheme_coalescing() {
     let https_a = PoolKey::new(b"https", b"a.example.com", 443).with_alpn(b"h2");
     let https_id = pool.register_mux_conn(&https_a, "h2-tls", 100, 1, 100).unwrap();
 
-    let mut buf = [0u8; 64];
-    let mut sink = SliceSink::new(&mut buf);
-    let n = encode_payload_into(&[b"https://b.example.com:443"], &mut sink).unwrap();
-    assert_eq!(pool.register_coalesced_origin_frame(https_id, &buf[..n]), Ok(1));
+    let frame = enc_with(64, |s| encode_payload_into(&[b"https://b.example.com:443"], s));
+    assert_eq!(pool.register_coalesced_origin_frame(https_id, &frame), Ok(1));
 
     // HTTPS request for b.example.com:443 coalesces onto https_id.
     let https_b = PoolKey::new(b"https", b"b.example.com", 443).with_alpn(b"h2");
@@ -583,10 +574,8 @@ fn origin_frame_rejects_unknown_id_before_parsing_or_allocating() {
     // Unknown id must short-circuit with Ok(0) BEFORE parsing payload (even truncated payloads) or allocating.
     assert_eq!(pool.register_coalesced_origin_frame(id, &[0xFF, 0xFF, b'x']), Ok(0));
 
-    let mut buf = [0u8; 64];
-    let mut sink = SliceSink::new(&mut buf);
-    let n = encode_payload_into(&[b"https://b.example.com"], &mut sink).unwrap();
-    assert_eq!(pool.register_coalesced_origin_frame(id, &buf[..n]), Ok(0));
+    let frame = enc_with(64, |s| encode_payload_into(&[b"https://b.example.com"], s));
+    assert_eq!(pool.register_coalesced_origin_frame(id, &frame), Ok(0));
     assert_eq!(pool.mux_stats().coalesced_origins, 0);
 }
 
@@ -722,4 +711,38 @@ fn origin_coalescing_global_cap_cleanup_and_zero_cap() {
     assert_eq!(zero_pool.register_coalesced_origin_frame(zid, &one), Ok(0));
     assert_eq!(zero_pool.is_mux_origin_set_initialized(zid), Some(true));
     assert_eq!(zero_pool.mux_stats().coalesced_origins, 0);
+}
+
+#[test]
+fn pool_ref_keys_counts_clear_mux_mut_and_evict_idle_mux() {
+    let origin = OriginKey::new(b"https", b"api.example", 443);
+    let key = PoolKey::new(b"https", b"api.example", 443).with_alpn(b"h2");
+    let key_ref = key.as_ref_key();
+    assert_eq!(key_ref.to_owned_key(), key);
+    let from_orig = PoolKeyRef::from_origin_ref(origin.as_ref_key());
+    assert_eq!(from_orig.to_owned_key(), PoolKey::from_origin(origin));
+
+    let mut pool: ConnectionPool<u32> = ConnectionPool::new(PoolConfig::new());
+    assert_eq!(pool.begin_dial_ref(key_ref), Ok(DialOutcome::StartDial));
+    assert_eq!(pool.cancel_dial(&key), 0);
+
+    // Populate active then idle H1 connection, check key_counts/key_counts_ref, and clear_key
+    assert_eq!(pool.acquire_key(&key, 10), Ok(AcquireOutcome::NeedNew));
+    assert_eq!(pool.key_counts(&key), (0, 1));
+    assert_eq!(pool.key_counts_ref(key_ref), (0, 1));
+    assert_eq!(pool.release_key(&key, 77, 11), None);
+    assert_eq!(pool.key_counts(&key), (1, 0));
+    assert_eq!(pool.key_counts_ref(key_ref), (1, 0));
+    assert_eq!(pool.clear_key(&key), vec![77]);
+    assert_eq!(pool.key_counts(&key), (0, 0));
+
+    // Register two idle mux connections, mutate via mux_conn_mut, check as_u64, and evict_oldest_idle_mux
+    let id1 = pool.register_mux_conn(&key, 100, 10, 0, 1).unwrap();
+    let id2 = pool.register_mux_conn(&key, 200, 10, 0, 2).unwrap();
+    assert_ne!(id1.as_u64(), id2.as_u64());
+    *pool.mux_conn_mut(id1).unwrap() = 101;
+    assert_eq!(pool.evict_oldest_idle_mux(), Some(101));
+    assert_eq!(pool.mux_conn_mut(id1), None);
+    assert_eq!(pool.evict_oldest_idle_mux(), Some(200));
+    assert_eq!(pool.evict_oldest_idle_mux(), None);
 }

@@ -66,8 +66,14 @@ define_config_builders!(#[doc = "Limits and validation flags for streaming `appl
     require_utf8: bool = false => with_require_utf8 : "Require decoded field names and values to be valid UTF-8 (default: `false`).",
 });
 doc_struct_enum!(#[doc = "One explicit-advance pull step from [`FormDecoder::step`] or [`FormDecoder::finish`]."] #[must_use] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum FormStep<'a> {
-    Name => "Decoded slice of the current field's name." { data: &'a [u8] => "Decoded name bytes (zero-copy for unescaped runs).", consumed: usize => "Number of input wire bytes to advance before the next `step()` call.", }
-    Value => "Decoded slice of the current field's value." { data: &'a [u8] => "Decoded value bytes (zero-copy for unescaped runs).", consumed: usize => "Number of input wire bytes to advance before the next `step()` call.", }
+    Name => "Decoded slice of the current field's name." {
+        data: &'a [u8] => "Decoded name bytes (zero-copy for unescaped runs).",
+        consumed: usize => "Number of input wire bytes to advance before the next `step()` call.",
+    }
+    Value => "Decoded slice of the current field's value." {
+        data: &'a [u8] => "Decoded value bytes (zero-copy for unescaped runs).",
+        consumed: usize => "Number of input wire bytes to advance before the next `step()` call.",
+    }
     FieldEnd => "End of the current field (`&` separator or EOF)." { consumed: usize => "Number of input wire bytes to advance before the next `step()` call.", }
     End => "End of the form stream after [`FormDecoder::finish`]." { consumed: usize => "Number of input wire bytes consumed (always `0`).", }
     Incomplete => "Need more input bytes; advance caller buffer by `consumed` first." { consumed: usize => "Number of input wire bytes already consumed before stalling.", }

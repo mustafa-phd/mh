@@ -2060,16 +2060,6 @@ pub fn http_sig_derived_allows_req(derived_tag: u8) -> bool
     derived_tag >= 1 && derived_tag <= 8
 }
 
-/// Validates RFC 8941 §3.3.1 Structured Fields integer magnitude (`|val| <= 999_999_999_999_999`),
-/// matching `marbhttp-header-secure/src/priority.rs::MAX_INT`.
-#[total]
-pub fn sfv_int_magnitude_valid(abs_val: u64) -> bool
-    ensures { abs_val ≤ 999999999999999 → result ≡ true }
-    ensures { 999999999999999 < abs_val → result ≡ false }
-{
-    abs_val <= 999_999_999_999_999
-}
-
 /// Validates RFC 9218 §4 HTTP Priority `urgency` parameter (`0..=7`),
 /// matching `marbhttp-header-secure/src/priority.rs::Item`.
 #[total]
@@ -2490,6 +2480,134 @@ pub fn http_sig_base_encode_len_loop(
     }
     Some(total + params_len)
 }
+
+/// Stateful RFC 9421 §4.1 `Signature-Input` inner-list component & parameter scanner modeling
+/// `marbhttp-header-secure/src/http_sig.rs::parse_signature_input`.
+/// Parses `<label>=("comp1" "comp2");param1=v1;param2="v2"`, validating quoted component
+/// identifiers and `;`-delimited parameters, returning `Some((component_count, param_count))`.
+#[total]
+pub fn http_sig_input_components_scan_loop(
+    buf: &[u8],
+    max_components: usize,
+) -> Option<(usize, usize)>
+    ensures { length buf.now < 4 → result ≡ None }
+    ensures { (cc : ℕ) → (pc : ℕ) → result ≡ Some (cc, pc) → (cc ≤ max_components) × (cc + pc ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n < 4 {
+        return None;
+    }
+    let mut i: usize = 0;
+    while i < n && buf[i] != b'=' {
+        let b = buf[i];
+        let ok = (b >= b'a' && b <= b'z')
+            || (b >= b'0' && b <= b'9')
+            || b == b'_'
+            || b == b'-'
+            || b == b'.'
+            || b == b'*';
+        if !ok {
+            return None;
+        }
+        i += 1;
+    }
+    if i == 0 || i + 1 >= n || buf[i] != b'=' || buf[i + 1] != b'(' {
+        return None;
+    }
+    i += 2;
+    let mut comps: usize = 0;
+    while i < n && buf[i] != b')' {
+        while i < n && buf[i] == b' ' {
+            i += 1;
+        }
+        if i >= n || buf[i] == b')' {
+            break;
+        }
+        if buf[i] != b'"' || comps >= max_components {
+            return None;
+        }
+        i += 1;
+        let cstart = i;
+        while i < n && buf[i] != b'"' {
+            if buf[i] < 0x20 || buf[i] >= 0x7F {
+                return None;
+            }
+            i += 1;
+        }
+        if i == cstart || i >= n || buf[i] != b'"' {
+            return None;
+        }
+        i += 1;
+        comps += 1;
+        if i < n && buf[i] != b' ' && buf[i] != b')' {
+            return None;
+        }
+    }
+    if i >= n || buf[i] != b')' {
+        return None;
+    }
+    i += 1;
+    let mut params: usize = 0;
+    while i < n {
+        if buf[i] != b';' {
+            return None;
+        }
+        i += 1;
+        let kstart = i;
+        while i < n && buf[i] != b'=' && buf[i] != b';' {
+            let b = buf[i];
+            let ok = (b >= b'a' && b <= b'z')
+                || (b >= b'0' && b <= b'9')
+                || b == b'_'
+                || b == b'-'
+                || b == b'.'
+                || b == b'*';
+            if !ok {
+                return None;
+            }
+            i += 1;
+        }
+        if i == kstart {
+            return None;
+        }
+        if i < n && buf[i] == b'=' {
+            i += 1;
+            if i >= n {
+                return None;
+            }
+            if buf[i] == b'"' {
+                i += 1;
+                while i < n && buf[i] != b'"' {
+                    if buf[i] == b'\\' {
+                        if i + 1 >= n {
+                            return None;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if buf[i] < 0x20 || buf[i] >= 0x7F {
+                        return None;
+                    }
+                    i += 1;
+                }
+                if i >= n || buf[i] != b'"' {
+                    return None;
+                }
+                i += 1;
+            } else {
+                while i < n && buf[i] != b';' {
+                    if buf[i] <= 0x20 || buf[i] >= 0x7F {
+                        return None;
+                    }
+                    i += 1;
+                }
+            }
+        }
+        params += 1;
+    }
+    Some((comps, params))
+}
+
 
 
 

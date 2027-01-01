@@ -5,18 +5,15 @@ use marbhttp_header::{
     uri::{self, HostKind, TargetForm},
 };
 
-use crate::tiers;
-use tiers::with_all_tiers;
+use crate::tiers::{assert_range_simd_vs_scalar, assert_req_simd_vs_scalar, assert_resp_simd_vs_scalar, assert_uri_simd_vs_scalar, with_all_tiers, with_all_tiers_vs_scalar};
 
 fn assert_uri_parity(raw: &[u8]) {
     let span = Span { off: 0, len: raw.len() as u32 };
     for allow_browser in [false, true] {
-        let expected = marbhttp_header_secure::uri::parse_target_with_browser(raw, span, allow_browser);
-        let got = with_all_tiers("uri_parity", || uri::parse_target_with_browser(raw, span, allow_browser));
-        assert_eq!(got, expected, "parse_target_with_browser(allow_browser={allow_browser}) mismatch for {:?}", String::from_utf8_lossy(raw));
+        let got = assert_uri_simd_vs_scalar("uri_parity", raw, span, allow_browser);
         if !allow_browser {
-            let got_bytes = with_all_tiers("uri_bytes_parity", || uri::parse_target_bytes(raw));
-            assert_eq!(got_bytes, expected, "parse_target_bytes mismatch for {:?}", String::from_utf8_lossy(raw));
+            let got_bytes = with_all_tiers_vs_scalar("uri_bytes_parity", || uri::parse_target_bytes(raw), || marbhttp_header_secure::uri::parse_target_bytes(raw));
+            assert_eq!(got_bytes, got, "parse_target_bytes mismatch for {:?}", String::from_utf8_lossy(raw));
         }
     }
 }
@@ -170,11 +167,8 @@ fn uri_short_and_long_host_absolute_and_ports() {
 }
 
 fn assert_range_parity(input: &[u8]) {
-    let into_res = with_all_tiers("range_into", || {
-        let mut local = [ByteRangeSpec::From(0); 64];
-        range::parse_byte_ranges_into(input, &mut local).map(|n| local[..n].to_vec())
-    });
-    let iter_res: Result<Vec<ByteRangeSpec>, RangeError> = with_all_tiers("range_iter", || range::parse_range_header(input).and_then(|it| it.collect()));
+    let into_res = assert_range_simd_vs_scalar("range_into", input, 64);
+    let iter_res: Result<Vec<ByteRangeSpec>, RangeError> = range::parse_range_header(input).and_then(|it| it.collect());
     assert_eq!(into_res, iter_res, "parse_byte_ranges_into vs parse_range_header mismatch for {:?}", String::from_utf8_lossy(input));
 
     // Also verify small output capacity produces TooManyRanges consistently when valid.
@@ -182,10 +176,7 @@ fn assert_range_parity(input: &[u8]) {
         && specs.len() > 1
     {
         let cap = specs.len() - 1;
-        let err = with_all_tiers("range_too_many", || {
-            let mut local = [ByteRangeSpec::From(0); 64];
-            range::parse_byte_ranges_into(input, &mut local[..cap])
-        });
+        let err = assert_range_simd_vs_scalar("range_too_many", input, cap);
         assert_eq!(err, Err(RangeError::TooManyRanges), "expected TooManyRanges for {:?}", String::from_utf8_lossy(input));
     }
 }
@@ -305,6 +296,7 @@ fn header_block_bailout_resumption_preserves_headers_and_index() {
     ];
 
     for raw in &requests {
+        let _ = assert_req_simd_vs_scalar::<32>("header_block_bailout_scalar", raw);
         let mut req_ref = RequestN::<32>::default();
         let ref_end = span::parse_request(raw, &mut req_ref).expect("reference parse_request should succeed");
         let (head, lazy_end) = lazy::parse_head(raw).expect("lazy::parse_head should succeed");
@@ -398,7 +390,7 @@ fn uri_abs_http_31_to_42_trailing_dot_and_edge_endings_no_oob() {
 }
 
 #[test]
-fn wave111_header_names_16_to_32_boundaries_and_bailouts() {
+fn header_names_16_to_32_boundaries_and_bailouts() {
     use crate::tiers::with_all_tiers;
     use marbhttp_header::span::{self, Error as SpanError, ParseError, Request, SecureError, SecureStatus};
 
@@ -409,6 +401,9 @@ fn wave111_header_names_16_to_32_boundaries_and_bailouts() {
         let req3 = format!("GET /b HTTP/1.1\r\nHost: a.co\r\n{name}: v1\r\nAccept: */*\r\n\r\n").into_bytes();
         let req_wide = format!("GET /wide HTTP/1.1\r\nHost: api.example.com\r\nX-Pad: 0123456789abcdef0123456789abcdef\r\n{name}: val-tail\r\nConnection: keep-alive\r\n\r\n").into_bytes();
 
+        for raw in [&req2, &req3, &req_wide] {
+            let _ = assert_req_simd_vs_scalar::<64>(&format!("hdr_name_len_{name_len}_scalar"), raw);
+        }
         with_all_tiers(&format!("hdr_name_len_{name_len}"), || {
             for (raw, expected_count) in [(&req2, 2usize), (&req3, 3usize), (&req_wide, 4usize)] {
                 let mut r_plain = Request::default();
@@ -428,6 +423,7 @@ fn wave111_header_names_16_to_32_boundaries_and_bailouts() {
 
     // Invalid byte in a 20B header name must be rejected on both plain and secure paths.
     let bad_name_req = b"GET /b HTTP/1.1\r\nHost: a.co\r\nX-Header-Bad Name20: v\r\n\r\n";
+    let _ = assert_req_simd_vs_scalar::<64>("hdr_name_20_invalid_scalar", bad_name_req);
     with_all_tiers("hdr_name_20_invalid_space", || {
         assert_eq!(span::parse_request(bad_name_req, &mut Request::default()), Err(SpanError::Invalid));
         assert_eq!(span::parse_request_secure_default(bad_name_req, &mut Request::default()), Err(SecureError::Parse(ParseError::Invalid)));
@@ -435,7 +431,7 @@ fn wave111_header_names_16_to_32_boundaries_and_bailouts() {
 }
 
 #[test]
-fn wave111_numeric_host_port_on_short_and_med_secure_paths() {
+fn numeric_host_port_on_short_and_med_secure_paths() {
     use crate::tiers::with_all_tiers;
     use marbhttp_header::span::{self, Request, SecureError, SecureStatus};
 
@@ -452,6 +448,12 @@ fn wave111_numeric_host_port_on_short_and_med_secure_paths() {
         (b"GET /a HTTP/1.1\r\nHost: example.com:80:80\r\nAccept: */*\r\nConnection: close\r\n\r\n", SecureError::MalformedHost),
         (b"GET /a HTTP/1.1\r\nHost: 999.0.0.1:80\r\nAccept: */*\r\n\r\n", SecureError::MalformedHost),
     ];
+    for &(raw, _) in valid {
+        let _ = assert_req_simd_vs_scalar::<64>("numeric_host_valid_scalar", raw);
+    }
+    for &(raw, _) in invalid {
+        let _ = assert_req_simd_vs_scalar::<64>("numeric_host_invalid_scalar", raw);
+    }
     with_all_tiers("numeric_host_port_short_med", || {
         for &(raw, expected_cnt) in valid {
             let mut req = Request::default();
@@ -466,7 +468,7 @@ fn wave111_numeric_host_port_on_short_and_med_secure_paths() {
 }
 
 #[test]
-fn wave111_tiny_1hdr_secure_responses_32_to_76_and_bailouts() {
+fn tiny_1hdr_secure_responses_32_to_76_and_bailouts() {
     use crate::tiers::with_all_tiers;
     use marbhttp_header::span::{self, ParseError, Response, SecureError, SecureResponseStatus};
 
@@ -483,6 +485,12 @@ fn wave111_tiny_1hdr_secure_responses_32_to_76_and_bailouts() {
         (b"HTTP/1.1 200 OK\r\nContent-Length: 12x\r\n\r\n", SecureError::MalformedContentLength),
         (b"HTTP/1.1 200 OK\r\nX-Ctl: bad\x01val\r\n\r\n", SecureError::Parse(ParseError::Invalid)),
     ];
+    for &(raw, _, _, _) in valid {
+        let _ = assert_resp_simd_vs_scalar::<64>("tiny_1hdr_resp_valid_scalar", raw);
+    }
+    for &(raw, _) in invalid {
+        let _ = assert_resp_simd_vs_scalar::<64>("tiny_1hdr_resp_invalid_scalar", raw);
+    }
     with_all_tiers("tiny_1hdr_secure_responses", || {
         for &(raw, code, cl, close) in valid {
             assert!((32..=76).contains(&raw.len()), "len={}", raw.len());
@@ -498,7 +506,7 @@ fn wave111_tiny_1hdr_secure_responses_32_to_76_and_bailouts() {
 }
 
 #[test]
-fn wave113_uri_abs_http_ipv4_ipv6_and_long_host_boundaries() {
+fn uri_abs_http_ipv4_ipv6_and_long_host_boundaries() {
     use crate::tiers::with_all_tiers;
     use marbhttp_header::span::SecureError;
     use marbhttp_header::uri::{self, HostKind, TargetForm};
@@ -511,6 +519,12 @@ fn wave113_uri_abs_http_ipv4_ipv6_and_long_host_boundaries() {
         (b"https://very-long-subdomain-exceeding-32-bytes.example.com:8443/ok", HostKind::RegName, Some(8443)),
     ];
     let invalid: &[&[u8]] = &[b"http://[2001::db8::1]/bad", b"http://[12345::1]/bad", b"http://[::1]:65536/bad", b"http://999.1.1.1:80/bad"];
+    for &(raw, _, _) in valid {
+        assert_uri_parity(raw);
+    }
+    for &raw in invalid {
+        assert_uri_parity(raw);
+    }
     with_all_tiers("uri_abs_http_ipv4_ipv6_long", || {
         for &(raw, kind, port) in valid {
             let p = uri::parse_target_bytes(raw).expect("valid abs uri");
