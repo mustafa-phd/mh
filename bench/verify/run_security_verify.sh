@@ -9,6 +9,7 @@ cd "$ROOT_DIR"
 # shellcheck source=../../scripts/_compliance_common.sh
 . "${ROOT_DIR}/scripts/_compliance_common.sh"
 TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+TARGET_DIR="${TARGET_DIR%/}"
 case "$TARGET_DIR" in
     /*) TARGET_DIR_ABS="${TARGET_DIR%/}" ;;
     *) TARGET_DIR_ABS="${ROOT_DIR}/${TARGET_DIR%/}" ;;
@@ -1292,7 +1293,13 @@ EOF
         return 1
     fi
     if ! "$st_tmp/py_only_bin/python3" -B -c "import requests, werkzeug" >/dev/null 2>&1; then
-        if (unset STRICT_HTTPBIN_DIFF; HTTPBIN_TEST_PYTHON=""; HTTPBIN_REF_URL=""; PATH="$st_tmp/py_only_bin:/bin:/usr/bin"; . scripts/_compliance_common.sh && mh_run_httpbin_python_and_judge_tests self-test) >/dev/null 2>&1; then
+        if (
+            unset STRICT_HTTPBIN_DIFF
+            HTTPBIN_TEST_PYTHON=""
+            HTTPBIN_REF_URL=""
+            PATH="$st_tmp/py_only_bin:/bin:/usr/bin"
+            . scripts/_compliance_common.sh && mh_run_httpbin_python_and_judge_tests self-test
+        ) >/dev/null 2>&1; then
             echo "error: self-test failed: scripts/_compliance_common.sh silently skipped test_httpbin.py / judge.py by default" >&2
             return 1
         fi
@@ -1470,7 +1477,9 @@ time.sleep(5)" "$st_udp_port" >/dev/null 2>&1 &
     kill "$st_udp_pid" 2>/dev/null || true
     wait "$st_udp_pid" 2>/dev/null || true
 
-    echo "[verify] --self-test PASSED (strict rfc_conformance & wire-oracle gating + truthful compliance JSON + tool-specific early-exit attribution + ISO 29119 + --json stdout purity + h3i/QIR/QPACK oracles + httpbin/judge fail-closed + TCP/UDP readiness polling + pre-push run_step + 10 libFuzzer targets + 2 Kani packages)"
+    printf '%s %s\n' \
+        "[verify] --self-test PASSED (strict rfc_conformance & wire-oracle gating + truthful compliance JSON + tool-specific early-exit attribution + ISO 29119 + --json stdout purity" \
+        "+ h3i/QIR/QPACK oracles + httpbin/judge fail-closed + TCP/UDP readiness polling + pre-push run_step + 10 libFuzzer targets + 2 Kani packages)"
 }
 
 if [ "$SELF_TEST" -eq 1 ]; then
@@ -1566,7 +1575,8 @@ for codec_feat in deflate brotli zstd; do
     cargo clippy --no-deps --no-default-features --features "$codec_feat" -p marbhttp-body-secure --lib --tests -- -D warnings
     cargo test --no-default-features --features "$codec_feat" -p marbhttp-body-secure --lib --tests
 done
-record_result "Core" "simd-tier-override & single-codec" "PASS" "marbhttp-header simd-tier-override (no_std+alloc), marbhttp-h2 tokio-async clippy, and marbhttp-body/marbhttp-body-secure deflate/brotli/zstd isolation checks passed"
+record_result "Core" "simd-tier-override & single-codec" "PASS" \
+    "marbhttp-header simd-tier-override (no_std+alloc), marbhttp-h2 tokio-async clippy, and marbhttp-body/marbhttp-body-secure deflate/brotli/zstd isolation checks passed"
 
 case "$(uname -m)" in
     x86_64|amd64)
@@ -2041,7 +2051,8 @@ fi
 if [ "$SHOW_INVENTORY" -eq 1 ]; then
     detect_external_tool "RFC/Conformance" "Http11Probe" "http11probe Http11Probe" "HTTP11PROBE_DIR" "Http11Probe (RFC 9112 vectors also in rfc_conformance)"
     detect_external_tool "RFC/Conformance" "hpack-test-case" "hpack-test-case" "HPACK_TEST_CASE_DIR" "git clone https://github.com/http2jp/hpack-test-case (RFC 7541 vectors also in rfc_conformance)"
-    detect_external_tool "RFC/Conformance" "structured-field-tests" "structured-field-tests" "STRUCTURED_FIELD_TESTS_DIR" "git clone https://github.com/httpwg/structured-field-tests (RFC 9651 vectors also in rfc_conformance)"
+    detect_external_tool "RFC/Conformance" "structured-field-tests" "structured-field-tests" \
+        "STRUCTURED_FIELD_TESTS_DIR" "git clone https://github.com/httpwg/structured-field-tests (RFC 9651 vectors also in rfc_conformance)"
     detect_external_tool "RFC/Conformance" "quic-go" "quic-go" "QUIC_GO_DIR" "go get github.com/quic-go/quic-go"
     detect_external_tool "RFC/Conformance" "tokio-quiche" "tokio-quiche" "TOKIO_QUICHE_DIR" "https://github.com/cloudflare/quiche/tree/master/tokio-quiche"
 fi
@@ -2099,7 +2110,8 @@ else
         echo "error: scripts/miri_verify.sh --check-targets matched 0 tests; refusing hollow target check" >&2
         exit 1
     fi
-    record_result "Rust/Formal" "Miri (cargo +nightly miri)" "SKIP" "nightly miri not installed; ${miri_matched} target(s) validated via --check-targets (install: rustup toolchain install nightly --component miri rust-src)"
+    record_result "Rust/Formal" "Miri (cargo +nightly miri)" "SKIP" \
+        "nightly miri not installed; ${miri_matched} target(s) validated via --check-targets (install: rustup toolchain install nightly --component miri rust-src)"
 fi
 
 if cargo kani --version >/dev/null 2>&1; then
@@ -2187,7 +2199,9 @@ printf '| %-16s | %-30s | %-10s | %s\n' "Category" "Tool" "Status" "Details"
 printf '|------------------|--------------------------------|------------|----------------------------------------------\n'
 printf '%s\n' "$SUMMARY_ROWS"
 printf '====================================================================================================\n'
-printf 'Compliance Traceability: RFC 9110/9111/9112/9113/9114/9204/9651/3986/6265bis/9421/9530 | CWE-20/113/119/190/400/444/755/770 | OWASP ASVS 5.0 V1.2/V2.2/V3.3/V3.4/V4.1/V4.2/V14.2/V15.2/V15.3 | NIST SP 800-53 SI-10/SC-5/SI-16/SA-11 | SSDF PW.4/PW.6/PW.7/PW.8/RV.1 | ISO/IEC/IEEE 29119-2/29119-4\n'
+printf '%s | %s\n' \
+    'Compliance Traceability: RFC 9110/9111/9112/9113/9114/9204/9651/3986/6265bis/9421/9530 | CWE-20/113/119/190/400/444/755/770 | OWASP ASVS 5.0 V1.2/V2.2/V3.3/V3.4/V4.1/V4.2/V14.2/V15.2/V15.3' \
+    'NIST SP 800-53 SI-10/SC-5/SI-16/SA-11 | SSDF PW.4/PW.6/PW.7/PW.8/RV.1 | ISO/IEC/IEEE 29119-2/29119-4'
 final_rc=0
 final_status="pass"
 if [ "$FAIL_COUNT" -gt 0 ] || { [ "$STRICT_MODE" -eq 1 ] && [ "$SKIP_COUNT" -gt 0 ]; }; then

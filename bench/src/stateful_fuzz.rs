@@ -188,7 +188,7 @@ fn fuzz_h2_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
         wire.clear();
         hblk.clear();
         let to_client = src.below(4) == 0;
-        let op = if force_init_ops && step < 13 { step } else { src.below(14) };
+        let op = if force_init_ops && step < 15 { step } else { src.below(16) };
 
         if to_client && cli_open_streams.is_empty() && matches!(op, 1 | 2 | 3 | 4 | 5 | 6 | 9) {
             tmp_out.clear();
@@ -393,23 +393,32 @@ fn fuzz_h2_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                     _ => WtCapsule::DrainSession {},
                 };
                 tmp_out.clear();
-                wt_cli.send_wt_capsule(wt_sid, &cap, false, &mut tmp_out).map_err(|e| format!("h2 wt send capsule: {e:?}"))?;
+                let cap_fin = src.below(2) == 0;
+                wt_cli.send_wt_capsule(wt_sid, &cap, cap_fin, &mut tmp_out).map_err(|e| format!("h2 wt send capsule: {e:?}"))?;
                 cap_bytes.clear();
+                let mut saw_fin = false;
                 wt_srv
                     .feed_frames_batch_progress(&tmp_out, |ev, _| {
-                        if let marbhttp_h2::H2Event::Data { data, .. } = ev {
+                        if let marbhttp_h2::H2Event::Data { data, end_stream, .. } = ev {
                             cap_bytes.extend_from_slice(data);
+                            saw_fin |= end_stream;
                         }
                         Ok(())
                     })
                     .map_err(|e| format!("h2 wt srv feed capsule data: {e:?}"))?;
-                if cap_bytes.is_empty() {
-                    return Err("h2 wt capsule produced zero DATA payload bytes".into());
+                if cap_bytes.is_empty() || saw_fin != cap_fin {
+                    return Err(format!("h2 wt capsule DATA/FIN mismatch: len={} saw_fin={saw_fin} expected={cap_fin}", cap_bytes.len()));
                 }
                 let mut delivered = 0usize;
-                wt_srv.feed_wt_capsule_data(wt_sid, &mut srv_sess, &cap_bytes, false, |_| delivered += 1).map_err(|e| format!("h2 wt feed capsule: {e:?}"))?;
+                wt_srv.feed_wt_capsule_data(wt_sid, &mut srv_sess, &cap_bytes, cap_fin, |_| delivered += 1).map_err(|e| format!("h2 wt feed capsule: {e:?}"))?;
                 if delivered != 1 {
                     return Err(format!("h2 wt expected 1 delivered capsule, got {delivered}"));
+                }
+                if cap_bytes.len() > 1 {
+                    let mut trunc_sess = WebTransportSession::new(H2Role::Server, wt_cfg);
+                    if wt_srv.feed_wt_capsule_data(wt_sid, &mut trunc_sess, &cap_bytes[..cap_bytes.len() - 1], true, |_| {}).is_ok() {
+                        return Err("h2 wt accepted truncated capsule on final DATA+FIN".into());
+                    }
                 }
                 let (mut wt_srv_ga, mut wt_cli_ga) = (None, None);
                 check_h2_conn_invariants("h2_wt_srv", &wt_srv, cfg.max_concurrent_streams, &mut wt_srv_ga)?;
@@ -451,6 +460,104 @@ fn fuzz_h2_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                     scratch_a.extend_from_slice(orig);
                     encode_frame(&Frame::Origin { payload: &scratch_a }, &mut wire).map_err(|e| format!("h2 encode origin: {e:?}"))?;
                 }
+            }
+            13 => {
+                // Wave 122-B–124: RFC 9458 OHTTP, RFC 9209 Proxy-Status, RFC 9842 dcb/dcz, and RFC 9651 browser_sec
+                use marbhttp_body::codec::{parse_dcb_header, parse_dcz_header, DCB_MAGIC, DCZ_MAGIC};
+                use marbhttp_header_secure::{
+                    browser_sec::{ClearSiteData, CrossOriginEmbedderPolicy, CrossOriginOpenerPolicy, OriginAgentCluster, PermissionsPolicy, ReferrerPolicy, SecFetchSite},
+                    compression_dict::{AvailableDictionary, DictionaryId, UseAsDictionary},
+                    ohttp::{
+                        encode_encapsulated_request, encode_encapsulated_response, encode_key_config, parse_encapsulated_request, parse_encapsulated_response, parse_key_config, HpkeAeadId, HpkeKdfId, HpkeKemId,
+                        OhttpEncapsulatedRequest, OhttpEncapsulatedResponse, OhttpKeyConfig,
+                    },
+                    proxy_status::{encode_proxy_status, parse_proxy_status},
+                };
+                fill_fuzz_bytes(src, 0, 96, &mut scratch_a);
+                let _ = parse_key_config(&scratch_a);
+                let _ = parse_encapsulated_request(&scratch_a);
+                let _ = parse_encapsulated_response(&scratch_a, HpkeAeadId::Aes128Gcm);
+                let _ = parse_proxy_status(&scratch_a);
+                let _ = parse_dcb_header(&scratch_a);
+                let _ = parse_dcz_header(&scratch_a);
+                let _ = UseAsDictionary::parse(&scratch_a);
+                let _ = AvailableDictionary::parse(&scratch_a);
+                let _ = DictionaryId::parse(&scratch_a);
+                let _ = ClearSiteData::parse(&scratch_a);
+                let _ = CrossOriginOpenerPolicy::parse(&scratch_a);
+                let _ = CrossOriginEmbedderPolicy::parse(&scratch_a);
+                let _ = OriginAgentCluster::parse(&scratch_a);
+                let _ = PermissionsPolicy::parse(&scratch_a);
+                let _ = SecFetchSite::parse(&scratch_a);
+                let _ = ReferrerPolicy::parse(&scratch_a);
+
+                let mut pk = [0u8; 32];
+                for b in &mut pk {
+                    *b = src.next_u8();
+                }
+                let suites = [0x00, 0x01, 0x00, 0x01];
+                let kc = OhttpKeyConfig { key_id: src.next_u8(), kem_id: HpkeKemId::DhkemX25519HkdfSha256 as u16, public_key: &pk, symmetric_algorithms: &suites };
+                tmp_out.clear();
+                encode_key_config(&kc, &mut tmp_out).map_err(|e| format!("ohttp fuzz encode_key_config: {e:?}"))?;
+                let (dec_kc, kc_n) = parse_key_config(&tmp_out).map_err(|e| format!("ohttp fuzz parse_key_config: {e:?}"))?;
+                if kc_n != tmp_out.len() || dec_kc.key_id != kc.key_id || dec_kc.public_key != pk {
+                    return Err("ohttp fuzz key_config roundtrip mismatch".into());
+                }
+                let ct = if scratch_a.len() >= 16 { &scratch_a[..16] } else { &[0x22u8; 16][..] };
+                let req =
+                    OhttpEncapsulatedRequest { key_id: kc.key_id, kem_id: HpkeKemId::DhkemX25519HkdfSha256 as u16, kdf_id: HpkeKdfId::HkdfSha256 as u16, aead_id: HpkeAeadId::Aes128Gcm as u16, enc: &pk, ciphertext: ct };
+                tmp_out.clear();
+                encode_encapsulated_request(&req, &mut tmp_out).map_err(|e| format!("ohttp fuzz encode req: {e:?}"))?;
+                let dec_req = parse_encapsulated_request(&tmp_out).map_err(|e| format!("ohttp fuzz parse req: {e:?}"))?;
+                if dec_req.ciphertext != ct {
+                    return Err("ohttp fuzz encapsulated request mismatch".into());
+                }
+                let resp = OhttpEncapsulatedResponse { response_nonce: &pk[..16], ciphertext: ct };
+                tmp_out.clear();
+                encode_encapsulated_response(&resp, HpkeAeadId::Aes128Gcm, &mut tmp_out).map_err(|e| format!("ohttp fuzz encode resp: {e:?}"))?;
+                let dec_resp = parse_encapsulated_response(&tmp_out, HpkeAeadId::Aes128Gcm).map_err(|e| format!("ohttp fuzz parse resp: {e:?}"))?;
+                if dec_resp.response_nonce != resp.response_nonce || dec_resp.ciphertext != ct {
+                    return Err("ohttp fuzz encapsulated response mismatch".into());
+                }
+                tmp_out.clear();
+                tmp_out.extend_from_slice(&DCB_MAGIC);
+                tmp_out.extend_from_slice(&pk);
+                if parse_dcb_header(&tmp_out) != Some(pk) {
+                    return Err("rfc9842 fuzz parse_dcb_header roundtrip mismatch".into());
+                }
+                tmp_out.clear();
+                tmp_out.extend_from_slice(&DCZ_MAGIC);
+                tmp_out.extend_from_slice(&pk);
+                if parse_dcz_header(&tmp_out) != Some(pk) {
+                    return Err("rfc9842 fuzz parse_dcz_header roundtrip mismatch".into());
+                }
+                let ps_raw = b"EdgeProxy; error=connection_timeout; received-status=504";
+                let ps_entries = parse_proxy_status(ps_raw).map_err(|e| format!("rfc9209 fuzz parse: {e:?}"))?;
+                tmp_out.clear();
+                encode_proxy_status(&ps_entries, &mut tmp_out).map_err(|e| format!("rfc9209 fuzz encode: {e:?}"))?;
+                if parse_proxy_status(&tmp_out).is_err() {
+                    return Err("rfc9209 fuzz re-parse failed".into());
+                }
+                ok_frames += 1;
+                continue;
+            }
+            14 => {
+                // H2 Extended CONNECT final DATA+FIN RFC 9297 capsule roundtrip
+                use marbhttp_h2::{encode_capsule as h2_enc_cap, Capsule as H2Cap};
+                fill_fuzz_bytes(src, 1, 48, &mut scratch_a);
+                cap_bytes.clear();
+                h2_enc_cap(&H2Cap::Datagram { payload: &scratch_a }, &mut cap_bytes).map_err(|e| format!("h2 cap encode: {e:?}"))?;
+                let mut reader = marbhttp_h2::CapsuleReader::new(65_536);
+                let mut seen = 0usize;
+                let split = (cap_bytes.len() / 2).max(1);
+                reader.feed(&cap_bytes[..split], |_| seen += 1).map_err(|e| format!("h2 cap feed p1: {e:?}"))?;
+                reader.feed(&cap_bytes[split..], |_| seen += 1).map_err(|e| format!("h2 cap feed p2: {e:?}"))?;
+                reader.finish().map_err(|e| format!("h2 cap finish on DATA+FIN: {e:?}"))?;
+                if seen != 1 {
+                    return Err(format!("h2 cap expected 1 capsule before FIN, got {seen}"));
+                }
+                ok_frames += 1;
+                continue;
             }
             _ => {
                 // Unexpected CONTINUATION or raw mutated frame header
@@ -747,12 +854,62 @@ fn fuzz_h3_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                 }
             }
             6 => {
-                // RFC 9297 Capsule stream feeding + RFC 9484 MASQUE CONNECT-IP capsule fuzzing
+                // RFC 9297 Capsule stream feeding (incl. final DATA+FIN) + RFC 9484 MASQUE CONNECT-IP fuzzing
+                use core::net::{IpAddr, Ipv4Addr};
+                use marbhttp_h3::masque::{
+                    decode_h3_masque_datagram, decode_ip_capsule, decode_ip_capsule_raw, decode_masque_datagram, encode_address_assign, encode_address_request, encode_h3_masque_datagram, encode_masque_datagram,
+                    encode_route_advertisement, AssignedAddress, IpAddressRange, IpCapsule, RequestedAddress, CAPSULE_TYPE_ADDRESS_ASSIGN, CAPSULE_TYPE_ADDRESS_REQUEST, CAPSULE_TYPE_ROUTE_ADVERTISEMENT,
+                };
                 let sid = next_req_sid.saturating_sub(4);
                 fill_fuzz_bytes(src, 1, 128, &mut scratch);
-                let _ = marbhttp_h3::masque::decode_ip_capsule_raw(marbhttp_h3::masque::CAPSULE_TYPE_ADDRESS_ASSIGN, &scratch);
-                let _ = marbhttp_h3::masque::decode_ip_capsule_raw(marbhttp_h3::masque::CAPSULE_TYPE_ROUTE_ADVERTISEMENT, &scratch);
-                let _ = marbhttp_h3::masque::decode_masque_datagram(&scratch);
+                let _ = decode_ip_capsule_raw(CAPSULE_TYPE_ADDRESS_ASSIGN, &scratch);
+                let _ = decode_ip_capsule_raw(CAPSULE_TYPE_ADDRESS_REQUEST, &scratch);
+                let _ = decode_ip_capsule_raw(CAPSULE_TYPE_ROUTE_ADVERTISEMENT, &scratch);
+                let _ = decode_masque_datagram(&scratch);
+                let _ = decode_h3_masque_datagram(&scratch);
+                let _ = marbhttp_header_secure::masque_ip::validate_ip_packet(&scratch);
+                let mut ttl_pkt = scratch.clone();
+                let _ = marbhttp_header_secure::masque_ip::decrement_ip_ttl(&mut ttl_pkt);
+                if let Ok(txt) = core::str::from_utf8(&scratch) {
+                    let _ = marbhttp_header_secure::masque_ip::parse_connect_ip_template("/.well-known/masque/ip/{target}/{ipproto}/", txt);
+                }
+                let oct = [10u8, src.next_u8(), src.next_u8(), src.next_u8()];
+                let assigned = [AssignedAddress { request_id: u64::from(oct[1]), addr: IpAddr::V4(Ipv4Addr::new(oct[0], oct[1], oct[2], oct[3])), prefix_len: 32 }];
+                dgram.clear();
+                encode_address_assign(&assigned, &mut dgram).map_err(|e| format!("masque encode_address_assign: {e:?}"))?;
+                let (ip_cap_raw, _) = decode_capsule(&dgram, 4096).map_err(|e| format!("masque decode_capsule: {e:?}"))?;
+                let IpCapsule::AddressAssign(it) = decode_ip_capsule(ip_cap_raw).map_err(|e| format!("masque decode_ip_capsule: {e:?}"))? else {
+                    return Err("masque expected AddressAssign".into());
+                };
+                if it.collect::<Vec<_>>() != assigned {
+                    return Err("masque AddressAssign roundtrip mismatch".into());
+                }
+                let requested = [RequestedAddress { request_id: u64::from(oct[1]).max(1), addr: IpAddr::V4(Ipv4Addr::new(oct[0], oct[1], oct[2], oct[3])), prefix_len: 32 }];
+                dgram.clear();
+                encode_address_request(&requested, &mut dgram).map_err(|e| format!("masque encode_address_request: {e:?}"))?;
+                let (req_cap_raw, _) = decode_capsule(&dgram, 4096).map_err(|e| format!("masque decode req capsule: {e:?}"))?;
+                if !matches!(decode_ip_capsule(req_cap_raw), Ok(IpCapsule::AddressRequest(_))) {
+                    return Err("masque expected AddressRequest".into());
+                }
+                let lo = oct[2].min(oct[3]);
+                let hi = oct[2].max(oct[3]);
+                let routes = [IpAddressRange { start: IpAddr::V4(Ipv4Addr::new(10, oct[1], lo, 0)), end: IpAddr::V4(Ipv4Addr::new(10, oct[1], hi, 255)), ip_protocol: oct[1] }];
+                dgram.clear();
+                encode_route_advertisement(&routes, &mut dgram).map_err(|e| format!("masque encode_route_adv: {e:?}"))?;
+                let (rt_cap_raw, _) = decode_capsule(&dgram, 4096).map_err(|e| format!("masque decode route capsule: {e:?}"))?;
+                if !matches!(decode_ip_capsule(rt_cap_raw), Ok(IpCapsule::RouteAdvertisement(_))) {
+                    return Err("masque expected RouteAdvertisement".into());
+                }
+                dgram.clear();
+                encode_masque_datagram(0, &scratch, &mut dgram).map_err(|e| format!("masque encode dgram: {e:?}"))?;
+                if decode_masque_datagram(&dgram) != Ok((0, scratch.as_slice())) {
+                    return Err("masque datagram roundtrip mismatch".into());
+                }
+                dgram.clear();
+                encode_h3_masque_datagram(sid, 0, &scratch, &mut dgram).map_err(|e| format!("masque encode h3 dgram: {e:?}"))?;
+                if decode_h3_masque_datagram(&dgram) != Ok((sid, 0, scratch.as_slice())) {
+                    return Err("masque h3 datagram roundtrip mismatch".into());
+                }
                 let cap = match src.below(4) {
                     0 => Capsule::Datagram { payload: &scratch },
                     1 => Capsule::WtMaxData { max_data: 4096 },
@@ -761,10 +918,11 @@ fn fuzz_h3_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                 };
                 encode_capsule(&cap, &mut wire).map_err(|e| format!("h3 encode capsule: {e:?}"))?;
                 let split = (wire.len() / 2).max(1).min(wire.len());
+                let fin = src.below(2) == 0;
                 if let Err(e) = srv.feed_capsule_data(sid, &wire[..split], false, |_, _| {}) {
                     classify_h3_err("h3_capsule_part1", e, &mut reset_srv)?;
                 }
-                if !reset_srv && let Err(e) = srv.feed_capsule_data(sid, &wire[split..], false, |_, _| {}) {
+                if !reset_srv && let Err(e) = srv.feed_capsule_data(sid, &wire[split..], fin, |_, _| {}) {
                     classify_h3_err("h3_capsule_part2", e, &mut reset_srv)?;
                 }
             }
@@ -843,7 +1001,7 @@ fn fuzz_quic_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: 
             break;
         }
         pkt.clear();
-        let op = if force_init_ops && step < 8 { step } else { src.below(9) };
+        let op = if force_init_ops && step < 9 { step } else { src.below(10) };
         match op {
             0 => {
                 // Initial packet (<1200B must fail with InitialDatagramTooSmall; >=1200B succeeds)
@@ -1039,6 +1197,29 @@ fn fuzz_quic_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: 
                     gso.clear();
                     recv_pre_val = 0;
                     sent_pre_val = 0;
+                }
+            }
+            8 => {
+                // RFC 9368 QUIC Compatible Version Negotiation (valid roundtrip + untrusted bytes)
+                use marbhttp_h3::quic::{decode_version_information, encode_version_information, select_compatible_version, validate_server_version_information};
+                const QUIC_V1: u32 = 0x0000_0001;
+                const QUIC_V2: u32 = 0x6b33_43cf;
+                let offered: &[u32] = if src.below(2) == 0 { &[QUIC_V2, QUIC_V1] } else { &[QUIC_V1, QUIC_V2] };
+                encode_version_information(QUIC_V1, offered, &mut pkt).map_err(|e| format!("quic cvn encode: {e:?}"))?;
+                let vi = decode_version_information(&pkt).map_err(|e| format!("quic cvn decode: {e:?}"))?;
+                let chosen = select_compatible_version(QUIC_V1, &vi, &[QUIC_V2, QUIC_V1]).map_err(|e| format!("quic cvn select: {e:?}"))?;
+                if chosen != offered[0] {
+                    return Err(format!("quic cvn chosen mismatch: got {chosen:#x} expected {:#x}", offered[0]));
+                }
+                pkt.clear();
+                encode_version_information(chosen, offered, &mut pkt).map_err(|e| format!("quic cvn srv encode: {e:?}"))?;
+                let srv_vi = decode_version_information(&pkt).map_err(|e| format!("quic cvn srv decode: {e:?}"))?;
+                validate_server_version_information(chosen, offered, &srv_vi).map_err(|e| format!("quic cvn validate: {e:?}"))?;
+                pkt.clear();
+                let rlen = src.below(64);
+                pkt.extend((0..rlen).map(|_| src.next_u8()));
+                if let Ok(raw_vi) = decode_version_information(&pkt) {
+                    let _ = select_compatible_version(raw_vi.chosen_version, &raw_vi, &[QUIC_V2, QUIC_V1]);
                 }
             }
             _ => {
@@ -1255,7 +1436,8 @@ fn fuzz_wt_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                     return Err(format!("wt capsule 1-byte split expected 1 capsule, got {split_count}"));
                 }
                 if let Some(&sess) = sessions.last() {
-                    if let Err(e) = cli.send_capsule(&mut cli_tx, sess, &cap, false) {
+                    let send_fin = src.below(4) == 0;
+                    if let Err(e) = cli.send_capsule(&mut cli_tx, sess, &cap, send_fin) {
                         classify_h3_err("wt_send_capsule", e, &mut wt_reset_flag)?;
                     }
                     drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx, &mut wt_reset_flag)?;
@@ -1630,6 +1812,17 @@ pub fn verify_wave112_114_invariants() -> Result<(), String> {
             || ClientCert::parse(b":MIIDBA==:").is_err()
         {
             return Err("Wave 115-123 browser_sec/modern-RFC header parse failed".into());
+        }
+        let mut dcb_wire = Vec::from(marbhttp_body::codec::DCB_MAGIC);
+        dcb_wire.extend_from_slice(&[0x5au8; 32]);
+        let mut dcz_wire = Vec::from(marbhttp_body::codec::DCZ_MAGIC);
+        dcz_wire.extend_from_slice(&[0xa5u8; 32]);
+        if marbhttp_body::codec::parse_dcb_header(&dcb_wire) != Some([0x5au8; 32])
+            || marbhttp_body::codec::parse_dcz_header(&dcz_wire) != Some([0xa5u8; 32])
+            || marbhttp_body::codec::parse_dcb_header(&dcb_wire[..35]).is_some()
+            || marbhttp_body::codec::parse_dcz_header(&dcz_wire[..39]).is_some()
+        {
+            return Err("RFC 9842 dcb/dcz header parser invariant failed".into());
         }
     }
     Ok(())
