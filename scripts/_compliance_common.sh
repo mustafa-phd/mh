@@ -7,6 +7,7 @@ mh_check_standards_docs() {
     for _doc in \
         ref/standards/README.md \
         ref/standards/certifications-and-security.md \
+        ref/standards/compliance-traceability.md \
         ref/standards/perf-and-simd-tech.md \
         ref/standards/test-suites-and-corpora.md
     do

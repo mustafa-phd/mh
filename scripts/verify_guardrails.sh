@@ -834,6 +834,7 @@ if os.path.isdir(standards_dir):
     required_standards_docs = [
         "ref/standards/README.md",
         "ref/standards/certifications-and-security.md",
+        "ref/standards/compliance-traceability.md",
         "ref/standards/perf-and-simd-tech.md",
         "ref/standards/test-suites-and-corpora.md",
     ]
