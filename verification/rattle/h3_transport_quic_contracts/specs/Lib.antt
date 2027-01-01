@@ -81,3 +81,29 @@ abbrev pub quic_vn_packet_min_len_spec : ℕ → ℕ → ℕ → Bool
 quic_vn_packet_min_len_spec dcid_len scid_len ver_cnt =
   leb dcid_len 255 && leb scid_len 255 && ltb 0 ver_cnt
 
+abbrev pub quic_max_ack_delay_valid_spec : ℕ → Bool
+quic_max_ack_delay_valid_spec delay_ms = ltb delay_ms 16384
+
+abbrev pub quic_tp_count_bounded_spec : ℕ → ℕ → Bool
+quic_tp_count_bounded_spec cnt max_tp = leb cnt max_tp
+
+abbrev pub quic_ack_first_range_valid_spec : ℕ → ℕ → Bool
+quic_ack_first_range_valid_spec largest first_range = leb first_range largest
+
+abbrev pub quic_ack_gap_step_valid_spec : ℕ → ℕ → ℕ → Bool
+quic_ack_gap_step_valid_spec smallest gap range =
+  leb (gap + 2) smallest && leb range (smallest - gap - 2)
+
+abbrev pub quic_ack_range_count_bounded_spec : ℕ → ℕ → Bool
+quic_ack_range_count_bounded_spec cnt max_ranges = leb cnt max_ranges
+
+abbrev pub quic_tp_stateless_reset_len_spec : ℕ → Bool
+quic_tp_stateless_reset_len_spec len = eqb len 16
+
+abbrev pub quic_tp_varint_len_valid_spec : ℕ → Bool
+quic_tp_varint_len_valid_spec len =
+  eqb len 1 || eqb len 2 || eqb len 4 || eqb len 8
+
+abbrev pub quic_ack_total_acked_positive_spec : ℕ → Bool
+quic_ack_total_acked_positive_spec total = ltb 0 total
+

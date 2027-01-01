@@ -2678,3 +2678,342 @@ pub fn range_put_u64_decimal_len_scan(
     }
     Some((items, total_payload, pos))
 }
+
+/// Wave 124-F3: Full RFC 3986 URI parser & dot-segment normalizer (`marbhttp-header-secure/src/uri.rs`).
+#[total]
+pub fn uri_full_rfc3986_parse_and_normalize_loop(buf: &[u8]) -> Option<(usize, usize, usize)>
+    requires { buf.len() ≤ 16384 }
+    ensures { match result { Some((port, depth, path_len)) ⇒ specs.uri_port_bounds_spec(port) ∧ depth ≤ buf.len() ∧ path_len ≤ buf.len(), None ⇒ true } }
+{
+    let n = buf.len();
+    if n < 4 { return None; }
+    let b0 = buf[0];
+    if !((b0 >= b'a' && b0 <= b'z') || (b0 >= b'A' && b0 <= b'Z')) { return None; }
+    let mut pos: usize = 1;
+    'scheme: while pos < n && buf[pos] != b':' {
+        let b = buf[pos];
+        let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9')
+            || b == b'+' || b == b'-' || b == b'.';
+        if !ok { return None; }
+        pos += 1;
+    }
+    if pos + 3 > n || buf[pos] != b':' || buf[pos + 1] != b'/' || buf[pos + 2] != b'/' { return None; }
+    pos += 3;
+    let host_start = pos;
+    if pos < n && buf[pos] == b'[' {
+        pos += 1;
+        'v6: while pos < n && buf[pos] != b']' {
+            let b = buf[pos];
+            let ok = (b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f') || (b >= b'A' && b <= b'F') || b == b':' || b == b'.';
+            if !ok { return None; }
+            pos += 1;
+        }
+        if pos >= n || buf[pos] != b']' { return None; }
+        pos += 1;
+    } else {
+        'host: while pos < n && buf[pos] != b':' && buf[pos] != b'/' && buf[pos] != b'?' && buf[pos] != b'#' {
+            let b = buf[pos];
+            if b == b'@' || b <= 0x20 || b >= 0x7F { return None; }
+            pos += 1;
+        }
+    }
+    if pos == host_start { return None; }
+    let mut port: usize = 0;
+    if pos < n && buf[pos] == b':' {
+        pos += 1;
+        let mut pdigs: usize = 0;
+        'port: while pos < n && buf[pos] >= b'0' && buf[pos] <= b'9' {
+            if pdigs >= 5 { return None; }
+            port = port * 10 + ((buf[pos] - b'0') as usize);
+            if port > 65535 { return None; }
+            pdigs += 1;
+            pos += 1;
+        }
+        if pdigs == 0 { return None; }
+    }
+    let mut depth: usize = 0;
+    let mut path_len: usize = 0;
+    if pos < n && buf[pos] == b'/' {
+        let path_start = pos;
+        'path: while pos < n && buf[pos] != b'?' && buf[pos] != b'#' {
+            if buf[pos] == b'/' { pos += 1; continue; }
+            let seg_s = pos;
+            'seg: while pos < n && buf[pos] != b'/' && buf[pos] != b'?' && buf[pos] != b'#' {
+                let b = buf[pos];
+                if b <= 0x20 || b >= 0x7F { return None; }
+                if b == b'%' {
+                    if pos + 2 >= n { return None; }
+                    let h1 = buf[pos + 1];
+                    let h2 = buf[pos + 2];
+                    let ok1 = (h1 >= b'0' && h1 <= b'9') || (h1 >= b'a' && h1 <= b'f') || (h1 >= b'A' && h1 <= b'F');
+                    let ok2 = (h2 >= b'0' && h2 <= b'9') || (h2 >= b'a' && h2 <= b'f') || (h2 >= b'A' && h2 <= b'F');
+                    if !ok1 || !ok2 { return None; }
+                    pos += 3;
+                    continue;
+                }
+                pos += 1;
+            }
+            let slen = pos - seg_s;
+            if slen == 1 && buf[seg_s] == b'.' {
+                // ignore single-dot segment
+            } else if slen == 2 && buf[seg_s] == b'.' && buf[seg_s + 1] == b'.' {
+                if depth > 0 { depth -= 1; }
+            } else if slen > 0 {
+                depth += 1;
+            }
+        }
+        path_len = pos - path_start;
+    }
+    'qf: while pos < n {
+        let b = buf[pos];
+        if b <= 0x20 || b >= 0x7F { return None; }
+        pos += 1;
+    }
+    Some((port, depth, path_len))
+}
+
+/// Wave 124-F3: RFC 3986 §3.2.2 strict IPv6 literal parser with `::` compression and
+/// embedded IPv4 tail validation (`marbhttp-header-secure/src/uri.rs`).
+#[total]
+pub fn uri_ipv6_address_strict_fsm_loop(buf: &[u8]) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 128 }
+    ensures { match result { Some((groups, compressed)) ⇒ groups ≤ 8 ∧ compressed ≤ 1, None ⇒ true } }
+{
+    let n = buf.len();
+    if n < 2 { return None; }
+    let mut pos: usize = 0;
+    let mut groups: usize = 0;
+    let mut compressed: usize = 0;
+    if buf[0] == b':' {
+        if buf[1] != b':' { return None; }
+        compressed = 1;
+        pos = 2;
+        if pos == n { return Some((0, 1)); }
+    }
+    while pos < n {
+        if groups >= 8 { return None; }
+        let g_start = pos;
+        let mut hdigits: usize = 0;
+        'hex: while pos < n {
+            let b = buf[pos];
+            let is_hex = (b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f') || (b >= b'A' && b <= b'F');
+            if !is_hex { break; }
+            if hdigits >= 4 { return None; }
+            hdigits += 1;
+            pos += 1;
+        }
+        if pos < n && buf[pos] == b'.' {
+            if groups > 6 { return None; }
+            pos = g_start;
+            let mut octets: usize = 0;
+            'v4: while pos < n {
+                let mut val: usize = 0;
+                let mut dcnt: usize = 0;
+                'od: while pos < n && buf[pos] >= b'0' && buf[pos] <= b'9' {
+                    if dcnt >= 3 { return None; }
+                    val = val * 10 + ((buf[pos] - b'0') as usize);
+                    dcnt += 1;
+                    pos += 1;
+                }
+                if dcnt == 0 || val > 255 { return None; }
+                octets += 1;
+                if octets == 4 { break; }
+                if pos >= n || buf[pos] != b'.' { return None; }
+                pos += 1;
+            }
+            if octets != 4 || pos != n { return None; }
+            groups += 2;
+            break;
+        }
+        if hdigits == 0 { return None; }
+        groups += 1;
+        if pos == n { break; }
+        if buf[pos] != b':' { return None; }
+        pos += 1;
+        if pos >= n { return None; }
+        if buf[pos] == b':' {
+            if compressed == 1 { return None; }
+            compressed = 1;
+            pos += 1;
+            if pos == n { break; }
+        }
+    }
+    if compressed == 1 {
+        if groups >= 8 { return None; }
+    } else if groups != 8 {
+        return None;
+    }
+    Some((groups, compressed))
+}
+
+/// Wave 124-F3: RFC 9110 §14.1.2 `Range: bytes=...` multi-range resolver & overlap guard
+/// (`marbhttp-header-secure/src/range.rs`).
+#[total]
+pub fn range_header_multi_spec_resolve_loop(buf: &[u8], entity_len: usize, max_ranges: usize) -> Option<(usize, usize, usize)>
+    requires { buf.len() ≤ 8192 ∧ entity_len ≤ 1073741824 ∧ max_ranges ≤ 64 }
+    ensures { match result { Some((ranges, overlaps, total_bytes)) ⇒ specs.range_count_within_cap_spec(ranges, max_ranges) ∧ overlaps ≤ max_ranges ∧ total_bytes ≤ 1073741824, None ⇒ true } }
+{
+    let n = buf.len();
+    if entity_len == 0 || n < 7 { return None; }
+    if buf[0] != b'b' || buf[1] != b'y' || buf[2] != b't' || buf[3] != b'e' || buf[4] != b's' || buf[5] != b'=' { return None; }
+    let mut pos: usize = 6;
+    let mut ranges: usize = 0;
+    let mut overlaps: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut prev_end: usize = 0;
+    while pos < n {
+        'ws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+        if pos >= n { return None; }
+        let mut r_start: usize = 0;
+        let mut r_end: usize = 0;
+        if buf[pos] == b'-' {
+            pos += 1;
+            let mut sfx: usize = 0;
+            let mut sd: usize = 0;
+            'sfx: while pos < n && buf[pos] >= b'0' && buf[pos] <= b'9' {
+                if sd >= 10 { return None; }
+                sfx = sfx * 10 + ((buf[pos] - b'0') as usize);
+                sd += 1;
+                pos += 1;
+            }
+            if sd == 0 || sfx == 0 { return None; }
+            r_start = if sfx >= entity_len { 0 } else { entity_len - sfx };
+            r_end = entity_len - 1;
+        } else {
+            let mut sd: usize = 0;
+            'st: while pos < n && buf[pos] >= b'0' && buf[pos] <= b'9' {
+                if sd >= 10 { return None; }
+                r_start = r_start * 10 + ((buf[pos] - b'0') as usize);
+                sd += 1;
+                pos += 1;
+            }
+            if sd == 0 || pos >= n || buf[pos] != b'-' { return None; }
+            pos += 1;
+            let mut ed: usize = 0;
+            'en: while pos < n && buf[pos] >= b'0' && buf[pos] <= b'9' {
+                if ed >= 10 { return None; }
+                r_end = r_end * 10 + ((buf[pos] - b'0') as usize);
+                ed += 1;
+                pos += 1;
+            }
+            if r_start >= entity_len { return None; }
+            if ed == 0 || r_end >= entity_len { r_end = entity_len - 1; }
+            if r_start > r_end { return None; }
+        }
+        if ranges >= max_ranges { return None; }
+        if ranges > 0 && r_start <= prev_end {
+            if overlaps >= max_ranges { return None; }
+            overlaps += 1;
+        }
+        if r_end > prev_end { prev_end = r_end; }
+        let span = (r_end - r_start) + 1;
+        if span > 1073741824 - total_bytes { return None; }
+        total_bytes += span;
+        ranges += 1;
+        'tws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+        if pos < n {
+            if buf[pos] != b',' { return None; }
+            pos += 1;
+            if pos >= n { return None; }
+        }
+    }
+    if ranges == 0 { return None; }
+    Some((ranges, overlaps, total_bytes))
+}
+
+/// Wave 124-F3: Percent-decoding & traversal-guard scanner (`marbhttp-header-secure/src/uri.rs`).
+#[total]
+pub fn uri_percent_decode_and_canonicalize_loop(buf: &[u8], reject_encoded_slash: bool) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 16384 }
+    ensures { match result { Some((decoded_len, escapes)) ⇒ specs.uri_percent_decode_len_spec(decoded_len, buf.len()) ∧ escapes ≤ buf.len(), None ⇒ true } }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut decoded_len: usize = 0;
+    let mut escapes: usize = 0;
+    while pos < n {
+        let b = buf[pos];
+        if b == 0 || b < 0x21 || b >= 0x7F { return None; }
+        if b == b'%' {
+            if pos + 2 >= n { return None; }
+            let h1 = buf[pos + 1];
+            let h2 = buf[pos + 2];
+            let hi: u8 = if h1 >= b'0' && h1 <= b'9' { h1 - b'0' }
+                else if h1 >= b'A' && h1 <= b'F' { h1 - b'A' + 10 }
+                else if h1 >= b'a' && h1 <= b'f' { h1 - b'a' + 10 }
+                else { return None; };
+            let lo: u8 = if h2 >= b'0' && h2 <= b'9' { h2 - b'0' }
+                else if h2 >= b'A' && h2 <= b'F' { h2 - b'A' + 10 }
+                else if h2 >= b'a' && h2 <= b'f' { h2 - b'a' + 10 }
+                else { return None; };
+            let dec = (hi << 4) | lo;
+            if dec == 0 || dec == b'\r' || dec == b'\n' { return None; }
+            if reject_encoded_slash && (dec == b'/' || dec == b'\\') { return None; }
+            pos += 3;
+            escapes += 1;
+            decoded_len += 1;
+        } else {
+            pos += 1;
+            decoded_len += 1;
+        }
+    }
+    Some((decoded_len, escapes))
+}
+
+/// Wave 124-F3: Redirect hop-chain origin & HTTPS-downgrade policy audit
+/// (`marbhttp-header-secure/src/redirect.rs`, `marbhttp-header-secure/src/origin.rs`).
+#[total]
+pub fn uri_origin_and_redirect_policy_walk_loop(buf: &[u8], max_hops: usize) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 16384 ∧ max_hops ≤ 32 }
+    ensures { match result { Some((hops, cross_origin)) ⇒ specs.uri_redirect_hops_valid_spec(hops, max_hops) ∧ cross_origin ≤ hops, None ⇒ true } }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut hops: usize = 0;
+    let mut cross_origin: usize = 0;
+    let mut prev_https = false;
+    let mut prev_host_s: usize = 0;
+    let mut prev_host_l: usize = 0;
+    while pos < n {
+        if hops >= max_hops { return None; }
+        let is_https = pos + 8 <= n && buf[pos] == b'h' && buf[pos + 1] == b't' && buf[pos + 2] == b't'
+            && buf[pos + 3] == b'p' && buf[pos + 4] == b's' && buf[pos + 5] == b':'
+            && buf[pos + 6] == b'/' && buf[pos + 7] == b'/';
+        let is_http = !is_https && pos + 7 <= n && buf[pos] == b'h' && buf[pos + 1] == b't'
+            && buf[pos + 2] == b't' && buf[pos + 3] == b'p' && buf[pos + 4] == b':'
+            && buf[pos + 5] == b'/' && buf[pos + 6] == b'/';
+        if !is_https && !is_http { return None; }
+        if hops > 0 && prev_https && !is_https { return None; }
+        pos += if is_https { 8 } else { 7 };
+        let hs = pos;
+        'hl: while pos < n && buf[pos] != b'/' && buf[pos] != b'\n' {
+            let b = buf[pos];
+            if b == b'@' || b <= 0x20 || b >= 0x7F { return None; }
+            pos += 1;
+        }
+        let hl = pos - hs;
+        if hl == 0 { return None; }
+        'pl: while pos < n && buf[pos] != b'\n' {
+            let b = buf[pos];
+            if b <= 0x20 || b >= 0x7F { return None; }
+            pos += 1;
+        }
+        if pos < n && buf[pos] == b'\n' { pos += 1; }
+        if hops > 0 {
+            let mut same = (prev_https == is_https) && (prev_host_l == hl);
+            if same {
+                let mut k: usize = 0;
+                'cmp: while k < hl {
+                    if (buf[prev_host_s + k] | 0x20) != (buf[hs + k] | 0x20) { same = false; break; }
+                    k += 1;
+                }
+            }
+            if !same { cross_origin += 1; }
+        }
+        prev_https = is_https;
+        prev_host_s = hs;
+        prev_host_l = hl;
+        hops += 1;
+    }
+    Some((hops, cross_origin))
+}

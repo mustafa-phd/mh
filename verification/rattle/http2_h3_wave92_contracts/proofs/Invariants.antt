@@ -1,7 +1,11 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.http2_h3_wave92_contracts.crate.given use effective_goaway_min_id-given
+from Rattle.http2_h3_wave92_contracts.crate.given use
+    effective_goaway_min_id-given,
+    h2_flow_control_window_trace_loop-given,
+    h2_frame_sequence_header_walk_loop-given,
+    h3_unidirectional_stream_registry_loop-given
 from Rattle.http2_h3_wave92_contracts.specs use min_list_spec
 from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
 from native.List use get_elem?
@@ -15,4 +19,34 @@ effective_goaway_min_id = record {
     × (min_list_spec now.best (drop now.i now.queued_ids.now) ≡ min_list_spec now.initial_id now.queued_ids.now)
     × ((j : ℕ) → j < now.i → (v : ℕ) → get_elem? now.queued_ids.now j ≡ Some v → now.best ≤ v);
   loop-i-measure = λ now. length now.queued_ids - now.i;
+}
+
+abbrev pub h2_flow_control_window_trace_loop {𝓁} : h2_flow_control_window_trace_loop-given {𝓁, _}
+h2_flow_control_window_trace_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.events.now)
+    × (now.pos ≤ now.n)
+    × (now.conn_win ≤ now.max_win)
+    × (now.stream_win ≤ now.max_win)
+    × (now.sent_bytes ≤ now.max_win);
+  loop-pos-measure = λ now. length now.events - now.pos;
+}
+
+abbrev pub h2_frame_sequence_header_walk_loop {𝓁} : h2_frame_sequence_header_walk_loop-given {𝓁, _}
+h2_frame_sequence_header_walk_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.frames ≤ now.max_frames)
+    × (now.payload_total ≤ now.n);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub h3_unidirectional_stream_registry_loop {𝓁} : h3_unidirectional_stream_registry_loop-given {𝓁, _}
+h3_unidirectional_stream_registry_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.stream_types.now)
+    × (now.i ≤ now.n)
+    × (now.grease_count ≤ now.i);
+  loop-i-measure = λ now. length now.stream_types - now.i;
 }

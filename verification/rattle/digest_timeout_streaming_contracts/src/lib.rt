@@ -413,5 +413,332 @@ pub fn secure_sse_stream_budget_step(stream_bytes: u64, chunk_bytes: u64) -> Opt
     }
 }
 
+/// RFC 9530 §2/§3 `Content-Digest` / `Repr-Digest` SFV dictionary strict scanner modeling
+/// `marbhttp-header-secure/src/digest.rs::validate_digest_dict` and
+/// `marbhttp-header-secure/src/digest.rs::is_deprecated_algorithm`: parses `alg=:base64:` members,
+/// rejects deprecated `md5`/`sha` in strict mode, enforces 44-char base64 for `sha-256`
+/// (`specs.rfc9530_sha256_b64_len_spec`) and 88-char for `sha-512` (`specs.rfc9530_sha512_b64_len_spec`),
+/// and validates `specs.rfc9530_entries_bounded_spec`. Returns `Some((entry_count, total_b64))`.
+#[total]
+pub fn rfc9530_digest_dict_strict_scan_loop(
+    buf: &[u8],
+    strict_mode: bool,
+    max_entries: usize,
+) -> Option<(usize, usize)>
+    ensures { (cnt b64 : ℕ) → result ≡ Some (cnt, b64) → (specs.rfc9530_entries_bounded_spec cnt max_entries ≡ true) × (b64 ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 { return None; }
+    let mut pos: usize = 0;
+    let mut cnt: usize = 0;
+    let mut total_b64: usize = 0;
+    while pos < n {
+        let mut ws0 = pos;
+        while ws0 < n && (buf[ws0] == b' ' || buf[ws0] == b'\t') { ws0 += 1; }
+        pos = ws0;
+        if pos >= n || cnt >= max_entries { return None; }
+        let kstart = pos;
+        let b0 = buf[pos];
+        if !((b0 >= b'a' && b0 <= b'z') || b0 == b'*') { return None; }
+        let mut ki = pos + 1;
+        while ki < n && buf[ki] != b'=' {
+            let b = buf[ki];
+            let ok = (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9')
+                || b == b'_' || b == b'-' || b == b'.' || b == b'*';
+            if !ok { return None; }
+            ki += 1;
+        }
+        let klen = ki - kstart;
+        if klen == 0 || klen > 64 || ki + 2 >= n || buf[ki] != b'=' || buf[ki + 1] != b':' { return None; }
+        if strict_mode && klen == 3 {
+            let a0 = buf[kstart];
+            let a1 = buf[kstart + 1];
+            let a2 = buf[kstart + 2];
+            if (a0 == b'm' && a1 == b'd' && a2 == b'5') || (a0 == b's' && a1 == b'h' && a2 == b'a') {
+                return None;
+            }
+        }
+        let bstart = ki + 2;
+        let mut bi = bstart;
+        while bi < n && buf[bi] != b':' {
+            let b = buf[bi];
+            let ok = (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z')
+                || (b >= b'0' && b <= b'9') || b == b'+' || b == b'/' || b == b'=';
+            if !ok { return None; }
+            bi += 1;
+        }
+        if bi >= n || buf[bi] != b':' { return None; }
+        let b64_len = bi - bstart;
+        if b64_len == 0 || (b64_len % 4) != 0 { return None; }
+        if strict_mode && klen == 7 && buf[kstart] == b's' && buf[kstart + 4] == b'2' && buf[kstart + 6] == b'6' {
+            if b64_len != 44 { return None; }
+        }
+        if strict_mode && klen == 7 && buf[kstart] == b's' && buf[kstart + 4] == b'5' && buf[kstart + 6] == b'2' {
+            if b64_len != 88 { return None; }
+        }
+        total_b64 += b64_len;
+        cnt += 1;
+        pos = bi + 1;
+        let mut ws1 = pos;
+        while ws1 < n && (buf[ws1] == b' ' || buf[ws1] == b'\t') { ws1 += 1; }
+        pos = ws1;
+        if pos < n {
+            if buf[pos] != b',' { return None; }
+            pos += 1;
+            if pos >= n { return None; }
+        }
+    }
+    if cnt == 0 { return None; }
+    Some((cnt, total_b64))
+}
+
+/// RFC 9530 §4 `Want-Content-Digest` / `Want-Repr-Digest` SFV dictionary scanner modeling
+/// `marbhttp-header-secure/src/digest.rs::validate_want_digest_dict`: parses `alg=pref` entries,
+/// validates SFV key (`specs.rfc9530_sfv_key_byte_spec`), integer preference `0..=10`
+/// (`specs.rfc9530_want_pref_valid_spec`), and entry count (`specs.rfc9530_entries_bounded_spec`).
+/// Returns `Some((entry_count, max_pref))`.
+#[total]
+pub fn rfc9530_want_digest_dict_scan_loop(
+    buf: &[u8],
+    max_entries: usize,
+) -> Option<(usize, u8)>
+    ensures { (cnt mp : ℕ) → result ≡ Some (cnt, mp) → (specs.rfc9530_entries_bounded_spec cnt max_entries ≡ true) × (specs.rfc9530_want_pref_valid_spec mp ≡ true) }
+{
+    let n = buf.len();
+    if n == 0 { return None; }
+    let mut pos: usize = 0;
+    let mut cnt: usize = 0;
+    let mut max_pref: u8 = 0;
+    while pos < n {
+        let mut ws0 = pos;
+        while ws0 < n && (buf[ws0] == b' ' || buf[ws0] == b'\t') { ws0 += 1; }
+        pos = ws0;
+        if pos >= n || cnt >= max_entries { return None; }
+        let b0 = buf[pos];
+        if !((b0 >= b'a' && b0 <= b'z') || b0 == b'*') { return None; }
+        let mut ki = pos + 1;
+        while ki < n && buf[ki] != b'=' {
+            let b = buf[ki];
+            let ok = (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9')
+                || b == b'_' || b == b'-' || b == b'.' || b == b'*';
+            if !ok { return None; }
+            ki += 1;
+        }
+        if ki + 1 >= n || buf[ki] != b'=' { return None; }
+        let vstart = ki + 1;
+        let mut vi = vstart;
+        let mut pref: u16 = 0;
+        while vi < n && buf[vi] >= b'0' && buf[vi] <= b'9' {
+            pref = pref * 10 + ((buf[vi] - b'0') as u16);
+            if pref > 10 { return None; }
+            vi += 1;
+        }
+        if vi == vstart || pref > 10 { return None; }
+        let p8 = pref as u8;
+        if p8 > max_pref { max_pref = p8; }
+        cnt += 1;
+        pos = vi;
+        let mut ws1 = pos;
+        while ws1 < n && (buf[ws1] == b' ' || buf[ws1] == b'\t') { ws1 += 1; }
+        pos = ws1;
+        if pos < n {
+            if buf[pos] != b',' { return None; }
+            pos += 1;
+            if pos >= n { return None; }
+        }
+    }
+    if cnt == 0 { return None; }
+    Some((cnt, max_pref))
+}
+
+/// Streaming SHA-256 / SHA-512 body-chunk digest accumulator modeling `marbhttp-body/src/digest.rs`:
+/// walks chunk lengths, enforces cumulative byte ceiling `max_total_bytes`
+/// (`specs.streaming_digest_total_admit_spec`), computes exact 64-byte compression block count
+/// (`specs.streaming_digest_blocks_bounded_spec`), and returns `Some((total_bytes, blocks_64, rem))`.
+#[total]
+pub fn streaming_digest_chunk_feed_loop(
+    chunk_lens: &[usize],
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    ensures { (tot blks rem : ℕ) → result ≡ Some (tot, blks, rem) → (tot ≤ max_total_bytes) × (rem < 64) }
+{
+    let n = chunk_lens.len();
+    let mut i: usize = 0;
+    let mut total: usize = 0;
+    let mut blocks: usize = 0;
+    let mut pending: usize = 0;
+    while i < n {
+        let clen = chunk_lens[i];
+        if clen > max_total_bytes - total { return None; }
+        total += clen;
+        let combined = pending + clen;
+        blocks += combined / 64;
+        pending = combined % 64;
+        i += 1;
+    }
+    Some((total, blocks, pending))
+}
+
+/// Wave 124-F3: RFC 9530 `Content-Digest` / `Repr-Digest` strict Base64 length & padding
+/// verification for `sha-256` (44 chars) and `sha-512` (88 chars)
+/// (`marbhttp-header-secure/src/digest.rs`).
+#[total]
+pub fn rfc9530_repr_digest_base64_verify_loop(buf: &[u8], max_entries: usize) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 8192 ∧ max_entries ≤ 16 }
+    ensures { match result { Some((entries, strong_mask)) ⇒ entries ≤ max_entries ∧ strong_mask ≤ 3, None ⇒ true } }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut entries: usize = 0;
+    let mut strong_mask: usize = 0;
+    while pos < n {
+        'ws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t' || buf[pos] == b',') { pos += 1; }
+        if pos >= n { break; }
+        let ks = pos;
+        'kn: while pos < n && buf[pos] != b'=' {
+            let b = buf[pos];
+            if !((b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') || b == b'-') { return None; }
+            pos += 1;
+        }
+        let kl = pos - ks;
+        if kl == 0 || pos + 2 > n || buf[pos] != b'=' || buf[pos + 1] != b':' { return None; }
+        pos += 2;
+        let bs = pos;
+        'b64: while pos < n && buf[pos] != b':' {
+            let b = buf[pos];
+            let ok = (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9')
+                || b == b'+' || b == b'/' || b == b'=';
+            if !ok { return None; }
+            pos += 1;
+        }
+        let bl = pos - bs;
+        if pos >= n || buf[pos] != b':' || bl == 0 || bl % 4 != 0 { return None; }
+        pos += 1;
+        if kl == 7 && buf[ks] == b's' && buf[ks + 4] == b'2' && buf[ks + 5] == b'5' && buf[ks + 6] == b'6' {
+            if bl != 44 || buf[bs + 43] != b'=' { return None; }
+            strong_mask |= 1;
+        } else if kl == 7 && buf[ks] == b's' && buf[ks + 4] == b'5' && buf[ks + 5] == b'1' && buf[ks + 6] == b'2' {
+            if bl != 88 || buf[bs + 86] != b'=' || buf[bs + 87] != b'=' { return None; }
+            strong_mask |= 2;
+        }
+        if entries >= max_entries { return None; }
+        entries += 1;
+        'tws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+        if pos < n && buf[pos] != b',' { return None; }
+    }
+    if entries == 0 { return None; }
+    Some((entries, strong_mask))
+}
+
+/// Wave 124-F3: W3C `Server-Timing` header metric list parser (`metric;dur=12.3;desc="..."`)
+/// (`marbhttp-header-secure/src/server_timing.rs`).
+#[total]
+pub fn server_timing_metrics_list_fsm_loop(buf: &[u8], max_metrics: usize) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 8192 ∧ max_metrics ≤ 64 }
+    ensures { match result { Some((metrics, with_dur)) ⇒ metrics ≤ max_metrics ∧ with_dur ≤ metrics, None ⇒ true } }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut metrics: usize = 0;
+    let mut with_dur: usize = 0;
+    while pos < n {
+        'ws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t' || buf[pos] == b',') { pos += 1; }
+        if pos >= n { break; }
+        let ms = pos;
+        'mn: while pos < n && buf[pos] != b';' && buf[pos] != b',' && buf[pos] != b' ' && buf[pos] != b'\t' {
+            let b = buf[pos];
+            if !((b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'-' || b == b'_') { return None; }
+            pos += 1;
+        }
+        if pos == ms || metrics >= max_metrics { return None; }
+        let mut saw_dur = false;
+        'params: while pos < n && buf[pos] != b',' {
+            'pws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+            if pos >= n || buf[pos] == b',' { break; }
+            if buf[pos] != b';' { return None; }
+            pos += 1;
+            'kws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+            let ks = pos;
+            'kn: while pos < n && buf[pos] != b'=' && buf[pos] != b';' && buf[pos] != b',' { pos += 1; }
+            let kl = pos - ks;
+            if kl == 0 || pos >= n || buf[pos] != b'=' { return None; }
+            pos += 1;
+            if kl == 3 && (buf[ks] | 0x20) == b'd' && (buf[ks + 2] | 0x20) == b'r' {
+                let mut digs: usize = 0;
+                let mut dots: usize = 0;
+                'num: while pos < n && ((buf[pos] >= b'0' && buf[pos] <= b'9') || buf[pos] == b'.') {
+                    if buf[pos] == b'.' { dots += 1; if dots > 1 { return None; } }
+                    else { digs += 1; }
+                    pos += 1;
+                }
+                if digs == 0 { return None; }
+                saw_dur = true;
+            } else if pos < n && buf[pos] == b'"' {
+                pos += 1;
+                let mut closed = false;
+                'qs: while pos < n {
+                    if buf[pos] == b'"' { pos += 1; closed = true; break; }
+                    if buf[pos] < 0x20 || buf[pos] == 0x7F { return None; }
+                    pos += 1;
+                }
+                if !closed { return None; }
+            } else {
+                'vt: while pos < n && buf[pos] != b';' && buf[pos] != b',' && buf[pos] != b' ' { pos += 1; }
+            }
+        }
+        metrics += 1;
+        if saw_dur { with_dur += 1; }
+    }
+    if metrics == 0 { return None; }
+    Some((metrics, with_dur))
+}
+
+/// Wave 124-F3: RFC 9218 `Priority` header Structured Fields dictionary parser (`u=0..7, i`)
+/// (`marbhttp-header-secure/src/priority.rs`).
+#[total]
+pub fn rfc9218_priority_header_dict_fsm_loop(buf: &[u8]) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 1024 }
+    ensures { match result { Some((urgency, incremental)) ⇒ urgency ≤ 7 ∧ incremental ≤ 1, None ⇒ true } }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut urgency: usize = 3;
+    let mut incremental: usize = 0;
+    while pos < n {
+        'ws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t' || buf[pos] == b',') { pos += 1; }
+        if pos >= n { break; }
+        let ks = pos;
+        'kn: while pos < n && buf[pos] != b'=' && buf[pos] != b',' && buf[pos] != b' ' && buf[pos] != b'\t' {
+            let b = buf[pos];
+            if !((b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') || b == b'-' || b == b'_') { return None; }
+            pos += 1;
+        }
+        let kl = pos - ks;
+        if kl == 0 { return None; }
+        if kl == 1 && buf[ks] == b'u' {
+            if pos + 2 > n || buf[pos] != b'=' { return None; }
+            pos += 1;
+            let d = buf[pos];
+            if d < b'0' || d > b'7' { return None; }
+            urgency = (d - b'0') as usize;
+            pos += 1;
+        } else if kl == 1 && buf[ks] == b'i' {
+            if pos < n && buf[pos] == b'=' {
+                if pos + 3 > n || buf[pos + 1] != b'?' { return None; }
+                let bv = buf[pos + 2];
+                if bv == b'0' { incremental = 0; } else if bv == b'1' { incremental = 1; } else { return None; }
+                pos += 3;
+            } else {
+                incremental = 1;
+            }
+        } else {
+            'skip: while pos < n && buf[pos] != b',' { pos += 1; }
+        }
+        'tws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+        if pos < n && buf[pos] != b',' { return None; }
+    }
+    Some((urgency, incremental))
+}
+
 
 

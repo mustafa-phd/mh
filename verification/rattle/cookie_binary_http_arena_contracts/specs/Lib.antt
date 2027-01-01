@@ -57,4 +57,51 @@ abbrev pub arena_slot_in_bounds_spec : ℕ → ℕ → ℕ → Bool
 arena_slot_in_bounds_spec off len cap =
   leb off cap && leb len (cap - off)
 
+abbrev pub cookie_name_tchar_spec : ℕ → Bool
+cookie_name_tchar_spec b =
+  (leb 48 b && leb b 57)
+    || (leb 65 b && leb b 90)
+    || (leb 97 b && leb b 122)
+    || eqb b 33 || eqb b 35 || eqb b 36 || eqb b 37 || eqb b 38
+    || eqb b 39 || eqb b 42 || eqb b 43 || eqb b 45 || eqb b 46
+    || eqb b 94 || eqb b 95 || eqb b 96 || eqb b 124 || eqb b 126
+
+abbrev pub cookie_pair_count_admit_spec : ℕ → ℕ → Option ℕ
+cookie_pair_count_admit_spec count max_pairs =
+  cond (leb (count + 1) max_pairs) (Some (count + 1)) None
+
+abbrev pub cookie_attr_name_byte_spec : ℕ → Bool
+cookie_attr_name_byte_spec b =
+  (leb 65 b && leb b 90) || (leb 97 b && leb b 122) || eqb b 45
+
+abbrev pub cookie_max_age_digits_valid_spec : ℕ → Bool
+cookie_max_age_digits_valid_spec digits = leb 1 digits && leb digits 18
+
+abbrev pub cookie_samesite_code_valid_spec : ℕ → Bool
+cookie_samesite_code_valid_spec code = leb code 3
+
+abbrev pub cookie_prefix_kind_spec : Bool → Bool → ℕ
+cookie_prefix_kind_spec is_host is_secure =
+  cond is_host 2 (cond is_secure 1 0)
+
+abbrev pub cookie_partitioned_requires_secure_spec : Bool → Bool → Bool
+cookie_partitioned_requires_secure_spec partitioned is_secure =
+  cond partitioned is_secure true
+
+abbrev pub cookie_domain_label_char_spec : ℕ → Bool
+cookie_domain_label_char_spec b =
+  (leb 48 b && leb b 57)
+    || (leb 65 b && leb b 90)
+    || (leb 97 b && leb b 122)
+    || eqb b 45 || eqb b 46
+
+abbrev pub bhttp_varint_len_valid_spec : ℕ → Bool
+bhttp_varint_len_valid_spec enc_len =
+  eqb enc_len 1 || eqb enc_len 2 || eqb enc_len 4 || eqb enc_len 8
+
+abbrev pub bhttp_section_budget_admit_spec : ℕ → ℕ → ℕ → Option ℕ
+bhttp_section_budget_admit_spec used add max_bytes =
+  cond (leb used max_bytes && leb add (max_bytes - used)) (Some (used + add)) None
+
+
 

@@ -2,6 +2,13 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.chunked_body_contracts.crate.given use
+    chunked_ext_and_quoted_val_scan_loop-given,
+    chunked_trailer_section_parse_loop-given,
+    chunked_full_stream_state_machine_loop-given,
+    chunked_hex_size_strict_parse_loop-given,
+    chunked_incremental_feed_resume_fsm_loop-given,
+    chunked_trailer_allowlist_filter_loop-given,
+    chunked_multi_extension_quoted_unescape_loop-given,
     chunked_trailer_headers_scan_loop-given,
     accumulate_chunk_hex_digits_bounded-given,
     chunked_stream_frame_walk_slice-given,
@@ -262,4 +269,125 @@ chunked_trailer_headers_scan_loop = record {
     (now.n ≡ length now.buf.now)
     × (now.scan_pos ≤ now.n);
   loop-scan_pos-measure = λ now. length now.buf - now.scan_pos;
+}
+
+abbrev pub chunked_ext_and_quoted_val_scan_loop {𝓁} : chunked_ext_and_quoted_val_scan_loop-given {𝓁, _}
+chunked_ext_and_quoted_val_scan_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.start ≤ now.pos)
+    × (now.pos ≤ now.n);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-bws1 = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.bws1)
+    × (now.bws1 ≤ now.n);
+  loop-bws1-measure = λ now. length now.buf - now.bws1;
+  loop-bws2 = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.bws2)
+    × (now.bws2 ≤ now.n);
+  loop-bws2-measure = λ now. length now.buf - now.bws2;
+  loop-ni = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.name_start ≤ now.ni)
+    × (now.ni ≤ now.n);
+  loop-ni-measure = λ now. length now.buf - now.ni;
+  loop-bws3 = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.bws3)
+    × (now.bws3 ≤ now.n);
+  loop-bws3-measure = λ now. length now.buf - now.bws3;
+  loop-bws4 = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.bws4)
+    × (now.bws4 ≤ now.n);
+  loop-bws4-measure = λ now. length now.buf - now.bws4;
+  loop-qi = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.qi)
+    × (now.qi ≤ now.n);
+  loop-qi-measure = λ now. length now.buf - now.qi;
+  loop-vi = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.vstart ≤ now.vi)
+    × (now.vi ≤ now.n);
+  loop-vi-measure = λ now. length now.buf - now.vi;
+}
+
+abbrev pub chunked_trailer_section_parse_loop {𝓁} : chunked_trailer_section_parse_loop-given {𝓁, _}
+chunked_trailer_section_parse_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.start ≤ now.pos)
+    × (now.pos ≤ now.n)
+    × (now.count ≤ now.max_trailers)
+    × (now.total_bytes ≤ now.max_trailer_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-ni = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.line_start ≤ now.ni)
+    × (now.ni ≤ now.n);
+  loop-ni-measure = λ now. length now.buf - now.ni;
+  loop-vi = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.ni ≤ now.vi)
+    × (now.vi ≤ now.n);
+  loop-vi-measure = λ now. length now.buf - now.vi;
+}
+
+abbrev pub chunked_full_stream_state_machine_loop {𝓁} : chunked_full_stream_state_machine_loop-given {𝓁, _}
+chunked_full_stream_state_machine_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.payload ≤ now.max_body);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-hi = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.hex_start ≤ now.hi)
+    × (now.hi ≤ now.n)
+    × (now.digits ≤ 16)
+    × (now.sz ≤ now.max_chunk_size);
+  loop-hi-measure = λ now. length now.buf - now.hi;
+}
+
+abbrev pub chunked_hex_size_strict_parse_loop {𝓁} : chunked_hex_size_strict_parse_loop-given {𝓁, _}
+chunked_hex_size_strict_parse_loop = record {
+  loop-hi = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.hi ≤ now.n)
+    × (now.digits ≤ 16)
+    × (now.sz ≤ now.max_chunk_size);
+  loop-hi-measure = λ now. length now.buf - now.hi;
+}
+
+abbrev pub chunked_incremental_feed_resume_fsm_loop {𝓁} : chunked_incremental_feed_resume_fsm_loop-given {𝓁, _}
+chunked_incremental_feed_resume_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.state ≤ 4) × (now.body_bytes ≤ now.max_body);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub chunked_trailer_allowlist_filter_loop {𝓁} : chunked_trailer_allowlist_filter_loop-given {𝓁, _}
+chunked_trailer_allowlist_filter_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.accepted ≤ now.max_trailers);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  tn = λ now. (now.n ≡ length now.buf.now) × (now.ns ≤ now.pos) × (now.pos ≤ now.n);
+  tn-measure = λ now. length now.buf - now.pos;
+  tv = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  tv-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub chunked_multi_extension_quoted_unescape_loop {𝓁} : chunked_multi_extension_quoted_unescape_loop-given {𝓁, _}
+chunked_multi_extension_quoted_unescape_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.exts ≤ now.max_exts) × (now.unescaped_len ≤ now.n);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  bws = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  bws-measure = λ now. length now.buf - now.pos;
+  en = λ now. (now.n ≡ length now.buf.now) × (now.ns ≤ now.pos) × (now.pos ≤ now.n);
+  en-measure = λ now. length now.buf - now.pos;
+  qs = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  qs-measure = λ now. length now.buf - now.pos;
+  vt = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  vt-measure = λ now. length now.buf - now.pos;
 }

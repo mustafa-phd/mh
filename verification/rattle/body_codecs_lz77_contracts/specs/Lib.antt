@@ -1,6 +1,6 @@
 from Prim.Native.Nat use suc
 from RattleGenerated.Prelude use
-    Bool, List, [], bit_and, bit_xor, cond, drop, eqb, leb, ltb, not, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌/◌, ◌∷◌
+    Bool, List, [], bit_and, bit_xor, cond, drop, eqb, leb, ltb, not, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌∷◌
 
 abbrev pub find_dash_dash_go : ℕ → List ℕ → ℕ
 find_dash_dash_go idx [] = idx
@@ -106,4 +106,36 @@ brotli_command_code_valid_spec cmd = ltb cmd 704
 
 abbrev pub brotli_metablock_len_valid_spec : ℕ → ℕ → Bool
 brotli_metablock_len_valid_spec mlen max_out = leb mlen 16777216 && leb mlen max_out
+
+abbrev pub zstd_huffman_max_weight_spec : ℕ → Bool
+zstd_huffman_max_weight_spec w = leb w 11
+
+abbrev pub zstd_huffman_weight_slot_spec : ℕ → ℕ
+zstd_huffman_weight_slot_spec w = cond (eqb w 0) 0 (2 ^ (w - 1))
+
+abbrev pub zstd_huffman_kraft_valid_spec : ℕ → ℕ → Bool
+zstd_huffman_kraft_valid_spec kraft max_bits =
+  leb 1 max_bits && leb max_bits 11 && eqb kraft (2 ^ max_bits)
+
+abbrev pub zstd_large_window_log_valid_spec : ℕ → Bool
+zstd_large_window_log_valid_spec wlog = leb 10 wlog && leb wlog 31
+
+abbrev pub zstd_block_size_bounded_spec : ℕ → ℕ → Bool
+zstd_block_size_bounded_spec bsize win_bytes =
+  leb bsize 131072 && leb bsize win_bytes
+
+abbrev pub brotli_kraft_target_spec : ℕ → Bool
+brotli_kraft_target_spec kraft = eqb kraft 32768
+
+abbrev pub brotli_large_window_bits_valid_spec : ℕ → Bool
+brotli_large_window_bits_valid_spec wbits = leb 10 wbits && leb wbits 30
+
+abbrev pub brotli_dist_cache_idx_valid_spec : ℕ → Bool
+brotli_dist_cache_idx_valid_spec idx = ltb idx 16
+
+abbrev pub deflate_kraft_target_spec : ℕ → Bool
+deflate_kraft_target_spec kraft = eqb kraft 32768
+
+abbrev pub deflate_code_len_valid_spec : ℕ → Bool
+deflate_code_len_valid_spec clen = leb clen 15
 

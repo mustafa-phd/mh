@@ -2194,3 +2194,304 @@ pub fn masque_connect_ip_reconcile_loop(
     Some((na, remaining))
 }
 
+/// RFC 9114 §7.2.4 HTTP/3 SETTINGS frame strict parser modeling `marbhttp-h3/src/conn.rs::H3Connection`:
+/// decodes QUIC varint `(id, value)` pairs, rejects forbidden HTTP/2 setting IDs `0x02..=0x05`
+/// (`specs.h3_setting_id_forbidden_h2_spec`), rejects duplicate setting IDs, validates boolean
+/// `ENABLE_CONNECT_PROTOCOL` (`0x08`) / `H3_DATAGRAM` (`0x33`) (`specs.h3_setting_enable_connect_valid_spec`),
+/// and tracks `QPACK_MAX_TABLE_CAPACITY` (`0x01`), `MAX_FIELD_SECTION_SIZE` (`0x06`), and
+/// `QPACK_BLOCKED_STREAMS` (`0x07`). Returns `Some((count, qpack_cap, max_fs, blocked_streams))`.
+#[total]
+pub fn h3_settings_frame_strict_parse_loop(
+    buf: &[u8],
+    max_settings: usize,
+) -> Option<(usize, u64, u64, u64)>
+    requires { max_settings ≤ 32 }
+    ensures { (cnt qcap mfs blk : ℕ) → result ≡ Some (cnt, qcap, mfs, blk) → (specs.h3_settings_count_bounded_spec cnt max_settings ≡ true) }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut cnt: usize = 0;
+    let mut seen: [u64; 32] = [0; 32];
+    let mut qpack_cap: u64 = 0;
+    let mut max_fs: u64 = 4_611_686_018_427_387_903;
+    let mut blocked: u64 = 0;
+    while pos < n {
+        if cnt >= max_settings { return None; }
+        let b0 = buf[pos];
+        let tag0 = b0 >> 6;
+        let len0: usize = if tag0 == 0 { 1 } else if tag0 == 1 { 2 } else if tag0 == 2 { 4 } else { 8 };
+        if len0 > n - pos { return None; }
+        let mut id: u64 = (b0 & 0x3f) as u64;
+        let mut k0: usize = 1;
+        while k0 < len0 {
+            id = (id << 8) | (buf[pos + k0] as u64);
+            k0 += 1;
+        }
+        pos += len0;
+        if pos >= n { return None; }
+        let b1 = buf[pos];
+        let tag1 = b1 >> 6;
+        let len1: usize = if tag1 == 0 { 1 } else if tag1 == 1 { 2 } else if tag1 == 2 { 4 } else { 8 };
+        if len1 > n - pos { return None; }
+        let mut val: u64 = (b1 & 0x3f) as u64;
+        let mut k1: usize = 1;
+        while k1 < len1 {
+            val = (val << 8) | (buf[pos + k1] as u64);
+            k1 += 1;
+        }
+        pos += len1;
+        if id == 2 || id == 3 || id == 4 || id == 5 { return None; }
+        let mut dup_i: usize = 0;
+        while dup_i < cnt {
+            if seen[dup_i] == id { return None; }
+            dup_i += 1;
+        }
+        seen[cnt] = id;
+        if id == 1 {
+            qpack_cap = val;
+        } else if id == 6 {
+            max_fs = val;
+        } else if id == 7 {
+            blocked = val;
+        } else if id == 8 || id == 0x33 {
+            if val > 1 { return None; }
+        }
+        cnt += 1;
+    }
+    Some((cnt, qpack_cap, max_fs, blocked))
+}
+
+/// RFC 9114 §4.1 HTTP/3 request/response stream frame ordering FSM modeling
+/// `marbhttp-h3/src/conn.rs::H3Event`: walks `(frame_type, payload_len)` pairs on a bidirectional
+/// request stream, rejecting reserved HTTP/2 frames (`specs.h3_is_reserved_h2_frame_type_spec`)
+/// and control-only frames (`specs.h3_control_only_frame_spec`), allowing GREASE frames
+/// (`specs.h3_is_grease_frame_type_spec`), enforcing `HEADERS(1) -> DATA(0)* -> optional trailing HEADERS(1)`
+/// (`specs.h3_req_fsm_state_valid_spec`), and capping total DATA payload <= `max_body`.
+/// Returns `Some((final_state, data_frames, data_bytes))`.
+#[total]
+pub fn h3_request_stream_frame_fsm_loop(
+    ftypes: &[u64],
+    flens: &[u64],
+    max_body: u64,
+) -> Option<(u8, usize, u64)>
+    requires { length ftypes.now ≡ length flens.now }
+    ensures { (st df db : ℕ) → result ≡ Some (st, df, db) → (specs.h3_req_fsm_state_valid_spec st ≡ true) × (db ≤ max_body) × (df ≤ length ftypes.now) }
+{
+    let n = ftypes.len();
+    let mut i: usize = 0;
+    let mut state: u8 = 0;
+    let mut data_frames: usize = 0;
+    let mut data_bytes: u64 = 0;
+    while i < n {
+        let ft = ftypes[i];
+        let fl = flens[i];
+        if ft == 2 || ft == 6 || ft == 8 || ft == 9 { return None; }
+        if ft == 3 || ft == 4 || ft == 7 || ft == 13 { return None; }
+        if ft == 1 {
+            if state == 0 {
+                state = 1;
+            } else if state == 1 || state == 2 {
+                state = 3;
+            } else {
+                return None;
+            }
+        } else if ft == 0 {
+            if state == 0 || state == 3 { return None; }
+            if fl > max_body - data_bytes { return None; }
+            data_bytes += fl;
+            data_frames += 1;
+            state = 2;
+        } else if ft >= 33 && ((ft - 33) % 31) == 0 {
+            // GREASE frame ignored in any state
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    if state == 0 { return None; }
+    Some((state, data_frames, data_bytes))
+}
+
+/// Wave 124-F3: RFC 9114 §6.2.1 HTTP/3 control stream FSM: requires initial SETTINGS,
+/// rejects duplicate SETTINGS, rejects DATA/HEADERS, enforces GOAWAY monotonicity
+/// (`marbhttp-h3/src/conn.rs`, `marbhttp-h3/src/conn_state.rs`).
+#[total]
+pub fn h3_control_stream_frames_fsm_loop(buf: &[u8]) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 32768 }
+    ensures { match result { Some((frames, goaway_count)) ⇒ frames ≤ 512 ∧ goaway_count ≤ frames, None ⇒ true } }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut frames: usize = 0;
+    let mut saw_settings = false;
+    let mut goaway_count: usize = 0;
+    let mut last_goaway: usize = 2147483647;
+    while pos + 2 <= n {
+        let ftype = buf[pos] as usize;
+        let flen = (buf[pos + 1] & 0x3F) as usize;
+        pos += 2;
+        if flen > n - pos { return None; }
+        if !saw_settings {
+            if ftype != 0x04 { return None; }
+            saw_settings = true;
+        } else if ftype == 0x04 {
+            return None;
+        } else if ftype == 0x00 || ftype == 0x01 || ftype == 0x05 {
+            return None;
+        } else if ftype == 0x02 || ftype == 0x06 || ftype == 0x08 || ftype == 0x09 {
+            return None;
+        } else if ftype == 0x07 {
+            if flen == 0 { return None; }
+            let gid = (buf[pos] & 0x3F) as usize;
+            if goaway_count > 0 && gid > last_goaway { return None; }
+            last_goaway = gid;
+            goaway_count += 1;
+        } else if ftype == 0x03 || ftype == 0x0D {
+            if flen == 0 { return None; }
+        } else if ftype >= 0x21 && ((ftype - 0x21) % 0x1F) == 0 {
+            // GREASE frame allowed after SETTINGS
+        } else {
+            return None;
+        }
+        pos += flen;
+        if frames >= 512 { return None; }
+        frames += 1;
+    }
+    if pos != n || !saw_settings { return None; }
+    Some((frames, goaway_count))
+}
+
+/// Wave 124-F3: RFC 9297 / WebTransport Capsule Protocol framing walk over H3 DATA stream
+/// (`marbhttp-h3/src/webtransport.rs`).
+#[total]
+pub fn h3_webtransport_capsule_stream_loop(buf: &[u8], max_capsules: usize) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 65536 ∧ max_capsules ≤ 512 }
+    ensures { match result { Some((capsules, closed)) ⇒ capsules ≤ max_capsules ∧ closed ≤ 1, None ⇒ true } }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut capsules: usize = 0;
+    let mut closed: usize = 0;
+    while pos + 2 <= n {
+        if closed == 1 { return None; }
+        let ctype = buf[pos] as usize;
+        let clen = (buf[pos + 1] & 0x3F) as usize;
+        pos += 2;
+        if clen > n - pos { return None; }
+        if ctype == 0x00 {
+            // DATAGRAM capsule
+        } else if ctype == 0x28 {
+            // CLOSE_WEBTRANSPORT_SESSION: 4-byte error code + UTF-8 reason
+            if clen < 4 { return None; }
+            closed = 1;
+        } else if ctype == 0x78 {
+            // DRAIN_WEBTRANSPORT_SESSION: empty payload
+            if clen != 0 { return None; }
+        } else {
+            // Unknown capsule skipped per RFC 9297 §3.2
+        }
+        pos += clen;
+        if capsules >= max_capsules { return None; }
+        capsules += 1;
+    }
+    if pos != n { return None; }
+    Some((capsules, closed))
+}
+
+/// Wave 124-F3: RFC 9298/9484 MASQUE CONNECT-UDP context-ID=0 datagram & CONNECT-IP
+/// capsule prefix validation (`marbhttp-h3/src/masque.rs`).
+#[total]
+pub fn h3_masque_connect_udp_and_ip_fsm_loop(buf: &[u8], max_dgrams: usize) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 65536 ∧ max_dgrams ≤ 512 }
+    ensures { match result { Some((dgrams, payload_bytes)) ⇒ dgrams ≤ max_dgrams ∧ payload_bytes ≤ buf.len(), None ⇒ true } }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut dgrams: usize = 0;
+    let mut payload_bytes: usize = 0;
+    while pos + 3 <= n {
+        let qsid = buf[pos] as usize;
+        let ctx_id = buf[pos + 1] as usize;
+        let plen = (buf[pos + 2] & 0x3F) as usize;
+        pos += 3;
+        if qsid > 63 || plen > n - pos { return None; }
+        if ctx_id == 0 {
+            // Context ID 0 = raw UDP/IP payload
+            payload_bytes += plen;
+        } else if ctx_id == 1 {
+            // IPv4 address assign: 4-byte IP + 1-byte prefix <= 32
+            if plen != 5 || buf[pos + 4] > 32 { return None; }
+            payload_bytes += plen;
+        } else if ctx_id == 2 {
+            // IPv6 address assign: 16-byte IP + 1-byte prefix <= 128
+            if plen != 17 || buf[pos + 16] > 128 { return None; }
+            payload_bytes += plen;
+        } else {
+            return None;
+        }
+        pos += plen;
+        if dgrams >= max_dgrams { return None; }
+        dgrams += 1;
+    }
+    if pos != n { return None; }
+    Some((dgrams, payload_bytes))
+}
+
+/// Wave 124-F3: RFC 9000 §17 QUIC coalesced long/short packet header walk enforcing fixed bit=1,
+/// DCID/SCID length <= 20, token bounds, and payload bounds (`marbhttp-h3/src/quic.rs`,
+/// `marbhttp-h3/src/transport.rs`).
+#[total]
+pub fn quic_initial_and_short_header_walk_loop(buf: &[u8], max_packets: usize) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 65536 ∧ max_packets ≤ 64 }
+    ensures { match result { Some((packets, long_pkts)) ⇒ packets ≤ max_packets ∧ long_pkts ≤ packets, None ⇒ true } }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut packets: usize = 0;
+    let mut long_pkts: usize = 0;
+    while pos < n {
+        if packets >= max_packets { return None; }
+        let first = buf[pos];
+        if (first & 0x40) == 0 { return None; }
+        let is_long = (first & 0x80) != 0;
+        pos += 1;
+        if is_long {
+            if pos + 5 > n { return None; }
+            let ver = ((buf[pos] as usize) << 24) | ((buf[pos + 1] as usize) << 16)
+                | ((buf[pos + 2] as usize) << 8) | (buf[pos + 3] as usize);
+            if ver != 1 && ver != 0x6B3343CF { return None; }
+            pos += 4;
+            let dcid_len = buf[pos] as usize;
+            pos += 1;
+            if dcid_len > 20 || dcid_len > n - pos { return None; }
+            pos += dcid_len;
+            if pos >= n { return None; }
+            let scid_len = buf[pos] as usize;
+            pos += 1;
+            if scid_len > 20 || scid_len > n - pos { return None; }
+            pos += scid_len;
+            let pkt_type = (first >> 4) & 0x03;
+            if pkt_type == 0 {
+                if pos >= n { return None; }
+                let tok_len = (buf[pos] & 0x3F) as usize;
+                pos += 1;
+                if tok_len > n - pos { return None; }
+                pos += tok_len;
+            }
+            if pos >= n { return None; }
+            let plen = (buf[pos] & 0x3F) as usize;
+            pos += 1;
+            if plen == 0 || plen > n - pos { return None; }
+            pos += plen;
+            long_pkts += 1;
+        } else {
+            // Short header packet consumes remainder of UDP datagram
+            if pos + 8 > n { return None; }
+            pos = n;
+        }
+        packets += 1;
+    }
+    if packets == 0 { return None; }
+    Some((packets, long_pkts))
+}
+

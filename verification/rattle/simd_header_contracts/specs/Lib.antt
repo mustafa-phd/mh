@@ -49,3 +49,37 @@ simd_mask_shift_safe_spec rem = min rem 31
 abbrev pub neon_lane_bounds_spec : ℕ → ℕ → Bool
 neon_lane_bounds_spec pos len = leb pos len && leb 16 (len - pos)
 
+abbrev pub simd_chunk8_in_bounds_spec : ℕ → ℕ → Bool
+simd_chunk8_in_bounds_spec pos len = leb pos len && leb 8 (len - pos)
+
+abbrev pub simd_chunk32_in_bounds_spec : ℕ → ℕ → Bool
+simd_chunk32_in_bounds_spec pos len = leb pos len && leb 32 (len - pos)
+
+abbrev pub simd_tchar_lane_ok_spec : ℕ → Bool
+simd_tchar_lane_ok_spec b =
+  (leb 48 b && leb b 57) || (leb 65 b && leb b 90) || (leb 97 b && leb b 122) || eqb b 45 || eqb b 95
+
+abbrev pub simd_vchar_lane_ok_spec : ℕ → Bool
+simd_vchar_lane_ok_spec b = eqb b 9 || (leb 32 b && leb b 126) || leb 128 b
+
+abbrev pub simd_crlf_pair_valid_spec : ℕ → ℕ → Bool
+simd_crlf_pair_valid_spec cr lf = eqb cr 13 && eqb lf 10
+
+abbrev pub simd_header_block_cap_spec : ℕ → ℕ → Bool
+simd_header_block_cap_spec count max_headers = leb count max_headers
+
+abbrev pub simd_tolower_ascii_spec : ℕ → ℕ
+simd_tolower_ascii_spec b = cond (leb 65 b && leb b 90) (b + 32) b
+
+abbrev pub simd_unreserved_byte_spec : ℕ → Bool
+simd_unreserved_byte_spec b =
+  (leb 48 b && leb b 57) || (leb 65 b && leb b 90) || (leb 97 b && leb b 122)
+    || eqb b 45 || eqb b 46 || eqb b 95 || eqb b 126
+
+abbrev pub simd_line_count_cap_spec : ℕ → ℕ → Bool
+simd_line_count_cap_spec lines max_lines = leb lines max_lines
+
+abbrev pub simd_trim_span_valid_spec : ℕ → ℕ → ℕ → Bool
+simd_trim_span_valid_spec start end_pos len = leb start end_pos && leb end_pos len
+
+

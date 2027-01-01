@@ -366,4 +366,242 @@ pub fn lazy_batch_head_admit(parsed: usize, out_cap: usize) -> Option<usize>
     }
 }
 
+/// Wave 124-F3: Full HTTP/1.x request-line + header-block parser with strict tchar names,
+/// OWS trimming, obs-fold rejection, and CRLF framing (`marbhttp-header/src/scalar.rs`,
+/// `marbhttp-header-secure/src/head.rs`).
+#[total]
+pub fn h1_request_head_full_parse_loop(
+    buf: &[u8],
+    max_headers: usize,
+) -> Option<(usize, usize, usize)>
+    requires { buf.len() ≤ 65536 }
+    requires { max_headers ≤ 256 }
+    ensures {
+        match result {
+            Some((minor, headers, consumed)) ⇒
+                specs.http_version_minor_valid_spec(minor)
+                ∧ headers ≤ max_headers
+                ∧ consumed ≤ buf.len(),
+            None ⇒ true,
+        }
+    }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    'method: while pos < n && buf[pos] != b' ' {
+        let b = buf[pos];
+        let ok = (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9')
+            || b == b'-' || b == b'_' || b == b'.' || b == b'!';
+        if !ok { return None; }
+        pos += 1;
+    }
+    if pos == 0 || pos >= n || buf[pos] != b' ' { return None; }
+    pos += 1;
+    let target_start = pos;
+    'target: while pos < n && buf[pos] != b' ' {
+        let b = buf[pos];
+        if b < 0x21 || b >= 0x7F { return None; }
+        pos += 1;
+    }
+    if pos == target_start || pos + 10 > n || buf[pos] != b' ' { return None; }
+    pos += 1;
+    if buf[pos] != b'H' || buf[pos + 1] != b'T' || buf[pos + 2] != b'T' || buf[pos + 3] != b'P'
+        || buf[pos + 4] != b'/' || buf[pos + 5] != b'1' || buf[pos + 6] != b'.'
+    {
+        return None;
+    }
+    let mb = buf[pos + 7];
+    let minor: usize = if mb == b'0' { 0 } else if mb == b'1' { 1 } else { return None; };
+    if buf[pos + 8] != b'\r' || buf[pos + 9] != b'\n' { return None; }
+    pos += 10;
+    let mut headers: usize = 0;
+    while pos < n {
+        if pos + 1 < n && buf[pos] == b'\r' && buf[pos + 1] == b'\n' {
+            return Some((minor, headers, pos + 2));
+        }
+        if buf[pos] == b' ' || buf[pos] == b'\t' { return None; }
+        let name_start = pos;
+        'hname: while pos < n && buf[pos] != b':' {
+            let b = buf[pos];
+            let tchar = (b >= b'0' && b <= b'9')
+                || (b >= b'A' && b <= b'Z')
+                || (b >= b'a' && b <= b'z')
+                || b == b'!' || b == b'#' || b == b'$' || b == b'%' || b == b'&'
+                || b == b'\'' || b == b'*' || b == b'+' || b == b'-' || b == b'.'
+                || b == b'^' || b == b'_' || b == b'`' || b == b'|' || b == b'~';
+            if !tchar { return None; }
+            pos += 1;
+        }
+        if pos == name_start || pos >= n || buf[pos] != b':' { return None; }
+        pos += 1;
+        'hows: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+        'hval: while pos < n && buf[pos] != b'\r' {
+            let b = buf[pos];
+            if b == b'\n' || b == 0 || (b < 0x20 && b != b'\t') || b == 0x7F { return None; }
+            pos += 1;
+        }
+        if pos + 1 >= n || buf[pos] != b'\r' || buf[pos + 1] != b'\n' { return None; }
+        pos += 2;
+        if headers >= max_headers { return None; }
+        headers += 1;
+    }
+    None
+}
+
+/// Wave 124-F3: Full HTTP/1.x status-line + header-block parser (`marbhttp-header/src/scalar.rs`,
+/// `marbhttp-header-secure/src/head.rs`).
+#[total]
+pub fn h1_response_head_full_parse_loop(
+    buf: &[u8],
+    max_headers: usize,
+) -> Option<(usize, usize, usize)>
+    requires { buf.len() ≤ 65536 }
+    requires { max_headers ≤ 256 }
+    ensures {
+        match result {
+            Some((status, headers, consumed)) ⇒
+                specs.http1_status_code_valid_spec(status)
+                ∧ headers ≤ max_headers
+                ∧ consumed ≤ buf.len(),
+            None ⇒ true,
+        }
+    }
+{
+    let n = buf.len();
+    if n < 15 { return None; }
+    if buf[0] != b'H' || buf[1] != b'T' || buf[2] != b'T' || buf[3] != b'P'
+        || buf[4] != b'/' || buf[5] != b'1' || buf[6] != b'.'
+        || (buf[7] != b'0' && buf[7] != b'1') || buf[8] != b' '
+    {
+        return None;
+    }
+    let d0 = buf[9];
+    let d1 = buf[10];
+    let d2 = buf[11];
+    if d0 < b'1' || d0 > b'5' || d1 < b'0' || d1 > b'9' || d2 < b'0' || d2 > b'9' { return None; }
+    let status = ((d0 - b'0') as usize) * 100 + ((d1 - b'0') as usize) * 10 + ((d2 - b'0') as usize);
+    if buf[12] != b' ' { return None; }
+    let mut pos: usize = 13;
+    'reason: while pos < n && buf[pos] != b'\r' {
+        let b = buf[pos];
+        if b == b'\n' || b == 0 || (b < 0x20 && b != b'\t') || b == 0x7F { return None; }
+        pos += 1;
+    }
+    if pos + 1 >= n || buf[pos] != b'\r' || buf[pos + 1] != b'\n' { return None; }
+    pos += 2;
+    let mut headers: usize = 0;
+    while pos < n {
+        if pos + 1 < n && buf[pos] == b'\r' && buf[pos + 1] == b'\n' {
+            return Some((status, headers, pos + 2));
+        }
+        if buf[pos] == b' ' || buf[pos] == b'\t' { return None; }
+        let name_start = pos;
+        'rname: while pos < n && buf[pos] != b':' {
+            let b = buf[pos];
+            let tchar = (b >= b'0' && b <= b'9')
+                || (b >= b'A' && b <= b'Z')
+                || (b >= b'a' && b <= b'z')
+                || b == b'!' || b == b'#' || b == b'$' || b == b'%' || b == b'&'
+                || b == b'\'' || b == b'*' || b == b'+' || b == b'-' || b == b'.'
+                || b == b'^' || b == b'_' || b == b'`' || b == b'|' || b == b'~';
+            if !tchar { return None; }
+            pos += 1;
+        }
+        if pos == name_start || pos >= n || buf[pos] != b':' { return None; }
+        pos += 1;
+        'rval: while pos < n && buf[pos] != b'\r' {
+            let b = buf[pos];
+            if b == b'\n' || b == 0 || (b < 0x20 && b != b'\t') || b == 0x7F { return None; }
+            pos += 1;
+        }
+        if pos + 1 >= n || buf[pos] != b'\r' || buf[pos + 1] != b'\n' { return None; }
+        pos += 2;
+        if headers >= max_headers { return None; }
+        headers += 1;
+    }
+    None
+}
+
+/// Wave 124-F3: RFC 9110 field-value OWS trim + VCHAR/obs-text strict validation
+/// (`marbhttp-header/src/scalar.rs`, `marbhttp-header-secure/src/validate.rs`).
+#[total]
+pub fn header_field_value_trim_and_validate_loop(
+    buf: &[u8],
+) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 65536 }
+    ensures {
+        match result {
+            Some((start, end)) ⇒ specs.header_value_trim_bounds_spec(start, end, buf.len()),
+            None ⇒ true,
+        }
+    }
+{
+    let n = buf.len();
+    let mut i: usize = 0;
+    let mut first_non_ows: usize = n;
+    let mut last_non_ows: usize = 0;
+    while i < n {
+        let b = buf[i];
+        if b == b' ' || b == b'\t' {
+            i += 1;
+            continue;
+        }
+        if b < 0x21 || b == 0x7F { return None; }
+        if first_non_ows == n { first_non_ows = i; }
+        last_non_ows = i + 1;
+        i += 1;
+    }
+    if first_non_ows == n {
+        Some((0, 0))
+    } else {
+        Some((first_non_ows, last_non_ows))
+    }
+}
+
+/// Wave 124-F3: RFC 9110 comma-separated HTTP token list parser (`Connection`, `TE`, `Vary`)
+/// (`marbhttp-header-secure/src/head.rs`, `marbhttp-header-secure/src/validate.rs`).
+#[total]
+pub fn header_token_list_strict_split_loop(
+    buf: &[u8],
+    max_tokens: usize,
+) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 16384 }
+    requires { max_tokens ≤ 256 }
+    ensures {
+        match result {
+            Some((tokens, total_len)) ⇒ tokens ≤ max_tokens ∧ total_len ≤ buf.len(),
+            None ⇒ true,
+        }
+    }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut tokens: usize = 0;
+    let mut total_len: usize = 0;
+    while pos < n {
+        'skip: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t' || buf[pos] == b',') { pos += 1; }
+        if pos >= n { break; }
+        let start = pos;
+        'tok: while pos < n && buf[pos] != b',' && buf[pos] != b' ' && buf[pos] != b'\t' {
+            let b = buf[pos];
+            let tchar = (b >= b'0' && b <= b'9')
+                || (b >= b'A' && b <= b'Z')
+                || (b >= b'a' && b <= b'z')
+                || b == b'!' || b == b'#' || b == b'$' || b == b'%' || b == b'&'
+                || b == b'\'' || b == b'*' || b == b'+' || b == b'-' || b == b'.'
+                || b == b'^' || b == b'_' || b == b'`' || b == b'|' || b == b'~';
+            if !tchar { return None; }
+            pos += 1;
+        }
+        let tlen = pos - start;
+        if tlen == 0 || tokens >= max_tokens { return None; }
+        tokens += 1;
+        total_len += tlen;
+        'tws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+        if pos < n && buf[pos] != b',' { return None; }
+    }
+    Some((tokens, total_len))
+}
+
+
 

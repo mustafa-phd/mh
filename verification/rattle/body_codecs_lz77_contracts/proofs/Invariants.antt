@@ -2,6 +2,12 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.body_codecs_lz77_contracts.crate.given use
+    zstd_huffman_weights_table_build_loop-given,
+    zstd_large_window_backref_trace_loop-given,
+    brotli_huffman_code_lengths_build_loop-given,
+    brotli_large_window_distance_trace_loop-given,
+    zstd_sequence_section_exec_bounds_loop-given,
+    brotli_metablock_header_stream_walk_loop-given,
     brotli_bitreader_refill_bytes-given,
     brotli_block_type_switch_loop-given,
     brotli_command_length_decode_loop-given,
@@ -1694,4 +1700,69 @@ gzip_crc32_isize_trailer_walk = record {
     (now.trailer_start ≤ length now.buf.now)
     × (now.fcomment_pos ≤ now.trailer_start);
   loop-fcomment_pos-measure = λ now. now.trailer_start - now.fcomment_pos;
+}
+
+abbrev pub zstd_huffman_weights_table_build_loop {𝓁} : zstd_huffman_weights_table_build_loop-given {𝓁, _}
+zstd_huffman_weights_table_build_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.weights.now)
+    × (now.i ≤ now.n)
+    × (now.kraft ≤ 2048)
+    × (now.nonzero ≤ now.i);
+  loop-i-measure = λ now. length now.weights - now.i;
+  loop-max_bits = λ now.
+    (1 ≤ now.max_bits)
+    × (now.max_bits ≤ 11);
+  loop-max_bits-measure = λ now. 11 - now.max_bits;
+  loop-last_w = λ now.
+    (1 ≤ now.last_w)
+    × (now.last_w ≤ 11);
+  loop-last_w-measure = λ now. 11 - now.last_w;
+}
+
+abbrev pub zstd_large_window_backref_trace_loop {𝓁} : zstd_large_window_backref_trace_loop-given {𝓁, _}
+zstd_large_window_backref_trace_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.lit_lens.now)
+    × (now.n ≡ length now.match_lens.now)
+    × (now.n ≡ length now.raw_offsets.now)
+    × (now.i ≤ now.n)
+    × (now.out_len ≤ now.max_output)
+    × (1 ≤ now.rep1);
+  loop-i-measure = λ now. length now.lit_lens - now.i;
+}
+
+abbrev pub brotli_huffman_code_lengths_build_loop {𝓁} : brotli_huffman_code_lengths_build_loop-given {𝓁, _}
+brotli_huffman_code_lengths_build_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.code_lens.now)
+    × (now.i ≤ now.n)
+    × (now.kraft ≤ 32768)
+    × (now.active ≤ now.i)
+    × (now.max_len ≤ 15);
+  loop-i-measure = λ now. length now.code_lens - now.i;
+}
+
+abbrev pub brotli_large_window_distance_trace_loop {𝓁} : brotli_large_window_distance_trace_loop-given {𝓁, _}
+brotli_large_window_distance_trace_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.insert_lens.now)
+    × (now.n ≡ length now.copy_lens.now)
+    × (now.n ≡ length now.dist_vals.now)
+    × (now.i ≤ now.n)
+    × (now.out_len ≤ now.max_output)
+    × (1 ≤ now.d0);
+  loop-i-measure = λ now. length now.insert_lens - now.i;
+}
+
+abbrev pub zstd_sequence_section_exec_bounds_loop {𝓁} : zstd_sequence_section_exec_bounds_loop-given {𝓁, _}
+zstd_sequence_section_exec_bounds_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.seqs ≤ 4096) × (now.out_len ≤ now.max_out);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub brotli_metablock_header_stream_walk_loop {𝓁} : brotli_metablock_header_stream_walk_loop-given {𝓁, _}
+brotli_metablock_header_stream_walk_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.mblocks ≤ 512) × (now.out_bytes ≤ now.max_out);
+  loop-pos-measure = λ now. length now.buf - now.pos;
 }

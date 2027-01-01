@@ -99,3 +99,52 @@ qpack_decoder_op_kind_spec b =
 abbrev pub qpack_blocked_admit_spec : ℕ → ℕ → Bool
 qpack_blocked_admit_spec blocked max_blocked = ltb blocked max_blocked
 
+abbrev pub hpack_cap_update_allowed_spec : Bool → ℕ → ℕ → Bool
+hpack_cap_update_allowed_spec saw_header new_cap proto_max =
+  not saw_header && leb new_cap proto_max
+
+abbrev pub hpack_header_list_admit_spec : ℕ → ℕ → ℕ → ℕ → Option ℕ
+hpack_header_list_admit_spec used nlen vlen max_list =
+  let entry = nlen + vlen + 32 in
+  cond (leb used max_list && leb entry (max_list - used)) (Some (used + entry)) None
+
+abbrev pub hpack_dyn_table_in_cap_spec : ℕ → ℕ → Bool
+hpack_dyn_table_in_cap_spec used cap = leb used cap
+
+abbrev pub hpack_eviction_step_spec : ℕ → ℕ → ℕ
+hpack_eviction_step_spec used oldest_sz = used - oldest_sz
+
+abbrev pub hpack_insert_oversize_clears_spec : ℕ → ℕ → Bool
+hpack_insert_oversize_clears_spec entry_sz cap = ltb cap entry_sz
+
+abbrev pub qpack_cap_update_valid_spec : ℕ → ℕ → Bool
+qpack_cap_update_valid_spec new_cap max_cap = leb new_cap max_cap
+
+abbrev pub qpack_entry_size_spec : ℕ → ℕ → ℕ
+qpack_entry_size_spec nlen vlen = nlen + vlen + 32
+
+abbrev pub qpack_insert_count_step_spec : ℕ → ℕ
+qpack_insert_count_step_spec ins = suc ins
+
+abbrev pub qpack_dropped_le_inserted_spec : ℕ → ℕ → Bool
+qpack_dropped_le_inserted_spec dropped inserted = leb dropped inserted
+
+abbrev pub qpack_delta_base_valid_spec : Bool → ℕ → ℕ → Bool
+qpack_delta_base_valid_spec sign ric delta_base =
+  cond sign (ltb delta_base ric) true
+
+abbrev pub qpack_field_section_admit_spec : ℕ → ℕ → ℕ → ℕ → Option ℕ
+qpack_field_section_admit_spec used nlen vlen max_fs =
+  let sz = nlen + vlen + 32 in
+  cond (leb used max_fs && leb sz (max_fs - used)) (Some (used + sz)) None
+
+abbrev pub qpack_dup_index_valid_spec : ℕ → ℕ → ℕ → Bool
+qpack_dup_index_valid_spec rel_idx ins_cnt dropped_cnt =
+  ltb rel_idx (ins_cnt - dropped_cnt)
+
+abbrev pub hpack_indexed_field_valid_spec : ℕ → ℕ → Bool
+hpack_indexed_field_valid_spec idx dyn_count = ltb 0 idx && leb idx (61 + dyn_count)
+
+abbrev pub qpack_ric_bounded_by_max_entries_spec : ℕ → ℕ → Bool
+qpack_ric_bounded_by_max_entries_spec ric ins_cnt = leb ric ins_cnt
+

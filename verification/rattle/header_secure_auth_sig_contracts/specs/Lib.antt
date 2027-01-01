@@ -230,6 +230,42 @@ sfv_key_cont_byte_spec b =
     || eqb b 46
     || eqb b 42
 
+abbrev pub rfc9421_is_sfv_lcalpha_spec : ℕ → Bool
+rfc9421_is_sfv_lcalpha_spec b = leb 97 b && leb b 122
+
+abbrev pub rfc9421_is_sfv_key_char_spec : ℕ → Bool
+rfc9421_is_sfv_key_char_spec b =
+  (leb 97 b && leb b 122) || (leb 48 b && leb b 57)
+    || eqb b 95 || eqb b 45 || eqb b 46 || eqb b 42
+
+abbrev pub rfc9421_is_b64_char_spec : ℕ → Bool
+rfc9421_is_b64_char_spec b =
+  (leb 65 b && leb b 90) || (leb 97 b && leb b 122) || (leb 48 b && leb b 57)
+    || eqb b 43 || eqb b 47 || eqb b 61
+
+abbrev pub rfc9421_comp_name_char_spec : ℕ → Bool
+rfc9421_comp_name_char_spec b =
+  (leb 97 b && leb b 122) || (leb 48 b && leb b 57)
+    || eqb b 45 || eqb b 95 || eqb b 46 || eqb b 64
+
+abbrev pub rfc9421_created_le_expires_spec : ℕ → ℕ → Bool
+rfc9421_created_le_expires_spec created expires = leb created expires
+
+abbrev pub rfc9421_members_bounded_spec : ℕ → ℕ → Bool
+rfc9421_members_bounded_spec cnt max_members = ltb 0 cnt && leb cnt max_members
+
+abbrev pub rfc9421_comps_bounded_spec : ℕ → ℕ → Bool
+rfc9421_comps_bounded_spec cnt max_comps = leb cnt max_comps
+
+abbrev pub rfc9421_sig_b64_len_valid_spec : ℕ → Bool
+rfc9421_sig_b64_len_valid_spec len = ltb 0 len && eqb (len % 4) 0 && leb len 1024
+
+abbrev pub rfc9421_base_line_clean_byte_spec : ℕ → Bool
+rfc9421_base_line_clean_byte_spec b = eqb b 9 || (leb 32 b && leb b 126)
+
+abbrev pub rfc9421_sig_base_lines_valid_spec : ℕ → ℕ → Bool
+rfc9421_sig_base_lines_valid_spec lines comp_count = eqb lines (suc comp_count)
+
 
 
 

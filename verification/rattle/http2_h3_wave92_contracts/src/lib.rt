@@ -486,5 +486,178 @@ pub fn origin_frame_step_remaining(remaining: usize, entry_len: u16) -> Option<u
     }
 }
 
+/// Wave 124-F3: HTTP/2 flow-control window trace (DATA + WINDOW_UPDATE) enforcing RFC 9113
+/// 2^31-1 ceiling, non-zero increments, and connection/stream windows (`marbhttp-h2/src/conn/mod.rs`,
+/// `marbhttp-h2/src/frame.rs`).
+#[total]
+pub fn h2_flow_control_window_trace_loop(
+    events: &[u8],
+    init_conn_win: usize,
+    init_stream_win: usize,
+) -> Option<(usize, usize, usize)>
+    requires { events.len() ≤ 65536 }
+    requires { init_conn_win ≤ 2147483647 }
+    requires { init_stream_win ≤ 2147483647 }
+    ensures {
+        match result {
+            Some((conn_win, stream_win, sent_bytes)) ⇒
+                conn_win ≤ 2147483647 ∧ stream_win ≤ 2147483647 ∧ sent_bytes ≤ 2147483647,
+            None ⇒ true,
+        }
+    }
+{
+    let n = events.len();
+    let max_win: usize = 2147483647;
+    let mut pos: usize = 0;
+    let mut conn_win = init_conn_win;
+    let mut stream_win = init_stream_win;
+    let mut sent_bytes: usize = 0;
+    while pos + 5 <= n {
+        let kind = events[pos];
+        let val = ((events[pos + 1] as usize) << 24)
+            | ((events[pos + 2] as usize) << 16)
+            | ((events[pos + 3] as usize) << 8)
+            | (events[pos + 4] as usize);
+        pos += 5;
+        if kind == 0 {
+            // DATA send: must fit both connection and stream windows
+            if val > conn_win || val > stream_win { return None; }
+            conn_win -= val;
+            stream_win -= val;
+            if val > max_win - sent_bytes { return None; }
+            sent_bytes += val;
+        } else if kind == 1 {
+            // Connection WINDOW_UPDATE
+            if val == 0 || val > max_win - conn_win { return None; }
+            conn_win += val;
+        } else if kind == 2 {
+            // Stream WINDOW_UPDATE
+            if val == 0 || val > max_win - stream_win { return None; }
+            stream_win += val;
+        } else {
+            return None;
+        }
+    }
+    if pos != n { return None; }
+    Some((conn_win, stream_win, sent_bytes))
+}
+
+/// Wave 124-F3: Raw HTTP/2 9-byte frame-header sequence walk validating frame length caps,
+/// stream-0/non-zero constraints, fixed frame sizes, and CONTINUATION adjacency
+/// (`marbhttp-h2/src/frame.rs`).
+#[total]
+pub fn h2_frame_sequence_header_walk_loop(
+    buf: &[u8],
+    max_frame_size: usize,
+    max_frames: usize,
+) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 65536 }
+    requires { 16384 ≤ max_frame_size ∧ max_frame_size ≤ 16777215 }
+    requires { max_frames ≤ 512 }
+    ensures {
+        match result {
+            Some((frames, payload_total)) ⇒ frames ≤ max_frames ∧ payload_total ≤ buf.len(),
+            None ⇒ true,
+        }
+    }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut frames: usize = 0;
+    let mut payload_total: usize = 0;
+    let mut expect_cont_stream: usize = 0;
+    while pos + 9 <= n {
+        let len = ((buf[pos] as usize) << 16) | ((buf[pos + 1] as usize) << 8) | (buf[pos + 2] as usize);
+        let ftype = buf[pos + 3];
+        let flags = buf[pos + 4];
+        let sid = (((buf[pos + 5] & 0x7F) as usize) << 24)
+            | ((buf[pos + 6] as usize) << 16)
+            | ((buf[pos + 7] as usize) << 8)
+            | (buf[pos + 8] as usize);
+        pos += 9;
+        if len > max_frame_size || len > n - pos { return None; }
+        if expect_cont_stream != 0 {
+            if ftype != 0x09 || sid != expect_cont_stream { return None; }
+            if (flags & 0x04) != 0 { expect_cont_stream = 0; }
+        } else if ftype == 0x09 {
+            return None;
+        } else if ftype == 0x01 {
+            if sid == 0 { return None; }
+            if (flags & 0x04) == 0 { expect_cont_stream = sid; }
+        } else if ftype == 0x00 {
+            if sid == 0 { return None; }
+        } else if ftype == 0x03 {
+            if sid == 0 || len != 4 { return None; }
+        } else if ftype == 0x04 {
+            if sid != 0 { return None; }
+            if (flags & 0x01) != 0 {
+                if len != 0 { return None; }
+            } else if len % 6 != 0 {
+                return None;
+            }
+        } else if ftype == 0x06 {
+            if sid != 0 || len != 8 { return None; }
+        } else if ftype == 0x07 {
+            if sid != 0 || len < 8 { return None; }
+        } else if ftype == 0x08 {
+            if len != 4 { return None; }
+        }
+        pos += len;
+        payload_total += len;
+        if frames >= max_frames { return None; }
+        frames += 1;
+    }
+    if pos != n || expect_cont_stream != 0 { return None; }
+    Some((frames, payload_total))
+}
+
+/// Wave 124-F3: RFC 9114 §6.2 HTTP/3 unidirectional stream registry walk enforcing singleton
+/// control (0x00), QPACK encoder (0x02), and QPACK decoder (0x03) streams while ignoring GREASE
+/// (`marbhttp-h3/src/conn.rs`, `marbhttp-h3/src/conn_state.rs`).
+#[total]
+pub fn h3_unidirectional_stream_registry_loop(
+    stream_types: &[u8],
+) -> Option<(usize, usize)>
+    requires { stream_types.len() ≤ 4096 }
+    ensures {
+        match result {
+            Some((critical_mask, grease_count)) ⇒ critical_mask ≤ 7 ∧ grease_count ≤ stream_types.len(),
+            None ⇒ true,
+        }
+    }
+{
+    let n = stream_types.len();
+    let mut i: usize = 0;
+    let mut has_ctrl = false;
+    let mut has_qenc = false;
+    let mut has_qdec = false;
+    let mut grease_count: usize = 0;
+    while i < n {
+        let st = stream_types[i];
+        if st == 0x00 {
+            if has_ctrl { return None; }
+            has_ctrl = true;
+        } else if st == 0x01 {
+            // Push stream: multiple allowed
+        } else if st == 0x02 {
+            if has_qenc { return None; }
+            has_qenc = true;
+        } else if st == 0x03 {
+            if has_qdec { return None; }
+            has_qdec = true;
+        } else if st >= 0x21 && ((st - 0x21) % 0x1F) == 0 {
+            grease_count += 1;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let mask = (if has_ctrl { 1 } else { 0 })
+        + (if has_qenc { 2 } else { 0 })
+        + (if has_qdec { 4 } else { 0 });
+    Some((mask, grease_count))
+}
+
+
 
 

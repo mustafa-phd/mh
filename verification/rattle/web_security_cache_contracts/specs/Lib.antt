@@ -79,5 +79,41 @@ abbrev pub proxy_status_qstr_byte_spec : ℕ → Bool
 proxy_status_qstr_byte_spec b =
   leb 32 b && leb b 126 && not (eqb b 34) && not (eqb b 92)
 
+abbrev pub cors_scheme_byte_spec : ℕ → Bool
+cors_scheme_byte_spec b =
+  (leb 97 b && leb b 122) || (leb 65 b && leb b 90) || (leb 48 b && leb b 57)
+    || eqb b 43 || eqb b 45 || eqb b 46
+
+abbrev pub cors_port_valid_spec : ℕ → Bool
+cors_port_valid_spec port = ltb 0 port && leb port 65535
+
+abbrev pub cors_allow_list_count_spec : ℕ → ℕ → Bool
+cors_allow_list_count_spec cnt max_items = ltb 0 cnt && leb cnt max_items
+
+abbrev pub csp_directives_bounded_spec : ℕ → ℕ → Bool
+csp_directives_bounded_spec cnt max_dirs = leb cnt max_dirs
+
+abbrev pub csp_sources_bounded_spec : ℕ → ℕ → Bool
+csp_sources_bounded_spec cnt max_srcs = leb cnt max_srcs
+
+abbrev pub csp_b64_token_byte_spec : ℕ → Bool
+csp_b64_token_byte_spec b =
+  (leb 65 b && leb b 90) || (leb 97 b && leb b 122) || (leb 48 b && leb b 57)
+    || eqb b 43 || eqb b 47 || eqb b 45 || eqb b 95 || eqb b 61
+
+abbrev pub cache_ctl_tchar_spec : ℕ → Bool
+cache_ctl_tchar_spec b =
+  (leb 48 b && leb b 57) || (leb 65 b && leb b 90) || (leb 97 b && leb b 122)
+    || eqb b 45 || eqb b 95 || eqb b 46
+
+abbrev pub cache_ctl_directives_bounded_spec : ℕ → ℕ → Bool
+cache_ctl_directives_bounded_spec cnt max_dirs = ltb 0 cnt && leb cnt max_dirs
+
+abbrev pub cache_ctl_delta_seconds_valid_spec : ℕ → Bool
+cache_ctl_delta_seconds_valid_spec secs = leb secs 2147483648
+
+abbrev pub cors_origin_len_valid_spec : ℕ → Bool
+cors_origin_len_valid_spec len = ltb 0 len && leb len 4096
+
 
 

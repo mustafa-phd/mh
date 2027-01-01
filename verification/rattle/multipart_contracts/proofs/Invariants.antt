@@ -2,6 +2,12 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.multipart_contracts.crate.given use
+    multipart_boundary_stream_fsm_loop-given,
+    multipart_part_headers_scan_loop-given,
+    content_disposition_params_fsm_loop-given,
+    rfc8187_ext_value_decode_validate_loop-given,
+    content_disposition_filename_sanitize_loop-given,
+    multipart_streaming_part_headers_and_body_loop-given,
     classify_multipart_delimiter_tail-given,
     content_disposition_param_scan_loop-given,
     count_multipart_boundaries-given,
@@ -688,4 +694,139 @@ multipart_part_boundary_tail_hold = record {
     × (now.seg_start ≤ now.scan_i)
     × (now.scan_i ≤ now.n);
   loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub multipart_boundary_stream_fsm_loop {𝓁} : multipart_boundary_stream_fsm_loop-given {𝓁, _}
+multipart_boundary_stream_fsm_loop = record {
+  loop-p0 = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.p0 ≤ now.n);
+  loop-p0-measure = λ now. length now.buf - now.p0;
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-pad_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pad_start ≤ now.pad_i)
+    × (now.pad_i ≤ now.n);
+  loop-pad_i-measure = λ now. length now.buf - now.pad_i;
+  loop-hi = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.hi)
+    × (now.hi ≤ now.n);
+  loop-hi-measure = λ now. length now.buf - now.hi;
+  loop-hline = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.hi ≤ now.hline)
+    × (now.hline ≤ now.n);
+  loop-hline-measure = λ now. length now.buf - now.hline;
+  loop-bi = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.body_start ≤ now.bi)
+    × (now.bi ≤ now.n);
+  loop-bi-measure = λ now. length now.buf - now.bi;
+}
+
+abbrev pub multipart_part_headers_scan_loop {𝓁} : multipart_part_headers_scan_loop-given {𝓁, _}
+multipart_part_headers_scan_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.start ≤ now.pos)
+    × (now.pos ≤ now.n)
+    × (now.count ≤ now.max_headers);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-ni = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.name_start ≤ now.ni)
+    × (now.ni ≤ now.n);
+  loop-ni-measure = λ now. length now.buf - now.ni;
+  loop-vi = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.ni ≤ now.vi)
+    × (now.vi ≤ now.n);
+  loop-vi-measure = λ now. length now.buf - now.vi;
+}
+
+abbrev pub content_disposition_params_fsm_loop {𝓁} : content_disposition_params_fsm_loop-given {𝓁, _}
+content_disposition_params_fsm_loop = record {
+  loop-ws0 = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.ws0 ≤ now.n);
+  loop-ws0-measure = λ now. length now.buf - now.ws0;
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-ti = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.type_start ≤ now.ti)
+    × (now.ti ≤ now.n);
+  loop-ti-measure = λ now. length now.buf - now.ti;
+  loop-ws1 = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.ws1)
+    × (now.ws1 ≤ now.n);
+  loop-ws1-measure = λ now. length now.buf - now.ws1;
+  loop-ws2 = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.ws2)
+    × (now.ws2 ≤ now.n);
+  loop-ws2-measure = λ now. length now.buf - now.ws2;
+  loop-ki = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.kstart ≤ now.ki)
+    × (now.ki ≤ now.n);
+  loop-ki-measure = λ now. length now.buf - now.ki;
+  loop-qi = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.qi)
+    × (now.qi ≤ now.n);
+  loop-qi-measure = λ now. length now.buf - now.qi;
+  loop-vi = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.vstart ≤ now.vi)
+    × (now.vi ≤ now.n);
+  loop-vi-measure = λ now. length now.buf - now.vi;
+}
+
+abbrev pub rfc8187_ext_value_decode_validate_loop {𝓁} : rfc8187_ext_value_decode_validate_loop-given {𝓁, _}
+rfc8187_ext_value_decode_validate_loop = record {
+  loop-ci = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.ci ≤ now.n);
+  loop-ci-measure = λ now. length now.buf - now.ci;
+  loop-li = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.ci ≤ now.li)
+    × (now.li ≤ now.n);
+  loop-li-measure = λ now. length now.buf - now.li;
+  loop-vi = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.li ≤ now.vi)
+    × (now.vi ≤ now.n)
+    × (now.decoded_len ≤ now.vi);
+  loop-vi-measure = λ now. length now.buf - now.vi;
+}
+
+abbrev pub content_disposition_filename_sanitize_loop {𝓁} : content_disposition_filename_sanitize_loop-given {𝓁, _}
+content_disposition_filename_sanitize_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.dots ≤ now.pos);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub multipart_streaming_part_headers_and_body_loop {𝓁} : multipart_streaming_part_headers_and_body_loop-given {𝓁, _}
+multipart_streaming_part_headers_and_body_loop = record {
+  b0 = λ now. (now.bl ≡ length now.boundary.now) × (now.bi ≤ now.bl);
+  b0-measure = λ now. now.bl - now.bi;
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.parts ≤ now.max_parts) × (now.body_bytes ≤ now.n);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  ph = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  ph-measure = λ now. length now.buf - now.pos;
+  pl = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  pl-measure = λ now. length now.buf - now.pos;
+  pb = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  pb-measure = λ now. length now.buf - now.pos;
+  bm = λ now. (now.bl ≡ length now.boundary.now) × (now.k ≤ now.bl);
+  bm-measure = λ now. now.bl - now.k;
 }

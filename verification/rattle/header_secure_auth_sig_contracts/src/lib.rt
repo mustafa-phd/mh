@@ -3767,3 +3767,397 @@ pub fn sec_fetch_metadata_batch_eval_loop(
     Some((allowed, rejected))
 }
 
+/// RFC 9421 §4.1 `Signature-Input` SFV dictionary & inner-list scanner modeling
+/// `marbhttp-header-secure/src/http_sig.rs::is_valid_component_name`: parses `label=("comp1" "@method");...`
+/// dictionary members, validates SFV label keys (`specs.rfc9421_is_sfv_key_char_spec`), quoted
+/// component identifiers (`specs.rfc9421_comp_name_char_spec`), inner-list component bounds
+/// (`specs.rfc9421_comps_bounded_spec`), and member count (`specs.rfc9421_members_bounded_spec`).
+/// Returns `Some((member_count, total_components))`.
+#[total]
+pub fn rfc9421_sig_input_dict_scan_loop(
+    buf: &[u8],
+    max_members: usize,
+    max_comps: usize,
+) -> Option<(usize, usize)>
+    ensures { (m c : ℕ) → result ≡ Some (m, c) → (specs.rfc9421_members_bounded_spec m max_members ≡ true) × (specs.rfc9421_comps_bounded_spec c max_comps ≡ true) }
+{
+    let n = buf.len();
+    if n == 0 { return None; }
+    let mut pos: usize = 0;
+    let mut members: usize = 0;
+    let mut total_comps: usize = 0;
+    while pos < n {
+        let mut ws0 = pos;
+        while ws0 < n && (buf[ws0] == b' ' || buf[ws0] == b'\t') { ws0 += 1; }
+        pos = ws0;
+        if pos >= n || members >= max_members { return None; }
+        let b0 = buf[pos];
+        if !((b0 >= b'a' && b0 <= b'z') || b0 == b'*') { return None; }
+        let mut ki = pos + 1;
+        while ki < n && buf[ki] != b'=' {
+            let b = buf[ki];
+            let ok = (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9')
+                || b == b'_' || b == b'-' || b == b'.' || b == b'*';
+            if !ok { return None; }
+            ki += 1;
+        }
+        if ki + 1 >= n || buf[ki] != b'=' || buf[ki + 1] != b'(' { return None; }
+        pos = ki + 2;
+        let mut closed = false;
+        'inner_list: while pos < n {
+            let mut ws1 = pos;
+            while ws1 < n && buf[ws1] == b' ' { ws1 += 1; }
+            pos = ws1;
+            if pos >= n { return None; }
+            if buf[pos] == b')' { pos += 1; closed = true; break; }
+            if buf[pos] != b'"' || total_comps >= max_comps { return None; }
+            pos += 1;
+            let cstart = pos;
+            let mut ci = pos;
+            while ci < n && buf[ci] != b'"' {
+                let b = buf[ci];
+                let ok = (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9')
+                    || b == b'-' || b == b'_' || b == b'.' || b == b'@';
+                if !ok { return None; }
+                ci += 1;
+            }
+            if ci == cstart || ci >= n || buf[ci] != b'"' { return None; }
+            pos = ci + 1;
+            total_comps += 1;
+            let mut pskip = pos;
+            while pskip < n && buf[pskip] != b' ' && buf[pskip] != b')' {
+                if buf[pskip] < 0x20 || buf[pskip] == 0x7f { return None; }
+                pskip += 1;
+            }
+            pos = pskip;
+        }
+        if !closed { return None; }
+        let mut mparam = pos;
+        while mparam < n && buf[mparam] != b',' {
+            if buf[mparam] < 0x20 && buf[mparam] != b'\t' { return None; }
+            if buf[mparam] == 0x7f { return None; }
+            mparam += 1;
+        }
+        pos = mparam;
+        members += 1;
+        if pos < n {
+            if buf[pos] != b',' { return None; }
+            pos += 1;
+            if pos >= n { return None; }
+        }
+    }
+    if members == 0 { return None; }
+    Some((members, total_comps))
+}
+
+/// RFC 9421 §4.2 `Signature` SFV dictionary byte-sequence scanner modeling
+/// `marbhttp-header-secure/src/http_sig.rs::encode_sfv_str`: parses `label=:base64:` entries,
+/// validates SFV label keys (`specs.rfc9421_is_sfv_key_char_spec`), strict `:base64:` delimiters,
+/// base64 alphabet (`specs.rfc9421_is_b64_char_spec`), and 4-byte aligned length
+/// (`specs.rfc9421_sig_b64_len_valid_spec`). Returns `Some((sig_count, total_b64_chars))`.
+#[total]
+pub fn rfc9421_sig_bytes_dict_scan_loop(
+    buf: &[u8],
+    max_sigs: usize,
+) -> Option<(usize, usize)>
+    ensures { (cnt b64 : ℕ) → result ≡ Some (cnt, b64) → (specs.rfc9421_members_bounded_spec cnt max_sigs ≡ true) × (b64 ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 { return None; }
+    let mut pos: usize = 0;
+    let mut cnt: usize = 0;
+    let mut total_b64: usize = 0;
+    while pos < n {
+        let mut ws0 = pos;
+        while ws0 < n && (buf[ws0] == b' ' || buf[ws0] == b'\t') { ws0 += 1; }
+        pos = ws0;
+        if pos >= n || cnt >= max_sigs { return None; }
+        let b0 = buf[pos];
+        if !((b0 >= b'a' && b0 <= b'z') || b0 == b'*') { return None; }
+        let mut ki = pos + 1;
+        while ki < n && buf[ki] != b'=' {
+            let b = buf[ki];
+            let ok = (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9')
+                || b == b'_' || b == b'-' || b == b'.' || b == b'*';
+            if !ok { return None; }
+            ki += 1;
+        }
+        if ki + 2 >= n || buf[ki] != b'=' || buf[ki + 1] != b':' { return None; }
+        let bstart = ki + 2;
+        let mut bi = bstart;
+        while bi < n && buf[bi] != b':' {
+            let b = buf[bi];
+            let ok = (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z')
+                || (b >= b'0' && b <= b'9') || b == b'+' || b == b'/' || b == b'=';
+            if !ok { return None; }
+            bi += 1;
+        }
+        if bi >= n || buf[bi] != b':' { return None; }
+        let b64_len = bi - bstart;
+        if b64_len == 0 || (b64_len % 4) != 0 || b64_len > 1024 { return None; }
+        total_b64 += b64_len;
+        cnt += 1;
+        pos = bi + 1;
+        let mut ws1 = pos;
+        while ws1 < n && (buf[ws1] == b' ' || buf[ws1] == b'\t') { ws1 += 1; }
+        pos = ws1;
+        if pos < n {
+            if buf[pos] != b',' { return None; }
+            pos += 1;
+            if pos >= n { return None; }
+        }
+    }
+    if cnt == 0 { return None; }
+    Some((cnt, total_b64))
+}
+
+/// RFC 9421 §2.5 signature-base canonicalization line verifier modeling
+/// `marbhttp-header-secure/src/http_sig.rs::contains_crlf`: validates that a signature base
+/// consists of `comp_count` LF-terminated `"<id>": <val>\n` lines followed by a final
+/// `"@signature-params": ...` line with zero CR/NUL/CTL injection (`specs.rfc9421_base_line_clean_byte_spec`)
+/// and exact line count `comp_count + 1` (`specs.rfc9421_sig_base_lines_valid_spec`).
+/// Returns `Some((lines, total_bytes))`.
+#[total]
+pub fn rfc9421_sig_base_lines_build_loop(
+    buf: &[u8],
+    comp_count: usize,
+) -> Option<(usize, usize)>
+    ensures { (lines bytes : ℕ) → result ≡ Some (lines, bytes) → (specs.rfc9421_sig_base_lines_valid_spec lines comp_count ≡ true) × (bytes ≡ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 { return None; }
+    let mut pos: usize = 0;
+    let mut lines: usize = 0;
+    while pos < n {
+        if buf[pos] != b'"' { return None; }
+        let mut qi = pos + 1;
+        while qi < n && buf[qi] != b'"' {
+            let b = buf[qi];
+            if b < 0x20 || b == 0x7f { return None; }
+            qi += 1;
+        }
+        if qi == pos + 1 || qi + 2 >= n || buf[qi] != b'"' || buf[qi + 1] != b':' || buf[qi + 2] != b' ' {
+            return None;
+        }
+        let mut vi = qi + 3;
+        while vi < n && buf[vi] != b'\n' {
+            let b = buf[vi];
+            if b == b'\r' || b == 0 || (b < 0x20 && b != b'\t') || b == 0x7f { return None; }
+            vi += 1;
+        }
+        lines += 1;
+        if vi < n {
+            pos = vi + 1;
+            if pos == n { return None; }
+        } else {
+            pos = n;
+        }
+    }
+    if lines != comp_count + 1 { return None; }
+    Some((lines, n))
+}
+
+/// Wave 124-F3: RFC 9421 §2.3 signature parameters (`;created=`, `;expires=`, `;alg=`,
+/// `;keyid=`, `;nonce=`) parser enforcing `expires >= created` and no duplicate keys
+/// (`marbhttp-header-secure/src/http_sig.rs`).
+#[total]
+pub fn rfc9421_sig_params_timestamp_and_alg_fsm_loop(buf: &[u8]) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 8192 }
+    ensures { match result { Some((params, flags)) ⇒ params ≤ 32 ∧ flags ≤ 31, None ⇒ true } }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut params: usize = 0;
+    let mut created: usize = 0;
+    let mut expires: usize = 0;
+    let mut has_created = false;
+    let mut has_expires = false;
+    let mut has_alg = false;
+    let mut has_keyid = false;
+    let mut has_nonce = false;
+    while pos < n {
+        if buf[pos] != b';' { return None; }
+        pos += 1;
+        let ks = pos;
+        'kn: while pos < n && buf[pos] != b'=' && buf[pos] != b';' {
+            let b = buf[pos];
+            if !((b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') || b == b'-' || b == b'_') { return None; }
+            pos += 1;
+        }
+        let kl = pos - ks;
+        if kl == 0 || pos >= n || buf[pos] != b'=' { return None; }
+        pos += 1;
+        if kl == 7 && buf[ks] == b'c' && buf[ks + 6] == b'd' {
+            if has_created { return None; }
+            let mut v: usize = 0;
+            let mut d: usize = 0;
+            'cd: while pos < n && buf[pos] >= b'0' && buf[pos] <= b'9' {
+                if d >= 10 { return None; }
+                v = v * 10 + ((buf[pos] - b'0') as usize);
+                d += 1;
+                pos += 1;
+            }
+            if d == 0 { return None; }
+            created = v;
+            has_created = true;
+        } else if kl == 7 && buf[ks] == b'e' && buf[ks + 6] == b's' {
+            if has_expires { return None; }
+            let mut v: usize = 0;
+            let mut d: usize = 0;
+            'ed: while pos < n && buf[pos] >= b'0' && buf[pos] <= b'9' {
+                if d >= 10 { return None; }
+                v = v * 10 + ((buf[pos] - b'0') as usize);
+                d += 1;
+                pos += 1;
+            }
+            if d == 0 { return None; }
+            expires = v;
+            has_expires = true;
+        } else {
+            if pos >= n || buf[pos] != b'"' { return None; }
+            pos += 1;
+            let mut closed = false;
+            'qs: while pos < n {
+                let b = buf[pos];
+                if b == b'"' { pos += 1; closed = true; break; }
+                if b < 0x20 || b == 0x7F { return None; }
+                pos += 1;
+            }
+            if !closed { return None; }
+            if kl == 3 && buf[ks] == b'a' { if has_alg { return None; } has_alg = true; }
+            else if kl == 5 && buf[ks] == b'k' { if has_keyid { return None; } has_keyid = true; }
+            else if kl == 5 && buf[ks] == b'n' { if has_nonce { return None; } has_nonce = true; }
+        }
+        if params >= 32 { return None; }
+        params += 1;
+    }
+    if has_created && has_expires && expires < created { return None; }
+    let flags = (if has_created { 1 } else { 0 }) + (if has_expires { 2 } else { 0 })
+        + (if has_alg { 4 } else { 0 }) + (if has_keyid { 8 } else { 0 }) + (if has_nonce { 16 } else { 0 });
+    Some((params, flags))
+}
+
+/// Wave 124-F3: RFC 9110 §11.6.2 / RFC 6750 / RFC 7617 `Authorization` scheme & token68
+/// credentials scanner (`marbhttp-header-secure/src/auth.rs`).
+#[total]
+pub fn auth_bearer_and_basic_scheme_fsm_loop(buf: &[u8]) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 16384 }
+    ensures { match result { Some((scheme_id, cred_len)) ⇒ scheme_id ≤ 3 ∧ cred_len ≤ buf.len(), None ⇒ true } }
+{
+    let n = buf.len();
+    if n < 3 { return None; }
+    let mut pos: usize = 0;
+    'sch: while pos < n && buf[pos] != b' ' {
+        let b = buf[pos];
+        if !((b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'-') { return None; }
+        pos += 1;
+    }
+    let slen = pos;
+    if slen == 0 || pos >= n || buf[pos] != b' ' { return None; }
+    let scheme_id: usize = if slen == 6 && (buf[0] | 0x20) == b'b' && (buf[5] | 0x20) == b'r' { 1 }
+        else if slen == 5 && (buf[0] | 0x20) == b'b' && (buf[4] | 0x20) == b'c' { 2 }
+        else { 3 };
+    'sp: while pos < n && buf[pos] == b' ' { pos += 1; }
+    let cs = pos;
+    let mut saw_pad = false;
+    'tok68: while pos < n {
+        let b = buf[pos];
+        if b == b'=' {
+            saw_pad = true;
+            pos += 1;
+            continue;
+        }
+        if saw_pad { return None; }
+        let ok = (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9')
+            || b == b'-' || b == b'.' || b == b'_' || b == b'~' || b == b'+' || b == b'/';
+        if !ok { return None; }
+        pos += 1;
+    }
+    let clen = pos - cs;
+    if clen == 0 { return None; }
+    Some((scheme_id, clen))
+}
+
+/// Wave 124-F3: W3C Trace Context `traceparent` (version-traceid-parentid-flags) validator
+/// rejecting all-zero trace-id/parent-id and version 0xFF (`marbhttp-header-secure/src/trace_context.rs`).
+#[total]
+pub fn w3c_traceparent_and_tracestate_fsm_loop(buf: &[u8]) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 4096 }
+    ensures { match result { Some((version, flags)) ⇒ version < 255 ∧ flags ≤ 255, None ⇒ true } }
+{
+    let n = buf.len();
+    if n != 55 { return None; }
+    if buf[2] != b'-' || buf[35] != b'-' || buf[52] != b'-' { return None; }
+    let mut i: usize = 0;
+    let mut tid_nonzero = false;
+    let mut pid_nonzero = false;
+    while i < 55 {
+        if i == 2 || i == 35 || i == 52 { i += 1; continue; }
+        let b = buf[i];
+        let is_hex = (b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f');
+        if !is_hex { return None; }
+        if i >= 3 && i < 35 && b != b'0' { tid_nonzero = true; }
+        if i >= 36 && i < 52 && b != b'0' { pid_nonzero = true; }
+        i += 1;
+    }
+    if !tid_nonzero || !pid_nonzero { return None; }
+    let vhi = if buf[0] <= b'9' { (buf[0] - b'0') as usize } else { (buf[0] - b'a' + 10) as usize };
+    let vlo = if buf[1] <= b'9' { (buf[1] - b'0') as usize } else { (buf[1] - b'a' + 10) as usize };
+    let version = (vhi << 4) | vlo;
+    if version == 255 { return None; }
+    let fhi = if buf[53] <= b'9' { (buf[53] - b'0') as usize } else { (buf[53] - b'a' + 10) as usize };
+    let flo = if buf[54] <= b'9' { (buf[54] - b'0') as usize } else { (buf[54] - b'a' + 10) as usize };
+    let flags = (fhi << 4) | flo;
+    Some((version, flags))
+}
+
+/// Wave 124-F3: W3C Baggage comma-separated `key=value;prop` member scanner enforcing
+/// RFC 9110 token keys and member count limits (`marbhttp-header-secure/src/baggage.rs`).
+#[total]
+pub fn w3c_baggage_list_members_fsm_loop(buf: &[u8], max_members: usize) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 8192 ∧ max_members ≤ 180 }
+    ensures { match result { Some((members, props)) ⇒ members ≤ max_members ∧ props ≤ buf.len(), None ⇒ true } }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut members: usize = 0;
+    let mut props: usize = 0;
+    while pos < n {
+        'ws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
+        if pos >= n { return None; }
+        let ks = pos;
+        'kn: while pos < n && buf[pos] != b'=' && buf[pos] != b',' {
+            let b = buf[pos];
+            if b <= 0x20 || b >= 0x7F || b == b';' { return None; }
+            pos += 1;
+        }
+        if pos == ks || pos >= n || buf[pos] != b'=' { return None; }
+        pos += 1;
+        'val: while pos < n && buf[pos] != b',' && buf[pos] != b';' {
+            let b = buf[pos];
+            if b < 0x21 || b >= 0x7F || b == b'"' || b == b'\\' { return None; }
+            pos += 1;
+        }
+        'pr: while pos < n && buf[pos] == b';' {
+            pos += 1;
+            let ps = pos;
+            'pt: while pos < n && buf[pos] != b';' && buf[pos] != b',' {
+                let b = buf[pos];
+                if b < 0x20 || b >= 0x7F { return None; }
+                pos += 1;
+            }
+            if pos == ps { return None; }
+            props += 1;
+        }
+        if members >= max_members { return None; }
+        members += 1;
+        if pos < n {
+            if buf[pos] != b',' { return None; }
+            pos += 1;
+            if pos >= n { return None; }
+        }
+    }
+    if members == 0 { return None; }
+    Some((members, props))
+}
+

@@ -86,4 +86,32 @@ abbrev pub dict_window_bounds_spec : ℕ → ℕ → ℕ → Bool
 dict_window_bounds_spec dict_len win_bytes max_win =
   ltb 0 dict_len && leb dict_len win_bytes && leb win_bytes max_win
 
+abbrev pub deflate_hlit_hdist_bounds_spec : ℕ → ℕ → Bool
+deflate_hlit_hdist_bounds_spec hlit hdist =
+  leb 257 hlit && leb hlit 286 && leb 1 hdist && leb hdist 32
+
+abbrev pub deflate_kraft_exact_spec : ℕ → Bool
+deflate_kraft_exact_spec kraft = eqb kraft 32768
+
+abbrev pub deflate_symbol_bits_bounded_spec : ℕ → Bool
+deflate_symbol_bits_bounded_spec bits = leb bits 15
+
+abbrev pub zstd_block_type_ok_spec : ℕ → Bool
+zstd_block_type_ok_spec btype = ltb btype 3
+
+abbrev pub zstd_block_max_size_ok_spec : ℕ → ℕ → Bool
+zstd_block_max_size_ok_spec bsize win_bytes =
+  leb bsize 131072 && leb bsize win_bytes
+
+abbrev pub zstd_frame_blocks_bounded_spec : ℕ → ℕ → Bool
+zstd_frame_blocks_bounded_spec blocks max_blocks = ltb 0 blocks && leb blocks max_blocks
+
+abbrev pub zstd_rle_block_out_ok_spec : ℕ → ℕ → ℕ → Bool
+zstd_rle_block_out_ok_spec out_so_far rle_len max_out =
+  leb out_so_far max_out && leb rle_len (max_out - out_so_far)
+
+abbrev pub zstd_raw_block_in_bounds_spec : ℕ → ℕ → ℕ → Bool
+zstd_raw_block_in_bounds_spec pos bsize total_len =
+  leb pos total_len && leb bsize (total_len - pos)
+
 

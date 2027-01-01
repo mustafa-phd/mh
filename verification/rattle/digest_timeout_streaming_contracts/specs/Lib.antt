@@ -1,6 +1,6 @@
 from Prim.Native.Nat use suc
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, true, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, ltb, true, ℕ, ◌%◌, ◌&&◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
 
 abbrev pub find_lf_go : ℕ → List ℕ → ℕ
 find_lf_go idx [] = idx
@@ -43,5 +43,40 @@ streaming_rate_ok_spec bytes_read min_bytes elapsed_ok =
 
 abbrev pub sf_binary_delim_valid_spec : ℕ → ℕ → Bool
 sf_binary_delim_valid_spec first_b last_b = eqb first_b 58 && eqb last_b 58
+
+abbrev pub rfc9530_sfv_key_byte_spec : ℕ → Bool
+rfc9530_sfv_key_byte_spec b =
+  (leb 97 b && leb b 122) || (leb 48 b && leb b 57)
+    || eqb b 95 || eqb b 45 || eqb b 46 || eqb b 42
+
+abbrev pub rfc9530_b64_byte_spec : ℕ → Bool
+rfc9530_b64_byte_spec b =
+  (leb 65 b && leb b 90) || (leb 97 b && leb b 122) || (leb 48 b && leb b 57)
+    || eqb b 43 || eqb b 47 || eqb b 61
+
+abbrev pub rfc9530_sha256_b64_len_spec : ℕ → Bool
+rfc9530_sha256_b64_len_spec len = eqb len 44
+
+abbrev pub rfc9530_sha512_b64_len_spec : ℕ → Bool
+rfc9530_sha512_b64_len_spec len = eqb len 88
+
+abbrev pub rfc9530_want_pref_valid_spec : ℕ → Bool
+rfc9530_want_pref_valid_spec pref = leb pref 10
+
+abbrev pub rfc9530_entries_bounded_spec : ℕ → ℕ → Bool
+rfc9530_entries_bounded_spec cnt max_entries = ltb 0 cnt && leb cnt max_entries
+
+abbrev pub rfc9530_b64_aligned_spec : ℕ → Bool
+rfc9530_b64_aligned_spec len = ltb 0 len && eqb (len % 4) 0
+
+abbrev pub rfc9530_digest_alg_len_valid_spec : ℕ → Bool
+rfc9530_digest_alg_len_valid_spec len = ltb 0 len && leb len 64
+
+abbrev pub streaming_digest_total_admit_spec : ℕ → ℕ → ℕ → Option ℕ
+streaming_digest_total_admit_spec total chunk cap =
+  cond (leb total cap && leb chunk (cap - total)) (Some (total + chunk)) None
+
+abbrev pub streaming_digest_blocks_bounded_spec : ℕ → ℕ → Bool
+streaming_digest_blocks_bounded_spec blocks max_blocks = leb blocks max_blocks
 
 

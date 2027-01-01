@@ -2,6 +2,12 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.http3_quic_contracts.crate.given use
+    h3_settings_frame_strict_parse_loop-given,
+    h3_request_stream_frame_fsm_loop-given,
+    h3_control_stream_frames_fsm_loop-given,
+    h3_webtransport_capsule_stream_loop-given,
+    h3_masque_connect_udp_and_ip_fsm_loop-given,
+    quic_initial_and_short_header_walk_loop-given,
     ohttp_key_configs_list_walk_slice-given,
     ohttp_encapsulated_req_frame_walk-given,
     ohttp_encapsulated_res_frame_walk-given,
@@ -469,4 +475,60 @@ masque_connect_ip_reconcile_loop = record {
     (now.na ≡ length now.assigned_ids.now)
     × (now.aj ≤ now.na);
   loop-aj-measure = λ now. length now.assigned_ids - now.aj;
+}
+
+abbrev pub h3_settings_frame_strict_parse_loop {𝓁} : h3_settings_frame_strict_parse_loop-given {𝓁, _}
+h3_settings_frame_strict_parse_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.cnt ≤ now.max_settings);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-k0 = λ now.
+    (1 ≤ now.k0)
+    × (now.k0 ≤ now.len0);
+  loop-k0-measure = λ now. now.len0 - now.k0;
+  loop-k1 = λ now.
+    (1 ≤ now.k1)
+    × (now.k1 ≤ now.len1);
+  loop-k1-measure = λ now. now.len1 - now.k1;
+  loop-dup_i = λ now.
+    (now.dup_i ≤ now.cnt);
+  loop-dup_i-measure = λ now. now.cnt - now.dup_i;
+}
+
+abbrev pub h3_request_stream_frame_fsm_loop {𝓁} : h3_request_stream_frame_fsm_loop-given {𝓁, _}
+h3_request_stream_frame_fsm_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.ftypes.now)
+    × (now.n ≡ length now.flens.now)
+    × (now.i ≤ now.n)
+    × (now.state ≤ 3)
+    × (now.data_frames ≤ now.i)
+    × (now.data_bytes ≤ now.max_body);
+  loop-i-measure = λ now. length now.ftypes - now.i;
+}
+
+abbrev pub h3_control_stream_frames_fsm_loop {𝓁} : h3_control_stream_frames_fsm_loop-given {𝓁, _}
+h3_control_stream_frames_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.frames ≤ 512) × (now.goaway_count ≤ now.frames);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub h3_webtransport_capsule_stream_loop {𝓁} : h3_webtransport_capsule_stream_loop-given {𝓁, _}
+h3_webtransport_capsule_stream_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.capsules ≤ now.max_capsules) × (now.closed ≤ 1);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub h3_masque_connect_udp_and_ip_fsm_loop {𝓁} : h3_masque_connect_udp_and_ip_fsm_loop-given {𝓁, _}
+h3_masque_connect_udp_and_ip_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.dgrams ≤ now.max_dgrams) × (now.payload_bytes ≤ now.n);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub quic_initial_and_short_header_walk_loop {𝓁} : quic_initial_and_short_header_walk_loop-given {𝓁, _}
+quic_initial_and_short_header_walk_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.packets ≤ now.max_packets) × (now.long_pkts ≤ now.packets);
+  loop-pos-measure = λ now. length now.buf - now.pos;
 }

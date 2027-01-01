@@ -3236,3 +3236,460 @@ pub fn multipart_part_boundary_tail_hold(
     }
     Some((items, total_payload, pos))
 }
+
+/// Full RFC 2046 multipart boundary stream FSM modeling `marbhttp-body/src/multipart.rs::DecState`:
+/// scans preamble to `--boundary`, validates transport padding (`specs.is_transport_pad_byte_spec`)
+/// and CRLF (`specs.mp_delim_is_crlf_spec`), walks part headers + body chunks until `--boundary--`
+/// close delimiter (`specs.mp_delim_is_close_spec`), enforcing `max_parts` and `max_total_bytes`.
+/// Returns `Some((parts, body_bytes, consumed_end))`.
+#[total]
+pub fn multipart_boundary_stream_fsm_loop(
+    buf: &[u8],
+    boundary: &[u8],
+    max_parts: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { 1 ≤ length boundary.now }
+    requires { length boundary.now ≤ 70 }
+    ensures { (p b end : ℕ) → result ≡ Some (p, b, end) → (specs.mp_part_count_admit_spec p max_parts ≡ true) × (b ≤ max_total_bytes) × (end ≤ length buf.now) }
+{
+    let n = buf.len();
+    let blen = boundary.len();
+    if !validate_boundary_slice(boundary) || n < blen + 4 {
+        return None;
+    }
+    let mut p0: usize = 0;
+    let mut found_first = false;
+    while p0 + 2 + blen <= n {
+        if buf[p0] == b'-' && buf[p0 + 1] == b'-' && match_boundary_at(buf, p0 + 2, boundary) {
+            if p0 == 0 || (p0 >= 2 && buf[p0 - 2] == b'\r' && buf[p0 - 1] == b'\n') {
+                p0 = p0 + 2 + blen;
+                found_first = true;
+                break;
+            }
+        }
+        p0 += 1;
+    }
+    if !found_first {
+        return None;
+    }
+    let mut pos: usize = p0;
+    let mut parts: usize = 0;
+    let mut total_body: usize = 0;
+    while pos < n {
+        if pos + 1 < n && buf[pos] == b'-' && buf[pos + 1] == b'-' {
+            return Some((parts, total_body, pos + 2));
+        }
+        let mut pad_i = pos;
+        let pad_start = pos;
+        while pad_i < n && (buf[pad_i] == b' ' || buf[pad_i] == b'\t') {
+            pad_i += 1;
+        }
+        if pad_i - pad_start > 128 || pad_i + 1 >= n || buf[pad_i] != b'\r' || buf[pad_i + 1] != b'\n' {
+            return None;
+        }
+        pos = pad_i + 2;
+        if parts >= max_parts {
+            return None;
+        }
+        let mut hdr_end_found = false;
+        let mut hi = pos;
+        while hi + 1 < n {
+            if buf[hi] == b'\r' && buf[hi + 1] == b'\n' {
+                pos = hi + 2;
+                hdr_end_found = true;
+                break;
+            }
+            let mut hline = hi;
+            while hline < n && buf[hline] != b'\r' {
+                if buf[hline] == 0 || buf[hline] == b'\n' {
+                    return None;
+                }
+                hline += 1;
+            }
+            if hline + 1 >= n || buf[hline + 1] != b'\n' {
+                return None;
+            }
+            hi = hline + 2;
+        }
+        if !hdr_end_found {
+            return None;
+        }
+        let body_start = pos;
+        let mut bi = pos;
+        let mut next_delim = false;
+        while bi + 4 + blen <= n {
+            if buf[bi] == b'\r' && buf[bi + 1] == b'\n'
+                && buf[bi + 2] == b'-' && buf[bi + 3] == b'-'
+                && match_boundary_at(buf, bi + 4, boundary)
+            {
+                let part_len = bi - body_start;
+                if part_len > max_total_bytes - total_body {
+                    return None;
+                }
+                total_body += part_len;
+                parts += 1;
+                pos = bi + 4 + blen;
+                next_delim = true;
+                break;
+            }
+            bi += 1;
+        }
+        if !next_delim {
+            return None;
+        }
+    }
+    None
+}
+
+/// RFC 2046 / RFC 7578 per-part header block scanner modeling `marbhttp-body/src/multipart.rs::MultipartFieldRules`:
+/// validates tchar field names (`specs.is_mp_tchar_spec`), rejects obs-fold (`specs.mp_obs_fold_byte_spec`)
+/// and CTL bytes, enforces `max_headers` and `max_hdr_bytes` (`specs.mp_header_block_admit_spec`),
+/// and stops at the empty CRLF header/body separator. Returns `Some((header_count, header_end))`.
+#[total]
+pub fn multipart_part_headers_scan_loop(
+    buf: &[u8],
+    start: usize,
+    max_headers: usize,
+    max_hdr_bytes: usize,
+) -> Option<(usize, usize)>
+    requires { start ≤ length buf.now }
+    ensures { (cnt end : ℕ) → result ≡ Some (cnt, end) → (cnt ≤ max_headers) × (specs.mp_header_block_admit_spec (end - start) max_hdr_bytes ≡ true) × (end ≤ length buf.now) }
+{
+    let n = buf.len();
+    let mut pos = start;
+    let mut count: usize = 0;
+    while pos + 1 < n {
+        if buf[pos] == b'\r' && buf[pos + 1] == b'\n' {
+            let end = pos + 2;
+            if end - start > max_hdr_bytes {
+                return None;
+            }
+            return Some((count, end));
+        }
+        if buf[pos] == b' ' || buf[pos] == b'\t' || count >= max_headers {
+            return None;
+        }
+        let name_start = pos;
+        let mut ni = pos;
+        while ni < n && buf[ni] != b':' {
+            let b = buf[ni];
+            let is_t = (b >= b'0' && b <= b'9') || (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z')
+                || b == b'!' || b == b'#' || b == b'$' || b == b'%' || b == b'&' || b == b'\''
+                || b == b'*' || b == b'+' || b == b'-' || b == b'.' || b == b'^' || b == b'_'
+                || b == b'`' || b == b'|' || b == b'~';
+            if !is_t {
+                return None;
+            }
+            ni += 1;
+        }
+        if ni == name_start || ni >= n || buf[ni] != b':' {
+            return None;
+        }
+        let mut vi = ni + 1;
+        while vi < n && buf[vi] != b'\r' {
+            let b = buf[vi];
+            if b == 0 || b == b'\n' || (b < 0x20 && b != b'\t') || b == 0x7f {
+                return None;
+            }
+            vi += 1;
+        }
+        if vi + 1 >= n || buf[vi] != b'\r' || buf[vi + 1] != b'\n' {
+            return None;
+        }
+        pos = vi + 2;
+        if pos - start > max_hdr_bytes {
+            return None;
+        }
+        count += 1;
+    }
+    None
+}
+
+/// RFC 6266 Content-Disposition state machine modeling
+/// `marbhttp-header-secure/src/content_disposition.rs::parse_disposition_inner`:
+/// scans disposition-type token (`specs.disp_type_len_valid_spec`), `; param=value` pairs
+/// with quoted-string (`specs.disp_qchar_valid_spec`) or token values up to `max_params`
+/// (`specs.disp_param_count_valid_spec`), rejecting empty/CTL/unclosed quotes.
+/// Returns `Some((type_len, param_count, has_ext_param))`.
+#[total]
+pub fn content_disposition_params_fsm_loop(
+    buf: &[u8],
+    max_params: usize,
+) -> Option<(usize, usize, bool)>
+    ensures { (tlen pcnt has_ext : ℕ × ℕ × Bool) → result ≡ Some (tlen, pcnt, has_ext) → (specs.disp_type_len_valid_spec tlen ≡ true) × (specs.disp_param_count_valid_spec pcnt max_params ≡ true) }
+{
+    let n = buf.len();
+    let mut ws0: usize = 0;
+    while ws0 < n && (buf[ws0] == b' ' || buf[ws0] == b'\t') {
+        ws0 += 1;
+    }
+    let type_start = ws0;
+    let mut ti = ws0;
+    while ti < n {
+        let b = buf[ti];
+        let is_t = (b >= b'0' && b <= b'9') || (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z')
+            || b == b'!' || b == b'#' || b == b'$' || b == b'%' || b == b'&' || b == b'\''
+            || b == b'*' || b == b'+' || b == b'-' || b == b'.' || b == b'^' || b == b'_'
+            || b == b'`' || b == b'|' || b == b'~';
+        if !is_t {
+            break;
+        }
+        ti += 1;
+    }
+    let type_len = ti - type_start;
+    if type_len == 0 || type_len > 64 {
+        return None;
+    }
+    let mut pos: usize = ti;
+    let mut pcnt: usize = 0;
+    let mut has_ext = false;
+    while pos < n {
+        let mut ws1 = pos;
+        while ws1 < n && (buf[ws1] == b' ' || buf[ws1] == b'\t') {
+            ws1 += 1;
+        }
+        pos = ws1;
+        if pos >= n {
+            break;
+        }
+        if buf[pos] != b';' || pcnt >= max_params {
+            return None;
+        }
+        pos += 1;
+        let mut ws2 = pos;
+        while ws2 < n && (buf[ws2] == b' ' || buf[ws2] == b'\t') {
+            ws2 += 1;
+        }
+        pos = ws2;
+        let kstart = pos;
+        let mut ki = pos;
+        while ki < n {
+            let b = buf[ki];
+            let is_t = (b >= b'0' && b <= b'9') || (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z')
+                || b == b'!' || b == b'#' || b == b'$' || b == b'%' || b == b'&' || b == b'\''
+                || b == b'*' || b == b'+' || b == b'-' || b == b'.' || b == b'^' || b == b'_'
+                || b == b'`' || b == b'|' || b == b'~';
+            if !is_t {
+                break;
+            }
+            ki += 1;
+        }
+        if ki == kstart || ki >= n || buf[ki] != b'=' {
+            return None;
+        }
+        if buf[ki - 1] == b'*' {
+            has_ext = true;
+        }
+        pos = ki + 1;
+        if pos >= n {
+            return None;
+        }
+        if buf[pos] == b'"' {
+            pos += 1;
+            let mut qi = pos;
+            let mut esc = false;
+            let mut closed = false;
+            while qi < n {
+                let b = buf[qi];
+                if esc {
+                    if b != b'\t' && (b < 0x20 || b == 0x7f) {
+                        return None;
+                    }
+                    esc = false;
+                } else if b == b'\\' {
+                    esc = true;
+                } else if b == b'"' {
+                    qi += 1;
+                    closed = true;
+                    break;
+                } else if b != b'\t' && (b < 0x20 || b == 0x7f) {
+                    return None;
+                }
+                qi += 1;
+            }
+            if !closed || esc {
+                return None;
+            }
+            pos = qi;
+        } else {
+            let vstart = pos;
+            let mut vi = pos;
+            while vi < n && buf[vi] != b';' && buf[vi] != b' ' && buf[vi] != b'\t' {
+                let b = buf[vi];
+                if b < 0x21 || b == 0x7f || b == b'"' {
+                    return None;
+                }
+                vi += 1;
+            }
+            if vi == vstart {
+                return None;
+            }
+            pos = vi;
+        }
+        pcnt += 1;
+    }
+    Some((type_len, pcnt, has_ext))
+}
+
+/// RFC 8187 `charset'language'value-chars` strict validator modeling
+/// `marbhttp-header-secure/src/content_disposition.rs::parse_ext_value_impl`:
+/// enforces non-empty charset (`UTF-8` / `ISO-8859-1` token), language tag
+/// (`specs.is_rfc8187_lang_byte_spec`), and `attr-char` (`specs.is_rfc8187_attr_char_spec`)
+/// or `%HEXDIG HEXDIG` (`specs.is_rfc8187_hex_spec`) value-chars.
+/// Returns `Some((charset_len, decoded_len))`.
+#[total]
+pub fn rfc8187_ext_value_decode_validate_loop(buf: &[u8]) -> Option<(usize, usize)>
+    ensures { (clen dlen : ℕ) → result ≡ Some (clen, dlen) → (1 ≤ clen) × (clen + 2 ≤ length buf.now) × (dlen ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n < 3 {
+        return None;
+    }
+    let mut ci: usize = 0;
+    while ci < n && buf[ci] != b'\'' {
+        let b = buf[ci];
+        let ok = (b >= b'0' && b <= b'9') || (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z')
+            || b == b'-' || b == b'_';
+        if !ok {
+            return None;
+        }
+        ci += 1;
+    }
+    if ci == 0 || ci >= n {
+        return None;
+    }
+    let charset_len = ci;
+    let mut li = ci + 1;
+    while li < n && buf[li] != b'\'' {
+        let b = buf[li];
+        let ok = (b >= b'0' && b <= b'9') || (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z')
+            || b == b'-';
+        if !ok {
+            return None;
+        }
+        li += 1;
+    }
+    if li >= n {
+        return None;
+    }
+    let mut vi = li + 1;
+    let mut decoded_len: usize = 0;
+    while vi < n {
+        let b = buf[vi];
+        if b == b'%' {
+            if vi + 2 >= n {
+                return None;
+            }
+            let h1 = buf[vi + 1];
+            let h2 = buf[vi + 2];
+            let ok1 = (h1 >= b'0' && h1 <= b'9') || (h1 >= b'A' && h1 <= b'F') || (h1 >= b'a' && h1 <= b'f');
+            let ok2 = (h2 >= b'0' && h2 <= b'9') || (h2 >= b'A' && h2 <= b'F') || (h2 >= b'a' && h2 <= b'f');
+            if !ok1 || !ok2 {
+                return None;
+            }
+            vi += 3;
+            decoded_len += 1;
+        } else {
+            let is_ac = (b >= b'0' && b <= b'9') || (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z')
+                || b == b'!' || b == b'#' || b == b'$' || b == b'&' || b == b'+'
+                || b == b'-' || b == b'.' || b == b'^' || b == b'_' || b == b'`'
+                || b == b'|' || b == b'~';
+            if !is_ac {
+                return None;
+            }
+            vi += 1;
+            decoded_len += 1;
+        }
+    }
+    Some((charset_len, decoded_len))
+}
+
+/// Wave 124-F3: RFC 6266 Content-Disposition filename sanitization & path-traversal
+/// guard (`marbhttp-header-secure/src/content_disposition.rs`).
+#[total]
+pub fn content_disposition_filename_sanitize_loop(buf: &[u8], max_len: usize) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 4096 ∧ max_len ≤ 255 }
+    ensures { match result { Some((safe_len, dots)) ⇒ safe_len ≤ max_len ∧ dots ≤ safe_len, None ⇒ true } }
+{
+    let n = buf.len();
+    if n == 0 || n > max_len { return None; }
+    if buf[0] == b'.' || buf[0] == b' ' { return None; }
+    let mut pos: usize = 0;
+    let mut dots: usize = 0;
+    while pos < n {
+        let b = buf[pos];
+        if b < 0x20 || b == 0x7F || b == b'/' || b == b'\\' || b == b':' || b == b'*'
+            || b == b'?' || b == b'"' || b == b'<' || b == b'>' || b == b'|'
+        {
+            return None;
+        }
+        if b == b'.' {
+            if pos > 0 && buf[pos - 1] == b'.' { return None; }
+            dots += 1;
+        }
+        pos += 1;
+    }
+    if buf[n - 1] == b'.' || buf[n - 1] == b' ' { return None; }
+    Some((pos, dots))
+}
+
+/// Wave 124-F3: RFC 7578 multipart/form-data streaming part headers & body boundary walk
+/// (`marbhttp-body/src/multipart.rs`).
+#[total]
+pub fn multipart_streaming_part_headers_and_body_loop(buf: &[u8], boundary: &[u8], max_parts: usize) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 65536 ∧ 1 ≤ boundary.len() ∧ boundary.len() ≤ 70 ∧ max_parts ≤ 64 }
+    ensures { match result { Some((parts, body_bytes)) ⇒ parts ≤ max_parts ∧ body_bytes ≤ buf.len(), None ⇒ true } }
+{
+    let n = buf.len();
+    let bl = boundary.len();
+    let mut pos: usize = 0;
+    let mut parts: usize = 0;
+    let mut body_bytes: usize = 0;
+    if n < 2 + bl + 2 { return None; }
+    if buf[0] != b'-' || buf[1] != b'-' { return None; }
+    let mut bi: usize = 0;
+    'b0: while bi < bl {
+        if buf[2 + bi] != boundary[bi] { return None; }
+        bi += 1;
+    }
+    pos = 2 + bl;
+    while pos < n {
+        if pos + 2 <= n && buf[pos] == b'-' && buf[pos + 1] == b'-' { return Some((parts, body_bytes)); }
+        if pos + 2 > n || buf[pos] != b'\r' || buf[pos + 1] != b'\n' { return None; }
+        pos += 2;
+        if parts >= max_parts { return None; }
+        'ph: while pos < n {
+            if pos + 1 < n && buf[pos] == b'\r' && buf[pos + 1] == b'\n' { pos += 2; break; }
+            'pl: while pos < n && buf[pos] != b'\r' {
+                let b = buf[pos];
+                if b == 0 || b == b'\n' { return None; }
+                pos += 1;
+            }
+            if pos + 1 >= n || buf[pos] != b'\r' || buf[pos + 1] != b'\n' { return None; }
+            pos += 2;
+        }
+        let body_start = pos;
+        let mut found_next = false;
+        'pb: while pos + 4 + bl <= n {
+            if buf[pos] == b'\r' && buf[pos + 1] == b'\n' && buf[pos + 2] == b'-' && buf[pos + 3] == b'-' {
+                let mut m = true;
+                let mut k: usize = 0;
+                'bm: while k < bl {
+                    if buf[pos + 4 + k] != boundary[k] { m = false; break; }
+                    k += 1;
+                }
+                if m {
+                    body_bytes += pos - body_start;
+                    pos += 4 + bl;
+                    found_next = true;
+                    break;
+                }
+            }
+            pos += 1;
+        }
+        if !found_next { return None; }
+        parts += 1;
+    }
+    None
+}

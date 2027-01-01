@@ -10,7 +10,12 @@ from Rattle.http1_framing_contracts.crate.given use
     h1_lazy_heads_batch_split_scan-given,
     h1_media_accept_enc_list_scan-given,
     h1_cache_vary_fields_list_scan-given,
-    h1_known_header_classify_scan-given
+    h1_known_header_classify_scan-given,
+    h1_pipelined_requests_framing_fsm_loop-given,
+    h1_response_framing_and_keepalive_fsm_loop-given,
+    h1_content_encoding_and_accept_qvalue_loop-given,
+    h1_conditional_etag_and_if_match_fsm_loop-given,
+    h1_upgrade_and_connection_options_fsm_loop-given
 from Rattle.http1_framing_contracts.specs use all_eq_to, all_equal_spec
 from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
 from native.List use get_elem?
@@ -141,4 +146,94 @@ h1_known_header_classify_scan = record {
     × (now.seg_start ≤ now.scan_i)
     × (now.scan_i ≤ now.n);
   loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub h1_pipelined_requests_framing_fsm_loop {𝓁} : h1_pipelined_requests_framing_fsm_loop-given {𝓁, _}
+h1_pipelined_requests_framing_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.reqs ≤ now.max_reqs) × (now.total_body ≤ now.n);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  meth = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  meth-measure = λ now. length now.buf - now.pos;
+  targ = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  targ-measure = λ now. length now.buf - now.pos;
+  hdrs = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.hcount ≤ 128);
+  hdrs-measure = λ now. length now.buf - now.pos;
+  hn = λ now. (now.n ≡ length now.buf.now) × (now.ns ≤ now.pos) × (now.pos ≤ now.n);
+  hn-measure = λ now. length now.buf - now.pos;
+  hows = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  hows-measure = λ now. length now.buf - now.pos;
+  hv = λ now. (now.n ≡ length now.buf.now) × (now.vs ≤ now.pos) × (now.pos ≤ now.n);
+  hv-measure = λ now. length now.buf - now.pos;
+  cld = λ now. (now.ve ≤ now.n) × (now.k ≤ now.ve) × (now.digs ≤ 9);
+  cld-measure = λ now. now.ve - now.k;
+}
+
+abbrev pub h1_response_framing_and_keepalive_fsm_loop {𝓁} : h1_response_framing_and_keepalive_fsm_loop-given {𝓁, _}
+h1_response_framing_and_keepalive_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.interims ≤ 8);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  rp = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  rp-measure = λ now. length now.buf - now.pos;
+  rhdrs = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  rhdrs-measure = λ now. length now.buf - now.pos;
+  rn = λ now. (now.n ≡ length now.buf.now) × (now.ns ≤ now.pos) × (now.pos ≤ now.n);
+  rn-measure = λ now. length now.buf - now.pos;
+  rows = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  rows-measure = λ now. length now.buf - now.pos;
+  rv = λ now. (now.n ≡ length now.buf.now) × (now.vs ≤ now.pos) × (now.pos ≤ now.n);
+  rv-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub h1_content_encoding_and_accept_qvalue_loop {𝓁} : h1_content_encoding_and_accept_qvalue_loop-given {𝓁, _}
+h1_content_encoding_and_accept_qvalue_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.count ≤ now.max_items) × (now.best_q ≤ 1000);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  ws = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  ws-measure = λ now. length now.buf - now.pos;
+  tok = λ now. (now.n ≡ length now.buf.now) × (now.ts ≤ now.pos) × (now.pos ≤ now.n);
+  tok-measure = λ now. length now.buf - now.pos;
+  pws = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  pws-measure = λ now. length now.buf - now.pos;
+  qws = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  qws-measure = λ now. length now.buf - now.pos;
+  qz = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.zc ≤ 3);
+  qz-measure = λ now. length now.buf - now.pos;
+  qd = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.dc ≤ 3);
+  qd-measure = λ now. length now.buf - now.pos;
+  tws = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  tws-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub h1_conditional_etag_and_if_match_fsm_loop {𝓁} : h1_conditional_etag_and_if_match_fsm_loop-given {𝓁, _}
+h1_conditional_etag_and_if_match_fsm_loop = record {
+  lead = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  lead-measure = λ now. length now.buf - now.pos;
+  star = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  star-measure = λ now. length now.buf - now.pos;
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.etags ≤ now.max_etags) × (now.weak_count ≤ now.etags);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  ws = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  ws-measure = λ now. length now.buf - now.pos;
+  etagc = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  etagc-measure = λ now. length now.buf - now.pos;
+  tws = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  tws-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub h1_upgrade_and_connection_options_fsm_loop {𝓁} : h1_upgrade_and_connection_options_fsm_loop-given {𝓁, _}
+h1_upgrade_and_connection_options_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.opts ≤ 128);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  hn = λ now. (now.n ≡ length now.buf.now) × (now.ns ≤ now.pos) × (now.pos ≤ now.n);
+  hn-measure = λ now. length now.buf - now.pos;
+  ows = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  ows-measure = λ now. length now.buf - now.pos;
+  hv = λ now. (now.n ≡ length now.buf.now) × (now.vs ≤ now.pos) × (now.pos ≤ now.n);
+  hv-measure = λ now. length now.buf - now.pos;
+  ctok = λ now. (now.ve ≤ now.n) × (now.k ≤ now.ve) × (now.opts ≤ 128);
+  ctok-measure = λ now. now.ve - now.k;
+  cws = λ now. (now.ve ≤ now.n) × (now.k ≤ now.ve);
+  cws-measure = λ now. now.ve - now.k;
+  ct = λ now. (now.ve ≤ now.n) × (now.k ≤ now.ve);
+  ct-measure = λ now. now.ve - now.k;
 }

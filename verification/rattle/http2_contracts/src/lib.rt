@@ -1229,4 +1229,323 @@ pub fn h2_window_update_sequence_verify_loop(
     Some((conn_win, stream_win, i))
 }
 
+/// RFC 9113 §6.2/§6.10 HEADERS + CONTINUATION frame sequence reassembly verifier modeling
+/// `marbhttp-h2/src/conn/inbound.rs::feed_frame_raw`: enforces initial HEADERS frame (type 1,
+/// stream_id > 0), rejects any interleaved non-CONTINUATION (type 9) or mismatched stream ID
+/// (`specs.h2_continuation_stream_match_spec`), enforces `max_conts`
+/// (`specs.h2_continuation_count_bounded_spec`) and cumulative `max_header_block`
+/// (`specs.h2_header_block_admit_spec`), and requires `END_HEADERS` (`0x04`).
+/// Returns `Some((stream_id, cont_frames, total_fragment_bytes, consumed))`.
+#[total]
+pub fn h2_headers_continuation_reassembly_loop(
+    buf: &[u8],
+    max_frame_size: usize,
+    max_conts: usize,
+    max_header_block: usize,
+) -> Option<(u32, usize, usize, usize)>
+    requires { 16384 ≤ max_frame_size }
+    requires { max_frame_size ≤ 16_777_215 }
+    ensures { (sid conts bytes end : ℕ) → result ≡ Some (sid, conts, bytes, end) → (1 ≤ sid) × (specs.h2_continuation_count_bounded_spec conts max_conts ≡ true) × (bytes ≤ max_header_block) × (end ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n < 9 { return None; }
+    let len0 = ((buf[0] as usize) << 16) | ((buf[1] as usize) << 8) | (buf[2] as usize);
+    let ftype0 = buf[3];
+    let flags0 = buf[4];
+    let sid0 = (((buf[5] & 0x7f) as u32) << 24) | ((buf[6] as u32) << 16) | ((buf[7] as u32) << 8) | (buf[8] as u32);
+    if ftype0 != 1 || sid0 == 0 || len0 > max_frame_size || len0 > n - 9 { return None; }
+    let mut pad_len: usize = 0;
+    let mut hdr_off: usize = 9;
+    if (flags0 & 0x08) != 0 {
+        if len0 == 0 { return None; }
+        pad_len = buf[hdr_off] as usize;
+        hdr_off += 1;
+        if pad_len + 1 > len0 { return None; }
+    }
+    let mut prio_len: usize = 0;
+    if (flags0 & 0x20) != 0 {
+        prio_len = 5;
+        if pad_len + 1 + prio_len > len0 && (flags0 & 0x08) != 0 { return None; }
+        if prio_len > len0 { return None; }
+    }
+    let overhead = (hdr_off - 9) + prio_len + pad_len;
+    if overhead > len0 { return None; }
+    let frag0 = len0 - overhead;
+    if frag0 > max_header_block { return None; }
+    let mut total_frag = frag0;
+    let mut pos = 9 + len0;
+    if (flags0 & 0x04) != 0 { return Some((sid0, 0, total_frag, pos)); }
+    let mut conts: usize = 0;
+    while pos + 9 <= n {
+        if conts >= max_conts { return None; }
+        let flen = ((buf[pos] as usize) << 16) | ((buf[pos + 1] as usize) << 8) | (buf[pos + 2] as usize);
+        let ftype = buf[pos + 3];
+        let flags = buf[pos + 4];
+        let sid = (((buf[pos + 5] & 0x7f) as u32) << 24)
+            | ((buf[pos + 6] as u32) << 16)
+            | ((buf[pos + 7] as u32) << 8)
+            | (buf[pos + 8] as u32);
+        if ftype != 9 || sid != sid0 || flen > max_frame_size || flen > n - (pos + 9) { return None; }
+        if flen > max_header_block - total_frag { return None; }
+        total_frag += flen;
+        pos = pos + 9 + flen;
+        conts += 1;
+        if (flags & 0x04) != 0 { return Some((sid0, conts, total_frag, pos)); }
+    }
+    None
+}
+
+/// RFC 9113 §6.5 SETTINGS frame batch payload validator modeling
+/// `marbhttp-h2/src/conn/settings.rs::apply_setting` and `marbhttp-h2/src/frame.rs::Setting`:
+/// requires payload length multiple of 6 (`specs.h2_settings_payload_valid_spec`), validates
+/// `ENABLE_PUSH` ∈ {0,1} (`specs.h2_setting_enable_push_valid_spec`), `INITIAL_WINDOW_SIZE <= 2^31-1`
+/// (`specs.is_valid_h2_initial_window_spec`), `MAX_FRAME_SIZE` ∈ [16384, 16777215]
+/// (`specs.is_valid_h2_max_frame_size_spec`), and `ENABLE_CONNECT_PROTOCOL` ∈ {0,1}
+/// (`specs.h2_setting_value_valid_spec`). Returns `Some((count, iws, max_frame))`.
+#[total]
+pub fn h2_settings_frame_batch_validate_loop(
+    payload: &[u8],
+    is_client_sender: bool,
+) -> Option<(usize, u32, u32)>
+    ensures { (cnt iws mfs : ℕ) → result ≡ Some (cnt, iws, mfs) → (cnt * 6 ≡ length payload.now) × (specs.is_valid_h2_initial_window_spec iws ≡ true) × (specs.is_valid_h2_max_frame_size_spec mfs ≡ true) }
+{
+    let n = payload.len();
+    if (n % 6) != 0 { return None; }
+    let mut pos: usize = 0;
+    let mut cnt: usize = 0;
+    let mut iws: u32 = 65535;
+    let mut max_frame: u32 = 16384;
+    let mut connect_enabled = false;
+    while pos < n {
+        let id = ((payload[pos] as u16) << 8) | (payload[pos + 1] as u16);
+        let val = ((payload[pos + 2] as u32) << 24)
+            | ((payload[pos + 3] as u32) << 16)
+            | ((payload[pos + 4] as u32) << 8)
+            | (payload[pos + 5] as u32);
+        if id == 2 {
+            if val > 1 { return None; }
+            if !is_client_sender && val == 1 { return None; }
+        } else if id == 4 {
+            if val > 2_147_483_647 { return None; }
+            iws = val;
+        } else if id == 5 {
+            if val < 16384 || val > 16_777_215 { return None; }
+            max_frame = val;
+        } else if id == 8 {
+            if val > 1 { return None; }
+            if val == 0 && connect_enabled { return None; }
+            if val == 1 { connect_enabled = true; }
+        }
+        pos += 6;
+        cnt += 1;
+    }
+    Some((cnt, iws, max_frame))
+}
+
+/// RFC 9113 §5.1.1/§6.4/§6.8 stream open / RST_STREAM / GOAWAY lifecycle state machine modeling
+/// `marbhttp-h2/src/conn/inbound.rs::feed_frame`: enforces client-odd parity
+/// (`specs.h2_client_stream_parity_spec`), strict stream-ID monotonicity
+/// (`specs.h2_stream_monotonic_spec`), `max_concurrent_streams` (`specs.h2_concurrent_streams_admit_spec`),
+/// `max_resets` (`specs.record_peer_reset_spec`), and GOAWAY `last_stream_id` rejection
+/// (`specs.h2_goaway_admits_stream_spec`). Returns `Some((active, last_sid, resets))`.
+#[total]
+pub fn h2_stream_rst_goaway_lifecycle_loop(
+    events: &[u8],
+    sids: &[u32],
+    max_concurrent: usize,
+    max_resets: usize,
+) -> Option<(usize, u32, usize)>
+    requires { length events.now ≡ length sids.now }
+    ensures { (act lsid rst : ℕ) → result ≡ Some (act, lsid, rst) → (act ≤ max_concurrent) × (lsid ≤ 2_147_483_647) × (rst ≤ max_resets) }
+{
+    let n = events.len();
+    let mut i: usize = 0;
+    let mut active: usize = 0;
+    let mut last_sid: u32 = 0;
+    let mut resets: usize = 0;
+    let mut goaway_sent = false;
+    let mut goaway_last_sid: u32 = 2_147_483_647;
+    while i < n {
+        let ev = events[i];
+        let sid = sids[i];
+        if ev == 0 {
+            if sid == 0 || sid > 2_147_483_647 || (sid & 1) == 0 { return None; }
+            if sid <= last_sid { return None; }
+            if goaway_sent && sid > goaway_last_sid { return None; }
+            if active >= max_concurrent { return None; }
+            last_sid = sid;
+            active += 1;
+        } else if ev == 1 {
+            if sid == 0 || sid > last_sid || active == 0 { return None; }
+            if resets >= max_resets { return None; }
+            resets += 1;
+            active -= 1;
+        } else if ev == 2 {
+            if sid == 0 || sid > last_sid || active == 0 { return None; }
+            active -= 1;
+        } else if ev == 3 {
+            if sid > 2_147_483_647 { return None; }
+            if goaway_sent && sid > goaway_last_sid { return None; }
+            goaway_sent = true;
+            goaway_last_sid = sid;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    Some((active, last_sid, resets))
+}
+
+/// Wave 124-F3: RFC 9113 §5.3 PRIORITY + RFC 9218 Extensible Priorities urgency/incremental
+/// stream scheduler audit (`marbhttp-h2/src/frame.rs`, `marbhttp-h2/src/sched.rs`).
+#[total]
+pub fn h2_stream_priority_and_weight_fsm_loop(buf: &[u8], max_updates: usize) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 32768 ∧ max_updates ≤ 512 }
+    ensures { match result { Some((updates, highest_urg)) ⇒ updates ≤ max_updates ∧ highest_urg ≤ 7, None ⇒ true } }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut updates: usize = 0;
+    let mut highest_urg: usize = 7;
+    while pos + 9 <= n {
+        let sid = (((buf[pos] & 0x7F) as usize) << 24) | ((buf[pos + 1] as usize) << 16)
+            | ((buf[pos + 2] as usize) << 8) | (buf[pos + 3] as usize);
+        let dep = (((buf[pos + 4] & 0x7F) as usize) << 24) | ((buf[pos + 5] as usize) << 16)
+            | ((buf[pos + 6] as usize) << 8) | (buf[pos + 7] as usize);
+        let urg_byte = buf[pos + 8];
+        pos += 9;
+        if sid == 0 || sid == dep { return None; }
+        let urg = (urg_byte & 0x07) as usize;
+        if urg < highest_urg { highest_urg = urg; }
+        if updates >= max_updates { return None; }
+        updates += 1;
+    }
+    if pos != n { return None; }
+    Some((updates, highest_urg))
+}
+
+/// Wave 124-F3: RFC 9113 §6.1 DATA frame PADDED flag, pad_length bounds, flow-control
+/// decrement, and END_STREAM half-closed transition (`marbhttp-h2/src/frame.rs`,
+/// `marbhttp-h2/src/lifecycle.rs`).
+#[total]
+pub fn h2_data_padding_and_end_stream_fsm_loop(buf: &[u8], init_win: usize) -> Option<(usize, usize, usize)>
+    requires { buf.len() ≤ 65536 ∧ init_win ≤ 2147483647 }
+    ensures { match result { Some((data_bytes, rem_win, closed)) ⇒ data_bytes ≤ buf.len() ∧ rem_win ≤ init_win ∧ closed ≤ 1, None ⇒ true } }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut data_bytes: usize = 0;
+    let mut rem_win = init_win;
+    let mut closed: usize = 0;
+    while pos + 9 <= n {
+        if closed == 1 { return None; }
+        let flen = ((buf[pos] as usize) << 16) | ((buf[pos + 1] as usize) << 8) | (buf[pos + 2] as usize);
+        let ftype = buf[pos + 3];
+        let flags = buf[pos + 4];
+        let sid = (((buf[pos + 5] & 0x7F) as usize) << 24) | ((buf[pos + 6] as usize) << 16)
+            | ((buf[pos + 7] as usize) << 8) | (buf[pos + 8] as usize);
+        pos += 9;
+        if ftype != 0x00 || sid == 0 || flen > n - pos || flen > rem_win { return None; }
+        rem_win -= flen;
+        let is_padded = (flags & 0x08) != 0;
+        let is_end = (flags & 0x01) != 0;
+        if is_padded {
+            if flen == 0 { return None; }
+            let pad_len = buf[pos] as usize;
+            if pad_len >= flen { return None; }
+            let payload_len = flen - 1 - pad_len;
+            data_bytes += payload_len;
+        } else {
+            data_bytes += flen;
+        }
+        pos += flen;
+        if is_end { closed = 1; }
+    }
+    if pos != n { return None; }
+    Some((data_bytes, rem_win, closed))
+}
+
+/// Wave 124-F3: RFC 9113 §6.6 PUSH_PROMISE odd/even stream ID monotonicity, ENABLE_PUSH
+/// enforcement, and padding validation (`marbhttp-h2/src/frame.rs`).
+#[total]
+pub fn h2_push_promise_and_reserved_state_loop(buf: &[u8], enable_push: bool) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 32768 }
+    ensures { match result { Some((promised, last_even_sid)) ⇒ promised ≤ 512 ∧ last_even_sid ≤ 2147483647, None ⇒ true } }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut promised: usize = 0;
+    let mut last_even: usize = 0;
+    while pos + 9 <= n {
+        let flen = ((buf[pos] as usize) << 16) | ((buf[pos + 1] as usize) << 8) | (buf[pos + 2] as usize);
+        let ftype = buf[pos + 3];
+        let flags = buf[pos + 4];
+        let sid = (((buf[pos + 5] & 0x7F) as usize) << 24) | ((buf[pos + 6] as usize) << 16)
+            | ((buf[pos + 7] as usize) << 8) | (buf[pos + 8] as usize);
+        pos += 9;
+        if !enable_push || ftype != 0x05 || sid == 0 || (sid & 1) == 0 || flen > n - pos { return None; }
+        let mut inner_off: usize = 0;
+        let mut pad_len: usize = 0;
+        if (flags & 0x08) != 0 {
+            if flen < 5 { return None; }
+            pad_len = buf[pos] as usize;
+            inner_off = 1;
+        }
+        if inner_off + 4 + pad_len > flen { return None; }
+        let p_off = pos + inner_off;
+        let psid = (((buf[p_off] & 0x7F) as usize) << 24) | ((buf[p_off + 1] as usize) << 16)
+            | ((buf[p_off + 2] as usize) << 8) | (buf[p_off + 3] as usize);
+        if psid == 0 || (psid & 1) != 0 || psid <= last_even { return None; }
+        last_even = psid;
+        pos += flen;
+        if promised >= 512 { return None; }
+        promised += 1;
+    }
+    if pos != n { return None; }
+    Some((promised, last_even))
+}
+
+/// Wave 124-F3: RFC 9113 §3.5 HTTP/2 client connection preface (`PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n`)
+/// + initial SETTINGS frame validation (`marbhttp-h2/src/h2c.rs`, `marbhttp-h2/src/frame.rs`).
+#[total]
+pub fn h2_h2c_upgrade_and_preface_fsm_loop(buf: &[u8]) -> Option<(usize, usize)>
+    requires { buf.len() ≤ 16384 }
+    ensures { match result { Some((settings_count, max_frame)) ⇒ settings_count ≤ 64 ∧ max_frame ≤ 16777215, None ⇒ true } }
+{
+    let n = buf.len();
+    if n < 33 { return None; }
+    let ok_p1 = buf[0] == b'P' && buf[1] == b'R' && buf[2] == b'I' && buf[3] == b' '
+        && buf[4] == b'*' && buf[5] == b' ' && buf[6] == b'H' && buf[7] == b'T';
+    let ok_p2 = buf[8] == b'T' && buf[9] == b'P' && buf[10] == b'/' && buf[11] == b'2'
+        && buf[12] == b'.' && buf[13] == b'0' && buf[14] == b'\r' && buf[15] == b'\n';
+    let ok_p3 = buf[16] == b'\r' && buf[17] == b'\n' && buf[18] == b'S' && buf[19] == b'M'
+        && buf[20] == b'\r' && buf[21] == b'\n' && buf[22] == b'\r' && buf[23] == b'\n';
+    if !(ok_p1 && ok_p2 && ok_p3) { return None; }
+    let flen = ((buf[24] as usize) << 16) | ((buf[25] as usize) << 8) | (buf[26] as usize);
+    let ftype = buf[27];
+    let flags = buf[28];
+    let sid = (((buf[29] & 0x7F) as usize) << 24) | ((buf[30] as usize) << 16)
+        | ((buf[31] as usize) << 8) | (buf[32] as usize);
+    if ftype != 0x04 || (flags & 0x01) != 0 || sid != 0 || flen % 6 != 0 || flen > n - 33 { return None; }
+    let mut pos: usize = 33;
+    let end = 33 + flen;
+    let mut settings_count: usize = 0;
+    let mut max_frame: usize = 16384;
+    while pos + 6 <= end {
+        let id = ((buf[pos] as usize) << 8) | (buf[pos + 1] as usize);
+        let val = ((buf[pos + 2] as usize) << 24) | ((buf[pos + 3] as usize) << 16)
+            | ((buf[pos + 4] as usize) << 8) | (buf[pos + 5] as usize);
+        pos += 6;
+        if id == 2 && val > 1 { return None; }
+        if id == 4 && val > 2147483647 { return None; }
+        if id == 5 {
+            if val < 16384 || val > 16777215 { return None; }
+            max_frame = val;
+        }
+        if settings_count >= 64 { return None; }
+        settings_count += 1;
+    }
+    Some((settings_count, max_frame))
+}
+
 
