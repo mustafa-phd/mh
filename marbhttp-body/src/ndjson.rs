@@ -378,6 +378,12 @@ pub trait NdjsonStreamEncoder {
     fn wire_written(&self) -> u64;
     #[doc = "Atomically writes one framed record into `out`, returning wire bytes written."]
     fn write_record<S: ByteSink + ?Sized>(&mut self, record: &[u8], out: &mut S) -> Result<usize, NE>;
+    #[cfg(feature = "std")]
+    #[doc = "Atomically validates and writes one framed record directly to `writer` using vectored [`std::io::IoSlice`] I/O when supported."]
+    #[inline]
+    fn write_record_vectored<W: std::io::Write>(&mut self, record: &[u8], writer: &mut W, scratch: &mut std::vec::Vec<u8>) -> Result<usize, NdjsonWriteError> {
+        crate::io::run_vec_flush_sink(writer, scratch, |s| self.write_record(record, s))
+    }
 }
 #[doc = "Zero-cost outbound policy trait parameterizing [`NdjsonEncoder`]."]
 pub trait NdjsonEncodePolicy: Copy {
@@ -564,6 +570,27 @@ impl<P: NdjsonEncodePolicy> NdjsonStreamEncoder for NdjsonEncoder<P> {
     fn write_record<S: ByteSink + ?Sized>(&mut self, record: &[u8], out: &mut S) -> Result<usize, NE> {
         NdjsonEncoder::write_record(self, record, out)
     }
+    #[cfg(feature = "std")]
+    #[inline]
+    fn write_record_vectored<W: std::io::Write>(&mut self, record: &[u8], writer: &mut W, _scratch: &mut std::vec::Vec<u8>) -> Result<usize, NdjsonWriteError> {
+        let (is_seq, total) = match self.policy.limits() {
+            Some(cfg) => self.validate_outbound_checked(record, &cfg)?,
+            None => {
+                let is_seq = matches!(self.policy.format(), NdjsonFormat::JsonSeq);
+                (is_seq, Self::validate_outbound_unchecked(record, is_seq)?)
+            }
+        };
+        if is_seq {
+            let rs = [RS];
+            let iov = [std::io::IoSlice::new(&rs), std::io::IoSlice::new(record), std::io::IoSlice::new(b"\n")];
+            crate::io::write_all_io_slices(writer, &iov)?;
+        } else {
+            let iov = [std::io::IoSlice::new(record), std::io::IoSlice::new(b"\n")];
+            crate::io::write_all_io_slices(writer, &iov)?;
+        }
+        (self.records_written, self.wire_written) = (self.records_written + 1, self.wire_written.saturating_add(total as u64));
+        Ok(total)
+    }
 }
 define_io_codec_error!(#[doc = "Error returned by [`NdjsonReader`]."] NdjsonReadError, Ndjson(NE) => "NDJSON/JSON-seq framing or DoS-limit error from the decoder.");
 define_io_codec_error!(#[doc = "Error returned by [`NdjsonWriter`]."] NdjsonWriteError, Ndjson(NE) => "NDJSON/JSON-seq encoding error from the encoder.");
@@ -678,22 +705,20 @@ impl<W, E> NdjsonWriter<W, E> {
 }
 #[cfg(feature = "std")]
 impl<W: std::io::Write, E: NdjsonStreamEncoder> NdjsonWriter<W, E> {
-    #[doc = "Encodes and writes one framed record to the underlying writer, returning wire bytes written."]
+    #[doc = "Encodes and writes one framed record to the underlying writer using zero-copy vectored [`std::io::IoSlice`] I/O, returning wire bytes written."]
     #[inline]
     pub fn write_record(&mut self, record: &[u8]) -> Result<usize, NdjsonWriteError> {
-        if record.len() > 256 {
-            let n = self.encoder.write_record(record, &mut crate::io::NoopCountSink::new())?;
-            if matches!(self.encoder.format(), NdjsonFormat::JsonSeq) {
-                let rs = [RS];
-                let iov = [std::io::IoSlice::new(&rs), std::io::IoSlice::new(record), std::io::IoSlice::new(b"\n")];
-                self.io.write_vectored_slices(&iov)?;
-            } else {
-                let iov = [std::io::IoSlice::new(record), std::io::IoSlice::new(b"\n")];
-                self.io.write_vectored_slices(&iov)?;
-            }
-            return Ok(n);
+        let (w, scratch) = self.io.parts_mut();
+        self.encoder.write_record_vectored(record, w, scratch)
+    }
+    #[doc = "Encodes and writes a slice of framed records to the underlying writer using zero-copy vectored [`std::io::IoSlice`] I/O, returning total wire bytes written."]
+    #[inline]
+    pub fn write_records_vectored(&mut self, records: &[&[u8]]) -> Result<usize, NdjsonWriteError> {
+        let mut total = 0usize;
+        for &rec in records {
+            total += self.write_record(rec)?;
         }
-        self.io.run_sink(|s| self.encoder.write_record(record, s))
+        Ok(total)
     }
     #[doc = "Flushes the underlying writer."]
     #[inline]

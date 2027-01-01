@@ -311,6 +311,106 @@ fn zero_copy_h1_to_h2_h3_header_lowering() {
 
 #[cfg(feature = "alloc")]
 #[test]
+fn visit_h2_h3_connection_header_filtering_cases() {
+    extern crate alloc;
+    use alloc::vec::Vec;
+    use marbhttp_header_secure::{KnownHeader, RequestHead, ResponseHead};
+
+    let collect_req = |req: &RequestHead| -> Vec<(Vec<u8>, Vec<u8>, bool)> {
+        let mut out = Vec::new();
+        req.visit_h2_h3_headers::<()>(b"https", None, |n, v, s| {
+            out.push((n.to_vec(), v.to_vec(), s));
+            Ok(())
+        })
+        .unwrap();
+        out
+    };
+
+    // 1. Single-token fast path: Connection: keep-alive (with OWS / mixed case)
+    let mut req_ka = RequestHead::new(b"GET", b"/ka").unwrap();
+    req_ka.headers_mut().append(KnownHeader::Host, b"example.com").unwrap();
+    req_ka.headers_mut().append(KnownHeader::Connection, b" Keep-Alive ").unwrap();
+    req_ka.headers_mut().append(b"Keep-Alive", b"timeout=5").unwrap();
+    req_ka.headers_mut().append(b"Proxy-Connection", b"keep-alive").unwrap();
+    req_ka.headers_mut().append(KnownHeader::Accept, b"*/*").unwrap();
+    req_ka.headers_mut().append(b"X-Custom", b"v1").unwrap();
+    let out_ka = collect_req(&req_ka);
+    assert!(!out_ka.iter().any(|(n, _, _)| n == b"connection" || n == b"keep-alive" || n == b"proxy-connection" || n == b"host"));
+    assert!(out_ka.iter().any(|(n, v, _)| n == b"accept" && v == b"*/*"));
+    assert!(out_ka.iter().any(|(n, v, _)| n == b"x-custom" && v == b"v1"));
+
+    // 2. Single-token fast path: Connection: close
+    let mut req_close = RequestHead::new(b"GET", b"/close").unwrap();
+    req_close.headers_mut().append(KnownHeader::Host, b"example.com").unwrap();
+    req_close.headers_mut().append(KnownHeader::Connection, b"CLOSE").unwrap();
+    req_close.headers_mut().append(KnownHeader::CacheControl, b"no-cache").unwrap();
+    let out_close = collect_req(&req_close);
+    assert!(!out_close.iter().any(|(n, _, _)| n == b"connection"));
+    assert!(out_close.iter().any(|(n, v, _)| n == b"cache-control" && v == b"no-cache"));
+
+    // 3. Multi-token known headers: strips non-protected known headers, preserves protected targets
+    let mut req_known = RequestHead::new(b"POST", b"/known").unwrap();
+    req_known.headers_mut().append(KnownHeader::Host, b"example.com").unwrap();
+    req_known.headers_mut().append(KnownHeader::Connection, b"Cache-Control, User-Agent, Authorization, Content-Length, Forwarded, X-Forwarded-For, X-Forwarded-Host, X-Forwarded-Proto").unwrap();
+    req_known.headers_mut().append(KnownHeader::CacheControl, b"no-store").unwrap();
+    req_known.headers_mut().append(KnownHeader::UserAgent, b"test-agent").unwrap();
+    req_known.headers_mut().append(KnownHeader::Accept, b"application/json").unwrap();
+    req_known.headers_mut().append_sensitive(KnownHeader::Authorization, b"Bearer tok").unwrap();
+    req_known.headers_mut().append(KnownHeader::ContentLength, b"42").unwrap();
+    req_known.headers_mut().append(KnownHeader::Forwarded, b"for=192.0.2.1").unwrap();
+    req_known.headers_mut().append(KnownHeader::XForwardedFor, b"192.0.2.1").unwrap();
+    req_known.headers_mut().append(KnownHeader::XForwardedHost, b"edge.example.com").unwrap();
+    req_known.headers_mut().append(KnownHeader::XForwardedProto, b"https").unwrap();
+    req_known.headers_mut().append(b"X-Keep", b"ok").unwrap();
+    let out_known = collect_req(&req_known);
+    assert!(!out_known.iter().any(|(n, _, _)| n == b"connection" || n == b"cache-control" || n == b"user-agent"));
+    assert!(out_known.iter().any(|(n, v, _)| n == b"accept" && v == b"application/json"));
+    assert!(out_known.iter().any(|(n, v, s)| n == b"authorization" && v == b"Bearer tok" && *s));
+    assert!(out_known.iter().any(|(n, v, _)| n == b"content-length" && v == b"42"));
+    assert!(out_known.iter().any(|(n, v, _)| n == b"forwarded" && v == b"for=192.0.2.1"));
+    assert!(out_known.iter().any(|(n, v, _)| n == b"x-forwarded-for" && v == b"192.0.2.1"));
+    assert!(out_known.iter().any(|(n, v, _)| n == b"x-forwarded-host" && v == b"edge.example.com"));
+    assert!(out_known.iter().any(|(n, v, _)| n == b"x-forwarded-proto" && v == b"https"));
+    assert!(out_known.iter().any(|(n, v, _)| n == b"x-keep" && v == b"ok"));
+
+    // 4. Multi-line Connection with custom nominated headers + Connection: TE + TE: trailers
+    let mut req_custom = RequestHead::new(b"GET", b"/custom").unwrap();
+    req_custom.headers_mut().append(KnownHeader::Host, b"example.com").unwrap();
+    req_custom.headers_mut().append(KnownHeader::Connection, b"TE, X-Hop-One").unwrap();
+    req_custom.headers_mut().append(KnownHeader::Connection, b"x-hop-two, Vary").unwrap();
+    req_custom.headers_mut().append(KnownHeader::Te, b"gzip, Trailers").unwrap();
+    req_custom.headers_mut().append(KnownHeader::Te, b"trailers").unwrap();
+    req_custom.headers_mut().append(KnownHeader::Vary, b"Accept-Encoding").unwrap();
+    req_custom.headers_mut().append(b"X-Hop-One", b"drop1").unwrap();
+    req_custom.headers_mut().append(b"X-HOP-TWO", b"drop2").unwrap();
+    req_custom.headers_mut().append(b"X-Retain", b"keep").unwrap();
+    let out_custom = collect_req(&req_custom);
+    assert!(!out_custom.iter().any(|(n, _, _)| n == b"connection" || n == b"vary" || n == b"x-hop-one" || n == b"x-hop-two"));
+    assert_eq!(out_custom.iter().filter(|(n, v, _)| n == b"te" && v == b"trailers").count(), 1);
+    assert!(out_custom.iter().any(|(n, v, _)| n == b"x-retain" && v == b"keep"));
+
+    // 5. Response lowering with multi-token known + custom nominations and TE stripped
+    let mut resp = ResponseHead::new(200).unwrap();
+    resp.headers_mut().append(KnownHeader::Connection, b"Server, X-Resp-Hop").unwrap();
+    resp.headers_mut().append(KnownHeader::Server, b"mh").unwrap();
+    resp.headers_mut().append(KnownHeader::Te, b"trailers").unwrap();
+    resp.headers_mut().append(KnownHeader::ContentType, b"text/plain").unwrap();
+    resp.headers_mut().append(b"X-Resp-Hop", b"drop").unwrap();
+    resp.headers_mut().append(b"X-Resp-Keep", b"ok").unwrap();
+    let mut out_resp = Vec::new();
+    resp.visit_h2_h3_headers::<()>(|n, v, s| {
+        out_resp.push((n.to_vec(), v.to_vec(), s));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(out_resp[0], (b":status".to_vec(), b"200".to_vec(), false));
+    assert!(!out_resp.iter().any(|(n, _, _)| n == b"connection" || n == b"server" || n == b"te" || n == b"x-resp-hop"));
+    assert!(out_resp.iter().any(|(n, v, _)| n == b"content-type" && v == b"text/plain"));
+    assert!(out_resp.iter().any(|(n, v, _)| n == b"x-resp-keep" && v == b"ok"));
+}
+
+#[cfg(feature = "alloc")]
+#[test]
 fn transcode_headers_wrapper_enforces_multiline_and_all_digest_headers() {
     use marbhttp_header_secure::transcode::negotiate_transcoding_headers;
     use marbhttp_header_secure::{HeaderMap, KnownHeader};

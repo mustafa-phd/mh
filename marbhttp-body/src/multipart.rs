@@ -3660,6 +3660,42 @@ pub trait MultipartStreamEncoder {
     fn write_body<S: ByteSink + ?Sized>(&mut self, data: &[u8], out: &mut S) -> Result<usize, ME>;
     #[doc = "Writes the closing `--boundary--\\r\\n` delimiter into `out`."]
     fn finish<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, ME>;
+    #[cfg(feature = "std")]
+    #[doc = "Writes vectored part payload [`std::io::IoSlice`] buffers directly to `writer` without intermediate copies."]
+    #[inline]
+    fn write_body_vectored<W: std::io::Write>(&mut self, bufs: &[std::io::IoSlice<'_>], writer: &mut W) -> Result<usize, MultipartWriteError> {
+        let mut total = 0usize;
+        for slice in bufs {
+            let s = slice.as_ref();
+            if s.is_empty() {
+                continue;
+            }
+            let mut sink = crate::io::DirectWriteSink::new(writer);
+            let res = self.write_body(s, &mut sink);
+            if let Some(e) = sink.take_io_err() {
+                return Err(MultipartWriteError::Io(e));
+            }
+            total += res.map_err(MultipartWriteError::Multipart)?;
+        }
+        Ok(total)
+    }
+    #[cfg(feature = "std")]
+    #[doc = "Writes a pre-encoded part header `prefix` followed by `value` payload in a single vectored [`std::io::IoSlice`] write."]
+    #[inline]
+    fn write_body_with_prefix_vectored<W: std::io::Write>(&mut self, prefix: &[u8], value: &[u8], writer: &mut W) -> Result<usize, MultipartWriteError> {
+        if !prefix.is_empty() {
+            writer.write_all(prefix)?;
+        }
+        if value.is_empty() {
+            return Ok(0);
+        }
+        let mut sink = crate::io::DirectWriteSink::new(writer);
+        let res = self.write_body(value, &mut sink);
+        if let Some(e) = sink.take_io_err() {
+            return Err(MultipartWriteError::Io(e));
+        }
+        res.map_err(MultipartWriteError::Multipart)
+    }
 }
 #[doc(hidden)]
 #[macro_export]
@@ -3740,7 +3776,95 @@ macro_rules! impl_multipart_stream_encoder {
         }
     };
 }
-impl_multipart_stream_encoder!(impl<P: MultipartEncodePolicy> for MultipartEncoder<P> => |s| s);
+impl<P: MultipartEncodePolicy> MultipartStreamEncoder for MultipartEncoder<P> {
+    #[inline(always)]
+    fn boundary(&self) -> &[u8] {
+        MultipartEncoder::boundary(self)
+    }
+    #[inline(always)]
+    fn wire_written(&self) -> u64 {
+        MultipartEncoder::wire_written(self)
+    }
+    #[inline(always)]
+    fn is_finished(&self) -> bool {
+        MultipartEncoder::is_finished(self)
+    }
+    #[inline(always)]
+    fn content_type_len(&self) -> usize {
+        MultipartEncoder::content_type_len(self)
+    }
+    #[inline(always)]
+    fn write_content_type<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, ME> {
+        MultipartEncoder::write_content_type(self, out)
+    }
+    #[inline(always)]
+    fn start_part<'a, S: ByteSink + ?Sized>(&mut self, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S) -> Result<usize, ME> {
+        MultipartEncoder::start_part(self, headers, out)
+    }
+    #[inline(always)]
+    fn start_form_part<'a, S: ByteSink + ?Sized>(
+        &mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S,
+    ) -> Result<usize, ME> {
+        MultipartEncoder::start_form_part(self, name, filename, content_type, extra_headers, out)
+    }
+    #[inline(always)]
+    fn start_form_part_escaped<'a, S: ByteSink + ?Sized>(
+        &mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S,
+    ) -> Result<usize, ME> {
+        MultipartEncoder::start_form_part_escaped(self, name, filename, content_type, extra_headers, out)
+    }
+    #[inline(always)]
+    fn start_form_part_utf8<'a, S: ByteSink + ?Sized>(
+        &mut self, name: &[u8], filename_utf8: Option<&str>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S,
+    ) -> Result<usize, ME> {
+        MultipartEncoder::start_form_part_utf8(self, name, filename_utf8, content_type, extra_headers, out)
+    }
+    #[inline(always)]
+    fn start_byterange_part<S: ByteSink + ?Sized>(&mut self, content_type: &[u8], start: u64, end: u64, total: u64, out: &mut S) -> Result<usize, ME> {
+        MultipartEncoder::start_byterange_part(self, content_type, start, end, total, out)
+    }
+    #[inline(always)]
+    fn write_body<S: ByteSink + ?Sized>(&mut self, data: &[u8], out: &mut S) -> Result<usize, ME> {
+        MultipartEncoder::write_body(self, data, out)
+    }
+    #[inline(always)]
+    fn finish<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, ME> {
+        MultipartEncoder::finish(self, out)
+    }
+    #[cfg(feature = "std")]
+    #[inline]
+    fn write_body_vectored<W: std::io::Write>(&mut self, bufs: &[std::io::IoSlice<'_>], writer: &mut W) -> Result<usize, MultipartWriteError> {
+        self.policy.check_boundary()?;
+        bail_if!(self.is_finished(), MultipartWriteError::Multipart(ME::AlreadyFinished));
+        bail_if!(self.parts_started == 0, MultipartWriteError::Multipart(ME::MalformedDelimiter));
+        let mut total = 0u64;
+        for s in bufs {
+            total = total.saturating_add(s.len() as u64);
+        }
+        let body_budget = self.policy.check_body(total)?;
+        if total == 0 {
+            self.policy.commit_body(body_budget);
+            return Ok(0);
+        }
+        crate::io::write_all_io_slices(writer, bufs)?;
+        self.wire_written += total;
+        self.policy.commit_body(body_budget);
+        Ok(total as usize)
+    }
+    #[cfg(feature = "std")]
+    #[inline]
+    fn write_body_with_prefix_vectored<W: std::io::Write>(&mut self, prefix: &[u8], value: &[u8], writer: &mut W) -> Result<usize, MultipartWriteError> {
+        self.policy.check_boundary()?;
+        bail_if!(self.is_finished(), MultipartWriteError::Multipart(ME::AlreadyFinished));
+        bail_if!(self.parts_started == 0, MultipartWriteError::Multipart(ME::MalformedDelimiter));
+        let body_budget = self.policy.check_body(value.len() as u64)?;
+        let iov = [std::io::IoSlice::new(prefix), std::io::IoSlice::new(value)];
+        crate::io::write_all_io_slices(writer, &iov)?;
+        self.wire_written += value.len() as u64;
+        self.policy.commit_body(body_budget);
+        Ok(value.len())
+    }
+}
 #[cfg(feature = "std")]
 impl<P> MultipartEncoder<P> {
     #[doc = "Wraps `writer` and this encoder into a streaming [`MultipartWriter`]."]
@@ -3932,35 +4056,32 @@ impl<W: std::io::Write, E: MultipartStreamEncoder> MultipartWriter<W, E> {
         }
         res.map_err(MultipartWriteError::Multipart)
     }
-    #[doc = "Convenience helper writing a complete `multipart/form-data` field (`name` and `value`)."]
+    #[doc = "Convenience helper writing a complete `multipart/form-data` field (`name` and `value`) using zero-copy vectored [`std::io::IoSlice`] I/O for large payloads."]
     pub fn write_form_field(&mut self, name: &[u8], value: &[u8]) -> Result<(), MultipartWriteError> {
         self.ensure_valid_boundary()?;
-        if value.len() <= 256 {
-            return self.io.run_sink::<MultipartWriteError, ME, _>(|s| {
-                self.encoder.start_form_part(name, None, None, [], s)?;
-                self.encoder.write_body(value, s)?;
-                Ok(())
-            });
-        }
-        self.io.scratch.clear();
-        if let Err(e) = self.encoder.start_form_part(name, None, None, [], &mut self.io.scratch) {
-            self.io.scratch.clear();
+        let (w, scratch) = self.io.parts_mut();
+        scratch.clear();
+        let res = self.encoder.start_form_part(name, None, None, [], scratch);
+        if let Err(e) = res {
+            scratch.clear();
             return Err(MultipartWriteError::Multipart(e));
         }
-        if let Err(e) = self.encoder.write_body(value, &mut crate::io::NoopCountSink::new()) {
-            let res = crate::io::write_all_io_slices(&mut self.io.writer, &[std::io::IoSlice::new(&self.io.scratch)]);
-            self.io.scratch.clear();
-            res?;
-            return Err(MultipartWriteError::Multipart(e));
+        let write_res = if value.len() <= 256 {
+            if !value.is_empty()
+                && let Err(e) = self.encoder.write_body(value, scratch)
+            {
+                scratch.clear();
+                return Err(MultipartWriteError::Multipart(e));
+            }
+            w.write_all(scratch).map_err(MultipartWriteError::Io)
+        } else {
+            self.encoder.write_body_with_prefix_vectored(scratch, value, w).map(|_| ())
+        };
+        scratch.clear();
+        if scratch.capacity() > 64 * 1024 {
+            scratch.shrink_to(4096);
         }
-        let iov = [std::io::IoSlice::new(&self.io.scratch), std::io::IoSlice::new(value)];
-        let res = crate::io::write_all_io_slices(&mut self.io.writer, &iov);
-        self.io.scratch.clear();
-        if self.io.scratch.capacity() > 64 * 1024 {
-            self.io.scratch.shrink_to(4096);
-        }
-        res?;
-        Ok(())
+        write_res
     }
     #[doc = "Writes the closing `--boundary--\\r\\n` delimiter and returns the underlying writer `W`."]
     pub fn finish(mut self) -> Result<W, MultipartWriteError> {
@@ -3987,33 +4108,11 @@ impl<W: std::io::Write, E: MultipartStreamEncoder> std::io::Write for MultipartP
         })
     }
     fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
-        let mut approved = 0usize;
-        let mut count = 0usize;
-        let mut first_err: Option<ME> = None;
-        for b in bufs {
-            if b.is_empty() {
-                count += 1;
-                continue;
-            }
-            match self.writer.encoder.write_body(b, &mut crate::io::NoopCountSink::new()) {
-                Ok(n) => {
-                    approved += n;
-                    count += 1;
-                }
-                Err(e) => {
-                    first_err = Some(e);
-                    break;
-                }
-            }
-        }
-        if approved == 0 {
-            if let Some(e) = first_err {
-                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, e));
-            }
-            return Ok(0);
-        }
-        crate::io::write_all_io_slices(self.writer.io.get_mut(), &bufs[..count])?;
-        Ok(approved)
+        let w = self.writer.io.get_mut();
+        self.writer.encoder.write_body_vectored(bufs, w).map_err(|e| match e {
+            MultipartWriteError::Io(io_e) => io_e,
+            MultipartWriteError::Multipart(mp_e) => std::io::Error::new(std::io::ErrorKind::InvalidInput, mp_e),
+        })
     }
     #[inline]
     fn flush(&mut self) -> std::io::Result<()> {

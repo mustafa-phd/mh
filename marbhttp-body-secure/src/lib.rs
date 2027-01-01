@@ -665,12 +665,45 @@ fn check_outbound_trailer_dual(count: usize, total_bytes: usize, name: &[u8], va
 fn check_outbound_trailer(count: usize, total_bytes: usize, name: &[u8], value: &[u8], has_us: bool, lim: OutboundTrailerLimits, allowlist: Option<&TrailerAllowlist<'_>>) -> Result<(), EncodeError> {
     check_outbound_trailer_dual(count, total_bytes, name, value, has_us, lim, [allowlist, None])
 }
-impl marbhttp_body::EncodePolicy for SC {
-    #[inline]
-    fn check_trailer(&self, count: usize, total_bytes: usize, name: &[u8], value: &[u8], has_us: bool) -> Result<(), EncodeError> {
-        check_outbound_trailer(count, total_bytes, name, value, has_us, OutboundTrailerLimits::from_config(*self), None)
+enum RuntimeAllowlist<'a, 'b> {
+    Small(&'a [&'a [u8]]),
+    Compiled(&'b TrailerAllowlist<'a>),
+}
+impl RuntimeAllowlist<'_, '_> {
+    #[inline(always)]
+    fn check_policy<P: SecureOutboundPolicy>(&self, policy: &P, count: usize, total_bytes: usize, name: &[u8], value: &[u8], has_us: bool) -> Result<(), EncodeError> {
+        match self {
+            Self::Small(small) => policy.check_trailer(count, total_bytes, name, value, has_us).and_then(|()| check_small_slice_allowlist(name, small)),
+            Self::Compiled(compiled) => policy.check_with_compiled_allowlist(count, total_bytes, name, value, has_us, compiled),
+        }
+    }
+    #[inline(always)]
+    fn check_limits(&self, count: usize, total_bytes: usize, name: &[u8], value: &[u8], has_us: bool, lim: OutboundTrailerLimits) -> Result<(), EncodeError> {
+        match self {
+            Self::Small(small) => check_outbound_trailer(count, total_bytes, name, value, has_us, lim, None).and_then(|()| check_small_slice_allowlist(name, small)),
+            Self::Compiled(compiled) => check_outbound_trailer(count, total_bytes, name, value, has_us, lim, Some(compiled)),
+        }
     }
 }
+macro_rules! impl_outbound_policy {
+    ($ty:ty $([$lt:lifetime])?, |$s:ident| ($lim:expr, $allow:expr)) => {
+        impl $(<$lt>)? marbhttp_body::EncodePolicy for $ty {
+            #[inline]
+            fn check_trailer(&self, count: usize, total_bytes: usize, name: &[u8], value: &[u8], has_us: bool) -> Result<(), EncodeError> {
+                let $s = self;
+                check_outbound_trailer(count, total_bytes, name, value, has_us, $lim, $allow)
+            }
+        }
+        impl $(<$lt>)? SecureOutboundPolicy for $ty {
+            #[inline(always)]
+            fn check_with_compiled_allowlist(&self, count: usize, total_bytes: usize, name: &[u8], value: &[u8], has_us: bool, allowlist: &TrailerAllowlist<'_>) -> Result<(), EncodeError> {
+                let $s = self;
+                check_outbound_trailer_dual(count, total_bytes, name, value, has_us, $lim, [Some(allowlist), $allow])
+            }
+        }
+    };
+}
+impl_outbound_policy!(SC, |s| (OutboundTrailerLimits::from_config(*s), None));
 #[doc = "Compact, zero-allocation outbound trailer policy combining [`SecureBodyConfig`] with an optional borrowed [`TrailerAllowlist`]."]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SecureAllowlistEncodePolicy<'a> {
@@ -706,18 +739,7 @@ impl<'a> SecureAllowlistEncodePolicy<'a> {
     }
     impl_compact_encoder_ctors!();
 }
-impl marbhttp_body::EncodePolicy for SecureAllowlistEncodePolicy<'_> {
-    #[inline]
-    fn check_trailer(&self, count: usize, total_bytes: usize, name: &[u8], value: &[u8], has_us: bool) -> Result<(), EncodeError> {
-        check_outbound_trailer(count, total_bytes, name, value, has_us, OutboundTrailerLimits::from_config(self.config), self.allowlist)
-    }
-}
-impl SecureOutboundPolicy for SecureAllowlistEncodePolicy<'_> {
-    #[inline(always)]
-    fn check_with_compiled_allowlist(&self, count: usize, total_bytes: usize, name: &[u8], value: &[u8], has_us: bool, allowlist: &TrailerAllowlist<'_>) -> Result<(), EncodeError> {
-        check_outbound_trailer_dual(count, total_bytes, name, value, has_us, OutboundTrailerLimits::from_config(self.config), [Some(allowlist), self.allowlist])
-    }
-}
+impl_outbound_policy!(SecureAllowlistEncodePolicy<'a>['a], |s| (OutboundTrailerLimits::from_config(s.config), s.allowlist));
 const _: () = assert!(core::mem::size_of::<SC>() < 112);
 const _: () = assert!(core::mem::size_of::<SecureAllowlistEncodePolicy<'_>>() < 112);
 const _: () = assert!(core::mem::size_of::<marbhttp_body::ChunkedEncoder<SecureAllowlistEncodePolicy<'_>>>() <= 96);
@@ -785,12 +807,7 @@ impl SecureEncodePolicy {
         self
     }
 }
-impl marbhttp_body::EncodePolicy for SecureEncodePolicy {
-    #[inline]
-    fn check_trailer(&self, count: usize, total_bytes: usize, name: &[u8], value: &[u8], has_us: bool) -> Result<(), EncodeError> {
-        check_outbound_trailer(count, total_bytes, name, value, has_us, self.limits, self.allowlist_ref())
-    }
-}
+impl_outbound_policy!(SecureEncodePolicy, |s| (s.limits, s.allowlist_ref()));
 impl_default!(SecureAllowlistEncodePolicy<'_> => Self::new(SC::new(), None); SecureEncodePolicy => Self::new(SC::new()); ChunkedEncoder => Self::new(); SecureNdjsonConfig => Self::new(););
 #[cold]
 #[inline(never)]
@@ -804,10 +821,9 @@ fn check_small_slice_allowlist(name: &[u8], slice_allow: &[&[u8]]) -> Result<(),
 }
 const ALLOWLIST_INLINE_MAX: usize = 4;
 #[inline]
-fn finish_with_slice_allowlist<'a, C, I>(
-    ctx: C, trailers: I, allowlist: &[&[u8]], on_empty: impl FnOnce(C) -> Result<usize, EncodeError>,
-    on_small: impl FnOnce(C, core::iter::Chain<core::iter::Once<(&'a [u8], &'a [u8])>, I::IntoIter>, &[&[u8]]) -> Result<usize, EncodeError>,
-    on_compiled: impl FnOnce(C, core::iter::Chain<core::iter::Once<(&'a [u8], &'a [u8])>, I::IntoIter>, &TrailerAllowlist<'_>) -> Result<usize, EncodeError>,
+fn finish_with_slice_allowlist<'a, 'b, C, I>(
+    ctx: C, trailers: I, allowlist: &'b [&'b [u8]], on_empty: impl FnOnce(C) -> Result<usize, EncodeError>,
+    on_non_empty: impl FnOnce(C, core::iter::Chain<core::iter::Once<(&'a [u8], &'a [u8])>, I::IntoIter>, &RuntimeAllowlist<'b, '_>) -> Result<usize, EncodeError>,
 ) -> Result<usize, EncodeError>
 where
     I: IntoIterator<Item = (&'a [u8], &'a [u8])>,
@@ -821,10 +837,11 @@ where
     };
     let chained = core::iter::once(first).chain(iter);
     if allowlist.len() <= ALLOWLIST_INLINE_MAX {
-        return on_small(ctx, chained, allowlist);
+        on_non_empty(ctx, chained, &RuntimeAllowlist::Small(allowlist))
+    } else {
+        let compiled = TrailerAllowlist::try_from_slice(allowlist)?;
+        on_non_empty(ctx, chained, &RuntimeAllowlist::Compiled(&compiled))
     }
-    let compiled = TrailerAllowlist::try_from_slice(allowlist)?;
-    on_compiled(ctx, chained, &compiled)
 }
 macro_rules! pub_fns {
     ($($name:ident $([$($g:tt)*])? ($($p:ident: $pt:ty),*) -> $ret:ty : $doc:literal => $body:expr;)*) => {
@@ -875,14 +892,7 @@ pub_fns!(
                     trailers,
                     a,
                     |out| marbhttp_body::encode::encode_chunk_end(out),
-                    |out, it, small| {
-                        marbhttp_body::encode::encode_chunk_end_with_trailers_checked(it, out, |n, tb, name, val, has_us| {
-                            check_outbound_trailer(n, tb, name, val, has_us, lim, None).and_then(|()| check_small_slice_allowlist(name, small))
-                        })
-                    },
-                    |out, it, compiled| {
-                        marbhttp_body::encode::encode_chunk_end_with_trailers_checked(it, out, |n, tb, name, val, has_us| check_outbound_trailer(n, tb, name, val, has_us, lim, Some(compiled)))
-                    },
+                    |out, it, allow| marbhttp_body::encode::encode_chunk_end_with_trailers_checked(it, out, |n, tb, name, val, has_us| allow.check_limits(n, tb, name, val, has_us, lim)),
                 ),
             }
         };
@@ -928,18 +938,6 @@ pub trait SecureOutboundPolicy: marbhttp_body::EncodePolicy + Copy {
     }
     #[doc = "Checks an outbound trailer against this policy and an additional compiled [`TrailerAllowlist`]."]
     fn check_with_compiled_allowlist(&self, count: usize, total_bytes: usize, name: &[u8], value: &[u8], has_us: bool, allowlist: &TrailerAllowlist<'_>) -> Result<(), EncodeError>;
-}
-impl SecureOutboundPolicy for SC {
-    #[inline(always)]
-    fn check_with_compiled_allowlist(&self, count: usize, total_bytes: usize, name: &[u8], value: &[u8], has_us: bool, allowlist: &TrailerAllowlist<'_>) -> Result<(), EncodeError> {
-        check_outbound_trailer_dual(count, total_bytes, name, value, has_us, OutboundTrailerLimits::from_config(*self), [Some(allowlist), None])
-    }
-}
-impl SecureOutboundPolicy for SecureEncodePolicy {
-    #[inline(always)]
-    fn check_with_compiled_allowlist(&self, count: usize, total_bytes: usize, name: &[u8], value: &[u8], has_us: bool, allowlist: &TrailerAllowlist<'_>) -> Result<(), EncodeError> {
-        check_outbound_trailer_dual(count, total_bytes, name, value, has_us, self.limits, [Some(allowlist), self.allowlist_ref()])
-    }
 }
 macro_rules! impl_secure_encoder {
     (
@@ -1059,14 +1057,7 @@ macro_rules! impl_secure_encoder {
                     trailers,
                     allowlist,
                     |(enc, out)| enc.finish(out),
-                    |(enc, out), it, small| {
-                        enc.finish_with_trailers_with_policy(it, out, |policy, n, tb, name, val, has_us| {
-                            policy.check_trailer(n, tb, name, val, has_us).and_then(|()| check_small_slice_allowlist(name, small))
-                        })
-                    },
-                    |(enc, out), it, compiled| {
-                        enc.finish_with_trailers_with_policy(it, out, |policy, n, tb, name, val, has_us| policy.check_with_compiled_allowlist(n, tb, name, val, has_us, compiled))
-                    },
+                    |(enc, out), it, allow| enc.finish_with_trailers_with_policy(it, out, |policy, n, tb, name, val, has_us| allow.check_policy(policy, n, tb, name, val, has_us)),
                 )
             }
             /// Finishes with trailer lines checked against RFC 9110 §6.5.1, any configured encoder allowlist, and a precompiled O(1) [`TrailerAllowlist`] (intersection semantics).

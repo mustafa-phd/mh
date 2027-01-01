@@ -33,17 +33,17 @@ Usage: scripts/pgo_bolt_gate.sh [options]
 
 Runs an isolated multi-stage Profile-Guided Optimization (PGO) and optional
 post-link BOLT (`llvm-bolt`) build & latency comparison pipeline across hot
-marbhttp benchmark binaries (`allbench`, `bodybench`, `h2bench`, `h3bench`, `framingbench`):
+marbhttp benchmark binaries (`allbench`, `bodybench`, `h2bench`, `h3bench`, `framingbench`, `e2e_bench`):
   1. Build baseline `--release` binaries and capture baseline JSON timings.
   2. Build instrumented binaries (`-Cprofile-generate`) into an isolated target dir.
-  3. Execute training workloads across selected H1/H2/H3/body/framing benchmarks.
+  3. Execute training workloads across selected H1/H2/H3/body/framing/E2E benchmarks.
   4. Merge `.profraw` profiles via `llvm-profdata merge`.
   5. Build PGO binaries (`-Cprofile-use`) into an isolated target dir.
   6. Optionally optimize PGO binaries with `llvm-bolt` when installed.
   7. Compare PGO (and BOLT) latency against baseline and emit a summary report.
 
 Options:
-  --bins <csv>                 Comma-separated subset of allbench,bodybench,h2bench,h3bench,framingbench
+  --bins <csv>                 Comma-separated subset of allbench,bodybench,h2bench,h3bench,framingbench,e2e_bench
                                (default: allbench,bodybench,h2bench,h3bench,framingbench).
   --workdir <dir>              Isolated build/profile directory (default: target/pgo-bolt).
   --bolt                       Enable optional BOLT stage if toolchain is present (default: auto).
@@ -183,7 +183,15 @@ human_out = sys.stderr if emit_json else sys.stdout
 def load_map(path):
     with open(path, "r", encoding="utf-8") as fh:
         data = json.load(fh)
-    return {e["key"]: e for e in data.get("results", [])}
+    if "results" in data:
+        return {e["key"]: e for e in data.get("results", [])}
+    out = {}
+    for e in data.get("benchmarks", []):
+        name = e.get("name")
+        p50_us = e.get("p50_us")
+        if name is not None and p50_us is not None:
+            out[name] = {"key": name, "ns_per_iter": float(p50_us) * 1000.0, "role": "gated"}
+    return out
 
 summary = {"schema_version": 1, "tool": "pgo_bolt_gate", "benchmarks": {}}
 regressions = []
@@ -327,7 +335,23 @@ PY
             [ "$bad_rc" -eq 2 ] || { echo "[pgo-bolt] SELF-TEST FAIL: expected exit 2 for '$bad_args', got $bad_rc" >&2; exit 1; }
         done
         _PGO_GATE_SELFTEST_CHILD=1 bash "$0" --json --self-test >/dev/null 2>&1 || { echo "[pgo-bolt] SELF-TEST FAIL: --json --self-test failed" >&2; exit 1; }
+        _PGO_GATE_SELFTEST_CHILD=1 bash "$0" --bins e2e_bench --self-test >/dev/null 2>&1 || { echo "[pgo-bolt] SELF-TEST FAIL: --bins e2e_bench --self-test failed" >&2; exit 1; }
     fi
+    # Verify e2e_bench JSON (`benchmarks` array with p50_us) comparison works cleanly.
+    cat > "${st_dir}/e2e_bench.base.json" <<'EOF'
+{"schema_version":1,"benchmarks":[{"name":"h1_keepalive_get","p50_us":20.0},{"name":"h2c_get","p50_us":30.0}]}
+EOF
+    cat > "${st_dir}/e2e_bench.pgo.json" <<'EOF'
+{"schema_version":1,"benchmarks":[{"name":"h1_keepalive_get","p50_us":18.0},{"name":"h2c_get","p50_us":27.0}]}
+EOF
+    compare_pgo_results "$st_dir" "e2e_bench" "5.0" "1.5" "${st_dir}/e2e_summary.json" >/dev/null
+    python3 -B - "${st_dir}/e2e_summary.json" <<'PY'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    d = json.load(fh)
+s = d["benchmarks"]["e2e_bench"]["pgo"]
+assert s["workloads"] == 2 and s["geomean_speedup"] > 1.09 and len(s["regressions"]) == 0
+PY
     # Verify non-LBR fallback passes --no-lbr to perf2bolt.
     grep -q -- '--no-lbr' "$0" || { echo "[pgo-bolt] SELF-TEST FAIL: missing --no-lbr fallback for perf2bolt" >&2; exit 1; }
     log_msg "[pgo-bolt] SELF-TEST PASS: native RUSTFLAGS, geomean speedup summary, --json purity, CLI numeric validation, zero-overlap gate, --no-lbr fallback, and regression detection verified."
@@ -443,7 +467,11 @@ log_msg "[pgo-bolt] [1/5] Building baseline release binaries (${BINS_CSV}, RUSTF
 RUSTFLAGS="$BASE_RUSTFLAGS" \
     cargo build --release -p bench "${BIN_ARGS[@]}" --target-dir "$BASE_TARGET" >&2
 for b in "${BINS[@]}"; do
-    "${BASE_TARGET}/release/${b}" --save-baseline "${RES_DIR}/${b}.base.json" >/dev/null
+    if [ "$b" = "e2e_bench" ]; then
+        "${BASE_TARGET}/release/${b}" --json > "${RES_DIR}/${b}.base.json"
+    else
+        "${BASE_TARGET}/release/${b}" --save-baseline "${RES_DIR}/${b}.base.json" >/dev/null
+    fi
 done
 
 log_msg "[pgo-bolt] [2/5] Building instrumented binaries (-Cprofile-generate)..."
@@ -469,7 +497,11 @@ RUSTFLAGS="$PGO_RUSTFLAGS" \
     cargo build --release -p bench "${BIN_ARGS[@]}" --target-dir "$USE_TARGET" >&2
 
 for b in "${BINS[@]}"; do
-    "${USE_TARGET}/release/${b}" --save-baseline "${RES_DIR}/${b}.pgo.json" >/dev/null
+    if [ "$b" = "e2e_bench" ]; then
+        "${USE_TARGET}/release/${b}" --json > "${RES_DIR}/${b}.pgo.json"
+    else
+        "${USE_TARGET}/release/${b}" --save-baseline "${RES_DIR}/${b}.pgo.json" >/dev/null
+    fi
 done
 
 if [ "$BOLT_AVAILABLE" -eq 1 ]; then
@@ -487,7 +519,11 @@ if [ "$BOLT_AVAILABLE" -eq 1 ]; then
         "$PERF2BOLT_BIN" "${PERF2BOLT_ARGS[@]}" -p "$PERF_DATA" -o "$BOLT_FDATA" "$PGO_BIN" >/dev/null
         "$LLVM_BOLT_BIN" "$PGO_BIN" -o "$BOLT_BIN" -data="$BOLT_FDATA" \
             -reorder-blocks=ext-tsp -reorder-functions=hfsort -split-functions -dyno-stats >/dev/null
-        "$BOLT_BIN" --save-baseline "${RES_DIR}/${b}.bolt.json" >/dev/null
+        if [ "$b" = "e2e_bench" ]; then
+            "$BOLT_BIN" --json > "${RES_DIR}/${b}.bolt.json"
+        else
+            "$BOLT_BIN" --save-baseline "${RES_DIR}/${b}.bolt.json" >/dev/null
+        fi
     done
 elif [ "$BOLT_MODE" != "off" ]; then
     log_msg "[pgo-bolt] SKIP: optional BOLT stage (llvm-bolt/perf2bolt/perf not available or perf record blocked)."

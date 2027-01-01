@@ -79,7 +79,7 @@ pub(crate) fn write_all_io_slices<W: Write>(writer: &mut W, iov: &[IoSlice<'_>])
     Ok(())
 }
 #[inline]
-fn copy_into_io_slices(mut src: &[u8], bufs: &mut [IoSliceMut<'_>], buf_idx: &mut usize, buf_off: &mut usize) -> usize {
+pub(crate) fn copy_into_io_slices(mut src: &[u8], bufs: &mut [IoSliceMut<'_>], buf_idx: &mut usize, buf_off: &mut usize) -> usize {
     let mut copied = 0usize;
     while !src.is_empty() && *buf_idx < bufs.len() {
         let dst = &mut bufs[*buf_idx][*buf_off..];
@@ -251,6 +251,10 @@ impl<W> BufferedWriterCore<W> {
         Self { writer, scratch: std::vec::Vec::new() }
     }
     #[inline(always)]
+    pub(crate) fn parts_mut(&mut self) -> (&mut W, &mut std::vec::Vec<u8>) {
+        (&mut self.writer, &mut self.scratch)
+    }
+    #[inline(always)]
     pub(crate) const fn get_ref(&self) -> &W {
         &self.writer
     }
@@ -271,10 +275,6 @@ impl<W: Write> BufferedWriterCore<W> {
     #[inline]
     pub(crate) fn flush<E: From<io::Error>>(&mut self) -> Result<(), E> {
         self.writer.flush().map_err(E::from)
-    }
-    #[inline]
-    pub(crate) fn write_vectored_slices(&mut self, iov: &[IoSlice<'_>]) -> io::Result<()> {
-        write_all_io_slices(&mut self.writer, iov)
     }
 }
 macro_rules! impl_stream_writer_accessors {
@@ -417,44 +417,6 @@ impl<W: Write> ByteSink for VecFlushSink<'_, W> {
         let e = self.buf.len().checked_add(count).ok_or(SinkOverflow)?;
         self.buf.try_reserve(count).map_err(|_| SinkOverflow)?;
         self.buf.resize(e, 0);
-        Ok(())
-    }
-}
-pub(crate) struct NoopCountSink {
-    written: usize,
-}
-impl NoopCountSink {
-    #[inline(always)]
-    pub(crate) const fn new() -> Self {
-        Self { written: 0 }
-    }
-}
-impl ByteSink for NoopCountSink {
-    #[inline(always)]
-    fn len(&self) -> usize {
-        self.written
-    }
-    #[inline(always)]
-    fn truncate(&mut self, len: usize) {
-        self.written = len;
-    }
-    #[inline(always)]
-    fn is_unbounded(&self) -> bool {
-        true
-    }
-    #[inline(always)]
-    fn try_push(&mut self, _byte: u8) -> Result<(), SinkOverflow> {
-        self.written += 1;
-        Ok(())
-    }
-    #[inline(always)]
-    fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> {
-        self.written += bytes.len();
-        Ok(())
-    }
-    #[inline(always)]
-    fn try_extend_zeros(&mut self, count: usize) -> Result<(), SinkOverflow> {
-        self.written += count;
         Ok(())
     }
 }

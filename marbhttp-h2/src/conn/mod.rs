@@ -353,7 +353,7 @@ pub(super) fn is_valid_h2_field_value(value: &[u8]) -> bool {
     {
         return false;
     }
-    !value.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f)
+    marbhttp_header_secure::value_control_free(value)
 }
 #[inline]
 fn int_map_with_seed<V>(seed: u64) -> IntMap<V> {
@@ -1488,45 +1488,27 @@ impl H2Connection {
         local_goaway_last_stream_id / local_goaway_id: Option<u32> => Self::goaway_opt(self.local_goaway_last_stream_id), "Returns the `last_stream_id` sent in our `GOAWAY` frame, if any.";
         remote_goaway_last_stream_id / remote_goaway_id / peer_goaway_last_stream_id / peer_goaway_id: Option<u32> => Self::goaway_opt(self.remote_goaway_last_stream_id), "Returns the `last_stream_id` received in a peer `GOAWAY` frame, if any.";
     }
+    pub_getters! {
+        #[inline] peer_wt_max_sessions(&self) -> Option<u32> => self.peer_wt_settings().and_then(|w| w.max_sessions), "Returns the peer's advertised `SETTINGS_WT_MAX_SESSIONS` (`0x2b60`), if received.";
+        #[inline] active_wt_sessions(&self) -> u32 => self.cold.as_deref().map_or(0, |c| c.active_wt_sessions), "Returns the current number of active WebTransport session streams tracked on this connection.";
+        #[inline] peer_wt_initial_max_data(&self) -> Option<u32> => self.peer_wt_settings().and_then(|w| w.initial_max_data), "Returns the peer's advertised `SETTINGS_WT_INITIAL_MAX_DATA` (`0x2b61`), if received.";
+        #[inline] peer_wt_initial_max_stream_data_uni(&self) -> Option<u32> =>
+            self.peer_wt_settings().and_then(|w| w.initial_max_stream_data_uni),
+            "Returns the peer's advertised `SETTINGS_WT_INITIAL_MAX_STREAM_DATA_UNI` (`0x2b62`), if received.";
+        #[inline] peer_wt_initial_max_stream_data_bidi(&self) -> Option<u32> =>
+            self.peer_wt_settings().and_then(|w| w.initial_max_stream_data_bidi),
+            "Returns the peer's advertised `SETTINGS_WT_INITIAL_MAX_STREAM_DATA_BIDI` (`0x2b63`), if received.";
+        #[inline] peer_wt_initial_max_streams_uni(&self) -> Option<u32> =>
+            self.peer_wt_settings().and_then(|w| w.initial_max_streams_uni),
+            "Returns the peer's advertised `SETTINGS_WT_INITIAL_MAX_STREAMS_UNI` (`0x2b64`), if received.";
+        #[inline] peer_wt_initial_max_streams_bidi(&self) -> Option<u32> =>
+            self.peer_wt_settings().and_then(|w| w.initial_max_streams_bidi),
+            "Returns the peer's advertised `SETTINGS_WT_INITIAL_MAX_STREAMS_BIDI` (`0x2b65`), if received.";
+    }
 
     #[inline]
     fn peer_wt_settings(&self) -> Option<PeerWtSettings> {
         self.cold.as_deref().and_then(|c| c.peer_wt_settings)
-    }
-    /// Returns the peer's advertised `SETTINGS_WT_MAX_SESSIONS` (`0x2b60`), if received.
-    #[inline]
-    pub fn peer_wt_max_sessions(&self) -> Option<u32> {
-        self.peer_wt_settings().and_then(|w| w.max_sessions)
-    }
-    /// Returns the current number of active WebTransport session streams tracked on this connection.
-    #[inline]
-    pub fn active_wt_sessions(&self) -> u32 {
-        self.cold.as_deref().map_or(0, |c| c.active_wt_sessions)
-    }
-    /// Returns the peer's advertised `SETTINGS_WT_INITIAL_MAX_DATA` (`0x2b61`), if received.
-    #[inline]
-    pub fn peer_wt_initial_max_data(&self) -> Option<u32> {
-        self.peer_wt_settings().and_then(|w| w.initial_max_data)
-    }
-    /// Returns the peer's advertised `SETTINGS_WT_INITIAL_MAX_STREAM_DATA_UNI` (`0x2b62`), if received.
-    #[inline]
-    pub fn peer_wt_initial_max_stream_data_uni(&self) -> Option<u32> {
-        self.peer_wt_settings().and_then(|w| w.initial_max_stream_data_uni)
-    }
-    /// Returns the peer's advertised `SETTINGS_WT_INITIAL_MAX_STREAM_DATA_BIDI` (`0x2b63`), if received.
-    #[inline]
-    pub fn peer_wt_initial_max_stream_data_bidi(&self) -> Option<u32> {
-        self.peer_wt_settings().and_then(|w| w.initial_max_stream_data_bidi)
-    }
-    /// Returns the peer's advertised `SETTINGS_WT_INITIAL_MAX_STREAMS_UNI` (`0x2b64`), if received.
-    #[inline]
-    pub fn peer_wt_initial_max_streams_uni(&self) -> Option<u32> {
-        self.peer_wt_settings().and_then(|w| w.initial_max_streams_uni)
-    }
-    /// Returns the peer's advertised `SETTINGS_WT_INITIAL_MAX_STREAMS_BIDI` (`0x2b65`), if received.
-    #[inline]
-    pub fn peer_wt_initial_max_streams_bidi(&self) -> Option<u32> {
-        self.peer_wt_settings().and_then(|w| w.initial_max_streams_bidi)
     }
 
     /// Returns `true` when both endpoints have negotiated RFC 8441 Extended `CONNECT` (`SETTINGS_ENABLE_CONNECT_PROTOCOL = 1`) and WebTransport-over-HTTP/2 (`SETTINGS_WT_MAX_SESSIONS > 0`).
@@ -1551,38 +1533,18 @@ impl H2Connection {
     pub fn webtransport_session_config(&self) -> crate::webtransport::WebTransportConfig {
         let mut cfg = crate::webtransport::WebTransportConfig::new();
         if let Some(loc) = self.cold.as_deref().and_then(|c| c.local_wt_settings) {
-            if let Some(v) = loc.initial_max_data {
-                cfg = cfg.with_initial_max_data(v as u64);
-            }
-            if let Some(v) = loc.initial_max_stream_data_uni {
-                cfg = cfg.with_initial_max_stream_data_uni(v as u64);
-            }
-            if let Some(v) = loc.initial_max_stream_data_bidi {
-                cfg = cfg.with_initial_max_stream_data_bidi(v as u64);
-            }
-            if let Some(v) = loc.initial_max_streams_uni {
-                cfg = cfg.with_initial_max_streams_uni(v as u64);
-            }
-            if let Some(v) = loc.initial_max_streams_bidi {
-                cfg = cfg.with_initial_max_streams_bidi(v as u64);
-            }
+            cfg.initial_max_data = loc.initial_max_data.map_or(cfg.initial_max_data, u64::from);
+            cfg.initial_max_stream_data_uni = loc.initial_max_stream_data_uni.map_or(cfg.initial_max_stream_data_uni, u64::from);
+            cfg.initial_max_stream_data_bidi = loc.initial_max_stream_data_bidi.map_or(cfg.initial_max_stream_data_bidi, u64::from);
+            cfg.initial_max_streams_uni = loc.initial_max_streams_uni.map_or(cfg.initial_max_streams_uni, u64::from);
+            cfg.initial_max_streams_bidi = loc.initial_max_streams_bidi.map_or(cfg.initial_max_streams_bidi, u64::from);
         }
         if let Some(peer) = self.peer_wt_settings() {
-            if let Some(v) = peer.initial_max_data {
-                cfg = cfg.with_peer_initial_max_data(v as u64);
-            }
-            if let Some(v) = peer.initial_max_stream_data_uni {
-                cfg = cfg.with_peer_initial_max_stream_data_uni(v as u64);
-            }
-            if let Some(v) = peer.initial_max_stream_data_bidi {
-                cfg = cfg.with_peer_initial_max_stream_data_bidi(v as u64);
-            }
-            if let Some(v) = peer.initial_max_streams_uni {
-                cfg = cfg.with_peer_initial_max_streams_uni(v as u64);
-            }
-            if let Some(v) = peer.initial_max_streams_bidi {
-                cfg = cfg.with_peer_initial_max_streams_bidi(v as u64);
-            }
+            cfg.peer_initial_max_data = peer.initial_max_data.map_or(cfg.peer_initial_max_data, u64::from);
+            cfg.peer_initial_max_stream_data_uni = peer.initial_max_stream_data_uni.map_or(cfg.peer_initial_max_stream_data_uni, u64::from);
+            cfg.peer_initial_max_stream_data_bidi = peer.initial_max_stream_data_bidi.map_or(cfg.peer_initial_max_stream_data_bidi, u64::from);
+            cfg.peer_initial_max_streams_uni = peer.initial_max_streams_uni.map_or(cfg.peer_initial_max_streams_uni, u64::from);
+            cfg.peer_initial_max_streams_bidi = peer.initial_max_streams_bidi.map_or(cfg.peer_initial_max_streams_bidi, u64::from);
         }
         cfg
     }

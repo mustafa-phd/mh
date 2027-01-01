@@ -865,48 +865,42 @@ pub mod frame {
         Ok((frame, total))
     }
     #[inline(always)]
-    fn parse_h3_frame_fast<const REQ_ONLY: bool>(buf: &[u8], max_payload_len: usize, allow_push: bool) -> Result<(H3Frame<'_>, usize), H3Error> {
-        macro_rules! finish_fast {
-            ($pl:expr, $hl:expr, |$p:ident| $frame:expr) => {{
-                let (pl, hl): (usize, usize) = ($pl, $hl);
-                if pl <= max_payload_len.min(buf.len() - hl) {
-                    let total = hl + pl;
-                    let $p = &buf[hl..total];
-                    return Ok(($frame, total));
-                }
-                return Err(if pl > max_payload_len { H3Error::FrameTooLarge } else { H3Error::Incomplete });
-            }};
+    fn finish_frame_fast<'a>(buf: &'a [u8], pl: usize, hl: usize, max_payload_len: usize, mk: impl FnOnce(&'a [u8]) -> H3Frame<'a>) -> Result<(H3Frame<'a>, usize), H3Error> {
+        if pl <= max_payload_len.min(buf.len() - hl) {
+            let total = hl + pl;
+            return Ok((mk(&buf[hl..total]), total));
         }
+        Err(if pl > max_payload_len { H3Error::FrameTooLarge } else { H3Error::Incomplete })
+    }
+    #[inline(always)]
+    fn parse_h3_frame_fast<const REQ_ONLY: bool>(buf: &[u8], max_payload_len: usize, allow_push: bool) -> Result<(H3Frame<'_>, usize), H3Error> {
         if buf.len() >= 6 {
             let b0 = buf[0];
             if b0 == 0 {
                 let w = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
                 let v4 = w ^ 0x8000_0000;
                 if v4 < 0x4000_0000 {
-                    finish_fast!(v4 as usize, 5, |payload| H3Frame::Data { payload });
+                    return finish_frame_fast(buf, v4 as usize, 5, max_payload_len, |payload| H3Frame::Data { payload });
                 } else if w < 0x4000_0000 {
-                    finish_fast!((w >> 24) as usize, 2, |payload| H3Frame::Data { payload });
+                    return finish_frame_fast(buf, (w >> 24) as usize, 2, max_payload_len, |payload| H3Frame::Data { payload });
                 } else if w < 0x8000_0000 {
-                    finish_fast!(((w >> 16) & 0x3fff) as usize, 3, |payload| H3Frame::Data { payload });
-                } else {
-                    return parse_h3_frame_slow(buf, max_payload_len, REQ_ONLY, allow_push);
+                    return finish_frame_fast(buf, ((w >> 16) & 0x3fff) as usize, 3, max_payload_len, |payload| H3Frame::Data { payload });
                 }
+                return parse_h3_frame_slow(buf, max_payload_len, REQ_ONLY, allow_push);
             }
             if b0 == 1 {
                 let b1 = buf[1];
                 if b1 < 0x40 {
-                    finish_fast!(b1 as usize, 2, |payload| H3Frame::Headers { encoded_field_section: payload });
+                    return finish_frame_fast(buf, b1 as usize, 2, max_payload_len, |encoded_field_section| H3Frame::Headers { encoded_field_section });
                 } else if b1 < 0x80 {
-                    finish_fast!((((b1 & 0x3f) as usize) << 8) | (buf[2] as usize), 3, |payload| H3Frame::Headers { encoded_field_section: payload });
+                    return finish_frame_fast(buf, (((b1 & 0x3f) as usize) << 8) | (buf[2] as usize), 3, max_payload_len, |encoded_field_section| H3Frame::Headers { encoded_field_section });
                 }
-            } else if b0 < 64 {
-                if b0 > 0x0d && buf[1] < 0x40 {
-                    finish_fast!(buf[1] as usize, 2, |payload| H3Frame::Unknown { frame_type: b0 as u64, payload });
-                }
-            } else if b0 < 0x80 {
+            } else if b0 < 64 && b0 > 0x0d && buf[1] < 0x40 {
+                return finish_frame_fast(buf, buf[1] as usize, 2, max_payload_len, |payload| H3Frame::Unknown { frame_type: b0 as u64, payload });
+            } else if (64..0x80).contains(&b0) {
                 let raw = (((b0 & 0x3f) as u64) << 8) | (buf[1] as u64);
                 if raw > 0x0d && buf[2] < 0x40 {
-                    finish_fast!(buf[2] as usize, 3, |payload| H3Frame::Unknown { frame_type: raw, payload });
+                    return finish_frame_fast(buf, buf[2] as usize, 3, max_payload_len, |payload| H3Frame::Unknown { frame_type: raw, payload });
                 }
             }
         }
@@ -1343,6 +1337,24 @@ pub mod frame {
         bail_if!(ty > MAX_VARINT, H3Error::VarIntOverflow);
         Ok((ty, prefix_len, payload))
     }
+    /// Encodes an HTTP/3 `DATA` frame header + RFC 9297 Capsule type/length/prefix into `hdr_buf`,
+    /// returning `(hdr_len, cap_wire_len, trailing_payload)` for zero-copy streaming by both `H3TransportDriver` and `QuinnH3Connection`.
+    #[inline]
+    pub(crate) fn encode_capsule_data_prefix<'a>(capsule: &Capsule<'a>, hdr_buf: &mut [u8; 40]) -> Result<(usize, usize, &'a [u8]), H3Error> {
+        let mut varint_buf = [0u8; 8];
+        let (ty, prefix_len, payload) = capsule_wire_parts(capsule, &mut varint_buf)?;
+        let cap_val_len = prefix_len.checked_add(payload.len()).ok_or(H3Error::VarIntOverflow)?;
+        let cap_wire_len =
+            varint_len(ty).ok_or(H3Error::VarIntOverflow)?.checked_add(varint_len(cap_val_len as u64).ok_or(H3Error::VarIntOverflow)?).and_then(|v| v.checked_add(cap_val_len)).ok_or(H3Error::FrameTooLarge)?;
+        let mut sink = marbhttp_header_secure::SliceSink::new(hdr_buf);
+        H3FrameHeader { frame_type: H3FrameType::Data, length: cap_wire_len as u64 }.encode(&mut sink)?;
+        encode_varint_vec(ty, &mut sink)?;
+        encode_varint_vec(cap_val_len as u64, &mut sink)?;
+        if prefix_len > 0 {
+            marbhttp_header_secure::ByteSink::try_extend_from_slice(&mut sink, &varint_buf[..prefix_len]).map_err(|_| H3Error::BufferTooSmall)?;
+        }
+        Ok((sink.as_slice().len(), cap_wire_len, payload))
+    }
     #[inline(never)]
     fn encode_capsule_dyn(capsule: &Capsule<'_>, out: &mut dyn ByteSink) -> Result<usize, H3Error> {
         let mut varint_buf = [0u8; 8];
@@ -1487,8 +1499,9 @@ pub use qpack::*;
 pub use quic::*;
 #[cfg(feature = "quinn")]
 pub use quinn_async::{
-    QuinnH3BidiStream, QuinnH3Capsule, QuinnH3Connection, QuinnH3Error, QuinnH3RecvStream, QuinnH3RequestHeaders, QuinnH3ResponseHeaders, QuinnH3SendStream, QuinnH3StreamFrame, QuinnH3UniStream,
-    QuinnH3WebTransportBidiRecvStream, QuinnH3WebTransportBidiSendStream, QuinnH3WebTransportBidiStream, QuinnH3WebTransportUniSendStream, QuinnH3WebTransportUniStream,
+    QuinnH3BidiStream, QuinnH3Capsule, QuinnH3Connection, QuinnH3Error, QuinnH3MasqueTunnel, QuinnH3RecvStream, QuinnH3RequestHeaders, QuinnH3ResponseHeaders, QuinnH3SendStream, QuinnH3StreamFrame, QuinnH3UniStream,
+    QuinnH3WebTransportBidiRecvStream, QuinnH3WebTransportBidiSendStream, QuinnH3WebTransportBidiStream, QuinnH3WebTransportSession, QuinnH3WebTransportUniSendStream, QuinnH3WebTransportUniStream, WebTransportSession,
+    ZeroRttSettingsCache,
 };
 #[cfg(feature = "tokio-quiche")]
 pub use transport::TokioQuicheTransport;

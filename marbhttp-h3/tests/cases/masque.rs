@@ -806,3 +806,17 @@ fn proxy_status_dos_bounds_header_len_params_and_param_len() {
     assert!(parse_proxy_status(format!("edge;next-protocol={exact_1024}").as_bytes()).is_ok());
     assert_eq!(parse_proxy_status(format!("edge;next-protocol={over_1025}").as_bytes()), Err(H3Error::InvalidHeaderValue));
 }
+
+#[test]
+fn connect_ip_session_applies_capsules_and_validates_packets() {
+    let mut sess = ConnectIpSession::new();
+    let (mut wire, mut rwire) = (Vec::new(), Vec::new());
+    let assigned = [AssignedAddress { request_id: 1, addr: V4(10, 0, 0, 2), prefix_len: 32 }];
+    let routes = [IpAddressRange { start: V4(192, 0, 2, 0), end: V4(192, 0, 2, 255), ip_protocol: 0 }];
+    assert!(encode_address_assign(&assigned, &mut wire).is_ok() && encode_route_advertisement(&routes, &mut rwire).is_ok());
+    for raw in [&wire, &rwire] {
+        assert!(decode_capsule(raw, 4096).and_then(|(c, _)| decode_ip_capsule(c)).and_then(|ic| sess.apply_capsule(&ic)).is_ok());
+    }
+    assert!(sess.is_assigned(V4(10, 0, 0, 2)) && !sess.is_assigned(V4(10, 0, 0, 3)));
+    assert!(sess.is_route_permitted(V4(192, 0, 2, 42), 17) && !sess.is_route_permitted(V4(198, 51, 100, 1), 17));
+}

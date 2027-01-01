@@ -257,6 +257,12 @@ impl WtFlowControlState {
     }
     #[cfg(feature = "quinn")]
     #[inline]
+    pub(crate) fn rollback_peer(&mut self, metric: WtFcMetric, sub: u64) {
+        let (cur, _, _, _) = self.slot_mut(false, metric);
+        *cur = cur.saturating_sub(sub);
+    }
+    #[cfg(feature = "quinn")]
+    #[inline]
     pub(crate) const fn peer_available(&self, metric: WtFcMetric) -> Option<u64> {
         let (enforced, cur, max) = match metric {
             WtFcMetric::Data => (self.is_peer_data_enforced(), self.peer_data_sent, self.peer_max_data),
@@ -265,6 +271,20 @@ impl WtFlowControlState {
         };
         if enforced {
             Some(max.saturating_sub(cur))
+        } else {
+            None
+        }
+    }
+    #[cfg(feature = "quinn")]
+    #[inline]
+    pub(crate) const fn peer_limit(&self, metric: WtFcMetric) -> Option<u64> {
+        let (enforced, max) = match metric {
+            WtFcMetric::Data => (self.is_peer_data_enforced(), self.peer_max_data),
+            WtFcMetric::Bidi => (self.is_peer_streams_bidi_enforced(), self.peer_max_streams_bidi),
+            WtFcMetric::Uni => (self.is_peer_streams_uni_enforced(), self.peer_max_streams_uni),
+        };
+        if enforced {
+            Some(max)
         } else {
             None
         }

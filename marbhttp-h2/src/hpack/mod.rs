@@ -22,7 +22,7 @@ use crate::error::H2Error;
 use alloc::vec::Vec;
 use marbhttp_header_secure::{
     _swar::{hash_bytes_wy, splitmix64_mix},
-    binary_http::{eq_bytes_swar, next_intmap_seed, DYNAMIC_ENTRY_OVERHEAD, FIELD_BLOCK_INLINE_PAD, PROV_NON_FORBIDDEN, PROV_VALID_NAME, PROV_VALID_PCHAR, PROV_VALID_VALUE},
+    binary_http::{eq_bytes_eqlen, eq_bytes_swar, next_intmap_seed, DYNAMIC_ENTRY_OVERHEAD, FIELD_BLOCK_INLINE_PAD, PROV_NON_FORBIDDEN, PROV_VALID_NAME, PROV_VALID_PCHAR, PROV_VALID_VALUE},
     prefixed_int::{self, PrefixedIntError},
     ByteSink, Header as SpanHeader, SinkOverflow, Span,
 };
@@ -189,7 +189,7 @@ pub(super) fn eq_bounded_diff<const MIN: usize, const MAX: usize>(a: &[u8], b: &
     } else if MAX <= 128 || n <= 128 {
         eq_chunks_diff::<64>(a, b)
     } else {
-        u64::from(!eq_bytes_swar(a, b))
+        u64::from(!eq_bytes_eqlen(a, b))
     }
 }
 
@@ -197,6 +197,50 @@ pub(super) fn eq_bounded_diff<const MIN: usize, const MAX: usize>(a: &[u8], b: &
 pub(super) fn eq_bounded<const MIN: usize, const MAX: usize>(a: &[u8], b: &[u8]) -> bool {
     eq_bounded_diff::<MIN, MAX>(a, b) == 0
 }
+
+#[derive(Clone, Copy, Debug)]
+#[repr(C, align(64))]
+pub(super) struct TailCacheEntry<const K: usize, const V: usize> {
+    tag: u16,
+    val_len: u8,
+    key: [u8; K],
+    val: [u8; V],
+}
+
+impl<const K: usize, const V: usize> TailCacheEntry<K, V> {
+    pub(super) const EMPTY: Self = Self { tag: 0, val_len: 0, key: [0; K], val: [0; V] };
+
+    #[inline(always)]
+    pub(super) fn lookup<'a, const SLOTS: usize>(table: &'a [Self], idx0: usize, tag: u16, key: &[u8]) -> Option<&'a [u8]> {
+        let kl = key.len();
+        for p in 0..4 {
+            let e = &table[(idx0 + p) & (SLOTS - 1)];
+            if e.tag == tag && eq_bounded::<0, K>(&e.key[..kl], key) {
+                return Some(&e.val[..e.val_len as usize]);
+            }
+        }
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn insert<const SLOTS: usize>(slot: &mut Option<alloc::boxed::Box<[Self]>>, idx0: usize, tag: u16, key: &[u8], val: &[u8]) {
+        let table = slot.get_or_insert_with(|| alloc::vec![Self::EMPTY; SLOTS].into_boxed_slice());
+        let mut dst = idx0;
+        for p in 0..4 {
+            let i = (idx0 + p) & (SLOTS - 1);
+            if table[i].tag == 0 {
+                dst = i;
+                break;
+            }
+        }
+        let e = &mut table[dst];
+        (e.tag, e.val_len) = (tag, val.len() as u8);
+        e.key[..key.len()].copy_from_slice(key);
+        e.val[..val.len()].copy_from_slice(val);
+    }
+}
+
 #[inline(always)]
 pub(super) const fn pack_exact_fp(h: u64, nl: usize, vl: usize) -> u32 {
     ((h as u32) ^ ((nl as u32) << 16) ^ (vl as u32)) | 1

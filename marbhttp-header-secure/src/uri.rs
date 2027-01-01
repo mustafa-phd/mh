@@ -671,7 +671,7 @@ fn find_q_word(w: u64, off: usize) -> Option<usize> {
     let m = _swar::word_has_mask(w, b'?');
     (m != 0).then(|| off + ((m.trailing_zeros() >> 3) as usize))
 }
-#[inline(always)]
+#[inline]
 fn scan_pq_fast(s: &[u8], base_off: u32) -> Option<PathAndQuery> {
     let len = s.len();
     let q = if len >= 16 {
