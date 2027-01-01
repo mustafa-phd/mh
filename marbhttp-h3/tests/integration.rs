@@ -39,3 +39,5 @@ mod quinn_async;
 mod transport;
 #[path = "cases/wave122b.rs"]
 mod wave122b;
+#[path = "cases/wave124_h3.rs"]
+mod wave124_h3;

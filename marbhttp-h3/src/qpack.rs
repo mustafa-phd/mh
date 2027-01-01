@@ -89,6 +89,12 @@ macro_rules! qpack_getters {
     (@priv_mut $($vis:vis $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty = |$s:ident| $body:expr;)*) => {$(
         #[inline(always)] $vis fn $name(&mut self $(, $arg: $ty)*) -> $ret { let $s = self; $body }
     )*};
+    (@default $($ty:ty => $body:expr;)*) => {$(
+        impl Default for $ty { fn default() -> Self { $body } }
+    )*};
+    (@fn $($(#[$m:meta])* $vis:vis $(const $(@$c:tt)?)? fn $fn:ident($($sig:tt)*) -> $ret:ty = $body:expr;)*) => {$(
+        $(#[$m])* $vis $(const $($c)?)? fn $fn($($sig)*) -> $ret { $body }
+    )*};
 }
 const STATIC_RAW: [(&[u8], &[u8]); 99] = static_entries! {
     ":authority" => ""; ":path" => "/"; "age" => "0"; "content-disposition" => ""; "content-length" => "0"; "cookie" => ""; "date" => ""; "etag" => "";
@@ -279,10 +285,9 @@ pub(crate) fn static_exact_lookup_hashed(pair_hash: u64, name: &[u8], value: &[u
         h_ex = (h_ex + 1) & 255;
     }
 }
-#[doc = "O(1) lookup of an RFC 9204 static table entry by 0-based index (`0..=98`)."]
-#[inline(always)]
-pub fn static_entry(idx: u64) -> Option<(&'static [u8], &'static [u8])> {
-    (idx < QPACK_STATIC_LEN as u64).then(|| static_pair(idx as usize))
+qpack_getters! { @fn
+    #[doc = "O(1) lookup of an RFC 9204 static table entry by 0-based index (`0..=98`)."] #[inline(always)]
+    pub fn static_entry(idx: u64) -> Option<(&'static [u8], &'static [u8])> = (idx < QPACK_STATIC_LEN as u64).then(|| static_pair(idx as usize));
 }
 #[doc = "Searches the QPACK static table for `(name, value)`, returning `(index, exact_value_match)`."]
 pub fn static_lookup(name: &[u8], value: &[u8]) -> Option<(usize, bool)> {
@@ -358,15 +363,10 @@ impl DecodePrefixCache {
         tail_req_fin: FAST_REQ_EMPTY,
         tail_vals: None,
     };
-    #[inline(always)]
-    fn matches_static_body(&self, body: &[u8]) -> bool {
-        let pwl = self.wire_len as usize;
-        self.valid && !self.is_dyn && body.len() >= pwl && FastCacheMeta::eq_wire_eqlen(&body[..pwl], &self.wire[..pwl])
-    }
-    #[inline(always)]
-    fn matches_dyn_body(&self, body: &[u8], sig: u128, base: u64, ric: u64) -> bool {
-        let pwl = self.wire_len as usize;
-        self.valid && self.is_dyn && self.dyn_sig == sig && self.dyn_base == base && self.dyn_ric == ric && body.len() >= pwl && FastCacheMeta::eq_wire_eqlen(&body[..pwl], &self.wire[..pwl])
+    qpack_getters! { @priv_ref
+        matches_static_body(body: &[u8]) -> bool = |s| { let pwl = s.wire_len as usize; s.valid && !s.is_dyn && body.len() >= pwl && FastCacheMeta::eq_wire_eqlen(&body[..pwl], &s.wire[..pwl]) };
+        matches_dyn_body(body: &[u8], sig: u128, base: u64, ric: u64) -> bool
+            = |s| { let pwl = s.wire_len as usize; s.valid && s.is_dyn && s.dyn_sig == sig && s.dyn_base == base && s.dyn_ric == ric && body.len() >= pwl && FastCacheMeta::eq_wire_eqlen(&body[..pwl], &s.wire[..pwl]) };
     }
     fn save_tail(
         &mut self, (body, full_wire, pwl): (&[u8], Option<&[u8]>, usize), buf: &[u8], (is_dyn, has_cap, hdr_len, buf_len, prov): (bool, bool, usize, usize, u64),
@@ -460,9 +460,7 @@ impl FastCacheMeta {
     fn eq_wire_inline(a: &[u8], b: &[u8]) -> bool {
         let n = a.len();
         ret_if!(n != b.len(), false);
-        if n < 16 {
-            return eq_bytes_fast(a, b);
-        }
+        ret_if!(n < 16, eq_bytes_fast(a, b));
         if n < 32 {
             #[cfg(target_feature = "avx2")]
             return match (a.first_chunk::<16>(), b.first_chunk::<16>(), a.last_chunk::<16>(), b.last_chunk::<16>()) {
@@ -481,59 +479,37 @@ impl FastCacheMeta {
         let (Some(fa), Some(fb), Some(la), Some(lb)) = (a.first_chunk::<64>(), b.first_chunk::<64>(), a.last_chunk::<64>(), b.last_chunk::<64>()) else {
             return false;
         };
-        if n <= 128 {
-            return Self::eq64(fa, fb) & Self::eq64(la, lb);
-        }
-        if !Self::eq64(la, lb) {
-            return false;
-        }
-        let (ac, _) = a.as_chunks::<64>();
-        let (bc, _) = b.as_chunks::<64>();
-        let mut i = 0;
+        ret_if!(n <= 128, Self::eq64(fa, fb) & Self::eq64(la, lb));
+        ret_if!(!Self::eq64(la, lb), false);
+        let ((ac, _), (bc, _), mut i) = (a.as_chunks::<64>(), b.as_chunks::<64>(), 0);
         while i < ac.len() {
-            if !Self::eq64(&ac[i], &bc[i]) {
-                return false;
-            }
+            ret_if!(!Self::eq64(&ac[i], &bc[i]), false);
             i += 1;
         }
         true
     }
-    #[inline(never)]
-    fn eq_wire_gt256(a: &[u8], b: &[u8]) -> bool {
-        a == b
+    qpack_getters! { @fn
+        #[inline(never)] fn eq_wire_gt256(a: &[u8], b: &[u8]) -> bool = a == b;
+        #[inline(always)] fn eq_wire_eqlen(a: &[u8], b: &[u8]) -> bool = a.len() == b.len() && if a.len() > 256 { Self::eq_wire_gt256(a, b) } else { Self::eq_wire_inline(a, b) };
     }
-    #[inline(always)]
-    fn eq_wire_eqlen(a: &[u8], b: &[u8]) -> bool {
-        a.len() == b.len() && if a.len() > 256 { Self::eq_wire_gt256(a, b) } else { Self::eq_wire_inline(a, b) }
+    qpack_getters! { @priv_ref
+        last_wire_eq(block: &[u8]) -> bool = |s| {
+            let len = block.len();
+            if len <= LAST_WIRE_INLINE { Self::eq_wire_eqlen(&s.last_wire_inline.0[..len], block) }
+            else { s.last_wire_overflow.as_deref().is_some_and(|w| w.len() >= len && Self::eq_wire_eqlen(&w[..len], block)) }
+        };
     }
-    #[inline(always)]
-    fn last_wire_eq(&self, block: &[u8]) -> bool {
-        let len = block.len();
-        if len <= LAST_WIRE_INLINE {
-            Self::eq_wire_eqlen(&self.last_wire_inline.0[..len], block)
-        } else {
-            self.last_wire_overflow.as_deref().is_some_and(|w| w.len() >= len && Self::eq_wire_eqlen(&w[..len], block))
-        }
-    }
-    #[inline(always)]
-    fn last_wire_dst_mut(&mut self, len: usize) -> &mut [u8] {
-        if len <= LAST_WIRE_INLINE {
-            &mut self.last_wire_inline.0[..len]
-        } else {
-            &mut self.last_wire_overflow.get_or_insert_with(|| alloc::vec![0u8; DEC_SEC_WIRE_MAX + 2].into_boxed_slice())[..len]
-        }
-    }
-    #[inline(always)]
-    fn set_last_static_wire(&mut self, body: &[u8], section_size: usize) {
-        let dst = self.last_wire_dst_mut(2 + body.len());
-        (dst[0], dst[1]) = (0, 0);
-        dst[2..].copy_from_slice(body);
-        (self.last_wire_len, self.last_section_size) = (body.len() as u16, section_size);
-    }
-    #[inline(always)]
-    fn set_last_dyn_wire(&mut self, fw: &[u8], section_size: usize, sig: u128, ric: u64) {
-        self.last_wire_dst_mut(fw.len()).copy_from_slice(fw);
-        (self.last_wire_len, self.last_section_size, self.last_dyn_sig, self.last_dyn_ric) = (fw.len() as u16, section_size, sig, ric);
+    qpack_getters! { @priv_mut
+        last_wire_dst_mut(len: usize) -> &mut [u8] = |s| if len <= LAST_WIRE_INLINE { &mut s.last_wire_inline.0[..len] }
+            else { &mut s.last_wire_overflow.get_or_insert_with(|| alloc::vec![0u8; DEC_SEC_WIRE_MAX + 2].into_boxed_slice())[..len] };
+        set_last_static_wire(body: &[u8], section_size: usize) -> () = |s| {
+            let dst = s.last_wire_dst_mut(2 + body.len());
+            (dst[0], dst[1]) = (0, 0);
+            dst[2..].copy_from_slice(body);
+            (s.last_wire_len, s.last_section_size) = (body.len() as u16, section_size);
+        };
+        set_last_dyn_wire(fw: &[u8], section_size: usize, sig: u128, ric: u64) -> ()
+            = |s| { s.last_wire_dst_mut(fw.len()).copy_from_slice(fw); (s.last_wire_len, s.last_section_size, s.last_dyn_sig, s.last_dyn_ric) = (fw.len() as u16, section_size, sig, ric); };
     }
     #[cold]
     #[inline(never)]
@@ -571,11 +547,7 @@ pub struct QpackScratch {
     block_prov: ValidationProvenance,
     inline_ni_mask: u64,
 }
-impl Default for QpackScratch {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+qpack_getters! { @default QpackScratch => Self::new(); }
 impl QpackScratch {
     const EMPTY_PROV: ValidationProvenance = ValidationProvenance { valid_name: 0, valid_value: 0, non_forbidden: 0, valid_pchar: 0 };
     #[doc = "Creates an empty [`QpackScratch`] backed purely by inline storage."]
@@ -789,27 +761,20 @@ impl QpackScratch {
         self.sync_block_prov();
     }
 }
-#[doc = "Decodes an RFC 7541 §5.1 / RFC 9204 §4.1.1 prefix integer (`prefix_bits` in `1..=8`)."]
-#[inline(always)]
-pub fn decode_prefixed_int(buf: &[u8], prefix_bits: u8) -> Result<(u64, usize), H3Error> {
-    prefixed_int::decode(buf, prefix_bits).map_err(|e| match e {
-        PrefixedIntError::Incomplete => H3Error::Incomplete,
-        PrefixedIntError::Overflow => H3Error::QpackIntegerOverflow,
-        _ => H3Error::QpackDecompressionFailed,
-    })
+qpack_getters! { @fn
+    #[doc = "Decodes an RFC 7541 §5.1 / RFC 9204 §4.1.1 prefix integer (`prefix_bits` in `1..=8`)."] #[inline(always)]
+    pub fn decode_prefixed_int(buf: &[u8], prefix_bits: u8) -> Result<(u64, usize), H3Error> = prefixed_int::decode(buf, prefix_bits).map_err(|e| match e {
+        PrefixedIntError::Incomplete => H3Error::Incomplete, PrefixedIntError::Overflow => H3Error::QpackIntegerOverflow, _ => H3Error::QpackDecompressionFailed,
+    });
+    #[doc = "Encodes `value` using an RFC 7541 §5.1 / RFC 9204 §4.1.1 prefix integer with `first_byte_prefix`."] #[inline(always)]
+    pub fn encode_prefixed_int(value: u64, prefix_bits: u8, first_byte_prefix: u8, out: &mut Vec<u8>) -> () = prefixed_int::encode(value, prefix_bits, first_byte_prefix, out);
+    fn decode_string_prefixed(buf: &[u8], prefix_bits: u8, h_bit_mask: u8, out: &mut Vec<u8>, max_out_len: usize) -> Result<usize, H3Error>
+        = shared_decode_string(buf, prefix_bits, h_bit_mask, out, max_out_len).map_err(|e| map_str_err(e, H3Error::Incomplete));
 }
 #[doc = "Encodes `value` into any [`ByteSink`] using an RFC 7541 §5.1 / RFC 9204 §4.1.1 prefix integer with `first_byte_prefix`."]
 #[inline(always)]
 pub fn encode_prefixed_int_into<S: ByteSink + ?Sized>(value: u64, prefix_bits: u8, first_byte_prefix: u8, out: &mut S) -> Result<(), H3Error> {
     prefixed_int::encode_into(value, prefix_bits, first_byte_prefix, out).map_err(H3Error::from)
-}
-#[doc = "Encodes `value` using an RFC 7541 §5.1 / RFC 9204 §4.1.1 prefix integer with `first_byte_prefix`."]
-#[inline(always)]
-pub fn encode_prefixed_int(value: u64, prefix_bits: u8, first_byte_prefix: u8, out: &mut Vec<u8>) {
-    prefixed_int::encode(value, prefix_bits, first_byte_prefix, out);
-}
-fn decode_string_prefixed(buf: &[u8], prefix_bits: u8, h_bit_mask: u8, out: &mut Vec<u8>, max_out_len: usize) -> Result<usize, H3Error> {
-    shared_decode_string(buf, prefix_bits, h_bit_mask, out, max_out_len).map_err(|e| map_str_err(e, H3Error::Incomplete))
 }
 const DYN_INDEX_MIN_SETS: usize = 8;
 const DYN_INDEX_INIT_MAX_SETS: usize = 128;
@@ -847,15 +812,10 @@ impl DynIndexPair {
         }
     }
 }
-#[inline(always)]
-pub(crate) fn seeded_hash_pair_and_name(seed: u64, name: &[u8], value: &[u8]) -> (u64, u64) {
-    let hn = hash_bytes_wy::<false>(name, seed);
-    let hp = hash_bytes_wy::<false>(value, hn.rotate_left(17) ^ seed.wrapping_mul(0x94d0_49bb_1331_11eb));
-    (hp, hn)
-}
-#[inline(always)]
-pub(crate) fn seeded_hash_pair(seed: u64, name: &[u8], value: &[u8]) -> u64 {
-    seeded_hash_pair_and_name(seed, name, value).0
+qpack_getters! { @fn
+    #[inline(always)] pub(crate) fn seeded_hash_pair_and_name(seed: u64, name: &[u8], value: &[u8]) -> (u64, u64)
+        = { let hn = hash_bytes_wy::<false>(name, seed); (hash_bytes_wy::<false>(value, hn.rotate_left(17) ^ seed.wrapping_mul(0x94d0_49bb_1331_11eb)), hn) };
+    #[inline(always)] pub(crate) fn seeded_hash_pair(seed: u64, name: &[u8], value: &[u8]) -> u64 = seeded_hash_pair_and_name(seed, name, value).0;
 }
 #[doc = "Flat-arena RFC 9204 §3.2 QPACK FIFO dynamic table backed by [`DynamicArena`] and O(1) 4-way set-associative index tables."]
 #[derive(Clone, Debug)]
@@ -915,23 +875,37 @@ impl QpackDynamicTable {
         let hi = ((self.sig >> 64) as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ h.rotate_left(31) ^ abs.wrapping_mul(0x94d0_49bb_1331_11eb);
         self.sig = (lo as u128) | ((hi as u128) << 64);
     }
-    #[inline(always)]
-    fn matches_exact(&self, abs_idx: u64, name: &[u8], value: &[u8]) -> bool {
-        self.arena.get_absolute_meta(abs_idx).is_some_and(|e| {
-            let (s, buf) = (e.off as usize, self.arena.buffer());
-            (e.name_len as usize) == name.len() && (e.val_len as usize) == value.len() && eq_bytes_fast(&buf[s..s + name.len()], name) && eq_bytes_fast(&buf[s + name.len()..s + name.len() + value.len()], value)
-        })
+    qpack_getters! {
+        @priv_ref
+        matches_exact(abs_idx: u64, name: &[u8], value: &[u8]) -> bool = |s| s.arena.get_absolute_meta(abs_idx).is_some_and(|e| {
+            let (st, buf) = (e.off as usize, s.arena.buffer());
+            (e.name_len as usize) == name.len() && (e.val_len as usize) == value.len() && eq_bytes_fast(&buf[st..st + name.len()], name) && eq_bytes_fast(&buf[st + name.len()..st + name.len() + value.len()], value)
+        });
+        matches_name(abs_idx: u64, name: &[u8]) -> bool
+            = |s| s.arena.get_absolute_meta(abs_idx).is_some_and(|e| (e.name_len as usize) == name.len() && eq_bytes_fast(&s.arena.buffer()[e.off as usize..e.off as usize + name.len()], name));
+        get_padded_abs(abs: u64, ric: u64) -> Option<(&[u8], usize, usize, usize, u32)> = |s| {
+            ret_if!(abs >= ric, None);
+            let e = s.arena.get_absolute_meta(abs)?;
+            let (st, nl, vl) = (e.off as usize, e.name_len as usize, e.val_len as usize);
+            Some((s.arena.padded_buffer(), st, nl + vl, nl, e.meta))
+        };
+        effective_seed() -> u64 = |s| if s.hash_seed != 0 { s.hash_seed } else { marbhttp_header_secure::_swar::splitmix64(crate::default_hash_seed()) | 1 };
+        pub(crate) would_evict(entry_size: usize, min_abs: u64) -> bool = |s| { let (mut sz, mut d) = (s.size(), s.dropped_count()); !s.sim_evict(entry_size, &mut sz, &mut d, min_abs) };
+        pub(crate) find_exact_fast_hashed(pair_hash: u64, name: &[u8], value: &[u8], max_abs_exclusive: u64) -> Option<u64>
+            = |s| s.find_bucket_abs(pair_hash, max_abs_exclusive, DynIndexPair::get_exact, |t, abs| t.matches_exact(abs, name, value));
+        pub(crate) find_name_fast(name: &[u8], max_abs_exclusive: u64) -> Option<u64>
+            = |s| { s.indices.as_ref()?; s.find_name_fast_hashed(hash_bytes_wy::<false>(name, s.effective_seed()), name, max_abs_exclusive) };
+        pub(crate) is_draining(abs: u64) -> bool = |s| { let l = s.len() as u64; l >= 4 && s.size().saturating_mul(4) >= s.capacity().saturating_mul(3) && abs.saturating_sub(s.dropped_count()) < (l >> 2) };
     }
-    #[inline(always)]
-    fn matches_name(&self, abs_idx: u64, name: &[u8]) -> bool {
-        self.arena.get_absolute_meta(abs_idx).is_some_and(|e| (e.name_len as usize) == name.len() && eq_bytes_fast(&self.arena.buffer()[e.off as usize..e.off as usize + name.len()], name))
+    qpack_getters! {
+        @pub_mut
+        "Inserts `(name, value)` into the dynamic table, returning its absolute index." insert(name: &[u8], value: &[u8]) -> Result<u64, H3Error> = |s| s.insert_validated::<true>(name, value);
     }
-    #[inline(always)]
-    fn get_padded_abs(&self, abs: u64, ric: u64) -> Option<(&[u8], usize, usize, usize, u32)> {
-        ret_if!(abs >= ric, None);
-        let e = self.arena.get_absolute_meta(abs)?;
-        let (s, nl, vl) = (e.off as usize, e.name_len as usize, e.val_len as usize);
-        Some((self.arena.padded_buffer(), s, nl + vl, nl, e.meta))
+    qpack_getters! {
+        @priv_mut
+        ensure_seed() -> u64 = |s| { if s.hash_seed == 0 { s.init_default_seed_cold(); } s.hash_seed };
+        pub(crate) insert_unvalidated_hashed_pair(name: &[u8], value: &[u8], pair_hash: u64, name_hash: u64) -> Result<u64, H3Error>
+            = |s| { let _ = s.ensure_seed(); s.insert_with_meta::<true>(name, value, 0, pair_hash, name_hash) };
     }
     #[inline(always)]
     pub(crate) fn adjust_ref(&mut self, abs_idx: u64, add: bool) {
@@ -980,21 +954,6 @@ impl QpackDynamicTable {
         let seed = marbhttp_header_secure::_swar::splitmix64(crate::default_hash_seed()) | 1;
         self.hash_seed = seed;
         self.sig ^= seed as u128;
-    }
-    #[inline(always)]
-    fn ensure_seed(&mut self) -> u64 {
-        if self.hash_seed == 0 {
-            self.init_default_seed_cold();
-        }
-        self.hash_seed
-    }
-    #[inline(always)]
-    fn effective_seed(&self) -> u64 {
-        if self.hash_seed != 0 {
-            self.hash_seed
-        } else {
-            marbhttp_header_secure::_swar::splitmix64(crate::default_hash_seed()) | 1
-        }
     }
     #[cold]
     #[inline(never)]
@@ -1072,14 +1031,6 @@ impl QpackDynamicTable {
         let meta = Self::dyn_kind_meta(name, value, name_bits | Self::val_meta(name == b":path", value));
         self.insert_with_meta::<INDEXED>(name, value, meta, ph, nh)
     }
-    #[doc = "Inserts `(name, value)` into the dynamic table, returning its absolute index."]
-    pub fn insert(&mut self, name: &[u8], value: &[u8]) -> Result<u64, H3Error> {
-        self.insert_validated::<true>(name, value)
-    }
-    pub(crate) fn insert_unvalidated_hashed_pair(&mut self, name: &[u8], value: &[u8], pair_hash: u64, name_hash: u64) -> Result<u64, H3Error> {
-        let _ = self.ensure_seed();
-        self.insert_with_meta::<true>(name, value, 0, pair_hash, name_hash)
-    }
     pub(crate) fn insert_from_self_inner<const INDEXED: bool>(&mut self, rel_idx: u64, override_val: Option<&[u8]>) -> Result<u64, H3Error> {
         let src_abs = self.insert_count().checked_sub(rel_idx.checked_add(1).ok_or(H3Error::QpackEncoderStreamError)?).ok_or(H3Error::QpackEncoderStreamError)?;
         let src_entry = self.arena.get_absolute_meta(src_abs).ok_or(H3Error::QpackEncoderStreamError)?;
@@ -1128,10 +1079,6 @@ impl QpackDynamicTable {
         (*sim_size, *sim_dropped) = (rem + entry_size, drop);
         true
     }
-    pub(crate) fn would_evict(&self, entry_size: usize, min_abs: u64) -> bool {
-        let (mut s, mut d) = (self.size(), self.dropped_count());
-        !self.sim_evict(entry_size, &mut s, &mut d, min_abs)
-    }
     pub(crate) fn plan_warm_headers(&self, headers: &[(&[u8], &[u8])], plans: &mut [u64], max_abs: u64, drain_before: u64, sens_mask: u128, hdr_sens_mask: u32) -> (usize, u64, u64) {
         ret_if!(self.indices.is_none(), (0, 0, u64::MAX));
         let (seed, mut matched, mut ric, mut min_ref) = (self.effective_seed(), 0usize, 0u64, u64::MAX);
@@ -1174,23 +1121,9 @@ impl QpackDynamicTable {
         ret_if!(max_abs_exclusive <= dropped, None);
         self.find_in_slot(get(indices, hash), dropped, max_abs_exclusive, matches)
     }
-    #[inline(always)]
-    pub(crate) fn find_exact_fast_hashed(&self, pair_hash: u64, name: &[u8], value: &[u8], max_abs_exclusive: u64) -> Option<u64> {
-        self.find_bucket_abs(pair_hash, max_abs_exclusive, DynIndexPair::get_exact, |s, abs| s.matches_exact(abs, name, value))
-    }
     #[inline(never)]
     pub(crate) fn find_name_fast_hashed(&self, name_hash: u64, name: &[u8], max_abs_exclusive: u64) -> Option<u64> {
         self.find_bucket_abs(name_hash, max_abs_exclusive, DynIndexPair::get_name, |s, abs| s.matches_name(abs, name))
-    }
-    #[inline(always)]
-    pub(crate) fn find_name_fast(&self, name: &[u8], max_abs_exclusive: u64) -> Option<u64> {
-        self.indices.as_ref()?;
-        self.find_name_fast_hashed(hash_bytes_wy::<false>(name, self.effective_seed()), name, max_abs_exclusive)
-    }
-    #[inline(always)]
-    pub(crate) fn is_draining(&self, abs: u64) -> bool {
-        let len = self.len() as u64;
-        len >= 4 && self.size().saturating_mul(4) >= self.capacity().saturating_mul(3) && abs.saturating_sub(self.dropped_count()) < (len >> 2)
     }
     #[cold]
     #[inline(never)]
@@ -1394,18 +1327,10 @@ struct RicTracker {
     max_ref: u64,
 }
 impl RicTracker {
-    #[inline(always)]
-    const fn new(ric: u64) -> Self {
-        Self { ric, max_ref: 0 }
-    }
-    #[inline(always)]
-    fn record(&mut self, abs: u64) {
-        self.max_ref = self.max_ref.max(abs + 1);
-    }
-    #[inline(always)]
-    fn verify(self) -> Result<u64, H3Error> {
-        bail_if!(self.max_ref != self.ric, H3Error::QpackDecompressionFailed);
-        Ok(self.ric)
+    qpack_getters! { @fn
+        #[inline(always)] const fn new(ric: u64) -> Self = Self { ric, max_ref: 0 };
+        #[inline(always)] fn record(&mut self, abs: u64) -> () = self.max_ref = self.max_ref.max(abs + 1);
+        #[inline(always)] fn verify(self) -> Result<u64, H3Error> = { bail_if!(self.max_ref != self.ric, H3Error::QpackDecompressionFailed); Ok(self.ric) };
     }
 }
 const SEC_WIRE_MAX: usize = 512;
@@ -1463,20 +1388,15 @@ const TAIL_RAW_MAX: usize = 28;
 const TAIL_DEC_MAX: usize = 32;
 type TailValEntry = marbhttp_header_secure::proto_shared::TailCacheEntry<TAIL_RAW_MAX, TAIL_DEC_MAX>;
 const _: () = assert!(core::mem::size_of::<TailValEntry>() == 64);
-#[inline(always)]
-fn tail_val_idx(raw: &[u8]) -> usize {
-    const SEED: u64 = 0x517c_c1b7_2722_0a95;
-    ((marbhttp_header_secure::proto_shared::fast_tail_hash(raw, SEED) >> 32) as usize) & (TAIL_CACHE_SLOTS - 1)
+qpack_getters! { @fn
+    #[inline(always)] fn tail_val_idx(raw: &[u8]) -> usize = ((marbhttp_header_secure::proto_shared::fast_tail_hash(raw, 0x517c_c1b7_2722_0a95) >> 32) as usize) & (TAIL_CACHE_SLOTS - 1);
+    #[cold] #[inline(never)] fn tail_val_insert(slot: &mut Option<Box<[TailValEntry]>>, idx0: usize, lb: u8, raw: &[u8], dec: &[u8], is_pchar: bool) -> ()
+        = TailValEntry::insert_with_flags::<TAIL_CACHE_SLOTS>(slot, idx0, (lb as u16) | 0x0100, raw, dec, u8::from(is_pchar));
 }
 #[inline(always)]
 fn tail_val_lookup<'a>(table: &'a [TailValEntry], idx0: usize, lb: u8, raw: &[u8]) -> Option<(&'a TailValEntry, usize, bool)> {
     let (e, vlen, flags) = TailValEntry::lookup_entry::<TAIL_CACHE_SLOTS>(table, idx0, (lb as u16) | 0x0100, raw)?;
     Some((e, vlen, flags != 0))
-}
-#[cold]
-#[inline(never)]
-fn tail_val_insert(slot: &mut Option<Box<[TailValEntry]>>, idx0: usize, lb: u8, raw: &[u8], dec: &[u8], is_pchar: bool) {
-    TailValEntry::insert_with_flags::<TAIL_CACHE_SLOTS>(slot, idx0, (lb as u16) | 0x0100, raw, dec, u8::from(is_pchar));
 }
 #[inline(always)]
 fn literal_val_pos_fast(cur: &[u8]) -> Option<usize> {
@@ -1515,20 +1435,10 @@ pub struct QpackDecoder {
     blocked_stream_count: u32,
     ready_count: u32,
 }
-impl Default for QpackDynamicTable {
-    fn default() -> Self {
-        Self::new(DEFAULT_QPACK_TABLE_CAPACITY)
-    }
-}
-impl Default for QpackDecoder {
-    fn default() -> Self {
-        Self::new(DEFAULT_QPACK_TABLE_CAPACITY, 0)
-    }
-}
-impl Default for QpackEncoder {
-    fn default() -> Self {
-        Self::new(DEFAULT_QPACK_TABLE_CAPACITY, true)
-    }
+qpack_getters! { @default
+    QpackDynamicTable => Self::new(DEFAULT_QPACK_TABLE_CAPACITY);
+    QpackDecoder => Self::new(DEFAULT_QPACK_TABLE_CAPACITY, 0);
+    QpackEncoder => Self::new(DEFAULT_QPACK_TABLE_CAPACITY, true);
 }
 impl QpackDecoder {
     qpack_getters! {
@@ -1959,25 +1869,23 @@ impl QpackDecoder {
     #[doc = "Decodes a QPACK-encoded HTTP/3 field section into `scratch`, returning `Required Insert Count`."]
     #[inline(always)]
     pub fn decode_field_section(&mut self, block: &[u8], scratch: &mut QpackScratch, max_field_section_size: usize) -> Result<u64, H3Error> {
-        if let Some(ric) = self.try_decode_field_section_fast_hit(block, scratch, max_field_section_size) {
-            return Ok(ric);
-        }
-        self.decode_field_section_slow(block, scratch, max_field_section_size)
+        self.try_decode_field_section_fast_hit(block, scratch, max_field_section_size).map_or_else(|| self.decode_field_section_slow(block, scratch, max_field_section_size), Ok)
     }
     #[inline(always)]
     pub(crate) fn try_decode_static_template_inline(&mut self, body: &[u8], scratch: &mut QpackScratch, max_field_section_size: usize) -> Result<bool, H3Error> {
-        if max_field_section_size >= FAST_STATIC_MIN_BUDGET && scratch.fast.as_deref().is_some_and(|f| f.pfx.matches_static_body(body)) {
-            return self.decode_template_hit::<false>(body, None, (0, 0, 0), scratch, max_field_section_size).inspect_err(|_| scratch.abort_decode()).map(|o| o.is_some());
-        }
+        ret_if!(
+            max_field_section_size >= FAST_STATIC_MIN_BUDGET && scratch.fast.as_deref().is_some_and(|f| f.pfx.matches_static_body(body)),
+            self.decode_template_hit::<false>(body, None, (0, 0, 0), scratch, max_field_section_size).inspect_err(|_| scratch.abort_decode()).map(|o| o.is_some())
+        );
         Ok(false)
     }
     #[inline(always)]
     fn decode_static_body_inner(&mut self, body: &[u8], scratch: &mut QpackScratch, max_field_section_size: usize) -> Result<u64, H3Error> {
         if max_field_section_size >= FAST_STATIC_MIN_BUDGET && scratch.fast.as_deref().is_some_and(|f| f.pfx.matches_static_body(body)) {
-            if let Some(ric) = self.decode_template_hit::<false>(body, None, (0, 0, 0), scratch, max_field_section_size)? {
-                return Ok(ric);
-            }
-            return self.decode_static_literal_slow(body, scratch, max_field_section_size);
+            return match self.decode_template_hit::<false>(body, None, (0, 0, 0), scratch, max_field_section_size)? {
+                Some(ric) => Ok(ric),
+                None => self.decode_static_literal_slow(body, scratch, max_field_section_size),
+            };
         }
         if body.is_empty() {
             scratch.clear();
@@ -2383,16 +2291,7 @@ impl QpackDecoder {
             }
         }
         ret_if!(!IS_DYN, self.decode_static_literal_slow(body, scratch, max_size));
-        scratch.clear();
-        let (res, final_sz) = self.decode_general(body, (base, RicTracker::new(ric), 0), scratch, max_size)?;
-        if let Some(fw) = full_wire
-            && !scratch.is_empty()
-            && !scratch.has_any_never_indexed()
-            && Self::admit_dyn_wire_into_fast(scratch.fast_mut(), Some(fw), final_sz, sig, res)
-        {
-            scratch.fast_dyn_wire_len = fw.len() as u16;
-        }
-        Ok(res)
+        self.decode_general_and_admit_dyn(body, full_wire, (sig, base, ric), scratch, max_size)
     }
     #[inline(always)]
     fn lookup_dyn_entry_inline(&self, (base, ric): (u64, u64), idx_u64: u64) -> Result<(usize, usize, usize, u32, &[u8]), H3Error> {
@@ -2590,10 +2489,10 @@ impl QpackDecoder {
     fn decode_template_hit<const IS_DYN: bool>(
         &mut self, tail: &[u8], full_wire: Option<&[u8]>, (sig, base, ric): (u128, u64, u64), scratch: &mut QpackScratch, max_field_section_size: usize,
     ) -> Result<Option<u64>, H3Error> {
-        if let Some(ric_out) = self.try_decode_tail_val_fast::<IS_DYN>(tail, scratch, max_field_section_size)? {
-            return Ok(Some(ric_out));
+        match self.try_decode_tail_val_fast::<IS_DYN>(tail, scratch, max_field_section_size)? {
+            Some(ric_out) => Ok(Some(ric_out)),
+            None => self.decode_template_hit_slow::<IS_DYN>(tail, full_wire, (sig, base, ric), scratch, max_field_section_size),
         }
-        self.decode_template_hit_slow::<IS_DYN>(tail, full_wire, (sig, base, ric), scratch, max_field_section_size)
     }
     #[inline(never)]
     fn decode_template_hit_slow<const IS_DYN: bool>(
@@ -2639,9 +2538,7 @@ impl QpackDecoder {
             return Ok(Some(if IS_DYN { ric } else { 0 }));
         }
         fast.pfx.valid = false;
-        if hdr_i > 0 {
-            return self.resume_inline_bailout::<IS_DYN>((&tail[pos..], full_wire), (sig, base, ric, min_idx), (buf_len, hdr_i, prov, has_cap, ni_mask), scratch, max_field_section_size).map(|(r, _)| Some(r));
-        }
+        ret_if!(hdr_i > 0, self.resume_inline_bailout::<IS_DYN>((&tail[pos..], full_wire), (sig, base, ric, min_idx), (buf_len, hdr_i, prov, has_cap, ni_mask), scratch, max_field_section_size).map(|(r, _)| Some(r)));
         Ok(None)
     }
     #[inline(never)]
@@ -2656,8 +2553,13 @@ impl QpackDecoder {
             }
             return self.decode_inline_miss::<true>(tail, full_wire, (sig, base, ric), scratch, max_field_section_size);
         }
+        self.decode_general_and_admit_dyn(tail, full_wire, (sig, base, ric), scratch, max_field_section_size)
+    }
+    #[cold]
+    #[inline(never)]
+    fn decode_general_and_admit_dyn(&mut self, body: &[u8], full_wire: Option<&[u8]>, (sig, base, ric): (u128, u64, u64), scratch: &mut QpackScratch, max_size: usize) -> Result<u64, H3Error> {
         scratch.clear();
-        let (res, final_sz) = self.decode_general(tail, (base, RicTracker::new(ric), 0), scratch, max_field_section_size)?;
+        let (res, final_sz) = self.decode_general(body, (base, RicTracker::new(ric), 0), scratch, max_size)?;
         if let Some(fw) = full_wire
             && !scratch.is_empty()
             && !scratch.has_any_never_indexed()

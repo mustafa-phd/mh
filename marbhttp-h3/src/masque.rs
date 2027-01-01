@@ -20,7 +20,7 @@ use crate::{
 use alloc::{string::String, vec::Vec};
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use marbhttp_header_secure::{
-    binary_http::as_dyn_sink,
+    binary_http::{as_dyn_sink, IntSet},
     sfv::{self, BareItem},
     ByteSink,
 };
@@ -455,7 +455,17 @@ impl ConnectIpSession {
         match capsule {
             IpCapsule::AddressAssign(iter) => {
                 let next = collect_bounded(*iter, self.max_entries)?;
-                self.pending_requests.retain(|r| !next.iter().any(|e| e.request_id == r.request_id));
+                if !self.pending_requests.is_empty() && !next.is_empty() {
+                    if next.len() <= 8 || self.pending_requests.len() <= 8 {
+                        self.pending_requests.retain(|r| !next.iter().any(|e| e.request_id == r.request_id));
+                    } else {
+                        let mut assigned_ids = IntSet::with_seed(crate::default_hash_seed());
+                        for e in &next {
+                            assigned_ids.insert(e.request_id);
+                        }
+                        self.pending_requests.retain(|r| !assigned_ids.contains(r.request_id));
+                    }
+                }
                 self.assigned_addresses = next;
             }
             IpCapsule::AddressRequest(iter) => self.pending_requests = collect_bounded(*iter, self.max_entries)?,
@@ -487,6 +497,32 @@ impl ConnectIpSession {
     #[inline]
     pub fn apply_raw_capsule(&mut self, capsule_type: u64, value: &[u8]) -> Result<(), H3Error> {
         self.apply_capsule(&decode_ip_capsule_raw(capsule_type, value)?)
+    }
+}
+pub(crate) enum MasqueWireBuf {
+    Stack([u8; 192], usize),
+    Heap(Vec<u8>),
+}
+impl MasqueWireBuf {
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Stack(b, n) => &b[..*n],
+            Self::Heap(v) => v,
+        }
+    }
+}
+pub(crate) fn encode_masque_wire(mut encode: impl FnMut(&mut dyn marbhttp_header_secure::ByteSink) -> Result<usize, H3Error>) -> Result<MasqueWireBuf, H3Error> {
+    let mut stack = [0u8; 192];
+    let mut sink = marbhttp_header_secure::SliceSink::new(&mut stack);
+    match encode(&mut sink) {
+        Ok(n) => Ok(MasqueWireBuf::Stack(stack, n)),
+        Err(H3Error::BufferTooSmall) => {
+            let mut wire = Vec::with_capacity(512);
+            encode(&mut wire)?;
+            Ok(MasqueWireBuf::Heap(wire))
+        }
+        Err(e) => Err(e),
     }
 }
 connect_ip_fwd! {
