@@ -259,7 +259,34 @@ if ! grep -q '"qpack_req_secure_raw"' "${SCRIPT_DIR}/../src/bin/h3bench.rs" || \
    ! grep -q '"e2e_h3_conn_varied"' "${SCRIPT_DIR}/../src/bin/h3bench.rs"; then
     fail "h3bench.rs must export qpack_req_secure_raw, marb-h3-qpack-req-secure, marb-h3-frame-data-large, and all 5 varied H3 payloads"
 fi
-if ! grep -q 'qpack_varied_encode_dyn.*Some(&mut enc_dyn_stream)' "${SCRIPT_DIR}/../src/bin/h3bench.rs"; then
+if ! python3 -B - "${SCRIPT_DIR}/../src/bin/h3bench.rs" <<'PY'
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    src = fh.read()
+
+marker = 'r.run("qpack_varied_encode_dyn"'
+pos = src.find(marker)
+if pos < 0:
+    sys.exit(1)
+paren_start = src.find("(", pos)
+if paren_start < 0:
+    sys.exit(1)
+depth = 0
+end = paren_start
+for idx in range(paren_start, len(src)):
+    ch = src[idx]
+    if ch == "(":
+        depth += 1
+    elif ch == ")":
+        depth -= 1
+        if depth == 0:
+            end = idx + 1
+            break
+call_block = src[paren_start:end]
+sys.exit(0 if "Some(&mut enc_dyn_stream)" in call_block else 1)
+PY
+then
     fail "h3bench.rs must pass Some(&mut enc_dyn_stream) in qpack_varied_encode_dyn for dynamic QPACK parity"
 fi
 pass "h2bench.rs and h3bench.rs export required parity payloads"
