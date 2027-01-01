@@ -2828,6 +2828,17 @@ fn parse_chunk_size_fallback(rem: &[u8], eff_me: usize, st: bool) -> R<(u64, &[u
     }
     parse_chunk_size_slow_ext(rem, eff_me, st)
 }
+#[inline(always)]
+fn consume_chunk_crlf<const CHK: bool, E: From<BE>>(rem: &[u8], st: bool, total_len: u64, decoded: u64) -> Result<&[u8], E> {
+    if starts_with_crlf(rem) {
+        return Ok(&rem[2..]);
+    }
+    match consume_crlf_slow(rem, st) {
+        Ok(next) => Ok(next),
+        Err(true) => Err(incomplete_err::<CHK, E>(total_len, decoded)),
+        Err(false) => Err(E::from(BE::MissingChunkTerminator)),
+    }
+}
 #[inline(never)]
 fn decode_chunked_slow_core<'a>(
     chk: bool, buf: &'a [u8], mut rem: &'a [u8], (mb, me, mut rem_max, mut rem_ext_total, st, no_limit): (u64, usize, u64, usize, bool, bool), on_data: &mut dyn FnMut(&'a [u8]),
@@ -2875,15 +2886,7 @@ fn decode_chunked_slow_core<'a>(
         }
         let (data, after_data) = rem.split_at(sz as usize);
         on_data(data);
-        if starts_with_crlf(after_data) {
-            rem = &after_data[2..];
-        } else {
-            match consume_crlf_slow(after_data, st) {
-                Ok(next) => rem = next,
-                Err(true) => return Err(inc_err(buf.len() as u64, mb - rem_max)),
-                Err(false) => return Err(BE::MissingChunkTerminator),
-            }
-        }
+        rem = if chk { consume_chunk_crlf::<true, BE>(after_data, st, buf.len() as u64, mb - rem_max)? } else { consume_chunk_crlf::<false, BE>(after_data, st, buf.len() as u64, mb - rem_max)? };
     }
 }
 #[inline(always)]
@@ -3087,15 +3090,7 @@ fn decode_chunked_driver<'a, const CHK: bool, Out, E: From<BE>>(
                 if rem.first_chunk::<5>() == Some(b"\r\n0\r\n") {
                     return on_trl(buf, pos + 5, mb - rem_max);
                 }
-                if starts_with_crlf(rem) {
-                    rem = &rem[2..];
-                } else {
-                    match consume_crlf_slow(rem, st) {
-                        Ok(next) => rem = next,
-                        Err(true) => return Err(incomplete_err::<CHK, E>(buf.len() as u64, mb - rem_max)),
-                        Err(false) => return Err(E::from(BE::MissingChunkTerminator)),
-                    }
-                }
+                rem = consume_chunk_crlf::<CHK, E>(rem, st, buf.len() as u64, mb - rem_max)?;
             } else {
                 if !starts_with_crlf(&rem[end..]) {
                     break;
@@ -3336,15 +3331,19 @@ impl ChunkedPullCore {
         self.step_with_mode::<true, P, _>(buf, policy, &mut on_trailer as &mut dyn FnMut(Trailer<'a>))
     }
     #[inline(always)]
+    fn add_ext_budget(&mut self, ext: usize) {
+        if ext != 0 {
+            self.budget_bytes = self.budget_bytes.saturating_add(ext.min(u32::MAX as usize) as u32);
+        }
+    }
+    #[inline(always)]
     fn parse_streaming_size<'a>(&mut self, rem: &'a [u8], me: usize, max_ext_total: usize, st: bool) -> R<(u64, &'a [u8])> {
         if rem.is_empty() {
             return Err(BE::Incomplete);
         }
         let eff_me = me.min(max_ext_total.saturating_sub(self.budget_bytes as usize));
         let (sz, rest, ext) = if let Some((sz, hdr, _, ext)) = parse_chunk_hdr_fast(rem, eff_me) { (sz as u64, &rem[hdr..], ext) } else { parse_chunk_size_fallback(rem, eff_me, st)? };
-        if ext != 0 {
-            self.budget_bytes = self.budget_bytes.saturating_add(ext.min(u32::MAX as usize) as u32);
-        }
+        self.add_ext_budget(ext);
         Ok((sz, rest))
     }
     #[inline(always)]
@@ -3526,9 +3525,7 @@ impl ChunkedPullCore {
             if (ext != 0 || n_hex == 0) && overhead_exceeded(new_read, new_total) {
                 return None;
             }
-            if ext != 0 {
-                self.budget_bytes = self.budget_bytes.saturating_add(ext.min(u32::MAX as usize) as u32);
-            }
+            self.add_ext_budget(ext);
             (self.total, self.read, self.state) = (new_total, new_read, if hit { PS::Size } else { PS::DataCrlf });
             if n_hex != 0 && ext == 0 && new_total >= (new_read >> 2) {
                 if hit {
@@ -3545,9 +3542,7 @@ impl ChunkedPullCore {
         if (ext != 0 || n_hex == 0) && overhead_exceeded(new_read, new_total) {
             return None;
         }
-        if ext != 0 {
-            self.budget_bytes = self.budget_bytes.saturating_add(ext.min(u32::MAX as usize) as u32);
-        }
+        self.add_ext_budget(ext);
         (self.read, self.state) = (new_read, PS::Data);
         let full_total = total + sz_u64;
         let full_read = read + (base + hdr) as u64 + sz_u64 + 2;
@@ -3801,7 +3796,7 @@ impl ChunkedPullCore {
                 if ext != 0 {
                     rem_ext_total -= ext;
                     if !ONESHOT {
-                        self.budget_bytes = self.budget_bytes.saturating_add(ext.min(u32::MAX as usize) as u32);
+                        self.add_ext_budget(ext);
                     }
                 } else {
                     fast_u = UniformChunkMatcher::try_new::<CHK>(rem, n_hex, sz, base + read as u64, mb - rem_max);
