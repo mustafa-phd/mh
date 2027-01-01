@@ -631,13 +631,13 @@ pub mod sfv {
         }
     }
     #[inline(always)]
-    fn write_wrapped(pre: &[u8], body: &[u8], suf: u8, out: &mut dyn ByteSink) -> Result<(), SfvError> {
+    fn write_wrapped<S: ByteSink + ?Sized>(pre: &[u8], body: &[u8], suf: u8, out: &mut S) -> Result<(), SfvError> {
         out.try_extend_from_slice(pre)?;
         out.try_extend_from_slice(body)?;
         Ok(out.try_push(suf)?)
     }
-    #[inline(never)]
-    fn write_bare_item_impl<const TRUSTED: bool>(bare: BareItem<'_>, out: &mut dyn ByteSink) -> Result<(), SfvError> {
+    #[inline]
+    fn write_bare_item_impl<const TRUSTED: bool, S: ByteSink + ?Sized>(bare: BareItem<'_>, out: &mut S) -> Result<(), SfvError> {
         match bare {
             BareItem::Integer(n) => {
                 if !TRUSTED {
@@ -710,16 +710,16 @@ pub mod sfv {
         Ok(())
     }
     #[inline(always)]
-    pub(crate) fn write_bare_item(bare: BareItem<'_>, out: &mut dyn ByteSink) -> Result<(), SfvError> {
-        write_bare_item_impl::<false>(bare, out)
+    pub(crate) fn write_bare_item<S: ByteSink + ?Sized>(bare: BareItem<'_>, out: &mut S) -> Result<(), SfvError> {
+        write_bare_item_impl::<false, S>(bare, out)
     }
     #[inline]
-    fn write_param_kv<const TRUSTED: bool>(k: &[u8], v: BareItem<'_>, out: &mut dyn ByteSink) -> Result<(), SfvError> {
+    fn write_param_kv<const TRUSTED: bool, S: ByteSink + ?Sized>(k: &[u8], v: BareItem<'_>, out: &mut S) -> Result<(), SfvError> {
         out.try_push(b';')?;
         out.try_extend_from_slice(k)?;
         if v != BareItem::Boolean(true) {
             out.try_push(b'=')?;
-            write_bare_item_impl::<TRUSTED>(v, out)?;
+            write_bare_item_impl::<TRUSTED, S>(v, out)?;
         }
         Ok(())
     }
@@ -880,12 +880,12 @@ pub mod sfv {
         try_dedup_small(&[e0, e1], iter, default_v, emit)
     }
     #[inline]
-    fn write_params(params: &[ParamEntry<'_>], out: &mut dyn ByteSink) -> Result<(), SfvError> {
+    fn write_params<S: ByteSink + ?Sized>(params: &[ParamEntry<'_>], out: &mut S) -> Result<(), SfvError> {
         match params {
             [] => Ok(()),
             [p0] => {
                 ensure!(is_valid_key(p0.0), SfvError::InvalidKey);
-                write_param_kv::<false>(p0.0, p0.1, out)
+                write_param_kv::<false, S>(p0.0, p0.1, out)
             }
             _ => try_dedup_small(
                 &[],
@@ -894,19 +894,19 @@ pub mod sfv {
                     Ok((k, i))
                 }),
                 0usize,
-                |_, k, i| write_param_kv::<false>(k, params[i].1, out),
+                |_, k, i| write_param_kv::<false, S>(k, params[i].1, out),
             ),
         }
     }
     #[inline]
-    fn write_parsed_params(params: &Params<'_>, out: &mut dyn ByteSink) -> Result<(), SfvError> {
+    pub(crate) fn write_parsed_params<S: ByteSink + ?Sized>(params: &Params<'_>, out: &mut S) -> Result<(), SfvError> {
         if params.is_empty() {
             return Ok(());
         }
-        write_dedup_iter(params.iter().map(|(k, v)| Ok((k, as_parsed_bare(v)))), BareItem::Boolean(true), |_, k, v| write_param_kv::<true>(k, v, out))
+        write_dedup_iter(params.iter().map(|(k, v)| Ok((k, as_parsed_bare(v)))), BareItem::Boolean(true), |_, k, v| write_param_kv::<true, S>(k, v, out))
     }
     #[inline]
-    fn write_inner_list_entries(items: &[ItemEntry<'_>], params: &[ParamEntry<'_>], out: &mut dyn ByteSink) -> Result<(), SfvError> {
+    fn write_inner_list_entries<S: ByteSink + ?Sized>(items: &[ItemEntry<'_>], params: &[ParamEntry<'_>], out: &mut S) -> Result<(), SfvError> {
         out.try_push(b'(')?;
         for (idx, &(bare, iparams)) in items.iter().enumerate() {
             if idx > 0 {
@@ -924,7 +924,7 @@ pub mod sfv {
         Ok(())
     }
     #[inline]
-    fn write_member_entry(m: MemberEntry<'_>, out: &mut dyn ByteSink) -> Result<(), SfvError> {
+    fn write_member_entry<S: ByteSink + ?Sized>(m: MemberEntry<'_>, out: &mut S) -> Result<(), SfvError> {
         match m {
             MemberEntry::Item(bare, params) => {
                 write_bare_item(bare, out)?;
@@ -1028,7 +1028,7 @@ pub mod sfv {
                     if idx > 0 {
                         s.try_push(b' ')?;
                     }
-                    write_bare_item_impl::<true>(as_parsed_bare(it.bare), s)?;
+                    write_bare_item_impl::<true, _>(as_parsed_bare(it.bare), s)?;
                     if !it.params.is_empty() {
                         write_parsed_params(&it.params, s)?;
                     }
@@ -1135,7 +1135,7 @@ pub mod sfv {
         list.iter().all(|item| matches!(item.bare, BareItem::String(_)))
     }
     #[inline]
-    pub(crate) fn write_parsed_item(item: &Item<'_>, out: &mut dyn ByteSink) -> Result<(), SfvError> {
+    pub(crate) fn write_parsed_item<S: ByteSink + ?Sized>(item: &Item<'_>, out: &mut S) -> Result<(), SfvError> {
         write_bare_item(as_parsed_bare(item.bare), out)?;
         if !item.params.is_empty() {
             write_parsed_params(&item.params, out)?;
@@ -1318,7 +1318,7 @@ pub mod sfv {
         })
     }
     #[inline]
-    fn write_dict_kv(idx: usize, k: &[u8], m: MemberEntry<'_>, s: &mut dyn ByteSink) -> Result<(), SfvError> {
+    fn write_dict_kv<S: ByteSink + ?Sized>(idx: usize, k: &[u8], m: MemberEntry<'_>, s: &mut S) -> Result<(), SfvError> {
         if idx > 0 {
             s.try_extend_from_slice(b", ")?;
         }

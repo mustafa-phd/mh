@@ -27,8 +27,9 @@ use crate::SinkOverflow;
 #[cfg(feature = "alloc")]
 use crate::{
     as_dyn_sink, base64,
-    priority::sfv::{self, BareItem, ParamEntry, SfvError},
-    write_atomic, Aligned64, ByteSink,
+    priority::sfv::{self, BareItem, SfvError},
+    sink::stage_atomic,
+    ByteSink, CF_SFV_B64, CF_SFV_KEY, CF_SFV_TOKEN, CHAR_FLAGS,
 };
 
 /// Lowercase HTTP header name for RFC 9209 `Proxy-Status`.
@@ -79,6 +80,13 @@ const fn map_sfv_err(err: SfvError) -> ProxyStatusError {
     }
 }
 
+#[inline(always)]
+const fn proxy_error_hash(b: &[u8]) -> usize {
+    let n = b.len();
+    let v = (b[0] as u32) | ((b[n - 5] as u32) << 8) | ((b[n - 8] as u32) << 16) | ((n as u32) << 24);
+    (v.wrapping_mul(0xd22f_02f3) >> 26) as usize
+}
+
 macro_rules! define_proxy_errors {
     ($($var:ident => ($tok:literal, $code:literal);)*) => {
         /// RFC 9209 §2.3 standard `Proxy-Status` `error` parameter tokens and recommended HTTP status mappings.
@@ -88,18 +96,15 @@ macro_rules! define_proxy_errors {
             $(#[doc = concat!("RFC 9209 §2.3 `", $tok, "` (recommended HTTP `", stringify!($code), "`).")] $var,)*
         }
         const PROXY_ERROR_TABLE: &[(&str, u16)] = &[$(($tok, $code),)*];
-        impl ProxyErrorType {
-            #[inline(always)]
-            fn from_token_str(token: &str) -> Option<Self> {
-                if !(9..=34).contains(&token.len()) {
-                    return None;
-                }
-                match token {
-                    $($tok => Some(Self::$var),)*
-                    _ => None,
-                }
-            }
-        }
+        const PROXY_ERROR_HASH_TABLE: [Option<ProxyErrorType>; 64] = {
+            let mut t = [None; 64];
+            $(
+                let h = proxy_error_hash($tok.as_bytes());
+                assert!(t[h].is_none(), "ProxyErrorType hash collision");
+                t[h] = Some(ProxyErrorType::$var);
+            )*
+            t
+        };
     };
 }
 
@@ -138,7 +143,8 @@ impl ProxyErrorType {
         if !(9..=34).contains(&token.len()) {
             return None;
         }
-        core::str::from_utf8(token).ok().and_then(Self::from_token_str)
+        let cand = PROXY_ERROR_HASH_TABLE[proxy_error_hash(token)]?;
+        (cand.as_bytes() == token).then_some(cand)
     }
     /// Returns the RFC 9209 §2.3 recommended HTTP status code (`400`, `403`, `500`, `502`, `503`, or `504`) in O(1).
     #[inline]
@@ -207,50 +213,47 @@ pub struct ProxyStatusEntry<'a> {
 }
 
 #[cfg(feature = "alloc")]
-const PS_TOK_START: u8 = 1 << 0;
-#[cfg(feature = "alloc")]
-const PS_TOK: u8 = 1 << 1;
-#[cfg(feature = "alloc")]
-const PS_KEY_START: u8 = 1 << 2;
-#[cfg(feature = "alloc")]
-const PS_KEY: u8 = 1 << 3;
-#[cfg(feature = "alloc")]
-const PS_QSTR: u8 = 1 << 4;
-#[cfg(feature = "alloc")]
-const PS_B64: u8 = 1 << 5;
-
-#[cfg(feature = "alloc")]
-const fn mask_if(cond: bool, bit: u8) -> u8 {
-    if cond {
-        bit
-    } else {
-        0
-    }
+#[inline(always)]
+const fn is_ps_tok_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'*'
 }
 
 #[cfg(feature = "alloc")]
-static PS_LUT: Aligned64<[u8; 256]> = Aligned64({
-    let mut t = [0u8; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        let b = i as u8;
-        t[i] = mask_if(b.is_ascii_alphabetic() || b == b'*', PS_TOK_START)
-            | mask_if(b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~' | b':' | b'/'), PS_TOK)
-            | mask_if(b.is_ascii_lowercase() || b == b'*', PS_KEY_START)
-            | mask_if(b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.' | b'*'), PS_KEY)
-            | mask_if(matches!(b, 0x20..=0x7e) && b != b'"' && b != b'\\', PS_QSTR)
-            | mask_if(b.is_ascii_alphanumeric() || b == b'+' || b == b'/', PS_B64);
-        i += 1;
-    }
-    t
-});
+#[inline(always)]
+fn is_ps_tok(b: u8) -> bool {
+    (CHAR_FLAGS[b as usize] & CF_SFV_TOKEN) != 0
+}
+
+#[cfg(feature = "alloc")]
+#[inline(always)]
+const fn is_ps_key_start(b: u8) -> bool {
+    b.is_ascii_lowercase() || b == b'*'
+}
+
+#[cfg(feature = "alloc")]
+#[inline(always)]
+fn is_ps_key(b: u8) -> bool {
+    (CHAR_FLAGS[b as usize] & CF_SFV_KEY) != 0
+}
+
+#[cfg(feature = "alloc")]
+#[inline(always)]
+const fn is_ps_qstr(b: u8) -> bool {
+    matches!(b, 0x20..=0x7e) && b != b'"' && b != b'\\'
+}
+
+#[cfg(feature = "alloc")]
+#[inline(always)]
+fn is_ps_b64(b: u8) -> bool {
+    (CHAR_FLAGS[b as usize] & CF_SFV_B64) != 0
+}
 
 #[cfg(feature = "alloc")]
 fn is_sfv_token_str(s: &str) -> bool {
     let Some((&first, rest)) = s.as_bytes().split_first() else {
         return false;
     };
-    (PS_LUT.0[first as usize] & PS_TOK_START) != 0 && rest.iter().all(|&c| (PS_LUT.0[c as usize] & PS_TOK) != 0)
+    is_ps_tok_start(first) && rest.iter().all(|&c| is_ps_tok(c))
 }
 
 #[cfg(feature = "alloc")]
@@ -331,53 +334,48 @@ impl<'a> ProxyStatusEntry<'a> {
 }
 
 #[cfg(feature = "alloc")]
-fn encode_proxy_status_entry_into(entry: &ProxyStatusEntry<'_>, sink: &mut dyn ByteSink) -> Result<(), ProxyStatusError> {
+fn encode_proxy_status_entry_into<S: ByteSink + ?Sized>(entry: &ProxyStatusEntry<'_>, sink: &mut S) -> Result<(), ProxyStatusError> {
     let bare = match &entry.proxy {
         ProxyId::Token(s) => BareItem::Token(s.as_bytes()),
         ProxyId::String(s) => BareItem::String(s.as_bytes()),
     };
-    let mut stack_b64 = [0u8; 64];
-    let mut heap_b64 = Vec::new();
-    let mut params: [ParamEntry<'_>; 6] = [(b"", BareItem::Boolean(false)); 6];
-    let mut n_params = 0usize;
-    let mut push = |k: &'static [u8], v| {
-        params[n_params] = (k, v);
-        n_params += 1;
-    };
+    sfv::write_bare_item(bare, sink).map_err(map_sfv_err)?;
     if let Some(err) = entry.error {
-        push(b"error", BareItem::Token(err.as_bytes()));
+        sink.try_extend_from_slice(b";error=")?;
+        sink.try_extend_from_slice(err.as_bytes())?;
     }
     if let Some(ref next_hop) = entry.next_hop {
-        push(b"next-hop", BareItem::String(next_hop.as_bytes()));
+        sink.try_extend_from_slice(b";next-hop=")?;
+        sfv::write_bare_item(BareItem::String(next_hop.as_bytes()), sink).map_err(map_sfv_err)?;
     }
     if let Some(ref next_proto) = entry.next_protocol {
+        sink.try_extend_from_slice(b";next-protocol=:")?;
         let raw = next_proto.as_ref();
-        let b64_slice: &[u8] = if raw.is_empty() {
-            b""
-        } else if raw.len() <= 48 {
-            let written = base64::encode_standard(raw, &mut stack_b64);
-            &stack_b64[..written]
-        } else {
-            let b64_len = raw.len().div_ceil(3).checked_mul(4).ok_or(ProxyStatusError::InvalidHeaderValue)?;
-            heap_b64.resize(b64_len, 0);
-            let written = base64::encode_standard(raw, &mut heap_b64);
-            &heap_b64[..written]
-        };
-        push(b"next-protocol", BareItem::ByteSequence(b64_slice));
+        if !raw.is_empty() {
+            let mut stack_b64 = [0u8; 64];
+            for chunk in raw.chunks(48) {
+                let written = base64::encode_standard(chunk, &mut stack_b64);
+                sink.try_extend_from_slice(&stack_b64[..written])?;
+            }
+        }
+        sink.try_push(b':')?;
     }
     if let Some(status) = entry.received_status {
         if !(100..=999).contains(&status) {
             return Err(ProxyStatusError::InvalidHeaderValue);
         }
-        push(b"received-status", BareItem::Integer(status as i64));
+        sink.try_extend_from_slice(b";received-status=")?;
+        let d = [b'0' + (status / 100) as u8, b'0' + ((status / 10) % 10) as u8, b'0' + (status % 10) as u8];
+        sink.try_extend_from_slice(&d)?;
     }
     if let Some(ref details) = entry.details {
-        push(b"details", BareItem::String(details.as_bytes()));
+        sink.try_extend_from_slice(b";details=")?;
+        sfv::write_bare_item(BareItem::String(details.as_bytes()), sink).map_err(map_sfv_err)?;
     }
     if let Some(ref rcode) = entry.rcode {
-        push(b"rcode", BareItem::String(rcode.as_bytes()));
+        sink.try_extend_from_slice(b";rcode=")?;
+        sfv::write_bare_item(BareItem::String(rcode.as_bytes()), sink).map_err(map_sfv_err)?;
     }
-    sfv::encode_item(bare, &params[..n_params], sink).map_err(map_sfv_err)?;
     Ok(())
 }
 
@@ -387,7 +385,7 @@ fn encode_proxy_status_dyn(entries: &[ProxyStatusEntry<'_>], out: &mut dyn ByteS
     if entries.is_empty() {
         return Err(ProxyStatusError::InvalidHeaderValue);
     }
-    write_atomic(out, |sink| {
+    stage_atomic::<256, ProxyStatusError>(out, entries.len().saturating_mul(64), |sink| {
         for (idx, entry) in entries.iter().enumerate() {
             if idx > 0 {
                 sink.try_extend_from_slice(b", ")?;
@@ -418,12 +416,12 @@ fn ps_parse_token<'a, const CHECK_LEN: bool>(s: &'a str, b: &[u8], i: &mut usize
     let start = *i;
     let rest = &b[start..];
     let (&first, tail) = rest.split_first().ok_or(ProxyStatusError::InvalidHeaderValue)?;
-    if (PS_LUT.0[first as usize] & PS_TOK_START) == 0 {
+    if !is_ps_tok_start(first) {
         return Err(ProxyStatusError::InvalidHeaderValue);
     }
     let mut n = 1usize;
     for &c in tail {
-        if (PS_LUT.0[c as usize] & PS_TOK) == 0 {
+        if !is_ps_tok(c) {
             break;
         }
         n += 1;
@@ -443,7 +441,7 @@ fn ps_parse_string_escaped<'a>(b: &[u8], i: &mut usize, start: usize, first_esc:
     let mut j = first_esc;
     while j < b.len() {
         let c = b[j];
-        if (PS_LUT.0[c as usize] & PS_QSTR) != 0 {
+        if is_ps_qstr(c) {
             j += 1;
         } else if c == b'"' {
             if check_len && j - start > MAX_PROXY_STATUS_PARAM_LEN {
@@ -490,7 +488,7 @@ fn ps_scan_qstr_fast(rest: &[u8]) -> usize {
         j += 8;
     }
     for &c in &rest[j..] {
-        if (PS_LUT.0[c as usize] & PS_QSTR) == 0 {
+        if !is_ps_qstr(c) {
             break;
         }
         j += 1;
@@ -530,7 +528,7 @@ fn ps_parse_string<'a, const CHECK_LEN: bool>(s: &'a str, b: &[u8], i: &mut usiz
 fn ps_parse_tok_or_str<'a, const CHECK_LEN: bool>(s: &'a str, b: &[u8], i: &mut usize) -> Result<(bool, Cow<'a, str>), ProxyStatusError> {
     match b.get(*i) {
         Some(b'"') => Ok((false, ps_parse_string::<CHECK_LEN>(s, b, i)?)),
-        Some(&c) if (PS_LUT.0[c as usize] & PS_TOK_START) != 0 => Ok((true, Cow::Borrowed(ps_parse_token::<CHECK_LEN>(s, b, i)?))),
+        Some(&c) if is_ps_tok_start(c) => Ok((true, Cow::Borrowed(ps_parse_token::<CHECK_LEN>(s, b, i)?))),
         _ => Err(ProxyStatusError::InvalidHeaderValue),
     }
 }
@@ -555,7 +553,7 @@ fn ps_parse_status_int(b: &[u8], i: &mut usize) -> Result<u16, ProxyStatusError>
 fn ps_parse_next_proto_b64<'a>(b: &[u8], i: &mut usize, check_len: bool) -> Result<Cow<'a, [u8]>, ProxyStatusError> {
     *i += 1;
     let bstart = *i;
-    while *i < b.len() && (PS_LUT.0[b[*i] as usize] & PS_B64) != 0 {
+    while *i < b.len() && is_ps_b64(b[*i]) {
         *i += 1;
     }
     let mut pad = 0usize;
@@ -632,12 +630,12 @@ fn ps_skip_unknown_bare(b: &[u8], i: &mut usize) -> Result<(), ProxyStatusError>
 #[cold]
 #[inline(never)]
 fn ps_skip_unknown_param(b: &[u8], i: &mut usize, k0: u8) -> Result<(), ProxyStatusError> {
-    if (PS_LUT.0[k0 as usize] & PS_KEY_START) == 0 {
+    if !is_ps_key_start(k0) {
         return Err(ProxyStatusError::InvalidHeaderValue);
     }
     let start = *i;
     let mut j = start + 1;
-    while j < b.len() && (PS_LUT.0[b[j] as usize] & PS_KEY) != 0 {
+    while j < b.len() && is_ps_key(b[j]) {
         j += 1;
     }
     let key = &b[start..j];
@@ -693,7 +691,7 @@ fn parse_proxy_status_inner<const CHECK_LEN: bool>(s: &str) -> Result<Vec<ProxyS
             match (k0, krest.get(1).copied()) {
                 (b'e', Some(b'r')) if krest.starts_with(b"error=") => {
                     i += 6;
-                    entry.error = ProxyErrorType::from_token_str(ps_parse_token::<CHECK_LEN>(s, b, &mut i)?);
+                    entry.error = ProxyErrorType::from_token(ps_parse_token::<CHECK_LEN>(s, b, &mut i)?.as_bytes());
                 }
                 (b'r', Some(b'c')) if krest.starts_with(b"rcode=") => {
                     i += 6;
@@ -711,7 +709,7 @@ fn parse_proxy_status_inner<const CHECK_LEN: bool>(s: &str) -> Result<Vec<ProxyS
                     i += 14;
                     match b.get(i) {
                         Some(b':') => entry.next_protocol = Some(ps_parse_next_proto_b64(b, &mut i, CHECK_LEN)?),
-                        Some(&c) if (PS_LUT.0[c as usize] & PS_TOK_START) != 0 => entry.next_protocol = Some(Cow::Borrowed(ps_parse_token::<CHECK_LEN>(s, b, &mut i)?.as_bytes())),
+                        Some(&c) if is_ps_tok_start(c) => entry.next_protocol = Some(Cow::Borrowed(ps_parse_token::<CHECK_LEN>(s, b, &mut i)?.as_bytes())),
                         _ => return Err(ProxyStatusError::InvalidHeaderValue),
                     }
                 }

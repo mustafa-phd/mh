@@ -1046,13 +1046,10 @@ impl<S: Lru4ArenaSlot, A: Copy, const SETS: usize, const SLOTS: usize> Lru4Secti
     /// Returns `true` if any of the 4 ways in `set` holds `tag` using a single 64-bit SWAR word probe.
     #[inline(always)]
     pub fn has_tag_in_set(&self, set: usize, tag: u16) -> bool {
-        const LO15: u64 = 0x7fff_7fff_7fff_7fff;
-        const HI16: u64 = 0x8000_8000_8000_8000;
         let base = (set & (SETS - 1)) * 4;
         let wt = &self.tags[base..base + 4];
         let w = (wt[0] as u64) | ((wt[1] as u64) << 16) | ((wt[2] as u64) << 32) | ((wt[3] as u64) << 48);
-        let d = w ^ (tag as u64).wrapping_mul(0x0001_0001_0001_0001);
-        (!((d & LO15).wrapping_add(LO15) | d) & HI16) != 0
+        swar_match_u16x4(w, tag) != 0
     }
     /// Returns the flat slot index for `(set, ord)`.
     #[inline(always)]
@@ -1744,7 +1741,7 @@ impl ValWireTable {
                     let way = (m.trailing_zeros() >> 4) as usize;
                     m &= m - 1;
                     let s = &mut tbl.slots[set_idx * VAL_WIRE_WAYS + way];
-                    if eq_bytes_eqlen(&s.val[..vl], value) {
+                    if eq_bounded::<1, VAL_WIRE_MAX>(&s.val[..vl], value) {
                         if (s.flags & 2) == 0 {
                             s.flags |= 2;
                         }
@@ -2015,14 +2012,9 @@ pub fn for_each_header_map_entry<'a>(prefix: &[(&'a [u8], &'a [u8])], headers: &
     }
 }
 
-/// Zero-allocation stack-packed `HeaderMap` outbound bridge for up to [`ENC_SEC_HDR_MAX`] headers.
-///
-/// Exploits `HeaderMap::_all_custom_names_lowercase()` so pre-lowercased H1/H2/H3 maps incur zero
-/// byte copies or lowercasing passes. Returns `None` if total headers exceed [`ENC_SEC_HDR_MAX`] or
-/// lowercase scratch exceeds 256 bytes.
-#[doc(hidden)]
-#[inline]
-pub fn with_header_map_stack<R>(prefix: &[(&[u8], &[u8])], headers: &HeaderMap, (skip_host, skip_protocol): (bool, bool), on_packed: impl FnOnce(&[(&[u8], &[u8])], u32) -> R) -> Option<R> {
+#[cold]
+#[inline(never)]
+fn with_header_map_stack_slow<R>(prefix: &[(&[u8], &[u8])], headers: &HeaderMap, (skip_host, skip_protocol): (bool, bool), on_packed: impl FnOnce(&[(&[u8], &[u8])], u32) -> R) -> Option<R> {
     if prefix.len() > ENC_SEC_HDR_MAX {
         return None;
     }
@@ -2065,4 +2057,31 @@ pub fn with_header_map_stack<R>(prefix: &[(&[u8], &[u8])], headers: &HeaderMap, 
         }
     }
     Some(on_packed(&stack_pairs[..n], sens_mask))
+}
+
+/// Zero-allocation stack-packed `HeaderMap` outbound bridge for up to [`ENC_SEC_HDR_MAX`] headers.
+///
+/// Exploits `HeaderMap::_all_custom_names_lowercase()` so pre-lowercased H1/H2/H3 maps incur zero
+/// byte copies or lowercasing passes. Returns `None` if total headers exceed [`ENC_SEC_HDR_MAX`] or
+/// lowercase scratch exceeds 256 bytes.
+#[doc(hidden)]
+#[inline]
+pub fn with_header_map_stack<R>(prefix: &[(&[u8], &[u8])], headers: &HeaderMap, (skip_host, skip_protocol): (bool, bool), on_packed: impl FnOnce(&[(&[u8], &[u8])], u32) -> R) -> Option<R> {
+    if headers._all_custom_names_lowercase() && prefix.len().saturating_add(headers.len()) <= 16 {
+        let mut stack_pairs = [(&[][..], &[][..]); 16];
+        let (mut n, mut sens_mask) = (prefix.len(), 0u32);
+        stack_pairs[..n].copy_from_slice(prefix);
+        for (name, value, known, sensitive) in headers._iter_outbound() {
+            if should_skip_head_entry(skip_host, skip_protocol, name, known) {
+                continue;
+            }
+            stack_pairs[n] = (name, value);
+            if sensitive {
+                sens_mask |= 1u32 << n;
+            }
+            n += 1;
+        }
+        return Some(on_packed(&stack_pairs[..n], sens_mask));
+    }
+    with_header_map_stack_slow(prefix, headers, (skip_host, skip_protocol), on_packed)
 }

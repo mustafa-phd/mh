@@ -159,9 +159,10 @@ impl<'a> UseAsDictionary<'a> {
             match (key.len(), first) {
                 (2, b'i') if key == b"id" => {
                     let v = member.as_bare().and_then(BareItem::as_string).ok_or(bad)?;
-                    ensure!(sfv::unescaped_string_len(v)? <= MAX_DICTIONARY_ID_LEN, CompressionDictError::IdTooLong);
+                    let unesc_len = sfv::unescaped_string_len(v)?;
+                    ensure!(unesc_len <= MAX_DICTIONARY_ID_LEN, CompressionDictError::IdTooLong);
                     id = Some(v);
-                    if crate::_swar::find_byte_swar(v, b'\\').is_some() {
+                    if unesc_len < v.len() {
                         raw_wire_fields |= Self::RAW_ID;
                     } else {
                         raw_wire_fields &= !Self::RAW_ID;
@@ -170,9 +171,10 @@ impl<'a> UseAsDictionary<'a> {
                 (4, b't') if key == b"type" => dict_type = Some(member.as_bare().and_then(BareItem::as_token).ok_or(bad)?),
                 (5, b'm') if key == b"match" => {
                     let v = member.as_bare().and_then(BareItem::as_string).ok_or(bad)?;
-                    ensure!(sfv::unescaped_string_len(v)? > 0, bad);
+                    let unesc_len = sfv::unescaped_string_len(v)?;
+                    ensure!(unesc_len > 0, bad);
                     match_pattern = Some(v);
-                    if crate::_swar::find_byte_swar(v, b'\\').is_some() {
+                    if unesc_len < v.len() {
                         raw_wire_fields |= Self::RAW_MATCH;
                     } else {
                         raw_wire_fields &= !Self::RAW_MATCH;
@@ -315,9 +317,9 @@ impl<'a> DictionaryId<'a> {
         let s = trim_ows(input);
         ensure!(!s.is_empty(), CompressionDictError::Empty);
         let id = sfv::parse_item(s)?.bare.as_string().ok_or(CompressionDictError::InvalidValue)?;
-        ensure!(sfv::unescaped_string_len(id)? <= MAX_DICTIONARY_ID_LEN, CompressionDictError::IdTooLong);
-        let raw_wire = crate::_swar::find_byte_swar(id, b'\\').is_some();
-        Ok(Self { id, raw_wire })
+        let unesc_len = sfv::unescaped_string_len(id)?;
+        ensure!(unesc_len <= MAX_DICTIONARY_ID_LEN, CompressionDictError::IdTooLong);
+        Ok(Self { id, raw_wire: unesc_len < id.len() })
     }
 
     /// Transactionally encodes this [`DictionaryId`] as an RFC 9651 String into `out`.
@@ -429,29 +431,75 @@ impl DictionaryMatchPolicy {
         wildcard_match_linear(pattern, target)
     }
 
-    /// Evaluates whether `dict` (served from `dict_uri`) matches `request_uri` and `request_dest`.
-    ///
-    /// Resolves relative `match` URL patterns against `dict_uri`, normalizes authority-only and full
-    /// URIs per RFC 9842 §2.1.1 / RFC 3986, enforces same-origin and custom-regex-group rejection,
-    /// handles optional URLPattern query matching, and executes wildcard matching in strictly linear
-    /// O(N + M) time using a zero-allocation stack fast path (`<= 2048` bytes) with `alloc` fallback
-    /// for longer inputs.
-    pub fn matches_request(&self, dict: &UseAsDictionary<'_>, dict_uri: &[u8], request_uri: &[u8], request_dest: Option<&[u8]>) -> bool {
-        if !self.is_supported_type(dict) || !self.matches_dest(dict, request_dest) {
-            return false;
-        }
-        if self.require_same_origin && crate::redirect::same_origin(dict_uri, request_uri) != Ok(true) {
-            return false;
-        }
+    #[cold]
+    #[inline(never)]
+    fn matches_request_unescaped(&self, raw_match: &[u8], dict_uri: &[u8], request_uri: &[u8]) -> bool {
         let mut unesc_buf = StackOrVec::<DEFAULT_MAX_PATTERN_LEN>::new();
-        let raw_pat: &[u8] = if (dict.raw_wire_fields & UseAsDictionary::RAW_MATCH) != 0 {
-            if sfv::unescape_string(dict.match_pattern, &mut unesc_buf).is_err() {
-                return false;
+        if sfv::unescape_string(raw_match, &mut unesc_buf).is_err() {
+            return false;
+        }
+        self.matches_request_pattern(unesc_buf.as_slice(), dict_uri, request_uri)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn matches_request_resolve_dot_path(&self, raw_path: &[u8], pat_query: Option<&[u8]>, req_path: &[u8], req_query: Option<&[u8]>) -> bool {
+        let mut resolved_buf = StackOrVec::<DEFAULT_MAX_PATTERN_LEN>::new();
+        if !resolve_dot_segments_buf(raw_path, &mut resolved_buf) {
+            return false;
+        }
+        wildcard_match_linear(resolved_buf.as_slice(), req_path) && pat_query.is_none_or(|pq| wildcard_match_linear(pq, req_query.unwrap_or(b"")))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn matches_request_resolve_relative(&self, pat_path_raw: &[u8], pat_query: Option<&[u8]>, dict_uri: &[u8], req_path: &[u8], req_query: Option<&[u8]>) -> bool {
+        let mut resolved_buf = StackOrVec::<DEFAULT_MAX_PATTERN_LEN>::new();
+        let dict_path = extract_path_and_query_parts(strip_fragment(dict_uri)).0;
+        let dir_end = dict_path.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
+        let dir = if dir_end > 0 { &dict_path[..dir_end] } else { b"/".as_slice() };
+        if !resolve_relative_path_buf(dir, pat_path_raw, &mut resolved_buf) {
+            return false;
+        }
+        let pat_path = resolved_buf.as_slice();
+        if pat_path.len() > self.max_pattern_len {
+            return false;
+        }
+        wildcard_match_linear(pat_path, req_path) && pat_query.is_none_or(|pq| wildcard_match_linear(pq, req_query.unwrap_or(b"")))
+    }
+
+    #[inline]
+    fn matches_request_paths(&self, pat_path_raw: &[u8], pat_query: Option<&[u8]>, dict_uri: &[u8], req_path: &[u8], req_query: Option<&[u8]>) -> bool {
+        let pat_path: &[u8] = if pat_path_raw.is_empty() && pat_query.is_some() {
+            // Query-only pattern like "?v=*" inherits the dictionary's path.
+            let dict_path = extract_path_and_query_parts(strip_fragment(dict_uri)).0;
+            if has_dot_segment(dict_path) {
+                return self.matches_request_resolve_dot_path(dict_path, pat_query, req_path, req_query);
             }
-            unesc_buf.as_slice()
+            dict_path
+        } else if pat_path_raw.starts_with(b"/") {
+            if has_dot_segment(pat_path_raw) {
+                return self.matches_request_resolve_dot_path(pat_path_raw, pat_query, req_path, req_query);
+            }
+            pat_path_raw
         } else {
-            dict.match_pattern
+            return self.matches_request_resolve_relative(pat_path_raw, pat_query, dict_uri, req_path, req_query);
         };
+        wildcard_match_linear(pat_path, req_path) && pat_query.is_none_or(|pq| wildcard_match_linear(pq, req_query.unwrap_or(b"")))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn matches_request_req_dots(&self, pat_path_raw: &[u8], pat_query: Option<&[u8]>, dict_uri: &[u8], req_path_raw: &[u8], req_query: Option<&[u8]>) -> bool {
+        let mut req_path_buf = StackOrVec::<DEFAULT_MAX_PATTERN_LEN>::new();
+        if !resolve_dot_segments_buf(req_path_raw, &mut req_path_buf) {
+            return false;
+        }
+        self.matches_request_paths(pat_path_raw, pat_query, dict_uri, req_path_buf.as_slice(), req_query)
+    }
+
+    #[inline]
+    fn matches_request_pattern(&self, raw_pat: &[u8], dict_uri: &[u8], request_uri: &[u8]) -> bool {
         let pat_no_frag = strip_fragment(raw_pat);
         if pat_no_frag.is_empty() || pat_no_frag.len() > self.max_pattern_len || has_custom_regex_group(pat_no_frag) {
             return false;
@@ -473,50 +521,31 @@ impl DictionaryMatchPolicy {
             return self.match_full_uri(&dict_uri[..dict_scheme_end], after_slashes, &req_no_frag[..req_scheme_end], &req_no_frag[req_scheme_end + 3..]);
         }
         let (req_path_raw, req_query) = extract_path_and_query_parts(req_no_frag);
-        let mut req_path_buf = StackOrVec::<DEFAULT_MAX_PATTERN_LEN>::new();
-        let req_path: &[u8] = if has_dot_segment(req_path_raw) {
-            if !resolve_dot_segments_buf(req_path_raw, &mut req_path_buf) {
-                return false;
-            }
-            req_path_buf.as_slice()
-        } else {
-            req_path_raw
-        };
         let (pat_path_raw, pat_query) = split_query(pat_no_frag);
-        let mut resolved_buf = StackOrVec::<DEFAULT_MAX_PATTERN_LEN>::new();
-        let pat_path: &[u8] = if pat_path_raw.is_empty() && pat_query.is_some() {
-            // Query-only pattern like "?v=*" inherits the dictionary's path.
-            let dict_path = extract_path_and_query_parts(strip_fragment(dict_uri)).0;
-            if has_dot_segment(dict_path) {
-                if !resolve_dot_segments_buf(dict_path, &mut resolved_buf) {
-                    return false;
-                }
-                resolved_buf.as_slice()
-            } else {
-                dict_path
-            }
-        } else if pat_path_raw.starts_with(b"/") {
-            if has_dot_segment(pat_path_raw) {
-                if !resolve_dot_segments_buf(pat_path_raw, &mut resolved_buf) {
-                    return false;
-                }
-                resolved_buf.as_slice()
-            } else {
-                pat_path_raw
-            }
-        } else {
-            let dict_path = extract_path_and_query_parts(strip_fragment(dict_uri)).0;
-            let dir_end = dict_path.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
-            let dir = if dir_end > 0 { &dict_path[..dir_end] } else { b"/".as_slice() };
-            if !resolve_relative_path_buf(dir, pat_path_raw, &mut resolved_buf) {
-                return false;
-            }
-            if resolved_buf.as_slice().len() > self.max_pattern_len {
-                return false;
-            }
-            resolved_buf.as_slice()
-        };
-        wildcard_match_linear(pat_path, req_path) && pat_query.is_none_or(|pq| wildcard_match_linear(pq, req_query.unwrap_or(b"")))
+        if has_dot_segment(req_path_raw) {
+            return self.matches_request_req_dots(pat_path_raw, pat_query, dict_uri, req_path_raw, req_query);
+        }
+        self.matches_request_paths(pat_path_raw, pat_query, dict_uri, req_path_raw, req_query)
+    }
+
+    /// Evaluates whether `dict` (served from `dict_uri`) matches `request_uri` and `request_dest`.
+    ///
+    /// Resolves relative `match` URL patterns against `dict_uri`, normalizes authority-only and full
+    /// URIs per RFC 9842 §2.1.1 / RFC 3986, enforces same-origin and custom-regex-group rejection,
+    /// handles optional URLPattern query matching, and executes wildcard matching in strictly linear
+    /// O(N + M) time using a zero-allocation stack fast path (`<= 2048` bytes) with `alloc` fallback
+    /// for longer inputs.
+    pub fn matches_request(&self, dict: &UseAsDictionary<'_>, dict_uri: &[u8], request_uri: &[u8], request_dest: Option<&[u8]>) -> bool {
+        if !self.is_supported_type(dict) || !self.matches_dest(dict, request_dest) {
+            return false;
+        }
+        if self.require_same_origin && crate::redirect::same_origin(dict_uri, request_uri) != Ok(true) {
+            return false;
+        }
+        if (dict.raw_wire_fields & UseAsDictionary::RAW_MATCH) != 0 {
+            return self.matches_request_unescaped(dict.match_pattern, dict_uri, request_uri);
+        }
+        self.matches_request_pattern(dict.match_pattern, dict_uri, request_uri)
     }
 
     fn match_full_uri(&self, pat_scheme: &[u8], pat_rest: &[u8], req_scheme: &[u8], req_rest: &[u8]) -> bool {

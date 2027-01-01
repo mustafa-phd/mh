@@ -47,7 +47,7 @@ pub use crate::sig_crypto::{ct_eq, ed25519_public_key, ed25519_sign, ed25519_ver
 use crate::{
     base64, doc_err_enum, ensure,
     sfv::{self, BareItem, InnerList, ListMember, SfvError},
-    sink::{stage_atomic, write_atomic, write_atomic_slice, write_separated},
+    sink::{stage_atomic, write_atomic, write_atomic_slice},
     trim_ows, write_i64_sink, ByteSink, SinkOverflow, TypedHeader, TypedHeaderName,
 };
 /// RFC 9421 §6.2 registered HTTP Signature Algorithms.
@@ -208,20 +208,20 @@ fn slice_within(sub: &[u8], raw: Option<sfv::Params<'_>>) -> bool {
     p >= base && p.saturating_add(sub.len()) <= base.saturating_add(parent.len())
 }
 #[inline]
-fn encode_sfv_str(val: &[u8], raw_params: Option<sfv::Params<'_>>, s: &mut dyn ByteSink) -> Result<(), HttpSigError> {
+fn encode_sfv_str<S: ByteSink + ?Sized>(val: &[u8], raw_params: Option<sfv::Params<'_>>, s: &mut S) -> Result<(), HttpSigError> {
     let bare = if slice_within(val, raw_params) { BareItem::RawString(val) } else { BareItem::String(val) };
-    let _ = sfv::encode_item(bare, &[], s)?;
+    sfv::write_bare_item(bare, s)?;
     Ok(())
 }
 #[inline(always)]
 fn contains_crlf(bytes: &[u8]) -> bool {
     crate::_swar::find_eol_swar(bytes, 0).is_some()
 }
-struct NoCrLfSink<'a> {
-    inner: &'a mut dyn ByteSink,
+struct NoCrLfSink<'a, S: ByteSink + ?Sized> {
+    inner: &'a mut S,
     saw_crlf: bool,
 }
-impl ByteSink for NoCrLfSink<'_> {
+impl<S: ByteSink + ?Sized> ByteSink for NoCrLfSink<'_, S> {
     #[inline(always)]
     fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> {
         if byte == b'\r' || byte == b'\n' {
@@ -439,7 +439,7 @@ impl<'a> ComponentId<'a> {
     fn from_sfv_item_trusted(item: sfv::Item<'a>) -> Result<Self, HttpSigError> {
         Self::from_sfv_item_inner::<false, false>(item)
     }
-    fn encode_into_validated(&self, s: &mut dyn ByteSink) -> Result<(), HttpSigError> {
+    fn encode_into_validated<S: ByteSink + ?Sized>(&self, s: &mut S) -> Result<(), HttpSigError> {
         s.try_push(b'"')?;
         s.try_extend_from_slice(self.name)?;
         s.try_push(b'"')?;
@@ -448,7 +448,7 @@ impl<'a> ComponentId<'a> {
             && hash_component_id(self, 0x517c_c1b7_2722_0a95) == self.orig_hash
         {
             if !raw.is_empty() {
-                let _ = raw.encode(s)?;
+                sfv::write_parsed_params(&raw, s)?;
             }
             return Ok(());
         }
@@ -583,9 +583,9 @@ impl<'a> SignatureParams<'a> {
     fn from_sfv_params(params: sfv::Params<'a>) -> Result<Self, HttpSigError> {
         Self::from_sfv_params_inner::<true>(params)
     }
-    fn encode_into(&self, s: &mut dyn ByteSink) -> Result<(), HttpSigError> {
+    fn encode_into<S: ByteSink + ?Sized>(&self, s: &mut S) -> Result<(), HttpSigError> {
         if let Some(raw) = self.raw_params() {
-            let _ = raw.encode(s)?;
+            sfv::write_parsed_params(&raw, s)?;
             return Ok(());
         }
         for (prefix, val) in [(b";created=".as_slice(), self.created), (b";expires=", self.expires)] {
@@ -627,7 +627,7 @@ pub struct SignatureInputEntry<'a> {
     pub params: SignatureParams<'a>,
 }
 #[inline]
-fn write_parsed_comp_id(item: sfv::Item<'_>, s: &mut dyn ByteSink) -> Result<(), HttpSigError> {
+fn write_parsed_comp_id<S: ByteSink + ?Sized>(item: sfv::Item<'_>, s: &mut S) -> Result<(), HttpSigError> {
     if item.params.is_empty()
         && let BareItem::String(name) = item.bare
     {
@@ -636,7 +636,7 @@ fn write_parsed_comp_id(item: sfv::Item<'_>, s: &mut dyn ByteSink) -> Result<(),
         s.try_push(b'"')?;
         return Ok(());
     }
-    let _ = item.encode_parsed(s)?;
+    sfv::write_parsed_item(&item, s)?;
     Ok(())
 }
 #[cold]
@@ -664,13 +664,18 @@ impl<'a> SignatureInputEntry<'a> {
     pub const fn inner_list(&self) -> InnerList<'a> {
         self.list
     }
-    fn encode_signature_params_into(&self, s: &mut dyn ByteSink) -> Result<(), HttpSigError> {
+    fn encode_signature_params_into<S: ByteSink + ?Sized>(&self, s: &mut S) -> Result<(), HttpSigError> {
         s.try_push(b'(')?;
-        write_separated(s, self.list.iter(), b" ", write_parsed_comp_id)?;
+        for (idx, item) in self.list.iter().enumerate() {
+            if idx > 0 {
+                s.try_push(b' ')?;
+            }
+            write_parsed_comp_id(item, s)?;
+        }
         s.try_push(b')')?;
         if self.params.raw_params() == Some(self.list.params) {
             if !self.list.params.is_empty() {
-                let _ = self.list.params.encode(s)?;
+                sfv::write_parsed_params(&self.list.params, s)?;
             }
             return Ok(());
         }
@@ -970,8 +975,8 @@ fn validate_components(components: &[ComponentId<'_>]) -> Result<(), HttpSigErro
     }
     Ok(())
 }
-fn write_component_line(
-    comp: &ComponentId<'_>, write_id: impl FnOnce(&mut dyn ByteSink) -> Result<(), HttpSigError>, resolve_into: &mut dyn FnMut(&ComponentId<'_>, &mut dyn ByteSink) -> Result<(), HttpSigError>, s: &mut dyn ByteSink,
+fn write_component_line<S: ByteSink + ?Sized>(
+    comp: &ComponentId<'_>, write_id: impl FnOnce(&mut S) -> Result<(), HttpSigError>, resolve_into: &mut dyn FnMut(&ComponentId<'_>, &mut dyn ByteSink) -> Result<(), HttpSigError>, s: &mut S,
 ) -> Result<(), HttpSigError> {
     write_id(s)?;
     s.try_extend_from_slice(b": ")?;
@@ -984,9 +989,14 @@ fn write_component_line(
     s.try_push(b'\n')?;
     Ok(())
 }
-fn write_sig_params_value(components: &[ComponentId<'_>], params: &SignatureParams<'_>, s: &mut dyn ByteSink) -> Result<(), HttpSigError> {
+fn write_sig_params_value<S: ByteSink + ?Sized>(components: &[ComponentId<'_>], params: &SignatureParams<'_>, s: &mut S) -> Result<(), HttpSigError> {
     s.try_push(b'(')?;
-    write_separated(s, components, b" ", |c, dst| c.encode_into_validated(dst))?;
+    for (idx, c) in components.iter().enumerate() {
+        if idx > 0 {
+            s.try_push(b' ')?;
+        }
+        c.encode_into_validated(s)?;
+    }
     s.try_push(b')')?;
     params.encode_into(s)
 }
