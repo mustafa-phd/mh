@@ -32,9 +32,48 @@ const DGRAM_PAYLOAD: &[u8] = b"quiche-dgram-echo-payload";
 mod proc_metrics;
 use proc_metrics::{percentile_us, read_proc_pss_kib, read_proc_rss_kib, scheduled_instant, PeakMemSample, PeakProcMemSampler};
 
-#[cfg(unix)]
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn wait_udp_readable(socket: &UdpSocket, timeout: Option<Duration>) {
+    use std::ffi::c_void;
+    use std::os::unix::io::AsRawFd;
+
+    if matches!(timeout, Some(d) if d.is_zero()) {
+        return;
+    }
+
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+
+    #[repr(C)]
+    struct Timespec {
+        tv_sec: i64,
+        tv_nsec: i64,
+    }
+
+    const POLLIN: i16 = 0x0001;
+
+    unsafe extern "C" {
+        fn ppoll(fds: *mut PollFd, nfds: u64, tmo_p: *const Timespec, sigmask: *const c_void) -> i32;
+    }
+
+    let capped = timeout.unwrap_or(Duration::from_millis(20)).min(Duration::from_millis(50));
+    let ts = Timespec { tv_sec: capped.as_secs() as i64, tv_nsec: capped.subsec_nanos() as i64 };
+    let mut pfd = PollFd { fd: socket.as_raw_fd(), events: POLLIN, revents: 0 };
+    // SAFETY: `pfd` is a valid stack-allocated `PollFd` for 1 descriptor and `ts` is a valid `Timespec`.
+    let _ = unsafe { ppoll(&mut pfd, 1, &ts, std::ptr::null()) };
+}
+
+#[cfg(all(unix, not(all(target_os = "linux", target_pointer_width = "64"))))]
 fn wait_udp_readable(socket: &UdpSocket, timeout: Option<Duration>) {
     use std::os::unix::io::AsRawFd;
+
+    if matches!(timeout, Some(d) if d.is_zero()) {
+        return;
+    }
 
     #[repr(C)]
     struct PollFd {
@@ -56,7 +95,6 @@ fn wait_udp_readable(socket: &UdpSocket, timeout: Option<Duration>) {
 
     let timeout_ms = match timeout {
         None => 20,
-        Some(d) if d.is_zero() => 0,
         Some(d) => d.as_millis().clamp(1, 50) as i32,
     };
     let mut pfd = PollFd { fd: socket.as_raw_fd(), events: POLLIN, revents: 0 };
@@ -69,6 +107,15 @@ fn wait_udp_readable(_socket: &UdpSocket, timeout: Option<Duration>) {
     let wait = timeout.unwrap_or(Duration::from_millis(1)).min(Duration::from_millis(1));
     if !wait.is_zero() {
         thread::sleep(wait);
+    }
+}
+
+fn min_timeout(a: Option<Duration>, b: Option<Duration>) -> Option<Duration> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
     }
 }
 
@@ -638,13 +685,8 @@ fn drive_h3_phase(io: &mut ClientIo, conn: &mut quiche::Connection, h3: &mut qui
         while sent < opts.count && (in_flight.len() + pending_starts.len()) < opts.h3_in_flight {
             let start = if target_rps > 0 {
                 let due = scheduled_instant(opts.measured_start, opts.worker_id, sent, opts.concurrency, target_rps);
-                let now = Instant::now();
-                if due > now {
-                    if in_flight.is_empty() && pending_starts.is_empty() {
-                        thread::sleep(due - now);
-                    } else {
-                        break;
-                    }
+                if due > Instant::now() {
+                    break;
                 }
                 due
             } else {
@@ -667,9 +709,9 @@ fn drive_h3_phase(io: &mut ClientIo, conn: &mut quiche::Connection, h3: &mut qui
 
         io.flush(conn);
         let got_pkt = io.pump_recv(conn);
-        handle_timeout(conn);
+        let timed_out = handle_timeout(conn);
 
-        let mut progressed = got_pkt;
+        let mut progressed = got_pkt || timed_out;
         loop {
             match h3.poll(conn) {
                 Ok((stream_id, quiche::h3::Event::Headers { list, .. })) => {
@@ -721,13 +763,7 @@ fn drive_h3_phase(io: &mut ClientIo, conn: &mut quiche::Connection, h3: &mut qui
             } else {
                 None
             };
-            let wait = match (conn.timeout(), pace_timeout) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            };
-            io.wait_readable(wait);
+            io.wait_readable(min_timeout(conn.timeout(), pace_timeout));
         }
     }
     Ok(())
@@ -829,60 +865,84 @@ fn drive_h3_0rtt_once(io: &mut ClientIo, quic_cfg: &mut quiche::Config, h3_cfg: 
 }
 
 fn drive_dgram_phase(io: &mut ClientIo, conn: &mut quiche::Connection, h3: &mut quiche::h3::Connection, quarter_stream_id: u64, opts: &PhaseOpts<'_>, latencies_ns: &mut Vec<u64>) -> Result<(), String> {
-    let mut frame = Vec::with_capacity(64);
+    let mut quarter_prefix = Vec::with_capacity(8);
+    encode_varint(quarter_stream_id, &mut quarter_prefix);
+    let expected_len = quarter_prefix.len() + 8 + DGRAM_PAYLOAD.len();
+    let max_in_flight = opts.h3_in_flight.max(1);
+    let mut frame = Vec::with_capacity(expected_len);
     let mut dgram_in = [0u8; MAX_DATAGRAM_SIZE];
+    let mut in_flight: HashMap<u64, Instant> = HashMap::with_capacity(max_in_flight);
     let target_rps = if opts.recorded { opts.target_rps } else { 0 };
-    for seq in 0..opts.count {
-        if opts.stop_flag.load(Ordering::Relaxed) {
-            break;
-        }
-        let start = if target_rps > 0 { paced_wait(opts.measured_start, opts.worker_id, seq, opts.concurrency, target_rps) } else { Instant::now() };
-        frame.clear();
-        encode_varint(quarter_stream_id, &mut frame);
-        frame.extend_from_slice(&(seq as u64).to_le_bytes());
-        frame.extend_from_slice(DGRAM_PAYLOAD);
+    let mut sent = 0usize;
+    let mut completed = 0usize;
+    let mut last_progress = Instant::now();
 
-        loop {
-            match conn.dgram_send(&frame) {
-                Ok(()) => break,
-                Err(quiche::Error::Done) => {
-                    io.flush(conn);
-                    let _ = io.pump_recv(conn);
-                    io.wait_readable(conn.timeout());
+    while completed < opts.count && !opts.stop_flag.load(Ordering::Relaxed) {
+        let mut progressed = false;
+        while sent < opts.count && in_flight.len() < max_in_flight {
+            let start = if target_rps > 0 {
+                let due = scheduled_instant(opts.measured_start, opts.worker_id, sent, opts.concurrency, target_rps);
+                if due > Instant::now() {
+                    break;
                 }
+                due
+            } else {
+                Instant::now()
+            };
+            frame.clear();
+            frame.extend_from_slice(&quarter_prefix);
+            frame.extend_from_slice(&(sent as u64).to_le_bytes());
+            frame.extend_from_slice(DGRAM_PAYLOAD);
+            match conn.dgram_send(&frame) {
+                Ok(()) => {
+                    in_flight.insert(sent as u64, start);
+                    sent += 1;
+                    progressed = true;
+                    last_progress = Instant::now();
+                }
+                Err(quiche::Error::Done) => break,
                 Err(e) => return Err(format!("dgram_send failed: {e}")),
+            }
+        }
+
+        io.flush(conn);
+        let got_pkt = io.pump_recv(conn);
+        let timed_out = handle_timeout(conn);
+        progressed |= got_pkt || timed_out;
+        while h3.poll(conn).is_ok() {
+            progressed = true;
+        }
+        while let Ok(n) = conn.dgram_recv(&mut dgram_in) {
+            progressed = true;
+            if n == expected_len && dgram_in[..quarter_prefix.len()] == quarter_prefix[..] && &dgram_in[quarter_prefix.len() + 8..n] == DGRAM_PAYLOAD {
+                let mut seq_bytes = [0u8; 8];
+                seq_bytes.copy_from_slice(&dgram_in[quarter_prefix.len()..quarter_prefix.len() + 8]);
+                let seq = u64::from_le_bytes(seq_bytes);
+                if let Some(start) = in_flight.remove(&seq) {
+                    if opts.recorded {
+                        latencies_ns.push(start.elapsed().as_nanos() as u64);
+                    }
+                    completed += 1;
+                    last_progress = Instant::now();
+                }
             }
         }
         io.flush(conn);
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if Instant::now() > deadline {
-                return Err(format!("timed out waiting for datagram echo seq={seq}"));
-            }
-            let got_pkt = io.pump_recv(conn);
-            handle_timeout(conn);
-            while h3.poll(conn).is_ok() {}
-            let mut matched = false;
-            while let Ok(n) = conn.dgram_recv(&mut dgram_in) {
-                if &dgram_in[..n] == frame.as_slice() {
-                    matched = true;
-                    break;
-                }
-            }
-            io.flush(conn);
-            if matched {
-                if opts.recorded {
-                    latencies_ns.push(start.elapsed().as_nanos() as u64);
-                }
-                break;
-            }
-            if conn.is_closed() {
-                return Err("quiche connection closed during datagram echo".into());
-            }
-            if !got_pkt {
-                io.wait_readable(conn.timeout());
-            }
+        if !in_flight.is_empty() && last_progress.elapsed() > Duration::from_secs(5) {
+            return Err(format!("timed out waiting for datagram echo (completed={completed}/{} in_flight={})", opts.count, in_flight.len()));
+        }
+        if conn.is_closed() && completed < opts.count {
+            return Err("quiche connection closed during datagram echo".into());
+        }
+        if !progressed {
+            let pace_timeout = if target_rps > 0 && sent < opts.count && in_flight.len() < max_in_flight {
+                let next_due = scheduled_instant(opts.measured_start, opts.worker_id, sent, opts.concurrency, target_rps);
+                Some(next_due.saturating_duration_since(Instant::now()))
+            } else {
+                None
+            };
+            io.wait_readable(min_timeout(conn.timeout(), pace_timeout));
         }
     }
     Ok(())
@@ -1037,8 +1097,16 @@ fn run_client_worker(args: WorkerArgs) -> Result<(Vec<u64>, Instant), String> {
                 let Some(measured_start) = args.gate.arrive() else {
                     return Err("warmup aborted by sibling worker".into());
                 };
-                let opts =
-                    PhaseOpts { count: args.iters, recorded: true, h3_in_flight: 1, measured_start, worker_id: args.worker_id, concurrency: args.concurrency, target_rps: args.target_rps, stop_flag: &args.stop_flag };
+                let opts = PhaseOpts {
+                    count: args.iters,
+                    recorded: true,
+                    h3_in_flight: if args.target_rps > 0 { args.h3_in_flight } else { 1 },
+                    measured_start,
+                    worker_id: args.worker_id,
+                    concurrency: args.concurrency,
+                    target_rps: args.target_rps,
+                    stop_flag: &args.stop_flag,
+                };
                 drive_dgram_phase(&mut io, &mut conn, &mut h3, 0, &opts, &mut latencies_ns)?;
                 let _ = conn.close(true, 0, b"done");
                 io.flush(&mut conn);
@@ -1064,8 +1132,16 @@ fn run_client_worker(args: WorkerArgs) -> Result<(Vec<u64>, Instant), String> {
                 let Some(measured_start) = args.gate.arrive() else {
                     return Err("warmup aborted by sibling worker".into());
                 };
-                let opts =
-                    PhaseOpts { count: args.iters, recorded: true, h3_in_flight: 1, measured_start, worker_id: args.worker_id, concurrency: args.concurrency, target_rps: args.target_rps, stop_flag: &args.stop_flag };
+                let opts = PhaseOpts {
+                    count: args.iters,
+                    recorded: true,
+                    h3_in_flight: if args.target_rps > 0 { args.h3_in_flight } else { 1 },
+                    measured_start,
+                    worker_id: args.worker_id,
+                    concurrency: args.concurrency,
+                    target_rps: args.target_rps,
+                    stop_flag: &args.stop_flag,
+                };
                 drive_dgram_phase(&mut io, &mut conn, &mut h3, quarter_sid, &opts, &mut latencies_ns)?;
                 let _ = conn.close(true, 0, b"done");
                 io.flush(&mut conn);
