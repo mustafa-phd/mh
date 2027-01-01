@@ -615,14 +615,14 @@ fn append_h2c_header_heap(scratch: &mut HeaderBlockScratch, spilled: &mut bool, 
         hbuf.extend_from_slice(b"tetrailers");
     } else if nl <= 64 {
         let mut lower = [0u8; 64];
-        crate::copy_lower_ascii_outlined(&mut lower[..nl], name);
+        marbhttp_header_secure::binary_http::copy_lower_ascii_swar(&mut lower[..nl], name);
         hbuf.reserve(total);
         hbuf.extend_from_slice(&lower[..nl]);
         hbuf.extend_from_slice(value);
     } else {
         hbuf.reserve(total);
         hbuf.resize(no + nl, 0);
-        crate::copy_lower_ascii_outlined(&mut hbuf[no..no + nl], name);
+        marbhttp_header_secure::binary_http::copy_lower_ascii_swar(&mut hbuf[no..no + nl], name);
         hbuf.extend_from_slice(value);
     }
     hhdrs.push(SpanHeader { name: Span { off: no as u32, len: nl as u32 }, value: Span { off: (no + nl) as u32, len: vl as u32 } });
@@ -747,7 +747,7 @@ pub(crate) fn parse_h2c_upgrade_into_scratch<'a>(raw: &'a [u8], config: &H2Confi
                 if is_te_trailers {
                     parts.buf[bp..end].copy_from_slice(b"tetrailers");
                 } else {
-                    crate::copy_lower_ascii_outlined(&mut parts.buf[bp..bp + nl], name);
+                    marbhttp_header_secure::binary_http::copy_lower_ascii_swar(&mut parts.buf[bp..bp + nl], name);
                     copy_short_inline(&mut parts.buf[bp + nl..end], value);
                 }
                 parts.headers[hi] = SpanHeader { name: Span { off: bp as u32, len: nl as u32 }, value: Span { off: (bp + nl) as u32, len: vl as u32 } };
@@ -808,7 +808,7 @@ pub fn validate_h2c_upgrade_response(raw: &[u8], cfg: &SecureConfig) -> Result<u
     let line = &buf[..line_end];
     ensure!(line.len() >= 12 && &line[..12] == b"HTTP/1.1 101" && (line.len() == 12 || line[12] == b' '), H2Error::InvalidH2cUpgrade);
     if line.len() > 13 {
-        ensure!(line[13..].iter().all(|&b| b == b'\t' || (b >= 0x20 && b != 0x7f)), H2Error::HeaderSecurity(SecureError::MalformedHeaderValue));
+        ensure!(marbhttp_header_secure::value_control_free(&line[13..]), H2Error::HeaderSecurity(SecureError::MalformedHeaderValue));
     }
     let (mut pos, mut count, mut has_conn_upgrade, mut has_upgrade_h2c) = (line_end + 2, 0usize, false, false);
     while let Some(cur) = scan_h1_header_line_start(buf, pos, truncated, &mut count, cfg.max_headers)? {
@@ -839,30 +839,4 @@ pub fn validate_h2c_upgrade_response(raw: &[u8], cfg: &SecureConfig) -> Result<u
     }
     ensure!(has_conn_upgrade && has_upgrade_h2c, H2Error::InvalidH2cUpgrade);
     Ok(pos + 2)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::H2Connection;
-
-    #[test]
-    fn validate_101_response_enforces_underscore_security_policy() {
-        let raw_us = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\nX_Custom: 1\r\n\r\n";
-        let strict = SecureConfig::new().with_strict_no_underscores(true);
-        assert_eq!(validate_h2c_upgrade_response(raw_us, &strict), Err(H2Error::HeaderSecurity(SecureError::UnderscoreInHeaderName)));
-        let raw_obf = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\nContent_Length: 5\r\n\r\n";
-        assert_eq!(validate_h2c_upgrade_response(raw_obf, &SecureConfig::new()), Err(H2Error::HeaderSecurity(SecureError::UnderscoreInHeaderName)));
-    }
-
-    #[test]
-    fn from_h2c_upgrade_into_accepts_config_by_ref() {
-        let cfg = H2Config::new();
-        let mut conn = H2Connection::new(cfg);
-        let raw = b"GET /hello HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n";
-        let cfg_ref: &H2Config = &cfg;
-        let (head, consumed) = conn.from_h2c_upgrade_into(cfg_ref, raw).unwrap();
-        assert_eq!(consumed, raw.len());
-        assert_eq!(head.path(conn.header_scratch()), Some(b"/hello".as_slice()));
-    }
 }

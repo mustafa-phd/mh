@@ -306,13 +306,6 @@ pub use webtransport::{
     WebTransportRequest, WebTransportSession, WebTransportSessionState, WebTransportStreamDir, WtCapsule,
 };
 
-#[inline(never)]
-pub(crate) fn copy_lower_ascii_outlined(dst: &mut [u8], src: &[u8]) {
-    for (d, &b) in dst.iter_mut().zip(src) {
-        *d = b.to_ascii_lowercase();
-    }
-}
-
 macro_rules! pub_aliases { ($($doc:literal => $a:ident $(<$lt:lifetime>)? = $t:ty;)*) => { $(#[doc = $doc] pub type $a $(<$lt>)? = $t;)* }; }
 pub_aliases! {
     "Alias for [`ErrorCode`] matching `marbhttp-h3::H3ErrorCode`." => H2ErrorCode = ErrorCode; "Alias for [`ErrorScope`] matching `marbhttp-h3::H3ErrorScope`." => H2ErrorScope = ErrorScope;

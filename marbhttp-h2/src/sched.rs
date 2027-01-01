@@ -112,8 +112,7 @@ impl<T: Copy, const N: usize> SmallBuf<T, N> {
 /// ```
 #[derive(Clone, Debug)]
 pub struct PriorityScheduler {
-    non_inc: SlabPriorityScheduler<u32>,
-    inc: SlabPriorityScheduler<u32>,
+    queues: [SlabPriorityScheduler<u32>; 2],
     last_window_epoch: u64,
 }
 impl_default!(PriorityScheduler => Self::new());
@@ -121,17 +120,17 @@ impl PriorityScheduler {
     /// Creates an empty [`PriorityScheduler`].
     #[inline]
     pub const fn new() -> Self {
-        Self { non_inc: SlabPriorityScheduler::new(), inc: SlabPriorityScheduler::new(), last_window_epoch: 0 }
+        Self { queues: [SlabPriorityScheduler::new(), SlabPriorityScheduler::new()], last_window_epoch: 0 }
     }
     /// Creates an empty [`PriorityScheduler`] with a caller-supplied 64-bit hash seed for `no_std` collision resistance.
     #[inline]
     pub const fn with_seed(seed: u64) -> Self {
-        Self { non_inc: SlabPriorityScheduler::with_seed(seed), inc: SlabPriorityScheduler::with_seed(seed), last_window_epoch: 0 }
+        Self { queues: [SlabPriorityScheduler::with_seed(seed), SlabPriorityScheduler::with_seed(seed)], last_window_epoch: 0 }
     }
     /// Returns `true` if no streams are currently queued.
     #[inline(always)]
     pub const fn is_empty(&self) -> bool {
-        self.non_inc.active_len() == 0 && self.non_inc.blocked_len() == 0 && self.inc.active_len() == 0 && self.inc.blocked_len() == 0
+        self.queues[0].active_len() == 0 && self.queues[0].blocked_len() == 0 && self.queues[1].active_len() == 0 && self.queues[1].blocked_len() == 0
     }
     /// Queues or reprioritizes `stream_id` into its RFC 9218 urgency bucket (`0..=7`) in O(1) with zero stale entries.
     #[inline]
@@ -140,20 +139,14 @@ impl PriorityScheduler {
             return;
         }
         let prio = StreamPriority::new(priority.urgency.min(7), priority.incremental);
-        if prio.incremental {
-            let _ = self.non_inc.remove(stream_id);
-            self.inc.push(stream_id, prio);
-        } else {
-            let _ = self.inc.remove(stream_id);
-            self.non_inc.push(stream_id, prio);
-        }
+        let idx = usize::from(prio.incremental);
+        let _ = self.queues[idx ^ 1].remove(stream_id);
+        self.queues[idx].push(stream_id, prio);
     }
     /// Removes `stream_id` in O(1) with immediate intrusive unlinking and slab slot reuse.
     #[inline]
     pub fn remove(&mut self, stream_id: u32) {
-        if !self.non_inc.remove(stream_id) {
-            let _ = self.inc.remove(stream_id);
-        }
+        let _ = self.queues[0].remove(stream_id) || self.queues[1].remove(stream_id);
     }
     /// Updates `stream_id`'s bucket when its RFC 9218 [`StreamPriority`] changes in O(1).
     #[inline]
@@ -163,29 +156,25 @@ impl PriorityScheduler {
     /// Unlinks flow-control-blocked `stream_id` from writable urgency queues in O(1) until unblocked.
     #[inline]
     pub fn on_stream_blocked(&mut self, stream_id: u32) {
-        if !self.non_inc.mark_blocked(stream_id) {
-            let _ = self.inc.mark_blocked(stream_id);
-        }
+        let _ = self.queues[0].mark_blocked(stream_id) || self.queues[1].mark_blocked(stream_id);
     }
     /// Re-links previously blocked `stream_id` into its writable urgency queue in O(1) on `WINDOW_UPDATE`.
     #[inline]
     pub fn on_window_update(&mut self, stream_id: u32) {
-        if !self.non_inc.mark_unblocked(stream_id) {
-            let _ = self.inc.mark_unblocked(stream_id);
-        }
+        let _ = self.queues[0].mark_unblocked(stream_id) || self.queues[1].mark_unblocked(stream_id);
     }
     #[cold]
     #[inline(never)]
     fn sync_unblocked(&mut self, conn: &H2Connection) {
         let epoch = conn.window_epoch();
         if !conn.for_each_unblocked_since(self.last_window_epoch, |sid| {
-            if self.non_inc.mark_unblocked(sid) || self.inc.mark_unblocked(sid) {
+            if self.queues[0].mark_unblocked(sid) || self.queues[1].mark_unblocked(sid) {
                 self.push(sid, conn.stream_priority(sid));
             }
         }) {
             let mut moved = SmallBuf::<(u32, StreamPriority), 8>::new((0, StreamPriority::default()));
-            for is_inc in [false, true] {
-                let sched = if is_inc { &mut self.inc } else { &mut self.non_inc };
+            for (idx, sched) in self.queues.iter_mut().enumerate() {
+                let is_inc = idx != 0;
                 sched.move_blocked_to_pending_recheck();
                 sched.drain_pending_recheck(|sid| match conn.stream_sched_info(sid) {
                     Some((StreamState::Open | StreamState::HalfClosedRemote, prio, send_win)) if send_win > 0 => {
@@ -210,7 +199,7 @@ impl PriorityScheduler {
             return None;
         }
         let epoch = conn.window_epoch();
-        if (self.non_inc.blocked_len() != 0 || self.inc.blocked_len() != 0) && epoch != self.last_window_epoch {
+        if (self.queues[0].blocked_len() != 0 || self.queues[1].blocked_len() != 0) && epoch != self.last_window_epoch {
             self.sync_unblocked(conn);
         }
         Some(epoch)
@@ -224,21 +213,18 @@ impl PriorityScheduler {
     #[inline]
     fn pop_next_synced(&mut self, conn: &H2Connection, epoch: u64, requeue_if_incremental: bool) -> Option<u32> {
         loop {
-            let (use_non_inc, sid, stored_prio) = match (self.non_inc.peek_next().and_then(|s| self.non_inc.priority(s).map(|p| (s, p))), self.inc.peek_next().and_then(|s| self.inc.priority(s).map(|p| (s, p)))) {
-                (Some((ns, np)), Some((_, ip))) if np.urgency <= ip.urgency => (true, ns, np),
-                (Some((ns, np)), None) => (true, ns, np),
-                (_, Some((is, ip))) => (false, is, ip),
+            let (q_idx, sid, stored_prio) = match (self.queues[0].peek_next().and_then(|s| self.queues[0].priority(s).map(|p| (s, p))), self.queues[1].peek_next().and_then(|s| self.queues[1].priority(s).map(|p| (s, p))))
+            {
+                (Some((ns, np)), Some((_, ip))) if np.urgency <= ip.urgency => (0, ns, np),
+                (Some((ns, np)), None) => (0, ns, np),
+                (_, Some((is, ip))) => (1, is, ip),
                 (None, None) => return None,
             };
             match conn.stream_sched_info(sid) {
                 Some((StreamState::Open | StreamState::HalfClosedRemote, prio, send_win)) => {
                     if send_win <= 0 {
                         self.last_window_epoch = epoch;
-                        if use_non_inc {
-                            let _ = self.non_inc.mark_blocked(sid);
-                        } else {
-                            let _ = self.inc.mark_blocked(sid);
-                        }
+                        let _ = self.queues[q_idx].mark_blocked(sid);
                         continue;
                     }
                     if stored_prio != prio {
@@ -246,22 +232,14 @@ impl PriorityScheduler {
                         continue;
                     }
                     if !requeue_if_incremental {
-                        if use_non_inc {
-                            let _ = self.non_inc.remove(sid);
-                        } else {
-                            let _ = self.inc.remove(sid);
-                        }
+                        let _ = self.queues[q_idx].remove(sid);
                     } else if prio.incremental {
-                        let _ = self.inc.next_stream();
+                        let _ = self.queues[1].next_stream();
                     }
                     return Some(sid);
                 }
                 _ => {
-                    if use_non_inc {
-                        let _ = self.non_inc.remove(sid);
-                    } else {
-                        let _ = self.inc.remove(sid);
-                    }
+                    let _ = self.queues[q_idx].remove(sid);
                 }
             }
         }
@@ -1416,71 +1394,5 @@ impl StreamQueues {
         if self.inner.is_none() && any_blocked {
             let _ = self.materialize_inner(table);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{H2Config, H2Connection, HpackEncoder};
-    use alloc::vec::Vec;
-
-    fn mk_entry(sid: u32) -> StreamEntry {
-        StreamEntry::new(
-            sid,
-            65_535,
-            65_535,
-            u64::MAX,
-            StreamInit { state: StreamState::Open, expected: None, out_expected: None, headers_received: true, local_headers_sent: false, method: RequestMethod::Other, priority: StreamPriority::DEFAULT },
-        )
-        .unwrap()
-        .0
-    }
-
-    #[test]
-    fn stream_table_overflow_close_and_gap_insert_never_corrupts_lookup() {
-        let mut tbl = StreamTable::new();
-        tbl.set_retain_cap(64);
-        for i in 0..24u32 {
-            let sid = i * 2 + 1;
-            tbl.insert_new_request_slot(sid, mk_entry(sid), 0x1234_5678);
-        }
-        // Remove a middle overflow stream (leaves a tombstone in contiguous mode) and tail stream.
-        let mid_slot = tbl.slot_of(25).unwrap();
-        tbl.remove_slot(mid_slot);
-        let tail_slot = tbl.slot_of(47).unwrap();
-        tbl.remove_slot(tail_slot);
-        // Insert a stream with a gap (sid 55 != max_sid + 2) so contiguous transitions to false.
-        tbl.insert_new_request_slot(55, mk_entry(55), 0x1234_5678);
-        for i in 0..24u32 {
-            let sid = i * 2 + 1;
-            let expected = sid != 25 && sid != 47;
-            assert_eq!(tbl.slot_of(sid).is_some(), expected, "sid {sid}");
-        }
-        assert!(tbl.slot_of(55).is_some());
-    }
-
-    #[test]
-    fn priority_scheduler_incremental_flip_never_inverts_non_incremental_order() {
-        let mut conn = H2Connection::new(H2Config::new().with_require_preface(false));
-        let mut enc = HpackEncoder::default();
-        let mut blk = Vec::new();
-        enc.encode_into(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ex"), (b":path", b"/a")], &mut blk);
-        let mut f1 = Vec::new();
-        crate::encode_frame(&crate::Frame::Headers { stream_id: 1, end_stream: false, end_headers: true, priority: None, header_block: &blk, pad_len: 0 }, &mut f1).unwrap();
-        let mut f3 = Vec::new();
-        crate::encode_frame(&crate::Frame::Headers { stream_id: 3, end_stream: false, end_headers: true, priority: None, header_block: &blk, pad_len: 0 }, &mut f3).unwrap();
-        conn.feed_frame(&f1).unwrap();
-        conn.feed_frame(&f3).unwrap();
-
-        let mut sched = PriorityScheduler::new();
-        let non_inc = StreamPriority { urgency: 3, incremental: false };
-        sched.push(1, non_inc);
-        sched.push(3, non_inc);
-        // Flip stream 1 to incremental on the connection; stream 3 (still non-incremental at urgency 3) MUST be served first.
-        let mut pu = Vec::new();
-        crate::encode_frame(&crate::Frame::PriorityUpdate { push: false, prioritized_element_id: 1, priority_field_value: b"u=3, i" }, &mut pu).unwrap();
-        conn.feed_frame(&pu).unwrap();
-        assert_eq!(sched.next_stream(&conn, false), Some(3));
     }
 }

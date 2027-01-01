@@ -751,3 +751,43 @@ fn send_data_segments_partial_zero_window_backpressure_parity() {
     assert!(vec_segs.is_empty());
     assert_eq!(cli_c.stream_state(sid_b), StreamState::Open);
 }
+
+#[test]
+fn frame_segments_control_constructors_match_encode_frame() {
+    use marbhttp_h2::{encode_frame, ErrorCode, Frame, FrameSegments};
+    let mut flat = Vec::new();
+    let mut segs = Vec::new();
+    encode_frame(&Frame::WindowUpdate { stream_id: 1, increment: 4096 }, &mut flat).unwrap();
+    FrameSegments::encode_window_update(1, 4096).unwrap().for_each_slice(|s| segs.extend_from_slice(s));
+    assert_eq!(segs, flat);
+
+    flat.clear();
+    segs.clear();
+    encode_frame(&Frame::Ping { opaque_data: *b"12345678", ack: true }, &mut flat).unwrap();
+    FrameSegments::encode_ping(*b"12345678", true).for_each_slice(|s| segs.extend_from_slice(s));
+    assert_eq!(segs, flat);
+
+    flat.clear();
+    segs.clear();
+    encode_frame(&Frame::RstStream { stream_id: 3, error_code: ErrorCode::Cancel }, &mut flat).unwrap();
+    FrameSegments::encode_rst_stream(3, ErrorCode::Cancel).unwrap().for_each_slice(|s| segs.extend_from_slice(s));
+    assert_eq!(segs, flat);
+
+    flat.clear();
+    segs.clear();
+    encode_frame(&Frame::Settings { ack: true, payload: &[] }, &mut flat).unwrap();
+    FrameSegments::encode_settings_ack().for_each_slice(|s| segs.extend_from_slice(s));
+    assert_eq!(segs, flat);
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn write_batch_vectored_all_coalesces_120_streams() {
+    use marbhttp_h2::{FrameSegments, FRAME_HEADER_LEN};
+    let payload = b"abc";
+    let batch: Vec<_> = (0..120u32).map(|i| FrameSegments::encode_data(i * 2 + 1, false, payload, 0).unwrap()).collect();
+    let mut out = Vec::new();
+    let written = FrameSegments::write_batch_vectored_all(&batch, &mut out).unwrap();
+    assert_eq!(written, 120 * (FRAME_HEADER_LEN + payload.len()));
+    assert_eq!(out.len(), written);
+}
