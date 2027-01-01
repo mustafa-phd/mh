@@ -135,7 +135,7 @@ const INTEGRITY_DIGEST_HEADERS: [&[u8]; 5] = [b"content-md5", b"content-digest",
 /// 2. Updates `Content-Length` to `new_content_length`, or removes stale `Content-Length` when `None`.
 /// 3. Removes stale `Content-Range` and `Accept-Ranges` headers (representation byte offsets changed).
 /// 4. Updates `Content-Encoding` to `new_content_encoding`, or removes it when `None` under [`TranscodeMode::RepresentationChange`].
-/// 5. Removes invalidated representation/content integrity headers (`Content-MD5`, `Content-Digest`, `Repr-Digest`, `Digest`).
+/// 5. Removes invalidated representation/content integrity headers (`Content-MD5`, `Content-Digest`, `Repr-Digest`, `Digest`, `Unencoded-Digest`).
 ///
 /// ```
 /// # #[cfg(feature = "alloc")]
@@ -147,11 +147,20 @@ const INTEGRITY_DIGEST_HEADERS: [&[u8]; 5] = [b"content-md5", b"content-digest",
 /// resp.insert(KnownHeader::ETag, b"\"v1\"").unwrap();
 /// resp.insert(KnownHeader::ContentLength, b"1024").unwrap();
 /// resp.insert(KnownHeader::AcceptRanges, b"bytes").unwrap();
+/// resp.insert(b"content-digest".as_slice(), b"sha-256=:AAAA:").unwrap();
+/// resp.insert(b"unencoded-digest".as_slice(), b"sha-256=:BBBB:").unwrap();
 /// apply_response_transcode(&mut resp, None, Some(b"br"), Some(412), TranscodeMode::RepresentationChange).unwrap();
 /// assert_eq!(resp.get(KnownHeader::ETag), Some(b"W/\"v1\"".as_slice()));
 /// assert_eq!(resp.get(KnownHeader::ContentEncoding), Some(b"br".as_slice()));
 /// assert_eq!(resp.get(KnownHeader::ContentLength), Some(b"412".as_slice()));
 /// assert!(resp.get(KnownHeader::AcceptRanges).is_none());
+/// assert!(resp.get(b"content-digest".as_slice()).is_none());
+/// assert!(resp.get(b"unencoded-digest".as_slice()).is_none());
+///
+/// let mut semantic = HeaderMap::new();
+/// semantic.insert(b"unencoded-digest".as_slice(), b"sha-256=:CCCC:").unwrap();
+/// apply_response_transcode(&mut semantic, None, None, Some(256), TranscodeMode::SemanticChange).unwrap();
+/// assert!(semantic.get(b"unencoded-digest".as_slice()).is_none());
 ///
 /// let mut guarded = HeaderMap::new();
 /// guarded.insert(KnownHeader::CacheControl, b"public, no-transform").unwrap();
@@ -199,7 +208,7 @@ pub fn apply_response_transcode(
     }
     let _ = resp_headers.remove(crate::KnownHeader::ContentRange);
     let _ = resp_headers.remove(crate::KnownHeader::AcceptRanges);
-    for &hdr in &INTEGRITY_DIGEST_HEADERS[..4] {
+    for &hdr in &INTEGRITY_DIGEST_HEADERS {
         let _ = resp_headers.remove(hdr);
     }
     Ok(())
