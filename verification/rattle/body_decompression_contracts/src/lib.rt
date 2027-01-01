@@ -355,5 +355,180 @@ pub fn decompression_guard_chunk_stream_ok(
     Some((total_in, total_out))
 }
 
+/// Stateful RFC 9110 §8.4 `Content-Encoding` chain scanner modeling
+/// `marbhttp-body/src/codec.rs::ContentEncoding`.
+/// Walks comma-separated encoding tokens with OWS trimming, rejecting empty tokens, non-tchar bytes,
+/// or layer counts exceeding `max_layers`, returning `Some(layer_count)`.
+#[total]
+pub fn content_encoding_chain_validate_loop(header: &[u8], max_layers: usize) -> Option<usize>
+    ensures { length header.now ≡ 0 → result ≡ None }
+    ensures { (cnt : ℕ) → result ≡ Some cnt → (1 ≤ cnt) × (cnt ≤ max_layers) }
+{
+    let n = header.len();
+    if n == 0 || max_layers == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut layers: usize = 0;
+    while i < n {
+        while i < n && (header[i] == b' ' || header[i] == b'\t') {
+            i += 1;
+        }
+        let tok_start = i;
+        while i < n && header[i] != b',' && header[i] != b' ' && header[i] != b'\t' {
+            let b = header[i];
+            let ok = (b >= b'a' && b <= b'z')
+                || (b >= b'A' && b <= b'Z')
+                || (b >= b'0' && b <= b'9')
+                || b == b'-'
+                || b == b'_'
+                || b == b'.';
+            if !ok {
+                return None;
+            }
+            i += 1;
+        }
+        if i == tok_start {
+            return None;
+        }
+        if layers >= max_layers {
+            return None;
+        }
+        layers += 1;
+        while i < n && (header[i] == b' ' || header[i] == b'\t') {
+            i += 1;
+        }
+        if i < n {
+            if header[i] != b',' {
+                return None;
+            }
+            i += 1;
+            if i == n {
+                return None;
+            }
+        }
+    }
+    if layers == 0 {
+        return None;
+    }
+    Some(layers)
+}
+
+/// Stateful streaming `BoundedDecoder` progress-trace verifier modeling
+/// `marbhttp-body/src/codec.rs::BoundedDecoder`.
+/// Verifies every step obeys `consumed[i] <= in_avail[i]`, `produced[i] <= out_cap[i]`, and
+/// cumulative output never exceeds `max_out`, returning `Some((total_consumed, total_produced))`.
+#[total]
+pub fn bounded_decoder_progress_stream_loop(
+    in_avail: &[usize],
+    consumed: &[usize],
+    out_cap: &[usize],
+    produced: &[usize],
+    max_out: usize,
+) -> Option<(usize, usize)>
+    requires { length in_avail.now ≡ length consumed.now }
+    requires { length in_avail.now ≡ length out_cap.now }
+    requires { length in_avail.now ≡ length produced.now }
+    ensures { (tc : ℕ) → (tp : ℕ) → result ≡ Some (tc, tp) → tp ≤ max_out }
+{
+    let n = in_avail.len();
+    if n != consumed.len() || n != out_cap.len() || n != produced.len() {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut total_in: usize = 0;
+    let mut total_out: usize = 0;
+    while i < n {
+        let c = consumed[i];
+        let p = produced[i];
+        if c > in_avail[i] || p > out_cap[i] {
+            return None;
+        }
+        if c > usize::MAX - total_in || p > max_out - total_out {
+            return None;
+        }
+        total_in += c;
+        total_out += p;
+        i += 1;
+    }
+    Some((total_in, total_out))
+}
+
+/// Stateful LZ77 sliding-window copy/overlap bounds verifier modeling
+/// `marbhttp-body/src/codec.rs::DeflateDecoder`.
+/// Processes paired `(lit_runs, match_lens, match_dists)` ensuring every match has
+/// `1 <= dist <= min(produced, window_size)` and cumulative output stays within `max_out`.
+#[total]
+pub fn lz77_window_copy_overlap_bounds(
+    lit_runs: &[usize],
+    match_lens: &[usize],
+    match_dists: &[usize],
+    window_size: usize,
+    max_out: usize,
+) -> Option<usize>
+    requires { length lit_runs.now ≡ length match_lens.now }
+    requires { length lit_runs.now ≡ length match_dists.now }
+    requires { 1 ≤ window_size }
+    ensures { (tot : ℕ) → result ≡ Some tot → tot ≤ max_out }
+{
+    let n = lit_runs.len();
+    if n != match_lens.len() || n != match_dists.len() || window_size == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut produced: usize = 0;
+    while i < n {
+        let lit = lit_runs[i];
+        if lit > max_out - produced {
+            return None;
+        }
+        produced += lit;
+        let mlen = match_lens[i];
+        let mdist = match_dists[i];
+        if mlen > 0 {
+            if mdist == 0 || mdist > window_size || mdist > produced {
+                return None;
+            }
+            if mlen > max_out - produced {
+                return None;
+            }
+            produced += mlen;
+        }
+        i += 1;
+    }
+    Some(produced)
+}
+
+/// Stateful 4-lane/8-byte/4-byte/1-byte CRC32 block-folding loop partition verifier modeling
+/// `marbhttp-body/src/codec.rs::crc32_4lane_block`.
+/// Partitions `buf` into 64-byte 4-lane blocks, 8-byte words, 4-byte words, and trailing bytes,
+/// returning `(blocks64, words8, tail_bytes)` and proving exact byte conservation (`64*b + 8*w + t == buf.len()`).
+#[total]
+pub fn crc32_chunked_fold_length_loop(buf: &[u8]) -> (usize, usize, usize)
+    ensures { result.0 * 64 + result.1 * 8 + result.2 ≡ length buf.now }
+    ensures { result.2 < 8 }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut blocks64: usize = 0;
+    while pos + 64 <= n {
+        pos += 64;
+        blocks64 += 1;
+    }
+    let mut words8: usize = 0;
+    while pos + 8 <= n {
+        pos += 8;
+        words8 += 1;
+    }
+    let mut tail: usize = 0;
+    while pos < n {
+        let _b = buf[pos];
+        pos += 1;
+        tail += 1;
+    }
+    (blocks64, words8, tail)
+}
+
+
 
 

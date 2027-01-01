@@ -1144,21 +1144,85 @@ fn httpbin_mh_505_corpus_and_505_holdout_differential_parity() {
 
 #[test]
 fn httpbin_mh_judge_py_differential_when_available() {
-    use std::process::{Command, Stdio};
-    let judge_py = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rattle-benchmark/tools/judge.py");
-    assert!(judge_py.is_file(), "expected judge.py at {}", judge_py.display());
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command, Stdio};
+
+    struct ChildGuard(Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let judge_py = manifest_dir.join("rattle-benchmark/tools/judge.py");
+    let run_tests_py = manifest_dir.join("rattle-benchmark/tools/run_tests.py");
+    let test_httpbin_py = manifest_dir.join("rattle-benchmark/test_httpbin.py");
+    let corpus_main = manifest_dir.join("rattle-benchmark/corpus.jsonl");
+    let corpus_holdout = manifest_dir.join("rattle-benchmark/corpus-holdout.jsonl");
+    for p in [&judge_py, &run_tests_py, &test_httpbin_py, &corpus_main, &corpus_holdout] {
+        assert!(p.is_file(), "expected rattle-benchmark artifact at {}", p.display());
+    }
+
+    // Always verify judge.py and run_tests.py CLI contracts even when optional Python deps are absent.
+    let judge_help = Command::new("python3").args(["-B", judge_py.to_str().expect("utf8 judge path"), "--help"]).output().expect("execute judge.py --help");
+    assert!(judge_help.status.success(), "judge.py --help failed: {}", String::from_utf8_lossy(&judge_help.stderr));
+    let judge_help_out = String::from_utf8_lossy(&judge_help.stdout);
+    for flag in ["--a", "--b", "--corpus", "--no-log"] {
+        assert!(judge_help_out.contains(flag), "judge.py --help missing {flag}: {judge_help_out}");
+    }
+    let tests_help = Command::new("python3").args(["-B", run_tests_py.to_str().expect("utf8 run_tests path"), "--help"]).output().expect("execute run_tests.py --help");
+    assert!(tests_help.status.success(), "run_tests.py --help failed: {}", String::from_utf8_lossy(&tests_help.stderr));
+    assert!(String::from_utf8_lossy(&tests_help.stdout).contains("--target"), "run_tests.py --help missing --target");
+
     let require_judge = std::env::var_os("MH_REQUIRE_JUDGE_PY").is_some_and(|v| v == "1");
-    let has_py_httpbin = Command::new("python3").args(["-B", "-c", "import httpbin, werkzeug, requests"]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|st| st.success());
-    if !has_py_httpbin {
+    let has_py_test_deps = Command::new("python3").args(["-B", "-c", "import werkzeug, requests"]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|st| st.success());
+    let has_py_httpbin = Command::new("python3").args(["-B", "-c", "import httpbin, werkzeug"]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|st| st.success());
+    if !has_py_test_deps && !has_py_httpbin {
         assert!(!require_judge, "MH_REQUIRE_JUDGE_PY=1 set but python3 httpbin/werkzeug/requests are not installed");
         return;
     }
+
     let srv = TestServer::start();
-    let target = format!("http://{}", srv.addr);
-    let out = Command::new("python3")
-        .args(["-B", judge_py.to_str().expect("utf8 judge path"), "--target", &target, "--corpus", "rattle-benchmark/corpus.jsonl"])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .output()
-        .expect("execute judge.py");
-    assert!(out.status.success(), "judge.py differential failed:\nstdout:\n{}\nstderr:\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let candidate = format!("http://{}", srv.addr);
+
+    // 1. Run the 122-test upstream test_httpbin.py suite over HTTP against httpbin_mh.
+    if has_py_test_deps {
+        let out = Command::new("python3")
+            .args(["-B", run_tests_py.to_str().expect("utf8 run_tests path"), "--target", &candidate, "--label", "httpbin_mh", "--no-log", "--verbose"])
+            .current_dir(&manifest_dir)
+            .output()
+            .expect("execute run_tests.py");
+        assert!(out.status.success(), "run_tests.py 122-test HTTP parity failed:\nstdout:\n{}\nstderr:\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    } else {
+        assert!(!require_judge, "MH_REQUIRE_JUDGE_PY=1 set but python3 werkzeug/requests are not installed");
+    }
+
+    // 2. Spawn the reference Python httpbin WSGI server and run judge.py on both 505-request corpora.
+    if !has_py_httpbin {
+        assert!(!require_judge, "MH_REQUIRE_JUDGE_PY=1 set but python3 httpbin/werkzeug are not installed");
+        return;
+    }
+    let ref_py = concat!(
+        "import httpbin, sys\n",
+        "from werkzeug.serving import make_server\n",
+        "srv = make_server('127.0.0.1', 0, httpbin.app, threaded=True)\n",
+        "print(f'READY http://127.0.0.1:{srv.server_port}', flush=True)\n",
+        "srv.serve_forever()\n"
+    );
+    let mut ref_child = ChildGuard(Command::new("python3").args(["-B", "-c", ref_py]).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().expect("spawn reference python httpbin server"));
+    let ref_stdout = ref_child.0.stdout.take().expect("reference server stdout");
+    let mut ready_line = String::new();
+    BufReader::new(ref_stdout).read_line(&mut ready_line).expect("read reference READY line");
+    let reference = ready_line.trim().strip_prefix("READY ").unwrap_or_else(|| panic!("invalid reference READY line: {ready_line:?}")).to_owned();
+
+    for (label, corpus_rel) in [("httpbin_mh-corpus", "rattle-benchmark/corpus.jsonl"), ("httpbin_mh-holdout", "rattle-benchmark/corpus-holdout.jsonl")] {
+        let out = Command::new("python3")
+            .args(["-B", judge_py.to_str().expect("utf8 judge path"), "--a", &reference, "--b", &candidate, "--label", label, "--corpus", corpus_rel, "--no-log"])
+            .current_dir(&manifest_dir)
+            .output()
+            .expect("execute judge.py");
+        assert!(out.status.success(), "judge.py differential failed for {corpus_rel}:\nstdout:\n{}\nstderr:\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    }
 }

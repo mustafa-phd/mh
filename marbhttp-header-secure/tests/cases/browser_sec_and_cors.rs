@@ -4,10 +4,10 @@ use marbhttp_header_secure::{
         SecFetchUser, XContentTypeOptions, XFrameOptions,
     },
     cors::{parse_origin, AccessControlAllowOrigin, CorsAllowedOrigins, CorsMethod, CorsMethodMask, CorsPolicy, CorsRejectReason},
-    decode_combined, ByteSink, ExtensiblePriority, Header, HeaderIndex, KnownHeader, SliceSink, Span, TypedHeader,
+    decode_combined, ExtensiblePriority, Header, HeaderIndex, KnownHeader, SliceSink, Span, TypedHeader,
 };
 
-use crate::common::enc_with;
+use crate::common::{assert_enc_err, enc_with};
 
 #[test]
 fn browser_security_headers_round_trip_and_errors() {
@@ -691,19 +691,15 @@ fn clear_site_data_parse_encode_and_errors() {
     assert_eq!(enc_with(16, |s| all.encode(s)), b"\"*\"");
 
     // Empty and invalid inputs
-    let mut all_buf = [0u8; 16];
     assert_eq!(ClearSiteData::parse(b""), Err(BrowserSecError::Empty));
     assert_eq!(ClearSiteData::parse(b"   "), Err(BrowserSecError::Empty));
-    assert_eq!(ClearSiteData::EMPTY.encode(&mut SliceSink::new(&mut all_buf)), Err(BrowserSecError::Empty));
+    assert_enc_err(16, BrowserSecError::Empty, |s| ClearSiteData::EMPTY.encode(s));
     for bad in [b"cache".as_slice(), b"*", b"\"CACHE\"", b"\"unknown\"", b"\"cache\",", b", \"cache\"", b"\"cache\" \"cookies\"", b"\"cache\"\r\n", b"\"\""] {
         assert_eq!(ClearSiteData::parse(bad), Err(BrowserSecError::InvalidValue), "bad={bad:?}");
     }
 
     // Undersized buffer triggers Overflow and rolls back cleanly.
-    let mut tiny = [0u8; 8];
-    let mut tiny_sink = SliceSink::new(&mut tiny);
-    assert_eq!((ClearSiteData::CACHE | ClearSiteData::COOKIES).encode(&mut tiny_sink), Err(BrowserSecError::Overflow));
-    assert_eq!(tiny_sink.len(), 0);
+    assert_enc_err(8, BrowserSecError::Overflow, |s| (ClearSiteData::CACHE | ClearSiteData::COOKIES).encode(s));
 }
 
 #[test]
@@ -717,7 +713,7 @@ fn permissions_policy_parse_builder_and_errors() {
     assert_eq!(enc_with(128, |s| pp.encode(s)), raw);
 
     // Undersized sink returns SinkOverflow.
-    assert_eq!(pp.encode(&mut SliceSink::new(&mut [0u8; 8])), Err(SinkOverflow));
+    assert_enc_err(8, SinkOverflow, |s| pp.encode(s));
 
     // Reject empty, non-inner-list items (other than `*`), invalid origins, parameters, and CTLs.
     assert_eq!(PermissionsPolicy::parse(b""), Err(BrowserSecError::Empty));
@@ -763,8 +759,8 @@ fn permissions_policy_parse_builder_and_errors() {
     // Builder rejects invalid origin and undersized sink.
     let bad_origins: [&[u8]; 1] = [b"not-an-origin"];
     let bad_builder = PermissionsPolicyBuilder::<4>::new().allow_origins(b"geolocation", &bad_origins).unwrap();
-    assert_eq!(bad_builder.encode(&mut SliceSink::new(&mut [0u8; 256])), Err(BrowserSecError::InvalidValue));
-    assert_eq!(built.encode(&mut SliceSink::new(&mut [0u8; 10])), Err(BrowserSecError::Overflow));
+    assert_enc_err(256, BrowserSecError::InvalidValue, |s| bad_builder.encode(s));
+    assert_enc_err(10, BrowserSecError::Overflow, |s| built.encode(s));
 
     // Duplicate keys follow RFC 9651 §3.2 ordered last-write-wins deduplication.
     let dedup = PermissionsPolicyBuilder::<4>::new().disallow(b"camera").unwrap().allow_self(b"microphone").unwrap().allow_all(b"camera").unwrap();
@@ -808,10 +804,7 @@ fn hardened_response_headers_nostd_emission() {
     }
 
     // Undersized SliceSink rolls back atomically.
-    let mut tiny = [0u8; 32];
-    let mut tiny_sink = SliceSink::new(&mut tiny);
-    assert_eq!(preset.write_http1_headers(&mut tiny_sink), Err(SinkOverflow));
-    assert_eq!(tiny_sink.len(), 0);
+    assert_enc_err(32, SinkOverflow, |s| preset.write_http1_headers(s));
 }
 
 #[cfg(feature = "alloc")]
@@ -890,14 +883,11 @@ fn permissions_policy_more_than_64_directives_dedup() {
     b = b.allow_all(&names[35]).unwrap();
     b = b.allow_self(&names[70]).unwrap();
 
-    let mut out = [0u8; 2048];
-    let mut sink = SliceSink::new(&mut out);
-    let n = b.encode(&mut sink).unwrap();
-    let encoded = &sink.as_slice()[..n];
-    assert_eq!(PermissionsPolicy::parse(encoded).unwrap().as_bytes(), encoded);
+    let encoded = enc_with(2048, |s| b.encode(s));
+    assert_eq!(PermissionsPolicy::parse(&encoded).unwrap().as_bytes(), encoded.as_slice());
 
     let mut count = 0usize;
-    for entry in marbhttp_header_secure::sfv::parse_dict(encoded) {
+    for entry in marbhttp_header_secure::sfv::parse_dict(&encoded) {
         let (key, member) = entry.unwrap();
         assert_eq!(key, &names[count][..]);
         match count {
@@ -959,10 +949,8 @@ fn browser_sec_o1_token_dispatch_and_staged_encoders() {
     // Multi-flush (>256B) + transactional rollback on overflow for StageSink-backed encoders
     let long_desc = [b'x'; 200];
     let metrics = [ServerTimingMetric::new(b"m1").with_dur(b"1.25").with_desc(&long_desc), ServerTimingMetric::new(b"m2").with_dur(b"2.50").with_desc(&long_desc)];
-    let mut big = [0u8; 600];
-    let mut sink = SliceSink::new(&mut big);
-    let n = encode_server_timing(&metrics, &mut sink).unwrap();
-    assert!(n > 400);
+    let st_wire = enc_with(600, |s| encode_server_timing(&metrics, s));
+    assert!(st_wire.len() > 400);
     let mut tiny = [0u8; 16];
     let mut tiny_sink = SliceSink::new(&mut tiny);
     tiny_sink.try_extend_from_slice(b"pre:").unwrap();
@@ -977,10 +965,7 @@ fn browser_sec_o1_token_dispatch_and_staged_encoders() {
         AltSvcEntry::new(b"h3", Some(b"edge-delta-04.cdn.example.com"), 443).with_max_age(86400).with_persist(true),
         AltSvcEntry::new(b"h2", Some(b"edge-epsilon-05.cdn.example.com"), 8443).with_max_age(3600),
     ];
-    let mut abig = [0u8; 512];
-    let mut asink = SliceSink::new(&mut abig);
-    let an = encode_entries(&entries, &mut asink).unwrap();
-    assert!(an > 256);
+    assert!(enc_with(512, |s| encode_entries(&entries, s)).len() > 256);
     let mut atiny = [0u8; 32];
     let mut atiny_sink = SliceSink::new(&mut atiny);
     atiny_sink.try_extend_from_slice(b"x:").unwrap();
@@ -992,21 +977,20 @@ fn browser_sec_o1_token_dispatch_and_staged_encoders() {
     let params = SignatureParams::new().with_created(1_700_000_000).with_keyid(b"k1");
     let val_a = [b'A'; 300];
     let val_b = [b'B'; 300];
-    let mut sbig = [0u8; 1024];
-    let mut ssink = SliceSink::new(&mut sbig);
-    let sn = encode_signature_base(
-        &comps,
-        &params,
-        |c| match c.name {
-            b"@method" => Some(b"POST".as_slice()),
-            b"x-payload-a" => Some(&val_a),
-            b"x-payload-b" => Some(&val_b),
-            _ => None,
-        },
-        &mut ssink,
-    )
-    .unwrap();
-    assert!(sn > 600);
+    let sbase = enc_with(1024, |s| {
+        encode_signature_base(
+            &comps,
+            &params,
+            |c| match c.name {
+                b"@method" => Some(b"POST".as_slice()),
+                b"x-payload-a" => Some(&val_a),
+                b"x-payload-b" => Some(&val_b),
+                _ => None,
+            },
+            s,
+        )
+    });
+    assert!(sbase.len() > 600);
     let mut stiny = [0u8; 64];
     let mut stiny_sink = SliceSink::new(&mut stiny);
     stiny_sink.try_extend_from_slice(b"ok").unwrap();
@@ -1026,16 +1010,11 @@ fn browser_sec_o1_token_dispatch_and_staged_encoders() {
     );
     assert_eq!(stiny_sink.as_slice(), b"ok");
 
-    let mut inp = [0u8; 256];
-    let mut inp_sink = SliceSink::new(&mut inp);
-    encode_signature_input(b"sig1", &comps, &params, &mut inp_sink).unwrap();
-    assert!(inp_sink.as_slice().starts_with(b"sig1=(\"@method\" \"x-payload-a\" \"x-payload-b\");created=1700000000;keyid=\"k1\""));
+    assert!(enc_with(256, |s| encode_signature_input(b"sig1", &comps, &params, s)).starts_with(b"sig1=(\"@method\" \"x-payload-a\" \"x-payload-b\");created=1700000000;keyid=\"k1\""));
 
     let raw_sig = [0xABu8; 64];
-    let mut sig_buf = [0u8; 128];
-    let mut sig_sink = SliceSink::new(&mut sig_buf);
-    encode_signature(b"sig1", &raw_sig, &mut sig_sink).unwrap();
-    assert!(sig_sink.as_slice().starts_with(b"sig1=:") && sig_sink.as_slice().ends_with(b":"));
+    let sig_bytes = enc_with(128, |s| encode_signature(b"sig1", &raw_sig, s));
+    assert!(sig_bytes.starts_with(b"sig1=:") && sig_bytes.ends_with(b":"));
 }
 
 #[cfg(feature = "alloc")]

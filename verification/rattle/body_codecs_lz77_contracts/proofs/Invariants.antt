@@ -3,19 +3,29 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.body_codecs_lz77_contracts.crate.given use
     brotli_bitreader_refill_bytes-given,
+    brotli_block_type_switch_loop-given,
+    brotli_inverse_mtf_transform_verify-given,
     brotli_metablock_commands_bound-given,
     brotli_metablock_window_advance-given,
+    brotli_prefix_code_kraft_check-given,
+    brotli_uncompressed_metablock_scan-given,
     deflate_dynamic_code_lengths_valid-given,
+    deflate_stored_blocks_frame_scan-given,
     find_multipart_dash_dash-given,
     gzip_header_skip_bounds-given,
+    gzip_member_header_and_crc_bounds-given,
     lz77_match_extend_len-given,
     scan_zstd_blocks_in_window-given,
     validate_lz77_backref_sequence-given,
+    zlib_header_and_adler32_scan-given,
+    zstd_block_header_chain_scan-given,
     zstd_fse_weight_sum_valid-given,
     zstd_parse_frame_header_slice-given,
+    zstd_repeat_offset_sequence_step-given,
+    zstd_rle_and_raw_literals_header_scan-given,
     zstd_sequence_exec_bounds-given
 from Rattle.body_codecs_lz77_contracts.specs use find_dash_dash_go, find_dash_dash_spec
-from RattleGenerated.Prelude use drop, length, ◌*◌, ◌+◌, ◌-◌, ◌≡◌, ◌≤◌
+from RattleGenerated.Prelude use drop, length, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
 
 abbrev pub find_multipart_dash_dash {𝓁} : find_multipart_dash_dash-given {𝓁, _}
 find_multipart_dash_dash = record {
@@ -154,3 +164,120 @@ deflate_dynamic_code_lengths_valid = record {
     × (now.kraft_cap ≤ 32768);
   loop-i-measure = λ now. length now.code_lens - now.i;
 }
+
+abbrev pub zstd_block_header_chain_scan {𝓁} : zstd_block_header_chain_scan-given {𝓁, _}
+zstd_block_header_chain_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.blocks ≤ now.pos);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub zstd_rle_and_raw_literals_header_scan {𝓁} : zstd_rle_and_raw_literals_header_scan-given {𝓁, _}
+zstd_rle_and_raw_literals_header_scan = record {
+  loop-k = λ now.
+    (now.n ≡ length now.buf.now)
+    × (1 ≤ now.hdr_len)
+    × (now.hdr_len ≤ 3)
+    × (now.hdr_len ≤ now.n)
+    × (now.k ≤ now.hdr_len);
+  loop-k-measure = λ now. now.hdr_len - now.k;
+}
+
+abbrev pub zstd_repeat_offset_sequence_step {𝓁} : zstd_repeat_offset_sequence_step-given {𝓁, _}
+zstd_repeat_offset_sequence_step = record {
+  loop-i = λ now.
+    (now.n ≡ length now.lit_lens.now)
+    × (now.n ≡ length now.offset_codes.now)
+    × (now.i ≤ now.n)
+    × (1 ≤ now.r1)
+    × (1 ≤ now.r2)
+    × (1 ≤ now.r3);
+  loop-i-measure = λ now. length now.lit_lens - now.i;
+}
+
+abbrev pub brotli_uncompressed_metablock_scan {𝓁} : brotli_uncompressed_metablock_scan-given {𝓁, _}
+brotli_uncompressed_metablock_scan = record {
+  loop-i = λ now.
+    (now.n ≡ length now.is_last.now)
+    × (now.n ≡ length now.is_uncomp.now)
+    × (now.n ≡ length now.mlens.now)
+    × (now.i ≤ now.n)
+    × (now.total ≤ now.max_out);
+  loop-i-measure = λ now. length now.is_last - now.i;
+}
+
+abbrev pub brotli_inverse_mtf_transform_verify {𝓁} : brotli_inverse_mtf_transform_verify-given {𝓁, _}
+brotli_inverse_mtf_transform_verify = record {
+  loop-q = λ now. now.q ≤ 256;
+  loop-q-measure = λ now. 256 - now.q;
+  loop-i = λ now.
+    (now.n ≡ length now.syms.now)
+    × (now.i ≤ now.n)
+    × (now.acc ≤ now.i * 255);
+  loop-i-measure = λ now. length now.syms - now.i;
+  loop-j = λ now. now.j ≤ 255;
+  loop-j-measure = λ now. now.j;
+}
+
+abbrev pub brotli_prefix_code_kraft_check {𝓁} : brotli_prefix_code_kraft_check-given {𝓁, _}
+brotli_prefix_code_kraft_check = record {
+  loop-i = λ now.
+    (now.n ≡ length now.code_lens.now)
+    × (now.i ≤ now.n)
+    × (now.nonzero ≤ now.i)
+    × (now.kraft ≤ 32768);
+  loop-i-measure = λ now. length now.code_lens - now.i;
+}
+
+abbrev pub brotli_block_type_switch_loop {𝓁} : brotli_block_type_switch_loop-given {𝓁, _}
+brotli_block_type_switch_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.codes.now)
+    × (now.i ≤ now.n)
+    × (1 ≤ now.num_types)
+    × (now.num_types ≤ 256)
+    × (now.curr < now.num_types)
+    × (now.prev < now.num_types);
+  loop-i-measure = λ now. length now.codes - now.i;
+}
+
+abbrev pub deflate_stored_blocks_frame_scan {𝓁} : deflate_stored_blocks_frame_scan-given {𝓁, _}
+deflate_stored_blocks_frame_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.total_out ≤ now.max_out)
+    × (now.total_out ≤ now.pos);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub zlib_header_and_adler32_scan {𝓁} : zlib_header_and_adler32_scan-given {𝓁, _}
+zlib_header_and_adler32_scan = record {
+  loop-i = λ now.
+    (now.n ≡ length now.payload.now)
+    × (now.i ≤ now.n)
+    × (now.s1 < 65521)
+    × (now.s2 < 65521);
+  loop-i-measure = λ now. length now.payload - now.i;
+}
+
+abbrev pub gzip_member_header_and_crc_bounds {𝓁} : gzip_member_header_and_crc_bounds-given {𝓁, _}
+gzip_member_header_and_crc_bounds = record {
+  loop-fn_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.body_end + 8 ≡ now.n)
+    × (10 ≤ now.pos)
+    × (now.pos ≤ now.fn_i)
+    × (now.fn_i ≤ now.body_end);
+  loop-fn_i-measure = λ now. now.body_end - now.fn_i;
+  loop-fc_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.body_end + 8 ≡ now.n)
+    × (10 ≤ now.pos)
+    × (now.pos ≤ now.fc_i)
+    × (now.fc_i ≤ now.body_end);
+  loop-fc_i-measure = λ now. now.body_end - now.fc_i;
+}
+

@@ -398,7 +398,7 @@ fn uri_abs_http_31_to_42_trailing_dot_and_edge_endings_no_oob() {
 }
 
 #[test]
-fn wave111_header_names_16_to_32_boundaries_and_bailouts() {
+fn header_names_16_to_32_boundaries_and_bailouts() {
     use crate::tiers::with_all_tiers;
     use marbhttp_header::span::{self, Error as SpanError, ParseError, Request, SecureError, SecureStatus};
 
@@ -435,7 +435,7 @@ fn wave111_header_names_16_to_32_boundaries_and_bailouts() {
 }
 
 #[test]
-fn wave111_numeric_host_port_on_short_and_med_secure_paths() {
+fn numeric_host_port_on_short_and_med_secure_paths() {
     use crate::tiers::with_all_tiers;
     use marbhttp_header::span::{self, Request, SecureError, SecureStatus};
 
@@ -466,7 +466,7 @@ fn wave111_numeric_host_port_on_short_and_med_secure_paths() {
 }
 
 #[test]
-fn wave111_tiny_1hdr_secure_responses_32_to_76_and_bailouts() {
+fn tiny_1hdr_secure_responses_32_to_76_and_bailouts() {
     use crate::tiers::with_all_tiers;
     use marbhttp_header::span::{self, ParseError, Response, SecureError, SecureResponseStatus};
 
@@ -498,7 +498,7 @@ fn wave111_tiny_1hdr_secure_responses_32_to_76_and_bailouts() {
 }
 
 #[test]
-fn wave113_uri_abs_http_ipv4_ipv6_and_long_host_boundaries() {
+fn uri_abs_http_ipv4_ipv6_and_long_host_boundaries() {
     use crate::tiers::with_all_tiers;
     use marbhttp_header::span::SecureError;
     use marbhttp_header::uri::{self, HostKind, TargetForm};

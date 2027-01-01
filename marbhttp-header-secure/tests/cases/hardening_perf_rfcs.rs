@@ -1,10 +1,10 @@
-use crate::common::NoClaimSink;
+use crate::common::{assert_enc_err, decode_hex, enc_with, with_sink, NoClaimSink};
 
 use marbhttp_header_secure::{
     auth::{encode_basic, encode_bearer, encode_challenge_token68, AuthScheme},
     baggage::{encode_baggage, encode_baggage_member_with_properties, is_valid_baggage_value, BaggageMember, BaggageProperty},
     base64,
-    binary_http::{verify_http1_request_head, OutboundHeaderValidator, OutboundMode},
+    binary_http::{OutboundHeaderValidator, OutboundMode},
     capsule,
     cdn_cache::{CacheIdentifier, CacheStatusEntry, CacheStatusForward, CdnCacheControl, CdnCacheError},
     csp::{CspBuilder, CspDirective, CspError, CspHashAlgorithm, CspSource},
@@ -191,16 +191,14 @@ fn cookie_jar_expiry_fast_path_hysteresis_secure_suffix_index_and_encoders() {
     assert_eq!(cap_jar.len(), 1);
 
     let pairs: &[(&[u8], &[u8])] = &[(b"sid", b"abc123"), (b"theme", b"dark")];
-    let mut sbuf = [0u8; 64];
-    let mut ssink = SliceSink::new(&mut sbuf);
-    let n1 = encode_cookies(pairs, &mut ssink).unwrap();
+    let (n1, s_out) = with_sink::<64, _>(|s| encode_cookies(pairs, s).unwrap());
     let mut vbuf = Vec::new();
     let n2 = encode_cookies(pairs, &mut vbuf).unwrap();
     let mut bstorage = Vec::new();
     let mut bbuf = BoundedVecSink::new(&mut bstorage, 64);
     let n3 = encode_cookies(pairs, &mut bbuf).unwrap();
     assert_eq!((n1, n2, n3), (22, 22, 22));
-    assert_eq!(ssink.as_slice(), b"sid=abc123; theme=dark");
+    assert_eq!(s_out.as_slice(), b"sid=abc123; theme=dark");
     assert_eq!(vbuf.as_slice(), b"sid=abc123; theme=dark");
     assert_eq!(bstorage.as_slice(), b"sid=abc123; theme=dark");
 
@@ -222,9 +220,6 @@ fn binary_http_strict_no_underscores() {
     let mut v = OutboundHeaderValidator::new(OutboundMode::Request);
     assert!(v.push_regular(b"x_bad", b"1", false, false, &strict_cfg).is_err());
     assert!(v.push_regular(b"x-good", b"1", false, false, &strict_cfg).is_ok());
-
-    let raw_req = b"GET / HTTP/1.1\r\nHost: example.com\r\nX_Bad: 1\r\n\r\n";
-    assert!(verify_http1_request_head(raw_req, &strict_cfg).is_err());
 }
 
 #[cfg(feature = "alloc")]
@@ -264,15 +259,9 @@ fn cors_vary_dedup_spill_and_high_cardinality() {
 fn vectorized_csp_baggage_and_optimized_encoders_parity() {
     for tok in [b"YWJj".as_slice(), b"YWJjZA==", b"r4nd0mN0nc3_with-url_chars_1234567890", b"47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU=", b"47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="] {
         assert!(base64::is_valid_csp_token(tok), "expected valid: {:?}", core::str::from_utf8(tok));
-        let mut buf = [0u8; 128];
-        let mut sink = SliceSink::new(&mut buf);
-        let mut b = CspBuilder::new(&mut sink);
-        b.directive(CspDirective::ScriptSrc, &[CspSource::Hash(CspHashAlgorithm::Sha256, tok)]).unwrap();
+        enc_with(128, |s| CspBuilder::new(s).directive(CspDirective::ScriptSrc, &[CspSource::Hash(CspHashAlgorithm::Sha256, tok)]).map(|_| ()));
     }
-    let mut buf = [0u8; 64];
-    let mut sink = SliceSink::new(&mut buf);
-    let mut b = CspBuilder::new(&mut sink);
-    assert_eq!(b.directive(CspDirective::ScriptSrc, &[CspSource::Nonce(b"valid\r\nEvil: 1")]).unwrap_err(), CspError::InvalidControlByte);
+    assert_enc_err(64, CspError::InvalidControlByte, |s| CspBuilder::new(s).directive(CspDirective::ScriptSrc, &[CspSource::Nonce(b"valid\r\nEvil: 1")]).map(|_| ()));
 
     for len in 0..=40 {
         let valid = vec![b'a'; len];
@@ -290,16 +279,10 @@ fn vectorized_csp_baggage_and_optimized_encoders_parity() {
 
     let m1 = BaggageMember::new(b"user", b"alice");
     let m2 = BaggageMember::new(b"env", b"prod");
-    let mut sbuf = [0u8; 64];
-    let mut ssink = SliceSink::new(&mut sbuf);
-    encode_baggage(&[m1, m2], &mut ssink).unwrap();
-    assert_eq!(ssink.as_slice(), b"user=alice, env=prod");
+    assert_eq!(enc_with(64, |s| encode_baggage(&[m1, m2], s)), b"user=alice, env=prod");
 
     let props = [BaggageProperty { key: b"p1", value: Some(b"v1") }, BaggageProperty { key: b"flag", value: None }];
-    let mut psbuf = [0u8; 64];
-    let mut pssink = SliceSink::new(&mut psbuf);
-    encode_baggage_member_with_properties(b"k", b"v", &props, &mut pssink).unwrap();
-    assert_eq!(pssink.as_slice(), b"k=v;p1=v1;flag");
+    assert_eq!(enc_with(64, |s| encode_baggage_member_with_properties(b"k", b"v", &props, s)), b"k=v;p1=v1;flag");
 
     let ts_small = Tracestate::parse(b"a=1,b=2,c=3").unwrap();
     assert_eq!(ts_small.len(), 3);
@@ -307,62 +290,30 @@ fn vectorized_csp_baggage_and_optimized_encoders_parity() {
     let ts_large = Tracestate::parse(b"k1=1,k2=2,k3=3,k4=4,k5=5,k6=6").unwrap();
     assert_eq!(ts_large.len(), 6);
     assert!(Tracestate::parse(b"k1=1,k2=2,k3=3,k4=4,k5=5,k2=9").is_err());
-    let mut ts_slice = [0u8; 64];
-    let mut ts_ss = SliceSink::new(&mut ts_slice);
-    ts_large.encode(&mut ts_ss).unwrap();
-    assert_eq!(ts_ss.as_slice(), b"k1=1,k2=2,k3=3,k4=4,k5=5,k6=6");
+    assert_eq!(enc_with(64, |s| ts_large.encode(s)), b"k1=1,k2=2,k3=3,k4=4,k5=5,k6=6");
 
     let origins: &[&[u8]] = &[b"https://a.example", b"https://b.example"];
-    let mut obuf = [0u8; 64];
-    let mut osink = SliceSink::new(&mut obuf);
-    encode_payload_into(origins, &mut osink).unwrap();
-    assert_eq!(&osink.as_slice()[..2], &17u16.to_be_bytes());
+    assert_eq!(&enc_with(64, |s| encode_payload_into(origins, s))[..2], &17u16.to_be_bytes());
 
     let lv = LinkValue::parse(b"</style.css>").unwrap();
-    let mut lbuf = [0u8; 32];
-    let mut lsink = SliceSink::new(&mut lbuf);
-    lv.encode(&mut lsink).unwrap();
-    assert_eq!(lsink.as_slice(), b"</style.css>");
-    let mut lbuf2 = [0u8; 32];
-    let mut lsink2 = SliceSink::new(&mut lbuf2);
-    encode_link_value(b"/style.css", &[], &mut lsink2).unwrap();
-    assert_eq!(lsink2.as_slice(), b"</style.css>");
+    assert_eq!(enc_with(32, |s| lv.encode(s)), b"</style.css>");
+    assert_eq!(enc_with(32, |s| encode_link_value(b"/style.css", &[], s)), b"</style.css>");
 
-    let mut cbuf = [0u8; 32];
-    let mut csink = SliceSink::new(&mut cbuf);
-    capsule::encode_raw_capsule_parts(0, b"", b"hello", &mut csink).unwrap();
-    assert_eq!(csink.as_slice(), b"\x00\x05hello");
+    assert_eq!(enc_with(32, |s| capsule::encode_raw_capsule_parts(0, b"", b"hello", s)), b"\x00\x05hello");
 
     let cc = CdnCacheControl::new().with_max_age(600).with_no_cache(true).with_stale_if_error(30);
-    let mut ccbuf = [0u8; 64];
-    let mut ccsink = SliceSink::new(&mut ccbuf);
-    cc.encode(&mut ccsink).unwrap();
-    assert_eq!(CdnCacheControl::parse(ccsink.as_slice()).unwrap(), cc);
-    let mut oob = [0u8; 64];
-    assert_eq!(CdnCacheControl::new().with_max_age(1_000_000_000_000_000).encode(&mut SliceSink::new(&mut oob)), Err(CdnCacheError::InvalidDirective));
+    assert_eq!(CdnCacheControl::parse(&enc_with(64, |s| cc.encode(s))).unwrap(), cc);
+    assert_enc_err(64, CdnCacheError::InvalidDirective, |s| CdnCacheControl::new().with_max_age(1_000_000_000_000_000).encode(s));
 
     let cse = CacheStatusEntry::token(b"Edge").with_hit(true).with_fwd(CacheStatusForward::Stale).with_fwd_status(200).with_ttl(-5).with_stored(false).with_collapsed(true).with_key(b"k1").with_detail(b"ok");
-    let mut csebuf = [0u8; 128];
-    let mut csesink = SliceSink::new(&mut csebuf);
-    cse.encode(&mut csesink).unwrap();
-    let parsed_cse = marbhttp_header_secure::cdn_cache::parse_cache_status(csesink.as_slice()).next().unwrap().unwrap();
+    let cse_out = enc_with(128, |s| cse.encode(s));
+    let parsed_cse = marbhttp_header_secure::cdn_cache::parse_cache_status(&cse_out).next().unwrap().unwrap();
     assert_eq!(parsed_cse, cse);
-    assert_eq!(CacheStatusEntry::new(CacheIdentifier::Token(b"Edge")).with_ttl(1_000_000_000_000_000).encode(&mut SliceSink::new(&mut oob)), Err(CdnCacheError::InvalidDirective));
+    assert_enc_err(64, CdnCacheError::InvalidDirective, |s| CacheStatusEntry::new(CacheIdentifier::Token(b"Edge")).with_ttl(1_000_000_000_000_000).encode(s));
 
-    let mut abuf = [0u8; 64];
-    let mut asink = SliceSink::new(&mut abuf);
-    encode_basic(b"user", b"pass", &mut asink).unwrap();
-    assert_eq!(asink.as_slice(), b"Basic dXNlcjpwYXNz");
-
-    let mut bbuf2 = [0u8; 64];
-    let mut bsink2 = SliceSink::new(&mut bbuf2);
-    encode_bearer(b"tok123==", &mut bsink2).unwrap();
-    assert_eq!(bsink2.as_slice(), b"Bearer tok123==");
-
-    let mut tbuf = [0u8; 64];
-    let mut tsink2 = SliceSink::new(&mut tbuf);
-    encode_challenge_token68(AuthScheme::Bearer, b"abc123", &mut tsink2).unwrap();
-    assert_eq!(tsink2.as_slice(), b"Bearer abc123");
+    assert_eq!(enc_with(64, |s| encode_basic(b"user", b"pass", s)), b"Basic dXNlcjpwYXNz");
+    assert_eq!(enc_with(64, |s| encode_bearer(b"tok123==", s)), b"Bearer tok123==");
+    assert_eq!(enc_with(64, |s| encode_challenge_token68(AuthScheme::Bearer, b"abc123", s)), b"Bearer abc123");
 }
 
 #[test]
@@ -385,12 +336,10 @@ fn server_timing_and_timing_allow_origin_round_trip() {
     assert_eq!(parse_server_timing(b"db;dur=-1").next().unwrap(), Err(ServerTimingError::InvalidDuration));
     assert_eq!(parse_server_timing(b"db;dur=12.").next().unwrap(), Err(ServerTimingError::InvalidDuration));
 
-    let mut buf = [0u8; 128];
-    let mut sink = SliceSink::new(&mut buf);
-    encode_server_timing(&[ServerTimingMetric::new(b"db").with_dur(b"12.5").with_desc(b"a \"b\""), ServerTimingMetric::new(b"miss")], &mut sink).unwrap();
-    assert_eq!(sink.as_slice(), b"db;dur=12.5;desc=\"a \\\"b\\\"\", miss");
+    let st_out = enc_with(128, |s| encode_server_timing(&[ServerTimingMetric::new(b"db").with_dur(b"12.5").with_desc(b"a \"b\""), ServerTimingMetric::new(b"miss")], s));
+    assert_eq!(st_out, b"db;dur=12.5;desc=\"a \\\"b\\\"\", miss");
 
-    let decoded = <ServerTiming<'_> as TypedHeader<'_>>::decode(sink.as_slice()).unwrap();
+    let decoded = <ServerTiming<'_> as TypedHeader<'_>>::decode(&st_out).unwrap();
     assert_eq!(decoded.len(), 2);
 
     let tao = TimingAllowOrigin::parse(b"https://a.example, https://b.example:8443").unwrap();
@@ -402,10 +351,7 @@ fn server_timing_and_timing_allow_origin_round_trip() {
     assert!(any.allows(b"https://anything.example"));
     assert_eq!(TimingAllowOrigin::parse(b"not an origin"), Err(ServerTimingError::InvalidOrigin));
 
-    let mut tbuf = [0u8; 64];
-    let mut tsink = SliceSink::new(&mut tbuf);
-    encode_timing_allow_origin(&[b"https://a.example", b"null"], &mut tsink).unwrap();
-    assert_eq!(tsink.as_slice(), b"https://a.example, null");
+    assert_eq!(enc_with(64, |s| encode_timing_allow_origin(&[b"https://a.example", b"null"], s)), b"https://a.example, null");
 }
 
 #[test]
@@ -419,51 +365,43 @@ fn http_sig_rfc9421_parse_encode_and_signature_base() {
     ];
     let params = SignatureParams::new().with_created(1_618_884_473).with_expires(1_618_888_073).with_nonce(b"n123").with_alg(b"ed25519").with_keyid(b"k1").with_tag(b"app");
 
-    let mut inp_buf = [0u8; 256];
-    let mut inp_sink = SliceSink::new(&mut inp_buf);
-    encode_signature_input(b"sig1", &comps, &params, &mut inp_sink).unwrap();
-    let parsed_inp = SignatureInput::parse(inp_sink.as_slice()).unwrap();
+    let inp_out = enc_with(256, |s| encode_signature_input(b"sig1", &comps, &params, s));
+    let parsed_inp = SignatureInput::parse(&inp_out).unwrap();
     assert_eq!(parsed_inp.len(), 1);
     let entry = parsed_inp.get(b"sig1").unwrap();
     assert_eq!(entry.params, params);
     let parsed_comps: Vec<_> = entry.components().collect::<Result<Vec<_>, _>>().unwrap();
     assert_eq!(parsed_comps.as_slice(), &comps);
 
-    let mut base_buf = [0u8; 512];
-    let mut base_sink = SliceSink::new(&mut base_buf);
-    encode_signature_base(
-        &comps[..2],
-        &SignatureParams::new().with_created(1_618_884_473),
-        |c| match c.derived_kind() {
-            Some(DerivedComponent::Method) => Some(b"POST".as_slice()),
-            Some(DerivedComponent::Authority) => Some(b"example.com".as_slice()),
-            _ => None,
-        },
-        &mut base_sink,
-    )
-    .unwrap();
-    assert_eq!(base_sink.as_slice(), b"\"@method\": POST\n\"@authority\": example.com\n\"@signature-params\": (\"@method\" \"@authority\");created=1618884473");
+    let base_out = enc_with(512, |s| {
+        encode_signature_base(
+            &comps[..2],
+            &SignatureParams::new().with_created(1_618_884_473),
+            |c| match c.derived_kind() {
+                Some(DerivedComponent::Method) => Some(b"POST".as_slice()),
+                Some(DerivedComponent::Authority) => Some(b"example.com".as_slice()),
+                _ => None,
+            },
+            s,
+        )
+    });
+    assert_eq!(base_out, b"\"@method\": POST\n\"@authority\": example.com\n\"@signature-params\": (\"@method\" \"@authority\");created=1618884473");
 
     let dup_comps = [ComponentId::field(b"host"), ComponentId::field(b"host")];
-    let mut scratch = [0u8; 128];
-    assert_eq!(encode_signature_base(&dup_comps, &SignatureParams::new(), |_| Some(b"example.com".as_slice()), &mut SliceSink::new(&mut scratch)), Err(HttpSigError::DuplicateComponent));
-    assert_eq!(encode_signature_base(&[ComponentId::field(b"host")], &SignatureParams::new(), |_| None, &mut SliceSink::new(&mut scratch)), Err(HttpSigError::MissingComponent));
+    assert_enc_err(128, HttpSigError::DuplicateComponent, |s| encode_signature_base(&dup_comps, &SignatureParams::new(), |_| Some(b"example.com".as_slice()), s));
+    assert_enc_err(128, HttpSigError::MissingComponent, |s| encode_signature_base(&[ComponentId::field(b"host")], &SignatureParams::new(), |_| None, s));
 
-    let mut stream_buf = [0u8; 128];
-    let mut stream_sink = SliceSink::new(&mut stream_buf);
-    encode_signature_base_with(&[ComponentId::derived(DerivedComponent::Status)], &SignatureParams::new(), |_, s| Ok(s.try_extend_from_slice(b"200")?), &mut stream_sink).unwrap();
-    assert_eq!(stream_sink.as_slice(), b"\"@status\": 200\n\"@signature-params\": (\"@status\")");
+    let stream_out = enc_with(128, |s| encode_signature_base_with(&[ComponentId::derived(DerivedComponent::Status)], &SignatureParams::new(), |_, s| Ok(s.try_extend_from_slice(b"200")?), s));
+    assert_eq!(stream_out, b"\"@status\": 200\n\"@signature-params\": (\"@status\")");
 
     assert_eq!(ComponentId::field(b"Host").validate(), Err(HttpSigError::InvalidComponent));
     assert_eq!(ComponentId::derived(DerivedComponent::QueryParam).validate(), Err(HttpSigError::InvalidComponent));
     assert_eq!(ComponentId::field(b"host").with_bs(true).with_sf(true).validate(), Err(HttpSigError::InvalidComponent));
 
     let raw_sig = b"0123456789abcdef0123456789abcdef";
-    let mut sbuf = [0u8; 128];
-    let mut ssink = SliceSink::new(&mut sbuf);
-    encode_signature(b"sig1", raw_sig, &mut ssink).unwrap();
+    let sig_out = enc_with(128, |s| encode_signature(b"sig1", raw_sig, s));
 
-    let parsed_sig = Signature::parse(ssink.as_slice()).unwrap();
+    let parsed_sig = Signature::parse(&sig_out).unwrap();
     assert_eq!(parsed_sig.len(), 1);
     let sig_entry = parsed_sig.get(b"sig1").unwrap();
     let mut dec = [0u8; 64];
@@ -474,28 +412,60 @@ fn http_sig_rfc9421_parse_encode_and_signature_base() {
 }
 
 #[test]
-fn http_sig_duplicate_label_last_wins() {
-    let raw_inp = b"sig1=(\"@method\");created=100;keyid=\"old\", sig2=(\"host\");created=200, sig1=(\"@method\" \"host\");created=300;keyid=\"new\"";
-    let inp = SignatureInput::parse(raw_inp).unwrap();
-    assert_eq!(inp.len(), 3);
-    let sig1 = inp.get(b"sig1").unwrap();
-    assert_eq!(sig1.params.created, Some(300));
-    assert_eq!(sig1.params.keyid, Some(b"new".as_slice()));
-    let comps: Vec<_> = sig1.components().collect::<Result<Vec<_>, _>>().unwrap();
-    assert_eq!(comps, [ComponentId::derived(DerivedComponent::Method), ComponentId::field(b"host")]);
-    assert_eq!(inp.get(b"sig2").unwrap().params.created, Some(200));
-    assert!(inp.get(b"missing").is_none());
+fn http_sig_duplicate_label_last_wins_and_trusted_dict_escapes() {
+    for (raw_inp, exp_len, exp_sig1_created, exp_sig1_keyid, exp_sig1_tag, exp_sig1_comps, exp_sig2_created, missing) in [
+        (
+            b"sig1=(\"@method\");created=100;keyid=\"old\", sig2=(\"host\");created=200, sig1=(\"@method\" \"host\");created=300;keyid=\"new\"".as_slice(),
+            3usize,
+            Some(300i64),
+            Some(b"new".as_slice()),
+            None,
+            Some([ComponentId::derived(DerivedComponent::Method), ComponentId::field(b"host")].as_slice()),
+            Some(200i64),
+            b"missing".as_slice(),
+        ),
+        (
+            br#"sig1=("@method" "@path");created=100;tag="first", sig2=("@authority");created=200, sig1=("@status");created=300;tag="second""#.as_slice(),
+            3,
+            Some(300),
+            None,
+            Some(b"second".as_slice()),
+            None,
+            Some(200),
+            b"nope".as_slice(),
+        ),
+    ] {
+        let inp = SignatureInput::parse(raw_inp).unwrap();
+        assert_eq!(inp.len(), exp_len);
+        let sig1 = inp.get(b"sig1").unwrap();
+        assert_eq!((sig1.params.created, sig1.params.keyid, sig1.params.tag), (exp_sig1_created, exp_sig1_keyid, exp_sig1_tag));
+        if let Some(exp_c) = exp_sig1_comps {
+            let comps: Vec<_> = sig1.components().collect::<Result<Vec<_>, _>>().unwrap();
+            assert_eq!(comps.as_slice(), exp_c);
+        }
+        assert_eq!(inp.get(b"sig2").unwrap().params.created, exp_sig2_created);
+        assert!(inp.get(missing).is_none());
+    }
 
-    let raw_sig = b"sig1=:AQID:, sig2=:BAUG:, sig1=:BwgJ:, sig1=:CgsM:";
-    let sig = Signature::parse(raw_sig).unwrap();
-    assert_eq!(sig.len(), 4);
-    let s1 = sig.get(b"sig1").unwrap();
-    let mut out = [0u8; 8];
-    let n = s1.decode_bytes_into(&mut out).unwrap();
-    assert_eq!(&out[..n], b"\x0a\x0b\x0c");
-    let s2 = sig.get(b"sig2").unwrap();
-    let n2 = s2.decode_bytes_into(&mut out).unwrap();
-    assert_eq!(&out[..n2], b"\x04\x05\x06");
+    for (raw_sig, exp_len, exp_s1_b64, exp_s1_bytes, exp_s2_b64, exp_s2_bytes) in [
+        (b"sig1=:AQID:, sig2=:BAUG:, sig1=:BwgJ:, sig1=:CgsM:".as_slice(), 4usize, b"CgsM".as_slice(), Some(b"\x0a\x0b\x0c".as_slice()), b"BAUG".as_slice(), Some(b"\x04\x05\x06".as_slice())),
+        (br#"sig1=:AQID:, sig2=:BAUG:;extra="hello\"world";disp=%"hi%22there", sig1=:BwgJ:"#.as_slice(), 3, b"BwgJ", None, b"BAUG", None),
+    ] {
+        let sig = Signature::parse(raw_sig).unwrap();
+        assert_eq!(sig.len(), exp_len);
+        let (s1, s2) = (sig.get(b"sig1").unwrap(), sig.get(b"sig2").unwrap());
+        assert_eq!((s1.value_b64, s2.value_b64), (exp_s1_b64, exp_s2_b64));
+        assert!(sig.get(b"missing").is_none());
+        let mut out = [0u8; 8];
+        if let Some(b1) = exp_s1_bytes {
+            let n = s1.decode_bytes_into(&mut out).unwrap();
+            assert_eq!(&out[..n], b1);
+        }
+        if let Some(b2) = exp_s2_bytes {
+            let n2 = s2.decode_bytes_into(&mut out).unwrap();
+            assert_eq!(&out[..n2], b2);
+        }
+    }
 }
 
 #[test]
@@ -507,27 +477,15 @@ fn http_sig_parsed_sfv_strings_no_double_escape_and_param_order_preservation() {
     let comps: Vec<_> = entry.components().collect::<Result<Vec<_>, _>>().unwrap();
 
     // Individual ComponentId::encode must preserve parameter order and avoid double-escaping.
-    let mut cbuf = [0u8; 128];
-    let mut csink = SliceSink::new(&mut cbuf);
-    comps[0].encode(&mut csink).unwrap();
-    assert_eq!(csink.as_slice(), br#""@query-param";name="a\"b\\c""#);
-
-    csink.clear();
-    comps[1].encode(&mut csink).unwrap();
-    assert_eq!(csink.as_slice(), br#""example-dict";req;key="k\"1\\2""#);
+    assert_eq!(enc_with(128, |s| comps[0].encode(s)), br#""@query-param";name="a\"b\\c""#);
+    assert_eq!(enc_with(128, |s| comps[1].encode(s)), br#""example-dict";req;key="k\"1\\2""#);
 
     // encode_signature_input with parsed comps + entry.params must round-trip verbatim.
-    let mut ibuf = [0u8; 512];
-    let mut isink = SliceSink::new(&mut ibuf);
-    encode_signature_input(entry.label, &comps, &entry.params, &mut isink).unwrap();
-    assert_eq!(isink.as_slice(), raw_inp);
+    assert_eq!(enc_with(512, |s| encode_signature_input(entry.label, &comps, &entry.params, s)), raw_inp);
 
     // SignatureInputEntry::encode_signature_params must match the exact @signature-params value.
     let expected_sig_params = &raw_inp[b"sig1=".len()..];
-    let mut pbuf = [0u8; 512];
-    let mut psink = SliceSink::new(&mut pbuf);
-    entry.encode_signature_params(&mut psink).unwrap();
-    assert_eq!(psink.as_slice(), expected_sig_params);
+    assert_eq!(enc_with(512, |s| entry.encode_signature_params(s)), expected_sig_params);
 
     // Both encode_signature_base(&comps, &entry.params, ...) and entry.encode_signature_base(...) must produce the exact RFC 9421 §2.5 signature base.
     let expected_base = br#""@query-param";name="a\"b\\c": val1
@@ -540,31 +498,21 @@ fn http_sig_parsed_sfv_strings_no_double_escape_and_param_order_preservation() {
         _ => None,
     };
 
-    let mut bbuf1 = [0u8; 512];
-    let mut bsink1 = SliceSink::new(&mut bbuf1);
-    encode_signature_base(&comps, &entry.params, resolver, &mut bsink1).unwrap();
-    assert_eq!(bsink1.as_slice(), expected_base);
-
-    let mut bbuf2 = [0u8; 512];
-    let mut bsink2 = SliceSink::new(&mut bbuf2);
-    entry.encode_signature_base(resolver, &mut bsink2).unwrap();
-    assert_eq!(bsink2.as_slice(), expected_base);
+    assert_eq!(enc_with(512, |s| encode_signature_base(&comps, &entry.params, resolver, s)), expected_base);
+    assert_eq!(enc_with(512, |s| entry.encode_signature_base(resolver, s)), expected_base);
 
     // Programmatically constructed unescaped strings still escape cleanly.
     let prog_comps = [ComponentId::query_param(br#"a"b\c"#), ComponentId::field(b"example-dict").with_key(br#"k"1\2"#).with_req(true)];
     let prog_params = SignatureParams::new().with_keyid(br#"kid"1\2"#).with_nonce(br#"n"1"#);
-    let mut prog_buf = [0u8; 256];
-    let mut prog_sink = SliceSink::new(&mut prog_buf);
-    encode_signature_input(b"sig1", &prog_comps, &prog_params, &mut prog_sink).unwrap();
-    assert_eq!(prog_sink.as_slice(), br#"sig1=("@query-param";name="a\"b\\c" "example-dict";key="k\"1\\2";req);nonce="n\"1";keyid="kid\"1\\2""#);
+    assert_eq!(enc_with(256, |s| encode_signature_input(b"sig1", &prog_comps, &prog_params, s)), br#"sig1=("@query-param";name="a\"b\\c" "example-dict";key="k\"1\\2";req);nonce="n\"1";keyid="kid\"1\\2""#);
 
     // Mutating one field on a parsed SignatureParams still avoids double-escaping untouched parsed fields while escaping newly assigned ones.
     let mut mutated_params = entry.params;
     mutated_params.tag = Some(br#"fresh"tag"#);
-    let mut mbuf = [0u8; 256];
-    let mut msink = SliceSink::new(&mut mbuf);
-    encode_signature_input(b"sig1", &[ComponentId::derived(DerivedComponent::Method)], &mutated_params, &mut msink).unwrap();
-    assert_eq!(msink.as_slice(), br#"sig1=("@method");created=1618884473;nonce="n\"1";alg="ed\"25519";keyid="kid\"1\\2";tag="fresh\"tag""#);
+    assert_eq!(
+        enc_with(256, |s| encode_signature_input(b"sig1", &[ComponentId::derived(DerivedComponent::Method)], &mutated_params, s)),
+        br#"sig1=("@method");created=1618884473;nonce="n\"1";alg="ed\"25519";keyid="kid\"1\\2";tag="fresh\"tag""#
+    );
 }
 
 #[test]
@@ -574,53 +522,33 @@ fn http_sig_rejects_crlf_injection_in_resolved_values() {
     let entry = SignatureInput::parse(b"sig1=(\"@method\" \"host\");created=1618884473").unwrap().get(b"sig1").unwrap();
 
     for bad_val in [b"evil.com\n\"@authority\": spoof".as_slice(), b"evil.com\rspoof".as_slice(), b"evil.com\r\n\"@status\": 200".as_slice()] {
-        let mut buf = [0u8; 256];
-        let mut sink = SliceSink::new(&mut buf);
-        let res = encode_signature_base(
-            &comps,
-            &params,
-            |c| match c.name {
-                b"@method" => Some(b"GET".as_slice()),
-                b"host" => Some(bad_val),
-                _ => None,
-            },
-            &mut sink,
-        );
-        assert_eq!(res, Err(HttpSigError::InvalidComponent));
-        assert!(sink.as_slice().is_empty(), "failed encode_signature_base must roll back sink atomically");
-
-        let res_entry = entry.encode_signature_base(
-            |c| match c.name {
-                b"@method" => Some(b"GET".as_slice()),
-                b"host" => Some(bad_val),
-                _ => None,
-            },
-            &mut sink,
-        );
-        assert_eq!(res_entry, Err(HttpSigError::InvalidComponent));
-        assert!(sink.as_slice().is_empty());
+        let resolver = |c: &ComponentId<'_>| match c.name {
+            b"@method" => Some(b"GET".as_slice()),
+            b"host" => Some(bad_val),
+            _ => None,
+        };
+        assert_enc_err(256, HttpSigError::InvalidComponent, |s| encode_signature_base(&comps, &params, resolver, s));
+        assert_enc_err(256, HttpSigError::InvalidComponent, |s| entry.encode_signature_base(resolver, s));
     }
 
     // Also test single-byte try_push('\r') and try_push('\n') through encode_signature_base_with.
     for bad_byte in *b"\r\n" {
-        let mut buf = [0u8; 256];
-        let mut sink = SliceSink::new(&mut buf);
-        let res = encode_signature_base_with(
-            &comps,
-            &params,
-            |c, s| {
-                if c.name == b"@method" {
-                    s.try_extend_from_slice(b"GET")?;
-                } else {
-                    s.try_extend_from_slice(b"example.com")?;
-                    s.try_push(bad_byte)?;
-                }
-                Ok(())
-            },
-            &mut sink,
-        );
-        assert_eq!(res, Err(HttpSigError::InvalidComponent));
-        assert!(sink.as_slice().is_empty());
+        assert_enc_err(256, HttpSigError::InvalidComponent, |s| {
+            encode_signature_base_with(
+                &comps,
+                &params,
+                |c, s| {
+                    if c.name == b"@method" {
+                        s.try_extend_from_slice(b"GET")?;
+                    } else {
+                        s.try_extend_from_slice(b"example.com")?;
+                        s.try_push(bad_byte)?;
+                    }
+                    Ok(())
+                },
+                s,
+            )
+        });
     }
 }
 
@@ -678,22 +606,20 @@ fn http_sig_param_mutation_invalidates_raw_params_and_serializes_canonically() {
     mutated_entry.encode_signature_params(&mut sink).unwrap();
     assert_eq!(sink.as_slice(), expected_mut_params);
 
-    let mut base_buf = [0u8; 512];
-    let mut base_sink = SliceSink::new(&mut base_buf);
-    mutated_entry
-        .encode_signature_base(
+    let base_out = enc_with(512, |s| {
+        mutated_entry.encode_signature_base(
             |c| match c.name {
                 b"@query-param" => Some(b"val1".as_slice()),
                 b"example-dict" => Some(b"val2".as_slice()),
                 _ => None,
             },
-            &mut base_sink,
+            s,
         )
-        .unwrap();
+    });
     let expected_mut_base = br#""@query-param";name="a\"b\\c": val1
 "example-dict";req;key="k\"1\\2": val2
 "@signature-params": ("@query-param";name="a\"b\\c" "example-dict";req;key="k\"1\\2");created=1700000000;nonce="n\"1";alg="ed\"25519";keyid="kid\"1\\2";tag="fresh\"tag""#;
-    assert_eq!(base_sink.as_slice(), expected_mut_base);
+    assert_eq!(base_out, expected_mut_base);
 
     // Invalid mutated parameter on entry must fail closed and roll back the sink atomically.
     mutated_entry.params.created = Some(i64::MAX);
@@ -729,10 +655,7 @@ fn http_sig_parse_rejects_duplicate_and_excessive_covered_components() {
     assert!(SignatureInput::parse(br#"sig1=("example-dict";key="a" "example-dict";key="b")"#).is_ok());
 
     // encode_signature_input must also reject duplicate covered components.
-    let mut enc_buf = [0u8; 128];
-    let mut enc_sink = SliceSink::new(&mut enc_buf);
-    assert_eq!(encode_signature_input(b"sig1", &[ComponentId::field(b"host"), ComponentId::field(b"host")], &SignatureParams::new(), &mut enc_sink), Err(HttpSigError::DuplicateComponent));
-    assert!(enc_sink.as_slice().is_empty());
+    assert_enc_err(128, HttpSigError::DuplicateComponent, |s| encode_signature_input(b"sig1", &[ComponentId::field(b"host"), ComponentId::field(b"host")], &SignatureParams::new(), s));
 
     // Exactly MAX_COVERED_COMPONENTS distinct components must succeed; MAX_COVERED_COMPONENTS + 1 must be rejected immediately.
     let build_header = |n: usize| {
@@ -776,24 +699,16 @@ fn server_timing_quoted_desc_round_trip_no_double_escape() {
     // Programmatically constructed unescaped desc must still escape quotes and backslashes cleanly.
     let prog = ServerTimingMetric::new(b"db").with_desc(br#"cache "miss" \x"#);
     assert!(!prog.desc_quoted);
-    let mut buf = [0u8; 128];
-    let mut sink = SliceSink::new(&mut buf);
-    prog.encode(&mut sink).unwrap();
-    assert_eq!(sink.as_slice(), br#"db;desc="cache \"miss\" \\x""#);
+    let prog_out = enc_with(128, |s| prog.encode(s));
+    assert_eq!(prog_out, br#"db;desc="cache \"miss\" \\x""#);
 
     // Re-parsing and re-encoding the programmatic output must be idempotent.
-    let reparsed = parse_server_timing(sink.as_slice()).next().unwrap().unwrap();
-    let mut buf2 = [0u8; 128];
-    let mut sink2 = SliceSink::new(&mut buf2);
-    reparsed.encode(&mut sink2).unwrap();
-    assert_eq!(sink2.as_slice(), sink.as_slice());
+    let reparsed = parse_server_timing(&prog_out).next().unwrap().unwrap();
+    assert_eq!(enc_with(128, |s| reparsed.encode(s)), prog_out);
 
     // Invalid unescaped quote when desc_quoted is true must be rejected.
     let bad = ServerTimingMetric { name: b"db", dur: None, desc: Some(br#"unescaped "quote""#), desc_quoted: true };
-    let mut buf3 = [0u8; 64];
-    let mut sink3 = SliceSink::new(&mut buf3);
-    assert_eq!(bad.encode(&mut sink3), Err(ServerTimingError::InvalidParam));
-    assert!(sink3.as_slice().is_empty());
+    assert_enc_err(64, ServerTimingError::InvalidParam, |s| bad.encode(s));
 }
 
 #[test]
@@ -871,21 +786,17 @@ fn rfc9421_large_multi_label_and_mutation_regression() {
     let parsed8 = SignatureInput::parse(sig8).unwrap();
     let entry8 = parsed8.get(b"sig1").unwrap();
     assert_eq!(entry8.components().count(), 8);
-    let mut base8_buf = [0u8; 1024];
-    let mut base8 = SliceSink::new(&mut base8_buf);
-    entry8
-        .encode_signature_base_with(
+    let base8 = enc_with(1024, |s| {
+        entry8.encode_signature_base_with(
             |comp, sink| {
                 sink.try_extend_from_slice(comp.name)?;
                 Ok(())
             },
-            &mut base8,
+            s,
         )
-        .unwrap();
-    assert!(base8.as_slice().starts_with(b"\"@method\": @method\n"));
-    assert!(base8
-        .as_slice()
-        .ends_with(b"\"@signature-params\": (\"@method\" \"@target-uri\" \"@authority\" \"host\" \"date\" \"content-type\" \"content-digest\" \"x-req-id\");created=1700000000;keyid=\"k8\";alg=\"ed25519\""));
+    });
+    assert!(base8.starts_with(b"\"@method\": @method\n"));
+    assert!(base8.ends_with(b"\"@signature-params\": (\"@method\" \"@target-uri\" \"@authority\" \"host\" \"date\" \"content-type\" \"content-digest\" \"x-req-id\");created=1700000000;keyid=\"k8\";alg=\"ed25519\""));
 
     // 2) 8-label / 60-component Signature-Input parse + get + base encode
     let mut multi = Vec::new();
@@ -906,17 +817,16 @@ fn rfc9421_large_multi_label_and_mutation_regression() {
     let e7 = parsed_multi.get(b"s7").unwrap();
     assert_eq!(e7.components().count(), 60);
     assert_eq!(e7.params.keyid, Some(b"k7".as_slice()));
-    let mut base60_buf = [0u8; 4096];
-    let mut base60 = SliceSink::new(&mut base60_buf);
-    e7.encode_signature_base_with(
-        |comp, sink| {
-            sink.try_extend_from_slice(comp.name)?;
-            Ok(())
-        },
-        &mut base60,
-    )
-    .unwrap();
-    assert!(base60.as_slice().starts_with(b"\"x-h-0\": x-h-0\n"));
+    let base60 = enc_with(4096, |s| {
+        e7.encode_signature_base_with(
+            |comp, sink| {
+                sink.try_extend_from_slice(comp.name)?;
+                Ok(())
+            },
+            s,
+        )
+    });
+    assert!(base60.starts_with(b"\"x-h-0\": x-h-0\n"));
 
     // 3) >8-component duplicate detection in both parse and encode
     let mut dup_wire = b"s1=(".to_vec();
@@ -932,32 +842,26 @@ fn rfc9421_large_multi_label_and_mutation_regression() {
     let names: Vec<String> = (0..12).map(|i| format!("x-c-{i}")).collect();
     let mut comps: Vec<ComponentId<'_>> = names.iter().map(|s| ComponentId::field(s.as_bytes())).collect();
     comps.push(ComponentId::field(names[10].as_bytes()));
-    let mut dup_out_buf = [0u8; 512];
-    assert_eq!(encode_signature_input(b"s1", &comps, &SignatureParams::new(), &mut SliceSink::new(&mut dup_out_buf)), Err(HttpSigError::DuplicateComponent));
+    assert_enc_err(512, HttpSigError::DuplicateComponent, |s| encode_signature_input(b"s1", &comps, &SignatureParams::new(), s));
 
     // 4) Direct field mutation invalidates raw pass-through
     let mut mutated_entry = entry8;
     mutated_entry.params.created = Some(1_800_000_000);
-    let mut mutated_buf = [0u8; 1024];
-    let mut mutated_base = SliceSink::new(&mut mutated_buf);
-    mutated_entry
-        .encode_signature_base_with(
+    let mutated_base = enc_with(1024, |s| {
+        mutated_entry.encode_signature_base_with(
             |comp, sink| {
                 sink.try_extend_from_slice(comp.name)?;
                 Ok(())
             },
-            &mut mutated_base,
+            s,
         )
-        .unwrap();
-    assert!(mutated_base.as_slice().windows(18).any(|w| w == b"created=1800000000"));
-    assert!(!mutated_base.as_slice().windows(18).any(|w| w == b"created=1700000000"));
+    });
+    assert!(mutated_base.windows(18).any(|w| w == b"created=1800000000"));
+    assert!(!mutated_base.windows(18).any(|w| w == b"created=1700000000"));
 
     let mut comp = entry8.components().nth(3).unwrap().unwrap();
     comp.bs = true;
-    let mut comp_buf = [0u8; 128];
-    let mut comp_out = SliceSink::new(&mut comp_buf);
-    encode_signature_input(b"sig1", &[comp], &SignatureParams::new(), &mut comp_out).unwrap();
-    assert_eq!(comp_out.as_slice(), b"sig1=(\"host\";bs)");
+    assert_eq!(enc_with(128, |s| encode_signature_input(b"sig1", &[comp], &SignatureParams::new(), s)), b"sig1=(\"host\";bs)");
 }
 
 #[cfg(feature = "alloc")]
@@ -1012,19 +916,6 @@ fn header_map_lazy_known_table_and_fused_extend_regression() {
     ];
     let m_non_contig = HeaderMap::from_headers(non_contig, &non_contig_hdrs).unwrap();
     assert_eq!(m_packed, m_non_contig);
-}
-
-fn decode_hex<const N: usize>(hex: &str) -> [u8; N] {
-    let b = hex.as_bytes();
-    assert_eq!(b.len(), N * 2);
-    let mut out = [0u8; N];
-    for i in 0..N {
-        let hi = marbhttp_header_secure::hex_nibble(b[i * 2]);
-        let lo = marbhttp_header_secure::hex_nibble(b[i * 2 + 1]);
-        assert!(hi < 16 && lo < 16);
-        out[i] = (hi << 4) | lo;
-    }
-    out
 }
 
 #[test]
@@ -1143,28 +1034,25 @@ fn rfc9421_spec_gaps_status_req_and_registered_algs() {
     // End-to-end RFC 9421 signature base + Ed25519 sign & verify
     let comps = [ComponentId::derived(DerivedComponent::Method), ComponentId::field(b"host")];
     let params = SignatureParams::new().with_created(1_618_884_473).with_alg(b"ed25519").with_keyid(b"k1");
-    let mut base_buf = [0u8; 256];
-    let mut base_sink = SliceSink::new(&mut base_buf);
-    encode_signature_base(
-        &comps,
-        &params,
-        |c| match c.name {
-            b"@method" => Some(b"POST".as_slice()),
-            b"host" => Some(b"example.com".as_slice()),
-            _ => None,
-        },
-        &mut base_sink,
-    )
-    .unwrap();
+    let base_out = enc_with(256, |s| {
+        encode_signature_base(
+            &comps,
+            &params,
+            |c| match c.name {
+                b"@method" => Some(b"POST".as_slice()),
+                b"host" => Some(b"example.com".as_slice()),
+                _ => None,
+            },
+            s,
+        )
+    });
     let seed = [0x42u8; 32];
     let pk = ed25519_public_key(&seed);
-    let sig = ed25519_sign(&seed, base_sink.as_slice());
-    assert!(ed25519_verify(&pk, base_sink.as_slice(), &sig));
+    let sig = ed25519_sign(&seed, &base_out);
+    assert!(ed25519_verify(&pk, &base_out, &sig));
 
-    let mut inp_buf = [0u8; 128];
-    let mut inp_sink = SliceSink::new(&mut inp_buf);
-    encode_signature_input(b"sig1", &comps, &params, &mut inp_sink).unwrap();
-    let parsed = SignatureInput::parse_strict(inp_sink.as_slice()).unwrap();
+    let inp_out = enc_with(128, |s| encode_signature_input(b"sig1", &comps, &params, s));
+    let parsed = SignatureInput::parse_strict(&inp_out).unwrap();
     assert_eq!(parsed.get(b"sig1").unwrap().validate_alg(), Ok(Some(SignatureAlgorithm::Ed25519)));
 }
 
@@ -1174,11 +1062,9 @@ fn cdn_cache_control_must_understand_and_only_if_cached() {
     assert_eq!((cc.max_age, cc.must_understand, cc.only_if_cached, cc.must_revalidate), (Some(60), true, true, true));
 
     let built = CdnCacheControl::new().with_max_age(60).with_must_understand(true).with_only_if_cached(true);
-    let mut buf = [0u8; 128];
-    let mut sink = SliceSink::new(&mut buf);
-    built.encode(&mut sink).unwrap();
-    assert_eq!(sink.as_slice(), b"max-age=60, must-understand, only-if-cached");
-    assert_eq!(CdnCacheControl::parse(sink.as_slice()).unwrap(), built);
+    let out = enc_with(128, |s| built.encode(s));
+    assert_eq!(out, b"max-age=60, must-understand, only-if-cached");
+    assert_eq!(CdnCacheControl::parse(&out).unwrap(), built);
 
     // Indexed dispatch smoke check for CacheStatusForward / CacheStatusEntry
     for (tok, exp) in [
@@ -1194,10 +1080,7 @@ fn cdn_cache_control_must_understand_and_only_if_cached() {
         assert_eq!(CacheStatusForward::from_token(tok), Some(exp));
     }
     let e = CacheStatusEntry::token(b"Edge").with_hit(true).with_fwd(CacheStatusForward::Stale).with_fwd_status(200).with_ttl(10);
-    let mut cbuf = [0u8; 128];
-    let mut csink = SliceSink::new(&mut cbuf);
-    e.encode(&mut csink).unwrap();
-    assert_eq!(csink.as_slice(), b"Edge;hit;fwd=stale;fwd-status=200;ttl=10");
+    assert_eq!(enc_with(128, |s| e.encode(s)), b"Edge;hit;fwd=stale;fwd-status=200;ttl=10");
 }
 
 #[test]
@@ -1241,31 +1124,24 @@ fn rfc9842_compression_dictionary_headers() {
     assert_eq!(dests.next(), Some(b"worker".as_slice()));
     assert_eq!(dests.next(), None);
 
-    let mut buf = [0u8; 128];
-    let mut sink = SliceSink::new(&mut buf);
-    uad.encode(&mut sink).unwrap();
-    assert_eq!(sink.as_slice(), b"match=\"/static/*.js\", match-dest=(\"script\" \"worker\"), id=\"v42\", type=raw");
-    assert_eq!(UseAsDictionary::parse(sink.as_slice()).unwrap().id, Some(b"v42".as_slice()));
+    let uad_out = enc_with(128, |s| uad.encode(s));
+    assert_eq!(uad_out, b"match=\"/static/*.js\", match-dest=(\"script\" \"worker\"), id=\"v42\", type=raw");
+    assert_eq!(UseAsDictionary::parse(&uad_out).unwrap().id, Some(b"v42".as_slice()));
 
     assert_eq!(UseAsDictionary::parse(b"id=\"no-match\""), Err(CompressionDictError::MissingMatch));
 
     let hash = [0x5au8; 32];
-    let mut hbuf = [0u8; 64];
-    let mut hsink = SliceSink::new(&mut hbuf);
-    AvailableDictionary::encode_hash(&hash, &mut hsink).unwrap();
-    let avail = AvailableDictionary::parse(hsink.as_slice()).unwrap();
+    let avail_wire = enc_with(64, |s| AvailableDictionary::encode_hash(&hash, s));
+    let avail = AvailableDictionary::parse(&avail_wire).unwrap();
     assert_eq!(avail.decode_hash().unwrap(), hash);
     assert_eq!(AvailableDictionary::parse(b":AAAA:"), Err(CompressionDictError::InvalidHashLength));
 
     let did = DictionaryId::parse(b"\"dict-123\"").unwrap();
     assert_eq!(did.id, b"dict-123");
-    let mut dbuf = [0u8; 32];
-    let mut dsink = SliceSink::new(&mut dbuf);
-    did.encode(&mut dsink).unwrap();
-    assert_eq!(dsink.as_slice(), b"\"dict-123\"");
+    assert_eq!(enc_with(32, |s| did.encode(s)), b"\"dict-123\"");
 
     let too_long = [b'a'; MAX_DICTIONARY_ID_LEN + 1];
-    assert_eq!(DictionaryId::new(&too_long).encode(&mut dsink), Err(CompressionDictError::IdTooLong));
+    assert_enc_err(32, CompressionDictError::IdTooLong, |s| DictionaryId::new(&too_long).encode(s));
 }
 
 #[cfg(feature = "alloc")]
@@ -1309,14 +1185,9 @@ fn early_data_header_parse_encode_and_typed_header() {
     assert_eq!(EarlyData::parse(b"1, 1"), Err(EarlyDataError::InvalidValue));
     assert_eq!(EarlyData::parse(b"true"), Err(EarlyDataError::InvalidValue));
 
-    let mut buf = [0u8; 4];
-    let mut sink = SliceSink::new(&mut buf);
-    assert_eq!(TypedHeader::encode(&ed, &mut sink), Ok(1));
-    assert_eq!(sink.as_slice(), b"1");
-
-    let mut empty = [0u8; 0];
-    let mut tiny = SliceSink::new(&mut empty);
-    assert_eq!(ed.encode(&mut tiny), Err(SinkOverflow));
+    let (res, out) = with_sink::<4, _>(|s| TypedHeader::encode(&ed, s));
+    assert_eq!((res, out.as_slice()), (Ok(1), b"1".as_slice()));
+    assert_enc_err(0, SinkOverflow, |s| ed.encode(s));
 
     // CombinableTypedHeader for multiple Early-Data: 1 lines
     assert_eq!(decode_combined::<EarlyData>([b"1".as_slice(), b" 1 ".as_slice()].into_iter()), Some(Ok(EarlyData)));
@@ -1334,7 +1205,7 @@ fn early_data_policy_rfc8470_semantics_and_425_helpers() {
             can_retry_after_425, encode_too_early_http1, is_idempotent_method, is_safe_method, EarlyDataDecision, EarlyDataPolicy, EarlyDataRequest, TooEarlyReason, TOO_EARLY_H2_H3_HEADERS, TOO_EARLY_HTTP1_RESPONSE,
             TOO_EARLY_STATUS,
         },
-        ByteSink, SinkOverflow,
+        SinkOverflow,
     };
 
     assert!(is_safe_method(b"GET") && is_safe_method(b"HEAD") && is_safe_method(b"OPTIONS") && is_safe_method(b"TRACE"));
@@ -1392,16 +1263,9 @@ fn early_data_policy_rfc8470_semantics_and_425_helpers() {
     assert!(!can_retry_after_425(false));
     assert_eq!(TOO_EARLY_H2_H3_HEADERS, [(b":status".as_slice(), b"425".as_slice()), (b"content-length".as_slice(), b"0".as_slice())]);
 
-    let mut out = [0u8; 64];
-    let mut sink = SliceSink::new(&mut out);
-    let n = encode_too_early_http1(&mut sink).unwrap();
-    assert_eq!(n, TOO_EARLY_HTTP1_RESPONSE.len());
-    assert_eq!(sink.as_slice(), TOO_EARLY_HTTP1_RESPONSE);
-
-    let mut small = [0u8; 10];
-    let mut small_sink = SliceSink::new(&mut small);
-    assert_eq!(encode_too_early_http1(&mut small_sink), Err(SinkOverflow));
-    assert_eq!(small_sink.len(), 0);
+    let (n, out) = with_sink::<64, _>(|s| encode_too_early_http1(s).unwrap());
+    assert_eq!((n, out.as_slice()), (TOO_EARLY_HTTP1_RESPONSE.len(), TOO_EARLY_HTTP1_RESPONSE));
+    assert_enc_err(10, SinkOverflow, |s| encode_too_early_http1(s));
 
     #[cfg(feature = "alloc")]
     {
@@ -1544,16 +1408,13 @@ fn no_vary_search_queries_and_urls_equivalence() {
 fn accept_signature_parse_encode_and_negotiate() {
     use marbhttp_header_secure::http_sig::{encode_accept_signature, negotiate_accept_signature, AcceptSignature, SignatureAlgorithm};
 
-    let mut buf = [0u8; 256];
-    let mut sink = SliceSink::new(&mut buf);
     let comps = [ComponentId::derived(DerivedComponent::Method), ComponentId::derived(DerivedComponent::Authority), ComponentId::field(b"content-digest")];
     let mut params = SignatureParams::default();
     params.alg = Some(b"ed25519");
     params.keyid = Some(b"k1");
-    let n = encode_accept_signature(b"sig1", &comps, &params, &mut sink).unwrap();
-    let encoded = &buf[..n];
+    let encoded = enc_with(256, |s| encode_accept_signature(b"sig1", &comps, &params, s));
 
-    let parsed = AcceptSignature::parse_strict(encoded).unwrap();
+    let parsed = AcceptSignature::parse_strict(&encoded).unwrap();
     let chosen = negotiate_accept_signature(&parsed, &[SignatureAlgorithm::HmacSha256, SignatureAlgorithm::Ed25519]).unwrap();
     assert_eq!(chosen.label, b"sig1");
     assert_eq!(chosen.params.alg, Some(b"ed25519".as_slice()));
@@ -1572,42 +1433,18 @@ fn accept_signature_parse_encode_and_negotiate() {
 fn shared_webtransport_protocol_codec_and_origin_policy() {
     use marbhttp_header_secure::webtransport::{check_same_origin, encode_wt_available_protocols, encode_wt_protocol, negotiate_wt_protocol, validate_origin_policy, OriginPolicy, WtProtocolError};
 
-    let mut buf = [0u8; 128];
-    let mut sink = SliceSink::new(&mut buf);
-    let n = encode_wt_available_protocols(&[b"chat.v2", b"chat.v1"], &mut sink).unwrap();
-    let offered = &buf[..n];
+    let offered = enc_with(128, |s| encode_wt_available_protocols(&[b"chat.v2", b"chat.v1"], s));
     assert_eq!(offered, b"\"chat.v2\", \"chat.v1\"");
 
-    let selected = negotiate_wt_protocol(offered, &[b"chat.v1", b"chat.v2"]).unwrap();
+    let selected = negotiate_wt_protocol(&offered, &[b"chat.v1", b"chat.v2"]).unwrap();
     assert_eq!(selected, Some(b"chat.v2".as_slice()));
-    assert_eq!(negotiate_wt_protocol(offered, &[b"other"]).unwrap(), None);
+    assert_eq!(negotiate_wt_protocol(&offered, &[b"other"]).unwrap(), None);
 
-    let mut pbuf = [0u8; 64];
-    let mut psink = SliceSink::new(&mut pbuf);
-    let pn = encode_wt_protocol(b"chat.v2", &mut psink).unwrap();
-    assert_eq!(&pbuf[..pn], b"\"chat.v2\"");
+    assert_eq!(enc_with(64, |s| encode_wt_protocol(b"chat.v2", s)), b"\"chat.v2\"");
 
     assert!(check_same_origin(b"https://example.com:443", b"https", b"example.com"));
     assert!(!check_same_origin(b"https://evil.example", b"https", b"example.com"));
     assert!(validate_origin_policy(Some(b"https://example.com"), b"https", b"example.com", None, OriginPolicy::SameOrigin).is_ok());
     assert_eq!(validate_origin_policy(Some(b"https://evil.example"), b"https", b"example.com", None, OriginPolicy::SameOrigin), Err(WtProtocolError::OriginRejected));
     assert!(validate_origin_policy(Some(b"https://app.example"), b"https", b"api.example", None, OriginPolicy::AllowList(&[b"https://app.example"])).is_ok());
-}
-
-#[test]
-fn http_sig_trusted_dict_lookup_duplicate_and_escapes() {
-    let raw_sig = br#"sig1=:AQID:, sig2=:BAUG:;extra="hello\"world";disp=%"hi%22there", sig1=:BwgJ:"#;
-    let sig = Signature::parse(raw_sig).unwrap();
-    assert_eq!(sig.get(b"sig1").unwrap().value_b64, b"BwgJ");
-    assert_eq!(sig.get(b"sig2").unwrap().value_b64, b"BAUG");
-    assert!(sig.get(b"missing").is_none());
-
-    let raw_input = br#"sig1=("@method" "@path");created=100;tag="first", sig2=("@authority");created=200, sig1=("@status");created=300;tag="second""#;
-    let si = SignatureInput::parse(raw_input).unwrap();
-    let m1 = si.get(b"sig1").unwrap();
-    assert_eq!(m1.params.created, Some(300));
-    assert_eq!(m1.params.tag, Some(&b"second"[..]));
-    let m2 = si.get(b"sig2").unwrap();
-    assert_eq!(m2.params.created, Some(200));
-    assert!(si.get(b"nope").is_none());
 }

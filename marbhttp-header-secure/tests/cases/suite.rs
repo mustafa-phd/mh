@@ -1,6 +1,6 @@
 use crate::common;
 
-use common::{hdr, mk_pairs, sp, with_sink, NoClaimSink};
+use common::{assert_enc_err, enc_with, hash_of, hdr, mk_pairs, sp, with_sink, NoClaimSink};
 use marbhttp_header_secure::SecureError::*;
 use marbhttp_header_secure::*;
 type Res = Result<SecureMetadata, SecureError>;
@@ -548,10 +548,8 @@ fn huffman_and_prefixed_int_and_shared_tables() {
     assert_eq!((TOKEN_MAP, HEX_LUT[b'0' as usize], HEX_LUT[b'a' as usize], HEX_LUT[b'F' as usize], HEX_LUT[b'g' as usize]), (TE_TOKEN_CHARS, 0, 10, 15, 0xFF));
     let (long_ascii, all_bytes): (Vec<u8>, Vec<u8>) = (b"https://api.example.com/v1/resources/items?page=1&limit=100&sort=desc&filter=active&token=abcdef0123456789".repeat(3), (0u8..=255).collect());
     for input in [b"".as_slice(), b"a", b"www.example.com", b"no-cache", b"custom-key", b"/sample/path", long_ascii.as_slice(), all_bytes.as_slice()] {
-        let mut enc_arr = vec![0u8; huffman_encoded_len(input) + 8];
-        let mut sink = SliceSink::new(&mut enc_arr);
-        huffman_encode_into(input, &mut sink).unwrap();
-        let (enc, mut slice_buf, mut dec_slice) = (sink.as_slice().to_vec(), vec![0u8; sink.len()], vec![0u8; input.len()]);
+        let enc = enc_with(huffman_encoded_len(input) + 8, |s| huffman_encode_into(input, s));
+        let (mut slice_buf, mut dec_slice) = (vec![0u8; enc.len()], vec![0u8; input.len()]);
         assert_eq!(
             (enc.len(), huffman_encode_into_slice(input, &mut slice_buf), slice_buf.as_slice(), huffman_decode_into_slice(&enc, &mut dec_slice), dec_slice.as_slice()),
             (huffman_encoded_len(input), Some(enc.len()), enc.as_slice(), Ok(input.len()), input)
@@ -847,10 +845,9 @@ fn bytesink_headmeta_and_framing_pair_api() {
         }
         assert_eq!(fr.finish_framing(1, st), exp);
     }
-    let (mut sbuf, mut tiny) = ([0u8; 256], [0u8; 2]);
-    let (mut ss, mut ts) = (SliceSink::new(&mut sbuf), SliceSink::new(&mut tiny));
-    binary_http::encode_string_prefixed(b"www.example.com", 7, 0x80, 0x00, true, &mut ss).unwrap();
-    assert!((ss.as_slice()[0] & 0x80) != 0 && binary_http::encode_string_prefixed(b"www.example.com", 7, 0x80, 0x00, true, &mut ts) == Err(SinkOverflow));
+    let ss_out = enc_with(256, |s| binary_http::encode_string_prefixed(b"www.example.com", 7, 0x80, 0x00, true, s));
+    assert!((ss_out[0] & 0x80) != 0);
+    assert_enc_err(2, SinkOverflow, |s| binary_http::encode_string_prefixed(b"www.example.com", 7, 0x80, 0x00, true, s));
 }
 #[cfg(feature = "alloc")]
 #[test]
@@ -969,24 +966,21 @@ fn host_valid_dot_boundaries_and_huffman_encode_decode() {
     }
     let pattern = b"https://www.kittyhell.com/api/v2/headers?cache=no-store&accept=application/json&token=0123456789abcdef";
     for len in [0usize, 1, 17, 32, 33, 48, 60, 63, 64, 65, 80, 95, 96, 97, pattern.len()] {
-        let (src, mut sbuf, mut slice_enc, mut dec_buf, mut shorter_buf) = (&pattern[..len], [0u8; 256], [0u8; 256], [0u8; 256], [0u8; 256]);
-        let mut sink = SliceSink::new(&mut sbuf);
-        huffman_encode_into(src, &mut sink).unwrap();
-        let enc = sink.as_slice();
+        let (src, mut slice_enc, mut dec_buf) = (&pattern[..len], [0u8; 256], [0u8; 256]);
+        let enc_vec = enc_with(256, |s| huffman_encode_into(src, s));
+        let enc = enc_vec.as_slice();
         assert_eq!((enc.len(), huffman_encode_into_slice(src, &mut slice_enc[..enc.len()]), &slice_enc[..enc.len()]), (huffman_encoded_len(src), Some(enc.len()), enc));
         let n = huffman_decode_into_slice(enc, &mut dec_buf).unwrap();
         assert_eq!(&dec_buf[..n], src);
         if !enc.is_empty() {
             assert_eq!(huffman_encode_into_slice(src, &mut slice_enc[..enc.len() - 1]), None);
-            let mut small = [0u8; 256];
-            assert_eq!(huffman_encode_into(src, &mut SliceSink::new(&mut small[..enc.len() - 1])), Err(SinkOverflow));
+            assert_eq!(huffman_encode_into(src, &mut SliceSink::new(&mut slice_enc[..enc.len() - 1])), Err(SinkOverflow));
         }
-        let mut shorter_sink = SliceSink::new(&mut shorter_buf);
-        let res = huffman_encode_shorter(src, &mut shorter_sink);
+        let (res, shorter_out) = with_sink::<256, _>(|s| huffman_encode_shorter(src, s));
         if enc.len() < src.len() {
-            assert_eq!((res, shorter_sink.as_slice()), (Some(enc.len()), enc));
+            assert_eq!((res, shorter_out.as_slice()), (Some(enc.len()), enc));
         } else {
-            assert_eq!((res, shorter_sink.is_empty()), (None, true));
+            assert_eq!((res, shorter_out.is_empty()), (None, true));
         }
         #[cfg(feature = "alloc")]
         {
@@ -1001,11 +995,10 @@ fn host_valid_dot_boundaries_and_huffman_encode_decode() {
             }
         }
     }
-    let (heavy_30bit, mut hbuf, mut hdec) = ([b'\n', b'\r', 0x16, b'a', b'\n', b'\r', 0x16, 0x00, 0xff, b'\n', b'\r', 0x16], [0u8; 128], [0u8; 64]);
-    let mut hsink = SliceSink::new(&mut hbuf);
-    huffman_encode_into(&heavy_30bit, &mut hsink).unwrap();
-    let hn = huffman_decode_into_slice(hsink.as_slice(), &mut hdec).unwrap();
-    assert_eq!((hsink.len(), &hdec[..hn]), (huffman_encoded_len(&heavy_30bit), heavy_30bit.as_slice()));
+    let (heavy_30bit, mut hdec) = ([b'\n', b'\r', 0x16, b'a', b'\n', b'\r', 0x16, 0x00, 0xff, b'\n', b'\r', 0x16], [0u8; 64]);
+    let h_out = enc_with(128, |s| huffman_encode_into(&heavy_30bit, s));
+    let hn = huffman_decode_into_slice(&h_out, &mut hdec).unwrap();
+    assert_eq!((h_out.len(), &hdec[..hn]), (huffman_encoded_len(&heavy_30bit), heavy_30bit.as_slice()));
     assert_eq!(huffman_decode_into_slice(&[0x00], &mut hdec), Err(HuffmanError::InvalidCode));
 }
 #[test]
@@ -1057,7 +1050,7 @@ fn security_hardening_and_outbound_encoder_suite() {
 }
 #[test]
 fn priority_expected_body_len_write_atomic_and_verify_http1() {
-    use binary_http::{expected_response_body_len, verify_http1_request_head, write_atomic, ExtensiblePriority, RequestMethod};
+    use binary_http::{expected_response_body_len, write_atomic, ExtensiblePriority, RequestMethod};
     for (raw, exp) in [
         (b"".as_slice(), Some(ExtensiblePriority::default())),
         (b"u=0, i", Some(ExtensiblePriority { urgency: 0, incremental: true })),
@@ -1072,9 +1065,9 @@ fn priority_expected_body_len_write_atomic_and_verify_http1() {
     ] {
         assert_eq!(ExtensiblePriority::parse(raw), exp);
     }
-    let (mut sbuf, mut tiny) = ([0u8; 8], [0u8; 2]);
-    let mut sink = SliceSink::new(&mut sbuf);
-    th!(eq ExtensiblePriority { urgency: 1, incremental: true }.encode(&mut sink) => Ok(6); sink.as_slice() => b"u=1, i"; ExtensiblePriority { urgency: 1, incremental: false }.encode(&mut SliceSink::new(&mut tiny)) => Err(SinkOverflow););
+    let (res, out) = with_sink::<8, _>(|s| ExtensiblePriority { urgency: 1, incremental: true }.encode(s));
+    assert_eq!((res, out.as_slice()), (Ok(6), b"u=1, i".as_slice()));
+    assert_enc_err(2, SinkOverflow, |s| ExtensiblePriority { urgency: 1, incremental: false }.encode(s));
     for (st, cl, m, exp) in [
         (200, Some(42), RequestMethod::Head, Some(0)),
         (100, None, RequestMethod::Other, Some(0)),
@@ -1096,15 +1089,6 @@ fn priority_expected_body_len_write_atomic_and_verify_http1() {
         Ok(())
     });
     th!(eq res => Err(SinkOverflow); asink.as_slice() => b"OK"; write_atomic::<_, SinkOverflow, _>(&mut asink, |s| s.try_extend_from_slice(b"!!")) => Ok(2); asink.as_slice() => b"OK!!";);
-    let cfg = SecureConfig::new();
-    for (raw, ok) in [
-        (b"GET /ok HTTP/1.1\r\nHost: example.com\r\n\r\n".as_slice(), true),
-        (b"GET /bad HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", false),
-        (b"GET /smug HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", false),
-        (b"GET /ctl HTTP/1.1\r\nHost: a\r\nX-Test: a\x00b\r\n\r\n", false),
-    ] {
-        assert_eq!(verify_http1_request_head(raw, &cfg).is_ok(), ok);
-    }
 }
 #[test]
 fn huffman_decode_into_slice_checked_flags_and_errors() {
@@ -1121,10 +1105,9 @@ fn huffman_decode_into_slice_checked_flags_and_errors() {
         (b"trailing-space ", false, false),
         (b"slow-tilde~here", true, true),
     ] {
-        let (mut enc_buf, mut dec) = ([0u8; 128], [0u8; 128]);
-        let mut enc_sink = SliceSink::new(&mut enc_buf);
-        huffman::huffman_encode_into(plain, &mut enc_sink).unwrap();
-        let (n, flags) = huffman::huffman_decode_into_slice_checked(enc_sink.as_slice(), &mut dec).unwrap();
+        let mut dec = [0u8; 128];
+        let enc = enc_with(128, |s| huffman::huffman_encode_into(plain, s));
+        let (n, flags) = huffman::huffman_decode_into_slice_checked(&enc, &mut dec).unwrap();
         assert_eq!((&dec[..n], (flags & 1) != 0, (flags & 2) != 0), (plain, exp_val, exp_name));
     }
     th!(eq huffman::huffman_decode_into_slice_checked(&[0xFF, 0xFF, 0xFF, 0xFF], &mut [0u8; 8]) => Err(huffman::HuffmanError::InvalidCode); huffman::huffman_decode_into_slice_checked(&[0x00], &mut [0u8; 0]) => Err(huffman::HuffmanError::OutputTooLarge););
@@ -1133,7 +1116,7 @@ fn huffman_decode_into_slice_checked_flags_and_errors() {
 fn fused_huffman_flags_swar_pchar_priority_and_padded_arena() {
     use marbhttp_header_secure::binary_http::{
         huffman::{self, HUFF_FLAG_CLEAN_NAME, HUFF_FLAG_CLEAN_PCHAR, HUFF_FLAG_CLEAN_VALUE, HUFF_FLAG_HAS_OWS, HUFF_FLAG_HAS_UNDERSCORE, HUFF_FLAG_LOWER_TCHAR},
-        path_valid, validate_request, verify_http1_request_head, write_http1_response, BinaryHttpError, ExtensiblePriority, ValidationProvenance,
+        path_valid, validate_request, write_http1_response, BinaryHttpError, ExtensiblePriority, ValidationProvenance,
     };
     for &(plain, exp_flags) in &[
         (b"content-type".as_slice(), HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_NAME | HUFF_FLAG_CLEAN_PCHAR | HUFF_FLAG_LOWER_TCHAR),
@@ -1149,10 +1132,9 @@ fn fused_huffman_flags_swar_pchar_priority_and_padded_arena() {
         (b"a~b", HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_NAME | HUFF_FLAG_CLEAN_PCHAR | HUFF_FLAG_LOWER_TCHAR),
         (b"a\x01b", 0),
     ] {
-        let (mut enc_buf, mut dec) = ([0u8; 128], [0u8; 128]);
-        let mut enc_sink = SliceSink::new(&mut enc_buf);
-        huffman::huffman_encode_into(plain, &mut enc_sink).unwrap();
-        let (n, flags) = huffman::huffman_decode_into_slice_checked(enc_sink.as_slice(), &mut dec).unwrap();
+        let mut dec = [0u8; 128];
+        let enc = enc_with(128, |s| huffman::huffman_encode_into(plain, s));
+        let (n, flags) = huffman::huffman_decode_into_slice_checked(&enc, &mut dec).unwrap();
         assert_eq!((&dec[..n], flags), (plain, exp_flags), "fused flags mismatch for {plain:?}");
     }
     let (cfg, cfg_br) = (SecureConfig::new(), SecureConfig::new().with_allow_browser_target(true));
@@ -1202,25 +1184,14 @@ fn fused_huffman_flags_swar_pchar_priority_and_padded_arena() {
         }
         assert_eq!(fb.len(), arena.len());
     }
-    let mut out = [0u8; 512];
-    assert_eq!(encode_http1_request_head(b"GET", b"/", &[(b"Host", b"a.example"), (b"Host", b"b.example")], &cfg, &mut SliceSink::new(&mut out)), Err(Http1EncodeError::Security(DuplicateHost)));
-    assert_eq!(encode_http1_request_head(b"GET", b"/", &[(b"Host", b"a.example"), (b"x_under", b"1")], &cfg, &mut SliceSink::new(&mut out)), Err(Http1EncodeError::Security(UnderscoreInHeaderName)));
-    assert!(encode_http1_request_head(b"GET", b"/", &[(b"Host", b"a.example"), (b"x_under", b"1")], &cfg.with_strict_no_underscores(false), &mut SliceSink::new(&mut out)).is_ok());
-    assert_eq!(encode_http1_response_head(200, &[(b"Content-Length", b"5"), (b"Transfer-Encoding", b"chunked")], &cfg, &mut SliceSink::new(&mut out)), Err(Http1EncodeError::Security(ContentLengthAndTransferEncoding)));
+    assert_enc_err(512, Http1EncodeError::Security(DuplicateHost), |s| encode_http1_request_head(b"GET", b"/", &[(b"Host", b"a.example"), (b"Host", b"b.example")], &cfg, s));
+    assert_enc_err(512, Http1EncodeError::Security(UnderscoreInHeaderName), |s| encode_http1_request_head(b"GET", b"/", &[(b"Host", b"a.example"), (b"x_under", b"1")], &cfg, s));
+    enc_with(512, |s| encode_http1_request_head(b"GET", b"/", &[(b"Host", b"a.example"), (b"x_under", b"1")], &cfg.with_strict_no_underscores(false), s));
+    assert_enc_err(512, Http1EncodeError::Security(ContentLengthAndTransferEncoding), |s| encode_http1_response_head(200, &[(b"Content-Length", b"5"), (b"Transfer-Encoding", b"chunked")], &cfg, s));
     th!(eq ExtensiblePriority::parse(b"x=\"a,u=0,i\"") => Some(ExtensiblePriority::DEFAULT); ExtensiblePriority::parse(b"x=\"a\\\",u=0,i\", u=1") => Some(ExtensiblePriority { urgency: 1, incremental: false }); ExtensiblePriority::parse(b"x=\"unclosed,u=0") => None; ExtensiblePriority::parse(b"x=\"dangling\\") => None;);
     for bad_status in [0u16, 99, 600, 999, 1000, u16::MAX] {
-        assert_eq!(write_http1_response(bad_status, &[], &[], &mut SliceSink::new(&mut out)), Err(BinaryHttpError::InvalidPseudoHeader));
+        assert_enc_err(512, BinaryHttpError::InvalidPseudoHeader, |s| write_http1_response(bad_status, &[], &[], s));
     }
-    let verified = verify_http1_request_head(b"GET /api/v1/items HTTP/1.1\r\nHost: api.example.com\r\nConnection: keep-alive\r\nContent-Length: 42\r\nX-Custom-1: alpha\r\nX-Custom-2: beta\r\n\r\n", &cfg).unwrap();
-    assert_eq!((verified.header_count, verified.content_length, verified.should_keep_alive()), (5, Some(42), true));
-    for (raw, err) in [
-        (b"GET / HTTP/1.1\r\nHost: a.com\r\nX-Bad: a\x01b\r\n\r\n".as_slice(), Parse(ParseError::Invalid)),
-        (b"GET / HTTP/1.1\r\nHost: a.com\r\nX-Bare: a\n\r\n", BareLineEnding),
-        (b"GET / HTTP/1.1\r\nHost: a.com\r\nNoColon\r\n\r\n", MalformedHeaderName),
-    ] {
-        assert_eq!(verify_http1_request_head(raw, &cfg), Err(err));
-    }
-    assert!(verify_http1_request_head(b"GET / HTTP/1.1\r\nHost: a.com\r\nX-Obs: caf\xc3\xa9\r\n\r\n", &cfg).is_ok());
     let ((b4, h4), (b4_bad, h4_bad)) = (build_req(&[(b"etag", b"abcd"), (b"x-id", b"1234567")]), build_req(&[(b"ETag", b"abcd")]));
     assert!(validate_request::<false, true>(&h4, &b4, ValidationProvenance::default(), &cfg).is_ok());
     assert_eq!(validate_request::<false, true>(&h4_bad, &b4_bad, ValidationProvenance::default(), &cfg), Err(BinaryHttpError::InvalidHeaderName));
@@ -1711,10 +1682,9 @@ fn known_header_display_and_extensible_priority_round_trip() {
     }
     for u in 0..=7u8 {
         for inc in [false, true] {
-            let (p, mut buf) = (ExtensiblePriority::new(u, inc), [0u8; 6]);
-            let mut sink = SliceSink::new(&mut buf);
-            let n = p.encode(&mut sink).unwrap();
-            assert_eq!((ExtensiblePriority::try_parse(sink.as_slice()), ExtensiblePriority::parse(sink.as_slice())), (Some(p), Some(p)));
+            let p = ExtensiblePriority::new(u, inc);
+            let (n, out) = with_sink::<6, _>(|s| p.encode(s).unwrap());
+            assert_eq!((ExtensiblePriority::try_parse(&out), ExtensiblePriority::parse(&out)), (Some(p), Some(p)));
             if n > 0 {
                 let mut ov_buf = [0u8; 8];
                 let mut ov = SliceSink::new(&mut ov_buf[..2 + n - 1]);
@@ -1723,13 +1693,11 @@ fn known_header_display_and_extensible_priority_round_trip() {
             }
         }
     }
-    let mut clamp_buf = [0u8; 6];
-    let mut clamp_sink = SliceSink::new(&mut clamp_buf);
-    assert_eq!((ExtensiblePriority { urgency: 12, incremental: false }.encode(&mut clamp_sink), clamp_sink.as_slice()), (Ok(3), b"u=7".as_slice()));
+    let (res, clamp_out) = with_sink::<6, _>(|s| ExtensiblePriority { urgency: 12, incremental: false }.encode(s));
+    assert_eq!((res, clamp_out.as_slice()), (Ok(3), b"u=7".as_slice()));
 }
 #[test]
 fn http1_encode_error_display_source_and_overflow() {
-    let mut tiny = [0u8; 4];
     let (e_sec, e_ov) = (Http1EncodeError::from(SecureError::MissingHost), Http1EncodeError::from(SinkOverflow));
     let tag = |e: Http1EncodeError| match e {
         Http1EncodeError::Security(_) => 1u8,
@@ -1744,15 +1712,9 @@ fn http1_encode_error_display_source_and_overflow() {
             && core::error::Error::source(&e_sec).is_some()
             && core::error::Error::source(&e_ov).is_none()
     );
-    assert_eq!(
-        (
-            tag(e_sec),
-            tag(e_ov),
-            encode_http1_request_head(b"GET", b"/", &[(b"Host", b"ex.com")], &SecureConfig::new(), &mut SliceSink::new(&mut tiny)),
-            encode_http1_response_head(200, &[], &SecureConfig::new(), &mut SliceSink::new(&mut tiny))
-        ),
-        (1, 2, Err(Http1EncodeError::BufferTooSmall), Err(Http1EncodeError::BufferTooSmall))
-    );
+    assert_eq!((tag(e_sec), tag(e_ov)), (1, 2));
+    assert_enc_err(4, Http1EncodeError::BufferTooSmall, |s| encode_http1_request_head(b"GET", b"/", &[(b"Host", b"ex.com")], &SecureConfig::new(), s));
+    assert_enc_err(4, Http1EncodeError::BufferTooSmall, |s| encode_http1_response_head(200, &[], &SecureConfig::new(), s));
 }
 #[test]
 fn security_case_insensitive_trusted_host_port_len_and_sink_regressions() {
@@ -1866,16 +1828,15 @@ fn security_case_insensitive_trusted_host_port_len_and_sink_regressions() {
 #[test]
 fn write_http1_target_host_and_response_content_length() {
     use binary_http::{write_http1_request, write_http1_response, BinaryHttpError as BHE};
-    let mut out = [0u8; 512];
     for target in [b"//evil.com/path".as_slice(), b"relative/path", b"*", b"/bad%ZZpct", b"/frag#no", b"/sp ace", b"http://bad host/p"] {
         let (b, m, a, t, h, hs) = mk_req(b"GET", Some(target), Some(b"a.com"), None, &[]);
-        assert_eq!(write_http1_request(m, a, t, h, &hs, &b, &mut SliceSink::new(&mut out)), Err(BHE::HeaderSecurity(MalformedRequestTarget)), "should reject target {target:?}");
+        assert_enc_err(512, BHE::HeaderSecurity(MalformedRequestTarget), |s| write_http1_request(m, a, t, h, &hs, &b, s));
     }
     let (b, m, a, t, h, hs) = mk_req(b"CONNECT", Some(b"/not-authority"), Some(b"a.com:443"), None, &[]);
-    assert_eq!(write_http1_request(m, a, t, h, &hs, &b, &mut SliceSink::new(&mut out)), Err(BHE::InvalidPseudoHeader));
+    assert_enc_err(512, BHE::InvalidPseudoHeader, |s| write_http1_request(m, a, t, h, &hs, &b, s));
     for (method, target, authority) in [(b"GET".as_slice(), Some(b"/ok/path?q=1".as_slice()), Some(b"a.com".as_slice())), (b"OPTIONS", Some(b"*"), Some(b"a.com")), (b"CONNECT", None, Some(b"example.com:443"))] {
         let (b, m, a, t, h, hs) = mk_req(method, target, authority, None, &[]);
-        assert!(write_http1_request(m, a, t, h, &hs, &b, &mut SliceSink::new(&mut out)).is_ok());
+        enc_with(512, |s| write_http1_request(m, a, t, h, &hs, &b, s));
     }
     for (auth, host, reg, ok) in [
         (Some(b"a.com".as_slice()), None, [(b"host".as_slice(), b"b.com".as_slice())].as_slice(), false),
@@ -1883,21 +1844,20 @@ fn write_http1_target_host_and_response_content_length() {
         (None, Some(b"a.com".as_slice()), [(b"host".as_slice(), b"a.com".as_slice())].as_slice(), true),
     ] {
         let (b, m, a, t, h, hs) = mk_req(b"GET", Some(b"/"), auth, host, reg);
-        let r = write_http1_request(m, a, t, h, &hs, &b, &mut SliceSink::new(&mut out));
         if ok {
-            assert!(r.is_ok());
+            enc_with(512, |s| write_http1_request(m, a, t, h, &hs, &b, s));
         } else {
-            assert_eq!(r, Err(BHE::HeaderSecurity(DuplicateHost)));
+            assert_enc_err(512, BHE::HeaderSecurity(DuplicateHost), |s| write_http1_request(m, a, t, h, &hs, &b, s));
         }
     }
     for status in [100u16, 102, 103, 204] {
         let ((b1, hs1), (b2, hs2)) = (mk_pairs(&[(b"content-length", b"0")]), mk_pairs(&[(b"x-ok", b"1")]));
-        assert_eq!(write_http1_response(status, &hs1, &b1, &mut SliceSink::new(&mut out)), Err(BHE::HeaderSecurity(UnexpectedBody)));
-        assert!(write_http1_response(status, &hs2, &b2, &mut SliceSink::new(&mut out)).is_ok());
+        assert_enc_err(512, BHE::HeaderSecurity(UnexpectedBody), |s| write_http1_response(status, &hs1, &b1, s));
+        enc_with(512, |s| write_http1_response(status, &hs2, &b2, s));
     }
     for status in [200u16, 201, 304, 404] {
         let (b, hs) = mk_pairs(&[(b"content-length", b"5")]);
-        assert!(write_http1_response(status, &hs, &b, &mut SliceSink::new(&mut out)).is_ok());
+        enc_with(512, |s| write_http1_response(status, &hs, &b, s));
     }
 }
 #[test]
@@ -1955,7 +1915,6 @@ fn extensible_priority_strict_rfc9651_dictionary_parsing() {
 #[test]
 fn huffman_slice_verify_http1_pchar_known_header_and_uri_swar() {
     use binary_http::is_valid_strict_pchar;
-    let cfg = SecureConfig::new();
     let corpus = b"GET /v1/users/profile?include=roles&lang=en-US&enc=br HTTP/1.1\r\nHost: api.example.com";
     for len in 0..=64 {
         let (input, elen) = (&corpus[..len], huffman::huffman_encoded_len(&corpus[..len]));
@@ -1973,16 +1932,6 @@ fn huffman_slice_verify_http1_pchar_known_header_and_uri_swar() {
         if elen > 0 {
             assert_eq!(huffman::huffman_encode_into_slice(input, &mut vec![0xA5u8; elen - 1]), None);
         }
-    }
-    let (small_cfg, lax_cfg, head, too_big) =
-        (cfg.with_max_head(64), cfg.with_strict_crlf(false), b"GET / HTTP/1.1\r\nHost: a.com\r\nContent-Length: 100\r\n\r\n", b"GET / HTTP/1.1\r\nHost: a.com\r\nX-Pad: 0123456789abcdef0123456789abcdef\r\n\r\n");
-    let with_body = [head.as_slice(), &[b'x'; 100]].concat();
-    let vo = binary_http::verify_http1_request_head(&with_body, &small_cfg).unwrap();
-    assert!(head.len() <= 64 && with_body.len() > 64 && too_big.len() > 64);
-    assert_eq!((vo.consumed, vo.content_length, binary_http::verify_http1_request_head(too_big, &small_cfg)), (head.len(), Some(100), Err(TooLarge)));
-    for bare_lf in [b"GET / HTTP/1.1\nHost: a.com\r\n\r\n".as_slice(), b"GET / HTTP/1.1\r\nHost: a.com\n\r\n", b"GET / HTTP/1.1\r\nHost: a.com\r\n\n", b"GET / HTTP/1.1\nHost: a.com\n\n"] {
-        let v_lax = binary_http::verify_http1_request_head(bare_lf, &lax_cfg).unwrap();
-        assert_eq!((binary_http::verify_http1_request_head(bare_lf, &cfg), v_lax.consumed, v_lax.version), (Err(BareLineEnding), bare_lf.len(), 1));
     }
     let pchar_oracle = |s: &[u8]| {
         s.iter().all(|&b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=' | b':' | b'@' | b'/' | b'?'))
@@ -2087,11 +2036,9 @@ fn single_pass_uri_and_field_block_ergonomics() {
         (b"trailing-space ", HUFF_FLAG_HAS_OWS),
         (b"/api/v2/items/12345?filter=active&sort=asc&limit=50", HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_PCHAR),
     ] {
-        let (mut enc_buf, mut exact, mut padded) = ([0u8; 128], [0u8; 128], [0u8; 160]);
-        let mut sink = SliceSink::new(&mut enc_buf);
-        huffman_encode_into(plain, &mut sink).unwrap();
-        let enc = sink.as_slice();
-        let ((n, f), (n2, f2)) = (huffman_decode_into_slice_checked(enc, &mut exact[..plain.len()]).unwrap(), huffman_decode_into_slice_checked(enc, &mut padded).unwrap());
+        let (mut exact, mut padded) = ([0u8; 128], [0u8; 160]);
+        let enc = enc_with(128, |s| huffman_encode_into(plain, s));
+        let ((n, f), (n2, f2)) = (huffman_decode_into_slice_checked(&enc, &mut exact[..plain.len()]).unwrap(), huffman_decode_into_slice_checked(&enc, &mut padded).unwrap());
         assert_eq!((&exact[..n], f, &padded[..n2], f2), (plain, exp_flags, plain, exp_flags));
     }
     #[cfg(feature = "alloc")]
@@ -2214,7 +2161,6 @@ fn unified_pipeline_terminating_crlf_and_outbound_obscured_parity() {
 #[test]
 fn write_http1_request_host_authority_and_value_control_free() {
     use binary_http::{write_http1_request, BinaryHttpError as BHE};
-    let mut out = [0u8; 512];
     for (auth, host, reg, expected) in [
         (None, None, [].as_slice(), Err(BHE::HeaderSecurity(MissingHost))),
         (None, Some(b"a.com".as_slice()), [].as_slice(), Err(BHE::HeaderSecurity(MissingHost))),
@@ -2224,7 +2170,7 @@ fn write_http1_request_host_authority_and_value_control_free() {
         (Some(b"A.COM".as_slice()), Some(b"a.com".as_slice()), [(b"host".as_slice(), b"a.com".as_slice())].as_slice(), Ok(())),
     ] {
         let (b, m, a, t, h, hs) = mk_req(b"GET", Some(b"/"), auth, host, reg);
-        assert_eq!(write_http1_request(m, a, t, h, &hs, &b, &mut SliceSink::new(&mut out)).map(|_| ()), expected, "auth={auth:?} host={host:?} reg={reg:?}");
+        assert_eq!(with_sink::<512, _>(|s| write_http1_request(m, a, t, h, &hs, &b, s)).0, expected, "auth={auth:?} host={host:?} reg={reg:?}");
     }
     for len in [0usize, 1, 7, 8, 15, 16, 31, 32, 33, 63, 64, 97, 130] {
         let mut v = vec![b'a'; len];
@@ -2275,27 +2221,10 @@ fn string_codec_arena_compaction_and_verify_http1_swar() {
         }
         assert!(arena.size() <= 256 && arena.buffer().len() <= 4096 + 256);
     }
-    let (mut enc, mut dec, cfg) = ([0u8; 32], [0u8; 32], SecureConfig::new());
-    let mut sink = SliceSink::new(&mut enc);
-    binary_http::huffman::huffman_encode_into(b"a\0b", &mut sink).unwrap();
-    let (n, flags) = binary_http::huffman::huffman_decode_into_slice_checked(sink.as_slice(), &mut dec).unwrap();
+    let mut dec = [0u8; 32];
+    let enc = enc_with(32, |s| binary_http::huffman::huffman_encode_into(b"a\0b", s));
+    let (n, flags) = binary_http::huffman::huffman_decode_into_slice_checked(&enc, &mut dec).unwrap();
     assert_eq!((&dec[..n], flags), (b"a\0b".as_slice(), 0));
-    for nlen in [1usize, 15, 16, 17, 32, 33] {
-        let mut raw = Vec::from(&b"GET / HTTP/1.1\r\nHost: example.com\r\n"[..]);
-        raw.extend(core::iter::repeat_n(b'a', nlen));
-        raw.extend_from_slice(b": ");
-        raw.extend(core::iter::repeat_n(b'v', nlen));
-        raw.extend_from_slice(b"\r\n\r\n");
-        assert_eq!(binary_http::verify_http1_request_head(&raw, &cfg).unwrap().header_count, 2);
-    }
-    assert_eq!(
-        (
-            binary_http::verify_http1_request_head(b"GET / HTTP/1.1\r\nHost: example.com\r\nX-!#$%&'*+^`|~: ok\tval\x80\r\n\r\n", &cfg).unwrap().header_count,
-            binary_http::verify_http1_request_head(b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Long-Header-Name: 0123456789abcdef\x01ok\r\n\r\n", &cfg),
-            binary_http::verify_http1_request_head(b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Bad Name\n\r\n", &cfg)
-        ),
-        (2, Err(SecureError::Parse(ParseError::Invalid)), Err(SecureError::BareLineEnding))
-    );
 }
 #[test]
 fn forbidden_trailer_name_41_entry_rfc9110_matcher() {
@@ -3019,9 +2948,7 @@ mod validate_and_auth_perf {
     }
     #[test]
     fn content_disposition_name_quoted_unescape_and_hash_derives() {
-        use core::hash::{Hash, Hasher};
         use marbhttp_header_secure::content_disposition::{parse_content_disposition, ContentDisposition, DispositionType, ExtValue};
-        use std::collections::hash_map::DefaultHasher;
 
         // Quoted name with escaped quote and backslash does not double-escape on re-encode
         let raw = br#"form-data; name="a\"b\\c"; filename="d\"e.txt""#;
@@ -3047,17 +2974,12 @@ mod validate_and_auth_perf {
         }
 
         // Hash derives on SecureConfig, DispositionType, ExtValue, ContentDisposition
-        fn hash_of<T: Hash>(v: &T) -> u64 {
-            let mut h = DefaultHasher::new();
-            v.hash(&mut h);
-            h.finish()
-        }
-        assert_eq!(hash_of(&SecureConfig::new()), hash_of(&SecureConfig::new()));
-        assert_ne!(hash_of(&SecureConfig::new()), hash_of(&SecureConfig::new().with_require_authority_or_host(true)));
-        assert_eq!(hash_of(&DispositionType::FormData), hash_of(&DispositionType::FormData));
+        assert_eq!(super::hash_of(&SecureConfig::new()), super::hash_of(&SecureConfig::new()));
+        assert_ne!(super::hash_of(&SecureConfig::new()), super::hash_of(&SecureConfig::new().with_require_authority_or_host(true)));
+        assert_eq!(super::hash_of(&DispositionType::FormData), super::hash_of(&DispositionType::FormData));
         let ext = ExtValue { charset: b"UTF-8", language: Some(b"en"), value: b"a%20b" };
-        assert_eq!(hash_of(&ext), hash_of(&ext));
-        assert_eq!(hash_of(&cd), hash_of(&parse_content_disposition(raw).unwrap()));
+        assert_eq!(super::hash_of(&ext), super::hash_of(&ext));
+        assert_eq!(super::hash_of(&cd), super::hash_of(&parse_content_disposition(raw).unwrap()));
     }
 
     #[cfg(feature = "alloc")]

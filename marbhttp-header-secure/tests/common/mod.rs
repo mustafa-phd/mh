@@ -57,3 +57,26 @@ pub fn mk_map(entries: &[(&[u8], &[u8])]) -> marbhttp_header_secure::HeaderMap {
     }
     m
 }
+
+pub fn hash_of<T: core::hash::Hash>(v: &T) -> u64 {
+    use core::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    v.hash(&mut h);
+    h.finish()
+}
+
+#[cfg(feature = "alloc")]
+pub fn assert_send_sync<T: Send + Sync>() {}
+
+pub fn decode_hex<const N: usize>(hex: &str) -> [u8; N] {
+    let b = hex.as_bytes();
+    assert_eq!(b.len(), N * 2);
+    let mut out = [0u8; N];
+    for i in 0..N {
+        let hi = marbhttp_header_secure::hex_nibble(b[i * 2]);
+        let lo = marbhttp_header_secure::hex_nibble(b[i * 2 + 1]);
+        assert!(hi < 16 && lo < 16);
+        out[i] = (hi << 4) | lo;
+    }
+    out
+}
