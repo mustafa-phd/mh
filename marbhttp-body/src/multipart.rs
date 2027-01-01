@@ -3935,17 +3935,31 @@ impl<W: std::io::Write, E: MultipartStreamEncoder> MultipartWriter<W, E> {
     #[doc = "Convenience helper writing a complete `multipart/form-data` field (`name` and `value`)."]
     pub fn write_form_field(&mut self, name: &[u8], value: &[u8]) -> Result<(), MultipartWriteError> {
         self.ensure_valid_boundary()?;
-        let inline = value.len() <= 256;
-        self.io.run_sink::<MultipartWriteError, ME, _>(|s| {
-            self.encoder.start_form_part(name, None, None, [], s)?;
-            if inline {
+        if value.len() <= 256 {
+            return self.io.run_sink::<MultipartWriteError, ME, _>(|s| {
+                self.encoder.start_form_part(name, None, None, [], s)?;
                 self.encoder.write_body(value, s)?;
-            }
-            Ok(())
-        })?;
-        if !inline {
-            self.write_body_direct(value)?;
+                Ok(())
+            });
         }
+        self.io.scratch.clear();
+        if let Err(e) = self.encoder.start_form_part(name, None, None, [], &mut self.io.scratch) {
+            self.io.scratch.clear();
+            return Err(MultipartWriteError::Multipart(e));
+        }
+        if let Err(e) = self.encoder.write_body(value, &mut crate::io::NoopCountSink::new()) {
+            let res = crate::io::write_all_io_slices(&mut self.io.writer, &[std::io::IoSlice::new(&self.io.scratch)]);
+            self.io.scratch.clear();
+            res?;
+            return Err(MultipartWriteError::Multipart(e));
+        }
+        let iov = [std::io::IoSlice::new(&self.io.scratch), std::io::IoSlice::new(value)];
+        let res = crate::io::write_all_io_slices(&mut self.io.writer, &iov);
+        self.io.scratch.clear();
+        if self.io.scratch.capacity() > 64 * 1024 {
+            self.io.scratch.shrink_to(4096);
+        }
+        res?;
         Ok(())
     }
     #[doc = "Writes the closing `--boundary--\\r\\n` delimiter and returns the underlying writer `W`."]
@@ -3971,6 +3985,35 @@ impl<W: std::io::Write, E: MultipartStreamEncoder> std::io::Write for MultipartP
             MultipartWriteError::Io(io_e) => io_e,
             MultipartWriteError::Multipart(mp_e) => std::io::Error::new(std::io::ErrorKind::InvalidInput, mp_e),
         })
+    }
+    fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+        let mut approved = 0usize;
+        let mut count = 0usize;
+        let mut first_err: Option<ME> = None;
+        for b in bufs {
+            if b.is_empty() {
+                count += 1;
+                continue;
+            }
+            match self.writer.encoder.write_body(b, &mut crate::io::NoopCountSink::new()) {
+                Ok(n) => {
+                    approved += n;
+                    count += 1;
+                }
+                Err(e) => {
+                    first_err = Some(e);
+                    break;
+                }
+            }
+        }
+        if approved == 0 {
+            if let Some(e) = first_err {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, e));
+            }
+            return Ok(0);
+        }
+        crate::io::write_all_io_slices(self.writer.io.get_mut(), &bufs[..count])?;
+        Ok(approved)
     }
     #[inline]
     fn flush(&mut self) -> std::io::Result<()> {

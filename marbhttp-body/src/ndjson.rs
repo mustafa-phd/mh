@@ -681,6 +681,18 @@ impl<W: std::io::Write, E: NdjsonStreamEncoder> NdjsonWriter<W, E> {
     #[doc = "Encodes and writes one framed record to the underlying writer, returning wire bytes written."]
     #[inline]
     pub fn write_record(&mut self, record: &[u8]) -> Result<usize, NdjsonWriteError> {
+        if record.len() > 256 {
+            let n = self.encoder.write_record(record, &mut crate::io::NoopCountSink::new())?;
+            if matches!(self.encoder.format(), NdjsonFormat::JsonSeq) {
+                let rs = [RS];
+                let iov = [std::io::IoSlice::new(&rs), std::io::IoSlice::new(record), std::io::IoSlice::new(b"\n")];
+                self.io.write_vectored_slices(&iov)?;
+            } else {
+                let iov = [std::io::IoSlice::new(record), std::io::IoSlice::new(b"\n")];
+                self.io.write_vectored_slices(&iov)?;
+            }
+            return Ok(n);
+        }
         self.io.run_sink(|s| self.encoder.write_record(record, s))
     }
     #[doc = "Flushes the underlying writer."]

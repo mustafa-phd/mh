@@ -1130,15 +1130,144 @@ macro_rules! delegate_sse_writer {
 }
 #[cfg(feature = "std")]
 impl<W: std::io::Write, E: SseStreamEncoder> SseWriter<W, E> {
+    #[inline]
+    fn write_prefixed_vectored(&mut self, prefix: &[u8], val: &[u8], f: impl FnOnce(&mut E, &mut crate::io::NoopCountSink) -> Result<usize, SE>) -> Result<usize, SseWriteError> {
+        let n = f(&mut self.encoder, &mut crate::io::NoopCountSink::new())?;
+        let iov = [std::io::IoSlice::new(prefix), std::io::IoSlice::new(val), std::io::IoSlice::new(b"\n")];
+        self.io.write_vectored_slices(&iov)?;
+        Ok(n)
+    }
+    #[inline]
+    fn flush_iov_batch<'a>(&mut self, iov: &mut [std::io::IoSlice<'a>; 16], len: &mut usize) -> Result<(), SseWriteError> {
+        if *len > 0 {
+            self.io.write_vectored_slices(&iov[..*len])?;
+            *len = 0;
+        }
+        Ok(())
+    }
+    #[inline]
+    fn write_data_vectored(&mut self, data: &[u8], trailing_lf: bool) -> Result<(), SseWriteError> {
+        let mut iov = [std::io::IoSlice::new(&[]); 16];
+        let mut n_iov = 0usize;
+        let mut rem = data;
+        let mut eol = find_eol_simd(rem);
+        loop {
+            let seg = eol.map_or(rem, |i| &rem[..i]);
+            if n_iov + 3 > iov.len() {
+                self.flush_iov_batch(&mut iov, &mut n_iov)?;
+            }
+            if seg.is_empty() {
+                iov[n_iov] = std::io::IoSlice::new(b"data:\n");
+                n_iov += 1;
+            } else {
+                iov[n_iov] = std::io::IoSlice::new(b"data: ");
+                iov[n_iov + 1] = std::io::IoSlice::new(seg);
+                iov[n_iov + 2] = std::io::IoSlice::new(b"\n");
+                n_iov += 3;
+            }
+            let Some(i) = eol else { break };
+            rem = &rem[i + 1 + usize::from(rem[i] == b'\r' && rem.get(i + 1) == Some(&b'\n'))..];
+            eol = find_eol_simd(rem);
+        }
+        if trailing_lf {
+            if n_iov == iov.len() {
+                self.flush_iov_batch(&mut iov, &mut n_iov)?;
+            }
+            iov[n_iov] = std::io::IoSlice::new(b"\n");
+            n_iov += 1;
+        }
+        self.flush_iov_batch(&mut iov, &mut n_iov)
+    }
+    #[doc = "Writes a `data:` payload (splitting multi-line input) to the underlying writer."]
+    #[inline]
+    pub fn data(&mut self, data: &[u8]) -> Result<usize, SseWriteError> {
+        if data.len() > 256 {
+            let n = self.encoder.data(data, &mut crate::io::NoopCountSink::new())?;
+            self.write_data_vectored(data, false)?;
+            return Ok(n);
+        }
+        self.io.run_sink(|s| self.encoder.data(data, s))
+    }
+    #[doc = "Writes an `event: <type>\\n` line to the underlying writer."]
+    #[inline]
+    pub fn event(&mut self, event_type: &[u8]) -> Result<usize, SseWriteError> {
+        if event_type.len() > 256 {
+            return self.write_prefixed_vectored(b"event: ", event_type, |e, s| e.event(event_type, s));
+        }
+        self.io.run_sink(|s| self.encoder.event(event_type, s))
+    }
+    #[doc = "Writes an `id: <id>\\n` line to the underlying writer."]
+    #[inline]
+    pub fn id(&mut self, id: &[u8]) -> Result<usize, SseWriteError> {
+        if id.len() > 256 {
+            return self.write_prefixed_vectored(b"id: ", id, |e, s| e.id(id, s));
+        }
+        self.io.run_sink(|s| self.encoder.id(id, s))
+    }
+    #[doc = "Writes a `: <text>\\n` comment line to the underlying writer."]
+    #[inline]
+    pub fn comment(&mut self, text: &[u8]) -> Result<usize, SseWriteError> {
+        if text.len() > 256 {
+            return self.write_prefixed_vectored(b": ", text, |e, s| e.comment(text, s));
+        }
+        self.io.run_sink(|s| self.encoder.comment(text, s))
+    }
+    #[doc = "Atomically encodes and writes a complete structured [`SseEvent`] to the underlying writer."]
+    #[inline]
+    pub fn encode_event(&mut self, ev: &SseEvent<'_>) -> Result<usize, SseWriteError> {
+        let large = ev.data.len() > 256 || ev.comment.is_some_and(|c| c.len() > 256) || ev.event.is_some_and(|e| e.len() > 256) || ev.id.is_some_and(|i| i.len() > 256);
+        if !large {
+            return self.io.run_sink(|s| self.encoder.encode_event(ev, s));
+        }
+        let n = self.encoder.encode_event(ev, &mut crate::io::NoopCountSink::new())?;
+        let mut retry_buf = [0u8; 28];
+        let mut retry_len = 0usize;
+        if let Some(ms) = ev.retry {
+            let d = u64_dec_len(ms) as usize;
+            retry_buf[..7].copy_from_slice(b"retry: ");
+            let _ = marbhttp_header_secure::_swar::write_u64_slice(ms, &mut retry_buf[7..7 + d]);
+            retry_buf[7 + d] = b'\n';
+            retry_len = 8 + d;
+        }
+        let mut hdr_iov = [std::io::IoSlice::new(&[]); 10];
+        let mut n_hdr = 0usize;
+        if let Some(c) = ev.comment {
+            if c.is_empty() {
+                hdr_iov[n_hdr] = std::io::IoSlice::new(b":\n");
+                n_hdr += 1;
+            } else {
+                hdr_iov[n_hdr] = std::io::IoSlice::new(b": ");
+                hdr_iov[n_hdr + 1] = std::io::IoSlice::new(c);
+                hdr_iov[n_hdr + 2] = std::io::IoSlice::new(b"\n");
+                n_hdr += 3;
+            }
+        }
+        if let Some(t) = ev.event {
+            hdr_iov[n_hdr] = std::io::IoSlice::new(b"event: ");
+            hdr_iov[n_hdr + 1] = std::io::IoSlice::new(t);
+            hdr_iov[n_hdr + 2] = std::io::IoSlice::new(b"\n");
+            n_hdr += 3;
+        }
+        if let Some(id) = ev.id {
+            hdr_iov[n_hdr] = std::io::IoSlice::new(b"id: ");
+            hdr_iov[n_hdr + 1] = std::io::IoSlice::new(id);
+            hdr_iov[n_hdr + 2] = std::io::IoSlice::new(b"\n");
+            n_hdr += 3;
+        }
+        if retry_len > 0 {
+            hdr_iov[n_hdr] = std::io::IoSlice::new(&retry_buf[..retry_len]);
+            n_hdr += 1;
+        }
+        if n_hdr > 0 {
+            self.io.write_vectored_slices(&hdr_iov[..n_hdr])?;
+        }
+        self.write_data_vectored(ev.data, true)?;
+        Ok(n)
+    }
     delegate_sse_writer!(
-        data(data: &[u8]) : "Writes a `data:` payload (splitting multi-line input) to the underlying writer.";
-        event(event_type: &[u8]) : "Writes an `event: <type>\\n` line to the underlying writer.";
-        id(id: &[u8]) : "Writes an `id: <id>\\n` line to the underlying writer.";
         retry(millis: u64) : "Writes a `retry: <millis>\\n` line to the underlying writer.";
-        comment(text: &[u8]) : "Writes a `: <text>\\n` comment line to the underlying writer.";
         keep_alive() : "Writes a keep-alive ping comment (`:\\n`) to the underlying writer.";
         end_event() : "Writes the blank event-dispatch line (`\\n`) to the underlying writer.";
-        encode_event(ev: &SseEvent<'_>) : "Atomically encodes and writes a complete structured [`SseEvent`] to the underlying writer.";
     );
     #[doc = "Flushes the underlying writer."]
     #[inline]
