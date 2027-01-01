@@ -3,12 +3,17 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.body_codecs_lz77_contracts.crate.given use
     brotli_bitreader_refill_bytes-given,
+    brotli_metablock_commands_bound-given,
     brotli_metablock_window_advance-given,
+    deflate_dynamic_code_lengths_valid-given,
     find_multipart_dash_dash-given,
     gzip_header_skip_bounds-given,
     lz77_match_extend_len-given,
     scan_zstd_blocks_in_window-given,
-    validate_lz77_backref_sequence-given
+    validate_lz77_backref_sequence-given,
+    zstd_fse_weight_sum_valid-given,
+    zstd_parse_frame_header_slice-given,
+    zstd_sequence_exec_bounds-given
 from Rattle.body_codecs_lz77_contracts.specs use find_dash_dash_go, find_dash_dash_spec
 from RattleGenerated.Prelude use drop, length, ◌*◌, ◌+◌, ◌-◌, ◌≡◌, ◌≤◌
 
@@ -86,4 +91,66 @@ brotli_bitreader_refill_bytes = record {
     × (now.bits ≤ 64)
     × (now.loaded ≤ 8);
   loop-bits-measure = λ now. 8 - now.loaded;
+}
+
+abbrev pub zstd_parse_frame_header_slice {𝓁} : zstd_parse_frame_header_slice-given {𝓁, _}
+zstd_parse_frame_header_slice = record {
+  loop-m_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (5 ≤ now.n)
+    × (now.m_i ≤ 4);
+  loop-m_i-measure = λ now. 4 - now.m_i;
+  loop-k = λ now.
+    (now.n ≡ length now.buf.now)
+    × (5 ≤ now.pos)
+    × (now.pos + now.fcs_len ≤ now.n)
+    × (now.fcs_len ≤ 8)
+    × (now.k ≤ now.fcs_len);
+  loop-k-measure = λ now. now.fcs_len - now.k;
+}
+
+abbrev pub zstd_fse_weight_sum_valid {𝓁} : zstd_fse_weight_sum_valid-given {𝓁, _}
+zstd_fse_weight_sum_valid = record {
+  loop-i = λ now.
+    (now.n ≡ length now.weights.now)
+    × (now.i ≤ now.n)
+    × (1 ≤ now.table_log)
+    × (now.table_log ≤ 11)
+    × (now.sum < now.total_cap)
+    × (now.total_cap ≤ 2048);
+  loop-i-measure = λ now. length now.weights - now.i;
+}
+
+abbrev pub zstd_sequence_exec_bounds {𝓁} : zstd_sequence_exec_bounds-given {𝓁, _}
+zstd_sequence_exec_bounds = record {
+  loop-i = λ now.
+    (now.n ≡ length now.ll.now)
+    × (now.n ≡ length now.ml.now)
+    × (now.n ≡ length now.of.now)
+    × (now.i ≤ now.n)
+    × (now.out_total ≤ now.max_out);
+  loop-i-measure = λ now. length now.ll - now.i;
+}
+
+abbrev pub brotli_metablock_commands_bound {𝓁} : brotli_metablock_commands_bound-given {𝓁, _}
+brotli_metablock_commands_bound = record {
+  loop-i = λ now.
+    (now.n ≡ length now.ins_lens.now)
+    × (now.n ≡ length now.copy_lens.now)
+    × (now.n ≡ length now.dists.now)
+    × (now.i ≤ now.n)
+    × (now.produced ≤ now.max_out);
+  loop-i-measure = λ now. length now.ins_lens - now.i;
+}
+
+abbrev pub deflate_dynamic_code_lengths_valid {𝓁} : deflate_dynamic_code_lengths_valid-given {𝓁, _}
+deflate_dynamic_code_lengths_valid = record {
+  loop-i = λ now.
+    (now.n ≡ length now.code_lens.now)
+    × (now.i ≤ now.n)
+    × (1 ≤ now.max_bits)
+    × (now.max_bits ≤ 15)
+    × (now.kraft ≤ now.kraft_cap)
+    × (now.kraft_cap ≤ 32768);
+  loop-i-measure = λ now. length now.code_lens - now.i;
 }

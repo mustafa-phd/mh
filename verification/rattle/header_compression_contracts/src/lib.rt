@@ -1681,6 +1681,241 @@ pub fn qpack_sens_mask_is_sensitive(sens_mask: u32, idx: usize) -> bool
     }
 }
 
+/// Stateful RFC 9204 §4.3 QPACK encoder-stream instruction scanner modeling
+/// `marbhttp-h3/src/qpack.rs::QpackDecoder`.
+/// Walks a slice of encoded QPACK encoder-stream instructions (Set Dynamic Table Capacity `001xxxxx`,
+/// Duplicate `000xxxxx`, Insert With Name Ref `1xxxxxxx`, Insert With Literal Name `01xxxxxx`),
+/// validating prefixed integers and string lengths and returning `Some(inst_count)`.
+#[total]
+pub fn qpack_encoder_stream_inst_scan(buf: &[u8]) -> Option<usize>
+    ensures { (cnt : ℕ) → result ≡ Some cnt → cnt ≤ length buf.now }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut count: usize = 0;
+    while pos < n {
+        let first = buf[pos];
+        if (first & 0x80) != 0 {
+            // Insert With Name Reference: 6-bit name index + 7-bit value length + value bytes.
+            let (_, after_idx) = match decode_prefixed_int_slice(&buf[pos..], 6) {
+                Some(pair) => pair,
+                None => return None,
+            };
+            pos += after_idx;
+            if pos >= n {
+                return None;
+            }
+            let (val_len, after_vlen) = match decode_prefixed_int_slice(&buf[pos..], 7) {
+                Some(pair) => pair,
+                None => return None,
+            };
+            pos += after_vlen;
+            if val_len > ((n - pos) as u64) {
+                return None;
+            }
+            pos += val_len as usize;
+        } else if (first & 0x40) != 0 {
+            // Insert With Literal Name: 5-bit name len + name + 7-bit val len + val.
+            let (name_len, after_nlen) = match decode_prefixed_int_slice(&buf[pos..], 5) {
+                Some(pair) => pair,
+                None => return None,
+            };
+            pos += after_nlen;
+            if name_len > ((n - pos) as u64) {
+                return None;
+            }
+            pos += name_len as usize;
+            if pos >= n {
+                return None;
+            }
+            let (val_len, after_vlen) = match decode_prefixed_int_slice(&buf[pos..], 7) {
+                Some(pair) => pair,
+                None => return None,
+            };
+            pos += after_vlen;
+            if val_len > ((n - pos) as u64) {
+                return None;
+            }
+            pos += val_len as usize;
+        } else {
+            // Set Dynamic Table Capacity (5-bit prefix) or Duplicate (5-bit prefix).
+            let (_, after_int) = match decode_prefixed_int_slice(&buf[pos..], 5) {
+                Some(pair) => pair,
+                None => return None,
+            };
+            pos += after_int;
+        }
+        count += 1;
+    }
+    Some(count)
+}
+
+/// Stateful RFC 9204 §3.2 QPACK dynamic-table insertion and FIFO eviction loop modeling
+/// `marbhttp-h3/src/qpack_enc.rs::QpackEncoder`.
+/// Evicts oldest unreferenced entries from `entry_sizes` until `cur_size + new_entry <= capacity`,
+/// returning `Some((evicted_count, new_size))` with `new_size <= capacity`.
+#[total]
+pub fn qpack_dyn_table_insert_evict_loop(
+    entry_sizes: &[usize],
+    new_entry: usize,
+    cur_size: usize,
+    capacity: usize,
+) -> Option<(usize, usize)>
+    requires { cur_size ≤ capacity }
+    ensures { capacity < new_entry → result ≡ None }
+    ensures { (ev : ℕ) → (sz : ℕ) → result ≡ Some (ev, sz) → (ev ≤ length entry_sizes.now) × (sz ≤ capacity) }
+{
+    if new_entry > capacity {
+        return None;
+    }
+    let target = capacity - new_entry;
+    let n = entry_sizes.len();
+    let mut i: usize = 0;
+    let mut sz = cur_size;
+    while i < n && sz > target {
+        let e = entry_sizes[i];
+        if e > sz {
+            return None;
+        }
+        sz -= e;
+        i += 1;
+    }
+    if sz > target {
+        None
+    } else {
+        Some((i, sz + new_entry))
+    }
+}
+
+/// Stateful RFC 7541 §6 HPACK field-block decode loop modeling
+/// `marbhttp-h2/src/hpack/decode.rs::HpackDecoder`.
+/// Walks indexed (`1xxxxxxx`), dynamic-table-size-update (`001xxxxx`), and literal (`01xxxxxx` / `0000xxxx` / `0001xxxx`)
+/// representations with strict header-count cap `max_fields`, returning `Some(decoded_fields)`.
+#[total]
+pub fn hpack_decode_loop_field_count(buf: &[u8], max_fields: usize) -> Option<usize>
+    ensures { (cnt : ℕ) → result ≡ Some cnt → (cnt ≤ max_fields) × (cnt ≤ length buf.now) }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut fields: usize = 0;
+    while pos < n {
+        let b = buf[pos];
+        if (b & 0x80) != 0 {
+            let (idx, step) = match decode_prefixed_int_slice(&buf[pos..], 7) {
+                Some(pair) => pair,
+                None => return None,
+            };
+            if idx == 0 || fields >= max_fields {
+                return None;
+            }
+            pos += step;
+            fields += 1;
+        } else if (b & 0xe0) == 0x20 {
+            // Dynamic table size update does not emit a header field.
+            let (_, step) = match decode_prefixed_int_slice(&buf[pos..], 5) {
+                Some(pair) => pair,
+                None => return None,
+            };
+            pos += step;
+        } else {
+            if fields >= max_fields {
+                return None;
+            }
+            let prefix_bits: u8 = if (b & 0x40) != 0 { 6 } else { 4 };
+            let (name_idx, step) = match decode_prefixed_int_slice(&buf[pos..], prefix_bits) {
+                Some(pair) => pair,
+                None => return None,
+            };
+            pos += step;
+            if name_idx == 0 {
+                if pos >= n {
+                    return None;
+                }
+                let (name_len, nstep) = match decode_prefixed_int_slice(&buf[pos..], 7) {
+                    Some(pair) => pair,
+                    None => return None,
+                };
+                pos += nstep;
+                if name_len > ((n - pos) as u64) {
+                    return None;
+                }
+                pos += name_len as usize;
+            }
+            if pos >= n {
+                return None;
+            }
+            let (val_len, vstep) = match decode_prefixed_int_slice(&buf[pos..], 7) {
+                Some(pair) => pair,
+                None => return None,
+            };
+            pos += vstep;
+            if val_len > ((n - pos) as u64) {
+                return None;
+            }
+            pos += val_len as usize;
+            fields += 1;
+        }
+    }
+    Some(fields)
+}
+
+/// Stateful RFC 7541 §4.3 HPACK dynamic-table FIFO eviction loop modeling
+/// `marbhttp-h2/src/hpack/table.rs::DynamicTable`.
+/// Evicts oldest entries until `size <= target_cap` (or all entries are evicted),
+/// returning `(evicted_count, final_size)`.
+#[total]
+pub fn hpack_table_evict_to_capacity(
+    entry_sizes: &[usize],
+    cur_size: usize,
+    target_cap: usize,
+) -> (usize, usize)
+    ensures { (ev : ℕ) → (sz : ℕ) → result ≡ (ev, sz) → (ev ≤ length entry_sizes.now) × (sz ≤ cur_size) }
+{
+    let n = entry_sizes.len();
+    let mut i: usize = 0;
+    let mut size = cur_size;
+    while i < n && size > target_cap {
+        let e = entry_sizes[i];
+        size = if e >= size { 0 } else { size - e };
+        i += 1;
+    }
+    (i, size)
+}
+
+/// Stateful RFC 7541 Appendix B chunked Huffman decode bit-budget loop modeling
+/// `marbhttp-header-secure/src/huffman.rs::huffman_decode`.
+/// Walks decoded symbol code lengths (`5 <= bit_len <= 30`), enforcing `used_bits <= avail_bits`,
+/// `decoded <= max_out`, and final RFC 7541 EOS padding `avail_bits - used_bits <= 7`.
+#[total]
+pub fn huffman_chunked_decode_bit_loop(
+    bit_lens: &[u8],
+    avail_bits: usize,
+    max_out: usize,
+) -> Option<(usize, usize)>
+    ensures { (syms : ℕ) → (used : ℕ) → result ≡ Some (syms, used) → (syms ≤ max_out) × (used ≤ avail_bits) × (avail_bits - used ≤ 7) }
+{
+    let n = bit_lens.len();
+    if n > max_out {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut used: usize = 0;
+    while i < n {
+        let bl = bit_lens[i] as usize;
+        if bl < 5 || bl > 30 || bl > avail_bits - used {
+            return None;
+        }
+        used += bl;
+        i += 1;
+    }
+    if avail_bits - used > 7 {
+        None
+    } else {
+        Some((i, used))
+    }
+}
+
+
 
 
 

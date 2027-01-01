@@ -1295,6 +1295,117 @@ pub fn h3_quinn_frame_header_len_valid(type_len: usize, len_len: usize) -> bool
     type_len <= 8 && len_len <= 8
 }
 
+/// Stateful RFC 9000 §17.2 QUIC long packet header decoder modeling
+/// `marbhttp-h3/src/quic.rs::parse_quic_packet_header`.
+/// Validates header form=1, fixed bit=1 (for non-VN), 4-byte version, DCID length (`<= 20`),
+/// SCID length (`<= 20`), and scans DCID/SCID byte bounds, returning `Some((pkt_type, dcid_len, scid_len))`.
+#[total]
+pub fn quic_decode_long_header_slice(buf: &[u8]) -> Option<(u8, usize, usize)>
+    ensures { length buf.now < 7 → result ≡ None }
+    ensures { (pt : ℕ) → (dl : ℕ) → (sl : ℕ) → result ≡ Some (pt, dl, sl) → (pt ≤ 3) × (dl ≤ 20) × (sl ≤ 20) × (7 + dl + sl ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n < 7 {
+        return None;
+    }
+    let first = buf[0];
+    if (first & 0x80) == 0 {
+        return None;
+    }
+    let mut ver: u32 = 0;
+    let mut vi: usize = 1;
+    while vi < 5 {
+        ver = (ver << 8) | (buf[vi] as u32);
+        vi += 1;
+    }
+    if ver != 0 && (first & 0x40) == 0 {
+        return None;
+    }
+    let pkt_type = (first >> 4) & 0x03;
+    let dcid_len = buf[5] as usize;
+    if dcid_len > 20 || 6 + dcid_len >= n {
+        return None;
+    }
+    let scid_pos = 6 + dcid_len;
+    let scid_len = buf[scid_pos] as usize;
+    if scid_len > 20 || scid_pos + 1 + scid_len > n {
+        return None;
+    }
+    Some((pkt_type, dcid_len, scid_len))
+}
+
+/// Stateful RFC 9000 §17.3 QUIC short packet header decoder modeling
+/// `marbhttp-h3/src/quic.rs::parse_quic_packet_header`.
+/// Validates header form=0, fixed bit=1, `dcid_len <= 20`, scans DCID bytes within `buf`,
+/// and returns `Some((flags, 1 + dcid_len))` where `flags = first & 0x24` (spin + key phase).
+#[total]
+pub fn quic_decode_short_header_slice(buf: &[u8], dcid_len: usize) -> Option<(u8, usize)>
+    ensures { 20 < dcid_len → result ≡ None }
+    ensures { length buf.now < 1 + dcid_len → result ≡ None }
+    ensures { (fl : ℕ) → (hdr : ℕ) → result ≡ Some (fl, hdr) → (hdr ≡ 1 + dcid_len) × (hdr ≤ length buf.now) }
+{
+    let n = buf.len();
+    if dcid_len > 20 || n < 1 + dcid_len {
+        return None;
+    }
+    let first = buf[0];
+    if (first & 0x80) != 0 || (first & 0x40) == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut xor_acc: u8 = 0;
+    while i < dcid_len {
+        xor_acc ^= buf[1 + i];
+        i += 1;
+    }
+    let _ = xor_acc;
+    Some((first & 0x24, 1 + dcid_len))
+}
+
+/// Stateful RFC 9114 §6.2 HTTP/3 unidirectional stream framing scanner modeling
+/// `marbhttp-h3/src/transport.rs::H3TransportDriver`.
+/// Decodes the leading QUIC varint unidirectional stream type (`0x00` Control, `0x01` Push,
+/// `0x02` QPACK Encoder, `0x03` QPACK Decoder, or GREASE), then scans framed `(type, len, payload)`
+/// varint headers within `buf`, returning `Some((stream_type, frame_count))`.
+#[total]
+pub fn h3_uni_stream_frame_scan(buf: &[u8]) -> Option<(u64, usize)>
+    ensures { length buf.now ≡ 0 → result ≡ None }
+    ensures { (st : ℕ) → (cnt : ℕ) → result ≡ Some (st, cnt) → cnt ≤ length buf.now }
+{
+    let n = buf.len();
+    if n == 0 {
+        return None;
+    }
+    let (stream_type, st_len) = match decode_quic_varint_slice(buf) {
+        Some(pair) => pair,
+        None => return None,
+    };
+    let mut pos = st_len;
+    let mut frames: usize = 0;
+    while pos < n {
+        let (_, tlen) = match decode_quic_varint_slice(&buf[pos..]) {
+            Some(pair) => pair,
+            None => return None,
+        };
+        pos += tlen;
+        if pos >= n {
+            return None;
+        }
+        let (plen, llen) = match decode_quic_varint_slice(&buf[pos..]) {
+            Some(pair) => pair,
+            None => return None,
+        };
+        pos += llen;
+        if plen > ((n - pos) as u64) {
+            return None;
+        }
+        pos += plen as usize;
+        frames += 1;
+    }
+    Some((stream_type, frames))
+}
+
+
 
 
 

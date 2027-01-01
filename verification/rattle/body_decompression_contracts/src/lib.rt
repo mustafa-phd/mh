@@ -269,4 +269,91 @@ pub fn body_reader_prefill_fits(prefill_len: usize, buf_cap: usize) -> bool
     prefill_len <= buf_cap
 }
 
+/// Stateful RFC 1951 Deflate inflate token-stream bounds checker modeling
+/// `marbhttp-body/src/codec.rs::DeflateDecoder`.
+/// Token kinds: `0` = literal (`lens[i]` bytes), `1` = backref (`lens[i]` length, `dists[i]` distance),
+/// `2` = end-of-block. Enforces window bounds (`1 <= dist <= min(produced, max_win)`) and `produced <= max_out`.
+#[total]
+pub fn deflate_inflate_token_stream_bounds(
+    kinds: &[u8],
+    lens: &[usize],
+    dists: &[usize],
+    max_win: usize,
+    max_out: usize,
+) -> Option<usize>
+    requires { length kinds.now ≡ length lens.now }
+    requires { length kinds.now ≡ length dists.now }
+    ensures { (out : ℕ) → result ≡ Some out → out ≤ max_out }
+{
+    let n = kinds.len();
+    let mut i: usize = 0;
+    let mut produced: usize = 0;
+    while i < n {
+        let kind = kinds[i];
+        let len = lens[i];
+        let dist = dists[i];
+        if kind == 2 {
+            return Some(produced);
+        } else if kind == 0 {
+            if len > max_out - produced {
+                return None;
+            }
+            produced += len;
+        } else if kind == 1 {
+            if len == 0 || dist == 0 || dist > produced || dist > max_win || len > max_out - produced {
+                return None;
+            }
+            produced += len;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    Some(produced)
+}
+
+/// Stateful streaming decompression-bomb guard loop modeling
+/// `marbhttp-body/src/codec.rs::DecompressionGuard`.
+/// Accumulates `(in_total, out_total)` across paired chunk arrays while enforcing
+/// `out_total <= max_out` and, once `out_total > grace` with `max_ratio > 0`,
+/// `out_total <= in_total * max_ratio` (with overflow protection).
+#[total]
+pub fn decompression_guard_chunk_stream_ok(
+    in_chunks: &[u64],
+    out_chunks: &[u64],
+    max_out: u64,
+    max_ratio: u32,
+    grace: u64,
+) -> Option<(u64, u64)>
+    requires { length in_chunks.now ≡ length out_chunks.now }
+    ensures { (tin : ℕ) → (tout : ℕ) → result ≡ Some (tin, tout) → tout ≤ max_out }
+{
+    let n = in_chunks.len();
+    let mut i: usize = 0;
+    let mut total_in: u64 = 0;
+    let mut total_out: u64 = 0;
+    let ratio = max_ratio as u64;
+    while i < n {
+        let ci = in_chunks[i];
+        let co = out_chunks[i];
+        if ci > u64::MAX - total_in {
+            return None;
+        }
+        total_in += ci;
+        if co > max_out - total_out {
+            return None;
+        }
+        total_out += co;
+        if ratio > 0 && total_out > grace {
+            let eff_in = if total_in == 0 { 1 } else { total_in };
+            if eff_in <= u64::MAX / ratio && total_out > eff_in * ratio {
+                return None;
+            }
+        }
+        i += 1;
+    }
+    Some((total_in, total_out))
+}
+
+
 

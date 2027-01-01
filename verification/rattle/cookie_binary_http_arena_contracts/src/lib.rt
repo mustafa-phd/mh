@@ -414,5 +414,67 @@ pub fn bhttp_field_accounting_size(name_len: usize, val_len: usize) -> usize
     name_len + val_len + 32
 }
 
+/// Stateful RFC 6265 §5.1.3 domain-matching loop modeling
+/// `marbhttp-header-secure/src/cookie.rs::CookieJar`.
+/// Returns `true` iff `req_host` matches `cookie_domain` case-insensitively (either exact match
+/// or suffix match preceded by `'.'` in `req_host`), rejecting empty inputs.
+#[total]
+pub fn cookie_domain_match_loop(req_host: &[u8], cookie_domain: &[u8]) -> bool
+    ensures { length req_host.now ≡ 0 → result ≡ false }
+    ensures { length cookie_domain.now ≡ 0 → result ≡ false }
+    ensures { length req_host.now < length cookie_domain.now → result ≡ false }
+{
+    let hlen = req_host.len();
+    let dlen = cookie_domain.len();
+    if hlen == 0 || dlen == 0 || hlen < dlen {
+        return false;
+    }
+    let off = hlen - dlen;
+    if off > 0 && req_host[off - 1] != b'.' {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < dlen {
+        let mut hb = req_host[off + i];
+        let mut db = cookie_domain[i];
+        if hb >= 65 && hb <= 90 {
+            hb += 32;
+        }
+        if db >= 65 && db <= 90 {
+            db += 32;
+        }
+        if hb != db {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Stateful RFC 6265 §5.1.4 path-matching loop modeling
+/// `marbhttp-header-secure/src/cookie.rs::CookieJar`.
+/// Returns `true` iff `cookie_path` is a prefix of `req_path` and either lengths are equal,
+/// `cookie_path` ends with `'/'`, or `req_path[cookie_path.len()] == b'/'`.
+#[total]
+pub fn cookie_path_match_loop(req_path: &[u8], cookie_path: &[u8]) -> bool
+    ensures { length cookie_path.now ≡ 0 → result ≡ false }
+    ensures { length req_path.now < length cookie_path.now → result ≡ false }
+{
+    let rlen = req_path.len();
+    let plen = cookie_path.len();
+    if plen == 0 || rlen < plen {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < plen {
+        if req_path[i] != cookie_path[i] {
+            return false;
+        }
+        i += 1;
+    }
+    rlen == plen || cookie_path[plen - 1] == b'/' || req_path[plen] == b'/'
+}
+
+
 
 

@@ -1,9 +1,15 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.uri_range_contracts.crate.given use parse_port_slice-given
+from Rattle.uri_range_contracts.crate.given use
+    normalize_dot_segments_depth-given,
+    parse_content_range_digits_slice-given,
+    parse_port_slice-given,
+    scan_ipv6_authority_slice-given,
+    scan_uri_path_percent_slice-given,
+    scan_uri_query_percent_slice-given
 from Rattle.uri_range_contracts.specs use parse_port_go, parse_port_spec
-from RattleGenerated.Prelude use drop, length, ◌-◌, ◌≡◌, ◌≤◌
+from RattleGenerated.Prelude use drop, length, ◌+◌, ◌-◌, ◌≡◌, ◌≤◌
 
 abbrev pub parse_port_slice {𝓁} : parse_port_slice-given {𝓁, _}
 parse_port_slice = record {
@@ -14,5 +20,64 @@ parse_port_slice = record {
     × (now.i ≤ now.n)
     × (now.acc ≤ 65535)
     × (parse_port_go (drop now.i now.buf.now) now.acc ≡ parse_port_spec now.buf.now);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub scan_uri_path_percent_slice {𝓁} : scan_uri_path_percent_slice-given {𝓁, _}
+scan_uri_path_percent_slice = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (1 ≤ now.i)
+    × (now.i ≤ now.n);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub scan_uri_query_percent_slice {𝓁} : scan_uri_query_percent_slice-given {𝓁, _}
+scan_uri_query_percent_slice = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.start ≤ now.i)
+    × (now.i ≤ now.n);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub scan_ipv6_authority_slice {𝓁} : scan_ipv6_authority_slice-given {𝓁, _}
+scan_ipv6_authority_slice = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (4 ≤ now.n)
+    × (1 ≤ now.i)
+    × (now.i ≤ now.n);
+  loop-i-measure = λ now. length now.buf - now.i;
+  loop-p_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.close_pos + 2 ≤ now.p_i)
+    × (now.p_i ≤ now.n)
+    × (now.port ≤ 65535);
+  loop-p_i-measure = λ now. length now.buf - now.p_i;
+}
+
+abbrev pub normalize_dot_segments_depth {𝓁} : normalize_dot_segments_depth-given {𝓁, _}
+normalize_dot_segments_depth = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (1 ≤ now.i)
+    × (now.i ≤ now.n)
+    × (now.depth ≤ 256);
+  loop-i-measure = λ now. length now.buf - now.i;
+  loop-j = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.j)
+    × (now.j ≤ now.n)
+    × (now.depth ≤ 256);
+  loop-j-measure = λ now. length now.buf - now.j;
+}
+
+abbrev pub parse_content_range_digits_slice {𝓁} : parse_content_range_digits_slice-given {𝓁, _}
+parse_content_range_digits_slice = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.start ≤ now.i)
+    × (now.i ≤ now.n);
   loop-i-measure = λ now. length now.buf - now.i;
 }

@@ -2,6 +2,7 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.header_secure_auth_sig_contracts.crate.given use
+    auth_param_scan_loop-given,
     auth_param_value_quoted_wire_len-given,
     auth_quoted_unescaped_len-given,
     constant_time_eq_prefix_diff-given,
@@ -9,6 +10,7 @@ from Rattle.header_secure_auth_sig_contracts.crate.given use
     count_digest_auth_params-given,
     count_http_sig_inner_list_components-given,
     find_basic_colon-given,
+    http_sig_base_encode_len_loop-given,
     http_sig_base_total_len-given,
     http_sig_value_no_crlf_slice-given,
     is_valid_token68_slice-given,
@@ -435,4 +437,25 @@ parse_http_sig_byte_seq_bounds = record {
     × (now.bs ≤ now.i)
     × (now.i ≤ now.n);
   loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub auth_param_scan_loop {𝓁} : auth_param_scan_loop-given {𝓁, _}
+auth_param_scan_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.start ≤ now.pos)
+    × (now.pos ≤ now.n)
+    × (now.count ≤ now.pos);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub http_sig_base_encode_len_loop {𝓁} : http_sig_base_encode_len_loop-given {𝓁, _}
+http_sig_base_encode_len_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.comp_lens.now)
+    × (now.n ≡ length now.val_lens.now)
+    × (now.n ≤ 64)
+    × (now.i ≤ now.n)
+    × (now.total ≤ now.max_out);
+  loop-i-measure = λ now. length now.comp_lens - now.i;
 }
