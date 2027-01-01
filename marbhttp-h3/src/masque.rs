@@ -543,7 +543,12 @@ fn format_u64_stack(value: u64, buf: &mut [u8]) -> Result<&str, H3Error> {
     let len = write_u64_slice(value, buf).unwrap_or(0);
     core::str::from_utf8(&buf[..len]).map_err(|_| H3Error::InvalidPseudoHeader)
 }
-#[doc = "Expands an RFC 9298 §3 CONNECT-UDP URI template (RFC 6570 Level 1) containing `{target_host}` and `{target_port}`.\n\nPercent-encodes `target_host` (including IPv6 `:` characters; surrounding `[...]` brackets if present are stripped before encoding). Rejects empty templates/hosts, port `0`, invalid URI characters, adjacent variables, dot-segment path traversal (`.` / `..` or `%2e` equivalents), unclosed/stray braces, unknown or duplicate variables, or templates missing either required variable."]
+/// Expands an RFC 9298 §3 CONNECT-UDP URI template (RFC 6570 Level 1) containing `{target_host}` and `{target_port}`.
+///
+/// Percent-encodes `target_host` (including IPv6 `:` characters; surrounding `[...]` brackets if present are stripped
+/// before encoding). Rejects empty templates/hosts, port `0`, invalid URI characters, adjacent variables, dot-segment
+/// path traversal (`.` / `..` or `%2e` equivalents), unclosed/stray braces, unknown or duplicate variables, or
+/// templates missing either required variable.
 pub fn expand_connect_udp_template(template: &str, target_host: &str, target_port: u16) -> Result<String, H3Error> {
     bail_if!(target_host.is_empty() || target_port == 0, H3Error::InvalidPseudoHeader);
     let host = target_host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(target_host);
@@ -640,7 +645,13 @@ fn validate_connect_udp_host(host: &str) -> Result<&str, H3Error> {
     bail_if!(last_all_digits, H3Error::InvalidPseudoHeader);
     Ok(host)
 }
-#[doc = "Server-side RFC 9298 §3 `CONNECT-UDP` URI-template parser extracting and validating `(target_host, target_port)` from `request_target`.\n\nMatches `template` literals strictly, percent-decodes `target_host`, normalizes bracketed IPv6 literals to canonical unbracketed form, and rejects path traversal (`.` / `..` / `%2e`), path/query smuggling delimiters, duplicate or missing template variables, invalid ports (`0`, `> 65535`, leading zeros, non-digits), invalid percent-encoding, and non-IPv4/IPv6/DNS hosts (including `host:port` smuggling)."]
+/// Server-side RFC 9298 §3 `CONNECT-UDP` URI-template parser extracting and validating `(target_host, target_port)`
+/// from `request_target`.
+///
+/// Matches `template` literals strictly, percent-decodes `target_host`, normalizes bracketed IPv6 literals to
+/// canonical unbracketed form, and rejects path traversal (`.` / `..` / `%2e`), path/query smuggling delimiters,
+/// duplicate or missing template variables, invalid ports (`0`, `> 65535`, leading zeros, non-digits), invalid
+/// percent-encoding, and non-IPv4/IPv6/DNS hosts (including `host:port` smuggling).
 pub fn parse_connect_udp_template(template: &str, request_target: &str) -> Result<ConnectUdpTarget, H3Error> {
     let tpl = parse_two_var_template(template, "target_host", "target_port", true)?;
     let (Some(raw_host), Some(raw_port)) = tpl.extract(request_target)? else {
@@ -710,7 +721,12 @@ fn validate_connect_ip_target(raw: &str) -> Result<Option<alloc::borrow::Cow<'_,
     Ok(Some(alloc::borrow::Cow::Borrowed(validate_connect_udp_host(raw)?)))
 }
 
-#[doc = "Expands an RFC 9484 §3 CONNECT-IP URI template (RFC 6570 Level 1) supporting static paths, `{target}`, and `{ipproto}`.\n\nPercent-encodes reserved characters in `target` (such as IPv6 `:` and CIDR `/`), substitutes `*` for `None` when a variable is present, and rejects invalid URI characters, adjacent variables, dot-segment traversal, or invalid targets."]
+/// Expands an RFC 9484 §3 CONNECT-IP URI template (RFC 6570 Level 1) supporting static paths, `{target}`, and
+/// `{ipproto}`.
+///
+/// Percent-encodes reserved characters in `target` (such as IPv6 `:` and CIDR `/`), substitutes `*` for `None` when a
+/// variable is present, and rejects invalid URI characters, adjacent variables, dot-segment traversal, or invalid
+/// targets.
 pub fn expand_connect_ip_template(template: &str, target: Option<&str>, ip_protocol: Option<u8>) -> Result<String, H3Error> {
     let tpl = parse_two_var_template(template, "target", "ipproto", false)?;
     let norm_storage;
@@ -1417,7 +1433,13 @@ fn decode_sfv_token_or_string(item: BareItem<'_>, check_len: bool) -> Result<(bo
     }
 }
 
-#[doc = "Parses an RFC 9209 `Proxy-Status` Structured Field List in a single pass.\n\nExtracts each proxy hop (Token or String) and known parameters (`error`, `next-hop`, `next-protocol`, `received-status`, `details`, `rcode`), tolerating unknown extension parameters and unknown `error` tokens while enforcing DoS bounds ([`MAX_PROXY_STATUS_HEADER_LEN`], [`MAX_PROXY_STATUS_ENTRIES`], [`MAX_PROXY_STATUS_PARAMS`], [`MAX_PROXY_STATUS_PARAM_LEN`]) and rejecting empty lists, inner lists, invalid parameter types, or malformed RFC 9651 syntax with [`H3Error::InvalidHeaderValue`]."]
+/// Parses an RFC 9209 `Proxy-Status` Structured Field List in a single pass.
+///
+/// Extracts each proxy hop (Token or String) and known parameters (`error`, `next-hop`, `next-protocol`,
+/// `received-status`, `details`, `rcode`), tolerating unknown extension parameters and unknown `error` tokens while
+/// enforcing DoS bounds ([`MAX_PROXY_STATUS_HEADER_LEN`], [`MAX_PROXY_STATUS_ENTRIES`], [`MAX_PROXY_STATUS_PARAMS`],
+/// [`MAX_PROXY_STATUS_PARAM_LEN`]) and rejecting empty lists, inner lists, invalid parameter types, or malformed
+/// RFC 9651 syntax with [`H3Error::InvalidHeaderValue`].
 pub fn parse_proxy_status(header_value: &[u8]) -> Result<Vec<ProxyStatusEntry<'_>>, H3Error> {
     bail_if!(header_value.len() > MAX_PROXY_STATUS_HEADER_LEN, H3Error::InvalidHeaderValue);
     let check_param_len = header_value.len() > MAX_PROXY_STATUS_PARAM_LEN;

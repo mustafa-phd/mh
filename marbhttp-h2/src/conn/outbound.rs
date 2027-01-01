@@ -811,7 +811,9 @@ impl H2Connection {
         self.send_data_vectored_dyn(stream_id, chunks, end_stream, &mut as_dyn_sink(out))
     }
 
-    /// Coalesced multistream `DATA` batch writer: pre-reserves `out` once and writes `(stream_id, data, end_stream)` items across multiple streams in a single pass, returning total wire bytes written. Each item is written transactionally via `send_data`; on error, earlier committed items remain written.
+    /// Coalesced multistream `DATA` batch writer: pre-reserves `out` once and writes `(stream_id, data, end_stream)` items
+    /// across multiple streams in a single pass, returning total wire bytes written. Each item is written transactionally via
+    /// `send_data`; on error, earlier committed items remain written.
     #[inline(always)]
     pub fn send_data_batch(&mut self, items: &[(u32, &[u8], bool)], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
         self.send_data_batch_dyn(items, &mut as_dyn_sink(out))
@@ -906,7 +908,9 @@ impl H2Connection {
         self.push_vectored_data_segments((stream_id, slot), chunks, total, end_stream, true, out)
     }
 
-    /// Zero-copy partial vectored `DATA` encoder for a disjoint slice chain `chunks`: appends [`FrameSegments`] for as many payload bytes as fit in available send windows without copying payload bytes, setting `END_STREAM` only when all payload bytes are sent and returning `(payload_bytes_sent, wire_bytes_queued)`.
+    /// Zero-copy partial vectored `DATA` encoder for a disjoint slice chain `chunks`: appends [`FrameSegments`] for as many
+    /// payload bytes as fit in available send windows without copying payload bytes, setting `END_STREAM` only when all
+    /// payload bytes are sent and returning `(payload_bytes_sent, wire_bytes_queued)`.
     pub fn send_data_vectored_segments_partial<'a>(&mut self, stream_id: u32, chunks: &[&'a [u8]], end_stream: bool, out: &mut Vec<FrameSegments<'a>>) -> Result<(usize, usize), H2Error> {
         let total = Self::checked_chunks_len(chunks)?;
         let (slot, avail) = self.prepare_partial_data(stream_id, total, end_stream)?;

@@ -981,7 +981,12 @@ impl QuicGsoBatcher {
         self.has_short_tail = packet.len() < self.segment_size;
         Ok(QuicGsoPushOutcome::Queued)
     }
-    #[doc = "Flushes the queued GSO batch through `send_batch`, charging anti-amplification budget only for bytes actually transmitted and preserving exact packet boundaries on zero, aligned-partial, or unaligned-partial sends.\n\nIf `send_batch` returns `0 < sent < seg.data.len()` where `sent` is not a multiple of `segment_size`, the unsent remainder of that partially transmitted packet is isolated as a standalone leading segment on the next [`Self::peek`] / drain call before resuming the remaining intact packets at their original `segment_size`."]
+    /// Flushes the queued GSO batch through `send_batch`, charging anti-amplification budget only for bytes actually
+    /// transmitted and preserving exact packet boundaries on zero, aligned-partial, or unaligned-partial sends.
+    ///
+    /// If `send_batch` returns `0 < sent < seg.data.len()` where `sent` is not a multiple of `segment_size`, the
+    /// unsent remainder of that partially transmitted packet is isolated as a standalone leading segment on the next
+    /// [`Self::peek`] / drain call before resuming the remaining intact packets at their original `segment_size`.
     pub fn drain_bytes_with<F>(&mut self, lifecycle: Option<&mut QuicLifecycle>, send_batch: F) -> Result<usize, H3Error>
     where
         F: FnOnce(QuicGsoSegment<'_>) -> Result<usize, H3Error>,
