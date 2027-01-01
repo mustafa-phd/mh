@@ -54,4 +54,30 @@ hsts_max_age_step_spec acc digit =
 abbrev pub cors_origin_tab_slot_ok_spec : ℕ → Bool
 cors_origin_tab_slot_ok_spec count = ltb count 64
 
+abbrev pub proxy_status_header_len_valid_spec : ℕ → Bool
+proxy_status_header_len_valid_spec len = ltb 0 len && leb len 8192
+
+abbrev pub proxy_status_entries_bounded_spec : ℕ → Bool
+proxy_status_entries_bounded_spec cnt = ltb 0 cnt && leb cnt 64
+
+abbrev pub proxy_status_params_bounded_spec : ℕ → Bool
+proxy_status_params_bounded_spec cnt = leb cnt 16
+
+abbrev pub proxy_status_param_len_valid_spec : ℕ → Bool
+proxy_status_param_len_valid_spec len = leb len 1024
+
+abbrev pub proxy_status_received_status_valid_spec : ℕ → Bool
+proxy_status_received_status_valid_spec code = leb 100 code && leb code 999
+
+abbrev pub proxy_status_is_ows_spec : ℕ → Bool
+proxy_status_is_ows_spec b = eqb b 32 || eqb b 9
+
+abbrev pub proxy_status_error_token_len_spec : ℕ → Bool
+proxy_status_error_token_len_spec len = leb 9 len && leb len 34
+
+abbrev pub proxy_status_qstr_byte_spec : ℕ → Bool
+proxy_status_qstr_byte_spec b =
+  leb 32 b && leb b 126 && not (eqb b 34) && not (eqb b 92)
+
+
 

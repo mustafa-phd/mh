@@ -2,6 +2,10 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.header_secure_auth_sig_contracts.crate.given use
+    clear_site_data_header_scan_loop-given,
+    permissions_policy_sfv_dict_scan_loop-given,
+    coop_coep_corp_sfv_item_scan_loop-given,
+    sec_fetch_metadata_batch_eval_loop-given,
     auth_param_scan_loop-given,
     auth_param_value_quoted_wire_len-given,
     auth_quoted_unescaped_len-given,
@@ -648,4 +652,113 @@ http_sig_slice_within_bounds = record {
     × (now.seg_start ≤ now.scan_i)
     × (now.scan_i ≤ now.n);
   loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub clear_site_data_header_scan_loop {𝓁} : clear_site_data_header_scan_loop-given {𝓁, _}
+clear_site_data_header_scan_loop = record {
+  loop-lead_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.lead_i ≤ now.n);
+  loop-lead_i-measure = λ now. length now.buf - now.lead_i;
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.mask ≤ 63);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-ws_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.ws_i)
+    × (now.ws_i ≤ now.n);
+  loop-ws_i-measure = λ now. length now.buf - now.ws_i;
+  loop-es_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.inner_start ≤ now.es_i)
+    × (now.es_i ≤ now.n);
+  loop-es_i-measure = λ now. length now.buf - now.es_i;
+  loop-tws_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.tws_i)
+    × (now.tws_i ≤ now.n);
+  loop-tws_i-measure = λ now. length now.buf - now.tws_i;
+}
+
+abbrev pub permissions_policy_sfv_dict_scan_loop {𝓁} : permissions_policy_sfv_dict_scan_loop-given {𝓁, _}
+permissions_policy_sfv_dict_scan_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.dirs ≤ now.max_directives);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-ws_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.ws_i)
+    × (now.ws_i ≤ now.n);
+  loop-ws_i-measure = λ now. length now.buf - now.ws_i;
+  loop-ki = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.ki)
+    × (now.ki ≤ now.n);
+  loop-ki-measure = λ now. length now.buf - now.ki;
+  loop-il_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.il_i)
+    × (now.il_i ≤ now.n);
+  loop-il_i-measure = λ now. length now.buf - now.il_i;
+  loop-qs_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.qs_start ≤ now.qs_i)
+    × (now.qs_i ≤ now.n);
+  loop-qs_i-measure = λ now. length now.buf - now.qs_i;
+  loop-tws_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.tws_i)
+    × (now.tws_i ≤ now.n);
+  loop-tws_i-measure = λ now. length now.buf - now.tws_i;
+}
+
+abbrev pub coop_coep_corp_sfv_item_scan_loop {𝓁} : coop_coep_corp_sfv_item_scan_loop-given {𝓁, _}
+coop_coep_corp_sfv_item_scan_loop = record {
+  loop-lead_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.lead_i ≤ now.n);
+  loop-lead_i-measure = λ now. length now.buf - now.lead_i;
+  loop-tok_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.tstart ≤ now.tok_i)
+    × (now.tok_i ≤ now.n);
+  loop-tok_i-measure = λ now. length now.buf - now.tok_i;
+  loop-param_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.param_i ≤ now.n)
+    × (now.params ≤ now.param_i);
+  loop-param_i-measure = λ now. length now.buf - now.param_i;
+  loop-sp_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.param_i ≤ now.sp_i)
+    × (now.sp_i ≤ now.n);
+  loop-sp_i-measure = λ now. length now.buf - now.sp_i;
+  loop-pk_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pk_start ≤ now.pk_i)
+    × (now.pk_i ≤ now.n);
+  loop-pk_i-measure = λ now. length now.buf - now.pk_i;
+  loop-pq_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.param_i ≤ now.pq_i)
+    × (now.pq_i ≤ now.n);
+  loop-pq_i-measure = λ now. length now.buf - now.pq_i;
+  loop-pv_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.param_i ≤ now.pv_i)
+    × (now.pv_i ≤ now.n);
+  loop-pv_i-measure = λ now. length now.buf - now.pv_i;
+}
+
+abbrev pub sec_fetch_metadata_batch_eval_loop {𝓁} : sec_fetch_metadata_batch_eval_loop-given {𝓁, _}
+sec_fetch_metadata_batch_eval_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.sites.now)
+    × (now.i ≤ now.n)
+    × (now.allowed + now.rejected ≡ now.i);
+  loop-i-measure = λ now. length now.sites - now.i;
 }

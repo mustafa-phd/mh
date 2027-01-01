@@ -1,7 +1,7 @@
 from Prim.Native.Nat use suc
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], bit_and, cond, eqb, leb, length, ltb, not, ℕ, ◌%◌, ◌&&◌, ◌*◌,
-    ◌+◌, ◌-◌, ◌/◌, ◌∷◌
+    ◌+◌, ◌-◌, ◌/◌, ◌||◌, ◌∷◌
 
 abbrev pub quic_varint_len_from_byte : ℕ → ℕ
 quic_varint_len_from_byte b =
@@ -60,4 +60,24 @@ quic_ack_delay_exponent_valid_spec exp = leb exp 20
 
 abbrev pub quic_active_cid_limit_valid_spec : ℕ → Bool
 quic_active_cid_limit_valid_spec lim = leb 2 lim
+
+abbrev pub quic_version_nonzero_spec : ℕ → Bool
+quic_version_nonzero_spec v = ltb 0 v
+
+abbrev pub quic_is_grease_version_spec : ℕ → Bool
+quic_is_grease_version_spec v = eqb (bit_and v 252645135) 168430090
+
+abbrev pub quic_is_compatible_version_spec : ℕ → ℕ → Bool
+quic_is_compatible_version_spec orig target =
+  ltb 0 orig && ltb 0 target
+    && (eqb orig target
+      || (eqb orig 1 && eqb target 1798521807)
+      || (eqb orig 1798521807 && eqb target 1))
+
+abbrev pub quic_version_info_len_valid_spec : ℕ → Bool
+quic_version_info_len_valid_spec len = leb 4 len && eqb (len % 4) 0
+
+abbrev pub quic_vn_packet_min_len_spec : ℕ → ℕ → ℕ → Bool
+quic_vn_packet_min_len_spec dcid_len scid_len ver_cnt =
+  leb dcid_len 255 && leb scid_len 255 && ltb 0 ver_cnt
 

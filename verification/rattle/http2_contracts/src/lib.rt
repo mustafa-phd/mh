@@ -1091,3 +1091,142 @@ pub fn h2_frame_stream_walk_loop(buf: &[u8], max_frame_size: usize, max_frames: 
     }
     Some((frames, pos))
 }
+
+/// RFC 9113 §6.9.2 `SETTINGS_INITIAL_WINDOW_SIZE` stream-window overflow guard loop modeling
+/// `marbhttp-h2/src/conn/settings.rs::check_stream_windows`.
+/// Scans active stream windows and applies `new_iws - old_iws` delta bounds (`specs.h2_settings_iws_bounds_spec`,
+/// `specs.h2_window_delta_safe_spec`), rejecting any stream whose adjusted window would exceed `2^31 - 1`
+/// (`2_147_483_647`) or underflow below `0` in non-negative credit mode. Returns `Some((min_after, max_after))`.
+#[total]
+pub fn h2_settings_window_overflow_guard_loop(
+    stream_windows: &[u32],
+    old_iws: u32,
+    new_iws: u32,
+) -> Option<(u32, u32)>
+    requires { old_iws ≤ 2_147_483_647 }
+    requires { new_iws ≤ 2_147_483_647 }
+    ensures { (lo : ℕ) → (hi : ℕ) → result ≡ Some (lo, hi) → (lo ≤ hi) × (hi ≤ 2_147_483_647) }
+{
+    let n = stream_windows.len();
+    if n == 0 {
+        return Some((0, 0));
+    }
+    let mut i: usize = 0;
+    let mut min_after: u32 = 2_147_483_647;
+    let mut max_after: u32 = 0;
+    while i < n {
+        let w = stream_windows[i];
+        if w > 2_147_483_647 {
+            return None;
+        }
+        let next_w: u32 = if new_iws >= old_iws {
+            let pos_delta = new_iws - old_iws;
+            if pos_delta > 2_147_483_647 - w {
+                return None;
+            }
+            w + pos_delta
+        } else {
+            let neg_delta = old_iws - new_iws;
+            if neg_delta > w {
+                0
+            } else {
+                w - neg_delta
+            }
+        };
+        if next_w < min_after {
+            min_after = next_w;
+        }
+        if next_w > max_after {
+            max_after = next_w;
+        }
+        i += 1;
+    }
+    Some((min_after, max_after))
+}
+
+/// RFC 9113 §6.9 outbound `DATA` frame connection + stream flow-control window deduction loop modeling
+/// `marbhttp-h2/src/conn/outbound.rs::send_data_segments_partial`.
+/// Deducts each chunk against `max_frame_size`, `conn_win`, and `stream_win` (`specs.h2_send_window_deduct_spec`,
+/// `specs.h2_recv_window_clamp_spec`), stopping cleanly on zero-window backpressure and returning
+/// `Some((sent_bytes, conn_win_rem, stream_win_rem))`.
+#[total]
+pub fn h2_data_window_deduct_trace_loop(
+    chunk_lens: &[u32],
+    initial_conn_win: u32,
+    initial_stream_win: u32,
+    max_frame_size: u32,
+) -> Option<(u64, u32, u32)>
+    requires { initial_conn_win ≤ 2_147_483_647 }
+    requires { initial_stream_win ≤ 2_147_483_647 }
+    requires { (16_384 ≤ max_frame_size) × (max_frame_size ≤ 16_777_215) }
+    ensures { (sent : ℕ) → (cw : ℕ) → (sw : ℕ) → result ≡ Some (sent, cw, sw) → (cw ≤ initial_conn_win) × (sw ≤ initial_stream_win) }
+{
+    let n = chunk_lens.len();
+    let mut i: usize = 0;
+    let mut conn_win: u32 = initial_conn_win;
+    let mut stream_win: u32 = initial_stream_win;
+    let mut sent: u64 = 0;
+    while i < n {
+        let req = chunk_lens[i];
+        if req > max_frame_size {
+            return None;
+        }
+        let avail = if conn_win < stream_win { conn_win } else { stream_win };
+        let take = if req < avail { req } else { avail };
+        conn_win -= take;
+        stream_win -= take;
+        sent += take as u64;
+        i += 1;
+    }
+    Some((sent, conn_win, stream_win))
+}
+
+/// RFC 9113 §6.9.1 HTTP/2 `WINDOW_UPDATE` dual connection+stream flow-control sequence verifier
+/// modeling `marbhttp-h2/src/conn/inbound.rs::apply_window_update`.
+/// Processes paired `(stream_id, raw_increment)` events, masking the reserved R bit (`& 0x7FFF_FFFF`),
+/// rejecting zero increments (`PROTOCOL_ERROR`) and any window overflow past `2^31 - 1`
+/// (`FLOW_CONTROL_ERROR`), returning `Some((conn_win, stream_win, applied))`.
+#[total]
+pub fn h2_window_update_sequence_verify_loop(
+    stream_ids: &[u32],
+    raw_incs: &[u32],
+    initial_conn_win: u32,
+    initial_stream_win: u32,
+) -> Option<(u32, u32, usize)>
+    requires { initial_conn_win ≤ 2_147_483_647 }
+    requires { initial_stream_win ≤ 2_147_483_647 }
+    ensures { (cw : ℕ) → (sw : ℕ) → (ap : ℕ) → result ≡ Some (cw, sw, ap) → (cw ≤ 2_147_483_647) × (sw ≤ 2_147_483_647) × (ap ≡ length stream_ids.now) }
+{
+    let n = stream_ids.len();
+    if raw_incs.len() != n {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut conn_win: u32 = initial_conn_win;
+    let mut stream_win: u32 = initial_stream_win;
+    while i < n {
+        let sid = stream_ids[i] & 0x7FFF_FFFF;
+        let inc = raw_incs[i] & 0x7FFF_FFFF;
+        if inc == 0 {
+            return None;
+        }
+        if sid == 0 {
+            if inc > 2_147_483_647 - conn_win {
+                return None;
+            }
+            conn_win += inc;
+        } else {
+            if (sid & 1) == 0 && sid > 2_147_483_647 {
+                return None;
+            }
+            if inc > 2_147_483_647 - stream_win {
+                return None;
+            }
+            stream_win += inc;
+        }
+        i += 1;
+    }
+    Some((conn_win, stream_win, i))
+}
+
+

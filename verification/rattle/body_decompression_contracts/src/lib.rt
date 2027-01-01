@@ -3025,3 +3025,226 @@ pub fn content_encoding_header_layers_scan(hdr: &[u8], max_layers: usize) -> Opt
     }
     Some(layers)
 }
+
+/// RFC 9842 §4 Dictionary-Compressed Brotli (`dcb`) 36-byte header & window-bounds verifier modeling
+/// `marbhttp-body/src/codec.rs::parse_dcb_header` and `marbhttp-body/src/codec.rs::DCB_MAGIC`.
+/// Validates the 4-byte `DCB_MAGIC` (`[0xFF, b'D', b'C', b'B']`, `specs.dcb_magic_ok_spec`),
+/// minimum 36-byte header (`specs.dcb_header_min_len_spec`), constant-time 32-byte SHA-256 hash match
+/// (`specs.dict_sha256_len_valid_spec`), and Brotli dictionary window cap (`specs.dict_window_bounds_spec`).
+/// Returns `Some(payload_offset)` (`36`) on match.
+#[total]
+pub fn rfc9842_dcb_header_verify_loop(
+    wire: &[u8],
+    expected_sha256: &[u8],
+    dict_len: usize,
+    win_bytes: usize,
+    max_win: usize,
+) -> Option<usize>
+    ensures { length wire.now < 36 → result ≡ None }
+    ensures { (off : ℕ) → result ≡ Some off → off ≡ 36 }
+{
+    if wire.len() < 36 || expected_sha256.len() != 32 {
+        return None;
+    }
+    if dict_len == 0 || dict_len > win_bytes || win_bytes > max_win {
+        return None;
+    }
+    if wire[0] != 0xFF || wire[1] != b'D' || wire[2] != b'C' || wire[3] != b'B' {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut diff: u8 = 0;
+    while i < 32 {
+        diff |= wire[4 + i] ^ expected_sha256[i];
+        i += 1;
+    }
+    if diff != 0 {
+        return None;
+    }
+    Some(36)
+}
+
+/// RFC 9842 §5 Dictionary-Compressed Zstandard (`dcz`) 40-byte header & window-bounds verifier modeling
+/// `marbhttp-body/src/codec.rs::parse_dcz_header` and `marbhttp-body/src/codec.rs::DCZ_MAGIC`.
+/// Validates the 8-byte `DCZ_MAGIC` (`[0x5E, 0x2A, 0x4D, 0x18, 32, 0, 0, 0]`, `specs.dcz_magic_ok_spec`),
+/// minimum 40-byte header (`specs.dcz_header_min_len_spec`), constant-time 32-byte SHA-256 hash match
+/// (`specs.dict_sha256_len_valid_spec`), and Zstd dictionary window cap (`specs.dict_window_bounds_spec`).
+/// Returns `Some(payload_offset)` (`40`) on match.
+#[total]
+pub fn rfc9842_dcz_header_verify_loop(
+    wire: &[u8],
+    expected_sha256: &[u8],
+    dict_len: usize,
+    win_bytes: usize,
+    max_win: usize,
+) -> Option<usize>
+    ensures { length wire.now < 40 → result ≡ None }
+    ensures { (off : ℕ) → result ≡ Some off → off ≡ 40 }
+{
+    if wire.len() < 40 || expected_sha256.len() != 32 {
+        return None;
+    }
+    if dict_len == 0 || dict_len > win_bytes || win_bytes > max_win {
+        return None;
+    }
+    if wire[0] != 0x5E
+        || wire[1] != 0x2A
+        || wire[2] != 0x4D
+        || wire[3] != 0x18
+        || wire[4] != 32
+        || wire[5] != 0
+        || wire[6] != 0
+        || wire[7] != 0
+    {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut diff: u8 = 0;
+    while i < 32 {
+        diff |= wire[8 + i] ^ expected_sha256[i];
+        i += 1;
+    }
+    if diff != 0 {
+        return None;
+    }
+    Some(40)
+}
+
+/// RFC 9842 §2.1–2.2 `Use-As-Dictionary` & `Available-Dictionary` SFV header scanner modeling
+/// `marbhttp-header-secure/src/compression_dict.rs::UseAsDictionary` and
+/// `marbhttp-header-secure/src/compression_dict.rs::AvailableDictionary` (`MAX_DICTIONARY_ID_LEN`).
+/// Scans `Use-As-Dictionary` dictionary members ensuring non-empty `match="..."` and `id <= 1024`
+/// (`specs.dict_id_len_valid_spec`), and verifies `avail_hdr` is a `:44-byte-base64:` SHA-256 byte
+/// sequence (`specs.avail_dict_b64_len_valid_spec`). Returns `Some((members, id_len))`.
+#[total]
+pub fn rfc9842_use_as_dictionary_scan_loop(
+    uad_hdr: &[u8],
+    avail_hdr: &[u8],
+) -> Option<(usize, usize)>
+    ensures { length uad_hdr.now ≡ 0 → result ≡ None }
+    ensures { (members : ℕ) → (id_len : ℕ) → result ≡ Some (members, id_len) → (1 ≤ members) × (id_len ≤ 1024) }
+{
+    let n = uad_hdr.len();
+    let na = avail_hdr.len();
+    if n == 0 || na != 46 || avail_hdr[0] != b':' || avail_hdr[45] != b':' {
+        return None;
+    }
+    let mut bi: usize = 1;
+    while bi < 45 {
+        let c = avail_hdr[bi];
+        let b64_ok = (c >= b'A' && c <= b'Z')
+            || (c >= b'a' && c <= b'z')
+            || (c >= b'0' && c <= b'9')
+            || c == b'+'
+            || c == b'/'
+            || c == b'=';
+        if !b64_ok {
+            return None;
+        }
+        bi += 1;
+    }
+    let mut pos: usize = 0;
+    let mut members: usize = 0;
+    let mut has_match = false;
+    let mut id_len: usize = 0;
+    while pos < n {
+        let mut ws_i: usize = pos;
+        while ws_i < n && (uad_hdr[ws_i] == b' ' || uad_hdr[ws_i] == b'\t') {
+            ws_i += 1;
+        }
+        pos = ws_i;
+        if pos >= n {
+            return None;
+        }
+        let kstart = pos;
+        let mut ki: usize = pos;
+        while ki < n && uad_hdr[ki] != b'=' && uad_hdr[ki] != b',' {
+            let b = uad_hdr[ki];
+            let ok = (b >= b'a' && b <= b'z')
+                || (b >= b'0' && b <= b'9')
+                || b == b'-'
+                || b == b'_'
+                || b == b'.'
+                || b == b'*';
+            if !ok {
+                return None;
+            }
+            ki += 1;
+        }
+        if ki == kstart || ki >= n || uad_hdr[ki] != b'=' {
+            return None;
+        }
+        let klen = ki - kstart;
+        let is_match = klen == 5
+            && uad_hdr[kstart] == b'm'
+            && uad_hdr[kstart + 1] == b'a'
+            && uad_hdr[kstart + 2] == b't'
+            && uad_hdr[kstart + 3] == b'c'
+            && uad_hdr[kstart + 4] == b'h';
+        let is_id = klen == 2 && uad_hdr[kstart] == b'i' && uad_hdr[kstart + 1] == b'd';
+        pos = ki + 1;
+        if pos >= n {
+            return None;
+        }
+        if uad_hdr[pos] == b'"' {
+            pos += 1;
+            let vstart = pos;
+            let mut vi: usize = pos;
+            while vi < n && uad_hdr[vi] != b'"' {
+                if uad_hdr[vi] < 0x20 || uad_hdr[vi] >= 0x7F {
+                    return None;
+                }
+                vi += 1;
+            }
+            if vi >= n || uad_hdr[vi] != b'"' {
+                return None;
+            }
+            let vlen = vi - vstart;
+            if is_match {
+                if vlen == 0 {
+                    return None;
+                }
+                has_match = true;
+            }
+            if is_id {
+                if vlen > 1024 {
+                    return None;
+                }
+                id_len = vlen;
+            }
+            pos = vi + 1;
+        } else {
+            if is_match || is_id {
+                return None;
+            }
+            let mut vi2: usize = pos;
+            while vi2 < n && uad_hdr[vi2] != b',' {
+                if uad_hdr[vi2] < 0x20 || uad_hdr[vi2] >= 0x7F {
+                    return None;
+                }
+                vi2 += 1;
+            }
+            pos = vi2;
+        }
+        members += 1;
+        let mut tws_i: usize = pos;
+        while tws_i < n && (uad_hdr[tws_i] == b' ' || uad_hdr[tws_i] == b'\t') {
+            tws_i += 1;
+        }
+        pos = tws_i;
+        if pos < n {
+            if uad_hdr[pos] != b',' {
+                return None;
+            }
+            pos += 1;
+            if pos >= n {
+                return None;
+            }
+        }
+    }
+    if !has_match || members == 0 {
+        return None;
+    }
+    Some((members, id_len))
+}
+

@@ -2,6 +2,9 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.http2_contracts.crate.given use
+    h2_window_update_sequence_verify_loop-given,
+    h2_settings_window_overflow_guard_loop-given,
+    h2_data_window_deduct_trace_loop-given,
     h2_frame_stream_walk_loop-given,
     apply_window_updates_batch-given,
     h2_flow_control_window_trace-given,
@@ -162,4 +165,34 @@ h2_frame_stream_walk_loop = record {
     × (now.pos ≤ now.n)
     × (now.frames ≤ now.max_frames);
   loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub h2_settings_window_overflow_guard_loop {𝓁} : h2_settings_window_overflow_guard_loop-given {𝓁, _}
+h2_settings_window_overflow_guard_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.stream_windows.now)
+    × (now.i ≤ now.n)
+    × (now.max_after ≤ 2147483647);
+  loop-i-measure = λ now. length now.stream_windows - now.i;
+}
+
+abbrev pub h2_data_window_deduct_trace_loop {𝓁} : h2_data_window_deduct_trace_loop-given {𝓁, _}
+h2_data_window_deduct_trace_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.chunk_lens.now)
+    × (now.i ≤ now.n)
+    × (now.conn_win ≤ now.initial_conn_win)
+    × (now.stream_win ≤ now.initial_stream_win);
+  loop-i-measure = λ now. length now.chunk_lens - now.i;
+}
+
+abbrev pub h2_window_update_sequence_verify_loop {𝓁} : h2_window_update_sequence_verify_loop-given {𝓁, _}
+h2_window_update_sequence_verify_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.stream_ids.now)
+    × (now.n ≡ length now.raw_incs.now)
+    × (now.i ≤ now.n)
+    × (now.conn_win ≤ 2147483647)
+    × (now.stream_win ≤ 2147483647);
+  loop-i-measure = λ now. length now.stream_ids - now.i;
 }

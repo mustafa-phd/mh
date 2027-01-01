@@ -192,6 +192,45 @@ abbrev pub client_cert_chain_len_valid_spec : ℕ → ℕ → Bool
 client_cert_chain_len_valid_spec depth max_depth =
   leb 1 depth && leb depth max_depth
 
+abbrev pub clear_site_data_mask_valid_spec : ℕ → Bool
+clear_site_data_mask_valid_spec mask = ltb 0 mask && leb mask 63
+
+abbrev pub permissions_policy_item_valid_spec : ℕ → Bool
+permissions_policy_item_valid_spec kind = leb kind 2
+
+abbrev pub coop_policy_code_valid_spec : ℕ → Bool
+coop_policy_code_valid_spec code = leb code 3
+
+abbrev pub coep_policy_code_valid_spec : ℕ → Bool
+coep_policy_code_valid_spec code = leb code 2
+
+abbrev pub corp_policy_code_valid_spec : ℕ → Bool
+corp_policy_code_valid_spec code = leb code 2
+
+abbrev pub sec_fetch_site_valid_spec : ℕ → Bool
+sec_fetch_site_valid_spec site = leb site 3
+
+abbrev pub sec_fetch_mode_valid_spec : ℕ → Bool
+sec_fetch_mode_valid_spec mode = leb mode 4
+
+abbrev pub sec_fetch_csrf_decision_spec : ℕ → ℕ → ℕ → Bool → Bool
+sec_fetch_csrf_decision_spec site mode dest is_safe =
+  eqb site 0 || eqb site 1 || eqb site 3
+    || (eqb mode 1 && is_safe && (eqb dest 0 || eqb dest 1 || eqb dest 2))
+
+abbrev pub sfv_key_start_byte_spec : ℕ → Bool
+sfv_key_start_byte_spec b = (leb 97 b && leb b 122) || eqb b 42
+
+abbrev pub sfv_key_cont_byte_spec : ℕ → Bool
+sfv_key_cont_byte_spec b =
+  (leb 97 b && leb b 122)
+    || (leb 48 b && leb b 57)
+    || eqb b 95
+    || eqb b 45
+    || eqb b 46
+    || eqb b 42
+
+
 
 
 

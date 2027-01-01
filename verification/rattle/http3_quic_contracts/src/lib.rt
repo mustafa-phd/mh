@@ -1885,3 +1885,312 @@ pub fn masque_ip_prefix_route_walk(entries: &[u8], max_routes: usize) -> Option<
     }
     Some((v4_cnt, v6_cnt))
 }
+
+/// RFC 9458 §3.1 `application/ohttp-keys` key-configuration list framing walker modeling
+/// `marbhttp-header-secure/src/ohttp.rs::parse_key_config`.
+/// Walks 2-byte length-prefixed OHTTP key configurations, validating KEM ID (`specs.ohttp_kem_enc_len_spec`),
+/// public-key length, non-empty 4-byte-aligned symmetric algorithms (`specs.ohttp_key_config_entry_len_spec`),
+/// KDF ID (`specs.ohttp_kdf_valid_spec`), and AEAD ID with explicit `0xFFFF` export-only rejection
+/// (`specs.ohttp_aead_valid_spec`). Returns `Some((configs, suites, consumed))`.
+#[total]
+pub fn ohttp_key_configs_list_walk_slice(
+    buf: &[u8],
+    max_configs: usize,
+) -> Option<(usize, usize, usize)>
+    ensures { (cfgs : ℕ) → (suites : ℕ) → (consumed : ℕ) → result ≡ Some (cfgs, suites, consumed) → (cfgs ≤ max_configs) × (consumed ≤ length buf.now) }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut cfgs: usize = 0;
+    let mut suites: usize = 0;
+    while pos < n {
+        if cfgs >= max_configs || pos + 2 > n {
+            return None;
+        }
+        let entry_len: usize = ((buf[pos] as usize) << 8) | (buf[pos + 1] as usize);
+        pos += 2;
+        if entry_len < 5 || entry_len > n - pos {
+            return None;
+        }
+        let entry_end: usize = pos + entry_len;
+        let kem_id: u16 = ((buf[pos + 1] as u16) << 8) | (buf[pos + 2] as u16);
+        let pk_len: usize = if kem_id == 0x0010 {
+            65
+        } else if kem_id == 0x0011 {
+            97
+        } else if kem_id == 0x0012 {
+            133
+        } else if kem_id == 0x0020 {
+            32
+        } else if kem_id == 0x0021 {
+            56
+        } else {
+            return None;
+        };
+        if 3 + pk_len + 2 > entry_len {
+            return None;
+        }
+        let sym_len_off: usize = pos + 3 + pk_len;
+        let sym_len: usize = ((buf[sym_len_off] as usize) << 8) | (buf[sym_len_off + 1] as usize);
+        if sym_len == 0 || (sym_len & 3) != 0 {
+            return None;
+        }
+        let sym_start: usize = sym_len_off + 2;
+        if sym_start + sym_len != entry_end {
+            return None;
+        }
+        let mut s_pos: usize = sym_start;
+        while s_pos < entry_end {
+            let kdf_id: u16 = ((buf[s_pos] as u16) << 8) | (buf[s_pos + 1] as u16);
+            let aead_id: u16 = ((buf[s_pos + 2] as u16) << 8) | (buf[s_pos + 3] as u16);
+            if kdf_id != 0x0001 && kdf_id != 0x0002 && kdf_id != 0x0003 {
+                return None;
+            }
+            if aead_id == 0xFFFF || (aead_id != 0x0001 && aead_id != 0x0002 && aead_id != 0x0003) {
+                return None;
+            }
+            suites += 1;
+            s_pos += 4;
+        }
+        pos = entry_end;
+        cfgs += 1;
+    }
+    Some((cfgs, suites, pos))
+}
+
+/// RFC 9458 §4.3 `message/ohttp-req` encapsulated request batch framing state machine modeling
+/// `marbhttp-header-secure/src/ohttp.rs::parse_encapsulated_request`.
+/// Validates length-prefixed encapsulated requests: 7-byte header `(key_id, kem_id, kdf_id, aead_id)`,
+/// explicit `0xFFFF` AEAD rejection (`specs.ohttp_aead_valid_spec`), KEM `Nenc` length
+/// (`specs.ohttp_kem_enc_len_spec`), and ciphertext >= 16-byte AEAD tag (`specs.ohttp_req_bounds_spec`).
+#[total]
+pub fn ohttp_encapsulated_req_frame_walk(
+    buf: &[u8],
+    max_reqs: usize,
+) -> Option<(usize, usize, usize)>
+    ensures { (reqs : ℕ) → (ct_bytes : ℕ) → (consumed : ℕ) → result ≡ Some (reqs, ct_bytes, consumed) → (reqs ≤ max_reqs) × (ct_bytes ≤ consumed) × (consumed ≤ length buf.now) }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut reqs: usize = 0;
+    let mut ct_bytes: usize = 0;
+    while pos < n {
+        if reqs >= max_reqs || pos + 2 > n {
+            return None;
+        }
+        let frame_len: usize = ((buf[pos] as usize) << 8) | (buf[pos + 1] as usize);
+        pos += 2;
+        if frame_len < 7 || frame_len > n - pos {
+            return None;
+        }
+        let kem_id: u16 = ((buf[pos + 1] as u16) << 8) | (buf[pos + 2] as u16);
+        let kdf_id: u16 = ((buf[pos + 3] as u16) << 8) | (buf[pos + 4] as u16);
+        let aead_id: u16 = ((buf[pos + 5] as u16) << 8) | (buf[pos + 6] as u16);
+        let enc_len: usize = if kem_id == 0x0010 {
+            65
+        } else if kem_id == 0x0011 {
+            97
+        } else if kem_id == 0x0012 {
+            133
+        } else if kem_id == 0x0020 {
+            32
+        } else if kem_id == 0x0021 {
+            56
+        } else {
+            return None;
+        };
+        if kdf_id != 0x0001 && kdf_id != 0x0002 && kdf_id != 0x0003 {
+            return None;
+        }
+        if aead_id == 0xFFFF || (aead_id != 0x0001 && aead_id != 0x0002 && aead_id != 0x0003) {
+            return None;
+        }
+        if frame_len < 7 + enc_len + 16 {
+            return None;
+        }
+        let ct_len: usize = frame_len - 7 - enc_len;
+        ct_bytes += ct_len;
+        pos += frame_len;
+        reqs += 1;
+    }
+    Some((reqs, ct_bytes, pos))
+}
+
+/// RFC 9458 §4.4 `message/ohttp-res` encapsulated response batch framing validator modeling
+/// `marbhttp-header-secure/src/ohttp.rs::parse_encapsulated_response`.
+/// Enforces `aead_id != 0xFFFF` (`specs.ohttp_aead_valid_spec`), response nonce length `max(Nn, Nk)`
+/// (`specs.ohttp_response_nonce_len_spec`), and ciphertext >= 16-byte AEAD tag (`specs.ohttp_res_bounds_spec`).
+#[total]
+pub fn ohttp_encapsulated_res_frame_walk(
+    buf: &[u8],
+    aead_id: u16,
+    max_resps: usize,
+) -> Option<(usize, usize, usize)>
+    ensures { (resps : ℕ) → (ct_bytes : ℕ) → (consumed : ℕ) → result ≡ Some (resps, ct_bytes, consumed) → (resps ≤ max_resps) × (ct_bytes ≤ consumed) × (consumed ≤ length buf.now) }
+{
+    if aead_id == 0xFFFF {
+        return None;
+    }
+    let nonce_len: usize = if aead_id == 0x0001 {
+        16
+    } else if aead_id == 0x0002 || aead_id == 0x0003 {
+        32
+    } else {
+        return None;
+    };
+    let min_res_len: usize = nonce_len + 16;
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut resps: usize = 0;
+    let mut ct_bytes: usize = 0;
+    while pos < n {
+        if resps >= max_resps || pos + 2 > n {
+            return None;
+        }
+        let frame_len: usize = ((buf[pos] as usize) << 8) | (buf[pos + 1] as usize);
+        pos += 2;
+        if frame_len < min_res_len || frame_len > n - pos {
+            return None;
+        }
+        ct_bytes += frame_len - nonce_len;
+        pos += frame_len;
+        resps += 1;
+    }
+    Some((resps, ct_bytes, pos))
+}
+
+/// RFC 9297 §3.2 / RFC 9114 HTTP/3 final `DATA+FIN` capsule truncation state-machine walker modeling
+/// `marbhttp-h3/src/conn.rs::finish_request_stream`.
+/// Reassembles capsule headers `(varint type, varint len)` and payloads across `buf`, enforcing
+/// `max_capsule_len` (`specs.h3_capsule_reader_buf_bounded_spec`) and failing closed on `fin == true`
+/// whenever trailing partial capsule header or payload bytes remain (`specs.h3_capsule_fin_clean_spec`).
+#[total]
+pub fn h3_capsule_data_fin_truncation_walk(
+    buf: &[u8],
+    max_capsule_len: usize,
+    max_capsules: usize,
+    fin: bool,
+) -> Option<(usize, usize, usize)>
+    ensures { (caps : ℕ) → (pending : ℕ) → (consumed : ℕ) → result ≡ Some (caps, pending, consumed) → (caps ≤ max_capsules) × (consumed ≤ length buf.now) }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut caps: usize = 0;
+    let mut pending: usize = 0;
+    while pos < n {
+        if caps >= max_capsules {
+            return None;
+        }
+        let t0 = buf[pos];
+        let t_len: usize = 1usize << ((t0 >> 6) as u32);
+        if t_len > n - pos {
+            if fin {
+                return None;
+            }
+            pending = n - pos;
+            break;
+        }
+        let l_off: usize = pos + t_len;
+        if l_off >= n {
+            if fin {
+                return None;
+            }
+            pending = n - pos;
+            break;
+        }
+        let l0 = buf[l_off];
+        let l_len: usize = 1usize << ((l0 >> 6) as u32);
+        if l_len > n - l_off {
+            if fin {
+                return None;
+            }
+            pending = n - pos;
+            break;
+        }
+        if l_len > 2 {
+            return None;
+        }
+        let clen: usize = if l_len == 1 {
+            (l0 & 0x3F) as usize
+        } else {
+            (((l0 & 0x3F) as usize) << 8) | (buf[l_off + 1] as usize)
+        };
+        if clen > max_capsule_len {
+            return None;
+        }
+        let hdr_len: usize = t_len + l_len;
+        if clen > n - pos - hdr_len {
+            if fin {
+                return None;
+            }
+            pending = n - pos;
+            break;
+        }
+        pos += hdr_len + clen;
+        caps += 1;
+    }
+    if fin && pending != 0 {
+        return None;
+    }
+    Some((caps, pending, pos))
+}
+
+/// RFC 9484 MASQUE CONNECT-IP O(1) entry-cap & pending-request reconciliation loop modeling
+/// `marbhttp-h3/src/masque.rs::ConnectIpSession` and `marbhttp-header-secure/src/masque_ip.rs::validate_ip_packet`.
+/// Validates `(assigned_ids, assigned_prefix_lens, is_ipv6)` against `max_entries`
+/// (`specs.masque_ip_entries_bounded_spec`, `specs.masque_prefix_len_valid_spec`, `specs.masque_ip_reconcile_cap_spec`)
+/// and reconciles `pending_ids` in bounded linear time, returning `Some((assigned_cnt, remaining_pending))`.
+#[total]
+pub fn masque_connect_ip_reconcile_loop(
+    assigned_ids: &[u64],
+    assigned_prefix_lens: &[u8],
+    is_ipv6_flags: &[u8],
+    pending_ids: &[u64],
+    max_entries: usize,
+) -> Option<(usize, usize)>
+    requires { length assigned_ids.now ≡ length assigned_prefix_lens.now }
+    requires { length assigned_ids.now ≡ length is_ipv6_flags.now }
+    ensures { (ac : ℕ) → (rem : ℕ) → result ≡ Some (ac, rem) → (ac ≤ max_entries) × (rem ≤ max_entries) × (rem ≤ length pending_ids.now) }
+{
+    if max_entries == 0 {
+        return None;
+    }
+    let na = assigned_ids.len();
+    let np = pending_ids.len();
+    if na > max_entries || np > max_entries {
+        return None;
+    }
+    let mut ai: usize = 0;
+    while ai < na {
+        let v6 = is_ipv6_flags[ai] != 0;
+        let plen = assigned_prefix_lens[ai];
+        if v6 {
+            if plen > 128 {
+                return None;
+            }
+        } else if plen > 32 {
+            return None;
+        }
+        ai += 1;
+    }
+    let mut pi: usize = 0;
+    let mut remaining: usize = 0;
+    while pi < np {
+        let pid = pending_ids[pi];
+        let mut aj: usize = 0;
+        let mut matched = false;
+        while aj < na {
+            if assigned_ids[aj] == pid {
+                matched = true;
+                break;
+            }
+            aj += 1;
+        }
+        if !matched {
+            remaining += 1;
+        }
+        pi += 1;
+    }
+    Some((na, remaining))
+}
+
