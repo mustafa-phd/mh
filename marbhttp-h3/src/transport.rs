@@ -4293,6 +4293,35 @@ impl QuicTransport for QuinnProtoTransport<'_> {
         self.write_stream(sid, data, fin)
     }
     #[inline]
+    fn send_stream_vectored(&mut self, sid: u64, _is_uni: bool, bufs: &[&[u8]], fin: bool) -> Result<usize, QuinnProtoError> {
+        let total: usize = bufs.iter().map(|s| s.len()).sum();
+        if bufs.len() > 1 && total > 0 && total <= 256 {
+            let mut tmp = [0u8; 256];
+            let mut off = 0usize;
+            for s in bufs {
+                tmp[off..off + s.len()].copy_from_slice(s);
+                off += s.len();
+            }
+            return self.write_stream(sid, &tmp[..off], fin);
+        }
+        let mut written = 0usize;
+        for (idx, chunk) in bufs.iter().enumerate() {
+            let is_last = idx + 1 == bufs.len();
+            if chunk.is_empty() {
+                if is_last && fin {
+                    let _ = self.send_bidi_fin(sid)?;
+                }
+                continue;
+            }
+            let n = self.write_stream(sid, chunk, is_last && fin)?;
+            written += n;
+            if n < chunk.len() {
+                break;
+            }
+        }
+        Ok(written)
+    }
+    #[inline]
     fn send_bidi_fin(&mut self, sid: u64) -> Result<bool, QuinnProtoError> {
         let id = Self::stream_id(sid)?;
         self.finish_stream(sid, id)
