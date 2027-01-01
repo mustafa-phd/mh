@@ -357,6 +357,69 @@ fn transcode_headers_wrapper_enforces_multiline_and_all_digest_headers() {
     assert_eq!(negotiate_transcoding_headers(Some(200), Some(&req), &plain_resp, &policy).unwrap().action, TranscodeAction::Encode(TranscodeEncoding::Zstd));
 }
 
+#[cfg(feature = "alloc")]
+#[test]
+fn apply_response_transcode_strips_unencoded_digest_case_insensitively() {
+    use marbhttp_header_secure::transcode::{apply_response_transcode, negotiate_transcoding_headers, TranscodeMode};
+    use marbhttp_header_secure::{HeaderMap, KnownHeader};
+
+    let mut req = HeaderMap::new();
+    req.insert(KnownHeader::AcceptEncoding, b"zstd, br, gzip").unwrap();
+
+    // 1. Default policy (allow_strip_integrity_digests == false): negotiates PassThrough with
+    //    strip_integrity_digests == false and preserves Unencoded-Digest untouched.
+    let mut resp_protected = HeaderMap::new();
+    resp_protected.insert(KnownHeader::ContentType, b"application/json").unwrap();
+    resp_protected.insert(KnownHeader::ContentLength, b"4096").unwrap();
+    resp_protected.insert(b"Unencoded-Digest".as_slice(), b"sha-256=:AAAA:").unwrap();
+    let blocked = negotiate_transcoding_headers(Some(200), Some(&req), &resp_protected, &TranscodePolicy::new()).unwrap();
+    assert!(blocked.is_pass_through());
+    assert_eq!(blocked.guard_reason(), Some(TranscodeGuardReason::IntegrityDigestProtected));
+    assert!(!blocked.headers.strip_integrity_digests);
+    assert_eq!(resp_protected.get(b"unencoded-digest".as_slice()), Some(b"sha-256=:AAAA:".as_slice()));
+
+    // 2. Policy allowing digest stripping (allow_strip_integrity_digests == true): negotiates Encode
+    //    with strip_integrity_digests == true, and apply_response_transcode strips Unencoded-Digest
+    //    case-insensitively alongside Content-Digest, Repr-Digest, Digest, and Content-MD5.
+    let allow_strip = TranscodePolicy::new().with_allow_strip_integrity_digests(true);
+    let plan = negotiate_transcoding_headers(Some(200), Some(&req), &resp_protected, &allow_strip).unwrap();
+    assert_eq!(plan.action, TranscodeAction::Encode(TranscodeEncoding::Zstd));
+    assert!(plan.headers.strip_integrity_digests);
+
+    for (variant, mode) in
+        [(b"Unencoded-Digest".as_slice(), TranscodeMode::RepresentationChange), (b"UNENCODED-DIGEST".as_slice(), TranscodeMode::SemanticChange), (b"unencoded-digest".as_slice(), TranscodeMode::RepresentationChange)]
+    {
+        let mut resp = HeaderMap::new();
+        resp.insert(KnownHeader::ContentType, b"application/json").unwrap();
+        resp.insert(KnownHeader::ContentLength, b"4096").unwrap();
+        resp.insert(KnownHeader::ETag, b"\"v1\"").unwrap();
+        resp.insert(b"Content-MD5".as_slice(), b"Q2hlY2sgSW50ZWdyaXR5IQ==").unwrap();
+        resp.insert(b"Content-Digest".as_slice(), b"sha-256=:BBBB:").unwrap();
+        resp.insert(b"Repr-Digest".as_slice(), b"sha-256=:CCCC:").unwrap();
+        resp.insert(b"Digest".as_slice(), b"sha-256=DDDD").unwrap();
+        resp.insert(variant, b"sha-256=:EEEE:").unwrap();
+        resp.insert(b"x-keep".as_slice(), b"ok").unwrap();
+
+        apply_response_transcode(&mut resp, None, Some(b"zstd"), Some(1024), mode).unwrap();
+        assert!(resp.get(b"content-md5".as_slice()).is_none());
+        assert!(resp.get(b"content-digest".as_slice()).is_none());
+        assert!(resp.get(b"repr-digest".as_slice()).is_none());
+        assert!(resp.get(b"digest".as_slice()).is_none());
+        assert!(resp.get(b"unencoded-digest".as_slice()).is_none());
+        assert_eq!(resp.get(KnownHeader::ETag), Some(b"W/\"v1\"".as_slice()));
+        assert_eq!(resp.get(KnownHeader::ContentEncoding), Some(b"zstd".as_slice()));
+        assert_eq!(resp.get(KnownHeader::ContentLength), Some(b"1024".as_slice()));
+        assert_eq!(resp.get(b"x-keep".as_slice()), Some(b"ok".as_slice()));
+    }
+
+    // 3. Cache-Control: no-transform rejects transcoding atomically and preserves Unencoded-Digest.
+    let mut no_transform = HeaderMap::new();
+    no_transform.insert(KnownHeader::CacheControl, b"public, no-transform").unwrap();
+    no_transform.insert(b"Unencoded-Digest".as_slice(), b"sha-256=:FFFF:").unwrap();
+    assert_eq!(apply_response_transcode(&mut no_transform, None, Some(b"zstd"), None, TranscodeMode::RepresentationChange), Err(TranscodeError::NoTransformForbidden));
+    assert_eq!(no_transform.get(b"unencoded-digest".as_slice()), Some(b"sha-256=:FFFF:".as_slice()));
+}
+
 #[cfg(feature = "std")]
 mod vectored_http1_tests {
     use crate::common::ScriptedVectoredWriter;

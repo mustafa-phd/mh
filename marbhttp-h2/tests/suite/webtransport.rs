@@ -520,28 +520,36 @@ fn webtransport_stop_sending_reclaims_streams_without_leaks_and_validates_scheme
     let mut srv = WebTransportSession::new(H2Role::Server, cfg);
     let mut out = Vec::new();
 
-    // 1. Peer uni stream (client-initiated uni = 2): receive data, send STOP_SENDING -> immediately reclaimed (0 leaks).
+    // 1. Peer uni stream (client-initiated uni = 2): receive data, send STOP_SENDING -> receive side stays open
+    //    until peer FIN/RESET_STREAM arrives, then reclaimed (0 leaks).
     srv.on_capsule(&WtCapsule::Stream { stream_id: 2, data: b"partial", fin: false }).unwrap();
     assert_eq!(srv.tracked_stream_count(), 1);
     srv.send_stop_sending_capsule(2, 0x42, &mut out).unwrap();
+    assert_eq!(srv.tracked_stream_count(), 1);
+    srv.on_capsule(&WtCapsule::Stream { stream_id: 2, data: b"", fin: true }).unwrap();
     assert_eq!(srv.tracked_stream_count(), 0);
     // Reclaimed peer uni stream cannot be resurrected.
     assert_eq!(srv.on_capsule(&WtCapsule::Stream { stream_id: 2, data: b"late", fin: false }), Err(H2Error::StreamClosed));
 
     // 2. Peer bidi stream (0): receive partial data, peer sends STOP_SENDING (closes local send side),
-    //    then server sends STOP_SENDING (closes local recv side) -> immediately reclaimed (0 leaks).
+    //    server sends STOP_SENDING (does not close local recv side early), then peer RESET_STREAM closes recv side -> reclaimed (0 leaks).
     srv.on_capsule(&WtCapsule::Stream { stream_id: 0, data: b"req", fin: false }).unwrap();
     assert_eq!(srv.tracked_stream_count(), 1);
     srv.on_capsule(&WtCapsule::StopSending { stream_id: 0, error_code: 7 }).unwrap();
     assert_eq!(srv.tracked_stream_count(), 1);
     out.clear();
     srv.send_stop_sending_capsule(0, 8, &mut out).unwrap();
+    assert_eq!(srv.tracked_stream_count(), 1);
+    srv.on_capsule(&WtCapsule::ResetStream { stream_id: 0, error_code: 8 }).unwrap();
     assert_eq!(srv.tracked_stream_count(), 0);
     assert_eq!(srv.on_capsule(&WtCapsule::Stream { stream_id: 0, data: b"late", fin: false }), Err(H2Error::StreamClosed));
 
-    // 3. Untracked peer uni stream (6): send_stop_sending_capsule marks it closed without inserting a leaked entry.
+    // 3. Untracked peer uni stream (6): send_stop_sending_capsule encodes without inserting a leaked entry
+    //    and does not close the receive side until peer FIN/RESET_STREAM arrives.
     out.clear();
     srv.send_stop_sending_capsule(6, 99, &mut out).unwrap();
+    assert_eq!(srv.tracked_stream_count(), 0);
+    srv.on_capsule(&WtCapsule::ResetStream { stream_id: 6, error_code: 99 }).unwrap();
     assert_eq!(srv.tracked_stream_count(), 0);
     assert_eq!(srv.on_capsule(&WtCapsule::Stream { stream_id: 6, data: b"late", fin: false }), Err(H2Error::StreamClosed));
 
@@ -624,46 +632,61 @@ fn webtransport_reclamation_under_out_of_order_closed_set_pressure_never_leaks_s
     }
     assert_eq!(srv.tracked_stream_count(), 2);
 
-    // 1. send_stream_capsule reclamation under full out-of-order set: propagates error AND removes closed slot.
+    // 1. Contiguous closed streams 1..=64 coalesce into a single half-open interval [1, 65),
+    //    so closing sid_65 and sid_66 succeeds and reclaims slots without hitting the 64-interval cap.
     let sid_65 = 65u64 << 2;
     srv.on_capsule(&WtCapsule::Stream { stream_id: sid_65, data: b"r", fin: true }).unwrap();
     assert_eq!(srv.tracked_stream_count(), 3);
     out.clear();
-    assert_eq!(srv.send_stream_capsule(sid_65, b"w", true, &mut out), Err(H2Error::MaxConcurrentStreamsExceeded));
+    assert_eq!(srv.send_stream_capsule(sid_65, b"w", true, &mut out), Ok(8));
     assert_eq!(srv.tracked_stream_count(), 2);
     assert_eq!(srv.stream_send_window(sid_65), None);
+    assert_eq!(srv.on_capsule(&WtCapsule::Stream { stream_id: sid_65, data: b"x", fin: false }), Err(H2Error::StreamClosed));
 
-    // 2. send_reset_stream_capsule reclamation under full out-of-order set: propagates error AND removes closed slot.
     let sid_66 = 66u64 << 2;
     srv.on_capsule(&WtCapsule::Stream { stream_id: sid_66, data: b"r", fin: true }).unwrap();
     assert_eq!(srv.tracked_stream_count(), 3);
     out.clear();
-    assert_eq!(srv.send_reset_stream_capsule(sid_66, 0x10, &mut out), Err(H2Error::MaxConcurrentStreamsExceeded));
+    assert!(srv.send_reset_stream_capsule(sid_66, 0x10, &mut out).is_ok());
     assert_eq!(srv.tracked_stream_count(), 2);
     assert_eq!(srv.stream_recv_window(sid_66), None);
+    assert_eq!(srv.on_capsule(&WtCapsule::Stream { stream_id: sid_66, data: b"x", fin: false }), Err(H2Error::StreamClosed));
 
-    // 3. send_stop_sending_capsule reclamation (tracked bidi) under full out-of-order set: propagates error AND removes closed slot.
-    let sid_67 = 67u64 << 2;
-    srv.on_capsule(&WtCapsule::Stream { stream_id: sid_67, data: b"r", fin: false }).unwrap();
-    srv.on_capsule(&WtCapsule::StopSending { stream_id: sid_67, error_code: 1 }).unwrap();
-    assert_eq!(srv.tracked_stream_count(), 3);
-    out.clear();
-    assert_eq!(srv.send_stop_sending_capsule(sid_67, 2, &mut out), Err(H2Error::MaxConcurrentStreamsExceeded));
-    assert_eq!(srv.tracked_stream_count(), 2);
-    assert_eq!(srv.stream_recv_window(sid_67), None);
+    // 2. Non-contiguous disjoint intervals saturate the 64-interval cap: closing 64 odd sequences
+    //    (1, 3, ..., 127) fills all 64 disjoint intervals, so closing another disjoint stream (129)
+    //    fails transactionally without writing bytes or dropping tracking (preventing resurrection).
+    let disjoint_cfg = WebTransportConfig::new().with_initial_max_streams_bidi(256).with_max_tracked_streams(16);
+    let mut disjoint_srv = WebTransportSession::new(H2Role::Server, disjoint_cfg);
+    for k in 0u64..64 {
+        let sid = (2 * k + 1) << 2;
+        disjoint_srv.on_capsule(&WtCapsule::Stream { stream_id: sid, data: b"", fin: true }).unwrap();
+        out.clear();
+        disjoint_srv.send_stream_capsule(sid, b"", true, &mut out).unwrap();
+    }
+    assert_eq!(disjoint_srv.tracked_stream_count(), 0);
 
-    // 4. send_stop_sending_capsule reclamation (tracked uni + untracked uni) under full out-of-order set.
-    let uni_65 = (65u64 << 2) | 2;
-    srv.on_capsule(&WtCapsule::Stream { stream_id: uni_65, data: b"u", fin: false }).unwrap();
-    assert_eq!(srv.tracked_stream_count(), 3);
+    let sid_fail = 129u64 << 2;
+    disjoint_srv.on_capsule(&WtCapsule::Stream { stream_id: sid_fail, data: b"r", fin: true }).unwrap();
+    assert_eq!(disjoint_srv.tracked_stream_count(), 1);
     out.clear();
-    assert_eq!(srv.send_stop_sending_capsule(uni_65, 3, &mut out), Err(H2Error::MaxConcurrentStreamsExceeded));
-    assert_eq!(srv.tracked_stream_count(), 2);
+    assert_eq!(disjoint_srv.send_stream_capsule(sid_fail, b"w", true, &mut out), Err(H2Error::MaxConcurrentStreamsExceeded));
+    assert!(out.is_empty());
+    assert_eq!(disjoint_srv.tracked_stream_count(), 1);
 
-    let uni_66 = (66u64 << 2) | 2;
+    assert_eq!(disjoint_srv.send_reset_stream_capsule(sid_fail, 0x10, &mut out), Err(H2Error::MaxConcurrentStreamsExceeded));
+    assert!(out.is_empty());
+    assert_eq!(disjoint_srv.tracked_stream_count(), 1);
+
+    // Bridging two adjacent disjoint intervals (seq 2 merges [1,2) and [3,4) into [1,4)) frees a slot,
+    // allowing sid_fail to close and reclaim cleanly.
+    let sid_bridge = 2u64 << 2;
+    disjoint_srv.on_capsule(&WtCapsule::Stream { stream_id: sid_bridge, data: b"", fin: true }).unwrap();
     out.clear();
-    assert_eq!(srv.send_stop_sending_capsule(uni_66, 4, &mut out), Err(H2Error::MaxConcurrentStreamsExceeded));
-    assert_eq!(srv.tracked_stream_count(), 2);
+    disjoint_srv.send_stream_capsule(sid_bridge, b"", true, &mut out).unwrap();
+    out.clear();
+    assert_eq!(disjoint_srv.send_stream_capsule(sid_fail, b"w", true, &mut out), Ok(8));
+    assert_eq!(disjoint_srv.tracked_stream_count(), 0);
+    assert_eq!(disjoint_srv.on_capsule(&WtCapsule::Stream { stream_id: sid_fail, data: b"late", fin: false }), Err(H2Error::StreamClosed));
 }
 
 #[test]
