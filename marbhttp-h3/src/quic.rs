@@ -847,6 +847,7 @@ pub enum QuicGsoPushOutcome {
 #[derive(Clone, Debug)]
 pub struct QuicGsoBatcher {
     buf: alloc::vec::Vec<u8>,
+    head: usize,
     segment_size: usize,
     leading_partial: usize,
     max_segments: usize,
@@ -875,6 +876,7 @@ impl QuicGsoBatcher {
         let max_segments = max_segments.max(1);
         Self {
             buf: alloc::vec::Vec::with_capacity(max_segments.saturating_mul(segment_hint)),
+            head: 0,
             segment_size: 0,
             leading_partial: 0,
             max_segments,
@@ -889,7 +891,7 @@ impl QuicGsoBatcher {
     }
     quic_getters!(@fn
         "Returns `true` if no packets are currently queued." is_empty() -> bool = |s| s.packet_count == 0;
-        "Returns the total buffered payload bytes currently queued in this batch." buffered_bytes() -> usize = |s| s.buf.len();
+        "Returns the total buffered payload bytes currently queued in this batch." buffered_bytes() -> usize = |s| s.buf.len().saturating_sub(s.head);
     );
     quic_getters!(@const
         "Returns the number of packets currently queued in this batch." packet_count() -> usize = |s| s.packet_count;
@@ -906,7 +908,7 @@ impl QuicGsoBatcher {
         "Updates the path MTU / maximum single-segment size in bytes (clamped to `1..=MAX_GSO_PAYLOAD_BYTES`)." set_path_mtu(mtu: usize) = |s| s.max_segment_size = mtu.clamp(1, MAX_GSO_PAYLOAD_BYTES);
         "Clears the queued batch while retaining allocated buffer capacity." clear() = |s| {
             s.buf.clear();
-            (s.segment_size, s.leading_partial, s.packet_count, s.has_short_tail, s.ecn) = (0, 0, 0, false, QuicEcnCodepoint::None);
+            (s.head, s.segment_size, s.leading_partial, s.packet_count, s.has_short_tail, s.ecn) = (0, 0, 0, 0, false, QuicEcnCodepoint::None);
         };
     );
     #[doc = "Attempts to append `packet` at `(level, key_phase)` with `QuicEcnCodepoint::None` to the active GSO batch, honoring optional `lifecycle` encryption-level and anti-amplification bounds."]
@@ -915,7 +917,7 @@ impl QuicGsoBatcher {
         self.try_push_with_ecn(packet, level, key_phase, QuicEcnCodepoint::None, lifecycle)
     }
     fn recompute_aligned_tail(&mut self) {
-        let rem = self.buf.len();
+        let rem = self.buffered_bytes();
         if rem == 0 {
             self.clear();
         } else if rem <= self.segment_size {
@@ -932,10 +934,11 @@ impl QuicGsoBatcher {
     #[inline]
     pub fn peek(&self) -> Option<QuicGsoSegment<'_>> {
         ret_if!(self.packet_count == 0, None);
+        let active = &self.buf[self.head..];
         if self.leading_partial > 0 {
-            return Some(QuicGsoSegment { data: &self.buf[..self.leading_partial], segment_size: self.leading_partial, packet_count: 1, level: self.level, key_phase: self.key_phase, ecn: self.ecn });
+            return Some(QuicGsoSegment { data: &active[..self.leading_partial], segment_size: self.leading_partial, packet_count: 1, level: self.level, key_phase: self.key_phase, ecn: self.ecn });
         }
-        Some(QuicGsoSegment { data: &self.buf, segment_size: self.segment_size, packet_count: self.packet_count, level: self.level, key_phase: self.key_phase, ecn: self.ecn })
+        Some(QuicGsoSegment { data: active, segment_size: self.segment_size, packet_count: self.packet_count, level: self.level, key_phase: self.key_phase, ecn: self.ecn })
     }
     #[doc = "Attempts to append `packet` at `(level, key_phase, ecn)` to the active GSO batch, enforcing path MTU, GSO payload caps, ECN/epoch batch splitting, and optional `lifecycle` anti-amplification bounds."]
     pub fn try_push_with_ecn(&mut self, packet: &[u8], level: EncryptionLevel, key_phase: bool, ecn: QuicEcnCodepoint, lifecycle: Option<&QuicLifecycle>) -> Result<QuicGsoPushOutcome, H3Error> {
@@ -950,10 +953,12 @@ impl QuicGsoBatcher {
                 EncryptionLevel::OneRtt => bail_if!(lc.level() != EncryptionLevel::OneRtt, H3Error::InvalidEncryptionState),
                 _ => return Err(H3Error::InvalidEncryptionState),
             }
-            let next_total = self.buf.len().saturating_add(packet.len());
+            let next_total = self.buffered_bytes().saturating_add(packet.len());
             ret_if!(next_total > lc.cap_gso_batch_bytes(next_total), if self.packet_count > 0 { Ok(QuicGsoPushOutcome::FlushRequired) } else { Err(H3Error::AntiAmplificationLimit) });
         }
         if self.packet_count == 0 {
+            self.buf.clear();
+            self.head = 0;
             self.segment_size = packet.len();
             self.leading_partial = 0;
             self.level = level;
@@ -970,7 +975,7 @@ impl QuicGsoBatcher {
             || self.has_short_tail
             || !same_epoch
             || packet.len() > self.segment_size
-            || self.buf.len().saturating_add(packet.len()) > self.max_payload_bytes
+            || self.buffered_bytes().saturating_add(packet.len()) > self.max_payload_bytes
         {
             return Ok(QuicGsoPushOutcome::FlushRequired);
         }
@@ -1003,7 +1008,7 @@ impl QuicGsoBatcher {
             lc.record_gso_batch_sent(sent)?;
         }
         if self.leading_partial > 0 {
-            self.buf.drain(..sent);
+            self.head += sent;
             self.leading_partial -= sent;
             if self.leading_partial == 0 {
                 self.recompute_aligned_tail();
@@ -1012,11 +1017,11 @@ impl QuicGsoBatcher {
             self.clear();
         } else {
             let offset_in_seg = sent % self.segment_size;
-            self.buf.drain(..sent);
+            self.head += sent;
             if offset_in_seg == 0 {
                 self.recompute_aligned_tail();
             } else {
-                let rem = self.buf.len();
+                let rem = self.buffered_bytes();
                 let lead = (self.segment_size - offset_in_seg).min(rem);
                 if lead == rem {
                     self.segment_size = rem;
@@ -1052,7 +1057,7 @@ impl QuicGsoBatcher {
             lc.record_gso_batch_sent(bytes)?;
         }
         if self.leading_partial > 0 {
-            self.buf.drain(..bytes);
+            self.head += bytes;
             self.leading_partial = 0;
             self.recompute_aligned_tail();
         } else {
@@ -1217,18 +1222,13 @@ pub fn decode_version_information(buf: &[u8]) -> Result<VersionInformation<'_>, 
 /// Transactionally encodes an RFC 9368 §3 `version_information` transport parameter into `out`.
 pub fn encode_version_information<S: ByteSink + ?Sized>(chosen_version: u32, other_versions: &[u32], out: &mut S) -> Result<usize, H3Error> {
     bail_if!(chosen_version == 0 || other_versions.contains(&0), H3Error::InvalidQuicPacket);
-    let start = out.len();
-    if out.try_extend_from_slice(&chosen_version.to_be_bytes()).is_err() {
-        out.truncate(start);
-        return Err(H3Error::BufferTooSmall);
-    }
-    for &v in other_versions {
-        if out.try_extend_from_slice(&v.to_be_bytes()).is_err() {
-            out.truncate(start);
-            return Err(H3Error::BufferTooSmall);
+    crate::write_atomic(out, |out| {
+        out.try_extend_from_slice(&chosen_version.to_be_bytes())?;
+        for &v in other_versions {
+            out.try_extend_from_slice(&v.to_be_bytes())?;
         }
-    }
-    Ok(4 + other_versions.len() * 4)
+        Ok(())
+    })
 }
 /// Server-side RFC 9368 §5.2 compatible QUIC version selection.
 ///
@@ -1262,15 +1262,13 @@ pub fn validate_server_version_information(negotiated_version: u32, client_offer
 /// Transactionally encodes an RFC 9000 §17.2.1 / RFC 9368 §4 QUIC Version Negotiation packet into `out`.
 pub fn encode_version_negotiation_packet<S: ByteSink + ?Sized>(dcid: &[u8], scid: &[u8], supported_versions: &[u32], out: &mut S) -> Result<usize, H3Error> {
     bail_if!(dcid.len() > u8::MAX as usize || scid.len() > u8::MAX as usize || supported_versions.is_empty() || supported_versions.contains(&0), H3Error::InvalidQuicPacket);
-    let start = out.len();
-    let ok = out.try_extend_from_slice(&[0xc0, 0, 0, 0, 0, dcid.len() as u8]).is_ok()
-        && out.try_extend_from_slice(dcid).is_ok()
-        && out.try_push(scid.len() as u8).is_ok()
-        && out.try_extend_from_slice(scid).is_ok()
-        && supported_versions.iter().all(|v| out.try_extend_from_slice(&v.to_be_bytes()).is_ok());
-    if !ok {
-        out.truncate(start);
-        return Err(H3Error::BufferTooSmall);
-    }
-    Ok(7 + dcid.len() + scid.len() + supported_versions.len() * 4)
+    crate::write_atomic(out, |out| {
+        for p in [&[0xc0, 0, 0, 0, 0, dcid.len() as u8][..], dcid, &[scid.len() as u8], scid] {
+            out.try_extend_from_slice(p)?;
+        }
+        for &v in supported_versions {
+            out.try_extend_from_slice(&v.to_be_bytes())?;
+        }
+        Ok(())
+    })
 }

@@ -910,6 +910,13 @@ impl QpackEncoder {
     }
     #[doc = "Configures the encoder's dynamic table maximum capacity (RFC 9204 §3.2.2 leaves capacity unchanged if shrinking would evict referenced entries)."]
     pub fn set_max_table_capacity(&mut self, max_capacity: usize, encoder_stream_out: Option<&mut Vec<u8>>) {
+        let unchanged = self.dynamic.max_capacity() == max_capacity && self.dynamic.capacity() == max_capacity && self.peer_max_table_capacity == max_capacity;
+        if unchanged {
+            if let Some(out) = encoder_stream_out {
+                let _ = self.ensure_capacity_announced(&mut as_dyn_sink(out));
+            }
+            return;
+        }
         self.flush_inline_refs();
         self.invalidate_dyn_sec();
         if (self.dynamic.max_capacity() == max_capacity && self.dynamic.capacity() == max_capacity) || self.dynamic.try_set_max_capacity(max_capacity) {
@@ -922,14 +929,22 @@ impl QpackEncoder {
     #[doc = "Configures the peer decoder's advertised `SETTINGS_QPACK_MAX_TABLE_CAPACITY` for RFC 9204 §4.5.1.1 RIC encoding without raising the local usable table cap."]
     #[inline]
     pub fn set_peer_max_table_capacity(&mut self, peer_max_capacity: usize) {
-        self.peer_max_table_capacity = peer_max_capacity;
-        self.invalidate_dyn_sec();
+        if self.peer_max_table_capacity != peer_max_capacity {
+            self.peer_max_table_capacity = peer_max_capacity;
+            self.invalidate_dyn_sec();
+        }
     }
     #[doc = "Configures the peer's `SETTINGS_QPACK_BLOCKED_STREAMS` limit for RFC 9204 §2.1.2 KRC gating."]
     #[inline]
     pub fn set_max_blocked_streams(&mut self, max_blocked_streams: u64) {
+        if self.max_blocked_streams != max_blocked_streams {
+            self.max_blocked_streams = max_blocked_streams;
+            self.invalidate_dyn_sec();
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn set_max_blocked_streams_raw(&mut self, max_blocked_streams: u64) {
         self.max_blocked_streams = max_blocked_streams;
-        self.invalidate_dyn_sec();
     }
     #[doc = "Configures the maximum total unacknowledged field sections tracked in `stream_refs` before falling back to `RIC = 0`."]
     #[inline]

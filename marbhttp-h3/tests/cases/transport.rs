@@ -3171,13 +3171,76 @@ fn send_stream_vectored_empty_leading_slices_preserves_fin() {
     assert_eq!(n_uni, 800);
     assert!(tr.uni.last().is_some_and(|&(_, _, fin)| fin), "uni FIN must be set on final slice");
 
-    // 3. Small coalesced (<=64B) and medium coalesced (<=512B) with leading empty slices also preserve FIN.
+    // 3. Small coalesced (<=64B) and zero-copy medium (>64B) with leading empty slices preserve FIN.
     tr.bidi.clear();
     assert_eq!(tr.send_stream_vectored(4, false, &[b"", b"hi", b"there"], true).unwrap(), 7);
     assert_eq!(tr.bidi, vec![(4, b"hithere".to_vec(), true)]);
     tr.bidi.clear();
     let med = vec![b'M'; 100];
     assert_eq!(tr.send_stream_vectored(8, false, &[b"", &med, &med], true).unwrap(), 200);
-    assert_eq!(tr.bidi.len(), 1);
-    assert!(tr.bidi[0].2 && tr.bidi[0].1.len() == 200);
+    assert_eq!(tr.bidi.iter().map(|(_, c, _)| c.len()).sum::<usize>(), 200);
+    assert!(tr.bidi.iter().enumerate().all(|(idx, &(_, _, fin))| fin == (idx + 1 == tr.bidi.len())));
+}
+
+#[test]
+fn qpack_driver_preserves_dynamic_cache_and_gso_batcher_head_cursor() {
+    // 1. H3TransportDriver must preserve QPACK dynamic cache across repeated requests when peer capacity is unchanged
+    //    and under encoder-stream backpressure (set_max_blocked_streams_raw).
+    let cli_cfg = H3Config::new().with_role(H3Role::Client).with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(16);
+    let srv_cfg = H3Config::new().with_role(H3Role::Server).with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(16);
+    let (mut cli, mut ct) = drv_tr(H3Connection::new_client_established(cli_cfg));
+    let (mut srv, mut st) = drv_tr(H3Connection::new_established(srv_cfg));
+    cli.open_local_control_stream(&mut ct, 2).unwrap();
+    cli.set_local_qpack_encoder_stream(6);
+    cli.set_local_qpack_decoder_stream(10);
+    srv.open_local_control_stream(&mut st, 3).unwrap();
+    srv.set_local_qpack_encoder_stream(7);
+    srv.set_local_qpack_decoder_stream(11);
+    // Deliver server SETTINGS to client so peer_settings.qpack_max_table_capacity = 4096.
+    let srv_ctrl = uni_bytes(&st.uni, 3);
+    cli.process_event(&mut ct, TransportEvent::UniStreamData { stream_id: 3, data: &srv_ctrl, fin: false }, |_, _| {}).unwrap();
+
+    let hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"cache.example"), (b":path", b"/item"), (b"x-custom-cache-header", b"stable-dynamic-value-for-qpack")];
+    cli.send_request(&mut ct, 0, hdrs, None, true).unwrap();
+    let inserts_after_first = cli.connection().encoder().dynamic_table().insert_count();
+    assert!(inserts_after_first > 0, "first request should populate QPACK dynamic table");
+
+    // Second request with identical peer capacity must NOT wipe the dynamic table or re-insert.
+    cli.send_request(&mut ct, 4, hdrs, None, true).unwrap();
+    assert_eq!(cli.connection().encoder().dynamic_table().insert_count(), inserts_after_first, "unchanged capacity must preserve dynamic table");
+
+    // Trigger encoder-stream backpressure (uni writes return 0) and send a third request:
+    // temporary max_blocked_streams=0 via set_max_blocked_streams_raw must preserve dynamic table and restore blocked streams.
+    ct.stall_uni = true;
+    let hdrs2: &[(&[u8], &[u8])] =
+        &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"cache.example"), (b":path", b"/item2"), (b"x-custom-cache-header", b"stable-dynamic-value-for-qpack"), (b"x-backpressure-hdr", b"bp-val")];
+    cli.send_request(&mut ct, 8, hdrs2, None, true).unwrap();
+    assert_eq!(cli.connection().encoder().max_blocked_streams(), 16, "max_blocked_streams must be restored after backpressure");
+    assert!(cli.connection().encoder().dynamic_table().insert_count() >= inserts_after_first, "backpressure must not clear dynamic table");
+
+    // 2. QuicGsoBatcher O(1) head cursor handles repeated partial drains accurately.
+    let mut gso = QuicGsoBatcher::with_capacity(4, 100);
+    let pkt_a = [0xAAu8; 64];
+    let pkt_b = [0xBBu8; 64];
+    assert_eq!(gso.try_push(&pkt_a, EncryptionLevel::OneRtt, false, None).unwrap(), QuicGsoPushOutcome::Queued);
+    assert_eq!(gso.try_push(&pkt_b, EncryptionLevel::OneRtt, false, None).unwrap(), QuicGsoPushOutcome::Queued);
+    let mut partial_calls = 0usize;
+    let drained = gso
+        .drain_bytes_with(None, |seg| {
+            partial_calls += 1;
+            assert_eq!(seg.segment_size, 64);
+            Ok(64)
+        })
+        .unwrap();
+    assert_eq!(drained, 64);
+    assert_eq!(partial_calls, 1);
+    assert_eq!(gso.buffered_bytes(), 64);
+    let drained2 = gso
+        .drain_bytes_with(None, |seg| {
+            assert_eq!(seg.data, &pkt_b);
+            Ok(64)
+        })
+        .unwrap();
+    assert_eq!(drained2, 64);
+    assert!(gso.is_empty());
 }

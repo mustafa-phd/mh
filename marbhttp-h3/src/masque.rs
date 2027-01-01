@@ -276,16 +276,6 @@ fn encode_addr_capsule_iter<I: ExactSizeIterator<Item = (u64, IpAddr, u8)> + Clo
         Ok(())
     })
 }
-#[doc = "Validates and encodes an RFC 9484 §4.7.1 `ADDRESS_ASSIGN` (`0x01`) capsule directly into `out`."]
-#[inline(always)]
-pub fn encode_address_assign<S: ByteSink + ?Sized>(entries: &[AssignedAddress], out: &mut S) -> Result<usize, H3Error> {
-    encode_addr_capsule_iter(CAPSULE_TYPE_ADDRESS_ASSIGN, false, entries.iter().map(|e| (e.request_id, e.addr, e.prefix_len)), &mut as_dyn_sink(out))
-}
-#[doc = "Validates and encodes an RFC 9484 §4.7.2 `ADDRESS_REQUEST` (`0x02`) capsule directly into `out`."]
-#[inline(always)]
-pub fn encode_address_request<S: ByteSink + ?Sized>(entries: &[RequestedAddress], out: &mut S) -> Result<usize, H3Error> {
-    encode_addr_capsule_iter(CAPSULE_TYPE_ADDRESS_REQUEST, true, entries.iter().map(|e| (e.request_id, e.addr, e.prefix_len)), &mut as_dyn_sink(out))
-}
 #[inline(never)]
 fn encode_route_advertisement_dyn(ranges: &[IpAddressRange], out: &mut dyn ByteSink) -> Result<usize, H3Error> {
     bail_if!(ranges.len() > MAX_MASQUE_IP_ENTRIES, H3Error::CapsuleError);
@@ -306,11 +296,6 @@ fn encode_route_advertisement_dyn(ranges: &[IpAddressRange], out: &mut dyn ByteS
         Ok(())
     })
 }
-#[doc = "Validates and encodes an RFC 9484 §4.7.3 `ROUTE_ADVERTISEMENT` (`0x03`) capsule directly into `out`."]
-#[inline(always)]
-pub fn encode_route_advertisement<S: ByteSink + ?Sized>(ranges: &[IpAddressRange], out: &mut S) -> Result<usize, H3Error> {
-    encode_route_advertisement_dyn(ranges, &mut as_dyn_sink(out))
-}
 fn validate_connect_path<'a>(head: &H3RequestHead, scratch: &'a QpackScratch, proto: &[u8]) -> Result<&'a str, H3Error> {
     bail_if!(
         head.method(scratch) != b"CONNECT" || head.protocol(scratch) != Some(proto) || head.scheme(scratch).is_none_or(<[u8]>::is_empty) || head.authority(scratch).is_none_or(<[u8]>::is_empty),
@@ -320,20 +305,48 @@ fn validate_connect_path<'a>(head: &H3RequestHead, scratch: &'a QpackScratch, pr
     core::str::from_utf8(path).map_err(|_| H3Error::InvalidPseudoHeader)
 }
 
-/// Expands an RFC 9298 §3 CONNECT-UDP URI template (RFC 6570 Level 1) containing `{target_host}` and `{target_port}`.
-#[inline]
-pub fn expand_connect_udp_template(template: &str, target_host: &str, target_port: u16) -> Result<String, H3Error> {
-    marbhttp_header_secure::masque_ip::expand_connect_udp_template(template, target_host, target_port).map_err(|_| H3Error::InvalidPseudoHeader)
+macro_rules! masque_wrap {
+    ($($doc:literal => $fn:ident $(<$g:ident: ByteSink + ?Sized>)? ($($a:ident: $ty:ty),*) -> $ret:ty = $body:expr;)*) => {$(
+        #[doc = $doc] #[inline] pub fn $fn $(<$g: ByteSink + ?Sized>)? ($($a: $ty),*) -> $ret { $body }
+    )*};
 }
-/// Server-side RFC 9298 §3 `CONNECT-UDP` URI-template parser extracting and validating `(target_host, target_port)` from `request_target`.
-#[inline]
-pub fn parse_connect_udp_template(template: &str, request_target: &str) -> Result<ConnectUdpTarget, H3Error> {
-    marbhttp_header_secure::masque_ip::parse_connect_udp_template(template, request_target).map_err(|_| H3Error::InvalidPseudoHeader)
-}
-/// Server-side RFC 9298 §3 `CONNECT-UDP` request parser validating Extended CONNECT pseudo-headers (`:method = CONNECT`, `:protocol = connect-udp`, `:scheme`, `:authority`, `:path`) and parsing `(target_host,
-/// target_port)` against `template`.
-pub fn parse_connect_udp_request(template: &str, head: &H3RequestHead, scratch: &QpackScratch) -> Result<ConnectUdpTarget, H3Error> {
-    parse_connect_udp_template(template, validate_connect_path(head, scratch, PROTOCOL_CONNECT_UDP)?)
+masque_wrap! {
+    "Validates and encodes an RFC 9484 §4.7.1 `ADDRESS_ASSIGN` (`0x01`) capsule directly into `out`."
+        => encode_address_assign<S: ByteSink + ?Sized>(entries: &[AssignedAddress], out: &mut S) -> Result<usize, H3Error>
+        = encode_addr_capsule_iter(CAPSULE_TYPE_ADDRESS_ASSIGN, false, entries.iter().map(|e| (e.request_id, e.addr, e.prefix_len)), &mut as_dyn_sink(out));
+    "Validates and encodes an RFC 9484 §4.7.2 `ADDRESS_REQUEST` (`0x02`) capsule directly into `out`."
+        => encode_address_request<S: ByteSink + ?Sized>(entries: &[RequestedAddress], out: &mut S) -> Result<usize, H3Error>
+        = encode_addr_capsule_iter(CAPSULE_TYPE_ADDRESS_REQUEST, true, entries.iter().map(|e| (e.request_id, e.addr, e.prefix_len)), &mut as_dyn_sink(out));
+    "Validates and encodes an RFC 9484 §4.7.3 `ROUTE_ADVERTISEMENT` (`0x03`) capsule directly into `out`."
+        => encode_route_advertisement<S: ByteSink + ?Sized>(ranges: &[IpAddressRange], out: &mut S) -> Result<usize, H3Error>
+        = encode_route_advertisement_dyn(ranges, &mut as_dyn_sink(out));
+    "Expands an RFC 9298 §3 CONNECT-UDP URI template (RFC 6570 Level 1) containing `{target_host}` and `{target_port}`."
+        => expand_connect_udp_template(template: &str, target_host: &str, target_port: u16) -> Result<String, H3Error>
+        = marbhttp_header_secure::masque_ip::expand_connect_udp_template(template, target_host, target_port).map_err(|_| H3Error::InvalidPseudoHeader);
+    "Server-side RFC 9298 §3 `CONNECT-UDP` URI-template parser extracting and validating `(target_host, target_port)` from `request_target`."
+        => parse_connect_udp_template(template: &str, request_target: &str) -> Result<ConnectUdpTarget, H3Error>
+        = marbhttp_header_secure::masque_ip::parse_connect_udp_template(template, request_target).map_err(|_| H3Error::InvalidPseudoHeader);
+    "Server-side RFC 9298 §3 `CONNECT-UDP` request parser validating Extended CONNECT pseudo-headers and parsing `(target_host, target_port)` against `template`."
+        => parse_connect_udp_request(template: &str, head: &H3RequestHead, scratch: &QpackScratch) -> Result<ConnectUdpTarget, H3Error>
+        = parse_connect_udp_template(template, validate_connect_path(head, scratch, PROTOCOL_CONNECT_UDP)?);
+    "Expands an RFC 9484 §3 CONNECT-IP URI template (RFC 6570 Level 1) supporting static paths, `{target}`, and `{ipproto}`."
+        => expand_connect_ip_template(template: &str, target: Option<&str>, ip_protocol: Option<u8>) -> Result<String, H3Error>
+        = marbhttp_header_secure::masque_ip::expand_connect_ip_template(template, target, ip_protocol).map_err(|_| H3Error::InvalidPseudoHeader);
+    "Server-side RFC 9484 §3 `CONNECT-IP` URI-template parser extracting and validating `ConnectIpTarget` from `request_target`."
+        => parse_connect_ip_template(template: &str, request_target: &str) -> Result<ConnectIpTarget, H3Error>
+        = marbhttp_header_secure::masque_ip::parse_connect_ip_template(template, request_target).map_err(|_| H3Error::InvalidPseudoHeader);
+    "Transactionally encodes a single RFC 9209 `Proxy-Status` entry into `out`, returning the number of bytes written."
+        => encode_proxy_status_entry<S: ByteSink + ?Sized>(entry: &ProxyStatusEntry<'_>, out: &mut S) -> Result<usize, H3Error>
+        = marbhttp_header_secure::proxy_status::encode_proxy_status_entry(entry, out).map_err(map_proxy_status_err);
+    "Transactionally encodes an RFC 9209 `Proxy-Status` Structured Field List (`1..=64` entries) into `out`."
+        => encode_proxy_status<S: ByteSink + ?Sized>(entries: &[ProxyStatusEntry<'_>], out: &mut S) -> Result<usize, H3Error>
+        = marbhttp_header_secure::proxy_status::encode_proxy_status(entries, out).map_err(map_proxy_status_err);
+    "Parses an RFC 9209 `Proxy-Status` Structured Field List in a single pass."
+        => parse_proxy_status(header_value: &[u8]) -> Result<Vec<ProxyStatusEntry<'_>>, H3Error>
+        = marbhttp_header_secure::proxy_status::parse_proxy_status(header_value).map_err(map_proxy_status_err);
+    "Transactionally encodes `entry` into `out` as an RFC 9209 `Proxy-Status` header value and returns `(recommended_status_bytes, bytes_written)` for constructing a MASQUE error response."
+        => encode_masque_error_response<S: ByteSink + ?Sized>(entry: &ProxyStatusEntry<'_>, out: &mut S) -> Result<(&'static [u8], usize), H3Error>
+        = Ok((entry.recommended_status_bytes(), encode_proxy_status_entry(entry, out)?));
 }
 /// Builds RFC 9298 Extended CONNECT request headers for `connect-udp` with `capsule-protocol: ?1`.
 #[inline]
@@ -349,16 +362,6 @@ pub const fn connect_ip_request_headers<'a>(authority: &'a [u8], path: &'a [u8])
 #[inline]
 pub const fn masque_response_headers() -> [(&'static [u8], &'static [u8]); 2] {
     [(b":status", b"200"), CAPSULE_PROTOCOL_HEADER]
-}
-/// Expands an RFC 9484 §3 CONNECT-IP URI template (RFC 6570 Level 1) supporting static paths, `{target}`, and `{ipproto}`.
-#[inline]
-pub fn expand_connect_ip_template(template: &str, target: Option<&str>, ip_protocol: Option<u8>) -> Result<String, H3Error> {
-    marbhttp_header_secure::masque_ip::expand_connect_ip_template(template, target, ip_protocol).map_err(|_| H3Error::InvalidPseudoHeader)
-}
-/// Server-side RFC 9484 §3 `CONNECT-IP` URI-template parser extracting and validating `ConnectIpTarget` from `request_target`.
-#[inline]
-pub fn parse_connect_ip_template(template: &str, request_target: &str) -> Result<ConnectIpTarget, H3Error> {
-    marbhttp_header_secure::masque_ip::parse_connect_ip_template(template, request_target).map_err(|_| H3Error::InvalidPseudoHeader)
 }
 /// Server-side RFC 9484 §3 `CONNECT-IP` request parser validating Extended CONNECT pseudo-headers (`:method = CONNECT`, `:protocol = connect-ip`, `:scheme`, `:authority`, `:path`), RFC 9297 §3.4 `capsule-protocol:
 /// ?1`, and URI template matching.
@@ -384,31 +387,10 @@ const fn map_proxy_status_err(err: marbhttp_header_secure::proxy_status::ProxySt
         marbhttp_header_secure::proxy_status::ProxyStatusError::InvalidHeaderValue | _ => H3Error::InvalidHeaderValue,
     }
 }
-/// Transactionally encodes a single RFC 9209 `Proxy-Status` entry into `out`, returning the number of bytes written.
-#[inline]
-pub fn encode_proxy_status_entry<S: ByteSink + ?Sized>(entry: &ProxyStatusEntry<'_>, out: &mut S) -> Result<usize, H3Error> {
-    marbhttp_header_secure::proxy_status::encode_proxy_status_entry(entry, out).map_err(map_proxy_status_err)
-}
-/// Transactionally encodes an RFC 9209 `Proxy-Status` Structured Field List (`1..=64` entries) into `out`.
-#[inline]
-pub fn encode_proxy_status<S: ByteSink + ?Sized>(entries: &[ProxyStatusEntry<'_>], out: &mut S) -> Result<usize, H3Error> {
-    marbhttp_header_secure::proxy_status::encode_proxy_status(entries, out).map_err(map_proxy_status_err)
-}
-/// Parses an RFC 9209 `Proxy-Status` Structured Field List in a single pass.
-#[inline]
-pub fn parse_proxy_status(header_value: &[u8]) -> Result<Vec<ProxyStatusEntry<'_>>, H3Error> {
-    marbhttp_header_secure::proxy_status::parse_proxy_status(header_value).map_err(map_proxy_status_err)
-}
 /// Builds RFC 9209 MASQUE error response headers pairing the recommended HTTP `:status` for `error` with a pre-encoded `proxy-status` header value.
 #[inline]
 pub const fn masque_error_response_headers(error: ProxyErrorType, encoded_proxy_status: &[u8]) -> [(&[u8], &[u8]); 2] {
     [(b":status", error.recommended_status_bytes()), (PROXY_STATUS_HEADER, encoded_proxy_status)]
-}
-#[doc = "Transactionally encodes `entry` into `out` as an RFC 9209 `Proxy-Status` header value and returns `(recommended_status_bytes, bytes_written)` for constructing a MASQUE error response."]
-#[inline]
-pub fn encode_masque_error_response<S: ByteSink + ?Sized>(entry: &ProxyStatusEntry<'_>, out: &mut S) -> Result<(&'static [u8], usize), H3Error> {
-    let written = encode_proxy_status_entry(entry, out)?;
-    Ok((entry.recommended_status_bytes(), written))
 }
 fn collect_bounded<T>(iter: impl Iterator<Item = T>, max: usize) -> Result<Vec<T>, H3Error> {
     let mut out = Vec::new();
@@ -450,26 +432,6 @@ impl ConnectIpSession {
         };
         Self { assigned_addresses: Vec::new(), peer_routes: Vec::new(), local_routes: Vec::new(), pending_requests: Vec::new(), max_entries: cap }
     }
-    #[doc = "Returns the currently assigned IP prefixes for this tunnel."]
-    #[inline]
-    pub fn assigned_addresses(&self) -> &[AssignedAddress] {
-        &self.assigned_addresses
-    }
-    #[doc = "Returns the peer's advertised [`IpAddressRange`] routes."]
-    #[inline]
-    pub fn peer_routes(&self) -> &[IpAddressRange] {
-        &self.peer_routes
-    }
-    #[doc = "Returns the locally advertised [`IpAddressRange`] routes."]
-    #[inline]
-    pub fn local_routes(&self) -> &[IpAddressRange] {
-        &self.local_routes
-    }
-    #[doc = "Returns any currently pending [`RequestedAddress`] entries."]
-    #[inline]
-    pub fn pending_requests(&self) -> &[RequestedAddress] {
-        &self.pending_requests
-    }
     #[doc = "Sets locally advertised routes, enforcing the session entry cap and IP range invariants."]
     pub fn set_local_routes(&mut self, routes: &[IpAddressRange]) -> Result<(), H3Error> {
         bail_if!(routes.len() > self.max_entries, H3Error::CapsuleError);
@@ -501,21 +463,6 @@ impl ConnectIpSession {
         }
         Ok(())
     }
-    #[doc = "Decodes and applies a raw RFC 9484 capsule payload (`capsule_type`, `value`)."]
-    #[inline]
-    pub fn apply_raw_capsule(&mut self, capsule_type: u64, value: &[u8]) -> Result<(), H3Error> {
-        self.apply_capsule(&decode_ip_capsule_raw(capsule_type, value)?)
-    }
-    #[doc = "Returns `true` if `ip` falls within any currently assigned IP prefix."]
-    #[inline]
-    pub fn is_assigned(&self, ip: IpAddr) -> bool {
-        self.assigned_addresses.iter().any(|a| a.contains(ip))
-    }
-    #[doc = "Returns `true` if `(dst, ip_protocol)` is permitted by the peer's advertised routes."]
-    #[inline]
-    pub fn is_route_permitted(&self, dst: IpAddr, ip_protocol: u8) -> bool {
-        self.peer_routes.iter().any(|r| r.matches(dst, ip_protocol))
-    }
     /// Validates an outbound IP packet against RFC 9484 header rules, assigned source addresses, and peer routes (failing closed when either list is empty).
     pub fn validate_outbound_packet(&self, packet: &[u8]) -> Result<IpPacketInfo, IpPacketError> {
         let info = validate_ip_packet(packet)?;
@@ -529,9 +476,26 @@ impl ConnectIpSession {
         bail_if!(!self.is_assigned(info.dst), IpPacketError::AddressNotAssigned);
         Ok(info)
     }
-    #[doc = "Validates a tunneled ICMPv4/ICMPv6 error packet against this session's assigned addresses and peer routes."]
+}
+macro_rules! connect_ip_fwd {
+    ($($doc:literal => $fn:ident($s:ident $(, $a:ident: $ty:ty)*) -> $ret:ty = $body:expr;)*) => {
+        impl ConnectIpSession { $(#[doc = $doc] #[inline] pub fn $fn(&self $(, $a: $ty)*) -> $ret { let $s = self; $body })* }
+    };
+}
+impl ConnectIpSession {
+    #[doc = "Decodes and applies a raw RFC 9484 capsule payload (`capsule_type`, `value`)."]
     #[inline]
-    pub fn validate_icmp_error(&self, packet: &[u8]) -> Result<IcmpErrorInfo, IpPacketError> {
-        validate_tunneled_icmp_error(packet, &self.assigned_addresses, &self.peer_routes)
+    pub fn apply_raw_capsule(&mut self, capsule_type: u64, value: &[u8]) -> Result<(), H3Error> {
+        self.apply_capsule(&decode_ip_capsule_raw(capsule_type, value)?)
     }
+}
+connect_ip_fwd! {
+    "Returns the currently assigned IP prefixes for this tunnel." => assigned_addresses(s) -> &[AssignedAddress] = &s.assigned_addresses;
+    "Returns the peer's advertised [`IpAddressRange`] routes." => peer_routes(s) -> &[IpAddressRange] = &s.peer_routes;
+    "Returns the locally advertised [`IpAddressRange`] routes." => local_routes(s) -> &[IpAddressRange] = &s.local_routes;
+    "Returns any currently pending [`RequestedAddress`] entries." => pending_requests(s) -> &[RequestedAddress] = &s.pending_requests;
+    "Returns `true` if `ip` falls within any currently assigned IP prefix." => is_assigned(s, ip: IpAddr) -> bool = s.assigned_addresses.iter().any(|a| a.contains(ip));
+    "Returns `true` if `(dst, ip_protocol)` is permitted by the peer's advertised routes." => is_route_permitted(s, dst: IpAddr, ip_protocol: u8) -> bool = s.peer_routes.iter().any(|r| r.matches(dst, ip_protocol));
+    "Validates a tunneled ICMPv4/ICMPv6 error packet against this session's assigned addresses and peer routes."
+        => validate_icmp_error(s, packet: &[u8]) -> Result<IcmpErrorInfo, IpPacketError> = validate_tunneled_icmp_error(packet, &s.assigned_addresses, &s.peer_routes);
 }

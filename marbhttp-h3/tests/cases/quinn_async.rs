@@ -1845,12 +1845,8 @@ async fn p2_quinn_webtransport_session_handle_datagram_demux_and_blocked_flow() 
         }
     });
 
-    let mut cli_session = pair.client.open_webtransport_session(b"wt.example", b"/session").await.unwrap();
-    let resp = match cli_session.stream_mut().recv_frame().await.unwrap().unwrap() {
-        QuinnH3StreamFrame::ResponseHeaders(h) => h,
-        other => panic!("expected ResponseHeaders, got {other:?}"),
-    };
-    assert_eq!(resp.status, 200);
+    let cli_session = pair.client.open_webtransport_session(b"wt.example", b"/session").await.unwrap();
+    assert_eq!(cli_session.response().map(|r| r.status), Some(200));
     cli_session.send_datagram(b"hello-wt-dgram").unwrap();
     let echoed = tokio::time::timeout(Duration::from_secs(5), cli_session.recv_datagram()).await.unwrap().unwrap();
     assert_eq!(echoed.as_deref(), Some(b"pong-wt-dgram".as_slice()));
@@ -1915,11 +1911,7 @@ async fn wt_peer_closed_session_cleans_up_wt_fc_pending() {
         });
 
         let mut cli_session = pair.client.open_webtransport_session(b"wt.example", b"/fc-leak").await.unwrap();
-        let resp = match cli_session.stream_mut().recv_frame().await.unwrap().unwrap() {
-            QuinnH3StreamFrame::ResponseHeaders(h) => h,
-            other => panic!("expected ResponseHeaders, got {other:?}"),
-        };
-        assert_eq!(resp.status, 200);
+        assert_eq!(cli_session.response().map(|r| r.status), Some(200));
 
         let mut wt_out = cli_session.open_uni().await.unwrap();
         wt_out.write(&[0xABu8; 600]).await.unwrap();
@@ -1971,11 +1963,7 @@ async fn quinn_masque_connect_ip_propagates_malformed_capsule_errors_and_ignores
     });
 
     let mut cli_tun = pair.client.open_masque_ip_tunnel(b"proxy.example", b"/.well-known/masque/ip/").await.unwrap();
-    let resp = match cli_tun.stream_mut().recv_frame().await.unwrap().unwrap() {
-        QuinnH3StreamFrame::ResponseHeaders(h) => h,
-        other => panic!("expected ResponseHeaders, got {other:?}"),
-    };
-    assert_eq!(resp.status, 200);
+    assert_eq!(cli_tun.response().map(|r| r.status), Some(200));
     let pkt = tokio::time::timeout(Duration::from_secs(5), cli_tun.recv_packet()).await.unwrap().unwrap();
     assert_eq!(pkt, Some((0, b"ip-payload".to_vec())));
     assert!(cli_tun.ip_session().unwrap().is_assigned(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))));
@@ -2003,7 +1991,7 @@ async fn quinn_masque_connect_ip_propagates_malformed_capsule_errors_and_ignores
         });
 
         let mut bad_tun = pair.client.open_masque_ip_tunnel(b"proxy.example", b"/.well-known/masque/ip/").await.unwrap();
-        assert!(matches!(bad_tun.stream_mut().recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::ResponseHeaders(r) if r.status == 200));
+        assert_eq!(bad_tun.response().map(|r| r.status), Some(200));
         let err = tokio::time::timeout(Duration::from_secs(5), bad_tun.recv_packet()).await.unwrap().unwrap_err();
         assert!(matches!(err, QuinnH3Error::H3(H3Error::CapsuleError)), "expected CapsuleError for type {cap_ty:#x}, got {err:?}");
         srv_bad.await.unwrap();
@@ -2074,8 +2062,7 @@ async fn quinn_wt_concurrent_bidi_teardown_no_deadlock_and_masque_malformed_dgra
     });
 
     let c_sess = client.open_webtransport_session(b"wt.example", b"/deadlock-test").await.unwrap();
-    let mut c_sess = c_sess;
-    assert!(matches!(c_sess.stream_mut().recv_frame().await.unwrap(), Some(QuinnH3StreamFrame::ResponseHeaders(r)) if r.status == 200));
+    assert_eq!(c_sess.response().map(|r| r.status), Some(200));
     let mut c_tasks = Vec::new();
     for _ in 0..16 {
         let b = tokio::time::timeout(Duration::from_secs(5), c_sess.open_bidi()).await.unwrap().unwrap();
@@ -2105,7 +2092,7 @@ async fn quinn_wt_concurrent_bidi_teardown_no_deadlock_and_masque_malformed_dgra
     });
 
     let mut c_tun = client.open_masque_udp_tunnel(b"proxy.example", b"/.well-known/masque/udp/192.0.2.1/443/").await.unwrap();
-    assert!(matches!(c_tun.stream_mut().recv_frame().await.unwrap(), Some(QuinnH3StreamFrame::ResponseHeaders(r)) if r.status == 200));
+    assert_eq!(c_tun.response().map(|r| r.status), Some(200));
     // Send a malformed MASQUE datagram (valid H3 quarter-stream-id for tunnel, but empty MASQUE payload -> missing context_id).
     client.send_datagram(c_tun.stream_id(), b"").unwrap();
     // Immediately send a valid MASQUE datagram: must still arrive!
@@ -2225,4 +2212,287 @@ async fn quinn_cancel_qpack_decoder_flush_and_capsule_write_under_select() {
 
     wt_srv.await.unwrap();
     wt_pair.close_and_join().await;
+}
+
+#[tokio::test]
+async fn p1_p2_pool_singleflight_select_target_goaway_and_cancel() {
+    use marbhttp_h3::quinn_async::QuinnH3ClientPool;
+    use marbhttp_h3::H3Config;
+    use marbhttp_header_secure::pool::{PoolConfig, PoolKey};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tokio::sync::Notify;
+
+    let pcfg = PoolConfig { max_active_per_origin: 1, ..Default::default() };
+    let pool = Arc::new(QuinnH3ClientPool::new(pcfg, Default::default()));
+    let key = PoolKey::new(b"https", b"sf.example", 443);
+
+    // 1. select_target must NOT leak dial slots before acquire_or_dial.
+    let _ = pool.select_target(&key, &[b"h3"]).unwrap();
+    let _ = pool.select_target(&key, &[b"h3"]).unwrap();
+
+    // 2. Concurrent acquire_or_dial with max_per_origin == 1 coalesces behind a single dial.
+    let dial_count = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(Notify::new());
+    let started = Arc::new(Notify::new());
+    let pair = QuinnH3Pair::established(H3Config::new(), H3Config::new(), false).await;
+
+    let p1 = Arc::clone(&pool);
+    let k1 = key.clone();
+    let d1 = Arc::clone(&dial_count);
+    let r1 = Arc::clone(&release);
+    let s1 = Arc::clone(&started);
+    let c1 = pair.client.clone();
+    let t1 = tokio::spawn(async move {
+        p1.acquire_or_dial(&k1, 16, || async move {
+            d1.fetch_add(1, Ordering::SeqCst);
+            s1.notify_one();
+            r1.notified().await;
+            Ok::<_, marbhttp_h3::QuinnH3Error>(c1)
+        })
+        .await
+    });
+
+    started.notified().await;
+    let p2 = Arc::clone(&pool);
+    let k2 = key.clone();
+    let d2 = Arc::clone(&dial_count);
+    let c2 = pair.client.clone();
+    let t2 = tokio::spawn(async move {
+        p2.acquire_or_dial(&k2, 16, || async move {
+            d2.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, marbhttp_h3::QuinnH3Error>(c2)
+        })
+        .await
+    });
+
+    // Also spawn a third waiter and cancel it immediately to verify clean waiter drop.
+    let p3 = Arc::clone(&pool);
+    let k3 = key.clone();
+    let c3 = pair.client.clone();
+    let t3 = tokio::spawn(async move { p3.acquire_or_dial(&k3, 16, || async move { Ok::<_, marbhttp_h3::QuinnH3Error>(c3) }).await });
+    tokio::task::yield_now().await;
+    t3.abort();
+    let _ = t3.await;
+
+    release.notify_one();
+    let (id1, _) = t1.await.unwrap().unwrap();
+    let (id2, _) = t2.await.unwrap().unwrap();
+    assert_eq!(dial_count.load(Ordering::SeqCst), 1, "concurrent callers must coalesce to 1 dial");
+    assert_eq!(id1, id2, "coalesced callers must share the same pooled connection");
+    pool.release_stream(id1);
+    pool.release_stream(id2);
+
+    // 3. GOAWAY connection must NOT be reused by acquire_or_dial.
+    pair.server.send_goaway(0).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while pair.client.peer_goaway_id().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let pair2 = QuinnH3Pair::established(H3Config::new(), H3Config::new(), false).await;
+    let (id_fresh, _) = pool.acquire_or_dial(&key, 16, || async { Ok::<_, marbhttp_h3::QuinnH3Error>(pair2.client.clone()) }).await.unwrap();
+    assert_ne!(id_fresh, id1, "GOAWAY connection must not be reused");
+    pool.release_stream(id_fresh);
+    pair2.close_and_join().await;
+    pair.close_and_join().await;
+}
+
+#[tokio::test]
+async fn p1_p2_final_data_fin_capsules_truncation_and_non_2xx_preservation() {
+    use marbhttp_h3::{Capsule, H3Config, QuinnH3Capsule};
+
+    // 1. Final DATA+FIN frame carrying a capsule must be delivered by recv_capsules() before returning None.
+    let cfg = H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true);
+    let pair = QuinnH3Pair::established(cfg, cfg, true).await;
+    let srv = tokio::spawn({
+        let s = pair.server.clone();
+        async move {
+            let mut st = s.accept_request_stream().await.unwrap();
+            let _ = st.recv_frame().await.unwrap().unwrap();
+            st.send_masque_response().await.unwrap();
+            let caps = tokio::time::timeout(Duration::from_secs(5), st.recv_capsules()).await.unwrap().unwrap().unwrap();
+            assert_eq!(caps, vec![QuinnH3Capsule::Datagram(b"\x00final-cap".to_vec())]);
+            assert_eq!(tokio::time::timeout(Duration::from_secs(5), st.recv_capsules()).await.unwrap().unwrap(), None);
+        }
+    });
+    let mut cli_st = pair.client.open_connect_udp(b"proxy.example", b"/.well-known/masque/udp/192.0.2.1/443/").await.unwrap();
+    let resp = cli_st.recv_frame().await.unwrap().unwrap();
+    assert!(matches!(resp, QuinnH3StreamFrame::ResponseHeaders(r) if r.status == 200));
+    cli_st.send_capsule(&Capsule::Datagram { payload: b"\x00final-cap" }, true).await.unwrap();
+    srv.await.unwrap();
+
+    // 2. Truncated capsule bytes followed by empty FIN must return an error (not silently Ok(None)).
+    let srv_trunc = tokio::spawn({
+        let s = pair.server.clone();
+        async move {
+            let mut st = s.accept_request_stream().await.unwrap();
+            let _ = st.recv_frame().await.unwrap().unwrap();
+            st.send_masque_response().await.unwrap();
+            let res = tokio::time::timeout(Duration::from_secs(5), st.recv_capsules()).await.unwrap();
+            assert!(matches!(res, Err(QuinnH3Error::H3(_))), "truncated capsule + FIN must error, got {res:?}");
+        }
+    });
+    let mut cli_trunc = pair.client.open_connect_udp(b"proxy.example", b"/.well-known/masque/udp/192.0.2.1/443/").await.unwrap();
+    let _ = cli_trunc.recv_frame().await.unwrap().unwrap();
+    // Send a DATA frame containing capsule type=0x00, length=10, but only 2 payload bytes, then FIN.
+    cli_trunc.send_data(&[0x00, 0x0a, 0x01, 0x02], false).await.unwrap();
+    cli_trunc.finish().unwrap();
+    srv_trunc.await.unwrap();
+
+    // 3. recv_capsules() receiving a non-2xx ResponseHeaders must preserve it for subsequent recv_frame().
+    let srv_403 = tokio::spawn({
+        let s = pair.server.clone();
+        async move {
+            let mut st = s.accept_request_stream().await.unwrap();
+            let _ = st.recv_frame().await.unwrap().unwrap();
+            st.send_response(&[(b":status", b"403")], true).await.unwrap();
+        }
+    });
+    let mut cli_403 = pair.client.open_connect_udp(b"proxy.example", b"/.well-known/masque/udp/192.0.2.1/443/").await.unwrap();
+    assert_eq!(cli_403.recv_capsules().await.unwrap(), None);
+    let preserved = cli_403.recv_frame().await.unwrap().unwrap();
+    assert!(matches!(preserved, QuinnH3StreamFrame::ResponseHeaders(r) if r.status == 403));
+    srv_403.await.unwrap();
+    pair.close_and_join().await;
+}
+
+#[tokio::test]
+async fn p1_p2_unified_datagram_demux_and_wt_masque_handshake_negotiation() {
+    let pair = QuinnH3Pair::established(wt_async_cfg(65536, 8, 8), wt_async_cfg(65536, 8, 8), true).await;
+    pair.server.set_wt_origin_policy(marbhttp_h3::webtransport::H3OriginPolicy::AllowAny);
+    let c_dgram = tokio::spawn({
+        let c = pair.client.clone();
+        async move {
+            let _ = c.drive_datagrams().await;
+        }
+    });
+    let s_dgram = tokio::spawn({
+        let s = pair.server.clone();
+        async move {
+            let _ = s.drive_datagrams().await;
+        }
+    });
+
+    // Server handles: (1) WT session with origin + protocol negotiation, (2) MASQUE UDP tunnel,
+    // (3) WT session with disallowed origin -> 403, (4) MASQUE UDP tunnel rejected with 502.
+    let srv = tokio::spawn({
+        let s = pair.server.clone();
+        async move {
+            // 1. Negotiated WebTransport session.
+            let mut st1 = s.accept_request_stream().await.unwrap();
+            let req1 = match st1.recv_frame().await.unwrap().unwrap() {
+                QuinnH3StreamFrame::RequestHeaders(h) => h,
+                other => panic!("expected req1, got {other:?}"),
+            };
+            let wt_sess = s.negotiate_webtransport_session(st1, &req1, Some(&[b"https://app.example"]), &[b"proto-b", b"proto-a"]).await.unwrap();
+
+            // 2. MASQUE UDP tunnel on the SAME connection.
+            let mut st2 = s.accept_request_stream().await.unwrap();
+            let _ = st2.recv_frame().await.unwrap().unwrap();
+            st2.send_masque_response().await.unwrap();
+            let mut masque_tun = s.accept_masque_tunnel(st2, false).unwrap();
+
+            // Echo both datagrams concurrently through the single unified drive_datagrams() demuxer!
+            let wt_rx = tokio::time::timeout(Duration::from_secs(5), wt_sess.recv_datagram()).await.unwrap().unwrap().unwrap();
+            assert_eq!(wt_rx, b"wt-ping");
+            wt_sess.send_datagram(b"wt-pong").unwrap();
+
+            let (cid, mp) = tokio::time::timeout(Duration::from_secs(5), masque_tun.recv_packet()).await.unwrap().unwrap().unwrap();
+            assert_eq!((cid, mp.as_slice()), (0, b"masque-ping".as_slice()));
+            masque_tun.send_packet(0, b"masque-pong").await.unwrap();
+
+            // 3. Disallowed origin -> negotiate_webtransport_session sends 403 and returns RequestRejected.
+            let mut st3 = s.accept_request_stream().await.unwrap();
+            let req3 = match st3.recv_frame().await.unwrap().unwrap() {
+                QuinnH3StreamFrame::RequestHeaders(h) => h,
+                other => panic!("expected req3, got {other:?}"),
+            };
+            let rej = s.negotiate_webtransport_session(st3, &req3, Some(&[b"https://app.example"]), &[]).await;
+            assert!(matches!(rej, Err(QuinnH3Error::H3(H3Error::RequestRejected))));
+
+            // 4. Non-2xx MASQUE response -> client open_masque_udp_tunnel returns RequestRejected.
+            let mut st4 = s.accept_request_stream().await.unwrap();
+            let _ = st4.recv_frame().await.unwrap().unwrap();
+            st4.send_response(&[(b":status", b"502")], true).await.unwrap();
+            (wt_sess, masque_tun)
+        }
+    });
+
+    // 1. Open WT session with origin & wt-available-protocols.
+    let wt_cli = pair.client.open_webtransport_session_with_options(b"wt.example", b"/wt", Some(b"https://app.example"), Some(b"\"proto-a\", \"proto-b\"")).await.unwrap();
+    assert_eq!(wt_cli.response().map(|r| r.status), Some(200));
+    assert_eq!(wt_cli.negotiated_protocol(), Some(b"\"proto-a\"".as_slice()));
+
+    // 2. Open MASQUE UDP tunnel on the same connection.
+    let mut masque_cli = pair.client.open_masque_udp_tunnel(b"proxy.example", b"/.well-known/masque/udp/192.0.2.1/443/").await.unwrap();
+    assert_eq!(masque_cli.response().map(|r| r.status), Some(200));
+
+    // Send both WT and MASQUE datagrams on the same connection.
+    wt_cli.send_datagram(b"wt-ping").unwrap();
+    masque_cli.send_packet(0, b"masque-ping").await.unwrap();
+    assert_eq!(tokio::time::timeout(Duration::from_secs(5), wt_cli.recv_datagram()).await.unwrap().unwrap().as_deref(), Some(b"wt-pong".as_slice()));
+    assert_eq!(tokio::time::timeout(Duration::from_secs(5), masque_cli.recv_packet()).await.unwrap().unwrap(), Some((0, b"masque-pong".to_vec())));
+
+    // 3. Disallowed origin rejected on client side too.
+    let bad_wt = pair.client.open_webtransport_session_with_options(b"wt.example", b"/wt", Some(b"https://evil.example"), None).await;
+    assert!(matches!(bad_wt, Err(QuinnH3Error::H3(H3Error::RequestRejected))));
+
+    // 4. Non-2xx MASQUE response rejected.
+    let bad_masque = pair.client.open_masque_udp_tunnel(b"proxy.example", b"/.well-known/masque/udp/192.0.2.1/443/").await;
+    assert!(matches!(bad_masque, Err(QuinnH3Error::H3(H3Error::RequestRejected))));
+
+    let _ = srv.await.unwrap();
+    c_dgram.abort();
+    s_dgram.abort();
+    pair.close_and_join().await;
+}
+
+#[tokio::test]
+async fn p1_p2_zero_rtt_rejection_clears_settings_and_allows_lower_1rtt_settings() {
+    use marbhttp_h3::{H3Config, PeerSettings, ZeroRttSettingsCache};
+
+    let (_cep, _sep, c_raw, s_raw) = make_quinn_pair(b"h3", false).await;
+    let cache = ZeroRttSettingsCache::new(4);
+    let remembered = PeerSettings::new().with_max_field_section_size(Some(16_384)).with_h3_datagram(true);
+    cache.insert("localhost:443", remembered);
+
+    // Server advertises LOWER max_field_section_size (4096 < remembered 16384).
+    let srv_cfg = H3Config::new().with_max_field_section_size(4096).with_enable_h3_datagram(true);
+    let srv_h3 = QuinnH3Connection::new_server(s_raw, srv_cfg).unwrap();
+    srv_h3.open_control_streams().await.unwrap();
+    let srv_task = tokio::spawn({
+        let h3 = srv_h3.clone();
+        async move {
+            let mut st = h3.accept_request_stream().await.unwrap();
+            let _ = st.recv_frame().await.unwrap().unwrap();
+            st.send_response(&[(b":status", b"200")], true).await.unwrap();
+        }
+    });
+
+    let cli_h3 = QuinnH3Connection::from_0rtt_with_settings(c_raw, H3Config::new().with_enable_h3_datagram(true), H3Role::Client, 1, Some(remembered)).unwrap();
+    assert_eq!(cli_h3.zero_rtt_peer_settings(), Some(remembered));
+    cli_h3.open_control_streams().await.unwrap();
+
+    // Simulate 0-RTT rejection: complete_0rtt(false) must clear zero_rtt_peer_settings and reset peer_settings.
+    cli_h3.complete_0rtt(false).await.unwrap();
+    assert_eq!(cli_h3.zero_rtt_peer_settings(), None);
+
+    // Drive uni streams: server's lower 1-RTT SETTINGS (4096) must be accepted cleanly without SettingsError!
+    let c_uni = spawn_uni(&cli_h3);
+    let mut req = cli_h3.open_request_stream().await.unwrap();
+    req.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"localhost"), (b":path", b"/ok")], true).await.unwrap();
+    let resp = tokio::time::timeout(Duration::from_secs(5), req.recv_frame()).await.unwrap().unwrap().unwrap();
+    assert!(matches!(resp, QuinnH3StreamFrame::ResponseHeaders(r) if r.status == 200));
+    wait_peer_settings(&[&cli_h3]).await;
+    assert_eq!(cli_h3.peer_settings().max_field_section_size, Some(4096));
+
+    srv_task.await.unwrap();
+    cli_h3.close(H3ErrorCode::NoError, b"done");
+    srv_h3.close(H3ErrorCode::NoError, b"done");
+    join_driver(c_uni).await;
 }
