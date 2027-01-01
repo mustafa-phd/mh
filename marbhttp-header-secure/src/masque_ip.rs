@@ -153,7 +153,20 @@ pub const ICMPV4_MAX_PACKET_LEN: usize = 576;
 #[doc = "Maximum total IPv6 packet length for a generated ICMPv6 error message (`1280` bytes, RFC 4443 §2.4)."]
 pub const ICMPV6_MAX_PACKET_LEN: usize = 1280;
 fn ones_complement_sum(mut sum: u32, data: &[u8]) -> u32 {
-    let (chunks, rem) = data.as_chunks::<2>();
+    let (chunks8, rem8) = data.as_chunks::<8>();
+    if !chunks8.is_empty() {
+        let mut acc = 0u128;
+        for &c in chunks8 {
+            acc += u64::from_ne_bytes(c) as u128;
+        }
+        let (lo, carry) = (acc as u64).overflowing_add((acc >> 64) as u64);
+        let mut f = (lo & 0xffff_ffff) + (lo >> 32) + u64::from(carry);
+        f = (f & 0xffff) + (f >> 16);
+        f = (f & 0xffff) + (f >> 16);
+        f = (f & 0xffff) + (f >> 16);
+        sum += u16::from_be_bytes((f as u16).to_ne_bytes()) as u32;
+    }
+    let (chunks, rem) = rem8.as_chunks::<2>();
     for &c in chunks {
         sum += u16::from_be_bytes(c) as u32;
     }
@@ -261,12 +274,23 @@ fn write_icmp_error(out: &mut dyn ByteSink, ip_hdr: &[u8], pseudo_sum: u32, (icm
     let mut icmp_hdr = [icmp_type, icmp_code, 0, 0, rest[0], rest[1], rest[2], rest[3]];
     let sum = ones_complement_sum(ones_complement_sum(pseudo_sum, &icmp_hdr), embedded);
     icmp_hdr[2..4].copy_from_slice(&fold_ones_complement(sum).to_be_bytes());
+    let total = ip_hdr.len() + 8 + embedded.len();
+    if !out.claim_is_zero_fill()
+        && let Some(dst) = out.try_claim_slice(total)
+    {
+        let il = ip_hdr.len();
+        dst[..il].copy_from_slice(ip_hdr);
+        dst[il..il + 8].copy_from_slice(&icmp_hdr);
+        dst[il + 8..].copy_from_slice(embedded);
+        return Ok(total);
+    }
+    out.reserve(total);
     let start = out.len();
     if out.try_extend_from_slice(ip_hdr).is_err() || out.try_extend_from_slice(&icmp_hdr).is_err() || out.try_extend_from_slice(embedded).is_err() {
         out.truncate(start);
         return Err(IpPacketError::BufferTooSmall);
     }
-    Ok(ip_hdr.len() + 8 + embedded.len())
+    Ok(total)
 }
 /// Builds a complete RFC 792 / RFC 9484 IPv4 + ICMPv4 error packet addressed to `invoking_packet`'s source IP with accurate RFC 1071 IPv4 and ICMPv4 checksums, capped at 576 bytes total.
 ///
@@ -574,7 +598,7 @@ mod templates {
             Ok(out)
         }
         fn extract<'b>(&self, request_target: &'b str) -> Result<(Option<&'b str>, Option<&'b str>), MasqueTemplateError> {
-            bail_if!(request_target.is_empty() || has_invalid_uri_chars(request_target) || has_dot_segments(request_target), MasqueTemplateError::InvalidTemplate);
+            bail_if!(request_target.is_empty() || has_invalid_uri_or_dot_segment(request_target), MasqueTemplateError::InvalidTemplate);
             match self.var_count {
                 0 => {
                     bail_if!(request_target != self.lit0, MasqueTemplateError::InvalidTemplate);
@@ -646,6 +670,30 @@ mod templates {
     fn has_dot_segments(s: &str) -> bool {
         s.split(['?', '#']).next().unwrap_or(s).as_bytes().split(|&b| b == b'/').any(is_dot_segment)
     }
+    fn has_invalid_uri_or_dot_segment(s: &str) -> bool {
+        let bytes = s.as_bytes();
+        let mut seg_start = 0usize;
+        let mut in_path = true;
+        for (i, &b) in bytes.iter().enumerate() {
+            if is_invalid_uri_byte(b) {
+                return true;
+            }
+            if in_path {
+                if b == b'/' {
+                    if is_dot_segment(&bytes[seg_start..i]) {
+                        return true;
+                    }
+                    seg_start = i + 1;
+                } else if b == b'?' {
+                    if is_dot_segment(&bytes[seg_start..i]) {
+                        return true;
+                    }
+                    in_path = false;
+                }
+            }
+        }
+        in_path && is_dot_segment(&bytes[seg_start..])
+    }
     fn parse_connect_udp_port(raw: &str) -> Result<u16, MasqueTemplateError> {
         let b = raw.as_bytes();
         bail_if!(b.first() == Some(&b'0'), MasqueTemplateError::InvalidTemplate);
@@ -703,8 +751,22 @@ mod templates {
         let (Some(raw_host), Some(raw_port)) = tpl.extract(request_target)? else { return Err(MasqueTemplateError::InvalidTemplate) };
         let port = parse_connect_udp_port(raw_port)?;
         let decoded = decode_template_var(raw_host)?;
-        let host_str = core::str::from_utf8(&decoded).map_err(|_| MasqueTemplateError::InvalidTemplate)?;
-        Ok(ConnectUdpTarget { host: validate_connect_udp_host(host_str)?.to_string(), port })
+        let host = match decoded {
+            alloc::borrow::Cow::Borrowed(bytes) => {
+                let host_str = core::str::from_utf8(bytes).map_err(|_| MasqueTemplateError::InvalidTemplate)?;
+                validate_connect_udp_host(host_str)?.to_string()
+            }
+            alloc::borrow::Cow::Owned(bytes) => {
+                let s = String::from_utf8(bytes).map_err(|_| MasqueTemplateError::InvalidTemplate)?;
+                let valid = validate_connect_udp_host(&s)?;
+                if valid.len() == s.len() {
+                    s
+                } else {
+                    valid.to_string()
+                }
+            }
+        };
+        Ok(ConnectUdpTarget { host, port })
     }
 
     /// Parsed and validated RFC 9484 §3 `CONNECT-IP` target (`target`, `ip_protocol`).

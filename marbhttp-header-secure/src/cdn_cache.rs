@@ -760,10 +760,10 @@ impl<'a> NoVarySearch<'a> {
             NoVarySearchParams::List(_) => self.params_iter().any(|p| decoded_eq_with_flags::<false, false, false, true>(param_name, key_has_enc, p, has_encoded_byte::<false, true>(p))),
         }
     }
-    /// Pre-collects SFV `params`/`except` rules into a stack array so matching never re-parses SFV per parameter.
-    /// Returns `None` if the rule list exceeds [`MAX_NVS_RULES`] (caller fails closed).
+    /// Pre-collects SFV `params`/`except` rules into `out` so matching never re-parses SFV per parameter.
+    /// Returns `None` if the rule list exceeds `out.len()`.
     #[inline]
-    fn collect_rules(&self, out: &mut [&'a [u8]; MAX_NVS_RULES]) -> Option<(bool, usize, u64)> {
+    fn collect_rules_into(&self, out: &mut [&'a [u8]]) -> Option<(bool, usize, u64)> {
         let (ignore_by_default, it) = match self.params {
             NoVarySearchParams::None => return Some((false, 0, 0)),
             NoVarySearchParams::All => (true, self.except_iter()),
@@ -772,7 +772,7 @@ impl<'a> NoVarySearch<'a> {
         let mut n = 0usize;
         let mut rule_enc_mask = 0u64;
         for rule in it {
-            if n >= MAX_NVS_RULES {
+            if n >= out.len() {
                 return None;
             }
             if has_encoded_byte::<false, true>(rule) {
@@ -782,6 +782,15 @@ impl<'a> NoVarySearch<'a> {
             n += 1;
         }
         Some((ignore_by_default, n, rule_enc_mask))
+    }
+    #[cold]
+    #[inline(never)]
+    fn queries_equivalent_many_rules(&self, qa: &[u8], qb: &[u8], qa_enc: bool, qb_enc: bool) -> bool {
+        let mut rules = [b"".as_slice(); MAX_NVS_RULES];
+        let Some((ignore_by_default, rule_len, rule_enc_mask)) = self.collect_rules_into(&mut rules) else {
+            return false;
+        };
+        queries_equiv_with_rules(self.key_order, (qa, qb), (qa_enc, qb_enc), ignore_by_default, &rules[..rule_len], rule_enc_mask)
     }
     /// Returns `true` if two query strings (with or without leading `?`) are cache-equivalent
     /// under this `No-Vary-Search` policy (`draft-ietf-httpbis-no-vary-search` §5) without heap allocation.
@@ -802,87 +811,14 @@ impl<'a> NoVarySearch<'a> {
         }
         let qa_enc = has_encoded_byte::<true, false>(qa);
         let qb_enc = has_encoded_byte::<true, false>(qb);
-        let mut rules = [b"".as_slice(); MAX_NVS_RULES];
-        let Some((ignore_by_default, rule_len, rule_enc_mask)) = self.collect_rules(&mut rules) else {
-            return false;
-        };
-        let active_rules = &rules[..rule_len];
-        let is_ignored = |raw_key: &[u8], key_has_enc: bool| -> bool {
-            if active_rules.is_empty() {
-                return ignore_by_default;
-            }
-            let mut matched = false;
-            if !key_has_enc && rule_enc_mask == 0 {
-                for &r in active_rules {
-                    if raw_key == r {
-                        matched = true;
-                        break;
-                    }
-                }
-            } else {
-                for (idx, &r) in active_rules.iter().enumerate() {
-                    let rule_has_enc = (rule_enc_mask & (1u64 << idx)) != 0;
-                    if decoded_eq_with_flags::<true, false, false, true>(raw_key, key_has_enc, r, rule_has_enc) {
-                        matched = true;
-                        break;
-                    }
-                }
-            }
-            if ignore_by_default {
-                !matched
-            } else {
-                matched
-            }
-        };
-        if !self.key_order {
-            let mut ia = QueryParamIter::new(qa).filter(|&(k, _)| !is_ignored(k, qa_enc && has_encoded_byte::<true, false>(k)));
-            let mut ib = QueryParamIter::new(qb).filter(|&(k, _)| !is_ignored(k, qb_enc && has_encoded_byte::<true, false>(k)));
-            loop {
-                match (ia.next(), ib.next()) {
-                    (Some((ka, va)), Some((kb, vb))) => {
-                        if !qa_enc && !qb_enc {
-                            if ka != kb || va != vb {
-                                return false;
-                            }
-                        } else if !decoded_eq::<true, true>(ka, kb) || !decoded_eq::<true, true>(va, vb) {
-                            return false;
-                        }
-                    }
-                    (None, None) => return true,
-                    _ => return false,
-                }
-            }
+        if matches!(self.params, NoVarySearchParams::None) {
+            return queries_equiv_with_rules(self.key_order, (qa, qb), (qa_enc, qb_enc), false, &[], 0);
         }
-        let mut buf_a = [(b"".as_slice(), b"".as_slice(), 0u16); MAX_NVS_QUERY_PARAMS];
-        let mut buf_b = [(b"".as_slice(), b"".as_slice(), 0u16); MAX_NVS_QUERY_PARAMS];
-        let Some(len_a) = collect_kept_params(qa, qa_enc, &is_ignored, &mut buf_a) else {
-            return false;
-        };
-        let Some(len_b) = collect_kept_params(qb, qb_enc, &is_ignored, &mut buf_b) else {
-            return false;
-        };
-        if len_a != len_b {
-            return false;
+        let mut small_rules = [b"".as_slice(); 8];
+        if let Some((ignore_by_default, rule_len, rule_enc_mask)) = self.collect_rules_into(&mut small_rules) {
+            return queries_equiv_with_rules(self.key_order, (qa, qb), (qa_enc, qb_enc), ignore_by_default, &small_rules[..rule_len], rule_enc_mask);
         }
-        if len_a == 0 {
-            return true;
-        }
-        let slice_a = &mut buf_a[..len_a];
-        let slice_b = &mut buf_b[..len_b];
-        if !qa_enc && !qb_enc {
-            slice_a.sort_unstable_by(|x, y| x.0.cmp(y.0).then_with(|| x.2.cmp(&y.2)));
-            slice_b.sort_unstable_by(|x, y| x.0.cmp(y.0).then_with(|| x.2.cmp(&y.2)));
-            return slice_a.iter().zip(slice_b.iter()).all(|(&(ka, va, _), &(kb, vb, _))| ka == kb && va == vb);
-        }
-        let cmp_entry = |x: &(&[u8], &[u8], u16), y: &(&[u8], &[u8], u16)| form_decoded_cmp_flagged(x.0, (x.2 & 1) != 0, y.0, (y.2 & 1) != 0).then_with(|| (x.2 >> 1).cmp(&(y.2 >> 1)));
-        slice_a.sort_unstable_by(cmp_entry);
-        slice_b.sort_unstable_by(cmp_entry);
-        for (&(ka, va, ta), &(kb, vb, tb)) in slice_a.iter().zip(slice_b.iter()) {
-            if !decoded_eq_with_flags::<true, false, true, false>(ka, (ta & 1) != 0, kb, (tb & 1) != 0) || !decoded_eq::<true, true>(va, vb) {
-                return false;
-            }
-        }
-        true
+        self.queries_equivalent_many_rules(qa, qb, qa_enc, qb_enc)
     }
     /// Returns `true` if two request targets or URLs are cache-equivalent under this `No-Vary-Search`
     /// policy (identical path/authority before `?`, ignoring any `#fragment`, and equivalent queries).
@@ -890,17 +826,29 @@ impl<'a> NoVarySearch<'a> {
     pub fn urls_equivalent(&self, url_a: &[u8], url_b: &[u8]) -> bool {
         #[inline]
         fn split_url(u: &[u8]) -> (&[u8], &[u8]) {
-            for (i, &b) in u.iter().enumerate() {
+            let mut i = 0usize;
+            for &chunk in u.as_chunks::<8>().0 {
+                let w = u64::from_ne_bytes(chunk);
+                let q = w ^ 0x3f3f_3f3f_3f3f_3f3f;
+                let h = w ^ 0x2323_2323_2323_2323;
+                let m = ((q.wrapping_sub(0x0101_0101_0101_0101) & !q) | (h.wrapping_sub(0x0101_0101_0101_0101) & !h)) & 0x8080_8080_8080_8080;
+                if m != 0 {
+                    break;
+                }
+                i += 8;
+            }
+            for (rel, &b) in u[i..].iter().enumerate() {
                 if b == b'#' {
-                    return (&u[..i], b"");
+                    return (&u[..i + rel], b"");
                 }
                 if b == b'?' {
-                    let tail = &u[i + 1..];
+                    let pos = i + rel;
+                    let tail = &u[pos + 1..];
                     let q = match crate::_swar::find_byte_swar(tail, b'#') {
                         Some(j) => &tail[..j],
                         None => tail,
                     };
-                    return (&u[..i], q);
+                    return (&u[..pos], q);
                 }
             }
             (u, b"")
@@ -989,14 +937,115 @@ impl<'a> Iterator for QueryParamIter<'a> {
     }
 }
 #[inline]
-fn collect_kept_params<'a>(query: &'a [u8], query_has_enc: bool, is_ignored: &impl Fn(&[u8], bool) -> bool, out: &mut [(&'a [u8], &'a [u8], u16); MAX_NVS_QUERY_PARAMS]) -> Option<usize> {
+fn compare_sorted_params(slice_a: &mut [(&[u8], &[u8], u16)], slice_b: &mut [(&[u8], &[u8], u16)], qa_enc: bool, qb_enc: bool) -> bool {
+    if !qa_enc && !qb_enc {
+        slice_a.sort_unstable_by(|x, y| x.0.cmp(y.0).then_with(|| x.2.cmp(&y.2)));
+        slice_b.sort_unstable_by(|x, y| x.0.cmp(y.0).then_with(|| x.2.cmp(&y.2)));
+        return slice_a.iter().zip(slice_b.iter()).all(|(&(ka, va, _), &(kb, vb, _))| ka == kb && va == vb);
+    }
+    let cmp_entry = |x: &(&[u8], &[u8], u16), y: &(&[u8], &[u8], u16)| form_decoded_cmp_flagged(x.0, (x.2 & 1) != 0, y.0, (y.2 & 1) != 0).then_with(|| (x.2 >> 1).cmp(&(y.2 >> 1)));
+    slice_a.sort_unstable_by(cmp_entry);
+    slice_b.sort_unstable_by(cmp_entry);
+    for (&(ka, va, ta), &(kb, vb, tb)) in slice_a.iter().zip(slice_b.iter()) {
+        if !decoded_eq_with_flags::<true, false, true, false>(ka, (ta & 1) != 0, kb, (tb & 1) != 0) || !decoded_eq::<true, true>(va, vb) {
+            return false;
+        }
+    }
+    true
+}
+#[cold]
+#[inline(never)]
+fn queries_equiv_unordered_large(qa: &[u8], qb: &[u8], qa_enc: bool, qb_enc: bool, is_ignored: &dyn Fn(&[u8], bool) -> bool) -> bool {
+    let mut buf_a = [(b"".as_slice(), b"".as_slice(), 0u16); MAX_NVS_QUERY_PARAMS];
+    let mut buf_b = [(b"".as_slice(), b"".as_slice(), 0u16); MAX_NVS_QUERY_PARAMS];
+    let Some(len_a) = collect_kept_params(qa, qa_enc, &is_ignored, &mut buf_a) else {
+        return false;
+    };
+    let Some(len_b) = collect_kept_params(qb, qb_enc, &is_ignored, &mut buf_b) else {
+        return false;
+    };
+    if len_a != len_b {
+        return false;
+    }
+    if len_a == 0 {
+        return true;
+    }
+    compare_sorted_params(&mut buf_a[..len_a], &mut buf_b[..len_b], qa_enc, qb_enc)
+}
+#[inline]
+fn queries_equiv_unordered(qa: &[u8], qb: &[u8], qa_enc: bool, qb_enc: bool, is_ignored: &impl Fn(&[u8], bool) -> bool) -> bool {
+    let mut buf_a = [(b"".as_slice(), b"".as_slice(), 0u16); 8];
+    let mut buf_b = [(b"".as_slice(), b"".as_slice(), 0u16); 8];
+    let (Some(len_a), Some(len_b)) = (collect_kept_params(qa, qa_enc, is_ignored, &mut buf_a), collect_kept_params(qb, qb_enc, is_ignored, &mut buf_b)) else {
+        return queries_equiv_unordered_large(qa, qb, qa_enc, qb_enc, is_ignored);
+    };
+    if len_a != len_b {
+        return false;
+    }
+    if len_a == 0 {
+        return true;
+    }
+    compare_sorted_params(&mut buf_a[..len_a], &mut buf_b[..len_b], qa_enc, qb_enc)
+}
+#[inline]
+fn queries_equiv_with_rules(key_order: bool, (qa, qb): (&[u8], &[u8]), (qa_enc, qb_enc): (bool, bool), ignore_by_default: bool, active_rules: &[&[u8]], rule_enc_mask: u64) -> bool {
+    let is_ignored = |raw_key: &[u8], key_has_enc: bool| -> bool {
+        if active_rules.is_empty() {
+            return ignore_by_default;
+        }
+        let mut matched = false;
+        if !key_has_enc && rule_enc_mask == 0 {
+            for &r in active_rules {
+                if raw_key == r {
+                    matched = true;
+                    break;
+                }
+            }
+        } else {
+            for (idx, &r) in active_rules.iter().enumerate() {
+                let rule_has_enc = (rule_enc_mask & (1u64 << idx)) != 0;
+                if decoded_eq_with_flags::<true, false, false, true>(raw_key, key_has_enc, r, rule_has_enc) {
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if ignore_by_default {
+            !matched
+        } else {
+            matched
+        }
+    };
+    if !key_order {
+        let mut ia = QueryParamIter::new(qa).filter(|&(k, _)| !is_ignored(k, qa_enc && has_encoded_byte::<true, false>(k)));
+        let mut ib = QueryParamIter::new(qb).filter(|&(k, _)| !is_ignored(k, qb_enc && has_encoded_byte::<true, false>(k)));
+        loop {
+            match (ia.next(), ib.next()) {
+                (Some((ka, va)), Some((kb, vb))) => {
+                    if !qa_enc && !qb_enc {
+                        if ka != kb || va != vb {
+                            return false;
+                        }
+                    } else if !decoded_eq::<true, true>(ka, kb) || !decoded_eq::<true, true>(va, vb) {
+                        return false;
+                    }
+                }
+                (None, None) => return true,
+                _ => return false,
+            }
+        }
+    }
+    queries_equiv_unordered(qa, qb, qa_enc, qb_enc, &is_ignored)
+}
+#[inline]
+fn collect_kept_params<'a>(query: &'a [u8], query_has_enc: bool, is_ignored: &impl Fn(&[u8], bool) -> bool, out: &mut [(&'a [u8], &'a [u8], u16)]) -> Option<usize> {
     let mut n = 0usize;
     for (k, v) in QueryParamIter::new(query) {
         let k_enc = query_has_enc && has_encoded_byte::<true, false>(k);
         if is_ignored(k, k_enc) {
             continue;
         }
-        if n >= MAX_NVS_QUERY_PARAMS {
+        if n >= out.len() {
             return None;
         }
         out[n] = (k, v, ((n as u16) << 1) | u16::from(k_enc));
@@ -1057,7 +1106,24 @@ fn has_encoded_byte<const FORM: bool, const SFV: bool>(s: &[u8]) -> bool {
     if !FORM && !SFV {
         return crate::_swar::find_byte_swar(s, b'%').is_some();
     }
-    for &b in s {
+    let (chunks, rem) = s.as_chunks::<8>();
+    for &c in chunks {
+        let w = u64::from_ne_bytes(c);
+        let p = w ^ 0x2525_2525_2525_2525;
+        let mut m = p.wrapping_sub(0x0101_0101_0101_0101) & !p;
+        if FORM {
+            let pl = w ^ 0x2b2b_2b2b_2b2b_2b2b;
+            m |= pl.wrapping_sub(0x0101_0101_0101_0101) & !pl;
+        }
+        if SFV {
+            let bs = w ^ 0x5c5c_5c5c_5c5c_5c5c;
+            m |= bs.wrapping_sub(0x0101_0101_0101_0101) & !bs;
+        }
+        if (m & 0x8080_8080_8080_8080) != 0 {
+            return true;
+        }
+    }
+    for &b in rem {
         if b == b'%' || (FORM && b == b'+') || (SFV && b == b'\\') {
             return true;
         }

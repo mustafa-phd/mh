@@ -1606,8 +1606,8 @@ pub(crate) fn write_raw_quoted<S: ByteSink + ?Sized, E: Copy + From<SinkOverflow
     walk_quoted_chunks::<false, _>(val, bad, ctl_err, syn_err, |seg| Ok(out.try_extend_from_slice(seg)?))?;
     Ok(out.try_push(b'"')?)
 }
-#[inline(never)]
-fn write_quoted_escaped_dyn(val: &[u8], bad: fn(u8) -> bool, out: &mut dyn ByteSink) -> Result<(), bool> {
+#[inline]
+fn write_quoted_escaped_inner<S: ByteSink + ?Sized>(val: &[u8], bad: fn(u8) -> bool, out: &mut S) -> Result<(), bool> {
     out.try_push(b'"').map_err(|_| true)?;
     let mut i = 0usize;
     while i < val.len() {
@@ -1632,8 +1632,8 @@ fn write_quoted_escaped_dyn(val: &[u8], bad: fn(u8) -> bool, out: &mut dyn ByteS
     out.try_push(b'"').map_err(|_| true)
 }
 #[inline]
-pub(crate) fn write_quoted_escaped<E: From<SinkOverflow>>(val: &[u8], bad: fn(u8) -> bool, err: E, out: &mut dyn ByteSink) -> Result<(), E> {
-    write_quoted_escaped_dyn(val, bad, out).map_err(|overflow| if overflow { SinkOverflow.into() } else { err })
+pub(crate) fn write_quoted_escaped<S: ByteSink + ?Sized, E: From<SinkOverflow>>(val: &[u8], bad: fn(u8) -> bool, err: E, out: &mut S) -> Result<(), E> {
+    write_quoted_escaped_inner(val, bad, out).map_err(|overflow| if overflow { SinkOverflow.into() } else { err })
 }
 #[inline(always)]
 pub(crate) fn find_byte_from(s: &[u8], i: usize, delim: u8) -> usize {

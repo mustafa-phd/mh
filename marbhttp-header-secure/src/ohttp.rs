@@ -340,9 +340,11 @@ pub fn parse_key_config(buf: &[u8]) -> Result<(OhttpKeyConfig<'_>, usize), Ohttp
     Ok((OhttpKeyConfig { key_id, kem_id, public_key, symmetric_algorithms }, consumed))
 }
 
-fn encode_key_config_dyn(cfg: &OhttpKeyConfig<'_>, out: &mut dyn ByteSink) -> Result<usize, OhttpError> {
+#[inline]
+fn validate_key_config(cfg: &OhttpKeyConfig<'_>) -> Result<(usize, u16), OhttpError> {
     let kem = HpkeKemId::from_u16(cfg.kem_id).ok_or(OhttpError::UnsupportedKem)?;
-    if cfg.public_key.len() != kem.public_key_len() {
+    let pk_len = kem.public_key_len();
+    if cfg.public_key.len() != pk_len {
         return Err(OhttpError::InvalidKeyConfig);
     }
     let sym_len = cfg.symmetric_algorithms.len();
@@ -353,16 +355,42 @@ fn encode_key_config_dyn(cfg: &OhttpKeyConfig<'_>, out: &mut dyn ByteSink) -> Re
         return Err(OhttpError::InvalidKeyConfig);
     }
     let sym_len_u16 = u16::try_from(sym_len).map_err(|_| OhttpError::LengthOverflow)?;
-    write_atomic(out, |sink| {
-        let mut hdr = [0u8; 3];
-        hdr[0] = cfg.key_id;
-        hdr[1..3].copy_from_slice(&cfg.kem_id.to_be_bytes());
-        sink.try_extend_from_slice(&hdr)?;
-        sink.try_extend_from_slice(cfg.public_key)?;
-        sink.try_extend_from_slice(&sym_len_u16.to_be_bytes())?;
-        sink.try_extend_from_slice(cfg.symmetric_algorithms)?;
-        Ok(())
-    })
+    let entry_len = 5usize.checked_add(pk_len).and_then(|n| n.checked_add(sym_len)).ok_or(OhttpError::LengthOverflow)?;
+    Ok((entry_len, sym_len_u16))
+}
+
+#[inline]
+fn write_key_config_slice(cfg: &OhttpKeyConfig<'_>, sym_len_u16: u16, dst: &mut [u8]) {
+    let pk_len = cfg.public_key.len();
+    dst[0] = cfg.key_id;
+    dst[1..3].copy_from_slice(&cfg.kem_id.to_be_bytes());
+    dst[3..3 + pk_len].copy_from_slice(cfg.public_key);
+    dst[3 + pk_len..5 + pk_len].copy_from_slice(&sym_len_u16.to_be_bytes());
+    dst[5 + pk_len..].copy_from_slice(cfg.symmetric_algorithms);
+}
+
+#[inline]
+fn write_key_config_sink(cfg: &OhttpKeyConfig<'_>, sym_len_u16: u16, sink: &mut dyn ByteSink) -> Result<(), OhttpError> {
+    let mut hdr = [0u8; 3];
+    hdr[0] = cfg.key_id;
+    hdr[1..3].copy_from_slice(&cfg.kem_id.to_be_bytes());
+    sink.try_extend_from_slice(&hdr)?;
+    sink.try_extend_from_slice(cfg.public_key)?;
+    sink.try_extend_from_slice(&sym_len_u16.to_be_bytes())?;
+    sink.try_extend_from_slice(cfg.symmetric_algorithms)?;
+    Ok(())
+}
+
+fn encode_key_config_dyn(cfg: &OhttpKeyConfig<'_>, out: &mut dyn ByteSink) -> Result<usize, OhttpError> {
+    let (total, sym_len_u16) = validate_key_config(cfg)?;
+    if !out.claim_is_zero_fill()
+        && let Some(dst) = out.try_claim_slice(total)
+    {
+        write_key_config_slice(cfg, sym_len_u16, dst);
+        return Ok(total);
+    }
+    out.reserve(total);
+    write_atomic(out, |sink| write_key_config_sink(cfg, sym_len_u16, sink))
 }
 
 /// Transactionally encodes a single RFC 9458 §3.1 [`OhttpKeyConfig`] into `out`.
@@ -411,13 +439,31 @@ pub const fn parse_key_configs(buf: &[u8]) -> OhttpKeyConfigListIter<'_> {
 }
 
 fn encode_key_configs_dyn(configs: &[OhttpKeyConfig<'_>], out: &mut dyn ByteSink) -> Result<usize, OhttpError> {
+    let mut total = 0usize;
+    for cfg in configs {
+        let (entry_len, _) = validate_key_config(cfg)?;
+        let _ = u16::try_from(entry_len).map_err(|_| OhttpError::LengthOverflow)?;
+        total = total.checked_add(2usize.saturating_add(entry_len)).ok_or(OhttpError::LengthOverflow)?;
+    }
+    if !out.claim_is_zero_fill()
+        && let Some(dst) = out.try_claim_slice(total)
+    {
+        let mut off = 0usize;
+        for cfg in configs {
+            let entry_len = 5 + cfg.public_key.len() + cfg.symmetric_algorithms.len();
+            dst[off..off + 2].copy_from_slice(&(entry_len as u16).to_be_bytes());
+            off += 2;
+            write_key_config_slice(cfg, cfg.symmetric_algorithms.len() as u16, &mut dst[off..off + entry_len]);
+            off += entry_len;
+        }
+        return Ok(total);
+    }
+    out.reserve(total);
     write_atomic(out, |sink| {
         for cfg in configs {
-            let kem = HpkeKemId::from_u16(cfg.kem_id).ok_or(OhttpError::UnsupportedKem)?;
-            let entry_len = 3usize.saturating_add(kem.public_key_len()).saturating_add(2).saturating_add(cfg.symmetric_algorithms.len());
-            let len_u16 = u16::try_from(entry_len).map_err(|_| OhttpError::LengthOverflow)?;
-            sink.try_extend_from_slice(&len_u16.to_be_bytes())?;
-            encode_key_config_dyn(cfg, sink)?;
+            let entry_len = 5 + cfg.public_key.len() + cfg.symmetric_algorithms.len();
+            sink.try_extend_from_slice(&(entry_len as u16).to_be_bytes())?;
+            write_key_config_sink(cfg, cfg.symmetric_algorithms.len() as u16, sink)?;
         }
         Ok(())
     })
@@ -476,12 +522,23 @@ fn encode_encapsulated_request_dyn(req: &OhttpEncapsulatedRequest<'_>, out: &mut
     if req.ciphertext.len() < aead.tag_len() {
         return Err(OhttpError::CiphertextTooShort);
     }
+    let total = 7usize.checked_add(req.enc.len()).and_then(|n| n.checked_add(req.ciphertext.len())).ok_or(OhttpError::LengthOverflow)?;
+    let mut hdr = [0u8; 7];
+    hdr[0] = req.key_id;
+    hdr[1..3].copy_from_slice(&req.kem_id.to_be_bytes());
+    hdr[3..5].copy_from_slice(&req.kdf_id.to_be_bytes());
+    hdr[5..7].copy_from_slice(&req.aead_id.to_be_bytes());
+    if !out.claim_is_zero_fill()
+        && let Some(dst) = out.try_claim_slice(total)
+    {
+        let enc_end = 7 + req.enc.len();
+        dst[..7].copy_from_slice(&hdr);
+        dst[7..enc_end].copy_from_slice(req.enc);
+        dst[enc_end..].copy_from_slice(req.ciphertext);
+        return Ok(total);
+    }
+    out.reserve(total);
     write_atomic(out, |sink| {
-        let mut hdr = [0u8; 7];
-        hdr[0] = req.key_id;
-        hdr[1..3].copy_from_slice(&req.kem_id.to_be_bytes());
-        hdr[3..5].copy_from_slice(&req.kdf_id.to_be_bytes());
-        hdr[5..7].copy_from_slice(&req.aead_id.to_be_bytes());
         sink.try_extend_from_slice(&hdr)?;
         sink.try_extend_from_slice(req.enc)?;
         sink.try_extend_from_slice(req.ciphertext)?;
@@ -537,6 +594,16 @@ fn encode_encapsulated_response_dyn(res: &OhttpEncapsulatedResponse<'_>, aead: H
     if res.ciphertext.len() < aead.tag_len() {
         return Err(OhttpError::CiphertextTooShort);
     }
+    let total = res.response_nonce.len().checked_add(res.ciphertext.len()).ok_or(OhttpError::LengthOverflow)?;
+    if !out.claim_is_zero_fill()
+        && let Some(dst) = out.try_claim_slice(total)
+    {
+        let nl = res.response_nonce.len();
+        dst[..nl].copy_from_slice(res.response_nonce);
+        dst[nl..].copy_from_slice(res.ciphertext);
+        return Ok(total);
+    }
+    out.reserve(total);
     write_atomic(out, |sink| {
         sink.try_extend_from_slice(res.response_nonce)?;
         sink.try_extend_from_slice(res.ciphertext)?;

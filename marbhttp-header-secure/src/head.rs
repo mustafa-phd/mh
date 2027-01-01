@@ -489,9 +489,18 @@ fn emit_lowercased<E>(name: &[u8], value: &[u8], sensitive: bool, emit: &mut imp
     emit(&lower, value, sensitive)
 }
 fn visit_h2_h3_regular_headers<E>(headers: &HeaderMap, skip_host: bool, keep_te_trailers: bool, mut emit: impl FnMut(&[u8], &[u8], bool) -> Result<(), E>) -> Result<(), E> {
-    let (nominated_known, has_nominated_custom) = scan_connection_nominations(headers);
-    let check_custom_hop = headers.may_have_custom_hop();
     let all_custom_lower = headers._all_custom_names_lowercase();
+    let check_custom_hop = headers.may_have_custom_hop();
+    if (headers.known_mask()[0] & crate::known_header::HOP_BY_HOP_KNOWN_MASK) == 0 && !check_custom_hop && all_custom_lower {
+        for (name, value, known, sensitive) in headers._iter_outbound() {
+            if skip_host && known == Some(KnownHeader::Host) {
+                continue;
+            }
+            emit(name, value, sensitive)?;
+        }
+        return Ok(());
+    }
+    let (nominated_known, has_nominated_custom) = scan_connection_nominations(headers);
     let mut emitted_te = false;
     for (name, value, known, sensitive) in headers._iter_outbound() {
         if let Some(kh) = known {

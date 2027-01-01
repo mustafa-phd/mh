@@ -248,16 +248,15 @@ macro_rules! def_sha2_hmac {
                     w[i..i + 4].copy_from_slice(&[w0, w1, w2, w3]);
                     i += 4;
                 }
-                let mut wk = [0 as $word; $rnd];
-                for ((dst, &wi), &ki) in wk.iter_mut().zip(&w).zip(&$k.0) {
-                    *dst = wi.wrapping_add(ki);
+                for (wi, &ki) in w.iter_mut().zip(&$k.0) {
+                    *wi = wi.wrapping_add(ki);
                 }
                 let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
                 macro_rules! round {
                     ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $idx:expr) => {{
                         let s1 = $e.rotate_right($r1a) ^ $e.rotate_right($r1b) ^ $e.rotate_right($r1c);
                         let ch = ($e & $f) ^ ((!$e) & $g);
-                        let t1 = $h.wrapping_add(s1).wrapping_add(ch).wrapping_add(wk[$idx]);
+                        let t1 = $h.wrapping_add(s1).wrapping_add(ch).wrapping_add(w[$idx]);
                         let s0 = $a.rotate_right($r0a) ^ $a.rotate_right($r0b) ^ $a.rotate_right($r0c);
                         let maj = ($a & $b) ^ ($a & $c) ^ ($b & $c);
                         $d = $d.wrapping_add(t1);
@@ -276,13 +275,14 @@ macro_rules! def_sha2_hmac {
                     round!(b, c, d, e, f, g, h, a, i + 7);
                     i += 8;
                 }
-                let mut work = [a, b, c, d, e, f, g, h];
-                for (dst, &add) in state.iter_mut().zip(&work) {
-                    *dst = dst.wrapping_add(add);
-                }
-                zeroize_slice(&mut work, 0 as $word);
-                zeroize_slice(&mut wk, 0 as $word);
-                zeroize_slice(&mut w, 0 as $word);
+                state[0] = state[0].wrapping_add(a);
+                state[1] = state[1].wrapping_add(b);
+                state[2] = state[2].wrapping_add(c);
+                state[3] = state[3].wrapping_add(d);
+                state[4] = state[4].wrapping_add(e);
+                state[5] = state[5].wrapping_add(f);
+                state[6] = state[6].wrapping_add(g);
+                state[7] = state[7].wrapping_add(h);
             }
             #[doc = concat!("Feeds `data` into the ", $alg, " hasher.")]
             pub fn update(&mut self, data: &[u8]) {
@@ -296,7 +296,10 @@ macro_rules! def_sha2_hmac {
             #[doc = concat!("Finalizes the ", $alg, " computation and returns the ", stringify!($dig), "-byte digest.")]
             #[inline]
             pub fn finalize(mut self) -> [u8; $dig] {
-                self.finalize_reset()
+                let len_be = self.total_bytes.wrapping_mul(8).to_be_bytes();
+                let state = &mut self.state;
+                finalize_blocks::<$blk, $pad>(&mut self.block, &mut self.block_len, &len_be, |blk| Self::compress(state, blk));
+                Self::encode_state(&self.state)
             }
             fn finalize_state_reset(&mut self, iv: [$word; 8]) -> [$word; 8] {
                 let len_be = self.total_bytes.wrapping_mul(8).to_be_bytes();
@@ -520,7 +523,10 @@ impl Sha384 {
     /// Finalizes the SHA-384 computation and returns the 48-byte digest.
     #[inline]
     pub fn finalize(mut self) -> [u8; 48] {
-        self.finalize_reset()
+        let len_be = self.inner.total_bytes.wrapping_mul(8).to_be_bytes();
+        let state = &mut self.inner.state;
+        finalize_blocks::<128, 112>(&mut self.inner.block, &mut self.inner.block_len, &len_be, |blk| Sha512::compress(state, blk));
+        Self::encode_state(&self.inner.state)
     }
     /// Finalizes the SHA-384 computation, returns the 48-byte digest, and resets the hasher for reuse.
     #[inline]
@@ -801,6 +807,18 @@ const fn build_base_table() -> [[NielsPoint; 8]; 16] {
     table
 }
 static BASE_TABLE: crate::Aligned64<[[NielsPoint; 8]; 16]> = crate::Aligned64(build_base_table());
+const fn build_base_wnaf_table() -> [NielsPoint; 16] {
+    let b2 = CachedPoint::from_point(Point::BASE.double());
+    let mut flat = [Point::IDENTITY; 16];
+    flat[0] = Point::BASE;
+    let mut i = 1usize;
+    while i < 16 {
+        flat[i] = flat[i - 1].add_cached(b2);
+        i += 1;
+    }
+    batch_to_niels(&flat)
+}
+static BASE_WNAF_TABLE: crate::Aligned64<[NielsPoint; 16]> = crate::Aligned64(build_base_wnaf_table());
 impl Point {
     const IDENTITY: Self = Self { x: Fe::ZERO, y: Fe::ONE, z: Fe::ONE, t: Fe::ZERO };
     /// Standard Ed25519 base point `B` (RFC 8032 §5.1).
@@ -862,18 +880,57 @@ impl Point {
     const fn neg(self) -> Self {
         Self { x: self.x.neg(), y: self.y, z: self.z, t: self.t.neg() }
     }
-    fn build_window_table(self) -> [CachedPoint; 8] {
+    fn build_wnaf_table(self) -> [CachedPoint; 8] {
         let mut table = [CachedPoint::IDENTITY; 8];
-        let p_cached = CachedPoint::from_point(self);
-        table[0] = p_cached;
+        let p2 = CachedPoint::from_point(self.double());
+        table[0] = CachedPoint::from_point(self);
         let mut cur = self;
         let mut i = 1usize;
         while i < 8 {
-            cur = cur.add_cached(p_cached);
+            cur = cur.add_cached(p2);
             table[i] = CachedPoint::from_point(cur);
             i += 1;
         }
         table
+    }
+    #[inline]
+    fn recode_wnaf<const W: usize>(scalar: &[u8; 32]) -> [i8; 256] {
+        let mut naf = [0i8; 256];
+        let l4 = bytes32_to_limbs4(scalar);
+        let mut limbs = [l4[0], l4[1], l4[2], l4[3], 0u64];
+        let half = 1i32 << (W - 1);
+        let mod_w = 1i32 << W;
+        let mask = mod_w - 1;
+        let mut pos = 0usize;
+        while pos < 256 {
+            if ((limbs[pos >> 6] >> (pos & 63)) & 1) == 0 {
+                pos += 1;
+                continue;
+            }
+            let word = pos >> 6;
+            let bit = pos & 63;
+            let mut val = (limbs[word] >> bit) as i32;
+            if bit + W > 64 {
+                val |= (limbs[word + 1] << (64 - bit)) as i32;
+            }
+            val &= mask;
+            let digit = if val >= half { val - mod_w } else { val };
+            naf[pos] = digit as i8;
+            if digit < 0 {
+                let c_pos = pos + W;
+                let mut c_word = c_pos >> 6;
+                let (sum, mut carry) = limbs[c_word].overflowing_add(1u64 << (c_pos & 63));
+                limbs[c_word] = sum;
+                while carry {
+                    c_word += 1;
+                    let (s, c) = limbs[c_word].overflowing_add(1);
+                    limbs[c_word] = s;
+                    carry = c;
+                }
+            }
+            pos += W;
+        }
+        naf
     }
     #[inline]
     fn recode_radix16(scalar: &[u8; 32]) -> [i8; 64] {
@@ -928,34 +985,35 @@ impl Point {
         zeroize_slice(&mut e, 0i8);
         acc
     }
-    /// Variable-time signed radix-16 Shamir's trick `s1 * B + s2 * p2` for public verification inputs.
+    /// Variable-time width-6/width-5 wNAF Straus-Shamir `s1 * B + s2 * p2` for public verification inputs.
     fn double_scalar_mul_base(s1: &[u8; 32], s2: &[u8; 32], p2: Self) -> Self {
-        let e1 = Self::recode_radix16(s1);
-        let e2 = Self::recode_radix16(s2);
-        let t2 = p2.build_window_table();
+        let n1 = Self::recode_wnaf::<6>(s1);
+        let n2 = Self::recode_wnaf::<5>(s2);
+        let t2 = p2.build_wnaf_table();
+        let mut i = 255usize;
+        while i > 0 && (n1[i] | n2[i]) == 0 {
+            i -= 1;
+        }
+        if (n1[i] | n2[i]) == 0 {
+            return Self::IDENTITY;
+        }
         let mut acc = Self::IDENTITY;
-        let mut started = false;
-        let mut nibble_idx = 64usize;
-        while nibble_idx > 0 {
-            nibble_idx -= 1;
-            let d1 = e1[nibble_idx];
-            let d2 = e2[nibble_idx];
-            if !started {
-                if (d1 | d2) == 0 {
-                    continue;
-                }
-                started = true;
-            } else {
-                acc = acc.double_no_t().double_no_t().double_no_t().double();
-            }
+        loop {
+            let d1 = n1[i];
+            let d2 = n2[i];
             if d1 != 0 {
-                let pt = BASE_TABLE[0][(d1.unsigned_abs() - 1) as usize];
+                let pt = BASE_WNAF_TABLE[(d1.unsigned_abs() >> 1) as usize];
                 acc = acc.add_niels(if d1 > 0 { pt } else { pt.neg() });
             }
             if d2 != 0 {
-                let pt = t2[(d2.unsigned_abs() - 1) as usize];
+                let pt = t2[(d2.unsigned_abs() >> 1) as usize];
                 acc = acc.add_cached(if d2 > 0 { pt } else { pt.neg() });
             }
+            if i == 0 {
+                break;
+            }
+            i -= 1;
+            acc = if (n1[i] | n2[i]) == 0 { acc.double_no_t() } else { acc.double() };
         }
         acc
     }
