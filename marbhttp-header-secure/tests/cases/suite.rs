@@ -1517,7 +1517,7 @@ fn binary_http_response_trailers_and_http1_writer_validation() {
     }
     let (okb, okh) = mk_pairs(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/p"), (b"x-a", b"1")]);
     let ok_head = validate_request::<false, true>(&okh, &okb, (0, 0), &cfg).unwrap();
-    let (mut nc_ok, mut nc_small) = (NoClaimSink { buf: Vec::new(), cap: 256 }, NoClaimSink { buf: b"pre".to_vec(), cap: 12 });
+    let (mut nc_ok, mut nc_small) = (NoClaimSink::new(256), NoClaimSink { buf: b"pre".to_vec(), cap: 12 });
     write_http1_request(ok_head.method, ok_head.authority, ok_head.path, ok_head.host, &okh[ok_head.regular_start..], &okb, &mut nc_ok).unwrap();
     assert_eq!(
         (nc_ok.buf.as_slice(), write_http1_request(ok_head.method, ok_head.authority, ok_head.path, ok_head.host, &okh[ok_head.regular_start..], &okb, &mut nc_small), nc_small.buf.as_slice()),
@@ -1638,7 +1638,7 @@ fn dynamic_arena_padded_buffer_framing_and_strict_predicates() {
         let expected = ref_sink.as_slice();
         let (mut gen_buf, mut tight_buf) = (vec![0u8; src.len() + 16], vec![0u8; expected.len()]);
         let (mut gen_sink, mut tight_sink, mut nc, mut nc_ov) =
-            (SliceSink::new(&mut gen_buf), SliceSink::new(&mut tight_buf), NoClaimSink { buf: Vec::new(), cap: expected.len() }, NoClaimSink { buf: b"pre".to_vec(), cap: 3 + expected.len() - 1 });
+            (SliceSink::new(&mut gen_buf), SliceSink::new(&mut tight_buf), NoClaimSink::new(expected.len()), NoClaimSink { buf: b"pre".to_vec(), cap: 3 + expected.len() - 1 });
         encode_string_prefixed(src, 7, 0x80, 0x00, true, &mut gen_sink).unwrap();
         encode_string_prefixed(src, 7, 0x80, 0x00, true, &mut tight_sink).unwrap();
         encode_string_prefixed(src, 7, 0x80, 0x00, true, &mut nc).unwrap();
