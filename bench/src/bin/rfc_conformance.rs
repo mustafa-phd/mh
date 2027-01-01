@@ -1145,13 +1145,18 @@ fn run_modern_rfc_conformance_suites(r: &mut ConformanceReport) {
     let cc_rt = encode_client_cert(der1, &mut cc_sink).is_ok() && ClientCert::parse(cc_sink.as_slice()).is_ok_and(|c| c.decode_der().is_ok_and(|d| d == der1));
     let mut ch_buf = [0u8; 256];
     let mut ch_sink = SliceSink::new(&mut ch_buf);
-    let chain_rt = encode_client_cert_chain(&[der1.as_slice(), der2.as_slice()], &mut ch_sink).is_ok() && ClientCertChain::parse(ch_sink.as_slice()).is_ok_and(|ch| ch.iter().count() == 2);
+    let chain_rt = encode_client_cert_chain(&[der1.as_slice(), der2.as_slice()], &mut ch_sink).is_ok()
+        && ClientCertChain::parse(ch_sink.as_slice()).is_ok_and(|ch| {
+            let ders: Vec<Vec<u8>> = ch.iter().filter_map(|c| c.ok().and_then(|x| x.decode_der().ok())).collect();
+            ders.len() == 2 && ders[0].as_slice() == der1 && ders[1].as_slice() == der2
+        });
+    let cc_neg = ClientCert::parse(b"\"not-bytes\"").is_err() && ClientCert::parse(b"").is_err() && ClientCertChain::parse(b"not-bytes").is_err();
     r.check_all(
         "rfc9440_client_cert",
         &[
             ("rfc9440_client_cert_roundtrip", cc_rt, "Client-Cert DER roundtrip"),
-            ("rfc9440_client_cert_chain_roundtrip", chain_rt, "Client-Cert-Chain roundtrip"),
-            ("rfc9440_reject_non_byte_seq", ClientCert::parse(b"\"not-bytes\"").is_err(), "non-byte-seq rejected"),
+            ("rfc9440_client_cert_chain_roundtrip", chain_rt, "Client-Cert-Chain DER value roundtrip"),
+            ("rfc9440_reject_non_byte_seq", cc_neg, "non-byte-seq and empty Client-Cert rejected"),
         ],
     );
 
@@ -1165,15 +1170,17 @@ fn run_modern_rfc_conformance_suites(r: &mut ConformanceReport) {
         pol.is_supported_type(&u)
             && pol.matches_request(&u, b"https://example.com/dict", b"https://example.com/app/main.js", Some(b"script"))
             && !pol.matches_request(&u, b"https://example.com/dict", b"https://example.com/app/main.css", Some(b"style"))
+            && !pol.matches_request(&u, b"https://example.com/dict", b"https://evil.example/app/main.js", Some(b"script"))
     });
-    let did_ok = DictionaryId::parse(b"\"dict-v1\"").is_ok();
+    let did_ok = DictionaryId::parse(b"\"dict-v1\"").is_ok() && DictionaryId::parse(b"unquoted").is_err();
+    let dict_neg = AvailableDictionary::parse(b":AAAA:").and_then(|a| a.decode_hash()).is_err() && UseAsDictionary::parse(b"").is_err() && UseAsDictionary::parse(b"match=123").is_err();
     r.check_all(
         "rfc9842_compression_dict",
         &[
             ("rfc9842_available_dictionary_hash_rt", ad_ok, "Available-Dictionary SHA-256 roundtrip"),
-            ("rfc9842_use_as_dictionary_match_policy", uad_ok, "Use-As-Dictionary match & dest policy"),
-            ("rfc9842_dictionary_id_parse", did_ok, "Dictionary-ID parse"),
-            ("rfc9842_reject_short_hash", AvailableDictionary::parse(b":AAAA:").and_then(|a| a.decode_hash()).is_err(), "short Available-Dictionary rejected"),
+            ("rfc9842_use_as_dictionary_match_policy", uad_ok, "Use-As-Dictionary match, dest & same-origin policy"),
+            ("rfc9842_dictionary_id_parse", did_ok, "Dictionary-ID parse & unquoted reject"),
+            ("rfc9842_reject_short_hash", dict_neg, "short hash & malformed Use-As-Dictionary rejected"),
         ],
     );
 
@@ -1187,13 +1194,14 @@ fn run_modern_rfc_conformance_suites(r: &mut ConformanceReport) {
     let mut te_buf = [0u8; 128];
     let mut te_sink = SliceSink::new(&mut te_buf);
     let te_425 = encode_too_early_http1(&mut te_sink).is_ok() && te_sink.as_slice().starts_with(b"HTTP/1.1 425 ");
+    let ed_neg = EarlyData::parse(b"2").is_err() && EarlyData::parse(b"").is_err() && EarlyData::parse(b"0").is_err() && !has_early_data_header([(b"Early-Data".as_slice(), b"0".as_slice())]);
     r.check_all(
         "rfc8470_early_data",
         &[
             ("rfc8470_early_data_parse_encode", ed_rt && has_early_data_header([(b"Early-Data".as_slice(), b"1".as_slice())]), "Early-Data: 1 parse/encode"),
             ("rfc8470_safe_vs_unsafe_replay_policy", ed_safe && ed_unsafe, "safe GET allowed, unsafe POST 425 rejected"),
             ("rfc8470_425_too_early_http1", te_425, "425 Too Early HTTP/1.1 response"),
-            ("rfc8470_reject_invalid_early_data", EarlyData::parse(b"2").is_err(), "Early-Data: 2 rejected"),
+            ("rfc8470_reject_invalid_early_data", ed_neg, "Early-Data invalid/empty/0 rejected"),
         ],
     );
 
@@ -1202,7 +1210,7 @@ fn run_modern_rfc_conformance_suites(r: &mut ConformanceReport) {
     let mut as_sink = SliceSink::new(&mut as_buf);
     let altsvc_ok = AltSvc::parse(b"h3=\":443\"; ma=2592000; persist=1").is_ok_and(|a| {
         let entries: Vec<AltSvcEntry<'_>> = a.iter().collect();
-        entries.len() == 1 && encode_altsvc_entries(&entries, &mut as_sink).is_ok()
+        entries.len() == 1 && entries[0].protocol_id == b"h3" && entries[0].authority == b":443" && entries[0].max_age == Some(2_592_000) && entries[0].persist && encode_altsvc_entries(&entries, &mut as_sink).is_ok()
     }) && AltSvc::parse(b"clear").is_ok();
     let mut orig_h2 = Vec::new();
     let h2_orig_ok = encode_frame(&Frame::Origin { payload: b"\x00\x13https://example.com" }, &mut orig_h2).is_ok()
@@ -1210,25 +1218,28 @@ fn run_modern_rfc_conformance_suites(r: &mut ConformanceReport) {
     r.check_all(
         "rfc7838_altsvc_rfc8336_origin",
         &[
-            ("rfc7838_altsvc_parse_encode_clear", altsvc_ok, "Alt-Svc parse/encode/clear"),
+            ("rfc7838_altsvc_parse_encode_clear", altsvc_ok, "Alt-Svc value parse/encode/clear"),
             ("rfc8336_h2_origin_frame_rt", h2_orig_ok, "RFC 8336 H2 ORIGIN frame roundtrip"),
-            ("rfc7838_reject_malformed_altsvc", AltSvc::parse(b"h3=\"unterminated").is_err(), "malformed Alt-Svc rejected"),
+            ("rfc7838_reject_malformed_altsvc", AltSvc::parse(b"h3=\"unterminated").is_err() && AltSvc::parse(b"").is_err(), "malformed/empty Alt-Svc rejected"),
         ],
     );
 
     // 5. RFC 8288 Link & RFC 7239 Forwarded
     let mut lnk_buf = [0u8; 128];
     let mut lnk_sink = SliceSink::new(&mut lnk_buf);
-    let link_ok = parse_link(b"</style.css>; rel=\"preload\"; as=style").is_ok_and(|l| l.iter().count() == 1) && encode_link_value(b"/next", &[(b"rel", b"next")], &mut lnk_sink).is_ok();
+    let link_ok = parse_link(b"</style.css>; rel=\"preload\"; as=style").is_ok_and(|l| l.iter().next().is_some_and(|e| e.target == b"/style.css" && e.rel() == Some(b"preload".as_slice())))
+        && encode_link_value(b"/next", &[(b"rel", b"next")], &mut lnk_sink).is_ok();
     let cidr_ok = IpCidr::parse(b"10.0.0.0/8").is_ok_and(|c| {
         let hdrs = [b"for=198.51.100.17;proto=https, for=10.1.2.3".as_slice()];
         resolve_forwarded_client_cidrs(hdrs, &[c]).is_ok_and(|n| n.is_some())
-    }) && ForwardedElement::parse(b"for=192.0.2.60;proto=http;by=203.0.113.43").is_ok();
+    }) && ForwardedElement::parse(b"for=192.0.2.60;proto=http;by=203.0.113.43").is_ok()
+        && IpCidr::parse(b"10.0.0.0/33").is_err()
+        && ForwardedElement::parse(b"").is_err();
     r.check_all(
         "rfc8288_link_rfc7239_forwarded",
         &[
-            ("rfc8288_link_parse_encode", link_ok, "RFC 8288 Link parse/encode"),
-            ("rfc7239_forwarded_parse_and_cidr_resolve", cidr_ok, "RFC 7239 Forwarded parse & CIDR trust"),
+            ("rfc8288_link_parse_encode", link_ok, "RFC 8288 Link value parse/encode"),
+            ("rfc7239_forwarded_parse_and_cidr_resolve", cidr_ok, "RFC 7239 Forwarded parse, CIDR trust & invalid prefix reject"),
             ("rfc8288_reject_unclosed_link", parse_link(b"</missing-gt").is_err(), "unclosed Link target rejected"),
         ],
     );
@@ -1236,42 +1247,56 @@ fn run_modern_rfc_conformance_suites(r: &mut ConformanceReport) {
     // 6. RFC 9484 MASQUE CONNECT-IP, RFC 9298 CONNECT-UDP, RFC 9209 Proxy-Status
     let mut dgram_buf = [0u8; 128];
     let mut dgram_sink = SliceSink::new(&mut dgram_buf);
-    let masque_dgram_ok = masque::encode_h3_masque_datagram(4, 0, b"ip-pkt", &mut dgram_sink).is_ok() && masque::decode_h3_masque_datagram(dgram_sink.as_slice()) == Ok((4, 0, b"ip-pkt".as_slice()));
+    let masque_dgram_ok = masque::encode_h3_masque_datagram(4, 0, b"ip-pkt", &mut dgram_sink).is_ok()
+        && masque::decode_h3_masque_datagram(dgram_sink.as_slice()) == Ok((4, 0, b"ip-pkt".as_slice()))
+        && masque::decode_h3_masque_datagram(&[]).is_err();
     let mut cap_buf = [0u8; 128];
     let mut cap_sink = SliceSink::new(&mut cap_buf);
     let addr_assign = [masque::AssignedAddress { request_id: 1, addr: std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1)), prefix_len: 32 }];
     let masque_cap_ok = masque::encode_address_assign(&addr_assign, &mut cap_sink).is_ok() && decode_capsule(cap_sink.as_slice(), 4096).is_ok_and(|(cap, _)| masque::decode_ip_capsule(cap).is_ok());
-    let ps_ok = masque::parse_proxy_status(b"ExampleProxy; error=dns_timeout; next-hop=\"198.51.100.1\"").is_ok_and(|e| e.len() == 1);
+    let ps_ok = masque::parse_proxy_status(b"ExampleProxy; error=dns_timeout; next-hop=\"198.51.100.1\"")
+        .is_ok_and(|e| e.len() == 1 && e[0].error == Some(marbhttp_h3::ProxyErrorType::DnsTimeout) && e[0].recommended_status_code() == 504)
+        && masque::parse_proxy_status(b"").is_err();
     let icmp_fail_closed = masque::parse_icmp_error_packet(&[0x60, 0x00, 0x00]).is_err();
     r.check_all(
         "rfc9484_masque_connect_ip",
         &[
-            ("rfc9298_masque_h3_datagram_rt", masque_dgram_ok, "MASQUE H3 datagram context roundtrip"),
+            ("rfc9298_masque_h3_datagram_rt", masque_dgram_ok, "MASQUE H3 datagram context roundtrip & empty reject"),
             ("rfc9484_connect_ip_address_assign_rt", masque_cap_ok, "RFC 9484 ADDRESS_ASSIGN capsule roundtrip"),
-            ("rfc9209_proxy_status_parse", ps_ok, "RFC 9209 Proxy-Status parse"),
+            ("rfc9209_proxy_status_parse", ps_ok, "RFC 9209 Proxy-Status value parse & empty reject"),
             ("rfc9484_icmp_truncated_fail_closed", icmp_fail_closed, "truncated ICMP packet fail-closed"),
         ],
     );
 
     // 7. W3C Trace Context, Baggage, Server-Timing, CSP3, Referrer-Policy, Browser-Sec
-    let tp_ok = Traceparent::parse(b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").is_ok()
+    let tp_ok = Traceparent::parse(b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").is_ok_and(|tp| tp.version == 0 && tp.trace_flags == 0x01)
         && Traceparent::parse(b"00-00000000000000000000000000000000-00f067aa0ba902b7-01").is_err()
+        && Traceparent::parse(b"00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01").is_err()
+        && Traceparent::parse(b"ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").is_err()
         && Tracestate::parse(b"rojo=00f067aa0ba902b7,congo=t61rcWkgMzE").is_ok();
     let bag_ok = Baggage::parse(b"userId=alice,serverNode=DF%2028;prop=1").is_ok() && find_baggage(b"userId=alice,serverNode=DF%2028", b"userId").is_ok_and(|m: Option<BaggageMember<'_>>| m.is_some());
-    let st_ok = ServerTiming::parse(b"miss, db;dur=53.2, app;dur=47.2;desc=\"App\"").is_ok();
+    let st_ok = ServerTiming::parse(b"miss, db;dur=53.2, app;dur=47.2;desc=\"App\"").is_ok_and(|st| {
+        let metrics: Vec<_> = st.iter().filter_map(Result::ok).collect();
+        metrics.len() == 3 && metrics[0].name == b"miss" && metrics[1].name == b"db" && metrics[2].name == b"app" && metrics[2].desc == Some(b"App".as_slice())
+    });
     let csp_ref_ok = ContentSecurityPolicy::parse(b"default-src 'self'; script-src 'nonce-abc123' https://cdn.example").is_ok()
         && ReferrerPolicy::parse(b"strict-origin-when-cross-origin").is_ok()
+        && ReferrerPolicy::parse(b"invalid-policy").is_err()
         && CrossOriginOpenerPolicy::parse(b"same-origin").is_ok()
+        && CrossOriginOpenerPolicy::parse(b"invalid-coop").is_err()
         && XContentTypeOptions::parse(b"nosniff").is_ok()
+        && XContentTypeOptions::parse(b"sniff").is_err()
         && XFrameOptions::parse(b"DENY").is_ok()
+        && XFrameOptions::parse(b"ALLOWALL").is_err()
+        && ClearSiteData::parse(b"unquoted").is_err()
         && matches!(FetchMetadataDecision::Allow, FetchMetadataDecision::Allow);
     r.check_all(
         "w3c_observability_browser_sec",
         &[
-            ("w3c_trace_context_parse_and_zero_id_reject", tp_ok, "W3C traceparent/tracestate"),
+            ("w3c_trace_context_parse_and_zero_id_reject", tp_ok, "W3C traceparent value + zero-id/ff-ver reject"),
             ("w3c_baggage_parse_and_find", bag_ok, "W3C Baggage parse & lookup"),
-            ("w3c_server_timing_parse", st_ok, "W3C Server-Timing parse"),
-            ("w3c_csp_referrer_browser_sec", csp_ref_ok, "W3C CSP3 + Referrer-Policy + Browser-Sec"),
+            ("w3c_server_timing_parse", st_ok, "W3C Server-Timing metric value parse"),
+            ("w3c_csp_referrer_browser_sec", csp_ref_ok, "W3C CSP3 + Referrer-Policy + Browser-Sec negative checks"),
         ],
     );
 

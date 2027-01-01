@@ -1,0 +1,1 @@
+ExampleProxy; error=dns_timeout; next-hop="198.51.100.1", CDN; details="origin reset"

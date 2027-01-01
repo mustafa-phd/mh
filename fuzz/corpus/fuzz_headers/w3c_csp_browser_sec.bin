@@ -1,0 +1,1 @@
+default-src 'self'; script-src 'nonce-abc123' https://cdn.example; object-src 'none'

@@ -5646,3 +5646,50 @@ fn diff_wave124_f5_anti_smuggling_cl_te_matrix_obs_fold_and_chunk_ext() {
     let mut sdec = SecureChunkedDecoder::new(SecureBodyConfig::default());
     assert!(sdec.step(b"5\nhello\r\n0\r\n\r\n").is_err(), "live SecureChunkedDecoder must reject bare LF");
 }
+
+#[test]
+fn diff_wave124_f5_auth_http_sig_clear_site_data_fetch_meta_and_client_cert() {
+    use marbhttp_header_secure::browser_sec::{evaluate_fetch_metadata, ClearSiteData, FetchMetadataDecision, SecFetchDest, SecFetchMode, SecFetchSite};
+    use marbhttp_header_secure::client_cert::{encode_client_cert_chain, ClientCertChain};
+    use marbhttp_header_secure::http_sig::{parse_signature_input, MAX_COVERED_COMPONENTS};
+    use marbhttp_header_secure::SliceSink;
+    use rattle::header_secure_auth_sig_contracts as rt_auth;
+
+    // 1. W3C Clear-Site-Data quoted-string / quoted-comma / escape FSM vs live ClearSiteData.
+    assert_eq!(rt_auth::auth_clear_site_data_quoted_comma_escape_fsm_loop(b"\"cache\", \"cookies\""), Some((3, 18, 2)));
+    assert_eq!(rt_auth::auth_clear_site_data_quoted_comma_escape_fsm_loop(b"\"*\""), Some((32, 3, 1)));
+    assert_eq!(rt_auth::auth_clear_site_data_quoted_comma_escape_fsm_loop(b"cache"), None);
+    assert_eq!(rt_auth::auth_clear_site_data_quoted_comma_escape_fsm_loop(b"\"cache"), None);
+    let csd = ClearSiteData::parse(b"\"cache\", \"cookies\"").expect("live ClearSiteData parse");
+    let mut csd_buf = [0u8; 64];
+    let mut csd_sink = SliceSink::new(&mut csd_buf);
+    csd.encode(&mut csd_sink).expect("live ClearSiteData encode");
+    assert_eq!(csd_sink.as_slice().len(), 18);
+    assert!(ClearSiteData::parse(b"cache").is_err());
+    assert!(ClearSiteData::parse(b"\"cache").is_err());
+
+    // 2. RFC 9421 HTTP Message Signatures MAX_COVERED_COMPONENTS=64 & param flags FSM vs live http_sig.
+    assert_eq!(MAX_COVERED_COMPONENTS, 64);
+    assert_eq!(rt_auth::auth_http_sig_covered_components_max64_fsm_loop(&[0, 1, 2], &[0, 0, 5], &[16, 24, 0], 4096), Some((2, 64, 5)));
+    assert_eq!(rt_auth::auth_http_sig_covered_components_max64_fsm_loop(&[1], &[0x05], &[16], 4096), None, "mutually exclusive sf+bs rejected");
+    assert_eq!(rt_auth::auth_http_sig_covered_components_max64_fsm_loop(&[1; 65], &[0; 65], &[8; 65], 65536), None, ">64 covered components rejected");
+    let parsed_sig = parse_signature_input(b"sig1=(\"@method\" \"content-type\");alg=\"ed25519\"").next().expect("sig1 entry").expect("valid sig1");
+    assert_eq!(parsed_sig.components().count(), 2);
+
+    // 3. W3C Fetch Metadata CSRF isolation FSM vs live evaluate_fetch_metadata.
+    // Same-origin (s=1) -> allow (0); cross-site safe top-level nav (s=3,m=0,d=0,safe=1) -> allow nav (1); cross-site POST (s=3,m=1,d=2,safe=0) -> reject (2).
+    assert_eq!(rt_auth::auth_browser_sec_fetch_metadata_and_permissions_fsm_loop(&[1], &[1], &[2], &[0], 16, 32), Some((0, 1, 1)));
+    assert_eq!(rt_auth::auth_browser_sec_fetch_metadata_and_permissions_fsm_loop(&[3], &[0], &[0], &[1], 16, 32), Some((1, 1, 1)));
+    assert_eq!(rt_auth::auth_browser_sec_fetch_metadata_and_permissions_fsm_loop(&[3], &[1], &[2], &[0], 16, 32), Some((2, 1, 1)));
+    assert_eq!(evaluate_fetch_metadata(Some(SecFetchSite::SameOrigin), Some(SecFetchMode::Cors), Some(SecFetchDest::Empty), false), FetchMetadataDecision::Allow);
+    assert_eq!(evaluate_fetch_metadata(Some(SecFetchSite::CrossSite), Some(SecFetchMode::Navigate), Some(SecFetchDest::Document), true), FetchMetadataDecision::Allow);
+    assert!(matches!(evaluate_fetch_metadata(Some(SecFetchSite::CrossSite), Some(SecFetchMode::Cors), Some(SecFetchDest::Empty), false), FetchMetadataDecision::Reject));
+
+    // 4. RFC 9440 Client-Cert-Chain depth/DER cap + HSTS max-age FSM vs live ClientCertChain.
+    assert_eq!(rt_auth::auth_client_cert_and_hsts_preload_policy_fsm_loop(&[0, 0, 1, 2, 3], &[16, 12, 31_536_000, 0, 0], 4, 1024, 63_072_000), Some((2, 28, 31_536_000)));
+    assert_eq!(rt_auth::auth_client_cert_and_hsts_preload_policy_fsm_loop(&[0, 0], &[16, 16], 1, 1024, 63_072_000), None, "chain exceeding max_chain rejected");
+    let mut cc_buf = [0u8; 128];
+    let mut cc_sink = SliceSink::new(&mut cc_buf);
+    encode_client_cert_chain(&[b"\x30\x06\x02\x01\x01\x02\x01\x02".as_slice(), b"\x30\x03\x02\x01\x03".as_slice()], &mut cc_sink).expect("encode cert chain");
+    assert_eq!(ClientCertChain::parse(cc_sink.as_slice()).expect("parse cert chain").iter().count(), 2);
+}
