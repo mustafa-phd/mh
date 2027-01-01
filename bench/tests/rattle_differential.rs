@@ -5902,3 +5902,91 @@ fn diff_wave124_g6_web_sec_altsvc_pool_cors_and_redirect_chain() {
     assert!(rt_wsc::wsc_redirect_chain_method_rewrite_and_cred_strip_fsm_loop(&[303, 200], &[1, 0], &[2, 0], 5).is_some());
     assert_eq!(rt_wsc::wsc_redirect_chain_method_rewrite_and_cred_strip_fsm_loop(&[302, 302, 302], &[0, 0, 0], &[0, 0, 0], 2), None, "max_hops enforced");
 }
+
+#[test]
+fn diff_wave124_g6_auth_http_sig_clear_site_data_fetch_meta_client_cert_chain() {
+    use marbhttp_header_secure::auth::{parse_authorization, Credentials};
+    use marbhttp_header_secure::browser_sec::{evaluate_fetch_metadata, ClearSiteData, FetchMetadataDecision, SecFetchDest, SecFetchMode, SecFetchSite};
+    use marbhttp_header_secure::client_cert::{encode_client_cert_chain, ClientCertChain};
+    use marbhttp_header_secure::http_sig::{parse_signature, SignatureInput};
+    use marbhttp_header_secure::SliceSink;
+    use rattle::header_secure_auth_sig_contracts as rt_auth;
+
+    // 1. Auth (Basic / Bearer / Digest) multi-scheme FSM vs live parse_authorization.
+    let basic_hdr = b"Basic dXNlcjpwYXNz";
+    let bearer_hdr = b"Bearer tok_abc.123-xyz";
+    let digest_hdr = b"Digest username=\"alice\", realm=\"api\", nonce=\"abc\", uri=\"/v1\", response=\"deadbeef\"";
+    assert_eq!(rt_auth::auth_multi_scheme_challenge_fsm_loop(basic_hdr, 8), Some((1, 1, basic_hdr.len())));
+    assert_eq!(rt_auth::auth_multi_scheme_challenge_fsm_loop(bearer_hdr, 8), Some((2, 1, bearer_hdr.len())));
+    assert_eq!(rt_auth::auth_multi_scheme_challenge_fsm_loop(digest_hdr, 8), Some((3, 5, digest_hdr.len())));
+    assert_eq!(rt_auth::auth_bearer_and_basic_scheme_fsm_loop(bearer_hdr), Some((1, 15)));
+    assert_eq!(rt_auth::auth_bearer_and_basic_scheme_fsm_loop(basic_hdr), Some((2, 12)));
+    assert_eq!(rt_auth::auth_multi_scheme_challenge_fsm_loop(b"Unknown foo", 8), None);
+    assert_eq!(rt_auth::auth_multi_scheme_challenge_fsm_loop(b"Digest realm=\"unterminated", 8), None);
+    assert!(matches!(parse_authorization(basic_hdr), Ok(Credentials::Basic(b"dXNlcjpwYXNz"))));
+    assert!(matches!(parse_authorization(bearer_hdr), Ok(Credentials::Bearer(b"tok_abc.123-xyz"))));
+    assert!(matches!(parse_authorization(digest_hdr), Ok(Credentials::Digest(_))));
+    assert!(parse_authorization(b"Digest realm=\"unterminated").is_err());
+
+    // 2. HTTP-Sig (RFC 9421 Signature-Input & Signature byte-seq) vs live SignatureInput / parse_signature.
+    let sig_input = b"sig1=(\"@method\" \"@authority\" \"content-digest\");created=1618884473;keyid=\"k1\";alg=\"ed25519\"";
+    let sig_val = b"sig1=:AQIDBAUGBwg=:";
+    assert_eq!(rt_auth::auth_rfc9421_sig_input_dict_fsm_loop(sig_input, 64), Some((1, 3, sig_input.len())));
+    assert_eq!(rt_auth::auth_rfc9421_sig_input_dict_fsm_loop(sig_input, 2), None, "max_components cap enforced");
+    assert_eq!(rt_auth::auth_rfc9421_signature_byteseq_fsm_loop(sig_val, 8), Some((1, 12, sig_val.len())));
+    assert_eq!(rt_auth::auth_rfc9421_signature_byteseq_fsm_loop(b"sig1=:ABC:", 8), None, "unaligned base64 rejected");
+    let parsed_si = SignatureInput::parse(sig_input).expect("valid Signature-Input");
+    assert_eq!(parsed_si.iter().filter_map(Result::ok).count(), 1);
+    let parsed_sigs: Vec<_> = parse_signature(sig_val).collect::<Result<Vec<_>, _>>().expect("valid Signature");
+    assert_eq!(parsed_sigs.len(), 1);
+    assert_eq!(parsed_sigs[0].label, b"sig1");
+
+    // 3. W3C Clear-Site-Data quoted-comma / wildcard FSM vs live ClearSiteData::parse & encode.
+    let csd_multi = b"\"cache\", \"cookies\", \"storage\"";
+    let csd_wild = b"\"*\"";
+    let csd_qcomma = b"\"unknown,token\", \"cache\"";
+    assert_eq!(rt_auth::auth_clear_site_data_quoted_comma_escape_fsm_loop(csd_multi), Some((1 | 2 | 4, 29, 3)));
+    assert_eq!(rt_auth::auth_clear_site_data_quoted_comma_escape_fsm_loop(csd_wild), Some((32, 3, 1)));
+    assert_eq!(rt_auth::auth_clear_site_data_quoted_comma_escape_fsm_loop(csd_qcomma), Some((1, 7, 2)));
+    assert_eq!(rt_auth::auth_clear_site_data_quoted_comma_escape_fsm_loop(b"cache"), None, "unquoted directive rejected");
+    let live_csd = ClearSiteData::parse(csd_multi).expect("live ClearSiteData multi");
+    let mut csd_buf = [0u8; 64];
+    let mut csd_sink = SliceSink::new(&mut csd_buf);
+    let csd_n = live_csd.encode(&mut csd_sink).expect("encode ClearSiteData");
+    assert_eq!(csd_n, 29);
+    assert_eq!(ClearSiteData::parse(csd_wild).expect("live ClearSiteData wildcard"), ClearSiteData::ALL);
+    assert_eq!(ClearSiteData::parse(csd_qcomma).expect("live ClearSiteData quoted-comma"), ClearSiteData::CACHE);
+    assert!(ClearSiteData::parse(b"cache").is_err());
+
+    // 4. W3C Fetch-Metadata batch evaluation parity vs live evaluate_fetch_metadata.
+    let sites = [0u8, 1, 2, 2, 3]; // SameOrigin, SameSite, CrossSite, CrossSite, None
+    let modes = [0u8, 2, 1, 0, 4]; // Cors, NoCors, Navigate, Cors, Websocket
+    let dests = [3u8, 3, 0, 3, 3]; // Empty, Empty, Document, Empty, Empty
+    let safes = [0u8, 0, 1, 0, 0]; // unsafe, unsafe, safe(GET), unsafe(POST), unsafe
+    assert_eq!(rt_auth::sec_fetch_metadata_batch_eval_loop(&sites, &modes, &dests, &safes), Some((4, 1)));
+    let live_tuples = [
+        (SecFetchSite::SameOrigin, SecFetchMode::Cors, SecFetchDest::Empty, false),
+        (SecFetchSite::SameSite, SecFetchMode::NoCors, SecFetchDest::Empty, false),
+        (SecFetchSite::CrossSite, SecFetchMode::Navigate, SecFetchDest::Document, true),
+        (SecFetchSite::CrossSite, SecFetchMode::Cors, SecFetchDest::Empty, false),
+        (SecFetchSite::None, SecFetchMode::Websocket, SecFetchDest::Empty, false),
+    ];
+    let live_allowed = live_tuples.iter().filter(|&&(s, m, d, safe)| evaluate_fetch_metadata(Some(s), Some(m), Some(d), safe) == FetchMetadataDecision::Allow).count();
+    assert_eq!((live_allowed, live_tuples.len() - live_allowed), (4, 1));
+
+    // 5. RFC 9440 Client-Cert-Chain SFV list FSM vs live ClientCertChain::parse & encode_client_cert_chain.
+    let mut cert_buf = [0u8; 128];
+    let mut cert_sink = SliceSink::new(&mut cert_buf);
+    let der_chain: [&[u8]; 2] = [b"\x30\x82\x01\x0a\x01\x02", b"\x30\x82\x01\x0b\x03\x04"];
+    encode_client_cert_chain(&der_chain, &mut cert_sink).expect("encode Client-Cert-Chain");
+    let wire_chain = cert_sink.as_slice();
+    assert_eq!(rt_auth::auth_client_cert_chain_sfv_fsm_loop(wire_chain, 8), Some((2, 16)));
+    assert_eq!(rt_auth::auth_client_cert_chain_sfv_fsm_loop(wire_chain, 1), None, "max_certs cap enforced");
+    assert_eq!(rt_auth::auth_client_cert_chain_sfv_fsm_loop(b":bad!:", 8), None, "invalid base64 rejected");
+    let parsed_chain = ClientCertChain::parse(wire_chain).expect("live ClientCertChain parse");
+    let decoded_ders: Vec<Vec<u8>> = parsed_chain.iter().map(|c| c.expect("cert item").decode_der().expect("der")).collect();
+    assert_eq!(decoded_ders.len(), 2);
+    assert_eq!(decoded_ders[0].as_slice(), der_chain[0]);
+    assert_eq!(decoded_ders[1].as_slice(), der_chain[1]);
+    assert!(ClientCertChain::parse(b":bad!:").is_err());
+}
