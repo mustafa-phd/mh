@@ -305,7 +305,7 @@ pub fn encode_entries<S: ByteSink + ?Sized>(entries: &[AltSvcEntry<'_>], out: &m
 mod cache {
     use super::{AltSvc, AltSvcError};
     use crate::{
-        arena::{IntrusiveKey, IntrusiveLink, IntrusiveList, KeyValTable, INTMAP_EMPTY},
+        arena::{IndexedSlab, IntrusiveKey, IntrusiveLink, IntrusiveList, KeyValTable, INTMAP_EMPTY},
         cmp_ascii_lower, hash_bytes_wy, to_ascii_lower_box,
     };
     use alloc::{boxed::Box, vec::Vec};
@@ -545,20 +545,19 @@ mod cache {
         link: IntrusiveLink<u32>,
     }
     #[inline(always)]
-    fn broken_link<K>(nodes: &mut [Option<BrokenNode<K>>], slot: u32) -> Option<&mut IntrusiveLink<u32>> {
-        nodes.get_mut(slot as usize)?.as_mut().map(|n| &mut n.link)
+    fn broken_link<K>(nodes: &mut IndexedSlab<BrokenNode<K>>, slot: u32) -> Option<&mut IntrusiveLink<u32>> {
+        nodes.get_mut(slot).map(|n| &mut n.link)
     }
     #[derive(Clone, Debug)]
     struct BoundedBrokenMap<K> {
         index: KeyValTable<u32>,
-        nodes: Vec<Option<BrokenNode<K>>>,
-        free_slots: Vec<u32>,
+        nodes: IndexedSlab<BrokenNode<K>>,
         lru: IntrusiveList<u32>,
     }
     impl<K> BoundedBrokenMap<K> {
         #[inline]
         fn new() -> Self {
-            Self { index: KeyValTable::new(), nodes: Vec::new(), free_slots: Vec::new(), lru: IntrusiveList::EMPTY }
+            Self { index: KeyValTable::new(), nodes: IndexedSlab::new(), lru: IntrusiveList::EMPTY }
         }
         #[inline]
         fn is_empty(&self) -> bool {
@@ -570,7 +569,7 @@ mod cache {
                 return None;
             }
             let nodes = &self.nodes;
-            let bucket = self.index.find_by(h, |&slot| nodes.get(slot as usize).and_then(Option::as_ref).is_some_and(|n| eq(&n.key)))?;
+            let bucket = self.index.find_by(h, |&slot| nodes.get(slot).is_some_and(|n| eq(&n.key)))?;
             Some((bucket, self.index.vals[bucket]))
         }
         #[inline]
@@ -579,16 +578,15 @@ mod cache {
                 return false;
             }
             let h = hash_fn(self.index.seed());
-            self.find_bucket(h, eq).and_then(|(_, slot)| self.nodes.get(slot as usize)?.as_ref()).is_some_and(|n| now_secs < n.state.broken_until)
+            self.find_bucket(h, eq).and_then(|(_, slot)| self.nodes.get(slot)).is_some_and(|n| now_secs < n.state.broken_until)
         }
         fn remove_slot(&mut self, slot: u32, hash_key: impl FnOnce(&K, u64) -> u64) {
-            self.lru.unlink(slot, self.nodes.as_mut_slice(), broken_link);
-            if let Some(node) = self.nodes.get_mut(slot as usize).and_then(Option::take) {
+            self.lru.unlink(slot, &mut self.nodes, broken_link);
+            if let Some(node) = self.nodes.take(slot) {
                 let h = hash_key(&node.key, self.index.seed());
                 if let Some(bucket) = self.index.find_by(h, |&s| s == slot) {
                     self.index.delete_at_copy(bucket);
                 }
-                self.free_slots.push(slot);
             }
         }
         fn remove(&mut self, hash_fn: impl FnOnce(u64) -> u64, eq: impl FnMut(&K) -> bool) {
@@ -598,11 +596,8 @@ mod cache {
             let h = hash_fn(self.index.seed());
             if let Some((bucket, slot)) = self.find_bucket(h, eq) {
                 self.index.delete_at_copy(bucket);
-                self.lru.unlink(slot, self.nodes.as_mut_slice(), broken_link);
-                if let Some(cell) = self.nodes.get_mut(slot as usize) {
-                    *cell = None;
-                }
-                self.free_slots.push(slot);
+                self.lru.unlink(slot, &mut self.nodes, broken_link);
+                let _ = self.nodes.take(slot);
             }
         }
         fn bump(
@@ -611,13 +606,13 @@ mod cache {
             if self.index.len() > 0 {
                 let h = hash_ref(self.index.seed());
                 if let Some((_, slot)) = self.find_bucket(h, &mut eq)
-                    && let Some(node) = self.nodes.get_mut(slot as usize).and_then(Option::as_mut)
+                    && let Some(node) = self.nodes.get_mut(slot)
                 {
                     node.state.failures = node.state.failures.saturating_add(1);
                     node.state.broken_until = now_secs.saturating_add(AltSvcCache::backoff_secs(cfg, node.state.failures));
                     let until = node.state.broken_until;
-                    self.lru.unlink(slot, self.nodes.as_mut_slice(), broken_link);
-                    self.lru.push_back(slot, self.nodes.as_mut_slice(), broken_link);
+                    self.lru.unlink(slot, &mut self.nodes, broken_link);
+                    self.lru.push_back(slot, &mut self.nodes, broken_link);
                     return until;
                 }
             }
@@ -630,18 +625,8 @@ mod cache {
             {
                 self.remove_slot(victim, &hash_key);
             }
-            let node = BrokenNode { key: make_key(), state: BrokenState { failures: 1, broken_until: until }, link: IntrusiveLink::EMPTY };
-            let slot = if let Some(free) = self.free_slots.pop() {
-                if let Some(cell) = self.nodes.get_mut(free as usize) {
-                    *cell = Some(node);
-                }
-                free
-            } else {
-                let idx = self.nodes.len() as u32;
-                self.nodes.push(Some(node));
-                idx
-            };
-            self.lru.push_back(slot, self.nodes.as_mut_slice(), broken_link);
+            let slot = self.nodes.alloc(BrokenNode { key: make_key(), state: BrokenState { failures: 1, broken_until: until }, link: IntrusiveLink::EMPTY });
+            self.lru.push_back(slot, &mut self.nodes, broken_link);
             let seed = self.index.ensure_seed();
             let h = hash_ref(seed);
             let _ = self.index.insert_new_fill(h, slot, u32::MAX);
@@ -650,7 +635,7 @@ mod cache {
         fn retain_by(&mut self, hash_key: impl Fn(&K, u64) -> u64, mut keep: impl FnMut(&K, BrokenState) -> bool) {
             let mut cur = self.lru.head();
             while let Some(slot) = cur {
-                let (next, drop_it) = match self.nodes.get(slot as usize).and_then(Option::as_ref) {
+                let (next, drop_it) = match self.nodes.get(slot) {
                     Some(node) => (u32::from_link(node.link.next), !keep(&node.key, node.state)),
                     None => (None, false),
                 };
@@ -663,7 +648,6 @@ mod cache {
         fn clear(&mut self) {
             self.index.clear_fill(u32::MAX);
             self.nodes.clear();
-            self.free_slots.clear();
             self.lru = IntrusiveList::EMPTY;
         }
     }
@@ -674,8 +658,8 @@ mod cache {
         link: IntrusiveLink<u32>,
     }
     #[inline(always)]
-    fn node_link(nodes: &mut [Option<OriginNode>], slot: u32) -> Option<&mut IntrusiveLink<u32>> {
-        nodes.get_mut(slot as usize)?.as_mut().map(|n| &mut n.link)
+    fn node_link(nodes: &mut IndexedSlab<OriginNode>, slot: u32) -> Option<&mut IntrusiveLink<u32>> {
+        nodes.get_mut(slot).map(|n| &mut n.link)
     }
     /// Sans-IO RFC 7838 `Alt-Svc` cache with monotonic TTLs, `clear`/`persist` handling,
     /// O(1) intrusive FIFO/LRU origin eviction, and O(1) bounded broken-alternative / broken-H3
@@ -684,8 +668,7 @@ mod cache {
     pub struct AltSvcCache {
         config: AltSvcCacheConfig,
         origins: KeyValTable<u32>,
-        nodes: Vec<Option<OriginNode>>,
-        free_slots: Vec<u32>,
+        nodes: IndexedSlab<OriginNode>,
         lru: IntrusiveList<u32>,
         broken_alts: BoundedBrokenMap<BrokenKey>,
         broken_h3_origins: BoundedBrokenMap<OriginKey>,
@@ -695,7 +678,7 @@ mod cache {
         /// Creates a new [`AltSvcCache`] with the given [`AltSvcCacheConfig`].
         #[inline]
         pub fn new(config: AltSvcCacheConfig) -> Self {
-            Self { config, origins: KeyValTable::new(), nodes: Vec::new(), free_slots: Vec::new(), lru: IntrusiveList::EMPTY, broken_alts: BoundedBrokenMap::new(), broken_h3_origins: BoundedBrokenMap::new() }
+            Self { config, origins: KeyValTable::new(), nodes: IndexedSlab::new(), lru: IntrusiveList::EMPTY, broken_alts: BoundedBrokenMap::new(), broken_h3_origins: BoundedBrokenMap::new() }
         }
         /// Returns the active [`AltSvcCacheConfig`].
         #[inline(always)]
@@ -714,7 +697,7 @@ mod cache {
             }
             let h = hash_origin_ref(origin, self.origins.seed());
             let nodes = &self.nodes;
-            let bucket = self.origins.find_by(h, |&slot| nodes.get(slot as usize).and_then(Option::as_ref).is_some_and(|n| n.key.as_ref_key() == origin))?;
+            let bucket = self.origins.find_by(h, |&slot| nodes.get(slot).is_some_and(|n| n.key.as_ref_key() == origin))?;
             Some((bucket, self.origins.vals[bucket]))
         }
         #[inline]
@@ -742,10 +725,8 @@ mod cache {
             (alt.is_h3() && self.is_h3_broken_ref(origin, now_secs)) || self.is_broken_key_ref(origin, &alt.protocol_id, alt.effective_host(origin.host()), alt.port, now_secs)
         }
         fn remove_slot(&mut self, slot: u32) -> Option<OriginKey> {
-            self.lru.unlink(slot, self.nodes.as_mut_slice(), node_link);
-            let node = self.nodes.get_mut(slot as usize)?.take()?;
-            self.free_slots.push(slot);
-            Some(node.key)
+            self.lru.unlink(slot, &mut self.nodes, node_link);
+            Some(self.nodes.take(slot)?.key)
         }
         fn remove_origin_key_from_index(&mut self, origin: OriginKeyRef<'_>, slot: u32) {
             if self.origins.len() == 0 {
@@ -802,28 +783,18 @@ mod cache {
                 return;
             }
             if let Some((_, slot)) = self.find_origin_bucket(origin.as_ref_key()) {
-                if let Some(Some(node)) = self.nodes.get_mut(slot as usize) {
+                if let Some(node) = self.nodes.get_mut(slot) {
                     node.alternatives = entries;
                 }
-                self.lru.unlink(slot, self.nodes.as_mut_slice(), node_link);
-                self.lru.push_back(slot, self.nodes.as_mut_slice(), node_link);
+                self.lru.unlink(slot, &mut self.nodes, node_link);
+                self.lru.push_back(slot, &mut self.nodes, node_link);
                 return;
             }
             if self.origins.len() >= self.config.max_origins {
                 self.evict_one_origin();
             }
-            let node = OriginNode { key: origin.clone(), alternatives: entries, link: IntrusiveLink::EMPTY };
-            let slot = if let Some(free) = self.free_slots.pop() {
-                if let Some(cell) = self.nodes.get_mut(free as usize) {
-                    *cell = Some(node);
-                }
-                free
-            } else {
-                let idx = self.nodes.len() as u32;
-                self.nodes.push(Some(node));
-                idx
-            };
-            self.lru.push_back(slot, self.nodes.as_mut_slice(), node_link);
+            let slot = self.nodes.alloc(OriginNode { key: origin.clone(), alternatives: entries, link: IntrusiveLink::EMPTY });
+            self.lru.push_back(slot, &mut self.nodes, node_link);
             let seed = self.origins.ensure_seed();
             let h = hash_origin_ref(origin.as_ref_key(), seed);
             let _ = self.origins.insert_new_fill(h, slot, u32::MAX);
@@ -837,7 +808,7 @@ mod cache {
             let Some((_, slot)) = self.find_origin_bucket(origin) else {
                 return Vec::new();
             };
-            let Some(node) = self.nodes.get(slot as usize).and_then(Option::as_ref) else {
+            let Some(node) = self.nodes.get(slot) else {
                 return Vec::new();
             };
             node.alternatives.iter().filter(|alt| !alt.is_expired(now_secs) && !self.is_alt_broken_at_ref(origin, alt, now_secs)).collect()
@@ -852,7 +823,7 @@ mod cache {
         /// Zero-allocation-key variant of [`Self::best_alternative`] accepting a borrowed [`OriginKeyRef`].
         pub fn best_alternative_ref(&self, origin: OriginKeyRef<'_>, preferred_protocols: &[&[u8]], now_secs: u64) -> Option<&CachedAltSvc> {
             let (_, slot) = self.find_origin_bucket(origin)?;
-            let node = self.nodes.get(slot as usize)?.as_ref()?;
+            let node = self.nodes.get(slot)?;
             if preferred_protocols.is_empty() {
                 return node.alternatives.iter().find(|alt| !alt.is_expired(now_secs) && !self.is_alt_broken_at_ref(origin, alt, now_secs));
             }
@@ -909,37 +880,14 @@ mod cache {
         pub fn is_h3_broken(&self, origin: &OriginKey, now_secs: u64) -> bool {
             self.is_h3_broken_ref(origin.as_ref_key(), now_secs)
         }
-        /// Handles a client network change per RFC 7838 §3.1: removes all cached alternatives where
-        /// `persist == false`, retaining only `persist=1` entries, and clears transient broken cooldowns.
-        pub fn on_network_change(&mut self) {
-            let mut cur = self.lru.head();
-            while let Some(slot) = cur {
-                let (next, empty) = match self.nodes.get_mut(slot as usize).and_then(Option::as_mut) {
-                    Some(node) => {
-                        node.alternatives.retain(|alt| alt.persist);
-                        (u32::from_link(node.link.next), node.alternatives.is_empty())
-                    }
-                    None => (None, false),
-                };
-                if empty && let Some(key) = self.remove_slot(slot) {
-                    self.remove_origin_key_from_index(key.as_ref_key(), slot);
-                }
-                cur = next;
-            }
-            self.broken_alts.clear();
-            self.broken_h3_origins.clear();
-        }
-        /// Prunes all expired cached alternatives and expired broken-cooldown entries at `now_secs`.
-        ///
-        /// Returns the number of expired alternative entries removed.
-        pub fn prune_expired(&mut self, now_secs: u64) -> usize {
+        fn retain_origin_alternatives(&mut self, mut keep: impl FnMut(&CachedAltSvc) -> bool) -> usize {
             let mut removed = 0usize;
             let mut cur = self.lru.head();
             while let Some(slot) = cur {
-                let (next, empty) = match self.nodes.get_mut(slot as usize).and_then(Option::as_mut) {
+                let (next, empty) = match self.nodes.get_mut(slot) {
                     Some(node) => {
                         let before = node.alternatives.len();
-                        node.alternatives.retain(|alt| !alt.is_expired(now_secs));
+                        node.alternatives.retain(&mut keep);
                         removed += before - node.alternatives.len();
                         (u32::from_link(node.link.next), node.alternatives.is_empty())
                     }
@@ -950,6 +898,20 @@ mod cache {
                 }
                 cur = next;
             }
+            removed
+        }
+        /// Handles a client network change per RFC 7838 §3.1: removes all cached alternatives where
+        /// `persist == false`, retaining only `persist=1` entries, and clears transient broken cooldowns.
+        pub fn on_network_change(&mut self) {
+            let _ = self.retain_origin_alternatives(|alt| alt.persist);
+            self.broken_alts.clear();
+            self.broken_h3_origins.clear();
+        }
+        /// Prunes all expired cached alternatives and expired broken-cooldown entries at `now_secs`.
+        ///
+        /// Returns the number of expired alternative entries removed.
+        pub fn prune_expired(&mut self, now_secs: u64) -> usize {
+            let removed = self.retain_origin_alternatives(|alt| !alt.is_expired(now_secs));
             self.broken_alts.retain_by(|k, seed| hash_broken_ref(k.as_ref_key(), seed), |_, st| now_secs < st.broken_until);
             self.broken_h3_origins.retain_by(|k, seed| hash_origin_ref(k.as_ref_key(), seed), |_, st| now_secs < st.broken_until);
             removed
@@ -964,7 +926,6 @@ mod cache {
         pub fn clear(&mut self) {
             self.origins.clear_fill(u32::MAX);
             self.nodes.clear();
-            self.free_slots.clear();
             self.lru = IntrusiveList::EMPTY;
             self.broken_alts.clear();
             self.broken_h3_origins.clear();

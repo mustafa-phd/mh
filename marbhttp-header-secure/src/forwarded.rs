@@ -279,13 +279,10 @@ pub fn parse_ipv6_addr(s: &[u8]) -> Option<core::net::Ipv6Addr> {
         let seg_start = i;
         let (mut val, mut digits) = (0u16, 0usize);
         while i < len {
-            let b = s[i];
-            let d = match b {
-                b'0'..=b'9' => b - b'0',
-                b'a'..=b'f' => b - b'a' + 10,
-                b'A'..=b'F' => b - b'A' + 10,
-                _ => break,
-            };
+            let d = crate::HEX_LUT_STATIC[s[i] as usize];
+            if d == 0xFF {
+                break;
+            }
             digits += 1;
             if digits > 4 {
                 return None;

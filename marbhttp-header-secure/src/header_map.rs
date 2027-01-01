@@ -17,6 +17,12 @@ use crate::{
 use alloc::{boxed::Box, vec::Vec};
 
 const ORDER_NONE: u32 = u32::MAX;
+const SEC_MASK_KNOWN_BITS: u8 = 0x7f;
+const SEC_MASK_CUSTOM_HOP: u8 = 1u8 << 7;
+#[inline(always)]
+fn is_custom_hop_by_hop_name(name: &[u8]) -> bool {
+    (name.len() == 10 && eq_ascii_ci_fast(name, b"keep-alive")) || (name.len() == 16 && eq_ascii_ci_fast(name, b"proxy-connection"))
+}
 const SLOT_NONE: u32 = 0x007F_FFFF;
 const SENSITIVE_BIT: u32 = 1 << 23;
 const HEAD_BIT: u32 = 1 << 31;
@@ -227,34 +233,48 @@ impl core::fmt::Debug for HeaderMap {
         dm.finish()
     }
 }
+#[derive(Clone, Debug)]
+enum OrderIterInner<'a> {
+    Contiguous { buf: &'a [u8], slots: core::slice::Iter<'a, Slot> },
+    Linked { map: &'a HeaderMap, cur: u32, rem: usize },
+}
+impl<'a> OrderIterInner<'a> {
+    #[inline(always)]
+    fn new(map: &'a HeaderMap) -> Self {
+        if map.contiguous && map.entries.len() == map.len {
+            Self::Contiguous { buf: &map.buf, slots: map.entries.iter() }
+        } else {
+            Self::Linked { map, cur: map.order.head().unwrap_or(ORDER_NONE), rem: map.len }
+        }
+    }
+    #[inline(always)]
+    fn len(&self) -> usize {
+        match self {
+            Self::Contiguous { slots, .. } => slots.len(),
+            Self::Linked { rem, .. } => *rem,
+        }
+    }
+}
 #[doc = "Insertion-order iterator yielding `(name, value)` byte slices from a [`HeaderMap`]."]
 #[derive(Clone, Debug)]
 pub struct HeaderMapIter<'a> {
-    map: &'a HeaderMap,
-    cur: u32,
-    rem: usize,
+    inner: OrderIterInner<'a>,
 }
 #[doc = "Insertion-order iterator yielding `(name, value, sensitive)` tuples from a [`HeaderMap`]."]
 #[derive(Clone, Debug)]
 pub struct HeaderMapFlagsIter<'a> {
-    map: &'a HeaderMap,
-    cur: u32,
-    rem: usize,
+    inner: OrderIterInner<'a>,
 }
 #[doc = "Insertion-order iterator yielding `(name, value, IndexingMode)` tuples from a [`HeaderMap`]."]
 #[derive(Clone, Debug)]
 pub struct HeaderMapIndexingIter<'a> {
-    map: &'a HeaderMap,
-    cur: u32,
-    rem: usize,
+    inner: OrderIterInner<'a>,
 }
 #[doc = "Insertion-order outbound iterator yielding `(name, value, Option<KnownHeader>, sensitive)` tuples where known header names are canonical lowercase."]
 #[doc(hidden)]
 #[derive(Clone, Debug)]
 pub struct HeaderMapOutboundIter<'a> {
-    map: &'a HeaderMap,
-    cur: u32,
-    rem: usize,
+    inner: OrderIterInner<'a>,
 }
 #[doc = "Draining insertion-order iterator yielding owned `(name, value)` byte vectors from a [`HeaderMap`] and clearing the map on drop while retaining allocated capacity."]
 #[derive(Debug)]
@@ -273,9 +293,7 @@ pub struct HeaderMapIntoIter {
 #[doc = "Insertion-order iterator yielding all value byte slices from a [`HeaderMap`]."]
 #[derive(Clone, Debug)]
 pub struct HeaderMapAllValues<'a> {
-    map: &'a HeaderMap,
-    cur: u32,
-    rem: usize,
+    inner: OrderIterInner<'a>,
 }
 #[doc = "Insertion-order iterator yielding all value byte slices for a header key in a [`HeaderMap`]."]
 #[derive(Clone, Debug)]
@@ -501,6 +519,9 @@ impl HeaderMap {
                 let n = e.name.as_slice(&self.buf);
                 has_us |= n.contains(&b'_');
                 has_up |= has_ascii_upper(n);
+                if is_custom_hop_by_hop_name(n) {
+                    sec_mask |= SEC_MASK_CUSTOM_HOP;
+                }
                 let (slot, ex) = insert_custom_key(&mut self.custom, n, &self.entries, &self.buf);
                 (EntryLoc::Custom(slot), ex)
             };
@@ -640,6 +661,9 @@ impl HeaderMap {
                     let (l, ex) = map.register_known(ki, &mut sec_mask);
                     (l, ex, ki as u8)
                 } else {
+                    if is_custom_hop_by_hop_name(n) {
+                        sec_mask |= SEC_MASK_CUSTOM_HOP;
+                    }
                     let (slot, ex) = insert_custom_key(&mut map.custom, n, &map.entries, &map.buf);
                     (EntryLoc::Custom(slot), ex, KNOWN_NONE)
                 };
@@ -851,7 +875,15 @@ impl HeaderMap {
     }
     #[inline(always)]
     pub(crate) const fn sec_mask(&self) -> u8 {
-        self.sec_mask
+        self.sec_mask & SEC_MASK_KNOWN_BITS
+    }
+    #[inline(always)]
+    pub(crate) const fn may_have_custom_hop(&self) -> bool {
+        (self.sec_mask & SEC_MASK_CUSTOM_HOP) != 0
+    }
+    #[inline(always)]
+    pub(crate) fn clear_custom_hop_flag(&mut self) {
+        self.sec_mask &= !SEC_MASK_CUSTOM_HOP;
     }
     #[inline(always)]
     pub(crate) const fn known_mask(&self) -> [u64; 2] {
@@ -897,7 +929,7 @@ impl HeaderMap {
     #[doc(hidden)]
     #[inline]
     pub fn _iter_outbound(&self) -> HeaderMapOutboundIter<'_> {
-        HeaderMapOutboundIter { map: self, cur: self.order.head().unwrap_or(ORDER_NONE), rem: self.len }
+        HeaderMapOutboundIter { inner: OrderIterInner::new(self) }
     }
     #[inline(always)]
     pub(crate) fn for_each_known_entry<'a>(&'a self, kh: KnownHeader, mut f: impl FnMut(&'a [u8], &'a [u8]) -> bool) -> bool {
@@ -993,17 +1025,17 @@ impl HeaderMap {
     #[doc = "Returns an iterator over all `(name, value)` pairs in insertion order, preserving original name casing."]
     #[inline]
     pub fn iter(&self) -> HeaderMapIter<'_> {
-        HeaderMapIter { map: self, cur: self.order.head().unwrap_or(ORDER_NONE), rem: self.len }
+        HeaderMapIter { inner: OrderIterInner::new(self) }
     }
     #[doc = "Returns an iterator over all `(name, value, sensitive)` tuples in insertion order."]
     #[inline]
     pub fn iter_with_flags(&self) -> HeaderMapFlagsIter<'_> {
-        HeaderMapFlagsIter { map: self, cur: self.order.head().unwrap_or(ORDER_NONE), rem: self.len }
+        HeaderMapFlagsIter { inner: OrderIterInner::new(self) }
     }
     #[doc = "Returns an iterator over all `(name, value, IndexingMode)` tuples in insertion order, mapping sensitive entries to [`crate::IndexingMode::NeverIndexed`]."]
     #[inline]
     pub fn iter_with_indexing_modes(&self) -> HeaderMapIndexingIter<'_> {
-        HeaderMapIndexingIter { map: self, cur: self.order.head().unwrap_or(ORDER_NONE), rem: self.len }
+        HeaderMapIndexingIter { inner: OrderIterInner::new(self) }
     }
     #[inline]
     fn chain_is_sensitive(&self, mut cur: u32) -> bool {
@@ -1150,7 +1182,7 @@ impl HeaderMap {
                 }
                 cur = e.order.next;
             }
-            (self.known_mask, self.sec_mask) = (new_mask, new_sec);
+            (self.known_mask, self.sec_mask) = (new_mask, new_sec | (self.sec_mask & SEC_MASK_CUSTOM_HOP));
         }
         let mut i = 0;
         while i < self.custom.keys.len() && self.custom.len() > 0 {
@@ -1163,6 +1195,9 @@ impl HeaderMap {
             } else {
                 i += 1;
             }
+        }
+        if self.custom.len() == 0 {
+            self.sec_mask &= !SEC_MASK_CUSTOM_HOP;
         }
     }
     #[doc = "Retains only entries for which `f(name, value)` returns `true`, preserving insertion order."]
@@ -1227,7 +1262,7 @@ impl HeaderMap {
     #[doc = "Returns an iterator over all header values in insertion order."]
     #[inline]
     pub fn values(&self) -> HeaderMapAllValues<'_> {
-        HeaderMapAllValues { map: self, cur: self.order.head().unwrap_or(ORDER_NONE), rem: self.len }
+        HeaderMapAllValues { inner: OrderIterInner::new(self) }
     }
     #[doc = "Gets the given key's corresponding entry in the map for in-place manipulation."]
     #[inline]
@@ -1325,6 +1360,9 @@ impl HeaderMap {
             let (l, ex) = self.register_known_self(ki);
             (l, ex, ki as u8)
         } else {
+            if is_custom_hop_by_hop_name(name) {
+                self.sec_mask |= SEC_MASK_CUSTOM_HOP;
+            }
             let (slot, ex) = insert_custom_key(&mut self.custom, name, &self.entries, &self.buf);
             (EntryLoc::Custom(slot), ex, KNOWN_NONE)
         };
@@ -1400,6 +1438,9 @@ impl HeaderMap {
             } else {
                 has_us |= n.contains(&b'_');
                 has_up |= has_ascii_upper(n);
+                if is_custom_hop_by_hop_name(n) {
+                    sec_mask |= SEC_MASK_CUSTOM_HOP;
+                }
                 let (slot, ex) = insert_custom_key(&mut self.custom, n, &new_entries, &new_buf);
                 if track_custom_head == Some(cur) {
                     tracked = Some(slot);
@@ -1442,6 +1483,15 @@ impl HeaderMap {
         Ok(())
     }
     #[inline]
+    pub(crate) fn insert_custom_lower_prevalidated_no_compact(&mut self, name: &[u8], value: &[u8], replace: bool) -> Result<bool, SecureError> {
+        if !self.fits_bytes(name.len(), value.len()) {
+            self.compact();
+            ensure!(self.fits_bytes(name.len(), value.len()), SecureError::TooLarge);
+        }
+        ensure!(self.has_slot_capacity(), SecureError::TooLarge);
+        Ok(self.push_validated(None, name, value, replace, false).0)
+    }
+    #[inline]
     pub(crate) fn insert_known_staged_no_compact(&mut self, key: KnownHeader, value_span: Span, replace: bool) -> Result<(), SecureError> {
         let name = key.as_bytes();
         ensure!(self.fits_bytes(name.len(), 0) && self.has_slot_capacity(), SecureError::TooLarge);
@@ -1471,6 +1521,9 @@ impl HeaderMap {
         ensure!(self.has_slot_capacity(), SecureError::TooLarge);
         self.may_have_underscore |= has_us;
         self.may_have_custom_uppercase |= has_up;
+        if is_custom && is_custom_hop_by_hop_name(raw_name) {
+            self.sec_mask |= SEC_MASK_CUSTOM_HOP;
+        }
         Ok(compacted)
     }
     #[inline]
@@ -1608,6 +1661,9 @@ impl HeaderMap {
             EntryLoc::Custom(slot) => {
                 let head = self.custom.vals[slot].0;
                 self.custom.delete_at_copy(slot);
+                if self.custom.len() == 0 {
+                    self.sec_mask &= !SEC_MASK_CUSTOM_HOP;
+                }
                 head
             }
         };
@@ -1918,6 +1974,66 @@ impl<'a, K: HeaderKey> VacantEntry<'a, K> {
         Ok(())
     }
 }
+macro_rules! impl_borrowed_order_iter {
+    ($ty:ident <$lt:lifetime>, $item:ty, |$e:ident, $buf:ident| $proj:expr) => {
+        impl<$lt> Iterator for $ty<$lt> {
+            type Item = $item;
+            #[inline]
+            fn next(&mut self) -> Option<Self::Item> {
+                match &mut self.inner {
+                    OrderIterInner::Contiguous { buf, slots } => {
+                        let ($e, $buf) = (*slots.next()?, *buf);
+                        Some($proj)
+                    }
+                    OrderIterInner::Linked { map, cur, rem } => {
+                        if *cur == ORDER_NONE {
+                            return None;
+                        }
+                        let ($e, $buf) = (map.entries[*cur as usize], &map.buf);
+                        (*cur, *rem) = ($e.order.next, *rem - 1);
+                        Some($proj)
+                    }
+                }
+            }
+            #[inline]
+            fn fold<B, F>(self, mut accum: B, mut f: F) -> B
+            where
+                F: FnMut(B, Self::Item) -> B,
+            {
+                match self.inner {
+                    OrderIterInner::Contiguous { buf, slots } => {
+                        let $buf = buf;
+                        for &$e in slots {
+                            accum = f(accum, $proj);
+                        }
+                        accum
+                    }
+                    OrderIterInner::Linked { map, mut cur, .. } => {
+                        let ($buf, entries) = (&map.buf, &map.entries);
+                        while cur != ORDER_NONE {
+                            let $e = entries[cur as usize];
+                            cur = $e.order.next;
+                            accum = f(accum, $proj);
+                        }
+                        accum
+                    }
+                }
+            }
+            #[inline(always)]
+            fn size_hint(&self) -> (usize, Option<usize>) {
+                let n = self.inner.len();
+                (n, Some(n))
+            }
+        }
+        impl<$lt> ExactSizeIterator for $ty<$lt> {
+            #[inline(always)]
+            fn len(&self) -> usize {
+                self.inner.len()
+            }
+        }
+        impl<$lt> core::iter::FusedIterator for $ty<$lt> {}
+    };
+}
 macro_rules! impl_order_iter {
     ($ty:ident $(<$lt:lifetime>)?, $item:ty, |$e:ident, $buf:ident| $proj:expr) => {
         impl $(<$lt>)? Iterator for $ty $(<$lt>)? {
@@ -1988,14 +2104,14 @@ impl<K: HeaderKey, V: AsRef<[u8]>> core::iter::FromIterator<(K, V)> for HeaderMa
         map
     }
 }
-impl_order_iter!(HeaderMapIter<'a>, (&'a [u8], &'a [u8]), |e, buf| (e.name.as_slice(buf), e.value.as_slice(buf)));
-impl_order_iter!(HeaderMapFlagsIter<'a>, (&'a [u8], &'a [u8], bool), |e, buf| (e.name.as_slice(buf), e.value.as_slice(buf), e.is_sensitive()));
-impl_order_iter!(HeaderMapIndexingIter<'a>, (&'a [u8], &'a [u8], crate::codec::IndexingMode), |e, buf| (
+impl_borrowed_order_iter!(HeaderMapIter<'a>, (&'a [u8], &'a [u8]), |e, buf| (e.name.as_slice(buf), e.value.as_slice(buf)));
+impl_borrowed_order_iter!(HeaderMapFlagsIter<'a>, (&'a [u8], &'a [u8], bool), |e, buf| (e.name.as_slice(buf), e.value.as_slice(buf), e.is_sensitive()));
+impl_borrowed_order_iter!(HeaderMapIndexingIter<'a>, (&'a [u8], &'a [u8], crate::codec::IndexingMode), |e, buf| (
     e.name.as_slice(buf),
     e.value.as_slice(buf),
     if e.is_sensitive() { crate::codec::IndexingMode::NeverIndexed } else { crate::codec::IndexingMode::Indexed }
 ));
-impl_order_iter!(HeaderMapOutboundIter<'a>, (&'a [u8], &'a [u8], Option<KnownHeader>, bool), |e, buf| {
+impl_borrowed_order_iter!(HeaderMapOutboundIter<'a>, (&'a [u8], &'a [u8], Option<KnownHeader>, bool), |e, buf| {
     let kid = e.known_id() as usize;
     let (name, known) = if kid < KnownHeader::COUNT {
         let kh = KnownHeader::ALL[kid];
@@ -2005,7 +2121,7 @@ impl_order_iter!(HeaderMapOutboundIter<'a>, (&'a [u8], &'a [u8], Option<KnownHea
     };
     (name, e.value.as_slice(buf), known, e.is_sensitive())
 });
-impl_order_iter!(HeaderMapAllValues<'a>, &'a [u8], |e, buf| e.value.as_slice(buf));
+impl_borrowed_order_iter!(HeaderMapAllValues<'a>, &'a [u8], |e, buf| e.value.as_slice(buf));
 impl_order_iter!(HeaderMapDrain<'a>, (Vec<u8>, Vec<u8>), |e, buf| (e.name.as_slice(buf).to_vec(), e.value.as_slice(buf).to_vec()));
 impl Drop for HeaderMapDrain<'_> {
     #[inline]

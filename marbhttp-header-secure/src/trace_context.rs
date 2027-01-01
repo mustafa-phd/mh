@@ -17,12 +17,7 @@
 //! assert_eq!(ts.get(b"rojo"), Some(b"00f067aa0ba902b7".as_slice()));
 //! ```
 
-use crate::{
-    _swar::HEX_LOWER,
-    doc_err_enum, ensure, lower_hex_byte, read_le_u64,
-    sink::{write_atomic, write_atomic_slice, write_separated},
-    swar_out8, trim_ows, ByteSink, CombinableTypedHeader,
-};
+use crate::{_swar::HEX_LOWER, doc_err_enum, ensure, lower_hex_byte, read_le_u64, sink::write_atomic_slice, swar_out8, trim_ows, ByteSink, CombinableTypedHeader};
 /// Maximum number of list members permitted in a W3C `tracestate` header (32).
 pub const MAX_TRACESTATE_MEMBERS: usize = 32;
 doc_err_enum! {
@@ -327,18 +322,47 @@ impl<'a> Tracestate<'a> {
     pub fn get(&self, key: &[u8]) -> Option<&'a [u8]> {
         self.as_slice().iter().find(|&&(k, _)| k == key).map(|&(_, v)| v)
     }
-    #[cold]
+    #[inline]
+    fn write_into_slice(slice: &[(&[u8], &[u8])], dst: &mut [u8]) {
+        let mut p = 0usize;
+        for (i, &(k, v)) in slice.iter().enumerate() {
+            if i > 0 {
+                dst[p] = b',';
+                p += 1;
+            }
+            dst[p..p + k.len()].copy_from_slice(k);
+            p += k.len();
+            dst[p] = b'=';
+            p += 1;
+            dst[p..p + v.len()].copy_from_slice(v);
+            p += v.len();
+        }
+    }
     #[inline(never)]
     fn encode_dyn(&self, total: usize, out: &mut dyn ByteSink) -> Result<usize, TraceContextError> {
-        if out.is_unbounded() {
-            out.reserve(total);
+        let slice = self.as_slice();
+        if !out.claim_is_zero_fill()
+            && let Some(dst) = out.try_claim_slice(total)
+        {
+            Self::write_into_slice(slice, dst);
+            return Ok(total);
         }
-        write_atomic(out, |s| {
-            write_separated(s, self.as_slice().iter().copied(), b",", |(k, v), dst| {
-                dst.try_extend_from_slice(k)?;
-                dst.try_push(b'=')?;
-                Ok::<(), TraceContextError>(dst.try_extend_from_slice(v)?)
-            })
+        if total <= 512 {
+            let mut stage = [0u8; 512];
+            Self::write_into_slice(slice, &mut stage[..total]);
+            out.try_extend_from_slice(&stage[..total])?;
+            return Ok(total);
+        }
+        crate::sink::stage_atomic::<512, TraceContextError>(out, total, |st| {
+            for (i, &(k, v)) in slice.iter().enumerate() {
+                if i > 0 {
+                    st.try_push(b',')?;
+                }
+                st.try_extend_from_slice(k)?;
+                st.try_push(b'=')?;
+                st.try_extend_from_slice(v)?;
+            }
+            Ok(())
         })
     }
     /// Transactionally encodes this `tracestate` list into `out`.

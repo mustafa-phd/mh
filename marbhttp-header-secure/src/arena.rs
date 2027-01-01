@@ -1725,6 +1725,34 @@ impl<K: IntrusiveKey> IntrusiveList<K> {
         *node_link = IntrusiveLink::EMPTY;
         self.unlink_links(link, store, link_of)
     }
+    #[doc = "Inserts `key` immediately after `after` (or at the head when `after` is `None`), updating neighbors and `key` via `link_of`."]
+    #[inline]
+    pub(crate) fn insert_after<S: ?Sized>(&mut self, after: Option<K>, key: K, store: &mut S, mut link_of: impl FnMut(&mut S, K) -> Option<&mut IntrusiveLink<K>>) {
+        let Some(prev_key) = after else {
+            self.push_front(key, store, link_of);
+            return;
+        };
+        if self.tail == prev_key.to_link() {
+            self.push_back(key, store, link_of);
+            return;
+        }
+        let (prev_link, k) = (prev_key.to_link(), key.to_link());
+        let next_link = link_of(store, prev_key).map_or(K::NONE, |pl| {
+            let nl = pl.next;
+            pl.next = k;
+            nl
+        });
+        if let Some(n) = K::from_link(next_link) {
+            if let Some(nl) = link_of(store, n) {
+                nl.prev = k;
+            }
+        } else {
+            self.tail = k;
+        }
+        if let Some(kl) = link_of(store, key) {
+            *kl = IntrusiveLink { prev: prev_link, next: next_link };
+        }
+    }
     #[doc = "Splices all nodes of `other` onto the tail of `self` in O(1)."]
     #[inline(always)]
     pub fn append_list<S: ?Sized>(&mut self, other: Self, store: &mut S, mut link_of: impl FnMut(&mut S, K) -> Option<&mut IntrusiveLink<K>>) {
@@ -1735,6 +1763,50 @@ impl<K: IntrusiveKey> IntrusiveList<K> {
         } else {
             *self = other;
         }
+    }
+}
+/// Reusable `u32`-indexed free-list slab backed by `Vec<Option<T>>` + `Vec<u32>`.
+#[derive(Clone, Debug)]
+pub(crate) struct IndexedSlab<T> {
+    slots: Vec<Option<T>>,
+    free: Vec<u32>,
+}
+impl<T> IndexedSlab<T> {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self { slots: Vec::new(), free: Vec::new() }
+    }
+    #[inline(always)]
+    pub(crate) fn get(&self, idx: u32) -> Option<&T> {
+        self.slots.get(idx as usize)?.as_ref()
+    }
+    #[inline(always)]
+    pub(crate) fn get_mut(&mut self, idx: u32) -> Option<&mut T> {
+        self.slots.get_mut(idx as usize)?.as_mut()
+    }
+    #[inline(always)]
+    pub(crate) fn alloc(&mut self, value: T) -> u32 {
+        if let Some(idx) = self.free.pop() {
+            if let Some(cell) = self.slots.get_mut(idx as usize) {
+                *cell = Some(value);
+            }
+            idx
+        } else {
+            let idx = self.slots.len() as u32;
+            self.slots.push(Some(value));
+            idx
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn take(&mut self, idx: u32) -> Option<T> {
+        let val = self.slots.get_mut(idx as usize)?.take()?;
+        self.free.push(idx);
+        Some(val)
+    }
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.slots.clear();
+        self.free.clear();
     }
 }
 /// 8-bucket (`0..=7`) O(1) RFC 9218 intrusive urgency queue with a non-empty bitmask.

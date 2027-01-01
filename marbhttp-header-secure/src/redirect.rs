@@ -237,11 +237,55 @@ pub fn is_redirect_body_header(name: &[u8]) -> bool {
         None => eq_ascii_ci_fast(name, b"content-digest") || eq_ascii_ci_fast(name, b"repr-digest") || eq_ascii_ci_fast(name, b"unencoded-digest") || eq_ascii_ci_fast(name, b"content-md5"),
     }
 }
+#[cfg(feature = "alloc")]
+const fn known_pair_mask(list: &[KnownHeader]) -> [u64; 2] {
+    let mut m = [0u64; 2];
+    let mut i = 0;
+    while i < list.len() {
+        let idx = list[i].index();
+        m[idx >> 6] |= 1u64 << (idx & 63);
+        i += 1;
+    }
+    m
+}
+#[cfg(feature = "alloc")]
+const REDIRECT_BODY_KNOWN: [KnownHeader; 6] =
+    [KnownHeader::ContentLength, KnownHeader::ContentType, KnownHeader::ContentEncoding, KnownHeader::ContentLanguage, KnownHeader::ContentLocation, KnownHeader::TransferEncoding];
+#[cfg(feature = "alloc")]
+const REDIRECT_BODY_MASK: [u64; 2] = known_pair_mask(&REDIRECT_BODY_KNOWN);
+#[cfg(feature = "alloc")]
+const REDIRECT_CRED_KNOWN: [KnownHeader; 3] = [KnownHeader::Authorization, KnownHeader::ProxyAuthorization, KnownHeader::Cookie];
+#[cfg(feature = "alloc")]
+const REDIRECT_CRED_MASK: [u64; 2] = known_pair_mask(&REDIRECT_CRED_KNOWN);
 /// Strips request body and representation headers from `headers` in place when a redirect drops the request body.
 #[cfg(feature = "alloc")]
 #[inline]
 pub fn strip_redirect_body_headers(headers: &mut HeaderMap) {
-    headers.retain(|name, _| !is_redirect_body_header(name));
+    let km = headers.known_mask();
+    let hit = [km[0] & REDIRECT_BODY_MASK[0], km[1] & REDIRECT_BODY_MASK[1]];
+    if (hit[0] | hit[1]) == 0 && !headers.has_custom() {
+        return;
+    }
+    let mut removed = false;
+    if (hit[0] | hit[1]) != 0 {
+        for kh in REDIRECT_BODY_KNOWN {
+            let idx = kh.index();
+            if (hit[idx >> 6] & (1u64 << (idx & 63))) != 0 {
+                removed |= headers.remove_known_no_compact(kh);
+            }
+        }
+    }
+    if headers.has_custom() {
+        for name in [b"content-digest".as_slice(), b"repr-digest", b"unencoded-digest", b"content-md5"] {
+            removed |= headers.remove_custom_no_compact(name);
+            if !headers.has_custom() {
+                break;
+            }
+        }
+    }
+    if removed {
+        headers.maybe_compact();
+    }
 }
 #[inline(never)]
 fn format_host_for_uri_dyn(to_uri: &[u8], out: &mut dyn ByteSink) -> Result<usize, RedirectError> {
@@ -320,17 +364,32 @@ pub fn sanitize_redirect_headers_with_config(headers: &mut HeaderMap, from_uri: 
         return Ok(rel);
     }
     let strip_referer = config.strip_referer_on_downgrade && rel == RedirectRelation::SchemeDowngrade;
-    headers.retain_with_flags(|name, _val, is_sensitive| {
-        if config.strip_sensitive_entries && is_sensitive {
-            return false;
+    let km = headers.known_mask();
+    let mut removed = false;
+    if config.strip_credentials {
+        let hit = [km[0] & REDIRECT_CRED_MASK[0], km[1] & REDIRECT_CRED_MASK[1]];
+        if (hit[0] | hit[1]) != 0 {
+            for kh in REDIRECT_CRED_KNOWN {
+                let idx = kh.index();
+                if (hit[idx >> 6] & (1u64 << (idx & 63))) != 0 {
+                    removed |= headers.remove_known_no_compact(kh);
+                }
+            }
         }
-        if config.strip_credentials && is_sensitive_redirect_header(name) {
-            return false;
+        if headers.has_custom() {
+            removed |= headers.remove_custom_no_compact(b"cookie2");
         }
-        if strip_referer && eq_ascii_ci_fast(name, b"referer") {
-            return false;
+    }
+    if strip_referer {
+        let ridx = KnownHeader::Referer.index();
+        if (km[ridx >> 6] & (1u64 << (ridx & 63))) != 0 {
+            removed |= headers.remove_known_no_compact(KnownHeader::Referer);
         }
-        true
-    });
+    }
+    if config.strip_sensitive_entries && headers.iter_with_flags().any(|(_, _, is_sensitive)| is_sensitive) {
+        headers.retain_with_flags(|_, _, is_sensitive| !is_sensitive);
+    } else if removed {
+        headers.maybe_compact();
+    }
     Ok(rel)
 }

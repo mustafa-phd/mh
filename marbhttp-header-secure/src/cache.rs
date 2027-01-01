@@ -955,6 +955,19 @@ fn cdn_cc_to_cache_control(cdn: crate::cdn_cache::CdnCacheControl) -> CacheContr
     cc
 }
 
+#[cfg(feature = "alloc")]
+const NVS_FLAG_KEY_ORDER: u8 = 1 << 0;
+#[cfg(feature = "alloc")]
+const NVS_MODE_ALL: u8 = 1 << 1;
+#[cfg(feature = "alloc")]
+const NVS_MODE_LIST: u8 = 2 << 1;
+#[cfg(feature = "alloc")]
+const NVS_MODE_MASK: u8 = 3 << 1;
+#[cfg(feature = "alloc")]
+const NVS_FLAG_EXCEPT: u8 = 1 << 3;
+#[cfg(feature = "alloc")]
+const NVS_FLAG_PRESENT: u8 = 1 << 7;
+
 #[derive(Copy, Clone, Default)]
 struct ScannedResponse<'a> {
     cc: CompactCacheControl,
@@ -965,10 +978,14 @@ struct ScannedResponse<'a> {
     etag: Option<&'a [u8]>,
     first_vary: Option<&'a [u8]>,
     no_vary_search: Option<&'a [u8]>,
+    #[cfg(feature = "alloc")]
+    nvs_list: &'a [u8],
     vary_mask: u64,
     vary_overflow_from_plus1: u32,
     age: u32,
     flags: u8,
+    #[cfg(feature = "alloc")]
+    nvs_flags: u8,
 }
 
 impl<'a> ScannedResponse<'a> {
@@ -1003,8 +1020,29 @@ fn scan_response_headers<'a>(headers: &'a [(&'a [u8], &'a [u8])]) -> ScannedResp
                 }
             } else if name.len() == 14 && (name[0] | 0x20) == b'n' && crate::_swar::eq_ascii_ci(name, b"no-vary-search") {
                 let trimmed = trim_ows(val);
-                if crate::cdn_cache::NoVarySearch::parse(trimmed).is_ok() {
+                if let Ok(_nvs) = crate::cdn_cache::NoVarySearch::parse(trimmed) {
                     out.no_vary_search = Some(trimmed);
+                    #[cfg(feature = "alloc")]
+                    {
+                        let mut nflags = NVS_FLAG_PRESENT | u8::from(_nvs.key_order);
+                        let list_raw = match _nvs.params {
+                            crate::cdn_cache::NoVarySearchParams::None => b"".as_slice(),
+                            crate::cdn_cache::NoVarySearchParams::All => {
+                                nflags |= NVS_MODE_ALL;
+                                if let Some(il) = _nvs.except {
+                                    nflags |= NVS_FLAG_EXCEPT;
+                                    il.raw_inner()
+                                } else {
+                                    b""
+                                }
+                            }
+                            crate::cdn_cache::NoVarySearchParams::List(il) => {
+                                nflags |= NVS_MODE_LIST;
+                                il.raw_inner()
+                            }
+                        };
+                        (out.nvs_flags, out.nvs_list) = (nflags, list_raw);
+                    }
                 }
             }
             continue;
@@ -1547,7 +1585,7 @@ enum VarySource<'a> {
 }
 
 #[cfg(feature = "alloc")]
-fn pack_policy_arena(meta: CachePolicyMeta, method_bytes: &[u8], uri_bytes: &[u8], host_bytes: Option<&[u8]>, etag_bytes: Option<&[u8]>, nvs_bytes: Option<&[u8]>, vary_src: VarySource<'_>) -> Option<CachePolicy> {
+fn pack_policy_arena(meta: CachePolicyMeta, method_bytes: &[u8], uri_bytes: &[u8], host_bytes: Option<&[u8]>, etag_bytes: Option<&[u8]>, nvs: Option<(&[u8], u8, &[u8])>, vary_src: VarySource<'_>) -> Option<CachePolicy> {
     let cap = meta.options.max_stored_bytes;
     let (vary_count, vary_len_mask, vary_first_mask) = match vary_src {
         VarySource::None => (0, 0, 0),
@@ -1560,6 +1598,10 @@ fn pack_policy_arena(meta: CachePolicyMeta, method_bytes: &[u8], uri_bytes: &[u8
     let max_total = cap.min(max_u32_str);
     let max_buf_len = vary_meta_bytes + max_total;
 
+    let (nvs_bytes, nvs_flags, nvs_list_raw) = match nvs {
+        Some((raw, flags, list_raw)) => (Some(raw), flags, list_raw),
+        None => (None, 0u8, b"".as_slice()),
+    };
     let base_total = method_bytes.len().checked_add(uri_bytes.len())?.checked_add(host_bytes.map_or(0, <[u8]>::len))?.checked_add(etag_bytes.map_or(0, <[u8]>::len))?.checked_add(nvs_bytes.map_or(0, <[u8]>::len))?;
     if base_total > max_total {
         return None;
@@ -1611,7 +1653,8 @@ fn pack_policy_arena(meta: CachePolicyMeta, method_bytes: &[u8], uri_bytes: &[u8
         }
     };
 
-    let mut buf = Vec::with_capacity(vary_meta_bytes.saturating_add(cap_hint));
+    let nvs_has_list = (nvs_flags & NVS_FLAG_PRESENT) != 0 && ((nvs_flags & NVS_MODE_MASK) == NVS_MODE_LIST || (nvs_flags & NVS_FLAG_EXCEPT) != 0);
+    let mut buf = Vec::with_capacity(vary_meta_bytes.saturating_add(cap_hint).saturating_add(if nvs_has_list { nvs_list_raw.len() } else { 0 }));
     if vary_meta_bytes > 0 {
         buf.resize(vary_meta_bytes, 0);
         if has_slot_map {
@@ -1624,29 +1667,7 @@ fn pack_policy_arena(meta: CachePolicyMeta, method_bytes: &[u8], uri_bytes: &[u8
     let host = host_bytes.map_or(RANGE_NONE, |h| push_exact(&mut buf, h));
     let etag = etag_bytes.map_or(RANGE_NONE, |e| push_exact(&mut buf, e));
     let no_vary_search = nvs_bytes.map_or(RANGE_NONE, |n| push_exact(&mut buf, n));
-    let (nvs_flags, nvs_list) = match nvs_bytes.and_then(|n| crate::cdn_cache::NoVarySearch::parse(n).ok()) {
-        Some(nvs) => {
-            let mut flags = NVS_FLAG_PRESENT | u8::from(nvs.key_order);
-            let list_range = match nvs.params {
-                crate::cdn_cache::NoVarySearchParams::None => RANGE_NONE,
-                crate::cdn_cache::NoVarySearchParams::All => {
-                    flags |= NVS_MODE_ALL;
-                    if let Some(il) = nvs.except {
-                        flags |= NVS_FLAG_EXCEPT;
-                        push_exact(&mut buf, il.raw_inner())
-                    } else {
-                        RANGE_NONE
-                    }
-                }
-                crate::cdn_cache::NoVarySearchParams::List(il) => {
-                    flags |= NVS_MODE_LIST;
-                    push_exact(&mut buf, il.raw_inner())
-                }
-            };
-            (flags, list_range)
-        }
-        None => (0u8, RANGE_NONE),
-    };
+    let nvs_list = if nvs_has_list { push_exact(&mut buf, nvs_list_raw) } else { RANGE_NONE };
 
     match vary_src {
         VarySource::None => {}
@@ -1679,19 +1700,6 @@ fn pack_policy_arena(meta: CachePolicyMeta, method_bytes: &[u8], uri_bytes: &[u8
     }
     Some(CachePolicy { meta, buf, vary_len_mask, vary_first_mask, method, uri, host, etag, no_vary_search, nvs_list, vary_count: vary_count as u8, nvs_flags })
 }
-
-#[cfg(feature = "alloc")]
-const NVS_FLAG_KEY_ORDER: u8 = 1 << 0;
-#[cfg(feature = "alloc")]
-const NVS_MODE_ALL: u8 = 1 << 1;
-#[cfg(feature = "alloc")]
-const NVS_MODE_LIST: u8 = 2 << 1;
-#[cfg(feature = "alloc")]
-const NVS_MODE_MASK: u8 = 3 << 1;
-#[cfg(feature = "alloc")]
-const NVS_FLAG_EXCEPT: u8 = 1 << 3;
-#[cfg(feature = "alloc")]
-const NVS_FLAG_PRESENT: u8 = 1 << 7;
 
 /// Owned RFC 9111 HTTP Cache Policy decision engine (requires `alloc` or `std`).
 ///
@@ -1753,7 +1761,7 @@ pub struct RevalidationResult {
 }
 
 #[cfg(feature = "alloc")]
-type PolicyTarget<'a> = (&'a [u8], &'a [u8], Option<&'a [u8]>, Option<&'a [u8]>, Option<&'a [u8]>);
+type PolicyTarget<'a> = (&'a [u8], &'a [u8], Option<&'a [u8]>, Option<&'a [u8]>, Option<(&'a [u8], u8, &'a [u8])>);
 
 #[cfg(feature = "alloc")]
 macro_rules! forward_meta {
@@ -1787,7 +1795,8 @@ impl CachePolicy {
             return Self::non_storable(meta);
         }
         let meta = CachePolicyMeta::from_scanned(resp.status, &sreq, &sresp, true, false, options, (request_time, response_time));
-        Self::pack_with_response_vary(meta, (req.method, req.uri, sreq.host, sresp.etag, sresp.no_vary_search), &sresp, req.headers, resp.headers)
+        let nvs = sresp.no_vary_search.map(|raw| (raw, sresp.nvs_flags, sresp.nvs_list));
+        Self::pack_with_response_vary(meta, (req.method, req.uri, sreq.host, sresp.etag, nvs), &sresp, req.headers, resp.headers)
     }
 
     #[inline]
@@ -2131,7 +2140,8 @@ impl CachePolicy {
             policy.meta = make_meta(true, self.meta.vary_any());
             return RevalidationResult { policy, modified: false };
         }
-        let (stored_uri, stored_host, merged_etag, merged_nvs) = (self.uri.get(&self.buf), self.host.is_some().then(|| self.host.get(&self.buf)), sresp.etag.or(old_etag), sresp.no_vary_search.or(old_nvs));
+        let merged_nvs = sresp.no_vary_search.map(|raw| (raw, sresp.nvs_flags, sresp.nvs_list)).or_else(|| old_nvs.map(|raw| (raw, self.nvs_flags, self.nvs_list.get(&self.buf))));
+        let (stored_uri, stored_host, merged_etag) = (self.uri.get(&self.buf), self.host.is_some().then(|| self.host.get(&self.buf)), sresp.etag.or(old_etag));
         let target = (stored_method, stored_uri, stored_host, merged_etag, merged_nvs);
         let policy = if !sresp.has(SRESP_SAW_VARY) {
             let va = self.meta.vary_any();
