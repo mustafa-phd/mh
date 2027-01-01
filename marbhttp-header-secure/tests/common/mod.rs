@@ -1,7 +1,9 @@
+#[cfg(all(feature = "proto-h2-h3", feature = "crypto", feature = "extensions"))]
 mod counting_sink;
 mod no_claim;
 #[cfg(feature = "std")]
 mod vectored_writer;
+#[cfg(all(feature = "proto-h2-h3", feature = "crypto", feature = "extensions"))]
 pub use counting_sink::CountingSink;
 pub use no_claim::NoClaimSink;
 #[cfg(feature = "std")]
@@ -49,7 +51,7 @@ pub fn assert_enc_err<T: PartialEq + core::fmt::Debug, E: PartialEq + core::fmt:
     assert_eq!((f(&mut sink), sink.as_slice().is_empty()), (Err(expected), true));
 }
 
-#[cfg(feature = "alloc")]
+#[cfg(all(feature = "alloc", feature = "proto-h2-h3", feature = "crypto", feature = "extensions"))]
 pub fn mk_map(entries: &[(&[u8], &[u8])]) -> marbhttp_header_secure::HeaderMap {
     let mut m = marbhttp_header_secure::HeaderMap::new();
     for &(k, v) in entries {
@@ -65,9 +67,10 @@ pub fn hash_of<T: core::hash::Hash>(v: &T) -> u64 {
     h.finish()
 }
 
-#[cfg(feature = "alloc")]
+#[cfg(all(feature = "alloc", feature = "proto-h2-h3", feature = "crypto", feature = "extensions"))]
 pub fn assert_send_sync<T: Send + Sync>() {}
 
+#[cfg(all(feature = "proto-h2-h3", feature = "crypto", feature = "extensions"))]
 pub fn decode_hex<const N: usize>(hex: &str) -> [u8; N] {
     let b = hex.as_bytes();
     assert_eq!(b.len(), N * 2);
