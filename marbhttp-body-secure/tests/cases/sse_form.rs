@@ -294,4 +294,50 @@ fn std_secure_vectored_sse_multipart_and_coalesced_ndjson_writers() {
     assert!(matches!(err_w.write_records_vectored(mixed), Err(NdjsonWriteError::Ndjson(NdjsonError::InvalidRecord))));
     assert_eq!(err_w.records_written(), 2);
     assert_eq!(err_w.into_inner().buf, b"{\"a\":1}\n{\"b\":2}\n");
+
+    // 4. SecureFormWriter zero-copy vectored IoSlice streaming (small stack-staged, large vectored, percent-encoded, and policy enforcement)
+    use marbhttp_body_secure::form::{FormWriteError, SecureFormWriter};
+    let cfg = SecureFormConfig::new().with_max_fields(4).with_max_name_bytes(64).with_max_value_bytes(4096).with_max_total_bytes(8192);
+    let mut fw = SecureFormWriter::new(CountingVectoredWriter::default(), SecureFormEncoder::new(cfg));
+    let big_safe = vec![b'a'; 1024];
+    let n1 = fw.field(b"big1", &big_safe).unwrap();
+    let n2 = fw.field(b"small", b"val").unwrap();
+    let n3 = fw.field(b"big2", &big_safe).unwrap();
+    let big_enc = b"hello world & more! ".repeat(40);
+    let n4 = fw.field(b"enc", &big_enc).unwrap();
+    assert_eq!(fw.fields_written(), 4);
+    assert_eq!(fw.wire_written(), (n1 + n2 + n3 + n4) as u64);
+    assert!(matches!(fw.field(b"extra", b"1"), Err(FormWriteError::Form(FormError::TooManyFields))));
+    let inner_fw = fw.into_inner();
+    assert_eq!(inner_fw.vectored_calls, 2, "two >256B safe fields must use write_vectored");
+    assert_eq!(inner_fw.write_calls, 2, "small safe field and percent-encoded field should use write()");
+    let mut ref_enc = SecureFormEncoder::new(cfg);
+    let mut ref_buf = Vec::new();
+    ref_enc.field(b"big1", &big_safe, &mut ref_buf).unwrap();
+    ref_enc.field(b"small", b"val", &mut ref_buf).unwrap();
+    ref_enc.field(b"big2", &big_safe, &mut ref_buf).unwrap();
+    ref_enc.field(b"enc", &big_enc, &mut ref_buf).unwrap();
+    assert_eq!(inner_fw.buf, ref_buf);
+
+    // Policy errors on SecureFormWriter leave zero partial bytes written
+    let mut fw_err = SecureFormWriter::new(CountingVectoredWriter::default(), SecureFormEncoder::new(SecureFormConfig::new().with_max_name_bytes(4).with_max_value_bytes(8).with_max_total_bytes(10)));
+    assert!(matches!(fw_err.field(b"toolong", b"1"), Err(FormWriteError::Form(FormError::NameTooLong))));
+    assert!(matches!(fw_err.field(b"ok", b"123456789"), Err(FormWriteError::Form(FormError::ValueTooLong))));
+    assert!(matches!(fw_err.field(b"ok", b"a\x00b"), Err(FormWriteError::Form(FormError::NullByte))));
+    assert!(matches!(fw_err.field(b"ok", b"\xFF"), Err(FormWriteError::Form(FormError::InvalidUtf8))));
+    assert!(matches!(fw_err.field(b"abcd", b"12345678"), Err(FormWriteError::Form(FormError::TotalBytesTooLarge))));
+    assert!(fw_err.into_inner().buf.is_empty());
+
+    // 5. SecureMultipartWriter oversized (>256B) part header spills cleanly from stack to heap
+    let mp_enc_spill = SecureMultipartEncoder::new(b"spill-bnd", SecureMultipartConfig::new().with_max_part_header_line(1024)).unwrap();
+    let mut mp_spill = SecureMultipartWriter::from_encoder(Vec::new(), mp_enc_spill);
+    let long_hdr_val = vec![b'z'; 400];
+    {
+        let mut p = mp_spill.start_form_part(b"big_hdr", Some(b"f.txt"), Some(b"text/plain"), [(b"x-long".as_slice(), long_hdr_val.as_slice())]).unwrap();
+        p.write_all(b"body-ok").unwrap();
+    }
+    mp_spill.write_form_field(b"tiny", b"ok").unwrap();
+    let spill_wire = mp_spill.finish().unwrap();
+    assert!(spill_wire.windows(400).any(|w| w == long_hdr_val.as_slice()));
+    assert!(spill_wire.ends_with(b"--spill-bnd--\r\n"));
 }

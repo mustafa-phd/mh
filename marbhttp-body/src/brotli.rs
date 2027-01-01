@@ -4104,6 +4104,116 @@ impl BrotliEncInner {
         }
         self.hc.slide_window_tracked(&mut self.window, &mut self.block_start, &mut self.win_base, &mut self.dict_slid);
     }
+    #[inline(never)]
+    fn encode_oneshot_from_window(&mut self, level: CompressionLevel, output: &mut [u8], out_pos: &mut usize) -> bool {
+        let win = &self.window[..];
+        let end = win.len();
+        let dst = &mut output[*out_pos..];
+        if end == 0 {
+            self.header_emitted = true;
+            if !dst.is_empty() {
+                dst[0] = 0x06;
+                *out_pos += 1;
+                return true;
+            }
+            self.out_buf.push(0x06);
+            return false;
+        }
+        let emit_uncomp = |out_buf: &mut Vec<u8>, dst: &mut [u8], out_pos: &mut usize| -> bool {
+            let mlen = (end - 1) as u32;
+            let hdr = (mlen << 4) | (1u32 << 20);
+            if dst.len() >= end + 4 {
+                dst[0] = hdr as u8;
+                dst[1] = (hdr >> 8) as u8;
+                dst[2] = (hdr >> 16) as u8;
+                dst[3..3 + end].copy_from_slice(win);
+                dst[3 + end] = 0x03;
+                *out_pos += end + 4;
+                true
+            } else {
+                out_buf.reserve(end + 4);
+                out_buf.push(hdr as u8);
+                out_buf.push((hdr >> 8) as u8);
+                out_buf.push((hdr >> 16) as u8);
+                out_buf.extend_from_slice(win);
+                out_buf.push(0x03);
+                false
+            }
+        };
+        if level.is_none() || end <= 32 {
+            self.header_emitted = true;
+            return emit_uncomp(&mut self.out_buf, dst, out_pos);
+        }
+        self.cmds.clear();
+        let mut last_dist = [4usize, 11, 15, 16];
+        let (cmds, htab) = (&mut self.cmds, &mut self.oneshot_htab);
+        let (anchor, matched_bytes) = if level.as_level() >= 4 && end > 4096 {
+            let (mut pos, mut anchor, mut matched, mut misses) = (0usize, 0usize, 0usize, 0usize);
+            let gen_base = htab.alloc_gen(end);
+            while pos + 4 <= end {
+                let (mut best_len, mut best_dist) = (0usize, 0usize);
+                if let Some(cand) = htab.probe_insert(win, pos, gen_base)
+                    && cand < pos
+                    && pos - cand <= BR_ENC_WIN_SIZE
+                    && win[cand..cand + 4] == win[pos..pos + 4]
+                {
+                    best_len = super::match_len_u64(win, cand, pos, 4, (end - pos).min(16_384));
+                    best_dist = pos - cand;
+                }
+                if best_len < 6
+                    && let Some((tlen, clen, widx, tid)) = BROTLI_STATIC_DICT_INDEX.0.find_match(&win[pos..end])
+                    && tlen >= 6
+                    && tlen > best_len + 1
+                {
+                    misses = 0;
+                    matched += tlen;
+                    push_br_static_dict_cmd(cmds, anchor, pos, (clen, widx, tid), pos.min(BR_ENC_WIN_SIZE));
+                    pos += tlen;
+                    anchor = pos;
+                } else if best_len >= 4 {
+                    misses = 0;
+                    matched += best_len;
+                    push_br_match_cmd(cmds, anchor, pos, best_len, best_dist, &mut last_dist);
+                    pos += best_len;
+                    anchor = pos;
+                } else {
+                    misses += 1;
+                    pos += 1 + (misses >> 5).min(15);
+                }
+            }
+            (anchor, matched)
+        } else {
+            htab.scan::<15, false>(win, 0, |anchor, pos, len, dist| {
+                push_br_match_cmd(cmds, anchor, pos, len, dist, &mut last_dist);
+                0
+            })
+        };
+        let cmds_len = self.cmds.len();
+        if cmds_len > 0 && (matched_bytes > cmds_len * 2 + 8 || end < 256) {
+            push_br_tail_lits(&mut self.cmds, anchor, end);
+            let scratch = ensure_boxed(&mut self.huff_scratch, BrotliHuffScratch::new);
+            let (mut bit_buf, mut bit_len) = (0u64, 1u8);
+            if dst.len() >= end + 4 {
+                let mut direct = super::SliceOut::<true>::new(dst);
+                let meta_out = BrMetaOut { buf: &mut direct, bit_buf: &mut bit_buf, bit_len: &mut bit_len, header_emitted: true, is_last: true, use_ctx_model: false, block_start: 0, prev1: 0, prev2: 0 };
+                if emit_compressed_meta_from_cmds(win, end, &self.cmds, scratch, meta_out) && direct.pos != usize::MAX {
+                    *out_pos += direct.pos;
+                    self.header_emitted = true;
+                    return true;
+                }
+            } else {
+                let saved_len = self.out_buf.len();
+                let meta_out = BrMetaOut { buf: &mut self.out_buf, bit_buf: &mut bit_buf, bit_len: &mut bit_len, header_emitted: true, is_last: true, use_ctx_model: false, block_start: 0, prev1: 0, prev2: 0 };
+                if emit_compressed_meta_from_cmds(win, end, &self.cmds, scratch, meta_out) {
+                    self.header_emitted = true;
+                    return false;
+                }
+                self.out_buf.truncate(saved_len);
+            }
+        }
+        self.header_emitted = true;
+        emit_uncomp(&mut self.out_buf, dst, out_pos)
+    }
     #[inline]
     fn drain_out(&mut self, output: &mut [u8], out_pos: &mut usize) {
         drain_vec_out(&mut self.out_buf, &mut self.out_pos, output, out_pos);
@@ -4304,6 +4414,14 @@ impl StreamCodec for BrotliEncoder {
                         continue;
                     }
                     if is_eof {
+                        if !inner.header_emitted && inner.block_start == 0 && inner.out_buf.is_empty() && inner.dict.is_none() && level.as_level() < 6 && inner.window.len() <= 16_384 {
+                            if inner.encode_oneshot_from_window(level, output, &mut out_pos) {
+                                self.state = BrEncState::Done;
+                                return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: true });
+                            }
+                            state = BrEncState::Finishing;
+                            continue;
+                        }
                         inner.flush_block(level, true);
                         state = BrEncState::Finishing;
                         continue;

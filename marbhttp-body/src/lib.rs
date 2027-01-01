@@ -2232,9 +2232,8 @@ fn scan_eol_beyond_64<const CHECK_CTL: bool>(lim: &[u8], c_last: &[u8; 32]) -> O
         (m1 != 0).then_some(lim.len() - 32 + m1.trailing_zeros() as usize)
     }
 }
-#[doc(hidden)]
-#[inline]
-pub fn scan_trailer_line_fast<const CHECK_CTL: bool>(rem: &[u8], max_line: usize, max_name: usize, strict_crlf: bool) -> Option<(usize, usize, usize)> {
+#[inline(always)]
+fn scan_trailer_line_fast_inner<const CHECK_CTL: bool, const STRICT_CRLF: bool>(rem: &[u8], max_line: usize, max_name: usize) -> Option<(usize, usize, usize)> {
     let lim = if rem.len() <= max_line { rem } else { &rem[..max_line + 1] };
     let (col, eol) = if let (Some(c0), Some(c_last)) = (lim.first_chunk::<32>(), lim.last_chunk::<32>()) {
         let eol = if let Some(c1) = lim[32..].first_chunk::<32>() {
@@ -2295,12 +2294,21 @@ pub fn scan_trailer_line_fast<const CHECK_CTL: bool>(rem: &[u8], max_line: usize
     }
     let after = if rem.get(eol..eol + 2) == Some(b"\r\n") {
         eol + 2
-    } else if !strict_crlf && rem.get(eol) == Some(&b'\n') {
+    } else if !STRICT_CRLF && rem.get(eol) == Some(&b'\n') {
         eol + 1
     } else {
         return None;
     };
     Some((col, eol, after))
+}
+#[doc(hidden)]
+#[inline]
+pub fn scan_trailer_line_fast<const CHECK_CTL: bool>(rem: &[u8], max_line: usize, max_name: usize, strict_crlf: bool) -> Option<(usize, usize, usize)> {
+    if strict_crlf {
+        scan_trailer_line_fast_inner::<CHECK_CTL, true>(rem, max_line, max_name)
+    } else {
+        scan_trailer_line_fast_inner::<CHECK_CTL, false>(rem, max_line, max_name)
+    }
 }
 #[doc(hidden)]
 #[inline(always)]
@@ -2324,7 +2332,7 @@ fn scan_trailer_lines_core<'a, const HAS_CB: bool, const CHECK_CTL: bool, const 
         if count >= max_trailers {
             break;
         }
-        let Some((col, eol, line_len)) = scan_trailer_line_fast::<CHECK_CTL>(rem, max_line, max_name, true) else { break };
+        let Some((col, eol, line_len)) = scan_trailer_line_fast_inner::<CHECK_CTL, true>(rem, max_line, max_name) else { break };
         let Some(name) = rem.get(..col) else { break };
         if (STOP_CRLF && cur + line_len > hard_end) || !check_name(name) {
             break;
@@ -3610,6 +3618,7 @@ impl ChunkedPullCore {
         }
         self.step_slow_rare::<STREAM, P, F>(buf, policy, on_trailer)
     }
+    #[cold]
     #[inline(never)]
     fn step_non_cached_fast<'a>(&mut self, buf: &'a [u8], max_body: u64, max_ext: usize, max_ext_total: usize) -> Option<Step<'a>> {
         self.flush_cached_read();

@@ -273,6 +273,23 @@ impl<W: Write> BufferedWriterCore<W> {
         run_vec_flush_sink(&mut self.writer, &mut self.scratch, f)
     }
     #[inline]
+    pub(crate) fn run_stack_sink<const N: usize, E: From<io::Error> + From<CE>, CE, T>(&mut self, f: impl FnOnce(&mut StackOrVecSink<'_, N>) -> Result<T, CE>) -> Result<T, E> {
+        let mut sink = StackOrVecSink::<N>::new(&mut self.scratch);
+        match f(&mut sink) {
+            Ok(val) => {
+                let data = sink.as_slice();
+                let res = if data.is_empty() { Ok(()) } else { self.writer.write_all(data) };
+                sink.finish_cleanup();
+                res?;
+                Ok(val)
+            }
+            Err(e) => {
+                sink.finish_cleanup();
+                Err(e.into())
+            }
+        }
+    }
+    #[inline]
     pub(crate) fn flush<E: From<io::Error>>(&mut self) -> Result<(), E> {
         self.writer.flush().map_err(E::from)
     }
@@ -418,6 +435,160 @@ impl<W: Write> ByteSink for VecFlushSink<'_, W> {
         self.buf.try_reserve(count).map_err(|_| SinkOverflow)?;
         self.buf.resize(e, 0);
         Ok(())
+    }
+}
+pub(crate) struct StackOrVecSink<'a, const N: usize = 512> {
+    stack: [u8; N],
+    len: usize,
+    spilled: bool,
+    overflow: &'a mut std::vec::Vec<u8>,
+}
+impl<'a, const N: usize> StackOrVecSink<'a, N> {
+    const RETAINED_CAP: usize = 4096;
+    const MAX_RETAINED_CAP: usize = 64 * 1024;
+    #[inline(always)]
+    pub(crate) fn new(overflow: &'a mut std::vec::Vec<u8>) -> Self {
+        Self { stack: [0u8; N], len: 0, spilled: false, overflow }
+    }
+    #[inline(always)]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        if !self.spilled {
+            &self.stack[..self.len]
+        } else {
+            self.overflow.as_slice()
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn reset_overflow(buf: &mut std::vec::Vec<u8>) {
+        buf.clear();
+        if buf.capacity() > Self::MAX_RETAINED_CAP {
+            buf.shrink_to(Self::RETAINED_CAP);
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn finish_cleanup(self) {
+        if self.spilled {
+            Self::reset_overflow(self.overflow);
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn ensure_spilled(&mut self, extra: usize) {
+        if !self.spilled {
+            self.overflow.clear();
+            let _ = self.overflow.try_reserve(self.len.saturating_add(extra).min(Self::MAX_RETAINED_CAP));
+            self.overflow.extend_from_slice(&self.stack[..self.len]);
+            self.spilled = true;
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn reserve_overflow(&mut self, additional: usize) {
+        if self.spilled {
+            let _ = self.overflow.try_reserve(additional.min(Self::MAX_RETAINED_CAP));
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn spill_push(&mut self, byte: u8) {
+        self.ensure_spilled(1);
+        self.overflow.push(byte);
+    }
+    #[cold]
+    #[inline(never)]
+    fn spill_extend(&mut self, bytes: &[u8]) {
+        self.ensure_spilled(bytes.len());
+        self.overflow.extend_from_slice(bytes);
+    }
+    #[cold]
+    #[inline(never)]
+    fn spill_zeros(&mut self, count: usize) -> Result<(), SinkOverflow> {
+        self.ensure_spilled(count);
+        let e = self.overflow.len().checked_add(count).ok_or(SinkOverflow)?;
+        self.overflow.try_reserve(count).map_err(|_| SinkOverflow)?;
+        self.overflow.resize(e, 0);
+        Ok(())
+    }
+    #[cold]
+    #[inline(never)]
+    fn spill_claim(&mut self, len: usize) -> Option<&mut [u8]> {
+        self.ensure_spilled(len);
+        let s = self.overflow.len();
+        let e = s.checked_add(len)?;
+        self.overflow.try_reserve(len).ok()?;
+        self.overflow.resize(e, 0);
+        Some(&mut self.overflow[s..e])
+    }
+}
+impl<const N: usize> ByteSink for StackOrVecSink<'_, N> {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        if !self.spilled {
+            self.len
+        } else {
+            self.overflow.len()
+        }
+    }
+    #[inline(always)]
+    fn truncate(&mut self, len: usize) {
+        if !self.spilled {
+            self.len = self.len.min(len);
+        } else {
+            self.overflow.truncate(len);
+        }
+    }
+    #[inline(always)]
+    fn reserve(&mut self, additional: usize) {
+        if self.spilled {
+            self.reserve_overflow(additional);
+        }
+    }
+    #[inline(always)]
+    fn is_unbounded(&self) -> bool {
+        true
+    }
+    #[inline(always)]
+    fn claim_is_zero_fill(&self) -> bool {
+        false
+    }
+    #[inline(always)]
+    fn try_claim_slice(&mut self, len: usize) -> Option<&mut [u8]> {
+        if !self.spilled && len <= N - self.len {
+            let s = self.len;
+            self.len = s + len;
+            return Some(&mut self.stack[s..s + len]);
+        }
+        self.spill_claim(len)
+    }
+    #[inline(always)]
+    fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> {
+        if !self.spilled && self.len < N {
+            self.stack[self.len] = byte;
+            self.len += 1;
+            return Ok(());
+        }
+        self.spill_push(byte);
+        Ok(())
+    }
+    #[inline(always)]
+    fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> {
+        if !self.spilled && bytes.len() <= N - self.len {
+            self.stack[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+            self.len += bytes.len();
+            return Ok(());
+        }
+        self.spill_extend(bytes);
+        Ok(())
+    }
+    #[inline(always)]
+    fn try_extend_zeros(&mut self, count: usize) -> Result<(), SinkOverflow> {
+        if !self.spilled && count <= N - self.len {
+            self.stack[self.len..self.len + count].fill(0);
+            self.len += count;
+            return Ok(());
+        }
+        self.spill_zeros(count)
     }
 }
 pub(crate) struct DirectWriteSink<'a, W> {

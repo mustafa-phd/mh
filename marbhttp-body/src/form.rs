@@ -830,6 +830,72 @@ impl<P: FormEncodePolicy> FormEncoder<P> {
             None => self.field_inner::<false, _>(name, value, None, out),
         }
     }
+    #[cfg(feature = "std")]
+    #[cold]
+    #[inline(never)]
+    fn write_field_encoded_heap<const CHECK: bool, W: std::io::Write>(&mut self, name: &[u8], value: &[u8], cfg: Option<&FormConfig>, writer: &mut W) -> Result<usize, FormWriteError> {
+        let mut buf = alloc::vec::Vec::new();
+        let n = self.field_inner::<CHECK, _>(name, value, cfg, &mut buf)?;
+        writer.write_all(&buf)?;
+        Ok(n)
+    }
+    #[cfg(feature = "std")]
+    #[inline]
+    fn write_field_vectored_inner<const CHECK: bool, W: std::io::Write>(&mut self, name: &[u8], value: &[u8], cfg: Option<&FormConfig>, writer: &mut W) -> Result<usize, FormWriteError> {
+        let (need_amp, base) = (self.fields_written > 0, usize::from(self.fields_written > 0) + 1);
+        let rem_budget = if CHECK && let Some(cfg) = cfg {
+            bail_if!(self.fields_written >= cfg.max_fields, FormWriteError::Form(FE::TooManyFields));
+            bail_if!(name.len() > cfg.max_name_bytes, FormWriteError::Form(FE::NameTooLong));
+            bail_if!(value.len() > cfg.max_value_bytes, FormWriteError::Form(FE::ValueTooLong));
+            cfg.max_total_bytes.saturating_sub(self.wire_written)
+        } else {
+            u64::MAX
+        };
+        let (nf, vf) = (find_form_unsafe(name), find_form_unsafe(value));
+        if nf == name.len() && vf == value.len() {
+            let total = base.checked_add(name.len()).and_then(|n| n.checked_add(value.len())).ok_or(FormWriteError::Form(FE::SinkOverflow))?;
+            bail_if!(CHECK && (total as u64) > rem_budget, FormWriteError::Form(FE::TotalBytesTooLarge));
+            if total <= 256 {
+                let mut stack = [0u8; 256];
+                let mut p = usize::from(need_amp);
+                if need_amp {
+                    stack[0] = b'&';
+                }
+                stack[p..p + name.len()].copy_from_slice(name);
+                p += name.len();
+                stack[p] = b'=';
+                stack[p + 1..total].copy_from_slice(value);
+                writer.write_all(&stack[..total])?;
+            } else if need_amp {
+                let iov = [std::io::IoSlice::new(b"&"), std::io::IoSlice::new(name), std::io::IoSlice::new(b"="), std::io::IoSlice::new(value)];
+                crate::io::write_all_io_slices(writer, &iov)?;
+            } else {
+                let iov = [std::io::IoSlice::new(name), std::io::IoSlice::new(b"="), std::io::IoSlice::new(value)];
+                crate::io::write_all_io_slices(writer, &iov)?;
+            }
+            (self.fields_written, self.wire_written) = (self.fields_written + 1, self.wire_written.saturating_add(total as u64));
+            return Ok(total);
+        }
+        let mut stack = [0u8; 512];
+        let mut sink = crate::SliceSink::new(&mut stack);
+        match self.field_inner::<CHECK, _>(name, value, cfg, &mut sink) {
+            Ok(n) => {
+                writer.write_all(&stack[..n])?;
+                Ok(n)
+            }
+            Err(FE::SinkOverflow) => self.write_field_encoded_heap::<CHECK, _>(name, value, cfg, writer),
+            Err(e) => Err(FormWriteError::Form(e)),
+        }
+    }
+    #[cfg(feature = "std")]
+    #[doc = "Encodes and writes one `(name, value)` pair directly to `writer` using stack staging or zero-copy vectored [`std::io::IoSlice`] I/O."]
+    #[inline]
+    pub fn write_field_vectored<W: std::io::Write>(&mut self, name: &[u8], value: &[u8], writer: &mut W) -> Result<usize, FormWriteError> {
+        match self.policy.limits() {
+            Some(cfg) => self.write_field_vectored_inner::<true, _>(name, value, Some(&cfg), writer),
+            None => self.write_field_vectored_inner::<false, _>(name, value, None, writer),
+        }
+    }
 }
 #[doc = "Streaming `application/x-www-form-urlencoded` encoder interface shared by [`FormEncoder`] and hardened wrappers (such as `SecureFormEncoder`)."]
 pub trait FormStreamEncoder {
@@ -841,6 +907,26 @@ pub trait FormStreamEncoder {
     fn wire_written(&self) -> u64;
     #[doc = "Resets the encoder for a new form payload."]
     fn reset(&mut self);
+    #[cfg(feature = "std")]
+    #[doc = "Encodes and writes one `(name, value)` pair directly to `writer` using stack staging or zero-copy vectored [`std::io::IoSlice`] I/O."]
+    #[inline]
+    fn write_field_vectored<W: std::io::Write>(&mut self, name: &[u8], value: &[u8], writer: &mut W) -> Result<usize, FormWriteError> {
+        let mut stack = [0u8; 512];
+        let mut sink = crate::SliceSink::new(&mut stack);
+        match self.field(name, value, &mut sink) {
+            Ok(n) => {
+                writer.write_all(&stack[..n])?;
+                Ok(n)
+            }
+            Err(FE::SinkOverflow) => {
+                let mut buf = alloc::vec::Vec::new();
+                let n = self.field(name, value, &mut buf)?;
+                writer.write_all(&buf)?;
+                Ok(n)
+            }
+            Err(e) => Err(FormWriteError::Form(e)),
+        }
+    }
 }
 #[doc(hidden)]
 #[macro_export]
@@ -855,6 +941,12 @@ macro_rules! impl_form_stream_encoder {
             fn wire_written(&self) -> u64 { let $s = self; $target.wire_written() }
             #[inline(always)]
             fn reset(&mut self) { let $s = self; $target.reset() }
+            #[cfg(feature = "std")]
+            #[inline(always)]
+            fn write_field_vectored<W: std::io::Write>(&mut self, name: &[u8], value: &[u8], writer: &mut W) -> Result<usize, $crate::form::FormWriteError> {
+                let $s = self;
+                $target.write_field_vectored(name, value, writer)
+            }
         }
     };
 }
@@ -943,15 +1035,15 @@ impl<W, E> FormWriter<W, E> {
 }
 #[cfg(feature = "std")]
 impl<W: std::io::Write, E: FormStreamEncoder> FormWriter<W, E> {
-    #[doc = "Encodes and writes one `(name, value)` pair to the underlying writer, returning wire bytes written."]
+    #[doc = "Encodes and writes one `(name, value)` pair to the underlying writer using stack staging or zero-copy vectored [`std::io::IoSlice`] I/O, returning wire bytes written."]
     #[inline]
     pub fn field(&mut self, name: &[u8], value: &[u8]) -> Result<usize, FormWriteError> {
-        self.io.run_sink(|s| self.encoder.field(name, value, s))
+        self.encoder.write_field_vectored(name, value, self.io.get_mut())
     }
     #[doc = "Encodes and writes an iterator of `(name, value)` pairs, returning total wire bytes written."]
     #[inline]
     pub fn fields<'a>(&mut self, iter: impl IntoIterator<Item = (&'a [u8], &'a [u8])>) -> Result<usize, FormWriteError> {
-        self.io.run_sink(|s| {
+        self.io.run_stack_sink::<512, _, _, _>(|s| {
             let mut total = 0usize;
             for (n, v) in iter {
                 total = total.saturating_add(self.encoder.field(n, v, s)?);
