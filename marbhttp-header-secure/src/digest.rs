@@ -105,6 +105,17 @@ fn advance_past_dict_member(s: &[u8], i: usize) -> &[u8] {
         _ => b"",
     }
 }
+#[inline]
+fn next_dict_key<'a>(rest: &mut &'a [u8]) -> Option<(&'a [u8], &'a [u8], usize)> {
+    let s = *rest;
+    let i = skip_ows(s, 0);
+    if i >= s.len() {
+        *rest = b"";
+        return None;
+    }
+    let eq = _swar::find_byte_from_swar(s, i, b'=')?;
+    Some((s, &s[i..eq], eq))
+}
 /// Zero-copy fused iterator over validated [`DigestEntry`] items in a `Content-Digest` or `Repr-Digest` header.
 #[derive(Clone, Debug)]
 pub struct DigestIter<'a> {
@@ -114,19 +125,11 @@ impl<'a> Iterator for DigestIter<'a> {
     type Item = DigestEntry<'a>;
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let s = self.rest;
-        let i = skip_ows(s, 0);
-        if i >= s.len() {
-            self.rest = b"";
-            return None;
-        }
-        let eq = _swar::find_byte_from_swar(s, i, b'=')?;
-        let algorithm = &s[i..eq];
+        let (s, algorithm, eq) = next_dict_key(&mut self.rest)?;
         let vstart = eq + 2;
         let vend = _swar::find_byte_from_swar(s, vstart, b':')?;
-        let value = &s[vstart..vend];
         self.rest = advance_past_dict_member(s, vend + 1);
-        Some(DigestEntry { algorithm, value })
+        Some(DigestEntry { algorithm, value: &s[vstart..vend] })
     }
 }
 impl core::iter::FusedIterator for DigestIter<'_> {}
@@ -139,18 +142,8 @@ impl<'a> Iterator for WantDigestIter<'a> {
     type Item = DigestPreference<'a>;
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let s = self.rest;
-        let i = skip_ows(s, 0);
-        if i >= s.len() {
-            self.rest = b"";
-            return None;
-        }
-        let eq = _swar::find_byte_from_swar(s, i, b'=')?;
-        let algorithm = &s[i..eq];
-        let mut p = eq + 1;
-        if s.get(p) == Some(&b'-') {
-            p += 1;
-        }
+        let (s, algorithm, eq) = next_dict_key(&mut self.rest)?;
+        let mut p = eq + 1 + usize::from(s.get(eq + 1) == Some(&b'-'));
         let mut weight = 0u8;
         let dstart = p;
         while let Some(&b) = s.get(p) {
@@ -185,10 +178,10 @@ fn validate_dict_with<const STRICT: bool>(input: &[u8], check: fn(BareItem<'_>) 
     ensure!(!deprecated, DigestError::DeprecatedAlgorithm);
     Ok(())
 }
-#[inline(always)]
-fn scan_sfv_key_eq(input: &[u8], i: usize) -> Option<usize> {
-    let end = sfv::scan_key_end(input, i)?;
-    (input.get(end) == Some(&b'=')).then_some(end)
+crate::priv_fns! {
+    #[inline(always)] fn scan_sfv_key_eq(input: &[u8], i: usize) -> Option<usize> => { let end = sfv::scan_key_end(input, i)?; (input.get(end) == Some(&b'=')).then_some(end) };
+    #[inline] fn encode_digest_list_dyn[T](items: &[T], est: impl Fn(&T) -> usize, emit: impl FnMut(&T, &mut dyn ByteSink) -> Result<(), DigestError>, out: &mut dyn ByteSink) -> Result<usize, DigestError> =>
+        { ensure!(!items.is_empty(), DigestError::Empty); if out.is_unbounded() { out.reserve(items.iter().map(est).sum()); } write_atomic(out, |s| write_separated(s, items, b", ", emit)) };
 }
 #[inline]
 fn validate_dict_fast<const STRICT: bool>(input: &[u8], parse_val: impl Fn(&[u8], usize, usize) -> Option<(usize, bool)>) -> Option<Result<(), DigestError>> {
@@ -340,14 +333,6 @@ def_digest_dict_header! {
     /// ```
     pub struct WantUnencodedDigest (b"want-unencoded-digest", validate_want_digest_dict, WantDigestIter, u8, weight);
 }
-#[inline]
-fn encode_digest_list_dyn<T>(items: &[T], est: impl Fn(&T) -> usize, emit: impl FnMut(&T, &mut dyn ByteSink) -> Result<(), DigestError>, out: &mut dyn ByteSink) -> Result<usize, DigestError> {
-    ensure!(!items.is_empty(), DigestError::Empty);
-    if out.is_unbounded() {
-        out.reserve(items.iter().map(est).sum());
-    }
-    write_atomic(out, |s| write_separated(s, items, b", ", emit))
-}
 #[inline(never)]
 fn encode_digests_dyn(entries: &[DigestEntry<'_>], out: &mut dyn ByteSink) -> Result<usize, DigestError> {
     encode_digest_list_dyn(
@@ -364,6 +349,8 @@ fn encode_digests_dyn(entries: &[DigestEntry<'_>], out: &mut dyn ByteSink) -> Re
 crate::pub_getters! {
     "Transactionally encodes a non-empty slice of [`DigestEntry`] items as an RFC 9530 SFV dictionary into `out`." =>
         fn encode_digests[S: ByteSink + ?Sized](entries: &[DigestEntry<'_>], out: &mut S) -> Result<usize, DigestError> = encode_digests_dyn(entries, &mut crate::sink::DynSinkRef(out));
+    "Transactionally encodes a non-empty slice of [`DigestPreference`] items (`0..=10`) as an RFC 9530 SFV dictionary into `out`." =>
+        fn encode_want_digests[S: ByteSink + ?Sized](prefs: &[DigestPreference<'_>], out: &mut S) -> Result<usize, DigestError> = encode_want_digests_dyn(prefs, &mut crate::sink::DynSinkRef(out));
 }
 #[inline(never)]
 fn encode_want_digests_dyn(prefs: &[DigestPreference<'_>], out: &mut dyn ByteSink) -> Result<usize, DigestError> {
@@ -378,8 +365,4 @@ fn encode_want_digests_dyn(prefs: &[DigestPreference<'_>], out: &mut dyn ByteSin
         },
         out,
     )
-}
-crate::pub_getters! {
-    "Transactionally encodes a non-empty slice of [`DigestPreference`] items (`0..=10`) as an RFC 9530 SFV dictionary into `out`." =>
-        fn encode_want_digests[S: ByteSink + ?Sized](prefs: &[DigestPreference<'_>], out: &mut S) -> Result<usize, DigestError> = encode_want_digests_dyn(prefs, &mut crate::sink::DynSinkRef(out));
 }

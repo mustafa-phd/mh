@@ -209,21 +209,20 @@ impl H2Connection {
     #[inline]
     pub(crate) fn validate_recv_window_inc(&mut self, stream_id: u32, increment: u32) -> Result<(), H2Error> {
         ensure!(increment != 0 && increment <= MAX_WINDOW_SIZE, H2Error::WindowOverflow);
-        let cur = if stream_id == 0 {
-            self.conn_recv_window
+        if stream_id == 0 {
+            return crate::lifecycle::validate_window_inc(self.conn_recv_window, increment);
+        }
+        let (local_iws, pending_peak) = (self.active_initial_window_size(), self.pending_local_iws_peak_delta());
+        let e = self.active_stream_mut(stream_id)?;
+        ensure!(e.state != StreamState::ReservedLocal, H2Error::ProtocolError);
+        let cur = if e.state == StreamState::ReservedRemote {
+            let eff = (e.recv_window as i64) + ((local_iws as i64) - (e.send_window as i64));
+            ensure!((i32::MIN as i64..=MAX_WINDOW_SIZE as i64).contains(&eff), H2Error::WindowOverflow);
+            eff as i32
         } else {
-            let local_iws = self.active_initial_window_size();
-            let e = self.active_stream_mut(stream_id)?;
-            ensure!(e.state != StreamState::ReservedLocal, H2Error::ProtocolError);
-            if e.state == StreamState::ReservedRemote {
-                let eff = (e.recv_window as i64) + ((local_iws as i64) - (e.send_window as i64));
-                ensure!((i32::MIN as i64..=MAX_WINDOW_SIZE as i64).contains(&eff), H2Error::WindowOverflow);
-                eff as i32
-            } else {
-                e.recv_window
-            }
+            e.recv_window
         };
-        crate::lifecycle::validate_window_inc(cur, increment)
+        crate::lifecycle::validate_window_inc_with_peak(cur, increment, pending_peak)
     }
     /// Transactionally replenishes the connection or stream receive window and encodes `WINDOW_UPDATE` into `out`.
     pub fn send_window_update(&mut self, stream_id: u32, increment: u32, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {

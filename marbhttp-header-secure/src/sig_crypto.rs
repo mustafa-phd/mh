@@ -33,12 +33,11 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 }
 crate::pub_getters! {
     "Alias for [`ct_eq`]: compares two byte slices in constant time without early exit on mismatch." => fn constant_time_eq(a: &[u8], b: &[u8]) -> bool = ct_eq(a, b);
+    fn ed25519_public_key(seed: &[u8; 32]) -> [u8; 32] =>
+        { let (_h, a) = ed25519_expand_seed(seed); Point::scalar_mul_base(&a.0).to_bytes() }, "Derives the 32-byte RFC 8032 Ed25519 public key from a 32-byte private seed.";
 }
-#[inline(always)]
-fn zeroize_slice<T: Copy>(buf: &mut [T], zero: T) {
-    buf.fill(zero);
-    core::hint::black_box(buf);
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+crate::priv_fns! {
+    #[inline(always)] fn zeroize_slice[T: Copy](buf: &mut [T], zero: T) => { buf.fill(zero); core::hint::black_box(buf); core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst); };
 }
 #[inline]
 fn update_blocks<const B: usize>(block: &mut [u8; B], block_len: &mut usize, mut data: &[u8], mut compress: impl FnMut(&[u8; B])) {
@@ -485,14 +484,13 @@ impl Sha384 {
         "Creates a new SHA-384 streaming hasher." => const fn new() -> Self = Self { inner: Sha512::from_iv(Self::INIT) };
         "Resets the hasher state to its initial value for reuse." => fn reset(&mut self) = self.inner.reset_with_iv(Self::INIT);
         "Feeds `data` into the SHA-384 hasher." => fn update(&mut self, data: &[u8]) = self.inner.update(data);
+        #[inline] fn finalize_reset(&mut self) -> [u8; 48] => { let mut state = self.inner.finalize_state_reset(Self::INIT); let out = Self::encode_state(&state); zeroize_slice(&mut state, 0u64); out },
+            "Finalizes the SHA-384 computation, returns the 48-byte digest, and resets the hasher for reuse.";
+        #[inline] fn digest(data: &[u8]) -> [u8; 48] =>
+            { let mut state = Sha512::digest_state_with_iv(Self::INIT, data); let out = Self::encode_state(&state); zeroize_slice(&mut state, 0u64); out }, "Computes the SHA-384 digest of `data` in one shot.";
     }
-    #[inline]
-    fn encode_state(state: &[u64; 8]) -> [u8; 48] {
-        let mut out = [0u8; 48];
-        for (dst, &word) in out.as_chunks_mut::<8>().0.iter_mut().zip(&state[..6]) {
-            *dst = word.to_be_bytes();
-        }
-        out
+    crate::priv_fns! {
+        #[inline] fn encode_state(state: &[u64; 8]) -> [u8; 48] => { let mut out = [0u8; 48]; for (dst, &word) in out.as_chunks_mut::<8>().0.iter_mut().zip(&state[..6]) { *dst = word.to_be_bytes(); } out };
     }
     /// Finalizes the SHA-384 computation and returns the 48-byte digest.
     #[inline]
@@ -501,22 +499,6 @@ impl Sha384 {
         let state = &mut self.inner.state;
         finalize_blocks::<128, 112>(&mut self.inner.block, &mut self.inner.block_len, &len_be, |blk| Sha512::compress(state, blk));
         Self::encode_state(&self.inner.state)
-    }
-    /// Finalizes the SHA-384 computation, returns the 48-byte digest, and resets the hasher for reuse.
-    #[inline]
-    pub fn finalize_reset(&mut self) -> [u8; 48] {
-        let mut state = self.inner.finalize_state_reset(Self::INIT);
-        let out = Self::encode_state(&state);
-        zeroize_slice(&mut state, 0u64);
-        out
-    }
-    /// Computes the SHA-384 digest of `data` in one shot.
-    #[inline]
-    pub fn digest(data: &[u8]) -> [u8; 48] {
-        let mut state = Sha512::digest_state_with_iv(Self::INIT, data);
-        let out = Self::encode_state(&state);
-        zeroize_slice(&mut state, 0u64);
-        out
     }
 }
 // ============================================================================
@@ -568,21 +550,14 @@ impl Fe {
         r1 += (t0 >> 51) as u64;
         Self([r0, r1, r2, r3, r4])
     }
-    #[inline(always)]
-    const fn add(self, rhs: Self) -> Self {
-        Self([self.0[0] + rhs.0[0], self.0[1] + rhs.0[1], self.0[2] + rhs.0[2], self.0[3] + rhs.0[3], self.0[4] + rhs.0[4]])
-    }
-    #[inline(always)]
-    const fn sub2(self, rhs: Self) -> Self {
-        Self([self.0[0] + TWO_P0 - rhs.0[0], self.0[1] + TWO_PN - rhs.0[1], self.0[2] + TWO_PN - rhs.0[2], self.0[3] + TWO_PN - rhs.0[3], self.0[4] + TWO_PN - rhs.0[4]])
-    }
-    #[inline(always)]
-    const fn sub(self, rhs: Self) -> Self {
-        Self([self.0[0] + FOUR_P0 - rhs.0[0], self.0[1] + FOUR_PN - rhs.0[1], self.0[2] + FOUR_PN - rhs.0[2], self.0[3] + FOUR_PN - rhs.0[3], self.0[4] + FOUR_PN - rhs.0[4]])
-    }
-    #[inline(always)]
-    const fn neg(self) -> Self {
-        Self::ZERO.sub2(self)
+    crate::priv_fns! {
+        #[inline(always)] const fn add(self, rhs: Self) -> Self => Self([self.0[0] + rhs.0[0], self.0[1] + rhs.0[1], self.0[2] + rhs.0[2], self.0[3] + rhs.0[3], self.0[4] + rhs.0[4]]);
+        #[inline(always)] const fn neg(self) -> Self => Self::ZERO.sub2(self);
+        #[inline(always)] const fn sub2(self, rhs: Self) -> Self =>
+            Self([self.0[0] + TWO_P0 - rhs.0[0], self.0[1] + TWO_PN - rhs.0[1], self.0[2] + TWO_PN - rhs.0[2], self.0[3] + TWO_PN - rhs.0[3], self.0[4] + TWO_PN - rhs.0[4]]);
+        #[inline(always)] const fn sub(self, rhs: Self) -> Self =>
+            Self([self.0[0] + FOUR_P0 - rhs.0[0], self.0[1] + FOUR_PN - rhs.0[1], self.0[2] + FOUR_PN - rhs.0[2], self.0[3] + FOUR_PN - rhs.0[3], self.0[4] + FOUR_PN - rhs.0[4]]);
+        const fn sq_n(mut self, n: usize) -> Self => { let mut i = 0usize; while i < n { self = self.sq(); i += 1; } self };
     }
     #[inline]
     const fn mul(self, rhs: Self) -> Self {
@@ -603,14 +578,6 @@ impl Fe {
         let [a0_2, a1_2, a3_19, a4_19] = [a0 * 2, a1 * 2, a3 * 19, a4 * 19];
         let [a3_38, a4_38] = [a3_19 * 2, a4_19 * 2];
         Self::reduce_u128([a0 * a0 + a1 * a4_38 + a2 * a3_38, a0_2 * a1 + a2 * a4_38 + a3 * a3_19, a0_2 * a2 + a1 * a1 + a3 * a4_38, a0_2 * a3 + a1_2 * a2 + a4 * a4_19, a0_2 * a4 + a1_2 * a3 + a2 * a2])
-    }
-    const fn sq_n(mut self, n: usize) -> Self {
-        let mut i = 0usize;
-        while i < n {
-            self = self.sq();
-            i += 1;
-        }
-        self
     }
     /// Computes `self^((p - 5) / 8) = self^(2^252 - 3)`.
     const fn pow22523(self) -> Self {
@@ -684,13 +651,9 @@ struct NielsPoint {
 }
 impl NielsPoint {
     const IDENTITY: Self = Self { y_plus_x: Fe::ONE, y_minus_x: Fe::ONE, xy2d: Fe::ZERO };
-    #[inline(always)]
-    const fn from_affine(x: Fe, y: Fe) -> Self {
-        Self { y_plus_x: y.add(x), y_minus_x: y.sub2(x), xy2d: x.mul(y).mul(Fe::D2) }
-    }
-    #[inline(always)]
-    const fn neg(self) -> Self {
-        Self { y_plus_x: self.y_minus_x, y_minus_x: self.y_plus_x, xy2d: self.xy2d.neg() }
+    crate::priv_fns! {
+        #[inline(always)] const fn from_affine(x: Fe, y: Fe) -> Self => Self { y_plus_x: y.add(x), y_minus_x: y.sub2(x), xy2d: x.mul(y).mul(Fe::D2) };
+        #[inline(always)] const fn neg(self) -> Self => Self { y_plus_x: self.y_minus_x, y_minus_x: self.y_plus_x, xy2d: self.xy2d.neg() };
     }
     #[inline(always)]
     fn ct_select(a: Self, b: Self, choice: u64) -> Self {
@@ -708,13 +671,9 @@ struct CachedPoint {
 }
 impl CachedPoint {
     const IDENTITY: Self = Self { y_minus_x: Fe::ONE, y_plus_x: Fe::ONE, z2: Fe([2, 0, 0, 0, 0]), t2d: Fe::ZERO };
-    #[inline]
-    const fn from_point(p: Point) -> Self {
-        Self { y_minus_x: p.y.sub(p.x), y_plus_x: p.y.add(p.x), z2: p.z.add(p.z), t2d: p.t.mul(Fe::D2) }
-    }
-    #[inline(always)]
-    const fn neg(self) -> Self {
-        Self { y_minus_x: self.y_plus_x, y_plus_x: self.y_minus_x, z2: self.z2, t2d: self.t2d.neg() }
+    crate::priv_fns! {
+        #[inline] const fn from_point(p: Point) -> Self => Self { y_minus_x: p.y.sub(p.x), y_plus_x: p.y.add(p.x), z2: p.z.add(p.z), t2d: p.t.mul(Fe::D2) };
+        #[inline(always)] const fn neg(self) -> Self => Self { y_minus_x: self.y_plus_x, y_plus_x: self.y_minus_x, z2: self.z2, t2d: self.t2d.neg() };
     }
 }
 /// Extended twisted Edwards point `(X : Y : Z : T)` with `x = X/Z`, `y = Y/Z`, `x*y = T/Z`.
@@ -811,9 +770,10 @@ impl Point {
         let e = self.x.add(self.y).sq().sub(h);
         Self { x: e.mul(f), y: g.mul(h), z: f.mul(g), t: if WITH_T { e.mul(h) } else { Fe::ZERO } }
     }
-    #[inline]
-    const fn double(self) -> Self {
-        self.double_inner::<true>()
+    crate::priv_fns! {
+        #[inline] const fn double(self) -> Self => self.double_inner::<true>();
+        #[inline] const fn neg(self) -> Self => Self { x: self.x.neg(), y: self.y, z: self.z, t: self.t.neg() };
+        fn to_bytes(self) -> [u8; 32] => { let z_inv = self.z.invert(); let x = self.x.mul(z_inv); let y = self.y.mul(z_inv); let mut out = y.to_bytes(); out[31] |= (x.to_bytes()[0] & 1) << 7; out };
     }
     /// Doubling without computing `T` (safe when immediately followed by another doubling).
     #[inline]
@@ -845,10 +805,6 @@ impl Point {
         let g = d.add(c);
         let h = b.add(a);
         Self { x: e.mul(f), y: g.mul(h), z: f.mul(g), t: e.mul(h) }
-    }
-    #[inline]
-    const fn neg(self) -> Self {
-        Self { x: self.x.neg(), y: self.y, z: self.z, t: self.t.neg() }
     }
     fn build_wnaf_table(self) -> [CachedPoint; 8] {
         let mut table = [CachedPoint::IDENTITY; 8];
@@ -982,14 +938,6 @@ impl Point {
             acc = if (n1[i] | n2[i]) == 0 { acc.double_no_t() } else { acc.double() };
         }
         acc
-    }
-    fn to_bytes(self) -> [u8; 32] {
-        let z_inv = self.z.invert();
-        let x = self.x.mul(z_inv);
-        let y = self.y.mul(z_inv);
-        let mut out = y.to_bytes();
-        out[31] |= (x.to_bytes()[0] & 1) << 7;
-        out
     }
     /// Strict RFC 8032 §5.1.3 point decompression.
     fn from_bytes(bytes: &[u8; 32]) -> Option<Self> {
@@ -1171,11 +1119,6 @@ fn ed25519_expand_seed(seed: &[u8; 32]) -> (crate::auth::ZeroizeBuf<64>, crate::
     a.0[0] &= 248;
     a.0[31] = (a.0[31] & 127) | 64;
     (h, a)
-}
-/// Derives the 32-byte RFC 8032 Ed25519 public key from a 32-byte private seed.
-pub fn ed25519_public_key(seed: &[u8; 32]) -> [u8; 32] {
-    let (_h, a) = ed25519_expand_seed(seed);
-    Point::scalar_mul_base(&a.0).to_bytes()
 }
 /// Signs `msg` with a 32-byte RFC 8032 Ed25519 private seed, returning the 64-byte signature `(R || S)`.
 pub fn ed25519_sign(seed: &[u8; 32], msg: &[u8]) -> [u8; 64] {

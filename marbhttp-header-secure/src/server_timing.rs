@@ -102,21 +102,12 @@ impl<'a> ServerTimingMetric<'a> {
         #[inline(always)] const fn new(name: &'a [u8]) -> Self => Self { name, dur: None, desc: None, desc_quoted: false }, "Creates a new [`ServerTimingMetric`] with `name` and no parameters.";
         "Returns `dur` parsed into integer microseconds, or `None` if absent or overflowing `u64`." => dur_micros(&self) -> Option<u64> = self.dur.and_then(parse_duration_micros);
         #[inline(always)] "Sets the `dur` parameter (decimal milliseconds slice, e.g. `b\"12.5\"`)." => const fn with_dur(mut self, dur: &'a [u8]) -> Self = { self.dur = Some(dur); self };
+        #[inline(always)] const fn with_desc(mut self, desc: &'a [u8]) -> Self =>
+            { self.desc = Some(desc); self.desc_quoted = false; self }, "Sets the `desc` parameter (automatically quoted on encode if not a bare `token`).";
     }
-    /// Sets the `desc` parameter (automatically quoted on encode if not a bare `token`).
-    #[inline(always)]
-    pub const fn with_desc(mut self, desc: &'a [u8]) -> Self {
-        self.desc = Some(desc);
-        self.desc_quoted = false;
-        self
-    }
-    #[inline]
-    fn validate_head(&self) -> Result<(), ServerTimingError> {
-        ensure!(!self.name.is_empty() && is_tchar(self.name), ServerTimingError::InvalidName);
-        if let Some(d) = self.dur {
-            ensure!(is_valid_duration(d), ServerTimingError::InvalidDuration);
-        }
-        Ok(())
+    crate::priv_fns! {
+        #[inline] fn validate_head(&self) -> Result<(), ServerTimingError> =>
+            { ensure!(!self.name.is_empty() && is_tchar(self.name), ServerTimingError::InvalidName); if let Some(d) = self.dur { ensure!(is_valid_duration(d), ServerTimingError::InvalidDuration); } Ok(()) };
     }
     #[inline]
     fn write_validated(&self, s: &mut dyn ByteSink) -> Result<(), ServerTimingError> {
@@ -291,6 +282,10 @@ impl core::iter::FusedIterator for ServerTimingIter<'_> {}
 crate::pub_getters! {
     #[inline(always)] const fn parse_server_timing(input: &[u8]) -> ServerTimingIter<'_> =>
         ServerTimingIter { raw: input, pos: 0, started: false, done: false }, "Parses a W3C `Server-Timing` header value into a zero-copy [`ServerTimingIter`].";
+    "Validates and transactionally encodes a slice of [`ServerTimingMetric`] items into `out`." =>
+        fn encode_server_timing[S: ByteSink + ?Sized](metrics: &[ServerTimingMetric<'_>], out: &mut S) -> Result<usize, ServerTimingError> = encode_server_timing_dyn(metrics, &mut crate::sink::DynSinkRef(out));
+    "Validates and transactionally encodes a list of `Timing-Allow-Origin` entries into `out`." =>
+        fn encode_timing_allow_origin[S: ByteSink + ?Sized](origins: &[&[u8]], out: &mut S) -> Result<usize, ServerTimingError> = encode_timing_allow_origin_dyn(origins, &mut crate::sink::DynSinkRef(out));
 }
 #[inline(never)]
 fn encode_server_timing_dyn(metrics: &[ServerTimingMetric<'_>], out: &mut dyn ByteSink) -> Result<usize, ServerTimingError> {
@@ -302,10 +297,6 @@ fn encode_server_timing_dyn(metrics: &[ServerTimingMetric<'_>], out: &mut dyn By
             m.write_validated(s)
         })
     })
-}
-crate::pub_getters! {
-    "Validates and transactionally encodes a slice of [`ServerTimingMetric`] items into `out`." =>
-        fn encode_server_timing[S: ByteSink + ?Sized](metrics: &[ServerTimingMetric<'_>], out: &mut S) -> Result<usize, ServerTimingError> = encode_server_timing_dyn(metrics, &mut crate::sink::DynSinkRef(out));
 }
 /// Zero-copy validated W3C `Server-Timing` header wrapper implementing [`crate::TypedHeader`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -412,30 +403,13 @@ impl<'a> TimingAllowOrigin<'a> {
             Ok(Self::Origins(s))
         }
     }
-    /// Returns `true` if `origin` is permitted by this `Timing-Allow-Origin` policy.
-    #[inline]
-    pub fn allows(&self, origin: &[u8]) -> bool {
-        match *self {
-            Self::Any => true,
-            Self::Origins(_) => self.iter().any(|o| o == origin),
-        }
-    }
-    /// Returns an iterator over the allowed origin entries (`b"*"` for [`Self::Any`]).
-    #[inline(always)]
-    pub const fn iter(&self) -> TimingAllowOriginIter<'a> {
-        match *self {
-            Self::Any => TimingAllowOriginIter { rem: b"*" },
-            Self::Origins(raw) => TimingAllowOriginIter { rem: raw },
-        }
-    }
-    /// Transactionally encodes this `Timing-Allow-Origin` header into `out`.
-    #[inline]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, ServerTimingError> {
-        let wire = match *self {
-            Self::Any => b"*".as_slice(),
-            Self::Origins(raw) => raw,
-        };
-        write_atomic_slice(out, wire)
+    crate::pub_getters! {
+        #[inline] fn allows(&self, origin: &[u8]) -> bool =>
+            match *self { Self::Any => true, Self::Origins(_) => self.iter().any(|o| o == origin), }, "Returns `true` if `origin` is permitted by this `Timing-Allow-Origin` policy.";
+        #[inline(always)] const fn iter(&self) -> TimingAllowOriginIter<'a> => match *self { Self::Any => TimingAllowOriginIter { rem: b"*" }, Self::Origins(raw) => TimingAllowOriginIter { rem: raw }, },
+            "Returns an iterator over the allowed origin entries (`b\"*\"` for [`Self::Any`]).";
+        #[inline] fn encode[S: ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, ServerTimingError> =>
+            { let wire = match *self { Self::Any => b"*".as_slice(), Self::Origins(raw) => raw, }; write_atomic_slice(out, wire) }, "Transactionally encodes this `Timing-Allow-Origin` header into `out`.";
     }
 }
 crate::typed::impl_typed_headers! {
@@ -457,8 +431,4 @@ fn encode_timing_allow_origin_dyn(origins: &[&[u8]], out: &mut dyn ByteSink) -> 
             Ok(dst.try_extend_from_slice(orig)?)
         })
     })
-}
-crate::pub_getters! {
-    "Validates and transactionally encodes a list of `Timing-Allow-Origin` entries into `out`." =>
-        fn encode_timing_allow_origin[S: ByteSink + ?Sized](origins: &[&[u8]], out: &mut S) -> Result<usize, ServerTimingError> = encode_timing_allow_origin_dyn(origins, &mut crate::sink::DynSinkRef(out));
 }

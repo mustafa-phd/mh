@@ -156,13 +156,9 @@ impl CspDirective {
         };
         candidate.filter(|d| eq_ascii_ci_fast(name, d.as_bytes()))
     }
-    /// Returns the canonical lowercase wire directive name as `&'static str`.
-    #[inline(always)]
-    pub const fn as_str(self) -> &'static str {
-        match core::str::from_utf8(self.as_bytes()) {
-            Ok(s) => s,
-            Err(_) => "",
-        }
+    crate::pub_getters! {
+        #[inline(always)] const fn as_str(self) -> &'static str =>
+            match core::str::from_utf8(self.as_bytes()) { Ok(s) => s, Err(_) => "", }, "Returns the canonical lowercase wire directive name as `&'static str`.";
     }
 }
 impl fmt::Display for CspDirective {
@@ -213,14 +209,9 @@ crate::doc_enum! {
     }
 }
 impl CspHashAlgorithm {
-    /// Returns the wire prefix before the base64 digest bytes.
-    #[inline(always)]
-    pub const fn prefix_bytes(self) -> &'static [u8] {
-        match self {
-            Self::Sha256 => b"'sha256-",
-            Self::Sha384 => b"'sha384-",
-            Self::Sha512 => b"'sha512-",
-        }
+    crate::pub_getters! {
+        #[inline(always)] const fn prefix_bytes(self) -> &'static [u8] =>
+            match self { Self::Sha256 => b"'sha256-", Self::Sha384 => b"'sha384-", Self::Sha512 => b"'sha512-", }, "Returns the wire prefix before the base64 digest bytes.";
     }
 }
 crate::doc_enum! {
@@ -239,17 +230,16 @@ impl From<CspKeyword> for CspSource<'_> {
         Self::Keyword(kw)
     }
 }
-#[inline(always)]
-const fn is_csp_ws(b: u8) -> bool {
-    b == b' ' || b == b'\t'
-}
-#[inline(always)]
-const fn is_csp_name_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'-'
-}
-#[inline(always)]
-const fn is_csp_allowed_wire_byte(b: u8) -> bool {
-    (b >= 0x20 && b <= 0x7e) || b == b'\t'
+crate::priv_fns! {
+    #[inline(always)] const fn is_csp_ws(b: u8) -> bool => b == b' ' || b == b'\t';
+    #[inline(always)] const fn is_csp_name_byte(b: u8) -> bool => b.is_ascii_alphanumeric() || b == b'-';
+    #[inline(always)] const fn is_csp_allowed_wire_byte(b: u8) -> bool => (b >= 0x20 && b <= 0x7e) || b == b'\t';
+    #[cold] #[inline(never)] fn b64_err_or_ctl(tail: &[u8]) -> CspError => { for &b in tail { crate::ret_if!(!is_csp_allowed_wire_byte(b), CspError::InvalidControlByte); } CspError::InvalidSource };
+    #[inline] fn validate_b64_token(val: &[u8]) -> Result<(), CspError> => { crate::ret_if!(base64::is_valid_csp_token(val), Ok(())); Err(b64_err_or_ctl(val)) };
+    #[inline(always)] fn skip_alnum_swar(bytes: &[u8], mut i: usize) -> usize =>
+        { while i + 8 <= bytes.len() { let m = swar_bad_alnum8(read_le_u64(bytes, i)); crate::ret_if!(m != 0, i + (m.trailing_zeros() >> 3) as usize); i += 8; } i };
+    #[inline(always)] fn split_directive_seg(seg: &[u8]) -> Option<(&[u8], &[u8])> =>
+        { let trimmed = trim_ows(seg); crate::ret_if!(trimmed.is_empty(), None); let name_end = find_csp_ws(trimmed); Some((&trimmed[..name_end], trim_ows(&trimmed[name_end..]))) };
 }
 #[inline(always)]
 fn split_next_byte<'a>(rest: &mut &'a [u8], delim: u8) -> Option<&'a [u8]> {
@@ -260,23 +250,6 @@ fn split_next_byte<'a>(rest: &mut &'a [u8], delim: u8) -> Option<&'a [u8]> {
     };
     *rest = tail;
     Some(seg)
-}
-#[cold]
-#[inline(never)]
-fn b64_err_or_ctl(tail: &[u8]) -> CspError {
-    for &b in tail {
-        crate::ret_if!(!is_csp_allowed_wire_byte(b), CspError::InvalidControlByte);
-    }
-    CspError::InvalidSource
-}
-#[inline(always)]
-fn skip_alnum_swar(bytes: &[u8], mut i: usize) -> usize {
-    while i + 8 <= bytes.len() {
-        let m = swar_bad_alnum8(read_le_u64(bytes, i));
-        crate::ret_if!(m != 0, i + (m.trailing_zeros() >> 3) as usize);
-        i += 8;
-    }
-    i
 }
 #[inline]
 fn validate_directive_name(name: &[u8]) -> Result<(), CspError> {
@@ -310,11 +283,6 @@ fn validate_raw_source(src: &[u8]) -> Result<(), CspError> {
         i += 1;
     }
     Ok(())
-}
-#[inline]
-fn validate_b64_token(val: &[u8]) -> Result<(), CspError> {
-    crate::ret_if!(base64::is_valid_csp_token(val), Ok(()));
-    Err(b64_err_or_ctl(val))
 }
 /// Validates a W3C CSP Level 3 serialized policy list in a single SIMD/SWAR-accelerated pass.
 fn validate_csp_wire(input: &[u8]) -> Result<(), CspError> {
@@ -424,13 +392,6 @@ impl core::iter::FusedIterator for CspSourceIter<'_> {}
 #[derive(Clone, Debug)]
 pub struct CspDirectiveIter<'a> {
     rest: &'a [u8],
-}
-#[inline(always)]
-fn split_directive_seg(seg: &[u8]) -> Option<(&[u8], &[u8])> {
-    let trimmed = trim_ows(seg);
-    crate::ret_if!(trimmed.is_empty(), None);
-    let name_end = find_csp_ws(trimmed);
-    Some((&trimmed[..name_end], trim_ows(&trimmed[name_end..])))
 }
 impl<'a> Iterator for CspDirectiveIter<'a> {
     type Item = CspDirectiveEntry<'a>;
@@ -635,36 +596,21 @@ impl<S: ByteSink + ?Sized> fmt::Debug for CspBuilder<'_, S> {
     }
 }
 impl<'s, S: ByteSink + ?Sized> CspBuilder<'s, S> {
-    /// Creates a new [`CspBuilder`] targeting `out`.
-    #[inline]
-    pub fn new(out: &'s mut S) -> Self {
-        let start_len = out.len();
-        Self { out, start_len, has_directive_in_policy: false, has_policy: false }
-    }
     crate::pub_getters! {
+        #[inline] fn new(out: &'s mut S) -> Self => { let start_len = out.len(); Self { out, start_len, has_directive_in_policy: false, has_policy: false } }, "Creates a new [`CspBuilder`] targeting `out`.";
+        #[inline] fn directive_name(&mut self, name: &[u8], sources: &[CspSource<'_>]) -> Result<&mut Self, CspError> =>
+            { validate_directive_name(name)?; self.write_directive(name, sources, None) }, "Appends a directive with a validated custom name and zero or more validated [`CspSource`] expressions.";
+        #[inline] fn directive_nonce(&mut self, directive: CspDirective, sources: &[CspSource<'_>], nonce: &[u8]) -> Result<&mut Self, CspError> =>
+            self.write_directive(directive.as_bytes(), sources, Some(CspSource::Nonce(nonce))), "Appends a standard directive with `sources` followed by a validated `'nonce-<nonce>'` source.";
         "Returns the number of bytes written by this builder so far." => bytes_written(&self) -> usize = self.out.len().saturating_sub(self.start_len);
         "Appends a standard directive with one or more validated [`CspSource`] expressions." =>
             fn directive(&mut self, directive: CspDirective, sources: &[CspSource<'_>]) -> Result<&mut Self, CspError> = self.write_directive(directive.as_bytes(), sources, None);
         "Appends a valueless standard directive (e.g. [`CspDirective::UpgradeInsecureRequests`])." =>
             fn flag(&mut self, directive: CspDirective) -> Result<&mut Self, CspError> = self.write_directive(directive.as_bytes(), &[], None);
     }
-    #[inline(always)]
-    fn write_directive(&mut self, name: &[u8], sources: &[CspSource<'_>], extra: Option<CspSource<'_>>) -> Result<&mut Self, CspError> {
-        write_directive_dyn(&mut crate::sink::DynSinkRef(self.out), self.has_directive_in_policy, name, sources, extra)?;
-        self.has_directive_in_policy = true;
-        self.has_policy = true;
-        Ok(self)
-    }
-    /// Appends a directive with a validated custom name and zero or more validated [`CspSource`] expressions.
-    #[inline]
-    pub fn directive_name(&mut self, name: &[u8], sources: &[CspSource<'_>]) -> Result<&mut Self, CspError> {
-        validate_directive_name(name)?;
-        self.write_directive(name, sources, None)
-    }
-    /// Appends a standard directive with `sources` followed by a validated `'nonce-<nonce>'` source.
-    #[inline]
-    pub fn directive_nonce(&mut self, directive: CspDirective, sources: &[CspSource<'_>], nonce: &[u8]) -> Result<&mut Self, CspError> {
-        self.write_directive(directive.as_bytes(), sources, Some(CspSource::Nonce(nonce)))
+    crate::priv_fns! {
+        #[inline(always)] fn write_directive(&mut self, name: &[u8], sources: &[CspSource<'_>], extra: Option<CspSource<'_>>) -> Result<&mut Self, CspError> =>
+            { write_directive_dyn(&mut crate::sink::DynSinkRef(self.out), self.has_directive_in_policy, name, sources, extra)?; self.has_directive_in_policy = true; self.has_policy = true; Ok(self) };
     }
     /// Appends a standard directive with `sources` followed by a validated hash source (`'sha256-...'`, `'sha384-...'`, or `'sha512-...'`).
     #[inline]

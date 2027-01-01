@@ -103,10 +103,8 @@ crate::doc_struct! {
     }
 }
 impl<'a> CacheRequest<'a> {
-    /// Creates a new borrowed [`CacheRequest`].
-    #[inline]
-    pub const fn new(method: &'a [u8], uri: &'a [u8], headers: &'a [(&'a [u8], &'a [u8])]) -> Self {
-        Self { method, uri, headers }
+    crate::pub_getters! {
+        #[inline] const fn new(method: &'a [u8], uri: &'a [u8], headers: &'a [(&'a [u8], &'a [u8])]) -> Self => Self { method, uri, headers }, "Creates a new borrowed [`CacheRequest`].";
     }
 }
 /// Borrowed HTTP response view supplied to cache policy evaluation and revalidation.
@@ -118,10 +116,8 @@ pub struct CacheResponse<'a> {
     pub headers: &'a [(&'a [u8], &'a [u8])],
 }
 impl<'a> CacheResponse<'a> {
-    /// Creates a new borrowed [`CacheResponse`].
-    #[inline]
-    pub const fn new(status: u16, headers: &'a [(&'a [u8], &'a [u8])]) -> Self {
-        Self { status, headers }
+    crate::pub_getters! {
+        #[inline] const fn new(status: u16, headers: &'a [(&'a [u8], &'a [u8])]) -> Self => Self { status, headers }, "Creates a new borrowed [`CacheResponse`].";
     }
 }
 /// Zero-allocation conditional request headers generated for RFC 9111 §4.3 revalidation.
@@ -141,6 +137,8 @@ impl<'a> RevalidationHeaders<'a> {
 crate::pub_getters! {
     "Returns `true` if `status` is heuristically cacheable per RFC 9110 §15.1 / RFC 9111 §3 (`200`, `203`, `204`, `206`, `300`, `301`, `308`, `404`, `405`, `410`, `414`, `501`)." =>
         const fn is_heuristically_cacheable_status(status: u16) -> bool = matches!(status, 200 | 203 | 204 | 206 | 300 | 301 | 308 | 404 | 405 | 410 | 414 | 501);
+    "Returns `true` if `method` is cacheable by default per RFC 9111 §3 and `draft-ietf-httpbis-safe-method-w-body` (`GET`, `HEAD`, or `QUERY`)." =>
+        const fn is_cacheable_method(method: &[u8]) -> bool = matches!(method, b"GET" | b"HEAD" | b"QUERY");
 }
 /// Returns `true` if `status` is an understood cacheable-eligible HTTP status code (standard RFC 9110 status codes in `200..=599`, excluding `304 Not Modified`).
 #[inline]
@@ -156,10 +154,6 @@ pub const fn is_understood_status(status: u16) -> bool {
         500..=511 => (MASK_5XX & (1u64 << (status - 500))) != 0,
         _ => false,
     }
-}
-crate::pub_getters! {
-    "Returns `true` if `method` is cacheable by default per RFC 9111 §3 and `draft-ietf-httpbis-safe-method-w-body` (`GET`, `HEAD`, or `QUERY`)." =>
-        const fn is_cacheable_method(method: &[u8]) -> bool = matches!(method, b"GET" | b"HEAD" | b"QUERY");
 }
 #[inline]
 const fn expires_from_parts(expires: Option<HttpDate>, invalid: bool) -> ExpiresHeader {
@@ -249,9 +243,20 @@ pub const fn calculate_freshness_lifetime(response_cc: CacheControl, status: u16
     }
     0
 }
-#[inline]
-const fn is_ows(b: u8) -> bool {
-    b == b' ' || b == b'\t'
+crate::priv_fns! {
+    #[inline] const fn is_ows(b: u8) -> bool => b == b' ' || b == b'\t';
+    #[cfg(feature = "alloc")] #[inline] fn push_exact(buf: &mut Vec<u8>, bytes: &[u8]) -> ByteRange => { let off = buf.len() as u32; buf.extend_from_slice(bytes); ByteRange { off, len: bytes.len() as u32 } };
+    #[cfg(feature = "alloc")] #[inline] fn validated_etag_weak_eq(a: &[u8], b: &[u8]) -> bool => a.strip_prefix(b"W/").unwrap_or(a) == b.strip_prefix(b"W/").unwrap_or(b);
+    #[inline(always)] fn lookup_vary_slot['a](slots: &[u8; VARY_SLOT_MAP_LEN], name: &[u8], mut field_at: impl FnMut(usize) -> &'a [u8]) -> Option<usize> =>
+        crate::codec::probe_index_slice(slots, vary_name_hash(name), |k| crate::_swar::eq_ascii_ci(name, field_at(k))).ok();
+    #[inline] fn vary_match_single(field: &[u8], stored_req_headers: &[(&[u8], &[u8])], incoming_req_headers: &[(&[u8], &[u8])]) -> bool =>
+        vary_pair_eq(field, stored_req_headers, find_single_vary_header(field, stored_req_headers), incoming_req_headers, find_single_vary_header(field, incoming_req_headers));
+    #[inline(never)] fn eval_vary_any_multi(sresp: &ScannedResponse<'_>, resp_headers: &[(&[u8], &[u8])]) -> bool =>
+        { let mut fields: [&[u8]; MAX_VARY_FIELDS] = [b""; MAX_VARY_FIELDS]; collect_vary_fields(sresp, resp_headers, &mut fields).1 };
+    #[cfg(feature = "alloc")] #[inline] fn push_normalized_multi_bounded(buf: &mut Vec<u8>, field_name: &[u8], headers: &[(&[u8], &[u8])], max_buf_len: usize) -> Option<ByteRange> =>
+        push_normalized_multi_iter(buf, headers.iter().filter(|&&(name, _)| crate::_swar::eq_ascii_ci(name, field_name)).map(|&(_, val)| val), max_buf_len);
+    #[inline] fn scan_request_headers['a](headers: &'a [(&'a [u8], &'a [u8])]) -> ScannedRequest<'a> =>
+        { let mut out = ScannedRequest::default(); for &(name, val) in headers { out.feed(name, val, true); } out.finalize_cc(); out };
 }
 /// Slice-chunk cursor over the OWS-normalized, comma-combined value of all request headers matching `field_name` (ASCII case-insensitive). Yields whole non-OWS runs and `b" "`/`b", "`
 /// slices instead of individual bytes.
@@ -265,11 +270,9 @@ struct NormalizedChunkIter<'a> {
     saw_any: bool,
 }
 impl<'a> NormalizedChunkIter<'a> {
-    #[inline]
-    fn new(field_name: &'a [u8], headers: &'a [(&'a [u8], &'a [u8])]) -> Self {
-        let mut it = Self { field_name, headers, hdr_idx: 0, cur: b"", pos: 0, pending_sep: false, saw_any: false };
-        it.advance_header();
-        it
+    crate::priv_fns! {
+        #[inline] fn new(field_name: &'a [u8], headers: &'a [(&'a [u8], &'a [u8])]) -> Self =>
+            { let mut it = Self { field_name, headers, hdr_idx: 0, cur: b"", pos: 0, pending_sep: false, saw_any: false }; it.advance_header(); it };
     }
     #[inline]
     fn advance_header(&mut self) -> bool {
@@ -482,10 +485,6 @@ fn build_vary_slot_map(fields: &[&[u8]]) -> [u8; VARY_SLOT_MAP_LEN] {
     }
     tab.0
 }
-#[inline(always)]
-fn lookup_vary_slot<'a>(slots: &[u8; VARY_SLOT_MAP_LEN], name: &[u8], mut field_at: impl FnMut(usize) -> &'a [u8]) -> Option<usize> {
-    crate::codec::probe_index_slice(slots, vary_name_hash(name), |k| crate::_swar::eq_ascii_ci(name, field_at(k))).ok()
-}
 /// Looks up `name` in the `Vary` field set using O(1) length/first-byte filters and an optional slot map.
 #[inline(always)]
 fn match_vary_field_slot<'a>(name: &[u8], vary_count: usize, len_mask: u64, first_mask: u32, slot_map: Option<&[u8; VARY_SLOT_MAP_LEN]>, mut field_at: impl FnMut(usize) -> &'a [u8]) -> Option<usize> {
@@ -540,10 +539,6 @@ fn vary_pair_eq(field: &[u8], a_headers: &[(&[u8], &[u8])], (a_first, a_multi): 
         eq_normalized_multi_pair(field, &a_headers[a_first..], &b_headers[b_first..])
     }
 }
-#[inline]
-fn vary_match_single(field: &[u8], stored_req_headers: &[(&[u8], &[u8])], incoming_req_headers: &[(&[u8], &[u8])]) -> bool {
-    vary_pair_eq(field, stored_req_headers, find_single_vary_header(field, stored_req_headers), incoming_req_headers, find_single_vary_header(field, incoming_req_headers))
-}
 /// Evaluates RFC 9111 §4.1 `Vary` header matching between stored and incoming request headers without allocation.
 ///
 /// - Rejects `Vary: *` (or malformed `Vary` values) by returning `false`.
@@ -596,12 +591,17 @@ struct CompactCacheControl {
 }
 const _: () = assert!(core::mem::size_of::<CompactCacheControl>() == 28);
 impl CompactCacheControl {
-    #[inline(always)]
-    const fn pack_opt(v: Option<u32>, bit: u32) -> (u32, u32) {
-        match v {
-            Some(x) => (bit, x),
-            None => (0, 0),
-        }
+    crate::priv_fns! {
+        #[inline(always)] const fn pack_opt(v: Option<u32>, bit: u32) -> (u32, u32) => match v { Some(x) => (bit, x), None => (0, 0), };
+        #[inline(always)] fn merge_cc(&mut self, other: CacheControl) => { let mut cc = self.to_cc(); cc.merge(other); *self = Self::from_cc(cc); };
+        #[inline(always)] const fn no_cache(self) -> bool => self.to_cc().no_cache();
+        #[inline(always)] const fn immutable(self) -> bool => self.to_cc().immutable();
+        #[inline(always)] const fn must_revalidate(self) -> bool => self.to_cc().must_revalidate();
+        #[inline(always)] const fn proxy_revalidate(self) -> bool => self.to_cc().proxy_revalidate();
+        #[inline(always)] const fn has_s_maxage(self) -> bool => (self.flags & CCC_HAS_S_MAXAGE) != 0;
+        #[inline(always)] const fn stale_while_revalidate(self) -> Option<u32> => self.opt(CCC_HAS_SWR, self.stale_while_revalidate);
+        #[inline(always)] const fn stale_if_error(self) -> Option<u32> => self.opt(CCC_HAS_SIE, self.stale_if_error);
+        #[inline(always)] const fn opt(self, bit: u32, val: u32) -> Option<u32> => if (self.flags & bit) != 0 { Some(val) } else { None };
     }
     #[inline(always)]
     const fn from_cc(cc: CacheControl) -> Self {
@@ -614,14 +614,6 @@ impl CompactCacheControl {
         Self { flags: (cc.raw_flags() as u32) | f1 | f2 | f3 | f4 | f5 | f6, max_age, s_maxage, max_stale, min_fresh, stale_while_revalidate, stale_if_error }
     }
     #[inline(always)]
-    const fn opt(self, bit: u32, val: u32) -> Option<u32> {
-        if (self.flags & bit) != 0 {
-            Some(val)
-        } else {
-            None
-        }
-    }
-    #[inline(always)]
     const fn to_cc(self) -> CacheControl {
         CacheControl::from_raw(
             self.flags as u16,
@@ -632,40 +624,6 @@ impl CompactCacheControl {
             self.opt(CCC_HAS_SWR, self.stale_while_revalidate),
             self.opt(CCC_HAS_SIE, self.stale_if_error),
         )
-    }
-    #[inline(always)]
-    fn merge_cc(&mut self, other: CacheControl) {
-        let mut cc = self.to_cc();
-        cc.merge(other);
-        *self = Self::from_cc(cc);
-    }
-    #[inline(always)]
-    const fn no_cache(self) -> bool {
-        self.to_cc().no_cache()
-    }
-    #[inline(always)]
-    const fn immutable(self) -> bool {
-        self.to_cc().immutable()
-    }
-    #[inline(always)]
-    const fn must_revalidate(self) -> bool {
-        self.to_cc().must_revalidate()
-    }
-    #[inline(always)]
-    const fn proxy_revalidate(self) -> bool {
-        self.to_cc().proxy_revalidate()
-    }
-    #[inline(always)]
-    const fn has_s_maxage(self) -> bool {
-        (self.flags & CCC_HAS_S_MAXAGE) != 0
-    }
-    #[inline(always)]
-    const fn stale_while_revalidate(self) -> Option<u32> {
-        self.opt(CCC_HAS_SWR, self.stale_while_revalidate)
-    }
-    #[inline(always)]
-    const fn stale_if_error(self) -> Option<u32> {
-        self.opt(CCC_HAS_SIE, self.stale_if_error)
     }
 }
 #[derive(Copy, Clone, Default)]
@@ -715,21 +673,9 @@ impl<'a> ScannedRequest<'a> {
         self.feed(name, val, parse_cc);
         !(self.invalid_cc || (reject_no_cache && self.cc.no_cache()))
     }
-    #[inline]
-    fn finalize_cc(&mut self) {
-        if !self.saw_cc && self.pragma_no_cache {
-            self.cc = CompactCacheControl::from_cc(self.cc.to_cc().with_no_cache(true));
-        }
+    crate::priv_fns! {
+        #[inline] fn finalize_cc(&mut self) => if !self.saw_cc && self.pragma_no_cache { self.cc = CompactCacheControl::from_cc(self.cc.to_cc().with_no_cache(true)); };
     }
-}
-#[inline]
-fn scan_request_headers<'a>(headers: &'a [(&'a [u8], &'a [u8])]) -> ScannedRequest<'a> {
-    let mut out = ScannedRequest::default();
-    for &(name, val) in headers {
-        out.feed(name, val, true);
-    }
-    out.finalize_cc();
-    out
 }
 const SRESP_SAW_CC: u8 = 1 << 0;
 const SRESP_INVALID_CC: u8 = 1 << 1;
@@ -787,21 +733,11 @@ struct ScannedResponse<'a> {
     nvs_flags: u8,
 }
 impl<'a> ScannedResponse<'a> {
-    #[inline]
-    const fn has(&self, bit: u8) -> bool {
-        (self.flags & bit) != 0
-    }
-    #[inline]
-    const fn expires_header(&self) -> ExpiresHeader {
-        expires_from_parts(self.expires, self.has(SRESP_EXPIRES_INVALID))
-    }
-    #[inline]
-    const fn effective_cc(&self, shared: bool) -> (CompactCacheControl, bool, bool) {
-        if shared && self.has(SRESP_SAW_CDN_CC) && !self.has(SRESP_INVALID_CDN_CC) {
-            (self.cdn_cc, false, true)
-        } else {
-            (self.cc, self.has(SRESP_INVALID_CC), self.has(SRESP_SAW_CC))
-        }
+    crate::priv_fns! {
+        #[inline] const fn has(&self, bit: u8) -> bool => (self.flags & bit) != 0;
+        #[inline] const fn expires_header(&self) -> ExpiresHeader => expires_from_parts(self.expires, self.has(SRESP_EXPIRES_INVALID));
+        #[inline] const fn effective_cc(&self, shared: bool) -> (CompactCacheControl, bool, bool) =>
+            if shared && self.has(SRESP_SAW_CDN_CC) && !self.has(SRESP_INVALID_CDN_CC) { (self.cdn_cc, false, true) } else { (self.cc, self.has(SRESP_INVALID_CC), self.has(SRESP_SAW_CC)) };
     }
 }
 #[inline]
@@ -929,11 +865,6 @@ fn collect_vary_fields<'a>(sresp: &ScannedResponse<'a>, resp_headers: &'a [(&'a 
     }
     (count, false, len_mask, first_mask)
 }
-#[inline(never)]
-fn eval_vary_any_multi(sresp: &ScannedResponse<'_>, resp_headers: &[(&[u8], &[u8])]) -> bool {
-    let mut fields: [&[u8]; MAX_VARY_FIELDS] = [b""; MAX_VARY_FIELDS];
-    collect_vary_fields(sresp, resp_headers, &mut fields).1
-}
 #[inline]
 fn eval_vary_any(sresp: &ScannedResponse<'_>, resp_headers: &[(&[u8], &[u8])]) -> bool {
     crate::ret_if!(!sresp.has(SRESP_SAW_VARY), false);
@@ -999,18 +930,11 @@ impl CachePolicyMeta {
         let flags = Self::build_flags(storable, vary_any, sresp.has(SRESP_SAW_EXPIRES), sresp.has(SRESP_EXPIRES_INVALID), sreq.has_authorization);
         Self { options, response_time, initial_age, freshness_lifetime, date: sresp.date, last_modified: sresp.last_modified, expires: sresp.expires, response_cc: eff_cc, status, flags }
     }
-    #[inline]
-    const fn has_flag(&self, bit: u8) -> bool {
-        (self.flags & bit) != 0
-    }
-    #[cfg(feature = "alloc")]
-    #[inline]
-    const fn set_storable(&mut self, storable: bool) {
-        if storable {
-            self.flags |= META_STORABLE;
-        } else {
-            self.flags &= !META_STORABLE;
-        }
+    crate::priv_fns! {
+        #[inline] const fn has_flag(&self, bit: u8) -> bool => (self.flags & bit) != 0;
+        #[inline] const fn forbids_stale(&self) -> bool => self.response_cc.must_revalidate() || (self.options.shared && (self.response_cc.proxy_revalidate() || self.response_cc.has_s_maxage()));
+        #[cfg(feature = "alloc")] #[inline] const fn set_storable(&mut self, storable: bool) => if storable { self.flags |= META_STORABLE; } else { self.flags &= !META_STORABLE; };
+        #[inline] const fn in_stale_window(&self, window: u32, now: u64) -> bool => { let age = self.age(now); age >= self.freshness_lifetime && age < self.freshness_lifetime.saturating_add(window as u64) };
     }
     crate::pub_getters! {
         "Returns `true` if the response is storable according to RFC 9111 §3." => const is_storable(&self) -> bool = self.has_flag(META_STORABLE);
@@ -1029,21 +953,8 @@ impl CachePolicyMeta {
             const stale_if_error_with_request(&self, req_cc: CacheControl, now: u64) -> bool = self.stale_if_error_opt(req_cc.stale_if_error, now);
         "Returns `true` if the stored response is stale (or requires revalidation) at `now`." =>
             const fn stale(&self, now: u64) -> bool = !self.is_storable() || self.response_cc.no_cache() || self.age(now) >= self.freshness_lifetime;
-    }
-    /// Returns remaining fresh time-to-live in seconds at `now` (`0` if stale, non-storable, or `no-cache`).
-    #[inline]
-    pub const fn time_to_live(&self, now: u64) -> u64 {
-        crate::ret_if!(!self.is_storable() || self.response_cc.no_cache(), 0);
-        self.freshness_lifetime.saturating_sub(self.age(now))
-    }
-    #[inline]
-    const fn forbids_stale(&self) -> bool {
-        self.response_cc.must_revalidate() || (self.options.shared && (self.response_cc.proxy_revalidate() || self.response_cc.has_s_maxage()))
-    }
-    #[inline]
-    const fn in_stale_window(&self, window: u32, now: u64) -> bool {
-        let age = self.age(now);
-        age >= self.freshness_lifetime && age < self.freshness_lifetime.saturating_add(window as u64)
+        #[inline] const fn time_to_live(&self, now: u64) -> u64 => { crate::ret_if!(!self.is_storable() || self.response_cc.no_cache(), 0); self.freshness_lifetime.saturating_sub(self.age(now)) },
+            "Returns remaining fresh time-to-live in seconds at `now` (`0` if stale, non-storable, or `no-cache`).";
     }
     /// Returns `true` if a stale response may be served while asynchronously revalidating per RFC 5861 `stale-while-revalidate`.
     #[inline]
@@ -1102,14 +1013,9 @@ struct ByteRange {
 }
 #[cfg(feature = "alloc")]
 impl ByteRange {
-    #[inline]
-    const fn is_some(self) -> bool {
-        self.len != u32::MAX
-    }
-    #[inline]
-    fn get(self, buf: &[u8]) -> &[u8] {
-        let start = self.off as usize;
-        buf.get(start..start.saturating_add(self.len as usize)).unwrap_or(b"")
+    crate::priv_fns! {
+        #[inline] const fn is_some(self) -> bool => self.len != u32::MAX;
+        #[inline] fn get(self, buf: &[u8]) -> &[u8] => { let start = self.off as usize; buf.get(start..start.saturating_add(self.len as usize)).unwrap_or(b"") };
     }
 }
 #[cfg(feature = "alloc")]
@@ -1154,13 +1060,6 @@ fn method_matches(stored: &[u8], inc: &[u8]) -> bool {
         };
     }
     stored.len() == 3 && inc.len() == 4 && stored[0] == b'G' && stored[1] == b'E' && stored[2] == b'T' && u32::from_ne_bytes([inc[0], inc[1], inc[2], inc[3]]) == u32::from_ne_bytes(*b"HEAD")
-}
-#[cfg(feature = "alloc")]
-#[inline]
-fn push_exact(buf: &mut Vec<u8>, bytes: &[u8]) -> ByteRange {
-    let off = buf.len() as u32;
-    buf.extend_from_slice(bytes);
-    ByteRange { off, len: bytes.len() as u32 }
 }
 #[cfg(feature = "alloc")]
 #[inline]
@@ -1221,16 +1120,6 @@ fn push_normalized_multi_masked(buf: &mut Vec<u8>, mut mask: u64, headers: &[(&[
         }),
         max_buf_len,
     )
-}
-#[cfg(feature = "alloc")]
-#[inline]
-fn push_normalized_multi_bounded(buf: &mut Vec<u8>, field_name: &[u8], headers: &[(&[u8], &[u8])], max_buf_len: usize) -> Option<ByteRange> {
-    push_normalized_multi_iter(buf, headers.iter().filter(|&&(name, _)| crate::_swar::eq_ascii_ci(name, field_name)).map(|&(_, val)| val), max_buf_len)
-}
-#[cfg(feature = "alloc")]
-#[inline]
-fn validated_etag_weak_eq(a: &[u8], b: &[u8]) -> bool {
-    a.strip_prefix(b"W/").unwrap_or(a) == b.strip_prefix(b"W/").unwrap_or(b)
 }
 #[cfg(feature = "alloc")]
 enum VarySource<'a> {
@@ -1424,10 +1313,11 @@ impl CachePolicy {
         let nvs = sresp.no_vary_search.map(|raw| (raw, sresp.nvs_flags, sresp.nvs_list));
         Self::pack_with_response_vary(meta, (req.method, req.uri, sreq.host, sresp.etag, nvs), &sresp, req.headers, resp.headers)
     }
-    #[inline]
-    fn pack_or_non_storable(meta: CachePolicyMeta, target: PolicyTarget<'_>, vary_src: VarySource<'_>) -> Self {
-        let (method, uri, host, etag, nvs) = target;
-        pack_policy_arena(meta, method, uri, host, etag, nvs, vary_src).unwrap_or_else(|| Self::non_storable(meta))
+    crate::priv_fns! {
+        #[inline] fn pack_or_non_storable(meta: CachePolicyMeta, target: PolicyTarget<'_>, vary_src: VarySource<'_>) -> Self =>
+            { let (method, uri, host, etag, nvs) = target; pack_policy_arena(meta, method, uri, host, etag, nvs, vary_src).unwrap_or_else(|| Self::non_storable(meta)) };
+        #[inline] fn host_matches(&self, inc_host: Option<&[u8]>) -> bool =>
+            match (self.host.is_some(), inc_host) { (true, Some(ih)) => crate::_swar::eq_ascii_ci(self.host.get(&self.buf), ih), (false, None) => true, _ => false, };
     }
     fn pack_with_response_vary(mut meta: CachePolicyMeta, target: PolicyTarget<'_>, sresp: &ScannedResponse<'_>, req_headers: &[(&[u8], &[u8])], resp_headers: &[(&[u8], &[u8])]) -> Self {
         crate::ret_if!(!sresp.has(SRESP_SAW_VARY), Self::pack_or_non_storable(meta, target, VarySource::None));
@@ -1566,14 +1456,6 @@ impl CachePolicy {
             eq_normalized_single(headers[first_i].1, expected)
         } else {
             eq_normalized_multi(vname, &headers[first_i..], expected)
-        }
-    }
-    #[inline]
-    fn host_matches(&self, inc_host: Option<&[u8]>) -> bool {
-        match (self.host.is_some(), inc_host) {
-            (true, Some(ih)) => crate::_swar::eq_ascii_ci(self.host.get(&self.buf), ih),
-            (false, None) => true,
-            _ => false,
         }
     }
     /// Returns `true` if this policy matches `req`'s method, URI, `Host`, and RFC 9111 §4.1 `Vary` selecting headers.

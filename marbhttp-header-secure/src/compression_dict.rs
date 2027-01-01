@@ -102,27 +102,13 @@ impl<'a> UseAsDictionary<'a> {
         #[inline(always)] const fn new(match_pattern: &'a [u8]) -> Self =>
             Self { match_pattern, match_dest: None, id: None, dict_type: None, raw_wire_fields: 0 }, "Creates a new [`UseAsDictionary`] with the required `match` URL pattern and all optional fields unset.";
         "Transactionally encodes this [`UseAsDictionary`] header into `out`." => sink encode(&self, out) -> Result<usize, CompressionDictError> = self.encode_dyn(&mut crate::sink::DynSinkRef(out));
-    }
-    /// Sets the optional `id` member.
-    #[inline]
-    pub const fn with_id(mut self, id: &'a [u8]) -> Self {
-        self.id = Some(id);
-        self.raw_wire_fields &= !Self::RAW_ID;
-        self
+        #[inline] const fn with_id(mut self, id: &'a [u8]) -> Self => { self.id = Some(id); self.raw_wire_fields &= !Self::RAW_ID; self }, "Sets the optional `id` member.";
+        #[inline(always)] const fn match_dest_iter(&self) -> MatchDestIter<'a> =>
+            MatchDestIter { inner: match self.match_dest { Some(list) => Some(list.iter()), None => None, }, }, "Returns a zero-copy iterator over the `match-dest` destination strings (empty if unset).";
     }
     crate::const_setters! {
         /// Sets the optional `type` token member (e.g. `b"raw"`).
         with_type(dict_type: &'a [u8]) => dict_type = Some(dict_type),
-    }
-    /// Returns a zero-copy iterator over the `match-dest` destination strings (empty if unset).
-    #[inline(always)]
-    pub const fn match_dest_iter(&self) -> MatchDestIter<'a> {
-        MatchDestIter {
-            inner: match self.match_dest {
-                Some(list) => Some(list.iter()),
-                None => None,
-            },
-        }
     }
     /// Parses and validates an RFC 9842 §2.1 `Use-As-Dictionary` Structured Field Dictionary.
     pub fn parse(input: &'a [u8]) -> Result<Self, CompressionDictError> {
@@ -460,11 +446,11 @@ impl DictionaryMatchPolicy {
         wildcard_match_linear(pat_base, req_buf.as_slice()) && pat_query.is_none_or(|pq| wildcard_match_linear(pq, req_query.unwrap_or(b"")))
     }
 }
-#[inline]
-fn write_sfv_string(val: &[u8], raw_wire: bool, s: &mut dyn ByteSink) -> Result<(), CompressionDictError> {
-    let bare = if raw_wire { BareItem::RawString(val) } else { BareItem::String(val) };
-    sfv::write_bare_item(bare, s)?;
-    Ok(())
+crate::priv_fns! {
+    #[inline] fn write_sfv_string(val: &[u8], raw_wire: bool, s: &mut dyn ByteSink) -> Result<(), CompressionDictError> =>
+        { let bare = if raw_wire { BareItem::RawString(val) } else { BareItem::String(val) }; sfv::write_bare_item(bare, s)?; Ok(()) };
+    #[inline] fn strip_fragment(uri: &[u8]) -> &[u8] => &uri[..crate::find_byte_from(uri, 0, b'#')];
+    #[inline] fn split_query(s: &[u8]) -> (&[u8], Option<&[u8]>) => { let q = crate::find_byte_from(s, 0, b'?'); if q < s.len() { (&s[..q], Some(&s[q + 1..])) } else { (s, None) } };
 }
 #[inline]
 fn split_authority_host_port(authority: &[u8]) -> (&[u8], &[u8], Option<&[u8]>) {
@@ -533,19 +519,6 @@ fn normalize_full_uri<'a, const N: usize>(scheme: &[u8], rest: &'a [u8], out: &m
         out.try_extend_from_slice(path_raw).ok()?;
     }
     Some(query)
-}
-#[inline]
-fn strip_fragment(uri: &[u8]) -> &[u8] {
-    &uri[..crate::find_byte_from(uri, 0, b'#')]
-}
-#[inline]
-fn split_query(s: &[u8]) -> (&[u8], Option<&[u8]>) {
-    let q = crate::find_byte_from(s, 0, b'?');
-    if q < s.len() {
-        (&s[..q], Some(&s[q + 1..]))
-    } else {
-        (s, None)
-    }
 }
 #[inline]
 fn scheme_colon_index(s: &[u8]) -> Option<usize> {

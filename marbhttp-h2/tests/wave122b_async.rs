@@ -558,3 +558,192 @@ fn tokio_h2_driver_next_event_with_and_batched_queue_writes() {
         server_task.await.unwrap();
     });
 }
+
+#[test]
+fn tokio_h2_client_pool_origin_coalescing_san_and_sni_isolation() {
+    block_on(async {
+        let pool: marbhttp_h2::TokioH2ClientPool<u32> = marbhttp_h2::TokioH2ClientPool::new(PoolConfig::new().with_idle_timeout_secs(45), AltSvcCacheConfig::new());
+        assert_eq!(pool.idle_timeout_secs(), 45);
+        let key_a = PoolKey::new(b"https", b"a.example", 443);
+        let (id, conn) = pool.acquire_or_dial(&key_a, 16, |_| true, || async { Ok::<u32, ()>(7) }).await.unwrap();
+        assert_eq!(conn, 7);
+
+        let mut origin_payload = Vec::new();
+        for origin in [b"https://b.example".as_slice(), b"https://evil.example".as_slice(), b"http://plain.example".as_slice()] {
+            origin_payload.extend_from_slice(&(origin.len() as u16).to_be_bytes());
+            origin_payload.extend_from_slice(origin);
+        }
+        let registered = pool.register_coalesced_origin_frame(id, &origin_payload, |host, port| host == b"b.example" && port == 443).unwrap();
+        assert_eq!(registered, 1);
+
+        let key_b = PoolKey::new(b"https", b"b.example", 443);
+        let key_evil = PoolKey::new(b"https", b"evil.example", 443);
+        let key_plain = PoolKey::new(b"http", b"plain.example", 80);
+        let key_b_mismatch_sni = PoolKey::new(b"https", b"b.example", 443).with_sni(b"other.example");
+        let key_b_matching_sni = PoolKey::new(b"https", b"b.example", 443).with_sni(b"a.example");
+
+        assert_eq!(pool.find_coalesced_mux(&key_b), Some(id));
+        assert_eq!(pool.find_coalesced_mux(&key_b_matching_sni), Some(id));
+        assert_eq!(pool.find_coalesced_mux(&key_evil), None);
+        assert_eq!(pool.find_coalesced_mux(&key_plain), None);
+        assert_eq!(pool.find_coalesced_mux(&key_b_mismatch_sni), None);
+
+        assert!(pool.update_mux_max_streams(id, 32));
+        pool.release_stream(id);
+        let drained = pool.start_drain();
+        assert_eq!(drained, vec![7]);
+        assert!(pool.is_drained());
+    });
+}
+
+#[test]
+fn tokio_h2_client_pool_singleflight_origin_limit_one_and_lock_free_drop() {
+    #[derive(Clone)]
+    struct LockCheckConn {
+        pool: Arc<marbhttp_h2::TokioH2ClientPool<LockCheckConn>>,
+        dropped: Arc<AtomicUsize>,
+    }
+    impl Drop for LockCheckConn {
+        fn drop(&mut self) {
+            // Would deadlock if dropped while holding TokioH2ClientPool's internal Mutex.
+            let _ = self.pool.mux_stats();
+            self.dropped.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    block_on(async {
+        let pool: Arc<marbhttp_h2::TokioH2ClientPool<LockCheckConn>> =
+            Arc::new(marbhttp_h2::TokioH2ClientPool::new(PoolConfig::new().with_max_active_per_origin(1).with_max_total_mux(4).with_idle_timeout_secs(60), AltSvcCacheConfig::new()));
+        let key = PoolKey::new(b"https", b"sf1.example", 443);
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let dials = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+
+        let (p1, p1_drop, k1, g1, d1, dr1) = (Arc::clone(&pool), Arc::clone(&pool), key.clone(), Arc::clone(&gate), Arc::clone(&dials), Arc::clone(&dropped));
+        let t1 = tokio::spawn(async move {
+            p1.acquire_or_dial(
+                &k1,
+                4,
+                |_| true,
+                || async move {
+                    d1.fetch_add(1, Ordering::SeqCst);
+                    g1.notified().await;
+                    Ok::<LockCheckConn, ()>(LockCheckConn { pool: p1_drop, dropped: dr1 })
+                },
+            )
+            .await
+        });
+
+        tokio::task::yield_now().await;
+        assert_eq!(dials.load(Ordering::SeqCst), 1);
+
+        let (p2, p2_drop, k2, d2, dr2) = (Arc::clone(&pool), Arc::clone(&pool), key.clone(), Arc::clone(&dials), Arc::clone(&dropped));
+        let t2 = tokio::spawn(async move {
+            p2.acquire_or_dial(
+                &k2,
+                4,
+                |_| true,
+                || async move {
+                    d2.fetch_add(1, Ordering::SeqCst);
+                    Ok::<LockCheckConn, ()>(LockCheckConn { pool: p2_drop, dropped: dr2 })
+                },
+            )
+            .await
+        });
+
+        tokio::task::yield_now().await;
+        assert_eq!(dials.load(Ordering::SeqCst), 1);
+        gate.notify_one();
+
+        let (id1, c1) = t1.await.unwrap().unwrap();
+        let (id2, c2) = t2.await.unwrap().unwrap();
+        assert_eq!(id1, id2);
+        assert_eq!(dials.load(Ordering::SeqCst), 1);
+
+        drop(c1);
+        drop(c2);
+        assert!(pool.mark_goaway(id1).is_none());
+        pool.release_stream(id1);
+        // Second release drains the connection and drops it outside the pool lock (no deadlock).
+        pool.release_stream(id2);
+        assert!(dropped.load(Ordering::SeqCst) >= 3);
+        assert!(pool.remove_mux_conn(id1).is_none());
+    });
+}
+
+#[test]
+fn tokio_h2_driver_flush_and_next_event_cancel_safety() {
+    use core::pin::Pin;
+    use core::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    struct PendingOnceFlushIo<IO> {
+        inner: IO,
+        pending_flushes: Arc<AtomicUsize>,
+        completed_flushes: Arc<AtomicUsize>,
+    }
+    impl<IO: AsyncRead + Unpin> AsyncRead for PendingOnceFlushIo<IO> {
+        fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+    impl<IO: AsyncWrite + Unpin> AsyncWrite for PendingOnceFlushIo<IO> {
+        fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            let prev = self.pending_flushes.load(Ordering::SeqCst);
+            if prev > 0 {
+                self.pending_flushes.fetch_sub(1, Ordering::SeqCst);
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            match Pin::new(&mut self.inner).poll_flush(cx) {
+                Poll::Ready(Ok(())) => {
+                    self.completed_flushes.fetch_add(1, Ordering::SeqCst);
+                    Poll::Ready(Ok(()))
+                }
+                other => other,
+            }
+        }
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    block_on(async {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let pending_flushes = Arc::new(AtomicUsize::new(0));
+        let completed_flushes = Arc::new(AtomicUsize::new(0));
+        let wrapped_server = PendingOnceFlushIo { inner: server_io, pending_flushes: Arc::clone(&pending_flushes), completed_flushes: Arc::clone(&completed_flushes) };
+        let mut client = TokioH2Driver::new(client_io, H2Config::new().with_role(H2Role::Client));
+        let mut server = TokioH2Driver::new(wrapped_server, H2Config::new().with_role(H2Role::Server));
+
+        client.handshake().await.unwrap();
+        server.handshake().await.unwrap();
+        // Drain initial handshake SETTINGS so the next inbound frame is the client's PING, which triggers an auto-flushed PING ACK.
+        assert!(matches!(server.next_event().await.unwrap(), Some(TokioH2Event::Settings)));
+        let before = completed_flushes.load(Ordering::SeqCst);
+        let ping_opaque = client.send_keepalive_ping().await.unwrap();
+
+        // Arm one pending poll_flush, then cancel next_event() mid-flush by dropping its future after one Pending poll.
+        pending_flushes.store(1, Ordering::SeqCst);
+        {
+            let mut fut = Box::pin(server.next_event());
+            let first_poll = core::future::poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await;
+            assert!(first_poll.is_pending(), "expected Pending during poll_flush, got {first_poll:?}");
+        }
+
+        // Resuming next_event() MUST complete the deferred io.flush() and still deliver the exact Ping event without dropping it.
+        let mut saw_ping = false;
+        for _ in 0..3 {
+            if let Some(TokioH2Event::Ping(op)) = server.next_event().await.unwrap() {
+                assert_eq!(op, ping_opaque);
+                saw_ping = true;
+                break;
+            }
+        }
+        assert!(saw_ping);
+        assert!(completed_flushes.load(Ordering::SeqCst) > before);
+    });
+}

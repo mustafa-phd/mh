@@ -123,6 +123,23 @@ macro_rules! def_browser_sec_header {
             };
             c.filter(|v| $s.eq_ignore_ascii_case(v.as_bytes())).ok_or(BrowserSecError::InvalidValue)
         }};
+        (@extra $ty:ident, sfv_token, $($var:ident => $wire:literal),+) => {
+            impl $ty {
+                #[doc = concat!("Parses a `", stringify!($ty), "` RFC 9651 Structured Field Item, returning both the policy and its zero-copy [`sfv::Params`] (e.g. `; report-to=\"...\"`).")]
+                #[inline]
+                pub fn parse_with_params(input: &[u8]) -> Result<(Self, sfv::Params<'_>), BrowserSecError> {
+                    let s = trim_ows(input);
+                    ensure!(!s.is_empty(), BrowserSecError::Empty);
+                    let item = sfv::parse_item(s).map_err(|_| BrowserSecError::InvalidValue)?;
+                    let policy = match item.bare {
+                        sfv::BareItem::Token(tok) => match tok { $($wire => Self::$var,)+ _ => return Err(BrowserSecError::InvalidValue) },
+                        _ => return Err(BrowserSecError::InvalidValue),
+                    };
+                    Ok((policy, item.params))
+                }
+            }
+        };
+        (@extra $ty:ident, $other:tt, $($var:ident => $wire:literal),+) => {};
         ($(#[$m:meta])* pub enum $ty:ident ($hdr_name:literal, $ci:tt) { $($var:ident => ($wire:literal, $doc:literal)),+ $(,)? }) => {
             $(#[$m])* #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum $ty { $(#[doc = $doc] $var,)+ }
             impl $ty {
@@ -138,6 +155,7 @@ macro_rules! def_browser_sec_header {
                     Ok(b.len())
                 }
             }
+            def_browser_sec_header!(@extra $ty, $ci, $($var => $wire),+);
             impl core::fmt::Display for $ty { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.write_str(core::str::from_utf8(self.as_bytes()).unwrap_or("")) } }
             impl<'a> TypedHeader<'a> for $ty {
                 type DecodeError = BrowserSecError; type EncodeError = SinkOverflow; const NAME: TypedHeaderName = TypedHeaderName::Custom($hdr_name);
@@ -183,45 +201,12 @@ pub enum CrossOriginOpenerPolicy (b"cross-origin-opener-policy", sfv_token) {
     SameOrigin => (b"same-origin", "`same-origin`"),
     NoopenerAllowPopups => (b"noopener-allow-popups", "`noopener-allow-popups`"),
 } }
-impl CrossOriginOpenerPolicy {
-    /// Parses a `Cross-Origin-Opener-Policy` RFC 9651 Structured Field Item, returning both the policy and its zero-copy [`sfv::Params`] (e.g. `; report-to="..."`).
-    #[inline]
-    pub fn parse_with_params(input: &[u8]) -> Result<(Self, sfv::Params<'_>), BrowserSecError> {
-        let s = trim_ows(input);
-        ensure!(!s.is_empty(), BrowserSecError::Empty);
-        let item = sfv::parse_item(s).map_err(|_| BrowserSecError::InvalidValue)?;
-        let policy = match item.bare {
-            sfv::BareItem::Token(b"unsafe-none") => Self::UnsafeNone,
-            sfv::BareItem::Token(b"same-origin-allow-popups") => Self::SameOriginAllowPopups,
-            sfv::BareItem::Token(b"same-origin") => Self::SameOrigin,
-            sfv::BareItem::Token(b"noopener-allow-popups") => Self::NoopenerAllowPopups,
-            _ => return Err(BrowserSecError::InvalidValue),
-        };
-        Ok((policy, item.params))
-    }
-}
 def_browser_sec_header! { /// HTML `Cross-Origin-Embedder-Policy` response header value (RFC 9651 Structured Field Item).
 pub enum CrossOriginEmbedderPolicy (b"cross-origin-embedder-policy", sfv_token) {
     UnsafeNone => (b"unsafe-none", "`unsafe-none`"),
     RequireCorp => (b"require-corp", "`require-corp`"),
     Credentialless => (b"credentialless", "`credentialless`")
 } }
-impl CrossOriginEmbedderPolicy {
-    /// Parses a `Cross-Origin-Embedder-Policy` RFC 9651 Structured Field Item, returning both the policy and its zero-copy [`sfv::Params`] (e.g. `; report-to="..."`).
-    #[inline]
-    pub fn parse_with_params(input: &[u8]) -> Result<(Self, sfv::Params<'_>), BrowserSecError> {
-        let s = trim_ows(input);
-        ensure!(!s.is_empty(), BrowserSecError::Empty);
-        let item = sfv::parse_item(s).map_err(|_| BrowserSecError::InvalidValue)?;
-        let policy = match item.bare {
-            sfv::BareItem::Token(b"unsafe-none") => Self::UnsafeNone,
-            sfv::BareItem::Token(b"require-corp") => Self::RequireCorp,
-            sfv::BareItem::Token(b"credentialless") => Self::Credentialless,
-            _ => return Err(BrowserSecError::InvalidValue),
-        };
-        Ok((policy, item.params))
-    }
-}
 def_browser_sec_header! { /// Fetch `Cross-Origin-Resource-Policy` response header value.
 pub enum CrossOriginResourcePolicy (b"cross-origin-resource-policy", false) {
     SameSite => (b"same-site", "`same-site`"),
@@ -435,12 +420,8 @@ impl<'a> PermissionsPolicy<'a> {
     crate::pub_getters! {
         #[inline(always)] const as_bytes(&self) -> &'a [u8] => self.raw, "Returns the validated raw `Permissions-Policy` header bytes.";
         "Returns a zero-copy [`crate::sfv::DictIter`] over the validated `(feature, allowlist)` directives." => const iter(&self) -> sfv::DictIter<'a> = sfv::parse_dict(self.raw);
-    }
-    /// Transactionally encodes this `Permissions-Policy` header value into `out`.
-    #[inline]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
-        out.try_extend_from_slice(self.raw)?;
-        Ok(self.raw.len())
+        #[inline] fn encode[S: ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, SinkOverflow> =>
+            { out.try_extend_from_slice(self.raw)?; Ok(self.raw.len()) }, "Transactionally encodes this `Permissions-Policy` header value into `out`.";
     }
 }
 impl core::fmt::Display for PermissionsPolicy<'_> {
@@ -559,13 +540,9 @@ impl<'a, const N: usize> PermissionsPolicyBuilder<'a, N> {
         self.len += 1;
         Ok(self)
     }
-    /// Validates and encodes all directives into an owned `Vec<u8>`.
-    #[cfg(feature = "alloc")]
-    #[inline]
-    pub fn build_vec(&self) -> Result<alloc::vec::Vec<u8>, BrowserSecError> {
-        let mut out = alloc::vec::Vec::new();
-        self.encode(&mut out)?;
-        Ok(out)
+    crate::pub_getters! {
+        #[cfg(feature = "alloc")] #[inline] fn build_vec(&self) -> Result<alloc::vec::Vec<u8>, BrowserSecError> =>
+            { let mut out = alloc::vec::Vec::new(); self.encode(&mut out)?; Ok(out) }, "Validates and encodes all directives into an owned `Vec<u8>`.";
     }
 }
 crate::doc_struct! {
@@ -642,36 +619,16 @@ impl<'a> HardenedResponseHeaders<'a> {
     }
     #[inline]
     fn visit_headers_with_csd<E>(&self, csd: &[u8], mut emit: impl FnMut(&'static [u8], &[u8]) -> Result<(), E>) -> Result<(), E> {
-        if let Some(v) = self.coop {
-            emit(CrossOriginOpenerPolicy::NAME.as_bytes(), v.as_bytes())?;
+        macro_rules! emit_opt {
+            ($($field:ident => $ty:ty),+ $(,)?) => { $(if let Some(ref v) = self.$field { emit(<$ty>::NAME.as_bytes(), v.as_bytes())?; })+ };
         }
-        if let Some(v) = self.coep {
-            emit(CrossOriginEmbedderPolicy::NAME.as_bytes(), v.as_bytes())?;
-        }
-        if let Some(v) = self.corp {
-            emit(CrossOriginResourcePolicy::NAME.as_bytes(), v.as_bytes())?;
-        }
-        if let Some(v) = self.origin_agent_cluster {
-            emit(OriginAgentCluster::NAME.as_bytes(), v.as_bytes())?;
-        }
-        if let Some(v) = self.referrer_policy {
-            emit(ReferrerPolicy::NAME.as_bytes(), v.as_bytes())?;
-        }
-        if let Some(v) = self.x_content_type_options {
-            emit(XContentTypeOptions::NAME.as_bytes(), v.as_bytes())?;
-        }
-        if let Some(v) = self.x_frame_options {
-            emit(XFrameOptions::NAME.as_bytes(), v.as_bytes())?;
-        }
-        if let Some(v) = self.x_dns_prefetch_control {
-            emit(XDnsPrefetchControl::NAME.as_bytes(), v.as_bytes())?;
-        }
-        if let Some(v) = self.x_permitted_cross_domain_policies {
-            emit(XPermittedCrossDomainPolicies::NAME.as_bytes(), v.as_bytes())?;
-        }
-        if let Some(ref v) = self.permissions_policy {
-            emit(PermissionsPolicy::NAME.as_bytes(), v.as_bytes())?;
-        }
+        emit_opt!(
+            coop => CrossOriginOpenerPolicy, coep => CrossOriginEmbedderPolicy, corp => CrossOriginResourcePolicy,
+            origin_agent_cluster => OriginAgentCluster, referrer_policy => ReferrerPolicy,
+            x_content_type_options => XContentTypeOptions, x_frame_options => XFrameOptions,
+            x_dns_prefetch_control => XDnsPrefetchControl, x_permitted_cross_domain_policies => XPermittedCrossDomainPolicies,
+            permissions_policy => PermissionsPolicy,
+        );
         if !csd.is_empty() {
             emit(ClearSiteData::NAME.as_bytes(), csd)?;
         }
@@ -697,13 +654,9 @@ impl<'a> HardenedResponseHeaders<'a> {
             self.visit_headers_with_csd(&[], emit)
         }
     }
-    #[inline]
-    fn write_into_slice(&self, dst: &mut [u8], csd: &[u8]) {
-        let mut p = 0usize;
-        let _ = self.visit_headers_with_csd::<core::convert::Infallible>(csd, |name, val| {
-            crate::http1_encode::write_hdr_to(dst, &mut p, name, val);
-            Ok(())
-        });
+    crate::priv_fns! {
+        #[inline] fn write_into_slice(&self, dst: &mut [u8], csd: &[u8]) =>
+            { let mut p = 0usize; let _ = self.visit_headers_with_csd::<core::convert::Infallible>(csd, |name, val| { crate::http1_encode::write_hdr_to(dst, &mut p, name, val); Ok(()) }); };
     }
     #[inline(never)]
     fn write_http1_headers_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, SinkOverflow> {
@@ -722,19 +675,7 @@ impl<'a> HardenedResponseHeaders<'a> {
                 Some(total)
             });
         }
-        crate::sink::write_claimed_or_atomic(
-            out,
-            total,
-            |dst| self.write_into_slice(dst, csd),
-            |s| {
-                self.visit_headers_with_csd(csd, |name, val| {
-                    s.try_extend_from_slice(name)?;
-                    s.try_extend_from_slice(b": ")?;
-                    s.try_extend_from_slice(val)?;
-                    s.try_extend_from_slice(b"\r\n")
-                })
-            },
-        )
+        crate::sink::write_claimed_or_atomic(out, total, |dst| self.write_into_slice(dst, csd), |s| self.visit_headers_with_csd(csd, |name, val| crate::http1_encode::write_hdr_direct(s, name, val)))
     }
     crate::pub_getters! {
         "Transactionally writes all configured headers as HTTP/1.x `name: value\\r\\n` lines into `out` without heap allocation." =>
