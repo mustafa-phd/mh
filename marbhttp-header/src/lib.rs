@@ -216,15 +216,9 @@ macro_rules! def_methods {
     };
 }
 def_methods!(
-    Get => ("GET", b"GET"),
-    Head => ("HEAD", b"HEAD"),
-    Post => ("POST", b"POST"),
-    Put => ("PUT", b"PUT"),
-    Delete => ("DELETE", b"DELETE"),
-    Connect => ("CONNECT", b"CONNECT"),
-    Options => ("OPTIONS", b"OPTIONS"),
-    Trace => ("TRACE", b"TRACE"),
-    Patch => ("PATCH", b"PATCH"),
+    Get => ("GET", b"GET"), Head => ("HEAD", b"HEAD"), Post => ("POST", b"POST"),
+    Put => ("PUT", b"PUT"), Delete => ("DELETE", b"DELETE"), Connect => ("CONNECT", b"CONNECT"),
+    Options => ("OPTIONS", b"OPTIONS"), Trace => ("TRACE", b"TRACE"), Patch => ("PATCH", b"PATCH"),
 );
 impl Method {
     /// Returns the canonical uppercase method name as `&'static [u8]`.
@@ -306,101 +300,75 @@ impl From<Method> for marbhttp_header_secure::RequestMethod {
     }
 }
 pub(crate) use marbhttp_header_secure::_token_list::{display_raw_token_list, encode_mapped_tokens, encode_raw_token_list, format_raw_token_list, validate_token_list, TokenListIter};
-macro_rules! def_token_list_iter {
-    ($doc:literal, $name:ident) => {
-        #[doc = $doc]
-        #[derive(Clone, Debug)]
-        pub struct $name<'a>(crate::TokenListIter<'a>);
-        impl<'a> Iterator for $name<'a> {
-            type Item = &'a [u8];
-            #[inline]
-            fn next(&mut self) -> Option<Self::Item> {
-                self.0.next()
-            }
-        }
-        impl core::iter::FusedIterator for $name<'_> {}
-    };
-}
-macro_rules! impl_token_list_header {
-    ($ty:ident, $iter:ident, $err:ty, $kh:ident, $parse_fn:ident, $parse_doc:literal, $iter_doc:literal, $enc_doc:literal, $fmt_doc:literal) => {
-        impl<'a> $ty<'a> {
-            #[doc = $parse_doc]
-            #[inline]
-            pub fn parse(input: &'a [u8]) -> core::result::Result<Self, $err> {
-                $parse_fn(input)
-            }
-            #[doc = $iter_doc]
-            #[inline(always)]
-            pub const fn iter(&self) -> $iter<'a> {
-                $iter(crate::TokenListIter::new(self.raw))
-            }
-            #[doc = $enc_doc]
-            #[inline]
-            pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> core::result::Result<usize, crate::SinkOverflow> {
-                crate::encode_raw_token_list(self.raw, out)
-            }
-            #[doc = $fmt_doc]
-            #[inline]
-            pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> {
-                crate::format_raw_token_list(self.raw, dst)
-            }
-        }
-        crate::impl_typed_header!($ty<'a>, $err, $kh);
-        impl core::fmt::Display for $ty<'_> {
-            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                crate::display_raw_token_list(self.raw, f)
-            }
-        }
-    };
-}
-#[doc = "Parsed zero-allocation RFC 9110 §10.2.1 `Allow` header value (comma-separated HTTP method tokens)."]
+/// Parsed zero-allocation RFC 9110 §10.2.1 `Allow` header value (comma-separated HTTP method tokens).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Allow<'a> {
     raw: &'a [u8],
 }
-def_token_list_iter!("Zero-allocation iterator over validated HTTP method tokens in an [`Allow`] header value.", AllowIter);
-impl_token_list_header!(
-    Allow,
-    AllowIter,
-    Error,
-    Allow,
-    parse_allow,
-    "Parses an RFC 9110 §10.2.1 `Allow` header value (empty value is permitted and denotes no allowed methods).",
-    "Returns a zero-allocation iterator over listed method token slices.",
-    "Encodes this `Allow` header value into `out` without allocation.",
-    "Formats this `Allow` header value into `dst` without allocation, returning `None` if `dst` is too small."
-);
+/// Zero-allocation iterator over validated HTTP method tokens in an [`Allow`] header value.
+#[derive(Clone, Debug)]
+pub struct AllowIter<'a>(TokenListIter<'a>);
+impl<'a> Iterator for AllowIter<'a> {
+    type Item = &'a [u8];
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next()
+    }
+}
+impl core::iter::FusedIterator for AllowIter<'_> {}
 impl<'a> Allow<'a> {
-    #[doc = "Returns `true` if no methods are listed."]
+    /// Parses an RFC 9110 §10.2.1 `Allow` header value (empty value is permitted and denotes no allowed methods).
+    #[inline]
+    pub fn parse(input: &'a [u8]) -> result::Result<Self, Error> {
+        parse_allow(input)
+    }
+    /// Returns a zero-allocation iterator over listed method token slices.
+    #[inline(always)]
+    pub const fn iter(&self) -> AllowIter<'a> {
+        AllowIter(TokenListIter::new(self.raw))
+    }
+    /// Encodes this `Allow` header value into `out` without allocation.
+    #[inline]
+    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> result::Result<usize, SinkOverflow> {
+        encode_raw_token_list(self.raw, out)
+    }
+    /// Formats this `Allow` header value into `dst` without allocation, returning `None` if `dst` is too small.
+    #[inline]
+    pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> {
+        format_raw_token_list(self.raw, dst)
+    }
+    /// Returns `true` if no methods are listed.
     #[inline(always)]
     pub const fn is_empty(&self) -> bool {
         self.raw.is_empty()
     }
-    #[doc = "Returns `true` if `method` is listed (case-sensitive per RFC 9110 §9.1)."]
+    /// Returns `true` if `method` is listed (case-sensitive per RFC 9110 §9.1).
     #[inline]
     pub fn contains(&self, method: &[u8]) -> bool {
         self.iter().any(|m| m == method)
     }
-    #[doc = "Returns `true` if `method` is listed."]
+    /// Returns `true` if `method` is listed.
     #[inline]
     pub fn contains_method(&self, method: Method) -> bool {
         self.contains(method.as_bytes())
     }
 }
-#[doc = "Parses an RFC 9110 §10.2.1 `Allow` header value (empty or comma-separated `token` list)."]
+impl_typed_header!(Allow<'a>, Error, Allow);
+impl fmt::Display for Allow<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        display_raw_token_list(self.raw, f)
+    }
+}
+/// Parses an RFC 9110 §10.2.1 `Allow` header value (empty or comma-separated `token` list).
 #[inline]
 pub fn parse_allow(input: &[u8]) -> result::Result<Allow<'_>, Error> {
     let (raw, count, _) = validate_token_list(input, Error::Token)?;
     Ok(Allow { raw: if count == 0 { b"" } else { raw } })
 }
-#[inline]
-fn method_bytes(m: &Method) -> &[u8] {
-    m.as_bytes()
-}
-#[doc = "Encodes a slice of [`Method`] values as a comma-separated RFC 9110 `Allow` header into `out` without allocation."]
+/// Encodes a slice of [`Method`] values as a comma-separated RFC 9110 `Allow` header into `out` without allocation.
 #[inline]
 pub fn encode_allow<S: ByteSink + ?Sized>(methods: &[Method], out: &mut S) -> result::Result<usize, SinkOverflow> {
-    encode_mapped_tokens(methods, method_bytes, out)
+    encode_mapped_tokens(methods, |m| m.as_bytes(), out)
 }
 #[doc = "Formats a slice of [`Method`] values as a comma-separated RFC 9110 `Allow` header into `dst` without allocation."]
 #[inline]
@@ -445,31 +413,6 @@ impl StatusCode {
     pub const fn as_u16(self) -> u16 {
         self.0
     }
-    /// Returns `true` for `1xx` informational status codes.
-    #[inline]
-    pub const fn is_informational(self) -> bool {
-        self.0 < 200
-    }
-    /// Returns `true` for `2xx` success status codes.
-    #[inline]
-    pub const fn is_success(self) -> bool {
-        self.0 >= 200 && self.0 < 300
-    }
-    /// Returns `true` for `3xx` redirection status codes.
-    #[inline]
-    pub const fn is_redirection(self) -> bool {
-        self.0 >= 300 && self.0 < 400
-    }
-    /// Returns `true` for `4xx` client error status codes.
-    #[inline]
-    pub const fn is_client_error(self) -> bool {
-        self.0 >= 400 && self.0 < 500
-    }
-    /// Returns `true` for `5xx` server error status codes.
-    #[inline]
-    pub const fn is_server_error(self) -> bool {
-        self.0 >= 500
-    }
     /// Returns the canonical IANA/RFC 9110 reason phrase for common status codes.
     #[inline]
     pub const fn canonical_reason(self) -> Option<&'static str> {
@@ -481,58 +424,38 @@ impl StatusCode {
         }
     }
 }
+macro_rules! def_status_preds {
+    ($($doc:literal, $fn:ident => $lo:literal .. $hi:literal),* $(,)?) => {
+        impl StatusCode {
+            $(#[doc = $doc] #[inline] pub const fn $fn(self) -> bool { self.0 >= $lo && self.0 < $hi })*
+        }
+    };
+}
+def_status_preds!(
+    "Returns `true` for `1xx` informational status codes.", is_informational => 100..200,
+    "Returns `true` for `2xx` success status codes.", is_success => 200..300,
+    "Returns `true` for `3xx` redirection status codes.", is_redirection => 300..400,
+    "Returns `true` for `4xx` client error status codes.", is_client_error => 400..500,
+    "Returns `true` for `5xx` server error status codes.", is_server_error => 500..600,
+);
 def_status_consts!(
-    CONTINUE = 100 => "`100 Continue`",
-    SWITCHING_PROTOCOLS = 101 => "`101 Switching Protocols`",
-    EARLY_HINTS = 103 => "`103 Early Hints`",
-    OK = 200 => "`200 OK`",
-    CREATED = 201 => "`201 Created`",
-    ACCEPTED = 202 => "`202 Accepted`",
-    NON_AUTHORITATIVE_INFORMATION = 203 => "`203 Non-Authoritative Information`",
-    NO_CONTENT = 204 => "`204 No Content`",
-    RESET_CONTENT = 205 => "`205 Reset Content`",
-    PARTIAL_CONTENT = 206 => "`206 Partial Content`",
-    MULTIPLE_CHOICES = 300 => "`300 Multiple Choices`",
-    MOVED_PERMANENTLY = 301 => "`301 Moved Permanently`",
-    FOUND = 302 => "`302 Found`",
-    SEE_OTHER = 303 => "`303 See Other`",
-    NOT_MODIFIED = 304 => "`304 Not Modified`",
-    TEMPORARY_REDIRECT = 307 => "`307 Temporary Redirect`",
-    PERMANENT_REDIRECT = 308 => "`308 Permanent Redirect`",
-    BAD_REQUEST = 400 => "`400 Bad Request`",
-    UNAUTHORIZED = 401 => "`401 Unauthorized`",
-    PAYMENT_REQUIRED = 402 => "`402 Payment Required`",
-    FORBIDDEN = 403 => "`403 Forbidden`",
-    NOT_FOUND = 404 => "`404 Not Found`",
-    METHOD_NOT_ALLOWED = 405 => "`405 Method Not Allowed`",
-    NOT_ACCEPTABLE = 406 => "`406 Not Acceptable`",
-    PROXY_AUTHENTICATION_REQUIRED = 407 => "`407 Proxy Authentication Required`",
-    REQUEST_TIMEOUT = 408 => "`408 Request Timeout`",
-    CONFLICT = 409 => "`409 Conflict`",
-    GONE = 410 => "`410 Gone`",
-    LENGTH_REQUIRED = 411 => "`411 Length Required`",
-    PRECONDITION_FAILED = 412 => "`412 Precondition Failed`",
-    PAYLOAD_TOO_LARGE = 413 => "`413 Payload Too Large`",
-    URI_TOO_LONG = 414 => "`414 URI Too Long`",
-    UNSUPPORTED_MEDIA_TYPE = 415 => "`415 Unsupported Media Type`",
-    RANGE_NOT_SATISFIABLE = 416 => "`416 Range Not Satisfiable`",
-    EXPECTATION_FAILED = 417 => "`417 Expectation Failed`",
-    MISDIRECTED_REQUEST = 421 => "`421 Misdirected Request`",
-    UNPROCESSABLE_ENTITY = 422 => "`422 Unprocessable Entity`",
-    UPGRADE_REQUIRED = 426 => "`426 Upgrade Required`",
-    PRECONDITION_REQUIRED = 428 => "`428 Precondition Required`",
-    TOO_MANY_REQUESTS = 429 => "`429 Too Many Requests`",
-    REQUEST_HEADER_FIELDS_TOO_LARGE = 431 => "`431 Request Header Fields Too Large`",
-    UNAVAILABLE_FOR_LEGAL_REASONS = 451 => "`451 Unavailable For Legal Reasons`",
-    INTERNAL_SERVER_ERROR = 500 => "`500 Internal Server Error`",
-    NOT_IMPLEMENTED = 501 => "`501 Not Implemented`",
-    BAD_GATEWAY = 502 => "`502 Bad Gateway`",
-    SERVICE_UNAVAILABLE = 503 => "`503 Service Unavailable`",
-    GATEWAY_TIMEOUT = 504 => "`504 Gateway Timeout`",
-    HTTP_VERSION_NOT_SUPPORTED = 505 => "`505 HTTP Version Not Supported`",
-    INSUFFICIENT_STORAGE = 507 => "`507 Insufficient Storage`",
-    LOOP_DETECTED = 508 => "`508 Loop Detected`",
-    NETWORK_AUTHENTICATION_REQUIRED = 511 => "`511 Network Authentication Required`",
+    CONTINUE = 100 => "`100 Continue`", SWITCHING_PROTOCOLS = 101 => "`101 Switching Protocols`", EARLY_HINTS = 103 => "`103 Early Hints`",
+    OK = 200 => "`200 OK`", CREATED = 201 => "`201 Created`", ACCEPTED = 202 => "`202 Accepted`",
+    NON_AUTHORITATIVE_INFORMATION = 203 => "`203 Non-Authoritative Information`", NO_CONTENT = 204 => "`204 No Content`", RESET_CONTENT = 205 => "`205 Reset Content`",
+    PARTIAL_CONTENT = 206 => "`206 Partial Content`", MULTIPLE_CHOICES = 300 => "`300 Multiple Choices`", MOVED_PERMANENTLY = 301 => "`301 Moved Permanently`",
+    FOUND = 302 => "`302 Found`", SEE_OTHER = 303 => "`303 See Other`", NOT_MODIFIED = 304 => "`304 Not Modified`",
+    TEMPORARY_REDIRECT = 307 => "`307 Temporary Redirect`", PERMANENT_REDIRECT = 308 => "`308 Permanent Redirect`", BAD_REQUEST = 400 => "`400 Bad Request`",
+    UNAUTHORIZED = 401 => "`401 Unauthorized`", PAYMENT_REQUIRED = 402 => "`402 Payment Required`", FORBIDDEN = 403 => "`403 Forbidden`",
+    NOT_FOUND = 404 => "`404 Not Found`", METHOD_NOT_ALLOWED = 405 => "`405 Method Not Allowed`", NOT_ACCEPTABLE = 406 => "`406 Not Acceptable`",
+    PROXY_AUTHENTICATION_REQUIRED = 407 => "`407 Proxy Authentication Required`", REQUEST_TIMEOUT = 408 => "`408 Request Timeout`", CONFLICT = 409 => "`409 Conflict`",
+    GONE = 410 => "`410 Gone`", LENGTH_REQUIRED = 411 => "`411 Length Required`", PRECONDITION_FAILED = 412 => "`412 Precondition Failed`",
+    PAYLOAD_TOO_LARGE = 413 => "`413 Payload Too Large`", URI_TOO_LONG = 414 => "`414 URI Too Long`", UNSUPPORTED_MEDIA_TYPE = 415 => "`415 Unsupported Media Type`",
+    RANGE_NOT_SATISFIABLE = 416 => "`416 Range Not Satisfiable`", EXPECTATION_FAILED = 417 => "`417 Expectation Failed`", MISDIRECTED_REQUEST = 421 => "`421 Misdirected Request`",
+    UNPROCESSABLE_ENTITY = 422 => "`422 Unprocessable Entity`", UPGRADE_REQUIRED = 426 => "`426 Upgrade Required`", PRECONDITION_REQUIRED = 428 => "`428 Precondition Required`",
+    TOO_MANY_REQUESTS = 429 => "`429 Too Many Requests`", REQUEST_HEADER_FIELDS_TOO_LARGE = 431 => "`431 Request Header Fields Too Large`", UNAVAILABLE_FOR_LEGAL_REASONS = 451 => "`451 Unavailable For Legal Reasons`",
+    INTERNAL_SERVER_ERROR = 500 => "`500 Internal Server Error`", NOT_IMPLEMENTED = 501 => "`501 Not Implemented`", BAD_GATEWAY = 502 => "`502 Bad Gateway`",
+    SERVICE_UNAVAILABLE = 503 => "`503 Service Unavailable`", GATEWAY_TIMEOUT = 504 => "`504 Gateway Timeout`", HTTP_VERSION_NOT_SUPPORTED = 505 => "`505 HTTP Version Not Supported`",
+    INSUFFICIENT_STORAGE = 507 => "`507 Insufficient Storage`", LOOP_DETECTED = 508 => "`508 Loop Detected`", NETWORK_AUTHENTICATION_REQUIRED = 511 => "`511 Network Authentication Required`",
 );
 impl Default for StatusCode {
     #[inline]
@@ -670,25 +593,24 @@ macro_rules! def_parser_config {
     };
 }
 for_each_compat_leniency_flag!(def_parser_config);
-#[forbid(unsafe_code)]
-impl ParserConfig {
-    /// Parses an HTTP/1.x request using this configuration.
-    pub fn parse_request<'b>(&self, m: &mut Request<'_, 'b>, buf: &'b [u8]) -> Result<usize> {
-        m.parse_cfg(buf, &span::SpanConfig::from(self))
-    }
-    /// Parses an HTTP/1.x request into uninitialized header storage using this configuration.
-    pub fn parse_request_with_uninit_headers<'h, 'b>(&self, m: &mut Request<'h, 'b>, buf: &'b [u8], h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> {
-        m.parse_uninit_cfg(buf, &span::SpanConfig::from(self), h)
-    }
-    /// Parses an HTTP/1.x response using this configuration.
-    pub fn parse_response<'b>(&self, m: &mut Response<'_, 'b>, buf: &'b [u8]) -> Result<usize> {
-        m.parse_cfg(buf, &span::SpanConfig::from(self))
-    }
-    /// Parses an HTTP/1.x response into uninitialized header storage using this configuration.
-    pub fn parse_response_with_uninit_headers<'h, 'b>(&self, m: &mut Response<'h, 'b>, buf: &'b [u8], h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> {
-        m.parse_uninit_cfg(buf, &span::SpanConfig::from(self), h)
-    }
+macro_rules! def_cfg_parse {
+    ($($kind:literal, $msg:ident, $f:ident, $fu:ident);* $(;)?) => {
+        #[forbid(unsafe_code)]
+        impl ParserConfig {
+            $(
+                #[doc = concat!("Parses an HTTP/1.x ", $kind, " using this configuration.")]
+                pub fn $f<'b>(&self, m: &mut $msg<'_, 'b>, buf: &'b [u8]) -> Result<usize> {
+                    m.with_slice(|s, ib| s.parse_core::<true>(buf, &span::SpanConfig::from(self), ib))
+                }
+                #[doc = concat!("Parses an HTTP/1.x ", $kind, " into uninitialized header storage using this configuration.")]
+                pub fn $fu<'h, 'b>(&self, m: &mut $msg<'h, 'b>, buf: &'b [u8], h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> {
+                    m.with_uninit(h, |s, ib| s.parse_core::<false>(buf, &span::SpanConfig::from(self), ib))
+                }
+            )*
+        }
+    };
 }
+def_cfg_parse!("request", Request, parse_request, parse_request_with_uninit_headers; "response", Response, parse_response, parse_response_with_uninit_headers);
 macro_rules! def_strict_msg {
     (
         $doc:literal, $ty:ident, $Head:ty, $($disp:ident)::+, $is_resp:expr,
@@ -739,49 +661,27 @@ macro_rules! def_strict_msg {
                 self.parse_core_slow($fb, $fc, out)
             }
             #[inline(always)]
-            fn finish_slice(&mut self, orig: &'h mut [Header<'b>], res: Result<(usize, usize)>) -> Result<usize> {
-                match res {
-                    Ok(Status::Complete((pos, c))) => {
-                        self.headers = &mut orig[..c];
-                        Ok(Status::Complete(pos))
-                    }
-                    r => {
-                        self.headers = orig;
-                        r.map(|_| Status::Partial)
-                    }
+            fn with_slice(&mut self, f: impl FnOnce(&mut Self, &mut simd::InitBuf<'_, Header<'b>>) -> Result<(usize, usize)>) -> Result<usize> {
+                let orig = core::mem::take(&mut self.headers);
+                match f(self, &mut simd::InitBuf::from_slice(orig)) {
+                    Ok(Status::Complete((pos, c))) => { self.headers = &mut orig[..c]; Ok(Status::Complete(pos)) }
+                    r => { self.headers = orig; r.map(|_| Status::Partial) }
                 }
             }
             #[inline(always)]
-            fn finish_uninit(&mut self, ib: simd::InitBuf<'h, Header<'b>>, res: Result<(usize, usize)>) -> Result<usize> {
-                match res? {
-                    Status::Complete((pos, _)) => {
-                        self.headers = ib.into_init_mut();
-                        Ok(Status::Complete(pos))
-                    }
+            fn with_uninit(&mut self, h: &'h mut [MaybeUninit<Header<'b>>], f: impl FnOnce(&mut Self, &mut simd::InitBuf<'_, Header<'b>>) -> Result<(usize, usize)>) -> Result<usize> {
+                let mut ib = simd::InitBuf::new(h);
+                match f(self, &mut ib)? {
+                    Status::Complete((pos, _)) => { self.headers = ib.into_init_mut(); Ok(Status::Complete(pos)) }
                     Status::Partial => Ok(Status::Partial),
                 }
-            }
-            #[inline]
-            fn parse_cfg(&mut self, buf: &'b [u8], cfg: &span::SpanConfig) -> Result<usize> {
-                let o = core::mem::take(&mut self.headers);
-                let r = self.parse_core::<true>(buf, cfg, &mut simd::InitBuf::from_slice(o));
-                self.finish_slice(o, r)
-            }
-            #[inline]
-            fn parse_uninit_cfg(&mut self, buf: &'b [u8], cfg: &span::SpanConfig, h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> {
-                let mut ib = simd::InitBuf::new(h);
-                let r = self.parse_core::<false>(buf, cfg, &mut ib);
-                self.finish_uninit(ib, r)
             }
             #[inline(always)]
             fn parse_default_core<const $nr: bool>(&mut self, $nb: &'b [u8], $no: &mut simd::InitBuf<'_, Header<'b>>) -> Result<(usize, usize)> {
                 let $ns = self;
                 match $native {
                     Some(Ok(ok)) => return Ok(Status::Complete(ok)),
-                    Some(Err(span::Error::Incomplete)) => {
-                        $($ns.$f = None;)*
-                        return Ok(Status::Partial);
-                    }
+                    Some(Err(span::Error::Incomplete)) => { $($ns.$f = None;)* return Ok(Status::Partial); }
                     Some(Err(_)) => return $ns.parse_core_slow($nb, &span::SpanConfig::new(), $no),
                     None => {}
                 }
@@ -791,30 +691,21 @@ macro_rules! def_strict_msg {
             #[doc = "Parses an HTTP/1.x message from `buf` using default strict rules."]
             #[inline]
             pub fn parse(&mut self, $nb: &'b [u8]) -> Result<usize> {
-                let orig = core::mem::take(&mut self.headers);
-                let mut ib = simd::InitBuf::from_slice(&mut *orig);
-                let r = self.parse_default_core::<true>($nb, &mut ib);
-                self.finish_slice(orig, r)
+                self.with_slice(|s, ib| s.parse_default_core::<true>($nb, ib))
             }
             #[doc = "Parses an HTTP/1.x message into uninitialized header storage using default strict rules."]
             #[inline]
             pub fn parse_with_uninit_headers(&mut self, $nb: &'b [u8], h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> {
-                let mut ib = simd::InitBuf::new(h);
-                let r = self.parse_default_core::<false>($nb, &mut ib);
-                self.finish_uninit(ib, r)
+                self.with_uninit(h, |s, ib| s.parse_default_core::<false>($nb, ib))
             }
         }
     };
-}
-#[inline(always)]
-fn dispatch_req_compat<'b, const RESTORE_ON_ERR: bool>(b: &'b [u8], h: &mut span::RequestHead, o: &mut simd::InitBuf<'_, Header<'b>>) -> result::Result<(usize, (&'b str, &'b str)), span::Error> {
-    simd::dispatch_parse_compat::<RESTORE_ON_ERR>(b, h, o).map(|(p, m, path)| (p, (m, path)))
 }
 def_strict_msg!(
     "Parsed HTTP/1.x request referencing slices of the input buffer.",
     Request,
     span::RequestHead,
-    dispatch_req_compat,
+    simd::dispatch_parse_compat,
     false,
     ("Parsed HTTP request method (e.g. `\"GET\"`).", method: &'buf str, "Parsed HTTP request target/path.", path: &'buf str, "HTTP/1.x minor version (`0` or `1`).", version: u8),
     |r, b, o, R| simd::try_parse_request_compat_native::<R>(b, o).map(|res| res.map(|(m, p, v, pos, c)| { (r.method, r.path, r.version) = (Some(m), Some(p), Some(v)); (pos, c) })),
@@ -979,11 +870,6 @@ pub mod uri {
     pub use marbhttp_header_secure::uri::{encode_query_pairs_string, form_decode_cow, normalize_path_cow, percent_decode_cow, percent_encode_cow, resolve_reference_vec};
     use marbhttp_header_secure::{SecureError, Span};
 
-    #[cold]
-    #[inline(never)]
-    fn parse_target_slow(ps: &[u8], base_off: u32, allow_browser_target: bool) -> Result<ParsedTarget, SecureError> {
-        marbhttp_header_secure::uri::_parse_target_slow(ps, base_off, allow_browser_target)
-    }
     #[inline]
     fn parse_target_fast(span: Span, ps: &[u8], allow_browser_target: bool) -> Result<ParsedTarget, SecureError> {
         let len = ps.len();
@@ -1003,7 +889,7 @@ pub mod uri {
         } else if let Some(parsed) = crate::simd::scan_abs_http_uri_fast(ps, span.off) {
             return Ok(parsed);
         }
-        parse_target_slow(ps, span.off, allow_browser_target)
+        marbhttp_header_secure::uri::_parse_target_slow(ps, span.off, allow_browser_target)
     }
     #[doc = "Parses and validates an RFC 9112 §3.2 request-target at `span` in `buf` with configurable browser-target leniency."]
     #[inline(always)]
@@ -1025,3 +911,5 @@ pub mod uri {
         parse_target_fast(Span { off: 0, len }, bytes, false)
     }
 }
+#[cfg(any())]
+pub use {parse_cfg, parse_response};

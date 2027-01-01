@@ -3,14 +3,6 @@
 #[cfg(target_arch = "aarch64")]
 use crate::ensure;
 pub(crate) use crate::scalar::*;
-#[inline(always)]
-pub(crate) fn fold_byte(b: u8) -> (u8, u8) {
-    crate::scalar::fold_byte(b)
-}
-#[inline(always)]
-pub(crate) fn find_colon_or_eol_swar_slice(buf: &[u8], start: usize, end: usize) -> (usize, bool) {
-    crate::scalar::find_colon_or_eol_swar_slice(buf, start, end)
-}
 
 use crate::span::{Error, Header, ParseCursor, RequestHead, ResponseHead, Span};
 #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
@@ -79,15 +71,6 @@ unsafe fn load16_ptr(ptr: *const u8, off: usize) -> __m128i {
     unsafe { _mm_loadu_si128(ptr.add(off).cast()) }
 }
 /// # Safety
-/// CPU must support SSE2 and all buffer offsets must stay in bounds.
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-unsafe fn load16_sse2(b: &[u8], off: usize) -> __m128i {
-    debug_assert!(off + 16 <= b.len());
-    // SAFETY: SSE2 baseline on x86_64; caller guarantees `off + 16 <= b.len()`.
-    unsafe { load16_ptr(b.as_ptr(), off) }
-}
-/// # Safety
 /// all raw pointers, offsets, and output ranges must be valid and in bounds for the accessed lengths.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline(always)]
@@ -111,22 +94,6 @@ pub(crate) fn path_scan(buf: &[u8], pos: usize) -> PathScan {
 fn slice_as_uninit_mut<T: Copy>(s: &mut [T]) -> &mut [MaybeUninit<T>] {
     // SAFETY: `T: Copy` has identical layout to `MaybeUninit<T>` and `s` is uniquely borrowed.
     unsafe { core::slice::from_raw_parts_mut(s.as_mut_ptr().cast(), s.len()) }
-}
-/// # Safety
-/// the first `n` elements of `s` must be initialized.
-#[inline(always)]
-unsafe fn assume_init_slice<T>(s: &[MaybeUninit<T>], n: usize) -> &[T] {
-    debug_assert!(n <= s.len());
-    // SAFETY: caller guarantees the first `n <= s.len()` elements of `s` are initialized.
-    unsafe { core::slice::from_raw_parts(s.as_ptr().cast::<T>(), n) }
-}
-/// # Safety
-/// the first `n` elements of `s` must be initialized.
-#[inline(always)]
-unsafe fn assume_init_slice_mut<T>(s: &mut [MaybeUninit<T>], n: usize) -> &mut [T] {
-    debug_assert!(n <= s.len());
-    // SAFETY: caller guarantees the first `n <= s.len()` elements of `s` are initialized.
-    unsafe { core::slice::from_raw_parts_mut(s.as_mut_ptr().cast::<T>(), n) }
 }
 /// Safe prefix-initialized header buffer confining `MaybeUninit` soundness to `simd.rs`.
 pub(crate) struct InitBuf<'a, T> {
@@ -164,22 +131,22 @@ impl<'a, T> InitBuf<'a, T> {
     #[inline(always)]
     pub(crate) fn as_init(&self) -> &[T] {
         // SAFETY: `self.init <= self.buf.len()` and `self.buf[..self.init]` is initialized.
-        unsafe { assume_init_slice(self.buf, self.init) }
+        unsafe { core::slice::from_raw_parts(self.buf.as_ptr().cast(), self.init) }
     }
     #[inline(always)]
     pub(crate) fn as_init_mut(&mut self) -> &mut [T] {
         // SAFETY: `self.init <= self.buf.len()` and `self.buf[..self.init]` is initialized.
-        unsafe { assume_init_slice_mut(self.buf, self.init) }
+        unsafe { core::slice::from_raw_parts_mut(self.buf.as_mut_ptr().cast(), self.init) }
     }
     #[inline(always)]
     pub(crate) fn into_init(self) -> &'a [T] {
         // SAFETY: `self.init <= self.buf.len()` and `self.buf[..self.init]` is initialized.
-        unsafe { assume_init_slice(self.buf, self.init) }
+        unsafe { core::slice::from_raw_parts(self.buf.as_ptr().cast(), self.init) }
     }
     #[inline(always)]
     pub(crate) fn into_init_mut(self) -> &'a mut [T] {
         // SAFETY: `self.init <= self.buf.len()` and `self.buf[..self.init]` is initialized.
-        unsafe { assume_init_slice_mut(self.buf, self.init) }
+        unsafe { core::slice::from_raw_parts_mut(self.buf.as_mut_ptr().cast(), self.init) }
     }
     #[inline(always)]
     pub(crate) fn clear(&mut self) {
@@ -194,20 +161,6 @@ impl<'a, T> InitBuf<'a, T> {
         debug_assert!(n <= self.buf.len());
         self.init = n;
     }
-}
-/// # Safety
-/// caller must uphold the target CPU feature and buffer/pointer bounds invariants.
-#[inline(always)]
-unsafe fn ascii_str_unchecked(b: &[u8]) -> &str {
-    // SAFETY: caller guarantees `b` is valid ASCII/UTF-8.
-    unsafe { core::str::from_utf8_unchecked(b) }
-}
-/// # Safety
-/// `s` must lie within `b` and contain valid UTF-8.
-#[inline(always)]
-unsafe fn span_str_unchecked(b: &[u8], s: Span) -> &str {
-    // SAFETY: caller guarantees `b[s]` is valid ASCII/UTF-8 and in bounds.
-    unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(b.as_ptr().add(s.off as usize), s.len as usize)) }
 }
 /// # Safety
 /// all raw pointers, offsets, and output ranges must be valid and in bounds for the accessed lengths.
@@ -561,8 +514,7 @@ mod safe_plan {
     #[inline(always)]
     pub(super) fn sec_first_hit<const IS_RESP: bool>(nlen: usize, first: u8) -> bool {
         const SEC_FIRST_32: [u8; 32] = [0, 0, 0, 0, b'h', 0, b'e', b'u', 0, 0, b'c', 0, 0, 0, b'c', 0, 0, b't', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        let f = first | 0x20;
-        let exp = SEC_FIRST_32[nlen & 31];
+        let (f, exp) = (first | 0x20, SEC_FIRST_32[nlen & 31]);
         if IS_RESP {
             (nlen.wrapping_sub(7) < 25) & (f == exp)
         } else {
@@ -625,7 +577,7 @@ mod safe_plan {
         use super::*;
         #[inline]
         pub(crate) fn parse_native_fallback<H: Default>(
-            b: &[u8], prev: usize, headers: &mut [Header], dispatch: impl FnOnce(&[u8], &mut H, &mut InitBuf<'_, Header>) -> Result<usize, Error>, reset: fn(&mut H), finish: impl FnOnce(H) -> usize,
+            b: &[u8], o: &mut H, prev: usize, headers: &mut [Header], dispatch: impl FnOnce(&[u8], &mut H, &mut InitBuf<'_, Header>) -> Result<usize, Error>, reset: fn(&mut H), count_of: fn(&H) -> usize,
         ) -> Result<usize, Error> {
             let mut h = H::default();
             let cap = if b.len() > MAX_TOTAL { &b[..MAX_TOTAL] } else { b };
@@ -637,19 +589,12 @@ mod safe_plan {
                     e
                 }
             });
-            let cnt = finish(h);
+            let cnt = count_of(&h);
+            *o = h;
             if cnt < prev {
                 crate::span::clear_headers_tail(&mut headers[cnt..prev]);
             }
             r
-        }
-        #[cold]
-        #[inline(never)]
-        pub(crate) fn parse_request_native_fallback(b: &[u8], o: &mut RequestHead, headers: &mut [Header]) -> Result<usize, Error> {
-            parse_native_fallback(b, o.count.min(headers.len()), headers, dispatch_parse, crate::span::reset_request_head, |h| {
-                *o = h;
-                h.count
-            })
         }
         #[inline(always)]
         pub(crate) fn finish_native_req(o: &mut RequestHead, headers: &mut [Header], mlen: usize, pe: usize, ver: u8, prev: usize, cnt: usize) {
@@ -673,7 +618,7 @@ mod safe_plan {
         #[cold]
         #[inline(never)]
         pub(crate) fn parse_request_native_fallback_n<const N: usize>(b: &[u8], o: &mut crate::span::RequestN<N>) -> Result<usize, Error> {
-            with_req_head(o, |h, hdrs| parse_request_native_fallback(b, h, hdrs))
+            with_req_head(o, |h, hdrs| parse_native_fallback(b, h, h.count.min(hdrs.len()), hdrs, dispatch_parse, crate::span::reset_request_head, |x| x.count))
         }
         #[inline(always)]
         pub(crate) fn finish_native_resp(o: &mut ResponseHead, headers: &mut [Header], ver: u8, code: u16, reason: Span, prev: usize, cnt: usize) {
@@ -685,10 +630,7 @@ mod safe_plan {
         #[cold]
         #[inline(never)]
         pub(crate) fn parse_response_native_fallback(b: &[u8], o: &mut ResponseHead, headers: &mut [Header]) -> Result<usize, Error> {
-            parse_native_fallback(b, o.count.min(headers.len()), headers, dispatch_parse_response, crate::span::reset_response_head, |h| {
-                *o = h;
-                h.count
-            })
+            parse_native_fallback(b, o, o.count.min(headers.len()), headers, dispatch_parse_response, crate::span::reset_response_head, |h| h.count)
         }
         #[inline(always)]
         pub(crate) fn pack_secure_req_native(end: usize, cnt: usize, mlen: usize, pe: usize, ver: u8, host0_valid: bool) -> u64 {
@@ -821,13 +763,6 @@ mod safe_plan {
                 }
             }
         }
-        #[inline(always)]
-        pub(crate) fn finish_compat_headers_err<'b>(headers: &mut [MaybeUninit<crate::Header<'b>>], res: Result<(usize, usize), (Error, usize)>) -> Result<(usize, usize), Error> {
-            res.map_err(|(e, written)| {
-                restore_compat_written(headers, (written as u64) << 16);
-                e
-            })
-        }
     }
     #[cfg(target_arch = "x86_64")]
     pub use x64_native::*;
@@ -846,7 +781,7 @@ mod safe_plan {
     #[cold]
     #[inline(never)]
     pub(crate) fn parse_lazy_head_fallback_direct(head: &[u8]) -> Result<(crate::lazy::LazyHead, usize), Error> {
-        let (m, p, v, hs) = crate::span::parse_request_line(head, 0)?;
+        let (m, p, v, hs, _) = crate::span::parse_request_line_meta(head, 0)?;
         let tot = head.len();
         let end = if hs < tot && (head[hs] == b'\n' || (hs + 1 < tot && head[hs] == b'\r' && head[hs + 1] == b'\n')) { Some(hs) } else { find_blank_line(head, hs) };
         let e = end.ok_or(Error::Incomplete)?;
@@ -872,28 +807,30 @@ mod safe_plan {
         }
         Ok((count, off))
     }
-    #[inline]
-    pub(super) fn finish_fallback_fused(buf: &[u8], pos: usize, meta: HeadMeta, headers: &mut [MaybeUninit<Header>]) -> Result<(usize, u64), u64> {
-        let head_bits = pack_fused(0, 0, false, meta);
-        match swar_parse_headers_into_const(buf, pos, headers) {
-            Ok((end, count, crlf, us_idx, _, _)) => Ok((count, (end as u64) | ((us_idx as u64) << FUSED_US_SHIFT) | if crlf { head_bits } else { head_bits & !(1u64 << FUSED_CRLF_SHIFT) })),
-            Err(e) => Err(pack_fused_err(e)),
-        }
-    }
     #[cold]
     #[inline(never)]
     pub(super) fn fallback_parse_fused<H>(
         buf: &[u8], out: &mut H, headers: &mut [MaybeUninit<Header>], state: u64, parse_line: impl FnOnce(&[u8], &mut H) -> Result<(usize, HeadMeta), Error>, set_count: impl FnOnce(&mut H, usize),
         reset: impl FnOnce(&mut H),
     ) -> (u64, u64) {
-        let res = if state != 0 {
-            continue_parse_fused(buf, headers, state)
-        } else {
-            match parse_line(buf, out) {
-                Ok((pos, meta)) => finish_fallback_fused(buf, pos, meta, headers),
-                Err(e) => Err(pack_fused_err(e)),
-            }
-        };
+        let res: Result<(usize, u64), Error> = (|| {
+            let (pos, count, head_bits, all_crlf, us_idx) = if state != 0 {
+                let (c, crlf) = (((state >> 24) & 0xffff) as usize, ((state >> 46) & 1) != 0);
+                ((state & 0xff_ffff) as usize, c, state & (0x3fu64 << 40), crlf, if crlf { c } else { usize::MAX })
+            } else {
+                let (pos, meta) = parse_line(buf, out)?;
+                (pos, 0, pack_fused(0, 0, false, meta), true, usize::MAX)
+            };
+            let (end, more, tail_crlf, final_us_idx) = if state == 0 || us_idx != usize::MAX {
+                let (e, m, c, u, _, _) = swar_parse_headers_into_const(buf, pos, &mut headers[count..])?;
+                (e, m, c, if state != 0 { us_idx } else { u })
+            } else {
+                let (e, m, c, u) = swar_parse_headers_into_track_us(buf, pos, &mut headers[count..])?;
+                (e, m, c, count + u)
+            };
+            let crlf = all_crlf & tail_crlf;
+            Ok((count + more, (end as u64) | ((final_us_idx as u64) << FUSED_US_SHIFT) | if crlf { head_bits } else { head_bits & !(1u64 << FUSED_CRLF_SHIFT) }))
+        })();
         match res {
             Ok((count, bits)) => {
                 set_count(out, count);
@@ -901,30 +838,8 @@ mod safe_plan {
             }
             Err(e) => {
                 reset(out);
-                (e, 0)
+                (pack_fused_err(e), 0)
             }
-        }
-    }
-    #[cold]
-    #[inline(never)]
-    pub(super) fn continue_parse_fused(buf: &[u8], headers: &mut [MaybeUninit<Header>], state: u64) -> Result<(usize, u64), u64> {
-        let pos = (state & 0xff_ffff) as usize;
-        let count = ((state >> 24) & 0xffff) as usize;
-        let head_bits = state & (0x3fu64 << 40);
-        let all_crlf = ((state >> 46) & 1) != 0;
-        let us_idx = if all_crlf { count } else { usize::MAX };
-        let res = if us_idx != usize::MAX {
-            swar_parse_headers_into_const(buf, pos, &mut headers[count..]).map(|(e, m, c, _, _, _)| (e, m, c, us_idx))
-        } else {
-            swar_parse_headers_into_track_us(buf, pos, &mut headers[count..]).map(|(e, m, c, u)| (e, m, c, count + u))
-        };
-        match res {
-            Ok((end, more, tail_crlf, final_us_idx)) => {
-                let final_count = count + more;
-                let final_crlf = all_crlf & tail_crlf;
-                Ok((final_count, (end as u64) | ((final_us_idx as u64) << FUSED_US_SHIFT) | if final_crlf { head_bits } else { head_bits & !(1u64 << FUSED_CRLF_SHIFT) }))
-            }
-            Err(e) => Err(pack_fused_err(e)),
         }
     }
     // --- Pure-safe range, reason, host, and IPv6 mask helpers (extracted from simd/uri_range.rs) ---
@@ -946,11 +861,7 @@ mod safe_plan {
             let (p0_sh, span_sh) = ((p0 & 63) as u32, (end.saturating_sub(p0) & 63) as u32);
             ((ows >> p0_sh) & ((1u64 << span_sh) - 1)) == 0
         }
-        #[cfg(any(
-            feature = "simd-tier-override",
-            not(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"))
-        ))]
-        pub(crate) mod non_avx512 {
+        cfg_not_static_avx512! {
             #[inline(always)]
             pub(crate) fn range_tail_shift(width: usize, rem: usize) -> u32 {
                 debug_assert!((1..=width).contains(&rem) && width <= 32);
@@ -974,11 +885,7 @@ mod safe_plan {
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             #[inline(always)]
             pub(crate) fn load_range_masks_16(base: usize, rem: usize, mut m16: impl FnMut(usize) -> (u32, u32, u32, u32)) -> (u64, u64, u64, u64) {
-                if rem > 16 {
-                    merge_range_pair(m16(base), m16(base + rem - 16), 16, rem)
-                } else {
-                    shift_range_tail(m16(base + rem - 16), 16, rem)
-                }
+                if rem > 16 { merge_range_pair(m16(base), m16(base + rem - 16), 16, rem) } else { shift_range_tail(m16(base + rem - 16), 16, rem) }
             }
         }
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -988,20 +895,9 @@ mod safe_plan {
                 return None;
             }
             let n = rb.trailing_zeros() as usize;
-            if n > 45 {
-                return None;
-            }
-            let mask = (1u64 << n) - 1;
-            if (bad & mask) != 0 || !super::ipv6_struct_valid(col & mask, n) {
-                return None;
-            }
-            Some(n + 2)
+            let mask = (1u64 << n.min(46)) - 1;
+            (n <= 45 && (bad & mask) == 0 && super::ipv6_struct_valid(col & mask, n)).then_some(n + 2)
         }
-        #[cfg(any(
-            feature = "simd-tier-override",
-            not(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"))
-        ))]
-        pub(crate) use non_avx512::*;
     }
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", kani))]
     pub use range_plan::*;
@@ -1116,7 +1012,7 @@ pub(crate) use uri_range::*;
 // Symbol-citation anchors for verification/antt/*.antt and verification/rattle/*.rt
 // (the unconditional `pub(crate) use <submod>::*;` globs above already expose all items to `simd` and `kani_proofs`).
 #[cfg(any())]
-pub use crate::scalar::parse_headers_with;
+pub use crate::scalar::{find_colon_or_eol_swar_slice, fold_byte, parse_headers_with};
 #[cfg(any())]
 pub use avx2::{parse_hdr_tail, parse_headers_avx2_ctl_core, parse_request_compat_native_avx2_inner, parse_request_native_avx2, parse_request_native_med, parse_response_compat_native_avx2_inner};
 #[cfg(any())]
@@ -1128,6 +1024,8 @@ pub use uri_range::{
     dec_range_spec_inline, dec_range_u64, decode_range_chunk_inline, load_range_masks_avx2, load_range_masks_sse2, nibble_lut_bad_512_mask, parse_byte_ranges_avx2, parse_byte_ranges_avx2_single, parse_byte_ranges_sse2,
     path_scan_avx2_32, path_scan_avx512_64, path_scan_inner, range_classify_neon, scan_abs_http_avx2, scan_abs_http_neon, scan_abs_http_uri_fast, scan_reason_fast_sse2, scan_uri_pq_avx512, scan_uri_pq_fast,
 };
+#[cfg(any())]
+pub use {ascii_str_unchecked, load16_sse2};
 
 #[cfg(kani)]
 #[path = "kani_proofs.rs"]
