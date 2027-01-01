@@ -290,6 +290,7 @@ fn write_icmp_error(out: &mut dyn ByteSink, ip_hdr: &[u8], pseudo_sum: u32, (icm
 /// ```
 /// use core::net::Ipv4Addr;
 /// use marbhttp_header_secure::masque_ip::{build_icmpv4_time_exceeded, ipv4_checksum, parse_icmp_error_packet};
+/// use marbhttp_header_secure::SliceSink;
 ///
 /// let mut invoking: [u8; 20] = [
 ///     0x45, 0x00, 0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x01, 0x11, 0x00, 0x00,
@@ -297,10 +298,11 @@ fn write_icmp_error(out: &mut dyn ByteSink, ip_hdr: &[u8], pseudo_sum: u32, (icm
 /// ];
 /// let csum = ipv4_checksum(&invoking);
 /// invoking[10..12].copy_from_slice(&csum.to_be_bytes());
-/// let mut icmp = Vec::new();
-/// let len = build_icmpv4_time_exceeded(Ipv4Addr::new(192, 0, 2, 1), &invoking, &mut icmp).unwrap();
-/// assert_eq!(len, icmp.len());
-/// let info = parse_icmp_error_packet(&icmp).unwrap();
+/// let mut buf = [0u8; 64];
+/// let mut sink = SliceSink::new(&mut buf);
+/// let len = build_icmpv4_time_exceeded(Ipv4Addr::new(192, 0, 2, 1), &invoking, &mut sink).unwrap();
+/// assert_eq!(len, sink.as_slice().len());
+/// let info = parse_icmp_error_packet(sink.as_slice()).unwrap();
 /// assert_eq!((info.version, info.icmp_type, info.icmp_code), (4, 11, 0));
 /// ```
 #[inline(always)]
