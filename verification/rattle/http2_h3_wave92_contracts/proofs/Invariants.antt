@@ -2,6 +2,11 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.http2_h3_wave92_contracts.crate.given use
+    w92_h2_h3_alt_svc_migration_and_coalescing_fsm_loop-given,
+    w92_h2_h3_extended_connect_and_capsule_fsm_loop-given,
+    w92_h2_h3_request_pseudo_and_conn_audit_loop-given,
+    w92_h2_h3_response_status_pseudo_loop-given,
+    w92_h2_webtransport_stream_caps_loop-given,
     effective_goaway_min_id-given,
     h2_flow_control_window_trace_loop-given,
     h2_frame_sequence_header_walk_loop-given,
@@ -49,4 +54,42 @@ h3_unidirectional_stream_registry_loop = record {
     × (now.i ≤ now.n)
     × (now.grease_count ≤ now.i);
   loop-i-measure = λ now. length now.stream_types - now.i;
+}
+
+abbrev pub w92_h2_h3_request_pseudo_and_conn_audit_loop {𝓁} : w92_h2_h3_request_pseudo_and_conn_audit_loop-given {𝓁, _}
+w92_h2_h3_request_pseudo_and_conn_audit_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.pcnt ≤ 5) × (now.bytes ≤ now.max_field_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  nm = λ now. (now.n ≡ length now.buf.now) × (now.ns ≤ now.pos) × (now.pos ≤ now.n);
+  nm-measure = λ now. length now.buf - now.pos;
+  vl = λ now. (now.n ≡ length now.buf.now) × (now.vs ≤ now.pos) × (now.pos ≤ now.n);
+  vl-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub w92_h2_h3_response_status_pseudo_loop {𝓁} : w92_h2_h3_response_status_pseudo_loop-given {𝓁, _}
+w92_h2_h3_response_status_pseudo_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.bytes ≤ now.max_field_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  nm = λ now. (now.n ≡ length now.buf.now) × (now.ns ≤ now.pos) × (now.pos ≤ now.n);
+  nm-measure = λ now. length now.buf - now.pos;
+  vl = λ now. (now.n ≡ length now.buf.now) × (now.vs ≤ now.pos) × (now.pos ≤ now.n);
+  vl-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub w92_h2_webtransport_stream_caps_loop {𝓁} : w92_h2_webtransport_stream_caps_loop-given {𝓁, _}
+w92_h2_webtransport_stream_caps_loop = record {
+  loop-i = λ now. (now.n ≡ length now.stream_ids.now) × (now.i ≤ now.n) × (now.tot ≤ now.max_capsule_total);
+  loop-i-measure = λ now. length now.stream_ids - now.i;
+}
+
+abbrev pub w92_h2_h3_alt_svc_migration_and_coalescing_fsm_loop {𝓁} : w92_h2_h3_alt_svc_migration_and_coalescing_fsm_loop-given {𝓁, _}
+w92_h2_h3_alt_svc_migration_and_coalescing_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.events.now) × (now.i ≤ now.n) × (now.origin_set_cnt ≤ now.max_origins) × (now.active_proto ≤ 3);
+  loop-i-measure = λ now. length now.events - now.i;
+}
+
+abbrev pub w92_h2_h3_extended_connect_and_capsule_fsm_loop {𝓁} : w92_h2_h3_extended_connect_and_capsule_fsm_loop-given {𝓁, _}
+w92_h2_h3_extended_connect_and_capsule_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.events.now) × (now.i ≤ now.n) × (now.active_tunnels ≤ now.max_tunnels);
+  loop-i-measure = λ now. length now.events - now.i;
 }

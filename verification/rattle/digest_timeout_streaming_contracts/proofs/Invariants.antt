@@ -2,6 +2,7 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.digest_timeout_streaming_contracts.crate.given use
+    dts_streaming_digest_and_timeout_budget_fsm_loop-given,
     rfc9530_digest_dict_strict_scan_loop-given,
     rfc9530_want_digest_dict_scan_loop-given,
     streaming_digest_chunk_feed_loop-given,
@@ -159,4 +160,10 @@ rfc9218_priority_header_dict_fsm_loop = record {
   skip-measure = λ now. length now.buf - now.pos;
   tws = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
   tws-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub dts_streaming_digest_and_timeout_budget_fsm_loop {𝓁} : dts_streaming_digest_and_timeout_budget_fsm_loop-given {𝓁, _}
+dts_streaming_digest_and_timeout_budget_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.events.now) × (now.i ≤ now.n) × (now.hashed_bytes ≤ now.max_body) × (now.elapsed_ms ≤ now.max_total_ms);
+  loop-i-measure = λ now. length now.events - now.i;
 }

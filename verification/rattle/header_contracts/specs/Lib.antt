@@ -1,6 +1,6 @@
 from Prim.Native.Nat use suc
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, ltb, true, ℕ, ◌&&◌, ◌||◌, ◌∷◌
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, ltb, true, ℕ, ◌&&◌, ◌||◌, ◌∷◌, not
 
 abbrev pub is_path_stop_spec : ℕ → Bool
 is_path_stop_spec b = leb b 32 || leb 127 b
@@ -85,3 +85,49 @@ header_section_complete_spec consumed headers max_headers =
   leb 2 consumed && leb headers max_headers
 
 
+
+-- Wave 124-F4: RFC 9110 header field-name/value, Via/TE/Expect/Media-Type specs
+abbrev pub hdr_field_count_bounded_spec : ℕ → ℕ → Bool
+hdr_field_count_bounded_spec count max_hdrs = leb count max_hdrs
+
+abbrev pub hdr_name_len_valid_spec : ℕ → Bool
+hdr_name_len_valid_spec nlen = leb 1 nlen && leb nlen 256
+
+abbrev pub hdr_value_byte_safe_spec : ℕ → Bool
+hdr_value_byte_safe_spec b = eqb b 9 || (leb 32 b && leb b 126) || leb 128 b
+
+abbrev pub hdr_no_obs_fold_lead_spec : ℕ → Bool
+hdr_no_obs_fold_lead_spec b = not (eqb b 32 || eqb b 9)
+
+abbrev pub hdr_via_hop_count_spec : ℕ → ℕ → Bool
+hdr_via_hop_count_spec hops max_hops = leb 1 hops && leb hops max_hops
+
+abbrev pub hdr_te_coding_valid_spec : ℕ → ℕ → Bool
+hdr_te_coding_valid_spec count max_cnt = leb count max_cnt
+
+abbrev pub hdr_media_type_valid_spec : ℕ → ℕ → Bool
+hdr_media_type_valid_spec tlen slen = leb 1 tlen && leb 1 slen
+
+abbrev pub hdr_media_param_count_spec : ℕ → ℕ → Bool
+hdr_media_param_count_spec params max_p = leb params max_p
+
+abbrev pub hdr_ws_key_len_spec : ℕ → Bool
+hdr_ws_key_len_spec klen = eqb klen 24
+
+abbrev pub hdr_ws_version_13_spec : ℕ → Bool
+hdr_ws_version_13_spec ver = eqb ver 13
+
+abbrev pub hdr_span_within_buf_spec : ℕ → ℕ → ℕ → Bool
+hdr_span_within_buf_spec start end_pos total = leb start end_pos && leb end_pos total
+
+abbrev pub hdr_bare_lf_rejected_spec : Bool → Bool
+hdr_bare_lf_rejected_spec saw_bare_lf = not saw_bare_lf
+
+abbrev pub hdr_map_entries_bounded_spec : ℕ → ℕ → Bool
+hdr_map_entries_bounded_spec entries cap = leb entries cap
+
+abbrev pub hdr_lazy_chain_heads_bounded_spec : ℕ → ℕ → Bool
+hdr_lazy_chain_heads_bounded_spec heads total = leb heads total
+
+abbrev pub hdr_hop_by_hop_stripped_bounded_spec : ℕ → ℕ → Bool
+hdr_hop_by_hop_stripped_bounded_spec kept total = leb kept total

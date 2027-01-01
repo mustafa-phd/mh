@@ -270,3 +270,49 @@ rfc9421_sig_base_lines_valid_spec lines comp_count = eqb lines (suc comp_count)
 
 
 
+
+-- Wave 124-F4: RFC 9421 HTTP Message Signatures, Auth Basic/Bearer/Digest, Client-Cert SFV specs
+abbrev pub auth_sig_covered_count_valid_spec : ℕ → ℕ → Bool
+auth_sig_covered_count_valid_spec comps max_c = leb 1 comps && leb comps max_c
+
+abbrev pub auth_sig_label_byte_spec : ℕ → Bool
+auth_sig_label_byte_spec b =
+  (leb 97 b && leb b 122) || (leb 48 b && leb b 57) || eqb b 45 || eqb b 95 || eqb b 46
+
+abbrev pub auth_sig_b64_pad_valid_spec : ℕ → Bool
+auth_sig_b64_pad_valid_spec pad = leb pad 2
+
+abbrev pub auth_sig_b64_quad_aligned_spec : ℕ → Bool
+auth_sig_b64_quad_aligned_spec len = leb 4 len && eqb (len % 4) 0
+
+abbrev pub auth_scheme_id_valid_spec : ℕ → Bool
+auth_scheme_id_valid_spec sid = leb 1 sid && leb sid 3
+
+abbrev pub auth_digest_param_count_spec : ℕ → ℕ → Bool
+auth_digest_param_count_spec cnt max_cnt = leb 1 cnt && leb cnt max_cnt
+
+abbrev pub auth_client_cert_chain_len_spec : ℕ → ℕ → Bool
+auth_client_cert_chain_len_spec certs max_certs = leb 1 certs && leb certs max_certs
+
+abbrev pub auth_sig_window_valid_spec : ℕ → ℕ → Bool
+auth_sig_window_valid_spec created expires = leb created expires
+
+abbrev pub auth_token68_byte_valid_spec : ℕ → Bool
+auth_token68_byte_valid_spec b =
+  (leb 65 b && leb b 90) || (leb 97 b && leb b 122) || (leb 48 b && leb b 57)
+    || eqb b 45 || eqb b 46 || eqb b 95 || eqb b 126 || eqb b 43 || eqb b 47 || eqb b 61
+
+abbrev pub auth_crypto_sig_len_spec : ℕ → Bool
+auth_crypto_sig_len_spec slen = eqb slen 32 || eqb slen 64 || eqb slen 256
+
+abbrev pub auth_sfv_byteseq_delims_spec : ℕ → ℕ → Bool
+auth_sfv_byteseq_delims_spec b0 b1 = eqb b0 58 && eqb b1 58
+
+abbrev pub auth_nonce_len_bounded_spec : ℕ → Bool
+auth_nonce_len_bounded_spec nlen = leb 1 nlen && leb nlen 256
+
+abbrev pub auth_sig_components_bounded_spec : ℕ → ℕ → Bool
+auth_sig_components_bounded_spec comps cap = leb comps cap
+
+abbrev pub auth_altsvc_entries_bounded_spec : ℕ → ℕ → Bool
+auth_altsvc_entries_bounded_spec entries cap = leb entries cap

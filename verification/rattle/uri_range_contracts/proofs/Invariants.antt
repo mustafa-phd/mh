@@ -2,6 +2,12 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.uri_range_contracts.crate.given use
+    uri_redirect_chain_downgrade_and_auth_strip_fsm_loop-given,
+    uri_forwarded_and_link_origin_fsm_loop-given,
+    uri_full_rfc3986_authority_dotseg_fsm_loop-given,
+    uri_multi_byte_range_coalesce_fsm_loop-given,
+    uri_rfc8288_link_header_list_fsm_loop-given,
+    uri_origin_and_redirect_policy_fsm_loop-given,
     byte_range_coalesce_overlap_loop-given,
     byte_range_list_parse_loop-given,
     link_header_entries_scan_loop-given,
@@ -729,4 +735,84 @@ uri_origin_and_redirect_policy_walk_loop = record {
   pl-measure = λ now. length now.buf - now.pos;
   cmp = λ now. (now.k ≤ now.hl);
   cmp-measure = λ now. now.hl - now.k;
+}
+
+abbrev pub uri_full_rfc3986_authority_dotseg_fsm_loop {𝓁} : uri_full_rfc3986_authority_dotseg_fsm_loop-given {𝓁, _}
+uri_full_rfc3986_authority_dotseg_fsm_loop = record {
+  sch = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  sch-measure = λ now. length now.buf - now.pos;
+  v6 = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.colons ≤ 7);
+  v6-measure = λ now. length now.buf - now.pos;
+  host = λ now. (now.n ≡ length now.buf.now) × (now.hs ≤ now.pos) × (now.pos ≤ now.n);
+  host-measure = λ now. length now.buf - now.pos;
+  port = λ now. (now.n ≡ length now.buf.now) × (now.ps ≤ now.pos) × (now.pos ≤ now.n);
+  port-measure = λ now. length now.buf - now.pos;
+  path = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.depth ≤ now.max_depth);
+  path-measure = λ now. length now.buf - now.pos;
+  seg = λ now. (now.n ≡ length now.buf.now) × (now.seg_s ≤ now.pos) × (now.pos ≤ now.n);
+  seg-measure = λ now. length now.buf - now.pos;
+  qf = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  qf-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub uri_multi_byte_range_coalesce_fsm_loop {𝓁} : uri_multi_byte_range_coalesce_fsm_loop-given {𝓁, _}
+uri_multi_byte_range_coalesce_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.rcnt ≤ now.max_ranges);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  ws = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  ws-measure = λ now. length now.buf - now.pos;
+  sfx = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  sfx-measure = λ now. length now.buf - now.pos;
+  st = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  st-measure = λ now. length now.buf - now.pos;
+  en = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  en-measure = λ now. length now.buf - now.pos;
+  tws = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  tws-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub uri_rfc8288_link_header_list_fsm_loop {𝓁} : uri_rfc8288_link_header_list_fsm_loop-given {𝓁, _}
+uri_rfc8288_link_header_list_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.links ≤ now.max_links);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  ws = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  ws-measure = λ now. length now.buf - now.pos;
+  uri = λ now. (now.n ≡ length now.buf.now) × (now.us ≤ now.pos) × (now.pos ≤ now.n);
+  uri-measure = λ now. length now.buf - now.pos;
+  plist = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  plist-measure = λ now. length now.buf - now.pos;
+  pws = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  pws-measure = λ now. length now.buf - now.pos;
+  pws2 = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  pws2-measure = λ now. length now.buf - now.pos;
+  pk = λ now. (now.n ≡ length now.buf.now) × (now.ks ≤ now.pos) × (now.pos ≤ now.n);
+  pk-measure = λ now. length now.buf - now.pos;
+  pq = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  pq-measure = λ now. length now.buf - now.pos;
+  pv = λ now. (now.n ≡ length now.buf.now) × (now.vs ≤ now.pos) × (now.pos ≤ now.n);
+  pv-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub uri_origin_and_redirect_policy_fsm_loop {𝓁} : uri_origin_and_redirect_policy_fsm_loop-given {𝓁, _}
+uri_origin_and_redirect_policy_fsm_loop = record {
+  sch = λ now. (now.n ≡ length now.origin.now) × (now.pos ≤ now.n);
+  sch-measure = λ now. length now.origin - now.pos;
+  host = λ now. (now.n ≡ length now.origin.now) × (now.hs ≤ now.pos) × (now.pos ≤ now.n);
+  host-measure = λ now. length now.origin - now.pos;
+  pd = λ now. (now.n ≡ length now.origin.now) × (now.ps ≤ now.pos) × (now.pos ≤ now.n);
+  pd-measure = λ now. length now.origin - now.pos;
+  hops = λ now. (now.rn ≡ length now.redirect_statuses.now) × (now.i ≤ now.rn);
+  hops-measure = λ now. length now.redirect_statuses - now.i;
+}
+
+abbrev pub uri_forwarded_and_link_origin_fsm_loop {𝓁} : uri_forwarded_and_link_origin_fsm_loop-given {𝓁, _}
+uri_forwarded_and_link_origin_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.node_kinds.now) × (now.i ≤ now.n) × (now.hops ≤ now.max_hops) × (now.https_hops ≤ now.hops);
+  loop-i-measure = λ now. length now.node_kinds - now.i;
+}
+
+abbrev pub uri_redirect_chain_downgrade_and_auth_strip_fsm_loop {𝓁} : uri_redirect_chain_downgrade_and_auth_strip_fsm_loop-given {𝓁, _}
+uri_redirect_chain_downgrade_and_auth_strip_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.statuses.now) × (now.i ≤ now.n) × (now.hops ≤ now.max_hops);
+  loop-i-measure = λ now. length now.statuses - now.i;
 }

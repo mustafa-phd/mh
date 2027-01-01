@@ -714,6 +714,62 @@ fn live_diff_domain1_zstd_brotli_deflate() {
         ),
         None
     );
+
+    // 7. Wave 124-F4: Decompression bomb-ratio guard, Zstd/Brotli window+checksum & LZ77 repeat-offset FSMs
+    assert_eq!(
+        body_decompression_contracts::decomp_bomb_ratio_and_multi_encoding_chain_fsm_loop(
+            &[1024, 2048],
+            &[4096, 8192],
+            1_048_576,
+            64
+        ),
+        Some((12288, 3072, 2))
+    );
+    assert_eq!(
+        body_decompression_contracts::decomp_bomb_ratio_and_multi_encoding_chain_fsm_loop(
+            &[10],
+            &[200_000],
+            1_048_576,
+            10
+        ),
+        None
+    );
+    assert_eq!(
+        body_decompression_contracts::decomp_zstd_brotli_window_and_checksum_fsm_loop(
+            &[0, 3, 4, 1, 3, 4],
+            &[65536, 4096, 1, 32768, 2048, 1],
+            1_048_576
+        ),
+        Some((32768, 2, 2))
+    );
+    assert_eq!(
+        body_decompression_contracts::decomp_zstd_brotli_window_and_checksum_fsm_loop(
+            &[0, 4],
+            &[2_000_000, 1],
+            1_048_576
+        ),
+        None
+    );
+    assert_eq!(
+        body_codecs_lz77_contracts::lz77_ring_buffer_repeat_offset_fsm_loop(
+            &[0, 1, 2],
+            &[16, 4, 4],
+            &[0, 4, 1],
+            32768,
+            4096
+        ),
+        Some((24, 16, 2))
+    );
+    assert_eq!(
+        body_codecs_lz77_contracts::lz77_ring_buffer_repeat_offset_fsm_loop(
+            &[0, 1],
+            &[4, 4],
+            &[0, 100],
+            32768,
+            4096
+        ),
+        None
+    );
 }
 
 #[test]
@@ -767,6 +823,16 @@ fn live_diff_domain2_uri_range() {
     assert!(uri_range_contracts::uri_percent_decode_and_canonicalize_loop(b"/a%20b/c", true).is_some());
     assert!(uri_range_contracts::uri_percent_decode_and_canonicalize_loop(b"/a%2Fb", true).is_none());
     assert!(uri_range_contracts::uri_percent_decode_and_canonicalize_loop(b"/a%2", false).is_none());
+
+    // 7. Wave 124-F4: RFC 7239 Forwarded hop chain & Link origin FSM
+    assert_eq!(
+        uri_range_contracts::uri_forwarded_and_link_origin_fsm_loop(&[0, 1, 2], &[1, 1, 0], &[443, 8443, 0], 8),
+        Some((3, 2, 1))
+    );
+    assert_eq!(
+        uri_range_contracts::uri_forwarded_and_link_origin_fsm_loop(&[0], &[1], &[70000], 8),
+        None
+    );
 }
 
 #[test]
@@ -838,6 +904,24 @@ fn live_diff_domain3_qpack_hpack_huffman() {
     assert!(header_compression_contracts::qpack_decoder_instructions_stream_loop(&[0x00], 8).is_none());
     assert!(header_compression_contracts::hpack_huffman_eos_and_padding_audit_loop(&[0xFF], &[5]).is_some());
     assert!(header_compression_contracts::hpack_huffman_eos_and_padding_audit_loop(&[0xFE], &[5]).is_none());
+
+    // 6. Wave 124-F4: HPACK dynamic table eviction & pseudo-header order FSM
+    assert_eq!(
+        header_compression_contracts::hc_hpack_dyn_table_and_pseudo_order_fsm_loop(
+            &[0, 1, 1, 3, 2],
+            &[2048, 2, 4, 64, 1],
+            4096
+        ),
+        Some((96, 1, 4))
+    );
+    assert_eq!(
+        header_compression_contracts::hc_hpack_dyn_table_and_pseudo_order_fsm_loop(
+            &[1, 1],
+            &[20, 2],
+            4096
+        ),
+        None
+    );
 }
 
 #[test]
@@ -1079,6 +1163,70 @@ fn live_diff_domain4_quic_h3() {
     // QUIC short header requires fixed bit 0x40 set and >= 9 bytes
     assert!(http3_quic_contracts::quic_initial_and_short_header_walk_loop(&[0x40, 1, 2, 3, 4, 5, 6, 7, 8], 4).is_some());
     assert!(http3_quic_contracts::quic_initial_and_short_header_walk_loop(&[0x00, 1, 2, 3, 4, 5, 6, 7, 8], 4).is_none());
+
+    // 10. Wave 124-F4: H3 uni/QPACK sync, WebTransport DATAGRAM/CAPSULE, QUIC RTT/loss, stream offset & NewReno CWND FSMs
+    assert_eq!(
+        http3_quic_contracts::h3q_stream_unidirectional_and_qpack_sync_fsm_loop(
+            &[0, 1, 2, 3, 4, 5, 6, 7],
+            &[0, 0, 0, 0, 4, 2, 0, 0],
+            16
+        ),
+        Some((4, 2, 0))
+    );
+    assert_eq!(
+        http3_quic_contracts::h3q_stream_unidirectional_and_qpack_sync_fsm_loop(&[0, 0], &[0, 0], 16),
+        None
+    );
+    assert_eq!(
+        http3_quic_contracts::h3q_webtransport_capsule_and_datagram_fsm_loop(
+            &[0, 1, 2, 4, 8, 9],
+            &[0, 0, 128, 64, 0, 0],
+            1200,
+            64
+        ),
+        Some((1, 3, 192))
+    );
+    assert_eq!(
+        http3_quic_contracts::h3q_webtransport_capsule_and_datagram_fsm_loop(&[0, 1, 2], &[0, 0, 2048], 1200, 64),
+        None
+    );
+    assert_eq!(
+        http3_quic_contracts::h3q_quic_rtt_ack_range_and_loss_fsm_loop(
+            &[0, 0, 3, 2, 4],
+            &[0, 0, 25000, 1, 1],
+            64
+        ),
+        Some((0, 25000, 1))
+    );
+    assert_eq!(
+        http3_quic_contracts::h3q_quic_rtt_ack_range_and_loss_fsm_loop(&[2], &[1], 64),
+        None
+    );
+    assert_eq!(
+        h3_transport_quic_contracts::h3t_quic_varint_and_stream_offset_fsm_loop(
+            &[0, 20, 10],
+            &[10, 5, 10],
+            &[0, 1, 0],
+            1024
+        ),
+        Some((20, 25, 1))
+    );
+    assert_eq!(
+        h3_transport_quic_contracts::h3t_quic_varint_and_stream_offset_fsm_loop(&[0, 10], &[10, 5], &[1, 0], 1024),
+        None
+    );
+    assert!(
+        h3_transport_quic_contracts::h3t_quic_congestion_recovery_cwnd_fsm_loop(
+            &[0, 1, 0, 2, 3],
+            &[2400, 2400, 2400, 1200, 0],
+            2400,
+            1_048_576
+        ).is_some()
+    );
+    assert_eq!(
+        h3_transport_quic_contracts::h3t_quic_congestion_recovery_cwnd_fsm_loop(&[0], &[20000], 2400, 1_048_576),
+        None
+    );
 }
 
 #[test]
@@ -1110,6 +1258,36 @@ fn live_diff_domain5_multipart() {
     assert!(multipart_contracts::content_disposition_filename_sanitize_loop(b"../etc/passwd", 64).is_none());
     assert!(multipart_contracts::multipart_streaming_part_headers_and_body_loop(body, b"abc", 8).is_some());
     assert!(multipart_contracts::multipart_streaming_part_headers_and_body_loop(b"--abc\r\nno-end", b"abc", 8).is_none());
+
+    // Wave 124-F4: Streaming boundary/part FSM, encoder policy/quoting FSM & nested depth stack FSM
+    assert_eq!(
+        multipart_contracts::multipart_streaming_boundary_and_part_fsm_loop(
+            &[0, 1, 2, 3, 5, 6, 7, 8],
+            &[10, 0, 1, 0, 0, 256, 0, 4],
+            8,
+            4096
+        ),
+        Some((1, 256, 2))
+    );
+    assert_eq!(
+        multipart_contracts::multipart_streaming_boundary_and_part_fsm_loop(&[1, 5, 7], &[0, 0, 0], 8, 4096),
+        None
+    );
+    assert!(
+        multipart_contracts::multipart_encoder_policy_and_quoting_fsm_loop(&[0, 1, 2], &[4, 8, 6], &[10, 64, 32], 16, 4096).is_some()
+    );
+    assert_eq!(
+        multipart_contracts::multipart_encoder_policy_and_quoting_fsm_loop(&[3], &[4], &[10], 16, 4096),
+        None
+    );
+    assert_eq!(
+        multipart_contracts::mp_nested_boundary_stack_depth_fsm_loop(&[0, 1, 0, 1, 2, 2], &[0, 100, 0, 50, 0, 0], 4, 16),
+        Some((2, 2, 150))
+    );
+    assert_eq!(
+        multipart_contracts::mp_nested_boundary_stack_depth_fsm_loop(&[0, 0, 0], &[0, 0, 0], 2, 16),
+        None
+    );
 }
 
 #[test]
@@ -1258,6 +1436,89 @@ fn live_diff_domain6_cookie_auth_http_sig() {
     assert!(web_security_cache_contracts::forwarded_rfc7239_elements_fsm_loop(b"bad", 8).is_none());
     assert!(web_security_cache_contracts::cors_preflight_request_audit_loop(b"x-custom, content-type", true, 8).is_some());
     assert!(web_security_cache_contracts::cors_preflight_request_audit_loop(b"*", true, 8).is_none());
+
+    // Wave 124-F4: RFC 9421 sig-params, Digest/Alt-Svc, BHTTP arena, Cache-Control, CORS/COOP/COEP & streaming digest FSMs
+    assert_eq!(
+        header_secure_auth_sig_contracts::auth_sig_http_message_signature_params_fsm_loop(
+            &[0, 1, 2, 2, 2],
+            &[1, 5, 0, 1, 2],
+            &[0, 0, 1700000000, 1700000300, 0],
+            16
+        ),
+        Some((2, 1, 3))
+    );
+    assert_eq!(
+        header_secure_auth_sig_contracts::auth_sig_http_message_signature_params_fsm_loop(
+            &[2, 2],
+            &[0, 1],
+            &[1700000300, 1700000000],
+            16
+        ),
+        None
+    );
+    assert_eq!(
+        header_secure_auth_sig_contracts::auth_digest_and_altsvc_authority_fsm_loop(
+            &[0, 1, 3],
+            &[443, 443, 1],
+            &[86400, 1, 0],
+            8
+        ),
+        Some((2, 1, 1))
+    );
+    assert_eq!(
+        header_secure_auth_sig_contracts::auth_digest_and_altsvc_authority_fsm_loop(&[3, 3], &[2, 1], &[0, 0], 8),
+        None
+    );
+    assert_eq!(
+        cookie_binary_http_arena_contracts::bhttp_arena_slab_and_body_tracker_fsm_loop(
+            &[0, 1, 2, 3, 4, 5, 6, 7],
+            &[0, 64, 0, 128, 0, 32, 0, 8],
+            1024,
+            4096
+        ),
+        Some((96, 128, 2))
+    );
+    assert_eq!(
+        cookie_binary_http_arena_contracts::bhttp_arena_slab_and_body_tracker_fsm_loop(&[0, 1], &[0, 2048], 1024, 4096),
+        None
+    );
+    assert_eq!(
+        web_security_cache_contracts::wsc_cache_control_and_etag_revalidation_fsm_loop(
+            &[0, 1, 6, 12],
+            &[600, 120, 0, 0],
+            3600
+        ),
+        Some((120, 1, 1))
+    );
+    assert_eq!(
+        web_security_cache_contracts::wsc_cache_control_and_etag_revalidation_fsm_loop(&[99], &[0], 3600),
+        None
+    );
+    assert_eq!(
+        web_security_cache_contracts::wsc_cors_csp_and_security_headers_fsm_loop(
+            &[2, 3, 4, 6],
+            &[3, 1, 1, 0],
+            16
+        ),
+        Some((4, 7, 1))
+    );
+    assert_eq!(
+        web_security_cache_contracts::wsc_cors_csp_and_security_headers_fsm_loop(&[0, 1], &[0, 1], 16),
+        None
+    );
+    assert_eq!(
+        digest_timeout_streaming_contracts::dts_streaming_digest_and_timeout_budget_fsm_loop(
+            &[0, 1, 2, 3],
+            &[0, 512, 1000, 1],
+            4096,
+            60000
+        ),
+        Some((512, 1000, 1))
+    );
+    assert_eq!(
+        digest_timeout_streaming_contracts::dts_streaming_digest_and_timeout_budget_fsm_loop(&[2], &[35000], 4096, 60000),
+        None
+    );
 }
 
 #[test]
@@ -1386,6 +1647,170 @@ fn live_diff_domain7_chunked_http1_http2() {
     assert!(simd_header_contracts::simd_swar8_tchar_and_lowercase_scan_loop(b"bad header").is_none());
     assert!(simd_header_contracts::simd_swar8_field_value_vchar_audit_loop(b"text/html; charset=utf-8").is_some());
     assert!(simd_header_contracts::simd_swar8_field_value_vchar_audit_loop(b"bad\x00val").is_none());
+
+    // 8. Wave 124-F4: HTTP/1 pipeline/smuggling/early-data/WS, HTTP/2 lifecycle/FC/GOAWAY/SETTINGS,
+    // Chunked streaming/policy/ext, HeaderMap, SIMD NDJSON/SSE/form, Anti-smuggling & Wave92 H2/H3 FSMs
+    assert_eq!(
+        http1_framing_contracts::h1_persistent_pipeline_keepalive_fsm_loop(
+            &[0, 0, 5, 5],
+            &[0, 0, 0, 0],
+            &[0, 0, 0, 0],
+            16
+        ),
+        Some((2, 0, 1))
+    );
+    assert_eq!(
+        http1_framing_contracts::h1_persistent_pipeline_keepalive_fsm_loop(&[7, 0], &[0, 0], &[0, 0], 16),
+        None
+    );
+    assert_eq!(
+        http1_framing_contracts::h1_chunked_te_and_cl_smuggling_matrix_fsm_loop(&[4, 1], &[0, 0], false, 0),
+        Some((1, 0, 1))
+    );
+    assert_eq!(
+        http1_framing_contracts::h1_chunked_te_and_cl_smuggling_matrix_fsm_loop(&[4, 0, 1], &[0, 10, 0], false, 0),
+        None
+    );
+    assert_eq!(
+        http1_framing_contracts::h1_early_data_replay_and_status_fsm_loop(&[0, 2, 2], &[1, 1, 2], &[0, 0, 0], 2),
+        Some((2, 1, 1))
+    );
+    assert_eq!(
+        http1_framing_contracts::h1_early_data_replay_and_status_fsm_loop(&[0, 0], &[2, 2], &[0, 0], 1),
+        None
+    );
+    assert_eq!(
+        http1_framing_contracts::h1_websocket_upgrade_frame_fragment_fsm_loop(&[1, 0, 8], &[2, 3, 3], &[10, 5, 2], true, 8),
+        Some((3, 1, 17))
+    );
+    assert_eq!(
+        http1_framing_contracts::h1_websocket_upgrade_frame_fragment_fsm_loop(&[1], &[1], &[10], true, 8),
+        None
+    );
+    assert_eq!(
+        http2_contracts::h2_multiplexed_stream_lifecycle_fsm_loop(
+            &[0x04, 0x01, 0x00, 0x03],
+            &[0x00, 0x04, 0x00, 0x00],
+            &[0, 1, 1, 1],
+            16
+        ),
+        Some((0, 1, 4))
+    );
+    assert_eq!(
+        http2_contracts::h2_multiplexed_stream_lifecycle_fsm_loop(&[0x09], &[0x04], &[1], 16),
+        None
+    );
+    assert_eq!(
+        http2_contracts::h2_flow_control_and_priority_update_fsm_loop(&[0, 1, 2, 4], &[1000, 500, 500, 1], &[0, 0, 0, 2]),
+        Some((65035, 65035, 1000))
+    );
+    assert_eq!(
+        http2_contracts::h2_flow_control_and_priority_update_fsm_loop(&[1], &[0], &[0]),
+        None
+    );
+    assert_eq!(
+        http2_contracts::h2_goaway_graceful_drain_and_ping_rtt_fsm_loop(&[0, 3, 4, 2, 2], &[1, 0, 0, 2147483647, 1], 4, 4),
+        Some((0, 1, 2))
+    );
+    assert_eq!(
+        http2_contracts::h2_goaway_graceful_drain_and_ping_rtt_fsm_loop(&[1, 1], &[0, 0], 1, 4),
+        None
+    );
+    assert_eq!(
+        http2_contracts::h2_settings_ack_and_frame_size_negotiation_fsm_loop(&[1, 5], &[8192, 32768]),
+        Some((32768, 8192, 2))
+    );
+    assert_eq!(
+        http2_contracts::h2_settings_ack_and_frame_size_negotiation_fsm_loop(&[5], &[1024]),
+        None
+    );
+    assert_eq!(
+        chunked_body_contracts::chunked_secure_streaming_fsm_loop(b"5;ext=1\r\nhello\r\n0\r\nx-tr: ok\r\n\r\n", 4096, 64, 8),
+        Some((5, 1, 1))
+    );
+    assert_eq!(
+        chunked_body_contracts::chunked_secure_streaming_fsm_loop(b"0\r\n\r\nGARBAGE", 4096, 64, 8),
+        None
+    );
+    assert_eq!(
+        chunked_body_contracts::chunked_trailer_policy_and_limits_fsm_loop(&[0, 2, 3, 4], &[64, 0, 16, 16], 1024, 8),
+        Some((64, 2, 1))
+    );
+    assert_eq!(
+        chunked_body_contracts::chunked_trailer_policy_and_limits_fsm_loop(&[2, 5], &[0, 16], 1024, 8),
+        None
+    );
+    assert_eq!(
+        chunked_body_contracts::chunked_ext_token_and_quoted_string_fsm_loop(b";a=\"x\";b=1;flag", 8),
+        Some((3, 1, 1))
+    );
+    assert_eq!(
+        chunked_body_contracts::chunked_ext_token_and_quoted_string_fsm_loop(b";a=\"unterminated", 8),
+        None
+    );
+    assert_eq!(
+        header_contracts::hdr_map_slot_probe_and_eviction_fsm_loop(&[0, 0, 2, 1], &[1, 2, 2, 2], &[12, 8, 0, 8], 16),
+        Some((1, 12, 1))
+    );
+    assert_eq!(
+        header_contracts::hdr_map_slot_probe_and_eviction_fsm_loop(&[0, 0], &[1, 2], &[4, 4], 1),
+        None
+    );
+    assert_eq!(
+        header_contracts::hdr_lazy_index_and_multi_value_chain_fsm_loop(&[0, 1], &[1, 1], &[1, 1], 16),
+        Some((1, 2, 1))
+    );
+    assert_eq!(
+        header_contracts::hdr_lazy_index_and_multi_value_chain_fsm_loop(&[1], &[1], &[1], 16),
+        None
+    );
+    assert_eq!(
+        simd_header_contracts::simd_ndjson_and_sse_framing_scanner_fsm_loop(b"{\"a\":1}\n{\"b\":2}\n", 0, 8),
+        Some((2, 14, 0))
+    );
+    assert_eq!(
+        simd_header_contracts::simd_ndjson_and_sse_framing_scanner_fsm_loop(b"bad\x00\n", 0, 8),
+        None
+    );
+    assert_eq!(
+        simd_header_contracts::simd_form_urlencoded_and_tchar_fsm_loop(b"a=1&b=hi%20there", 8, 32),
+        Some((2, 11, 1))
+    );
+    assert_eq!(
+        simd_header_contracts::simd_form_urlencoded_and_tchar_fsm_loop(b"a=bad%2", 8, 32),
+        None
+    );
+    assert_eq!(
+        anti_smuggling_contracts::smug_te_list_and_trailer_allowlist_fsm_loop(b"gzip, chunked", 8),
+        Some((2, 1, 1))
+    );
+    assert_eq!(
+        anti_smuggling_contracts::smug_te_list_and_trailer_allowlist_fsm_loop(b"chunked, chunked", 8),
+        None
+    );
+    assert!(
+        anti_smuggling_contracts::smug_allowlist_seed_and_desync_guard_fsm_loop(&[8, 12], &[0, 1], 16).is_some()
+    );
+    assert_eq!(
+        anti_smuggling_contracts::smug_allowlist_seed_and_desync_guard_fsm_loop(&[8], &[2], 16),
+        None
+    );
+    assert_eq!(
+        http2_h3_wave92_contracts::w92_h2_h3_alt_svc_migration_and_coalescing_fsm_loop(&[0, 1, 2, 4], &[42, 0, 0, 42], 8),
+        Some((1, 0, 3))
+    );
+    assert_eq!(
+        http2_h3_wave92_contracts::w92_h2_h3_alt_svc_migration_and_coalescing_fsm_loop(&[2], &[0], 8),
+        None
+    );
+    assert_eq!(
+        http2_h3_wave92_contracts::w92_h2_h3_extended_connect_and_capsule_fsm_loop(&[0, 1, 2, 3], &[0, 1, 0, 0], 8),
+        Some((0, 1, 1))
+    );
+    assert_eq!(
+        http2_h3_wave92_contracts::w92_h2_h3_extended_connect_and_capsule_fsm_loop(&[1], &[1], 8),
+        None
+    );
 }
 '''
 

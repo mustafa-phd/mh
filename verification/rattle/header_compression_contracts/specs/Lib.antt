@@ -148,3 +148,6 @@ hpack_indexed_field_valid_spec idx dyn_count = ltb 0 idx && leb idx (61 + dyn_co
 abbrev pub qpack_ric_bounded_by_max_entries_spec : ℕ → ℕ → Bool
 qpack_ric_bounded_by_max_entries_spec ric ins_cnt = leb ric ins_cnt
 
+
+abbrev pub hc_hpack_dyn_size_bounded_spec : ℕ → ℕ → Bool
+hc_hpack_dyn_size_bounded_spec cur_sz max_sz = leb cur_sz max_sz

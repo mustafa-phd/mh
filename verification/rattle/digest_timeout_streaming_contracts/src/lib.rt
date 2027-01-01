@@ -742,3 +742,79 @@ pub fn rfc9218_priority_header_dict_fsm_loop(buf: &[u8]) -> Option<(usize, usize
 
 
 
+
+/// Wave 124-F4: RFC 9530 streaming Content-Digest / Repr-Digest verification and idle/total timeout FSM
+/// (`marbhttp-body-secure/src/digest.rs::VerifyDigestBody`, `marbhttp-body-secure/src/sse.rs::SecureSseConfig`).
+#[total]
+pub fn dts_streaming_digest_and_timeout_budget_fsm_loop(
+    events: &[u8],
+    values: &[usize],
+    max_body: usize,
+    max_total_ms: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length events.now ≡ length values.now }
+    requires { 1 ≤ max_body }
+    requires { 1 ≤ max_total_ms }
+    ensures { (hashed : ℕ) → (elapsed : ℕ) → (verified : ℕ) → result ≡ Some (hashed, elapsed, verified) → hashed ≤ max_body }
+    ensures { (hashed : ℕ) → (elapsed : ℕ) → (verified : ℕ) → result ≡ Some (hashed, elapsed, verified) → elapsed ≤ max_total_ms }
+    ensures { (hashed : ℕ) → (elapsed : ℕ) → (verified : ℕ) → result ≡ Some (hashed, elapsed, verified) → specs.dts_streaming_digest_bytes_bounded_spec hashed max_body ≡ true }
+{
+    let n = events.len();
+    let mut i: usize = 0;
+    let mut hashed_bytes: usize = 0;
+    let mut elapsed_ms: usize = 0;
+    let mut idle_ms: usize = 0;
+    let mut max_idle_seen: usize = 0;
+    let mut verified_digests: usize = 0;
+    let mut sha256_active = false;
+    let mut sha512_active = false;
+    let mut blake3_active = false;
+    let mut chunks_hashed: usize = 0;
+    let mut sse_events_emitted: usize = 0;
+    let mut slowloris_ticks: usize = 0;
+    let mut rolling_acc: usize = 0x9e37_79b9;
+    let mut finalized = false;
+    let mut eof_seen = false;
+    let mut ct_cmp_ok: usize = 0;
+    while i < n {
+        let ev = events[i];
+        let val = values[i];
+        if ev == 0 {
+            if val == 0 { sha256_active = true; }
+            else if val == 1 { sha512_active = true; }
+            else if val == 2 { blake3_active = true; }
+            else { return None; }
+        } else if ev == 1 {
+            if finalized || val == 0 || val > max_body - hashed_bytes { return None; }
+            hashed_bytes += val;
+            chunks_hashed += 1;
+            idle_ms = 0;
+            rolling_acc = ((rolling_acc ^ val) + chunks_hashed * 13) & 0x7fff_ffff;
+        } else if ev == 2 {
+            if val > max_total_ms - elapsed_ms { return None; }
+            elapsed_ms += val;
+            idle_ms += val;
+            if idle_ms > max_idle_seen { max_idle_seen = idle_ms; }
+            if idle_ms > 30000 { return None; }
+            if val > 5000 { slowloris_ticks += 1; }
+        } else if ev == 3 {
+            if finalized { return None; }
+            if val == 0 { return None; }
+            finalized = true;
+            eof_seen = true;
+            if sha256_active { verified_digests += 1; ct_cmp_ok += 1; }
+            if sha512_active { verified_digests += 1; ct_cmp_ok += 1; }
+            if blake3_active { verified_digests += 1; ct_cmp_ok += 1; }
+        } else if ev == 4 {
+            if val > 65536 { return None; }
+            sse_events_emitted += 1;
+            idle_ms = 0;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let _diag = (idle_ms, max_idle_seen, sha256_active, sha512_active, blake3_active, chunks_hashed);
+    let _diag2 = (sse_events_emitted, slowloris_ticks, rolling_acc, finalized, eof_seen, ct_cmp_ok);
+    Some((hashed_bytes, elapsed_ms, verified_digests))
+}

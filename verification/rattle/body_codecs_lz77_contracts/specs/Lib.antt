@@ -139,3 +139,37 @@ deflate_kraft_target_spec kraft = eqb kraft 32768
 abbrev pub deflate_code_len_valid_spec : ℕ → Bool
 deflate_code_len_valid_spec clen = leb clen 15
 
+
+-- Wave 124-F4: Zstd RFC 8878, Brotli RFC 7932, Deflate RFC 1951 bitstream & block specs
+abbrev pub codec_zstd_magic_valid_spec : ℕ → Bool
+codec_zstd_magic_valid_spec magic = eqb magic 4247762216
+
+abbrev pub codec_zstd_block_type_valid_spec : ℕ → Bool
+codec_zstd_block_type_valid_spec btype = ltb btype 3
+
+abbrev pub codec_zstd_block_size_bounded_spec : ℕ → Bool
+codec_zstd_block_size_bounded_spec bsize = leb bsize 131072
+
+abbrev pub codec_zstd_window_log_valid_spec : ℕ → Bool
+codec_zstd_window_log_valid_spec wlog = leb 10 wlog && leb wlog 31
+
+abbrev pub codec_brotli_wbits_valid_spec : ℕ → Bool
+codec_brotli_wbits_valid_spec wbits = leb 10 wbits && leb wbits 24
+
+abbrev pub codec_brotli_metablock_bounded_spec : ℕ → ℕ → Bool
+codec_brotli_metablock_bounded_spec mlen max_out = leb mlen max_out
+
+abbrev pub codec_deflate_btype_valid_spec : ℕ → Bool
+codec_deflate_btype_valid_spec btype = ltb btype 3
+
+abbrev pub codec_deflate_huffman_kraft_spec : ℕ → ℕ → Bool
+codec_deflate_huffman_kraft_spec sum max_codes = leb sum max_codes
+
+abbrev pub codec_lz77_dist_in_window_spec : ℕ → ℕ → Bool
+codec_lz77_dist_in_window_spec dist produced = leb 1 dist && leb dist produced
+
+abbrev pub codec_stream_consumed_bounded_spec : ℕ → ℕ → Bool
+codec_stream_consumed_bounded_spec consumed total = leb consumed total
+
+abbrev pub lz77_ring_output_bounded_spec : ℕ → ℕ → Bool
+lz77_ring_output_bounded_spec out_len cap = leb out_len cap

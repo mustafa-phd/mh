@@ -105,3 +105,44 @@ bhttp_section_budget_admit_spec used add max_bytes =
 
 
 
+
+-- Wave 124-F4: RFC 6265bis Cookie/Set-Cookie prefixes, RFC 9292 BHTTP framing, HSTS/CSP/CORS specs
+abbrev pub cba_cookie_host_prefix_valid_spec : Bool → Bool → Bool → Bool → Bool
+cba_cookie_host_prefix_valid_spec is_host has_secure has_domain path_is_root =
+  cond is_host (has_secure && not has_domain && path_is_root) true
+
+abbrev pub cba_cookie_secure_prefix_valid_spec : Bool → Bool → Bool
+cba_cookie_secure_prefix_valid_spec is_sec has_secure = cond is_sec has_secure true
+
+abbrev pub cba_cookie_samesite_none_secure_spec : Bool → Bool → Bool
+cba_cookie_samesite_none_secure_spec is_none has_secure = cond is_none has_secure true
+
+abbrev pub cba_cookie_pair_count_bounded_spec : ℕ → ℕ → Bool
+cba_cookie_pair_count_bounded_spec cnt max_cnt = leb 1 cnt && leb cnt max_cnt
+
+abbrev pub cba_bhttp_framing_indicator_valid_spec : ℕ → Bool
+cba_bhttp_framing_indicator_valid_spec ind = leb ind 3
+
+abbrev pub cba_bhttp_known_len_req_spec : ℕ → Bool
+cba_bhttp_known_len_req_spec ind = eqb ind 0
+
+abbrev pub cba_bhttp_known_len_resp_spec : ℕ → Bool
+cba_bhttp_known_len_resp_spec ind = eqb ind 1
+
+abbrev pub cba_bhttp_section_bounded_spec : ℕ → ℕ → Bool
+cba_bhttp_section_bounded_spec consumed total = leb consumed total
+
+abbrev pub cba_hsts_max_age_required_spec : Bool → ℕ → Bool
+cba_hsts_max_age_required_spec has_ma ma = has_ma && leb ma 63072000
+
+abbrev pub cba_csp_directive_count_spec : ℕ → ℕ → Bool
+cba_csp_directive_count_spec cnt max_cnt = leb 1 cnt && leb cnt max_cnt
+
+abbrev pub cba_cors_wildcard_cred_safe_spec : Bool → Bool → Bool
+cba_cors_wildcard_cred_safe_spec has_star allow_creds = not (has_star && allow_creds)
+
+abbrev pub cba_arena_bump_offset_valid_spec : ℕ → ℕ → Bool
+cba_arena_bump_offset_valid_spec used cap = leb used cap
+
+abbrev pub bhttp_arena_used_within_cap_spec : ℕ → ℕ → Bool
+bhttp_arena_used_within_cap_spec used cap = leb used cap

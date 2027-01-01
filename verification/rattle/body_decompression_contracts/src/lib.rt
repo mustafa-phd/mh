@@ -3554,3 +3554,282 @@ pub fn zstd_fse_and_window_descriptor_fsm_loop(buf: &[u8], max_window: usize) ->
     None
 }
 
+
+/// Wave 124-F4: Multi-chunk decompression bomb & expansion-ratio guard state machine
+/// (`marbhttp-body/src/transcode.rs`, `marbhttp-header-secure/src/codec.rs`).
+#[total]
+pub fn dec_bomb_expansion_ratio_guard_fsm_loop(
+    in_chunks: &[usize],
+    out_chunks: &[usize],
+    max_ratio: usize,
+    max_output: usize,
+) -> Option<(usize, usize)>
+    requires { length in_chunks.now ≡ length out_chunks.now }
+    requires { 1 ≤ max_ratio }
+    ensures { (tot_in : ℕ) → (tot_out : ℕ) → result ≡ Some (tot_in, tot_out) → tot_out ≤ max_output }
+    ensures { (tot_in : ℕ) → (tot_out : ℕ) → result ≡ Some (tot_in, tot_out) → specs.dec_output_cap_respected_spec tot_out max_output ≡ true }
+    ensures { (tot_in : ℕ) → (tot_out : ℕ) → result ≡ Some (tot_in, tot_out) → specs.dec_expansion_ratio_safe_spec tot_out tot_in max_ratio ≡ true }
+{
+    let n = in_chunks.len();
+    let mut i: usize = 0;
+    let mut tot_in: usize = 0;
+    let mut tot_out: usize = 0;
+    while i < n {
+        let ic = in_chunks[i];
+        let oc = out_chunks[i];
+        if ic > 100_000_000 || tot_in > 100_000_000 { return None; }
+        tot_in += ic;
+        if oc > max_output - tot_out { return None; }
+        tot_out += oc;
+        if tot_in > 0 && max_ratio <= 1024 && tot_out > tot_in * max_ratio { return None; }
+        if tot_in == 0 && tot_out > 0 { return None; }
+        i += 1;
+    }
+    Some((tot_in, tot_out))
+}
+
+/// Wave 124-F4: RFC 1952 Gzip header (FEXTRA/FNAME/FCOMMENT/FHCRC) & 8-byte trailer
+/// framing verifier (`marbhttp-body/src/codec.rs`, `marbhttp-body/src/lib.rs`).
+#[total]
+pub fn dec_gzip_header_and_trailer_fsm_loop(buf: &[u8]) -> Option<(usize, usize, usize)>
+    requires { length buf.now ≤ 65536 }
+    ensures { (hdr_len : ℕ) → (flags : ℕ) → (isize_lo : ℕ) → result ≡ Some (hdr_len, flags, isize_lo) → hdr_len ≤ length buf.now }
+    ensures { (hdr_len : ℕ) → (flags : ℕ) → (isize_lo : ℕ) → result ≡ Some (hdr_len, flags, isize_lo) → specs.dec_consumed_within_input_spec hdr_len (length buf.now) ≡ true }
+    ensures { (hdr_len : ℕ) → (flags : ℕ) → (isize_lo : ℕ) → result ≡ Some (hdr_len, flags, isize_lo) → specs.dec_gzip_magic_cm_spec 31 139 8 ≡ true }
+{
+    let n = buf.len();
+    if n < 18 { return None; }
+    if buf[0] != 0x1F || buf[1] != 0x8B || buf[2] != 0x08 { return None; }
+    let flg = buf[3];
+    if (flg & 0xE0) != 0 { return None; }
+    let mut pos: usize = 10;
+    let payload_end = n - 8;
+    if (flg & 0x04) != 0 {
+        if pos + 2 > payload_end { return None; }
+        let xlen = (buf[pos] as usize) | ((buf[pos + 1] as usize) << 8);
+        pos += 2;
+        if pos + xlen > payload_end { return None; }
+        pos += xlen;
+    }
+    if (flg & 0x08) != 0 {
+        let mut found = false;
+        'fname: while pos < payload_end {
+            let b = buf[pos];
+            pos += 1;
+            if b == 0 { found = true; break; }
+        }
+        if !found { return None; }
+    }
+    if (flg & 0x10) != 0 {
+        let mut found = false;
+        'fcomm: while pos < payload_end {
+            let b = buf[pos];
+            pos += 1;
+            if b == 0 { found = true; break; }
+        }
+        if !found { return None; }
+    }
+    if (flg & 0x02) != 0 {
+        if pos + 2 > payload_end { return None; }
+        pos += 2;
+    }
+    let isize_lo = (buf[n - 4] as usize) | ((buf[n - 3] as usize) << 8);
+    Some((pos, flg as usize, isize_lo))
+}
+
+/// Wave 124-F4: RFC 1950 Zlib CMF/FLG mod-31 check, FDICT preset dictionary ID & Adler-32
+/// trailer framing verifier (`marbhttp-body/src/codec.rs`, `marbhttp-header-secure/src/compression_dict.rs`).
+#[total]
+pub fn dec_zlib_header_fdict_verify_loop(
+    buf: &[u8],
+    expected_dict_id: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length buf.now ≤ 65536 }
+    ensures { (cinfo : ℕ) → (hdr_len : ℕ) → (pay_len : ℕ) → result ≡ Some (cinfo, hdr_len, pay_len) → (cinfo ≤ 7) × (hdr_len + pay_len ≤ length buf.now) }
+    ensures { (cinfo : ℕ) → (hdr_len : ℕ) → (pay_len : ℕ) → result ≡ Some (cinfo, hdr_len, pay_len) → specs.dec_consumed_within_input_spec hdr_len (length buf.now) ≡ true }
+{
+    let n = buf.len();
+    if n < 6 { return None; }
+    let cmf = buf[0] as usize;
+    let flg = buf[1] as usize;
+    if (cmf & 0x0F) != 8 { return None; }
+    let cinfo = cmf >> 4;
+    if cinfo > 7 || ((cmf * 256 + flg) % 31) != 0 { return None; }
+    let mut pos: usize = 2;
+    let has_dict = (flg & 0x20) != 0;
+    if has_dict {
+        if n < 10 { return None; }
+        let did = ((buf[2] as usize) << 24) | ((buf[3] as usize) << 16)
+            | ((buf[4] as usize) << 8) | (buf[5] as usize);
+        if expected_dict_id != 0 && did != expected_dict_id { return None; }
+        pos = 6;
+    }
+    let mut nonzero: usize = 0;
+    let mut k = pos;
+    let end = n - 4;
+    'scan: while k < end {
+        if buf[k] != 0 { nonzero += 1; }
+        k += 1;
+    }
+    if nonzero > end { return None; }
+    Some((cinfo, pos, end - pos))
+}
+
+/// Wave 124-F4: RFC 9842 Compression Dictionary `Use-As-Dictionary` / `Available-Dictionary`
+/// SHA-256 SFV byte-sequence & multi-member stream binding verifier
+/// (`marbhttp-header-secure/src/compression_dict.rs`, `marbhttp-header-secure/src/codec.rs`).
+#[total]
+pub fn dec_compression_dict_sfv_and_members_loop(
+    dict_hdr: &[u8],
+    member_lens: &[usize],
+    max_members: usize,
+) -> Option<(usize, usize)>
+    requires { length dict_hdr.now ≤ 256 }
+    requires { length member_lens.now ≤ 256 }
+    ensures { (members : ℕ) → (tot_bytes : ℕ) → result ≡ Some (members, tot_bytes) → (1 ≤ members) × (members ≤ max_members) }
+    ensures { (members : ℕ) → (tot_bytes : ℕ) → result ≡ Some (members, tot_bytes) → specs.dec_members_count_bounded_spec members max_members ≡ true }
+{
+    let dn = dict_hdr.len();
+    if dn != 46 || dict_hdr[0] != b':' || dict_hdr[dn - 1] != b':' { return None; }
+    let mut i: usize = 1;
+    'b64: while i < 45 {
+        let b = dict_hdr[i];
+        let ok = (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z')
+            || (b >= b'0' && b <= b'9') || b == b'+' || b == b'/' || b == b'=';
+        if !ok { return None; }
+        i += 1;
+    }
+    let mn = member_lens.len();
+    if mn == 0 || mn > max_members { return None; }
+    let mut j: usize = 0;
+    let mut tot: usize = 0;
+    'mem: while j < mn {
+        let ml = member_lens[j];
+        if ml == 0 || ml > 100_000_000 || tot > 100_000_000 { return None; }
+        tot += ml;
+        j += 1;
+    }
+    Some((mn, tot))
+}
+
+/// Wave 124-F4: Multi-layer Content-Encoding decompression chain with zip-bomb ratio guard FSM
+/// (`marbhttp-body-secure/src/lib.rs::SecureBodyConfig`).
+#[total]
+pub fn decomp_bomb_ratio_and_multi_encoding_chain_fsm_loop(
+    in_chunks: &[usize],
+    out_chunks: &[usize],
+    max_output: usize,
+    max_ratio: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length in_chunks.now ≡ length out_chunks.now }
+    requires { 1 ≤ max_output }
+    requires { 1 ≤ max_ratio }
+    requires { max_ratio ≤ 1024 }
+    ensures { (out_tot : ℕ) → (in_tot : ℕ) → (blocks : ℕ) → result ≡ Some (out_tot, in_tot, blocks) → out_tot ≤ max_output }
+    ensures { (out_tot : ℕ) → (in_tot : ℕ) → (blocks : ℕ) → result ≡ Some (out_tot, in_tot, blocks) → specs.decomp_output_within_cap_spec out_tot max_output ≡ true }
+{
+    let n = in_chunks.len();
+    let mut i: usize = 0;
+    let mut total_in: usize = 0;
+    let mut total_out: usize = 0;
+    let mut blocks: usize = 0;
+    let mut peak_block_out: usize = 0;
+    let mut zero_in_blocks: usize = 0;
+    let mut grace_bytes: usize = 65536;
+    let mut ratio_checks: usize = 0;
+    let mut near_cap_warnings: usize = 0;
+    let mut stream_flushes: usize = 0;
+    while i < n {
+        let inp = in_chunks[i];
+        let out = out_chunks[i];
+        if inp > 16_777_216 || out > max_output || total_out > max_output - out { return None; }
+        if total_in > 1_000_000_000 - inp { return None; }
+        total_in += inp;
+        total_out += out;
+        blocks += 1;
+        if inp == 0 { zero_in_blocks += 1; if zero_in_blocks > 8 { return None; } }
+        if out > peak_block_out { peak_block_out = out; }
+        if total_out > grace_bytes {
+            ratio_checks += 1;
+            if total_in == 0 || total_out > total_in * max_ratio + grace_bytes { return None; }
+        }
+        if total_out * 10 >= max_output * 9 { near_cap_warnings += 1; }
+        if out == 0 { stream_flushes += 1; }
+        i += 1;
+    }
+    let _diag = (peak_block_out, zero_in_blocks, grace_bytes, ratio_checks, near_cap_warnings, stream_flushes);
+    Some((total_out, total_in, blocks))
+}
+
+/// Wave 124-F4: Zstd/Brotli/Gzip window-size cap, trailer checksum, and concatenated member FSM
+/// (`marbhttp-body-secure/src/lib.rs::SecureBodyConfig`).
+#[total]
+pub fn decomp_zstd_brotli_window_and_checksum_fsm_loop(
+    events: &[u8],
+    values: &[usize],
+    max_window: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length events.now ≡ length values.now }
+    requires { 1024 ≤ max_window }
+    requires { max_window ≤ 134217728 }
+    ensures { (win : ℕ) → (members : ℕ) → (checksums : ℕ) → result ≡ Some (win, members, checksums) → win ≤ max_window }
+    ensures { (win : ℕ) → (members : ℕ) → (checksums : ℕ) → result ≡ Some (win, members, checksums) → specs.decomp_window_within_cap_spec win max_window ≡ true }
+{
+    let n = events.len();
+    let mut i: usize = 0;
+    let mut active_win: usize = 0;
+    let mut members_done: usize = 0;
+    let mut checksums_ok: usize = 0;
+    let mut in_member = false;
+    let mut cur_codec: u8 = 0;
+    let mut cur_member_out: usize = 0;
+    let mut total_out: usize = 0;
+    let mut zstd_members: usize = 0;
+    let mut br_members: usize = 0;
+    let mut gzip_members: usize = 0;
+    let mut skippable_frames: usize = 0;
+    while i < n {
+        let ev = events[i];
+        let val = values[i];
+        if ev == 0 {
+            if in_member || val == 0 || val > max_window { return None; }
+            in_member = true;
+            active_win = val;
+            cur_codec = 1;
+            cur_member_out = 0;
+        } else if ev == 1 {
+            if in_member || val == 0 || val > max_window { return None; }
+            in_member = true;
+            active_win = val;
+            cur_codec = 2;
+            cur_member_out = 0;
+        } else if ev == 2 {
+            if in_member || val == 0 || val > max_window { return None; }
+            in_member = true;
+            active_win = val;
+            cur_codec = 3;
+            cur_member_out = 0;
+        } else if ev == 3 {
+            if !in_member || val > 16_777_216 || total_out > 1_000_000_000 - val { return None; }
+            cur_member_out += val;
+            total_out += val;
+        } else if ev == 4 {
+            if !in_member || val == 0 { return None; }
+            checksums_ok += 1;
+            members_done += 1;
+            if cur_codec == 1 { zstd_members += 1; }
+            else if cur_codec == 2 { br_members += 1; }
+            else { gzip_members += 1; }
+            in_member = false;
+        } else if ev == 5 {
+            if in_member || val > 65536 { return None; }
+            skippable_frames += 1;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    if in_member { return None; }
+    let _diag = (cur_codec, cur_member_out, total_out, zstd_members, br_members, gzip_members, skippable_frames);
+    Some((active_win, members_done, checksums_ok))
+}

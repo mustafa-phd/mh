@@ -2,6 +2,19 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.h3_transport_quic_contracts.crate.given use
+    h3t_quic_ack_frame_ecn_counts_fsm_loop-given,
+    h3t_quic_varint_and_stream_offset_fsm_loop-given,
+    h3t_quic_congestion_recovery_cwnd_fsm_loop-given,
+    h3t_quic_pacing_and_recovery_epoch_fsm_loop-given,
+    h3t_webtransport_session_multiplex_fsm_loop-given,
+    h3t_masque_udp_ip_dual_proxy_fsm_loop-given,
+    h3t_quic_rtt_and_loss_detection_fsm_loop-given,
+    h3t_masque_ip_route_reconcile_fsm_loop-given,
+    h3t_quic_ack_ranges_and_ecn_monotone_loop-given,
+    h3t_quic_cc_cwnd_and_pto_trace_loop-given,
+    h3t_webtransport_streams_framing_loop-given,
+    h3t_masque_ip_capsules_fsm_loop-given,
+    h3t_altsvc_and_ohttp_config_fsm_loop-given,
     quic_transport_params_decode_loop-given,
     quic_ack_ranges_monotonic_scan_loop-given,
     quic_stream_frame_reassembly_fsm_loop-given,
@@ -433,4 +446,88 @@ abbrev pub quic_loss_detection_rtt_and_cwnd_loop {𝓁} : quic_loss_detection_rt
 quic_loss_detection_rtt_and_cwnd_loop = record {
   loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.min_win ≤ now.cwnd) × (now.in_flight ≤ 134217728);
   loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub h3t_quic_ack_ranges_and_ecn_monotone_loop {𝓁} : h3t_quic_ack_ranges_and_ecn_monotone_loop-given {𝓁, _}
+h3t_quic_ack_ranges_and_ecn_monotone_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ack_gaps.now) × (now.i ≤ now.n);
+  loop-i-measure = λ now. length now.ack_gaps - now.i;
+  ecn = λ now. (now.m ≡ length now.ecn_ect0.now) × (now.j ≤ now.m);
+  ecn-measure = λ now. length now.ecn_ect0 - now.j;
+}
+
+abbrev pub h3t_quic_cc_cwnd_and_pto_trace_loop {𝓁} : h3t_quic_cc_cwnd_and_pto_trace_loop-given {𝓁, _}
+h3t_quic_cc_cwnd_and_pto_trace_loop = record {
+  loop-i = λ now. (now.n ≡ length now.events.now) × (now.i ≤ now.n) × (now.min_cwnd ≤ now.cwnd) × (now.pto_cnt ≤ 16);
+  loop-i-measure = λ now. length now.events - now.i;
+}
+
+abbrev pub h3t_webtransport_streams_framing_loop {𝓁} : h3t_webtransport_streams_framing_loop-given {𝓁, _}
+h3t_webtransport_streams_framing_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.uni_cnt + now.bidi_cnt ≤ now.max_streams);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub h3t_masque_ip_capsules_fsm_loop {𝓁} : h3t_masque_ip_capsules_fsm_loop-given {𝓁, _}
+h3t_masque_ip_capsules_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.caps ≤ now.max_capsules) × (now.v4_cnt + now.v6_cnt ≤ now.caps);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub h3t_altsvc_and_ohttp_config_fsm_loop {𝓁} : h3t_altsvc_and_ohttp_config_fsm_loop-given {𝓁, _}
+h3t_altsvc_and_ohttp_config_fsm_loop = record {
+  proto = λ now. (now.n ≡ length now.altsvc.now) × (now.pos ≤ now.n);
+  proto-measure = λ now. length now.altsvc - now.pos;
+  host = λ now. (now.n ≡ length now.altsvc.now) × (now.pos ≤ now.n);
+  host-measure = λ now. length now.altsvc - now.pos;
+  pd = λ now. (now.n ≡ length now.altsvc.now) × (now.ps ≤ now.pos) × (now.pos ≤ now.n);
+  pd-measure = λ now. length now.altsvc - now.pos;
+}
+
+abbrev pub h3t_quic_rtt_and_loss_detection_fsm_loop {𝓁} : h3t_quic_rtt_and_loss_detection_fsm_loop-given {𝓁, _}
+h3t_quic_rtt_and_loss_detection_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.latest_rtts.now) × (now.i ≤ now.n) × (now.min_rtt ≤ now.srtt);
+  loop-i-measure = λ now. length now.latest_rtts - now.i;
+}
+
+abbrev pub h3t_masque_ip_route_reconcile_fsm_loop {𝓁} : h3t_masque_ip_route_reconcile_fsm_loop-given {𝓁, _}
+h3t_masque_ip_route_reconcile_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ip_versions.now) × (now.i ≤ now.n) × (now.v4 + now.v6 ≡ now.i);
+  loop-i-measure = λ now. length now.ip_versions - now.i;
+}
+
+abbrev pub h3t_quic_pacing_and_recovery_epoch_fsm_loop {𝓁} : h3t_quic_pacing_and_recovery_epoch_fsm_loop-given {𝓁, _}
+h3t_quic_pacing_and_recovery_epoch_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.actions.now) × (now.i ≤ now.n) × (now.min_cwnd ≤ now.cwnd) × (now.epochs ≤ now.i);
+  loop-i-measure = λ now. length now.actions - now.i;
+}
+
+abbrev pub h3t_webtransport_session_multiplex_fsm_loop {𝓁} : h3t_webtransport_session_multiplex_fsm_loop-given {𝓁, _}
+h3t_webtransport_session_multiplex_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.total_streams ≤ now.max_streams);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_masque_udp_ip_dual_proxy_fsm_loop {𝓁} : h3t_masque_udp_ip_dual_proxy_fsm_loop-given {𝓁, _}
+h3t_masque_udp_ip_dual_proxy_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.caps ≤ now.max_capsules) × (now.udp_bytes + now.ip_bytes ≤ now.pos);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub h3t_quic_varint_and_stream_offset_fsm_loop {𝓁} : h3t_quic_varint_and_stream_offset_fsm_loop-given {𝓁, _}
+h3t_quic_varint_and_stream_offset_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.offsets.now) × (now.i ≤ now.n) × (now.contig_off ≤ now.highest_off) × (now.highest_off ≤ now.max_stream_data);
+  loop-i-measure = λ now. length now.offsets - now.i;
+}
+
+abbrev pub h3t_quic_congestion_recovery_cwnd_fsm_loop {𝓁} : h3t_quic_congestion_recovery_cwnd_fsm_loop-given {𝓁, _}
+h3t_quic_congestion_recovery_cwnd_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.events.now) × (now.i ≤ now.n) × (now.min_cwnd ≤ now.cwnd) × (now.cwnd ≤ now.max_cwnd);
+  loop-i-measure = λ now. length now.events - now.i;
+}
+
+abbrev pub h3t_quic_ack_frame_ecn_counts_fsm_loop {𝓁} : h3t_quic_ack_frame_ecn_counts_fsm_loop-given {𝓁, _}
+h3t_quic_ack_frame_ecn_counts_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ect0_arr.now) × (now.i ≤ now.n) × (now.prev_ce ≤ now.max_ce_cap);
+  loop-i-measure = λ now. length now.ect0_arr - now.i;
 }

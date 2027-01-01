@@ -5641,7 +5641,7 @@ pub fn qpack_dyn_table_capacity_and_evict_loop(
 }
 
 /// RFC 9204 §4.5 QPACK field-section prefix (`Required Insert Count`, `Sign`, `Delta Base`) and
-/// `SETTINGS_MAX_FIELD_SECTION_SIZE` verifier modeling `marbhttp-h3/src/qpack.rs::matches_dyn_body`:
+/// `SETTINGS_MAX_FIELD_SECTION_SIZE` verifier modeling `marbhttp-h3/src/qpack.rs::decode_general_and_admit_dyn`:
 /// validates `ric <= insert_count` (`specs.qpack_ric_bounded_by_max_entries_spec`), `delta_base`
 /// non-underflow (`specs.qpack_delta_base_valid_spec`), and walks field `(name_len, val_len)` entries
 /// enforcing `specs.qpack_field_section_admit_spec`. Returns `Some((base, field_count, section_bytes))`.
@@ -5851,4 +5851,94 @@ pub fn hpack_huffman_eos_and_padding_audit_loop(buf: &[u8], sym_bit_lens: &[u8])
         if (last & mask) != mask { return None; }
     }
     Some((m, pad_bits))
+}
+
+/// Wave 124-F4: RFC 7541 HPACK dynamic table eviction, wire-size cap, and pseudo-header order FSM
+/// (`marbhttp-h2/src/hpack/decode.rs::BLOCK_WIRE_MAX`, `marbhttp-h2/src/hpack/decode.rs::FastMetaAcc`).
+#[total]
+pub fn hc_hpack_dyn_table_and_pseudo_order_fsm_loop(
+    ops: &[u8],
+    entry_sizes: &[usize],
+    max_table_size: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length entry_sizes.now }
+    requires { 32 ≤ max_table_size }
+    requires { max_table_size ≤ 65536 }
+    ensures { (tbl_sz : ℕ) → (entries : ℕ) → (decoded : ℕ) → result ≡ Some (tbl_sz, entries, decoded) → tbl_sz ≤ max_table_size }
+    ensures { (tbl_sz : ℕ) → (entries : ℕ) → (decoded : ℕ) → result ≡ Some (tbl_sz, entries, decoded) → specs.hc_hpack_dyn_size_bounded_spec tbl_sz max_table_size ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut cur_table_size: usize = 0;
+    let mut active_cap: usize = max_table_size;
+    let mut dyn_entries: usize = 0;
+    let mut decoded_fields: usize = 0;
+    let mut pseudo_phase = true;
+    let mut seen_method = false;
+    let mut seen_scheme = false;
+    let mut seen_path = false;
+    let mut seen_authority = false;
+    let mut seen_status = false;
+    let mut size_updates_prefix: usize = 0;
+    let mut evictions: usize = 0;
+    let mut static_hits: usize = 0;
+    let mut dyn_hits: usize = 0;
+    let mut literal_never_idx: usize = 0;
+    let mut wire_bytes: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let sz = entry_sizes[i];
+        if op == 0 {
+            if decoded_fields > 0 || size_updates_prefix >= 2 || sz > max_table_size { return None; }
+            active_cap = sz;
+            if cur_table_size > active_cap { cur_table_size = 0; dyn_entries = 0; evictions += 1; }
+            size_updates_prefix += 1;
+        } else if op == 1 {
+            if sz == 0 || sz > 61 { return None; }
+            if sz <= 14 {
+                if !pseudo_phase { return None; }
+                if sz == 2 || sz == 3 { if seen_method { return None; } seen_method = true; }
+                else if sz == 6 || sz == 7 { if seen_scheme { return None; } seen_scheme = true; }
+                else if sz == 4 || sz == 5 { if seen_path { return None; } seen_path = true; }
+                else if sz == 1 { if seen_authority { return None; } seen_authority = true; }
+                else if sz >= 8 && sz <= 14 { if seen_status { return None; } seen_status = true; }
+            } else {
+                pseudo_phase = false;
+            }
+            static_hits += 1;
+            decoded_fields += 1;
+            wire_bytes += 1;
+        } else if op == 2 {
+            if dyn_entries == 0 || sz == 0 || sz > dyn_entries { return None; }
+            pseudo_phase = false;
+            dyn_hits += 1;
+            decoded_fields += 1;
+            wire_bytes += 2;
+        } else if op == 3 {
+            let esz = sz + 32;
+            pseudo_phase = false;
+            if esz > active_cap {
+                cur_table_size = 0;
+                dyn_entries = 0;
+                evictions += 1;
+            } else {
+                if cur_table_size > active_cap - esz { cur_table_size = 0; dyn_entries = 0; evictions += 1; }
+                cur_table_size += esz;
+                dyn_entries += 1;
+            }
+            decoded_fields += 1;
+            wire_bytes += sz;
+        } else if op == 4 {
+            pseudo_phase = false;
+            literal_never_idx += 1;
+            decoded_fields += 1;
+            wire_bytes += sz;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let _diag = (active_cap, pseudo_phase, seen_method, seen_scheme, seen_path, seen_authority, seen_status);
+    let _diag2 = (size_updates_prefix, evictions, static_hits, dyn_hits, literal_never_idx, wire_bytes);
+    Some((cur_table_size, dyn_entries, decoded_fields))
 }

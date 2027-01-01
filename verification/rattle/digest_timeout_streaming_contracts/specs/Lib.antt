@@ -80,3 +80,6 @@ abbrev pub streaming_digest_blocks_bounded_spec : ℕ → ℕ → Bool
 streaming_digest_blocks_bounded_spec blocks max_blocks = leb blocks max_blocks
 
 
+
+abbrev pub dts_streaming_digest_bytes_bounded_spec : ℕ → ℕ → Bool
+dts_streaming_digest_bytes_bounded_spec hashed cap = leb hashed cap

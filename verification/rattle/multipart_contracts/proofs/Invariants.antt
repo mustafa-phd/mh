@@ -2,6 +2,13 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.multipart_contracts.crate.given use
+    mp_nested_boundary_stack_depth_fsm_loop-given,
+    multipart_streaming_boundary_and_part_fsm_loop-given,
+    multipart_encoder_policy_and_quoting_fsm_loop-given,
+    mp_full_multipart_stream_parts_fsm_loop-given,
+    mp_content_disposition_rfc8187_fsm_loop-given,
+    mp_form_urlencoded_pct_decode_fsm_loop-given,
+    mp_boundary_token_rfc2046_validate_loop-given,
     multipart_boundary_stream_fsm_loop-given,
     multipart_part_headers_scan_loop-given,
     content_disposition_params_fsm_loop-given,
@@ -829,4 +836,78 @@ multipart_streaming_part_headers_and_body_loop = record {
   pb-measure = λ now. length now.buf - now.pos;
   bm = λ now. (now.bl ≡ length now.boundary.now) × (now.k ≤ now.bl);
   bm-measure = λ now. now.bl - now.k;
+}
+
+abbrev pub mp_full_multipart_stream_parts_fsm_loop {𝓁} : mp_full_multipart_stream_parts_fsm_loop-given {𝓁, _}
+mp_full_multipart_stream_parts_fsm_loop = record {
+  b0 = λ now. (now.bl ≡ length now.boundary.now) × (now.bi ≤ now.bl);
+  b0-measure = λ now. length now.boundary - now.bi;
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.parts ≤ now.max_parts) × (now.body_bytes ≤ now.pos);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  ph = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.phdrs ≤ 64);
+  ph-measure = λ now. length now.buf - now.pos;
+  pn = λ now. (now.n ≡ length now.buf.now) × (now.ns ≤ now.pos) × (now.pos ≤ now.n);
+  pn-measure = λ now. length now.buf - now.pos;
+  pv = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  pv-measure = λ now. length now.buf - now.pos;
+  pbody = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.body_bytes ≤ now.pos);
+  pbody-measure = λ now. length now.buf - now.pos;
+  bcmp = λ now. (now.bl ≡ length now.boundary.now) × (now.k ≤ now.bl);
+  bcmp-measure = λ now. length now.boundary - now.k;
+}
+
+abbrev pub mp_content_disposition_rfc8187_fsm_loop {𝓁} : mp_content_disposition_rfc8187_fsm_loop-given {𝓁, _}
+mp_content_disposition_rfc8187_fsm_loop = record {
+  lws = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  lws-measure = λ now. length now.buf - now.pos;
+  dt = λ now. (now.n ≡ length now.buf.now) × (now.ts ≤ now.pos) × (now.pos ≤ now.n);
+  dt-measure = λ now. length now.buf - now.pos;
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.params ≤ now.max_params);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  ws1 = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  ws1-measure = λ now. length now.buf - now.pos;
+  ws2 = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  ws2-measure = λ now. length now.buf - now.pos;
+  pk = λ now. (now.n ≡ length now.buf.now) × (now.ks ≤ now.pos) × (now.pos ≤ now.n);
+  pk-measure = λ now. length now.buf - now.pos;
+  ev = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  ev-measure = λ now. length now.buf - now.pos;
+  qv = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n);
+  qv-measure = λ now. length now.buf - now.pos;
+  tv = λ now. (now.n ≡ length now.buf.now) × (now.vs ≤ now.pos) × (now.pos ≤ now.n);
+  tv-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub mp_form_urlencoded_pct_decode_fsm_loop {𝓁} : mp_form_urlencoded_pct_decode_fsm_loop-given {𝓁, _}
+mp_form_urlencoded_pct_decode_fsm_loop = record {
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.fields ≤ now.max_fields) × (now.decoded_bytes ≤ now.pos);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  key = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.decoded_bytes ≤ now.pos);
+  key-measure = λ now. length now.buf - now.pos;
+  val = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.decoded_bytes ≤ now.pos);
+  val-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub mp_boundary_token_rfc2046_validate_loop {𝓁} : mp_boundary_token_rfc2046_validate_loop-given {𝓁, _}
+mp_boundary_token_rfc2046_validate_loop = record {
+  loop-i = λ now. (now.n ≡ length now.boundary.now) × (now.i ≤ now.n) × (now.alnum ≤ now.i);
+  loop-i-measure = λ now. length now.boundary - now.i;
+}
+
+abbrev pub multipart_streaming_boundary_and_part_fsm_loop {𝓁} : multipart_streaming_boundary_and_part_fsm_loop-given {𝓁, _}
+multipart_streaming_boundary_and_part_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.events.now) × (now.i ≤ now.n) × (now.parts_count ≤ now.max_parts) × (now.total_body_bytes ≤ now.max_total_bytes);
+  loop-i-measure = λ now. length now.events - now.i;
+}
+
+abbrev pub multipart_encoder_policy_and_quoting_fsm_loop {𝓁} : multipart_encoder_policy_and_quoting_fsm_loop-given {𝓁, _}
+multipart_encoder_policy_and_quoting_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.part_kinds.now) × (now.i ≤ now.n) × (now.encoded_bytes + now.boundary_len + 6 ≤ now.max_encoded_bytes);
+  loop-i-measure = λ now. length now.part_kinds - now.i;
+}
+
+abbrev pub mp_nested_boundary_stack_depth_fsm_loop {𝓁} : mp_nested_boundary_stack_depth_fsm_loop-given {𝓁, _}
+mp_nested_boundary_stack_depth_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.depth ≤ now.max_depth) × (now.peak_depth ≤ now.max_depth) × (now.total_parts ≤ now.max_total_parts);
+  loop-i-measure = λ now. length now.ops - now.i;
 }

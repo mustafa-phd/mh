@@ -2,6 +2,12 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.body_decompression_contracts.crate.given use
+    decomp_bomb_ratio_and_multi_encoding_chain_fsm_loop-given,
+    decomp_zstd_brotli_window_and_checksum_fsm_loop-given,
+    dec_bomb_expansion_ratio_guard_fsm_loop-given,
+    dec_gzip_header_and_trailer_fsm_loop-given,
+    dec_zlib_header_fdict_verify_loop-given,
+    dec_compression_dict_sfv_and_members_loop-given,
     deflate_canonical_huffman_kraft_loop-given,
     zstd_frame_block_sequence_walk_loop-given,
     gzip_header_and_trailer_fsm_loop-given,
@@ -710,4 +716,44 @@ abbrev pub zstd_fse_and_window_descriptor_fsm_loop {𝓁} : zstd_fse_and_window_
 zstd_fse_and_window_descriptor_fsm_loop = record {
   loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.blocks ≤ 512) × (now.window_sz ≤ now.max_window);
   loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub dec_bomb_expansion_ratio_guard_fsm_loop {𝓁} : dec_bomb_expansion_ratio_guard_fsm_loop-given {𝓁, _}
+dec_bomb_expansion_ratio_guard_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.in_chunks.now) × (now.i ≤ now.n) × (now.tot_out ≤ now.max_output);
+  loop-i-measure = λ now. length now.in_chunks - now.i;
+}
+
+abbrev pub dec_gzip_header_and_trailer_fsm_loop {𝓁} : dec_gzip_header_and_trailer_fsm_loop-given {𝓁, _}
+dec_gzip_header_and_trailer_fsm_loop = record {
+  fname = λ now. (now.payload_end ≤ length now.buf.now) × (now.pos ≤ now.payload_end);
+  fname-measure = λ now. now.payload_end - now.pos;
+  fcomm = λ now. (now.payload_end ≤ length now.buf.now) × (now.pos ≤ now.payload_end);
+  fcomm-measure = λ now. now.payload_end - now.pos;
+}
+
+abbrev pub dec_zlib_header_fdict_verify_loop {𝓁} : dec_zlib_header_fdict_verify_loop-given {𝓁, _}
+dec_zlib_header_fdict_verify_loop = record {
+  scan = λ now. (now.end ≤ length now.buf.now) × (now.k ≤ now.end);
+  scan-measure = λ now. now.end - now.k;
+}
+
+abbrev pub dec_compression_dict_sfv_and_members_loop {𝓁} : dec_compression_dict_sfv_and_members_loop-given {𝓁, _}
+dec_compression_dict_sfv_and_members_loop = record {
+  b64 = λ now. (now.dn ≡ length now.dict_hdr.now) × (now.i ≤ 45);
+  b64-measure = λ now. 45 - now.i;
+  mem = λ now. (now.mn ≡ length now.member_lens.now) × (now.j ≤ now.mn);
+  mem-measure = λ now. length now.member_lens - now.j;
+}
+
+abbrev pub decomp_bomb_ratio_and_multi_encoding_chain_fsm_loop {𝓁} : decomp_bomb_ratio_and_multi_encoding_chain_fsm_loop-given {𝓁, _}
+decomp_bomb_ratio_and_multi_encoding_chain_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.in_chunks.now) × (now.i ≤ now.n) × (now.total_out ≤ now.max_output);
+  loop-i-measure = λ now. length now.in_chunks - now.i;
+}
+
+abbrev pub decomp_zstd_brotli_window_and_checksum_fsm_loop {𝓁} : decomp_zstd_brotli_window_and_checksum_fsm_loop-given {𝓁, _}
+decomp_zstd_brotli_window_and_checksum_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.events.now) × (now.i ≤ now.n) × (now.active_win ≤ now.max_window);
+  loop-i-measure = λ now. length now.events - now.i;
 }

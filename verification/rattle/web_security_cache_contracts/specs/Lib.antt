@@ -117,3 +117,13 @@ cors_origin_len_valid_spec len = ltb 0 len && leb len 4096
 
 
 
+
+-- Wave 124-F4: Cache-Control directive count bound
+abbrev pub cache_directives_bounded_spec : ℕ → ℕ → Bool
+cache_directives_bounded_spec dirs max_dirs = leb 1 dirs && leb dirs max_dirs
+
+abbrev pub wsc_cache_age_within_cap_spec : ℕ → ℕ → Bool
+wsc_cache_age_within_cap_spec age max_age = leb age max_age
+
+abbrev pub wsc_sec_directives_bounded_spec : ℕ → ℕ → Bool
+wsc_sec_directives_bounded_spec cnt cap = leb cnt cap
