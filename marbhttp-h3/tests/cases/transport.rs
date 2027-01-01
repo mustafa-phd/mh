@@ -2899,3 +2899,71 @@ fn vectored_zero_copy_sends_large_datagram_and_masque_driver() {
     .unwrap();
     assert!(got_assign && got_route);
 }
+
+#[test]
+fn p1_gso_mtu_cap_ecn_splitting_partial_write_and_path_validation() {
+    // 1. MAX_GSO_PAYLOAD_BYTES must stay below UDP 65535B (IPv6+UDP header overhead).
+    assert_eq!(marbhttp_h3::quic::MAX_GSO_PAYLOAD_BYTES, 65_487);
+    const { assert!(marbhttp_h3::quic::MAX_GSO_PAYLOAD_BYTES < 65_535) };
+
+    // 2. QuicGsoBatcher enforces path MTU cap and splits batches cleanly when ECN codepoint changes.
+    let mut batcher = QuicGsoBatcher::new(8);
+    batcher.set_path_mtu(1200);
+    assert_eq!(batcher.try_push_with_ecn(&[1u8; 1201], EncryptionLevel::OneRtt, false, QuicEcnCodepoint::None, None), Err(H3Error::InvalidQuicPacket));
+    assert_eq!(batcher.try_push_with_ecn(&[0xAAu8; 600], EncryptionLevel::OneRtt, false, QuicEcnCodepoint::Ect0, None), Ok(QuicGsoPushOutcome::Queued));
+    assert_eq!(batcher.ecn(), QuicEcnCodepoint::Ect0);
+    // Different ECN codepoint must NOT coalesce into the same GSO batch.
+    assert_eq!(batcher.try_push_with_ecn(&[0xBBu8; 600], EncryptionLevel::OneRtt, false, QuicEcnCodepoint::Ect1, None), Ok(QuicGsoPushOutcome::FlushRequired));
+    let seg1 = batcher.drain_with(None, |s| Ok((s.ecn, s.segment_size, s.data.len()))).unwrap().unwrap();
+    assert_eq!(seg1, (QuicEcnCodepoint::Ect0, 600, 600));
+    assert_eq!(batcher.try_push_with_ecn(&[0xBBu8; 600], EncryptionLevel::OneRtt, false, QuicEcnCodepoint::Ect1, None), Ok(QuicGsoPushOutcome::Queued));
+    let seg2 = batcher.drain_with(None, |s| Ok((s.ecn, s.segment_size, s.data.len()))).unwrap().unwrap();
+    assert_eq!(seg2, (QuicEcnCodepoint::Ect1, 600, 600));
+
+    // 3. H3TransportDriver: send_stream_via_gso routes through GSO batcher, ECN changes split batches,
+    //    and on_path_validated lifts anti-amplification and drains queued GSO batches.
+    #[derive(Default)]
+    struct EcnGsoTransport {
+        batches: Vec<(usize, usize, QuicEcnCodepoint)>,
+    }
+    impl QuicTransport for EcnGsoTransport {
+        type Error = ();
+        fn send_uni_stream(&mut self, _: u64, data: &[u8]) -> Result<usize, ()> {
+            Ok(data.len())
+        }
+        fn send_bidi_stream(&mut self, _: u64, data: &[u8], _: bool) -> Result<usize, ()> {
+            Ok(data.len())
+        }
+        fn reset_stream(&mut self, _: u64, _: H3ErrorCode) -> Result<(), ()> {
+            Ok(())
+        }
+        fn stop_sending(&mut self, _: u64, _: H3ErrorCode) -> Result<(), ()> {
+            Ok(())
+        }
+        fn close_connection(&mut self, _: H3ErrorCode, _: &[u8]) -> Result<(), ()> {
+            Ok(())
+        }
+        fn max_gso_segments(&self) -> usize {
+            8
+        }
+        fn path_mtu(&self) -> Option<usize> {
+            Some(1200)
+        }
+        fn send_packet_batch_with_ecn(&mut self, batch: &[u8], segment_size: usize, ecn: QuicEcnCodepoint) -> Result<usize, ()> {
+            self.batches.push((batch.len(), segment_size, ecn));
+            Ok(batch.len())
+        }
+    }
+    let mut drv = H3TransportDriver::new(srv());
+    let mut tr = EcnGsoTransport::default();
+    drv.send_stream_via_gso(&mut tr, 0, &[0x11u8; 400], EncryptionLevel::OneRtt, false, QuicEcnCodepoint::Ect0).unwrap();
+    drv.queue_gso_packet_with_ecn(&mut tr, &[0x22u8; 400], EncryptionLevel::OneRtt, false, QuicEcnCodepoint::Ect0).unwrap();
+    // Changing ECN flushes the prior Ect0 batch automatically.
+    let flushed_on_ecn_switch = drv.queue_gso_packet_with_ecn(&mut tr, &[0x33u8; 400], EncryptionLevel::OneRtt, false, QuicEcnCodepoint::Ce).unwrap();
+    assert_eq!(flushed_on_ecn_switch, 800);
+    // Validate path & drain any remaining queued Ce batch.
+    let drained = drv.on_path_validated(&mut tr).unwrap();
+    assert_eq!(drained, 400);
+    assert!(drv.connection().lifecycle().address_validated());
+    assert_eq!(tr.batches, vec![(800, 400, QuicEcnCodepoint::Ect0), (400, 400, QuicEcnCodepoint::Ce)]);
+}

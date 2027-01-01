@@ -2734,4 +2734,35 @@ mod qpack_security {
             }
         }
     }
+
+    #[test]
+    fn p1_qpack_prefix_cache_preserves_capsule_protocol_and_scratch_on_miss() {
+        let mut enc = QpackEncoder::with_seed(4096, true, 0x55);
+        let mut dec = QpackDecoder::with_seed(4096, 16, 0x55);
+        let mut sc = QpackScratch::new();
+        // Warm up dynamic table + prefix template with a capsule-protocol trailing header.
+        for (i, val) in [b"?1".as_slice(), b"?0".as_slice(), b"?1".as_slice(), b"?1".as_slice()].into_iter().enumerate() {
+            let hdrs: &[(&[u8], &[u8])] = &[(b":status", b"200"), (b"x-session", b"alpha"), (b"capsule-protocol", val)];
+            let (mut fs, mut es) = (Vec::new(), Vec::new());
+            enc.encode_field_section_for_stream((i as u64) * 4, hdrs, &mut fs, Some(&mut es));
+            if !es.is_empty() {
+                dec.feed_encoder_stream(&es).unwrap();
+            }
+            dec.decode_field_section(&fs, &mut sc, 8192).unwrap();
+            assert_eq!(sc.len(), 3);
+            let got: Vec<_> = sc.iter().collect();
+            assert_eq!(got[2], (b"capsule-protocol".as_slice(), val), "round {i} dropped or corrupted capsule-protocol");
+        }
+        // Now decode a section with a different dynamic/literal tail value (forcing prefix-cache miss)
+        // and verify all decoded headers remain intact without scratch clobbering.
+        let miss_hdrs: &[(&[u8], &[u8])] = &[(b":status", b"200"), (b"x-session", b"alpha"), (b"x-tail", b"brand-new-value-not-in-cache")];
+        let (mut fs, mut es) = (Vec::new(), Vec::new());
+        enc.encode_field_section_for_stream(16, miss_hdrs, &mut fs, Some(&mut es));
+        if !es.is_empty() {
+            dec.feed_encoder_stream(&es).unwrap();
+        }
+        dec.decode_field_section(&fs, &mut sc, 8192).unwrap();
+        let got: Vec<_> = sc.iter().collect();
+        assert_eq!(got, miss_hdrs);
+    }
 }

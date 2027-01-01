@@ -502,6 +502,24 @@ pub fn is_safe_zero_rtt_method(method: &[u8]) -> bool {
 pub fn has_early_data_header<'a>(headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>) -> bool {
     marbhttp_header_secure::early_data::has_early_data_header(headers)
 }
+/// Single-pass scan for RFC 8470 `Early-Data: 1` and credential headers (`authorization`, `proxy-authorization`, `cookie`).
+#[inline]
+pub(crate) fn scan_early_data_and_credentials<'a>(headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>) -> (bool, bool) {
+    let (mut has_early_data, mut has_credentials) = (false, false);
+    for (name, value) in headers {
+        if !has_early_data && name.len() == 10 && name.eq_ignore_ascii_case(b"early-data") && marbhttp_header_secure::early_data::has_early_data_header(core::iter::once((name, value))) {
+            has_early_data = true;
+        } else if !has_credentials
+            && (name.len() == 6 && name.eq_ignore_ascii_case(b"cookie") || name.len() == 13 && name.eq_ignore_ascii_case(b"authorization") || name.len() == 19 && name.eq_ignore_ascii_case(b"proxy-authorization"))
+        {
+            has_credentials = true;
+        }
+        if has_early_data && has_credentials {
+            break;
+        }
+    }
+    (has_early_data, has_credentials)
+}
 #[doc = "RFC 9000 / RFC 9001 QUIC encryption-level and anti-amplification lifecycle state machine."]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuicLifecycle {
@@ -822,10 +840,24 @@ const fn same_gso_epoch(batch_level: EncryptionLevel, batch_key_phase: bool, pkt
 
 #[doc = "Default maximum number of UDP datagram segments per GSO batch (matches Linux `UDP_MAX_SEGMENTS`)."]
 pub const DEFAULT_GSO_MAX_SEGMENTS: usize = 64;
-#[doc = "Maximum UDP GSO payload size in bytes (matches Linux `UDP_SEGMENT` / IPv4 UDP 64 KiB cap)."]
-pub const MAX_GSO_PAYLOAD_BYTES: usize = u16::MAX as usize;
+#[doc = "Maximum UDP GSO payload size in bytes (`65535 - 40 - 8 = 65487`, safe for both IPv4 and IPv6 without `EMSGSIZE`)."]
+pub const MAX_GSO_PAYLOAD_BYTES: usize = 65_487;
 
-/// A contiguous UDP GSO transmit batch sharing a single segment size, encryption level, and 1-RTT key phase.
+/// Explicit Congestion Notification (RFC 3168 / RFC 9000 §13.4) codepoint for a QUIC UDP GSO batch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum QuicEcnCodepoint {
+    /// Not-ECT (`0b00`).
+    #[default]
+    None,
+    /// ECT(0) (`0b10`).
+    Ect0,
+    /// ECT(1) (`0b01`).
+    Ect1,
+    /// Congestion Experienced (`0b11`).
+    Ce,
+}
+
+/// A contiguous UDP GSO transmit batch sharing a single segment size, encryption level, 1-RTT key phase, and ECN codepoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct QuicGsoSegment<'a> {
     /// Contiguous UDP payload containing `packet_count` packets.
@@ -838,31 +870,37 @@ pub struct QuicGsoSegment<'a> {
     pub level: EncryptionLevel,
     /// 1-RTT key phase shared by all packets in this batch (`false` for non-1-RTT).
     pub key_phase: bool,
+    /// ECN codepoint shared by all packets in this batch.
+    pub ecn: QuicEcnCodepoint,
 }
 /// Result of attempting to append a QUIC packet to a [`QuicGsoBatcher`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum QuicGsoPushOutcome {
     /// The packet was appended to the active GSO batch.
     Queued,
-    /// The active GSO batch must be flushed before queueing this packet (segment limit, size mismatch, short tail, encryption/key-phase boundary, or anti-amplification budget).
+    /// The active GSO batch must be flushed before queueing this packet (segment limit, size mismatch, short tail, encryption/key-phase/ECN boundary, or anti-amplification budget).
     FlushRequired,
 }
 
 /// Pure-safe sans-IO UDP GSO batcher for QUIC 0-RTT and 1-RTT packets.
 ///
 /// Enforces UDP GSO segmentation invariants (all segments equal to `segment_size` except an
-/// optional shorter final segment), splits automatically on encryption-level or 1-RTT key-phase
-/// boundaries, and respects RFC 9000 §8.1 anti-amplification limits via [`QuicLifecycle`].
+/// optional shorter final segment), splits automatically on encryption-level, 1-RTT key-phase,
+/// or ECN codepoint boundaries, enforces path MTU / GSO payload caps, and respects RFC 9000 §8.1
+/// anti-amplification limits via [`QuicLifecycle`].
 #[derive(Clone, Debug)]
 pub struct QuicGsoBatcher {
     buf: alloc::vec::Vec<u8>,
     segment_size: usize,
     leading_partial: usize,
     max_segments: usize,
+    max_payload_bytes: usize,
+    max_segment_size: usize,
     packet_count: usize,
     has_short_tail: bool,
     level: EncryptionLevel,
     key_phase: bool,
+    ecn: QuicEcnCodepoint,
 }
 impl Default for QuicGsoBatcher {
     #[inline]
@@ -885,10 +923,13 @@ impl QuicGsoBatcher {
             segment_size: 0,
             leading_partial: 0,
             max_segments,
+            max_payload_bytes: MAX_GSO_PAYLOAD_BYTES,
+            max_segment_size: MAX_GSO_PAYLOAD_BYTES,
             packet_count: 0,
             has_short_tail: false,
             level: EncryptionLevel::OneRtt,
             key_phase: false,
+            ecn: QuicEcnCodepoint::None,
         }
     }
     quic_getters!(@fn
@@ -899,11 +940,24 @@ impl QuicGsoBatcher {
         "Returns the number of packets currently queued in this batch." packet_count -> usize = |s| s.packet_count;
         "Returns the active UDP GSO segment size in bytes (or the leading partial-segment remainder length after an unaligned partial send), or `0` when empty." segment_size -> usize = |s| if s.leading_partial > 0 { s.leading_partial } else { s.segment_size };
         "Returns the maximum number of segments permitted per batch." max_segments -> usize = |s| s.max_segments;
+        "Returns the configured maximum total UDP GSO payload bytes per batch." max_payload_bytes -> usize = |s| s.max_payload_bytes;
+        "Returns the configured path MTU / maximum per-segment size in bytes." path_mtu -> usize = |s| s.max_segment_size;
+        "Returns the active ECN codepoint for queued packets." ecn -> QuicEcnCodepoint = |s| s.ecn;
     );
     /// Updates the maximum number of segments permitted per batch (clamped to at least 1).
     #[inline]
     pub fn set_max_segments(&mut self, max_segments: usize) {
         self.max_segments = max_segments.max(1);
+    }
+    /// Updates the maximum total UDP GSO payload size in bytes (clamped to `1..=MAX_GSO_PAYLOAD_BYTES`).
+    #[inline]
+    pub fn set_max_payload_bytes(&mut self, max_bytes: usize) {
+        self.max_payload_bytes = max_bytes.clamp(1, MAX_GSO_PAYLOAD_BYTES);
+    }
+    /// Updates the path MTU / maximum single-segment size in bytes (clamped to `1..=MAX_GSO_PAYLOAD_BYTES`).
+    #[inline]
+    pub fn set_path_mtu(&mut self, mtu: usize) {
+        self.max_segment_size = mtu.clamp(1, MAX_GSO_PAYLOAD_BYTES);
     }
     /// Clears the queued batch while retaining allocated buffer capacity.
     #[inline]
@@ -913,6 +967,7 @@ impl QuicGsoBatcher {
         self.leading_partial = 0;
         self.packet_count = 0;
         self.has_short_tail = false;
+        self.ecn = QuicEcnCodepoint::None;
     }
     #[inline]
     fn recompute_aligned_tail(&mut self) {
@@ -935,13 +990,19 @@ impl QuicGsoBatcher {
             return None;
         }
         if self.leading_partial > 0 {
-            return Some(QuicGsoSegment { data: &self.buf[..self.leading_partial], segment_size: self.leading_partial, packet_count: 1, level: self.level, key_phase: self.key_phase });
+            return Some(QuicGsoSegment { data: &self.buf[..self.leading_partial], segment_size: self.leading_partial, packet_count: 1, level: self.level, key_phase: self.key_phase, ecn: self.ecn });
         }
-        Some(QuicGsoSegment { data: &self.buf, segment_size: self.segment_size, packet_count: self.packet_count, level: self.level, key_phase: self.key_phase })
+        Some(QuicGsoSegment { data: &self.buf, segment_size: self.segment_size, packet_count: self.packet_count, level: self.level, key_phase: self.key_phase, ecn: self.ecn })
     }
-    #[doc = "Attempts to append `packet` at `(level, key_phase)` to the active GSO batch, honoring optional `lifecycle` encryption-level and anti-amplification bounds."]
+    #[doc = "Attempts to append `packet` at `(level, key_phase)` with `QuicEcnCodepoint::None` to the active GSO batch, honoring optional `lifecycle` encryption-level and anti-amplification bounds."]
+    #[inline]
     pub fn try_push(&mut self, packet: &[u8], level: EncryptionLevel, key_phase: bool, lifecycle: Option<&QuicLifecycle>) -> Result<QuicGsoPushOutcome, H3Error> {
-        bail_if!(packet.is_empty() || packet.len() > MAX_GSO_PAYLOAD_BYTES, H3Error::InvalidQuicPacket);
+        self.try_push_with_ecn(packet, level, key_phase, QuicEcnCodepoint::None, lifecycle)
+    }
+    #[doc = "Attempts to append `packet` at `(level, key_phase, ecn)` to the active GSO batch, enforcing path MTU, GSO payload caps, ECN/epoch batch splitting, and optional `lifecycle` anti-amplification bounds."]
+    pub fn try_push_with_ecn(&mut self, packet: &[u8], level: EncryptionLevel, key_phase: bool, ecn: QuicEcnCodepoint, lifecycle: Option<&QuicLifecycle>) -> Result<QuicGsoPushOutcome, H3Error> {
+        let max_seg = self.max_segment_size.min(self.max_payload_bytes);
+        bail_if!(packet.is_empty() || packet.len() > max_seg, H3Error::InvalidQuicPacket);
         bail_if!(!matches!(level, EncryptionLevel::ZeroRtt | EncryptionLevel::OneRtt), H3Error::InvalidEncryptionState);
         let kp = matches!(level, EncryptionLevel::OneRtt) && key_phase;
         if let Some(lc) = lifecycle {
@@ -961,18 +1022,19 @@ impl QuicGsoBatcher {
             self.leading_partial = 0;
             self.level = level;
             self.key_phase = kp;
+            self.ecn = ecn;
             self.has_short_tail = false;
             self.packet_count = 1;
             self.buf.extend_from_slice(packet);
             return Ok(QuicGsoPushOutcome::Queued);
         }
-        let same_epoch = same_gso_epoch(self.level, self.key_phase, level, kp);
+        let same_epoch = same_gso_epoch(self.level, self.key_phase, level, kp) && self.ecn == ecn;
         if self.leading_partial > 0
             || self.packet_count >= self.max_segments
             || self.has_short_tail
             || !same_epoch
             || packet.len() > self.segment_size
-            || self.buf.len().saturating_add(packet.len()) > MAX_GSO_PAYLOAD_BYTES
+            || self.buf.len().saturating_add(packet.len()) > self.max_payload_bytes
         {
             return Ok(QuicGsoPushOutcome::FlushRequired);
         }

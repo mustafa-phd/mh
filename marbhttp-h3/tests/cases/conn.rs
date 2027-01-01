@@ -2281,7 +2281,8 @@ mod protocol_guards {
     #[test]
     fn send_headers_enforces_app_data_encryption_level() {
         let mut conn = H3Connection::new_client(crate::common::h3_cfg().with_qpack_max_table_capacity(4096));
-        conn.feed_control_frame(&mk_settings(&[setting(H3SettingId::QpackMaxTableCapacity, 4096)])).unwrap();
+        assert_eq!(conn.feed_control_frame(&mk_settings(&[setting(H3SettingId::QpackMaxTableCapacity, 4096)])), Err(H3Error::InvalidEncryptionState));
+        conn.restore_zero_rtt_settings(PeerSettings::new().with_qpack_max_table_capacity(4096)).unwrap();
         let (mut drv, mut tr) = drv_tr(conn);
         drv.set_local_qpack_encoder_stream(6);
         for step in 0..2 {
@@ -3863,5 +3864,66 @@ mod api_parity {
             panic!("expected 425 Response");
         };
         assert_eq!((rh.status, rh.content_length), (TOO_EARLY_STATUS, Some(0)));
+    }
+
+    #[test]
+    fn p1_h3_server_datagram_streams_cleared_after_response_lifecycle() {
+        let (mut c, mut s) = exchange_ctrl(crate::common::h3_cfg().with_enable_h3_datagram(true).with_enable_connect_protocol(true));
+        // Run 80 sequential request/response cycles (> 64 datagram stream tracking cap) and verify
+        // server-side active_datagram_streams is cleared after each response lifecycle completes.
+        for i in 0..80u64 {
+            let sid = i * 4;
+            let req_wire = mk_req(b"GET", b"dgram.example", b"/");
+            let (ev, _) = s.feed_request_frame(sid, &req_wire, true).unwrap();
+            assert!(matches!(ev, H3Event::RequestHeaders { .. }));
+            assert!(s.is_active_datagram_stream(sid));
+            let mut resp_wire = Vec::new();
+            s.encode_headers(sid, &[(b":status", b"200")], &mut resp_wire, None).unwrap();
+            let _ = c.feed_response_frame(sid, &resp_wire, true).unwrap();
+            assert!(!s.is_active_datagram_stream(sid), "stream {sid} should be cleared from active_datagram_streams after final response");
+        }
+    }
+
+    #[test]
+    fn p1_h3_capsule_zero_rtt_replay_rejected() {
+        let mut s = H3Connection::new(crate::common::h3_cfg().with_enable_connect_protocol(true).with_enable_h3_datagram(true));
+        let init_hdr = QuicPacketHeader::Initial { version: QUIC_VERSION_1, dcid: b"dcid1234", scid: b"scid1234", token: b"", payload_len: 100, pn_len: 1 };
+        s.lifecycle_mut().on_client_initial(1200, &init_hdr).unwrap();
+        let zrtt_hdr = QuicPacketHeader::ZeroRtt { version: QUIC_VERSION_1, dcid: b"dcid1234", scid: b"scid1234", payload_len: 100, pn_len: 1 };
+        s.lifecycle_mut().on_zero_rtt_packet(&zrtt_hdr).unwrap();
+        let mut cap_wire = Vec::new();
+        encode_capsule(&Capsule::Datagram { payload: b"0rtt-cap" }, &mut cap_wire).unwrap();
+        assert_eq!(s.feed_capsule_data(0, &cap_wire, false, |_, _| {}), Err(H3Error::ZeroRttReplayRejected));
+    }
+
+    #[test]
+    fn p1_h3_webtransport_max_streams_bounds_and_teardown() {
+        // Peer SETTINGS with WT_INITIAL_MAX_STREAMS_BIDI > 2^60 must fail with SettingsError.
+        let mut c = cli_cfg(wt_cfg(4));
+        let bad_settings = mk_settings(&[setting(H3SettingId::EnableConnectProtocol, 1), setting(H3SettingId::WtInitialMaxStreamsBidi, (1u64 << 60) + 1)]);
+        assert_eq!(c.feed_control_frame(&bad_settings), Err(H3Error::SettingsError));
+
+        // Peer WT_MAX_STREAMS_BIDI capsule > 2^60 must fail and tear down the WT session.
+        let (mut c, mut s) = exchange_ctrl(wt_cfg(4));
+        let mut req_wire = Vec::new();
+        c.encode_headers(0, &wt_connect_req(b"wt.example", b"/wt"), &mut req_wire, None).unwrap();
+        let _ = s.feed_request_frame(0, &req_wire, false).unwrap();
+        let mut resp_wire = Vec::new();
+        s.encode_headers(0, &[(b":status", b"200")], &mut resp_wire, None).unwrap();
+        let _ = c.feed_response_frame(0, &resp_wire, false).unwrap();
+        assert!(c.is_webtransport_session(0));
+        let mut bad_cap = Vec::new();
+        encode_capsule(&Capsule::WtMaxStreamsBidi { max_streams: (1u64 << 60) + 1 }, &mut bad_cap).unwrap();
+        assert!(c.feed_capsule_data(0, &bad_cap, false, |_, _| {}).is_err());
+        assert!(!c.is_webtransport_session(0));
+    }
+
+    #[test]
+    fn p1_h3_masque_path_validation_enforced() {
+        let (_c, mut s) = exchange_ctrl(crate::common::h3_cfg().with_enable_connect_protocol(true).with_enable_h3_datagram(true));
+        let bad_udp = mk_hdrs(&[(b":method", b"CONNECT"), (b":protocol", b"connect-udp"), (b":scheme", b"https"), (b":authority", b"proxy.example"), (b":path", b"no-leading-slash")]);
+        assert!(s.feed_request_frame(0, &bad_udp, false).is_err());
+        let bad_scheme = mk_hdrs(&[(b":method", b"CONNECT"), (b":protocol", b"connect-ip"), (b":scheme", b"ftp"), (b":authority", b"proxy.example"), (b":path", b"/.well-known/masque/ip/*/*/")]);
+        assert!(s.feed_request_frame(4, &bad_scheme, false).is_err());
     }
 }

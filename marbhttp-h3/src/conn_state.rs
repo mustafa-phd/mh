@@ -275,6 +275,20 @@ impl WtFlowControlState {
             None
         }
     }
+    #[cfg(feature = "quinn")]
+    #[inline]
+    pub(crate) const fn peer_limit(&self, metric: WtFcMetric) -> Option<u64> {
+        let (enforced, max) = match metric {
+            WtFcMetric::Data => (self.is_peer_data_enforced(), self.peer_max_data),
+            WtFcMetric::Bidi => (self.is_peer_streams_bidi_enforced(), self.peer_max_streams_bidi),
+            WtFcMetric::Uni => (self.is_peer_streams_uni_enforced(), self.peer_max_streams_uni),
+        };
+        if enforced {
+            Some(max)
+        } else {
+            None
+        }
+    }
 }
 
 pub(crate) const WT_ST_ACTIVE: u8 = 1;

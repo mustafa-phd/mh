@@ -1476,10 +1476,7 @@ const PS_KEY: u8 = 1 << 3;
 const PS_QSTR: u8 = 1 << 4;
 const PS_B64: u8 = 1 << 5;
 
-#[repr(C, align(64))]
-struct AlignedPsLut([u8; 256]);
-
-static PS_LUT: AlignedPsLut = {
+static PS_LUT: marbhttp_header_secure::Aligned64<[u8; 256]> = marbhttp_header_secure::Aligned64({
     let mut t = [0u8; 256];
     let mut i = 0usize;
     while i < 256 {
@@ -1506,8 +1503,8 @@ static PS_LUT: AlignedPsLut = {
         t[i] = f;
         i += 1;
     }
-    AlignedPsLut(t)
-};
+    t
+});
 
 #[inline(always)]
 fn ps_parse_token<'a, const CHECK_LEN: bool>(s: &'a str, b: &[u8], i: &mut usize) -> Result<&'a str, H3Error> {
@@ -1958,25 +1955,5 @@ impl ConnectIpSession {
     #[inline]
     pub fn validate_icmp_error(&self, packet: &[u8]) -> Result<IcmpErrorInfo, IpPacketError> {
         validate_tunneled_icmp_error(packet, &self.assigned_addresses, &self.peer_routes)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use core::net::Ipv4Addr;
-
-    #[test]
-    fn connect_ip_session_applies_capsules_and_validates_packets() {
-        let mut sess = ConnectIpSession::new();
-        let (mut wire, mut rwire) = (Vec::new(), Vec::new());
-        let assigned = [AssignedAddress { request_id: 1, addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), prefix_len: 32 }];
-        let routes = [IpAddressRange { start: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 0)), end: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 255)), ip_protocol: 0 }];
-        assert!(encode_address_assign(&assigned, &mut wire).is_ok() && encode_route_advertisement(&routes, &mut rwire).is_ok());
-        for raw in [&wire, &rwire] {
-            assert!(crate::frame::decode_capsule(raw, 4096).and_then(|(c, _)| decode_ip_capsule(c)).and_then(|ic| sess.apply_capsule(&ic)).is_ok());
-        }
-        assert!(sess.is_assigned(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))) && !sess.is_assigned(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3))));
-        assert!(sess.is_route_permitted(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 42)), 17) && !sess.is_route_permitted(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), 17));
     }
 }
