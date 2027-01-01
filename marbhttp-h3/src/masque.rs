@@ -52,12 +52,20 @@ pub const PROTOCOL_CONNECT_IP: &[u8] = b"connect-ip";
 pub const CAPSULE_PROTOCOL_HEADER: (&[u8], &[u8]) = (b"capsule-protocol", b"?1");
 #[doc = "Lowercase HTTP/3 header name for RFC 9209 `Proxy-Status` (`\"proxy-status\"`)."]
 pub const PROXY_STATUS_HEADER: &[u8] = b"proxy-status";
-impl_fns! {
-    #[doc = "Decodes a single-pass MASQUE datagram payload (`Context ID` VarInt + payload) per RFC 9298 §5 / RFC 9484 §6."]
-    #[inline] pub fn decode_masque_datagram(buf: &[u8]) -> Result<(u64, &[u8]), H3Error> { let (context_id, n) = decode_varint(buf).map_err(|_| H3Error::FrameError)?; Ok((context_id, &buf[n..])) }
-    #[doc = "Decodes a MASQUE datagram payload, returning `Ok(Some(payload))` for Context ID `0x00` and `Ok(None)` for unknown non-zero contexts."] #[inline]
-    pub fn decode_masque_context_zero(buf: &[u8]) -> Result<Option<&[u8]>, H3Error> { let (context_id, payload) = decode_masque_datagram(buf)?; Ok((context_id == MASQUE_CONTEXT_ID_ZERO).then_some(payload)) }
+
+#[doc = "Decodes a single-pass MASQUE datagram payload (`Context ID` VarInt + payload) per RFC 9298 §5 / RFC 9484 §6."]
+#[inline]
+pub fn decode_masque_datagram(buf: &[u8]) -> Result<(u64, &[u8]), H3Error> {
+    let (context_id, n) = decode_varint(buf).map_err(|_| H3Error::FrameError)?;
+    Ok((context_id, &buf[n..]))
 }
+#[doc = "Decodes a MASQUE datagram payload, returning `Ok(Some(payload))` for Context ID `0x00` and `Ok(None)` for unknown non-zero contexts."]
+#[inline]
+pub fn decode_masque_context_zero(buf: &[u8]) -> Result<Option<&[u8]>, H3Error> {
+    let (context_id, payload) = decode_masque_datagram(buf)?;
+    Ok((context_id == MASQUE_CONTEXT_ID_ZERO).then_some(payload))
+}
+
 /// Computes the maximum MASQUE datagram payload size in bytes for a given QUIC `DATAGRAM` frame limit, client-initiated bidirectional `stream_id`, and MASQUE `context_id`, accounting for both the HTTP/3 Quarter Stream
 /// ID and MASQUE Context ID VarInt headers.
 #[inline]
@@ -87,11 +95,15 @@ fn encode_masque_datagram_inner(stream_id: Option<u64>, context_id: u64, payload
 pub fn encode_masque_datagram<S: ByteSink + ?Sized>(context_id: u64, payload: &[u8], out: &mut S) -> Result<usize, H3Error> {
     encode_masque_datagram_inner(None, context_id, payload, &mut as_dyn_sink(out))
 }
-impl_fns! {
-    #[doc = "Decodes a combined RFC 9297 HTTP/3 Datagram + MASQUE Context ID (`Quarter Stream ID` + `Context ID` + payload). Returns `(client_bidi_stream_id, context_id, payload)`."] #[inline]
-    pub fn decode_h3_masque_datagram(buf: &[u8]) -> Result<(u64, u64, &[u8]), H3Error> { let (stream_id, rest) = decode_h3_datagram(buf)?; let (context_id, payload) = decode_masque_datagram(rest)?;
-    Ok((stream_id, context_id, payload)) }
+
+#[doc = "Decodes a combined RFC 9297 HTTP/3 Datagram + MASQUE Context ID (`Quarter Stream ID` + `Context ID` + payload). Returns `(client_bidi_stream_id, context_id, payload)`."]
+#[inline]
+pub fn decode_h3_masque_datagram(buf: &[u8]) -> Result<(u64, u64, &[u8]), H3Error> {
+    let (stream_id, rest) = decode_h3_datagram(buf)?;
+    let (context_id, payload) = decode_masque_datagram(rest)?;
+    Ok((stream_id, context_id, payload))
 }
+
 #[doc = "Encodes a combined RFC 9297 HTTP/3 Datagram + MASQUE Context ID (`Quarter Stream ID` + `Context ID` + `payload`) into `out`."]
 #[inline(always)]
 pub fn encode_h3_masque_datagram<S: ByteSink + ?Sized>(stream_id: u64, context_id: u64, payload: &[u8], out: &mut S) -> Result<usize, H3Error> {
@@ -151,25 +163,50 @@ define_ip_iters! {
     IpAddressRangeIter, IpAddressRange, "Zero-allocation borrowing iterator over validated [`IpAddressRange`] entries." => |b: &mut &[u8]| { let (range, rest) = decode_route_entry(b)?; *b = rest; Some(range) };
 }
 impl AssignedAddress {
-    impl_fns! {
-        #[doc = "Returns `true` if `addr` belongs to this assigned IP prefix (`1..=32` for IPv4, `1..=128` for IPv6)."] #[inline] pub const fn contains(&self, addr: IpAddr) -> bool {
-        let ((net, nbits), (a, abits)) = (ip_to_u128_bits(self.addr), ip_to_u128_bits(addr)); ret_if!(nbits != abits || self.prefix_len == 0 || self.prefix_len > nbits, false); let shift = nbits - self.prefix_len;
-        (a >> shift) == (net >> shift) }
+    #[doc = "Returns `true` if `addr` belongs to this assigned IP prefix (`1..=32` for IPv4, `1..=128` for IPv6)."]
+    #[inline]
+    pub const fn contains(&self, addr: IpAddr) -> bool {
+        let ((net, nbits), (a, abits)) = (ip_to_u128_bits(self.addr), ip_to_u128_bits(addr));
+        ret_if!(nbits != abits || self.prefix_len == 0 || self.prefix_len > nbits, false);
+        let shift = nbits - self.prefix_len;
+        (a >> shift) == (net >> shift)
     }
 }
 impl IpAddressRange {
-    impl_fns! {
-        #[doc = "Returns `true` if `addr` falls within `[self.start, self.end]` (same IP version) and `ip_protocol` matches `self.ip_protocol` (where `0` is a wildcard matching all IP protocols)."] #[inline]
-        pub const fn matches(&self, addr: IpAddr, ip_protocol: u8) -> bool { ret_if!(self.ip_protocol != 0 && self.ip_protocol != ip_protocol, false);
-        let ((s, sb), (e, eb), (a, ab)) = (ip_to_u128_bits(self.start), ip_to_u128_bits(self.end), ip_to_u128_bits(addr)); sb == ab && eb == ab && s <= a && a <= e }
+    #[doc = "Returns `true` if `addr` falls within `[self.start, self.end]` (same IP version) and `ip_protocol` matches `self.ip_protocol` (where `0` is a wildcard matching all IP protocols)."]
+    #[inline]
+    pub const fn matches(&self, addr: IpAddr, ip_protocol: u8) -> bool {
+        ret_if!(self.ip_protocol != 0 && self.ip_protocol != ip_protocol, false);
+        let ((s, sb), (e, eb), (a, ab)) = (ip_to_u128_bits(self.start), ip_to_u128_bits(self.end), ip_to_u128_bits(addr));
+        sb == ab && eb == ab && s <= a && a <= e
     }
 }
-impl_fns! {
-    const fn ip_to_u128_bits(addr: IpAddr) -> (u128, u8) { match addr { IpAddr::V4(v4) => (u32::from_be_bytes(v4.octets()) as u128, 32), IpAddr::V6(v6) => (u128::from_be_bytes(v6.octets()), 128), } }
-    const fn has_nonzero_host_bits(ip: u128, bits: u8, prefix_len: u8) -> bool { if prefix_len >= bits { false } else if prefix_len == 0 { ip != 0 } else { (ip & ((1u128 << (bits - prefix_len)) - 1)) != 0 } }
-    const fn validate_ip_prefix(addr: IpAddr, prefix_len: u8, allow_zero_prefix: bool) -> Result<(), H3Error> { bail_if!(!allow_zero_prefix && prefix_len == 0, H3Error::CapsuleError);
-    let (ip, bits) = ip_to_u128_bits(addr); if prefix_len > bits || has_nonzero_host_bits(ip, bits, prefix_len) { Err(H3Error::CapsuleError) } else { Ok(()) } }
+
+const fn ip_to_u128_bits(addr: IpAddr) -> (u128, u8) {
+    match addr {
+        IpAddr::V4(v4) => (u32::from_be_bytes(v4.octets()) as u128, 32),
+        IpAddr::V6(v6) => (u128::from_be_bytes(v6.octets()), 128),
+    }
 }
+const fn has_nonzero_host_bits(ip: u128, bits: u8, prefix_len: u8) -> bool {
+    if prefix_len >= bits {
+        false
+    } else if prefix_len == 0 {
+        ip != 0
+    } else {
+        (ip & ((1u128 << (bits - prefix_len)) - 1)) != 0
+    }
+}
+const fn validate_ip_prefix(addr: IpAddr, prefix_len: u8, allow_zero_prefix: bool) -> Result<(), H3Error> {
+    bail_if!(!allow_zero_prefix && prefix_len == 0, H3Error::CapsuleError);
+    let (ip, bits) = ip_to_u128_bits(addr);
+    if prefix_len > bits || has_nonzero_host_bits(ip, bits, prefix_len) {
+        Err(H3Error::CapsuleError)
+    } else {
+        Ok(())
+    }
+}
+
 fn decode_ip_addr(ver: u8, buf: &[u8]) -> Option<(IpAddr, &[u8])> {
     match ver {
         4 => {
@@ -183,21 +220,53 @@ fn decode_ip_addr(ver: u8, buf: &[u8]) -> Option<(IpAddr, &[u8])> {
         _ => None,
     }
 }
-impl_fns! {
-    fn decode_addr_entry(buf: &[u8]) -> Option<(u64, IpAddr, u8, &[u8])> { let (request_id, n) = decode_varint(buf).ok()?; let (&ver, rest) = buf[n..].split_first()?; let (addr, rest) = decode_ip_addr(ver, rest)?;
-    let (&prefix_len, rest) = rest.split_first()?; Some((request_id, addr, prefix_len, rest)) }
-    fn decode_route_entry(buf: &[u8]) -> Option<(IpAddressRange, &[u8])> { let (&ver, rest) = buf.split_first()?; let (start, rest) = decode_ip_addr(ver, rest)?; let (end, rest) = decode_ip_addr(ver, rest)?;
-    let (&ip_protocol, rest) = rest.split_first()?; Some((IpAddressRange { start, end, ip_protocol }, rest)) }
+
+fn decode_addr_entry(buf: &[u8]) -> Option<(u64, IpAddr, u8, &[u8])> {
+    let (request_id, n) = decode_varint(buf).ok()?;
+    let (&ver, rest) = buf[n..].split_first()?;
+    let (addr, rest) = decode_ip_addr(ver, rest)?;
+    let (&prefix_len, rest) = rest.split_first()?;
+    Some((request_id, addr, prefix_len, rest))
 }
-impl_fns! {
-    fn next_addr_entry(buf: &mut &[u8]) -> Option<(u64, IpAddr, u8)> { let (request_id, addr, prefix_len, rest) = decode_addr_entry(buf)?; *buf = rest; Some((request_id, addr, prefix_len)) }
-    const fn check_route_range(r: IpAddressRange) -> Result<(), H3Error> { let ((s, sb), (e, eb)) = (ip_to_u128_bits(r.start), ip_to_u128_bits(r.end)); if sb != eb || s > e { Err(H3Error::CapsuleError) } else {
-    Ok(()) } }
-    fn validate_entries(mut buf: &[u8], mut step: impl FnMut(&[u8]) -> Result<&[u8], H3Error>) -> Result<(), H3Error> { let mut count = 0usize; while !buf.is_empty() { count += 1;
-    bail_if!(count > MAX_MASQUE_IP_ENTRIES, H3Error::CapsuleError); buf = step(buf)?; } Ok(()) }
-    fn validate_addr_capsule(buf: &[u8], is_request: bool) -> Result<(), H3Error> { validate_entries(buf, |b| { let (req_id, addr, prefix_len, rest) = decode_addr_entry(b).ok_or(H3Error::CapsuleError)?;
-    bail_if!(is_request && req_id == 0, H3Error::CapsuleError); validate_ip_prefix(addr, prefix_len, is_request)?; Ok(rest) }) }
+fn decode_route_entry(buf: &[u8]) -> Option<(IpAddressRange, &[u8])> {
+    let (&ver, rest) = buf.split_first()?;
+    let (start, rest) = decode_ip_addr(ver, rest)?;
+    let (end, rest) = decode_ip_addr(ver, rest)?;
+    let (&ip_protocol, rest) = rest.split_first()?;
+    Some((IpAddressRange { start, end, ip_protocol }, rest))
 }
+
+fn next_addr_entry(buf: &mut &[u8]) -> Option<(u64, IpAddr, u8)> {
+    let (request_id, addr, prefix_len, rest) = decode_addr_entry(buf)?;
+    *buf = rest;
+    Some((request_id, addr, prefix_len))
+}
+const fn check_route_range(r: IpAddressRange) -> Result<(), H3Error> {
+    let ((s, sb), (e, eb)) = (ip_to_u128_bits(r.start), ip_to_u128_bits(r.end));
+    if sb != eb || s > e {
+        Err(H3Error::CapsuleError)
+    } else {
+        Ok(())
+    }
+}
+fn validate_entries(mut buf: &[u8], mut step: impl FnMut(&[u8]) -> Result<&[u8], H3Error>) -> Result<(), H3Error> {
+    let mut count = 0usize;
+    while !buf.is_empty() {
+        count += 1;
+        bail_if!(count > MAX_MASQUE_IP_ENTRIES, H3Error::CapsuleError);
+        buf = step(buf)?;
+    }
+    Ok(())
+}
+fn validate_addr_capsule(buf: &[u8], is_request: bool) -> Result<(), H3Error> {
+    validate_entries(buf, |b| {
+        let (req_id, addr, prefix_len, rest) = decode_addr_entry(b).ok_or(H3Error::CapsuleError)?;
+        bail_if!(is_request && req_id == 0, H3Error::CapsuleError);
+        validate_ip_prefix(addr, prefix_len, is_request)?;
+        Ok(rest)
+    })
+}
+
 #[doc = "Validates and decodes an RFC 9484 IP-proxying capsule from raw `(capsule_type, value)` in a single zero-allocation pass."]
 pub fn decode_ip_capsule_raw(capsule_type: u64, value: &[u8]) -> Result<IpCapsule<'_>, H3Error> {
     match capsule_type {
@@ -228,10 +297,15 @@ pub fn decode_ip_capsule<'a>(capsule: Capsule<'a>) -> Result<IpCapsule<'a>, H3Er
         _ => Err(H3Error::CapsuleError),
     }
 }
-impl_fns! {
-    fn write_ip_octets(addr: IpAddr, out: &mut dyn ByteSink) -> Result<(), H3Error> { match addr { IpAddr::V4(v4) => out.try_extend_from_slice(&v4.octets())?,
-    IpAddr::V6(v6) => out.try_extend_from_slice(&v6.octets())?, } Ok(()) }
+
+fn write_ip_octets(addr: IpAddr, out: &mut dyn ByteSink) -> Result<(), H3Error> {
+    match addr {
+        IpAddr::V4(v4) => out.try_extend_from_slice(&v4.octets())?,
+        IpAddr::V6(v6) => out.try_extend_from_slice(&v6.octets())?,
+    }
+    Ok(())
 }
+
 #[inline(never)]
 fn encode_addr_capsule_iter<I: ExactSizeIterator<Item = (u64, IpAddr, u8)> + Clone>(capsule_type: u64, is_request: bool, entries: I, out: &mut dyn ByteSink) -> Result<usize, H3Error> {
     bail_if!(entries.len() > MAX_MASQUE_IP_ENTRIES, H3Error::CapsuleError);
@@ -320,12 +394,22 @@ static MASQUE_BYTE_FLAGS: marbhttp_header_secure::Aligned64<[u8; 256]> = {
     }
     marbhttp_header_secure::Aligned64(t)
 };
-impl_fns! {
-    fn is_dot_token(b: &[u8]) -> Option<usize> { if b.first() == Some(&b'.') { Some(1) } else if b.len() >= 3 && b[0] == b'%' && b[1] == b'2' && matches!(b[2], b'e' | b'E') { Some(3) } else { None } }
+
+fn is_dot_token(b: &[u8]) -> Option<usize> {
+    if b.first() == Some(&b'.') {
+        Some(1)
+    } else if b.len() >= 3 && b[0] == b'%' && b[1] == b'2' && matches!(b[2], b'e' | b'E') {
+        Some(3)
+    } else {
+        None
+    }
 }
-impl_fns! {
-    fn is_dot_segment(seg: &[u8]) -> bool { let Some(n1) = is_dot_token(seg) else { return false }; n1 == seg.len() || is_dot_token(&seg[n1..]).is_some_and(|n2| n1 + n2 == seg.len()) }
+
+fn is_dot_segment(seg: &[u8]) -> bool {
+    let Some(n1) = is_dot_token(seg) else { return false };
+    n1 == seg.len() || is_dot_token(&seg[n1..]).is_some_and(|n2| n1 + n2 == seg.len())
 }
+
 struct ParsedTwoVarTemplate<'a> {
     lit0: &'a str,
     lit1: &'a str,
@@ -445,9 +529,12 @@ fn validate_connect_path<'a>(head: &H3RequestHead, scratch: &'a QpackScratch, pr
     let path = head.path(scratch).ok_or(H3Error::InvalidPseudoHeader)?;
     core::str::from_utf8(path).map_err(|_| H3Error::InvalidPseudoHeader)
 }
-impl_fns! {
-    fn format_u64_stack(value: u64, buf: &mut [u8]) -> Result<&str, H3Error> { let len = write_u64_slice(value, buf).unwrap_or(0); core::str::from_utf8(&buf[..len]).map_err(|_| H3Error::InvalidPseudoHeader) }
+
+fn format_u64_stack(value: u64, buf: &mut [u8]) -> Result<&str, H3Error> {
+    let len = write_u64_slice(value, buf).unwrap_or(0);
+    core::str::from_utf8(&buf[..len]).map_err(|_| H3Error::InvalidPseudoHeader)
 }
+
 /// Expands an RFC 9298 §3 CONNECT-UDP URI template (RFC 6570 Level 1) containing `{target_host}` and `{target_port}`.
 ///
 /// Percent-encodes `target_host` (including IPv6 `:` characters; surrounding `[...]` brackets if present are stripped
@@ -473,22 +560,40 @@ pub struct ConnectUdpTarget {
     pub port: u16,
 }
 impl ConnectUdpTarget {
-    impl_fns! {
-        #[doc = "Returns the parsed [`IpAddr`] if [`Self::host`] is an IPv4 or IPv6 literal, or `None` for a domain name."] #[inline] pub fn ip(&self) -> Option<IpAddr> { self.host.parse::<IpAddr>().ok() }
+    #[doc = "Returns the parsed [`IpAddr`] if [`Self::host`] is an IPv4 or IPv6 literal, or `None` for a domain name."]
+    #[inline]
+    pub fn ip(&self) -> Option<IpAddr> {
+        self.host.parse::<IpAddr>().ok()
     }
 }
-impl_fns! {
-    #[inline(always)] fn is_invalid_uri_byte(b: u8) -> bool { (MASQUE_BYTE_FLAGS.0[b as usize] & BF_INVALID_URI) != 0 }
-    fn has_invalid_uri_chars(s: &str) -> bool { s.as_bytes().iter().any(|&b| is_invalid_uri_byte(b)) }
-    fn has_dot_segments(s: &str) -> bool { s.split(['?', '#']).next().unwrap_or(s).as_bytes().split(|&b| b == b'/').any(is_dot_segment) }
-    fn parse_connect_udp_port(raw: &str) -> Result<u16, H3Error> { let b = raw.as_bytes(); bail_if!(b.first() == Some(&b'0'), H3Error::InvalidPseudoHeader);
-    match marbhttp_header_secure::uri::_parse_port_tail(b, 0, false) { Some((Some(port), end)) if port != 0 && end == b.len() => Ok(port), _ => Err(H3Error::InvalidPseudoHeader), } }
-    fn parse_ipv6_authority(bracketed: &[u8]) -> Result<&[u8], H3Error> { use marbhttp_header_secure::uri::{parse_authority_bytes, HostKind};
-    let auth = parse_authority_bytes(bracketed).map_err(|_| H3Error::InvalidPseudoHeader)?; bail_if!(auth.kind() != HostKind::Ipv6 || auth.port().is_some(), H3Error::InvalidPseudoHeader);
-    Ok(auth.host_unbracketed(bracketed)) }
+
+#[inline(always)]
+fn is_invalid_uri_byte(b: u8) -> bool {
+    (MASQUE_BYTE_FLAGS.0[b as usize] & BF_INVALID_URI) != 0
 }
+fn has_invalid_uri_chars(s: &str) -> bool {
+    s.as_bytes().iter().any(|&b| is_invalid_uri_byte(b))
+}
+fn has_dot_segments(s: &str) -> bool {
+    s.split(['?', '#']).next().unwrap_or(s).as_bytes().split(|&b| b == b'/').any(is_dot_segment)
+}
+fn parse_connect_udp_port(raw: &str) -> Result<u16, H3Error> {
+    let b = raw.as_bytes();
+    bail_if!(b.first() == Some(&b'0'), H3Error::InvalidPseudoHeader);
+    match marbhttp_header_secure::uri::_parse_port_tail(b, 0, false) {
+        Some((Some(port), end)) if port != 0 && end == b.len() => Ok(port),
+        _ => Err(H3Error::InvalidPseudoHeader),
+    }
+}
+fn parse_ipv6_authority(bracketed: &[u8]) -> Result<&[u8], H3Error> {
+    use marbhttp_header_secure::uri::{parse_authority_bytes, HostKind};
+    let auth = parse_authority_bytes(bracketed).map_err(|_| H3Error::InvalidPseudoHeader)?;
+    bail_if!(auth.kind() != HostKind::Ipv6 || auth.port().is_some(), H3Error::InvalidPseudoHeader);
+    Ok(auth.host_unbracketed(bracketed))
+}
+
 fn validate_connect_udp_host(host: &str) -> Result<&str, H3Error> {
-    use marbhttp_header_secure::uri::{_fast_canonical_ipv4, parse_authority_bytes, HostKind};
+    use marbhttp_header_secure::uri::_fast_canonical_ipv4;
     let b = host.as_bytes();
     bail_if!(b.is_empty() || b.len() > 255, H3Error::InvalidPseudoHeader);
     ret_if!(_fast_canonical_ipv4(b), Ok(host));
@@ -502,9 +607,6 @@ fn validate_connect_udp_host(host: &str) -> Result<&str, H3Error> {
         parse_ipv6_authority(&bracketed[..b.len() + 2])?;
         return Ok(host);
     }
-    let auth = parse_authority_bytes(b).map_err(|_| H3Error::InvalidPseudoHeader)?;
-    bail_if!(auth.port().is_some(), H3Error::InvalidPseudoHeader);
-    ret_if!(auth.kind() == HostKind::Ipv4, Ok(host));
     bail_if!(b[0] == b'.' || is_dot_segment(b), H3Error::InvalidPseudoHeader);
     let trimmed = host.strip_suffix('.').unwrap_or(host);
     bail_if!(trimmed.is_empty() || trimmed.ends_with('.'), H3Error::InvalidPseudoHeader);
@@ -554,10 +656,13 @@ pub const fn connect_udp_request_headers<'a>(authority: &'a [u8], path: &'a [u8]
 pub const fn connect_ip_request_headers<'a>(authority: &'a [u8], path: &'a [u8]) -> [(&'a [u8], &'a [u8]); 6] {
     [(b":method", b"CONNECT"), (b":protocol", PROTOCOL_CONNECT_IP), (b":scheme", b"https"), (b":authority", authority), (b":path", path), CAPSULE_PROTOCOL_HEADER]
 }
-impl_fns! {
-    #[doc = "Builds RFC 9297/9298/9484 `200` Extended CONNECT response headers with `capsule-protocol: ?1`."]
-    #[inline] pub const fn masque_response_headers() -> [(&'static [u8], &'static [u8]); 2] { [(b":status", b"200"), CAPSULE_PROTOCOL_HEADER] }
+
+#[doc = "Builds RFC 9297/9298/9484 `200` Extended CONNECT response headers with `capsule-protocol: ?1`."]
+#[inline]
+pub const fn masque_response_headers() -> [(&'static [u8], &'static [u8]); 2] {
+    [(b":status", b"200"), CAPSULE_PROTOCOL_HEADER]
 }
+
 /// Parsed and validated RFC 9484 §3 `CONNECT-IP` target (`target`, `ip_protocol`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ConnectIpTarget {
@@ -566,10 +671,20 @@ pub struct ConnectIpTarget {
     /// Validated IP protocol number (`0..=255`), or `None` for wildcard `*` / templates without `{ipproto}`.
     pub ip_protocol: Option<u8>,
 }
-impl_fns! {
-    fn parse_strict_u8(raw: &str) -> Result<u8, H3Error> { let b = raw.as_bytes(); bail_if!(b.is_empty() || b.len() > 3 || (b.len() > 1 && b[0] == b'0'), H3Error::InvalidPseudoHeader); let mut val = 0u16;
-    for &c in b { let d = c.wrapping_sub(b'0'); bail_if!(d > 9, H3Error::InvalidPseudoHeader); val = val * 10 + d as u16; } bail_if!(val > 255, H3Error::InvalidPseudoHeader); Ok(val as u8) }
+
+fn parse_strict_u8(raw: &str) -> Result<u8, H3Error> {
+    let b = raw.as_bytes();
+    bail_if!(b.is_empty() || b.len() > 3 || (b.len() > 1 && b[0] == b'0'), H3Error::InvalidPseudoHeader);
+    let mut val = 0u16;
+    for &c in b {
+        let d = c.wrapping_sub(b'0');
+        bail_if!(d > 9, H3Error::InvalidPseudoHeader);
+        val = val * 10 + d as u16;
+    }
+    bail_if!(val > 255, H3Error::InvalidPseudoHeader);
+    Ok(val as u8)
 }
+
 fn validate_connect_ip_target(raw: &str) -> Result<Option<alloc::borrow::Cow<'_, str>>, H3Error> {
     bail_if!(raw.is_empty() || has_invalid_uri_chars(raw) || is_dot_segment(raw.as_bytes()), H3Error::InvalidPseudoHeader);
     ret_if!(raw == "*", Ok(None));
@@ -649,19 +764,26 @@ pub fn parse_connect_ip_request(template: &str, head: &H3RequestHead, scratch: &
     bail_if!(!saw_capsule_true, H3Error::InvalidPseudoHeader);
     parse_connect_ip_template(template, path_str)
 }
-compact_items! {
-    /// Validated metadata extracted from an encapsulated IPv4 or IPv6 packet (RFC 9484 §6).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub struct IpPacketInfo {
-        #[doc = "IP version (`4` or `6`)."] pub version: u8,
-        #[doc = "IP header length in bytes (`20..=60` for IPv4, `40` for IPv6)."] pub header_len: usize,
-        #[doc = "Total packet length in bytes (matches the validated slice length)."] pub total_len: usize,
-        #[doc = "Source IPv4 or IPv6 address."] pub src: IpAddr,
-        #[doc = "Destination IPv4 or IPv6 address."] pub dst: IpAddr,
-        #[doc = "IPv4 Protocol or IPv6 Next Header number."] pub ip_protocol: u8,
-        #[doc = "IPv4 TTL or IPv6 Hop Limit (post-decrement value when returned from [`decrement_ip_ttl`])."] pub ttl: u8,
-    }
+
+/// Validated metadata extracted from an encapsulated IPv4 or IPv6 packet (RFC 9484 §6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct IpPacketInfo {
+    #[doc = "IP version (`4` or `6`)."]
+    pub version: u8,
+    #[doc = "IP header length in bytes (`20..=60` for IPv4, `40` for IPv6)."]
+    pub header_len: usize,
+    #[doc = "Total packet length in bytes (matches the validated slice length)."]
+    pub total_len: usize,
+    #[doc = "Source IPv4 or IPv6 address."]
+    pub src: IpAddr,
+    #[doc = "Destination IPv4 or IPv6 address."]
+    pub dst: IpAddr,
+    #[doc = "IPv4 Protocol or IPv6 Next Header number."]
+    pub ip_protocol: u8,
+    #[doc = "IPv4 TTL or IPv6 Hop Limit (post-decrement value when returned from [`decrement_ip_ttl`])."]
+    pub ttl: u8,
 }
+
 marbhttp_header_secure::doc_err_enum! {
     /// Validation or forwarding error returned by [`validate_ip_packet`] and [`decrement_ip_ttl`].
     #[non_exhaustive]
@@ -702,56 +824,103 @@ pub const ICMPV6_TYPE_TIME_EXCEEDED: u8 = 3;
 pub const ICMPV4_MAX_PACKET_LEN: usize = 576;
 #[doc = "Maximum total IPv6 packet length for a generated ICMPv6 error message (`1280` bytes, RFC 4443 §2.4)."]
 pub const ICMPV6_MAX_PACKET_LEN: usize = 1280;
-impl_fns! {
-    fn ones_complement_sum(mut sum: u32, data: &[u8]) -> u32 { let (chunks, rem) = data.as_chunks::<2>(); for &c in chunks { sum += u16::from_be_bytes(c) as u32; } if let Some(&last) = rem.first() {
-    sum += (last as u32) << 8; } sum }
-}
-impl_fns! {
-    const fn fold_ones_complement(mut sum: u32) -> u16 { sum = (sum & 0xffff) + (sum >> 16); sum = (sum & 0xffff) + (sum >> 16); !(sum as u16) }
-    #[doc = "Computes the RFC 1071 16-bit one's-complement internet checksum over `data` (used by IPv4 headers and ICMPv4 messages)."]
-    #[inline] pub fn ipv4_checksum(data: &[u8]) -> u16 { fold_ones_complement(ones_complement_sum(0, data)) }
-    fn icmpv6_pseudo_sum(src: Ipv6Addr, dst: Ipv6Addr, payload_len: usize) -> u32 { let mut sum = ones_complement_sum(0, &src.octets()); sum = ones_complement_sum(sum, &dst.octets());
-    sum = ones_complement_sum(sum, &(payload_len as u32).to_be_bytes()); sum + IP_PROTOCOL_ICMPV6 as u32 }
-}
-impl_fns! {
-    #[doc = "Computes the RFC 4443 §2.3 / RFC 8200 §8.1 ICMPv6 checksum over the IPv6 pseudo-header (`src`, `dst`, `icmpv6_packet.len()`, `58`) and `icmpv6_packet`."]
-    #[inline] pub fn icmpv6_checksum(src: Ipv6Addr, dst: Ipv6Addr, icmpv6_packet: &[u8]) -> u16 { fold_ones_complement(ones_complement_sum(icmpv6_pseudo_sum(src, dst, icmpv6_packet.len()), icmpv6_packet)) }
-}
-compact_items! {
-    /// RFC 792 / RFC 1191 / RFC 9484 ICMPv4 error message parameters.
-    #[non_exhaustive]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum Icmpv4Error {
-        #[doc = "Destination Unreachable (Type `3`, caller-supplied `code`, e.g. `0` Net, `1` Host, `3` Port, `13` Admin Prohibited)."] DestinationUnreachable {
-            #[doc = "ICMPv4 Destination Unreachable code."] code: u8
-        },
-        #[doc = "Fragmentation Needed and DF Set (Type `3`, Code `4`) carrying the RFC 1191 `next_hop_mtu`."] FragmentationNeeded { #[doc = "Next-hop path MTU in bytes."] next_hop_mtu: u16 },
-        #[doc = "Time Exceeded (Type `11`, `code = 0` for TTL exceeded in transit)."] TimeExceeded { #[doc = "ICMPv4 Time Exceeded code (`0` for TTL exceeded in transit)."] code: u8 },
+
+fn ones_complement_sum(mut sum: u32, data: &[u8]) -> u32 {
+    let (chunks, rem) = data.as_chunks::<2>();
+    for &c in chunks {
+        sum += u16::from_be_bytes(c) as u32;
     }
+    if let Some(&last) = rem.first() {
+        sum += (last as u32) << 8;
+    }
+    sum
 }
+
+const fn fold_ones_complement(mut sum: u32) -> u16 {
+    sum = (sum & 0xffff) + (sum >> 16);
+    sum = (sum & 0xffff) + (sum >> 16);
+    !(sum as u16)
+}
+#[doc = "Computes the RFC 1071 16-bit one's-complement internet checksum over `data` (used by IPv4 headers and ICMPv4 messages)."]
+#[inline]
+pub fn ipv4_checksum(data: &[u8]) -> u16 {
+    fold_ones_complement(ones_complement_sum(0, data))
+}
+fn icmpv6_pseudo_sum(src: Ipv6Addr, dst: Ipv6Addr, payload_len: usize) -> u32 {
+    let mut sum = ones_complement_sum(0, &src.octets());
+    sum = ones_complement_sum(sum, &dst.octets());
+    sum = ones_complement_sum(sum, &(payload_len as u32).to_be_bytes());
+    sum + IP_PROTOCOL_ICMPV6 as u32
+}
+
+#[doc = "Computes the RFC 4443 §2.3 / RFC 8200 §8.1 ICMPv6 checksum over the IPv6 pseudo-header (`src`, `dst`, `icmpv6_packet.len()`, `58`) and `icmpv6_packet`."]
+#[inline]
+pub fn icmpv6_checksum(src: Ipv6Addr, dst: Ipv6Addr, icmpv6_packet: &[u8]) -> u16 {
+    fold_ones_complement(ones_complement_sum(icmpv6_pseudo_sum(src, dst, icmpv6_packet.len()), icmpv6_packet))
+}
+
+/// RFC 792 / RFC 1191 / RFC 9484 ICMPv4 error message parameters.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Icmpv4Error {
+    #[doc = "Destination Unreachable (Type `3`, caller-supplied `code`, e.g. `0` Net, `1` Host, `3` Port, `13` Admin Prohibited)."]
+    DestinationUnreachable {
+        #[doc = "ICMPv4 Destination Unreachable code."]
+        code: u8,
+    },
+    #[doc = "Fragmentation Needed and DF Set (Type `3`, Code `4`) carrying the RFC 1191 `next_hop_mtu`."]
+    FragmentationNeeded {
+        #[doc = "Next-hop path MTU in bytes."]
+        next_hop_mtu: u16,
+    },
+    #[doc = "Time Exceeded (Type `11`, `code = 0` for TTL exceeded in transit)."]
+    TimeExceeded {
+        #[doc = "ICMPv4 Time Exceeded code (`0` for TTL exceeded in transit)."]
+        code: u8,
+    },
+}
+
 impl Icmpv4Error {
-    impl_fns! {
-        const fn header_fields(self) -> (u8, u8, [u8; 4]) { match self { Self::DestinationUnreachable { code } => (ICMPV4_TYPE_DEST_UNREACHABLE, code, [0, 0, 0, 0]), Self::FragmentationNeeded { next_hop_mtu } => {
-        let mtu = next_hop_mtu.to_be_bytes(); (ICMPV4_TYPE_DEST_UNREACHABLE, ICMPV4_CODE_FRAGMENTATION_NEEDED, [0, 0, mtu[0], mtu[1]]) }
-        Self::TimeExceeded { code } => (ICMPV4_TYPE_TIME_EXCEEDED, code, [0, 0, 0, 0]), } }
+    const fn header_fields(self) -> (u8, u8, [u8; 4]) {
+        match self {
+            Self::DestinationUnreachable { code } => (ICMPV4_TYPE_DEST_UNREACHABLE, code, [0, 0, 0, 0]),
+            Self::FragmentationNeeded { next_hop_mtu } => {
+                let mtu = next_hop_mtu.to_be_bytes();
+                (ICMPV4_TYPE_DEST_UNREACHABLE, ICMPV4_CODE_FRAGMENTATION_NEEDED, [0, 0, mtu[0], mtu[1]])
+            }
+            Self::TimeExceeded { code } => (ICMPV4_TYPE_TIME_EXCEEDED, code, [0, 0, 0, 0]),
+        }
     }
 }
-compact_items! {
-    /// RFC 4443 / RFC 9484 ICMPv6 error message parameters.
-    #[non_exhaustive]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum Icmpv6Error {
-        #[doc = "Destination Unreachable (Type `1`, caller-supplied `code`, e.g. `0` No Route, `1` Admin Prohibited, `3` Address, `4` Port)."] DestinationUnreachable {
-            #[doc = "ICMPv6 Destination Unreachable code."] code: u8
-        },
-        #[doc = "Packet Too Big (Type `2`, Code `0`) carrying the 32-bit next-hop `mtu`."] PacketTooBig { #[doc = "Next-hop link MTU in bytes."] mtu: u32 },
-        #[doc = "Time Exceeded (Type `3`, `code = 0` for Hop Limit exceeded in transit)."] TimeExceeded { #[doc = "ICMPv6 Time Exceeded code (`0` for Hop Limit exceeded in transit)."] code: u8 },
-    }
+
+/// RFC 4443 / RFC 9484 ICMPv6 error message parameters.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Icmpv6Error {
+    #[doc = "Destination Unreachable (Type `1`, caller-supplied `code`, e.g. `0` No Route, `1` Admin Prohibited, `3` Address, `4` Port)."]
+    DestinationUnreachable {
+        #[doc = "ICMPv6 Destination Unreachable code."]
+        code: u8,
+    },
+    #[doc = "Packet Too Big (Type `2`, Code `0`) carrying the 32-bit next-hop `mtu`."]
+    PacketTooBig {
+        #[doc = "Next-hop link MTU in bytes."]
+        mtu: u32,
+    },
+    #[doc = "Time Exceeded (Type `3`, `code = 0` for Hop Limit exceeded in transit)."]
+    TimeExceeded {
+        #[doc = "ICMPv6 Time Exceeded code (`0` for Hop Limit exceeded in transit)."]
+        code: u8,
+    },
 }
+
 impl Icmpv6Error {
-    impl_fns! {
-        const fn header_fields(self) -> (u8, u8, [u8; 4]) { match self { Self::DestinationUnreachable { code } => (ICMPV6_TYPE_DEST_UNREACHABLE, code, [0, 0, 0, 0]),
-        Self::PacketTooBig { mtu } => (ICMPV6_TYPE_PACKET_TOO_BIG, 0, mtu.to_be_bytes()), Self::TimeExceeded { code } => (ICMPV6_TYPE_TIME_EXCEEDED, code, [0, 0, 0, 0]), } }
+    const fn header_fields(self) -> (u8, u8, [u8; 4]) {
+        match self {
+            Self::DestinationUnreachable { code } => (ICMPV6_TYPE_DEST_UNREACHABLE, code, [0, 0, 0, 0]),
+            Self::PacketTooBig { mtu } => (ICMPV6_TYPE_PACKET_TOO_BIG, 0, mtu.to_be_bytes()),
+            Self::TimeExceeded { code } => (ICMPV6_TYPE_TIME_EXCEEDED, code, [0, 0, 0, 0]),
+        }
     }
 }
 #[inline(never)]
@@ -847,19 +1016,26 @@ icmp_builders!(build_icmpv6_error, Ipv6Addr =>
     "Builds an ICMPv6 Packet Too Big (Type `2`, Code `0`) packet advertising `mtu` for `invoking_packet`." build_icmpv6_packet_too_big(mtu: u32) => Icmpv6Error::PacketTooBig { mtu };
     "Builds an ICMPv6 Destination Unreachable (Type `1`, `code`) packet for `invoking_packet`." build_icmpv6_dest_unreachable(code: u8) => Icmpv6Error::DestinationUnreachable { code };
 );
-compact_items! {
-    /// Validated metadata extracted from an ICMPv4 or ICMPv6 error packet and its embedded invoking IP header.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub struct IcmpErrorInfo {
-        #[doc = "IP version (`4` for ICMPv4, `6` for ICMPv6)."] pub version: u8,
-        #[doc = "ICMPv4 or ICMPv6 error type."] pub icmp_type: u8,
-        #[doc = "ICMPv4 or ICMPv6 error code."] pub icmp_code: u8,
-        #[doc = "Four-byte ICMP rest-of-header field (e.g. next-hop MTU)."] pub rest_of_header: [u8; 4],
-        #[doc = "Validated outer IP header metadata."] pub outer: IpPacketInfo,
-        #[doc = "Validated embedded invoking IP header metadata (note: `total_len` reflects the invoking header's declared length, which may exceed `invoking_len`)."] pub invoking: IpPacketInfo,
-        #[doc = "Number of embedded invoking packet bytes actually present in the ICMP error payload."] pub invoking_len: usize,
-    }
+
+/// Validated metadata extracted from an ICMPv4 or ICMPv6 error packet and its embedded invoking IP header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct IcmpErrorInfo {
+    #[doc = "IP version (`4` for ICMPv4, `6` for ICMPv6)."]
+    pub version: u8,
+    #[doc = "ICMPv4 or ICMPv6 error type."]
+    pub icmp_type: u8,
+    #[doc = "ICMPv4 or ICMPv6 error code."]
+    pub icmp_code: u8,
+    #[doc = "Four-byte ICMP rest-of-header field (e.g. next-hop MTU)."]
+    pub rest_of_header: [u8; 4],
+    #[doc = "Validated outer IP header metadata."]
+    pub outer: IpPacketInfo,
+    #[doc = "Validated embedded invoking IP header metadata (note: `total_len` reflects the invoking header's declared length, which may exceed `invoking_len`)."]
+    pub invoking: IpPacketInfo,
+    #[doc = "Number of embedded invoking packet bytes actually present in the ICMP error payload."]
+    pub invoking_len: usize,
 }
+
 fn parse_ip_header_inner(packet: &[u8], require_full_len: bool) -> Result<IpPacketInfo, IpPacketError> {
     let &v_ihl = packet.first().ok_or(IpPacketError::Truncated)?;
     match v_ihl >> 4 {
@@ -946,9 +1122,14 @@ pub fn decrement_ip_ttl(packet: &mut [u8]) -> Result<IpPacketInfo, IpPacketError
     }
     Ok(info)
 }
-impl_fns! {
-    const fn map_proxy_status_sfv_err(err: SfvError) -> H3Error { match err { SfvError::Overflow => H3Error::BufferTooSmall, _ => H3Error::InvalidHeaderValue, } }
+
+const fn map_proxy_status_sfv_err(err: SfvError) -> H3Error {
+    match err {
+        SfvError::Overflow => H3Error::BufferTooSmall,
+        _ => H3Error::InvalidHeaderValue,
+    }
 }
+
 macro_rules! define_proxy_errors {
     ($($var:ident => ($tok:literal, $code:literal);)*) => {
         /// RFC 9209 §2.3 standard `Proxy-Status` `error` parameter tokens and recommended HTTP status mappings.
@@ -980,20 +1161,47 @@ define_proxy_errors! {
     ProxyConfigurationError => ("proxy_configuration_error", 500); ProxyLoopDetected => ("proxy_loop_detected", 502);
 }
 impl ProxyErrorType {
-    impl_fns! {
-        #[doc = "Returns the RFC 9209 §2.3 wire token string for this proxy error type in O(1)."] #[inline] pub const fn as_str(self) -> &'static str { PROXY_ERROR_TABLE[self as usize].0 }
-        #[doc = "Returns the RFC 9209 §2.3 wire token bytes for this proxy error type in O(1)."] #[inline] pub const fn as_bytes(self) -> &'static [u8] { self.as_str().as_bytes() }
-        #[doc = "Parses an RFC 9209 §2.3 wire token into a [`ProxyErrorType`], returning `None` for unknown extension tokens."]
-        #[inline] pub fn from_token(token: &[u8]) -> Option<Self> { ret_if!(!(9..=34).contains(&token.len()), None); core::str::from_utf8(token).ok().and_then(Self::from_token_str) }
-        #[doc = "Returns the RFC 9209 §2.3 recommended HTTP status code (`400`, `403`, `500`, `502`, `503`, or `504`) in O(1)."]
-        #[inline] pub const fn recommended_status_code(self) -> u16 { PROXY_ERROR_TABLE[self as usize].1 }
-        #[doc = "Returns the RFC 9209 §2.3 recommended HTTP status code as an ASCII byte slice (e.g. `b\"502\"`) in O(1)."]
-        #[inline] pub const fn recommended_status_bytes(self) -> &'static [u8] { match self.recommended_status_code() { 400 => b"400", 403 => b"403", 500 => b"500", 503 => b"503", 504 => b"504", _ => b"502", } }
+    #[doc = "Returns the RFC 9209 §2.3 wire token string for this proxy error type in O(1)."]
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        PROXY_ERROR_TABLE[self as usize].0
+    }
+    #[doc = "Returns the RFC 9209 §2.3 wire token bytes for this proxy error type in O(1)."]
+    #[inline]
+    pub const fn as_bytes(self) -> &'static [u8] {
+        self.as_str().as_bytes()
+    }
+    #[doc = "Parses an RFC 9209 §2.3 wire token into a [`ProxyErrorType`], returning `None` for unknown extension tokens."]
+    #[inline]
+    pub fn from_token(token: &[u8]) -> Option<Self> {
+        ret_if!(!(9..=34).contains(&token.len()), None);
+        core::str::from_utf8(token).ok().and_then(Self::from_token_str)
+    }
+    #[doc = "Returns the RFC 9209 §2.3 recommended HTTP status code (`400`, `403`, `500`, `502`, `503`, or `504`) in O(1)."]
+    #[inline]
+    pub const fn recommended_status_code(self) -> u16 {
+        PROXY_ERROR_TABLE[self as usize].1
+    }
+    #[doc = "Returns the RFC 9209 §2.3 recommended HTTP status code as an ASCII byte slice (e.g. `b\"502\"`) in O(1)."]
+    #[inline]
+    pub const fn recommended_status_bytes(self) -> &'static [u8] {
+        match self.recommended_status_code() {
+            400 => b"400",
+            403 => b"403",
+            500 => b"500",
+            503 => b"503",
+            504 => b"504",
+            _ => b"502",
+        }
     }
 }
-compact_items! {
-    impl fmt::Display for ProxyErrorType { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) } }
+
+impl fmt::Display for ProxyErrorType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
+
 /// RFC 9209 §2 proxy identifier in a `Proxy-Status` Structured Field List member (either a Token or String).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ProxyId<'a> {
@@ -1003,23 +1211,34 @@ pub enum ProxyId<'a> {
     String(Cow<'a, str>),
 }
 impl<'a> ProxyId<'a> {
-    impl_fns! {
-        #[doc = "Returns the proxy identifier as a string slice."] #[inline] pub fn as_str(&self) -> &str { match self { Self::Token(s) | Self::String(s) => s.as_ref(), } }
+    #[doc = "Returns the proxy identifier as a string slice."]
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Token(s) | Self::String(s) => s.as_ref(),
+        }
     }
 }
-compact_items! {
-    /// A single hop entry in an RFC 9209 `Proxy-Status` Structured Field List.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct ProxyStatusEntry<'a> {
-        #[doc = "Proxy identifier (RFC 9651 Token or String)."] pub proxy: ProxyId<'a>,
-        #[doc = "RFC 9209 §2.1.1 `error` parameter (standard [`ProxyErrorType`] token, if present and recognized)."] pub error: Option<ProxyErrorType>,
-        #[doc = "RFC 9209 §2.1.2 `next-hop` parameter (hostname, IP, or `host:port`)."] pub next_hop: Option<Cow<'a, str>>,
-        #[doc = "RFC 9209 §2.1.3 `next-protocol` parameter (raw ALPN protocol identifier bytes, wire-encoded as an SFV Byte Sequence)."] pub next_protocol: Option<Cow<'a, [u8]>>,
-        #[doc = "RFC 9209 §2.1.4 `received-status` parameter (HTTP status code received from the next hop, `100..=999`)."] pub received_status: Option<u16>,
-        #[doc = "RFC 9209 §2.1.5 `details` parameter (human-readable diagnostic string)."] pub details: Option<Cow<'a, str>>,
-        #[doc = "RFC 9209 §2.3.2 `rcode` extra parameter for `dns_error` (e.g. `\"NXDOMAIN\"`, `\"SERVFAIL\"`)."] pub rcode: Option<Cow<'a, str>>,
-    }
+
+/// A single hop entry in an RFC 9209 `Proxy-Status` Structured Field List.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ProxyStatusEntry<'a> {
+    #[doc = "Proxy identifier (RFC 9651 Token or String)."]
+    pub proxy: ProxyId<'a>,
+    #[doc = "RFC 9209 §2.1.1 `error` parameter (standard [`ProxyErrorType`] token, if present and recognized)."]
+    pub error: Option<ProxyErrorType>,
+    #[doc = "RFC 9209 §2.1.2 `next-hop` parameter (hostname, IP, or `host:port`)."]
+    pub next_hop: Option<Cow<'a, str>>,
+    #[doc = "RFC 9209 §2.1.3 `next-protocol` parameter (raw ALPN protocol identifier bytes, wire-encoded as an SFV Byte Sequence)."]
+    pub next_protocol: Option<Cow<'a, [u8]>>,
+    #[doc = "RFC 9209 §2.1.4 `received-status` parameter (HTTP status code received from the next hop, `100..=999`)."]
+    pub received_status: Option<u16>,
+    #[doc = "RFC 9209 §2.1.5 `details` parameter (human-readable diagnostic string)."]
+    pub details: Option<Cow<'a, str>>,
+    #[doc = "RFC 9209 §2.3.2 `rcode` extra parameter for `dns_error` (e.g. `\"NXDOMAIN\"`, `\"SERVFAIL\"`)."]
+    pub rcode: Option<Cow<'a, str>>,
 }
+
 /// Maximum number of `Proxy-Status` hops accepted by [`parse_proxy_status`] (RFC 9209).
 pub const MAX_PROXY_STATUS_ENTRIES: usize = 64;
 /// Maximum total `Proxy-Status` header value length in bytes accepted by [`parse_proxy_status`].
@@ -1040,13 +1259,26 @@ macro_rules! proxy_status_setters {
     )*};
 }
 impl<'a> ProxyStatusEntry<'a> {
-    impl_fns! {
-        #[doc = "Creates a new [`ProxyStatusEntry`], choosing [`ProxyId::Token`] when `proxy` is a valid RFC 9651 Token and [`ProxyId::String`] otherwise."]
-        #[inline] pub fn new(proxy: impl Into<Cow<'a, str>>) -> Self { let proxy = proxy.into(); Self::from_id(if is_sfv_token_str(proxy.as_ref()) { ProxyId::Token(proxy) } else { ProxyId::String(proxy) }) }
-        #[doc = "Creates a new [`ProxyStatusEntry`] with an explicit [`ProxyId::Token`]."] #[inline] pub fn with_token(token: impl Into<Cow<'a, str>>) -> Self { Self::from_id(ProxyId::Token(token.into())) }
-        #[doc = "Creates a new [`ProxyStatusEntry`] with an explicit [`ProxyId::String`]."] #[inline] pub fn with_string(name: impl Into<Cow<'a, str>>) -> Self { Self::from_id(ProxyId::String(name.into())) }
-        const fn from_id(proxy: ProxyId<'a>) -> Self { Self { proxy, error: None, next_hop: None, next_protocol: None, received_status: None, details: None, rcode: None } }
+    #[doc = "Creates a new [`ProxyStatusEntry`], choosing [`ProxyId::Token`] when `proxy` is a valid RFC 9651 Token and [`ProxyId::String`] otherwise."]
+    #[inline]
+    pub fn new(proxy: impl Into<Cow<'a, str>>) -> Self {
+        let proxy = proxy.into();
+        Self::from_id(if is_sfv_token_str(proxy.as_ref()) { ProxyId::Token(proxy) } else { ProxyId::String(proxy) })
     }
+    #[doc = "Creates a new [`ProxyStatusEntry`] with an explicit [`ProxyId::Token`]."]
+    #[inline]
+    pub fn with_token(token: impl Into<Cow<'a, str>>) -> Self {
+        Self::from_id(ProxyId::Token(token.into()))
+    }
+    #[doc = "Creates a new [`ProxyStatusEntry`] with an explicit [`ProxyId::String`]."]
+    #[inline]
+    pub fn with_string(name: impl Into<Cow<'a, str>>) -> Self {
+        Self::from_id(ProxyId::String(name.into()))
+    }
+    const fn from_id(proxy: ProxyId<'a>) -> Self {
+        Self { proxy, error: None, next_hop: None, next_protocol: None, received_status: None, details: None, rcode: None }
+    }
+
     proxy_status_setters!(@const
         "Sets the RFC 9209 `error` parameter." with_error(error: ProxyErrorType);
         "Sets the RFC 9209 `received-status` parameter (`100..=999`)." with_received_status(received_status: u16);
@@ -1057,11 +1289,22 @@ impl<'a> ProxyStatusEntry<'a> {
         "Sets the RFC 9209 `details` parameter." with_details(details: str);
         "Sets the RFC 9209 §2.3.2 `rcode` parameter (for `dns_error`)." with_rcode(rcode: str);
     );
-    impl_fns! {
-        #[doc = "Returns the RFC 9209 recommended HTTP status code for [`Self::error`], defaulting to `502` when no error is set."]
-        #[inline] pub const fn recommended_status_code(&self) -> u16 { match self.error { Some(err) => err.recommended_status_code(), None => 502, } }
-        #[doc = "Returns the RFC 9209 recommended HTTP status code bytes for [`Self::error`], defaulting to `b\"502\"` when no error is set."]
-        #[inline] pub const fn recommended_status_bytes(&self) -> &'static [u8] { match self.error { Some(err) => err.recommended_status_bytes(), None => b"502", } }
+
+    #[doc = "Returns the RFC 9209 recommended HTTP status code for [`Self::error`], defaulting to `502` when no error is set."]
+    #[inline]
+    pub const fn recommended_status_code(&self) -> u16 {
+        match self.error {
+            Some(err) => err.recommended_status_code(),
+            None => 502,
+        }
+    }
+    #[doc = "Returns the RFC 9209 recommended HTTP status code bytes for [`Self::error`], defaulting to `b\"502\"` when no error is set."]
+    #[inline]
+    pub const fn recommended_status_bytes(&self) -> &'static [u8] {
+        match self.error {
+            Some(err) => err.recommended_status_bytes(),
+            None => b"502",
+        }
     }
 }
 fn encode_proxy_status_entry_into(entry: &ProxyStatusEntry<'_>, sink: &mut dyn ByteSink) -> Result<(), H3Error> {
@@ -1116,334 +1359,114 @@ fn encode_proxy_status_entry_into(entry: &ProxyStatusEntry<'_>, sink: &mut dyn B
 pub fn encode_proxy_status_entry<S: ByteSink + ?Sized>(entry: &ProxyStatusEntry<'_>, out: &mut S) -> Result<usize, H3Error> {
     encode_proxy_status_dyn(core::slice::from_ref(entry), &mut as_dyn_sink(out))
 }
-impl_fns! {
-    #[inline(never)] fn encode_proxy_status_dyn(entries: &[ProxyStatusEntry<'_>], out: &mut dyn ByteSink) -> Result<usize, H3Error> { bail_if!(entries.is_empty(), H3Error::InvalidHeaderValue);
-    write_atomic(out, |sink| { for (idx, entry) in entries.iter().enumerate() { if idx > 0 { sink.try_extend_from_slice(b", ")?; } encode_proxy_status_entry_into(entry, sink)?; } Ok(()) }) }
+
+#[inline(never)]
+fn encode_proxy_status_dyn(entries: &[ProxyStatusEntry<'_>], out: &mut dyn ByteSink) -> Result<usize, H3Error> {
+    bail_if!(entries.is_empty(), H3Error::InvalidHeaderValue);
+    write_atomic(out, |sink| {
+        for (idx, entry) in entries.iter().enumerate() {
+            if idx > 0 {
+                sink.try_extend_from_slice(b", ")?;
+            }
+            encode_proxy_status_entry_into(entry, sink)?;
+        }
+        Ok(())
+    })
 }
+
 #[doc = "Transactionally encodes a non-empty slice of [`ProxyStatusEntry`] hops as an RFC 9209 `Proxy-Status` Structured Field List into `out`."]
 #[inline(always)]
 pub fn encode_proxy_status<S: ByteSink + ?Sized>(entries: &[ProxyStatusEntry<'_>], out: &mut S) -> Result<usize, H3Error> {
     encode_proxy_status_dyn(entries, &mut as_dyn_sink(out))
 }
-const PS_TOK_START: u8 = 1 << 0;
-const PS_TOK: u8 = 1 << 1;
-const PS_KEY_START: u8 = 1 << 2;
-const PS_KEY: u8 = 1 << 3;
-const PS_QSTR: u8 = 1 << 4;
-const PS_B64: u8 = 1 << 5;
-static PS_LUT: marbhttp_header_secure::Aligned64<[u8; 256]> = marbhttp_header_secure::Aligned64({
-    let mut t = [0u8; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        let b = i as u8;
-        let mut f = 0u8;
-        if b.is_ascii_alphabetic() || b == b'*' {
-            f |= PS_TOK_START;
-        }
-        if b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~' | b':' | b'/') {
-            f |= PS_TOK;
-        }
-        if b.is_ascii_lowercase() || b == b'*' {
-            f |= PS_KEY_START;
-        }
-        if b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.' | b'*') {
-            f |= PS_KEY;
-        }
-        if matches!(b, 0x20..=0x7e) && b != b'"' && b != b'\\' {
-            f |= PS_QSTR;
-        }
-        if b.is_ascii_alphanumeric() || b == b'+' || b == b'/' {
-            f |= PS_B64;
-        }
-        t[i] = f;
-        i += 1;
+#[inline]
+fn ps_decode_str(raw: &[u8]) -> Result<Cow<'_, str>, H3Error> {
+    bail_if!(raw.len() > MAX_PROXY_STATUS_PARAM_LEN, H3Error::InvalidHeaderValue);
+    if !raw.contains(&b'\\') {
+        return core::str::from_utf8(raw).map(Cow::Borrowed).map_err(|_| H3Error::InvalidHeaderValue);
     }
-    t
-});
-#[inline(always)]
-fn ps_parse_token<'a, const CHECK_LEN: bool>(s: &'a str, b: &[u8], i: &mut usize) -> Result<&'a str, H3Error> {
-    let start = *i;
-    let rest = b.get(start..).ok_or(H3Error::InvalidHeaderValue)?;
-    let (&first, tail) = rest.split_first().ok_or(H3Error::InvalidHeaderValue)?;
-    bail_if!((PS_LUT.0[first as usize] & PS_TOK_START) == 0, H3Error::InvalidHeaderValue);
-    let mut n = 1usize;
-    for &c in tail {
-        if (PS_LUT.0[c as usize] & PS_TOK) == 0 {
-            break;
-        }
-        n += 1;
-    }
-    bail_if!(CHECK_LEN && n > MAX_PROXY_STATUS_PARAM_LEN, H3Error::InvalidHeaderValue);
-    let end = start + n;
-    *i = end;
-    Ok(&s[start..end])
+    let mut buf = Vec::with_capacity(raw.len());
+    sfv::unescape_string(raw, &mut buf).map_err(|_| H3Error::InvalidHeaderValue)?;
+    String::from_utf8(buf).map(Cow::Owned).map_err(|_| H3Error::InvalidHeaderValue)
 }
+
+#[inline]
+fn ps_decode_tok(raw: &[u8]) -> Result<&str, H3Error> {
+    bail_if!(raw.len() > MAX_PROXY_STATUS_PARAM_LEN, H3Error::InvalidHeaderValue);
+    core::str::from_utf8(raw).map_err(|_| H3Error::InvalidHeaderValue)
+}
+
 #[cold]
 #[inline(never)]
-fn ps_parse_string_escaped<'a>(b: &[u8], i: &mut usize, start: usize, first_esc: usize, check_len: bool) -> Result<Cow<'a, str>, H3Error> {
-    let mut j = first_esc;
-    while j < b.len() {
-        let c = b[j];
-        if (PS_LUT.0[c as usize] & PS_QSTR) != 0 {
-            j += 1;
-        } else if c == b'"' {
-            bail_if!(check_len && j - start > MAX_PROXY_STATUS_PARAM_LEN, H3Error::InvalidHeaderValue);
-            *i = j + 1;
-            let mut out = String::with_capacity(j - start);
-            let mut k = start;
-            while k < j {
-                if b[k] == b'\\' {
-                    k += 1;
-                }
-                out.push(b[k] as char);
-                k += 1;
-            }
-            return Ok(Cow::Owned(out));
-        } else if c == b'\\' {
-            j += 1;
-            bail_if!(j >= b.len() || !matches!(b[j], b'"' | b'\\'), H3Error::InvalidHeaderValue);
-            j += 1;
-        } else {
-            return Err(H3Error::InvalidHeaderValue);
-        }
-    }
-    Err(H3Error::InvalidHeaderValue)
-}
-#[inline(always)]
-fn ps_scan_qstr_fast(rest: &[u8]) -> usize {
-    let mut j = 0usize;
-    for &c in rest.as_chunks::<8>().0 {
-        let w = u64::from_ne_bytes(c);
-        let oob = (w.wrapping_sub(0x2020_2020_2020_2020) | w.wrapping_add(0x0101_0101_0101_0101)) & 0x8080_8080_8080_8080;
-        let q = w ^ 0x2222_2222_2222_2222;
-        let eq_q = q.wrapping_sub(0x0101_0101_0101_0101) & !q & 0x8080_8080_8080_8080;
-        let bs = w ^ 0x5c5c_5c5c_5c5c_5c5c;
-        let eq_bs = bs.wrapping_sub(0x0101_0101_0101_0101) & !bs & 0x8080_8080_8080_8080;
-        if (oob | eq_q | eq_bs) != 0 {
-            break;
-        }
-        j += 8;
-    }
-    for &c in &rest[j..] {
-        if (PS_LUT.0[c as usize] & PS_QSTR) == 0 {
-            break;
-        }
-        j += 1;
-    }
-    j
-}
-#[inline(always)]
-fn ps_parse_string<'a, const CHECK_LEN: bool>(s: &'a str, b: &[u8], i: &mut usize) -> Result<Cow<'a, str>, H3Error> {
-    let open = *i;
-    bail_if!(b.get(open) != Some(&b'"'), H3Error::InvalidHeaderValue);
-    let start = open + 1;
-    let rest = &b[start..];
-    let rel = ps_scan_qstr_fast(rest);
-    let Some(&term) = rest.get(rel) else {
-        return Err(H3Error::InvalidHeaderValue);
-    };
-    let end = start + rel;
-    if term == b'"' {
-        bail_if!(CHECK_LEN && rel > MAX_PROXY_STATUS_PARAM_LEN, H3Error::InvalidHeaderValue);
-        *i = end + 1;
-        return Ok(Cow::Borrowed(&s[start..end]));
-    }
-    ret_if!(term == b'\\', ps_parse_string_escaped(b, i, start, end, CHECK_LEN));
-    Err(H3Error::InvalidHeaderValue)
-}
-#[inline(always)]
-fn ps_parse_tok_or_str<'a, const CHECK_LEN: bool>(s: &'a str, b: &[u8], i: &mut usize) -> Result<(bool, Cow<'a, str>), H3Error> {
-    match b.get(*i) {
-        Some(b'"') => Ok((false, ps_parse_string::<CHECK_LEN>(s, b, i)?)),
-        Some(&c) if (PS_LUT.0[c as usize] & PS_TOK_START) != 0 => Ok((true, Cow::Borrowed(ps_parse_token::<CHECK_LEN>(s, b, i)?))),
-        _ => Err(H3Error::InvalidHeaderValue),
-    }
-}
-impl_fns! {
-    #[inline(always)] fn ps_parse_status_int(b: &[u8], i: &mut usize) -> Result<u16, H3Error> { let rest = b.get(*i..).ok_or(H3Error::InvalidHeaderValue)?; let Some(&[d0, d1, d2]) = rest.first_chunk::<3>() else {
-    return Err(H3Error::InvalidHeaderValue); }; bail_if!(!matches!(d0, b'1'..=b'9') || !d1.is_ascii_digit() || !d2.is_ascii_digit() || matches!(rest.get(3), Some(b'0'..=b'9' | b'.')), H3Error::InvalidHeaderValue);
-    *i += 3; Ok(((d0 - b'0') as u16) * 100 + ((d1 - b'0') as u16) * 10 + ((d2 - b'0') as u16)) }
-}
-#[cold]
-#[inline(never)]
-fn ps_parse_next_proto_b64<'a>(b: &[u8], i: &mut usize, check_len: bool) -> Result<Cow<'a, [u8]>, H3Error> {
-    *i += 1;
-    let bstart = *i;
-    while *i < b.len() && (PS_LUT.0[b[*i] as usize] & PS_B64) != 0 {
-        *i += 1;
-    }
-    let mut pad = 0usize;
-    while *i < b.len() && b[*i] == b'=' && pad < 2 {
-        *i += 1;
-        pad += 1;
-    }
-    bail_if!(b.get(*i) != Some(&b':'), H3Error::InvalidHeaderValue);
-    let raw = &b[bstart..*i];
-    *i += 1;
-    bail_if!(check_len && raw.len() > MAX_PROXY_STATUS_PARAM_LEN, H3Error::InvalidHeaderValue);
+fn ps_decode_b64<'a>(raw: &[u8]) -> Result<Cow<'a, [u8]>, H3Error> {
+    bail_if!(raw.len() > MAX_PROXY_STATUS_PARAM_LEN, H3Error::InvalidHeaderValue);
     ret_if!(raw.is_empty(), Ok(Cow::Borrowed(&[])));
     bail_if!((raw.len() & 3) != 0, H3Error::InvalidHeaderValue);
-    let max_len = (raw.len() / 4) * 3;
-    let mut decoded = alloc::vec![0u8; max_len];
+    let mut decoded = alloc::vec![0u8; (raw.len() / 4) * 3];
     let (dec_len, bad) = base64::decode_standard_ct(raw, &mut decoded).ok_or(H3Error::InvalidHeaderValue)?;
     bail_if!(bad != 0, H3Error::InvalidHeaderValue);
     decoded.truncate(dec_len);
     Ok(Cow::Owned(decoded))
 }
-#[cold]
-#[inline(never)]
-fn ps_skip_unknown_bare(b: &[u8], i: &mut usize) -> Result<(), H3Error> {
-    let start = *i;
-    let first = *b.get(start).ok_or(H3Error::InvalidHeaderValue)?;
-    let mut end = start + 1;
-    if first == b'"' || (first == b'%' && b.get(start + 1) == Some(&b'"')) {
-        if first == b'%' {
-            end += 1;
-        }
-        while end < b.len() {
-            if b[end] == b'\\' && first == b'"' {
-                end += 2;
-            } else if b[end] == b'"' {
-                end += 1;
-                break;
-            } else {
-                end += 1;
-            }
-        }
-        bail_if!(end > b.len() || b.get(end - 1) != Some(&b'"'), H3Error::InvalidHeaderValue);
-    } else if first == b':' {
-        while end < b.len() && b[end] != b':' {
-            end += 1;
-        }
-        bail_if!(end >= b.len(), H3Error::InvalidHeaderValue);
-        end += 1;
-    } else {
-        while end < b.len() && !matches!(b[end], b';' | b',' | b' ' | b'\t') {
-            end += 1;
-        }
-    }
-    sfv::parse_item(&b[start..end]).map_err(map_proxy_status_sfv_err)?;
-    *i = end;
-    Ok(())
-}
-#[cold]
-#[inline(never)]
-fn ps_skip_unknown_param(b: &[u8], i: &mut usize, k0: u8) -> Result<(), H3Error> {
-    bail_if!((PS_LUT.0[k0 as usize] & PS_KEY_START) == 0, H3Error::InvalidHeaderValue);
-    let start = *i;
-    let mut j = start + 1;
-    while j < b.len() && (PS_LUT.0[b[j] as usize] & PS_KEY) != 0 {
-        j += 1;
-    }
-    let key = &b[start..j];
-    *i = j;
-    if b.get(j) == Some(&b'=') {
-        *i = j + 1;
-        ps_skip_unknown_bare(b, i)
-    } else if matches!(key, b"error" | b"next-hop" | b"next-protocol" | b"received-status" | b"details" | b"rcode") {
-        Err(H3Error::InvalidHeaderValue)
-    } else {
-        Ok(())
-    }
-}
-fn parse_proxy_status_inner<const CHECK_LEN: bool>(s: &str) -> Result<Vec<ProxyStatusEntry<'_>>, H3Error> {
-    let b = s.as_bytes();
-    let mut i = 0usize;
-    while i < b.len() && b[i] == b' ' {
-        i += 1;
-    }
-    bail_if!(i >= b.len(), H3Error::InvalidHeaderValue);
-    let mut entries = Vec::with_capacity(if b.len() <= 64 { 1 } else { 2 });
-    loop {
-        bail_if!(entries.len() >= MAX_PROXY_STATUS_ENTRIES, H3Error::InvalidHeaderValue);
-        let (is_token, proxy_name) = ps_parse_tok_or_str::<CHECK_LEN>(s, b, &mut i)?;
-        let idx = entries.len();
-        entries.push(ProxyStatusEntry::from_id(if is_token { ProxyId::Token(proxy_name) } else { ProxyId::String(proxy_name) }));
-        let entry = &mut entries[idx];
-        let mut param_count = 0usize;
-        while i < b.len() && b[i] == b';' {
-            i += 1;
-            if i < b.len() && b[i] == b' ' {
-                i += 1;
-                while i < b.len() && b[i] == b' ' {
-                    i += 1;
-                }
-            }
-            let krest = b.get(i..).ok_or(H3Error::InvalidHeaderValue)?;
-            let k0 = *krest.first().ok_or(H3Error::InvalidHeaderValue)?;
-            param_count += 1;
-            bail_if!(param_count > MAX_PROXY_STATUS_PARAMS, H3Error::InvalidHeaderValue);
-            match (k0, krest.get(1)) {
-                (b'e', Some(b'r')) if krest.starts_with(b"error=") => {
-                    i += 6;
-                    let tok = ps_parse_token::<CHECK_LEN>(s, b, &mut i)?;
-                    entry.error = ProxyErrorType::from_token_str(tok);
-                }
-                (b'r', Some(b'c')) if krest.starts_with(b"rcode=") => {
-                    i += 6;
-                    entry.rcode = Some(ps_parse_string::<CHECK_LEN>(s, b, &mut i)?);
-                }
-                (b'r', Some(b'e')) if krest.starts_with(b"received-status=") => {
-                    i += 16;
-                    entry.received_status = Some(ps_parse_status_int(b, &mut i)?);
-                }
-                (b'd', Some(b'e')) if krest.starts_with(b"details=") => {
-                    i += 8;
-                    entry.details = Some(ps_parse_string::<CHECK_LEN>(s, b, &mut i)?);
-                }
-                (b'n', Some(b'e')) if krest.starts_with(b"next-protocol=") => {
-                    i += 14;
-                    match b.get(i) {
-                        Some(b':') => entry.next_protocol = Some(ps_parse_next_proto_b64(b, &mut i, CHECK_LEN)?),
-                        Some(&c) if (PS_LUT.0[c as usize] & PS_TOK_START) != 0 => {
-                            let tok = ps_parse_token::<CHECK_LEN>(s, b, &mut i)?;
-                            entry.next_protocol = Some(Cow::Borrowed(tok.as_bytes()));
-                        }
-                        _ => return Err(H3Error::InvalidHeaderValue),
-                    }
-                }
-                (b'n', Some(b'e')) if krest.starts_with(b"next-hop=") => {
-                    i += 9;
-                    entry.next_hop = Some(ps_parse_tok_or_str::<CHECK_LEN>(s, b, &mut i)?.1);
-                }
-                _ => ps_skip_unknown_param(b, &mut i, k0)?,
-            }
-        }
-        while i < b.len() && matches!(b[i], b' ' | b'\t') {
-            i += 1;
-        }
-        if i >= b.len() {
-            break;
-        }
-        bail_if!(b[i] != b',', H3Error::InvalidHeaderValue);
-        i += 1;
-        if i < b.len() && b[i] == b' ' {
-            i += 1;
-        }
-        while i < b.len() && matches!(b[i], b' ' | b'\t') {
-            i += 1;
-        }
-        bail_if!(i >= b.len(), H3Error::InvalidHeaderValue);
-    }
-    Ok(entries)
-}
-impl_fns! {
-    #[cold] #[inline(never)] fn parse_proxy_status_long(s: &str) -> Result<Vec<ProxyStatusEntry<'_>>, H3Error> { parse_proxy_status_inner::<true>(s) }
-}
-/// Parses an RFC 9209 `Proxy-Status` Structured Field List in a single pass.
+
+/// Parses an RFC 9209 `Proxy-Status` Structured Field List in a single pass using `marbhttp_header_secure::sfv`.
 ///
 /// Extracts each proxy hop (Token or String) and known parameters (`error`, `next-hop`, `next-protocol`,
 /// `received-status`, `details`, `rcode`), tolerating unknown extension parameters and unknown `error` tokens while
 /// enforcing DoS bounds ([`MAX_PROXY_STATUS_HEADER_LEN`], [`MAX_PROXY_STATUS_ENTRIES`], [`MAX_PROXY_STATUS_PARAMS`],
 /// [`MAX_PROXY_STATUS_PARAM_LEN`]) and rejecting empty lists, inner lists, invalid parameter types, or malformed RFC 9651 syntax with [`H3Error::InvalidHeaderValue`].
 pub fn parse_proxy_status(header_value: &[u8]) -> Result<Vec<ProxyStatusEntry<'_>>, H3Error> {
-    bail_if!(header_value.len() > MAX_PROXY_STATUS_HEADER_LEN, H3Error::InvalidHeaderValue);
-    let s = core::str::from_utf8(header_value).map_err(|_| H3Error::InvalidHeaderValue)?;
-    if header_value.len() <= MAX_PROXY_STATUS_PARAM_LEN {
-        parse_proxy_status_inner::<false>(s)
-    } else {
-        parse_proxy_status_long(s)
+    bail_if!(header_value.is_empty() || header_value.len() > MAX_PROXY_STATUS_HEADER_LEN, H3Error::InvalidHeaderValue);
+    let mut entries = Vec::with_capacity(if header_value.len() <= 64 { 1 } else { 2 });
+    for member in sfv::parse_list(header_value) {
+        let sfv::ListMember::Item(item) = member.map_err(|_| H3Error::InvalidHeaderValue)? else {
+            return Err(H3Error::InvalidHeaderValue);
+        };
+        bail_if!(entries.len() >= MAX_PROXY_STATUS_ENTRIES, H3Error::InvalidHeaderValue);
+        let id = match item.bare {
+            sfv::BareItem::Token(raw) => ProxyId::Token(Cow::Borrowed(ps_decode_tok(raw)?)),
+            sfv::BareItem::String(raw) => ProxyId::String(ps_decode_str(raw)?),
+            _ => return Err(H3Error::InvalidHeaderValue),
+        };
+        let mut entry = ProxyStatusEntry::from_id(id);
+        let mut param_count = 0usize;
+        for (key, val) in item.params.iter() {
+            param_count += 1;
+            bail_if!(param_count > MAX_PROXY_STATUS_PARAMS, H3Error::InvalidHeaderValue);
+            match key {
+                b"error" => match val {
+                    sfv::BareItem::Token(raw) => entry.error = ProxyErrorType::from_token_str(ps_decode_tok(raw)?),
+                    _ => return Err(H3Error::InvalidHeaderValue),
+                },
+                b"rcode" => match val {
+                    sfv::BareItem::String(raw) => entry.rcode = Some(ps_decode_str(raw)?),
+                    _ => return Err(H3Error::InvalidHeaderValue),
+                },
+                b"details" => match val {
+                    sfv::BareItem::String(raw) => entry.details = Some(ps_decode_str(raw)?),
+                    _ => return Err(H3Error::InvalidHeaderValue),
+                },
+                b"received-status" => match val {
+                    sfv::BareItem::Integer(v) if (100..=999).contains(&v) => entry.received_status = Some(v as u16),
+                    _ => return Err(H3Error::InvalidHeaderValue),
+                },
+                b"next-hop" => match val {
+                    sfv::BareItem::Token(raw) => entry.next_hop = Some(Cow::Borrowed(ps_decode_tok(raw)?)),
+                    sfv::BareItem::String(raw) => entry.next_hop = Some(ps_decode_str(raw)?),
+                    _ => return Err(H3Error::InvalidHeaderValue),
+                },
+                b"next-protocol" => match val {
+                    sfv::BareItem::Token(raw) => entry.next_protocol = Some(Cow::Borrowed(ps_decode_tok(raw)?.as_bytes())),
+                    sfv::BareItem::ByteSequence(raw) => entry.next_protocol = Some(ps_decode_b64(raw)?),
+                    _ => return Err(H3Error::InvalidHeaderValue),
+                },
+                _ => {}
+            }
+        }
+        entries.push(entry);
     }
+    bail_if!(entries.is_empty(), H3Error::InvalidHeaderValue);
+    Ok(entries)
 }
 /// Builds RFC 9209 MASQUE error response headers pairing the recommended HTTP `:status` for `error` with a pre-encoded `proxy-status` header value.
 #[inline]
@@ -1456,10 +1479,16 @@ pub fn encode_masque_error_response<S: ByteSink + ?Sized>(entry: &ProxyStatusEnt
     let written = encode_proxy_status_entry(entry, out)?;
     Ok((entry.recommended_status_bytes(), written))
 }
-impl_fns! {
-    fn collect_bounded<T>(iter: impl Iterator<Item = T>, max: usize) -> Result<Vec<T>, H3Error> { let mut out = Vec::new(); for item in iter { bail_if!(out.len() >= max, H3Error::CapsuleError); out.push(item); }
-    Ok(out) }
+
+fn collect_bounded<T>(iter: impl Iterator<Item = T>, max: usize) -> Result<Vec<T>, H3Error> {
+    let mut out = Vec::new();
+    for item in iter {
+        bail_if!(out.len() >= max, H3Error::CapsuleError);
+        out.push(item);
+    }
+    Ok(out)
 }
+
 /// Stateful RFC 9484 `connect-ip` session driver tracking assigned IP addresses, advertised routes, and pending address requests.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConnectIpSession {
@@ -1469,28 +1498,72 @@ pub struct ConnectIpSession {
     pending_requests: Vec<RequestedAddress>,
     max_entries: usize,
 }
-compact_items! {
-    impl Default for ConnectIpSession { fn default() -> Self { Self::new() } }
+
+impl Default for ConnectIpSession {
+    fn default() -> Self {
+        Self::new()
+    }
 }
+
 impl ConnectIpSession {
-    impl_fns! {
-        #[doc = "Creates an empty RFC 9484 `connect-ip` session bounded by [`MAX_MASQUE_IP_ENTRIES`]."] #[inline] pub const fn new() -> Self { Self::with_max_entries(MAX_MASQUE_IP_ENTRIES) }
-        #[doc = "Creates an empty RFC 9484 `connect-ip` session with a custom per-list entry cap (clamped to `1..=MAX_MASQUE_IP_ENTRIES`)."] #[inline] pub const fn with_max_entries(max_entries: usize) -> Self {
-        let cap = if max_entries == 0 { 1 } else if max_entries > MAX_MASQUE_IP_ENTRIES { MAX_MASQUE_IP_ENTRIES } else { max_entries };
-        Self { assigned_addresses: Vec::new(), peer_routes: Vec::new(), local_routes: Vec::new(), pending_requests: Vec::new(), max_entries: cap } }
+    #[doc = "Creates an empty RFC 9484 `connect-ip` session bounded by [`MAX_MASQUE_IP_ENTRIES`]."]
+    #[inline]
+    pub const fn new() -> Self {
+        Self::with_max_entries(MAX_MASQUE_IP_ENTRIES)
     }
-    impl_fns! {
-        #[doc = "Returns the currently assigned IP prefixes for this tunnel."] #[inline] pub fn assigned_addresses(&self) -> &[AssignedAddress] { &self.assigned_addresses }
-        #[doc = "Returns the peer's advertised [`IpAddressRange`] routes."] #[inline] pub fn peer_routes(&self) -> &[IpAddressRange] { &self.peer_routes }
-        #[doc = "Returns the locally advertised [`IpAddressRange`] routes."] #[inline] pub fn local_routes(&self) -> &[IpAddressRange] { &self.local_routes }
-        #[doc = "Returns any currently pending [`RequestedAddress`] entries."] #[inline] pub fn pending_requests(&self) -> &[RequestedAddress] { &self.pending_requests }
-        #[doc = "Sets locally advertised routes, enforcing the session entry cap and IP range invariants."] pub fn set_local_routes(&mut self, routes: &[IpAddressRange]) -> Result<(), H3Error> {
-        bail_if!(routes.len() > self.max_entries, H3Error::CapsuleError); for r in routes { let ((s, sb), (e, eb)) = (ip_to_u128_bits(r.start), ip_to_u128_bits(r.end));
-        bail_if!(sb != eb || s > e, H3Error::CapsuleError); } self.local_routes.clear(); self.local_routes.extend_from_slice(routes); Ok(()) }
-        #[doc = "Adds a single validated [`AssignedAddress`] to the session, enforcing the entry cap."] pub fn assign_address(&mut self, entry: AssignedAddress) -> Result<(), H3Error> {
-        let (_, bits) = ip_to_u128_bits(entry.addr); bail_if!(entry.prefix_len == 0 || entry.prefix_len > bits || self.assigned_addresses.len() >= self.max_entries, H3Error::CapsuleError);
-        self.pending_requests.retain(|r| r.request_id != entry.request_id); self.assigned_addresses.push(entry); Ok(()) }
+    #[doc = "Creates an empty RFC 9484 `connect-ip` session with a custom per-list entry cap (clamped to `1..=MAX_MASQUE_IP_ENTRIES`)."]
+    #[inline]
+    pub const fn with_max_entries(max_entries: usize) -> Self {
+        let cap = if max_entries == 0 {
+            1
+        } else if max_entries > MAX_MASQUE_IP_ENTRIES {
+            MAX_MASQUE_IP_ENTRIES
+        } else {
+            max_entries
+        };
+        Self { assigned_addresses: Vec::new(), peer_routes: Vec::new(), local_routes: Vec::new(), pending_requests: Vec::new(), max_entries: cap }
     }
+
+    #[doc = "Returns the currently assigned IP prefixes for this tunnel."]
+    #[inline]
+    pub fn assigned_addresses(&self) -> &[AssignedAddress] {
+        &self.assigned_addresses
+    }
+    #[doc = "Returns the peer's advertised [`IpAddressRange`] routes."]
+    #[inline]
+    pub fn peer_routes(&self) -> &[IpAddressRange] {
+        &self.peer_routes
+    }
+    #[doc = "Returns the locally advertised [`IpAddressRange`] routes."]
+    #[inline]
+    pub fn local_routes(&self) -> &[IpAddressRange] {
+        &self.local_routes
+    }
+    #[doc = "Returns any currently pending [`RequestedAddress`] entries."]
+    #[inline]
+    pub fn pending_requests(&self) -> &[RequestedAddress] {
+        &self.pending_requests
+    }
+    #[doc = "Sets locally advertised routes, enforcing the session entry cap and IP range invariants."]
+    pub fn set_local_routes(&mut self, routes: &[IpAddressRange]) -> Result<(), H3Error> {
+        bail_if!(routes.len() > self.max_entries, H3Error::CapsuleError);
+        for r in routes {
+            let ((s, sb), (e, eb)) = (ip_to_u128_bits(r.start), ip_to_u128_bits(r.end));
+            bail_if!(sb != eb || s > e, H3Error::CapsuleError);
+        }
+        self.local_routes.clear();
+        self.local_routes.extend_from_slice(routes);
+        Ok(())
+    }
+    #[doc = "Adds a single validated [`AssignedAddress`] to the session, enforcing RFC 9484 §4.7.1 prefix/host-bit invariants and the entry cap."]
+    pub fn assign_address(&mut self, entry: AssignedAddress) -> Result<(), H3Error> {
+        validate_ip_prefix(entry.addr, entry.prefix_len, false)?;
+        bail_if!(self.assigned_addresses.len() >= self.max_entries, H3Error::CapsuleError);
+        self.pending_requests.retain(|r| r.request_id != entry.request_id);
+        self.assigned_addresses.push(entry);
+        Ok(())
+    }
+
     /// Applies a decoded RFC 9484 [`IpCapsule`] (`ADDRESS_ASSIGN`, `ADDRESS_REQUEST`, or `ROUTE_ADVERTISEMENT`) to session state.
     pub fn apply_capsule(&mut self, capsule: &IpCapsule<'_>) -> Result<(), H3Error> {
         match capsule {
@@ -1504,28 +1577,42 @@ impl ConnectIpSession {
         }
         Ok(())
     }
-    impl_fns! {
-        #[doc = "Decodes and applies a raw RFC 9484 capsule payload (`capsule_type`, `value`)."]
-        #[inline] pub fn apply_raw_capsule(&mut self, capsule_type: u64, value: &[u8]) -> Result<(), H3Error> { self.apply_capsule(&decode_ip_capsule_raw(capsule_type, value)?) }
+
+    #[doc = "Decodes and applies a raw RFC 9484 capsule payload (`capsule_type`, `value`)."]
+    #[inline]
+    pub fn apply_raw_capsule(&mut self, capsule_type: u64, value: &[u8]) -> Result<(), H3Error> {
+        self.apply_capsule(&decode_ip_capsule_raw(capsule_type, value)?)
     }
-    impl_fns! {
-        #[doc = "Returns `true` if `ip` falls within any currently assigned IP prefix."] #[inline] pub fn is_assigned(&self, ip: IpAddr) -> bool { self.assigned_addresses.iter().any(|a| a.contains(ip)) }
-        #[doc = "Returns `true` if `(dst, ip_protocol)` is permitted by the peer's advertised routes."]
-        #[inline] pub fn is_route_permitted(&self, dst: IpAddr, ip_protocol: u8) -> bool { self.peer_routes.iter().any(|r| r.matches(dst, ip_protocol)) }
+
+    #[doc = "Returns `true` if `ip` falls within any currently assigned IP prefix."]
+    #[inline]
+    pub fn is_assigned(&self, ip: IpAddr) -> bool {
+        self.assigned_addresses.iter().any(|a| a.contains(ip))
     }
-    /// Validates an outbound IP packet against RFC 9484 header rules, assigned source addresses, and peer routes.
+    #[doc = "Returns `true` if `(dst, ip_protocol)` is permitted by the peer's advertised routes."]
+    #[inline]
+    pub fn is_route_permitted(&self, dst: IpAddr, ip_protocol: u8) -> bool {
+        self.peer_routes.iter().any(|r| r.matches(dst, ip_protocol))
+    }
+
+    /// Validates an outbound IP packet against RFC 9484 header rules, assigned source addresses, and peer routes (failing closed when either list is empty).
     pub fn validate_outbound_packet(&self, packet: &[u8]) -> Result<IpPacketInfo, IpPacketError> {
         let info = validate_ip_packet(packet)?;
-        bail_if!(!self.assigned_addresses.is_empty() && !self.is_assigned(info.src), IpPacketError::AddressNotAssigned);
-        bail_if!(!self.peer_routes.is_empty() && !self.is_route_permitted(info.dst, info.ip_protocol), IpPacketError::RouteNotPermitted);
+        bail_if!(!self.is_assigned(info.src), IpPacketError::AddressNotAssigned);
+        bail_if!(!self.is_route_permitted(info.dst, info.ip_protocol), IpPacketError::RouteNotPermitted);
         Ok(info)
     }
-    impl_fns! {
-        #[doc = "Validates an inbound IP packet against RFC 9484 header rules and assigned destination addresses."] pub fn validate_inbound_packet(&self, packet: &[u8]) -> Result<IpPacketInfo, IpPacketError> {
-        let info = validate_ip_packet(packet)?; bail_if!(!self.assigned_addresses.is_empty() && !self.is_assigned(info.dst), IpPacketError::AddressNotAssigned); Ok(info) }
+
+    #[doc = "Validates an inbound IP packet against RFC 9484 header rules and assigned destination addresses (failing closed when no address is assigned)."]
+    pub fn validate_inbound_packet(&self, packet: &[u8]) -> Result<IpPacketInfo, IpPacketError> {
+        let info = validate_ip_packet(packet)?;
+        bail_if!(!self.is_assigned(info.dst), IpPacketError::AddressNotAssigned);
+        Ok(info)
     }
-    impl_fns! {
-        #[doc = "Validates a tunneled ICMPv4/ICMPv6 error packet against this session's assigned addresses and peer routes."]
-        #[inline] pub fn validate_icmp_error(&self, packet: &[u8]) -> Result<IcmpErrorInfo, IpPacketError> { validate_tunneled_icmp_error(packet, &self.assigned_addresses, &self.peer_routes) }
+
+    #[doc = "Validates a tunneled ICMPv4/ICMPv6 error packet against this session's assigned addresses and peer routes."]
+    #[inline]
+    pub fn validate_icmp_error(&self, packet: &[u8]) -> Result<IcmpErrorInfo, IpPacketError> {
+        validate_tunneled_icmp_error(packet, &self.assigned_addresses, &self.peer_routes)
     }
 }

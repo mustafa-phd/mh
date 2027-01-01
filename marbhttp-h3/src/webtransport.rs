@@ -20,10 +20,15 @@ use marbhttp_header_secure::{
     webtransport::{self as wt, WtProtocolError},
     ByteSink,
 };
-impl_fns! {
-    const fn map_wt_err(err: WtProtocolError) -> H3Error { match err { WtProtocolError::BufferTooSmall => H3Error::BufferTooSmall, WtProtocolError::OriginRejected => H3Error::RequestRejected,
-    _ => H3Error::InvalidHeaderValue, } }
+
+const fn map_wt_err(err: WtProtocolError) -> H3Error {
+    match err {
+        WtProtocolError::BufferTooSmall => H3Error::BufferTooSmall,
+        WtProtocolError::OriginRejected => H3Error::RequestRejected,
+        _ => H3Error::InvalidHeaderValue,
+    }
 }
+
 #[doc = "Transactionally encodes a non-empty list of WebTransport subprotocols as an RFC 9651 Structured Field List of Strings for the `WT-Available-Protocols` header."]
 #[inline]
 pub fn encode_wt_available_protocols<S: ByteSink + ?Sized>(protocols: &[&[u8]], out: &mut S) -> Result<usize, H3Error> {

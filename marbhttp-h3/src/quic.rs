@@ -58,56 +58,127 @@ pub enum ZeroRttPolicy {
     /// Reject all `0-RTT` early-data requests.
     Disabled,
 }
-compact_items! {
-    /// Parsed QUIC Long Header or Short Header packet header (RFC 9000 §17).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum QuicPacketHeader<'a> {
-        #[doc = "Long Header `Initial` packet (RFC 9000 §17.2.2)."] Initial {
-            #[doc = "Negotiated QUIC version."] version: u32,  #[doc = "Destination CID (`0..=20`B)."] dcid: &'a [u8],  #[doc = "Source CID (`0..=20`B)."] scid: &'a [u8],
-            #[doc = "Address validation token."] token: &'a [u8],  #[doc = "Payload length."] payload_len: u64,  #[doc = "Packet number length (`1..=4`)."] pn_len: u8
-        },
-        #[doc = "Long Header `0-RTT` early-data packet (RFC 9000 §17.2.3)."] ZeroRtt {
-            #[doc = "Negotiated QUIC version."] version: u32,  #[doc = "Destination CID (`0..=20`B)."] dcid: &'a [u8],  #[doc = "Source CID (`0..=20`B)."] scid: &'a [u8],
-            #[doc = "Payload length."] payload_len: u64,  #[doc = "Packet number length (`1..=4`)."] pn_len: u8
-        },
-        #[doc = "Long Header `Handshake` packet (RFC 9000 §17.2.4)."] Handshake {
-            #[doc = "Negotiated QUIC version."] version: u32,  #[doc = "Destination CID (`0..=20`B)."] dcid: &'a [u8],  #[doc = "Source CID (`0..=20`B)."] scid: &'a [u8],
-            #[doc = "Payload length."] payload_len: u64,  #[doc = "Packet number length (`1..=4`)."] pn_len: u8
-        },
-        #[doc = "Long Header `Retry` packet (RFC 9000 §17.2.5)."] Retry {
-            #[doc = "Negotiated QUIC version."] version: u32,  #[doc = "Destination CID (`0..=20`B)."] dcid: &'a [u8],  #[doc = "Source CID (`0..=20`B)."] scid: &'a [u8],
-            #[doc = "Opaque Retry Token."] retry_token: &'a [u8],  #[doc = "16-byte Retry Integrity Tag."] integrity_tag: [u8; RETRY_INTEGRITY_TAG_LEN]
-        },
-        #[doc = "Long Header `VersionNegotiation` packet (`version == 0`, RFC 9000 §17.2.1)."] VersionNegotiation {
-            #[doc = "Destination CID."] dcid: &'a [u8],  #[doc = "Source CID."] scid: &'a [u8],  #[doc = "Raw big-endian 4-byte supported version list."] versions: &'a [u8]
-        },
-        #[doc = "Short Header `1-RTT` protected packet (RFC 9000 §17.3.1)."] ShortOneRtt {
-            #[doc = "Latency spin bit (`0x20`)."] spin_bit: bool,  #[doc = "Key phase bit (`0x04`)."] key_phase: bool,  #[doc = "Packet number length (`1..=4`)."] pn_len: u8,
-            #[doc = "Destination CID."] dcid: &'a [u8]
-        },
-    }
+
+/// Parsed QUIC Long Header or Short Header packet header (RFC 9000 §17).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum QuicPacketHeader<'a> {
+    #[doc = "Long Header `Initial` packet (RFC 9000 §17.2.2)."]
+    Initial {
+        #[doc = "Negotiated QUIC version."]
+        version: u32,
+        #[doc = "Destination CID (`0..=20`B)."]
+        dcid: &'a [u8],
+        #[doc = "Source CID (`0..=20`B)."]
+        scid: &'a [u8],
+        #[doc = "Address validation token."]
+        token: &'a [u8],
+        #[doc = "Payload length."]
+        payload_len: u64,
+        #[doc = "Packet number length (`1..=4`)."]
+        pn_len: u8,
+    },
+    #[doc = "Long Header `0-RTT` early-data packet (RFC 9000 §17.2.3)."]
+    ZeroRtt {
+        #[doc = "Negotiated QUIC version."]
+        version: u32,
+        #[doc = "Destination CID (`0..=20`B)."]
+        dcid: &'a [u8],
+        #[doc = "Source CID (`0..=20`B)."]
+        scid: &'a [u8],
+        #[doc = "Payload length."]
+        payload_len: u64,
+        #[doc = "Packet number length (`1..=4`)."]
+        pn_len: u8,
+    },
+    #[doc = "Long Header `Handshake` packet (RFC 9000 §17.2.4)."]
+    Handshake {
+        #[doc = "Negotiated QUIC version."]
+        version: u32,
+        #[doc = "Destination CID (`0..=20`B)."]
+        dcid: &'a [u8],
+        #[doc = "Source CID (`0..=20`B)."]
+        scid: &'a [u8],
+        #[doc = "Payload length."]
+        payload_len: u64,
+        #[doc = "Packet number length (`1..=4`)."]
+        pn_len: u8,
+    },
+    #[doc = "Long Header `Retry` packet (RFC 9000 §17.2.5)."]
+    Retry {
+        #[doc = "Negotiated QUIC version."]
+        version: u32,
+        #[doc = "Destination CID (`0..=20`B)."]
+        dcid: &'a [u8],
+        #[doc = "Source CID (`0..=20`B)."]
+        scid: &'a [u8],
+        #[doc = "Opaque Retry Token."]
+        retry_token: &'a [u8],
+        #[doc = "16-byte Retry Integrity Tag."]
+        integrity_tag: [u8; RETRY_INTEGRITY_TAG_LEN],
+    },
+    #[doc = "Long Header `VersionNegotiation` packet (`version == 0`, RFC 9000 §17.2.1)."]
+    VersionNegotiation {
+        #[doc = "Destination CID."]
+        dcid: &'a [u8],
+        #[doc = "Source CID."]
+        scid: &'a [u8],
+        #[doc = "Raw big-endian 4-byte supported version list."]
+        versions: &'a [u8],
+    },
+    #[doc = "Short Header `1-RTT` protected packet (RFC 9000 §17.3.1)."]
+    ShortOneRtt {
+        #[doc = "Latency spin bit (`0x20`)."]
+        spin_bit: bool,
+        #[doc = "Key phase bit (`0x04`)."]
+        key_phase: bool,
+        #[doc = "Packet number length (`1..=4`)."]
+        pn_len: u8,
+        #[doc = "Destination CID."]
+        dcid: &'a [u8],
+    },
 }
-compact_items! {
-    /// RFC 9000 §19.19 `CONNECTION_CLOSE` frame (`0x1c` transport or `0x1d` application).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum ConnectionCloseFrame<'a> {
-        #[doc = "Transport-layer `CONNECTION_CLOSE` (`0x1c`)."] Transport {
-            #[doc = "QUIC transport error code."] error_code: u64,  #[doc = "Triggering QUIC frame type (`0` if unknown)."] frame_type: u64,  #[doc = "UTF-8 diagnostic reason phrase."] reason: &'a [u8]
-        },
-        #[doc = "Application-layer `CONNECTION_CLOSE` (`0x1d`, carrying an HTTP/3 error code)."] Application {
-            #[doc = "Application error code (see [`crate::error::H3ErrorCode`])."] error_code: u64,  #[doc = "UTF-8 diagnostic reason phrase."] reason: &'a [u8]
-        },
-    }
+
+/// RFC 9000 §19.19 `CONNECTION_CLOSE` frame (`0x1c` transport or `0x1d` application).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ConnectionCloseFrame<'a> {
+    #[doc = "Transport-layer `CONNECTION_CLOSE` (`0x1c`)."]
+    Transport {
+        #[doc = "QUIC transport error code."]
+        error_code: u64,
+        #[doc = "Triggering QUIC frame type (`0` if unknown)."]
+        frame_type: u64,
+        #[doc = "UTF-8 diagnostic reason phrase."]
+        reason: &'a [u8],
+    },
+    #[doc = "Application-layer `CONNECTION_CLOSE` (`0x1d`, carrying an HTTP/3 error code)."]
+    Application {
+        #[doc = "Application error code (see [`crate::error::H3ErrorCode`])."]
+        error_code: u64,
+        #[doc = "UTF-8 diagnostic reason phrase."]
+        reason: &'a [u8],
+    },
 }
+
 impl<'a> QuicPacketHeader<'a> {
-    impl_fns! {
-        #[doc = "Returns the [`EncryptionLevel`] associated with this packet header, or `None` for `Retry` / `VersionNegotiation`."] #[inline] pub const fn encryption_level(&self) -> Option<EncryptionLevel> {
-        match self { Self::Initial { .. } => Some(EncryptionLevel::Initial), Self::ZeroRtt { .. } => Some(EncryptionLevel::ZeroRtt), Self::Handshake { .. } => Some(EncryptionLevel::Handshake),
-        Self::ShortOneRtt { .. } => Some(EncryptionLevel::OneRtt), Self::Retry { .. } | Self::VersionNegotiation { .. } => None, } }
+    #[doc = "Returns the [`EncryptionLevel`] associated with this packet header, or `None` for `Retry` / `VersionNegotiation`."]
+    #[inline]
+    pub const fn encryption_level(&self) -> Option<EncryptionLevel> {
+        match self {
+            Self::Initial { .. } => Some(EncryptionLevel::Initial),
+            Self::ZeroRtt { .. } => Some(EncryptionLevel::ZeroRtt),
+            Self::Handshake { .. } => Some(EncryptionLevel::Handshake),
+            Self::ShortOneRtt { .. } => Some(EncryptionLevel::OneRtt),
+            Self::Retry { .. } | Self::VersionNegotiation { .. } => None,
+        }
     }
-    impl_fns! {
-        #[doc = "Returns an iterator over supported `u32` versions for a `VersionNegotiation` header."]
-        #[inline] pub fn version_list(&self) -> Option<VersionListIter<'a>> { match self { Self::VersionNegotiation { versions, .. } => Some(VersionListIter { data: versions }), _ => None, } }
+
+    #[doc = "Returns an iterator over supported `u32` versions for a `VersionNegotiation` header."]
+    #[inline]
+    pub fn version_list(&self) -> Option<VersionListIter<'a>> {
+        match self {
+            Self::VersionNegotiation { versions, .. } => Some(VersionListIter { data: versions }),
+            _ => None,
+        }
     }
 }
 #[doc = "Zero-allocation iterator over `u32` versions in a [`QuicPacketHeader::VersionNegotiation`] packet."]
@@ -117,15 +188,27 @@ pub struct VersionListIter<'a> {
 }
 impl Iterator for VersionListIter<'_> {
     type Item = u32;
-    impl_fns! {
-        fn next(&mut self) -> Option<Self::Item> { let (&c, r) = self.data.split_first_chunk::<4>()?; self.data = r; Some(u32::from_be_bytes(c)) }
-        fn size_hint(&self) -> (usize, Option<usize>) { (self.data.len() / 4, Some(self.data.len() / 4)) }
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (&c, r) = self.data.split_first_chunk::<4>()?;
+        self.data = r;
+        Some(u32::from_be_bytes(c))
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.data.len() / 4, Some(self.data.len() / 4))
     }
 }
 impl ExactSizeIterator for VersionListIter<'_> {}
-impl_fns! {
-    #[inline(always)] const fn long_pkt_type(v: u32, raw: u8, enc: bool) -> u8 { if v == QUIC_VERSION_2 { (if enc { raw + 1 } else { raw.wrapping_sub(1) }) & 3 } else { raw } }
+
+#[inline(always)]
+const fn long_pkt_type(v: u32, raw: u8, enc: bool) -> u8 {
+    if v == QUIC_VERSION_2 {
+        (if enc { raw + 1 } else { raw.wrapping_sub(1) }) & 3
+    } else {
+        raw
+    }
 }
+
 #[cold]
 #[inline(never)]
 fn parse_quic_long_slow(buf: &[u8]) -> Result<(QuicPacketHeader<'_>, usize), H3Error> {
@@ -175,10 +258,17 @@ fn parse_quic_long_slow(buf: &[u8]) -> Result<(QuicPacketHeader<'_>, usize), H3E
         pos + n2,
     ))
 }
-impl_fns! {
-    #[cold] #[inline(never)] fn short_header_err(first: u8, expected_short_dcid_len: usize) -> H3Error { if (first & 0x58) != 0x40 || expected_short_dcid_len > MAX_CID_LEN { H3Error::InvalidQuicPacket } else {
-    H3Error::Incomplete } }
+
+#[cold]
+#[inline(never)]
+fn short_header_err(first: u8, expected_short_dcid_len: usize) -> H3Error {
+    if (first & 0x58) != 0x40 || expected_short_dcid_len > MAX_CID_LEN {
+        H3Error::InvalidQuicPacket
+    } else {
+        H3Error::Incomplete
+    }
 }
+
 #[doc = "Parses a QUIC Long Header or Short Header packet header from `buf`, returning `(QuicPacketHeader, bytes_consumed)`."]
 #[inline(always)]
 pub fn parse_quic_packet_header(buf: &[u8], expected_short_dcid_len: usize) -> Result<(QuicPacketHeader<'_>, usize), H3Error> {
@@ -203,12 +293,24 @@ pub fn parse_quic_packet_header(buf: &[u8], expected_short_dcid_len: usize) -> R
     bail_if!((first & 0x80) == 0, short_header_err(first, expected_short_dcid_len));
     parse_quic_long_slow(buf)
 }
-impl_fns! {
-    #[inline(always)] fn write_long_prefix(first: u8, version: u32, dcid: &[u8], scid: &[u8], hdr: &mut [u8; 64]) -> usize { hdr[0] = first; hdr[1..5].copy_from_slice(&version.to_be_bytes());
-    hdr[5] = dcid.len() as u8; let pos = 6 + dcid.len(); hdr[6..pos].copy_from_slice(dcid); hdr[pos] = scid.len() as u8; hdr[pos + 1..pos + 1 + scid.len()].copy_from_slice(scid); pos + 1 + scid.len() }
-    #[inline(always)] fn check_long_hdr(version: u32, dcid: &[u8], scid: &[u8], pn_len: u8) -> Result<(), H3Error> {
-    bail_if!(version == 0 || dcid.len() > MAX_CID_LEN || scid.len() > MAX_CID_LEN || !(1..=4).contains(&pn_len), H3Error::InvalidQuicPacket); Ok(()) }
+
+#[inline(always)]
+fn write_long_prefix(first: u8, version: u32, dcid: &[u8], scid: &[u8], hdr: &mut [u8; 64]) -> usize {
+    hdr[0] = first;
+    hdr[1..5].copy_from_slice(&version.to_be_bytes());
+    hdr[5] = dcid.len() as u8;
+    let pos = 6 + dcid.len();
+    hdr[6..pos].copy_from_slice(dcid);
+    hdr[pos] = scid.len() as u8;
+    hdr[pos + 1..pos + 1 + scid.len()].copy_from_slice(scid);
+    pos + 1 + scid.len()
 }
+#[inline(always)]
+fn check_long_hdr(version: u32, dcid: &[u8], scid: &[u8], pn_len: u8) -> Result<(), H3Error> {
+    bail_if!(version == 0 || dcid.len() > MAX_CID_LEN || scid.len() > MAX_CID_LEN || !(1..=4).contains(&pn_len), H3Error::InvalidQuicPacket);
+    Ok(())
+}
+
 #[cold]
 #[inline(never)]
 fn encode_quic_packet_header_slow(header: &QuicPacketHeader<'_>, out: &mut dyn ByteSink) -> Result<usize, H3Error> {
@@ -281,11 +383,18 @@ fn encode_quic_packet_header_slow(header: &QuicPacketHeader<'_>, out: &mut dyn B
         }
     }
 }
-impl_fns! {
-    #[inline(always)] fn short_header_first_byte(spin_bit: bool, key_phase: bool, pn_len: u8) -> u8 { 0x40 | (u8::from(spin_bit) << 5) | (u8::from(key_phase) << 2) | (pn_len - 1) }
-    #[cold] #[inline(never)] fn encode_quic_packet_header_into_slice_slow(header: &QuicPacketHeader<'_>, dst: &mut [u8]) -> Result<usize, H3Error> { let mut sink = crate::SliceSink::new(dst);
-    encode_quic_packet_header_slow(header, &mut sink) }
+
+#[inline(always)]
+fn short_header_first_byte(spin_bit: bool, key_phase: bool, pn_len: u8) -> u8 {
+    0x40 | (u8::from(spin_bit) << 5) | (u8::from(key_phase) << 2) | (pn_len - 1)
 }
+#[cold]
+#[inline(never)]
+fn encode_quic_packet_header_into_slice_slow(header: &QuicPacketHeader<'_>, dst: &mut [u8]) -> Result<usize, H3Error> {
+    let mut sink = crate::SliceSink::new(dst);
+    encode_quic_packet_header_slow(header, &mut sink)
+}
+
 #[inline(always)]
 fn try_encode_quic_header_fast(header: &QuicPacketHeader<'_>, emit: impl FnOnce(&[u8]) -> Result<usize, H3Error>) -> Option<Result<usize, H3Error>> {
     if let QuicPacketHeader::ShortOneRtt { spin_bit, key_phase, pn_len, dcid } = *header
@@ -305,13 +414,30 @@ fn try_encode_quic_header_fast(header: &QuicPacketHeader<'_>, emit: impl FnOnce(
     }
     None
 }
-impl_fns! {
-    #[doc = "Encodes a [`QuicPacketHeader`] directly into `dst`, returning the number of bytes written or [`H3Error::BufferTooSmall`]."] #[inline(always)]
-    pub fn encode_quic_packet_header_into_slice(header: &QuicPacketHeader<'_>, dst: &mut [u8]) -> Result<usize, H3Error> { if let Some(res) = try_encode_quic_header_fast(header, |bytes| {
-    let out = dst.get_mut(..bytes.len()).ok_or(H3Error::BufferTooSmall)?; out.copy_from_slice(bytes); Ok(bytes.len()) }) { return res; } encode_quic_packet_header_into_slice_slow(header, dst) }
-    #[inline(always)] fn encode_quic_packet_header_dyn(header: &QuicPacketHeader<'_>, out: &mut dyn ByteSink) -> Result<usize, H3Error> { if let Some(res) = try_encode_quic_header_fast(header, |bytes| {
-    out.try_extend_from_slice(bytes)?; Ok(bytes.len()) }) { return res; } encode_quic_packet_header_slow(header, out) }
+
+#[doc = "Encodes a [`QuicPacketHeader`] directly into `dst`, returning the number of bytes written or [`H3Error::BufferTooSmall`]."]
+#[inline(always)]
+pub fn encode_quic_packet_header_into_slice(header: &QuicPacketHeader<'_>, dst: &mut [u8]) -> Result<usize, H3Error> {
+    if let Some(res) = try_encode_quic_header_fast(header, |bytes| {
+        let out = dst.get_mut(..bytes.len()).ok_or(H3Error::BufferTooSmall)?;
+        out.copy_from_slice(bytes);
+        Ok(bytes.len())
+    }) {
+        return res;
+    }
+    encode_quic_packet_header_into_slice_slow(header, dst)
 }
+#[inline(always)]
+fn encode_quic_packet_header_dyn(header: &QuicPacketHeader<'_>, out: &mut dyn ByteSink) -> Result<usize, H3Error> {
+    if let Some(res) = try_encode_quic_header_fast(header, |bytes| {
+        out.try_extend_from_slice(bytes)?;
+        Ok(bytes.len())
+    }) {
+        return res;
+    }
+    encode_quic_packet_header_slow(header, out)
+}
+
 #[doc = "Encodes a [`QuicPacketHeader`] into any [`ByteSink`], returning the number of bytes written."]
 #[inline(always)]
 pub fn encode_quic_packet_header<S: ByteSink + ?Sized>(header: &QuicPacketHeader<'_>, out: &mut S) -> Result<usize, H3Error> {
@@ -376,10 +502,13 @@ pub fn encode_connection_close<S: ByteSink + ?Sized>(frame: &ConnectionCloseFram
 pub const EARLY_DATA_HEADER: (&[u8], &[u8]) = (b"early-data", b"1");
 #[doc = "RFC 8470 §5.2 HTTP `425 Too Early` status code."]
 pub const STATUS_TOO_EARLY: u16 = 425;
-impl_fns! {
-    #[doc = "Returns `true` if `method` is an RFC 9110 §9.2.1 safe HTTP method permitted on `0-RTT`."]
-    #[inline] pub fn is_safe_zero_rtt_method(method: &[u8]) -> bool { marbhttp_header_secure::early_data::is_safe_method(method) }
+
+#[doc = "Returns `true` if `method` is an RFC 9110 §9.2.1 safe HTTP method permitted on `0-RTT`."]
+#[inline]
+pub fn is_safe_zero_rtt_method(method: &[u8]) -> bool {
+    marbhttp_header_secure::early_data::is_safe_method(method)
 }
+
 /// Returns `true` if `headers` contains an RFC 8470 §5.1 `Early-Data: 1` header field.
 #[inline]
 pub fn has_early_data_header<'a>(headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>) -> bool {
@@ -402,15 +531,30 @@ pub(crate) fn scan_early_data_and_credentials<'a>(headers: impl IntoIterator<Ite
     }
     (has_early_data, has_credentials)
 }
-compact_items! {
-    #[doc = "RFC 9000 / RFC 9001 QUIC encryption-level and anti-amplification lifecycle state machine."]
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub struct QuicLifecycle {
-        level: EncryptionLevel, zero_rtt_accepted: bool, alpn_h3_negotiated: bool, handshake_confirmed: bool, address_validated: bool, bytes_received_before_validation: u64, bytes_sent_before_validation: u64,
-        key_phase: bool, key_updates: u32, highest_pn_by_phase: [u64; 2], zero_rtt_policy: ZeroRttPolicy, path_challenges_pending: u32, migrations_completed: u32, closed: bool, one_rtt_open: bool, close_kind: u8,
-        close_code: u64,
-    }
+
+#[doc = "RFC 9000 / RFC 9001 QUIC encryption-level and anti-amplification lifecycle state machine."]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuicLifecycle {
+    level: EncryptionLevel,
+    zero_rtt_accepted: bool,
+    alpn_h3_negotiated: bool,
+    handshake_confirmed: bool,
+    address_validated: bool,
+    bytes_received_before_validation: u64,
+    bytes_sent_before_validation: u64,
+    key_phase: bool,
+    key_updates: u32,
+    highest_pn_by_phase: [u64; 2],
+    zero_rtt_policy: ZeroRttPolicy,
+    path_challenges_pending: u32,
+    migrations_completed: u32,
+    closed: bool,
+    one_rtt_open: bool,
+    is_server: bool,
+    close_kind: u8,
+    close_code: u64,
 }
+
 macro_rules! quic_getters {
     (@const $($doc:literal $name:ident -> $ret:ty = |$s:ident| $body:expr;)*) => {$(
         #[doc = $doc] #[inline] pub const fn $name(&self) -> $ret { let $s = self; $body }
@@ -419,9 +563,13 @@ macro_rules! quic_getters {
         #[doc = $doc] #[inline] pub fn $name(&self) -> $ret { let $s = self; $body }
     )*};
 }
-compact_items! {
-    impl Default for QuicLifecycle { fn default() -> Self { Self::new(ZeroRttPolicy::RejectNonIdempotent) } }
+
+impl Default for QuicLifecycle {
+    fn default() -> Self {
+        Self::new(ZeroRttPolicy::RejectNonIdempotent)
+    }
 }
+
 impl QuicLifecycle {
     #[doc = "Creates a new [`QuicLifecycle`] starting at [`EncryptionLevel::Initial`]."]
     pub const fn new(zero_rtt_policy: ZeroRttPolicy) -> Self {
@@ -441,14 +589,32 @@ impl QuicLifecycle {
             migrations_completed: 0,
             closed: false,
             one_rtt_open: false,
+            is_server: false,
             close_kind: 0,
             close_code: 0,
         }
     }
-    impl_fns! {
-        #[doc = "Creates a [`QuicLifecycle`] already confirmed at [`EncryptionLevel::OneRtt`]."] pub const fn established(zero_rtt_policy: ZeroRttPolicy) -> Self { let mut s = Self::new(zero_rtt_policy);
-        (s.level, s.alpn_h3_negotiated, s.handshake_confirmed, s.address_validated, s.one_rtt_open) = (EncryptionLevel::OneRtt, true, true, true, true); s }
+
+    #[doc = "Configures whether this [`QuicLifecycle`] represents a server endpoint (`true`) or client endpoint (`false`)."]
+    #[inline]
+    pub const fn with_server(mut self, is_server: bool) -> Self {
+        self.is_server = is_server;
+        self
     }
+
+    #[doc = "Sets whether this [`QuicLifecycle`] represents a server endpoint (`true`) or client endpoint (`false`)."]
+    #[inline]
+    pub fn set_server(&mut self, is_server: bool) {
+        self.is_server = is_server;
+    }
+
+    #[doc = "Creates a [`QuicLifecycle`] already confirmed at [`EncryptionLevel::OneRtt`]."]
+    pub const fn established(zero_rtt_policy: ZeroRttPolicy) -> Self {
+        let mut s = Self::new(zero_rtt_policy);
+        (s.level, s.alpn_h3_negotiated, s.handshake_confirmed, s.address_validated, s.one_rtt_open) = (EncryptionLevel::OneRtt, true, true, true, true);
+        s
+    }
+
     quic_getters!(@const
         "Returns the active [`EncryptionLevel`]." level -> EncryptionLevel = |s| s.level;
         "Returns `true` if `0-RTT` early-data has been accepted on this connection." zero_rtt_accepted -> bool = |s| s.zero_rtt_accepted;
@@ -460,27 +626,58 @@ impl QuicLifecycle {
         "Returns the active [`ZeroRttPolicy`]." zero_rtt_policy -> ZeroRttPolicy = |s| s.zero_rtt_policy;
         "Returns the number of completed connection migrations." migrations_completed -> u32 = |s| s.migrations_completed;
         "Returns `true` if the connection has been closed." is_closed -> bool = |s| s.closed;
+        "Returns `true` if this lifecycle represents a QUIC server endpoint." is_server -> bool = |s| s.is_server;
         "Returns the error code from the received `CONNECTION_CLOSE` frame, if any." close_error_code -> Option<u64> = |s| if s.close_kind == 0 { None } else { Some(s.close_code) };
         "Returns `Some(true)` for an application `CONNECTION_CLOSE`, `Some(false)` for a transport `CONNECTION_CLOSE`, or `None` if no close frame was recorded." close_is_application -> Option<bool>
             = |s| match s.close_kind { 1 => Some(false), 2 => Some(true), _ => None };
     );
-    impl_fns! {
-        #[doc = "Returns the effective [`EncryptionLevel`] for incoming application stream data."] #[inline] pub const fn app_data_level(&self) -> Option<EncryptionLevel> {
-        if matches!(self.level, EncryptionLevel::OneRtt) { Some(EncryptionLevel::OneRtt)
-        } else if matches!(self.level, EncryptionLevel::ZeroRtt) || (matches!(self.level, EncryptionLevel::Handshake) && self.zero_rtt_accepted) { Some(EncryptionLevel::ZeroRtt) } else { None } }
-        #[doc = "Returns remaining bytes transmittable before address validation (`u64::MAX` once validated)."] #[inline] pub const fn remaining_amplification_budget(&self) -> u64 { if self.address_validated {
-        u64::MAX } else { self.bytes_received_before_validation.saturating_mul(ANTI_AMPLIFICATION_FACTOR).saturating_sub(self.bytes_sent_before_validation) } }
+
+    #[doc = "Returns the effective [`EncryptionLevel`] for incoming application stream data."]
+    #[inline]
+    pub const fn app_data_level(&self) -> Option<EncryptionLevel> {
+        if matches!(self.level, EncryptionLevel::OneRtt) {
+            Some(EncryptionLevel::OneRtt)
+        } else if matches!(self.level, EncryptionLevel::ZeroRtt) || (matches!(self.level, EncryptionLevel::Handshake) && self.zero_rtt_accepted) {
+            Some(EncryptionLevel::ZeroRtt)
+        } else {
+            None
+        }
     }
-    impl_fns! {
-        #[doc = "Checks whether `len` bytes can be sent under the RFC 9000 §8.1 3x anti-amplification rule."]
-        #[inline] pub const fn can_send_bytes(&self, len: usize) -> bool { (len as u64) <= self.remaining_amplification_budget() }
+    #[doc = "Returns remaining bytes transmittable before address validation (`u64::MAX` once validated)."]
+    #[inline]
+    pub const fn remaining_amplification_budget(&self) -> u64 {
+        if self.address_validated {
+            u64::MAX
+        } else {
+            self.bytes_received_before_validation.saturating_mul(ANTI_AMPLIFICATION_FACTOR).saturating_sub(self.bytes_sent_before_validation)
+        }
     }
-    impl_fns! {
-        #[inline(always)] pub(crate) const fn is_one_rtt_open(&self) -> bool { self.one_rtt_open }
-        pub(crate) const fn ensure_open(&self) -> Result<(), H3Error> { if self.closed { Err(H3Error::ConnectionClosed) } else { Ok(()) } }
-        fn is_zero_rtt_method_allowed(&self, method: &[u8]) -> bool { match self.zero_rtt_policy { ZeroRttPolicy::AllowAll => true, ZeroRttPolicy::Disabled => false,
-        ZeroRttPolicy::RejectNonIdempotent => is_safe_zero_rtt_method(method), } }
+
+    #[doc = "Checks whether `len` bytes can be sent under the RFC 9000 §8.1 3x anti-amplification rule."]
+    #[inline]
+    pub const fn can_send_bytes(&self, len: usize) -> bool {
+        (len as u64) <= self.remaining_amplification_budget()
     }
+
+    #[inline(always)]
+    pub(crate) const fn is_one_rtt_open(&self) -> bool {
+        self.one_rtt_open
+    }
+    pub(crate) const fn ensure_open(&self) -> Result<(), H3Error> {
+        if self.closed {
+            Err(H3Error::ConnectionClosed)
+        } else {
+            Ok(())
+        }
+    }
+    fn is_zero_rtt_method_allowed(&self, method: &[u8]) -> bool {
+        match self.zero_rtt_policy {
+            ZeroRttPolicy::AllowAll => true,
+            ZeroRttPolicy::Disabled => false,
+            ZeroRttPolicy::RejectNonIdempotent => is_safe_zero_rtt_method(method),
+        }
+    }
+
     #[doc = "Checks whether an HTTP method is allowed at a specific [`EncryptionLevel`]."]
     #[inline]
     pub fn check_method_allowed_at_level(&self, level: EncryptionLevel, method: &[u8]) -> Result<(), H3Error> {
@@ -496,33 +693,68 @@ impl QuicLifecycle {
             EncryptionLevel::Initial | EncryptionLevel::Handshake => Err(H3Error::InvalidEncryptionState),
         }
     }
-    impl_fns! {
-        #[doc = "Checks whether an HTTP method is allowed at the current encryption level."]
-        #[inline] pub fn check_method_allowed(&self, method: &[u8]) -> Result<(), H3Error> { self.check_method_allowed_at_level(self.app_data_level().unwrap_or(self.level), method) }
+
+    #[doc = "Checks whether an HTTP method is allowed at the current encryption level."]
+    #[inline]
+    pub fn check_method_allowed(&self, method: &[u8]) -> Result<(), H3Error> {
+        self.check_method_allowed_at_level(self.app_data_level().unwrap_or(self.level), method)
     }
+
     #[doc = "Returns `true` if a request received at `level` (or carrying RFC 8470 `Early-Data: 1` when `has_early_data` is `true`) should be rejected with HTTP `425 Too Early` under the active [`ZeroRttPolicy`]."]
     #[inline]
     pub fn should_reject_too_early(&self, level: EncryptionLevel, method: &[u8], has_early_data: bool) -> bool {
         (level == EncryptionLevel::ZeroRtt || has_early_data) && !self.is_zero_rtt_method_allowed(method)
     }
-    impl_fns! {
-        #[doc = "Records `len` bytes received from an unvalidated peer to credit the 3x anti-amplification budget."]
-        #[inline] pub fn record_received_bytes(&mut self, len: usize) { if !self.address_validated { self.bytes_received_before_validation = self.bytes_received_before_validation.saturating_add(len as u64); } }
+
+    #[doc = "Records `len` bytes received from an unvalidated peer to credit the 3x anti-amplification budget."]
+    #[inline]
+    pub fn record_received_bytes(&mut self, len: usize) {
+        if !self.address_validated {
+            self.bytes_received_before_validation = self.bytes_received_before_validation.saturating_add(len as u64);
+        }
     }
-    impl_fns! {
-        #[doc = "Marks the peer address as validated."] #[inline] pub fn validate_address(&mut self) { self.address_validated = true; }
-        #[doc = "Records a `PATH_CHALLENGE` sent during RFC 9000 §9 connection migration, resetting per-path anti-amplification state."] #[inline] pub fn on_path_challenge(&mut self) -> Result<(), H3Error> {
-        self.ensure_open()?; bail_if!(self.level != EncryptionLevel::OneRtt, H3Error::InvalidEncryptionState);
-        (self.address_validated, self.bytes_received_before_validation, self.bytes_sent_before_validation) = (false, 0, 0); self.path_challenges_pending = self.path_challenges_pending.saturating_add(1); Ok(()) }
-        #[doc = "Marks the connection closed after receiving a `CONNECTION_CLOSE` frame."] #[inline] pub fn on_connection_close(&mut self, frame: &ConnectionCloseFrame<'_>) { let (kind, code) = match *frame {
-        ConnectionCloseFrame::Transport { error_code, .. } => (1u8, error_code), ConnectionCloseFrame::Application { error_code, .. } => (2u8, error_code), }; if !self.closed || self.close_kind == 0 {
-        self.close_kind = kind; self.close_code = code; } self.closed = true; self.one_rtt_open = false; }
+
+    #[doc = "Marks the peer address as validated."]
+    #[inline]
+    pub fn validate_address(&mut self) {
+        self.address_validated = true;
     }
-    impl_fns! {
-        #[doc = "Marks the connection closed after detecting a verified Stateless Reset."] #[inline] pub fn on_stateless_reset(&mut self) { self.closed = true; self.one_rtt_open = false; }
-        #[doc = "Processes an incoming client `Initial` packet datagram, enforcing RFC 9000 §14.1 (`>= 1200` bytes)."]
-        #[inline] pub fn on_client_initial(&mut self, datagram_len: usize, header: &QuicPacketHeader<'_>) -> Result<(), H3Error> { self.on_client_initial_with_verified_token(datagram_len, header, false) }
+    #[doc = "Records a `PATH_CHALLENGE` sent during RFC 9000 §9 connection migration, resetting per-path anti-amplification state."]
+    #[inline]
+    pub fn on_path_challenge(&mut self) -> Result<(), H3Error> {
+        self.ensure_open()?;
+        bail_if!(self.level != EncryptionLevel::OneRtt, H3Error::InvalidEncryptionState);
+        (self.address_validated, self.bytes_received_before_validation, self.bytes_sent_before_validation) = (false, 0, 0);
+        self.path_challenges_pending = self.path_challenges_pending.saturating_add(1);
+        Ok(())
     }
+    #[doc = "Marks the connection closed after receiving a `CONNECTION_CLOSE` frame."]
+    #[inline]
+    pub fn on_connection_close(&mut self, frame: &ConnectionCloseFrame<'_>) {
+        let (kind, code) = match *frame {
+            ConnectionCloseFrame::Transport { error_code, .. } => (1u8, error_code),
+            ConnectionCloseFrame::Application { error_code, .. } => (2u8, error_code),
+        };
+        if !self.closed || self.close_kind == 0 {
+            self.close_kind = kind;
+            self.close_code = code;
+        }
+        self.closed = true;
+        self.one_rtt_open = false;
+    }
+
+    #[doc = "Marks the connection closed after detecting a verified Stateless Reset."]
+    #[inline]
+    pub fn on_stateless_reset(&mut self) {
+        self.closed = true;
+        self.one_rtt_open = false;
+    }
+    #[doc = "Processes an incoming client `Initial` packet datagram, enforcing RFC 9000 §14.1 (`>= 1200` bytes)."]
+    #[inline]
+    pub fn on_client_initial(&mut self, datagram_len: usize, header: &QuicPacketHeader<'_>) -> Result<(), H3Error> {
+        self.on_client_initial_with_verified_token(datagram_len, header, false)
+    }
+
     #[doc = "Accepts an incoming `0-RTT` early-data packet during `Initial`, `ZeroRtt`, or pre-confirmation `Handshake` per RFC 9001 §4.6."]
     #[inline]
     pub fn on_zero_rtt_packet(&mut self, header: &QuicPacketHeader<'_>) -> Result<(), H3Error> {
@@ -537,11 +769,17 @@ impl QuicLifecycle {
         }
         Ok(())
     }
-    impl_fns! {
-        #[doc = "Advances the lifecycle into [`EncryptionLevel::Handshake`] upon TLS 1.3 ALPN negotiation (`b\"h3\"`)."] #[inline] pub fn on_handshake_alpn(&mut self, alpn: &[u8]) -> Result<(), H3Error> {
-        self.ensure_open()?; bail_if!(alpn != ALPN_H3, H3Error::InvalidAlpn); bail_if!(self.level == EncryptionLevel::OneRtt, H3Error::InvalidEncryptionState);
-        (self.alpn_h3_negotiated, self.level) = (true, EncryptionLevel::Handshake); Ok(()) }
+
+    #[doc = "Advances the lifecycle into [`EncryptionLevel::Handshake`] upon TLS 1.3 ALPN negotiation (`b\"h3\"`)."]
+    #[inline]
+    pub fn on_handshake_alpn(&mut self, alpn: &[u8]) -> Result<(), H3Error> {
+        self.ensure_open()?;
+        bail_if!(alpn != ALPN_H3, H3Error::InvalidAlpn);
+        bail_if!(self.level == EncryptionLevel::OneRtt, H3Error::InvalidEncryptionState);
+        (self.alpn_h3_negotiated, self.level) = (true, EncryptionLevel::Handshake);
+        Ok(())
     }
+
     #[doc = "Processes an authenticated client `Handshake` packet, validating the peer address per RFC 9000 §8.1."]
     #[inline]
     pub fn on_client_handshake(&mut self, header: &QuicPacketHeader<'_>) -> Result<(), H3Error> {
@@ -550,11 +788,16 @@ impl QuicLifecycle {
         self.address_validated = true;
         Ok(())
     }
-    impl_fns! {
-        #[doc = "Confirms the TLS 1.3 handshake and transitions from [`EncryptionLevel::Handshake`] to [`EncryptionLevel::OneRtt`]."] #[inline] pub fn confirm_handshake(&mut self) -> Result<(), H3Error> {
-        self.ensure_open()?; bail_if!(!self.alpn_h3_negotiated || self.level != EncryptionLevel::Handshake, H3Error::InvalidEncryptionState);
-        (self.handshake_confirmed, self.address_validated, self.level, self.one_rtt_open) = (true, true, EncryptionLevel::OneRtt, true); Ok(()) }
+
+    #[doc = "Confirms the TLS 1.3 handshake and transitions from [`EncryptionLevel::Handshake`] to [`EncryptionLevel::OneRtt`]."]
+    #[inline]
+    pub fn confirm_handshake(&mut self) -> Result<(), H3Error> {
+        self.ensure_open()?;
+        bail_if!(!self.alpn_h3_negotiated || self.level != EncryptionLevel::Handshake, H3Error::InvalidEncryptionState);
+        (self.handshake_confirmed, self.address_validated, self.level, self.one_rtt_open) = (true, true, EncryptionLevel::OneRtt, true);
+        Ok(())
     }
+
     #[doc = "Completes a pending `PATH_RESPONSE` and increments the connection migration counter."]
     #[inline]
     pub fn on_path_response_migrated(&mut self) -> Result<(), H3Error> {
@@ -580,11 +823,18 @@ impl QuicLifecycle {
         }
         Ok(())
     }
-    impl_fns! {
-        #[doc = "Accounts for `len` bytes sent to the peer, rejecting sends beyond the 3x budget before address validation."] pub fn record_sent_bytes(&mut self, len: usize) -> Result<(), H3Error> {
-        self.ensure_open()?; if !self.address_validated { let next = self.bytes_sent_before_validation.saturating_add(len as u64);
-        bail_if!(next > self.bytes_received_before_validation.saturating_mul(ANTI_AMPLIFICATION_FACTOR), H3Error::AntiAmplificationLimit); self.bytes_sent_before_validation = next; } Ok(()) }
+
+    #[doc = "Accounts for `len` bytes sent to the peer, rejecting sends beyond the 3x budget before address validation."]
+    pub fn record_sent_bytes(&mut self, len: usize) -> Result<(), H3Error> {
+        self.ensure_open()?;
+        if !self.address_validated {
+            let next = self.bytes_sent_before_validation.saturating_add(len as u64);
+            bail_if!(next > self.bytes_received_before_validation.saturating_mul(ANTI_AMPLIFICATION_FACTOR), H3Error::AntiAmplificationLimit);
+            self.bytes_sent_before_validation = next;
+        }
+        Ok(())
     }
+
     #[doc = "Processes a `1-RTT` Short Header packet with its decoded packet number per RFC 9001 §6.1, returning `Ok(true)` if the key phase flipped."]
     pub fn on_short_header_with_pn(&mut self, header: &QuicPacketHeader<'_>, packet_number: u64) -> Result<bool, H3Error> {
         self.ensure_open()?;
@@ -602,21 +852,34 @@ impl QuicLifecycle {
         }
         Ok(flipped)
     }
-    impl_fns! {
-        #[doc = "Processes a `1-RTT` Short Header packet in monotonic order, returning `Ok(true)` if the key phase bit flipped."]
-        pub fn on_short_header(&mut self, header: &QuicPacketHeader<'_>) -> Result<bool, H3Error> { let cur_hi = self.highest_pn_by_phase[usize::from(self.key_phase)];
-        let next_pn = if cur_hi == u64::MAX { 0 } else { cur_hi.saturating_add(1) }; self.on_short_header_with_pn(header, next_pn) }
-        #[doc = "Caps a requested UDP GSO batch size in bytes to the remaining RFC 9000 §8.1 anti-amplification budget (`requested_bytes` once address validated)."] #[inline]
-        pub const fn cap_gso_batch_bytes(&self, requested_bytes: usize) -> usize { let rem = self.remaining_amplification_budget(); if (requested_bytes as u64) <= rem { requested_bytes } else { rem as usize } }
+
+    #[doc = "Processes a `1-RTT` Short Header packet in monotonic order, returning `Ok(true)` if the key phase bit flipped."]
+    pub fn on_short_header(&mut self, header: &QuicPacketHeader<'_>) -> Result<bool, H3Error> {
+        let cur_hi = self.highest_pn_by_phase[usize::from(self.key_phase)];
+        let next_pn = if cur_hi == u64::MAX { 0 } else { cur_hi.saturating_add(1) };
+        self.on_short_header_with_pn(header, next_pn)
     }
+    #[doc = "Caps a requested UDP GSO batch size in bytes to the remaining RFC 9000 §8.1 anti-amplification budget (`requested_bytes` once address validated)."]
+    #[inline]
+    pub const fn cap_gso_batch_bytes(&self, requested_bytes: usize) -> usize {
+        let rem = self.remaining_amplification_budget();
+        if (requested_bytes as u64) <= rem {
+            requested_bytes
+        } else {
+            rem as usize
+        }
+    }
+
     #[doc = "Returns `true` if a packet with `(pkt_level, pkt_key_phase)` may share a UDP GSO batch with packets at `(batch_level, batch_key_phase)` without crossing an encryption-level or 1-RTT key-phase boundary."]
     #[inline]
     pub const fn can_coalesce_in_gso_batch(&self, batch_level: EncryptionLevel, batch_key_phase: bool, pkt_level: EncryptionLevel, pkt_key_phase: bool) -> bool {
         same_gso_epoch(batch_level, batch_key_phase, pkt_level, pkt_key_phase)
     }
-    impl_fns! {
-        #[doc = "Accounts for `bytes` flushed in a UDP GSO batch against the RFC 9000 §8.1 anti-amplification budget."]
-        #[inline] pub fn record_gso_batch_sent(&mut self, bytes: usize) -> Result<(), H3Error> { self.record_sent_bytes(bytes) }
+
+    #[doc = "Accounts for `bytes` flushed in a UDP GSO batch against the RFC 9000 §8.1 anti-amplification budget."]
+    #[inline]
+    pub fn record_gso_batch_sent(&mut self, bytes: usize) -> Result<(), H3Error> {
+        self.record_sent_bytes(bytes)
     }
 }
 const fn same_gso_epoch(batch_level: EncryptionLevel, batch_key_phase: bool, pkt_level: EncryptionLevel, pkt_key_phase: bool) -> bool {
@@ -639,18 +902,24 @@ pub enum QuicEcnCodepoint {
     /// Congestion Experienced (`0b11`).
     Ce,
 }
-compact_items! {
-    /// A contiguous UDP GSO transmit batch sharing a single segment size, encryption level, 1-RTT key phase, and ECN codepoint.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub struct QuicGsoSegment<'a> {
-        #[doc = "Contiguous UDP payload containing `packet_count` packets."] pub data: &'a [u8],
-        #[doc = "UDP GSO segment size (`UDP_SEGMENT`) in bytes."] pub segment_size: usize,
-        #[doc = "Number of packets packed in `data`."] pub packet_count: usize,
-        #[doc = "QUIC encryption level shared by all packets in this batch."] pub level: EncryptionLevel,
-        #[doc = "1-RTT key phase shared by all packets in this batch (`false` for non-1-RTT)."] pub key_phase: bool,
-        #[doc = "ECN codepoint shared by all packets in this batch."] pub ecn: QuicEcnCodepoint,
-    }
+
+/// A contiguous UDP GSO transmit batch sharing a single segment size, encryption level, 1-RTT key phase, and ECN codepoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct QuicGsoSegment<'a> {
+    #[doc = "Contiguous UDP payload containing `packet_count` packets."]
+    pub data: &'a [u8],
+    #[doc = "UDP GSO segment size (`UDP_SEGMENT`) in bytes."]
+    pub segment_size: usize,
+    #[doc = "Number of packets packed in `data`."]
+    pub packet_count: usize,
+    #[doc = "QUIC encryption level shared by all packets in this batch."]
+    pub level: EncryptionLevel,
+    #[doc = "1-RTT key phase shared by all packets in this batch (`false` for non-1-RTT)."]
+    pub key_phase: bool,
+    #[doc = "ECN codepoint shared by all packets in this batch."]
+    pub ecn: QuicEcnCodepoint,
 }
+
 /// Result of attempting to append a QUIC packet to a [`QuicGsoBatcher`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum QuicGsoPushOutcome {
@@ -659,23 +928,38 @@ pub enum QuicGsoPushOutcome {
     /// The active GSO batch must be flushed before queueing this packet (segment limit, size mismatch, short tail, encryption/key-phase/ECN boundary, or anti-amplification budget).
     FlushRequired,
 }
-compact_items! {
-    /// Pure-safe sans-IO UDP GSO batcher for QUIC 0-RTT and 1-RTT packets.
-    ///
-    /// Enforces UDP GSO segmentation invariants (all segments equal to `segment_size` except an optional shorter final segment), splits automatically on encryption-level, 1-RTT key-phase,
-    /// or ECN codepoint boundaries, enforces path MTU / GSO payload caps, and respects RFC 9000 §8.1 anti-amplification limits via [`QuicLifecycle`].
-    #[derive(Clone, Debug)]
-    pub struct QuicGsoBatcher {
-        buf: alloc::vec::Vec<u8>, segment_size: usize, leading_partial: usize, max_segments: usize, max_payload_bytes: usize, max_segment_size: usize, packet_count: usize, has_short_tail: bool,
-        level: EncryptionLevel, key_phase: bool, ecn: QuicEcnCodepoint,
-    }
-    impl Default for QuicGsoBatcher { fn default() -> Self { Self::new(DEFAULT_GSO_MAX_SEGMENTS) } }
+
+/// Pure-safe sans-IO UDP GSO batcher for QUIC 0-RTT and 1-RTT packets.
+///
+/// Enforces UDP GSO segmentation invariants (all segments equal to `segment_size` except an optional shorter final segment), splits automatically on encryption-level, 1-RTT key-phase,
+/// or ECN codepoint boundaries, enforces path MTU / GSO payload caps, and respects RFC 9000 §8.1 anti-amplification limits via [`QuicLifecycle`].
+#[derive(Clone, Debug)]
+pub struct QuicGsoBatcher {
+    buf: alloc::vec::Vec<u8>,
+    segment_size: usize,
+    leading_partial: usize,
+    max_segments: usize,
+    max_payload_bytes: usize,
+    max_segment_size: usize,
+    packet_count: usize,
+    has_short_tail: bool,
+    level: EncryptionLevel,
+    key_phase: bool,
+    ecn: QuicEcnCodepoint,
 }
-impl QuicGsoBatcher {
-    impl_fns! {
-        #[doc = "Creates a new [`QuicGsoBatcher`] allowing up to `max_segments` packets per GSO batch (clamped to at least 1)."]
-        #[inline] pub fn new(max_segments: usize) -> Self { Self::with_capacity(max_segments, 0) }
+impl Default for QuicGsoBatcher {
+    fn default() -> Self {
+        Self::new(DEFAULT_GSO_MAX_SEGMENTS)
     }
+}
+
+impl QuicGsoBatcher {
+    #[doc = "Creates a new [`QuicGsoBatcher`] allowing up to `max_segments` packets per GSO batch (clamped to at least 1)."]
+    #[inline]
+    pub fn new(max_segments: usize) -> Self {
+        Self::with_capacity(max_segments, 0)
+    }
+
     #[doc = "Creates a new [`QuicGsoBatcher`] pre-allocated for `max_segments` segments of `segment_hint` bytes."]
     #[inline]
     pub fn with_capacity(max_segments: usize, segment_hint: usize) -> Self {
@@ -707,15 +991,33 @@ impl QuicGsoBatcher {
         "Returns the configured path MTU / maximum per-segment size in bytes." path_mtu -> usize = |s| s.max_segment_size;
         "Returns the active ECN codepoint for queued packets." ecn -> QuicEcnCodepoint = |s| s.ecn;
     );
-    impl_fns! {
-        #[doc = "Updates the maximum number of segments permitted per batch (clamped to at least 1)."] #[inline] pub fn set_max_segments(&mut self, max_segments: usize) { self.max_segments = max_segments.max(1); }
-        #[doc = "Updates the maximum total UDP GSO payload size in bytes (clamped to `1..=MAX_GSO_PAYLOAD_BYTES`)."]
-        #[inline] pub fn set_max_payload_bytes(&mut self, max_bytes: usize) { self.max_payload_bytes = max_bytes.clamp(1, MAX_GSO_PAYLOAD_BYTES); }
-        #[doc = "Updates the path MTU / maximum single-segment size in bytes (clamped to `1..=MAX_GSO_PAYLOAD_BYTES`)."]
-        #[inline] pub fn set_path_mtu(&mut self, mtu: usize) { self.max_segment_size = mtu.clamp(1, MAX_GSO_PAYLOAD_BYTES); }
-        #[doc = "Clears the queued batch while retaining allocated buffer capacity."]
-        #[inline] pub fn clear(&mut self) { self.buf.clear(); self.segment_size = 0; self.leading_partial = 0; self.packet_count = 0; self.has_short_tail = false; self.ecn = QuicEcnCodepoint::None; }
+
+    #[doc = "Updates the maximum number of segments permitted per batch (clamped to at least 1)."]
+    #[inline]
+    pub fn set_max_segments(&mut self, max_segments: usize) {
+        self.max_segments = max_segments.max(1);
     }
+    #[doc = "Updates the maximum total UDP GSO payload size in bytes (clamped to `1..=MAX_GSO_PAYLOAD_BYTES`)."]
+    #[inline]
+    pub fn set_max_payload_bytes(&mut self, max_bytes: usize) {
+        self.max_payload_bytes = max_bytes.clamp(1, MAX_GSO_PAYLOAD_BYTES);
+    }
+    #[doc = "Updates the path MTU / maximum single-segment size in bytes (clamped to `1..=MAX_GSO_PAYLOAD_BYTES`)."]
+    #[inline]
+    pub fn set_path_mtu(&mut self, mtu: usize) {
+        self.max_segment_size = mtu.clamp(1, MAX_GSO_PAYLOAD_BYTES);
+    }
+    #[doc = "Clears the queued batch while retaining allocated buffer capacity."]
+    #[inline]
+    pub fn clear(&mut self) {
+        self.buf.clear();
+        self.segment_size = 0;
+        self.leading_partial = 0;
+        self.packet_count = 0;
+        self.has_short_tail = false;
+        self.ecn = QuicEcnCodepoint::None;
+    }
+
     fn recompute_aligned_tail(&mut self) {
         let rem = self.buf.len();
         if rem == 0 {
@@ -753,7 +1055,7 @@ impl QuicGsoBatcher {
         if let Some(lc) = lifecycle {
             lc.ensure_open()?;
             match level {
-                EncryptionLevel::ZeroRtt => bail_if!(lc.zero_rtt_policy() == ZeroRttPolicy::Disabled || lc.level() == EncryptionLevel::OneRtt, H3Error::InvalidEncryptionState),
+                EncryptionLevel::ZeroRtt => bail_if!(lc.is_server() || lc.zero_rtt_policy() == ZeroRttPolicy::Disabled || lc.level() == EncryptionLevel::OneRtt, H3Error::InvalidEncryptionState),
                 EncryptionLevel::OneRtt => bail_if!(lc.level() != EncryptionLevel::OneRtt, H3Error::InvalidEncryptionState),
                 _ => return Err(H3Error::InvalidEncryptionState),
             }
@@ -876,22 +1178,41 @@ pub struct QuicGroIter<'a> {
 }
 impl<'a> Iterator for QuicGroIter<'a> {
     type Item = &'a [u8];
-    impl_fns! {
-        fn next(&mut self) -> Option<Self::Item> { ret_if!(self.rem.is_empty(), None); let take = if self.segment_size == 0 || self.rem.len() <= self.segment_size { self.rem.len() } else { self.segment_size };
-        let (head, tail) = self.rem.split_at(take); self.rem = tail; Some(head) }
+
+    fn next(&mut self) -> Option<Self::Item> {
+        ret_if!(self.rem.is_empty(), None);
+        let take = if self.segment_size == 0 || self.rem.len() <= self.segment_size { self.rem.len() } else { self.segment_size };
+        let (head, tail) = self.rem.split_at(take);
+        self.rem = tail;
+        Some(head)
     }
-    impl_fns! {
-        fn size_hint(&self) -> (usize, Option<usize>) { let n = self.len(); (n, Some(n)) }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.len();
+        (n, Some(n))
     }
 }
-compact_items! {
-    impl ExactSizeIterator for QuicGroIter<'_> { impl_fns! { fn len(&self) -> usize { if self.rem.is_empty() { 0 } else if self.segment_size == 0 { 1 } else { self.rem.len().div_ceil(self.segment_size) } } } }
+
+impl ExactSizeIterator for QuicGroIter<'_> {
+    fn len(&self) -> usize {
+        if self.rem.is_empty() {
+            0
+        } else if self.segment_size == 0 {
+            1
+        } else {
+            self.rem.len().div_ceil(self.segment_size)
+        }
+    }
 }
+
 impl core::iter::FusedIterator for QuicGroIter<'_> {}
-impl_fns! {
-    #[doc = "Splits a UDP GRO coalesced receive buffer `buf` into individual datagram slices of up to `segment_size` bytes (or one slice if `segment_size == 0`)."]
-    #[inline] pub const fn split_gro_datagrams(buf: &[u8], segment_size: usize) -> QuicGroIter<'_> { QuicGroIter { rem: buf, segment_size } }
+
+#[doc = "Splits a UDP GRO coalesced receive buffer `buf` into individual datagram slices of up to `segment_size` bytes (or one slice if `segment_size == 0`)."]
+#[inline]
+pub const fn split_gro_datagrams(buf: &[u8], segment_size: usize) -> QuicGroIter<'_> {
+    QuicGroIter { rem: buf, segment_size }
 }
+
 /// A single QUIC packet slice extracted from a coalesced UDP datagram (RFC 9000 §12.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CoalescedQuicPacket<'a> {
@@ -950,7 +1271,9 @@ impl<'a> Iterator for CoalescedQuicPacketIter<'a> {
     }
 }
 impl core::iter::FusedIterator for CoalescedQuicPacketIter<'_> {}
-impl_fns! {
-    #[doc = "Iterates over RFC 9000 §12.2 coalesced QUIC packets inside a single UDP `datagram`."]
-    #[inline] pub const fn iter_coalesced_quic_packets(datagram: &[u8], short_dcid_len: usize) -> CoalescedQuicPacketIter<'_> { CoalescedQuicPacketIter { rem: datagram, short_dcid_len, expected_dcid: None } }
+
+#[doc = "Iterates over RFC 9000 §12.2 coalesced QUIC packets inside a single UDP `datagram`."]
+#[inline]
+pub const fn iter_coalesced_quic_packets(datagram: &[u8], short_dcid_len: usize) -> CoalescedQuicPacketIter<'_> {
+    CoalescedQuicPacketIter { rem: datagram, short_dcid_len, expected_dcid: None }
 }

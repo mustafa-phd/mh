@@ -14,7 +14,7 @@ use alloc::{
 };
 use marbhttp_header_secure::{
     _swar::{copy_lower_ascii_swar, has_ascii_upper, hash_bytes_wy},
-    binary_http::{as_dyn_sink, copy_short_inline, encode_string_prefixed, eq_bytes_eqlen, eq_diff_eqlen, is_sensitive_header, push_str_slice, IntMap, Lru4ArenaSlot, Lru4SectionArena, StageBuf},
+    binary_http::{as_dyn_sink, copy_short_inline, encode_string_prefixed, eq_bytes_eqlen, eq_diff_eqlen, is_sensitive_header, push_str_slice, IntMap, Lru4, Lru4ArenaSlot, Lru4SectionArena, StageBuf},
     ByteSink, HeaderMap, SliceSink,
 };
 const DEFAULT_MAX_TRACKED_SECTIONS: usize = 4096;
@@ -120,15 +120,35 @@ pub(crate) fn with_header_map_stack<R>(prefix: &[(&[u8], &[u8])], headers: &Head
     }
     Some(on_packed(&stack_pairs[..n], sens_mask))
 }
-impl_fns! {
-    #[inline(always)] const fn raw_mode_for(sens_mask: u32, idx: usize) -> IndexingMode { if sens_mask != 0 && idx < 32 && ((sens_mask >> idx) & 1) != 0 { IndexingMode::NeverIndexed } else { IndexingMode::Indexed }
+
+#[inline(always)]
+const fn raw_mode_for(sens_mask: u32, idx: usize) -> IndexingMode {
+    if sens_mask != 0 && idx < 32 && ((sens_mask >> idx) & 1) != 0 {
+        IndexingMode::NeverIndexed
+    } else {
+        IndexingMode::Indexed
     }
-    #[inline(always)] fn record_dyn_ref_rel(val: u64, rel: u64, min_abs: &mut u64, ref_rels: &mut [u8; DYN_ENC_REFS_MAX], refs_len: &mut u8, refs_ok: &mut bool) { *min_abs = (*min_abs).min(val);
-    if (*refs_len as usize) < DYN_ENC_REFS_MAX && rel < 191 { ref_rels[*refs_len as usize] = rel as u8; *refs_len += 1; } else { *refs_ok = false; } }
 }
-impl_fns! {
-    #[inline(always)] fn effective_indexing_mode(name: &[u8], req: IndexingMode) -> IndexingMode { if is_sensitive_header(name) { IndexingMode::NeverIndexed } else { req } }
+#[inline(always)]
+fn record_dyn_ref_rel(val: u64, rel: u64, min_abs: &mut u64, ref_rels: &mut [u8; DYN_ENC_REFS_MAX], refs_len: &mut u8, refs_ok: &mut bool) {
+    *min_abs = (*min_abs).min(val);
+    if (*refs_len as usize) < DYN_ENC_REFS_MAX && rel < 191 {
+        ref_rels[*refs_len as usize] = rel as u8;
+        *refs_len += 1;
+    } else {
+        *refs_ok = false;
+    }
 }
+
+#[inline(always)]
+fn effective_indexing_mode(name: &[u8], req: IndexingMode) -> IndexingMode {
+    if is_sensitive_header(name) {
+        IndexingMode::NeverIndexed
+    } else {
+        req
+    }
+}
+
 #[derive(Clone, Debug)]
 struct SectionRef {
     ric: u64,
@@ -147,9 +167,19 @@ enum HeaderSlice<'a> {
     Modes(&'a [(&'a [u8], &'a [u8], IndexingMode)]),
 }
 impl<'a> HeaderSlice<'a> {
-    impl_fns! {
-        #[inline(always)] const fn len(self) -> usize { match self { Self::Pairs(h, _) => h.len(), Self::Modes(h) => h.len(), } }
-        #[inline(always)] fn get(self, i: usize) -> (&'a [u8], &'a [u8], IndexingMode) { match self { Self::Pairs(h, sens_mask) => (h[i].0, h[i].1, raw_mode_for(sens_mask, i)), Self::Modes(h) => h[i], } }
+    #[inline(always)]
+    const fn len(self) -> usize {
+        match self {
+            Self::Pairs(h, _) => h.len(),
+            Self::Modes(h) => h.len(),
+        }
+    }
+    #[inline(always)]
+    fn get(self, i: usize) -> (&'a [u8], &'a [u8], IndexingMode) {
+        match self {
+            Self::Pairs(h, sens_mask) => (h[i].0, h[i].1, raw_mode_for(sens_mask, i)),
+            Self::Modes(h) => h[i],
+        }
     }
 }
 #[derive(Clone, Copy)]
@@ -158,12 +188,26 @@ enum DynMut<'a> {
     Dup(u64),
     Insert(&'a [u8], &'a [u8], u64, u64),
 }
-compact_items! {
-    struct DynSimState<'a> {
-        stream_id: Option<u64>, can_insert: bool, max_ref_abs: u64, has_preplanned: bool, base: u64, sim_size: usize, sim_dropped: u64, sim_ic: u64, ric: u64, min_ref: u64, body: StageBuf, enc_stage: StageBuf,
-        stack_muts: [DynMut<'a>; 8], stack_muts_len: usize, heap_muts: Vec<DynMut<'a>>, sec_refs: Option<SectionRef>,
-    }
+
+struct DynSimState<'a> {
+    stream_id: Option<u64>,
+    can_insert: bool,
+    max_ref_abs: u64,
+    has_preplanned: bool,
+    base: u64,
+    sim_size: usize,
+    sim_dropped: u64,
+    sim_ic: u64,
+    ric: u64,
+    min_ref: u64,
+    body: StageBuf,
+    enc_stage: StageBuf,
+    stack_muts: [DynMut<'a>; 8],
+    stack_muts_len: usize,
+    heap_muts: Vec<DynMut<'a>>,
+    sec_refs: Option<SectionRef>,
 }
+
 impl<'a> DynSimState<'a> {
     #[inline]
     fn new(dynamic: &QpackDynamicTable, (stream_id, can_insert, max_ref_abs, has_preplanned): (Option<u64>, bool, u64, bool), (ric, min_ref): (u64, u64)) -> Self {
@@ -187,24 +231,54 @@ impl<'a> DynSimState<'a> {
             sec_refs: None,
         }
     }
-    impl_fns! {
-        #[inline(always)] fn push_mut(&mut self, m: DynMut<'a>) { if self.stack_muts_len < 8 { self.stack_muts[self.stack_muts_len] = m; self.stack_muts_len += 1; } else { self.heap_muts.push(m); } }
+
+    #[inline(always)]
+    fn push_mut(&mut self, m: DynMut<'a>) {
+        if self.stack_muts_len < 8 {
+            self.stack_muts[self.stack_muts_len] = m;
+            self.stack_muts_len += 1;
+        } else {
+            self.heap_muts.push(m);
+        }
     }
-    impl_fns! {
-        #[inline(always)] fn push_ref(&mut self, abs: u64) { if self.stream_id.is_some() { self.sec_refs.get_or_insert_with(|| SectionRef::new(0)).push(abs); } }
+
+    #[inline(always)]
+    fn push_ref(&mut self, abs: u64) {
+        if self.stream_id.is_some() {
+            self.sec_refs.get_or_insert_with(|| SectionRef::new(0)).push(abs);
+        }
     }
 }
 impl SectionRef {
-    impl_fns! {
-        #[inline(always)] fn new(ric: u64) -> Self { Self { ric, inline_refs: [0; INLINE_SECTION_REFS], inline_len: 0, extra_refs: Vec::new() } }
-        #[inline(always)] fn push(&mut self, abs: u64) { let l = self.inline_len as usize; if l < INLINE_SECTION_REFS { self.inline_refs[l] = abs; self.inline_len = (l + 1) as u8; } else { self.extra_refs.push(abs);
-        } }
+    #[inline(always)]
+    fn new(ric: u64) -> Self {
+        Self { ric, inline_refs: [0; INLINE_SECTION_REFS], inline_len: 0, extra_refs: Vec::new() }
     }
-    impl_fns! {
-        #[inline(always)] fn from_refs(ric: u64, refs: impl IntoIterator<Item = u64>) -> Self { let mut sec = Self::new(ric); for abs in refs { sec.push(abs); } sec }
+    #[inline(always)]
+    fn push(&mut self, abs: u64) {
+        let l = self.inline_len as usize;
+        if l < INLINE_SECTION_REFS {
+            self.inline_refs[l] = abs;
+            self.inline_len = (l + 1) as u8;
+        } else {
+            self.extra_refs.push(abs);
+        }
     }
-    impl_fns! {
-        #[inline(always)] fn apply_refs(&self, d: &mut QpackDynamicTable, add: bool) { for &a in self.inline_refs[..self.inline_len as usize].iter().chain(&self.extra_refs) { d.adjust_ref(a, add); } }
+
+    #[inline(always)]
+    fn from_refs(ric: u64, refs: impl IntoIterator<Item = u64>) -> Self {
+        let mut sec = Self::new(ric);
+        for abs in refs {
+            sec.push(abs);
+        }
+        sec
+    }
+
+    #[inline(always)]
+    fn apply_refs(&self, d: &mut QpackDynamicTable, add: bool) {
+        for &a in self.inline_refs[..self.inline_len as usize].iter().chain(&self.extra_refs) {
+            d.adjust_ref(a, add);
+        }
     }
 }
 #[repr(C)]
@@ -242,19 +316,32 @@ struct DynEncExtra {
     refs_len: u8,
 }
 impl DynEncExtra {
-    impl_fns! {
-        #[inline(always)] const fn min_abs(&self) -> u64 { if self.ric == 0 { u64::MAX } else { self.ric.saturating_sub(self.min_abs_delta as u64) } }
+    #[inline(always)]
+    const fn min_abs(&self) -> u64 {
+        if self.ric == 0 {
+            u64::MAX
+        } else {
+            self.ric.saturating_sub(self.min_abs_delta as u64)
+        }
     }
 }
 impl EncSlotExtra for DynEncExtra {
     const EMPTY: Self = Self { ric: 0, sens_mask: 0, min_abs_delta: 0, refs_len: 0 };
 }
-compact_items! {
-    #[derive(Clone, Copy, Debug)]
-    struct EncSecSlot<E: EncSlotExtra = StaticEncExtra> {
-        sig: u64, kv_off: u32, wire_off: u32, meta_off: u16, wire_len: u16, hdr_len: u8, hdr_pfx_len: u8, valid: bool, extra: E,
-    }
+
+#[derive(Clone, Copy, Debug)]
+struct EncSecSlot<E: EncSlotExtra = StaticEncExtra> {
+    sig: u64,
+    kv_off: u32,
+    wire_off: u32,
+    meta_off: u16,
+    wire_len: u16,
+    hdr_len: u8,
+    hdr_pfx_len: u8,
+    valid: bool,
+    extra: E,
 }
+
 impl<E: EncSlotExtra> EncSecSlot<E> {
     const EMPTY: Self = Self { sig: 0, kv_off: 0, wire_off: 0, meta_off: 0, wire_len: 0, hdr_len: 0, hdr_pfx_len: 0, valid: false, extra: E::EMPTY };
 }
@@ -291,13 +378,32 @@ fn pooled_kv_matches(buf: &[u8], kv_meta: &[u32], (kv_off, wire_off, meta_off): 
 }
 impl<E: EncSlotExtra> Lru4ArenaSlot for EncSecSlot<E> {
     const EMPTY: Self = Self::EMPTY;
-    impl_fns! {
-        #[inline(always)] fn is_live(&self) -> bool { self.valid }
-        #[inline(always)] fn invalidate(&mut self) { self.valid = false; }
-        #[inline(always)] fn buf_span(&self) -> (usize, usize) { (self.kv_off as usize, (self.wire_off as usize).saturating_sub(self.kv_off as usize) + (self.hdr_pfx_len as usize) + (self.wire_len as usize)) }
-        #[inline(always)] fn aux_span(&self) -> (usize, usize) { (self.meta_off as usize, self.hdr_len as usize) }
-        #[inline(always)] fn set_buf_off(&mut self, new_off: usize) { let kv_len = self.wire_off.saturating_sub(self.kv_off); self.kv_off = new_off as u32; self.wire_off = (new_off as u32) + kv_len; }
-        #[inline(always)] fn set_aux_off(&mut self, new_off: usize) { self.meta_off = new_off as u16; }
+
+    #[inline(always)]
+    fn is_live(&self) -> bool {
+        self.valid
+    }
+    #[inline(always)]
+    fn invalidate(&mut self) {
+        self.valid = false;
+    }
+    #[inline(always)]
+    fn buf_span(&self) -> (usize, usize) {
+        (self.kv_off as usize, (self.wire_off as usize).saturating_sub(self.kv_off as usize) + (self.hdr_pfx_len as usize) + (self.wire_len as usize))
+    }
+    #[inline(always)]
+    fn aux_span(&self) -> (usize, usize) {
+        (self.meta_off as usize, self.hdr_len as usize)
+    }
+    #[inline(always)]
+    fn set_buf_off(&mut self, new_off: usize) {
+        let kv_len = self.wire_off.saturating_sub(self.kv_off);
+        self.kv_off = new_off as u32;
+        self.wire_off = (new_off as u32) + kv_len;
+    }
+    #[inline(always)]
+    fn set_aux_off(&mut self, new_off: usize) {
+        self.meta_off = new_off as u16;
     }
 }
 #[cold]
@@ -330,10 +436,18 @@ impl<E: EncSlotExtra, const SETS: usize, const SLOTS: usize> EncSecArenaExt<E> f
     fn slot_matches(&self, slot: &EncSecSlot<E>, headers: &[(&[u8], &[u8])], extra_ok: impl FnOnce(&E) -> bool) -> bool {
         slot.valid && (slot.hdr_len as usize) == headers.len() && extra_ok(&slot.extra) && self.kv_matches(slot, headers)
     }
-    impl_fns! {
-        #[inline(always)] fn wire_slice(&self, slot: &EncSecSlot<E>, framed: bool) -> &[u8] { let w0 = slot.wire_off as usize; if framed { &self.buf[w0..w0 + (slot.hdr_pfx_len as usize) + (slot.wire_len as usize)]
-        } else { let start = w0 + (slot.hdr_pfx_len as usize); &self.buf[start..start + (slot.wire_len as usize)] } }
+
+    #[inline(always)]
+    fn wire_slice(&self, slot: &EncSecSlot<E>, framed: bool) -> &[u8] {
+        let w0 = slot.wire_off as usize;
+        if framed {
+            &self.buf[w0..w0 + (slot.hdr_pfx_len as usize) + (slot.wire_len as usize)]
+        } else {
+            let start = w0 + (slot.hdr_pfx_len as usize);
+            &self.buf[start..start + (slot.wire_len as usize)]
+        }
     }
+
     #[cold]
     #[inline(never)]
     fn pack_enc_slot(
@@ -391,9 +505,12 @@ impl EncSecCache {
             ((sec.hdr_pfx_len as usize) + (sec.wire_len as usize), exp)
         })
     }
-    impl_fns! {
-        #[inline(always)] fn mru_wire_framed(&self) -> &[u8] { self.arena.wire_slice(&self.arena.slots[(self.last_slot as usize) & (ENC_SEC_SLOTS - 1)], true) }
+
+    #[inline(always)]
+    fn mru_wire_framed(&self) -> &[u8] {
+        self.arena.wire_slice(&self.arena.slots[(self.last_slot as usize) & (ENC_SEC_SLOTS - 1)], true)
     }
+
     #[cold]
     #[inline(never)]
     fn mark_mru_validated_resp(&mut self, headers: &[(&[u8], &[u8])], use_huff: bool, expected_body: Option<u64>, total_size: u64) {
@@ -436,12 +553,21 @@ impl EncSecCache {
         }
     }
 }
-compact_items! {
-    #[derive(Clone, Debug)]
-    struct TplBase {
-        valid: bool, pfx_hdr_len: u8, sfx_hdr_len: u8, var_name_len: u8, var_name_wire_len: u8, var_flags: u8, sens_mask: u32, var_name: [u8; LIT_NAME_MAX], var_name_wire: [u8; LIT_NAME_WIRE_MAX], kv: SecKv,
-    }
+
+#[derive(Clone, Debug)]
+struct TplBase {
+    valid: bool,
+    pfx_hdr_len: u8,
+    sfx_hdr_len: u8,
+    var_name_len: u8,
+    var_name_wire_len: u8,
+    var_flags: u8,
+    sens_mask: u32,
+    var_name: [u8; LIT_NAME_MAX],
+    var_name_wire: [u8; LIT_NAME_WIRE_MAX],
+    kv: SecKv,
 }
+
 impl TplBase {
     #[cold]
     #[inline(never)]
@@ -466,11 +592,22 @@ impl TplBase {
             && (self.pfx_hdr_len as usize) + 1 + (self.sfx_hdr_len as usize) == headers.len()
             && kv_matches_split(&self.kv, &headers[..self.pfx_hdr_len as usize], &headers[self.pfx_hdr_len as usize + 1..])
     }
-    impl_fns! {
-        #[inline(always)] fn var_name_matches(&self, name: &[u8]) -> bool { self.var_name_wire_len != 0 && (self.var_name_len as usize) == name.len() && eq_bytes_eqlen(&self.var_name[..name.len()], name) }
-        #[inline(always)] fn try_push_static_exact(&self, buf: &mut [u8], pos: &mut usize, name: &[u8], value: &[u8]) -> Option<bool> { if (self.var_flags & TPL_VAR_STATIC_EXACT) != 0 && value.len() <= 47
-        && let Some((s_idx, true)) = static_lookup(name, value) { return Some(push_short_prefixed(buf, pos, s_idx as u64, 63, 0xc0)); } None }
+
+    #[inline(always)]
+    fn var_name_matches(&self, name: &[u8]) -> bool {
+        self.var_name_wire_len != 0 && (self.var_name_len as usize) == name.len() && eq_bytes_eqlen(&self.var_name[..name.len()], name)
     }
+    #[inline(always)]
+    fn try_push_static_exact(&self, buf: &mut [u8], pos: &mut usize, name: &[u8], value: &[u8]) -> Option<bool> {
+        if (self.var_flags & TPL_VAR_STATIC_EXACT) != 0
+            && value.len() <= 47
+            && let Some((s_idx, true)) = static_lookup(name, value)
+        {
+            return Some(push_short_prefixed(buf, pos, s_idx as u64, 63, 0xc0));
+        }
+        None
+    }
+
     #[inline(always)]
     fn push_var_wire_and_val(&self, val_cache: &mut Option<Box<ValWireTable>>, buf: &mut [u8], pos: &mut usize, value: &[u8], val_hash: u64, (never, use_huff): (bool, bool)) -> bool {
         let vnwl = self.var_name_wire_len as usize;
@@ -483,10 +620,17 @@ impl TplBase {
             ValWireTable::push_val_hashed(val_cache, val_hash, buf, pos, value, use_huff)
         }
     }
-    impl_fns! {
-        #[inline(always)] fn push_suffix(buf: &mut [u8], pos: &mut usize, swire: &[u8]) -> bool { ret_if!(swire.is_empty(), true); let end = *pos + swire.len(); ret_if!(end > buf.len(), false);
-        buf[*pos..end].copy_from_slice(swire); *pos = end; true }
+
+    #[inline(always)]
+    fn push_suffix(buf: &mut [u8], pos: &mut usize, swire: &[u8]) -> bool {
+        ret_if!(swire.is_empty(), true);
+        let end = *pos + swire.len();
+        ret_if!(end > buf.len(), false);
+        buf[*pos..end].copy_from_slice(swire);
+        *pos = end;
+        true
     }
+
     #[inline]
     fn commit_meta(&mut self, var_idx: usize, hdr_len: usize, (vnl, vnwl, var_flags): (u8, u8, u8), sens_mask: u32) {
         (self.valid, self.pfx_hdr_len, self.sfx_hdr_len, self.var_name_len, self.var_name_wire_len, self.var_flags, self.sens_mask) = (true, var_idx as u8, (hdr_len - 1 - var_idx) as u8, vnl, vnwl, var_flags, sens_mask);
@@ -506,28 +650,61 @@ trait TemplateSlot {
     fn new_slot() -> Self;
 }
 impl TemplateSlot for EncTemplate {
-    impl_fns! {
-        #[inline(always)] fn base(&self) -> &TplBase { &self.base }
-        #[cold] #[inline(never)] fn new_slot() -> Self {
-        Self { base: TplBase::new(), use_huff: false, pfx_wire_len: 0, sfx_wire_len: 0, last_var_hash: 0, wire: alloc::vec![0u8; ENC_TPL_WIRE_MAX].into_boxed_slice() } }
+    #[inline(always)]
+    fn base(&self) -> &TplBase {
+        &self.base
+    }
+    #[cold]
+    #[inline(never)]
+    fn new_slot() -> Self {
+        Self { base: TplBase::new(), use_huff: false, pfx_wire_len: 0, sfx_wire_len: 0, last_var_hash: 0, wire: alloc::vec![0u8; ENC_TPL_WIRE_MAX].into_boxed_slice() }
     }
 }
 #[derive(Clone, Debug)]
 struct TemplateSet<T> {
-    last: u8,
-    lru: [u8; TPL_SLOTS],
+    lru: Lru4,
     slots: [T; TPL_SLOTS],
 }
 impl<T: TemplateSlot> TemplateSet<T> {
-    impl_fns! {
-        #[inline(always)] fn alloc_boxed() -> Box<Self> { crate::alloc_boxed_cold(|| Self { last: 0, lru: [0, 1, 2, 3], slots: core::array::from_fn(|_| T::new_slot()) }) }
-        #[inline(always)] fn promote(&mut self, slot: usize) { let s = slot as u8; self.last = s; if self.lru[0] != s && let Some(pos) = self.lru.iter().position(|&x| x == s) { self.lru[..=pos].rotate_right(1); } }
+    #[inline(always)]
+    fn alloc_boxed() -> Box<Self> {
+        crate::alloc_boxed_cold(|| Self { lru: Lru4::INIT, slots: core::array::from_fn(|_| T::new_slot()) })
     }
-    impl_fns! {
-        #[inline(always)] fn victim(&self) -> usize { self.slots.iter().position(|s| !s.base().valid).unwrap_or(self.lru[TPL_SLOTS - 1] as usize) }
-        #[inline(always)] fn find_slot_matching(&self, mut matches: impl FnMut(&T) -> bool) -> Option<usize> { self.slots.iter().position(&mut matches) }
-        #[inline(always)] fn find_and_promote(&mut self, mut matches: impl FnMut(&T) -> bool) -> Option<usize> { let last_i = (self.last as usize) & (TPL_SLOTS - 1);
-        ret_if!(matches(&self.slots[last_i]), Some(last_i)); for step in 1..TPL_SLOTS { let ti = (last_i + step) & (TPL_SLOTS - 1); if matches(&self.slots[ti]) { self.promote(ti); return Some(ti); } } None }
+    #[inline(always)]
+    fn last_slot(&self) -> usize {
+        self.lru.slot(0)
+    }
+    #[inline(always)]
+    fn promote(&mut self, slot: usize) {
+        if self.lru.slot(0) != slot {
+            for ord in 1..TPL_SLOTS {
+                if self.lru.slot(ord) == slot {
+                    self.lru.promote(ord);
+                    break;
+                }
+            }
+        }
+    }
+    #[inline(always)]
+    fn victim(&self) -> usize {
+        self.slots.iter().position(|s| !s.base().valid).unwrap_or_else(|| self.lru.victim())
+    }
+    #[inline(always)]
+    fn find_slot_matching(&self, mut matches: impl FnMut(&T) -> bool) -> Option<usize> {
+        self.slots.iter().position(&mut matches)
+    }
+    #[inline(always)]
+    fn find_and_promote(&mut self, mut matches: impl FnMut(&T) -> bool) -> Option<usize> {
+        let first = self.lru.slot(0);
+        ret_if!(matches(&self.slots[first]), Some(first));
+        for ord in 1..TPL_SLOTS {
+            let ti = self.lru.slot(ord);
+            if matches(&self.slots[ti]) {
+                self.lru.promote(ord);
+                return Some(ti);
+            }
+        }
+        None
     }
 }
 #[repr(C, align(64))]
@@ -549,9 +726,12 @@ struct ValWireTable {
     slots: Box<[ValWireSlot]>,
 }
 impl ValWireTable {
-    impl_fns! {
-        #[cold] #[inline(never)] fn alloc_boxed() -> Box<Self> { Box::new(Self { tags: [0; VAL_WIRE_SETS], slots: crate::alloc_boxed_slice_cold(ValWireSlot::EMPTY, VAL_WIRE_SETS * VAL_WIRE_WAYS) }) }
+    #[cold]
+    #[inline(never)]
+    fn alloc_boxed() -> Box<Self> {
+        Box::new(Self { tags: [0; VAL_WIRE_SETS], slots: crate::alloc_boxed_slice_cold(ValWireSlot::EMPTY, VAL_WIRE_SETS * VAL_WIRE_WAYS) })
     }
+
     #[cold]
     #[inline(never)]
     fn push_val_miss(cache: &mut Option<Box<Self>>, val_hash: u64, buf: &mut [u8], pos: &mut usize, value: &[u8], use_huff: bool) -> bool {
@@ -609,17 +789,29 @@ impl ValWireTable {
     }
 }
 type DynSecEntry = EncSecSlot<DynEncExtra>;
-compact_items! {
-    #[derive(Clone, Debug)]
-    struct DynSecTemplate {
-        base: TplBase, dyn_base: u64, ric: u64, min_ref: u64, var_name_hash: u64, var_name_abs: u64, pfx_wire_len: u8, sfx_wire_len: u8, refs_len: u8, var_use_huff: bool, refs: [u64; SEC_KV_HDR_MAX],
-        wire: [u8; DYN_TPL_WIRE_MAX],
-    }
+
+#[derive(Clone, Debug)]
+struct DynSecTemplate {
+    base: TplBase,
+    dyn_base: u64,
+    ric: u64,
+    min_ref: u64,
+    var_name_hash: u64,
+    var_name_abs: u64,
+    pfx_wire_len: u8,
+    sfx_wire_len: u8,
+    refs_len: u8,
+    var_use_huff: bool,
+    refs: [u64; SEC_KV_HDR_MAX],
+    wire: [u8; DYN_TPL_WIRE_MAX],
 }
+
 impl TemplateSlot for DynSecTemplate {
-    impl_fns! {
-        #[inline(always)] fn base(&self) -> &TplBase { &self.base }
+    #[inline(always)]
+    fn base(&self) -> &TplBase {
+        &self.base
     }
+
     #[cold]
     #[inline(never)]
     fn new_slot() -> Self {
@@ -661,11 +853,18 @@ fn set_tpl_mask(mask: &mut u32, headers: &[(&[u8], &[u8])], is_tpl: bool) {
 fn has_tpl_mask(mask: u32, headers: &[(&[u8], &[u8])]) -> bool {
     mask != 0 && (mask & tpl_shape_bit(headers)) != 0
 }
-impl_fns! {
-    #[inline(always)] fn fast_val_hash(value: &[u8], seed: u64) -> u64 { if let (Some(&f8), Some(&l8)) = (value.first_chunk::<8>(), value.last_chunk::<8>()) {
-    let h = (u64::from_ne_bytes(f8) ^ u64::from_ne_bytes(l8).rotate_left(19) ^ seed ^ (value.len() as u64)).wrapping_mul(0x9e37_79b9_7f4a_7c15); h ^ (h >> 33) } else { hash_bytes_wy::<false>(value, seed) } }
+
+#[inline(always)]
+fn fast_val_hash(value: &[u8], seed: u64) -> u64 {
+    if let (Some(&f8), Some(&l8)) = (value.first_chunk::<8>(), value.last_chunk::<8>()) {
+        let h = (u64::from_ne_bytes(f8) ^ u64::from_ne_bytes(l8).rotate_left(19) ^ seed ^ (value.len() as u64)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h ^ (h >> 33)
+    } else {
+        hash_bytes_wy::<false>(value, seed)
+    }
 }
-const DYN_VAR_SETS: usize = 32;
+
+const DYN_VAR_SETS: usize = 64;
 const DYN_VAR_WAYS: usize = 4;
 const DYN_VAR_VAL_MAX: usize = 32;
 const DYN_VAR_WIRE_MAX: usize = 40;
@@ -695,15 +894,29 @@ struct DynTplVarCache {
     slots: [DynTplVarSlot; DYN_VAR_SETS * DYN_VAR_WAYS],
 }
 impl DynTplVarCache {
-    impl_fns! {
-        #[inline(always)] fn alloc_boxed() -> Box<Self> { crate::alloc_boxed_cold(|| Self { slot_idx: u8::MAX, flags: 0, dyn_ic: u64::MAX, dropped: u64::MAX, drain_before: u64::MAX, peer_cap: 0,
-        tags: [0; DYN_VAR_SETS], slots: [DynTplVarSlot::EMPTY; DYN_VAR_SETS * DYN_VAR_WAYS], }) }
+    #[inline(always)]
+    fn alloc_boxed() -> Box<Self> {
+        crate::alloc_boxed_cold(|| Self {
+            slot_idx: u8::MAX,
+            flags: 0,
+            dyn_ic: u64::MAX,
+            dropped: u64::MAX,
+            drain_before: u64::MAX,
+            peer_cap: 0,
+            tags: [0; DYN_VAR_SETS],
+            slots: [DynTplVarSlot::EMPTY; DYN_VAR_SETS * DYN_VAR_WAYS],
+        })
     }
-    impl_fns! {
-        #[inline(always)] fn env_flags(use_huff: bool, has_enc_stream: bool) -> u8 { u8::from(use_huff) | (u8::from(has_enc_stream) << 1) }
-        #[inline(always)] fn matches_env(&self, ti: u8, flags: u8, dyn_ic: u64, dropped: u64, drain_before: u64, peer_cap: usize) -> bool {
-        self.slot_idx == ti && self.flags == flags && self.dyn_ic == dyn_ic && self.dropped == dropped && drain_before <= self.drain_before && self.peer_cap == peer_cap }
+
+    #[inline(always)]
+    fn env_flags(use_huff: bool, has_enc_stream: bool) -> u8 {
+        u8::from(use_huff) | (u8::from(has_enc_stream) << 1)
     }
+    #[inline(always)]
+    fn matches_env(&self, ti: u8, flags: u8, dyn_ic: u64, dropped: u64, drain_before: u64, peer_cap: usize) -> bool {
+        self.slot_idx == ti && self.flags == flags && self.dyn_ic == dyn_ic && self.dropped == dropped && drain_before <= self.drain_before && self.peer_cap == peer_cap
+    }
+
     #[inline(always)]
     fn lookup(&self, vh: u64, value: &[u8], max_abs: u64) -> Option<&DynTplVarSlot> {
         let vl = value.len();
@@ -744,13 +957,20 @@ impl DynTplVarCache {
         crate::swar_set_u16x4(&mut self.tags[set_idx], victim, tag);
     }
 }
-compact_items! {
-    #[derive(Clone, Debug)]
-    struct DynSecCache {
-        drain_before: u64, mru_ric: u64, tpl_shape_mask: u32, last_slot: u8, mru_refs_len: u8, tpl: Option<Box<TemplateSet<DynSecTemplate>>>, var_cache: Option<Box<DynTplVarCache>>,
-        arena: Lru4SectionArena<DynSecEntry, u32, ENC_SEC_SETS, ENC_SEC_SLOTS>, refs: Box<[DynSecRefs]>,
-    }
+
+#[derive(Clone, Debug)]
+struct DynSecCache {
+    drain_before: u64,
+    mru_ric: u64,
+    tpl_shape_mask: u32,
+    last_slot: u8,
+    mru_refs_len: u8,
+    tpl: Option<Box<TemplateSet<DynSecTemplate>>>,
+    var_cache: Option<Box<DynTplVarCache>>,
+    arena: Lru4SectionArena<DynSecEntry, u32, ENC_SEC_SETS, ENC_SEC_SLOTS>,
+    refs: Box<[DynSecRefs]>,
 }
+
 #[derive(Clone, Debug)]
 struct EncodeLitCache {
     tpl_shape_mask: u32,
@@ -761,9 +981,16 @@ struct EncodeLitCache {
     sections: EncSecCache,
 }
 impl EncodeLitCache {
-    impl_fns! {
-        #[inline(always)] fn alloc_boxed(seed: u64) -> Box<Self> { crate::alloc_boxed_cold(|| Self { seed, tpl_shape_mask: 0, tpl_staged_slot: u8::MAX,
-        sections: EncSecCache { last_slot: 0, arena: Lru4SectionArena::new() }, stage: alloc::vec![0u8; STAGE_BUF_LEN].into_boxed_slice(), tpl: None, }) }
+    #[inline(always)]
+    fn alloc_boxed(seed: u64) -> Box<Self> {
+        crate::alloc_boxed_cold(|| Self {
+            seed,
+            tpl_shape_mask: 0,
+            tpl_staged_slot: u8::MAX,
+            sections: EncSecCache { last_slot: 0, arena: Lru4SectionArena::new() },
+            stage: alloc::vec![0u8; STAGE_BUF_LEN].into_boxed_slice(),
+            tpl: None,
+        })
     }
 }
 impl DynSecCache {
@@ -781,9 +1008,14 @@ impl DynSecCache {
             arena: Lru4SectionArena::new(),
         })
     }
-    impl_fns! {
-        #[inline(always)] fn set_mru(&mut self, idx: usize) { self.last_slot = idx as u8; let extra = self.arena.slots[idx].extra; (self.mru_ric, self.mru_refs_len) = (extra.ric, extra.refs_len); }
+
+    #[inline(always)]
+    fn set_mru(&mut self, idx: usize) {
+        self.last_slot = idx as u8;
+        let extra = self.arena.slots[idx].extra;
+        (self.mru_ric, self.mru_refs_len) = (extra.ric, extra.refs_len);
     }
+
     #[inline(always)]
     fn lookup_mru(&self, headers: &[(&[u8], &[u8])], sens_mask: u32, drain_before: u64) -> Option<(usize, &DynSecEntry)> {
         let slot_idx = (self.last_slot as usize) & (ENC_SEC_SLOTS - 1);
@@ -896,10 +1128,19 @@ fn push_str_buf(buf: &mut [u8], pos: &mut usize, out: &mut dyn ByteSink, input: 
     encode_string_prefixed(input, prefix_bits, h_bit, pfx, use_huff, out).map_err(H3Error::from)?;
     Ok(true)
 }
-impl_fns! {
-    #[inline(always)] fn prepend_headers_prefix(buf: &mut [u8], payload_start: usize, len: usize) -> usize { if len <= 63 { (buf[payload_start - 2], buf[payload_start - 1]) = (0x01, len as u8); payload_start - 2
-    } else { let b = ((len as u16) | 0x4000).to_be_bytes(); (buf[payload_start - 3], buf[payload_start - 2], buf[payload_start - 1]) = (0x01, b[0], b[1]); payload_start - 3 } }
+
+#[inline(always)]
+fn prepend_headers_prefix(buf: &mut [u8], payload_start: usize, len: usize) -> usize {
+    if len <= 63 {
+        (buf[payload_start - 2], buf[payload_start - 1]) = (0x01, len as u8);
+        payload_start - 2
+    } else {
+        let b = ((len as u16) | 0x4000).to_be_bytes();
+        (buf[payload_start - 3], buf[payload_start - 2], buf[payload_start - 1]) = (0x01, b[0], b[1]);
+        payload_start - 3
+    }
 }
+
 #[inline]
 fn write_framed_via_stack(push_meta: Option<(u64, usize)>, out: &mut dyn ByteSink, mut encode: impl FnMut(&mut dyn ByteSink) -> Result<usize, H3Error>) -> Result<usize, H3Error> {
     if let Some((push_id, max_payload)) = push_meta {
@@ -955,15 +1196,33 @@ struct EncoderDynState {
     tpl_buf: [u8; DYN_TPL_BUF_LEN],
 }
 impl EncoderDynState {
-    impl_fns! {
-        #[inline(always)] fn find_inline(&self, sid: u64) -> Option<usize> { let mut m = if sid == u64::MAX { 0 } else { self.inline_mask }; while m != 0 { let i = m.trailing_zeros() as usize; m &= m - 1;
-        ret_if!(self.inline_slots[i].sid == sid, Some(i)); } None }
-        #[inline(always)] fn set_inline_slot(&mut self, idx: usize, sid: u64, ric: u64, refs: &[u64]) { let bit = 1u16 << idx; self.inline_mask |= bit; self.inline_uncommitted_mask |= bit;
-        let s = &mut self.inline_slots[idx]; (s.sid, s.ric, s.refs_len, s.count, s.committed_count) = (sid, ric, refs.len() as u8, 1, 0); s.refs[..refs.len()].copy_from_slice(refs); }
+    #[inline(always)]
+    fn find_inline(&self, sid: u64) -> Option<usize> {
+        let mut m = if sid == u64::MAX { 0 } else { self.inline_mask };
+        while m != 0 {
+            let i = m.trailing_zeros() as usize;
+            m &= m - 1;
+            ret_if!(self.inline_slots[i].sid == sid, Some(i));
+        }
+        None
     }
-    impl_fns! {
-        #[inline(always)] fn clear_inline_slot(&mut self, idx: usize) { let bit = !(1u16 << idx); self.inline_mask &= bit; self.inline_uncommitted_mask &= bit; }
+    #[inline(always)]
+    fn set_inline_slot(&mut self, idx: usize, sid: u64, ric: u64, refs: &[u64]) {
+        let bit = 1u16 << idx;
+        self.inline_mask |= bit;
+        self.inline_uncommitted_mask |= bit;
+        let s = &mut self.inline_slots[idx];
+        (s.sid, s.ric, s.refs_len, s.count, s.committed_count) = (sid, ric, refs.len() as u8, 1, 0);
+        s.refs[..refs.len()].copy_from_slice(refs);
     }
+
+    #[inline(always)]
+    fn clear_inline_slot(&mut self, idx: usize) {
+        let bit = !(1u16 << idx);
+        self.inline_mask &= bit;
+        self.inline_uncommitted_mask &= bit;
+    }
+
     #[inline(always)]
     fn check_admit(&mut self, pair_hash: u64) -> bool {
         let sig = ((pair_hash as u32) ^ ((pair_hash >> 32) as u32)) | 1;
@@ -979,33 +1238,52 @@ impl EncoderDynState {
             false
         }
     }
-    impl_fns! {
-        #[inline(always)] fn alloc_boxed() -> Box<Self> { crate::alloc_boxed_cold(|| Self { inline_mask: 0, inline_uncommitted_mask: 0, tpl_staged_slot: u8::MAX,
-        inline_slots: [InlineStreamSlot::EMPTY; INLINE_STREAMS], refs: None, dyn_admit: None, tpl_buf: [0; DYN_TPL_BUF_LEN], }) }
+
+    #[inline(always)]
+    fn alloc_boxed() -> Box<Self> {
+        crate::alloc_boxed_cold(|| Self {
+            inline_mask: 0,
+            inline_uncommitted_mask: 0,
+            tpl_staged_slot: u8::MAX,
+            inline_slots: [InlineStreamSlot::EMPTY; INLINE_STREAMS],
+            refs: None,
+            dyn_admit: None,
+            tpl_buf: [0; DYN_TPL_BUF_LEN],
+        })
     }
 }
-compact_items! {
-    /// RFC 9204 QPACK encoder with static/dynamic tables, O(1) KRC/blocked-stream gating, reference tracking, and Huffman compression.
-    ///
-    /// ```
-    /// use marbhttp_h3::{qpack::{QpackDecoder, QpackEncoder, QpackScratch}, SliceSink};
-    ///
-    /// let mut enc = QpackEncoder::with_seed(0, true, 0x42);
-    /// let mut buf = [0u8; 64];
-    /// let mut sink = SliceSink::new(&mut buf);
-    /// let n = enc.encode_field_section_into(&[(b":method", b"GET"), (b":path", b"/")], &mut sink, None).unwrap();
-    /// let mut dec = QpackDecoder::with_seed(0, 0, 0x42);
-    /// let mut sc = QpackScratch::new();
-    /// assert_eq!(dec.decode_field_section(&buf[..n], &mut sc, 4096).unwrap(), 0);
-    /// assert_eq!(sc.len(), 2);
-    /// ```
-    #[derive(Clone, Debug)]
-    pub struct QpackEncoder {
-        dynamic: QpackDynamicTable, peer_max_table_capacity: usize, use_huffman: bool, announced_capacity: usize, known_received_count: u64, max_blocked_streams: u64, max_tracked_sections: usize,
-        total_unacked_sections: usize, blocked_streams_count: u64, lit_cache: Option<Box<EncodeLitCache>>, val_cache: Option<Box<ValWireTable>>, dyn_sec: Option<Box<DynSecCache>>,
-        dyn_state: Option<Box<EncoderDynState>>,
-    }
+
+/// RFC 9204 QPACK encoder with static/dynamic tables, O(1) KRC/blocked-stream gating, reference tracking, and Huffman compression.
+///
+/// ```
+/// use marbhttp_h3::{qpack::{QpackDecoder, QpackEncoder, QpackScratch}, SliceSink};
+///
+/// let mut enc = QpackEncoder::with_seed(0, true, 0x42);
+/// let mut buf = [0u8; 64];
+/// let mut sink = SliceSink::new(&mut buf);
+/// let n = enc.encode_field_section_into(&[(b":method", b"GET"), (b":path", b"/")], &mut sink, None).unwrap();
+/// let mut dec = QpackDecoder::with_seed(0, 0, 0x42);
+/// let mut sc = QpackScratch::new();
+/// assert_eq!(dec.decode_field_section(&buf[..n], &mut sc, 4096).unwrap(), 0);
+/// assert_eq!(sc.len(), 2);
+/// ```
+#[derive(Clone, Debug)]
+pub struct QpackEncoder {
+    dynamic: QpackDynamicTable,
+    peer_max_table_capacity: usize,
+    use_huffman: bool,
+    announced_capacity: usize,
+    known_received_count: u64,
+    max_blocked_streams: u64,
+    max_tracked_sections: usize,
+    total_unacked_sections: usize,
+    blocked_streams_count: u64,
+    lit_cache: Option<Box<EncodeLitCache>>,
+    val_cache: Option<Box<ValWireTable>>,
+    dyn_sec: Option<Box<DynSecCache>>,
+    dyn_state: Option<Box<EncoderDynState>>,
 }
+
 pub(crate) static EMPTY_STATIC_ENCODER: QpackEncoder = QpackEncoder::EMPTY_STATIC;
 macro_rules! qpack_enc_methods {
     (@const $($doc:literal $name:ident -> $ret:ty = |$s:ident| $body:expr;)*) => {$(
@@ -1065,13 +1343,25 @@ impl QpackEncoder {
         "Encodes `headers` for `stream_id` with both per-header [`IndexingMode`] and dynamic-table reference tracking." encode_field_section_for_stream_with_modes(stream_id: u64, headers: &[(&[u8], &[u8],
             IndexingMode)]) => encode_field_section_for_stream_with_modes_into(stream_id, headers);
     }
-    impl_fns! {
-        #[doc = "Creates a new [`QpackEncoder`] with `max_table_capacity` (`0` for static+literal only) and optional Huffman."]
-        #[inline] pub fn new(max_table_capacity: usize, use_huffman: bool) -> Self { Self::with_seed(max_table_capacity, use_huffman, crate::default_hash_seed()) }
-        #[doc = "Creates a new [`QpackEncoder`] with an explicit hash `seed` for collision-resistant dynamic table indexing."] #[inline]
-        pub fn with_seed(max_table_capacity: usize, use_huffman: bool, seed: u64) -> Self { Self { dynamic: QpackDynamicTable::with_seed(max_table_capacity, seed), peer_max_table_capacity: max_table_capacity,
-        use_huffman, max_blocked_streams: u64::MAX, max_tracked_sections: DEFAULT_MAX_TRACKED_SECTIONS, ..Self::EMPTY_STATIC } }
+
+    #[doc = "Creates a new [`QpackEncoder`] with `max_table_capacity` (`0` for static+literal only) and optional Huffman."]
+    #[inline]
+    pub fn new(max_table_capacity: usize, use_huffman: bool) -> Self {
+        Self::with_seed(max_table_capacity, use_huffman, crate::default_hash_seed())
     }
+    #[doc = "Creates a new [`QpackEncoder`] with an explicit hash `seed` for collision-resistant dynamic table indexing."]
+    #[inline]
+    pub fn with_seed(max_table_capacity: usize, use_huffman: bool, seed: u64) -> Self {
+        Self {
+            dynamic: QpackDynamicTable::with_seed(max_table_capacity, seed),
+            peer_max_table_capacity: max_table_capacity,
+            use_huffman,
+            max_blocked_streams: u64::MAX,
+            max_tracked_sections: DEFAULT_MAX_TRACKED_SECTIONS,
+            ..Self::EMPTY_STATIC
+        }
+    }
+
     #[inline(always)]
     fn stream_ref_info(&self, sid: u64) -> (usize, u64) {
         if self.total_unacked_sections == 0 {
@@ -1087,11 +1377,20 @@ impl QpackEncoder {
             (0, 0)
         }
     }
-    impl_fns! {
-        #[inline] pub(crate) const fn needs_capacity_announcement(&self) -> bool { self.announced_capacity != self.dynamic.capacity() }
-        #[inline(always)] pub(crate) const fn is_static_only(&self) -> bool { ((self.dynamic.capacity() as u64) | (self.announced_capacity as u64) | self.dynamic.insert_count()) == 0 }
-        #[inline(always)] const fn can_encode_ric(&self) -> bool { self.peer_max_table_capacity >= QPACK_ENTRY_OVERHEAD }
+
+    #[inline]
+    pub(crate) const fn needs_capacity_announcement(&self) -> bool {
+        self.announced_capacity != self.dynamic.capacity()
     }
+    #[inline(always)]
+    pub(crate) const fn is_static_only(&self) -> bool {
+        ((self.dynamic.capacity() as u64) | (self.announced_capacity as u64) | self.dynamic.insert_count()) == 0
+    }
+    #[inline(always)]
+    const fn can_encode_ric(&self) -> bool {
+        self.peer_max_table_capacity >= QPACK_ENTRY_OVERHEAD
+    }
+
     #[inline(always)]
     fn invalidate_dyn_sec_below(&mut self, min_keep: u64, drain_before: Option<u64>) {
         if let Some(ds) = self.dyn_sec.as_deref_mut() {
@@ -1120,14 +1419,32 @@ impl QpackEncoder {
             d.tpl_staged_slot = u8::MAX;
         }
     }
-    impl_fns! {
-        #[inline(always)] fn invalidate_dyn_sec(&mut self) { self.invalidate_dyn_sec_below(u64::MAX, None); }
-        #[inline] fn invalidate_evicted_dyn_sec(&mut self, old_dropped: u64) { let (drain_before, new_dropped) = (self.dyn_drain_before(true), self.dynamic.dropped_count()); if new_dropped == old_dropped {
-        if let Some(ds) = self.dyn_sec.as_deref_mut() { ds.drain_before = drain_before; } } else { self.invalidate_dyn_sec_below(new_dropped, Some(drain_before)); } }
-        #[inline] fn ensure_capacity_announced(&mut self, out: &mut dyn ByteSink) -> Result<(), H3Error> { if self.announced_capacity != self.dynamic.capacity() {
-        encode_encoder_instruction_into(&QpackEncoderInstruction::SetDynamicTableCapacity(self.dynamic.capacity() as u64), self.use_huffman, out)?; self.announced_capacity = self.dynamic.capacity();
-        self.invalidate_dyn_sec(); } Ok(()) }
+
+    #[inline(always)]
+    fn invalidate_dyn_sec(&mut self) {
+        self.invalidate_dyn_sec_below(u64::MAX, None);
     }
+    #[inline]
+    fn invalidate_evicted_dyn_sec(&mut self, old_dropped: u64) {
+        let (drain_before, new_dropped) = (self.dyn_drain_before(true), self.dynamic.dropped_count());
+        if new_dropped == old_dropped {
+            if let Some(ds) = self.dyn_sec.as_deref_mut() {
+                ds.drain_before = drain_before;
+            }
+        } else {
+            self.invalidate_dyn_sec_below(new_dropped, Some(drain_before));
+        }
+    }
+    #[inline]
+    fn ensure_capacity_announced(&mut self, out: &mut dyn ByteSink) -> Result<(), H3Error> {
+        if self.announced_capacity != self.dynamic.capacity() {
+            encode_encoder_instruction_into(&QpackEncoderInstruction::SetDynamicTableCapacity(self.dynamic.capacity() as u64), self.use_huffman, out)?;
+            self.announced_capacity = self.dynamic.capacity();
+            self.invalidate_dyn_sec();
+        }
+        Ok(())
+    }
+
     #[cold]
     #[inline(never)]
     fn flush_uncommitted_refs(dynamic: &mut QpackDynamicTable, d: &mut EncoderDynState) {
@@ -1146,9 +1463,16 @@ impl QpackEncoder {
             s.committed_count = s.count;
         }
     }
-    impl_fns! {
-        #[inline(always)] fn flush_inline_refs(&mut self) { if let Some(d) = self.dyn_state.as_deref_mut() && d.inline_uncommitted_mask != 0 { Self::flush_uncommitted_refs(&mut self.dynamic, d); } }
+
+    #[inline(always)]
+    fn flush_inline_refs(&mut self) {
+        if let Some(d) = self.dyn_state.as_deref_mut()
+            && d.inline_uncommitted_mask != 0
+        {
+            Self::flush_uncommitted_refs(&mut self.dynamic, d);
+        }
     }
+
     #[doc = "Configures the encoder's dynamic table maximum capacity (RFC 9204 §3.2.2 leaves capacity unchanged if shrinking would evict referenced entries)."]
     pub fn set_max_table_capacity(&mut self, max_capacity: usize, encoder_stream_out: Option<&mut Vec<u8>>) {
         self.flush_inline_refs();
@@ -1160,14 +1484,25 @@ impl QpackEncoder {
             }
         }
     }
-    impl_fns! {
-        #[doc = "Configures the peer decoder's advertised `SETTINGS_QPACK_MAX_TABLE_CAPACITY` for RFC 9204 §4.5.1.1 RIC encoding without raising the local usable table cap."]
-        #[inline] pub fn set_peer_max_table_capacity(&mut self, peer_max_capacity: usize) { self.peer_max_table_capacity = peer_max_capacity; self.invalidate_dyn_sec(); }
-        #[doc = "Configures the peer's `SETTINGS_QPACK_BLOCKED_STREAMS` limit for RFC 9204 §2.1.2 KRC gating."]
-        #[inline] pub fn set_max_blocked_streams(&mut self, max_blocked_streams: u64) { self.max_blocked_streams = max_blocked_streams; self.invalidate_dyn_sec(); }
-        #[doc = "Configures the maximum total unacknowledged field sections tracked in `stream_refs` before falling back to `RIC = 0`."]
-        #[inline] pub fn set_max_tracked_sections(&mut self, max_tracked_sections: usize) { self.max_tracked_sections = max_tracked_sections; }
+
+    #[doc = "Configures the peer decoder's advertised `SETTINGS_QPACK_MAX_TABLE_CAPACITY` for RFC 9204 §4.5.1.1 RIC encoding without raising the local usable table cap."]
+    #[inline]
+    pub fn set_peer_max_table_capacity(&mut self, peer_max_capacity: usize) {
+        self.peer_max_table_capacity = peer_max_capacity;
+        self.invalidate_dyn_sec();
     }
+    #[doc = "Configures the peer's `SETTINGS_QPACK_BLOCKED_STREAMS` limit for RFC 9204 §2.1.2 KRC gating."]
+    #[inline]
+    pub fn set_max_blocked_streams(&mut self, max_blocked_streams: u64) {
+        self.max_blocked_streams = max_blocked_streams;
+        self.invalidate_dyn_sec();
+    }
+    #[doc = "Configures the maximum total unacknowledged field sections tracked in `stream_refs` before falling back to `RIC = 0`."]
+    #[inline]
+    pub fn set_max_tracked_sections(&mut self, max_tracked_sections: usize) {
+        self.max_tracked_sections = max_tracked_sections;
+    }
+
     #[doc = "Emits an RFC 9204 §4.3.4 `Duplicate` instruction for an existing dynamic table entry at `abs_idx` into any [`ByteSink`]."]
     #[inline(always)]
     pub fn duplicate<S: ByteSink + ?Sized>(&mut self, abs_idx: u64, encoder_stream_out: &mut S) -> Result<u64, H3Error> {
@@ -1219,11 +1554,22 @@ impl QpackEncoder {
         }
         Self::refresh_min_blocked(r, *blocked_streams_count);
     }
-    impl_fns! {
-        #[cold] #[inline(never)] fn advance_krc_slow(&mut self, new_krc: u64) { let Some(r) = self.dyn_state.as_deref_mut().and_then(|d| d.refs.as_deref_mut()).filter(|r| new_krc >= r.min_blocked_ric) else { return;
-        }; while let Some(entry) = r.ric_buckets.first_entry() { if *entry.key() > new_krc { break; } self.blocked_streams_count = self.blocked_streams_count.saturating_sub(entry.remove()); }
-        Self::refresh_min_blocked(r, self.blocked_streams_count); }
+
+    #[cold]
+    #[inline(never)]
+    fn advance_krc_slow(&mut self, new_krc: u64) {
+        let Some(r) = self.dyn_state.as_deref_mut().and_then(|d| d.refs.as_deref_mut()).filter(|r| new_krc >= r.min_blocked_ric) else {
+            return;
+        };
+        while let Some(entry) = r.ric_buckets.first_entry() {
+            if *entry.key() > new_krc {
+                break;
+            }
+            self.blocked_streams_count = self.blocked_streams_count.saturating_sub(entry.remove());
+        }
+        Self::refresh_min_blocked(r, self.blocked_streams_count);
     }
+
     #[inline]
     fn advance_krc(&mut self, new_krc: u64) {
         let old_krc = self.known_received_count;
@@ -1286,10 +1632,16 @@ impl QpackEncoder {
         }
         self.total_unacked_sections += 1;
     }
-    impl_fns! {
-        #[inline(always)] fn record_inline_at(&mut self, idx: usize, sid: u64, ric: u64, refs: &[u64]) { self.dyn_state.get_or_insert_with(EncoderDynState::alloc_boxed).set_inline_slot(idx, sid, ric, refs);
-        self.total_unacked_sections += 1; if ric > self.known_received_count { self.blocked_streams_count += 1; } }
+
+    #[inline(always)]
+    fn record_inline_at(&mut self, idx: usize, sid: u64, ric: u64, refs: &[u64]) {
+        self.dyn_state.get_or_insert_with(EncoderDynState::alloc_boxed).set_inline_slot(idx, sid, ric, refs);
+        self.total_unacked_sections += 1;
+        if ric > self.known_received_count {
+            self.blocked_streams_count += 1;
+        }
     }
+
     #[inline(never)]
     fn try_record_inline_multi(&mut self, sid: u64, ric: u64, refs: &[u64]) -> bool {
         let d = self.dyn_state.get_or_insert_with(EncoderDynState::alloc_boxed);
@@ -1328,13 +1680,26 @@ impl QpackEncoder {
         }
         self.try_record_inline_multi(sid, ric, refs)
     }
-    impl_fns! {
-        #[inline(always)] fn record_section_refs(&mut self, sid: u64, ric: u64, sec: SectionRef) { if sec.extra_refs.is_empty() && self.try_record_inline(sid, ric, &sec.inline_refs[..sec.inline_len as usize]) {
-        self.flush_inline_refs(); return; } self.record_section_refs_slow(sid, ric, sec); }
+
+    #[inline(always)]
+    fn record_section_refs(&mut self, sid: u64, ric: u64, sec: SectionRef) {
+        if sec.extra_refs.is_empty() && self.try_record_inline(sid, ric, &sec.inline_refs[..sec.inline_len as usize]) {
+            self.flush_inline_refs();
+            return;
+        }
+        self.record_section_refs_slow(sid, ric, sec);
     }
-    impl_fns! {
-        #[cold] #[inline(never)] fn release_inline_refs(dynamic: &mut QpackDynamicTable, refs: &[u64], cnt: u8) { for _ in 0..cnt { for &abs in refs { dynamic.adjust_ref(abs, false); } } }
+
+    #[cold]
+    #[inline(never)]
+    fn release_inline_refs(dynamic: &mut QpackDynamicTable, refs: &[u64], cnt: u8) {
+        for _ in 0..cnt {
+            for &abs in refs {
+                dynamic.adjust_ref(abs, false);
+            }
+        }
     }
+
     #[inline(always)]
     fn clear_inline_slot_at(&mut self, idx: usize) {
         if let Some(d) = self.dyn_state.as_deref_mut() {
@@ -1423,11 +1788,19 @@ impl QpackEncoder {
         }
         Ok(())
     }
-    impl_fns! {
-        #[doc = "Applies a single RFC 9204 §4.4 [`QpackDecoderInstruction`] from the peer's decoder stream in O(1) amortized time."] #[inline]
-        pub fn apply_decoder_instruction(&mut self, inst: QpackDecoderInstruction) -> Result<(), H3Error> { if let QpackDecoderInstruction::SectionAck(stream_id) = inst
-        && let Some(idx) = self.dyn_state.as_deref().and_then(|d| d.find_inline(stream_id)) { self.ack_inline_slot_at(idx); return Ok(()); } self.apply_decoder_instruction_slow(inst) }
+
+    #[doc = "Applies a single RFC 9204 §4.4 [`QpackDecoderInstruction`] from the peer's decoder stream in O(1) amortized time."]
+    #[inline]
+    pub fn apply_decoder_instruction(&mut self, inst: QpackDecoderInstruction) -> Result<(), H3Error> {
+        if let QpackDecoderInstruction::SectionAck(stream_id) = inst
+            && let Some(idx) = self.dyn_state.as_deref().and_then(|d| d.find_inline(stream_id))
+        {
+            self.ack_inline_slot_at(idx);
+            return Ok(());
+        }
+        self.apply_decoder_instruction_slow(inst)
     }
+
     #[doc = "Decodes and applies all complete RFC 9204 §4.4 decoder stream instructions in `buf`, returning bytes consumed."]
     #[inline(always)]
     pub fn feed_decoder_stream(&mut self, buf: &[u8]) -> Result<usize, H3Error> {
@@ -1464,11 +1837,16 @@ impl QpackEncoder {
         cache.drain_before = drain_before;
         cache.store(sig, headers, wire, (ric, min_abs, sens_mask, ref_rels, ref_abs, refs_len));
     }
-    impl_fns! {
-        #[inline(always)] fn dyn_drain_before(&self, has_enc_stream: bool) -> u64 {
-        if has_enc_stream && self.dynamic.len() >= 4 && self.dynamic.size().saturating_mul(4) >= self.dynamic.capacity().saturating_mul(3) { self.dynamic.dropped_count() + ((self.dynamic.len() as u64) >> 2) } else {
-        0 } }
+
+    #[inline(always)]
+    fn dyn_drain_before(&self, has_enc_stream: bool) -> u64 {
+        if has_enc_stream && self.dynamic.len() >= 4 && self.dynamic.size().saturating_mul(4) >= self.dynamic.capacity().saturating_mul(3) {
+            self.dynamic.dropped_count() + ((self.dynamic.len() as u64) >> 2)
+        } else {
+            0
+        }
     }
+
     #[inline(always)]
     fn set_dyn_tpl_mask(&mut self, headers: &[(&[u8], &[u8])], is_tpl: bool) {
         if let Some(ds_mut) = self.dyn_sec.as_deref_mut()
@@ -1480,6 +1858,24 @@ impl QpackEncoder {
     #[inline(always)]
     fn record_dyn_tpl_refs(&mut self, sid: u64, ric: u64, ti: usize, rlen: usize, extra_ref: Option<u64>) {
         let total_refs = rlen + usize::from(extra_ref.is_some());
+        if self.total_unacked_sections == 0 && sid != u64::MAX && total_refs <= INLINE_SECTION_REFS {
+            let d = self.dyn_state.get_or_insert_with(EncoderDynState::alloc_boxed);
+            d.inline_mask |= 1;
+            d.inline_uncommitted_mask |= 1;
+            let s = &mut d.inline_slots[0];
+            (s.sid, s.ric, s.refs_len, s.count, s.committed_count) = (sid, ric, total_refs as u8, 1, 0);
+            if let Some(tpl) = self.dyn_sec.as_deref().and_then(|c| c.tpl.as_deref()).map(|t| &t.slots[ti]) {
+                s.refs[..rlen].copy_from_slice(&tpl.refs[..rlen]);
+            }
+            if let Some(a) = extra_ref {
+                s.refs[rlen] = a;
+            }
+            self.total_unacked_sections = 1;
+            if ric > self.known_received_count {
+                self.blocked_streams_count += 1;
+            }
+            return;
+        }
         let mut all_refs = [0u64; INLINE_SECTION_REFS];
         if let Some(tpl) = self.dyn_sec.as_deref().and_then(|c| c.tpl.as_deref()).map(|t| &t.slots[ti]) {
             all_refs[..rlen].copy_from_slice(&tpl.refs[..rlen]);
@@ -1491,7 +1887,7 @@ impl QpackEncoder {
             self.record_section_refs_slow(sid, ric, SectionRef::from_refs(ric, all_refs[..total_refs].iter().copied()));
         }
     }
-    #[inline(always)]
+    #[inline(never)]
     fn try_encode_dyn_tpl_core<S: ByteSink + ?Sized>(&mut self, (framed, stream_id, sens_mask): (bool, Option<u64>, u32), headers: &[(&[u8], &[u8])], field_section_out: &mut S, has_enc_stream: bool) -> DynTplOutcome {
         if self.dynamic.is_empty()
             || !self.can_encode_ric()
@@ -1805,10 +2201,14 @@ impl QpackEncoder {
         }
         Some(Ok(written))
     }
-    impl_fns! {
-        #[cold] #[inline(never)] fn can_use_dyn_mru_slow(&self, stream_id: Option<u64>, ric: u64) -> bool { let (st_len, st_max_ric) = stream_id.map_or((0, 0), |sid| self.stream_ref_info(sid));
-        (stream_id.is_none() || (self.total_unacked_sections < self.max_tracked_sections && st_len < MAX_TRACKED_SECTIONS_PER_STREAM)) && (ric == 0 || ric <= self.max_ref_abs(st_max_ric)) }
+
+    #[cold]
+    #[inline(never)]
+    fn can_use_dyn_mru_slow(&self, stream_id: Option<u64>, ric: u64) -> bool {
+        let (st_len, st_max_ric) = stream_id.map_or((0, 0), |sid| self.stream_ref_info(sid));
+        (stream_id.is_none() || (self.total_unacked_sections < self.max_tracked_sections && st_len < MAX_TRACKED_SECTIONS_PER_STREAM)) && (ric == 0 || ric <= self.max_ref_abs(st_max_ric))
     }
+
     #[cold]
     #[inline(never)]
     fn record_dyn_mru_hit_slow(&mut self, sid: u64, slot_idx: usize) {
@@ -1820,10 +2220,18 @@ impl QpackEncoder {
             self.record_section_refs_slow(sid, ric, SectionRef::from_refs(ric, refs.ref_rels[..refs_len].iter().map(|&rel| ric - 1 - (rel as u64))));
         }
     }
-    impl_fns! {
-        #[inline(always)] fn record_dyn_mru_hit(&mut self, sid: u64, ric: u64, refs_len: usize, slot_idx: usize) { if refs_len <= INLINE_SECTION_REFS
-        && let Some(ref_abs) = self.dyn_sec.as_deref().map(|c| c.refs[slot_idx].ref_abs) && self.try_record_inline(sid, ric, &ref_abs[..refs_len]) { return; } self.record_dyn_mru_hit_slow(sid, slot_idx); }
+
+    #[inline(always)]
+    fn record_dyn_mru_hit(&mut self, sid: u64, ric: u64, refs_len: usize, slot_idx: usize) {
+        if refs_len <= INLINE_SECTION_REFS
+            && let Some(ref_abs) = self.dyn_sec.as_deref().map(|c| c.refs[slot_idx].ref_abs)
+            && self.try_record_inline(sid, ric, &ref_abs[..refs_len])
+        {
+            return;
+        }
+        self.record_dyn_mru_hit_slow(sid, slot_idx);
     }
+
     #[inline(always)]
     fn encode_dyn_pairs<S: ByteSink + ?Sized, E: ByteSink + ?Sized>(
         &mut self, framed: bool, stream_id: Option<u64>, sens_mask: u32, headers: &[(&[u8], &[u8])], field_section_out: &mut S, enc_out: Option<&mut E>,
@@ -1924,18 +2332,24 @@ impl QpackEncoder {
         let mut enc_dyn = encoder_stream_out.map(as_dyn_sink);
         self.encode_header_map_unified((None, false), &[], headers, (false, false), &mut as_dyn_sink(field_section_out), enc_dyn.as_mut().map(|s| s as &mut dyn ByteSink))
     }
-    impl_fns! {
-        #[inline(always)] pub(crate) fn is_static_only_mode(&self) -> bool { self.is_static_only() }
+
+    #[inline(always)]
+    pub(crate) fn is_static_only_mode(&self) -> bool {
+        self.is_static_only()
     }
+
     #[inline(always)]
     pub(crate) fn lookup_static_mru_validated_resp(&self, headers: &[(&[u8], &[u8])], peer_max: Option<u64>) -> Option<(usize, Option<u64>)> {
         let cache = self.lit_cache.as_deref()?;
         ret_if!(headers.is_empty() || has_tpl_mask(cache.tpl_shape_mask, headers), None);
         cache.sections.lookup_mru_validated_resp(headers, self.use_huffman, peer_max)
     }
-    impl_fns! {
-        #[inline(always)] pub(crate) fn static_mru_wire_framed(&self) -> &[u8] { self.lit_cache.as_deref().map_or(&[], |c| c.sections.mru_wire_framed()) }
+
+    #[inline(always)]
+    pub(crate) fn static_mru_wire_framed(&self) -> &[u8] {
+        self.lit_cache.as_deref().map_or(&[], |c| c.sections.mru_wire_framed())
     }
+
     #[inline]
     pub(crate) fn mark_static_mru_validated_resp(&mut self, headers: &[(&[u8], &[u8])], expected_body: Option<u64>, total_size: u64) {
         if let Some(cache) = self.lit_cache.as_deref_mut() {
@@ -1981,12 +2395,15 @@ impl QpackEncoder {
     }
     fn sim_encode_header<'a>(&mut self, sim: &mut DynSimState<'a>, (name, value, raw_mode): (&[u8], &'a [u8], IndexingMode), make_insert: impl FnOnce(u64, u64) -> DynMut<'a>) {
         let (use_huff, mode, static_hit) = (self.use_huffman, effective_indexing_mode(name, raw_mode), static_lookup(name, value));
+        let mut cached_name_hash: Option<u64> = None;
+        let mut cached_dyn_name: Option<Option<u64>> = None;
         if mode == IndexingMode::Indexed {
             if let Some((s, true)) = static_hit {
                 sim.body.push_prefixed_int(s as u64, 6, 0xc0);
                 return;
             }
             let (pair_hash, name_hash) = seeded_hash_pair_and_name(self.dynamic.hash_seed(), name, value);
+            cached_name_hash = Some(name_hash);
             if let Some(mut abs) = self.dynamic.find_exact_fast_hashed(pair_hash, name, value, sim.max_ref_abs).filter(|&a| a >= sim.sim_dropped) {
                 if sim.can_insert && self.dynamic.is_draining(abs) && sim.sim_ic < sim.max_ref_abs {
                     let esz = name.len().saturating_add(value.len()).saturating_add(QPACK_ENTRY_OVERHEAD);
@@ -2011,9 +2428,14 @@ impl QpackEncoder {
                 let (entry_size, mut try_size, mut try_drop) = (name.len().saturating_add(value.len()).saturating_add(QPACK_ENTRY_OVERHEAD), sim.sim_size, sim.sim_dropped);
                 if self.dynamic.sim_evict(entry_size, &mut try_size, &mut try_drop, sim.min_ref) {
                     let need_admit = sim.has_preplanned && (try_drop > sim.sim_dropped || try_size.saturating_mul(4) >= self.dynamic.capacity().saturating_mul(3));
-                    let dyn_name = self.dynamic.find_name_fast_hashed(name_hash, name, u64::MAX);
                     if !need_admit || self.dyn_state.get_or_insert_with(EncoderDynState::alloc_boxed).check_admit(pair_hash) {
-                        let dyn_rel = if static_hit.is_none() { dyn_name.filter(|&na| na >= try_drop).and_then(|na| sim.sim_ic.checked_sub(na + 1)) } else { None };
+                        let dyn_rel = if static_hit.is_none() {
+                            let dn = self.dynamic.find_name_fast_hashed(name_hash, name, u64::MAX);
+                            cached_dyn_name = Some(dn);
+                            dn.filter(|&na| na >= try_drop).and_then(|na| sim.sim_ic.checked_sub(na + 1))
+                        } else {
+                            None
+                        };
                         (sim.sim_size, sim.sim_dropped) = (try_size, try_drop);
                         let abs = sim.sim_ic;
                         sim.sim_ic += 1;
@@ -2039,12 +2461,22 @@ impl QpackEncoder {
         let never = mode == IndexingMode::NeverIndexed;
         if let Some((s, _)) = static_hit {
             sim.body.push_prefixed_int(s as u64, 4, if never { 0x70 } else { 0x50 });
-        } else if let Some(abs) = self.dynamic.find_name_fast(name, sim.max_ref_abs).filter(|&a| a >= sim.sim_dropped) {
-            (sim.ric, sim.min_ref) = (sim.ric.max(abs + 1), sim.min_ref.min(abs));
-            sim.push_ref(abs);
-            sim.body.push_prefixed_int(sim.base - abs - 1, 4, if never { 0x60 } else { 0x40 });
         } else {
-            let _ = encode_string_prefixed(name, 3, 0x08, if never { 0x30 } else { 0x20 }, use_huff, &mut sim.body);
+            let dyn_abs = match cached_dyn_name {
+                Some(None) => None,
+                Some(Some(a)) if a < sim.max_ref_abs => (a >= sim.sim_dropped).then_some(a),
+                _ => match cached_name_hash {
+                    Some(nh) => self.dynamic.find_name_fast_hashed(nh, name, sim.max_ref_abs).filter(|&a| a >= sim.sim_dropped),
+                    None => self.dynamic.find_name_fast(name, sim.max_ref_abs).filter(|&a| a >= sim.sim_dropped),
+                },
+            };
+            if let Some(abs) = dyn_abs {
+                (sim.ric, sim.min_ref) = (sim.ric.max(abs + 1), sim.min_ref.min(abs));
+                sim.push_ref(abs);
+                sim.body.push_prefixed_int(sim.base - abs - 1, 4, if never { 0x60 } else { 0x40 });
+            } else {
+                let _ = encode_string_prefixed(name, 3, 0x08, if never { 0x30 } else { 0x20 }, use_huff, &mut sim.body);
+            }
         }
         sim.body.push_str_prefixed(value, (7, 0x80, 0x00), use_huff);
     }
@@ -2080,11 +2512,16 @@ impl QpackEncoder {
         let modes: Vec<(&[u8], &[u8], IndexingMode)> = entries.iter().map(|&(off, len, v, m)| (&lower_arena[off..off + len], v, m)).collect();
         self.encode_modes_dispatch(framed, stream_id, &modes, field_section_out, encoder_stream_out)
     }
-    impl_fns! {
-        #[inline(always)] fn max_ref_abs(&self, existing_max_ric: u64) -> u64 {
-        if self.max_blocked_streams == u64::MAX || (self.max_blocked_streams > 0 && (existing_max_ric > self.known_received_count || self.blocked_streams_count < self.max_blocked_streams)) { u64::MAX } else {
-        self.known_received_count } }
+
+    #[inline(always)]
+    fn max_ref_abs(&self, existing_max_ric: u64) -> u64 {
+        if self.max_blocked_streams == u64::MAX || (self.max_blocked_streams > 0 && (existing_max_ric > self.known_received_count || self.blocked_streams_count < self.max_blocked_streams)) {
+            u64::MAX
+        } else {
+            self.known_received_count
+        }
     }
+
     #[inline(never)]
     fn emit_mixed_warm_inner(
         &mut self, (framed, stream_id, sens_mask): (bool, Option<u64>, u32), headers: &[(&[u8], &[u8])], plans: &[u64], (mut ric, mut min_ref, max_abs, can_insert): (u64, u64, u64, bool),
@@ -2276,7 +2713,7 @@ impl QpackEncoder {
         hdr_offs[hdrs.len()] = pos as u16;
         let seed = cache.seed;
         let tset = cache.tpl.get_or_insert_with(TemplateSet::<EncTemplate>::alloc_boxed);
-        let last_ti = (tset.last as usize) & (TPL_SLOTS - 1);
+        let last_ti = tset.last_slot();
         let (ti, var_idx, detected_varied) = {
             let tpl = &tset.slots[last_ti];
             let mut single_diff = None;

@@ -2067,4 +2067,65 @@ mod security_dos_and_uni_isolation {
             }
         }
     }
+
+    #[test]
+    fn wt_session_close_cleans_datagram_streams_preserves_fin_tombstone_and_clamps_max_streams() {
+        // 1. H3Config clamps wt_initial_max_streams_uni/bidi to 2^60.
+        const MAX_WT_STREAMS: u64 = 1u64 << 60;
+        let cfg = H3Config::new().with_wt_initial_max_streams_uni(u64::MAX).with_wt_initial_max_streams_bidi(MAX_WT_STREAMS + 1);
+        assert_eq!(cfg.wt_initial_max_streams_uni, MAX_WT_STREAMS);
+        assert_eq!(cfg.wt_initial_max_streams_bidi, MAX_WT_STREAMS);
+
+        // 2. WT_STREAMS_BLOCKED capsules with limit > 2^60 are rejected.
+        for ctype in [CAPSULE_TYPE_WT_STREAMS_BLOCKED_BIDI, CAPSULE_TYPE_WT_STREAMS_BLOCKED_UNI] {
+            let mut raw = Vec::new();
+            let mut val = Vec::new();
+            encode_varint_into(MAX_WT_STREAMS + 1, &mut val).unwrap();
+            encode_varint_into(ctype, &mut raw).unwrap();
+            encode_varint_into(val.len() as u64, &mut raw).unwrap();
+            raw.extend_from_slice(&val);
+            assert_eq!(decode_webtransport_capsule(&raw, 1024), Err(H3Error::CapsuleError));
+        }
+
+        // 3. >200 sequential WT sessions opened and closed (via close_webtransport_session and FIN capsule)
+        // must remove closed sessions from active_datagram_streams and preserve closed tombstones on FIN.
+        let mut srv = srv_cfg(wt_cfg(8));
+        let mut peer_ctrl = Vec::new();
+        H3Connection::with_role_established(wt_cfg(8), H3Role::Client).encode_local_control_stream(&mut peer_ctrl).unwrap();
+        srv.feed_control_frame(&peer_ctrl[1..]).unwrap();
+        let wt_req = mk_hdrs(&[(b":method", b"CONNECT"), (b":protocol", PROTOCOL_WEBTRANSPORT), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/wt"), (b"capsule-protocol", b"?1")]);
+        let mut close_cap = Vec::new();
+        encode_capsule(&Capsule::CloseWebTransportSession { error_code: 0, message: b"bye" }, &mut close_cap).unwrap();
+        for i in 0..210u64 {
+            let sid = i * 4;
+            srv.feed_request_frame(sid, &wt_req, false).unwrap();
+            srv.encode_headers(sid, &[(b":status", b"200")], &mut Vec::new(), None).unwrap();
+            assert!(srv.is_webtransport_session(sid));
+            assert!(srv.is_active_datagram_stream(sid));
+            if i % 2 == 0 {
+                // Close via explicit close_webtransport_session, then deliver FIN on capsule stream.
+                srv.close_webtransport_session(sid);
+                assert!(!srv.is_webtransport_session(sid));
+                assert!(!srv.is_active_datagram_stream(sid), "closed WT session {sid} must be removed from active_datagram_streams");
+                srv.feed_capsule_data(sid, &[], true, |_, _| {}).unwrap();
+                assert!(!srv.is_webtransport_session(sid));
+                assert!(!srv.is_active_datagram_stream(sid));
+                // Attempting to bind a late uni stream to the closed session must fail immediately (tombstone preserved on FIN).
+                let mut uni_hdr = Vec::new();
+                encode_varint_into(sid, &mut uni_hdr).unwrap();
+                assert_eq!(srv.bind_webtransport_uni_stream(2 + i * 4, &uni_hdr), Err(H3Error::IdError));
+            } else {
+                // Close via peer CLOSE_WEBTRANSPORT_SESSION capsule with FIN.
+                srv.feed_capsule_data(sid, &close_cap, true, |_, _| {}).unwrap();
+                assert!(!srv.is_webtransport_session(sid));
+                assert!(!srv.is_active_datagram_stream(sid));
+            }
+            // Release the H3 request stream slot on FIN as the transport driver does.
+            let _ = srv.finish_request_stream(sid);
+            // Datagrams for closed sessions must be dropped.
+            let mut dg = Vec::new();
+            encode_h3_datagram(sid, b"stale", &mut dg).unwrap();
+            assert!(matches!(srv.feed_datagram(&dg).unwrap(), H3Event::DatagramDropped { stream_id } if stream_id == sid));
+        }
+    }
 }

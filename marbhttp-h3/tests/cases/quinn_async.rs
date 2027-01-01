@@ -28,10 +28,10 @@ async fn quinn_loopback_h3_request_response_body_trailers_and_1xx() {
                 QuinnH3StreamFrame::RequestHeaders(h) => h,
                 other => panic!("expected RequestHeaders, got {other:?}"),
             };
-            assert_eq!(req.method, b"POST");
-            assert_eq!(req.scheme, b"https");
-            assert_eq!(req.authority, b"example.com");
-            assert_eq!(req.path, b"/v1/echo");
+            assert_eq!(req.method(), b"POST");
+            assert_eq!(req.scheme(), b"https");
+            assert_eq!(req.authority(), b"example.com");
+            assert_eq!(req.path(), b"/v1/echo");
             assert_eq!(req.content_length, Some(11));
             assert!(!req.fin);
 
@@ -48,7 +48,7 @@ async fn quinn_loopback_h3_request_response_body_trailers_and_1xx() {
                 QuinnH3StreamFrame::Trailers { headers } => headers,
                 other => panic!("expected Trailers, got {other:?}"),
             };
-            assert_eq!(trailers, vec![(b"x-checksum".to_vec(), b"ok".to_vec())]);
+            assert_eq!(trailers.iter().collect::<Vec<_>>(), vec![(b"x-checksum".as_slice(), b"ok".as_slice())]);
             assert_eq!(stream.recv_frame().await.unwrap(), None);
 
             stream.send_response(&[(b":status", b"103"), (b"link", b"</style.css>; rel=preload")], false).await.unwrap();
@@ -382,7 +382,7 @@ async fn quinn_concurrent_qpack_encoder_inserts_and_goaway_ordering() {
                         QuinnH3StreamFrame::RequestHeaders(h) => h,
                         other => panic!("expected RequestHeaders, got {other:?}"),
                     };
-                    let custom = req.headers.iter().find(|(k, _)| k == b"x-req-id").map(|(_, v)| v.clone()).unwrap();
+                    let custom = req.headers.iter().find(|(k, _)| k == b"x-req-id").map(|(_, v)| v.to_vec()).unwrap();
                     stream.send_response(&[(b":status", b"200"), (b"x-echo-id", custom.as_slice())], true).await.unwrap();
                 }));
             }
@@ -405,7 +405,7 @@ async fn quinn_concurrent_qpack_encoder_inserts_and_goaway_ordering() {
                 other => panic!("expected ResponseHeaders, got {other:?}"),
             };
             assert_eq!(resp.status, 200);
-            let echoed = resp.headers.iter().find(|(k, _)| k == b"x-echo-id").map(|(_, v)| v.clone()).unwrap();
+            let echoed = resp.headers.iter().find(|(k, _)| k == b"x-echo-id").map(|(_, v)| v).unwrap();
             assert_eq!(echoed, val.as_bytes());
         }));
     }
@@ -469,7 +469,7 @@ async fn quinn_pre_init_qpack_encoder_bytes_buffered_and_flushed_on_open() {
         QuinnH3StreamFrame::RequestHeaders(h) => h,
         other => panic!("expected RequestHeaders, got {other:?}"),
     };
-    assert_eq!(req.path, b"/buffered");
+    assert_eq!(req.path(), b"/buffered");
     assert!(req.headers.iter().any(|(k, v)| k == b"x-preinit-token" && v == b"must-not-be-dropped-before-open"));
 
     s_stream.send_response(&[(b":status", b"200")], true).await.unwrap();
@@ -530,7 +530,7 @@ async fn quinn_dynamic_qpack_blocked_request_wakes_on_encoder_stream() {
                 QuinnH3StreamFrame::RequestHeaders(h) => h,
                 other => panic!("expected unblocked RequestHeaders, got {other:?}"),
             };
-            assert_eq!(req.path, b"/wake");
+            assert_eq!(req.path(), b"/wake");
             assert!(req.headers.iter().any(|(k, v)| k == b"x-dynamic-secret" && v == b"unblock-me-cleanly"));
             let body = match stream.recv_frame().await.unwrap().unwrap() {
                 QuinnH3StreamFrame::Data { data, .. } => data,
@@ -614,7 +614,7 @@ async fn quinn_125_reset_aborted_and_early_dropped_streams_do_not_exhaust_slots(
                 QuinnH3StreamFrame::RequestHeaders(h) => h,
                 other => panic!("expected final RequestHeaders, got {other:?}"),
             };
-            assert_eq!(req.path, b"/after-130-aborts");
+            assert_eq!(req.path(), b"/after-130-aborts");
             assert_eq!(final_stream.recv_frame().await.unwrap(), None);
             final_stream.send_response(&[(b":status", b"200")], true).await.unwrap();
         }
@@ -1232,7 +1232,7 @@ async fn rfc9297_datagram_drop_masque_and_0rtt_safety() {
             QuinnH3StreamFrame::RequestHeaders(r) => r,
             other => panic!("expected connect-udp request, got {other:?}"),
         };
-        assert_eq!(udp_req.protocol.as_deref(), Some(b"connect-udp".as_slice()));
+        assert_eq!(udp_req.protocol(), Some(b"connect-udp".as_slice()));
         udp_s.send_masque_response().await.unwrap();
 
         // Receive MASQUE UDP datagram (the earlier unknown stream datagram must have been silently dropped).
@@ -1248,7 +1248,7 @@ async fn rfc9297_datagram_drop_masque_and_0rtt_safety() {
             QuinnH3StreamFrame::RequestHeaders(r) => r,
             other => panic!("expected connect-ip request, got {other:?}"),
         };
-        assert_eq!(ip_req.protocol.as_deref(), Some(b"connect-ip".as_slice()));
+        assert_eq!(ip_req.protocol(), Some(b"connect-ip".as_slice()));
         ip_s.send_masque_response().await.unwrap();
 
         let caps = ip_s.recv_capsules().await.unwrap().unwrap();
@@ -1405,7 +1405,7 @@ async fn quinn_recv_frame_cancel_mid_select_does_not_duplicate_frames() {
                 match maybe_frame {
                     Some(QuinnH3StreamFrame::RequestHeaders(h)) => {
                         headers_count += 1;
-                        expected_hdr_val = h.headers.iter().find(|(k, _)| k == b"x-cancel-token").map(|(_, v)| v.clone());
+                        expected_hdr_val = h.headers.iter().find(|(k, _)| k == b"x-cancel-token").map(|(_, v)| v.to_vec());
                     }
                     Some(QuinnH3StreamFrame::Data { data, .. }) => body.extend_from_slice(&data),
                     Some(other) => panic!("unexpected frame {other:?}"),
@@ -1835,7 +1835,7 @@ async fn p2_quinn_webtransport_session_handle_datagram_demux_and_blocked_flow() 
                 QuinnH3StreamFrame::RequestHeaders(h) => h,
                 other => panic!("expected RequestHeaders, got {other:?}"),
             };
-            assert_eq!(req.protocol.as_deref(), Some(b"webtransport".as_slice()));
+            assert_eq!(req.protocol(), Some(b"webtransport".as_slice()));
             stream.send_response(&[(b":status", b"200")], false).await.unwrap();
             let session = s.accept_webtransport_session(stream);
             let got = tokio::time::timeout(Duration::from_secs(5), session.recv_datagram()).await.unwrap().unwrap();
@@ -1875,7 +1875,7 @@ async fn wt_peer_closed_session_cleans_up_wt_fc_pending() {
                     QuinnH3StreamFrame::RequestHeaders(h) => h,
                     other => panic!("expected RequestHeaders, got {other:?}"),
                 };
-                assert_eq!(req.protocol.as_deref(), Some(b"webtransport".as_slice()));
+                assert_eq!(req.protocol(), Some(b"webtransport".as_slice()));
                 stream.send_response(&[(b":status", b"200")], false).await.unwrap();
                 let mut session = s.accept_webtransport_session(stream);
 
@@ -1958,7 +1958,7 @@ async fn quinn_masque_connect_ip_propagates_malformed_capsule_errors_and_ignores
                 QuinnH3StreamFrame::RequestHeaders(h) => h,
                 other => panic!("expected RequestHeaders, got {other:?}"),
             };
-            assert_eq!(req.protocol.as_deref(), Some(b"connect-ip".as_slice()));
+            assert_eq!(req.protocol(), Some(b"connect-ip".as_slice()));
             st.send_masque_response().await.unwrap();
             let mut tun = s.accept_masque_tunnel(st, true).unwrap();
             tun.stream_mut().send_capsule(&Capsule::Unknown { capsule_type: 0x4242, value: b"ignored-ext" }, false).await.unwrap();
@@ -2043,4 +2043,75 @@ fn zero_rtt_settings_cache_update_remove_and_early_data_policy_edge_cases() {
     let post_req = EarlyDataRequest { method: b"POST", target: b"/items", received_in_early_data: true, has_early_data_header: false, has_credentials: false };
     assert!(matches!(policy.evaluate(&get_req), EarlyDataDecision::Allow | EarlyDataDecision::AllowAndForwardHeader));
     assert!(matches!(policy.evaluate(&post_req), EarlyDataDecision::RejectTooEarly(_)));
+}
+
+#[tokio::test]
+async fn quinn_wt_concurrent_bidi_teardown_no_deadlock_and_masque_malformed_dgram_isolation() {
+    let pair = QuinnH3Pair::established(wt_async_cfg(1 << 20, 32, 32), wt_async_cfg(1 << 20, 32, 32), true).await;
+    let (server, client) = (pair.server.clone(), pair.client.clone());
+
+    // 1. Concurrent WebTransport bidi stream open/split/drop stresses finish_wt_bidi_half + enqueue_wt_stream
+    // to verify strict lock ordering (wt_demux -> h3) never AB-BA deadlocks.
+    let s_wt = server.clone();
+    let srv_wt = tokio::spawn(async move {
+        let mut sess_stream = s_wt.accept_request_stream().await.unwrap();
+        assert!(matches!(sess_stream.recv_frame().await.unwrap(), Some(QuinnH3StreamFrame::RequestHeaders(_))));
+        sess_stream.send_response(&[(b":status", b"200")], false).await.unwrap();
+        let sess = s_wt.accept_webtransport_session(sess_stream);
+        let mut tasks = Vec::new();
+        for _ in 0..16 {
+            let b = tokio::time::timeout(Duration::from_secs(5), sess.accept_bidi()).await.unwrap().unwrap();
+            tasks.push(tokio::spawn(async move {
+                let (mut tx, mut rx) = b.split();
+                let mut buf = [0u8; 16];
+                let _ = rx.read(&mut buf).await;
+                let _ = tx.finish();
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+    });
+
+    let c_sess = client.open_webtransport_session(b"wt.example", b"/deadlock-test").await.unwrap();
+    let mut c_sess = c_sess;
+    assert!(matches!(c_sess.stream_mut().recv_frame().await.unwrap(), Some(QuinnH3StreamFrame::ResponseHeaders(r)) if r.status == 200));
+    let mut c_tasks = Vec::new();
+    for _ in 0..16 {
+        let b = tokio::time::timeout(Duration::from_secs(5), c_sess.open_bidi()).await.unwrap().unwrap();
+        c_tasks.push(tokio::spawn(async move {
+            let (mut tx, mut rx) = b.split();
+            let _ = tx.write(b"ping").await;
+            let _ = tx.finish();
+            let mut buf = [0u8; 16];
+            let _ = rx.read(&mut buf).await;
+        }));
+    }
+    for t in c_tasks {
+        t.await.unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(5), srv_wt).await.unwrap().unwrap();
+
+    // 2. Malformed MASQUE datagram (empty context-id payload) must be dropped without aborting drive_masque_datagrams.
+    let s_dg = server.clone();
+    let dg_driver = tokio::spawn(async move { s_dg.drive_masque_datagrams().await });
+    let s_tun = server.clone();
+    let srv_tun = tokio::spawn(async move {
+        let mut st = s_tun.accept_request_stream().await.unwrap();
+        assert!(matches!(st.recv_frame().await.unwrap(), Some(QuinnH3StreamFrame::RequestHeaders(_))));
+        st.send_masque_response().await.unwrap();
+        let mut tun = s_tun.accept_masque_tunnel(st, false).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), tun.recv_packet()).await.unwrap().unwrap()
+    });
+
+    let mut c_tun = client.open_masque_udp_tunnel(b"proxy.example", b"/.well-known/masque/udp/192.0.2.1/443/").await.unwrap();
+    assert!(matches!(c_tun.stream_mut().recv_frame().await.unwrap(), Some(QuinnH3StreamFrame::ResponseHeaders(r)) if r.status == 200));
+    // Send a malformed MASQUE datagram (valid H3 quarter-stream-id for tunnel, but empty MASQUE payload -> missing context_id).
+    client.send_datagram(c_tun.stream_id(), b"").unwrap();
+    // Immediately send a valid MASQUE datagram: must still arrive!
+    c_tun.send_packet(0, b"after-malformed").await.unwrap();
+    let got = srv_tun.await.unwrap();
+    assert_eq!(got, Some((0, b"after-malformed".to_vec())));
+    client.close(H3ErrorCode::NoError, b"done");
+    let _ = tokio::time::timeout(Duration::from_secs(5), dg_driver).await;
 }
