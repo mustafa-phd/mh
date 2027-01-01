@@ -231,3 +231,101 @@ fn uri_origin_and_abs_http_boundaries_and_ports() {
     let abs_bad_port = b"https://example.com:65536/bad";
     assert_eq!(uri::parse_target(abs_bad_port, Span { off: 0, len: abs_bad_port.len() as u32 }), Err(SecureError::MalformedRequestTarget));
 }
+
+#[test]
+fn wave112_pipelined_batch_with_offsets_plain_and_secure() {
+    use crate::tiers::with_all_tiers;
+    use marbhttp_header::span::{self, Request, Response, SecureConfig};
+
+    let req0 = b"GET /a HTTP/1.1\r\nHost: a.test\r\n\r\n";
+    let req1 = b"POST /b HTTP/1.1\r\nHost: b.test\r\nContent-Length: 7\r\nConnection: keep-alive\r\n\r\n";
+    let req_part = b"GET /partial HTTP/1.1\r\nHost: p.test\r\n";
+    let mut req_wire = Vec::new();
+    req_wire.extend_from_slice(req0);
+    req_wire.extend_from_slice(req1);
+    req_wire.extend_from_slice(req_part);
+
+    let resp0 = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+    let resp1 = b"HTTP/1.1 204 No Content\r\nX-Id: 42\r\n\r\n";
+    let resp_part = b"HTTP/1.1 200 OK\r\nServer: partial";
+    let mut resp_wire = Vec::new();
+    resp_wire.extend_from_slice(resp0);
+    resp_wire.extend_from_slice(resp1);
+    resp_wire.extend_from_slice(resp_part);
+
+    let cfg = SecureConfig::default();
+    with_all_tiers("pipelined_batch_with_offsets", || {
+        let mut reqs = [Request::default(), Request::default(), Request::default()];
+        let mut roffs = [0usize; 3];
+        let (rn, rc) = span::parse_requests_batch_with_offsets(&req_wire, &mut reqs, &mut roffs).expect("plain req batch");
+        assert_eq!((rn, rc, roffs[0], roffs[1]), (2, req0.len() + req1.len(), 0, req0.len()));
+
+        let mut sreqs = [Request::default(), Request::default(), Request::default()];
+        let mut souts = [None; 3];
+        let mut soffs = [0usize; 3];
+        let (sn, sc) = span::parse_requests_secure_batch(&req_wire, &mut sreqs, &mut souts, &cfg).expect("sec req batch");
+        assert_eq!((sn, sc, souts[1].expect("out1").content_length), (2, req0.len() + req1.len(), Some(7)));
+        let (sn2, sc2) = span::parse_requests_secure_batch_with_offsets(&req_wire, &mut sreqs, &mut souts, &mut soffs, &cfg).expect("sec req offsets");
+        assert_eq!((sn2, sc2, soffs[0], soffs[1]), (2, req0.len() + req1.len(), 0, req0.len()));
+
+        let mut resps = [Response::default(), Response::default(), Response::default()];
+        let mut p_offs = [0usize; 3];
+        let (pn, pc) = span::parse_responses_batch_with_offsets(&resp_wire, &mut resps, &mut p_offs).expect("plain resp batch");
+        assert_eq!((pn, pc, p_offs[0], p_offs[1], resps[1].code), (2, resp0.len() + resp1.len(), 0, resp0.len(), 204));
+
+        let mut sresps = [Response::default(), Response::default(), Response::default()];
+        let mut spouts = [None; 3];
+        let mut spoffs = [0usize; 3];
+        let (spn, spc) = span::parse_responses_secure_batch(&resp_wire, &mut sresps, &mut spouts, &cfg).expect("sec resp batch");
+        assert_eq!((spn, spc, spouts[0].expect("pout0").content_length), (2, resp0.len() + resp1.len(), Some(0)));
+        let (spn2, spc2) = span::parse_responses_secure_batch_with_offsets(&resp_wire, &mut sresps, &mut spouts, &mut spoffs, &cfg).expect("sec resp offsets");
+        assert_eq!((spn2, spc2, spoffs[0], spoffs[1]), (2, resp0.len() + resp1.len(), 0, resp0.len()));
+    });
+}
+
+#[test]
+fn wave112_lazy_batch_41b_boundary_and_offsets() {
+    use crate::tiers::with_all_tiers;
+    use marbhttp_header::lazy::{self, LazyHead};
+
+    let f_under36 = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"; // 27B
+    let f_36 = b"GET /123456 HTTP/1.1\r\nHost: a.co\r\n\r\n"; // 36B
+    let f_41 = b"GET /12345678901 HTTP/1.1\r\nHost: a.co\r\n\r\n"; // 41B
+    let f_over64 = b"GET /api/v1/items?limit=100 HTTP/1.1\r\nHost: api.example.com\r\nAccept: application/json\r\n\r\n";
+    let f_partial = b"GET /inc HTTP/1.1\r\nHost: a.co\r\n";
+    assert_eq!((f_under36.len(), f_36.len(), f_41.len()), (27, 36, 41));
+    assert!(f_over64.len() > 64);
+
+    let mut wire = Vec::new();
+    let expected_offs = [0, f_under36.len(), f_under36.len() + f_36.len(), f_under36.len() + f_36.len() + f_41.len()];
+    wire.extend_from_slice(f_under36);
+    wire.extend_from_slice(f_36);
+    wire.extend_from_slice(f_41);
+    wire.extend_from_slice(f_over64);
+    let complete_len = wire.len();
+    wire.extend_from_slice(f_partial);
+
+    with_all_tiers("lazy_batch_41b_boundary", || {
+        let mut heads = [LazyHead::default(); 6];
+        let mut offs = [0usize; 6];
+        let (n, consumed) = lazy::parse_heads_batch(&wire, &mut heads).expect("lazy batch ok");
+        assert_eq!((n, consumed), (4, complete_len));
+        let (n2, consumed2) = lazy::parse_heads_batch_with_offsets(&wire, &mut heads, &mut offs).expect("lazy batch offsets ok");
+        assert_eq!((n2, consumed2, &offs[..4]), (4, complete_len, &expected_offs[..]));
+    });
+}
+
+#[test]
+fn wave113_accept_negotiate_64_slot_and_overflow_fallback() {
+    use marbhttp_header::media::Accept;
+
+    let offered64: Vec<String> = (0..64).map(|i| format!("application/vnd.t{i:02}+json; v=\"{i}\"")).collect();
+    let refs64: Vec<&[u8]> = offered64.iter().map(|s| s.as_bytes()).collect();
+    let acc64 = Accept::parse(b"application/vnd.t00+json;v=\"0\";q=0.5, application/vnd.t63+json;v=\"63\";q=0.9").expect("accept 64");
+    assert_eq!(acc64.negotiate(&refs64), Some(refs64[63]));
+
+    let offered72: Vec<String> = (0..72).map(|i| format!("application/vnd.t{i:02}+json; p=\"a\\\"{i}\"")).collect();
+    let refs72: Vec<&[u8]> = offered72.iter().map(|s| s.as_bytes()).collect();
+    let acc72 = Accept::parse(b"application/vnd.t70+json;p=\"a\\\"70\";q=0.7, application/vnd.t71+json;p=\"a\\\"71\";q=0.8").expect("accept 72");
+    assert_eq!(acc72.negotiate(&refs72), Some(refs72[71]));
+}

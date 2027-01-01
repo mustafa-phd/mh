@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use marbhttp_h3::{H3Config, H3ErrorCode, QuinnH3Connection, QuinnH3Error};
+use marbhttp_h3::webtransport::{webtransport_request_headers, webtransport_response_headers};
+use marbhttp_h3::{H3Config, H3ErrorCode, QuinnH3BidiStream, QuinnH3Connection, QuinnH3Error, QuinnH3StreamFrame};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use quinn::rustls::crypto::{CryptoProvider, GetRandomFailed, KeyProvider, SecureRandom, WebPkiSupportedAlgorithms};
@@ -195,4 +196,38 @@ impl QuinnH3Pair {
         join_driver(self.c_uni).await;
         join_driver(self.s_uni).await;
     }
+}
+
+pub fn wt_async_cfg(max_data: u64, max_uni: u64, max_bidi: u64) -> H3Config {
+    H3Config::new()
+        .with_enable_connect_protocol(true)
+        .with_enable_h3_datagram(true)
+        .with_enable_webtransport(true)
+        .with_webtransport_max_sessions(4)
+        .with_wt_enabled(true)
+        .with_wt_initial_max_data(max_data)
+        .with_wt_initial_max_streams_uni(max_uni)
+        .with_wt_initial_max_streams_bidi(max_bidi)
+}
+
+pub async fn open_wt_session(client: &QuinnH3Connection, authority: &[u8], path: &[u8]) -> (QuinnH3BidiStream, u64) {
+    let mut sess = client.open_request_stream().await.unwrap();
+    let sid = sess.stream_id();
+    sess.send_request(&webtransport_request_headers(authority, path), false).await.unwrap();
+    match sess.recv_frame().await.unwrap().unwrap() {
+        QuinnH3StreamFrame::ResponseHeaders(r) => assert_eq!(r.status, 200),
+        other => panic!("expected 200 WT response, got {other:?}"),
+    }
+    (sess, sid)
+}
+
+pub async fn accept_wt_session(server: &QuinnH3Connection) -> (QuinnH3BidiStream, u64) {
+    let mut sess = server.accept_request_stream().await.unwrap();
+    let sid = sess.stream_id();
+    match sess.recv_frame().await.unwrap().unwrap() {
+        QuinnH3StreamFrame::RequestHeaders(r) => assert_eq!(r.protocol.as_deref(), Some(b"webtransport".as_slice())),
+        other => panic!("expected WT CONNECT request, got {other:?}"),
+    }
+    sess.send_response(&webtransport_response_headers(), false).await.unwrap();
+    (sess, sid)
 }

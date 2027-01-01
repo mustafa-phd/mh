@@ -1,4 +1,4 @@
-use crate::quinn_loopback::{join_driver, make_quinn_pair, spawn_uni, wait_peer_settings, QuinnH3Pair};
+use crate::quinn_loopback::{accept_wt_session, join_driver, make_quinn_pair, open_wt_session, spawn_uni, wait_peer_settings, wt_async_cfg, QuinnH3Pair};
 use marbhttp_h3::{
     encode_h3_frame, encode_h3_settings, encode_varint, H3Config, H3Connection, H3Error, H3ErrorCode, H3Frame, H3FrameHeader, H3FrameType, H3Priority, H3Role, H3Setting, H3SettingId, QuinnH3Connection, QuinnH3Error,
     QuinnH3StreamFrame, QuinnH3UniStream, UniStreamType,
@@ -323,11 +323,7 @@ async fn quinn_loopback_webtransport_uni_bidi_and_capsules() {
     let mut c_sess = client.open_request_stream().await.unwrap();
     let session_id = c_sess.stream_id();
     c_sess.send_request(&marbhttp_h3::webtransport_request_headers(b"wt.example", b"/wt"), false).await.unwrap();
-
-    let mut s_sess = server.accept_request_stream().await.unwrap();
-    let req = s_sess.recv_frame().await.unwrap().unwrap();
-    assert!(matches!(req, QuinnH3StreamFrame::RequestHeaders(ref h) if h.protocol.as_deref() == Some(b"webtransport")));
-    s_sess.send_response(&[(b":status", b"200")], false).await.unwrap();
+    let (mut s_sess, _) = accept_wt_session(server).await;
     let resp = c_sess.recv_frame().await.unwrap().unwrap();
     assert!(matches!(resp, QuinnH3StreamFrame::ResponseHeaders(ref r) if r.status == 200));
 
@@ -935,29 +931,14 @@ async fn quinn_h3_early_data_425_and_vectored_bytes_data() {
 
 #[tokio::test]
 async fn quinn_h3_webtransport_drain_close_and_piggybacked_stream_payloads() {
-    use marbhttp_h3::webtransport::{webtransport_request_headers, webtransport_response_headers};
-
-    let cfg = H3Config::new()
-        .with_enable_connect_protocol(true)
-        .with_enable_h3_datagram(true)
-        .with_enable_webtransport(true)
-        .with_webtransport_max_sessions(4)
-        .with_wt_enabled(true)
-        .with_wt_initial_max_data(16_384)
-        .with_wt_initial_max_streams_uni(8)
-        .with_wt_initial_max_streams_bidi(8);
+    let cfg = wt_async_cfg(16_384, 8, 8);
     let pair = QuinnH3Pair::established(cfg, cfg, true).await;
     let (client, server) = (&pair.client, &pair.server);
 
     let srv_handle = tokio::spawn({
         let server = server.clone();
         async move {
-            let mut sess = server.accept_request_stream().await.unwrap();
-            let sid = sess.stream_id();
-            let Some(QuinnH3StreamFrame::RequestHeaders(_req)) = sess.recv_frame().await.unwrap() else {
-                panic!("expected WT CONNECT request");
-            };
-            sess.send_response(&webtransport_response_headers(), false).await.unwrap();
+            let (mut sess, sid) = accept_wt_session(&server).await;
 
             // Accept WT uni stream with payload bytes arriving immediately after the session ID header.
             let mut wt_uni = server.accept_webtransport_uni().await.unwrap().expect("expected WT uni stream");
@@ -986,13 +967,7 @@ async fn quinn_h3_webtransport_drain_close_and_piggybacked_stream_payloads() {
         }
     });
 
-    let mut c_sess = client.open_request_stream().await.unwrap();
-    let sid = c_sess.stream_id();
-    c_sess.send_request(&webtransport_request_headers(b"wt.example", b"/ergo"), false).await.unwrap();
-    let Some(QuinnH3StreamFrame::ResponseHeaders(resp)) = c_sess.recv_frame().await.unwrap() else {
-        panic!("expected 200 WT response");
-    };
-    assert_eq!(resp.status, 200);
+    let (mut c_sess, sid) = open_wt_session(client, b"wt.example", b"/ergo").await;
 
     let mut wt_uni = client.open_webtransport_uni(sid).await.unwrap();
     wt_uni.write(b"uni-piggyback-payload").await.unwrap();
@@ -1032,28 +1007,13 @@ async fn quinn_h3_webtransport_drain_close_and_piggybacked_stream_payloads() {
 
 #[tokio::test]
 async fn quinn_wt_stream_credit_replenishment() {
-    use marbhttp_h3::webtransport::{webtransport_request_headers, webtransport_response_headers};
-
-    let wt_cfg = H3Config::new()
-        .with_enable_connect_protocol(true)
-        .with_enable_h3_datagram(true)
-        .with_enable_webtransport(true)
-        .with_webtransport_max_sessions(4)
-        .with_wt_enabled(true)
-        .with_wt_initial_max_data(16_384)
-        .with_wt_initial_max_streams_uni(2)
-        .with_wt_initial_max_streams_bidi(2);
+    let wt_cfg = wt_async_cfg(16_384, 2, 2);
     let pair = QuinnH3Pair::established(wt_cfg, wt_cfg, true).await;
     let client = pair.client.clone();
     let server = pair.server.clone();
 
     let srv_handle = tokio::spawn(async move {
-        let mut sess = server.accept_request_stream().await.unwrap();
-        match sess.recv_frame().await.unwrap().unwrap() {
-            QuinnH3StreamFrame::RequestHeaders(r) => assert_eq!(r.protocol.as_deref(), Some(b"webtransport".as_slice())),
-            other => panic!("expected WT CONNECT, got {other:?}"),
-        }
-        sess.send_response(&webtransport_response_headers(), false).await.unwrap();
+        let (mut sess, _) = accept_wt_session(&server).await;
 
         // Accept 1 peer uni stream and close it (remaining 1 <= 2/2 -> replenishes uni credit to 3).
         let mut u = server.accept_webtransport_uni().await.unwrap().unwrap();
@@ -1076,13 +1036,7 @@ async fn quinn_wt_stream_credit_replenishment() {
         sess.close_webtransport_session(0, b"done").await.unwrap();
     });
 
-    let mut c_sess = client.open_request_stream().await.unwrap();
-    let sid = c_sess.stream_id();
-    c_sess.send_request(&webtransport_request_headers(b"localhost", b"/wt-fc"), false).await.unwrap();
-    match c_sess.recv_frame().await.unwrap().unwrap() {
-        QuinnH3StreamFrame::ResponseHeaders(r) => assert_eq!(r.status, 200),
-        other => panic!("expected 200, got {other:?}"),
-    }
+    let (mut c_sess, sid) = open_wt_session(&client, b"localhost", b"/wt-fc").await;
 
     let mut u1 = client.open_webtransport_uni(sid).await.unwrap();
     u1.write(b"u1").await.unwrap();
@@ -1117,33 +1071,14 @@ async fn quinn_wt_stream_credit_replenishment() {
 
 #[tokio::test]
 async fn wave112b_wt_per_session_demux_isolation_and_split_control_replenishment() {
-    use marbhttp_h3::webtransport::{webtransport_request_headers, webtransport_response_headers};
-
-    let wt_cfg = H3Config::new()
-        .with_enable_connect_protocol(true)
-        .with_enable_h3_datagram(true)
-        .with_enable_webtransport(true)
-        .with_webtransport_max_sessions(4)
-        .with_wt_enabled(true)
-        .with_max_uni_streams(128)
-        .with_wt_max_buffered_streams(16)
-        .with_wt_initial_max_data(4096)
-        .with_wt_initial_max_streams_uni(128)
-        .with_wt_initial_max_streams_bidi(128);
+    let wt_cfg = wt_async_cfg(4096, 128, 128).with_max_uni_streams(128).with_wt_max_buffered_streams(16);
     let pair = QuinnH3Pair::established(wt_cfg, wt_cfg, true).await;
     let client = pair.client.clone();
     let server = pair.server.clone();
 
     let srv_handle = tokio::spawn(async move {
-        let mut sess_a = server.accept_request_stream().await.unwrap();
-        let _ = sess_a.recv_frame().await.unwrap().unwrap();
-        sess_a.send_response(&webtransport_response_headers(), false).await.unwrap();
-        let sid_a = sess_a.stream_id();
-
-        let mut sess_b = server.accept_request_stream().await.unwrap();
-        let _ = sess_b.recv_frame().await.unwrap().unwrap();
-        sess_b.send_response(&webtransport_response_headers(), false).await.unwrap();
-        let sid_b = sess_b.stream_id();
+        let (mut sess_a, sid_a) = accept_wt_session(&server).await;
+        let (mut sess_b, sid_b) = accept_wt_session(&server).await;
 
         // Do NOT accept from session A at all while session B accepts its uni & bidi streams via per-session demux.
         let mut b_uni = tokio::time::timeout(Duration::from_secs(5), server.accept_webtransport_uni_for_session(sid_b)).await.unwrap().unwrap().expect("session B uni stream must not be starved by session A");
@@ -1175,15 +1110,8 @@ async fn wave112b_wt_per_session_demux_isolation_and_split_control_replenishment
         sess_b.close_webtransport_session(0, b"b-done").await.unwrap();
     });
 
-    let mut c_sess_a = client.open_request_stream().await.unwrap();
-    let sid_a = c_sess_a.stream_id();
-    c_sess_a.send_request(&webtransport_request_headers(b"wt.example", b"/a"), false).await.unwrap();
-    assert!(matches!(c_sess_a.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::ResponseHeaders(r) if r.status == 200));
-
-    let mut c_sess_b = client.open_request_stream().await.unwrap();
-    let sid_b = c_sess_b.stream_id();
-    c_sess_b.send_request(&webtransport_request_headers(b"wt.example", b"/b"), false).await.unwrap();
-    assert!(matches!(c_sess_b.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::ResponseHeaders(r) if r.status == 200));
+    let (_c_sess_a, sid_a) = open_wt_session(&client, b"wt.example", b"/a").await;
+    let (_c_sess_b, sid_b) = open_wt_session(&client, b"wt.example", b"/b").await;
 
     // Flood session A beyond per-session queue capacity (16) without server accepting session A.
     for _ in 0..24 {
@@ -1214,26 +1142,14 @@ async fn wave112b_wt_per_session_demux_isolation_and_split_control_replenishment
 
 #[tokio::test]
 async fn wave112b_wt_async_flow_control_backpressure_and_split_session_control() {
-    use marbhttp_h3::webtransport::{webtransport_request_headers, webtransport_response_headers};
-
     // Tight flow-control windows: 64 bytes data, 1 uni stream, 1 bidi stream.
-    let wt_cfg = H3Config::new()
-        .with_enable_connect_protocol(true)
-        .with_enable_h3_datagram(true)
-        .with_enable_webtransport(true)
-        .with_webtransport_max_sessions(4)
-        .with_wt_enabled(true)
-        .with_wt_initial_max_data(64)
-        .with_wt_initial_max_streams_uni(1)
-        .with_wt_initial_max_streams_bidi(1);
+    let wt_cfg = wt_async_cfg(64, 1, 1);
     let pair = QuinnH3Pair::established(wt_cfg, wt_cfg, true).await;
     let client = pair.client.clone();
     let server = pair.server.clone();
 
     let srv_handle = tokio::spawn(async move {
-        let mut sess = server.accept_request_stream().await.unwrap();
-        let _ = sess.recv_frame().await.unwrap().unwrap();
-        sess.send_response(&webtransport_response_headers(), false).await.unwrap();
+        let (sess, _) = accept_wt_session(&server).await;
 
         // Split the session control stream! recv_capsules() must automatically flush WT_MAX_DATA / WT_MAX_STREAMS_*!
         let (mut ctrl_send, mut ctrl_recv) = sess.split();
@@ -1263,10 +1179,7 @@ async fn wave112b_wt_async_flow_control_backpressure_and_split_session_control()
         let _ = cap_pump.await;
     });
 
-    let mut c_sess = client.open_request_stream().await.unwrap();
-    let sid = c_sess.stream_id();
-    c_sess.send_request(&webtransport_request_headers(b"wt.example", b"/bp"), false).await.unwrap();
-    assert!(matches!(c_sess.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::ResponseHeaders(r) if r.status == 200));
+    let (c_sess, sid) = open_wt_session(&client, b"wt.example", b"/bp").await;
 
     // Pump incoming WT_MAX_DATA / WT_MAX_STREAMS_* capsules on client control stream.
     let (_c_send, mut c_recv) = c_sess.split();
@@ -1406,8 +1319,6 @@ async fn wave112b_rfc9297_datagram_drop_masque_and_0rtt_safety() {
 
 #[tokio::test]
 async fn quinn_finished_recv_drop_then_send_drop_cleans_up_wt_session_and_datagram_stream() {
-    use marbhttp_h3::webtransport::{webtransport_request_headers, webtransport_response_headers};
-
     // Allow at most 1 concurrent WebTransport session so any leaked session blocks opening session #2.
     let cfg = H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true).with_enable_webtransport(true).with_webtransport_max_sessions(1).with_wt_enabled(true);
     let pair = QuinnH3Pair::established(cfg, cfg, true).await;
@@ -1418,10 +1329,7 @@ async fn quinn_finished_recv_drop_then_send_drop_cleans_up_wt_session_and_datagr
     let (dg_cleaned_tx, dg_cleaned_rx) = tokio::sync::oneshot::channel::<u64>();
     let srv_handle = tokio::spawn(async move {
         // 1. WebTransport session: peer finishes recv half -> recv drops FIRST -> send drops LATER.
-        let mut s_wt = server.accept_request_stream().await.unwrap();
-        let wt_sid = s_wt.stream_id();
-        assert!(matches!(s_wt.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::RequestHeaders(r) if r.protocol.as_deref() == Some(b"webtransport")));
-        s_wt.send_response(&webtransport_response_headers(), false).await.unwrap();
+        let (s_wt, wt_sid) = accept_wt_session(&server).await;
 
         let (s_wt_send, mut s_wt_recv) = s_wt.split();
         // Wait for client FIN on the session stream -> marks STREAM_FLAG_RECV_DONE.
@@ -1433,9 +1341,7 @@ async fn quinn_finished_recv_drop_then_send_drop_cleans_up_wt_session_and_datagr
         let _ = wt_cleaned_tx.send(wt_sid);
 
         // Second WebTransport session MUST succeed (proving the single WT session slot was NOT leaked).
-        let mut s_wt2 = tokio::time::timeout(Duration::from_secs(5), server.accept_request_stream()).await.unwrap().unwrap();
-        assert!(matches!(s_wt2.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::RequestHeaders(r) if r.protocol.as_deref() == Some(b"webtransport")));
-        s_wt2.send_response(&webtransport_response_headers(), false).await.unwrap();
+        let (mut s_wt2, _) = tokio::time::timeout(Duration::from_secs(5), accept_wt_session(&server)).await.unwrap();
         s_wt2.close_webtransport_session(0, b"ok").await.unwrap();
 
         // 2. Normal request stream with active datagram state: recv finishes with FIN -> recv drops FIRST -> send drops without finish().
@@ -1457,18 +1363,14 @@ async fn quinn_finished_recv_drop_then_send_drop_cleans_up_wt_session_and_datagr
     });
 
     // Establish WT session #1, then finish client send half so server recv sees clean FIN.
-    let mut c_wt1 = client.open_request_stream().await.unwrap();
-    c_wt1.send_request(&webtransport_request_headers(b"wt.example", b"/s1"), false).await.unwrap();
-    assert!(matches!(c_wt1.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::ResponseHeaders(r) if r.status == 200));
+    let (mut c_wt1, _) = open_wt_session(&client, b"wt.example", b"/s1").await;
     c_wt1.finish().unwrap();
     let wt1_sid = tokio::time::timeout(Duration::from_secs(5), wt_cleaned_rx).await.unwrap().unwrap();
     assert!(matches!(pair.server.send_datagram(wt1_sid, b"after-wt-drop"), Err(QuinnH3Error::H3(H3Error::RequestRejected))));
     drop(c_wt1);
 
     // Open WT session #2 (max_sessions == 1): succeeds only if session #1 was cleaned up.
-    let mut c_wt2 = client.open_request_stream().await.unwrap();
-    c_wt2.send_request(&webtransport_request_headers(b"wt.example", b"/s2"), false).await.unwrap();
-    assert!(matches!(c_wt2.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::ResponseHeaders(r) if r.status == 200));
+    let (mut c_wt2, _) = open_wt_session(&client, b"wt.example", b"/s2").await;
     while matches!(c_wt2.recv_capsules().await, Ok(Some(_))) {}
 
     // Open normal GET request with FIN for datagram stream cleanup verification.
@@ -1535,25 +1437,14 @@ async fn quinn_recv_frame_cancel_mid_select_does_not_duplicate_frames() {
 async fn quinn_flush_wt_max_data_preserves_unsent_updates_on_cancellation() {
     use core::future::Future;
     use core::task::{Context, Waker};
-    use marbhttp_h3::webtransport::{webtransport_request_headers, webtransport_response_headers};
 
-    let wt_cfg = H3Config::new()
-        .with_enable_connect_protocol(true)
-        .with_enable_h3_datagram(true)
-        .with_enable_webtransport(true)
-        .with_webtransport_max_sessions(4)
-        .with_wt_enabled(true)
-        .with_wt_initial_max_data(64)
-        .with_wt_initial_max_streams_uni(2)
-        .with_wt_initial_max_streams_bidi(2);
+    let wt_cfg = wt_async_cfg(64, 2, 2);
     let pair = QuinnH3Pair::established(wt_cfg, wt_cfg, true).await;
     let client = pair.client.clone();
     let server = pair.server.clone();
 
     let srv_handle = tokio::spawn(async move {
-        let mut sess = server.accept_request_stream().await.unwrap();
-        assert!(matches!(sess.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::RequestHeaders(_)));
-        sess.send_response(&webtransport_response_headers(), false).await.unwrap();
+        let (mut sess, _) = accept_wt_session(&server).await;
 
         // Trigger all 3 replenishment metrics: WT_MAX_DATA (64 bytes consumed), WT_MAX_STREAMS_UNI, and WT_MAX_STREAMS_BIDI.
         let mut u = server.accept_webtransport_uni().await.unwrap().unwrap();
@@ -1582,10 +1473,7 @@ async fn quinn_flush_wt_max_data_preserves_unsent_updates_on_cancellation() {
         sess.close_webtransport_session(0, b"done").await.unwrap();
     });
 
-    let mut c_sess = client.open_request_stream().await.unwrap();
-    let sid = c_sess.stream_id();
-    c_sess.send_request(&webtransport_request_headers(b"wt.example", b"/fc-cancel"), false).await.unwrap();
-    assert!(matches!(c_sess.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::ResponseHeaders(r) if r.status == 200));
+    let (mut c_sess, sid) = open_wt_session(&client, b"wt.example", b"/fc-cancel").await;
 
     let mut u1 = client.open_webtransport_uni(sid).await.unwrap();
     u1.write(&[b'a'; 64]).await.unwrap();
@@ -1617,27 +1505,15 @@ async fn quinn_flush_wt_max_data_preserves_unsent_updates_on_cancellation() {
 
 #[tokio::test]
 async fn quinn_wt_concurrent_flow_control_driver_wakeup_ordering() {
-    use marbhttp_h3::webtransport::{webtransport_request_headers, webtransport_response_headers};
-
     // Single-stream, 64-byte window forces a wakeup on every single round.
-    let wt_cfg = H3Config::new()
-        .with_enable_connect_protocol(true)
-        .with_enable_h3_datagram(true)
-        .with_enable_webtransport(true)
-        .with_webtransport_max_sessions(4)
-        .with_wt_enabled(true)
-        .with_wt_initial_max_data(64)
-        .with_wt_initial_max_streams_uni(1)
-        .with_wt_initial_max_streams_bidi(1);
+    let wt_cfg = wt_async_cfg(64, 1, 1);
     let pair = QuinnH3Pair::established(wt_cfg, wt_cfg, true).await;
     let client = pair.client.clone();
     let server = pair.server.clone();
 
     const ROUNDS: usize = 12;
     let srv_handle = tokio::spawn(async move {
-        let mut sess = server.accept_request_stream().await.unwrap();
-        assert!(matches!(sess.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::RequestHeaders(_)));
-        sess.send_response(&webtransport_response_headers(), false).await.unwrap();
+        let (sess, _) = accept_wt_session(&server).await;
 
         let (mut ctrl_send, mut ctrl_recv) = sess.split();
         // Drive flow-control replenishment via drive_wt_flow_control() concurrently with capsule reads and stream reads.
@@ -1660,10 +1536,7 @@ async fn quinn_wt_concurrent_flow_control_driver_wakeup_ordering() {
         tokio::time::timeout(Duration::from_secs(5), fc_driver).await.unwrap().unwrap().unwrap();
     });
 
-    let mut c_sess = client.open_request_stream().await.unwrap();
-    let sid = c_sess.stream_id();
-    c_sess.send_request(&webtransport_request_headers(b"wt.example", b"/fc-wake"), false).await.unwrap();
-    assert!(matches!(c_sess.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::ResponseHeaders(r) if r.status == 200));
+    let (c_sess, sid) = open_wt_session(&client, b"wt.example", b"/fc-wake").await;
 
     let (mut c_send, mut c_recv) = c_sess.split();
     let c_cap_pump = tokio::spawn(async move { while matches!(c_recv.recv_capsules().await, Ok(Some(_))) {} });
@@ -1684,24 +1557,14 @@ async fn quinn_wt_concurrent_flow_control_driver_wakeup_ordering() {
 
 #[tokio::test]
 async fn quinn_async_wt_close_resets_and_stops_active_children_with_session_gone() {
-    use marbhttp_h3::{webtransport_request_headers, webtransport_response_headers, QuinnH3Capsule};
-    let wt_cfg = H3Config::new()
-        .with_enable_connect_protocol(true)
-        .with_enable_h3_datagram(true)
-        .with_enable_webtransport(true)
-        .with_webtransport_max_sessions(4)
-        .with_wt_enabled(true)
-        .with_wt_initial_max_data(4096)
-        .with_wt_initial_max_streams_uni(4)
-        .with_wt_initial_max_streams_bidi(4);
+    use marbhttp_h3::QuinnH3Capsule;
+    let wt_cfg = wt_async_cfg(4096, 4, 4);
     let pair = QuinnH3Pair::established(wt_cfg, wt_cfg, true).await;
     let client = pair.client.clone();
     let server = pair.server.clone();
 
     let srv_handle = tokio::spawn(async move {
-        let mut sess = server.accept_request_stream().await.unwrap();
-        assert!(matches!(sess.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::RequestHeaders(_)));
-        sess.send_response(&webtransport_response_headers(), false).await.unwrap();
+        let (mut sess, _) = accept_wt_session(&server).await;
 
         let mut s_bidi = tokio::time::timeout(Duration::from_secs(5), server.accept_webtransport_bidi()).await.unwrap().unwrap();
         let mut s_uni = tokio::time::timeout(Duration::from_secs(5), server.accept_webtransport_uni()).await.unwrap().unwrap().unwrap();
@@ -1721,10 +1584,7 @@ async fn quinn_async_wt_close_resets_and_stops_active_children_with_session_gone
         drop(s_uni);
     });
 
-    let mut c_sess = client.open_request_stream().await.unwrap();
-    let sid = c_sess.stream_id();
-    c_sess.send_request(&webtransport_request_headers(b"wt.example", b"/teardown"), false).await.unwrap();
-    assert!(matches!(c_sess.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::ResponseHeaders(r) if r.status == 200));
+    let (mut c_sess, sid) = open_wt_session(&client, b"wt.example", b"/teardown").await;
 
     let mut c_bidi = client.open_webtransport_bidi(sid).await.unwrap();
     c_bidi.write(b"ping").await.unwrap();

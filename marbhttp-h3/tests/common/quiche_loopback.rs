@@ -149,3 +149,66 @@ impl QuicheLoopback {
         assert!(self.server.is_established(), "server handshake did not complete");
     }
 }
+
+pub fn poll_q(conn: &mut QuicheConnection, drv: &mut marbhttp_h3::H3TransportDriver, f: impl FnMut(marbhttp_h3::H3Event<'_>, &marbhttp_h3::H3Connection)) -> Result<(), marbhttp_h3::H3Error> {
+    let mut scratch = [0u8; 4096];
+    marbhttp_h3::TokioQuicheTransport::new(conn).poll_readable(drv, &mut scratch, f)
+}
+
+pub struct LoopbackH3 {
+    pub pair: QuicheLoopback,
+    pub c: marbhttp_h3::H3TransportDriver,
+    pub s: marbhttp_h3::H3TransportDriver,
+}
+
+impl LoopbackH3 {
+    pub fn new_with_pem_paths(cfg: marbhttp_h3::H3Config, with_qpack: bool) -> (Self, [PathBuf; 2]) {
+        let (mut pair, pem_paths) = QuicheLoopback::new_with_pem_paths(false);
+        pair.handshake();
+        let (mut c, mut s) = (marbhttp_h3::H3TransportDriver::new(marbhttp_h3::H3Connection::new_client(cfg)), marbhttp_h3::H3TransportDriver::new(marbhttp_h3::H3Connection::new(cfg)));
+        let init_side = |conn: &mut QuicheConnection, drv: &mut marbhttp_h3::H3TransportDriver, ctrl: u64, enc: u64, dec: u64| {
+            let mut tr = marbhttp_h3::TokioQuicheTransport::new(conn);
+            tr.sync_lifecycle(drv).unwrap();
+            drv.open_local_control_stream(&mut tr, ctrl).unwrap();
+            if with_qpack {
+                drv.set_local_qpack_encoder_stream(enc);
+                drv.set_local_qpack_decoder_stream(dec);
+            }
+        };
+        init_side(&mut pair.client, &mut c, 2, 6, 10);
+        init_side(&mut pair.server, &mut s, 3, 7, 11);
+        let mut h = Self { pair, c, s };
+        h.x_poll_s(|_, _| {}).unwrap();
+        h.poll_c(|_, _| {}).unwrap();
+        (h, pem_paths)
+    }
+    pub fn new(cfg: marbhttp_h3::H3Config, with_qpack: bool) -> Self {
+        Self::new_with_pem_paths(cfg, with_qpack).0
+    }
+    pub fn c_tr(&mut self) -> marbhttp_h3::TokioQuicheTransport<'_> {
+        marbhttp_h3::TokioQuicheTransport::new(&mut self.pair.client)
+    }
+    pub fn s_tr(&mut self) -> marbhttp_h3::TokioQuicheTransport<'_> {
+        marbhttp_h3::TokioQuicheTransport::new(&mut self.pair.server)
+    }
+    pub fn c_req(&mut self, sid: u64, hdrs: &[(&[u8], &[u8])], body: Option<&[u8]>, fin: bool) -> Result<usize, marbhttp_h3::H3Error> {
+        self.c.send_request(&mut marbhttp_h3::TokioQuicheTransport::new(&mut self.pair.client), sid, hdrs, body, fin)
+    }
+    pub fn s_resp(&mut self, sid: u64, hdrs: &[(&[u8], &[u8])], body: Option<&[u8]>, fin: bool) -> Result<usize, marbhttp_h3::H3Error> {
+        self.s.send_response(&mut marbhttp_h3::TokioQuicheTransport::new(&mut self.pair.server), sid, hdrs, body, fin)
+    }
+    pub fn poll_c(&mut self, f: impl FnMut(marbhttp_h3::H3Event<'_>, &marbhttp_h3::H3Connection)) -> Result<(), marbhttp_h3::H3Error> {
+        poll_q(&mut self.pair.client, &mut self.c, f)
+    }
+    pub fn poll_s(&mut self, f: impl FnMut(marbhttp_h3::H3Event<'_>, &marbhttp_h3::H3Connection)) -> Result<(), marbhttp_h3::H3Error> {
+        poll_q(&mut self.pair.server, &mut self.s, f)
+    }
+    pub fn x_poll_s(&mut self, f: impl FnMut(marbhttp_h3::H3Event<'_>, &marbhttp_h3::H3Connection)) -> Result<(), marbhttp_h3::H3Error> {
+        self.pair.exchange();
+        self.poll_s(f)
+    }
+    pub fn x_poll_c(&mut self, f: impl FnMut(marbhttp_h3::H3Event<'_>, &marbhttp_h3::H3Connection)) -> Result<(), marbhttp_h3::H3Error> {
+        self.pair.exchange();
+        self.poll_c(f)
+    }
+}

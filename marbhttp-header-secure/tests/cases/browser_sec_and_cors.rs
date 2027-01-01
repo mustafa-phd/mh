@@ -909,3 +909,170 @@ fn permissions_policy_more_than_64_directives_dedup() {
     }
     assert_eq!(count, 72);
 }
+
+#[test]
+fn browser_sec_o1_token_dispatch_and_staged_encoders() {
+    use marbhttp_header_secure::altsvc::{encode_entries, AltSvcEntry, AltSvcError};
+    use marbhttp_header_secure::browser_sec::{BrowserSecError, CrossOriginEmbedderPolicy, CrossOriginOpenerPolicy, CrossOriginResourcePolicy, SecFetchDest, SecFetchMode, SecFetchSite};
+    use marbhttp_header_secure::http_sig::{encode_signature, encode_signature_base, encode_signature_input, ComponentId, DerivedComponent, HttpSigError, SignatureParams};
+    use marbhttp_header_secure::server_timing::{encode_server_timing, ServerTimingError, ServerTimingMetric};
+    use marbhttp_header_secure::{ByteSink, SliceSink};
+
+    // All 21 SecFetchDest variants + same-(len, first_byte) negatives
+    let all_dests: &[(&[u8], SecFetchDest)] = &[
+        (b"audio", SecFetchDest::Audio),
+        (b"audioworklet", SecFetchDest::Audioworklet),
+        (b"document", SecFetchDest::Document),
+        (b"embed", SecFetchDest::Embed),
+        (b"empty", SecFetchDest::Empty),
+        (b"font", SecFetchDest::Font),
+        (b"frame", SecFetchDest::Frame),
+        (b"iframe", SecFetchDest::Iframe),
+        (b"image", SecFetchDest::Image),
+        (b"manifest", SecFetchDest::Manifest),
+        (b"object", SecFetchDest::Object),
+        (b"paintworklet", SecFetchDest::Paintworklet),
+        (b"report", SecFetchDest::Report),
+        (b"script", SecFetchDest::Script),
+        (b"serviceworker", SecFetchDest::Serviceworker),
+        (b"sharedworker", SecFetchDest::Sharedworker),
+        (b"style", SecFetchDest::Style),
+        (b"track", SecFetchDest::Track),
+        (b"video", SecFetchDest::Video),
+        (b"worker", SecFetchDest::Worker),
+        (b"xslt", SecFetchDest::Xslt),
+    ];
+    for &(wire, expected) in all_dests {
+        assert_eq!(SecFetchDest::parse(wire), Ok(expected));
+        assert_eq!(expected.as_bytes(), wire);
+    }
+    for bad in [b"emxxx".as_slice(), b"audi0", b"font1", b"serviceworkeX", b"AUDIO", b"x"] {
+        assert_eq!(SecFetchDest::parse(bad), Err(BrowserSecError::InvalidValue));
+    }
+    assert_eq!(SecFetchSite::parse(b"same-origin"), Ok(SecFetchSite::SameOrigin));
+    assert_eq!(SecFetchSite::parse(b"same-origiX"), Err(BrowserSecError::InvalidValue));
+    assert_eq!(SecFetchMode::parse(b"websocket"), Ok(SecFetchMode::Websocket));
+    assert_eq!(CrossOriginOpenerPolicy::parse(b"same-origin-allow-popups"), Ok(CrossOriginOpenerPolicy::SameOriginAllowPopups));
+    assert_eq!(CrossOriginEmbedderPolicy::parse(b"credentialless"), Ok(CrossOriginEmbedderPolicy::Credentialless));
+    assert_eq!(CrossOriginResourcePolicy::parse(b"cross-origin"), Ok(CrossOriginResourcePolicy::CrossOrigin));
+
+    // Multi-flush (>256B) + transactional rollback on overflow for StageSink-backed encoders
+    let long_desc = [b'x'; 200];
+    let metrics = [ServerTimingMetric::new(b"m1").with_dur(b"1.25").with_desc(&long_desc), ServerTimingMetric::new(b"m2").with_dur(b"2.50").with_desc(&long_desc)];
+    let mut big = [0u8; 600];
+    let mut sink = SliceSink::new(&mut big);
+    let n = encode_server_timing(&metrics, &mut sink).unwrap();
+    assert!(n > 400);
+    let mut tiny = [0u8; 16];
+    let mut tiny_sink = SliceSink::new(&mut tiny);
+    tiny_sink.try_extend_from_slice(b"pre:").unwrap();
+    assert_eq!(encode_server_timing(&metrics, &mut tiny_sink), Err(ServerTimingError::Overflow));
+    assert_eq!(tiny_sink.as_slice(), b"pre:");
+
+    // Alt-Svc multi-flush (>256B) + overflow rollback
+    let entries = [
+        AltSvcEntry::new(b"h3", Some(b"edge-alpha-01.cdn.example.com"), 443).with_max_age(86400).with_persist(true),
+        AltSvcEntry::new(b"h3", Some(b"edge-beta-02.cdn.example.com"), 443).with_max_age(86400).with_persist(true),
+        AltSvcEntry::new(b"h3", Some(b"edge-gamma-03.cdn.example.com"), 443).with_max_age(86400).with_persist(true),
+        AltSvcEntry::new(b"h3", Some(b"edge-delta-04.cdn.example.com"), 443).with_max_age(86400).with_persist(true),
+        AltSvcEntry::new(b"h2", Some(b"edge-epsilon-05.cdn.example.com"), 8443).with_max_age(3600),
+    ];
+    let mut abig = [0u8; 512];
+    let mut asink = SliceSink::new(&mut abig);
+    let an = encode_entries(&entries, &mut asink).unwrap();
+    assert!(an > 256);
+    let mut atiny = [0u8; 32];
+    let mut atiny_sink = SliceSink::new(&mut atiny);
+    atiny_sink.try_extend_from_slice(b"x:").unwrap();
+    assert_eq!(encode_entries(&entries, &mut atiny_sink), Err(AltSvcError::Overflow));
+    assert_eq!(atiny_sink.as_slice(), b"x:");
+
+    // HTTP Signature base (>512B) multi-flush + overflow rollback
+    let comps = [ComponentId::derived(DerivedComponent::Method), ComponentId::field(b"x-payload-a"), ComponentId::field(b"x-payload-b")];
+    let params = SignatureParams::new().with_created(1_700_000_000).with_keyid(b"k1");
+    let val_a = [b'A'; 300];
+    let val_b = [b'B'; 300];
+    let mut sbig = [0u8; 1024];
+    let mut ssink = SliceSink::new(&mut sbig);
+    let sn = encode_signature_base(
+        &comps,
+        &params,
+        |c| match c.name {
+            b"@method" => Some(b"POST".as_slice()),
+            b"x-payload-a" => Some(&val_a),
+            b"x-payload-b" => Some(&val_b),
+            _ => None,
+        },
+        &mut ssink,
+    )
+    .unwrap();
+    assert!(sn > 600);
+    let mut stiny = [0u8; 64];
+    let mut stiny_sink = SliceSink::new(&mut stiny);
+    stiny_sink.try_extend_from_slice(b"ok").unwrap();
+    assert_eq!(
+        encode_signature_base(
+            &comps,
+            &params,
+            |c| match c.name {
+                b"@method" => Some(b"POST".as_slice()),
+                b"x-payload-a" => Some(&val_a),
+                b"x-payload-b" => Some(&val_b),
+                _ => None,
+            },
+            &mut stiny_sink,
+        ),
+        Err(HttpSigError::Overflow)
+    );
+    assert_eq!(stiny_sink.as_slice(), b"ok");
+
+    let mut inp = [0u8; 256];
+    let mut inp_sink = SliceSink::new(&mut inp);
+    encode_signature_input(b"sig1", &comps, &params, &mut inp_sink).unwrap();
+    assert!(inp_sink.as_slice().starts_with(b"sig1=(\"@method\" \"x-payload-a\" \"x-payload-b\");created=1700000000;keyid=\"k1\""));
+
+    let raw_sig = [0xABu8; 64];
+    let mut sig_buf = [0u8; 128];
+    let mut sig_sink = SliceSink::new(&mut sig_buf);
+    encode_signature(b"sig1", &raw_sig, &mut sig_sink).unwrap();
+    assert!(sig_sink.as_slice().starts_with(b"sig1=:") && sig_sink.as_slice().ends_with(b":"));
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn cors_vary_mask_all_16_combinations() {
+    use marbhttp_header_secure::cors;
+
+    for mask in 0u8..16 {
+        let dec = cors::CorsDecision {
+            allow_origin: cors::AccessControlAllowOrigin::Any,
+            allow_credentials: false,
+            vary_origin: (mask & 1) != 0,
+            allow_methods: cors::CorsMethodMask::EMPTY,
+            max_age: None,
+            allow_headers: &[],
+            allow_any_header: false,
+            expose_headers: &[],
+            vary_request_method: (mask & 2) != 0,
+            vary_request_headers: (mask & 4) != 0,
+            allow_private_network: false,
+            vary_request_private_network: (mask & 8) != 0,
+        };
+        let mut expected = Vec::new();
+        for (bit, name) in [(1u8, &b"Origin"[..]), (2, b"Access-Control-Request-Method"), (4, b"Access-Control-Request-Headers"), (8, b"Access-Control-Request-Private-Network")] {
+            if (mask & bit) != 0 {
+                if !expected.is_empty() {
+                    expected.extend_from_slice(b", ");
+                }
+                expected.extend_from_slice(name);
+            }
+        }
+        let mut headers = marbhttp_header_secure::HeaderMap::new();
+        dec.apply_to_headers(&mut headers).unwrap();
+        if expected.is_empty() {
+            assert!(headers.get(b"vary").is_none(), "mask={mask}");
+        } else {
+            assert_eq!(headers.get(b"vary"), Some(expected.as_slice()), "mask={mask}");
+        }
+    }
+}

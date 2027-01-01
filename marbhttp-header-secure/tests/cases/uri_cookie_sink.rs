@@ -1467,3 +1467,97 @@ mod uri_rfc_guards {
         assert_eq!(stage.payload_from(0), b"ok");
     }
 }
+
+#[test]
+fn rfc6265bis_http_cookie_prefixes() {
+    use marbhttp_header_secure::cookie::{parse_set_cookie_strict, CookieError, SetCookie};
+
+    // __Http- requires Secure + HttpOnly
+    assert!(parse_set_cookie_strict(b"__Http-sid=abc; Secure; HttpOnly").is_ok());
+    assert_eq!(parse_set_cookie_strict(b"__Http-sid=abc; Secure"), Err(CookieError::InsecurePrefix));
+    assert_eq!(parse_set_cookie_strict(b"__Http-sid=abc; HttpOnly"), Err(CookieError::InsecurePrefix));
+    assert_eq!(parse_set_cookie_strict(b"__HTTP-sid=abc; Secure"), Err(CookieError::InsecurePrefix));
+
+    // __Host-Http- requires Secure + HttpOnly + Path=/ + no Domain
+    assert!(parse_set_cookie_strict(b"__Host-Http-sid=abc; Secure; HttpOnly; Path=/").is_ok());
+    assert_eq!(parse_set_cookie_strict(b"__Host-Http-sid=abc; Secure; Path=/"), Err(CookieError::InsecurePrefix));
+    assert_eq!(parse_set_cookie_strict(b"__Host-Http-sid=abc; Secure; HttpOnly; Path=/app"), Err(CookieError::InsecurePrefix));
+    assert_eq!(parse_set_cookie_strict(b"__Host-Http-sid=abc; Secure; HttpOnly; Path=/; Domain=example.com"), Err(CookieError::InsecurePrefix));
+    assert_eq!(SetCookie::new(b"__host-http-x", b"1").with_secure(true).with_path(b"/").validate_security(), Err(CookieError::InsecurePrefix));
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn rfc6265bis_cookie_jar_400_day_cap_and_http_prefix() {
+    use marbhttp_header_secure::cookie::{CookieError, CookieJar, MAX_COOKIE_LIFETIME_SECS};
+
+    const NOW: i64 = 1_700_000_000;
+    let mut jar = CookieJar::new();
+
+    // Max-Age > 400 days is capped to 400 days
+    assert!(jar.store_raw(b"long=1; Max-Age=99999999; Path=/", b"example.com", b"/", true, NOW).unwrap());
+    let matched = jar.matching_cookies(b"example.com", b"/", true, true, NOW);
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched[0].expires_at, Some(NOW + MAX_COOKIE_LIFETIME_SECS));
+
+    // Expires > 400 days in the future is capped to 400 days
+    assert!(jar.store_raw(b"far=2; Expires=Fri, 31 Dec 9999 23:59:59 GMT; Path=/", b"example.com", b"/", true, NOW).unwrap());
+    let matched = jar.matching_cookies(b"example.com", b"/", true, true, NOW);
+    let far = matched.iter().find(|c| c.name == b"far").unwrap();
+    assert_eq!(far.expires_at, Some(NOW + MAX_COOKIE_LIFETIME_SECS));
+
+    // __Http- rejected from insecure origin
+    assert_eq!(jar.store_raw(b"__Http-tok=1; Secure; HttpOnly; Path=/", b"example.com", b"/", false, NOW), Err(CookieError::InsecurePrefix));
+    assert!(jar.store_raw(b"__Http-tok=1; Secure; HttpOnly; Path=/", b"example.com", b"/", true, NOW).unwrap());
+}
+
+#[test]
+fn ipv6_direct_parser_matches_stdlib_across_edge_cases() {
+    use core::net::Ipv6Addr;
+    use marbhttp_header_secure::forwarded;
+
+    let cases: &[&str] = &[
+        "::",
+        "::1",
+        "1::",
+        "2001:db8::1",
+        "2001:0db8:85a3:0000:0000:8a2e:0370:7334",
+        "fe80::1ff:fe23:4567:890a",
+        "::ffff:192.0.2.128",
+        "64:ff9b::192.0.2.33",
+        "2001:db8:3:4::192.0.2.33",
+        "0:0:0:0:0:0:192.0.2.1",
+        "1:2:3:4:5:6:1.2.3.4",
+        "::0.0.0.0",
+        "::255.255.255.255",
+        "FFFF:ffff:0000:0001:abcd:EF01:2345:6789",
+        // Invalid cases
+        "",
+        ":",
+        ":::",
+        "1::2::3",
+        "2001:db8:::1",
+        "1:2:3:4:5:6:7",
+        "1:2:3:4:5:6:7:8:9",
+        "1:2:3:4:5:6:7:8::",
+        "::1:2:3:4:5:6:7:8",
+        "12345::1",
+        "2001:db8::g",
+        "2001:db8::1:",
+        ":2001:db8::1",
+        "::ffff:256.0.0.1",
+        "::ffff:01.0.0.1",
+        "::ffff:1.2.3",
+        "::ffff:1.2.3.4.5",
+        "::ffff:1.2.3.4:",
+        "1:2:3:4:5:6:7:1.2.3.4",
+        " 2001:db8::1",
+        "2001:db8::1 ",
+        "2001:db8::1%eth0",
+    ];
+    for &s in cases {
+        let std_ok = s.parse::<Ipv6Addr>().ok();
+        let ours = forwarded::parse_ipv6_addr(s.as_bytes());
+        assert_eq!(ours, std_ok, "mismatch for IPv6 input {s:?}");
+    }
+}

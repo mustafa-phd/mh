@@ -9,6 +9,9 @@ mod quiche_loopback;
 #[cfg(feature = "quinn")]
 #[path = "common/quinn_loopback.rs"]
 mod quinn_loopback;
+#[cfg(feature = "quinn-proto")]
+#[path = "common/quinn_proto_loopback.rs"]
+mod quinn_proto_loopback;
 #[cfg(feature = "std")]
 #[path = "../../marbhttp-body/tests/common/short_writer.rs"]
 mod short_writer;

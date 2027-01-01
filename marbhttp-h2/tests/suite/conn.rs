@@ -1894,38 +1894,8 @@ fn send_data_batch_segments_zero_copy_vectored_equivalence_and_partial_io() {
 
     #[cfg(feature = "std")]
     {
-        use std::io::{self, IoSlice, Write};
-        struct TrickleWriter {
-            out: Vec<u8>,
-            calls: usize,
-        }
-        impl Write for TrickleWriter {
-            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-                self.write_vectored(&[IoSlice::new(buf)])
-            }
-            fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
-                self.calls += 1;
-                if self.calls.is_multiple_of(3) {
-                    return Err(io::Error::new(io::ErrorKind::Interrupted, "simulated EINTR"));
-                }
-                let mut left = 7usize;
-                let mut wrote = 0usize;
-                for s in bufs {
-                    if left == 0 {
-                        break;
-                    }
-                    let take = s.len().min(left);
-                    self.out.extend_from_slice(&s[..take]);
-                    left -= take;
-                    wrote += take;
-                }
-                Ok(wrote)
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        let mut tw = TrickleWriter { out: Vec::new(), calls: 0 };
+        let mut tw = crate::common::ShortWriter::new(7);
+        tw.interrupt_every = 3;
         let written = FrameSegments::write_batch_vectored_all(&segs, &mut tw).unwrap();
         assert_eq!(written, flat_wire.len());
         assert_eq!(tw.out, flat_wire);

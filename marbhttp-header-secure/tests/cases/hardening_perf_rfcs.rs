@@ -1013,3 +1013,601 @@ fn header_map_lazy_known_table_and_fused_extend_regression() {
     let m_non_contig = HeaderMap::from_headers(non_contig, &non_contig_hdrs).unwrap();
     assert_eq!(m_packed, m_non_contig);
 }
+
+fn decode_hex<const N: usize>(hex: &str) -> [u8; N] {
+    let b = hex.as_bytes();
+    assert_eq!(b.len(), N * 2);
+    let mut out = [0u8; N];
+    for i in 0..N {
+        let hi = marbhttp_header_secure::hex_nibble(b[i * 2]);
+        let lo = marbhttp_header_secure::hex_nibble(b[i * 2 + 1]);
+        assert!(hi < 16 && lo < 16);
+        out[i] = (hi << 4) | lo;
+    }
+    out
+}
+
+#[test]
+fn rfc4231_hmac_sha256_and_sha512_vectors() {
+    use marbhttp_header_secure::http_sig::{ct_eq, hmac_sha256, hmac_sha512, verify_hmac_sha256, verify_hmac_sha512};
+
+    assert!(ct_eq(b"hello", b"hello"));
+    assert!(!ct_eq(b"hello", b"hellp"));
+    assert!(!ct_eq(b"hello", b"hell"));
+    assert!(ct_eq(b"", b""));
+
+    // RFC 4231 Test Case 1
+    let key1 = [0x0bu8; 20];
+    let data1 = b"Hi There";
+    let exp256_1: [u8; 32] = decode_hex("b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
+    let exp512_1: [u8; 64] = decode_hex("87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854");
+    assert_eq!(hmac_sha256(&key1, data1), exp256_1);
+    assert!(verify_hmac_sha256(&key1, data1, &exp256_1));
+    assert!(!verify_hmac_sha256(&key1, b"Hi There!", &exp256_1));
+    assert_eq!(hmac_sha512(&key1, data1), exp512_1);
+    assert!(verify_hmac_sha512(&key1, data1, &exp512_1));
+    assert!(!verify_hmac_sha512(&key1, b"Hi There!", &exp512_1));
+
+    // RFC 4231 Test Case 2
+    let key2 = b"Jefe";
+    let data2 = b"what do ya want for nothing?";
+    let exp256_2: [u8; 32] = decode_hex("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+    let exp512_2: [u8; 64] = decode_hex("164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737");
+    assert_eq!(hmac_sha256(key2, data2), exp256_2);
+    assert_eq!(hmac_sha512(key2, data2), exp512_2);
+
+    // RFC 4231 Test Case 6 (key > block size: 131 bytes of 0xaa)
+    let key6 = [0xaau8; 131];
+    let data6 = b"Test Using Larger Than Block-Size Key - Hash Key First";
+    let exp256_6: [u8; 32] = decode_hex("60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54");
+    let exp512_6: [u8; 64] = decode_hex("80b24263c7c1a3ebb71493c1dd7be8b49b46d1f41b4aeec1121b013783f8f3526b56d037e05f2598bd0fd2215d6a1e5295e64f73f63f0aec8b915a985d786598");
+    assert_eq!(hmac_sha256(&key6, data6), exp256_6);
+    assert_eq!(hmac_sha512(&key6, data6), exp512_6);
+}
+
+#[test]
+fn rfc8032_ed25519_test_vectors_and_strict_verification() {
+    use marbhttp_header_secure::http_sig::{ed25519_public_key, ed25519_sign, ed25519_verify};
+
+    // RFC 8032 §7.1 TEST 1 (empty message)
+    let seed1: [u8; 32] = decode_hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
+    let pk1: [u8; 32] = decode_hex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+    let sig1: [u8; 64] = decode_hex("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b");
+    assert_eq!(ed25519_public_key(&seed1), pk1);
+    assert_eq!(ed25519_sign(&seed1, b""), sig1);
+    assert!(ed25519_verify(&pk1, b"", &sig1));
+    assert!(!ed25519_verify(&pk1, b"x", &sig1));
+
+    // RFC 8032 §7.1 TEST 2 (1-byte message 0x72)
+    let seed2: [u8; 32] = decode_hex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb");
+    let pk2: [u8; 32] = decode_hex("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c");
+    let sig2: [u8; 64] = decode_hex("92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00");
+    assert_eq!(ed25519_public_key(&seed2), pk2);
+    assert_eq!(ed25519_sign(&seed2, &[0x72]), sig2);
+    assert!(ed25519_verify(&pk2, &[0x72], &sig2));
+
+    // RFC 8032 §7.1 TEST 3 (2-byte message 0xaf82)
+    let seed3: [u8; 32] = decode_hex("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7");
+    let pk3: [u8; 32] = decode_hex("fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025");
+    let sig3: [u8; 64] = decode_hex("6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a");
+    assert_eq!(ed25519_public_key(&seed3), pk3);
+    assert_eq!(ed25519_sign(&seed3, &[0xaf, 0x82]), sig3);
+    assert!(ed25519_verify(&pk3, &[0xaf, 0x82], &sig3));
+
+    // Tampered signature byte must fail
+    let mut bad_sig = sig1;
+    bad_sig[0] ^= 1;
+    assert!(!ed25519_verify(&pk1, b"", &bad_sig));
+
+    // Non-canonical S >= L must be rejected (malleability protection)
+    let mut non_canon_s = sig1;
+    non_canon_s[32..64].copy_from_slice(&[0xff; 32]);
+    assert!(!ed25519_verify(&pk1, b"", &non_canon_s));
+
+    // Non-canonical public key (y >= 2^255 - 19) must be rejected
+    let non_canon_pk = [0xff; 32];
+    assert!(!ed25519_verify(&non_canon_pk, b"", &sig1));
+}
+
+#[test]
+fn rfc9421_spec_gaps_status_req_and_registered_algs() {
+    use marbhttp_header_secure::http_sig::{ed25519_public_key, ed25519_sign, ed25519_verify, SignatureAlgorithm};
+
+    // @status;req MUST be rejected (RFC 9421 §2.2.9 / §2.4)
+    assert_eq!(ComponentId::derived(DerivedComponent::Status).with_req(true).validate(), Err(HttpSigError::InvalidComponent));
+    assert_eq!(SignatureInput::parse(b"sig1=(\"@status\";req);created=1618884473"), Err(HttpSigError::InvalidComponent));
+    // @status without ;req and @method;req remain valid
+    assert!(ComponentId::derived(DerivedComponent::Status).validate().is_ok());
+    assert!(ComponentId::derived(DerivedComponent::Method).with_req(true).validate().is_ok());
+    assert!(SignatureInput::parse(b"sig1=(\"@status\" \"@method\";req);created=1618884473").is_ok());
+
+    // RFC 9421 §6.2 registered algorithms
+    for (wire, expected) in [
+        (b"rsa-pss-sha512".as_slice(), SignatureAlgorithm::RsaPssSha512),
+        (b"rsa-v1_5-sha256", SignatureAlgorithm::RsaV15Sha256),
+        (b"hmac-sha256", SignatureAlgorithm::HmacSha256),
+        (b"ecdsa-p256-sha256", SignatureAlgorithm::EcdsaP256Sha256),
+        (b"ecdsa-p384-sha384", SignatureAlgorithm::EcdsaP384Sha384),
+        (b"ed25519", SignatureAlgorithm::Ed25519),
+    ] {
+        assert_eq!(SignatureAlgorithm::from_bytes(wire), Some(expected));
+        assert_eq!(expected.as_bytes(), wire);
+    }
+    assert_eq!(SignatureAlgorithm::from_bytes(b"md5"), None);
+    assert_eq!(SignatureAlgorithm::from_bytes(b"none"), None);
+
+    assert!(SignatureInput::parse_strict(b"sig1=(\"@method\");alg=\"ed25519\";created=1618884473").is_ok());
+    assert!(SignatureInput::parse_strict(b"sig1=(\"@method\");created=1618884473").is_ok());
+    assert_eq!(SignatureInput::parse_strict(b"sig1=(\"@method\");alg=\"md5\""), Err(HttpSigError::InvalidParam));
+
+    // End-to-end RFC 9421 signature base + Ed25519 sign & verify
+    let comps = [ComponentId::derived(DerivedComponent::Method), ComponentId::field(b"host")];
+    let params = SignatureParams::new().with_created(1_618_884_473).with_alg(b"ed25519").with_keyid(b"k1");
+    let mut base_buf = [0u8; 256];
+    let mut base_sink = SliceSink::new(&mut base_buf);
+    encode_signature_base(
+        &comps,
+        &params,
+        |c| match c.name {
+            b"@method" => Some(b"POST".as_slice()),
+            b"host" => Some(b"example.com".as_slice()),
+            _ => None,
+        },
+        &mut base_sink,
+    )
+    .unwrap();
+    let seed = [0x42u8; 32];
+    let pk = ed25519_public_key(&seed);
+    let sig = ed25519_sign(&seed, base_sink.as_slice());
+    assert!(ed25519_verify(&pk, base_sink.as_slice(), &sig));
+
+    let mut inp_buf = [0u8; 128];
+    let mut inp_sink = SliceSink::new(&mut inp_buf);
+    encode_signature_input(b"sig1", &comps, &params, &mut inp_sink).unwrap();
+    let parsed = SignatureInput::parse_strict(inp_sink.as_slice()).unwrap();
+    assert_eq!(parsed.get(b"sig1").unwrap().validate_alg(), Ok(Some(SignatureAlgorithm::Ed25519)));
+}
+
+#[test]
+fn cdn_cache_control_must_understand_and_only_if_cached() {
+    let cc = CdnCacheControl::parse(b"max-age=60, must-understand, only-if-cached, must-revalidate").unwrap();
+    assert_eq!((cc.max_age, cc.must_understand, cc.only_if_cached, cc.must_revalidate), (Some(60), true, true, true));
+
+    let built = CdnCacheControl::new().with_max_age(60).with_must_understand(true).with_only_if_cached(true);
+    let mut buf = [0u8; 128];
+    let mut sink = SliceSink::new(&mut buf);
+    built.encode(&mut sink).unwrap();
+    assert_eq!(sink.as_slice(), b"max-age=60, must-understand, only-if-cached");
+    assert_eq!(CdnCacheControl::parse(sink.as_slice()).unwrap(), built);
+
+    // Indexed dispatch smoke check for CacheStatusForward / CacheStatusEntry
+    for (tok, exp) in [
+        (b"bypass".as_slice(), CacheStatusForward::Bypass),
+        (b"method", CacheStatusForward::Method),
+        (b"uri-miss", CacheStatusForward::UriMiss),
+        (b"vary-miss", CacheStatusForward::VaryMiss),
+        (b"miss", CacheStatusForward::Miss),
+        (b"request", CacheStatusForward::Request),
+        (b"stale", CacheStatusForward::Stale),
+        (b"partial", CacheStatusForward::Partial),
+    ] {
+        assert_eq!(CacheStatusForward::from_token(tok), Some(exp));
+    }
+    let e = CacheStatusEntry::token(b"Edge").with_hit(true).with_fwd(CacheStatusForward::Stale).with_fwd_status(200).with_ttl(10);
+    let mut cbuf = [0u8; 128];
+    let mut csink = SliceSink::new(&mut cbuf);
+    e.encode(&mut csink).unwrap();
+    assert_eq!(csink.as_slice(), b"Edge;hit;fwd=stale;fwd-status=200;ttl=10");
+}
+
+#[test]
+fn rfc9530_strict_digest_deprecated_algorithms() {
+    use marbhttp_header_secure::digest::{is_deprecated_algorithm, ContentDigest, DigestError, ReprDigest, WantContentDigest, WantReprDigest};
+
+    for alg in [b"md5".as_slice(), b"sha", b"unixsum", b"unixcksum", b"adler32", b"crc32c"] {
+        assert!(is_deprecated_algorithm(alg));
+    }
+    assert!(!is_deprecated_algorithm(b"sha-256"));
+    assert!(!is_deprecated_algorithm(b"sha-512"));
+
+    assert!(ContentDigest::parse_strict(b"sha-256=:X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=:").is_ok());
+    assert_eq!(ContentDigest::parse_strict(b"md5=:XrY7u+Ae7tCTyyK7j1rNww==:"), Err(DigestError::DeprecatedAlgorithm));
+    assert_eq!(ContentDigest::parse_strict(b"sha=:2jmj7l5rSw0yVb/vlWAYkK/YBwk=:"), Err(DigestError::DeprecatedAlgorithm));
+    assert_eq!(ReprDigest::parse_strict(b"adler32=:AAAAAA==:"), Err(DigestError::DeprecatedAlgorithm));
+    assert_eq!(ReprDigest::parse_strict(b"crc32c=:AAAAAA==:"), Err(DigestError::DeprecatedAlgorithm));
+    assert_eq!(ReprDigest::parse_strict(b"unixsum=:AAAAAA==:"), Err(DigestError::DeprecatedAlgorithm));
+    assert_eq!(ReprDigest::parse_strict(b"unixcksum=:AAAAAA==:"), Err(DigestError::DeprecatedAlgorithm));
+
+    // Want-*-Digest strict rejects deprecated algorithms with non-zero weight, allows weight=0
+    assert!(WantContentDigest::parse_strict(b"sha-256=10, md5=0").is_ok());
+    assert_eq!(WantContentDigest::parse_strict(b"sha-256=10, md5=1"), Err(DigestError::DeprecatedAlgorithm));
+    assert_eq!(WantReprDigest::parse_strict(b"sha=5"), Err(DigestError::DeprecatedAlgorithm));
+}
+
+#[test]
+fn rfc9842_compression_dictionary_headers() {
+    use marbhttp_header_secure::compression_dict::{AvailableDictionary, CompressionDictError, DictionaryId, UseAsDictionary, MAX_DICTIONARY_ID_LEN};
+
+    assert_eq!(UseAsDictionary::NAME.as_bytes(), b"use-as-dictionary");
+    assert_eq!(AvailableDictionary::NAME.as_bytes(), b"available-dictionary");
+    assert_eq!(DictionaryId::NAME.as_bytes(), b"dictionary-id");
+
+    let uad = UseAsDictionary::parse(b"match=\"/static/*.js\", match-dest=(\"script\" \"worker\"), id=\"v42\", type=raw, ext=1").unwrap();
+    assert_eq!(uad.match_pattern, b"/static/*.js");
+    assert_eq!(uad.id, Some(b"v42".as_slice()));
+    assert_eq!(uad.dict_type, Some(b"raw".as_slice()));
+    let mut dests = uad.match_dest_iter();
+    assert_eq!(dests.next(), Some(b"script".as_slice()));
+    assert_eq!(dests.next(), Some(b"worker".as_slice()));
+    assert_eq!(dests.next(), None);
+
+    let mut buf = [0u8; 128];
+    let mut sink = SliceSink::new(&mut buf);
+    uad.encode(&mut sink).unwrap();
+    assert_eq!(sink.as_slice(), b"match=\"/static/*.js\", match-dest=(\"script\" \"worker\"), id=\"v42\", type=raw");
+    assert_eq!(UseAsDictionary::parse(sink.as_slice()).unwrap().id, Some(b"v42".as_slice()));
+
+    assert_eq!(UseAsDictionary::parse(b"id=\"no-match\""), Err(CompressionDictError::MissingMatch));
+
+    let hash = [0x5au8; 32];
+    let mut hbuf = [0u8; 64];
+    let mut hsink = SliceSink::new(&mut hbuf);
+    AvailableDictionary::encode_hash(&hash, &mut hsink).unwrap();
+    let avail = AvailableDictionary::parse(hsink.as_slice()).unwrap();
+    assert_eq!(avail.decode_hash().unwrap(), hash);
+    assert_eq!(AvailableDictionary::parse(b":AAAA:"), Err(CompressionDictError::InvalidHashLength));
+
+    let did = DictionaryId::parse(b"\"dict-123\"").unwrap();
+    assert_eq!(did.id, b"dict-123");
+    let mut dbuf = [0u8; 32];
+    let mut dsink = SliceSink::new(&mut dbuf);
+    did.encode(&mut dsink).unwrap();
+    assert_eq!(dsink.as_slice(), b"\"dict-123\"");
+
+    let too_long = [b'a'; MAX_DICTIONARY_ID_LEN + 1];
+    assert_eq!(DictionaryId::new(&too_long).encode(&mut dsink), Err(CompressionDictError::IdTooLong));
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn alloc_fast_paths_server_timing_and_content_disposition_string() {
+    extern crate alloc;
+    use alloc::vec::Vec;
+    use marbhttp_header_secure::content_disposition::{ContentDisposition, DispositionError};
+
+    // ServerTimingMetric::encode stack fast path on Vec<u8> (claim_is_zero_fill() == true)
+    let mut v = Vec::new();
+    let n = ServerTimingMetric::new(b"db").with_dur(b"14.5").encode(&mut v).unwrap();
+    assert_eq!((n, v.as_slice()), (11, b"db;dur=14.5".as_slice()));
+
+    // ContentDisposition::encode_to_string clean ASCII fast path + escaped + invalid UTF-8
+    let cd_ascii = ContentDisposition::attachment().with_name(b"file").with_filename(b"report-2026.pdf");
+    assert_eq!(cd_ascii.encode_to_string().unwrap(), "attachment; name=\"file\"; filename=\"report-2026.pdf\"");
+    let cd_esc = ContentDisposition::attachment().with_filename(b"a\"b\\c");
+    assert_eq!(cd_esc.encode_to_string().unwrap(), "attachment; filename=\"a\\\"b\\\\c\"");
+    let cd_bad_utf8 = ContentDisposition::attachment().with_filename(&[0xff, 0xfe]);
+    assert_eq!(cd_bad_utf8.encode_to_string(), Err(DispositionError::InvalidUtf8));
+}
+
+#[test]
+fn early_data_header_parse_encode_and_typed_header() {
+    use marbhttp_header_secure::{
+        decode_combined,
+        early_data::{has_early_data_header, EarlyData, EarlyDataError, EARLY_DATA_HEADER_NAME},
+        KnownHeader, SinkOverflow, TypedHeaderName,
+    };
+
+    assert_eq!(EarlyData::NAME, TypedHeaderName::Custom(EARLY_DATA_HEADER_NAME));
+    assert_eq!(KnownHeader::COUNT, 70);
+
+    let ed = EarlyData::parse(b"1").unwrap();
+    assert_eq!(ed.as_bytes(), b"1");
+    assert_eq!(EarlyData::parse(b" \t1\t "), Ok(EarlyData));
+    assert_eq!(EarlyData::parse(b""), Err(EarlyDataError::Empty));
+    assert_eq!(EarlyData::parse(b"   "), Err(EarlyDataError::Empty));
+    assert_eq!(EarlyData::parse(b"0"), Err(EarlyDataError::InvalidValue));
+    assert_eq!(EarlyData::parse(b"1, 1"), Err(EarlyDataError::InvalidValue));
+    assert_eq!(EarlyData::parse(b"true"), Err(EarlyDataError::InvalidValue));
+
+    let mut buf = [0u8; 4];
+    let mut sink = SliceSink::new(&mut buf);
+    assert_eq!(TypedHeader::encode(&ed, &mut sink), Ok(1));
+    assert_eq!(sink.as_slice(), b"1");
+
+    let mut empty = [0u8; 0];
+    let mut tiny = SliceSink::new(&mut empty);
+    assert_eq!(ed.encode(&mut tiny), Err(SinkOverflow));
+
+    // CombinableTypedHeader for multiple Early-Data: 1 lines
+    assert_eq!(decode_combined::<EarlyData>([b"1".as_slice(), b" 1 ".as_slice()].into_iter()), Some(Ok(EarlyData)));
+    assert_eq!(decode_combined::<EarlyData>([b"1".as_slice(), b"2".as_slice()].into_iter()), Some(Err(EarlyDataError::InvalidValue)));
+
+    // RFC 8470 §5.1 multi-header presence ignores non-"1" values
+    assert!(has_early_data_header([(b"Host".as_slice(), b"example.com".as_slice()), (b"Early-Data".as_slice(), b"0".as_slice()), (b"early-data".as_slice(), b" 1 ".as_slice())]));
+    assert!(!has_early_data_header([(b"Early-Data".as_slice(), b"0".as_slice()), (b"Early-Data".as_slice(), b"2".as_slice())]));
+}
+
+#[test]
+fn early_data_policy_rfc8470_semantics_and_425_helpers() {
+    use marbhttp_header_secure::{
+        early_data::{
+            can_retry_after_425, encode_too_early_http1, is_idempotent_method, is_safe_method, EarlyDataDecision, EarlyDataPolicy, EarlyDataRequest, TooEarlyReason, TOO_EARLY_H2_H3_HEADERS, TOO_EARLY_HTTP1_RESPONSE,
+            TOO_EARLY_STATUS,
+        },
+        ByteSink, SinkOverflow,
+    };
+
+    assert!(is_safe_method(b"GET") && is_safe_method(b"HEAD") && is_safe_method(b"OPTIONS") && is_safe_method(b"TRACE"));
+    assert!(!is_safe_method(b"PUT") && !is_safe_method(b"DELETE") && !is_safe_method(b"POST") && !is_safe_method(b"get"));
+    assert!(is_idempotent_method(b"PUT") && is_idempotent_method(b"DELETE") && is_idempotent_method(b"GET"));
+    assert!(!is_idempotent_method(b"POST") && !is_idempotent_method(b"PATCH"));
+
+    let default_policy = EarlyDataPolicy::new();
+
+    // Non-early-data requests are always allowed regardless of method
+    let post_normal = EarlyDataRequest::new(b"POST", b"/orders");
+    assert!(!post_normal.is_early_data());
+    assert_eq!(default_policy.evaluate(&post_normal), EarlyDataDecision::Allow);
+
+    // Transport 0-RTT GET without Early-Data header -> AllowAndForwardHeader (RFC 8470 §5.1)
+    let get_0rtt = EarlyDataRequest::new(b"GET", b"/items").with_received_in_early_data(true);
+    assert!(get_0rtt.must_add_early_data_header());
+    let dec = default_policy.evaluate(&get_0rtt);
+    assert_eq!(dec, EarlyDataDecision::AllowAndForwardHeader);
+    assert!(dec.is_allowed() && !dec.is_rejected() && dec.should_add_early_data_header() && dec.status_code().is_none());
+
+    // Transport 0-RTT GET already carrying Early-Data: 1 -> Allow (no duplicate header needed)
+    let get_0rtt_hdr = get_0rtt.with_has_early_data_header(true);
+    assert!(!get_0rtt_hdr.must_add_early_data_header());
+    assert_eq!(default_policy.evaluate(&get_0rtt_hdr), EarlyDataDecision::Allow);
+
+    // Default policy rejects unsafe methods (POST, PUT, DELETE, PATCH)
+    for m in [b"POST".as_slice(), b"PUT", b"DELETE", b"PATCH"] {
+        let dec = default_policy.evaluate_method(m, true);
+        assert_eq!(dec, EarlyDataDecision::RejectTooEarly(TooEarlyReason::UnsafeMethod));
+        assert!(dec.is_rejected() && !dec.is_allowed() && dec.status_code() == Some(TOO_EARLY_STATUS));
+    }
+
+    // Opting into idempotent methods allows PUT/DELETE while still rejecting POST/PATCH
+    let idemp_policy = EarlyDataPolicy::new().with_allow_idempotent_methods(true);
+    assert_eq!(idemp_policy.evaluate_method(b"PUT", true), EarlyDataDecision::Allow);
+    assert_eq!(idemp_policy.evaluate_method(b"DELETE", true), EarlyDataDecision::Allow);
+    assert_eq!(idemp_policy.evaluate_method(b"POST", true), EarlyDataDecision::RejectTooEarly(TooEarlyReason::NonIdempotentMethod));
+
+    // Strict policy rejects query strings and authenticated requests
+    let strict = EarlyDataPolicy::strict();
+    let get_query = EarlyDataRequest::new(b"GET", b"/search?q=1").with_has_early_data_header(true);
+    assert_eq!(strict.evaluate(&get_query), EarlyDataDecision::RejectTooEarly(TooEarlyReason::QueryStringDisallowed));
+    let get_auth = EarlyDataRequest::new(b"GET", b"/me").with_has_early_data_header(true).with_has_credentials(true);
+    assert_eq!(strict.evaluate(&get_auth), EarlyDataDecision::RejectTooEarly(TooEarlyReason::AuthenticatedDisallowed));
+    let get_clean = EarlyDataRequest::new(b"GET", b"/static/app.js").with_has_early_data_header(true);
+    assert_eq!(strict.evaluate(&get_clean), EarlyDataDecision::Allow);
+
+    // Reject-all policy rejects even clean GET
+    let reject_all = EarlyDataPolicy::reject_all();
+    assert_eq!(reject_all.evaluate(&get_clean), EarlyDataDecision::RejectTooEarly(TooEarlyReason::PolicyRejectAll));
+
+    // 425 Too Early helpers
+    assert!(can_retry_after_425(true));
+    assert!(!can_retry_after_425(false));
+    assert_eq!(TOO_EARLY_H2_H3_HEADERS, [(b":status".as_slice(), b"425".as_slice()), (b"content-length".as_slice(), b"0".as_slice())]);
+
+    let mut out = [0u8; 64];
+    let mut sink = SliceSink::new(&mut out);
+    let n = encode_too_early_http1(&mut sink).unwrap();
+    assert_eq!(n, TOO_EARLY_HTTP1_RESPONSE.len());
+    assert_eq!(sink.as_slice(), TOO_EARLY_HTTP1_RESPONSE);
+
+    let mut small = [0u8; 10];
+    let mut small_sink = SliceSink::new(&mut small);
+    assert_eq!(encode_too_early_http1(&mut small_sink), Err(SinkOverflow));
+    assert_eq!(small_sink.len(), 0);
+
+    #[cfg(feature = "alloc")]
+    {
+        let head = marbhttp_header_secure::early_data::too_early_response_head().unwrap();
+        assert_eq!(head.status(), 425);
+        assert_eq!(head.headers().get(marbhttp_header_secure::KnownHeader::ContentLength), Some(b"0".as_slice()));
+    }
+}
+
+#[test]
+fn binary_http_h1_stage_batches_cookies_and_headers_into_single_sink_write() {
+    use crate::common::CountingSink;
+    use marbhttp_header_secure::{
+        binary_http::{write_http1_request, write_http1_response},
+        Header, Span,
+    };
+
+    let mut raw = [0u8; 512];
+    let mut pos = 0usize;
+    let mut push = |s: &[u8]| -> Span {
+        let off = pos as u32;
+        raw[pos..pos + s.len()].copy_from_slice(s);
+        pos += s.len();
+        Span { off, len: s.len() as u32 }
+    };
+
+    let method = push(b"GET");
+    let authority = push(b"example.com");
+    let path = push(b"/api/v1/items");
+    let h_accept = Header { name: push(b"accept"), value: push(b"application/json") };
+    let h_c1 = Header { name: push(b"cookie"), value: push(b"a=1") };
+    let h_c2 = Header { name: push(b"cookie"), value: push(b"b=2") };
+    let h_c3 = Header { name: push(b"cookie"), value: push(b"c=3") };
+    let h_c4 = Header { name: push(b"cookie"), value: push(b"d=4") };
+    let regular = [h_accept, h_c1, h_c2, h_c3, h_c4];
+
+    let mut out_buf = [0u8; 512];
+    let mut sink = CountingSink::new(&mut out_buf);
+    write_http1_request(method, Some(authority), Some(path), None, &regular, &raw[..pos], &mut sink).unwrap();
+
+    assert_eq!(sink.inner.as_slice(), b"GET /api/v1/items HTTP/1.1\r\nhost: example.com\r\naccept: application/json\r\ncookie: a=1; b=2; c=3; d=4\r\n\r\n");
+    // Entire request head including 4 coalesced cookie headers flushes in 1 sink write!
+    assert_eq!(sink.writes, 1);
+
+    // Response with oversized header (> 512B) writes cleanly with minimal sink flushes
+    let mut resp_raw = [0u8; 1024];
+    let mut rpos = 0usize;
+    let mut rpush = |s: &[u8]| -> Span {
+        let off = rpos as u32;
+        resp_raw[rpos..rpos + s.len()].copy_from_slice(s);
+        rpos += s.len();
+        Span { off, len: s.len() as u32 }
+    };
+    let big_val = [b'x'; 600];
+    let h_big = Header { name: rpush(b"x-big"), value: rpush(&big_val) };
+    let h_cl = Header { name: rpush(b"content-length"), value: rpush(b"0") };
+    let mut resp_out = [0u8; 1024];
+    let mut rsink = CountingSink::new(&mut resp_out);
+    write_http1_response(200, &[h_big, h_cl], &resp_raw[..rpos], &mut rsink).unwrap();
+    assert!(rsink.inner.as_slice().starts_with(b"HTTP/1.1 200 \r\nx-big: "));
+    assert!(rsink.inner.as_slice().ends_with(b"\r\ncontent-length: 0\r\n\r\n"));
+    assert!(rsink.writes <= 4);
+}
+
+#[test]
+fn sha384_fips_180_4_vectors_and_streaming() {
+    use marbhttp_header_secure::sig_crypto::{constant_time_eq, Sha256, Sha384, Sha512};
+
+    // Empty message
+    let expected_empty: [u8; 48] = [
+        0x38, 0xb0, 0x60, 0xa7, 0x51, 0xac, 0x96, 0x38, 0x4c, 0xd9, 0x32, 0x7e, 0xb1, 0xb1, 0xe3, 0x6a, 0x21, 0xfd, 0xb7, 0x11, 0x14, 0xbe, 0x07, 0x43, 0x4c, 0x0c, 0xc7, 0xbf, 0x63, 0xf6, 0xe1, 0xda, 0x27, 0x4e, 0xde,
+        0xbf, 0xe7, 0x6f, 0x65, 0xfb, 0xd5, 0x1a, 0xd2, 0xf1, 0x48, 0x98, 0xb9, 0x5b,
+    ];
+    assert_eq!(Sha384::digest(b""), expected_empty);
+
+    // "abc"
+    let expected_abc: [u8; 48] = [
+        0xcb, 0x00, 0x75, 0x3f, 0x45, 0xa3, 0x5e, 0x8b, 0xb5, 0xa0, 0x3d, 0x69, 0x9a, 0xc6, 0x50, 0x07, 0x27, 0x2c, 0x32, 0xab, 0x0e, 0xde, 0xd1, 0x63, 0x1a, 0x8b, 0x60, 0x5a, 0x43, 0xff, 0x5b, 0xed, 0x80, 0x86, 0x07,
+        0x2b, 0xa1, 0xe7, 0xcc, 0x23, 0x58, 0xba, 0xec, 0xa1, 0x34, 0xc8, 0x25, 0xa7,
+    ];
+    assert_eq!(Sha384::digest(b"abc"), expected_abc);
+
+    // Multi-block streaming vs one-shot + finalize_reset
+    let msg = b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+    let expected_multi: [u8; 48] = [
+        0x09, 0x33, 0x0c, 0x33, 0xf7, 0x11, 0x47, 0xe8, 0x3d, 0x19, 0x2f, 0xc7, 0x82, 0xcd, 0x1b, 0x47, 0x53, 0x11, 0x1b, 0x17, 0x3b, 0x3b, 0x05, 0xd2, 0x2f, 0xa0, 0x80, 0x86, 0xe3, 0xb0, 0xf7, 0x12, 0xfc, 0xc7, 0xc7,
+        0x1a, 0x55, 0x7e, 0x2d, 0xb9, 0x66, 0xc3, 0xe9, 0xfa, 0x91, 0x74, 0x60, 0x39,
+    ];
+    assert_eq!(Sha384::digest(msg), expected_multi);
+
+    let mut h = Sha384::new();
+    for chunk in msg.chunks(13) {
+        h.update(chunk);
+    }
+    assert_eq!(h.finalize_reset(), expected_multi);
+    h.update(b"abc");
+    assert_eq!(h.finalize(), expected_abc);
+
+    // Verify constant_time_eq and Sha256/Sha512 sanity
+    assert!(constant_time_eq(&Sha256::digest(b"abc"), &Sha256::digest(b"abc")));
+    assert!(!constant_time_eq(&Sha256::digest(b"abc"), &Sha256::digest(b"abd")));
+    assert!(!constant_time_eq(&Sha512::digest(b"abc"), &Sha256::digest(b"abc")));
+}
+
+#[test]
+fn no_vary_search_queries_and_urls_equivalence() {
+    use marbhttp_header_secure::cdn_cache::NoVarySearch;
+
+    // key-order only: reordering equivalent, different values not equivalent
+    let ko = NoVarySearch::parse(b"key-order").unwrap();
+    assert!(ko.queries_equivalent(b"a=1&b=2", b"b=2&a=1"));
+    assert!(ko.queries_equivalent(b"a=hello+world&b=1", b"b=1&a=hello%20world"));
+    assert!(!ko.queries_equivalent(b"a=1&b=2", b"a=1&b=3"));
+    // Duplicate keys preserve relative value order under key-order
+    assert!(ko.queries_equivalent(b"a=1&b=9&a=2", b"b=9&a=1&a=2"));
+    assert!(!ko.queries_equivalent(b"a=1&a=2", b"a=2&a=1"));
+
+    // params=?1 ignores all query params
+    let all = NoVarySearch::parse(b"params").unwrap();
+    assert!(all.queries_equivalent(b"a=1&b=2", b"c=3"));
+    assert!(all.urls_equivalent(b"/items?a=1#frag1", b"/items?b=2#frag2"));
+    assert!(!all.urls_equivalent(b"/items?a=1", b"/other?a=1"));
+
+    // params=("utm_source" "utm_medium") ignores listed keys only
+    let ignore_utm = NoVarySearch::parse(b"params=(\"utm_source\" \"utm_medium\")").unwrap();
+    assert!(ignore_utm.urls_equivalent(b"/search?q=rust&utm_source=x&page=2", b"/search?q=rust&utm_medium=y&page=2"));
+    assert!(!ignore_utm.urls_equivalent(b"/search?q=rust&page=2", b"/search?page=2&q=rust"));
+
+    // params=("utm_source"), key-order
+    let ignore_and_order = NoVarySearch::parse(b"params=(\"utm_source\"), key-order").unwrap();
+    assert!(ignore_and_order.urls_equivalent(b"/search?q=rust&utm_source=x&page=2", b"/search?page=2&q=rust"));
+
+    // params, except=("id") ignores everything except "id"
+    let only_id = NoVarySearch::parse(b"params, except=(\"id\")").unwrap();
+    assert!(only_id.urls_equivalent(b"/p?id=42&ref=a", b"/p?tracking=1&id=42"));
+    assert!(!only_id.urls_equivalent(b"/p?id=42&ref=a", b"/p?id=43&ref=a"));
+}
+
+#[test]
+fn accept_signature_parse_encode_and_negotiate() {
+    use marbhttp_header_secure::http_sig::{encode_accept_signature, negotiate_accept_signature, AcceptSignature, SignatureAlgorithm};
+
+    let mut buf = [0u8; 256];
+    let mut sink = SliceSink::new(&mut buf);
+    let comps = [ComponentId::derived(DerivedComponent::Method), ComponentId::derived(DerivedComponent::Authority), ComponentId::field(b"content-digest")];
+    let mut params = SignatureParams::default();
+    params.alg = Some(b"ed25519");
+    params.keyid = Some(b"k1");
+    let n = encode_accept_signature(b"sig1", &comps, &params, &mut sink).unwrap();
+    let encoded = &buf[..n];
+
+    let parsed = AcceptSignature::parse_strict(encoded).unwrap();
+    let chosen = negotiate_accept_signature(&parsed, &[SignatureAlgorithm::HmacSha256, SignatureAlgorithm::Ed25519]).unwrap();
+    assert_eq!(chosen.label, b"sig1");
+    assert_eq!(chosen.params.alg, Some(b"ed25519".as_slice()));
+    assert_eq!(chosen.params.keyid, Some(b"k1".as_slice()));
+
+    // Unsupported algorithm returns None
+    assert!(negotiate_accept_signature(&parsed, &[SignatureAlgorithm::RsaPssSha512]).is_none());
+
+    // Multi-entry preference order picks first supported
+    let multi = AcceptSignature::parse(b"s1=(\"@method\");alg=\"rsa-pss-sha512\", s2=(\"@method\" \"@path\");alg=\"hmac-sha256\"").unwrap();
+    let chosen2 = negotiate_accept_signature(&multi, &[SignatureAlgorithm::HmacSha256]).unwrap();
+    assert_eq!(chosen2.label, b"s2");
+}
+
+#[test]
+fn shared_webtransport_protocol_codec_and_origin_policy() {
+    use marbhttp_header_secure::webtransport::{check_same_origin, encode_wt_available_protocols, encode_wt_protocol, negotiate_wt_protocol, validate_origin_policy, OriginPolicy, WtProtocolError};
+
+    let mut buf = [0u8; 128];
+    let mut sink = SliceSink::new(&mut buf);
+    let n = encode_wt_available_protocols(&[b"chat.v2", b"chat.v1"], &mut sink).unwrap();
+    let offered = &buf[..n];
+    assert_eq!(offered, b"\"chat.v2\", \"chat.v1\"");
+
+    let selected = negotiate_wt_protocol(offered, &[b"chat.v1", b"chat.v2"]).unwrap();
+    assert_eq!(selected, Some(b"chat.v2".as_slice()));
+    assert_eq!(negotiate_wt_protocol(offered, &[b"other"]).unwrap(), None);
+
+    let mut pbuf = [0u8; 64];
+    let mut psink = SliceSink::new(&mut pbuf);
+    let pn = encode_wt_protocol(b"chat.v2", &mut psink).unwrap();
+    assert_eq!(&pbuf[..pn], b"\"chat.v2\"");
+
+    assert!(check_same_origin(b"https://example.com:443", b"https", b"example.com"));
+    assert!(!check_same_origin(b"https://evil.example", b"https", b"example.com"));
+    assert!(validate_origin_policy(Some(b"https://example.com"), b"https", b"example.com", None, OriginPolicy::SameOrigin).is_ok());
+    assert_eq!(validate_origin_policy(Some(b"https://evil.example"), b"https", b"example.com", None, OriginPolicy::SameOrigin), Err(WtProtocolError::OriginRejected));
+    assert!(validate_origin_policy(Some(b"https://app.example"), b"https", b"api.example", None, OriginPolicy::AllowList(&[b"https://app.example"])).is_ok());
+}
+
+#[test]
+fn http_sig_trusted_dict_lookup_duplicate_and_escapes() {
+    let raw_sig = br#"sig1=:AQID:, sig2=:BAUG:;extra="hello\"world";disp=%"hi%22there", sig1=:BwgJ:"#;
+    let sig = Signature::parse(raw_sig).unwrap();
+    assert_eq!(sig.get(b"sig1").unwrap().value_b64, b"BwgJ");
+    assert_eq!(sig.get(b"sig2").unwrap().value_b64, b"BAUG");
+    assert!(sig.get(b"missing").is_none());
+
+    let raw_input = br#"sig1=("@method" "@path");created=100;tag="first", sig2=("@authority");created=200, sig1=("@status");created=300;tag="second""#;
+    let si = SignatureInput::parse(raw_input).unwrap();
+    let m1 = si.get(b"sig1").unwrap();
+    assert_eq!(m1.params.created, Some(300));
+    assert_eq!(m1.params.tag, Some(&b"second"[..]));
+    let m2 = si.get(b"sig2").unwrap();
+    assert_eq!(m2.params.created, Some(200));
+    assert!(si.get(b"nope").is_none());
+}

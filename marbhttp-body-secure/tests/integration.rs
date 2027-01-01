@@ -52,5 +52,3 @@ mod secure_transcode;
 mod sse_form;
 #[path = "cases/streaming_secure.rs"]
 mod streaming_secure;
-#[path = "cases/wave107_2_unencoded_digest.rs"]
-mod wave107_2_unencoded_digest;

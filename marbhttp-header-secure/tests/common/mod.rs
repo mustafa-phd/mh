@@ -1,7 +1,11 @@
 mod counting_sink;
 mod no_claim;
+#[cfg(feature = "std")]
+mod vectored_writer;
 pub use counting_sink::CountingSink;
 pub use no_claim::NoClaimSink;
+#[cfg(feature = "std")]
+pub use vectored_writer::ScriptedVectoredWriter;
 
 use marbhttp_header_secure::{Header, SliceSink, Span};
 

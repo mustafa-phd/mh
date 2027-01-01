@@ -396,3 +396,130 @@ fn uri_abs_http_31_to_42_trailing_dot_and_edge_endings_no_oob() {
         }
     }
 }
+
+#[test]
+fn wave111_header_names_16_to_32_boundaries_and_bailouts() {
+    use crate::tiers::with_all_tiers;
+    use marbhttp_header::span::{self, Error as SpanError, ParseError, Request, SecureError, SecureStatus};
+
+    for name_len in [15usize, 16, 17, 24, 30, 31, 32, 33, 48] {
+        let name = format!("X-{}", "a".repeat(name_len - 2));
+        assert_eq!(name.len(), name_len);
+        let req2 = format!("GET /b HTTP/1.1\r\nHost: a.co\r\n{name}: v1\r\n\r\n").into_bytes();
+        let req3 = format!("GET /b HTTP/1.1\r\nHost: a.co\r\n{name}: v1\r\nAccept: */*\r\n\r\n").into_bytes();
+        let req_wide = format!("GET /wide HTTP/1.1\r\nHost: api.example.com\r\nX-Pad: 0123456789abcdef0123456789abcdef\r\n{name}: val-tail\r\nConnection: keep-alive\r\n\r\n").into_bytes();
+
+        with_all_tiers(&format!("hdr_name_len_{name_len}"), || {
+            for (raw, expected_count) in [(&req2, 2usize), (&req3, 3usize), (&req_wide, 4usize)] {
+                let mut r_plain = Request::default();
+                assert_eq!(span::parse_request(raw, &mut r_plain), Ok(raw.len()));
+                assert_eq!(r_plain.count, expected_count);
+                assert!(r_plain.get_header(raw, name.as_bytes()).is_some());
+
+                let mut r_sec = Request::default();
+                let s = span::parse_request_secure_default(raw, &mut r_sec).expect("secure ok");
+                let SecureStatus::Complete(out) = s else { panic!("expected complete") };
+                assert_eq!((out.consumed, r_sec.count), (raw.len(), expected_count));
+                assert_eq!(r_sec.get_header(raw, name.as_bytes()), r_plain.get_header(raw, name.as_bytes()));
+            }
+            name_len
+        });
+    }
+
+    // Invalid byte in a 20B header name must be rejected on both plain and secure paths.
+    let bad_name_req = b"GET /b HTTP/1.1\r\nHost: a.co\r\nX-Header-Bad Name20: v\r\n\r\n";
+    with_all_tiers("hdr_name_20_invalid_space", || {
+        assert_eq!(span::parse_request(bad_name_req, &mut Request::default()), Err(SpanError::Invalid));
+        assert_eq!(span::parse_request_secure_default(bad_name_req, &mut Request::default()), Err(SecureError::Parse(ParseError::Invalid)));
+    });
+}
+
+#[test]
+fn wave111_numeric_host_port_on_short_and_med_secure_paths() {
+    use crate::tiers::with_all_tiers;
+    use marbhttp_header::span::{self, Request, SecureError, SecureStatus};
+
+    let valid: &[(&[u8], usize)] = &[
+        (b"GET / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n", 1),
+        (b"GET /a HTTP/1.1\r\nHost: 10.0.0.1:443\r\nAccept: */*\r\n\r\n", 2),
+        (b"GET /a HTTP/1.1\r\nHost: example.com:65535\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n", 3),
+        (b"GET /a HTTP/1.1\r\nHost: example.com:0\r\nAccept: */*\r\n\r\n", 2),
+        (b"GET /a HTTP/1.1\r\nHost: example.com:\r\nAccept: */*\r\nConnection: close\r\n\r\n", 3),
+    ];
+    let invalid: &[(&[u8], SecureError)] = &[
+        (b"GET / HTTP/1.1\r\nHost: 127.0.0.1:65536\r\n\r\n", SecureError::MalformedHost),
+        (b"GET /a HTTP/1.1\r\nHost: example.com:abc\r\nAccept: */*\r\n\r\n", SecureError::MalformedHost),
+        (b"GET /a HTTP/1.1\r\nHost: example.com:80:80\r\nAccept: */*\r\nConnection: close\r\n\r\n", SecureError::MalformedHost),
+        (b"GET /a HTTP/1.1\r\nHost: 999.0.0.1:80\r\nAccept: */*\r\n\r\n", SecureError::MalformedHost),
+    ];
+    with_all_tiers("numeric_host_port_short_med", || {
+        for &(raw, expected_cnt) in valid {
+            let mut req = Request::default();
+            let SecureStatus::Complete(out) = span::parse_request_secure_default(raw, &mut req).expect("valid host:port") else { panic!("expected complete") };
+            assert_eq!((out.consumed, req.count), (raw.len(), expected_cnt));
+        }
+        for &(raw, expected_err) in invalid {
+            let mut req = Request::default();
+            assert_eq!(span::parse_request_secure_default(raw, &mut req), Err(expected_err));
+        }
+    });
+}
+
+#[test]
+fn wave111_tiny_1hdr_secure_responses_32_to_76_and_bailouts() {
+    use crate::tiers::with_all_tiers;
+    use marbhttp_header::span::{self, ParseError, Response, SecureError, SecureResponseStatus};
+
+    let valid: &[(&[u8], u16, Option<u64>, bool)] = &[
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", 200, Some(5), false),
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 1234567890\r\n\r\n", 200, Some(1234567890), false),
+        (b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n", 200, None, true),
+        (b"HTTP/1.1 204 No Content\r\nX-Req-Id: abcdef0123456789\r\n\r\n", 204, None, false),
+        (b"HTTP/1.1 200 OK\r\nX-Long-Header-Name-Exactly-31BB: ok\r\n\r\n", 200, None, false),
+        (b"HTTP/1.1 200 OK\r\nX-Long-Header-Name-Over-32-Bytes-Bail: ok\r\n\r\n", 200, None, false),
+    ];
+    let invalid: &[(&[u8], SecureError)] = &[
+        (b"HTTP/1.1 20a OK\r\nContent-Length: 0\r\n\r\n", SecureError::Parse(ParseError::Invalid)),
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 12x\r\n\r\n", SecureError::MalformedContentLength),
+        (b"HTTP/1.1 200 OK\r\nX-Ctl: bad\x01val\r\n\r\n", SecureError::Parse(ParseError::Invalid)),
+    ];
+    with_all_tiers("tiny_1hdr_secure_responses", || {
+        for &(raw, code, cl, close) in valid {
+            assert!((32..=76).contains(&raw.len()), "len={}", raw.len());
+            let mut resp = Response::default();
+            let SecureResponseStatus::Complete(out) = span::parse_response_secure_default(raw, &mut resp).expect("valid resp") else { panic!("expected complete") };
+            assert_eq!((out.consumed, resp.code, out.content_length, out.connection.has_close()), (raw.len(), code, cl, close));
+        }
+        for &(raw, expected_err) in invalid {
+            let mut resp = Response::default();
+            assert_eq!(span::parse_response_secure_default(raw, &mut resp), Err(expected_err));
+        }
+    });
+}
+
+#[test]
+fn wave113_uri_abs_http_ipv4_ipv6_and_long_host_boundaries() {
+    use crate::tiers::with_all_tiers;
+    use marbhttp_header::span::SecureError;
+    use marbhttp_header::uri::{self, HostKind, TargetForm};
+
+    let valid: &[(&[u8], HostKind, Option<u16>)] = &[
+        (b"http://192.168.1.1:8080/api/v1?x=1", HostKind::Ipv4, Some(8080)),
+        (b"http://255.255.255.255/b?k=v", HostKind::Ipv4, None),
+        (b"http://[::1]:8080/v1", HostKind::Ipv6, Some(8080)),
+        (b"https://[2001:db8:85a3:0000:0000:8a2e:0370:7334]:443/long/path?k=v", HostKind::Ipv6, Some(443)),
+        (b"https://very-long-subdomain-exceeding-32-bytes.example.com:8443/ok", HostKind::RegName, Some(8443)),
+    ];
+    let invalid: &[&[u8]] = &[b"http://[2001::db8::1]/bad", b"http://[12345::1]/bad", b"http://[::1]:65536/bad", b"http://999.1.1.1:80/bad"];
+    with_all_tiers("uri_abs_http_ipv4_ipv6_long", || {
+        for &(raw, kind, port) in valid {
+            let p = uri::parse_target_bytes(raw).expect("valid abs uri");
+            assert_eq!(p.form(), TargetForm::Absolute);
+            let auth = p.authority().expect("authority");
+            assert_eq!((auth.kind(), auth.port()), (kind, port));
+        }
+        for &raw in invalid {
+            assert_eq!(uri::parse_target_bytes(raw), Err(SecureError::MalformedRequestTarget));
+        }
+    });
+}
