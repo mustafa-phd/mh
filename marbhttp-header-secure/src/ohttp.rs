@@ -138,10 +138,18 @@ pub enum HpkeKdfId {
     HkdfSha512 = 0x0003,
 }
 impl HpkeKdfId {
+    #[doc = "Converts a raw 16-bit IANA HPKE KDF ID into a typed [`HpkeKdfId`]."]
+    #[inline]
+    pub const fn from_u16(id: u16) -> Option<Self> {
+        match id {
+            0x0001 => Some(Self::HkdfSha256),
+            0x0002 => Some(Self::HkdfSha384),
+            0x0003 => Some(Self::HkdfSha512),
+            _ => None,
+        }
+    }
     crate::pub_getters! {
-        #[inline] const fn from_u16(id: u16) -> Option<Self> =>
-            match id { 0x0001 => Some(Self::HkdfSha256), 0x0002 => Some(Self::HkdfSha384), 0x0003 => Some(Self::HkdfSha512), _ => None, }, "Converts a raw 16-bit IANA HPKE KDF ID into a typed [`HpkeKdfId`].";
-        #[inline] const fn hash_len(self) -> usize => match self { Self::HkdfSha256 => 32, Self::HkdfSha384 => 48, Self::HkdfSha512 => 64, }, "Returns the RFC 9180 `Nh` output length in bytes for this KDF.";
+    #[inline] const fn hash_len(self) -> usize => match self { Self::HkdfSha256 => 32, Self::HkdfSha384 => 48, Self::HkdfSha512 => 64, }, "Returns the RFC 9180 `Nh` output length in bytes for this KDF.";
     }
 }
 /// RFC 9180 §7.3 HPKE AEAD identifiers.
@@ -158,26 +166,58 @@ pub enum HpkeAeadId {
 }
 impl HpkeAeadId {
     crate::pub_getters! {
-        "Returns the RFC 9180 `Nn` nonce length in bytes for this AEAD." => const nonce_len(self) -> usize = 12;
-        "Returns the RFC 9180 `Nt` authentication tag length in bytes for this AEAD." => const tag_len(self) -> usize = 16;
-        #[inline] const fn from_u16(id: u16) -> Option<Self> => match id { 0x0001 => Some(Self::Aes128Gcm), 0x0002 => Some(Self::Aes256Gcm), 0x0003 => Some(Self::ChaCha20Poly1305), _ => None, },
-            "Converts a raw 16-bit IANA HPKE AEAD ID into a typed [`HpkeAeadId`].";
-        #[inline] const fn key_len(self) -> usize => match self { Self::Aes128Gcm => 16, Self::Aes256Gcm | Self::ChaCha20Poly1305 => 32, }, "Returns the RFC 9180 `Nk` key length in bytes for this AEAD.";
-        #[inline] const fn response_nonce_len(self) -> usize =>
-            { let (nn, nk) = (self.nonce_len(), self.key_len()); if nn > nk { nn } else { nk } }, "Returns the RFC 9458 §4.4 response nonce length `max(Nn, Nk)` in bytes.";
+    "Returns the RFC 9180 `Nn` nonce length in bytes for this AEAD." => const nonce_len(self) -> usize = 12;
+    "Returns the RFC 9180 `Nt` authentication tag length in bytes for this AEAD." => const tag_len(self) -> usize = 16;
+    }
+    #[doc = "Converts a raw 16-bit IANA HPKE AEAD ID into a typed [`HpkeAeadId`]."]
+    #[inline]
+    pub const fn from_u16(id: u16) -> Option<Self> {
+        match id {
+            0x0001 => Some(Self::Aes128Gcm),
+            0x0002 => Some(Self::Aes256Gcm),
+            0x0003 => Some(Self::ChaCha20Poly1305),
+            _ => None,
+        }
+    }
+    crate::pub_getters! {
+    #[inline] const fn key_len(self) -> usize => match self { Self::Aes128Gcm => 16, Self::Aes256Gcm | Self::ChaCha20Poly1305 => 32, }, "Returns the RFC 9180 `Nk` key length in bytes for this AEAD.";
+    }
+    #[doc = "Returns the RFC 9458 §4.4 response nonce length `max(Nn, Nk)` in bytes."]
+    #[inline]
+    pub const fn response_nonce_len(self) -> usize {
+        let (nn, nk) = (self.nonce_len(), self.key_len());
+        if nn > nk {
+            nn
+        } else {
+            nk
+        }
     }
 }
 crate::pub_getters! {
-    "Returns the RFC 9458 §4.4 response nonce length `max(Nn, Nk)` in bytes for `aead`." => const fn ohttp_response_nonce_len(aead: HpkeAeadId) -> usize = aead.response_nonce_len();
-    "Transactionally encodes a single RFC 9458 §3.1 [`OhttpKeyConfig`] into `out`." =>
-        fn encode_key_config[S: ByteSink + ?Sized](cfg: &OhttpKeyConfig<'_>, out: &mut S) -> Result<usize, OhttpError> = encode_key_config_dyn(cfg, &mut as_dyn_sink(out));
-    "Returns a zero-copy iterator over RFC 9458 §3.1 `application/ohttp-keys` key configurations." => const fn parse_key_configs(buf: &[u8]) -> OhttpKeyConfigListIter<'_> = OhttpKeyConfigListIter { rem: buf };
-    "Transactionally encodes a slice of [`OhttpKeyConfig`] entries as an RFC 9458 §3.1 `application/ohttp-keys` payload." =>
-        fn encode_key_configs[S: ByteSink + ?Sized](configs: &[OhttpKeyConfig<'_>], out: &mut S) -> Result<usize, OhttpError> = encode_key_configs_dyn(configs, &mut as_dyn_sink(out));
-    "Transactionally encodes an RFC 9458 §4.3 [`OhttpEncapsulatedRequest`] into `out`." =>
-        fn encode_encapsulated_request[S: ByteSink + ?Sized](req: &OhttpEncapsulatedRequest<'_>, out: &mut S) -> Result<usize, OhttpError> = encode_encapsulated_request_dyn(req, &mut as_dyn_sink(out));
-    #[inline] fn encode_encapsulated_response[S: ByteSink + ?Sized](res: &OhttpEncapsulatedResponse<'_>, aead: HpkeAeadId, out: &mut S) -> Result<usize, OhttpError> =>
-        encode_encapsulated_response_dyn(res, aead, &mut as_dyn_sink(out)), "Transactionally encodes an RFC 9458 §4.4 [`OhttpEncapsulatedResponse`] into `out`.";
+"Returns the RFC 9458 §4.4 response nonce length `max(Nn, Nk)` in bytes for `aead`." => const fn ohttp_response_nonce_len(aead: HpkeAeadId) -> usize = aead.response_nonce_len();
+}
+#[doc = "Transactionally encodes a single RFC 9458 §3.1 [`OhttpKeyConfig`] into `out`."]
+#[inline]
+pub fn encode_key_config<S: ByteSink + ?Sized>(cfg: &OhttpKeyConfig<'_>, out: &mut S) -> Result<usize, OhttpError> {
+    encode_key_config_dyn(cfg, &mut as_dyn_sink(out))
+}
+crate::pub_getters! {
+"Returns a zero-copy iterator over RFC 9458 §3.1 `application/ohttp-keys` key configurations." => const fn parse_key_configs(buf: &[u8]) -> OhttpKeyConfigListIter<'_> = OhttpKeyConfigListIter { rem: buf };
+}
+#[doc = "Transactionally encodes a slice of [`OhttpKeyConfig`] entries as an RFC 9458 §3.1 `application/ohttp-keys` payload."]
+#[inline]
+pub fn encode_key_configs<S: ByteSink + ?Sized>(configs: &[OhttpKeyConfig<'_>], out: &mut S) -> Result<usize, OhttpError> {
+    encode_key_configs_dyn(configs, &mut as_dyn_sink(out))
+}
+#[doc = "Transactionally encodes an RFC 9458 §4.3 [`OhttpEncapsulatedRequest`] into `out`."]
+#[inline]
+pub fn encode_encapsulated_request<S: ByteSink + ?Sized>(req: &OhttpEncapsulatedRequest<'_>, out: &mut S) -> Result<usize, OhttpError> {
+    encode_encapsulated_request_dyn(req, &mut as_dyn_sink(out))
+}
+#[doc = "Transactionally encodes an RFC 9458 §4.4 [`OhttpEncapsulatedResponse`] into `out`."]
+#[inline]
+pub fn encode_encapsulated_response<S: ByteSink + ?Sized>(res: &OhttpEncapsulatedResponse<'_>, aead: HpkeAeadId, out: &mut S) -> Result<usize, OhttpError> {
+    encode_encapsulated_response_dyn(res, aead, &mut as_dyn_sink(out))
 }
 /// A single `(kdf_id, aead_id)` pair inside an RFC 9458 §3.1 OHTTP key configuration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

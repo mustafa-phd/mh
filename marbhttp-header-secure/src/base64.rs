@@ -58,20 +58,45 @@ pub fn trailing_bits_ok(b: &[u8], pad: usize) -> bool {
         true
     }
 }
+#[doc = "Decodes four 6-bit Base64 values into 3 output bytes."]
+#[inline(always)]
+pub fn decode_quad([v0, v1, v2, v3]: [u8; 4], out: &mut [u8]) {
+    (out[0], out[1], out[2]) = ((v0 << 2) | (v1 >> 4), (v1 << 4) | (v2 >> 2), (v2 << 6) | v3);
+}
+#[doc = "Constant-time encodes 3 bytes into 4 standard Base64 characters."]
+#[inline(always)]
+pub fn encode_3(inp: &[u8; 3], out: &mut [u8; 4]) {
+    let idx = pack_3(inp[0], inp[1], inp[2]);
+    for i in 0..4 {
+        out[i] = ct_enc(idx[i]);
+    }
+}
+#[doc = "Decodes unpadded Base64URL `input` into `out`, rolling back `out` on error."]
+#[inline]
+pub fn decode_url_nopad_into_sink<E: From<crate::SinkOverflow>, S: crate::ByteSink + ?Sized>(input: &[u8], out: &mut S, invalid_err: E) -> Result<usize, E> {
+    decode_url_nopad_into_sink_dyn(input, &mut crate::sink::DynSinkRef(out), invalid_err)
+}
 crate::pub_getters! {
-    #[inline(always)] fn decode_quad([v0, v1, v2, v3]: [u8; 4], out: &mut [u8]) =>
-        { (out[0], out[1], out[2]) = ((v0 << 2) | (v1 >> 4), (v1 << 4) | (v2 >> 2), (v2 << 6) | v3); }, "Decodes four 6-bit Base64 values into 3 output bytes.";
-    #[inline(always)] fn encode_3(inp: &[u8; 3], out: &mut [u8; 4]) =>
-        { let idx = pack_3(inp[0], inp[1], inp[2]); for i in 0..4 { out[i] = ct_enc(idx[i]); } }, "Constant-time encodes 3 bytes into 4 standard Base64 characters.";
-    #[inline] fn decode_url_nopad_into_sink[E: From<crate::SinkOverflow>, S: crate::ByteSink + ?Sized](input: &[u8], out: &mut S, invalid_err: E) -> Result<usize, E> =>
-        decode_url_nopad_into_sink_dyn(input, &mut crate::sink::DynSinkRef(out), invalid_err), "Decodes unpadded Base64URL `input` into `out`, rolling back `out` on error.";
-    #[inline(always)] fn url_dec(b: u8) -> u8 => B64URL_DEC[b as usize], "Decodes a single Base64URL character (`A-Za-z0-9-_`) to `0..=63`, or `0xFF` if invalid.";
-    #[inline(always)] fn url_enc(v: u8) -> u8 => B64URL_ENC[(v & 0x3F) as usize], "Encodes a 6-bit value (`0..=63`) as a Base64URL character.";
-    "Encodes `input` as unpadded Base64URL into `out`, rolling back `out` on sink overflow." =>
-        fn encode_url_nopad_into_sink[S: crate::ByteSink + ?Sized](input: &[u8], out: &mut S) -> Result<usize, crate::SinkOverflow> = encode_url_nopad_into_sink_dyn(input, &mut crate::sink::DynSinkRef(out));
-    #[inline(always)] const fn url_nopad_encoded_len(n: usize) -> usize => (n / 3) * 4 + match n % 3 { 0 => 0, 1 => 2, _ => 3, }, "Returns the unpadded Base64URL encoded length for `n` raw bytes.";
-    #[inline(always)] const fn url_nopad_decoded_len(n: usize) -> Option<usize> =>
-        { let r = n & 3; if r == 1 { None } else { Some((n / 4) * 3 + r.saturating_sub(1)) } }, "Returns the unpadded Base64URL decoded length for `n` encoded bytes, or `None` if `n % 4 == 1`.";
+#[inline(always)] fn url_dec(b: u8) -> u8 => B64URL_DEC[b as usize], "Decodes a single Base64URL character (`A-Za-z0-9-_`) to `0..=63`, or `0xFF` if invalid.";
+#[inline(always)] fn url_enc(v: u8) -> u8 => B64URL_ENC[(v & 0x3F) as usize], "Encodes a 6-bit value (`0..=63`) as a Base64URL character.";
+}
+#[doc = "Encodes `input` as unpadded Base64URL into `out`, rolling back `out` on sink overflow."]
+#[inline]
+pub fn encode_url_nopad_into_sink<S: crate::ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Result<usize, crate::SinkOverflow> {
+    encode_url_nopad_into_sink_dyn(input, &mut crate::sink::DynSinkRef(out))
+}
+crate::pub_getters! {
+#[inline(always)] const fn url_nopad_encoded_len(n: usize) -> usize => (n / 3) * 4 + match n % 3 { 0 => 0, 1 => 2, _ => 3, }, "Returns the unpadded Base64URL encoded length for `n` raw bytes.";
+}
+#[doc = "Returns the unpadded Base64URL decoded length for `n` encoded bytes, or `None` if `n % 4 == 1`."]
+#[inline(always)]
+pub const fn url_nopad_decoded_len(n: usize) -> Option<usize> {
+    let r = n & 3;
+    if r == 1 {
+        None
+    } else {
+        Some((n / 4) * 3 + r.saturating_sub(1))
+    }
 }
 /// Constant-time decodes 16 standard Base64 characters into 12 bytes, accumulating invalid-byte masks into `err_acc`.
 #[inline(always)]

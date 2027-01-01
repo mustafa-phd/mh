@@ -71,12 +71,22 @@ crate::doc_struct! {
         stale_if_error: Option<i64> => "`stale-if-error=<seconds>` non-negative window in seconds.";
     }
 }
-crate::priv_fns! {
-    #[inline] fn write_comma_sep[S: ByteSink + ?Sized](first: &mut bool, s: &mut S) -> Result<(), CdnCacheError> => { if !*first { s.try_extend_from_slice(b", ")?; } *first = false; Ok(()) };
-    #[inline] fn decoded_eq[const FORM_A: bool, const FORM_B: bool](a: &[u8], b: &[u8]) -> bool =>
-        decoded_eq_with_flags::<FORM_A, false, FORM_B, false>(a, has_encoded_byte::<FORM_A, false>(a), b, has_encoded_byte::<FORM_B, false>(b));
-    #[inline(never)] fn encode_cache_status_dyn(entries: &[CacheStatusEntry<'_>], out: &mut dyn ByteSink) -> Result<usize, CdnCacheError> =>
-        { ensure!(!entries.is_empty(), CdnCacheError::Empty); stage_atomic::<256, _>(out, entries.len().saturating_mul(48), |st| write_separated(st, entries, b", ", |entry, s| entry.write_body(s))) };
+#[inline]
+fn write_comma_sep<S: ByteSink + ?Sized>(first: &mut bool, s: &mut S) -> Result<(), CdnCacheError> {
+    if !*first {
+        s.try_extend_from_slice(b", ")?;
+    }
+    *first = false;
+    Ok(())
+}
+#[inline]
+fn decoded_eq<const FORM_A: bool, const FORM_B: bool>(a: &[u8], b: &[u8]) -> bool {
+    decoded_eq_with_flags::<FORM_A, false, FORM_B, false>(a, has_encoded_byte::<FORM_A, false>(a), b, has_encoded_byte::<FORM_B, false>(b))
+}
+#[inline(never)]
+fn encode_cache_status_dyn(entries: &[CacheStatusEntry<'_>], out: &mut dyn ByteSink) -> Result<usize, CdnCacheError> {
+    ensure!(!entries.is_empty(), CdnCacheError::Empty);
+    stage_atomic::<256, _>(out, entries.len().saturating_mul(48), |st| write_separated(st, entries, b", ", |entry, s| entry.write_body(s)))
 }
 impl CdnCacheControl {
     /// Creates an empty [`CdnCacheControl`] with all directives unset.
@@ -142,12 +152,17 @@ impl CdnCacheControl {
         }
     }
     crate::pub_getters! {
-        "Returns `true` if `only-if-cached` (RFC 9111 §5.2.1.7) fails due to no cached response." =>
-            const is_only_if_cached_miss(&self, has_cached_response: bool) -> bool = self.only_if_cached && !has_cached_response;
-        #[inline(always)] fn encode[S: ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, CdnCacheError> =>
-            self.encode_into(&mut crate::sink::DynSinkRef(out)), "Transactionally encodes this [`CdnCacheControl`] as an RFC 9651 Structured Field Dictionary into `out`.";
-        #[inline] const fn is_cacheable_status(status: u16) -> bool => matches!(status, 200 | 203 | 204 | 206 | 300 | 301 | 308 | 404 | 405 | 410 | 414 | 501),
-            "Returns `true` if `status` is heuristically cacheable by default under RFC 9110 §15.1 / RFC 9111 §3 (`200`, `203`, `204`, `206`, `300`, `301`, `308`, `404`, `405`, `410`, `414`, `501`).";
+    "Returns `true` if `only-if-cached` (RFC 9111 §5.2.1.7) fails due to no cached response." =>
+                const is_only_if_cached_miss(&self, has_cached_response: bool) -> bool = self.only_if_cached && !has_cached_response;
+    }
+    #[doc = "Transactionally encodes this [`CdnCacheControl`] as an RFC 9651 Structured Field Dictionary into `out`."]
+    #[inline(always)]
+    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CdnCacheError> {
+        self.encode_into(&mut crate::sink::DynSinkRef(out))
+    }
+    crate::pub_getters! {
+    #[inline] const fn is_cacheable_status(status: u16) -> bool => matches!(status, 200 | 203 | 204 | 206 | 300 | 301 | 308 | 404 | 405 | 410 | 414 | 501),
+                "Returns `true` if `status` is heuristically cacheable by default under RFC 9110 §15.1 / RFC 9111 §3 (`200`, `203`, `204`, `206`, `300`, `301`, `308`, `404`, `405`, `410`, `414`, `501`).";
     }
     /// Returns `Some(504)` (`504 Gateway Timeout`) when `only-if-cached` is set and no cached response is available per RFC 9111 §5.2.1.7, or `None` otherwise.
     ///
@@ -346,15 +361,36 @@ impl<'a> CacheStatusEntry<'a> {
     const RAW_KEY: u8 = 1 << 1;
     const RAW_DETAIL: u8 = 1 << 2;
     crate::pub_getters! {
-        "Creates a new [`CacheStatusEntry`] with a Token cache identifier and all parameters unset." => const fn token(name: &'a [u8]) -> Self = Self::new(CacheIdentifier::Token(name));
-        "Creates a new [`CacheStatusEntry`] with a String cache identifier and all parameters unset." => const fn string(name: &'a [u8]) -> Self = Self::new(CacheIdentifier::String(name));
-        #[inline(always)] fn encode[S: ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, CdnCacheError> =>
-            self.encode_into(&mut crate::sink::DynSinkRef(out)), "Transactionally encodes this [`CacheStatusEntry`] as an RFC 9651 Structured Field Item into `out`.";
-        #[inline] const fn with_key(mut self, key: &'a [u8]) -> Self => { self.key = Some(key); self.raw_wire_fields &= !Self::RAW_KEY; self }, "Sets `;key=\"...\"`.";
-        #[inline] const fn with_detail(mut self, detail: &'a [u8]) -> Self =>
-            { self.detail = Some(detail); self.detail_is_token = false; self.raw_wire_fields &= !Self::RAW_DETAIL; self }, "Sets `;detail=\"...\"` as a Structured Field String.";
-        #[inline] const fn with_detail_token(mut self, detail: &'a [u8]) -> Self =>
-            { self.detail = Some(detail); self.detail_is_token = true; self.raw_wire_fields &= !Self::RAW_DETAIL; self }, "Sets `;detail=<token>` as a Structured Field Token.";
+    "Creates a new [`CacheStatusEntry`] with a Token cache identifier and all parameters unset." => const fn token(name: &'a [u8]) -> Self = Self::new(CacheIdentifier::Token(name));
+    "Creates a new [`CacheStatusEntry`] with a String cache identifier and all parameters unset." => const fn string(name: &'a [u8]) -> Self = Self::new(CacheIdentifier::String(name));
+    }
+    #[doc = "Transactionally encodes this [`CacheStatusEntry`] as an RFC 9651 Structured Field Item into `out`."]
+    #[inline(always)]
+    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CdnCacheError> {
+        self.encode_into(&mut crate::sink::DynSinkRef(out))
+    }
+    #[doc = "Sets `;key=\"...\"`."]
+    #[inline]
+    pub const fn with_key(mut self, key: &'a [u8]) -> Self {
+        self.key = Some(key);
+        self.raw_wire_fields &= !Self::RAW_KEY;
+        self
+    }
+    #[doc = "Sets `;detail=\"...\"` as a Structured Field String."]
+    #[inline]
+    pub const fn with_detail(mut self, detail: &'a [u8]) -> Self {
+        self.detail = Some(detail);
+        self.detail_is_token = false;
+        self.raw_wire_fields &= !Self::RAW_DETAIL;
+        self
+    }
+    #[doc = "Sets `;detail=<token>` as a Structured Field Token."]
+    #[inline]
+    pub const fn with_detail_token(mut self, detail: &'a [u8]) -> Self {
+        self.detail = Some(detail);
+        self.detail_is_token = true;
+        self.raw_wire_fields &= !Self::RAW_DETAIL;
+        self
     }
     /// Creates a new [`CacheStatusEntry`] for `cache` with all parameters unset.
     #[inline]
@@ -507,10 +543,13 @@ impl<'a> Iterator for CacheStatusIter<'a> {
 }
 impl core::iter::FusedIterator for CacheStatusIter<'_> {}
 crate::pub_getters! {
-    #[inline(always)] const fn parse_cache_status(input: &[u8]) -> CacheStatusIter<'_> =>
+#[inline(always)] const fn parse_cache_status(input: &[u8]) -> CacheStatusIter<'_> =>
         CacheStatusIter { inner: sfv::parse_list(input) }, "Parses an RFC 9211 `Cache-Status` Structured Field List into a zero-copy [`CacheStatusIter`].";
-    #[inline(always)] fn encode_cache_status[S: ByteSink + ?Sized](entries: &[CacheStatusEntry<'_>], out: &mut S) -> Result<usize, CdnCacheError> =>
-        encode_cache_status_dyn(entries, &mut crate::sink::DynSinkRef(out)), "Transactionally validates and encodes a slice of [`CacheStatusEntry`] items as an RFC 9211 `Cache-Status` header value into `out`.";
+}
+#[doc = "Transactionally validates and encodes a slice of [`CacheStatusEntry`] items as an RFC 9211 `Cache-Status` header value into `out`."]
+#[inline(always)]
+pub fn encode_cache_status<S: ByteSink + ?Sized>(entries: &[CacheStatusEntry<'_>], out: &mut S) -> Result<usize, CdnCacheError> {
+    encode_cache_status_dyn(entries, &mut crate::sink::DynSinkRef(out))
 }
 /// Zero-copy validated RFC 9211 `Cache-Status` header wrapper implementing [`crate::TypedHeader`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -532,11 +571,15 @@ impl<'a> CacheStatus<'a> {
         Ok(Self { raw: s, count })
     }
     crate::pub_getters! {
-        #[inline(always)] const len(&self) -> usize => self.count, "Returns the number of cache-hop entries in this `Cache-Status` header.";
-        #[inline(always)] const is_empty(&self) -> bool => self.count == 0, "Returns `true` if this `Cache-Status` header contains zero entries.";
-        #[inline(always)] const as_bytes(&self) -> &'a [u8] => self.raw, "Returns the validated raw header bytes.";
-        #[inline(always)] const iter(&self) -> CacheStatusIter<'a> => parse_cache_status(self.raw), "Returns a zero-copy iterator over all validated [`CacheStatusEntry`] items.";
-        "Transactionally encodes this validated `Cache-Status` header into `out`." => sink encode(&self, out) -> Result<usize, CdnCacheError> = write_atomic_slice(out, self.raw);
+    #[inline(always)] const len(&self) -> usize => self.count, "Returns the number of cache-hop entries in this `Cache-Status` header.";
+    #[inline(always)] const is_empty(&self) -> bool => self.count == 0, "Returns `true` if this `Cache-Status` header contains zero entries.";
+    #[inline(always)] const as_bytes(&self) -> &'a [u8] => self.raw, "Returns the validated raw header bytes.";
+    #[inline(always)] const iter(&self) -> CacheStatusIter<'a> => parse_cache_status(self.raw), "Returns a zero-copy iterator over all validated [`CacheStatusEntry`] items.";
+    }
+    #[doc = "Transactionally encodes this validated `Cache-Status` header into `out`."]
+    #[inline]
+    pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CdnCacheError> {
+        write_atomic_slice(out, self.raw)
     }
 }
 crate::doc_enum! {
@@ -758,11 +801,19 @@ impl<'a> NoVarySearch<'a> {
             Ok(())
         })
     }
-    crate::pub_getters! {
-        "Transactionally encodes this [`NoVarySearch`] header as an RFC 9651 Structured Field Dictionary into `out`." =>
-            fn encode[S: ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, CdnCacheError> = self.encode_into(&mut crate::sink::DynSinkRef(out));
-        #[inline] const fn except_iter(&self) -> NoVarySearchStringIter<'a> => if let Some(il) = self.except { NoVarySearchStringIter { inner: Some(il.iter()) } } else { NoVarySearchStringIter { inner: None } },
-            "Returns a zero-copy iterator over excepted parameter names in `except`, if present.";
+    #[doc = "Transactionally encodes this [`NoVarySearch`] header as an RFC 9651 Structured Field Dictionary into `out`."]
+    #[inline]
+    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CdnCacheError> {
+        self.encode_into(&mut crate::sink::DynSinkRef(out))
+    }
+    #[doc = "Returns a zero-copy iterator over excepted parameter names in `except`, if present."]
+    #[inline]
+    pub const fn except_iter(&self) -> NoVarySearchStringIter<'a> {
+        if let Some(il) = self.except {
+            NoVarySearchStringIter { inner: Some(il.iter()) }
+        } else {
+            NoVarySearchStringIter { inner: None }
+        }
     }
 }
 crate::typed::impl_typed_headers! {
@@ -898,9 +949,12 @@ impl<'a, const FORM: bool, const SFV: bool> DecodedIter<'a, FORM, SFV> {
         self.pos += 1;
         Some(b)
     }
-    crate::priv_fns! {
-        #[inline(always)] fn peek_raw_byte(&self, offset: usize) -> Option<(u8, usize)> =>
-            { let idx = self.pos + offset; let &b = self.s.get(idx)?; crate::ret_if!(SFV && b == b'\\' && idx + 1 < self.s.len(), Some((self.s[idx + 1], offset + 2))); Some((b, offset + 1)) };
+    #[inline(always)]
+    fn peek_raw_byte(&self, offset: usize) -> Option<(u8, usize)> {
+        let idx = self.pos + offset;
+        let &b = self.s.get(idx)?;
+        crate::ret_if!(SFV && b == b'\\' && idx + 1 < self.s.len(), Some((self.s[idx + 1], offset + 2)));
+        Some((b, offset + 1))
     }
 }
 impl<'a, const FORM: bool, const SFV: bool> Iterator for DecodedIter<'a, FORM, SFV> {

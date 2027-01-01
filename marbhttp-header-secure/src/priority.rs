@@ -88,9 +88,13 @@ pub mod sfv {
     }
     #[cfg(feature = "alloc")]
     impl<'a> InnerList<'a> {
-        crate::priv_fns! {
-            #[inline(always)] pub(crate) const fn raw_inner(&self) -> &'a [u8] => self.inner;
-            #[inline(always)] pub(crate) const fn from_validated_inner(inner: &'a [u8]) -> Self => Self { inner, params: Params { raw: b"" } };
+        #[inline(always)]
+        pub(crate) const fn raw_inner(&self) -> &'a [u8] {
+            self.inner
+        }
+        #[inline(always)]
+        pub(crate) const fn from_validated_inner(inner: &'a [u8]) -> Self {
+            Self { inner, params: Params { raw: b"" } }
         }
     }
     #[doc = "Zero-copy iterator over [`Item`] elements of an [`InnerList`]."]
@@ -145,34 +149,117 @@ pub mod sfv {
         Overflow => "Structured Field sink overflow"
     });
     crate::impl_from_sink_overflow!(SfvError => Overflow);
-    crate::priv_fns! {
-        #[inline(always)] fn skip_sp(s: &[u8], i: &mut usize) => while *i < s.len() && s[*i] == b' ' { *i += 1; };
-        #[inline(always)] fn skip_ows(s: &[u8], i: &mut usize) => { *i = crate::skip_ows(s, *i); };
-        #[inline(always)] fn scan_key_tail(s: &[u8], i: usize) -> usize => scan_tail(s, i, CF_SFV_KEY, swar_bad_key8);
-        #[inline(always)] fn scan_token_tail(s: &[u8], i: usize) -> usize => scan_tail(s, i, CF_SFV_TOKEN, swar_bad_alnum8);
-        #[inline(always)] pub(crate) fn scan_key_end(s: &[u8], start: usize) -> Option<usize> => { let &b0 = s.get(start)?; (b0.is_ascii_lowercase() || b0 == b'*').then(|| scan_key_tail(s, start + 1)) };
-        #[inline(always)] pub(crate) fn scan_token_end(s: &[u8], start: usize) -> Option<usize> => { let &b0 = s.get(start)?; (b0.is_ascii_alphabetic() || b0 == b'*').then(|| scan_token_tail(s, start + 1)) };
-        #[inline(always)] pub(crate) fn is_valid_key(k: &[u8]) -> bool => scan_key_end(k, 0) == Some(k.len());
-        #[inline] fn is_valid_sfv_base64(b: &[u8]) -> bool => base64::is_valid_standard(b, true);
-        #[inline(always)] fn is_valid_display_string(s: &[u8]) -> bool => scan_display_string_end::<false>(s, 0).is_some();
-        #[cfg(all(feature = "alloc", feature = "proto-h2-h3"))] #[inline] pub(crate) fn parse_bare_item_at['a](s: &'a [u8], i: &mut usize) -> Result<BareItem<'a>, SfvError> => parse_bare_item::<true>(s, i);
-        #[inline(always)] fn as_parsed_bare(bare: BareItem<'_>) -> BareItem<'_> => match bare { BareItem::String(s) => BareItem::RawString(s), other => other, };
-        #[inline(always)] pub(crate) fn write_bare_item(bare: BareItem<'_>, out: &mut dyn ByteSink) -> Result<(), SfvError> => write_bare_item_impl::<false>(bare, out);
-        #[inline] pub(crate) fn is_string_inner_list(list: InnerList<'_>) -> bool => list.iter().all(|item| matches!(item.bare, BareItem::String(_)));
-        #[cfg(feature = "crypto")] #[inline] pub(crate) const fn parse_list_trusted(input: &[u8]) -> ListIter<'_> => ListIter(SfvCursor::new(input, true));
-        #[cfg(feature = "crypto")] #[inline] pub(crate) const fn parse_dict_trusted(input: &[u8]) -> DictIter<'_> => DictIter(SfvCursor::new(input, true));
-        #[inline(always)] const fn swar_bad_key8(w: u64) -> u64 =>
-            (w | (swar_out8(w, b'a', b'z') & swar_out8(w, b'0', b'9') & !_swar::word_has_mask(w, b'-') & !_swar::word_has_mask(w, b'_'))) & 0x8080_8080_8080_8080;
-        #[inline(always)] fn parse_params_opt['a, const VALIDATE: bool](s: &'a [u8], i: &mut usize) -> Result<Params<'a>, SfvError> =>
-            if s.get(*i) == Some(&b';') { parse_params::<VALIDATE>(s, i) } else { Ok(Params::EMPTY) };
-        #[inline(always)] fn write_wrapped[S: ByteSink + ?Sized](pre: &[u8], body: &[u8], suf: u8, out: &mut S) -> Result<(), SfvError> =>
-            { out.try_extend_from_slice(pre)?; out.try_extend_from_slice(body)?; Ok(out.try_push(suf)?) };
-        #[cfg(any(feature = "crypto", feature = "extensions"))] #[inline] pub(crate) fn write_parsed_item(item: &Item<'_>, out: &mut dyn ByteSink) -> Result<(), SfvError> =>
-            { write_bare_item(as_parsed_bare(item.bare), out)?; if !item.params.is_empty() { write_parsed_params(&item.params, out)?; } Ok(()) };
-        #[inline] pub(crate) fn write_parsed_params(params: &Params<'_>, out: &mut dyn ByteSink) -> Result<(), SfvError> =>
-            { crate::ret_if!(params.is_empty(), Ok(())); write_dedup_iter(params.iter().map(|(k, v)| Ok((k, as_parsed_bare(v)))), BareItem::Boolean(true), |_, k, v| write_param_kv::<true>(k, v, out)) };
-        #[cfg(feature = "extensions")] #[inline] pub(crate) fn unescaped_string_len(raw: &[u8]) -> Result<usize, SfvError> =>
-            { let mut len = 0usize; walk_raw_string(raw, true, SfvError::InvalidSyntax, |seg| { len += seg.len(); Ok(()) })?; Ok(len) };
+    #[inline(always)]
+    fn skip_sp(s: &[u8], i: &mut usize) {
+        while *i < s.len() && s[*i] == b' ' {
+            *i += 1;
+        }
+    }
+    #[inline(always)]
+    fn skip_ows(s: &[u8], i: &mut usize) {
+        *i = crate::skip_ows(s, *i);
+    }
+    #[inline(always)]
+    fn scan_key_tail(s: &[u8], i: usize) -> usize {
+        scan_tail(s, i, CF_SFV_KEY, swar_bad_key8)
+    }
+    #[inline(always)]
+    fn scan_token_tail(s: &[u8], i: usize) -> usize {
+        scan_tail(s, i, CF_SFV_TOKEN, swar_bad_alnum8)
+    }
+    #[inline(always)]
+    pub(crate) fn scan_key_end(s: &[u8], start: usize) -> Option<usize> {
+        let &b0 = s.get(start)?;
+        (b0.is_ascii_lowercase() || b0 == b'*').then(|| scan_key_tail(s, start + 1))
+    }
+    #[inline(always)]
+    pub(crate) fn scan_token_end(s: &[u8], start: usize) -> Option<usize> {
+        let &b0 = s.get(start)?;
+        (b0.is_ascii_alphabetic() || b0 == b'*').then(|| scan_token_tail(s, start + 1))
+    }
+    #[inline(always)]
+    pub(crate) fn is_valid_key(k: &[u8]) -> bool {
+        scan_key_end(k, 0) == Some(k.len())
+    }
+    #[inline]
+    fn is_valid_sfv_base64(b: &[u8]) -> bool {
+        base64::is_valid_standard(b, true)
+    }
+    #[inline(always)]
+    fn is_valid_display_string(s: &[u8]) -> bool {
+        scan_display_string_end::<false>(s, 0).is_some()
+    }
+    #[cfg(all(feature = "alloc", feature = "proto-h2-h3"))]
+    #[inline]
+    pub(crate) fn parse_bare_item_at<'a>(s: &'a [u8], i: &mut usize) -> Result<BareItem<'a>, SfvError> {
+        parse_bare_item::<true>(s, i)
+    }
+    #[inline(always)]
+    fn as_parsed_bare(bare: BareItem<'_>) -> BareItem<'_> {
+        match bare {
+            BareItem::String(s) => BareItem::RawString(s),
+            other => other,
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn write_bare_item(bare: BareItem<'_>, out: &mut dyn ByteSink) -> Result<(), SfvError> {
+        write_bare_item_impl::<false>(bare, out)
+    }
+    #[inline]
+    pub(crate) fn is_string_inner_list(list: InnerList<'_>) -> bool {
+        list.iter().all(|item| matches!(item.bare, BareItem::String(_)))
+    }
+    #[cfg(feature = "crypto")]
+    #[inline]
+    pub(crate) const fn parse_list_trusted(input: &[u8]) -> ListIter<'_> {
+        ListIter(SfvCursor::new(input, true))
+    }
+    #[cfg(feature = "crypto")]
+    #[inline]
+    pub(crate) const fn parse_dict_trusted(input: &[u8]) -> DictIter<'_> {
+        DictIter(SfvCursor::new(input, true))
+    }
+    #[inline(always)]
+    const fn swar_bad_key8(w: u64) -> u64 {
+        (w | (swar_out8(w, b'a', b'z') & swar_out8(w, b'0', b'9') & !_swar::word_has_mask(w, b'-') & !_swar::word_has_mask(w, b'_'))) & 0x8080_8080_8080_8080
+    }
+    #[inline(always)]
+    fn parse_params_opt<'a, const VALIDATE: bool>(s: &'a [u8], i: &mut usize) -> Result<Params<'a>, SfvError> {
+        if s.get(*i) == Some(&b';') {
+            parse_params::<VALIDATE>(s, i)
+        } else {
+            Ok(Params::EMPTY)
+        }
+    }
+    #[inline(always)]
+    fn write_wrapped<S: ByteSink + ?Sized>(pre: &[u8], body: &[u8], suf: u8, out: &mut S) -> Result<(), SfvError> {
+        out.try_extend_from_slice(pre)?;
+        out.try_extend_from_slice(body)?;
+        Ok(out.try_push(suf)?)
+    }
+    #[cfg(any(feature = "crypto", feature = "extensions"))]
+    #[inline]
+    pub(crate) fn write_parsed_item(item: &Item<'_>, out: &mut dyn ByteSink) -> Result<(), SfvError> {
+        write_bare_item(as_parsed_bare(item.bare), out)?;
+        if !item.params.is_empty() {
+            write_parsed_params(&item.params, out)?;
+        }
+        Ok(())
+    }
+    #[inline]
+    pub(crate) fn write_parsed_params(params: &Params<'_>, out: &mut dyn ByteSink) -> Result<(), SfvError> {
+        crate::ret_if!(params.is_empty(), Ok(()));
+        write_dedup_iter(params.iter().map(|(k, v)| Ok((k, as_parsed_bare(v)))), BareItem::Boolean(true), |_, k, v| write_param_kv::<true>(k, v, out))
+    }
+    #[cfg(feature = "extensions")]
+    #[inline]
+    pub(crate) fn unescaped_string_len(raw: &[u8]) -> Result<usize, SfvError> {
+        let mut len = 0usize;
+        walk_raw_string(raw, true, SfvError::InvalidSyntax, |seg| {
+            len += seg.len();
+            Ok(())
+        })?;
+        Ok(len)
     }
     #[inline]
     fn scan_tail(s: &[u8], mut i: usize, flag: u16, swar_bad: impl Fn(u64) -> u64) -> usize {
@@ -914,9 +1001,12 @@ pub mod sfv {
     impl core::iter::FusedIterator for ParamsIter<'_> {}
     impl<'a> InnerList<'a> {
         crate::pub_getters! {
-            "Returns a zero-copy iterator over [`Item`] members of this inner list." => const iter(&self) -> InnerListIter<'a> = InnerListIter { raw: self.inner, pos: 0 };
-            "Transactionally serializes this parsed [`InnerList`] in canonical RFC 9651 form without double-escaping strings." =>
-                fn encode[S: ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, SfvError> = self.encode_dyn(&mut crate::sink::DynSinkRef(out));
+        "Returns a zero-copy iterator over [`Item`] members of this inner list." => const iter(&self) -> InnerListIter<'a> = InnerListIter { raw: self.inner, pos: 0 };
+        }
+        #[doc = "Transactionally serializes this parsed [`InnerList`] in canonical RFC 9651 form without double-escaping strings."]
+        #[inline]
+        pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SfvError> {
+            self.encode_dyn(&mut crate::sink::DynSinkRef(out))
         }
         #[inline(never)]
         fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, SfvError> {
@@ -950,23 +1040,76 @@ pub mod sfv {
     }
     impl core::iter::FusedIterator for InnerListIter<'_> {}
     impl<'a> BareItem<'a> {
-        crate::pub_getters! {
-            "Transactionally serializes this [`BareItem`] into `out`." => sink encode(&self, out) -> Result<usize, SfvError> = write_atomic(&mut crate::sink::DynSinkRef(out), |s| write_bare_item(*self, s));
+        #[doc = "Transactionally serializes this [`BareItem`] into `out`."]
+        #[inline]
+        pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SfvError> {
+            write_atomic(&mut crate::sink::DynSinkRef(out), |s| write_bare_item(*self, s))
         }
-        crate::priv_fns! {
-            #[inline(always)] pub(crate) const fn as_bool(self) -> Option<bool> => match self { Self::Boolean(b) => Some(b), _ => None, };
-            #[inline(always)] pub(crate) const fn as_int(self) -> Option<i64> => match self { Self::Integer(v) => Some(v), _ => None, };
-            #[inline(always)] pub(crate) const fn as_nonneg_int(self) -> Option<i64> => match self { Self::Integer(v) if v >= 0 => Some(v), _ => None, };
-            #[inline(always)] pub(crate) const fn as_string(self) -> Option<&'a [u8]> => match self { Self::String(s) => Some(s), _ => None, };
-            #[inline(always)] pub(crate) const fn as_token(self) -> Option<&'a [u8]> => match self { Self::Token(t) => Some(t), _ => None, };
-            #[cfg(any(feature = "crypto", feature = "extensions"))] #[inline(always)] pub(crate) const fn as_byte_seq(self) -> Option<&'a [u8]> => match self { Self::ByteSequence(b) => Some(b), _ => None, };
+        #[inline(always)]
+        pub(crate) const fn as_bool(self) -> Option<bool> {
+            match self {
+                Self::Boolean(b) => Some(b),
+                _ => None,
+            }
+        }
+        #[inline(always)]
+        pub(crate) const fn as_int(self) -> Option<i64> {
+            match self {
+                Self::Integer(v) => Some(v),
+                _ => None,
+            }
+        }
+        #[inline(always)]
+        pub(crate) const fn as_nonneg_int(self) -> Option<i64> {
+            match self {
+                Self::Integer(v) if v >= 0 => Some(v),
+                _ => None,
+            }
+        }
+        #[inline(always)]
+        pub(crate) const fn as_string(self) -> Option<&'a [u8]> {
+            match self {
+                Self::String(s) => Some(s),
+                _ => None,
+            }
+        }
+        #[inline(always)]
+        pub(crate) const fn as_token(self) -> Option<&'a [u8]> {
+            match self {
+                Self::Token(t) => Some(t),
+                _ => None,
+            }
+        }
+        #[cfg(any(feature = "crypto", feature = "extensions"))]
+        #[inline(always)]
+        pub(crate) const fn as_byte_seq(self) -> Option<&'a [u8]> {
+            match self {
+                Self::ByteSequence(b) => Some(b),
+                _ => None,
+            }
         }
     }
     impl<'a> ListMember<'a> {
-        crate::priv_fns! {
-            #[inline(always)] pub(crate) const fn as_item(self) -> Option<Item<'a>> => match self { Self::Item(it) => Some(it), Self::InnerList(_) => None, };
-            #[inline(always)] pub(crate) const fn as_inner_list(self) -> Option<InnerList<'a>> => match self { Self::InnerList(il) => Some(il), Self::Item(_) => None, };
-            #[inline(always)] pub(crate) const fn as_bare(self) -> Option<BareItem<'a>> => match self { Self::Item(it) => Some(it.bare), Self::InnerList(_) => None, };
+        #[inline(always)]
+        pub(crate) const fn as_item(self) -> Option<Item<'a>> {
+            match self {
+                Self::Item(it) => Some(it),
+                Self::InnerList(_) => None,
+            }
+        }
+        #[inline(always)]
+        pub(crate) const fn as_inner_list(self) -> Option<InnerList<'a>> {
+            match self {
+                Self::InnerList(il) => Some(il),
+                Self::Item(_) => None,
+            }
+        }
+        #[inline(always)]
+        pub(crate) const fn as_bare(self) -> Option<BareItem<'a>> {
+            match self {
+                Self::Item(it) => Some(it.bare),
+                Self::InnerList(_) => None,
+            }
         }
     }
     impl<'a> Item<'a> {
@@ -991,17 +1134,25 @@ pub mod sfv {
                 Ok(())
             })
         }
-        crate::pub_getters! {
-            "Transactionally serializes this [`Item`] (escaping [`BareItem::String`]) and its canonical parameters into `out`." =>
-                fn encode[S: ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, SfvError> = self.encode_impl::<false>(&mut crate::sink::DynSinkRef(out));
-            "Transactionally serializes a parsed [`Item`] in canonical RFC 9651 form without double-escaping [`BareItem::String`]." =>
-                fn encode_parsed[S: ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, SfvError> = self.encode_impl::<true>(&mut crate::sink::DynSinkRef(out));
+        #[doc = "Transactionally serializes this [`Item`] (escaping [`BareItem::String`]) and its canonical parameters into `out`."]
+        #[inline]
+        pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SfvError> {
+            self.encode_impl::<false>(&mut crate::sink::DynSinkRef(out))
+        }
+        #[doc = "Transactionally serializes a parsed [`Item`] in canonical RFC 9651 form without double-escaping [`BareItem::String`]."]
+        #[inline]
+        pub fn encode_parsed<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SfvError> {
+            self.encode_impl::<true>(&mut crate::sink::DynSinkRef(out))
         }
     }
     impl ListMember<'_> {
-        crate::pub_getters! {
-            #[inline] fn encode[S: ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, SfvError> => match self { Self::Item(it) => it.encode_parsed(out), Self::InnerList(il) => il.encode(out), },
-                "Transactionally serializes a parsed [`ListMember`] (item or inner list) in canonical RFC 9651 form without double-escaping strings.";
+        #[doc = "Transactionally serializes a parsed [`ListMember`] (item or inner list) in canonical RFC 9651 form without double-escaping strings."]
+        #[inline]
+        pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SfvError> {
+            match self {
+                Self::Item(it) => it.encode_parsed(out),
+                Self::InnerList(il) => il.encode(out),
+            }
         }
     }
     impl<'a> SfvCursor<'a> {
@@ -1071,11 +1222,14 @@ pub mod sfv {
     }
     impl core::iter::FusedIterator for DictIter<'_> {}
     crate::pub_getters! {
-        "Parses an RFC 9651 §4.2.3 Structured Field Item." => fn parse_item(input: &[u8]) -> Result<Item<'_>, SfvError> = Item::parse(input);
-        "Parses an RFC 9651 §4.2.1 Structured Field List into a zero-copy streaming [`ListIter`]." => const fn parse_list(input: &[u8]) -> ListIter<'_> = ListIter(SfvCursor::new(input, false));
-        "Parses an RFC 9651 §4.2.2 Structured Field Dictionary into a zero-copy streaming [`DictIter`]." => const fn parse_dict(input: &[u8]) -> DictIter<'_> = DictIter(SfvCursor::new(input, false));
-        #[inline] fn encode_list_members[S: ByteSink + ?Sized](members: &[MemberEntry<'_>], out: &mut S) -> Result<usize, SfvError> =>
-            write_comma_items(members, &mut crate::sink::DynSinkRef(out), |&m, s| write_member_entry(m, s)), "Transactionally serializes an RFC 9651 List of items and/or inner lists into `out`.";
+    "Parses an RFC 9651 §4.2.3 Structured Field Item." => fn parse_item(input: &[u8]) -> Result<Item<'_>, SfvError> = Item::parse(input);
+    "Parses an RFC 9651 §4.2.1 Structured Field List into a zero-copy streaming [`ListIter`]." => const fn parse_list(input: &[u8]) -> ListIter<'_> = ListIter(SfvCursor::new(input, false));
+    "Parses an RFC 9651 §4.2.2 Structured Field Dictionary into a zero-copy streaming [`DictIter`]." => const fn parse_dict(input: &[u8]) -> DictIter<'_> = DictIter(SfvCursor::new(input, false));
+    }
+    #[doc = "Transactionally serializes an RFC 9651 List of items and/or inner lists into `out`."]
+    #[inline]
+    pub fn encode_list_members<S: ByteSink + ?Sized>(members: &[MemberEntry<'_>], out: &mut S) -> Result<usize, SfvError> {
+        write_comma_items(members, &mut crate::sink::DynSinkRef(out), |&m, s| write_member_entry(m, s))
     }
     #[doc = "Unescapes a parsed [`BareItem::String`] slice (`\\\"` and `\\\\`) into `out` without heap allocation."]
     #[inline]
@@ -1195,18 +1349,38 @@ impl ExtensiblePriority {
     #[doc = "Default RFC 9218 priority (`urgency = 3`, `incremental = false`)."]
     pub const DEFAULT: Self = Self { urgency: 3, incremental: false };
     crate::pub_getters! {
-        #[inline(always)] const fn new(urgency: u8, incremental: bool) -> Self =>
-            Self { urgency: if urgency > 7 { 7 } else { urgency }, incremental }, "Creates a validated [`ExtensiblePriority`], clamping `urgency` to `0..=7`.";
-        "Alias for [`Self::parse`] matching HTTP/2 `StreamPriority::try_parse`." => fn try_parse(input: &[u8]) -> Option<Self> = Self::parse(input);
-        "Parses an RFC 9218 §4 priority value, falling back to [`Self::DEFAULT`] if `input` is malformed." => fn parse_or_default(input: &[u8]) -> Self = Self::parse(input).unwrap_or_default();
-        #[inline] fn parse(input: &[u8]) -> Option<Self> => { let mut out = Self::DEFAULT; out.parse_into::<false>(input)?; Some(out) },
-            "Parses an RFC 9218 §4 Structured Fields Dictionary (`Priority` header or `PRIORITY_UPDATE` payload) in a single O(n) pass.";
-        #[inline] fn merge(&mut self, input: &[u8]) -> Option<()> => { let mut next = *self; next.parse_into::<true>(input)?; *self = next; Some(()) },
-            "Merges an additional RFC 9218 `Priority` header or `PRIORITY_UPDATE` payload into `self` in place, returning `None` without modifying `self` if `input` is malformed.";
-        #[inline] fn parse_headers['a, I: IntoIterator<Item = &'a [u8]>](values: I) -> Option<Self> =>
-            { let mut out = Self::DEFAULT; for v in values { out.parse_into::<false>(v)?; } Some(out) }, "Parses multiple `Priority` header field values in order per RFC 9110 §5.3 / RFC 9651 §4.2.";
-        #[inline] fn parse_headers_or_default['a, I: IntoIterator<Item = &'a [u8]>](values: I) -> Self =>
-            Self::parse_headers(values).unwrap_or_default(), "Parses multiple `Priority` header field values in order, falling back to [`Self::DEFAULT`] if any value is malformed.";
+    #[inline(always)] const fn new(urgency: u8, incremental: bool) -> Self =>
+                Self { urgency: if urgency > 7 { 7 } else { urgency }, incremental }, "Creates a validated [`ExtensiblePriority`], clamping `urgency` to `0..=7`.";
+    "Alias for [`Self::parse`] matching HTTP/2 `StreamPriority::try_parse`." => fn try_parse(input: &[u8]) -> Option<Self> = Self::parse(input);
+    "Parses an RFC 9218 §4 priority value, falling back to [`Self::DEFAULT`] if `input` is malformed." => fn parse_or_default(input: &[u8]) -> Self = Self::parse(input).unwrap_or_default();
+    }
+    #[doc = "Parses an RFC 9218 §4 Structured Fields Dictionary (`Priority` header or `PRIORITY_UPDATE` payload) in a single O(n) pass."]
+    #[inline]
+    pub fn parse(input: &[u8]) -> Option<Self> {
+        let mut out = Self::DEFAULT;
+        out.parse_into::<false>(input)?;
+        Some(out)
+    }
+    #[doc = "Merges an additional RFC 9218 `Priority` header or `PRIORITY_UPDATE` payload into `self` in place, returning `None` without modifying `self` if `input` is malformed."]
+    #[inline]
+    pub fn merge(&mut self, input: &[u8]) -> Option<()> {
+        let mut next = *self;
+        next.parse_into::<true>(input)?;
+        *self = next;
+        Some(())
+    }
+    #[doc = "Parses multiple `Priority` header field values in order per RFC 9110 §5.3 / RFC 9651 §4.2."]
+    #[inline]
+    pub fn parse_headers<'a, I: IntoIterator<Item = &'a [u8]>>(values: I) -> Option<Self> {
+        let mut out = Self::DEFAULT;
+        for v in values {
+            out.parse_into::<false>(v)?;
+        }
+        Some(out)
+    }
+    crate::pub_getters! {
+    #[inline] fn parse_headers_or_default['a, I: IntoIterator<Item = &'a [u8]>](values: I) -> Self =>
+                Self::parse_headers(values).unwrap_or_default(), "Parses multiple `Priority` header field values in order, falling back to [`Self::DEFAULT`] if any value is malformed.";
     }
     #[cold]
     #[inline(never)]
@@ -1361,9 +1535,13 @@ crate::doc_struct! {
 }
 impl UploadLimit {
     crate::pub_getters! {
-        #[inline(always)] const fn new() -> Self =>
-            Self { max_size: None, min_size: None, expires: None, max_append_size: None, min_append_size: None }, "Creates an empty [`UploadLimit`] with all fields unset.";
-        "Transactionally encodes this [`UploadLimit`] dictionary into `out`." => sink encode(&self, out) -> Result<usize, sfv::SfvError> = self.encode_dyn(&mut crate::sink::DynSinkRef(out));
+    #[inline(always)] const fn new() -> Self =>
+                Self { max_size: None, min_size: None, expires: None, max_append_size: None, min_append_size: None }, "Creates an empty [`UploadLimit`] with all fields unset.";
+    }
+    #[doc = "Transactionally encodes this [`UploadLimit`] dictionary into `out`."]
+    #[inline]
+    pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, sfv::SfvError> {
+        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
     }
     crate::const_setters! {
         /// Sets the `max-size` member.
@@ -1432,8 +1610,11 @@ fn parse_sfv_bool_header(input: &[u8]) -> Result<bool, sfv::SfvError> {
     }
     sfv::parse_item(s)?.bare.as_bool().ok_or(sfv::SfvError::InvalidValue)
 }
-crate::priv_fns! {
-    #[inline] fn encode_sfv_bool_header[S: ByteSink + ?Sized](val: bool, out: &mut S) -> Result<usize, SinkOverflow> => { let bytes = if val { b"?1" } else { b"?0" }; out.try_extend_from_slice(bytes)?; Ok(2) };
+#[inline]
+fn encode_sfv_bool_header<S: ByteSink + ?Sized>(val: bool, out: &mut S) -> Result<usize, SinkOverflow> {
+    let bytes = if val { b"?1" } else { b"?0" };
+    out.try_extend_from_slice(bytes)?;
+    Ok(2)
 }
 #[inline]
 fn parse_sfv_nonneg_int(input: &[u8]) -> Result<u64, sfv::SfvError> {

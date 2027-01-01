@@ -99,15 +99,29 @@ crate::doc_struct! {
 }
 impl<'a> ServerTimingMetric<'a> {
     crate::pub_getters! {
-        #[inline(always)] const fn new(name: &'a [u8]) -> Self => Self { name, dur: None, desc: None, desc_quoted: false }, "Creates a new [`ServerTimingMetric`] with `name` and no parameters.";
-        "Returns `dur` parsed into integer microseconds, or `None` if absent or overflowing `u64`." => dur_micros(&self) -> Option<u64> = self.dur.and_then(parse_duration_micros);
-        #[inline(always)] "Sets the `dur` parameter (decimal milliseconds slice, e.g. `b\"12.5\"`)." => const fn with_dur(mut self, dur: &'a [u8]) -> Self = { self.dur = Some(dur); self };
-        #[inline(always)] const fn with_desc(mut self, desc: &'a [u8]) -> Self =>
-            { self.desc = Some(desc); self.desc_quoted = false; self }, "Sets the `desc` parameter (automatically quoted on encode if not a bare `token`).";
+    #[inline(always)] const fn new(name: &'a [u8]) -> Self => Self { name, dur: None, desc: None, desc_quoted: false }, "Creates a new [`ServerTimingMetric`] with `name` and no parameters.";
+    "Returns `dur` parsed into integer microseconds, or `None` if absent or overflowing `u64`." => dur_micros(&self) -> Option<u64> = self.dur.and_then(parse_duration_micros);
     }
-    crate::priv_fns! {
-        #[inline] fn validate_head(&self) -> Result<(), ServerTimingError> =>
-            { ensure!(!self.name.is_empty() && is_tchar(self.name), ServerTimingError::InvalidName); if let Some(d) = self.dur { ensure!(is_valid_duration(d), ServerTimingError::InvalidDuration); } Ok(()) };
+    #[doc = "Sets the `dur` parameter (decimal milliseconds slice, e.g. `b\"12.5\"`)."]
+    #[inline(always)]
+    pub const fn with_dur(mut self, dur: &'a [u8]) -> Self {
+        self.dur = Some(dur);
+        self
+    }
+    #[doc = "Sets the `desc` parameter (automatically quoted on encode if not a bare `token`)."]
+    #[inline(always)]
+    pub const fn with_desc(mut self, desc: &'a [u8]) -> Self {
+        self.desc = Some(desc);
+        self.desc_quoted = false;
+        self
+    }
+    #[inline]
+    fn validate_head(&self) -> Result<(), ServerTimingError> {
+        ensure!(!self.name.is_empty() && is_tchar(self.name), ServerTimingError::InvalidName);
+        if let Some(d) = self.dur {
+            ensure!(is_valid_duration(d), ServerTimingError::InvalidDuration);
+        }
+        Ok(())
     }
     #[inline]
     fn write_validated(&self, s: &mut dyn ByteSink) -> Result<(), ServerTimingError> {
@@ -280,12 +294,18 @@ impl<'a> Iterator for ServerTimingIter<'a> {
 }
 impl core::iter::FusedIterator for ServerTimingIter<'_> {}
 crate::pub_getters! {
-    #[inline(always)] const fn parse_server_timing(input: &[u8]) -> ServerTimingIter<'_> =>
+#[inline(always)] const fn parse_server_timing(input: &[u8]) -> ServerTimingIter<'_> =>
         ServerTimingIter { raw: input, pos: 0, started: false, done: false }, "Parses a W3C `Server-Timing` header value into a zero-copy [`ServerTimingIter`].";
-    "Validates and transactionally encodes a slice of [`ServerTimingMetric`] items into `out`." =>
-        fn encode_server_timing[S: ByteSink + ?Sized](metrics: &[ServerTimingMetric<'_>], out: &mut S) -> Result<usize, ServerTimingError> = encode_server_timing_dyn(metrics, &mut crate::sink::DynSinkRef(out));
-    "Validates and transactionally encodes a list of `Timing-Allow-Origin` entries into `out`." =>
-        fn encode_timing_allow_origin[S: ByteSink + ?Sized](origins: &[&[u8]], out: &mut S) -> Result<usize, ServerTimingError> = encode_timing_allow_origin_dyn(origins, &mut crate::sink::DynSinkRef(out));
+}
+#[doc = "Validates and transactionally encodes a slice of [`ServerTimingMetric`] items into `out`."]
+#[inline]
+pub fn encode_server_timing<S: ByteSink + ?Sized>(metrics: &[ServerTimingMetric<'_>], out: &mut S) -> Result<usize, ServerTimingError> {
+    encode_server_timing_dyn(metrics, &mut crate::sink::DynSinkRef(out))
+}
+#[doc = "Validates and transactionally encodes a list of `Timing-Allow-Origin` entries into `out`."]
+#[inline]
+pub fn encode_timing_allow_origin<S: ByteSink + ?Sized>(origins: &[&[u8]], out: &mut S) -> Result<usize, ServerTimingError> {
+    encode_timing_allow_origin_dyn(origins, &mut crate::sink::DynSinkRef(out))
 }
 #[inline(never)]
 fn encode_server_timing_dyn(metrics: &[ServerTimingMetric<'_>], out: &mut dyn ByteSink) -> Result<usize, ServerTimingError> {
@@ -318,11 +338,15 @@ impl<'a> ServerTiming<'a> {
         Ok(Self { raw: s, count })
     }
     crate::pub_getters! {
-        #[inline(always)] const len(&self) -> usize => self.count, "Returns the number of metrics in this header.";
-        #[inline(always)] const is_empty(&self) -> bool => self.count == 0, "Returns `true` if this header contains zero metrics.";
-        #[inline(always)] const as_bytes(&self) -> &'a [u8] => self.raw, "Returns the validated raw header bytes.";
-        #[inline(always)] const iter(&self) -> ServerTimingIter<'a> => parse_server_timing(self.raw), "Returns a zero-copy iterator over all validated [`ServerTimingMetric`] entries.";
-        "Transactionally encodes this validated `Server-Timing` header into `out`." => sink encode(&self, out) -> Result<usize, ServerTimingError> = write_atomic_slice(out, self.raw);
+    #[inline(always)] const len(&self) -> usize => self.count, "Returns the number of metrics in this header.";
+    #[inline(always)] const is_empty(&self) -> bool => self.count == 0, "Returns `true` if this header contains zero metrics.";
+    #[inline(always)] const as_bytes(&self) -> &'a [u8] => self.raw, "Returns the validated raw header bytes.";
+    #[inline(always)] const iter(&self) -> ServerTimingIter<'a> => parse_server_timing(self.raw), "Returns a zero-copy iterator over all validated [`ServerTimingMetric`] entries.";
+    }
+    #[doc = "Transactionally encodes this validated `Server-Timing` header into `out`."]
+    #[inline]
+    pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, ServerTimingError> {
+        write_atomic_slice(out, self.raw)
     }
     /// Looks up the first metric matching `name` (exact case-sensitive match per W3C Server Timing).
     #[inline]
@@ -404,12 +428,25 @@ impl<'a> TimingAllowOrigin<'a> {
         }
     }
     crate::pub_getters! {
-        #[inline] fn allows(&self, origin: &[u8]) -> bool =>
-            match *self { Self::Any => true, Self::Origins(_) => self.iter().any(|o| o == origin), }, "Returns `true` if `origin` is permitted by this `Timing-Allow-Origin` policy.";
-        #[inline(always)] const fn iter(&self) -> TimingAllowOriginIter<'a> => match *self { Self::Any => TimingAllowOriginIter { rem: b"*" }, Self::Origins(raw) => TimingAllowOriginIter { rem: raw }, },
-            "Returns an iterator over the allowed origin entries (`b\"*\"` for [`Self::Any`]).";
-        #[inline] fn encode[S: ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, ServerTimingError> =>
-            { let wire = match *self { Self::Any => b"*".as_slice(), Self::Origins(raw) => raw, }; write_atomic_slice(out, wire) }, "Transactionally encodes this `Timing-Allow-Origin` header into `out`.";
+    #[inline] fn allows(&self, origin: &[u8]) -> bool =>
+                match *self { Self::Any => true, Self::Origins(_) => self.iter().any(|o| o == origin), }, "Returns `true` if `origin` is permitted by this `Timing-Allow-Origin` policy.";
+    }
+    #[doc = "Returns an iterator over the allowed origin entries (`b\"*\"` for [`Self::Any`])."]
+    #[inline(always)]
+    pub const fn iter(&self) -> TimingAllowOriginIter<'a> {
+        match *self {
+            Self::Any => TimingAllowOriginIter { rem: b"*" },
+            Self::Origins(raw) => TimingAllowOriginIter { rem: raw },
+        }
+    }
+    #[doc = "Transactionally encodes this `Timing-Allow-Origin` header into `out`."]
+    #[inline]
+    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, ServerTimingError> {
+        let wire = match *self {
+            Self::Any => b"*".as_slice(),
+            Self::Origins(raw) => raw,
+        };
+        write_atomic_slice(out, wire)
     }
 }
 crate::typed::impl_typed_headers! {

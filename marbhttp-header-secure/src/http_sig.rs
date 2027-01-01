@@ -173,18 +173,51 @@ impl DerivedComponent {
         }
     }
 }
-crate::priv_fns! {
-    #[inline(always)] fn is_valid_field_component_name(name: &[u8]) -> bool => crate::is_lower_tchar_name(name);
-    #[inline(always)] fn contains_crlf(bytes: &[u8]) -> bool => crate::_swar::find_eol_swar(bytes, 0).is_some();
-    #[inline(always)] const fn parse_signature_input_validated(input: &[u8]) -> SignatureInputIter<'_> => SignatureInputIter { inner: sfv::parse_dict_trusted(input), validated: true };
-    #[inline(always)] const fn parse_signature_validated(input: &[u8]) -> SignatureIter<'_> => SignatureIter { inner: sfv::parse_dict_trusted(input) };
-    #[inline] fn is_valid_component_name(name: &[u8]) -> bool => if name.starts_with(b"@") { DerivedComponent::from_bytes(name).is_some() } else { is_valid_field_component_name(name) };
-    #[inline] fn encode_sfv_str(val: &[u8], raw_params: Option<sfv::Params<'_>>, s: &mut dyn ByteSink) -> Result<(), HttpSigError> =>
-        { let bare = if slice_within(val, raw_params) { BareItem::RawString(val) } else { BareItem::String(val) }; sfv::write_bare_item(bare, s)?; Ok(()) };
-    #[inline(always)] fn hash_opt_slice(h: u64, s: Option<&[u8]>, salt: u64) -> u64 =>
-        match s { Some(b) => crate::_swar::splitmix64(h ^ crate::hash_bytes_wy::<false>(b, salt)), None => crate::_swar::splitmix64(h ^ salt), };
-    #[cold] #[inline(never)] fn verify_dup_in_prefix['a](list: InnerList<'a>, count: usize, comp: &ComponentId<'a>) -> Result<(), HttpSigError> =>
-        { for prev_item in list.iter().take(count) { let prev = ComponentId::from_sfv_item_trusted(prev_item)?; ensure!(prev != *comp, HttpSigError::DuplicateComponent); } Ok(()) };
+#[inline(always)]
+fn is_valid_field_component_name(name: &[u8]) -> bool {
+    crate::is_lower_tchar_name(name)
+}
+#[inline(always)]
+fn contains_crlf(bytes: &[u8]) -> bool {
+    crate::_swar::find_eol_swar(bytes, 0).is_some()
+}
+#[inline(always)]
+const fn parse_signature_input_validated(input: &[u8]) -> SignatureInputIter<'_> {
+    SignatureInputIter { inner: sfv::parse_dict_trusted(input), validated: true }
+}
+#[inline(always)]
+const fn parse_signature_validated(input: &[u8]) -> SignatureIter<'_> {
+    SignatureIter { inner: sfv::parse_dict_trusted(input) }
+}
+#[inline]
+fn is_valid_component_name(name: &[u8]) -> bool {
+    if name.starts_with(b"@") {
+        DerivedComponent::from_bytes(name).is_some()
+    } else {
+        is_valid_field_component_name(name)
+    }
+}
+#[inline]
+fn encode_sfv_str(val: &[u8], raw_params: Option<sfv::Params<'_>>, s: &mut dyn ByteSink) -> Result<(), HttpSigError> {
+    let bare = if slice_within(val, raw_params) { BareItem::RawString(val) } else { BareItem::String(val) };
+    sfv::write_bare_item(bare, s)?;
+    Ok(())
+}
+#[inline(always)]
+fn hash_opt_slice(h: u64, s: Option<&[u8]>, salt: u64) -> u64 {
+    match s {
+        Some(b) => crate::_swar::splitmix64(h ^ crate::hash_bytes_wy::<false>(b, salt)),
+        None => crate::_swar::splitmix64(h ^ salt),
+    }
+}
+#[cold]
+#[inline(never)]
+fn verify_dup_in_prefix<'a>(list: InnerList<'a>, count: usize, comp: &ComponentId<'a>) -> Result<(), HttpSigError> {
+    for prev_item in list.iter().take(count) {
+        let prev = ComponentId::from_sfv_item_trusted(prev_item)?;
+        ensure!(prev != *comp, HttpSigError::DuplicateComponent);
+    }
+    Ok(())
 }
 #[inline(always)]
 fn slice_within(sub: &[u8], raw: Option<sfv::Params<'_>>) -> bool {
@@ -318,12 +351,19 @@ impl core::hash::Hash for ComponentId<'_> {
 }
 impl<'a> ComponentId<'a> {
     crate::pub_getters! {
-        #[inline(always)] const fn derived(kind: DerivedComponent) -> Self => Self::field(kind.as_bytes()), "Creates a derived [`ComponentId`] from a [`DerivedComponent`].";
-        #[inline(always)] const is_derived(&self) -> bool => !self.name.is_empty() && self.name[0] == b'@', "Returns `true` if this component is an `@`-prefixed derived component.";
-        "Classifies this component as a standard [`DerivedComponent`], if applicable." => derived_kind(&self) -> Option<DerivedComponent> = DerivedComponent::from_bytes(self.name);
-        "Transactionally validates and serializes this [`ComponentId`] into `out`." => sink encode(&self, out) -> Result<usize, HttpSigError> = self.encode_dyn(&mut crate::sink::DynSinkRef(out));
-        #[inline(always)] const fn field(name: &'a [u8]) -> Self => Self { name, sf: false, key: None, bs: false, req: false, tr: false, query_param_name: None, raw_params: None, orig_hash: 0, raw_dirty: false },
-            "Creates an HTTP field [`ComponentId`] with `name` (must be lowercase `tchar`).";
+    #[inline(always)] const fn derived(kind: DerivedComponent) -> Self => Self::field(kind.as_bytes()), "Creates a derived [`ComponentId`] from a [`DerivedComponent`].";
+    #[inline(always)] const is_derived(&self) -> bool => !self.name.is_empty() && self.name[0] == b'@', "Returns `true` if this component is an `@`-prefixed derived component.";
+    "Classifies this component as a standard [`DerivedComponent`], if applicable." => derived_kind(&self) -> Option<DerivedComponent> = DerivedComponent::from_bytes(self.name);
+    }
+    #[doc = "Transactionally validates and serializes this [`ComponentId`] into `out`."]
+    #[inline]
+    pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, HttpSigError> {
+        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
+    }
+    #[doc = "Creates an HTTP field [`ComponentId`] with `name` (must be lowercase `tchar`)."]
+    #[inline(always)]
+    pub const fn field(name: &'a [u8]) -> Self {
+        Self { name, sf: false, key: None, bs: false, req: false, tr: false, query_param_name: None, raw_params: None, orig_hash: 0, raw_dirty: false }
     }
     /// Creates a `@query-param;name="..."` [`ComponentId`].
     #[inline(always)]
@@ -386,11 +426,22 @@ impl<'a> ComponentId<'a> {
         }
         Ok(comp)
     }
-    crate::priv_fns! {
-        #[inline] fn from_sfv_item(item: sfv::Item<'a>) -> Result<Self, HttpSigError> => Self::from_sfv_item_inner::<true, true>(item);
-        #[inline] fn from_sfv_item_validate(item: sfv::Item<'a>) -> Result<Self, HttpSigError> => Self::from_sfv_item_inner::<true, false>(item);
-        #[inline] fn from_sfv_item_trusted(item: sfv::Item<'a>) -> Result<Self, HttpSigError> => Self::from_sfv_item_inner::<false, false>(item);
-        #[inline(never)] fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, HttpSigError> => { self.validate()?; stage_atomic::<256, _>(out, 0, |st| self.encode_into_validated(st)) };
+    #[inline]
+    fn from_sfv_item(item: sfv::Item<'a>) -> Result<Self, HttpSigError> {
+        Self::from_sfv_item_inner::<true, true>(item)
+    }
+    #[inline]
+    fn from_sfv_item_validate(item: sfv::Item<'a>) -> Result<Self, HttpSigError> {
+        Self::from_sfv_item_inner::<true, false>(item)
+    }
+    #[inline]
+    fn from_sfv_item_trusted(item: sfv::Item<'a>) -> Result<Self, HttpSigError> {
+        Self::from_sfv_item_inner::<false, false>(item)
+    }
+    #[inline(never)]
+    fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, HttpSigError> {
+        self.validate()?;
+        stage_atomic::<256, _>(out, 0, |st| self.encode_into_validated(st))
     }
     fn encode_into_validated(&self, s: &mut dyn ByteSink) -> Result<(), HttpSigError> {
         s.try_push(b'"')?;
@@ -462,11 +513,17 @@ impl core::hash::Hash for SignatureParams<'_> {
     }
 }
 impl<'a> SignatureParams<'a> {
-    crate::pub_getters! {
-        #[inline(always)] const fn new() -> Self =>
-            Self { created: None, expires: None, nonce: None, alg: None, keyid: None, tag: None, raw_params: None, orig_hash: 0, raw_dirty: false }, "Creates an empty [`SignatureParams`].";
-        #[inline] fn raw_params(&self) -> Option<sfv::Params<'a>> => { crate::ret_if!(self.raw_dirty, None); let raw = self.raw_params?; (hash_sig_params(self) == self.orig_hash).then_some(raw) },
-            "Returns the original parsed RFC 9651 [`sfv::Params`] (preserving parameter order and any extension parameters), if parsed from wire bytes and not subsequently mutated.";
+    #[doc = "Creates an empty [`SignatureParams`]."]
+    #[inline(always)]
+    pub const fn new() -> Self {
+        Self { created: None, expires: None, nonce: None, alg: None, keyid: None, tag: None, raw_params: None, orig_hash: 0, raw_dirty: false }
+    }
+    #[doc = "Returns the original parsed RFC 9651 [`sfv::Params`] (preserving parameter order and any extension parameters), if parsed from wire bytes and not subsequently mutated."]
+    #[inline]
+    pub fn raw_params(&self) -> Option<sfv::Params<'a>> {
+        crate::ret_if!(self.raw_dirty, None);
+        let raw = self.raw_params?;
+        (hash_sig_params(self) == self.orig_hash).then_some(raw)
     }
     dirty_setters! {
         /// Sets `;created=<unix-timestamp>`.
@@ -597,11 +654,14 @@ impl<'a> SignatureInputEntry<'a> {
         }
         self.params.encode_into(s)
     }
-    crate::priv_fns! {
-        #[inline(never)] fn encode_signature_params_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, HttpSigError> =>
-            stage_atomic::<256, _>(out, self.list.params.as_bytes().len().saturating_add(64), |st| self.encode_signature_params_into(st));
-        fn from_validated_dict_entry(label: &'a [u8], member: ListMember<'a>) -> Result<Self, HttpSigError> =>
-            { let list = member.as_inner_list().ok_or(HttpSigError::InvalidSyntax)?; let params = SignatureParams::from_sfv_params(list.params)?; Ok(Self { label, list, params }) };
+    #[inline(never)]
+    fn encode_signature_params_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, HttpSigError> {
+        stage_atomic::<256, _>(out, self.list.params.as_bytes().len().saturating_add(64), |st| self.encode_signature_params_into(st))
+    }
+    fn from_validated_dict_entry(label: &'a [u8], member: ListMember<'a>) -> Result<Self, HttpSigError> {
+        let list = member.as_inner_list().ok_or(HttpSigError::InvalidSyntax)?;
+        let params = SignatureParams::from_sfv_params(list.params)?;
+        Ok(Self { label, list, params })
     }
     /// Transactionally serializes the canonical `@signature-params` value for this entry into `out`,
     /// preserving original parameter order, unknown extension parameters, and wire-escaped strings without double-escaping
@@ -948,16 +1008,26 @@ impl<'a> Iterator for SignatureIter<'a> {
 }
 impl core::iter::FusedIterator for SignatureIter<'_> {}
 crate::pub_getters! {
-    #[inline(always)] const fn parse_signature(input: &[u8]) -> SignatureIter<'_> =>
+#[inline(always)] const fn parse_signature(input: &[u8]) -> SignatureIter<'_> =>
         SignatureIter { inner: sfv::parse_dict(input) }, "Parses an RFC 9421 §4.2 `Signature` Structured Field Dictionary into a zero-copy [`SignatureIter`].";
-    "Validates and transactionally encodes a `Signature` dictionary member (`label=:b64:`) from pre-encoded standard Base64 bytes." =>
-        fn encode_signature_b64[S: ByteSink + ?Sized](label: &[u8], b64: &[u8], out: &mut S) -> Result<usize, HttpSigError> = encode_signature_b64_dyn(label, b64, &mut crate::sink::DynSinkRef(out));
-    "Validates and transactionally encodes raw signature bytes as a `Signature` dictionary member (`label=:base64:`) in constant time." =>
-        fn encode_signature[S: ByteSink + ?Sized](label: &[u8], raw_sig: &[u8], out: &mut S) -> Result<usize, HttpSigError> = encode_signature_dyn(label, raw_sig, &mut crate::sink::DynSinkRef(out));
-    "Validates and transactionally encodes a single RFC 9421 §5.1 `Accept-Signature` dictionary member (`label=(components);params`) into `out`." =>
-        fn encode_accept_signature[S: ByteSink + ?Sized](label: &[u8], components: &[ComponentId<'_>], params: &SignatureParams<'_>, out: &mut S) -> Result<usize, HttpSigError> =
-            encode_signature_input_dyn(label, components, params, &mut crate::sink::DynSinkRef(out));
-    #[inline(always)] const fn parse_signature_input(input: &[u8]) -> SignatureInputIter<'_> =>
+}
+#[doc = "Validates and transactionally encodes a `Signature` dictionary member (`label=:b64:`) from pre-encoded standard Base64 bytes."]
+#[inline]
+pub fn encode_signature_b64<S: ByteSink + ?Sized>(label: &[u8], b64: &[u8], out: &mut S) -> Result<usize, HttpSigError> {
+    encode_signature_b64_dyn(label, b64, &mut crate::sink::DynSinkRef(out))
+}
+#[doc = "Validates and transactionally encodes raw signature bytes as a `Signature` dictionary member (`label=:base64:`) in constant time."]
+#[inline]
+pub fn encode_signature<S: ByteSink + ?Sized>(label: &[u8], raw_sig: &[u8], out: &mut S) -> Result<usize, HttpSigError> {
+    encode_signature_dyn(label, raw_sig, &mut crate::sink::DynSinkRef(out))
+}
+#[doc = "Validates and transactionally encodes a single RFC 9421 §5.1 `Accept-Signature` dictionary member (`label=(components);params`) into `out`."]
+#[inline]
+pub fn encode_accept_signature<S: ByteSink + ?Sized>(label: &[u8], components: &[ComponentId<'_>], params: &SignatureParams<'_>, out: &mut S) -> Result<usize, HttpSigError> {
+    encode_signature_input_dyn(label, components, params, &mut crate::sink::DynSinkRef(out))
+}
+crate::pub_getters! {
+#[inline(always)] const fn parse_signature_input(input: &[u8]) -> SignatureInputIter<'_> =>
         SignatureInputIter { inner: sfv::parse_dict(input), validated: false }, "Parses an RFC 9421 §4.1 `Signature-Input` Structured Field Dictionary into a zero-copy [`SignatureInputIter`].";
 }
 define_sig_dict_header! {
