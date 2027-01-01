@@ -97,7 +97,7 @@ macro_rules! define_proxy_errors {
             $(#[doc = concat!("RFC 9209 §2.3 `", $tok, "` (recommended HTTP `", stringify!($code), "`).")] $var,)*
         }
         const PROXY_ERROR_TABLE: &[(&str, u16)] = &[$(($tok, $code),)*];
-        const PROXY_ERROR_HASH_TABLE: [Option<ProxyErrorType>; 64] = {
+        static PROXY_ERROR_HASH_TABLE: crate::Aligned64<[Option<ProxyErrorType>; 64]> = crate::Aligned64({
             let mut t = [None; 64];
             $(
                 let h = proxy_error_hash($tok.as_bytes());
@@ -105,7 +105,7 @@ macro_rules! define_proxy_errors {
                 t[h] = Some(ProxyErrorType::$var);
             )*
             t
-        };
+        });
     };
 }
 
@@ -314,25 +314,37 @@ impl<'a> ProxyStatusEntry<'a> {
 }
 
 #[cfg(feature = "alloc")]
-fn encode_proxy_status_entry_into<S: ByteSink + ?Sized>(entry: &ProxyStatusEntry<'_>, sink: &mut S) -> Result<(), ProxyStatusError> {
-    if entry.proxy.as_str().len() > MAX_PROXY_STATUS_PARAM_LEN {
+#[inline]
+fn write_ps_string_bounded(s: &str, sink: &mut dyn ByteSink) -> Result<(), ProxyStatusError> {
+    if s.len() > MAX_PROXY_STATUS_PARAM_LEN {
         return Err(ProxyStatusError::InvalidHeaderValue);
     }
-    let bare = match &entry.proxy {
-        ProxyId::Token(s) => BareItem::Token(s.as_bytes()),
-        ProxyId::String(s) => BareItem::String(s.as_bytes()),
-    };
-    sfv::write_bare_item(bare, sink).map_err(map_sfv_err)?;
+    let before = sink.len();
+    sfv::write_bare_item(BareItem::String(s.as_bytes()), sink).map_err(map_sfv_err)?;
+    if sink.len().saturating_sub(before).saturating_sub(2) > MAX_PROXY_STATUS_PARAM_LEN {
+        return Err(ProxyStatusError::InvalidHeaderValue);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "alloc")]
+fn encode_proxy_status_entry_into(entry: &ProxyStatusEntry<'_>, sink: &mut dyn ByteSink) -> Result<(), ProxyStatusError> {
+    match &entry.proxy {
+        ProxyId::Token(s) => {
+            if s.len() > MAX_PROXY_STATUS_PARAM_LEN {
+                return Err(ProxyStatusError::InvalidHeaderValue);
+            }
+            sfv::write_bare_item(BareItem::Token(s.as_bytes()), sink).map_err(map_sfv_err)?;
+        }
+        ProxyId::String(s) => write_ps_string_bounded(s, sink)?,
+    }
     if let Some(err) = entry.error {
         sink.try_extend_from_slice(b";error=")?;
         sink.try_extend_from_slice(err.as_bytes())?;
     }
     if let Some(ref next_hop) = entry.next_hop {
-        if next_hop.len() > MAX_PROXY_STATUS_PARAM_LEN {
-            return Err(ProxyStatusError::InvalidHeaderValue);
-        }
         sink.try_extend_from_slice(b";next-hop=")?;
-        sfv::write_bare_item(BareItem::String(next_hop.as_bytes()), sink).map_err(map_sfv_err)?;
+        write_ps_string_bounded(next_hop, sink)?;
     }
     if let Some(ref next_proto) = entry.next_protocol {
         let raw = next_proto.as_ref();
@@ -358,18 +370,12 @@ fn encode_proxy_status_entry_into<S: ByteSink + ?Sized>(entry: &ProxyStatusEntry
         sink.try_extend_from_slice(&d)?;
     }
     if let Some(ref details) = entry.details {
-        if details.len() > MAX_PROXY_STATUS_PARAM_LEN {
-            return Err(ProxyStatusError::InvalidHeaderValue);
-        }
         sink.try_extend_from_slice(b";details=")?;
-        sfv::write_bare_item(BareItem::String(details.as_bytes()), sink).map_err(map_sfv_err)?;
+        write_ps_string_bounded(details, sink)?;
     }
     if let Some(ref rcode) = entry.rcode {
-        if rcode.len() > MAX_PROXY_STATUS_PARAM_LEN {
-            return Err(ProxyStatusError::InvalidHeaderValue);
-        }
         sink.try_extend_from_slice(b";rcode=")?;
-        sfv::write_bare_item(BareItem::String(rcode.as_bytes()), sink).map_err(map_sfv_err)?;
+        write_ps_string_bounded(rcode, sink)?;
     }
     Ok(())
 }

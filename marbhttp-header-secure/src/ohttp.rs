@@ -61,7 +61,7 @@ pub enum OhttpError {
     UnsupportedKdf,
     /// Unrecognized or unsupported RFC 9180 HPKE AEAD identifier.
     UnsupportedAead,
-    /// Key configuration failed structural validation (e.g. odd symmetric-algorithms length or mismatched public key length).
+    /// Key configuration or fixed-length HPKE field failed validation (e.g. non-4-byte-aligned symmetric-algorithms length, mismatched public key / `enc` / `response_nonce` length).
     InvalidKeyConfig,
     /// Symmetric algorithms list in an OHTTP key configuration was empty.
     EmptySymmetricAlgorithms,

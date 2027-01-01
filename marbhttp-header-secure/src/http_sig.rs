@@ -208,7 +208,7 @@ fn slice_within(sub: &[u8], raw: Option<sfv::Params<'_>>) -> bool {
     p >= base && p.saturating_add(sub.len()) <= base.saturating_add(parent.len())
 }
 #[inline]
-fn encode_sfv_str<S: ByteSink + ?Sized>(val: &[u8], raw_params: Option<sfv::Params<'_>>, s: &mut S) -> Result<(), HttpSigError> {
+fn encode_sfv_str(val: &[u8], raw_params: Option<sfv::Params<'_>>, s: &mut dyn ByteSink) -> Result<(), HttpSigError> {
     let bare = if slice_within(val, raw_params) { BareItem::RawString(val) } else { BareItem::String(val) };
     sfv::write_bare_item(bare, s)?;
     Ok(())
@@ -439,7 +439,7 @@ impl<'a> ComponentId<'a> {
     fn from_sfv_item_trusted(item: sfv::Item<'a>) -> Result<Self, HttpSigError> {
         Self::from_sfv_item_inner::<false, false>(item)
     }
-    fn encode_into_validated<S: ByteSink + ?Sized>(&self, s: &mut S) -> Result<(), HttpSigError> {
+    fn encode_into_validated(&self, s: &mut dyn ByteSink) -> Result<(), HttpSigError> {
         s.try_push(b'"')?;
         s.try_extend_from_slice(self.name)?;
         s.try_push(b'"')?;
@@ -583,7 +583,7 @@ impl<'a> SignatureParams<'a> {
     fn from_sfv_params(params: sfv::Params<'a>) -> Result<Self, HttpSigError> {
         Self::from_sfv_params_inner::<true>(params)
     }
-    fn encode_into<S: ByteSink + ?Sized>(&self, s: &mut S) -> Result<(), HttpSigError> {
+    fn encode_into(&self, s: &mut dyn ByteSink) -> Result<(), HttpSigError> {
         if let Some(raw) = self.raw_params() {
             sfv::write_parsed_params(&raw, s)?;
             return Ok(());
@@ -627,7 +627,7 @@ pub struct SignatureInputEntry<'a> {
     pub params: SignatureParams<'a>,
 }
 #[inline]
-fn write_parsed_comp_id<S: ByteSink + ?Sized>(item: sfv::Item<'_>, s: &mut S) -> Result<(), HttpSigError> {
+fn write_parsed_comp_id(item: sfv::Item<'_>, s: &mut dyn ByteSink) -> Result<(), HttpSigError> {
     if item.params.is_empty()
         && let BareItem::String(name) = item.bare
     {
@@ -664,7 +664,7 @@ impl<'a> SignatureInputEntry<'a> {
     pub const fn inner_list(&self) -> InnerList<'a> {
         self.list
     }
-    fn encode_signature_params_into<S: ByteSink + ?Sized>(&self, s: &mut S) -> Result<(), HttpSigError> {
+    fn encode_signature_params_into(&self, s: &mut dyn ByteSink) -> Result<(), HttpSigError> {
         s.try_push(b'(')?;
         for (idx, item) in self.list.iter().enumerate() {
             if idx > 0 {
@@ -715,11 +715,9 @@ impl<'a> SignatureInputEntry<'a> {
     {
         self.encode_signature_base_with_dyn(&mut resolve_into, &mut crate::sink::DynSinkRef(out))
     }
-    /// Canonicalizes and transactionally writes an RFC 9421 §2.5 signature base for this parsed entry into `out`,
-    /// resolving each covered component's value via `resolve`.
-    #[inline]
-    pub fn encode_signature_base<'v, S: ByteSink + ?Sized>(&self, mut resolve: impl FnMut(&ComponentId<'_>) -> Option<&'v [u8]>, out: &mut S) -> Result<usize, HttpSigError> {
-        stage_atomic::<512, _>(&mut crate::sink::DynSinkRef(out), self.list.params.as_bytes().len().saturating_add(128), |st| {
+    #[inline(never)]
+    fn encode_signature_base_dyn<'v>(&self, resolve: &mut dyn FnMut(&ComponentId<'_>) -> Option<&'v [u8]>, out: &mut dyn ByteSink) -> Result<usize, HttpSigError> {
+        stage_atomic::<512, _>(out, self.list.params.as_bytes().len().saturating_add(128), |st| {
             for item in self.list.iter() {
                 let comp = ComponentId::from_sfv_item_trusted(item)?;
                 write_parsed_comp_id(item, st)?;
@@ -732,6 +730,12 @@ impl<'a> SignatureInputEntry<'a> {
             st.try_extend_from_slice(b"\"@signature-params\": ")?;
             self.encode_signature_params_into(st)
         })
+    }
+    /// Canonicalizes and transactionally writes an RFC 9421 §2.5 signature base for this parsed entry into `out`,
+    /// resolving each covered component's value via `resolve`.
+    #[inline]
+    pub fn encode_signature_base<'v, S: ByteSink + ?Sized>(&self, mut resolve: impl FnMut(&ComponentId<'_>) -> Option<&'v [u8]>, out: &mut S) -> Result<usize, HttpSigError> {
+        self.encode_signature_base_dyn(&mut resolve, &mut crate::sink::DynSinkRef(out))
     }
     fn from_validated_dict_entry(label: &'a [u8], member: ListMember<'a>) -> Result<Self, HttpSigError> {
         let list = member.as_inner_list().ok_or(HttpSigError::InvalidSyntax)?;
@@ -987,7 +991,7 @@ fn write_component_line<S: ByteSink + ?Sized>(
     s.try_push(b'\n')?;
     Ok(())
 }
-fn write_sig_params_value<S: ByteSink + ?Sized>(components: &[ComponentId<'_>], params: &SignatureParams<'_>, s: &mut S) -> Result<(), HttpSigError> {
+fn write_sig_params_value(components: &[ComponentId<'_>], params: &SignatureParams<'_>, s: &mut dyn ByteSink) -> Result<(), HttpSigError> {
     s.try_push(b'(')?;
     for (idx, c) in components.iter().enumerate() {
         if idx > 0 {
@@ -1164,17 +1168,10 @@ where
 {
     encode_signature_base_with_dyn(components, params, &mut resolve_into, &mut crate::sink::DynSinkRef(out))
 }
-/// Canonicalizes and transactionally writes an RFC 9421 §2.5 signature base into `out`,
-/// resolving each covered component's canonical value via `resolve`.
-///
-/// Rejects duplicate covered component identifiers and `\r` / `\n` in resolved values per RFC 9421 §2.5,
-/// and returns [`HttpSigError::MissingComponent`] if `resolve` returns `None`.
-#[inline]
-pub fn encode_signature_base<'v, S: ByteSink + ?Sized>(
-    components: &[ComponentId<'_>], params: &SignatureParams<'_>, mut resolve: impl FnMut(&ComponentId<'_>) -> Option<&'v [u8]>, out: &mut S,
-) -> Result<usize, HttpSigError> {
+#[inline(never)]
+fn encode_signature_base_dyn<'v>(components: &[ComponentId<'_>], params: &SignatureParams<'_>, resolve: &mut dyn FnMut(&ComponentId<'_>) -> Option<&'v [u8]>, out: &mut dyn ByteSink) -> Result<usize, HttpSigError> {
     validate_components(components)?;
-    stage_atomic::<512, _>(&mut crate::sink::DynSinkRef(out), components.len().saturating_mul(48).saturating_add(96), |st| {
+    stage_atomic::<512, _>(out, components.len().saturating_mul(48).saturating_add(96), |st| {
         for c in components {
             c.encode_into_validated(st)?;
             st.try_extend_from_slice(b": ")?;
@@ -1186,6 +1183,17 @@ pub fn encode_signature_base<'v, S: ByteSink + ?Sized>(
         st.try_extend_from_slice(b"\"@signature-params\": ")?;
         write_sig_params_value(components, params, st)
     })
+}
+/// Canonicalizes and transactionally writes an RFC 9421 §2.5 signature base into `out`,
+/// resolving each covered component's canonical value via `resolve`.
+///
+/// Rejects duplicate covered component identifiers and `\r` / `\n` in resolved values per RFC 9421 §2.5,
+/// and returns [`HttpSigError::MissingComponent`] if `resolve` returns `None`.
+#[inline]
+pub fn encode_signature_base<'v, S: ByteSink + ?Sized>(
+    components: &[ComponentId<'_>], params: &SignatureParams<'_>, mut resolve: impl FnMut(&ComponentId<'_>) -> Option<&'v [u8]>, out: &mut S,
+) -> Result<usize, HttpSigError> {
+    encode_signature_base_dyn(components, params, &mut resolve, &mut crate::sink::DynSinkRef(out))
 }
 define_sig_dict_header! {
     /// Zero-copy validated RFC 9421 §5.1 `Accept-Signature` header wrapper implementing [`TypedHeader`].

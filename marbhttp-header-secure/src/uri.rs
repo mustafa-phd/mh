@@ -1411,12 +1411,20 @@ fn decode_pct(s: &[u8], i: usize) -> Result<u8, UriNormalizeError> {
     Ok(d)
 }
 #[inline(always)]
-fn is_dot_segment_at(p: &[u8], d: usize) -> bool {
-    match p.get(d + 1) {
+fn is_dot_seg_sep<const STOP_QF: bool>(b: Option<&u8>) -> bool {
+    match b {
         None | Some(b'/') => true,
-        Some(b'.') => matches!(p.get(d + 2), None | Some(b'/')),
+        Some(b'?' | b'#') => STOP_QF,
         _ => false,
     }
+}
+#[inline(always)]
+fn is_dot_segment_at_with<const STOP_QF: bool>(p: &[u8], d: usize) -> bool {
+    is_dot_seg_sep::<STOP_QF>(p.get(d + 1)) || (p.get(d + 1) == Some(&b'.') && is_dot_seg_sep::<STOP_QF>(p.get(d + 2)))
+}
+#[inline(always)]
+fn is_dot_segment_at(p: &[u8], d: usize) -> bool {
+    is_dot_segment_at_with::<false>(p, d)
 }
 #[inline(always)]
 fn path_bad_dirty16<const PLUS: bool>(c: &[u8; 16]) -> [u8; 16] {
@@ -2368,12 +2376,8 @@ fn invalid_ref_or_nul(tail: &[u8]) -> UriResolveError {
     }
 }
 #[inline(always)]
-fn is_ref_path_sep(b: Option<&u8>) -> bool {
-    matches!(b, None | Some(b'/' | b'?' | b'#'))
-}
-#[inline(always)]
 fn is_dot_segment_in_ref(s: &[u8], d: usize) -> bool {
-    (d == 0 || s[d - 1] == b'/') && (is_ref_path_sep(s.get(d + 1)) || (s.get(d + 1) == Some(&b'.') && is_ref_path_sep(s.get(d + 2))))
+    (d == 0 || s[d - 1] == b'/') && is_dot_segment_at_with::<true>(s, d)
 }
 type ScannedRefPq<'a> = (&'a [u8], Option<&'a [u8]>, bool);
 #[inline(always)]
@@ -2533,7 +2537,7 @@ fn write_pair_range(a: &[u8], b: &[u8], start: usize, end: usize, out: &mut dyn 
     }
 }
 #[inline]
-fn slice_has_dot_segment(a: &[u8]) -> bool {
+pub(crate) fn slice_has_dot_segment(a: &[u8]) -> bool {
     let mut off = 0usize;
     while let Some(rel) = crate::_swar::find_byte_swar(&a[off..], b'.') {
         let i = off + rel;
