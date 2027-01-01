@@ -561,7 +561,13 @@ macro_rules! def_strict_msg {
                     let $ns = self;
                     const $nr: bool = false;
                     match $native {
-                        Some(Ok((pos, c))) => { let mut ib = simd::InitBuf::new($no); ib.set_init(c); $ns.headers = ib.into_init_mut(); return Ok(Status::Complete(pos)); }
+                        Some(Ok((pos, c))) => {
+                            let mut ib = simd::InitBuf::new($no);
+                            // SAFETY: `$native` initialized the first `c <= $no.len()` slots of `$no` on `Ok`.
+                            unsafe { ib.set_init(c) };
+                            $ns.headers = ib.into_init_mut();
+                            return Ok(Status::Complete(pos));
+                        }
                         Some(Err(span::Error::Incomplete)) => { $($ns.$f = None;)* return Ok(Status::Partial); }
                         Some(Err(_)) => return $ns.parse_slow_uninit($nb, $no),
                         None => {}
