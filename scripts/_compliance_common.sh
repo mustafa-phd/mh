@@ -293,7 +293,9 @@ mh_run_httpbin_python_and_judge_tests() {
         mh_run_httpbin_judge_suite "http://127.0.0.1:${_port}" "ci-httpbin_mh" || _jrc=$?
         if [ "$_jrc" -eq 2 ]; then
             if [ "$_strict" = "1" ]; then
-                printf '[%s] FAILED: refusing to skip %s when python3 is available (set HTTPBIN_REF_URL, install bench/rattle-benchmark/httpbin-py/.venv, or install uv; set STRICT_HTTPBIN_DIFF=0 to explicitly opt out)\n' "$_tag" "$_judge_py" >&2
+                printf '[%s] FAILED: refusing to skip %s when python3 is available %s\n' \
+                    "$_tag" "$_judge_py" \
+                    "(set HTTPBIN_REF_URL, install bench/rattle-benchmark/httpbin-py/.venv, or install uv; set STRICT_HTTPBIN_DIFF=0 to explicitly opt out)" >&2
                 exit 1
             fi
             printf '[%s] SKIP: %s (explicitly opted out via STRICT_HTTPBIN_DIFF=0; no reference httpbin server)\n' "$_tag" "$_judge_py"

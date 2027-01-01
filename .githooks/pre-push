@@ -2,10 +2,13 @@
 set -eu
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+ROOT_DIR="$(CDPATH= cd -- "${SCRIPT_DIR}/.." && pwd)"
+cd "$ROOT_DIR"
 # shellcheck source=scripts/_compliance_common.sh
-. "${SCRIPT_DIR}/../scripts/_compliance_common.sh"
+. "${ROOT_DIR}/scripts/_compliance_common.sh"
 
 TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+TARGET_DIR="${TARGET_DIR%/}"
 H1_PKG_FLAGS="-p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure"
 H23_PKG_FLAGS="-p marbhttp-h2 -p marbhttp-h3"
 H3_QUINN_FEATURES="std,quinn-proto,quinn-proto-ring,quinn"
@@ -43,13 +46,16 @@ check_rustfmt_fuzz() {
 
 check_rustfmt_competitors() {
     _comp_rc=0
-    for _comp_rs in $(git ls-files --cached --others --exclude-standard 'bench/competitors_ext/*.rs' 'bench/competitors_ext/**/*.rs'); do
+    _comp_list="$(mktemp)"
+    git ls-files --cached --others --exclude-standard 'bench/competitors_ext/*.rs' 'bench/competitors_ext/**/*.rs' > "$_comp_list"
+    while IFS= read -r _comp_rs; do
         [ -f "$_comp_rs" ] || continue
         if ! rustfmt --config-path rustfmt.toml --edition 2024 < "$_comp_rs" | diff -u "$_comp_rs" - >&2; then
             printf '[pre-push] FAILED: rustfmt drift in %s\n' "$_comp_rs" >&2
             _comp_rc=1
         fi
-    done
+    done < "$_comp_list"
+    rm -f "$_comp_list"
     return "$_comp_rc"
 }
 
@@ -127,7 +133,9 @@ case "$(uname -m)" in
                 printf '[pre-push] FAILED: STRICT_AARCH64=1 requires rustup target aarch64-unknown-linux-gnu (install: rustup target add aarch64-unknown-linux-gnu)\n' >&2
                 exit 1
             fi
-            printf '[pre-push] WARNING: rustup target aarch64-unknown-linux-gnu is not installed; skipping `cargo check --lib --tests --target aarch64-unknown-linux-gnu -p marbhttp-header` (install: rustup target add aarch64-unknown-linux-gnu; set STRICT_AARCH64=1 to enforce)\n' >&2
+            printf '%s %s\n' \
+                '[pre-push] WARNING: rustup target aarch64-unknown-linux-gnu is not installed; skipping `cargo check --lib --tests --target aarch64-unknown-linux-gnu -p marbhttp-header`' \
+                '(install: rustup target add aarch64-unknown-linux-gnu; set STRICT_AARCH64=1 to enforce)' >&2
         fi
         if [ "$_arm_target" -eq 1 ] && [ "$_arm_cc" -eq 1 ] && [ -n "$_arm_qemu" ]; then
             run_step env \

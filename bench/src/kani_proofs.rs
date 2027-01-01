@@ -1256,6 +1256,31 @@ pub fn run_smoke_checks() {
     ] {
         check_wave971_982_modern_rfcs_bounds(s);
     }
+    for s in [&b""[..], b"\x00\x00\x00\x01", b"\x00\x00\x00\x01\x6b\x33\x43\xcf\x00\x00\x00\x01", b"\x00\x00\x00\x00\x00\x00\x00\x01", b"\x00\x00\x00"] {
+        check_rfc9368_version_information_bounds(s);
+    }
+    let ohttp_kc = [
+        0x01u8, 0x00, 0x20, 0x31, 0xe1, 0xf0, 0x5a, 0x74, 0x01, 0x02, 0x11, 0x52, 0x20, 0xe9, 0xaf, 0x91, 0x8f, 0x73, 0x86, 0x74, 0xae, 0xc9, 0x5f, 0x54, 0xdb, 0x6e, 0x04, 0xeb, 0x70, 0x5a, 0xae, 0x8e, 0x79, 0x81, 0x55,
+        0x00, 0x08, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x03,
+    ];
+    for s in [&b""[..], ohttp_kc.as_slice(), &ohttp_kc[..10], b"\xff\xff\xff\xff"] {
+        check_rfc9458_ohttp_key_config_bounds(s);
+    }
+    for s in [&b""[..], b"ExampleCDN; error=dns_timeout; next-hop=\"192.0.2.1\"; received-status=504", b"revproxy1.example.net, ExampleCDN; details=\"upstream reset\"", b"bad\r\nProxy"] {
+        check_rfc9209_proxy_status_bounds(s);
+    }
+    let mut dcb_ok = [0u8; 40];
+    dcb_ok[..4].copy_from_slice(&marbhttp_body::codec::DCB_MAGIC);
+    dcb_ok[4..36].fill(0xab);
+    let mut dcz_ok = [0u8; 44];
+    dcz_ok[..8].copy_from_slice(&marbhttp_body::codec::DCZ_MAGIC);
+    dcz_ok[8..40].fill(0xcd);
+    for s in [&b""[..], &dcb_ok[..36], &dcb_ok[..35], &dcz_ok[..40], &dcz_ok[..39], b"match=\"/app/*.js\", type=raw", b"\"dict-v1\""] {
+        check_rfc9842_dcb_dcz_header_bounds(s);
+    }
+    for s in [&b""[..], b"\"cache\", \"cookies\"", b"\"*\"", b"same-origin", b"require-corp", b"bad\x00"] {
+        check_clear_site_data_and_browser_sec_bounds(s);
+    }
 }
 
 fn check_anti_smuggling_framing_state(cl: &[u8], te: &[u8], host: &[u8], ver: u8, status: u16, is_resp: bool) {
@@ -2169,6 +2194,134 @@ fn check_wave971_982_modern_rfcs_bounds(s: &[u8]) {
     }
 }
 
+fn check_rfc9368_version_information_bounds(s: &[u8]) {
+    use marbhttp_h3::quic::{decode_version_information, encode_version_information, select_compatible_version, validate_server_version_information};
+    if let Ok(vi) = decode_version_information(s) {
+        assert!(s.len() >= 4 && s.len().is_multiple_of(4) && vi.chosen_version != 0);
+        let others: Vec<u32> = vi.other_versions_iter().collect();
+        assert_eq!(others.len(), (s.len() - 4) / 4);
+        assert!(others.iter().all(|&v| v != 0));
+        with_sink::<64, _>(|sink| {
+            if encode_version_information(vi.chosen_version, &others, sink).is_ok() {
+                let rt = decode_version_information(sink.as_slice()).expect("re-encoded version_information decodes");
+                assert_eq!(rt.chosen_version, vi.chosen_version);
+                assert_eq!(rt.other_versions_iter().collect::<Vec<_>>(), others);
+            }
+        });
+        if let Ok(chosen) = select_compatible_version(vi.chosen_version, &vi, &[0x6b33_43cf, 0x0000_0001]) {
+            assert!(chosen == 0x6b33_43cf || chosen == 0x0000_0001);
+        }
+        let _ = validate_server_version_information(vi.chosen_version, &others, &vi);
+    }
+}
+
+fn check_rfc9458_ohttp_key_config_bounds(s: &[u8]) {
+    use marbhttp_header_secure::ohttp::{
+        encode_encapsulated_request, encode_encapsulated_response, encode_key_config, parse_encapsulated_request, parse_encapsulated_response, parse_key_config, parse_key_configs, HpkeAeadId,
+    };
+    if let Ok((cfg, c)) = parse_key_config(s) {
+        assert!(c <= s.len() && !cfg.symmetric_algorithms.is_empty() && cfg.symmetric_algorithms.len().is_multiple_of(4));
+        with_sink::<128, _>(|sink| {
+            if encode_key_config(&cfg, sink).is_ok() {
+                let (rt, rc) = parse_key_config(sink.as_slice()).expect("re-encoded OHTTP key config decodes");
+                assert_eq!((rc, rt.key_id, rt.kem_id, rt.public_key, rt.symmetric_algorithms), (sink.as_slice().len(), cfg.key_id, cfg.kem_id, cfg.public_key, cfg.symmetric_algorithms));
+            }
+        });
+    }
+    for cfg in parse_key_configs(s).take(4).flatten() {
+        assert!(!cfg.symmetric_algorithms.is_empty());
+    }
+    if let Ok(req) = parse_encapsulated_request(s) {
+        with_sink::<128, _>(|sink| {
+            if encode_encapsulated_request(&req, sink).is_ok() {
+                let rt = parse_encapsulated_request(sink.as_slice()).expect("re-encoded OHTTP request decodes");
+                assert_eq!((rt.key_id, rt.kem_id, rt.kdf_id, rt.aead_id, rt.enc, rt.ciphertext), (req.key_id, req.kem_id, req.kdf_id, req.aead_id, req.enc, req.ciphertext));
+            }
+        });
+    }
+    if let Ok(resp) = parse_encapsulated_response(s, HpkeAeadId::Aes128Gcm) {
+        with_sink::<128, _>(|sink| {
+            if encode_encapsulated_response(&resp, HpkeAeadId::Aes128Gcm, sink).is_ok() {
+                let rt = parse_encapsulated_response(sink.as_slice(), HpkeAeadId::Aes128Gcm).expect("re-encoded OHTTP response decodes");
+                assert_eq!((rt.response_nonce, rt.ciphertext), (resp.response_nonce, resp.ciphertext));
+            }
+        });
+    }
+}
+
+fn check_rfc9209_proxy_status_bounds(s: &[u8]) {
+    use marbhttp_header_secure::proxy_status::{encode_proxy_status, parse_proxy_status, parse_proxy_status_with};
+    let mut streamed = 0usize;
+    let streamed_res = parse_proxy_status_with(s, |_| streamed += 1);
+    match parse_proxy_status(s) {
+        Ok(entries) => {
+            assert_eq!(streamed_res, Ok(entries.len()));
+            assert_eq!(streamed, entries.len());
+            with_sink::<192, _>(|sink| {
+                if encode_proxy_status(&entries, sink).is_ok() {
+                    let rt = parse_proxy_status(sink.as_slice()).expect("re-encoded Proxy-Status parses");
+                    assert_eq!(rt.len(), entries.len());
+                }
+            });
+        }
+        Err(_) => assert!(streamed_res.is_err()),
+    }
+}
+
+fn check_rfc9842_dcb_dcz_header_bounds(s: &[u8]) {
+    use marbhttp_body::codec::{parse_dcb_header, parse_dcz_header, DCB_MAGIC, DCZ_MAGIC};
+    use marbhttp_header_secure::compression_dict::{AvailableDictionary, DictionaryId, UseAsDictionary};
+    match parse_dcb_header(s) {
+        Some(hash) => assert!(s.len() >= 36 && s[..4] == DCB_MAGIC && s[4..36] == hash),
+        None => assert!(s.len() < 36 || s[..4] != DCB_MAGIC),
+    }
+    match parse_dcz_header(s) {
+        Some(hash) => assert!(s.len() >= 40 && s[..8] == DCZ_MAGIC && s[8..40] == hash),
+        None => assert!(s.len() < 40 || s[..8] != DCZ_MAGIC),
+    }
+    if let Ok(uad) = UseAsDictionary::parse(s) {
+        assert!(!uad.match_pattern.is_empty());
+        with_sink::<128, _>(|sink| {
+            if uad.encode(sink).is_ok() {
+                assert!(UseAsDictionary::parse(sink.as_slice()).is_ok());
+            }
+        });
+    }
+    if let Ok(ad) = AvailableDictionary::parse(s) {
+        let _ = ad.decode_hash();
+        with_sink::<128, _>(|sink| {
+            if ad.encode(sink).is_ok() {
+                assert!(AvailableDictionary::parse(sink.as_slice()).is_ok());
+            }
+        });
+    }
+    if let Ok(did) = DictionaryId::parse(s) {
+        assert!(did.id.len() <= 1024);
+        with_sink::<128, _>(|sink| {
+            if did.encode(sink).is_ok() {
+                assert!(DictionaryId::parse(sink.as_slice()).is_ok());
+            }
+        });
+    }
+}
+
+fn check_clear_site_data_and_browser_sec_bounds(s: &[u8]) {
+    if let Ok(csd) = browser_sec::ClearSiteData::parse(s) {
+        with_sink::<128, _>(|sink| {
+            if csd.encode(sink).is_ok() {
+                let rt = browser_sec::ClearSiteData::parse(sink.as_slice()).expect("re-encoded Clear-Site-Data parses");
+                assert_eq!(rt, csd);
+            }
+        });
+    }
+    if let Ok(coop) = browser_sec::CrossOriginOpenerPolicy::parse(s) {
+        check_sink_rt_eq!(64, coop, |sink| coop.encode(sink), browser_sec::CrossOriginOpenerPolicy::parse);
+    }
+    if let Ok(coep) = browser_sec::CrossOriginEmbedderPolicy::parse(s) {
+        check_sink_rt_eq!(64, coep, |sink| coep.encode(sink), browser_sec::CrossOriginEmbedderPolicy::parse);
+    }
+}
+
 #[cfg(not(kani))]
 mod kani {
     pub(super) trait Arbitrary {
@@ -2360,6 +2513,11 @@ pub mod kani_harnesses {
     kani_harness!(kani_checksum_block_thresholds_bounds, unwind = 272, buf = 264, |s| check_checksum_block_thresholds_bounds(s));
     kani_harness!(kani_icmpv6_mtu_threshold_bounds, unwind = 132, buf = 64, |s| check_icmpv6_mtu_threshold_bounds(s));
     kani_harness!(kani_wave971_982_modern_rfcs_bounds, unwind = 68, buf = 64, |s| check_wave971_982_modern_rfcs_bounds(s));
+    kani_harness!(kani_rfc9368_version_information_bounds, unwind = 24, buf = 64, |s| check_rfc9368_version_information_bounds(s));
+    kani_harness!(kani_rfc9458_ohttp_key_config_bounds, unwind = 40, buf = 96, |s| check_rfc9458_ohttp_key_config_bounds(s));
+    kani_harness!(kani_rfc9209_proxy_status_bounds, unwind = 52, buf = 96, |s| check_rfc9209_proxy_status_bounds(s));
+    kani_harness!(kani_rfc9842_dcb_dcz_header_bounds, unwind = 48, buf = 64, |s| check_rfc9842_dcb_dcz_header_bounds(s));
+    kani_harness!(kani_clear_site_data_and_browser_sec_bounds, unwind = 68, buf = 64, |s| check_clear_site_data_and_browser_sec_bounds(s));
 }
 
 #[cfg(test)]

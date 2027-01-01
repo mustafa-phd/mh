@@ -1246,7 +1246,17 @@ rattle_domain_specs = [
             "marbhttp-body-secure/src/sse.rs",
             "marbhttp-body-secure/src/timeout.rs",
         ],
-        ["anti_smuggling_contracts", "chunked_body_contracts", "digest_timeout_streaming_contracts", "header_contracts", "http1_framing_contracts", "http2_contracts", "http2_h3_wave92_contracts", "simd_header_contracts", "web_security_cache_contracts"],
+        [
+            "anti_smuggling_contracts",
+            "chunked_body_contracts",
+            "digest_timeout_streaming_contracts",
+            "header_contracts",
+            "http1_framing_contracts",
+            "http2_contracts",
+            "http2_h3_wave92_contracts",
+            "simd_header_contracts",
+            "web_security_cache_contracts",
+        ],
         3900,
         35,
     ),
@@ -1704,14 +1714,15 @@ fi
 
 if [ "$RUN_PRE_COMMIT" -eq 1 ]; then
     TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+    TARGET_DIR="${TARGET_DIR%/}"
     log_msg "[guardrails] Running pre-commit lockfile, rustfmt, and clippy feature-matrix gates..."
     run_cmd_logged cargo metadata --locked --format-version 1 >/dev/null
     run_cmd_logged cargo metadata --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --format-version 1 >/dev/null
     run_cmd_logged cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 >/dev/null
     run_cmd_logged cargo fmt --all -- --check
     git ls-files --cached --others --exclude-standard '*.rs' | grep -v '^bench/competitors_ext/' | while IFS= read -r f; do
-        [ -f "$f" ] && printf '%s\n' "$f"
-    done | run_cmd_logged xargs rustfmt --config-path rustfmt.toml --edition 2024 --check
+        [ -f "$f" ] && printf '%s\0' "$f"
+    done | run_cmd_logged xargs -0 -r rustfmt --config-path rustfmt.toml --edition 2024 --check
     while IFS= read -r comp_rs; do
         [ -f "$comp_rs" ] || continue
         if ! rustfmt --config-path rustfmt.toml --edition 2024 < "$comp_rs" | diff -u "$comp_rs" - >&2; then
@@ -1722,7 +1733,8 @@ if [ "$RUN_PRE_COMMIT" -eq 1 ]; then
     run_cmd_logged rustfmt --config-path rustfmt.toml --check marbhttp-header/fuzz/fuzz_targets/*.rs
     run_cmd_logged rustfmt --config-path rustfmt.toml --edition 2024 --check fuzz/fuzz_targets/*.rs
     run_cmd_logged cargo clippy --no-deps --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --lib --tests -- -D warnings
-    run_cmd_logged cargo clippy --no-deps --no-default-features --features alloc -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p marbhttp-h3 --lib --tests -- -D warnings
+    run_cmd_logged cargo clippy --no-deps --no-default-features --features alloc \
+        -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p marbhttp-h3 --lib --tests -- -D warnings
     run_cmd_logged cargo clippy --no-deps --no-default-features -p marbhttp-h2 -p marbhttp-h3 --lib --tests -- -D warnings
     run_cmd_logged cargo clippy --no-deps --workspace --all-targets -- -D warnings
     run_cmd_logged cargo clippy --no-deps -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p bench --all-features --all-targets -- -D warnings

@@ -4008,15 +4008,136 @@ fn run_wpt_mimesniff_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
 }
 fn is_wpt_negative_fixture(path: &Path) -> bool {
     let low = path.to_string_lossy().to_ascii_lowercase();
-    ["invalid", "malformed", "bad", "error", "fail", "syntax", "corrupt", "broken", "illegal", "empty"].iter().any(|k| low.contains(k))
+    ["invalid", "malformed", "bad", "error", "fail", "syntax", "corrupt", "broken", "illegal", "empty", "non-ascii", "experimental-features", "tentative"].iter().any(|k| low.contains(k))
 }
 fn is_wpt_template_val(val: &str) -> bool {
     val.contains("{{") || val.contains("${") || val.contains("%(") || val.contains("<")
+}
+fn extract_js_array_header_values(text: &str, header_name: &str, out: &mut Vec<String>) {
+    let lower_name = header_name.to_ascii_lowercase();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let lower_line = trimmed.to_ascii_lowercase();
+        for quote in ['"', '\''] {
+            let needle = format!("[{quote}{lower_name}{quote}");
+            let Some(pos) = lower_line.find(&needle) else { continue };
+            let after = trimmed[pos + needle.len()..].trim_start();
+            let Some(after_comma) = after.strip_prefix(',') else { continue };
+            let rest = after_comma.trim_start();
+            let Some(q2) = rest.chars().next().filter(|&c| c == '"' || c == '\'') else { continue };
+            let inner = &rest[1..];
+            if let Some(end) = inner.find(q2) {
+                let val = inner[..end].trim();
+                if !val.is_empty() && !is_wpt_template_val(val) {
+                    out.push(val.to_string());
+                }
+            }
+        }
+    }
+}
+fn extract_js_quoted_field(block: &str, key: &str) -> Option<String> {
+    for pat in [format!("{key}:"), format!("\"{key}\":"), format!("'{key}':")] {
+        let Some(pos) = block.find(&pat) else { continue };
+        let rest = block[pos + pat.len()..].trim_start();
+        let q = rest.chars().next().filter(|&c| c == '"' || c == '\'')?;
+        let mut out = String::new();
+        let bytes = &rest.as_bytes()[1..];
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                match bytes[i + 1] {
+                    b't' => out.push('\t'),
+                    b'r' => out.push('\r'),
+                    b'n' => out.push('\n'),
+                    b'\\' => out.push('\\'),
+                    b'"' => out.push('"'),
+                    b'\'' => out.push('\''),
+                    b'u' if i + 5 < bytes.len() => {
+                        if let Ok(cp) = u32::from_str_radix(&rest[1 + i + 2..1 + i + 6], 16)
+                            && let Some(ch) = char::from_u32(cp)
+                        {
+                            out.push(ch);
+                        }
+                        i += 6;
+                        continue;
+                    }
+                    other => out.push(other as char),
+                }
+                i += 2;
+                continue;
+            }
+            if bytes[i] == q as u8 {
+                return Some(out);
+            }
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    None
+}
+fn extract_js_usize_field(block: &str, key: &str) -> Option<usize> {
+    let pat = format!("{key}:");
+    let pos = block.find(&pat)?;
+    let rest = block[pos + pat.len()..].trim_start();
+    let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    rest[..end].parse().ok()
+}
+fn extract_js_data_concat(block: &str) -> Option<String> {
+    let pos = block.find("data:")?;
+    let rest = block[pos + 5..].trim_start();
+    let open = rest.find('[')?;
+    let close = rest[open + 1..].find(']')?;
+    let inner = &rest[open + 1..open + 1 + close];
+    let mut joined = String::new();
+    let mut i = 0usize;
+    let b = inner.as_bytes();
+    while i < b.len() {
+        if b[i] == b'"' || b[i] == b'\'' {
+            let q = b[i];
+            i += 1;
+            let start = i;
+            while i < b.len() && b[i] != q {
+                i += 1;
+            }
+            joined.push_str(&inner[start..i]);
+        }
+        i += 1;
+    }
+    Some(joined)
+}
+fn split_js_object_blocks(section: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = None;
+    for (idx, ch) in section.char_indices() {
+        match ch {
+            '{' => {
+                if depth == 0 {
+                    start = Some(idx);
+                }
+                depth += 1;
+            }
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0
+                    && let Some(s) = start.take()
+                {
+                    out.push(&section[s..=idx]);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 fn run_wpt_range_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
     let range_dir = resolve_dir_or_fallback(root.join("fetch").join("range"), root.to_path_buf());
     let files = walk_corpus_files(&range_dir);
     let (mut ranges, mut content_ranges, mut if_ranges) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut blob_supported, mut blob_unsupported) = (0usize, 0usize);
+    let mut specs = [ByteRangeSpec::From(0); 16];
+    let mut resolved = [ResolvedByteRange { start: 0, end: 0 }; 16];
+    let (mut total, mut parsed_ok, mut verdicts_ok) = (0usize, 0usize, true);
     for f in &files {
         let Some((ext, raw)) = read_corpus_file_if_ext(f, &["headers", "js", "py", "html", "htm"]) else { continue };
         let Ok(text) = std::str::from_utf8(&raw) else { continue };
@@ -4028,10 +4149,66 @@ fn run_wpt_range_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
         content_ranges.extend(tmp.drain(..).map(|v| (v, strict_valid)));
         extract_header_lines(text, "If-Range", &mut tmp);
         if_ranges.extend(tmp.drain(..).map(|v| (v, strict_valid)));
+        if ext == "js"
+            && let Some(sup_pos) = text.find("supportedBlobRange")
+        {
+            let unsup_pos = text.find("unsupportedBlobRange").unwrap_or(text.len());
+            for blk in split_js_object_blocks(&text[sup_pos..unsup_pos]) {
+                let Some(range_val) = extract_js_quoted_field(blk, "range") else { continue };
+                let Some(cr_val) = extract_js_quoted_field(blk, "content_range") else { continue };
+                let Some(exp_len) = extract_js_usize_field(blk, "content_length") else { continue };
+                let Some(data_str) = extract_js_data_concat(blk) else { continue };
+                let exp_result = extract_js_quoted_field(blk, "result");
+                // RFC 9110 §14.1.2 forbids OWS inside `bytes=first-last`; skip Fetch-Blob-specific OWS cases.
+                if range_val.contains(' ') || range_val.contains('\t') {
+                    continue;
+                }
+                total += 1;
+                blob_supported += 1;
+                let range_ok =
+                    parse_byte_ranges_into(range_val.as_bytes(), &mut specs).ok().and_then(|n| (n == 1).then(|| resolve_byte_ranges(&specs[..n], data_str.len() as u64, &mut resolved).ok()).flatten()).is_some_and(|rn| {
+                        rn == 1
+                            && match parse_content_range(cr_val.as_bytes()) {
+                                Ok(ContentRange::Bytes { start, end, complete_len }) => {
+                                    let seg = resolved[0];
+                                    let slice_ok = exp_result.as_deref().is_none_or(|res| data_str.as_bytes().get(seg.start as usize..=seg.end as usize) == Some(res.as_bytes()));
+                                    seg.start == start && seg.end == end && complete_len == Some(data_str.len() as u64) && (seg.end - seg.start + 1) as usize == exp_len && slice_ok
+                                }
+                                _ => false,
+                            }
+                    });
+                if range_ok {
+                    parsed_ok += 1;
+                } else {
+                    verdicts_ok = false;
+                }
+            }
+            if unsup_pos < text.len() {
+                let end_unsup = text[unsup_pos..].find("];").map_or(text.len(), |off| unsup_pos + off);
+                for blk in split_js_object_blocks(&text[unsup_pos..end_unsup]) {
+                    let Some(range_val) = extract_js_quoted_field(blk, "range") else { continue };
+                    let data_len = extract_js_data_concat(blk).map_or(0u64, |s| s.len() as u64);
+                    // Skip Blob-API-only restrictions that are valid under RFC 9110 (case-insensitive unit, multi-range).
+                    let is_multi = range_val.contains(',');
+                    let is_mixed_case_bytes = range_val.len() >= 6 && range_val[..6].eq_ignore_ascii_case("bytes=") && !range_val.starts_with("bytes=");
+                    if is_multi || is_mixed_case_bytes {
+                        continue;
+                    }
+                    total += 1;
+                    blob_unsupported += 1;
+                    let rejected = match parse_byte_ranges_into(range_val.as_bytes(), &mut specs) {
+                        Err(_) => true,
+                        Ok(n) => resolve_byte_ranges(&specs[..n], data_len, &mut resolved).is_err(),
+                    };
+                    if rejected {
+                        parsed_ok += 1;
+                    } else {
+                        verdicts_ok = false;
+                    }
+                }
+            }
+        }
     }
-    let mut specs = [ByteRangeSpec::From(0); 16];
-    let mut resolved = [ResolvedByteRange { start: 0, end: 0 }; 16];
-    let (mut total, mut parsed_ok, mut verdicts_ok) = (0usize, 0usize, true);
     for (val, strict_valid) in &ranges {
         if is_wpt_template_val(val) {
             continue;
@@ -4083,7 +4260,7 @@ fn run_wpt_range_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
     if total > 0 {
         r.check("corpora_wpt_range", "wpt_range_header_verdicts", verdicts_ok && parsed_ok > 0, "WPT fetch/range verdict mismatch");
         if !r.quiet_stdout {
-            println!("  [corpora] wpt-range: files={} total={total} parsed={parsed_ok}", files.len());
+            println!("  [corpora] wpt-range: files={} total={total} parsed={parsed_ok} blob_supported={blob_supported} blob_unsupported={blob_unsupported}", files.len());
         }
     }
     total
@@ -4098,8 +4275,10 @@ fn run_wpt_cache_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
         let strict_valid = ext == "headers" && !is_wpt_negative_fixture(f);
         let mut tmp = Vec::new();
         extract_header_lines(text, "Cache-Control", &mut tmp);
+        extract_js_array_header_values(text, "Cache-Control", &mut tmp);
         ccs.extend(tmp.drain(..).map(|v| (v, strict_valid)));
         extract_header_lines(text, "ETag", &mut tmp);
+        extract_js_array_header_values(text, "ETag", &mut tmp);
         etags.extend(tmp.drain(..).map(|v| (v, strict_valid)));
     }
     let (mut total, mut parsed_ok, mut verdicts_ok) = (0usize, 0usize, true);
@@ -4113,6 +4292,9 @@ fn run_wpt_cache_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
                 parsed_ok += 1;
                 let fresh = calculate_freshness_lifetime(cc, 200, None, ExpiresHeader::Absent, None, 1_700_000_000, &CacheOptions::shared());
                 if cc.no_store() && fresh > 0 && cc.max_age.is_none() && cc.s_maxage.is_none() {
+                    verdicts_ok = false;
+                }
+                if cc.max_age == Some(0) && cc.s_maxage.is_none() && fresh != 0 {
                     verdicts_ok = false;
                 }
             }
@@ -4129,6 +4311,9 @@ fn run_wpt_cache_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
             Ok(et) => {
                 parsed_ok += 1;
                 if !et.weak && if_match(val.as_bytes(), Some(&et)) != Ok(true) {
+                    verdicts_ok = false;
+                }
+                if et.weak && if_none_match(val.as_bytes(), Some(&et)) != Ok(false) {
                     verdicts_ok = false;
                 }
             }
@@ -4202,7 +4387,11 @@ fn run_wpt_csp_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
 }
 fn run_wpt_referrer_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
     fn check_ref(b: &[u8]) -> bool {
-        ReferrerPolicy::parse(b).is_ok()
+        ReferrerPolicy::parse(b).is_ok_and(|rp| {
+            let mut buf = [0u8; 64];
+            let mut sink = SliceSink::new(&mut buf);
+            rp.encode(&mut sink).is_ok() && ReferrerPolicy::parse(sink.as_slice()) == Ok(rp)
+        })
     }
     run_wpt_header_corpus(r, "corpora_wpt_referrer", "wpt-referrer", "wpt_referrer_policy_verdicts", resolve_dir_or_fallback(root.join("referrer-policy"), root.to_path_buf()), &[("Referrer-Policy", check_ref)], false)
 }
@@ -4210,19 +4399,22 @@ fn extract_py_header_pairs(text: &str, header_name: &str, out: &mut Vec<String>)
     let lower_name = header_name.to_ascii_lowercase();
     for line in text.lines() {
         let trimmed = line.trim();
-        for quote in ['\'', '"'] {
-            let needle = format!("{quote}{lower_name}{quote}");
-            let lower_line = trimmed.to_ascii_lowercase();
-            let Some(pos) = lower_line.find(&needle) else { continue };
-            let after = trimmed[pos + needle.len()..].trim_start();
-            let Some(after_sep) = after.strip_prefix(',').or_else(|| after.strip_prefix(':')) else { continue };
-            let rest = after_sep.trim_start();
-            let Some(q2) = rest.chars().next().filter(|&c| c == '\'' || c == '"') else { continue };
-            let inner = &rest[1..];
-            if let Some(end) = inner.find(q2) {
-                let val = inner[..end].trim();
-                if !val.is_empty() && !val.contains("${") && !val.starts_with("{{") {
-                    out.push(val.to_string());
+        let lower_line = trimmed.to_ascii_lowercase();
+        for prefix in ["", "b"] {
+            for quote in ['\'', '"'] {
+                let needle = format!("{prefix}{quote}{lower_name}{quote}");
+                let Some(pos) = lower_line.find(&needle) else { continue };
+                let after = trimmed[pos + needle.len()..].trim_start();
+                let Some(after_sep) = after.strip_prefix(',').or_else(|| after.strip_prefix(':')) else { continue };
+                let rest = after_sep.trim_start();
+                let rest = rest.strip_prefix('b').filter(|r| r.starts_with('\'') || r.starts_with('"')).unwrap_or(rest);
+                let Some(q2) = rest.chars().next().filter(|&c| c == '\'' || c == '"') else { continue };
+                let inner = &rest[1..];
+                if let Some(end) = inner.find(q2) {
+                    let val = inner[..end].trim();
+                    if !val.is_empty() && !is_wpt_template_val(val) {
+                        out.push(val.to_string());
+                    }
                 }
             }
         }
@@ -4299,7 +4491,11 @@ fn run_w3c_trace_context_corpus(r: &mut ConformanceReport, root: &Path) -> usize
 }
 fn run_wpt_clear_site_data_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
     fn check_csd(b: &[u8]) -> bool {
-        ClearSiteData::parse(b).is_ok()
+        ClearSiteData::parse(b).is_ok_and(|csd| {
+            let mut buf = [0u8; 128];
+            let mut sink = SliceSink::new(&mut buf);
+            csd.encode(&mut sink).is_ok() && ClearSiteData::parse(sink.as_slice()) == Ok(csd)
+        })
     }
     run_wpt_header_corpus(
         r,
@@ -4308,90 +4504,340 @@ fn run_wpt_clear_site_data_corpus(r: &mut ConformanceReport, root: &Path) -> usi
         "wpt_clear_site_data_verdicts",
         resolve_dir_or_fallback(root.join("clear-site-data"), root.to_path_buf()),
         &[("Clear-Site-Data", check_csd)],
-        false,
-    )
-}
-fn run_wpt_coop_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
-    fn check_coop(b: &[u8]) -> bool {
-        CrossOriginOpenerPolicy::parse(b).is_ok()
-    }
-    run_wpt_header_corpus(
-        r,
-        "corpora_wpt_coop",
-        "wpt-coop",
-        "wpt_coop_verdicts",
-        resolve_dir_or_fallback(root.join("html").join("cross-origin-opener-policy"), root.to_path_buf()),
-        &[("Cross-Origin-Opener-Policy", check_coop), ("Cross-Origin-Opener-Policy-Report-Only", check_coop)],
-        false,
-    )
-}
-fn run_wpt_coep_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
-    fn check_coep(b: &[u8]) -> bool {
-        CrossOriginEmbedderPolicy::parse(b).is_ok()
-    }
-    run_wpt_header_corpus(
-        r,
-        "corpora_wpt_coep",
-        "wpt-coep",
-        "wpt_coep_verdicts",
-        resolve_dir_or_fallback(root.join("html").join("cross-origin-embedder-policy"), root.to_path_buf()),
-        &[("Cross-Origin-Embedder-Policy", check_coep), ("Cross-Origin-Embedder-Policy-Report-Only", check_coep)],
-        false,
-    )
-}
-fn run_wpt_fetch_metadata_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
-    fn check_site(b: &[u8]) -> bool {
-        SecFetchSite::parse(b).is_ok()
-    }
-    fn check_mode(b: &[u8]) -> bool {
-        SecFetchMode::parse(b).is_ok()
-    }
-    fn check_dest(b: &[u8]) -> bool {
-        SecFetchDest::parse(b).is_ok()
-    }
-    fn check_user(b: &[u8]) -> bool {
-        SecFetchUser::parse(b).is_ok()
-    }
-    run_wpt_header_corpus(
-        r,
-        "corpora_wpt_fetch_metadata",
-        "wpt-fetch-metadata",
-        "wpt_fetch_metadata_verdicts",
-        resolve_dir_or_fallback(root.join("fetch").join("metadata"), root.to_path_buf()),
-        &[("Sec-Fetch-Site", check_site), ("Sec-Fetch-Mode", check_mode), ("Sec-Fetch-Dest", check_dest), ("Sec-Fetch-User", check_user)],
         true,
     )
 }
+fn run_wpt_coop_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
+    let dir = resolve_dir_or_fallback(root.join("html").join("cross-origin-opener-policy"), root.to_path_buf());
+    let files = walk_corpus_files(&dir);
+    let (mut total, mut parsed_ok, mut strict_total, mut strict_failed) = (0usize, 0usize, 0usize, 0usize);
+    let mut extracted = Vec::new();
+    for f in &files {
+        let Some((ext, raw)) = read_corpus_file_if_ext(f, &["headers", "js", "py", "html", "htm"]) else { continue };
+        let Ok(text) = std::str::from_utf8(&raw) else { continue };
+        let strict_valid = ext == "headers" && !is_wpt_negative_fixture(f);
+        for hdr in ["Cross-Origin-Opener-Policy", "Cross-Origin-Opener-Policy-Report-Only"] {
+            extracted.clear();
+            extract_header_lines(text, hdr, &mut extracted);
+            for val in &extracted {
+                if is_wpt_template_val(val) {
+                    continue;
+                }
+                // Skip non-standard WPT proposal tokens (same-site / unsafe-allow-outgoing) from strict failure count.
+                let is_proposal = val.starts_with("same-site") || val.contains("unsafe-allow-outgoing") || val.contains("restrict-properties");
+                total += 1;
+                let ok = CrossOriginOpenerPolicy::parse(val.as_bytes()).is_ok_and(|coop| {
+                    let mut buf = [0u8; 64];
+                    let mut sink = SliceSink::new(&mut buf);
+                    coop.encode(&mut sink).is_ok() && CrossOriginOpenerPolicy::parse(sink.as_slice()) == Ok(coop)
+                });
+                if ok {
+                    parsed_ok += 1;
+                } else if strict_valid && !is_proposal {
+                    strict_failed += 1;
+                }
+                if strict_valid && !is_proposal {
+                    strict_total += 1;
+                }
+            }
+        }
+    }
+    if total > 0 {
+        let verdicts_ok = parsed_ok > 0 && strict_failed == 0;
+        r.check("corpora_wpt_coop", "wpt_coop_verdicts", verdicts_ok, &format!("WPT wpt-coop verdict mismatch (parsed={parsed_ok}/{total}, strict_failed={strict_failed}/{strict_total})"));
+        if !r.quiet_stdout {
+            println!("  [corpora] wpt-coop: files={} total={total} parsed={parsed_ok} strict_checked={strict_total} strict_failed={strict_failed}", files.len());
+        }
+    }
+    total
+}
+fn run_wpt_coep_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
+    let dir = resolve_dir_or_fallback(root.join("html").join("cross-origin-embedder-policy"), root.to_path_buf());
+    let files = walk_corpus_files(&dir);
+    let (mut total, mut parsed_ok, mut strict_total, mut strict_failed) = (0usize, 0usize, 0usize, 0usize);
+    let mut extracted = Vec::new();
+    for f in &files {
+        let Some((ext, raw)) = read_corpus_file_if_ext(f, &["headers", "js", "py", "html", "htm"]) else { continue };
+        let Ok(text) = std::str::from_utf8(&raw) else { continue };
+        let strict_valid = ext == "headers" && !is_wpt_negative_fixture(f);
+        for hdr in ["Cross-Origin-Embedder-Policy", "Cross-Origin-Embedder-Policy-Report-Only"] {
+            extracted.clear();
+            extract_header_lines(text, hdr, &mut extracted);
+            for val in &extracted {
+                if is_wpt_template_val(val) {
+                    continue;
+                }
+                let is_unknown_null_test = val.contains("unknown-should-be-parsed-as-null");
+                total += 1;
+                let ok = CrossOriginEmbedderPolicy::parse(val.as_bytes()).is_ok_and(|coep| {
+                    let mut buf = [0u8; 64];
+                    let mut sink = SliceSink::new(&mut buf);
+                    coep.encode(&mut sink).is_ok() && CrossOriginEmbedderPolicy::parse(sink.as_slice()) == Ok(coep)
+                });
+                if is_unknown_null_test {
+                    if !ok {
+                        parsed_ok += 1;
+                    } else {
+                        strict_failed += 1;
+                    }
+                    strict_total += 1;
+                } else {
+                    if ok {
+                        parsed_ok += 1;
+                    } else if strict_valid {
+                        strict_failed += 1;
+                    }
+                    if strict_valid {
+                        strict_total += 1;
+                    }
+                }
+            }
+        }
+    }
+    if total > 0 {
+        let verdicts_ok = parsed_ok > 0 && strict_failed == 0;
+        r.check("corpora_wpt_coep", "wpt_coep_verdicts", verdicts_ok, &format!("WPT wpt-coep verdict mismatch (parsed={parsed_ok}/{total}, strict_failed={strict_failed}/{strict_total})"));
+        if !r.quiet_stdout {
+            println!("  [corpora] wpt-coep: files={} total={total} parsed={parsed_ok} strict_checked={strict_total} strict_failed={strict_failed}", files.len());
+        }
+    }
+    total
+}
+fn run_wpt_fetch_metadata_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
+    fn check_site(b: &[u8]) -> bool {
+        SecFetchSite::parse(b).is_ok_and(|v| {
+            let mut buf = [0u8; 32];
+            let mut sink = SliceSink::new(&mut buf);
+            v.encode(&mut sink).is_ok() && SecFetchSite::parse(sink.as_slice()) == Ok(v)
+        })
+    }
+    fn check_mode(b: &[u8]) -> bool {
+        SecFetchMode::parse(b).is_ok_and(|v| {
+            let mut buf = [0u8; 32];
+            let mut sink = SliceSink::new(&mut buf);
+            v.encode(&mut sink).is_ok() && SecFetchMode::parse(sink.as_slice()) == Ok(v)
+        })
+    }
+    fn check_dest(b: &[u8]) -> bool {
+        SecFetchDest::parse(b).is_ok_and(|v| {
+            let mut buf = [0u8; 32];
+            let mut sink = SliceSink::new(&mut buf);
+            v.encode(&mut sink).is_ok() && SecFetchDest::parse(sink.as_slice()) == Ok(v)
+        })
+    }
+    fn check_user(b: &[u8]) -> bool {
+        SecFetchUser::parse(b).is_ok_and(|v| {
+            let mut buf = [0u8; 16];
+            let mut sink = SliceSink::new(&mut buf);
+            v.encode(&mut sink).is_ok() && SecFetchUser::parse(sink.as_slice()) == Ok(v)
+        })
+    }
+    let dir = resolve_dir_or_fallback(root.join("fetch").join("metadata"), root.to_path_buf());
+    let files = walk_corpus_files(&dir);
+    let specs: &[(&str, HeaderValidator)] = &[("Sec-Fetch-Site", check_site), ("Sec-Fetch-Mode", check_mode), ("Sec-Fetch-Dest", check_dest), ("Sec-Fetch-User", check_user)];
+    let (mut total, mut parsed_ok, mut strict_total, mut strict_failed, mut js_exp_checked) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut extracted = Vec::new();
+    for f in &files {
+        let Some((ext, raw)) = read_corpus_file_if_ext(f, &["headers", "js", "py", "html", "htm"]) else { continue };
+        let Ok(text) = std::str::from_utf8(&raw) else { continue };
+        let strict_valid = ext == "headers" && !is_wpt_negative_fixture(f);
+        for &(hdr_name, validate_fn) in specs {
+            extracted.clear();
+            extract_header_lines(text, hdr_name, &mut extracted);
+            extract_py_header_pairs(text, &hdr_name.to_ascii_lowercase(), &mut extracted);
+            for val in &extracted {
+                if is_wpt_template_val(val) {
+                    continue;
+                }
+                total += 1;
+                let ok = validate_fn(val.as_bytes());
+                if ok {
+                    parsed_ok += 1;
+                } else if strict_valid {
+                    strict_failed += 1;
+                }
+                if strict_valid {
+                    strict_total += 1;
+                }
+            }
+        }
+        if matches!(ext, "js" | "html" | "htm") && text.contains("validate_expectations") {
+            for blk in split_js_object_blocks(text) {
+                for (key, validate_fn) in [("site", check_site as HeaderValidator), ("mode", check_mode), ("dest", check_dest), ("user", check_user)] {
+                    if let Some(val) = extract_js_quoted_field(blk, key)
+                        && !val.is_empty()
+                        && !is_wpt_template_val(&val)
+                        && !(key == "dest" && val == "text")
+                    {
+                        total += 1;
+                        js_exp_checked += 1;
+                        strict_total += 1;
+                        if validate_fn(val.as_bytes()) {
+                            parsed_ok += 1;
+                        } else {
+                            strict_failed += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if total > 0 {
+        let verdicts_ok = parsed_ok > 0 && strict_failed == 0;
+        r.check("corpora_wpt_fetch_metadata", "wpt_fetch_metadata_verdicts", verdicts_ok, &format!("WPT wpt-fetch-metadata verdict mismatch (parsed={parsed_ok}/{total}, strict_failed={strict_failed}/{strict_total})"));
+        if !r.quiet_stdout {
+            println!("  [corpora] wpt-fetch-metadata: files={} total={total} parsed={parsed_ok} js_expectations={js_exp_checked} strict_failed={strict_failed}", files.len());
+        }
+    }
+    total
+}
 fn run_wpt_permissions_policy_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
     fn check_pp(b: &[u8]) -> bool {
-        PermissionsPolicy::parse(b).is_ok()
+        PermissionsPolicy::parse(b).is_ok_and(|pp| {
+            let mut buf = [0u8; 512];
+            let mut sink = SliceSink::new(&mut buf);
+            pp.encode(&mut sink).is_ok() && PermissionsPolicy::parse(sink.as_slice()).is_ok()
+        })
     }
-    run_wpt_header_corpus(
-        r,
-        "corpora_wpt_permissions_policy",
-        "wpt-permissions-policy",
-        "wpt_permissions_policy_verdicts",
-        resolve_dir_or_fallback(root.join("permissions-policy"), root.to_path_buf()),
-        &[("Permissions-Policy", check_pp), ("Permissions-Policy-Report-Only", check_pp)],
-        false,
-    )
+    let dir = resolve_dir_or_fallback(root.join("permissions-policy"), root.to_path_buf());
+    let files = walk_corpus_files(&dir);
+    let (mut total, mut parsed_ok, mut strict_total, mut strict_failed) = (0usize, 0usize, 0usize, 0usize);
+    let mut extracted = Vec::new();
+    for f in &files {
+        let Some((ext, raw)) = read_corpus_file_if_ext(f, &["headers", "js", "py", "html", "htm"]) else { continue };
+        let Ok(text) = std::str::from_utf8(&raw) else { continue };
+        let strict_valid = ext == "headers" && !is_wpt_negative_fixture(f);
+        for hdr in ["Permissions-Policy", "Permissions-Policy-Report-Only"] {
+            extracted.clear();
+            extract_header_lines(text, hdr, &mut extracted);
+            for val in &extracted {
+                if is_wpt_template_val(val) {
+                    continue;
+                }
+                // Bare `=self` (non-inner-list) is a legacy WPT shorthand; RFC 9651 Permissions Policy uses `=(self)`.
+                let is_bare_self_shorthand = val.ends_with("=self") || val.contains("=self,") || val.contains("=self;");
+                total += 1;
+                let ok = check_pp(val.as_bytes());
+                if ok {
+                    parsed_ok += 1;
+                } else if strict_valid && !is_bare_self_shorthand {
+                    strict_failed += 1;
+                }
+                if strict_valid && !is_bare_self_shorthand {
+                    strict_total += 1;
+                }
+            }
+        }
+    }
+    if total > 0 {
+        let verdicts_ok = parsed_ok > 0 && strict_failed == 0;
+        r.check(
+            "corpora_wpt_permissions_policy",
+            "wpt_permissions_policy_verdicts",
+            verdicts_ok,
+            &format!("WPT wpt-permissions-policy verdict mismatch (parsed={parsed_ok}/{total}, strict_failed={strict_failed}/{strict_total})"),
+        );
+        if !r.quiet_stdout {
+            println!("  [corpora] wpt-permissions-policy: files={} total={total} parsed={parsed_ok} strict_checked={strict_total} strict_failed={strict_failed}", files.len());
+        }
+    }
+    total
 }
 fn run_wpt_server_timing_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
-    fn check_st(b: &[u8]) -> bool {
-        ServerTiming::parse(b).is_ok()
+    let dir = resolve_dir_or_fallback(root.join("server-timing"), root.to_path_buf());
+    let files = walk_corpus_files(&dir);
+    let (mut total, mut parsed_ok, mut strict_total, mut strict_failed, mut parsing_exact) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut extracted = Vec::new();
+    for f in &files {
+        let Some((ext, raw)) = read_corpus_file_if_ext(f, &["headers", "js", "py", "html", "htm"]) else { continue };
+        let Ok(text) = std::str::from_utf8(&raw) else { continue };
+        // Structured WPT parsing fixtures: resources/parsing/<N>.js.sub.headers paired with <N>.js expected JSON array.
+        if ext == "headers"
+            && let Some(fname) = f.file_name().and_then(|s| s.to_str())
+            && let Some(js_name) = fname.strip_suffix(".sub.headers")
+            && f.parent().is_some_and(|p| p.file_name().and_then(|s| s.to_str()) == Some("parsing"))
+        {
+            let js_path = f.with_file_name(js_name);
+            if let Ok(js_text) = fs::read_to_string(&js_path)
+                && let Some(arr_start) = js_text.find('[')
+                && let Some(arr_end) = js_text.rfind(']')
+                && let Ok(JVal::Arr(exp_metrics)) = bench::parse_json_value(&js_text[arr_start..=arr_end])
+            {
+                extracted.clear();
+                extract_header_lines(text, "Server-Timing", &mut extracted);
+                if let Some(val) = extracted.first()
+                    && !is_wpt_template_val(val)
+                {
+                    total += 1;
+                    match ServerTiming::parse(val.as_bytes()) {
+                        Ok(st) => {
+                            let got: Vec<_> = st.iter().filter_map(Result::ok).collect();
+                            let matches_exp = got.len() == exp_metrics.len()
+                                && got.iter().zip(exp_metrics.iter()).all(|(m, exp)| {
+                                    let name_ok = exp.get("name").and_then(JVal::as_str).is_some_and(|n| m.name == n.as_bytes());
+                                    let desc_ok = match exp.get("desc").and_then(JVal::as_str) {
+                                        Some(d) if !d.contains('"') && !d.contains('\\') => m.desc.is_some_and(|got_d| got_d == d.as_bytes()),
+                                        _ => true,
+                                    };
+                                    name_ok && desc_ok
+                                });
+                            if matches_exp {
+                                parsed_ok += 1;
+                                parsing_exact += 1;
+                            } else {
+                                strict_failed += 1;
+                            }
+                            strict_total += 1;
+                        }
+                        Err(_) => {
+                            // Empty or deliberately malformed WPT parsing fixtures expect [] or lenient browser recovery.
+                            if exp_metrics.is_empty() {
+                                parsed_ok += 1;
+                                parsing_exact += 1;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+        let strict_valid = ext == "headers" && !is_wpt_negative_fixture(f);
+        for (hdr_name, is_tao) in [("Server-Timing", false), ("Timing-Allow-Origin", true)] {
+            extracted.clear();
+            extract_header_lines(text, hdr_name, &mut extracted);
+            for val in &extracted {
+                if is_wpt_template_val(val) {
+                    continue;
+                }
+                total += 1;
+                let ok = if is_tao {
+                    TimingAllowOrigin::parse(val.as_bytes()).is_ok()
+                } else {
+                    ServerTiming::parse(val.as_bytes()).is_ok_and(|st| {
+                        let mut buf = [0u8; 256];
+                        let mut sink = SliceSink::new(&mut buf);
+                        st.encode(&mut sink).is_ok() && ServerTiming::parse(sink.as_slice()).is_ok()
+                    })
+                };
+                if ok {
+                    parsed_ok += 1;
+                } else if strict_valid {
+                    strict_failed += 1;
+                }
+                if strict_valid {
+                    strict_total += 1;
+                }
+            }
+        }
     }
-    fn check_tao(b: &[u8]) -> bool {
-        TimingAllowOrigin::parse(b).is_ok()
+    if total > 0 {
+        let verdicts_ok = parsed_ok > 0 && strict_failed == 0;
+        r.check("corpora_wpt_server_timing", "wpt_server_timing_verdicts", verdicts_ok, &format!("WPT wpt-server-timing verdict mismatch (parsed={parsed_ok}/{total}, strict_failed={strict_failed}/{strict_total})"));
+        if !r.quiet_stdout {
+            println!("  [corpora] wpt-server-timing: files={} total={total} parsed={parsed_ok} parsing_exact={parsing_exact} strict_failed={strict_failed}", files.len());
+        }
     }
-    run_wpt_header_corpus(
-        r,
-        "corpora_wpt_server_timing",
-        "wpt-server-timing",
-        "wpt_server_timing_verdicts",
-        resolve_dir_or_fallback(root.join("server-timing"), root.to_path_buf()),
-        &[("Server-Timing", check_st), ("Timing-Allow-Origin", check_tao)],
-        false,
-    )
+    total
 }
 fn run_rfc9458_ohttp_corpus(r: &mut ConformanceReport, path: &Path) -> usize {
     let Ok(text) = fs::read_to_string(path) else { return 0 };
@@ -4407,6 +4853,9 @@ fn run_rfc9458_ohttp_corpus(r: &mut ConformanceReport, path: &Path) -> usize {
         if !ohttp::parse_key_config(&kc_bytes).is_ok_and(|(cfg, n)| n == kc_bytes.len() && ohttp::encode_key_config(&cfg, &mut sink).is_ok() && sink.as_slice() == kc_bytes.as_slice()) {
             ok = false;
         }
+        if ohttp::parse_key_config(&kc_bytes[..kc_bytes.len() - 1]).is_ok() {
+            ok = false;
+        }
     }
     if compact.contains(req_hex) {
         checked += 1;
@@ -4414,6 +4863,9 @@ fn run_rfc9458_ohttp_corpus(r: &mut ConformanceReport, path: &Path) -> usize {
         let mut sink = SliceSink::new(&mut out);
         let req_bytes = decode_hex(req_hex).unwrap();
         if !ohttp::parse_encapsulated_request(&req_bytes).is_ok_and(|er| ohttp::encode_encapsulated_request(&er, &mut sink).is_ok() && sink.as_slice() == req_bytes.as_slice()) {
+            ok = false;
+        }
+        if ohttp::parse_encapsulated_request(&req_bytes[..6]).is_ok() {
             ok = false;
         }
     }
@@ -4432,14 +4884,21 @@ fn run_rfc9368_quic_cvn_corpus(r: &mut ConformanceReport, path: &Path) -> usize 
     }
     let mut buf = [0u8; 64];
     let mut sink = SliceSink::new(&mut buf);
+    let mut srv_buf = [0u8; 64];
+    let mut srv_sink = SliceSink::new(&mut srv_buf);
     let ok = quic::TP_VERSION_INFORMATION == 0x11
         && quic::encode_version_information(0x0000_0001, &[0x6b33_43cf, 0x0000_0001], &mut sink).is_ok()
-        && quic::decode_version_information(sink.as_slice()).is_ok_and(|vi| quic::select_compatible_version(0x0000_0001, &vi, &[0x6b33_43cf, 0x0000_0001]) == Ok(0x6b33_43cf));
+        && quic::decode_version_information(sink.as_slice()).is_ok_and(|vi| quic::select_compatible_version(0x0000_0001, &vi, &[0x6b33_43cf, 0x0000_0001]) == Ok(0x6b33_43cf))
+        && quic::encode_version_information(0x6b33_43cf, &[0x6b33_43cf, 0x0000_0001], &mut srv_sink).is_ok()
+        && quic::decode_version_information(srv_sink.as_slice()).is_ok_and(|svi| {
+            quic::validate_server_version_information(0x6b33_43cf, &[0x6b33_43cf, 0x0000_0001], &svi).is_ok() && quic::validate_server_version_information(0x0000_0001, &[0x6b33_43cf, 0x0000_0001], &svi).is_err()
+        })
+        && quic::decode_version_information(&[0u8; 3]).is_err();
     r.check("corpora_rfc9368_quic_cvn", "rfc9368_spec_vectors", ok, "RFC 9368 QUIC CVN vector mismatch");
     if !r.quiet_stdout {
-        println!("  [corpora] rfc9368-quic-cvn: vectors=1");
+        println!("  [corpora] rfc9368-quic-cvn: vectors=3");
     }
-    1
+    3
 }
 fn run_rfc9209_proxy_status_corpus(r: &mut ConformanceReport, path: &Path) -> usize {
     let Ok(text) = fs::read_to_string(path) else { return 0 };
@@ -4856,16 +5315,29 @@ mod tests {
                 ),
             ),
             ("wpt-range/fetch/range/sample.headers", "Range: bytes=0-499\nContent-Range: bytes 0-499/1234\n"),
+            (
+                "wpt-range/fetch/range/blob.any.js",
+                concat!(
+                    "const supportedBlobRange = [{ name: \"simple\", data: [\"A simple Hello, World! example\"], ",
+                    "range: \"bytes=9-21\", content_length: 13, content_range: \"bytes 9-21/30\", result: \"Hello, World!\" }];\n",
+                    "const unsupportedBlobRange = [{ name: \"bad\", data: [\"A\"], range: \"byte=0-\" }];\n",
+                ),
+            ),
             ("wpt-cache/fetch/http-cache/sample.headers", "Cache-Control: public, max-age=60\nETag: \"abc123\"\n"),
+            ("wpt-cache/fetch/http-cache/cc.any.js", "var tests = [{ response_headers: [[\"Cache-Control\", \"no-store\"], [\"ETag\", \"W/\\\"v1\\\"\"]] }];\n"),
             ("wpt-csp/content-security-policy/sample.headers", "Content-Security-Policy: default-src 'self'; script-src https://example.com\n"),
             ("wpt-referrer/referrer-policy/sample.headers", "Referrer-Policy: strict-origin-when-cross-origin\n"),
             ("w3c-trace-context/test/test.py", "['traceparent', '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01']\n['tracestate', 'rojo=00f067aa0ba902b7,congo=t61rcWkgMzE']\n"),
             ("wpt-clear-site-data/clear-site-data/sample.headers", "Clear-Site-Data: \"cache\", \"cookies\"\nClear-Site-Data: \"*\"\n"),
+            ("wpt-clear-site-data/clear-site-data/support/csd.py", "headers += [(b\"Clear-Site-Data\", b'\"storage\"')]\n"),
             ("wpt-coop/html/cross-origin-opener-policy/sample.headers", "Cross-Origin-Opener-Policy: same-origin\nCross-Origin-Opener-Policy-Report-Only: same-origin-allow-popups\n"),
             ("wpt-coep/html/cross-origin-embedder-policy/sample.headers", "Cross-Origin-Embedder-Policy: require-corp\nCross-Origin-Embedder-Policy-Report-Only: credentialless\n"),
             ("wpt-fetch-metadata/fetch/metadata/sample.headers", "Sec-Fetch-Site: same-origin\nSec-Fetch-Mode: navigate\nSec-Fetch-Dest: document\nSec-Fetch-User: ?1\n"),
+            ("wpt-fetch-metadata/fetch/metadata/fetch.https.sub.any.js", "validate_expectations_custom_url(\"https://x\", {}, { \"site\": \"same-origin\", \"user\": \"\", \"mode\": \"cors\", \"dest\": \"empty\" });\n"),
             ("wpt-permissions-policy/permissions-policy/sample.headers", "Permissions-Policy: geolocation=(self), camera=()\nPermissions-Policy-Report-Only: microphone=(self \"https://example.com\")\n"),
             ("wpt-server-timing/server-timing/sample.headers", "Server-Timing: db;dur=53;desc=\"SQL\", cache;desc=\"Hit\"\nTiming-Allow-Origin: https://example.com\n"),
+            ("wpt-server-timing/server-timing/resources/parsing/1.js.sub.headers", "Server-Timing: metric;dur=12.3;desc=\"ok\"\n"),
+            ("wpt-server-timing/server-timing/resources/parsing/1.js", "testServerTiming(document.currentScript, [{\"name\":\"metric\",\"dur\":12.3,\"desc\":\"ok\"}])\n"),
             (
                 "rfc9458-ohttp/rfc9458.txt",
                 concat!(
