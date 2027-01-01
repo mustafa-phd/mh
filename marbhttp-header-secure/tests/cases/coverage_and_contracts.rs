@@ -619,7 +619,7 @@ fn untested_nostd_error_variants_and_public_codecs() {
     assert!(ae.accepts_identity());
     assert_eq!(ae.coding_weight(ContentCoding::Br), 1000);
     assert_eq!(ae.wildcard_weight(), 100);
-    let _ = ae.rejected_bits();
+    assert_eq!(ae.rejected_bits(), 0);
     let ce = parse_content_encoding(b"gzip, br").unwrap();
     assert!(ce.contains_coding(ContentCoding::Gzip));
     assert_eq!(enc_with(32, |s| encode_content_encoding(&[ContentCoding::Gzip, ContentCoding::Br], s)), b"gzip, br");

@@ -330,7 +330,7 @@ fn hardening_robustness_and_simd_parity() {
         assert!(p1(raw).is_ok() && r1(raw).is_ok());
     }
     let (base, mut fr, mut fr2, mut fr3, mut fr4) = (b"GET /x HTTP/1.1\r\nHost: a.com\r\n\r\n", FramingState::new(&c), FramingState::new(&c), FramingState::new(&c), FramingState::new(&c));
-    let _ = sp(u32::MAX, u32::MAX).as_range();
+    assert_eq!(sp(u32::MAX, u32::MAX).as_range(), (u32::MAX as usize)..(u32::MAX as usize).saturating_add(u32::MAX as usize));
     fr.header(base, sp(0, 0), sp(0, 1), 1, true);
     fr2.headers_no_underscores(base, &[hdr(0, 0, 0, 1)], 1);
     fr3.header(base, sp(u32::MAX, 4), sp(0, 1), 1, true);
