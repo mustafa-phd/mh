@@ -320,7 +320,7 @@ pub fn h2_sched_uses_inline_slots(active_streams: usize) -> bool
     active_streams <= 4
 }
 
-/// Models `marbhttp-h2/src/sched.rs::SCHED_FREE`, `SCHED_ACTIVE`, and `SCHED_BLOCKED` state transitions:
+/// Models `marbhttp-header-secure/src/arena.rs::SchedState` (`Free = 0`, `Active = 1`, `Blocked = 2`) transitions used by `marbhttp-h2/src/sched.rs::PriorityScheduler`:
 /// `0 = free`, `1 = active`, `2 = blocked`; window update moves `blocked (2) -> active (1)`.
 #[total]
 pub fn h2_sched_on_window_update_state(state: u8) -> u8

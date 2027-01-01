@@ -11,20 +11,20 @@
 
 ## Part 1: Structure, Module Hierarchy & Threat Model
 
-### Directory & File Tree (6 source modules, 2,883 LOC)
+### Directory & File Tree (6 source modules, 2,738 LOC)
 
 ```text
 marbhttp-body-secure/
 ├── Cargo.toml
 ├── src/
-│   ├── lib.rs       (1,307 lines) # SecureBodyConfig, SecureAllowlistConfig, TrailerAllowlist wrapper,
+│   ├── lib.rs       (1,374 lines) # SecureBodyConfig, SecureAllowlistConfig, TrailerAllowlist wrapper,
 │   │                              # SecureDecompressionConfig, SecureTranscodeConfig, SecureContentTranscoder,
 │   │                              # Secure*Decoder/Encoder/Reader/Writer aliases
 │   ├── multipart.rs   (312 lines) # SecureMultipartConfig, SecureMultipartEncodePolicy, random boundary gen
 │   ├── form.rs         (93 lines) # SecureFormConfig, SecureFormDecoder/Encoder/Reader/Writer
-│   ├── sse.rs         (119 lines) # SecureSseConfig, SecureSseEncodePolicy, SecureSseDecoder/Encoder/Reader/Writer
-│   ├── timeout.rs     (618 lines) # BodyClock, StdMonotonicClock, BodyTimeoutGuard (inline u64 fast path), TimeoutBody/Reader
-│   └── digest.rs      (434 lines) # constant_time_eq, DigestVerifier, VerifyDigestBody, VerifyDigestReader
+│   ├── sse.rs         (125 lines) # SecureSseConfig, SecureSseEncodePolicy, SecureSseDecoder/Encoder/Reader/Writer
+│   ├── timeout.rs     (485 lines) # BodyClock, StdMonotonicClock, BodyTimeoutGuard (inline u64 fast path), TimeoutBody/Reader
+│   └── digest.rs      (349 lines) # constant_time_eq, DigestVerifier, VerifyDigestBody, VerifyDigestReader
 └── tests/
     ├── integration.rs             # Consolidated integration test binary (PR #818)
     ├── cases/ (10 case modules)   # api_coverage, body_trait, chunked, competitor_parity, decompression_policy,
@@ -62,7 +62,7 @@ marbhttp-header-secure (TrailerAllowlist, forbidden trailer rules, ByteSink, Spa
 
 ## Part 2: Module-by-Module Deep Reference
 
-### 1. `src/lib.rs` (1,307 lines) — Secure Body Framing, Trailers, Decompression & Transcoding Guards
+### 1. `src/lib.rs` (1,374 lines) — Secure Body Framing, Trailers, Decompression & Transcoding Guards
 - **Framing & Decoder Aliases** (`lib.rs:140–165`):
   - `SecureFraming`, `SecureTrailerIter<'a>`
   - `SecureChunkedDecoder`, `SecureInPlaceChunkedDecoder`, `SecureClDecoder`, `SecureCloseDelimitedDecoder`, `SecureBodyDecoder`
@@ -98,28 +98,30 @@ marbhttp-header-secure (TrailerAllowlist, forbidden trailer rules, ByteSink, Spa
 - **`SecureFormConfig`**: Fail-closed field count, key/value byte length, and total body limits (`new`, `with_limits`) preventing hash/allocation DoS on `application/x-www-form-urlencoded` payloads.
 - **Types**: `SecureFormDecoder`, `SecureFormEncoder` (`into_inner`, `into_writer`), `SecureFormReader<R, const BUF: usize = 4096>`, `SecureFormWriter<W>`.
 
-### 4. `src/sse.rs` (119 lines) — Hardened Server-Sent Events
+### 4. `src/sse.rs` (125 lines) — Hardened Server-Sent Events
 - **`SecureSseConfig`**: Bounds line length, event byte size, field count, and total stream bytes (`new`, `with_limits`).
 - **`SecureSseEncodePolicy`** & **`SecureSseEncoder`**: Rejects embedded CR/LF/NUL injection in outbound SSE `event:` / `id:` fields so untrusted values cannot forge synthetic SSE events.
 - **Types**: `SecureSseDecoder`, `SecureSseEventDecoder`, `SecureSseReader`, `SecureBodySse`, `SecureSseBody`, `SecureSseWriter`.
 
-### 5. `src/timeout.rs` (618 lines) — Slow-Body DoS Protection
+### 5. `src/timeout.rs` (485 lines) — Slow-Body DoS Protection
 - **Clock Abstraction (`no_std` compatible)**:
-  - `BodyClock` (`timeout.rs:32`) trait returning monotonic elapsed timestamps (`Duration`), enabling deterministic unit testing without wall-clock sleeps.
-  - `StdMonotonicClock` (`timeout.rs:47`, `std`): Backed by `std::time::Instant`.
+  - `BodyClock` trait returning monotonic elapsed timestamps (`Duration`), enabling deterministic unit testing without wall-clock sleeps.
+  - `StdMonotonicClock` (`std`): Backed by `std::time::Instant`.
 - **State Machine**:
-  - `BodyTimeoutGuard` (`timeout.rs:142`, `UNINIT_SUBSEC` sentinel): Tracks total elapsed time, per-read idle duration, and rolling minimum throughput with an inline `u64` throughput fast path (`check`, `record_progress`, `bytes_received`, `latched_error`, `reset`). Latches timeout errors permanently once triggered so callers cannot bypass a tripped guard by retrying.
+  - `BodyTimeoutGuard` (`UNINIT_SUBSEC` sentinel): Tracks total elapsed time, per-read idle duration, and rolling minimum throughput with an inline `u64` throughput fast path (`check`, `record_progress`, `bytes_received`, `latched_error`, `reset`). Latches timeout errors permanently once triggered so callers cannot bypass a tripped guard by retrying.
   - `SecureTimeoutConfig`: Builder & factory (`guard`, `wrap_body`, `wrap_body_std`, `wrap_reader`).
-- **Wrappers**: `TimeoutBody<B, C>` (`timeout.rs:366`, `TimeoutBodyError<E>`) and `TimeoutReader<R, C = StdMonotonicClock>` (`timeout.rs:460`).
+- **Wrappers**: `TimeoutBody<B, C>` (`TimeoutBodyError<E>`) and `TimeoutReader<R, C = StdMonotonicClock>`.
 
-### 6. `src/digest.rs` (434 lines) — Constant-Time RFC 9530 Digest Verification
-- **`constant_time_eq(a: &[u8], b: &[u8]) -> bool`** (`digest.rs:42`): Pure-safe bitwise XOR accumulator preventing timing side-channels when comparing SHA-256 / SHA-512 digests.
-- **`DigestVerifier`** (`digest.rs:82`): Constructed via `from_content_digest`, `from_repr_digest`, or `from_entries`; streams bytes through `update` and validates all expected digests on `verify` (`DigestVerifyError`).
-- **Streaming Wrappers**: `VerifyDigestBody<B>` (`digest.rs:218`, `VerifyDigestBodyError<E>`) and `VerifyDigestReader<R>` (`std`) verify integrity automatically on EOF before returning completion, failing closed on any mismatch or truncated digest header.
+### 6. `src/digest.rs` (349 lines) — Constant-Time RFC 9530 Digest Verification
+- **`constant_time_eq(a: &[u8], b: &[u8]) -> bool`**: Delegates constant-time comparison to `marbhttp_header_secure::sig_crypto::ct_eq` / pure-safe bitwise XOR accumulation preventing timing side-channels when comparing SHA-256 / SHA-384 / SHA-512 digests.
+- **`DigestVerifier`**: Constructed via `from_content_digest`, `from_repr_digest`, or `from_entries`; streams bytes through `update` and validates all expected digests on `verify` (`DigestVerifyError`).
+- **Streaming Wrappers**: `VerifyDigestBody<B>` (`VerifyDigestBodyError<E>`) and `VerifyDigestReader<R>` (`std`) verify integrity automatically on EOF before returning completion, failing closed on any mismatch or truncated digest header.
 
 ---
 
 ## Bloat & Duplication Audit
-- **Lean wrapper design**: At 2,883 LOC across 6 modules, `marbhttp-body-secure` achieves full security coverage without duplicating any framing, compression, multipart, form, SSE, or transcoding state machine from `marbhttp-body`.
-- **Consolidated test harness**: PR `#818` consolidated 10 security integration test suites into `tests/integration.rs` + `tests/cases/*.rs`, eliminating per-binary link duplication.
-- **No dead code or unsafe blocks**: Enforces `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`, and workspace clippy lints across all feature combinations (`--no-default-features`, `alloc`, `std`).
+- **Lean wrapper design (PR `#913`)**: Compacted from `2,883` to `2,738` LOC (`-145` LOC) across 6 modules by simplifying `timeout.rs` (`618`L -> `485`L) and `digest.rs` (`434`L -> `349`L) wrappers over `marbhttp-body::body::PullByteSource` and `marbhttp-header-secure::sig_crypto` without duplicating any framing, compression, multipart, form, SSE, or transcoding state machine from `marbhttp-body`.
+- **Shared test helpers (PR `#916`)**: Common test fixtures and helpers are consolidated under `tests/common/` alongside the single `tests/integration.rs` + `tests/cases/*.rs` (`10` case modules) harness, eliminating per-binary link duplication.
+- **Safety & provenance**: Enforces `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`, `0` pointer-to-integer casts, and workspace clippy lints across all feature combinations (`--no-default-features`, `alloc`, `std`).
+- **Doctest & rustdoc hygiene**: All public modules pass `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p marbhttp-body-secure` and `cargo test --doc -p marbhttp-body-secure`.
+- **Verification parity**: Exercised by `bench/src/bin/sec_diff.rs`, `bench/src/bin/difffuzz.rs`, `bench/tests/rattle_differential.rs` (`body_framing_contracts`, `codec_guards_contracts`, `security_parsers_contracts`), and `bench/verify/run_security_verify.sh`.

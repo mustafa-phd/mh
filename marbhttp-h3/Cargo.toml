@@ -12,7 +12,7 @@ edition = "2024"
 rust-version = "1.89"
 
 [package.metadata.docs.rs]
-features = ["std"]
+features = ["std", "quinn-proto", "quinn-proto-ring", "quinn"]
 
 [features]
 default = ["std"]

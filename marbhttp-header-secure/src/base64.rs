@@ -2,6 +2,18 @@
 //!
 //! Consolidates standard RFC 4648 Base64 encoding, decoding, and validation used across
 //! `auth`, `websocket`, `csp`, and `sfv`/`priority`, plus unpadded Base64URL helpers for `h2c`.
+//!
+//! ```
+//! use marbhttp_header_secure::base64::{decode_standard_ct, encode_standard};
+//!
+//! let mut enc = [0u8; 8];
+//! let enc_len = encode_standard(b"hello", &mut enc);
+//! assert_eq!(&enc[..enc_len], b"aGVsbG8=");
+//!
+//! let mut dec = [0u8; 8];
+//! let (dec_len, err) = decode_standard_ct(&enc[..enc_len], &mut dec).unwrap();
+//! assert_eq!((err, &dec[..dec_len]), (0, b"hello".as_slice()));
+//! ```
 
 use crate::{bad_b64_16, chunk16, is_nonzero16, or16, scan_all_16, CF_SFV_B64, CHAR_FLAGS};
 /// Constant-time standard Base64 character decoder returning `(6-bit value, 0x00 if valid else 0xFF)`.

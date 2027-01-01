@@ -5,6 +5,17 @@
 //! - FIPS 180-4 SHA-256 and RFC 2104 HMAC-SHA256
 //! - FIPS 180-4 SHA-512 and RFC 2104 HMAC-SHA512
 //! - RFC 8032 Ed25519 key derivation, signing, and strict verification
+//!
+//! ```
+//! use marbhttp_header_secure::sig_crypto::{ct_eq, ed25519_public_key, ed25519_sign, ed25519_verify};
+//!
+//! let seed = [7u8; 32];
+//! let pk = ed25519_public_key(&seed);
+//! let sig = ed25519_sign(&seed, b"marbhttp-rfc9421");
+//! assert!(ed25519_verify(&pk, b"marbhttp-rfc9421", &sig));
+//! assert!(!ed25519_verify(&pk, b"tampered", &sig));
+//! assert!(ct_eq(&pk, &pk));
+//! ```
 
 /// Compares two byte slices in constant time with respect to their contents.
 ///

@@ -220,9 +220,14 @@ its spans to it.)
 - **`early_data`**: Zero-copy, allocation-free RFC 8470 `Early-Data: 1` and
   `425 Too Early` replay-safety evaluation helpers.
 - **`pool`** (`alloc`/`std`): Sans-IO per-origin `ConnectionPool<T>`
-  (`PoolConfig`, `ReuseOrder`, `AcquireOutcome`, `PoolStats`, `PoolError`) for
-  bounded idle/active connection lifecycle management without async runtime
-  dependencies.
+  (`PoolConfig`, `ReuseOrder`, `AcquireOutcome`, `PoolStats`, `PoolError`) plus
+  multiplexed H2/H3 pooling with bounded RFC 8336/9412 `ORIGIN`-frame
+  connection coalescing (`max_coalesced_origins_per_conn`,
+  `max_total_coalesced_origins`) without async runtime dependencies.
+- **`webtransport`**: Shared WebTransport over HTTP/2 & HTTP/3 Extended CONNECT
+  header builders, subprotocol negotiation (`encode_wt_available_protocols`,
+  `parse_wt_available_protocols`, `negotiate_wt_protocol`), capsule type
+  constants, and `OriginPolicy` / `check_same_origin` validation.
 - **`origin`**: Shared RFC 8336 (HTTP/2) and RFC 9412 (HTTP/3) `ORIGIN` frame
   payload length validation and `ByteSink` / slice encoders (`payload_len`,
   `write_payload_into_slice`, `encode_payload_into`, `OriginEncodeError`).
@@ -322,8 +327,8 @@ Integration suites are consolidated via `tests/integration.rs` across
 `tests/cases/header_map_retain.rs`, `tests/cases/hot_paths_and_avx2.rs`,
 `tests/cases/parity_codecs.rs`, `tests/cases/security_and_unwind_regressions.rs`,
 `tests/cases/shared_primitives.rs`, `tests/cases/uri_cookie_sink.rs`,
-`tests/cases/competitor_parity.rs`, `tests/cases/wave100_rfc_and_perf.rs`, and
-`tests/cases/wave101_early_data_altsvc_pool.rs`, covering: duplicates, duplicate TE, CL+TE, TE policy,
+`tests/cases/competitor_parity.rs`, `tests/cases/pool.rs`, and
+`tests/cases/transcode.rs`, covering: duplicates, duplicate TE, CL+TE, TE policy,
 Host rules, obscured names, tchar, value control, malformed CL/Host, metadata,
 response rules, forged version, limits, CONNECT, the Connection-header vector
 (legal tokens like keep-alive pass; only framing-header nominations are rejected),

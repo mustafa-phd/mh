@@ -1,5 +1,14 @@
 //! WebTransport over HTTP/3 subprotocol negotiation (`WT-Available-Protocols`, `WT-Protocol`) and Extended `CONNECT` header builders.
 //! Delegates shared SFV subprotocol codecs and RFC 6454 origin validation to `marbhttp_header_secure::webtransport`.
+//!
+//! ```
+//! use marbhttp_h3::webtransport::{check_same_origin, encode_wt_available_protocols, negotiate_wt_protocol};
+//!
+//! let mut offered = Vec::new();
+//! encode_wt_available_protocols(&[b"h3.v2", b"h3.v1"], &mut offered).unwrap();
+//! assert_eq!(negotiate_wt_protocol(&offered, &[b"h3.v1"]).unwrap(), Some(b"h3.v1".as_slice()));
+//! assert!(check_same_origin(b"https://app.example.com", b"https", b"app.example.com"));
+//! ```
 
 use crate::{error::H3Error, qpack::QpackScratch, validate::H3RequestHead};
 use alloc::vec::Vec;
