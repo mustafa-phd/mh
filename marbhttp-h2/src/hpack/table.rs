@@ -13,8 +13,7 @@ pub(super) fn probe_insert(slots: &mut [(u32, u32)], used: &mut usize, hash: usi
     for _ in 0..HASH_MAX_PROBE {
         let (cur, fp) = slots[i];
         if cur == 0 {
-            slots[i] = val;
-            *used += 1;
+            (slots[i], *used) = (val, *used + 1);
             return *used * 4 >= slots.len() * 3;
         }
         let age = cur.wrapping_sub(1).wrapping_sub(dropped);
@@ -32,8 +31,7 @@ pub(super) fn probe_insert(slots: &mut [(u32, u32)], used: &mut usize, hash: usi
 }
 #[inline]
 pub(super) fn probe_find(slots: &[(u32, u32)], hash: usize, want_fp: u32, mut on_match: impl FnMut(u32) -> Option<usize>) -> Option<usize> {
-    let mask = slots.len() - 1;
-    let mut i = hash & mask;
+    let (mask, mut i) = (slots.len() - 1, hash & (slots.len() - 1));
     for _ in 0..HASH_MAX_PROBE {
         let (tag, fp) = slots[i];
         if tag == 0 {
@@ -64,16 +62,14 @@ impl DynIndex {
     #[inline]
     pub(super) fn clear(&mut self) {
         if self.used > 0 {
-            self.slots.fill((0, 0));
-            self.used = 0;
+            (self.used, _) = (0, self.slots.fill((0, 0)));
         }
     }
     #[cold]
     #[inline(never)]
     pub(super) fn reset(&mut self, count: usize) {
-        self.slots.clear();
+        (self.used, _) = (0, self.slots.clear());
         self.slots.resize((count * 4).max(HASH_INIT_CAP).next_power_of_two(), (0, 0));
-        self.used = 0;
     }
     #[inline(always)]
     pub(super) fn insert(&mut self, hash: usize, val: (u32, u32), dropped: u32, count: u32) -> bool {
@@ -172,14 +168,12 @@ impl HeaderBlockScratch {
     #[cold]
     #[inline(never)]
     fn materialize_static(&mut self) {
-        let key = self.static_key;
-        let n = (key >> 56) as usize;
+        let (key, n) = (self.static_key, (self.static_key >> 56) as usize);
         if n == 0 {
             return;
         }
         self.clear();
-        let raw = key.to_le_bytes();
-        for &b in &raw[..n] {
+        for &b in &key.to_le_bytes()[..n] {
             let m = STATIC_META_U32[(b & 0x7F) as usize];
             self.block.push_packed_pair_padded(&STATIC_PACKED_BUF[..], (m & 0xFFF) as usize, ((m >> 18) & 0x3F) as usize, ((m >> 12) & 0x3F) as usize, ((m >> 24) as u8) & 0x0F);
         }
@@ -205,13 +199,7 @@ impl HeaderBlockScratch {
     /// Returns `true` if the decoded header at `idx` was encoded as HPACK Never Indexed (`0001xxxx`).
     #[inline]
     pub fn is_never_indexed(&self, idx: usize) -> bool {
-        if self.static_key != 0 {
-            false
-        } else if idx < BLOCK_HDR_MAX {
-            ((self.never_indexed_mask >> idx) & 1) != 0
-        } else {
-            self.block.is_never_indexed(idx)
-        }
+        self.static_key == 0 && if idx < BLOCK_HDR_MAX { ((self.never_indexed_mask >> idx) & 1) != 0 } else { self.block.is_never_indexed(idx) }
     }
     /// Appends a `(name, value)` pair directly into the scratch buffer.
     #[inline(always)]
@@ -223,9 +211,7 @@ impl HeaderBlockScratch {
         if self.static_key == 0 {
             return self.block.validation_provenance();
         }
-        let n = (self.static_key >> 56) as usize;
-        let raw = self.static_key.to_le_bytes();
-        let mut p = 0u64;
+        let (n, raw, mut p) = ((self.static_key >> 56) as usize, self.static_key.to_le_bytes(), 0u64);
         for (i, &b) in raw[..n].iter().enumerate() {
             p |= pack_prov((STATIC_META_U32[(b & 63) as usize] >> 24) as u8) << i;
         }
@@ -235,8 +221,7 @@ impl HeaderBlockScratch {
     #[inline]
     pub fn populate_header_map(&self, map: &mut marbhttp_header_secure::HeaderMap) -> Result<(), H2Error> {
         let prov = self.validation_provenance();
-        map._populate_from_decoded_spans(self.buffer(), self.headers(), prov.valid_name & prov.valid_value, |idx| self.is_never_indexed(idx))?;
-        Ok(())
+        map._populate_from_decoded_spans(self.buffer(), self.headers(), prov.valid_name & prov.valid_value, |idx| self.is_never_indexed(idx)).map_err(H2Error::from)
     }
     /// Converts all non-pseudo regular headers in this scratch buffer into a new [`marbhttp_header_secure::HeaderMap`].
     #[inline]
@@ -273,8 +258,7 @@ impl HeaderBlockScratch {
         let (mut cookie_count, mut cookie_ni, mut first_cookie, mut combined) = (0usize, false, None::<&[u8]>, Vec::new());
         for (i, (name, value)) in self.iter().enumerate() {
             if name == b"cookie" {
-                cookie_count += 1;
-                cookie_ni |= self.is_never_indexed(i);
+                (cookie_count, cookie_ni) = (cookie_count + 1, cookie_ni | self.is_never_indexed(i));
                 if cookie_count == 1 {
                     first_cookie = Some(value);
                 } else {
@@ -286,8 +270,7 @@ impl HeaderBlockScratch {
                         }
                     }
                     ensure!(validator.is_none_or(|check| check(value)), H2Error::InvalidHeaderValue);
-                    combined.extend_from_slice(b"; ");
-                    combined.extend_from_slice(value);
+                    (_, _) = (combined.extend_from_slice(b"; "), combined.extend_from_slice(value));
                 }
             }
         }
@@ -308,8 +291,7 @@ impl HeaderBlockScratch {
             } else {
                 (val, self.is_never_indexed(i))
             };
-            let ns = new_block.append_bytes(name);
-            let vs = new_block.append_bytes(val);
+            let (ns, vs) = (new_block.append_bytes(name), new_block.append_bytes(val));
             new_block.push_span_header(SpanHeader { name: ns, value: vs }, false, false, ni);
             if ni && out_idx < BLOCK_HDR_MAX {
                 new_ni_mask |= 1u64 << out_idx;
@@ -323,8 +305,8 @@ impl HeaderBlockScratch {
             }
             out_idx += 1;
         }
-        self.block = new_block;
-        (self.block_stamp, self.static_key, self.never_indexed_mask, self.priority_val, self.priority_multi, self.fast_req_valid, self.slow_dirty) = (0, 0, new_ni_mask, new_prio, new_prio_multi, false, true);
+        (self.block, self.block_stamp, self.static_key, self.never_indexed_mask, self.priority_val, self.priority_multi, self.fast_req_valid, self.slow_dirty) =
+            (new_block, 0, 0, new_ni_mask, new_prio, new_prio_multi, false, true);
         Ok(true)
     }
     #[cold]
@@ -343,8 +325,7 @@ impl HeaderBlockScratch {
         if !self.fast_req_valid {
             return None;
         }
-        let hdr_len = self.block.len();
-        let r = &self.fast_req;
+        let (hdr_len, r) = (self.block.len(), &self.fast_req);
         if (hdr_len > cfg.max_headers) | ((r.max_name_len as usize) > cfg.max_name) | ((r.max_val_bound as usize) > cfg.max_value) | ((r.path.len as usize) > cfg.max_target) | (r.cl_val > cfg.max_content_length) {
             return None;
         }
@@ -376,13 +357,7 @@ impl HeaderBlockScratch {
     }
     #[inline]
     pub(crate) fn resolve_priority(&self) -> Option<crate::StreamPriority> {
-        if !self.has_priority() {
-            None
-        } else if !self.priority_multi {
-            Some(crate::StreamPriority::parse_or_default(self.priority_val.as_slice(self.buffer())))
-        } else {
-            Some(self.resolve_priority_multi())
-        }
+        self.has_priority().then(|| if !self.priority_multi { crate::StreamPriority::parse_or_default(self.priority_val.as_slice(self.buffer())) } else { self.resolve_priority_multi() })
     }
     #[cold]
     #[inline(never)]
@@ -422,8 +397,7 @@ impl HeaderBlockScratch {
             self.clear_cold();
         }
         let parts = self.block.inline_parts_mut()?;
-        (*parts.buf_len, *parts.hdr_len, *parts.prov_packed) = (0, 0, 0);
-        (self.block_stamp, self.priority_val, self.priority_multi, self.never_indexed_mask, self.fast_req_valid) = (0, SPAN_NONE, false, 0, false);
+        (*parts.buf_len, *parts.hdr_len, *parts.prov_packed, self.block_stamp, self.priority_val, self.priority_multi, self.never_indexed_mask, self.fast_req_valid) = (0, 0, 0, 0, SPAN_NONE, false, 0, false);
         Some(parts)
     }
     #[cold]

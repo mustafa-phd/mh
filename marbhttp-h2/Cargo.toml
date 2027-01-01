@@ -12,7 +12,7 @@ edition = "2024"
 rust-version = "1.89"
 
 [package.metadata.docs.rs]
-features = ["std"]
+features = ["std", "tokio-async"]
 
 [features]
 default = ["std"]

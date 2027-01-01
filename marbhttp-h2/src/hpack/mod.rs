@@ -47,8 +47,7 @@ const STATIC_RAW: [(&[u8], &[u8]); 61] = static_tbl! {
 pub(super) const STATIC_ARENA_LEN: usize = {
     let (mut s, mut i) = (0usize, 0usize);
     while i < STATIC_RAW.len() {
-        s += STATIC_RAW[i].0.len() + STATIC_RAW[i].1.len();
-        i += 1;
+        (s, i) = (s + STATIC_RAW[i].0.len() + STATIC_RAW[i].1.len(), i + 1);
     }
     s
 };
@@ -57,15 +56,12 @@ const fn build_static_packed_buf() -> [u8; STATIC_ARENA_LEN + FIELD_BLOCK_INLINE
     while i < STATIC_RAW.len() {
         let ((k, v), mut j, mut m) = (STATIC_RAW[i], 0usize, 0usize);
         while j < k.len() {
-            buf[off + j] = k[j];
-            j += 1;
+            (buf[off + j], j) = (k[j], j + 1);
         }
         while m < v.len() {
-            buf[off + k.len() + m] = v[m];
-            m += 1;
+            (buf[off + k.len() + m], m) = (v[m], m + 1);
         }
-        off += k.len() + v.len();
-        i += 1;
+        (off, i) = (off + k.len() + v.len(), i + 1);
     }
     buf
 }
@@ -87,9 +83,7 @@ pub(super) static STATIC_META_U32: Aligned64<[u32; 64]> = Aligned64({
             8..=14 | 38 | 57 => RK_OTHER,
             _ => RK_REG,
         };
-        m[i] = (off as u32) | ((nl as u32) << 12) | ((t as u32) << 18) | ((pf as u32) << 24) | ((rk as u32) << 28);
-        off += t;
-        i += 1;
+        (m[i], off, i) = ((off as u32) | ((nl as u32) << 12) | ((t as u32) << 18) | ((pf as u32) << 24) | ((rk as u32) << 28), off + t, i + 1);
     }
     m
 });
@@ -99,9 +93,7 @@ pub const STATIC_TABLE: [(&[u8], &[u8]); 61] = {
     while i < 61 {
         let (k, v) = STATIC_RAW[i];
         let (nl, vl) = (k.len(), v.len());
-        t[i] = (STATIC_PACKED_CONST.split_at(off).1.split_at(nl).0, STATIC_PACKED_CONST.split_at(off + nl).1.split_at(vl).0);
-        off += nl + vl;
-        i += 1;
+        (t[i], off, i) = ((STATIC_PACKED_CONST.split_at(off).1.split_at(nl).0, STATIC_PACKED_CONST.split_at(off + nl).1.split_at(vl).0), off + nl + vl, i + 1);
     }
     t
 };
@@ -134,10 +126,8 @@ pub(super) fn mix_val_hash(hn: u64, v: &[u8]) -> u64 {
 }
 #[inline(always)]
 fn eq_chunks_diff<const N: usize>(a: &[u8], b: &[u8]) -> u64 {
-    let (Some(fa), Some(fb), Some(la), Some(lb)) = (a.first_chunk::<N>(), b.first_chunk::<N>(), a.last_chunk::<N>(), b.last_chunk::<N>()) else {
-        return 1;
-    };
-    if N == 16 || N == 32 {
+    let (Some(fa), Some(fb), Some(la), Some(lb)) = (a.first_chunk::<N>(), b.first_chunk::<N>(), a.last_chunk::<N>(), b.last_chunk::<N>()) else { return 1 };
+    if N >= 16 {
         let (mut d0, mut d1) = (0u128, 0u128);
         for (ca, cb) in la.as_chunks::<16>().0.iter().zip(lb.as_chunks::<16>().0) {
             d0 |= u128::from_ne_bytes(*ca) ^ u128::from_ne_bytes(*cb);
@@ -145,8 +135,7 @@ fn eq_chunks_diff<const N: usize>(a: &[u8], b: &[u8]) -> u64 {
         for (ca, cb) in fa.as_chunks::<16>().0.iter().zip(fb.as_chunks::<16>().0) {
             d1 |= u128::from_ne_bytes(*ca) ^ u128::from_ne_bytes(*cb);
         }
-        let d = d0 | d1;
-        return (d as u64) | ((d >> 64) as u64);
+        return ((d0 | d1) as u64) | (((d0 | d1) >> 64) as u64);
     }
     let mut diff = 0u64;
     for (ca, cb) in la.as_chunks::<8>().0.iter().zip(lb.as_chunks::<8>().0) {
@@ -160,16 +149,11 @@ fn eq_chunks_diff<const N: usize>(a: &[u8], b: &[u8]) -> u64 {
 #[inline(always)]
 pub(super) fn eq_bounded_diff<const MIN: usize, const MAX: usize>(a: &[u8], b: &[u8]) -> u64 {
     let n = a.len();
-    if MAX > 64 && MAX <= 128 && n >= 64 {
-        return eq_chunks_diff::<64>(a, b);
-    }
     if MAX <= 16 || n <= 16 {
         if MIN >= 8 || n >= 8 {
             eq_chunks_diff::<8>(a, b)
         } else if MIN >= 4 || n >= 4 {
-            let (Some(fa), Some(fb), Some(la), Some(lb)) = (a.first_chunk::<4>(), b.first_chunk::<4>(), a.last_chunk::<4>(), b.last_chunk::<4>()) else {
-                return 1;
-            };
+            let (Some(fa), Some(fb), Some(la), Some(lb)) = (a.first_chunk::<4>(), b.first_chunk::<4>(), a.last_chunk::<4>(), b.last_chunk::<4>()) else { return 1 };
             ((u32::from_ne_bytes(*fa) ^ u32::from_ne_bytes(*fb)) | (u32::from_ne_bytes(*la) ^ u32::from_ne_bytes(*lb))) as u64
         } else if n != 0 {
             ((a[0] ^ b[0]) | (a[n >> 1] ^ b[n >> 1]) | (a[n - 1] ^ b[n - 1])) as u64
@@ -191,6 +175,20 @@ pub(super) fn eq_bounded<const MIN: usize, const MAX: usize>(a: &[u8], b: &[u8])
     eq_bounded_diff::<MIN, MAX>(a, b) == 0
 }
 
+#[cold]
+#[inline(never)]
+fn hash_tail_short(input: &[u8], seed: u64) -> u64 {
+    hash_bytes_wy::<false>(input, seed)
+}
+#[inline(always)]
+pub(super) fn fast_tail_hash(input: &[u8], seed: u64) -> u64 {
+    if let (Some(f), Some(l)) = (input.first_chunk::<8>(), input.last_chunk::<8>()) {
+        (u64::from_ne_bytes(*f) ^ u64::from_ne_bytes(*l).rotate_left(17) ^ seed).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    } else {
+        hash_tail_short(input, seed | 1)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 #[repr(C, align(64))]
 pub(super) struct TailCacheEntry<const K: usize, const V: usize> {
@@ -210,6 +208,9 @@ impl<const K: usize, const V: usize> TailCacheEntry<K, V> {
             if e.tag == tag && eq_bounded::<0, K>(&e.key[..kl], key) {
                 return Some(&e.val[..e.val_len as usize]);
             }
+            if e.tag == 0 {
+                break;
+            }
         }
         None
     }
@@ -226,9 +227,7 @@ impl<const K: usize, const V: usize> TailCacheEntry<K, V> {
             }
         }
         let e = &mut table[dst];
-        (e.tag, e.val_len) = (tag, val.len() as u8);
-        e.key[..key.len()].copy_from_slice(key);
-        e.val[..val.len()].copy_from_slice(val);
+        (e.tag, e.val_len, _, _) = (tag, val.len() as u8, e.key[..key.len()].copy_from_slice(key), e.val[..val.len()].copy_from_slice(val));
     }
 }
 #[inline(always)]
@@ -266,8 +265,7 @@ static STATIC_NAME_HASH: Aligned64<[u8; 128]> = Aligned64({
     while i < STATIC_LEN {
         let s = static_name_slot(STATIC_RAW[i].0);
         assert!(t[s] == 0);
-        t[s] = (i + 1) as u8;
-        i += 1;
+        (t[s], i) = ((i + 1) as u8, i + 1);
     }
     t
 });
@@ -376,17 +374,13 @@ pub(super) fn check_or_insert_recent(table: &mut [u16; CACHE_RECENT_LEN], sig: u
     if table[base] == tag || table[base + 1] == tag {
         return true;
     }
-    table[base + 1] = table[base];
-    table[base] = tag;
+    (table[base + 1], table[base]) = (table[base], tag);
     false
 }
 /// Decodes an RFC 7541 §5.1 variable-length integer with `prefix_bits` in `1..=8`, returning `(value, bytes_consumed)`.
 #[inline]
 pub fn decode_int(buf: &[u8], prefix_bits: u8) -> Result<(usize, usize), H2Error> {
-    let (v, n) = prefixed_int::decode(buf, prefix_bits).map_err(|e| match e {
-        PrefixedIntError::Overflow => H2Error::IntegerOverflow,
-        _ => H2Error::CompressionError,
-    })?;
+    let (v, n) = prefixed_int::decode(buf, prefix_bits).map_err(|e| if matches!(e, PrefixedIntError::Overflow) { H2Error::IntegerOverflow } else { H2Error::CompressionError })?;
     Ok((usize::try_from(v).map_err(|_| H2Error::IntegerOverflow)?, n))
 }
 /// Encodes an RFC 7541 §5.1 variable-length integer with `prefix_bits` in `1..=8` and high-bit `prefix_mask` into any [`ByteSink`].

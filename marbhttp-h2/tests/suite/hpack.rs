@@ -2569,3 +2569,32 @@ fn hpack_streaming_many_small_continuation_fragments_tail_compaction() {
     assert!(got_req);
     assert_scratch_eq(srv.header_scratch(), &refs);
 }
+
+#[test]
+fn hpack_varied_tail_bloom_cache_and_huffman_boundaries() {
+    for use_huffman in [true, false] {
+        let (mut enc, mut dec, mut sc) = enc_dec_sc(4096);
+        enc.set_use_huffman(use_huffman);
+        // Exercise short (<8B), medium (8..=28B), long (29..=126B), and >126B tail values across 160 varied requests,
+        // plus repeated values to verify 2-hit dynamic table admission and bloom/tail-cache exactness.
+        let mut vals: Vec<Vec<u8>> = (0..160u32)
+            .map(|i| match i % 5 {
+                0 => format!("r{i}").into_bytes(),
+                1 => format!("req-{i:04}-abcdef01").into_bytes(),
+                2 => format!("req-{i:04}-0123456789abcdef0123").into_bytes(),
+                3 => format!("req-{i:04}-{}", "a".repeat(60)).into_bytes(),
+                _ => format!("req-{i:04}-{}", "z".repeat(140)).into_bytes(),
+            })
+            .collect();
+        // Repeat a subset of values so dynamic table bloom hits & 2-hit admission trigger.
+        for i in [1usize, 6, 11, 16, 21] {
+            vals.push(vals[i].clone());
+            vals.push(vals[i].clone());
+        }
+        for v in &vals {
+            let hdrs = make9_post(b"api.example.com", b"/v1/orders", b"marbhttp-test/1.0", v);
+            rt_check(&mut enc, &mut dec, &mut sc, &hdrs);
+        }
+        assert!(!enc.dynamic_table().is_empty() && enc.dynamic_table().len() == dec.dynamic_table().len());
+    }
+}

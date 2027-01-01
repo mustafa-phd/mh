@@ -672,6 +672,16 @@ impl core::error::Error for FeedError {
         Some(&self.error)
     }
 }
+impl core::fmt::Display for BatchFeedError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&self.error, f)
+    }
+}
+impl core::error::Error for BatchFeedError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
 #[inline]
 pub(super) fn sink_has_capacity(out: &mut (impl ByteSink + ?Sized), n: usize) -> bool {
     if out.is_unbounded() {
