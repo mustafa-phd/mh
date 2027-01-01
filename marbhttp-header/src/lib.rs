@@ -805,10 +805,14 @@ macro_rules! def_strict_msg {
                 self.finish_slice(o, r)
             }
             #[inline]
-            fn parse_uninit_cfg(&mut self, buf: &'b [u8], cfg: &span::SpanConfig, h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> {
-                let mut ib = simd::InitBuf::new(h);
+            fn parse_uninit_cfg_buf(&mut self, buf: &'b [u8], cfg: &span::SpanConfig, mut ib: simd::InitBuf<'h, Header<'b>>) -> Result<usize> {
+                ib.clear();
                 let r = self.parse_core::<false>(buf, cfg, &mut ib);
                 self.finish_uninit(ib, r)
+            }
+            #[inline]
+            fn parse_uninit_cfg(&mut self, buf: &'b [u8], cfg: &span::SpanConfig, h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> {
+                self.parse_uninit_cfg_buf(buf, cfg, simd::InitBuf::new(h))
             }
             #[cold]
             #[inline(never)]
@@ -819,8 +823,8 @@ macro_rules! def_strict_msg {
             }
             #[cold]
             #[inline(never)]
-            fn parse_slow_uninit(&mut self, buf: &'b [u8], h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> {
-                let mut ib = simd::InitBuf::new(h);
+            fn parse_slow_uninit(&mut self, buf: &'b [u8], mut ib: simd::InitBuf<'h, Header<'b>>) -> Result<usize> {
+                ib.clear();
                 let r = self.parse_core_slow(buf, &span::SpanConfig::new(), &mut ib);
                 self.finish_uninit(ib, r)
             }
@@ -864,10 +868,10 @@ macro_rules! def_strict_msg {
                         $($ns.$f = None;)*
                         return Ok(Status::Partial);
                     }
-                    Some(Err(_)) => return $ns.parse_slow_uninit($nb, ib.into_buf()),
+                    Some(Err(_)) => return $ns.parse_slow_uninit($nb, ib),
                     None => {}
                 }
-                $ns.parse_uninit_cfg($nb, &span::SpanConfig::new(), ib.into_buf())
+                $ns.parse_uninit_cfg_buf($nb, &span::SpanConfig::new(), ib)
             }
         }
     };
