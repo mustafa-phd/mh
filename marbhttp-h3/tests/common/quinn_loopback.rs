@@ -20,26 +20,11 @@ use quinn::{ClientConfig, Endpoint, ServerConfig, TransportConfig};
 use crate::test_cert::{TEST_CERT_B64, TEST_KEY_B64};
 
 fn decode_b64(input: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len() * 3 / 4);
-    let mut buf = 0u32;
-    let mut bits = 0u8;
-    for b in input.bytes() {
-        let val = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' | b'\n' | b'\r' | b' ' => continue,
-            other => panic!("unexpected base64 byte {other}"),
-        };
-        buf = (buf << 6) | u32::from(val);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buf >> bits) as u8);
-        }
-    }
+    let clean: Vec<u8> = input.bytes().filter(|b| !matches!(b, b'\n' | b'\r' | b' ')).collect();
+    let mut out = vec![0u8; clean.len() * 3 / 4];
+    let (n, bad) = marbhttp_header_secure::base64::decode_standard_ct(&clean, &mut out).expect("valid base64");
+    assert_eq!(bad, 0, "invalid base64 byte");
+    out.truncate(n);
     out
 }
 

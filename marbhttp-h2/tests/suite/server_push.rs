@@ -32,8 +32,8 @@ fn send_big_push(srv: &mut H2Connection, sid: u32, authority: &str, path: &str, 
 }
 
 fn handshake_push_enabled_with(cli_cfg: H2Config, srv_cfg: H2Config) -> (H2Connection, H2Connection) {
-    let mut cli = H2Connection::new_client(cli_cfg.with_require_preface(true).with_enable_push(true));
-    let mut srv = H2Connection::new(srv_cfg.with_require_preface(true).with_enable_push(true));
+    let mut cli = super::common::cli_cfg(cli_cfg.with_require_preface(true).with_enable_push(true));
+    let mut srv = super::common::srv_cfg(srv_cfg.with_require_preface(true).with_enable_push(true));
     let (mut c2s, mut s2c, mut srv_ack, mut cli_ack) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     cli.write_client_preface(&mut c2s).unwrap();
     cli.send_local_settings(&mut c2s).unwrap();
@@ -49,7 +49,7 @@ fn handshake_push_enabled_with(cli_cfg: H2Config, srv_cfg: H2Config) -> (H2Conne
 }
 
 fn handshake_push_enabled() -> (H2Connection, H2Connection) {
-    handshake_push_enabled_with(H2Config::new(), H2Config::new())
+    handshake_push_enabled_with(super::common::h2_cfg(), super::common::h2_cfg())
 }
 
 fn open_get_request(cli: &mut H2Connection, srv: &mut H2Connection, authority: &[u8], path: &[u8]) -> u32 {
@@ -191,7 +191,7 @@ fn server_push_validation_errors_and_dynamic_disable() {
 
 #[test]
 fn server_push_directional_and_reserved_stream_concurrency() {
-    let (mut cli, mut srv) = handshake_push_enabled_with(H2Config::new().with_max_concurrent_streams(1), H2Config::new().with_max_concurrent_streams(1));
+    let (mut cli, mut srv) = handshake_push_enabled_with(super::common::h2_cfg().with_max_concurrent_streams(1), super::common::h2_cfg().with_max_concurrent_streams(1));
     let sid = open_get_request(&mut cli, &mut srv, b"conc.example", b"/");
     let mut s2c = Vec::new();
     let pids = [b"/a.js".as_slice(), b"/b.js", b"/c.js"].map(|p| srv.send_push_promise(sid, &get4(b"conc.example", p), &mut s2c).unwrap());
@@ -333,7 +333,7 @@ fn server_push_reply_capacity_precheck_on_cancelled_push_promise() {
 
 #[test]
 fn server_push_reserved_remote_cap_prevents_client_oom_and_reclaims_capacity() {
-    let (mut cli, mut srv) = handshake_push_enabled_with(H2Config::new().with_max_concurrent_streams(12).with_max_rst_stream_per_conn(64), H2Config::new());
+    let (mut cli, mut srv) = handshake_push_enabled_with(super::common::h2_cfg().with_max_concurrent_streams(12).with_max_rst_stream_per_conn(64), super::common::h2_cfg());
     let sid = open_get_request(&mut cli, &mut srv, b"oom.example", b"/");
     assert_eq!(cli.active_stream_count(), 1);
 
@@ -382,7 +382,7 @@ fn server_push_reserved_remote_cap_prevents_client_oom_and_reclaims_capacity() {
 
 #[test]
 fn server_push_interleaved_with_ping_does_not_bypass_control_frame_flood_guard() {
-    let (mut cli, mut srv) = handshake_push_enabled_with(H2Config::new().with_max_concurrent_streams(32).with_max_control_frames(6), H2Config::new());
+    let (mut cli, mut srv) = handshake_push_enabled_with(super::common::h2_cfg().with_max_concurrent_streams(32).with_max_control_frames(6), super::common::h2_cfg());
     let sid = open_get_request(&mut cli, &mut srv, b"flood.example", b"/");
     let (mut enc, mut next_pid, mut hit_limit) = (HpackEncoder::new(4096), 2u32, false);
     for i in 0..12u8 {
@@ -402,7 +402,7 @@ fn server_push_interleaved_with_ping_does_not_bypass_control_frame_flood_guard()
 
 #[test]
 fn server_push_uses_reserved_local_cap_under_high_client_concurrency() {
-    let (mut cli, mut srv) = handshake_push_enabled_with(H2Config::new().with_max_concurrent_streams(2), H2Config::new().with_max_concurrent_streams(16).with_max_local_concurrent_streams(3));
+    let (mut cli, mut srv) = handshake_push_enabled_with(super::common::h2_cfg().with_max_concurrent_streams(2), super::common::h2_cfg().with_max_concurrent_streams(16).with_max_local_concurrent_streams(3));
     let client_sids: Vec<u32> = (0..6u32).map(|i| open_get_request(&mut cli, &mut srv, b"conc.example", format!("/req-{i}").as_bytes())).collect();
     assert_eq!(srv.active_stream_count(), 6);
 
@@ -463,7 +463,7 @@ fn server_push_reserved_local_rejects_window_update_and_detects_activation_overf
     assert_eq!(srv.send_response(p4, STATUS_200, false, &mut wire), Err(H2Error::WindowOverflow));
     assert!(wire.is_empty() && srv.stream_state(p4) == StreamState::ReservedLocal);
 
-    let (mut cli2, mut srv2) = (H2Connection::new_client(H2Config::new().with_enable_push(true)), H2Connection::new(H2Config::new().with_enable_push(true)));
+    let (mut cli2, mut srv2) = (super::common::cli_cfg(super::common::h2_cfg().with_enable_push(true)), super::common::srv_cfg(super::common::h2_cfg().with_enable_push(true)));
     exchange_settings(&mut cli2, &mut srv2, &[Setting { id: SettingId::EnablePush, value: 1 }]);
     let s1 = open_get_request(&mut cli2, &mut srv2, b"win2.example", b"/");
     let p6 = push_and_feed(&mut srv2, &mut cli2, s1, b"win2.example", b"/p6");

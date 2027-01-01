@@ -24,7 +24,11 @@ use crate::{
 };
 
 doc_enum! { /// Error returned when parsing, decoding, or encoding RFC 9110 authentication headers.
-#[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum AuthError { Empty => "Authentication header value was empty."; InvalidScheme => "Authentication scheme was empty or contained non-`tchar` bytes.";
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AuthError {
+    Empty => "Authentication header value was empty.";
+    InvalidScheme => "Authentication scheme was empty or contained non-`tchar` bytes.";
     InvalidToken68 => "Authentication `token68` payload violated RFC 9110 §11.2 syntax."; InvalidParam => "Authentication `auth-param` violated RFC 9110 §11.2 syntax.";
     InvalidBase64 => "`Basic` base64 payload had invalid alphabet, padding, or non-canonical trailing bits."; MissingColon => "Decoded `Basic` credential payload lacked the required `:` separator.";
     InvalidControlByte => "Authentication value contained a forbidden control byte (CR, LF, NUL, or CTL)."; BufferTooSmall => "Caller output buffer or [`ByteSink`] lacked capacity.";
@@ -112,7 +116,17 @@ pub struct ChallengeIter<'a> {
     started: bool,
     done: bool,
 }
-impl_error_display!(AuthError { Empty => "empty authentication header", InvalidScheme => "invalid authentication scheme", InvalidToken68 => "invalid token68", InvalidParam => "invalid auth-param", InvalidBase64 => "invalid Basic base64 payload", MissingColon => "missing ':' in Basic credentials", InvalidControlByte => "forbidden control byte in auth header", BufferTooSmall => "output buffer too small", InvalidSyntax => "invalid authentication header syntax" });
+impl_error_display!(AuthError {
+    Empty => "empty authentication header",
+    InvalidScheme => "invalid authentication scheme",
+    InvalidToken68 => "invalid token68",
+    InvalidParam => "invalid auth-param",
+    InvalidBase64 => "invalid Basic base64 payload",
+    MissingColon => "missing ':' in Basic credentials",
+    InvalidControlByte => "forbidden control byte in auth header",
+    BufferTooSmall => "output buffer too small",
+    InvalidSyntax => "invalid authentication header syntax"
+});
 crate::impl_from_sink_overflow!(AuthError => BufferTooSmall);
 impl fmt::Debug for AuthParam<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

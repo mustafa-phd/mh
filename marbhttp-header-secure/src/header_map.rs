@@ -177,7 +177,17 @@ fn insert_custom_key(custom: &mut KeyValTable<(u32, u32)>, name: &[u8], entries:
     }
     (slot, ex)
 }
-#[doc = "Mutable, alloc-backed HTTP header container with O(1) [`KnownHeader`] slot indexing and DoS-resistant custom-key hashing.\n\nPreserves original header name casing and insertion order while performing ASCII case-insensitive key matching. All mutations validate names (`tchar`) and values (`value_control_free`) before modifying the map. Entries marked sensitive are redacted as `\"Sensitive\"` in [`core::fmt::Debug`] output.\n\n# `no_std` Seeding\n\nUnder `std`, custom-header hashing is seeded automatically from `std::collections::hash_map::RandomState`. In `no_std` builds without ASLR handling untrusted input, construct the map with [`HeaderMap::with_seed`] using a CSPRNG-derived seed to prevent hash-flooding DoS."]
+/// Mutable, alloc-backed HTTP header container with O(1) [`KnownHeader`] slot indexing and DoS-resistant custom-key hashing.
+///
+/// Preserves original header name casing and insertion order while performing ASCII case-insensitive key matching.
+/// All mutations validate names (`tchar`) and values (`value_control_free`) before modifying the map.
+/// Entries marked sensitive are redacted as `"Sensitive"` in [`core::fmt::Debug`] output.
+///
+/// # `no_std` Seeding
+///
+/// Under `std`, custom-header hashing is seeded automatically from `std::collections::hash_map::RandomState`.
+/// In `no_std` builds without ASLR handling untrusted input, construct the map with [`HeaderMap::with_seed`]
+/// using a CSPRNG-derived seed to prevent hash-flooding DoS.
 #[derive(Clone)]
 pub struct HeaderMap {
     buf: Vec<u8>,
@@ -327,7 +337,9 @@ impl HeaderMap {
     pub const fn new() -> Self {
         Self::from_table(KeyValTable::new())
     }
-    #[doc = "Creates an empty [`HeaderMap`] without allocating on the heap, seeded explicitly with `seed` for custom-header hashing.\n\nIn `no_std` deployments without ASLR handling untrusted input, pass a CSPRNG-derived `seed` to prevent hash-flooding DoS on custom header names."]
+    /// Creates an empty [`HeaderMap`] without allocating on the heap, seeded explicitly with `seed` for custom-header hashing.
+    ///
+    /// In `no_std` deployments without ASLR handling untrusted input, pass a CSPRNG-derived `seed` to prevent hash-flooding DoS on custom header names.
     #[inline]
     pub const fn with_seed(seed: u64) -> Self {
         Self::from_table(KeyValTable::with_seed(seed))
@@ -735,7 +747,8 @@ impl HeaderMap {
             Ok((n, v, known, us, up, sens))
         })
     }
-    #[doc = "Populates this map with all non-pseudo regular headers from decoded HTTP/2 or HTTP/3 [`Header`] spans referencing `buf`, using `prevalidated_mask` (bit `i` = header `i` has pre-validated name and value) and `is_sensitive(index)`."]
+    /// Populates this map with all non-pseudo regular headers from decoded HTTP/2 or HTTP/3 [`Header`] spans referencing `buf`,
+    /// using `prevalidated_mask` (bit `i` = header `i` has pre-validated name and value) and `is_sensitive(index)`.
     #[doc(hidden)]
     #[inline]
     pub fn _populate_from_decoded_spans(&mut self, buf: &[u8], headers: &[Header], prevalidated_mask: u64, mut is_sensitive: impl FnMut(usize) -> bool) -> Result<(), SecureError> {
@@ -1470,7 +1483,9 @@ impl HeaderMap {
         }
         Ok(res)
     }
-    #[doc = "Inserts `(name, value)`, replacing any existing entries for `name`.\n\nReturns `Ok(true)` if one or more previous entries were replaced, `Ok(false)` if newly inserted, or `Err` without mutating the map on invalid input."]
+    /// Inserts `(name, value)`, replacing any existing entries for `name`.
+    ///
+    /// Returns `Ok(true)` if one or more previous entries were replaced, `Ok(false)` if newly inserted, or `Err` without mutating the map on invalid input.
     #[inline]
     pub fn insert<K: HeaderKey>(&mut self, name: K, value: impl AsRef<[u8]>) -> Result<bool, SecureError> {
         Ok(self.mutate(name, value.as_ref(), true, false)?.0)
@@ -1949,7 +1964,9 @@ impl IntoIterator for HeaderMap {
 }
 impl_order_iter!(HeaderMapIntoIter, (Vec<u8>, Vec<u8>), |e, buf| (e.name.as_slice(buf).to_vec(), e.value.as_slice(buf).to_vec()));
 impl<K: HeaderKey, V: AsRef<[u8]>> core::iter::Extend<(K, V)> for HeaderMap {
-    #[doc = "Appends all valid `(name, value)` pairs from `iter` in order, skipping any entry that fails header validation.\n\nUse [`HeaderMap::try_extend`] when you need fallible, atomic error reporting on invalid entries."]
+    /// Appends all valid `(name, value)` pairs from `iter` in order, skipping any entry that fails header validation.
+    ///
+    /// Use [`HeaderMap::try_extend`] when you need fallible, atomic error reporting on invalid entries.
     fn extend<T: IntoIterator<Item = (K, V)>>(&mut self, iter: T) {
         let it = iter.into_iter();
         let (lower, _) = it.size_hint();
@@ -1962,7 +1979,9 @@ impl<K: HeaderKey, V: AsRef<[u8]>> core::iter::Extend<(K, V)> for HeaderMap {
     }
 }
 impl<K: HeaderKey, V: AsRef<[u8]>> core::iter::FromIterator<(K, V)> for HeaderMap {
-    #[doc = "Collects all valid `(name, value)` pairs from `iter` into a [`HeaderMap`], skipping any entry that fails header validation.\n\nUse [`HeaderMap::try_from_iter`] when you need fallible error reporting on invalid entries."]
+    /// Collects all valid `(name, value)` pairs from `iter` into a [`HeaderMap`], skipping any entry that fails header validation.
+    ///
+    /// Use [`HeaderMap::try_from_iter`] when you need fallible error reporting on invalid entries.
     fn from_iter<T: IntoIterator<Item = (K, V)>>(iter: T) -> Self {
         let mut map = Self::new();
         map.extend(iter);

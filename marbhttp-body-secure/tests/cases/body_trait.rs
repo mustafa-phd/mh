@@ -1,6 +1,3 @@
-#[cfg(feature = "std")]
-use crate::io_err;
-
 use marbhttp_body_secure::{Body, BodyFrame, Empty, Full, Limited, MapFrame, SizeHint};
 #[test]
 fn secure_crate_reexports_body_trait_and_combinators() {
@@ -37,7 +34,7 @@ fn secure_body_reader_implements_body_and_collect_bounded() {
     );
     assert!(matches!(mk_sec_reader(wire).collect_bounded(5), Err(LimitedError::LimitExceeded(LengthLimitError { limit: 5 }))));
     match mk_sec_reader(b"2\r\nhi\r\n0\r\nHost: evil.com\r\n\r\n").collect_bounded(64) {
-        Err(LimitedError::Inner(e)) => io_err::assert_io_err(&e, ErrorKind::InvalidData, &marbhttp_body_secure::SecureBodyError::TrailerFramingHeader),
+        Err(LimitedError::Inner(e)) => crate::common::io::assert_io_err(&e, ErrorKind::InvalidData, &marbhttp_body_secure::SecureBodyError::TrailerFramingHeader),
         other => panic!("expected Inner(InvalidData(TrailerFramingHeader)), got {other:?}"),
     }
 }
@@ -69,7 +66,7 @@ fn secure_body_writer_write_body_and_atomic_large_trailer_rollback() {
     // CompactSecureBodyWriter enforces allowlist during write_body.
     let allow = TrailerAllowlist::from_slice(&[b"X-Allowed"]);
     let err = SecureAllowlistEncodePolicy::with_allowlist(SecureBodyConfig::new(), &allow).body_writer(Vec::new(), Framing::Chunked).write_body(mk_sec_reader(wire)).unwrap_err();
-    io_err::assert_io_err(&err, ErrorKind::InvalidInput, &marbhttp_body_secure::EncodeError::ForbiddenTrailer);
+    crate::common::io::assert_io_err(&err, ErrorKind::InvalidInput, &marbhttp_body_secure::EncodeError::ForbiddenTrailer);
 
     // Atomic >2048B trailer rollback on forbidden trailer.
     let mut sink = Vec::new();
@@ -78,7 +75,7 @@ fn secure_body_writer_write_body_and_atomic_large_trailer_rollback() {
     let before = w.encoder().wire_written() as usize;
     let big = vec![b'a'; 3000];
     let err2 = w.finish_with_trailers([(b"X-Big".as_slice(), big.as_slice()), (b"Host".as_slice(), b"evil".as_slice())]).unwrap_err();
-    io_err::assert_io_err(&err2, ErrorKind::InvalidInput, &marbhttp_body_secure::EncodeError::ForbiddenTrailer);
+    crate::common::io::assert_io_err(&err2, ErrorKind::InvalidInput, &marbhttp_body_secure::EncodeError::ForbiddenTrailer);
     assert_eq!(sink.len(), before);
 }
 

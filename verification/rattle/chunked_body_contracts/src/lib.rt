@@ -648,5 +648,143 @@ pub fn body_io_clamp_retained_cap(cap: usize) -> usize
     }
 }
 
+/// Stateful RFC 9112 §7.1 complete chunked transfer-coding stream walker modeling
+/// `marbhttp-body/src/lib.rs::InPlaceStep`.
+/// Walks `<hex>[;ext]\r\n<data>\r\n...0[;ext]\r\n[trailers]\r\n`, enforcing `max_chunk_size` and
+/// `max_body_bytes`, returning `Some((chunk_count, total_body_bytes, bytes_consumed))`.
+#[total]
+pub fn chunked_stream_frame_walk_slice(
+    buf: &[u8],
+    max_chunk_size: usize,
+    max_body_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    ensures { length buf.now < 5 → result ≡ None }
+    ensures { (cc : ℕ) → (tb : ℕ) → (cons : ℕ) → result ≡ Some (cc, tb, cons) → (tb ≤ max_body_bytes) × (5 ≤ cons) × (cons ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n < 5 {
+        return None;
+    }
+    let mut pos: usize = 0;
+    let mut chunks: usize = 0;
+    let mut body_total: usize = 0;
+    while pos < n {
+        let mut sz: usize = 0;
+        let mut digits: usize = 0;
+        while pos < n {
+            let b = buf[pos];
+            let d_opt: usize = if b >= b'0' && b <= b'9' {
+                (b - b'0') as usize
+            } else if b >= b'a' && b <= b'f' {
+                (b - b'a' + 10) as usize
+            } else if b >= b'A' && b <= b'F' {
+                (b - b'A' + 10) as usize
+            } else {
+                16
+            };
+            if d_opt == 16 {
+                break;
+            }
+            if digits >= 16 || sz > (max_chunk_size - d_opt) / 16 {
+                return None;
+            }
+            sz = sz * 16 + d_opt;
+            digits += 1;
+            pos += 1;
+        }
+        if digits == 0 {
+            return None;
+        }
+        if pos < n && buf[pos] == b';' {
+            while pos < n && buf[pos] != b'\r' {
+                if buf[pos] == 0 || buf[pos] == b'\n' {
+                    return None;
+                }
+                pos += 1;
+            }
+        }
+        if pos + 1 >= n || buf[pos] != b'\r' || buf[pos + 1] != b'\n' {
+            return None;
+        }
+        pos += 2;
+        if sz == 0 {
+            if pos + 1 >= n || buf[pos] != b'\r' || buf[pos + 1] != b'\n' {
+                return None;
+            }
+            return Some((chunks, body_total, pos + 2));
+        }
+        if sz > max_body_bytes - body_total || sz > n - pos {
+            return None;
+        }
+        pos += sz;
+        if pos + 1 >= n || buf[pos] != b'\r' || buf[pos + 1] != b'\n' {
+            return None;
+        }
+        pos += 2;
+        body_total += sz;
+        chunks += 1;
+    }
+    None
+}
+
+/// Stateful RFC 9112 §7.1.2 chunked trailer section validator modeling
+/// `marbhttp-body-secure/src/lib.rs::SecureChunkedDecoder`.
+/// Walks trailer lines starting at `start` up to terminating `\r\n`, validating RFC 9110 tchar
+/// field names, zero CTL bytes in values, and `trailer_count <= max_trailers`, returning
+/// `Some((trailer_count, section_end))`.
+#[total]
+pub fn chunked_trailer_lines_validate_slice(
+    buf: &[u8],
+    start: usize,
+    max_trailers: usize,
+) -> Option<(usize, usize)>
+    requires { start ≤ length buf.now }
+    ensures { (cnt : ℕ) → (end : ℕ) → result ≡ Some (cnt, end) → (cnt ≤ max_trailers) × (start < end) × (end ≤ length buf.now) }
+{
+    let n = buf.len();
+    let mut pos = start;
+    let mut count: usize = 0;
+    while pos + 1 < n {
+        if buf[pos] == b'\r' && buf[pos + 1] == b'\n' {
+            return Some((count, pos + 2));
+        }
+        if count >= max_trailers {
+            return None;
+        }
+        let name_start = pos;
+        while pos < n && buf[pos] != b':' {
+            let b = buf[pos];
+            let ok = (b >= b'a' && b <= b'z')
+                || (b >= b'A' && b <= b'Z')
+                || (b >= b'0' && b <= b'9')
+                || b == b'-'
+                || b == b'_'
+                || b == b'.';
+            if !ok {
+                return None;
+            }
+            pos += 1;
+        }
+        if pos == name_start || pos >= n || buf[pos] != b':' {
+            return None;
+        }
+        pos += 1;
+        while pos < n && buf[pos] != b'\r' {
+            let b = buf[pos];
+            if b == 0 || b == b'\n' || (b < 0x20 && b != b'\t') || b == 0x7F {
+                return None;
+            }
+            pos += 1;
+        }
+        if pos + 1 >= n || buf[pos] != b'\r' || buf[pos + 1] != b'\n' {
+            return None;
+        }
+        pos += 2;
+        count += 1;
+    }
+    None
+}
+
+
 
 

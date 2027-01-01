@@ -90,7 +90,17 @@ pub struct ViaHop<'a> {
 #[doc = "Zero-copy streaming iterator over comma-separated RFC 9110 `Via` hops."]
 #[derive(Clone, Debug)]
 pub struct ViaIter<'a>(StreamCursor<'a>);
-impl_error_display!(ForwardedError { Empty => "empty forwarding header", InvalidSyntax => "invalid forwarding header syntax", InvalidNode => "invalid Forwarded node", InvalidHost => "invalid forwarded host", InvalidProto => "invalid forwarded proto", InvalidVia => "invalid Via header", InvalidCidr => "invalid CIDR block", TooManyExtensions => "too many Forwarded extension parameters", Overflow => "forwarding sink overflow" });
+impl_error_display!(ForwardedError {
+    Empty => "empty forwarding header",
+    InvalidSyntax => "invalid forwarding header syntax",
+    InvalidNode => "invalid Forwarded node",
+    InvalidHost => "invalid forwarded host",
+    InvalidProto => "invalid forwarded proto",
+    InvalidVia => "invalid Via header",
+    InvalidCidr => "invalid CIDR block",
+    TooManyExtensions => "too many Forwarded extension parameters",
+    Overflow => "forwarding sink overflow"
+});
 crate::impl_from_sink_overflow!(ForwardedError => Overflow);
 
 /// Validated `no_std` IPv4/IPv6 CIDR block macros.

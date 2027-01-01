@@ -219,7 +219,14 @@ fn remove_connection_nominated(headers: &mut HeaderMap) -> bool {
 }
 const CONN_BIT: u64 = 1u64 << KnownHeader::Connection.index();
 static OTHER_HOP: crate::Aligned64<[KnownHeader; 5]> = crate::Aligned64([KnownHeader::ProxyAuthenticate, KnownHeader::ProxyAuthorization, KnownHeader::Trailer, KnownHeader::TransferEncoding, KnownHeader::Upgrade]);
-#[doc = "Strips RFC 9110 §7.6.1 hop-by-hop headers from `headers` in place.\n\nRemoves `Connection` plus non-protected field-names nominated in `Connection` header values, as well as `Keep-Alive`, `Proxy-Connection`, `Proxy-Authenticate`, `Proxy-Authorization`, `Trailer`, `Transfer-Encoding`, `Upgrade`, and `TE` (unless `keep_te_trailers` is `true` and `TE` includes `trailers`, in which case `TE` is normalized to `trailers`). Ignores `Connection` tokens naming protected framing, authentication, or forwarding headers (`Host`, `Content-Length`, `Authorization`, `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`)."]
+/// Strips RFC 9110 §7.6.1 hop-by-hop headers from `headers` in place.
+///
+/// Removes `Connection` plus non-protected field-names nominated in `Connection` header values,
+/// as well as `Keep-Alive`, `Proxy-Connection`, `Proxy-Authenticate`, `Proxy-Authorization`,
+/// `Trailer`, `Transfer-Encoding`, `Upgrade`, and `TE` (unless `keep_te_trailers` is `true` and
+/// `TE` includes `trailers`, in which case `TE` is normalized to `trailers`). Ignores `Connection`
+/// tokens naming protected framing, authentication, or forwarding headers (`Host`, `Content-Length`,
+/// `Authorization`, `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`).
 pub fn sanitize_hop_by_hop(headers: &mut HeaderMap, keep_te_trailers: bool) {
     let hop_hit = headers.known_mask()[0] & crate::known_header::HOP_BY_HOP_KNOWN_MASK;
     if hop_hit == 0 && !headers.has_custom() {
@@ -384,7 +391,8 @@ impl RequestHead {
         self.target = resolved;
         Ok(())
     }
-    #[doc = "Strips sensitive headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `Cookie2`, sensitive-flagged entries, and `Referer` on HTTPS/WSS downgrade) when redirecting cross-origin or downgrading scheme from `from_uri` to `to_uri`."]
+    /// Strips sensitive headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `Cookie2`, sensitive-flagged entries, and `Referer` on HTTPS/WSS downgrade)
+    /// when redirecting cross-origin or downgrading scheme from `from_uri` to `to_uri`.
     #[inline]
     pub fn sanitize_redirect(&mut self, from_uri: &[u8], to_uri: &[u8]) -> Result<crate::redirect::RedirectRelation, crate::redirect::RedirectError> {
         crate::redirect::sanitize_redirect_headers(&mut self.headers, from_uri, to_uri)

@@ -171,31 +171,8 @@ pub(crate) fn fold_byte(b: u8) -> (u8, u8) {
     }
 }
 #[inline(always)]
-pub(crate) fn find_etag_stop(b: &[u8], mut i: usize) -> Option<usize> {
-    let len = b.len();
-    while i + 8 <= len {
-        let w = read_le_u64(b, i);
-        let bad = (w.wrapping_sub(0x2121_2121_2121_2121) & !w & 0x8080_8080_8080_8080) | word_has_mask(w, b'"') | word_has_mask(w, 0x7f);
-        if bad != 0 {
-            return Some(i + ((bad.trailing_zeros() as usize) >> 3));
-        }
-        i += 8;
-    }
-    while i < len {
-        if b[i] == b'"' || b[i] < 0x21 || b[i] == 0x7f {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-#[inline(always)]
 pub(crate) fn scan_token_end(input: &[u8], i: usize) -> usize {
     marbhttp_header_secure::_swar::scan_token_end(input, i)
-}
-#[inline(always)]
-pub(crate) fn scan_quoted_string_end(b: &[u8], i: usize) -> Option<usize> {
-    marbhttp_header_secure::_swar::scan_quoted_end(b, i)
 }
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[inline(always)]

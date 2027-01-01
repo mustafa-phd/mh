@@ -1,12 +1,9 @@
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
-#[cfg(feature = "alloc")]
-use crate::body_drain;
-use crate::hash_util;
 use crate::mp_common;
 
-use hash_util::assert_hash_eq;
+use crate::common::assert_hash_eq;
 use marbhttp_body_secure::multipart::{
     byteranges_wire_len, parse_content_disposition, FieldRule, FormPartSpec, MultipartConfig, MultipartError, MultipartFieldRules, MultipartStep, SecureMultipartConfig, SecureMultipartDecoder, SecureMultipartEncoder,
     MAX_BOUNDARY_LEN,
@@ -455,7 +452,7 @@ fn secure_multipart_body_builder_single_pass_validation_and_rollback() {
         .unwrap()
         .build()
         .unwrap();
-    let wire = body_drain::drain_body_data(body).unwrap();
+    let wire = crate::common::codec::drain_body_data(body).unwrap();
     let parts = sec_dec(b"sec-bb", cfg).collect_bounded(&wire, 256).unwrap();
     assert_eq!((parts.len(), parts[0].name_str(), parts[0].body.as_slice(), parts[1].filename_str(), parts[1].body.as_slice()), (2, Some("a"), b"one".as_slice(), Some("café.txt"), b"two".as_slice()));
 
@@ -482,7 +479,7 @@ fn secure_multipart_body_builder_single_pass_validation_and_rollback() {
         .unwrap()
         .build()
         .unwrap();
-    let br_wire = body_drain::drain_body_data(br_body).unwrap();
+    let br_wire = crate::common::codec::drain_body_data(br_body).unwrap();
     let br_parts = sec_dec(b"sec-br", cfg).collect_bounded(&br_wire, 256).unwrap();
     assert_eq!((br_parts.len(), br_parts[0].body.as_slice(), br_parts[1].body.as_slice()), (2, b"abc".as_slice(), b"fg".as_slice()));
 
@@ -567,7 +564,7 @@ fn secure_multipart_body_builder_enforces_part_and_total_body_budgets() {
 
     // Unknown-size streaming part (no size_hint upper) is accepted up to exact total budget.
     let body = mk_form().field(b"a", b"12").unwrap().stream_part(b"s", None, None, mk_iter(&[b"ab", b"cd"])).unwrap().build().unwrap();
-    let wire = body_drain::drain_body_data(body).unwrap();
+    let wire = crate::common::codec::drain_body_data(body).unwrap();
     let parts = sec_dec(b"b", cfg).collect_bounded(&wire, 64).unwrap();
     assert_eq!((parts.len(), parts[0].body.as_slice(), parts[1].body.as_slice()), (2, b"12".as_slice(), b"abcd".as_slice()));
 
@@ -578,6 +575,6 @@ fn secure_multipart_body_builder_enforces_part_and_total_body_budgets() {
         (mk_br().byterange_stream(b"text/plain", 0, 2, 10, mk_iter(&[b"ab"])).unwrap().build().unwrap(), MultipartError::InvalidRange),
         (mk_br().byterange_stream(b"text/plain", 0, 2, 10, mk_iter(&[b"ab", b"cd"])).unwrap().build().unwrap(), MultipartError::InvalidRange),
     ] {
-        assert_eq!(body_drain::drain_body_data(&mut b), Err(marbhttp_body_secure::MultipartBodyError::Multipart(exp)));
+        assert_eq!(crate::common::codec::drain_body_data(&mut b), Err(marbhttp_body_secure::MultipartBodyError::Multipart(exp)));
     }
 }

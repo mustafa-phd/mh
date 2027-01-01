@@ -25,12 +25,12 @@
 
 use crate::{
     doc_err_enum, ensure,
-    sfv::{self, BareItem, ListMember, SfvError},
+    sfv::{self, BareItem, ListMember, SfvError, MAX_INT as SFV_INT_MAX, MIN_INT as SFV_INT_MIN},
     sink::{stage_atomic, write_atomic_slice, write_separated},
-    trim_ows, write_i64_sink, ByteSink, TypedHeaderName,
+    trim_ows, write_i64_sink, ByteSink, TypedHeaderName, HEX_LUT_STATIC,
 };
-const SFV_INT_MAX: i64 = 999_999_999_999_999;
-const SFV_INT_MIN: i64 = -999_999_999_999_999;
+const MAX_NVS_RULES: usize = 64;
+const MAX_NVS_QUERY_PARAMS: usize = 64;
 doc_err_enum! {
     /// Error returned when parsing or encoding RFC 9213 `CDN-Cache-Control` or RFC 9211 `Cache-Status` headers.
     #[non_exhaustive]
@@ -654,6 +654,9 @@ impl<'a> NoVarySearch<'a> {
                 _ => {}
             }
         }
+        if out.except.is_some() {
+            ensure!(matches!(out.params, NoVarySearchParams::All), CdnCacheError::InvalidDirective);
+        }
         Ok(out)
     }
     /// Returns a zero-copy iterator over ignored parameter names when `params` is [`NoVarySearchParams::List`].
@@ -677,37 +680,63 @@ impl<'a> NoVarySearch<'a> {
     pub fn ignores_param(&self, param_name: &[u8]) -> bool {
         match self.params {
             NoVarySearchParams::None => false,
-            NoVarySearchParams::All => !self.except_iter().any(|p| p == param_name),
-            NoVarySearchParams::List(_) => self.params_iter().any(|p| p == param_name),
+            NoVarySearchParams::All => !self.except_iter().any(|p| decoded_eq::<false, false>(param_name, p)),
+            NoVarySearchParams::List(_) => self.params_iter().any(|p| decoded_eq::<false, false>(param_name, p)),
         }
     }
+    /// Pre-collects SFV `params`/`except` rules into a stack array so matching never re-parses SFV per parameter.
+    /// Returns `None` if the rule list exceeds [`MAX_NVS_RULES`] (caller fails closed).
     #[inline]
-    fn ignores_encoded_param(&self, raw_key: &[u8]) -> bool {
-        match self.params {
-            NoVarySearchParams::None => false,
-            NoVarySearchParams::All => !self.except_iter().any(|p| form_decoded_eq(raw_key, p)),
-            NoVarySearchParams::List(_) => self.params_iter().any(|p| form_decoded_eq(raw_key, p)),
+    fn collect_rules(&self, out: &mut [&'a [u8]; MAX_NVS_RULES]) -> Option<(bool, usize)> {
+        let (ignore_by_default, it) = match self.params {
+            NoVarySearchParams::None => return Some((false, 0)),
+            NoVarySearchParams::All => (true, self.except_iter()),
+            NoVarySearchParams::List(_) => (false, self.params_iter()),
+        };
+        let mut n = 0usize;
+        for rule in it {
+            if n >= MAX_NVS_RULES {
+                return None;
+            }
+            out[n] = rule;
+            n += 1;
         }
+        Some((ignore_by_default, n))
     }
     /// Returns `true` if two query strings (with or without leading `?`) are cache-equivalent
     /// under this `No-Vary-Search` policy (`draft-ietf-httpbis-no-vary-search` §5) without heap allocation.
     ///
-    /// Applies `application/x-www-form-urlencoded` decoding (`+` -> space, `%XX` -> byte), ignores
-    /// parameters matched by `params`/`except`, and respects `key-order` while preserving relative
-    /// value order for repeated keys.
+    /// Applies `application/x-www-form-urlencoded` decoding (`+` -> space, `%XX` -> byte) to query
+    /// parameters and percent-decoding only to `params`/`except` SFV strings, ignores parameters
+    /// matched by `params`/`except`, and respects `key-order` while preserving relative value order
+    /// for repeated keys. Fails closed (`false`) if rule or non-ignored query parameter counts
+    /// exceed bounded stack limits.
     pub fn queries_equivalent(&self, query_a: &[u8], query_b: &[u8]) -> bool {
         let qa = query_a.strip_prefix(b"?").unwrap_or(query_a);
         let qb = query_b.strip_prefix(b"?").unwrap_or(query_b);
         if qa == qb {
             return true;
         }
+        let mut rules = [b"".as_slice(); MAX_NVS_RULES];
+        let Some((ignore_by_default, rule_len)) = self.collect_rules(&mut rules) else {
+            return false;
+        };
+        let active_rules = &rules[..rule_len];
+        let is_ignored = |raw_key: &[u8]| -> bool {
+            let matched = active_rules.iter().any(|&r| decoded_eq::<true, false>(raw_key, r));
+            if ignore_by_default {
+                !matched
+            } else {
+                matched
+            }
+        };
         if !self.key_order {
-            let mut ia = QueryParamIter::new(qa).filter(|&(k, _)| !self.ignores_encoded_param(k));
-            let mut ib = QueryParamIter::new(qb).filter(|&(k, _)| !self.ignores_encoded_param(k));
+            let mut ia = QueryParamIter::new(qa).filter(|&(k, _)| !is_ignored(k));
+            let mut ib = QueryParamIter::new(qb).filter(|&(k, _)| !is_ignored(k));
             loop {
                 match (ia.next(), ib.next()) {
                     (Some((ka, va)), Some((kb, vb))) => {
-                        if !form_decoded_eq(ka, kb) || !form_decoded_eq(va, vb) {
+                        if !decoded_eq::<true, true>(ka, kb) || !decoded_eq::<true, true>(va, vb) {
                             return false;
                         }
                     }
@@ -716,27 +745,28 @@ impl<'a> NoVarySearch<'a> {
                 }
             }
         }
-        let count_a = QueryParamIter::new(qa).filter(|&(k, _)| !self.ignores_encoded_param(k)).count();
-        let count_b = QueryParamIter::new(qb).filter(|&(k, _)| !self.ignores_encoded_param(k)).count();
-        if count_a != count_b {
+        let mut buf_a = [(b"".as_slice(), b"".as_slice(), 0u16); MAX_NVS_QUERY_PARAMS];
+        let mut buf_b = [(b"".as_slice(), b"".as_slice(), 0u16); MAX_NVS_QUERY_PARAMS];
+        let Some(len_a) = collect_kept_params(qa, is_ignored, &mut buf_a) else {
+            return false;
+        };
+        let Some(len_b) = collect_kept_params(qb, is_ignored, &mut buf_b) else {
+            return false;
+        };
+        if len_a != len_b {
             return false;
         }
-        for (idx, (ka, _)) in QueryParamIter::new(qa).filter(|&(k, _)| !self.ignores_encoded_param(k)).enumerate() {
-            if QueryParamIter::new(qa).filter(|&(k, _)| !self.ignores_encoded_param(k)).take(idx).any(|(prev_k, _)| form_decoded_eq(prev_k, ka)) {
-                continue;
-            }
-            let mut vals_a = QueryParamIter::new(qa).filter(|&(k, _)| form_decoded_eq(k, ka)).map(|(_, v)| v);
-            let mut vals_b = QueryParamIter::new(qb).filter(|&(k, _)| form_decoded_eq(k, ka)).map(|(_, v)| v);
-            loop {
-                match (vals_a.next(), vals_b.next()) {
-                    (Some(va), Some(vb)) => {
-                        if !form_decoded_eq(va, vb) {
-                            return false;
-                        }
-                    }
-                    (None, None) => break,
-                    _ => return false,
-                }
+        if len_a == 0 {
+            return true;
+        }
+        let slice_a = &mut buf_a[..len_a];
+        let slice_b = &mut buf_b[..len_b];
+        let cmp_entry = |x: &(&[u8], &[u8], u16), y: &(&[u8], &[u8], u16)| form_decoded_cmp(x.0, y.0).then_with(|| x.2.cmp(&y.2));
+        slice_a.sort_unstable_by(cmp_entry);
+        slice_b.sort_unstable_by(cmp_entry);
+        for (&(ka, va, _), &(kb, vb, _)) in slice_a.iter().zip(slice_b.iter()) {
+            if !decoded_eq::<true, true>(ka, kb) || !decoded_eq::<true, true>(va, vb) {
+                return false;
             }
         }
         true
@@ -763,6 +793,9 @@ impl<'a> NoVarySearch<'a> {
     #[inline(never)]
     fn encode_into(&self, out: &mut dyn ByteSink) -> Result<usize, CdnCacheError> {
         ensure!(self.key_order || !matches!(self.params, NoVarySearchParams::None) || self.except.is_some(), CdnCacheError::Empty);
+        if self.except.is_some() {
+            ensure!(matches!(self.params, NoVarySearchParams::All), CdnCacheError::InvalidDirective);
+        }
         stage_atomic::<256, _>(out, 64, |st| {
             let mut first = true;
             let write_str_list = |s: &mut dyn ByteSink, it: NoVarySearchStringIter<'a>| -> Result<(), CdnCacheError> {
@@ -837,50 +870,76 @@ impl<'a> Iterator for QueryParamIter<'a> {
     }
 }
 #[inline]
-const fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
+fn collect_kept_params<'a>(query: &'a [u8], is_ignored: impl Fn(&[u8]) -> bool, out: &mut [(&'a [u8], &'a [u8], u16); MAX_NVS_QUERY_PARAMS]) -> Option<usize> {
+    let mut n = 0usize;
+    for (k, v) in QueryParamIter::new(query) {
+        if is_ignored(k) {
+            continue;
+        }
+        if n >= MAX_NVS_QUERY_PARAMS {
+            return None;
+        }
+        out[n] = (k, v, n as u16);
+        n += 1;
     }
+    Some(n)
 }
-struct FormDecodedIter<'a> {
+struct DecodedIter<'a, const FORM: bool> {
     s: &'a [u8],
     pos: usize,
 }
-impl<'a> Iterator for FormDecodedIter<'a> {
+impl<'a, const FORM: bool> Iterator for DecodedIter<'a, FORM> {
     type Item = u8;
     #[inline]
     fn next(&mut self) -> Option<u8> {
         let &b = self.s.get(self.pos)?;
-        if b == b'+' {
+        if FORM && b == b'+' {
             self.pos += 1;
             return Some(b' ');
         }
-        if b == b'%'
-            && self.pos + 2 < self.s.len()
-            && let (Some(hi), Some(lo)) = (hex_val(self.s[self.pos + 1]), hex_val(self.s[self.pos + 2]))
-        {
-            self.pos += 3;
-            return Some((hi << 4) | lo);
+        if b == b'%' && self.pos + 2 < self.s.len() {
+            let hi = HEX_LUT_STATIC[self.s[self.pos + 1] as usize];
+            let lo = HEX_LUT_STATIC[self.s[self.pos + 2] as usize];
+            if (hi | lo) != 0xFF {
+                self.pos += 3;
+                return Some((hi << 4) | lo);
+            }
         }
         self.pos += 1;
         Some(b)
     }
 }
 #[inline]
-fn form_decoded_eq(a: &[u8], b: &[u8]) -> bool {
-    if a == b {
+fn decoded_eq<const FORM_A: bool, const FORM_B: bool>(a: &[u8], b: &[u8]) -> bool {
+    if FORM_A == FORM_B && a == b {
         return true;
     }
-    let mut ia = FormDecodedIter { s: a, pos: 0 };
-    let mut ib = FormDecodedIter { s: b, pos: 0 };
+    let mut ia = DecodedIter::<FORM_A> { s: a, pos: 0 };
+    let mut ib = DecodedIter::<FORM_B> { s: b, pos: 0 };
     loop {
         match (ia.next(), ib.next()) {
             (Some(ba), Some(bb)) if ba == bb => {}
             (None, None) => return true,
             _ => return false,
+        }
+    }
+}
+#[inline]
+fn form_decoded_cmp(a: &[u8], b: &[u8]) -> core::cmp::Ordering {
+    if a == b {
+        return core::cmp::Ordering::Equal;
+    }
+    let mut ia = DecodedIter::<true> { s: a, pos: 0 };
+    let mut ib = DecodedIter::<true> { s: b, pos: 0 };
+    loop {
+        match (ia.next(), ib.next()) {
+            (Some(ba), Some(bb)) => match ba.cmp(&bb) {
+                core::cmp::Ordering::Equal => {}
+                ord => return ord,
+            },
+            (None, None) => return core::cmp::Ordering::Equal,
+            (None, Some(_)) => return core::cmp::Ordering::Less,
+            (Some(_), None) => return core::cmp::Ordering::Greater,
         }
     }
 }

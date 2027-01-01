@@ -2,17 +2,79 @@
 mod no_claim;
 pub use no_claim::NoClaimSink;
 #[cfg(feature = "std")]
-#[path = "../../../marbhttp-body/tests/common/short_writer.rs"]
-mod short_writer;
+pub struct ShortWriter {
+    pub out: Vec<u8>,
+    pub max_write: usize,
+    pub interrupt_every: usize,
+    pub interrupt_once: bool,
+    calls: usize,
+}
 #[cfg(feature = "std")]
-pub use short_writer::ShortWriter;
+impl ShortWriter {
+    pub const fn new(max_write: usize) -> Self {
+        Self { out: Vec::new(), max_write, interrupt_every: 0, interrupt_once: false, calls: 0 }
+    }
+    fn maybe_interrupt(&mut self) -> std::io::Result<()> {
+        if self.interrupt_once {
+            self.interrupt_once = false;
+            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "simulated eintr"));
+        }
+        if self.interrupt_every > 0 {
+            self.calls += 1;
+            if self.calls % self.interrupt_every == 1 {
+                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "simulated eintr"));
+            }
+        }
+        Ok(())
+    }
+}
+#[cfg(feature = "std")]
+impl std::io::Write for ShortWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.max_write == 0 {
+            return Ok(0);
+        }
+        self.maybe_interrupt()?;
+        let n = buf.len().min(self.max_write);
+        self.out.extend_from_slice(&buf[..n]);
+        Ok(n)
+    }
+    fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+        if self.max_write == 0 {
+            return Ok(0);
+        }
+        self.maybe_interrupt()?;
+        let (mut rem, mut total) = (self.max_write, 0usize);
+        for b in bufs {
+            if rem == 0 {
+                break;
+            }
+            let take = b.len().min(rem);
+            self.out.extend_from_slice(&b[..take]);
+            total += take;
+            rem -= take;
+        }
+        Ok(total)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 use marbhttp_h2::*;
 
 pub const STATUS_200: &[(&[u8], &[u8])] = &[(b":status", b"200")];
 
+pub fn h2_cfg() -> H2Config {
+    H2Config::new()
+}
+
 pub fn srv() -> H2Connection {
     H2Connection::new(H2Config::new())
+}
+
+pub fn srv_cfg(cfg: H2Config) -> H2Connection {
+    H2Connection::new(cfg)
 }
 
 pub fn srv_max_streams(max_streams: u32) -> H2Connection {
@@ -23,8 +85,23 @@ pub fn cli() -> H2Connection {
     H2Connection::new_client(H2Config::new())
 }
 
+pub fn cli_cfg(cfg: H2Config) -> H2Connection {
+    H2Connection::new_client(cfg)
+}
+
 pub fn cli_srv() -> (H2Connection, H2Connection) {
     (cli(), srv())
+}
+
+pub fn cli_srv_cfg(c: H2Config, s: H2Config) -> (H2Connection, H2Connection) {
+    (cli_cfg(c), srv_cfg(s))
+}
+
+pub fn hash_of<T: core::hash::Hash>(v: &T) -> u64 {
+    use core::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    v.hash(&mut h);
+    h.finish()
 }
 
 pub fn enc_frame(f: &Frame<'_>) -> Vec<u8> {

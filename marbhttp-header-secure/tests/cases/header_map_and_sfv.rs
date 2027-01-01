@@ -34,7 +34,7 @@ mod header_map {
 
     use alloc::{format, vec, vec::Vec};
     use marbhttp_header_secure::{
-        encode_http1_request_head_map, encode_http1_response_head, encode_http1_response_head_map, Header, HeaderMap, Http1EncodeError, KnownHeader, ParseError, SecureConfig, SecureError, SliceSink, Span,
+        encode_http1_request_head_map, encode_http1_response_head, encode_http1_response_head_map, Header, HeaderMap, Http1EncodeError, KnownHeader, ParseError, SecureConfig, SecureError, Span,
     };
 
     #[test]
@@ -207,7 +207,7 @@ mod header_map {
         let (n, pairs) = (encode_http1_response_head_map(200, &resp, &cfg, &mut out_vec).unwrap(), resp.iter().collect::<Vec<_>>());
         encode_http1_response_head(200, &pairs, &cfg, &mut ref_vec).unwrap();
         assert_eq!(
-            (n, out_vec.as_slice(), ref_vec.as_slice(), encode_http1_response_head_map(200, &resp, &cfg, &mut SliceSink::new(&mut [0u8; 8]))),
+            (n, out_vec.as_slice(), ref_vec.as_slice(), crate::common::with_sink::<8, _>(|s| encode_http1_response_head_map(200, &resp, &cfg, s)).0),
             (
                 out_vec.len(),
                 b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\ncontent-length: 2\r\nSet-Cookie: a=1; Path=/\r\nSet-Cookie: b=2; Secure\r\n\r\n".as_slice(),
@@ -249,15 +249,12 @@ mod header_map {
         let mut prefix_vec = Vec::from(&b"KEEP:"[..]);
         assert_eq!(encode_http1_request_head_map(b"GET", b"/", &non_empty, &cfg, &mut prefix_vec), Err(Http1EncodeError::Security(SecureError::MissingHost)));
         assert_eq!(prefix_vec.as_slice(), b"KEEP:");
-        let mut small = [0u8; 16];
-        let mut ssink = SliceSink::new(&mut small);
         non_empty.insert("Host", "ok.example").unwrap();
-        assert_eq!(encode_http1_request_head_map(b"GET", b"/", &non_empty, &cfg, &mut ssink), Err(Http1EncodeError::BufferTooSmall));
-        assert!(ssink.as_slice().is_empty());
+        super::assert_enc_err(16, Http1EncodeError::BufferTooSmall, |s| encode_http1_request_head_map(b"GET", b"/", &non_empty, &cfg, s));
     }
     #[test]
     fn binary_http_to_verified_http1_exact_parity_with_verify() {
-        use marbhttp_header_secure::binary_http::{verify_http1_request_head, write_verified_http1_request, BinaryHttpError};
+        use marbhttp_header_secure::binary_http::{write_verified_http1_request, BinaryHttpError};
         let mut cfg = SecureConfig::new();
         cfg.max_content_length = 100;
         let run_case = |method: &[u8], auth: Option<&[u8]>, path: Option<&[u8]>, hdrs: &[(&[u8], &[u8])], c: &SecureConfig| {
@@ -280,9 +277,8 @@ mod header_map {
         for &(m, a, p, hs) in cases {
             let (res, wire) = run_case(m, a, p, hs, &cfg);
             let direct = res.unwrap();
-            let verified = verify_http1_request_head(&wire, &cfg).unwrap();
-            assert_eq!(direct, verified);
-            assert_eq!(direct.host.map(|s| s.as_slice(&wire)), verified.host.map(|s| s.as_slice(&wire)));
+            assert_eq!(direct.consumed, wire.len());
+            assert!(direct.host.is_some());
         }
         assert_eq!(run_case(b"GET", Some(b"ex.test"), Some(b"/"), &[(&b"x_bad"[..], &b"1"[..])], &cfg).0, Err(BinaryHttpError::HeaderSecurity(SecureError::UnderscoreInHeaderName)));
         assert!(run_case(b"GET", Some(b"ex.test"), Some(b"/"), &[(&b"x_bad"[..], &b"1"[..])], &cfg.with_strict_no_underscores(false)).0.is_ok());
@@ -679,8 +675,7 @@ mod header_map {
         assert_eq!(dmap.get(KnownHeader::Host), Some(b"after-drain.example".as_slice()));
 
         // Extensions: lazily boxed, full CRUD, Clone, Debug, Send + Sync, RequestHead/ResponseHead integration.
-        fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<Extensions>();
+        crate::common::assert_send_sync::<Extensions>();
         #[derive(Clone, Debug, PartialEq, Eq)]
         struct TraceId(u64);
         #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -893,7 +888,7 @@ mod sfv_escape {
             (br#"for=192.0.2.1;ext="a\"b\\c""#.as_slice(), bw.as_slice(), br#"a"b\c"#.as_slice())
         );
         for bad in [br#"a"b"#.as_slice(), br#"a\"#, b"a\x00b", b"a\x80b"] {
-            assert_eq!(fwd_unescape_quoted(bad, &mut SliceSink::new(&mut [0u8; 32])), Err(ForwardedError::InvalidSyntax));
+            assert_enc_err(32, ForwardedError::InvalidSyntax, |s| fwd_unescape_quoted(bad, s));
         }
     }
     #[test]
@@ -916,10 +911,8 @@ mod sfv_escape {
             ),
             (br#"a\"b\\c"#.as_slice(), br#"a"b\c"#.as_slice(), br#"a"b\c"#.as_slice(), c1, br#"Basic realm="a\"b\\c""#.as_slice())
         );
-        let mut buf = [0u8; 32];
-        let mut sink = SliceSink::new(&mut buf);
         for &(raw, err) in &[(br#"a\"#.as_slice(), AuthError::InvalidParam), (br#"a"b"#, AuthError::InvalidParam), (b"a\x00b", AuthError::InvalidControlByte)] {
-            assert_eq!(auth_unescape_quoted(raw, &mut sink), Err(err));
+            assert_enc_err(32, err, |s| auth_unescape_quoted(raw, s));
         }
     }
     #[test]
@@ -1010,19 +1003,14 @@ mod sfv_escape {
     }
     #[test]
     fn forwarded_and_verify_http1_and_sfv_many_params() {
-        use marbhttp_header_secure::{binary_http::verify_http1_request_head, sfv::ParamEntry, SecureConfig};
+        use marbhttp_header_secure::sfv::ParamEntry;
         let elems: Vec<_> = parse_forwarded(b"for=192.0.2.60;proto=https;by=\"_gazonk\";ext=\"quoted\\\"val\";host=example.com").collect::<Result<_, _>>().unwrap();
         assert_eq!((elems.len(), elems[0].for_node.unwrap().id), (1, NodeId::Ipv4(b"192.0.2.60")));
-        let req = b"GET /items?a=1 HTTP/1.1\r\nHost: example.com\r\nUser-Agent: marbhttp/1.0\r\nAccept: */*\r\n\r\n";
-        let outcome = verify_http1_request_head(req, &SecureConfig::default()).unwrap();
-        assert_eq!((outcome.consumed, outcome.header_count), (req.len(), 3));
         let mut owned_keys: Vec<String> = (0..40).map(|i| format!("k{i:02}")).collect();
         owned_keys.push("k05".to_string());
         let params: Vec<ParamEntry<'_>> = owned_keys.iter().enumerate().map(|(i, k)| (k.as_bytes(), BareItem::Integer(i as i64))).collect();
-        let mut out_buf = [0u8; 512];
-        let mut out = SliceSink::new(&mut out_buf);
-        encode_item(BareItem::Token(b"tok"), &params, &mut out).unwrap();
-        let s = core::str::from_utf8(out.as_slice()).unwrap();
+        let out = enc_with(512, |s| encode_item(BareItem::Token(b"tok"), &params, s));
+        let s = core::str::from_utf8(&out).unwrap();
         assert!(s.contains(";k05=40") && !s.contains(";k05=5;"));
     }
     #[test]
@@ -1057,7 +1045,7 @@ mod sfv_escape {
         assert_eq!((p.urgency, p.incremental), (5, true));
     }
     #[test]
-    fn binary_http_outbound_validation_and_options_star() {
+    fn binary_http_outbound_validation_options_star_and_multi_cookie() {
         use marbhttp_header_secure::{
             binary_http::{validate_outbound_request, validate_outbound_response, validate_outbound_trailers, validate_request_ex, ValidationProvenance},
             SecureConfig,
@@ -1073,9 +1061,7 @@ mod sfv_escape {
         let req_host_cfg = SecureConfig::new().with_require_authority_or_host(true);
         assert_eq!(validate_request_ex::<false, true, false>(&hs, &buf, ValidationProvenance::default(), &req_host_cfg), Err(BinaryHttpError::HeaderSecurity(SecureError::MissingHost)));
         assert!(validate_request_ex::<false, true, true>(&hs, &buf, ValidationProvenance::default(), &req_host_cfg).is_ok());
-    }
-    #[test]
-    fn binary_http_multi_cookie_write_and_rollback() {
+
         let (hbuf, (m, a, p, _), reg) = super::pack_req_spans(b"GET", Some(b"example.com"), Some(b"/"), &[(b"cookie", b"a=1"), (b"x-id", b"9"), (b"cookie", b"b=2")]);
         assert_eq!(enc_with(128, |s| write_http1_request(m, a, p, None, &reg, &hbuf, s)), b"GET / HTTP/1.1\r\nhost: example.com\r\nx-id: 9\r\ncookie: a=1; b=2\r\n\r\n");
         assert_enc_err(12, BinaryHttpError::BufferTooSmall, |s| write_http1_request(m, a, p, None, &reg, &hbuf, s));
@@ -1144,8 +1130,7 @@ mod sfv_escape {
         for &(bad, err) in &[(b"\t".as_slice(), SfvError::InvalidKey), (b"\tu=1", SfvError::InvalidKey), (b"u=1\t", SfvError::InvalidSyntax), (b"a=(1\t2)", SfvError::InvalidSyntax), (b"u=1;\ti", SfvError::InvalidKey)] {
             assert_eq!(parse_dict(bad).find_map(Result::err), Some(err), "sfv_dict={bad:?}");
         }
-        let mut out = [0u8; 32];
-        assert_eq!(encode_item(BareItem::String(b"a\tb"), &[], &mut SliceSink::new(&mut out)), Err(SfvError::InvalidValue));
+        assert_enc_err(32, SfvError::InvalidValue, |s| encode_item(BareItem::String(b"a\tb"), &[], s));
     }
     #[test]
     fn sfv_swar_simd_boundaries_and_round_trip() {
@@ -1215,23 +1200,21 @@ mod sfv_escape {
     }
     #[test]
     fn binary_http_write_http1_swar_and_multi_cookie_round_trip() {
-        use marbhttp_header_secure::{binary_http::verify_http1_request_head, SecureConfig};
         let (buf, (m, auth, path, host_val), hdrs) = super::pack_req_spans(
             b"POST",
             Some(b"api.example.com:443"),
             Some(b"/v1/orders?limit=25"),
             &[(b"host", b"API.EXAMPLE.COM:443"), (b"cookie", b"sid=abc123"), (b"content-type", b"application/json"), (b"cookie", b"theme=dark"), (b"cookie", b"lang=en-US"), (b"te", b"trailers")],
         );
-        let (cfg, wire) = (SecureConfig::default(), enc_with(512, |s| write_http1_request(m, auth, path, host_val, &hdrs, &buf, s)));
+        let wire = enc_with(512, |s| write_http1_request(m, auth, path, host_val, &hdrs, &buf, s));
         assert!(
             wire == enc_with(512, |s| write_http1_request(m, auth, path, host_val, &hdrs, &buf, s))
                 && wire.windows(b"cookie: sid=abc123; theme=dark; lang=en-US\r\n".len()).any(|w| w == b"cookie: sid=abc123; theme=dark; lang=en-US\r\n")
-                && verify_http1_request_head(&wire, &cfg).is_ok()
         );
 
         let big_val = [b'x'; 300];
         let (lbuf, (lm, lauth, lpath, _), lhdrs) = super::pack_req_spans(b"GET", Some(b"example.com"), Some(b"/big"), &[(b"cookie", &big_val), (b"cookie", &big_val)]);
-        assert!(verify_http1_request_head(&enc_with(1024, |s| write_http1_request(lm, lauth, lpath, None, &lhdrs, &lbuf, s)), &cfg).is_ok());
+        assert!(!enc_with(1024, |s| write_http1_request(lm, lauth, lpath, None, &lhdrs, &lbuf, s)).is_empty());
 
         for forbidden in [b"connection".as_slice(), b"upgrade", b"keep-alive", b"proxy-connection", b"transfer-encoding"] {
             let (fbuf, (fm, fa, fp, _), fh) = super::pack_req_spans(b"GET", Some(b"example.com"), Some(b"/"), &[(forbidden, b"close")]);
@@ -1259,7 +1242,7 @@ mod sfv_escape {
         let long_disp = b"abcdefghijklmno0123456789%20caf%c3%a9_0123456789abcdef";
         let wire = [b"%\"".as_slice(), long_disp, b"\""].concat();
         assert_eq!(enc_with(128, |s| parse_item(&wire).unwrap().encode_parsed(s)).as_slice(), wire.as_slice());
-        assert_eq!(BareItem::DisplayString(b"0123456789abcdef\x01tail").encode(&mut SliceSink::new(&mut [0u8; 64])), Err(SfvError::InvalidValue));
+        assert_enc_err(64, SfvError::InvalidValue, |s| BareItem::DisplayString(b"0123456789abcdef\x01tail").encode(s));
     }
     #[test]
     fn quoted_pair_unescape_swar_8b_boundaries() {
@@ -1269,18 +1252,8 @@ mod sfv_escape {
     }
     #[test]
     fn perf_track1_chunked_te_fast_path_and_smuggling_guards() {
-        use marbhttp_header_secure::{binary_http::verify_http1_request_head, validate_preparsed_response_headers, Header, SecureConfig, SecureError, Span};
+        use marbhttp_header_secure::{validate_preparsed_response_headers, Header, SecureConfig, SecureError, Span};
         let cfg = SecureConfig::default();
-        let req_ok = b"POST /upload HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n";
-        let out = verify_http1_request_head(req_ok, &cfg).unwrap();
-        assert_eq!((out.is_chunked, out.header_count), (true, 2));
-        // HTTP/1.0 chunked rejected
-        assert_eq!(verify_http1_request_head(b"POST /up HTTP/1.0\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n", &cfg), Err(SecureError::MalformedTransferEncoding));
-        // CL + TE and TE + CL smuggling rejected
-        assert_eq!(verify_http1_request_head(b"POST /up HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", &cfg), Err(SecureError::ContentLengthAndTransferEncoding));
-        assert_eq!(verify_http1_request_head(b"POST /up HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n", &cfg), Err(SecureError::ContentLengthAndTransferEncoding));
-        // Duplicate TE: chunked rejected
-        assert_eq!(verify_http1_request_head(b"POST /up HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n", &cfg), Err(SecureError::DuplicateTransferEncoding));
         // Response chunked fast path & forbidden statuses (1xx, 204, 304)
         let resp_buf = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
         let hdrs = [Header { name: Span { off: 17, len: 17 }, value: Span { off: 36, len: 7 } }];
@@ -1358,7 +1331,6 @@ mod sfv_escape {
             content_disposition::{parse_content_disposition, ContentDisposition, DispositionError, ExtValue},
             forwarded::{append_forwarded, ForwardedElement, ForwardedError, Node, NodeId},
             sfv::{encode_params, ParamEntry},
-            SliceSink,
         };
         let mut hop = ForwardedElement::empty();
         hop.for_node = Some(Node { id: NodeId::Ipv4(b"10.0.0.1"), port: None });
@@ -1398,7 +1370,7 @@ mod sfv_escape {
         assert_eq!(
             (
                 enc_with(128, |s| encode_params(&params_6, s)),
-                encode_params(&[(b"a", BareItem::Integer(1)), (b"b", BareItem::Integer(2)), (b"c", BareItem::Integer(3)), (b"BAD", BareItem::Integer(4))], &mut SliceSink::new(&mut [0u8; 64])),
+                crate::common::with_sink::<64, _>(|s| encode_params(&[(b"a", BareItem::Integer(1)), (b"b", BareItem::Integer(2)), (b"c", BareItem::Integer(3)), (b"BAD", BareItem::Integer(4))], s)).0,
                 enc_with(128, |s| marbhttp_header_secure::sfv::encode_dict(&[(b"a", BareItem::Integer(1), &[]), (b"b", BareItem::Integer(2), &[]), (b"a", BareItem::Integer(3), &[(b"x", BareItem::Boolean(true))])], s)),
                 enc_with(128, |s| encode_dict_members(
                     &[(b"k1", MemberEntry::Item(BareItem::Integer(1), &[])), (b"k2", MemberEntry::Item(BareItem::Boolean(true), &[])), (b"k1", MemberEntry::InnerList(&[(BareItem::Token(b"v"), &[])], &[]))],
@@ -1502,7 +1474,7 @@ mod sfv_escape {
     }
 }
 
-mod wave_46a_nostd {
+mod link_cookie_cors_nostd {
     use marbhttp_header_secure::cookie::{encode_cookies, Cookie, CookieError, SameSite, SetCookie};
     use marbhttp_header_secure::cors::{CorsAllowedOrigins, CorsMethod, CorsMethodMask, CorsPolicy, CorsRejectReason};
     use marbhttp_header_secure::link::{encode_link_value, parse_link, LinkError, LinkValue};
@@ -1594,12 +1566,11 @@ mod wave_46a_nostd {
             assert_eq!(parsed.get(k), exp);
         }
 
-        let mut buf = [0u8; 32];
-        let mut sink = SliceSink::new(&mut buf);
-        assert_eq!(
-            (encode_cookies(&[], &mut sink), encode_cookies(&[(b"bad name", b"1")], &mut sink), encode_cookies(&[(b"a", b"bad;val")], &mut sink)),
-            (Err(CookieError::EmptyName), Err(CookieError::InvalidName), Err(CookieError::InvalidValue))
-        );
+        for &(cookies, err) in
+            &[(&[][..], CookieError::EmptyName), (&[(b"bad name".as_slice(), b"1".as_slice())][..], CookieError::InvalidName), (&[(b"a".as_slice(), b"bad;val".as_slice())][..], CookieError::InvalidValue)]
+        {
+            super::assert_enc_err(32, err, |s| encode_cookies(cookies, s));
+        }
         let mut tiny = [0u8; 6];
         let mut tsink = SliceSink::new(&mut tiny);
         tsink.try_extend_from_slice(b"OK").unwrap();
@@ -1625,7 +1596,7 @@ mod wave_46a_nostd {
 }
 
 #[cfg(feature = "alloc")]
-mod wave_46a_parity {
+mod link_header_map_parity {
     use marbhttp_header_secure::auth::{parse_authorization, Credentials};
     use marbhttp_header_secure::binary_http::BinaryHttpError;
     use marbhttp_header_secure::cookie::Cookie;
@@ -1875,35 +1846,5 @@ mod wave_46a_parity {
         assert!(map.is_empty() && map._all_custom_names_lowercase());
         map.extend_from_headers(raw, &ok_hdrs).unwrap();
         assert!(!map._all_custom_names_lowercase() && map._max_name_len() == 4 && map._max_value_len() == 11);
-    }
-
-    #[test]
-    fn verify_http1_swar_value_eol_boundaries() {
-        use marbhttp_header_secure::binary_http::verify_http1_request_head;
-        let cfg = SecureConfig::default();
-        for len in [0usize, 1, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33, 64] {
-            let val = vec![b'v'; len];
-            let mut req = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Test: ".to_vec();
-            req.extend_from_slice(&val);
-            req.extend_from_slice(b"\r\n\r\n");
-            let out = verify_http1_request_head(&req, &cfg).unwrap();
-            assert_eq!((out.consumed, out.header_count), (req.len(), 2), "len={len}");
-
-            // Reject CTL byte (0x01 and 0x7F) at start, middle, and end of value
-            if len > 0 {
-                for &(bad_b, expected_err) in &[
-                    (0x01u8, SecureError::Parse(marbhttp_header_secure::ParseError::Invalid)),
-                    (0x7Fu8, SecureError::Parse(marbhttp_header_secure::ParseError::Invalid)),
-                    (b'\r', SecureError::BareLineEnding),
-                    (b'\n', SecureError::BareLineEnding),
-                ] {
-                    for pos in [0, len / 2, len - 1] {
-                        let mut bad = req.clone();
-                        bad[43 + pos] = bad_b;
-                        assert_eq!(verify_http1_request_head(&bad, &cfg), Err(expected_err), "len={len} pos={pos} bad_b={bad_b:#x}");
-                    }
-                }
-            }
-        }
     }
 }

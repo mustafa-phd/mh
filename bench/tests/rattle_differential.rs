@@ -4123,3 +4123,516 @@ fn diff_wave115b_cookie_auth_http_sig_stateful_vs_marbhttp_header_secure() {
     assert_eq!(rt_as::http_sig_base_encode_len_loop(&comp_lens, &val_lens, params_val_len, base_out.len()), Some(base_out.len()));
     assert_eq!(rt_as::http_sig_base_encode_len_loop(&comp_lens, &val_lens, params_val_len, base_out.len() - 1), None);
 }
+
+#[test]
+fn diff_wave116_zstd_brotli_deflate_stateful_vs_marbhttp_body() {
+    use marbhttp_body::codec::{BoundedDecoder, ContentEncoding, DeflateDecoder, GzipDecoder, GzipEncoder, ZlibDecoder, ZlibEncoder, ZstdDecoder, ZstdEncoder};
+    use marbhttp_body::StreamCodec;
+    use rattle::body_codecs_lz77_contracts as rt_lz;
+    use rattle::body_decompression_contracts as rt_dec;
+
+    // 1. `zstd_block_header_chain_scan` vs live `ZstdEncoder` + `ZstdDecoder`.
+    let mut zenc = ZstdEncoder::new();
+    let mut zwire = [0u8; 256];
+    let zpayload = b"wave116 zstd block chain stateful parity test";
+    let zep = zenc.process(zpayload, &mut zwire, true).expect("zstd encode");
+    let frame = &zwire[..zep.produced];
+    let (_, hdr_len) = rt_lz::zstd_parse_frame_header_slice(frame, 1 << 20).expect("zstd frame header");
+    let (blocks, consumed) = rt_lz::zstd_block_header_chain_scan(&frame[hdr_len..], 131_072).expect("zstd block scan");
+    assert!(blocks >= 1);
+    assert!(consumed <= frame.len() - hdr_len);
+    let mut zdec = ZstdDecoder::new();
+    let mut zout = [0u8; 256];
+    let zdp = zdec.process(frame, &mut zout, true).expect("zstd decode");
+    assert_eq!(&zout[..zdp.produced], zpayload);
+    // Reserved block type 3 must be rejected.
+    assert_eq!(rt_lz::zstd_block_header_chain_scan(&[0x07, 0x00, 0x00], 131_072), None);
+
+    // 2. `zstd_rle_and_raw_literals_header_scan` & `zstd_repeat_offset_sequence_step`.
+    let raw_lit_hdr = [0x28u8, b'a', b'b', b'c', b'd', b'e']; // lit_type=0 (raw), size_fmt=0, regen_size=5
+    assert_eq!(rt_lz::zstd_rle_and_raw_literals_header_scan(&raw_lit_hdr), Some((0, 5, 1)));
+    let rle_lit_hdr = [0x29u8, b'x']; // lit_type=1 (RLE), regen_size=5, 1-byte payload
+    assert_eq!(rt_lz::zstd_rle_and_raw_literals_header_scan(&rle_lit_hdr), Some((1, 5, 1)));
+    assert_eq!(rt_lz::zstd_rle_and_raw_literals_header_scan(&[]), None);
+    assert_eq!(rt_lz::zstd_rle_and_raw_literals_header_scan(&[0x02, 0x00]), None);
+
+    assert_eq!(rt_lz::zstd_repeat_offset_sequence_step(&[4, 0, 2], &[10, 1, 2], 1, 4, 8, 64), Some((7, 1, 4)));
+    assert_eq!(rt_lz::zstd_repeat_offset_sequence_step(&[4], &[0], 1, 4, 8, 64), None);
+    assert_eq!(rt_lz::zstd_repeat_offset_sequence_step(&[0], &[3], 1, 4, 8, 64), None);
+
+    // 3. `brotli_uncompressed_metablock_scan`, `brotli_inverse_mtf_transform_verify`,
+    //    `brotli_prefix_code_kraft_check`, `brotli_block_type_switch_loop`.
+    assert_eq!(rt_lz::brotli_uncompressed_metablock_scan(&[0, 1], &[1, 1], &[128, 64], 512), Some((2, 192)));
+    assert_eq!(rt_lz::brotli_uncompressed_metablock_scan(&[1, 0], &[1, 1], &[10, 10], 512), None);
+    assert_eq!(rt_lz::brotli_uncompressed_metablock_scan(&[0], &[1], &[10], 512), None);
+
+    assert_eq!(rt_lz::brotli_inverse_mtf_transform_verify(&[0, 1, 1, 0], 4), Some(1));
+    assert_eq!(rt_lz::brotli_inverse_mtf_transform_verify(&[5], 3), None);
+
+    assert_eq!(rt_lz::brotli_prefix_code_kraft_check(&[1, 1]), Some((2, 32_768)));
+    assert_eq!(rt_lz::brotli_prefix_code_kraft_check(&[2, 2, 2, 2]), Some((4, 32_768)));
+    assert_eq!(rt_lz::brotli_prefix_code_kraft_check(&[0, 5, 0]), Some((1, 1024)));
+    assert_eq!(rt_lz::brotli_prefix_code_kraft_check(&[2, 2]), None);
+    assert_eq!(rt_lz::brotli_prefix_code_kraft_check(&[16]), None);
+
+    assert_eq!(rt_lz::brotli_block_type_switch_loop(&[1, 0, 4], 4), Some((2, 0)));
+    assert_eq!(rt_lz::brotli_block_type_switch_loop(&[6], 4), None);
+
+    // 4. `deflate_stored_blocks_frame_scan` vs live `DeflateDecoder`.
+    let stored_frame = [0x01u8, 0x05, 0x00, 0xFA, 0xFF, b'h', b'e', b'l', b'l', b'o'];
+    assert_eq!(rt_lz::deflate_stored_blocks_frame_scan(&stored_frame, 64), Some((1, 5)));
+    let mut ddec = DeflateDecoder::new();
+    let mut dout = [0u8; 32];
+    let ddp = ddec.process(&stored_frame, &mut dout, true).expect("deflate stored decode");
+    assert_eq!(&dout[..ddp.produced], b"hello");
+    assert_eq!(rt_lz::deflate_stored_blocks_frame_scan(&[0x01, 0x05, 0x00, 0x00, 0x00, 1, 2, 3, 4, 5], 64), None);
+
+    // 5. `zlib_header_and_adler32_scan` vs live `ZlibEncoder` + `ZlibDecoder`.
+    let mut zl_enc = ZlibEncoder::new();
+    let mut zl_wire = [0u8; 128];
+    let zl_payload = b"wave116 zlib adler32 parity";
+    let zl_ep = zl_enc.process(zl_payload, &mut zl_wire, true).expect("zlib encode");
+    let zl_frame = &zl_wire[..zl_ep.produced];
+    let rt_adler = rt_lz::zlib_header_and_adler32_scan(&zl_frame[..2], zl_payload).expect("zlib header + adler32");
+    let wire_adler = u32::from_be_bytes([zl_frame[zl_frame.len() - 4], zl_frame[zl_frame.len() - 3], zl_frame[zl_frame.len() - 2], zl_frame[zl_frame.len() - 1]]);
+    assert_eq!(rt_adler, wire_adler);
+    let mut zl_dec = ZlibDecoder::new();
+    let mut zl_out = [0u8; 128];
+    let zl_dp = zl_dec.process(zl_frame, &mut zl_out, true).expect("zlib decode");
+    assert_eq!(&zl_out[..zl_dp.produced], zl_payload);
+    assert_eq!(rt_lz::zlib_header_and_adler32_scan(&[0x78, 0x00], b"abc"), None);
+
+    // 6. `gzip_member_header_and_crc_bounds` vs live `GzipEncoder` + `GzipDecoder`.
+    let mut gz_enc = GzipEncoder::new();
+    let mut gz_wire = [0u8; 128];
+    let gz_payload = b"wave116 gzip header bounds parity";
+    let gz_ep = gz_enc.process(gz_payload, &mut gz_wire, true).expect("gzip encode");
+    let gz_frame = &gz_wire[..gz_ep.produced];
+    let (gz_hlen, gz_plen) = rt_lz::gzip_member_header_and_crc_bounds(gz_frame).expect("gzip bounds");
+    assert_eq!(gz_hlen + gz_plen + 8, gz_frame.len());
+    let mut gz_dec = GzipDecoder::new();
+    let mut gz_out = [0u8; 128];
+    let gz_dp = gz_dec.process(gz_frame, &mut gz_out, true).expect("gzip decode");
+    assert_eq!(&gz_out[..gz_dp.produced], gz_payload);
+    assert_eq!(rt_lz::gzip_member_header_and_crc_bounds(&[0x1F, 0x8B, 8, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), None);
+
+    // 7. `content_encoding_chain_validate_loop` vs live `ContentEncoding::from_token`.
+    for &(hdr, expected) in &[(&b"gzip, br"[..], Some(2)), (&b"zstd"[..], Some(1)), (&b"gzip, deflate, br"[..], Some(3)), (&b""[..], None), (&b"gzip,"[..], None), (&b"bad/tok"[..], None)] {
+        assert_eq!(rt_dec::content_encoding_chain_validate_loop(hdr, 4), expected);
+        if expected.is_some() {
+            for tok in hdr.split(|&b| b == b',') {
+                let t = tok.trim_ascii();
+                assert!(ContentEncoding::from_token(t).is_ok());
+            }
+        }
+    }
+
+    // 8. `bounded_decoder_progress_stream_loop` vs live `BoundedDecoder`.
+    let mut bdec = BoundedDecoder::new(ZlibDecoder::new(), DecompressionGuardConfig::new().with_max_output_bytes(128));
+    let mut bout = [0u8; 128];
+    let bp = bdec.process(zl_frame, &mut bout, true).expect("bounded decode");
+    assert_eq!(rt_dec::bounded_decoder_progress_stream_loop(&[zl_frame.len()], &[bp.consumed], &[bout.len()], &[bp.produced], 128), Some((bp.consumed, bp.produced)));
+    assert_eq!(rt_dec::bounded_decoder_progress_stream_loop(&[10], &[11], &[64], &[5], 128), None);
+
+    // 9. `lz77_window_copy_overlap_bounds` & `crc32_chunked_fold_length_loop`.
+    assert_eq!(rt_dec::lz77_window_copy_overlap_bounds(&[4, 2], &[3, 5], &[2, 6], 32_768, 64), Some(14));
+    assert_eq!(rt_dec::lz77_window_copy_overlap_bounds(&[2], &[4], &[5], 32_768, 64), None);
+    let mut rng = Rng::new(0x1160_C320);
+    for _ in 0..32 {
+        let len = (rng.next_u64() % 200) as usize;
+        let data = vec![0xA5u8; len];
+        let (b64, w8, tail) = rt_dec::crc32_chunked_fold_length_loop(&data);
+        assert_eq!(b64 * 64 + w8 * 8 + tail, len);
+        assert!(tail < 8);
+    }
+}
+
+#[test]
+fn diff_wave116_uri_range_stateful_vs_marbhttp_header_secure() {
+    use marbhttp_header_secure::link::parse_link_each;
+    use marbhttp_header_secure::origin::payload_len as origin_payload_len;
+    use rattle::uri_range_contracts as rt;
+
+    // 1. `uri_form_decode_output_len_scan` vs live `form_decode_cow`.
+    for &inp in &[&b"hello+world"[..], &b"a%20b%2Fc"[..], &b"plain=1&x=2"[..], &b"bad%2G"[..], &b"bad%2"[..]] {
+        let rt_res = rt::uri_form_decode_output_len_scan(inp);
+        let rust_res = form_decode_cow(inp);
+        assert_eq!(rt_res.is_some(), rust_res.is_ok(), "form decode parity for {:?}", String::from_utf8_lossy(inp));
+        if let (Some(rlen), Ok(decoded)) = (rt_res, rust_res) {
+            assert_eq!(rlen, decoded.len());
+        }
+    }
+
+    // 2. `uri_authority_host_port_scan` vs live `parse_authority_bytes`.
+    for &auth in &[&b"example.com"[..], &b"api.example.com:8443"[..], &b"localhost:65535"[..], &b"bad:65536"[..], &b"bad:"[..], &b":80"[..]] {
+        let rt_res = rt::uri_authority_host_port_scan(auth);
+        let rust_res = parse_authority_bytes(auth);
+        assert_eq!(rt_res.is_some(), rust_res.is_ok(), "authority parity for {:?}", String::from_utf8_lossy(auth));
+        if let (Some((hend, port, has_port)), Ok(parsed)) = (rt_res, rust_res) {
+            assert_eq!(parsed.host_slice(auth), &auth[..hend]);
+            assert_eq!(parsed.port(), if has_port { Some(port as u16) } else { None });
+        }
+    }
+
+    // 3. `uri_scheme_and_origin_scan` vs live `origin::payload_len`.
+    for &(orig, ok) in &[(&b"https://example.com"[..], true), (&b"http://localhost:8080"[..], true), (&b"1bad://host"[..], false), (&b"https://"[..], false), (&b"https://h:99999"[..], false)] {
+        let rt_res = rt::uri_scheme_and_origin_scan(orig);
+        assert_eq!(rt_res.is_some(), ok);
+        if ok {
+            assert!(origin_payload_len(&[orig]).is_ok());
+        }
+    }
+
+    // 4. `byte_range_list_parse_loop` vs live `parse_byte_ranges_into` & `byte_range_coalesce_overlap_loop`.
+    for &(hdr, expected_cnt) in
+        &[(&b"bytes=0-499"[..], Some(1)), (&b"bytes=0-99, 200-299, -50"[..], Some(3)), (&b"bytes=500-"[..], Some(1)), (&b"bytes=200-100"[..], None), (&b"bytes=-"[..], None), (&b"items=0-10"[..], None)]
+    {
+        let rt_res = rt::byte_range_list_parse_loop(hdr, 8);
+        assert_eq!(rt_res, expected_cnt);
+        let mut out = [ByteRangeSpec::Suffix(0); 8];
+        let rust_res = parse_byte_ranges_into(hdr, &mut out);
+        assert_eq!(rust_res.ok(), expected_cnt);
+    }
+    assert_eq!(rt::byte_range_coalesce_overlap_loop(&[0, 5, 20, 21], &[10, 15, 25, 30]), Some((2, 27)));
+    assert_eq!(rt::byte_range_coalesce_overlap_loop(&[10, 5], &[12, 8]), None);
+
+    // 5. `link_header_entries_scan_loop` vs live `parse_link_each`.
+    for &(hdr, expected) in
+        &[(&b"</next>; rel=\"next\", </prev>; rel=\"prev\""[..], Some(2)), (&b"<https://example.com/a>; title=\"a, b\""[..], Some(1)), (&b"</bad; rel=next"[..], None), (&b"</unterm>; title=\"abc"[..], None)]
+    {
+        let rt_res = rt::link_header_entries_scan_loop(hdr, 8);
+        assert_eq!(rt_res, expected);
+        let rust_res = parse_link_each(hdr, |_| {});
+        assert_eq!(rust_res.ok(), expected);
+    }
+
+    // 6. `redirect_header_strip_filter_loop` vs live `sanitize_redirect_headers`.
+    let tags = [0u8, 1, 2];
+    for &(rel_tag, from_uri, to_uri) in &[(0u8, b"https://example.com/a".as_slice(), b"https://example.com/b".as_slice()), (2u8, b"https://example.com/a".as_slice(), b"https://other.test/b".as_slice())] {
+        let (kept, stripped) = rt::redirect_header_strip_filter_loop(&tags, rel_tag);
+        let mut hmap = HeaderMap::new();
+        hmap.append(b"accept", b"*/*").expect("append accept");
+        hmap.append(b"authorization", b"Bearer x").expect("append auth");
+        hmap.append(b"cookie", b"a=1").expect("append cookie");
+        sanitize_redirect_headers(&mut hmap, from_uri, to_uri).expect("sanitize redirect");
+        assert_eq!(kept, hmap.len());
+        assert_eq!(kept + stripped, 3);
+    }
+
+    // 7. `uri_ipv4_dotted_quad_scan` vs live `parse_ipv4_addr`.
+    for &ip in &[&b"127.0.0.1"[..], &b"192.168.0.255"[..], &b"0.0.0.0"[..], &b"01.2.3.4"[..], &b"256.0.0.1"[..], &b"1.2.3"[..]] {
+        let rt_res = rt::uri_ipv4_dotted_quad_scan(ip);
+        let rust_res = parse_ipv4_addr(ip);
+        assert_eq!(rt_res.is_some(), rust_res.is_some(), "ipv4 parity for {:?}", String::from_utf8_lossy(ip));
+        if let (Some(packed), Some(addr)) = (rt_res, rust_res) {
+            assert_eq!(packed, u32::from(addr));
+        }
+    }
+
+    // 8. `uri_percent_encode_needed_scan` alongside `normalize_path_cow`.
+    assert!(normalize_path_cow(b"/api/v1/items").is_ok());
+    assert_eq!(rt::uri_percent_encode_needed_scan(b"/api/v1/items", 64), Some((13, 0)));
+    assert_eq!(rt::uri_percent_encode_needed_scan(b"/a b?c", 64), Some((10, 2)));
+    assert_eq!(rt::uri_percent_encode_needed_scan(b"/a b?c", 9), None);
+}
+
+#[test]
+fn diff_wave116_qpack_hpack_huffman_stateful_vs_marbhttp() {
+    use marbhttp_header_secure::huffman::huffman_encode;
+    use rattle::header_compression_contracts as rt;
+
+    // 1. `hpack_prefixed_int_decode_slice` & `qpack_prefixed_int_decode_slice` vs live `decode_prefixed_int`.
+    let int_cases: &[(&[u8], u8)] = &[(&[0x0A], 5), (&[0x1F, 0x9A, 0x0A], 5), (&[0xFF, 0x00], 8), (&[0x7F, 0x80, 0x01], 7), (&[0x1F, 0x80], 5)];
+    for &(buf, pbits) in int_cases {
+        let rt_h = rt::hpack_prefixed_int_decode_slice(buf, 0, pbits);
+        let rt_q = rt::qpack_prefixed_int_decode_slice(buf, 0, pbits);
+        let rust_q = decode_prefixed_int(buf, pbits);
+        assert_eq!(rt_q.is_some(), rust_q.is_ok());
+        assert_eq!(rt_h, rt_q);
+        if let (Some((v, pos)), Ok((rv, rpos))) = (rt_q, rust_q) {
+            assert_eq!((v, pos), (rv, rpos));
+        }
+    }
+
+    // 2. `qpack_decoder_stream_inst_scan` (Section Ack + Stream Cancel + Insert Count Increment).
+    assert_eq!(rt::qpack_decoder_stream_inst_scan(&[0x84, 0x48, 0x03]), Some((1, 1, 3)));
+    // Zero insert count increment (`0x00`) is a QPACK_DECODER_STREAM_ERROR.
+    assert_eq!(rt::qpack_decoder_stream_inst_scan(&[0x00]), None);
+
+    // 3. `qpack_field_section_prefix_and_lines_scan` vs live `QpackEncoder` + `QpackDecoder`.
+    let mut qenc = QpackEncoder::new(0, false);
+    let mut sec = Vec::new();
+    let qhdrs = [(b":method".as_slice(), b"GET".as_slice()), (b":path".as_slice(), b"/wave116".as_slice()), (b"x-custom".as_slice(), b"val".as_slice())];
+    qenc.encode_field_section(&qhdrs, &mut sec, None);
+    let mut qdec = QpackDecoder::new(0, 0);
+    let mut qscratch = QpackScratch::new();
+    qdec.decode_field_section(&sec, &mut qscratch, 65_536).expect("qpack decode");
+    assert_eq!(rt::qpack_field_section_prefix_and_lines_scan(&sec, 16), Some(qhdrs.len()));
+    assert_eq!(rt::qpack_field_section_prefix_and_lines_scan(&sec, 2), None);
+
+    // 4. `hpack_encode_header_list_size_loop` & `hpack_dynamic_table_resize_sequence` vs live HPACK.
+    let mut henc = HpackEncoder::new(4096);
+    let mut hdec = HpackDecoder::new(4096);
+    let mut hbuf = Vec::new();
+    henc.encode_into(&qhdrs, &mut hbuf);
+    let mut hscratch = HeaderBlockScratch::new();
+    hdec.decode_into(&hbuf, &mut hscratch, 65_536).expect("hpack decode");
+    let nlens: Vec<usize> = qhdrs.iter().map(|(k, _)| k.len()).collect();
+    let vlens: Vec<usize> = qhdrs.iter().map(|(_, v)| v.len()).collect();
+    let expected_sz: usize = qhdrs.iter().map(|(k, v)| k.len() + v.len() + 32).sum();
+    assert_eq!(rt::hpack_encode_header_list_size_loop(&nlens, &vlens, 4096), Some(expected_sz));
+    assert_eq!(rt::hpack_encode_header_list_size_loop(&nlens, &vlens, expected_sz - 1), None);
+
+    assert_eq!(rt::hpack_dynamic_table_resize_sequence(&[1024, 512, 2048], 4096, 4096), Some((512, 2048)));
+    assert_eq!(rt::hpack_dynamic_table_resize_sequence(&[4097], 4096, 4096), None);
+
+    // 5. `qpack_blocked_stream_accounting_loop` & `qpack_static_index_batch_validate`.
+    assert_eq!(rt::qpack_blocked_stream_accounting_loop(&[0, 5, 3, 7], 4, 2), Some((2, 2)));
+    assert_eq!(rt::qpack_blocked_stream_accounting_loop(&[5, 6, 7], 4, 2), None);
+    assert_eq!(rt::qpack_static_index_batch_validate(&[1, 0, 1], &[17, 2, 98], 4, 10), Some((2, 1)));
+    assert_eq!(rt::qpack_static_index_batch_validate(&[1], &[99], 4, 10), None);
+    assert_eq!(rt::qpack_static_index_batch_validate(&[0], &[4], 4, 10), None);
+
+    // 6. `huffman_eos_padding_validate_slice` vs live `huffman_encode` + `huffman_decode`.
+    let raw = b"wave116-huffman";
+    let mut enc = Vec::new();
+    huffman_encode(raw, &mut enc);
+    let mut dec = Vec::new();
+    huffman_decode(&enc, &mut dec, 128).expect("huffman decode");
+    assert_eq!(dec, raw);
+    // Test valid 1-bit, 3-bit, and invalid 0-bit padding tails.
+    assert_eq!(rt::huffman_eos_padding_validate_slice(&[0x07], 5), Some(3));
+    assert_eq!(rt::huffman_eos_padding_validate_slice(&[0x05], 5), None);
+    assert_eq!(rt::huffman_eos_padding_validate_slice(&[0xFF], 0), None);
+}
+
+#[test]
+fn diff_wave116_chunked_http1_http2_stateful_vs_marbhttp() {
+    use rattle::chunked_body_contracts as rt_ch;
+    use rattle::http1_framing_contracts as rt_h1;
+    use rattle::http2_contracts as rt_h2;
+    use rattle::simd_header_contracts as rt_simd;
+
+    // 1. `h2_frame_stream_parse_loop` & `h2_settings_payload_validate_loop` vs live HTTP/2.
+    let mut h2_wire = Vec::new();
+    // SETTINGS frame (type=4, flags=0, sid=0, len=6): MAX_FRAME_SIZE = 16384
+    h2_wire.extend_from_slice(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0x40, 0]);
+    // PING frame (type=6, flags=0, sid=0, len=8)
+    h2_wire.extend_from_slice(&[0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(rt_h2::h2_frame_stream_parse_loop(&h2_wire, 16_384), Some((2, 14)));
+    // SETTINGS on non-zero stream must be rejected.
+    let bad_settings_sid = [0, 0, 0, 4, 0, 0, 0, 0, 1];
+    assert_eq!(rt_h2::h2_frame_stream_parse_loop(&bad_settings_sid, 16_384), None);
+
+    let settings_payload = [0u8, 2, 0, 0, 0, 0, 0, 5, 0, 0, 0x40, 0];
+    assert_eq!(rt_h2::h2_settings_payload_validate_loop(&settings_payload), Some(2));
+    let mut b64 = Vec::new();
+    let _b64_len = encode_base64url_no_pad(&settings_payload, &mut b64);
+    let mut dec_buf = Vec::new();
+    let dec_len = decode_http2_settings_into(&b64, 16_384, &mut dec_buf).expect("h2c settings decode");
+    assert_eq!(&dec_buf[..dec_len], &settings_payload);
+    assert_eq!(rt_h2::h2_settings_payload_validate_loop(&[0, 2, 0, 0, 0, 2]), None); // ENABLE_PUSH=2 invalid
+
+    // 2. `h2_flow_control_window_trace` & `h2_header_block_fragment_reassembly`.
+    assert_eq!(rt_h2::h2_flow_control_window_trace(&[0, 1, 0], &[1000, 500, 200], 65_535), Some(64_835));
+    assert_eq!(rt_h2::h2_flow_control_window_trace(&[1], &[0], 65_535), None);
+    assert_eq!(rt_h2::h2_flow_control_window_trace(&[0], &[70_000], 65_535), None);
+    assert_eq!(rt_h2::h2_header_block_fragment_reassembly(&[100, 80], &[10, 0], &[0, 1], 256), Some((2, 170)));
+    assert_eq!(rt_h2::h2_header_block_fragment_reassembly(&[100, 80], &[0, 4], &[0, 1], 256), None);
+
+    // 3. `h1_request_line_scan_slice` & `h1_header_block_lines_scan_slice` vs live `parse_request_secure_default`.
+    let raw_req = b"POST /api/v1/items HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n";
+    let mut parsed_req = Request::default();
+    let rust_out = match parse_request_secure_default(raw_req, &mut parsed_req).expect("h1 parse") {
+        SecureStatus::Complete(o) => o,
+        SecureStatus::Partial => panic!("expected complete request"),
+    };
+    let (ml, tl, mv, line_end) = rt_h1::h1_request_line_scan_slice(raw_req).expect("req line");
+    assert_eq!((ml, tl, mv), (4, 13, 1));
+    let (hcnt, head_end) = rt_h1::h1_header_block_lines_scan_slice(raw_req, line_end, 32).expect("header block");
+    assert_eq!((hcnt, head_end), (rust_out.header_count, rust_out.consumed));
+    assert_eq!(rt_h1::h1_request_line_scan_slice(b"GET / HTTP/2.0\r\n"), None);
+    assert_eq!(rt_h1::h1_header_block_lines_scan_slice(b"Bad Name: v\r\n\r\n", 0, 16), None);
+
+    // 4. `simd_find_colon_or_eol_scan` & `simd_validate_token_list_slice`.
+    assert_eq!(rt_simd::simd_find_colon_or_eol_scan(b"Host: example.com\r\n", 0, 19), (4, true));
+    assert_eq!(rt_simd::simd_find_colon_or_eol_scan(b"no-colon\r\n", 0, 10), (8, false));
+    assert_eq!(rt_simd::simd_validate_token_list_slice(b"gzip, deflate, br"), Some(3));
+    assert_eq!(rt_simd::simd_validate_token_list_slice(b"gzip, "), None);
+    assert_eq!(rt_simd::simd_validate_token_list_slice(b""), None);
+
+    // 5. `chunked_stream_frame_walk_slice` & `chunked_trailer_lines_validate_slice` vs live decoders.
+    let chunked_wire = b"5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\n\r\n";
+    let (cc, tb, cons) = rt_ch::chunked_stream_frame_walk_slice(chunked_wire, 1024, 4096).expect("chunked walk");
+    assert_eq!((cc, tb, cons), (2, 11, chunked_wire.len()));
+    let mut cdec = ChunkedDecoder::new(BodyConfig::default());
+    let mut pos = 0usize;
+    let mut decoded_body = Vec::new();
+    while pos < chunked_wire.len() {
+        match cdec.step(&chunked_wire[pos..]).expect("chunked step") {
+            Step::Data { consumed, data } => {
+                decoded_body.extend_from_slice(data);
+                pos += consumed;
+            }
+            Step::End { consumed, .. } => {
+                pos += consumed;
+                break;
+            }
+            Step::Incomplete { consumed } => {
+                pos += consumed;
+            }
+        }
+    }
+    assert_eq!(decoded_body, b"hello world");
+    assert_eq!(pos, cons);
+
+    let trailer_wire = b"0\r\nX-Checksum: abc123\r\nETag: \"v1\"\r\n\r\n";
+    let (tcnt, tend) = rt_ch::chunked_trailer_lines_validate_slice(trailer_wire, 3, 8).expect("trailer scan");
+    assert_eq!((tcnt, tend), (2, trailer_wire.len()));
+    let mut scdec = SecureChunkedDecoder::new(SecureBodyConfig::default());
+    let mut spos = 0usize;
+    let mut finished = false;
+    while spos < trailer_wire.len() {
+        match scdec.step(&trailer_wire[spos..]).expect("secure chunked step") {
+            Step::End { consumed, .. } => {
+                spos += consumed;
+                finished = true;
+                break;
+            }
+            Step::Data { consumed, .. } | Step::Incomplete { consumed } => {
+                spos += consumed;
+            }
+        }
+    }
+    assert!(finished);
+    assert_eq!(spos, tend);
+}
+
+#[test]
+fn diff_wave116_multipart_stateful_vs_marbhttp_body() {
+    use marbhttp_header_secure::content_disposition::ContentDisposition;
+    use rattle::multipart_contracts as rt;
+
+    // 1. `multipart_boundary_token_validate_slice` vs live `MultipartDecoder::new`.
+    for &(bnd, expected) in &[(&b"simple-boundary_1"[..], Some(false)), (&b"bnd=with/quotes"[..], Some(true)), (&b"trailing "[..], None), (&b""[..], None)] {
+        let rt_res = rt::multipart_boundary_token_validate_slice(bnd);
+        assert_eq!(rt_res, expected);
+        assert_eq!(MultipartDecoder::new(bnd, MultipartConfig::default()).is_ok(), expected.is_some());
+    }
+
+    // 2. `multipart_part_headers_scan_slice` & `multipart_field_rules_budget_loop`.
+    let part_hdrs = b"Content-Disposition: form-data; name=\"file\"\r\nContent-Type: text/plain\r\n\r\nBODY";
+    assert_eq!(rt::multipart_part_headers_scan_slice(part_hdrs, 0, 8), Some((2, 73)));
+    assert_eq!(rt::multipart_part_headers_scan_slice(part_hdrs, 0, 1), None);
+
+    let _rules = MultipartConstraints::allowlist().with_field_limit(b"a", 100).with_field_limit(b"b", 200);
+    assert_eq!(rt::multipart_field_rules_budget_loop(&[50, 150], &[100, 200], &[1, 1], true, 500), Some(200));
+    assert_eq!(rt::multipart_field_rules_budget_loop(&[50, 150], &[100, 200], &[1, 0], true, 500), None);
+    assert_eq!(rt::multipart_field_rules_budget_loop(&[101], &[100], &[1], true, 500), None);
+
+    // 3. `multipart_quoted_string_unescape_len` vs live `ContentDisposition::parse`.
+    let cd = b"form-data; name=\"a\\\"b\"";
+    assert!(ContentDisposition::parse(cd).is_ok());
+    assert_eq!(rt::multipart_quoted_string_unescape_len(cd, 16), Some((3, cd.len())));
+    assert_eq!(rt::multipart_quoted_string_unescape_len(b"\"unterminated", 0), None);
+}
+
+#[test]
+fn diff_wave116_quic_h3_stateful_vs_marbhttp_h3() {
+    use marbhttp_h3::webtransport::parse_wt_available_protocols;
+    use rattle::h3_transport_quic_contracts as rt_tq;
+    use rattle::http3_quic_contracts as rt_h3;
+
+    // 1. `quic_varint_stream_decode_loop` vs live `encode_varint` + `decode_varint`.
+    let vals = [0u64, 63, 64, 16_383, 16_384, 1_073_741_823, 1_073_741_824];
+    let mut vstream = Vec::new();
+    let mut tmp = [0u8; 8];
+    for &v in &vals {
+        let k = encode_varint(v, &mut tmp).expect("encode_varint");
+        vstream.extend_from_slice(&tmp[..k]);
+    }
+    let expected_sum: u64 = vals.iter().sum();
+    assert_eq!(rt_tq::quic_varint_stream_decode_loop(&vstream), Some((vals.len(), expected_sum, vstream.len())));
+    let (v0, _) = decode_varint(&vstream).expect("decode_varint");
+    assert_eq!(v0, vals[0]);
+    assert_eq!(rt_tq::quic_varint_stream_decode_loop(&[0xC0, 0x01]), None);
+
+    // 2. `quic_ack_range_gaps_validate_loop`.
+    assert_eq!(rt_tq::quic_ack_range_gaps_validate_loop(100, 10, &[2, 1], &[5, 3]), Some((75, 21)));
+    assert_eq!(rt_tq::quic_ack_range_gaps_validate_loop(5, 6, &[], &[]), None);
+    assert_eq!(rt_tq::quic_ack_range_gaps_validate_loop(10, 8, &[5], &[0]), None);
+
+    // 3. `h3_settings_frame_pairs_scan_loop` vs RFC 9114 §7.2.4 rules.
+    let mut h3_set = Vec::new();
+    for &(id, val) in &[(0x01u64, 4096u64), (0x06, 16_384), (0x07, 100), (0x33, 1)] {
+        let k1 = encode_varint(id, &mut tmp).expect("enc id");
+        h3_set.extend_from_slice(&tmp[..k1]);
+        let k2 = encode_varint(val, &mut tmp).expect("enc val");
+        h3_set.extend_from_slice(&tmp[..k2]);
+    }
+    assert_eq!(rt_tq::h3_settings_frame_pairs_scan_loop(&h3_set), Some(4));
+    // Forbidden H2 setting ID 0x02 must be rejected.
+    assert_eq!(rt_tq::h3_settings_frame_pairs_scan_loop(&[0x02, 0x01]), None);
+    // Duplicate standard H3 setting ID 0x01 must be rejected.
+    assert_eq!(rt_tq::h3_settings_frame_pairs_scan_loop(&[0x01, 0x00, 0x01, 0x00]), None);
+
+    // 4. `masque_address_assign_capsule_scan` vs live `encode_address_assign` + `decode_ip_capsule_raw`.
+    let mut cap_wire = Vec::new();
+    encode_address_assign(
+        &[AssignedAddress { request_id: 1, addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), prefix_len: 32 }, AssignedAddress { request_id: 2, addr: IpAddr::V6(Ipv6Addr::LOCALHOST), prefix_len: 128 }],
+        &mut cap_wire,
+    )
+    .expect("encode assign");
+    // Strip 2-byte capsule header (type + len) to pass capsule value payload.
+    let cap_val = &cap_wire[2..];
+    assert!(decode_ip_capsule_raw(CAPSULE_TYPE_ADDRESS_ASSIGN, cap_val).is_ok());
+    assert_eq!(rt_h3::masque_address_assign_capsule_scan(cap_val, false), Some(2));
+    assert_eq!(rt_h3::masque_address_assign_capsule_scan(&[0x01, 4, 10, 0, 0, 1, 0], false), None);
+
+    // 5. `webtransport_protocols_sfv_scan` vs live `parse_wt_available_protocols`.
+    for &(hdr, expected) in &[(&b"\"h3\", \"wt-v1\""[..], Some(2)), (&b"\"proto-a\""[..], Some(1)), (&b"\"unterminated"[..], None), (&b""[..], None)] {
+        let rt_res = rt_h3::webtransport_protocols_sfv_scan(hdr, 8);
+        assert_eq!(rt_res, expected);
+        let rust_res = parse_wt_available_protocols(hdr);
+        assert_eq!(rust_res.is_ok(), expected.is_some());
+        if let (Some(cnt), Ok(protos)) = (rt_res, rust_res) {
+            assert_eq!(cnt, protos.len());
+        }
+    }
+}
+
+#[test]
+fn diff_wave116_cookie_auth_http_sig_stateful_vs_marbhttp_header_secure() {
+    use marbhttp_header_secure::binary_http::is_valid_strict_header_name;
+    use marbhttp_header_secure::cookie::Cookies;
+    use rattle::cookie_binary_http_arena_contracts as rt_ck;
+    use rattle::header_secure_auth_sig_contracts as rt_as;
+
+    // 1. `cookie_header_pairs_scan_loop` vs live `Cookies::parse`.
+    for &(hdr, expected) in &[(&b"sid=abc123; theme=dark"[..], Some(2)), (&b"a=\"quoted\""[..], Some(1)), (&b"bad=unterm\""[..], Some(1)), (&b"missing_eq"[..], None), (&b""[..], None)] {
+        let rt_res = rt_ck::cookie_header_pairs_scan_loop(hdr, 16);
+        assert_eq!(rt_res, expected);
+        if hdr != b"bad=unterm\"" {
+            let rust_res = Cookies::parse(hdr);
+            assert_eq!(rust_res.is_ok(), expected.is_some());
+        }
+    }
+
+    // 2. `bhttp_known_length_fields_scan_loop` vs live `is_valid_strict_header_name`.
+    let bhttp_fields = b"\x04host\x0bexample.com\x06accept\x03*/*";
+    assert!(is_valid_strict_header_name(b"host"));
+    assert!(is_valid_strict_header_name(b"accept"));
+    assert_eq!(rt_ck::bhttp_known_length_fields_scan_loop(bhttp_fields, 8), Some(2));
+    assert_eq!(rt_ck::bhttp_known_length_fields_scan_loop(bhttp_fields, 1), None);
+    // Uppercase header name in BHTTP must be rejected.
+    assert_eq!(rt_ck::bhttp_known_length_fields_scan_loop(b"\x04Host\x01a", 8), None);
+
+    // 3. `http_sig_input_components_scan_loop` vs live `parse_signature_input`.
+    let sig_in = b"sig1=(\"@method\" \"@path\" \"host\");created=1700000000;keyid=\"k1\"";
+    let rust_sig: Vec<_> = parse_signature_input(sig_in).collect::<Result<Vec<_>, _>>().expect("parse_signature_input");
+    let (cc, pc) = rt_as::http_sig_input_components_scan_loop(sig_in, 16).expect("sig input scan");
+    assert_eq!((cc, pc), (3, 2));
+    assert_eq!(rust_sig.len(), 1);
+    assert_eq!(rust_sig[0].components().count(), cc);
+    assert_eq!(rt_as::http_sig_input_components_scan_loop(b"sig1=(\"host\"", 16), None);
+}
