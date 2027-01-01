@@ -460,10 +460,12 @@ impl FramingState {
                 }
             }
             14 => {
-                let ns = pre.get(no..no + 14)?;
-                let b0 = ns[0] | 0x20;
+                let &b = pre.get(no..).and_then(<[u8]>::first_chunk::<14>)?;
+                let b0 = b[0] | 0x20;
                 if b0 == b'c' {
-                    if _swar::is_content_length_14(ns) {
+                    let w0 = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+                    let w1 = u64::from_le_bytes([b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13]]);
+                    if (w0 | 0x0020_2020_2020_2020) == _swar::pack8(b"content-length", 0) && (w1 | 0x2020_2020_2020_0020) == _swar::pack8(b"content-length", 6) {
                         crate::ret_if!(scan.has_cl() || (IS_RESP && (code < 200 || code == 204)), None);
                         scan.cl_val = parse_cl_fast(hdr.value.get(pre)?, max_cl)?;
                         scan.flags |= FusedScan::FL_CL;
@@ -473,8 +475,10 @@ impl FramingState {
                 }
             }
             17 => {
-                let ns = pre.get(no..no + 17)?;
-                if _swar::is_transfer_encoding_17(ns) {
+                let &b = pre.get(no..).and_then(<[u8]>::first_chunk::<17>)?;
+                let w0 = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+                let w1 = u64::from_le_bytes([b[9], b[10], b[11], b[12], b[13], b[14], b[15], b[16]]);
+                if b[8] == b'-' && (w0 | _swar::LOWER) == _swar::pack8(b"transfer-encoding", 0) && (w1 | _swar::LOWER) == _swar::pack8(b"transfer-encoding", 9) {
                     crate::ret_if!(scan.is_chunked() || ver != 1 || (IS_RESP && (code < 200 || code == 204 || code == 304)), None);
                     if eq_ascii_7(hdr.value.get(pre)?, b"chun", b"nked") {
                         scan.flags |= FusedScan::FL_TE_CHUNKED;
