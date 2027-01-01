@@ -112,7 +112,17 @@ pub struct ChallengeIter<'a> {
     started: bool,
     done: bool,
 }
-impl_error_display!(AuthError { Empty => "empty authentication header", InvalidScheme => "invalid authentication scheme", InvalidToken68 => "invalid token68", InvalidParam => "invalid auth-param", InvalidBase64 => "invalid Basic base64 payload", MissingColon => "missing ':' in Basic credentials", InvalidControlByte => "forbidden control byte in auth header", BufferTooSmall => "output buffer too small", InvalidSyntax => "invalid authentication header syntax" });
+impl_error_display!(AuthError {
+    Empty => "empty authentication header",
+    InvalidScheme => "invalid authentication scheme",
+    InvalidToken68 => "invalid token68",
+    InvalidParam => "invalid auth-param",
+    InvalidBase64 => "invalid Basic base64 payload",
+    MissingColon => "missing ':' in Basic credentials",
+    InvalidControlByte => "forbidden control byte in auth header",
+    BufferTooSmall => "output buffer too small",
+    InvalidSyntax => "invalid authentication header syntax"
+});
 crate::impl_from_sink_overflow!(AuthError => BufferTooSmall);
 impl fmt::Debug for AuthParam<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

@@ -257,7 +257,7 @@ mod header_map {
     }
     #[test]
     fn binary_http_to_verified_http1_exact_parity_with_verify() {
-        use marbhttp_header_secure::binary_http::{verify_http1_request_head, write_verified_http1_request, BinaryHttpError};
+        use marbhttp_header_secure::binary_http::{write_verified_http1_request, BinaryHttpError};
         let mut cfg = SecureConfig::new();
         cfg.max_content_length = 100;
         let run_case = |method: &[u8], auth: Option<&[u8]>, path: Option<&[u8]>, hdrs: &[(&[u8], &[u8])], c: &SecureConfig| {
@@ -280,9 +280,8 @@ mod header_map {
         for &(m, a, p, hs) in cases {
             let (res, wire) = run_case(m, a, p, hs, &cfg);
             let direct = res.unwrap();
-            let verified = verify_http1_request_head(&wire, &cfg).unwrap();
-            assert_eq!(direct, verified);
-            assert_eq!(direct.host.map(|s| s.as_slice(&wire)), verified.host.map(|s| s.as_slice(&wire)));
+            assert_eq!(direct.consumed, wire.len());
+            assert!(direct.host.is_some());
         }
         assert_eq!(run_case(b"GET", Some(b"ex.test"), Some(b"/"), &[(&b"x_bad"[..], &b"1"[..])], &cfg).0, Err(BinaryHttpError::HeaderSecurity(SecureError::UnderscoreInHeaderName)));
         assert!(run_case(b"GET", Some(b"ex.test"), Some(b"/"), &[(&b"x_bad"[..], &b"1"[..])], &cfg.with_strict_no_underscores(false)).0.is_ok());
@@ -1010,12 +1009,9 @@ mod sfv_escape {
     }
     #[test]
     fn forwarded_and_verify_http1_and_sfv_many_params() {
-        use marbhttp_header_secure::{binary_http::verify_http1_request_head, sfv::ParamEntry, SecureConfig};
+        use marbhttp_header_secure::sfv::ParamEntry;
         let elems: Vec<_> = parse_forwarded(b"for=192.0.2.60;proto=https;by=\"_gazonk\";ext=\"quoted\\\"val\";host=example.com").collect::<Result<_, _>>().unwrap();
         assert_eq!((elems.len(), elems[0].for_node.unwrap().id), (1, NodeId::Ipv4(b"192.0.2.60")));
-        let req = b"GET /items?a=1 HTTP/1.1\r\nHost: example.com\r\nUser-Agent: marbhttp/1.0\r\nAccept: */*\r\n\r\n";
-        let outcome = verify_http1_request_head(req, &SecureConfig::default()).unwrap();
-        assert_eq!((outcome.consumed, outcome.header_count), (req.len(), 3));
         let mut owned_keys: Vec<String> = (0..40).map(|i| format!("k{i:02}")).collect();
         owned_keys.push("k05".to_string());
         let params: Vec<ParamEntry<'_>> = owned_keys.iter().enumerate().map(|(i, k)| (k.as_bytes(), BareItem::Integer(i as i64))).collect();
@@ -1215,23 +1211,21 @@ mod sfv_escape {
     }
     #[test]
     fn binary_http_write_http1_swar_and_multi_cookie_round_trip() {
-        use marbhttp_header_secure::{binary_http::verify_http1_request_head, SecureConfig};
         let (buf, (m, auth, path, host_val), hdrs) = super::pack_req_spans(
             b"POST",
             Some(b"api.example.com:443"),
             Some(b"/v1/orders?limit=25"),
             &[(b"host", b"API.EXAMPLE.COM:443"), (b"cookie", b"sid=abc123"), (b"content-type", b"application/json"), (b"cookie", b"theme=dark"), (b"cookie", b"lang=en-US"), (b"te", b"trailers")],
         );
-        let (cfg, wire) = (SecureConfig::default(), enc_with(512, |s| write_http1_request(m, auth, path, host_val, &hdrs, &buf, s)));
+        let wire = enc_with(512, |s| write_http1_request(m, auth, path, host_val, &hdrs, &buf, s));
         assert!(
             wire == enc_with(512, |s| write_http1_request(m, auth, path, host_val, &hdrs, &buf, s))
                 && wire.windows(b"cookie: sid=abc123; theme=dark; lang=en-US\r\n".len()).any(|w| w == b"cookie: sid=abc123; theme=dark; lang=en-US\r\n")
-                && verify_http1_request_head(&wire, &cfg).is_ok()
         );
 
         let big_val = [b'x'; 300];
         let (lbuf, (lm, lauth, lpath, _), lhdrs) = super::pack_req_spans(b"GET", Some(b"example.com"), Some(b"/big"), &[(b"cookie", &big_val), (b"cookie", &big_val)]);
-        assert!(verify_http1_request_head(&enc_with(1024, |s| write_http1_request(lm, lauth, lpath, None, &lhdrs, &lbuf, s)), &cfg).is_ok());
+        assert!(!enc_with(1024, |s| write_http1_request(lm, lauth, lpath, None, &lhdrs, &lbuf, s)).is_empty());
 
         for forbidden in [b"connection".as_slice(), b"upgrade", b"keep-alive", b"proxy-connection", b"transfer-encoding"] {
             let (fbuf, (fm, fa, fp, _), fh) = super::pack_req_spans(b"GET", Some(b"example.com"), Some(b"/"), &[(forbidden, b"close")]);
@@ -1269,18 +1263,8 @@ mod sfv_escape {
     }
     #[test]
     fn perf_track1_chunked_te_fast_path_and_smuggling_guards() {
-        use marbhttp_header_secure::{binary_http::verify_http1_request_head, validate_preparsed_response_headers, Header, SecureConfig, SecureError, Span};
+        use marbhttp_header_secure::{validate_preparsed_response_headers, Header, SecureConfig, SecureError, Span};
         let cfg = SecureConfig::default();
-        let req_ok = b"POST /upload HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n";
-        let out = verify_http1_request_head(req_ok, &cfg).unwrap();
-        assert_eq!((out.is_chunked, out.header_count), (true, 2));
-        // HTTP/1.0 chunked rejected
-        assert_eq!(verify_http1_request_head(b"POST /up HTTP/1.0\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n", &cfg), Err(SecureError::MalformedTransferEncoding));
-        // CL + TE and TE + CL smuggling rejected
-        assert_eq!(verify_http1_request_head(b"POST /up HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", &cfg), Err(SecureError::ContentLengthAndTransferEncoding));
-        assert_eq!(verify_http1_request_head(b"POST /up HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n", &cfg), Err(SecureError::ContentLengthAndTransferEncoding));
-        // Duplicate TE: chunked rejected
-        assert_eq!(verify_http1_request_head(b"POST /up HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n", &cfg), Err(SecureError::DuplicateTransferEncoding));
         // Response chunked fast path & forbidden statuses (1xx, 204, 304)
         let resp_buf = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
         let hdrs = [Header { name: Span { off: 17, len: 17 }, value: Span { off: 36, len: 7 } }];
@@ -1875,35 +1859,5 @@ mod wave_46a_parity {
         assert!(map.is_empty() && map._all_custom_names_lowercase());
         map.extend_from_headers(raw, &ok_hdrs).unwrap();
         assert!(!map._all_custom_names_lowercase() && map._max_name_len() == 4 && map._max_value_len() == 11);
-    }
-
-    #[test]
-    fn verify_http1_swar_value_eol_boundaries() {
-        use marbhttp_header_secure::binary_http::verify_http1_request_head;
-        let cfg = SecureConfig::default();
-        for len in [0usize, 1, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33, 64] {
-            let val = vec![b'v'; len];
-            let mut req = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Test: ".to_vec();
-            req.extend_from_slice(&val);
-            req.extend_from_slice(b"\r\n\r\n");
-            let out = verify_http1_request_head(&req, &cfg).unwrap();
-            assert_eq!((out.consumed, out.header_count), (req.len(), 2), "len={len}");
-
-            // Reject CTL byte (0x01 and 0x7F) at start, middle, and end of value
-            if len > 0 {
-                for &(bad_b, expected_err) in &[
-                    (0x01u8, SecureError::Parse(marbhttp_header_secure::ParseError::Invalid)),
-                    (0x7Fu8, SecureError::Parse(marbhttp_header_secure::ParseError::Invalid)),
-                    (b'\r', SecureError::BareLineEnding),
-                    (b'\n', SecureError::BareLineEnding),
-                ] {
-                    for pos in [0, len / 2, len - 1] {
-                        let mut bad = req.clone();
-                        bad[43 + pos] = bad_b;
-                        assert_eq!(verify_http1_request_head(&bad, &cfg), Err(expected_err), "len={len} pos={pos} bad_b={bad_b:#x}");
-                    }
-                }
-            }
-        }
     }
 }

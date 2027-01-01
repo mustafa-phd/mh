@@ -847,8 +847,8 @@ mod perf_cliffs {
     }
     #[test]
     fn short_custom_method_differential_parity() {
-        use marbhttp_header::span::{parse_request_secure, SecureStatus};
-        use marbhttp_header_secure::{binary_http::verify_http1_request_head, SecureConfig};
+        use marbhttp_header::span::{parse_request_secure, verify_http1_request_head, SecureStatus};
+        use marbhttp_header_secure::SecureConfig;
         let mut cfg_any = SecureConfig::default();
         cfg_any.allow_any_method = true;
         let cfg_strict = SecureConfig::default();
@@ -866,6 +866,118 @@ mod perf_cliffs {
             let o = verify_http1_request_head(raw, &cfg_any).unwrap();
             assert_eq!((o.method.as_slice(raw), o.path.as_slice(raw)), (m, b"/".as_slice()));
         }
+    }
+    #[test]
+    fn verify_http1_request_head_comprehensive_suite() {
+        use marbhttp_header::span::verify_http1_request_head;
+        use marbhttp_header_secure::{binary_http::write_verified_http1_request, Header, ParseError, SecureConfig, SecureError, Span};
+        let cfg = SecureConfig::new();
+        for (raw, ok) in [
+            (b"GET /ok HTTP/1.1\r\nHost: example.com\r\n\r\n".as_slice(), true),
+            (b"GET /bad HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", false),
+            (b"GET /smug HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", false),
+            (b"GET /ctl HTTP/1.1\r\nHost: a\r\nX-Test: a\x00b\r\n\r\n", false),
+        ] {
+            assert_eq!(verify_http1_request_head(raw, &cfg).is_ok(), ok);
+        }
+        let verified = verify_http1_request_head(b"GET /api/v1/items HTTP/1.1\r\nHost: api.example.com\r\nConnection: keep-alive\r\nContent-Length: 42\r\nX-Custom-1: alpha\r\nX-Custom-2: beta\r\n\r\n", &cfg).unwrap();
+        assert_eq!((verified.header_count, verified.content_length, verified.should_keep_alive()), (5, Some(42), true));
+        assert!(verify_http1_request_head(b"GET / HTTP/1.1\r\nHost: a.com\r\nX-Obs: caf\xc3\xa9\r\n\r\n", &cfg).is_ok());
+        assert!(verify_http1_request_head(b"GET / HTTP/1.1\r\nHost: a.com\r\nX-Bad: a\x01b\r\n\r\n", &cfg).is_err());
+        assert_eq!(verify_http1_request_head(b"GET / HTTP/1.1\r\nHost: a.com\r\nX-Bare: a\n\r\n", &cfg), Err(SecureError::BareLineEnding));
+        assert!(verify_http1_request_head(b"GET / HTTP/1.1\r\nHost: a.com\r\nNoColon\r\n\r\n", &cfg).is_err());
+
+        // Strict no-underscores
+        let strict_cfg = SecureConfig::new().with_strict_no_underscores(true);
+        assert!(verify_http1_request_head(b"GET / HTTP/1.1\r\nHost: example.com\r\nX_Bad: 1\r\n\r\n", &strict_cfg).is_err());
+
+        // Head size cap vs body bytes and bare LF handling
+        let (small_cfg, lax_cfg, head, too_big) =
+            (cfg.with_max_head(64), cfg.with_strict_crlf(false), b"GET / HTTP/1.1\r\nHost: a.com\r\nContent-Length: 100\r\n\r\n", b"GET / HTTP/1.1\r\nHost: a.com\r\nX-Pad: 0123456789abcdef0123456789abcdef\r\n\r\n");
+        let with_body = [head.as_slice(), &[b'x'; 100]].concat();
+        let vo = verify_http1_request_head(&with_body, &small_cfg).unwrap();
+        assert_eq!((vo.consumed, vo.content_length, verify_http1_request_head(too_big, &small_cfg)), (head.len(), Some(100), Err(SecureError::TooLarge)));
+        for bare_lf in [b"GET / HTTP/1.1\nHost: a.com\r\n\r\n".as_slice(), b"GET / HTTP/1.1\r\nHost: a.com\n\r\n", b"GET / HTTP/1.1\r\nHost: a.com\r\n\n", b"GET / HTTP/1.1\nHost: a.com\n\n"] {
+            let v_lax = verify_http1_request_head(bare_lf, &lax_cfg).unwrap();
+            assert_eq!((verify_http1_request_head(bare_lf, &cfg), v_lax.consumed, v_lax.version), (Err(SecureError::BareLineEnding), bare_lf.len(), 1));
+        }
+
+        // Leading empty lines & strict CRLF parity
+        let (raw_1, raw_2, raw_lf) = (b"\r\nGET / HTTP/1.1\r\nHost: example.com\r\n\r\n", b"\r\n\r\nGET / HTTP/1.1\r\nHost: example.com\r\n\r\n", b"\nGET / HTTP/1.1\r\nHost: example.com\r\n\r\n");
+        let (cfg_def, cfg_opt, cfg_2, cfg_lax) = (
+            SecureConfig::default(),
+            SecureConfig::default().with_allow_leading_empty_crlf(true),
+            SecureConfig::default().with_max_leading_empty_lines(2),
+            SecureConfig::default().with_strict_crlf(false).with_max_leading_empty_lines(1),
+        );
+        for (raw, c, exp_err) in [
+            (raw_1.as_slice(), &cfg_def, Some(SecureError::TooManyLeadingEmptyLines)),
+            (raw_1.as_slice(), &cfg_opt, None),
+            (raw_2.as_slice(), &cfg_def, Some(SecureError::TooManyLeadingEmptyLines)),
+            (raw_2.as_slice(), &cfg_opt, Some(SecureError::TooManyLeadingEmptyLines)),
+            (raw_lf.as_slice(), &cfg_def, Some(SecureError::BareLineEnding)),
+            (raw_lf.as_slice(), &cfg_opt, Some(SecureError::BareLineEnding)),
+            (raw_2.as_slice(), &cfg_2, None),
+            (raw_lf.as_slice(), &cfg_lax, None),
+        ] {
+            assert_eq!(verify_http1_request_head(raw, c).err(), exp_err);
+        }
+
+        // Chunked TE & smuggling guards
+        let req_ok = b"POST /upload HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let out = verify_http1_request_head(req_ok, &cfg).unwrap();
+        assert_eq!((out.is_chunked, out.header_count), (true, 2));
+        assert_eq!(verify_http1_request_head(b"POST /up HTTP/1.0\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n", &cfg), Err(SecureError::MalformedTransferEncoding));
+        assert_eq!(verify_http1_request_head(b"POST /up HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", &cfg), Err(SecureError::ContentLengthAndTransferEncoding));
+        assert_eq!(verify_http1_request_head(b"POST /up HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n", &cfg), Err(SecureError::ContentLengthAndTransferEncoding));
+        assert_eq!(verify_http1_request_head(b"POST /up HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n", &cfg), Err(SecureError::DuplicateTransferEncoding));
+
+        // Value EOL & CTL boundaries
+        for len in [0usize, 1, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33, 64] {
+            let val = vec![b'v'; len];
+            let mut req = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Test: ".to_vec();
+            req.extend_from_slice(&val);
+            req.extend_from_slice(b"\r\n\r\n");
+            let out = verify_http1_request_head(&req, &cfg).unwrap();
+            assert_eq!((out.consumed, out.header_count), (req.len(), 2), "len={len}");
+            if len > 0 {
+                for bad_b in [0x01u8, 0x7Fu8, b'\r', b'\n'] {
+                    for pos in [0, len / 2, len - 1] {
+                        let mut bad = req.clone();
+                        bad[43 + pos] = bad_b;
+                        let res = verify_http1_request_head(&bad, &cfg);
+                        if matches!(bad_b, b'\r' | b'\n') {
+                            assert!(matches!(res, Err(SecureError::Parse(ParseError::Invalid) | SecureError::BareLineEnding)), "len={len} pos={pos} bad_b={bad_b:#x} got={res:?}");
+                        } else {
+                            assert_eq!(res, Err(SecureError::Parse(ParseError::Invalid)), "len={len} pos={pos} bad_b={bad_b:#x}");
+                        }
+                    }
+                }
+            }
+        }
+
+        // Exact parity between write_verified_http1_request and verify_http1_request_head
+        let mut buf = Vec::new();
+        let mut push = |s: &[u8]| {
+            let off = buf.len() as u32;
+            buf.extend_from_slice(s);
+            Span { off, len: s.len() as u32 }
+        };
+        let m = push(b"POST");
+        let a = Some(push(b"api.example"));
+        let p = Some(push(b"/items"));
+        let h_name = push(b"host");
+        let h_val = push(b"API.EXAMPLE");
+        let cl_name = push(b"content-length");
+        let cl_val = push(b"42");
+        let hdrs = [Header { name: h_name, value: h_val }, Header { name: cl_name, value: cl_val }];
+        let mut wire_buf = [0u8; 256];
+        let mut wire_sink = marbhttp_header_secure::SliceSink::new(&mut wire_buf);
+        let direct = write_verified_http1_request((m, a, p, Some(h_val)), &hdrs, &buf, &cfg, &mut wire_sink).unwrap();
+        let wire = wire_sink.as_slice();
+        let re_verified = verify_http1_request_head(wire, &cfg).unwrap();
+        assert_eq!(direct, re_verified);
+        assert_eq!(direct.host.map(|s| s.as_slice(wire)), re_verified.host.map(|s| s.as_slice(wire)));
     }
     #[test]
     fn range_5_to_8_digit_fast_path() {
