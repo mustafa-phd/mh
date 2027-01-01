@@ -27,8 +27,51 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[cfg(not(feature = "h3-quic"))]
 const QUIC_BENCH_DCID: &[u8] = b"mh-e2e01";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum TcpTransport {
+    #[default]
+    Auto,
+    Blocking,
+    Epoll,
+}
+
+impl TcpTransport {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "auto" => Ok(Self::Auto),
+            "blocking" => Ok(Self::Blocking),
+            "epoll" | "event" => Ok(Self::Epoll),
+            other => Err(format!("invalid --transport '{other}': expected auto|blocking|epoll")),
+        }
+    }
+
+    fn as_cli_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Blocking => "blocking",
+            Self::Epoll => "epoll",
+        }
+    }
+
+    fn use_epoll(self) -> bool {
+        cfg!(target_os = "linux") && matches!(self, Self::Auto | Self::Epoll)
+    }
+
+    fn resolved_label(self) -> &'static str {
+        if self.use_epoll() {
+            "linux-epoll"
+        } else {
+            "blocking"
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct E2eCli {
@@ -42,12 +85,28 @@ struct E2eCli {
     h2_in_flight: usize,
     server_threads: usize,
     target_rps: usize,
+    transport: TcpTransport,
+    udp_offload: bool,
     serve: Option<String>,
 }
 
 impl Default for E2eCli {
     fn default() -> Self {
-        Self { help: false, json: false, self_test: false, rattle_corpus: false, iters: 200, warmup: 32, concurrency: 4, h2_in_flight: 8, server_threads: 2, target_rps: 0, serve: None }
+        Self {
+            help: false,
+            json: false,
+            self_test: false,
+            rattle_corpus: false,
+            iters: 200,
+            warmup: 32,
+            concurrency: 4,
+            h2_in_flight: 8,
+            server_threads: 2,
+            target_rps: 0,
+            transport: TcpTransport::Auto,
+            udp_offload: true,
+            serve: None,
+        }
     }
 }
 
@@ -102,6 +161,14 @@ fn parse_cli<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<E2eCli
         }
         "--target-rps" => {
             cli.target_rps = parse_usize_flag(a, i, fl, inl, 1)?;
+            Ok(())
+        }
+        "--transport" => {
+            cli.transport = TcpTransport::parse(take_flag_val(a, i, fl, inl)?)?;
+            Ok(())
+        }
+        "--no-udp-offload" if inl.is_none() => {
+            cli.udp_offload = false;
             Ok(())
         }
         "--serve" => {
@@ -256,38 +323,44 @@ impl Drop for ServerHandle {
     }
 }
 
-fn spawn_isolated_server(mode: &str, server_threads: usize) -> Result<ServerHandle, String> {
+fn spawn_isolated_server(mode: &str, server_threads: usize, transport: TcpTransport, udp_offload: bool) -> Result<ServerHandle, String> {
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let mut cmd = Command::new(exe);
     cmd.args(["--serve", mode, "--server-threads"]).arg(server_threads.max(1).to_string());
+    cmd.args(["--transport", transport.as_cli_str()]);
+    if !udp_offload {
+        cmd.arg("--no-udp-offload");
+    }
     let (child, addr) = ChildGuard::spawn_ready(&mut cmd, &format!("--serve {mode}"))?;
     Ok(ServerHandle { addr, isolation: "subprocess", kind: ServerGuardKind::Subprocess(child) })
 }
 
-fn start_tcp_server(cfg: RunCfg, mode: &'static str, serve_fn: fn(TcpListener, usize, Option<Arc<AtomicBool>>)) -> Result<ServerHandle, String> {
+fn start_tcp_server(cfg: RunCfg, mode: &'static str, serve_fn: fn(TcpListener, usize, TcpTransport, Option<Arc<AtomicBool>>)) -> Result<ServerHandle, String> {
     if cfg.isolate {
-        return spawn_isolated_server(mode, cfg.server_threads);
+        return spawn_isolated_server(mode, cfg.server_threads, cfg.transport, cfg.udp_offload);
     }
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("{mode} bind: {e}"))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     let stop = Arc::new(AtomicBool::new(false));
     let srv_stop = Arc::clone(&stop);
     let srv_threads = cfg.server_threads;
-    let srv = thread::spawn(move || serve_fn(listener, srv_threads, Some(srv_stop)));
+    let transport = cfg.transport;
+    let srv = thread::spawn(move || serve_fn(listener, srv_threads, transport, Some(srv_stop)));
     Ok(ServerHandle { addr, isolation: "in-process", kind: ServerGuardKind::InProc { stop, srv: Some(srv), wake_tcp: Some((addr, cfg.server_threads)) } })
 }
 
 #[cfg(not(feature = "h3-quic"))]
-fn start_udp_server(cfg: RunCfg, mode: &'static str, serve_fn: fn(UdpSocket, usize, Option<Arc<AtomicBool>>)) -> Result<ServerHandle, String> {
+fn start_udp_server(cfg: RunCfg, mode: &'static str, serve_fn: fn(UdpSocket, usize, bool, Option<Arc<AtomicBool>>)) -> Result<ServerHandle, String> {
     if cfg.isolate {
-        return spawn_isolated_server(mode, cfg.server_threads);
+        return spawn_isolated_server(mode, cfg.server_threads, cfg.transport, cfg.udp_offload);
     }
     let sock = UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("{mode} bind: {e}"))?;
     let addr = sock.local_addr().map_err(|e| e.to_string())?;
     let stop = Arc::new(AtomicBool::new(false));
     let srv_stop = Arc::clone(&stop);
     let srv_threads = cfg.server_threads;
-    let srv = thread::spawn(move || serve_fn(sock, srv_threads, Some(srv_stop)));
+    let udp_offload = cfg.udp_offload;
+    let srv = thread::spawn(move || serve_fn(sock, srv_threads, udp_offload, Some(srv_stop)));
     Ok(ServerHandle { addr, isolation: "in-process", kind: ServerGuardKind::InProc { stop, srv: Some(srv), wake_tcp: None } })
 }
 
@@ -327,12 +400,670 @@ fn wake_tcp_listeners(addr: SocketAddr, server_threads: usize) {
     }
 }
 
-fn serve_h1_loop(listener: TcpListener, server_threads: usize, stop: Option<Arc<AtomicBool>>) {
+#[cfg(target_os = "linux")]
+mod linux_transport {
+    use marbhttp_h2::{ErrorCode, ErrorScope, H2Config, H2Connection, H2Event, CLIENT_PREFACE};
+    use marbhttp_header::span::{parse_request_secure_default, Request as SpanReq, SecureStatus};
+    use std::collections::HashMap;
+    use std::io::{self, ErrorKind, Read, Write};
+    #[cfg(not(feature = "h3-quic"))]
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
+    use std::net::{TcpListener, TcpStream};
+    use std::os::fd::{AsRawFd, RawFd};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+
+    #[cfg(not(feature = "h3-quic"))]
+    const UDP_SEGMENT: libc::c_int = 103;
+    #[cfg(not(feature = "h3-quic"))]
+    const UDP_GRO: libc::c_int = 104;
+
+    #[cfg(not(feature = "h3-quic"))]
+    #[repr(C, align(8))]
+    struct CmsgBuf([u8; 64]);
+
+    #[cfg(not(feature = "h3-quic"))]
+    pub struct UdpOffloadSocket {
+        sock: UdpSocket,
+        gso_enabled: bool,
+        gro_enabled: bool,
+    }
+
+    #[cfg(not(feature = "h3-quic"))]
+    impl UdpOffloadSocket {
+        pub fn new(sock: UdpSocket, enable_offload: bool) -> Self {
+            if !enable_offload {
+                return Self { sock, gso_enabled: false, gro_enabled: false };
+            }
+            let fd = sock.as_raw_fd();
+            let gro_on: libc::c_int = 1;
+            // SAFETY: `fd` is a valid UDP socket owned by `sock`, and `gro_on` is a valid `c_int` buffer.
+            let gro_enabled = unsafe { libc::setsockopt(fd, libc::IPPROTO_UDP, UDP_GRO, (&raw const gro_on).cast::<libc::c_void>(), std::mem::size_of::<libc::c_int>() as libc::socklen_t) == 0 };
+            let gso_probe: u16 = 0;
+            // SAFETY: `fd` is a valid UDP socket owned by `sock`; probing `UDP_SEGMENT=0` tests kernel GSO support without altering single-packet sends.
+            let gso_enabled = unsafe { libc::setsockopt(fd, libc::IPPROTO_UDP, UDP_SEGMENT, (&raw const gso_probe).cast::<libc::c_void>(), std::mem::size_of::<u16>() as libc::socklen_t) == 0 };
+            Self { sock, gso_enabled, gro_enabled }
+        }
+
+        #[cfg(test)]
+        pub fn gso_enabled(&self) -> bool {
+            self.gso_enabled
+        }
+
+        #[cfg(test)]
+        pub fn gro_enabled(&self) -> bool {
+            self.gro_enabled
+        }
+
+        pub fn recv_gro(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr, Option<u16>)> {
+            if !self.gro_enabled {
+                return self.sock.recv_from(buf).map(|(n, peer)| (n, peer, None));
+            }
+            let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast::<libc::c_void>(), iov_len: buf.len() };
+            // SAFETY: `sockaddr_storage` is a plain C struct safe to zero-initialize.
+            let mut peer_storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+            let mut cmsg_buf = CmsgBuf([0u8; 64]);
+            // SAFETY: `msghdr` is a plain C struct safe to zero-initialize before populating pointers/lengths.
+            let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+            msg.msg_name = (&raw mut peer_storage).cast::<libc::c_void>();
+            msg.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            msg.msg_iov = &raw mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = cmsg_buf.0.as_mut_ptr().cast::<libc::c_void>();
+            msg.msg_controllen = cmsg_buf.0.len();
+
+            // SAFETY: `msg` points to valid stack buffers (`buf`, `peer_storage`, `cmsg_buf`) that outlive the `recvmsg` call.
+            let n = unsafe { libc::recvmsg(self.sock.as_raw_fd(), &raw mut msg, 0) };
+            if n < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let peer = sockaddr_to_socket_addr(&peer_storage, msg.msg_namelen)?;
+            let mut gro_seg: Option<u16> = None;
+            // SAFETY: `msg` was populated by `recvmsg` with valid control buffer bounds; `CMSG_FIRSTHDR`/`CMSG_NXTHDR` stay within `cmsg_buf`.
+            unsafe {
+                let mut cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
+                while !cmsg.is_null() {
+                    if (*cmsg).cmsg_level == libc::IPPROTO_UDP && (*cmsg).cmsg_type == UDP_GRO {
+                        let data = libc::CMSG_DATA(cmsg);
+                        let seg = std::ptr::read_unaligned(data.cast::<u16>());
+                        if seg > 0 {
+                            gro_seg = Some(seg);
+                        }
+                        break;
+                    }
+                    cmsg = libc::CMSG_NXTHDR(&raw const msg, cmsg);
+                }
+            }
+            Ok((n as usize, peer, gro_seg))
+        }
+
+        pub fn send_gso_batch(&mut self, payload: &[u8], segment_size: u16, peer: Option<SocketAddr>) -> io::Result<usize> {
+            if payload.is_empty() {
+                return Ok(0);
+            }
+            let seg = usize::from(segment_size);
+            if !self.gso_enabled || seg == 0 || payload.len() <= seg {
+                return self.send_segmented_fallback(payload, seg, peer);
+            }
+            let mut iov = libc::iovec { iov_base: payload.as_ptr().cast_mut().cast::<libc::c_void>(), iov_len: payload.len() };
+            // SAFETY: `msghdr` and `sockaddr_storage` are plain C structs safe to zero-initialize.
+            let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+            // SAFETY: `sockaddr_storage` is a plain C struct safe to zero-initialize.
+            let mut peer_storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+            if let Some(addr) = peer {
+                let len = socket_addr_to_sockaddr(addr, &mut peer_storage);
+                msg.msg_name = (&raw mut peer_storage).cast::<libc::c_void>();
+                msg.msg_namelen = len;
+            }
+            let mut cmsg_buf = CmsgBuf([0u8; 64]);
+            msg.msg_iov = &raw mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = cmsg_buf.0.as_mut_ptr().cast::<libc::c_void>();
+            // SAFETY: `CMSG_SPACE(2)` is well within `cmsg_buf.0.len()` (64 bytes).
+            msg.msg_controllen = unsafe { libc::CMSG_SPACE(std::mem::size_of::<u16>() as u32) as usize };
+
+            // SAFETY: `cmsg_buf` is 8-byte aligned and sized for at least one `cmsghdr` + `u16`.
+            unsafe {
+                let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
+                if cmsg.is_null() {
+                    return self.send_segmented_fallback(payload, seg, peer);
+                }
+                (*cmsg).cmsg_level = libc::IPPROTO_UDP;
+                (*cmsg).cmsg_type = UDP_SEGMENT;
+                (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<u16>() as u32) as usize;
+                std::ptr::write_unaligned(libc::CMSG_DATA(cmsg).cast::<u16>(), segment_size);
+            }
+
+            // SAFETY: `msg` references valid buffers (`payload`, `peer_storage`, `cmsg_buf`) for the duration of `sendmsg`.
+            let n = unsafe { libc::sendmsg(self.sock.as_raw_fd(), &raw const msg, 0) };
+            if n >= 0 {
+                return Ok(n as usize);
+            }
+            let err = io::Error::last_os_error();
+            if matches!(err.raw_os_error(), Some(libc::EIO | libc::EINVAL | libc::ENOPROTOOPT | libc::EOPNOTSUPP | libc::EMSGSIZE)) {
+                self.gso_enabled = false;
+                return self.send_segmented_fallback(payload, seg, peer);
+            }
+            Err(err)
+        }
+
+        fn send_segmented_fallback(&self, payload: &[u8], seg: usize, peer: Option<SocketAddr>) -> io::Result<usize> {
+            let chunk_len = if seg == 0 { payload.len() } else { seg };
+            let mut total = 0usize;
+            for chunk in payload.chunks(chunk_len) {
+                total += match peer {
+                    Some(addr) => self.sock.send_to(chunk, addr)?,
+                    None => self.sock.send(chunk)?,
+                };
+            }
+            Ok(total)
+        }
+    }
+
+    #[cfg(not(feature = "h3-quic"))]
+    fn sockaddr_to_socket_addr(storage: &libc::sockaddr_storage, len: libc::socklen_t) -> io::Result<SocketAddr> {
+        let family = i32::from(storage.ss_family);
+        if family == libc::AF_INET && (len as usize) >= std::mem::size_of::<libc::sockaddr_in>() {
+            // SAFETY: `ss_family == AF_INET` and `len` covers `sockaddr_in`.
+            let sa = unsafe { std::ptr::read_unaligned((storage as *const libc::sockaddr_storage).cast::<libc::sockaddr_in>()) };
+            let ip = Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr));
+            let port = u16::from_be(sa.sin_port);
+            return Ok(SocketAddr::V4(SocketAddrV4::new(ip, port)));
+        }
+        if family == libc::AF_INET6 && (len as usize) >= std::mem::size_of::<libc::sockaddr_in6>() {
+            // SAFETY: `ss_family == AF_INET6` and `len` covers `sockaddr_in6`.
+            let sa = unsafe { std::ptr::read_unaligned((storage as *const libc::sockaddr_storage).cast::<libc::sockaddr_in6>()) };
+            let ip = Ipv6Addr::from(sa.sin6_addr.s6_addr);
+            let port = u16::from_be(sa.sin6_port);
+            return Ok(SocketAddr::V6(SocketAddrV6::new(ip, port, sa.sin6_flowinfo, sa.sin6_scope_id)));
+        }
+        Err(io::Error::new(ErrorKind::InvalidData, "unsupported peer sockaddr family"))
+    }
+
+    #[cfg(not(feature = "h3-quic"))]
+    fn socket_addr_to_sockaddr(addr: SocketAddr, storage: &mut libc::sockaddr_storage) -> libc::socklen_t {
+        match addr {
+            SocketAddr::V4(v4) => {
+                // SAFETY: `sockaddr_in` is a plain C struct safe to zero-initialize.
+                let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+                sa.sin_family = libc::AF_INET as libc::sa_family_t;
+                sa.sin_port = v4.port().to_be();
+                sa.sin_addr = libc::in_addr { s_addr: u32::from(*v4.ip()).to_be() };
+                // SAFETY: `sockaddr_storage` is at least as large and aligned as `sockaddr_in`.
+                unsafe {
+                    std::ptr::write_unaligned((storage as *mut libc::sockaddr_storage).cast::<libc::sockaddr_in>(), sa);
+                }
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t
+            }
+            SocketAddr::V6(v6) => {
+                // SAFETY: `sockaddr_in6` is a plain C struct safe to zero-initialize.
+                let mut sa: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+                sa.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+                sa.sin6_port = v6.port().to_be();
+                sa.sin6_flowinfo = v6.flowinfo();
+                sa.sin6_addr = libc::in6_addr { s6_addr: v6.ip().octets() };
+                sa.sin6_scope_id = v6.scope_id();
+                // SAFETY: `sockaddr_storage` is at least as large and aligned as `sockaddr_in6`.
+                unsafe {
+                    std::ptr::write_unaligned((storage as *mut libc::sockaddr_storage).cast::<libc::sockaddr_in6>(), sa);
+                }
+                std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t
+            }
+        }
+    }
+
+    struct EpollFd(RawFd);
+
+    impl EpollFd {
+        fn new() -> io::Result<Self> {
+            // SAFETY: `epoll_create1` with `EPOLL_CLOEXEC` is thread-safe and returns a fresh owned fd or -1.
+            let fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self(fd))
+        }
+
+        fn ctl(&self, op: libc::c_int, fd: RawFd, events: u32, token: u64) -> io::Result<()> {
+            let mut ev = libc::epoll_event { events, u64: token };
+            // SAFETY: `self.0` is an open epoll fd, `fd` is a valid socket fd, and `ev` is valid for the syscall.
+            let rc = unsafe { libc::epoll_ctl(self.0, op, fd, &raw mut ev) };
+            if rc < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        }
+
+        fn del(&self, fd: RawFd) {
+            // SAFETY: Removing a registered fd with null event pointer is valid on Linux >= 2.6.9.
+            unsafe {
+                let _ = libc::epoll_ctl(self.0, libc::EPOLL_CTL_DEL, fd, std::ptr::null_mut());
+            }
+        }
+
+        fn wait(&self, events: &mut [libc::epoll_event], timeout_ms: libc::c_int) -> io::Result<usize> {
+            // SAFETY: `self.0` is an open epoll fd and `events` is a valid writable slice.
+            let n = unsafe { libc::epoll_wait(self.0, events.as_mut_ptr(), events.len() as libc::c_int, timeout_ms) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == ErrorKind::Interrupted {
+                    return Ok(0);
+                }
+                return Err(err);
+            }
+            Ok(n as usize)
+        }
+    }
+
+    impl Drop for EpollFd {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is an owned epoll fd closed once on drop.
+            unsafe {
+                let _ = libc::close(self.0);
+            }
+        }
+    }
+
+    trait EpollConn {
+        fn raw_fd(&self) -> RawFd;
+        fn wants_write(&self) -> bool;
+        fn on_readable(&mut self) -> bool;
+        fn on_writable(&mut self) -> bool;
+    }
+
+    fn flush_nonblocking(stream: &mut TcpStream, wbuf: &mut Vec<u8>, woff: &mut usize) -> bool {
+        while *woff < wbuf.len() {
+            match stream.write(&wbuf[*woff..]) {
+                Ok(0) => return false,
+                Ok(n) => *woff += n,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return false,
+            }
+        }
+        if *woff >= wbuf.len() {
+            wbuf.clear();
+            *woff = 0;
+        }
+        true
+    }
+
+    struct H1EpollConn {
+        stream: TcpStream,
+        rbuf: Vec<u8>,
+        wbuf: Vec<u8>,
+        woff: usize,
+        req: SpanReq,
+        resp: &'static [u8],
+    }
+
+    impl H1EpollConn {
+        fn new(stream: TcpStream, resp: &'static [u8]) -> Self {
+            Self { stream, rbuf: Vec::with_capacity(4096), wbuf: Vec::with_capacity(4096), woff: 0, req: SpanReq::default(), resp }
+        }
+    }
+
+    impl EpollConn for H1EpollConn {
+        fn raw_fd(&self) -> RawFd {
+            self.stream.as_raw_fd()
+        }
+
+        fn wants_write(&self) -> bool {
+            self.woff < self.wbuf.len()
+        }
+
+        fn on_readable(&mut self) -> bool {
+            let mut tmp = [0u8; 4096];
+            let mut peer_closed = false;
+            loop {
+                match self.stream.read(&mut tmp) {
+                    Ok(0) => {
+                        peer_closed = true;
+                        break;
+                    }
+                    Ok(n) => self.rbuf.extend_from_slice(&tmp[..n]),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => return false,
+                }
+            }
+            loop {
+                match parse_request_secure_default(&self.rbuf, &mut self.req) {
+                    Ok(SecureStatus::Complete(out)) => {
+                        self.rbuf.drain(..out.consumed);
+                        self.wbuf.extend_from_slice(self.resp);
+                    }
+                    Ok(SecureStatus::Partial) => break,
+                    Err(_) => return false,
+                }
+            }
+            if !flush_nonblocking(&mut self.stream, &mut self.wbuf, &mut self.woff) {
+                return false;
+            }
+            !peer_closed || self.wants_write()
+        }
+
+        fn on_writable(&mut self) -> bool {
+            flush_nonblocking(&mut self.stream, &mut self.wbuf, &mut self.woff)
+        }
+    }
+
+    struct H2cEpollConn {
+        stream: TcpStream,
+        conn: H2Connection,
+        max_frame_size: usize,
+        preface_done: bool,
+        rbuf: Vec<u8>,
+        wbuf: Vec<u8>,
+        woff: usize,
+        bodies: HashMap<u32, Vec<u8>>,
+        pending_tx: HashMap<u32, (Vec<u8>, usize)>,
+        get_body: &'static [u8],
+        err_msg: &'static [u8],
+    }
+
+    impl H2cEpollConn {
+        fn new(stream: TcpStream, get_body: &'static [u8], err_msg: &'static [u8]) -> Self {
+            let cfg = H2Config::new();
+            let max_frame_size = cfg.max_frame_size as usize;
+            Self {
+                stream,
+                conn: H2Connection::new(cfg),
+                max_frame_size,
+                preface_done: false,
+                rbuf: Vec::with_capacity(8192),
+                wbuf: Vec::with_capacity(8192),
+                woff: 0,
+                bodies: HashMap::new(),
+                pending_tx: HashMap::new(),
+                get_body,
+                err_msg,
+            }
+        }
+
+        fn send_ok(&mut self, sid: u32, body: &[u8]) {
+            if self.conn.send_response(sid, &[(b":status", b"200")], false, &mut self.wbuf).is_ok()
+                && let Ok((n, _)) = self.conn.send_data_partial(sid, body, true, &mut self.wbuf)
+                && n < body.len()
+            {
+                self.pending_tx.insert(sid, (body.to_vec(), n));
+            }
+        }
+
+        fn flush_pending_tx(&mut self) {
+            let mut sids: Vec<u32> = self.pending_tx.keys().copied().collect();
+            sids.sort_unstable();
+            for sid in sids {
+                if self.pending_tx.get_mut(&sid).is_some_and(|(b, off)| match self.conn.send_data_partial(sid, &b[*off..], true, &mut self.wbuf) {
+                    Ok((n, _)) => {
+                        *off += n;
+                        *off >= b.len()
+                    }
+                    Err(_) => true,
+                }) {
+                    self.pending_tx.remove(&sid);
+                }
+            }
+        }
+    }
+
+    impl EpollConn for H2cEpollConn {
+        fn raw_fd(&self) -> RawFd {
+            self.stream.as_raw_fd()
+        }
+
+        fn wants_write(&self) -> bool {
+            self.woff < self.wbuf.len()
+        }
+
+        fn on_readable(&mut self) -> bool {
+            let mut tmp = [0u8; 4096];
+            let mut peer_closed = false;
+            loop {
+                match self.stream.read(&mut tmp) {
+                    Ok(0) => {
+                        peer_closed = true;
+                        break;
+                    }
+                    Ok(n) => self.rbuf.extend_from_slice(&tmp[..n]),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => return false,
+                }
+            }
+            if !self.preface_done {
+                if self.rbuf.len() < CLIENT_PREFACE.len() {
+                    return !peer_closed;
+                }
+                if self.conn.feed_preface(&self.rbuf[..CLIENT_PREFACE.len()]).is_err() {
+                    let _ = self.conn.send_goaway(self.conn.last_remote_stream_id(), ErrorCode::ProtocolError, self.err_msg, &mut self.wbuf);
+                    let _ = flush_nonblocking(&mut self.stream, &mut self.wbuf, &mut self.woff);
+                    return false;
+                }
+                self.rbuf.drain(..CLIENT_PREFACE.len());
+                self.preface_done = true;
+                if self.conn.send_local_settings(&mut self.wbuf).is_err() {
+                    return false;
+                }
+            }
+            let mut pos = 0usize;
+            let mut close_after_flush = false;
+            while self.rbuf.len() - pos >= 9 {
+                let b = &self.rbuf[pos..pos + 9];
+                let payload_len = ((b[0] as usize) << 16) | ((b[1] as usize) << 8) | (b[2] as usize);
+                if payload_len > self.max_frame_size {
+                    let _ = self.conn.send_goaway(self.conn.last_remote_stream_id(), ErrorCode::FrameSizeError, self.err_msg, &mut self.wbuf);
+                    close_after_flush = true;
+                    break;
+                }
+                let frame_len = 9 + payload_len;
+                if self.rbuf.len() - pos < frame_len {
+                    break;
+                }
+                match self.conn.feed_frame(&self.rbuf[pos..pos + frame_len]) {
+                    Ok((H2Event::Settings { ack: false }, _)) => {
+                        let _ = self.conn.send_settings_ack(&mut self.wbuf);
+                        self.flush_pending_tx();
+                    }
+                    Ok((H2Event::WindowUpdate { .. }, _)) => self.flush_pending_tx(),
+                    Ok((H2Event::Ping { ack: false, opaque_data }, _)) => {
+                        let _ = self.conn.send_ping(opaque_data, true, &mut self.wbuf);
+                    }
+                    Ok((H2Event::RequestHeaders { stream_id, end_stream, .. }, _)) => {
+                        if end_stream {
+                            self.send_ok(stream_id, self.get_body);
+                        } else {
+                            self.bodies.insert(stream_id, Vec::new());
+                        }
+                    }
+                    Ok((H2Event::Data { stream_id, data, end_stream }, _)) => {
+                        if let Some(b) = self.bodies.get_mut(&stream_id) {
+                            b.extend_from_slice(data);
+                        }
+                        if end_stream {
+                            let p = self.bodies.remove(&stream_id).unwrap_or_default();
+                            self.send_ok(stream_id, &p);
+                        }
+                    }
+                    Ok((H2Event::Trailers { stream_id, .. }, _)) => {
+                        let p = self.bodies.remove(&stream_id).unwrap_or_default();
+                        self.send_ok(stream_id, &p);
+                    }
+                    Ok((H2Event::RstStream { stream_id, .. }, _)) => {
+                        self.bodies.remove(&stream_id);
+                        self.pending_tx.remove(&stream_id);
+                    }
+                    Ok((H2Event::GoAway { .. }, _)) => {
+                        close_after_flush = true;
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.scope() == ErrorScope::Stream => {
+                        if let Some(se) = self.conn.take_last_stream_error() {
+                            let _ = self.conn.send_rst_stream(se.stream_id, se.error_code, &mut self.wbuf);
+                        }
+                    }
+                    Err(err) => {
+                        let _ = self.conn.send_goaway(self.conn.last_remote_stream_id(), err.error_code(), self.err_msg, &mut self.wbuf);
+                        close_after_flush = true;
+                        break;
+                    }
+                }
+                pos += frame_len;
+            }
+            if pos > 0 {
+                self.rbuf.drain(..pos);
+            }
+            if !flush_nonblocking(&mut self.stream, &mut self.wbuf, &mut self.woff) {
+                return false;
+            }
+            if close_after_flush {
+                return false;
+            }
+            !peer_closed || self.wants_write()
+        }
+
+        fn on_writable(&mut self) -> bool {
+            flush_nonblocking(&mut self.stream, &mut self.wbuf, &mut self.woff)
+        }
+    }
+
+    fn run_epoll_worker<C: EpollConn>(listener: TcpListener, stop: Option<Arc<AtomicBool>>, make_conn: impl Fn(TcpStream) -> C) {
+        if listener.set_nonblocking(true).is_err() {
+            return;
+        }
+        let Ok(ep) = EpollFd::new() else { return };
+        let lfd = listener.as_raw_fd();
+        let exclusive_ev = (libc::EPOLLIN | libc::EPOLLEXCLUSIVE) as u32;
+        if ep.ctl(libc::EPOLL_CTL_ADD, lfd, exclusive_ev, 0).is_err() && ep.ctl(libc::EPOLL_CTL_ADD, lfd, libc::EPOLLIN as u32, 0).is_err() {
+            return;
+        }
+        let mut conns: HashMap<u64, (C, bool)> = HashMap::with_capacity(64);
+        let mut next_token = 1u64;
+        let mut events = [libc::epoll_event { events: 0, u64: 0 }; 64];
+
+        while stop.as_ref().is_none_or(|s| !s.load(Ordering::Acquire)) {
+            let Ok(n) = ep.wait(&mut events, 25) else { break };
+            for ev in &events[..n] {
+                let tok = ev.u64;
+                if tok == 0 {
+                    loop {
+                        match listener.accept() {
+                            Ok((st, _)) => {
+                                if stop.as_ref().is_some_and(|s| s.load(Ordering::Acquire)) {
+                                    break;
+                                }
+                                let _ = st.set_nodelay(true);
+                                if st.set_nonblocking(true).is_err() {
+                                    continue;
+                                }
+                                let conn = make_conn(st);
+                                let cfd = conn.raw_fd();
+                                let want_w = conn.wants_write();
+                                let mut mask = (libc::EPOLLIN | libc::EPOLLRDHUP) as u32;
+                                if want_w {
+                                    mask |= libc::EPOLLOUT as u32;
+                                }
+                                let id = next_token;
+                                next_token = next_token.wrapping_add(1).max(1);
+                                if ep.ctl(libc::EPOLL_CTL_ADD, cfd, mask, id).is_ok() {
+                                    conns.insert(id, (conn, want_w));
+                                }
+                            }
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                            Err(_) => return,
+                        }
+                    }
+                    continue;
+                }
+                let mut alive = true;
+                let mut update_mask: Option<(RawFd, bool)> = None;
+                let mut dead_fd: Option<RawFd> = None;
+                if let Some((conn, prev_want_w)) = conns.get_mut(&tok) {
+                    let ev_bits = ev.events;
+                    if (ev_bits & (libc::EPOLLERR | libc::EPOLLHUP) as u32) != 0 && (ev_bits & libc::EPOLLIN as u32) == 0 {
+                        alive = false;
+                    }
+                    if alive && (ev_bits & (libc::EPOLLIN | libc::EPOLLRDHUP) as u32) != 0 {
+                        alive = conn.on_readable();
+                    }
+                    if alive && (ev_bits & libc::EPOLLOUT as u32) != 0 {
+                        alive = conn.on_writable();
+                    }
+                    if alive {
+                        let now_want_w = conn.wants_write();
+                        if now_want_w != *prev_want_w {
+                            *prev_want_w = now_want_w;
+                            update_mask = Some((conn.raw_fd(), now_want_w));
+                        }
+                    } else {
+                        dead_fd = Some(conn.raw_fd());
+                    }
+                }
+                if !alive {
+                    if let Some(fd) = dead_fd {
+                        ep.del(fd);
+                    }
+                    conns.remove(&tok);
+                } else if let Some((fd, want_w)) = update_mask {
+                    let mut mask = (libc::EPOLLIN | libc::EPOLLRDHUP) as u32;
+                    if want_w {
+                        mask |= libc::EPOLLOUT as u32;
+                    }
+                    if ep.ctl(libc::EPOLL_CTL_MOD, fd, mask, tok).is_err() {
+                        ep.del(fd);
+                        conns.remove(&tok);
+                    }
+                }
+            }
+        }
+    }
+
+    fn serve_epoll_multithreaded<C: EpollConn>(listener: TcpListener, server_threads: usize, stop: Option<Arc<AtomicBool>>, make_conn: impl Fn(TcpStream) -> C + Send + Sync + 'static) {
+        let threads = server_threads.max(1);
+        if threads == 1 {
+            run_epoll_worker(listener, stop, make_conn);
+            return;
+        }
+        let make_conn = Arc::new(make_conn);
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let Ok(l) = listener.try_clone() else { continue };
+            let mc = Arc::clone(&make_conn);
+            let s = stop.as_ref().map(Arc::clone);
+            handles.push(thread::spawn(move || run_epoll_worker(l, s, move |st| mc(st))));
+        }
+        drop(listener);
+        for h in handles {
+            let _ = h.join();
+        }
+    }
+
+    pub fn serve_h1_epoll_loop(listener: TcpListener, server_threads: usize, stop: Option<Arc<AtomicBool>>, resp: &'static [u8]) {
+        serve_epoll_multithreaded(listener, server_threads, stop, move |st| H1EpollConn::new(st, resp));
+    }
+
+    pub fn serve_h2c_epoll_loop(listener: TcpListener, server_threads: usize, stop: Option<Arc<AtomicBool>>, get_body: &'static [u8], err_msg: &'static [u8]) {
+        serve_epoll_multithreaded(listener, server_threads, stop, move |st| H2cEpollConn::new(st, get_body, err_msg));
+    }
+}
+
+fn serve_h1_loop(listener: TcpListener, server_threads: usize, transport: TcpTransport, stop: Option<Arc<AtomicBool>>) {
     const RESP: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+    #[cfg(target_os = "linux")]
+    if transport.use_epoll() {
+        linux_transport::serve_h1_epoll_loop(listener, server_threads, stop, RESP);
+        return;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = transport;
     serve_tcp_multithreaded(listener, server_threads, stop, |st| serve_h1_static_conn(st, RESP));
 }
 
-fn serve_h1_proxy_loop(listener: TcpListener, server_threads: usize, stop: Option<Arc<AtomicBool>>) {
+fn serve_h1_proxy_loop(listener: TcpListener, server_threads: usize, _transport: TcpTransport, stop: Option<Arc<AtomicBool>>) {
     let Ok(up_listener) = TcpListener::bind("127.0.0.1:0") else { return };
     let Ok(up_addr) = up_listener.local_addr() else { return };
     let up_stop = stop.as_ref().map(Arc::clone);
@@ -408,13 +1139,20 @@ fn serve_h1_proxy_loop(listener: TcpListener, server_threads: usize, stop: Optio
     let _ = up_handle.join();
 }
 
-fn serve_h2c_loop(listener: TcpListener, server_threads: usize, stop: Option<Arc<AtomicBool>>) {
+fn serve_h2c_loop(listener: TcpListener, server_threads: usize, transport: TcpTransport, stop: Option<Arc<AtomicBool>>) {
+    #[cfg(target_os = "linux")]
+    if transport.use_epoll() {
+        linux_transport::serve_h2c_epoll_loop(listener, server_threads, stop, b"ok-h2", b"e2e");
+        return;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = transport;
     serve_tcp_multithreaded(listener, server_threads, stop, |st| serve_h2_conn(st, b"ok-h2", b"e2e"));
 }
 
 fn start_httpbin_server(cfg: RunCfg) -> Result<ServerHandle, String> {
     if cfg.isolate {
-        return spawn_isolated_server("httpbin", cfg.server_threads);
+        return spawn_isolated_server("httpbin", cfg.server_threads, cfg.transport, cfg.udp_offload);
     }
     let (tx, rx) = std::sync::mpsc::channel::<Result<SocketAddr, String>>();
     let stop = Arc::new(AtomicBool::new(false));
@@ -437,38 +1175,80 @@ fn start_httpbin_server(cfg: RunCfg) -> Result<ServerHandle, String> {
 }
 
 #[cfg(not(feature = "h3-quic"))]
-fn serve_h3_quic_udp_worker(srv_sock: UdpSocket, stop: Option<Arc<AtomicBool>>, stream_stride: u64, stream_offset: u64) {
+fn serve_h3_quic_udp_worker(srv_sock: UdpSocket, udp_offload: bool, stop: Option<Arc<AtomicBool>>, stream_stride: u64, stream_offset: u64) {
     let _ = srv_sock.set_read_timeout(Some(Duration::from_millis(50)));
-    let mut rbuf = [0u8; 4096];
+    #[cfg(target_os = "linux")]
+    let mut offload = linux_transport::UdpOffloadSocket::new(srv_sock, udp_offload);
+    #[cfg(not(target_os = "linux"))]
+    let _ = udp_offload;
+    let mut rbuf = vec![0u8; 65_536];
     let mut resp_hdr = Vec::with_capacity(64);
     let mut resp_h3 = Vec::with_capacity(128);
     let mut resp_pkt = Vec::with_capacity(160);
+    let mut batch_buf = Vec::with_capacity(4096);
     let mut qenc = QpackEncoder::new(0, false);
     let mut h3_srv = H3Connection::new_established(H3Config::new());
     let mut next_stream_id = stream_offset * 4;
     while stop.as_ref().is_none_or(|s| !s.load(Ordering::Acquire)) {
-        let Ok((n, peer)) = srv_sock.recv_from(&mut rbuf) else { continue };
-        let Ok((pn, _client_sid, h3_payload)) = decode_quic_h3_datagram(&rbuf[..n]) else { continue };
-        let sid = next_stream_id;
-        next_stream_id += stream_stride * 4;
-        if let Ok((H3Event::RequestHeaders { .. }, _)) = h3_srv.feed_request_frame(sid, h3_payload, true) {
-            resp_hdr.clear();
-            qenc.encode_field_section(&[(b":status", b"200")], &mut resp_hdr, None);
-            resp_h3.clear();
-            let _ = encode_h3_frame(&H3Frame::Headers { encoded_field_section: &resp_hdr }, &mut resp_h3);
-            let _ = encode_h3_frame(&H3Frame::Data { payload: b"ok-h3" }, &mut resp_h3);
-            if encode_quic_h3_datagram(pn, sid, &resp_h3, &mut resp_pkt).is_ok() {
-                let _ = srv_sock.send_to(&resp_pkt, peer);
+        #[cfg(target_os = "linux")]
+        let Ok((n, peer, gro_seg)) = offload.recv_gro(&mut rbuf) else {
+            continue;
+        };
+        #[cfg(not(target_os = "linux"))]
+        let Ok((n, peer, gro_seg)) = srv_sock.recv_from(&mut rbuf).map(|(n, p)| (n, p, None::<u16>)) else {
+            continue;
+        };
+
+        let seg_len = gro_seg.map(usize::from).filter(|&sz| sz > 0).unwrap_or(n.max(1));
+        batch_buf.clear();
+        let mut batch_seg_size: Option<u16> = None;
+        for dgram in rbuf[..n].chunks(seg_len) {
+            let Ok((pn, _client_sid, h3_payload)) = decode_quic_h3_datagram(dgram) else { continue };
+            let sid = next_stream_id;
+            next_stream_id += stream_stride * 4;
+            if let Ok((H3Event::RequestHeaders { .. }, _)) = h3_srv.feed_request_frame(sid, h3_payload, true) {
+                resp_hdr.clear();
+                qenc.encode_field_section(&[(b":status", b"200")], &mut resp_hdr, None);
+                resp_h3.clear();
+                let _ = encode_h3_frame(&H3Frame::Headers { encoded_field_section: &resp_hdr }, &mut resp_h3);
+                let _ = encode_h3_frame(&H3Frame::Data { payload: b"ok-h3" }, &mut resp_h3);
+                if encode_quic_h3_datagram(pn, sid, &resp_h3, &mut resp_pkt).is_ok() {
+                    let pkt_len = u16::try_from(resp_pkt.len()).ok();
+                    if batch_buf.is_empty() {
+                        batch_seg_size = pkt_len;
+                        batch_buf.extend_from_slice(&resp_pkt);
+                    } else if batch_seg_size == pkt_len {
+                        batch_buf.extend_from_slice(&resp_pkt);
+                    } else {
+                        #[cfg(target_os = "linux")]
+                        let _ = offload.send_gso_batch(&batch_buf, batch_seg_size.unwrap_or(0), Some(peer));
+                        #[cfg(not(target_os = "linux"))]
+                        for chunk in batch_buf.chunks(usize::from(batch_seg_size.unwrap_or(0)).max(batch_buf.len())) {
+                            let _ = srv_sock.send_to(chunk, peer);
+                        }
+                        batch_buf.clear();
+                        batch_seg_size = pkt_len;
+                        batch_buf.extend_from_slice(&resp_pkt);
+                    }
+                }
+            }
+        }
+        if !batch_buf.is_empty() {
+            #[cfg(target_os = "linux")]
+            let _ = offload.send_gso_batch(&batch_buf, batch_seg_size.unwrap_or(0), Some(peer));
+            #[cfg(not(target_os = "linux"))]
+            for chunk in batch_buf.chunks(usize::from(batch_seg_size.unwrap_or(0)).max(batch_buf.len())) {
+                let _ = srv_sock.send_to(chunk, peer);
             }
         }
     }
 }
 
 #[cfg(not(feature = "h3-quic"))]
-fn serve_h3_quic_udp_loop(srv_sock: UdpSocket, server_threads: usize, stop: Option<Arc<AtomicBool>>) {
+fn serve_h3_quic_udp_loop(srv_sock: UdpSocket, server_threads: usize, udp_offload: bool, stop: Option<Arc<AtomicBool>>) {
     let threads = server_threads.max(1);
     if threads == 1 {
-        serve_h3_quic_udp_worker(srv_sock, stop, 1, 0);
+        serve_h3_quic_udp_worker(srv_sock, udp_offload, stop, 1, 0);
         return;
     }
     let mut handles = Vec::with_capacity(threads);
@@ -477,7 +1257,7 @@ fn serve_h3_quic_udp_loop(srv_sock: UdpSocket, server_threads: usize, stop: Opti
         let s = stop.as_ref().map(Arc::clone);
         let stride = threads as u64;
         let offset = idx as u64;
-        handles.push(thread::spawn(move || serve_h3_quic_udp_worker(cloned, s, stride, offset)));
+        handles.push(thread::spawn(move || serve_h3_quic_udp_worker(cloned, udp_offload, s, stride, offset)));
     }
     drop(srv_sock);
     for h in handles {
@@ -485,16 +1265,16 @@ fn serve_h3_quic_udp_loop(srv_sock: UdpSocket, server_threads: usize, stop: Opti
     }
 }
 
-fn run_serve_mode(mode: &str, server_threads: usize) -> ExitCode {
+fn run_serve_mode(mode: &str, server_threads: usize, transport: TcpTransport, udp_offload: bool) -> ExitCode {
     match mode {
         "h1" | "h1-proxy" | "h2c" => {
             let Ok(listener) = TcpListener::bind("127.0.0.1:0") else { return ExitCode::FAILURE };
             let Ok(addr) = listener.local_addr() else { return ExitCode::FAILURE };
             announce_ready(addr);
             match mode {
-                "h1" => serve_h1_loop(listener, server_threads, None),
-                "h1-proxy" => serve_h1_proxy_loop(listener, server_threads, None),
-                _ => serve_h2c_loop(listener, server_threads, None),
+                "h1" => serve_h1_loop(listener, server_threads, transport, None),
+                "h1-proxy" => serve_h1_proxy_loop(listener, server_threads, transport, None),
+                _ => serve_h2c_loop(listener, server_threads, transport, None),
             }
             ExitCode::SUCCESS
         }
@@ -521,7 +1301,7 @@ fn run_serve_mode(mode: &str, server_threads: usize) -> ExitCode {
             let Ok(sock) = UdpSocket::bind("127.0.0.1:0") else { return ExitCode::FAILURE };
             let Ok(addr) = sock.local_addr() else { return ExitCode::FAILURE };
             announce_ready(addr);
-            serve_h3_quic_udp_loop(sock, server_threads, None);
+            serve_h3_quic_udp_loop(sock, server_threads, udp_offload, None);
             ExitCode::SUCCESS
         }
         other => {
@@ -539,6 +1319,8 @@ struct RunCfg {
     h2_in_flight: usize,
     server_threads: usize,
     target_rps: usize,
+    transport: TcpTransport,
+    udp_offload: bool,
     isolate: bool,
 }
 
@@ -883,7 +1665,7 @@ mod h3_quic_tls {
 
     fn start_h3_quic_server(cfg: RunCfg) -> Result<ServerHandle, String> {
         if cfg.isolate {
-            return spawn_isolated_server("h3-quic", cfg.server_threads);
+            return spawn_isolated_server("h3-quic", cfg.server_threads, cfg.transport, cfg.udp_offload);
         }
         let (server_cfg, _) = build_server_config()?;
         let (tx, rx) = std::sync::mpsc::channel::<Result<SocketAddr, String>>();
@@ -1224,16 +2006,20 @@ fn run_all(cfg: RunCfg, rattle_corpus: bool) -> Result<Vec<BenchMetric>, String>
 }
 
 fn format_json(cli: &E2eCli, metrics: &[BenchMetric]) -> String {
+    let allocator = if cfg!(feature = "mimalloc") { "mimalloc" } else { "system" };
     let mut out = String::with_capacity(1536);
     let _ = write!(
         out,
-        "{{\"schema_version\":1,\"iters\":{},\"warmup\":{},\"concurrency\":{},\"h2_in_flight\":{},\"server_threads\":{},\"target_rps\":{},\"rss_kib\":{},\"pss_kib\":{},\"benchmarks\":[",
+        "{{\"schema_version\":1,\"iters\":{},\"warmup\":{},\"concurrency\":{},\"h2_in_flight\":{},\"server_threads\":{},\"target_rps\":{},\"tcp_transport\":\"{}\",\"udp_offload\":{},\"allocator\":\"{}\",\"rss_kib\":{},\"pss_kib\":{},\"benchmarks\":[",
         cli.iters,
         cli.warmup,
         cli.concurrency,
         cli.h2_in_flight,
         cli.server_threads,
         cli.target_rps,
+        cli.transport.resolved_label(),
+        cli.udp_offload && cfg!(target_os = "linux"),
+        allocator,
         read_proc_rss_kib(None),
         read_proc_pss_kib(None)
     );
@@ -1302,6 +2088,8 @@ fn main() -> ExitCode {
             "  --h2-in-flight <N>    Max concurrent multiplexed HTTP/2 & HTTP/3 streams per worker (default: 8; 4 with --self-test).\n",
             "  --server-threads <N>  Multi-threaded server listener/worker threads (default: 2).\n",
             "  --target-rps <N>      Enable open-loop pacing at target RPS (measures queueing latency).\n",
+            "  --transport <MODE>    TCP server transport: auto|blocking|epoll (default: auto; epoll on Linux).\n",
+            "  --no-udp-offload      Disable Linux UDP GSO/GRO socket offload adapter.\n",
             "  --rattle-corpus       Also replay bench/rattle-benchmark/corpus.jsonl against httpbin_mh.\n",
             "  --self-test           Fast deterministic smoke run verifying all E2E loops.\n",
             "  --json                Emit machine-readable JSON report to stdout.\n",
@@ -1311,9 +2099,19 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if let Some(mode) = cli.serve.as_deref() {
-        return run_serve_mode(mode, cli.server_threads);
+        return run_serve_mode(mode, cli.server_threads, cli.transport, cli.udp_offload);
     }
-    let cfg = RunCfg { iters: cli.iters, warmup: cli.warmup, concurrency: cli.concurrency, h2_in_flight: cli.h2_in_flight, server_threads: cli.server_threads, target_rps: cli.target_rps, isolate: true };
+    let cfg = RunCfg {
+        iters: cli.iters,
+        warmup: cli.warmup,
+        concurrency: cli.concurrency,
+        h2_in_flight: cli.h2_in_flight,
+        server_threads: cli.server_threads,
+        target_rps: cli.target_rps,
+        transport: cli.transport,
+        udp_offload: cli.udp_offload,
+        isolate: true,
+    };
     match run_all(cfg, cli.rattle_corpus) {
         Ok(metrics) => {
             if cli.json {
@@ -1341,12 +2139,42 @@ mod tests {
         assert_eq!(parse_cli::<[&str; 0], _>([]).unwrap(), E2eCli::default());
         assert_eq!(
             parse_cli(["--self-test", "--json", "--rattle-corpus"]).unwrap(),
-            E2eCli { help: false, json: true, self_test: true, rattle_corpus: true, iters: 32, warmup: 4, concurrency: 2, h2_in_flight: 4, server_threads: 2, target_rps: 0, serve: None }
+            E2eCli {
+                help: false,
+                json: true,
+                self_test: true,
+                rattle_corpus: true,
+                iters: 32,
+                warmup: 4,
+                concurrency: 2,
+                h2_in_flight: 4,
+                server_threads: 2,
+                target_rps: 0,
+                transport: TcpTransport::Auto,
+                udp_offload: true,
+                serve: None,
+            }
         );
         assert_eq!(
-            parse_cli(["--iters", "50", "--warmup", "0", "--concurrency=3", "--h2-in-flight=16", "--server-threads", "4", "--target-rps", "500"]).unwrap(),
-            E2eCli { help: false, json: false, self_test: false, rattle_corpus: false, iters: 50, warmup: 0, concurrency: 3, h2_in_flight: 16, server_threads: 4, target_rps: 500, serve: None }
+            parse_cli(["--iters", "50", "--warmup", "0", "--concurrency=3", "--h2-in-flight=16", "--server-threads", "4", "--target-rps", "500", "--transport", "blocking", "--no-udp-offload"]).unwrap(),
+            E2eCli {
+                help: false,
+                json: false,
+                self_test: false,
+                rattle_corpus: false,
+                iters: 50,
+                warmup: 0,
+                concurrency: 3,
+                h2_in_flight: 16,
+                server_threads: 4,
+                target_rps: 500,
+                transport: TcpTransport::Blocking,
+                udp_offload: false,
+                serve: None,
+            }
         );
+        assert_eq!(parse_cli(["--transport=epoll"]).unwrap().transport, TcpTransport::Epoll);
+        assert!(parse_cli(["--transport", "invalid"]).is_err());
         assert!(parse_cli(["--iters", "0"]).is_err());
         assert!(parse_cli(["--concurrency", "0"]).is_err());
         assert!(parse_cli(["--h2-in-flight", "0"]).is_err());
@@ -1375,7 +2203,17 @@ mod tests {
     #[test]
     fn e2e_self_test_emits_valid_json() {
         let cli = parse_cli(["--self-test", "--json", "--rattle-corpus", "--iters", "8", "--warmup", "4", "--concurrency", "2", "--h2-in-flight", "4", "--server-threads", "2"]).unwrap();
-        let cfg = RunCfg { iters: cli.iters, warmup: cli.warmup, concurrency: cli.concurrency, h2_in_flight: cli.h2_in_flight, server_threads: cli.server_threads, target_rps: cli.target_rps, isolate: false };
+        let cfg = RunCfg {
+            iters: cli.iters,
+            warmup: cli.warmup,
+            concurrency: cli.concurrency,
+            h2_in_flight: cli.h2_in_flight,
+            server_threads: cli.server_threads,
+            target_rps: cli.target_rps,
+            transport: cli.transport,
+            udp_offload: cli.udp_offload,
+            isolate: false,
+        };
         let metrics = run_all(cfg, cli.rattle_corpus).expect("e2e self-test should pass");
         assert_eq!(metrics.len(), 9);
         assert!(metrics.iter().any(|m| m.name == "h1_reverse_proxy_get" && m.protocol == "http/1.1-proxy"));
@@ -1471,7 +2309,7 @@ mod tests {
 
     #[test]
     fn open_loop_h2_multiplexes_beyond_single_stream() {
-        let cfg = RunCfg { iters: 16, warmup: 2, concurrency: 1, h2_in_flight: 8, server_threads: 1, target_rps: 500_000, isolate: false };
+        let cfg = RunCfg { iters: 16, warmup: 2, concurrency: 1, h2_in_flight: 8, server_threads: 1, target_rps: 500_000, transport: TcpTransport::Auto, udp_offload: true, isolate: false };
         let srv = start_tcp_server(cfg, "h2c", serve_h2c_loop).expect("start h2c server");
         let (mut st, mut cli, mut wbuf, mut raw_rx) = h2_connect_and_handshake(srv.addr).expect("h2 handshake");
         let _ = st.set_nodelay(true);
@@ -1482,5 +2320,55 @@ mod tests {
         let peak = run_h2c_worker_loop(&mut io, hdrs, 0, cfg, cfg.iters, Some(&mut samples)).expect("open-loop h2 worker");
         assert_eq!(samples.len(), cfg.iters);
         assert!(peak > 1, "expected open-loop H2 multiplexing peak_in_flight > 1, got {peak}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_epoll_tcp_transport_serves_h1_and_h2c() {
+        let cfg = RunCfg { iters: 8, warmup: 2, concurrency: 4, h2_in_flight: 4, server_threads: 2, target_rps: 0, transport: TcpTransport::Epoll, udp_offload: true, isolate: false };
+        let h1 = run_h1_keepalive_bench(cfg).expect("epoll h1 bench");
+        assert_eq!(h1.requests, 32);
+        let h2 = run_h2c_bench(cfg).expect("epoll h2c bench");
+        assert_eq!(h2.requests, 32);
+
+        let blocking_cfg = RunCfg { transport: TcpTransport::Blocking, ..cfg };
+        let h1_blk = run_h1_keepalive_bench(blocking_cfg).expect("blocking h1 bench");
+        assert_eq!(h1_blk.requests, 32);
+    }
+
+    #[cfg(all(target_os = "linux", not(feature = "h3-quic")))]
+    #[test]
+    fn linux_udp_gso_gro_adapter_roundtrip_and_fallback() {
+        let rx_sock = UdpSocket::bind("127.0.0.1:0").expect("bind rx");
+        rx_sock.set_read_timeout(Some(Duration::from_secs(2))).expect("rx timeout");
+        let rx_addr = rx_sock.local_addr().expect("rx addr");
+        let rx = linux_transport::UdpOffloadSocket::new(rx_sock, true);
+
+        let tx_sock = UdpSocket::bind("127.0.0.1:0").expect("bind tx");
+        tx_sock.connect(rx_addr).expect("connect tx");
+        let mut tx = linux_transport::UdpOffloadSocket::new(tx_sock, true);
+
+        // Send 3x 32-byte segments via GSO (or graceful runtime fallback if kernel/loopback rejects GSO).
+        let payload: Vec<u8> = (0u8..96).collect();
+        let sent = tx.send_gso_batch(&payload, 32, None).expect("send_gso_batch");
+        assert_eq!(sent, 96);
+
+        let mut received = Vec::with_capacity(96);
+        let mut rbuf = [0u8; 4096];
+        while received.len() < 96 {
+            let (n, _peer, gro_seg) = rx.recv_gro(&mut rbuf).expect("recv_gro");
+            let step = gro_seg.map(usize::from).filter(|&s| s > 0).unwrap_or(n.max(1));
+            for seg in rbuf[..n].chunks(step) {
+                received.extend_from_slice(seg);
+            }
+        }
+        assert_eq!(received, payload);
+
+        // Explicit offload-disabled mode must also work cleanly without GSO/GRO.
+        let tx_plain_sock = UdpSocket::bind("127.0.0.1:0").expect("bind plain tx");
+        let mut tx_plain = linux_transport::UdpOffloadSocket::new(tx_plain_sock, false);
+        assert!(!tx_plain.gso_enabled() && !tx_plain.gro_enabled());
+        let sent_plain = tx_plain.send_gso_batch(&payload[..64], 32, Some(rx_addr)).expect("plain segmented send");
+        assert_eq!(sent_plain, 64);
     }
 }
