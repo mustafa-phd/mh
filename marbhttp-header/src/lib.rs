@@ -1016,7 +1016,7 @@ pub mod uri {
             return Err(SecureError::MalformedRequestTarget);
         }
         if ps[0] == b'/' {
-            if len <= 32 {
+            if len < 16 {
                 return marbhttp_header_secure::uri::_parse_target_fast_direct(ps, span.off, allow_browser_target);
             }
             if ps[1] == b'/' {
@@ -1025,7 +1025,7 @@ pub mod uri {
             if let Some(pq) = crate::simd::scan_uri_pq_fast(ps, span.off) {
                 return Ok(ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(pq) });
             }
-        } else if len < 64 {
+        } else if len < 16 {
             return marbhttp_header_secure::uri::_parse_target_fast_direct(ps, span.off, allow_browser_target);
         } else if let Some(parsed) = crate::simd::scan_abs_http_uri_fast(ps, span.off) {
             return Ok(parsed);
