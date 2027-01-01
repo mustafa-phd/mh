@@ -908,8 +908,12 @@ impl H2Connection {
         if clear_scratch {
             self.scratch.clear();
         }
-        self.outbound = None;
-        self.cold = None;
+        if self.outbound.is_some() {
+            self.outbound = None;
+        }
+        if self.cold.is_some() {
+            self.cold = None;
+        }
         self.streams.reset_for_upgrade(self.config.max_concurrent_streams);
         self.queues.reset();
         (self.last_remote_stream_id, self.last_local_stream_id, self.remote_open_streams, self.last_data_flow_len, self.last_consumed_frame_len, self.rst_stream_count) = (0, 0, 0, 0, 0, 0);
